@@ -243,11 +243,31 @@ func (s *Session) pruneLocked() {
 	if s.m.opts.maxAhead > 0 {
 		farAhead = 2*s.aheadLimit() + 8
 	}
+	// The current run's own lead is never stale. A copy that resumes from a
+	// throttle pause can publish far past the window in one poll (its
+	// source refilled while it was stopped), and the throttle pauses it
+	// only after that batch. Evicting the far end of that batch left holes
+	// the paused run had already passed and would not write again: video
+	// fetched them again with a restart, while a subtitle fragment for a
+	// hole waited until the player reached it (AVPlayer then stalled).
+	// A source fast enough to remux minutes per poll still meets a ceiling
+	// for disk use, twice the far-ahead window: past it the eviction applies
+	// as before.
+	leadTrack, leadFrom, leadTo := -1, 0, -1
+	if r := s.cur; r != nil && !r.stopped && r.produced > 0 && farAhead >= 0 {
+		leadTrack, leadFrom, leadTo = r.track, max(r.startSeg, s.lastReq), min(r.maxDone, s.lastReq+2*farAhead)
+		if leadTrack < 0 || leadTrack >= len(s.done) {
+			leadTrack = 0
+		}
+	}
 	for t, done := range s.done {
 		if s.total == 0 && !s.isDASH() {
 			s.listedLocked(t) // keep pruned segments in the EVENT playlist
 		}
 		for n := range done {
+			if t == leadTrack && n >= leadFrom && n <= leadTo {
+				continue
+			}
 			if n < s.lastReq-behind || (farAhead >= 0 && n > s.lastReq+farAhead) {
 				if err := os.Remove(s.trackSegPath(t, n)); err == nil || errors.Is(err, os.ErrNotExist) {
 					delete(done, n)
