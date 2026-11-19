@@ -105,9 +105,13 @@ func (s *Session) throttleLocked() {
 		return
 	}
 	limit := s.aheadLimit()
+	// A text subtitle request waiting past the window stretches it: a
+	// native HLS player buffers subtitles ahead of video and stalls
+	// playback when a subtitle fragment fails (subtitleDemandLocked).
+	want := s.subtitleDemandLocked()
 	r := s.cur
 	if r == nil || r.finished {
-		if s.resumeAt >= 0 && s.endSeg < 0 && s.resumeAt-s.lastReq <= limit/2 && !s.closed {
+		if s.resumeAt >= 0 && s.endSeg < 0 && (s.resumeAt-s.lastReq <= limit/2 || want >= s.resumeAt) && !s.closed {
 			at := s.resumeAt
 			s.log.Debug("throttle: restarting ffmpeg", "segment", at)
 			if err := s.startRunForLocked(at, false, "throttle resume"); err != nil {
@@ -142,7 +146,7 @@ func (s *Session) throttleLocked() {
 		}
 	}
 	switch {
-	case !r.paused && ((ahead > limit || backlogOver) && (!starved || backlogHard)):
+	case !r.paused && ((ahead > limit || backlogOver) && (!starved || backlogHard)) && want <= r.maxDone:
 		if !s.noPause {
 			err := r.proc.Pause()
 			if err == nil {
@@ -171,12 +175,58 @@ func (s *Session) throttleLocked() {
 		if ahead > max(2*limit, limit+8) || backlogHard {
 			s.stopForLeadLocked(r, ahead)
 		}
-	case r.paused && ((ahead <= limit/2 && !backlogOver) || (starved && !backlogHard)):
+	case r.paused && ((ahead <= limit/2 && !backlogOver) || (starved && !backlogHard) || want > r.maxDone):
 		if err := r.proc.Resume(); err == nil {
 			r.paused = false
-			s.log.Debug("throttle: resumed ffmpeg", "ahead", ahead, "backlogBytes", r.dashBacklogBytes, "starved", starved)
+			s.log.Debug("throttle: resumed ffmpeg", "ahead", ahead, "backlogBytes", r.dashBacklogBytes, "starved", starved, "subtitleWant", want)
 		}
 	}
+}
+
+// subtitleDemandTTL is how long a text subtitle request keeps pulling the
+// encoder after it was last asked. AVPlayer abandons a subtitle fetch after
+// about four seconds and asks again a few seconds later; the demand must
+// survive that gap or the throttle pauses the run between attempts.
+const subtitleDemandTTL = 15 * time.Second
+
+// subtitleLeadLimit bounds how far ahead of the playhead a text subtitle
+// request may pull the encoder: twice the copy read-ahead. AVPlayer usually
+// asks for subtitles a few segments past its video, but after recovering
+// from a stall it requests every subtitle fragment it can (up to 65
+// segments past its video in the field). An unbounded window would let one
+// request for the last fragment remux or encode the rest of the title.
+func (s *Session) subtitleLeadLimit() int {
+	limit := s.aheadLimit()
+	if s.m != nil && s.m.opts.maxAhead > 0 && s.segDur > 0 {
+		if n := int(s.m.opts.maxAhead / s.segDur); n > limit {
+			limit = n
+		}
+	}
+	return 2 * limit
+}
+
+// subtitleDemandLocked is the segment a waiting text subtitle request needs
+// the encoder to reach, or -1. Subtitle fragments are cut from the cues the
+// playback ffmpeg reads with the video, so a subtitle request past the
+// encoder's throttled lead is answered only once the encoder gets there.
+func (s *Session) subtitleDemandLocked() int {
+	if s.subtitleWantAt.IsZero() || time.Since(s.subtitleWantAt) > subtitleDemandTTL {
+		return -1
+	}
+	if s.subtitleWant <= s.lastReq || s.subtitleWant > s.lastReq+s.subtitleLeadLimit() {
+		return -1
+	}
+	return s.subtitleWant
+}
+
+// leadLimitLocked is the throttle window in segments past the playhead,
+// stretched to a waiting subtitle request.
+func (s *Session) leadLimitLocked() int {
+	limit := s.aheadLimit()
+	if want := s.subtitleDemandLocked(); want-s.lastReq > limit {
+		limit = want - s.lastReq
+	}
+	return limit
 }
 
 // stopForLeadLocked stops a run that got ahead of the playhead and resumes
@@ -199,7 +249,7 @@ func (s *Session) leadOverLocked(r *run) bool {
 	if s.archiveInput || s.m == nil || s.m.opts.maxAhead <= 0 || s.segDur <= 0 || r == nil || r.produced == 0 {
 		return false
 	}
-	return r.maxDone-s.lastReq > s.aheadLimit()
+	return r.maxDone-s.lastReq > s.leadLimitLocked()
 }
 
 // aheadLimit is how many segments ffmpeg may run ahead of the player.
@@ -252,10 +302,13 @@ func (s *Session) pruneLocked() {
 	// hole waited until the player reached it (AVPlayer then stalled).
 	// A source fast enough to remux minutes per poll still meets a ceiling
 	// for disk use, twice the far-ahead window: past it the eviction applies
-	// as before.
+	// as before. The ceiling reaches at least as far as a text subtitle
+	// request may pull the encoder (subtitleLeadLimit), or a transcode's
+	// short window deleted the segments that request had just waited for.
 	leadTrack, leadFrom, leadTo := -1, 0, -1
 	if r := s.cur; r != nil && !r.stopped && r.produced > 0 && farAhead >= 0 {
-		leadTrack, leadFrom, leadTo = r.track, max(r.startSeg, s.lastReq), min(r.maxDone, s.lastReq+2*farAhead)
+		ceiling := max(2*farAhead, s.subtitleLeadLimit())
+		leadTrack, leadFrom, leadTo = r.track, max(r.startSeg, s.lastReq), min(r.maxDone, s.lastReq+ceiling)
 		if leadTrack < 0 || leadTrack >= len(s.done) {
 			leadTrack = 0
 		}
