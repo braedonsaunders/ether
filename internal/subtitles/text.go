@@ -156,6 +156,9 @@ func decodeUTF16(b []byte, littleEndian bool) string {
 var (
 	tagRe     = regexp.MustCompile(`\{\\[^}]*\}`)
 	htmlTagRe = regexp.MustCompile(`</?([a-zA-Z]+)[^>]*>`)
+	// drawRe finds an ASS override that turns on drawing mode (\p1 and up):
+	// the text after it is vector path commands, not words.
+	drawRe = regexp.MustCompile(`\{[^}]*\\p[1-9][^}]*\}`)
 )
 
 // ParseCues parses SRT or WebVTT text (already UTF-8) into cues.

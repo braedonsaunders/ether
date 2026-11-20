@@ -105,7 +105,7 @@ func (s *Session) ServeTextSubtitleSegment(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	sort.SliceStable(cues, func(i, j int) bool { return cues[i].Start < cues[j].Start })
-	body := subtitles.RenderVTT(cues)
+	body := subtitles.RenderVTT(mergeRepeatedCues(cues))
 	// fMP4 timestamps and subtitle cues use the title clock. TS's child muxer
 	// adds 1.4 seconds to that clock (the usual HLS transport offset).
 	s.mu.Lock()
@@ -120,4 +120,22 @@ func (s *Session) ServeTextSubtitleSegment(w http.ResponseWriter, r *http.Reques
 	if r.Method != http.MethodHead {
 		_, _ = w.Write([]byte(body))
 	}
+}
+
+// mergeRepeatedCues joins cues with the same text that overlap or touch.
+// ASS karaoke and typesetting repeat one line as many timed events (one per
+// syllable or animation step); without their styling, WebVTT would stack the
+// same words several times. Cues must be sorted by start.
+func mergeRepeatedCues(cues []subtitles.Cue) []subtitles.Cue {
+	out := make([]subtitles.Cue, 0, len(cues))
+	last := make(map[string]int, len(cues))
+	for _, cue := range cues {
+		if i, ok := last[cue.Text]; ok && cue.Start <= out[i].End {
+			out[i].End = max(out[i].End, cue.End)
+			continue
+		}
+		last[cue.Text] = len(out)
+		out = append(out, cue)
+	}
+	return out
 }

@@ -84,6 +84,11 @@ func ParseASS(text string) ([]Cue, error) {
 				body = parts[i]
 			}
 		}
+		if drawRe.MatchString(body) {
+			// A drawn shape (typeset sign backgrounds, masks): its text is
+			// path commands such as "m 0 0 l 100 0", never readable.
+			continue
+		}
 		body = tagRe.ReplaceAllString(body, "")
 		body = strings.NewReplacer(`\N`, "\n", `\n`, "\n", `\h`, " ").Replace(body)
 		body = CleanCueText(body)
