@@ -3,6 +3,7 @@ package safety
 import (
 	"context"
 	"database/sql"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 )
@@ -13,7 +14,7 @@ type downloadReceiptReader interface {
 
 func offlineDownloadReceipt(ctx context.Context, db downloadReceiptReader, user int64, receipt string) (core.OfflineDownloadBinding, error) {
 	var b core.OfflineDownloadBinding
-	err := db.QueryRowContext(ctx, `SELECT release_id, version_id, etag FROM safety_offline_download_grants WHERE user_id=? AND receipt=?`, user, receipt).Scan(&b.Release, &b.VersionID, &b.ETag)
+	err := db.QueryRowContext(ctx, `SELECT release_id, version_id, etag, day FROM safety_offline_download_grants WHERE user_id=? AND receipt=?`, user, receipt).Scan(&b.Release, &b.VersionID, &b.ETag, &b.Day)
 	if err == sql.ErrNoRows {
 		err = nil
 	}
@@ -24,7 +25,12 @@ func (s *Service) OfflineDownloadReceipt(ctx context.Context, u *core.User, rece
 	return offlineDownloadReceipt(ctx, s.db, u.ID, receipt)
 }
 
-func (s *Service) AdmitOfflineDownload(ctx context.Context, u *core.User, key core.RatingKey, receipt string, binding core.OfflineDownloadBinding, bytes int64) (core.DownloadLimitDecision, error) {
+const raiseOfflineUsage = `INSERT INTO safety_download_usage(user_id,day,item_key,bytes,offline_bytes) VALUES(?,?,?,?,?)
+	ON CONFLICT(user_id,day,item_key) DO UPDATE SET offline_bytes=CASE
+		WHEN safety_download_usage.offline_bytes>excluded.offline_bytes THEN safety_download_usage.offline_bytes ELSE excluded.offline_bytes END,
+		bytes=CASE WHEN safety_download_usage.bytes>excluded.bytes THEN safety_download_usage.bytes ELSE excluded.bytes END`
+
+func (s *Service) AdmitOfflineDownload(ctx context.Context, u *core.User, key core.RatingKey, receipt string, binding core.OfflineDownloadBinding, expectedETag string, bytes int64) (core.DownloadLimitDecision, error) {
 	s.downloadMu.Lock()
 	defer s.downloadMu.Unlock()
 	tx, err := s.beginDownload(ctx, u.ID)
@@ -37,29 +43,79 @@ func (s *Service) AdmitOfflineDownload(ctx context.Context, u *core.User, key co
 	if err != nil {
 		return core.DownloadLimitDecision{}, err
 	}
+	now := s.nowTime()
 	if old.ETag != "" {
-		if old != binding {
+		binding.Day = old.Day
+		if old == binding {
+			return core.DownloadLimitDecision{Allowed: true}, nil
+		}
+		if expectedETag == "" || old.ETag != expectedETag || old.VersionID != "" || binding.VersionID != "" || old.Day == "" {
 			return core.DownloadLimitDecision{}, core.ErrSourceChanged
 		}
-		return core.DownloadLimitDecision{Allowed: true}, nil
+		return s.rebindOfflineDownload(ctx, tx, u, key, receipt, old, binding, bytes, now)
 	}
+	if expectedETag != "" {
+		return core.DownloadLimitDecision{}, core.ErrSourceChanged
+	}
+	day, _, _, _ := downloadPeriod("", now)
 	if !u.IsOwner {
-		now := s.nowTime()
 		decision, err := s.admitDownload(ctx, tx, u, key, bytes, true, now)
 		if err != nil || !decision.Allowed {
 			return decision, err
 		}
-		day, _, _, _ := downloadPeriod("", now)
-		if _, err := tx.ExecContext(ctx, `INSERT INTO safety_download_usage(user_id,day,item_key,bytes,offline_bytes) VALUES(?,?,?,?,?)
-			ON CONFLICT(user_id,day,item_key) DO UPDATE SET offline_bytes=CASE
-				WHEN safety_download_usage.offline_bytes>excluded.offline_bytes THEN safety_download_usage.offline_bytes ELSE excluded.offline_bytes END,
-				bytes=CASE WHEN safety_download_usage.bytes>excluded.bytes THEN safety_download_usage.bytes ELSE excluded.bytes END`,
-			u.ID, day, int64(key), bytes, bytes); err != nil {
+		if _, err := tx.ExecContext(ctx, raiseOfflineUsage, u.ID, day, int64(key), bytes, bytes); err != nil {
 			return core.DownloadLimitDecision{}, err
 		}
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO safety_offline_download_grants(user_id,receipt,release_id,version_id,etag) VALUES(?,?,?,?,?)`,
-		u.ID, receipt, binding.Release, binding.VersionID, binding.ETag); err != nil {
+	if _, err := tx.ExecContext(ctx, `INSERT INTO safety_offline_download_grants(user_id,receipt,release_id,version_id,etag,day) VALUES(?,?,?,?,?,?)`,
+		u.ID, receipt, binding.Release, binding.VersionID, binding.ETag, day); err != nil {
+		return core.DownloadLimitDecision{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return core.DownloadLimitDecision{}, err
+	}
+	return core.DownloadLimitDecision{Allowed: true}, nil
+}
+
+// rebindOfflineDownload moves an unpinned receipt to a replacement file. The
+// title stays charged once on the usage row of the receipt's admission day,
+// and a smaller file refunds nothing. Growth within that day's GB period is
+// checked against the period and raises the row. Growth on a receipt from an
+// earlier period is admitted like a new download in the current one (the
+// client fetches the replacement from byte 0 now) and the receipt moves to
+// today's row. A refusal leaves the receipt and usage unchanged.
+func (s *Service) rebindOfflineDownload(ctx context.Context, tx *sql.Tx, u *core.User, key core.RatingKey, receipt string, old, binding core.OfflineDownloadBinding, bytes int64, now time.Time) (core.DownloadLimitDecision, error) {
+	day := old.Day
+	if !u.IsOwner {
+		var rowBytes int64
+		err := tx.QueryRowContext(ctx, `SELECT bytes FROM safety_download_usage WHERE user_id=? AND day=? AND item_key=?`, u.ID, old.Day, int64(key)).Scan(&rowBytes)
+		if err != nil && err != sql.ErrNoRows {
+			return core.DownloadLimitDecision{}, err
+		}
+		if allowance := s.DownloadAllowance(u); bytes > rowBytes && allowance.LimitUnit == "gb" {
+			today, from, to, resetAt := downloadPeriod(allowance.LimitPeriod, now)
+			if old.Day < from || old.Day >= to {
+				decision, err := s.admitDownload(ctx, tx, u, key, bytes, true, now)
+				if err != nil || !decision.Allowed {
+					return decision, err
+				}
+				day = today
+			} else {
+				var usedBytes int64
+				if err := tx.QueryRowContext(ctx, `SELECT COALESCE(SUM(bytes),0) FROM safety_download_usage WHERE user_id=? AND day>=? AND day<?`, u.ID, from, to).Scan(&usedBytes); err != nil {
+					return core.DownloadLimitDecision{}, err
+				}
+				if limitBytes := int64(allowance.LimitAmount) << 30; usedBytes >= limitBytes || bytes-rowBytes > limitBytes-usedBytes {
+					return core.DownloadLimitDecision{Unit: allowance.LimitUnit, Period: allowance.LimitPeriod, ResetAt: resetAt}, nil
+				}
+			}
+		}
+		if _, err := tx.ExecContext(ctx, raiseOfflineUsage, u.ID, day, int64(key), bytes, bytes); err != nil {
+			return core.DownloadLimitDecision{}, err
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE safety_offline_download_grants SET release_id=?, etag=?, day=? WHERE user_id=? AND receipt=? AND etag=?`,
+		binding.Release, binding.ETag, day, u.ID, receipt, old.ETag); err != nil {
 		return core.DownloadLimitDecision{}, err
 	}
 	if err := tx.Commit(); err != nil {
