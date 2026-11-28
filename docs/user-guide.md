@@ -838,6 +838,8 @@ log says what changed.
   Choose **Play Version** to play a different release once, or remove the pin to
   restore automatic selection. A viewer's own remembered version choice comes
   before either mode. Offline downloads use their own profile.
+  The [owner release pins API](protocols/owner-release-pins.md) documents the
+  pin modes for console integrations.
 - **Blocklist** lists releases Ether will not pick: ones that failed health
   checks or broke during playback, and ones you blocked. Filter by title or
   source; unblocking a release has it checked again the next time it is a

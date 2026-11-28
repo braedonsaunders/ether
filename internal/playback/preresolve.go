@@ -838,10 +838,9 @@ func (m *Manager) prewarm(requestCtx context.Context, user *core.User, key core.
 		defer session.sources.seal()
 		fromResume := false
 		detailOnly := false
-		// The resume release passes the same owner and viewer gates as on Play,
-		// so an untried preference is warmed instead of a remembered fallback.
+		// Warm an eligible preference before reusing a different resume release.
 		if res != nil && m.rememberedReleaseMatchesTitle(ctx, res.Release, title) && payloadMatchesTitle(res.NZB, title) &&
-			m.ownerPinAllows(session, res.Release.ID) && m.preferenceAllows(session, res.Release.ID, nil) && m.rememberedChoiceAllows(session, res.Release.ID) {
+			m.preferenceAllows(session, res.Release.ID, nil) {
 			fromResume = true
 			if reason == core.PrewarmDetail && !cachedMetadata {
 				// Reusing the remembered source skips Resolve/search. Recover only

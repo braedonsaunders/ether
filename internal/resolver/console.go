@@ -875,11 +875,12 @@ func (s *Service) CheckRelease(ctx context.Context, releaseID string, titleKey c
 			res.Healthy = true
 			keys := s.allVerificationKeys(rel, extraKeys...)
 			s.markVerifiedKeys(ctx, keys)
-			// A pass also ends the failure memory a resolve left, so the
-			// next Play (or a restart) does not suppress the release again.
-			s.forgetFailedGrabs(ctx, keys)
-			if urlKey, nzbHash, contentID := s.usenetVerdictKeys(rel, nzb); urlKey != "" || nzbHash != "" || contentID != "" {
-				s.usenetVerdicts.Delete(urlKey, nzbHash, contentID)
+			if pin, ok := s.PinFor(titleKey); ok && pin.Fallback && pin.Release.ID == releaseID {
+				// Let the next Auto try the checked preference, even after a restart.
+				s.forgetFailedGrabs(ctx, keys)
+				if urlKey, nzbHash, contentID := s.usenetVerdictKeys(rel, nzb); urlKey != "" || nzbHash != "" || contentID != "" {
+					s.usenetVerdicts.Delete(urlKey, nzbHash, contentID)
+				}
 			}
 		case herr == nil:
 			res.Reason, definitive = "health: unhealthy", true
