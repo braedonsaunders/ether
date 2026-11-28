@@ -314,7 +314,9 @@ func TestSampleSkipsIdleProviderAndSnapshotWrites(t *testing.T) {
 
 	// Lock the database writer: a subsequent idle Sample with unchanged provider
 	// counters and unchanged snapshot payloads must not issue any SQLite writes.
-	writerDB, err := sql.Open("sqlite", filepath.Join(dir, "ether.db"))
+	// Wait for any write the service is still finishing instead of failing
+	// BEGIN IMMEDIATE with SQLITE_BUSY.
+	writerDB, err := sql.Open("sqlite", "file:"+filepath.Join(dir, "ether.db")+"?_pragma=busy_timeout(5000)")
 	if err != nil {
 		t.Fatal(err)
 	}
