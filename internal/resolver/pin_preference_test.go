@@ -2,7 +2,10 @@ package resolver
 
 import (
 	"context"
+	"database/sql"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -10,6 +13,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/events"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 type testClock struct {
@@ -373,9 +377,23 @@ func TestRememberedIdentityExemptionIsStrictOnly(t *testing.T) {
 // stay strict; a title rekey carries the mode.
 func TestPinModeMigrationAndRekey(t *testing.T) {
 	ctx := context.Background()
-	db := openTestDB(t)
+	oldSchema := store.WithMigrationCeiling(ctx, map[string]int{"resolver": 11})
+	var db *sql.DB
+	var err error
+	if postgres := os.Getenv(store.TestPostgresEnv); postgres != "" {
+		db, err = store.OpenTestPostgres(oldSchema, postgres)
+	} else {
+		db, err = store.OpenPath(oldSchema, filepath.Join(t.TempDir(), "ether.db"))
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
 	if _, err := db.ExecContext(ctx, `INSERT INTO resolver_pins(rating_key, release_id, release_json, title_name, pinned_at) VALUES (?,?,?,?,?)`,
 		int64(core.MovieKey(604)), "old", `{"id":"old","name":"Old.Release.1080p"}`, "Old", 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Migrate(ctx, db); err != nil {
 		t.Fatal(err)
 	}
 	svc := New(&fakeIndexer{releases: movieReleases()}, fakeHealth{}, db, testCfg(), Options{})

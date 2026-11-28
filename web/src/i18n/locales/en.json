@@ -558,7 +558,6 @@
   "m_01b8e57d552637": "In Plex Web, open any title's ⋯ menu, choose Get Info, then View XML. The token is the X-Plex-Token at the end of the address. Ether stores it encrypted and never shows it again.",
   "m_01b9317c523af8": "Rule saved",
   "m_01bb844ab97232": "Blocked release groups",
-  "m_01bc1c771b698e": "Fell back: {reason}",
   "m_01bc2d5969c0f8": "addresses you approve",
   "m_01bd6a38085172": "keyword",
   "m_01bde5a732b607": "Ether is responding",

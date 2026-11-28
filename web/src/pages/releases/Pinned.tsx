@@ -168,9 +168,7 @@ export function PinnedTab() {
                   <PinStatusBadge pin={p} />
                   {p.lastReason ? (
                     <span className="mt-1 block text-xs text-fg-muted">
-                      {p.fallback && p.lastStatus !== "healthy"
-                        ? t("Fell back: {reason}", { reason: p.lastReason })
-                        : p.lastReason}
+                      {p.lastReason}
                     </span>
                   ) : null}
                   {p.lastStatus ? (

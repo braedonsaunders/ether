@@ -270,7 +270,7 @@ describe("Pinned releases", () => {
     ).toBeInTheDocument();
     expect(screen.getByRole("columnheader", { name: "Mode" })).toBeInTheDocument();
     expect(screen.getByText("Prefer, with fallback")).toBeInTheDocument();
-    expect(screen.getByText("Fell back: missing articles")).toBeInTheDocument();
+    expect(screen.getByText("missing articles")).toBeInTheDocument();
   });
 });
 

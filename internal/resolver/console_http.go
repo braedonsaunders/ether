@@ -55,7 +55,8 @@ type ConsoleDeps struct {
 //	POST   /health   {key, releaseId}
 //	POST   /forget   {key}
 //	GET    /pins
-//	POST   /pins     {key, releaseId, note}
+//	POST   /pins     {key, releaseId, note, fallback?}
+//	POST   /pins/batch {pins: [{key, releaseId}], note, fallback?}
 //	DELETE /pins/{key}
 //	GET    /blocklist?key=&source=&q=&limit=&offset=
 //	POST   /blocklist {releaseId, key, reason, name, indexer}
