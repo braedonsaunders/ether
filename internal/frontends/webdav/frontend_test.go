@@ -8,8 +8,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"runtime"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
@@ -349,5 +352,112 @@ func TestRegisteredRoutesMatchMountedRouter(t *testing.T) {
 	routes := inst.(frontend.RouteSource).Routes()
 	if !slices.Equal(got, routes) || len(routes) != 4 {
 		t.Fatalf("inventory=%v routes=%v", got, routes)
+	}
+}
+
+func TestResolveCachesNamesByViewerAndFreshness(t *testing.T) {
+	fresh := frontend.PageFreshness{Catalog: 1}
+	var scans int
+	experience := frontendtest.Experience{
+		ViewsFunc: func(context.Context, *frontend.Viewer) ([]frontend.View, error) {
+			return []frontend.View{{ID: "movies", Type: "movie"}}, nil
+		},
+		LibraryItemsFunc: func(_ context.Context, v *frontend.Viewer, _ frontend.Device, _ string, _ frontend.ItemQuery) (frontend.Page, error) {
+			scans++
+			key := frontend.RatingKey(100*v.ID + int64(fresh.Catalog))
+			return frontend.Page{Items: []frontend.Title{{Key: key, Type: "movie", Title: "Film"}}, Total: 1}, nil
+		},
+	}
+	i := &instance{host: frontend.Host{Experience: experience, PageFreshness: func() frontend.PageFreshness { return fresh }}}
+	req := httptest.NewRequest(http.MethodHead, "/Movies/Film/Film.mkv", nil)
+	check := func(viewer int64, want frontend.RatingKey, wantScans int) {
+		t.Helper()
+		node, err := i.resolve(req, &frontend.Viewer{ID: viewer}, frontend.Device{ID: "device"})
+		if err != nil || node.title.Key != want || scans != wantScans {
+			t.Fatalf("viewer=%d key=%v scans=%d err=%v, want key=%v scans=%d", viewer, node.title.Key, scans, err, want, wantScans)
+		}
+	}
+	check(1, 101, 1)
+	check(1, 101, 1)
+	check(2, 201, 2)
+	fresh.Catalog++
+	check(1, 102, 3)
+}
+
+func TestResolveKeepsIndexAcrossWatchUpdates(t *testing.T) {
+	fresh := frontend.PageFreshness{Catalog: 1}
+	var scans int
+	experience := frontendtest.Experience{
+		ViewsFunc: func(context.Context, *frontend.Viewer) ([]frontend.View, error) {
+			return []frontend.View{{ID: "movies", Type: "movie"}}, nil
+		},
+		LibraryItemsFunc: func(context.Context, *frontend.Viewer, frontend.Device, string, frontend.ItemQuery) (frontend.Page, error) {
+			scans++
+			return frontend.Page{Items: []frontend.Title{{Key: 5, Type: "movie", Title: "Film"}}, Total: 1}, nil
+		},
+	}
+	i := &instance{host: frontend.Host{Experience: experience, PageFreshness: func() frontend.PageFreshness { return fresh }}}
+	req := httptest.NewRequest(http.MethodHead, "/Movies/Film/Film.mkv", nil)
+	resolve := func() {
+		t.Helper()
+		if node, err := i.resolve(req, &frontend.Viewer{ID: 1}, frontend.Device{ID: "device"}); err != nil || node.title.Key != 5 {
+			t.Fatalf("key=%v err=%v", node.title.Key, err)
+		}
+	}
+	resolve()
+	// Playing and favouriting titles, and new artwork, do not rename anything.
+	fresh.Watch++
+	fresh.Favorite++
+	fresh.Images++
+	resolve()
+	if scans != 1 {
+		t.Fatalf("library scanned %d times", scans)
+	}
+	fresh.Catalog++
+	resolve()
+	if scans != 2 {
+		t.Fatalf("catalogue change did not rescan: %d", scans)
+	}
+}
+
+func TestResolveSharesOneColdScan(t *testing.T) {
+	var scans atomic.Int32
+	started, release := make(chan struct{}), make(chan struct{})
+	experience := frontendtest.Experience{
+		ViewsFunc: func(context.Context, *frontend.Viewer) ([]frontend.View, error) {
+			return []frontend.View{{ID: "movies", Type: "movie"}}, nil
+		},
+		LibraryItemsFunc: func(context.Context, *frontend.Viewer, frontend.Device, string, frontend.ItemQuery) (frontend.Page, error) {
+			if scans.Add(1) == 1 {
+				close(started)
+			}
+			<-release
+			return frontend.Page{Items: []frontend.Title{{Key: 5, Type: "movie", Title: "Film"}}, Total: 1}, nil
+		},
+	}
+	i := &instance{host: frontend.Host{Experience: experience, PageFreshness: func() frontend.PageFreshness { return frontend.PageFreshness{} }}}
+	var wg sync.WaitGroup
+	lookup := func(path string, found bool) {
+		defer wg.Done()
+		req := httptest.NewRequest(http.MethodHead, path, nil)
+		if _, err := i.resolve(req, &frontend.Viewer{ID: 1}, frontend.Device{ID: "device"}); (err == nil) != found {
+			t.Errorf("%s: err=%v", path, err)
+		}
+	}
+	wg.Add(1)
+	go lookup("/Movies/Film", true)
+	<-started
+	for n := 0; n < 8; n++ {
+		wg.Add(2)
+		go lookup("/Movies/Film", true)
+		go lookup("/Movies/._Film", false)
+	}
+	for n := 0; n < 100; n++ {
+		runtime.Gosched()
+	}
+	close(release)
+	wg.Wait()
+	if got := scans.Load(); got != 1 {
+		t.Fatalf("concurrent lookups scanned the library %d times", got)
 	}
 }

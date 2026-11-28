@@ -10,10 +10,13 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/clientnet"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/lru"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
+	"golang.org/x/sync/singleflight"
 )
 
 type Frontend struct{}
@@ -54,6 +57,10 @@ func (i *instance) registerRoutes() error {
 type instance struct {
 	host   frontend.Host
 	router *route.Router
+	pathMu sync.Mutex
+	paths  *lru.Cache[pathIndexKey, map[string]resource]
+	// pathBuilds shares one library scan between concurrent lookups.
+	pathBuilds singleflight.Group
 }
 
 func (i *instance) Handler() http.Handler {
