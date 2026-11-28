@@ -282,3 +282,34 @@ func TestObserveStateUsesLivePlayIndex(t *testing.T) {
 		}
 	}
 }
+
+func TestSnapshotProvidersSkipsZeroDeltaDays(t *testing.T) {
+	ctx := context.Background()
+	db := store.OpenTest(t)
+	now := time.Date(2026, 10, 19, 12, 0, 0, 0, time.UTC)
+	s := New(db, Options{Now: func() time.Time { return now }})
+	defer s.Close(ctx)
+
+	provider := usenet.ProviderStats{ID: "primary"}
+	sample := func(wantRows int, wantBytes int64) {
+		t.Helper()
+		if err := s.SnapshotProviders(ctx, []usenet.ProviderStats{provider}); err != nil {
+			t.Fatal(err)
+		}
+		var rows int
+		var bytes int64
+		if err := db.QueryRowContext(ctx, `SELECT COUNT(*),COALESCE(SUM(bytes),0) FROM stats_provider_days`).Scan(&rows, &bytes); err != nil {
+			t.Fatal(err)
+		}
+		if rows != wantRows || bytes != wantBytes {
+			t.Fatalf("provider days: got %d rows and %d bytes, want %d rows and %d bytes", rows, bytes, wantRows, wantBytes)
+		}
+	}
+	sample(0, 0)
+	provider.Bytes = 100
+	sample(1, 100)
+	now = now.AddDate(0, 0, 1)
+	sample(1, 100)
+	provider.Bytes = 120
+	sample(2, 120)
+}
