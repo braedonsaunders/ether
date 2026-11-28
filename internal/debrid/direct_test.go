@@ -18,6 +18,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/egress"
 	"github.com/braedonsaunders/ether/internal/safefetch"
 )
 
@@ -115,6 +116,11 @@ func newDirectRig(t *testing.T, cfg config.Debrid) *directRig {
 		}
 	}))
 	t.Cleanup(r.addon.Close)
+	// Isolate this fixture from ambient HTTP_PROXY settings. With routing
+	// enabled but Stremio disabled, egress explicitly chooses direct.
+	previousEgress := egress.Current()
+	egress.Set(egress.Policy{Enabled: true})
+	t.Cleanup(func() { egress.Set(previousEgress) })
 	guard := &safefetch.Guard{
 		LookupIP: func(_ context.Context, host string) ([]netip.Addr, error) {
 			switch host {

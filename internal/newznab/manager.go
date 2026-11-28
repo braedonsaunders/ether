@@ -21,6 +21,12 @@ import (
 // them within their budgets. It implements core.Indexer so the
 // resolver can treat the fleet as one indexer; FetchNZB routes by
 // the release's Indexer name.
+type searchOutcome struct {
+	results []core.Release
+	err     error
+	skipped bool
+}
+
 type Manager struct {
 	events eventBus
 	db     *sql.DB
@@ -321,6 +327,53 @@ func (m *Manager) SearchRescueWith(ctx context.Context, req core.SearchRequest, 
 // soon as that indexer answers (concurrently, from its own goroutine), so
 // callers can start follow-up work, such as debrid cache checks, before
 // the slowest indexer is done.
+func classifySearchOutcomes(ctx context.Context, outcomes []searchOutcome) ([]core.Release, error) {
+	var errs []error
+	var firstNonBudgetErr error
+	eligible, budgetErrors := 0, 0
+	anySuccessfulEmpty := false
+	seen := map[string]int{}
+	var merged []core.Release
+	for _, s := range outcomes {
+		if s.skipped {
+			continue
+		}
+		eligible++
+		if s.err != nil {
+			core.NoteSearchIncomplete(ctx)
+			errs = append(errs, s.err)
+			if errors.Is(s.err, core.ErrBudgetExhausted) {
+				budgetErrors++
+			} else if firstNonBudgetErr == nil {
+				firstNonBudgetErr = s.err
+			}
+		} else if len(s.results) == 0 {
+			anySuccessfulEmpty = true
+		}
+		for _, r := range s.results {
+			key := mergeDedupeKey(r)
+			if idx, ok := seen[key]; ok {
+				foldDuplicate(&merged[idx], r)
+				continue
+			}
+			seen[key] = len(merged)
+			merged = append(merged, r)
+		}
+	}
+	if len(merged) == 0 && len(errs) > 0 {
+		if eligible > 0 && budgetErrors == eligible {
+			return nil, fmt.Errorf("all indexers: %w", core.ErrBudgetExhausted)
+		}
+		if firstNonBudgetErr != nil {
+			return nil, firstNonBudgetErr
+		}
+		if anySuccessfulEmpty {
+			return nil, fmt.Errorf("indexer coverage incomplete: %w", core.ErrSourceUnavailable)
+		}
+	}
+	return merged, nil
+}
+
 func (m *Manager) SearchWith(ctx context.Context, req core.SearchRequest, arrived func([]core.Release)) ([]core.Release, error) {
 	clients := m.Clients()
 	ctx = m.reuseWarmSearch(ctx, req, clients)
@@ -382,9 +435,6 @@ func (m *Manager) SearchWith(ctx context.Context, req core.SearchRequest, arrive
 	wg.Wait()
 	timings := make([]SearchTiming, 0, len(clients))
 	for i, s := range slots {
-		if missingAnswer(s.err) {
-			core.NoteSearchIncomplete(ctx)
-		}
 		if !s.skipped {
 			label := clients[i].Name()
 			e := ""
@@ -397,16 +447,13 @@ func (m *Manager) SearchWith(ctx context.Context, req core.SearchRequest, arrive
 	m.searchTimingMu.Lock()
 	m.searchTimings = timings
 	m.searchTimingMu.Unlock()
-	seen := map[string]int{}
-	var merged []core.Release
-	var errs []error
-	anySearched := false
+	outcomes := make([]searchOutcome, len(slots))
 	purpose := usagePurpose(ctx)
 	day := time.Now().UTC().Format("2006-01-02")
 	for i, s := range slots {
 		shareKey := clients[i].Name() + "|" + purpose
+		outcomes[i] = searchOutcome{results: s.results, err: s.err, skipped: s.skipped}
 		if s.err != nil {
-			errs = append(errs, s.err)
 			if errors.Is(s.err, errSpeculativeShare) {
 				if m.shouldLogSpeculativeShare(shareKey, day) {
 					m.log.Debug("indexer search failed", "indexer", clients[i].Name(), "err", s.err)
@@ -417,38 +464,8 @@ func (m *Manager) SearchWith(ctx context.Context, req core.SearchRequest, arrive
 		} else if !s.skipped {
 			m.clearSpeculativeShareLog(shareKey)
 		}
-		if !s.skipped {
-			anySearched = true
-		}
-		for _, r := range s.results {
-			key := mergeDedupeKey(r)
-			if idx, ok := seen[key]; ok {
-				foldDuplicate(&merged[idx], r)
-				continue
-			}
-			seen[key] = len(merged)
-			merged = append(merged, r)
-		}
 	}
-	if len(merged) == 0 && len(errs) > 0 {
-		allBudget := true
-		for _, e := range errs {
-			if !errors.Is(e, core.ErrBudgetExhausted) {
-				allBudget = false
-			}
-		}
-		if allBudget {
-			return nil, fmt.Errorf("all indexers: %w", core.ErrBudgetExhausted)
-		}
-		if !anySearched && len(clients) > 0 {
-			return nil, errs[0]
-		}
-		if anySearched {
-			// Some indexers errored and none returned results.
-			return nil, errs[0]
-		}
-	}
-	return merged, nil
+	return classifySearchOutcomes(ctx, outcomes)
 }
 
 // foldDuplicate adds r, a duplicate of winner, to winner's Fallbacks. When
