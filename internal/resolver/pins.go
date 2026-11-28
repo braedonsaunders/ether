@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -91,7 +92,7 @@ func (s *Service) Pin(ctx context.Context, key core.RatingKey, titleName string,
 		}
 	}
 	s.con.mu.Lock()
-	s.con.pins[key] = p
+	s.con.setPinLocked(p)
 	s.con.mu.Unlock()
 	s.InvalidateDetailVariants()
 	s.notifyPin(key)
@@ -103,7 +104,7 @@ func (s *Service) Pin(ctx context.Context, key core.RatingKey, titleName string,
 func (s *Service) Unpin(ctx context.Context, key core.RatingKey) (bool, error) {
 	s.con.mu.Lock()
 	prev, had := s.con.pins[key]
-	delete(s.con.pins, key)
+	s.con.deletePinLocked(key)
 	s.con.mu.Unlock()
 	if had {
 		s.InvalidateDetailVariants()
@@ -185,6 +186,7 @@ func (s *Service) loadPins(ctx context.Context) {
 	}
 	defer rows.Close()
 	pins := map[core.RatingKey]Pin{}
+	byRelease := map[string][]core.RatingKey{}
 	for rows.Next() {
 		p, err := scanPin(rows)
 		if err != nil {
@@ -192,12 +194,13 @@ func (s *Service) loadPins(ctx context.Context) {
 			continue
 		}
 		pins[p.TitleKey] = p
+		byRelease[p.Release.ID] = append(byRelease[p.Release.ID], p.TitleKey)
 	}
 	if rows.Err() != nil {
 		return
 	}
 	s.con.mu.Lock()
-	s.con.pins = pins
+	s.con.pins, s.con.pinsByRelease = pins, byRelease
 	s.con.mu.Unlock()
 }
 
@@ -210,12 +213,36 @@ func (s *Service) reloadPin(ctx context.Context, key core.RatingKey) {
 	s.con.mu.Lock()
 	switch {
 	case err == nil:
-		s.con.pins[key] = p
+		s.con.setPinLocked(p)
 	case errors.Is(err, sql.ErrNoRows):
-		delete(s.con.pins, key) // unpinned on another node
+		s.con.deletePinLocked(key) // unpinned on another node
 	}
 	s.con.mu.Unlock()
 	s.InvalidateDetailVariants()
+}
+
+// setPinLocked makes p its title's pin, replacing any earlier one in both
+// pins and pinsByRelease. c.mu must be held.
+func (c *consoleState) setPinLocked(p Pin) {
+	c.deletePinLocked(p.TitleKey)
+	c.pins[p.TitleKey] = p
+	c.pinsByRelease[p.Release.ID] = append(c.pinsByRelease[p.Release.ID], p.TitleKey)
+}
+
+// deletePinLocked removes a title's pin from pins and pinsByRelease. c.mu
+// must be held.
+func (c *consoleState) deletePinLocked(key core.RatingKey) {
+	p, ok := c.pins[key]
+	if !ok {
+		return
+	}
+	delete(c.pins, key)
+	keys := slices.DeleteFunc(c.pinsByRelease[p.Release.ID], func(k core.RatingKey) bool { return k == key })
+	if len(keys) == 0 {
+		delete(c.pinsByRelease, p.Release.ID)
+	} else {
+		c.pinsByRelease[p.Release.ID] = keys
+	}
 }
 
 // notePin records the outcome of trying a title's pin, when releaseID is

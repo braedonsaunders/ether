@@ -101,8 +101,11 @@ type rememberedRelease struct {
 // from the database; remembered releases fill blocklist metadata and let
 // the owner act on a search result by id.
 type consoleState struct {
-	mu            sync.Mutex
-	pins          map[core.RatingKey]Pin
+	mu   sync.Mutex
+	pins map[core.RatingKey]Pin
+	// pinsByRelease lists the titles pinned to each release. It changes
+	// with pins, under mu, through setPinLocked and deletePinLocked.
+	pinsByRelease map[string][]core.RatingKey
 	viewerChoices map[viewerChoiceKey]ViewerChoice
 	recent        map[string]rememberedRelease
 	order         []string
@@ -116,6 +119,7 @@ type consoleState struct {
 
 func (c *consoleState) init(opts Options) {
 	c.pins = map[core.RatingKey]Pin{}
+	c.pinsByRelease = map[string][]core.RatingKey{}
 	c.viewerChoices = map[viewerChoiceKey]ViewerChoice{}
 	c.recent = map[string]rememberedRelease{}
 	c.checks = map[string]HealthResult{}
@@ -177,10 +181,9 @@ func (s *Service) LookupReleaseMeta(id string) (core.Release, core.RatingKey, bo
 	if r, ok := c.recent[id]; ok {
 		return r.rel, r.titleKey, true
 	}
-	for _, p := range c.pins {
-		if p.Release.ID == id {
-			return p.Release, p.TitleKey, true
-		}
+	if keys := c.pinsByRelease[id]; len(keys) > 0 {
+		p := c.pins[keys[0]]
+		return p.Release, p.TitleKey, true
 	}
 	return core.Release{}, 0, false
 }
