@@ -834,12 +834,7 @@ func (s *sharedCache) evictTarget(id string, expire, watermarked bool, need int6
 	return more, reclaimed, unlinkErr
 }
 func (s *sharedCache) heartbeat() {
-	s.c.mu.Lock()
-	batchExpired := s.c.batchBytes > 0 && s.c.now().Sub(s.c.batchAt) >= headroomRefreshEvery
-	s.c.mu.Unlock()
-	if batchExpired {
-		s.c.releaseBatch()
-	}
+	s.c.releaseBatchIf("", true)
 	ctxGC, stopGC := s.context()
 	_, gcErr := s.db.ExecContext(ctxGC, `DELETE FROM segcache_writes WHERE expires<=`+s.nowSQL())
 	stopGC()
