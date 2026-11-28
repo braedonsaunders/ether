@@ -114,9 +114,17 @@ func (s *Service) rebindOfflineDownload(ctx context.Context, tx *sql.Tx, u *core
 			return core.DownloadLimitDecision{}, err
 		}
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE safety_offline_download_grants SET release_id=?, etag=?, day=? WHERE user_id=? AND receipt=? AND etag=?`,
-		binding.Release, binding.ETag, day, u.ID, receipt, old.ETag); err != nil {
+	result, err := tx.ExecContext(ctx, `UPDATE safety_offline_download_grants SET release_id=?, etag=?, day=? WHERE user_id=? AND receipt=? AND etag=?`,
+		binding.Release, binding.ETag, day, u.ID, receipt, old.ETag)
+	if err != nil {
 		return core.DownloadLimitDecision{}, err
+	}
+	updated, err := result.RowsAffected()
+	if err != nil {
+		return core.DownloadLimitDecision{}, err
+	}
+	if updated != 1 {
+		return core.DownloadLimitDecision{}, core.ErrSourceChanged
 	}
 	if err := tx.Commit(); err != nil {
 		return core.DownloadLimitDecision{}, err
