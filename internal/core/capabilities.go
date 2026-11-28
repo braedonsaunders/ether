@@ -104,8 +104,11 @@ type DownloadLimitPolicy interface {
 }
 
 // OfflineDownloadBinding identifies bytes already admitted for an offline grant.
+// VersionID is the version the viewer asked for, empty for Auto. Day is the
+// UTC day of the usage row the receipt was charged on, set by the store and
+// empty for receipts admitted before it was recorded.
 type OfflineDownloadBinding struct {
-	Release, VersionID, ETag string
+	Release, VersionID, ETag, Day string
 }
 
 // DownloadAccessPolicy exposes the optional AllowDownloads capability.

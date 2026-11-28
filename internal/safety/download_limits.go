@@ -25,6 +25,9 @@ func init() {
 		);
 	`)
 	store.RegisterViewerTable("safety", "safety_offline_download_grants", "user_id", store.ViewerMergeDrop)
+	// The UTC day of the usage row a grant was charged on, so a rebind
+	// reconciles that row. Empty on grants admitted before this column.
+	store.Register("safety", 5, `ALTER TABLE safety_offline_download_grants ADD COLUMN day TEXT NOT NULL DEFAULT '';`)
 }
 
 var _ core.DownloadLimitPolicy = (*Service)(nil)

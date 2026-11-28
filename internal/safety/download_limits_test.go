@@ -2,6 +2,9 @@ package safety
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"math"
 	"testing"
 	"time"
 
@@ -197,7 +200,7 @@ func TestOfflineDownloadSharesReservationAcrossReset(t *testing.T) {
 	binding := core.OfflineDownloadBinding{Release: "release", VersionID: "version", ETag: `"original"`}
 	grant := func() {
 		t.Helper()
-		if decision, err := s.AdmitOfflineDownload(ctx, viewer, title, "receipt", binding, 20); err != nil || !decision.Allowed {
+		if decision, err := s.AdmitOfflineDownload(ctx, viewer, title, "receipt", binding, "", 20); err != nil || !decision.Allowed {
 			t.Fatalf("grant = %+v, %v", decision, err)
 		}
 	}
@@ -208,10 +211,397 @@ func TestOfflineDownloadSharesReservationAcrossReset(t *testing.T) {
 	}
 	now = now.AddDate(0, 0, 1)
 	grant()
-	if got, err := s.OfflineDownloadReceipt(ctx, viewer, "receipt"); err != nil || got != binding {
+	if got, err := s.OfflineDownloadReceipt(ctx, viewer, "receipt"); err != nil || got.Release != binding.Release || got.VersionID != binding.VersionID || got.ETag != binding.ETag || got.Day != "2026-11-25" {
 		t.Fatalf("replayed binding = %+v, %v", got, err)
 	}
 	if decision := s.AdmitDownload(ctx, viewer, other, 10); !decision.Allowed {
 		t.Fatalf("renewing the ticket consumed the next day's quota: %+v", decision)
+	}
+}
+
+// An unpinned receipt whose release went bad moves to a replacement file. Its
+// title stays charged once, against the usage row of the day it was admitted.
+func TestOfflineDownloadRebindChargesOnce(t *testing.T) {
+	ctx := context.Background()
+	db := store.OpenTest(t)
+	s, err := New(ctx, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 11, 25, 23, 0, 0, 0, time.UTC)
+	s.now = func() time.Time { return now }
+	s.SetDownloadDefaults(func() core.DownloadAllowance {
+		return core.DownloadAllowance{LimitUnit: "gb", LimitAmount: 1, LimitPeriod: "day"}
+	})
+	viewer := &core.User{ID: 2}
+	title := core.MovieKey(101)
+	usage := func(day string) (bytes, offline int64) {
+		t.Helper()
+		if err := db.QueryRowContext(ctx, `SELECT bytes, offline_bytes FROM safety_download_usage WHERE user_id=? AND day=? AND item_key=?`, viewer.ID, day, int64(title)).Scan(&bytes, &offline); err != nil {
+			t.Fatalf("usage row %s: %v", day, err)
+		}
+		return bytes, offline
+	}
+	rows := func() int {
+		t.Helper()
+		var n int
+		if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM safety_download_usage WHERE user_id=?`, viewer.ID).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	admit := func(receipt string, b core.OfflineDownloadBinding, expected string, size int64) (core.DownloadLimitDecision, error) {
+		t.Helper()
+		return s.AdmitOfflineDownload(ctx, viewer, title, receipt, b, expected, size)
+	}
+	receipt := func(name string) core.OfflineDownloadBinding {
+		t.Helper()
+		b, err := s.OfflineDownloadReceipt(ctx, viewer, name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+
+	first := core.OfflineDownloadBinding{Release: "r1", ETag: `"e1"`}
+	if d, err := admit("receipt", first, "", 100); err != nil || !d.Allowed {
+		t.Fatalf("first grant = %+v, %v", d, err)
+	}
+	old := receipt("receipt")
+	if old.Day != "2026-11-25" || old.VersionID != "" || old.ETag != `"e1"` {
+		t.Fatalf("new receipt = %+v, want unpinned and dated by its UTC admission day", old)
+	}
+
+	// Same day: the replacement takes over the receipt without a new charge.
+	second := old
+	second.Release, second.ETag = "r2", `"e2"`
+	if d, err := admit("receipt", second, `"e1"`, 100); err != nil || !d.Allowed {
+		t.Fatalf("same-day rebind = %+v, %v", d, err)
+	}
+	if got := receipt("receipt"); got != second {
+		t.Fatalf("rebound receipt = %+v, want %+v", got, second)
+	}
+	if b, o := usage("2026-11-25"); rows() != 1 || b != 100 || o != 100 {
+		t.Fatalf("same-day rebind usage = %d/%d over %d rows, want one row of 100", b, o, rows())
+	}
+
+	// A stale expected ETag and a replay of the replaced file both lose.
+	stale := second
+	stale.Release, stale.ETag = "r3", `"e3"`
+	if _, err := admit("receipt", stale, `"e1"`, 100); !errors.Is(err, core.ErrSourceChanged) {
+		t.Fatalf("stale rebind err = %v, want ErrSourceChanged", err)
+	}
+	if _, err := admit("receipt", first, "", 100); !errors.Is(err, core.ErrSourceChanged) {
+		t.Fatalf("replay of the replaced file err = %v, want ErrSourceChanged", err)
+	}
+
+	// After UTC midnight a replacement no larger than the charge stays on
+	// the row its receipt was charged on: the title is not charged again.
+	now = time.Date(2026, 11, 26, 0, 30, 0, 0, time.UTC)
+	third := second
+	third.Release, third.ETag = "r3", `"e3"`
+	if d, err := admit("receipt", third, `"e2"`, 100); err != nil || !d.Allowed {
+		t.Fatalf("next-day rebind = %+v, %v", d, err)
+	}
+	if got := receipt("receipt"); got != third {
+		t.Fatalf("next-day rebind receipt = %+v, want %+v", got, third)
+	}
+	if b, o := usage("2026-11-25"); rows() != 1 || b != 100 || o != 100 {
+		t.Fatalf("next-day rebind usage = %d/%d over %d rows, want one row of 100", b, o, rows())
+	}
+
+	// Another receipt for the title makes today's row. A larger replacement
+	// on yesterday's receipt is admitted in today's period, on that row, and
+	// the receipt moves to it; yesterday's row keeps its charge.
+	if d, err := admit("other", core.OfflineDownloadBinding{Release: "r9", ETag: `"e9"`}, "", 200); err != nil || !d.Allowed {
+		t.Fatalf("next-day grant = %+v, %v", d, err)
+	}
+	fourth := third
+	fourth.Release, fourth.ETag, fourth.Day = "r4", `"e4"`, "2026-11-26"
+	if d, err := admit("receipt", fourth, `"e3"`, 300); err != nil || !d.Allowed {
+		t.Fatalf("larger next-day rebind = %+v, %v", d, err)
+	}
+	if got := receipt("receipt"); got != fourth {
+		t.Fatalf("larger next-day rebind receipt = %+v, want %+v", got, fourth)
+	}
+	if b, o := usage("2026-11-25"); b != 100 || o != 100 {
+		t.Fatalf("yesterday's row = %d/%d, want 100 kept", b, o)
+	}
+	if b, o := usage("2026-11-26"); rows() != 2 || b != 300 || o != 300 {
+		t.Fatalf("today's row = %d/%d over %d rows, want both raised to 300 on the shared row", b, o, rows())
+	}
+
+	// A smaller replacement refunds nothing.
+	fifth := fourth
+	fifth.Release, fifth.ETag = "r5", `"e5"`
+	if d, err := admit("receipt", fifth, `"e4"`, 50); err != nil || !d.Allowed {
+		t.Fatalf("smaller rebind = %+v, %v", d, err)
+	}
+	if b, o := usage("2026-11-26"); b != 300 || o != 300 {
+		t.Fatalf("smaller rebind usage = %d/%d, want 300 kept", b, o)
+	}
+
+	// Growth past the current period's GB limit is refused and leaves the
+	// receipt as it was.
+	over := fifth
+	over.Release, over.ETag = "r6", `"e6"`
+	d, err := admit("receipt", over, `"e5"`, 1<<30+200)
+	if err != nil || d.Allowed || d.Unit != "gb" || !d.ResetAt.Equal(time.Date(2026, 11, 27, 0, 0, 0, 0, time.UTC)) {
+		t.Fatalf("over-cap rebind = %+v, %v", d, err)
+	}
+	if got := receipt("receipt"); got != fifth {
+		t.Fatalf("refused rebind changed the receipt to %+v", got)
+	}
+	if b, _ := usage("2026-11-26"); b != 300 {
+		t.Fatalf("refused rebind charged %d", b)
+	}
+}
+
+// Growth on a receipt from an earlier period is admitted against the current
+// period and recorded there, so it cannot spend a period's GB cap twice.
+func TestOfflineDownloadRebindAcrossResetUsesCurrentPeriod(t *testing.T) {
+	const mib = 1 << 20
+	setup := func(t *testing.T, sizes ...int64) (func() string, func(string, core.OfflineDownloadBinding, string, int64) (core.DownloadLimitDecision, error), func(string) core.OfflineDownloadBinding) {
+		t.Helper()
+		ctx := context.Background()
+		db := store.OpenTest(t)
+		s, err := New(ctx, db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		now := time.Date(2026, 11, 25, 22, 0, 0, 0, time.UTC)
+		s.now = func() time.Time { return now }
+		s.SetDownloadDefaults(func() core.DownloadAllowance {
+			return core.DownloadAllowance{LimitUnit: "gb", LimitAmount: 1, LimitPeriod: "day"}
+		})
+		viewer := &core.User{ID: 2}
+		admit := func(receipt string, b core.OfflineDownloadBinding, expected string, size int64) (core.DownloadLimitDecision, error) {
+			t.Helper()
+			title := core.MovieKey(int64(100 + receipt[0]))
+			return s.AdmitOfflineDownload(ctx, viewer, title, receipt, b, expected, size)
+		}
+		receipt := func(name string) core.OfflineDownloadBinding {
+			t.Helper()
+			b, err := s.OfflineDownloadReceipt(ctx, viewer, name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return b
+		}
+		usage := func() string {
+			t.Helper()
+			rows, err := db.QueryContext(ctx, `SELECT day, item_key, bytes, offline_bytes FROM safety_download_usage WHERE user_id=? ORDER BY day, item_key`, viewer.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer rows.Close()
+			var out string
+			for rows.Next() {
+				var day string
+				var item, bytes, offline int64
+				if err := rows.Scan(&day, &item, &bytes, &offline); err != nil {
+					t.Fatal(err)
+				}
+				out += fmt.Sprintf("%s/%d=%d/%d ", day, item, bytes, offline)
+			}
+			if err := rows.Err(); err != nil {
+				t.Fatal(err)
+			}
+			return out
+		}
+		for n, size := range sizes {
+			name := string(rune('a' + n))
+			if d, err := admit(name, core.OfflineDownloadBinding{Release: name + "1", ETag: `"` + name + `1"`}, "", size); err != nil || !d.Allowed {
+				t.Fatalf("grant %s = %+v, %v", name, d, err)
+			}
+		}
+		now = time.Date(2026, 11, 26, 0, 30, 0, 0, time.UTC)
+		return usage, admit, receipt
+	}
+	rebind := func(receipt core.OfflineDownloadBinding, release string) core.OfflineDownloadBinding {
+		receipt.Release, receipt.ETag = release, `"`+release+`"`
+		return receipt
+	}
+	refused := func(t *testing.T, d core.DownloadLimitDecision, err error) {
+		t.Helper()
+		if err != nil || d.Allowed || d.Unit != "gb" || !d.ResetAt.Equal(time.Date(2026, 11, 27, 0, 0, 0, 0, time.UTC)) {
+			t.Fatalf("decision = %+v, %v; want refused until the next UTC day", d, err)
+		}
+	}
+
+	t.Run("growth spends today's cap", func(t *testing.T) {
+		usage, admit, receipt := setup(t, 256*mib)
+		old := receipt("a")
+		next := rebind(old, "a2")
+		if d, err := admit("a", next, old.ETag, 1<<30); err != nil || !d.Allowed {
+			t.Fatalf("rebind = %+v, %v", d, err)
+		}
+		next.Day = "2026-11-26"
+		if got := receipt("a"); got != next {
+			t.Fatalf("receipt = %+v, want %+v", got, next)
+		}
+		if got, want := usage(), fmt.Sprintf("2026-11-25/%d=%d/%d 2026-11-26/%d=%d/%d ", int64(core.MovieKey(197)), 256*mib, 256*mib, int64(core.MovieKey(197)), 1<<30, 1<<30); got != want {
+			t.Fatalf("usage = %s, want %s", got, want)
+		}
+		before := usage()
+		d, err := admit("d", core.OfflineDownloadBinding{Release: "d1", ETag: `"d1"`}, "", 1<<30)
+		refused(t, d, err)
+		if got := usage(); got != before {
+			t.Fatalf("refused grant changed usage to %s", got)
+		}
+	})
+
+	t.Run("replacement larger than the cap", func(t *testing.T) {
+		usage, admit, receipt := setup(t, 100)
+		old, before := receipt("a"), usage()
+		d, err := admit("a", rebind(old, "a2"), old.ETag, 1<<30+50)
+		refused(t, d, err)
+		if got := receipt("a"); got != old {
+			t.Fatalf("refused rebind changed the receipt to %+v", got)
+		}
+		if got := usage(); got != before {
+			t.Fatalf("refused rebind changed usage from %s to %s", before, got)
+		}
+	})
+
+	t.Run("earlier receipts share today's cap", func(t *testing.T) {
+		usage, admit, receipt := setup(t, 100, 100)
+		a, b := receipt("a"), receipt("b")
+		if d, err := admit("a", rebind(a, "a2"), a.ETag, 1<<30); err != nil || !d.Allowed {
+			t.Fatalf("first rebind = %+v, %v", d, err)
+		}
+		before := usage()
+		d, err := admit("b", rebind(b, "b2"), b.ETag, 1<<30)
+		refused(t, d, err)
+		if got := receipt("b"); got != b {
+			t.Fatalf("refused rebind changed the receipt to %+v", got)
+		}
+		if got := usage(); got != before {
+			t.Fatalf("refused rebind changed usage from %s to %s", before, got)
+		}
+	})
+}
+
+// A replacement whose reported length would overflow the same-period GB sum is
+// refused like any other growth past the cap.
+func TestOfflineDownloadRebindRefusesOversizedGrowth(t *testing.T) {
+	ctx := context.Background()
+	db := store.OpenTest(t)
+	s, err := New(ctx, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.now = func() time.Time { return time.Date(2026, 11, 25, 12, 0, 0, 0, time.UTC) }
+	s.SetDownloadDefaults(func() core.DownloadAllowance {
+		return core.DownloadAllowance{LimitUnit: "gb", LimitAmount: 1, LimitPeriod: "day"}
+	})
+	viewer := &core.User{ID: 2}
+	title := core.MovieKey(101)
+	if d, err := s.AdmitOfflineDownload(ctx, viewer, core.MovieKey(102), "other", core.OfflineDownloadBinding{Release: "o1", ETag: `"o1"`}, "", 200); err != nil || !d.Allowed {
+		t.Fatalf("other grant = %+v, %v", d, err)
+	}
+	if d, err := s.AdmitOfflineDownload(ctx, viewer, title, "receipt", core.OfflineDownloadBinding{Release: "r1", ETag: `"e1"`}, "", 100); err != nil || !d.Allowed {
+		t.Fatalf("first grant = %+v, %v", d, err)
+	}
+	old, err := s.OfflineDownloadReceipt(ctx, viewer, "receipt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	usage := func() string {
+		t.Helper()
+		var n int
+		var bytes, offline int64
+		if err := db.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(SUM(bytes),0), COALESCE(SUM(offline_bytes),0) FROM safety_download_usage WHERE user_id=?`, viewer.ID).Scan(&n, &bytes, &offline); err != nil {
+			t.Fatal(err)
+		}
+		return fmt.Sprintf("%d rows %d/%d", n, bytes, offline)
+	}
+	before := usage()
+	next := old
+	next.Release, next.ETag = "r2", `"e2"`
+	d, err := s.AdmitOfflineDownload(ctx, viewer, title, "receipt", next, old.ETag, math.MaxInt64)
+	if err != nil || d.Allowed || d.Unit != "gb" {
+		t.Fatalf("oversized rebind = %+v, %v; want refused", d, err)
+	}
+	if got, err := s.OfflineDownloadReceipt(ctx, viewer, "receipt"); err != nil || got != old {
+		t.Fatalf("refused rebind changed the receipt to %+v, %v", got, err)
+	}
+	if got := usage(); got != before {
+		t.Fatalf("refused rebind changed usage from %s to %s", before, got)
+	}
+}
+
+// Two retries of one receipt that both found its release bad: the first
+// rebinds, the second is idempotent when it opened the same replacement and
+// loses otherwise. Only the first reconciles usage.
+func TestOfflineDownloadCompetingRebinds(t *testing.T) {
+	ctx := context.Background()
+	db := store.OpenTest(t)
+	s, err := New(ctx, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.now = func() time.Time { return time.Date(2026, 11, 25, 12, 0, 0, 0, time.UTC) }
+	viewer := &core.User{ID: 2}
+	title := core.MovieKey(101)
+	if d, err := s.AdmitOfflineDownload(ctx, viewer, title, "receipt", core.OfflineDownloadBinding{Release: "r1", ETag: `"e1"`}, "", 100); err != nil || !d.Allowed {
+		t.Fatalf("first grant = %+v, %v", d, err)
+	}
+	old, err := s.OfflineDownloadReceipt(ctx, viewer, "receipt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	winner, loser := old, old
+	winner.Release, winner.ETag = "r2", `"e2"`
+	loser.Release, loser.ETag = "r3", `"e3"`
+	if d, err := s.AdmitOfflineDownload(ctx, viewer, title, "receipt", winner, `"e1"`, 150); err != nil || !d.Allowed {
+		t.Fatalf("winner = %+v, %v", d, err)
+	}
+	if _, err := s.AdmitOfflineDownload(ctx, viewer, title, "receipt", loser, `"e1"`, 150); !errors.Is(err, core.ErrSourceChanged) {
+		t.Fatalf("loser err = %v, want ErrSourceChanged", err)
+	}
+	if d, err := s.AdmitOfflineDownload(ctx, viewer, title, "receipt", winner, `"e1"`, 150); err != nil || !d.Allowed {
+		t.Fatalf("same replacement = %+v, %v", d, err)
+	}
+	var n int
+	var bytes int64
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(SUM(bytes),0) FROM safety_download_usage WHERE user_id=?`, viewer.ID).Scan(&n, &bytes); err != nil || n != 1 || bytes != 150 {
+		t.Fatalf("usage = %d rows, %d bytes, %v; want one row of 150", n, bytes, err)
+	}
+	if got, err := s.OfflineDownloadReceipt(ctx, viewer, "receipt"); err != nil || got != winner {
+		t.Fatalf("receipt = %+v, %v; want %+v", got, err, winner)
+	}
+}
+
+// A pinned receipt and one admitted before receipts carried their day keep
+// exact replay only.
+func TestOfflineDownloadRebindNeedsUnpinnedDatedReceipt(t *testing.T) {
+	ctx := context.Background()
+	db := store.OpenTest(t)
+	s, err := New(ctx, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	viewer := &core.User{ID: 2}
+	title := core.MovieKey(101)
+	if _, err := s.AdmitOfflineDownload(ctx, viewer, title, "pinned", core.OfflineDownloadBinding{Release: "r1", VersionID: "v1", ETag: `"e1"`}, "", 100); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO safety_offline_download_grants(user_id,receipt,release_id,version_id,etag) VALUES(?,?,?,?,?)`, viewer.ID, "legacy", "r1", "", `"e1"`); err != nil {
+		t.Fatal(err)
+	}
+	for _, receipt := range []string{"pinned", "legacy"} {
+		old, err := s.OfflineDownloadReceipt(ctx, viewer, receipt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		next := old
+		next.Release, next.ETag = "r2", `"e2"`
+		if _, err := s.AdmitOfflineDownload(ctx, viewer, title, receipt, next, `"e1"`, 100); !errors.Is(err, core.ErrSourceChanged) {
+			t.Fatalf("%s rebind err = %v, want ErrSourceChanged", receipt, err)
+		}
+		if d, err := s.AdmitOfflineDownload(ctx, viewer, title, receipt, old, "", 100); err != nil || !d.Allowed {
+			t.Fatalf("%s replay = %+v, %v", receipt, d, err)
+		}
 	}
 }

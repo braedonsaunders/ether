@@ -26,6 +26,9 @@ type OfflineDownloadSidecars interface {
 
 type OfflineDownloadSources interface {
 	OpenOfflineDownload(context.Context, *Viewer, *Title, ClientCaps, string, *OriginalPlaybackCapabilities) (*OfflineDownloadSource, error)
+	// ReleaseBlocked reports a positive blocklist mark on a release. A failed
+	// lookup is returned as an error, never as blocked.
+	ReleaseBlocked(context.Context, string) (bool, error)
 }
 
 // OfflineDownloadOpener opens an original without admitting a playback session.
@@ -37,9 +40,12 @@ type OfflineDownloadBinding = core.OfflineDownloadBinding
 
 // OfflineDownloadQuota binds an idempotency receipt and accounts for the
 // original in the same transaction as the shared download quota.
+// AdmitOfflineDownload's expected ETag is empty for a new receipt or a replay.
+// For a rebind it names the receipt's current ETag: an unpinned, dated receipt
+// still bound to it moves to the new binding, with the title charged once.
 type OfflineDownloadQuota interface {
 	OfflineDownloadReceipt(context.Context, *Viewer, string) (OfflineDownloadBinding, error)
-	AdmitOfflineDownload(context.Context, *Viewer, RatingKey, string, OfflineDownloadBinding, int64) (DownloadLimitDecision, error)
+	AdmitOfflineDownload(ctx context.Context, v *Viewer, key RatingKey, receipt string, binding OfflineDownloadBinding, expectedETag string, bytes int64) (DownloadLimitDecision, error)
 	RemainingDailyDownloads(context.Context, *Viewer) (limit, remaining int, ok bool)
 }
 

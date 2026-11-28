@@ -134,7 +134,16 @@ subtitle cache.
 
 Retain the idempotency key with the download. Reposting for the same title
 and version issues a fresh bearer URL for the same bytes and leaves the shared
-quota unchanged, including across a quota reset. `etag` is a required, quoted
+quota unchanged, including across a quota reset. A download first requested
+with no `versionId` or with the menu's Auto entry is not pinned: its grants
+answer with the Auto entry's `versionId` when the menu lists one, and once its
+release has been blocklisted, a repost binds the receipt to another healthy
+file with a new `etag`, if one is available and fits the viewer's limits; the
+client restarts that download at byte 0. A larger file after a quota reset
+counts against the current period. Only the catalogue's Auto selector can
+rebind: any other menu ID pins the download to its file, including an Auto row
+that carries a concrete release and the first row a title with no Auto entry
+selects by default. `etag` is a required, quoted
 strong validator derived from the release, file identity, and size.
 `byteLength` is included when Ether knows the original's size. A range
 response provides the total in `Content-Range` when the grant omits it.

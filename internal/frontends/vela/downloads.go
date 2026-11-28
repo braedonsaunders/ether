@@ -2,6 +2,7 @@ package vela
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"log/slog"
 	"mime"
@@ -222,11 +223,45 @@ func (i *instance) grantDownload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	scope := frontend.VersionScope{Viewer: v, Device: dev, Protocol: "vela", Caps: caps}
-	release := binding.Release
+	listed := func(id string) string {
+		if handles, ok := i.host.VersionHandles.(frontend.ListedVersionHandles); ok {
+			return handles.ListedHandle(scope, k, id)
+		}
+		return ""
+	}
+	// The receipt stores the version the viewer asked for, empty for Auto:
+	// an omitted versionId or the Auto slot's handle, which Vela sends when
+	// the viewer did not pick a version. expectedETag is set only when an
+	// Auto receipt's release has since been blocklisted and the grant
+	// resolves a replacement file.
+	autoHandle := ""
+	if !k.IsPluginKey() {
+		autoHandle = listed(frontend.KindAutoVersionID)
+	}
+	viaAuto := autoHandle != "" && sameVersionHandle(req.VersionID, autoHandle)
+	release, expectedETag := binding.Release, ""
 	if binding.ETag != "" {
-		if req.VersionID != "" && req.VersionID != binding.VersionID {
+		version := binding.VersionID
+		if version == "" {
+			version = listed(binding.Release)
+		}
+		if req.VersionID != "" && !sameVersionHandle(req.VersionID, version) && (binding.VersionID != "" || !viaAuto) {
 			conflict("version_changed")
 			return
+		}
+		if !k.IsPluginKey() {
+			blocked, err := i.host.OfflineDownloads.ReleaseBlocked(ctx, binding.Release)
+			if err != nil {
+				failed("blocklist_lookup_failed", err)
+				return
+			}
+			if blocked && (binding.VersionID != "" || binding.Day == "") {
+				conflict("version_unavailable")
+				return
+			}
+			if blocked {
+				release, expectedETag = "", binding.ETag
+			}
 		}
 	} else if req.VersionID != "" {
 		target, err := i.resolveDownloadVersion(ctx, scope, k, req.VersionID)
@@ -242,7 +277,25 @@ func (i *instance) grantDownload(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		release = target.Release
-		binding.VersionID = req.VersionID
+		if autoHandle == "" || !frontend.IsAutoVersionSelector(target.Release) {
+			binding.VersionID = req.VersionID
+		}
+	}
+	// An Auto receipt answers with the Auto slot's handle when the title
+	// lists one, so the client can resend it before and after a rebind; only
+	// a title confirmed to list no Auto slot answers with the release's own
+	// handle.
+	answerAuto := viaAuto
+	if !answerAuto && binding.VersionID == "" && autoHandle != "" {
+		target, err := i.resolveDownloadVersion(ctx, scope, k, autoHandle)
+		switch {
+		case err == nil:
+			answerAuto = frontend.IsAutoVersionSelector(target.Release)
+		case errors.Is(err, frontend.ErrNotFound), errors.Is(err, frontend.ErrVersionUnavailable):
+		default:
+			failed("version_lookup_failed", err)
+			return
+		}
 	}
 	if !i.downloads.reserve() {
 		refuse(http.StatusServiceUnavailable, "capacity", "resource_capacity", 5)
@@ -280,14 +333,30 @@ func (i *instance) grantDownload(w http.ResponseWriter, r *http.Request) {
 		conflict("version_unavailable")
 		return
 	}
-	if binding.ETag != "" && (binding.ETag != source.ETag || binding.Release != source.Release) {
+	if expectedETag != "" {
+		// Only another file that is not blocked itself replaces the bad one.
+		if source.Release == binding.Release {
+			conflict("version_unavailable")
+			return
+		}
+		blocked, err := i.host.OfflineDownloads.ReleaseBlocked(ctx, source.Release)
+		if err != nil {
+			failed("blocklist_lookup_failed", err)
+			return
+		}
+		if blocked {
+			conflict("version_unavailable")
+			return
+		}
+	} else if binding.ETag != "" && (binding.ETag != source.ETag || binding.Release != source.Release) {
 		conflict("version_changed")
 		return
 	}
-	if binding.VersionID == "" {
-		if handles, ok := i.host.VersionHandles.(frontend.ListedVersionHandles); ok {
-			binding.VersionID = handles.ListedHandle(scope, k, source.Release)
-		}
+	versionID := binding.VersionID
+	if answerAuto {
+		versionID = autoHandle
+	} else if versionID == "" {
+		versionID = listed(source.Release)
 	}
 	binding.Release, binding.ETag = source.Release, source.ETag
 	token, err := mintReadTicketToken()
@@ -295,7 +364,7 @@ func (i *instance) grantDownload(w http.ResponseWriter, r *http.Request) {
 		failed("ticket_mint_failed", err)
 		return
 	}
-	decision, err := quota.AdmitOfflineDownload(ctx, v, k, receipt, binding, source.Size)
+	decision, err := quota.AdmitOfflineDownload(ctx, v, k, receipt, binding, expectedETag, source.Size)
 	if errors.Is(err, frontend.ErrSourceChanged) {
 		conflict("version_changed")
 		return
@@ -322,7 +391,7 @@ func (i *instance) grantDownload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	send(w, http.StatusOK, downloadGrant{
-		TitleID: ids.RatingKeyGUID(k), VersionID: binding.VersionID, URL: url,
+		TitleID: ids.RatingKeyGUID(k), VersionID: versionID, URL: url,
 		ExpiresAt: expires, ETag: source.ETag, SourceID: source.ETag, ByteLength: source.Size, MIMEType: source.MIME, Filename: filename,
 		Container: source.Media.Container, OriginalVideo: originalVideo(source.Media),
 		AudioTracks: audio, SubtitleTracks: append(subs, external...), Chapters: chapters(source.Media), Markers: markers,
@@ -335,6 +404,23 @@ func (i *instance) resolveDownloadVersion(ctx context.Context, scope frontend.Ve
 		return frontend.VersionTarget{}, frontend.ErrVersionUnavailable
 	}
 	return handles.ResolveOfflineVersion(ctx, scope, key, version)
+}
+
+// sameVersionHandle compares version ids in the canonical form
+// ResolveOfflineVersion accepts: a UUID in any case, with or without
+// hyphens. Anything else must match exactly.
+func sameVersionHandle(a, b string) bool {
+	canonical := func(id string) string {
+		hexID := id
+		if len(id) == 36 && id[8] == '-' && id[13] == '-' && id[18] == '-' && id[23] == '-' {
+			hexID = strings.ReplaceAll(id, "-", "")
+		}
+		if raw, err := hex.DecodeString(hexID); err == nil && len(raw) == 16 {
+			return hex.EncodeToString(raw)
+		}
+		return id
+	}
+	return canonical(a) == canonical(b)
 }
 
 func lowerDownloadHeight(current, limit int) int {
