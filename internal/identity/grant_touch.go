@@ -103,8 +103,17 @@ func (g *Grants) applyTouches(ctx context.Context, batch map[grantTouchKey]grant
 		// touch may legitimately land after the stored expiry passed.
 		// The monotonic guard keeps a stale touch from shortening a
 		// grant a newer touch already extended.
-		_, err := g.db.ExecContext(ctx, `UPDATE identity_grants SET last_used=?,expires=? WHERE hash=? AND surface=? AND revoked=0 AND expires<? AND EXISTS (SELECT 1 FROM auth_users WHERE id=? AND active=1 AND (origin<>'dlna_guest' OR ?='dlna'))`,
-			touch.now, touch.expires, key.hash, key.surface, touch.expires, touch.viewerID, key.surface)
+		var err error
+		if key.surface == SurfaceOwnerAPI {
+			// Owner API tokens have no idle expiry: the touch moves
+			// last_used alone, and only while the row's own viewer is
+			// still an active owner.
+			_, err = g.db.ExecContext(ctx, `UPDATE identity_grants SET last_used=? WHERE hash=? AND surface=? AND revoked=0 AND last_used<? AND EXISTS (SELECT 1 FROM auth_users WHERE id=identity_grants.viewer_id AND active=1 AND is_owner=1 AND origin<>'dlna_guest')`,
+				touch.now, key.hash, key.surface, touch.now)
+		} else {
+			_, err = g.db.ExecContext(ctx, `UPDATE identity_grants SET last_used=?,expires=? WHERE hash=? AND surface=? AND revoked=0 AND expires<? AND EXISTS (SELECT 1 FROM auth_users WHERE id=? AND active=1 AND (origin<>'dlna_guest' OR ?='dlna'))`,
+				touch.now, touch.expires, key.hash, key.surface, touch.expires, touch.viewerID, key.surface)
+		}
 		if err != nil {
 			slog.Debug("identity: grant last-used refresh deferred", "err", err)
 			failed = true

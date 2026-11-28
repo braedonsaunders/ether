@@ -129,6 +129,9 @@ func (q *QuickConnect) Initiate(ctx context.Context, surface string, device core
 	if surface == "" {
 		return "", "", errors.New("identity: surface required")
 	}
+	if surface == SurfaceOwnerAPI {
+		return "", "", core.ErrUnauthorized
+	}
 	var raw [32]byte
 	if _, err = rand.Read(raw[:]); err != nil {
 		return
@@ -341,7 +344,7 @@ func (q *QuickConnect) poll(ctx context.Context, requestedSurface, secret string
 	replayUntil := now + quickReplayWindow.Milliseconds()
 	var viewer int64
 	var surface, device, client, product, version string
-	err = tx.QueryRowContext(ctx, `UPDATE identity_quickconnect SET consumed=1, replay_token=?, replay_until=? WHERE secret_hash=? AND (?='' OR surface=?) AND viewer_id IS NOT NULL AND consumed=0 AND expires>? AND EXISTS (SELECT 1 FROM auth_users WHERE id=identity_quickconnect.viewer_id AND active=1 AND origin<>'dlna_guest') RETURNING viewer_id,surface,device_id,client,product,version`, token, replayUntil, hash, requestedSurface, requestedSurface, now).Scan(&viewer, &surface, &device, &client, &product, &version)
+	err = tx.QueryRowContext(ctx, `UPDATE identity_quickconnect SET consumed=1, replay_token=?, replay_until=? WHERE secret_hash=? AND (?='' OR surface=?) AND surface<>'`+SurfaceOwnerAPI+`' AND viewer_id IS NOT NULL AND consumed=0 AND expires>? AND EXISTS (SELECT 1 FROM auth_users WHERE id=identity_quickconnect.viewer_id AND active=1 AND origin<>'dlna_guest') RETURNING viewer_id,surface,device_id,client,product,version`, token, replayUntil, hash, requestedSurface, requestedSurface, now).Scan(&viewer, &surface, &device, &client, &product, &version)
 	if errors.Is(err, sql.ErrNoRows) {
 		if replayDevice != nil {
 			replayed, e := q.replay(ctx, tx, requestedSurface, hash, *replayDevice, now)
@@ -382,7 +385,7 @@ func (q *QuickConnect) poll(ctx context.Context, requestedSurface, secret string
 func (q *QuickConnect) replay(ctx context.Context, tx *sql.Tx, requestedSurface, hash string, device core.Device, now int64) (string, error) {
 	var token, storedDevice, storedClient, surface string
 	var viewer int64
-	err := tx.QueryRowContext(ctx, `SELECT replay_token,device_id,client,viewer_id,surface FROM identity_quickconnect WHERE secret_hash=? AND (?='' OR surface=?) AND consumed=1 AND replay_until>? AND replay_token<>''`, hash, requestedSurface, requestedSurface, now).Scan(&token, &storedDevice, &storedClient, &viewer, &surface)
+	err := tx.QueryRowContext(ctx, `SELECT replay_token,device_id,client,viewer_id,surface FROM identity_quickconnect WHERE secret_hash=? AND (?='' OR surface=?) AND surface<>'`+SurfaceOwnerAPI+`' AND consumed=1 AND replay_until>? AND replay_token<>''`, hash, requestedSurface, requestedSurface, now).Scan(&token, &storedDevice, &storedClient, &viewer, &surface)
 	if err != nil {
 		return "", err
 	}

@@ -43,6 +43,9 @@ func NewTicketService(db *sql.DB, surface frontend.Protocol, grants *Grants, now
 	if db == nil || surface == "" || grants == nil {
 		return nil, errors.New("tickets: missing dependency")
 	}
+	if surface == SurfaceOwnerAPI {
+		return nil, errors.New("tickets: owner API tokens carry no tickets")
+	}
 	if now == nil {
 		now = time.Now
 	}

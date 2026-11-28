@@ -218,3 +218,56 @@ func TestPruneKeepsLiveGrantsAndFamilies(t *testing.T) {
 		t.Fatalf("replay after prune did not revoke the family: %v", err)
 	}
 }
+
+// Signing in with a grant re-binds its placeholder device id to the client's
+// real one. The refresh family keeps the id it was created with, so rotation
+// and replay must follow the family, not the grant's current device id.
+func TestRefreshAfterGrantDeviceRebind(t *testing.T) {
+	ctx := context.Background()
+	db := store.OpenTest(t)
+	if _, err := db.Exec(`INSERT INTO auth_users(id,plex_id,created_at,updated_at) VALUES(1,1,0,0)`); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(10000, 0)
+	g, err := identity.NewGrants(db, members{db}, time.Hour, func() time.Time { return now })
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := core.Device{ID: "silo-setup"}
+	access, err := g.Issue(ctx, 1, nil, "silo", d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	refresh, err := g.IssueRefresh(ctx, "silo", access, d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scope, err := g.GrantScope(ctx, "silo", access, d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signed, err := g.SignInWithGrant(ctx, "silo", "1", access, core.Device{ID: "tv"})
+	if err != nil || signed != access {
+		t.Fatalf("sign in with grant = %q, %v", signed, err)
+	}
+	var bound string
+	if err = db.QueryRow(`SELECT device_id FROM identity_grants WHERE revoked=0`).Scan(&bound); err != nil || bound != "tv" {
+		t.Fatalf("grant device = %q, %v; want tv", bound, err)
+	}
+	next, _, err := g.Refresh(ctx, "silo", refresh, d)
+	if err != nil {
+		t.Fatalf("rotation after re-bind: %v", err)
+	}
+	if _, err = g.Resolve(ctx, "silo", next); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err = g.Refresh(ctx, "silo", refresh, d); !errors.Is(err, core.ErrUnauthorized) {
+		t.Fatalf("reuse: %v", err)
+	}
+	if _, err = g.Resolve(ctx, "silo", next); !errors.Is(err, core.ErrUnauthorized) {
+		t.Fatalf("reuse did not revoke the re-bound access: %v", err)
+	}
+	if _, err = g.GrantScopeCurrent(ctx, "silo", scope, d); !errors.Is(err, core.ErrUnauthorized) {
+		t.Fatal("reuse did not revoke the family", err)
+	}
+}
