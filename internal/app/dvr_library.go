@@ -92,28 +92,56 @@ type dvrLibrary struct {
 	// must not read App fields that tests or shutdown may clear.
 	items *pluginitems.Service
 
+	// register creates the libraries; registered records that it ran.
+	register   func(context.Context)
+	registered bool
+
 	mu      sync.Mutex
 	running bool
 	again   bool
 }
 
-// buildDVRLibrary registers the recordings libraries once plugin kinds
-// exist, fills them, and resyncs whenever a recording finishes or is
-// deleted.
+// buildDVRLibrary keeps the recordings libraries in step with the DVR store.
+// The libraries are created with the first recording, not at startup: an
+// empty Recorded TV row helps no one, and creating libraries while the
+// frontends mount delays them. A server that already has the libraries
+// registers them again at startup so their items still resolve.
 func (a *App) buildDVRLibrary(ctx context.Context) {
 	if a.livetv == nil || a.pluginsRT == nil || a.pluginsRT.kindCatalog == nil || a.pluginsRT.pluginitems == nil {
 		return
 	}
+	kinds := a.pluginsRT.kindCatalog
 	root := func() string { return a.liveTVDVRSettings().Dir }
-	for _, k := range dvrKinds() {
-		_, err := a.pluginsRT.kindCatalog.RegisterHostKind(ctx, adapters.HostKind{PluginID: dvrLibraryPlugin, Kind: k, Root: root, Resolve: dvrResolve})
-		if err != nil {
-			a.log.Warn("recordings library unavailable", "kind", k.Key, "error", err)
+	l := &dvrLibrary{a: a, store: dvr.NewStore(a.db, nil), items: a.pluginsRT.pluginitems}
+	l.register = func(ctx context.Context) {
+		for _, k := range dvrKinds() {
+			_, err := kinds.RegisterHostKind(ctx, adapters.HostKind{PluginID: dvrLibraryPlugin, Kind: k, Root: root, Resolve: dvrResolve})
+			if err != nil {
+				a.log.Warn("recordings library unavailable", "kind", k.Key, "error", err)
+			}
 		}
 	}
-	l := &dvrLibrary{a: a, store: dvr.NewStore(a.db, nil), items: a.pluginsRT.pluginitems}
+	if a.libraries != nil {
+		for _, k := range dvrKinds() {
+			if _, err := a.libraries.ByPluginKind(ctx, dvrLibraryPlugin, k.Key); err == nil {
+				l.registerOnce(ctx)
+				break
+			}
+		}
+	}
 	a.livetv.SetDVRRecordingsChanged(l.changed)
 	l.changed()
+}
+
+// registerOnce creates (or re-registers) the recordings libraries.
+func (l *dvrLibrary) registerOnce(ctx context.Context) {
+	l.mu.Lock()
+	done := l.registered
+	l.registered = true
+	l.mu.Unlock()
+	if !done && l.register != nil {
+		l.register(ctx)
+	}
 }
 
 // changed resyncs in the background; changes during a sync run it again.
@@ -151,6 +179,15 @@ func (l *dvrLibrary) sync(ctx context.Context) error {
 		return err
 	}
 	tv, movies := dvrLibraryItems(recs)
+	if len(tv) == 0 && len(movies) == 0 {
+		l.mu.Lock()
+		registered := l.registered
+		l.mu.Unlock()
+		if !registered {
+			return nil // no recordings yet: no libraries yet
+		}
+	}
+	l.registerOnce(ctx)
 	items := l.items
 	for kind, want := range map[string][]core.KindItem{dvrTVKind: tv, dvrMoviesKind: movies} {
 		if _, err := items.GetKind(ctx, dvrLibraryPlugin, kind); err != nil {
