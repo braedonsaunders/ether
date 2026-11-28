@@ -1525,6 +1525,14 @@ func (b *builder) showcaseWindows() (map[string][]core.Title, bool) {
 	if !ok {
 		return nil, false
 	}
+	shared := b.sharedViewerUnrestricted()
+	epoch, epochOK := b.policyEpoch()
+	now := time.Now()
+	if shared && epochOK {
+		if windows, hit := b.e.sharedShowcaseGet(epoch, now); hit {
+			return windows, true
+		}
+	}
 	var genres []string
 	for _, cluster := range showcaseClusters {
 		genres = append(genres, cluster...)
@@ -1539,6 +1547,9 @@ func (b *builder) showcaseWindows() (map[string][]core.Title, bool) {
 	})
 	if err != nil {
 		b.e.log.Debug("personalize: batch showcase windows failed", "err", err)
+	}
+	if supported && err == nil && shared && epochOK {
+		b.e.sharedShowcasePut(epoch, now, windows)
 	}
 	return windows, supported && err == nil
 }
