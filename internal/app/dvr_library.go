@@ -14,6 +14,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/livetv/dvr"
+	"github.com/braedonsaunders/ether/internal/pluginitems"
 	"github.com/braedonsaunders/ether/internal/plugins"
 	"github.com/braedonsaunders/ether/internal/plugins/adapters"
 )
@@ -87,6 +88,9 @@ type dvrHints struct {
 type dvrLibrary struct {
 	a     *App
 	store *dvr.Store
+	// items is taken once at build: the sync runs in the background and
+	// must not read App fields that tests or shutdown may clear.
+	items *pluginitems.Service
 
 	mu      sync.Mutex
 	running bool
@@ -107,7 +111,7 @@ func (a *App) buildDVRLibrary(ctx context.Context) {
 			a.log.Warn("recordings library unavailable", "kind", k.Key, "error", err)
 		}
 	}
-	l := &dvrLibrary{a: a, store: dvr.NewStore(a.db, nil)}
+	l := &dvrLibrary{a: a, store: dvr.NewStore(a.db, nil), items: a.pluginsRT.pluginitems}
 	a.livetv.SetDVRRecordingsChanged(l.changed)
 	l.changed()
 }
@@ -147,7 +151,7 @@ func (l *dvrLibrary) sync(ctx context.Context) error {
 		return err
 	}
 	tv, movies := dvrLibraryItems(recs)
-	items := l.a.pluginsRT.pluginitems
+	items := l.items
 	for kind, want := range map[string][]core.KindItem{dvrTVKind: tv, dvrMoviesKind: movies} {
 		if _, err := items.GetKind(ctx, dvrLibraryPlugin, kind); err != nil {
 			continue // the owner deleted this library
