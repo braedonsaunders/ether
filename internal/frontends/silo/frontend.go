@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/conformance"
@@ -90,6 +91,8 @@ type instance struct {
 
 	plansMu sync.Mutex
 	plans   map[string]playbackPlan
+	// plansNow replaces the clock in tests.
+	plansNow func() time.Time
 
 	liveMu    sync.Mutex
 	liveCards map[string]liveChannelCardMeta

@@ -464,7 +464,8 @@ func (i *instance) playbackStart(w http.ResponseWriter, r *http.Request) {
 		output["livePolicy"] = live.LatencyPolicy()
 	}
 	document := map[string]any{"outcome": "playable", "protocol_version": 3, "server_features": siloServerFeatures, "session_id": session.ID, "playback_plan": output}
-	i.rememberPlan(session.ID, playbackPlan{format: format, live: liveFile, baseID: plan.ID, delivery: delivery, requireAuthored: requireAuthoredFidelity, body: document, start: raw, media: plan.Media, hlsRenditions: cap.Client.HLSTextRenditions, audioCopy: plan.Decision.AudioCopy})
+	i.rememberPlan(session.ID, playbackPlan{access: access, format: format, live: liveFile, baseID: plan.ID, delivery: delivery, requireAuthored: requireAuthoredFidelity, body: document, start: raw, media: plan.Media, hlsRenditions: cap.Client.HLSTextRenditions, audioCopy: plan.Decision.AudioCopy})
+	i.retirePlans(r.Context())
 	reply(w, 201, document)
 }
 
@@ -567,7 +568,17 @@ func siloMediaURL(sessionID string, format frontend.StreamFormat) string {
 	return "/api/v2/stream/" + sessionID
 }
 
+const (
+	// maxPlaybackPlans is a soft bound: past it, plans of sessions the broker
+	// no longer has are dropped. A plan of a live session is never evicted,
+	// since a replan or track change needs it.
+	maxPlaybackPlans = 4096
+	playbackPlanIdle = time.Hour
+)
+
 type playbackPlan struct {
+	access          frontend.SessionAccess
+	lastUsed        time.Time
 	replacement     string
 	format          frontend.StreamFormat
 	live            bool
@@ -591,7 +602,78 @@ func (i *instance) rememberPlan(id string, plan playbackPlan) {
 	if i.plans == nil {
 		i.plans = map[string]playbackPlan{}
 	}
+	plan.lastUsed = i.plansClock()
 	i.plans[id] = plan
+}
+
+func (i *instance) plansClock() time.Time {
+	if i.plansNow != nil {
+		return i.plansNow()
+	}
+	return time.Now()
+}
+
+// retirePlans drops plans of sessions the broker no longer has once the
+// cache is over its bound. Only plans unused for playbackPlanIdle are
+// checked, and a session that is still there keeps its plan.
+func (i *instance) retirePlans(ctx context.Context) {
+	now := i.plansClock()
+	i.plansMu.Lock()
+	if len(i.plans) <= maxPlaybackPlans {
+		i.plansMu.Unlock()
+		return
+	}
+	type candidate struct {
+		id     string
+		access frontend.SessionAccess
+	}
+	var idle []candidate
+	for id, plan := range i.plans {
+		if now.Sub(plan.lastUsed) >= playbackPlanIdle {
+			idle = append(idle, candidate{id, plan.access})
+		}
+	}
+	i.plansMu.Unlock()
+	if i.host.Sessions == nil {
+		return
+	}
+	type owner struct{ viewer, device string }
+	live := map[owner]map[string]bool{}
+	for _, c := range idle {
+		if c.access.Viewer == nil {
+			continue
+		}
+		key := owner{strconv.FormatInt(c.access.Viewer.ID, 10), c.access.Device.ID}
+		if _, ok := live[key]; !ok {
+			list, err := i.host.Sessions.Sessions(ctx, c.access)
+			if err != nil {
+				// Unknown is treated as live.
+				live[key] = nil
+			} else {
+				ids := map[string]bool{}
+				for _, session := range list {
+					ids[session.ID] = true
+				}
+				live[key] = ids
+			}
+		}
+		ids := live[key]
+		if ids == nil || ids[c.id] {
+			i.plansMu.Lock()
+			if plan, ok := i.plans[c.id]; ok {
+				plan.lastUsed = now
+				i.plans[c.id] = plan
+			}
+			i.plansMu.Unlock()
+			continue
+		}
+		i.plansMu.Lock()
+		// A replan may have used the plan since the check began.
+		if plan, ok := i.plans[c.id]; ok && now.Sub(plan.lastUsed) >= playbackPlanIdle {
+			delete(i.plans, c.id)
+		}
+		i.plansMu.Unlock()
+	}
 }
 
 // updatePlan replaces the plan of a session that still has one. A replan can
@@ -599,7 +681,8 @@ func (i *instance) rememberPlan(id string, plan playbackPlan) {
 func (i *instance) updatePlan(id string, plan playbackPlan) {
 	i.plansMu.Lock()
 	defer i.plansMu.Unlock()
-	if _, ok := i.plans[id]; ok {
+	if old, ok := i.plans[id]; ok {
+		plan.access, plan.lastUsed = old.access, i.plansClock()
 		i.plans[id] = plan
 	}
 }
