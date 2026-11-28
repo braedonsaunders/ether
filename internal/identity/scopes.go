@@ -21,9 +21,13 @@ const (
 	// SurfacePlugin is used by tunnelled plugin sidecars (the plugin host
 	// mints these through its own pairing flow).
 	SurfacePlugin = "plugin"
+	// SurfaceOwnerAPI is used by named owner API tokens. Only IssueOwnerAPI
+	// mints these grants and only ResolveOwnerAPI (or ResolveScoped on this
+	// surface) accepts them.
+	SurfaceOwnerAPI = "owner-api"
 )
 
-// Scopes a grant can carry on the MCP surface.
+// Scopes a grant can carry on the MCP and owner API surfaces.
 const (
 	ScopeRead = "read" // read-only tools
 	ScopeFull = "full" // read tools plus write proposals
@@ -69,6 +73,9 @@ func (g *Grants) IssueScoped(ctx context.Context, viewerID int64, surface string
 	if err != nil {
 		return "", err
 	}
+	if surface == SurfaceOwnerAPI {
+		return "", core.ErrUnauthorized
+	}
 	if surface == "" || viewerID <= 0 {
 		return "", errors.New("identity: surface and viewer required")
 	}
@@ -99,7 +106,16 @@ func (g *Grants) IssueScoped(ctx context.Context, viewerID int64, surface string
 
 // ResolveScoped is Resolve plus the grant's scopes. A grant without stored
 // scopes on the MCP surface resolves to read-only: narrowing, never widening.
+// On the owner API surface the grant must carry exactly one known scope and
+// belong to a current owner.
 func (g *Grants) ResolveScoped(ctx context.Context, surface, credential string) (*core.Viewer, []string, error) {
+	if surface == SurfaceOwnerAPI {
+		viewer, scope, err := g.resolveOwnerAPI(ctx, credential)
+		if err != nil {
+			return nil, nil, err
+		}
+		return viewer, []string{scope}, nil
+	}
 	viewer, err := g.Resolve(ctx, surface, credential)
 	if err != nil {
 		return nil, nil, err
@@ -132,7 +148,7 @@ func (g *Grants) SetScopes(ctx context.Context, surface, credential string, scop
 		return err
 	}
 	hash, ok := grantHash(credential)
-	if !ok || surface == "" {
+	if !ok || surface == "" || surface == SurfaceOwnerAPI {
 		return core.ErrUnauthorized
 	}
 	res, err := g.db.ExecContext(ctx, `UPDATE identity_grants SET scopes=? WHERE hash=? AND surface=? AND revoked=0`, strings.Join(scopes, " "), hash, surface)

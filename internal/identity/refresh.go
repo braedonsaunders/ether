@@ -103,7 +103,7 @@ func (g *Grants) IssueRefresh(ctx context.Context, surface, access string, devic
 // must not retry an already successful rotation with the previous token.
 func (g *Grants) Refresh(ctx context.Context, surface, token string, device core.Device) (string, string, error) {
 	old, ok := refreshHash(token)
-	if !ok || surface == "" {
+	if !ok || surface == "" || surface == SurfaceOwnerAPI {
 		return "", "", core.ErrUnauthorized
 	}
 	var memberID int64
@@ -138,7 +138,7 @@ func (g *Grants) Refresh(ctx context.Context, surface, token string, device core
 	}
 	var family string
 	var oldAccess string
-	e = tx.QueryRowContext(ctx, `UPDATE identity_refresh_families SET current_hash=?,access_hash=?,idle_expiry=? WHERE current_hash=? AND viewer_id=? AND surface=? AND device_id=? AND revoked=0 AND absolute_expiry>? AND idle_expiry>? AND EXISTS(SELECT 1 FROM auth_users WHERE id=identity_refresh_families.viewer_id AND active=1 AND (origin<>'dlna_guest' OR identity_refresh_families.surface='dlna')) AND EXISTS(SELECT 1 FROM identity_grants WHERE hash=identity_refresh_families.access_hash AND revoked=0) RETURNING id`, rh, ah, now+refreshIdle.Milliseconds(), old, memberID, surface, device.ID, now, now).Scan(&family)
+	e = tx.QueryRowContext(ctx, `UPDATE identity_refresh_families SET current_hash=?,access_hash=?,idle_expiry=? WHERE current_hash=? AND viewer_id=? AND surface=? AND device_id=? AND revoked=0 AND absolute_expiry>? AND idle_expiry>? AND EXISTS(SELECT 1 FROM auth_users WHERE id=identity_refresh_families.viewer_id AND active=1 AND (origin<>'dlna_guest' OR identity_refresh_families.surface='dlna')) AND EXISTS(SELECT 1 FROM identity_grants WHERE hash=identity_refresh_families.access_hash AND surface<>'owner-api' AND revoked=0) RETURNING id`, rh, ah, now+refreshIdle.Milliseconds(), old, memberID, surface, device.ID, now, now).Scan(&family)
 	if errors.Is(e, sql.ErrNoRows) {
 		var currentAccess string
 		err := tx.QueryRowContext(ctx, `UPDATE identity_refresh_families SET revoked=1 WHERE id=(SELECT family_id FROM identity_refresh_tokens WHERE hash=?) AND viewer_id=? AND surface=? AND device_id=? AND current_hash<>? AND revoked=0 AND absolute_expiry>? AND idle_expiry>? AND EXISTS(SELECT 1 FROM auth_users WHERE id=identity_refresh_families.viewer_id AND active=1 AND (origin<>'dlna_guest' OR identity_refresh_families.surface='dlna')) RETURNING access_hash`, old, memberID, surface, device.ID, old, now, now).Scan(&currentAccess)
@@ -148,7 +148,7 @@ func (g *Grants) Refresh(ctx context.Context, surface, token string, device core
 		if err != nil {
 			return "", "", err
 		}
-		if _, err = tx.ExecContext(ctx, `UPDATE identity_grants SET revoked=1 WHERE hash=?`, currentAccess); err != nil {
+		if _, err = tx.ExecContext(ctx, `UPDATE identity_grants SET revoked=1 WHERE hash=? AND surface<>'owner-api'`, currentAccess); err != nil {
 			return "", "", err
 		}
 		if err = tx.Commit(); err != nil {
@@ -163,10 +163,10 @@ func (g *Grants) Refresh(ctx context.Context, surface, token string, device core
 	if e = tx.QueryRowContext(ctx, `SELECT access_hash FROM identity_refresh_tokens WHERE hash=? AND family_id=?`, old, family).Scan(&oldAccess); e != nil {
 		return "", "", e
 	}
-	if _, e = tx.ExecContext(ctx, `UPDATE identity_grants SET revoked=1 WHERE hash=?`, oldAccess); e != nil {
+	if _, e = tx.ExecContext(ctx, `UPDATE identity_grants SET revoked=1 WHERE hash=? AND surface<>'owner-api'`, oldAccess); e != nil {
 		return "", "", e
 	}
-	res, e := tx.ExecContext(ctx, `INSERT INTO identity_grants(hash,viewer_id,identity_id,surface,device_id,client,product,version,created,last_used,expires) SELECT ?,g.viewer_id,g.identity_id,g.surface,g.device_id,g.client,g.product,g.version,?,?,? FROM identity_grants g JOIN auth_users u ON u.id=g.viewer_id WHERE g.hash=? AND g.viewer_id=? AND u.active=1 AND (u.origin<>'dlna_guest' OR g.surface='dlna')`, ah, now, now, now+g.ttl.Milliseconds(), oldAccess, memberID)
+	res, e := tx.ExecContext(ctx, `INSERT INTO identity_grants(hash,viewer_id,identity_id,surface,device_id,client,product,version,created,last_used,expires) SELECT ?,g.viewer_id,g.identity_id,g.surface,g.device_id,g.client,g.product,g.version,?,?,? FROM identity_grants g JOIN auth_users u ON u.id=g.viewer_id WHERE g.hash=? AND g.viewer_id=? AND g.surface<>'owner-api' AND u.active=1 AND (u.origin<>'dlna_guest' OR g.surface='dlna')`, ah, now, now, now+g.ttl.Milliseconds(), oldAccess, memberID)
 	if e != nil {
 		return "", "", e
 	}

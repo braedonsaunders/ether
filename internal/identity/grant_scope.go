@@ -45,7 +45,7 @@ func (g *Grants) GrantScope(ctx context.Context, surface, token string, device c
 // GrantScopeCurrent follows valid rotations, while rejecting expired families,
 // current-grant logout/device revocation and inactive or restricted viewers.
 func (g *Grants) GrantScopeCurrent(ctx context.Context, surface, scope string, device core.Device) (*core.Viewer, error) {
-	if len(scope) != 45 || !strings.HasPrefix(scope, "f_") || surface == "" || device.ID == "" {
+	if len(scope) != 45 || !strings.HasPrefix(scope, "f_") || surface == "" || surface == SurfaceOwnerAPI || device.ID == "" {
 		return nil, core.ErrUnauthorized
 	}
 	now := g.now().UnixMilli()

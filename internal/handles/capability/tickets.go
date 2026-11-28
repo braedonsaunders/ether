@@ -76,8 +76,13 @@ func digestValid(s string) bool {
 	}
 	return true
 }
+
+// ownerAPISurface is identity.SurfaceOwnerAPI: owner API tokens never back a
+// ticket, whatever the caller passes.
+const ownerAPISurface = "owner-api"
+
 func (s TicketScope) valid() bool {
-	if s.ViewerID <= 0 || s.Surface == "" || len(s.Surface) > 128 || s.DeviceID == "" || len(s.DeviceID) > 512 || !digestValid(s.SourceHash) || s.DeviceJSON == "" || len(s.DeviceJSON) > 4096 {
+	if s.ViewerID <= 0 || s.Surface == "" || s.Surface == ownerAPISurface || len(s.Surface) > 128 || s.DeviceID == "" || len(s.DeviceID) > 512 || !digestValid(s.SourceHash) || s.DeviceJSON == "" || len(s.DeviceJSON) > 4096 {
 		return false
 	}
 	var device core.Device
@@ -171,7 +176,7 @@ func (s *Tickets) issueBatch(ctx context.Context, scope TicketScope, entries []T
 // never authorizes consumption.
 func (s *Tickets) Consume(ctx context.Context, surface, purpose, digest string) (Ticket, error) {
 	var out Ticket
-	if surface == "" || purpose == "" || !digestValid(digest) {
+	if surface == "" || surface == ownerAPISurface || purpose == "" || !digestValid(digest) {
 		return out, core.ErrUnauthorized
 	}
 	tx, err := s.db.BeginTx(ctx, nil)

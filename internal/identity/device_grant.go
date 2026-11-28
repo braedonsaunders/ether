@@ -24,7 +24,7 @@ func (g *Grants) ResolveDevice(ctx context.Context, surface, credential string, 
 // occur, and missing device bindings fail closed.
 func (g *Grants) ResolveGrantDevice(ctx context.Context, surface, credential, claim string) (*core.Viewer, core.Device, time.Time, error) {
 	hash, ok := grantHash(credential)
-	if !ok || surface == "" {
+	if !ok || surface == "" || surface == SurfaceOwnerAPI {
 		return nil, core.Device{}, time.Time{}, core.ErrUnauthorized
 	}
 	queued := g.queuedExpiry(hash, surface)
