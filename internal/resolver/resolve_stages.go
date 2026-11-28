@@ -106,6 +106,9 @@ func (s *Service) resolvePreferred(ctx context.Context, req core.ResolveRequest,
 	case winner >= 0:
 		note(PinHealthy, "", "used")
 		out.resolution = s.acceptResolution(ctx, req.Title.Key, candidates, index, nzb, trace)
+		if pin != nil && pin.Fallback {
+			out.resolution.PreferenceUsed = pinID
+		}
 		return out, nil
 	default:
 		reason := candidateReason(trace, pinID)

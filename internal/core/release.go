@@ -468,6 +468,9 @@ type Resolution struct {
 	// PreferenceFailed is the owner's preferred release (a pin with fallback)
 	// that this resolve tried and could not use before ranking took over.
 	PreferenceFailed string `json:"-"`
+	// PreferenceUsed is the owner's preferred release when this resolve
+	// selected it; playback reports on the pin when it fails to open.
+	PreferenceUsed string `json:"-"`
 	// ValidationFallback is the last unverified candidate after bounded validation.
 	ValidationFallback bool `json:"-"`
 }
