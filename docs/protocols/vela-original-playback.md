@@ -133,18 +133,25 @@ the original. External delivery requires WebVTT bytes in the local
 subtitle cache.
 
 Retain the idempotency key with the download. Reposting for the same title
-and version issues a fresh bearer URL for the same bytes and leaves the shared
-quota unchanged, including across a quota reset. A download first requested
-with no `versionId` or with the menu's Auto entry is not pinned: its grants
-answer with the Auto entry's `versionId` when the menu lists one, and once its
-release has been blocklisted, a repost binds the receipt to another healthy
-file with a new `etag`, if one is available and fits the viewer's limits; the
-client restarts that download at byte 0. A larger file after a quota reset
-counts against the current period. Only the catalogue's Auto selector can
-rebind: any other menu ID pins the download to its file, including an Auto row
-that carries a concrete release and the first row a title with no Auto entry
-selects by default. `etag` is a required, quoted
-strong validator derived from the release, file identity, and size.
+and version normally issues a fresh bearer URL for the same bytes and leaves
+the shared quota unchanged, including across a quota reset.
+
+For an indexer-backed title, omit `versionId` or send the catalogue's Auto
+selector to request automatic selection. A concrete menu ID pins the
+download, even if the menu displays it as Auto or selects it by default.
+An automatic grant returns the Auto selector's handle when available. A
+retry can bind an automatic receipt to a different file after a positive
+blocklist check for the bound release. If the replacement is also blocked
+or the pinned release is blocked, Ether returns `version_unavailable`.
+
+A successful rebind returns a new `etag`. Discard the partial file and
+restart at byte 0. The title keeps its existing title-count charge.
+Within the same GB quota period, only growth in the title's recorded bytes
+counts against the limit. After a reset, a larger replacement counts at
+its full size in the current GB period. A smaller file leaves usage intact.
+
+`etag` is a required, quoted strong validator derived from the release,
+file identity, and size.
 `byteLength` is included when Ether knows the original's size. A range
 response provides the total in `Content-Range` when the grant omits it.
 
@@ -176,7 +183,8 @@ human-readable `error.message` localized using the request language.
 
 Quota and ticket capacity refusals include `Retry-After` in seconds. For
 quota this is the time until the current UTC quota period resets. An
-expired ticket responds with 404. As with other rangefile responses, an
+expired ticket responds with 404. Each grant has its own expiry, including
+when a receipt rebinds. As with other rangefile responses, an
 `If-Range` mismatch returns the full representation. Check the returned
 status and validator before appending bytes to a partial file.
 
