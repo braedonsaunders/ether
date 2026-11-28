@@ -2659,6 +2659,17 @@ func (s *Service) importSource(ctx context.Context, src Source) (Source, error) 
 	if err := s.lockSourceEdits(ctx, tx, []string{src.ID}); err != nil {
 		return src, err
 	}
+	if len(g.Programmes) == 0 && (src.Guide != "" || src.GuideURL != "" || src.PlaylistGuide || g.SkippedProgrammes > 0) {
+		// Keep the upcoming guide on an empty response. A source with
+		// only past programmes can still prune its expired archive.
+		var upcoming bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM livetv_programmes WHERE source_id=? AND end_ms>?)`, src.ID, s.o.Now().UnixMilli()).Scan(&upcoming); err != nil {
+			return src, err
+		}
+		if upcoming {
+			return src, fmt.Errorf("the guide returned no usable programmes; kept the last successful guide")
+		}
+	}
 	if err := s.writeLoginStreams(ctx, tx, src); err != nil {
 		return src, err
 	}

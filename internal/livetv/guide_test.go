@@ -951,3 +951,38 @@ func TestNameCandidatesOnlyForChannelsWithoutGuide(t *testing.T) {
 		t.Fatalf("present guide id was kept as a name candidate: %+v", got)
 	}
 }
+
+func TestXMLTVRefreshKeepsStoredGuideWithoutUsableProgrammes(t *testing.T) {
+	ctx := t.Context()
+	clock := &testClock{now: guideTestNow}
+	initial := xmltvFixture(3, "one=One")
+	var body atomic.Pointer[string]
+	body.Store(&initial)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, *body.Load())
+	}))
+	defer srv.Close()
+	s := testService(t, Options{Now: clock.Now, HTTPClient: srv.Client()})
+	src, err := s.ImportSource(ctx, Source{ID: "xmltv", Name: "XMLTV", Playlist: m3uFixture("one=One"), GuideURL: srv.URL})
+	if err != nil || src.ProgrammeCount != 3 {
+		t.Fatalf("initial import: %d programmes, %v", src.ProgrammeCount, err)
+	}
+	bad := `<programme start="invalid" channel="one"><title>Broken</title></programme>`
+	unmatched := xmltvFixture(1, "other=Other")
+	for _, doc := range []string{strings.Replace(unmatched, "</tv>", bad+"</tv>", 1), "<tv/>"} {
+		body.Store(&doc)
+		clock.Set(guideTestNow.Add(time.Minute))
+		_, err := s.RefreshSource(ctx, src.ID)
+		stored := sourceByID(t, s, src.ID)
+		if err == nil || stored.ProgrammeCount != 3 || !stored.UpdatedAt.Equal(guideTestNow) {
+			t.Fatalf("empty refresh: %d programmes, updated at %v, error %v", stored.ProgrammeCount, stored.UpdatedAt, err)
+		}
+	}
+
+	mixed := strings.Replace(xmltvFixture(4, "one=One"), "</tv>", bad+"</tv>", 1)
+	body.Store(&mixed)
+	refreshed, err := s.RefreshSource(ctx, src.ID)
+	if err != nil || refreshed.ProgrammeCount != 4 || refreshed.RefreshFailures != 0 {
+		t.Fatalf("mixed refresh: %d programmes, %d refresh failures, error %v", refreshed.ProgrammeCount, refreshed.RefreshFailures, err)
+	}
+}
