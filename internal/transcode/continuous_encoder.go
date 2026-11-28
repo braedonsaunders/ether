@@ -7,6 +7,7 @@ import (
 	"io"
 	"math"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -130,6 +131,20 @@ func (e *continuousEncoder) recoverFromEncoderFailure(child **continuousChild, t
 	return nil
 }
 
+const continuousOwnerMarker = ".ether-continuous"
+
+func makeContinuousDir(root string) (string, error) {
+	dir, err := os.MkdirTemp(root, "continuous-")
+	if err != nil {
+		return "", err
+	}
+	if err := os.WriteFile(filepath.Join(dir, continuousOwnerMarker), nil, 0o600); err != nil {
+		_ = os.RemoveAll(dir)
+		return "", err
+	}
+	return dir, nil
+}
+
 // StartEncoder starts a fixed rendition. Scaling stays in ffmpeg (one scale per
 // rendition); callers send the same largest working frame to every rendition.
 func (m *Manager) StartEncoder(ctx context.Context, r EncoderRequest) (ContinuousEncoder, error) {
@@ -159,7 +174,7 @@ func (m *Manager) StartEncoder(ctx context.Context, r EncoderRequest) (Continuou
 			release()
 		}
 	}()
-	dir, e := os.MkdirTemp(m.tempDir, "continuous-")
+	dir, e := makeContinuousDir(m.tempDir)
 	if e != nil {
 		return nil, e
 	}

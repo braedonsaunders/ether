@@ -449,13 +449,15 @@ const staleDownloadAge = time.Hour
 // Ether itself creates under tempDir are touched; anything else in a
 // shared temp dir is kept:
 //
-//   - s-* session dirs, including everything nested in them: run-* DASH
+//   - s-* and http-* session dirs, including everything nested in them: run-* DASH
 //     run dirs, c-* chunk dirs, rung-* rendition dirs and dash chunk-*
 //     files. These are removed unconditionally (pre-existing behaviour).
 //     That is only sound assuming a single process owns tempDir:
 //     cleanStale cannot tell another process's live s-* session sharing
 //     the same tempDir from an orphan, so cluster/multi-instance
 //     deployments must give each instance a distinct TempDir.
+//   - continuous-* encoder dirs containing Ether's ownership marker. They
+//     also require an instance-specific TempDir.
 //   - downloads/ offline-download files, via the single stale-download
 //     policy in cleanStaleDownloads (same policy NewDownloadRemuxer
 //     applies; fresh dl-* files are kept there and adopted by it).
@@ -469,6 +471,11 @@ func (m *Manager) cleanStale() {
 		case e.IsDir() && (strings.HasPrefix(e.Name(), "s-") || strings.HasPrefix(e.Name(), "http-")):
 			path := filepath.Join(m.tempDir, e.Name())
 			if _, protected := encoderCleanup.dirs.Load(path); !protected {
+				_ = os.RemoveAll(path)
+			}
+		case e.IsDir() && strings.HasPrefix(e.Name(), "continuous-"):
+			path := filepath.Join(m.tempDir, e.Name())
+			if info, err := os.Lstat(filepath.Join(path, continuousOwnerMarker)); err == nil && info.Mode().IsRegular() {
 				_ = os.RemoveAll(path)
 			}
 		case e.IsDir() && e.Name() == "slates":
