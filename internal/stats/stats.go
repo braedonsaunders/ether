@@ -523,7 +523,20 @@ func (s *Service) snapshot(ctx context.Context, kind string, v any) error {
 	if err != nil {
 		return err
 	}
-	_, err = s.db.ExecContext(ctx, `INSERT INTO stats_snapshots(kind,payload,at) VALUES(?,?,?) ON CONFLICT(kind) DO UPDATE SET payload=excluded.payload,at=excluded.at`, kind, string(b), s.opts.Now().Unix())
+	raw, at := string(b), s.opts.Now().Unix()
+	// Compare with the shared row. An unchanged sample still refreshes
+	// the public timestamp, without assigning the payload again.
+	res, err := s.db.ExecContext(ctx, `UPDATE stats_snapshots SET at=? WHERE kind=? AND payload=? AND at<>?`, at, kind, raw, at)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil || n > 0 {
+		return err
+	}
+	_, err = s.db.ExecContext(ctx, `INSERT INTO stats_snapshots(kind,payload,at) VALUES(?,?,?)
+ON CONFLICT(kind) DO UPDATE SET payload=excluded.payload,at=excluded.at
+WHERE stats_snapshots.payload<>excluded.payload OR stats_snapshots.at<>excluded.at`, kind, raw, at)
 	return err
 }
 func (s *Service) SnapshotProviders(ctx context.Context, ps []usenet.ProviderStats) error {

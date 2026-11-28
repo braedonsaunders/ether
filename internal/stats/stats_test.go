@@ -3,6 +3,7 @@ package stats
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -312,4 +313,68 @@ func TestSnapshotProvidersSkipsZeroDeltaDays(t *testing.T) {
 	sample(1, 100)
 	provider.Bytes = 120
 	sample(2, 120)
+}
+
+func TestSampleRefreshesSharedSnapshot(t *testing.T) {
+	ctx := context.Background()
+	db := store.OpenTest(t)
+	now := time.Date(2026, 10, 19, 12, 0, 0, 0, time.UTC)
+	node := func(indexers []newznab.Remaining) *Service {
+		s := New(db, Options{
+			Now:      func() time.Time { return now },
+			Indexers: func(context.Context) ([]newznab.Remaining, error) { return indexers, nil },
+		})
+		t.Cleanup(func() { s.Close(ctx) })
+		return s
+	}
+	a := node([]newznab.Remaining{})
+	b := node([]newznab.Remaining{{Indexer: "other"}})
+	assertSnapshot := func(wantLen int) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		a.Handler().ServeHTTP(w, httptest.NewRequest("GET", "/infrastructure", nil))
+		var out struct {
+			Snapshots map[string]struct {
+				Data []newznab.Remaining
+				At   int64
+			}
+		}
+		if w.Code != 200 {
+			t.Fatalf("infrastructure: %d %s", w.Code, w.Body.String())
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+		got := out.Snapshots["indexers"]
+		if got.Data == nil || len(got.Data) != wantLen || got.At != now.Unix() {
+			t.Errorf("snapshot = %+v, want %d indexers at %d", got, wantLen, now.Unix())
+		}
+	}
+
+	a.Sample(ctx)
+	assertSnapshot(0)
+	now = now.Add(30 * time.Second)
+	a.Sample(ctx)
+	assertSnapshot(0)
+	now = now.Add(30 * time.Second)
+	b.Sample(ctx)
+	assertSnapshot(1)
+	now = now.Add(30 * time.Second)
+	a.Sample(ctx)
+	assertSnapshot(0)
+
+	// Unchanged data still refreshes, without assigning payload again.
+	if store.DialectOf(db) == store.SQLite {
+		if _, err := db.ExecContext(ctx, `CREATE TRIGGER reject_snapshot_payload_update
+BEFORE UPDATE OF payload ON stats_snapshots BEGIN SELECT RAISE(ABORT, 'unexpected payload update'); END`); err != nil {
+			t.Fatal(err)
+		}
+	}
+	now = now.Add(30 * time.Second)
+	a.Sample(ctx)
+	assertSnapshot(0)
+
+	if err := a.snapshot(ctx, "indexers", []newznab.Remaining{}); err != nil {
+		t.Fatalf("duplicate sample in the same second: %v", err)
+	}
 }
