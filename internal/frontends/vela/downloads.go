@@ -280,6 +280,17 @@ func (i *instance) grantDownload(w http.ResponseWriter, r *http.Request) {
 		if autoHandle == "" || !frontend.IsAutoVersionSelector(target.Release) {
 			binding.VersionID = req.VersionID
 		}
+		if !k.IsPluginKey() && release != "" && !strings.HasPrefix(release, frontend.VersionSelectorPrefix) {
+			blocked, err := i.host.OfflineDownloads.ReleaseBlocked(ctx, release)
+			if err != nil {
+				failed("blocklist_lookup_failed", err)
+				return
+			}
+			if blocked {
+				conflict("version_unavailable")
+				return
+			}
+		}
 	}
 	// An Auto receipt answers with the Auto slot's handle when the title
 	// lists one, so the client can resend it before and after a rebind; only

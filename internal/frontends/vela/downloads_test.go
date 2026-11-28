@@ -440,6 +440,12 @@ func TestDownloadGrantRetryRebindsUnpinnedBlockedRelease(t *testing.T) {
 			receipts: dated("r1", "pinned"),
 		},
 		{
+			name:   "initial concrete pin is blocked",
+			offers: slots,
+			opener: retryOpener{auto: "r2", blocked: map[string]bool{"r1": true}},
+			steps:  []step{{version: "listed-r1", status: http.StatusConflict, code: "version_unavailable"}},
+		},
+		{
 			name:     "undated receipt keeps exact replay",
 			receipt:  frontend.OfflineDownloadBinding{Release: "r1", ETag: `"r1"`},
 			opener:   retryOpener{auto: "r2", blocked: map[string]bool{"r1": true}},
