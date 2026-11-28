@@ -141,8 +141,21 @@ selector to request automatic selection. A concrete menu ID pins the
 download, even if the menu displays it as Auto or selects it by default.
 An automatic grant returns the Auto selector's handle when available. A
 retry can bind an automatic receipt to a different file after a positive
-blocklist check for the bound release. If the replacement is also blocked
-or the pinned release is blocked, Ether returns `version_unavailable`.
+blocklist check for the bound release. This happens at most once per
+receipt: if the replacement is also blocked, at the rebind or later, Ether
+returns `version_unavailable`. Concurrent retries share that one rebind.
+The limit holds once every node serving download grants records rebind
+history; an older node updates receipts without it. An automatic
+receipt accepts a retry that omits `versionId`, sends the title's Auto
+selector handle, or sends the current release's handle. An existing Auto receipt accepts the
+title's Auto selector handle even after the owner removes the slot. A
+release handle the rebind replaced is accepted only when Ether recorded
+that a grant returned it before the rebind; otherwise, as for a handle
+only an earlier Ether version returned, the retry gets `version_changed`,
+and the client can retry with the same idempotency key and omit
+`versionId`. A pinned receipt gets `version_changed` for a mismatched
+handle. A retry with the matching pin replays the download, and once that
+release is blocked it gets `version_unavailable`.
 
 A successful rebind returns a new `etag`. Discard the partial file and
 restart at byte 0. The title keeps its existing title-count charge.

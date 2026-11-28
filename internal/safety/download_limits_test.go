@@ -2,9 +2,12 @@ package safety
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"math"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -268,18 +271,31 @@ func TestOfflineDownloadRebindChargesOnce(t *testing.T) {
 		t.Fatalf("first grant = %+v, %v", d, err)
 	}
 	old := receipt("receipt")
-	if old.Day != "2026-11-25" || old.VersionID != "" || old.ETag != `"e1"` {
-		t.Fatalf("new receipt = %+v, want unpinned and dated by its UTC admission day", old)
+	if old.Day != "2026-11-25" || old.VersionID != "" || old.ETag != `"e1"` || old.PreviousRelease != "" {
+		t.Fatalf("new receipt = %+v, want unpinned, dated by its UTC admission day and never rebound", old)
+	}
+	// A receipt rebinds once, so each case below uses its own receipt for
+	// the title. Further receipts on the same day share the title's row.
+	for _, name := range []string{"late", "larger"} {
+		if d, err := admit(name, core.OfflineDownloadBinding{Release: name + "1", ETag: `"` + name + `1"`}, "", 100); err != nil || !d.Allowed {
+			t.Fatalf("%s grant = %+v, %v", name, d, err)
+		}
+	}
+	if b, o := usage("2026-11-25"); rows() != 1 || b != 100 || o != 100 {
+		t.Fatalf("same-day receipts usage = %d/%d over %d rows, want one row of 100", b, o, rows())
 	}
 
-	// Same day: the replacement takes over the receipt without a new charge.
+	// Same day: the replacement takes over the receipt without a new charge,
+	// and the receipt records the release it replaced.
 	second := old
 	second.Release, second.ETag = "r2", `"e2"`
 	if d, err := admit("receipt", second, `"e1"`, 100); err != nil || !d.Allowed {
 		t.Fatalf("same-day rebind = %+v, %v", d, err)
 	}
-	if got := receipt("receipt"); got != second {
-		t.Fatalf("rebound receipt = %+v, want %+v", got, second)
+	want := second
+	want.PreviousRelease = "r1"
+	if got := receipt("receipt"); got != want {
+		t.Fatalf("rebound receipt = %+v, want %+v", got, want)
 	}
 	if b, o := usage("2026-11-25"); rows() != 1 || b != 100 || o != 100 {
 		t.Fatalf("same-day rebind usage = %d/%d over %d rows, want one row of 100", b, o, rows())
@@ -298,13 +314,16 @@ func TestOfflineDownloadRebindChargesOnce(t *testing.T) {
 	// After UTC midnight a replacement no larger than the charge stays on
 	// the row its receipt was charged on: the title is not charged again.
 	now = time.Date(2026, 11, 26, 0, 30, 0, 0, time.UTC)
-	third := second
+	late := receipt("late")
+	third := late
 	third.Release, third.ETag = "r3", `"e3"`
-	if d, err := admit("receipt", third, `"e2"`, 100); err != nil || !d.Allowed {
+	if d, err := admit("late", third, late.ETag, 100); err != nil || !d.Allowed {
 		t.Fatalf("next-day rebind = %+v, %v", d, err)
 	}
-	if got := receipt("receipt"); got != third {
-		t.Fatalf("next-day rebind receipt = %+v, want %+v", got, third)
+	want = third
+	want.PreviousRelease = late.Release
+	if got := receipt("late"); got != want {
+		t.Fatalf("next-day rebind receipt = %+v, want %+v", got, want)
 	}
 	if b, o := usage("2026-11-25"); rows() != 1 || b != 100 || o != 100 {
 		t.Fatalf("next-day rebind usage = %d/%d over %d rows, want one row of 100", b, o, rows())
@@ -316,13 +335,16 @@ func TestOfflineDownloadRebindChargesOnce(t *testing.T) {
 	if d, err := admit("other", core.OfflineDownloadBinding{Release: "r9", ETag: `"e9"`}, "", 200); err != nil || !d.Allowed {
 		t.Fatalf("next-day grant = %+v, %v", d, err)
 	}
-	fourth := third
+	larger := receipt("larger")
+	fourth := larger
 	fourth.Release, fourth.ETag, fourth.Day = "r4", `"e4"`, "2026-11-26"
-	if d, err := admit("receipt", fourth, `"e3"`, 300); err != nil || !d.Allowed {
+	if d, err := admit("larger", fourth, larger.ETag, 300); err != nil || !d.Allowed {
 		t.Fatalf("larger next-day rebind = %+v, %v", d, err)
 	}
-	if got := receipt("receipt"); got != fourth {
-		t.Fatalf("larger next-day rebind receipt = %+v, want %+v", got, fourth)
+	want = fourth
+	want.PreviousRelease = larger.Release
+	if got := receipt("larger"); got != want {
+		t.Fatalf("larger next-day rebind receipt = %+v, want %+v", got, want)
 	}
 	if b, o := usage("2026-11-25"); b != 100 || o != 100 {
 		t.Fatalf("yesterday's row = %d/%d, want 100 kept", b, o)
@@ -332,9 +354,10 @@ func TestOfflineDownloadRebindChargesOnce(t *testing.T) {
 	}
 
 	// A smaller replacement refunds nothing.
-	fifth := fourth
+	other := receipt("other")
+	fifth := other
 	fifth.Release, fifth.ETag = "r5", `"e5"`
-	if d, err := admit("receipt", fifth, `"e4"`, 50); err != nil || !d.Allowed {
+	if d, err := admit("other", fifth, other.ETag, 50); err != nil || !d.Allowed {
 		t.Fatalf("smaller rebind = %+v, %v", d, err)
 	}
 	if b, o := usage("2026-11-26"); b != 300 || o != 300 {
@@ -343,13 +366,17 @@ func TestOfflineDownloadRebindChargesOnce(t *testing.T) {
 
 	// Growth past the current period's GB limit is refused and leaves the
 	// receipt as it was.
-	over := fifth
+	if d, err := admit("spare", core.OfflineDownloadBinding{Release: "s1", ETag: `"s1"`}, "", 100); err != nil || !d.Allowed {
+		t.Fatalf("spare grant = %+v, %v", d, err)
+	}
+	spare := receipt("spare")
+	over := spare
 	over.Release, over.ETag = "r6", `"e6"`
-	d, err := admit("receipt", over, `"e5"`, 1<<30+200)
+	d, err := admit("spare", over, spare.ETag, 1<<30+200)
 	if err != nil || d.Allowed || d.Unit != "gb" || !d.ResetAt.Equal(time.Date(2026, 11, 27, 0, 0, 0, 0, time.UTC)) {
 		t.Fatalf("over-cap rebind = %+v, %v", d, err)
 	}
-	if got := receipt("receipt"); got != fifth {
+	if got := receipt("spare"); got != spare {
 		t.Fatalf("refused rebind changed the receipt to %+v", got)
 	}
 	if b, _ := usage("2026-11-26"); b != 300 {
@@ -436,7 +463,7 @@ func TestOfflineDownloadRebindAcrossResetUsesCurrentPeriod(t *testing.T) {
 		if d, err := admit("a", next, old.ETag, 1<<30); err != nil || !d.Allowed {
 			t.Fatalf("rebind = %+v, %v", d, err)
 		}
-		next.Day = "2026-11-26"
+		next.Day, next.PreviousRelease = "2026-11-26", old.Release
 		if got := receipt("a"); got != next {
 			t.Fatalf("receipt = %+v, want %+v", got, next)
 		}
@@ -568,8 +595,10 @@ func TestOfflineDownloadCompetingRebinds(t *testing.T) {
 	if err := db.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(SUM(bytes),0) FROM safety_download_usage WHERE user_id=?`, viewer.ID).Scan(&n, &bytes); err != nil || n != 1 || bytes != 150 {
 		t.Fatalf("usage = %d rows, %d bytes, %v; want one row of 150", n, bytes, err)
 	}
-	if got, err := s.OfflineDownloadReceipt(ctx, viewer, "receipt"); err != nil || got != winner {
-		t.Fatalf("receipt = %+v, %v; want %+v", got, err, winner)
+	want := winner
+	want.PreviousRelease = "r1"
+	if got, err := s.OfflineDownloadReceipt(ctx, viewer, "receipt"); err != nil || got != want {
+		t.Fatalf("receipt = %+v, %v; want %+v", got, err, want)
 	}
 }
 
@@ -604,4 +633,263 @@ func TestOfflineDownloadRebindNeedsUnpinnedDatedReceipt(t *testing.T) {
 			t.Fatalf("%s replay = %+v, %v", receipt, d, err)
 		}
 	}
+}
+
+// A receipt rebinds once. The replaced release stays on it, also when the
+// rebind moved it to a later quota period, and a second rebind loses without
+// touching usage. A replay of the current file still succeeds.
+func TestOfflineDownloadRebindsOnce(t *testing.T) {
+	ctx := context.Background()
+	db := store.OpenTest(t)
+	s, err := New(ctx, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 11, 25, 22, 0, 0, 0, time.UTC)
+	s.now = func() time.Time { return now }
+	s.SetDownloadDefaults(func() core.DownloadAllowance {
+		return core.DownloadAllowance{LimitUnit: "gb", LimitAmount: 1, LimitPeriod: "day"}
+	})
+	viewer := &core.User{ID: 2}
+	title := core.MovieKey(101)
+	usage := func() string {
+		t.Helper()
+		var n int
+		var bytes, offline int64
+		if err := db.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(SUM(bytes),0), COALESCE(SUM(offline_bytes),0) FROM safety_download_usage WHERE user_id=?`, viewer.ID).Scan(&n, &bytes, &offline); err != nil {
+			t.Fatal(err)
+		}
+		return fmt.Sprintf("%d rows %d/%d", n, bytes, offline)
+	}
+	receipt := func() core.OfflineDownloadBinding {
+		t.Helper()
+		b, err := s.OfflineDownloadReceipt(ctx, viewer, "receipt")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	if d, err := s.AdmitOfflineDownload(ctx, viewer, title, "receipt", core.OfflineDownloadBinding{Release: "r1", ETag: `"e1"`}, "", 100); err != nil || !d.Allowed {
+		t.Fatalf("first grant = %+v, %v", d, err)
+	}
+	// The rebind lands after UTC midnight and grows, so it moves to today.
+	now = time.Date(2026, 11, 26, 0, 30, 0, 0, time.UTC)
+	old := receipt()
+	next := old
+	next.Release, next.ETag = "r2", `"e2"`
+	if d, err := s.AdmitOfflineDownload(ctx, viewer, title, "receipt", next, old.ETag, 200); err != nil || !d.Allowed {
+		t.Fatalf("rebind = %+v, %v", d, err)
+	}
+	rebound, before := receipt(), usage()
+	for _, at := range []time.Time{now, time.Date(2026, 11, 27, 1, 0, 0, 0, time.UTC)} {
+		now = at
+		again := rebound
+		again.Release, again.ETag = "r3", `"e3"`
+		if _, err := s.AdmitOfflineDownload(ctx, viewer, title, "receipt", again, rebound.ETag, 300); !errors.Is(err, core.ErrSourceChanged) {
+			t.Fatalf("second rebind at %s err = %v, want ErrSourceChanged", at, err)
+		}
+		if got := receipt(); got != rebound {
+			t.Fatalf("second rebind at %s changed the receipt to %+v", at, got)
+		}
+		if got := usage(); got != before {
+			t.Fatalf("second rebind at %s changed usage from %s to %s", at, before, got)
+		}
+	}
+	if want := (core.OfflineDownloadBinding{Release: "r2", ETag: `"e2"`, Day: "2026-11-26", PreviousRelease: "r1"}); rebound != want {
+		t.Fatalf("rebound receipt = %+v, want %+v", rebound, want)
+	}
+	// A replay of the current file, with or without its history read back.
+	replay := rebound
+	replay.PreviousRelease = ""
+	for _, b := range []core.OfflineDownloadBinding{rebound, replay} {
+		if d, err := s.AdmitOfflineDownload(ctx, viewer, title, "receipt", b, "", 200); err != nil || !d.Allowed {
+			t.Fatalf("replay %+v = %+v, %v", b, d, err)
+		}
+	}
+	if got := usage(); got != before {
+		t.Fatalf("replay changed usage from %s to %s", before, got)
+	}
+}
+
+// A receipt records that it answered with its release's own handle, from the
+// admission or a later replay, and keeps that through its rebind: replays
+// after the rebind answer for the replacement and change nothing.
+func TestOfflineDownloadRecordsTheIssuedHandle(t *testing.T) {
+	ctx := context.Background()
+	db := store.OpenTest(t)
+	s, err := New(ctx, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.now = func() time.Time { return time.Date(2026, 11, 25, 12, 0, 0, 0, time.UTC) }
+	viewer := &core.User{ID: 2}
+	title := core.MovieKey(101)
+	admit := func(receipt string, b core.OfflineDownloadBinding, expected string) core.OfflineDownloadBinding {
+		t.Helper()
+		if d, err := s.AdmitOfflineDownload(ctx, viewer, title, receipt, b, expected, 100); err != nil || !d.Allowed {
+			t.Fatalf("%s admit %+v = %+v, %v", receipt, b, d, err)
+		}
+		got, err := s.OfflineDownloadReceipt(ctx, viewer, receipt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	for _, tc := range []struct {
+		name                     string
+		first, replay, afterward bool
+	}{
+		{"issued by the admission", true, false, true},
+		{"issued by a replay", false, true, true},
+		{"never issued", false, false, false},
+	} {
+		got := admit(tc.name, core.OfflineDownloadBinding{Release: "r1", ETag: `"e1"`, HandleIssued: tc.first}, "")
+		replay := got
+		replay.HandleIssued = tc.replay
+		got = admit(tc.name, replay, "")
+		if got.HandleIssued != tc.afterward {
+			t.Fatalf("%s: receipt before the rebind = %+v", tc.name, got)
+		}
+		next := got
+		next.Release, next.ETag, next.HandleIssued = "r2", `"e2"`, !tc.afterward
+		got = admit(tc.name, next, `"e1"`)
+		if got.PreviousRelease != "r1" || got.HandleIssued != tc.afterward {
+			t.Fatalf("%s: rebound receipt = %+v", tc.name, got)
+		}
+		replay = got
+		replay.HandleIssued = true
+		if got = admit(tc.name, replay, ""); got.HandleIssued != tc.afterward {
+			t.Fatalf("%s: receipt after a replay of the replacement = %+v", tc.name, got)
+		}
+	}
+}
+
+// A rebind whose receipt update matches no row rolls the usage it raised
+// back. A trigger makes the update a no-op on SQLite.
+func TestOfflineDownloadRebindMissRollsBackUsage(t *testing.T) {
+	ctx := context.Background()
+	db := store.OpenTest(t)
+	if store.DialectOf(db) != store.SQLite {
+		t.Skip("the no-op update uses a SQLite trigger")
+	}
+	s, err := New(ctx, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.now = func() time.Time { return time.Date(2026, 11, 25, 12, 0, 0, 0, time.UTC) }
+	s.SetDownloadDefaults(func() core.DownloadAllowance {
+		return core.DownloadAllowance{LimitUnit: "gb", LimitAmount: 1, LimitPeriod: "day"}
+	})
+	viewer := &core.User{ID: 2}
+	title := core.MovieKey(101)
+	if d, err := s.AdmitOfflineDownload(ctx, viewer, title, "receipt", core.OfflineDownloadBinding{Release: "r1", ETag: `"e1"`}, "", 100); err != nil || !d.Allowed {
+		t.Fatalf("first grant = %+v, %v", d, err)
+	}
+	old, err := s.OfflineDownloadReceipt(ctx, viewer, "receipt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TRIGGER skip_grant_update BEFORE UPDATE ON safety_offline_download_grants BEGIN SELECT RAISE(IGNORE); END`); err != nil {
+		t.Fatal(err)
+	}
+	next := old
+	next.Release, next.ETag = "r2", `"e2"`
+	if _, err := s.AdmitOfflineDownload(ctx, viewer, title, "receipt", next, old.ETag, 150); !errors.Is(err, core.ErrSourceChanged) {
+		t.Fatalf("missed rebind err = %v, want ErrSourceChanged", err)
+	}
+	var bytes, offline int64
+	if err := db.QueryRowContext(ctx, `SELECT bytes, offline_bytes FROM safety_download_usage WHERE user_id=? AND item_key=?`, viewer.ID, int64(title)).Scan(&bytes, &offline); err != nil || bytes != 100 || offline != 100 {
+		t.Fatalf("usage = %d/%d, %v; want 100/100 rolled back", bytes, offline, err)
+	}
+	if got, err := s.OfflineDownloadReceipt(ctx, viewer, "receipt"); err != nil || got != old {
+		t.Fatalf("receipt = %+v, %v; want %+v", got, err, old)
+	}
+}
+
+// Receipts stored before safety/6 have no rebind history. A dated Auto
+// receipt can still rebind once after the upgrade; an undated or pinned one
+// keeps exact replay only.
+func TestOfflineDownloadReceiptHistoryUpgrade(t *testing.T) {
+	release5 := map[string]int{"safety": 5}
+	legacy := func(t *testing.T, db *sql.DB) {
+		t.Helper()
+		for _, row := range [][]any{
+			{"auto", "r1", "", `"e1"`, "2026-11-25"},
+			{"undated", "r1", "", `"e1"`, ""},
+			{"pinned", "r1", "v1", `"e1"`, "2026-11-25"},
+		} {
+			if _, err := db.Exec(`INSERT INTO safety_offline_download_grants(user_id,receipt,release_id,version_id,etag,day) VALUES(2,?,?,?,?,?)`, row...); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	check := func(t *testing.T, db *sql.DB) {
+		t.Helper()
+		ctx := context.Background()
+		s, err := New(ctx, db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.now = func() time.Time { return time.Date(2026, 11, 25, 12, 0, 0, 0, time.UTC) }
+		viewer := &core.User{ID: 2}
+		title := core.MovieKey(101)
+		for _, name := range []string{"auto", "undated", "pinned"} {
+			old, err := s.OfflineDownloadReceipt(ctx, viewer, name)
+			if err != nil || old.ETag != `"e1"` || old.PreviousRelease != "" || old.HandleIssued {
+				t.Fatalf("%s receipt after upgrade = %+v, %v", name, old, err)
+			}
+			next := old
+			next.Release, next.ETag = "r2", `"e2"`
+			_, err = s.AdmitOfflineDownload(ctx, viewer, title, name, next, old.ETag, 100)
+			if name != "auto" {
+				if !errors.Is(err, core.ErrSourceChanged) {
+					t.Fatalf("%s rebind err = %v, want ErrSourceChanged", name, err)
+				}
+				continue
+			}
+			if err != nil {
+				t.Fatalf("legacy auto rebind err = %v", err)
+			}
+			rebound, err := s.OfflineDownloadReceipt(ctx, viewer, name)
+			if err != nil || rebound.Release != "r2" || rebound.PreviousRelease != "r1" {
+				t.Fatalf("legacy auto receipt after its rebind = %+v, %v", rebound, err)
+			}
+			again := rebound
+			again.Release, again.ETag = "r3", `"e3"`
+			if _, err := s.AdmitOfflineDownload(ctx, viewer, title, name, again, rebound.ETag, 100); !errors.Is(err, core.ErrSourceChanged) {
+				t.Fatalf("legacy auto second rebind err = %v, want ErrSourceChanged", err)
+			}
+		}
+	}
+	t.Run("sqlite", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "ether.db")
+		old, err := store.OpenPath(store.WithMigrationCeiling(context.Background(), release5), path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		legacy(t, old)
+		old.Close()
+		db, err := store.OpenPath(context.Background(), path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { db.Close() })
+		check(t, db)
+	})
+	t.Run("postgres", func(t *testing.T) {
+		url := os.Getenv(store.TestPostgresEnv)
+		if url == "" {
+			t.Skip(store.TestPostgresEnv + " not set")
+		}
+		db, err := store.OpenTestPostgres(store.WithMigrationCeiling(context.Background(), release5), url)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { db.Close() })
+		legacy(t, db)
+		if err := store.Migrate(context.Background(), db); err != nil {
+			t.Fatal("upgrade:", err)
+		}
+		check(t, db)
+	})
 }

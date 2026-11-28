@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 type downloadReceiptReader interface {
@@ -14,7 +15,7 @@ type downloadReceiptReader interface {
 
 func offlineDownloadReceipt(ctx context.Context, db downloadReceiptReader, user int64, receipt string) (core.OfflineDownloadBinding, error) {
 	var b core.OfflineDownloadBinding
-	err := db.QueryRowContext(ctx, `SELECT release_id, version_id, etag, day FROM safety_offline_download_grants WHERE user_id=? AND receipt=?`, user, receipt).Scan(&b.Release, &b.VersionID, &b.ETag, &b.Day)
+	err := db.QueryRowContext(ctx, `SELECT release_id, version_id, etag, day, previous_release, handle_issued FROM safety_offline_download_grants WHERE user_id=? AND receipt=?`, user, receipt).Scan(&b.Release, &b.VersionID, &b.ETag, &b.Day, &b.PreviousRelease, &b.HandleIssued)
 	if err == sql.ErrNoRows {
 		err = nil
 	}
@@ -45,11 +46,24 @@ func (s *Service) AdmitOfflineDownload(ctx context.Context, u *core.User, key co
 	}
 	now := s.nowTime()
 	if old.ETag != "" {
-		binding.Day = old.Day
+		// A replay, or a competing retry that opened the replacement which
+		// already won, matches whatever history the receipt has. A replay
+		// before the rebind that answers with the release's own handle
+		// records it.
+		issued := binding.HandleIssued && !old.HandleIssued && old.PreviousRelease == ""
+		binding.Day, binding.PreviousRelease, binding.HandleIssued = old.Day, old.PreviousRelease, old.HandleIssued
 		if old == binding {
+			if issued {
+				if _, err := tx.ExecContext(ctx, `UPDATE safety_offline_download_grants SET handle_issued=1 WHERE user_id=? AND receipt=? AND etag=? AND previous_release=''`, u.ID, receipt, old.ETag); err != nil {
+					return core.DownloadLimitDecision{}, err
+				}
+				if err := tx.Commit(); err != nil {
+					return core.DownloadLimitDecision{}, err
+				}
+			}
 			return core.DownloadLimitDecision{Allowed: true}, nil
 		}
-		if expectedETag == "" || old.ETag != expectedETag || old.VersionID != "" || binding.VersionID != "" || old.Day == "" {
+		if expectedETag == "" || old.ETag != expectedETag || old.VersionID != "" || binding.VersionID != "" || old.Day == "" || old.PreviousRelease != "" {
 			return core.DownloadLimitDecision{}, core.ErrSourceChanged
 		}
 		return s.rebindOfflineDownload(ctx, tx, u, key, receipt, old, binding, bytes, now)
@@ -67,8 +81,8 @@ func (s *Service) AdmitOfflineDownload(ctx context.Context, u *core.User, key co
 			return core.DownloadLimitDecision{}, err
 		}
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO safety_offline_download_grants(user_id,receipt,release_id,version_id,etag,day) VALUES(?,?,?,?,?,?)`,
-		u.ID, receipt, binding.Release, binding.VersionID, binding.ETag, day); err != nil {
+	if _, err := tx.ExecContext(ctx, `INSERT INTO safety_offline_download_grants(user_id,receipt,release_id,version_id,etag,day,handle_issued) VALUES(?,?,?,?,?,?,?)`,
+		u.ID, receipt, binding.Release, binding.VersionID, binding.ETag, day, store.BoolInt(binding.HandleIssued)); err != nil {
 		return core.DownloadLimitDecision{}, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -77,13 +91,14 @@ func (s *Service) AdmitOfflineDownload(ctx context.Context, u *core.User, key co
 	return core.DownloadLimitDecision{Allowed: true}, nil
 }
 
-// rebindOfflineDownload moves an unpinned receipt to a replacement file. The
-// title stays charged once on the usage row of the receipt's admission day,
-// and a smaller file refunds nothing. Growth within that day's GB period is
-// checked against the period and raises the row. Growth on a receipt from an
-// earlier period is admitted like a new download in the current one (the
-// client fetches the replacement from byte 0 now) and the receipt moves to
-// today's row. A refusal leaves the receipt and usage unchanged.
+// rebindOfflineDownload moves an unpinned receipt to a replacement file, once:
+// the receipt records the release it replaced and keeps whether it issued
+// that release's handle. The title stays charged once on the usage row of the
+// receipt's admission day, and a smaller file refunds nothing. Growth within
+// that day's GB period is checked against the period and raises the row.
+// Growth on a receipt from an earlier period is admitted like a new download
+// in the current one (the client fetches the replacement from byte 0 now) and
+// the receipt moves to today's row. A refusal leaves the receipt and usage unchanged.
 func (s *Service) rebindOfflineDownload(ctx context.Context, tx *sql.Tx, u *core.User, key core.RatingKey, receipt string, old, binding core.OfflineDownloadBinding, bytes int64, now time.Time) (core.DownloadLimitDecision, error) {
 	day := old.Day
 	if !u.IsOwner {
@@ -114,8 +129,8 @@ func (s *Service) rebindOfflineDownload(ctx context.Context, tx *sql.Tx, u *core
 			return core.DownloadLimitDecision{}, err
 		}
 	}
-	result, err := tx.ExecContext(ctx, `UPDATE safety_offline_download_grants SET release_id=?, etag=?, day=? WHERE user_id=? AND receipt=? AND etag=?`,
-		binding.Release, binding.ETag, day, u.ID, receipt, old.ETag)
+	result, err := tx.ExecContext(ctx, `UPDATE safety_offline_download_grants SET release_id=?, etag=?, day=?, previous_release=? WHERE user_id=? AND receipt=? AND etag=? AND previous_release=''`,
+		binding.Release, binding.ETag, day, old.Release, u.ID, receipt, old.ETag)
 	if err != nil {
 		return core.DownloadLimitDecision{}, err
 	}

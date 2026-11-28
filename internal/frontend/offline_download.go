@@ -42,7 +42,9 @@ type OfflineDownloadBinding = core.OfflineDownloadBinding
 // original in the same transaction as the shared download quota.
 // AdmitOfflineDownload's expected ETag is empty for a new receipt or a replay.
 // For a rebind it names the receipt's current ETag: an unpinned, dated receipt
-// still bound to it moves to the new binding, with the title charged once.
+// still bound to it that has not rebound before moves to the new binding and
+// records the release it replaced, with the title charged once. The
+// binding's HandleIssued says the grant answers with the release's own handle.
 type OfflineDownloadQuota interface {
 	OfflineDownloadReceipt(context.Context, *Viewer, string) (OfflineDownloadBinding, error)
 	AdmitOfflineDownload(ctx context.Context, v *Viewer, key RatingKey, receipt string, binding OfflineDownloadBinding, expectedETag string, bytes int64) (DownloadLimitDecision, error)
