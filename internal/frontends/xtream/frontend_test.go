@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"encoding/xml"
 	"fmt"
 	"io"
 	"net/http"
@@ -634,5 +635,71 @@ func TestArchiveHLSRoutesPartsOnTheSameSession(t *testing.T) {
 	auth.revoked = true
 	if w = request(h, archive+part); w.Code != http.StatusUnauthorized {
 		t.Fatalf("segment status after revocation = %d", w.Code)
+	}
+}
+
+func TestXMLTVFailureIsAtomic(t *testing.T) {
+	host, _ := testHost(t)
+	fail := true
+	host.Now = func() time.Time { return time.Unix(1700000000, 0) }
+	host.LiveTV = frontendtest.LiveTV{
+		ChannelsFunc: func(context.Context, *frontend.Viewer) ([]frontend.LiveChannel, error) {
+			channels := make([]frontend.LiveChannel, frontend.MaxLiveGuideExportChannels+1)
+			for n := range channels {
+				channels[n] = frontend.LiveChannel{ID: strconv.Itoa(n), Name: "News"}
+			}
+			return channels, nil
+		},
+		GuideFunc: func(_ context.Context, _ *frontend.Viewer, q frontend.LiveGuideQuery) ([]frontend.LiveProgramme, error) {
+			if fail && len(q.Channels) == 1 {
+				return nil, fmt.Errorf("guide unavailable")
+			}
+			return nil, nil
+		},
+	}
+	h := mount(t, host)
+	path := "/xmltv.php?" + authQuery()
+	if w := request(h, path); w.Code != http.StatusServiceUnavailable || strings.Contains(w.Body.String(), xml.Header) {
+		t.Fatalf("HTTP %d: XML prefix sent on failed guide query", w.Code)
+	}
+	fail = false
+	w := request(h, path)
+	var doc struct{ XMLName xml.Name }
+	if w.Code != http.StatusOK || xml.Unmarshal(w.Body.Bytes(), &doc) != nil || doc.XMLName.Local != "tv" {
+		t.Fatalf("HTTP %d: invalid XMLTV response", w.Code)
+	}
+}
+
+// A channel the viewer may no longer see must not appear in the next export:
+// nothing about the guide is retained between requests.
+func TestXMLTVFollowsTheViewersCurrentChannels(t *testing.T) {
+	host, _ := testHost(t)
+	now := time.Unix(1700000000, 0)
+	host.Now = func() time.Time { return now }
+	visible := []string{"1", "2"}
+	host.LiveTV = frontendtest.LiveTV{
+		ChannelsFunc: func(context.Context, *frontend.Viewer) ([]frontend.LiveChannel, error) {
+			var out []frontend.LiveChannel
+			for _, id := range visible {
+				out = append(out, frontend.LiveChannel{ID: id, Name: "Ch" + id})
+			}
+			return out, nil
+		},
+		GuideFunc: func(_ context.Context, _ *frontend.Viewer, q frontend.LiveGuideQuery) ([]frontend.LiveProgramme, error) {
+			var out []frontend.LiveProgramme
+			for _, id := range q.Channels {
+				out = append(out, frontend.LiveProgramme{ChannelID: id, Title: "Show" + id, Start: now, End: now.Add(time.Hour)})
+			}
+			return out, nil
+		},
+	}
+	h := mount(t, host)
+	path := "/xmltv.php?" + authQuery()
+	if w := request(h, path); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "Show2") {
+		t.Fatalf("HTTP %d: channel 2 missing: %s", w.Code, w.Body.String())
+	}
+	visible = []string{"1"}
+	if w := request(h, path); w.Code != http.StatusOK || strings.Contains(w.Body.String(), "Show2") || !strings.Contains(w.Body.String(), "Show1") {
+		t.Fatalf("HTTP %d: export outlived the viewer's access: %s", w.Code, w.Body.String())
 	}
 }
