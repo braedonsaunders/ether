@@ -54,7 +54,31 @@ func (r *Runtime) route(ctx context.Context, id string) (Route, error) {
 	}
 	return out, nil
 }
+func (stored Route) accepts(route Route) bool {
+	return stored == route || (stored.Fence == route.Fence && stored.SourceGeneration > route.SourceGeneration)
+}
+
 func (r *Runtime) putRoute(ctx context.Context, route Route) error {
+	// Read the route and its coordinator in one statement so the no-op
+	// decision cannot combine different generations across writes.
+	var raw string
+	var coordinator sql.NullInt64
+	var got Route
+	err := r.o.DB.QueryRowContext(ctx, `SELECT r.route,c.generation
+FROM clusterplayback_routes r LEFT JOIN clusterplayback_coordinators c
+ON c.session=r.session AND c.generation=r.generation WHERE r.session=?`, route.Fence.Session).Scan(&raw, &coordinator)
+	if err == nil && json.Unmarshal([]byte(raw), &got) == nil && got.Fence.Session == route.Fence.Session {
+		if got.Fence.Generation >= route.Fence.Generation && !got.accepts(route) {
+			return ErrDenied
+		}
+		if got.accepts(route) &&
+			(route.Fence.Generation <= 0 || (coordinator.Valid && coordinator.Int64 == route.Fence.Generation)) {
+			if !r.clockReady() {
+				return ErrDenied
+			}
+			return nil
+		}
+	}
 	b, e := json.Marshal(route)
 	if e != nil {
 		return e
@@ -63,8 +87,8 @@ func (r *Runtime) putRoute(ctx context.Context, route Route) error {
 	if e != nil {
 		return e
 	}
-	got, e := r.route(ctx, route.Fence.Session)
-	if e != nil || (got != route && (got.Fence != route.Fence || got.SourceGeneration <= route.SourceGeneration)) {
+	got, e = r.route(ctx, route.Fence.Session)
+	if e != nil || !got.accepts(route) {
 		return ErrDenied
 	}
 	if changed, err := result.RowsAffected(); err == nil && changed > 0 {
@@ -93,4 +117,3 @@ func (v *Verifier) VerifyRetired(ctx context.Context, f placement.Fence, _ strin
 }
 
 var _ placement.RetirementVerifier = (*Verifier)(nil)
-var _ = sql.ErrNoRows
