@@ -249,10 +249,38 @@ func (s *Service) notePin(ctx context.Context, key core.RatingKey, releaseID str
 }
 
 func (s *Service) notePinForClient(ctx context.Context, key core.RatingKey, releaseID string, status PinStatus, reason, client string) {
+	s.notePinStatus(ctx, key, releaseID, status, reason, client, false)
+}
+
+// NotePreferredOpenFailure records on the title's pin that releaseID, the
+// preferred release a resolve selected, failed to open for playback, as
+// resolvePreferred records a failed validation: rejected for this title, or
+// else unavailable. Only a pin that is still a preference for releaseID
+// changes. The write is queued behind the healthy status that the resolve
+// queued before playback opened the release.
+func (s *Service) NotePreferredOpenFailure(ctx context.Context, req core.ResolveRequest, releaseID, reason string, rejected bool) {
+	if req.Title == nil {
+		return
+	}
+	status := PinUnavailable
+	if rejected {
+		status = PinRejected
+	}
+	ctx = context.WithValue(ctx, requestBookkeepingKey{}, true)
+	s.notePinStatus(ctx, req.Title.Key, releaseID, status, reason, clientDisplayName(req.Client), true)
+}
+
+// notePinStatus is notePinForClient; preferredOnly limits it, in memory and
+// in the database, to a pin that is still a preference for releaseID.
+func (s *Service) notePinStatus(ctx context.Context, key core.RatingKey, releaseID string, status PinStatus, reason, client string, preferredOnly bool) {
 	now := s.now()
 	s.con.mu.Lock()
 	p, ok := s.con.pins[key]
 	matched := ok && p.Release.ID == releaseID
+	if preferredOnly {
+		matched = matched && p.Fallback
+		ok = matched // and no write
+	}
 	if matched {
 		p.LastStatus, p.LastReason, p.LastCheckedAt = status, reason, now
 		s.con.pins[key] = p
@@ -264,9 +292,12 @@ func (s *Service) notePinForClient(ctx context.Context, key core.RatingKey, rele
 	if !ok || s.db == nil {
 		return
 	}
+	query := `UPDATE resolver_pins SET last_status=?, last_reason=?, last_checked_at=? WHERE rating_key=? AND release_id=?`
+	if preferredOnly {
+		query += ` AND fallback=1`
+	}
 	s.persistBookkeeping(ctx, func(ctx context.Context) {
-		_, err := s.db.ExecContext(ctx,
-			`UPDATE resolver_pins SET last_status=?, last_reason=?, last_checked_at=? WHERE rating_key=? AND release_id=?`,
+		_, err := s.db.ExecContext(ctx, query,
 			string(status), reason, now.Unix(), int64(key), releaseID)
 		if err != nil {
 			s.log.Debug("resolver pin status not saved", "title", key, "err", err)

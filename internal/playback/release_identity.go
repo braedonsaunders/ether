@@ -5,11 +5,13 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"path"
 	"slices"
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
 )
 
@@ -255,6 +257,36 @@ func (m *Manager) preferredRelease(s *session) (string, bool) {
 		return pins.PreferredRelease(core.ResolveRequest{Title: s.title, Client: s.caps, User: &s.user, Prefer: s.preferenceSelector()})
 	}
 	return "", false
+}
+
+// notePreferredOpenFailure reports to the resolver that releaseID, the
+// preferred release (preferred) that this Play's resolution selected, failed
+// to open, so the pin no longer reads as playing. A cancelled open, a closing
+// session, an exact pick, an offline download, a provisional probe outcome,
+// a detail-page probe and a background analysis report nothing. A failure markBad handled already shows on the pin
+// through the blocklist. A rejection for this title, or content that is not
+// this title, is a rejection; anything else is unavailable.
+func (m *Manager) notePreferredOpenFailure(ctx context.Context, s *session, preferred, releaseID string, err error) {
+	if preferred == "" || releaseID != preferred || s.exact || s.offlineOriginal != nil || ctx.Err() != nil || m.ctx.Err() != nil ||
+		core.IndexerPurpose(ctx) == core.IndexerPurposeDetail || core.IsBackgroundAnalysis(ctx) ||
+		errors.Is(err, context.Canceled) || errors.Is(err, errRuntimeMismatchDeferred) || errors.Is(err, frontend.ErrTrackSourceUnavailable) {
+		return
+	}
+	rejected := errors.Is(err, core.ErrWrongContent)
+	if permanentSourceFailure(err) {
+		if !errors.Is(err, core.ErrReleaseRejected) || m.releaseBlockedLocally(releaseID) {
+			return
+		}
+		rejected = true
+	}
+	s.mu.Lock()
+	closed := s.closed
+	s.mu.Unlock()
+	if pins, ok := m.deps.Resolver.(interface {
+		NotePreferredOpenFailure(context.Context, core.ResolveRequest, string, string, bool)
+	}); ok && !closed {
+		pins.NotePreferredOpenFailure(ctx, core.ResolveRequest{Title: s.title, Client: s.caps}, releaseID, OwnerError(err), rejected)
+	}
 }
 
 // preferenceSelector is the selector the owner's preference is looked up with:

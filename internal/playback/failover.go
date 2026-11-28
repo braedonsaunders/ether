@@ -258,6 +258,9 @@ func (m *Manager) openInitial(ctx context.Context, s *session, profile core.Qual
 		return true
 	})
 	defer rt.close(m)
+	rt.onRejected = func(r core.Release) {
+		m.notePreferredOpenFailure(ctx, s, r.ID, r.ID, fmt.Errorf("probe %s: %w: runtime doesn't match this title", r.Name, core.ErrReleaseRejected))
+	}
 	adoptInitial := func(g *generation, extraTried ...string) (*generation, error) {
 		if s.offlineOriginal == nil {
 			if alt := m.copySourceAtCapacity(ctx, s, profile, g, tried); alt != nil {
@@ -289,6 +292,7 @@ func (m *Manager) openInitial(ctx context.Context, s *session, profile core.Qual
 				m.log.Debug("persist runtime rejection failed", "key", s.title.Key, "release", r.ID, "err", err)
 			}
 			m.rememberOpenFailure(s, r, core.ErrReleaseRejected)
+			rt.rejected(r)
 		}
 		m.log.Info("probed runtime consensus overrides catalogue runtime",
 			"session", s.id, "release", fRes.Release.Name, "consensus", med, "catalogue", s.title.Runtime, "fallback", true)
@@ -470,6 +474,9 @@ func (m *Manager) openInitial(ctx context.Context, s *session, profile core.Qual
 				needsAudioProbe = true
 			}
 		}
+		if res.PreferenceUsed != "" {
+			rt.tryingPreferred(res.PreferenceUsed)
+		}
 		g, err := m.openGeneration(openCtx, s, res, fallback, cached)
 		if err == nil && s.offlineOriginal == nil && m.videoOff(s.caps) {
 			if dec, needs := m.probedNeedsVideoTranscode(g.infoSnapshot(), s.caps); needs {
@@ -622,6 +629,7 @@ func (m *Manager) openInitial(ctx context.Context, s *session, profile core.Qual
 		if isSlot {
 			m.noteStaleRelease(s.ident.key, res.Release.ID, s.title, "", err.Error())
 		}
+		m.notePreferredOpenFailure(ctx, s, res.PreferenceUsed, res.Release.ID, err)
 		tried = append(tried, res.Release.ID)
 		alternates = res.Alternates
 		res, cached, fromResume = nil, nil, false
@@ -1079,6 +1087,7 @@ func (m *Manager) probeGeneration(ctx context.Context, s *session, res *core.Res
 						m.log.Debug("persist runtime rejection failed", "key", s.title.Key, "release", r.ID, "err", err)
 					}
 					m.rememberOpenFailure(s, r, core.ErrReleaseRejected)
+					rt.rejected(r)
 				}
 				m.log.Info("probed runtime consensus overrides catalogue runtime",
 					"session", s.id, "release", res.Release.Name, "consensus", consensusDur, "catalogue", effTitle.Runtime)
