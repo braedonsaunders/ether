@@ -46,6 +46,7 @@ type floorStat struct {
 // SetDiskUsage enables the free-space floor; nil disables it. It applies
 // immediately.
 func (c *Cache) SetDiskUsage(fn DiskUsageFunc) {
+	c.releaseBatch()
 	c.floorMu.Lock()
 	c.diskFn = fn
 	c.floor = floorStat{}
