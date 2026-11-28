@@ -199,7 +199,6 @@ func friendsRSSContext() []string { return []string{"watchlist_settings", "plexF
 func ownerRSSContext() []string   { return []string{"watchlist_settings", "plexOwnerRssUrl", "1"} }
 
 func (s *Service) settings(ctx context.Context) (Settings, error) {
-	v := Settings{Plex: true, Trakt: true, CheckHours: 6}
 	// Every item of a list asks: read the row once per request.
 	row, err := reqmemo.Do(ctx, s.memoKey(), func() (*string, error) {
 		var raw string
@@ -210,8 +209,16 @@ func (s *Service) settings(ctx context.Context) (Settings, error) {
 		return &raw, err
 	})
 	if err != nil {
-		return v, err
+		return defaultSettings(), err
 	}
+	return s.decodeSettings(row)
+}
+
+func defaultSettings() Settings { return Settings{Plex: true, Trakt: true, CheckHours: 6} }
+
+func (s *Service) decodeSettings(row *string) (Settings, error) {
+	v := defaultSettings()
+	var err error
 	if row == nil {
 		return v, nil
 	}
@@ -329,13 +336,43 @@ func (s *Service) Settings(ctx context.Context) (Settings, error) {
 }
 
 func (s *Service) SaveSettings(ctx context.Context, v Settings) error {
-	reqmemo.Forget(ctx, s.memoKey())
-	if v.CheckHours < 1 || v.CheckHours > 168 {
-		return errors.New("check interval must be between 1 and 168 hours")
-	}
-	old, err := s.settings(ctx)
+	return s.saveSettings(ctx, func(next *Settings) error {
+		*next = v
+		return nil
+	})
+}
+
+func (s *Service) saveSettings(ctx context.Context, edit func(*Settings) error) error {
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
+	}
+	defer tx.Rollback()
+
+	// Lock the singleton row before reading it, including on the first save.
+	// Both SQLite and Postgres hold competing writers until this tx finishes.
+	var current string
+	err = tx.QueryRowContext(ctx, `INSERT INTO watchlist_settings(id,value) VALUES(1,'{}')
+ON CONFLICT(id) DO UPDATE SET value=watchlist_settings.value RETURNING value`).Scan(&current)
+	if err != nil {
+		return err
+	}
+	old, err := s.decodeSettings(&current)
+	if err != nil {
+		return err
+	}
+	v := old
+	if v.PlexFriendsRSSURL != "" {
+		v.PlexFriendsRSSURL = Redacted
+	}
+	if v.PlexOwnerRSSURL != "" {
+		v.PlexOwnerRSSURL = Redacted
+	}
+	if err := edit(&v); err != nil {
+		return err
+	}
+	if v.CheckHours < 1 || v.CheckHours > 168 {
+		return errors.New("check interval must be between 1 and 168 hours")
 	}
 	if v.PlexFriendsRSSURL == Redacted {
 		if old.PlexFriendsRSSURL == "" {
@@ -363,37 +400,51 @@ func (s *Service) SaveSettings(ctx context.Context, v Settings) error {
 	if err != nil {
 		return err
 	}
-	if _, err = s.db.ExecContext(ctx, `INSERT INTO watchlist_settings(id,value) VALUES(1,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value`, raw); err != nil {
+	if _, err = tx.ExecContext(ctx, `UPDATE watchlist_settings SET value=? WHERE id=1`, raw); err != nil {
+		return err
+	}
+	warming := v.Prewarm && !old.Prewarm
+	if warming {
+		// Turning Prewarm on also queues titles already on watchlists.
+		if _, err := tx.ExecContext(ctx, `INSERT INTO watchlist_warm_intents(user_id,item_key,added) SELECT user_id,item_key,MAX(added) FROM watchlist_items WHERE 1=1 GROUP BY user_id,item_key ORDER BY MAX(added) DESC LIMIT 100 ON CONFLICT(user_id,item_key) DO NOTHING`); err != nil {
+			return err
+		}
+	}
+	removed := false
+	for _, feed := range []struct {
+		old, next, source, meta string
+	}{
+		{old.PlexFriendsRSSURL, v.PlexFriendsRSSURL, sourcePlexFriendsRSS, metaKeyFriendsRSS},
+		{old.PlexOwnerRSSURL, v.PlexOwnerRSSURL, sourcePlexOwnerRSS, metaKeyOwnerRSS},
+	} {
+		switch {
+		case feed.old == feed.next:
+			continue
+		case feed.next == "":
+			changed, err := clearFeedSourceTx(ctx, tx, feed.source, feed.meta)
+			if err != nil {
+				return err
+			}
+			removed = removed || changed
+		default:
+			if _, err := tx.ExecContext(ctx, `DELETE FROM watchlist_meta WHERE k=?`, feed.meta); err != nil {
+				return err
+			}
+		}
+	}
+	if err := tx.Commit(); err != nil {
 		return err
 	}
 	reqmemo.Forget(ctx, s.memoKey())
-	if v.Prewarm && !old.Prewarm {
-		// Warm intents are queued when a title is added. Turning Prewarm on
-		// also covers titles already on watchlists, newest first and bounded.
-		if _, err := s.db.ExecContext(ctx, `INSERT INTO watchlist_warm_intents(user_id,item_key,added) SELECT user_id,item_key,MAX(added) FROM watchlist_items WHERE 1=1 GROUP BY user_id,item_key ORDER BY MAX(added) DESC LIMIT 100 ON CONFLICT(user_id,item_key) DO NOTHING`); err != nil {
-			return err
-		}
-		if s.o.OnAdded != nil {
-			s.o.OnAdded()
-		}
+	reqmemo.Forget(ctx, s.memoKey()+":status")
+	if removed {
+		s.gen.Add(1)
 	}
-	if v.PlexFriendsRSSURL != old.PlexFriendsRSSURL {
-		if v.PlexFriendsRSSURL == "" {
-			if err := s.clearFeedSource(ctx, sourcePlexFriendsRSS, metaKeyFriendsRSS); err != nil {
-				return err
-			}
-		} else {
-			s.resetFeedMeta(ctx, metaKeyFriendsRSS)
-		}
+	if warming && s.o.OnAdded != nil {
+		s.o.OnAdded()
 	}
-	if v.PlexOwnerRSSURL != old.PlexOwnerRSSURL {
-		if v.PlexOwnerRSSURL == "" {
-			if err := s.clearFeedSource(ctx, sourcePlexOwnerRSS, metaKeyOwnerRSS); err != nil {
-				return err
-			}
-		} else {
-			s.resetFeedMeta(ctx, metaKeyOwnerRSS)
-		}
+	if old.PlexFriendsRSSURL != "" && v.PlexFriendsRSSURL == "" {
+		s.notifyFriendsRSSChanged(ctx)
 	}
 	return nil
 }

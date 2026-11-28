@@ -25,13 +25,8 @@ func (s *Service) Router() http.Handler {
 		}
 		reply(w, v)
 	})
-	r.Put("/settings", func(w http.ResponseWriter, r *http.Request) {
-		var v Settings
-		if json.NewDecoder(http.MaxBytesReader(w, r.Body, 16384)).Decode(&v) != nil {
-			http.Error(w, "Invalid settings", 400)
-			return
-		}
-		if e := s.SaveSettings(r.Context(), v); e != nil {
+	save := func(w http.ResponseWriter, r *http.Request, e error) {
+		if e != nil {
 			http.Error(w, e.Error(), 400)
 			return
 		}
@@ -41,6 +36,24 @@ func (s *Service) Router() http.Handler {
 			return
 		}
 		reply(w, out)
+	}
+	r.Put("/settings", func(w http.ResponseWriter, r *http.Request) {
+		var v Settings
+		if json.NewDecoder(http.MaxBytesReader(w, r.Body, 16384)).Decode(&v) != nil {
+			http.Error(w, "Invalid settings", 400)
+			return
+		}
+		save(w, r, s.SaveSettings(r.Context(), v))
+	})
+	r.Patch("/settings", func(w http.ResponseWriter, r *http.Request) {
+		var patch json.RawMessage
+		if json.NewDecoder(http.MaxBytesReader(w, r.Body, 16384)).Decode(&patch) != nil || len(patch) == 0 || patch[0] != '{' {
+			http.Error(w, "Invalid settings", 400)
+			return
+		}
+		save(w, r, s.saveSettings(r.Context(), func(next *Settings) error {
+			return json.Unmarshal(patch, next)
+		}))
 	})
 	r.Post("/rss/sync", func(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel := context.WithTimeout(r.Context(), time.Minute)

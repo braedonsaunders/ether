@@ -434,3 +434,40 @@ func TestContainsViewerAndMutation(t *testing.T) {
 		t.Fatalf("removal %v %v", yes, err)
 	}
 }
+
+func TestDiscoverySettingsPatchMergesConcurrentEdits(t *testing.T) {
+	s := New(store.OpenTest(t), Options{})
+	other := New(s.db, s.o)
+	type edit struct {
+		handler http.Handler
+		body    string
+	}
+	edits := []edit{
+		{s.Router(), `{"naturalSearch":true}`},
+		{other.Router(), `{"checkHours":12,"trakt":false}`},
+	}
+	start := make(chan struct{})
+	results := make(chan *httptest.ResponseRecorder, len(edits))
+	for _, e := range edits {
+		go func() {
+			<-start
+			w := httptest.NewRecorder()
+			e.handler.ServeHTTP(w, httptest.NewRequest(http.MethodPatch, "/settings", strings.NewReader(e.body)))
+			results <- w
+		}()
+	}
+	close(start)
+	for range edits {
+		w := <-results
+		if w.Code != http.StatusOK {
+			t.Errorf("PATCH /settings = %d: %s", w.Code, w.Body.String())
+		}
+	}
+	got, err := s.Settings(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.NaturalSearch || got.CheckHours != 12 || got.Trakt || !got.Plex {
+		t.Fatalf("concurrent edits or defaults lost: %+v", got)
+	}
+}

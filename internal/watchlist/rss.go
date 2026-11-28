@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"encoding/xml"
@@ -953,9 +954,26 @@ func (s *Service) clearFeedSource(ctx context.Context, source, metaKey string) e
 	}
 	defer tx.Rollback()
 
-	rows, err := tx.QueryContext(ctx, `SELECT user_id,item_key FROM watchlist_items WHERE source=?`, source)
+	removed, err := clearFeedSourceTx(ctx, tx, source, metaKey)
 	if err != nil {
 		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	if removed {
+		s.gen.Add(1)
+	}
+	if source == sourcePlexFriendsRSS {
+		s.notifyFriendsRSSChanged(ctx)
+	}
+	return nil
+}
+
+func clearFeedSourceTx(ctx context.Context, tx *sql.Tx, source, metaKey string) (bool, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT user_id,item_key FROM watchlist_items WHERE source=?`, source)
+	if err != nil {
+		return false, err
 	}
 	type pair struct {
 		uid int64
@@ -966,52 +984,39 @@ func (s *Service) clearFeedSource(ctx context.Context, source, metaKey string) e
 		var p pair
 		if err := rows.Scan(&p.uid, &p.key); err != nil {
 			rows.Close()
-			return err
+			return false, err
 		}
 		removed = append(removed, p)
 	}
 	if err := rows.Err(); err != nil {
 		rows.Close()
-		return err
+		return false, err
 	}
 	rows.Close()
 
 	if _, err := tx.ExecContext(ctx, `DELETE FROM watchlist_items WHERE source=?`, source); err != nil {
-		return err
+		return false, err
 	}
 	for _, p := range removed {
 		if err := forgetEpisodes(ctx, tx, p.uid, p.key); err != nil {
-			return err
+			return false, err
 		}
 	}
 	if source == sourcePlexFriendsRSS {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM watchlist_rss_authors`); err != nil {
-			return err
+			return false, err
 		}
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM watchlist_meta WHERE k=?`, metaKey); err != nil {
-		return err
+		return false, err
 	}
-	if err := tx.Commit(); err != nil {
-		return err
-	}
-	if len(removed) > 0 {
-		s.gen.Add(1)
-	}
-	if source == sourcePlexFriendsRSS {
-		s.notifyFriendsRSSChanged(ctx)
-	}
-	return nil
+	return len(removed) > 0, nil
 }
 
 func (s *Service) notifyFriendsRSSChanged(ctx context.Context) {
 	if s.o.OnFriendsRSSChanged != nil {
 		s.o.OnFriendsRSSChanged(ctx)
 	}
-}
-
-func (s *Service) resetFeedMeta(ctx context.Context, metaKey string) {
-	_, _ = s.db.ExecContext(ctx, `DELETE FROM watchlist_meta WHERE k=?`, metaKey)
 }
 
 func (s *Service) readRSSMeta(ctx context.Context, metaKey string) rssMeta {

@@ -62,9 +62,17 @@ export function useDiscoverySettings() {
     setSaving(true);
     setError(null);
     try {
+      // The server applies only the fields this page changed.
+      const base = doc.data as Record<string, unknown> | undefined;
+      const edited = draft as Record<string, unknown>;
+      const changed = Object.fromEntries(
+        Object.entries(edited).filter(
+          ([key, value]) => JSON.stringify(value) !== JSON.stringify(base?.[key]),
+        ),
+      );
       const next = await apiFetch<DiscoverySettings>("/discovery/settings", {
-        method: "PUT",
-        body: JSON.stringify(draft),
+        method: "PATCH",
+        body: JSON.stringify(changed),
       });
       doc.setData(next);
       toast.success(toastTitle);
