@@ -286,7 +286,21 @@ func (i *instance) resumeUnderParent(w http.ResponseWriter, r *http.Request, vie
 	if values := route.Query(r.URL.Query(), "EnableTotalRecordCount"); len(values) == 1 {
 		requireExact, _ = strconv.ParseBool(values[0])
 	}
-	q := frontend.ItemQuery{Types: resumeUnderParentTypes(r), Recursive: true, Limit: showChildPageMax}
+	types := resumeUnderParentTypes(r)
+	if service, ok := i.host.Experience.(frontend.LibraryActivity); ok {
+		if inScope, known, err := i.resumeScope(r, viewer, parent); err != nil {
+			if errors.Is(err, frontend.ErrNotFound) {
+				i.replyItems(w, r, i.queryResult([]any{}, 0, offset))
+				return
+			}
+			http.Error(w, "Unavailable", http.StatusServiceUnavailable)
+			return
+		} else if known {
+			i.resumeFromInProgress(w, r, viewer, service, types, inScope, offset, limit, requireExact)
+			return
+		}
+	}
+	q := frontend.ItemQuery{Types: types, Recursive: true, Limit: showChildPageMax}
 	page, err := i.host.Experience.Children(frontend.WithNoContainerExpand(r.Context()), viewer, device(r), parent, q)
 	if err != nil {
 		if errors.Is(err, frontend.ErrNotFound) {
@@ -315,6 +329,50 @@ func (i *instance) resumeUnderParent(w http.ResponseWriter, r *http.Request, vie
 	start := min(offset, total)
 	end := min(start+limit, total)
 	i.writeListedTitles(w, r, viewer, resumable[start:end], nil, total, requireExact, offset, false)
+}
+
+// resumeScope says which titles sit under a series or season parent. A show
+// is told by its key; a season needs its own title. known is false for any
+// other parent, which keeps the child listing.
+func (i *instance) resumeScope(r *http.Request, viewer *frontend.Viewer, parent frontend.RatingKey) (inScope func(frontend.Title) bool, known bool, err error) {
+	if parent.Kind() == frontend.KindShow {
+		return func(t frontend.Title) bool { return t.ShowKey == parent }, true, nil
+	}
+	detail, err := i.host.Experience.Item(i.identityContext(r), frontend.ItemRequest{Viewer: viewer, Device: device(r), Key: parent})
+	if err != nil {
+		return nil, false, err
+	}
+	if season := detail.Title; season.Type == "season" && season.ShowKey != 0 {
+		return func(t frontend.Title) bool { return t.ShowKey == season.ShowKey && t.Season == season.Season }, true, nil
+	}
+	return nil, false, nil
+}
+
+// resumeFromInProgress answers a parent's resume row from the viewer's own
+// in-progress items, most recently watched first, and keeps those under the
+// parent. It reads only as many as the page needs, so Limit=1 with totals off
+// (what Jellyfin for Roku asks to decide whether to show Resume) does not
+// walk the series.
+func (i *instance) resumeFromInProgress(w http.ResponseWriter, r *http.Request, viewer *frontend.Viewer, service frontend.LibraryActivity, types []frontend.MediaType, inScope func(frontend.Title) bool, offset, limit int, requireExact bool) {
+	const window = 500
+	var scoped []frontend.Title
+	for from := 0; ; from += window {
+		page, err := service.Resume(r.Context(), viewer, device(r), "", types, from, window, requireExact)
+		if err != nil {
+			http.Error(w, "Unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		for _, title := range page.Items {
+			if inScope(title) {
+				scoped = append(scoped, title)
+			}
+		}
+		if !page.More || len(page.Items) == 0 || (!requireExact && len(scoped) > offset+limit) {
+			break
+		}
+	}
+	shown := paging.Slice(scoped, offset, limit)
+	i.writeListedTitles(w, r, viewer, shown, nil, len(scoped), requireExact, offset, false)
 }
 
 // resumeUnderParentTypes mirrors the resume row: playable movies and episodes.

@@ -2,6 +2,7 @@ package mediabrowser
 
 import (
 	"context"
+	"fmt"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -304,5 +305,95 @@ func TestJellyfinResumeStaysOnPlayableItems(t *testing.T) {
 				t.Fatal(page.Items[0]["Type"], page.Items[0]["Name"])
 			}
 		}
+	}
+}
+
+// parentResumeFake serves the viewer's in-progress items, most recent first,
+// and fails any walk of a series' descendants.
+type parentResumeFake struct {
+	frontendtest.Experience
+	inProgress []frontend.Title
+	exact      []bool
+}
+
+func (f *parentResumeFake) LatestAdded(context.Context, *frontend.Viewer, frontend.Device, string, int) ([]frontend.LatestItem, error) {
+	return nil, nil
+}
+func (f *parentResumeFake) Resume(_ context.Context, _ *frontend.Viewer, _ frontend.Device, view string, _ []frontend.MediaType, offset, limit int, requireExact bool) (frontend.ActivityPage, error) {
+	f.exact = append(f.exact, requireExact)
+	end := min(offset+limit, len(f.inProgress))
+	return frontend.ActivityPage{Items: f.inProgress[min(offset, end):end], Total: len(f.inProgress), TotalExact: requireExact, More: end < len(f.inProgress)}, nil
+}
+
+func TestResumeUnderParentUsesTheViewersInProgressItems(t *testing.T) {
+	viewer := &frontend.Viewer{ID: 1}
+	show, other := core.ShowKey(7), core.ShowKey(8)
+	season2 := core.SeasonKey(7, 2)
+	episode := func(show core.RatingKey, season, n int) frontend.Title {
+		return frontend.Title{Key: core.EpisodeKey(int64(show)%1000, season, n), Type: "episode", ShowKey: show, Season: season, Title: fmt.Sprintf("S%dE%d", season, n)}
+	}
+	// Most recently watched first. The other series' episode is the newest.
+	inProgress := []frontend.Title{episode(other, 1, 1), episode(show, 2, 3), episode(show, 1, 5)}
+	experience := &parentResumeFake{inProgress: inProgress, Experience: frontendtest.Experience{
+		ChildrenFunc: func(context.Context, *frontend.Viewer, frontend.Device, frontend.RatingKey, frontend.ItemQuery) (frontend.Page, error) {
+			t.Fatal("resume walked the parent's descendants")
+			return frontend.Page{}, nil
+		},
+		ItemFunc: func(_ context.Context, req frontend.ItemRequest) (frontend.ItemDetail, error) {
+			switch req.Key {
+			case show, core.ShowKey(99):
+				return frontend.ItemDetail{Title: frontend.Title{Key: req.Key, Type: "show"}}, nil
+			case season2:
+				return frontend.ItemDetail{Title: frontend.Title{Key: season2, Type: "season", ShowKey: show, Season: 2}}, nil
+			}
+			t.Fatalf("unexpected item %v", req.Key)
+			return frontend.ItemDetail{}, nil
+		},
+		UserDataFunc: func(_ context.Context, _ *frontend.Viewer, keys []frontend.RatingKey) (map[frontend.RatingKey]frontend.WatchStatus, error) {
+			return map[frontend.RatingKey]frontend.WatchStatus{}, nil
+		},
+	}}
+	identity := frontendtest.Identity{ResolveFunc: func(context.Context, string) (*frontend.Viewer, error) { return viewer, nil }}
+	inst, err := (Jellyfin{MachineID: "test"}).Mount(t.Context(), frontend.Host{Identity: identity, Experience: experience})
+	if err != nil {
+		t.Fatal(err)
+	}
+	get := func(query string) (names []string, total int) {
+		t.Helper()
+		r := httptest.NewRequest("GET", "/UserItems/Resume?"+query, nil)
+		r.Header.Set("X-Emby-Token", "grant")
+		w := httptest.NewRecorder()
+		inst.Handler().ServeHTTP(w, r)
+		var page struct {
+			Items            []struct{ Name string }
+			TotalRecordCount int
+		}
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &page) != nil {
+			t.Fatalf("%s: HTTP %d: %s", query, w.Code, w.Body.String())
+		}
+		for _, item := range page.Items {
+			names = append(names, item.Name)
+		}
+		return names, page.TotalRecordCount
+	}
+	// What Jellyfin for Roku asks: one item, no total.
+	names, _ := get("Limit=1&EnableTotalRecordCount=false&ParentId=" + ids.RatingKeyGUID(show))
+	if len(names) != 1 || names[0] != "S2E3" {
+		t.Fatalf("series resume = %v", names)
+	}
+	if len(experience.exact) != 1 || experience.exact[0] {
+		t.Fatalf("totals were requested: %v", experience.exact)
+	}
+	names, total := get("ParentId=" + ids.RatingKeyGUID(show))
+	if fmt.Sprint(names) != "[S2E3 S1E5]" || total != 2 {
+		t.Fatalf("series resume with totals = %v of %d", names, total)
+	}
+	names, total = get("ParentId=" + ids.RatingKeyGUID(season2))
+	if fmt.Sprint(names) != "[S2E3]" || total != 1 {
+		t.Fatalf("season resume = %v of %d", names, total)
+	}
+	names, total = get("ParentId=" + ids.RatingKeyGUID(core.ShowKey(99)))
+	if len(names) != 0 || total != 0 {
+		t.Fatalf("series with nothing in progress = %v of %d", names, total)
 	}
 }
