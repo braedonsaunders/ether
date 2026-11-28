@@ -465,6 +465,9 @@ type Resolution struct {
 	Alternates      []Release `json:"alternates"` // next candidates, best first
 	FailedReleases  []string  `json:"-"`          // concrete release IDs rejected during this resolve
 	ResolvedAt      time.Time `json:"resolvedAt"`
+	// PreferenceFailed is the owner's preferred release (a pin with fallback)
+	// that this resolve tried and could not use before ranking took over.
+	PreferenceFailed string `json:"-"`
 	// ValidationFallback is the last unverified candidate after bounded validation.
 	ValidationFallback bool `json:"-"`
 }
