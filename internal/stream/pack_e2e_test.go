@@ -225,6 +225,23 @@ func TestSeasonArchiveScenarios(t *testing.T) {
 	})
 }
 
+func TestOpenIncompleteNamedRARSetDoesNotClaimProviderMiss(t *testing.T) {
+	vols := buildRAR(t, []archivetest.RARFile{{Name: "Show 3x01 A.mkv", Data: mkvBytes(70, 600_000)}}, archivetest.RAROptions{Version: 5, VolumeSize: 250_000})
+	if len(vols) < 3 {
+		t.Fatalf("built %d volumes, want at least 3", len(vols))
+	}
+	f := newFakeFetcher()
+	doc := post(t, f, 50_000,
+		postFile{name: "set.part001.rar", data: vols[0]},
+		postFile{name: fmt.Sprintf("set.part%03d.rar", len(vols)), data: vols[len(vols)-1]},
+	)
+	e := newTestEngine(t, f, nil, Options{})
+	_, err := e.Open(context.Background(), "gap", doc)
+	if !errors.Is(err, ErrIncomplete) || errors.Is(err, core.ErrArticleMissing) {
+		t.Fatalf("Open = %v, want ErrIncomplete without ErrArticleMissing", err)
+	}
+}
+
 // A larger set that belongs to another episode and is incomplete must not
 // reject the release: the wanted episode's set plays.
 func TestSeasonOtherEpisodesBrokenSetDoesNotBlock(t *testing.T) {

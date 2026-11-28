@@ -40,7 +40,7 @@ func (e *Engine) NameFiles(ctx context.Context, releaseID string, nzbData []byte
 	if len(toName) > 0 {
 		sort.SliceStable(toName, func(i, j int) bool { return toName[i].idx < toName[j].idx })
 		set := rel.loadPar2(ctx, b.prio, b.fo, rel.par2IndexFile())
-		if _, _, err := b.probeObfuscated(ctx, toName, set); err != nil {
+		if _, _, err := b.probeObfuscated(ctx, toName, set, nil); err != nil {
 			return nil, fmt.Errorf("naming pack files: %w", err)
 		}
 	}

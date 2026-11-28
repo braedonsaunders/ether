@@ -1827,7 +1827,7 @@ func (b *builder) identifyObfuscated(ctx context.Context) error {
 		return ctx.Err()
 	}
 	if len(wave) < len(unknown) {
-		named, unreadable, err := b.probeObfuscated(ctx, wave, set)
+		named, unreadable, err := b.probeObfuscated(ctx, wave, set, nil)
 		if err != nil {
 			return err
 		}
@@ -1889,7 +1889,8 @@ func (b *builder) smallestPar2Candidate(exclude []*postedFile) *postedFile {
 // files may hold is reported as errUnidentifiedVolumes, never as missing
 // articles.
 func (b *builder) probeAll(ctx context.Context, unknown []*postedFile, set *par2.Set) error {
-	_, unreadable, err := b.probeObfuscated(ctx, unknown, set)
+	missingHeads := make(map[*postedFile]bool)
+	_, unreadable, err := b.probeObfuscated(ctx, unknown, set, missingHeads)
 	if err != nil {
 		return err
 	}
@@ -1912,7 +1913,7 @@ func (b *builder) probeAll(ctx context.Context, unknown []*postedFile, set *par2
 			for _, pf := range more {
 				probed[pf] = true
 			}
-			if _, unreadable, err = b.probeObfuscated(ctx, unknown, set); err != nil {
+			if _, unreadable, err = b.probeObfuscated(ctx, unknown, set, missingHeads); err != nil {
 				return err
 			}
 			if set == nil {
@@ -1934,7 +1935,21 @@ func (b *builder) probeAll(ctx context.Context, unknown []*postedFile, set *par2
 	}
 	b.rel.infoMu.RUnlock()
 	if unprobed == 0 && stillUnknown == 0 {
-		return nil // every file was read: planning reports the gaps as missing
+		// Keep actual provider misses distinct from a numbered volume gap. The
+		// missing opaque file cannot be assigned to a volume, but the observed
+		// miss is still useful evidence if this leading RAR candidate fails.
+		for pf := range missingHeads {
+			b.rel.infoMu.RLock()
+			obfuscated := pf.file.Obfuscated
+			b.rel.infoMu.RUnlock()
+			if obfuscated {
+				if b.confirmedMissing == nil {
+					b.confirmedMissing = make(map[*postedFile]bool)
+				}
+				b.confirmedMissing[pf] = true
+			}
+		}
+		return nil // every file was resolved; planning reports structural gaps
 	}
 	return fmt.Errorf("%w: %s set %q is short of volumes; %d files beyond the probe budget, %d unreadable",
 		errUnidentifiedVolumes, lead.kind, lead.set.Name, unprobed, stillUnknown)
@@ -2006,7 +2021,7 @@ func (b *builder) leadingSetShort(set *par2.Set) (candidate, bool) {
 // (set may be nil; a PAR2 index found among the heads is used too), else
 // from the yEnc name or the content's magic bytes. It returns the files
 // named from PAR2 and those whose head failed other than as missing.
-func (b *builder) probeObfuscated(ctx context.Context, unknown []*postedFile, set *par2.Set) (map[*postedFile]bool, map[*postedFile]bool, error) {
+func (b *builder) probeObfuscated(ctx context.Context, unknown []*postedFile, set *par2.Set, missingHeads map[*postedFile]bool) (map[*postedFile]bool, map[*postedFile]bool, error) {
 	type probe struct {
 		seg *segData
 		err error
@@ -2022,7 +2037,11 @@ func (b *builder) probeObfuscated(ctx context.Context, unknown []*postedFile, se
 	}
 	unreadable := map[*postedFile]bool{}
 	for i, pr := range probes {
-		if pr.err != nil && !isMissing(pr.err) {
+		if pr.err != nil && isMissing(pr.err) {
+			if missingHeads != nil {
+				missingHeads[unknown[i]] = true
+			}
+		} else if pr.err != nil {
 			unreadable[unknown[i]] = true
 		}
 	}
