@@ -282,6 +282,15 @@ func ParseReader(r io.Reader) (*NZB, error) {
 		}
 	}
 	mergeReposts(out.Files)
+	infos := make([]FileInfo, len(out.Files))
+	sizes := make([]int64, len(out.Files))
+	for i, f := range out.Files {
+		infos[i], sizes[i] = f.Info, f.Bytes()
+	}
+	ResolveTitleTags(infos, sizes)
+	for i, f := range out.Files {
+		f.Info = infos[i]
+	}
 	return out, nil
 }
 

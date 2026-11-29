@@ -58,6 +58,13 @@ type FileInfo struct {
 	// Sample and Extra flag short clips that are not the feature.
 	Sample bool
 	Extra  bool
+	// TitleSample and TitleExtra mean the tag appears only in the leading
+	// title words before the year or episode marker ("Proof.2005.mkv",
+	// "Sample.Movie.2024.mkv"). The name alone cannot tell a title from a
+	// tag; ResolveTitleTags decides from the file's size against the
+	// release's main video.
+	TitleSample bool
+	TitleExtra  bool
 }
 
 var videoExts = map[string]bool{
@@ -81,20 +88,74 @@ var otherExts = map[string]bool{
 func IsVideoExt(ext string) bool { return videoExts[strings.ToLower(ext)] }
 
 var (
-	rePartRAR  = regexp.MustCompile(`(?i)^(.*)\.part(\d{1,4})\.rar$`)
-	reOldRAR   = regexp.MustCompile(`(?i)^(.*)\.([r-y])(\d{2})$`)
-	reOldRAR3  = regexp.MustCompile(`(?i)^(.*)\.r(\d{3})$`)
-	rePlainRAR = regexp.MustCompile(`(?i)^(.*)\.rar$`)
-	re7zVol    = regexp.MustCompile(`(?i)^(.*)\.7z\.(\d{1,4})$`)
-	re7z       = regexp.MustCompile(`(?i)^(.*)\.7z$`)
-	reZipVol   = regexp.MustCompile(`(?i)^(.*)\.zip\.(\d{1,4})$`)
-	reZSplit   = regexp.MustCompile(`(?i)^(.*)\.z(\d{2,4})$`)
-	reZip      = regexp.MustCompile(`(?i)^(.*)\.zip$`)
-	reSplit    = regexp.MustCompile(`(?i)^(.*)\.(\d{3,4})$`)
-	rePar2     = regexp.MustCompile(`(?i)^(.*?)(\.vol\d+[+-]\d+)?\.par2$`)
-	reSample   = regexp.MustCompile(`(?i)(^|[^a-z0-9])(sample|proof)([^a-z0-9]|$)`)
-	reExtra    = regexp.MustCompile(`(?i)(^|[^a-z0-9])(trailer|featurette|extras?|behind[ ._-]the[ ._-]scenes|deleted[ ._-]scenes?|bonus|interview|making[ ._-]of)([^a-z0-9]|$)`)
+	rePartRAR     = regexp.MustCompile(`(?i)^(.*)\.part(\d{1,4})\.rar$`)
+	reOldRAR      = regexp.MustCompile(`(?i)^(.*)\.([r-y])(\d{2})$`)
+	reOldRAR3     = regexp.MustCompile(`(?i)^(.*)\.r(\d{3})$`)
+	rePlainRAR    = regexp.MustCompile(`(?i)^(.*)\.rar$`)
+	re7zVol       = regexp.MustCompile(`(?i)^(.*)\.7z\.(\d{1,4})$`)
+	re7z          = regexp.MustCompile(`(?i)^(.*)\.7z$`)
+	reZipVol      = regexp.MustCompile(`(?i)^(.*)\.zip\.(\d{1,4})$`)
+	reZSplit      = regexp.MustCompile(`(?i)^(.*)\.z(\d{2,4})$`)
+	reZip         = regexp.MustCompile(`(?i)^(.*)\.zip$`)
+	reSplit       = regexp.MustCompile(`(?i)^(.*)\.(\d{3,4})$`)
+	rePar2        = regexp.MustCompile(`(?i)^(.*?)(\.vol\d+[+-]\d+)?\.par2$`)
+	reSample      = regexp.MustCompile(`(?i)(^|[^a-z0-9])(sample|proof)([^a-z0-9]|$)`)
+	reExtra       = regexp.MustCompile(`(?i)(^|[^a-z0-9])(trailer|featurette|extras?|behind[ ._-]the[ ._-]scenes|deleted[ ._-]scenes?|bonus|interview|making[ ._-]of)([^a-z0-9]|$)`)
+	reTitleAnchor = regexp.MustCompile(`(?i)[a-z0-9][ ._(\[-]+(?:(?:19|20)\d{2}|s\d{1,4}(?:[ ._-]?(?:e|ep|episode)\d{1,4})?|\d{1,2}x\d{2,3})(?:[^a-z0-9]|$)`)
 )
+
+// sampleExtraText returns directory components and the tokens of each path
+// component after a year or season/episode marker, so leading title words are
+// not mistaken for sample or extra tags.
+func sampleExtraText(name string) string {
+	norm := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(name), `\`, "/"))
+	parts := strings.Split(norm, "/")
+	for i, p := range parts {
+		if loc := reTitleAnchor.FindStringIndex(p); loc != nil {
+			parts[i] = p[loc[1]:]
+		}
+	}
+	return strings.Join(parts, "/")
+}
+
+// titleTagMaxRatio is how much smaller than the release's main video a file
+// with a tag only in its leading title words must be to count as a sample or
+// extra: "Sample.Movie.2024.mkv" next to the feature, not "Proof.2005.mkv" alone.
+const titleTagMaxRatio = 2
+
+// ResolveTitleTags settles the ambiguous TitleSample and TitleExtra tags of
+// files listed together, with sizes[i] the size of infos[i]. The main video
+// is the largest video without any tag; with none, every ambiguous file is a
+// feature (an episode pack whose titles all start with "Bonus").
+func ResolveTitleTags(infos []FileInfo, sizes []int64) {
+	var main int64
+	for i := range infos {
+		in := &infos[i]
+		if (in.Kind == KindVideo || in.Kind == KindISO) && !in.Sample && !in.Extra && !in.TitleSample && !in.TitleExtra && sizes[i] > main {
+			main = sizes[i]
+		}
+	}
+	if main <= 0 {
+		return
+	}
+	for i := range infos {
+		in := &infos[i]
+		if (in.TitleSample || in.TitleExtra) && in.Kind == KindVideo && sizes[i] > 0 && sizes[i]*titleTagMaxRatio < main {
+			in.Sample, in.Extra = in.TitleSample, in.TitleExtra
+		}
+	}
+}
+
+// ClassifySized classifies names listed together (archive members, ISO
+// files) and resolves their ambiguous title tags against sizes.
+func ClassifySized(names []string, sizes []int64) []FileInfo {
+	infos := make([]FileInfo, len(names))
+	for i, n := range names {
+		infos[i] = Classify(n)
+	}
+	ResolveTitleTags(infos, sizes)
+	return infos
+}
 
 // Classify interprets a file name (a base name or a path inside an archive).
 func Classify(name string) FileInfo {
@@ -104,10 +165,17 @@ func Classify(name string) FileInfo {
 	}
 	info := FileInfo{Volume: -1}
 	lower := strings.ToLower(base)
-	// Sample/extra detection looks at the whole path: "Sample/x.mkv".
-	full := strings.ToLower(name)
-	info.Sample = reSample.MatchString(full)
-	info.Extra = !info.Sample && reExtra.MatchString(full)
+	// Sample/extra detection looks at directory components and tokens after
+	// the release year or season/episode marker: "Sample/x.mkv", "Movie.2024.Sample.mkv".
+	tagText := sampleExtraText(name)
+	info.Sample = reSample.MatchString(tagText)
+	info.Extra = !info.Sample && reExtra.MatchString(tagText)
+	if !info.Sample && !info.Extra {
+		// A tag only in the leading title words is ambiguous.
+		full := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(name), `\`, "/"))
+		info.TitleSample = reSample.MatchString(full)
+		info.TitleExtra = !info.TitleSample && reExtra.MatchString(full)
+	}
 
 	switch {
 	case rePar2.MatchString(lower):

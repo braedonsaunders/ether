@@ -253,9 +253,15 @@ func isoFeature(an *iso.Analysis, isoName string) ([]iso.File, string) {
 		return vobs, strings.TrimSuffix(isoName, path.Ext(isoName)) + ".vob"
 	}
 	var best *iso.File
+	names := make([]string, len(an.Files))
+	sizes := make([]int64, len(an.Files))
+	for i, f := range an.Files {
+		names[i], sizes[i] = f.Path, f.Size
+	}
+	infos := nzb.ClassifySized(names, sizes)
 	for i := range an.Files {
 		f := &an.Files[i]
-		info := nzb.Classify(f.Path)
+		info := infos[i]
 		if info.Kind != nzb.KindVideo || info.Sample || info.Extra {
 			continue
 		}

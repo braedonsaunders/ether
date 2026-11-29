@@ -1196,11 +1196,23 @@ func (b *builder) rarFromVolumesOffsets(ctx context.Context, vols []*postedFile,
 	return p, err
 }
 
+// memberInfos classifies archive members, resolving title words that look
+// like sample or extra tags against the members' sizes.
+func memberInfos(members []archive.Member) []nzb.FileInfo {
+	names := make([]string, len(members))
+	sizes := make([]int64, len(members))
+	for i, m := range members {
+		names[i], sizes[i] = m.Name, m.Size
+	}
+	return nzb.ClassifySized(names, sizes)
+}
+
 func (b *builder) keepSiblings(p *plan, members []archive.Member, m *archive.Member, plan func(*archive.Member) (*plan, error)) {
 	if b.e.opts.OnLayout != nil && !isISOName(p.name) {
+		infos := memberInfos(members)
 		for i := range members {
 			other := &members[i]
-			info := nzb.Classify(other.Name)
+			info := infos[i]
 			if other.Name != m.Name && info.Kind == nzb.KindVideo && !info.Sample && !info.Extra && other.Stored && !other.Encrypted {
 				if q, e := plan(other); e == nil {
 					p.siblings = append(p.siblings, q)
@@ -1438,8 +1450,9 @@ func (b *builder) chooseMember(members []archive.Member) *archive.Member {
 	if movie, ok := b.rel.doc.MovieHint(); ok {
 		var features []archive.Member
 		var maxSize int64
-		for _, m := range members {
-			info := nzb.Classify(m.Name)
+		infos := memberInfos(members)
+		for i, m := range members {
+			info := infos[i]
 			if !m.Dir && (info.Kind == nzb.KindVideo || info.Kind == nzb.KindISO) && !info.Sample && !info.Extra {
 				features = append(features, m)
 				if m.Size > maxSize {
@@ -1507,8 +1520,9 @@ func archiveEpisodeSizeGate(members []archive.Member, h nzb.EpisodeHint) release
 		return releaseparse.PackEpisodeSizeGate{}
 	}
 	sized := make([]releaseparse.PackSizedFile, 0, len(members))
-	for _, m := range members {
-		info := nzb.Classify(m.Name)
+	infos := memberInfos(members)
+	for i, m := range members {
+		info := infos[i]
 		if !m.Dir && info.Kind == nzb.KindVideo && !info.Sample && !info.Extra {
 			sized = append(sized, releaseparse.PackSizedFile{Path: m.Name, Size: m.Size})
 		}
@@ -1693,13 +1707,14 @@ func (b *builder) checkCachedRAR(ctx context.Context, c candidate) error {
 func chooseMember(members []archive.Member) *archive.Member {
 	var best, disc, anon *archive.Member
 	var total int64
+	infos := memberInfos(members)
 	for i := range members {
 		m := &members[i]
 		if m.Dir {
 			continue
 		}
 		total += max(m.Size, 0)
-		info := nzb.Classify(m.Name)
+		info := infos[i]
 		switch {
 		case info.Kind == nzb.KindVideo && !info.Sample && !info.Extra:
 			if best == nil || m.Size > best.Size {
@@ -2303,8 +2318,14 @@ func vintLen(v uint64) int {
 
 func rarVideoFileCount(files []archive.RARFile) int {
 	n := 0
-	for _, f := range files {
-		info := nzb.Classify(f.Name)
+	names := make([]string, len(files))
+	sizes := make([]int64, len(files))
+	for i, f := range files {
+		names[i], sizes[i] = f.Name, f.UnpackedSize
+	}
+	infos := nzb.ClassifySized(names, sizes)
+	for i, f := range files {
+		info := infos[i]
 		if !f.Dir && (info.Kind == nzb.KindVideo || info.Kind == nzb.KindISO) && !info.Sample && !info.Extra {
 			n++
 		}
