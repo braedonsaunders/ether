@@ -374,7 +374,7 @@ func profileTarget(rule devicePlaybackRule, pr *Request, protocol string) *devic
 				})
 			}
 			targets = append(targets, next)
-		case "add-transcode-target-codec", "append-transcode-target-codec":
+		case "add-transcode-target-codec", "append-transcode-target-codec", "add-transcode-target-audio-codec", "append-transcode-target-audio-codec":
 			matched := false
 			for i := range targets {
 				if targetMatches(targets[i], a) {
@@ -456,6 +456,7 @@ func (s *Server) applyDeviceProfile(pr *Request, t *frontend.Title, ps *frontend
 		}
 		if resolvedPlayerProfile(pr) != "Generic" {
 			applyExtraTranscodeTargetLimits(pr.ProfileExtra, p.protocol, target, ps.Info, p)
+			applyMDEAudioTarget(rule, target, p)
 			return nil
 		}
 	}
@@ -591,6 +592,47 @@ func (s *Server) selectLegacyDecoderAudio(pr *Request, p *playRequest, info fron
 			p.audioSel = i
 			p.opts.AudioStream = index
 			return
+		}
+	}
+}
+
+// applyMDEAudioTarget keeps an MDE plan's audio within what the player
+// declared. The MDE path keeps the registry's video support, because a 4K
+// HEVC copy is valid although the legacy profile target cannot describe it.
+// Audio has no such reason to widen: Plex for Roku appends ac3/eac3
+// transcode targets only when its display or receiver decodes them, and a
+// codec it did not declare, copied or encoded, plays silent.
+func applyMDEAudioTarget(rule devicePlaybackRule, target *deviceMediaRule, p *playRequest) {
+	if target == nil || target.audio == "" {
+		return
+	}
+	declared := splitList(target.audio)
+	for _, d := range rule.direct {
+		declared = addUnique(declared, splitList(d.audio)...)
+	}
+	var kept []string
+	for _, codec := range p.caps.AudioCodecs {
+		if slices.Contains(declared, normalizeCodec(codec)) {
+			kept = append(kept, codec)
+		}
+	}
+	if len(kept) == 0 {
+		kept = declared
+	}
+	p.caps.AudioCodecs = kept
+	for _, l := range rule.limits {
+		n, err := strconv.Atoi(l.value)
+		if l.scope != "audio" || err != nil || n <= 0 || l.comparison != "UpperBound" {
+			continue
+		}
+		for _, codec := range strings.Split(l.codec, ",") {
+			if codec != "*" && !profileContains(target.audio, codec) {
+				continue
+			}
+			limit := frontend.AudioLimit{Codec: normalizeCodec(codec), Name: l.field, Type: "upperBound", Value: n}
+			if !slices.Contains(p.caps.AudioLimits, limit) {
+				p.caps.AudioLimits = append(p.caps.AudioLimits, limit)
+			}
 		}
 	}
 }
