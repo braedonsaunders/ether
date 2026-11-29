@@ -62,11 +62,12 @@ func (s *Session) ServeTextSubtitlePlaylist(w http.ResponseWriter, r *http.Reque
 // demandSubtitleLocked records that a client waits for subtitle segment n and
 // lets the encoder reach it: a paused run resumes, and a run the throttle
 // stopped restarts where it stopped (never at n, which would seek the video
-// away from the player). A request behind the playhead, past
+// away from the player). The demand steers only the video rendition the
+// player last requested (wantTrack). A request behind the playhead, past
 // subtitleLeadLimit, or for media another rendition is about to produce
 // waits as before; the video requests that follow move the encoder there.
 func (s *Session) demandSubtitleLocked(n int) {
-	if s.closed || s.liveInput || s.m == nil || s.m.opts.maxAhead <= 0 || s.segDur <= 0 {
+	if s.closed || s.liveInput || s.m == nil || s.m.opts.maxAhead <= 0 || s.segDur <= 0 || s.wantTrack < 0 || s.wantTrack >= len(s.done) {
 		return
 	}
 	limit := s.subtitleLeadLimit()
@@ -74,10 +75,11 @@ func (s *Session) demandSubtitleLocked(n int) {
 		return
 	}
 	want := s.subtitleWant
-	valid := !s.subtitleWantAt.IsZero() && time.Since(s.subtitleWantAt) <= subtitleDemandTTL && want > s.lastReq && want <= s.lastReq+limit
+	valid := !s.subtitleWantAt.IsZero() && time.Since(s.subtitleWantAt) <= subtitleDemandTTL && s.subtitleTrack == s.wantTrack && want > s.lastReq && want <= s.lastReq+limit
 	if !valid || n > want {
 		s.subtitleWant = n
 	}
+	s.subtitleTrack = s.wantTrack
 	s.subtitleWantAt = time.Now()
 	if s.pendingStart || s.headerRecovering || s.liveRecovering {
 		return

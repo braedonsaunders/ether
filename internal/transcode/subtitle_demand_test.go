@@ -2,6 +2,7 @@ package transcode
 
 import (
 	"context"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -209,5 +210,180 @@ func TestSubtitlePulledTranscodeLeadIsNotPruned(t *testing.T) {
 	defer s.mu.Unlock()
 	if !s.done[0][want] {
 		t.Errorf("segment %d the subtitle pulled was pruned", want)
+	}
+}
+
+// throttleSession is a copy session with a six-segment window (24s at 4s)
+// whose current run has published segments 0-9 for track 0 while the player
+// is at segment 2, so the run is over its window. The subtitle lead limit is
+// twelve segments.
+func throttleSession(t *testing.T, tracks int) (*Session, *run, *fakeProc) {
+	t.Helper()
+	p := &fakeProc{done: make(chan struct{}), kill: make(chan struct{})}
+	done := make([]map[int]bool, tracks)
+	for i := range done {
+		done[i] = map[int]bool{}
+	}
+	s := &Session{
+		m: &Manager{opts: options{
+			maxAhead:         24 * time.Second,
+			dashBacklogPause: 4 << 10,
+			dashBacklogStop:  8 << 10,
+		}},
+		segDur:          4 * time.Second,
+		total:           900,
+		info:            core.MediaInfo{Duration: time.Hour},
+		log:             slog.New(slog.DiscardHandler),
+		sessionEncoding: sessionEncoding{resumeAt: -1},
+		sessionDelivery: sessionDelivery{done: done, changed: make(chan struct{})},
+	}
+	r := &run{seq: 1, proc: p, startSeg: 0, maxDone: 9, produced: 10, leadDone: -1, dashDiskSeg: -1, started: time.Now()}
+	for n := 0; n <= 9; n++ {
+		s.done[0][n] = true
+	}
+	s.cur = r
+	s.lastReq = 2
+	if got := s.aheadLimit(); got != 6 {
+		t.Fatalf("aheadLimit = %d, want 6", got)
+	}
+	return s, r, p
+}
+
+func pauseForTest(t *testing.T, r *run, p *fakeProc) {
+	t.Helper()
+	if err := p.Pause(); err != nil {
+		t.Fatal(err)
+	}
+	r.paused, r.pausedDone = true, r.maxDone
+}
+
+// A subtitle request belongs to the video rendition the player is on. A run
+// producing another rendition (a probe, or the rendition being replaced)
+// keeps its own window, and switching renditions ends the demand.
+func TestSubtitleDemandSteersOnlyItsRendition(t *testing.T) {
+	s, r, p := throttleSession(t, 2)
+	s.wantTrack = 1
+	s.subtitleWant, s.subtitleTrack, s.subtitleWantAt = 12, 1, time.Now()
+	if got := s.subtitleDemandLocked(1); got != 12 {
+		t.Fatalf("demand on the requested rendition = %d, want 12", got)
+	}
+	if got := s.subtitleDemandLocked(0); got != -1 {
+		t.Errorf("demand on another rendition = %d, want none", got)
+	}
+	if got := s.leadLimitLocked(0); got != s.aheadLimit() {
+		t.Errorf("lead limit of another rendition = %d, want the plain window %d", got, s.aheadLimit())
+	}
+	if got := s.leadLimitLocked(1); got != 10 {
+		t.Errorf("lead limit of the requested rendition = %d, want 10 (to the subtitle)", got)
+	}
+
+	// The paused run produces rendition 0: the subtitle request made against
+	// rendition 1 must not resume it.
+	r.track = 0
+	pauseForTest(t, r, p)
+	s.throttleLocked()
+	if !p.isPaused() {
+		t.Error("a subtitle request for rendition 1 resumed the rendition 0 run")
+	}
+
+	// The player switched back to rendition 0; the old demand is gone.
+	s.wantTrack = 0
+	if got := s.subtitleDemandLocked(0); got != -1 {
+		t.Errorf("demand after a rendition switch = %d, want none", got)
+	}
+	if got := s.subtitleDemandLocked(1); got != -1 {
+		t.Errorf("demand for the rendition the player left = %d, want none", got)
+	}
+}
+
+// A subtitle demand ends once its segment exists, so it neither stretches
+// the window nor restarts a stopped run for media already on disk.
+func TestSubtitleDemandEndsWhenTheSegmentExists(t *testing.T) {
+	s, _, _ := throttleSession(t, 1)
+	s.subtitleWant, s.subtitleTrack, s.subtitleWantAt = 8, 0, time.Now()
+	if got := s.subtitleDemandLocked(0); got != -1 {
+		t.Errorf("demand for published segment 8 = %d, want none", got)
+	}
+	s.subtitleWant = 11
+	if got := s.subtitleDemandLocked(0); got != 11 {
+		t.Errorf("demand for missing segment 11 = %d, want 11", got)
+	}
+}
+
+// The subtitle demand stretches only the lead window. An uncollected chunk
+// backlog past its pause limit still pauses the run, and keeps it paused,
+// while the subtitle waits.
+func TestSubtitleDemandKeepsTheBacklogLimit(t *testing.T) {
+	s, r, p := throttleSession(t, 1)
+	s.subtitleWant, s.subtitleTrack, s.subtitleWantAt = 12, 0, time.Now()
+
+	// Without a backlog the demand keeps the over-window run going.
+	s.throttleLocked()
+	if p.isPaused() {
+		t.Fatal("run paused while a subtitle waits within the lead limit")
+	}
+
+	r.dashBacklogBytes = 5 << 10 // over the 4 KiB pause limit, under the 8 KiB stop
+	s.throttleLocked()
+	if !p.isPaused() || !r.paused {
+		t.Fatal("chunk backlog over its limit did not pause the run while a subtitle waited")
+	}
+	s.throttleLocked()
+	if !p.isPaused() {
+		t.Fatal("subtitle demand resumed a run held by its chunk backlog")
+	}
+
+	r.dashBacklogBytes = 0
+	s.throttleLocked()
+	if p.isPaused() {
+		t.Error("run stayed paused once its backlog drained while the subtitle still waits")
+	}
+}
+
+// Where ffmpeg cannot be paused the throttle stops a run once it answered a
+// subtitle request. The segments it produced for that request stay on disk
+// until the player reaches them: the far-ahead eviction deleted them, and
+// the video requests that got there restarted ffmpeg to produce them again.
+func TestSubtitlePulledSegmentsSurviveAThrottleStop(t *testing.T) {
+	fr := newFakeRunner()
+	fr.segDelay = 2 * time.Millisecond
+	fr.noPause = true
+	m := newTestManager(t, fr, config.Transcode{}, WithBuffering(24*time.Second, 2*time.Minute, 3*time.Minute))
+	req, index := withTextSubtitle(transcodeRequest(t, "subtitle-demand-nopause"))
+	s := startSession(t, m, req)
+	if r := get(t, s, 0); r.Code != 200 {
+		t.Fatalf("segment 0: %d", r.Code)
+	}
+	first := fr.lastProc()
+	waitFor(t, "throttle stop", first.wasKilled)
+	s.mu.Lock()
+	far := 2*s.aheadLimit() + 8
+	want := s.lastReq + s.subtitleLeadLimit() - 1
+	s.mu.Unlock()
+	if want <= s.lastReq+far {
+		t.Fatalf("subtitle %d does not reach past the far-ahead window %d", want, far)
+	}
+	if code, ok := subtitleAnswered(s, index, want, 4*time.Second); !ok || code != 200 {
+		t.Fatalf("subtitle %d: answered=%v code=%d", want, ok, code)
+	}
+	second := fr.lastProc()
+	if second == first {
+		t.Fatal("the subtitle request did not restart the stopped run")
+	}
+	waitFor(t, "throttle stop after the subtitle", second.wasKilled)
+	starts := fr.startCount()
+	// Pruning runs as video is delivered.
+	if r := get(t, s, 1); r.Code != 200 {
+		t.Fatalf("segment 1: %d", r.Code)
+	}
+	s.mu.Lock()
+	for n := s.lastReq + far + 1; n <= want; n++ {
+		if !s.done[0][n] {
+			t.Errorf("segment %d the subtitle pulled was pruned after the stop", n)
+		}
+	}
+	s.mu.Unlock()
+	if got := fr.startCount(); got != starts {
+		t.Errorf("ffmpeg starts %d -> %d after a video request inside the kept lead", starts, got)
 	}
 }

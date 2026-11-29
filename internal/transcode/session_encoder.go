@@ -105,12 +105,12 @@ func (s *Session) throttleLocked() {
 		return
 	}
 	limit := s.aheadLimit()
-	// A text subtitle request waiting past the window stretches it: a
-	// native HLS player buffers subtitles ahead of video and stalls
-	// playback when a subtitle fragment fails (subtitleDemandLocked).
-	want := s.subtitleDemandLocked()
 	r := s.cur
 	if r == nil || r.finished {
+		// A text subtitle request waiting past the window stretches it: a
+		// native HLS player buffers subtitles ahead of video and stalls
+		// playback when a subtitle fragment fails (subtitleDemandLocked).
+		want := s.subtitleDemandLocked(s.wantTrack)
 		if s.resumeAt >= 0 && s.endSeg < 0 && (s.resumeAt-s.lastReq <= limit/2 || want >= s.resumeAt) && !s.closed {
 			at := s.resumeAt
 			s.log.Debug("throttle: restarting ffmpeg", "segment", at)
@@ -129,6 +129,10 @@ func (s *Session) throttleLocked() {
 	backlogOver := r.dashBacklogBytes >= backlogPause
 	backlogHard := r.dashBacklogBytes >= backlogStop
 	starved := r.hasMinDrained && r.minDrainedSeg < s.lastReq
+	// The subtitle demand only stretches the lead window: the chunk backlog
+	// limits still pause and stop the run as before.
+	want := s.subtitleDemandLocked(r.track)
+	subtitlePending := want > r.maxDone
 
 	// SIGSTOP on the ffmpeg pid does not always stop a VideoToolbox encode.
 	// One extra segment can land after the signal; a run that keeps
@@ -146,7 +150,7 @@ func (s *Session) throttleLocked() {
 		}
 	}
 	switch {
-	case !r.paused && ((ahead > limit || backlogOver) && (!starved || backlogHard)) && want <= r.maxDone:
+	case !r.paused && (((ahead > limit && !subtitlePending) || backlogOver) && (!starved || backlogHard)):
 		if !s.noPause {
 			err := r.proc.Pause()
 			if err == nil {
@@ -175,7 +179,7 @@ func (s *Session) throttleLocked() {
 		if ahead > max(2*limit, limit+8) || backlogHard {
 			s.stopForLeadLocked(r, ahead)
 		}
-	case r.paused && ((ahead <= limit/2 && !backlogOver) || (starved && !backlogHard) || want > r.maxDone):
+	case r.paused && ((ahead <= limit/2 && !backlogOver) || (starved && !backlogHard) || (subtitlePending && !backlogOver)):
 		if err := r.proc.Resume(); err == nil {
 			r.paused = false
 			s.log.Debug("throttle: resumed ffmpeg", "ahead", ahead, "backlogBytes", r.dashBacklogBytes, "starved", starved, "subtitleWant", want)
@@ -206,24 +210,46 @@ func (s *Session) subtitleLeadLimit() int {
 }
 
 // subtitleDemandLocked is the segment a waiting text subtitle request needs
-// the encoder to reach, or -1. Subtitle fragments are cut from the cues the
-// playback ffmpeg reads with the video, so a subtitle request past the
-// encoder's throttled lead is answered only once the encoder gets there.
-func (s *Session) subtitleDemandLocked() int {
+// the encoder producing track to reach, or -1. Subtitle fragments are cut
+// from the cues the playback ffmpeg reads with the video, so a subtitle
+// request past the encoder's throttled lead is answered only once the
+// encoder gets there. The demand belongs to the video rendition the player
+// was on when it asked: a run producing another rendition (a probe, or the
+// rendition being replaced) is never steered by it, and a rendition switch
+// ends it. It ends too once the wanted segment exists.
+func (s *Session) subtitleDemandLocked(track int) int {
 	if s.subtitleWantAt.IsZero() || time.Since(s.subtitleWantAt) > subtitleDemandTTL {
 		return -1
 	}
-	if s.subtitleWant <= s.lastReq || s.subtitleWant > s.lastReq+s.subtitleLeadLimit() {
+	if track != s.subtitleTrack || track != s.wantTrack || track < 0 || track >= len(s.done) {
+		return -1
+	}
+	if s.subtitleWant <= s.lastReq || s.subtitleWant > s.lastReq+s.subtitleLeadLimit() || s.done[track][s.subtitleWant] {
 		return -1
 	}
 	return s.subtitleWant
 }
 
-// leadLimitLocked is the throttle window in segments past the playhead,
-// stretched to a waiting subtitle request.
-func (s *Session) leadLimitLocked() int {
+// subtitleKeepLocked is the range of a rendition that pruning keeps for the
+// last text subtitle request, whether or not that request still waits: the
+// segments between the playhead and the subtitle's segment. Where ffmpeg
+// cannot be paused, the throttle stops a run once it has answered the
+// request; without this the far-ahead eviction deleted the segments it had
+// just produced, and the video requests that reached them restarted the
+// encoder to produce them again. It is bounded like the demand itself
+// (subtitleLeadLimit) and follows the playhead, not a timer.
+func (s *Session) subtitleKeepLocked() (track, from, to int) {
+	if s.subtitleWantAt.IsZero() || s.subtitleTrack != s.wantTrack || s.subtitleWant <= s.lastReq || s.subtitleWant > s.lastReq+s.subtitleLeadLimit() {
+		return -1, 0, -1
+	}
+	return s.subtitleTrack, s.lastReq + 1, s.subtitleWant
+}
+
+// leadLimitLocked is the throttle window in segments past the playhead for
+// a run producing track, stretched to a waiting subtitle request.
+func (s *Session) leadLimitLocked(track int) int {
 	limit := s.aheadLimit()
-	if want := s.subtitleDemandLocked(); want-s.lastReq > limit {
+	if want := s.subtitleDemandLocked(track); want-s.lastReq > limit {
 		limit = want - s.lastReq
 	}
 	return limit
@@ -249,7 +275,7 @@ func (s *Session) leadOverLocked(r *run) bool {
 	if s.archiveInput || s.m == nil || s.m.opts.maxAhead <= 0 || s.segDur <= 0 || r == nil || r.produced == 0 {
 		return false
 	}
-	return r.maxDone-s.lastReq > s.leadLimitLocked()
+	return r.maxDone-s.lastReq > s.leadLimitLocked(r.track)
 }
 
 // aheadLimit is how many segments ffmpeg may run ahead of the player.
@@ -313,12 +339,16 @@ func (s *Session) pruneLocked() {
 			leadTrack = 0
 		}
 	}
+	keepTrack, keepFrom, keepTo := s.subtitleKeepLocked()
 	for t, done := range s.done {
 		if s.total == 0 && !s.isDASH() {
 			s.listedLocked(t) // keep pruned segments in the EVENT playlist
 		}
 		for n := range done {
 			if t == leadTrack && n >= leadFrom && n <= leadTo {
+				continue
+			}
+			if t == keepTrack && n >= keepFrom && n <= keepTo {
 				continue
 			}
 			if n < s.lastReq-behind || (farAhead >= 0 && n > s.lastReq+farAhead) {

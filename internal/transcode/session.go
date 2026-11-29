@@ -211,8 +211,10 @@ type sessionEncoding struct {
 	traceCause string
 	traceStop  string
 	// subtitleWant is the furthest segment a text subtitle request waited
-	// for, last asked at subtitleWantAt (text_subtitle_delivery.go).
+	// for on video rendition subtitleTrack, last asked at subtitleWantAt
+	// (text_subtitle_delivery.go).
 	subtitleWant   int
+	subtitleTrack  int
 	subtitleWantAt time.Time
 }
 

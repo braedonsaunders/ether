@@ -47,7 +47,7 @@ func (w *runWatchdog) check(s *Session, r *run) {
 	progress := r.progress
 	r.progressMu.Unlock()
 	// A subtitle request waiting on this run is a client waiting too.
-	waiting := len(s.inflight) > 0 || s.subtitleDemandLocked() >= r.next()
+	waiting := len(s.inflight) > 0 || s.subtitleDemandLocked(r.track) >= r.next()
 	if w.at.IsZero() || !waiting || r.paused || progress.Frame > w.frame || progress.OutTime > w.out || r.produced > w.segments {
 		w.at = now
 		w.frame = progress.Frame
