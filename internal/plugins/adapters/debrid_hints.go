@@ -61,7 +61,8 @@ func AttachDebridCacheHints(mgr *plugins.Manager, svc *debrid.Service) *DebridCa
 	mgr.OnSync(func(_ context.Context, r plugins.Record) {
 		h.mu.Lock()
 		defer h.mu.Unlock()
-		if r.Enabled && r.Manifest.HasCapability(plugins.CapDebridCacheHints) {
+		// A plugin asked at search time is not asked again at Play.
+		if r.Enabled && r.Manifest.HasCapability(plugins.CapDebridCacheHints) && !r.Manifest.HasCapability(plugins.CapDebridCacheHintsSearch) {
 			h.active[r.ID] = true
 		} else {
 			delete(h.active, r.ID)

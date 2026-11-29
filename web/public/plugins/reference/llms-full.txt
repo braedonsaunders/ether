@@ -865,11 +865,14 @@ rescue after nothing played) or the owner started in the console asks; a
 warm-up or background availability search asks only when its background
 allowance enforces a quota and pays for each plugin's ask first; feed polls,
 capability fetches and indexer tests never ask. A search answered from Ether's
-search cache does not ask. When a search finishes, Ether may ask about the
-eligible hashes it received even if an indexer failed or the cache-check window
-expired. When Play starts on a playable result before every indexer answered,
-that search asks nothing: playback starts at once rather than wait for the ask.
-Otherwise the search waits for the answer up to the deadline below.
+search cache (its results are reused for hours, hints last 30 minutes) asks
+again under the limits below, and reads nothing when every search hint plugin
+was asked about the title too recently. When a search finishes, Ether may ask
+about the eligible hashes it received even if an indexer failed or the
+cache-check window expired. When Play starts on a playable result before every
+indexer answered, that search asks nothing: playback starts at once rather than
+wait for the ask. Otherwise the search waits for the answer up to the deadline
+below.
 
 The request lists at most 100 torrents, in the order the search found them. The
 search ask omits a hash if any torrent copy in the completed results it is

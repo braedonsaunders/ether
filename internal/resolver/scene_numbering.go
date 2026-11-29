@@ -65,7 +65,7 @@ func (s *Service) searchWithNumbering(ctx context.Context, req *core.SearchReque
 	ctx, gather, owner := core.WithSearchGather(ctx)
 	results, cached, err := s.searchNumbered(ctx, req, fresh)
 	if owner && err == nil {
-		s.finishSearch(ctx, *req, results, cached, gather)
+		s.finishSearch(ctx, *req, results, gather)
 	}
 	return results, cached, err
 }

@@ -1905,7 +1905,11 @@ func (s *Service) searchRescue(ctx context.Context, req core.SearchRequest) ([]c
 	e, ok := s.searchCache[key]
 	s.mu.RUnlock()
 	if !req.Fresh && ok && s.now().Before(e.expires) && e.serves(req) {
-		return append([]core.Release(nil), e.results...), "cache"
+		results := append([]core.Release(nil), e.results...)
+		if rctx, gather, owner := core.WithSearchGather(ctx); owner {
+			s.finishSearch(rctx, req, results, gather)
+		}
+		return results, "cache"
 	}
 	rctx, coverage := core.WithSearchCoverage(ctx)
 	rctx, gather, owner := core.WithSearchGather(rctx)
@@ -1920,7 +1924,7 @@ func (s *Service) searchRescue(ctx context.Context, req core.SearchRequest) ([]c
 	}
 	results = s.normalizeSearchResults(req, results)
 	if owner {
-		s.finishSearch(rctx, req, results, false, gather)
+		s.finishSearch(rctx, req, results, gather)
 	}
 	if coverage.Incomplete() {
 		return results, "live-complete"
@@ -2013,12 +2017,13 @@ func novelReleases(existing, incoming []core.Release) []core.Release {
 }
 
 // finishSearch asks the search-time cache-hint plugins about a logical
-// title search its owner completed, before ranking. A search answered from
-// cache asks nothing.
-func (s *Service) finishSearch(ctx context.Context, req core.SearchRequest, results []core.Release, cached bool, gather *core.SearchGather) {
+// title search its owner completed, before ranking. A candidate set reused
+// from the search cache asks again: the plugin side skips, before any
+// read, a title it was asked about within 30 minutes.
+func (s *Service) finishSearch(ctx context.Context, req core.SearchRequest, results []core.Release, gather *core.SearchGather) {
 	if f, ok := s.indexer.(interface {
 		FinishSearch(context.Context, core.SearchRequest, []core.Release, *core.SearchGather)
-	}); ok && !cached {
+	}); ok {
 		f.FinishSearch(ctx, req, results, gather)
 	}
 }
@@ -2031,7 +2036,7 @@ func (s *Service) searchCached(ctx context.Context, req core.SearchRequest, fres
 	if owner {
 		defer func() {
 			if err == nil {
-				s.finishSearch(ctx, req, results, cached, gather)
+				s.finishSearch(ctx, req, results, gather)
 			}
 		}()
 	}

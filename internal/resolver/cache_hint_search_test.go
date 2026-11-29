@@ -43,17 +43,24 @@ func (a *aliasIndexer) Search(ctx context.Context, req core.SearchRequest) ([]co
 }
 func (a *aliasIndexer) FetchNZB(context.Context, core.Release) ([]byte, error) { return nil, nil }
 
-// searchHinter records the search-time asks; Play's ask is off.
+// searchHinter records the search-time asks; Play's ask is off. With
+// reserve, a title asked about is not ready again, as the plugin side's
+// 30-minute reservation has it.
 type searchHinter struct {
-	mu    sync.Mutex
-	keys  []string
-	asked [][]string
+	mu      sync.Mutex
+	keys    []string
+	asked   [][]string
+	reserve bool
 }
 
 func (h *searchHinter) Enabled() bool { return false }
 func (h *searchHinter) CacheHints(context.Context, []debrid.CacheHintCandidate, func(map[string][]string)) {
 }
-func (h *searchHinter) SearchReady(string) bool { return true }
+func (h *searchHinter) SearchReady(key string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return !h.reserve || !slices.Contains(h.keys, key)
+}
 func (h *searchHinter) SearchCacheHints(_ context.Context, key string, cands []debrid.CacheHintCandidate, _ func(map[string][]string)) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -128,5 +135,85 @@ func TestSearchCacheHintsPrivateDuplicateDroppedUpstreamIsSent(t *testing.T) {
 	calls := hinter.calls()
 	if len(calls) != 1 || !slices.Equal(calls[0], []string{hintHashShared, hintHashPublic}) {
 		t.Fatalf("asked %v, want one ask with both public hashes", calls)
+	}
+}
+
+// A completed candidate set reused from the search cache goes through the
+// same finaliser again, as hints last 30 minutes and cached results for
+// hours; within the plugin side's 30-minute reservation the reuse is
+// turned away before anything is asked.
+func TestSearchCacheHintsAskOnReuse(t *testing.T) {
+	inner := &aliasIndexer{canonical: []core.Release{
+		hintTorrent("public", "Show.S01E28.1080p.WEB-DL-GRP", hintHashPublic, false),
+		hintTorrent("shared", "Show.S01E28.720p.WEB-DL-GRP", hintHashShared, false),
+	}}
+	svc, hinter := newHintSearchService(t, inner)
+	ctx, cancel := context.WithTimeout(core.WithIndexerPurpose(t.Context(), core.IndexerPurposePlayback), 10*time.Second)
+	defer cancel()
+	search := func(fresh bool) bool {
+		req := svc.searchRequest(ctx, hintSearchTitle())
+		_, cached, err := svc.searchWithNumbering(ctx, &req, fresh)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cached
+	}
+	if search(true) || len(hinter.calls()) != 1 {
+		t.Fatalf("the first search asked %d times, want once", len(hinter.calls()))
+	}
+	if !search(false) {
+		t.Fatal("the second search was not answered from cache")
+	}
+	calls := hinter.calls()
+	if len(calls) != 2 || !slices.Equal(calls[1], calls[0]) {
+		t.Fatalf("reuse asked %v, want the same hashes again", calls)
+	}
+	hinter.mu.Lock()
+	hinter.reserve = true
+	hinter.mu.Unlock()
+	if !search(false) {
+		t.Fatal("the third search was not answered from cache")
+	}
+	if n := len(hinter.calls()); n != 2 {
+		t.Fatalf("a reuse within the reservation asked (%d asks)", n)
+	}
+}
+
+// rescueAliasIndexer answers the rescue search like the plain one.
+type rescueAliasIndexer struct{ *aliasIndexer }
+
+func (r rescueAliasIndexer) SearchRescue(ctx context.Context, req core.SearchRequest) ([]core.Release, error) {
+	return r.Search(ctx, req)
+}
+
+// A rescue answer reused from the search cache goes through the same
+// finaliser as a live one before it is ranked, so hints that ran out are
+// asked for again; within the plugin side's 30-minute reservation nothing
+// is asked.
+func TestSearchCacheHintsAskOnRescueReuse(t *testing.T) {
+	inner := rescueAliasIndexer{&aliasIndexer{canonical: []core.Release{
+		hintTorrent("public", "Show.S01E28.1080p.WEB-DL-GRP", hintHashPublic, false),
+		hintTorrent("shared", "Show.S01E28.720p.WEB-DL-GRP", hintHashShared, false),
+	}}}
+	svc, hinter := newHintSearchService(t, inner)
+	ctx, cancel := context.WithTimeout(core.WithIndexerPurpose(t.Context(), core.IndexerPurposeRescue), 10*time.Second)
+	defer cancel()
+	req := svc.searchRequest(ctx, hintSearchTitle())
+	if _, path := svc.searchRescue(ctx, req); path != "live-complete" || len(hinter.calls()) != 1 {
+		t.Fatalf("the live rescue answered from %q and asked %d times, want once", path, len(hinter.calls()))
+	}
+	results, path := svc.searchRescue(ctx, req)
+	if path != "cache" || len(results) != 2 {
+		t.Fatalf("the second rescue answered %d results from %q, want both from the cache", len(results), path)
+	}
+	calls := hinter.calls()
+	if len(calls) != 2 || !slices.Equal(calls[1], calls[0]) {
+		t.Fatalf("the cached rescue asked %v, want the same hashes again", calls)
+	}
+	hinter.mu.Lock()
+	hinter.reserve = true
+	hinter.mu.Unlock()
+	if _, path := svc.searchRescue(ctx, req); path != "cache" || len(hinter.calls()) != 2 {
+		t.Fatalf("a cached rescue within the reservation asked (%d asks, from %q)", len(hinter.calls()), path)
 	}
 }
