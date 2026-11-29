@@ -167,6 +167,27 @@ func (t *sessionActivities) list() []playEntry {
 	}
 	return out
 }
+
+// renew extends an entry that is still present and not stopped, and was not
+// updated after notAfter. It never creates one: a stop that removed the entry
+// first stays removed. It takes only the store's own lock.
+func (t *sessionActivities) renew(id string, notAfter, updatedAt time.Time) bool {
+	if t == nil {
+		return false
+	}
+	if b := t.mounted(); b != nil {
+		return b.RenewActivity(id, notAfter, updatedAt)
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	e, ok := t.local[id]
+	if !ok || e.state == "stopped" || e.updatedAt.After(notAfter) {
+		return false
+	}
+	e.updatedAt = updatedAt
+	t.local[id] = e
+	return true
+}
 func (t *sessionActivities) expire(now time.Time, ttl time.Duration) []playEntry {
 	if t == nil {
 		return nil

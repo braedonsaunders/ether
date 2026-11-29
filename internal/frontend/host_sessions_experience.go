@@ -1060,6 +1060,11 @@ type PlaybackActivityStore interface {
 	RemoveActivity(id string) (PlaybackActivity, bool)
 	ListActivities() []PlaybackActivity
 	ExpireActivities(now time.Time, ttl time.Duration) []PlaybackActivity
+	// RenewActivity sets the entry's UpdatedAt to the given time in one step,
+	// only if the entry still exists, is not stopped, and was not updated after
+	// notAfter. It never creates an entry, so a stop that removed it first is
+	// not undone. It reports whether the entry was renewed.
+	RenewActivity(id string, notAfter, updatedAt time.Time) bool
 }
 
 // SegmentedEncoder is the universal segmented transcode session interface.

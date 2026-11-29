@@ -72,6 +72,20 @@ func (b *Broker) ListActivities() []PlaybackActivity {
 	return out
 }
 
+func (b *Broker) RenewActivity(id string, notAfter, updatedAt time.Time) bool {
+	if b == nil {
+		return false
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	e, ok := b.adapterActivities[id]
+	if !ok || e.State == "stopped" || e.UpdatedAt.After(notAfter) {
+		return false
+	}
+	e.UpdatedAt = updatedAt
+	return true
+}
+
 func (b *Broker) ExpireActivities(now time.Time, ttl time.Duration) []PlaybackActivity {
 	if b == nil {
 		return nil
