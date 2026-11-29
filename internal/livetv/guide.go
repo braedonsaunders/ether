@@ -942,6 +942,9 @@ func (s *Service) MatchGuides(ctx context.Context, req GuideMatchRequest) (Guide
 		return res, err
 	}
 	defer tx.Rollback()
+	if err := s.lockChannelWriter(ctx, tx); err != nil {
+		return res, err
+	}
 	for _, c := range changed {
 		b, err := json.Marshal(c)
 		if err != nil {
@@ -974,6 +977,26 @@ func (s *Service) MatchGuides(ctx context.Context, req GuideMatchRequest) (Guide
 				return res, fmt.Errorf("channel changed; review again")
 			}
 			continue
+		}
+		var raw []byte
+		if err = tx.QueryRowContext(ctx, `SELECT data FROM livetv_channels WHERE id=?`, c.ID).Scan(&raw); err != nil {
+			return res, err
+		}
+		var current Channel
+		if err = json.Unmarshal(raw, &current); err != nil {
+			return res, err
+		}
+		if !req.Overwrite && current.GuideID != "" {
+			continue // channel mapping set concurrently; do not overwrite
+		}
+		current.GuideID = c.GuideID
+		current.GuideSourceID = c.GuideSourceID
+		if c.Logo != "" && current.Logo == "" {
+			current.Logo = c.Logo
+		}
+		b, err = json.Marshal(current)
+		if err != nil {
+			return res, err
 		}
 		if _, err = tx.ExecContext(ctx, `UPDATE livetv_channels SET data=? WHERE id=?`, b, c.ID); err != nil {
 			return res, err

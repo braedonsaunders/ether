@@ -1222,6 +1222,9 @@ func (s *Service) DeleteChannel(ctx context.Context, id string) error {
 		return err
 	}
 	defer tx.Rollback()
+	if err := s.lockChannelWriter(ctx, tx); err != nil {
+		return err
+	}
 	var invalidated []string
 	if _, err = tx.ExecContext(ctx, `DELETE FROM livetv_channels WHERE id=?`, id); err != nil {
 		return err
@@ -2543,26 +2546,40 @@ func (s *Service) importSourceLogged(ctx context.Context, src Source) (Source, e
 // importSource is ImportSource without the outcome log.
 func (s *Service) importSource(ctx context.Context, src Source) (Source, error) {
 	if old, err := s.storedSourceByID(ctx, src.ID); err == nil && (src.Disabled || old.Disabled != src.Disabled) {
-		old.Disabled = src.Disabled
-		b, err := s.encodeSource(old)
-		if err != nil {
-			return old, err
-		}
 		tx, err := s.o.DB.BeginTx(ctx, nil)
 		if err != nil {
 			return old, err
 		}
 		defer tx.Rollback()
-		if _, err = tx.ExecContext(ctx, `UPDATE livetv_sources SET data=? WHERE id=?`, b, old.ID); err != nil {
+		if err = s.lockChannelWriter(ctx, tx); err != nil {
 			return old, err
 		}
-		autoChanged, autoInv, err := s.reconcileAutoBackupsTx(ctx, tx, 0, nil)
+		if err = s.lockSourceEdits(ctx, tx, []string{src.ID}); err != nil {
+			return old, err
+		}
+		var raw []byte
+		if err = tx.QueryRowContext(ctx, `SELECT data FROM livetv_sources WHERE id=?`, src.ID).Scan(&raw); err != nil {
+			return old, err
+		}
+		current, _, err := s.decodeSource(raw)
 		if err != nil {
 			return old, err
 		}
+		current.Disabled = src.Disabled
+		b, err := s.encodeSource(current)
+		if err != nil {
+			return current, err
+		}
+		if _, err = tx.ExecContext(ctx, `UPDATE livetv_sources SET data=? WHERE id=?`, b, current.ID); err != nil {
+			return current, err
+		}
+		autoChanged, autoInv, err := s.reconcileAutoBackupsTx(ctx, tx, 0, nil)
+		if err != nil {
+			return current, err
+		}
 		if autoChanged {
 			if _, err = tx.ExecContext(ctx, `UPDATE livetv_channel_epoch SET generation=generation+1 WHERE id=1`); err != nil {
-				return old, err
+				return current, err
 			}
 		}
 		err = tx.Commit()
@@ -2571,14 +2588,14 @@ func (s *Service) importSource(ctx context.Context, src Source) (Source, error) 
 				s.invalidate(cid, "")
 			}
 		}
-		s.forgetSourceAuth(old.ID)
+		s.forgetSourceAuth(current.ID)
 		s.wakeSourceRefresh()
 		s.notifySourcesChanged()
 		// The source's channels leave or rejoin every lineup and guide.
 		s.bumpLineup()
-		old.Playlist, old.Guide = "", ""
-		redactSourceAuth(&old)
-		return old, err
+		current.Playlist, current.Guide = "", ""
+		redactSourceAuth(&current)
+		return current, err
 	}
 	if src.Disabled {
 		return src, core.ErrNotAvailable
@@ -2654,6 +2671,9 @@ func (s *Service) importSource(ctx context.Context, src Source) (Source, error) 
 		return src, err
 	}
 	defer tx.Rollback()
+	if err := s.lockChannelWriter(ctx, tx); err != nil {
+		return src, err
+	}
 	// Bulk edits share this source lock, so refresh cannot restore a stale
 	// enabled/favourite/group snapshot over an edit that already succeeded.
 	if err := s.lockSourceEdits(ctx, tx, []string{src.ID}); err != nil {
@@ -3158,6 +3178,9 @@ func (s *Service) DeleteSource(ctx context.Context, id string) error {
 		return err
 	}
 	defer tx.Rollback()
+	if err = s.lockChannelWriter(ctx, tx); err != nil {
+		return err
+	}
 	if err = s.lockSourceEdits(ctx, tx, []string{id}); err != nil {
 		return err
 	}

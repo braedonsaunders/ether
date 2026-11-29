@@ -1312,6 +1312,9 @@ func (s *Service) SaveOwnerGroups(ctx context.Context, gs []OwnerGroup) error {
 		return err
 	}
 	defer tx.Rollback()
+	if err = s.lockChannelWriter(ctx, tx); err != nil {
+		return err
+	}
 	if _, err = tx.ExecContext(ctx, `INSERT INTO livetv_owner_groups(id,data) VALUES(1,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data`, raw); err != nil {
 		return err
 	}
