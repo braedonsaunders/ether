@@ -102,6 +102,7 @@ Capabilities describe what a plugin does; permissions describe which host data i
 | stream_source | Stremio `/stream/{type}/{id}.json`; lazy streams open through `/ether/open/{id}` |
 | debrid_provider | `/ether/debrid/check`, `find`, `acquire`, `link`, `remove`, `account` |
 | debrid_cache_hints | `POST /ether/debrid/hints` on a viewer's Play: which listed torrents a debrid service holds |
+| debrid_cache_hints_search | The same route when a title's search results are gathered; valid on its own, never asked at Play |
 | list_source | `contributes.listSources`; matching Stremio catalogue |
 | poster_badges | `contributes.posterBadges`; `ether.badges.set`, `clear`, `usage` |
 | metadata | Stremio `/meta/{type}/{id}.json` |
@@ -800,10 +801,11 @@ checks cannot establish that a paid account works; test it after setup.
 
 A source or integration plugin that knows which torrents a debrid service
 already holds may declare `debrid_cache_hints`. It needs no contribution block
-and no debrid account of its own. Ether calls `POST /ether/debrid/hints` only
-when source preparation checks the shortlist for one of two starts: Vela's
-playback request and Silo's playback start, including one that names a
-version (not a queued next item). Nothing else asks: not Jellyfin or Emby
+and no debrid account of its own. Ether sends Play hints to
+`POST /ether/debrid/hints` only when source preparation checks the shortlist
+for one of two starts: Vela's playback request and Silo's playback start,
+including one that names a version (not a queued next item). No other trigger
+sends Play hints: not Jellyfin or Emby
 clients (some send `IsPlayback` true for queue prefetches, so a `PlaybackInfo`
 does not prove a Play), not Plex clients, a lazy stream fetch or file probe,
 WebDAV, Stremio or Xtream, a detail page, a console search, a warm-up or
@@ -843,6 +845,34 @@ all busy is skipped, and an answer after the deadline is ignored. A timeout, on
 that deadline or on the route's own, does not count against the plugin's health.
 Answer from what the plugin already knows or can learn at once, and never wait
 for a rate limiter on this route.
+
+### At search time
+
+A plugin may declare `debrid_cache_hints_search`, on its own or beside
+`debrid_cache_hints`, to be asked on the same route with the same request and
+answer when Ether gathers a title's torrent search results. Ether selects a
+plugin for Play hints only when its manifest declares `debrid_cache_hints` alone
+among the two hint capabilities. The owner approves `debrid_cache_hints_search`
+when installing the plugin or updating to a version that adds it.
+
+The request lists at most 100 torrents, in the order the search found them. The
+search ask omits a hash if any torrent copy in the completed results it is
+handed, fallbacks included, is marked private, so `private` is always false
+here. A public result whose private duplicate was discarded before the completed
+results is treated as public, as at Play. `providerKinds` works as above, and a
+lead already known cached does not stop the ask. Reads, plugin calls and writes
+share two seconds or the caller's remaining time, whichever is shorter. Each
+plugin's grant further caps its own call. The plugin's unit budget for this call
+follows its deadline (10,000 units per second, within the granted budget), and
+`X-Ether-Deadline` says when it ends. Positives are kept exactly as above, and
+an answer after the deadline is ignored.
+
+Ether asks a plugin about one title (and episode) at most once in 30 minutes,
+whatever the answer or a timeout, starts at most one such ask per plugin every 5
+seconds and never two at once. A plugin already asking or asked too recently is
+skipped, not queued, and asked about the title on a later search. A busy hosted
+lane or instance pool refuses immediately. A saturated remote tunnel waits for a
+slot until the call deadline.
 
 
 ## Source: docs/plugin-kinds.md
@@ -6353,6 +6383,11 @@ const (
 	// CapDebridCacheHints lets a plugin say which torrents a debrid service
 	// already holds before a Play spends an add (docs/plugin-debrid.md).
 	CapDebridCacheHints Capability = "debrid_cache_hints"
+	// CapDebridCacheHintsSearch lets a plugin say which torrents a debrid
+	// service holds when a title's search results are gathered, with a
+	// longer deadline than Play's (docs/plugin-debrid.md). It stands on its
+	// own: a plugin with only this capability is never asked at Play.
+	CapDebridCacheHintsSearch Capability = "debrid_cache_hints_search"
 )
 ``````
 
@@ -8763,6 +8798,17 @@ type Request struct {
 	// "complete+search" so hosted runtimes allow Deadline up to the AI search
 	// route bound. Host-side only.
 	AISearch bool `json:"-"`
+	// CacheHintSearch marks a search-time /ether/debrid/hints ask: Deadline
+	// may then exceed Play's route deadline up to CacheHintSearchDeadline
+	// (within the granted deadline), and a hosted call that would wait for
+	// an instance is refused as busy instead. Host-side only.
+	// Its X-Ether-Deadline carries milliseconds (DeadlineLayout).
+	CacheHintSearch bool `json:"-"`
+	// CacheHintPlay marks the hints adapter's Play /ether/debrid/hints ask:
+	// it reaches only a plugin that declares debrid_cache_hints alone among
+	// the two hint capabilities. Other POSTs to that route (setup tests,
+	// schedules, flow actions) are ordinary calls. Host-side only.
+	CacheHintPlay bool `json:"-"`
 	// CheckResponse validates a successful body before recording the call. Host-side only.
 	CheckResponse func(json.RawMessage) error `json:"-"`
 }
@@ -9990,6 +10036,22 @@ type OnAirSegment struct {
 }
 ``````
 
+## Source: internal/plugins/contract.go#DeadlineLayout
+
+``````
+// DeadlineLayout is the time layout X-Ether-Deadline is written in for req:
+// RFC 3339 in UTC with milliseconds for a search-time cache-hint ask, whose
+// two seconds would lose too much to whole seconds, and whole seconds
+// (time.RFC3339) for every other call. Both truncate, so the advertised
+// deadline is never later than the real one.
+func DeadlineLayout(req Request) string {
+	if req.CacheHintSearch && wasm.OptionalCallPath(req.Path) {
+		return "2006-01-02T15:04:05.000Z07:00"
+	}
+	return time.RFC3339
+}
+``````
+
 ## Source: internal/plugins/descriptors.go#textOf
 
 ``````
@@ -10419,6 +10481,9 @@ func PermissionSheet(man Manifest) (lines []string, needsViewers, needsFolders b
 	if man.HasCapability(CapDebridCacheHints) {
 		lines = append(lines, "Gets the torrents you are about to play and says which are cached")
 	}
+	if man.HasCapability(CapDebridCacheHintsSearch) {
+		lines = append(lines, "Gets the torrents your searches find and says which are cached")
+	}
 	if len(lines) == 0 {
 		lines = []string{"Needs no access to your server or the network"}
 	}
@@ -10581,11 +10646,14 @@ func (m *Manager) permissionDiff(cur, next Manifest) []string {
 	if !cur.HasCapability(CapDebridCacheHints) && next.HasCapability(CapDebridCacheHints) {
 		added = append(added, "Gets the torrents you are about to play and says which are cached")
 	}
+	if !cur.HasCapability(CapDebridCacheHintsSearch) && next.HasCapability(CapDebridCacheHintsSearch) {
+		added = append(added, "Gets the torrents your searches find and says which are cached")
+	}
 	// Cover every remaining capability so a silent update or catalogue entry
 	// mismatch cannot add new capabilities without owner approval.
 	handledCaps := map[Capability]bool{
 		CapEvents: true, CapFlowActions: true, CapPosterBadges: true,
-		CapLiveEvents: true, CapScreens: true, CapDebridCacheHints: true,
+		CapLiveEvents: true, CapScreens: true, CapDebridCacheHints: true, CapDebridCacheHintsSearch: true,
 	}
 	for _, cap := range next.EffectiveEther().Capabilities {
 		if handledCaps[cap] || cur.HasCapability(cap) {
@@ -22257,7 +22325,7 @@ func (r *hostedRuntime) Call(ctx context.Context, req Request) (Response, error)
 		headers = cloneHeaders(headers)
 		headers["X-Ether-Locale"] = req.Locale
 	}
-	resp, err := r.p.Call(ctx, wasm.Request{Op: req.Op, ID: req.ID, Method: req.Method, Path: req.Path, Query: q, Headers: headers, Body: req.Body, BodyBase64: req.BodyBase64, ContentType: req.ContentType, Upload: req.Upload, Foreground: req.Foreground, Deadline: req.Deadline, AISearch: req.AISearch})
+	resp, err := r.p.Call(ctx, wasm.Request{Op: req.Op, ID: req.ID, Method: req.Method, Path: req.Path, Query: q, Headers: headers, Body: req.Body, BodyBase64: req.BodyBase64, ContentType: req.ContentType, Upload: req.Upload, Foreground: req.Foreground, Deadline: req.Deadline, AISearch: req.AISearch, CacheHintSearch: req.CacheHintSearch})
 	if err != nil {
 		return Response{}, err
 	}
@@ -24098,6 +24166,9 @@ type routeFixture struct {
 	headers  map[string]string
 	body     json.RawMessage
 	validate func(resp wasm.Response) string
+	// search runs the fixture as a search-time cache-hint ask with this
+	// deadline (wasm.Request.CacheHintSearch).
+	search time.Duration
 }
 ``````
 
@@ -24114,6 +24185,7 @@ func checkRoutes(ctx context.Context, rep *Report, man plugins.Manifest, plug *w
 		man.HasCapability(plugins.CapStreamSource) ||
 		man.HasCapability(plugins.CapDebridProvider) ||
 		man.HasCapability(plugins.CapDebridCacheHints) ||
+		man.HasCapability(plugins.CapDebridCacheHintsSearch) ||
 		man.HasCapability(plugins.CapLiveTV) ||
 		man.HasCapability(plugins.CapSubtitles) ||
 		man.HasCapability(plugins.CapMarkers) ||
@@ -24327,10 +24399,16 @@ func checkRoutes(ctx context.Context, rep *Report, man plugins.Manifest, plug *w
 	}
 
 	// Debrid cache hints.
-	if man.HasCapability(plugins.CapDebridCacheHints) {
+	if man.HasCapability(plugins.CapDebridCacheHints) || man.HasCapability(plugins.CapDebridCacheHintsSearch) {
+		var search time.Duration
+		if man.HasCapability(plugins.CapDebridCacheHintsSearch) {
+			// Asked at search time, with that deadline instead of Play's.
+			search = min(wasm.CacheHintSearchDeadline, plugins.RuntimeLimitsFor(man).Deadline)
+		}
 		fixtures = append(fixtures, routeFixture{
 			method: "POST",
 			path:   "/ether/debrid/hints",
+			search: search,
 			body:   json.RawMessage(`{"candidates":[{"infoHash":"0123456789abcdef0123456789abcdef01234567","private":false,"providerKinds":["realdebrid"]}]}`),
 			validate: func(resp wasm.Response) string {
 				var doc struct {
@@ -24593,12 +24671,22 @@ func runRouteFixture(ctx context.Context, rep *Report, plug *wasm.Plugin, fx rou
 	before := host.deferred
 	host.mu.Unlock()
 	deadline := plugins.DeadlineFor(fx.path)
+	if fx.search > 0 {
+		deadline = fx.search
+	}
 	cctx, cancel := context.WithTimeout(ctx, deadline)
 	defer cancel()
+	advertised := time.Now().Add(deadline).UTC().Format(time.RFC3339)
+	if fx.search > 0 {
+		// As in production: the search-time ask is told its context
+		// deadline in the search layout, with milliseconds.
+		dl, _ := cctx.Deadline()
+		advertised = dl.UTC().Format(plugins.DeadlineLayout(plugins.Request{Path: fx.path, CacheHintSearch: true}))
+	}
 	headers := map[string]string{
 		"X-Ether-Request-Id": "kit-check",
 		"X-Ether-Locale":     "en",
-		"X-Ether-Deadline":   time.Now().Add(deadline).UTC().Format(time.RFC3339),
+		"X-Ether-Deadline":   advertised,
 	}
 	for k, v := range fx.headers {
 		headers[k] = v
@@ -24610,6 +24698,9 @@ func runRouteFixture(ctx context.Context, rep *Report, plug *wasm.Plugin, fx rou
 		Query:   fx.query,
 		Headers: headers,
 		Body:    fx.body,
+		// Zero outside the search mode: the route's own deadline.
+		Deadline:        fx.search,
+		CacheHintSearch: fx.search > 0,
 	})
 	dur := time.Since(t0)
 	rt := RouteTiming{
@@ -27441,7 +27532,8 @@ var capabilityKinds = map[Capability]map[Kind]bool{
 	CapEvents:          nil, CapFlowActions: nil, CapTools: nil, CapUI: nil, CapLiveEvents: nil, CapScreens: nil,
 
 	// Says which torrents a debrid service holds (docs/plugin-debrid.md).
-	CapDebridCacheHints: {KindSource: true, KindIntegration: true},
+	CapDebridCacheHints:       {KindSource: true, KindIntegration: true},
+	CapDebridCacheHintsSearch: {KindSource: true, KindIntegration: true},
 }
 ``````
 
@@ -35898,6 +35990,14 @@ func OptionalCallPath(path string) bool {
 }
 ``````
 
+## Source: internal/plugins/wasm/background.go#CacheHintSearchDeadline
+
+``````
+// CacheHintSearchDeadline bounds a search-time /ether/debrid/hints ask, within
+// the plugin's granted deadline and the caller's remaining time.
+const CacheHintSearchDeadline = 2 * time.Second
+``````
+
 ## Source: internal/plugins/wasm/background.go#IsSourceSearchPath
 
 ``````
@@ -36048,7 +36148,8 @@ func DeadlineFor(path string) time.Duration {
 	case p == "/ether/debrid/hints":
 		// Asked while a viewer waits on Play. Ether's own 500 ms deadline
 		// starts before the call, so it ends first; a timeout here has no
-		// health effect (OptionalCallPath).
+		// health effect (OptionalCallPath). A search-time ask may take up
+		// to CacheHintSearchDeadline (Request.CacheHintSearch).
 		return 500 * time.Millisecond
 	case strings.HasPrefix(p, "/ether/open"), strings.HasPrefix(p, "/stream/"):
 		return 3 * time.Second
@@ -37802,6 +37903,11 @@ type Request struct {
 	// deadline up to the AI search bound (still capped by the plugin's
 	// granted deadline). Host-side only.
 	AISearch bool `json:"-"`
+	// CacheHintSearch marks a search-time /ether/debrid/hints ask: Deadline
+	// may extend Play's route deadline up to the plugin's granted deadline,
+	// the unit budget follows it, and the call is refused as busy rather
+	// than wait for a lane or an instance. Host-side only.
+	CacheHintSearch bool `json:"-"`
 }
 ``````
 
@@ -38961,7 +39067,7 @@ func (p *pool) runMakeFn(ctx context.Context) (in instance, err error) {
 
 ``````
 func (p *pool) get(ctx context.Context) (instance, error) {
-	in, _, err := p.getInternal(ctx, "", false, false)
+	in, _, err := p.getInternal(ctx, "", false, false, false)
 	return in, err
 }
 ``````
@@ -38970,7 +39076,7 @@ func (p *pool) get(ctx context.Context) (instance, error) {
 
 ``````
 func (p *pool) getForRoute(ctx context.Context, route string) (instance, uint64, error) {
-	return p.getInternal(ctx, route, true, false)
+	return p.getInternal(ctx, route, true, false, false)
 }
 ``````
 
@@ -38978,7 +39084,17 @@ func (p *pool) getForRoute(ctx context.Context, route string) (instance, uint64,
 
 ``````
 func (p *pool) getForRoutePriority(ctx context.Context, route string, priority bool) (instance, uint64, error) {
-	return p.getInternal(ctx, route, true, priority)
+	return p.getInternal(ctx, route, true, priority, false)
+}
+``````
+
+## Source: internal/plugins/wasm/wasm.go#*pool.getForRouteNow
+
+``````
+// getForRouteNow lends an idle instance or builds one, and is refused as
+// busy instead of joining the queue.
+func (p *pool) getForRouteNow(ctx context.Context, route string) (instance, uint64, error) {
+	return p.getInternal(ctx, route, true, false, true)
 }
 ``````
 
@@ -39035,7 +39151,7 @@ func (p *pool) hasWaitersLocked() bool {
 ## Source: internal/plugins/wasm/wasm.go#*pool.getInternal
 
 ``````
-func (p *pool) getInternal(ctx context.Context, route string, track, priority bool) (instance, uint64, error) {
+func (p *pool) getInternal(ctx context.Context, route string, track, priority, noWait bool) (instance, uint64, error) {
 	p.mu.Lock()
 	if p.done {
 		p.mu.Unlock()
@@ -39078,6 +39194,10 @@ func (p *pool) getInternal(ctx context.Context, route string, track, priority bo
 		leaseID := p.acquireLeaseLocked(route, track)
 		p.mu.Unlock()
 		return in, leaseID, nil
+	}
+	if noWait {
+		p.mu.Unlock()
+		return nil, 0, &Error{Status: StatusTimeout, Message: ErrPoolBusy.Error(), Err: ErrPoolBusy}
 	}
 	w := &poolWaiter{ch: make(chan instance, 1), priority: priority}
 	if priority {
@@ -39517,9 +39637,18 @@ func (p *Plugin) Call(ctx context.Context, req Request) (Response, error) {
 ## Source: internal/plugins/wasm/wasm.go#*Plugin.acquireLane
 
 ``````
-func (p *Plugin) acquireLane(ctx context.Context, lane chan struct{}, route string) *Error {
+func (p *Plugin) acquireLane(ctx context.Context, lane chan struct{}, route string, noWait bool) *Error {
 	if lane == nil {
 		return nil
+	}
+	if noWait {
+		select {
+		case lane <- struct{}{}:
+			return nil
+		default:
+			p.recordPoolExhaustion(route)
+			return &Error{Status: StatusTimeout, Message: ErrPoolBusy.Error(), Err: ErrPoolBusy}
+		}
 	}
 	select {
 	case lane <- struct{}{}:
@@ -39558,8 +39687,9 @@ func (p *Plugin) CallDetailed(ctx context.Context, req Request) (resp Response, 
 		return Response{}, out, &Error{Status: StatusError, Message: err.Error(), Err: ErrRequestEncode}
 	}
 	lim := limitsForRequest(p.lim, req.Path)
+	hintSearch := req.CacheHintSearch && OptionalCallPath(req.Path)
 	if req.Deadline > 0 {
-		if req.Deadline < lim.Deadline || (req.AISearch && req.Deadline <= p.lim.Deadline) {
+		if req.Deadline < lim.Deadline || ((req.AISearch || hintSearch) && req.Deadline <= p.lim.Deadline) {
 			lim.Deadline = req.Deadline
 			if ViewerRequestPath(req.Path) {
 				lim.UnitBudget = min(p.lim.UnitBudget, UnitsForDeadline(lim.Deadline))
@@ -39638,21 +39768,21 @@ func (p *Plugin) CallDetailed(ctx context.Context, req Request) (resp Response, 
 		// with LIFO defer release guarantees putLease returns the instance before
 		// freeing lane slots and prevents deadlocks.
 		if BackgroundPoolPath(req.Path) && p.jobSlots != nil {
-			if laneErr := p.acquireLane(callCtx, p.jobSlots, req.Path); laneErr != nil {
+			if laneErr := p.acquireLane(callCtx, p.jobSlots, req.Path, hintSearch); laneErr != nil {
 				out.Status = laneErr.Status
 				return Response{}, out, laneErr
 			}
 			defer func() { <-p.jobSlots }()
 		}
 		if p.nonResolveSlots != nil {
-			if laneErr := p.acquireLane(callCtx, p.nonResolveSlots, req.Path); laneErr != nil {
+			if laneErr := p.acquireLane(callCtx, p.nonResolveSlots, req.Path, hintSearch); laneErr != nil {
 				out.Status = laneErr.Status
 				return Response{}, out, laneErr
 			}
 			defer func() { <-p.nonResolveSlots }()
 		}
 		if p.sharedWorkSlots != nil && (BackgroundPoolPath(req.Path) || FrontendAdapterPath(req.Path)) {
-			if laneErr := p.acquireLane(callCtx, p.sharedWorkSlots, req.Path); laneErr != nil {
+			if laneErr := p.acquireLane(callCtx, p.sharedWorkSlots, req.Path, hintSearch); laneErr != nil {
 				out.Status = laneErr.Status
 				return Response{}, out, laneErr
 			}
@@ -39671,7 +39801,11 @@ func (p *Plugin) CallDetailed(ctx context.Context, req Request) (resp Response, 
 			logger:         p.eng.logger,
 			pluginID:       p.id,
 		}
-		in, leaseID, err = p.svc.getForRoutePriority(callCtx, req.Path, false)
+		if hintSearch {
+			in, leaseID, err = p.svc.getForRouteNow(callCtx, req.Path)
+		} else {
+			in, leaseID, err = p.svc.getForRoutePriority(callCtx, req.Path, false)
+		}
 		if err != nil {
 			if errors.Is(err, ErrPoolBusy) {
 				p.recordPoolExhaustion(req.Path)
@@ -40178,7 +40312,8 @@ func (p *Plugin) CallDetailed(ctx context.Context, req Request) (resp Response, 
               "matcher",
               "live_events",
               "screens",
-              "debrid_cache_hints"
+              "debrid_cache_hints",
+              "debrid_cache_hints_search"
             ]
           },
           "type": "array",
@@ -43385,6 +43520,7 @@ be overwritten or deleted by a plugin.
 | kind_resolver / matcher | kind resolve/match handlers | ResolveSources, CachePut/Open/Delete; sources permission |
 | stream_source / debrid_provider | Stremio stream; lazy open (`GET /ether/open/{id}`) / debrid routes; opt-in category search (`source.search` → `GET /ether/search`, `GET /ether/files/{id}`) | HTTPFetch, SecretGet |
 | debrid_cache_hints | `POST /ether/debrid/hints` on a viewer's Play: which listed torrents a debrid service holds ([plugin-debrid.md](../docs/plugin-debrid.md)) | HTTPFetch, SecretGet, KV |
+| debrid_cache_hints_search | the same route when a title's search results are gathered (up to 100 public torrents, deadline in `X-Ether-Deadline`); valid on its own, never asked at Play, also beside debrid_cache_hints | HTTPFetch, SecretGet, KV |
 | metadata | `/meta/{type}/{id}.json`, contributes.metadata | HTTPFetch, CatalogGet |
 | notify / events | notify send/test; event subscribe (`POST /ether/event`) + custom `events.publish` | HTTPFetch, SecretGet, KV, PublishEvent (`ether.events.publish`) |
 | flow_actions | `contributes.flowActions` + `POST /ether/v1/flow-actions/{key}` (with `X-Ether-Idempotency-Key`) | KV (idempotency deduplication), HTTPFetch, PublishEvent |
@@ -43642,7 +43778,7 @@ than billed as guest wall time):
 | `/ether/v1/kinds/*/resolve` | 12 s | 120,000 units |
 | `/ether/v1/kinds/*/live/resolve`, `/ether/v1/kinds/*/match` | 5 s | 50,000 units |
 | `/catalog/*`, `/meta/*`, `/ether/metadata/*`, `/ether/markers*`, `/ether/v1/kinds/*/search`, `/ether/v1/kinds/*/items/*` | 10 s (20 s for Stremio `/catalog/*`) | 100,000 units (200,000 for Stremio `/catalog/*`) |
-| `/ether/debrid/hints` | 500 ms | 5,000 units |
+| `/ether/debrid/hints` | 500 ms; up to 2 s at search time (debrid_cache_hints_search, within the granted deadline) | 5,000 units; 10,000 units per second of that deadline at search time (within the granted budget) |
 | `/ether/options/*`, `/ether/view/*` | 2 s | Owner-granted ceiling |
 | `/ether/configure`, `/ether/health` | 5 s | Owner-granted ceiling |
 | `/ether/test` | 15 s | Owner-granted ceiling |
@@ -57744,7 +57880,7 @@ Declare `CapEvents` with `Contributes.Events.Publish` to emit schema-validated c
 
 ## Debrid cache hints
 
-Declare `CapDebridCacheHints` and implement `Routes.DebridCacheHints` to answer `POST /ether/debrid/hints` with the listed torrents a debrid service holds (`DebridCacheHintsResponse.Cached`, info hash to provider kinds). Ether calls it only on a viewer's Play, under a 500 ms deadline; see `docs/plugin-debrid.md`.
+Declare `CapDebridCacheHints` and implement `Routes.DebridCacheHints` to answer `POST /ether/debrid/hints` with the listed torrents a debrid service holds (`DebridCacheHintsResponse.Cached`, info hash to provider kinds). Ether sends Play hints to it only on a viewer's Play, under a 500 ms deadline; see `docs/plugin-debrid.md`. Declare `CapDebridCacheHintsSearch` (on its own or as well) to get the same route when a title's search results are gathered, under a deadline of up to 2 s given in `X-Ether-Deadline`.
 
 ## WS8b interoperability test
 
@@ -67754,6 +67890,9 @@ const (
 	CapLiveEvents      Capability = "live_events"
 	// CapDebridCacheHints answers POST /ether/debrid/hints.
 	CapDebridCacheHints Capability = "debrid_cache_hints"
+	// CapDebridCacheHintsSearch answers POST /ether/debrid/hints when a
+	// title's search results are gathered (never on Play on its own).
+	CapDebridCacheHintsSearch Capability = "debrid_cache_hints_search"
 )
 ``````
 
@@ -71156,7 +71295,7 @@ Single-file, standard-library-only Python 3.9+ SDK for Ether Plugin Protocol v1 
 - Same declarative `plugin(manifest=..., routes=...)` router shape as `@ether/plugin-sdk` and `sdk/go`.
 - Runs as an HTTP sidecar (`serve(p, mode="http")`) or an outbound WebSocket tunnel sidecar (`serve(p, mode="tunnel")`).
 - Supports Ether Flows custom events (`ctx.ether.events.publish(key, payload, correlation)` -> `POST /ether/plugin-host/events/publish`) and Flow actions (`routes={"flow_action": ...}` with `X-Ether-Idempotency-Key` and `dryRun`).
-- Answers debrid cache hints (`routes={"debrid_cache_hints": ...}` for `POST /ether/debrid/hints`, capability `debrid_cache_hints`; see `docs/plugin-debrid.md`).
+- Answers debrid cache hints (`routes={"debrid_cache_hints": ...}` for `POST /ether/debrid/hints`, capability `debrid_cache_hints` on Play or `debrid_cache_hints_search` at search time; see `docs/plugin-debrid.md`).
 - Includes `RemoteHostClient` for `/ether/plugin-host/*` authenticated with `X-Ether-Plugin-Credential`, plus `create_test_harness`, `create_mock_host_client`, `fixtures`, and starter capability templates.
 
 ## Usage
@@ -76555,7 +76694,7 @@ export default hello;
 - `sourceSearch` (`GET /ether/search`, for a `contributes.source.search` declaration) and `releaseFiles` (`GET /ether/files/{id}`)
 - `subtitles` (`GET /subtitles/{type}/{id}[/{extra}].json`, requires `X-Ether-Pick` header)
 - `markers` (`GET /ether/markers/{type}/{id}.json`)
-- `debridCacheHints` (`POST /ether/debrid/hints`, capability `debrid_cache_hints`: which listed torrents a debrid service holds; see `docs/plugin-debrid.md`)
+- `debridCacheHints` (`POST /ether/debrid/hints`, capability `debrid_cache_hints` on Play or `debrid_cache_hints_search` at search time: which listed torrents a debrid service holds; see `docs/plugin-debrid.md`)
 - `channels` (`GET /ether/channels.json`) and `guide` (`GET /ether/guide/{channelId}.json`)
 - `notify` (`POST /ether/notify`)
 - `event` (`POST /ether/event`) and `ctx.ether.events.publish(key, payload, correlation?)` (`contributes.events.publish`)
@@ -81825,6 +81964,7 @@ export type Capability =
   | "stream_source"
   | "debrid_provider"
   | "debrid_cache_hints"
+  | "debrid_cache_hints_search"
   | "list_source"
   | "livetv_channels"
   | "subtitles"

@@ -14,6 +14,7 @@ export type Capability =
   | "stream_source"
   | "debrid_provider"
   | "debrid_cache_hints"
+  | "debrid_cache_hints_search"
   | "list_source"
   | "livetv_channels"
   | "subtitles"

@@ -233,6 +233,9 @@ type Manager struct {
 	jobs         sync.Map
 	jobsMu       sync.Mutex
 	runtimeEpoch map[string]uint64 // guarded by mu; rejects stale in-flight loads
+	// runtimeManifests holds the manifest each cached runtime was opened
+	// from (guarded by mu).
+	runtimeManifests map[string]Manifest
 	// shadow mirrors each plugin's shadow flag (guarded by mu) so the play
 	// path can skip shadow plugins without a database read.
 	shadow map[string]bool
@@ -605,6 +608,10 @@ func (m *Manager) runtimeForWithEpoch(ctx context.Context, r Record) (Runtime, u
 		return existing, epoch, nil
 	}
 	m.runtimes[r.ID] = rt
+	if m.runtimeManifests == nil {
+		m.runtimeManifests = map[string]Manifest{}
+	}
+	m.runtimeManifests[r.ID] = r.Manifest
 	m.mu.Unlock()
 	m.deliverSettings(ctx, r.ID, rt)
 	return rt, epoch, nil
@@ -717,6 +724,7 @@ func (m *Manager) closeRuntime(id string) {
 	addon := m.runtimes[id+addonRuntimeSuffix]
 	delete(m.runtimes, id)
 	delete(m.runtimes, id+addonRuntimeSuffix)
+	delete(m.runtimeManifests, id)
 	m.mu.Unlock()
 	m.cancelActionJobs(id)
 	m.cancelRemoteHashes(id)
@@ -725,6 +733,33 @@ func (m *Manager) closeRuntime(id string) {
 			_ = r.Close()
 		}
 	}
+}
+
+// runtimeCacheHintEligible reports whether the runtime cached for id at
+// epoch was opened from a manifest eligible for the hint ask
+// (cacheHintEligible).
+func (m *Manager) runtimeCacheHintEligible(id string, epoch uint64, search bool) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	man, ok := m.runtimeManifests[id]
+	return ok && m.runtimeEpoch[id] == epoch && cacheHintEligible(man, search)
+}
+
+// cacheHintAsk reports whether req is a cache-hint ask the hints adapter
+// marked: a search-time one or a Play one.
+func cacheHintAsk(req Request) bool {
+	return req.CacheHintSearch || req.CacheHintPlay
+}
+
+// cacheHintEligible reports whether man may receive a cache-hint ask: a
+// search-time one needs debrid_cache_hints_search; a Play one needs
+// debrid_cache_hints and no debrid_cache_hints_search, so a plugin asked at
+// search time is never handed a Play ask's hashes.
+func cacheHintEligible(man Manifest, search bool) bool {
+	if search {
+		return man.HasCapability(CapDebridCacheHintsSearch)
+	}
+	return man.HasCapability(CapDebridCacheHints) && !man.HasCapability(CapDebridCacheHintsSearch)
 }
 
 func (m *Manager) closeRuntimeAtEpoch(id string, epoch uint64) bool {
@@ -741,6 +776,7 @@ func (m *Manager) closeRuntimeAtEpoch(id string, epoch uint64) bool {
 	addon := m.runtimes[id+addonRuntimeSuffix]
 	delete(m.runtimes, id)
 	delete(m.runtimes, id+addonRuntimeSuffix)
+	delete(m.runtimeManifests, id)
 	m.mu.Unlock()
 	m.cancelActionJobs(id)
 	m.cancelRemoteHashes(id)
@@ -795,6 +831,9 @@ func (m *Manager) callOnce(ctx context.Context, pluginID string, req Request) (R
 	if !m.effectiveRecord(r).Enabled {
 		return Response{}, ErrDisabled
 	}
+	if cacheHintAsk(req) && !cacheHintEligible(r.Manifest, req.CacheHintSearch) {
+		return Response{}, ErrPermissionDenied
+	}
 	req.PluginID = pluginID
 	if req.Locale == "" {
 		for _, key := range []string{"LC_ALL", "LC_MESSAGES", "LANG"} {
@@ -823,11 +862,31 @@ func (m *Manager) callOnce(ctx context.Context, pluginID string, req Request) (R
 			req.AISearch = true
 		}
 	}
+	if req.CacheHintSearch && wasm.OptionalCallPath(req.Path) {
+		// A search-time cache-hint ask gets the caller's remaining time,
+		// up to CacheHintSearchDeadline and the granted deadline, and is
+		// told so in X-Ether-Deadline.
+		deadline = wasm.CacheHintSearchDeadline
+		if grantedDeadline > 0 && grantedDeadline < deadline {
+			deadline = grantedDeadline
+		}
+		if dl, ok := ctx.Deadline(); ok && time.Until(dl) < deadline {
+			deadline = max(time.Until(dl), time.Millisecond)
+		}
+	}
 	req.Deadline = deadline
 	req.Headers = cloneHeaders(req.Headers)
 	vctx, releaseViewer := m.bindAdapterViewer(ctx, pluginID, &req, deadline)
 	defer releaseViewer()
-	req.Headers["X-Ether-Deadline"] = start.Add(deadline).UTC().Format(time.RFC3339)
+	advertised := start.Add(deadline)
+	if req.CacheHintSearch && wasm.OptionalCallPath(req.Path) {
+		// The 1 ms floor above can reach past the caller's own deadline:
+		// never advertise later than it.
+		if dl, ok := ctx.Deadline(); ok && dl.Before(advertised) {
+			advertised = dl
+		}
+	}
+	req.Headers["X-Ether-Deadline"] = advertised.UTC().Format(DeadlineLayout(req))
 	if req.Locale != "" {
 		req.Headers["X-Ether-Locale"] = req.Locale
 	}
@@ -847,6 +906,12 @@ func (m *Manager) callOnce(ctx context.Context, pluginID string, req Request) (R
 			err = errors.New(message)
 		}
 		return Response{Failure: failure}, err
+	}
+	if cacheHintAsk(req) && !m.runtimeCacheHintEligible(pluginID, epoch, req.CacheHintSearch) {
+		// The runtime may have been opened from another version (a cached
+		// runtime is found by plugin id): it gets the hashes only if its own
+		// manifest is eligible for the ask too.
+		return Response{}, ErrPermissionDenied
 	}
 	// Hosted playback resolves bound waiting and execution separately inside
 	// wasm.Plugin.CallDetailed (up to deadline to acquire an instance, then a

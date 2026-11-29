@@ -40,10 +40,11 @@ checks cannot establish that a paid account works; test it after setup.
 
 A source or integration plugin that knows which torrents a debrid service
 already holds may declare `debrid_cache_hints`. It needs no contribution block
-and no debrid account of its own. Ether calls `POST /ether/debrid/hints` only
-when source preparation checks the shortlist for one of two starts: Vela's
-playback request and Silo's playback start, including one that names a
-version (not a queued next item). Nothing else asks: not Jellyfin or Emby
+and no debrid account of its own. Ether sends Play hints to
+`POST /ether/debrid/hints` only when source preparation checks the shortlist
+for one of two starts: Vela's playback request and Silo's playback start,
+including one that names a version (not a queued next item). No other trigger
+sends Play hints: not Jellyfin or Emby
 clients (some send `IsPlayback` true for queue prefetches, so a `PlaybackInfo`
 does not prove a Play), not Plex clients, a lazy stream fetch or file probe,
 WebDAV, Stremio or Xtream, a detail page, a console search, a warm-up or
@@ -83,3 +84,31 @@ all busy is skipped, and an answer after the deadline is ignored. A timeout, on
 that deadline or on the route's own, does not count against the plugin's health.
 Answer from what the plugin already knows or can learn at once, and never wait
 for a rate limiter on this route.
+
+### At search time
+
+A plugin may declare `debrid_cache_hints_search`, on its own or beside
+`debrid_cache_hints`, to be asked on the same route with the same request and
+answer when Ether gathers a title's torrent search results. Ether selects a
+plugin for Play hints only when its manifest declares `debrid_cache_hints` alone
+among the two hint capabilities. The owner approves `debrid_cache_hints_search`
+when installing the plugin or updating to a version that adds it.
+
+The request lists at most 100 torrents, in the order the search found them. The
+search ask omits a hash if any torrent copy in the completed results it is
+handed, fallbacks included, is marked private, so `private` is always false
+here. A public result whose private duplicate was discarded before the completed
+results is treated as public, as at Play. `providerKinds` works as above, and a
+lead already known cached does not stop the ask. Reads, plugin calls and writes
+share two seconds or the caller's remaining time, whichever is shorter. Each
+plugin's grant further caps its own call. The plugin's unit budget for this call
+follows its deadline (10,000 units per second, within the granted budget), and
+`X-Ether-Deadline` says when it ends. Positives are kept exactly as above, and
+an answer after the deadline is ignored.
+
+Ether asks a plugin about one title (and episode) at most once in 30 minutes,
+whatever the answer or a timeout, starts at most one such ask per plugin every 5
+seconds and never two at once. A plugin already asking or asked too recently is
+skipped, not queued, and asked about the title on a later search. A busy hosted
+lane or instance pool refuses immediately. A saturated remote tunnel waits for a
+slot until the call deadline.

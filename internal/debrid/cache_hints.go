@@ -29,12 +29,29 @@ type CacheHinter interface {
 	CacheHints(ctx context.Context, cands []CacheHintCandidate, found func(map[string][]string))
 }
 
+// SearchCacheHinter is a CacheHinter whose sources may also be asked when a
+// title's search completes (plugins with the debrid_cache_hints_search
+// capability). SearchReady reports, without any I/O, whether any source
+// would be asked about the title named by key now. SearchCacheHints asks
+// them about it as CacheHints does, checking each source again as it
+// starts, and skips a source asked about that title recently or busy.
+type SearchCacheHinter interface {
+	SearchReady(key string) bool
+	SearchCacheHints(ctx context.Context, key string, cands []CacheHintCandidate, found func(map[string][]string))
+}
+
 const (
 	// cacheHintDeadline bounds the whole ask, from the first read to the
 	// last hint written; Play never waits longer.
 	cacheHintDeadline = 500 * time.Millisecond
 	// maxCacheHintTorrents is the shortlist preparation looks at.
 	maxCacheHintTorrents = 12
+	// searchCacheHintDeadline bounds a search-time ask the same way
+	// (wasm.CacheHintSearchDeadline is the plugin side of it).
+	searchCacheHintDeadline = 2 * time.Second
+	// maxSearchCacheHintTorrents is the most torrents a search-time ask
+	// names.
+	maxSearchCacheHintTorrents = 100
 )
 
 // SetCacheHinter attaches the cache-hint sources; nil detaches them.
@@ -102,10 +119,69 @@ func (x *Indexer) askCacheHints(ctx context.Context, out []core.Release) {
 	if len(all) == 0 {
 		return
 	}
-	hctx, cancel := context.WithTimeout(ctx, cacheHintDeadline)
+	x.svc.askHints(ctx, cacheHintDeadline, lead, all, h.CacheHints)
+}
+
+// AskSearchCacheHints asks the search-time cache-hint sources about a
+// title's completed search results, for the providers that have no answer
+// of their own: up to maxSearchCacheHintTorrents distinct torrent hashes,
+// lower case, in the order found. A hash is left out if any copy of it in
+// rels, fallbacks included, is marked private, wherever that copy comes.
+// key names the title (and episode); without one, or when no source would
+// be asked about it now, nothing is read or asked. A lead known cached
+// does not end the round. One searchCacheHintDeadline, bounded by ctx,
+// covers the reads, the ask and the writes, as on Play: each positive for
+// a pair it asked about goes through ApplyHints as it arrives, and nothing
+// is written after the deadline. The caller decides when a search asks.
+func (s *Service) AskSearchCacheHints(ctx context.Context, rels []core.Release, key string) {
+	if len(rels) == 0 || key == "" || ctx.Err() != nil || !s.Enabled() {
+		return
+	}
+	h, ok := s.cacheHinter().(SearchCacheHinter)
+	if !ok || !h.SearchReady(key) {
+		return
+	}
+	// skip holds the hashes not to send: every private one, before the
+	// cap, then each one already listed.
+	skip := map[string]bool{}
+	var private func([]core.Release)
+	private = func(rels []core.Release) {
+		for _, r := range rels {
+			if r.Private {
+				skip[strings.ToLower(r.InfoHash)] = true
+			}
+			private(r.Fallbacks)
+		}
+	}
+	private(rels)
+	var all []CacheHintCandidate
+	for _, r := range rels {
+		if len(all) == maxSearchCacheHintTorrents {
+			break
+		}
+		hash := strings.ToLower(r.InfoHash)
+		if r.Protocol != core.ProtocolTorrent || hash == "" || skip[hash] {
+			continue
+		}
+		skip[hash] = true
+		all = append(all, CacheHintCandidate{InfoHash: hash})
+	}
+	if len(all) == 0 {
+		return
+	}
+	s.askHints(ctx, searchCacheHintDeadline, "", all, func(ctx context.Context, cands []CacheHintCandidate, found func(map[string][]string)) {
+		h.SearchCacheHints(ctx, key, cands, found)
+	})
+}
+
+// askHints is one round under deadline: the reads (cacheHintCandidates with
+// lead), the ask and the writes. A read still blocked at the deadline ends
+// the round.
+func (s *Service) askHints(ctx context.Context, deadline time.Duration, lead string, all []CacheHintCandidate, ask func(context.Context, []CacheHintCandidate, func(map[string][]string))) {
+	hctx, cancel := context.WithTimeout(ctx, deadline)
 	defer cancel()
 	read := make(chan []CacheHintCandidate, 1)
-	go func() { read <- x.svc.cacheHintCandidates(hctx, lead, all) }()
+	go func() { read <- s.cacheHintCandidates(hctx, lead, all) }()
 	var cands []CacheHintCandidate
 	select {
 	case cands = <-read:
@@ -145,13 +221,13 @@ func (x *Indexer) askCacheHints(ctx context.Context, out []core.Release) {
 		}
 		mu.Unlock()
 		if len(hinted) > 0 {
-			x.svc.ApplyHints(hctx, hinted) // writes nothing once hctx ended
+			s.ApplyHints(hctx, hinted) // writes nothing once hctx ended
 		}
 	}
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		h.CacheHints(hctx, slices.Clone(cands), found)
+		ask(hctx, slices.Clone(cands), found)
 	}()
 	select {
 	case <-done:
