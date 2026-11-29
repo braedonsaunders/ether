@@ -111,18 +111,21 @@ func hlsTextTracks(protocol string, caps core.ClientCaps, info core.MediaInfo) [
 	return tracks
 }
 
-// clientRendersASS reports a client that declares ASS or SSA embedded or as a
-// sidecar: it shows the track with its styling, so the track is not
-// converted to a WebVTT rendition. Jellyfin likewise takes such a profile
-// before converting the track for HLS. Encode asks the server to burn it in
-// and does not count.
+// clientRendersASS reports a client that declares ASS or SSA embedded: it
+// draws the track with its styling from a direct-played file, so the track
+// is not converted to a WebVTT rendition and selecting it keeps direct play.
+// An External ASS profile does not count: PlaybackInfo offers text sidecars
+// only as WebVTT, so that client never receives the ASS file, and leaving
+// the track out of the renditions handed it a WebVTT sidecar that has to
+// read the whole track first. Encode asks the server to burn it in and does
+// not count either.
 func clientRendersASS(caps core.ClientCaps) bool {
 	if caps.Profiles == nil {
 		return false
 	}
 	for _, p := range caps.Profiles.Subtitles {
 		format := strings.ToLower(p.Format)
-		if (format == "ass" || format == "ssa") && (strings.EqualFold(p.Method, "embed") || strings.EqualFold(p.Method, "external")) {
+		if (format == "ass" || format == "ssa") && strings.EqualFold(p.Method, "embed") {
 			return true
 		}
 	}

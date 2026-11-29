@@ -92,10 +92,9 @@ func TestHLSTextTracksIncludeASS(t *testing.T) {
 	}
 }
 
-// A client that renders ASS itself (it declares ASS embedded or as a
-// sidecar) keeps its ASS tracks: converting them to WebVTT would drop their
-// styling and stop direct play. Jellyfin likewise prefers such a profile
-// over converting the track for HLS.
+// A client that draws embedded ASS itself keeps its ASS tracks: converting
+// them to WebVTT would drop their styling and stop direct play. Jellyfin
+// likewise prefers such a profile over converting the track for HLS.
 func TestHLSTextTracksLeaveASSToClientsThatRenderIt(t *testing.T) {
 	info := core.MediaInfo{Streams: []core.StreamInfo{
 		{Index: 0, Type: "video", Codec: "hevc"},
@@ -103,14 +102,22 @@ func TestHLSTextTracksLeaveASSToClientsThatRenderIt(t *testing.T) {
 		{Index: 4, Type: "subtitle", Codec: "ass", Language: "eng"},
 		{Index: 5, Type: "subtitle", Codec: "ssa", Language: "spa"},
 	}}
-	for _, method := range []string{"Embed", "External"} {
-		caps := core.ClientCaps{Profiles: &core.ClientCapabilityProfiles{Subtitles: []core.ClientSubtitleProfile{
-			{Format: "ass", Method: method}, {Format: "ssa", Method: method},
-			{Format: "vtt", Method: "Hls"},
-		}}}
-		if got := hlsTextTracks("jellyfin", caps, info); !slices.Equal(got, []int{3}) {
-			t.Errorf("ASS %s client: tracks %v, want only the SubRip track", method, got)
-		}
+	embed := core.ClientCaps{Profiles: &core.ClientCapabilityProfiles{Subtitles: []core.ClientSubtitleProfile{
+		{Format: "ass", Method: "Embed"}, {Format: "ssa", Method: "Embed"},
+		{Format: "vtt", Method: "Hls"},
+	}}}
+	if got := hlsTextTracks("jellyfin", embed, info); !slices.Equal(got, []int{3}) {
+		t.Errorf("ASS Embed client: tracks %v, want only the SubRip track", got)
+	}
+	// PlaybackInfo offers text sidecars only as WebVTT, so an External ASS
+	// profile never gets the ASS file. Its ASS tracks are renditions like
+	// any other text (TestPlaybackInfoExternalASSClientGetsHLSRenditions).
+	external := core.ClientCaps{Profiles: &core.ClientCapabilityProfiles{Subtitles: []core.ClientSubtitleProfile{
+		{Format: "ass", Method: "External"}, {Format: "ssa", Method: "External"},
+		{Format: "vtt", Method: "Hls"},
+	}}}
+	if got := hlsTextTracks("jellyfin", external, info); !slices.Equal(got, []int{3, 4, 5}) {
+		t.Errorf("ASS External client: tracks %v", got)
 	}
 	// Burning in is the server's job: a client that only asks for that still
 	// gets the converted text, as from Jellyfin.

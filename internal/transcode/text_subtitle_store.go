@@ -239,7 +239,7 @@ func (s *Session) textSubtitleDir(index int) string {
 	// commands as cue text; ASS and SSA tracks read from v2 so they are
 	// collected again. Other codecs keep their windows.
 	version := "v1"
-	if track.Codec == "ass" || track.Codec == "ssa" {
+	if assCodec(track.Codec) {
 		version = "v2"
 	}
 	key := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%s\x00%d\x00%d\x00%d\x00%s", version, s.textSubtitleSource, s.info.Size, s.info.Duration, index, track.Codec)))
