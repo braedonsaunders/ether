@@ -658,6 +658,11 @@ func (g *searchFlights) run(ctx context.Context, key string, arrived func([]core
 				if errors.Is(f.err, context.Canceled) || errors.Is(f.err, context.DeadlineExceeded) {
 					continue
 				}
+				// The leader's coverage is not carried here: count this
+				// search as incomplete, so a shared result is never asked
+				// about or cached as a complete answer.
+				core.NoteSearchIncomplete(ctx)
+				core.SearchGatherFrom(ctx).MarkIncomplete()
 				out := slices.Clone(f.results)
 				if f.err == nil && arrived != nil && len(out) > 0 {
 					arrived(out)

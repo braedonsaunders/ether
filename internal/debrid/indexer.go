@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -144,6 +145,11 @@ func (x *Indexer) EnabledIndexers() []core.IndexerSearchStatus {
 func (x *Indexer) SearchWithOptions(ctx context.Context, req core.SearchRequest, opts core.IndexerSearchOptions) (core.IndexerSearchResult, error) {
 	csi, ok := x.inner.(core.ControlledSearchIndexer)
 	if !ok {
+		if opts.FirstResults || opts.MinResults > 0 || opts.WaitTimeout > 0 {
+			// A bounded search does not ask of its own: the plain search
+			// joins a gather it does not own.
+			ctx, _, _ = core.WithSearchGather(ctx)
+		}
 		started := time.Now()
 		rels, err := x.Search(ctx, req)
 		if err != nil {
@@ -168,15 +174,26 @@ func (x *Indexer) SearchWithOptions(ctx context.Context, req core.SearchRequest,
 			})
 		}
 	}
+	ctx, gather, owner := core.WithSearchGather(ctx)
 	res, err := csi.SearchWithOptions(ctx, req, opts)
 	if err != nil {
 		return res, err
 	}
 	bounded := opts.FirstResults || opts.MinResults > 0 || opts.WaitTimeout > 0 || len(res.Pending) > 0
-	return x.filterControlledSearch(ctx, res, bounded), nil
+	var finish func([]core.Release)
+	if owner && !bounded {
+		finish = func(rels []core.Release) { x.FinishSearch(ctx, req, rels, gather) }
+	}
+	return x.filterFinishedSearch(ctx, res, bounded, finish), nil
 }
 
 func (x *Indexer) filterControlledSearch(ctx context.Context, res core.IndexerSearchResult, bounded bool) core.IndexerSearchResult {
+	return x.filterFinishedSearch(ctx, res, bounded, nil)
+}
+
+// filterFinishedSearch is filterControlledSearch with finish, when set,
+// asking about the kept releases before they are ranked.
+func (x *Indexer) filterFinishedSearch(ctx context.Context, res core.IndexerSearchResult, bounded bool, finish func([]core.Release)) core.IndexerSearchResult {
 	enabled := x.svc != nil && x.svc.Enabled()
 	if enabled {
 		x.svc.ApplyHints(ctx, res.Releases)
@@ -217,6 +234,9 @@ func (x *Indexer) filterControlledSearch(ctx context.Context, res core.IndexerSe
 		}
 		kept = append(kept, r)
 	}
+	if finish != nil {
+		finish(kept)
+	}
 	x.rankAvailability(kept, cached)
 	res.Releases = kept
 	return res
@@ -226,6 +246,7 @@ func (x *Indexer) filterControlledSearch(ctx context.Context, res core.IndexerSe
 // The resolver targets and validates speculative torrents before selecting one.
 func (x *Indexer) SearchWith(ctx context.Context, req core.SearchRequest, arrived func([]core.Release)) ([]core.Release, error) {
 	started := time.Now()
+	ctx, gather, owner := core.WithSearchGather(ctx)
 	purpose, cacheOnly := core.IndexerPurpose(ctx), core.IndexerSearchCacheOnly(ctx, req.Fresh)
 	early := x.earlyCacheChecks(ctx, arrived)
 	if early != nil {
@@ -384,6 +405,9 @@ func (x *Indexer) SearchWith(ctx context.Context, req core.SearchRequest, arrive
 				seenID[r.ID] = true
 			}
 		}
+	}
+	if owner {
+		x.FinishSearch(ctx, req, kept, gather)
 	}
 	x.rankAvailability(kept, cached)
 	return kept, nil
@@ -565,6 +589,7 @@ func (x *Indexer) SearchRescue(ctx context.Context, req core.SearchRequest) ([]c
 	if !ok {
 		return nil, nil
 	}
+	ctx, gather, owner := core.WithSearchGather(ctx)
 	early := x.earlyCacheChecks(ctx, nil)
 	if early != nil {
 		defer func() { early.cancel(); early.wg.Wait() }()
@@ -620,8 +645,39 @@ func (x *Indexer) SearchRescue(ctx context.Context, req core.SearchRequest) ([]c
 		}
 		kept = append(kept, r)
 	}
+	if owner {
+		x.FinishSearch(ctx, req, kept, gather)
+	}
 	x.rankAvailability(kept, cached)
 	return kept, nil
+}
+
+// FinishSearch is the search-time cache-hint ask for one completed logical
+// title search, made once by the search that owns gather, before its
+// results are ranked; streaming arrivals and continuation polls never ask.
+// A search that ran to its end asks about what it received even when an
+// indexer did not answer or the cache-check window expired. A gather
+// missing part of the search (an early Play start, another search's shared
+// indexer answer), or a purpose that does not ask
+// (core.CacheHintSearchPurpose), asks nothing. It waits for the answer up
+// to the ask's 2 s, bounded by ctx; later answers are discarded.
+func (x *Indexer) FinishSearch(ctx context.Context, req core.SearchRequest, rels []core.Release, gather *core.SearchGather) {
+	if x.svc == nil || gather.Incomplete() {
+		return
+	}
+	if ask, _ := core.CacheHintSearchPurpose(ctx); !ask {
+		return
+	}
+	x.svc.AskSearchCacheHints(ctx, rels, searchHintKey(req))
+}
+
+// searchHintKey names the title (and episode) a search asks about.
+func searchHintKey(req core.SearchRequest) string {
+	key := fmt.Sprintf("%s|%v|%s|%d|%d|%d", req.Type, req.IDs, strings.ToLower(req.Title), req.Year, req.Season, req.Episode)
+	if req.ManualQuery != "" {
+		key += fmt.Sprintf("|manual:%q", req.ManualQuery)
+	}
+	return key
 }
 
 // FetchNZB implements core.Indexer. For a torrent it returns the debrid

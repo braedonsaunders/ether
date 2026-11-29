@@ -1908,6 +1908,7 @@ func (s *Service) searchRescue(ctx context.Context, req core.SearchRequest) ([]c
 		return append([]core.Release(nil), e.results...), "cache"
 	}
 	rctx, coverage := core.WithSearchCoverage(ctx)
+	rctx, gather, owner := core.WithSearchGather(rctx)
 	results, err := rs.SearchRescue(rctx, req)
 	if coverage.Incomplete() {
 		// An indexer was paused or did not answer: whatever came back
@@ -1918,6 +1919,9 @@ func (s *Service) searchRescue(ctx context.Context, req core.SearchRequest) ([]c
 		return nil, ""
 	}
 	results = s.normalizeSearchResults(req, results)
+	if owner {
+		s.finishSearch(rctx, req, results, false, gather)
+	}
 	if coverage.Incomplete() {
 		return results, "live-complete"
 	}
@@ -2008,9 +2012,29 @@ func novelReleases(existing, incoming []core.Release) []core.Release {
 	return out
 }
 
+// finishSearch asks the search-time cache-hint plugins about a logical
+// title search its owner completed, before ranking. A search answered from
+// cache asks nothing.
+func (s *Service) finishSearch(ctx context.Context, req core.SearchRequest, results []core.Release, cached bool, gather *core.SearchGather) {
+	if f, ok := s.indexer.(interface {
+		FinishSearch(context.Context, core.SearchRequest, []core.Release, *core.SearchGather)
+	}); ok && !cached {
+		f.FinishSearch(ctx, req, results, gather)
+	}
+}
+
 // searchCached answers from the search cache unless fresh is set; cached
-// reports whether the answer came from the cache.
+// reports whether the answer came from the cache. Unless an enclosing
+// search owns the gather, it is one logical search and finishes as one.
 func (s *Service) searchCached(ctx context.Context, req core.SearchRequest, fresh bool) (results []core.Release, cached bool, err error) {
+	ctx, gather, owner := core.WithSearchGather(ctx)
+	if owner {
+		defer func() {
+			if err == nil {
+				s.finishSearch(ctx, req, results, cached, gather)
+			}
+		}()
+	}
 	key := searchCacheKey(req)
 	ls, _ := ctx.Value(liveSearchContextKey{}).(*liveSearch)
 	speculative := core.SpeculativeIndexerWork(ctx)
@@ -2035,6 +2059,7 @@ func (s *Service) searchCached(ctx context.Context, req core.SearchRequest, fres
 			}
 			results, complete, err := refill.wait(ctx, req, early, bound)
 			if err != nil || len(results) > 0 {
+				gather.MarkIncomplete()
 				return results, false, err
 			}
 			if complete && speculative {
@@ -2105,7 +2130,11 @@ func (s *Service) searchCached(ctx context.Context, req core.SearchRequest, fres
 	results = s.normalizeSearchResults(req, results)
 	if partial || coverage.Incomplete() {
 		// Never cache an incomplete fleet answer: an early Play start,
-		// or an indexer that was paused or did not answer.
+		// or an indexer that was paused or did not answer. Only an early
+		// Play start skips the search-time ask: playback does not wait.
+		if partial {
+			gather.MarkIncomplete()
+		}
 		if !liveOwnedByBg {
 			s.finishLiveSearch(ls, results)
 		}

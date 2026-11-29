@@ -94,6 +94,22 @@ plugin for Play hints only when its manifest declares `debrid_cache_hints` alone
 among the two hint capabilities. The owner approves `debrid_cache_hints_search`
 when installing the plugin or updating to a version that adds it.
 
+Ether asks once per search for a title, when the search completes and before it
+ranks the results: the queries for the title's other episode numbering and its
+season packs belong to the same search, and results streaming in while indexers
+answer are never asked about. A controlled fan-out with `FirstResults`, a
+positive `MinResults` or a positive `WaitTimeout` does not ask, even when every
+indexer answers early. A search a viewer started (Play, a detail page, a
+rescue after nothing played) or the owner started in the console asks; a
+warm-up or background availability search asks only when its background
+allowance enforces a quota and pays for each plugin's ask first; feed polls,
+capability fetches and indexer tests never ask. A search answered from Ether's
+search cache does not ask. When a search finishes, Ether may ask about the
+eligible hashes it received even if an indexer failed or the cache-check window
+expired. When Play starts on a playable result before every indexer answered,
+that search asks nothing: playback starts at once rather than wait for the ask.
+Otherwise the search waits for the answer up to the deadline below.
+
 The request lists at most 100 torrents, in the order the search found them. The
 search ask omits a hash if any torrent copy in the completed results it is
 handed, fallbacks included, is marked private, so `private` is always false
@@ -102,9 +118,9 @@ results is treated as public, as at Play. `providerKinds` works as above, and a
 lead already known cached does not stop the ask. Reads, plugin calls and writes
 share two seconds or the caller's remaining time, whichever is shorter. Each
 plugin's grant further caps its own call. The plugin's unit budget for this call
-follows its deadline (10,000 units per second, within the granted budget), and
-`X-Ether-Deadline` says when it ends. Positives are kept exactly as above, and
-an answer after the deadline is ignored.
+follows its deadline (10,000 units per second, within the granted budget). For
+this ask `X-Ether-Deadline` carries milliseconds. Positives are kept exactly as
+above, and an answer after the deadline is ignored.
 
 Ether asks a plugin about one title (and episode) at most once in 30 minutes,
 whatever the answer or a timeout, starts at most one such ask per plugin every 5

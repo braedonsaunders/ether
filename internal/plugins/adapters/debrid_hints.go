@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/debrid"
 	"github.com/braedonsaunders/ether/internal/plugins"
 	"github.com/braedonsaunders/ether/internal/plugins/wasm"
@@ -163,9 +164,15 @@ func (h *DebridCacheHints) SearchReady(key string) bool {
 // plugin with an ask in flight, one started within searchHintSpacing, or
 // one whose instances are all busy is skipped at once and nothing is
 // reserved for it; so is one that turns out busy when called (its handler
-// never ran).
+// never ran). A search whose purpose charges (core.CacheHintSearchPurpose:
+// warm-up, availability) asks only with a quota-bearing background budget
+// and pays for each plugin's ask from it once the plugin is claimed: a
+// plugin the budget denies is released as if never claimed, and the unit
+// of an ask that never started (the plugin busy) is handed back through
+// core.SettleBackground (the availability budget keeps it spent).
 func (h *DebridCacheHints) SearchCacheHints(ctx context.Context, key string, cands []debrid.CacheHintCandidate, found func(map[string][]string)) {
-	if h == nil || key == "" || len(cands) == 0 {
+	_, charged := core.CacheHintSearchPurpose(ctx)
+	if h == nil || key == "" || len(cands) == 0 || (charged && !core.HasQuotaBudget(ctx)) {
 		return
 	}
 	wire := make([]cacheHintWire, len(cands))
@@ -178,6 +185,10 @@ func (h *DebridCacheHints) SearchCacheHints(ctx context.Context, key string, can
 	}
 	var wg sync.WaitGroup
 	for _, id := range h.claimSearch(key, true) {
+		if charged && core.SpendBackground(ctx, "debrid", id, 1) != nil {
+			h.releaseSearch(id, key)
+			continue
+		}
 		wg.Add(1)
 		go func(id string) {
 			defer wg.Done()
@@ -185,6 +196,12 @@ func (h *DebridCacheHints) SearchCacheHints(ctx context.Context, key string, can
 			// Either the whole claim goes or only the in-flight mark, never
 			// both: a later endSearch could end a newer claim.
 			if errors.Is(err, plugins.ErrBusy) {
+				if charged {
+					// The unused unit is handed back, but the
+					// availability budget settles only bytes: there the
+					// request unit stays spent.
+					core.SettleBackground(ctx, "debrid", id, 1, 0)
+				}
 				h.releaseSearch(id, key)
 			} else {
 				h.endSearch(id)
