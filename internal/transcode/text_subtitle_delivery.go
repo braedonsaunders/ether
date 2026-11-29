@@ -59,8 +59,43 @@ func (s *Session) ServeTextSubtitlePlaylist(w http.ResponseWriter, r *http.Reque
 	}
 }
 
+// demandSubtitleLocked records that a client waits for subtitle segment n and
+// lets the encoder reach it: a paused run resumes, and a run the throttle
+// stopped restarts where it stopped (never at n, which would seek the video
+// away from the player). The demand steers only the video rendition the
+// player last requested (wantTrack). A request behind the playhead, past
+// subtitleLeadLimit, or for media another rendition is about to produce
+// waits as before; the video requests that follow move the encoder there.
+func (s *Session) demandSubtitleLocked(n int) {
+	if s.closed || s.liveInput || s.m == nil || s.m.opts.maxAhead <= 0 || s.segDur <= 0 || s.wantTrack < 0 || s.wantTrack >= len(s.done) {
+		return
+	}
+	limit := s.subtitleLeadLimit()
+	if n <= s.lastReq || n > s.lastReq+limit {
+		return
+	}
+	want := s.subtitleWant
+	valid := !s.subtitleWantAt.IsZero() && time.Since(s.subtitleWantAt) <= subtitleDemandTTL && s.subtitleTrack == s.wantTrack && want > s.lastReq && want <= s.lastReq+limit
+	if !valid || n > want {
+		s.subtitleWant = n
+	}
+	s.subtitleTrack = s.wantTrack
+	s.subtitleWantAt = time.Now()
+	if s.pendingStart || s.headerRecovering || s.liveRecovering {
+		return
+	}
+	if r := s.cur; r != nil && !r.finished && !r.stopped && (r.track != s.wantTrack || n < r.startSeg) {
+		return
+	}
+	s.throttleLocked()
+}
+
 // ServeTextSubtitleSegment waits for the matching video window. A subtitle
-// request never seeks or starts an encoder: only video requests drive playback.
+// request never seeks the encoder: only video requests move playback. It
+// does keep the encoder going toward its window (demandSubtitleLocked).
+// Native HLS players buffer subtitles ahead of video, and AVPlayer stalls
+// playback when a subtitle fragment is not answered within about four
+// seconds, even one far past the video it has buffered.
 func (s *Session) ServeTextSubtitleSegment(w http.ResponseWriter, r *http.Request, index, n int) {
 	if !s.HasTextSubtitle(index) || n < 0 {
 		http.NotFound(w, r)
@@ -85,6 +120,9 @@ func (s *Session) ServeTextSubtitleSegment(w http.ResponseWriter, r *http.Reques
 				ready = true
 				break
 			}
+		}
+		if !ready {
+			s.demandSubtitleLocked(n)
 		}
 		s.mu.Unlock()
 		if ready {
