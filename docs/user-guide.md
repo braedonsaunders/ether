@@ -1327,6 +1327,11 @@ title from TMDB when the owner asks; a season or episode refreshes its show.
 Other viewers get the same refusal Plex and Jellyfin give non-administrators.
 Repeat requests for the same title within 10 minutes do nothing new.
 
+The TheTVDB card under **Integrations › Catalogues** takes a TheTVDB API key.
+When the `ETHER_TVDB_API_KEY` environment variable sets the key, the card is on,
+its key field is read-only, and it can't be switched off from the console;
+unset the variable to manage the key there again.
+
 ## Add a title by hand
 
 In a movie or show library, open **Browse** and choose **Add title**. Pick **Movie**,

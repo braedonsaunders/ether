@@ -16,6 +16,7 @@ export function MetadataCatalogue({
   identity,
   storedKey,
   bundled,
+  fromEnvironment = false,
   enabled,
   onSetEnabled,
   locked,
@@ -25,6 +26,8 @@ export function MetadataCatalogue({
   identity: { id: string; name: string };
   storedKey: string;
   bundled: boolean;
+  /** ETHER_TVDB_API_KEY sets the key and overrides the saved key (TheTVDB only). */
+  fromEnvironment?: boolean;
   enabled: boolean;
   onSetEnabled: (enabled: boolean) => Promise<void>;
   locked: boolean;
@@ -35,8 +38,8 @@ export function MetadataCatalogue({
   const [saving, setSaving] = useState(false);
   const [saveFailed, setSaveFailed] = useState(false);
   const provider = builtinMetadataSources[source];
-  const ready = bundled || secretConfigured(storedKey);
-  const allowEmptyTest = bundled && enabled;
+  const ready = bundled || fromEnvironment || secretConfigured(storedKey);
+  const allowEmptyTest = (bundled && enabled) || fromEnvironment;
   const busy = saving || test.status === "running";
   const actionLabel =
     enabled && ready
@@ -99,7 +102,7 @@ export function MetadataCatalogue({
         description={provider.description()}
         enabled={enabled}
         onToggle={(next) => void toggle(next)}
-        disabled={locked}
+        disabled={locked || fromEnvironment}
         busy={busy}
         status={
           <Badge variant={enabled ? (ready ? "success" : "warning") : "secondary"}>
@@ -131,7 +134,9 @@ export function MetadataCatalogue({
             <IntegrationSetupFooter
               disabled={busy}
               saveDisabled={
-                locked || (enabled ? key.trim() === storedKey : !bundled && !key.trim())
+                locked ||
+                fromEnvironment ||
+                (enabled ? key.trim() === storedKey : !bundled && !key.trim())
               }
               saveLabel={enabled ? t("Save") : undefined}
               onCancel={() => setKey(null)}
@@ -139,7 +144,14 @@ export function MetadataCatalogue({
             />
           }
         >
-          {bundled ? (
+          {fromEnvironment ? (
+            <p className="mb-3 text-sm text-fg-muted">
+              {t(
+                "Set by the {name} environment variable, which takes precedence over a key saved here.",
+                { name: "ETHER_TVDB_API_KEY" },
+              )}
+            </p>
+          ) : bundled ? (
             <div className="mb-3 flex flex-wrap items-center gap-2">
               <Badge variant="secondary">{t("Built in")}</Badge>
               <p className="text-sm text-fg-muted">{t("Use your own key")}</p>
@@ -150,6 +162,7 @@ export function MetadataCatalogue({
             value={key}
             test={test}
             disabled={locked || saving}
+            readOnly={fromEnvironment}
             allowEmptyTest={allowEmptyTest}
             onChange={(value) => {
               setKey(value);
@@ -157,7 +170,7 @@ export function MetadataCatalogue({
             }}
             onTest={() => void runTest()}
           />
-          {source === "tvdb" && enabled && !key.trim() ? (
+          {source === "tvdb" && enabled && !fromEnvironment && !key.trim() ? (
             <p className="mt-3 text-sm text-fg-muted">
               {t("Saving an empty key disconnects this source.")}
             </p>
