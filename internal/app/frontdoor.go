@@ -140,7 +140,7 @@ func (f *frontDoor) bind(server config.Server, envPort bool) error {
 	if err != nil {
 		return err
 	}
-	cidrs, remote := server.TrustedProxyCIDRs, server.AllowRemoteConsole
+	cidrs, remote := server.EffectiveTrustedProxyCIDRs(), server.AllowRemoteConsole
 	f.setProxies(func() []string { return cidrs })
 	f.setRemote(func() bool { return remote })
 	f.serve(ln)

@@ -467,6 +467,7 @@ func New(ctx context.Context, opts Options) (_ *App, err error) {
 	if warning := config.DataDirWarning(opts.DataDir); warning != "" {
 		a.log.Warn(warning)
 	}
+	warnInvalidEnvTrustedProxies(a.log)
 	// ETHER_PORT sets the HTTP port before the UI is reachable, e.g. to run
 	// next to a Plex Media Server already using 32400 with host networking.
 	// It is saved, so plex.tv, LAN discovery and port mapping all agree.

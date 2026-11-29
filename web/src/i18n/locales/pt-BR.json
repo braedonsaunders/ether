@@ -532,6 +532,7 @@
   "m_019e5c2eb62329": "Roteirista",
   "m_01a1e53bc71515": "Até {max} por envio. Cada rota pode ter um limite menor.",
   "m_01a249c6165153": "Categoria da conta",
+  "m_01a29ef72df7d9": "Definido pela variável de ambiente {name}, que substitui a lista salva aqui: {entries}",
   "m_01a331c8cbd412": "Rascunhar a coleção",
   "m_01a595007a2f0a": "Início da revelação",
   "m_01a68a2b5a6e11": "perfil {n}",

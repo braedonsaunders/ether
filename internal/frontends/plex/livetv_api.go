@@ -374,7 +374,7 @@ func (s *Server) requestOrigin(r *http.Request) (string, string) {
 	if r.TLS != nil {
 		scheme = "https"
 	}
-	if clientnet.TrustedPeer(r, clientnet.ProxyPrefixes(s.cfg().Server.TrustedProxyCIDRs)...) {
+	if clientnet.TrustedPeer(r, clientnet.ProxyPrefixes(s.cfg().Server.EffectiveTrustedProxyCIDRs())...) {
 		if proto := r.Header.Get("X-Forwarded-Proto"); proto == "http" || proto == "https" {
 			scheme = proto
 		}

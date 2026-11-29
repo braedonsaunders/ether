@@ -1471,12 +1471,13 @@ func (s *Store) AllowRemoteConsole() bool {
 	return s.cfg.Server.AllowRemoteConsole
 }
 
-// TrustedProxyCIDRs is the live trusted-proxy list. The returned slice is a
-// copy, so a caller cannot change the stored configuration.
+// TrustedProxyCIDRs is the live trusted-proxy list, from ETHER_TRUSTED_PROXIES
+// when it is set. The returned slice is a copy, so a caller cannot change the
+// stored configuration.
 func (s *Store) TrustedProxyCIDRs() []string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return append([]string(nil), s.cfg.Server.TrustedProxyCIDRs...)
+	return s.cfg.Server.EffectiveTrustedProxyCIDRs()
 }
 
 // Read returns the live config without cloning it. Callers must not mutate

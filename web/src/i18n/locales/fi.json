@@ -524,6 +524,7 @@
   "m_019e5c2eb62329": "Käsikirjoittaja",
   "m_01a1e53bc71515": "Enintään {max} lähetystä kohden. Yksittäisillä reiteillä voi olla pienempi raja.",
   "m_01a249c6165153": "Tilin kategoria",
+  "m_01a29ef72df7d9": "Asetettu ympäristömuuttujalla {name}, joka korvaa tähän tallennetun luettelon: {entries}",
   "m_01a331c8cbd412": "Luonnostele kokoelma",
   "m_01a595007a2f0a": "Paljastuksen alku",
   "m_01a68a2b5a6e11": "profiili {n}",

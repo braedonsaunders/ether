@@ -524,6 +524,7 @@
   "m_019e5c2eb62329": "Writer",
   "m_01a1e53bc71515": "Up to {max} per upload. Routes can set a smaller limit.",
   "m_01a249c6165153": "Account category",
+  "m_01a29ef72df7d9": "Set by the {name} environment variable, which replaces the list saved here: {entries}",
   "m_01a331c8cbd412": "Draft the collection",
   "m_01a595007a2f0a": "Reveal start",
   "m_01a68a2b5a6e11": "profile {n}",

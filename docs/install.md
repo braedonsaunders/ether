@@ -281,6 +281,14 @@ for remote access outside your LAN:
   resolves the real client IP and treats public hops in the trusted suffix
   as remote for sessions, activity, quality profiles, and playback
   restrictions.
+  In a container or Kubernetes deployment you can set the list with the
+  `ETHER_TRUSTED_PROXIES` environment variable instead, for example
+  `ETHER_TRUSTED_PROXIES=10.42.0.0/16` for Traefik's pod network or
+  `ETHER_TRUSTED_PROXIES=traefik` for a Compose service. Entries are
+  separated by commas or spaces. When set, it replaces the saved list
+  (including during recovery), is never written to `config.json`, and the
+  console shows its entries in place of the field. Invalid entries are logged
+  at startup and ignored. Unset it to go back to the saved list.
   The owner console at `/ether/` answers only your home network and VPN
   (including Tailscale) by default, wherever the proxy runs. To reach it
   through your domain, turn on **Apps › Overview › Server address ›

@@ -546,6 +546,7 @@ what you want to change:
 | Arrange rows in Plex | **Home** |
 | Set up poster providers | **Integrations** |
 | Pick the poster source | **Metadata › Artwork** |
+| Trust a reverse proxy | **Apps › Overview › Away from home › Reverse proxy** (or `ETHER_TRUSTED_PROXIES`, which then replaces that list) |
 
 Activity history has one row per viewing. Opens of the same title by the
 same viewer and device within five minutes of each other (probes, a decision

@@ -532,6 +532,7 @@
   "m_019e5c2eb62329": "Guionista",
   "m_01a1e53bc71515": "Hasta {max} por subida. Cada ruta puede tener un límite menor.",
   "m_01a249c6165153": "Categoría de cuenta",
+  "m_01a29ef72df7d9": "Definido por la variable de entorno {name}, que sustituye la lista guardada aquí: {entries}",
   "m_01a331c8cbd412": "Crear el borrador de la colección",
   "m_01a595007a2f0a": "Inicio del revelado",
   "m_01a68a2b5a6e11": "perfil {n}",

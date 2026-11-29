@@ -175,6 +175,8 @@ export interface FakeOptions {
   portConflict?: boolean | string;
   /** A reverse proxy forwarding visitor addresses without being trusted. */
   untrustedProxy?: boolean;
+  /** Simulates ETHER_TRUSTED_PROXIES with these entries. */
+  envTrustedProxies?: string[];
 }
 
 function json(body: unknown, status = 200): Response {
@@ -4494,7 +4496,17 @@ export function createFakeServer(opts: FakeOptions = {}) {
                 },
               ]
             : [];
-        return json({ proxies });
+        return json({
+          proxies,
+          ...(opts.envTrustedProxies
+            ? {
+                environment: {
+                  variable: "ETHER_TRUSTED_PROXIES",
+                  entries: opts.envTrustedProxies,
+                },
+              }
+            : {}),
+        });
       }
       case "GET /server/console-listener": {
         const mainPort = state.config.server.port ?? 32400;
