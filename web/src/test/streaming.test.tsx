@@ -54,6 +54,65 @@ describe("Sources", () => {
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
   });
 
+  it("saves streaming speed from a profile without touching providers", async () => {
+    const { fake } = renderApp("/sources/usenet");
+    const { providers } = fake.state.config.usenet;
+    expect(await screen.findByText("Standard (recommended)", {}, WAIT)).toBeInTheDocument();
+    expect(
+      screen.getByText("Suits most homes: up to about 300 Mbit/s and 20–50 connections."),
+    ).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Configure speed" }));
+    await choose("Profile", "Fast connection");
+    // The numbers are fine-tuning, behind More options.
+    expect(screen.queryByLabelText("Articles per read")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "More options" }));
+    fireEvent.change(await screen.findByLabelText("Articles per read"), {
+      target: { value: "16" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save speed settings" }));
+    await waitFor(() => expect(calls(fake, "PUT", "/config/usenet")).toHaveLength(1), WAIT);
+    const body = calls(fake, "PUT", "/config/usenet")[0]!.body as EtherConfig["usenet"];
+    // A value equal to the default is saved as 0 so it follows the default.
+    expect(body).toEqual({
+      readAheadParallel: 32,
+      readParallel: 0,
+      prefetchParallel: 16,
+      prefetchSharePercent: 50,
+    });
+    expect(fake.state.config.usenet.providers).toEqual(providers);
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    expect(await screen.findByText("Custom", {}, WAIT)).toBeInTheDocument();
+    expect(
+      screen.getByText(/32 ahead · 16 per read · 16 for the buffer · 50%/),
+    ).toBeInTheDocument();
+  });
+
+  it("lets a speed number be typed digit by digit and clamps it on save", async () => {
+    const { fake } = renderApp("/sources/usenet");
+    expect(await screen.findByText("Standard (recommended)", {}, WAIT)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Configure speed" }));
+    fireEvent.click(await screen.findByRole("button", { name: "More options" }));
+    const share = await screen.findByLabelText("Background share");
+    // Typing 15: the first digit is below the 5% minimum but must stay.
+    fireEvent.change(share, { target: { value: "1" } });
+    expect(share).toHaveValue(1);
+    fireEvent.change(share, { target: { value: "15" } });
+    expect(share).toHaveValue(15);
+    const read = screen.getByLabelText("Articles per read");
+    fireEvent.change(read, { target: { value: "500" } });
+    // 0 keeps the default, as the guide says, rather than the minimum.
+    fireEvent.change(screen.getByLabelText("Buffer fill per stream"), { target: { value: "0" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save speed settings" }));
+    await waitFor(() => expect(calls(fake, "PUT", "/config/usenet")).toHaveLength(1), WAIT);
+    const body = calls(fake, "PUT", "/config/usenet")[0]!.body as EtherConfig["usenet"];
+    expect(body).toEqual({
+      readAheadParallel: 0,
+      readParallel: 64,
+      prefetchParallel: 0,
+      prefetchSharePercent: 15,
+    });
+  });
+
   it("discards unsaved provider edits when its drawer closes", async () => {
     const { fake } = renderApp("/sources/usenet");
     fireEvent.click(await screen.findByRole("button", { name: "Edit Primary news" }, WAIT));

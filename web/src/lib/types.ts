@@ -404,6 +404,15 @@ export interface EtherConfig {
     providers: UsenetProvider[] | null;
     /** How primary (non-backfill) providers share requests; "" is inOrder. */
     loadMode?: "" | "inOrder" | "balanced";
+    /** Node-local streaming parallelism; 0 or absent takes the default. */
+    /** Articles each playing stream fetches at once ahead of the viewer (0 = 8, at most 64). */
+    readAheadParallel?: number;
+    /** Articles one read waits on at once: starts, seeks, probes (0 = 16, at most 64). */
+    readParallel?: number;
+    /** Articles each stream fetches at once to fill the playback buffer (0 = 4, at most 32). */
+    prefetchParallel?: number;
+    /** Percent of each provider's connections background downloads may hold (0 = 25, at most 90). */
+    prefetchSharePercent?: number;
     repair?: {
       enabled: boolean;
       wholeSlices?: boolean;
