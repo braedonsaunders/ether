@@ -178,8 +178,52 @@ func TestDVRNames(t *testing.T) {
 	if err := os.WriteFile(first, nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if got := dvrUniquePath(first); got != filepath.Join(dir, "a (2).ts") {
-		t.Fatalf("unique = %q", got)
+	got, f, err := dvrReservePath(first)
+	if err != nil || got != filepath.Join(dir, "a (2).ts") {
+		t.Fatalf("reserve = %q, %v", got, err)
+	}
+	f.Close()
+}
+
+// Recordings that start together with the same name each get their own
+// file: the partial is claimed with O_EXCL before anything is written.
+func TestDVRReservePathConcurrent(t *testing.T) {
+	dir := t.TempDir()
+	want := filepath.Join(dir, "Show - S01E01.ts")
+	const n = 16
+	var wg sync.WaitGroup
+	paths := make([]string, n)
+	errs := make([]error, n)
+	start := make(chan struct{})
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			p, f, err := dvrReservePath(want)
+			paths[i], errs[i] = p, err
+			if err == nil {
+				f.Close()
+			}
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	seen := map[string]bool{}
+	for i, p := range paths {
+		if errs[i] != nil {
+			t.Fatalf("reserve %d: %v", i, errs[i])
+		}
+		if seen[p] {
+			t.Fatalf("two recordings reserved %q", p)
+		}
+		seen[p] = true
+		if _, err := os.Stat(p + dvrPartialSuffix); err != nil {
+			t.Fatalf("partial for %q: %v", p, err)
+		}
+	}
+	if !seen[want] {
+		t.Fatalf("nobody got the plain name: %v", paths)
 	}
 }
 
@@ -239,5 +283,141 @@ func TestDVRCleanStorageEvictsOldestForSpace(t *testing.T) {
 	free = dvrDiskFloor / 2
 	if reason := s.recorder.preflight(t.Context(), dvr.Job{Programme: dvr.Programme{Start: time.Now(), End: time.Now().Add(time.Minute)}}); reason == "" {
 		t.Fatal("job allowed on a full disk")
+	}
+}
+
+// Two jobs for the same programme (two channels airing it) start at once:
+// each opens its own file, never the other's partial.
+func TestDVRRecorderOpenConcurrentSameProgramme(t *testing.T) {
+	dir := t.TempDir()
+	s := testService(t, Options{DVR: func() DVRSettings { return DVRSettings{Dir: dir} }})
+	at := time.Date(2026, 11, 27, 21, 0, 0, 0, time.UTC)
+	p := dvr.Programme{Title: "Show", Season: 1, Episode: 2, Start: at, End: at.Add(time.Hour)}
+	const n = 4
+	var wg sync.WaitGroup
+	recs := make([]dvr.Recording, n)
+	errs := make([]error, n)
+	start := make(chan struct{})
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			r := &dvrRecorder{d: s.recorder, job: dvr.Job{ID: fmt.Sprintf("job-%d", i), UserID: 1, Programme: p}}
+			<-start
+			rec, f, err := r.open(t.Context())
+			recs[i], errs[i] = rec, err
+			if err == nil {
+				f.Close()
+			}
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	seen := map[string]bool{}
+	for i, rec := range recs {
+		if errs[i] != nil {
+			t.Fatalf("open %d: %v", i, errs[i])
+		}
+		if seen[rec.Path] {
+			t.Fatalf("two jobs share %s", rec.Path)
+		}
+		seen[rec.Path] = true
+	}
+}
+
+// After a restart the job reopens its own partial file and appends to it;
+// it does not reserve a new name or start the file again.
+func TestDVRRecorderOpenResumesAfterRestart(t *testing.T) {
+	dir := t.TempDir()
+	s := testService(t, Options{DVR: func() DVRSettings { return DVRSettings{Dir: dir} }})
+	at := time.Date(2026, 11, 27, 21, 0, 0, 0, time.UTC)
+	job := dvr.Job{ID: "job-restart", UserID: 1, Programme: dvr.Programme{Title: "Show", Season: 1, Episode: 3, Start: at, End: at.Add(time.Hour)}}
+	first := &dvrRecorder{d: s.recorder, job: job}
+	rec, f, err := first.open(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString("before-restart|"); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+
+	// The service restarts: the job row remembers its recording.
+	job.RecordingID = rec.ID
+	again := &dvrRecorder{d: s.recorder, job: job}
+	resumed, f, err := again.open(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resumed.ID != rec.ID || resumed.Path != rec.Path || resumed.SizeBytes != int64(len("before-restart|")) {
+		t.Fatalf("resumed %+v, want %+v with its bytes", resumed, rec)
+	}
+	if _, err := f.WriteString("after|"); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	data, err := os.ReadFile(rec.Path + dvrPartialSuffix)
+	if err != nil || string(data) != "before-restart|after|" {
+		t.Fatalf("partial = %q, %v", data, err)
+	}
+	matches, _ := filepath.Glob(filepath.Join(filepath.Dir(rec.Path), "*"+dvrPartialSuffix))
+	if len(matches) != 1 {
+		t.Fatalf("partials = %v", matches)
+	}
+}
+
+// A rule that keeps the latest episode expires the older ones; protected
+// and in-progress recordings are never removed, whatever the rule says.
+func TestDVRCleanStorageAppliesRuleRetention(t *testing.T) {
+	dir := t.TempDir()
+	s := testService(t, Options{DVR: func() DVRSettings { return DVRSettings{Dir: dir} }})
+	free := int64(1 << 40)
+	old := dvrDiskUsage
+	dvrDiskUsage = func(string) (int64, int64, error) { return free, free, nil }
+	t.Cleanup(func() { dvrDiskUsage = old })
+	rule := dvr.Rule{UserID: 1, Title: "Show", SlotMinute: -1, Enabled: true, Keep: dvr.Keep{Mode: dvr.KeepLatest, N: 1}}
+	if err := s.recorder.store.SaveRule(t.Context(), &rule); err != nil {
+		t.Fatal(err)
+	}
+	type row struct {
+		name    string
+		age     time.Duration
+		status  dvr.JobStatus
+		protect bool
+	}
+	rows := []row{
+		{"oldest", 4 * time.Hour, dvr.JobCompleted, false},
+		{"protected", 3 * time.Hour, dvr.JobCompleted, true},
+		{"older", 2 * time.Hour, dvr.JobCompleted, false},
+		{"latest", time.Hour, dvr.JobCompleted, false},
+		{"recording", 0, dvr.JobRecording, false},
+	}
+	paths := map[string]string{}
+	for _, r := range rows {
+		path := filepath.Join(dir, "TV", "Show", r.name+".ts")
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		rec := dvr.Recording{UserID: 1, JobID: r.name, RuleID: rule.ID, MatchKey: r.name, Path: path, Status: r.status, Protect: r.protect, SizeBytes: 1, Created: time.Now().Add(-r.age)}
+		if err := s.recorder.store.SaveRecording(t.Context(), &rec); err != nil {
+			t.Fatal(err)
+		}
+		paths[r.name] = path
+	}
+	if _, err := s.recorder.cleanStorage(t.Context(), 0); err != nil {
+		t.Fatal(err)
+	}
+	for name, gone := range map[string]bool{"oldest": true, "older": true, "protected": false, "latest": false, "recording": false} {
+		_, err := os.Stat(paths[name])
+		if gone != os.IsNotExist(err) {
+			t.Fatalf("%s: gone=%v, stat %v", name, gone, err)
+		}
+	}
+	totals, err := s.recorder.store.Totals(t.Context(), 0)
+	if err != nil || totals.Count != 3 {
+		t.Fatalf("totals = %+v, %v", totals, err)
 	}
 }

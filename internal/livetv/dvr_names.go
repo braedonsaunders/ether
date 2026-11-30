@@ -1,7 +1,9 @@
 package livetv
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -76,26 +78,43 @@ func dvrSafeName(s, fallback string) string {
 	return out
 }
 
-// dvrUniquePath returns path, or path with a counter when a file (or its
-// partial) is already there.
-func dvrUniquePath(path string) string {
-	exists := func(p string) bool {
-		_, err := os.Lstat(p)
-		_, perr := os.Lstat(p + dvrPartialSuffix)
-		return err == nil || perr == nil
-	}
-	if !exists(path) {
-		return path
-	}
+// dvrReservePath claims a file name for a new recording and opens its
+// partial file. The partial is created with O_EXCL, so two recordings that
+// start together with the same name (the same programme on two channels,
+// or two nodes sharing the folder) never write into one file: the second
+// sees the first's partial and moves on to "name (2).ts". A name whose
+// finished file already exists is skipped the same way.
+func dvrReservePath(path string) (string, *os.File, error) {
 	ext := filepath.Ext(path)
 	base := strings.TrimSuffix(path, ext)
-	for i := 2; i < 1000; i++ {
-		p := fmt.Sprintf("%s (%d)%s", base, i, ext)
-		if !exists(p) {
-			return p
+	candidate := func(i int) string {
+		switch {
+		case i == 1:
+			return path
+		case i < 1000:
+			return fmt.Sprintf("%s (%d)%s", base, i, ext)
+		default:
+			return base + " (" + randomID()[:8] + ")" + ext
 		}
 	}
-	return base + " (" + randomID()[:8] + ")" + ext
+	for i := 1; i <= 1003; i++ {
+		p := candidate(i)
+		f, err := os.OpenFile(p+dvrPartialSuffix, os.O_WRONLY|os.O_CREATE|os.O_EXCL|os.O_APPEND, 0o644)
+		if errors.Is(err, fs.ErrExist) {
+			continue
+		}
+		if err != nil {
+			return "", nil, err
+		}
+		if _, err := os.Lstat(p); err == nil {
+			// A finished recording already has this name; free the claim.
+			f.Close()
+			_ = os.Remove(p + dvrPartialSuffix)
+			continue
+		}
+		return p, f, nil
+	}
+	return "", nil, fmt.Errorf("no free file name for %s", filepath.Base(path))
 }
 
 // dvrInside reports whether path is inside dir, so a stored path can never

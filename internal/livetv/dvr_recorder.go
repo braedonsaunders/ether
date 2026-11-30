@@ -153,23 +153,40 @@ func (r *dvrRecorder) open(ctx context.Context) (dvr.Recording, *os.File, error)
 			return dvr.Recording{}, nil, err
 		}
 	}
-	if rec.ID == "" || !dvrInside(dir, rec.Path) {
-		path := dvrUniquePath(filepath.Join(dir, dvrRelPath(r.job.Programme)))
+	var f *os.File
+	fresh := rec.ID == "" || !dvrInside(dir, rec.Path)
+	if fresh {
+		// A new recording reserves its file name atomically.
+		want := filepath.Join(dir, dvrRelPath(r.job.Programme))
+		if err := os.MkdirAll(filepath.Dir(want), 0o755); err != nil {
+			return dvr.Recording{}, nil, err
+		}
+		path, reserved, err := dvrReservePath(want)
+		if err != nil {
+			return dvr.Recording{}, nil, err
+		}
+		f = reserved
 		rec = dvr.Recording{UserID: r.job.UserID, JobID: r.job.ID, RuleID: r.job.RuleID, MatchKey: r.job.MatchKey, Path: path, Programme: r.job.Programme}
+	} else {
+		// A restart resumes the job's own partial file, which it reserved.
+		if err := os.MkdirAll(filepath.Dir(rec.Path), 0o755); err != nil {
+			return dvr.Recording{}, nil, err
+		}
+		var err error
+		if f, err = os.OpenFile(rec.Path+dvrPartialSuffix, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o644); err != nil {
+			return dvr.Recording{}, nil, err
+		}
 	}
 	rec.Status = dvr.JobRecording
-	if err := os.MkdirAll(filepath.Dir(rec.Path), 0o755); err != nil {
-		return dvr.Recording{}, nil, err
-	}
-	f, err := os.OpenFile(rec.Path+dvrPartialSuffix, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o644)
-	if err != nil {
-		return dvr.Recording{}, nil, err
-	}
 	if info, err := f.Stat(); err == nil {
 		rec.SizeBytes = info.Size()
 	}
 	if err := r.d.store.SaveRecording(ctx, &rec); err != nil {
 		f.Close()
+		if fresh {
+			// Nothing was written yet; give the name back.
+			_ = os.Remove(rec.Path + dvrPartialSuffix)
+		}
 		return dvr.Recording{}, nil, err
 	}
 	return rec, f, nil

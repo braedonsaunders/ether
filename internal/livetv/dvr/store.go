@@ -28,6 +28,8 @@ CREATE TABLE livetv_dvr_recordings(id TEXT PRIMARY KEY, user_id BIGINT NOT NULL,
 CREATE INDEX livetv_dvr_recordings_user ON livetv_dvr_recordings(user_id, match_key);
 CREATE INDEX livetv_dvr_recordings_rule ON livetv_dvr_recordings(rule_id, created_ms);
 CREATE TABLE livetv_dvr_leases(job_id TEXT PRIMARY KEY, holder TEXT NOT NULL, until_ms BIGINT NOT NULL);`)
+	// Recordings are listed newest first a page at a time.
+	store.Register(component, 2, `CREATE INDEX livetv_dvr_recordings_created ON livetv_dvr_recordings(created_ms, id);`)
 	store.RegisterViewerTable(component, "livetv_dvr_rules", "user_id", store.ViewerMergeMove)
 	store.RegisterViewerTable(component, "livetv_dvr_jobs", "user_id", store.ViewerMergeMove)
 	store.RegisterViewerTable(component, "livetv_dvr_recordings", "user_id", store.ViewerMergeMove)

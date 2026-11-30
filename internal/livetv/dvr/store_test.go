@@ -158,3 +158,66 @@ func TestStoreRecordingsAndLeases(t *testing.T) {
 		t.Fatalf("second delete: %v", err)
 	}
 }
+
+// Recordings come a page at a time, newest first, with ties on the creation
+// time broken by id, and the totals are summed without loading the rows.
+func TestRecordingsPageAndTotals(t *testing.T) {
+	ctx := context.Background()
+	st := NewStore(store.OpenTest(t), func() time.Time { return t0 })
+	created := []time.Duration{5 * time.Hour, 4 * time.Hour, 4 * time.Hour, 2 * time.Hour, time.Hour}
+	for i, age := range created {
+		user := int64(1)
+		if i == 0 {
+			user = 2
+		}
+		r := Recording{UserID: user, JobID: "j", MatchKey: "k", Path: "/r", Status: JobCompleted, SizeBytes: int64(10 * (i + 1)), Created: t0.Add(-age)}
+		if err := st.SaveRecording(ctx, &r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var got []Recording
+	cursor, pages := "", 0
+	for {
+		page, err := st.RecordingsPage(ctx, 0, 2, cursor)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pages++
+		if len(page.Items) > 2 {
+			t.Fatalf("page of %d", len(page.Items))
+		}
+		got = append(got, page.Items...)
+		if page.Next == "" {
+			break
+		}
+		cursor = page.Next
+	}
+	if pages != 3 || len(got) != len(created) {
+		t.Fatalf("%d pages, %d recordings", pages, len(got))
+	}
+	seen := map[string]bool{}
+	for i, r := range got {
+		if seen[r.ID] {
+			t.Fatalf("recording %s listed twice", r.ID)
+		}
+		seen[r.ID] = true
+		if i > 0 && (r.Created.After(got[i-1].Created) || r.Created.Equal(got[i-1].Created) && r.ID < got[i-1].ID) {
+			t.Fatalf("out of order at %d: %+v after %+v", i, r, got[i-1])
+		}
+	}
+	mine, err := st.RecordingsPage(ctx, 1, 0, "")
+	if err != nil || len(mine.Items) != 4 || mine.Next != "" {
+		t.Fatalf("user page = %+v, %v", mine, err)
+	}
+	if _, err := st.RecordingsPage(ctx, 0, 2, "nonsense"); err == nil {
+		t.Fatal("bad cursor accepted")
+	}
+	all, err := st.Totals(ctx, 0)
+	if err != nil || all != (RecordingTotals{Count: 5, Bytes: 150}) {
+		t.Fatalf("totals = %+v, %v", all, err)
+	}
+	one, err := st.Totals(ctx, 1)
+	if err != nil || one != (RecordingTotals{Count: 4, Bytes: 140}) {
+		t.Fatalf("user totals = %+v, %v", one, err)
+	}
+}

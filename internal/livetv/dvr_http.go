@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -148,9 +149,12 @@ func (s *Service) dvrRoutes(r chi.Router) {
 		}
 		ownerResult(w, map[string]bool{"ok": err == nil}, err)
 	}))
+	// Recordings come a page at a time: ?limit= (at most 200) and
+	// ?cursor= from the previous page's next.
 	r.Get("/dvr/recordings", on(func(w http.ResponseWriter, r *http.Request) {
-		recs, err := d.store.Recordings(r.Context(), 0)
-		ownerResult(w, recs, err)
+		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+		page, err := d.store.RecordingsPage(r.Context(), 0, limit, r.URL.Query().Get("cursor"))
+		ownerResult(w, page, err)
 	}))
 	r.Delete("/dvr/recordings/{id}", on(func(w http.ResponseWriter, r *http.Request) {
 		rec, err := d.store.Recording(r.Context(), chi.URLParam(r, "id"))
@@ -181,12 +185,14 @@ func (s *Service) dvrRoutes(r chi.Router) {
 		ownerResult(w, rec, err)
 	}))
 	r.Get("/dvr/storage", on(func(w http.ResponseWriter, r *http.Request) {
-		recs, err := d.store.Recordings(r.Context(), 0)
+		totals, err := d.store.Totals(r.Context(), 0)
 		if err != nil {
 			ownerResult(w, nil, err)
 			return
 		}
-		ownerResult(w, d.diskSpace(d.settings(), dvr.UsedBytes(recs)), nil)
+		sp := d.diskSpace(d.settings(), totals.Bytes)
+		sp.Recordings = totals.Count
+		ownerResult(w, sp, nil)
 	}))
 	r.Post("/dvr/plan", on(func(w http.ResponseWriter, r *http.Request) {
 		d.Replan()

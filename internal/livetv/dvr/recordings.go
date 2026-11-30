@@ -5,6 +5,9 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -90,6 +93,96 @@ func (s *Store) Recordings(ctx context.Context, userID int64) ([]Recording, erro
 		out = append(out, r)
 	}
 	return out, rows.Err()
+}
+
+// RecordingPageMax caps one page of recordings.
+const RecordingPageMax = 200
+
+// RecordingPage is one page of recordings, newest first. Next is the
+// cursor for the following page, empty on the last one.
+type RecordingPage struct {
+	Items []Recording `json:"items"`
+	Next  string      `json:"next,omitempty"`
+}
+
+// RecordingsPage lists a page of a user's recordings (all users for 0),
+// newest first, after cursor (from a previous page's Next). It reads only
+// the rows of that page, using the (created_ms, id) index.
+func (s *Store) RecordingsPage(ctx context.Context, userID int64, limit int, cursor string) (RecordingPage, error) {
+	if limit <= 0 || limit > RecordingPageMax {
+		limit = RecordingPageMax
+	}
+	q := `SELECT data, created_ms, id FROM livetv_dvr_recordings WHERE 1=1`
+	var args []any
+	if userID != 0 {
+		q += ` AND user_id=?`
+		args = append(args, userID)
+	}
+	if cursor != "" {
+		ms, id, ok := parseRecordingCursor(cursor)
+		if !ok {
+			return RecordingPage{}, fmt.Errorf("dvr: bad cursor")
+		}
+		q += ` AND (created_ms<? OR (created_ms=? AND id>?))`
+		args = append(args, ms, ms, id)
+	}
+	q += ` ORDER BY created_ms DESC, id LIMIT ?`
+	args = append(args, limit+1)
+	rows, err := s.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return RecordingPage{}, err
+	}
+	defer rows.Close()
+	page := RecordingPage{Items: []Recording{}}
+	var lastMS int64
+	var lastID string
+	for rows.Next() {
+		var data, id string
+		var ms int64
+		if err := rows.Scan(&data, &ms, &id); err != nil {
+			return RecordingPage{}, err
+		}
+		if len(page.Items) == limit {
+			page.Next = fmt.Sprintf("%d:%s", lastMS, lastID)
+			break
+		}
+		var r Recording
+		if err := json.Unmarshal([]byte(data), &r); err != nil {
+			return RecordingPage{}, err
+		}
+		page.Items = append(page.Items, r)
+		lastMS, lastID = ms, id
+	}
+	return page, rows.Err()
+}
+
+func parseRecordingCursor(c string) (int64, string, bool) {
+	ms, id, ok := strings.Cut(c, ":")
+	if !ok || id == "" {
+		return 0, "", false
+	}
+	n, err := strconv.ParseInt(ms, 10, 64)
+	return n, id, err == nil
+}
+
+// RecordingTotals is the count and size of stored recordings.
+type RecordingTotals struct {
+	Count int64 `json:"count"`
+	Bytes int64 `json:"bytes"`
+}
+
+// Totals sums the recordings (all users for 0) in the database, without
+// loading them.
+func (s *Store) Totals(ctx context.Context, userID int64) (RecordingTotals, error) {
+	q := `SELECT COUNT(*), COALESCE(SUM(size_bytes), 0) FROM livetv_dvr_recordings`
+	var args []any
+	if userID != 0 {
+		q += ` WHERE user_id=?`
+		args = append(args, userID)
+	}
+	var t RecordingTotals
+	err := s.db.QueryRowContext(ctx, q, args...).Scan(&t.Count, &t.Bytes)
+	return t, err
 }
 
 // DeleteRecording removes the row. The caller deletes the file.

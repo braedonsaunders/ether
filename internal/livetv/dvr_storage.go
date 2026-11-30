@@ -29,6 +29,9 @@ type dvrSpace struct {
 	FreeKnown bool  `json:"freeKnown"`
 	MaxBytes  int64 `json:"maxBytes"`
 	MinFree   int64 `json:"minFreeBytes"`
+
+	// Recordings is how many recordings the folder holds (storage view).
+	Recordings int64 `json:"recordings,omitempty"`
 }
 
 func (d *dvrRuntime) diskSpace(set DVRSettings, used int64) dvrSpace {
