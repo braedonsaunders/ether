@@ -663,6 +663,46 @@ func TestPlaybackReadAheadFailureBeforeAStallInItsChunk(t *testing.T) {
 	}
 }
 
+// With the parallelism left at its defaults a seek cancels the batch of the
+// old position too: the new position is filled while the old position's
+// articles would still hang.
+func TestPlaybackReadAheadSeekCancelsTheBatchOfTheOldPosition(t *testing.T) {
+	const (
+		part = 1 << 20
+		size = 160 << 20
+		seek = 100 << 20
+	)
+	f := &staleRegionFetcher{fakeFetcher: newFakeFetcher(), stall: map[string]bool{}}
+	for n := 1; n <= seek/part; n++ {
+		f.stall[postID("seekbatch.mkv", n)] = true
+	}
+	doc := post(t, f.fakeFetcher, part, postFile{name: "seekbatch.mkv", data: mkvBytes(48, size)})
+	cache := openCache(t, 4<<30)
+	e := newTestEngine(t, f, cache, Options{
+		HotBufferBytes: 8 << 20, ReadAheadMin: 1 << 20, ReadAheadMax: 1 << 20,
+		PlaybackReadAhead: 40 * time.Minute, // 40 MiB at 1 MiB per minute
+	})
+	if e.rollingPlayAhead() {
+		t.Fatal("the default parallelism fills through the rolling window")
+	}
+	src := openSource(t, e, "seekbatch", doc).(*source)
+	src.SetPlaybackDuration(160 * time.Minute)
+	playRead(t, src, 2<<20)
+	waitFor(t, "the old position's batch to hang", func() bool { return f.stalled.Load() >= defaultPrefetchParallel })
+
+	buf := make([]byte, playPart)
+	for off := int64(seek); off < seek+2<<20; off += int64(len(buf)) {
+		if _, err := src.ReadAt(buf, off); err != nil {
+			t.Fatalf("read at %d: %v", off, err)
+		}
+	}
+	waitFor(t, "the new position's buffer fill", func() bool { return onDisk(src, cache, seek+8<<20, 16<<20) })
+	waitFor(t, "the old position's batch to be canceled", func() bool { return f.stalled.Load() == 0 })
+	if f.canceled.Load() == 0 {
+		t.Fatal("no article of the old position was canceled")
+	}
+}
+
 // heldCache holds the disk writes of the segments hold picks until release,
 // counting how many wait at once.
 type heldCache struct {

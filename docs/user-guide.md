@@ -1284,9 +1284,9 @@ downloader uses.
 With the defaults the buffer fills in batches of up to 64 MB, each finished
 before the next starts. Once *Read-ahead per stream* or *Buffer fill per
 stream* is raised it fills continuously instead: a slow article holds up only
-its own few megabytes while the other fetches carry on, and after a seek it
-drops the fetches ahead of the old position as soon as playback carries on at
-the new one.
+its own few megabytes while the other fetches carry on. Either way, after a
+seek the buffer fill drops the fetches ahead of the old position as soon as
+playback carries on at the new one.
 
 When to change them:
 

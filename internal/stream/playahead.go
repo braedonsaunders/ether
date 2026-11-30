@@ -26,7 +26,7 @@ import (
 // With the default streaming parallelism (usenet.readAheadParallel and
 // prefetchParallel left untouched) it fetches in batches (playAheadBatch):
 // up to playBatch at a time, PrefetchParallel articles at once, and the next
-// batch starts once the whole batch has finished.
+// batch starts once the whole batch has finished. A seek cancels the batch.
 //
 // When the owner raises the parallelism it fetches through a rolling window
 // (playAheadRun): up to the play-ahead parallelism of small chunks
@@ -161,6 +161,11 @@ func (s *source) playAheadLoop() {
 // next one. Missing articles are left to the reader's repair path, while
 // transient/backoff errors keep the batch eligible for retry once providers
 // recover instead of falsely inflating BufferedAhead.
+//
+// Like a rolling run, the batch is canceled when another reader becomes the
+// target (a seek: again reports that a new batch should start at once) or
+// there is no target any more, so a stalled article of the old position
+// does not keep the new one from being filled.
 func (s *source) playAheadBatch() (again bool, err error) {
 	c, from, to, ok := s.playPlan()
 	if !ok {
@@ -168,9 +173,37 @@ func (s *source) playAheadBatch() (again bool, err error) {
 	}
 	to = min(to, from+playBatch)
 	parallel := max(1, min(s.e.prefetchParallel(), s.raLimit()/2))
-	err = s.e.prefetchRangeN(s.ctx, s.rel, s.plan, s.fo.cacheID, from, to-from, rangeOpts{parallel: parallel, meter: &s.meter, drain: true})
+	batchCtx, cancel := context.WithCancel(s.ctx)
+	defer cancel()
+	moved := make(chan bool, 1) // the target moved: whether to start again
+	watched := make(chan struct{})
+	go func() {
+		defer close(watched)
+		t := time.NewTicker(playReplan)
+		defer t.Stop()
+		for {
+			select {
+			case <-batchCtx.Done():
+				return
+			case <-t.C:
+				if cur, _, _, ok := s.playTarget(); !ok || cur != c {
+					moved <- ok
+					cancel()
+					return
+				}
+			}
+		}
+	}()
+	err = s.e.prefetchRangeN(batchCtx, s.rel, s.plan, s.fo.cacheID, from, to-from, rangeOpts{parallel: parallel, meter: &s.meter, drain: true})
+	cancel()
+	<-watched
 	if s.ctx.Err() != nil {
 		return false, s.ctx.Err()
+	}
+	select {
+	case again := <-moved:
+		return again, nil
+	default:
 	}
 	if err != nil && !isMissing(err) {
 		return false, err
