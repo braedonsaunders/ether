@@ -303,7 +303,9 @@ func (s *source) playAheadRun() (again bool, err error) {
 			go func() {
 				defer wg.Done()
 				defer cancel()
-				ferr := s.e.prefetchRangeN(chunkCtx, s.rel, s.plan, s.fo.cacheID, sp.from, sp.to-sp.from, rangeOpts{parallel: 1, meter: &s.meter, drain: true})
+				// failFast: a failure ends the chunk (and the run) at once,
+				// even with a stalled article after it in the chunk.
+				ferr := s.e.prefetchRangeN(chunkCtx, s.rel, s.plan, s.fo.cacheID, sp.from, sp.to-sp.from, rangeOpts{parallel: 1, meter: &s.meter, drain: true, failFast: true})
 				mu.Lock()
 				inflight--
 				switch {

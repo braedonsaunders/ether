@@ -747,6 +747,11 @@ type rangeOpts struct {
 	// included, before prefetchRangeN returns, so canceled work stays inside
 	// the caller's own limit (the playback read-ahead's slots).
 	drain bool
+	// failFast: the first failure other than a missing article cancels the
+	// rest of the range and is returned at once, instead of after the other
+	// articles finish (a stalled one could hold it indefinitely). The caller
+	// retries the range after backing off.
+	failFast bool
 }
 
 // prefetchRangeN is prefetchRange as o says.
@@ -782,26 +787,38 @@ func (e *Engine) prefetchRangeN(ctx context.Context, rel *release, p *plan, rele
 			jobs = append(jobs, job{pf, i})
 		}
 	}
+	rctx, stop := ctx, context.CancelFunc(func() {})
+	if o.failFast {
+		rctx, stop = context.WithCancel(ctx)
+	}
+	defer stop()
 	sem := make(chan struct{}, max(o.parallel, 1))
 	var wg sync.WaitGroup
 	var mu sync.Mutex
-	var first error
+	var first, failed error
 	for _, j := range jobs {
 		select {
 		case sem <- struct{}{}:
-		case <-ctx.Done():
+		case <-rctx.Done():
 		}
-		if ctx.Err() != nil {
+		if rctx.Err() != nil {
 			break
 		}
 		wg.Add(1)
 		go func(j job) {
 			defer wg.Done()
 			defer func() { <-sem }()
-			seg, err := e.segment(ctx, rel, j.pf, j.i, core.PriorityPrefetch, fo)
+			seg, err := e.segment(rctx, rel, j.pf, j.i, core.PriorityPrefetch, fo)
 			if err != nil {
 				mu.Lock()
-				if first == nil {
+				switch {
+				case o.failFast && !isMissing(err):
+					// The articles canceled by stop report only that.
+					if failed == nil && rctx.Err() == nil {
+						failed = err
+						stop()
+					}
+				case first == nil:
 					first = err
 				}
 				mu.Unlock()
@@ -819,6 +836,9 @@ func (e *Engine) prefetchRangeN(ctx context.Context, rel *release, p *plan, rele
 		}(j)
 	}
 	wg.Wait()
+	if failed != nil {
+		return failed
+	}
 	if first != nil {
 		return first
 	}

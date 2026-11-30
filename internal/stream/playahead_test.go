@@ -638,6 +638,31 @@ func TestPlaybackReadAheadIdleReaderReleasesItsChunks(t *testing.T) {
 	waitFor(t, "the paused reader's chunks to be canceled", func() bool { return f.stalled.Load() == 0 })
 }
 
+// A failure followed by a stalled article in the same chunk still ends the
+// run at once: the chunk stops at the failure instead of waiting for the
+// stalled article, and the run's other chunks are canceled.
+func TestPlaybackReadAheadFailureBeforeAStallInItsChunk(t *testing.T) {
+	const part = 1 << 20
+	f := newScriptedFetcher()
+	// The fill starts 3 MiB in: its first chunk is parts 4 to 7.
+	f.fail[postID("failstall.mkv", 4)] = true
+	f.stall[postID("failstall.mkv", 5)] = true
+	for n := 8; n <= 48; n++ {
+		f.stall[postID("failstall.mkv", n)] = true
+	}
+	doc := post(t, f.fakeFetcher, part, postFile{name: "failstall.mkv", data: mkvBytes(47, 160<<20)})
+	e := rollingEngine(t, f, openCache(t, 4<<30))
+	src := openSource(t, e, "failstall", doc).(*source)
+	src.SetPlaybackDuration(160 * time.Minute)
+	playRead(t, src, 2<<20)
+	waitFor(t, "the failing chunk and stalled ones in flight", func() bool { return f.waiting.Load() == 1 && f.stalled.Load() >= 4 })
+	close(f.failNow)
+	waitFor(t, "every chunk to end", func() bool { return f.stalled.Load() == 0 })
+	if n := f.calls(postID("failstall.mkv", 5)); n != 0 {
+		t.Fatalf("the article after the failure was fetched %d times", n)
+	}
+}
+
 // heldCache holds the disk writes of the segments hold picks until release,
 // counting how many wait at once.
 type heldCache struct {
