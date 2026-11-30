@@ -3937,7 +3937,8 @@ func stripKindURLIDs(ids []string) []string {
 func (r *KindResolver) callPluginResolve(ctx context.Context, rec pluginitems.KindRecord, lib core.Library, item core.KindItem, partIdx *int, source string, accept, exclude []string) (_ kindResolveResult, err error) {
 	defer func() { err = logredact.SourceError(err) }()
 	if hk := lookupHostKind(rec.PluginID, rec.KindKey); hk != nil {
-		return hk.Resolve(ctx, item)
+		sources, err := hk.Resolve(ctx, item)
+		return kindResolveResult{sources: sources}, err
 	}
 	pr, err := r.mgr.Get(ctx, rec.PluginID)
 	if err != nil || !pr.Enabled || !pr.Manifest.HasCapability(plugins.CapKindResolver) {
