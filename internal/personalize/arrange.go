@@ -478,8 +478,12 @@ func applyRule(row *core.HomeRow, p *rule) {
 		row.Hub.RankedTop10 = *p.Look.Numbered
 	}
 	if p.Name != "" && p.Derived {
-		row.Title = p.Name
-		row.Hub.Title = p.Name
+		// The rule of one library of a fan-out carries the name's
+		// template; fill it, or the row reads "Hot in {library}".
+		if name := fillLibraryName(p.Name, p.libraryName); name != "" {
+			row.Title = name
+			row.Hub.Title = name
+		}
 	}
 }
 

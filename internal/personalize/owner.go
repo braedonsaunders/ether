@@ -174,7 +174,10 @@ func (e *Engine) pageRowIdentity(ctx context.Context, r *rule, user *core.User, 
 	if r.Derived || r.Gate == "audience" {
 		hubID = sectionPrefix(section) + "." + r.Row
 		kind = planRowKind(r.row.Source)
-		title = r.Name
+		title = fillLibraryName(r.Name, r.libraryName)
+		if title == "" {
+			title = e.pickedSourceTitle(ctx, r, user, hc, pl)
+		}
 		if title == "" {
 			title = e.sourceTitle(r.Source)
 		}
@@ -199,11 +202,8 @@ func (e *Engine) pageRowIdentity(ctx context.Context, r *rule, user *core.User, 
 			}
 			return hubID, kind, title, source
 		}
-		for _, sp := range e.collectionSpecs(ctx) {
-			if sp.ID == collID && sp.Name != "" {
-				title = sp.Name
-				break
-			}
+		if name := e.collectionName(ctx, collID); name != "" {
+			title = name
 		}
 		return hubID, kind, title, source
 	}
@@ -222,6 +222,35 @@ func (e *Engine) pageRowIdentity(ctx context.Context, r *rule, user *core.User, 
 		title = r.Name
 	}
 	return hubID, kind, title, source
+}
+
+// pickedSourceTitle names a collection or plugin list row by what was
+// picked, so a row built for the page isn't listed as "Collection"; ""
+// for other sources.
+func (e *Engine) pickedSourceTitle(ctx context.Context, r *rule, user *core.User, hc core.HubContext, pl *pagePlan) string {
+	switch {
+	case strings.HasPrefix(r.Source, "plugin:"):
+		if cr, ok := e.cachedOwnerCollection(user, hc, pl, r.Source); ok {
+			return cr.Hub.Title
+		}
+	case r.Source == SourceCollection:
+		collID := r.row.Source.Param("collection", "")
+		if cr, ok := e.cachedOwnerCollection(user, hc, pl, collID); ok && cr.Hub.Title != "" {
+			return cr.Hub.Title
+		}
+		return e.collectionName(ctx, collID)
+	}
+	return ""
+}
+
+// collectionName is a collection's name from its spec, or "".
+func (e *Engine) collectionName(ctx context.Context, collID string) string {
+	for _, sp := range e.collectionSpecs(ctx) {
+		if sp.ID == collID && sp.Name != "" {
+			return sp.Name
+		}
+	}
+	return ""
 }
 
 func (e *Engine) collectionSpecs(ctx context.Context) []core.CollectionSpec {

@@ -463,3 +463,113 @@ func TestPageSourcesListsPluginSurfaceOnce(t *testing.T) {
 	}
 	t.Fatal("no surface source")
 }
+
+// specCollections is a collection source that also lists its specs.
+type specCollections struct {
+	fakeCollections
+	specs []core.CollectionSpec
+}
+
+func (s *specCollections) ListSpecs(context.Context) ([]core.CollectionSpec, error) {
+	return s.specs, nil
+}
+
+func TestPickedSourceRowsAreNamedByWhatWasPicked(t *testing.T) {
+	mcu := &pageRowBase{kind: KindCollectionPrefix + "14", title: "Marvel Cinematic Universe", source: core.RowSourceOwner}
+	cases := []struct {
+		name, rowName, library, want string
+		base                         *pageRowBase
+	}{
+		{"collection per library", "", "Movies", "Marvel Cinematic Universe Movies", mcu},
+		{"collection combined", "", "", "Marvel Cinematic Universe", mcu},
+		{"owner name wins", "MCU {library}", "Movies", "MCU Movies", mcu},
+		{"placeholder without a library", "MCU {library}", "", "MCU", mcu},
+		{"placeholder only, no library", "{library}", "", "Marvel Cinematic Universe", mcu},
+		{"engine rows keep the source title", "", "Movies", "Trending Movies", &pageRowBase{kind: KindTrending, title: "Because you watched Alien"}},
+		{"untitled owner shelf keeps its fallback", "", "Music", "Newest Music", &pageRowBase{kind: SourceShelf, source: core.RowSourceOwner}},
+	}
+	for _, tc := range cases {
+		sourceTitle := "Collection"
+		if tc.base.kind == KindTrending {
+			sourceTitle = "Trending"
+		} else if tc.base.kind == SourceShelf {
+			sourceTitle = "Newest"
+		}
+		if c := pageCandRow(&rule{Name: tc.rowName}, tc.base, nil, tc.library, "x", sourceTitle); c.title != tc.want {
+			t.Errorf("%s: title = %q, want %q", tc.name, c.title, tc.want)
+		}
+	}
+}
+
+func TestCollectionRowPerLibraryIsNamedAfterTheCollection(t *testing.T) {
+	h := newHarness(t, func(o *Options) {
+		o.PageLibraries = func(context.Context) []core.PageLibrary {
+			return []core.PageLibrary{
+				{ID: 1, Name: "Movies", MediaType: core.TypeMovie, Experience: "watch", Caps: []string{core.CapCatalogue, core.CapMovies}},
+				{ID: 2, Name: "TV Shows", MediaType: core.TypeShow, Experience: "watch", Caps: []string{core.CapCatalogue, core.CapEpisodes}},
+			}
+		}
+	})
+	owner := testRow(KindCollectionPrefix+"14", "collection.14", []candItem{
+		{t: core.Title{Key: core.MovieKey(1), Type: core.TypeMovie}},
+		{t: core.Title{Key: core.ShowKey(2), Type: core.TypeShow}},
+	})
+	owner.title, owner.source = "Marvel Cinematic Universe", core.RowSourceOwner
+	row := prow(KindCollectionPrefix+"14", core.PlacementPinned, 1)
+	row.Scope = core.RowScope{PerLibrary: true}
+	pl := h.e.compilePlan(context.Background(), rpage(core.PageHome, row), true, 1)
+	got := h.e.pageRows(context.Background(), pl, emptyModel(), []*candRow{owner}, &core.User{ID: 1}, "")
+	if len(got) != 2 || got[0].title != "Marvel Cinematic Universe Movies" || got[1].title != "Marvel Cinematic Universe TV Shows" {
+		var titles []string
+		for _, c := range got {
+			titles = append(titles, c.title)
+		}
+		t.Fatalf("per-library collection rows = %q", titles)
+	}
+}
+
+func TestNamedPerLibraryRowKeepsItsLibraryAfterArranging(t *testing.T) {
+	row := prow(KindTrending, core.PlacementPinned, 1)
+	row.Name = "Hot in {library}"
+	row.Scope = core.RowScope{Libraries: []core.LibraryID{1, 2}, PerLibrary: true}
+	libs := map[core.LibraryID]core.PageLibrary{1: {ID: 1, Name: "Movies"}, 2: {ID: 2, Name: "TV Shows"}}
+	pl := compilePage(rpage(core.PageHome, row), true, 1, libs)
+	movies := pageServedRow("home."+row.ID+"@1", KindTrending, 12)
+	movies.Title, movies.Hub.Title = "Hot in Movies", "Hot in Movies"
+	shows := pageServedRow("home."+row.ID+"@2", KindTrending, 12)
+	shows.Title, shows.Hub.Title = "Hot in TV Shows", "Hot in TV Shows"
+	got := arrangePage([]core.HomeRow{movies, shows}, pl, 1, hubContext(testNow, core.DeviceTV), 8)
+	titles := map[string]string{}
+	for _, r := range got {
+		if !r.Hidden {
+			titles[r.HubID] = r.Title + " | " + r.Hub.Title
+		}
+	}
+	if titles[movies.HubID] != "Hot in Movies | Hot in Movies" || titles[shows.HubID] != "Hot in TV Shows | Hot in TV Shows" {
+		t.Fatalf("arranged titles = %v", titles)
+	}
+}
+
+func TestAbsentDerivedCollectionRowIsListedByItsName(t *testing.T) {
+	e := &Engine{opts: Options{Collections: &specCollections{specs: []core.CollectionSpec{{ID: "14", Name: "Marvel Cinematic Universe"}}}}}
+	row := prow(KindCollectionPrefix+"14", core.PlacementPinned, 1)
+	row.Scope = core.RowScope{PerLibrary: true}
+	pl := compilePage(rpage(core.PageHome, row), true, 1, nil)
+	var r *rule
+	for _, x := range pl.rules {
+		if x.RowID == row.ID {
+			r = x
+		}
+	}
+	if r == nil || !r.Derived {
+		t.Fatalf("a per-library collection row should be built for the page: %+v", r)
+	}
+	hc := hubContext(testNow, core.DeviceTV)
+	if _, _, title, _ := e.pageRowIdentity(context.Background(), r, &core.User{ID: 1}, hc, "", pl); title != "Marvel Cinematic Universe" {
+		t.Fatalf("absent derived collection row title = %q", title)
+	}
+	r.Name = "MCU {library}"
+	if _, _, title, _ := e.pageRowIdentity(context.Background(), r, &core.User{ID: 1}, hc, "", pl); title != "MCU" {
+		t.Fatalf("absent named row title = %q", title)
+	}
+}
