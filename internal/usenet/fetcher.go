@@ -186,6 +186,10 @@ type Fetcher struct {
 	o   Options
 	log *slog.Logger
 
+	// updateMu orders UpdateConfig calls, so the settings applied to the
+	// pools (outside mu) are those of the call stored last.
+	updateMu sync.Mutex
+
 	mu      sync.RWMutex
 	pools   []*pool   // every enabled provider, in config order
 	retired []*pool   // removed pools with article windows still finishing
@@ -253,10 +257,12 @@ func (f *Fetcher) Redial() {
 }
 
 // UpdateConfig applies an edited Usenet config: the provider list (see
-// Update), the load mode and the MinIdle warm floor, live and without a
-// restart.
+// Update), the load mode, the MinIdle warm floor and the prefetch share of
+// each provider's connections, live and without a restart.
 // MinIdle 0 takes the default; negative disables the floor.
 func (f *Fetcher) UpdateConfig(u config.Usenet) {
+	f.updateMu.Lock()
+	defer f.updateMu.Unlock()
 	n := u.MinIdle
 	if n == 0 {
 		n = DefaultMinIdle
@@ -269,6 +275,9 @@ func (f *Fetcher) UpdateConfig(u config.Usenet) {
 	floorChanged := f.minIdle != n
 	f.minIdle = n
 	f.balanced = u.Balanced()
+	// Pools created below read it through their *Options.
+	fraction := u.PrefetchFraction()
+	f.o.PrefetchFraction = fraction
 	retired := f.replacePoolsLocked(u.Providers)
 	pools := f.pools
 	if floorChanged {
@@ -277,6 +286,10 @@ func (f *Fetcher) UpdateConfig(u config.Usenet) {
 		}
 	}
 	f.mu.Unlock()
+	// Outside f.mu like SetConnectionShare: pool resizes take pool locks.
+	for _, p := range pools {
+		p.setPrefetchFraction(fraction)
+	}
 	if floorChanged {
 		for _, p := range pools {
 			p.maintainFloor()

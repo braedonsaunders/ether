@@ -916,7 +916,7 @@ func (e *Engine) readFile(ctx context.Context, rel *release, pf *postedFile, p [
 	}
 	results := make(map[int]chan res, len(slots))
 	if len(slots) > 1 {
-		parallel := e.opts.ReadParallel
+		parallel := e.readParallel()
 		if fo.parallel > 0 {
 			parallel = fo.parallel
 		}

@@ -285,6 +285,82 @@ type Usenet struct {
 	// every primary is one tier, so each request goes to the least busy one
 	// and every account carries load. Backfill accounts are never balanced.
 	LoadMode string `json:"loadMode,omitempty"`
+
+	// Streaming download parallelism. These follow this node's network, not
+	// the accounts, so they are node-local (see scope.go). Each fetch holds
+	// one provider connection while it downloads one article, so a stream's
+	// download speed is roughly fetches in flight times the speed of one
+	// connection (typically 1-3 MB/s). Zero takes the built-in default;
+	// changes apply live. See docs/user-guide.md, "Usenet streaming speed".
+
+	// ReadAheadParallel is the least number of articles each playing stream
+	// fetches at once just ahead of the viewer (0 = 8). Ether raises it on
+	// its own when a high-bitrate title needs more, up to 64, and shares the
+	// providers' connections fairly between streams. The buffer fill below
+	// uses at most half of a stream's current read-ahead.
+	ReadAheadParallel int `json:"readAheadParallel,omitempty"`
+	// ReadParallel is how many articles one read waits on at once: the first
+	// bytes of a play, a seek into a part not downloaded yet, and probing a
+	// release (0 = 16).
+	ReadParallel int `json:"readParallel,omitempty"`
+	// PrefetchParallel is how many articles each stream fetches at once to
+	// fill the playback buffer (cache.playbackReadAheadMinutes) and to warm
+	// the opening of the next episode (0 = 4). Filling the buffer uses at
+	// most half of the stream's current read-ahead (ReadAheadParallel, more
+	// for a high bitrate, less when streams share few connections); warming
+	// the next episode uses this value as is. Both yield to viewers' reads.
+	PrefetchParallel int `json:"prefetchParallel,omitempty"`
+	// PrefetchSharePercent is the share of each provider's connections that
+	// buffer filling and other background downloads may hold at once
+	// (0 = 25, otherwise 5 to 90). The rest stays free for viewers' reads.
+	PrefetchSharePercent int `json:"prefetchSharePercent,omitempty"`
+}
+
+// Streaming parallelism defaults and bounds (Usenet.ReadAheadParallel,
+// ReadParallel, PrefetchParallel, PrefetchSharePercent).
+const (
+	DefaultUsenetReadAheadParallel    = 8
+	DefaultUsenetReadParallel         = 16
+	DefaultUsenetPrefetchParallel     = 4
+	DefaultUsenetPrefetchSharePercent = 25
+	MaxUsenetReadAheadParallel        = 64
+	MaxUsenetReadParallel             = 64
+	MaxUsenetPrefetchParallel         = 32
+	MinUsenetPrefetchSharePercent     = 5
+	MaxUsenetPrefetchSharePercent     = 90
+)
+
+// StreamParallelism is the effective streaming parallelism: each zero (or
+// negative) setting replaced by its default, each value clamped to its bound.
+func (u Usenet) StreamParallelism() (readAhead, read, prefetch int) {
+	pick := func(v, def, hi int) int {
+		if v <= 0 {
+			return def
+		}
+		return min(v, hi)
+	}
+	return pick(u.ReadAheadParallel, DefaultUsenetReadAheadParallel, MaxUsenetReadAheadParallel),
+		pick(u.ReadParallel, DefaultUsenetReadParallel, MaxUsenetReadParallel),
+		pick(u.PrefetchParallel, DefaultUsenetPrefetchParallel, MaxUsenetPrefetchParallel)
+}
+
+// WithoutStreamParallelism is u without the node-local streaming
+// parallelism (ReadAheadParallel, ReadParallel, PrefetchParallel,
+// PrefetchSharePercent). How fast a node downloads changes neither which
+// sources suit a title nor the policy cluster nodes share, so policy stamps
+// and comparisons use this view.
+func (u Usenet) WithoutStreamParallelism() Usenet {
+	u.ReadAheadParallel, u.ReadParallel, u.PrefetchParallel, u.PrefetchSharePercent = 0, 0, 0, 0
+	return u
+}
+
+// PrefetchFraction is PrefetchSharePercent as a fraction of 1 (default 0.25).
+func (u Usenet) PrefetchFraction() float64 {
+	p := u.PrefetchSharePercent
+	if p <= 0 {
+		p = DefaultUsenetPrefetchSharePercent
+	}
+	return float64(min(max(p, MinUsenetPrefetchSharePercent), MaxUsenetPrefetchSharePercent)) / 100
 }
 
 // Usenet.LoadMode values.

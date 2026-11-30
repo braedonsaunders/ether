@@ -92,9 +92,21 @@ type Options struct {
 	PlaybackReadAhead time.Duration
 }
 
+// Fetch parallelism defaults (Options.ReadAheadParallel, ReadParallel,
+// PrefetchParallel); config.Usenet documents them for owners.
+const (
+	defaultReadAheadParallel = config.DefaultUsenetReadAheadParallel
+	defaultReadParallel      = config.DefaultUsenetReadParallel
+	defaultPrefetchParallel  = config.DefaultUsenetPrefetchParallel
+)
+
 // OptionsFromConfig derives options from the owner settings.
 func OptionsFromConfig(cfg config.Config) Options {
-	return Options{HealthSamples: cfg.Resolver.HealthSamples, Repair: cfg.Usenet.Repair, PlaybackReadAhead: cfg.EffectiveCache().PlaybackReadAhead()}
+	readAhead, read, prefetch := cfg.Usenet.StreamParallelism()
+	return Options{
+		HealthSamples: cfg.Resolver.HealthSamples, Repair: cfg.Usenet.Repair, PlaybackReadAhead: cfg.EffectiveCache().PlaybackReadAhead(),
+		ReadAheadParallel: readAhead, ReadParallel: read, PrefetchParallel: prefetch,
+	}
 }
 
 func (o Options) withDefaults() Options {
@@ -114,9 +126,9 @@ func (o Options) withDefaults() Options {
 	if o.ReadAheadMax < o.ReadAheadMin {
 		o.ReadAheadMax = o.ReadAheadMin
 	}
-	defi(&o.ReadAheadParallel, 8)
-	defi(&o.ReadParallel, 16)
-	defi(&o.PrefetchParallel, 4)
+	defi(&o.ReadAheadParallel, defaultReadAheadParallel)
+	defi(&o.ReadParallel, defaultReadParallel)
+	defi(&o.PrefetchParallel, defaultPrefetchParallel)
 	defi(&o.HealthSamples, 12)
 	defi(&o.HealthParallel, 16)
 	defi(&o.OpenParallel, 16)
@@ -216,6 +228,10 @@ type Engine struct {
 	playSources sync.Map     // *source -> struct{}: sources running a playback read-ahead loop
 	sources     sync.Map     // *source -> struct{}: open sources (fair share of connections)
 
+	// Live fetch parallelism (Options.ReadAheadParallel, ReadParallel,
+	// PrefetchParallel); UpdateParallelism changes them.
+	readAheadPar, readPar, prefetchPar atomic.Int64
+
 	par2Loaded, par2Failed, par2Skipped, par2Named, par2Saved, par2Verified, par2Mismatches atomic.Int64
 
 	archiveListMu      sync.Mutex
@@ -279,8 +295,33 @@ func New(fetcher core.ArticleFetcher, cache core.SegmentCache, opts Options, log
 		flights:       map[flightKey]*flight{},
 	}
 	e.playAhead.Store(int64(max(opts.PlaybackReadAhead, 0)))
+	e.UpdateParallelism(opts.ReadAheadParallel, opts.ReadParallel, opts.PrefetchParallel)
 	return e
 }
+
+// UpdateParallelism changes, live, how many article fetches each source
+// runs at once: readAhead is the floor of its near read-ahead (adaptive
+// read-ahead may go higher, up to maxAdaptiveParallel), read serves one
+// ReadAt, prefetch fills the disk play-ahead and Prefetch calls. Zero or
+// negative keeps the default (8, 16 and 4). Values are not capped here, as
+// Options never were: the owner's settings are bounded by
+// config.Usenet.StreamParallelism, and tools such as usenetbench pass
+// their own. Running fetch loops pick the new values up on their next batch.
+func (e *Engine) UpdateParallelism(readAhead, read, prefetch int) {
+	pick := func(v, def int) int64 {
+		if v <= 0 {
+			v = def
+		}
+		return int64(v)
+	}
+	e.readAheadPar.Store(pick(readAhead, defaultReadAheadParallel))
+	e.readPar.Store(pick(read, defaultReadParallel))
+	e.prefetchPar.Store(pick(prefetch, defaultPrefetchParallel))
+}
+
+func (e *Engine) readAheadParallel() int { return int(e.readAheadPar.Load()) }
+func (e *Engine) readParallel() int      { return int(e.readPar.Load()) }
+func (e *Engine) prefetchParallel() int  { return int(e.prefetchPar.Load()) }
 
 // Close cancels every in-flight fetch, makes open sources fail and waits
 // for background work (fetches, cache writes) to stop.

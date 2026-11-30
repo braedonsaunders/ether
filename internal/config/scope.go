@@ -31,7 +31,6 @@ var sectionScopes = map[string]Scope{
 	"posters":        Shared,
 	"sharedCache":    Shared,
 	"availability":   Shared,
-	"usenet":         Shared,
 	"indexers":       Shared,
 	"clientIdentity": Shared, // one wire identity for every node
 	"prowlarr":       Shared, // one connection, and the indexers it syncs, for the cluster
@@ -199,6 +198,20 @@ var mixedSections = map[string]map[string]Scope{
 		"resolverCommand": Local,
 		"resolverArgs":    Local,
 		"resolverTimeout": Local,
+	},
+	"usenet": {
+		// The accounts, their routing and repair are one decision for the
+		// cluster (each node gets its share of the connections).
+		"providers": Shared,
+		"repair":    Shared,
+		"minIdle":   Shared,
+		"loadMode":  Shared,
+		// How many articles a stream fetches at once follows this node's
+		// network.
+		"readAheadParallel":    Local,
+		"readParallel":         Local,
+		"prefetchParallel":     Local,
+		"prefetchSharePercent": Local,
 	},
 	"debrid": {
 		// The owner's accounts and acceptance policy are one decision for

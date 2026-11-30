@@ -128,6 +128,7 @@ func (a *App) applySourceConfig(c config.Config) {
 	a.sites.ApplyConfig(c)
 	a.indexers.ApplyConfig(a.withAddonIndexers(c))
 	a.engine.UpdateRepair(c.Usenet.Repair)
+	a.engine.UpdateParallelism(c.Usenet.StreamParallelism())
 	a.debrid.UpdateConfig(c.Debrid)
 	a.resolver.UpdateConfig(c)
 	a.configureCache(c.Cache)

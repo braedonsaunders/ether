@@ -736,7 +736,7 @@ func (s *source) startRA(fn func() bool) bool {
 
 // prefetchRange warms a byte range of the video into the segment cache.
 func (e *Engine) prefetchRange(ctx context.Context, rel *release, p *plan, releaseID string, offset, length int64) error {
-	return e.prefetchRangeN(ctx, rel, p, releaseID, offset, length, e.opts.PrefetchParallel, nil)
+	return e.prefetchRangeN(ctx, rel, p, releaseID, offset, length, e.prefetchParallel(), nil)
 }
 
 // prefetchRangeN is prefetchRange with up to parallel concurrent fetches;

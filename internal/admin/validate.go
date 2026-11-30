@@ -275,6 +275,20 @@ func ValidateConfig(cfg config.Config) []FieldError {
 	if mode := cfg.Usenet.LoadMode; mode != "" {
 		v.oneOf("usenet.loadMode", mode, config.UsenetLoadInOrder, config.UsenetLoadBalanced)
 	}
+	for _, b := range []struct {
+		key           string
+		val, low, max int
+	}{
+		{"usenet.readAheadParallel", cfg.Usenet.ReadAheadParallel, 1, config.MaxUsenetReadAheadParallel},
+		{"usenet.readParallel", cfg.Usenet.ReadParallel, 1, config.MaxUsenetReadParallel},
+		{"usenet.prefetchParallel", cfg.Usenet.PrefetchParallel, 1, config.MaxUsenetPrefetchParallel},
+		{"usenet.prefetchSharePercent", cfg.Usenet.PrefetchSharePercent, config.MinUsenetPrefetchSharePercent, config.MaxUsenetPrefetchSharePercent},
+	} {
+		// 0 keeps the default.
+		if b.val < 0 || b.val > b.max || (b.val > 0 && b.val < b.low) {
+			v.add(b.key, "must be 0 (the default) or between %d and %d", b.low, b.max)
+		}
+	}
 	seenProv := map[string]bool{}
 	for i, p := range cfg.Usenet.Providers {
 		f := fmt.Sprintf("usenet.providers[%d]", i)

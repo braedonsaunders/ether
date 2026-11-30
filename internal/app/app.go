@@ -753,6 +753,7 @@ func (a *App) applyConfig(c config.Config) {
 	a.sites.ApplyConfig(c)
 	a.indexers.ApplyConfig(a.withAddonIndexers(c))
 	a.engine.UpdateRepair(c.Usenet.Repair)
+	a.engine.UpdateParallelism(c.Usenet.StreamParallelism())
 	a.debrid.UpdateConfig(c.Debrid)
 	a.resolver.UpdateConfig(c)
 	a.catalog.UpdateConfig(c.Catalog)
