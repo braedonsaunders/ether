@@ -1800,7 +1800,10 @@ func (i *instance) selectSeasonID(r *http.Request, viewer *frontend.Viewer, show
 		return nil, frontend.ErrNotFound
 	}
 	title, ok := i.storedListTitle(r, viewer, key)
-	if !ok || title.Type != frontend.TypeSeason || parentShowKey(title) != show {
+	// Swiftfin sends the season id as the path id too
+	// (/Shows/{seasonId}/Episodes?seasonId={seasonId}); Jellyfin answers from
+	// SeasonId alone, so accept the season itself in place of its series.
+	if !ok || title.Type != frontend.TypeSeason || (parentShowKey(title) != show && key != show) {
 		return nil, frontend.ErrNotFound
 	}
 	return &title, nil
@@ -1936,6 +1939,7 @@ func (i *instance) episodes(w http.ResponseWriter, r *http.Request) {
 	if season != nil {
 		requested = season.Key
 		q.Season = &season.Season
+		key = parentShowKey(*season)
 	}
 	page, err := i.host.Experience.Children(frontend.WithColdDetail(r.Context(), requested), v, device(r), key, q)
 	if err != nil {
