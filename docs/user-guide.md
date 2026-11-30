@@ -638,6 +638,10 @@ file under these names:
 - `usenet.minIdle`: warm provider connections kept ready for playback.
 - `usenet.loadMode`: `inOrder` (default) or `balanced`; see
   [Source interruptions](#source-interruptions).
+- `usenet.readAheadParallel`, `usenet.readParallel`, `usenet.prefetchParallel`
+  and `usenet.prefetchSharePercent`: how many articles a stream downloads at
+  once (0 keeps the default). They apply to one computer; see
+  [Usenet streaming speed](#usenet-streaming-speed).
 
 Preview thumbnails appear while a title plays and fill in as playback
 progresses.
@@ -1252,6 +1256,57 @@ have stricter replacement limits because the player retains the original file's
 headers. Provider outages and timeouts are retriable and do not permanently mark
 a release bad. Different cuts of a title can still skip or repeat a short section
 when Ether maps the playback timestamp.
+
+## Usenet streaming speed
+
+Ether streams a Usenet release by downloading its articles (pieces of about
+700 KB) while you watch. Each article being downloaded holds one connection to
+a provider and usually arrives at 1–3 MB/s, so a stream's speed is roughly the
+number of articles it downloads at once times that. **Sources › Usenet ›
+Streaming speed** sets those numbers for this computer: pick a profile, or open
+**More options** to set each number yourself (the profile then shows as
+**Custom**). Changes apply at once, without a restart, and each setting at 0
+keeps the built-in default.
+
+| Setting | Config key | Default | What it does |
+|---|---|---|---|
+| Read-ahead per stream | `readAheadParallel` | 8 (1–64) | Articles fetched at once just ahead of each viewer. Ether raises it by itself, up to 64, when a high-bitrate title needs more, and shares the connections fairly between streams. |
+| Articles per read | `readParallel` | 16 (1–64) | Articles one read waits on: the start of a title, a seek into a part that is not downloaded yet, and probing a release. |
+| Buffer fill per stream | `prefetchParallel` | 4 (1–32) | Articles fetched at once to fill the buffer set by **Cache › Read ahead while playing** and to warm the next episode. Filling the buffer uses at most half of the stream's current read-ahead (normally *Read-ahead per stream*), so raise both together. |
+| Background share | `prefetchSharePercent` | 25 (5–90) | The share of each provider's connections that buffer filling and other background downloads may hold at once. Viewers' reads always go first. |
+
+**Standard (the defaults) is recommended for most homes**: lines up to about
+300 Mbit/s and 20–50 connections in total. The **Fast connection** profile
+(32 read-ahead, 32 per read, 16 buffer fill, 50 % background share) suits a
+gigabit line with 100 or more connections across your accounts that no other
+downloader uses.
+
+With the defaults the buffer fills in batches of up to 64 MB, each finished
+before the next starts. Once *Read-ahead per stream* or *Buffer fill per
+stream* is raised it fills continuously instead: a slow article holds up only
+its own few megabytes while the other fetches carry on, and after a seek it
+drops the fetches ahead of the old position as soon as playback carries on at
+the new one.
+
+When to change them:
+
+- **Raise** them when a stream starts or seeks slowly, or the buffer fills
+  slowly, while your line is mostly idle (compare with a downloader such as
+  SABnzbd on the same accounts). A 1 Gbit/s line carries about 110 MB/s,
+  which takes roughly 40–100 articles at once across all streams.
+- **Lower** them when the accounts have few connections, when a provider
+  reports too many connections, or when other devices or a downloader need the
+  bandwidth. As a rule, *Read-ahead per stream* times the number of people
+  watching at once should stay below the total connections of your accounts.
+  When several people watch at once and the line is full, buffer filling
+  shares the bandwidth with a seek, so the first seconds after a seek can take
+  longer than with Standard.
+- **Background share** can go up to 50–90 % when Ether is the only app using
+  the accounts, and should stay at 25 % or lower when a downloader shares them.
+
+In a cluster these settings are per computer, so a node on a slower line can
+keep lower values; each node still only uses its share of every account's
+connections.
 
 ## Cache management
 
