@@ -231,6 +231,9 @@ type Engine struct {
 	// Live fetch parallelism (Options.ReadAheadParallel, ReadParallel,
 	// PrefetchParallel); UpdateParallelism changes them.
 	readAheadPar, readPar, prefetchPar atomic.Int64
+	// playMaxSpans bounds a rolling play-ahead window (playahead.go); tests
+	// lower it.
+	playMaxSpans int
 
 	par2Loaded, par2Failed, par2Skipped, par2Named, par2Saved, par2Verified, par2Mismatches atomic.Int64
 
@@ -295,6 +298,7 @@ func New(fetcher core.ArticleFetcher, cache core.SegmentCache, opts Options, log
 		flights:       map[flightKey]*flight{},
 	}
 	e.playAhead.Store(int64(max(opts.PlaybackReadAhead, 0)))
+	e.playMaxSpans = playMaxSpans
 	e.UpdateParallelism(opts.ReadAheadParallel, opts.ReadParallel, opts.PrefetchParallel)
 	return e
 }
@@ -322,6 +326,13 @@ func (e *Engine) UpdateParallelism(readAhead, read, prefetch int) {
 func (e *Engine) readAheadParallel() int { return int(e.readAheadPar.Load()) }
 func (e *Engine) readParallel() int      { return int(e.readPar.Load()) }
 func (e *Engine) prefetchParallel() int  { return int(e.prefetchPar.Load()) }
+
+// rollingPlayAhead reports whether the disk play-ahead fills through a
+// rolling window: only once the owner has raised the read-ahead or prefetch
+// parallelism. At the defaults, or below them, it keeps fetching in batches.
+func (e *Engine) rollingPlayAhead() bool {
+	return e.readAheadParallel() > defaultReadAheadParallel || e.prefetchParallel() > defaultPrefetchParallel
+}
 
 // Close cancels every in-flight fetch, makes open sources fail and waits
 // for background work (fetches, cache writes) to stop.

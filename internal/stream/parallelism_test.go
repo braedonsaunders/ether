@@ -40,3 +40,29 @@ func TestOptionsCarryConfiguredParallelism(t *testing.T) {
 		t.Fatalf("got %d/%d/%d, want 20/30/10", e.readAheadParallel(), e.readParallel(), e.prefetchParallel())
 	}
 }
+
+// The disk play-ahead keeps its batch fill until the owner raises the
+// read-ahead or prefetch parallelism; the read parallelism alone does not
+// change how it fills.
+func TestRollingPlayAheadOnlyAboveTheDefaults(t *testing.T) {
+	e := newTestEngine(t, newFakeFetcher(), nil, Options{})
+	for _, tc := range []struct {
+		name                      string
+		readAhead, read, prefetch int
+		rolling                   bool
+	}{
+		{"untouched", 0, 0, 0, false},
+		{"defaults written out", defaultReadAheadParallel, defaultReadParallel, defaultPrefetchParallel, false},
+		{"read only", 0, 32, 0, false},
+		{"lowered", 4, 8, 2, false},
+		{"read-ahead raised", 32, 0, 0, true},
+		{"prefetch raised", 0, 0, 8, true},
+		{"fast profile", 32, 32, 16, true},
+		{"back to untouched", 0, 0, 0, false},
+	} {
+		e.UpdateParallelism(tc.readAhead, tc.read, tc.prefetch)
+		if got := e.rollingPlayAhead(); got != tc.rolling {
+			t.Errorf("%s: rolling %v, want %v", tc.name, got, tc.rolling)
+		}
+	}
+}
