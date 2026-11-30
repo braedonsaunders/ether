@@ -1165,8 +1165,6 @@ func (s *Service) SaveChannel(ctx context.Context, c Channel) (Channel, error) {
 			old = prev
 			hasOld = true
 			c.ProviderAdult = old.ProviderAdult
-			c.ProviderNumber = old.ProviderNumber
-			c.ProviderGuideID = old.ProviderGuideID
 		}
 		if !hasOld || !old.LogoMatched || old.Logo != c.Logo {
 			c.LogoMatched = false

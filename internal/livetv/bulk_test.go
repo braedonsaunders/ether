@@ -318,8 +318,8 @@ func TestChannelSaveRefreshInterleavingPostgres(t *testing.T) {
 	if !final.Favorite || final.Group != "Owner custom group" {
 		t.Fatalf("owner overrides lost: favorite=%v group=%q", final.Favorite, final.Group)
 	}
-	if final.ProviderNumber != "99" {
-		t.Fatalf("refreshed provider number lost: number=%q", final.ProviderNumber)
+	if final.Number != "99" || final.ProviderNumber != "99" {
+		t.Fatalf("refreshed channel number lost: number=%q providerNumber=%q", final.Number, final.ProviderNumber)
 	}
 }
 

@@ -763,6 +763,12 @@ func (s *Service) saveChannelWithMerges(ctx context.Context, c *Channel) ([]stri
 				needReconcile = true
 			}
 			if c.Kind == "iptv" && (c.SourceID == "" || c.SourceID == all[i].SourceID) {
+				if all[i].ProviderNumber != "" && all[i].Number == all[i].ProviderNumber && c.Number == c.ProviderNumber {
+					c.Number = all[i].Number
+				}
+				if all[i].ProviderGuideID != "" && all[i].GuideSourceID == "" && all[i].GuideID == all[i].ProviderGuideID && c.GuideSourceID == "" && c.GuideID == c.ProviderGuideID {
+					c.GuideID = all[i].GuideID
+				}
 				c.SourceID = all[i].SourceID
 				c.Archive = all[i].Archive
 				c.ProviderAdult = all[i].ProviderAdult
