@@ -37,6 +37,11 @@ import (
 // advances over the completed chunks in offset order. The window reaches at
 // most playMaxSpans chunks past the oldest one still in flight. A seek
 // cancels the chunks still in flight for the old position.
+//
+// Canceled work stays inside the fill's limit: a canceled article fetch
+// ends at once, but a cache write already under way is finished before its
+// slot is free again (rangeOpts.drain), so quick seeks cannot pile up writes
+// holding their payloads.
 
 const (
 	// playMinConsumed is how much a reader must have read sequentially
@@ -163,7 +168,7 @@ func (s *source) playAheadBatch() (again bool, err error) {
 	}
 	to = min(to, from+playBatch)
 	parallel := max(1, min(s.e.prefetchParallel(), s.raLimit()/2))
-	err = s.e.prefetchRangeN(s.ctx, s.rel, s.plan, s.fo.cacheID, from, to-from, parallel, &s.meter)
+	err = s.e.prefetchRangeN(s.ctx, s.rel, s.plan, s.fo.cacheID, from, to-from, rangeOpts{parallel: parallel, meter: &s.meter, drain: true})
 	if s.ctx.Err() != nil {
 		return false, s.ctx.Err()
 	}
@@ -298,7 +303,7 @@ func (s *source) playAheadRun() (again bool, err error) {
 			go func() {
 				defer wg.Done()
 				defer cancel()
-				ferr := s.e.prefetchRangeN(chunkCtx, s.rel, s.plan, s.fo.cacheID, sp.from, sp.to-sp.from, 1, &s.meter)
+				ferr := s.e.prefetchRangeN(chunkCtx, s.rel, s.plan, s.fo.cacheID, sp.from, sp.to-sp.from, rangeOpts{parallel: 1, meter: &s.meter, drain: true})
 				mu.Lock()
 				inflight--
 				switch {

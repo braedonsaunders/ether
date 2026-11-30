@@ -637,3 +637,87 @@ func TestPlaybackReadAheadIdleReaderReleasesItsChunks(t *testing.T) {
 	src.mu.Unlock()
 	waitFor(t, "the paused reader's chunks to be canceled", func() bool { return f.stalled.Load() == 0 })
 }
+
+// heldCache holds the disk writes of the segments hold picks until release,
+// counting how many wait at once.
+type heldCache struct {
+	*segcache.Cache
+	hold          func(segment int) bool
+	release       chan struct{}
+	held, maxHeld atomic.Int64
+}
+
+func (c *heldCache) Put(releaseID string, segment int, data []byte) error {
+	if c.hold(segment) {
+		n := c.held.Add(1)
+		for m := c.maxHeld.Load(); n > m && !c.maxHeld.CompareAndSwap(m, n); m = c.maxHeld.Load() {
+		}
+		<-c.release
+		c.held.Add(-1)
+	}
+	return c.Cache.Put(releaseID, segment, data)
+}
+
+// A seek cancels the old position's article fetches, but not a cache write
+// already under way: the fill waits for it before its slot is free again, so
+// quick seeks over a slow disk never hold more writes than the fill's slots.
+func TestPlaybackReadAheadSeeksKeepCacheWritesInsideTheSlots(t *testing.T) {
+	const (
+		part = 1 << 20
+		size = 160 << 20
+	)
+	positions := []int64{0, 40 << 20, 80 << 20, 120 << 20}
+	f := newFakeFetcher()
+	doc := post(t, f, part, postFile{name: "writes.mkv", data: mkvBytes(49, size)})
+	cache := &heldCache{Cache: openCache(t, 4<<30), release: make(chan struct{})}
+	// Hold the buffer fill's writes: not what the reader itself reads at a
+	// position (with its in-memory window), and not the end of the file.
+	cache.hold = func(segment int) bool {
+		off := int64(segment) * part
+		for _, p := range positions {
+			if off >= p && off < p+4<<20 {
+				return false
+			}
+		}
+		return off < size-8<<20
+	}
+	released := false
+	defer func() {
+		if !released {
+			close(cache.release)
+		}
+	}()
+	e := newTestEngine(t, f, cache, Options{
+		HotBufferBytes: 8 << 20, ReadAheadMin: 1 << 20, ReadAheadMax: 1 << 20,
+		PlaybackReadAhead: 40 * time.Minute, // 40 MiB at 1 MiB per minute
+		// The rolling window with two slots.
+		ReadAheadParallel: 16, PrefetchParallel: 2,
+	})
+	src := openSource(t, e, "writes", doc).(*source)
+	slots := int64(max(1, min(e.prefetchParallel(), src.raLimit()/2)))
+	if slots != 2 {
+		t.Fatalf("the fill has %d slots, want 2", slots)
+	}
+	src.SetPlaybackDuration(160 * time.Minute)
+	playRead(t, src, 2<<20)
+	waitFor(t, "the fill's writes to be held", func() bool { return cache.held.Load() == slots })
+
+	buf := make([]byte, playPart)
+	for _, p := range positions[1:] {
+		for off := p; off < p+2<<20; off += int64(len(buf)) {
+			if _, err := src.ReadAt(buf, off); err != nil {
+				t.Fatalf("read at %d: %v", off, err)
+			}
+		}
+		// Long enough for a run to notice the seek (playReplan) and start
+		// the next one.
+		time.Sleep(playReplan + 200*time.Millisecond)
+	}
+	if got := cache.maxHeld.Load(); got > slots {
+		t.Fatalf("%d cache writes held at once across seeks, the fill has %d slots", got, slots)
+	}
+	close(cache.release)
+	released = true
+	last := positions[len(positions)-1]
+	waitFor(t, "the last position's buffer fill", func() bool { return onDisk(src, cache.Cache, last+8<<20, 16<<20) })
+}

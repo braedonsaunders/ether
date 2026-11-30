@@ -736,12 +736,21 @@ func (s *source) startRA(fn func() bool) bool {
 
 // prefetchRange warms a byte range of the video into the segment cache.
 func (e *Engine) prefetchRange(ctx context.Context, rel *release, p *plan, releaseID string, offset, length int64) error {
-	return e.prefetchRangeN(ctx, rel, p, releaseID, offset, length, e.prefetchParallel(), nil)
+	return e.prefetchRangeN(ctx, rel, p, releaseID, offset, length, rangeOpts{parallel: e.prefetchParallel()})
 }
 
-// prefetchRangeN is prefetchRange with up to parallel concurrent fetches;
-// meter, when set, accounts them to a playing source.
-func (e *Engine) prefetchRangeN(ctx context.Context, rel *release, p *plan, releaseID string, offset, length int64, parallel int, meter *deliveryMeter) error {
+// rangeOpts are how prefetchRangeN fetches a range.
+type rangeOpts struct {
+	parallel int            // concurrent fetches
+	meter    *deliveryMeter // when set, accounts the fetches to a playing source
+	// drain: a fetch canceled while it runs is waited out, its cache write
+	// included, before prefetchRangeN returns, so canceled work stays inside
+	// the caller's own limit (the playback read-ahead's slots).
+	drain bool
+}
+
+// prefetchRangeN is prefetchRange as o says.
+func (e *Engine) prefetchRangeN(ctx context.Context, rel *release, p *plan, releaseID string, offset, length int64, o rangeOpts) error {
 	if offset < 0 {
 		offset = 0
 	}
@@ -751,7 +760,7 @@ func (e *Engine) prefetchRangeN(ctx context.Context, rel *release, p *plan, rele
 	if length > p.size-offset {
 		length = p.size - offset
 	}
-	fo := fetchOpts{cacheID: releaseID, noHot: e.cache != nil && releaseID != "", meter: meter}
+	fo := fetchOpts{cacheID: releaseID, noHot: e.cache != nil && releaseID != "", meter: o.meter, drain: o.drain}
 	if err := p.ensure(ctx, verifier{e: e, prio: core.PriorityPrefetch, fo: fo}, volsOf(p.fetchPieces(offset, length))); err != nil {
 		return err
 	}
@@ -773,7 +782,7 @@ func (e *Engine) prefetchRangeN(ctx context.Context, rel *release, p *plan, rele
 			jobs = append(jobs, job{pf, i})
 		}
 	}
-	sem := make(chan struct{}, max(parallel, 1))
+	sem := make(chan struct{}, max(o.parallel, 1))
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 	var first error
