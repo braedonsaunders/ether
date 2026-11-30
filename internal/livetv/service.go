@@ -3077,11 +3077,29 @@ func (s *Service) SavePendingSource(ctx context.Context, src Source) (Source, er
 	if err != nil {
 		return src, err
 	}
-	if _, err = s.o.DB.ExecContext(ctx, `INSERT INTO livetv_sources(id,data) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data`, src.ID, b); err != nil {
+	tx, err := s.o.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return src, err
+	}
+	defer tx.Rollback()
+	if err = s.lockChannelWriter(ctx, tx); err != nil {
+		return src, err
+	}
+	if err = s.lockSourceEdits(ctx, tx, []string{src.ID}); err != nil {
+		return src, err
+	}
+	if _, err = tx.ExecContext(ctx, `INSERT INTO livetv_sources(id,data) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data`, src.ID, b); err != nil {
 		return src, err
 	}
 	if renamed {
-		_, _ = s.o.DB.ExecContext(ctx, `UPDATE livetv_channel_epoch SET generation=generation+1 WHERE id=1`)
+		if _, err = tx.ExecContext(ctx, `UPDATE livetv_channel_epoch SET generation=generation+1 WHERE id=1`); err != nil {
+			return src, err
+		}
+	}
+	if err = tx.Commit(); err != nil {
+		return src, err
+	}
+	if renamed {
 		s.bumpLineup()
 	}
 	s.forgetSourceAuth(src.ID)
