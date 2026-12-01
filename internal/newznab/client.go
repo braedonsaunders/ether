@@ -1435,7 +1435,7 @@ func (c *Client) doSearch(ctx context.Context, params url.Values, id config.Iden
 	if fresh {
 		flight += "|fresh"
 	}
-	return c.queryFlights.run(ctx, flight, emit, func() ([]core.Release, error) {
+	return c.queryFlights.run(ctx, flight, emit, func(ctx context.Context) ([]core.Release, error) {
 		if !fresh {
 			if cached, ok := c.cacheGet(ctx, key); ok {
 				if emit != nil && len(cached) > 0 {

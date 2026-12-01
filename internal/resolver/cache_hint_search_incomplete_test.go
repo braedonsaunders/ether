@@ -16,9 +16,9 @@ import (
 )
 
 // gapIndexer is an aliasIndexer whose search misses part of the answer: an
-// indexer that did not answer (missing), another search's shared indexer
-// answer (follower, marked as the indexer flight marks it) or a failed
-// alias-only query (aliasErr).
+// indexer that did not answer (missing), another search's complete shared
+// indexer answer (follower, marked as the indexer flight marks it: only its
+// gather) or a failed alias-only query (aliasErr).
 type gapIndexer struct {
 	*aliasIndexer
 	missing, follower bool
@@ -33,7 +33,6 @@ func (g *gapIndexer) Search(ctx context.Context, req core.SearchRequest) ([]core
 		core.NoteSearchIncomplete(ctx)
 	}
 	if g.follower {
-		core.NoteSearchIncomplete(ctx)
 		core.SearchGatherFrom(ctx).MarkIncomplete()
 	}
 	return g.aliasIndexer.Search(ctx, req)
@@ -58,12 +57,20 @@ func hintPlaybackCtx(t *testing.T) context.Context {
 
 // A title search that ran to its end asks once about what it received even
 // when an indexer did not answer, and is still not cached as the fleet's
-// answer. A search that took another search's shared indexer answer asks
-// nothing and is not cached either.
+// answer. A search that took another search's complete shared indexer
+// answer asks nothing but is cached, with hints on or off.
 func TestSearchCacheHintsIncompleteCoverage(t *testing.T) {
-	for _, follower := range []bool{false, true} {
-		inner := &gapIndexer{aliasIndexer: &aliasIndexer{canonical: episodeTorrents()}, missing: !follower, follower: follower}
-		svc, hinter := newHintSearchService(t, inner)
+	for _, tc := range []struct {
+		name            string
+		follower, hints bool
+	}{{"missing indexer", false, true}, {"follower", true, true}, {"follower, hints off", true, false}} {
+		inner := &gapIndexer{aliasIndexer: &aliasIndexer{canonical: episodeTorrents()}, missing: !tc.follower, follower: tc.follower}
+		hinter := &searchHinter{}
+		var attached debrid.CacheHinter
+		if tc.hints {
+			attached = hinter
+		}
+		svc := newHintSearchServiceWith(t, inner, attached)
 		ctx := hintPlaybackCtx(t)
 		req := svc.searchRequest(ctx, hintSearchTitle())
 		if _, _, err := svc.searchWithNumbering(ctx, &req, true); err != nil {
@@ -71,16 +78,19 @@ func TestSearchCacheHintsIncompleteCoverage(t *testing.T) {
 		}
 		calls := hinter.calls()
 		switch {
-		case !follower && (len(calls) != 1 || !slices.Equal(calls[0], []string{hintHashPublic, hintHashShared})):
+		case !tc.follower && (len(calls) != 1 || !slices.Equal(calls[0], []string{hintHashPublic, hintHashShared})):
 			t.Fatalf("a search missing an indexer asked %v, want one ask with both hashes", calls)
-		case follower && len(calls) != 0:
-			t.Fatalf("a search on a shared indexer answer asked %v", calls)
+		case tc.follower && len(calls) != 0:
+			t.Fatalf("%s: a search on a shared indexer answer asked %v", tc.name, calls)
 		}
 		svc.mu.RLock()
 		n := len(svc.searchCache)
 		svc.mu.RUnlock()
-		if n != 0 {
-			t.Fatalf("follower %v: the incomplete search was cached", follower)
+		if tc.follower && n == 0 {
+			t.Fatalf("%s: the search on a complete shared answer was not cached", tc.name)
+		}
+		if !tc.follower && n != 0 {
+			t.Fatalf("%s: the incomplete search was cached", tc.name)
 		}
 	}
 }

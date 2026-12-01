@@ -22,23 +22,31 @@ func (c *waitingCtx) Done() <-chan struct{} {
 }
 
 // A search that joins another's indexer request gets the leader's
-// releases but not its coverage (one subquery of the leader may have
-// failed), so it counts as incomplete and its gather as missing part of
-// the search; the leader keeps its own. A waiter whose leader was
-// cancelled runs the request itself and keeps its own coverage and
-// gather.
-func TestSearchFlightFollowerCountsIncomplete(t *testing.T) {
-	for _, leaderErr := range []error{nil, context.Canceled} {
+// releases and its coverage: it stays complete when the leader's request
+// was, and counts as incomplete when the leader's request missed part of
+// its answer, which the leader keeps too. Its gather is marked as missing
+// part of the search either way: only the leader asks about the shared
+// answer. A waiter whose leader was cancelled runs the request itself and
+// keeps its own coverage and gather.
+func TestSearchFlightFollowerSharesCoverage(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		leaderErr error
+		gap       bool
+	}{{"complete", nil, false}, {"gap", nil, true}, {"cancelled", context.Canceled, false}} {
 		var g searchFlights
 		started, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
 		leaderCtx, leader := core.WithSearchCoverage(t.Context())
 		leaderCtx, leaderGather, _ := core.WithSearchGather(leaderCtx)
 		go func() {
 			defer close(done)
-			_, _ = g.run(leaderCtx, "k", nil, func() ([]core.Release, error) {
+			_, _ = g.run(leaderCtx, "k", nil, func(ctx context.Context) ([]core.Release, error) {
 				close(started)
 				<-release
-				return []core.Release{{ID: "leader"}}, leaderErr
+				if tc.gap {
+					core.NoteSearchIncomplete(ctx)
+				}
+				return []core.Release{{ID: "leader"}}, tc.leaderErr
 			})
 		}()
 		<-started
@@ -47,7 +55,7 @@ func TestSearchFlightFollowerCountsIncomplete(t *testing.T) {
 		followerCtx, followerGather, _ := core.WithSearchGather(followerCtx)
 		got := make(chan []core.Release, 1)
 		go func() {
-			out, _ := g.run(followerCtx, "k", nil, func() ([]core.Release, error) {
+			out, _ := g.run(followerCtx, "k", nil, func(context.Context) ([]core.Release, error) {
 				return []core.Release{{ID: "own"}}, nil
 			})
 			got <- out
@@ -56,14 +64,14 @@ func TestSearchFlightFollowerCountsIncomplete(t *testing.T) {
 		close(release)
 		<-done
 		out := <-got
-		if leader.Incomplete() || leaderGather.Incomplete() {
-			t.Fatalf("leader error %v: the leader's coverage or gather changed", leaderErr)
+		if leader.Incomplete() != tc.gap || leaderGather.Incomplete() {
+			t.Fatalf("%s: leader incomplete %v, gather incomplete %v; want %v, false", tc.name, leader.Incomplete(), leaderGather.Incomplete(), tc.gap)
 		}
 		switch {
-		case leaderErr == nil && (len(out) != 1 || out[0].ID != "leader" || !follower.Incomplete() || !followerGather.Incomplete()):
-			t.Fatalf("follower got %v, incomplete %v, gather incomplete %v; want the shared releases, both incomplete", out, follower.Incomplete(), followerGather.Incomplete())
-		case leaderErr != nil && (len(out) != 1 || out[0].ID != "own" || follower.Incomplete() || followerGather.Incomplete()):
-			t.Fatalf("after a cancelled leader the waiter got %v, incomplete %v, gather incomplete %v; want its own releases, both complete", out, follower.Incomplete(), followerGather.Incomplete())
+		case tc.leaderErr == nil && (len(out) != 1 || out[0].ID != "leader" || follower.Incomplete() != tc.gap || !followerGather.Incomplete()):
+			t.Fatalf("%s: follower got %v, incomplete %v, gather incomplete %v; want the shared releases, incomplete %v, gather incomplete", tc.name, out, follower.Incomplete(), followerGather.Incomplete(), tc.gap)
+		case tc.leaderErr != nil && (len(out) != 1 || out[0].ID != "own" || follower.Incomplete() || followerGather.Incomplete()):
+			t.Fatalf("%s: after a cancelled leader the waiter got %v, incomplete %v, gather incomplete %v; want its own releases, both complete", tc.name, out, follower.Incomplete(), followerGather.Incomplete())
 		}
 	}
 }

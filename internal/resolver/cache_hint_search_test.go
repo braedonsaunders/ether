@@ -87,18 +87,25 @@ func hintTorrent(id, name, hash string, private bool) core.Release {
 // episode S01E28 is released as S02E01.
 func newHintSearchService(t *testing.T, inner core.Indexer) (*Service, *searchHinter) {
 	t.Helper()
+	hinter := &searchHinter{}
+	return newHintSearchServiceWith(t, inner, hinter), hinter
+}
+
+// newHintSearchServiceWith is newHintSearchService with hinter attached,
+// none when nil.
+func newHintSearchServiceWith(t *testing.T, inner core.Indexer, hinter debrid.CacheHinter) *Service {
+	t.Helper()
 	cfg := testCfg()
 	cfg.Debrid = config.Debrid{Providers: []config.DebridProvider{{ID: "rd", Kind: config.DebridRealDebrid, APIKey: "k", Enabled: true}}}
 	rd := &realDebridLike{inAcct: map[string]string{}}
 	dsvc := debrid.NewService(cfg.Debrid, debrid.Options{Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 		NewProvider: func(config.DebridProvider, debrid.ProviderOptions) (debrid.Provider, error) { return rd, nil }})
-	hinter := &searchHinter{}
 	dsvc.SetCacheHinter(hinter)
 	svc := New(debrid.NewIndexer(inner, dsvc), nil, nil, cfg, Options{EpisodeNumbering: func(context.Context, core.SearchRequest, bool) (core.ReleaseNumbering, error) {
 		return core.ReleaseNumbering{Aliases: []core.EpisodeNumber{{Season: 2, Episode: 1}}}, nil
 	}})
 	t.Cleanup(func() { _ = svc.Close() })
-	return svc, hinter
+	return svc
 }
 
 func hintSearchTitle() *core.Title {

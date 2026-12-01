@@ -14,9 +14,9 @@ import (
 
 // gatherInner streams its answer in batches and returns final, as an
 // indexer fleet that de-duplicates after streaming does; it can report a
-// missing indexer, share another search's indexer request (follower, marked
-// as the indexer flight marks it), take slow, answer controlled searches
-// and rescue.
+// missing indexer, share another search's complete indexer request
+// (follower, marked as the indexer flight marks it: only its gather), take
+// slow, answer controlled searches and rescue.
 type gatherInner struct {
 	fakeInner
 	batches    [][]core.Release
@@ -25,7 +25,6 @@ type gatherInner struct {
 	follower   bool
 	slow       time.Duration
 	pending    bool
-	polled     chan core.IndexerSearchResult
 }
 
 func (g *gatherInner) SearchWith(ctx context.Context, _ core.SearchRequest, arrived func([]core.Release)) ([]core.Release, error) {
@@ -39,7 +38,6 @@ func (g *gatherInner) SearchWith(ctx context.Context, _ core.SearchRequest, arri
 		core.NoteSearchIncomplete(ctx)
 	}
 	if g.follower {
-		core.NoteSearchIncomplete(ctx)
 		core.SearchGatherFrom(ctx).MarkIncomplete()
 	}
 	return slices.Clone(g.final), nil
