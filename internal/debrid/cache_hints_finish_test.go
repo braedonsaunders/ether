@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -68,6 +70,7 @@ func (g *gatherInner) SearchWithOptions(ctx context.Context, req core.SearchRequ
 
 func newFinishHarness(t *testing.T) (*harness, *fakeSearchHinter) {
 	h := newHarness(t, 1<<20, config.DebridRealDebrid)
+	t.Cleanup(core.ForgetPrivateHashes)
 	hinter := searchOnlyHinter()
 	h.svc.SetCacheHinter(hinter)
 	return h, hinter
@@ -457,5 +460,130 @@ func TestSearchFinishDroppedPrivateCopyNotAsked(t *testing.T) {
 	calls := hinter.searchCalls()
 	if len(calls) != 1 || slices.Contains(askedHashes(calls[0]), hintHash(1)) || !slices.Contains(askedHashes(calls[0]), hintHash(2)) {
 		t.Fatalf("asked %v, want hash 2 and never hash 1", calls)
+	}
+}
+
+// A private season pack dropped because its release id is already taken
+// keeps its hash out of the ask, from an inner indexer that records
+// nothing itself.
+func TestSearchFinishDroppedPrivatePackNotAsked(t *testing.T) {
+	h, hinter := newFinishHarness(t)
+	pack := hintRelease("x", 1)
+	pack.Private, pack.Info.FullSeason = true, true
+	inner := &packInner{episode: []core.Release{hintRelease("x", 3), hintRelease("y", 1)}, packs: []core.Release{pack}}
+	req := core.SearchRequest{Type: core.TypeEpisode, Title: "Show", Season: 1, Episode: 2, IDs: core.IDs{TMDB: 7}}
+	got, err := NewIndexer(inner, h.svc).Search(purposeCtx(t), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if slices.ContainsFunc(got, func(r core.Release) bool { return r.Private }) {
+		t.Fatalf("results %v, want the private pack dropped", got)
+	}
+	h.svc.WaitSearchCacheHints()
+	calls := hinter.searchCalls()
+	if len(calls) != 1 || !slices.Equal(askedHashes(calls[0]), []string{hintHash(3)}) {
+		t.Fatalf("asked %v, want only hash 3", calls)
+	}
+}
+
+// A private copy learned while an ask waits in the queue keeps its hash
+// out when the ask runs.
+func TestSearchFinishQueuedAskRechecksPrivate(t *testing.T) {
+	h, hinter := newFinishHarness(t)
+	entered, release := make(chan struct{}, searchHintWorkers+1), make(chan struct{})
+	hinter.searchAnswer = func(ctx context.Context, _ []CacheHintCandidate, _ func(map[string][]string)) {
+		entered <- struct{}{}
+		select {
+		case <-release:
+		case <-ctx.Done():
+		}
+	}
+	for i := range searchHintWorkers {
+		h.svc.AskSearchCacheHints(purposeCtx(t), []core.Release{hintRelease("r1", 1)}, fmt.Sprint("running:", i))
+	}
+	for range searchHintWorkers {
+		<-entered
+	}
+	h.svc.AskSearchCacheHints(purposeCtx(t), []core.Release{hintRelease("r5", 5), hintRelease("r6", 6)}, "queued")
+	core.NotePrivateHashes(t.Context(), []string{strings.ToUpper(hintHash(5))}) // the search's detached primary learns it
+	close(release)
+	h.svc.WaitSearchCacheHints()
+	calls := hinter.searchCalls()
+	if len(calls) != searchHintWorkers+1 || !slices.Equal(askedHashes(calls[searchHintWorkers]), []string{hintHash(6)}) {
+		t.Fatalf("asked %v, want hash 6 alone from the queued ask", calls)
+	}
+}
+
+// Concurrent Close calls all return only after the running ask's plugin
+// call returned, even one that ignores cancellation; queued asks are
+// dropped and released at once.
+func TestSearchFinishCloseJoinsEveryCaller(t *testing.T) {
+	h, hinter := newFinishHarness(t)
+	entered, cancelled, release := make(chan struct{}, searchHintWorkers), make(chan struct{}, searchHintWorkers), make(chan struct{})
+	var exited sync.WaitGroup
+	exited.Add(searchHintWorkers)
+	var done atomic.Int32
+	hinter.searchAnswer = func(ctx context.Context, _ []CacheHintCandidate, _ func(map[string][]string)) {
+		entered <- struct{}{}
+		<-ctx.Done()
+		cancelled <- struct{}{}
+		<-release // ignores the cancellation until released
+		done.Add(1)
+		exited.Done()
+	}
+	for i := range searchHintWorkers {
+		h.svc.AskSearchCacheHints(purposeCtx(t), []core.Release{hintRelease("r1", 1)}, fmt.Sprint("running:", i))
+	}
+	for range searchHintWorkers {
+		<-entered
+	}
+	h.svc.AskSearchCacheHints(purposeCtx(t), []core.Release{hintRelease("r2", 2)}, "queued")
+	first, second := make(chan int32, 1), make(chan int32, 1)
+	go func() { h.svc.Close(); first <- done.Load() }()
+	<-cancelled // the first Close has closed the runner and cancelled the asks
+	go func() { h.svc.Close(); second <- done.Load() }()
+	r := &h.svc.hintJobs
+	r.mu.Lock()
+	queued, keys := len(r.jobs), len(r.keys)
+	r.mu.Unlock()
+	close(release)
+	exited.Wait()
+	if a, b := <-first, <-second; a != searchHintWorkers || b != searchHintWorkers {
+		t.Fatalf("Close returned after %d and %d of %d plugin calls ended", a, b, searchHintWorkers)
+	}
+	if queued != 0 || keys != searchHintWorkers {
+		t.Fatalf("after Close %d asks stayed queued and %d titles held, want 0 queued and only the running ones", queued, keys)
+	}
+	if n := len(hinter.searchCalls()); n != searchHintWorkers {
+		t.Fatalf("%d asks ran, want only the running ones", n)
+	}
+}
+
+// Play's ask marks private a hash this process saw a private copy of,
+// although the shortlist holds only a public copy.
+func TestCacheHintsPlayMarksSeenPrivate(t *testing.T) {
+	h := newHarness(t, 1<<20, config.DebridRealDebrid)
+	hinter := &fakeHinter{}
+	h.svc.SetCacheHinter(hinter)
+	core.NotePrivate(t.Context(), []core.Release{{Protocol: core.ProtocolTorrent, InfoHash: hintHash(2), Private: true}})
+	NewIndexer(&fakeInner{}, h.svc).askCacheHints(playCtx(t), []core.Release{hintRelease("r1", 1), hintRelease("r2", 2)})
+	calls := hinter.calls()
+	if len(calls) != 1 || len(calls[0]) != 2 || calls[0][0].Private || !calls[0][1].Private {
+		t.Fatalf("asked %+v, want hash 2 marked private", calls)
+	}
+}
+
+// A hash learned private while the ask reads the accounts is not sent: the
+// last check runs right before the plugins are called.
+func TestSearchFinishPrivateLearnedDuringAccountReadNotSent(t *testing.T) {
+	h, hinter := newFinishHarness(t)
+	h.svc.hintsReadHook = func() {
+		core.NotePrivateHashes(context.Background(), []string{hintHash(5)}) // another search learns it meanwhile
+	}
+	h.svc.AskSearchCacheHints(purposeCtx(t), []core.Release{hintRelease("r5", 5), hintRelease("r6", 6)}, "race")
+	h.svc.WaitSearchCacheHints()
+	calls := hinter.searchCalls()
+	if len(calls) != 1 || !slices.Equal(askedHashes(calls[0]), []string{hintHash(6)}) {
+		t.Fatalf("asked %v, want hash 6 alone", calls)
 	}
 }

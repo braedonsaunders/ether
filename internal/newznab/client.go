@@ -1446,9 +1446,10 @@ func (c *Client) doSearch(ctx context.Context, params url.Values, id config.Iden
 			}
 		}
 		rs, err := c.requestSearch(ctx, params, id, media)
+		// Every copy a query returned, before any de-duplication, also
+		// from an answer that then failed.
+		core.NotePrivate(ctx, rs)
 		if err == nil {
-			// Every copy a query returned, before any de-duplication.
-			core.NotePrivate(ctx, rs)
 			c.cachePut(context.WithoutCancel(ctx), key, rs)
 		}
 		return rs, err
@@ -1537,6 +1538,7 @@ func (c *Client) requestSearch(ctx context.Context, params url.Values, id config
 	if err == nil {
 		stampMissingCategory(results, media)
 	}
+	core.NotePrivate(ctx, results)
 	out := c.feedReleases(results)
 	if admitted && !(err != nil && (errors.Is(err, context.Canceled) || errors.Is(err, ErrIndexerPaused))) {
 		localBudget := !reserved && errors.Is(err, core.ErrBudgetExhausted)

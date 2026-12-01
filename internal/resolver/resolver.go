@@ -1136,6 +1136,9 @@ func (s *Service) resolve(ctx context.Context, req core.ResolveRequest, profile 
 	// (pins.go). It is authoritative, including when it cannot be played,
 	// unless a viewer's show-level episode choice matches a healthy candidate.
 	pin, pinNote := s.pinForResolve(req)
+	if pin != nil {
+		core.NotePrivate(ctx, []core.Release{pin.Release}) // a stored pin's privacy counts after a restart
+	}
 	trace.PinStatus = pinNote
 	pinID := ""
 	resolveOwnerPin := func() (*core.Resolution, error) {
@@ -1202,6 +1205,7 @@ func (s *Service) resolve(ctx context.Context, req core.ResolveRequest, profile 
 	var discovered []core.Release
 	if !retry && !forgotten && s.discovered != nil && pin == nil && showVC == nil && req.Prefer == "" && !hasExclude {
 		discovered = filterOutPlaceholders(s.discovered(ctx, t))
+		core.NotePrivate(ctx, discovered)
 		if len(discovered) > 0 {
 			trace.Discovery = append(trace.Discovery, DiscoveryTrace{Path: "feed", Count: len(discovered)})
 		}

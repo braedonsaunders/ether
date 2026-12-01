@@ -2,6 +2,7 @@ package newznab
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha1"
 	"encoding/hex"
 	"encoding/json"
@@ -119,6 +120,9 @@ func (r rawItem) toRelease(indexer string) core.Release {
 		rel.Private = r.private
 		if rel.Private {
 			rel.MagnetURL = BareMagnet(rel.InfoHash)
+			// Every completed item counts for the process-wide record
+			// as it is parsed, whatever later happens to the response.
+			core.NotePrivate(context.Background(), []core.Release{rel})
 		}
 	}
 	return rel

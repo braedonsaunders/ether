@@ -59,6 +59,13 @@ func (c *Client) SearchWith(ctx context.Context, req core.SearchRequest, arrived
 }
 
 func (c *Client) getSearchStream(ctx context.Context, rawURL string, emit func([]core.Release), id config.Identity) ([]core.Release, error) {
+	forward := emit
+	emit = func(rs []core.Release) {
+		// Each parsed batch counts before it is filtered or forwarded,
+		// also when the response then fails.
+		core.NotePrivate(ctx, rs)
+		forward(rs)
+	}
 	hctx, releaseHost, err := c.acquireHost(ctx, rawURL)
 	if err != nil {
 		return nil, err

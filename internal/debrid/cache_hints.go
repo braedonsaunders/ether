@@ -118,7 +118,8 @@ func (x *Indexer) askCacheHints(ctx context.Context, out []core.Release) {
 			continue
 		}
 		seen[hash] = len(all)
-		all = append(all, CacheHintCandidate{InfoHash: hash, Private: r.Private})
+		// A hash this process saw a private copy of is sent as private.
+		all = append(all, CacheHintCandidate{InfoHash: hash, Private: r.Private || core.PrivateHashSeen(hash)})
 	}
 	if len(all) == 0 {
 		return
@@ -131,8 +132,9 @@ func (x *Indexer) askCacheHints(ctx context.Context, out []core.Release) {
 // of their own: up to maxSearchCacheHintTorrents distinct torrent hashes,
 // lower case, in the order found. A hash is left out if any copy of it in
 // rels, fallbacks included, is marked private, wherever that copy comes, or
-// if the search's gather saw a private copy of it that a de-duplication or
-// filter dropped before rels (core.SearchGather.PrivateHashes).
+// if the search's gather (core.SearchGather.PrivateHashes) or this process
+// (core.PrivateHashSeen) saw a private copy of it that a de-duplication or
+// filter dropped before rels.
 // key names the title (and episode); without one, or when no source would
 // be asked about it now, nothing is read or asked. A lead known cached
 // does not end the round. The caller decides when a search asks.
@@ -176,7 +178,7 @@ func (s *Service) AskSearchCacheHints(ctx context.Context, rels []core.Release, 
 			break
 		}
 		hash := strings.ToLower(r.InfoHash)
-		if r.Protocol != core.ProtocolTorrent || hash == "" || skip[hash] {
+		if r.Protocol != core.ProtocolTorrent || hash == "" || skip[hash] || core.PrivateHashSeen(hash) {
 			continue
 		}
 		skip[hash] = true
@@ -186,11 +188,18 @@ func (s *Service) AskSearchCacheHints(ctx context.Context, rels []core.Release, 
 		return
 	}
 	s.hintJobs.enqueue(ctx, key, func(ctx context.Context) {
-		if !h.SearchReady(key) {
+		// A private copy learned while the ask waited counts too.
+		all := slices.DeleteFunc(all, func(c CacheHintCandidate) bool { return core.PrivateHashSeen(c.InfoHash) })
+		if len(all) == 0 || !h.SearchReady(key) {
 			return
 		}
 		s.askHints(ctx, searchCacheHintDeadline, "", all, func(ctx context.Context, cands []CacheHintCandidate, found func(map[string][]string)) {
-			h.SearchCacheHints(ctx, key, cands, found)
+			// The last check, after the account reads and right before
+			// the plugins are called.
+			cands = slices.DeleteFunc(slices.Clone(cands), func(c CacheHintCandidate) bool { return core.PrivateHashSeen(c.InfoHash) })
+			if len(cands) > 0 {
+				h.SearchCacheHints(ctx, key, cands, found)
+			}
 		})()
 	})
 }
@@ -269,17 +278,27 @@ func (r *hintRunner) work() {
 	}
 }
 
+// close drops the queued jobs, releasing their contexts, cancels the
+// running ones and waits for them; every caller returns only after that
+// wait.
 func (r *hintRunner) close() {
 	r.mu.Lock()
-	if r.closed {
-		r.mu.Unlock()
-		return
+	var cancel context.CancelFunc
+	if !r.closed {
+		r.closed = true
+		cancel = r.cancel
+		for drained := false; !drained; {
+			select {
+			case j := <-r.jobs:
+				delete(r.keys, j.key)
+			default:
+				drained = true
+			}
+		}
+		if r.idle.L != nil {
+			r.idle.Broadcast()
+		}
 	}
-	r.closed = true
-	if r.idle.L != nil {
-		r.idle.Broadcast()
-	}
-	cancel := r.cancel
 	r.mu.Unlock()
 	if cancel != nil {
 		cancel()
@@ -395,6 +414,9 @@ func (s *Service) cacheHintCandidates(ctx context.Context, lead string, all []Ca
 			}
 			all[i].ProviderKinds = append(all[i].ProviderKinds, kind)
 		}
+	}
+	if s.hintsReadHook != nil {
+		s.hintsReadHook()
 	}
 	if ctx.Err() != nil {
 		return nil

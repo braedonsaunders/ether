@@ -58,6 +58,7 @@ func (s *Service) libraryCandidates(ctx context.Context, req core.ResolveRequest
 		releases = append(releases, r)
 		fingerprints[e.Key] = e.ProfileFP
 	}
+	core.NotePrivate(ctx, releases) // the library's private copies count after a restart
 	releases = s.normalizeSearchResults(search, releases)
 	if bypass || core.IndexerPurpose(ctx) == core.IndexerPurposeConsole || len(releases) == 0 {
 		return releases, nil, false, nil

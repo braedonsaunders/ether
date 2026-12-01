@@ -102,6 +102,8 @@ func newHintSearchService(t *testing.T, inner core.Indexer) (*Service, *searchHi
 // background.
 func newHintSearchServiceWith(t *testing.T, inner core.Indexer, hinter debrid.CacheHinter) *Service {
 	t.Helper()
+	core.ForgetPrivateHashes() // a fresh process has seen no private copy
+	t.Cleanup(core.ForgetPrivateHashes)
 	cfg := testCfg()
 	cfg.Debrid = config.Debrid{Providers: []config.DebridProvider{{ID: "rd", Kind: config.DebridRealDebrid, APIKey: "k", Enabled: true}}}
 	rd := &realDebridLike{inAcct: map[string]string{}}
