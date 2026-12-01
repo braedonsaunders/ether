@@ -1120,6 +1120,17 @@ func (e *Engine) ListFiles(ctx context.Context, releaseID string, nzbData []byte
 	return nil, core.ErrNotAvailable
 }
 
+// ListFilesWith forwards NZB release file listing with an opt-in to skip the
+// content probe to the wrapped streaming engine.
+func (e *Engine) ListFilesWith(ctx context.Context, releaseID string, nzbData []byte, skipProbe bool) ([]core.ReleaseFile, core.ReleaseListStats, error) {
+	if lister, ok := e.inner.(interface {
+		ListFilesWith(context.Context, string, []byte, bool) ([]core.ReleaseFile, core.ReleaseListStats, error)
+	}); ok {
+		return lister.ListFilesWith(ctx, releaseID, nzbData, skipProbe)
+	}
+	return nil, core.ReleaseListStats{}, core.ErrNotAvailable
+}
+
 // ListArchiveMembers forwards bounded NZB archive member listing (RAR, 7z, ZIP)
 // to the wrapped streaming engine.
 func (e *Engine) ListArchiveMembers(ctx context.Context, nzbData []byte) (map[int][]core.ReleaseMember, error) {

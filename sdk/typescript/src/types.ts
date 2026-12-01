@@ -1210,6 +1210,8 @@ export interface SourceQuery {
   probe?: boolean;
   /** Optional torrent file count hint for release_files or debrid_acquire when passing a magnet or infoHash without a file list. */
   fileCount?: number;
+  /** release_files for a Usenet release: skip the PAR2/yEnc content probe when every file name is readable. A file whose size is already known keeps it; any other file gets a size estimated from the NZB and marked `sizeApproximate`; if any name is obfuscated the probe still runs. The result says which happened in `probeSkipped`. Hosts without this field ignore it and probe as usual. */
+  skipProbe?: boolean;
 }
 
 export type IndexerSearchState = "answered" | "pending" | "timed_out" | "skipped" | "error";
@@ -1260,6 +1262,8 @@ export interface SourceResolveResult {
   searchId?: string;
   /** True once every indexer in a streaming search has answered, failed, timed out, been skipped, or been cancelled. */
   done?: boolean;
+  /** True when a skipProbe:true release_files listing ran without the content probe. Absent means the probe ran or the host does not support skipProbe. */
+  probeSkipped?: boolean;
 }
 
 /** One non-directory file inside an archive (RAR, 7z, ZIP) from a release_files query. */

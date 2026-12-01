@@ -542,6 +542,13 @@ type SourceQuery struct {
 	// has not seen its file list yet (e.g. a magnet for a large collection),
 	// so zip-only debrid caches are checked via cached-only add.
 	FileCount int `json:"fileCount,omitempty"`
+	// SkipProbe (release_files, Usenet releases only) skips the PAR2/yEnc
+	// content probe when every file name in the NZB is readable. A file whose
+	// size is already known keeps it; any other file gets a size estimated
+	// from the NZB and marked SizeApproximate. If any name is obfuscated the
+	// probe still runs. The answer's ProbeSkipped says which happened.
+	// Older hosts ignore the field and probe as usual.
+	SkipProbe bool `json:"skipProbe,omitempty"`
 	// Stream, when true on indexer_search, starts the indexer fan-out and
 	// returns immediately with a searchId handle to poll via
 	// indexer_search_results or stop via indexer_search_cancel.
@@ -694,6 +701,10 @@ type SourceResolveResult struct {
 	Pending    []IndexerRef          `json:"pending,omitempty"`
 	SearchID   string                `json:"searchId,omitempty"`
 	Done       *bool                 `json:"done,omitempty"`
+	// ProbeSkipped reports that a release_files listing ran without the
+	// content probe (SkipProbe was honoured). Absent means the probe ran or
+	// the host does not support SkipProbe.
+	ProbeSkipped bool `json:"probeSkipped,omitempty"`
 }
 
 // MarshalJSON emits the debrid policy by itself for the debrid query.
@@ -711,17 +722,19 @@ func (r SourceResolveResult) MarshalJSON() ([]byte, error) {
 		cands = []SourceCandidate{}
 	}
 	wire := struct {
-		Candidates []SourceCandidate      `json:"candidates"`
-		CachedOnly *bool                  `json:"cachedOnly,omitempty"`
-		Indexers   *[]IndexerSearchStatus `json:"indexers,omitempty"`
-		Pending    *[]IndexerRef          `json:"pending,omitempty"`
-		SearchID   string                 `json:"searchId,omitempty"`
-		Done       *bool                  `json:"done,omitempty"`
+		Candidates   []SourceCandidate      `json:"candidates"`
+		CachedOnly   *bool                  `json:"cachedOnly,omitempty"`
+		Indexers     *[]IndexerSearchStatus `json:"indexers,omitempty"`
+		Pending      *[]IndexerRef          `json:"pending,omitempty"`
+		SearchID     string                 `json:"searchId,omitempty"`
+		Done         *bool                  `json:"done,omitempty"`
+		ProbeSkipped bool                   `json:"probeSkipped,omitempty"`
 	}{
-		Candidates: cands,
-		CachedOnly: r.CachedOnly,
-		SearchID:   r.SearchID,
-		Done:       r.Done,
+		Candidates:   cands,
+		CachedOnly:   r.CachedOnly,
+		SearchID:     r.SearchID,
+		Done:         r.Done,
+		ProbeSkipped: r.ProbeSkipped,
 	}
 	if r.Indexers != nil {
 		s := r.Indexers
@@ -770,6 +783,15 @@ type UsenetCheckResult struct {
 	// ProbeError reports "budget_exhausted", "timeout", or "unavailable"
 	// when a requested probe could not complete after an available verdict.
 	ProbeError string `json:"probeError,omitempty"`
+}
+
+// ReleaseListStats reports how an NZB file listing ran.
+type ReleaseListStats struct {
+	// ProbeSkipped is true when the caller asked to skip the content probe and
+	// the listing honoured it (every file name was readable).
+	ProbeSkipped bool
+	// ProbeDuration is the time spent in the PAR2/yEnc content probe.
+	ProbeDuration time.Duration
 }
 
 // ReleaseFile is one file inside a candidate release, as returned by a

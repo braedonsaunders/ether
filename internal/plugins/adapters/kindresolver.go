@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/archive"
@@ -2336,6 +2337,7 @@ func (r *KindResolver) ResolveSourcesWithResult(ctx context.Context, pluginID st
 		cachedOnly := r.debridCachedOnly()
 		return core.SourceResolveResult{Enabled: &enabled, CachedOnly: &cachedOnly}, nil
 	}
+	ctx, note := withReleaseFilesNote(ctx)
 	cands, err := r.ResolveSources(ctx, pluginID, q)
 	noteKindSourceFailure(ctx, err)
 	if err != nil {
@@ -2344,7 +2346,7 @@ func (r *KindResolver) ResolveSourcesWithResult(ctx context.Context, pluginID st
 	if cands == nil {
 		cands = []core.SourceCandidate{}
 	}
-	result := core.SourceResolveResult{Candidates: cands}
+	result := core.SourceResolveResult{Candidates: cands, ProbeSkipped: note.probeSkipped.Load()}
 	if q.Kind == "debrid_check" {
 		cachedOnly := r.debridCachedOnly()
 		result.CachedOnly = &cachedOnly
@@ -2503,8 +2505,14 @@ func (r *KindResolver) ResolveSources(ctx context.Context, pluginID string, q co
 			}
 			releaseKey := candidateNZBKey(cand)
 			workKey := "release_files:" + releaseKey
-			if files, ok := r.lookupUsenetReleaseFiles(releaseKey); ok {
+			if q.SkipProbe {
+				// A probe-less listing is its own flight: a full listing must
+				// not join it and inherit its approximate sizes.
+				workKey += ":noprobe"
+			}
+			if files, skipped, ok := r.lookupUsenetReleaseFiles(releaseKey, q.SkipProbe); ok {
 				noteResolveSourceWork(ctx, workKey, true)
+				noteReleaseFilesProbeSkipped(ctx, skipped)
 				cand.Files = files
 				return []core.SourceCandidate{r.publicLegacyCandidate(ctx, cand)}, nil
 			}
@@ -2514,14 +2522,24 @@ func (r *KindResolver) ResolveSources(ctx context.Context, pluginID string, q co
 				// Fetching through the originating indexer is the same call
 				// playback makes, so the NZB lands in the vault and playback
 				// does not fetch it again.
+				start := time.Now()
 				data, err := r.fetchPluginNZB(workCtx, rel)
 				if err != nil {
 					return nil, err
 				}
-				files, err := r.listNZBFiles(workCtx, rel.ID, data)
+				fetched := time.Now()
+				files, stats, err := r.listNZBFiles(workCtx, rel.ID, data, q.SkipProbe)
 				if err != nil {
 					return nil, err
 				}
+				listed := time.Now()
+				r.log.Debug("release_files listing",
+					"release", rel.ID,
+					"files", len(files),
+					"nzbFetchMs", fetched.Sub(start).Milliseconds(),
+					"listMs", listed.Sub(fetched).Milliseconds(),
+					"probeMs", stats.ProbeDuration.Milliseconds(),
+					"probeSkipped", stats.ProbeSkipped)
 				archiveOK := true
 				if lister, ok := r.engine.(interface {
 					ListArchiveMembers(context.Context, []byte) (map[int][]core.ReleaseMember, error)
@@ -2538,15 +2556,16 @@ func (r *KindResolver) ResolveSources(ctx context.Context, pluginID string, q co
 					}
 				}
 				if archiveOK && workCtx.Err() == nil && len(files) > 0 {
-					r.storeUsenetReleaseFiles(releaseKey, files)
+					r.storeUsenetReleaseFiles(releaseKey, files, stats.ProbeSkipped)
 				}
-				return files, nil
+				return usenetListing{files: files, probeSkipped: stats.ProbeSkipped}, nil
 			}, nil)
 			if err != nil {
 				return nil, err
 			}
-			files, _ := raw.([]core.ReleaseFile)
-			cand.Files = cloneReleaseFiles(files)
+			listing, _ := raw.(usenetListing)
+			noteReleaseFilesProbeSkipped(ctx, listing.probeSkipped)
+			cand.Files = cloneReleaseFiles(listing.files)
 			return []core.SourceCandidate{r.publicLegacyCandidate(ctx, cand)}, nil
 		}
 		if rel.Protocol != core.ProtocolTorrent {
@@ -4281,21 +4300,57 @@ func (r *KindResolver) openReleaseForSourceWithCategory(ctx context.Context, src
 	return r.openPreparedRelease(ctx, rel)
 }
 
-func (r *KindResolver) listNZBFiles(ctx context.Context, releaseID string, data []byte) ([]core.ReleaseFile, error) {
+// usenetListing is what a release_files flight hands to its callers.
+type usenetListing struct {
+	files        []core.ReleaseFile
+	probeSkipped bool
+}
+
+type releaseFilesNoteKey struct{}
+
+// releaseFilesNote carries whether a release_files call skipped the content
+// probe from the resolver back to ResolveSourcesWithResult.
+type releaseFilesNote struct{ probeSkipped atomic.Bool }
+
+func withReleaseFilesNote(ctx context.Context) (context.Context, *releaseFilesNote) {
+	n := &releaseFilesNote{}
+	return context.WithValue(ctx, releaseFilesNoteKey{}, n), n
+}
+
+func noteReleaseFilesProbeSkipped(ctx context.Context, skipped bool) {
+	if n, _ := ctx.Value(releaseFilesNoteKey{}).(*releaseFilesNote); n != nil && skipped {
+		n.probeSkipped.Store(true)
+	}
+}
+
+func (r *KindResolver) listNZBFiles(ctx context.Context, releaseID string, data []byte, skipProbe bool) ([]core.ReleaseFile, core.ReleaseListStats, error) {
+	if skipProbe {
+		if lister, ok := r.engine.(interface {
+			ListFilesWith(context.Context, string, []byte, bool) ([]core.ReleaseFile, core.ReleaseListStats, error)
+		}); ok {
+			files, stats, err := lister.ListFilesWith(ctx, releaseID, data, true)
+			if err == nil {
+				return files, stats, nil
+			}
+			if !errors.Is(err, core.ErrNotAvailable) {
+				return nil, stats, err
+			}
+		}
+	}
 	if lister, ok := r.engine.(interface {
 		ListFiles(context.Context, string, []byte) ([]core.ReleaseFile, error)
 	}); ok {
 		files, err := lister.ListFiles(ctx, releaseID, data)
 		if err == nil {
-			return files, nil
+			return files, core.ReleaseListStats{}, nil
 		}
 		if !errors.Is(err, core.ErrNotAvailable) {
-			return nil, err
+			return nil, core.ReleaseListStats{}, err
 		}
 	}
 	doc, err := nzb.Parse(data)
 	if err != nil {
-		return nil, err
+		return nil, core.ReleaseListStats{}, err
 	}
 	files := make([]core.ReleaseFile, len(doc.Files))
 	for i, f := range doc.Files {
@@ -4306,7 +4361,7 @@ func (r *KindResolver) listNZBFiles(ctx context.Context, releaseID string, data 
 			SizeApproximate: true,
 		}
 	}
-	return files, nil
+	return files, core.ReleaseListStats{}, nil
 }
 
 func (r *KindResolver) resolveTorrent(ctx context.Context, rel core.Release) (core.Release, error) {

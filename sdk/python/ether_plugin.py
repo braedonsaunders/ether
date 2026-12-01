@@ -4377,6 +4377,7 @@ class SourceResolveResult(TypedDict, total=False):
     pending: List[IndexerRef]
     searchId: str
     done: bool
+    probeSkipped: bool  # release_files ran without the content probe; files without a known size are approximate (see sizeApproximate)
 
 
 class NZBIdentity(TypedDict):
@@ -4422,6 +4423,7 @@ class SourceQuery(TypedDict, total=False):
     candidate: SourceCandidate
     probe: bool
     fileCount: int
+    skipProbe: bool  # release_files, Usenet only: skip the PAR2/yEnc probe when file names are readable
 
 
 class TrackHint(TypedDict, total=False):
