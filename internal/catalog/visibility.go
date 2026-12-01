@@ -43,7 +43,7 @@ func (c *Catalog) visibilityFor(ctx context.Context) *libraryfilter.Filter {
 	if core.CatalogCandidates(ctx) {
 		return nil
 	}
-	return c.viewerFilter(core.CatalogViewerID(ctx), core.ExplicitSearch(ctx))
+	return c.viewerFilter(core.CatalogViewerID(ctx), core.DiscoveryRulesWaived(ctx))
 }
 
 func (c *Catalog) searchFilter() *libraryfilter.Filter {

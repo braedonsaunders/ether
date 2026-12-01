@@ -2073,7 +2073,7 @@ func (c *KindCatalog) MemberOf(ctx context.Context, lib core.Library, key core.R
 		return false, nil
 	}
 	if c.titleInLibrary != nil {
-		memoKey := fmt.Sprintf("plugin-library-member:%p:%d:%v:%d:%s:%t:%d", c, lib.ID, lib.UpdatedAt, core.CatalogViewerID(ctx), core.LiveApp(ctx), core.ExplicitSearch(ctx), key)
+		memoKey := fmt.Sprintf("plugin-library-member:%p:%d:%v:%d:%s:%t:%d", c, lib.ID, lib.UpdatedAt, core.CatalogViewerID(ctx), core.LiveApp(ctx), core.DiscoveryRulesWaived(ctx), key)
 		return reqmemo.Do(ctx, memoKey, func() (bool, error) {
 			return c.titleInLibrary(ctx, lib, key)
 		})

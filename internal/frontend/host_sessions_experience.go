@@ -161,7 +161,7 @@ func (v Visibility) RowTitle(ctx context.Context, viewer *core.User, title *core
 func (v Visibility) Available(ctx context.Context, viewer *core.User, titles []core.Title) []core.Title {
 	if policy, ok := v.Policy.(interface {
 		DiscoveryAllowed(*core.User, *core.Title) bool
-	}); ok && !core.ExplicitSearch(ctx) {
+	}); ok && !core.DiscoveryRulesWaived(ctx) {
 		out := make([]core.Title, 0, len(titles))
 		for _, title := range titles {
 			if policy.DiscoveryAllowed(viewer, &title) {
