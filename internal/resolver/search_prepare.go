@@ -365,7 +365,7 @@ func (p *searchPreparation) searchLive(ctx context.Context, indexer core.Streami
 		if e == nil && len(r) > 0 {
 			norm = p.svc.normalizeSearchResults(req, append([]core.Release(nil), r...))
 			if !coverage.Incomplete() {
-				p.svc.storeSearchCache(req, norm)
+				p.svc.storeSearchCachePrivate(req, norm, core.PrivateHashesFrom(searchCtx).Hashes())
 			}
 		}
 		p.svc.finishLiveSearch(ls, norm)

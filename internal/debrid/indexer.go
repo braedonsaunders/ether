@@ -179,6 +179,7 @@ func (x *Indexer) SearchWithOptions(ctx context.Context, req core.SearchRequest,
 	if err != nil {
 		return res, err
 	}
+	core.NotePrivate(ctx, res.Releases)
 	bounded := opts.FirstResults || opts.MinResults > 0 || opts.WaitTimeout > 0 || len(res.Pending) > 0
 	var finish func([]core.Release)
 	if owner && !bounded {
@@ -285,6 +286,7 @@ func (x *Indexer) SearchWith(ctx context.Context, req core.SearchRequest, arrive
 	if err != nil {
 		return results, err
 	}
+	core.NotePrivate(ctx, results)
 	enabled := x.svc.Enabled()
 	if enabled {
 		x.svc.ApplyHints(ctx, results)
@@ -604,6 +606,7 @@ func (x *Indexer) SearchRescue(ctx context.Context, req core.SearchRequest) ([]c
 	if err != nil || len(results) == 0 {
 		return results, err
 	}
+	core.NotePrivate(ctx, results)
 	enabled := x.svc.Enabled()
 	if enabled {
 		x.svc.ApplyHints(ctx, results)

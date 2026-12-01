@@ -130,7 +130,9 @@ func (x *Indexer) askCacheHints(ctx context.Context, out []core.Release) {
 // title's completed search results, for the providers that have no answer
 // of their own: up to maxSearchCacheHintTorrents distinct torrent hashes,
 // lower case, in the order found. A hash is left out if any copy of it in
-// rels, fallbacks included, is marked private, wherever that copy comes.
+// rels, fallbacks included, is marked private, wherever that copy comes, or
+// if the search's gather saw a private copy of it that a de-duplication or
+// filter dropped before rels (core.SearchGather.PrivateHashes).
 // key names the title (and episode); without one, or when no source would
 // be asked about it now, nothing is read or asked. A lead known cached
 // does not end the round. The caller decides when a search asks.
@@ -155,6 +157,9 @@ func (s *Service) AskSearchCacheHints(ctx context.Context, rels []core.Release, 
 	// skip holds the hashes not to send: every private one, before the
 	// cap, then each one already listed.
 	skip := map[string]bool{}
+	for _, hash := range core.SearchGatherFrom(ctx).PrivateHashes() {
+		skip[hash] = true
+	}
 	var private func([]core.Release)
 	private = func(rels []core.Release) {
 		for _, r := range rels {

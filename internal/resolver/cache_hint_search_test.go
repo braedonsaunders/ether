@@ -17,6 +17,7 @@ import (
 const (
 	hintHashShared = "1111111111111111111111111111111111111111"
 	hintHashPublic = "2222222222222222222222222222222222222222"
+	hintHashC      = "5555555555555555555555555555555555555555"
 )
 
 // aliasIndexer answers the canonical query and the alias-only query with
@@ -122,11 +123,11 @@ func hintSearchTitle() *core.Title {
 	return &core.Title{Key: core.EpisodeKey(10, 1, 28), Type: core.TypeEpisode, ShowKey: core.ShowKey(10), ShowTitle: "Show", Season: 1, Episode: 28, ShowIDs: core.IDs{TMDB: 10, TVDB: 777}}
 }
 
-// The documented boundary of the privacy rule: the ask omits a hash with a
-// private copy among the completed results it is handed, but a private
-// alias copy the resolver's alias de-duplication dropped before then is not
-// among them, so its public twin is sent, as at Play. The canonical and
-// alias queries are one logical search and ask once.
+// A private copy that the alias de-duplication drops before the completed
+// results still keeps its hash out of the ask: only the unrelated public
+// hash is sent, live and on a cached reuse after the reservation ran out,
+// and nothing public is marked private. The canonical and alias queries
+// are one logical search and ask once.
 func TestSearchCacheHintsPrivateDuplicateDroppedUpstreamIsSent(t *testing.T) {
 	inner := &aliasIndexer{
 		canonical: []core.Release{
@@ -138,20 +139,127 @@ func TestSearchCacheHintsPrivateDuplicateDroppedUpstreamIsSent(t *testing.T) {
 	svc, hinter := newHintSearchService(t, inner)
 	ctx, cancel := context.WithTimeout(core.WithIndexerPurpose(t.Context(), core.IndexerPurposePlayback), 10*time.Second)
 	defer cancel()
-	req := svc.searchRequest(ctx, hintSearchTitle())
-	results, _, err := svc.searchWithNumbering(ctx, &req, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !inner.aliased {
-		t.Fatal("the alias query never ran")
-	}
-	if slices.ContainsFunc(results, func(r core.Release) bool { return r.Private }) {
-		t.Fatalf("the private alias copy reached the completed results: %v", results)
+	for _, fresh := range []bool{true, false} {
+		req := svc.searchRequest(ctx, hintSearchTitle())
+		results, cached, err := svc.searchWithNumbering(ctx, &req, fresh)
+		if err != nil || cached == fresh {
+			t.Fatalf("fresh %v: cached %v, %v", fresh, cached, err)
+		}
+		if !inner.aliased {
+			t.Fatal("the alias query never ran")
+		}
+		if slices.ContainsFunc(results, func(r core.Release) bool { return r.Private }) {
+			t.Fatalf("the private alias copy reached the completed results, or a public one was marked private: %v", results)
+		}
+		hinter.calls() // the ask has finished before the reuse
 	}
 	calls := hinter.calls()
-	if len(calls) != 1 || !slices.Equal(calls[0], []string{hintHashShared, hintHashPublic}) {
-		t.Fatalf("asked %v, want one ask with both public hashes", calls)
+	if len(calls) != 2 || !slices.Equal(calls[0], []string{hintHashPublic}) || !slices.Equal(calls[1], []string{hintHashPublic}) {
+		t.Fatalf("asked %v, want only the unrelated public hash, live and on reuse", calls)
+	}
+}
+
+// Each site that folds or drops a copy before the completed results keeps
+// a private copy's hash out of the ask, live and on a cached reuse: the
+// private copies are recorded as results arrive and stored with the cached
+// results. The id collision keeps public A for the id and drops private B,
+// and the alias query then supplies a public B.
+func TestSearchCacheHintsPrivateCopyFoldSites(t *testing.T) {
+	const hashA = "3333333333333333333333333333333333333333"
+	nested := hintTorrent("carrier", "Show.S01E28.2160p.WEB-DL-GRP", "4444444444444444444444444444444444444444", false)
+	nested.Fallbacks = []core.Release{hintTorrent("public", "Show.S01E28.1080p.WEB-DL-PRIV", hintHashShared, true)}
+	for _, tc := range []struct {
+		name             string
+		canonical, alias []core.Release
+		want             []string
+	}{{
+		name: "alias de-duplication by hash",
+		canonical: []core.Release{
+			hintTorrent("a", "Show.1080p.WEB-DL-GRP", hintHashPublic, false),
+			hintTorrent("b-public", "Show.720p.WEB-DL-GRP", hintHashShared, false),
+		},
+		alias: []core.Release{hintTorrent("b-private", "Show.S02E01.1080p.WEB-DL-PRIV", hintHashShared, true)},
+		want:  []string{hintHashPublic},
+	}, {
+		name:      "id collision",
+		canonical: []core.Release{hintTorrent("x", "Show.1080p.WEB-DL-GRP", hashA, false)},
+		alias: []core.Release{
+			hintTorrent("x", "Show.S02E01.1080p.WEB-DL-PRIV", hintHashShared, true),
+			hintTorrent("y", "Show.S02E01.720p.WEB-DL-GRP", hintHashShared, false),
+		},
+		want: []string{hashA},
+	}, {
+		name: "placeholder row",
+		canonical: []core.Release{
+			hintTorrent("placeholder", "No results found", hintHashShared, true),
+			hintTorrent("b-public", "Show.S01E28.720p.WEB-DL-GRP", hintHashShared, false),
+			hintTorrent("a", "Show.S01E28.1080p.WEB-DL-GRP", hintHashPublic, false),
+		},
+		want: []string{hintHashPublic},
+	}, {
+		name: "fallback expansion",
+		canonical: []core.Release{
+			hintTorrent("public", "Show.S01E28.720p.WEB-DL-GRP", hintHashPublic, false),
+			nested,
+			hintTorrent("b-public", "Show.S01E28.720p.HDTV-GRP", hintHashShared, false),
+		},
+		want: []string{hintHashPublic, "4444444444444444444444444444444444444444"},
+	}} {
+		t.Run(tc.name, func(t *testing.T) {
+			inner := &aliasIndexer{canonical: tc.canonical, alias: tc.alias}
+			svc, hinter := newHintSearchService(t, inner)
+			ctx := hintPlaybackCtx(t)
+			for _, fresh := range []bool{true, false} {
+				req := svc.searchRequest(ctx, hintSearchTitle())
+				if _, cached, err := svc.searchWithNumbering(ctx, &req, fresh); err != nil || cached == fresh {
+					t.Fatalf("fresh %v: cached %v, %v", fresh, cached, err)
+				}
+				hinter.calls() // the ask has finished before the reuse
+			}
+			if inner.aliased != (tc.alias != nil) {
+				t.Fatalf("alias query ran %v", inner.aliased)
+			}
+			calls := hinter.calls()
+			if len(calls) != 2 || !slices.Equal(calls[0], tc.want) || !slices.Equal(calls[1], tc.want) {
+				t.Fatalf("asked %v, want %v live and on reuse", calls, tc.want)
+			}
+		})
+	}
+}
+
+// A rescue's ask leaves out the private copies its primary search saw,
+// live and from the rescue cache, also when the rescue added no row: from
+// the cached primary answer, or, when the primary search was incomplete and
+// not cached, from the resolve the two searches belong to.
+func TestSearchCacheHintsRescueKeepsPrimaryPrivacy(t *testing.T) {
+	for _, incomplete := range []bool{false, true} {
+		inner := &gapIndexer{aliasIndexer: &aliasIndexer{canonical: []core.Release{
+			hintTorrent("a", "Show.S01E28.1080p.WEB-DL-GRP", hintHashPublic, false),
+			hintTorrent("b-private", "Show.S01E28.720p.WEB-DL-PRIV", hintHashShared, true),
+		}}, missing: incomplete}
+		svc, hinter := newHintSearchService(t, inner)
+		ctx, _ := core.WithPrivateHashes(hintPlaybackCtx(t)) // as resolve has it
+		req := svc.searchRequest(ctx, hintSearchTitle())
+		if _, _, err := svc.searchWithNumbering(ctx, &req, true); err != nil {
+			t.Fatal(err)
+		}
+		hinter.calls()
+		// The rescue answers only the public copy of B and a new C.
+		inner.mu.Lock()
+		inner.canonical = []core.Release{hintTorrent("b-public", "Show.S01E28.720p.HDTV-GRP", hintHashShared, false), hintTorrent("c", "Show.S01E28.480p.WEB-DL-GRP", hintHashC, false)}
+		inner.mu.Unlock()
+		inner.missing = false
+		rctx := core.WithIndexerPurpose(ctx, core.IndexerPurposeRescue)
+		for _, want := range []string{"live-complete", "cache"} {
+			if _, path := svc.searchRescue(rctx, req); path != want {
+				t.Fatalf("incomplete primary %v: rescue answered from %q, want %q", incomplete, path, want)
+			}
+			hinter.calls()
+		}
+		calls := hinter.calls()
+		if len(calls) != 3 || !slices.Equal(calls[1], []string{hintHashC}) || !slices.Equal(calls[2], []string{hintHashC}) {
+			t.Fatalf("incomplete primary %v: asked %v, want the primary ask, then only C from the rescue, live and cached", incomplete, calls)
+		}
 	}
 }
 

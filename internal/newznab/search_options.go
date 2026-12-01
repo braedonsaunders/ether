@@ -55,8 +55,10 @@ type searchFlight struct {
 	results []core.Release
 	err     error
 	// incomplete records that the leader's request missed part of its
-	// answer (core.NoteSearchIncomplete), set before done closes.
+	// answer (core.NoteSearchIncomplete), and private the private copies it
+	// saw (core.PrivateHashes); both set before done closes.
 	incomplete bool
+	private    []string
 }
 
 type searchSlot struct {
@@ -645,7 +647,8 @@ func (m *Manager) searchClientCoalescedWith(ctx context.Context, cl *Client, req
 // gets the leader's releases and its coverage: it counts as incomplete only
 // when the leader's request missed part of its answer. Its gather is marked
 // as missing part of the search either way, so the shared answer is asked
-// about only by the search that made the request.
+// about only by the search that made the request. The private copies the
+// leader's request saw are noted for the follower too.
 func (g *searchFlights) run(ctx context.Context, key string, arrived func([]core.Release), run func(context.Context) ([]core.Release, error)) ([]core.Release, error) {
 	fg := key + "|fg"
 	key = fg
@@ -668,6 +671,7 @@ func (g *searchFlights) run(ctx context.Context, key string, arrived func([]core
 				if f.incomplete {
 					core.NoteSearchIncomplete(ctx)
 				}
+				core.NotePrivateHashes(ctx, f.private)
 				core.SearchGatherFrom(ctx).MarkIncomplete()
 				out := slices.Clone(f.results)
 				if f.err == nil && arrived != nil && len(out) > 0 {
@@ -686,8 +690,9 @@ func (g *searchFlights) run(ctx context.Context, key string, arrived func([]core
 		g.mu.Unlock()
 		return func() (res []core.Release, err error) {
 			rctx, coverage := core.WithSearchCoverage(ctx)
+			rctx, private := core.WithPrivateHashes(rctx)
 			defer func() {
-				f.results, f.err, f.incomplete = slices.Clone(res), err, coverage.Incomplete()
+				f.results, f.err, f.incomplete, f.private = slices.Clone(res), err, coverage.Incomplete(), private.Hashes()
 				if f.incomplete {
 					core.NoteSearchIncomplete(ctx)
 				}

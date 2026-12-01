@@ -415,3 +415,47 @@ func TestSearchFinishJobKeepsPurposeAndBudget(t *testing.T) {
 		t.Fatalf("spent %v, want one debrid unit from the search's budget", spent)
 	}
 }
+
+// packInner answers an episode search with episode and a season-pack
+// search with packs.
+type packInner struct {
+	fakeInner
+	episode, packs []core.Release
+}
+
+func (p *packInner) Search(_ context.Context, req core.SearchRequest) ([]core.Release, error) {
+	if req.Episode == 0 {
+		return slices.Clone(p.packs), nil
+	}
+	return slices.Clone(p.episode), nil
+}
+
+// A private copy the search drops keeps its hash out of the ask although a
+// public copy of it stays in the results: here a cached season pack that
+// shares its release id replaces it.
+func TestSearchFinishDroppedPrivateCopyNotAsked(t *testing.T) {
+	h := newHarness(t, 1<<20, config.DebridRealDebrid, config.DebridTorBox)
+	hinter := searchOnlyHinter()
+	h.svc.SetCacheHinter(hinter)
+	tb := h.provs["torbox-1"]
+	tb.bulk = true
+	tb.cached[hintHash(3)] = true
+	private := hintRelease("x", 1)
+	private.Private = true
+	pack := hintRelease("x", 3)
+	pack.Info.FullSeason = true
+	inner := &packInner{episode: []core.Release{private, hintRelease("y", 1), hintRelease("z", 2)}, packs: []core.Release{pack}}
+	req := core.SearchRequest{Type: core.TypeEpisode, Title: "Show", Season: 1, Episode: 2, IDs: core.IDs{TMDB: 7}}
+	got, err := NewIndexer(inner, h.svc).Search(purposeCtx(t), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if slices.ContainsFunc(got, func(r core.Release) bool { return r.Private }) || !slices.ContainsFunc(got, func(r core.Release) bool { return r.ID == "y" }) {
+		t.Fatalf("results %v, want the private copy replaced and its public copy kept", got)
+	}
+	h.svc.WaitSearchCacheHints()
+	calls := hinter.searchCalls()
+	if len(calls) != 1 || slices.Contains(askedHashes(calls[0]), hintHash(1)) || !slices.Contains(askedHashes(calls[0]), hintHash(2)) {
+		t.Fatalf("asked %v, want hash 2 and never hash 1", calls)
+	}
+}

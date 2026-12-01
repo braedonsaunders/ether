@@ -121,14 +121,17 @@ is reserved for it, so a later search for that title asks again.
 The request lists at most 100 torrents, in the order the search found them. The
 search ask omits a hash if any torrent copy in the completed results it is
 handed, fallbacks included, is marked private, so `private` is always false
-here. A public result whose private duplicate was discarded before the completed
-results is treated as public, as at Play. `providerKinds` works as above, and a
-lead already known cached does not stop the ask. Reads, plugin calls and writes
-share two seconds from the moment the ask starts. Each plugin's grant further
-caps its own call. The plugin's unit budget for this call follows its deadline
-(10,000 units per second, within the granted budget). For this ask
-`X-Ether-Deadline` carries milliseconds. Positives are kept exactly as above,
-and an answer after the deadline is ignored.
+here. It also omits a hash when any query of the search saw a private copy of it
+that a de-duplication or filter later dropped, including a query answered from
+Ether's search caches, another search's shared indexer request, and, for a
+rescue, the primary search it follows. Play's own ask still reads only the
+results it is handed. `providerKinds` works as above, and a lead already known
+cached does not stop the ask. Reads, plugin calls and writes share two seconds
+from the moment the ask starts. Each plugin's grant further caps its own call.
+The plugin's unit budget for this call follows its deadline (10,000 units per
+second, within the granted budget). For this ask `X-Ether-Deadline` carries
+milliseconds. Positives are kept exactly as above, and an answer after the
+deadline is ignored.
 
 Ether asks a plugin about one title (and episode) at most once in 30 minutes,
 whatever the answer or a timeout, starts at most one such ask per plugin every 5

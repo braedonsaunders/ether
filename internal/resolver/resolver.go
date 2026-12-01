@@ -253,7 +253,11 @@ type searchCacheEntry struct {
 	forgotten bool
 	refreshed time.Time
 	results   []core.Release
-	expires   time.Time
+	// private holds the private copies the search saw
+	// (core.PrivateHashes), some of which a de-duplication may have
+	// dropped from results.
+	private []string
+	expires time.Time
 	// req is the request the results answer, with the enrichment its
 	// writer applied.
 	req core.SearchRequest
@@ -1055,6 +1059,9 @@ func (s *Service) resolve(ctx context.Context, req core.ResolveRequest, profile 
 	// incomplete; nothing found then does not prove the title unavailable.
 	ctx, coverage := core.WithSearchCoverage(ctx)
 	ctx, queryLog := core.WithSearchLog(ctx)
+	// The private copies every search of this resolve saw, so a rescue's
+	// cache-hint ask also leaves out those of the primary search.
+	ctx, _ = core.WithPrivateHashes(ctx)
 	t := req.Title
 	hasExclude := len(req.Exclude) > 0 || len(req.ExcludeReleases) > 0
 	warmKey, shareWarmPick := recentWarmKey(req)
@@ -1901,18 +1908,29 @@ func (s *Service) searchRescue(ctx context.Context, req core.SearchRequest) ([]c
 		return nil, ""
 	}
 	key := searchCacheKey(req) + "|rescue"
+	primaryKey := searchCacheKey(req)
 	s.mu.RLock()
 	e, ok := s.searchCache[key]
+	pe, primaryOK := s.searchCache[primaryKey]
 	s.mu.RUnlock()
+	// prior holds the private copies of the primary search: this resolve's
+	// and the cached primary answer's.
+	prior := core.PrivateHashesFrom(ctx).Hashes()
+	if primaryOK {
+		prior = append(prior, pe.private...)
+	}
 	if !req.Fresh && ok && s.now().Before(e.expires) && e.serves(req) {
 		results := append([]core.Release(nil), e.results...)
 		if rctx, gather, owner := core.WithSearchGather(ctx); owner {
+			core.NotePrivateHashes(rctx, prior)
+			core.NotePrivateHashes(rctx, e.private)
 			s.finishSearch(rctx, req, results, gather)
 		}
 		return results, "cache"
 	}
 	rctx, coverage := core.WithSearchCoverage(ctx)
 	rctx, gather, owner := core.WithSearchGather(rctx)
+	core.NotePrivateHashes(rctx, prior)
 	results, err := rs.SearchRescue(rctx, req)
 	if coverage.Incomplete() {
 		// An indexer was paused or did not answer: whatever came back
@@ -1932,18 +1950,20 @@ func (s *Service) searchRescue(ctx context.Context, req core.SearchRequest) ([]c
 	s.mu.Lock()
 	now := s.now()
 	boundMap(s.searchCache, maxSearchCache, func(e searchCacheEntry) bool { return !now.Before(e.expires) })
-	s.searchCache[key] = searchCacheEntry{results: append([]core.Release(nil), results...), expires: s.now().Add(s.searchTTL()), refreshed: s.now(), req: req}
+	private := gather.PrivateHashes()
+	s.searchCache[key] = searchCacheEntry{results: append([]core.Release(nil), results...), private: private, expires: s.now().Add(s.searchTTL()), refreshed: s.now(), req: req}
 	s.mu.Unlock()
 	// Merge rescued results into the primary search cache entry so Play
-	// Version (Variants) and subsequent resolves see the full candidate set.
-	primaryKey := searchCacheKey(req)
+	// Version (Variants) and subsequent resolves see the full candidate set,
+	// and the rescue's private copies even when it adds no row.
 	s.mu.Lock()
 	if pe, ok := s.searchCache[primaryKey]; ok {
 		extra := novelReleases(pe.results, results)
 		if len(extra) > 0 {
 			pe.results = append(append([]core.Release(nil), pe.results...), extra...)
-			s.searchCache[primaryKey] = pe
 		}
+		pe.private = unionHashes(pe.private, private)
+		s.searchCache[primaryKey] = pe
 	}
 	s.mu.Unlock()
 	s.InvalidateDetailVariants()
@@ -1961,10 +1981,12 @@ func (s *Service) searchSeasonPacks(ctx context.Context, req core.SearchRequest,
 		e, ok := s.searchCache[key]
 		s.mu.RUnlock()
 		if ok && s.now().Before(e.expires) && e.serves(req) {
+			core.NotePrivateHashes(ctx, e.private)
 			return append([]core.Release(nil), e.results...)
 		}
 	}
 	rctx, coverage := core.WithSearchCoverage(ctx)
+	rctx, private := core.WithPrivateHashes(rctx)
 	req.Fresh = fresh
 	results, err := rs.SearchRescue(rctx, req)
 	if err != nil {
@@ -1981,7 +2003,7 @@ func (s *Service) searchSeasonPacks(ctx context.Context, req core.SearchRequest,
 		s.mu.Lock()
 		now := s.now()
 		boundMap(s.searchCache, maxSearchCache, func(e searchCacheEntry) bool { return !now.Before(e.expires) })
-		s.searchCache[key] = searchCacheEntry{results: append([]core.Release(nil), results...), expires: s.now().Add(s.searchTTL()), refreshed: s.now(), req: req}
+		s.searchCache[key] = searchCacheEntry{results: append([]core.Release(nil), results...), private: private.Hashes(), expires: s.now().Add(s.searchTTL()), refreshed: s.now(), req: req}
 		s.mu.Unlock()
 		s.InvalidateDetailVariants()
 	}
@@ -2040,6 +2062,8 @@ func (s *Service) searchCached(ctx context.Context, req core.SearchRequest, fres
 			}
 		}()
 	}
+	// The private copies this query saw, kept with its cached results.
+	ctx, private := core.WithPrivateHashes(ctx)
 	key := searchCacheKey(req)
 	ls, _ := ctx.Value(liveSearchContextKey{}).(*liveSearch)
 	speculative := core.SpeculativeIndexerWork(ctx)
@@ -2079,6 +2103,7 @@ func (s *Service) searchCached(ctx context.Context, req core.SearchRequest, fres
 	s.mu.RUnlock()
 	if ok && !fresh && s.now().Before(e.expires) && e.serves(req) {
 		cachedRes := append([]core.Release(nil), e.results...)
+		core.NotePrivateHashes(ctx, e.private)
 		if ls != nil {
 			s.finishLiveSearch(ls, cachedRes)
 		}
@@ -2145,11 +2170,23 @@ func (s *Service) searchCached(ctx context.Context, req core.SearchRequest, fres
 		}
 		return results, false, nil
 	}
-	s.storeSearchCache(req, results)
+	s.storeSearchCachePrivate(req, results, private.Hashes())
 	if !liveOwnedByBg {
 		s.finishLiveSearch(ls, results)
 	}
 	return results, false, nil
+}
+
+// unionHashes returns a with b's hashes it lacks, sorted.
+func unionHashes(a, b []string) []string {
+	out := slices.Clone(a)
+	for _, h := range b {
+		if !slices.Contains(out, h) {
+			out = append(out, h)
+		}
+	}
+	slices.Sort(out)
+	return out
 }
 
 // rememberSearchResults normalizes a completed fleet answer and writes the
@@ -2195,6 +2232,12 @@ func (s *Service) normalizeSearchResults(req core.SearchRequest, results []core.
 }
 
 func (s *Service) storeSearchCache(req core.SearchRequest, results []core.Release) {
+	s.storeSearchCachePrivate(req, results, nil)
+}
+
+// storeSearchCachePrivate is storeSearchCache with the private copies the
+// search saw (searchCacheEntry.private).
+func (s *Service) storeSearchCachePrivate(req core.SearchRequest, results []core.Release, private []string) {
 	key := searchCacheKey(req)
 	s.mu.Lock()
 	now := s.now()
@@ -2203,7 +2246,7 @@ func (s *Service) storeSearchCache(req core.SearchRequest, results []core.Releas
 	if len(results) == 0 && ttl > freshReleaseCooloff {
 		ttl = freshReleaseCooloff
 	}
-	s.searchCache[key] = searchCacheEntry{results: append([]core.Release(nil), results...), expires: now.Add(ttl), refreshed: now, req: req}
+	s.searchCache[key] = searchCacheEntry{results: append([]core.Release(nil), results...), private: private, expires: now.Add(ttl), refreshed: now, req: req}
 	s.mu.Unlock()
 	s.notifyLiveWaiters(key)
 	s.InvalidateDetailVariants()
