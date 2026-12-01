@@ -547,6 +547,7 @@ func newHarness(t testing.TB, size int, kinds ...string) *harness {
 		}
 		return nil, fmt.Errorf("unknown %s", c.ID)
 	}})
+	t.Cleanup(h.svc.Close)
 	return h
 }
 

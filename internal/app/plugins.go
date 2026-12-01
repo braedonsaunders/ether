@@ -399,6 +399,9 @@ func (a *App) buildPlugins(ctx context.Context, cfg config.Config) (*pluginRunti
 	adapters.AttachMetadata(mgr, a.catalog)
 	adapters.AttachDebrid(mgr, a.debrid)
 	adapters.AttachDebridCacheHints(mgr, a.debrid)
+	// Search-time hint asks stop before the plugin runtimes and the
+	// database close.
+	a.closers = append(a.closers, a.debrid.Close)
 	subtitleProbe := adapters.NewSubtitleProbe(mgr, a.catalog)
 	a.closers = append(a.closers, subtitleProbe.Close)
 	markerCtx, cancelMarkers := context.WithCancel(context.Background())

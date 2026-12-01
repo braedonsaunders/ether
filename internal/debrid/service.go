@@ -96,6 +96,8 @@ type Service struct {
 	// hinter holds the plugins answering which torrents a provider holds
 	// (cache_hints.go); read without s.mu, before the hint deadline starts.
 	hinter atomic.Pointer[CacheHinter]
+	// hintJobs runs the search-time asks in the background.
+	hintJobs hintRunner
 
 	cdnEdges knownCDNEdges
 

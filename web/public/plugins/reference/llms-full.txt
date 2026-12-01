@@ -855,10 +855,9 @@ plugin for Play hints only when its manifest declares `debrid_cache_hints` alone
 among the two hint capabilities. The owner approves `debrid_cache_hints_search`
 when installing the plugin or updating to a version that adds it.
 
-Ether asks once per search for a title, when the search completes and before it
-ranks the results: the queries for the title's other episode numbering and its
-season packs belong to the same search, and results streaming in while indexers
-answer are never asked about. A controlled fan-out with `FirstResults`, a
+Ether asks once per search for a title, when the search completes: the queries
+for the title's other episode numbering and its season packs belong to the same
+search, and results streaming in while indexers answer are never asked about. A controlled fan-out with `FirstResults`, a
 positive `MinResults` or a positive `WaitTimeout` does not ask, even when every
 indexer answers early. A search a viewer started (Play, a detail page, a
 rescue after nothing played) or the owner started in the console asks; a
@@ -870,9 +869,15 @@ again under the limits below, and reads nothing when every search hint plugin
 was asked about the title too recently. When a search finishes, Ether may ask
 about the eligible hashes it received even if an indexer failed or the
 cache-check window expired. When Play starts on a playable result before every
-indexer answered, that search asks nothing: playback starts at once rather than
-wait for the ask. Otherwise the search waits for the answer up to the deadline
-below.
+indexer answered, that search asks nothing.
+
+The search ask is best effort and runs in the background: no search, Play or
+page waits for it. The search that triggers it is ranked with the hints Ether
+already has, so its own response may not carry this ask's marks; a later read
+of the same results (the search cache, the detail page's next refresh, Play or
+a failover) sees them. Ether runs two such asks at a time and holds at most 16
+more, one per title; when they are all taken, a new ask is skipped and nothing
+is reserved for it, so a later search for that title asks again.
 
 The request lists at most 100 torrents, in the order the search found them. The
 search ask omits a hash if any torrent copy in the completed results it is
@@ -880,11 +885,11 @@ handed, fallbacks included, is marked private, so `private` is always false
 here. A public result whose private duplicate was discarded before the completed
 results is treated as public, as at Play. `providerKinds` works as above, and a
 lead already known cached does not stop the ask. Reads, plugin calls and writes
-share two seconds or the caller's remaining time, whichever is shorter. Each
-plugin's grant further caps its own call. The plugin's unit budget for this call
-follows its deadline (10,000 units per second, within the granted budget). For
-this ask `X-Ether-Deadline` carries milliseconds. Positives are kept exactly as
-above, and an answer after the deadline is ignored.
+share two seconds from the moment the ask starts. Each plugin's grant further
+caps its own call. The plugin's unit budget for this call follows its deadline
+(10,000 units per second, within the granted budget). For this ask
+`X-Ether-Deadline` carries milliseconds. Positives are kept exactly as above,
+and an answer after the deadline is ignored.
 
 Ether asks a plugin about one title (and episode) at most once in 30 minutes,
 whatever the answer or a timeout, starts at most one such ask per plugin every 5

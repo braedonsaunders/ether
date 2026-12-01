@@ -45,12 +45,14 @@ func (a *aliasIndexer) FetchNZB(context.Context, core.Release) ([]byte, error) {
 
 // searchHinter records the search-time asks; Play's ask is off. With
 // reserve, a title asked about is not ready again, as the plugin side's
-// 30-minute reservation has it.
+// 30-minute reservation has it. settle waits for the asks in the
+// background.
 type searchHinter struct {
 	mu      sync.Mutex
 	keys    []string
 	asked   [][]string
 	reserve bool
+	settle  func()
 }
 
 func (h *searchHinter) Enabled() bool { return false }
@@ -73,6 +75,9 @@ func (h *searchHinter) SearchCacheHints(_ context.Context, key string, cands []d
 }
 
 func (h *searchHinter) calls() [][]string {
+	if h.settle != nil {
+		h.settle()
+	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return slices.Clone(h.asked)
@@ -92,7 +97,8 @@ func newHintSearchService(t *testing.T, inner core.Indexer) (*Service, *searchHi
 }
 
 // newHintSearchServiceWith is newHintSearchService with hinter attached,
-// none when nil.
+// none when nil. A *searchHinter's calls wait for the asks in the
+// background.
 func newHintSearchServiceWith(t *testing.T, inner core.Indexer, hinter debrid.CacheHinter) *Service {
 	t.Helper()
 	cfg := testCfg()
@@ -101,6 +107,10 @@ func newHintSearchServiceWith(t *testing.T, inner core.Indexer, hinter debrid.Ca
 	dsvc := debrid.NewService(cfg.Debrid, debrid.Options{Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 		NewProvider: func(config.DebridProvider, debrid.ProviderOptions) (debrid.Provider, error) { return rd, nil }})
 	dsvc.SetCacheHinter(hinter)
+	t.Cleanup(dsvc.Close)
+	if h, ok := hinter.(*searchHinter); ok {
+		h.settle = dsvc.WaitSearchCacheHints
+	}
 	svc := New(debrid.NewIndexer(inner, dsvc), nil, nil, cfg, Options{EpisodeNumbering: func(context.Context, core.SearchRequest, bool) (core.ReleaseNumbering, error) {
 		return core.ReleaseNumbering{Aliases: []core.EpisodeNumber{{Season: 2, Episode: 1}}}, nil
 	}})
@@ -223,4 +233,53 @@ func TestSearchCacheHintsAskOnRescueReuse(t *testing.T) {
 	if _, path := svc.searchRescue(ctx, req); path != "cache" || len(hinter.calls()) != 2 {
 		t.Fatalf("a cached rescue within the reservation asked (%d asks, from %q)", len(hinter.calls()), path)
 	}
+}
+
+// blockedHinter is a searchHinter whose plugin stays blocked until release
+// is closed (or its deadline ends).
+type blockedHinter struct {
+	searchHinter
+	entered, exited, release chan struct{}
+}
+
+func (h *blockedHinter) SearchCacheHints(ctx context.Context, key string, cands []debrid.CacheHintCandidate, found func(map[string][]string)) {
+	defer func() { h.exited <- struct{}{} }()
+	h.searchHinter.SearchCacheHints(ctx, key, cands, found)
+	h.entered <- struct{}{}
+	select {
+	case <-h.release:
+	case <-ctx.Done():
+	}
+}
+
+// A fresh search, a search reused from the cache and a Play all return
+// while the search-time plugin is still blocked: the ask runs in the
+// background and nobody waits for it.
+func TestSearchCacheHintsNeverWait(t *testing.T) {
+	inner := &aliasIndexer{canonical: episodeTorrents()}
+	hinter := &blockedHinter{entered: make(chan struct{}, 4), exited: make(chan struct{}, 4), release: make(chan struct{})}
+	svc := newHintSearchServiceWith(t, inner, hinter)
+	ctx := hintPlaybackCtx(t)
+	blocked := func(step string) {
+		t.Helper()
+		select {
+		case <-hinter.exited:
+			t.Fatalf("%s waited for the plugin", step)
+		default:
+		}
+	}
+	for _, fresh := range []bool{true, false} {
+		req := svc.searchRequest(ctx, hintSearchTitle())
+		if _, cached, err := svc.searchWithNumbering(ctx, &req, fresh); err != nil || cached == fresh {
+			t.Fatalf("fresh %v: cached %v, %v", fresh, cached, err)
+		}
+		if fresh {
+			<-hinter.entered
+		}
+		blocked(map[bool]string{true: "the fresh search", false: "the reused search"}[fresh])
+	}
+	_, _ = svc.Resolve(ctx, core.ResolveRequest{Title: hintSearchTitle(), Client: webCaps()})
+	blocked("Play")
+	close(hinter.release)
+	<-hinter.exited
 }

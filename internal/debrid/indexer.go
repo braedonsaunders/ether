@@ -659,8 +659,9 @@ func (x *Indexer) SearchRescue(ctx context.Context, req core.SearchRequest) ([]c
 // indexer did not answer or the cache-check window expired. A gather
 // missing part of the search (an early Play start, another search's shared
 // indexer answer), or a purpose that does not ask
-// (core.CacheHintSearchPurpose), asks nothing. It waits for the answer up
-// to the ask's 2 s, bounded by ctx; later answers are discarded.
+// (core.CacheHintSearchPurpose), asks nothing. It does not wait: the ask
+// runs in the background (AskSearchCacheHints) and its hints are seen by
+// later reads.
 func (x *Indexer) FinishSearch(ctx context.Context, req core.SearchRequest, rels []core.Release, gather *core.SearchGather) {
 	if x.svc == nil || gather.Incomplete() {
 		return

@@ -52,6 +52,10 @@ const (
 	// maxSearchCacheHintTorrents is the most torrents a search-time ask
 	// names.
 	maxSearchCacheHintTorrents = 100
+	// searchHintWorkers run the search-time asks; searchHintQueue more
+	// wait. An ask that finds the queue full is dropped.
+	searchHintWorkers = 2
+	searchHintQueue   = 16
 )
 
 // SetCacheHinter attaches the cache-hint sources; nil detaches them.
@@ -129,10 +133,17 @@ func (x *Indexer) askCacheHints(ctx context.Context, out []core.Release) {
 // rels, fallbacks included, is marked private, wherever that copy comes.
 // key names the title (and episode); without one, or when no source would
 // be asked about it now, nothing is read or asked. A lead known cached
-// does not end the round. One searchCacheHintDeadline, bounded by ctx,
-// covers the reads, the ask and the writes, as on Play: each positive for
-// a pair it asked about goes through ApplyHints as it arrives, and nothing
-// is written after the deadline. The caller decides when a search asks.
+// does not end the round. The caller decides when a search asks.
+//
+// It only picks the hashes and hands the ask to the background runner,
+// then returns: the caller never waits, and its results are ranked with
+// the hints already known. The ask runs on the service's own context,
+// with ctx's purpose and background budget but not its cancellation; one
+// searchCacheHintDeadline covers the reads, the ask and the writes, as on
+// Play: each positive for a pair it asked about goes through ApplyHints as
+// it arrives, for later reads to see, and nothing is written after the
+// deadline. An ask for a key already queued or running, or one that finds
+// the queue full or the service closed, is dropped and reserves nothing.
 func (s *Service) AskSearchCacheHints(ctx context.Context, rels []core.Release, key string) {
 	if len(rels) == 0 || key == "" || ctx.Err() != nil || !s.Enabled() {
 		return
@@ -169,19 +180,131 @@ func (s *Service) AskSearchCacheHints(ctx context.Context, rels []core.Release, 
 	if len(all) == 0 {
 		return
 	}
-	s.askHints(ctx, searchCacheHintDeadline, "", all, func(ctx context.Context, cands []CacheHintCandidate, found func(map[string][]string)) {
-		h.SearchCacheHints(ctx, key, cands, found)
+	s.hintJobs.enqueue(ctx, key, func(ctx context.Context) {
+		if !h.SearchReady(key) {
+			return
+		}
+		s.askHints(ctx, searchCacheHintDeadline, "", all, func(ctx context.Context, cands []CacheHintCandidate, found func(map[string][]string)) {
+			h.SearchCacheHints(ctx, key, cands, found)
+		})()
 	})
+}
+
+// Close stops the search-time asks: queued ones are dropped, running ones
+// cancelled and waited for. It is safe to call more than once.
+func (s *Service) Close() { s.hintJobs.close() }
+
+// WaitSearchCacheHints blocks until no search-time ask is queued or
+// running, or the service is closed, so a test can look at an ask's
+// effect.
+func (s *Service) WaitSearchCacheHints() { s.hintJobs.wait() }
+
+// hintRunner runs the search-time asks: searchHintWorkers at a time,
+// searchHintQueue more waiting, at most one queued or running per key. Its
+// workers start with the first ask.
+type hintRunner struct {
+	mu     sync.Mutex
+	idle   sync.Cond
+	ctx    context.Context
+	cancel context.CancelFunc
+	jobs   chan hintJob
+	keys   map[string]bool // queued or running
+	closed bool
+	wg     sync.WaitGroup
+}
+
+type hintJob struct {
+	key string
+	src context.Context // the purpose and budget the ask runs with
+	run func(context.Context)
+}
+
+// enqueue hands run to a worker, unless key is already queued or running,
+// the queue is full or the runner closed.
+func (r *hintRunner) enqueue(src context.Context, key string, run func(context.Context)) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed || r.keys[key] {
+		return
+	}
+	if r.jobs == nil {
+		r.ctx, r.cancel = context.WithCancel(context.Background())
+		r.jobs = make(chan hintJob, searchHintQueue)
+		r.keys = map[string]bool{}
+		r.idle.L = &r.mu
+		for range searchHintWorkers {
+			r.wg.Add(1)
+			go r.work()
+		}
+	}
+	select {
+	case r.jobs <- hintJob{key: key, src: src, run: run}:
+		r.keys[key] = true
+	default:
+	}
+}
+
+func (r *hintRunner) work() {
+	defer r.wg.Done()
+	for {
+		select {
+		case <-r.ctx.Done():
+			return
+		case j := <-r.jobs:
+			if r.ctx.Err() == nil {
+				j.run(core.InheritBackground(core.InheritIndexerPurpose(r.ctx, j.src), j.src))
+			}
+			r.mu.Lock()
+			delete(r.keys, j.key)
+			if len(r.keys) == 0 {
+				r.idle.Broadcast()
+			}
+			r.mu.Unlock()
+		}
+	}
+}
+
+func (r *hintRunner) close() {
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return
+	}
+	r.closed = true
+	if r.idle.L != nil {
+		r.idle.Broadcast()
+	}
+	cancel := r.cancel
+	r.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	r.wg.Wait()
+}
+
+func (r *hintRunner) wait() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for len(r.keys) > 0 && !r.closed {
+		r.idle.Wait()
+	}
 }
 
 // askHints is one round under deadline: the reads (cacheHintCandidates with
 // lead), the ask and the writes. A read still blocked at the deadline ends
-// the round.
-func (s *Service) askHints(ctx context.Context, deadline time.Duration, lead string, all []CacheHintCandidate, ask func(context.Context, []CacheHintCandidate, func(map[string][]string))) {
+// the round. The returned wait blocks until the round's reads and ask have
+// returned, which may be after the round ended.
+func (s *Service) askHints(ctx context.Context, deadline time.Duration, lead string, all []CacheHintCandidate, ask func(context.Context, []CacheHintCandidate, func(map[string][]string))) (wait func()) {
 	hctx, cancel := context.WithTimeout(ctx, deadline)
 	defer cancel()
+	var wg sync.WaitGroup
+	wait = wg.Wait
 	read := make(chan []CacheHintCandidate, 1)
-	go func() { read <- s.cacheHintCandidates(hctx, lead, all) }()
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		read <- s.cacheHintCandidates(hctx, lead, all)
+	}()
 	var cands []CacheHintCandidate
 	select {
 	case cands = <-read:
@@ -225,7 +348,9 @@ func (s *Service) askHints(ctx context.Context, deadline time.Duration, lead str
 		}
 	}
 	done := make(chan struct{})
+	wg.Add(1)
 	go func() {
+		defer wg.Done()
 		defer close(done)
 		ask(hctx, slices.Clone(cands), found)
 	}()
@@ -236,6 +361,7 @@ func (s *Service) askHints(ctx context.Context, deadline time.Duration, lead str
 	mu.Lock()
 	open = false
 	mu.Unlock()
+	return
 }
 
 // cacheHintCandidates does the reads before an ask: nil when the lead is

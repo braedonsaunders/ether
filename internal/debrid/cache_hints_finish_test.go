@@ -2,6 +2,7 @@ package debrid
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -86,6 +87,7 @@ func TestSearchFinishAsksOnceAtCompletion(t *testing.T) {
 	if _, err := NewIndexer(inner, h.svc).SearchWith(purposeCtx(t), finishReq, func([]core.Release) { arrivals++ }); err != nil {
 		t.Fatal(err)
 	}
+	h.svc.WaitSearchCacheHints()
 	calls := hinter.searchCalls()
 	if arrivals != 2 || len(calls) != 1 {
 		t.Fatalf("%d arrivals, %d asks; want 2 arrivals and one ask", arrivals, len(calls))
@@ -109,6 +111,7 @@ func TestSearchFinishOwnerAndCompleteness(t *testing.T) {
 	if _, err := idx.Search(ctx, finishReq); err != nil {
 		t.Fatal(err)
 	}
+	h.svc.WaitSearchCacheHints()
 	if n := len(hinter.searchCalls()); n != 0 {
 		t.Fatalf("an inner query asked %d times", n)
 	}
@@ -117,6 +120,7 @@ func TestSearchFinishOwnerAndCompleteness(t *testing.T) {
 	if _, err := idx.Search(ctx, finishReq); err != nil {
 		t.Fatal(err)
 	}
+	h.svc.WaitSearchCacheHints()
 	if n := len(hinter.searchCalls()); n != 1 || !coverage.Incomplete() {
 		t.Fatalf("a search missing an indexer asked %d times (coverage incomplete %v), want once", n, coverage.Incomplete())
 	}
@@ -124,6 +128,7 @@ func TestSearchFinishOwnerAndCompleteness(t *testing.T) {
 	if _, err := idx.Search(purposeCtx(t), finishReq); err != nil {
 		t.Fatal(err)
 	}
+	h.svc.WaitSearchCacheHints()
 	if n := len(hinter.searchCalls()); n != 1 {
 		t.Fatalf("a search on a shared indexer answer asked (%d asks in all)", n)
 	}
@@ -145,9 +150,11 @@ func TestSearchFinishAsksAfterCacheCheckWindow(t *testing.T) {
 		if !coverage.Incomplete() {
 			t.Fatal("the expired cache-check window left the search complete")
 		}
+		h.svc.WaitSearchCacheHints()
 		if n := len(hinter.searchCalls()); n != 1 {
 			t.Fatalf("asked %d times after the window expired, want once", n)
 		}
+		h.svc.Close() // its workers started in the bubble
 	})
 }
 
@@ -170,6 +177,7 @@ func TestSearchFinishControlledAndRescue(t *testing.T) {
 	if _, err := idx.SearchWithOptions(purposeCtx(t), finishReq, core.IndexerSearchOptions{}); err != nil {
 		t.Fatal(err)
 	}
+	h.svc.WaitSearchCacheHints()
 	if n := len(hinter.searchCalls()); n != 0 || polls != 1 {
 		t.Fatalf("bounded searches and polls asked %d times (%d polls)", n, polls)
 	}
@@ -177,12 +185,14 @@ func TestSearchFinishControlledAndRescue(t *testing.T) {
 	if _, err := idx.SearchWithOptions(purposeCtx(t), finishReq, core.IndexerSearchOptions{}); err != nil {
 		t.Fatal(err)
 	}
+	h.svc.WaitSearchCacheHints()
 	if n := len(hinter.searchCalls()); n != 1 {
 		t.Fatalf("a completed controlled search asked %d times, want 1", n)
 	}
 	if _, err := idx.SearchRescue(core.WithIndexerPurpose(t.Context(), core.IndexerPurposeRescue), finishReq); err != nil {
 		t.Fatal(err)
 	}
+	h.svc.WaitSearchCacheHints()
 	if n := len(hinter.searchCalls()); n != 2 {
 		t.Fatalf("rescue asked %d times in all, want 2", n)
 	}
@@ -199,12 +209,14 @@ func TestSearchFinishPlainFallbackKeepsBounds(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	h.svc.WaitSearchCacheHints()
 	if n := len(hinter.searchCalls()); n != 0 {
 		t.Fatalf("bounded plain searches asked %d times", n)
 	}
 	if _, err := idx.SearchWithOptions(purposeCtx(t), finishReq, core.IndexerSearchOptions{}); err != nil {
 		t.Fatal(err)
 	}
+	h.svc.WaitSearchCacheHints()
 	if n := len(hinter.searchCalls()); n != 1 {
 		t.Fatalf("an unbounded plain search asked %d times, want once", n)
 	}
@@ -252,44 +264,154 @@ func TestSearchFinishPurposes(t *testing.T) {
 		if _, err := NewIndexer(&gatherInner{final: []core.Release{hintRelease("r1", 1)}}, h.svc).Search(ctx, finishReq); err != nil {
 			t.Fatal(err)
 		}
+		h.svc.WaitSearchCacheHints()
 		if asked := len(hinter.searchCalls()) > 0; asked != tc.ask {
 			t.Errorf("%s (budget %s): asked %v, want %v", tc.purpose, tc.budget, asked, tc.ask)
 		}
 	}
 }
 
-// The search waits for the answer, within the caller's time, and ranks
-// with it: a torrent hinted cached moves ahead. A caller with less time
-// than the ask's 2 s is not held past its own deadline.
-func TestSearchFinishWaitsWithinCallerTime(t *testing.T) {
+// The search never waits for the ask: it returns while the plugin is still
+// blocked, ranked with the hints already known, and a hint that arrives
+// later ranks on the next read. Close cancels a running ask and returns
+// only once the plugin has exited, and what it says after that is
+// discarded.
+func TestSearchFinishDoesNotWait(t *testing.T) {
 	h, hinter := newFinishHarness(t)
+	entered, release, exited := make(chan struct{}, 4), make(chan struct{}), make(chan struct{}, 4)
 	hinter.searchAnswer = func(ctx context.Context, _ []CacheHintCandidate, found func(map[string][]string)) {
+		defer func() { exited <- struct{}{} }()
+		entered <- struct{}{}
 		select {
-		case <-time.After(100 * time.Millisecond):
+		case <-release:
 			found(map[string][]string{hintHash(2): {config.DebridRealDebrid}})
 		case <-ctx.Done():
+			found(map[string][]string{hintHash(1): {config.DebridRealDebrid}})
 		}
 	}
-	inner := &gatherInner{final: []core.Release{hintRelease("r1", 1), hintRelease("r2", 2)}}
-	got, err := NewIndexer(inner, h.svc).Search(purposeCtx(t), finishReq)
+	idx := NewIndexer(&gatherInner{final: []core.Release{hintRelease("r1", 1), hintRelease("r2", 2)}}, h.svc)
+	ids := func(rels []core.Release) []string {
+		var out []string
+		for _, r := range rels {
+			out = append(out, r.ID)
+		}
+		return out
+	}
+	got, err := idx.Search(purposeCtx(t), finishReq)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(got) != 2 || got[0].ID != "r2" {
-		var ids []string
-		for _, r := range got {
-			ids = append(ids, r.ID)
-		}
-		t.Fatalf("ranked %v, want the hinted torrent first", ids)
+	<-entered
+	select {
+	case <-exited:
+		t.Fatal("the plugin returned before it was released")
+	default:
 	}
-	hinter.searchAnswer = func(ctx context.Context, _ []CacheHintCandidate, _ func(map[string][]string)) { <-ctx.Done() }
-	ctx, cancel := context.WithTimeout(purposeCtx(t), 300*time.Millisecond)
-	defer cancel()
-	start := time.Now()
-	if _, err := NewIndexer(&gatherInner{final: []core.Release{hintRelease("r3", 3)}}, h.svc).Search(ctx, finishReq); err != nil {
+	if !slices.Equal(ids(got), []string{"r1", "r2"}) {
+		t.Fatalf("ranked %v while the ask was running, want the order known before it", ids(got))
+	}
+	close(release)
+	h.svc.WaitSearchCacheHints()
+	<-exited
+	if got, err = idx.Search(purposeCtx(t), finishReq); err != nil || !slices.Equal(ids(got), []string{"r2", "r1"}) {
+		t.Fatalf("next read ranked %v (%v), want the hinted torrent first", ids(got), err)
+	}
+	h.svc.WaitSearchCacheHints()
+	<-entered
+	<-exited
+
+	release = make(chan struct{}) // never released
+	if _, err := idx.Search(purposeCtx(t), core.SearchRequest{Type: core.TypeMovie, Title: "Other", Year: 2002}); err != nil {
 		t.Fatal(err)
 	}
-	if took := time.Since(start); took > time.Second {
-		t.Fatalf("search held %v past the caller's 300 ms", took)
+	<-entered
+	h.svc.Close()
+	select {
+	case <-exited:
+	default:
+		t.Fatal("Close returned before the plugin exited")
+	}
+	if h.svc.KnownCached(hintHash(1)) {
+		t.Fatal("an answer after Close was recorded")
+	}
+	h.svc.Close() // again
+}
+
+// At most searchHintWorkers asks run and searchHintQueue wait; one more is
+// dropped before the plugin side sees it, so nothing is claimed for its
+// title, and a later search asks about it. An ask for a title already
+// queued or running is dropped the same way.
+func TestSearchFinishQueueFullDropsAsk(t *testing.T) {
+	h, hinter := newFinishHarness(t)
+	entered, release := make(chan struct{}, searchHintWorkers+searchHintQueue+1), make(chan struct{})
+	hinter.searchAnswer = func(ctx context.Context, _ []CacheHintCandidate, _ func(map[string][]string)) {
+		entered <- struct{}{}
+		select {
+		case <-release:
+		case <-ctx.Done():
+		}
+	}
+	rels := []core.Release{hintRelease("r1", 1)}
+	for i := range searchHintWorkers {
+		h.svc.AskSearchCacheHints(purposeCtx(t), rels, fmt.Sprint("running:", i))
+	}
+	for range searchHintWorkers {
+		<-entered
+	}
+	for i := range searchHintQueue {
+		h.svc.AskSearchCacheHints(purposeCtx(t), rels, fmt.Sprint("queued:", i))
+	}
+	h.svc.AskSearchCacheHints(purposeCtx(t), rels, "queued:0") // already queued
+	h.svc.AskSearchCacheHints(purposeCtx(t), rels, "dropped")
+	close(release)
+	h.svc.WaitSearchCacheHints()
+	hinter.searchMu.Lock()
+	keys := slices.Clone(hinter.keys)
+	hinter.searchMu.Unlock()
+	if len(keys) != searchHintWorkers+searchHintQueue || slices.Contains(keys, "dropped") {
+		t.Fatalf("asked about %v, want the %d running and queued titles only", keys, searchHintWorkers+searchHintQueue)
+	}
+	h.svc.AskSearchCacheHints(purposeCtx(t), rels, "dropped")
+	h.svc.WaitSearchCacheHints()
+	if n := len(hinter.searchCalls()); n != searchHintWorkers+searchHintQueue+1 {
+		t.Fatalf("the dropped title was not asked about later (%d asks)", n)
+	}
+}
+
+// The ask runs on the service's context with the search's purpose and its
+// quota budget (a warm-up still pays for each plugin it asks), within the
+// ask's 2 s, and the caller's cancellation does not reach it.
+func TestSearchFinishJobKeepsPurposeAndBudget(t *testing.T) {
+	h, hinter := newFinishHarness(t)
+	var spent []string
+	budget := func(_ context.Context, resource, source string, n int64) error {
+		spent = append(spent, fmt.Sprint(resource, ":", source, ":", n))
+		return nil
+	}
+	var purpose string
+	var quota bool
+	var left time.Duration
+	var cancelled error
+	hinter.searchAnswer = func(ctx context.Context, _ []CacheHintCandidate, _ func(map[string][]string)) {
+		purpose, quota, cancelled = core.IndexerPurpose(ctx), core.HasQuotaBudget(ctx), ctx.Err()
+		if dl, ok := ctx.Deadline(); ok {
+			left = time.Until(dl)
+		}
+		_ = core.SpendBackground(ctx, "debrid", "p", 1)
+	}
+	ctx, cancel := context.WithCancel(core.WithQuotaBudget(core.WithIndexerPurpose(t.Context(), core.IndexerPurposeWarmup), budget))
+	if _, err := NewIndexer(&gatherInner{final: []core.Release{hintRelease("r1", 1)}}, h.svc).Search(ctx, finishReq); err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	h.svc.WaitSearchCacheHints()
+	if len(hinter.searchCalls()) != 1 || purpose != core.IndexerPurposeWarmup || !quota || cancelled != nil {
+		t.Fatalf("asked %d times with purpose %q, quota budget %v, err %v", len(hinter.searchCalls()), purpose, quota, cancelled)
+	}
+	if left <= 0 || left > searchCacheHintDeadline {
+		t.Fatalf("the ask had %v, want at most %v", left, searchCacheHintDeadline)
+	}
+	if fmt.Sprint(spent) != "[debrid:p:1]" {
+		t.Fatalf("spent %v, want one debrid unit from the search's budget", spent)
 	}
 }

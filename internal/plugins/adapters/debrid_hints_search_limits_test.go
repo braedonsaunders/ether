@@ -137,8 +137,11 @@ func TestDebridCacheHintsSearchReadyFollowsReservations(t *testing.T) {
 	caller := &searchCaller{}
 	clock := &fakeClock{t: time.Unix(1_800_000_000, 0)}
 	h := newSearchHints(caller, clock, "p")
-	if !h.SearchReady("movie:1") || !h.SearchReady("movie:1") {
+	if !h.SearchReady("movie:1") {
 		t.Fatal("not ready before any ask")
+	}
+	if !h.SearchReady("movie:1") {
+		t.Fatal("a readiness check claimed the plugin")
 	}
 	h.askSearch(t, "movie:1")
 	clock.add(searchHintSpacing)

@@ -79,6 +79,7 @@ func TestSearchCacheHintsNeverSendPrivateCopy(t *testing.T) {
 	withFallback.Fallbacks = []core.Release{privateCopy("r2-private", 2)}
 	rels := []core.Release{hintRelease("r1", 1), hintRelease("r2", 2), withFallback, privateCopy("r1-private", 1), hintRelease("r4", 4)}
 	h.svc.AskSearchCacheHints(t.Context(), rels, "movie:1")
+	h.svc.WaitSearchCacheHints()
 	calls := hinter.searchCalls()
 	if len(calls) != 1 || !slices.Equal(askedHashes(calls[0]), []string{hintHash(3), hintHash(4)}) {
 		t.Fatalf("asked %v, want only the hashes without a private copy", calls)
@@ -106,6 +107,7 @@ func TestSearchCacheHintsPrivateFallbackAfterCapSuppressesPublic(t *testing.T) {
 	}
 	rels[110].Fallbacks = []core.Release{privateCopy("r1-private", 1)}
 	h.svc.AskSearchCacheHints(t.Context(), rels, "movie:1")
+	h.svc.WaitSearchCacheHints()
 	calls := hinter.searchCalls()
 	if len(calls) != 1 || len(calls[0]) != maxSearchCacheHintTorrents {
 		t.Fatalf("asked %+v, want one ask of %d", calls, maxSearchCacheHintTorrents)
@@ -127,6 +129,7 @@ func TestSearchCacheHintsNotReadyReadsNothing(t *testing.T) {
 	held := time.AfterFunc(time.Second, h.svc.knownMu.Unlock)
 	start := time.Now()
 	h.svc.AskSearchCacheHints(t.Context(), []core.Release{hintRelease("r1", 1)}, "movie:1")
+	h.svc.WaitSearchCacheHints()
 	took := time.Since(start)
 	if held.Stop() {
 		h.svc.knownMu.Unlock()
@@ -156,6 +159,7 @@ func TestSearchCacheHintsCapAndOrder(t *testing.T) {
 		rels = append(rels, r, r) // every result twice
 	}
 	h.svc.AskSearchCacheHints(t.Context(), rels, "movie:1")
+	h.svc.WaitSearchCacheHints()
 	calls := hinter.searchCalls()
 	if len(calls) != 1 || len(calls[0]) != 100 {
 		t.Fatalf("asked %+v", calls)
@@ -192,6 +196,7 @@ func TestSearchCacheHintsAskEveryEligibleHash(t *testing.T) {
 	}
 	h.svc.SetCacheHinter(hinter)
 	h.svc.AskSearchCacheHints(t.Context(), []core.Release{hintRelease("r1", 1), hintRelease("r2", 2), hintRelease("r3", 3)}, "movie:1")
+	h.svc.WaitSearchCacheHints()
 	calls := hinter.searchCalls()
 	want := []CacheHintCandidate{
 		{InfoHash: hintHash(1), ProviderKinds: []string{config.DebridRealDebrid}},
@@ -226,14 +231,13 @@ func TestSearchCacheHintsAskEveryEligibleHash(t *testing.T) {
 	}
 }
 
-// One 2 s budget, bounded by the caller's context, covers the ask: an
-// answer in time counts, the caller never waits for a source that ignores
-// the deadline, and what it says late writes nothing.
+// One 2 s budget, from the service's own context, covers the ask in the
+// background: an answer in time counts, what a source that outlives the
+// deadline says late writes nothing, and the caller's own cancellation or
+// deadline does not end the ask.
 func TestSearchCacheHintsDeadline(t *testing.T) {
 	t.Run("own budget", func(t *testing.T) {
 		h := newHarness(t, 1<<20, config.DebridRealDebrid)
-		release := make(chan struct{})
-		lateDone := make(chan struct{})
 		var deadline time.Duration
 		hinter := searchOnlyHinter()
 		hinter.searchAnswer = func(ctx context.Context, _ []CacheHintCandidate, found func(map[string][]string)) {
@@ -241,19 +245,12 @@ func TestSearchCacheHintsDeadline(t *testing.T) {
 				deadline = time.Until(dl)
 			}
 			found(map[string][]string{hintHash(1): {config.DebridRealDebrid}})
-			<-release // ignores its deadline
+			<-ctx.Done()
 			found(map[string][]string{hintHash(2): {config.DebridRealDebrid}})
-			close(lateDone)
 		}
 		h.svc.SetCacheHinter(hinter)
-		start := time.Now()
 		h.svc.AskSearchCacheHints(t.Context(), []core.Release{hintRelease("r1", 1), hintRelease("r2", 2)}, "movie:1")
-		took := time.Since(start)
-		close(release)
-		<-lateDone
-		if took < searchCacheHintDeadline-100*time.Millisecond || took > searchCacheHintDeadline+300*time.Millisecond {
-			t.Fatalf("returned after %v, want the %v budget", took, searchCacheHintDeadline)
-		}
+		h.svc.WaitSearchCacheHints()
 		if deadline <= 1500*time.Millisecond || deadline > searchCacheHintDeadline {
 			t.Fatalf("source got %v, want close to %v", deadline, searchCacheHintDeadline)
 		}
@@ -267,14 +264,22 @@ func TestSearchCacheHintsDeadline(t *testing.T) {
 	t.Run("caller's deadline", func(t *testing.T) {
 		h := newHarness(t, 1<<20, config.DebridRealDebrid)
 		hinter := searchOnlyHinter()
-		hinter.searchAnswer = func(ctx context.Context, _ []CacheHintCandidate, _ func(map[string][]string)) { <-ctx.Done() }
+		release := make(chan struct{})
+		hinter.searchAnswer = func(ctx context.Context, _ []CacheHintCandidate, found func(map[string][]string)) {
+			select {
+			case <-release:
+				found(map[string][]string{hintHash(1): {config.DebridRealDebrid}})
+			case <-ctx.Done():
+			}
+		}
 		h.svc.SetCacheHinter(hinter)
-		ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
-		defer cancel()
-		start := time.Now()
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 		h.svc.AskSearchCacheHints(ctx, []core.Release{hintRelease("r1", 1)}, "movie:1")
-		if took := time.Since(start); took > 500*time.Millisecond {
-			t.Fatalf("waited %v past the caller's deadline", took)
+		cancel()
+		close(release)
+		h.svc.WaitSearchCacheHints()
+		if !h.svc.KnownCached(hintHash(1)) {
+			t.Fatal("the caller's cancellation ended the ask")
 		}
 	})
 }
@@ -289,6 +294,7 @@ func TestSearchCacheHintsNeedSearchConsent(t *testing.T) {
 		hinter := &fakeHinter{}
 		h.svc.SetCacheHinter(hinter)
 		h.svc.AskSearchCacheHints(t.Context(), rels, "movie:1")
+		h.svc.WaitSearchCacheHints()
 		if n := len(hinter.calls()); n != 0 {
 			t.Fatalf("a Play-only source was asked %d times at search", n)
 		}
@@ -299,6 +305,7 @@ func TestSearchCacheHintsNeedSearchConsent(t *testing.T) {
 		hinter.searchOff = true
 		h.svc.SetCacheHinter(hinter)
 		h.svc.AskSearchCacheHints(t.Context(), rels, "movie:1")
+		h.svc.WaitSearchCacheHints()
 		if n := len(hinter.searchCalls()); n != 0 {
 			t.Fatalf("asked %d times with no search source enabled", n)
 		}
@@ -308,6 +315,7 @@ func TestSearchCacheHintsNeedSearchConsent(t *testing.T) {
 		hinter := searchOnlyHinter()
 		h.svc.SetCacheHinter(hinter)
 		h.svc.AskSearchCacheHints(t.Context(), rels, "")
+		h.svc.WaitSearchCacheHints()
 		if n := len(hinter.searchCalls()); n != 0 {
 			t.Fatalf("asked %d times without a title key", n)
 		}
@@ -335,6 +343,7 @@ func TestSearchCacheHintsNeedSearchConsent(t *testing.T) {
 		hinter := searchOnlyHinter()
 		h.svc.SetCacheHinter(hinter)
 		h.svc.AskSearchCacheHints(t.Context(), rels, "episode:1:2:3")
+		h.svc.WaitSearchCacheHints()
 		hinter.searchMu.Lock()
 		keys := slices.Clone(hinter.keys)
 		hinter.searchMu.Unlock()

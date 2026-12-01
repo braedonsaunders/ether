@@ -102,9 +102,14 @@ func MeteredUsenetBody(ctx context.Context) bool { return ctx.Value(meteredUsene
 
 // InheritBackground carries admission policy into a shared worker whose lifetime
 // belongs to the engine, without tying that worker to one waiter's cancellation.
+// A quota-bearing budget (WithQuotaBudget) stays one.
 func InheritBackground(dst, src context.Context) context.Context {
 	if b, ok := src.Value(backgroundBudgetKey{}).(BackgroundBudget); ok {
-		dst = WithBackgroundBudget(dst, b)
+		if HasQuotaBudget(src) {
+			dst = WithQuotaBudget(dst, b)
+		} else {
+			dst = WithBackgroundBudget(dst, b)
+		}
 		dst = WithForegroundReserve(dst, ForegroundReserve(src))
 		if MeteredUsenetBody(src) {
 			dst = WithMeteredUsenetBody(dst)
