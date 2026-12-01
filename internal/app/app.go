@@ -341,6 +341,8 @@ type App struct {
 	// start; boundNow is set when this start bound the front door.
 	restored *backup.Report
 	boundNow bool
+	// dumpImported is set when this start imported a restored dump.
+	dumpImported bool
 	// readPending reads the restore record (backup.ReadPending when nil).
 	readPending func(dataDir string) (*backup.Pending, error)
 	// integrity is the database's last integrity check (SQLite).
@@ -582,6 +584,10 @@ func New(ctx context.Context, opts Options) (_ *App, err error) {
 	a.initEventBus()
 	// A restored PostgreSQL-style bundle leaves a logical dump to import.
 	if err := a.importRestoredDump(ctx); err != nil {
+		a.Close()
+		return nil, err
+	}
+	if err := a.revokeRestoredOwnerAPI(ctx); err != nil {
 		a.Close()
 		return nil, err
 	}

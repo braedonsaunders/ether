@@ -1125,7 +1125,7 @@ func ImportPending(ctx context.Context, db *sql.DB, dataDir string) (bool, error
 	if e != nil {
 		return false, e
 	}
-	e = store.ImportLogical(ctx, db, f)
+	e = store.ImportLogical(store.WithBackupRestore(ctx), db, f)
 	f.Close()
 	if e != nil {
 		if errors.Is(e, store.ErrNotEmpty) {
