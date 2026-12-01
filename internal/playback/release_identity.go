@@ -255,10 +255,17 @@ func (m *Manager) ownerPinAllowsRequest(req core.ResolveRequest, releaseID strin
 // that applies to this session, and whether it may be tried now. Unlike a
 // strict pin it never forbids another release; it only orders the first try.
 func (m *Manager) preferredRelease(s *session) (string, bool) {
+	if s == nil {
+		return "", false
+	}
+	return m.preferredReleaseRequest(core.ResolveRequest{Title: s.title, Client: s.caps, User: &s.user, Prefer: s.preferenceSelector()})
+}
+
+func (m *Manager) preferredReleaseRequest(req core.ResolveRequest) (string, bool) {
 	if pins, ok := m.deps.Resolver.(interface {
 		PreferredRelease(core.ResolveRequest) (string, bool)
-	}); ok && s != nil && s.title != nil {
-		return pins.PreferredRelease(core.ResolveRequest{Title: s.title, Client: s.caps, User: &s.user, Prefer: s.preferenceSelector()})
+	}); ok && req.Title != nil {
+		return pins.PreferredRelease(req)
 	}
 	return "", false
 }

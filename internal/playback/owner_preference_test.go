@@ -499,3 +499,99 @@ func TestLostPreferenceRecoversWhenAutoOpenedByID(t *testing.T) {
 		t.Fatal("an Auto start on its fallback would return to the preference")
 	}
 }
+
+// A Plex retry whose own preparation failed claims an abandoned preparation
+// only as Auto would have picked it under the retry's preference: not the
+// preference inside its failure window, and not another release while an
+// eligible preference is untried. A claimed session records the outcome.
+func TestPlexRetryClaimFollowsPreference(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		preferred          string
+		eligible           bool
+		wantReuse          bool
+		wantPref           string
+		wantFailed, triedB bool
+	}{
+		{name: "preference playing", preferred: "A", eligible: true, wantReuse: true, wantPref: "A"},
+		{name: "preference in failure window", preferred: "A"},
+		{name: "eligible preference untried", preferred: "B", eligible: true},
+		{name: "other preference in failure window", preferred: "B", wantReuse: true, wantPref: "B", wantFailed: true, triedB: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t, []*fakeRelease{mkv("A", 10_000, time.Minute), mkv("B", 10_000, time.Minute)}, []string{"A", "B"}, func(h *harness, o *Options) {
+				o.AbandonedPrepareGrace = 500 * time.Millisecond
+			})
+			engine := &ownedTestEngine{Engine: h.engine, openEntered: make(chan struct{}), openRelease: make(chan struct{})}
+			var unblock sync.Once
+			defer unblock.Do(func() { close(engine.openRelease) })
+			h.m.deps.Engine = engine
+			r := abandonedRetryResolver{
+				Resolver: h.resolver, selector: core.VersionSelectorPrefix + "original",
+				retryStarted: make(chan struct{}), failRetry: make(chan struct{}),
+			}
+			pins := &preferenceResolver{Resolver: r}
+			h.m.deps.Resolver = pins
+			caps := defaultCaps("plex-retry")
+			caps.Protocol = "plex"
+
+			request, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			decision := make(chan error, 1)
+			go func() {
+				_, err := h.m.PrepareWithin(request, 0, owner, movieKey, caps, r.selector, false)
+				decision <- err
+			}()
+			waitRetirementTest(t, engine.openEntered, "source open")
+			cancel()
+			if err := <-decision; !errors.Is(err, context.Canceled) {
+				t.Fatalf("abandoned decision = %v", err)
+			}
+			h.m.mu.Lock()
+			var old *flight
+			for _, f := range h.m.flights {
+				old = f
+			}
+			h.m.mu.Unlock()
+			if old == nil {
+				t.Fatal("missing abandoned flight")
+			}
+			unblock.Do(func() { close(engine.openRelease) })
+			waitRetirementTest(t, old.done, "abandoned preparation")
+			if old.sess == nil || old.err != nil || old.sess.current().releaseID() != "A" {
+				t.Fatalf("abandoned preparation = %v", old.err)
+			}
+
+			// The owner's preference applies to the Auto retry.
+			pins.set("", tc.preferred, tc.eligible)
+			type result struct {
+				ps  *core.PlaySession
+				err error
+			}
+			retry := make(chan result, 1)
+			go func() {
+				ps, err := h.m.PrepareWithin(t.Context(), 0, owner, movieKey, caps, "", false)
+				retry <- result{ps, err}
+			}()
+			waitRetirementTest(t, r.retryStarted, "replacement resolve")
+			close(r.failRetry)
+			got := <-retry
+			if !tc.wantReuse {
+				if got.ps != nil || !errors.Is(got.err, core.ErrNotAvailable) {
+					t.Fatalf("retry claimed the prior preparation against the preference: %v, %v", got.ps != nil, got.err)
+				}
+				return
+			}
+			if got.err != nil || got.ps == nil || got.ps.ID != old.sess.id {
+				t.Fatalf("retry = %+v, %v, want the prior preparation", got.ps, got.err)
+			}
+			s := old.sess
+			s.mu.Lock()
+			pref, failed, triedB := s.preference, s.preferenceFailed, slices.Contains(s.tried, "B")
+			s.mu.Unlock()
+			if pref != tc.wantPref || failed != tc.wantFailed || triedB != tc.triedB {
+				t.Fatalf("claimed session preference=%q failed=%v triedB=%v", pref, failed, triedB)
+			}
+		})
+	}
+}

@@ -510,3 +510,50 @@ func TestPreferredOpenFailureNotPlay(t *testing.T) {
 		})
 	}
 }
+
+// An Auto start that reuses the stored resume source of the preferred release
+// reports its open failure on the pin, as a fresh resolve that selected it
+// does.
+func TestPreferredResumeOpenFailureNotesPin(t *testing.T) {
+	db, err := store.OpenMemory(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	dir := t.TempDir()
+	shared := func(h *harness, o *Options) {
+		h.db = db
+		h.dataDir = dir
+		o.DataDir = dir
+	}
+	// The source is above the request's bitrate: the preference keeps it
+	// without a fresh resolve.
+	caps := defaultCaps("resume")
+	caps.MaxBitrateKbps = 100
+	h1 := newHarness(t, []*fakeRelease{mkv("A", 4<<20, time.Minute), mkv("B", 6<<20, time.Minute)}, []string{"A"}, shared)
+	ps, err := h1.m.Prepare(context.Background(), owner, movieKey, caps)
+	if err != nil || ps.Resolution.Release.ID != "A" {
+		t.Fatalf("seed Prepare: %+v %v", ps, err)
+	}
+	h1.m.waitResumeSaves()
+	h1.m.Stop(ps.ID)
+	if err := h1.m.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	a := mkv("A", 4<<20, time.Minute)
+	a.OpenErr = transientOpenError
+	h := newHarness(t, []*fakeRelease{a, mkv("B", 6<<20, time.Minute)}, []string{"A", "B"}, shared)
+	pins := selectPreference(h)
+	ps, err = h.m.Prepare(t.Context(), owner, movieKey, caps)
+	if err != nil || h.m.lookup(ps.ID).current().releaseID() != "B" {
+		t.Fatalf("session did not fall back to B: %+v %v", ps, err)
+	}
+	h.resolver.mu.Lock()
+	n := len(h.resolver.prefers)
+	h.resolver.mu.Unlock()
+	if n != 1 {
+		t.Fatalf("%d resolves, want only the fallback after the stored source", n)
+	}
+	onlyNote(t, pins, false)
+}

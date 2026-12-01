@@ -131,6 +131,16 @@ func (m *Manager) preparedResolution(ctx context.Context, s *session, profile co
 		copy.AutoSelectionReason = core.AutoResumeSource
 		res = &copy
 	}
+	if res != nil && res.PreferenceUsed == "" && isAutoVersionSelector(prefer) {
+		// A stored source of the eligible preferred release is the
+		// preference in use: an open failure reports on the pin, as after
+		// a resolve that selected it.
+		if id, eligible := m.preferredRelease(s); eligible && id == res.Release.ID {
+			copy := *res
+			copy.PreferenceUsed = id
+			res = &copy
+		}
+	}
 	return res, cached, fromResume
 }
 
