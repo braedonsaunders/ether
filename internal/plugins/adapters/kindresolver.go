@@ -4324,17 +4324,17 @@ func noteReleaseFilesProbeSkipped(ctx context.Context, skipped bool) {
 }
 
 func (r *KindResolver) listNZBFiles(ctx context.Context, releaseID string, data []byte, skipProbe bool) ([]core.ReleaseFile, core.ReleaseListStats, error) {
-	if skipProbe {
-		if lister, ok := r.engine.(interface {
-			ListFilesWith(context.Context, string, []byte, bool) ([]core.ReleaseFile, core.ReleaseListStats, error)
-		}); ok {
-			files, stats, err := lister.ListFilesWith(ctx, releaseID, data, true)
-			if err == nil {
-				return files, stats, nil
-			}
-			if !errors.Is(err, core.ErrNotAvailable) {
-				return nil, stats, err
-			}
+	// ListFilesWith is used for full listings too so the stats (probe time)
+	// are reported whether or not the probe was skipped.
+	if lister, ok := r.engine.(interface {
+		ListFilesWith(context.Context, string, []byte, bool) ([]core.ReleaseFile, core.ReleaseListStats, error)
+	}); ok {
+		files, stats, err := lister.ListFilesWith(ctx, releaseID, data, skipProbe)
+		if err == nil {
+			return files, stats, nil
+		}
+		if !errors.Is(err, core.ErrNotAvailable) {
+			return nil, stats, err
 		}
 	}
 	if lister, ok := r.engine.(interface {

@@ -115,6 +115,28 @@ func TestReleaseFilesDefaultUnchangedAndOldEngine(t *testing.T) {
 	}
 }
 
+// statsEngine reports probe time only through ListFilesWith, like the stream
+// engine; its plain ListFiles has no stats to give.
+type statsEngine struct{ stubEngine }
+
+func (statsEngine) ListFilesWith(context.Context, string, []byte, bool) ([]core.ReleaseFile, core.ReleaseListStats, error) {
+	return []core.ReleaseFile{{Path: "Album.flac", Size: 10}}, core.ReleaseListStats{ProbeDuration: 1500 * time.Millisecond}, nil
+}
+
+func (statsEngine) ListFiles(context.Context, string, []byte) ([]core.ReleaseFile, error) {
+	return []core.ReleaseFile{{Path: "Album.flac", Size: 10}}, nil
+}
+
+// A full listing (no skipProbe) must still report how long its probe ran, so
+// the debug log does not show probeMs=0 for a listing that spent its time probing.
+func TestListNZBFilesReportsProbeTimeOnFullListing(t *testing.T) {
+	kr := newSkipProbeResolver(t, statsEngine{})
+	_, st, err := kr.listNZBFiles(context.Background(), "r", nil, false)
+	if err != nil || st.ProbeDuration != 1500*time.Millisecond || st.ProbeSkipped {
+		t.Fatalf("stats = %+v, %v; want the probe duration reported", st, err)
+	}
+}
+
 // gateEngine blocks probe-less listings until released, so a test can overlap
 // them with full listings. Full listings return at once.
 type gateEngine struct {
