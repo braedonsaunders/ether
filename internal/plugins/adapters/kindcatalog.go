@@ -512,6 +512,37 @@ func (c *KindCatalog) RootMediaType(ctx context.Context, lib core.Library) core.
 	return proj.Type
 }
 
+// BrowseMediaTypes implements experience.PluginQueryTypes: the core media
+// types of the levels Browse reads for q (the same levels it picks). ok is
+// false when the library, the level or the match is unknown.
+func (c *KindCatalog) BrowseMediaTypes(ctx context.Context, lib core.Library, q frontend.ItemQuery) ([]core.MediaType, bool) {
+	if c == nil || c.items == nil {
+		return nil, false
+	}
+	rec, err := c.items.GetKindByLibrary(ctx, lib.ID)
+	if err != nil || len(rec.Decl.Levels) == 0 {
+		return nil, false
+	}
+	level, levels, anyLevel, matched := browseLevelsForQuery(rec.Decl, lib.Present, q)
+	if !matched {
+		return nil, false
+	}
+	switch {
+	case anyLevel:
+		levels = nil
+		for _, lv := range rec.Decl.Levels {
+			levels = append(levels, lv.Key)
+		}
+	case level != "":
+		levels = []string{level}
+	}
+	out := make([]core.MediaType, 0, len(levels))
+	for _, key := range levels {
+		out = append(out, pluginitems.Project(core.KindItem{Level: key}, rec.Decl, lib.Present).Type)
+	}
+	return out, len(out) > 0
+}
+
 // OptInLibrary implements experience.PluginOptInLibraries: the library's
 // kind starts unpublished in protocol's app (manifest presentation
 // default:false), so it is private content an owner opted that app into.
@@ -769,19 +800,54 @@ func (c *KindCatalog) Browse(ctx context.Context, lib core.Library, q frontend.I
 	if q.Filter.Person != 0 && !core.IsPluginPersonID(q.Filter.Person) {
 		return experience.PluginBrowsePage{Items: []core.Title{}, Total: 0, TotalExact: true}, nil
 	}
-	rec, err := c.items.GetKindByLibrary(ctx, lib.ID)
+	rec, bq, matched, err := c.browseQuery(ctx, lib, q, cursor, limit)
 	if err != nil {
 		return experience.PluginBrowsePage{}, err
 	}
-	level, levels, anyLevel, matched := browseLevelsForQuery(rec.Decl, lib.Present, q)
 	if !matched {
 		return experience.PluginBrowsePage{Items: []core.Title{}, Total: 0, TotalExact: true}, nil
 	}
-	policy, err := c.items.LibraryPolicy(ctx, lib)
+	page, err := c.items.Browse(ctx, bq)
 	if err != nil {
 		return experience.PluginBrowsePage{}, err
 	}
-	bq := pluginitems.BrowseQuery{
+	titles := c.projectItems(ctx, rec, lib, page.Items)
+	if flatAudioQuery(rec.Decl, lib.Present, q) {
+		for i, item := range page.Items {
+			if item.Playable && item.Unavailable == nil {
+				titles[i] = flatAlbumIncarnation(titles[i])
+			}
+		}
+	} else {
+		c.rememberBrowseViews(ctx, rec, lib, page.Items, titles)
+	}
+	return experience.PluginBrowsePage{
+		Items:      titles,
+		Total:      page.Total,
+		TotalExact: page.TotalExact,
+		NextCursor: page.NextCursor,
+	}, nil
+}
+
+// browseQuery builds the store query for one Browse or SkipBrowse call, so
+// both read the same rows. matched is false when no level can answer q.
+func (c *KindCatalog) browseQuery(ctx context.Context, lib core.Library, q frontend.ItemQuery, cursor string, limit int) (rec pluginitems.KindRecord, bq pluginitems.BrowseQuery, matched bool, err error) {
+	rec, err = c.items.GetKindByLibrary(ctx, lib.ID)
+	if err != nil {
+		return rec, bq, false, err
+	}
+	var level string
+	var levels []string
+	var anyLevel bool
+	level, levels, anyLevel, matched = browseLevelsForQuery(rec.Decl, lib.Present, q)
+	if !matched {
+		return rec, bq, false, nil
+	}
+	policy, err := c.items.LibraryPolicy(ctx, lib)
+	if err != nil {
+		return rec, bq, false, err
+	}
+	bq = pluginitems.BrowseQuery{
 		NoTotal:          q.NoTotal,
 		CheapTotal:       q.CheapTotal,
 		Policy:           policy,
@@ -806,30 +872,48 @@ func (c *KindCatalog) Browse(ctx context.Context, lib core.Library, q frontend.I
 	if len(q.Filter.TabRules) > 0 || q.Filter.TabFallback != "" {
 		tp, tpErr := c.items.CompilePolicy(ctx, lib.ID, q.Filter.TabRules, q.Filter.TabFallback)
 		if tpErr != nil {
-			return experience.PluginBrowsePage{}, tpErr
+			return rec, bq, false, tpErr
 		}
 		bq.TabPolicy = tp
 	}
-	page, err := c.items.Browse(ctx, bq)
+	return rec, bq, true, nil
+}
+
+var _ experience.PluginCatalogRevision = (*KindCatalog)(nil)
+
+// CatalogRevision implements experience.PluginCatalogRevision: the items
+// service's sync generation, which moves on every upsert, delete, purge and
+// reindex, and after an expansion that adds nothing. It is global across
+// plugins. The generation is bumped inside the write transaction, so a page
+// read between the bump and the commit can cache a cursor under the new
+// revision that the commit then outdates; a later write moves it again.
+func (c *KindCatalog) CatalogRevision(context.Context) (uint64, bool) {
+	if c == nil || c.items == nil {
+		return 0, false
+	}
+	return c.items.Generation(), true
+}
+
+var _ experience.PluginBrowseSkipper = (*KindCatalog)(nil)
+
+// SkipBrowse implements experience.PluginBrowseSkipper: the cursor after the
+// first n rows of the browse, read from item_ref and the sort key alone. It
+// builds the query Browse builds and projects nothing.
+func (c *KindCatalog) SkipBrowse(ctx context.Context, lib core.Library, q frontend.ItemQuery, cursor string, n int) (string, int, bool, error) {
+	if c == nil || c.items == nil {
+		return "", 0, false, core.ErrNotFound
+	}
+	if q.Filter.Person != 0 && !core.IsPluginPersonID(q.Filter.Person) {
+		return "", 0, true, nil
+	}
+	_, bq, matched, err := c.browseQuery(ctx, lib, q, cursor, n)
 	if err != nil {
-		return experience.PluginBrowsePage{}, err
+		return "", 0, false, err
 	}
-	titles := c.projectItems(ctx, rec, lib, page.Items)
-	if flatAudioQuery(rec.Decl, lib.Present, q) {
-		for i, item := range page.Items {
-			if item.Playable && item.Unavailable == nil {
-				titles[i] = flatAlbumIncarnation(titles[i])
-			}
-		}
-	} else {
-		c.rememberBrowseViews(ctx, rec, lib, page.Items, titles)
+	if !matched {
+		return "", 0, true, nil
 	}
-	return experience.PluginBrowsePage{
-		Items:      titles,
-		Total:      page.Total,
-		TotalExact: page.TotalExact,
-		NextCursor: page.NextCursor,
-	}, nil
+	return c.items.SkipBrowse(ctx, bq, n)
 }
 
 // Item implements experience.PluginLibraries.

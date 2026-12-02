@@ -627,33 +627,12 @@ func (s *Service) Browse(ctx context.Context, q BrowseQuery) (BrowsePage, error)
 	pageArgs := append([]any(nil), plan.baseArgs...)
 
 	if hasCursor {
-		cur := parsedCursor
-		var curVal any
-		switch kind {
-		case "str":
-			curVal = cur.StrVal
-		case "int":
-			curVal = cur.IntVal
-		case "float":
-			curVal = cur.FloatVal
-		}
-		if !desc {
-			// Range-friendly keyset predicate: i.<col> >= ? AND (i.<col> > ? OR i.item_ref > ?)
-			pageWhere += fmt.Sprintf(` AND (i.%s >= ? AND (i.%s > ? OR i.item_ref > ?))`, col, col)
-			pageArgs = append(pageArgs, curVal, curVal, cur.ItemRef)
-		} else {
-			// Range-friendly DESC predicate with ASC item_ref tie-breaker:
-			// i.<col> <= ? AND (i.<col> < ? OR i.item_ref > ?)
-			pageWhere += fmt.Sprintf(` AND (i.%s <= ? AND (i.%s < ? OR i.item_ref > ?))`, col, col)
-			pageArgs = append(pageArgs, curVal, curVal, cur.ItemRef)
-		}
+		where, args := browseKeysetWhere(col, kind, desc, parsedCursor)
+		pageWhere += where
+		pageArgs = append(pageArgs, args...)
 	}
 
-	dir := "ASC"
-	if desc {
-		dir = "DESC"
-	}
-	orderBy := fmt.Sprintf("i.%s %s, i.item_ref ASC", col, dir)
+	orderBy := browseOrderBy(col, desc)
 	isPG := store.DialectOf(s.db) == store.Postgres
 	querySQL, queryArgs := plan.pageSQLAndArgs(isPG, prefixedItemCols("i."), pageWhere, pageArgs, orderBy, limit+1)
 
@@ -666,25 +645,11 @@ func (s *Service) Browse(ctx context.Context, q BrowseQuery) (BrowsePage, error)
 	if len(items) > limit {
 		last := items[limit-1]
 		items = items[:limit]
-		cur := browseCursor{
-			Sort:    col,
-			Desc:    desc,
-			ItemRef: string(last.Ref),
-		}
-		switch col {
-		case "sort_title":
-			cur.StrVal = last.SortTitle
-		case "added_at":
-			cur.IntVal = last.AddedAt
-		case "released":
-			cur.IntVal = last.Released
-		case "year":
-			cur.IntVal = int64(last.Year)
-		case "idx":
-			cur.IntVal = int64(last.Index)
-		case "rating":
-			cur.FloatVal = last.Rating
-		}
+		cur := newBrowseCursor(col, desc, string(last.Ref), browseSortValue{
+			Str:   last.SortTitle,
+			Int:   browseIntSortValue(col, last),
+			Float: last.Rating,
+		})
 		nextCursor = encodeBrowseCursor(cur)
 	}
 
@@ -704,6 +669,80 @@ func (s *Service) Browse(ctx context.Context, q BrowseQuery) (BrowsePage, error)
 		TotalExact: totalExact,
 		NextCursor: nextCursor,
 	}, nil
+}
+
+// browseSortValue carries the value of the sort column of one row; only the
+// field the column's kind reads is used.
+type browseSortValue struct {
+	Str   string
+	Int   int64
+	Float float64
+}
+
+// browseIntSortValue returns the integer sort column col of an item.
+func browseIntSortValue(col string, it core.KindItem) int64 {
+	switch col {
+	case "added_at":
+		return it.AddedAt
+	case "released":
+		return it.Released
+	case "year":
+		return int64(it.Year)
+	case "idx":
+		return int64(it.Index)
+	}
+	return 0
+}
+
+// newBrowseCursor builds the keyset cursor that follows the row with item_ref
+// ref and sort value v. Browse and SkipBrowse both build cursors here so they
+// cannot disagree.
+func newBrowseCursor(col string, desc bool, ref string, v browseSortValue) browseCursor {
+	cur := browseCursor{Sort: col, Desc: desc, ItemRef: ref}
+	switch col {
+	case "sort_title":
+		cur.StrVal = v.Str
+	case "added_at", "released", "year", "idx":
+		cur.IntVal = v.Int
+	case "rating":
+		cur.FloatVal = v.Float
+	}
+	return cur
+}
+
+// browseKeysetWhere returns the keyset predicate (with a leading AND) that
+// keeps the rows after cur in a browse sorted by col, and its arguments. kind
+// is the value kind parseBrowseSort reports for col. The sort column leads in
+// a range-friendly form (i.<col> >= ? AND (i.<col> > ? OR i.item_ref > ?), with
+// <= and < for a descending sort) and item_ref breaks ties ascending. Browse
+// and SkipBrowse both build their predicate here so they cannot disagree.
+func browseKeysetWhere(col, kind string, desc bool, cur browseCursor) (string, []any) {
+	var curVal any
+	switch kind {
+	case "str":
+		curVal = cur.StrVal
+	case "int":
+		curVal = cur.IntVal
+	case "float":
+		curVal = cur.FloatVal
+	}
+	op := ">"
+	if desc {
+		op = "<"
+	}
+	return fmt.Sprintf(` AND (i.%s %s= ? AND (i.%s %s ? OR i.item_ref > ?))`, col, op, col, op),
+		[]any{curVal, curVal, cur.ItemRef}
+}
+
+// browseOrderBy is the ORDER BY of a keyset browse over col: the sort column
+// in its direction, then item_ref ascending. Shared with browseKeysetWhere's
+// callers so the scan order and the predicate cannot drift.
+func browseOrderBy(col string, desc bool) string {
+	dir := "ASC"
+	if desc {
+		dir = "DESC"
+	}
+	return fmt.Sprintf("i.%s %s, i.item_ref ASC", col, dir)
 }
 
 // largeFacetMinMatches is the minimum tallied match count before Browse drives

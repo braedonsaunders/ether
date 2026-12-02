@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"sort"
 	"strconv"
@@ -196,43 +197,82 @@ var (
 
 const maxPluginCursorEntries = 512
 
+// pluginCursorKey names one checkpoint: the keyset cursor that follows the
+// first offset rows of the page scan a prefix identifies.
+type pluginCursorKey struct {
+	prefix string
+	offset int
+}
+
+// pluginCursorCache holds keyset cursors by scan prefix and offset. It is
+// bounded to maxPluginCursorEntries checkpoints, evicting the oldest first.
+// offsets lists each prefix's cached offsets in ascending order so floor can
+// find the nearest checkpoint at or below an offset.
 type pluginCursorCache struct {
-	mu    sync.Mutex
-	order []string
-	items map[string]string
+	mu      sync.Mutex
+	order   []pluginCursorKey
+	items   map[pluginCursorKey]string
+	offsets map[string][]int
 }
 
 func newPluginCursorCache() *pluginCursorCache {
 	return &pluginCursorCache{
-		items: make(map[string]string),
+		items:   make(map[pluginCursorKey]string),
+		offsets: make(map[string][]int),
 	}
 }
 
-func (c *pluginCursorCache) get(key string) (string, bool) {
+// floor returns the cursor cached at the largest offset at or below offset for
+// prefix, and that offset. ok is false when the prefix has no such checkpoint.
+func (c *pluginCursorCache) floor(prefix string, offset int) (cursor string, at int, ok bool) {
 	if c == nil {
-		return "", false
+		return "", 0, false
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	v, ok := c.items[key]
-	return v, ok
+	offs := c.offsets[prefix]
+	i, _ := slices.BinarySearch(offs, offset+1) // first offset above the request
+	if i == 0 {
+		return "", 0, false
+	}
+	at = offs[i-1]
+	return c.items[pluginCursorKey{prefix, at}], at, true
 }
 
-func (c *pluginCursorCache) put(key, cursor string) {
-	if c == nil || key == "" || cursor == "" {
+func (c *pluginCursorCache) put(prefix string, offset int, cursor string) {
+	if c == nil || prefix == "" || cursor == "" {
 		return
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	key := pluginCursorKey{prefix, offset}
 	if _, exists := c.items[key]; !exists {
 		if len(c.order) >= maxPluginCursorEntries {
 			evict := c.order[0]
 			c.order = c.order[1:]
 			delete(c.items, evict)
+			c.dropOffset(evict)
 		}
 		c.order = append(c.order, key)
+		offs := c.offsets[prefix]
+		i, _ := slices.BinarySearch(offs, offset)
+		c.offsets[prefix] = slices.Insert(offs, i, offset)
 	}
 	c.items[key] = cursor
+}
+
+// dropOffset removes key's offset from its prefix's list, and the list itself
+// when it empties, so retired prefixes leave nothing behind.
+func (c *pluginCursorCache) dropOffset(key pluginCursorKey) {
+	offs := c.offsets[key.prefix]
+	if i, found := slices.BinarySearch(offs, key.offset); found {
+		offs = slices.Delete(offs, i, i+1)
+	}
+	if len(offs) == 0 {
+		delete(c.offsets, key.prefix)
+		return
+	}
+	c.offsets[key.prefix] = offs
 }
 
 func filterMediaType(lib core.Library) core.MediaType {
@@ -936,6 +976,121 @@ func pluginQuerySQLReady(q frontend.ItemQuery) bool {
 // With no ViewerRules source a non-nil policy is treated as judging, so a
 // partially wired service keeps the in-process check.
 func (s *Service) pluginPolicyPassive(v *core.User) bool {
+	return s.pluginPolicyPassiveFor(context.Background(), v, core.Library{}, frontend.ItemQuery{}, false)
+}
+
+// PluginQueryTypes is an optional capability of a plugin library adapter: it
+// names the core media types of the levels a browse query reads, the same
+// levels the store picks. ok is false when it cannot tell.
+type PluginQueryTypes interface {
+	BrowseMediaTypes(ctx context.Context, lib core.Library, q frontend.ItemQuery) (types []core.MediaType, ok bool)
+}
+
+// PluginBrowseSkipper is an optional capability of a plugin library adapter:
+// it returns the keyset cursor that follows the first n rows of a browse,
+// reading no more than the sort key and ref of each skipped row. skipped is
+// the number of rows passed; next is empty when no row follows them. ok is
+// false when it cannot (a sort or shape it does not support); the caller then
+// pages with Browse.
+type PluginBrowseSkipper interface {
+	SkipBrowse(ctx context.Context, lib core.Library, q frontend.ItemQuery, cursor string, n int) (next string, skipped int, ok bool, err error)
+}
+
+// PluginCatalogRevision is an optional capability of a plugin library adapter:
+// it reports the revision of the stored catalogue, a number that changes
+// whenever an item is added, changed or removed. It is one value for every
+// plugin library. ok is false when the adapter has none. Cached page cursors
+// are keyed by it: a cursor is a position in the catalogue as it stood, and
+// after an insert or delete ahead of it the same offset is a different row.
+type PluginCatalogRevision interface {
+	CatalogRevision(ctx context.Context) (revision uint64, ok bool)
+}
+
+// pluginCursorScope appends the catalogue revision to a cursor scope, so
+// checkpoints taken before a catalogue change never match after it. Without
+// the capability the scope is returned unchanged. The revision is read once
+// per request and the result used for every lookup and store of that request.
+func (s *Service) pluginCursorScope(ctx context.Context, scope string) string {
+	if r, ok := s.d.PluginLibraries.(PluginCatalogRevision); ok {
+		if rev, ok := r.CatalogRevision(ctx); ok {
+			return scope + ":rev:" + strconv.FormatUint(rev, 10)
+		}
+	}
+	return scope
+}
+
+// pluginSkipStep is how many rows one SkipBrowse call passes. Skipped rows are
+// a ref and a sort value, far smaller than the 500 full items Browse steps use.
+const pluginSkipStep = 5000
+
+// Per-request budgets for reaching a deep page. A request that spends one
+// returns frontend.ErrPageScanBudget after storing its checkpoint; the retry
+// resumes from it, so each retry advances by at least the budget. They apply
+// only to requests marked with frontend.WithPageScanRetry (see
+// pluginPageBudgets).
+const (
+	// pluginSkipRowBudget is how many rows one request may pass by key alone
+	// (SkipBrowse). It is far above the deepest page a library has (21,600 is
+	// the deepest one measured), so a key-only skip finishes in one request.
+	pluginSkipRowBudget = 250_000
+	// pluginFallbackRowBudget is how many rows one request may load in full
+	// while paging to an offset with Browse: the walk used for sorts the key
+	// skip declines, for adapters without it, and for child lists.
+	pluginFallbackRowBudget = 5_000
+)
+
+// pluginPageBudgets returns the key-only and full-row budgets for one request:
+// the bounded ones when the caller's frontend retries a spent budget, and no
+// bound otherwise, so a frontend without a retry answer keeps reaching the page
+// in one request.
+func pluginPageBudgets(ctx context.Context) (skip, fallback int) {
+	if !frontend.PageScanRetry(ctx) {
+		return math.MaxInt, math.MaxInt
+	}
+	return pluginSkipRowBudget, pluginFallbackRowBudget
+}
+
+// pluginDeepPageBudgetExhausted is the one answer for a deep page whose walk
+// spent its request budget: reached is the offset the walk checkpointed at and
+// wanted the offset the page starts at. Every budget stop goes through it so
+// the answer can be changed in one place; today it is the retryable
+// frontend.ErrPageScanBudget, which the Plex frontend answers with 503 and
+// Retry-After.
+func (s *Service) pluginDeepPageBudgetExhausted(ctx context.Context, walk string, reached, wanted int) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if s.d.Log != nil {
+		s.d.Log.DebugContext(ctx, "deep plugin page walk spent its request budget", "walk", walk, "reached", reached, "wanted", wanted)
+	}
+	return frontend.ErrPageScanBudget
+}
+
+// pluginCatalogRulesApply reports whether catalogue viewer rules can judge
+// any title q may return. They judge only movie and show titles (see
+// libraryfilter.Filter.MatchedHideRule), so a query that reads only other
+// levels (music albums and tracks) is out of their reach. Unknown means yes.
+func (s *Service) pluginCatalogRulesApply(ctx context.Context, lib core.Library, q frontend.ItemQuery) bool {
+	r, ok := s.d.PluginLibraries.(PluginQueryTypes)
+	if !ok {
+		return true
+	}
+	types, ok := r.BrowseMediaTypes(ctx, lib, q)
+	if !ok || len(types) == 0 {
+		return true
+	}
+	for _, t := range types {
+		if t == core.TypeMovie || t == core.TypeShow {
+			return true
+		}
+	}
+	return false
+}
+
+// pluginPolicyPassiveFor is pluginPolicyPassive for a page request: when
+// narrow is set, catalogue rules that cannot judge what q returns do not
+// count as judging.
+func (s *Service) pluginPolicyPassiveFor(ctx context.Context, v *core.User, lib core.Library, q frontend.ItemQuery, narrow bool) bool {
 	if s.d.Visibility.Policy == nil {
 		return true
 	}
@@ -946,7 +1101,7 @@ func (s *Service) pluginPolicyPassive(v *core.User) bool {
 		return false
 	}
 	_, judged := s.d.ViewerRules(v)
-	return !judged
+	return !judged || (narrow && !s.pluginCatalogRulesApply(ctx, lib, q))
 }
 
 // pluginShareCap folds plex.tv share filters to the one clause the plugin
@@ -984,16 +1139,18 @@ func (s *Service) pluginBrowseQuery(ctx context.Context, v *core.User, lib core.
 	out := q
 	out.Filter.MaxContentRating = tightenRating(q.Filter.MaxContentRating, v.MaxContentRating)
 	if s.d.PageExclusions == nil {
-		if s.pluginPolicyPassive(v) {
+		if s.pluginPolicyPassiveFor(ctx, v, lib, q, true) {
 			return out, true
 		}
 		return q, false
 	}
+	// Catalogue rules judge only movie and show titles; a query that reads
+	// other levels (music albums, tracks) is not held back by them.
 	if s.d.ViewerRules != nil {
-		if _, judged := s.d.ViewerRules(v); judged {
+		if _, judged := s.d.ViewerRules(v); judged && s.pluginCatalogRulesApply(ctx, lib, q) {
 			return q, false
 		}
-	} else if s.d.Visibility.Policy != nil && ViewerRestricted(s.d.Visibility.Policy, v) {
+	} else if s.d.Visibility.Policy != nil && ViewerRestricted(s.d.Visibility.Policy, v) && s.pluginCatalogRulesApply(ctx, lib, q) {
 		return q, false
 	}
 	ex := s.d.PageExclusions(ctx, v, s.d.PluginLibraries.RootMediaType(ctx, lib))
@@ -1149,21 +1306,48 @@ func (s *Service) readPluginLibraryItems(ctx context.Context, v *core.User, lib 
 		if v != nil {
 			viewerID = v.ID
 		}
-		prefix := pluginCursorPrefix(fmt.Sprintf("lib:%d:u:%d", lib.ID, viewerID), q)
+		prefix := pluginCursorPrefix(s.pluginCursorScope(ctx, fmt.Sprintf("lib:%d:u:%d", lib.ID, viewerID)), q)
 		cursor := ""
 		curOffset := 0
-		if offset > 0 && s.pluginCursors != nil {
-			if cached, ok := s.pluginCursors.get(prefix + strconv.Itoa(offset)); ok {
+		if offset > 0 {
+			if cached, at, ok := s.pluginCursors.floor(prefix, offset); ok {
 				cursor = cached
-				curOffset = offset
+				curOffset = at
 			}
 		}
 		// Advance keyset cursor up to offset without retaining skipped pages.
 		stepQ := q
 		stepQ.NoTotal = true
 		stepQ.CheapTotal = false
+		skipper, _ := s.d.PluginLibraries.(PluginBrowseSkipper)
+		skipBudget, fallbackBudget := pluginPageBudgets(ctx)
+		for skipper != nil && curOffset < offset {
+			if skipBudget <= 0 {
+				return core.Page{}, s.pluginDeepPageBudgetExhausted(ctx, "skip", curOffset, offset)
+			}
+			step := min(offset-curOffset, pluginSkipStep, skipBudget)
+			next, skipped, ok, err := skipper.SkipBrowse(ctx, lib, stepQ, cursor, step)
+			if err != nil && ctx.Err() != nil {
+				return core.Page{}, err
+			}
+			if err != nil || !ok {
+				break // the adapter cannot skip this shape, or the skip failed: page it with Browse
+			}
+			if skipped == 0 || next == "" {
+				return core.Page{Items: []core.Title{}, Total: curOffset + skipped, TotalExact: true}, nil
+			}
+			curOffset += skipped
+			skipBudget -= skipped
+			cursor = next
+			if s.pluginCursors != nil {
+				s.pluginCursors.put(prefix, curOffset, cursor)
+			}
+		}
 		for curOffset < offset {
-			step := min(offset-curOffset, 500)
+			if fallbackBudget <= 0 {
+				return core.Page{}, s.pluginDeepPageBudgetExhausted(ctx, "browse", curOffset, offset)
+			}
+			step := min(offset-curOffset, 500, fallbackBudget)
 			page, err := s.d.PluginLibraries.Browse(ctx, lib, stepQ, cursor, step)
 			if err != nil {
 				return core.Page{}, err
@@ -1172,9 +1356,10 @@ func (s *Service) readPluginLibraryItems(ctx context.Context, v *core.User, lib 
 				return core.Page{Items: []core.Title{}, Total: curOffset + len(page.Items), TotalExact: true}, nil
 			}
 			curOffset += len(page.Items)
+			fallbackBudget -= len(page.Items)
 			cursor = page.NextCursor
 			if s.pluginCursors != nil {
-				s.pluginCursors.put(prefix+strconv.Itoa(curOffset), cursor)
+				s.pluginCursors.put(prefix, curOffset, cursor)
 			}
 		}
 		page, err := s.d.PluginLibraries.Browse(ctx, lib, q, cursor, limit)
@@ -1182,7 +1367,7 @@ func (s *Service) readPluginLibraryItems(ctx context.Context, v *core.User, lib 
 			return core.Page{}, err
 		}
 		if page.NextCursor != "" && s.pluginCursors != nil {
-			s.pluginCursors.put(prefix+strconv.Itoa(offset+len(page.Items)), page.NextCursor)
+			s.pluginCursors.put(prefix, offset+len(page.Items), page.NextCursor)
 		}
 		if page.Items == nil {
 			page.Items = []core.Title{}
@@ -1309,17 +1494,21 @@ func (s *Service) pluginChildren(ctx context.Context, v *core.User, parent core.
 	if v != nil && pluginQuerySQLReady(q) && levelRoleSQLReady && len(q.Types) == 0 && len(q.UnservedTypes) == 0 && len(q.ExcludedTypes) == 0 &&
 		q.Watched == nil && v.MaxContentRating == "" && q.Filter.MaxContentRating == "" &&
 		len(q.Filter.ExcludeKeys) == 0 && len(q.Filter.ExcludeGenres) == 0 && s.pluginPolicyPassive(v) && q.Sort == "" && q.Limit > 0 {
-		prefix := pluginCursorPrefix("child:"+parent.String(), q)
+		prefix := pluginCursorPrefix(s.pluginCursorScope(ctx, "child:"+parent.String()), q)
 		cursor := ""
 		curOffset := 0
-		if offset > 0 && s.pluginCursors != nil {
-			if cached, ok := s.pluginCursors.get(prefix + strconv.Itoa(offset)); ok {
+		if offset > 0 {
+			if cached, at, ok := s.pluginCursors.floor(prefix, offset); ok {
 				cursor = cached
-				curOffset = offset
+				curOffset = at
 			}
 		}
+		_, fallbackBudget := pluginPageBudgets(ctx)
 		for curOffset < offset {
-			step := min(offset-curOffset, 500)
+			if fallbackBudget <= 0 {
+				return core.Page{}, s.pluginDeepPageBudgetExhausted(ctx, "children", curOffset, offset)
+			}
+			step := min(offset-curOffset, 500, fallbackBudget)
 			page, err := fetchChildren(cursor, step)
 			if err != nil {
 				return core.Page{}, err
@@ -1328,9 +1517,10 @@ func (s *Service) pluginChildren(ctx context.Context, v *core.User, parent core.
 				return core.Page{Items: []core.Title{}, Total: page.Total}, nil
 			}
 			curOffset += len(page.Items)
+			fallbackBudget -= len(page.Items)
 			cursor = page.NextCursor
 			if s.pluginCursors != nil {
-				s.pluginCursors.put(prefix+strconv.Itoa(curOffset), cursor)
+				s.pluginCursors.put(prefix, curOffset, cursor)
 			}
 		}
 		page, err := fetchChildren(cursor, limit)
@@ -1338,7 +1528,7 @@ func (s *Service) pluginChildren(ctx context.Context, v *core.User, parent core.
 			return core.Page{}, err
 		}
 		if page.NextCursor != "" && s.pluginCursors != nil {
-			s.pluginCursors.put(prefix+strconv.Itoa(offset+len(page.Items)), page.NextCursor)
+			s.pluginCursors.put(prefix, offset+len(page.Items), page.NextCursor)
 		}
 		if page.Items == nil {
 			page.Items = []core.Title{}
