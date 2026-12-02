@@ -4,9 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"math/rand/v2"
-
+	"net"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -96,6 +97,7 @@ type pool struct {
 	authTime      atomic.Int64
 	statBatches   atomic.Int64
 	statBatchTime atomic.Int64
+	statPipeLimit atomic.Int32 // max pipelined STATs per batch; drops to 1 on mid-pipeline stall
 	bgRedials     atomic.Int64 // connections dialled by the floor janitor
 	redialFails   atomic.Int64 // failed background redials
 	limitRefusals atomic.Int64 // dials refused as over the server's connection limit
@@ -164,7 +166,9 @@ func newPool(key string, cfg config.UsenetProvider, o *Options, log *slog.Logger
 	}
 	p.sem.reserveLive = true
 	p.prefetchFraction = o.PrefetchFraction
+	p.sem.idlePrefetch = true
 	p.brk.onChange = o.OnStateChange
+	p.brk.hasHealthy = func() bool { return p.establishedCount() > 0 }
 	p.wireEvents()
 	if o.AuthRetryMin > 0 {
 		p.brk.authMin = o.AuthRetryMin
@@ -173,6 +177,7 @@ func newPool(key string, cfg config.UsenetProvider, o *Options, log *slog.Logger
 		p.brk.authMax = max(o.AuthRetryMax, p.brk.authMin)
 	}
 	p.minIdle.Store(int32(effectiveMinIdle(cfg, globalMinIdle)))
+	p.statPipeLimit.Store(defaultStatPipelineLimit)
 	p.setBackbone(cfg.Backbone)
 	p.wg.Add(1)
 	go p.janitor()
@@ -470,6 +475,7 @@ func (p *pool) dialNew(ctx context.Context, probe bool) (*Conn, error) {
 	}
 	p.dials.Add(1)
 	p.dialSucceeded()
+	p.brk.connectOK()
 	return c, nil
 }
 
@@ -874,6 +880,42 @@ func (p *pool) stat(ctx context.Context, id string) (bool, error) {
 	return ok, nil
 }
 
+const (
+	defaultStatPipelineLimit = 64
+	statSequentialBatchSize  = 8
+)
+
+func stepDownStatPipelineLimit(current int) int {
+	if current > 16 {
+		return 16
+	}
+	return 1
+}
+
+// isStatPipelineStallOrDrop reports whether a mid-batch STAT pipeline error is
+// a real pipeline stall or transport drop (EOF, timeout, broken socket) rather
+// than a genuine service/auth/protocol error.
+func isStatPipelineStallOrDrop(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, ErrServiceUnavailable) || errors.Is(err, ErrAuthFailed) {
+		return false
+	}
+	var pe *ProtocolError
+	if errors.As(err, &pe) {
+		return false
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, ErrConnBroken) {
+		return true
+	}
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		return true
+	}
+	return isNetworkError(err)
+}
+
 func (p *pool) statMany(ctx context.Context, ids []string) (map[string]bool, error) {
 	result := make(map[string]bool, len(ids))
 	if len(ids) == 0 {
@@ -881,19 +923,94 @@ func (p *pool) statMany(ctx context.Context, ids []string) (map[string]bool, err
 	}
 	prio := commandPriority(ctx)
 	var rtt time.Duration
-	err := p.withConn(ctx, prio, func(c *Conn) error {
-		started := time.Now()
-		var e error
-		result, e = c.StatMany(ctx, ids)
-		p.statBatches.Add(1)
-		p.statBatchTime.Add(int64(time.Since(started)))
-		if e == nil {
-			rtt = c.lastRTT
+	remaining := ids
+	for len(remaining) > 0 {
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
-		return e
-	})
-	if err != nil {
-		return nil, err
+		limit := max(1, int(p.statPipeLimit.Load()))
+		if limit == 1 {
+			n := min(statSequentialBatchSize, len(remaining))
+			batch := remaining[:n]
+			rest := remaining[n:]
+			remaining = rest
+			err := p.withConn(ctx, prio, func(c *Conn) error {
+				started := time.Now()
+				defer func() {
+					p.statBatches.Add(1)
+					p.statBatchTime.Add(int64(time.Since(started)))
+				}()
+				for i, id := range batch {
+					ok, e := c.Stat(ctx, id)
+					if e != nil {
+						remaining = append(batch[i:], rest...)
+						return e
+					}
+					result[id] = ok
+					rtt = c.lastRTT
+				}
+				return nil
+			})
+			if err != nil {
+				return nil, err
+			}
+			continue
+		}
+
+		n := min(limit, len(remaining))
+		sub := remaining[:n]
+		rest := remaining[n:]
+		var stalled bool
+		err := p.withConn(ctx, prio, func(c *Conn) error {
+			started := time.Now()
+			partial, e := c.StatMany(ctx, sub)
+			p.statBatches.Add(1)
+			p.statBatchTime.Add(int64(time.Since(started)))
+			if e == nil {
+				for k, v := range partial {
+					result[k] = v
+				}
+				rtt = c.lastRTT
+				return nil
+			}
+			// If the server answered at least one pipelined STAT before
+			// stalling or dropping mid-batch, the provider is alive but does
+			// not reliably handle deep STAT pipelines. Preserve the partial
+			// replies, step down to sequential STAT for this provider, and
+			// finish the remaining IDs on a fresh connection without tripping
+			// the circuit breaker.
+			if len(partial) > 0 && len(sub) > 1 && ctx.Err() == nil && isStatPipelineStallOrDrop(e) {
+				for k, v := range partial {
+					result[k] = v
+				}
+				var unchecked []string
+				for _, id := range sub {
+					if _, done := partial[id]; !done {
+						unchecked = append(unchecked, id)
+					}
+				}
+				remaining = append(unchecked, rest...)
+				stalled = true
+				nextLimit := stepDownStatPipelineLimit(limit)
+				if p.statPipeLimit.CompareAndSwap(int32(limit), int32(nextLimit)) {
+					p.log.Info("usenet: STAT pipeline stalled mid-batch; stepping down STAT pipeline limit",
+						"from", limit,
+						"to", nextLimit,
+						"received", len(partial),
+						"batch_size", len(sub),
+						"err", e.Error(),
+					)
+				}
+				return nil
+			}
+			return e
+		})
+		if err != nil {
+			return nil, err
+		}
+		if !stalled {
+			remaining = rest
+		}
 	}
 	for id, ok := range result {
 		if !ok {
@@ -1118,7 +1235,7 @@ func (p *pool) stats() ProviderStats {
 	if state == StateBackoff {
 		st.BackoffUntil = until
 	}
-	if lastErr != nil {
+	if state != StateOK && lastErr != nil {
 		st.LastError, st.LastErrorAt = lastErr.Error(), lastAt
 	}
 	ss := p.sem.stats()
