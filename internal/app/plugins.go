@@ -736,7 +736,8 @@ func (a *App) pluginHandlers(m map[string]http.Handler) {
 			wrapped := a.pluginsRT.pairing.WrapOwner(h)
 			h = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
-				if len(parts) >= 2 && (parts[1] == "pair" || parts[1] == "pairings") {
+				id, pairing := remote.OwnerPath(r.URL.Path)
+				if len(parts) >= 2 && (parts[1] == "pair" || parts[1] == "pairings") || (pairing && id != "") {
 					access, ok := admin.RequestAccess(r.Context())
 					if !ok || !access.Owner {
 						http.Error(w, "owner authentication required", http.StatusUnauthorized)
