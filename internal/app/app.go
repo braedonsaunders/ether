@@ -406,7 +406,8 @@ func New(ctx context.Context, opts Options) (_ *App, err error) {
 		base = slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: a.opts.LogLevel}))
 	}
 	// The in-memory buffer behind Logs and the per-play session sink get the same scrubbing as the file.
-	a.log = slog.New(logredact.Handler(a.playLogs.Wrap(admin.TeeHandler(base.Handler(), a.logs))))
+	// Unwrap any outer redaction handler on base so we scrub once before teeing.
+	a.log = slog.New(logredact.Handler(a.playLogs.Wrap(admin.TeeHandler(logredact.Unwrap(base.Handler()), a.logs))))
 	slog.SetDefault(a.log)
 	if opts.front != nil {
 		a.proxyAuth = opts.front.proxyAuth
@@ -618,7 +619,7 @@ func New(ctx context.Context, opts Options) (_ *App, err error) {
 	}
 	// Libraries (v0.3.8 §1): seed Movies/TV Shows and move the retired
 	// config library names onto libraries 1/2 exactly once.
-	if a.libraries, err = libraries.New(ctx, a.db, libraries.Options{Logger: a.log, CompileCataloguePolicy: func(specs []core.LibraryExclusion, fallback string) (*libraryfilter.Filter, error) {
+	if a.libraries, err = libraries.New(ctx, a.db, libraries.Options{Logger: a.log.With("component", "libraries"), CompileCataloguePolicy: func(specs []core.LibraryExclusion, fallback string) (*libraryfilter.Filter, error) {
 		if a.catalog == nil {
 			return nil, fmt.Errorf("catalogue unavailable")
 		}
@@ -662,6 +663,8 @@ func New(ctx context.Context, opts Options) (_ *App, err error) {
 		a.Close()
 		return nil, fmt.Errorf("libraries: migrate config rules: %w", err)
 	}
+	a.reconcileDefaultTMDBLibraryState(ctx, cfg.Catalog)
+	cfg = a.cfg.Get()
 	// Recheck after the shared settings overlay and override migration, before
 	// constructing services. Role/address settings remain node-local.
 	if err := a.validateRuntimeSettings(cfg.Server, dbCfg); err != nil {
@@ -796,6 +799,7 @@ func (a *App) applyConfig(c config.Config) {
 	a.debrid.UpdateConfig(c.Debrid)
 	a.resolver.UpdateConfig(c)
 	a.catalog.UpdateConfig(c.Catalog)
+	a.syncDefaultTMDBLibraryHidden(c.Catalog)
 	a.configureCache(c.Cache)
 	c.Cache = a.runningCacheConfig()
 	a.engine.UpdatePlaybackReadAhead(c.Cache.PlaybackReadAhead())
@@ -828,6 +832,74 @@ func (a *App) applyConfig(c config.Config) {
 	a.publishLibrarySections()
 	a.registrar.Trigger()
 	a.publishDashboard()
+}
+
+func (a *App) setDefaultTMDBLibraryDisabled(id core.LibraryID, disabled bool) error {
+	if a == nil || a.cfg == nil {
+		return nil
+	}
+	if id != core.LibraryMovies && id != core.LibraryShows {
+		return nil
+	}
+	return a.cfg.Update(func(cfg *config.Config) error {
+		if id == core.LibraryMovies {
+			cfg.Catalog.DisableDefaultMoviesLibrary = disabled
+		} else {
+			cfg.Catalog.DisableDefaultShowsLibrary = disabled
+		}
+		return nil
+	})
+}
+
+func (a *App) syncDefaultTMDBLibraryHidden(cat config.Catalog) {
+	if a == nil || a.libraries == nil {
+		return
+	}
+	ctx := context.Background()
+	for _, pair := range []struct {
+		id       core.LibraryID
+		disabled bool
+	}{
+		{core.LibraryMovies, cat.DisableDefaultMoviesLibrary},
+		{core.LibraryShows, cat.DisableDefaultShowsLibrary},
+	} {
+		lib, err := a.libraries.Get(ctx, pair.id)
+		if err != nil {
+			if !pair.disabled && errors.Is(err, core.ErrNotFound) {
+				_, _ = a.libraries.EnsureDefault(ctx, pair.id)
+			}
+			continue
+		}
+		if lib.Hidden != pair.disabled {
+			_ = a.libraries.SetHidden(ctx, pair.id, pair.disabled)
+		}
+	}
+}
+
+func (a *App) reconcileDefaultTMDBLibraryState(ctx context.Context, cat config.Catalog) {
+	if a == nil || a.libraries == nil {
+		return
+	}
+	for _, pair := range []struct {
+		id       core.LibraryID
+		disabled bool
+	}{
+		{core.LibraryMovies, cat.DisableDefaultMoviesLibrary},
+		{core.LibraryShows, cat.DisableDefaultShowsLibrary},
+	} {
+		lib, err := a.libraries.Get(ctx, pair.id)
+		if err != nil {
+			if errors.Is(err, core.ErrNotFound) && !pair.disabled {
+				_ = a.setDefaultTMDBLibraryDisabled(pair.id, true)
+			}
+			continue
+		}
+		if lib.Hidden && !pair.disabled {
+			_ = a.setDefaultTMDBLibraryDisabled(pair.id, true)
+		} else if pair.disabled && !lib.Hidden {
+			_ = a.libraries.SetHidden(ctx, pair.id, true)
+		}
+	}
 }
 
 // protectedReleases is every release that must survive cache eviction:
@@ -874,7 +946,7 @@ func (a *App) Run(ctx context.Context) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	a.bindRestart(ctx, cancel)
-	servePprof(ctx, a.log)
+	servePprof(ctx, a.log.With("component", "pprof"))
 	cfg := a.cfg.Get()
 
 	// Leave the cluster last, after background work has stopped.
@@ -919,7 +991,7 @@ func (a *App) Run(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		front = newFrontDoorWithProxyAuth(a.tracker, a.log, a.proxyAuth)
+		front = newFrontDoorWithProxyAuth(a.tracker, a.log.With("component", "frontdoor"), a.proxyAuth)
 		front.serve(ln)
 		defer front.close()
 	}
@@ -1042,7 +1114,7 @@ func (a *App) Run(ctx context.Context) error {
 	background.start(func() { a.discoveryFeatures.Run(ctx) })
 	background.start(func() {
 		a.cluster.RunAsLeader(ctx, "scheduled backups", func(ctx context.Context) {
-			alerts := &backupAlerts{log: a.log}
+			alerts := &backupAlerts{log: a.log.With("component", "backup")}
 			if a.notifications != nil {
 				alerts.notify = func(err error) error { return a.notifications.BackupFailed(ctx, err) }
 			}

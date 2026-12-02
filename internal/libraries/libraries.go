@@ -362,10 +362,19 @@ func nextID(ctx context.Context, tx *sql.Tx) (core.LibraryID, error) {
 // compileCatalogueRules uses the exact bound serving compiler when wired by
 // the app. Standalone stores can still validate the portable rule language.
 func (s *Service) compileCatalogueRules(rules []core.LibraryExclusion, fallback string) (*libraryfilter.Filter, error) {
+	var (
+		f   *libraryfilter.Filter
+		err error
+	)
 	if s.compileCataloguePolicy != nil {
-		return s.compileCataloguePolicy(rules, fallback)
+		f, err = s.compileCataloguePolicy(rules, fallback)
+	} else {
+		f, err = libraryfilter.CompilePolicy(rules, fallback)
 	}
-	return libraryfilter.CompilePolicy(rules, fallback)
+	if s.log != nil && s.log.Enabled(context.Background(), slog.LevelDebug) {
+		s.log.Debug("libraries: compiled catalogue rules", "rules", len(rules), "visibility_default", fallback, "err", err)
+	}
+	return f, err
 }
 
 func defaultPresentation(mt core.MediaType) string {
@@ -373,4 +382,29 @@ func defaultPresentation(mt core.MediaType) string {
 		return `{"vela":{"type":"shows"},"plex":{"base":"show"},"mediaBrowser":{"collectionType":"tvshows"},"stremio":{"type":"series"},"xtream":{"category":"series"},"silo":{"type":"tvshows"}}`
 	}
 	return `{"vela":{"type":"movies"},"plex":{"base":"movie"},"mediaBrowser":{"collectionType":"movies"},"stremio":{"type":"movie"},"xtream":{"category":"movie"},"silo":{"type":"movies"}}`
+}
+
+// EnsureDefault recreates a previously deleted default Movies or TV Shows
+// library (or unhides it if it already exists) when the owner turns the
+// default TMDB library switch back on.
+func (s *Service) EnsureDefault(ctx context.Context, id core.LibraryID) (core.Library, error) {
+	var key, name string
+	var mediaType core.MediaType
+	var sortOrder int
+	switch id {
+	case core.LibraryMovies:
+		key, name, mediaType, sortOrder = "movies", "Movies", core.TypeMovie, 1
+	case core.LibraryShows:
+		key, name, mediaType, sortOrder = "shows", "TV Shows", core.TypeShow, 2
+	default:
+		return core.Library{}, ErrInvalid
+	}
+	now := s.now().Unix()
+	if _, err := s.db.ExecContext(ctx, `INSERT INTO libraries(id, key, name, source, media_type, sort, hidden, present, created_at, updated_at)
+VALUES(?, ?, ?, 'catalogue', ?, ?, 0, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET hidden = 0, updated_at = excluded.updated_at`,
+		int64(id), key, name, string(mediaType), sortOrder, defaultPresentation(mediaType), now, now); err != nil {
+		return core.Library{}, err
+	}
+	s.gen.Add(1)
+	return s.Get(ctx, id)
 }

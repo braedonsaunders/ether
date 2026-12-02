@@ -2,8 +2,11 @@ package store
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql/driver"
+	"encoding/hex"
 	"io"
+	"log/slog"
 	"reflect"
 	"runtime"
 	"sort"
@@ -58,6 +61,45 @@ func WithQueryStats(ctx context.Context) (context.Context, *QueryStats) {
 		return context.WithValue(ctx, queryStatsKey{}, &chainedStats{inner: s, outer: outer}), s
 	}
 	return context.WithValue(ctx, queryStatsKey{}, s), s
+}
+
+const slowQueryThreshold = 100 * time.Millisecond
+
+func storeLog() *slog.Logger {
+	return slog.Default().With("component", "store")
+}
+
+func storeDebugEnabled(ctx context.Context) bool {
+	return slog.Default().Enabled(ctx, slog.LevelDebug)
+}
+
+func sqlFingerprint(query string) (verb, hash string) {
+	fields := strings.Fields(query)
+	if len(fields) > 0 {
+		verb = strings.ToUpper(fields[0])
+	}
+	normalized := strings.Join(fields, " ")
+	sum := sha256.Sum256([]byte(normalized))
+	return verb, hex.EncodeToString(sum[:6])
+}
+
+func logSlowQuery(ctx context.Context, op, query string, d time.Duration) {
+	if d < slowQueryThreshold {
+		return
+	}
+	if log := storeLog(); log.Enabled(ctx, slog.LevelDebug) {
+		verb, hash := sqlFingerprint(query)
+		log.Debug("store: slow query", "op", op, "duration", d, "sql_op", verb, "sql_hash", hash)
+	}
+}
+
+func logSlowTxBegin(ctx context.Context, d time.Duration) {
+	if d < slowQueryThreshold {
+		return
+	}
+	if log := storeLog(); log.Enabled(ctx, slog.LevelDebug) {
+		log.Debug("store: slow tx begin", "duration", d)
+	}
 }
 
 // DetachQueryStats returns ctx without its QueryStats: work a request starts

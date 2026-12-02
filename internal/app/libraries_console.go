@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/blobcache"
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
@@ -413,6 +414,23 @@ func (c *librariesConsole) browseTitles(ctx context.Context, lib core.Library, r
 	return c.app.collections.BrowseTitles(ctx, q)
 }
 
+func isDisabledDefaultTMDBLibrary(lib core.Library, cat config.Catalog) bool {
+	if cat.DisableDefaultMoviesLibrary && lib.ID == core.LibraryMovies {
+		return true
+	}
+	if cat.DisableDefaultShowsLibrary && lib.ID == core.LibraryShows {
+		return true
+	}
+	return false
+}
+
+func (c *librariesConsole) catalogConfig() config.Catalog {
+	if c.app == nil || c.app.cfg == nil {
+		return config.Catalog{}
+	}
+	return c.app.cfg.Get().Catalog
+}
+
 func (c *librariesConsole) library(w http.ResponseWriter, r *http.Request) (core.Library, bool) {
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil || id <= 0 {
@@ -420,8 +438,8 @@ func (c *librariesConsole) library(w http.ResponseWriter, r *http.Request) (core
 		return core.Library{}, false
 	}
 	lib, err := c.app.libraries.Get(r.Context(), core.LibraryID(id))
-	if err != nil {
-		libError(w, libErrStatus(err), "Library not found")
+	if err != nil || isDisabledDefaultTMDBLibrary(lib, c.catalogConfig()) {
+		libError(w, libErrStatus(core.ErrNotFound), "Library not found")
 		return core.Library{}, false
 	}
 	return lib, true
@@ -435,9 +453,13 @@ func (c *librariesConsole) handler() http.Handler {
 			libError(w, libErrStatus(err), "Could not list libraries")
 			return
 		}
-		out := make([]libraryDTO, len(libs))
-		for i, lib := range libs {
-			out[i] = c.decorate(r.Context(), lib)
+		catCfg := c.catalogConfig()
+		out := make([]libraryDTO, 0, len(libs))
+		for _, lib := range libs {
+			if isDisabledDefaultTMDBLibrary(lib, catCfg) {
+				continue
+			}
+			out = append(out, c.decorate(r.Context(), lib))
 		}
 		libJSON(w, http.StatusOK, map[string]any{"libraries": out})
 	})
@@ -613,6 +635,12 @@ func (c *librariesConsole) handler() http.Handler {
 				libError(w, libErrStatus(err), "Could not update the library")
 				return
 			}
+			if (lib.ID == core.LibraryMovies || lib.ID == core.LibraryShows) && c.app != nil && c.app.cfg != nil {
+				if err := c.app.setDefaultTMDBLibraryDisabled(lib.ID, *body.Hidden); err != nil {
+					libError(w, http.StatusInternalServerError, "Could not update catalog settings")
+					return
+				}
+			}
 			sectionsChanged = true
 		}
 		if body.Sort != nil {
@@ -733,6 +761,12 @@ func (c *librariesConsole) handler() http.Handler {
 		if err := c.app.libraries.Delete(r.Context(), lib.ID); err != nil {
 			libError(w, libErrStatus(err), "Could not delete the library")
 			return
+		}
+		if (lib.ID == core.LibraryMovies || lib.ID == core.LibraryShows) && c.app != nil && c.app.cfg != nil {
+			if err := c.app.setDefaultTMDBLibraryDisabled(lib.ID, true); err != nil {
+				libError(w, http.StatusInternalServerError, "Could not update catalog settings")
+				return
+			}
 		}
 		c.app.cleanupLibraryQualityRules(lib.ID)
 		if lib.Source == core.LibraryPlugin && c.app.pluginsRT != nil && c.app.pluginsRT.pluginitems != nil {
