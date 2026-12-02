@@ -11157,5 +11157,26 @@
   "m_1ffeff26ceb1db": {
     "one": "{count} mal",
     "other": "{count} maler"
-  }
+  },
+  "m_002948f18df7f7": "Admin-API-nøkkel tilbakekalt",
+  "m_0084a6ad075f22": "Opprett bearer-tokens for automatisering og skript for tilgang til Ethers admin-API.",
+  "m_010845c641b630": "Utløp",
+  "m_0643e44eed03e9": "Kopier denne nøkkelen nå. Du vil ikke kunne se den igjen.",
+  "m_074b4385f373f1": "Aldri brukt",
+  "m_099196ac02cad9": "90 dager",
+  "m_0a1e1592d4717e": "30 dager",
+  "m_0d4c9d00983355": "Ingen admin-API-nøkler ennå.",
+  "m_0deab109e0fda3": "Admin-API-nøkler",
+  "m_0e31b817d94cbf": "Nøkkelnavn",
+  "m_0e466082a00975": "Generer nøkkel",
+  "m_0f30e869980ff2": "Sist brukt {date}",
+  "m_0fdc17678fae80": "Skrivebeskyttet",
+  "m_182ca0169f70df": "Admin-API-nøkkel opprettet",
+  "m_1b9b7fe9b23ff0": "1 år",
+  "m_1c9b6306854f70": "Full admin",
+  "m_1e23ca6f8170e0": "For eksempel CI- eller sikkerhetskopiskript",
+  "m_1e5fbe5528002a": "Kunne ikke kopiere API-nøkkelen",
+  "m_1ee2f05506b491": "API-nøkkel kopiert",
+  "m_1f10a46fc1db73": "Omfang",
+  "m_1fe05816079854": "Ingen utløpsdato"
 }

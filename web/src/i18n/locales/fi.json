@@ -11157,5 +11157,26 @@
   "m_1ffeff26ceb1db": {
     "one": "{count} malli",
     "other": "{count} mallia"
-  }
+  },
+  "m_002948f18df7f7": "Ylläpidon API-avain peruutettu",
+  "m_0084a6ad075f22": "Luo bearer-tunnisteita automaatiota ja skriptejä varten Etherin ylläpito-API:n käyttöön.",
+  "m_010845c641b630": "Vanheneminen",
+  "m_0643e44eed03e9": "Kopioi tämä avain nyt. Et voi nähdä sitä uudelleen.",
+  "m_074b4385f373f1": "Ei koskaan käytetty",
+  "m_099196ac02cad9": "90 päivää",
+  "m_0a1e1592d4717e": "30 päivää",
+  "m_0d4c9d00983355": "Ei vielä ylläpidon API-avaimia.",
+  "m_0deab109e0fda3": "Ylläpidon API-avaimet",
+  "m_0e31b817d94cbf": "Avaimen nimi",
+  "m_0e466082a00975": "Luo avain",
+  "m_0f30e869980ff2": "Viimeksi käytetty {date}",
+  "m_0fdc17678fae80": "Vain luku",
+  "m_182ca0169f70df": "Ylläpidon API-avain luotu",
+  "m_1b9b7fe9b23ff0": "1 vuosi",
+  "m_1c9b6306854f70": "Täysi ylläpito",
+  "m_1e23ca6f8170e0": "Esimerkiksi CI- tai varmuuskopioskripti",
+  "m_1e5fbe5528002a": "API-avainta ei voitu kopioida",
+  "m_1ee2f05506b491": "API-avain kopioitu",
+  "m_1f10a46fc1db73": "Laajuus",
+  "m_1fe05816079854": "Ei vanhenemista"
 }

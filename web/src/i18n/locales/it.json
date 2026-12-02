@@ -11427,5 +11427,26 @@
     "many": "{count} modelli",
     "one": "{count} modello",
     "other": "{count} modelli"
-  }
+  },
+  "m_002948f18df7f7": "Chiave API di amministrazione revocata",
+  "m_0084a6ad075f22": "Crea token bearer per automazioni e script per accedere all’API di amministrazione di Ether.",
+  "m_010845c641b630": "Scadenza",
+  "m_0643e44eed03e9": "Copia questa chiave ora. Non potrai visualizzarla di nuovo.",
+  "m_074b4385f373f1": "Mai utilizzata",
+  "m_099196ac02cad9": "90 giorni",
+  "m_0a1e1592d4717e": "30 giorni",
+  "m_0d4c9d00983355": "Nessuna chiave API di amministrazione ancora.",
+  "m_0deab109e0fda3": "Chiavi API di amministrazione",
+  "m_0e31b817d94cbf": "Nome chiave",
+  "m_0e466082a00975": "Genera chiave",
+  "m_0f30e869980ff2": "Ultimo utilizzo: {date}",
+  "m_0fdc17678fae80": "Sola lettura",
+  "m_182ca0169f70df": "Chiave API di amministrazione creata",
+  "m_1b9b7fe9b23ff0": "1 anno",
+  "m_1c9b6306854f70": "Amministrazione completa",
+  "m_1e23ca6f8170e0": "Ad esempio, CI o script di backup",
+  "m_1e5fbe5528002a": "Impossibile copiare la chiave API",
+  "m_1ee2f05506b491": "Chiave API copiata",
+  "m_1f10a46fc1db73": "Ambito",
+  "m_1fe05816079854": "Nessuna scadenza"
 }

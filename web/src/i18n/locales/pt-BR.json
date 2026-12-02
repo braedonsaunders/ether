@@ -11427,5 +11427,26 @@
     "many": "{count} modelos",
     "one": "{count} modelo",
     "other": "{count} modelos"
-  }
+  },
+  "m_002948f18df7f7": "Chave de API de administração revogada",
+  "m_0084a6ad075f22": "Crie tokens bearer para automações e scripts acessarem a API de administração do Ether.",
+  "m_010845c641b630": "Expiração",
+  "m_0643e44eed03e9": "Copie esta chave agora. Você não poderá vê-la novamente.",
+  "m_074b4385f373f1": "Nunca usada",
+  "m_099196ac02cad9": "90 dias",
+  "m_0a1e1592d4717e": "30 dias",
+  "m_0d4c9d00983355": "Nenhuma chave de API de administração ainda.",
+  "m_0deab109e0fda3": "Chaves de API de administração",
+  "m_0e31b817d94cbf": "Nome da chave",
+  "m_0e466082a00975": "Gerar chave",
+  "m_0f30e869980ff2": "Último uso em {date}",
+  "m_0fdc17678fae80": "Somente leitura",
+  "m_182ca0169f70df": "Chave de API de administração criada",
+  "m_1b9b7fe9b23ff0": "1 ano",
+  "m_1c9b6306854f70": "Administração completa",
+  "m_1e23ca6f8170e0": "Por exemplo, CI ou script de backup",
+  "m_1e5fbe5528002a": "Não foi possível copiar a chave de API",
+  "m_1ee2f05506b491": "Chave de API copiada",
+  "m_1f10a46fc1db73": "Escopo",
+  "m_1fe05816079854": "Sem expiração"
 }

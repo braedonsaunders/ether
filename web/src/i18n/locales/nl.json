@@ -11157,5 +11157,26 @@
   "m_1ffeff26ceb1db": {
     "one": "{count} sjabloon",
     "other": "{count} sjablonen"
-  }
+  },
+  "m_002948f18df7f7": "Beheer-API-sleutel ingetrokken",
+  "m_0084a6ad075f22": "Maak bearer-tokens aan voor automatisering en scripts met toegang tot de Ether-beheer-API.",
+  "m_010845c641b630": "Vervaldatum",
+  "m_0643e44eed03e9": "Kopieer deze sleutel nu. Je kunt deze later niet opnieuw bekijken.",
+  "m_074b4385f373f1": "Nooit gebruikt",
+  "m_099196ac02cad9": "90 dagen",
+  "m_0a1e1592d4717e": "30 dagen",
+  "m_0d4c9d00983355": "Nog geen beheer-API-sleutels.",
+  "m_0deab109e0fda3": "Beheer-API-sleutels",
+  "m_0e31b817d94cbf": "Sleutelnaam",
+  "m_0e466082a00975": "Sleutel genereren",
+  "m_0f30e869980ff2": "Laatst gebruikt op {date}",
+  "m_0fdc17678fae80": "Alleen-lezen",
+  "m_182ca0169f70df": "Beheer-API-sleutel aangemaakt",
+  "m_1b9b7fe9b23ff0": "1 jaar",
+  "m_1c9b6306854f70": "Volledig beheer",
+  "m_1e23ca6f8170e0": "Bijvoorbeeld CI- of back-upscript",
+  "m_1e5fbe5528002a": "Kon API-sleutel niet kopiëren",
+  "m_1ee2f05506b491": "API-sleutel gekopieerd",
+  "m_1f10a46fc1db73": "Bereik",
+  "m_1fe05816079854": "Geen vervaldatum"
 }

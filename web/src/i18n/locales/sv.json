@@ -11157,5 +11157,26 @@
   "m_1ffeff26ceb1db": {
     "one": "{count} mall",
     "other": "{count} mallar"
-  }
+  },
+  "m_002948f18df7f7": "Admin-API-nyckel återkallad",
+  "m_0084a6ad075f22": "Skapa bearer-token för automatisering och skript för att komma åt Ethers admin-API.",
+  "m_010845c641b630": "Utgångstid",
+  "m_0643e44eed03e9": "Kopiera den här nyckeln nu. Du kommer inte kunna se den igen.",
+  "m_074b4385f373f1": "Aldrig använd",
+  "m_099196ac02cad9": "90 dagar",
+  "m_0a1e1592d4717e": "30 dagar",
+  "m_0d4c9d00983355": "Inga admin-API-nycklar ännu.",
+  "m_0deab109e0fda3": "Admin-API-nycklar",
+  "m_0e31b817d94cbf": "Nyckelnamn",
+  "m_0e466082a00975": "Generera nyckel",
+  "m_0f30e869980ff2": "Senast använd {date}",
+  "m_0fdc17678fae80": "Skrivskyddad",
+  "m_182ca0169f70df": "Admin-API-nyckel skapad",
+  "m_1b9b7fe9b23ff0": "1 år",
+  "m_1c9b6306854f70": "Full admin",
+  "m_1e23ca6f8170e0": "Till exempel CI- eller säkerhetskopieringsskript",
+  "m_1e5fbe5528002a": "Kunde inte kopiera API-nyckeln",
+  "m_1ee2f05506b491": "API-nyckel kopierad",
+  "m_1f10a46fc1db73": "Behörighet",
+  "m_1fe05816079854": "Ingen utgångstid"
 }

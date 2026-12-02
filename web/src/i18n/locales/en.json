@@ -11178,5 +11178,26 @@
   "m_1ffeff26ceb1db": {
     "one": "{count} template",
     "other": "{count} templates"
-  }
+  },
+  "m_002948f18df7f7": "Admin API key revoked",
+  "m_0084a6ad075f22": "Create bearer tokens for automation and scripts to access the Ether admin API.",
+  "m_010845c641b630": "Expiration",
+  "m_0643e44eed03e9": "Copy this key now. You will not be able to see it again.",
+  "m_074b4385f373f1": "Never used",
+  "m_099196ac02cad9": "90 days",
+  "m_0a1e1592d4717e": "30 days",
+  "m_0d4c9d00983355": "No admin API keys yet.",
+  "m_0deab109e0fda3": "Admin API keys",
+  "m_0e31b817d94cbf": "Key name",
+  "m_0e466082a00975": "Generate key",
+  "m_0f30e869980ff2": "Last used {date}",
+  "m_0fdc17678fae80": "Read-only",
+  "m_182ca0169f70df": "Admin API key created",
+  "m_1b9b7fe9b23ff0": "1 year",
+  "m_1c9b6306854f70": "Full admin",
+  "m_1e23ca6f8170e0": "For example, CI or backup script",
+  "m_1e5fbe5528002a": "Could not copy API key",
+  "m_1ee2f05506b491": "API key copied",
+  "m_1f10a46fc1db73": "Scope",
+  "m_1fe05816079854": "No expiration"
 }

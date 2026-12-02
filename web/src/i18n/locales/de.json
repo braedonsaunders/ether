@@ -11157,5 +11157,26 @@
   "m_1ffeff26ceb1db": {
     "one": "{count} Vorlage",
     "other": "{count} Vorlagen"
-  }
+  },
+  "m_002948f18df7f7": "Admin-API-Schlüssel widerrufen",
+  "m_0084a6ad075f22": "Erstellen Sie Bearer-Token für Automatisierungen und Skripte zum Zugriff auf die Ether-Admin-API.",
+  "m_010845c641b630": "Ablauf",
+  "m_0643e44eed03e9": "Kopieren Sie diesen Schlüssel jetzt. Er wird danach nicht erneut angezeigt.",
+  "m_074b4385f373f1": "Nie verwendet",
+  "m_099196ac02cad9": "90 Tage",
+  "m_0a1e1592d4717e": "30 Tage",
+  "m_0d4c9d00983355": "Noch keine Admin-API-Schlüssel vorhanden.",
+  "m_0deab109e0fda3": "Admin-API-Schlüssel",
+  "m_0e31b817d94cbf": "Schlüsselname",
+  "m_0e466082a00975": "Schlüssel erstellen",
+  "m_0f30e869980ff2": "Zuletzt verwendet: {date}",
+  "m_0fdc17678fae80": "Nur Lesen",
+  "m_182ca0169f70df": "Admin-API-Schlüssel erstellt",
+  "m_1b9b7fe9b23ff0": "1 Jahr",
+  "m_1c9b6306854f70": "Vollzugriff (Admin)",
+  "m_1e23ca6f8170e0": "Zum Beispiel CI- oder Backup-Skript",
+  "m_1e5fbe5528002a": "API-Schlüssel konnte nicht kopiert werden",
+  "m_1ee2f05506b491": "API-Schlüssel kopiert",
+  "m_1f10a46fc1db73": "Berechtigung",
+  "m_1fe05816079854": "Kein Ablauf"
 }

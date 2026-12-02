@@ -11145,5 +11145,26 @@
   "m_1ffeff26ceb1db": {
     "one": "{count} şablon",
     "other": "{count} şablon"
-  }
+  },
+  "m_002948f18df7f7": "Yönetici API anahtarı iptal edildi",
+  "m_0084a6ad075f22": "Otomasyon ve betiklerin Ether yönetici API'sine erişmesi için bearer belirteçleri oluşturun.",
+  "m_010845c641b630": "Süre sonu",
+  "m_0643e44eed03e9": "Bu anahtarı şimdi kopyalayın. Bir daha göremeyeceksiniz.",
+  "m_074b4385f373f1": "Hiç kullanılmadı",
+  "m_099196ac02cad9": "90 gün",
+  "m_0a1e1592d4717e": "30 gün",
+  "m_0d4c9d00983355": "Henüz yönetici API anahtarı yok.",
+  "m_0deab109e0fda3": "Yönetici API anahtarları",
+  "m_0e31b817d94cbf": "Anahtar adı",
+  "m_0e466082a00975": "Anahtar oluştur",
+  "m_0f30e869980ff2": "Son kullanım: {date}",
+  "m_0fdc17678fae80": "Salt okunur",
+  "m_182ca0169f70df": "Yönetici API anahtarı oluşturuldu",
+  "m_1b9b7fe9b23ff0": "1 yıl",
+  "m_1c9b6306854f70": "Tam yönetici",
+  "m_1e23ca6f8170e0": "Örneğin, CI veya yedekleme betiği",
+  "m_1e5fbe5528002a": "API anahtarı kopyalanamadı",
+  "m_1ee2f05506b491": "API anahtarı kopyalandı",
+  "m_1f10a46fc1db73": "Kapsam",
+  "m_1fe05816079854": "Süresiz"
 }

@@ -11157,5 +11157,26 @@
   "m_1ffeff26ceb1db": {
     "one": "{count} skabelon",
     "other": "{count} skabeloner"
-  }
+  },
+  "m_002948f18df7f7": "Admin-API-nøgle tilbagekaldt",
+  "m_0084a6ad075f22": "Opret bearer-tokens til automatisering og scripts for at få adgang til Ethers admin-API.",
+  "m_010845c641b630": "Udløb",
+  "m_0643e44eed03e9": "Kopiér denne nøgle nu. Du vil ikke kunne se den igen.",
+  "m_074b4385f373f1": "Aldrig brugt",
+  "m_099196ac02cad9": "90 dage",
+  "m_0a1e1592d4717e": "30 dage",
+  "m_0d4c9d00983355": "Ingen admin-API-nøgler endnu.",
+  "m_0deab109e0fda3": "Admin-API-nøgler",
+  "m_0e31b817d94cbf": "Nøglenavn",
+  "m_0e466082a00975": "Generer nøgle",
+  "m_0f30e869980ff2": "Sidst brugt {date}",
+  "m_0fdc17678fae80": "Skrivebeskyttet",
+  "m_182ca0169f70df": "Admin-API-nøgle oprettet",
+  "m_1b9b7fe9b23ff0": "1 år",
+  "m_1c9b6306854f70": "Fuld admin",
+  "m_1e23ca6f8170e0": "For eksempel CI eller backup-script",
+  "m_1e5fbe5528002a": "Kunne ikke kopiere API-nøglen",
+  "m_1ee2f05506b491": "API-nøgle kopieret",
+  "m_1f10a46fc1db73": "Omfang",
+  "m_1fe05816079854": "Intet udløb"
 }

@@ -11423,5 +11423,26 @@
     "many": "{count} plantillas",
     "one": "{count} plantilla",
     "other": "{count} plantillas"
-  }
+  },
+  "m_002948f18df7f7": "Clave API de administración revocada",
+  "m_0084a6ad075f22": "Crea tokens bearer para que scripts y automatizaciones accedan a la API de administración de Ether.",
+  "m_010845c641b630": "Caducidad",
+  "m_0643e44eed03e9": "Copia esta clave ahora. No podrás volver a verla.",
+  "m_074b4385f373f1": "Nunca usada",
+  "m_099196ac02cad9": "90 días",
+  "m_0a1e1592d4717e": "30 días",
+  "m_0d4c9d00983355": "Todavía no hay claves API de administración.",
+  "m_0deab109e0fda3": "Claves API de administración",
+  "m_0e31b817d94cbf": "Nombre de la clave",
+  "m_0e466082a00975": "Generar clave",
+  "m_0f30e869980ff2": "Último uso: {date}",
+  "m_0fdc17678fae80": "Solo lectura",
+  "m_182ca0169f70df": "Clave API de administración creada",
+  "m_1b9b7fe9b23ff0": "1 año",
+  "m_1c9b6306854f70": "Administración completa",
+  "m_1e23ca6f8170e0": "Por ejemplo, CI o script de respaldo",
+  "m_1e5fbe5528002a": "No se pudo copiar la clave API",
+  "m_1ee2f05506b491": "Clave API copiada",
+  "m_1f10a46fc1db73": "Alcance",
+  "m_1fe05816079854": "Sin caducidad"
 }

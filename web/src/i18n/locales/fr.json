@@ -11423,5 +11423,26 @@
     "many": "{count} modèles",
     "one": "{count} modèle",
     "other": "{count} modèles"
-  }
+  },
+  "m_002948f18df7f7": "Clé API d’administration révoquée",
+  "m_0084a6ad075f22": "Créez des jetons bearer pour permettre aux scripts et automatisations d’accéder à l’API d’administration d’Ether.",
+  "m_010845c641b630": "Expiration",
+  "m_0643e44eed03e9": "Copiez cette clé maintenant. Vous ne pourrez plus l’afficher par la suite.",
+  "m_074b4385f373f1": "Jamais utilisée",
+  "m_099196ac02cad9": "90 jours",
+  "m_0a1e1592d4717e": "30 jours",
+  "m_0d4c9d00983355": "Aucune clé API d’administration pour le moment.",
+  "m_0deab109e0fda3": "Clés API d’administration",
+  "m_0e31b817d94cbf": "Nom de la clé",
+  "m_0e466082a00975": "Générer une clé",
+  "m_0f30e869980ff2": "Dernière utilisation le {date}",
+  "m_0fdc17678fae80": "Lecture seule",
+  "m_182ca0169f70df": "Clé API d’administration créée",
+  "m_1b9b7fe9b23ff0": "1 an",
+  "m_1c9b6306854f70": "Administration complète",
+  "m_1e23ca6f8170e0": "Par exemple, CI ou script de sauvegarde",
+  "m_1e5fbe5528002a": "Impossible de copier la clé API",
+  "m_1ee2f05506b491": "Clé API copiée",
+  "m_1f10a46fc1db73": "Portée",
+  "m_1fe05816079854": "Sans expiration"
 }

@@ -11703,5 +11703,26 @@
     "many": "{count} šablony",
     "one": "{count} šablona",
     "other": "{count} šablon"
-  }
+  },
+  "m_002948f18df7f7": "Klíč API správce byl odvolán",
+  "m_0084a6ad075f22": "Vytvořte bearer tokeny pro automatizaci a skripty pro přístup k administračnímu API Ether.",
+  "m_010845c641b630": "Platnost",
+  "m_0643e44eed03e9": "Zkopírujte tento klíč hned. Znovu jej již neuvidíte.",
+  "m_074b4385f373f1": "Nikdy nepoužito",
+  "m_099196ac02cad9": "90 dní",
+  "m_0a1e1592d4717e": "30 dní",
+  "m_0d4c9d00983355": "Zatím nejsou žádné klíče API správce.",
+  "m_0deab109e0fda3": "Klíče API správce",
+  "m_0e31b817d94cbf": "Název klíče",
+  "m_0e466082a00975": "Vygenerovat klíč",
+  "m_0f30e869980ff2": "Naposledy použito {date}",
+  "m_0fdc17678fae80": "Pouze pro čtení",
+  "m_182ca0169f70df": "Klíč API správce byl vytvořen",
+  "m_1b9b7fe9b23ff0": "1 rok",
+  "m_1c9b6306854f70": "Plný správce",
+  "m_1e23ca6f8170e0": "Například CI nebo zálohovací skript",
+  "m_1e5fbe5528002a": "Klíč API se nepodařilo zkopírovat",
+  "m_1ee2f05506b491": "Klíč API zkopírován",
+  "m_1f10a46fc1db73": "Rozsah",
+  "m_1fe05816079854": "Bez vypršení"
 }
