@@ -79,6 +79,13 @@ func (t hostRewriteTransport) RoundTrip(req *http.Request) (*http.Response, erro
 
 func newKindTestHarness(t *testing.T, liveTimeout time.Duration, httpClient *http.Client) *kindTestHarness {
 	t.Helper()
+	return newKindTestHarnessDB(t, liveTimeout, httpClient, store.OpenTest(t))
+}
+
+// newKindTestHarnessDB is newKindTestHarness over a caller-supplied migrated
+// database, for tests that wrap the driver to count queries.
+func newKindTestHarnessDB(t *testing.T, liveTimeout time.Duration, httpClient *http.Client, db *sql.DB) *kindTestHarness {
+	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 
@@ -87,7 +94,6 @@ func newKindTestHarness(t *testing.T, liveTimeout time.Duration, httpClient *htt
 	if err != nil {
 		t.Fatal(err)
 	}
-	db := store.OpenTest(t)
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 
 	libs, err := libraries.New(ctx, db, libraries.Options{Logger: log})

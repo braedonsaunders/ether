@@ -814,6 +814,7 @@ func (c *KindCatalog) Browse(ctx context.Context, lib core.Library, q frontend.I
 	bq := pluginitems.BrowseQuery{
 		NoTotal:          q.NoTotal,
 		CheapTotal:       q.CheapTotal,
+		KeysOnly:         q.KeysOnly,
 		Policy:           policy,
 		LibraryID:        lib.ID,
 		ViewerID:         core.CatalogViewerID(ctx),
@@ -843,6 +844,15 @@ func (c *KindCatalog) Browse(ctx context.Context, lib core.Library, q frontend.I
 	page, err := c.items.Browse(ctx, bq)
 	if err != nil {
 		return experience.PluginBrowsePage{}, err
+	}
+	if q.KeysOnly {
+		// Cursor skip: the caller reads only the length, Total and cursor.
+		return experience.PluginBrowsePage{
+			Items:      make([]core.Title, len(page.Items)),
+			Total:      page.Total,
+			TotalExact: page.TotalExact,
+			NextCursor: page.NextCursor,
+		}, nil
 	}
 	titles := c.projectItems(ctx, rec, lib, page.Items)
 	if flatAudioQuery(rec.Decl, lib.Present, q) {

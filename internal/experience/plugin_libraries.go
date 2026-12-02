@@ -1184,6 +1184,7 @@ func (s *Service) readPluginLibraryItems(ctx context.Context, v *core.User, lib 
 		stepQ := q
 		stepQ.NoTotal = true
 		stepQ.CheapTotal = false
+		stepQ.KeysOnly = true
 		for curOffset < offset {
 			step := min(offset-curOffset, 500)
 			page, err := s.d.PluginLibraries.Browse(ctx, lib, stepQ, cursor, step)

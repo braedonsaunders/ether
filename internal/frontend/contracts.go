@@ -483,6 +483,11 @@ type ItemQuery struct {
 	// cached counts, or bounded index counts); otherwise Page.TotalExact stays
 	// false and no full-library count runs.
 	CheapTotal bool
+	// KeysOnly asks a plugin library browse for just enough to advance a
+	// keyset cursor: the page's length, Total and NextCursor. Items come
+	// back unprojected (zero Titles, one per row) and without art. It is
+	// for skipping to an offset, where the skipped items are thrown away.
+	KeysOnly bool
 	// SuppressExpand disables on-demand background plugin facet/person expansion
 	// for internal shelf probes and search fan-out.
 	SuppressExpand bool

@@ -29,19 +29,23 @@ type BrowseQuery struct {
 	// plugin_item_tally or a single-parent child count, without scanning the
 	// whole library.
 	CheapTotal bool
-	Policy     *libraryfilter.Filter
-	TabPolicy  *libraryfilter.Filter
-	ViewerID   int64
-	Hidden     bool
-	LibraryID  core.LibraryID
-	ParentRef  core.ItemRef
-	Level      string
-	Levels     []string
-	AnyLevel   bool
-	PersonID   int64
-	Sort       string              // title (default), added, released, year, rating, index, lastViewed
-	Desc       bool                // false = default direction for Sort; true = reverse
-	Facets     map[string][]string // field key -> values, any of (OR within key, AND across keys)
+	// KeysOnly skips art hydration: callers that only need the page length,
+	// Total and NextCursor (advancing a keyset cursor past skipped rows).
+	// The sort columns the cursor needs come with the item row itself.
+	KeysOnly  bool
+	Policy    *libraryfilter.Filter
+	TabPolicy *libraryfilter.Filter
+	ViewerID  int64
+	Hidden    bool
+	LibraryID core.LibraryID
+	ParentRef core.ItemRef
+	Level     string
+	Levels    []string
+	AnyLevel  bool
+	PersonID  int64
+	Sort      string              // title (default), added, released, year, rating, index, lastViewed
+	Desc      bool                // false = default direction for Sort; true = reverse
+	Facets    map[string][]string // field key -> values, any of (OR within key, AND across keys)
 	// AllFacets requires every listed value per field; ExcludeFacets
 	// drops items having any listed value; AnyGroups adds one OR-group
 	// per entry (a single {field, values} list or {any: [...]} across
@@ -649,7 +653,7 @@ func (s *Service) Browse(ctx context.Context, q BrowseQuery) (BrowsePage, error)
 		nextCursor = encodeBrowseCursor(cur)
 	}
 
-	if len(items) > 0 {
+	if len(items) > 0 && !q.KeysOnly {
 		if err := s.hydrateArtSlice(ctx, items); err != nil {
 			return BrowsePage{}, err
 		}

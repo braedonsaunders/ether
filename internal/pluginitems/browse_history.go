@@ -143,7 +143,7 @@ LIMIT ?`
 				IntVal:  lastViewed,
 				ItemRef: string(last.Ref),
 			})
-			if len(items) > 0 {
+			if len(items) > 0 && !q.KeysOnly {
 				if err := s.hydrateArtSlice(ctx, items); err != nil {
 					return BrowsePage{}, err
 				}
@@ -261,7 +261,7 @@ LIMIT ?`
 		}
 	}
 
-	if len(items) > 0 {
+	if len(items) > 0 && !q.KeysOnly {
 		if err := s.hydrateArtSlice(ctx, items); err != nil {
 			return BrowsePage{}, err
 		}
