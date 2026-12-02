@@ -3,6 +3,7 @@
 package tmdb
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -281,4 +282,7 @@ func (c *Client) UpdateConfig(cfg config.Catalog) {
 	c.operator = operator
 	c.generation++
 	c.cache = newRespCache(c.opts.cacheMaxEntries, c.opts.cacheMaxBytes)
+	if c.debugEnabled(context.Background()) {
+		c.log.Debug("tmdb: config updated", "language", lang, "region", region, "has_key", key != "", "generation", c.generation)
+	}
 }

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/braedonsaunders/ether/internal/debuggate"
 	"log/slog"
 	"strings"
 	"sync/atomic"
@@ -362,10 +363,19 @@ func nextID(ctx context.Context, tx *sql.Tx) (core.LibraryID, error) {
 // compileCatalogueRules uses the exact bound serving compiler when wired by
 // the app. Standalone stores can still validate the portable rule language.
 func (s *Service) compileCatalogueRules(rules []core.LibraryExclusion, fallback string) (*libraryfilter.Filter, error) {
+	var (
+		f   *libraryfilter.Filter
+		err error
+	)
 	if s.compileCataloguePolicy != nil {
-		return s.compileCataloguePolicy(rules, fallback)
+		f, err = s.compileCataloguePolicy(rules, fallback)
+	} else {
+		f, err = libraryfilter.CompilePolicy(rules, fallback)
 	}
-	return libraryfilter.CompilePolicy(rules, fallback)
+	if s.debugEnabled(context.Background()) {
+		s.log.Debug("libraries: compiled catalogue rules", "rules", len(rules), "visibility_default", fallback, "err", err)
+	}
+	return f, err
 }
 
 func defaultPresentation(mt core.MediaType) string {
@@ -373,4 +383,11 @@ func defaultPresentation(mt core.MediaType) string {
 		return `{"vela":{"type":"shows"},"plex":{"base":"show"},"mediaBrowser":{"collectionType":"tvshows"},"stremio":{"type":"series"},"xtream":{"category":"series"},"silo":{"type":"tvshows"}}`
 	}
 	return `{"vela":{"type":"movies"},"plex":{"base":"movie"},"mediaBrowser":{"collectionType":"movies"},"stremio":{"type":"movie"},"xtream":{"category":"movie"},"silo":{"type":"movies"}}`
+}
+
+// debugEnabled reports whether Debug output would reach a sink that wants it.
+// It consults debuggate so the console buffer, which accepts Debug at every
+// level, does not make call sites build debug records at Info.
+func (s *Service) debugEnabled(ctx context.Context) bool {
+	return s.log != nil && debuggate.Enabled(ctx, s.log)
 }

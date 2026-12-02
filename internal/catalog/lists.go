@@ -200,7 +200,7 @@ func (c *Catalog) SearchAll(ctx context.Context, query string, types []core.Medi
 	return c.searchWithOpts(ctx, query, types, limit, true)
 }
 
-func (c *Catalog) searchWithOpts(ctx context.Context, query string, types []core.MediaType, limit int, unfiltered bool) ([]core.Title, error) {
+func (c *Catalog) searchWithOpts(ctx context.Context, query string, types []core.MediaType, limit int, unfiltered bool) (items []core.Title, err error) {
 	defer core.MeasureSearch(ctx, "catalog")()
 	query = strings.TrimSpace(query)
 	if query == "" {
@@ -208,6 +208,12 @@ func (c *Catalog) searchWithOpts(ctx context.Context, query string, types []core
 	}
 	if limit <= 0 {
 		limit = 20
+	}
+	if c.debugEnabled(ctx) {
+		start := time.Now()
+		defer func() {
+			c.log.DebugContext(ctx, "catalog: search", "results", len(items), "types", len(types), "limit", limit, "unfiltered", unfiltered, "took", time.Since(start), "err", err)
+		}()
 	}
 	coldCtx := ctx
 	if core.ColdSearch(ctx) && c.TMDBConfigured() {
@@ -219,7 +225,7 @@ func (c *Catalog) searchWithOpts(ctx context.Context, query string, types []core
 		// the same provider allowance.
 		coldCtx = WithReadWaitBudget(ctx, coldSourceSearchWait)
 	}
-	items, err := c.searchTitlesOpts(ctx, coldCtx, query, types, limit, 0, unfiltered)
+	items, err = c.searchTitlesOpts(ctx, coldCtx, query, types, limit, 0, unfiltered)
 	if err != nil || len(items) > 0 {
 		return items, err
 	}

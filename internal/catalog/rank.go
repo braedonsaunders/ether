@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"github.com/braedonsaunders/ether/internal/debuggate"
 	"strings"
 	"time"
 
@@ -426,6 +427,9 @@ func (c *Catalog) rebuildRank(ctx context.Context) (RankRebuild, error) {
 	c.rankReady.Store(true)
 	c.writeGen.Add(1)
 	out.Side, out.Took, out.Built = idle, time.Since(began), start
+	if c.debugEnabled(ctx) {
+		c.log.DebugContext(ctx, "catalog: rank rebuild", "side", out.Side, "took", out.Took)
+	}
 	return out, nil
 }
 
@@ -504,4 +508,11 @@ func (c *Catalog) swapRankViewPG(ctx context.Context, table string, with []strin
 		}
 	}
 	return fmt.Errorf("catalog: swap rank view: %w", err)
+}
+
+// debugEnabled reports whether Debug output would reach a sink that wants it.
+// It consults debuggate so the console buffer, which accepts Debug at every
+// level, does not make call sites build or time debug records at Info.
+func (c *Catalog) debugEnabled(ctx context.Context) bool {
+	return c.log != nil && debuggate.Enabled(ctx, c.log)
 }

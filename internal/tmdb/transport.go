@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/braedonsaunders/ether/internal/debuggate"
 	"io"
 	"math"
 	"net/http"
@@ -227,9 +228,13 @@ func (c *Client) get(ctx context.Context, path string, q url.Values) ([]byte, er
 	cacheKey := strconv.FormatUint(cfg.generation, 10) + ":" + sanitized
 	// Cache hit (fresh).
 	c.mu.Lock()
+	debug := c.debugEnabled(ctx)
 	if e, ok := c.cache.get(cacheKey); ok && time.Now().Before(e.expires) {
 		body := append([]byte(nil), e.body...)
 		c.mu.Unlock()
+		if debug {
+			c.log.DebugContext(ctx, "tmdb: cache hit", "path", path)
+		}
 		return body, nil
 	}
 	c.mu.Unlock()
@@ -244,6 +249,9 @@ func (c *Client) get(ctx context.Context, path string, q url.Values) ([]byte, er
 		if cached && now.Before(e.expires) {
 			// Filled by a request that finished as this one started.
 			c.mu.Unlock()
+			if debug {
+				c.log.DebugContext(ctx, "tmdb: cache hit", "path", path)
+			}
 			return e.body, nil
 		}
 		// Keep the stale body with its ETag: the entry may be evicted while
@@ -264,6 +272,9 @@ func (c *Client) get(ctx context.Context, path string, q url.Values) ([]byte, er
 						c.cache.put(cacheKey, de, now)
 					}
 					c.mu.Unlock()
+					if debug {
+						c.log.DebugContext(ctx, "tmdb: disk cache hit", "path", path)
+					}
 					return de.body, nil
 				}
 				if de.etag != "" && now.Sub(de.expires) <= staleRetention {
@@ -272,7 +283,10 @@ func (c *Client) get(ctx context.Context, path string, q url.Values) ([]byte, er
 			}
 		}
 
-		body, newETag, notModified, err := c.doWithRetry(ctx, full, etag, cfg)
+		if debug {
+			c.log.DebugContext(ctx, "tmdb: cache miss", "path", path, "revalidating", etag != "")
+		}
+		body, newETag, notModified, err := c.doWithRetry(ctx, path, full, etag, cfg)
 		if err != nil {
 			return nil, err
 		}
@@ -305,11 +319,22 @@ func (c *Client) get(ctx context.Context, path string, q url.Values) ([]byte, er
 	return append([]byte(nil), body...), nil
 }
 
-func (c *Client) doWithRetry(ctx context.Context, full, etag string, cfg clientSettings) (body []byte, newETag string, notModified bool, err error) {
+// debugEnabled reports whether Debug output would reach a sink that wants it.
+// It consults debuggate so the console buffer, which accepts Debug at every
+// level, does not make call sites build or time debug records at Info.
+func (c *Client) debugEnabled(ctx context.Context) bool {
+	return c.log != nil && debuggate.Enabled(ctx, c.log)
+}
+
+func (c *Client) doWithRetry(ctx context.Context, path, full, etag string, cfg clientSettings) (body []byte, newETag string, notModified bool, err error) {
+	debug := c.debugEnabled(ctx)
 	if c.brk.open(time.Now()) {
+		if debug {
+			c.log.DebugContext(ctx, "tmdb: circuit open", "path", path)
+		}
 		return nil, "", false, ErrUnavailable
 	}
-	body, newETag, notModified, err = c.doAttempts(ctx, full, etag, cfg)
+	body, newETag, notModified, err = c.doAttempts(ctx, path, full, etag, cfg)
 	switch {
 	case err != nil && ctx.Err() != nil:
 		// The caller gave up; that says nothing about TMDB.
@@ -336,7 +361,8 @@ func retryableFailure(err error) bool {
 	return true
 }
 
-func (c *Client) doAttempts(ctx context.Context, full, etag string, cfg clientSettings) (body []byte, newETag string, notModified bool, err error) {
+func (c *Client) doAttempts(ctx context.Context, path, full, etag string, cfg clientSettings) (body []byte, newETag string, notModified bool, err error) {
+	debug := c.debugEnabled(ctx)
 	if cfg.operator {
 		ctx = egress.WithOperatorCredential(ctx)
 	}
@@ -358,9 +384,16 @@ func (c *Client) doAttempts(ctx context.Context, full, etag string, cfg clientSe
 		if etag != "" {
 			req.Header.Set("If-None-Match", etag)
 		}
+		var start time.Time
+		if debug {
+			start = time.Now()
+		}
 		resp, err := c.opts.httpClient.Do(req)
 		if err != nil {
 			lastErr = redactURLError(err)
+			if debug {
+				c.log.DebugContext(ctx, "tmdb: request failed", "path", path, "attempt", attempt+1, "duration", time.Since(start), "err", lastErr)
+			}
 			if ctx.Err() != nil {
 				return nil, "", false, ctx.Err()
 			}
@@ -372,18 +405,33 @@ func (c *Client) doAttempts(ctx context.Context, full, etag string, cfg clientSe
 			resp.Body.Close()
 			if rerr != nil {
 				lastErr = rerr
+				if debug {
+					c.log.DebugContext(ctx, "tmdb: request read failed", "path", path, "status", resp.StatusCode, "attempt", attempt+1, "duration", time.Since(start), "err", rerr)
+				}
 			} else if resp.StatusCode == http.StatusNotModified {
+				if debug {
+					c.log.DebugContext(ctx, "tmdb: request", "path", path, "status", resp.StatusCode, "duration", time.Since(start))
+				}
 				return nil, etag, true, nil
 			} else if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 				// Validate before caching: a gateway's malformed 200 response
 				// must not keep failing metadata reads for the entire cache TTL.
 				if len(b) > 32<<20 || !json.Valid(b) {
+					if debug {
+						c.log.DebugContext(ctx, "tmdb: invalid response", "path", path, "status", resp.StatusCode, "duration", time.Since(start))
+					}
 					return nil, "", false, errors.New("tmdb: invalid or oversized JSON response")
+				}
+				if debug {
+					c.log.DebugContext(ctx, "tmdb: request", "path", path, "status", resp.StatusCode, "duration", time.Since(start))
 				}
 				return b, resp.Header.Get("ETag"), false, nil
 			} else {
 				he := parseHTTPError(resp.StatusCode, b)
 				if resp.StatusCode == http.StatusNotFound {
+					if debug {
+						c.log.DebugContext(ctx, "tmdb: request", "path", path, "status", resp.StatusCode, "duration", time.Since(start))
+					}
 					return nil, "", false, fmt.Errorf("%w: %v", core.ErrNotFound, he)
 				}
 				if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
@@ -393,13 +441,22 @@ func (c *Client) doAttempts(ctx context.Context, full, etag string, cfg clientSe
 						wait = ra
 					}
 					if attempt < c.opts.maxRetries && !c.brk.open(time.Now()) {
+						if debug {
+							c.log.DebugContext(ctx, "tmdb: rate-limit backoff", "path", path, "status", resp.StatusCode, "attempt", attempt+1, "wait", wait, "duration", time.Since(start))
+						}
 						if err := sleepCtx(ctx, wait); err != nil {
 							return nil, "", false, err
 						}
 						backoff *= 2
 						continue
 					}
+					if debug {
+						c.log.DebugContext(ctx, "tmdb: request", "path", path, "status", resp.StatusCode, "duration", time.Since(start))
+					}
 					return nil, "", false, he
+				}
+				if debug {
+					c.log.DebugContext(ctx, "tmdb: request", "path", path, "status", resp.StatusCode, "duration", time.Since(start))
 				}
 				return nil, "", false, he
 			}
@@ -486,7 +543,7 @@ func (c *Client) getFreshJSON(ctx context.Context, path string, q url.Values, ou
 		return ErrNoKey
 	}
 	full, sanitized := c.buildURLs(path, q, cfg)
-	body, etag, _, err := c.doWithRetry(ctx, full, "", cfg)
+	body, etag, _, err := c.doWithRetry(ctx, path, full, "", cfg)
 	if err != nil {
 		return err
 	}

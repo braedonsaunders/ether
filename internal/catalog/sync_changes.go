@@ -41,6 +41,9 @@ func (c *Catalog) syncChanges(ctx context.Context) error {
 	// and the edits made meanwhile are read.
 	for _, tv := range []bool{false, true} {
 		if !demand.of(tv) {
+			if c.debugEnabled(ctx) {
+				c.log.DebugContext(ctx, "catalog: changes sync skipped", "tv", tv, "reason", "no_tmdb_demand")
+			}
 			continue
 		}
 		since, ok := c.changesSince(ctx, tv)
@@ -156,6 +159,11 @@ func (c *Catalog) refreshChanged(ctx context.Context, tv bool, ids []int64) erro
 // refreshDetails refetches full details, fillWorkers at a time. A title
 // gone from TMDB keeps its stored row.
 func (c *Catalog) refreshDetails(ctx context.Context, tv bool, ids []int64) error {
+	debug := c.debugEnabled(ctx)
+	var start time.Time
+	if debug {
+		start = time.Now()
+	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	jobs := make(chan int64)
@@ -200,6 +208,9 @@ func (c *Catalog) refreshDetails(ctx context.Context, tv bool, ids []int64) erro
 	}
 	close(jobs)
 	wg.Wait()
+	if debug {
+		c.log.DebugContext(ctx, "catalog: detail refresh batch", "tv", tv, "requested", len(ids), "failures", failures, "took", time.Since(start), "err", firstErr)
+	}
 	if failures >= 20 || errors.Is(firstErr, tmdb.ErrUnavailable) {
 		return fmt.Errorf("catalog: refresh changed details: %w", firstErr)
 	}
