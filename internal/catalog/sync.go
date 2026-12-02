@@ -411,6 +411,10 @@ func (c *Catalog) syncLocked(ctx context.Context) error {
 	}
 	cfg := c.config()
 	for _, tv := range []bool{false, true} {
+		if defaultTMDBLibraryDisabled(cfg, tv) {
+			c.fill.set(tv, nil)
+			continue
+		}
 		typ := "movie"
 		if tv {
 			typ = "tv"
@@ -568,6 +572,10 @@ func (c *Catalog) syncNewReleases(ctx context.Context) {
 	if !c.TMDBConfigured() || ctx.Err() != nil {
 		return
 	}
+	cfg := c.config()
+	if cfg.DisableDefaultMoviesLibrary && cfg.DisableDefaultShowsLibrary {
+		return
+	}
 	var batch []core.Title
 	seen := map[core.RatingKey]bool{}
 	collect := func(ts []core.Title) {
@@ -579,14 +587,18 @@ func (c *Catalog) syncNewReleases(ctx context.Context) {
 			batch = append(batch, t)
 		}
 	}
-	for _, list := range []string{"now_playing", "trending_day", "trending_week"} {
-		if items, err := c.fetchList(ctx, list, core.TypeMovie, 40); err == nil {
-			collect(items)
+	if !cfg.DisableDefaultMoviesLibrary {
+		for _, list := range []string{"now_playing", "trending_day", "trending_week"} {
+			if items, err := c.fetchList(ctx, list, core.TypeMovie, 40); err == nil {
+				collect(items)
+			}
 		}
 	}
-	for _, list := range []string{"airing_today", "on_the_air", "trending_day", "trending_week"} {
-		if items, err := c.fetchList(ctx, list, core.TypeShow, 40); err == nil {
-			collect(items)
+	if !cfg.DisableDefaultShowsLibrary {
+		for _, list := range []string{"airing_today", "on_the_air", "trending_day", "trending_week"} {
+			if items, err := c.fetchList(ctx, list, core.TypeShow, 40); err == nil {
+				collect(items)
+			}
 		}
 	}
 	if len(batch) > 0 {
@@ -600,8 +612,25 @@ func (c *Catalog) syncNewReleases(ctx context.Context) {
 // whose detail TTL has expired. New releases (<120 days old) are warmed first,
 // followed by the most popular and most-voted titles. Settled titles are
 // marked detail=1 and never re-queried.
+func enabledDefaultTypeFilter(cfg config.Catalog) (sqlExpr string, includeShows bool) {
+	switch {
+	case cfg.DisableDefaultMoviesLibrary && cfg.DisableDefaultShowsLibrary:
+		return "", false
+	case cfg.DisableDefaultMoviesLibrary:
+		return "type='show'", true
+	case cfg.DisableDefaultShowsLibrary:
+		return "type='movie'", false
+	default:
+		return "type IN ('movie','show')", true
+	}
+}
+
 func (c *Catalog) WarmDetails(ctx context.Context, limit int) (int, error) {
 	if !c.TMDBConfigured() || limit <= 0 {
+		return 0, nil
+	}
+	typeExpr, includeShows := enabledDefaultTypeFilter(c.config())
+	if typeExpr == "" {
 		return 0, nil
 	}
 	now := c.now()
@@ -614,10 +643,8 @@ func (c *Catalog) WarmDetails(ctx context.Context, limit int) (int, error) {
 	// series by detail time, so only the stale ones are read). One query
 	// ordering all three read every browsable title on every pass: 1.3M
 	// rows every 90 seconds on a full mirror.
-	const eligible = ` browsable=1 AND adult=0 AND type IN ('movie','show') AND release_known=1 AND released_ts<=?`
-	var keys []core.RatingKey
-	seen := map[core.RatingKey]bool{}
-	for _, q := range []struct {
+	eligible := ` browsable=1 AND adult=0 AND ` + typeExpr + ` AND release_known=1 AND released_ts<=?`
+	queries := []struct {
 		sql  string
 		args []any
 	}{
@@ -625,9 +652,17 @@ func (c *Catalog) WarmDetails(ctx context.Context, limit int) (int, error) {
 			ORDER BY popularity DESC, vote_count DESC, key ASC LIMIT ?`, []any{now.Unix(), recentCutoff}},
 		{`SELECT key FROM catalog_titles` + c.indexHint("catalog_titles_browse_warm") + ` WHERE detail=0 AND` + eligible + `
 			ORDER BY popularity DESC, vote_count DESC, key ASC LIMIT ?`, []any{now.Unix()}},
-		{`SELECT key FROM catalog_titles` + c.indexHint("catalog_titles_warm_stale") + ` WHERE type='show' AND status='Returning Series' AND detail=1 AND detail_at>0 AND detail_at<? AND` + eligible + `
-			ORDER BY popularity DESC, vote_count DESC, key ASC LIMIT ?`, []any{staleCutoff, now.Unix()}},
-	} {
+	}
+	if includeShows {
+		queries = append(queries, struct {
+			sql  string
+			args []any
+		}{`SELECT key FROM catalog_titles` + c.indexHint("catalog_titles_warm_stale") + ` WHERE type='show' AND status='Returning Series' AND detail=1 AND detail_at>0 AND detail_at<? AND` + eligible + `
+			ORDER BY popularity DESC, vote_count DESC, key ASC LIMIT ?`, []any{staleCutoff, now.Unix()}})
+	}
+	var keys []core.RatingKey
+	seen := map[core.RatingKey]bool{}
+	for _, q := range queries {
 		if len(keys) >= limit {
 			break
 		}
