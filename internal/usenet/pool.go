@@ -456,7 +456,6 @@ func (p *pool) dialNew(ctx context.Context, probe bool) (*Conn, error) {
 	}
 	p.dials.Add(1)
 	p.dialSucceeded()
-	p.brk.connectOK()
 	return c, nil
 }
 
