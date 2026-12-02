@@ -44,3 +44,9 @@ type OfflineDownloadQuota interface {
 }
 
 func WithDownloadRange(ctx context.Context) context.Context { return core.WithDownloadRange(ctx) }
+
+// WithDownloadSourceEnded runs ended when a download-range read ends its
+// session on a permanent source failure.
+func WithDownloadSourceEnded(ctx context.Context, ended func()) context.Context {
+	return core.WithDownloadSourceEnded(ctx, ended)
+}
