@@ -6540,6 +6540,87 @@ export function createFakeServer(opts: FakeOptions = {}) {
         );
       case "GET /insights/activity":
         return json({ days: activity() });
+      case "GET /library/activity": {
+        const stateFilter = q.get("state") ?? "";
+        const nowSec = Math.floor(Date.now() / 1000);
+        const allQueue = [
+          {
+            id: 1,
+            catalog_key: 101,
+            season: 0,
+            episode: 0,
+            reason: "initial",
+            state: "running",
+            attempts: 1,
+            not_before: 0,
+            created_at: nowSec - 120,
+            updated_at: nowSec - 15,
+          },
+          {
+            id: 2,
+            catalog_key: 204,
+            season: 2,
+            episode: 5,
+            reason: "aired",
+            state: "queued",
+            attempts: 0,
+            not_before: 0,
+            created_at: nowSec - 60,
+            updated_at: nowSec - 60,
+          },
+          {
+            id: 3,
+            catalog_key: 309,
+            season: 1,
+            episode: 3,
+            reason: "recheck",
+            state: "failed",
+            attempts: 3,
+            last_error: "all candidates missing required PAR2 blocks",
+            not_before: 0,
+            created_at: nowSec - 900,
+            updated_at: nowSec - 300,
+          },
+        ];
+        const filtered = stateFilter ? allQueue.filter((j) => j.state === stateFilter) : allQueue;
+        return json({
+          queue: filtered,
+          queue_counts: { queued: 1, running: 1, failed: 1, done: 4 },
+          budgets: [
+            {
+              indexer: "NZBgeek",
+              day_utc: new Date().toISOString().slice(0, 10),
+              daily_cap: 100,
+              background_limit: 75,
+              background_calls: 42,
+              interactive_calls: 6,
+              background_remaining: 33,
+              interactive_reserve: 0.25,
+            },
+          ],
+          decayed: [
+            {
+              id: 11,
+              catalog_key: 550,
+              season: 0,
+              episode: 0,
+              release_id: "rel-decayed-1",
+              release_title: "Example.Movie.2024.2160p.WEB-DL.DDP5.1.H.265-GRP",
+              indexer: "NZBgeek",
+              quality_profile: "4K",
+              size_bytes: 18_253_611_008,
+              nzb_blob_key: "nzb/rel-decayed-1",
+              status: "decayed",
+              par2_repairable: false,
+              checked_at: nowSec - 3600,
+              next_check_at: 0,
+              check_stage: 2,
+            },
+          ],
+          failed: [],
+          failed_jobs: allQueue.filter((j) => j.state === "failed"),
+        });
+      }
     }
 
     if (seg[0] === "collections" && seg[1] === "addon-imports" && seg[2]) {
@@ -7677,9 +7758,8 @@ export function createFakeServer(opts: FakeOptions = {}) {
         return new Response(null, { status: 204 });
       }
     }
-    const libMonAction = /^\/library\/monitors\/(\d+)\/(episodes|search|reverify|blocklist)$/.exec(
-      p,
-    );
+    const libMonAction =
+      /^\/library\/monitors\/(\d+)\/(episodes|search|reverify|blocklist|candidates|grab)$/.exec(p);
     if (libMonAction) {
       const monKey = Number(libMonAction[1]);
       const action = libMonAction[2]!;
@@ -7790,6 +7870,115 @@ export function createFakeServer(opts: FakeOptions = {}) {
             updated_at: nowSec,
           },
           created: true,
+        });
+      }
+      if (action === "candidates" && method === "GET") {
+        const season = Number(q.get("season") ?? "0") || 0;
+        const episode = Number(q.get("episode") ?? "0") || 0;
+        const profile = q.get("profile") || monitor.quality_profile;
+        const suffix =
+          monitor.media_type === "show" && season > 0
+            ? episode > 0
+              ? `.S${String(season).padStart(2, "0")}E${String(episode).padStart(2, "0")}`
+              : `.S${String(season).padStart(2, "0")}`
+            : ".2024";
+        return json({
+          catalog_key: monKey,
+          season,
+          episode,
+          quality_profile: profile,
+          candidates: [
+            {
+              release_id: `cand-${monKey}-${season}-${episode}-1`,
+              title: `Sample.Release${suffix}.2160p.WEB-DL.DDP5.1.Atmos.DV.HDR.H.265-GRP`,
+              indexer: "NZBgeek",
+              size_bytes: 12 * 1024 * 1024 * 1024,
+              age_hours: 72,
+              pub_date: new Date((nowSec - 72 * 3600) * 1000).toISOString(),
+              score: 980,
+              grabs: 142,
+              bad: false,
+              info: {
+                height: 2160,
+                source: "webdl",
+                videoCodec: "hevc",
+                hdr10: true,
+                dolbyVision: true,
+                audioCodec: "eac3",
+                channels: "5.1",
+                atmos: true,
+              },
+            },
+            {
+              release_id: `cand-${monKey}-${season}-${episode}-2`,
+              title: `Sample.Release${suffix}.1080p.BluRay.x264-OLD`,
+              indexer: "DrunkenSlug",
+              size_bytes: 5 * 1024 * 1024 * 1024,
+              age_hours: 360,
+              pub_date: new Date((nowSec - 360 * 3600) * 1000).toISOString(),
+              score: 420,
+              grabs: 18,
+              bad: true,
+              info: {
+                height: 1080,
+                source: "bluray",
+                videoCodec: "h264",
+                audioCodec: "dts",
+                channels: "5.1",
+              },
+            },
+          ],
+        });
+      }
+      if (action === "grab" && method === "POST") {
+        const req = (body ?? {}) as {
+          release_id?: string;
+          season?: number;
+          episode?: number;
+          quality_profile?: string;
+        };
+        const releaseId = String(req.release_id ?? "").trim();
+        if (!releaseId) return err(422, "validation", "release_id is required");
+        const season = req.season ?? 0;
+        const episode = req.episode ?? 0;
+        const profile = req.quality_profile || monitor.quality_profile;
+        const stored = {
+          id: nowSec,
+          catalog_key: monKey,
+          season,
+          episode,
+          release_id: releaseId,
+          release_title: releaseId,
+          indexer: "NZBgeek",
+          quality_profile: profile,
+          size_bytes: 12 * 1024 * 1024 * 1024,
+          nzb_blob_key: `nzb/${releaseId}`,
+          status: "ready",
+          par2_repairable: false,
+          checked_at: nowSec,
+          next_check_at: nowSec + 86400,
+          check_stage: 0,
+        };
+        const existing = (libraryMonitorReleases.get(monKey) ?? []).filter(
+          (r) => !(r.season === season && r.episode === episode && r.quality_profile === profile),
+        );
+        existing.unshift(stored);
+        libraryMonitorReleases.set(monKey, existing);
+        monitor.releases_ready = existing.filter((r) => r.status === "ready").length;
+        monitor.status = "ready";
+        monitor.updated_at = nowSec;
+        return json({
+          release: stored,
+          verdict: {
+            status: "complete",
+            playable: true,
+            total_articles: 120,
+            checked_articles: 120,
+            missing_articles: 0,
+            missing_blocks: 0,
+            recovery_blocks: 12,
+            checked_ms: 84,
+          },
         });
       }
     }
