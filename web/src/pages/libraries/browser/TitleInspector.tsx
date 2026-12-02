@@ -10,7 +10,7 @@ import {
   toast,
   type ContextMenuEntry,
 } from "@braedonsaunders/appkit-ui";
-import { useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { Link } from "react-router-dom";
 import {
   ArrowUpRight,
@@ -44,6 +44,7 @@ import {
   type LibraryMonitor,
   type LibraryMonitorDetailResponse,
 } from "../libraryMonitorsApi";
+import { InteractiveSearchDrawer } from "../InteractiveSearchDrawer";
 import { buildMonitorMenuItems } from "../MonitorDetailDrawer";
 import { MonitorEpisodeTree } from "../MonitorEpisodeTree";
 import {
@@ -96,6 +97,7 @@ export function TitleInspector({
   openEpisodeOrder = false,
   onEpisodeOrderSaved,
   onInteractiveSearch,
+  renderInteractiveSearch,
 }: {
   titleKey: string;
   manualSeed?: ManualTitleSeed;
@@ -108,6 +110,11 @@ export function TitleInspector({
   onEpisodeOrderSaved?: () => void;
   /** Optional WI-5038 Interactive Search & Manual Grab drawer hook. */
   onInteractiveSearch?: (target: InteractiveSearchTarget) => void;
+  /** Optional WI-5038 Interactive Search drawer slot override. */
+  renderInteractiveSearch?: (
+    target: InteractiveSearchTarget | null,
+    onClose: () => void,
+  ) => ReactNode;
 }) {
   const state = useAsync(() => api.title(titleKey), [titleKey]);
   const title = state.data;
@@ -140,9 +147,14 @@ export function TitleInspector({
   const monitor = monitorDetail?.monitor ?? null;
   const [monitorBusy, setMonitorBusy] = useState(false);
   const [addOpen, setAddOpen] = useState(false);
+  const [interactiveTarget, setInteractiveTarget] = useState<InteractiveSearchTarget | null>(null);
   const [editing, setEditing] = useState<{ key: string; title: string }>();
   const [addingNzb, setAddingNzb] = useState<{ target?: AddNzbTarget } | null>(null);
   const [episodeMenuOpen, setEpisodeMenuOpen] = useState(false);
+
+  useEffect(() => {
+    setInteractiveTarget(null);
+  }, [titleKey]);
   const [episodeRevision, setEpisodeRevision] = useState(0);
   const [artworkRevision, setArtworkRevision] = useState(0);
   const [availabilityRevision, setAvailabilityRevision] = useState(0);
@@ -269,6 +281,11 @@ export function TitleInspector({
       (monitor.releases_ready > 0 || monitor.releases_decayed > 0 || monitor.releases_failed > 0)),
   );
 
+  const triggerInteractive = (target: InteractiveSearchTarget) => {
+    onInteractiveSearch?.(target);
+    setInteractiveTarget(target);
+  };
+
   const monitorMenuItems =
     monitor && title
       ? buildMonitorMenuItems({
@@ -280,7 +297,7 @@ export function TitleInspector({
           onReverify: () => void runMonitorReverify(),
           onBlocklist: () => void runMonitorBlocklist(),
           onRemove: () => void runMonitorRemove(),
-          onInteractiveSearch,
+          onInteractiveSearch: triggerInteractive,
         })
       : [];
 
@@ -488,7 +505,7 @@ export function TitleInspector({
               releases={monitorDetail.releases}
               queue={monitorDetail.queue}
               onChanged={refreshMonitor}
-              onInteractiveSearch={onInteractiveSearch}
+              onInteractiveSearch={triggerInteractive}
             />
           ) : (
             <Section title={t("Stored releases")}>
@@ -610,6 +627,18 @@ export function TitleInspector({
           }}
         />
       ) : null}
+      {renderInteractiveSearch ? (
+        renderInteractiveSearch(interactiveTarget, () => setInteractiveTarget(null))
+      ) : (
+        <InteractiveSearchDrawer
+          target={interactiveTarget}
+          episodes={isShow ? monitorDetail?.episodes : undefined}
+          onClose={() => setInteractiveTarget(null)}
+          onGrabbed={() => {
+            void refreshMonitor();
+          }}
+        />
+      )}
     </Drawer>
   );
 }
