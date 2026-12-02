@@ -268,16 +268,30 @@ func healthSample(files []*postedFile, n int) []slotRef {
 	return out
 }
 
-// healthHeadSlots are the leading articles every health check confirms on
-// top of the spread sample: playback reads them within its first seconds,
-// so a gap there fails the start (or forces an immediate failover) however
-// healthy the rest of the post is. Eighty articles are about 60 MB at typical
-// 750 KB article sizes, and STAT is pipelined, so they cost one round trip.
+// healthHeadMinSlots is the baseline leading-article window for small
+// releases (matching the original 12-article / ~9 MB head check). Larger
+// releases scale up to healthHeadMaxSlots (~60 MB at typical 750 KB articles).
 const (
-	healthHeadSlots        = 80
-	healthSpreadStep       = 128
+	healthHeadMinSlots     = 12
+	healthHeadMaxSlots     = 80
+	healthHeadStep         = 128
+	healthSpreadStep       = 256
 	healthMaxSpreadSamples = 256
 )
+
+// scaledHeadSlots scales the leading head window with total article count so
+// small releases keep their fast 12-article startup cost while large releases
+// cover up to healthHeadMaxSlots leading articles.
+func scaledHeadSlots(totalSlots int) int {
+	scaled := totalSlots / healthHeadStep
+	if scaled < healthHeadMinSlots {
+		return healthHeadMinSlots
+	}
+	if scaled > healthHeadMaxSlots {
+		return healthHeadMaxSlots
+	}
+	return scaled
+}
 
 // scaledSpreadSamples scales the spread sample count with total article count
 // so large 4K remuxes do not leave multi-gigabyte blind spots between samples.
@@ -441,18 +455,36 @@ func (e *Engine) selectHealthSamples(files []*postedFile, maxSamples int) (refs 
 	for _, pf := range files {
 		totalSlots += pf.numSlots()
 	}
+	headN := scaledHeadSlots(totalSlots)
 	spreadN := scaledSpreadSamples(e.opts.HealthSamples, totalSlots)
-	if maxSamples > 0 && spreadN > maxSamples {
-		spreadN = maxSamples
+	if maxSamples > 0 {
+		// Reserve probes for the baseline head window and multi-volume
+		// endpoints so scaled spread samples cannot exhaust maxSamples and
+		// skip early missing articles or small volumes.
+		headReserve := min(healthHeadMinSlots, totalSlots)
+		volReserve := 0
+		if len(files) > 1 {
+			volReserve = min(2*len(files), maxSamples/4)
+		}
+		spreadBudget := maxSamples - headReserve - volReserve
+		if spreadBudget < 1 {
+			spreadBudget = max(maxSamples/2, 1)
+		}
+		if spreadN > spreadBudget {
+			spreadN = spreadBudget
+		}
 	}
 	refs = healthSample(files, spreadN)
 	spreadLen = len(refs)
 	if maxSamples > 0 {
-		refs = withHeadBounded(refs, files, healthHeadSlots, maxSamples)
+		refs = withHeadBounded(refs, files, min(headN, healthHeadMinSlots), maxSamples)
 		refs = withVolumeSamplesBounded(refs, files, maxSamples)
+		if headN > healthHeadMinSlots {
+			refs = withHeadBounded(refs, files, headN, maxSamples)
+		}
 	} else {
 		refs = withVolumeSamples(refs, files)
-		refs = withHead(refs, files, healthHeadSlots)
+		refs = withHead(refs, files, headN)
 	}
 	return refs, spreadLen
 }
