@@ -307,6 +307,7 @@ type App struct {
 	aiolibQueue         *aiolib.QueueWorker
 	aiolibRecheck       *aiolib.RecheckScheduler
 	aiolibRSS           *aiolib.RSSSyncer
+	aiolibArrSync       *aiolib.ArrSyncScheduler
 	uploadBudget        *uploadbudget.Manager
 	tracePlayback       bool // ETHER_TRACE_PLAYBACK, set in buildPlayback
 	prefetch            *prefetch.Prefetcher
@@ -1081,6 +1082,13 @@ func (a *App) Run(ctx context.Context) error {
 		background.start(func() {
 			a.cluster.RunAsLeader(ctx, "aio library rss sync", func(ctx context.Context) {
 				_ = a.aiolibRSS.Run(ctx)
+			})
+		})
+	}
+	if a.aiolibArrSync != nil {
+		background.start(func() {
+			a.cluster.RunAsLeader(ctx, "aio library arr sync", func(ctx context.Context) {
+				_ = a.aiolibArrSync.Run(ctx)
 			})
 		})
 	}

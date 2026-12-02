@@ -7,6 +7,7 @@ import { InstalledPluginDrawer } from "../plugins/InstalledPluginDrawer";
 import { ArrIntegrations, useArrIntegrations } from "./ArrIntegrations";
 import { SubtitleCheck } from "./SubtitleCheck";
 import { IntegrationSetupFooter } from "../../components/IntegrationSetupFooter";
+import { ArrLibraryImportCards } from "../../components/ArrLibraryImport";
 import { Badge, Button, SettingsSection, Spinner, Switch, toast } from "@braedonsaunders/appkit-ui";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useNavigate, useParams } from "react-router-dom";
@@ -1905,6 +1906,9 @@ function ServiceOverview({
           {...controls("llm")}
         />
       </IntegrationGroup>
+      <div className="pt-6">
+        <ArrLibraryImportCards />
+      </div>
     </>
   );
 }

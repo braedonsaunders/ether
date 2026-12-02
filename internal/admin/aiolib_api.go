@@ -69,6 +69,18 @@ type AIOLibraryDeps struct {
 
 	// Now overrides the clock. Nil uses time.Now.
 	Now func() time.Time
+
+	// ArrHTTPClient overrides the HTTP client used by POST /api/library/import/arr
+	// (primarily for tests). Nil uses aiolib's default egress client.
+	ArrHTTPClient *http.Client
+
+	// ArrIDResolver optionally maps TVDB/IMDb IDs to a catalog key and TMDB ID
+	// when a Sonarr or Radarr entry omits tmdbId. When nil, CatalogHelper is
+	// consulted if it supports external ID lookup.
+	ArrIDResolver aiolib.ArrIDResolver
+
+	// ArrSync optionally holds the background Sonarr/Radarr ongoing sync scheduler.
+	ArrSync *aiolib.ArrSyncScheduler
 }
 
 const (
@@ -179,6 +191,11 @@ func (h *Handler) aiolibRoutes(api func(string, http.HandlerFunc)) {
 	api("POST /api/library/monitors/{key}/reverify", h.handleAIOLibReverifyMonitor)
 	api("POST /api/library/monitors/{key}/blocklist", h.handleAIOLibBlocklistMonitor)
 	api("GET /api/library/activity", h.handleAIOLibActivity)
+	api("POST /api/library/import/arr", h.handleAIOLibImportArr)
+	api("GET /api/library/arr/sync", h.handleAIOLibGetArrSync)
+	api("PUT /api/library/arr/sync", h.handleAIOLibPutArrSync)
+	api("POST /api/library/arr/sync/{id}/test", h.handleAIOLibTestArrSync)
+	api("POST /api/library/arr/sync/{id}/run", h.handleAIOLibRunArrSync)
 }
 
 func (h *Handler) aiolibDeps() *AIOLibraryDeps {
