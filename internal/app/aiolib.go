@@ -115,8 +115,9 @@ func (a *App) buildAIOLib(_ context.Context, _ config.Config) error {
 			Validator: a.aiolibValidator,
 			NZBStore:  nzbStore,
 			Prober:    prober,
-			Blocklist: blocklist,
-			Targets:   a.aiolibTargetResolver(),
+			Blocklist:   blocklist,
+			Targets:     a.aiolibTargetResolver(),
+			OnValidated: a.onAIOLibReleaseValidated,
 		}, aiolib.QueueWorkerOptions{
 			Now:    now,
 			Logger: a.log.With("component", "aiolib-queue"),

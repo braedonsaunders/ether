@@ -417,8 +417,9 @@ type QueueWorkerDeps struct {
 	NZBStore  NZBStore
 	Prober    ReleaseProber    // optional; fetches head/tail & container probe before marking ready
 	Blocklist ReleaseBlocklist // optional; recommended in production (*resolver.Service)
-	Ranker    CandidateRanker  // optional; defaults to DefaultRankCandidates
-	Targets   TargetResolver   // optional; defaults to Monitor-based target resolution
+	Ranker      CandidateRanker  // optional; defaults to DefaultRankCandidates
+	Targets     TargetResolver   // optional; defaults to Monitor-based target resolution
+	OnValidated func(ctx context.Context, rel ValidatedRelease)
 }
 
 // QueueWorkerOptions configures QueueWorker. Zero values take sensible defaults.
@@ -466,9 +467,10 @@ type QueueWorker struct {
 	nzbStore  NZBStore
 	prober    ReleaseProber
 	blocklist ReleaseBlocklist
-	ranker    CandidateRanker
-	targets   TargetResolver
-	opts      QueueWorkerOptions
+	ranker      CandidateRanker
+	targets     TargetResolver
+	onValidated func(ctx context.Context, rel ValidatedRelease)
+	opts        QueueWorkerOptions
 	log       *slog.Logger
 	wakeCh    chan struct{}
 }
@@ -536,9 +538,10 @@ func NewQueueWorker(deps QueueWorkerDeps, opts QueueWorkerOptions) (*QueueWorker
 		nzbStore:  deps.NZBStore,
 		prober:    deps.Prober,
 		blocklist: deps.Blocklist,
-		ranker:    ranker,
-		targets:   deps.Targets,
-		opts:      opts,
+		ranker:      ranker,
+		targets:     deps.Targets,
+		onValidated: deps.OnValidated,
+		opts:        opts,
 		log:       log,
 		wakeCh:    make(chan struct{}, 1),
 	}, nil
@@ -885,6 +888,9 @@ func (w *QueueWorker) processJob(ctx context.Context, job QueueItem) (JobResult,
 		}
 		if aerr := w.store.Ack(ctx, job.ID); aerr != nil {
 			return res, aerr
+		}
+		if w.onValidated != nil {
+			w.onValidated(ctx, stored)
 		}
 		res.Outcome = OutcomeValidated
 		res.Release = &stored
