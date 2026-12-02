@@ -2,7 +2,12 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 
@@ -11,6 +16,8 @@ import (
 	"github.com/braedonsaunders/ether/internal/resolver"
 	"github.com/braedonsaunders/ether/internal/tmdb"
 )
+
+const defaultTVMazeBaseURL = "https://api.tvmaze.com"
 
 // releaseTitleIDs resolves the release's own name, never the requested title's
 // ID. A first-ranked search hit alone is not enough: every result/page counts
@@ -220,7 +227,18 @@ func (a *App) verifyTitleIDs(ctx context.Context, kind core.MediaType, reported,
 		case wm:
 			wrongMediaAny = true
 		default:
-			unverifiedConflict = true
+			matched, conflict, err := a.verifyUnmappedTVDB(ctx, kind, reported, expected, liveExpected, wrongMediaAny, unverifiedConflict)
+			if err != nil {
+				return resolver.TitleIDConflict, err
+			}
+			if conflict {
+				return resolver.TitleIDConflict, nil
+			}
+			if matched {
+				verifiedAny = true
+			} else {
+				unverifiedConflict = true
+			}
 		}
 	}
 
@@ -234,6 +252,92 @@ func (a *App) verifyTitleIDs(ctx context.Context, kind core.MediaType, reported,
 		return resolver.TitleIDVerified, nil
 	}
 	return resolver.TitleIDConflict, nil
+}
+
+// verifyUnmappedTVDB resolves TVDB IDs that TMDB's /find index does not map
+// (for example, when TMDB holds a stale or wrong tvdb_id). It only verifies
+// shows when corroborated by another matching ID on the release, a configured
+// TVDB source, or TVmaze's public thetvdb->imdb mapping.
+func (a *App) verifyUnmappedTVDB(ctx context.Context, kind core.MediaType, reported, expected, liveExpected core.IDs, wrongMediaAny, unverifiedConflict bool) (matched, conflict bool, err error) {
+	if kind != core.TypeShow || reported.TVDB <= 0 {
+		return false, false, nil
+	}
+	expIMDB := canonicalIMDB(liveExpected.IMDB)
+	repIMDB := canonicalIMDB(reported.IMDB)
+	if !wrongMediaAny && !unverifiedConflict {
+		if (reported.TMDB > 0 && reported.TMDB == expected.TMDB) ||
+			(repIMDB != "" && expIMDB != "" && strings.EqualFold(repIMDB, expIMDB)) {
+			return true, false, nil
+		}
+	}
+	if a.metadataSources != nil {
+		if src := a.metadataSources.Get(core.MetadataTVDB); src != nil && src.Configured() {
+			title, lookupErr := src.Lookup(ctx, core.ProviderRef{
+				Source: core.MetadataTVDB,
+				Type:   core.TypeShow,
+				ID:     strconv.FormatInt(reported.TVDB, 10),
+			})
+			if lookupErr == nil && title != nil {
+				gotIMDB := canonicalIMDB(title.IDs.IMDB)
+				if (title.IDs.TMDB > 0 && title.IDs.TMDB != expected.TMDB) ||
+					(gotIMDB != "" && expIMDB != "" && !strings.EqualFold(gotIMDB, expIMDB)) {
+					return false, true, nil
+				}
+				if (title.IDs.TMDB > 0 && title.IDs.TMDB == expected.TMDB) ||
+					(gotIMDB != "" && expIMDB != "" && strings.EqualFold(gotIMDB, expIMDB)) {
+					return true, false, nil
+				}
+			}
+		}
+	}
+	return a.verifyTVDBViaTVMaze(ctx, reported.TVDB, expIMDB)
+}
+
+func (a *App) verifyTVDBViaTVMaze(ctx context.Context, tvdbID int64, expectedIMDB string) (matched, conflict bool, err error) {
+	exp := canonicalIMDB(expectedIMDB)
+	if tvdbID <= 0 || exp == "" || strings.TrimSpace(a.tvmazeBaseURL) == "" {
+		return false, false, nil
+	}
+	base, err := url.Parse(strings.TrimRight(strings.TrimSpace(a.tvmazeBaseURL), "/"))
+	if err != nil {
+		return false, false, err
+	}
+	base.Path = strings.TrimRight(base.Path, "/") + "/lookup/shows"
+	q := base.Query()
+	q.Set("thetvdb", strconv.FormatInt(tvdbID, 10))
+	base.RawQuery = q.Encode()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base.String(), nil)
+	if err != nil {
+		return false, false, err
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return false, false, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		return false, false, nil
+	}
+	if resp.StatusCode != http.StatusOK {
+		return false, false, fmt.Errorf("tvmaze lookup status %d", resp.StatusCode)
+	}
+	var payload struct {
+		Externals struct {
+			IMDB string `json:"imdb"`
+		} `json:"externals"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&payload); err != nil {
+		return false, false, err
+	}
+	got := canonicalIMDB(payload.Externals.IMDB)
+	if got == "" {
+		return false, false, nil
+	}
+	if strings.EqualFold(got, exp) {
+		return true, false, nil
+	}
+	return false, true, nil
 }
 
 func canonicalIMDB(s string) string {

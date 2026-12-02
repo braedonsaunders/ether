@@ -184,3 +184,108 @@ func TestVerifyTitleIDs(t *testing.T) {
 		})
 	}
 }
+
+func TestVerifyTitleIDsUnmappedTVDB(t *testing.T) {
+	raisingDionExpected := core.IDs{TMDB: 93392, IMDB: "tt7826108", TVDB: 473968}
+	tmdbRoutes := map[string]string{
+		"/tv/93392":    `{"id":93392,"external_ids":{"imdb_id":"tt7826108","tvdb_id":473968}}`,
+		"/find/335985": `{"movie_results":[],"tv_results":[],"tv_episode_results":[]}`,
+		"/find/999999": `{"movie_results":[],"tv_results":[],"tv_episode_results":[]}`,
+		"/find/555555": `{"movie_results":[],"tv_results":[],"tv_episode_results":[]}`,
+		"/find/77961":  `{"tv_results":[{"id":88888,"name":"Other Show"}]}`,
+	}
+
+	cases := []struct {
+		name       string
+		reported   core.IDs
+		tvmazeCode int
+		tvmazeBody string
+		want       resolver.TitleIDVerdict
+		wantErr    bool
+	}{
+		{
+			name:     "unmapped TVDB corroborated by matching IMDb without TVmaze",
+			reported: core.IDs{IMDB: "tt7826108", TVDB: 335985},
+			want:     resolver.TitleIDVerified,
+		},
+		{
+			name:     "unmapped TVDB corroborated by matching TMDB without TVmaze",
+			reported: core.IDs{TMDB: 93392, TVDB: 335985},
+			want:     resolver.TitleIDVerified,
+		},
+		{
+			name:       "TVDB-only verified via TVmaze matching IMDb",
+			reported:   core.IDs{TVDB: 335985},
+			tvmazeCode: http.StatusOK,
+			tvmazeBody: `{"externals":{"imdb":"tt7826108"}}`,
+			want:       resolver.TitleIDVerified,
+		},
+		{
+			name:       "TVDB-only rejected when TVmaze returns different IMDb",
+			reported:   core.IDs{TVDB: 999999},
+			tvmazeCode: http.StatusOK,
+			tvmazeBody: `{"externals":{"imdb":"tt1111111"}}`,
+			want:       resolver.TitleIDConflict,
+		},
+		{
+			name:       "TVDB-only remains conflict when TVmaze returns 404",
+			reported:   core.IDs{TVDB: 555555},
+			tvmazeCode: http.StatusNotFound,
+			want:       resolver.TitleIDConflict,
+		},
+		{
+			name:       "TVDB-only returns error on TVmaze transient 503",
+			reported:   core.IDs{TVDB: 335985},
+			tvmazeCode: http.StatusServiceUnavailable,
+			want:       resolver.TitleIDConflict,
+			wantErr:    true,
+		},
+		{
+			name:     "TMDB conflict to another show beats matching IMDb",
+			reported: core.IDs{IMDB: "tt7826108", TVDB: 77961},
+			want:     resolver.TitleIDConflict,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tmdbSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, ok := tmdbRoutes[r.URL.Path]
+				if !ok {
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				fmt.Fprint(w, body)
+			}))
+			defer tmdbSrv.Close()
+
+			var tvmazeURL string
+			if tc.tvmazeCode != 0 {
+				tvmazeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.URL.Path != "/lookup/shows" {
+						w.WriteHeader(http.StatusNotFound)
+						return
+					}
+					w.WriteHeader(tc.tvmazeCode)
+					if tc.tvmazeBody != "" {
+						fmt.Fprint(w, tc.tvmazeBody)
+					}
+				}))
+				defer tvmazeSrv.Close()
+				tvmazeURL = tvmazeSrv.URL
+			}
+
+			a := &App{
+				tmdb:          tmdb.New("test-key", quietLog(), tmdb.WithBaseURL(tmdbSrv.URL), tmdb.WithMaxRetries(0)),
+				tvmazeBaseURL: tvmazeURL,
+			}
+			got, err := a.verifyTitleIDs(t.Context(), core.TypeShow, tc.reported, raisingDionExpected)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("verifyTitleIDs err = %v, wantErr=%v", err, tc.wantErr)
+			}
+			if got != tc.want {
+				t.Fatalf("verifyTitleIDs = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}

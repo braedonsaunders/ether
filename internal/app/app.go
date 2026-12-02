@@ -229,6 +229,10 @@ type App struct {
 	draining atomic.Bool
 
 	tmdb              *tmdb.Client
+	// tvmazeBaseURL is TVmaze's base URL for cross-checking TVDB IDs that TMDB
+	// does not map (set in buildCatalogue; empty in direct unit-test structs
+	// unless overridden).
+	tvmazeBaseURL     string
 	libraries         *libraries.Service
 	manualFileBrowser manualFileBrowser
 	libProfiles       *libraryProfiles
