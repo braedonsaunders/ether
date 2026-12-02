@@ -203,4 +203,40 @@ func TestWarmDetailsAndBackfillRespectDisabledDefaultTMDBLibraries(t *testing.T)
 			}
 		}
 	})
+
+	t.Run("long-tail builder skips disabled type when only one library is off", func(t *testing.T) {
+		u := newUniverse()
+		c := universeCatalog(t, u, config.Catalog{
+			DisableDefaultMoviesLibrary: true,
+			DisableDefaultShowsLibrary:  false,
+		}, true)
+		c.tail.dir = t.TempDir()
+		if err := c.buildTail(ctx); err != nil {
+			t.Fatalf("buildTail (movies disabled): %v", err)
+		}
+		if idx, release := c.acquireTail(); idx != nil {
+			defer release()
+			if _, ok := idx.find(core.MovieKey(1)); ok {
+				t.Fatal("disabled movie type was indexed into long-tail index")
+			}
+		}
+
+		// With only Shows disabled, Movies are still indexed into the tail.
+		c2 := universeCatalog(t, u, config.Catalog{
+			DisableDefaultMoviesLibrary: false,
+			DisableDefaultShowsLibrary:  true,
+		}, true)
+		c2.tail.dir = t.TempDir()
+		if err := c2.buildTail(ctx); err != nil {
+			t.Fatalf("buildTail (shows disabled): %v", err)
+		}
+		idx2, release2 := c2.acquireTail()
+		if idx2 == nil {
+			t.Fatal("expected long-tail index when Movies enabled and Shows disabled")
+		}
+		defer release2()
+		if _, ok := idx2.find(core.MovieKey(1)); !ok {
+			t.Fatal("enabled movie missing from long-tail index when only Shows disabled")
+		}
+	})
 }

@@ -186,9 +186,14 @@ func (c *Catalog) refreshTail(ctx context.Context) error {
 	return nil
 }
 
-// tailExportDay is the day of the newest movie export available.
+// tailExportDay is the day of the newest enabled export available.
 func (c *Catalog) tailExportDay(ctx context.Context) (time.Time, error) {
-	info, err := c.exports.Each(ctx, tmdb.ExportMovies, func(tmdb.ExportRow) error { return errStopExport })
+	kind := tmdb.ExportMovies
+	cfg := c.config()
+	if cfg.DisableDefaultMoviesLibrary && !cfg.DisableDefaultShowsLibrary {
+		kind = tmdb.ExportTV
+	}
+	info, err := c.exports.Each(ctx, kind, func(tmdb.ExportRow) error { return errStopExport })
 	if err != nil && !errors.Is(err, errStopExport) {
 		return time.Time{}, err
 	}
@@ -227,6 +232,9 @@ func (c *Catalog) buildTail(ctx context.Context) error {
 	b := &tailBuilder{}
 	var missing []core.RatingKey
 	for _, tv := range []bool{false, true} {
+		if defaultTMDBLibraryDisabled(cfg, tv) {
+			continue
+		}
 		for _, kind := range exportKinds(tv, cfg) {
 			info, err := c.exports.EachNamed(ctx, kind, func(row tmdb.ExportRow, name string) error {
 				b.add(tv, row, name)
@@ -238,7 +246,7 @@ func (c *Catalog) buildTail(ctx context.Context) error {
 				}
 				return err
 			}
-			if kind == tmdb.ExportMovies {
+			if b.day.IsZero() && (kind == tmdb.ExportMovies || kind == tmdb.ExportTV) {
 				b.day = info.Day
 			}
 		}

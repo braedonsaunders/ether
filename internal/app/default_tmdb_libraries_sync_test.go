@@ -110,4 +110,55 @@ func TestDefaultTMDBLibraryHideSyncsWithCatalogConfig(t *testing.T) {
 	if !a.cfg.Get().Catalog.DisableDefaultMoviesLibrary {
 		t.Fatalf("expected DisableDefaultMoviesLibrary=true after deleting Movies library")
 	}
+
+	// Re-enabling DisableDefaultMoviesLibrary after deletion recreates the default Movies library.
+	if err := a.cfg.Update(func(cfg *config.Config) error {
+		cfg.Catalog.DisableDefaultMoviesLibrary = false
+		return nil
+	}); err != nil {
+		t.Fatalf("cfg.Update re-enable after delete: %v", err)
+	}
+	recreated, err := a.libraries.Get(ctx, core.LibraryMovies)
+	if err != nil {
+		t.Fatalf("expected recreated default Movies library after re-enabling: %v", err)
+	}
+	if recreated.Hidden {
+		t.Fatalf("expected recreated default Movies library to be visible")
+	}
+	if w := call(http.MethodPost, "/list", ""); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"key":"movies"`) {
+		t.Fatalf("expected recreated Movies library in /list, got %d %s", w.Code, w.Body)
+	}
+}
+
+func TestStartupMigrationTakesEffectWithoutRestart(t *testing.T) {
+	dir := t.TempDir()
+	ctx := context.Background()
+
+	// Boot 1: hide default Movies library directly in DB while config still
+	// has DisableDefaultMoviesLibrary=false (simulating an existing install
+	// upgrading to this version).
+	a1, err := New(ctx, Options{DataDir: dir})
+	if err != nil {
+		t.Fatalf("New boot 1: %v", err)
+	}
+	if err := a1.libraries.SetHidden(ctx, core.LibraryMovies, true); err != nil {
+		t.Fatalf("SetHidden: %v", err)
+	}
+	a1.Close()
+
+	// Boot 2: startup migration must persist DisableDefaultMoviesLibrary=true
+	// AND pass the updated config to services on THIS boot without a restart.
+	a2, err := New(ctx, Options{DataDir: dir})
+	if err != nil {
+		t.Fatalf("New boot 2: %v", err)
+	}
+	defer a2.Close()
+
+	if !a2.cfg.Get().Catalog.DisableDefaultMoviesLibrary {
+		t.Fatalf("expected startup migration to set DisableDefaultMoviesLibrary=true")
+	}
+	// Verify the running catalog instance received the migrated flag immediately.
+	if warmed, err := a2.catalog.BackfillHomeReleases(ctx, 10); err != nil || warmed != 0 {
+		t.Fatalf("expected catalog to respect migrated DisableDefaultMoviesLibrary on first boot: warmed=%d err=%v", warmed, err)
+	}
 }

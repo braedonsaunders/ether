@@ -632,6 +632,7 @@ func New(ctx context.Context, opts Options) (_ *App, err error) {
 		return nil, fmt.Errorf("libraries: migrate config rules: %w", err)
 	}
 	a.reconcileDefaultTMDBLibraryState(ctx, cfg.Catalog)
+	cfg = a.cfg.Get()
 	// Recheck after the shared settings overlay and override migration, before
 	// constructing services. Role/address settings remain node-local.
 	if err := a.validateRuntimeSettings(cfg.Server, dbCfg); err != nil {
@@ -825,7 +826,13 @@ func (a *App) syncDefaultTMDBLibraryHidden(cat config.Catalog) {
 		{core.LibraryShows, cat.DisableDefaultShowsLibrary},
 	} {
 		lib, err := a.libraries.Get(ctx, pair.id)
-		if err == nil && lib.Hidden != pair.disabled {
+		if err != nil {
+			if !pair.disabled && errors.Is(err, core.ErrNotFound) {
+				_, _ = a.libraries.EnsureDefault(ctx, pair.id)
+			}
+			continue
+		}
+		if lib.Hidden != pair.disabled {
 			_ = a.libraries.SetHidden(ctx, pair.id, pair.disabled)
 		}
 	}
@@ -844,6 +851,9 @@ func (a *App) reconcileDefaultTMDBLibraryState(ctx context.Context, cat config.C
 	} {
 		lib, err := a.libraries.Get(ctx, pair.id)
 		if err != nil {
+			if errors.Is(err, core.ErrNotFound) && !pair.disabled {
+				_ = a.setDefaultTMDBLibraryDisabled(pair.id, true)
+			}
 			continue
 		}
 		if lib.Hidden && !pair.disabled {

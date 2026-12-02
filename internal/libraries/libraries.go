@@ -374,3 +374,28 @@ func defaultPresentation(mt core.MediaType) string {
 	}
 	return `{"vela":{"type":"movies"},"plex":{"base":"movie"},"mediaBrowser":{"collectionType":"movies"},"stremio":{"type":"movie"},"xtream":{"category":"movie"},"silo":{"type":"movies"}}`
 }
+
+// EnsureDefault recreates a previously deleted default Movies or TV Shows
+// library (or unhides it if it already exists) when the owner turns the
+// default TMDB library switch back on.
+func (s *Service) EnsureDefault(ctx context.Context, id core.LibraryID) (core.Library, error) {
+	var key, name string
+	var mediaType core.MediaType
+	var sortOrder int
+	switch id {
+	case core.LibraryMovies:
+		key, name, mediaType, sortOrder = "movies", "Movies", core.TypeMovie, 1
+	case core.LibraryShows:
+		key, name, mediaType, sortOrder = "shows", "TV Shows", core.TypeShow, 2
+	default:
+		return core.Library{}, ErrInvalid
+	}
+	now := s.now().Unix()
+	if _, err := s.db.ExecContext(ctx, `INSERT INTO libraries(id, key, name, source, media_type, sort, hidden, present, created_at, updated_at)
+VALUES(?, ?, ?, 'catalogue', ?, ?, 0, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET hidden = 0, updated_at = excluded.updated_at`,
+		int64(id), key, name, string(mediaType), sortOrder, defaultPresentation(mediaType), now, now); err != nil {
+		return core.Library{}, err
+	}
+	s.gen.Add(1)
+	return s.Get(ctx, id)
+}
