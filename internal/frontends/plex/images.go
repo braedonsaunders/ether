@@ -55,8 +55,12 @@ type memoryTitles interface {
 }
 
 // StoredTitle reads a stored title through Get, which refreshes a stale
-// row. A search or list hit without a row is read from memory: fetching its
-// thumbnail must not promote it into the library (Get would).
+// row. When the mirrored row already carries artwork paths and passes the
+// catalogue's visibility gates (CachedGet: release, season and adult
+// checks), poster grids read it without waiting on a live metadata refresh.
+// A hidden, missing or artless row still goes through Get, which decides.
+// A search or list hit without a row is read from memory so fetching its
+// thumbnail never promotes it into the library.
 func (c refreshingArtworkCatalog) StoredTitle(ctx context.Context, key frontend.RatingKey) (*frontend.Title, error) {
 	if m, ok := c.Catalog.(memoryTitles); ok {
 		t, stored, err := m.MemoryTitle(ctx, key)
@@ -67,6 +71,12 @@ func (c refreshingArtworkCatalog) StoredTitle(ctx context.Context, key frontend.
 			return t, nil
 		case !stored:
 			return nil, frontend.ErrNotFound
+		}
+	}
+	if cached, ok := c.Catalog.(frontend.CachedTitleReader); ok {
+		if t, err := cached.CachedGet(ctx, key); err == nil && t != nil && t.Key == key &&
+			(t.PosterPath != "" || t.BackdropPath != "" || t.StillPath != "") {
+			return t, nil
 		}
 	}
 	return c.Get(ctx, key)
@@ -139,6 +149,7 @@ func (s *Server) handleImage(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	r = r.WithContext(s.withArtworkStamp(r.Context(), key, element, chi.URLParam(r, "ts")))
 	s.serveItemImage(w, r, key, element)
 }
 
@@ -177,6 +188,7 @@ func (s *Server) serveItemImage(w http.ResponseWriter, r *http.Request, key fron
 		}
 	}
 
+	r = r.WithContext(s.revalidateOwnerFallback(r.Context(), key, element))
 	if key.IsPreroll() && s.prerollThumb(w, r, key) {
 		return
 	}
@@ -289,9 +301,16 @@ func (s *Server) writeRemoteImage(w http.ResponseWriter, r *http.Request, u stri
 	if err != nil {
 		return err
 	}
+	// When the sharper original was wanted but could not be fetched, the
+	// smaller image is a stand-in: it must keep revalidating, whatever
+	// freshness the URL or stamp would otherwise earn, so the sharper image
+	// shows up on a later request.
+	smallerFallback := false
 	if original := largerPhotoSource(r, u, img.Data); original != "" {
 		if larger, fetchErr := s.svc().images.Get(r.Context(), original, s.now()); fetchErr == nil {
 			img = larger
+		} else {
+			smallerFallback = true
 		}
 	}
 	data, ct, err := s.transformPhoto(r, img.Data, img.ContentType)
@@ -302,9 +321,15 @@ func (s *Server) writeRemoteImage(w http.ResponseWriter, r *http.Request, u stri
 	h.Add("Vary", "X-Plex-Product")
 	h.Add("Vary", "X-Plex-Token")
 	cacheControl := kitimages.Revalidate
-	if explicit, _ := r.Context().Value(explicitPhotoURLKey{}).(bool); explicit {
+	if smallerFallback {
+		// keep revalidating
+	} else if explicit, _ := r.Context().Value(explicitPhotoURLKey{}).(bool); explicit {
 		if cache, ok := s.svc().images.(frontend.ArtworkImmutableURLCache); ok && cache.IsImmutableURL(u) {
 			cacheControl = kitimages.Immutable
+		}
+	} else if stamped, _ := r.Context().Value(stampedArtworkKey{}).(bool); stamped {
+		if cache, ok := s.svc().images.(frontend.ArtworkImmutableURLCache); ok && cache.IsImmutableURL(u) {
+			cacheControl = stampedArtworkCacheControl
 		}
 	}
 	writeArtworkBytes(w, r, data, ct, cacheControl)
@@ -312,6 +337,62 @@ func (s *Server) writeRemoteImage(w http.ResponseWriter, r *http.Request, u stri
 }
 
 type explicitPhotoURLKey struct{}
+type stampedArtworkKey struct{}
+
+// stampedArtworkCacheControl lets Plex clients cache content-stamped artwork
+// URLs (/library/metadata/{key}/{element}/{ts}) locally for 7 days while
+// keeping responses private per viewer (Vary: X-Plex-Product, X-Plex-Token).
+const stampedArtworkCacheControl = "private, max-age=604800"
+
+// revalidateOwnerFallback keeps a response revalidating when the owner's
+// artwork was not served although the title has an owner-artwork version. The
+// stamp then names the owner's image, and what is about to be served is the
+// provider's, so it must not get 7-day freshness under that stamp.
+func (s *Server) revalidateOwnerFallback(ctx context.Context, key frontend.RatingKey, element string) context.Context {
+	if stamped, _ := ctx.Value(stampedArtworkKey{}).(bool); !stamped {
+		return ctx
+	}
+	kind := ""
+	switch element {
+	case "poster", "thumb", "composite", "squareArt":
+		kind = frontend.ImagePoster
+	case "art", "background":
+		kind = frontend.ImageBackdrop
+	default:
+		return ctx
+	}
+	t, err := (refreshingArtworkCatalog{s.catalog()}).StoredTitle(ctx, key)
+	if err != nil || t == nil || s.ownerArtworkVersion(t, kind) == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, stampedArtworkKey{}, false)
+}
+
+// withArtworkStamp marks ctx for the 7-day policy only when ts is the stamp
+// this server issues today for key's element, so it names the artwork being
+// served. An arbitrary or outdated ts, a stamp that is only the placeholder
+// for a title with no update time, and a stamp that depends on overlay state
+// this check does not read all keep revalidating.
+func (s *Server) withArtworkStamp(ctx context.Context, key frontend.RatingKey, element, ts string) context.Context {
+	if ts == "" || ts == "1" || strings.HasPrefix(ts, "1-p") {
+		return ctx
+	}
+	t, err := (refreshingArtworkCatalog{s.catalog()}).StoredTitle(ctx, key)
+	if err != nil || t == nil || t.Key != key {
+		return ctx
+	}
+	var issued string
+	switch element {
+	case "thumb", "poster", "composite", "squareArt":
+		issued = s.stampedThumbURL(t, imageStamp(t))
+	case "art", "background":
+		issued = s.stampedArtURL(t, imageStamp(t))
+	}
+	if issued == "" || issued[strings.LastIndexByte(issued, '/')+1:] != ts {
+		return ctx
+	}
+	return context.WithValue(ctx, stampedArtworkKey{}, true)
+}
 
 func writeArtworkBytes(w http.ResponseWriter, r *http.Request, data []byte, contentType, cacheControl string) {
 	h := w.Header()
@@ -524,7 +605,7 @@ func (s *Server) handlePhotoTranscode(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			params := u.Query()
-			s.serveDiscoveryPoster(w, r, key, params.Get("kind"), params.Get("lang"))
+			s.serveDiscoveryPoster(w, r.WithContext(frontend.WithDirectLookup(r.Context())), key, params.Get("kind"), params.Get("lang"))
 			return
 		}
 		if m := personImageRe.FindStringSubmatch(path); m != nil {
@@ -533,7 +614,7 @@ func (s *Server) handlePhotoTranscode(w http.ResponseWriter, r *http.Request) {
 				writeHTTPError(w, http.StatusNotFound)
 				return
 			}
-			s.servePersonImage(w, r, key, m[2], m[3])
+			s.servePersonImage(w, r.WithContext(frontend.WithDirectLookup(r.Context())), key, m[2], m[3])
 			return
 		}
 		if m := metadataImageRe.FindStringSubmatch(path); m != nil {
@@ -542,6 +623,11 @@ func (s *Server) handlePhotoTranscode(w http.ResponseWriter, r *http.Request) {
 				writeHTTPError(w, http.StatusNotFound)
 				return
 			}
+			ctx := r.Context()
+			if strings.HasPrefix(path, "/library/metadata/") {
+				ctx = frontend.WithDirectLookup(ctx)
+			}
+			r = r.WithContext(s.withArtworkStamp(ctx, key, m[2], m[3]))
 			inner := u.Query()
 			if strings.HasPrefix(path, "/library/metadata/") && !inner.Has("ranked") {
 				if _, kind, lang, ok := decodeDiscoveryArtworkToken(m[3]); ok && discoveryElementMatchesKind(m[2], kind) {
