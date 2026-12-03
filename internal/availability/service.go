@@ -90,7 +90,6 @@ type Service struct {
 	revealRuns           []time.Time
 	gateRev              atomic.Uint64
 	gateSeeds            map[string]gateSeedState // guarded by visibilityMu
-	lastPrune            time.Time
 	lastVerifyPolicy     string
 	checksSeeded         bool
 	checksCatalogGen     uint64
@@ -416,13 +415,6 @@ func (s *Service) Cycle(ctx context.Context) error {
 	}
 	if err := s.probeDue(ctx); err != nil && !benign(err) {
 		s.log.Warn("availability title probe failed", "error", err)
-	}
-	now := s.now()
-	if s.lastPrune.IsZero() || schedule.Due(now, s.lastPrune, 30*time.Minute) {
-		if err := s.prune(ctx); err != nil {
-			return err
-		}
-		s.lastPrune = now
 	}
 	return nil
 }
