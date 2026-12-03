@@ -601,6 +601,9 @@ waitLoop:
 		if opts.ContinueSearch != nil && len(result.Pending) > 0 {
 			opts.ContinueSearch(snapshot)
 		}
+		if m.log != nil {
+			m.log.Debug("newznab manager search", append([]any{"active", active, "skipped", len(skipIDs), "results", len(result.Releases), "pending", len(result.Pending), "duration_ms", time.Since(searchStart).Milliseconds(), "early_return", earlyReturn}, safeRequestLogAttrs(req)...)...)
+		}
 		go func(rem int) {
 			defer func() {
 				m.bgMu.Lock()
@@ -625,6 +628,9 @@ waitLoop:
 	wg.Wait()
 	finishBG()
 	m.recordSlotsAfterWait(ctx, req, slots, hitCeiling)
+	if m.log != nil {
+		m.log.Debug("newznab manager search", append([]any{"active", active, "skipped", len(skipIDs), "results", len(merged), "duration_ms", time.Since(searchStart).Milliseconds(), "early_return", earlyReturn, "ceiling_hit", hitCeiling}, safeRequestLogAttrs(req)...)...)
+	}
 	return SearchResult{Releases: merged, Indexers: statuses}, nil
 }
 

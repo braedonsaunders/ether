@@ -191,6 +191,8 @@ type Fetcher struct {
 	// pools (outside mu) are those of the call stored last.
 	updateMu sync.Mutex
 
+	bodyLogSeq atomic.Uint64
+
 	mu      sync.RWMutex
 	pools   []*pool   // every enabled provider, in config order
 	retired []*pool   // removed pools with article windows still finishing
@@ -543,12 +545,27 @@ func (f *Fetcher) bodyChain(ctx context.Context, id string, groups []string, pri
 		start := time.Now()
 		var wire int64
 		part, wire, e = p.body(ctx, id, groups, prio)
+		d := time.Since(start)
 		settle(wire)
 		if e == nil {
 			e = validateArticleSlot(ctx, part)
 		}
-		if e == nil && prio == core.PriorityLive {
-			p.noteLiveFetch(time.Since(start))
+		if e == nil {
+			if prio == core.PriorityLive {
+				p.noteLiveFetch(d)
+			}
+			if f.log.Enabled(ctx, slog.LevelDebug) {
+				if n := f.bodyLogSeq.Add(1); n%50 == 1 || d >= 500*time.Millisecond {
+					f.log.Debug("usenet: body fetched",
+						"provider", providerLabel(p.cfg),
+						"prio", prio,
+						"wire_bytes", wire,
+						"decoded_bytes", len(part.Data),
+						"duration", d,
+						"sample_seq", n,
+					)
+				}
+			}
 		}
 		return e
 	})
@@ -954,7 +971,20 @@ func (f *Fetcher) each(ctx context.Context, id, kind string, req routeReq, op fu
 					candidate, soonest = p, delay
 				}
 			}
-			if candidate == nil || candidate.brk.waitReady(recovery) != nil {
+			if candidate == nil {
+				if f.log.Enabled(ctx, slog.LevelDebug) {
+					f.log.Debug("usenet: breaker recovery unavailable", "pass", pass+1)
+				}
+				break
+			}
+			if f.log.Enabled(ctx, slog.LevelDebug) {
+				f.log.Debug("usenet: breaker recovery wait",
+					"provider", providerLabel(candidate.cfg),
+					"pass", pass+1,
+					"delay", soonest,
+				)
+			}
+			if candidate.brk.waitReady(recovery) != nil {
 				break
 			}
 			err = f.eachOnce(recovery, id, kind, req, op, &swapped)
@@ -991,7 +1021,9 @@ func (f *Fetcher) eachOnce(ctx context.Context, id, kind string, req routeReq, o
 		// (430 vs the 451 takedown some providers answer): both map to
 		// ErrNoSuchArticle for the retry/failover decision, but the code
 		// must stay observable in errors/logs/health reasons.
-		lastMissing error
+		lastMissing  error
+		prevProvider string
+		prevReason   string
 	)
 	for _, p := range pools {
 		if slices.Contains(known, p.key) {
@@ -1001,7 +1033,20 @@ func (f *Fetcher) eachOnce(ctx context.Context, id, kind string, req routeReq, o
 		}
 		if err := p.brk.allow(); errors.Is(err, ErrProviderDisabled) {
 			lastErr = fmt.Errorf("%s: %w", providerLabel(p.cfg), err)
+			prevProvider = providerLabel(p.cfg)
+			prevReason = "disabled"
 			continue
+		}
+		if prevProvider != "" {
+			if f.log.Enabled(ctx, slog.LevelDebug) {
+				f.log.Debug("usenet: provider failover",
+					"kind", kind,
+					"from", prevProvider,
+					"to", providerLabel(p.cfg),
+					"reason", prevReason,
+				)
+			}
+			prevProvider = ""
 		}
 		answered++
 	attempts:
@@ -1033,6 +1078,8 @@ func (f *Fetcher) eachOnce(ctx context.Context, id, kind string, req routeReq, o
 				// memoize this as a provider-wide miss for the message ID.
 				missing++
 				lastMissing = err
+				prevProvider = providerLabel(p.cfg)
+				prevReason = "slot_mismatch"
 				break attempts
 			case errors.Is(err, ErrNoSuchArticle):
 				directMisses++
@@ -1047,28 +1094,40 @@ func (f *Fetcher) eachOnce(ctx context.Context, id, kind string, req routeReq, o
 						hint.Miss(k)
 					}
 				}
+				prevProvider = providerLabel(p.cfg)
+				prevReason = "missing"
 				break attempts
 			case errors.Is(err, ErrInvalidMessageID):
 				return err
 			case errors.Is(err, ErrCorrupt):
 				corrupt = fmt.Errorf("%s: %w", providerLabel(p.cfg), err)
+				prevProvider = providerLabel(p.cfg)
+				prevReason = "corrupt"
 				break attempts
 			case errors.Is(err, ErrProviderDisabled), errors.Is(err, ErrAuthFailed):
 				// Locked out mid-request (bad credentials): cannot answer.
 				answered--
 				lastErr = fmt.Errorf("%s: %w", providerLabel(p.cfg), err)
+				prevProvider = providerLabel(p.cfg)
+				prevReason = "auth_disabled"
 				break attempts
 			case errors.Is(err, ErrPoolClosed):
 				*swapped = true
 				lastErr = fmt.Errorf("%s: %w", providerLabel(p.cfg), err)
+				prevProvider = providerLabel(p.cfg)
+				prevReason = "pool_closed"
 				break attempts
 			case errors.Is(err, ErrProviderBackoff):
 				lastErr = fmt.Errorf("%s: %w", providerLabel(p.cfg), err)
+				prevProvider = providerLabel(p.cfg)
+				prevReason = "backoff"
 				break attempts
 			default:
 				lastErr = fmt.Errorf("%s: %w", providerLabel(p.cfg), err)
 				var ne net.Error
 				if errors.As(err, &ne) && ne.Timeout() {
+					prevProvider = providerLabel(p.cfg)
+					prevReason = "timeout"
 					break attempts
 				}
 				// This failure may have just opened the breaker. Observe that
@@ -1077,9 +1136,13 @@ func (f *Fetcher) eachOnce(ctx context.Context, id, kind string, req routeReq, o
 				// fixed recovery budget early.
 				if aerr := p.brk.allow(); errors.Is(aerr, ErrProviderBackoff) {
 					lastErr = fmt.Errorf("%s: %w", providerLabel(p.cfg), aerr)
+					prevProvider = providerLabel(p.cfg)
+					prevReason = "backoff"
 					break attempts
 				}
 				f.log.Debug("usenet: transient error; retrying", "provider", providerLabel(p.cfg), "msgid", id, "attempt", attempt+1, "err", err)
+				prevProvider = providerLabel(p.cfg)
+				prevReason = "error"
 			}
 		}
 	}
