@@ -109,6 +109,7 @@ type Images struct {
 	items        *lru.Cache[string, *memImage]
 	negCache     *lru.Cache[string, *negEntry]
 	hostBackoff  *lru.Cache[string, *hostEntry]
+	hostHealth   map[string]*hostHealth
 	revalidating map[string]bool
 	revalCond    *sync.Cond
 	closed       bool
@@ -631,6 +632,12 @@ type fetchResult struct {
 }
 
 func (im *Images) fetchURL(ctx context.Context, client *http.Client, rawURL string, old *memImage, withValidators bool) fetchResult {
+	res := im.fetchURLOnce(ctx, client, rawURL, old, withValidators)
+	im.noteHost(ctx, urlHost(rawURL), res)
+	return res
+}
+
+func (im *Images) fetchURLOnce(ctx context.Context, client *http.Client, rawURL string, old *memImage, withValidators bool) fetchResult {
 	host := urlHost(rawURL)
 	now := im.now()
 	if until, paused := im.hostPausedUntil(host, now); paused {
