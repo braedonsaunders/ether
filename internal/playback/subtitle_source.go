@@ -26,6 +26,17 @@ type SubtitleSource struct {
 
 // LeaseSubtitleSource never resolves, prepares, probes or reads source bytes.
 func (m *Manager) LeaseSubtitleSource(ctx context.Context, id, revision string) (*SubtitleSource, error) {
+	return m.leaseSubtitleSource(ctx, id, revision, false)
+}
+
+// LeaseManualSubtitleSource is the lease for a subtitle the viewer downloaded
+// during playback. The viewer may have paused to pick it, so a paused
+// generation is leased too; automatic work keeps to playing ones.
+func (m *Manager) LeaseManualSubtitleSource(ctx context.Context, id, revision string) (*SubtitleSource, error) {
+	return m.leaseSubtitleSource(ctx, id, revision, true)
+}
+
+func (m *Manager) leaseSubtitleSource(ctx context.Context, id, revision string, paused bool) (*SubtitleSource, error) {
 	s := m.lookup(id)
 	if s == nil || revision == "" {
 		return nil, core.ErrSourceChanged
@@ -41,7 +52,7 @@ func (m *Manager) LeaseSubtitleSource(ctx context.Context, id, revision string) 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	g := s.cur
-	if s.closed || s.viewerState != "playing" || g == nil || !g.acquire() {
+	if s.closed || (s.viewerState != "playing" && (!paused || s.viewerState != "paused")) || g == nil || !g.acquire() {
 		return nil, core.ErrSourceChanged
 	}
 	if err := ctx.Err(); err != nil {
