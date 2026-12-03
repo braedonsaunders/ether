@@ -831,7 +831,7 @@ func (f *remoteFile) adopt(p Payload) {
 		// The newer link may come from another provider or a re-added
 		// torrent: take its identity with it, so refreshes and timings go
 		// to the right place.
-		f.pl.URL, f.pl.Expires, f.pl.noCache = p.URL, p.Expires, p.noCache
+		f.pl.URL, f.pl.Expires, f.pl.RefreshAt, f.pl.noCache = p.URL, p.Expires, p.RefreshAt, p.noCache
 		f.pl.Provider, f.pl.Kind, f.pl.TorrentID, f.pl.FileID, f.pl.Link, f.pl.Zip = p.Provider, p.Kind, p.TorrentID, p.FileID, p.Link, p.Zip
 		f.pl.OnReplayEdge = p.OnReplayEdge // a provider link arrives unmarked; a resumed replay stays marked
 		f.routeDegraded = false            // the provider's new route answers for itself; any old hunt is moot
@@ -1890,21 +1890,62 @@ func (f *remoteFile) rangeGet(ctx context.Context, start, end int64, urgent bool
 			}
 		}
 		rerouted = false
-		rctx := ctx
-		// One flag for both lanes: the mark that mints the request with a
-		// redirect-refusing client also decides who answers its 3xx below.
-		replayRead := !payload.IsDirect() && !payload.IsPluginProvider() && payload.OnReplayEdge
-		if payload.IsDirect() || payload.IsPluginProvider() {
-			rctx = withDirect(ctx, payload)
-		} else if replayRead {
-			rctx = withReplay(ctx)
+		var replayRead bool
+		// prepare derives the request context from the link it sends:
+		// routing, replay marker and, for a short link, its expiry check.
+		prepare := func() context.Context {
+			rctx := ctx
+			// One flag for both lanes: the mark that mints the request with a
+			// redirect-refusing client also decides who answers its 3xx below.
+			replayRead = !payload.IsDirect() && !payload.IsPluginProvider() && payload.OnReplayEdge
+			if payload.IsDirect() || payload.IsPluginProvider() {
+				rctx = withDirect(ctx, payload)
+			} else if replayRead {
+				rctx = withReplay(ctx)
+			}
+			if p := payload; p.hardExpiry() {
+				rctx = context.WithValue(rctx, linkExpiredKey{}, func() bool { return f.e.svc.expired(p) })
+			}
+			return rctx
 		}
+		rctx := prepare()
 		if isAnalysisRead(ctx) {
 			f.analysis.requests.Add(1)
 			f.e.svc.analysisTotals.requests.Add(1)
 		}
 		wireStart, wireEnd, wireSize := payload.wireRange(start, end)
-		resp, tm, err := f.e.get(rctx, u, wireStart, wireEnd, wireSize, urgent, f.conns)
+		relinkFailed, replaced := false, false
+		resp, tm, err := f.e.get(rctx, u, wireStart, wireEnd, wireSize, urgent, f.conns, func() (admittedRequest, error) {
+			// A link can expire while the request waits for a connection:
+			// take one new link before sending, never the old. Past its
+			// refresh point alone it is still sent.
+			if !payload.hardExpiry() || !f.e.svc.expired(payload) {
+				return admittedRequest{rctx, u, wireStart, wireEnd, wireSize}, nil
+			}
+			if replaced {
+				return admittedRequest{}, errLinkExpired // the replacement expired too: retry
+			}
+			next, g, err := f.link(ctx, false)
+			if err == nil {
+				err = f.checkMediaPause(next.Provider, next.URL)
+			}
+			if err != nil {
+				relinkFailed = true
+				return admittedRequest{}, err
+			}
+			replaced = true
+			snap, payload, gen, u = next, next, g, next.URL
+			rctx = prepare()
+			wireStart, wireEnd, wireSize = payload.wireRange(start, end)
+			return admittedRequest{rctx, u, wireStart, wireEnd, wireSize}, nil
+		})
+		if relinkFailed || errors.Is(err, errLinkMoved) {
+			return nil, tm, servedBy{}, err // as a failed link above
+		}
+		if errors.Is(err, errLinkExpired) {
+			lastErr, rerouted = err, true // next attempt relinks at once
+			continue
+		}
 		if err != nil && isAnalysisRead(ctx) && ctx.Err() == nil && !errors.Is(err, context.Canceled) {
 			f.analysis.errors.Add(1)
 			if f.e.svc != nil {
@@ -2129,7 +2170,27 @@ func checkContentRange(v string, start, end, size int64) error {
 // byte has not arrived within the hedge delay, a duplicate request goes out
 // on a separate connection pool and the first usable answer wins: a 206 of
 // this range or a 200 of exactly this file (size bytes), with a first byte.
-func (e *Engine) get(ctx context.Context, u string, start, end, size int64, urgent bool, slots chan struct{}) (*http.Response, timing, error) {
+// errLinkMoved fails a request whose link moved to another host twice while
+// it waited for admission.
+var errLinkMoved = fmt.Errorf("debrid: link moved hosts during admission: %w", ErrTransient)
+
+// errLinkExpired stops a request whose short link expired before it was
+// sent; rangeGet retries it on a new link. linkExpiredKey carries the check.
+var errLinkExpired = fmt.Errorf("debrid: link expired before sending: %w", ErrTransient)
+
+type linkExpiredKey struct{}
+
+// admittedRequest is what a request sends once admitted: its context, URL
+// and wire range.
+type admittedRequest struct {
+	ctx              context.Context
+	u                string
+	start, end, size int64
+}
+
+// admitted, when set, runs once the request holds its connection slot and
+// host admission, and returns what to send; its error fails the request.
+func (e *Engine) get(ctx context.Context, u string, start, end, size int64, urgent bool, slots chan struct{}, admitted func() (admittedRequest, error)) (*http.Response, timing, error) {
 	// Preempt drains before waiting on either per-file or host admission.
 	// Holding this registration through header/first-byte acquisition also
 	// prevents a newly abandoned background range from starting a drain.
@@ -2159,7 +2220,8 @@ func (e *Engine) get(ctx context.Context, u string, start, end, size int64, urge
 	// Owned CDN pools also queue on the host gate (add-on links use the
 	// SSRF-guarded clients, which the gate does not cover).
 	addr := ""
-	if _, direct := ctx.Value(directKey{}).(Payload); !direct {
+	_, direct := ctx.Value(directKey{}).(Payload)
+	if !direct {
 		addr = dialAddr(u)
 	}
 	priority := func() bool { return gateUrgent(ctx) }
@@ -2196,6 +2258,39 @@ func (e *Engine) get(ctx context.Context, u string, start, end, size int64, urge
 	if err != nil {
 		<-slots
 		return nil, timing{}, err
+	}
+	for moved := false; admitted != nil; moved = true {
+		next, err := admitted()
+		if err != nil {
+			host()
+			<-slots
+			return nil, timing{}, err
+		}
+		ctx, u, start, end, size = next.ctx, next.u, next.start, next.end, next.size
+		_, direct = ctx.Value(directKey{}).(Payload)
+		nextAddr := ""
+		if !direct {
+			nextAddr = dialAddr(u)
+		}
+		if nextAddr == addr {
+			break
+		}
+		// The new link stands on another host: admit it there and check it
+		// once more. A second move fails this request.
+		host()
+		if moved {
+			<-slots
+			return nil, timing{}, errLinkMoved
+		}
+		addr = nextAddr
+		if gateUrgent(ctx) {
+			done := e.gate.beginForeground(addr)
+			defer done()
+		}
+		if host, err = e.gate.acquire(ctx, addr, priority, preempt); err != nil {
+			<-slots
+			return nil, timing{}, err
+		}
 	}
 	if !urgent || !priority() || e.delay < 0 {
 		return send(ctx, e.hc, nil, host)
@@ -2577,6 +2672,9 @@ func (e *Engine) send(ctx context.Context, hc *http.Client, u string, start, end
 	host := req.URL.Host
 	if err := e.backoff.wait(ctx, host); err != nil {
 		return nil, timing{}, err
+	}
+	if expired, ok := ctx.Value(linkExpiredKey{}).(func() bool); ok && expired() {
+		return nil, timing{}, errLinkExpired
 	}
 	began = time.Now()
 	var resp *http.Response

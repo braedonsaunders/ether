@@ -61,6 +61,9 @@ type Payload struct {
 	Link      string    `json:"link,omitempty"`      // provider-side file link (RD/AllDebrid), unrestricted on demand
 	URL       string    `json:"url,omitempty"`       // last direct download URL
 	Expires   time.Time `json:"expires,omitempty"`   // when URL should be regenerated
+	// RefreshAt is when lookups start taking a new URL (shortLinkRefresh);
+	// zero means linkMargin before Expires. URL may be sent until Expires.
+	RefreshAt time.Time `json:"refreshAt,omitempty"`
 	noCache   bool      // link is only valid for the active source
 	// OnReplayEdge records that URL stands on a CDN edge the engine moved
 	// the link to (resumeOnAnotherEdge), not on the host the provider
@@ -157,6 +160,12 @@ func (p Payload) wireRange(start, end int64) (wireStart, wireEnd, wireSize int64
 		return p.Zip.DataOffset + start, p.Zip.DataOffset + end, p.Zip.OuterSize
 	}
 	return start, end, p.Size
+}
+
+// hardExpiry reports a link that must not be sent once Expires passes: a
+// Debridge link with a TTL. Other links keep their own handling.
+func (p Payload) hardExpiry() bool {
+	return p.Kind == config.DebridDebridge && !p.Expires.IsZero()
 }
 
 // sameStreamEncoding reports whether other delivers the same byte stream
