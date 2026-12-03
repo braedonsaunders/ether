@@ -1348,7 +1348,8 @@ func (s *Server) prepare(ctx context.Context, pr *Request, p *playRequest) (*fro
 		requested.sourceRelease = ps.Resolution.Release.ID
 	}
 	next := &transcodeEntry{
-		id: p.sessionID, playID: ps.ID, playbackID: pr.SessionID, userID: pr.User.ID, clientID: pr.ClientID, key: p.key,
+		localOnly: frontend.LocalPlayback(ctx),
+		id:        p.sessionID, playID: ps.ID, playbackID: pr.SessionID, userID: pr.User.ID, clientID: pr.ClientID, key: p.key,
 		requested: requested,
 		decision:  dec, info: ps.Info, subtitle: subtitle, caps: p.caps, opts: p.opts, offset: p.offset, updatedAt: s.now(),
 	}
@@ -2333,6 +2334,7 @@ func (s *Server) handleStartHLS(w http.ResponseWriter, r *http.Request) {
 	ctx = r.Context()
 	s.playbackOwners.Bind(pr.User.ID, pr.ClientID, p.key, pr.SessionID, ps.ID, true, s.now())
 	preserveStartIdentity(entry, pr, priorEntry)
+	entry.localOnly = entry.localOnly || frontend.LocalPlayback(ctx)
 	s.transcodes.put(entry)
 
 	dec := frontend.HLSDecision(entry.decision, p.opts.DirectPlay, func() frontend.Decision {
