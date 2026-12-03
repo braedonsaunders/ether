@@ -40,10 +40,11 @@ import (
 )
 
 const (
-	defaultMaxNZBBytes = 50 << 20
-	defaultSearchLimit = 100
-	defaultHTTPTimeout = 30 * time.Second
-	defaultCacheTTL    = 6 * time.Hour
+	defaultMaxNZBBytes  = 50 << 20
+	defaultSearchLimit  = 100
+	defaultHTTPTimeout  = 30 * time.Second
+	prowlarrHTTPTimeout = 60 * time.Second
+	defaultCacheTTL     = 6 * time.Hour
 	// capsRetry spaces caps requests after a failure. Every caps request
 	// spends a daily API hit, and searches work (ungated) without caps.
 	capsRetry = time.Hour
@@ -65,6 +66,7 @@ func redactURLError(err error) error {
 // Options tunes a Client or Manager. Zero values get sensible defaults.
 type Options struct {
 	HTTPClient       *http.Client
+	RequestTimeout   time.Duration // optional default per-request HTTP timeout; 0 = defaultHTTPTimeout (or prowlarrHTTPTimeout for Prowlarr)
 	Logger           *slog.Logger
 	SearchCacheTTL   time.Duration // <0 disables cache, 0 = default 6h
 	Vault            vault.Store
@@ -162,6 +164,7 @@ type Client struct {
 	// validated and rewritten to the validated IP once per request,
 	// direto ou via proxy do dono (see trustedCtx for the exception).
 	guarded       *http.Client
+	customHTTP    bool
 	nzbTimeout    time.Duration
 	log           *slog.Logger
 	cacheTTL      time.Duration
@@ -169,6 +172,7 @@ type Client struct {
 	legacyDir     func() string
 	publicIndexer func(context.Context, config.Indexer) bool
 	maxNZB        int64
+	reqTimeout    time.Duration
 	now           func() time.Time
 	backends      func(config.Indexer) (Backend, error)
 	hosts         *HostLimiter
@@ -239,10 +243,11 @@ var _ core.Indexer = (*Client)(nil)
 // New builds a Client for one indexer. db may be nil (budgets and cache
 // then live in memory).
 func New(cfg config.Indexer, db *sql.DB, opts Options) *Client {
-	c := &Client{cfg: cfg, db: db, onEvent: opts.onEvent, events: opts.Events, vault: opts.Vault, legacyDir: opts.LegacyNZBDir, publicIndexer: opts.PublicIndexer, backends: opts.Backend}
+	c := &Client{cfg: cfg, db: db, reqTimeout: opts.RequestTimeout, customHTTP: opts.HTTPClient != nil, onEvent: opts.onEvent, events: opts.Events, vault: opts.Vault, legacyDir: opts.LegacyNZBDir, publicIndexer: opts.PublicIndexer, backends: opts.Backend}
+	c.backgroundBR.threshold = backgroundBreakerThreshold
 	hc := opts.HTTPClient
 	if hc == nil {
-		hc = egress.Client(egress.CapIndexers, defaultHTTPTimeout)
+		hc = egress.Client(egress.CapIndexers, c.requestTimeout())
 		c.nzbTimeout = nzbFlightTimeout
 	} else {
 		c.nzbTimeout = hc.Timeout
@@ -274,6 +279,103 @@ func New(cfg config.Indexer, db *sql.DB, opts Options) *Client {
 	}
 	c.SetClientIdentity(opts.ClientIdentity)
 	return c
+}
+
+// isProwlarrIndexer reports whether cfg was imported from Prowlarr and
+// therefore proxies searches through a Prowlarr instance to an upstream
+// indexer.
+func isProwlarrIndexer(cfg config.Indexer) bool {
+	return cfg.ProwlarrImport != nil || strings.HasPrefix(cfg.ID, "prowlarr-")
+}
+
+// clampedTimeoutDuration converts TimeoutSeconds to a bounded time.Duration,
+// capping at config.MaxIndexerTimeoutSeconds so huge values cannot overflow
+// time.Duration to zero and disable request deadlines.
+func clampedTimeoutDuration(sec int) time.Duration {
+	if sec <= 0 {
+		return 0
+	}
+	if sec > config.MaxIndexerTimeoutSeconds {
+		sec = config.MaxIndexerTimeoutSeconds
+	}
+	return time.Duration(sec) * time.Second
+}
+
+// requestTimeout returns the per-request HTTP timeout ceiling for this
+// indexer. Precedence: per-indexer config TimeoutSeconds > Options.RequestTimeout
+// > prowlarrHTTPTimeout (for Prowlarr-proxied indexers) > defaultHTTPTimeout.
+func (c *Client) requestTimeout() time.Duration {
+	cfg := c.Config()
+	if d := clampedTimeoutDuration(cfg.TimeoutSeconds); d > 0 {
+		return d
+	}
+	if c.reqTimeout > 0 {
+		return c.reqTimeout
+	}
+	if isProwlarrIndexer(cfg) {
+		return prowlarrHTTPTimeout
+	}
+	return defaultHTTPTimeout
+}
+
+// withSearchBudget bounds one whole Search or SearchRescue (caps, primary and
+// every fallback hop) by a single fixed deadline of requestTimeout(). When the
+// budget itself expires, that is the indexer's own timeout and counts against
+// its breaker; the context is tagged as a search ceiling for that. A caller
+// deadline that is already shorter wins and stays neutral, as does a cancel.
+func (c *Client) withSearchBudget(ctx context.Context) (context.Context, context.CancelFunc) {
+	budget := c.requestTimeout()
+	if budget <= 0 {
+		return ctx, func() {}
+	}
+	own := time.Now().Add(budget)
+	bctx, cancel := context.WithTimeout(ctx, budget)
+	if dl, ok := bctx.Deadline(); ok && dl.Before(own) {
+		return bctx, cancel // the caller's earlier deadline governs
+	}
+	bctx = context.WithValue(bctx, searchBudgetKey{}, &searchBudget{})
+	return withSearchCeiling(bctx), cancel
+}
+
+type searchBudgetKey struct{}
+
+// searchBudget remembers whether this search's budget expiry has already been
+// charged to the breaker, so one deadline is one failure however many requests
+// (caps, a burst of queries) it cut off.
+type searchBudget struct{ charged atomic.Bool }
+
+// chargeBudgetExpiry reports whether a failure caused by ctx's own search
+// budget expiring should count against the breaker. The first request cut off
+// by the expiry counts; the rest of that search settle neutral. Any other
+// failure counts as usual.
+func chargeBudgetExpiry(ctx context.Context) bool {
+	b, ok := ctx.Value(searchBudgetKey{}).(*searchBudget)
+	if !ok || !errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return true
+	}
+	return b.charged.CompareAndSwap(false, true)
+}
+
+// searchClient returns a shallow copy of c.guarded whose Timeout reflects the
+// current live requestTimeout() so config reloads take effect immediately.
+func (c *Client) searchClient() *http.Client {
+	hc := *c.guarded
+	cfg := c.Config()
+	if !c.customHTTP || cfg.TimeoutSeconds > 0 || hc.Timeout == 0 {
+		hc.Timeout = c.requestTimeout()
+	}
+	return &hc
+}
+
+// noteCapsTimeout settles a caps request that ended with the search context:
+// the indexer's own budget expiring counts once against the breaker, a caller
+// leaving early does not.
+func (c *Client) noteCapsTimeout(ctx context.Context, br *breaker, err error, started time.Time) {
+	elapsed := time.Since(started)
+	if callerLeft(ctx, elapsed, c.requestTimeout()) {
+		return
+	}
+	c.recordSearchTimeout(ctx, br, err, elapsed)
 }
 
 func (c *Client) setOnEvent(fn func(Event)) {
@@ -826,7 +928,7 @@ func (c *Client) Caps(ctx context.Context) (*Caps, error) {
 	c.capsMu.Lock()
 	current := c.capsEndpoint() == ep // the config did not change meanwhile
 	if err != nil {
-		if current && !callerLeft(ctx, capsElapsed) && !errors.Is(err, core.ErrBudgetExhausted) && !errors.Is(err, core.ErrIndexerHostBusy) {
+		if current && !callerLeft(ctx, capsElapsed, c.requestTimeout()) && !errors.Is(err, core.ErrBudgetExhausted) && !errors.Is(err, core.ErrIndexerHostBusy) {
 			if background {
 				c.capsBackgroundFailAt = c.now()
 			} else {
@@ -862,7 +964,7 @@ func (c *Client) fetchCaps(ctx context.Context) (*Caps, error) {
 	if err := c.reserve(capsPurpose(hctx), "hit"); err != nil {
 		return nil, err
 	}
-	body, err := c.get(hctx, c.guarded, u, 5<<20, id)
+	body, err := c.get(hctx, c.searchClient(), u, 5<<20, id)
 	if err != nil && c.canFallbackNewznabPath(err, usedNewznab) {
 		alt, aerr := c.apiURLForPath(url.Values{"t": {"caps"}}, id, true)
 		if aerr != nil {
@@ -871,7 +973,7 @@ func (c *Client) fetchCaps(ctx context.Context) (*Caps, error) {
 		if err := c.reserve(capsPurpose(hctx), "hit"); err != nil {
 			return nil, err
 		}
-		if body, err = c.get(hctx, c.guarded, alt, 5<<20, id); err == nil {
+		if body, err = c.get(hctx, c.searchClient(), alt, 5<<20, id); err == nil {
 			usedNewznab = true
 			c.newznabPath.Store(true)
 		}
@@ -1508,7 +1610,7 @@ func (c *Client) requestSearch(ctx context.Context, params url.Values, id config
 	started := time.Now()
 	admitted := false
 	reserved := false
-	results, err := c.guardSearch(ctx, u, true, defaultHTTPTimeout, func(ctx context.Context) ([]core.Release, error) {
+	results, err := c.guardSearch(ctx, u, true, c.requestTimeout(), func(ctx context.Context) ([]core.Release, error) {
 		admitted = true
 		started = time.Now()
 		// The hit is reserved once the breaker has admitted the request,
@@ -1542,7 +1644,7 @@ func (c *Client) requestSearch(ctx context.Context, params url.Values, id config
 			}
 			return rs, serr
 		}
-		body, err := c.get(ctx, c.guarded, u, 20<<20, id)
+		body, err := c.get(ctx, c.searchClient(), u, 20<<20, id)
 		if err != nil && c.canFallbackNewznabPath(err, usedNewznab) {
 			// {base}/api answered 404: retry once on {base}/api/newznab.
 			alt, aerr := c.apiURLForPath(params, id, true)
@@ -1552,7 +1654,7 @@ func (c *Client) requestSearch(ctx context.Context, params url.Values, id config
 			if err := c.reserve(ctx, "hit"); err != nil {
 				return nil, err
 			}
-			if body, err = c.get(ctx, c.guarded, alt, 20<<20, id); err == nil {
+			if body, err = c.get(ctx, c.searchClient(), alt, 20<<20, id); err == nil {
 				c.rememberNewznabPath(ctx)
 			}
 		}
@@ -1607,6 +1709,8 @@ const primaryMissKey = "|primary-miss"
 func (c *Client) Search(ctx context.Context, req core.SearchRequest) ([]core.Release, error) {
 	// Its own record of private copies, stored with its cached results.
 	ctx, _ = core.WithPrivateHashes(ctx)
+	ctx, cancelBudget := c.withSearchBudget(ctx)
+	defer cancelBudget()
 	cats, err := core.SearchCategories(req.Category)
 	if err != nil {
 		return nil, err
@@ -1685,10 +1789,7 @@ func (c *Client) Search(ctx context.Context, req core.SearchRequest) ([]core.Rel
 		return nil, capsErr
 	}
 	if capsErr != nil && ctx.Err() != nil {
-		capsElapsed := time.Since(capsStarted)
-		if !callerLeft(ctx, capsElapsed) {
-			c.recordSearchTimeout(ctx, br, capsErr, capsElapsed)
-		}
+		c.noteCapsTimeout(ctx, br, capsErr, capsStarted)
 		return nil, capsErr
 	}
 	cats = routedCategories(cfg, caps, req)
@@ -2085,6 +2186,10 @@ func (c *Client) SearchRescue(ctx context.Context, req core.SearchRequest) ([]co
 		return nil, nil
 	}
 	ctx, _ = core.WithPrivateHashes(ctx)
+	// Rescue is its own call with its own budget: one fixed deadline across
+	// its caps and every query, the same ceiling Search uses.
+	ctx, cancelBudget := c.withSearchBudget(ctx)
+	defer cancelBudget()
 	if cfg := c.Config(); !cfg.Enabled {
 		return nil, fmt.Errorf("indexer %q is disabled", c.Name())
 	}
@@ -2203,8 +2308,13 @@ func (c *Client) SearchRescue(ctx context.Context, req core.SearchRequest) ([]co
 	}
 	media := config.IdentityMediaTypeForSearch(req)
 	id := c.identityFor(config.RequestSearch, c.Config().URL, media)
+	capsStarted := time.Now()
 	caps, capsErr := c.Caps(ctx)
 	if errors.Is(capsErr, core.ErrIndexerHostBusy) {
+		return nil, capsErr
+	}
+	if capsErr != nil && ctx.Err() != nil {
+		c.noteCapsTimeout(ctx, c.searchBreaker(ctx), capsErr, capsStarted)
 		return nil, capsErr
 	}
 	cats := routedCategories(cfg, caps, req)

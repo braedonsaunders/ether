@@ -487,6 +487,10 @@ type Indexer struct {
 	// still holds that value, so owner edits survive syncs. Nil for
 	// indexers not imported from Prowlarr.
 	ProwlarrImport *IndexerImport `json:"prowlarrImport,omitempty"`
+	// TimeoutSeconds overrides the per-request HTTP timeout in seconds;
+	// 0 uses the default (30s, or 60s for Prowlarr-proxied indexers).
+	// Clamped to MaxIndexerTimeoutSeconds to prevent duration overflow.
+	TimeoutSeconds int `json:"timeoutSeconds,omitempty"`
 }
 
 // PluginIndexer is where one installed plugin's release source sits in the
@@ -517,6 +521,21 @@ func (c Config) PluginIndexerPriority(plugin string) (int, bool) {
 		}
 	}
 	return UnplacedPluginPriority, false
+}
+
+// MaxIndexerTimeoutSeconds caps per-indexer TimeoutSeconds so a very large
+// value cannot overflow time.Duration to zero and disable request deadlines.
+const MaxIndexerTimeoutSeconds = 300
+
+// IndexerTimeoutProblem checks a per-indexer request timeout in seconds. 0
+// (or unset) means automatic; otherwise it must be 1 to
+// MaxIndexerTimeoutSeconds. The console, API and the mounted sources file
+// share this check.
+func IndexerTimeoutProblem(sec int) string {
+	if sec < 0 || sec > MaxIndexerTimeoutSeconds {
+		return fmt.Sprintf("must be between 0 and %d", MaxIndexerTimeoutSeconds)
+	}
+	return ""
 }
 
 // IndexerImport is one Prowlarr sync's values for an imported indexer.
