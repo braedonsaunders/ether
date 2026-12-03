@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -18,6 +19,10 @@ import (
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/frontend/frontendtest"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
+	"github.com/braedonsaunders/ether/internal/frontends/mediabrowser"
+	"github.com/braedonsaunders/ether/internal/langfeat"
 	"github.com/braedonsaunders/ether/internal/plextv"
 	"github.com/braedonsaunders/ether/internal/sessions"
 	"github.com/braedonsaunders/ether/internal/subtitles"
@@ -27,9 +32,36 @@ import (
 // This is the composed App/broker/playback/provider flow over checked-in local
 // media and HTTP fakes. It proves live track serving, not a physical client's
 // discovery or automatic selection of a newly introduced track.
-func TestAutomaticSubtitleBrokerFlow(t *testing.T)        { automaticSubtitleBrokerFlow(t, "jellyfin") }
-func TestAutomaticSubtitlePlexPlaybackStart(t *testing.T) { automaticSubtitleBrokerFlow(t, "plex") }
-func automaticSubtitleBrokerFlow(t *testing.T, protocol core.Protocol) {
+func TestAutomaticSubtitleBrokerFlow(t *testing.T) {
+	automaticSubtitleBrokerFlow(t, "jellyfin", automaticSubtitleFixture{})
+}
+
+func TestAutomaticSubtitlePlexPlaybackStart(t *testing.T) {
+	automaticSubtitleBrokerFlow(t, "plex", automaticSubtitleFixture{})
+}
+
+func TestAutomaticTranslationAfterLookupMiss(t *testing.T) {
+	automaticSubtitleBrokerFlow(t, "plex", automaticSubtitleFixture{translate: true})
+}
+
+func TestAutomaticSubtitleFirstPlaybackInfo(t *testing.T) {
+	for _, protocol := range []core.Protocol{"jellyfin", "emby"} {
+		t.Run(string(protocol), func(t *testing.T) {
+			automaticSubtitleBrokerFlow(t, protocol, automaticSubtitleFixture{firstPlaybackInfo: true})
+		})
+	}
+	t.Run("translation after playing", func(t *testing.T) {
+		automaticSubtitleBrokerFlow(t, "jellyfin", automaticSubtitleFixture{firstPlaybackInfo: true, translate: true})
+	})
+}
+
+type automaticSubtitleFixture struct {
+	firstPlaybackInfo bool
+	translate         bool
+}
+
+func automaticSubtitleBrokerFlow(t *testing.T, protocol core.Protocol, fixture automaticSubtitleFixture) {
+	translate := fixture.translate
 	body, err := os.ReadFile("../transcode/testdata/nativeprobe/h264_aac_movtext_faststart.mp4")
 	if err != nil {
 		t.Fatal(err)
@@ -44,6 +76,7 @@ func automaticSubtitleBrokerFlow(t *testing.T, protocol core.Protocol) {
 		c.Plex.Token = "test-owner"
 		c.Frontends = map[string]config.Frontend{"plex": {Enabled: true}, "jellyfin": {Enabled: true, Settings: map[string]any{"discovery": false}}}
 		c.Transcode.FFmpegPath = "/not-installed/ffmpeg"
+		c.Subtitles.TranslateMissing = translate
 		c.OpenSubtitles = config.OpenSubtitles{Enabled: true, APIKey: "offline-fixture", AutomaticPreferred: true}
 		for i := range c.Quality.Profiles {
 			c.Quality.Profiles[i].MinSizeMBPerMin = 0
@@ -65,13 +98,19 @@ func automaticSubtitleBrokerFlow(t *testing.T, protocol core.Protocol) {
 	defer a.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	var searches, downloads atomic.Int32
+	var searches, downloads, modelCalls atomic.Int32
+	modelStarted := make(chan string, 1)
+	modelRelease := make(chan struct{})
 	var provider *httptest.Server
 	provider = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/subtitles":
 			searches.Add(1)
 			language := r.URL.Query().Get("languages")
+			if translate {
+				_, _ = io.WriteString(w, `{"data":[]}`)
+				return
+			}
 			fileID := 286
 			if language == "de" {
 				fileID++
@@ -96,6 +135,27 @@ func automaticSubtitleBrokerFlow(t *testing.T, protocol core.Protocol) {
 		t.Fatal(err)
 	}
 	title := core.Title{Key: core.MovieKey(999), Type: core.TypeMovie, IDs: core.IDs{TMDB: 999}, Title: "Automatic Fixture", Year: 2000, Released: time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC), Popularity: 100, VoteCount: 10000}
+	if translate {
+		_, err := a.subtitles.StoreText(&title, "en", "English", "1\n00:00:00,250 --> 00:00:01,000\nHello.\n", 68)
+		if err != nil {
+			t.Fatal(err)
+		}
+		a.lang = langfeat.New(langfeat.Options{
+			Dir: filepath.Join(dir, "translation"), Subtitles: a.subtitles,
+			Gates: func() langfeat.Gates { return langfeat.Gates{TextReady: true} },
+			Translate: func(ctx context.Context, _, prompt string) (string, error) {
+				modelCalls.Add(1)
+				modelStarted <- prompt
+				select {
+				case <-ctx.Done():
+					return "", ctx.Err()
+				case <-modelRelease:
+				}
+				return `["Automatische ondertiteling"]`, nil
+			},
+		})
+		defer a.lang.Close()
+	}
 	if err = a.catalog.UpsertTitle(ctx, title, true); err != nil {
 		t.Fatal(err)
 	}
@@ -103,7 +163,7 @@ func automaticSubtitleBrokerFlow(t *testing.T, protocol core.Protocol) {
 	rules.SubtitleMode = "always"
 	rules.SubtitleLanguages = []string{"nl", "de"}
 	rules.AudioLanguages = []string{"en"}
-	wantSecondary := protocol != "plex"
+	wantSecondary := protocol != "plex" && !translate
 	if !wantSecondary {
 		rules.SubtitleLanguages = []string{"de", "nl"}
 		remembered := core.StreamInfo{Type: "subtitle", Language: "nl", Codec: "srt"}
@@ -117,43 +177,85 @@ func automaticSubtitleBrokerFlow(t *testing.T, protocol core.Protocol) {
 	b := a.frontends.broker
 	device := core.Device{ID: "automatic-device"}
 	caps := core.ClientCaps{ClientID: device.ID, Product: "offline", Containers: []string{"mp4"}, VideoCodecs: []string{"h264"}, AudioCodecs: []string{"aac"}, SubtitleCodecs: []string{"srt", "mov_text"}}
-	plan, err := b.Plan(ctx, frontend.PlanRequest{Viewer: viewer, Device: device, Protocol: protocol, Item: title.Key, Caps: caps, Intent: frontend.PlayIntent{Options: core.DecideOptions{DirectPlay: true, DirectStream: true, AudioStream: -1, SubtitleStream: -1}}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	session, err := b.Open(ctx, frontend.OpenRequest{Viewer: viewer, Device: device, Protocol: protocol, PlanID: plan.ID})
-	if err != nil {
-		t.Fatal(err)
-	}
 	access := frontend.SessionAccess{Viewer: viewer, Device: device, Protocol: protocol}
-	path, err := b.StartStream(ctx, access, session.ID, frontend.StreamRequest{Format: frontend.StreamDirect})
-	if err != nil {
-		t.Fatal(err)
-	}
-	request := httptest.NewRequest(http.MethodGet, path, nil)
-	request.Header.Set("Range", "bytes=0-1023")
-	response := httptest.NewRecorder()
-	b.ServeMedia(response, request)
-	if response.Code != http.StatusPartialContent && response.Code != http.StatusOK {
-		t.Fatal("media", response.Code, response.Body.String())
-	}
-	if searches.Load() != 0 || downloads.Load() != 0 {
-		t.Fatal("prepare/start/input consumed provider")
+	ledger := subtitles.NewAutomaticBudget(a.db)
+	var session frontend.Session
+	if fixture.firstPlaybackInfo {
+		session.ID = assertFirstPlaybackInfoSubtitle(ctx, t, b, viewer, device, caps, protocol, title.Key, &searches, &downloads, translate)
+		if !translate {
+			return
+		}
+		for {
+			miss, _ := ledger.Status(ctx, viewer.ID, title.Key, "nl")
+			if miss.Status == "no_match" {
+				break
+			}
+			select {
+			case <-ctx.Done():
+				t.Fatal("startup lookup did not record a miss", miss)
+			case <-time.After(5 * time.Millisecond):
+			}
+		}
+		if searches.Load() != 1 || downloads.Load() != 0 || modelCalls.Load() != 0 {
+			t.Fatalf("startup searches=%d downloads=%d model calls=%d", searches.Load(), downloads.Load(), modelCalls.Load())
+		}
+	} else {
+		plan, err := b.Plan(ctx, frontend.PlanRequest{Viewer: viewer, Device: device, Protocol: protocol, Item: title.Key, Caps: caps, Intent: frontend.PlayIntent{Options: core.DecideOptions{DirectPlay: true, DirectStream: true, AudioStream: -1, SubtitleStream: -1}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		opened, err := b.Open(ctx, frontend.OpenRequest{Viewer: viewer, Device: device, Protocol: protocol, PlanID: plan.ID})
+		if err != nil {
+			t.Fatal(err)
+		}
+		path, err := b.StartStream(ctx, access, opened.ID, frontend.StreamRequest{Format: frontend.StreamDirect})
+		if err != nil {
+			t.Fatal(err)
+		}
+		request := httptest.NewRequest(http.MethodGet, path, nil)
+		request.Header.Set("Range", "bytes=0-1023")
+		response := httptest.NewRecorder()
+		b.ServeMedia(response, request)
+		if response.Code != http.StatusPartialContent && response.Code != http.StatusOK {
+			t.Fatal("media", response.Code, response.Body.String())
+		}
+		if searches.Load() != 0 || downloads.Load() != 0 || modelCalls.Load() != 0 {
+			t.Fatal("prepare/start/input consumed provider")
+		}
+		session = opened
 	}
 	if err = b.Report(ctx, access, session.ID, frontend.Timeline{State: "playing", Position: time.Second, Duration: time.Minute}); err != nil {
 		t.Fatal(err)
 	}
-	ledger := subtitles.NewAutomaticBudget(a.db)
+	if translate {
+		waitForAutomaticTranslation(ctx, t, b, access, session.ID, modelStarted, &searches, &downloads)
+		close(modelRelease)
+	}
 	for {
 		primary, _ := ledger.Status(ctx, viewer.ID, title.Key, "nl")
 		status, _ := ledger.Status(ctx, viewer.ID, title.Key, "de")
-		if primary.Status == "attached" && (!wantSecondary || status.Status == "attached") {
+		if translate {
+			live, liveErr := b.CurrentSubtitleSession(ctx, access, session.ID)
+			if liveErr != nil {
+				t.Fatal(liveErr)
+			}
+			source, _ := a.playback.Session(live.SourceID)
+			if slices.ContainsFunc(source.Info.Streams, func(st core.StreamInfo) bool {
+				return st.Title == langfeat.TranslatedSubtitleLabel && st.Language == "nl"
+			}) {
+				break
+			}
+		} else if primary.Status == "attached" && (!wantSecondary || status.Status == "attached") {
 			break
 		}
 		for _, result := range []subtitles.AutomaticStatus{primary, status} {
 			switch result.Status {
-			case "error", "cancelled", "no_match":
+			case "error", "cancelled":
 				t.Fatalf("worker status %+v", result)
+			case "no_match":
+				if !translate {
+					t.Fatalf("worker status %+v", result)
+				}
 			}
 		}
 		select {
@@ -200,6 +302,7 @@ func automaticSubtitleBrokerFlow(t *testing.T, protocol core.Protocol) {
 				Language string `xml:"languageCode,attr"`
 				Selected string `xml:"selected,attr"`
 				Key      string `xml:"key,attr"`
+				Title    string `xml:"title,attr"`
 			} `xml:"Video>Media>Part>Stream"`
 		}
 		if err := xml.Unmarshal(metadata.Body.Bytes(), &document); err != nil {
@@ -207,7 +310,7 @@ func automaticSubtitleBrokerFlow(t *testing.T, protocol core.Protocol) {
 		}
 		selected := false
 		for _, stream := range document.Streams {
-			if stream.Type == 3 && stream.Language == "nld" && stream.Selected == "1" && stream.Key != "" {
+			if stream.Type == 3 && stream.Language == "nld" && stream.Selected == "1" && stream.Key != "" && (!translate || stream.Title == langfeat.TranslatedSubtitleLabel) {
 				selected = true
 			}
 		}
@@ -224,7 +327,7 @@ func automaticSubtitleBrokerFlow(t *testing.T, protocol core.Protocol) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	response = httptest.NewRecorder()
+	response := httptest.NewRecorder()
 	b.ServeMedia(response, httptest.NewRequest(http.MethodGet, subtitleURL, nil))
 	if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), "Automatische ondertiteling") {
 		t.Fatal("live cues", response.Code, response.Body.String())
@@ -236,12 +339,27 @@ func automaticSubtitleBrokerFlow(t *testing.T, protocol core.Protocol) {
 	if wantSecondary {
 		wantDownloads++
 	}
-	if searches.Load() != wantDownloads || downloads.Load() != wantDownloads || encoder.starts() != 0 {
+	wantSearches := wantDownloads
+	wantModelCalls := int32(0)
+	if translate {
+		wantDownloads, wantModelCalls = 0, 1
+	}
+	if searches.Load() != wantSearches || downloads.Load() != wantDownloads || modelCalls.Load() != wantModelCalls || encoder.starts() != 0 {
 		t.Fatal("counts", searches.Load(), downloads.Load(), encoder.starts())
 	}
-	if protocol == "plex" {
+	if protocol == "plex" || fixture.firstPlaybackInfo {
 		if err = b.Stop(ctx, access, session.ID); err != nil {
 			t.Fatal(err)
+		}
+		if protocol == "plex" && translate {
+			inst, _ := a.frontends.registry.Instance("plex")
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodGet, "/library/metadata/"+title.Key.String()+"?X-Plex-Token=test-owner", nil)
+			req.Header.Set("X-Plex-Client-Identifier", device.ID)
+			inst.Handler().ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), langfeat.TranslatedSubtitleLabel) {
+				t.Fatalf("translated subtitle escaped its playback session: %d %s", rec.Code, rec.Body.String())
+			}
 		}
 		return
 	}
@@ -324,5 +442,106 @@ func automaticSubtitleBrokerFlow(t *testing.T, protocol core.Protocol) {
 	t.Logf("source=%s revision=%s stream=%d provider_searches=%d downloads=%d encoder_starts=%d cues=served selection=NOT_PROVEN", live.SourceID, live.SourceRevision, index, searches.Load(), downloads.Load(), encoder.starts())
 	if err = b.Stop(ctx, access, session.ID); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func assertFirstPlaybackInfoSubtitle(ctx context.Context, t *testing.T, b *sessions.Broker, viewer *core.Viewer, device core.Device, caps core.ClientCaps, protocol core.Protocol, item core.RatingKey, searches, downloads *atomic.Int32, wantMiss bool) string {
+	t.Helper()
+	mount := (mediabrowser.Jellyfin{MachineID: "test"}).Mount
+	if protocol == "emby" {
+		mount = (mediabrowser.Emby{MachineID: "test"}).Mount
+	}
+	inst, err := mount(ctx, frontend.Host{
+		Identity: frontendtest.Identity{ResolveFunc: func(context.Context, string) (*core.Viewer, error) { return viewer, nil }},
+		Sessions: sessions.BindSurface(b, protocol),
+		Capabilities: frontendtest.Capabilities{BuildFunc: func(context.Context, frontend.CapabilityRequest) (frontend.CapabilityResult, error) {
+			return frontend.CapabilityResult{Client: caps}, nil
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = inst.Close(context.Background()) })
+	path := "/Items/" + ids.RatingKeyGUID(item) + "/PlaybackInfo"
+	call := func(body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body)).WithContext(ctx)
+		req.Header.Set("Authorization", `MediaBrowser Client="offline", DeviceId="`+device.ID+`", Token="test"`)
+		w := httptest.NewRecorder()
+		inst.Handler().ServeHTTP(w, req)
+		return w
+	}
+	if w := call(`{"IsPlayback":false}`); w.Code != http.StatusOK || searches.Load() != 0 || downloads.Load() != 0 {
+		t.Fatalf("informational PlaybackInfo = %d %s, searches=%d downloads=%d", w.Code, w.Body, searches.Load(), downloads.Load())
+	}
+	w := call(`{"IsPlayback":true}`)
+	var info struct {
+		PlaySessionId string
+		MediaSources  []struct {
+			DefaultSubtitleStreamIndex *int
+			MediaStreams               []struct {
+				Index                                       int
+				Language, Type, DeliveryMethod, DeliveryURL string
+				IsDefault, IsExternal                       bool
+			}
+		}
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &info); err != nil || w.Code != http.StatusOK || len(info.MediaSources) != 1 || info.PlaySessionId == "" {
+		t.Fatalf("first PlaybackInfo = %d %s (%v)", w.Code, w.Body, err)
+	}
+	source := info.MediaSources[0]
+	for _, track := range source.MediaStreams {
+		if track.Type != "Subtitle" || !track.IsExternal || track.Language != "nl" {
+			continue
+		}
+		if wantMiss {
+			t.Fatalf("PlaybackInfo included a preferred subtitle after a lookup miss: %s", w.Body)
+		}
+		if !track.IsDefault || source.DefaultSubtitleStreamIndex == nil || *source.DefaultSubtitleStreamIndex != track.Index || track.DeliveryMethod != "External" || track.DeliveryURL == "" {
+			t.Fatalf("preferred sidecar was not selected and deliverable: %s", w.Body)
+		}
+		cues := httptest.NewRecorder()
+		inst.Handler().ServeHTTP(cues, httptest.NewRequest(http.MethodGet, track.DeliveryURL, nil).WithContext(ctx))
+		if cues.Code != http.StatusOK || !strings.Contains(cues.Body.String(), "Automatische ondertiteling") {
+			t.Fatalf("first sidecar URL = %d %s", cues.Code, cues.Body)
+		}
+		if searches.Load() != 1 || downloads.Load() != 1 {
+			t.Fatalf("first list used %d searches and %d downloads", searches.Load(), downloads.Load())
+		}
+		access := frontend.SessionAccess{Viewer: viewer, Device: device, Protocol: protocol}
+		if err := b.Report(ctx, access, info.PlaySessionId, frontend.Timeline{State: "playing", Position: time.Second, SubtitleStreamIndex: &track.Index}); err != nil {
+			t.Fatal(err)
+		}
+		live, err := b.CurrentSubtitleSession(ctx, access, info.PlaySessionId)
+		if err != nil || live.ManualSubtitle {
+			t.Fatalf("automatic default echoed as manual: %+v, %v", live, err)
+		}
+		return info.PlaySessionId
+	}
+	if !wantMiss {
+		t.Fatalf("first PlaybackInfo omitted the preferred sidecar: %s", w.Body)
+	}
+	return info.PlaySessionId
+}
+
+func waitForAutomaticTranslation(ctx context.Context, t *testing.T, b *sessions.Broker, access frontend.SessionAccess, sessionID string, modelStarted <-chan string, searches, downloads *atomic.Int32) {
+	t.Helper()
+	progress := time.NewTicker(10 * time.Millisecond)
+	defer progress.Stop()
+	for {
+		select {
+		case prompt := <-modelStarted:
+			if !strings.Contains(prompt, "Translate into nl.") || searches.Load() != 1 || downloads.Load() != 0 {
+				t.Fatalf("model called before the preferred language lookup missed: %q", prompt)
+			}
+			return
+		case <-progress.C:
+			// If the startup response outpaced the provider miss, the broker
+			// admits the translation phase on the next playing report.
+			if err := b.Report(ctx, access, sessionID, frontend.Timeline{State: "playing", Position: time.Second, Duration: time.Minute}); err != nil {
+				t.Fatal(err)
+			}
+		case <-ctx.Done():
+			t.Fatal("model did not start", ctx.Err())
+		}
 	}
 }

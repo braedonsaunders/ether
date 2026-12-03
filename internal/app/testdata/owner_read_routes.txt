@@ -103,6 +103,7 @@ admin/pages_api.go pageRoutes GET /api/pages/{key} | read
 admin/pages_api.go pageRoutes GET /api/pages/{key}/sources | read
 admin/pages_api.go pageRoutes GET /api/pages/{key}/template | read
 admin/pages_api.go pageRoutes GET /api/row-sources/facets/{library}/{facet} | derived
+admin/pages_api.go pageRoutes POST /api/pages/{key}/rows/preview | derived
 admin/plexservers_api.go plexServerRoutes GET /api/plex-servers | read
 admin/plexservers_api.go plexServerRoutes GET /api/plex-servers/step-aside/explain | read
 admin/plexservers_api.go plexServerRoutes GET /api/plex-servers/{id}/accounts | read
@@ -172,6 +173,7 @@ app/extensions.go extensionHandlers mount "cache" | mount
 app/extensions.go extensionHandlers mount "calendar" | mount
 app/extensions.go extensionHandlers mount "cluster" | mount
 app/extensions.go extensionHandlers mount "experience" | mount
+app/extensions.go extensionHandlers mount "indexer-order" | mount
 app/extensions.go extensionHandlers mount "indexer-sites" | mount
 app/extensions.go extensionHandlers mount "indexer-usage" | mount
 app/extensions.go extensionHandlers mount "livetv" | mount
@@ -283,6 +285,7 @@ livetv/handler.go ownerHandler GET /policies/{id} | read
 livetv/handler.go ownerHandler GET /search | read
 livetv/handler.go ownerHandler GET /sources | read
 livetv/handler.go ownerHandler GET /sources/progress/{id} | read
+livetv/handler.go ownerHandler GET /sources/{id}/playback-cdn-domains | read
 livetv/handler.go ownerHandler GET /usage | read
 livetv/preview.go previewRoutes GET /sessions/{session} | media
 livetv/preview.go previewRoutes GET /sessions/{session}/index.m3u8 | media

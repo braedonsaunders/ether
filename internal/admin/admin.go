@@ -199,6 +199,8 @@ type Deps struct {
 	// PlexAuth drives wizard step 1 (plex.tv PIN sign-in and claim).
 	PlexAuth PlexAuth
 
+	PlexWebhookStatus func() string
+
 	// SignIn powers "Sign in with Plex" on the admin login screen.
 	SignIn SignIn
 	// PlexOwnerConfigured reports whether the active owner has a Plex identity
@@ -636,7 +638,7 @@ func (h *Handler) routes() *route.Mux {
 
 	for path, handler := range h.deps.Extensions {
 		prefix := "/api/" + path
-		serve := h.requireAuth(http.StripPrefix(prefix, handler).ServeHTTP)
+		serve := h.requireAuth(route.StripPrefix(prefix, route.OpaqueChi(handler)).ServeHTTP)
 		mux.Handle(prefix+"/", serve)
 		// Serve the subtree root directly. ServeMux's slash redirect otherwise
 		// loses the outer /ether prefix after the console strips it.
@@ -650,7 +652,7 @@ func (h *Handler) routes() *route.Mux {
 	}
 	for path, handler := range h.deps.PublicExtensions {
 		prefix := "/api/" + path
-		mux.Handle(prefix+"/", http.StripPrefix(prefix, handler))
+		mux.Handle(prefix+"/", route.StripPrefix(prefix, route.OpaqueChi(handler)))
 	}
 	h.velaRoutes(api)
 	h.velaSkinRoutes(api)

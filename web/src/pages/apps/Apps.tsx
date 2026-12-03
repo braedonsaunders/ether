@@ -18,7 +18,7 @@ import { MoreOptions } from "../../components/ConfigSection";
 import { DomainPage, useRouteTab } from "../../components/layout";
 import { SaveBar, useDraft } from "../../components/SaveBar";
 import { SettingsRow } from "../../components/SettingsRow";
-import { t, tx } from "../../i18n";
+import { t } from "../../i18n";
 import { useOwnerViewerPath } from "../../components/pickers";
 import { api, apiBlob, apiFetch, imageNeedsFetch } from "../../lib/api";
 import { usePageTitle } from "../../lib/document-title";
@@ -76,7 +76,9 @@ type Settings = {
   livePreview?: VelaLivePreviewMode;
   trailerPlayback?: "server" | "clientWhenPossible";
   appIcon?: VelaAppIcon | null;
-  homeRowCount?: number;
+  offerPlaylists?: boolean;
+  offerFavorites?: boolean;
+  offerCalendar?: boolean;
 };
 
 const VELA_MAX_APP_NAME_CHARS = 40;
@@ -721,11 +723,10 @@ function ProtocolSettings({
   const [publishedDrawerOpen, setPublishedDrawerOpen] = useState(false);
   const [velaPortDrawerOpen, setVelaPortDrawerOpen] = useState(false);
   const editablePort = DEDICATED_PORT_APPS.has(id);
+  const publishedAddressLock =
+    useApp().boot?.environmentLocks?.[`frontends.${id}.publishedAddresses`];
   const canPublishAddresses =
-    id !== "plex" &&
-    id !== "dlna" &&
-    info?.descriptor.auth !== "none_lan" &&
-    (id !== "vela" || Boolean(info?.status.webPlayerReady));
+    id !== "plex" && id !== "dlna" && info?.descriptor.auth !== "none_lan";
   const publishedAddresses = draft?.publishedAddresses ?? info?.status.publishedAddresses ?? [];
 
   async function savePublishedAddresses(next: string[]) {
@@ -806,6 +807,7 @@ function ProtocolSettings({
         <AppAddressCard
           info={info}
           publishedAddresses={publishedAddresses}
+          publishedAddressLock={publishedAddressLock}
           onEditPublishedAddresses={
             canPublishAddresses ? () => setPublishedDrawerOpen(true) : undefined
           }
@@ -950,6 +952,49 @@ function ProtocolSettings({
               onPlexChange={(plexSignIn) => setDraft({ ...draft, plexSignIn })}
               onQuickConnectChange={(quickConnect) => setDraft({ ...draft, quickConnect })}
             />
+            <SettingsSection title={t("Viewer features")}>
+              <SettingsRow
+                title={t("Offer Playlists")}
+                description={t(
+                  "Turning this off keeps viewers’ saved playlists for when you turn it back on.",
+                )}
+                control={
+                  <Switch
+                    aria-label={t("Offer Playlists")}
+                    checked={draft.offerPlaylists !== false}
+                    onChange={(e) =>
+                      setDraft({ ...draft, offerPlaylists: e.currentTarget.checked })
+                    }
+                  />
+                }
+              />
+              <SettingsRow
+                title={t("Offer Favorites")}
+                description={t("Saved favorites still shape recommendations when this is off.")}
+                control={
+                  <Switch
+                    aria-label={t("Offer Favorites")}
+                    checked={draft.offerFavorites !== false}
+                    onChange={(e) =>
+                      setDraft({ ...draft, offerFavorites: e.currentTarget.checked })
+                    }
+                  />
+                }
+              />
+              <SettingsRow
+                title={t("Offer Calendar")}
+                description={t("Show the Calendar tab in Vela.")}
+                control={
+                  <Switch
+                    aria-label={t("Offer Calendar")}
+                    checked={draft.offerCalendar !== false}
+                    onChange={(e) =>
+                      setDraft({ ...draft, offerCalendar: e.currentTarget.checked })
+                    }
+                  />
+                }
+              />
+            </SettingsSection>
             <VelaSkins
               defaultSkinId={draft.defaultSkinId ?? "cinematic"}
               force={Boolean(draft.force)}
@@ -1038,39 +1083,6 @@ function ProtocolSettings({
               app: info.descriptor.name || id,
             })}
           />
-        ) : null}
-        {id === "jellyfin" || id === "emby" ? (
-          <SettingsSection
-            title={t("Home")}
-            description={t("{app} apps show the first rows of Home.", { app: protocolName(id) })}
-          >
-            <SettingsRow
-              title={<label htmlFor={`${id}-home-rows`}>{t("Home rows shown")}</label>}
-              description={tx(
-                "About four is enough for a home screen. Set 0 to show only the app's own sections. Choose the rows in {link}.",
-                {
-                  link: (
-                    <Link to="/recommendations?page=home" className="text-primary hover:underline">
-                      {t("Recommendations")}
-                    </Link>
-                  ),
-                },
-              )}
-              control={
-                <Input
-                  id={`${id}-home-rows`}
-                  aria-label={t("Home rows shown")}
-                  type="number"
-                  min={0}
-                  max={12}
-                  value={draft.homeRowCount ?? 4}
-                  onChange={(e) =>
-                    setDraft({ ...draft, homeRowCount: Number(e.currentTarget.value) })
-                  }
-                />
-              }
-            />
-          </SettingsSection>
         ) : null}
         {lanViewer && id !== "dlna" ? (
           <SettingsSection title={t("Browse as")}>

@@ -14,6 +14,7 @@ import (
 )
 
 type candidate struct {
+	rangeFit           int
 	sourcePreferred    bool     // source routing deliberately selected this candidate as the leader
 	knownCachedHint    bool     // caller already knows this torrent candidate is cached on debrid
 	identityWeak       bool     // shared title without evidence identifying this show
@@ -30,7 +31,8 @@ type candidate struct {
 	verified           bool
 	langOK             bool            // declares no audio, or an accepted audio language (acceptedAudio)
 	preferredSubtitles bool            // matches the viewer subtitle format when scored by the profile
-	trackPreference    int             // original audio evidence, then wanted subtitles
+	trackPreference    int             // original audio evidence
+	subtitlePriority   bool            // wanted subtitles with no video transcode
 	langRank           int             // 1-based viewer-language rank (1 = first choice, 2 = second, ...; 0 = unmatched)
 	starved            bool            // below its resolution's bitrate floor (bitrateScore) or a presumed upscale
 	bandwidth          int             // fits client cap (+1), unknown (0), or exceeds hard cap / stall limit (-1)
@@ -47,6 +49,8 @@ type candidate struct {
 	deliveryDemotion     core.AutoSelectionReason
 	autoReason           core.AutoSelectionReason
 	videoPenalty         int
+	audio                audioFit
+	audioPenalty         int
 	deviceRank           int
 }
 

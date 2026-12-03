@@ -26,7 +26,6 @@ func (a *App) openMediaFiles(disk segcache.DiskUsageFunc) error {
 		}
 	}
 	files, err := blobcache.Open(dir, blobcache.Options{
-		Logger:       a.log,
 		Disabled:     !persistent,
 		DiskUsage:    disk,
 		Unified:      true,

@@ -32,6 +32,7 @@ var sectionScopes = map[string]Scope{
 	"sharedCache":    Shared,
 	"availability":   Shared,
 	"indexers":       Shared,
+	"pluginIndexers": Shared, // one search order for the cluster
 	"clientIdentity": Shared, // one wire identity for every node
 	"prowlarr":       Shared, // one connection, and the indexers it syncs, for the cluster
 	"catalog":        Shared,
@@ -98,11 +99,13 @@ var mixedSections = map[string]map[string]Scope{
 		"ownerPlexId":                Shared,
 		"ownerUsername":              Shared,
 		"claimed":                    Shared,
+		"claimedFromEnvironment":     Shared,
 		"remoteAccess":               Shared,
 		"customUrls":                 Shared,
 		"certHash":                   Shared,
 		"secureConnections":          Shared,
 		"usePlexMetadata":            Shared,
+		"disableWebhooks":            Shared,
 		"delivery":                   Shared,
 		// Each node is reached through its own port forward.
 		"useUpnp":    Local,
@@ -220,9 +223,10 @@ var mixedSections = map[string]map[string]Scope{
 	"debrid": {
 		// The owner's accounts and acceptance policy are one decision for
 		// the cluster.
-		"providers":      Shared,
-		"cachedOnly":     Shared,
-		"removeUncached": Shared,
+		"providers":                   Shared,
+		"cachedOnly":                  Shared,
+		"removeUncached":              Shared,
+		"realDebridAddSpacingSeconds": Shared,
 		// Range-request tuning follows this node's network.
 		"chunkBytes":      Local,
 		"readAheadChunks": Local,

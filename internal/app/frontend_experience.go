@@ -706,6 +706,7 @@ func (a *App) newSurfaceExperience(protocol core.Protocol, artwork ...frontend.A
 	deps.EpisodeOrder = a.episodeorder
 	if a.discoveryFeatures != nil {
 		deps.Discovery = a.discoveryFeatures.Frontend()
+		deps.Discovery.HomeAvailability = a.newlyAvailableHomeHubs
 	}
 	if a.stats != nil {
 		deps.Dashboard = a.stats.Dashboard()
@@ -744,7 +745,7 @@ func (a *App) newSurfaceExperience(protocol core.Protocol, artwork ...frontend.A
 				return a.catalog.TitlesInFilter(ctx, libraryAccessFilter(lib), keys)
 			},
 			Libraries: a.libraries,
-			Logger:    a.log,
+			Logger:    a.log.With("component", "kind-catalog"),
 		})
 	}
 	if a.playback != nil {
@@ -787,7 +788,7 @@ func (a *App) newSurfaceExperience(protocol core.Protocol, artwork ...frontend.A
 		}
 	}
 	deps.Now = a.fixtureClock()
-	deps.Log = a.log
+	deps.Log = a.log.With("component", "frontend")
 	if a.db != nil {
 		db := a.db
 		deps.HomeRevision = func(ctx context.Context, u *core.User) (frontend.HomeRevision, error) {
@@ -797,11 +798,19 @@ func (a *App) newSurfaceExperience(protocol core.Protocol, artwork ...frontend.A
 				revision.Viewer += "." + strconv.FormatUint(pending, 36)
 				revision.Listing += "." + strconv.FormatUint(pending, 36)
 			}
+			if err == nil && protocol == "vela" && a.availability != nil {
+				availability := a.availability.HomeRowsRevision(ctx)
+				revision.Viewer += "." + availability
+				revision.Listing += "." + availability
+			}
 			return revision, err
 		}
 		deps.NoProviderWait = func(ctx context.Context) context.Context {
 			return core.WithLocalResponse(catalog.WithReadWaitBudget(ctx, 0))
 		}
+	}
+	if protocol == "vela" {
+		deps.CollectionLayout = a.personalize
 	}
 	service, err := experience.NewService(deps)
 	if err != nil {
@@ -1687,7 +1696,7 @@ func (s *surfaceExperience) rowCacheKey(req frontend.RowRequest) (string, uint64
 	if limit <= 0 {
 		limit = 50
 	}
-	key := fmt.Sprintf("%s\n%d\n%s\n%s\n%s\n%s\n%s\n%d\n%t", s.protocol, viewer, req.Device.ID, req.Device.Language, req.Placement, req.ViewID, req.Purpose, limit, ready)
+	key := fmt.Sprintf("%s\n%d\n%q\n%q\n%q\n%s\n%s\n%s\n%d\n%t", s.protocol, viewer, req.Device.ID, req.Device.Language, situationFor(req).Device, req.Placement, req.ViewID, req.Purpose, limit, ready)
 	// Home stays cached for the TTL. Catalogue write generation is not part of
 	// the key: a background title refresh bumps it on every provider hydrate
 	// and was forcing the next Home to rebuild. Step-aside revision is rare and

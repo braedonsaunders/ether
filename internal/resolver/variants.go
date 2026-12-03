@@ -143,14 +143,15 @@ func (s *Service) variants(ctx context.Context, req core.ResolveRequest, max int
 	// and an explicit non-Auto version pick stays on its own entry rather than
 	// relabelling Auto.
 	played := req.PlayedRelease
-	if autoRemembered || !core.IsAutoVersionSelector(req.PlayedSelector) {
+	if autoRemembered || velaHDRSourcePreference(req.Client, profile) || !core.IsAutoVersionSelector(req.PlayedSelector) {
 		played = ""
 	}
 	if hasOwnerPin && ownerPin.Fallback && len(vs) > 0 && vs[0].Release.ID == ownerPin.Release.ID {
 		played = "" // an eligible preference won Auto; a past play does not relabel it
 	}
-	if played != "" && strict[0].trackPreference > 0 && !slices.ContainsFunc(pool, func(c candidate) bool {
-		return c.rel.ID == played && c.trackPreference >= strict[0].trackPreference
+	lead := strict[0]
+	if played != "" && (lead.trackPreference > 0 || lead.subtitlePriority) && !slices.ContainsFunc(pool, func(c candidate) bool {
+		return c.rel.ID == played && !weakerTrackPreference(c, lead)
 	}) {
 		played = ""
 	}

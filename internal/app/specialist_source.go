@@ -29,7 +29,7 @@ func (a *App) buildSourceRole(ctx context.Context, cfg config.Config) error {
 		return err
 	}
 	a.safety.SetCatalogPolicy(a.catalog.VisibleForViewer, a.catalog.DiscoveryVisibleForViewer)
-	a.users, err = auth.New(ctx, a.db, auth.Options{Logger: a.log})
+	a.users, err = auth.New(ctx, a.db, auth.Options{Logger: a.log.With("component", "auth")})
 	if err != nil {
 		return err
 	}
@@ -89,7 +89,7 @@ func (a *App) buildSourceRole(ctx context.Context, cfg config.Config) error {
 		Catalog:                a.catalog,
 		Cache:                  a.cache,
 		DB:                     a.db,
-		Logger:                 a.log,
+		Logger:                 a.log.With("component", "playback"),
 		Cluster:                a.clusterNode(),
 		Availability:           a.dbAvail,
 		ResolveViewerLanguages: a.withEffectiveLanguages,
@@ -129,11 +129,14 @@ func (a *App) applySourceConfig(c config.Config) {
 	a.catalog.UpdateConfig(c.Catalog)
 	a.fetcher.UpdateConfig(c.Usenet)
 	a.sites.ApplyConfig(c)
-	a.indexers.ApplyConfig(a.withAddonIndexers(c))
+	// Plugin sources join the search manager and the resolver in the one
+	// search order, so fan-out and ranking ties follow the same priorities.
+	sources := a.withAddonIndexers(c)
+	a.indexers.ApplyConfig(sources)
 	a.engine.UpdateRepair(c.Usenet.Repair)
 	a.engine.UpdateParallelism(c.Usenet.StreamParallelism())
 	a.debrid.UpdateConfig(c.Debrid)
-	a.resolver.UpdateConfig(c)
+	a.resolver.UpdateConfig(sources)
 	a.configureCache(c.Cache)
 	c.Cache = a.runningCacheConfig()
 	a.engine.UpdatePlaybackReadAhead(c.Cache.PlaybackReadAhead())

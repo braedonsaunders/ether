@@ -974,8 +974,23 @@ func (p *playRequest) sourceSelectionCaps() frontend.ClientCaps {
 		caps.MaxBitrateKbps = p.caps.MaxBitrateKbps
 		caps.DefaultRemoteBitrate = p.caps.DefaultRemoteBitrate
 	}
-	if p.opts.MaxHeight >= 720 && !p.opts.DirectPlay && !p.opts.DirectStream {
+	// Roku's HLS decision allows Direct Stream even when the requested
+	// resolution requires video conversion. Carry that preference into Auto.
+	if p.opts.MaxHeight >= 720 && !p.opts.DirectPlay &&
+		(!p.opts.DirectStream || (p.protocol == "hls" && isRokuClient(caps.Platform, caps.Product))) {
 		caps.PreferredSourceHeight = p.opts.MaxHeight
+	}
+	if !p.opts.DirectPlay && p.protocol == "hls" && isRokuClient(caps.Platform, caps.Product) {
+		// The Roku registry covers models with HEVC. For this request, rank
+		// with the codecs it actually accepts in its declared HLS target.
+		if target := streamingVideoTarget(p.client.profileExtra, p.protocol); len(target) > 0 {
+			target = slices.DeleteFunc(target, func(codec string) bool {
+				return len(caps.VideoCodecs) > 0 && !caps.SupportsVideo(codec)
+			})
+			if len(target) > 0 {
+				caps.VideoCodecs = target
+			}
+		}
 	}
 	return caps
 }
@@ -1270,6 +1285,9 @@ func (s *Server) prepare(ctx context.Context, pr *Request, p *playRequest) (*fro
 		if err := s.applyDeviceProfile(pr, t, ps, p); err != nil {
 			return frontend.PlanAdmission{}, err
 		}
+		if p.protocol == frontend.ProtocolDASH && ps.Info.Video() != nil {
+			applyDASHAACChannelLimit(pr, &p.caps)
+		}
 		// A quality re-decision sends directStream=0 against the previous Media.
 		// When source selection chose a release that already fits the explicit
 		// cap, allow Decide to remux video if codec and container rules permit.
@@ -1522,8 +1540,18 @@ func (s *Server) awaitSource(ctx context.Context, r *http.Request, pr *Request) 
 	// A genuine failure is answered now so admission does not repeat the search.
 	// A restart after a track change waits for the release being watched.
 	release, exact := s.restartRelease(s.playIdentityFor(pr, p.key), "")
-	if _, err := pw.PrepareWithin(p.sourceDecisionContext(ctx), decisionSourceWait, pr.User, p.key, p.sourceSelectionCaps(), release, exact); err != nil {
+	start := time.Now()
+	endpoint := "decision"
+	if !strings.HasSuffix(r.URL.Path, "/decision") {
+		endpoint = "start"
+	}
+	source, err := pw.PrepareWithin(p.sourceDecisionContext(ctx), decisionSourceWait, pr.User, p.key, p.sourceSelectionCaps(), release, exact)
+	if err != nil {
+		s.log.Debug("Plex source wait failed", "key", p.key, "session", p.sessionID, "endpoint", endpoint, "duration", time.Since(start), "err", err)
 		return ctx, t, err
+	}
+	if source != nil {
+		s.log.Debug("Plex source ready", "key", p.key, "session", p.sessionID, "endpoint", endpoint, "source", source.ID, "duration", time.Since(start))
 	}
 	return ctx, nil, nil
 }
@@ -2324,6 +2352,19 @@ func (s *Server) handleStartHLS(w http.ResponseWriter, r *http.Request) {
 	if dec.VideoCopy {
 		resumeHint = s.resumeStartHint(ctx, pr, p, entry, priorEntry)
 	}
+	startAt := ps.SourcePosition(p.offset)
+	var firstSegmentAt, segmentDuration time.Duration
+	roku := isRokuClient(startPR.Platform, startPR.Product)
+	if roku && dec.VideoCopy {
+		// Roku seeks to the resume point on the playlist's clock. Preserve
+		// the full media timeline so the player doesn't apply the offset twice.
+		startAt, firstSegmentAt = 0, startAt
+	}
+	if roku && dec.EncodesVideo(ps.Info) {
+		// Roku needs four ready segments before it can drain the opening
+		// burst. A short continuous encode keeps that buffer to four seconds.
+		segmentDuration = time.Second
+	}
 	hs, err := s.startPlexHLS(ctx, pr.User, ps.ID, p.sessionID, frontend.HLSRequest{
 		SoftSubtitleStream:  sessionSoftSubtitle(entry, startPR, dec),
 		TextSubtitleStreams: s.plexTextTracks(startPR, ps.Info, dec),
@@ -2334,10 +2375,12 @@ func (s *Server) handleStartHLS(w http.ResponseWriter, r *http.Request) {
 		NoVideoTranscode:    entry.caps.NoVideoTranscode,
 		Info:                ps.Info,
 		Decision:            dec,
-		StartOffset:         ps.SourcePosition(p.offset),
+		StartOffset:         startAt,
+		FirstSegmentAt:      firstSegmentAt,
 		ResumeHint:          resumeHint,
 		StartupSegments:     rokuVODStartupSegments(startPR),
-		Continuous:          rokuCopyNeedsContinuousHLS(startPR, dec),
+		SegmentDuration:     segmentDuration,
+		Continuous:          segmentDuration > 0 || rokuCopyNeedsContinuousHLS(startPR, dec),
 	})
 	if err != nil {
 		s.writeStartErr(w, r, pr, err)
@@ -2351,8 +2394,12 @@ func (s *Server) handleStartHLS(w http.ResponseWriter, r *http.Request) {
 	s.writeMasterPlaylist(w, r, p.sessionID, hs, ps.Info, dec)
 }
 
+func isRokuClient(platform, product string) bool {
+	return strings.EqualFold(platform, "Roku") || strings.Contains(strings.ToLower(product), "roku")
+}
+
 func rokuVODStartupSegments(pr *Request) int {
-	if pr != nil && (strings.EqualFold(pr.Platform, "Roku") || strings.Contains(strings.ToLower(pr.Product), "roku")) {
+	if pr != nil && isRokuClient(pr.Platform, pr.Product) {
 		// Roku 9.22 requests the opening segments in a tight burst and cancels
 		// each request within milliseconds if it is not already complete.
 		return 4
@@ -2361,8 +2408,7 @@ func rokuVODStartupSegments(pr *Request) int {
 }
 
 func rokuCopyNeedsContinuousHLS(pr *Request, dec frontend.Decision) bool {
-	return dec.VideoCopy && pr != nil &&
-		(strings.EqualFold(pr.Platform, "Roku") || strings.Contains(strings.ToLower(pr.Product), "roku"))
+	return dec.VideoCopy && pr != nil && isRokuClient(pr.Platform, pr.Product)
 }
 
 // singleRungHLSClient reports smart-TV HTML apps (Plex for LG / webOS and
@@ -2389,15 +2435,12 @@ func singleRungHLSClient(r *http.Request, entry *transcodeEntry, dec frontend.De
 	switch strings.ToLower(strings.TrimSpace(platform)) {
 	case "webos", "vidaa":
 		return true
-	case "roku":
-		// A copied primary is ready much sooner than any lazy encoded rung.
-		// Roku switches into those cold rungs before playback, then cancels
-		// their next segment almost immediately. Keep copy-capable sessions on
-		// the negotiated copy rendition; explicit quality changes still restart.
-		return dec.VideoCopy
 	}
-	if strings.Contains(strings.ToLower(product), "roku") {
-		return dec.VideoCopy
+	if isRokuClient(strings.TrimSpace(platform), product) {
+		// Roku can switch to an unbuffered rendition before showing a frame.
+		// Local sessions can stay on the negotiated rendition. Keep ABR
+		// for remote encodes where it can react to bandwidth changes.
+		return entry != nil && !entry.caps.Remote || dec.VideoCopy || dec.ToneMap
 	}
 	return false
 }
@@ -3247,6 +3290,8 @@ func hwAccelEncoderToken(accel string) string {
 		return "vaapi"
 	case "qsv":
 		return "qsv"
+	case "amf":
+		return "amf"
 	default:
 		return ""
 	}
@@ -3262,6 +3307,8 @@ func hwDecoderForEncoder(enc string) string {
 		return "vaapi"
 	case "qsv":
 		return "vaapi"
+	case "amf":
+		return "d3d11va"
 	default:
 		return ""
 	}
@@ -3279,6 +3326,8 @@ func hwAccelTitle(token string) string {
 		return "VAAPI"
 	case "qsv":
 		return "Intel Quick Sync Video"
+	case "amf":
+		return "AMD AMF"
 	case "d3d11va":
 		return "Direct3D 11"
 	case "dxva2":
@@ -3509,6 +3558,25 @@ func (s *Server) handlePart(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	// A session that ended on a permanent source failure (download-range
+	// read, no failover) is gone. A ranged retry would prepare another
+	// release and serve its bytes at this file's offset, so refuse it; a
+	// read from byte 0 starts over on the next copy.
+	// Only download-range reads from an identified client are remembered or
+	// refused: a normal ranged read keeps its failover, and two devices of one
+	// user without a client id must not share the entry.
+	endedKey := sourceEndedKey{viewer: pr.User.ID, client: pr.ClientID, key: key}
+	trackEnded := download && pr.ClientID != "" && key.IsPluginKey()
+	if trackEnded {
+		if s.sourceEnded.has(endedKey, s.now()) {
+			if !rangeFromStart(r) {
+				w.Header().Set("Cache-Control", "no-store")
+				http.Error(w, "source changed; restart playback", http.StatusConflict)
+				return
+			}
+			s.sourceEnded.clear(endedKey)
+		}
+	}
 	// Clients may fall back from a failed decision to the original part URL.
 	// Do not launch the same failed acquisition again during that attempt.
 	if releaseID == "" && pr.ClientID != "" {
@@ -3689,6 +3757,9 @@ func (s *Server) handlePart(w http.ResponseWriter, r *http.Request) {
 	q := parts.Request(r)
 	if download {
 		q = q.WithContext(frontend.WithDownloadRange(q.Context()))
+		if trackEnded {
+			q = q.WithContext(frontend.WithDownloadSourceEnded(q.Context(), func() { s.sourceEnded.mark(endedKey, s.now()) }))
+		}
 	}
 	var recoverOriginal func()
 	if reader, ok := s.broker().(frontend.OriginalRangeReader); ok && !download {
@@ -3804,6 +3875,17 @@ func (s *Server) handlePartSelect(w http.ResponseWriter, r *http.Request) {
 				}
 				sub = &binding
 			}
+		}
+	}
+	// Roku confirms the decision's Off selection before opening HLS.
+	// Treat that acknowledgement as idempotent so it cannot turn Auto into
+	// an exact-release restart or persist an unsolicited subtitle veto.
+	if subErr == nil && subID == 0 && !q.Has("audioStreamID") && pr.SessionID != "" && rawID == int64(key) &&
+		isRokuClient(pr.Platform, pr.Product) {
+		if entry, ok := s.sessionEntryForStart(pr, "", key); ok && entry.playbackID == pr.SessionID &&
+			!entry.started && entry.subtitle < 0 && entry.requested.mediaIndex == 0 && entry.requested.partReleaseID == "" {
+			w.WriteHeader(http.StatusOK)
+			return
 		}
 	}
 	if q.Has("subtitleStreamID") {
@@ -3977,7 +4059,7 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) rokuSubtitleExplicitlyOff(pr *Request, key frontend.RatingKey) bool {
 	if pr == nil || pr.User == nil ||
-		!(strings.EqualFold(pr.Platform, "Roku") || strings.Contains(strings.ToLower(pr.Product), "roku")) {
+		!isRokuClient(pr.Platform, pr.Product) {
 		return false
 	}
 	for _, id := range s.transcodes.forClient(pr.User.ID, pr.ClientID, key) {

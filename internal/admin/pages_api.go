@@ -380,7 +380,11 @@ func (h *Handler) handlePageRowPreview(w http.ResponseWriter, r *http.Request) {
 		writePageError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"rows": previewRows(out.Rows), "total": out.Total})
+	response := map[string]any{"rows": previewRows(out.Rows), "total": out.Total}
+	if out.CollectionPage != nil {
+		response["collectionPage"] = map[string]any{"name": out.CollectionPage.Name, "rows": previewRows(out.CollectionPage.Rows)}
+	}
+	writeJSON(w, http.StatusOK, response)
 }
 
 // handlePageImpact takes {page, device?, at?} and answers "Affects N

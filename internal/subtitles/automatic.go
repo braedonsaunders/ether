@@ -2,6 +2,8 @@ package subtitles
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"os"
@@ -20,7 +22,7 @@ import (
 type AutomaticPlayback struct {
 	Title                      *core.Title
 	Viewer                     int64
-	Playing, Manual            bool
+	Playing, Manual, AtStart   bool
 	Remembered                 *trackprefs.Choice
 	Languages, UnderstoodAudio []string
 	SelectedAudio              string
@@ -50,6 +52,8 @@ func automaticLanguages(p AutomaticPlayback) ([]string, string) {
 		return nil, "missing_title"
 	case p.Viewer <= 0:
 		return nil, "invalid_viewer"
+	case p.AtStart && p.Preferences.Mode != "always":
+		return nil, "startup_mode_not_always"
 	case p.Release == "":
 		return nil, "unknown_release"
 	case p.Remembered == nil && len(p.Languages) == 0:
@@ -87,8 +91,12 @@ func automaticLanguages(p AutomaticPlayback) ([]string, string) {
 		}
 		wanted = []string{language}
 	}
-	if !slices.ContainsFunc(wanted, func(language string) bool { return langtag.Normalize(language) != "" }) {
+	first := slices.IndexFunc(wanted, func(language string) bool { return langtag.Normalize(language) != "" })
+	if first < 0 {
 		return nil, "no_valid_preferred_language"
+	}
+	if p.AtStart {
+		wanted = wanted[first : first+1]
 	}
 	var text []core.StreamInfo
 	for _, stream := range p.Streams {
@@ -111,10 +119,12 @@ func automaticLanguages(p AutomaticPlayback) ([]string, string) {
 // viewer authorization, effective rules, source revision and manual choices.
 // Attach must atomically repeat those checks while publishing the actual track;
 // a check-then-write implementation is not sufficient. The caller runs this
-// worker off the timeline response, with the exact source's cancellation context.
+// worker with the exact source's cancellation context.
 type AutomaticTarget struct {
 	Current func(context.Context) (AutomaticPlayback, error)
 	Attach  func(context.Context, AutomaticPlayback, core.StreamInfo) error
+	// NoMatch reports an affirmative lookup miss, including one still in backoff.
+	NoMatch func(string)
 }
 
 var errAutomaticProviderPaused = errors.New("automatic subtitle provider paused")
@@ -182,8 +192,13 @@ func (s *Service) runAutomaticLanguage(ctx context.Context, budget *AutomaticBud
 	if found && selectionSatisfies(sel, p.Preferences) {
 		return attach(sidecarStream(0, lang, sel))
 	}
+	lookupSum := sha256.Sum256([]byte(cacheRelease + "\x00" + prefSig(p.Preferences)))
+	lookupKey := hex.EncodeToString(lookupSum[:16])
 	attempt, ok, err := budget.Begin(ctx, p.Viewer, p.Title.Key, lang, s.now())
 	if err != nil || !ok {
+		if err == nil && target.NoMatch != nil && budget.recentLookupMiss(ctx, p.Viewer, p.Title.Key, lang, lookupKey, s.now()) {
+			target.NoMatch(lang)
+		}
 		s.log.Info("automatic subtitle", "viewer", p.Viewer, "key", p.Title.Key, "language", lang, "status", "reservation_or_backoff")
 		return err
 	}
@@ -192,7 +207,7 @@ func (s *Service) runAutomaticLanguage(ctx context.Context, budget *AutomaticBud
 		// bit already persisted; this short write is diagnostic, never a refund.
 		finishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), automaticStatusTimeout)
 		defer cancel()
-		_ = budget.Finish(finishCtx, attempt, status)
+		_ = budget.finish(finishCtx, attempt, status, lookupKey)
 		s.log.Info("automatic subtitle", "viewer", p.Viewer, "key", p.Title.Key, "language", lang, "status", status)
 	}
 	ctx = context.WithValue(ctx, automaticHTTPKey{}, budget)
@@ -222,6 +237,9 @@ func (s *Service) runAutomaticLanguage(ctx context.Context, budget *AutomaticBud
 	}
 	if chosen == nil {
 		finish("no_match")
+		if target.NoMatch != nil {
+			target.NoMatch(lang)
+		}
 		return nil
 	}
 	current, err := target.Current(ctx)

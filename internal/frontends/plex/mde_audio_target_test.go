@@ -131,6 +131,17 @@ func TestRokuHLSMDEAppendedAV1KeepsH264VideoCopy(t *testing.T) {
 	if rec := f.get(t, "/video/:/transcode/universal/decision?"+common+"&hasMDE=1", append(jsonAccept, hdr...)...); rec.Code != 200 {
 		t.Fatalf("decision: %d %s", rec.Code, rec.Body.String())
 	}
+	partHeaders := make(map[string]string)
+	for i := 0; i < len(hdr); i += 2 {
+		partHeaders[hdr[i]] = hdr[i+1]
+	}
+	partSelect := "/library/parts/" + fightClub.Key.String() + "?subtitleStreamID=0"
+	if rec := f.request(t, "PUT", partSelect, partHeaders); rec.Code != 200 {
+		t.Fatalf("startup subtitle confirmation: %d %s", rec.Code, rec.Body.String())
+	}
+	if f.srv.selections.get(ownerUser.ID, int64(fightClub.Key)).subtitleSet {
+		t.Fatal("startup confirmation persisted a manual subtitle change")
+	}
 	start := f.get(t, "/video/:/transcode/universal/start.m3u8?"+common, hdr...)
 	if start.Code != 200 {
 		t.Fatalf("start.m3u8: %d %s", start.Code, start.Body.String())
@@ -162,14 +173,44 @@ func TestRokuHLSMDEAppendedAV1KeepsH264VideoCopy(t *testing.T) {
 	}
 }
 
-func TestRokuSingleRungOnlyForCopyCapableHLS(t *testing.T) {
+func TestRokuHLSReleaseSelectionUsesDeclaredTarget(t *testing.T) {
+	p := playRequest{
+		client: requestClient{
+			profileExtra: "add-transcode-target(type=videoProfile&context=streaming&protocol=hls&container=mp4&videoCodec=h264&audioCodec=aac&replace=true)" +
+				"+append-transcode-target-codec(type=videoProfile&context=streaming&protocol=hls&videoCodec=av1)",
+		},
+		protocol: "hls",
+		caps:     core.ClientCaps{Platform: "Roku", VideoCodecs: []string{"h264", "hevc", "av1"}},
+		opts:     core.DecideOptions{DirectStream: true, MaxHeight: 1080},
+	}
+	got := p.sourceSelectionCaps()
+	if got.PreferredSourceHeight != 1080 || got.SupportsVideo("hevc") || !got.SupportsVideo("h264") || !got.SupportsVideo("av1") {
+		t.Fatalf("source selection caps = %+v", got)
+	}
+	p.opts.DirectPlay = true
+	if !p.sourceSelectionCaps().SupportsVideo("hevc") {
+		t.Fatal("HLS target restricted an original-file request")
+	}
+}
+
+func TestRokuSingleRungForLocalPlaybackAndRemoteCopyOrToneMap(t *testing.T) {
 	r := httptest.NewRequest(http.MethodGet, "/video/:/transcode/universal/start.m3u8", nil)
 	entry := &transcodeEntry{caps: core.ClientCaps{Product: "Plex for Roku", Platform: "Roku"}}
 	if !singleRungHLSClient(r, entry, core.Decision{VideoCopy: true}) {
 		t.Fatal("Roku copy session exposed cold encoded variants")
 	}
+	if !singleRungHLSClient(r, entry, core.Decision{ToneMap: true}) {
+		t.Fatal("Roku tone-mapped session exposed cold variants")
+	}
+	if !singleRungHLSClient(r, entry, core.Decision{VideoCopy: false}) {
+		t.Fatal("local Roku transcode exposed cold variants")
+	}
+	entry.caps.Remote = true
 	if singleRungHLSClient(r, entry, core.Decision{VideoCopy: false}) {
-		t.Fatal("Roku full transcode session lost its adaptive variants")
+		t.Fatal("remote Roku full transcode session lost its adaptive variants")
+	}
+	if !singleRungHLSClient(r, entry, core.Decision{ToneMap: true}) {
+		t.Fatal("remote Roku tone mapping exposed cold variants")
 	}
 	if !rokuCopyNeedsContinuousHLS(&Request{Product: "Plex for Roku", Platform: "Roku"}, core.Decision{VideoCopy: true}) {
 		t.Fatal("Roku copy session retained its encoded fast-start handoff")

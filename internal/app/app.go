@@ -24,6 +24,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/debrid"
+	"github.com/braedonsaunders/ether/internal/debuggate"
 	"github.com/braedonsaunders/ether/internal/diagnostics"
 	"github.com/braedonsaunders/ether/internal/disc/bdj"
 	"github.com/braedonsaunders/ether/internal/discovery"
@@ -371,6 +372,7 @@ type App struct {
 	screenPublish      *screens.PublishStore
 	agentRT            *agentRuntime
 	eventBus           *events.Bus
+	plexWebhooks       *plextv.WebhookDelivery
 	eventRegistry      *events.Registry
 	systemEvents       *systemEventHooks
 	flowsRT            *flowsRuntime
@@ -387,6 +389,14 @@ func (a *App) fixtureClock() func() time.Time {
 		return a.opts.fixtureNow
 	}
 	return parityClock()
+}
+
+// newLogStack builds the app logger: base's sink, the in-memory buffer and the
+// per-play sink, all behind one redaction layer.
+func newLogStack(base *slog.Logger, logs *admin.LogBuffer, playLogs *stats.SessionLogSink) *slog.Logger {
+	return slog.New(logredact.Around(base.Handler(), func(sink slog.Handler) slog.Handler {
+		return playLogs.Wrap(admin.TeeHandler(sink, logs))
+	}))
 }
 
 // New builds every component. Nothing listens until Run.
@@ -406,8 +416,12 @@ func New(ctx context.Context, opts Options) (_ *App, err error) {
 		base = slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: a.opts.LogLevel}))
 	}
 	// The in-memory buffer behind Logs and the per-play session sink get the same scrubbing as the file.
-	a.log = slog.New(logredact.Handler(a.playLogs.Wrap(admin.TeeHandler(base.Handler(), a.logs))))
+	// Unwrap any outer redaction handler on base so we scrub once before teeing.
+	a.log = newLogStack(base, a.logs, a.playLogs)
 	slog.SetDefault(a.log)
+	// The log buffer always enables Debug, so the default logger can't tell
+	// the store whether anyone wants debug output; the configured sink can.
+	debuggate.Set(func(ctx context.Context) bool { return base.Handler().Enabled(ctx, slog.LevelDebug) })
 	if opts.front != nil {
 		a.proxyAuth = opts.front.proxyAuth
 	} else {
@@ -474,6 +488,18 @@ func New(ctx context.Context, opts Options) (_ *App, err error) {
 	if a.cfg, err = openConfig(opts.DataDir); err != nil {
 		return nil, startFail(startup.FailConfig, fmt.Errorf("config: %w", err))
 	}
+	if declarations := a.cfg.DeclaredSources(); len(declarations.Usenet.Providers)+len(declarations.Debrid.Providers)+len(declarations.Indexers) > 0 {
+		if problems := admin.ValidateConfigSections(declarations, []string{"usenet", "debrid", "indexers"}); len(problems) > 0 {
+			p := problems[0]
+			return nil, startFail(startup.FailConfig, fmt.Errorf("%s: %s %s", config.SourcesFileEnv, p.Field, p.Message))
+		}
+		for i, p := range declarations.Debrid.Providers {
+			if !a.cfg.OperatorPolicy().AllowsDebridKind(p.Kind) {
+				err := &config.DebridKindPolicyError{Index: i, Kind: p.Kind}
+				return nil, startFail(startup.FailConfig, fmt.Errorf("%s: %w", config.SourcesFileEnv, err))
+			}
+		}
+	}
 	config.SetDebridKindAllowedFunc(a.cfg.OperatorPolicy().AllowsDebridKind)
 	// Subscribe independently of playback/source wiring: specialist roles also
 	// serve the console. Keep a startup --log-level override until an edit.
@@ -497,19 +523,6 @@ func New(ctx context.Context, opts Options) (_ *App, err error) {
 	warnInvalidEnvMetadataEndpoints(a.log)
 	a.logClientsDirStatus()
 	warnInvalidEnvAIDefault(a.log)
-	// ETHER_PORT sets the HTTP port before the UI is reachable, e.g. to run
-	// next to a Plex Media Server already using 32400 with host networking.
-	// It is saved, so plex.tv, LAN discovery and port mapping all agree.
-	port, err := envPort()
-	if err != nil {
-		return nil, startFail(startup.FailConfig, err)
-	}
-	if port != 0 && a.cfg.Get().Server.Port != port {
-		if err := a.cfg.Update(func(c *config.Config) error { c.Server.Port = port; return nil }); err != nil {
-			return nil, startFail(startup.FailConfig, fmt.Errorf("ETHER_PORT: %w", err))
-		}
-		a.log.Info("server port set from ETHER_PORT", "port", port)
-	}
 	if err := a.keepListeningPort(); err != nil {
 		return nil, startFail(startup.FailConfig, err)
 	}
@@ -618,7 +631,7 @@ func New(ctx context.Context, opts Options) (_ *App, err error) {
 	}
 	// Libraries (v0.3.8 §1): seed Movies/TV Shows and move the retired
 	// config library names onto libraries 1/2 exactly once.
-	if a.libraries, err = libraries.New(ctx, a.db, libraries.Options{Logger: a.log, CompileCataloguePolicy: func(specs []core.LibraryExclusion, fallback string) (*libraryfilter.Filter, error) {
+	if a.libraries, err = libraries.New(ctx, a.db, libraries.Options{Logger: a.log.With("component", "libraries"), CompileCataloguePolicy: func(specs []core.LibraryExclusion, fallback string) (*libraryfilter.Filter, error) {
 		if a.catalog == nil {
 			return nil, fmt.Errorf("catalogue unavailable")
 		}
@@ -790,11 +803,14 @@ func (a *App) applyConfig(c config.Config) {
 	a.llm.UpdateConfig(c.LLM)
 	a.fetcher.UpdateConfig(c.Usenet)
 	a.sites.ApplyConfig(c)
-	a.indexers.ApplyConfig(a.withAddonIndexers(c))
+	// Plugin sources join the search manager and the resolver in the one
+	// search order, so fan-out and ranking ties follow the same priorities.
+	sources := a.withAddonIndexers(c)
+	a.indexers.ApplyConfig(sources)
 	a.engine.UpdateRepair(c.Usenet.Repair)
 	a.engine.UpdateParallelism(c.Usenet.StreamParallelism())
 	a.debrid.UpdateConfig(c.Debrid)
-	a.resolver.UpdateConfig(c)
+	a.resolver.UpdateConfig(sources)
 	a.catalog.UpdateConfig(c.Catalog)
 	a.configureCache(c.Cache)
 	c.Cache = a.runningCacheConfig()
@@ -874,7 +890,7 @@ func (a *App) Run(ctx context.Context) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	a.bindRestart(ctx, cancel)
-	servePprof(ctx, a.log)
+	servePprof(ctx, a.log.With("component", "pprof"))
 	cfg := a.cfg.Get()
 
 	// Leave the cluster last, after background work has stopped.
@@ -885,6 +901,7 @@ func (a *App) Run(ctx context.Context) error {
 		}
 		return err
 	}
+	a.claimFromEnvironment(ctx)
 	stopPrivate, err := a.startPrivate(ctx)
 	if err != nil {
 		return err
@@ -919,7 +936,7 @@ func (a *App) Run(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		front = newFrontDoorWithProxyAuth(a.tracker, a.log, a.proxyAuth)
+		front = newFrontDoorWithProxyAuth(a.tracker, a.log.With("component", "frontdoor"), a.proxyAuth)
 		front.serve(ln)
 		defer front.close()
 	}
@@ -1042,7 +1059,7 @@ func (a *App) Run(ctx context.Context) error {
 	background.start(func() { a.discoveryFeatures.Run(ctx) })
 	background.start(func() {
 		a.cluster.RunAsLeader(ctx, "scheduled backups", func(ctx context.Context) {
-			alerts := &backupAlerts{log: a.log}
+			alerts := &backupAlerts{log: a.log.With("component", "backup")}
 			if a.notifications != nil {
 				alerts.notify = func(err error) error { return a.notifications.BackupFailed(ctx, err) }
 			}

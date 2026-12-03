@@ -972,6 +972,7 @@ export default function Recommendations() {
         ? {
             ...row,
             id: keep.id,
+            collectionPage: collectionCards ? keep.collectionPage : undefined,
             look: collectionCards && keep.source.kind !== source.kind ? {} : keep.look,
             placement: keep.placement,
           }
@@ -1808,6 +1809,7 @@ export default function Recommendations() {
           ariaLabel={t("Page")}
           value={pageKey}
           onChange={(v) => {
+            if (v === "mode-and-tuning") return openSettings();
             setPending(null);
             setDrawer(null);
             setQuery({ page: v, row: null, add: null });
@@ -1824,11 +1826,16 @@ export default function Recommendations() {
               <span className="truncate">{dirty ? `${pageName} •` : pageName}</span>
             </span>
           }
-          options={
-            pageOptions.length
+          options={[
+            ...(pageOptions.length
               ? pageOptions
-              : [{ value: pageKey, label: pageName, group: "", icon: null, hint: "" }]
-          }
+              : [{ value: pageKey, label: pageName, group: "", icon: null, hint: "" }]),
+            {
+              value: "mode-and-tuning",
+              label: t("Mode and tuning"),
+              icon: <Settings2 size={14} />,
+            },
+          ]}
         />
         <div className="app-scroll order-3 -mx-3 flex w-[calc(100%+1.5rem)] flex-nowrap items-center gap-2 overflow-x-auto whitespace-nowrap px-3 [&_button]:shrink-0 [&>*]:shrink-0 sm:order-2 sm:mx-0 sm:w-auto sm:flex-wrap sm:overflow-visible sm:px-0">
           <ToolbarPicker
@@ -1907,17 +1914,6 @@ export default function Recommendations() {
         <span className="order-2 ml-auto flex items-center sm:order-3">
           {previewing ? <Spinner size={12} label={t("Building the page")} /> : null}
         </span>
-        <Button
-          variant="outline"
-          size="sm"
-          className="order-2 h-8 gap-1.5 sm:order-3"
-          onClick={openSettings}
-          aria-haspopup="dialog"
-        >
-          <Settings2 size={14} />
-          <span className="sm:hidden">{t("Settings")}</span>
-          <span className="hidden sm:inline">{t("Page settings")}</span>
-        </Button>
       </div>
     </div>
   );

@@ -122,6 +122,18 @@ type Row struct {
 	Name      string       `json:"name,omitempty"`
 	Look      RowLook      `json:"look"`
 	Placement RowPlacement `json:"placement"`
+	// CollectionPage is set only on collection-card rows that open as a page.
+	CollectionPage *CollectionPageLayout `json:"collectionPage,omitempty"`
+}
+
+type CollectionPageLayout struct {
+	Rows []CollectionPageRow `json:"rows"`
+}
+
+type CollectionPageRow struct {
+	ID     string    `json:"id"`
+	Name   string    `json:"name,omitempty"`
+	Source RowSource `json:"source"`
 }
 
 // RowSource is what fills a row: a registered source kind and its

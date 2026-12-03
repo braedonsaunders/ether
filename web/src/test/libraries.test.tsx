@@ -1,5 +1,5 @@
 import { fireEvent, render, screen, within } from "@testing-library/react";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { CatalogueResults } from "../pages/libraries/browser/CatalogueResults";
 import { calls, renderApp, settleUi } from "./harness";
 import { renderAppWith } from "./routes";
@@ -134,11 +134,34 @@ describe("Libraries workspace", () => {
     expect(within(nav).queryByText("Collections")).not.toBeInTheDocument();
   });
 
+  it("deletes the built-in Movies library like any other library", async () => {
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+    const { fake } = renderApp("/libraries/1/settings");
+    await screen.findByText("Delete this library", {}, { timeout: 15000 });
+    fireEvent.click(screen.getByRole("button", { name: "Delete" }));
+    await settleUi(() => {
+      expect(calls(fake, "DELETE", "/libraries/1")).toHaveLength(1);
+    });
+    expect(confirm).toHaveBeenCalledWith(expect.stringContaining("Delete the library"));
+    confirm.mockRestore();
+  });
+
   it("picks TMDB from the New library source drawer to create a library with rules", async () => {
     const { fake } = renderApp("/libraries");
     fireEvent.click(await screen.findByRole("button", { name: "New library" }, { timeout: 15000 }));
     expect(await screen.findByText("Where do titles come from?")).toBeInTheDocument();
-    fireEvent.click(await screen.findByRole("checkbox", { name: /TMDB Movies/ }));
+    const movies = await screen.findByRole("checkbox", {
+      name: "TMDB Movies",
+      description: "Included with Ether",
+    });
+    fireEvent.click(movies);
+    expect(movies).toBeChecked();
+    expect(
+      screen.getByRole("checkbox", {
+        name: "TMDB TV shows",
+        description: "Can't mix movies and TV shows.",
+      }),
+    ).toBeDisabled();
     fireEvent.click(screen.getByRole("button", { name: "Continue" }));
     fireEvent.click(screen.getByRole("button", { name: /Add rules/ }));
     fireEvent.change(await screen.findByLabelText("Library name"), {
@@ -158,7 +181,12 @@ describe("Libraries workspace", () => {
   it("creates a library from a collection through the From a collection step", async () => {
     const { fake } = renderApp("/libraries");
     fireEvent.click(await screen.findByRole("button", { name: "New library" }, { timeout: 15000 }));
-    fireEvent.click(await screen.findByRole("button", { name: /From a collection/ }));
+    fireEvent.click(
+      await screen.findByRole("button", {
+        name: "From a collection",
+        description: "Choose a collection",
+      }),
+    );
     await new Promise((r) => setTimeout(r, 300));
 
     expect(await screen.findByText("New library from a collection")).toBeInTheDocument();
@@ -191,7 +219,12 @@ describe("Libraries workspace", () => {
       return undefined;
     });
     fireEvent.click(await screen.findByRole("button", { name: "New library" }, { timeout: 15000 }));
-    fireEvent.click(await screen.findByRole("button", { name: "Add catalogue source" }));
+    fireEvent.click(
+      await screen.findByRole("button", {
+        name: "Add catalogue source",
+        description: "Connect a Stremio add-on or plugin.",
+      }),
+    );
     const install = await within(await screen.findByRole("dialog")).findByRole("link", {
       name: /Plugin/,
     });

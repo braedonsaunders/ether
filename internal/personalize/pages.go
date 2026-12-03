@@ -75,6 +75,9 @@ func (s *sqlStore) loadPages(ctx context.Context) (map[core.PageKey]core.RowPage
 			return nil, fmt.Errorf("personalize: page %s: %w", key, err)
 		}
 		p.Key, p.Revision = core.PageKey(key), rev
+		if !p.Key.Valid() {
+			continue
+		}
 		out[p.Key], _ = splitAvailabilityRows(p)
 	}
 	return out, rows.Err()
@@ -289,6 +292,9 @@ func (e *Engine) NormalizePage(ctx context.Context, p core.RowPage) (core.RowPag
 		return p, &ValidationError{Problems: []Problem{{"page", err.Error()}}}
 	}
 	for i, r := range p.Rows {
+		if err := normalizeCollectionPage(p.Key, &p.Rows[i]); err != nil {
+			return p, &ValidationError{Problems: []Problem{{fmt.Sprintf("rows[%d].collectionPage", i), err.Error()}}}
+		}
 		src, ok := e.sourceInfo(r.Source.Kind)
 		if !ok && strings.HasPrefix(r.Source.Kind, "plugin:") {
 			// A plugin's list that isn't loaded (or was uninstalled): kept on

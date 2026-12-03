@@ -199,6 +199,7 @@ type Engine struct {
 	repairLast         atomic.Pointer[string]
 	repairGate         chan struct{}
 	repairPersist      chan struct{}
+	repairWarm         chan struct{}
 	repairMemory       atomic.Int64
 	repairAttempts     atomic.Int64
 	repairSuccesses    atomic.Int64
@@ -245,6 +246,8 @@ type Engine struct {
 	archiveList        map[string]*archiveListCacheEntry
 	archiveListFlights map[string]*archiveListFlight
 	discLayouts        *disccache.Store
+	archiveScanMu      sync.Mutex
+	archiveScan        map[string]*archiveScanEntry
 }
 
 // HealthTrace describes the most recent release validation phases.
@@ -289,6 +292,7 @@ func New(fetcher core.ArticleFetcher, cache core.SegmentCache, opts Options, log
 	e := &Engine{
 		repairGate:    make(chan struct{}, 1),
 		repairPersist: make(chan struct{}, 1),
+		repairWarm:    make(chan struct{}, 2),
 		fetcher:       fetcher,
 		statTrust:     newEngineStatTrust(time.Now),
 		cache:         cache,
@@ -449,13 +453,8 @@ func (e *Engine) openRelease(ctx context.Context, releaseID, feedbackID string, 
 		e.release(rel)
 		return nil, err
 	}
-	if e.repairOptions().Enabled && !core.DiscPrewarm(ctx) {
-		warmCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-		if rel.repairMu.TryLock() {
-			e.prepareRepair(warmCtx, rel, core.PriorityReadahead, fetchOpts{cacheID: releaseID, noRepair: true})
-			rel.repairMu.Unlock()
-		}
-		cancel()
+	if e.repairOptions().Enabled && !core.DiscPrewarm(ctx) && rel.par2IndexFile() != nil {
+		e.warmRepair(rel, releaseID)
 	}
 	if cb := e.opts.OnLayout; cb != nil && !p.restored && !p.rawNonVideo && p.kind != kindArchiveRaw && (e.opts.WantLayout == nil || e.opts.WantLayout(feedbackID)) {
 		p.report.Do(func() {

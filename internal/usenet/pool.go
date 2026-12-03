@@ -290,29 +290,40 @@ func (p *pool) get(ctx context.Context, prio core.Priority) (*Conn, error) {
 // checkout uses a slot already held by the caller. The slot remains the
 // caller's responsibility even if checkout fails.
 func (p *pool) checkout(ctx context.Context) (*Conn, bool, error) {
-	if err := p.brk.idleAllowed(); err != nil {
-		return nil, false, err
-	}
-	c, err := p.takeIdle()
-	if c != nil || err != nil {
-		return c, false, err
-	}
-	if err := p.brk.allow(); err != nil {
-		return nil, false, err
-	}
-	probe, err := p.brk.admit()
-	if err != nil {
-		return nil, false, err
-	}
-	c, err = p.dialNew(ctx, probe)
-	if err != nil {
-		if probe {
-			p.brk.releaseProbe()
+	for {
+		if err := p.brk.idleAllowed(); err != nil {
+			return nil, false, err
 		}
-		return nil, false, err
+		c, err := p.takeIdle()
+		if c != nil || err != nil {
+			return c, false, err
+		}
+		if err := p.brk.allow(); err != nil {
+			return nil, false, err
+		}
+		probe, err := p.brk.admit()
+		if err != nil {
+			return nil, false, err
+		}
+		c, err = p.dialConn(ctx, probe, false, true)
+		if errors.Is(err, errIdleAvailable) {
+			if probe {
+				p.brk.releaseProbe()
+			}
+			if err := ctxErr(ctx); err != nil {
+				return nil, false, err
+			}
+			continue
+		}
+		if err != nil {
+			if probe {
+				p.brk.releaseProbe()
+			}
+			return nil, false, err
+		}
+		c.recoveryProbe = probe
+		return c, true, nil
 	}
-	c.recoveryProbe = probe
-	return c, true, nil
 }
 
 // errAtLimit marks a dial refused because the account is at its server-side
@@ -402,14 +413,33 @@ func (p *pool) takeIdle() (*Conn, error) {
 // the circuit breaker's half-open recovery dial, which the breaker already
 // paced.
 func (p *pool) dialNew(ctx context.Context, probe bool) (*Conn, error) {
+	return p.dialConn(ctx, probe, false, false)
+}
+
+// errIdleAvailable is returned to a checkout that was waiting for a pending
+// close to finish when an idle socket became available instead.
+var errIdleAvailable = errors.New("usenet: idle connection available")
+
+// dialHedge dials one fresh connection for an admitted hedge. It consumes one
+// hedgeReserved count atomically under p.mu, never dials past effectiveLocked
+// (including sockets still in teardown grace) or while dials are paused, and
+// never lowers the learned connection limit if the server refuses it.
+func (p *pool) dialHedge(ctx context.Context) (*Conn, error) {
+	return p.dialConn(ctx, false, true, false)
+}
+
+func (p *pool) dialConn(ctx context.Context, probe, hedge, wakeIdle bool) (*Conn, error) {
 	// Only a pool whose last handshake failed waits here; cold dials start
-	// at once and in parallel.
-	if !probe {
+	// at once and in parallel. Speculative hedges never wait on a dial pause.
+	if !probe && !hedge {
 		if err := p.paceDial(ctx); err != nil {
 			return nil, err
 		}
 	}
 	p.mu.Lock()
+	if hedge {
+		p.limit.hedgeReserved--
+	}
 	if p.closed {
 		p.mu.Unlock()
 		return nil, ErrPoolClosed
@@ -417,9 +447,55 @@ func (p *pool) dialNew(ctx context.Context, probe bool) (*Conn, error) {
 	// Slots acquired before a concurrent refusal may exceed the newly learned
 	// size. Count pending handshakes under the same lock as the ceiling so
 	// those old admissions cannot start another over-limit connection.
-	if p.live >= p.effectiveLocked() {
-		p.mu.Unlock()
-		return nil, errAtLimit
+	// Speculative hedges additionally account for sockets still tearing down
+	// on the server and bail out while any dial pause is active.
+	if hedge {
+		now := time.Now()
+		if now.Before(p.limit.dialAfter) || now.Before(p.limit.hedgeDialAfter) ||
+			p.live+p.closingLocked(now) >= p.effectiveLocked() {
+			p.mu.Unlock()
+			return nil, errAtLimit
+		}
+	} else {
+		// Wait while recently dropped sockets are still closing so normal
+		// callers wake as soon as teardown completes instead of failing out of
+		// errAtLimit retries or over-dialing into a 502.
+		for !p.closed {
+			if wakeIdle && len(p.idle) > 0 {
+				p.mu.Unlock()
+				return nil, errIdleAvailable
+			}
+			if p.live+p.limit.closing < p.effectiveLocked() || p.limit.closing == 0 {
+				break
+			}
+			ch := p.limit.closeWake
+			if ch == nil {
+				ch = make(chan struct{})
+				p.limit.closeWake = ch
+			}
+			var idleCh <-chan struct{}
+			if wakeIdle {
+				idleCh = p.idleWake
+			}
+			p.mu.Unlock()
+			select {
+			case <-ch:
+			case <-idleCh:
+			case <-ctx.Done():
+				return nil, ctxErr(ctx)
+			case <-p.stop:
+				return nil, ErrPoolClosed
+			}
+			p.mu.Lock()
+		}
+		if p.closed {
+			p.mu.Unlock()
+			return nil, ErrPoolClosed
+		}
+		if p.live+p.limit.closing >= p.effectiveLocked() {
+			p.mu.Unlock()
+			return nil, errAtLimit
+		}
 	}
 	p.live++
 	p.limit.dialing++
@@ -444,11 +520,20 @@ func (p *pool) dialNew(ctx context.Context, probe bool) (*Conn, error) {
 		switch {
 		case ctxErr(ctx) != nil:
 			return nil, ctxErr(ctx)
+		case hedge && isTemporaryHedgeCapacityRefusal(err, p.establishedCount()):
+			// A speculative hedge hitting a temporary connection-capacity
+			// refusal must not shrink the pool's learned limit or trip its
+			// breaker, while real outages, IP locks, and stated limits keep
+			// their normal handling.
+			p.hedgeRefused()
+			return nil, atLimitError{err: err}
 		case errors.Is(err, ErrAuthFailed):
 			p.errs.Add(1)
 			d := p.brk.authFailure(err)
 			p.log.Error("usenet: provider rejected credentials; disabled until a login probe succeeds or its settings change", "err", err, "retry_in", d)
-		case errors.Is(err, ErrServiceUnavailable) && p.refused(err, p.establishedCount()):
+		case errors.Is(err, ErrServiceUnavailable) && !isDialOutageReply(err) &&
+			(!hedge || statedConnLimit(err) > 0 || isHedgeCapacityReply(err)) &&
+			p.refused(err, p.establishedCount()):
 			// The server is up and serving our other connections (the
 			// account is at its real connection limit, now learned), or it
 			// is still tearing down a socket we closed. Either way keep the
@@ -495,9 +580,9 @@ func (p *pool) put(c *Conn, prio core.Priority) {
 		if p.closed || p.live > p.effectiveLocked() {
 			// Closed, or above a size that shrank while c was in use.
 			p.live--
+			p.limit.closing++
 			p.mu.Unlock()
-			p.noteClose(1)
-			go c.Quit()
+			go p.finishClose(c, true)
 		} else {
 			wasEmpty := len(p.idle) == 0
 			c.idleSince = now
@@ -520,12 +605,30 @@ func (p *pool) put(c *Conn, prio core.Priority) {
 	}
 }
 
+// finishClose closes c (with QUIT when quit is true), then decrements closing
+// and starts teardown grace only after the socket has actually closed.
+func (p *pool) finishClose(c *Conn, quit bool) {
+	if quit {
+		_ = c.Quit()
+	} else {
+		_ = c.Close()
+	}
+	p.mu.Lock()
+	p.limit.closing--
+	p.noteCloseLocked(1)
+	if ch := p.limit.closeWake; ch != nil {
+		close(ch)
+		p.limit.closeWake = nil
+	}
+	p.mu.Unlock()
+}
+
 func (p *pool) discard(c *Conn) {
-	_ = c.Close()
 	p.mu.Lock()
 	p.live--
-	p.noteCloseLocked(1)
+	p.limit.closing++
 	p.mu.Unlock()
+	p.finishClose(c, false)
 }
 
 // discardIdle closes every idle connection. Used when a reused connection
@@ -536,12 +639,12 @@ func (p *pool) discardIdle() {
 	idle := p.idle
 	p.idle = nil
 	p.live -= len(idle)
+	p.limit.closing += len(idle)
 	p.mu.Unlock()
 	for _, c := range idle {
-		_ = c.Close()
+		p.finishClose(c, false)
 	}
 	if len(idle) > 0 {
-		p.noteClose(len(idle))
 		p.maintainFloor()
 	}
 }
@@ -592,12 +695,10 @@ func (p *pool) sweep() {
 	clear(p.idle[len(keep):])
 	p.idle = keep
 	p.live -= len(expired)
+	p.limit.closing += len(expired)
 	p.mu.Unlock()
-	if len(expired) > 0 {
-		p.noteClose(len(expired))
-	}
 	for _, c := range expired {
-		_ = c.Quit()
+		p.finishClose(c, true)
 	}
 	if p.o.KeepAlive > 0 {
 		for i := 0; i < 4; i++ {
@@ -748,9 +849,9 @@ func (p *pool) keepAliveOne(now time.Time) bool {
 	p.mu.Lock()
 	if p.closed {
 		p.live--
+		p.limit.closing++
 		p.mu.Unlock()
-		_ = c.Close()
-		p.noteClose(1)
+		p.finishClose(c, false)
 		return true
 	}
 	// Just pinged, but still the least recently used for requests: keep it
@@ -1239,13 +1340,11 @@ func (p *pool) setShare(n int) bool {
 		p.idle[0] = nil
 		p.idle = p.idle[1:]
 		p.live--
+		p.limit.closing++
 	}
 	p.mu.Unlock()
-	if len(drop) > 0 {
-		p.noteClose(len(drop))
-	}
 	for _, c := range drop {
-		go c.Quit()
+		go p.finishClose(c, true)
 	}
 	if before == target {
 		return false

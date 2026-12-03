@@ -61,6 +61,7 @@ import type {
   IdentityRule,
   IdentityTestResult,
   Indexer,
+  IndexerOrder,
   IndexerPreviewRequest,
   LLMModel,
   LLMProvider,
@@ -418,7 +419,8 @@ export const api = {
   pinStart: () => post<{ id: string; code: string; authUrl: string }>("/plex/pin"),
   pinPoll: (id: string) =>
     apiFetch<{ done: boolean }>(`/plex/pin/${encodeURIComponent(id)}`, { method: "POST" }),
-  claim: () => post<{ ok: boolean }>("/plex/claim"),
+  claim: (code?: string) =>
+    post<{ ok: boolean }>("/plex/claim", code === undefined ? undefined : { code }),
   syncPlexFriends: () => post<{ ok: boolean }>("/plex/friends/sync"),
 
   // ---- Config ---------------------------------------------------------------
@@ -483,6 +485,9 @@ export const api = {
   setupPreset: (id: string) =>
     apiFetch<{ name: string; url: string }>(`/setup/presets/${encodeURIComponent(id)}`),
   testIndexer: (ix: Indexer) => post<TestResult>("/test/indexer", ix),
+  /** The one indexer search order: owner indexers and plugin sources together. */
+  indexerOrder: (signal?: AbortSignal) => apiFetch<IndexerOrder>("/indexer-order", { signal }),
+  saveIndexerOrder: (order: string[]) => put<IndexerOrder>("/indexer-order", { order }),
   previewIndexer: (req: IndexerPreviewRequest) => post<RequestPreview>("/indexer/preview", req),
   testIndexerIdentity: (indexerId: string, rules?: IdentityRule[]) =>
     post<IdentityTestResult>("/test/indexer-identity", {
@@ -804,7 +809,7 @@ export const api = {
     post<PagePreview>(`${pagePath(key)}/preview`, body, signal),
   previewPageRow: (
     key: PageKey,
-    body: Omit<PreviewRequest, "page"> & { row: PageRow },
+    body: Omit<PreviewRequest, "page"> & { row: PageRow; collectionPage?: boolean },
     signal?: AbortSignal,
   ) => post<RowPreview>(`${pagePath(key)}/rows/preview`, body, signal),
   pageImpact: (key: PageKey, page: RowPage, signal?: AbortSignal) =>

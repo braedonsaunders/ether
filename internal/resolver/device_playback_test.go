@@ -2,10 +2,90 @@ package resolver
 
 import (
 	"errors"
+	"fmt"
+	"slices"
 	"testing"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/releaseparse"
 )
+
+func TestBetterPreparedReleasesIncludesCompatibleHDAfterLargeSearch(t *testing.T) {
+	cfg := testCfg()
+	cfg.Resolver.PreferDirectVersions = "off"
+	svc := New(nil, nil, nil, cfg, Options{})
+	t.Cleanup(func() { _ = svc.Close() })
+	title := matrixTitle()
+	primary := rel("uhd", "The.Signal.1999.2160p.UHD.BluRay.HDR10.x265-GRP", 20000)
+	hd := rel("hd", "The.Signal.1999.1080p.WEB-DL.H264.AAC-GRP", 4000)
+	primary.Info, hd.Info = releaseparse.Parse(primary.Name), releaseparse.Parse(hd.Name)
+	hdHEVC := rel("hd-hevc", "The.Signal.1999.1080p.BluRay.x265-GRP", 8000)
+	hdHEVC.Info = releaseparse.Parse(hdHEVC.Name)
+	releases := make([]core.Release, 0, 281)
+	for i := 0; i < 140; i++ {
+		uhd, incompatibleHD := primary, hdHEVC
+		uhd.ID = fmt.Sprintf("uhd-%d", i)
+		incompatibleHD.ID = fmt.Sprintf("hd-%d", i)
+		releases = append(releases, uhd, incompatibleHD)
+	}
+	releases = append(releases, hd)
+	svc.searchCache[searchCacheKey(svc.cachedSearchRequest(title))] = searchCacheEntry{
+		results: releases, expires: svc.now().Add(time.Minute),
+	}
+	req := core.ResolveRequest{Title: title, Client: core.ClientCaps{PreferredSourceHeight: 1080, VideoCodecs: []string{"h264"}}}
+	profile := core.QualityProfile{MaxHeight: 2160, AllowHDR: true}
+	better := svc.BetterPreparedReleases(t.Context(), req, profile, &core.Resolution{Release: primary}, core.MediaInfo{})
+	if len(better) == 0 || better[0].ID != hd.ID {
+		t.Fatalf("first fitting release missing from %d prepared alternates", len(better))
+	}
+}
+
+func TestBetterPreparedReleasesUsesResumeProbeAndInFlightSearch(t *testing.T) {
+	cfg := testCfg()
+	cfg.Resolver.PreferDirectVersions = "off"
+	svc := New(nil, nil, nil, cfg, Options{})
+	t.Cleanup(func() { _ = svc.Close() })
+	title := matrixTitle()
+	primary := rel("remux", "The.Signal.1999.1080p.BluRay.REMUX.AVC-GRP", 25000)
+	primary.Info = releaseparse.Parse(primary.Name)
+	hd := rel("hd", "The.Signal.1999.1080p.WEB-DL.H264.AAC-GRP", 4000)
+	search := svc.beginLiveSearch(svc.cachedSearchRequest(title))
+	search.add(svc, []core.Release{hd})
+	t.Cleanup(func() { svc.finishLiveSearch(search, nil) })
+	req := core.ResolveRequest{Title: title, Client: core.ClientCaps{PreferredSourceHeight: 1080, VideoCodecs: []string{"h264"}}}
+	profile := core.QualityProfile{MaxHeight: 2160}
+	probe := core.MediaInfo{Container: "mkv", Streams: []core.StreamInfo{{Type: "video", Codec: "vc1", Width: 1920, Height: 1080}}}
+
+	better := svc.BetterPreparedReleases(t.Context(), req, profile, &core.Resolution{Release: primary}, probe)
+	if len(better) != 1 || better[0].ID != hd.ID {
+		t.Fatalf("better prepared releases = %v, want only %s", better, hd.ID)
+	}
+	probe.Streams[0].Codec = "h264"
+	if got := svc.BetterPreparedReleases(t.Context(), req, profile, &core.Resolution{Release: primary}, probe); len(got) != 0 {
+		t.Fatalf("compatible prepared source was displaced by %v", got)
+	}
+}
+
+func TestRequestedSourceHeightFavorsVideoCopyBeforeOpening(t *testing.T) {
+	release := func(id, codec string, height, videoPenalty int) candidate {
+		return candidate{
+			rel:          core.Release{ID: id, Info: core.ReleaseInfo{VideoCodec: codec, Height: height}},
+			langOK:       true,
+			videoPenalty: videoPenalty,
+		}
+	}
+	candidates := []candidate{
+		release("uhd", "hevc", 2160, 3),
+		release("hd-mislabeled-avc", "h264", 1080, 2),
+		release("hd-avc", "h264", 1080, 0),
+	}
+	favorRequestedSource(candidates, core.ClientCaps{PreferredSourceHeight: 1080, VideoCodecs: []string{"h264"}})
+	got := []string{candidates[0].rel.ID, candidates[1].rel.ID, candidates[2].rel.ID}
+	if want := []string{"hd-avc", "hd-mislabeled-avc", "uhd"}; !slices.Equal(got, want) {
+		t.Fatalf("ranked releases = %v, want %v", got, want)
+	}
+}
 
 func TestAutoDevicePlaybackPreference(t *testing.T) {
 	for _, tc := range []struct {
@@ -131,5 +211,113 @@ func TestDevicePlaybackPreferenceSeparatesDeviceLimitsFromQualityRules(t *testin
 	requireCopy, copyRemoteCap := devicePlaybackCaps(effective, 4000, true)
 	if penalty := releaseVideoPenalty(releases[1], matrixTitle(), requireCopy, copyRemoteCap, info("h264", 1080, 9000, false), true); penalty == 0 {
 		t.Fatal("1080p source was eligible with encoding unavailable despite the 720p/4 Mbps rule")
+	}
+}
+
+func TestAutoDevicePlaybackPrefersCompatibleAudio(t *testing.T) {
+	for _, tc := range []struct {
+		name, mode, want                string
+		probed, noVideoEncoder, badCopy bool
+	}{
+		{name: "default", want: "copy"},
+		{name: "off", mode: "off", want: "convert"},
+		{name: "strong uses probed tracks", mode: "strong", want: "copy", probed: true},
+		{name: "only", mode: "only", want: "copy"},
+		{name: "no healthy audio copy", mode: "only", want: "convert", badCopy: true},
+		{name: "video encoding disabled", mode: "prefer", want: "copy", noVideoEncoder: true},
+		{name: "video encoding disabled still allows audio conversion", mode: "only", want: "convert", noVideoEncoder: true, badCopy: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := testCfg()
+			cfg.Quality.Default = "test"
+			cfg.Quality.Rules = nil
+			cfg.Quality.Profiles = []core.QualityProfile{{Name: "test", MaxHeight: 2160}}
+			cfg.Resolver.PreferDirectVersions = tc.mode
+			cfg.Resolver.OptimisticStart = false
+			releases := []core.Release{
+				rel("convert", "The.Signal.1999.1080p.BluRay.H264.DTS.5.1-GRP", 8000),
+				rel("copy", "The.Signal.1999.1080p.WEB-DL.H264.AAC.5.1-GRP", 4000),
+			}
+			health := fakeHealth{}
+			if tc.badCopy {
+				health.unhealthy = map[string]bool{"copy": true}
+			}
+			s := New(&fakeIndexer{releases: releases}, health, nil, cfg, Options{})
+			defer s.Close()
+			s.SetVideoUnavailable(func() bool { return tc.noVideoEncoder })
+			if tc.probed {
+				s.SetProbedMedia(func(r core.Release) (core.MediaInfo, bool) {
+					codec := "ac3"
+					if r.ID == "copy" {
+						codec = "aac"
+					}
+					return core.MediaInfo{Container: "mkv", Streams: []core.StreamInfo{
+						{Index: 0, Type: "video", Codec: "h264", Height: 1080},
+						{Index: 1, Type: "audio", Codec: codec, Channels: 6, Language: "en"},
+						{Index: 2, Type: "audio", Codec: "aac", Channels: 2, Default: true, Language: "fr"},
+					}}, true
+				})
+			}
+			caps := core.ClientCaps{MaxHeight: 1080, VideoCodecs: []string{"h264"}, AudioCodecs: []string{"aac"}}
+			req := core.ResolveRequest{Title: matrixTitle(), Client: caps, User: &core.User{AudioLanguages: []string{"en"}}}
+			res, err := s.Resolve(t.Context(), req)
+			if err != nil || res.Release.ID != tc.want {
+				t.Fatalf("Resolve = %+v, %v; want %s", res, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestVelaAutoRechecksRememberedSDRAgainstNewEpisodeReleases(t *testing.T) {
+	for _, tc := range []struct {
+		name, want, prefer                       string
+		dv, hdr, ownerSDR, brokenDV, staleSearch bool
+	}{
+		{name: "Dolby Vision posted after the cached SDR search", want: "dv", dv: true, hdr: true, staleSearch: true},
+		{name: "HDR10 without Dolby Vision", want: "hdr", hdr: true},
+		{name: "explicit SDR", want: "sdr", prefer: "sdr", dv: true, hdr: true},
+		{name: "owner SDR profile", want: "sdr", dv: true, hdr: true, ownerSDR: true},
+		{name: "unhealthy Dolby Vision falls through to HDR10", want: "hdr", dv: true, hdr: true, brokenDV: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := testCfg()
+			cfg.Quality.Default, cfg.Quality.DefaultAway, cfg.Quality.Rules = "test", "", nil
+			cfg.Quality.Profiles = []core.QualityProfile{{Name: "test", MaxHeight: 2160, AllowHDR: !tc.ownerSDR, AllowDolbyVision: !tc.ownerSDR}}
+			cfg.Resolver.PreferDirectVersions = "off"
+			cfg.Resolver.OptimisticStart = false
+			title := &core.Title{Key: core.EpisodeKey(95396, 1, 1), Type: core.TypeEpisode, Title: "Good News About Hell", ShowTitle: "Severance", Season: 1, Episode: 1}
+			sdr := withParsed(rel("sdr", "Severance.S01E01.2160p.WEB-DL.HEVC-GRP", 12000))
+			hdr := rel("hdr", "Severance.S01E01.2160p.WEB-DL.HDR10.HEVC-GRP", 10000)
+			dv := rel("dv", "Severance.S01E01.2160p.WEB-DL.DV.HEVC-GRP", 9000)
+			ix := &fakeIndexer{releases: []core.Release{hdr, dv}}
+			health := fakeHealth{}
+			if tc.brokenDV {
+				health.unhealthy = map[string]bool{"dv": true}
+			}
+			s := New(ix, health, nil, cfg, Options{})
+			t.Cleanup(func() { _ = s.Close() })
+			if tc.staleSearch {
+				search := searchRequestFor(title)
+				s.storeSearchCache(search, []core.Release{sdr})
+				key := searchCacheKey(search)
+				s.mu.Lock()
+				entry := s.searchCache[key]
+				entry.refreshed = s.now().Add(-freshReleaseCooloff)
+				s.searchCache[key] = entry
+				s.mu.Unlock()
+				s.setAvailability(t.Context(), int64(title.Key), true, s.searchTTL())
+			}
+			caps := core.ClientCaps{Protocol: "vela", Platform: "Android TV", MaxHeight: 2160, HDR10: tc.hdr, DolbyVision: tc.dv,
+				VideoCodecs: []string{"hevc"}, Containers: []string{"mkv"}, DVProfilesExplicit: true, DVProfiles: []int{5}, DVProfileVariants: []string{"5"}}
+			req := core.ResolveRequest{Title: title, Client: caps, Prefer: tc.prefer}
+			ctx := core.WithIndexerPurpose(t.Context(), core.IndexerPurposePlayback)
+			result, err := s.RecheckPreparedAuto(ctx, req, &core.Resolution{Release: sdr, NZB: []byte("nzb:sdr")})
+			if err != nil || result.Release.ID != tc.want {
+				t.Fatalf("rechecked = %+v, %v; want %s", result, err, tc.want)
+			}
+			if ix.searches.Load() == 0 || result.SelectionDetail == "" {
+				t.Fatalf("searches = %d, selection detail = %q", ix.searches.Load(), result.SelectionDetail)
+			}
+		})
 	}
 }

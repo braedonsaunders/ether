@@ -188,6 +188,22 @@ add a rule under **Releases › Rules**. A rule wins over the Away profile.
 in an app, at home or away, and which rule decided.
 Ether supplies no media, provider accounts or indexer access.
 
+## Manage source accounts and indexers
+
+Add and edit Usenet providers, debrid accounts, and Newznab or Torznab indexers
+under **Sources › Usenet**, **Debrid**, and **Indexers**. Each editor shows its
+stable **Source ID** and **Priority**. Lower priorities are tried first, and
+indexers and plugin sources share the same search order. On Usenet providers,
+**Warm connections** uses the Usenet default at zero and disables the warm
+floor for that provider with a negative value. On debrid accounts,
+**Account capacity** uses automatic measurement at zero.
+
+A row labelled **From the sources file** was declared by the person hosting
+Ether. Select **View** to see its locked settings and masked credentials.
+Changes to that row take effect after the host edits the file and restarts
+Ether. If the host removes the declaration, the previous console row with the
+same ID returns after restart. See [Mounted sources](hosting.md#mounted-sources).
+
 ## Import provider accounts
 
 Select **Import** under **Sources › Debrid**, **Sources › Usenet**, or on
@@ -461,6 +477,28 @@ fails, the console reports it and the change remains in Ether; update Trakt
 separately. Plex watchlist changes stay in Ether: Ether does not write to
 plex.tv, and a subsequent Plex watchlist sync can restore an item removed in
 Ether. Remove it in Plex as well if you do not want it restored.
+
+## Console settings supplied by your host
+
+If a setting says it is set by the environment, Ether shows the active
+value and locks editing. Credential fields stay masked. If you manage the
+deployment, you can remove the override and restart Ether to return to the
+saved console value.
+
+- **Apps › Plex › Account** shows who claimed the server and whether the
+  claim came from the environment. On first setup or with no Plex owner,
+  you can sign in through Plex or paste a code from [plex.tv/claim](https://plex.tv/claim).
+- **Apps › Published addresses** shows the addresses used for public links.
+  An app address supplied by the environment takes precedence for that app.
+- **Integrations** contains Trakt, Simkl, OpenSubtitles, SubDL, SubSource,
+  TheIntroDB, and the language model and speech-to-text keys. Trakt and
+  Simkl stay on while either app credential is set by the environment.
+- **Playback › Extras** contains the optional SkipDB key. **Sources ›
+  Import from Prowlarr** contains the Prowlarr URL and API key.
+- The main listener port is under **Apps › Plex**. The dedicated owner
+  console port is under **General**.
+
+See the [environment variable table](install.md#environment-overrides).
 
 ## Import viewing progress from Trakt
 

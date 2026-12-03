@@ -102,3 +102,54 @@ func TestNextEpisodeTrialAddYieldsToForeground(t *testing.T) {
 		t.Fatalf("an inactive preceding episode should prevent an add, got %v", err)
 	}
 }
+
+func TestRealDebridAddSpacingDoesNotDelayReads(t *testing.T) {
+	var pacer accountPacer
+	pacer.configureRDAdds(defaultRDAddSpacing, nil)
+	now := time.Now()
+	if next := pacer.window(now, true, false); !next.IsZero() {
+		t.Fatalf("first add deferred until %v", next)
+	}
+
+	ctx := core.WithDebridPlaybackDeadline(t.Context(), now)
+	if _, _, err := pacer.reserve(ctx, true); !errors.Is(err, core.ErrDebridAddPaced) || errors.Is(err, core.ErrDebridThrottled) {
+		t.Fatalf("local spacing returned %v", err)
+	}
+	if _, release, err := pacer.reserve(ctx, false); err != nil {
+		t.Fatalf("read rejected during add spacing: %v", err)
+	} else {
+		release()
+	}
+
+	pacer.applyPause(now.Add(time.Hour))
+	if _, _, err := pacer.reserve(ctx, true); !errors.Is(err, core.ErrDebridThrottled) || errors.Is(err, core.ErrDebridAddPaced) {
+		t.Fatalf("provider cooldown returned %v", err)
+	}
+
+	gapEnds := now.Add(defaultRDAddSpacing)
+	if next := pacer.window(gapEnds.Add(-time.Nanosecond), true, false); !next.Equal(gapEnds) {
+		t.Fatalf("spacing ends at %v, want %v", next, gapEnds)
+	}
+	if next := pacer.window(gapEnds, true, false); !next.IsZero() {
+		t.Fatalf("add deferred past the spacing interval until %v", next)
+	}
+}
+
+func TestRealDebridAddHoldEscalatesAndDecays(t *testing.T) {
+	var pacer accountPacer
+	at := time.Unix(1_800_000_000, 0)
+	if held, _ := pacer.noteRDAddDecline(at); held {
+		t.Fatal("isolated decline started a hold")
+	}
+	for _, want := range defaultRDAddHoldSteps {
+		at = at.Add(time.Second)
+		held, until := pacer.noteRDAddDecline(at)
+		if !held || until.Sub(at) != want {
+			t.Fatalf("hold = %v until %s, want %s", held, until.Sub(at), want)
+		}
+		at = until
+	}
+	if held, _ := pacer.noteRDAddDecline(at.Add(rdAddDeclineRecentWindow + time.Second)); held {
+		t.Fatal("decline history did not decay")
+	}
+}

@@ -590,6 +590,8 @@ func (m *Manager) Capability() Capability {
 			if !m.hw.NoGPUTonemap && m.feat.qsvToneMap != nil {
 				avail = m.feat.qsvToneMap.method(m.hw, m.feat, true) != qsvToneMapNone
 			}
+		case AccelAMF:
+			avail = m.hw.AMFToneMap != ""
 		}
 		hwToneMap = &avail
 	}
@@ -650,7 +652,7 @@ func (m *Manager) limitation(vaapiHDR bool) string {
 }
 
 func featureLine(f features) string {
-	names := []string{"zscale", "colorspace", "scale", "libplacebo", "tonemap", "tonemapx", "tonemap_opencl", "tonemap_vaapi", "tonemap_videotoolbox", "scale_vt", "tonemap_cuda"}
+	names := []string{"zscale", "colorspace", "scale", "libplacebo", "tonemap", "tonemapx", "tonemap_opencl", "tonemap_vaapi", "tonemap_videotoolbox", "scale_vt", "tonemap_cuda", "tonemap_d3d11", "scale_d3d11", "vpp_amf", "deinterlace_qsv", "bwdif_d3d11", "yadif_d3d11", "overlay_vaapi", "overlay_qsv", "overlay_vulkan", "overlay_d3d11"}
 	parts := make([]string, len(names))
 	for i, name := range names {
 		bit := "0"
@@ -663,7 +665,7 @@ func featureLine(f features) string {
 }
 
 func encoderLine(f features) string {
-	names := []string{"libx264", "libx265", "h264_videotoolbox", "hevc_videotoolbox", "h264_nvenc", "hevc_nvenc", "h264_vaapi", "hevc_vaapi", "h264_qsv", "hevc_qsv"}
+	names := []string{"libx264", "libx265", "h264_videotoolbox", "hevc_videotoolbox", "h264_nvenc", "hevc_nvenc", "h264_vaapi", "hevc_vaapi", "h264_qsv", "hevc_qsv", "h264_amf", "hevc_amf", "av1_amf"}
 	var parts []string
 	for _, name := range names {
 		if f.hasEncoder(name) {
@@ -817,7 +819,7 @@ func (m *Manager) Decide(info core.MediaInfo, caps core.ClientCaps, opts core.De
 	}
 	pol := m.Policy()
 	d := Decide(info, caps, opts, pol)
-	for range 2 {
+	for range 3 {
 		capH := m.vaapiToneMapCap(info, d)
 		if capH <= 0 || (opts.ToneMapMaxHeight > 0 && opts.ToneMapMaxHeight <= capH) {
 			break
@@ -1258,7 +1260,7 @@ func (m *Manager) startHLS(ctx context.Context, req core.HLSRequest, life *encod
 	// Resolve the true copy origin before authoring the playlist and audio cut.
 	copyOverCap := req.AdaptiveHLS && req.AdaptiveEncodeTop && d.VideoCopy && req.AdaptiveMaxKbps > 0 &&
 		max(rungs[0].peakKbps, HLSCopyPeakKbps(req.Info, segDur)) > req.AdaptiveMaxKbps
-	copyOrigin := !copyOverCap && req.Continuous && req.Info.Duration > 0 && proto == core.ProtocolHLS && d.VideoCopy && v != nil && !req.LiveInput && len(slateData) == 0 && req.Resume == nil && !enhancementSelected(d)
+	copyOrigin := !copyOverCap && req.Continuous && req.Info.Duration > 0 && proto == core.ProtocolHLS && d.VideoCopy && v != nil && !req.LiveInput && len(slateData) == 0 && req.Resume == nil && req.FirstSegmentAt == 0 && !enhancementSelected(d)
 	var copyStart copyOpening
 	if copyOrigin {
 		scope, err := encoderScopeHeaders(req.InputLease, req.InputURL)
@@ -1630,6 +1632,7 @@ func (m *Manager) startHLS(ctx context.Context, req core.HLSRequest, life *encod
 		s.lastReq = startSeg
 		s.speculative = true
 	}
+	s.startupSegment = startSeg
 	s.mu.Lock()
 	var err error
 	// A ladder has no selected rendition until the first media/init GET.
