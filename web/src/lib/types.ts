@@ -1292,6 +1292,8 @@ export interface AvailabilityConfig {
   pluginUsenetChecks?: number;
   checkBytes: number;
   reservePercent: number;
+  /** Daily read-only check that a debrid account still holds each preferred pin's torrent. */
+  pinUpkeep?: boolean;
 }
 
 export interface ReleaseCondition {
