@@ -24,6 +24,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/debrid"
+	"github.com/braedonsaunders/ether/internal/debuggate"
 	"github.com/braedonsaunders/ether/internal/diagnostics"
 	"github.com/braedonsaunders/ether/internal/disc/bdj"
 	"github.com/braedonsaunders/ether/internal/discovery"
@@ -389,6 +390,14 @@ func (a *App) fixtureClock() func() time.Time {
 	return parityClock()
 }
 
+// newLogStack builds the app logger: base's sink, the in-memory buffer and the
+// per-play sink, all behind one redaction layer.
+func newLogStack(base *slog.Logger, logs *admin.LogBuffer, playLogs *stats.SessionLogSink) *slog.Logger {
+	return slog.New(logredact.Around(base.Handler(), func(sink slog.Handler) slog.Handler {
+		return playLogs.Wrap(admin.TeeHandler(sink, logs))
+	}))
+}
+
 // New builds every component. Nothing listens until Run.
 func New(ctx context.Context, opts Options) (_ *App, err error) {
 	if opts.DataDir == "" {
@@ -406,8 +415,12 @@ func New(ctx context.Context, opts Options) (_ *App, err error) {
 		base = slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: a.opts.LogLevel}))
 	}
 	// The in-memory buffer behind Logs and the per-play session sink get the same scrubbing as the file.
-	a.log = slog.New(logredact.Handler(a.playLogs.Wrap(admin.TeeHandler(base.Handler(), a.logs))))
+	// Unwrap any outer redaction handler on base so we scrub once before teeing.
+	a.log = newLogStack(base, a.logs, a.playLogs)
 	slog.SetDefault(a.log)
+	// The log buffer always enables Debug, so the default logger can't tell
+	// the store whether anyone wants debug output; the configured sink can.
+	debuggate.Set(func(ctx context.Context) bool { return base.Handler().Enabled(ctx, slog.LevelDebug) })
 	if opts.front != nil {
 		a.proxyAuth = opts.front.proxyAuth
 	} else {
@@ -618,7 +631,7 @@ func New(ctx context.Context, opts Options) (_ *App, err error) {
 	}
 	// Libraries (v0.3.8 §1): seed Movies/TV Shows and move the retired
 	// config library names onto libraries 1/2 exactly once.
-	if a.libraries, err = libraries.New(ctx, a.db, libraries.Options{Logger: a.log, CompileCataloguePolicy: func(specs []core.LibraryExclusion, fallback string) (*libraryfilter.Filter, error) {
+	if a.libraries, err = libraries.New(ctx, a.db, libraries.Options{Logger: a.log.With("component", "libraries"), CompileCataloguePolicy: func(specs []core.LibraryExclusion, fallback string) (*libraryfilter.Filter, error) {
 		if a.catalog == nil {
 			return nil, fmt.Errorf("catalogue unavailable")
 		}
@@ -874,7 +887,7 @@ func (a *App) Run(ctx context.Context) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	a.bindRestart(ctx, cancel)
-	servePprof(ctx, a.log)
+	servePprof(ctx, a.log.With("component", "pprof"))
 	cfg := a.cfg.Get()
 
 	// Leave the cluster last, after background work has stopped.
@@ -919,7 +932,7 @@ func (a *App) Run(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		front = newFrontDoorWithProxyAuth(a.tracker, a.log, a.proxyAuth)
+		front = newFrontDoorWithProxyAuth(a.tracker, a.log.With("component", "frontdoor"), a.proxyAuth)
 		front.serve(ln)
 		defer front.close()
 	}
@@ -1042,7 +1055,7 @@ func (a *App) Run(ctx context.Context) error {
 	background.start(func() { a.discoveryFeatures.Run(ctx) })
 	background.start(func() {
 		a.cluster.RunAsLeader(ctx, "scheduled backups", func(ctx context.Context) {
-			alerts := &backupAlerts{log: a.log}
+			alerts := &backupAlerts{log: a.log.With("component", "backup")}
 			if a.notifications != nil {
 				alerts.notify = func(err error) error { return a.notifications.BackupFailed(ctx, err) }
 			}
