@@ -111,7 +111,21 @@ func TestPluginBooksBrowseConformance(t *testing.T) {
 			}
 			user := "/Users/" + uid
 			latestSections := map[string]bool{}
-			if client.protocol == "emby" {
+			if client.protocol == "emby" && client.name == "Emby Web" {
+				// Emby Web splices its own rows into the reply, so it gets a
+				// plain array of its section shape (a QueryResult broke Home
+				// with "sections.splice is not a function").
+				var home []struct {
+					SectionType string
+					ParentItem  struct{ Id string }
+				}
+				get(t, user+"/HomeSections", &home)
+				for _, section := range home {
+					if section.SectionType == "latestmedia" {
+						latestSections[section.ParentItem.Id] = true
+					}
+				}
+			} else if client.protocol == "emby" {
 				var home struct {
 					Items []struct{ SectionType, CollectionID string }
 				}
@@ -172,6 +186,12 @@ func TestPluginBooksBrowseConformance(t *testing.T) {
 						if k.key == "music" {
 							bookItemCount = 0
 						}
+						// Emby Web opens an audiobooks library in its music
+						// view, whose first tab asks for MusicAlbum.
+						webAudiobookAlbums := 0
+						if client.name == "Emby Web" && k.key == "audiobooks" {
+							webAudiobookAlbums = 1
+						}
 						for _, q := range []struct {
 							query string
 							total int
@@ -183,7 +203,7 @@ func TestPluginBooksBrowseConformance(t *testing.T) {
 							{"&Recursive=true&IncludeItemTypes=" + k.itemType, 1},
 							{"&IncludeItemTypes=Folder", 0},
 							{"&IncludeItemTypes=BoxSet", 0},
-							{"&Recursive=true&IncludeItemTypes=MusicAlbum", 0},
+							{"&Recursive=true&IncludeItemTypes=MusicAlbum", webAudiobookAlbums},
 						} {
 							var page result
 							path := itemsPath + parent + q.query

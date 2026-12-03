@@ -1,9 +1,11 @@
 package mediabrowser
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -33,8 +35,32 @@ func (i *instance) clientCompatibilityRoutes() error {
 		{"/Items/{id}/ThemeMedia", i.themeMedia}, {"/Items/{id}/ThemeSongs", i.themeMedia}, {"/Items/{id}/ThemeVideos", i.themeMedia},
 		{"/Items/{id}/PlaybackInfo", i.playbackInfo},
 		{"/Localization/Options", i.emptyOptionalArray},
+		{"/Localization/Cultures", i.cultures},
+		// Emby Web's notification settings; Ether sends no server notifications.
+		{"/Notifications/Services/Configured", i.emptyOptionalArray},
+		{"/Notifications/Types", i.emptyOptionalArray},
 		{"/System/WakeOnLanInfo", i.emptyOptionalArray},
 		{"/Users/{userId}/HomeSections", i.homeSections},
+		{"/Users/{userId}/Sections/{section}/Items", i.homeSectionItems},
+		// Emby Web on a 4.8+ server asks for these at startup and for its
+		// filter menus. Ether has no server features or codec/tag facets
+		// to offer here, so the lists are empty rather than 404.
+		{"/Features", i.emptyOptionalArray},
+		{"/Sessions/PlayQueue", i.emptyOptionalItems},
+		{"/OfficialRatings", i.emptyOptionalItems}, {"/Tags", i.emptyOptionalItems},
+		{"/Containers", i.emptyOptionalItems}, {"/AudioCodecs", i.emptyOptionalItems},
+		{"/VideoCodecs", i.emptyOptionalItems}, {"/SubtitleCodecs", i.emptyOptionalItems},
+		{"/StreamLanguages", i.emptyOptionalItems}, {"/ExtendedVideoTypes", i.emptyOptionalItems},
+		{"/AudioLayouts", i.emptyOptionalItems},
+		// Item detail extras Emby Web asks for; Ether has no critic reviews
+		// or editable external ids to show.
+		{"/Items/Prefixes", i.itemPrefixes},
+		{"/LiveTV/Folder", i.liveTVFolder},
+		{"/Genres/{name}", i.facetByName("genre", "Genre")},
+		{"/MusicGenres/{name}", i.facetByName("genre", "MusicGenre")},
+		{"/Studios/{name}", i.facetByName("studio", "Studio")},
+		{"/Items/{id}/CriticReviews", i.emptyOptionalItems},
+		{"/Items/{id}/ExternalIdInfos", i.emptyOptionalArray},
 		{"/Artists", i.artists(false)}, {"/Artists/AlbumArtists", i.artists(true)},
 		{"/Artists/{name}", i.artistByName},
 		{"/Items/{id}/InstantMix", i.emptyItemCompanions},
@@ -56,7 +82,11 @@ func (i *instance) clientCompatibilityRoutes() error {
 			return err
 		}
 	}
-	return i.router.Handle("DELETE", "/Videos/ActiveEncodings", http.HandlerFunc(i.stopEncoding))
+	if err := i.router.Handle("DELETE", "/Videos/ActiveEncodings", http.HandlerFunc(i.stopEncoding)); err != nil {
+		return err
+	}
+	// Emby Web stops a transcode with POST .../Delete, as Emby Server accepts.
+	return i.router.Handle("POST", "/Videos/ActiveEncodings/Delete", http.HandlerFunc(i.stopEncoding))
 }
 
 // encodingOptions exposes Jellyfin's encoding configuration contract with
@@ -443,18 +473,83 @@ func (i *instance) homeSections(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Unavailable", 503)
 		return
 	}
-	views, err := i.host.Experience.Views(r.Context(), v)
+	sections, err := i.homeSectionList(r, v)
 	if err != nil {
 		http.Error(w, "Unavailable", 503)
 		return
 	}
-	items := []any{}
-	add := func(sectionType, collectionID string) {
-		section := map[string]any{"Id": homeSectionID(sectionType, collectionID), "SectionType": sectionType}
-		if collectionID != "" {
-			section["CollectionId"] = collectionID
+	web := embyWebClient(r)
+	items := make([]any, 0, len(sections))
+	for _, section := range sections {
+		if web {
+			items = append(items, section.webDTO())
+			continue
 		}
-		items = append(items, section)
+		dto := map[string]any{"Id": section.ID, "SectionType": section.Type}
+		if section.CollectionID != "" {
+			dto["CollectionId"] = section.CollectionID
+		}
+		items = append(items, dto)
+	}
+	if web {
+		// Emby Web takes the rows as a plain array (it splices its own in).
+		jsonReply(w, items)
+		return
+	}
+	jsonReply(w, i.queryResult(items, len(items), 0))
+}
+
+// homeSection is one row of the standard home layout.
+type homeSection struct {
+	ID, Type, CollectionID string
+	View                   *frontend.View
+	CollectionType         string
+}
+
+// webDTO is the section as Emby Web reads it from a 4.10 server: a lowercase
+// section type, a title and, for a library's latest row, the library.
+func (s homeSection) webDTO() map[string]any {
+	dto := map[string]any{"Id": s.ID}
+	switch s.Type {
+	case "SmallLibraryTiles":
+		dto["SectionType"], dto["Name"] = "userviews", "My Media"
+	case "Resume":
+		dto["SectionType"], dto["Name"] = "resume", "Continue Watching"
+	case "NextUp":
+		dto["SectionType"], dto["Name"] = "nextup", "Next Up"
+	case "LatestMedia":
+		dto["SectionType"] = "latestmedia"
+		if s.View != nil {
+			dto["Name"] = "Latest " + s.View.Name
+			dto["CollectionType"] = s.CollectionType
+			dto["ParentItem"] = map[string]any{"Id": s.CollectionID, "Name": s.View.Name, "CollectionType": s.CollectionType, "Type": "CollectionFolder", "IsFolder": true}
+		}
+	default:
+		dto["SectionType"] = strings.ToLower(s.Type)
+	}
+	return dto
+}
+
+// embyWebClient reports a request from Emby Web, which reads a different
+// HomeSections shape than the native Emby apps.
+func embyWebClient(r *http.Request) bool {
+	return strings.EqualFold(device(r).Client, "Emby Web")
+}
+
+// homeSectionList builds the standard home layout for v: library tiles,
+// Continue Watching, Next Up, then Latest Media per visible library.
+func (i *instance) homeSectionList(r *http.Request, v *frontend.Viewer) ([]homeSection, error) {
+	views, err := i.host.Experience.Views(r.Context(), v)
+	if err != nil {
+		return nil, err
+	}
+	var sections []homeSection
+	add := func(sectionType, collectionID string, view *frontend.View) {
+		section := homeSection{ID: homeSectionID(sectionType, collectionID), Type: sectionType, CollectionID: collectionID, View: view}
+		if view != nil {
+			section.CollectionType = mediaBrowserCollectionType(*view)
+		}
+		sections = append(sections, section)
 	}
 	var latestExcludedGUIDs map[string]bool
 	var redundant map[string]bool
@@ -478,10 +573,11 @@ func (i *instance) homeSections(w http.ResponseWriter, r *http.Request) {
 	} else {
 		redundant = i.redundantSubsetViews(r, v, views, true)
 	}
-	add("SmallLibraryTiles", "")
-	add("Resume", "")
-	add("NextUp", "")
-	for _, view := range views {
+	add("SmallLibraryTiles", "", nil)
+	add("Resume", "", nil)
+	add("NextUp", "", nil)
+	for idx := range views {
+		view := views[idx]
 		if view.Type == "livetv" || view.Type == "boxsets" {
 			continue
 		}
@@ -502,9 +598,88 @@ func (i *instance) homeSections(w http.ResponseWriter, r *http.Request) {
 		if latestExcludedGUIDs[strings.ToLower(strings.ReplaceAll(id, "-", ""))] {
 			continue
 		}
-		add("LatestMedia", id)
+		add("LatestMedia", id, &view)
 	}
-	jsonReply(w, i.queryResult(items, len(items), 0))
+	return sections, nil
+}
+
+// homeSectionItems answers GET /Users/{userId}/Sections/{id}/Items, which
+// Emby Web uses on a 4.10 server to fill each home row. The row is resolved
+// from the same layout HomeSections lists and answered by the endpoint that
+// already serves that kind of row, as a QueryResult.
+func (i *instance) homeSectionItems(w http.ResponseWriter, r *http.Request) {
+	v, _, err := i.viewer(r)
+	if err != nil || v == nil {
+		http.Error(w, "Unauthorized", 401)
+		return
+	}
+	if i.host.Experience == nil {
+		http.Error(w, "Unavailable", 503)
+		return
+	}
+	sections, err := i.homeSectionList(r, v)
+	if err != nil {
+		http.Error(w, "Unavailable", 503)
+		return
+	}
+	want := r.PathValue("section")
+	var section *homeSection
+	for idx := range sections {
+		if strings.EqualFold(sections[idx].ID, want) {
+			section = &sections[idx]
+			break
+		}
+	}
+	if section == nil {
+		jsonReply(w, i.queryResult([]any{}, 0, 0))
+		return
+	}
+	user := r.PathValue("userId")
+	query := r.URL.Query()
+	query.Del("RandomSeed")
+	var target string
+	array := false
+	switch section.Type {
+	case "SmallLibraryTiles":
+		target = "/Users/" + user + "/Views"
+	case "Resume":
+		target = "/Users/" + user + "/Items/Resume"
+		if query.Get("MediaTypes") == "" {
+			query.Set("MediaTypes", "Video")
+		}
+	case "NextUp":
+		target = "/Shows/NextUp"
+		query.Set("UserId", user)
+	case "LatestMedia":
+		target = "/Users/" + user + "/Items/Latest"
+		query.Set("ParentId", section.CollectionID)
+		array = true
+	default:
+		jsonReply(w, i.queryResult([]any{}, 0, 0))
+		return
+	}
+	sub := r.Clone(r.Context())
+	// The router serves paths with the /emby mount already stripped.
+	sub.URL.Path = target
+	sub.URL.RawPath = ""
+	sub.URL.RawQuery = query.Encode()
+	sub.RequestURI = sub.URL.RequestURI()
+	if !array {
+		i.router.ServeHTTP(w, sub)
+		return
+	}
+	rec := &bufferedResponse{header: http.Header{}, code: http.StatusOK}
+	i.router.ServeHTTP(rec, sub)
+	if rec.code != http.StatusOK {
+		jsonReply(w, i.queryResult([]any{}, 0, 0))
+		return
+	}
+	var list []any
+	if json.Unmarshal(rec.body.Bytes(), &list) != nil {
+		jsonReply(w, i.queryResult([]any{}, 0, 0))
+		return
+	}
+	jsonReply(w, i.queryResult(list, len(list), 0))
 }
 
 // homeSectionID is a stable GUID-shaped id for one standard section. It is
@@ -662,4 +837,47 @@ func (i *instance) authorizedTheme(w http.ResponseWriter, r *http.Request) (fron
 		return frontend.ItemDetail{}, false
 	}
 	return frontend.ItemDetail{Title: *title}, true
+}
+
+// bufferedResponse captures an internal sub-request's reply.
+type bufferedResponse struct {
+	header http.Header
+	body   bytes.Buffer
+	code   int
+}
+
+func (b *bufferedResponse) Header() http.Header         { return b.header }
+func (b *bufferedResponse) Write(p []byte) (int, error) { return b.body.Write(p) }
+func (b *bufferedResponse) WriteHeader(code int)        { b.code = code }
+
+// itemPrefixes answers GET /Items/Prefixes, the A-Z jump bar Emby Web draws
+// beside a library list. Ether offers the full alphabet; picking a letter
+// filters by NameStartsWith like any list.
+func (i *instance) itemPrefixes(w http.ResponseWriter, r *http.Request) {
+	if v, _, err := i.viewer(r); err != nil || v == nil {
+		http.Error(w, "Unauthorized", 401)
+		return
+	}
+	out := make([]map[string]string, 0, 27)
+	out = append(out, map[string]string{"Name": "#"})
+	for c := 'A'; c <= 'Z'; c++ {
+		out = append(out, map[string]string{"Name": string(c)})
+	}
+	jsonReply(w, out)
+}
+
+// liveTVFolder answers GET /LiveTV/Folder, the Live TV library item Emby Web
+// opens its Live TV page with (404 left the page empty).
+func (i *instance) liveTVFolder(w http.ResponseWriter, r *http.Request) {
+	v, _, err := i.viewer(r)
+	if err != nil || v == nil {
+		http.Error(w, "Unauthorized", 401)
+		return
+	}
+	item, ok := i.collectionFolder(r, v, frontend.View{ID: ids.Decimal(liveTVViewNumber), Name: "Live TV", Type: "livetv"})
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	jsonReply(w, item)
 }

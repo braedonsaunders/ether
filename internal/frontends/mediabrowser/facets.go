@@ -3,6 +3,7 @@ package mediabrowser
 import (
 	"context"
 	"errors"
+	"fmt"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/paging"
@@ -44,6 +45,11 @@ func (i *instance) facets(kind string) http.HandlerFunc {
 				i.searchPersons(w, r, v, term)
 				return
 			}
+		}
+		// Ether keeps no favorites for people, genres or studios.
+		if favoritesRequested(r) {
+			jsonReply(w, i.queryResult([]any{}, 0, queryInt(r, "StartIndex", 0)))
+			return
 		}
 		queryKind := kind
 		if kind == "musicgenre" {
@@ -211,4 +217,83 @@ func (i *instance) resolveFilters(r *http.Request, v *frontend.Viewer, q *fronte
 		}
 	}
 	return nil
+}
+
+// writeFacetItem answers an item request for a genre, music genre or studio
+// id, as listed by /Genres, /MusicGenres and /Studios. Emby Web opens such an
+// id as an item to title the page listing its titles; without it the genre
+// and studio pages 404. Only the name and type are known about a facet. The
+// id resolves through ResolveFacet (a studio by the vocabulary index, a genre
+// against the cached library-wide values), never by listing every facet.
+func (i *instance) writeFacetItem(w http.ResponseWriter, r *http.Request, v *frontend.Viewer, id string) bool {
+	if i.host.Experience == nil || id == "" || len(id) > 64 {
+		return false
+	}
+	for _, k := range []struct{ kind, typeName string }{{"genre", "Genre"}, {"studio", "Studio"}} {
+		// Emby item fields name a genre or studio by its compact number
+		// (GenreItems, Studios); Emby Web opens that number as an item.
+		facetID, err := i.resolveNamedFacetWireID(r.Context(), k.kind, id)
+		if err != nil || facetID == "" {
+			continue
+		}
+		facet, err := i.host.Experience.ResolveFacet(r.Context(), v, device(r), "", k.kind, facetID)
+		if err != nil || facet.Title == "" {
+			continue
+		}
+		jsonReply(w, map[string]any{"Id": id, "Name": facet.Title, "Type": k.typeName, "ServerId": i.info.ID, "IsFolder": true, "UserData": map[string]any{"IsFavorite": false, "Played": false, "PlaybackPositionTicks": 0}})
+		return true
+	}
+	return false
+}
+
+// facetByName answers GET /Genres/{name} and /Studios/{name}. The name's
+// facet id is computed and resolved like any other id, so the lookup costs
+// the same whatever the size of the vocabulary.
+func (i *instance) facetByName(kind, typeName string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		v, _, err := i.viewer(r)
+		if err != nil || v == nil {
+			http.Error(w, "Unauthorized", 401)
+			return
+		}
+		if i.host.Experience == nil {
+			http.Error(w, "Unavailable", 503)
+			return
+		}
+		name := strings.TrimSpace(r.PathValue("name"))
+		if name == "" || len(name) > 256 {
+			http.NotFound(w, r)
+			return
+		}
+		facet, err := i.host.Experience.ResolveFacet(r.Context(), v, device(r), "", kind, frontend.FacetID(kind, name))
+		if err != nil || facet.Title == "" {
+			http.NotFound(w, r)
+			return
+		}
+		id := facet.ID
+		if wireID, ok := i.namedFacetWireID(r.Context(), kind, facet.ID); ok {
+			id = fmt.Sprint(wireID)
+		}
+		jsonReply(w, map[string]any{"Id": id, "Name": facet.Title, "Type": typeName, "ServerId": i.info.ID, "IsFolder": true})
+	}
+}
+
+// favoritesRequested reports a "favorites only" list: IsFavorite=true or
+// Filters=IsFavorite. Lists that cannot honour it must answer empty, not the
+// whole library (Emby Web's Favorites tab showed every person, artist,
+// channel and collection).
+func favoritesRequested(r *http.Request) bool {
+	for _, raw := range route.Query(r.URL.Query(), "IsFavorite") {
+		if b, err := strconv.ParseBool(strings.TrimSpace(raw)); err == nil && b {
+			return true
+		}
+	}
+	for _, raw := range route.Query(r.URL.Query(), "Filters") {
+		for _, f := range strings.Split(raw, ",") {
+			if strings.EqualFold(strings.TrimSpace(f), "IsFavorite") {
+				return true
+			}
+		}
+	}
+	return false
 }
