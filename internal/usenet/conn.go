@@ -12,7 +12,9 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/yenc"
@@ -71,8 +73,8 @@ type Conn struct {
 	onStatus       func(string)
 	onCommand      func(string)
 
-	recoveryProbe bool // pool-owned half-open breaker lease
-	bodyStarted   bool // current command or pipeline reply accepted BODY (222)
+	recoveryProbe uint64 // pool-owned half-open breaker lease: the probe ID, 0 when none
+	bodyStarted   bool   // current command or pipeline reply accepted BODY (222)
 	broken        bool
 	inBody        bool
 	group         string
@@ -90,6 +92,60 @@ type Conn struct {
 
 // aLongTimeAgo is a deadline in the past, used to interrupt blocked I/O.
 var aLongTimeAgo = time.Unix(1, 0)
+
+// shouldFallbackIPv4 reports whether a failed "tcp" dial should be retried
+// explicitly over "tcp4" within the remaining dial deadline. This handles
+// IPv4-only environments where dual-stack hostnames fail immediately on an
+// unreachable IPv6 address. IP literals (v4 or v6) and already-expired dial
+// deadlines never retry.
+func shouldFallbackIPv4(dialCtx context.Context, host string, err error) bool {
+	if err == nil || dialCtx.Err() != nil {
+		return false
+	}
+	if _, parseErr := netip.ParseAddr(host); parseErr == nil {
+		return false
+	}
+	if errors.Is(err, syscall.ENETUNREACH) ||
+		errors.Is(err, syscall.EHOSTUNREACH) ||
+		errors.Is(err, syscall.EAFNOSUPPORT) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "network is unreachable") ||
+		strings.Contains(msg, "no route to host") ||
+		strings.Contains(msg, "address family not supported")
+}
+
+type triedIPv4Key struct{}
+
+// triedIPv4 records the IPv4 addresses one Dial has attempted.
+type triedIPv4 struct {
+	mu  sync.Mutex
+	set map[netip.Addr]struct{}
+}
+
+func withTriedIPv4(ctx context.Context) context.Context {
+	return context.WithValue(ctx, triedIPv4Key{}, &triedIPv4{set: make(map[netip.Addr]struct{})})
+}
+
+func noteTriedIPv4(ctx context.Context, ip netip.Addr) {
+	if t, ok := ctx.Value(triedIPv4Key{}).(*triedIPv4); ok && ip.Is4() {
+		t.mu.Lock()
+		t.set[ip] = struct{}{}
+		t.mu.Unlock()
+	}
+}
+
+func wasTriedIPv4(ctx context.Context, ip netip.Addr) bool {
+	t, ok := ctx.Value(triedIPv4Key{}).(*triedIPv4)
+	if !ok {
+		return false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	_, tried := t.set[ip]
+	return tried
+}
 
 // Dial connects, reads the greeting and authenticates if credentials are
 // given. Errors wrap ErrAuthFailed, ErrServiceUnavailable, a *tls error or a
@@ -118,8 +174,17 @@ func Dial(ctx context.Context, o DialOptions) (*Conn, error) {
 		d := &net.Dialer{KeepAlive: 30 * time.Second}
 		dial = d.DialContext
 	}
+	// The address planner behind DialContext may already have tried IPv4
+	// addresses during the "tcp" dial; remember them so the fallback does
+	// not dial the same address twice.
+	dctx = withTriedIPv4(dctx)
 	phaseStart := time.Now()
 	raw, err := dial(dctx, "tcp", addr)
+	if err != nil && shouldFallbackIPv4(dctx, o.Host, err) {
+		if fbConn, fbErr := dial(dctx, "tcp4", addr); fbErr == nil {
+			raw, err = fbConn, nil
+		}
+	}
 	if o.OnPhase != nil {
 		o.OnPhase("tcp", time.Since(phaseStart))
 	}
