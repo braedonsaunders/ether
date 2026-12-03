@@ -267,6 +267,12 @@ clusterconfig/handler.go Handler GET /settings | read
 episodeorder/http.go Router GET /shows/{show}/groups | read
 episodeorder/http.go Router GET /shows/{show}/release-numbering | read
 episodeorder/http.go Router GET /shows/{show}/users/{user} | read
+livetv/dvr_http.go dvrRoutes GET /dvr | read
+livetv/dvr_http.go dvrRoutes GET /dvr/jobs | read
+livetv/dvr_http.go dvrRoutes GET /dvr/jobs/{id} | read
+livetv/dvr_http.go dvrRoutes GET /dvr/recordings | read
+livetv/dvr_http.go dvrRoutes GET /dvr/rules | read
+livetv/dvr_http.go dvrRoutes GET /dvr/storage | read
 livetv/guide.go guideRoutes GET /guide/channels | read
 livetv/guide.go guideRoutes GET /guide/coverage | read
 livetv/handler.go ownerHandler GET /channels | read
