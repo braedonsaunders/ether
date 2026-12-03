@@ -534,7 +534,7 @@ func (e *entry) observeTransition(now time.Time, err error) (ev *backoffEvent, p
 		}
 		return nil, prevState, 0
 	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, core.ErrForegroundOnly) || errors.Is(err, core.ErrBudgetExhausted) || errors.Is(err, core.ErrDebridThrottled) || errors.Is(err, core.ErrDebridAddPaced) {
+	if errors.Is(err, context.Canceled) || errors.Is(err, core.ErrForegroundOnly) || errors.Is(err, core.ErrBudgetExhausted) || errors.Is(err, core.ErrDebridThrottled) || errors.Is(err, core.ErrDebridAddPaced) || errors.Is(err, errListNotCounted) {
 		return nil, prevState, 0
 	}
 	e.stats.Failures++
@@ -2291,7 +2291,7 @@ func (s *Service) acquireOn(ctx context.Context, e *entry, base Payload, choose 
 		// One still downloading (pending) stays as it is.
 		req.TorrentID = ""
 		req.privateChecked = false
-		id, release, cerr := s.reclaimAdd(ctx, e, hash, torrentID)
+		id, release, cerr := s.reclaimOrFind(ctx, e, hash, torrentID, err)
 		if cerr == nil {
 			defer release()
 			req.TorrentID = id
