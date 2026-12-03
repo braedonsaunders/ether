@@ -37,6 +37,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/artwork"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/debuggate"
 	"github.com/braedonsaunders/ether/internal/diagnostics"
 	"github.com/braedonsaunders/ether/internal/events"
 	"github.com/braedonsaunders/ether/internal/frontend"
@@ -494,7 +495,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) shouldDebugLogRequest(r *http.Request) bool {
-	if h.log == nil || !h.log.Enabled(r.Context(), slog.LevelDebug) {
+	if h.log == nil || !debuggate.Enabled(r.Context(), h.log) {
 		return false
 	}
 	// Exclude /api/logs* to avoid recursive log spam when viewing or streaming logs.

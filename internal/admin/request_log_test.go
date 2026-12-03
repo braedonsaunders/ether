@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/braedonsaunders/ether/internal/admin"
+	"github.com/braedonsaunders/ether/internal/debuggate"
 )
 
 func TestRequestDebugLog(t *testing.T) {
@@ -26,7 +27,7 @@ func TestRequestDebugLog(t *testing.T) {
 		buf.Reset()
 		r := req(http.MethodGet, "/ether/api/users/7?token=secret-query-tok&key=secret-api-key", "")
 		r.Header.Set("Authorization", "Bearer "+ownerToken)
-		r.Header.Set("X-Plex-Token", "secret-plex-tok")
+		r.Header.Set("X-Plex-Token", ownerToken)
 
 		rec := serve(h, r)
 		if rec.Code == 0 {
@@ -46,7 +47,7 @@ func TestRequestDebugLog(t *testing.T) {
 		if !strings.Contains(logged, "status=") || !strings.Contains(logged, "duration=") {
 			t.Fatalf("expected status and duration in log, got: %s", logged)
 		}
-		for _, secret := range []string{"secret-query-tok", "secret-api-key", ownerToken, "secret-plex-tok", "/api/users/7", "token=", "key="} {
+		for _, secret := range []string{"secret-query-tok", "secret-api-key", ownerToken, "/api/users/7", "token=", "key="} {
 			if strings.Contains(logged, secret) {
 				t.Fatalf("log leaked sensitive or raw value %q: %s", secret, logged)
 			}
@@ -111,4 +112,32 @@ func TestRequestDebugLog(t *testing.T) {
 			t.Fatalf("expected non-owner request not to emit admin: request log, got: %s", buf.String())
 		}
 	})
+}
+
+// A Debug-accepting handler (the console buffer's shape) must not make the
+// middleware record or time requests while the configured level is above
+// Debug: debuggate is closed.
+func TestRequestDebugLogGate(t *testing.T) {
+	store := newStore(t, seededConfig)
+	var buf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	h := admin.NewHandler(admin.Deps{Config: store, Logger: logger, IsOwnerToken: storedOwner(store)})
+	t.Cleanup(func() { debuggate.Set(nil) })
+
+	do := func() string {
+		buf.Reset()
+		r := req(http.MethodGet, "/ether/api/users/7", "")
+		r.Header.Set("Authorization", "Bearer "+ownerToken)
+		serve(h, r)
+		return buf.String()
+	}
+
+	debuggate.Set(func(context.Context) bool { return false })
+	if got := do(); strings.Contains(got, "admin: request") {
+		t.Fatalf("gate closed: owner request logged: %s", got)
+	}
+	debuggate.Set(func(context.Context) bool { return true })
+	if got := do(); !strings.Contains(got, "admin: request") {
+		t.Fatalf("gate open: owner request not logged: %s", got)
+	}
 }
