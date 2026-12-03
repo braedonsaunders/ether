@@ -22,6 +22,7 @@ import (
 //
 // Endpoints used:
 //
+//	GET    /torrents                    offset=, limit=   -> [{id, hash, status}], X-Total-Count
 //	POST   /torrents/addMagnet          form magnet=      -> {id, uri}
 //	GET    /torrents/info/{id}                            -> {status, files[{id,path,bytes,selected}], links[]}
 //	POST   /torrents/selectFiles/{id}   form files=1,2    -> 204
@@ -175,6 +176,112 @@ func (p *realDebrid) listTorrents(ctx context.Context) ([]rdListItem, error) {
 	var items []rdListItem
 	err := p.do(ctx, apiRequest{method: http.MethodGet, path: "/torrents", query: url.Values{"limit": {"100"}}}, &items)
 	return items, err
+}
+
+// ErrListIncomplete reports that an account's torrent list could not be
+// read in full. It never means the list is empty: a caller must not treat a
+// torrent as absent from an account it could not read.
+var ErrListIncomplete = errors.New("debrid: torrent list could not be read in full")
+
+// errListUnsettled is a read whose pages did not add up to one list.
+var errListUnsettled = errors.New("real-debrid: torrent list changed or could not be counted while it was read")
+
+// rdListPage is the largest page Real-Debrid documents for GET /torrents.
+const rdListPage = 5000
+
+// listAll reads the account's whole torrent list (newest first), one page
+// at a time, each page through the account's pacer like any other call.
+// Every page must report the same total in X-Total-Count. Each page after
+// the first starts on the last row already read and must begin with it,
+// and after the last page the first row is read again and must be the
+// same with the same total, so the pages belong to one list. The ids read
+// must be distinct and not blank, and as many as the total. A read that
+// does not add up is not tried again in the same run, and nor is any other
+// failure (transport, authentication, a rate limit, a pacer refusal); the
+// error wraps ErrListIncomplete.
+func (p *realDebrid) listAll(ctx context.Context) ([]rdListItem, error) {
+	items, err := p.listPages(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrListIncomplete, err)
+	}
+	return items, nil
+}
+
+// listPages makes the paged read for listAll.
+func (p *realDebrid) listPages(ctx context.Context) ([]rdListItem, error) {
+	page, total, err := p.listPage(ctx, 0, rdListPage)
+	if err != nil {
+		return nil, err
+	}
+	out, read, pages := page, len(page), 1
+	for len(page) == rdListPage && read < total {
+		last := page[len(page)-1]
+		var n int
+		if page, n, err = p.listPage(ctx, read-1, rdListPage); err != nil {
+			return nil, err
+		}
+		if n != total || len(page) == 0 || !sameListRow(page[0], last) {
+			return nil, errListUnsettled
+		}
+		out = append(out, page[1:]...)
+		read += len(page) - 1
+		pages++
+	}
+	if pages > 1 {
+		head, n, err := p.listPage(ctx, 0, 1)
+		if err != nil {
+			return nil, err
+		}
+		if n != total || len(head) != 1 || !sameListRow(head[0], out[0]) {
+			return nil, errListUnsettled
+		}
+	}
+	// The page overlap is already dropped: any other repeated or blank id
+	// is a list that does not add up.
+	seen := make(map[string]bool, len(out))
+	for _, it := range out {
+		if strings.TrimSpace(it.ID) == "" || seen[it.ID] {
+			return nil, errListUnsettled
+		}
+		seen[it.ID] = true
+	}
+	if len(out) != total {
+		return nil, errListUnsettled
+	}
+	return out, nil
+}
+
+// sameListRow reports whether a row read twice is the same torrent: the
+// same id with the same hash.
+func sameListRow(a, b rdListItem) bool {
+	hash := func(h string) string {
+		if n := normalizeBareHash(h); n != "" {
+			return n
+		}
+		return strings.ToLower(strings.TrimSpace(h))
+	}
+	return a.ID == b.ID && hash(a.Hash) == hash(b.Hash)
+}
+
+// listPage reads up to limit rows from offset, and the total the reply
+// reports. A reply without exactly one valid X-Total-Count, or a 200 whose
+// body is not an array, is unsettled; HTTP 204 is an empty page.
+func (p *realDebrid) listPage(ctx context.Context, offset, limit int) ([]rdListItem, int, error) {
+	var page []rdListItem
+	var reply apiReply
+	query := url.Values{"offset": {strconv.Itoa(offset)}, "limit": {strconv.Itoa(limit)}}
+	if err := p.do(ctx, apiRequest{method: http.MethodGet, path: "/torrents", query: query, reply: &reply}, &page); err != nil {
+		return nil, 0, err
+	}
+	counts := reply.header.Values("X-Total-Count")
+	if len(counts) != 1 {
+		return nil, 0, errListUnsettled
+	}
+	total, err := strconv.Atoi(strings.TrimSpace(counts[0]))
+	if err != nil || total < 0 || (page == nil && reply.status != http.StatusNoContent) {
+		return nil, 0, errListUnsettled
+	}
+	return page, total, nil
 }
 
 // Find looks the hash up in the account's most recent torrents.
