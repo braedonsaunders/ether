@@ -189,6 +189,15 @@ func (b *breaker) connFailureProbe(id uint64, err error) time.Duration {
 // 430, or BODY) proves the path that a probe dial just opened. It does not
 // forgive command failures on sockets that were already up.
 func (b *breaker) connectOK() {
+	b.connectOKProbe(0)
+}
+
+// connectOKProbe is connectOK for a socket that may hold the recovery
+// reservation id. A non-zero id that is no longer the current reservation
+// (cleared by another completed command, or superseded by a newer probe) is a
+// no-op, so a late success cannot clear a newer probe's reservation. The check
+// and the clear share one lock hold. id 0 clears unconditionally.
+func (b *breaker) connectOKProbe(id uint64) {
 	var notify bool
 	var trans bool
 	var prevState, curState string
@@ -203,6 +212,9 @@ func (b *breaker) connectOK() {
 	}()
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if id != 0 && b.networkProbe != id {
+		return
+	}
 	var prevErr string
 	prevState, prevErr = b.reportedLocked()
 	b.connectFailures = 0

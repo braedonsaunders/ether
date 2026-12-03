@@ -335,3 +335,36 @@ func TestAddrPlanPrefersIPv4HeadStart(t *testing.T) {
 		t.Fatalf("preferredIP = %v, want %v", got, v6)
 	}
 }
+
+// With seven IPv4 records and one IPv6 record the capped race list holds five
+// IPv4 addresses. When only the seventh IPv4 address is reachable, the tcp4
+// fallback must still find it after the capped ones were tried.
+func TestAddrPlanIPv4FallbackReachesAddressBeyondRaceCap(t *testing.T) {
+	var recs []netip.Addr
+	for i := 20; i < 27; i++ {
+		recs = append(recs, netip.MustParseAddr(fmt.Sprintf("192.0.2.%d", i)))
+	}
+	recs = append(recs, netip.MustParseAddr("2607:bc40:102::1"))
+	reachable := recs[6]
+
+	ap := newAddrPlan("aunews.example.com", 563, true)
+	ap.lookup = func(context.Context, string) ([]netip.Addr, error) { return recs, nil }
+	ap.dial = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, _, _ := net.SplitHostPort(addr)
+		if host != reachable.String() {
+			return nil, errors.New("unreachable")
+		}
+		c1, c2 := net.Pipe()
+		_ = c2.Close()
+		return c1, nil
+	}
+	ctx := withTriedIPv4(context.Background())
+	if _, err := ap.dialContext(ctx, "tcp", "aunews.example.com:563"); err == nil {
+		t.Fatal("first dial reached the seventh address; the cap no longer applies")
+	}
+	conn, err := ap.dialContext(ctx, "tcp4", "aunews.example.com:563")
+	if err != nil {
+		t.Fatalf("tcp4 fallback missed the reachable IPv4 address: %v", err)
+	}
+	_ = conn.Close()
+}

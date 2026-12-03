@@ -716,3 +716,93 @@ func TestProbeDateServiceAndAuthRepliesFailProbe(t *testing.T) {
 		})
 	}
 }
+
+// A warm probe's DATE that completes after another command already cleared
+// its reservation, and after a newer probe was reserved, must not clear that
+// newer reservation.
+func TestLateWarmSuccessDoesNotClearNewerProbe(t *testing.T) {
+	s := nntptest.Start(t, nntptest.Options{})
+	dateEntered := make(chan struct{}, 1)
+	releaseDate := make(chan struct{})
+	s.SetFault(func(cmd, _ string) nntptest.Fault {
+		if cmd == "DATE" {
+			select {
+			case dateEntered <- struct{}{}:
+			default:
+			}
+			<-releaseDate
+		}
+		return nntptest.Fault{}
+	})
+	f := newFetcher(t, []config.UsenetProvider{s.Provider("p", 4)}, Options{
+		BackoffMin: 20 * time.Millisecond, BackoffMax: 20 * time.Millisecond,
+		FailThreshold: 2, MinIdle: -1, Retries: -1,
+	})
+	p := f.pools[0]
+	openConnectBackoff(p)
+	p.minIdle.Store(2)
+	time.Sleep(30 * time.Millisecond)
+	p.maintainFloor()
+	select {
+	case <-dateEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("warm probe never reached DATE")
+	}
+	if !probeReserved(p) {
+		t.Fatal("warm probe holds no reservation")
+	}
+	p.brk.connectOK() // an idle STAT succeeds and clears the warm probe's reservation
+	openConnectBackoff(p)
+	time.Sleep(30 * time.Millisecond)
+	id2, err := p.brk.admit() // a second probe is now pending
+	if id2 == 0 || err != nil {
+		t.Fatalf("second probe %v %v", id2, err)
+	}
+
+	close(releaseDate) // the stalled warm DATE now succeeds
+	waitWarmIdle(t, p)
+	if !probeReserved(p) {
+		t.Fatal("late warm success cleared the newer probe's reservation")
+	}
+	if id, err := p.brk.admit(); id != 0 || !errors.Is(err, ErrProviderBackoff) {
+		t.Fatalf("dial admitted while the second probe is pending: %v %v", id, err)
+	}
+}
+
+// A request probe that fails below FailThreshold must still renew the
+// cooldown and must not leave its socket idle.
+func TestFailedRequestProbeRenewsCooldownAndDiscardsSocket(t *testing.T) {
+	s := nntptest.Start(t, nntptest.Options{})
+	addSeg(t, s, "a@x", []byte("alpha"))
+	s.SetFault(func(cmd, _ string) nntptest.Fault {
+		if cmd == "STAT" {
+			return nntptest.Fault{Code: 502, Text: "service unavailable"}
+		}
+		return nntptest.Fault{}
+	})
+	f := newFetcher(t, []config.UsenetProvider{s.Provider("p", 4)}, Options{
+		BackoffMin: time.Hour, BackoffMax: time.Hour,
+		FailThreshold: 2, MinIdle: -1, Retries: -1,
+	})
+	p := f.pools[0]
+	openConnectBackoff(p)
+	p.brk.mu.Lock()
+	p.brk.connectUntil = time.Now().Add(-time.Second) // cooldown expired
+	p.brk.mu.Unlock()
+
+	if _, err := f.Stat(context.Background(), "a@x"); err == nil {
+		t.Fatal("STAT returning 502 succeeded")
+	}
+	p.mu.Lock()
+	idle := len(p.idle)
+	p.mu.Unlock()
+	if idle != 0 {
+		t.Fatalf("failed probe socket returned to idle (%d idle)", idle)
+	}
+	if probeReserved(p) {
+		t.Fatal("failed probe left its reservation")
+	}
+	if id, err := p.brk.admit(); id != 0 || !errors.Is(err, ErrProviderBackoff) {
+		t.Fatalf("dial admitted after a failed probe with no renewed cooldown: %v %v", id, err)
+	}
+}

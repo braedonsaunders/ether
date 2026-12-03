@@ -693,7 +693,7 @@ func (p *pool) warmLoop() {
 				p.mu.Unlock()
 				return
 			}
-			p.brk.connectOK()
+			p.brk.connectOKProbe(probe)
 		}
 		c.recoveryProbe = 0 // proven; put must not release a later reservation
 		p.bgRedials.Add(1)
@@ -871,8 +871,16 @@ func (p *pool) withConn(ctx context.Context, prio core.Priority, fn func(*Conn) 
 		// Before put releases a connect probe. A completed command, including
 		// a 430, is what re-opens concurrent dials; the dial alone does not.
 		if err == nil || errors.Is(err, ErrNoSuchArticle) {
-			p.brk.connectOK()
+			p.brk.connectOKProbe(c.recoveryProbe)
 			c.recoveryProbe = 0
+		} else if c.recoveryProbe != 0 && ctxErr(ctx) == nil &&
+			!errors.Is(err, ErrInvalidMessageID) && !errors.Is(err, core.ErrBudgetExhausted) {
+			// A failed probe must not return its socket to idle with the
+			// cooldown unrenewed: close it and record the cooldown, which
+			// releases the reservation in the same lock hold, before put
+			// frees the slot for another dial.
+			_ = c.Close()
+			p.brk.connFailureProbe(c.recoveryProbe, err)
 		}
 		p.put(c, prio)
 		if err == nil {
@@ -1023,7 +1031,7 @@ func (p *pool) warm(ctx context.Context, n int) error {
 					ready <- acquired{err: cmdErr}
 					return
 				}
-				p.brk.connectOK()
+				p.brk.connectOKProbe(c.recoveryProbe)
 				c.recoveryProbe = 0
 			}
 			ready <- acquired{c: c, err: err}

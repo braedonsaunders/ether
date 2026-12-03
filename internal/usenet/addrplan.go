@@ -200,10 +200,11 @@ func (ap *addrPlan) dialContext(ctx context.Context, network, _ string) (net.Con
 	}
 	if network == "tcp4" || network == "tcp6" {
 		wantV4 := network == "tcp4"
-		cands = ap.filterFamily(cands, wantV4)
+		var skip func(netip.Addr) bool
 		if wantV4 {
-			cands = slices.DeleteFunc(cands, func(ip netip.Addr) bool { return wasTriedIPv4(ctx, ip) })
+			skip = func(ip netip.Addr) bool { return wasTriedIPv4(ctx, ip) }
 		}
+		cands = ap.filterFamily(cands, wantV4, skip)
 		if len(cands) == 0 {
 			return nil, &net.DNSError{Err: "no suitable address found", Name: ap.host, IsNotFound: true}
 		}
@@ -226,10 +227,14 @@ func (ap *addrPlan) dialAddr(ctx context.Context, network string, ip netip.Addr,
 	return ap.dial(ctx, network, net.JoinHostPort(ip.String(), portStr))
 }
 
-func (ap *addrPlan) filterFamily(cands []netip.Addr, wantV4 bool) []netip.Addr {
+// filterFamily keeps the candidates of one family, dropping any that skip
+// reports. When none remain it falls back to the full record set, applying
+// skip before the race cap so already-tried records cannot crowd out an
+// untried one beyond the cap.
+func (ap *addrPlan) filterFamily(cands []netip.Addr, wantV4 bool, skip func(netip.Addr) bool) []netip.Addr {
 	var filtered []netip.Addr
 	for _, ip := range cands {
-		if ip.Is4() == wantV4 {
+		if ip.Is4() == wantV4 && (skip == nil || !skip(ip)) {
 			filtered = append(filtered, ip)
 		}
 	}
@@ -239,7 +244,7 @@ func (ap *addrPlan) filterFamily(cands []netip.Addr, wantV4 bool) []netip.Addr {
 	ap.mu.Lock()
 	defer ap.mu.Unlock()
 	for _, ip := range ap.addrs {
-		if ip.Is4() == wantV4 {
+		if ip.Is4() == wantV4 && (skip == nil || !skip(ip)) {
 			filtered = append(filtered, ip)
 			if len(filtered) >= addrMaxRaceCandidates {
 				break
