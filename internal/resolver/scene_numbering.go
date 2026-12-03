@@ -64,6 +64,10 @@ func (s *Service) explicitNumberedRequest(ctx context.Context, req core.SearchRe
 func (s *Service) searchWithNumbering(ctx context.Context, req *core.SearchRequest, fresh bool) ([]core.Release, bool, error) {
 	ctx, gather, owner := core.WithSearchGather(ctx)
 	results, cached, err := s.searchNumbered(ctx, req, fresh)
+	if err == nil {
+		// Inside the gather: the later-season queries are part of this search.
+		results = s.addSeasonSplit(ctx, *req, results, fresh)
+	}
 	if owner && err == nil {
 		s.finishSearch(ctx, *req, results, gather)
 	}

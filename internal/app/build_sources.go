@@ -249,6 +249,21 @@ func (a *App) buildSources(ctx context.Context, cfg config.Config) error {
 			}
 			return sceneNumbers.Lookup(ctx, req, func() (core.EpisodeLayout, error) { return a.catalog.ReleaseEpisodeLayout(ctx, show) })
 		}
+	}, SeasonSplit: func(ctx context.Context, req core.SearchRequest) (core.SeasonSplit, bool, error) {
+		if a.episodeorder == nil {
+			return core.SeasonSplit{}, false, nil
+		}
+		show := core.ShowKey(req.IDs.TMDB)
+		// An owner who chose a release numbering keeps exactly that one.
+		pref, err := a.episodeorder.ReleasePreference(ctx, show)
+		if err != nil || pref.Mode != "automatic" {
+			return core.SeasonSplit{}, false, err
+		}
+		layout, err := a.catalog.ReleaseEpisodeLayout(ctx, show)
+		if err != nil {
+			return core.SeasonSplit{}, false, err
+		}
+		return a.episodeorder.SeasonSplit(ctx, show, req.Season, req.Episode, layout)
 	}, EpisodeIdentity: a.catalog.EpisodeIdentity, SpecialTitles: a.cachedSpecialTitles, Now: parityClock(), SearchObserved: a.observeSearch, Discovered: a.discoveredReleases, Observed: a.observeRelease, Invalidated: a.invalidateRelease, SeriesYearConflict: a.seriesYearConflict, ReleaseTitleIDs: releaseTitleIDs, VerifyTitleIDs: verifyTitleIDs, SeriesNamesake: a.seriesNamesake, AnimeCour: animeCour, AnimeIDs: animeIDs, LibraryProfiles: a.libProfiles, UsenetServing: usenetServing, Logger: log.With("component", "resolver")})
 	a.resolver.SetSourceSignals(a.debrid)
 	a.closers = append(a.closers, func() { a.resolver.Close() })
