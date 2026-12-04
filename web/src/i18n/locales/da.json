@@ -727,7 +727,6 @@
   "m_0210ad33fe9a44": "Slå MDBList til under {link} for at forbinde denne seers konto.",
   "m_0210bda2e03919": "Håndtering af torrents",
   "m_0210fc0672f52c": "Bedste udgivelse pr. afsnit",
-  "m_02118943fb86b0": "Titler, der nu kan afspilles her.",
   "m_02120aa5bc0791": "I dette bibliotek",
   "m_0212faee0e358e": "Instrueret af Stanley Kubrick",
   "m_0213959961d04a": "Newznab (Usenet)",
@@ -2788,7 +2787,6 @@
   "m_07d33087caf8f1": "Tilsidesættelse",
   "m_07d3fcc2c395db": "Ingen Usenet-downloads i denne periode",
   "m_07d4243a5a1f2c": "Læser siden…",
-  "m_07d6f72ab8ac44": "Indbyggede rækker, dine samlinger og plugin-rækker, der passer til denne side. Vælg en for at sætte den op.",
   "m_07d727ef1b2695": "Udbyder {number}",
   "m_07d7cbede167f9": "Brug kildestandard (fra)",
   "m_07d8c63549c0e2": "Premiere på den senest sendte almindelige sæson (tv-serier)",
@@ -11440,5 +11438,23 @@
   "m_1ffeff26ceb1db": {
     "one": "{count} skabelon",
     "other": "{count} skabeloner"
-  }
+  },
+  "m_012745aea3c6a6": "Film, der kommer i biografen eller på streaming i de næste par måneder, hvis nogen matcher dine filtre.",
+  "m_042c3c8313132e": "Serier med et afsnit, der sendes i dag eller i denne uge, hvis nogen passer til den periode, du har valgt.",
+  "m_07033b5932599a": "De nyeste film og serier efter udgivelsesdato, når nok nye titler matcher dine filtre.",
+  "m_078092365ddf5a": "Film, der blev afspilningsklare på denne server i den valgte periode, med de nyest tilgængelige først, hvis de stadig er tilgængelige.",
+  "m_132615be88957e": "De seneste tilføjelser til dine biblioteker, hvis der er nogen.",
+  "m_199060acfda9b6": "Afsnit, der blev afspilningsklare på denne server i den valgte periode, med de nyest tilgængelige først, hvis de stadig er tilgængelige.",
+  "m_1cfc3301614558": "Serier, du er ajour med, som har en ny sæson, du endnu ikke er begyndt på, hvis der er nogen.",
+  "m_19e5e4cbef46a5": "Blev afspilningsklar inden for de seneste",
+  "m_08cf112868984d": "2 uger",
+  "m_13dfc757ae2734": "1 måned",
+  "m_18700af6c65bb5": "2 måneder",
+  "m_147e68b4e101f0": "3 måneder",
+  "m_1631ee8fb39e70": "Nyt og værd at se",
+  "m_0049ad8b0eddec": "Ether udfylder de indbyggede rækker automatisk. Vælg en række, eller tilføj en af dine samlinger.",
+  "m_04153c8e5b7c11": "Rækkens indstillinger er {settings}",
+  "m_11cf29c0945ca0": "Det er dine samlinger. Rediger dem under Samlinger.",
+  "m_13c99bb3e74147": "Ether udfylder denne række. Hvis du selv vil bestemme indholdet, kan du {link} og tilføje den i stedet.",
+  "m_108fbd66b1aeda": "oprette en samling"
 }

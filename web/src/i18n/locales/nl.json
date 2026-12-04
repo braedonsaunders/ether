@@ -727,7 +727,6 @@
   "m_0210ad33fe9a44": "Schakel MDBList in bij {link} om het account van deze kijker te verbinden.",
   "m_0210bda2e03919": "Torrentafhandeling",
   "m_0210fc0672f52c": "Beste release per aflevering",
-  "m_02118943fb86b0": "Titels die je hier nu kunt afspelen.",
   "m_02120aa5bc0791": "In deze bibliotheek",
   "m_0212faee0e358e": "Geregisseerd door Stanley Kubrick",
   "m_0213959961d04a": "Newznab (Usenet)",
@@ -2788,7 +2787,6 @@
   "m_07d33087caf8f1": "Overschrijving",
   "m_07d3fcc2c395db": "Geen Usenet-downloads in deze periode",
   "m_07d4243a5a1f2c": "Pagina wordt gelezen…",
-  "m_07d6f72ab8ac44": "Ingebouwde rijen, je collecties en plug-inrijen die op deze pagina passen. Kies er een om die in te stellen.",
   "m_07d727ef1b2695": "Provider {number}",
   "m_07d7cbede167f9": "Bron (uit)",
   "m_07d8c63549c0e2": "Première van het laatst uitgezonden reguliere seizoen (tv-series)",
@@ -11440,5 +11438,23 @@
   "m_1ffeff26ceb1db": {
     "one": "{count} sjabloon",
     "other": "{count} sjablonen"
-  }
+  },
+  "m_012745aea3c6a6": "Films die in de komende maanden in de bioscoop of op streamingdiensten verschijnen, als ze aan je filters voldoen.",
+  "m_042c3c8313132e": "Series met een aflevering die vandaag of deze week wordt uitgezonden, als die in de gekozen periode valt.",
+  "m_07033b5932599a": "De nieuwste films en series op releasedatum, als genoeg recente titels aan je filters voldoen.",
+  "m_078092365ddf5a": "Films die in de gekozen periode op deze server afspeelbaar zijn geworden en nog beschikbaar zijn, met de nieuwste eerst.",
+  "m_132615be88957e": "De nieuwste toevoegingen aan je bibliotheken, als die er zijn.",
+  "m_199060acfda9b6": "Afleveringen die in de gekozen periode op deze server afspeelbaar zijn geworden en nog beschikbaar zijn, met de nieuwste eerst.",
+  "m_1cfc3301614558": "Series waarvan je bij bent en het nieuwe seizoen nog niet hebt gestart, als die er zijn.",
+  "m_19e5e4cbef46a5": "Afspeelbaar geworden in de afgelopen",
+  "m_08cf112868984d": "2 weken",
+  "m_13dfc757ae2734": "1 maand",
+  "m_18700af6c65bb5": "2 maanden",
+  "m_147e68b4e101f0": "3 maanden",
+  "m_1631ee8fb39e70": "Nieuw en de moeite waard",
+  "m_0049ad8b0eddec": "Ether vult ingebouwde rijen automatisch. Kies een rij of voeg een van je collecties toe.",
+  "m_04153c8e5b7c11": "De instellingen van deze rij zijn {settings}",
+  "m_11cf29c0945ca0": "Dit zijn je collecties. Bewerk ze in Collecties.",
+  "m_13c99bb3e74147": "Ether vult deze rij. Wil je zelf alles bepalen, dan kun je {link} en die in plaats daarvan toevoegen.",
+  "m_108fbd66b1aeda": "een collectie maken"
 }

@@ -142,6 +142,7 @@ func plainParams(src core.RowSource) bool {
 		case k == "count", k == "collection", k == "shelf":
 		case k == "window" && src.Kind == KindTrending && v == "week":
 		case k == "window" && src.Kind == KindAiringToday && v == "day":
+		case k == "window" && isAvailabilityKind(src.Kind):
 		default:
 			return false
 		}
@@ -250,7 +251,7 @@ func compilePage(p core.RowPage, saved bool, viewer int64, libs map[core.Library
 		}
 		if plain && pl.bySrc[skey] == nil {
 			pl.bySrc[skey] = r
-		} else {
+		} else if !isAvailabilityKind(row.Source.Kind) {
 			r.Derived = true
 			pl.derived = append(pl.derived, r)
 		}
@@ -279,6 +280,9 @@ func fmtAtoi(s string) (int, error) {
 // for, from its hub id ("home.rabcdefgh@2" → "rabcdefgh", 2).
 func pageRowID(hubID string) (string, core.LibraryID, bool) {
 	stem := hubStem(hubID)
+	if isAvailabilityHub(hubID) {
+		stem = hubID[strings.LastIndexByte(hubID, '.')+1:]
+	}
 	id, lib, _ := strings.Cut(stem, "@")
 	if !core.ValidRowID(id) {
 		return "", 0, false

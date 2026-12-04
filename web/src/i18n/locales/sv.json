@@ -727,7 +727,6 @@
   "m_0210ad33fe9a44": "Slå på MDBList under {link} för att ansluta den här tittarens konto.",
   "m_0210bda2e03919": "Torrenthantering",
   "m_0210fc0672f52c": "Bästa release per avsnitt",
-  "m_02118943fb86b0": "Titlar som nu kan spelas upp här.",
   "m_02120aa5bc0791": "I det här biblioteket",
   "m_0212faee0e358e": "Regisserad av Stanley Kubrick",
   "m_0213959961d04a": "Newznab (Usenet)",
@@ -2788,7 +2787,6 @@
   "m_07d33087caf8f1": "Åsidosättning",
   "m_07d3fcc2c395db": "Inga Usenet-nedladdningar under den här perioden",
   "m_07d4243a5a1f2c": "Läser sidan…",
-  "m_07d6f72ab8ac44": "Inbyggda rader, dina samlingar och rader från insticksprogram som passar sidan. Välj en för att konfigurera den.",
   "m_07d727ef1b2695": "Leverantör {number}",
   "m_07d7cbede167f9": "Källa (av)",
   "m_07d8c63549c0e2": "Premiär för den senast sända ordinarie säsongen (TV-serier)",
@@ -11440,5 +11438,23 @@
   "m_1ffeff26ceb1db": {
     "one": "{count} mall",
     "other": "{count} mallar"
-  }
+  },
+  "m_012745aea3c6a6": "Filmer som kommer på bio eller till streamingtjänster de närmaste månaderna, om några matchar dina filter.",
+  "m_042c3c8313132e": "Serier med ett avsnitt som sänds i dag eller den här veckan, om några matchar den period du väljer.",
+  "m_07033b5932599a": "De senaste filmerna och serierna efter premiärdatum, när tillräckligt många nya titlar matchar dina filter.",
+  "m_078092365ddf5a": "Filmer som blev spelbara på den här servern under vald period och fortfarande är tillgängliga, med de senaste först.",
+  "m_132615be88957e": "De senaste tilläggen till dina bibliotek, om det finns några.",
+  "m_199060acfda9b6": "Avsnitt som blev spelbara på den här servern under vald period och fortfarande är tillgängliga, med de senaste först.",
+  "m_1cfc3301614558": "Serier som du har kommit i kapp och som har en ny säsong du inte har börjat titta på, om det finns några.",
+  "m_19e5e4cbef46a5": "Blev spelbar under de senaste",
+  "m_08cf112868984d": "2 veckorna",
+  "m_13dfc757ae2734": "1 månaden",
+  "m_18700af6c65bb5": "2 månaderna",
+  "m_147e68b4e101f0": "3 månaderna",
+  "m_1631ee8fb39e70": "Nytt och sevärt",
+  "m_0049ad8b0eddec": "Ether fyller inbyggda rader automatiskt. Välj en rad eller lägg till en av dina samlingar.",
+  "m_04153c8e5b7c11": "Radens inställningar är {settings}",
+  "m_11cf29c0945ca0": "Det här är dina samlingar. Redigera dem under Samlingar.",
+  "m_13c99bb3e74147": "Ether fyller den här raden. Om du vill bestämma hela innehållet kan du {link} och lägga till den i stället.",
+  "m_108fbd66b1aeda": "skapa en samling"
 }

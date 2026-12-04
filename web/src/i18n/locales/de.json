@@ -727,7 +727,6 @@
   "m_0210ad33fe9a44": "Aktiviere MDBList unter {link}, um das Konto dieses Zuschauers zu verbinden.",
   "m_0210bda2e03919": "Torrent-Handhabung",
   "m_0210fc0672f52c": "Bestes Release pro Folge",
-  "m_02118943fb86b0": "Titel, die jetzt hier abgespielt werden können.",
   "m_02120aa5bc0791": "In dieser Bibliothek",
   "m_0212faee0e358e": "Regie: Stanley Kubrick",
   "m_0213959961d04a": "Newznab (Usenet)",
@@ -2788,7 +2787,6 @@
   "m_07d33087caf8f1": "Überschreibung",
   "m_07d3fcc2c395db": "Keine Usenet-Downloads in diesem Zeitraum",
   "m_07d4243a5a1f2c": "Seite wird gelesen…",
-  "m_07d6f72ab8ac44": "Integrierte Zeilen, Ihre Sammlungen und Plugin-Zeilen, die zu dieser Seite passen. Wählen Sie eines aus, um es einzurichten.",
   "m_07d727ef1b2695": "Anbieter {number}",
   "m_07d7cbede167f9": "Quellstandard verwenden (aus)",
   "m_07d8c63549c0e2": "Premiere der zuletzt ausgestrahlten regulären Staffel (Serien)",
@@ -11440,5 +11438,23 @@
   "m_1ffeff26ceb1db": {
     "one": "{count} Vorlage",
     "other": "{count} Vorlagen"
-  }
+  },
+  "m_012745aea3c6a6": "Filme, die in den nächsten Monaten ins Kino oder ins Streaming kommen, sofern sie zu deinen Filtern passen.",
+  "m_042c3c8313132e": "Serien mit einer Folge, die heute oder diese Woche ausgestrahlt wird, sofern der gewählte Zeitraum passt.",
+  "m_07033b5932599a": "Die neuesten Filme und Serien nach Veröffentlichungsdatum, wenn genug Neuerscheinungen zu deinen Filtern passen.",
+  "m_078092365ddf5a": "Filme, die im gewählten Zeitraum auf diesem Server abspielbar wurden und noch verfügbar sind, mit den neuesten zuerst.",
+  "m_132615be88957e": "Die neuesten Zugänge in deinen Bibliotheken, sofern es welche gibt.",
+  "m_199060acfda9b6": "Folgen, die im gewählten Zeitraum auf diesem Server abspielbar wurden und noch verfügbar sind, mit den neuesten zuerst.",
+  "m_1cfc3301614558": "Serien, bei denen du auf dem Laufenden bist und eine neue Staffel noch nicht begonnen hast, sofern es welche gibt.",
+  "m_19e5e4cbef46a5": "Abspielbar geworden in den letzten",
+  "m_08cf112868984d": "2 Wochen",
+  "m_13dfc757ae2734": "1 Monat",
+  "m_18700af6c65bb5": "2 Monaten",
+  "m_147e68b4e101f0": "3 Monaten",
+  "m_1631ee8fb39e70": "Neu und sehenswert",
+  "m_0049ad8b0eddec": "Ether füllt eingebaute Reihen automatisch. Wähle eine Reihe oder füge eine deiner Sammlungen hinzu.",
+  "m_04153c8e5b7c11": "Einstellungen für diese Reihe sind {settings}",
+  "m_11cf29c0945ca0": "Das sind deine Sammlungen. Du kannst sie unter Sammlungen bearbeiten.",
+  "m_13c99bb3e74147": "Ether füllt diese Reihe. Wenn du den Inhalt selbst bestimmen möchtest, kannst du {link} und sie stattdessen hinzufügen.",
+  "m_108fbd66b1aeda": "eine Sammlung erstellen"
 }

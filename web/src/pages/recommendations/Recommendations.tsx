@@ -255,11 +255,6 @@ function removedForEveryone(page: RowPage, rowId: string): boolean {
   );
 }
 
-function availabilityTitle(kind: string): string | undefined {
-  if (kind === "newly-available-movies") return t("Newly available movies");
-  if (kind === "newly-available-episodes") return t("Newly available episodes");
-}
-
 // ---------------------------------------------------------------- one row in the page
 
 interface DisplayRow {
@@ -817,14 +812,20 @@ export default function Recommendations() {
   const mode: PageMode = draft ? effectiveMode(draft, editingFor) : "personalized";
   const curated = mode === "curated";
   const isLibraryPage = Boolean(pageLibrary) || (pageKey ?? "").startsWith("library:");
-  const pageSources = useMemo(() => {
-    return sources.data?.sources.map((source) => {
-      const title = availabilityTitle(source.kind);
-      return title
-        ? { ...source, title, description: t("Titles that just became playable here.") }
-        : source;
-    });
-  }, [sources.data, locale]);
+  const pageSources = useMemo(
+    () =>
+      sources.data?.sources.map((source) => ({
+        ...source,
+        title: t(source.title),
+        description: t(source.description),
+        params: source.params?.map((param) => ({
+          ...param,
+          label: t(param.label),
+          choices: param.choices?.map((choice) => ({ ...choice, label: t(choice.label) })),
+        })),
+      })),
+    [sources.data, locale],
+  );
   const sourceByKind = useMemo(
     () => new Map((pageSources ?? []).map((source) => [source.kind, source])),
     [pageSources],

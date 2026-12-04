@@ -727,7 +727,6 @@
   "m_0210ad33fe9a44": "Bu izleyicinin hesabını bağlamak için {link} bölümünde MDBList'i açın.",
   "m_0210bda2e03919": "Torrent işleme",
   "m_0210fc0672f52c": "Bölüm başına en iyi sürüm",
-  "m_02118943fb86b0": "Artık burada oynatılabilen içerikler.",
   "m_02120aa5bc0791": "Bu kitaplığın içinde",
   "m_0212faee0e358e": "Stanley Kubrick'in yönettiği",
   "m_0213959961d04a": "Newznab (Usenet)",
@@ -2788,7 +2787,6 @@
   "m_07d33087caf8f1": "Geçersiz kıl",
   "m_07d3fcc2c395db": "Bu dönemde Usenet indirmesi yok",
   "m_07d4243a5a1f2c": "Sayfa okunuyor…",
-  "m_07d6f72ab8ac44": "Bu sayfaya uygun yerleşik satırlar, koleksiyonların ve eklenti satırları. Ayarlamak için birini seç.",
   "m_07d727ef1b2695": "Sağlayıcı {number}",
   "m_07d7cbede167f9": "Kaynak (kapalı)",
   "m_07d8c63549c0e2": "Yayınlanmış son normal sezonun prömiyeri (diziler)",
@@ -11428,5 +11426,23 @@
   "m_1ffeff26ceb1db": {
     "one": "{count} şablon",
     "other": "{count} şablon"
-  }
+  },
+  "m_012745aea3c6a6": "Önümüzdeki birkaç ay içinde sinemaya veya dijital platformlara gelecek filmlerden filtrelerinize uyanlar.",
+  "m_042c3c8313132e": "Bugün veya bu hafta bölümü yayınlanan dizilerden seçtiğiniz döneme uyanlar.",
+  "m_07033b5932599a": "Filtrelerinize uyan yeterli sayıda yeni yapım varsa yayın tarihine göre en yeni film ve diziler.",
+  "m_078092365ddf5a": "Seçtiğiniz dönemde bu sunucuda oynatılabilir hâle gelen ve hâlâ izlenebilen filmler, en yeniden başlayarak.",
+  "m_132615be88957e": "Varsa kitaplıklarınıza en son eklenen yapımlar.",
+  "m_199060acfda9b6": "Seçtiğiniz dönemde bu sunucuda oynatılabilir hâle gelen ve hâlâ izlenebilen bölümler, en yeniden başlayarak.",
+  "m_1cfc3301614558": "Takip ettiğiniz ve önceki sezonlarını izlediğiniz dizilerden henüz başlamadığınız yeni sezonu olanlar, varsa.",
+  "m_19e5e4cbef46a5": "Oynatılabilir olduğu süre",
+  "m_08cf112868984d": "2 hafta",
+  "m_13dfc757ae2734": "1 ay",
+  "m_18700af6c65bb5": "2 ay",
+  "m_147e68b4e101f0": "3 ay",
+  "m_1631ee8fb39e70": "Yeni ve dikkat çekenler",
+  "m_0049ad8b0eddec": "Ether hazır satırları otomatik doldurur. Bir satır seçin veya koleksiyonlarınızdan birini ekleyin.",
+  "m_04153c8e5b7c11": "Satır ayarları şunlardır: {settings}",
+  "m_11cf29c0945ca0": "Bunlar sizin koleksiyonlarınız. Koleksiyonlar bölümünde düzenleyebilirsiniz.",
+  "m_13c99bb3e74147": "Bu satırı Ether doldurur. İçeriğin tamamını kendiniz belirlemek için {link} ve bunun yerine onu ekleyin.",
+  "m_108fbd66b1aeda": "bir koleksiyon oluşturun"
 }

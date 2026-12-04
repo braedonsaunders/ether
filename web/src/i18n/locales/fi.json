@@ -727,7 +727,6 @@
   "m_0210ad33fe9a44": "Ota MDBList käyttöön kohdassa {link} yhdistääksesi tämän katsojan tilin.",
   "m_0210bda2e03919": "Torrentien käsittely",
   "m_0210fc0672f52c": "Paras julkaisu jaksoa kohden",
-  "m_02118943fb86b0": "Nimikkeet, joita voi nyt toistaa täällä.",
   "m_02120aa5bc0791": "Kirjaston sisällä",
   "m_0212faee0e358e": "Ohjaus Stanley Kubrick",
   "m_0213959961d04a": "Newznab (Usenet)",
@@ -2788,7 +2787,6 @@
   "m_07d33087caf8f1": "Ohitus",
   "m_07d3fcc2c395db": "Ei Usenet-latauksia tällä jaksolla",
   "m_07d4243a5a1f2c": "Luetaan sivua…",
-  "m_07d6f72ab8ac44": "Sisäänrakennetut rivit, kokoelmasi ja laajennusrivit, jotka sopivat tälle sivulle. Määritä se valitsemalla yksi.",
   "m_07d727ef1b2695": "Palveluntarjoaja {number}",
   "m_07d7cbede167f9": "Käytä oletuslähdettä (pois päältä)",
   "m_07d8c63549c0e2": "Viimeisimmän esitetyn tavallisen tuotantokauden ensi-ilta (TV-sarjat)",
@@ -11440,5 +11438,23 @@
   "m_1ffeff26ceb1db": {
     "one": "{count} malli",
     "other": "{count} mallia"
-  }
+  },
+  "m_012745aea3c6a6": "Elokuvat, jotka tulevat elokuvateattereihin tai suoratoistoon lähikuukausina ja sopivat suodattimiisi.",
+  "m_042c3c8313132e": "Sarjat, joista esitetään jakso tänään tai tällä viikolla, jos valitsemallesi ajalle on osumia.",
+  "m_07033b5932599a": "Uusimmat elokuvat ja sarjat julkaisupäivän mukaan, kun tarpeeksi tuoreita nimikkeitä vastaa suodattimiasi.",
+  "m_078092365ddf5a": "Valitsemanasi aikana tällä palvelimella katsottaviksi tulleet elokuvat, jotka ovat yhä saatavilla, uusimmat ensin.",
+  "m_132615be88957e": "Kirjastojesi uusimmat lisäykset, jos niitä on.",
+  "m_199060acfda9b6": "Valitsemanasi aikana tällä palvelimella katsottaviksi tulleet jaksot, jotka ovat yhä saatavilla, uusimmat ensin.",
+  "m_1cfc3301614558": "Loppuun katsomasi sarjat, joista on ilmestynyt uusi kausi, jota et ole aloittanut, jos sellaisia on.",
+  "m_19e5e4cbef46a5": "Tullut katsottavaksi viimeisen",
+  "m_08cf112868984d": "2 viikon aikana",
+  "m_13dfc757ae2734": "1 kuukauden aikana",
+  "m_18700af6c65bb5": "2 kuukauden aikana",
+  "m_147e68b4e101f0": "3 kuukauden aikana",
+  "m_1631ee8fb39e70": "Uutta ja katsomisen arvoista",
+  "m_0049ad8b0eddec": "Ether täyttää valmiit rivit automaattisesti. Valitse rivi tai lisää oma kokoelmasi.",
+  "m_04153c8e5b7c11": "Rivin asetukset ovat {settings}",
+  "m_11cf29c0945ca0": "Nämä ovat omia kokoelmiasi. Muokkaa niitä Kokoelmat-osiossa.",
+  "m_13c99bb3e74147": "Ether täyttää tämän rivin. Jos haluat päättää sisällöstä itse, {link} ja lisää se sen sijaan.",
+  "m_108fbd66b1aeda": "luo kokoelma"
 }

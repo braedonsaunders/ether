@@ -2052,6 +2052,26 @@ successful chart during temporary outages. Catalog settings show freshness;
 charts older than seven days are not advertised as current. Owner/viewer Home
 Designer placements still override defaults.
 
+Use the **+** picker in Recommendations to add a built-in row or one of
+your collections. Ether fills built-in rows from the source shown in
+**What fills it**. Use the settings there to narrow the results, or create
+and edit a collection in **Collections** for full control over the row.
+
+- **New & Noteworthy** uses recent release dates for movies and shows.
+  **Recently Added** uses the dates titles were added to your libraries.
+- **Newly available movies** and **Newly available episodes** show titles
+  that became playable on this server, newest first. In **What fills it**,
+  set **Became playable in the last** to 2 weeks, 1 month, 2 months or
+  3 months. Existing and new rows default to 2 months. An older release
+  can appear if it only recently became playable here, and a title drops
+  out once its available release fails a recheck or ages out of the window.
+  The row is empty when there are no matching titles the viewer can see.
+- **New Seasons of Your Shows** shows recent seasons you haven’t started
+  from shows you’ve mostly caught up on. **Airing** shows series with an
+  episode airing today or this week, depending on the selected window.
+  **Upcoming** shows movies coming to cinemas or streaming in the next
+  few months.
+
 Discovery rows stay stable during a browsing visit, including watched-state
 changes. A new client session or five minutes without browsing starts a fresh
 selection. Clients that do not send a session identifier use the idle boundary;

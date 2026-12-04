@@ -40,7 +40,7 @@ func (a *App) newRowViews(protocol core.Protocol, rows *experience.RowsService, 
 func (a *App) velaHomeRowsRevision(ctx context.Context, viewer *core.User) string {
 	rev := ""
 	if a.availability != nil {
-		rev = a.availability.HomeRowsRevision(ctx)
+		rev = a.availability.HomeRowsRevision(ctx, a.homeAvailabilityWindows(ctx, viewer))
 	}
 	if a.livetv != nil && a.cfg.Read().LiveTV.AppsOffered() {
 		rev += "." + a.livetv.HomeOnNowRevision(core.WithLiveApp(ctx, "vela"), viewer)

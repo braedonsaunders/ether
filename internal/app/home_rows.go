@@ -3,8 +3,10 @@ package app
 import (
 	"context"
 
+	"github.com/braedonsaunders/ether/internal/availability"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/experience"
+	"github.com/braedonsaunders/ether/internal/personalize"
 )
 
 func (a *App) extraHomeRows(ctx context.Context, u *core.User, hc core.HubContext, section string, limit int) []core.Hub {
@@ -46,5 +48,35 @@ func (a *App) newlyAvailableHomeHubs(ctx context.Context, viewer *core.User, lim
 		return nil, nil
 	}
 	ctx = core.WithCatalogViewer(ctx, viewer)
-	return experience.SelectAvailabilityRows(ctx, viewer, limit, a.availability.Hubs, a.personalize.FilterRecommendations), nil
+	windows := a.homeAvailabilityWindows(ctx, viewer)
+	return experience.SelectAvailabilityRows(ctx, viewer, limit, func(ctx context.Context, fetch int) []core.Hub {
+		return a.availability.Hubs(ctx, fetch, windows)
+	}, a.personalize.FilterRecommendations), nil
+}
+
+func (a *App) homeAvailabilityWindows(ctx context.Context, viewer *core.User) []availability.HomeWindow {
+	rows := a.personalize.AvailabilityRows(ctx, viewer)
+	var windows []availability.HomeWindow
+	for _, media := range []core.MediaType{core.TypeMovie, core.TypeEpisode} {
+		kind := personalize.KindNewlyAvailMovies
+		if media == core.TypeEpisode {
+			kind = personalize.KindNewlyAvailEpisodes
+		}
+		first := true
+		for _, row := range rows {
+			if row.Source.Kind != kind {
+				continue
+			}
+			window := availability.HomeWindow{Media: media, Window: row.Source.Param("window", "2-months")}
+			if !first {
+				window.RowID = row.ID
+			}
+			windows = append(windows, window)
+			first = false
+		}
+		if first {
+			windows = append(windows, availability.HomeWindow{Media: media, Window: "2-months"})
+		}
+	}
+	return windows
 }

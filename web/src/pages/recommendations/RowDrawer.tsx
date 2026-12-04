@@ -24,7 +24,7 @@ import { ChipGroup, Segmented } from "../../components/fields";
 import { SubtabNav } from "../../components/layout";
 import { ToolbarPicker } from "../../components/ToolbarPicker";
 import { viewerName } from "../../components/pickers";
-import { t, tn } from "../../i18n";
+import { t, tn, tx } from "../../i18n";
 import { useLocale } from "../../i18n/react";
 import { api, errorMessage, isAbort } from "../../lib/api";
 import type { Device, Viewer } from "../../lib/contract";
@@ -249,6 +249,10 @@ function entriesFor(
   return out;
 }
 
+function isBuiltInRow(source: PageSource): boolean {
+  return source.group !== "collections" && source.group !== "plugins" && !source.plugin;
+}
+
 function PickButton({
   entry: e,
   heading,
@@ -260,6 +264,8 @@ function PickButton({
   pluginGroup: boolean;
   onPick: (s: PageSource, params: Record<string, string>) => void;
 }) {
+  const { locale } = useLocale();
+  const settings = isBuiltInRow(e.source) ? e.source.params?.map((p) => p.label) : undefined;
   return (
     <>
       {heading ? (
@@ -285,6 +291,14 @@ function PickButton({
           {pluginGroup && e.source.plugin && !e.description.includes(e.source.plugin)
             ? `${e.source.plugin} · ${e.description}`
             : e.description}
+          {settings?.length ? (
+            <>
+              {" · "}
+              {t("Row settings are {settings}", {
+                settings: new Intl.ListFormat(locale).format(settings),
+              })}
+            </>
+          ) : null}
         </span>
       </button>
     </>
@@ -343,9 +357,7 @@ function SourcePicker({
       <div>
         <h3 className="text-base font-semibold text-fg">{t("What fills this row?")}</h3>
         <p className="text-sm text-fg-muted">
-          {t(
-            "Built-in rows, your collections and plugin rows that fit this page. Pick one to set it up.",
-          )}
+          {t("Ether fills built-in rows automatically. Pick a row or add one of your collections.")}
         </p>
       </div>
       {sources.some((source) => source.unavailable === "metadata_source_unavailable") ? (
@@ -376,6 +388,11 @@ function SourcePicker({
             <h4 className="mb-1 text-xs font-semibold uppercase tracking-wider text-fg-subtle">
               {g.label}
             </h4>
+            {g.group === "collections" ? (
+              <p className="mb-1 text-xs text-fg-muted">
+                {t("These are your collections. Edit them in Collections.")}
+              </p>
+            ) : null}
             <div className="grid items-start gap-x-4 gap-y-0.5 sm:grid-cols-2">
               {g.group === "collections" && canCollect ? (
                 <Link
@@ -2197,6 +2214,23 @@ export function RowDrawer({
                     ) : null}
                   </span>
                 </Line>
+                {source && isBuiltInRow(source) ? (
+                  <p className="text-xs text-fg-muted">
+                    {tx(
+                      "Ether fills this row. For full control over what’s in it, {link} and add it instead.",
+                      {
+                        link: (
+                          <Link
+                            to={newCollectionLink(ctx.pageKey)}
+                            className="font-medium text-primary hover:underline"
+                          >
+                            {t("make a collection")}
+                          </Link>
+                        ),
+                      },
+                    )}
+                  </p>
+                ) : null}
                 {source
                   ? visibleParams
                       .filter(

@@ -241,7 +241,7 @@ func TestDiscoverySnapshotRecentOperations(t *testing.T) {
 		t.Fatalf("prioritize copies=%d", copies)
 	}
 	copies = 0
-	if got := x.s.Hubs(t.Context(), 10); len(got) != 1 || len(got[0].Items) != 1 || got[0].Items[0].Key != title.Key {
+	if got := x.s.Hubs(t.Context(), 10, []HomeWindow{{Media: core.TypeMovie}}); len(got) != 1 || len(got[0].Items) != 1 || got[0].Items[0].Key != title.Key {
 		t.Fatal("newly available shelf changed", got)
 	}
 	if copies != 1 {
@@ -250,7 +250,7 @@ func TestDiscoverySnapshotRecentOperations(t *testing.T) {
 	if err := settings.Update(func(c *config.Config) error { c.Availability.NewlyAvailable = false; return nil }); err != nil {
 		t.Fatal(err)
 	}
-	if got := x.s.Hubs(t.Context(), 10); len(got) != 0 {
+	if got := x.s.Hubs(t.Context(), 10, []HomeWindow{{Media: core.TypeMovie}}); len(got) != 0 {
 		t.Fatal("next call ignored shelf settings")
 	}
 	t.Log("retained evidence, verified priority and newly available shelves each use one settings copy; next-call preference updates apply")
