@@ -408,3 +408,5 @@ func (e *Engine) ApplyEtherHubCollection(ctx context.Context, user *core.User, h
 	}
 	return e.applyEtherCollections(ctx, pl, user, hc, []core.HomeRow{row})[0].Hub
 }
+
+var _ core.HomeCollectionSource = (*Engine)(nil)

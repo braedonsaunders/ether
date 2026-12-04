@@ -145,6 +145,12 @@ type HubItemSource interface {
 	HubItemsFor(context.Context, *User, HubContext, string, int) (Hub, bool)
 }
 
+// HomeCollectionSource edits a bounded Home or library hub before an adapter
+// records its paging snapshot.
+type HomeCollectionSource interface {
+	ApplyEtherHubCollection(context.Context, *User, HubContext, Hub) Hub
+}
+
 // HomeLayoutSource exposes the optional FinalizeHome capability.
 type HomeLayoutSource interface {
 	FinalizeHome(context.Context, *User, HubContext, string, []Hub) ([]Hub, error)

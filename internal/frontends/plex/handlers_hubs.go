@@ -191,9 +191,7 @@ func (s *Server) prepareHub(ctx context.Context, pr *Request, hs hubSpec, hc hub
 		if h.CollectionEdited || hc.related != 0 || hc.searchIdentity || len(items) == 0 {
 			return items
 		}
-		edits, ok := s.recommender().(interface {
-			ApplyEtherHubCollection(context.Context, *frontend.User, frontend.HubContext, frontend.Hub) frontend.Hub
-		})
+		edits, ok := s.recommender().(frontend.HomeCollectionSource)
 		if !ok {
 			return items
 		}
