@@ -633,6 +633,9 @@ ones failed and why. See the [owner API reference](admin-api.md#bulk-collection-
 3. To use only the rows you choose, leave **Ether’s picks** off. Use **Mode and
    tuning → Curated** to keep your exact row order across viewers. On Personalized
    pages, use **Pinned** or **Show** to keep a row visible whenever it has titles.
+   When you switch the shared page to Curated, Ether keeps your rows and adds
+   missing default rows to the draft, skipping row types you turned off. You can
+   remove any rows you do not want before saving.
 4. Select **Save page** and reload Home in your app. Some apps also show sections
    they manage themselves, such as Plex Discover or native library navigation.
 

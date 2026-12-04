@@ -497,6 +497,28 @@ it("Keep only my rows keeps the hidden rows a viewer still sees", async () => {
   expect(saved.variants?.[0]?.rows[0]?.row).toBe(forSam.id);
 });
 
+it("keeps the page populated when switching the shared layout to Curated", async () => {
+  const kept = row("rkeptrowx", "top-10", { mode: "show", audience: everyone });
+  const hidden = row("rhidgemsx", "hidden-gems", { mode: "hide", audience: everyone });
+  const { fake } = homeWith([kept, hidden]);
+  await screen.findByRole("button", { name: "Add the default rows" }, WAIT);
+  fireEvent.click(screen.getByRole("button", { name: "Mode and tuning" }));
+  const drawer = await screen.findByRole("dialog", {}, WAIT);
+  fireEvent.click(within(drawer).getByRole("radio", { name: /Curated/ }));
+  await waitFor(() => expect(lastPreview(fake).page?.mode).toBe("curated"), WAIT);
+  const draft = lastPreview(fake).page!;
+  expect(draft.picks).toBe(false);
+  expect(draft.rows.map((r) => r.source.kind)).toEqual([
+    "top-10",
+    "hidden-gems",
+    "continue",
+    "trending",
+  ]);
+  expect(draft.rows[0]).toEqual(kept);
+  expect(draft.rows[1]).toEqual(hidden);
+  expect(calls(fake, "PUT", "/pages/home")).toHaveLength(0);
+});
+
 describe("default rows that load slowly", () => {
   function slowTemplate() {
     let release!: () => void;

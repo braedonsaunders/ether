@@ -1164,12 +1164,24 @@ export default function Recommendations() {
         .filter(([k, v]) => k !== "count" && v !== "")
         .sort(),
     );
-  /**
-   * Moves a page off Ether's own rows: Ether adds none, and the hidden rows
-   * that kept its picks away go, since nothing uses them any more. With the
-   * default rows, those the page lacks are added as Auto rows, except row
-   * types it had turned off.
-   */
+  const missingDefaults = (p: RowPage, template: RowPage): PageRow[] => {
+    const have = new Set(p.rows.map(rowKey));
+    const hidden = new Set(
+      p.rows.filter((r) => r.placement.mode === "hide").map((r) => r.source.kind),
+    );
+    // Only one row can hold a pin: the page's own pins win.
+    const pins = new Set(
+      p.rows.filter((r) => r.placement.mode === "pinned").map((r) => r.placement.position),
+    );
+    return template.rows
+      .filter((r) => !have.has(rowKey(r)) && !hidden.has(r.source.kind))
+      .map((r) =>
+        r.placement.mode === "pinned" && pins.has(r.placement.position)
+          ? { ...r, placement: withMode(r.placement, "auto") }
+          : r,
+      );
+  };
+  /** Moves a page off Ether's own rows, optionally adding the default rows it lacks. */
   const switchOver = (withDefaults: boolean) => {
     const off = (p: RowPage) => {
       let next = p;
@@ -1185,23 +1197,8 @@ export default function Recommendations() {
       return;
     }
     void withTemplate((p, tpl) => {
-      const have = new Set(p.rows.map(rowKey));
-      const hidden = new Set(
-        p.rows.filter((r) => r.placement.mode === "hide").map((r) => r.source.kind),
-      );
-      // Only one row can hold a pin: the page's own pins win.
-      const pins = new Set(
-        p.rows.filter((r) => r.placement.mode === "pinned").map((r) => r.placement.position),
-      );
-      const extra = tpl.rows
-        .filter((r) => !have.has(rowKey(r)) && !hidden.has(r.source.kind))
-        .map((r) =>
-          r.placement.mode === "pinned" && pins.has(r.placement.position)
-            ? { ...r, placement: withMode(r.placement, "auto") }
-            : r,
-        );
       const next = off(p);
-      return { ...next, rows: [...next.rows, ...extra] };
+      return { ...next, rows: [...next.rows, ...missingDefaults(p, tpl)] };
     });
   };
   /**
@@ -1393,11 +1390,8 @@ export default function Recommendations() {
       });
     } else update((p) => ({ ...p, length: clean }));
   };
-  // Personalized means Ether arranges the page's Auto rows per viewer;
-  // Curated shows them in order. The mode never turns Ether's own rows
-  // (the page's picks) back on: a page moved off them stays off.
-  const withPicks = (p: RowPage): RowPage => p;
   const setMode = (m: PageMode) => {
+    if (m === mode) return;
     if (editingFor != null) {
       update((p) => {
         const variants = [...(p.variants ?? [])];
@@ -1406,13 +1400,22 @@ export default function Recommendations() {
         const next = { ...base, mode: m === p.mode ? undefined : m };
         if (i >= 0) variants[i] = next;
         else variants.push(next);
-        return withPicks({ ...p, variants });
+        return { ...p, variants };
       });
       return;
     }
-    // Rows keep their placement: a Curated page shows them in its order and
-    // ignores Pinned/Show/Auto, so switching back restores every pin.
-    update((p) => withPicks({ ...p, mode: m }));
+    if (m === "curated") {
+      // Keep the stored rows, including off switches, and make the missing
+      // defaults editable before Curated stops Ether from adding rows.
+      void withTemplate((p, tpl) => ({
+        ...p,
+        mode: m,
+        picks: false,
+        rows: [...p.rows, ...missingDefaults(p, tpl)],
+      }));
+      return;
+    }
+    update((p) => ({ ...p, mode: m }));
   };
   const [perDevice, setPerDevice] = useState(false);
 
@@ -1682,6 +1685,7 @@ export default function Recommendations() {
                 type="button"
                 role="radio"
                 aria-checked={on}
+                disabled={editingFor == null && loadingTemplate && o.value === "curated"}
                 onClick={() => setMode(o.value)}
                 className={cn(
                   "flex items-start gap-3 rounded-lg border px-3 py-2.5 text-left transition-colors",
