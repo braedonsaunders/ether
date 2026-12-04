@@ -847,7 +847,6 @@ export function createPagesMock(deps: Deps) {
         length,
         pinned: counted.filter((r) => r.mode === "pinned").length,
         auto: counted.filter((r) => !r.mode || r.mode === "auto").length,
-        chosen: counted.filter((r) => r.rowId).length,
         appOnly: rows.filter((r) => !r.ghost && r.present.surface).length,
       },
       rows,

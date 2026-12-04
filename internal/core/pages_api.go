@@ -178,7 +178,6 @@ type PreviewCounts struct {
 	Length int `json:"length"`
 	Pinned int `json:"pinned"`
 	Auto   int `json:"auto"`
-	Chosen int `json:"chosen"`
 	// AppOnly counts rows only some apps draw (plugin rows Vela draws);
 	// they are not in Rows and don't count toward the length.
 	AppOnly int `json:"appOnly"`

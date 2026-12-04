@@ -1,6 +1,6 @@
 import { cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
-import type { PageDoc, PageRow, RowPage } from "../lib/pages";
+import { peekDraft, type PageDoc, type PageRow, type RowPage } from "../lib/pages";
 import { calls, renderApp } from "./harness";
 
 const WAIT = { timeout: 4000 };
@@ -147,11 +147,7 @@ describe("Recommendations designer", () => {
     expect(
       await screen.findByText("Unsaved changes · kept if you leave", {}, WAIT),
     ).toBeInTheDocument();
-    await waitFor(() =>
-      expect(
-        Object.keys(localStorage).some((k) => k.startsWith("ether.recommendations.draft:home@")),
-      ).toBe(true),
-    );
+    await waitFor(() => expect(peekDraft("home")).not.toBeNull(), WAIT);
     cleanup();
     renderApp("/recommendations");
     expect(
@@ -161,9 +157,7 @@ describe("Recommendations designer", () => {
     await waitFor(() =>
       expect(screen.queryByText("Unsaved changes · kept if you leave")).toBeNull(),
     );
-    expect(
-      Object.keys(localStorage).some((k) => k.startsWith("ether.recommendations.draft:")),
-    ).toBe(false);
+    expect(peekDraft("home")).toBeNull();
   });
 
   it("says when someone else saved the page first", async () => {

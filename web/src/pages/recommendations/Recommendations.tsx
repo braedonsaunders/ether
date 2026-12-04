@@ -70,6 +70,7 @@ import {
   hasOverride,
   insertRow,
   normalizePins,
+  newRowId,
   loadDraft,
   moveRow,
   hasCollectionCardSelection,
@@ -948,27 +949,35 @@ export default function Recommendations() {
     });
   };
 
-  /** Same source and settings: a default row the page already has. */
-  const rowKey = (r: PageRow) =>
-    r.source.kind +
-    JSON.stringify(
-      Object.entries(r.source.params ?? {})
-        .filter(([k, v]) => k !== "count" && v !== "")
-        .sort(),
+  const rowKey = (row: PageRow) => {
+    const defaults = new Map(
+      sourceByKind.get(row.source.kind)?.params?.map((p) => [p.key, p.default]),
     );
-  const missingDefaults = (p: RowPage, template: RowPage): PageRow[] => {
-    const have = new Set(p.rows.map(rowKey));
-    // Only one row can hold a pin: the page's own pins win.
+    const params = Object.entries(row.source.params ?? {})
+      .filter(([key, value]) => key !== "count" && value && value !== defaults.get(key))
+      .sort();
+    return JSON.stringify([row.source.kind, params]);
+  };
+  const missingDefaults = (page: RowPage, template: RowPage): PageRow[] => {
+    const have = new Set(page.rows.map(rowKey));
+    const ids = new Set(page.rows.map((row) => row.id));
     const pins = new Set(
-      p.rows.filter((r) => r.placement.mode === "pinned").map((r) => r.placement.position),
+      page.rows.filter((r) => r.placement.mode === "pinned").map((r) => r.placement.position),
     );
-    return template.rows
-      .filter((r) => !have.has(rowKey(r)))
-      .map((r) =>
-        r.placement.mode === "pinned" && pins.has(r.placement.position)
-          ? { ...r, placement: withMode(r.placement, "auto") }
-          : r,
-      );
+    const missing: PageRow[] = [];
+    for (const row of template.rows) {
+      const key = rowKey(row);
+      if (have.has(key)) continue;
+      const id = ids.has(row.id) ? newRowId(ids) : row.id;
+      const placement =
+        row.placement.mode === "pinned" && pins.has(row.placement.position)
+          ? withMode(row.placement, "auto")
+          : row.placement;
+      missing.push({ ...row, id, placement });
+      have.add(key);
+      ids.add(id);
+    }
+    return missing;
   };
   // Drag and drop: the dropped order stays put until the next preview arrives.
   const dragging = useRef<string | null>(null);

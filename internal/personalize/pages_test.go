@@ -590,3 +590,26 @@ func TestViewerRowTitleUsesOnlySharedOrOwnedCollectionNames(t *testing.T) {
 		t.Fatalf("explicit title = %q, collection lookups = %d", title, collections.reads)
 	}
 }
+
+func TestPreviewKeepsRowsCutByLengthInListOrder(t *testing.T) {
+	h := newHarness(t, nil)
+	first := prow(KindNewlyAvailMovies, core.PlacementAuto, 0)
+	last := prow(KindNewlyAvailEpisodes, core.PlacementPinned, 1)
+	page := rpage(core.PageHome, first, last)
+	page.Length.Rows = 1
+	h.e.SetExtraHomeRows(func(context.Context, *core.User, core.HubContext, string, int) []core.Hub {
+		return []core.Hub{
+			pageServedRow("availability.movies", KindNewlyAvailMovies, 1).Hub,
+			pageServedRow("availability.episodes", KindNewlyAvailEpisodes, 1).Hub,
+		}
+	})
+	preview, err := h.e.PreviewPage(t.Context(), nil, page.Key, core.PagePreviewRequest{Page: &page})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rows := preview.Rows; len(rows) != 2 || rows[0].RowID != first.ID ||
+		!rows[0].PageFull || rows[0].Ghost || rows[0].HiddenReason != "May not show: the page is full" ||
+		rows[1].RowID != last.ID || rows[1].PageFull {
+		t.Fatalf("preview in list order = %+v", rows)
+	}
+}

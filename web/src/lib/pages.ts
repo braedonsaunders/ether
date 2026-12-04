@@ -247,7 +247,6 @@ export interface PreviewSummary {
   length: number;
   pinned: number;
   auto: number;
-  chosen?: number;
   /** Rows only some apps draw (plugin rows in Vela): not in rows, not counted toward the length. */
   appOnly?: number;
 }

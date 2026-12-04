@@ -93,9 +93,6 @@ func (e *Engine) PreviewPage(ctx context.Context, viewer *core.User, key core.Pa
 			continue
 		}
 		out.Summary.Rows++
-		if r.RowID != "" {
-			out.Summary.Chosen++
-		}
 		switch r.Mode {
 		case core.PlacementPinned:
 			out.Summary.Pinned++
