@@ -5167,6 +5167,7 @@ export function createFakeServer(opts: FakeOptions = {}) {
         saveCost(body as { kind: string; id: string; monthly: number; currency: string });
         return json({ ok: true });
       case "GET /config": {
+        if (q.get("include") !== "streamLimit") return json({ config: state.config });
         const usenetConnections = (state.config.usenet.providers ?? [])
           .filter((provider) => provider.enabled && !provider.backfill)
           .reduce((total, provider) => total + Math.max(0, provider.connections), 0);

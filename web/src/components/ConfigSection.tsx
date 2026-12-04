@@ -129,7 +129,8 @@ export function ConfigSection({
     schemaId === undefined ? [] : typeof schemaId === "string" ? [schemaId] : schemaId;
   const served = useSettingsSchemas(schemaIds);
   const groups = givenGroups ?? served.groups;
-  const config = useAsync(() => api.getConfigResponse(), []);
+  const includeStreamLimit = configKey === "server" && Boolean(fieldHelp);
+  const config = useAsync(() => api.getConfigResponse(includeStreamLimit), [includeStreamLimit]);
   const cfg = config.data?.config;
   const stored = cfg ? asObj((cfg as unknown as Obj)[configKey]) : null;
   const { draft, setDraft, dirty, reset } = useDraft<Obj>(stored);

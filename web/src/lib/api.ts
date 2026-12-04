@@ -431,7 +431,8 @@ export const api = {
 
   // ---- Config ---------------------------------------------------------------
   getConfig: async () => (await apiFetch<ConfigResponse>("/config")).config,
-  getConfigResponse: () => apiFetch<ConfigResponse>("/config"),
+  getConfigResponse: (includeStreamLimit: boolean) =>
+    apiFetch<ConfigResponse>(includeStreamLimit ? "/config?include=streamLimit" : "/config"),
   putConfig: async (config: EtherConfig) =>
     (await put<{ config: EtherConfig }>("/config", config)).config,
   getSection: <T>(section: string) =>

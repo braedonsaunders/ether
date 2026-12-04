@@ -37,13 +37,15 @@ var configSections = map[string]string{
 
 func (h *Handler) handleGetConfig(w http.ResponseWriter, r *http.Request) {
 	cfg := h.deps.Config.Read()
-	writeJSON(w, http.StatusOK, map[string]any{
-		"config": effectiveRedacted(cfg),
-		"streamLimit": map[string]int{
+	response := map[string]any{"config": effectiveRedacted(cfg)}
+	// The default envelope can be echoed back to PUT /config.
+	if r.URL.Query().Get("include") == "streamLimit" {
+		response["streamLimit"] = map[string]int{
 			"effective":         playback.ServerStreamLimit(cfg, 0),
 			"usenetConnections": playback.PrimaryUsenetConnections(cfg),
-		},
-	})
+		}
+	}
+	writeJSON(w, http.StatusOK, response)
 }
 
 func (h *Handler) environmentLockedSettings() []string {
