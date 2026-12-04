@@ -354,12 +354,25 @@ export default function CollectionEditor() {
     }
   };
 
+  const resetBuiltIn = async () => {
+    if (!id) return;
+    try {
+      const saved = await api.resetEtherCollection(id);
+      clearDraft(dKey);
+      source.setData(saved);
+      toast.success(t("Ether’s default restored"));
+    } catch (error) {
+      toast.error(errorMessage(error));
+    }
+  };
+
   const duplicate = () =>
     navigate(newCollectionHref(), {
       state: {
         spec: {
           ...spec,
           id: undefined,
+          builtIn: false,
           name: t("{name} (copy)", { name: spec.name }),
           enabled: false,
         },
@@ -515,14 +528,25 @@ export default function CollectionEditor() {
                   disabled: !dirty,
                 },
                 { key: "sep", separator: true },
-                {
-                  key: "delete",
-                  label: t("Delete"),
-                  icon: Trash2,
-                  onSelect: () => void remove(),
-                  danger: true,
-                  disabled: isNew,
-                },
+                ...(spec.builtIn && id?.startsWith("ether-row-")
+                  ? [
+                      {
+                        key: "reset-built-in",
+                        icon: Undo2,
+                        label: t("Reset to Ether’s default"),
+                        onSelect: () => void resetBuiltIn(),
+                      },
+                    ]
+                  : [
+                      {
+                        key: "delete",
+                        label: t("Delete"),
+                        icon: Trash2,
+                        onSelect: () => void remove(),
+                        danger: true,
+                        disabled: isNew || spec.builtIn,
+                      },
+                    ]),
               ]}
             />
             <>

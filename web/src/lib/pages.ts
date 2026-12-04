@@ -28,6 +28,7 @@ export interface PageTuning {
 export type TuningDial = keyof PageTuning;
 
 export interface RowSource {
+  collectionId?: string;
   kind: string;
   params?: Record<string, string>;
 }
@@ -183,6 +184,10 @@ export interface RowSourceInfo {
 }
 /** One entry of GET /pages/{key}/sources. */
 export interface PageSource extends RowSourceInfo {
+  collectionId?: string;
+  collectionName?: string;
+  collectionIds?: Record<string, string>;
+  collectionNames?: Record<string, string>;
   available: boolean;
   unavailable?: string;
   /** The page's libraries (Home: every library) it can draw from. */
@@ -564,10 +569,15 @@ export function rowForSource(
 ): PageRow {
   const curated = opts.page.mode === "curated";
   const defaults: Record<string, string> = {};
-  for (const p of source.params ?? []) if (p.default) defaults[p.key] = p.default;
+  for (const p of source.params ?? [])
+    if (p.default && !source.collectionId) defaults[p.key] = p.default;
   return {
     id: newRowId(opts.page.rows.map((r) => r.id)),
-    source: { kind: source.kind, params: { ...defaults, ...params } },
+    source: {
+      kind: source.kind,
+      collectionId: source.collectionIds?.[params.shelf ?? ""] ?? source.collectionId,
+      params: { ...defaults, ...params },
+    },
     scope: { libraries: opts.libraries, perLibrary: opts.perLibrary },
     look: {},
     placement: {

@@ -586,13 +586,14 @@ In the preview, rows waiting to show stay in place and appear dimmed, with an
 explanation such as “No next episodes in progress for this viewer.”
 
 Open **Recommendations** and select **Home** to edit the shared layout. Select
-a viewer to preview their Home or make personal exceptions. **Ether’s picks**
-is off on pages you have never saved. Turn it on to let Ether add other rows
-as viewers watch and rate titles. Pages you have already saved keep their setting.
+a viewer to preview their Home or make personal exceptions. In **Page settings**,
+choose **Automatic for each viewer** to let Ether order the page’s rows for each
+viewer, or **Same for everyone** to keep the listed order. Both modes use the
+rows on the page.
 
 A collection can mix movies and TV shows in one Home row. In its editor, choose
-**Contains → Both**, add sources or individual titles, and enable its Home row
-or place it in Home Designer. Each item opens its own movie or show page.
+**Contains → Both**, add sources or individual titles, and place the collection
+on a page in Recommendations. Each item opens its own movie or show page.
 Viewer access and age limits still apply; Movies and TV library pages keep their
 respective types.
 
@@ -607,6 +608,23 @@ appear from their air dates. Items with no known release date stay hidden.
 Under **Upcoming content** in Catalog settings, **Show upcoming movies** and
 **Show upcoming episodes** list unreleased titles early; both are off by default.
 
+### Built-in collections: every row is editable
+
+In **Recommendations**, open a row and choose **Edit collection** under
+**What fills it**. You can also open these collections from **Collections →
+Built in**. In **What’s in it**, change the source options, add rules or
+exclusions, choose a sort, and set a limit. **Ether’s order** keeps the order
+Ether gives the row, and a limit of **0** uses the row’s usual size.
+
+Changes apply wherever that collection is used. For rows such as **Because You
+Watched**, the same rules, sort and limit apply to each shelf Ether makes for
+the viewer. Existing rows with custom options get their own collections, so
+their options stay intact. Use **Reset to Ether’s default** to restore the
+original settings, or **Duplicate** to make an independent collection.
+
+Live rows list channels, playlist rows list playlists, and some plugins draw
+their own rows in Vela. Their row settings show what those rows contain.
+
 ### Manage collections in bulk
 
 In **Collections**, choose **Select** and tick the collections you want to
@@ -615,8 +633,7 @@ matches** includes every collection matching the search and status filter,
 including collections in collapsed folders. Changing the search or filter
 clears the selection.
 
-Use the action bar to **Publish**, **Unpublish**, **Rebuild**, **Add to page**,
-or **Delete**. Rebuild queues work and reports how many requests were accepted.
+Use the action bar to **Rebuild**, **Add to page**, or **Delete**. Rebuild queues work and reports how many requests were accepted.
 To place several collections as rows, choose a page in Recommendations, review
 the draft, and choose **Save page**. The delete confirmation names collections
 imported from an add-on. A later add-on sync may bring them back. If only some
@@ -630,12 +647,8 @@ ones failed and why. See the [owner API reference](admin-api.md#bulk-collection-
 2. Use **+** where you want a row. Choose its source and the libraries it draws
    from, then select **Add to page**. Use **Remove** for rows you no longer want.
    Drag a row to reorder it, including rows waiting to show.
-3. To use only the rows you choose, leave **Ether’s picks** off. Use **Mode and
-   tuning → Curated** to keep your exact row order across viewers. On Personalized
-   pages, use **Pinned** or **Show** to keep a row visible whenever it has titles.
-   When you switch the shared page to Curated, Ether keeps your rows and adds
-   missing default rows to the draft, skipping row types you turned off. You can
-   remove any rows you do not want before saving.
+3. Choose the order under **Page settings**. Use **Pin here** to keep a row
+   in its position when Ether orders the page for each viewer.
 4. Select **Save page** and reload Home in your app. Some apps also show sections
    they manage themselves, such as Plex Discover or native library navigation.
 
@@ -2053,7 +2066,7 @@ genres**, **TV networks** and **Movie studios** build one collection per genre,
 network or studio from your local catalogue. The setup wizard offers the same
 bundles. Applying a bundle skips collections already created from its templates.
 Use the
-collection editor to change rules, artwork, audience, or publication targets:
+collection editor to change rules, artwork, or where the collection appears:
 **Collection only**, **Discovery rows**, or **Both**. Shipped trending and other
 feed sources stay available for rows but no longer clutter Plex's Collections tab.
 

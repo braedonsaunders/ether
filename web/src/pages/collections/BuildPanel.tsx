@@ -76,11 +76,23 @@ export function BuildPanel({
   const descriptors: SourceDescriptor[] = registry.descriptors;
   // The whole catalogue already contains every other source, so adding a
   // specific source replaces a lone "Whole catalogue".
+  const etherRow = spec.sources.some((s) => s.kind.startsWith("ether-row:"));
   const loneCatalog = spec.sources.length === 1 && spec.sources[0]?.kind === "catalog";
   const addSource = (d: SourceDescriptor) => {
-    const keep = loneCatalog && d.id !== "catalog" ? [] : spec.sources;
+    const keep =
+      (loneCatalog && d.id !== "catalog") || d.id.startsWith("ether-row:") || etherRow
+        ? []
+        : spec.sources;
     update({
       sources: [...keep, newSourceFromDescriptor(d, spec.mediaType, region)],
+      ...(d.id.startsWith("ether-row:")
+        ? {
+            sort: "source" as const,
+            limit: 0,
+            refresh: "live" as const,
+            releaseMode: "released" as const,
+          }
+        : {}),
       ...(d.id !== "catalog" ? { localOnly: false } : {}),
     });
   };
@@ -206,9 +218,11 @@ export function BuildPanel({
           title={t("Sources")}
           description={t("Where candidate titles come from. Several sources are combined.")}
           actions={
-            <ActionMenu items={sourceItems} variant="outline" size="sm" label={t("Add source")}>
-              <ListPlus size={14} /> {t("Add source")}
-            </ActionMenu>
+            spec.builtIn && etherRow ? undefined : (
+              <ActionMenu items={sourceItems} variant="outline" size="sm" label={t("Add source")}>
+                <ListPlus size={14} /> {t("Add source")}
+              </ActionMenu>
+            )
           }
         />
         {tmdbUnavailable ? <p className="mb-2 text-sm text-fg-muted">{unavailableNote}</p> : null}
@@ -384,7 +398,17 @@ export function BuildPanel({
             <SearchSelect
               value={spec.sort}
               onChange={(v) => v && update({ sort: v as CollectionSpec["sort"] })}
-              options={SORTS.map((s) => ({ value: s.value, label: s.label, hint: s.hint }))}
+              options={(etherRow
+                ? [
+                    {
+                      value: "source",
+                      label: t("Ether’s order"),
+                      hint: t("Keep the order Ether gives this row."),
+                    },
+                    ...SORTS.filter((s) => s.value !== "source"),
+                  ]
+                : SORTS
+              ).map((s) => ({ value: s.value, label: s.label, hint: s.hint }))}
               ariaLabel={t("Sort by")}
               searchable={false}
               placeholder={t("Select…")}
@@ -414,7 +438,11 @@ export function BuildPanel({
         </div>
         <Field
           label={t("Limit")}
-          hint={t("The most titles the collection holds. 0 keeps every match.")}
+          hint={
+            etherRow
+              ? t("The most titles in each row. Use 0 for Ether’s default.")
+              : t("The most titles the collection holds. 0 keeps every match.")
+          }
         >
           <div className="flex flex-wrap items-center gap-3">
             <NumberInput
@@ -435,7 +463,7 @@ export function BuildPanel({
               }}
               options={limitPresets.map((n) => ({
                 value: n,
-                label: n === 0 ? t("No limit") : String(n),
+                label: n === 0 ? (etherRow ? t("Ether’s default") : t("No limit")) : String(n),
               }))}
             />
           </div>

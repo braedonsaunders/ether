@@ -2,7 +2,7 @@
 // picking a source turns it into that row's settings, and clicking a row
 // opens the same drawer to edit it. Every change goes straight into the page
 // draft, so the page behind it previews it as you go.
-import { Badge, Button, Input, Spinner, Switch, cn } from "@braedonsaunders/appkit-ui";
+import { Badge, Button, Input, Spinner, Switch, cn, toast } from "@braedonsaunders/appkit-ui";
 import {
   ArrowDown,
   ArrowUp,
@@ -19,12 +19,12 @@ import {
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Link, useLocation } from "react-router-dom";
 import { Drawer } from "../../components/Drawer";
-import { editCollectionHref, newCollectionHref, pluginCollectionHref } from "../collections/links";
+import { editCollectionHref, newCollectionHref } from "../collections/links";
 import { ChipGroup, Segmented } from "../../components/fields";
 import { SubtabNav } from "../../components/layout";
 import { ToolbarPicker } from "../../components/ToolbarPicker";
 import { viewerName } from "../../components/pickers";
-import { t, tn, tx } from "../../i18n";
+import { t, tn } from "../../i18n";
 import { useLocale } from "../../i18n/react";
 import { api, errorMessage, isAbort } from "../../lib/api";
 import type { Device, Viewer } from "../../lib/contract";
@@ -228,7 +228,11 @@ function entriesFor(
           description:
             s.kind === "collection"
               ? t("Your collection")
-              : [s.plugin, lib].filter(Boolean).join(" · ") || s.title,
+              : s.kind === "surface"
+                ? t("Drawn by {plugin} in Vela", {
+                    plugin: s.plugin ?? r.label.split(" · ")[0] ?? t("a plugin"),
+                  })
+                : [s.plugin, lib].filter(Boolean).join(" · ") || s.title,
           params: { [ref.key]: r.value },
           used: rows ? usedBy(s.kind, ref.key, r.value) : s.used,
         });
@@ -241,17 +245,28 @@ function entriesFor(
       source: s,
       sub: s.group === "plugins" ? s.plugin || undefined : undefined,
       terms,
-      title: humanize(s.title),
+      title: s.collectionName ?? humanize(s.title),
       description: s.description,
       params: {},
       used: rows ? usedBy(s.kind) : s.used,
     });
+    for (const [id, name] of Object.entries(s.collectionNames ?? {})) {
+      out.push({
+        key: id,
+        source: { ...s, collectionId: id, collectionName: name },
+        title: name,
+        description: s.description,
+        terms,
+        params: {},
+        used: rows?.filter((row) => row.source.collectionId === id).length ?? 0,
+      });
+    }
   }
   return out;
 }
 
 function isBuiltInRow(source: PageSource): boolean {
-  return source.group !== "collections" && source.group !== "plugins" && !source.plugin;
+  return Boolean(source.collectionId || source.collectionIds);
 }
 
 function PickButton({
@@ -265,8 +280,6 @@ function PickButton({
   pluginGroup: boolean;
   onPick: (s: PageSource, params: Record<string, string>) => void;
 }) {
-  const { locale } = useLocale();
-  const settings = isBuiltInRow(e.source) ? e.source.params?.map((p) => p.label) : undefined;
   return (
     <>
       {heading ? (
@@ -282,7 +295,7 @@ function PickButton({
       >
         <span className="flex flex-wrap items-center gap-1.5">
           <span className="text-sm font-medium text-fg">{e.title}</span>
-          <KindChip personal={e.source.personal} />
+          {isBuiltInRow(e.source) ? <Badge variant="outline">{t("Built in")}</Badge> : null}
           {e.source.kind === "surface" || e.source.kind.startsWith("surface:") ? (
             <VelaOnlyChip />
           ) : null}
@@ -292,14 +305,6 @@ function PickButton({
           {pluginGroup && e.source.plugin && !e.description.includes(e.source.plugin)
             ? `${e.source.plugin} · ${e.description}`
             : e.description}
-          {settings?.length ? (
-            <>
-              {" · "}
-              {t("Row settings are {settings}", {
-                settings: new Intl.ListFormat(locale).format(settings),
-              })}
-            </>
-          ) : null}
         </span>
       </button>
     </>
@@ -357,9 +362,6 @@ function SourcePicker({
     <div className="space-y-4">
       <div>
         <h3 className="text-base font-semibold text-fg">{t("What fills this row?")}</h3>
-        <p className="text-sm text-fg-muted">
-          {t("Ether fills built-in rows automatically. Pick a row or add one of your collections.")}
-        </p>
       </div>
       {sources.some((source) => source.unavailable === "metadata_source_unavailable") ? (
         <p className="text-sm text-fg-muted">
@@ -2014,13 +2016,30 @@ export function RowDrawer({
     refParam && row?.source.params?.[refParam.key]
       ? source?.refs?.find((r) => r.value === row.source.params?.[refParam.key])?.label
       : undefined;
-  const sourceTitle = refLabel ?? source?.title ?? row?.source.kind ?? "";
-  // A collection row links to its collection in Collection Studio; closing
-  // or saving there comes back to this row, the page draft kept.
+  const shelfCollection = source?.collectionIds?.[row?.source.params?.shelf ?? ""];
+  const builtIn = row?.source.collectionId ?? source?.collectionId ?? shelfCollection;
+  const sourceTitle =
+    (builtIn
+      ? (source?.collectionNames?.[builtIn] ??
+        (source?.collectionId === builtIn ? source?.collectionName : undefined))
+      : undefined) ??
+    refLabel ??
+    source?.title ??
+    row?.source.kind ??
+    "";
   const collectionId =
-    source?.kind === "collection" && state?.kind === "edit" && refParam
-      ? row?.source.params?.[refParam.key]
-      : undefined;
+    builtIn ??
+    (source?.kind === "collection" && refParam ? row?.source.params?.[refParam.key] : undefined);
+  const surface = source?.kind === "surface" || source?.kind.startsWith("surface:");
+  const resetBuiltIn = async () => {
+    if (!builtIn) return;
+    try {
+      await api.resetEtherCollection(builtIn);
+      toast.success(t("Ether’s default restored"));
+    } catch (error) {
+      toast.error(errorMessage(error));
+    }
+  };
   const editCollection = (() => {
     if (!collectionId || !row) return null;
     const back = new URLSearchParams(location.search);
@@ -2202,41 +2221,33 @@ export function RowDrawer({
                         <Pencil size={11} /> {t("Edit collection")}
                       </Link>
                     ) : null}
-                    {source &&
-                    source.group === "plugins" &&
-                    !source.kind.startsWith("surface") &&
-                    !viewerOnly ? (
-                      <Link
-                        to={pluginCollectionHref(source.kind, source.title)}
-                        className="text-xs font-medium text-primary hover:underline"
-                      >
-                        {t("Save as a collection")}
-                      </Link>
-                    ) : null}
                   </span>
                 </Line>
-                {source && isBuiltInRow(source) ? (
+                {surface ? (
                   <p className="text-xs text-fg-muted">
-                    {tx(
-                      "Ether fills this row. For full control over what’s in it, {link} and add it instead.",
-                      {
-                        link: (
-                          <Link
-                            to={newCollectionLink(ctx.pageKey)}
-                            className="font-medium text-primary hover:underline"
-                          >
-                            {t("make a collection")}
-                          </Link>
-                        ),
-                      },
-                    )}
+                    {t("Drawn by {plugin} in Vela", {
+                      plugin: source?.plugin ?? refLabel?.split(" · ")[0] ?? t("a plugin"),
+                    })}{" "}
+                    {t("This row has no title list.")}
                   </p>
+                ) : null}
+                {source?.kind === "live" ? (
+                  <p className="text-xs text-fg-muted">{t("This row shows live channels.")}</p>
+                ) : null}
+                {source?.kind === "playlists" || source?.kind === "library-playlists" ? (
+                  <p className="text-xs text-fg-muted">{t("This row shows playlists.")}</p>
+                ) : null}
+                {builtIn && !viewerOnly ? (
+                  <Button variant="ghost" size="sm" onClick={() => void resetBuiltIn()}>
+                    {t("Reset to Ether’s default")}
+                  </Button>
                 ) : null}
                 {source
                   ? visibleParams
                       .filter(
                         (p) =>
                           !p.more &&
+                          !builtIn &&
                           (p.type !== "collectionList" || !row.source.params?.match?.trim()),
                       )
                       .map((p) => (

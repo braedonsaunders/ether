@@ -679,6 +679,7 @@ export function newSourceFromDescriptor(
  * shape, not kind lists, decides, so plugin kinds work unchanged. */
 export function isSourceComplete(s: Source): boolean {
   const v = s as unknown as Record<string, unknown>;
+  if (s.kind.startsWith("ether-row:")) return true;
   if (s.kind === "tmdbUserList" && typeof v.url === "string")
     return (
       v.url === "••••" ||

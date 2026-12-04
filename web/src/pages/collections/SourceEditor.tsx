@@ -60,7 +60,11 @@ export function SourceEditor({
       <div className="flex items-start justify-between gap-2">
         <div className="min-w-0">
           <p className="flex flex-wrap items-center gap-1.5 text-sm font-medium text-fg">
-            {descriptor ? textOf(descriptor.label) : source.kind}
+            {descriptor?.meta?.editor === "etherRow"
+              ? t("Ether row: {name}", { name: textOf(descriptor.label) })
+              : descriptor
+                ? textOf(descriptor.label)
+                : source.kind}
             {plugin ? (
               <Badge variant="secondary" title={descriptor?.owner}>
                 {t("From {owner}", { owner: descriptor?.group || descriptor?.owner || "" })}
@@ -288,6 +292,7 @@ function SourceBody({
           {...searchSelectLabels()}
         />
       );
+    case "etherRow":
     case "plugin": {
       const params = (source.params ?? {}) as Record<string, string>;
       return (
@@ -302,11 +307,13 @@ function SourceBody({
               set({ params: next });
             }}
           />
-          <MaxItems
-            value={typeof source.maxItems === "number" ? source.maxItems : undefined}
-            label={label}
-            onChange={(maxItems) => set({ maxItems })}
-          />
+          {descriptor.meta?.editor === "plugin" ? (
+            <MaxItems
+              value={typeof source.maxItems === "number" ? source.maxItems : undefined}
+              label={label}
+              onChange={(maxItems) => set({ maxItems })}
+            />
+          ) : null}
         </div>
       );
     }
@@ -373,7 +380,7 @@ function ParamInput({
     return (
       <Field label={textOf(field.label)}>
         <SearchSelect
-          value={String(value ?? "")}
+          value={String(value ?? field.placeholder ?? "")}
           onChange={(v) => v !== null && set({ [field.name]: v })}
           options={paramOptions(field)}
           ariaLabel={t("{label} {field}", { label, field: textOf(field.label) })}
@@ -405,7 +412,9 @@ function ParamInput({
         onChange={(e) =>
           set({
             [field.name]:
-              field.kind === "number" ? Number(e.currentTarget.value) : e.currentTarget.value,
+              field.kind === "number" && e.currentTarget.value.trim()
+                ? Number(e.currentTarget.value)
+                : e.currentTarget.value,
           })
         }
       />

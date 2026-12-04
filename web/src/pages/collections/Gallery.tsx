@@ -227,12 +227,28 @@ export default function CollectionsGallery({
         spec: {
           ...c,
           id: undefined,
+          builtIn: false,
           addonSync: undefined,
           name: t("{name} (copy)", { name: c.name }),
           enabled: false,
         },
       },
     });
+  const resetBuiltIn = async (c: CollectionSpec) => {
+    if (!c.id || busy) return;
+    setBusy(true);
+    try {
+      const reset = await api.resetEtherCollection(c.id);
+      collections.setData((list) =>
+        (list ?? []).map((item) => (item.id === reset.id ? reset : item)),
+      );
+      toast.success(t("Ether’s default restored"));
+    } catch (error) {
+      toast.error(errorMessage(error));
+    } finally {
+      setBusy(false);
+    }
+  };
   const act = async (c: CollectionSpec, action: "publish" | "unpublish" | "rebuild" | "delete") => {
     if (!c.id || busy) return;
     if (
@@ -515,23 +531,40 @@ export default function CollectionsGallery({
                     <span>{t("Your library")}</span>
                     <span>{tn(items.length, "{count} collection", "{count} collections")}</span>
                   </div>
-                  <CollectionList
-                    items={items}
-                    selectedId={selected?.id}
-                    selection={selection}
-                    onToggleChecked={toggleChecked}
-                    collapsedFolders={collapsedFolders}
-                    onToggleFolder={(folder) =>
-                      setCollapsedFolders((prev) => {
-                        const next = new Set(prev);
-                        if (next.has(folder)) next.delete(folder);
-                        else next.add(folder);
-                        return next;
-                      })
-                    }
-                    onSelect={(id) => select(id)}
-                    onManageAddon={(addonId) => setImportDrawer({ open: true, addonId })}
-                  />
+                  {[
+                    { key: "shared", items: items.filter((c) => !c.builtIn) },
+                    {
+                      key: "built-in",
+                      items: items
+                        .filter((c) => c.builtIn)
+                        .sort((a, b) => a.name.localeCompare(b.name)),
+                    },
+                  ]
+                    .filter((group) => group.items.length)
+                    .map((group) => (
+                      <div key={group.key}>
+                        {group.key === "built-in" ? (
+                          <h3 className="px-2 text-xs text-fg-muted">{t("Built in")}</h3>
+                        ) : null}
+                        <CollectionList
+                          items={group.items}
+                          selectedId={selected?.id}
+                          selection={selection}
+                          onToggleChecked={toggleChecked}
+                          collapsedFolders={collapsedFolders}
+                          onToggleFolder={(folder) =>
+                            setCollapsedFolders((prev) => {
+                              const next = new Set(prev);
+                              if (next.has(folder)) next.delete(folder);
+                              else next.add(folder);
+                              return next;
+                            })
+                          }
+                          onSelect={(id) => select(id)}
+                          onManageAddon={(addonId) => setImportDrawer({ open: true, addonId })}
+                        />
+                      </div>
+                    ))}
                   {!items.length && !visibleDrafts.length ? <ListEmpty /> : null}
                 </>
               )}
@@ -691,14 +724,26 @@ export default function CollectionsGallery({
                           onSelect: () => void act(selected, "rebuild"),
                         },
                         { key: "sep", separator: true as const },
-                        {
-                          key: "delete",
-                          label: t("Delete"),
-                          icon: Trash2,
-                          danger: true,
-                          disabled: busy,
-                          onSelect: () => void act(selected, "delete"),
-                        },
+                        ...(selected.builtIn && selected.id?.startsWith("ether-row-")
+                          ? [
+                              {
+                                key: "reset-built-in",
+                                label: t("Reset to Ether’s default"),
+                                icon: Undo2,
+                                disabled: busy,
+                                onSelect: () => void resetBuiltIn(selected),
+                              },
+                            ]
+                          : [
+                              {
+                                key: "delete",
+                                label: t("Delete"),
+                                icon: Trash2,
+                                danger: true,
+                                disabled: busy || selected.builtIn,
+                                onSelect: () => void act(selected, "delete"),
+                              },
+                            ]),
                       ]}
                     />
                   </>

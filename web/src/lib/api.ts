@@ -659,6 +659,8 @@ export const api = {
   createCollection: (spec: CollectionSpec) => post<CollectionSpec>("/collections", spec),
   updateCollection: (id: string, spec: CollectionSpec) =>
     put<CollectionSpec>(`/collections/${encodeURIComponent(id)}`, spec),
+  resetEtherCollection: (id: string) =>
+    post<CollectionSpec>(`/collections/${encodeURIComponent(id)}/reset`),
   deleteCollection: (id: string) =>
     apiFetch<null>(`/collections/${encodeURIComponent(id)}`, { method: "DELETE" }),
   bulkCollections: (ids: string[], action: CollectionBulkAction) =>
