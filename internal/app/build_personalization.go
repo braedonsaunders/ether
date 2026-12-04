@@ -265,6 +265,10 @@ func (a *App) buildPersonalization(ctx context.Context, cfg config.Config) error
 	if err := a.migrateRowsPages(ctx); err != nil {
 		a.log.Warn("recommendations: could not move the Home layout onto Recommendations pages; retrying next start", "err", err)
 	}
+	if err := a.personalize.InitializeEtherCollections(ctx); err != nil {
+		a.personalize.Close()
+		return fmt.Errorf("built-in row collections: %w", err)
+	}
 	if err := parityWarmPersonalization(ctx, a); err != nil {
 		a.personalize.Close()
 		return err

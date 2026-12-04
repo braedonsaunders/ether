@@ -231,10 +231,20 @@ func (s *Service) servedMembersBatch(ctx context.Context, rows []*specRow, user 
 		return nil, nil, err
 	}
 	members := make([]*memberSet, len(rows))
+	served := make([][]core.RatingKey, len(rows))
+	dynamic := make([]bool, len(rows))
 	var all [2][]core.RatingKey
 	var seen [2]map[core.RatingKey]bool
 	groups := make([]int, len(rows))
 	for i, row := range rows {
+		if _, dynamicSource := etherSource(row.spec); dynamicSource {
+			keys, ms, err := s.serveWithMembers(ctx, row, user, true)
+			if err != nil {
+				return nil, nil, fmt.Errorf("collections: live row: %w", err)
+			}
+			served[i], members[i], dynamic[i] = keys, ms, true
+			continue
+		}
 		ms, err := s.membersFor(ctx, row, true)
 		if err != nil {
 			return nil, nil, fmt.Errorf("collections: complete list: %w", err)
@@ -264,7 +274,6 @@ func (s *Service) servedMembersBatch(ctx context.Context, rows []*specRow, user 
 			snapshots[g] = snap
 		}
 	}
-	served := make([][]core.RatingKey, len(rows))
 	var statusKeys []core.RatingKey
 	state := s.stateDep()
 	if user != nil && state != nil {
@@ -292,7 +301,7 @@ func (s *Service) servedMembersBatch(ctx context.Context, rows []*specRow, user 
 		}
 	}
 	for i, row := range rows {
-		if len(members[i].keys) == 0 {
+		if dynamic[i] || len(members[i].keys) == 0 {
 			continue
 		}
 		keys := s.serveMembersWithStatuses(ctx, row, user, members[i], snapshots[groups[i]], statuses, true)

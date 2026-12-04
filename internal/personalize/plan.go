@@ -155,7 +155,7 @@ func (e *Engine) compilePlan(ctx context.Context, p core.RowPage, saved bool, vi
 	for _, l := range e.pageLibraries(ctx) {
 		libs[l.ID] = l
 	}
-	return compilePage(p, saved, viewer, libs)
+	return compilePage(e.resolveEtherOptions(ctx, p), saved, viewer, libs)
 }
 
 // compilePage compiles a page for a viewer (pure).

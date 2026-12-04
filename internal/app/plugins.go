@@ -596,6 +596,18 @@ func (a *App) buildPlugins(ctx context.Context, cfg config.Config) (*pluginRunti
 	// switches. Also refresh published library sections when plugin libraries
 	// appear or disappear.
 	mgr.OnSync(func(_ context.Context, r plugins.Record) {
+		if a.collections != nil {
+			for _, d := range a.collections.SourceDescriptors() {
+				if !strings.HasPrefix(d.ID, "ether-row:plugin:"+r.ID+"/") {
+					continue
+				}
+				if _, exists := a.extendRT.registry.Get(d.Kind, d.ID); !exists {
+					if err := a.extendRT.registry.Register(d); err != nil {
+						a.log.Warn("register plugin row collection source", "source", d.ID, "err", err)
+					}
+				}
+			}
+		}
 		if r.Manifest.IsStremioOnly() || r.Manifest.HasCapability(plugins.CapStreamSource) {
 			a.reapplyAddonIndexers()
 		}

@@ -79,6 +79,9 @@ func (s *Service) applyBulkAction(ctx context.Context, row *specRow, action stri
 		err := s.writeSpecUpdate(ctx, row.id, sp, keepBuild, nil, false, row)
 		return err == nil, err
 	case "rebuild":
+		if _, dynamic := etherSource(row.spec); dynamic {
+			return false, nil
+		}
 		res, err := s.db.ExecContext(ctx, `UPDATE collections_specs SET rebuild_queued=1 WHERE id=?`, row.id)
 		if err == nil {
 			if n, _ := res.RowsAffected(); n == 0 {

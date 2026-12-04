@@ -674,7 +674,8 @@ func (e *Engine) enrichRelated(ctx context.Context, user *core.User, key core.Ra
 func (e *Engine) HomeHubsFor(ctx context.Context, user *core.User, hc core.HubContext, limit int) ([]core.Hub, error) {
 	ctx = core.WithCatalogViewer(ctx, user)
 	p := e.home(ctx, user, hc, "", limit, false)
-	p.Rows = arrangePage(p.Rows, e.planFor(ctx, userID(user), surfHome), userID(user), hc, e.opts.MaxHomeRows)
+	pl := e.planFor(ctx, userID(user), surfHome)
+	p.Rows = arrangePage(e.applyEtherCollections(ctx, pl, user, hc, slices.Clone(p.Rows)), pl, userID(user), hc, e.opts.MaxHomeRows)
 	return toHubs(p.Rows), nil
 }
 
@@ -691,7 +692,8 @@ func (e *Engine) SectionHubsFor(ctx context.Context, user *core.User, t core.Med
 	if hc.HomeScoped {
 		def = e.opts.MaxHomeRows
 	}
-	p.Rows = arrangePage(p.Rows, e.planFor(ctx, userID(user), e.sectionFor(t, hc)), userID(user), hc, def)
+	pl := e.planFor(ctx, userID(user), e.sectionFor(t, hc))
+	p.Rows = arrangePage(e.applyEtherCollections(ctx, pl, user, hc, slices.Clone(p.Rows)), pl, userID(user), hc, def)
 	return toHubs(p.Rows), nil
 }
 
@@ -924,7 +926,9 @@ func (e *Engine) homeWithPolicy(ctx context.Context, user *core.User, hc core.Hu
 			key.limits += "|" + kind
 		}
 	}
-	if ent, ok := e.memoGet(key); ok && !draft {
+	assemblyKinds := assembly{plan: pl, section: section}
+	etherSpecs := e.etherCandidateFilters(ctx, &assemblyKinds, m.rows, owner)
+	if ent, ok := e.memoGet(key); ok && !draft && len(etherSpecs) == 0 {
 		e.touchPresentation(key, m.generic)
 		p.Rows, p.HomeDeduped = ent.rows, ent.deduped
 		if libraryPage {
@@ -939,6 +943,12 @@ func (e *Engine) homeWithPolicy(ctx context.Context, user *core.User, hc core.Hu
 		model: m, user: u, hc: hc, section: section, limit: limit, owner: owner,
 		global: stats.global, arms: stats.users[u.ID], allowed: e.allowedFor(&u), explore: e.opts.Exploration, day: day,
 		intent: intent, tune: &tune, lead: lead,
+	}
+	if len(etherSpecs) > 0 {
+		a.etherSpecs = etherSpecs
+		a.etherFilter = func(sp *core.CollectionSpec, items []candItem) []candItem {
+			return e.filterEtherCandidates(ctx, sp, &u, hc, items)
+		}
 	}
 	if libraryPage {
 		a.outputLimit = limit
@@ -964,13 +974,13 @@ func (e *Engine) homeWithPolicy(ctx context.Context, user *core.User, hc core.Hu
 	// but only the rows that survive the page length claim titles (fill).
 	a.maxRows = 100
 	a.rk = e.newRankPass(u, hc, section, draft) // learned ranker (ranker.go)
-	p.Rows = e.assemblePage(a, key, draft)
+	p.Rows = e.assemblePage(a, key, draft || len(etherSpecs) > 0)
 	p.HomeDeduped = a.homeDeduped
 	a.rk.publishRows(p.Rows) // feature snapshots for the serve log (ranker.go)
 	for _, r := range p.Rows {
 		e.registerHub(r.HubID, r.Kind)
 	}
-	if !draft {
+	if !draft && len(etherSpecs) == 0 {
 		e.memoPut(key, memoEntry{rows: p.Rows, deduped: p.HomeDeduped})
 	}
 	if libraryPage {

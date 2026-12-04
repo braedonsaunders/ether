@@ -187,9 +187,29 @@ func (s *Server) prepareHub(ctx context.Context, pr *Request, hs hubSpec, hc hub
 		}
 	}
 	kindSec := renderSec != nil && isPluginKindSection(*renderSec)
+	applyCollection := func(items []frontend.Title) []frontend.Title {
+		if h.CollectionEdited || hc.related != 0 || hc.searchIdentity || len(items) == 0 {
+			return items
+		}
+		edits, ok := s.recommender().(interface {
+			ApplyEtherHubCollection(context.Context, *frontend.User, frontend.HubContext, frontend.Hub) frontend.Hub
+		})
+		if !ok {
+			return items
+		}
+		situation := s.hubContext(pr, hc.section)
+		situation.HomeScoped = hc.section == 0 && hc.renderSec != nil
+		candidate := h
+		candidate.Items = items
+		edited := edits.ApplyEtherHubCollection(ctx, pr.User, situation, candidate)
+		if edited.CollectionEdited {
+			h.More = edited.More
+		}
+		return edited.Items
+	}
 	build := func() []frontend.Title {
 		if kindSec {
-			return h.Items
+			return applyCollection(h.Items)
 		}
 		if loader, ok := s.catalog().(frontend.RowFactsLoader); ok {
 			h.Items = loader.LoadRowFacts(ctx, h.Items)
@@ -203,9 +223,9 @@ func (s *Server) prepareHub(ctx context.Context, pr *Request, hs hubSpec, hc hub
 				return unavailable(t)
 			},
 		}); sel != nil {
-			return sel.Items(ctx, pr.User, h)
+			return applyCollection(sel.Items(ctx, pr.User, h))
 		}
-		return h.Items
+		return applyCollection(h.Items)
 	}
 	// Filter the section and availability before rendering or paging. The
 	// resulting wire list is the canonical generation (including its counts).

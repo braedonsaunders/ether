@@ -344,8 +344,9 @@ type RowPaint struct {
 }
 
 type Row struct {
-	RankedTop10    bool
-	PreviewOnFocus bool
+	CollectionEdited bool
+	RankedTop10      bool
+	PreviewOnFocus   bool
 	// Situation is the server-owned ranking context retained for deferred receipts.
 	Situation core.HomeSituation
 	ID, Title string

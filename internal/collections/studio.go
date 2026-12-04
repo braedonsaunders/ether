@@ -108,8 +108,7 @@ func (s *Service) CreateSpecDeferred(ctx context.Context, sp core.CollectionSpec
 	return &v, nil
 }
 
-// UpdateSpec replaces a collection. Built-ins accept only enabled,
-// targets, artwork, rotate and limit.
+// UpdateSpec replaces a collection. An Ether row keeps its original source kind.
 func (s *Service) UpdateSpec(ctx context.Context, id string, sp core.CollectionSpec) (*core.CollectionSpec, error) {
 	row, err := s.rowByID(ctx, id)
 	if err != nil {
@@ -122,6 +121,7 @@ func (s *Service) UpdateSpec(ctx context.Context, id string, sp core.CollectionS
 	if err := s.updateRow(ctx, row.id, sp, keepBuild); err != nil {
 		return nil, err
 	}
+	s.forgetRowMemo(ctx)
 	s.changed(row.id)
 	row, err = s.rowByID(ctx, idString(row.id))
 	if err != nil {
@@ -136,6 +136,13 @@ func (s *Service) UpdateSpec(ctx context.Context, id string, sp core.CollectionS
 
 // prepareUpdate applies the Studio's validation rules to an existing collection.
 func (s *Service) prepareUpdate(row *specRow, sp *core.CollectionSpec) error {
+	if src, dynamic := etherSource(row.spec); row.builtin && dynamic {
+		next, ok := etherSource(*sp)
+		if !ok || next.Kind != src.Kind {
+			return &ValidationError{Fields: map[string]string{"sources": "Keep this collection’s Ether row source"}}
+		}
+		sp.Enabled = true
+	}
 	Normalize(sp)
 	// If the owner swapped away from the synced add-on catalogue source,
 	// detach the add-on sync metadata automatically.
@@ -264,6 +271,10 @@ func (s *Service) remoteBuildGate() chan struct{} {
 }
 
 func (s *Service) afterSave(ctx context.Context, row *specRow) (*core.CollectionSpec, error) {
+	if _, dynamic := etherSource(row.spec); dynamic {
+		v := row.view()
+		return &v, nil
+	}
 	if row.enabled {
 		if hasRemoteListSource(row.spec) {
 			gate := s.remoteBuildGate()
@@ -320,6 +331,10 @@ func (s *Service) Rebuild(ctx context.Context, id string) (*core.CollectionSpec,
 	if err != nil {
 		return nil, err
 	}
+	if _, dynamic := etherSource(row.spec); dynamic {
+		v := row.view()
+		return &v, nil
+	}
 	s.invalidate(row.id)
 	s.invalidateBuildIndex()
 	ctx = context.WithValue(ctx, freshListContextKey{}, true)
@@ -351,6 +366,17 @@ func (s *Service) Preview(ctx context.Context, sp core.CollectionSpec, n int) (*
 	}
 	if err := s.validate(&named); err != nil {
 		return nil, err
+	}
+	if _, dynamic := etherSource(named); dynamic {
+		var viewer *core.User
+		if auth := s.authDep(); auth != nil {
+			viewer, _ = auth.Owner(ctx)
+		}
+		items, err := s.etherRowTitles(ctx, named, viewer)
+		if err != nil {
+			return nil, err
+		}
+		return &core.CollectionPreview{Total: len(items), Items: items[:min(n, len(items))], Warnings: []string{}, TookMs: time.Since(started).Milliseconds()}, nil
 	}
 	pluginPreview := false
 	for _, src := range named.Sources {

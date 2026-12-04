@@ -36,6 +36,8 @@ type assembly struct {
 	intent      *intentSnapshot // live session intent (#32); nil = none
 
 	metadataRows func(string) bool
+	etherSpecs   map[string]*core.CollectionSpec
+	etherFilter  func(*core.CollectionSpec, []candItem) []candItem
 
 	// Surfaces, dials and cross-surface dedupe (surfaces.go, tuning.go,
 	// homelead.go).
@@ -111,6 +113,17 @@ func (a *assembly) run() []core.HomeRow {
 			a.weights[c] = w
 		}
 		items, tail := a.contextItemWindows(c)
+		if sp := a.etherSpecs[hubID]; sp != nil {
+			items, tail = a.etherFilter(sp, items), nil
+			copy := *c
+			copy.minItems = 1
+			copy.keepOrder = sp.Sort != "source" || c.keepOrder
+			if sp.Limit > 0 {
+				copy.maxItems = sp.Limit
+			}
+			a.weights[&copy] = w
+			c = &copy
+		}
 		if len(items) == 0 && c.kind != KindContinue {
 			continue
 		}
@@ -244,7 +257,7 @@ func (a *assembly) rowFloor(kind string) int {
 
 func (a *assembly) minItemsFor(r *rankedRow) int {
 	min := r.c.minItems
-	if r.c.source != core.RowSourceOwner && !a.ownerPlaced(r.c, r.hubID) {
+	if a.etherSpecs[r.hubID] == nil && r.c.source != core.RowSourceOwner && !a.ownerPlaced(r.c, r.hubID) {
 		floor := a.rowFloor(r.c.kind)
 		if cap := a.rowCap(r.c); floor > cap {
 			floor = cap
@@ -732,6 +745,9 @@ func (a *assembly) contextItemWindows(c *candRow) ([]candItem, []candItem) {
 		eligible = append(eligible, held...)
 	}
 	window := min(len(out), 3*n+6)
+	if a.etherSpecs[a.hubID(c)] != nil {
+		window = len(out)
+	}
 	if a.section == "" && discoveryPriority(c.kind) < 5 {
 		window = len(out)
 	}
@@ -980,6 +996,7 @@ func (a *assembly) homeRow(r *rankedRow, items []candItem, more bool) core.HomeR
 			reasons[it.t.Key] = it.reason
 		}
 	}
+	h.CollectionEdited = a.etherSpecs[r.hubID] != nil
 	h.Items = titles
 	h.Type = rowType(titles, a.section)
 	return core.HomeRow{

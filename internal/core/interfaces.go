@@ -439,6 +439,8 @@ type Hub struct {
 
 	// ItemBadges are localized labels specific to the title’s membership in this row.
 	ItemBadges map[RatingKey]string `json:"-"`
+	// CollectionEdited avoids applying the same row rules again in an adapter.
+	CollectionEdited bool `json:"-"`
 }
 
 type Collection struct {

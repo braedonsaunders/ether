@@ -73,6 +73,7 @@ func (h *Handler) collectionRoutes(mux *route.Mux, api func(string, http.Handler
 	api("GET /api/collections/{id}", h.handleGetCollection)
 	api("PUT /api/collections/{id}", h.handleUpdateCollection)
 	api("DELETE /api/collections/{id}", h.handleDeleteCollection)
+	api("POST /api/collections/{id}/reset", h.handleResetEtherCollection)
 	api("POST /api/collections/{id}/rebuild", h.handleRebuildCollection)
 	api("GET /api/collections/{id}/rebuild", h.handleCollectionRebuildStatus)
 	mux.HandleFunc("GET /api/collections/{id}/artwork", h.handleCollectionArtwork)
@@ -250,6 +251,23 @@ func (h *Handler) handleUpdateCollection(w http.ResponseWriter, r *http.Request)
 	}
 	h.invalidateOwnerRows()
 	writeJSON(w, http.StatusOK, viewOf(*s))
+}
+
+func (h *Handler) handleResetEtherCollection(w http.ResponseWriter, r *http.Request) {
+	resetter, ok := h.deps.Collections.(interface {
+		ResetEtherRow(context.Context, string) (*core.CollectionSpec, error)
+	})
+	if !ok {
+		h.writeServiceError(w, core.ErrNotFound)
+		return
+	}
+	spec, err := resetter.ResetEtherRow(r.Context(), r.PathValue("id"))
+	if err != nil {
+		h.writeServiceError(w, err)
+		return
+	}
+	h.invalidateOwnerRows()
+	writeJSON(w, http.StatusOK, viewOf(*spec))
 }
 
 func (h *Handler) handleDeleteCollection(w http.ResponseWriter, r *http.Request) {

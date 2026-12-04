@@ -73,7 +73,12 @@ func (e *Engine) PageSources(ctx context.Context, key core.PageKey) (core.PageSo
 	}
 	out := core.PageSources{Sources: []core.PageSource{}, Libraries: libs}
 	var cardRefs []core.ParamOption
+	etherNames := map[string]string{}
 	for _, sp := range e.collectionSpecs(ctx) {
+		if sp.BuiltIn && strings.HasPrefix(sp.ID, etherCollectionPrefix) {
+			etherNames[sp.ID] = sp.Name
+			continue
+		}
 		if sp.OwnerUserID == 0 && sp.Enabled && sp.RatingKey != "" {
 			cardRefs = append(cardRefs, core.ParamOption{Value: sp.RatingKey, Label: sp.Name})
 		}
@@ -86,6 +91,9 @@ func (e *Engine) PageSources(ctx context.Context, key core.PageKey) (core.PageSo
 			continue
 		}
 		ps := core.PageSource{RowSourceInfo: s, Used: used[s.Kind]}
+		if id := etherRowCollectionID(s.Kind); etherNames[id] != "" {
+			ps.CollectionID, ps.CollectionName = id, etherNames[id]
+		}
 		for _, l := range pageLibs {
 			if s.Library != 0 && s.Library != l.ID {
 				continue
@@ -117,6 +125,21 @@ func (e *Engine) PageSources(ctx context.Context, key core.PageKey) (core.PageSo
 			}
 		}
 		e.pluginSourceRefs(ctx, &ps, pageLibs)
+		if s.Kind == SourceShelf {
+			ids, err := e.shelfCollections(ctx, ps.Refs)
+			if err != nil {
+				return core.PageSources{}, err
+			}
+			ps.CollectionIDs = ids
+		}
+		for id, name := range etherNames {
+			if strings.HasPrefix(id, etherRowCollectionID(s.Kind)+"--") {
+				if ps.CollectionNames == nil {
+					ps.CollectionNames = map[string]string{}
+				}
+				ps.CollectionNames[id] = name
+			}
+		}
 		if s.Kind == SourceCollectionCards {
 			ps.Refs = cardRefs
 		}
@@ -150,7 +173,9 @@ func (e *Engine) CollectionUsage(ctx context.Context, collectionID string, pageN
 	out := []core.PageUsage{}
 	for _, p := range e.Pages(ctx) {
 		for _, r := range p.Rows {
-			if r.Source.Kind != SourceCollection || r.Source.Param("collection", "") != collectionID {
+			if r.Source.CollectionID != collectionID &&
+				(r.Source.Kind != SourceCollection || r.Source.Param("collection", "") != collectionID) &&
+				(!editableEtherSource(r.Source.Kind) || r.Source.CollectionID != "" || etherRowCollectionID(r.Source.Kind) != collectionID) {
 				continue
 			}
 			u := core.PageUsage{Page: p.Key, RowID: r.ID, RowName: r.Name, Placement: r.Placement.Mode, Position: r.Placement.Position,
