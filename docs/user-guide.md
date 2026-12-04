@@ -567,6 +567,17 @@ a check from the console. The check runs independently of playback and
 matches movies and episodes already in Ether by their external IDs. Review
 titles Ether could not match in the Trakt section.
 
+## Sync watch history with Simkl
+
+Enable Simkl under **Integrations**, then connect the viewer under **Viewers ›
+Sign-in & devices › Connected accounts**. Ether sends new completions to Simkl
+and checks Simkl for new watch history automatically, about once an hour.
+Use **Sync history** to check immediately. **Last imported activity** shows the
+latest Simkl activity covered by an import. Reconnect the viewer if Simkl
+authorization expires or is revoked.
+
+Sync keeps existing history and skips anime episodes without a verified mapping.
+
 ## Organise your Home
 
 Home and each library’s Recommended page start with editable rows. The starter

@@ -1033,7 +1033,12 @@ func (a *App) Run(ctx context.Context) error {
 	}
 	background.start(func() {
 		a.cluster.RunAsLeader(ctx, "simkl delivery", func(ctx context.Context) {
-			simkl.RunDelivery(ctx, a.simklService, func() bool { return a.cfg.Get().Simkl.Enabled }, a.log.With("component", "simkl"))
+			simkl.RunDelivery(ctx, a.simklService, a.simklEnabled, a.log.With("component", "simkl"))
+		})
+	})
+	background.start(func() {
+		a.cluster.RunAsLeader(ctx, "simkl imports", func(ctx context.Context) {
+			simkl.RunImports(ctx, a.simklService, a.simklEnabled, a.log.With("component", "simkl"))
 		})
 	})
 	background.start(func() {
