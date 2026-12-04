@@ -1614,6 +1614,7 @@ export interface EtherManifestBlock {
   health?: HealthDecl;
   permissions?: Permissions;
   settings?: SettingsSchema | Record<string, unknown>;
+  search?: { global: boolean; globalSetting?: never } | { globalSetting: string; global?: never };
   strings?: Record<string, string | Record<string, string>>;
   schedule?: ScheduleEntry[];
   contributes?: Contributes;
