@@ -136,7 +136,6 @@ function planTurn(prompt: string): PlannedTurn {
               id: "draft",
               name: "Family Movie Night",
               number: "14",
-              enabled: true,
               timezone: "America/Toronto",
               kind: "virtual",
               favorite: false,
@@ -345,7 +344,6 @@ function describeSpec(prompts: string[], mediaType: string): CollectionSpec {
     sort: ranked ? "rating" : "popularity",
     sortDesc: true,
     limit: top ? Number(top[1]) : 50,
-    enabled: true,
   });
 }
 

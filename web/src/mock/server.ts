@@ -39,7 +39,6 @@ import type {
   AddonImportNameMode,
   CollectionSpec,
   CollectionUsage,
-  CollectionUse,
   Rule,
   Source,
   TasteOverride,
@@ -108,38 +107,6 @@ const MOCK_EQUIVALENTS: Record<string, string[]> = {
 };
 
 const NOW = () => new Date();
-
-/** "Used on" for the seeded collections: the Recommendations rows that show them. */
-const COLLECTION_USAGE: Record<string, CollectionUse[]> = {
-  c1: [
-    {
-      page: "home",
-      pageName: "Home",
-      rowId: "row-edge-of-your-seat",
-      rowName: "Edge of your seat",
-      placement: "pinned",
-      position: 3,
-      schedule: "Fri–Sat evenings",
-    },
-    {
-      page: "library:1/recommended",
-      pageName: "Movies › Recommendations",
-      rowId: "row-edge-of-your-seat-movies",
-      rowName: "Edge of your seat",
-      placement: "auto",
-    },
-  ],
-  c4: [
-    {
-      page: "home",
-      pageName: "Home",
-      rowId: "row-weeknight-wind-down",
-      rowName: "Weeknight wind-down",
-      placement: "show",
-      schedule: "Mon–Thu from 6 PM",
-    },
-  ],
-};
 
 export interface FakeOptions {
   manualTitles?: boolean;
@@ -1263,9 +1230,9 @@ export function createFakeServer(opts: FakeOptions = {}) {
       ...t.spec,
       // One seeded collection is only a row (not browseable in apps), renamed
       // so it does not share a name with the built-in Short on Time source.
-      ...(id === "short-under-90" ? { name: "Weeknight wind-down", browseInApps: false } : {}),
+      ...(id === "short-under-90" ? { name: "Weeknight wind-down" } : {}),
       id: `c${seq++}`,
-      enabled: id !== "family-night",
+      browseInApps: id !== "family-night" && id !== "short-under-90",
       updatedAt: NOW().toISOString(),
       lastBuiltAt: NOW().toISOString(),
     });
@@ -1276,6 +1243,12 @@ export function createFakeServer(opts: FakeOptions = {}) {
 
   if (opts.collectionBulkDemo) {
     const base = state.collections[0]!;
+    state.collections.push({
+      ...base,
+      id: `c${seq++}`,
+      name: "Saturday movie picks",
+      ownerUserId: VIEWERS[1]!.id,
+    });
     for (const [catalogId, name] of [
       ["spotlight", "Festival Spotlight"],
       ["indies", "Independent Cinema"],
@@ -6637,7 +6610,7 @@ export function createFakeServer(opts: FakeOptions = {}) {
         return json({ collections: state.collections });
       case "POST /collections/bulk": {
         const req = body as { ids?: unknown; action?: string } | null;
-        if (!req?.action || !["delete", "publish", "unpublish", "rebuild"].includes(req.action)) {
+        if (!req?.action || !["delete", "rebuild"].includes(req.action)) {
           return err(400, "invalid_action", "unknown collection action");
         }
         const { ids, action } = req;
@@ -6659,9 +6632,8 @@ export function createFakeServer(opts: FakeOptions = {}) {
                 : { id, ok: false, reason: "not_found" };
             if (action === "delete") {
               if (current.builtIn) return { id, ok: false, reason: "conflict" };
+              pagesMock.removeCollectionRows(id.trim());
               state.collections.splice(index, 1);
-            } else if (action !== "rebuild") {
-              current.enabled = action === "publish";
             }
             return { id, ok: true };
           }),
@@ -6923,10 +6895,9 @@ export function createFakeServer(opts: FakeOptions = {}) {
             rules: [],
             limit: sel.maxItems ?? req.maxItems ?? 100,
             refresh: req.refresh ?? "daily",
-            browseInApps: req.browseInApps ?? true,
+            browseInApps: true,
             folder,
             sortOrder: idx + 1,
-            enabled: req.enabled ?? true,
             addonSync: {
               addonId,
               addonName,
@@ -6941,6 +6912,7 @@ export function createFakeServer(opts: FakeOptions = {}) {
             const saved: CollectionSpec = {
               ...existing,
               ...spec,
+              browseInApps: existing.browseInApps,
               id: existing.id,
               updatedAt: now,
             };
@@ -6972,8 +6944,6 @@ export function createFakeServer(opts: FakeOptions = {}) {
           followManifest: Boolean(req.followManifest),
           refresh: req.refresh ?? "daily",
           maxItems: req.maxItems ?? 100,
-          enabled: req.enabled ?? true,
-          browseInApps: req.browseInApps ?? true,
           catalogCount: addonId === "cinemeta" ? 4 : 6,
           managedCount: state.collections.filter((c) => c.addonSync?.addonId === addonId).length,
           removedCount: 0,
@@ -7414,7 +7384,7 @@ export function createFakeServer(opts: FakeOptions = {}) {
           name: tpl.name,
           description: tpl.description,
           templateId: tpl.id,
-          enabled: true,
+          browseInApps: true,
         });
         const saved: CollectionSpec = {
           ...spec,
@@ -7449,7 +7419,7 @@ export function createFakeServer(opts: FakeOptions = {}) {
       if (idx < 0) return err(404, "not_found", "no such collection");
       const current = state.collections[idx]!;
       if (seg[2] === "usage" && method === "GET") {
-        return json({ uses: COLLECTION_USAGE[id] ?? [] } satisfies CollectionUsage);
+        return json({ uses: pagesMock.collectionUsage(id) } satisfies CollectionUsage);
       }
       if (seg[2] === "rebuild" && method === "POST") {
         const r = evaluate(current);
@@ -7474,6 +7444,7 @@ export function createFakeServer(opts: FakeOptions = {}) {
         return json(saved);
       }
       if (method === "DELETE") {
+        pagesMock.removeCollectionRows(id);
         state.collections.splice(idx, 1);
         return new Response(null, { status: 204 });
       }

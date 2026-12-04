@@ -170,9 +170,9 @@ export function DescribeWall({
               </h3>
               <p className="mt-1.5 text-sm text-fg-muted">
                 {building
-                  ? t("The posters appear here as soon as the first draft is ready.")
+                  ? t("The posters appear here when Ether finds the first matches.")
                   : t(
-                      "Say it in plain words. Ether searches your catalogue, tries a few drafts and shows the posters as it goes. Nothing is saved until you choose.",
+                      "Say it in plain words. Ether searches your catalogue and shows the posters as it goes. Nothing is saved until you choose.",
                     )}
               </p>
               {building ? null : (

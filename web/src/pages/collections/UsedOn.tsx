@@ -1,9 +1,10 @@
-import { Badge, Skeleton } from "@braedonsaunders/appkit-ui";
-import { ArrowRight, Plus } from "lucide-react";
+import { Badge, Button, Skeleton, toast } from "@braedonsaunders/appkit-ui";
+import { ArrowRight, Plus, X } from "lucide-react";
+import { useState } from "react";
 import { Link } from "react-router-dom";
 import { ErrorPanel } from "../../components/feedback";
 import { t } from "../../i18n";
-import { api } from "../../lib/api";
+import { api, errorMessage } from "../../lib/api";
 import type { CollectionUse, RowPlacementMode } from "../../lib/contract";
 import { useAsync, type AsyncState } from "../../lib/hooks";
 import { addToPageHref, designerHref } from "../../lib/recommendations";
@@ -34,11 +35,48 @@ export function useCollectionUsage(id: string | undefined) {
  */
 export function UsedOn({
   collectionId,
+  collectionName,
   usage,
 }: {
   collectionId?: string;
+  collectionName: string;
   usage: AsyncState<CollectionUse[]>;
 }) {
+  const [removing, setRemoving] = useState(false);
+  const remove = async (use: CollectionUse) => {
+    setRemoving(true);
+    try {
+      const { page } = await api.page(use.page);
+      const matches = (row: {
+        id: string;
+        source: { kind: string; params?: Record<string, string> };
+      }) =>
+        row.id === use.rowId &&
+        row.source.kind === "collection" &&
+        row.source.params?.collection === collectionId;
+      if (use.parentRowId) {
+        const row = page.rows.find((r) => r.id === use.parentRowId);
+        if (row?.collectionPage?.rows.some(matches)) {
+          row.collectionPage.rows = row.collectionPage.rows.filter((r) => !matches(r));
+          await api.putPage(page);
+        }
+      } else if (page.rows.some(matches)) {
+        await api.putPage({
+          ...page,
+          rows: page.rows.filter((r) => !matches(r)),
+          variants: page.variants?.map((v) => ({
+            ...v,
+            rows: v.rows.filter((r) => r.row !== use.rowId),
+          })),
+        });
+      }
+      await usage.reload();
+    } catch (e) {
+      toast.error(t("That didn't work"), { description: errorMessage(e) });
+    } finally {
+      setRemoving(false);
+    }
+  };
   if (!collectionId)
     return (
       <p className="text-sm text-fg-muted">
@@ -58,21 +96,35 @@ export function UsedOn({
       {usage.data.length ? (
         <ul className="divide-y divide-border-subtle rounded-lg border border-border bg-surface">
           {usage.data.map((u) => (
-            <li key={`${u.page}/${u.rowId}`}>
+            <li key={`${u.page}/${u.rowId}`} className="flex items-center gap-1 pe-2">
               <Link
-                to={designerHref(u.page, u.rowId)}
-                aria-label={t("Edit the {row} row on {page}", { row: u.rowName, page: u.pageName })}
-                className="flex items-center gap-3 px-3 py-2.5 text-sm hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/60"
+                to={designerHref(u.page, u.parentRowId ?? u.rowId)}
+                aria-label={t("Edit the {row} row on {page}", {
+                  row: u.rowName || collectionName,
+                  page: u.pageName,
+                })}
+                className="flex min-w-0 flex-1 items-center gap-3 px-3 py-2.5 text-sm hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/60"
               >
                 <span className="min-w-0 flex-1">
                   <span className="block truncate font-medium text-fg">{u.pageName}</span>
                   <span className="block truncate text-xs text-fg-muted">
-                    {u.rowName} · {describeUse(u)}
+                    {u.rowName || collectionName} · {describeUse(u)}
                   </span>
                 </span>
                 {u.placement === "hide" ? <Badge variant="secondary">{t("Hidden")}</Badge> : null}
                 <ArrowRight size={14} className="shrink-0 text-fg-subtle" aria-hidden />
               </Link>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                disabled={removing}
+                aria-label={t("Remove row from {page}", { page: u.pageName })}
+                title={t("Remove row from {page}", { page: u.pageName })}
+                onClick={() => void remove(u)}
+              >
+                <X size={14} />
+              </Button>
             </li>
           ))}
         </ul>

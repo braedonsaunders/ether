@@ -776,7 +776,7 @@ export const SORTS = localized<{ value: CollectionSort; label: string; hint: str
 export const REFRESH_OPTIONS = localized<
   { value: CollectionSpec["refresh"]; label: string; hint: string }[]
 >(() => [
-  { value: "live", label: t("Live"), hint: t("Evaluated whenever Plex asks") },
+  { value: "live", label: t("Always up to date"), hint: t("Always up to date") },
   { value: "hourly", label: t("Hourly"), hint: t("Rebuilt every hour") },
   { value: "daily", label: t("Daily"), hint: t("Rebuilt overnight") },
   { value: "weekly", label: t("Weekly"), hint: t("Rebuilt once a week") },
@@ -798,7 +798,6 @@ export function blankSpec(mediaType: CollectionSpec["mediaType"] = "movie"): Col
     rotate: null,
     artwork: { mode: "auto" },
     browseInApps: true,
-    enabled: false,
   };
 }
 
@@ -831,9 +830,8 @@ export function previewableSpec(spec: CollectionSpec): CollectionSpec {
 export function specProblems(spec: CollectionSpec): string[] {
   const out: string[] = [];
   if (spec.releaseMode === "upcoming" || spec.releaseMode === "mixed") {
-    if (!spec.browseInApps) out.push(t("Upcoming collections must be browseable in apps."));
     if (spec.localOnly || spec.sources.length !== 1 || spec.sources[0]?.kind !== "catalog")
-      out.push(t("Upcoming titles require the whole catalogue source and remote TMDB discovery."));
+      out.push(t("Upcoming titles use Everything in your catalogue and online discovery."));
     if (
       !Number.isInteger(spec.lookaheadDays) ||
       (spec.lookaheadDays ?? 0) < 1 ||

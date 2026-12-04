@@ -64,6 +64,7 @@ export function BuildPanel({
   region: string;
 }) {
   const [addonCatalogs, setAddonCatalogs] = useState(false);
+  const upcoming = spec.releaseMode === "upcoming" || spec.releaseMode === "mixed";
   const metadata = useAsync(metadataSources, []);
   const tmdbUnavailable = metadata.data?.some(
     (source) => source.id === "tmdb" && !source.configured,
@@ -172,7 +173,13 @@ export function BuildPanel({
             ariaLabel={t("Release dates")}
             value={spec.releaseMode ?? "released"}
             onChange={(releaseMode) =>
-              update({ releaseMode, lookaheadDays: spec.lookaheadDays || 90 })
+              update({
+                releaseMode,
+                lookaheadDays: spec.lookaheadDays || 90,
+                ...(releaseMode !== "released"
+                  ? { sources: [{ kind: "catalog" }], localOnly: false }
+                  : {}),
+              })
             }
             options={[
               { value: "released", label: t("Released") },
@@ -185,9 +192,7 @@ export function BuildPanel({
           <Field
             label={t("Look ahead (days)")}
             htmlFor="lookahead-days"
-            hint={t(
-              "1–366 days. Upcoming titles use the whole catalogue source and TMDB discovery; playback is unavailable before the scheduled release date.",
-            )}
+            hint={t("1–366 days. Playback starts on the scheduled release date.")}
           >
             <NumberInput
               id="lookahead-days"
@@ -204,11 +209,17 @@ export function BuildPanel({
         <SectionHeading
           id="sources-h"
           title={t("Sources")}
-          description={t("Where candidate titles come from. Several sources are combined.")}
+          description={
+            upcoming
+              ? t("Upcoming titles use Everything in your catalogue and online discovery.")
+              : t("Where candidate titles come from. Several sources are combined.")
+          }
           actions={
-            <ActionMenu items={sourceItems} variant="outline" size="sm" label={t("Add source")}>
-              <ListPlus size={14} /> {t("Add source")}
-            </ActionMenu>
+            !upcoming ? (
+              <ActionMenu items={sourceItems} variant="outline" size="sm" label={t("Add source")}>
+                <ListPlus size={14} /> {t("Add source")}
+              </ActionMenu>
+            ) : undefined
           }
         />
         {tmdbUnavailable ? <p className="mb-2 text-sm text-fg-muted">{unavailableNote}</p> : null}
@@ -234,7 +245,7 @@ export function BuildPanel({
               descriptors={descriptors}
               unavailable={tmdbUnavailable && needsTMDB(s.kind) ? unavailableNote : undefined}
               lookupPolicy={
-                s.kind === "catalog" && spec.sources.length === 1
+                !upcoming && s.kind === "catalog" && spec.sources.length === 1
                   ? {
                       storedOnly: Boolean(spec.localOnly),
                       onChange: (storedOnly) => update({ localOnly: storedOnly }),

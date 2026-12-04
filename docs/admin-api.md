@@ -3,8 +3,8 @@
 ## Bulk collection actions
 
 `POST /ether/api/collections/bulk` requires owner authentication. Send JSON
-with an `action` of `delete`, `publish`, `unpublish`, or `rebuild` and an array of
-1–500 nonblank collection IDs from `GET /ether/api/collections`. Use strings
+with an `action` of `delete` or `rebuild` and an array of
+1–500 nonblank collection IDs from `POST /ether/api/collections/list`. Use strings
 for both numeric collection IDs and built-in slugs.
 
 ```json
