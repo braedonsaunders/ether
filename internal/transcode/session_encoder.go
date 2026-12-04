@@ -627,6 +627,7 @@ func (s *Session) startRunWithDemandLocked(ctx context.Context, seg int, bigProb
 		// Its new transport clock is signalled by an HLS discontinuity.
 		spec.Start = 0
 	}
+	s.m.guardDecode(&spec, s.releaseID)
 	if s.container == ContainerFMP4 && !s.isDASH() {
 		_, retained := s.clockLocked(&run{startSeg: seg}, s.wantTrack)
 		if video, ok := retained["vide"]; ok && s.input == s.clockInput {
@@ -727,6 +728,7 @@ func (s *Session) startRunWithDemandLocked(ctx context.Context, seg int, bigProb
 		}
 	}
 	r := &run{
+		releaseID:   s.releaseID,
 		reason:      cause,
 		chunks:      cr,
 		seq:         s.runSeq,
@@ -784,6 +786,7 @@ func (s *Session) startRunWithDemandLocked(ctx context.Context, seg int, bigProb
 			runLog.Debug("ffmpeg progress", "outTime", p.OutTime, "speed", p.Speed, "fps", p.FPS)
 		}
 	}}
+	corruption := newDecodeCorruption()
 	stderr := &lineWriter{fn: func(l string) {
 		if manifest, _, ok := pceSeekInput(spec); ok {
 			l = strings.ReplaceAll(l, manifest, "[source]")
@@ -792,6 +795,7 @@ func (s *Session) startRunWithDemandLocked(ctx context.Context, seg int, bigProb
 		if strings.Contains(strings.ToLower(l), "resize: ngx-vsr ") {
 			r.rtxConfirmed.Store(true)
 		}
+		corruption.observe(l)
 		r.stderr.add(l)
 		runLog.Debug("ffmpeg", "line", l)
 	}}
@@ -960,6 +964,10 @@ func (s *Session) startRunWithDemandLocked(ctx context.Context, seg int, bigProb
 		args, r.previewTap = s.m.appendPreviewTap(spec, args, sequence)
 		proc, err = s.m.runner.Start(Command{Path: s.m.ffmpeg, Args: args, Dir: runDir, Stdout: stdout,
 			Stderr: spec.Features.vaapiVulkan.watch(args, stderr), Background: !s.liveInput && !spec.Decision.EncodesVideo(s.info)})
+	}
+	if hasHardwareDecode(args) {
+		r.decodeCorruption = corruption
+		r.decodeInput = trackDecodeInput(spec.Input, inputLease)
 	}
 	if finishTone != nil {
 		finishTone(proc)

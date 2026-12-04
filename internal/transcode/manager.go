@@ -308,11 +308,13 @@ type Manager struct {
 	// Avoid immediately reusing a failed progressive hardware encoder on a
 	// client retry, including a retry that creates a new session.
 	httpHWFailedUntil atomic.Int64
-	activeTranscodes  atomic.Int32
-	seekPreviews      atomic.Pointer[Thumbnails]
-	remoteDelivery    atomic.Pointer[func(RemoteDeliveryEvent)]
-	feat              features
-	tempDir           string
+	// Sticky for the lifetime of this manager, keyed by release ID.
+	softwareDecodeReleases sync.Map
+	activeTranscodes       atomic.Int32
+	seekPreviews           atomic.Pointer[Thumbnails]
+	remoteDelivery         atomic.Pointer[func(RemoteDeliveryEvent)]
+	feat                   features
+	tempDir                string
 	// graphErr is the latest owner-visible reason a graph could not be built.
 	graphErr string
 
@@ -1627,6 +1629,7 @@ func (m *Manager) startHLS(ctx context.Context, req core.HLSRequest, life *encod
 		log:                     m.log.With("session", id, "initialRelease", req.ReleaseID),
 		created:                 time.Now(),
 		sessionInput: sessionInput{
+			releaseID:           req.ReleaseID,
 			softSubtitleStream:  softSubtitleStream,
 			rtxTimeline:         enhancementSelected(d),
 			rtxConfig:           rtxConfig,

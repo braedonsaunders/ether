@@ -114,6 +114,7 @@ func (s *Session) IndependentSegments() bool { return s.segmentsIndependent }
 
 // sessionInput owns one aspect of the session. Fields are guarded by Session.mu.
 type sessionInput struct {
+	releaseID              string
 	silenceAudio           bool // one replacement run only; later live reconnects retry source audio
 	textSubtitleStreams    []int
 	textSubtitleSource     string
@@ -303,6 +304,10 @@ type mkvDelivery struct {
 
 // run is one ffmpeg process producing segments from startSeg on.
 type run struct {
+	decodeCorruption    *decodeCorruption
+	decodeInput         decodeInput
+	decodeFallback      string // guarded by Session.mu
+	releaseID           string
 	previewTap          *previewTap
 	archivePrepared     bool // written by the output watcher before publishing segment zero
 	textSubtitles       map[int]*textSubtitleRead

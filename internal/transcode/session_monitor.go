@@ -138,6 +138,19 @@ func (s *Session) watch(r *run) {
 	done := r.proc.Done()
 	s.mu.Unlock()
 	var watchdog runWatchdog
+	var decodeReady <-chan struct{}
+	if r.decodeCorruption != nil {
+		decodeReady = r.decodeCorruption.ready
+	}
+	containDecode := func() {
+		s.mu.Lock()
+		kill := s.fallbackDecodeLocked(r, corruptDecodeFallback, r.decodeCorruption.line)
+		proc := r.proc
+		s.mu.Unlock()
+		if kill {
+			proc.Stop()
+		}
+	}
 	collect := func(exited bool) {
 		if r.previewTap != nil && r.previewTap.collect(exited) {
 			r.previewTap = nil
@@ -154,11 +167,22 @@ func (s *Session) watch(r *run) {
 	}
 	for {
 		select {
+		case <-decodeReady:
+			decodeReady = nil
+			containDecode()
 		case <-done:
+			if decodeReady != nil && r.decodeCorruption.trigger() != "" {
+				containDecode()
+			}
 			if r.releaseArchiveInput != nil {
 				r.releaseArchiveInput()
 			}
-			collect(true)
+			if r.decodeFallback == "" {
+				collect(true)
+			} else if r.previewTap != nil {
+				r.previewTap.finish(nil)
+				s.removals.remove(r.previewTap.path)
+			}
 			s.finish(r)
 			s.mu.Lock()
 			obsolete := s.cur != r
@@ -174,6 +198,13 @@ func (s *Session) watch(r *run) {
 			r.removeMuxOutput()
 			return
 		case <-t.C:
+			if decodeReady != nil && r.decodeCorruption.trigger() != "" {
+				decodeReady = nil
+				containDecode()
+			}
+			if r.decodeFallback != "" {
+				continue
+			}
 			collect(false)
 			s.mu.Lock()
 			s.advanceHandoffLocked(r)
@@ -586,6 +617,12 @@ func (s *Session) finish(r *run) {
 	r.paused = false
 	defer s.broadcastLocked()
 	if s.closed || r.stopped || s.cur != r {
+		return
+	}
+	if r.decodeFallback != "" {
+		if retryErr := s.startRunForLocked(r.next(), r.spec.BigProbe, r.decodeFallback); retryErr != nil {
+			s.failErr = retryErr
+		}
 		return
 	}
 	if s.measuredArchive {

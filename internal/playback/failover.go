@@ -2607,7 +2607,7 @@ func (m *Manager) failoverWith(ctx context.Context, s *session, observed *genera
 			swapCtx, cancelSwap = context.WithCancel(ctx)
 		}
 		stopCancel := context.AfterFunc(s.stopCtx, cancelSwap)
-		err = swap(swapCtx, m.urlFor(g), newInfo, target)
+		err = swap(core.WithReplacementRelease(swapCtx, g.releaseID()), m.urlFor(g), newInfo, target)
 		if err == nil {
 			if ready, ok := hls.(core.ReplacementOutputWaiter); ok {
 				readyCtx, cancelReady := context.WithTimeout(swapCtx, 30*time.Second)
@@ -2835,7 +2835,7 @@ func (m *Manager) trySkipDamagedSegment(ctx context.Context, s *session, cur *ge
 	}
 	skipCtx, cancelSkip := context.WithCancel(ctx)
 	stopCancel := context.AfterFunc(s.stopCtx, cancelSkip)
-	err := skipper.SkipDamagedSegment(skipCtx, m.urlFor(cur), cur.infoSnapshot(), at)
+	err := skipper.SkipDamagedSegment(core.WithReplacementRelease(skipCtx, cur.releaseID()), m.urlFor(cur), cur.infoSnapshot(), at)
 	stopCancel()
 	cancelSkip()
 	if err != nil {
@@ -2883,6 +2883,7 @@ func (m *Manager) rollbackHLS(s *session, hls core.HLSSession, old, replacement 
 	if err != nil || n != len(p) || ctx.Err() != nil || s.isClosed() || s.current() != old {
 		return false
 	}
+	ctx = core.WithReplacementRelease(ctx, old.releaseID())
 	if buffered, ok := hls.(core.BufferedInputSwapper); ok {
 		err = buffered.SwapInputBuffered(ctx, m.urlFor(old), old.infoSnapshot(), at)
 	} else {

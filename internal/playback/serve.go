@@ -947,9 +947,19 @@ func (m *Manager) copyRange(ctx context.Context, w io.Writer, g *generation, off
 		}
 	}()
 	flushFirst := !background
+	trackInput := input != nil && meter
 	for c := range ch {
 		if c.n > 0 {
+			if trackInput {
+				input.pendingWrites.Add(1)
+			}
 			k, err := w.Write((*c.buf)[:c.n])
+			if trackInput {
+				if k > 0 {
+					input.lastWrite.Store(time.Now().UnixNano())
+				}
+				input.pendingWrites.Add(-1)
+			}
 			written += int64(k)
 			onWrite(k)
 			if err == nil && k < c.n {

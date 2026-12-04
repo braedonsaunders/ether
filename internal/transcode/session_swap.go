@@ -205,6 +205,7 @@ func (s *Session) swapInput(ctx context.Context, inputURL string, info core.Medi
 		s.sourceLimitKbps, s.sourceLimitPicture = 0, nil
 		s.textSubtitleStreams = nil // The durable source identity belongs to the original input.
 		s.textSubtitleSource = ""
+		s.releaseID = core.ReplacementRelease(ctx)
 		s.healTimestamps = false // clock evidence belongs to the sampled input
 		s.adaptiveCopyAligned = false
 		s.adaptiveCopyDecodeLead = 0
@@ -544,6 +545,7 @@ func (s *Session) SkipDamagedSegment(ctx context.Context, inputURL string, info 
 				}
 			}
 			s.replayKey, s.replaySegments = [32]byte{}, nil
+			s.releaseID = core.ReplacementRelease(ctx)
 			s.input = inputURL
 			s.info = info
 			s.decision = nextDecision

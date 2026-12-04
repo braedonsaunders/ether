@@ -656,6 +656,7 @@ func (s *httpSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if probe.HasSeekFrom && spec.Input == probe.Input && spec.Start == probe.Start {
 			spec.SeekFrom, spec.HasSeekFrom = probe.SeekFrom, true
 		}
+		s.m.guardDecode(&spec, s.req.ReleaseID)
 		finishTone := s.m.admitVAAPITone(&spec, s.id)
 		if spec.vaapiToneDecision != nil && spec.vaapiToneDecision.Route == "unavailable" {
 			s.mu.Unlock()
@@ -666,7 +667,14 @@ func (s *httpSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		pr, pw := io.Pipe()
 		stderr := newTailBuffer(40)
 		args := buildArgs(spec)
-		cmd := Command{Path: s.m.ffmpeg, Args: args, Stdout: pw, Stderr: spec.Features.vaapiVulkan.watch(args, &lineWriter{fn: stderr.add})}
+		corruption := newDecodeCorruption()
+		hwDecode := hasHardwareDecode(args)
+		cmd := Command{Path: s.m.ffmpeg, Args: args, Stdout: pw, Stderr: spec.Features.vaapiVulkan.watch(args, &lineWriter{fn: func(line string) {
+			stderr.add(line)
+			if hwDecode {
+				corruption.observe(redactRTXLine(line, spec.Input, spec.commandHeaders()))
+			}
+		}})}
 		encoding := s.req.Info.Video() != nil && !s.req.Decision.VideoCopy
 		work, err := s.life.runWork(encoding)
 		if err != nil {
@@ -715,7 +723,14 @@ func (s *httpSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		stopCancel := context.AfterFunc(r.Context(), func() { _ = pr.CloseWithError(r.Context().Err()); proc.Stop() })
 		var started atomic.Bool
 		var timer *time.Timer
-		if timeout := s.m.opts.stallTimeout; timeout > 0 {
+		var guardDone <-chan string
+		var input io.Reader = pr
+		timeout := s.m.opts.stallTimeout
+		if hwDecode {
+			reader := &decodePipeReader{PipeReader: pr}
+			input = reader
+			guardDone = watchHTTPDecode(proc, reader, corruption, trackDecodeInput(spec.Input, lease), timeout)
+		} else if timeout > 0 {
 			timer = time.AfterFunc(timeout, func() {
 				if !started.Load() {
 					_ = pr.CloseWithError(errors.New("transcode: HTTP startup stalled"))
@@ -724,7 +739,7 @@ func (s *httpSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			})
 		}
 		buf := make([]byte, 32*1024)
-		n, readErr := pr.Read(buf)
+		n, readErr := input.Read(buf)
 		if n > 0 {
 			started.Store(true)
 		}
@@ -737,11 +752,11 @@ func (s *httpSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeHTTPHeaders(w, httpContentType(spec.Info, spec.Decision))
 			fw := &httpWriteTracker{writer: flushWriter{ResponseWriter: w, s: s, timeout: s.m.opts.httpWriteTimeout}}
 			if spec.usesHW() {
-				copyErr = copyHTTPMatroska(fw, io.MultiReader(bytes.NewReader(buf[:n]), pr))
+				copyErr = copyHTTPMatroska(fw, io.MultiReader(bytes.NewReader(buf[:n]), input))
 			} else {
 				_, copyErr = fw.Write(buf[:n])
 				if copyErr == nil && readErr == nil {
-					_, copyErr = io.Copy(fw, pr)
+					_, copyErr = io.Copy(fw, input)
 				}
 			}
 			clientWriteFailed = fw.failed
@@ -752,12 +767,27 @@ func (s *httpSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			proc.Stop()
 		}
 		<-proc.Done()
+		var reason, trigger string
+		if guardDone != nil {
+			reason = <-guardDone
+			switch reason {
+			case stalledDecodeFallback:
+				trigger = "no FFmpeg output while input was flowing"
+			case corruptDecodeFallback:
+				trigger = corruption.trigger()
+			}
+		}
 		procErr := proc.Err()
 		s.mu.Lock()
 		current := !s.closed && s.requestSeq == seq
 		streamFailed := current && r.Context().Err() == nil && !clientWriteFailed && (procErr != nil || copyErr != nil)
 		hardwareFailed := streamFailed && spec.usesHW() && procErr != nil && looksLikeEncoderFailure(stderr.String(), spec)
-		if hardwareFailed && decodeInitFailure(stderr.String(), spec) {
+		if trigger != "" {
+			s.softwareDecode = true
+			s.m.recordDecodeFallback(s.log, spec, s.id, s.req.ReleaseID, reason, trigger)
+			streamFailed = current && r.Context().Err() == nil && !clientWriteFailed
+			hardwareFailed = true
+		} else if hardwareFailed && decodeInitFailure(stderr.String(), spec) {
 			s.softwareDecode = true
 			if caps := spec.Features.decode; caps != nil {
 				caps.reject(spec.Accel, spec.Info.Video())
@@ -795,7 +825,9 @@ func (s *httpSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if spec.LiveInput && procErr != nil && missingLiveAudio(spec, stderr.String()) {
 				silenceAudio = true
 			}
-			s.log.Warn("http transcode produced no output; retrying")
+			if trigger == "" {
+				s.log.Warn("http transcode produced no output; retrying")
+			}
 			continue
 		}
 		http.Error(w, "transcode failed", http.StatusBadGateway)
