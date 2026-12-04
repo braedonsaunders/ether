@@ -853,7 +853,9 @@ func (i *instance) command(w http.ResponseWriter, r *http.Request) {
 				problem(w, 400, "request", "invalid_bitrate")
 				return
 			}
-			if s.client.Features.AdaptiveHLS && s.channelID == "" && s.media.Video() != nil {
+			fallback, _ := s.plan["fallback"].(object)
+			preparedCopyFallback := fallback["state"] == "ready" && s.playsLocalVideoCopy()
+			if s.client.Features.AdaptiveHLS && s.channelID == "" && s.media.Video() != nil && !preparedCopyFallback {
 				adaptiveCap = *b.MaxBitrate
 				adaptivePath(s.plan, adaptivePathID)
 				pathID = adaptivePathID
@@ -1366,17 +1368,20 @@ func (i *instance) switchPlaybackPath(w http.ResponseWriter, r *http.Request, v 
 		format = frontend.StreamHTTP
 	}
 	origin := pos
+	useAdaptive := s.client.Features.AdaptiveHLS && s.rungFor(path) == ""
 	if fallback, ok := s.plan["fallback"].(object); ok && fallback["state"] == "ready" && fallback["pathId"] == pathID && pathBitrate(path) == adaptiveCap {
 		if at, ok := path["timelineOriginSeconds"].(float64); ok {
 			if prepared, valid := seconds(at); valid && prepared <= pos {
 				origin = prepared
+				// The local copy session already owns the prepared fixed rung.
+				useAdaptive = useAdaptive || s.playsLocalVideoCopy()
 			}
 		}
 	}
 	var url string
 	var err error
 	if !s.port(w, func() {
-		url, err = i.host.Sessions.StartStream(r.Context(), i.access(r, v), id, frontend.StreamRequest{Format: format, Position: origin, LazyStart: true, Continuous: true, AdaptiveHLS: s.client.Features.AdaptiveHLS && s.rungFor(path) == "", AdaptiveMaxBitrate: adaptiveCap, ReencodeVideo: handoff})
+		url, err = i.host.Sessions.StartStream(r.Context(), i.access(r, v), id, frontend.StreamRequest{Format: format, Position: origin, LazyStart: true, Continuous: true, AdaptiveHLS: useAdaptive, AdaptiveMaxBitrate: adaptiveCap, ReencodeVideo: handoff})
 	}) {
 		return false, nil
 	}

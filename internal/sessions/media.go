@@ -424,15 +424,8 @@ func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id s
 	}
 	request := core.HLSRequest{WaitForEncoder: !req.PrepareOnly && !req.NoEncoderWait, EncoderViewer: viewer.Username, FirstSegmentAt: firstSegmentAt, LazyStart: req.LazyStart, Diagnostics: req.Continuous, Continuous: req.Continuous, RequireIndependentProof: b.policy(s.public.Protocol).DistributedBindings, SessionID: id, ReleaseID: ps.SourceReleaseID(), InputURL: b.deps.Playback.InputURL(s.playID), NoVideoTranscode: !s.live && b.videoOff(s.caps), Info: ps.Info, Decision: dec, StartOffset: startAt, SegmentDuration: req.SegmentDuration, Protocol: proto}
 	if req.Continuous && s.public.Protocol == "vela" && !adaptive {
-		variants, _, e := b.qualityPlan(ctx, s, viewer)
-		if e != nil {
-			return "", e
-		}
-		request.QualityRungs = true
-		request.QualityVariants = make([]core.QualityVariant, 0, len(variants))
-		for _, variant := range variants {
-			request.QualityVariants = append(request.QualityVariants, variant)
-			request.QualityRungIDs = append(request.QualityRungIDs, variant.Rung.ID)
+		if err := b.addVelaQualityRungs(ctx, &request, s, viewer); err != nil {
+			return "", err
 		}
 		b.addSDRFallback(&request, ps.Info, dec, s, b.qualityBitrateCap(ctx, s, viewer, ps.Info.BitrateKbps))
 	}
@@ -454,6 +447,11 @@ func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id s
 		switch {
 		case s.allowTranscoding != nil && !*s.allowTranscoding || b.videoOff(s.caps):
 			request.AdaptiveUnavailable = "transcoding_disabled"
+		case prefersVelaLocalCopy(s, dec, request.AdaptiveMaxKbps):
+			request.AdaptiveUnavailable = "local_video_copy"
+			if err := b.addVelaQualityRungs(ctx, &request, s, viewer); err != nil {
+				return "", err
+			}
 		default:
 			base := b.adaptiveVideoDecision(ps, s, dec)
 			base, shared := transcode.AdaptiveAudio(ps.Info, base, s.caps)

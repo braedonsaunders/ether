@@ -328,3 +328,34 @@ func TestAdaptiveQualityVariantsRespectsToneMapCeiling(t *testing.T) {
 		}
 	})
 }
+
+func TestVelaKeepsLocalAndroidTVCopy(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		protocol frontend.Protocol
+		platform string
+		remote   bool
+		maxKbps  int
+		copy     bool
+		want     bool
+	}{
+		{"local Android TV", "vela", "androidtv", false, 0, true, true},
+		{"remote Android TV", "vela", "androidtv", true, 0, true, false},
+		{"capped Android TV", "vela", "androidtv", false, 7000, true, false},
+		{"re-encoded Android TV", "vela", "androidtv", false, 0, false, false},
+		{"Android phone", "vela", "android", false, 0, true, false},
+		{"Apple TV", "vela", "tvos", false, 0, true, false},
+		{"Jellyfin Android TV", "jellyfin", "androidtv", false, 0, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &brokerSession{
+				public: frontend.Session{Protocol: tc.protocol, Device: core.Device{Platform: tc.platform}},
+				caps:   core.ClientCaps{HDR10: true, Remote: tc.remote},
+			}
+			d := core.Decision{VideoCopy: tc.copy}
+			if got := prefersVelaLocalCopy(s, d, tc.maxKbps); got != tc.want {
+				t.Fatalf("prefer copy = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}

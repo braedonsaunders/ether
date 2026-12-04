@@ -113,6 +113,35 @@ func (b *Broker) qualityBitrateCap(ctx context.Context, s *brokerSession, viewer
 	return kbps
 }
 
+func (b *Broker) addVelaQualityRungs(ctx context.Context, request *core.HLSRequest, s *brokerSession, viewer *core.Viewer) error {
+	variants, _, err := b.qualityPlan(ctx, s, viewer)
+	if err != nil {
+		return err
+	}
+	request.QualityRungs = true
+	for _, variant := range variants {
+		request.QualityVariants = append(request.QualityVariants, variant)
+		request.QualityRungIDs = append(request.QualityRungIDs, variant.Rung.ID)
+	}
+	return nil
+}
+
+// Media3's cold bandwidth estimate can select an SD encode even when the
+// copy leads the master. Keep the source video for uncapped local Android
+// TV playback, with separate fixed paths for step-down and manual quality.
+func prefersVelaLocalCopy(s *brokerSession, d core.Decision, maxKbps int) bool {
+	if s.public.Protocol != "vela" || s.live || s.caps.Remote || maxKbps > 0 || !d.VideoCopy {
+		return false
+	}
+	for _, platform := range []string{s.caps.Platform, s.public.Device.Platform} {
+		switch strings.ToLower(strings.TrimSpace(platform)) {
+		case "androidtv", "android-tv", "android tv":
+			return true
+		}
+	}
+	return false
+}
+
 // Use a single H.264 decoder across an SDR adaptive presentation when the
 // client accepts it. Preserve the negotiated codec for HDR sources, including
 // those already planned as a tone-mapped encode.
