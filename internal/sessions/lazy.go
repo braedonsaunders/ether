@@ -184,31 +184,15 @@ func (s *lazyStreams) issueOutput(ctx context.Context, credential string, req fr
 	}
 	token := rand.Text()
 	if stable {
-		// This token never leaves the process: it keys an authenticated path's
-		// reusable session and cannot be used as the issuing credential.
-		identity, err := json.Marshal(struct {
-			Protocol           frontend.Protocol
-			ViewerID           int64
-			DeviceID           string
-			Item               core.RatingKey
-			Version            string
-			ExpectedSourceETag string
-			DetailSource       string
-		}{s.protocol, viewer.ID, req.Device.ID, req.Item, req.Version, req.ExpectedSourceETag, req.DetailSource})
-		if err != nil {
-			return "", core.ErrNotAvailable
-		}
 		if lineup {
-			identity, err = json.Marshal(req)
+			identity, err := json.Marshal(req)
 			if err != nil {
 				return "", core.ErrNotAvailable
 			}
-			identity = append([]byte("lineup\x00"), identity...)
+			token = authenticatedLazyToken(credential, append([]byte("lineup\x00"), identity...))
+		} else {
+			token = authenticatedFileToken(credential, viewer.ID, req)
 		}
-		mac := hmac.New(sha256.New, []byte(credential))
-		_, _ = mac.Write([]byte("ether-authenticated-lazy-v1\x00"))
-		_, _ = mac.Write(identity)
-		token = base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 	}
 	if stable && !lineup {
 		// Authenticated paths are requested for every range. Check only local
@@ -398,6 +382,55 @@ func (s *lazyStreams) ServeAuthenticated(w http.ResponseWriter, r *http.Request,
 	u.RawPath = ""
 	clone.URL = &u
 	s.ServeHTTP(w, clone)
+}
+
+// These tokens are internal bindings, never issued as bearer capabilities.
+func authenticatedFileToken(credential string, viewerID int64, req frontend.PlanRequest) string {
+	identity, _ := json.Marshal(struct {
+		Protocol           frontend.Protocol
+		ViewerID           int64
+		DeviceID           string
+		Item               core.RatingKey
+		Version            string
+		ExpectedSourceETag string
+		DetailSource       string
+	}{req.Protocol, viewerID, req.Device.ID, req.Item, req.Version, req.ExpectedSourceETag, req.DetailSource})
+	return authenticatedLazyToken(credential, identity)
+}
+
+func authenticatedLazyToken(credential string, identity []byte) string {
+	mac := hmac.New(sha256.New, []byte(credential))
+	_, _ = mac.Write([]byte("ether-authenticated-lazy-v1\x00"))
+	_, _ = mac.Write(identity)
+	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+}
+
+func (s *lazyStreams) OpenFileMetadata(ctx context.Context, credential string, req frontend.PlanRequest) (int64, string, bool) {
+	playback, ok := s.broker.deps.Playback.(interface {
+		WebDAVFileMetadata(string) (int64, string, bool)
+	})
+	if !ok || s.protocol != "webdav" || req.Protocol != s.protocol || req.Viewer == nil {
+		return 0, "", false
+	}
+	ref, viewer, err := s.grants.GrantReference(ctx, string(s.protocol), credential)
+	if err != nil || viewer == nil || viewer.ID != req.Viewer.ID || ref == "" {
+		return 0, "", false
+	}
+	binding := lazyHash(authenticatedFileToken(credential, viewer.ID, req))
+	s.broker.mu.Lock()
+	entry := s.broker.lazySessions[binding]
+	s.broker.mu.Unlock()
+	if entry.id == "" || entry.expires <= s.broker.deps.Now().UnixMilli() {
+		return 0, "", false
+	}
+	access := frontend.SessionAccess{Viewer: viewer, Device: req.Device, Protocol: s.protocol}
+	active, viewer, err := s.broker.accessSessionBinding(ctx, access, entry.id, true, false)
+	if err != nil || active.public.Item != req.Item || active.format != frontend.StreamDirect ||
+		active.caps.Remote != req.Caps.Remote || active.originalFailure || active.originalReplaced ||
+		!s.broker.currentItemPolicy(ctx, viewer, active) {
+		return 0, "", false
+	}
+	return playback.WebDAVFileMetadata(active.playID)
 }
 
 func (s *lazyStreams) ServeHTTP(w http.ResponseWriter, r *http.Request) {

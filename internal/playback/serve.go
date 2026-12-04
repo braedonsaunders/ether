@@ -249,7 +249,8 @@ func (m *Manager) serveRange(w http.ResponseWriter, r *http.Request, sessionID s
 	rangeGen := s.cur
 	replaced := rangeGen != s.virtualGen
 	compatible := s.directRangeCompatibleLocked()
-	if (recovered != "" && original.Revision != recovered) || (recovered == "" && !compatible) {
+	webdav := s.ident.surface == "webdav"
+	if s.closed || (recovered != "" && original.Revision != recovered) || (recovered == "" && !compatible && !webdav) {
 		s.mu.Unlock()
 		// A remux handoff needs a new playback decision. The original file
 		// URL still identifies the old container and its byte coordinates.
@@ -272,13 +273,29 @@ func (m *Manager) serveRange(w http.ResponseWriter, r *http.Request, sessionID s
 		rep.modTime = time.Time{} // only the fresh revision validates replacement ranges
 		name = rangeGen.src.Name()
 	}
+	if webdav {
+		size, tag, ok := rangeGen.webDAVFileMetadata()
+		if !ok {
+			s.mu.Unlock()
+			http.Error(w, "media source unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		rep.size, rep.etag, rep.modTime = size, tag, time.Time{}
+		name = rangeGen.src.Name()
+		// Only one nonempty If-Range validator is meaningful. Ignore the
+		// Range when ambiguous instead of selecting the first validator.
+		if values := r.Header.Values("If-Range"); len(values) > 1 || (len(values) == 1 && strings.TrimSpace(values[0]) == "") {
+			r = r.Clone(r.Context())
+			r.Header.Del("Range")
+		}
+	}
 	if rangeGen != nil {
 		if ct := contentTypeForInfo(rangeGen.infoSnapshot(), name, sourceMIME(rangeGen.src)); ct != "" && ct != "application/octet-stream" {
 			rep.contentType = ct
 		}
 	}
 	policy, customResponse := core.RangeResponseFrom(r.Context())
-	if replaced && policy.Serve == nil {
+	if replaced && !webdav && policy.Serve == nil {
 		policy.StrictRanges = true
 		r = r.WithContext(core.WithRangeResponse(r.Context(), policy))
 	}
@@ -292,13 +309,13 @@ func (m *Manager) serveRange(w http.ResponseWriter, r *http.Request, sessionID s
 		rep.contentType = policy.FilterContentType(rep.contentType)
 	}
 	var grant *provisionalGrant
-	if allowPrefix && m.articlePrefix.Load() && !replaced && recovered == "" &&
+	if allowPrefix && !webdav && m.articlePrefix.Load() && !replaced && recovered == "" &&
 		r.Header.Get(core.DeliveryHopHeader) == "" && !strings.Contains(r.Header.Get("Range"), ",") {
 		grant = newProvisionalGrant(rangeGen)
 	}
-	freshCoordinates := recovered != ""
+	freshCoordinates := recovered != "" || (webdav && (replaced || !compatible))
 	var pinned *generation
-	if freshCoordinates || original.Revision != "" {
+	if webdav || freshCoordinates || original.Revision != "" {
 		pinned = rangeGen
 	}
 	onOriginalLost := original.Lost
@@ -412,7 +429,7 @@ func (m *Manager) streamClientRange(ctx context.Context, w io.Writer, s *session
 	vend := vstart + length
 	vpos := vstart
 	srcpos := vpos
-	if !freshCoordinates {
+	if !freshCoordinates && (pinned == nil || s.ident.surface != "webdav") {
 		srcpos = s.toSource(g, vpos)
 	}
 	if failure := g.sourceFailure(); errors.Is(failure, core.ErrOriginalLost) {

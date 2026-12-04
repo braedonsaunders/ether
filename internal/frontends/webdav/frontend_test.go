@@ -428,6 +428,7 @@ func TestWebDAVGETUsesMountDeviceID(t *testing.T) {
 		t.Fatalf("unexpected device ID prefix: %v", rec.devices)
 	}
 }
+
 func TestWebDAVGETLogsWarningWhenClientIPUnavailable(t *testing.T) {
 	proxyWarnings.Lock()
 	clear(proxyWarnings.peers)
@@ -486,9 +487,22 @@ func TestWebDAVGETLogsWarningWhenClientIPUnavailable(t *testing.T) {
 		}
 	}
 }
+
+type openFileMetadata struct {
+	authenticatedRanges
+	size int64
+	tag  string
+}
+
+func (f *openFileMetadata) OpenFileMetadata(context.Context, string, frontend.PlanRequest) (int64, string, bool) {
+	return f.size, f.tag, f.size > 0
+}
+
 func TestWebDAVHeadAcceptRangesAndETag(t *testing.T) {
 	movie := frontend.Title{Key: frontend.RatingKey(1000000000000042), Type: "movie", Title: "Film", Year: 2024}
+	files := &openFileMetadata{}
 	host := frontend.Host{
+		LazyStreams: files,
 		Identity: frontendtest.Identity{ResolveFunc: func(_ context.Context, token string) (*frontend.Viewer, error) {
 			if token != "grant" {
 				return nil, errors.New("bad grant")
@@ -504,7 +518,10 @@ func TestWebDAVHeadAcceptRangesAndETag(t *testing.T) {
 			},
 		},
 		Sessions: frontendtest.Sessions{
-			PlanFunc: func(context.Context, frontend.PlanRequest) (frontend.PlayPlan, error) {
+			PlanFunc: func(_ context.Context, req frontend.PlanRequest) (frontend.PlayPlan, error) {
+				if !req.Intent.Estimate {
+					t.Fatal("metadata requested a source resolution")
+				}
 				return frontend.PlayPlan{Estimated: true, Media: frontend.MediaInfo{Size: 123456}}, nil
 			},
 		},
@@ -515,35 +532,46 @@ func TestWebDAVHeadAcceptRangesAndETag(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantETag := `"1000000000000042-123456"`
-
-	req := httptest.NewRequest(http.MethodHead, "/webdav/Movies/Film%20%282024%29/Film%20%282024%29.mkv", nil)
-	req.SetBasicAuth("7", "grant")
-	w := httptest.NewRecorder()
-	inst.Handler().ServeHTTP(w, req)
-	if w.Code != http.StatusOK {
-		t.Fatalf("HEAD status=%d want=200", w.Code)
-	}
-	if got := w.Header().Get("Accept-Ranges"); got != "bytes" {
-		t.Fatalf("HEAD Accept-Ranges=%q want=bytes", got)
-	}
-	if got := w.Header().Get("ETag"); got != wantETag {
-		t.Fatalf("HEAD ETag=%q want=%q", got, wantETag)
-	}
-
-	preq := httptest.NewRequest("PROPFIND", "/webdav/Movies/Film%20%282024%29/Film%20%282024%29.mkv", nil)
-	preq.SetBasicAuth("7", "grant")
-	preq.Header.Set("Depth", "0")
-	pw := httptest.NewRecorder()
-	inst.Handler().ServeHTTP(pw, preq)
-	if pw.Code != 207 {
-		t.Fatalf("PROPFIND status=%d want=207", pw.Code)
-	}
-	var ms davMulti
-	if err := xml.Unmarshal(pw.Body.Bytes(), &ms); err != nil {
-		t.Fatalf("unmarshal PROPFIND: %v", err)
-	}
-	if len(ms.Responses) != 1 || ms.Responses[0].Propstat.Prop.ETag != wantETag {
-		t.Fatalf("PROPFIND getetag=%q want=%q", ms.Responses[0].Propstat.Prop.ETag, wantETag)
+	const target = "/webdav/Movies/Film%20%282024%29/Film%20%282024%29.mkv"
+	for _, tc := range []struct {
+		name     string
+		size     int64
+		wantSize string
+		etag     string
+	}{
+		{name: "estimate only", wantSize: "123456"},
+		{name: "opened release", size: 345678, wantSize: "345678", etag: `"opened-file"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			files.size, files.tag = tc.size, tc.etag
+			req := httptest.NewRequest(http.MethodHead, target, nil)
+			req.SetBasicAuth("7", "grant")
+			req.Header.Set("If-None-Match", `"opened-file"`)
+			w := httptest.NewRecorder()
+			inst.Handler().ServeHTTP(w, req)
+			if w.Code != http.StatusOK || w.Header().Get("Accept-Ranges") != "bytes" ||
+				w.Header().Get("ETag") != tc.etag || w.Header().Get("Content-Length") != tc.wantSize {
+				t.Fatalf("HEAD status=%d headers=%v, want size=%q tag=%q", w.Code, w.Header(), tc.wantSize, tc.etag)
+			}
+			preq := httptest.NewRequest("PROPFIND", target, nil)
+			preq.SetBasicAuth("7", "grant")
+			preq.Header.Set("Depth", "0")
+			pw := httptest.NewRecorder()
+			inst.Handler().ServeHTTP(pw, preq)
+			if pw.Code != 207 {
+				t.Fatalf("PROPFIND status=%d want=207", pw.Code)
+			}
+			var ms davMulti
+			if err := xml.Unmarshal(pw.Body.Bytes(), &ms); err != nil {
+				t.Fatalf("unmarshal PROPFIND: %v", err)
+			}
+			if len(ms.Responses) != 1 {
+				t.Fatalf("PROPFIND responses=%v", ms.Responses)
+			}
+			prop := ms.Responses[0].Propstat.Prop
+			if prop.ETag != tc.etag || prop.Size == nil || fmt.Sprint(*prop.Size) != tc.wantSize {
+				t.Fatalf("PROPFIND properties=%+v, want size=%q tag=%q", prop, tc.wantSize, tc.etag)
+			}
+		})
 	}
 }

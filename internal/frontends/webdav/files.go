@@ -233,27 +233,34 @@ type davMulti struct {
 	Responses []davResponse `xml:"response"`
 }
 
-func (i *instance) estimate(r *http.Request, viewer *frontend.Viewer, device frontend.Device, key frontend.RatingKey) *int64 {
+func (i *instance) fileMetadata(r *http.Request, viewer *frontend.Viewer, device frontend.Device, key frontend.RatingKey, credential string) (*int64, string) {
 	if i.host.Capabilities == nil || i.host.ClientIP == nil {
-		return nil
+		return nil, ""
 	}
 	ip, ok := i.host.ClientIP(r)
 	if !ok {
-		return nil
+		return nil, ""
 	}
 	ctx := frontend.WithClientIP(r.Context(), ip)
 	profile, err := i.host.Capabilities.Build(ctx, frontend.CapabilityRequest{Viewer: viewer, Device: caps.DeviceInfo{Protocol: "webdav", ClientID: device.ID, Product: device.Product}, UserAgent: r.UserAgent()})
 	if err != nil {
-		return nil
+		return nil, ""
 	}
-	plan, err := i.host.Sessions.Plan(ctx, frontend.PlanRequest{Viewer: viewer, Device: device, Protocol: "webdav", Item: key, Caps: profile.Client, Intent: frontend.PlayIntent{Estimate: true, Options: frontend.DecideOptions{DirectPlay: true}}})
+	req := frontend.PlanRequest{Viewer: viewer, Device: device, Protocol: "webdav", Item: key, Caps: profile.Client, Intent: frontend.PlayIntent{Options: frontend.DecideOptions{DirectPlay: true}}}
+	if files, ok := i.host.LazyStreams.(frontend.AuthenticatedFileMetadata); ok {
+		if size, tag, found := files.OpenFileMetadata(ctx, credential, req); found {
+			return &size, tag
+		}
+	}
+	req.Intent.Estimate = true
+	plan, err := i.host.Sessions.Plan(ctx, req)
 	if err != nil || !plan.Estimated || plan.Media.Size <= 0 {
-		return nil
+		return nil, ""
 	}
-	return &plan.Media.Size
+	return &plan.Media.Size, ""
 }
 
-func davItem(prefix string, node resource, size *int64) davResponse {
+func davItem(prefix string, node resource, size *int64, etag string) davResponse {
 	u := url.URL{Path: prefix}
 	if node.dir && !strings.HasSuffix(u.Path, "/") {
 		u.Path += "/"
@@ -263,9 +270,7 @@ func davItem(prefix string, node resource, size *int64) davResponse {
 		props.Resource.Collection = &struct{}{}
 	} else {
 		props.ContentType = "application/octet-stream"
-		if size != nil {
-			props.ETag = fmt.Sprintf(`"%d-%d"`, node.title.Key, *size)
-		}
+		props.ETag = etag
 	}
 	return davResponse{Href: u.EscapedPath(), Propstat: davPropstat{Prop: props, Status: "HTTP/1.1 200 OK"}}
 }
@@ -292,10 +297,11 @@ func (i *instance) handleFile(w http.ResponseWriter, r *http.Request, viewer *fr
 		}
 		prefix := clientnet.JoinPrefix(fwdPrefix, "/webdav") + r.URL.Path
 		var size *int64
+		var tag string
 		if !node.dir {
-			size = i.estimate(r, viewer, device, node.title.Key)
+			size, tag = i.fileMetadata(r, viewer, device, node.title.Key, credential)
 		}
-		result := davMulti{XMLNS: "DAV:", Responses: []davResponse{davItem(prefix, node, size)}}
+		result := davMulti{XMLNS: "DAV:", Responses: []davResponse{davItem(prefix, node, size, tag)}}
 		if depth == "1" && node.dir {
 			children, err := i.children(r, viewer, device, node)
 			if err != nil {
@@ -304,10 +310,11 @@ func (i *instance) handleFile(w http.ResponseWriter, r *http.Request, viewer *fr
 			}
 			for _, child := range children {
 				var size *int64
+				var tag string
 				if !child.dir {
-					size = i.estimate(r, viewer, device, child.title.Key)
+					size, tag = i.fileMetadata(r, viewer, device, child.title.Key, credential)
 				}
-				result.Responses = append(result.Responses, davItem(strings.TrimRight(prefix, "/")+"/"+child.name, child, size))
+				result.Responses = append(result.Responses, davItem(strings.TrimRight(prefix, "/")+"/"+child.name, child, size, tag))
 			}
 		}
 		w.Header().Set("Content-Type", "application/xml; charset=utf-8")
@@ -323,9 +330,12 @@ func (i *instance) handleFile(w http.ResponseWriter, r *http.Request, viewer *fr
 	if r.Method == http.MethodHead {
 		w.Header().Set("Content-Type", "application/octet-stream")
 		w.Header().Set("Accept-Ranges", "bytes")
-		if size := i.estimate(r, viewer, device, node.title.Key); size != nil {
+		size, tag := i.fileMetadata(r, viewer, device, node.title.Key, credential)
+		if size != nil {
 			w.Header().Set("Content-Length", fmt.Sprint(*size))
-			w.Header().Set("ETag", fmt.Sprintf(`"%d-%d"`, node.title.Key, *size))
+		}
+		if tag != "" {
+			w.Header().Set("ETag", tag)
 		}
 		w.WriteHeader(http.StatusOK)
 		return
