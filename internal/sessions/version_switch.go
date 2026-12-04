@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -18,6 +19,7 @@ const (
 	versionSwitchWait       = 4 * time.Second
 	versionSwitchFastWait   = 250 * time.Millisecond
 	versionSwitchRetryAfter = 5 * time.Second
+	versionSwitchRetireWait = 500 * time.Millisecond
 )
 
 var _ frontend.VersionSwitcher = (*Broker)(nil)
@@ -332,7 +334,7 @@ func (b *Broker) SwitchVersion(ctx context.Context, a frontend.SessionAccess, se
 		}
 	}
 
-	if err := b.retireAudio(ctx, s); err != nil {
+	if err := b.retireVersionDelivery(ctx, s); err != nil {
 		return frontend.PlayPlan{}, err
 	}
 	if !sameSource {
@@ -344,9 +346,6 @@ func (b *Broker) SwitchVersion(ctx context.Context, a frontend.SessionAccess, se
 			}
 		}
 	}
-	if b.deps.Transcoder != nil {
-		b.transcodeStop(sessionID)
-	}
 
 	b.mu.Lock()
 	live := b.sessions[sessionID]
@@ -355,6 +354,7 @@ func (b *Broker) SwitchVersion(ctx context.Context, a frontend.SessionAccess, se
 		return frontend.PlayPlan{}, core.ErrNotFound
 	}
 	oldPlayID := live.playID
+	oldReads := slices.Clone(live.servingReads)
 	oldPinned := live.sourcePinned
 	oldHold := live.trickplay
 	stopOld := false
@@ -363,11 +363,13 @@ func (b *Broker) SwitchVersion(ctx context.Context, a frontend.SessionAccess, se
 		stopOld = b.releaseSessionSourceLocked(oldPlayID)
 		live.trickplay = nil
 		live.originalSubstituted = false
-		// A previous original grant may already be in the decoder.
-		if oldPinned || s.originalReplaced {
-			live.grant = rand.Text()
-			live.public.MediaPath = "/sessions/media/" + sessionID + "/" + live.grant + "/file"
-		}
+	}
+	// Cached encoder URLs must not resolve to the replacement's segments.
+	// Original file grants also carry the identity of a pinned source.
+	if s.format == frontend.StreamHLS || s.format == frontend.StreamDASH || s.format == frontend.StreamHTTP ||
+		(!sameSource && (oldPinned || s.originalReplaced)) {
+		live.grant = rand.Text()
+		live.public.MediaPath = "/sessions/media/" + sessionID + "/" + live.grant + "/file"
 	}
 	live.format = ""
 	live.qualityCapped = false
@@ -393,6 +395,9 @@ func (b *Broker) SwitchVersion(ctx context.Context, a frontend.SessionAccess, se
 	live.public.PlayMethod = playMethod(dec.Kind)
 	committed = true
 	b.mu.Unlock()
+	// Interrupt readers that arrived while retirement was in progress,
+	// before another request can start delivery under this session ID.
+	interruptMediaReads(oldReads)
 
 	if exact {
 		if binder, ok := b.deps.Playback.(core.SourceBinder); ok {
@@ -415,7 +420,7 @@ func (b *Broker) SwitchVersion(ctx context.Context, a frontend.SessionAccess, se
 			}
 		}
 		if stopOld && oldPlayID != "" && oldPlayID != ps.ID {
-			b.deps.Playback.Stop(oldPlayID)
+			b.retireVersionSource(oldPlayID)
 		}
 	}
 	if noter, ok := b.deps.Playback.(interface{ NoteStartPosition(string, time.Duration) }); ok {
@@ -451,6 +456,74 @@ func (b *Broker) SwitchVersion(ctx context.Context, a frontend.SessionAccess, se
 		ReleaseName:           releaseName,
 		OriginalOverClientCap: originalChoice,
 	}, nil
+}
+
+func (b *Broker) retireVersionDelivery(ctx context.Context, s *brokerSession) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	wait, cancel := context.WithTimeout(ctx, versionSwitchRetireWait)
+	defer cancel()
+	if s.format == frontend.StreamHLS || s.format == frontend.StreamDASH || s.format == frontend.StreamHTTP {
+		b.mu.Lock()
+		var reads []*core.ReadRetirement
+		if live := b.sessions[s.public.ID]; live != nil {
+			reads = slices.Clone(live.servingReads)
+		}
+		b.mu.Unlock()
+		// Finished segments can hold encoder work until the socket write
+		// returns. Cancel those responses before waiting on the lifetime.
+		interruptMediaReads(reads)
+	}
+	if err := b.retireAudioWith(wait, s, b.retireVersionEncoder); err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return core.ErrEncoderPending
+		}
+		return err
+	}
+	return b.retireVersionPrimary(wait, s.public.ID)
+}
+
+type versionEncoderRetirer interface {
+	RetireForVersionSwitch(context.Context, string) error
+}
+
+func (b *Broker) retireVersionPrimary(ctx context.Context, id string) error {
+	if remote, ok := b.deps.DistributedHLS.(versionEncoderRetirer); ok {
+		if err := remote.RetireForVersionSwitch(ctx, id); err != nil {
+			return err
+		}
+		// Server-only decision transcoders delegate Stop to this same runtime.
+		if local, ok := b.deps.Transcoder.(versionEncoderRetirer); ok {
+			return local.RetireForVersionSwitch(ctx, id)
+		}
+		return nil
+	}
+	if remote := b.deps.DistributedHLS; remote != nil && remote.Allocated(id) {
+		// The coordinator seals delivery with its own bounded control call.
+		remote.Stop(id)
+	}
+	return b.retireVersionEncoder(ctx, id)
+}
+
+func (b *Broker) retireVersionEncoder(ctx context.Context, id string) error {
+	if b.deps.Transcoder == nil {
+		return nil
+	}
+	if encoder, ok := b.deps.Transcoder.(versionEncoderRetirer); ok {
+		return encoder.RetireForVersionSwitch(ctx, id)
+	}
+	b.deps.Transcoder.Stop(id)
+	return ctx.Err()
+}
+
+func (b *Broker) retireVersionSource(id string) {
+	if owned, ok := b.deps.Playback.(core.OwnedSourcePlayback); ok {
+		if life, ok := owned.SourceRetirement(id); ok && owned.RetireSource(id, life) == nil {
+			return
+		}
+	}
+	b.deps.Playback.Stop(id)
 }
 
 // carryVersionTracks translates selections through track metadata. Stream

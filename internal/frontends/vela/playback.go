@@ -743,7 +743,18 @@ func (i *instance) command(w http.ResponseWriter, r *http.Request) {
 		problem(w, 400, "request", "invalid_request")
 		return
 	}
-	s.commandMu.Lock()
+	if b.Kind == "version" {
+		// Leave room inside Vela's 8 s deadline to send a retry response.
+		ctx, cancel := context.WithTimeout(r.Context(), 6*time.Second)
+		defer cancel()
+		r = r.WithContext(ctx)
+		if !s.commandMu.TryLock() {
+			i.failFor(w, v, &frontend.SessionBusyError{RetryAfter: time.Second}, r)
+			return
+		}
+	} else {
+		s.commandMu.Lock()
+	}
 	defer s.commandMu.Unlock()
 	i.pollOriginalRecovery(r.Context(), v, requestDevice(r), r.PathValue("id"), s)
 	s.mu.Lock()

@@ -272,6 +272,26 @@ func (m *Manager) encoderWait() time.Duration {
 	}
 	return 10 * time.Second
 }
+
+// RetireForVersionSwitch seals the exact outgoing lifetime, including an
+// unpublished start. The caller supplies a short wait budget. The lifetime
+// stays charged and keeps its ID until cleanup proves the output is retired.
+func (m *Manager) RetireForVersionSwitch(ctx context.Context, id string) error {
+	m.mu.Lock()
+	life := m.encoderIDs[id]
+	m.mu.Unlock()
+	if life == nil {
+		return ctx.Err()
+	}
+	life.seal()
+	select {
+	case <-life.done:
+		return life.legacyResult()
+	case <-ctx.Done():
+		return core.ErrEncoderPending
+	}
+}
+
 func (s *Session) EncoderRetirement() core.EncoderRetirement { return s.encoder }
 func (s *Session) RetireEncoder() error {
 	if s.encoder == nil {

@@ -19,17 +19,31 @@ import (
 	"github.com/braedonsaunders/ether/internal/transcode"
 )
 
-func waitReadRetirement(reads []*core.ReadRetirement) {
+func interruptMediaReads(reads []*core.ReadRetirement) {
 	for _, tracker := range reads {
 		if tracker != nil {
 			tracker.Interrupt()
 		}
 	}
+}
+
+func waitReadRetirement(reads []*core.ReadRetirement) {
+	interruptMediaReads(reads)
 	for _, tracker := range reads {
 		if tracker != nil {
 			<-tracker.Seal()
 		}
 	}
+}
+
+func (b *Broker) stopBeforeStream(ctx context.Context, id string, req frontend.StreamRequest) error {
+	if !req.NoEncoderWait {
+		b.transcodeStop(id)
+		return nil
+	}
+	wait, cancel := context.WithTimeout(ctx, versionSwitchRetireWait)
+	defer cancel()
+	return b.retireVersionPrimary(wait, id)
 }
 
 func (b *Broker) mintEncoderInput(ctx context.Context, playID string) (core.EncoderInputLease, error) {
@@ -164,7 +178,9 @@ func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id s
 			return "", core.ErrNotAvailable
 		}
 		if b.deps.Transcoder != nil {
-			b.transcodeStop(id)
+			if err := b.stopBeforeStream(ctx, id, req); err != nil {
+				return "", err
+			}
 		}
 		if entry, ok := b.bindings.Get(id); ok {
 			entry.Started = false
@@ -505,14 +521,20 @@ func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id s
 	if len(request.TextSubtitleStreams) > 0 {
 		request.TextSubtitleSource = sourceRevision(ps)
 	}
-	b.transcodeStop(id)
+	if err := b.stopBeforeStream(ctx, id, req); err != nil {
+		return "", err
+	}
 	var hs core.HLSSession
 	var lease core.EncoderInputLease
 	if req.NoEncoderWait && b.deps.Logger != nil {
 		b.deps.Logger.Debug("starting version switch delivery", "session", id, "playback", s.playID, "format", req.Format, "decision", dec.Kind)
 	}
 	if remote := b.deps.DistributedHLS; remote != nil && !request.QualityRungs && len(request.TextSubtitleStreams) == 0 && remote.Supports(request) {
-		hs, err = remote.StartDistributedHLS(context.WithoutCancel(ctx), viewer.ID, s.playID, sourceRevision(ps), request)
+		startCtx := ctx
+		if !req.NoEncoderWait {
+			startCtx = context.WithoutCancel(ctx)
+		}
+		hs, err = remote.StartDistributedHLS(startCtx, viewer.ID, s.playID, sourceRevision(ps), request)
 	} else {
 		if remote := b.deps.DistributedHLS; remote != nil && remote.Allocated(id) {
 			return "", core.ErrNotAvailable
@@ -523,7 +545,11 @@ func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id s
 			return "", leaseErr
 		}
 		request.InputLease = lease
-		hs, err = b.deps.Transcoder.StartHLS(ctx, request)
+		if owned, ok := b.deps.Transcoder.(core.OwnedTranscoder); ok && req.NoEncoderWait {
+			hs, _, err = owned.StartHLSOwned(ctx, request)
+		} else {
+			hs, err = b.deps.Transcoder.StartHLS(ctx, request)
+		}
 	}
 
 	if err != nil || hs == nil {
@@ -543,7 +569,11 @@ func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id s
 	closed := b.closed
 	b.mu.Unlock()
 	if err := ctx.Err(); err != nil || closed {
-		b.transcodeStop(id)
+		if owned, ok := hs.(core.OwnedEncoderSession); ok && req.NoEncoderWait {
+			_ = owned.RetireEncoder()
+		} else {
+			b.transcodeStop(id)
+		}
 		if err != nil {
 			return "", err
 		}
@@ -1117,6 +1147,9 @@ func (b *Broker) serveMediaAt(protocol frontend.Protocol, access *frontend.Sessi
 		return
 	}
 	hs, ok := b.transcodeSession(s.public.ID)
+	if r.Context().Err() != nil {
+		return
+	}
 	if !ok || hs == nil {
 		b.logMasterFailure(r, s.public.ID, "encoder session unavailable")
 		http.NotFound(w, r)

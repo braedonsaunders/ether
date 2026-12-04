@@ -3,6 +3,7 @@ package sessions
 import (
 	"context"
 	"errors"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -18,6 +19,15 @@ type switchFakePlayback struct {
 	onPrepare func(release string, exact bool) (*core.PlaySession, error)
 	onSwitch  func(release string, exact bool) (*core.PlaySession, error)
 	stopped   []string
+}
+
+type switchFakeTranscoder struct {
+	fakeBrokerTranscoder
+	retire func(string) error
+}
+
+func (f switchFakeTranscoder) RetireForVersionSwitch(_ context.Context, id string) error {
+	return f.retire(id)
 }
 
 func (f *switchFakePlayback) PrepareSurface(ctx context.Context, u *core.User, key core.RatingKey, c core.ClientCaps, release string, exact bool) (*core.PlaySession, error) {
@@ -164,7 +174,7 @@ func TestBrokerSwitchVersionSuccessPreparingAndUnavailable(t *testing.T) {
 			UserID:     viewer.ID,
 			ClientID:   caps.ClientID,
 			Key:        item,
-			Resolution: &core.Resolution{Release: core.Release{ID: "rel-b"}, VersionSelector: "slot:alt1"},
+			Resolution: &core.Resolution{Release: core.Release{ID: "rel-b"}, VersionSelector: "slot:alt1", HealthVerified: true},
 			Info:       core.MediaInfo{Container: "mp4", Duration: time.Hour},
 		}
 		pb.fakePlayback.mu.Lock()
@@ -172,6 +182,42 @@ func TestBrokerSwitchVersionSuccessPreparingAndUnavailable(t *testing.T) {
 		pb.fakePlayback.mu.Unlock()
 		return ps, nil
 	}
+	pending := true
+	interrupted := make(chan struct{}, 1)
+	reader := &core.ReadRetirement{}
+	reader.OnInterrupt(func() { interrupted <- struct{}{} })
+	b.deps.Transcoder = switchFakeTranscoder{retire: func(id string) error {
+		if id != sess.ID {
+			t.Fatalf("retiring %q, want %q", id, sess.ID)
+		}
+		if pending {
+			select {
+			case <-interrupted:
+			default:
+				t.Fatal("encoder retirement began before outgoing segment was interrupted")
+			}
+			return core.ErrEncoderPending
+		}
+		return nil
+	}}
+	b.mu.Lock()
+	b.sessions[sess.ID].format = frontend.StreamHLS
+	b.sessions[sess.ID].servingReads = []*core.ReadRetirement{reader}
+	oldGrant := b.sessions[sess.ID].grant
+	b.mu.Unlock()
+	_, err = b.SwitchVersion(ctx, access, sess.ID, issued["slot:alt1"], 12*time.Minute)
+	if !errors.Is(err, core.ErrEncoderPending) {
+		t.Fatalf("pending switch = %v, want encoder pending", err)
+	}
+	entry, ok := b.bindings.Get(sess.ID)
+	if !ok || entry.PlayID != initialPlayID {
+		t.Fatalf("pending switch replaced the old binding: %+v", entry)
+	}
+	if !slices.Equal(pb.stopped, []string{"play-switched-b"}) {
+		t.Fatalf("pending switch should release only the candidate: %v", pb.stopped)
+	}
+	pb.stopped = nil
+	pending = false
 	switched, err := b.SwitchVersion(ctx, access, sess.ID, issued["slot:alt1"], 12*time.Minute)
 	if err != nil {
 		t.Fatalf("SwitchVersion: %v", err)
@@ -184,6 +230,9 @@ func TestBrokerSwitchVersionSuccessPreparingAndUnavailable(t *testing.T) {
 	b.mu.Unlock()
 	if live.playID != "play-switched-b" || live.versionHandle != issued["slot:alt1"] || live.streamPosition != 12*time.Minute {
 		t.Fatalf("live session not updated cleanly: playID=%q handle=%q pos=%v", live.playID, live.versionHandle, live.streamPosition)
+	}
+	if live.grant == oldGrant {
+		t.Fatal("replacement reused the outgoing encoder's media grant")
 	}
 	if len(pb.stopped) != 1 || pb.stopped[0] != initialPlayID {
 		t.Fatalf("old playID not stopped cleanly: stopped=%v, want [%s]", pb.stopped, initialPlayID)

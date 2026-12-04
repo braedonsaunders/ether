@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/frontendtest"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
@@ -500,9 +501,13 @@ func TestVelaPlaybackWithVersionAndInSessionVersionSwitch(t *testing.T) {
 	// 3. In-session version switch to slow/fetching version returns 503 source/version_preparing
 	// with Retry-After, leaves active session untouched, and does NOT persist 503 replay!
 	preparing := true
+	retiring := false
 	sess.switchFunc = func(_ context.Context, _ frontend.SessionAccess, id, ver string, pos time.Duration) (frontend.PlayPlan, error) {
 		if ver == hSlow && preparing {
 			return frontend.PlayPlan{}, &frontend.PreparingError{RetryAfter: 5 * time.Second}
+		}
+		if retiring {
+			return frontend.PlayPlan{}, core.ErrEncoderPending
 		}
 		return frontend.PlayPlan{
 			ID:            id,
@@ -527,11 +532,11 @@ func TestVelaPlaybackWithVersionAndInSessionVersionSwitch(t *testing.T) {
 		t.Fatalf("snapshot disturbed after 503: %d %s", wSnap.Code, wSnap.Body.String())
 	}
 
-	// 4. Once the source prepares, a busy delivery encoder returns a bounded
-	// capacity retry instead of queuing inside the command deadline.
 	preparing = false
 	busy := true
+	starts := 0
 	sess.StartStreamFunc = func(_ context.Context, _ frontend.SessionAccess, id string, req frontend.StreamRequest) (string, error) {
+		starts++
 		if !req.NoEncoderWait {
 			t.Error("version switch allows the encoder to queue")
 		}
@@ -540,6 +545,16 @@ func TestVelaPlaybackWithVersionAndInSessionVersionSwitch(t *testing.T) {
 		}
 		return "/sessions/media/" + id + "/file", nil
 	}
+	retiring = true
+	w = httptest.NewRecorder()
+	handler.ServeHTTP(w, velaReq("POST", "/vela/v0/sessions/"+playResp.SessionID+"/commands", cmdBody))
+	if w.Code != 503 || w.Header().Get("Retry-After") != "1" || !strings.Contains(w.Body.String(), `"encoder_pending"`) || starts != 0 {
+		t.Fatalf("pending retirement = %d Retry-After=%q starts=%d body=%s", w.Code, w.Header().Get("Retry-After"), starts, w.Body.String())
+	}
+
+	// Once the prior encoder retires, a busy replacement still returns a
+	// capacity retry instead of queuing inside the command deadline.
+	retiring = false
 	w = httptest.NewRecorder()
 	handler.ServeHTTP(w, velaReq("POST", "/vela/v0/sessions/"+playResp.SessionID+"/commands", cmdBody))
 	if w.Code != 503 || w.Header().Get("Retry-After") != "5" || !strings.Contains(w.Body.String(), `"playback_capacity"`) {
