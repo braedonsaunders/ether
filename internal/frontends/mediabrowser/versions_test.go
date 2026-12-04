@@ -76,7 +76,7 @@ func TestScopedVersionDetailAndPlayback(t *testing.T) {
 	}
 	for _, path := range []string{"/Items/" + ids.RatingKeyGUID(5), "/Items/" + handle} {
 		w := call("GET", path, "")
-		if w.Code != 200 || !strings.Contains(w.Body.String(), handle) || strings.Contains(w.Body.String(), "private-release") || !strings.Contains(w.Body.String(), "https://ether.example/jellyfin/sessions/lazy/scoped-secret/file") {
+		if w.Code != 200 || !strings.Contains(w.Body.String(), handle) || strings.Contains(w.Body.String(), "private-release") || !strings.Contains(w.Body.String(), "/sessions/lazy/scoped-secret/file") {
 			t.Fatal(w.Code, w.Body.String())
 		}
 		if lazy.seen.Version != handle || !lazy.seen.Intent.ExactVersion || !lazy.seen.Intent.Estimate {

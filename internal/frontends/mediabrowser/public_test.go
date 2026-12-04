@@ -28,7 +28,11 @@ func TestPublicRoutes(t *testing.T) {
 		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &got) != nil || got["Id"] != "123" || got["StartupWizardCompleted"] != true {
 			t.Fatalf("%s: %d %s", path, w.Code, w.Body.String())
 		}
-		if path == "/Jellyfin/System/Info/Public" && got["LocalAddress"] != "http://example.com/jellyfin" {
+		wantAddress := "http://example.com"
+		if strings.HasPrefix(path, "/Jellyfin/") {
+			wantAddress += "/jellyfin"
+		}
+		if got["LocalAddress"] != wantAddress {
 			t.Fatal(got)
 		}
 	}
@@ -204,14 +208,14 @@ func TestSystemInfoPublicHonoursTrustedProxyHeaders(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Trusted loopback proxy with subdomain + path prefix.
-	req := httptest.NewRequest("GET", "http://127.0.0.1:8096/System/Info/Public", nil)
+	// A trusted proxy can report a prefix that already includes the Jellyfin mount.
+	req := httptest.NewRequest("GET", "http://127.0.0.1:8096/jellyfin/System/Info/Public", nil)
 	req.RemoteAddr = "127.0.0.1:50000"
 	req.Header.Set("X-Forwarded-Proto", "https")
 	req.Header.Set("X-Forwarded-Host", "media.example.com")
 	req.Header.Set("X-Forwarded-Prefix", "/jellyfin")
 	w := httptest.NewRecorder()
-	r.ServeHTTP(w, req)
+	StripPrefix("/jellyfin", r).ServeHTTP(w, req)
 	var body struct {
 		LocalAddress string `json:"LocalAddress"`
 	}

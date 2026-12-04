@@ -686,12 +686,8 @@ func (i *instance) playbackInfo(w http.ResponseWriter, r *http.Request) {
 					i.host.Log.Warn("jellyfin static PlaybackInfo stream", "err", err)
 				}
 			} else {
-				scopedURL := url
-				if format != frontend.StreamDirect {
-					url = i.playbackURL(r, dev, url)
-				} else if prefix, ok := r.Context().Value(prefixKey{}).(string); ok {
-					url = prefix + url
-				}
+				// PlaybackInfo paths are relative to the configured server base.
+				// Moonfin and Jellyfin Web add that base when opening the stream.
 				if channel != "" {
 					if session.Media != nil {
 						media = *session.Media
@@ -782,7 +778,7 @@ func (i *instance) playbackInfo(w http.ResponseWriter, r *http.Request) {
 						if !strings.HasPrefix(subtitleURL, "/sessions/media/") || strings.ContainsAny(subtitleURL, "\r\n") {
 							continue
 						}
-						dto["DeliveryUrl"] = i.playbackURL(r, dev, subtitleURL)
+						dto["DeliveryUrl"] = subtitleURL
 						dto["DeliveryMethod"] = "External"
 						dto["IsTextSubtitleStream"] = true
 						dto["SupportsExternalStream"] = true
@@ -791,11 +787,7 @@ func (i *instance) playbackInfo(w http.ResponseWriter, r *http.Request) {
 				}
 				playID = session.ID
 				if format == frontend.StreamDirect {
-					if path := i.absoluteMediaURL(r, scopedURL); path != "" {
-						source["Path"] = path
-					} else if i.host.SurfaceURL == nil {
-						// Older embedded hosts without a URL facade can still use the
-						// broker's same-origin scoped path. Production uses verified URLs.
+					if validScopedMediaPath(url) {
 						source["Path"] = url
 					}
 				} else {
@@ -861,7 +853,7 @@ func (i *instance) playbackInfo(w http.ResponseWriter, r *http.Request) {
 		playbackItem.Key = key
 		for _, raw := range sources {
 			file := raw.(map[string]any)
-			i.completeFileSource(r, file, playbackItem, "")
+			i.completeFileSource(file, playbackItem, "")
 			if i.protocol == "jellyfin" {
 				delete(file, "Chapters")
 			}
@@ -869,17 +861,6 @@ func (i *instance) playbackInfo(w http.ResponseWriter, r *http.Request) {
 		i.subtitleLists.note(v, key, sources, time.Now())
 	}
 	jsonReply(w, map[string]any{"MediaSources": sources, "PlaySessionId": playID})
-}
-
-// playbackURL shapes playback DTO URLs. Jellyfin Roku builds both video and
-// subtitle URLs by appending the supplied path to its configured server URL,
-// which already includes the frontend mount.
-func (i *instance) playbackURL(r *http.Request, dev frontend.Device, path string) string {
-	if i.protocol == "jellyfin" && isJellyfinRoku(dev) {
-		return path
-	}
-	prefix, _ := r.Context().Value(prefixKey{}).(string)
-	return prefix + path
 }
 
 func (i *instance) liveStreamsOpen(w http.ResponseWriter, r *http.Request) {
@@ -964,7 +945,6 @@ func (i *instance) liveStreamsOpen(w http.ResponseWriter, r *http.Request) {
 		streamError(i.protocol, w, err, r.Header.Get("Accept-Language"))
 		return
 	}
-	url = i.playbackURL(r, dev, url)
 	var media frontend.MediaInfo
 	if session.Media != nil {
 		media = *session.Media
@@ -1032,7 +1012,6 @@ func (i *instance) liveStreamsMediaInfo(w http.ResponseWriter, r *http.Request) 
 			streamError(i.protocol, w, err, r.Header.Get("Accept-Language"))
 			return
 		}
-		url = i.playbackURL(r, access.Device, url)
 		id, err := ids.StringGUID(ids.Channel, session.Channel)
 		if err != nil {
 			http.NotFound(w, r)
