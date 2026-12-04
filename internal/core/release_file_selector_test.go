@@ -30,3 +30,30 @@ func TestReleaseFileSelector(t *testing.T) {
 		})
 	}
 }
+
+func TestReleaseFileSelectorRankedAlternateAndCompoundTags(t *testing.T) {
+	s := ReleaseFileSelector{
+		Title: "a title 2 with a subtitle", AlternateTitles: []string{"a title 2"},
+		Extensions: []string{"bin"}, PreferredTags: []string{"usa", "europe"}, ExcludedTags: []string{"beta"},
+	}
+	if !s.Valid() {
+		t.Fatal("selector with a normalized alternate should be valid")
+	}
+	files := []string{
+		"Collection/A Title 2 (Europe).ZIP",
+		"Collection/A Title 2 (USA, Australia).ZIP",
+		"Collection/A Title 2 (USA, Beta).ZIP",
+		"Collection/A Title 20 (USA).ZIP",
+	}
+	if got := s.Best(files, true); got != 1 {
+		t.Fatalf("alternate from preferred region = %d, want 1", got)
+	}
+	files = append(files, "Collection/A Title 2 - With a Subtitle (Europe).ZIP")
+	if got := s.Best(files, true); got != 4 {
+		t.Fatalf("primary title outranks alternates: got %d, want 4", got)
+	}
+	s.AlternateTitles = []string{"Not normalized"}
+	if s.Valid() {
+		t.Fatal("unnormalized alternate should be rejected")
+	}
+}

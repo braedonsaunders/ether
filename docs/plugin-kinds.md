@@ -2102,7 +2102,10 @@ plugin's fetch and extraction grants.
 For a torrent with no available file list, use `fileSelector` in place
 of `file` and `member`. It contains a normalized `title`, allowed
 `extensions`, and optional ranked `preferredTags` and `excludedTags`.
-The title uses lowercase letters and numbers with single spaces between words.
+The title and up to eight optional `alternateTitles` use lowercase letters and
+numbers with single spaces between words. A primary title match outranks an
+alternate. Comma-separated components of a filename tag are evaluated
+individually for preference and exclusion.
 Ether applies normal debrid admission on the first scoped Play byte request,
 matches against the actual file list, and checks the contents of a selected
 archive if necessary. It returns `503 preparing` while a provider downloads

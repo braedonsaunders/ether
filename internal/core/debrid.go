@@ -281,6 +281,9 @@ func (t ReleaseTarget) fileSelectionKey() string {
 	}
 	if s := t.FileSelector; s != nil {
 		fmt.Fprintf(&b, "selector=%q:%q:%q:%q|", s.Title, s.Extensions, s.PreferredTags, s.ExcludedTags)
+		if len(s.AlternateTitles) > 0 {
+			fmt.Fprintf(&b, "alternates=%q|", s.AlternateTitles)
+		}
 	}
 	sum := sha256.Sum256([]byte(b.String()))
 	return hex.EncodeToString(sum[:8])

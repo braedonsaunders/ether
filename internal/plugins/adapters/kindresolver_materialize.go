@@ -152,7 +152,8 @@ func (r *KindResolver) openDeferredLaunchRelease(ctx context.Context, hint core.
 	}
 	rel.Target = &core.ReleaseTarget{AllowNonVideo: true, MIME: "application/octet-stream", FileSelector: selector}
 	media, err := r.openPreparedRelease(ctx, rel)
-	if !errors.Is(err, core.ErrNoMatchingReleaseFile) && errors.Is(err, core.ErrNotCached) && r.allowUncachedReleaseQueue(ctx) {
+	pending := errors.Is(err, core.ErrDownloadQueued) || errors.Is(err, core.ErrDebridAddPaced)
+	if !pending && !errors.Is(err, core.ErrNoMatchingReleaseFile) && errors.Is(err, core.ErrNotCached) && r.allowUncachedReleaseQueue(ctx) {
 		media, err = r.openPreparedRelease(withReleaseQueueMode(ctx), rel)
 	}
 	if errors.Is(err, core.ErrDownloadQueued) || errors.Is(err, core.ErrDebridAddPaced) {

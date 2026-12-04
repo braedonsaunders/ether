@@ -4,6 +4,7 @@ import (
 	"errors"
 	"path"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"unicode"
@@ -20,16 +21,22 @@ var trailingFilenameTag = regexp.MustCompile(`\s*(?:\(([^()]*)\)|\[([^\[\]]*)\])
 // extension. Trailing filename tags are ignored for identity unless excluded;
 // preferred tags provide a deterministic ranking when editions coexist.
 type ReleaseFileSelector struct {
-	Title         string   `json:"title"`
-	Extensions    []string `json:"extensions"`
-	PreferredTags []string `json:"preferredTags,omitempty"`
-	ExcludedTags  []string `json:"excludedTags,omitempty"`
+	Title           string   `json:"title"`
+	AlternateTitles []string `json:"alternateTitles,omitempty"`
+	Extensions      []string `json:"extensions"`
+	PreferredTags   []string `json:"preferredTags,omitempty"`
+	ExcludedTags    []string `json:"excludedTags,omitempty"`
 }
 
 func (s ReleaseFileSelector) Valid() bool {
 	if normalizeReleaseFilename(s.Title) != s.Title || s.Title == "" || len(s.Title) > 256 ||
-		len(s.Extensions) == 0 || len(s.Extensions) > 16 || len(s.PreferredTags) > 16 || len(s.ExcludedTags) > 32 {
+		len(s.AlternateTitles) > 8 || len(s.Extensions) == 0 || len(s.Extensions) > 16 || len(s.PreferredTags) > 16 || len(s.ExcludedTags) > 32 {
 		return false
+	}
+	for _, title := range s.AlternateTitles {
+		if title == "" || len(title) > 256 || normalizeReleaseFilename(title) != title {
+			return false
+		}
 	}
 	for _, ext := range s.Extensions {
 		if !releaseFileExtension.MatchString(ext) {
@@ -79,8 +86,8 @@ func (s ReleaseFileSelector) Match(filename string, extensions []string) (int, b
 		return 0, false
 	}
 	stem := strings.TrimSuffix(base, ext)
-	if normalizeReleaseFilename(stem) == s.Title {
-		return 1, true
+	if score := s.titleScore(stem); score != 0 {
+		return score, true
 	}
 	var tags []string
 	for {
@@ -92,13 +99,16 @@ func (s ReleaseFileSelector) Match(filename string, extensions []string) (int, b
 		if tag[0] < 0 {
 			tag = idx[4:6]
 		}
-		tags = append(tags, normalizeReleaseFilename(stem[tag[0]:tag[1]]))
+		for _, value := range strings.Split(stem[tag[0]:tag[1]], ",") {
+			tags = append(tags, normalizeReleaseFilename(value))
+		}
 		stem = stem[:idx[0]]
 	}
-	if normalizeReleaseFilename(stem) != s.Title {
+	titleScore := s.titleScore(stem)
+	if titleScore == 0 {
 		return 0, false
 	}
-	score := 1
+	score := 0
 	for _, tag := range tags {
 		for _, rejected := range s.ExcludedTags {
 			if tag == rejected || strings.HasPrefix(tag, rejected+" ") {
@@ -111,7 +121,18 @@ func (s ReleaseFileSelector) Match(filename string, extensions []string) (int, b
 			}
 		}
 	}
-	return score, true
+	return titleScore + score, true
+}
+
+func (s ReleaseFileSelector) titleScore(stem string) int {
+	name := normalizeReleaseFilename(stem)
+	if name == s.Title {
+		return len(s.PreferredTags) + 2
+	}
+	if slices.Contains(s.AlternateTitles, name) {
+		return 1
+	}
+	return 0
 }
 
 // Best indexes a uniquely highest-ranked path. With no explicitly named
