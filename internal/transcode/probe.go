@@ -50,7 +50,7 @@ func httpInputArgs(input string, reconnect bool) []string {
 }
 
 func probeArgsMode(input string, a probeAttempt, live bool) []string {
-	args := []string{"-hide_banner", "-v", "error", "-print_format", "json", "-show_format", "-show_streams", "-show_chapters", "-show_data",
+	args := []string{"-hide_banner", "-v", "warning", "-print_format", "json", "-show_format", "-show_streams", "-show_chapters", "-show_data",
 		"-probesize", strconv.FormatInt(a.probesize, 10),
 		"-analyzeduration", strconv.FormatInt(a.analyzeDuration.Microseconds(), 10),
 	}
@@ -117,7 +117,11 @@ func probeOnceMode(ctx context.Context, r Runner, ffprobe, input string, a probe
 	if err != nil {
 		return nil, fmt.Errorf("transcode: ffprobe: %w: %s", err, tail(stderr.String(), 400))
 	}
-	return ParseProbe(stdout.Bytes())
+	// ffprobe puts libavformat's bitrate estimate in format.duration, the
+	// same field it uses for a duration read from the media. The warning is
+	// the only indication in this output that the value came from bitrate.
+	estimatedDuration := bytes.Contains(stderr.Bytes(), []byte("Estimating duration from bitrate, this may be inaccurate"))
+	return parseProbe(stdout.Bytes(), estimatedDuration)
 }
 
 func probeCompleteMode(m *core.MediaInfo, live bool) bool {
@@ -208,6 +212,10 @@ type ffprobeFormat struct {
 // ParseProbe maps ffprobe -print_format json -show_format -show_streams
 // output to MediaInfo.
 func ParseProbe(b []byte) (*core.MediaInfo, error) {
+	return parseProbe(b, false)
+}
+
+func parseProbe(b []byte, estimatedDuration bool) (*core.MediaInfo, error) {
 	var out ffprobeOutput
 	if err := json.Unmarshal(b, &out); err != nil {
 		return nil, fmt.Errorf("transcode: parse ffprobe json: %w", err)
@@ -218,9 +226,11 @@ func ParseProbe(b []byte) (*core.MediaInfo, error) {
 	m := &core.MediaInfo{
 		Container:      NormalizeContainer(out.Format.FormatName),
 		ChaptersProbed: true,
-		Duration:       parseSeconds(out.Format.Duration),
 		Size:           atoi64(out.Format.Size),
 		BitrateKbps:    probeKbps(atoi64(out.Format.BitRate)),
+	}
+	if !estimatedDuration {
+		m.Duration = parseSeconds(out.Format.Duration)
 	}
 	for _, c := range out.Chapters {
 		start, e1 := strconv.ParseFloat(c.Start, 64)

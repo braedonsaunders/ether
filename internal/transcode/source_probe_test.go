@@ -63,6 +63,40 @@ func TestSourceProberExactMetadataAndInputBoundary(t *testing.T) {
 	}
 }
 
+func TestProbeDiscardsBitrateEstimatedDuration(t *testing.T) {
+	const measured = `{"format":{"format_name":"matroska","duration":"60.021"}}`
+	const estimated = `{"format":{"format_name":"matroska","duration":"213.04"},"streams":[{"codec_type":"video","codec_name":"h264","width":480,"height":270}]}`
+	for _, firstPassMeasured := range []bool{false, true} {
+		t.Run(fmt.Sprintf("firstPassMeasured=%t", firstPassMeasured), func(t *testing.T) {
+			calls := 0
+			p := sourceTestProber(t, func(_ context.Context, c Command) error {
+				calls++
+				if !hasArg(c.Args, "warning") {
+					t.Error("ffprobe must report duration estimation warnings")
+				}
+				if calls == 1 && firstPassMeasured {
+					_, err := fmt.Fprint(c.Stdout, measured)
+					return err
+				}
+				_, err := fmt.Fprintln(c.Stderr, "[matroska @ 0x123] Estimating duration from bitrate, this may be inaccurate")
+				if err != nil {
+					return err
+				}
+				_, err = fmt.Fprint(c.Stdout, estimated)
+				return err
+			}, time.Second)
+			info, err := p.Probe(t.Context(), "http://127.0.0.1:1234/source")
+			var want time.Duration
+			if firstPassMeasured {
+				want = 60021 * time.Millisecond
+			}
+			if err != nil || info == nil || info.Duration != want || info.Video() == nil {
+				t.Fatalf("want duration %v and known video stream, got %+v, %v", want, info, err)
+			}
+		})
+	}
+}
+
 func TestSourceProberCloseJoinsAndSerializesChildren(t *testing.T) {
 	entered, cancelled, join := make(chan struct{}), make(chan struct{}), make(chan struct{})
 	var calls atomic.Int32

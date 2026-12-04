@@ -1429,11 +1429,6 @@ func (m *Manager) probeGenerationFile(ctx context.Context, s *session, res *core
 	default:
 		mi = core.CloneMediaInfo(*info)
 	}
-	if fileRetry > 0 && (mi.Estimated || mi.Duration <= 0) {
-		m.dropGeneration(g)
-		return nil, fmt.Errorf("probe %s: %w: alternate NZB file has no verified runtime", res.Release.Name, core.ErrNotAvailable)
-	}
-
 	// Vela publishes stable source track identities in its initial plan. A
 	// failed/incomplete probe cannot supply those identities. Let the bounded
 	// candidate loop try another release, without blacklisting this one.
@@ -1455,7 +1450,7 @@ func (m *Manager) probeGenerationFile(ctx context.Context, s *session, res *core
 	rt := runtimeTrackerFrom(ctx)
 	effTitle := m.titleWithEffectiveRuntime(s.title)
 	holdRuntimeFallback := false
-	if !mi.Estimated && effTitle != nil && !knownDisc && !(s.ident.discNavigation && s.isKind()) {
+	if !mi.Estimated && mi.Duration > 0 && effTitle != nil && !knownDisc && !(s.ident.discNavigation && s.isKind()) {
 		mismatch := releaseRuntimeMismatch(effTitle, res.Release, mi.Duration) ||
 			(m.namesakeRequest(ctx, effTitle) && effTitle.Type != core.TypeEpisode &&
 				namesakeDurationMismatch(effTitle.Runtime, mi.Duration))
@@ -1488,7 +1483,7 @@ func (m *Manager) probeGenerationFile(ctx context.Context, s *session, res *core
 			return nil, fmt.Errorf("probe %s: %w: alternate runtime differs from this title", res.Release.Name, errRuntimeMismatchDeferred)
 		}
 		if !mismatch {
-			if rt != nil && !tentative && mi.Duration > 0 {
+			if rt != nil && !tentative {
 				rt.observeMatch(res.Release, mi.Duration)
 			}
 		} else if rt != nil {

@@ -1151,9 +1151,9 @@ type Chapter struct {
 // ProbeFactsVersion is the generation of facts a probe is expected to carry,
 // including reference frames, descriptive audio handler titles, HEVC decoder-
 // configuration completeness, in-band-only parameter sets, AAC channels,
-// scan and rotation facts.
+// scan and rotation facts, and duration with bitrate estimates removed.
 // Persisted probes from an older generation are cache misses.
-const ProbeFactsVersion = 10
+const ProbeFactsVersion = 11
 
 type MediaInfo struct {
 	Has64bitOffsets       *bool         `json:"has64bitOffsets,omitempty"`
