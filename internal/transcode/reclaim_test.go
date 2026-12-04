@@ -131,7 +131,9 @@ func TestAbandonedReclaimLeavesDownloadPermit(t *testing.T) {
 
 func TestLifetimeAdmissionReclaimsAbandonedEncoder(t *testing.T) {
 	var elapsed atomic.Int64
-	m := newTestManager(t, newFakeRunner(), config.Transcode{}, withNow(func() time.Time {
+	runner := newFakeRunner()
+	runner.lastSeg = 0
+	m := newTestManager(t, runner, config.Transcode{}, WithIdleTimeout(0), withNow(func() time.Time {
 		return time.Unix(1000, elapsed.Load())
 	}))
 	m.mu.Lock()
@@ -141,8 +143,16 @@ func TestLifetimeAdmissionReclaimsAbandonedEncoder(t *testing.T) {
 	if _, err := m.StartHLS(t.Context(), transcodeRequest(t, "next")); !errors.Is(err, ErrEncoderCapacity) {
 		t.Fatalf("lifetime admission with active viewer = %v, want capacity refusal", err)
 	}
+	// Let the fake encode finish and join its watcher before aging the session.
+	// Reclaim skips a busy session lock. The session keeps its lifetime after EOF.
+	old.watchers.Wait()
 	elapsed.Store(int64(core.PlayingEvidenceWindowHLS))
 	startSession(t, m, transcodeRequest(t, "next"))
+	select {
+	case <-old.encoder.done:
+	default:
+		t.Fatal("replacement was admitted before the abandoned encoder retired")
+	}
 	if _, ok := m.Session(old.ID()); ok {
 		t.Fatal("abandoned session still holds the lifetime slot")
 	}
