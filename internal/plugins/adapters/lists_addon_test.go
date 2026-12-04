@@ -207,9 +207,9 @@ func TestAddonCatalogForeignIDFallbackPartialSkipAndHomeDesignerRow(t *testing.T
 	}
 
 	// Place the plugin catalog row directly on Home.
-	page := core.RowPage{Key: core.PageHome, Mode: core.PagePersonalized, Picks: true, Rows: []core.Row{{
+	page := core.RowPage{Key: core.PageHome, Rows: []core.Row{{
 		Source:    core.RowSource{Kind: watchlist},
-		Placement: core.RowPlacement{Mode: core.PlacementShow, Audience: core.Audience{Mode: core.AudienceEveryone}},
+		Placement: core.RowPlacement{Mode: core.PlacementAuto, Audience: core.Audience{Mode: core.AudienceEveryone}},
 	}}}
 	if _, err := h.pers.SavePage(ctx, page); err != nil {
 		t.Fatal(err)

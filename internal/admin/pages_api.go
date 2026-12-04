@@ -145,7 +145,7 @@ func pageSummaries(ctx context.Context, e RecommendationPages) ([]core.PageSumma
 
 func summary(p core.RowPage, saved bool, name string, lib core.LibraryID, tab, experience string, apps []string) core.PageSummary {
 	return core.PageSummary{Key: p.Key, Name: name, Library: lib, Tab: tab, Experience: experience,
-		Mode: p.Mode, RowCount: len(p.Rows), Saved: saved, Apps: apps}
+		RowCount: len(p.Rows), Saved: saved, Apps: apps}
 }
 
 func (h *Handler) handleListPages(w http.ResponseWriter, r *http.Request) {
@@ -344,7 +344,7 @@ func (h *Handler) handlePagePreview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"summary": out.Summary, "rows": previewRows(out.Rows), "picks": nonNil(out.Picks),
+		"summary": out.Summary, "rows": previewRows(out.Rows),
 		"access": out.Access, "generatedAt": out.GeneratedAt.UTC(),
 		"context": map[string]any{"device": out.Context.Device, "daypart": out.Context.Daypart, "weekend": out.Context.Weekend},
 	})
@@ -539,6 +539,7 @@ type previewRow struct {
 	Look         core.RowLook         `json:"look"`
 	Personal     bool                 `json:"personal"`
 	Flags        []string             `json:"flags,omitempty"`
+	PageFull     bool                 `json:"pageFull,omitempty"`
 	Ghost        bool                 `json:"ghost,omitempty"`
 	HiddenReason string               `json:"hiddenReason,omitempty"`
 	PreviewAs    int64                `json:"previewAs,omitempty"`
@@ -555,7 +556,7 @@ func previewRows(rows []core.HomeRow) []previewRow {
 	out := make([]previewRow, 0, len(rows))
 	for _, row := range rows {
 		pr := previewRow{HubID: row.HubID, RowID: row.RowID, Library: row.Library, Mode: row.Mode, Why: row.Why, Note: row.Note,
-			Look: row.Look, Personal: row.Personal, Flags: row.Flags, Ghost: row.Ghost, Present: row.Present, Title: row.Title,
+			Look: row.Look, Personal: row.Personal, Flags: row.Flags, Ghost: row.Ghost, PageFull: row.PageFull, Present: row.Present, Title: row.Title,
 			HiddenReason: row.HiddenReason, PreviewAs: row.PreviewAs, PreviewAt: row.PreviewAt,
 			Kind: row.Kind, Source: row.Source, Items: make([]homeTitleCard, 0, len(row.Items))}
 		for _, t := range row.Items {

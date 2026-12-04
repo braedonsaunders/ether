@@ -36,6 +36,9 @@ INSERT INTO personalize_meta(k, v) SELECT 'rows-pages-v1-backup', document FROM 
 DROP TABLE personalize_home_layout;`)
 	store.Register("personalize", 9, `SELECT 1;`)
 	store.RegisterApply("personalize", 9, migrateAvailabilityRows)
+	store.RegisterAfter("personalize", "libraries")
+	store.Register("personalize", 11, `SELECT 1;`)
+	store.RegisterApply("personalize", 11, migratePagePlacement)
 }
 
 // MigrationState reads a one-time migration's state ("" not run).
@@ -122,9 +125,9 @@ func NewRowID() string {
 	return string(out)
 }
 
-// DefaultPage starts unsaved pages with explicit rows and automatic picks off.
+// DefaultPage starts unsaved pages with suggested rows.
 func DefaultPage(key core.PageKey) core.RowPage {
-	p := core.RowPage{Key: key, Mode: core.PagePersonalized, Rows: []core.Row{}}
+	p := core.RowPage{Key: key, Rows: []core.Row{}}
 	if key == core.PageHome {
 		p.Rows = starterRows(key, homeTemplate)
 	}
@@ -162,20 +165,26 @@ func (e *Engine) Page(ctx context.Context, key core.PageKey) (core.RowPage, bool
 // page's Revision must match the saved one (0 for a page never saved);
 // otherwise ErrPageConflict.
 func (e *Engine) SavePage(ctx context.Context, p core.RowPage) (core.RowPage, error) {
+	e.saveMu.Lock()
+	defer e.saveMu.Unlock()
 	p, err := e.NormalizePage(ctx, p)
 	if err != nil {
 		return p, err
 	}
-	e.saveMu.Lock()
-	defer e.saveMu.Unlock()
 	e.mu.Lock()
 	cur, had := e.pages[p.Key]
 	e.mu.Unlock()
 	if had && cur.Revision != p.Revision || !had && p.Revision != 0 {
 		return p, ErrPageConflict
 	}
-	if had && cur.Picks && !p.Picks {
-		e.carryAutomaticRowHides(ctx, cur, &p)
+	for _, row := range p.Rows {
+		if row.Source.Kind == SourceCollection {
+			if _, supported := e.opts.Collections.(interface {
+				GetSpec(context.Context, string) (*core.CollectionSpec, error)
+			}); supported && e.collectionSpec(ctx, row.Source.Param("collection", "")) == nil {
+				return p, &ValidationError{Problems: []Problem{{"rows.source", "This collection no longer exists"}}}
+			}
+		}
 	}
 	p.Revision++
 	p.UpdatedAt = e.now()
@@ -232,7 +241,7 @@ func (e *Engine) ImportPages(ctx context.Context, pages []core.RowPage) error {
 
 // OfferOnce adds a plugin row to a page the first time its source becomes
 // available (a plugin's Home-row surface, a new plugin library's shelves),
-// recording it in Page.Offered so an owner's later Hide or removal sticks.
+// recording it in Page.Offered so an owner's later removal sticks.
 // It returns whether the page changed. Pages never saved get it from their
 // default at read time, so they are left alone.
 func (e *Engine) OfferOnce(ctx context.Context, key core.PageKey, offerID string, row core.Row) (bool, error) {
@@ -250,13 +259,10 @@ func (e *Engine) OfferOnce(ctx context.Context, key core.PageKey, offerID string
 	if row.Placement.Mode == core.PlacementPinned {
 		for _, r := range p.Rows {
 			if r.Placement.Mode == core.PlacementPinned && r.Placement.Position == row.Placement.Position {
-				row.Placement.Mode, row.Placement.Position = core.PlacementShow, 0
+				row.Placement.Mode, row.Placement.Position = core.PlacementAuto, 0
 				break
 			}
 		}
-	}
-	if p.Mode == core.PageCurated && row.Placement.Mode != core.PlacementHide {
-		row.Placement.Mode, row.Placement.Position = core.PlacementShow, 0
 	}
 	p.Rows = append(p.Rows, row)
 	_, err := e.SavePage(ctx, p)

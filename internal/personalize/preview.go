@@ -46,20 +46,23 @@ func (e *Engine) PreviewPage(ctx context.Context, viewer *core.User, key core.Pa
 	pl := e.planFor(ctx, user.ID, sectionOfKey(key))
 	library, _, _ := key.Library()
 	libs := e.presentationLibraries(ctx)
-	out := &core.PagePreview{Rows: []core.HomeRow{}, Picks: []core.PreviewPick{}, GeneratedAt: e.now(), Context: hc}
-	var ghosts []core.HomeRow
+	out := &core.PagePreview{Rows: []core.HomeRow{}, GeneratedAt: e.now(), Context: hc}
+
 	for _, r := range e.withAbsentSurfacePreviews(ctx, rows, pl, user.ID, hc) {
 		switch {
-		case !r.Hidden:
+		case !r.Hidden || r.HiddenCode == "page_full":
+			r.PageFull = r.Hidden
 			if r.Source != core.RowSourcePrecomposed || key != core.PageHome {
 				r.Present = presentationFor(r, libs, int(library))
 			}
 			r = e.withAccessFlags(ctx, r, user)
 			r.Kind = e.previewSourceKind(r.HubID, r.Kind)
-			out.Rows = append(out.Rows, r)
+			if r.RowID != "" {
+				out.Rows = append(out.Rows, r)
+			}
 		case r.RowID != "":
 			rr := pl.byRow[r.RowID]
-			if rr == nil || removedForEveryone(pl.page, rr.row) {
+			if rr == nil {
 				continue
 			}
 			r.Ghost = true
@@ -67,11 +70,7 @@ func (e *Engine) PreviewPage(ctx context.Context, viewer *core.User, key core.Pa
 			r.HubID = "preview-ghost:" + r.RowID + ":" + r.HubID
 			r.Items, r.Hub, r.ItemReasons = nil, core.Hub{}, nil
 			notShownHint(&r, rr, hc)
-			ghosts = append(ghosts, r)
-		case r.HiddenCode == "page_full":
-			kind := e.previewSourceKind(r.HubID, r.Kind)
-			src, _ := e.sourceInfo(kind)
-			out.Picks = append(out.Picks, core.PreviewPick{Kind: kind, Title: r.Title, Personal: src.Personal || personalBadge(r.Kind), Why: "Ether may use it when there's room"})
+			out.Rows = append(out.Rows, r)
 		}
 	}
 	def := e.opts.MaxHomeRows
@@ -82,11 +81,11 @@ func (e *Engine) PreviewPage(ctx context.Context, viewer *core.User, key core.Pa
 	if length <= 0 {
 		length = 14 // arrangePage's own fallback
 	}
-	out.Summary = core.PreviewCounts{Length: length, Picks: len(out.Picks), PicksOn: pl.picks}
-	if pl.curated {
-		out.Summary.Length = 0
-	}
+	out.Summary = core.PreviewCounts{Length: length}
 	for _, r := range out.Rows {
+		if r.Ghost || r.PageFull {
+			continue
+		}
 		// App-only rows (plugin surfaces Vela draws) don't count toward
 		// the page length; the summary says so separately.
 		if r.Present.Surface != nil {
@@ -100,13 +99,15 @@ func (e *Engine) PreviewPage(ctx context.Context, viewer *core.User, key core.Pa
 		switch r.Mode {
 		case core.PlacementPinned:
 			out.Summary.Pinned++
-		case core.PlacementShow:
-			out.Summary.Shown++
 		default:
 			out.Summary.Auto++
 		}
 	}
-	out.Rows = inlinePreviewGhosts(out.Rows, ghosts, pl)
+	order := map[string]int{}
+	for _, r := range pl.rules {
+		order[r.RowID] = r.Order
+	}
+	slices.SortStableFunc(out.Rows, func(a, b core.HomeRow) int { return order[a.RowID] - order[b.RowID] })
 	e.applyContinuePreviewArtwork(core.WithCatalogViewer(ctx, user), out.Rows)
 	out.Access = e.viewerAccess(ctx, viewer)
 	return out, nil
@@ -300,7 +301,7 @@ func (e *Engine) describeServedHome(ctx context.Context, user *core.User, served
 		}
 	}
 	for _, row := range preview {
-		if shown[row.HubID] || row.RowID != "" && shown[row.RowID] {
+		if shown[row.HubID] || row.RowID != "" && shown[row.RowID] && row.HiddenCode != "page_full" {
 			continue
 		}
 		if !row.Hidden {
@@ -338,7 +339,7 @@ func (e *Engine) withAbsentSurfacePreviews(ctx context.Context, rows []core.Home
 	}
 	var titles map[string]string
 	for _, r := range pl.rules {
-		if r.Source != SourceSurface || present[r.RowID] || removedForEveryone(pl.page, r.row) {
+		if r.Source != SourceSurface || present[r.RowID] {
 			continue
 		}
 		if titles == nil {
@@ -361,53 +362,6 @@ func (e *Engine) withAbsentSurfacePreviews(ctx context.Context, rows []core.Home
 		})
 	}
 	return rows
-}
-
-func removedForEveryone(page core.RowPage, row *core.Row) bool {
-	if row == nil || row.Placement.Mode != core.PlacementHide || row.Placement.Audience.Mode != core.AudienceEveryone {
-		return false
-	}
-	for _, variant := range page.Variants {
-		for _, override := range variant.Rows {
-			if override.Row == row.ID {
-				return false
-			}
-		}
-	}
-	return true
-}
-
-// inlinePreviewGhosts inserts placeholders without moving or renumbering
-// served rows. An unpinned row follows the page's saved order.
-func inlinePreviewGhosts(shown, ghosts []core.HomeRow, pl *pagePlan) []core.HomeRow {
-	if len(ghosts) == 0 {
-		return shown
-	}
-	slices.SortStableFunc(ghosts, func(a, b core.HomeRow) int {
-		return pl.byRow[a.RowID].Order - pl.byRow[b.RowID].Order
-	})
-	before := make([][]core.HomeRow, len(shown)+1)
-	for _, ghost := range ghosts {
-		r := pl.byRow[ghost.RowID]
-		at := len(shown)
-		if r.Mode == core.PlacementPinned && r.Slot > 0 {
-			at = min(r.Slot-1, len(shown))
-		} else {
-			nextOrder := len(pl.page.Rows)
-			for i, row := range shown {
-				if next := pl.byRow[row.RowID]; next != nil && next.Order > r.Order && next.Order < nextOrder {
-					at, nextOrder = i, next.Order
-				}
-			}
-		}
-		before[at] = append(before[at], ghost)
-	}
-	out := make([]core.HomeRow, 0, len(shown)+len(ghosts))
-	for i, row := range shown {
-		out = append(out, before[i]...)
-		out = append(out, row)
-	}
-	return append(out, before[len(shown)]...)
 }
 
 // notShownHint points at where a not-shown row would show: a schedule's
@@ -496,8 +450,8 @@ func (e *Engine) PreviewPageRow(ctx context.Context, viewer *core.User, key core
 	if row.ID == "" {
 		row.ID = stableRowID(key, "preview")
 	}
-	// The row alone, pinned first on a Personalized copy of the page.
-	probe := core.RowPage{Key: key, Mode: core.PagePersonalized, Picks: false, Length: core.PageLength{Rows: core.MaxRowsPerLibraryRow + 1}, SkipHome: base.SkipHome}
+	// The row alone, pinned first on a copy of the page.
+	probe := core.RowPage{Key: key, Length: core.PageLength{Rows: core.MaxRowsPerLibraryRow + 1}, SkipHome: base.SkipHome}
 	row.Placement = core.RowPlacement{Mode: core.PlacementPinned, Position: 1, Audience: core.Audience{Mode: core.AudienceEveryone}}
 	probe.Rows = []core.Row{row}
 	pp, err := e.PreviewPage(ctx, viewer, key, core.PagePreviewRequest{Page: &probe, Device: req.Device, At: req.At, Count: max(req.Count, 24)})
@@ -548,7 +502,7 @@ func (e *Engine) PageImpact(ctx context.Context, key core.PageKey, draft core.Ro
 	baseChanged := shared(saved) != shared(draft)
 	variant := func(p core.RowPage, viewer int64) string {
 		v := p.VariantFor(viewer)
-		if v == nil || len(v.Rows) == 0 && v.Mode == "" && v.Length == nil {
+		if v == nil || len(v.Rows) == 0 && v.Length == nil {
 			return ""
 		}
 		b, _ := json.Marshal(v)
@@ -578,12 +532,7 @@ func (e *Engine) defaultPage(ctx context.Context, key core.PageKey) core.RowPage
 			lib.MediaType, _ = e.sectionMediaType(ctx, int(id))
 		}
 		if lib.Plugin == "" {
-			switch lib.MediaType {
-			case core.TypeMovie:
-				p.Rows = starterRows(key, moviesTemplate)
-			case core.TypeShow:
-				p.Rows = starterRows(key, showsTemplate)
-			}
+			p.Rows = starterRows(key, libraryTemplate(lib.MediaType))
 		}
 		return p
 	}

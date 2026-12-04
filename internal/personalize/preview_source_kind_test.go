@@ -44,6 +44,9 @@ func TestPreviewNamesEtherRowsBySource(t *testing.T) {
 	})
 	page := func() core.RowPage {
 		p := rpage(core.PageHome, watchlist)
+		for _, shelf := range shelves[:len(shelves)-1] {
+			p.Rows = append(p.Rows, prow(shelf.kind, core.PlacementAuto, 0))
+		}
 		p.Length.Rows = 20
 		return p
 	}
@@ -71,7 +74,8 @@ func TestPreviewNamesEtherRowsBySource(t *testing.T) {
 			}
 			p := page()
 			row := prow(original.Kind, core.PlacementAuto, 0)
-			index := len(p.Rows)
+			index := slices.IndexFunc(p.Rows, func(r core.Row) bool { return r.Source.Kind == original.Kind })
+			row = p.Rows[index]
 			if original.RowID == watchlist.ID {
 				row, index = watchlist, 0
 			}
@@ -82,6 +86,9 @@ func TestPreviewNamesEtherRowsBySource(t *testing.T) {
 				}
 				effective := row
 				if as == nil {
+					if mode == core.PlacementHide {
+						continue
+					}
 					effective.Placement = placement
 				} else {
 					p.Variants = nil

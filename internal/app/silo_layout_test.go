@@ -183,7 +183,7 @@ func TestSiloRowVisibilityRoundTrip(t *testing.T) {
 	request("GET", "/api/v2/home/sections", "", 200)
 	page, _ := a.personalize.Page(ctx, core.PageHome)
 	page.Rows = []core.Row{{ID: "rrecent01", Name: "New in {library}", Source: core.RowSource{Kind: "recently-added"},
-		Placement: core.RowPlacement{Mode: core.PlacementShow, Audience: core.Audience{Mode: core.AudienceEveryone}}}}
+		Placement: core.RowPlacement{Mode: core.PlacementAuto, Audience: core.Audience{Mode: core.AudienceEveryone}}}}
 	page.Variants = []core.PageVariant{{Viewer: viewer.ID, Rows: []core.RowOverride{{Row: "rrecent01",
 		Placement: &core.RowPlacement{Mode: core.PlacementHide, Audience: core.Audience{Mode: core.AudienceEveryone}}}}}}
 	if _, err := a.personalize.SavePage(ctx, page); err != nil {

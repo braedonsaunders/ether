@@ -55,8 +55,8 @@ func (f *fakePages) PageDocument(ctx context.Context, key core.PageKey) (core.Pa
 	return doc, nil
 }
 func (f *fakePages) SavePage(_ context.Context, p core.RowPage) (core.RowPage, error) {
-	if p.Mode != core.PageCurated && p.Mode != core.PagePersonalized {
-		return p, &personalize.ValidationError{Problems: []personalize.Problem{{Field: "page.mode", Message: "must be curated or personalized"}}}
+	if err := p.ValidateStructure(); err != nil {
+		return p, &personalize.ValidationError{Problems: []personalize.Problem{{Field: "page", Message: err.Error()}}}
 	}
 	f.pmu.Lock()
 	defer f.pmu.Unlock()
@@ -81,7 +81,7 @@ func (f *fakePages) PageSources(context.Context, core.PageKey) (core.PageSources
 	return core.PageSources{Sources: []core.PageSource{}, Libraries: fakeLibraries}, nil
 }
 func (f *fakePages) PreviewPage(context.Context, *core.User, core.PageKey, core.PagePreviewRequest) (*core.PagePreview, error) {
-	return &core.PagePreview{Rows: []core.HomeRow{}, Picks: []core.PreviewPick{}}, nil
+	return &core.PagePreview{Rows: []core.HomeRow{}}, nil
 }
 func (f *fakePages) PreviewPageRow(_ context.Context, _ *core.User, _ core.PageKey, req core.RowPreviewRequest) (*core.RowPreview, error) {
 	out := &core.RowPreview{Rows: []core.HomeRow{{HubID: "h", Title: req.Row.Name, Items: []core.Title{poster}}}, Total: 1}
@@ -135,7 +135,7 @@ func TestPagesAPI(t *testing.T) {
 		}
 		return serve(h, r).Result()
 	}
-	body := `{"mode":"curated","picks":false,"length":{},"rows":[]}`
+	body := `{"length":{},"rows":[]}`
 	if res := put("", body); res.StatusCode != http.StatusPreconditionRequired {
 		t.Fatalf("no If-Match: %d", res.StatusCode)
 	}
@@ -148,10 +148,10 @@ func TestPagesAPI(t *testing.T) {
 	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "Someone else saved this page") {
 		t.Fatalf("stale save: %d %s", rec.Code, rec.Body)
 	}
-	r = req(http.MethodPut, kids, `{"mode":"sideways","rows":[]}`)
+	r = req(http.MethodPut, kids, `{"length":{"rows":51},"rows":[]}`)
 	r.Header.Set("If-Match", "1")
 	rec = serve(h, r)
-	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), `"field":"page.mode"`) {
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), `"field":"page"`) {
 		t.Fatalf("invalid save: %d %s", rec.Code, rec.Body)
 	}
 

@@ -65,9 +65,9 @@ func TestNewlyAvailableHomeRowsAcrossProtocols(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []string{"Ready to watch on TV", "Ready to watch in Movies"}
-	page, err := a.personalize.SavePage(ctx, core.RowPage{Key: core.PageHome, Mode: core.PageCurated, Rows: []core.Row{
-		{Name: want[0], Source: core.RowSource{Kind: personalize.KindNewlyAvailEpisodes}, Placement: core.RowPlacement{Mode: core.PlacementShow}},
-		{Name: want[1], Source: core.RowSource{Kind: personalize.KindNewlyAvailMovies, Params: map[string]string{"window": "1-month"}}, Placement: core.RowPlacement{Mode: core.PlacementShow}},
+	page, err := a.personalize.SavePage(ctx, core.RowPage{Key: core.PageHome, Rows: []core.Row{
+		{Name: want[0], Source: core.RowSource{Kind: personalize.KindNewlyAvailEpisodes}, Placement: core.RowPlacement{Mode: core.PlacementPinned, Position: 1}},
+		{Name: want[1], Source: core.RowSource{Kind: personalize.KindNewlyAvailMovies, Params: map[string]string{"window": "1-month"}}, Placement: core.RowPlacement{Mode: core.PlacementPinned, Position: 2}},
 	}})
 	if err != nil {
 		t.Fatal(err)

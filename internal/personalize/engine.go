@@ -957,9 +957,6 @@ func (e *Engine) homeWithPolicy(ctx context.Context, user *core.User, hc core.Hu
 	} else {
 		a.pageLen = pl.maxRows(hc.Device, e.opts.MaxSectionRows)
 	}
-	if pl.curated {
-		a.pageLen = 0 // a Curated page has no length: every row it lists is kept
-	}
 	// Every row is assembled (the preview explains the ones the page cuts),
 	// but only the rows that survive the page length claim titles (fill).
 	a.maxRows = 100

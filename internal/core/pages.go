@@ -51,24 +51,13 @@ func (k PageKey) Valid() bool {
 	return ok
 }
 
-// Page modes.
-const (
-	// PageCurated shows exactly the page's rows, in order; Ether adds nothing.
-	PageCurated = "curated"
-	// PagePersonalized keeps pinned and shown rows and lets Ether fill the
-	// rest, up to the page length, from Auto rows and (with Picks) its own.
-	PagePersonalized = "personalized"
-)
-
 // RowPage is one page's rows and settings, as the owner saves it.
 type RowPage struct {
-	Key  PageKey `json:"key"`
-	Mode string  `json:"mode"`
-	// Length is how many rows a Personalized page grows to.
+	Key PageKey `json:"key"`
+
+	// Length is how many rows the page grows to.
 	Length PageLength `json:"length"`
-	// Picks lets Ether add rows the owner hasn't listed (Personalized).
-	Picks bool `json:"picks"`
-	// Tuning shapes how Ether chooses rows and titles (Personalized).
+	// Tuning shapes how Ether chooses rows and titles.
 	Tuning *PageTuning `json:"tuning,omitempty"`
 	// SkipHome keeps titles the viewer's Home leads with off a library
 	// page. Nil means on.
@@ -78,14 +67,14 @@ type RowPage struct {
 	// Variants are "changes just for <viewer>".
 	Variants []PageVariant `json:"variants,omitempty"`
 	// Offered lists plugin sources (surfaces, a new plugin library's shelves)
-	// already added once, so an owner's later Hide or removal sticks.
+	// already added once, so an owner's later removal sticks.
 	Offered []string `json:"offered,omitempty"`
 	// Revision increments on every save (optimistic concurrency).
 	Revision  int64     `json:"revision"`
 	UpdatedAt time.Time `json:"updatedAt,omitempty"`
 }
 
-// PageLength is a Personalized page's row target.
+// PageLength is the page's row target.
 type PageLength struct {
 	// Rows is the target; 0 is Ether's default.
 	Rows int `json:"rows,omitempty"`
@@ -201,15 +190,13 @@ func ValidRowStyle(s string) bool {
 // Placement modes.
 const (
 	PlacementPinned = "pinned"
-	PlacementShow   = "show"
 	PlacementAuto   = "auto"
 	PlacementHide   = "hide"
 )
 
 // RowPlacement is where, when and for whom a row shows.
 type RowPlacement struct {
-	// Mode is pinned, show, auto or hide. On a Curated page only show and
-	// hide apply (the list order is the order).
+	// Mode is pinned or auto (unpinned). Viewer overrides can also hide.
 	Mode string `json:"mode"`
 	// Position is the 1-based slot of a pinned row.
 	Position int       `json:"position,omitempty"`
@@ -217,7 +204,7 @@ type RowPlacement struct {
 	// Devices limits the row to device classes; empty is every device.
 	Devices  []string `json:"devices,omitempty"`
 	Audience Audience `json:"audience"`
-	// More options (auto rows on Personalized pages).
+	// More options for unpinned rows.
 	NotAbove    int `json:"notAbove,omitempty"`
 	NotBelow    int `json:"notBelow,omitempty"`
 	DaysPerWeek int `json:"daysPerWeek,omitempty"`
@@ -251,10 +238,9 @@ func (a Audience) Includes(viewer int64) bool {
 }
 
 // PageVariant is "changes just for <viewer>": Look and Placement overrides
-// of rows on the page, and optionally the viewer's own mode and length.
+// of rows on the page, and optionally the viewer's own length.
 type PageVariant struct {
 	Viewer int64         `json:"viewer"`
-	Mode   string        `json:"mode,omitempty"`
 	Length *PageLength   `json:"length,omitempty"`
 	Rows   []RowOverride `json:"rows"`
 }
@@ -306,16 +292,8 @@ func (p *RowPage) ValidateStructure() error {
 	if !p.Key.Valid() {
 		return fmt.Errorf("key: %q is not home or library:<id>/<tab>", p.Key)
 	}
-	if p.Mode != PageCurated && p.Mode != PagePersonalized {
-		return fmt.Errorf("mode: must be curated or personalized")
-	}
-	if p.Length.Rows < 0 || p.Length.Rows > 50 {
-		return fmt.Errorf("length: must be 0 to 50 rows")
-	}
-	for d, n := range p.Length.ByDevice {
-		if !validDeviceClass(d) || n < 0 || n > 50 {
-			return fmt.Errorf("length: %q must be tv, mobile, web or desktop with 0 to 50 rows", d)
-		}
+	if err := p.Length.validate(); err != nil {
+		return err
 	}
 	if err := p.Tuning.validate(); err != nil {
 		return err
@@ -338,7 +316,7 @@ func (p *RowPage) ValidateStructure() error {
 		if err := r.Look.validate(); err != nil {
 			return fmt.Errorf("rows[%d]: %w", i, err)
 		}
-		if err := r.Placement.validate(p.Mode); err != nil {
+		if err := r.Placement.validate(false, max(50, len(p.Rows))); err != nil {
 			return fmt.Errorf("rows[%d]: %w", i, err)
 		}
 	}
@@ -348,18 +326,16 @@ func (p *RowPage) ValidateStructure() error {
 			return fmt.Errorf("variants[%d]: viewer is missing or repeated", i)
 		}
 		viewers[v.Viewer] = true
-		if v.Mode != "" && v.Mode != PageCurated && v.Mode != PagePersonalized {
-			return fmt.Errorf("variants[%d]: mode must be curated or personalized", i)
-		}
-		mode := p.Mode
-		if v.Mode != "" {
-			mode = v.Mode
+		if v.Length != nil {
+			if err := v.Length.validate(); err != nil {
+				return fmt.Errorf("variants[%d]: %w", i, err)
+			}
 		}
 		hubs := map[string]bool{}
 		for j, o := range v.Rows {
 			if o.Hub != "" {
-				if o.Row != "" || len(o.Hub) > 256 || hubs[o.Hub] || o.Look != nil || o.Placement == nil {
-					return fmt.Errorf("variants[%d].rows[%d]: invalid automatic row placement", i, j)
+				if o.Row != "" || len(o.Hub) > 256 || hubs[o.Hub] || o.Look != nil || o.Placement == nil || o.Placement.Mode != PlacementHide {
+					return fmt.Errorf("variants[%d].rows[%d]: invalid viewer hide", i, j)
 				}
 				hubs[o.Hub] = true
 			} else if !seen[o.Row] {
@@ -371,7 +347,7 @@ func (p *RowPage) ValidateStructure() error {
 				}
 			}
 			if o.Placement != nil {
-				if err := o.Placement.validate(mode); err != nil {
+				if err := o.Placement.validate(true, max(50, len(p.Rows))); err != nil {
 					return fmt.Errorf("variants[%d].rows[%d]: %w", i, j, err)
 				}
 			}
@@ -404,16 +380,24 @@ func (l RowLook) validate() error {
 	return nil
 }
 
-func (pl RowPlacement) validate(mode string) error {
-	switch pl.Mode {
-	// A Curated page keeps pins at their position and shows Auto rows in
-	// list order, so switching modes never rewrites a row's placement.
-	case PlacementShow, PlacementHide, PlacementPinned, PlacementAuto:
-	default:
-		return fmt.Errorf("placement: mode must be pinned, show, auto or hide")
+func (length PageLength) validate() error {
+	if length.Rows < 0 || length.Rows > 50 {
+		return fmt.Errorf("length: must be 0 to 50 rows")
 	}
-	if pl.Mode == PlacementPinned && (pl.Position < 1 || pl.Position > 50) {
-		return fmt.Errorf("placement: a pinned row needs a position from 1 to 50")
+	for d, n := range length.ByDevice {
+		if !validDeviceClass(d) || n < 0 || n > 50 {
+			return fmt.Errorf("length: %q must be tv, mobile, web or desktop with 0 to 50 rows", d)
+		}
+	}
+	return nil
+}
+
+func (pl RowPlacement) validate(viewer bool, maxPin int) error {
+	if pl.Mode != PlacementPinned && pl.Mode != PlacementAuto && !(viewer && pl.Mode == PlacementHide) {
+		return fmt.Errorf("placement: choose pinned or unpinned")
+	}
+	if pl.Mode == PlacementPinned && (pl.Position < 1 || pl.Position > maxPin) {
+		return fmt.Errorf("placement: a pinned row needs a position from 1 to %d", maxPin)
 	}
 	if pl.Mode != PlacementPinned && pl.Position != 0 {
 		return fmt.Errorf("placement: only a pinned row has a position")
@@ -469,7 +453,7 @@ const (
 // (same audience, schedule and devices) never hold the same position. A
 // collision moves the later row (by position, then list order) down one,
 // and the rows after it follow, as dropping a row into a list does; a pin
-// pushed past 50 becomes Show. Rows with different audiences or schedules
+// pushed past the last position becomes unpinned. Rows with different audiences or schedules
 // may share a position (only one of them shows at a time for most viewers).
 // A viewer's overrides are kept unique among themselves the same way.
 func (p *RowPage) NormalizePins() {
@@ -513,8 +497,8 @@ func (p *RowPage) NormalizePins() {
 			last := 0
 			for _, x := range g {
 				if x.pl.Position <= last {
-					if last >= 50 {
-						x.pl.Mode, x.pl.Position = PlacementShow, 0
+					if last >= max(50, len(p.Rows)) {
+						x.pl.Mode, x.pl.Position = PlacementAuto, 0
 						continue
 					}
 					x.pl.Position = last + 1

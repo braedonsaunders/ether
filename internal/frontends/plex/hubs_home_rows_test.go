@@ -403,7 +403,7 @@ func TestHomeExcludeContinueKeepsDesignerSlots(t *testing.T) {
 	}
 	defer engine.Close()
 	audience := core.Audience{Mode: core.AudienceEveryone}
-	if _, err = engine.SavePage(t.Context(), core.RowPage{Key: core.PageHome, Mode: core.PagePersonalized, Picks: true, Length: core.PageLength{Rows: 2}, Rows: []core.Row{
+	if _, err = engine.SavePage(t.Context(), core.RowPage{Key: core.PageHome, Length: core.PageLength{Rows: 2}, Rows: []core.Row{
 		{Source: core.RowSource{Kind: personalize.KindContinue}, Placement: core.RowPlacement{Mode: core.PlacementPinned, Position: 1, Audience: audience}},
 		{Source: core.RowSource{Kind: personalize.KindTrending}, Placement: core.RowPlacement{Mode: core.PlacementPinned, Position: 2, Audience: audience}},
 	}}); err != nil {

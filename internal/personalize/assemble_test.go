@@ -406,7 +406,10 @@ func TestLibraryPageFillsWhenPreferredShelfLosesItsTitles(t *testing.T) {
 	alternate.group = preferred.group
 	candidates = append(candidates, preferred, alternate)
 
-	page := core.RowPage{Key: core.LibraryPage(1, "recommended"), Mode: core.PagePersonalized, Picks: true}
+	page := rpage(libPage(1))
+	for _, kind := range append(kinds, KindShowcase) {
+		page.Rows = append(page.Rows, prow(kind, core.PlacementAuto, 0))
+	}
 	plan := compilePage(page, true, 1, nil)
 	hc := hubContext(testNow, core.DeviceWeb)
 	hc.SectionID = 1

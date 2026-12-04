@@ -16,7 +16,7 @@ type templateRow struct {
 }
 
 // Default rows per surface, in the order they're offered. Continue Watching
-// is pinned first; every other row is Auto, so Ether chooses per viewer which
+// is pinned first; every other row is unpinned, so Ether chooses per viewer which
 // of them show and where. The console preview also lists rows waiting to show.
 var (
 	trendingWeek = templateRow{kind: KindTrending, params: map[string]string{"window": "week"}, name: "Trending This Week"}
@@ -43,7 +43,7 @@ var (
 
 // TemplatePage returns the same rows that an unsaved page starts with.
 func (e *Engine) TemplatePage(ctx context.Context, key core.PageKey) (core.RowPage, error) {
-	return e.NormalizePage(ctx, e.defaultPage(ctx, key))
+	return e.NormalizePage(ctx, e.editableDefaultPage(ctx, e.defaultPage(ctx, key)))
 }
 
 func starterRows(key core.PageKey, rows []templateRow) []core.Row {
@@ -66,4 +66,29 @@ func starterRows(key core.PageKey, rows []templateRow) []core.Row {
 
 func starterRowID(key core.PageKey, kind string) string {
 	return stableRowID(key, "template:"+kind)
+}
+
+func libraryTemplate(media core.MediaType) []templateRow {
+	switch media {
+	case core.TypeMovie:
+		return moviesTemplate
+	case core.TypeShow:
+		return showsTemplate
+	default:
+		return []templateRow{{kind: KindContinue}, {kind: KindRecentlyAdded}}
+	}
+}
+
+// editableDefaultPage resolves a plugin tab's declared shelves for the owner
+// editor. App requests use the same plan with their existing candidates.
+func (e *Engine) editableDefaultPage(ctx context.Context, page core.RowPage) core.RowPage {
+	id, tab, ok := page.Key.Library()
+	if !ok || len(page.Rows) != 0 || e.opts.PageCandidates == nil {
+		return page
+	}
+	if lib, found := e.pageLibraryFor(ctx, id); found && lib.Plugin != "" {
+		candidates := e.opts.PageCandidates(ctx, nil, id, tab)
+		return e.pluginDefaultPlan(e.compilePlan(ctx, page, false, 0), candidates).page
+	}
+	return page
 }

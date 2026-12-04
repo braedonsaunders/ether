@@ -591,8 +591,8 @@ func (a *assembly) survivors(sel []*rankedRow) map[*rankedRow]bool {
 		prefix := sectionPrefix(a.section)
 		sid := fmt.Sprint(a.hc.SectionID)
 		rows = append(rows,
-			core.HomeRow{HubID: prefix + ".inprogress." + sid, Kind: KindContinue, Source: core.RowSourcePlex},
-			core.HomeRow{HubID: prefix + ".recentlyadded." + sid, Kind: KindRecentlyAdded, Source: core.RowSourcePlex})
+			core.HomeRow{HubID: prefix + ".inprogress." + sid, Kind: KindContinue, Source: core.RowSourcePlex, Hub: core.Hub{ItemCount: 1}},
+			core.HomeRow{HubID: prefix + ".recentlyadded." + sid, Kind: KindRecentlyAdded, Source: core.RowSourcePlex, Hub: core.Hub{ItemCount: 1}})
 	}
 	byID := make(map[string]*rankedRow, len(sel))
 	for _, r := range sel {

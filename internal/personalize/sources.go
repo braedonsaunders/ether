@@ -27,7 +27,7 @@ const (
 	KindNewlyAvailMovies   = "newly-available-movies"
 	KindNewlyAvailEpisodes = "newly-available-episodes"
 	KindYearReview         = "year-in-review"
-	kindPluginFacet        = "plugin-facet" // a plugin library's automatic facet rows (Ether's picks only)
+	kindPluginFacet        = "plugin-facet" // a plugin library's automatic facet candidates
 )
 
 // Source picker groups (core.RowSourceInfo.Group).

@@ -587,7 +587,7 @@ func TestBootstrapCollectionCardsThroughArtworkPolicy(t *testing.T) {
 		{Name: "Added to Ether", Source: core.RowSource{Kind: "collection-recent", Params: map[string]string{"date": "added", "days": "4"}}},
 	}}
 	row := core.Row{ID: "rsvclogos", Source: core.RowSource{Kind: personalize.SourceCollectionCards, Params: map[string]string{"match": "Services"}},
-		Placement: core.RowPlacement{Mode: core.PlacementShow}, CollectionPage: layout}
+		Placement: core.RowPlacement{Mode: core.PlacementAuto}, CollectionPage: layout}
 	grid, other := row, row
 	grid.ID, grid.CollectionPage = "rgridpage", nil
 	other.ID, other.CollectionPage = "rotherrow", &core.CollectionPageLayout{Rows: []core.CollectionPageRow{layout.Rows[2]}}

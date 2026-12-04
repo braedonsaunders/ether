@@ -19,9 +19,12 @@ import (
 	"github.com/braedonsaunders/ether/internal/watchlist"
 )
 
-func saveAutomaticMoviesPage(t *testing.T, engine *personalize.Engine) {
+func saveAutomaticMoviesPage(t *testing.T, engine *personalize.Engine, extra ...string) {
 	t.Helper()
-	page := core.RowPage{Key: core.LibraryPage(1, "recommended"), Mode: core.PagePersonalized, Picks: true}
+	page, _ := engine.Page(t.Context(), core.LibraryPage(1, "recommended"))
+	for _, kind := range extra {
+		page.Rows = append(page.Rows, core.Row{Source: core.RowSource{Kind: kind}, Placement: core.RowPlacement{Mode: core.PlacementAuto}})
+	}
 	if _, err := engine.SavePage(t.Context(), page); err != nil {
 		t.Fatal(err)
 	}
@@ -44,11 +47,11 @@ func TestSectionHubsMatchPlannedDrawableRows(t *testing.T) {
 	future.Released = fixedNow.AddDate(1, 0, 0)
 	var hubs []core.Hub
 	for n := range 6 {
-		hubs = append(hubs, core.Hub{ID: fmt.Sprintf("movie.unavailable.%d", n), Type: core.TypeMovie, Items: []core.Title{future}})
+		hubs = append(hubs, core.Hub{ID: fmt.Sprintf("movie.era.unavailable.%d", n), Type: core.TypeMovie, Items: []core.Title{future}})
 	}
 	drawable := []core.NeutralHomeRow{{ID: "movie.recentlyadded.1", Type: core.TypeMovie, ItemCount: 2}}
 	for n := range 16 {
-		id := fmt.Sprintf("movie.fixture.%d", n)
+		id := fmt.Sprintf("movie.era.%d", 1900+n)
 		hubs = append(hubs, core.Hub{ID: id, Type: core.TypeMovie, Items: []core.Title{fightClub}})
 		drawable = append(drawable, core.NeutralHomeRow{ID: id, Type: core.TypeMovie, ItemCount: 1})
 	}
@@ -164,7 +167,7 @@ func TestPlexWebSectionHubsFollowRecommendationRevision(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(engine.Close)
-		saveAutomaticMoviesPage(t, engine)
+		saveAutomaticMoviesPage(t, engine, personalize.KindWorld, personalize.KindStudio, personalize.KindDifferent)
 		d.Recommender = &versionedSectionRecommender{
 			fakeRecommender: &fakeRecommender{}, NeutralHomeLayoutSource: engine, revision: &revision, oldRows: oldRows,
 		}
@@ -184,7 +187,7 @@ func TestPlexWebSectionHubsFollowRecommendationRevision(t *testing.T) {
 		return hubIDs(t, rec.Body.Bytes())
 	}
 	old := read(exact)
-	if len(old) != 10 || !slices.Contains(old, "movie.hiddengems") || slices.Contains(old, "movie.top10") {
+	if len(old) != 9 || !slices.Contains(old, "movie.hiddengems") || slices.Contains(old, "movie.top10") {
 		t.Fatalf("initial rows %v", old)
 	}
 	if got := read(exact); !slices.Equal(got, old) || recommender.builds.Load() != 1 {
@@ -204,7 +207,7 @@ func TestPlexWebSectionHubsFollowRecommendationRevision(t *testing.T) {
 		t.Fatalf("superseded background refresh built %d screens", got)
 	}
 	refreshed := read(exact)
-	if len(refreshed) != 16 || refreshed[0] != "movie.trending" || !slices.Contains(refreshed, "movie.top10") {
+	if len(refreshed) != 15 || refreshed[0] != "movie.trending" || !slices.Contains(refreshed, "movie.top10") {
 		t.Fatalf("same URL kept the old rows: %v", refreshed)
 	}
 	for _, path := range []string{exact, exact + "&sort=x", strings.Replace(exact, "count=12&", "", 1), strings.Replace(exact, "count=12", "count=14", 1)} {

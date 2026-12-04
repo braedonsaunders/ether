@@ -75,11 +75,10 @@ func TestRecommendationRowParityAcrossFrontends(t *testing.T) {
 	})
 
 	everyone := core.Audience{Mode: core.AudienceEveryone}
-	home := core.RowPage{Key: core.PageHome, Mode: core.PagePersonalized, Picks: false, Length: core.PageLength{Rows: 2}, Rows: []core.Row{
+	home := core.RowPage{Key: core.PageHome, Length: core.PageLength{Rows: 2}, Rows: []core.Row{
 		{ID: "raaaaaaaa", Name: "Parity trending", Source: core.RowSource{Kind: personalize.KindTrending}, Placement: core.RowPlacement{Mode: core.PlacementPinned, Position: 2, Audience: everyone}},
 		{ID: "rbbbbbbbb", Name: "Parity short", Source: core.RowSource{Kind: personalize.KindShortOnTime}, Placement: core.RowPlacement{Mode: core.PlacementPinned, Position: 1, Audience: everyone}},
 		{ID: "rcccccccc", Name: "Parity new", Source: core.RowSource{Kind: personalize.KindNewReleases}, Placement: core.RowPlacement{Mode: core.PlacementAuto, Audience: everyone}},
-		{ID: "rffffffff", Name: "Parity removed", Source: core.RowSource{Kind: personalize.KindPopular}, Placement: core.RowPlacement{Mode: core.PlacementHide, Audience: everyone}},
 	}, Variants: []core.PageVariant{{Viewer: viewer.ID, Rows: []core.RowOverride{
 		{Row: "rbbbbbbbb", Placement: &core.RowPlacement{Mode: core.PlacementHide, Audience: everyone}},
 		{Row: "rcccccccc", Placement: &core.RowPlacement{Mode: core.PlacementPinned, Position: 1, Audience: everyone}},
@@ -88,9 +87,9 @@ func TestRecommendationRowParityAcrossFrontends(t *testing.T) {
 		t.Fatal(err)
 	}
 	libraryKey := core.LibraryPage(core.LibraryMovies, "recommended")
-	library := core.RowPage{Key: libraryKey, Mode: core.PageCurated, Rows: []core.Row{
-		{ID: "rdddddddd", Name: "Parity library popular", Source: core.RowSource{Kind: personalize.KindPopular}, Placement: core.RowPlacement{Mode: core.PlacementShow, Audience: everyone}},
-		{ID: "reeeeeeee", Name: "Parity library trending", Source: core.RowSource{Kind: personalize.KindTrending}, Placement: core.RowPlacement{Mode: core.PlacementShow, Audience: everyone}},
+	library := core.RowPage{Key: libraryKey, Rows: []core.Row{
+		{ID: "rdddddddd", Name: "Parity library popular", Source: core.RowSource{Kind: personalize.KindPopular}, Placement: core.RowPlacement{Mode: core.PlacementPinned, Position: 1, Audience: everyone}},
+		{ID: "reeeeeeee", Name: "Parity library trending", Source: core.RowSource{Kind: personalize.KindTrending}, Placement: core.RowPlacement{Mode: core.PlacementPinned, Position: 2, Audience: everyone}},
 	}}
 	if _, err := a.personalize.SavePage(ctx, library); err != nil {
 		t.Fatal(err)
@@ -157,6 +156,8 @@ func TestRecommendationRowParityAcrossFrontends(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		// The console renders list order. Slot still records the runtime order.
+		slices.SortStableFunc(preview.Rows, func(a, b core.HomeRow) int { return a.Slot - b.Slot })
 		for _, row := range preview.Rows {
 			if !row.Hidden {
 				titles = append(titles, row.Title)

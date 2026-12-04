@@ -95,24 +95,32 @@ func TestHomeDesignerWire(t *testing.T) {
 			}
 		}
 	}
+	// Keep library membership deterministic while testing the distinct Home page.
+	if _, err := a.personalize.SavePage(ctx, core.RowPage{
+		Key:  core.LibraryPage(core.LibraryMovies, "recommended"),
+		Rows: []core.Row{rows[0]},
+	}); err != nil {
+		t.Fatal(err)
+	}
 	var revision int64
-	for _, mode := range []string{core.PagePersonalized, core.PageCurated} {
+	for _, manual := range []bool{false, true} {
 		pageRows := slices.Clone(rows)
 		want := names[:4]
-		if mode == core.PageCurated {
+		pageRows[3].Placement.Mode, pageRows[3].Placement.Position = core.PlacementAuto, 0
+		if manual {
 			pageRows = []core.Row{rows[2], rows[0], rows[1]}
 			want = []string{names[2], names[0], names[1]}
 			for i := range pageRows {
-				pageRows[i].Placement.Mode = core.PlacementShow
-				pageRows[i].Placement.Position = 0
+				pageRows[i].Placement.Mode = core.PlacementPinned
+				pageRows[i].Placement.Position = i + 1
 			}
 		}
-		saved, err := a.personalize.SavePage(ctx, core.RowPage{Key: core.PageHome, Mode: mode, Picks: false, Revision: revision, Length: core.PageLength{Rows: 4}, Rows: pageRows})
+		saved, err := a.personalize.SavePage(ctx, core.RowPage{Key: core.PageHome, Revision: revision, Length: core.PageLength{Rows: 4}, Rows: pageRows})
 		if err != nil {
 			t.Fatal(err)
 		}
 		revision = saved.Revision
-		t.Run(string(mode), func(t *testing.T) {
+		t.Run(fmt.Sprintf("all_pinned=%t", manual), func(t *testing.T) {
 			check := func(surface string, got, expected []string) {
 				t.Helper()
 				t.Logf("%s = %v", surface, got)

@@ -74,10 +74,7 @@ func LayoutRows(ctx context.Context, source core.NeutralHomeLayoutSource, _ []Li
 				section = string(core.LibraryPage(core.LibraryID(sit.LibraryID), req.Tab))
 			}
 		}
-		if req.Tab != "" && section != "home" {
-			// The rows tab's own page: "library:<id>/<tab>".
-			section += "/" + req.Tab
-		}
+
 	}
 	if req.Placement == frontend.PlacementDetail {
 		return rows, nil

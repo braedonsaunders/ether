@@ -2699,8 +2699,8 @@ func (s *Service) pluginLibraryCandidateRowsForTab(ctx context.Context, v *core.
 
 // PluginLibraryRows implements frontend.PluginLibraryRowsReader: the plugin
 // library's candidate shelves for tab, arranged by the Recommendations page
-// "library:<id>/<tab>" exactly like a catalogue library's page (Curated or
-// Personalized, length, devices, Look), with the page's Hide watched
+// "library:<id>/<tab>" exactly like a catalogue library's page, with
+// placement, length, devices, Look and the page's Hide watched
 // applied. tab "" is the first rows tab.
 func (s *Service) PluginLibraryRows(ctx context.Context, viewer *core.Viewer, dev core.Device, viewID, tab string) (frontend.PluginShelfRows, error) {
 	ctx = core.WithCatalogViewer(ctx, viewer)
@@ -2742,7 +2742,7 @@ func (s *Service) PluginLibraryRows(ctx context.Context, viewer *core.Viewer, de
 		ClientID:  dev.ID,
 	}
 	// The page's own length applies; an unsaved page shows its declared
-	// shelves (Curated) or up to eight automatic rows.
+	// shelves or up to eight suggested rows.
 	sit.DefaultMaxRows = 8
 	if declaredShelves && len(result.Rows) > 0 {
 		sit.DefaultMaxRows = len(result.Rows)

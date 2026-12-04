@@ -15,10 +15,10 @@ const (
 )
 
 // RowPresentation is how an app should draw a served row; the engine fills
-// it from the page row (or the source's defaults for Ether's picks). Apps
+// it from the page row and the source defaults. Apps
 // that can't draw a value fall back to a standard shelf.
 type RowPresentation struct {
-	// RowID is the page row ("" for one of Ether's picks).
+	// RowID is the page row when this presentation belongs to a page.
 	RowID string `json:"rowId,omitempty"`
 	// Layout is standard, hero, wide, tiles or tracks; "" is the app default.
 	Layout string `json:"layout,omitempty"`
@@ -88,7 +88,6 @@ type PageSummary struct {
 	Library    LibraryID `json:"library,omitempty"`
 	Tab        string    `json:"tab,omitempty"`
 	Experience string    `json:"experience"`
-	Mode       string    `json:"mode"`
 	RowCount   int       `json:"rowCount"`
 	Saved      bool      `json:"saved"`
 	// Apps lists the apps that show the page (vela, plex, mediaBrowser, silo).
@@ -162,13 +161,10 @@ type PagePreviewRequest struct {
 	Count int       `json:"count,omitempty"`
 }
 
-// PagePreview is the response: the served rows in order, Ether's picks it
-// could still use, the summary counts, and, for a viewer with limits, the
-// access strip. Rows that are temporarily hidden appear in place with a reason.
+// PagePreview lists rows in page order, including temporarily hidden rows.
 type PagePreview struct {
 	Summary PreviewCounts `json:"summary"`
 	Rows    []HomeRow     `json:"rows"`
-	Picks   []PreviewPick `json:"picks"`
 	Access  *ViewerAccess `json:"access,omitempty"`
 	// GeneratedAt and Context echo the request.
 	GeneratedAt time.Time  `json:"generatedAt"`
@@ -181,26 +177,11 @@ type PreviewCounts struct {
 	Rows   int `json:"rows"`
 	Length int `json:"length"`
 	Pinned int `json:"pinned"`
-	Shown  int `json:"shown"`
-	// Auto counts rows Ether chose (Auto rows and its picks).
-	Auto int `json:"auto"`
-	// Picks is how many of Ether's picks the page could still use.
-	Picks int `json:"picks"`
-	// PicksOn is whether the page lets Ether add its picks.
-	PicksOn bool `json:"picksOn"`
-	// Chosen counts the page's own rows on it (Rows less Ether's picks).
+	Auto   int `json:"auto"`
 	Chosen int `json:"chosen"`
 	// AppOnly counts rows only some apps draw (plugin rows Vela draws);
 	// they are not in Rows and don't count toward the length.
 	AppOnly int `json:"appOnly"`
-}
-
-// PreviewPick is one of Ether's picks not on the page right now.
-type PreviewPick struct {
-	Kind     string `json:"kind"`
-	Title    string `json:"title"`
-	Personal bool   `json:"personal"`
-	Why      string `json:"why"`
 }
 
 // ViewerAccess is the Viewer access strip: what limits the previewed viewer.

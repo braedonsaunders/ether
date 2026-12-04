@@ -107,7 +107,8 @@ type HomeRow struct {
 	// Flags are viewer-access flags ("3 unrated titles", "Rating not known").
 	Flags []string `json:"flags,omitempty"`
 	// Ghost marks a page row shown faintly in the console preview.
-	Ghost bool `json:"ghost,omitempty"`
+	Ghost    bool `json:"ghost,omitempty"`
+	PageFull bool `json:"pageFull,omitempty"`
 	// PreviewAs and PreviewAt suggest a viewer or time that can show the row.
 	PreviewAs int64      `json:"previewAs,omitempty"`
 	PreviewAt *time.Time `json:"previewAt,omitempty"`

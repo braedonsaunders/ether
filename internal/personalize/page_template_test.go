@@ -28,9 +28,7 @@ func TestTemplatePageHome(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if p.Picks {
-		t.Fatal("template keeps Ether's own rows on")
-	}
+
 	if len(p.Rows) < 8 {
 		t.Fatalf("only %d default rows: %+v", len(p.Rows), p.Rows)
 	}
@@ -67,9 +65,7 @@ func TestTemplatePageLibraries(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if p.Picks {
-			t.Fatalf("%s template keeps Ether's own rows on", key)
-		}
+
 		out := map[string]bool{}
 		for _, r := range p.Rows {
 			out[r.Source.Kind] = true
@@ -86,7 +82,7 @@ func TestTemplatePageLibraries(t *testing.T) {
 	}
 }
 
-// A plugin library or an unknown one keeps its own default.
+// A plugin library or an other library has sensible defaults.
 func TestTemplatePageOtherLibraries(t *testing.T) {
 	h := templateHarness(t)
 	for _, key := range []core.PageKey{core.LibraryPage(9, "home"), core.LibraryPage(99, "recommended")} {
@@ -94,23 +90,27 @@ func TestTemplatePageOtherLibraries(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if p.Picks || len(p.Rows) != 0 {
-			t.Fatalf("%s = picks %v, %d rows; want its default", key, p.Picks, len(p.Rows))
+		want := 0
+		if key == core.LibraryPage(99, "recommended") {
+			want = 2
+		}
+		if len(p.Rows) != want {
+			t.Fatalf("%s = %d rows; want its default", key, len(p.Rows))
 		}
 	}
 }
 
-// Loading the new starters preserves existing saved rows and picks.
+// Loading the new starters preserves existing saved rows.
 func TestTemplatePageLeavesPagesAlone(t *testing.T) {
 	h := templateHarness(t)
 	ctx := context.Background()
 	movies := core.LibraryPage(1, "recommended")
-	if p, saved := h.e.Page(ctx, movies); saved || p.Picks || len(p.Rows) == 0 {
-		t.Fatalf("unsaved page = saved %v, picks %v, %d rows; want explicit starter rows", saved, p.Picks, len(p.Rows))
+	if p, saved := h.e.Page(ctx, movies); saved || len(p.Rows) == 0 {
+		t.Fatalf("unsaved page = saved %v, %d rows; want explicit starter rows", saved, len(p.Rows))
 	}
-	hidden := prow(KindTrending, core.PlacementHide, 0)
+	hidden := prow(KindTrending, core.PlacementAuto, 0)
 	page := rpage(core.PageHome, hidden)
-	page.Picks = true
+
 	mustSavePage(t, h.e, page)
 	before, _ := h.e.Page(ctx, core.PageHome)
 	for _, key := range []core.PageKey{core.PageHome, movies} {
@@ -119,7 +119,7 @@ func TestTemplatePageLeavesPagesAlone(t *testing.T) {
 		}
 	}
 	after, saved := h.e.Page(ctx, core.PageHome)
-	if !saved || !after.Picks || after.Revision != before.Revision || len(after.Rows) != 1 || after.Rows[0].Placement.Mode != core.PlacementHide {
+	if !saved || after.Revision != before.Revision || len(after.Rows) != 1 || after.Rows[0].Placement.Mode != core.PlacementAuto {
 		t.Fatalf("saved page changed: %+v", after)
 	}
 	if _, saved := h.e.Page(ctx, movies); saved {

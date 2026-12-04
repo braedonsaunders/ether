@@ -31,7 +31,6 @@ type RowAudience = core.Audience
 
 const (
 	RowPlacementHide    = core.PlacementHide
-	RowPlacementShow    = core.PlacementShow
 	RowPlacementPinned  = core.PlacementPinned
 	RowAudienceEveryone = core.AudienceEveryone
 )

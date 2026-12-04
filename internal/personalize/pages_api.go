@@ -21,6 +21,9 @@ func (e *Engine) PageDocument(ctx context.Context, key core.PageKey) (core.PageD
 		return core.PageDocument{}, &ValidationError{Problems: []Problem{{"page", "must be home or library:<id>/<tab>"}}}
 	}
 	p, saved := e.Page(ctx, key)
+	if !saved {
+		p = e.editableDefaultPage(ctx, p)
+	}
 	doc := core.PageDocument{Page: p, Saved: saved, ViewersWithChanges: []core.ViewerChanges{}, DefaultLength: e.opts.MaxHomeRows}
 	if id, _, ok := key.Library(); ok {
 		libs := e.pageLibraries(ctx)

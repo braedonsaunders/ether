@@ -361,7 +361,7 @@ func TestOverridesAndLayoutPersist(t *testing.T) {
 		}
 	}
 
-	saved, err := h.e.SavePage(ctx, rpage(core.PageHome, prow(KindTrending, core.PlacementHide, 0)))
+	saved, err := h.e.SavePage(ctx, rpage(core.PageHome, prow(KindTrending, core.PlacementPinned, 1)))
 	if err != nil || len(saved.Rows) != 1 || saved.UpdatedAt.IsZero() || saved.Revision != 1 {
 		t.Fatalf("save page = %+v %v", saved, err)
 	}
@@ -372,7 +372,7 @@ func TestOverridesAndLayoutPersist(t *testing.T) {
 	}
 	defer e2.Close()
 	got, ok := e2.Page(ctx, core.PageHome)
-	if !ok || len(got.Rows) != 1 || got.Rows[0].Source.Kind != KindTrending || got.Rows[0].Placement.Mode != core.PlacementHide {
+	if !ok || len(got.Rows) != 1 || got.Rows[0].Source.Kind != KindTrending || got.Rows[0].Placement.Mode != core.PlacementPinned {
 		t.Fatalf("persisted page = %+v", got)
 	}
 	os, _ := e2.store.overrides(ctx, 1)
