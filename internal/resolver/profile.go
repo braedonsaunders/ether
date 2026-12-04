@@ -412,20 +412,19 @@ func ApplyClientRulesForTitle(q config.Quality, caps core.ClientCaps, user *core
 	return caps
 }
 
+// mobileAuto reports a phone or tablet streaming playback request.
+func mobileAuto(caps core.ClientCaps) bool {
+	return !caps.Download && caps.BroadcastBitrateKbps <= 0 && clientreg.Mobile(caps)
+}
+
 // mobileSourceCeiling separates source eligibility from the app's output
-// resolution. An owner capability override can replace the mobile default.
+// resolution: a phone's requested streaming quality shapes delivery, while
+// sources are held to the device's own ceiling (after owner rules).
 func mobileSourceCeiling(caps core.ClientCaps) int {
-	if caps.Download || caps.BroadcastBitrateKbps > 0 || !clientreg.Mobile(caps) {
+	if !mobileAuto(caps) {
 		return 0
 	}
-	height := caps.SourceCompatibilityCaps().MaxHeight
-	if (caps.OwnerPlayback.Height || defaultCappedAndroidClient(caps)) && height > 0 {
-		return height
-	}
-	if height > 0 {
-		return min(height, 1080)
-	}
-	return 1080
+	return caps.SourceCompatibilityCaps().MaxHeight
 }
 
 // applyRuleLimits lowers caps to the accumulated rule limits.

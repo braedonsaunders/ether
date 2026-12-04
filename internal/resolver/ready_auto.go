@@ -26,7 +26,7 @@ func (s *Service) resolveReadyAuto(ctx context.Context, req core.ResolveRequest,
 		return nil
 	}
 	cached, hasSearch := s.peekSearchCacheFor(search)
-	mobile := mobileSourceCeiling(req.Client) > 0
+	mobile := mobileAuto(req.Client)
 	// Give mobile Auto a current ranked pool before a ready source can win.
 	if mobile && !hasSearch {
 		return nil

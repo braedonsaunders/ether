@@ -137,7 +137,7 @@ func (s *Service) reuseWarmPick(ctx context.Context, key warmPickKey, ranked []c
 // so changed policy, client limits, and playback exclusions still apply.
 func (s *Service) reuseVerifiedPlay(ctx context.Context, req core.ResolveRequest, search core.SearchRequest, profile core.QualityProfile, prepared *core.Resolution, pick recentWarmPick, trace *Trace) *core.Resolution {
 	// A single verified release cannot establish the best mobile quality.
-	if mobileSourceCeiling(req.Client) > 0 {
+	if mobileAuto(req.Client) {
 		return nil
 	}
 	if prepared != nil && prepared.Title == req.Title.Key && len(prepared.NZB) > 0 &&

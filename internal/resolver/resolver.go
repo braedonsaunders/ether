@@ -3116,7 +3116,7 @@ func (s *Service) rankPass(ctx context.Context, env rankEnv, req core.ResolveReq
 			mode = "only"
 		}
 		previous := ordered[0]
-		ordered = rankDevicePlayback(ordered, mode, pinID, menu, trace, !videoOff && mobileSourceCeiling(req.Client) > 0)
+		ordered = rankDevicePlayback(ordered, mode, pinID, menu, trace, !videoOff && mobileAuto(req.Client))
 		if trace != nil && ordered[0].rel.ID != previous.rel.ID {
 			picked := ordered[0]
 			switch {
