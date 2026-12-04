@@ -55,6 +55,7 @@ import type {
   DiskInfo,
   UploadBudgetStatus,
   EtherConfig,
+  ConfigResponse,
   EtherUser,
   FieldError,
   CatalogEntry,
@@ -429,7 +430,8 @@ export const api = {
   syncPlexFriends: () => post<{ ok: boolean }>("/plex/friends/sync"),
 
   // ---- Config ---------------------------------------------------------------
-  getConfig: async () => (await apiFetch<{ config: EtherConfig }>("/config")).config,
+  getConfig: async () => (await apiFetch<ConfigResponse>("/config")).config,
+  getConfigResponse: () => apiFetch<ConfigResponse>("/config"),
   putConfig: async (config: EtherConfig) =>
     (await put<{ config: EtherConfig }>("/config", config)).config,
   getSection: <T>(section: string) =>

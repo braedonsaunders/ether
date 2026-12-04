@@ -5166,8 +5166,18 @@ export function createFakeServer(opts: FakeOptions = {}) {
       case "PUT /stats/costs":
         saveCost(body as { kind: string; id: string; monthly: number; currency: string });
         return json({ ok: true });
-      case "GET /config":
-        return json({ config: state.config });
+      case "GET /config": {
+        const usenetConnections = (state.config.usenet.providers ?? [])
+          .filter((provider) => provider.enabled && !provider.backfill)
+          .reduce((total, provider) => total + Math.max(0, provider.connections), 0);
+        return json({
+          config: state.config,
+          streamLimit: {
+            effective: state.config.server.maxStreams || Math.ceil(usenetConnections / 8),
+            usenetConnections,
+          },
+        });
+      }
       case "PUT /config":
         state.config = body as EtherConfig;
         for (const key of ["tmdbKey", "tvdbKey"] as const) {

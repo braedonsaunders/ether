@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/config"
+	"github.com/braedonsaunders/ether/internal/playback"
 	"github.com/braedonsaunders/ether/internal/tmdb"
 	"github.com/braedonsaunders/ether/internal/tvdb"
 )
@@ -35,8 +36,13 @@ var configSections = map[string]string{
 }
 
 func (h *Handler) handleGetConfig(w http.ResponseWriter, r *http.Request) {
+	cfg := h.deps.Config.Read()
 	writeJSON(w, http.StatusOK, map[string]any{
-		"config": effectiveRedacted(h.deps.Config.Read()),
+		"config": effectiveRedacted(cfg),
+		"streamLimit": map[string]int{
+			"effective":         playback.ServerStreamLimit(cfg, 0),
+			"usenetConnections": playback.PrimaryUsenetConnections(cfg),
+		},
 	})
 }
 

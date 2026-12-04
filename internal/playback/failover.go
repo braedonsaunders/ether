@@ -2339,6 +2339,12 @@ func (m *Manager) failoverWith(ctx context.Context, s *session, observed *genera
 	const maxFailoverMorePasses = 8
 	const maxHLSSwapAttempts = 3
 	var newInfo core.MediaInfo
+	var releaseClaim func()
+	defer func() {
+		if releaseClaim != nil {
+			releaseClaim()
+		}
+	}()
 	for hlsSwapAttempt := 0; ; hlsSwapAttempt++ {
 		var copySearchCtx context.Context
 		var copySearchCancel context.CancelFunc
@@ -2546,6 +2552,13 @@ func (m *Manager) failoverWith(ctx context.Context, s *session, observed *genera
 			m.dropGeneration(g)
 			return cur, nil
 		}
+		var err error
+		releaseClaim, err = m.claimUsenetStream(ctx, s, g)
+		if err != nil {
+			m.dropGeneration(g)
+			return cur, err
+		}
+
 		// An HLS session restarts ffmpeg on fresh headers; anything else that
 		// swaps to a different-size file must be remuxed. Mark that in the same
 		// critical section as the swap, so no request sees the new release
@@ -2594,7 +2607,7 @@ func (m *Manager) failoverWith(ctx context.Context, s *session, observed *genera
 			swapCtx, cancelSwap = context.WithCancel(ctx)
 		}
 		stopCancel := context.AfterFunc(s.stopCtx, cancelSwap)
-		err := swap(swapCtx, m.urlFor(g), newInfo, target)
+		err = swap(swapCtx, m.urlFor(g), newInfo, target)
 		if err == nil {
 			if ready, ok := hls.(core.ReplacementOutputWaiter); ok {
 				readyCtx, cancelReady := context.WithTimeout(swapCtx, 30*time.Second)
@@ -2661,6 +2674,8 @@ func (m *Manager) failoverWith(ctx context.Context, s *session, observed *genera
 		// (fo.stopOnFailure): rolling back revives the broken source and
 		// ping-pongs forever with the failing replacement (#694).
 		rolledBack := changed && !fo.stopOnFailure && m.rollbackHLS(s, hls, cur, g, at, seekAt)
+		releaseClaim()
+		releaseClaim = nil
 		failedID := g.releaseID()
 		m.dropGeneration(g)
 		m.unpinLive(failedID)

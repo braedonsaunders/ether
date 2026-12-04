@@ -179,7 +179,7 @@ export const descriptors: Descriptor<SettingsSchemaMeta>[] = [
                   source: "Server-wide limit",
                 },
                 help: {
-                  source: "0 derives the limit from your Usenet connections.",
+                  source: "With 0, only Usenet playback is limited. Ether allows one stream per eight connections from enabled primary providers, rounded up.",
                 },
                 kind: "number",
                 min: 0,
@@ -2059,7 +2059,7 @@ export const descriptors: Descriptor<SettingsSchemaMeta>[] = [
                   source: "Server-wide limit",
                 },
                 help: {
-                  source: "0 derives the limit from your Usenet connections.",
+                  source: "With 0, only Usenet playback is limited. Ether allows one stream per eight connections from enabled primary providers, rounded up.",
                 },
                 kind: "number",
                 min: 0,

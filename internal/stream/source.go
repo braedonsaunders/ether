@@ -122,6 +122,7 @@ func newSource(e *Engine, rel *release, p *plan, releaseID string) *source {
 
 func (s *source) Size() int64                     { return s.plan.size }
 func (s *source) Name() string                    { return s.plan.name }
+func (s *source) Origin() string                  { return "Usenet" }
 func (s *source) ReleaseID() string               { return s.releaseID }
 func (s *source) AuthoredDuration() time.Duration { return s.plan.authoredDuration }
 func (s *source) ResolvedArchiveMember() bool     { return s.plan.resolvedMember }
@@ -146,6 +147,7 @@ func (a *archiveVolumesSource) Size() int64 {
 	return a.vols[0].Size()
 }
 
+func (a *archiveVolumesSource) Origin() string    { return "Usenet" }
 func (a *archiveVolumesSource) Name() string      { return a.name }
 func (a *archiveVolumesSource) ReleaseID() string { return a.releaseID }
 

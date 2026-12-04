@@ -135,7 +135,7 @@ export const STREAM_LIMITS: FieldGroup[] = localized(() => [
         kind: "number",
         min: 0,
         step: 1,
-        help: t("0 derives the limit from your Usenet connections."),
+        help: t("With 0, only Usenet playback is limited. Ether allows one stream per eight connections from enabled primary providers, rounded up."),
       },
     ],
   },

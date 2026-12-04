@@ -430,6 +430,11 @@ export interface ProxyRuleEdit {
   remove?: boolean;
 }
 
+export interface ConfigResponse {
+  config: EtherConfig;
+  streamLimit?: { effective: number; usenetConnections: number };
+}
+
 export interface EtherConfig {
   frontends?: Record<
     string,

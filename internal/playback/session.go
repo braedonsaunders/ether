@@ -661,7 +661,7 @@ func (s *session) snapshot(now time.Time) *core.PlaySession {
 
 // sourceOrigin names the service a generation streams from.
 func sourceOrigin(src core.MediaSource, release core.Release) string {
-	if o, ok := src.(core.OriginSource); ok {
+	if o, ok := sharedInner(src).(core.OriginSource); ok {
 		if name := strings.TrimSpace(o.Origin()); name != "" {
 			return name
 		}

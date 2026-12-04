@@ -847,3 +847,15 @@ type ManualFilePage struct {
 	Items []ManualFile `json:"items"`
 	Next  string       `json:"next,omitempty"`
 }
+
+// ServerStreamLimitError identifies a refusal by the server's concurrent
+// stream cap. It also matches ErrStreamLimit for generic admission handling.
+type ServerStreamLimitError struct {
+	Limit int
+}
+
+func (e *ServerStreamLimitError) Error() string {
+	return fmt.Sprintf("%s: server is at its limit of %d streams", ErrStreamLimit, e.Limit)
+}
+
+func (e *ServerStreamLimitError) Unwrap() error { return ErrStreamLimit }

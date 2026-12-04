@@ -153,6 +153,11 @@ func streamError(protocol frontend.Protocol, w http.ResponseWriter, err error, l
 		http.Error(w, msg, status)
 		return
 	}
+	var serverLimit *frontend.ServerStreamLimitError
+	if errors.As(err, &serverLimit) {
+		http.Error(w, serverLimit.Error(), http.StatusServiceUnavailable)
+		return
+	}
 	var bedtime *frontend.ErrBedtime
 	if errors.As(err, &bedtime) {
 		http.Error(w, bedtime.Error(), http.StatusForbidden)
@@ -1599,7 +1604,9 @@ func (i *instance) playbackInfoError(w http.ResponseWriter, v *frontend.Viewer, 
 	if i.host.Log != nil {
 		i.host.Log.Warn("PlaybackInfo failed", "protocol", i.protocol, "stage", stage, "err", err)
 	}
-	if (i.protocol != "jellyfin" && !noCompatibleStream(err)) || errors.Is(err, frontend.ErrSessionBusy) || errors.Is(err, frontend.ErrTranscodeCapacity) || retryableMediaOpen(err) || errors.Is(err, frontend.ErrJobsBusy) {
+	var serverLimit *frontend.ServerStreamLimitError
+	serverFull := errors.As(err, &serverLimit)
+	if (i.protocol != "jellyfin" && !serverFull && !noCompatibleStream(err)) || errors.Is(err, frontend.ErrSessionBusy) || errors.Is(err, frontend.ErrTranscodeCapacity) || retryableMediaOpen(err) || errors.Is(err, frontend.ErrJobsBusy) {
 		if errors.Is(err, frontend.ErrVideoTranscodingDisabled) {
 			// Emby and the pass-through cases get the viewer's own wording too.
 			http.Error(w, frontend.VideoTranscodingOffMessage(i.host.ViewerPolicy, v), http.StatusUnprocessableEntity)
@@ -1609,7 +1616,7 @@ func (i *instance) playbackInfoError(w http.ResponseWriter, v *frontend.Viewer, 
 		return
 	}
 	code := "NoCompatibleStream"
-	if errors.Is(err, frontend.ErrUnauthorized) {
+	if serverFull || errors.Is(err, frontend.ErrUnauthorized) {
 		code = "NotAllowed"
 	} else if errors.Is(err, frontend.ErrStreamLimit) {
 		code = "RateLimitExceeded"
@@ -1622,6 +1629,8 @@ func (i *instance) playbackInfoError(w http.ResponseWriter, v *frontend.Viewer, 
 			msg = frontend.PlaybackSourceProblemText(err, languages...)
 		}
 		body["Message"] = msg
+	} else if serverFull {
+		body["Message"] = serverLimit.Error()
 	} else if errors.As(err, &bedtime) {
 		body["Message"] = bedtime.Error()
 	} else if errors.Is(err, frontend.ErrVideoTranscodingDisabled) {
@@ -1862,8 +1871,10 @@ func (i *instance) streamAlias(w http.ResponseWriter, r *http.Request) {
 // Both MediaBrowser dialects resolve tune failures with a native playback code.
 func (i *instance) liveTuneError(w http.ResponseWriter, r *http.Request, err error) {
 	detail := frontend.DiagnoseLiveTV("tune", err, r.Header.Get("Accept-Language"))
+	var serverLimit *frontend.ServerStreamLimitError
+	serverFull := errors.As(err, &serverLimit)
 	code := "NoCompatibleStream"
-	if errors.Is(err, frontend.ErrUnauthorized) {
+	if serverFull || errors.Is(err, frontend.ErrUnauthorized) {
 		code = "NotAllowed"
 	} else if errors.Is(err, frontend.ErrStreamLimit) {
 		code = "RateLimitExceeded"

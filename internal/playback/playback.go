@@ -242,7 +242,7 @@ func (o *Options) defaults() {
 	def(&o.SessionHeartbeat, 10*time.Second)
 	def(&o.SessionTTL, 45*time.Second)
 	if o.ConnectionsPerStream <= 0 {
-		o.ConnectionsPerStream = 8
+		o.ConnectionsPerStream = defaultConnectionsPerStream
 	}
 	if o.MaxFailovers <= 0 {
 		o.MaxFailovers = 6
@@ -313,6 +313,7 @@ type Manager struct {
 	pending        map[int64]int
 	pendingN       int
 	reservations   map[identity]struct{}
+	usenetClaims   map[*session]struct{}
 	channelGroups  map[identity]string
 	externalGroups map[string]externalGroup
 	lastCaps       map[int64]core.ClientCaps
@@ -817,39 +818,36 @@ func UserStreamLimit(cfg config.Config, u *core.User) int {
 	return 0
 }
 
-// ServerStreamLimit is the server-wide stream cap: Server.MaxStreams, or the
-// total connections of enabled primary (non-backfill) Usenet providers
-// divided by connsPerStream, at least 1. 0 means unlimited (no providers).
-// serverStreamLimit is ServerStreamLimit plus whether it was derived from
-// Usenet connections (no explicit Server.MaxStreams). A derived limit counts
-// only streams that resolve a release.
-func serverStreamLimit(cfg config.Config, connsPerStream int) (int, bool) {
-	if cfg.Server.MaxStreams > 0 {
-		return cfg.Server.MaxStreams, false
-	}
-	return ServerStreamLimit(cfg, connsPerStream), true
-}
+// Article fetches borrow shared pool connections. Eight is a planning
+// estimate for parallel reads, not a minimum number of sockets per stream.
+const defaultConnectionsPerStream = 8
 
-func ServerStreamLimit(cfg config.Config, connsPerStream int) int {
-	if cfg.Server.MaxStreams > 0 {
-		return cfg.Server.MaxStreams
-	}
-	if connsPerStream <= 0 {
-		connsPerStream = 8
-	}
+// PrimaryUsenetConnections is the configured capacity available for normal playback.
+func PrimaryUsenetConnections(cfg config.Config) int {
 	total := 0
 	for _, p := range cfg.Usenet.Providers {
 		if p.Enabled && !p.Backfill && p.Connections > 0 {
 			total += p.Connections
 		}
 	}
-	if total == 0 {
-		return 0
+	return total
+}
+
+// ServerStreamLimit returns the explicit cap or the Usenet-only estimate,
+// rounded up so a partial group still gets a stream. Zero means unlimited.
+func ServerStreamLimit(cfg config.Config, connsPerStream int) int {
+	if cfg.Server.MaxStreams > 0 {
+		return cfg.Server.MaxStreams
 	}
-	if n := total / connsPerStream; n > 1 {
-		return n
+	if connsPerStream <= 0 {
+		connsPerStream = defaultConnectionsPerStream
 	}
-	return 1
+	total := PrimaryUsenetConnections(cfg)
+	limit := total / connsPerStream
+	if total%connsPerStream != 0 {
+		limit++
+	}
+	return limit
 }
 
 // reserve claims a stream slot for a Prepare, enforcing per-user and
@@ -859,7 +857,7 @@ func ServerStreamLimit(cfg config.Config, connsPerStream int) int {
 func (m *Manager) reserve(ctx context.Context, user *core.User, caps core.ClientCaps, id identity) error {
 	cfg := m.config()
 	userLimit := UserStreamLimit(cfg, user)
-	serverLimit, derived := serverStreamLimit(cfg, m.opts.ConnectionsPerStream)
+	serverLimit := cfg.Server.MaxStreams
 	m.mu.Lock()
 	if m.closed {
 		m.mu.Unlock()
@@ -869,11 +867,7 @@ func (m *Manager) reserve(ctx context.Context, user *core.User, caps core.Client
 		m.mu.Unlock()
 		return errDraining
 	}
-	userN, total, children, sourced := m.reservationCountsLocked(id)
-	limited := total
-	if derived {
-		limited = sourced
-	}
+	userN, total, children := m.reservationCountsLocked(id)
 	group := m.channelGroups[id]
 	if strings.HasPrefix(group, "broadcast-") {
 		userLimit = 0
@@ -887,10 +881,10 @@ func (m *Manager) reserve(ctx context.Context, user *core.User, caps core.Client
 		m.emitConcurrencyExceeded(user, caps, id.key, userLimit, userN)
 		return fmt.Errorf("%w: %s is using %d of %d streams", core.ErrStreamLimit, userLabel(user), userN, userLimit)
 	}
-	if serverLimit > 0 && limited >= serverLimit {
+	if serverLimit > 0 && total >= serverLimit {
 		m.mu.Unlock()
-		m.emitConcurrencyExceeded(user, caps, id.key, serverLimit, limited)
-		return fmt.Errorf("%w: server is at its limit of %d streams", core.ErrStreamLimit, serverLimit)
+		m.emitConcurrencyExceeded(user, caps, id.key, serverLimit, total)
+		return &core.ServerStreamLimitError{Limit: serverLimit}
 	}
 	if m.reservations == nil {
 		m.reservations = map[identity]struct{}{}
@@ -911,7 +905,7 @@ func (m *Manager) reserve(ctx context.Context, user *core.User, caps core.Client
 		return nil
 	}
 	claim := unitRow{id: pendingID(m.reg.self, id), user: id.userID, client: clusterClientID(id), grp: group, kind: unitPending}
-	if err := m.reg.admit(ctx, user, id, claim, userN, limited, userLimit, serverLimit); err != nil {
+	if err := m.reg.admit(ctx, user, id, claim, userN, total, userLimit, serverLimit); err != nil {
 		m.mu.Lock()
 		m.unreserveLocked(id)
 		m.mu.Unlock()
@@ -919,7 +913,7 @@ func (m *Manager) reserve(ctx context.Context, user *core.User, caps core.Client
 		if errors.Is(err, core.ErrStreamLimit) {
 			lim, active := userLimit, userN
 			if lim <= 0 {
-				lim, active = serverLimit, limited
+				lim, active = serverLimit, total
 			}
 			m.emitConcurrencyExceeded(user, caps, id.key, lim, active)
 		}
@@ -1101,10 +1095,11 @@ func (m *Manager) prepareOwnedWithin(ctx context.Context, wait time.Duration, us
 				if !m.sessionCountsForLimit(s, now) {
 					cfg := m.config()
 					userLimit := UserStreamLimit(cfg, user)
-					serverLimit, derived := serverStreamLimit(cfg, m.opts.ConnectionsPerStream)
-					userN, total, _, sourced := m.reservationCountsLocked(id)
-					if derived {
-						total = sourced
+					serverLimit := cfg.Server.MaxStreams
+					userN, total, _ := m.reservationCountsLocked(id)
+					if serverLimit == 0 && s.current().usesUsenet() {
+						serverLimit = ServerStreamLimit(cfg, m.opts.ConnectionsPerStream)
+						total = m.usenetCountLocked(id)
 					}
 					if userLimit > 0 && userN >= userLimit {
 						m.mu.Unlock()
@@ -1120,7 +1115,7 @@ func (m *Manager) prepareOwnedWithin(ctx context.Context, wait time.Duration, us
 						m.mu.Unlock()
 						m.stopReplaced(promotedReplaced)
 						m.emitConcurrencyExceeded(user, caps, key, serverLimit, total)
-						err := fmt.Errorf("%w: server is at its limit of %d streams", core.ErrStreamLimit, serverLimit)
+						err := &core.ServerStreamLimitError{Limit: serverLimit}
 						if recordRefusal {
 							m.noteStreamRefusal(ctx, user, key, s.title, caps, arrived, err)
 						}
@@ -1531,6 +1526,13 @@ func (m *Manager) prepare(ctx context.Context, id identity, user *core.User, cap
 			return nil, nil
 		}
 	}
+
+	releaseClaim, err := m.claimUsenetStream(ctx, s, g)
+	if err != nil {
+		m.dropGeneration(g)
+		return nil, err
+	}
+	defer releaseClaim()
 
 	s.adopt(g)
 	// Pin before the session becomes visible: a Stop racing registration
