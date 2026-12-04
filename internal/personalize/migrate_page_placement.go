@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"slices"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -13,6 +14,21 @@ import (
 // migratePagePlacement makes stored pages explicit and converts order settings
 // to pins. The store records the migration in the same transaction.
 func migratePagePlacement(ctx context.Context, tx *sql.Tx) error {
+	return migratePageDocuments(ctx, tx, convertLegacyPage)
+}
+
+func migratePagePinOrder(ctx context.Context, tx *sql.Tx) error {
+	return migratePageDocuments(ctx, tx, func(_ context.Context, _ *sql.Tx, page *core.RowPage, _ string) (bool, error) {
+		before := clonePage(*page)
+		if page.Rows == nil {
+			before.Rows = nil
+		}
+		page.NormalizePins()
+		return !reflect.DeepEqual(before.Rows, page.Rows) || !reflect.DeepEqual(before.Variants, page.Variants), nil
+	})
+}
+
+func migratePageDocuments(ctx context.Context, tx *sql.Tx, convert func(context.Context, *sql.Tx, *core.RowPage, string) (bool, error)) error {
 	var docs []struct{ key, document string }
 	rows, err := tx.QueryContext(ctx, `SELECT page, document FROM personalize_pages`)
 	if err != nil {
@@ -35,44 +51,18 @@ func migratePagePlacement(ctx context.Context, tx *sql.Tx) error {
 	}
 
 	for _, d := range docs {
-		var legacy struct {
-			Mode     string
-			Picks    bool
-			Variants []struct{ Mode string }
-		}
-		if err := json.Unmarshal([]byte(d.document), &legacy); err != nil {
+		var page core.RowPage
+		if err := json.Unmarshal([]byte(d.document), &page); err != nil {
 			return fmt.Errorf("personalize: migrate page %s: %w", d.key, err)
 		}
-		var page core.RowPage
-		// Decode modes separately from the current variant structures.
-		if err := json.Unmarshal([]byte(d.document), &page); err != nil {
+		page.Key = core.PageKey(d.key)
+		changed, err := convert(ctx, tx, &page, d.document)
+		if err != nil {
 			return err
 		}
-		page.Key = core.PageKey(d.key)
-		var suggested []templateRow
-		if legacy.Mode != "curated" && legacy.Picks {
-			if page.Key == core.PageHome {
-				suggested = homeTemplate
-			} else if id, _, ok := page.Key.Library(); ok {
-				var media core.MediaType
-				var plugin string
-				err := tx.QueryRowContext(ctx, `SELECT media_type, plugin_id FROM libraries WHERE id=?`, id).Scan(&media, &plugin)
-				if err != nil && err != sql.ErrNoRows {
-					return err
-				}
-				if err == nil && plugin == "" {
-					suggested = libraryTemplate(media)
-				}
-			}
-		}
-		var modes []string
-		for _, variant := range legacy.Variants {
-			modes = append(modes, variant.Mode)
-		}
-		if legacy.Mode == "" && !legacy.Picks {
+		if !changed {
 			continue
 		}
-		convertPagePlacement(&page, legacy.Mode == "curated", suggested, modes)
 		doc, err := json.Marshal(page)
 		if err != nil {
 			return err
@@ -82,6 +72,42 @@ func migratePagePlacement(ctx context.Context, tx *sql.Tx) error {
 		}
 	}
 	return nil
+}
+
+func convertLegacyPage(ctx context.Context, tx *sql.Tx, page *core.RowPage, document string) (bool, error) {
+	var legacy struct {
+		Mode     string
+		Picks    bool
+		Variants []struct{ Mode string }
+	}
+	if err := json.Unmarshal([]byte(document), &legacy); err != nil {
+		return false, err
+	}
+	var suggested []templateRow
+	if legacy.Mode != "curated" && legacy.Picks {
+		if page.Key == core.PageHome {
+			suggested = homeTemplate
+		} else if id, _, ok := page.Key.Library(); ok {
+			var media core.MediaType
+			var plugin string
+			err := tx.QueryRowContext(ctx, `SELECT media_type, plugin_id FROM libraries WHERE id=?`, id).Scan(&media, &plugin)
+			if err != nil && err != sql.ErrNoRows {
+				return false, err
+			}
+			if err == nil && plugin == "" {
+				suggested = libraryTemplate(media)
+			}
+		}
+	}
+	var modes []string
+	for _, variant := range legacy.Variants {
+		modes = append(modes, variant.Mode)
+	}
+	if legacy.Mode == "" && !legacy.Picks {
+		return false, nil
+	}
+	convertPagePlacement(page, legacy.Mode == "curated", suggested, modes)
+	return true, nil
 }
 
 func convertPagePlacement(page *core.RowPage, manual bool, suggested []templateRow, variantModes []string) {

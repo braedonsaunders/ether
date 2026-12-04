@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/braedonsaunders/ether/internal/collections"
 	"io"
 	"net/http"
 	"net/url"
@@ -405,6 +406,26 @@ func (a *App) buildPlugins(ctx context.Context, cfg config.Config) (*pluginRunti
 		return scheme + "://" + host + remote.TunnelPath
 	}
 	a.closers = append(a.closers, func() { _ = tunnel.Close() })
+	a.collections.SetEtherRowPlugins(func(ctx context.Context) (map[string]collections.EtherRowPlugin, error) {
+		records, err := mgr.List(ctx)
+		if err != nil {
+			return nil, err
+		}
+		out := make(map[string]collections.EtherRowPlugin, len(records))
+		for _, record := range records {
+			name := record.Name
+			if name == "" {
+				name = record.Manifest.Name
+			}
+			out[record.ID] = collections.EtherRowPlugin{Name: name, Enabled: record.Enabled}
+		}
+		return out, nil
+	})
+	mgr.OnRemove(func(ctx context.Context, id string) {
+		if err := a.collections.RemoveEtherRowPlugin(ctx, id); err != nil {
+			a.log.Warn("collections: remove plugin row collections", "err", err)
+		}
+	})
 	adapters.Attach(mgr, a.collections, a.personalize, a.livetv)
 	catalogImports := adapters.AttachCatalogImporter(a.db, mgr, a.collections, a.log.With("component", "addon-imports"))
 	adapters.AttachSubtitles(mgr, a.subtitles)
@@ -595,7 +616,7 @@ func (a *App) buildPlugins(ctx context.Context, cfg config.Config) (*pluginRunti
 	// the running search manager in step with installs, removals and role
 	// switches. Also refresh published library sections when plugin libraries
 	// appear or disappear.
-	mgr.OnSync(func(_ context.Context, r plugins.Record) {
+	mgr.OnSync(func(ctx context.Context, r plugins.Record) {
 		if a.collections != nil {
 			for _, d := range a.collections.SourceDescriptors() {
 				if !strings.HasPrefix(d.ID, "ether-row:plugin:"+r.ID+"/") {
@@ -612,6 +633,11 @@ func (a *App) buildPlugins(ctx context.Context, cfg config.Config) (*pluginRunti
 			a.reapplyAddonIndexers()
 		}
 		if r.Manifest.Ether != nil && len(r.Manifest.Ether.Contributes.MediaKinds) > 0 {
+			if r.Enabled && a.personalize != nil {
+				if err := a.personalize.EnsurePluginShelfCollections(ctx); err != nil {
+					a.log.Warn("collections: refresh plugin shelves", "plugin", r.ID, "err", err)
+				}
+			}
 			a.publishLibrarySections()
 		}
 	})

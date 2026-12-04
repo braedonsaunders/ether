@@ -11668,5 +11668,26 @@
     "many": "{count} modelli",
     "one": "{count} modello",
     "other": "{count} modelli"
-  }
+  },
+  "m_0b39fa66f977f4": "Varia per spettatore",
+  "m_11c95bf9401992": "Si aggiorna in tempo reale",
+  "m_04cf414677c77e": "Cosa vede {viewer}",
+  "m_0a70e13bf1fda6": "Dieci titoli che al momento rispecchiano meglio i gusti dello spettatore.",
+  "m_0962f9e3291bdf": "Dieci titoli scelti in base a tendenze, valutazioni e visioni su questo server.",
+  "m_1b7f8accf98306": "Titoli popolari e ben valutati per genere, con una nuova selezione ogni giorno.",
+  "m_1bc87d83117f13": "Titoli simili ai preferiti recenti, con una nuova selezione ogni giorno.",
+  "m_0bd1004a5bd744": "Titoli ben valutati al di fuori dei generi abituali dello spettatore.",
+  "m_06b50856ac51a0": "Film ancora da vedere di una saga già iniziata.",
+  "m_0f439767897410": "Scelte a tema dell’IA",
+  "m_18531596a9d850": "L’IA raggruppa i titoli per temi ispirati ai preferiti recenti dello spettatore.",
+  "m_1e8a67f1ed608d": "Titoli popolari tra chi apprezza gli stessi film e le stesse serie.",
+  "m_0a2cdb2e709885": "Titoli di tendenza tra chi condivide i preferiti dello spettatore.",
+  "m_01e232117159d3": "Titoli di tendenza su TMDB nel periodo scelto.",
+  "m_08fb8c16e6cf04": "Titoli raggruppati per combinazioni gradite, come i thriller di fantascienza.",
+  "m_11bb43ec177572": "Film per la serata",
+  "m_13a864218fa38d": "Film per una serata in coppia, in famiglia o con poco tempo, scelti in base allo spettatore e all’orario.",
+  "m_10dfa5db2ee54f": "Titoli con qualcosa in comune con due diversi preferiti dello spettatore.",
+  "m_106c1508836a19": "Episodi autoconclusivi ben valutati, da vedere in una volta.",
+  "m_0344cb92893cc9": "Continua a guardare",
+  "m_046d076e7c818e": "Generi e temi preferiti"
 }

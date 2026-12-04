@@ -19,8 +19,8 @@ const etherCollectionPrefix = "ether-row-"
 const etherSourcePrefix = "ether-row:"
 
 type etherCollections interface {
-	RegisterEtherRow(core.RowSourceInfo, func(context.Context, *core.User, core.RowSource) ([][]core.Title, error)) error
-	EnsureEtherRow(context.Context, string, string, core.CollectionSource) error
+	RegisterEtherRow(core.RowSourceInfo, func(context.Context, *core.User, core.RowSource, string) ([][]core.Title, error)) error
+	EnsureEtherRow(context.Context, string, string, core.CollectionSource, string, string) error
 	EtherRowSpec(context.Context, string) *core.CollectionSpec
 	FilterEtherRow(context.Context, core.CollectionSpec, *core.User, time.Time, []core.Title) ([]core.Title, error)
 }
@@ -63,10 +63,8 @@ func (e *Engine) MigrateEtherRowOptions(ctx context.Context) error {
 	if _, ok := e.opts.Collections.(etherCollections); !ok {
 		return nil
 	}
-	for _, lib := range e.pageLibraries(ctx) {
-		if _, err := e.shelfCollections(ctx, lib.Shelves); err != nil {
-			return err
-		}
+	if err := e.EnsurePluginShelfCollections(ctx); err != nil {
+		return err
 	}
 	e.saveMu.Lock()
 	defer e.saveMu.Unlock()
@@ -82,6 +80,7 @@ func (e *Engine) MigrateEtherRowOptions(ctx context.Context) error {
 		if !changed && !split {
 			continue
 		}
+		p.NormalizePins()
 		p.Revision++
 		if err := e.store.savePage(ctx, p); err != nil {
 			return err
@@ -115,7 +114,7 @@ func (e *Engine) registerEtherCollection(ctx context.Context, info core.RowSourc
 			return nil // shelves get one collection for each declared shelf
 		}
 	}
-	return cs.EnsureEtherRow(ctx, etherRowCollectionID(info.Kind), info.Title, core.CollectionSource{Kind: etherSourcePrefix + info.Kind, Params: params})
+	return cs.EnsureEtherRow(ctx, etherRowCollectionID(info.Kind), info.Title, core.CollectionSource{Kind: etherSourcePrefix + info.Kind, Params: params}, info.Description, "")
 }
 
 func etherVariantID(kind string, params map[string]string) string {
@@ -134,23 +133,50 @@ func etherCollectionForSource(src core.RowSource) string {
 	return etherRowCollectionID(src.Kind)
 }
 
-func (e *Engine) shelfCollections(ctx context.Context, shelves []core.ParamOption) (map[string]string, error) {
-	cs, ok := e.opts.Collections.(etherCollections)
-	if !ok || len(shelves) == 0 {
-		return nil, nil
+func shelfCollectionID(plugin, shelf string) string {
+	params := map[string]string{"shelf": shelf}
+	if plugin != "" {
+		params["plugin"] = plugin
 	}
-	out := map[string]string{}
-	for _, shelf := range shelves {
-		params := map[string]string{"shelf": shelf.Value}
-		id := etherVariantID(SourceShelf, params)
-		if cs.EtherRowSpec(ctx, id) == nil {
-			if err := cs.EnsureEtherRow(ctx, id, shelf.Label, core.CollectionSource{Kind: etherSourcePrefix + SourceShelf, Params: params}); err != nil {
-				return nil, err
+	return etherVariantID(SourceShelf, params)
+}
+
+// EnsurePluginShelfCollections updates generated collections for declared shelves.
+func (e *Engine) EnsurePluginShelfCollections(ctx context.Context) error {
+
+	cs, ok := e.opts.Collections.(etherCollections)
+	if !ok {
+		return nil
+	}
+	for _, lib := range e.pageLibraries(ctx) {
+		if lib.PluginID == "" {
+			continue
+		}
+		for _, shelf := range lib.Shelves {
+			id := shelfCollectionID(lib.PluginID, shelf.Value)
+			src := core.CollectionSource{Kind: etherSourcePrefix + SourceShelf, List: lib.PluginID, Params: map[string]string{"shelf": shelf.Value}}
+			if err := cs.EnsureEtherRow(ctx, id, shelf.Label, src, "", shelfCollectionID("", shelf.Value)); err != nil {
+				return err
 			}
 		}
-		out[shelf.Value] = id
 	}
-	return out, nil
+	return nil
+}
+
+func (e *Engine) shelfPlugin(ctx context.Context, key core.PageKey, libs []core.LibraryID, shelf string) string {
+	if id, _, ok := key.Library(); ok {
+		libs = []core.LibraryID{id}
+	}
+	libraries, _ := reqmemo.Do(ctx, "ether-shelf-libraries", func() ([]core.PageLibrary, error) {
+		return e.pageLibraries(ctx), nil
+	})
+	for _, lib := range libraries {
+		if (len(libs) == 0 || slices.Contains(libs, lib.ID)) &&
+			slices.ContainsFunc(lib.Shelves, func(p core.ParamOption) bool { return p.Value == shelf }) {
+			return lib.PluginID
+		}
+	}
+	return ""
 }
 
 func (e *Engine) bindEtherCollections(ctx context.Context, p *core.RowPage) (bool, error) {
@@ -161,6 +187,22 @@ func (e *Engine) bindEtherCollections(ctx context.Context, p *core.RowPage) (boo
 	var changed bool
 	for i := range p.Rows {
 		src := &p.Rows[i].Source
+		if src.Kind == SourceShelf {
+			shelf := src.Params["shelf"]
+			plugin := e.shelfPlugin(ctx, p.Key, p.Rows[i].Scope.Libraries, shelf)
+			if src.CollectionID == shelfCollectionID("", shelf) {
+				src.CollectionID = ""
+				changed = true
+			}
+			if plugin != "" {
+				id := shelfCollectionID(plugin, shelf)
+				if src.CollectionID != id && cs.EtherRowSpec(ctx, id) != nil {
+					src.CollectionID = id
+					changed = true
+				}
+			}
+			continue
+		}
 		info, known := e.sourceInfo(src.Kind)
 		if !known || !editableEtherSource(src.Kind) {
 			if src.CollectionID != "" && known {
@@ -170,10 +212,18 @@ func (e *Engine) bindEtherCollections(ctx context.Context, p *core.RowPage) (boo
 		}
 		if src.CollectionID != "" {
 			sp := cs.EtherRowSpec(ctx, src.CollectionID)
-			if sp == nil || len(sp.Sources) != 1 || sp.Sources[0].Kind != etherSourcePrefix+src.Kind {
-				return false, &ValidationError{Problems: []Problem{{"source.collectionId", "Choose a collection for this row type"}}}
+			if sp == nil && strings.HasPrefix(src.Kind, "plugin:") &&
+				strings.HasPrefix(src.CollectionID, etherRowCollectionID(src.Kind)+"--") {
+				// An uninstalled plugin's generated variants were removed.
+				// A reinstalled plugin can fill the saved row with its defaults.
+				src.CollectionID = ""
+				changed = true
+			} else {
+				if sp == nil || len(sp.Sources) != 1 || sp.Sources[0].Kind != etherSourcePrefix+src.Kind {
+					return false, &ValidationError{Problems: []Problem{{"source.collectionId", "Choose a collection for this row type"}}}
+				}
+				continue
 			}
-			continue
 		}
 		params := map[string]string{}
 		var variants []string
@@ -196,7 +246,7 @@ func (e *Engine) bindEtherCollections(ctx context.Context, p *core.RowPage) (boo
 			continue
 		}
 		id := etherVariantID(src.Kind, params)
-		if err := cs.EnsureEtherRow(ctx, id, info.Title+" · "+strings.Join(variants, " · "), core.CollectionSource{Kind: etherSourcePrefix + src.Kind, Params: params}); err != nil {
+		if err := cs.EnsureEtherRow(ctx, id, info.Title+" · "+strings.Join(variants, " · "), core.CollectionSource{Kind: etherSourcePrefix + src.Kind, Params: params}, info.Description, ""); err != nil {
 			return false, err
 		}
 		src.CollectionID, src.Params = id, nil
@@ -255,18 +305,24 @@ func (e *Engine) resolveEtherOptions(ctx context.Context, p core.RowPage) core.R
 
 // rawEtherTitles runs the normal row producers against a one-row draft. A
 // context marker prevents the draft from applying its own saved collection.
-func (e *Engine) rawEtherTitles(ctx context.Context, viewer *core.User, src core.RowSource) ([][]core.Title, error) {
+func (e *Engine) rawEtherTitles(ctx context.Context, viewer *core.User, src core.RowSource, plugin string) ([][]core.Title, error) {
 	ctx = context.WithValue(ctx, rawEtherRowsKey{}, true)
 	if viewer == nil {
 		viewer = &core.User{}
 	}
 	key := core.PageHome
 	if src.Kind == SourceShelf {
+		shelf := src.Params["shelf"]
 		for _, lib := range e.pageLibraries(ctx) {
-			if slices.ContainsFunc(lib.Shelves, func(p core.ParamOption) bool { return p.Value == src.Params["shelf"] }) {
-				key = e.pageKeyFor(ctx, "library:"+strconv.Itoa(int(lib.ID)))
-				break
+			if (plugin != "" && lib.PluginID != plugin) || !slices.ContainsFunc(lib.Shelves, func(p core.ParamOption) bool { return p.Value == shelf }) {
+				continue
 			}
+			if tab := lib.ShelfTabs[shelf]; tab != "" {
+				key = core.LibraryPage(lib.ID, tab)
+			} else {
+				key = e.pageKeyFor(ctx, "library:"+strconv.Itoa(int(lib.ID)))
+			}
+			break
 		}
 	}
 	row := core.Row{
@@ -291,7 +347,7 @@ func (e *Engine) rawEtherTitles(ctx context.Context, viewer *core.User, src core
 
 // editedEtherSpec finds the configured collection for a specific generated
 // shelf. A plain built-in has the same pipeline as Ether's original row.
-func editedEtherSpec(ctx context.Context, cs etherCollections, pl *pagePlan, row core.HomeRow) *core.CollectionSpec {
+func (e *Engine) editedEtherSpec(ctx context.Context, cs etherCollections, pl *pagePlan, row core.HomeRow) *core.CollectionSpec {
 	kind, shelf := sourceOf(row.HubID, row.Kind)
 	src := core.RowSource{Kind: kind}
 	if p := pl.match(row); p != nil && p.row != nil {
@@ -301,8 +357,19 @@ func editedEtherSpec(ctx context.Context, cs etherCollections, pl *pagePlan, row
 		return nil
 	}
 	id := etherCollectionForSource(src)
-	if src.Kind == SourceShelf && src.CollectionID == "" && src.Param("shelf", "") == "" && shelf != "" {
-		id = etherVariantID(src.Kind, map[string]string{"shelf": shelf})
+	if src.Kind == SourceShelf {
+		shelf = src.Param("shelf", shelf)
+		library := row.Library
+		if library == 0 {
+			view, _, _ := strings.Cut(strings.TrimPrefix(row.HubID, "plugin:"), ":")
+			id, _ := strconv.ParseInt(view, 10, 64)
+			library = core.LibraryID(id)
+		}
+		var libraries []core.LibraryID
+		if library != 0 {
+			libraries = []core.LibraryID{library}
+		}
+		id = shelfCollectionID(e.shelfPlugin(ctx, pl.page.Key, libraries, shelf), shelf)
 	}
 	sp := cs.EtherRowSpec(ctx, id)
 	if sp == nil || len(sp.Rules)+len(sp.Exclude) == 0 && sp.Sort == "source" && sp.Limit == 0 &&
@@ -327,7 +394,7 @@ func (e *Engine) applyEtherCollections(ctx context.Context, pl *pagePlan, user *
 		if len(r.Items) == 0 || r.Hub.CollectionEdited {
 			continue
 		}
-		sp := editedEtherSpec(ctx, cs, pl, *r)
+		sp := e.editedEtherSpec(ctx, cs, pl, *r)
 		if sp == nil {
 			continue
 		}
@@ -358,7 +425,7 @@ func (e *Engine) etherCandidateFilters(ctx context.Context, a *assembly, rows ..
 	for _, group := range rows {
 		for _, c := range group {
 			id := a.hubID(c)
-			sp := editedEtherSpec(ctx, cs, a.plan, core.HomeRow{HubID: id, Kind: c.kind})
+			sp := e.editedEtherSpec(ctx, cs, a.plan, core.HomeRow{HubID: id, Kind: c.kind})
 			if sp != nil {
 				if out == nil {
 					out = map[string]*core.CollectionSpec{}

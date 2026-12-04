@@ -100,11 +100,6 @@ func (e *Engine) PreviewPage(ctx context.Context, viewer *core.User, key core.Pa
 			out.Summary.Auto++
 		}
 	}
-	order := map[string]int{}
-	for _, r := range pl.rules {
-		order[r.RowID] = r.Order
-	}
-	slices.SortStableFunc(out.Rows, func(a, b core.HomeRow) int { return order[a.RowID] - order[b.RowID] })
 	e.applyContinuePreviewArtwork(core.WithCatalogViewer(ctx, user), out.Rows)
 	out.Access = e.viewerAccess(ctx, viewer)
 	return out, nil
@@ -542,6 +537,7 @@ func (e *Engine) defaultPage(ctx context.Context, key core.PageKey) core.RowPage
 			Placement: core.RowPlacement{Mode: core.PlacementPinned, Position: 2 + i, Audience: core.Audience{Mode: core.AudienceEveryone}}})
 		p.Offered = append(p.Offered, "surface:"+id)
 	}
+	p.NormalizePins()
 	return p
 }
 

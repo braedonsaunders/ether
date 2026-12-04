@@ -29,6 +29,10 @@ func (s *Service) ListSpecs(ctx context.Context) ([]core.CollectionSpec, error) 
 		return nil, err
 	}
 	out := make([]core.CollectionSpec, 0, len(rows))
+	plugins, err := s.etherRowPlugins(ctx)
+	if err != nil {
+		return nil, err
+	}
 	var snap *snapshot
 	for _, r := range rows {
 		if _, ok := localFacetSpec(r.spec); ok {
@@ -40,7 +44,10 @@ func (s *Service) ListSpecs(ctx context.Context) ([]core.CollectionSpec, error) 
 		}
 	}
 	for _, r := range rows {
-		v := r.view()
+		v, visible := s.etherStudioView(r, plugins)
+		if !visible {
+			continue
+		}
 		if key, ok := localFacetSpec(r.spec); ok && snap != nil {
 			v.ItemCount = len(snap.facetKeys(key))
 			if v.Limit > 0 {
@@ -61,8 +68,14 @@ func (s *Service) ListSpecsLight(ctx context.Context) ([]core.CollectionSpec, er
 		return nil, err
 	}
 	out := make([]core.CollectionSpec, 0, len(rows))
+	plugins, err := s.etherRowPlugins(ctx)
+	if err != nil {
+		return nil, err
+	}
 	for _, r := range rows {
-		out = append(out, r.view())
+		if v, visible := s.etherStudioView(r, plugins); visible {
+			out = append(out, v)
+		}
 	}
 	return out, nil
 }
@@ -73,7 +86,19 @@ func (s *Service) GetSpec(ctx context.Context, id string) (*core.CollectionSpec,
 	if err != nil {
 		return nil, err
 	}
-	v := row.view()
+	var plugins map[string]EtherRowPlugin
+	if src, dynamic := etherSource(row.spec); dynamic && row.builtin {
+		if _, fromPlugin := etherRowPlugin(src); fromPlugin {
+			plugins, err = s.etherRowPlugins(ctx)
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+	v, visible := s.etherStudioView(row, plugins)
+	if !visible {
+		return nil, core.ErrNotFound
+	}
 	return &v, nil
 }
 
@@ -138,7 +163,7 @@ func (s *Service) UpdateSpec(ctx context.Context, id string, sp core.CollectionS
 func (s *Service) prepareUpdate(row *specRow, sp *core.CollectionSpec) error {
 	if src, dynamic := etherSource(row.spec); row.builtin && dynamic {
 		next, ok := etherSource(*sp)
-		if !ok || next.Kind != src.Kind {
+		if !ok || next.Kind != src.Kind || next.List != src.List {
 			return &ValidationError{Fields: map[string]string{"sources": "Keep this collection’s Ether row source"}}
 		}
 	}
@@ -271,8 +296,7 @@ func (s *Service) remoteBuildGate() chan struct{} {
 
 func (s *Service) afterSave(ctx context.Context, row *specRow) (*core.CollectionSpec, error) {
 	if _, dynamic := etherSource(row.spec); dynamic {
-		v := row.view()
-		return &v, nil
+		return s.GetSpec(ctx, row.publicID())
 	}
 	if hasRemoteListSource(row.spec) {
 		gate := s.remoteBuildGate()
@@ -329,8 +353,7 @@ func (s *Service) Rebuild(ctx context.Context, id string) (*core.CollectionSpec,
 		return nil, err
 	}
 	if _, dynamic := etherSource(row.spec); dynamic {
-		v := row.view()
-		return &v, nil
+		return s.GetSpec(ctx, row.publicID())
 	}
 	s.invalidate(row.id)
 	s.invalidateBuildIndex()

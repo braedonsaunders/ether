@@ -11668,5 +11668,26 @@
     "many": "{count} modelos",
     "one": "{count} modelo",
     "other": "{count} modelos"
-  }
+  },
+  "m_0b39fa66f977f4": "Varia para cada espectador",
+  "m_11c95bf9401992": "Atualizada em tempo real",
+  "m_04cf414677c77e": "O que {viewer} vê",
+  "m_0a70e13bf1fda6": "Dez títulos que mais combinam com o gosto do espectador no momento.",
+  "m_0962f9e3291bdf": "Dez títulos com base nas tendências, avaliações e no que se assiste neste servidor.",
+  "m_1b7f8accf98306": "Títulos populares e bem avaliados por gênero, com uma nova seleção a cada dia.",
+  "m_1bc87d83117f13": "Títulos parecidos com os favoritos recentes, com uma nova seleção a cada dia.",
+  "m_0bd1004a5bd744": "Títulos bem avaliados fora dos gêneros de costume do espectador.",
+  "m_06b50856ac51a0": "Filmes que faltam assistir em uma saga já iniciada.",
+  "m_0f439767897410": "Sugestões da IA por tema",
+  "m_18531596a9d850": "A IA agrupa títulos por temas inspirados nos favoritos recentes do espectador.",
+  "m_1e8a67f1ed608d": "Títulos populares entre pessoas que gostaram dos mesmos filmes e séries.",
+  "m_0a2cdb2e709885": "Títulos em alta entre pessoas que têm os mesmos favoritos que o espectador.",
+  "m_01e232117159d3": "Títulos em alta no TMDB no período escolhido.",
+  "m_08fb8c16e6cf04": "Títulos agrupados por combinações que agradam ao espectador, como suspense de ficção científica.",
+  "m_11bb43ec177572": "Sugestões para a noite de cinema",
+  "m_13a864218fa38d": "Filmes para assistir a dois, em família ou quando há pouco tempo, de acordo com o espectador e o horário.",
+  "m_10dfa5db2ee54f": "Títulos com algo em comum com dois favoritos diferentes do espectador.",
+  "m_106c1508836a19": "Episódios independentes bem avaliados para assistir de uma vez.",
+  "m_0344cb92893cc9": "Continuar assistindo",
+  "m_046d076e7c818e": "Gêneros e temas favoritos"
 }

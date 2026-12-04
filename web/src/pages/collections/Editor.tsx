@@ -1,3 +1,4 @@
+import { collectionStatus } from "./collectionStatus";
 import { SubtabNav } from "../../components/layout";
 import {
   Alert,
@@ -309,7 +310,9 @@ export default function CollectionEditor() {
       history.reset({ ...spec, itemCount: r.itemCount, lastBuiltAt: r.lastBuiltAt });
       toast.success(t("Rebuilt"), {
         id: progress,
-        description: tn(r.itemCount, "{count} title.", "{count} titles."),
+        description: spec.updates
+          ? collectionStatus(spec)
+          : tn(r.itemCount, "{count} title.", "{count} titles."),
       });
     } catch (e) {
       toast.error(t("Rebuild failed"), { id: progress, description: errorMessage(e) });
@@ -418,6 +421,9 @@ export default function CollectionEditor() {
       <header className="shrink-0 border-b border-border bg-surface px-3 py-3 sm:px-6">
         <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
           <span className="flex flex-wrap gap-1.5">
+            {spec.updates ? (
+              <span className="text-xs text-fg-muted">{collectionStatus(spec)}</span>
+            ) : null}
             {dirty ? <Badge variant="warning">{t("Unsaved changes")}</Badge> : null}
           </span>
           <span className="ml-auto text-xs text-fg-subtle" aria-live="polite">
@@ -675,7 +681,7 @@ export default function CollectionEditor() {
                 <h2 className="flex items-center gap-2 text-sm font-semibold text-fg">
                   {t("Preview")}
                   <span className="font-normal text-fg-muted" aria-live="polite">
-                    {preview ? tn(preview.total, "{count} title", "{count} titles") : ""}
+                    {preview && !spec.updates ? collectionStatus(spec, preview.total) : ""}
                   </span>
                   {previewLoading ? <Spinner size={14} label={t("Updating preview")} /> : null}
                 </h2>

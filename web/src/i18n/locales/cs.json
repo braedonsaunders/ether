@@ -11940,5 +11940,26 @@
     "many": "{count} šablony",
     "one": "{count} šablona",
     "other": "{count} šablon"
-  }
+  },
+  "m_0b39fa66f977f4": "Liší se podle diváka",
+  "m_11c95bf9401992": "Aktualizuje se průběžně",
+  "m_04cf414677c77e": "Co vidí {viewer}",
+  "m_0a70e13bf1fda6": "Deset titulů, které právě nejlépe odpovídají vkusu diváka.",
+  "m_0962f9e3291bdf": "Deset titulů podle trendů, hodnocení a sledovanosti na tomto serveru.",
+  "m_1b7f8accf98306": "Oblíbené, dobře hodnocené tituly podle žánru, každý den nový výběr.",
+  "m_1bc87d83117f13": "Tituly podobné nedávným oblíbeným, každý den nový výběr.",
+  "m_0bd1004a5bd744": "Dobře hodnocené tituly mimo obvyklé žánry diváka.",
+  "m_06b50856ac51a0": "Filmy, které divák ještě neviděl z již rozehrané filmové série.",
+  "m_0f439767897410": "Tematická doporučení AI",
+  "m_18531596a9d850": "AI seskupuje tituly podle témat inspirovaných nedávnými oblíbenými tituly diváka.",
+  "m_1e8a67f1ed608d": "Tituly oblíbené u lidí, kterým se líbily stejné filmy a seriály.",
+  "m_0a2cdb2e709885": "Právě populární tituly mezi lidmi se stejnými oblíbenými tituly jako divák.",
+  "m_01e232117159d3": "Tituly populární na TMDB za zvolené období.",
+  "m_08fb8c16e6cf04": "Tituly seskupené podle kombinací, které má divák rád, například sci-fi thrillery.",
+  "m_11bb43ec177572": "Tipy na filmový večer",
+  "m_13a864218fa38d": "Filmy na večer ve dvou, s rodinou nebo na krátké sledování, podle diváka a denní doby.",
+  "m_10dfa5db2ee54f": "Tituly, které mají něco společného se dvěma různými oblíbenými tituly diváka.",
+  "m_106c1508836a19": "Dobře hodnocené samostatné epizody na jedno zhlédnutí.",
+  "m_0344cb92893cc9": "Pokračovat ve sledování",
+  "m_046d076e7c818e": "Oblíbené žánry a témata"
 }

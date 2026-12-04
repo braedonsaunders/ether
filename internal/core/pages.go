@@ -450,13 +450,9 @@ const (
 	RowLayerEther    = "ether"
 )
 
-// NormalizePins keeps pinned positions unique: two rows that show together
-// (same audience, schedule and devices) never hold the same position. A
-// collision moves the later row (by position, then list order) down one,
-// and the rows after it follow, as dropping a row into a list does; a pin
-// pushed past the last position becomes unpinned. Rows with different audiences or schedules
-// may share a position (only one of them shows at a time for most viewers).
-// A viewer's overrides are kept unique among themselves the same way.
+// NormalizePins places each page pin in its actual list slot. Automatic rows
+// fill the open slots in their previous order. Viewer overrides keep their
+// own positions because they do not change the shared list.
 func (p *RowPage) NormalizePins() {
 	type pin struct {
 		pl    *RowPlacement
@@ -508,13 +504,31 @@ func (p *RowPage) NormalizePins() {
 			}
 		}
 	}
-	var base []pin
-	for i := range p.Rows {
-		if pl := &p.Rows[i].Placement; pl.Mode == PlacementPinned && pl.Position > 0 {
-			base = append(base, pin{pl, i})
+	if len(p.Rows) > 0 {
+		var pinned, automatic []Row
+		for _, row := range p.Rows {
+			if row.Placement.Mode == PlacementPinned && row.Placement.Position > 0 {
+				pinned = append(pinned, row)
+			} else {
+				automatic = append(automatic, row)
+			}
 		}
+		slices.SortStableFunc(pinned, func(a, b Row) int {
+			return a.Placement.Position - b.Placement.Position
+		})
+		next := 0
+		for i, row := range pinned {
+			// Leave enough slots for the remaining pins, including late
+			// anchors on old pages whose list is shorter than their positions.
+			slot := min(max(row.Placement.Position-1, next), len(p.Rows)-len(pinned)+i)
+			filled := copy(p.Rows[next:slot], automatic)
+			automatic = automatic[filled:]
+			row.Placement.Position = slot + 1
+			p.Rows[slot] = row
+			next = slot + 1
+		}
+		copy(p.Rows[next:], automatic)
 	}
-	settle(base)
 	order := map[string]int{}
 	for i, r := range p.Rows {
 		order[r.ID] = i

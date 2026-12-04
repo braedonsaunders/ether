@@ -11940,5 +11940,26 @@
     "many": "{count} szablonów",
     "one": "{count} szablon",
     "other": "{count} szablonów"
-  }
+  },
+  "m_0b39fa66f977f4": "Zależy od widza",
+  "m_11c95bf9401992": "Aktualizowana na bieżąco",
+  "m_04cf414677c77e": "Co widzi {viewer}",
+  "m_0a70e13bf1fda6": "Dziesięć tytułów najlepiej pasujących obecnie do gustu widza.",
+  "m_0962f9e3291bdf": "Dziesięć tytułów dobranych na podstawie trendów, ocen i oglądalności na tym serwerze.",
+  "m_1b7f8accf98306": "Popularne, dobrze oceniane tytuły według gatunku, codziennie w nowym zestawie.",
+  "m_1bc87d83117f13": "Tytuły podobne do ostatnich ulubionych, codziennie w nowym zestawie.",
+  "m_0bd1004a5bd744": "Dobrze oceniane tytuły spoza zwykłych gatunków widza.",
+  "m_06b50856ac51a0": "Filmy pozostałe do obejrzenia z rozpoczętej już serii.",
+  "m_0f439767897410": "Tematyczne propozycje AI",
+  "m_18531596a9d850": "AI grupuje tytuły według tematów inspirowanych ostatnimi ulubionymi pozycjami widza.",
+  "m_1e8a67f1ed608d": "Tytuły popularne wśród osób, którym podobały się te same filmy i seriale.",
+  "m_0a2cdb2e709885": "Zyskujące popularność tytuły wśród osób o tych samych ulubionych pozycjach.",
+  "m_01e232117159d3": "Tytuły zyskujące popularność w TMDB w wybranym okresie.",
+  "m_08fb8c16e6cf04": "Tytuły pogrupowane według połączeń lubianych przez widza, np. thrillery science fiction.",
+  "m_11bb43ec177572": "Propozycje na wieczór filmowy",
+  "m_13a864218fa38d": "Filmy na wieczór we dwoje, rodzinny lub krótki seans, dobrane do widza i pory dnia.",
+  "m_10dfa5db2ee54f": "Tytuły, które mają coś wspólnego z dwoma różnymi ulubionymi pozycjami widza.",
+  "m_106c1508836a19": "Dobrze oceniane samodzielne odcinki do obejrzenia za jednym razem.",
+  "m_0344cb92893cc9": "Kontynuuj oglądanie",
+  "m_046d076e7c818e": "Ulubione gatunki i tematy"
 }

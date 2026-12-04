@@ -11402,5 +11402,26 @@
   "m_1ffeff26ceb1db": {
     "one": "{count} Vorlage",
     "other": "{count} Vorlagen"
-  }
+  },
+  "m_0b39fa66f977f4": "Ändert sich je nach Zuschauer",
+  "m_11c95bf9401992": "Wird live aktualisiert",
+  "m_04cf414677c77e": "Was {viewer} sieht",
+  "m_0a70e13bf1fda6": "Zehn Titel, die derzeit am besten zum Geschmack des Zuschauers passen.",
+  "m_0962f9e3291bdf": "Zehn Titel nach aktuellen Trends, Bewertungen und dem, was auf diesem Server angesehen wird.",
+  "m_1b7f8accf98306": "Beliebte, gut bewertete Titel nach Genre mit täglich neuer Auswahl.",
+  "m_1bc87d83117f13": "Titel ähnlich den jüngsten Favoriten, mit täglich neuer Auswahl.",
+  "m_0bd1004a5bd744": "Gut bewertete Titel außerhalb der üblichen Genres des Zuschauers.",
+  "m_06b50856ac51a0": "Noch ungesehene Filme aus einer bereits begonnenen Filmreihe.",
+  "m_0f439767897410": "KI-Empfehlungen nach Thema",
+  "m_18531596a9d850": "Die KI gruppiert Titel nach Themen, die von den jüngsten Favoriten inspiriert sind.",
+  "m_1e8a67f1ed608d": "Titel, die bei Menschen mit ähnlichem Film- und Seriengeschmack beliebt sind.",
+  "m_0a2cdb2e709885": "Aktuell angesagte Titel bei Menschen, die dieselben Favoriten mögen.",
+  "m_01e232117159d3": "Auf TMDB angesagte Titel im gewählten Zeitraum.",
+  "m_08fb8c16e6cf04": "Titel in Kombinationen, die dem Zuschauer gefallen, etwa Science-Fiction-Thriller.",
+  "m_11bb43ec177572": "Filme für den Filmabend",
+  "m_13a864218fa38d": "Filme für einen Abend zu zweit, mit der Familie oder mit wenig Zeit, passend zu Person und Tageszeit.",
+  "m_10dfa5db2ee54f": "Titel, die mit zwei verschiedenen Favoriten etwas gemeinsam haben.",
+  "m_106c1508836a19": "Gut bewertete Einzelfolgen für einen Abend.",
+  "m_0344cb92893cc9": "Weiterschauen",
+  "m_046d076e7c818e": "Lieblingsgenres und -themen"
 }

@@ -1,3 +1,4 @@
+import { collectionStatus } from "./collectionStatus";
 import {
   Alert,
   AlertDescription,
@@ -152,23 +153,31 @@ export function CollectionDetail({
             </h2>
             {spec.description ? (
               <p className="mt-2 max-w-xl text-sm leading-relaxed text-fg-muted">
-                {spec.description}
+                {spec.updates ? t(spec.description) : spec.description}
               </p>
             ) : null}
             <div className="mt-3 flex flex-wrap items-center gap-2 text-xs text-fg-subtle">
-              <span>
-                {spec.mediaType === "show"
-                  ? t("TV shows")
-                  : spec.mediaType === "mixed"
-                    ? t("Movies & TV shows")
-                    : t("Movies")}
-              </span>
-              <span aria-hidden>·</span>
-              <span>
-                {spec.rules.length
-                  ? tn(spec.rules.length, "{count} rule", "{count} rules")
-                  : t("Everything in your catalogue")}
-              </span>
+              {spec.updates ? (
+                <span>{collectionStatus(spec)}</span>
+              ) : (
+                <span>
+                  {spec.mediaType === "show"
+                    ? t("TV shows")
+                    : spec.mediaType === "mixed"
+                      ? t("Movies & TV shows")
+                      : t("Movies")}
+                </span>
+              )}
+              {!spec.updates || spec.rules.length ? (
+                <>
+                  <span aria-hidden>·</span>
+                  <span>
+                    {spec.rules.length
+                      ? tn(spec.rules.length, "{count} rule", "{count} rules")
+                      : t("Everything in your catalogue")}
+                  </span>
+                </>
+              ) : null}
               {spec.limit > 0 ? (
                 <>
                   <span aria-hidden>·</span>
@@ -198,11 +207,13 @@ export function CollectionDetail({
           <Readout
             icon={<CalendarClock size={13} />}
             label={t("Updates")}
-            value={refresh}
+            value={spec.updates ? collectionStatus(spec) : refresh}
             detail={
-              spec.lastBuiltAt
-                ? t("Built {when}", { when: relativeTime(spec.lastBuiltAt) })
-                : t("Not built yet")
+              spec.updates
+                ? undefined
+                : spec.lastBuiltAt
+                  ? t("Built {when}", { when: relativeTime(spec.lastBuiltAt) })
+                  : t("Not built yet")
             }
           />
         </dl>
@@ -225,7 +236,7 @@ export function CollectionDetail({
                 {template ? t("A taste of this template") : t("In this collection")}
               </h3>
               <span aria-live="polite" className="text-xs tabular-nums text-fg-muted">
-                {total === undefined ? "" : tn(total, "{count} title", "{count} titles")}
+                {spec.updates || total === undefined ? "" : collectionStatus(spec, total)}
               </span>
               {preview.loading ? <Spinner size={12} label={t("Loading title preview")} /> : null}
             </div>

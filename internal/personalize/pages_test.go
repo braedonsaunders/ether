@@ -591,7 +591,7 @@ func TestViewerRowTitleUsesOnlySharedOrOwnedCollectionNames(t *testing.T) {
 	}
 }
 
-func TestPreviewKeepsRowsCutByLengthInListOrder(t *testing.T) {
+func TestPreviewListsServedRowsBeforeRowsCutByLength(t *testing.T) {
 	h := newHarness(t, nil)
 	first := prow(KindNewlyAvailMovies, core.PlacementAuto, 0)
 	last := prow(KindNewlyAvailEpisodes, core.PlacementPinned, 1)
@@ -607,9 +607,9 @@ func TestPreviewKeepsRowsCutByLengthInListOrder(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rows := preview.Rows; len(rows) != 2 || rows[0].RowID != first.ID ||
-		!rows[0].PageFull || rows[0].Ghost || rows[0].HiddenReason != "May not show: the page is full" ||
-		rows[1].RowID != last.ID || rows[1].PageFull {
-		t.Fatalf("preview in list order = %+v", rows)
+	if rows := preview.Rows; len(rows) != 2 || rows[0].RowID != last.ID || rows[0].PageFull ||
+		rows[1].RowID != first.ID || !rows[1].PageFull || rows[1].Ghost ||
+		rows[1].HiddenReason != "May not show: the page is full" {
+		t.Fatalf("preview in served order = %+v", rows)
 	}
 }

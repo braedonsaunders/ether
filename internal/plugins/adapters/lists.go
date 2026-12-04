@@ -524,9 +524,15 @@ type rowSourceKind struct {
 // collections.LayoutRow.
 func (r *rowSourceKind) Info() core.RowSourceInfo {
 	k := r.list
+	title := k.label()
+	// Stremio's generated labels append the wire media type to disambiguate
+	// catalogues. Keep the human title in Recommendations and Collections.
+	if suffix := " · " + k.catalog.Type; k.declared && strings.HasSuffix(title, suffix) {
+		title = strings.TrimSuffix(title, suffix)
+	}
 	info := core.RowSourceInfo{
 		Kind:        k.ID(),
-		Title:       k.label(),
+		Title:       title,
 		Description: resolvePlainText(k.mgr, k.pluginID, k.meta.Hint, ""),
 		Group:       "plugins",
 		Plugin:      firstNonEmpty(k.pluginName, k.pluginID),

@@ -1,8 +1,9 @@
 // Mock Recommendations API (/ether/api/pages…) for `vite --mode mock` and the
 // web tests. A small engine: pages of rows over the generated catalogue,
-// Curated and Personalized arrangement, one-row-per-library fan-out (≤6),
+// Viewer-specific arrangement, one-row-per-library fan-out (≤6),
 // audience, devices, schedules, viewer variants and a kid viewer with an age
 // limit, so every designer screen renders without a server.
+import { normalizePins, pinRowsInListOrder } from "../lib/pages";
 import { t } from "../i18n";
 import type { TitleCard } from "../lib/contract";
 import type {
@@ -548,7 +549,7 @@ export function createPagesMock(deps: Deps) {
   function current(key: string): { page: RowPage; saved: boolean } {
     const s = saved.get(key);
     if (s) return { page: structuredClone(s), saved: true };
-    if (!seededCache.has(key)) seededCache.set(key, seeded(key));
+    if (!seededCache.has(key)) seededCache.set(key, normalizePins(seeded(key)));
     return { page: structuredClone(seededCache.get(key)!), saved: false };
   }
 
@@ -829,16 +830,18 @@ export function createPagesMock(deps: Deps) {
       0,
       length - pinned.flatMap((p) => p.rows).filter((r) => !r.present.surface).length,
     );
-    const rows = [...pinned.flatMap((p) => p.rows), ...ghosts];
+    const rows: PreviewRow[] = [];
+    const overflow: PreviewRow[] = [];
     for (const row of auto.flat()) {
       if (!row.present.surface && room-- <= 0) {
         row.pageFull = true;
         row.hiddenReason = "May not show: the page is full";
-      }
-      rows.push(row);
+        overflow.push(row);
+      } else rows.push(row);
     }
-    const order = new Map(page.rows.map((r, i) => [r.id, i]));
-    rows.sort((a, b) => (order.get(a.rowId!) ?? 0) - (order.get(b.rowId!) ?? 0));
+    pinned.sort((a, b) => a.pos - b.pos);
+    for (const pin of pinned) rows.splice(pin.pos - 1, 0, ...pin.rows);
+    rows.push(...ghosts, ...overflow);
     const counted = rows.filter((r) => !r.ghost && !r.pageFull && !r.present.surface);
     const kidViewer = kid ? deps.viewers().find((v) => v.id === KID) : undefined;
     return {
@@ -950,7 +953,7 @@ export function createPagesMock(deps: Deps) {
         const problem = validate(page);
         if (problem) return fail(400, "validation", problem);
         saved.set(key, {
-          ...structuredClone(page),
+          ...normalizePins(structuredClone(page)),
           key,
           revision: cur.revision + 1,
           updatedAt: new Date().toISOString(),
@@ -1132,11 +1135,14 @@ export function createPagesMock(deps: Deps) {
   function removeCollectionRows(id: string) {
     for (const use of collectionUsage(id)) {
       const { page } = current(use.page);
-      saved.set(use.page, {
-        ...page,
-        revision: page.revision + 1,
-        rows: page.rows.filter((row) => row.id !== use.rowId),
-      });
+      saved.set(
+        use.page,
+        pinRowsInListOrder({
+          ...page,
+          revision: page.revision + 1,
+          rows: page.rows.filter((row) => row.id !== use.rowId),
+        }),
+      );
     }
   }
 

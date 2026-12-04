@@ -33,7 +33,7 @@ func etherSource(sp core.CollectionSpec) (core.CollectionSource, bool) {
 
 type etherRowKind struct {
 	info core.RowSourceInfo
-	load func(context.Context, *core.User, core.RowSource) ([][]core.Title, error)
+	load func(context.Context, *core.User, core.RowSource, string) ([][]core.Title, error)
 }
 
 func (k etherRowKind) ID() string { return EtherRowSource(k.info.Kind) }
@@ -71,7 +71,7 @@ func (k etherRowKind) Gather(g *Gather) {
 	g.Fail(errors.New("Ether rows are filled for each viewer"))
 }
 
-func (s *Service) RegisterEtherRow(info core.RowSourceInfo, load func(context.Context, *core.User, core.RowSource) ([][]core.Title, error)) error {
+func (s *Service) RegisterEtherRow(info core.RowSourceInfo, load func(context.Context, *core.User, core.RowSource, string) ([][]core.Title, error)) error {
 	if _, exists := s.kindRegistry().Lookup(EtherRowSource(info.Kind)); exists {
 		return nil
 	}
@@ -81,8 +81,8 @@ func (s *Service) RegisterEtherRow(info core.RowSourceInfo, load func(context.Co
 // EnsureEtherRow saves the original template alongside the editable record.
 // Both inserts are idempotent across restarts and safe to retry after a
 // page save fails. IDs are disjoint from ordinary and shipped collections.
-func (s *Service) EnsureEtherRow(ctx context.Context, id, title string, src core.CollectionSource) error {
-	sp := core.CollectionSpec{Name: title, MediaType: MediaMixed, Sources: []core.CollectionSource{src}, Sort: "source", Refresh: RefreshLive}
+func (s *Service) EnsureEtherRow(ctx context.Context, id, title string, src core.CollectionSource, description, previousID string) error {
+	sp := core.CollectionSpec{Name: title, Description: description, MediaType: MediaMixed, Sources: []core.CollectionSource{src}, Sort: "source", Refresh: RefreshLive}
 	Normalize(&sp)
 	raw, err := specJSON(sp)
 	if err != nil {
@@ -96,19 +96,91 @@ func (s *Service) EnsureEtherRow(ctx context.Context, id, title string, src core
 	}
 	defer func() { _ = tx.Rollback() }()
 	now := s.now().Unix()
-	args := append([]any{key, id, now, now}, specDocumentArgs(raw)...)
+	// A legacy shelf key could be shared by different plugins. Start each
+	// scoped shelf with the old rules, then let owners edit them independently.
+	current := sp
+	if previousID != "" {
+		var oldRaw, oldDefault string
+		err := tx.QueryRowContext(ctx, `SELECT s.spec_json,COALESCE(m.v,'')
+FROM collections_specs s LEFT JOIN collections_meta m ON m.k=?
+WHERE s.slug=? AND s.builtin=1`, "default:"+previousID, previousID).Scan(&oldRaw, &oldDefault)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if err == nil {
+			if err := json.Unmarshal([]byte(oldRaw), &current); err != nil {
+				return err
+			}
+			var previous core.CollectionSpec
+			if oldDefault != "" {
+				if err := json.Unmarshal([]byte(oldDefault), &previous); err != nil {
+					return err
+				}
+			}
+			if previous.Name == "" || current.Name == previous.Name {
+				current.Name = title
+			}
+			current.Sources = []core.CollectionSource{src}
+			if current.Description == "" {
+				current.Description = description
+			}
+		}
+	}
+	currentRaw, err := specJSON(current)
+	if err != nil {
+		return err
+	}
+	args := append([]any{key, id, now, now}, specDocumentArgs(currentRaw)...)
 	if _, err := tx.ExecContext(ctx, `INSERT INTO collections_specs(id,slug,builtin,created_at,updated_at,spec_json,browse_group,browse_rank,browse_type,browse_mode)
 		VALUES(?,?,1,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING`, args...); err != nil {
 		return err
 	}
-	var slug string
-	if err := tx.QueryRowContext(ctx, `SELECT slug FROM collections_specs WHERE id=?`, key).Scan(&slug); err != nil {
+	var slug, savedRaw string
+	if err := tx.QueryRowContext(ctx, `SELECT slug,spec_json FROM collections_specs WHERE id=?`, key).Scan(&slug, &savedRaw); err != nil {
 		return err
 	}
 	if slug != id {
 		return fmt.Errorf("Ether row collection ID collision: %s and %s", id, slug)
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO collections_meta(k,v) VALUES(?,?) ON CONFLICT(k) DO NOTHING`, "default:"+id, raw); err != nil {
+	var oldDefault string
+	err = tx.QueryRowContext(ctx, `SELECT v FROM collections_meta WHERE k=?`, "default:"+id).Scan(&oldDefault)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if oldDefault == raw {
+		return tx.Commit()
+	}
+	if oldDefault != "" {
+		var saved, previous core.CollectionSpec
+		if err := json.Unmarshal([]byte(savedRaw), &saved); err != nil {
+			return err
+		}
+		if err := json.Unmarshal([]byte(oldDefault), &previous); err != nil {
+			return err
+		}
+		if saved.Name == previous.Name {
+			saved.Name = title
+		}
+		if saved.Description == previous.Description {
+			saved.Description = description
+		}
+		nextRaw, err := specJSON(saved)
+		if err != nil {
+			return err
+		}
+		if nextRaw != savedRaw {
+			res, err := tx.ExecContext(ctx, `UPDATE collections_specs SET spec_json=? WHERE id=? AND spec_json=?`, nextRaw, key, savedRaw)
+			if err != nil {
+				return err
+			}
+			if n, err := res.RowsAffected(); err != nil {
+				return err
+			} else if n != 1 {
+				return fmt.Errorf("Ether row collection %s changed during refresh", id)
+			}
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO collections_meta(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`, "default:"+id, raw); err != nil {
 		return err
 	}
 	if err := tx.Commit(); err != nil {
@@ -293,7 +365,7 @@ func (s *Service) etherRowTitles(ctx context.Context, sp core.CollectionSpec, vi
 	if !ok {
 		return nil, core.ErrNotFound
 	}
-	rows, err := row.load(ctx, viewer, core.RowSource{Kind: row.info.Kind, Params: src.Params})
+	rows, err := row.load(ctx, viewer, core.RowSource{Kind: row.info.Kind, Params: src.Params}, src.List)
 	if err != nil {
 		return nil, err
 	}

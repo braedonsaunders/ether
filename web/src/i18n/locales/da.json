@@ -11402,5 +11402,26 @@
   "m_1ffeff26ceb1db": {
     "one": "{count} skabelon",
     "other": "{count} skabeloner"
-  }
+  },
+  "m_0b39fa66f977f4": "Varierer fra seer til seer",
+  "m_11c95bf9401992": "Opdateres løbende",
+  "m_04cf414677c77e": "Det ser {viewer}",
+  "m_0a70e13bf1fda6": "Ti titler, der passer bedst til seerens smag lige nu.",
+  "m_0962f9e3291bdf": "Ti titler baseret på tendenser, vurderinger og det, der bliver set på denne server.",
+  "m_1b7f8accf98306": "Populære, velbedømte titler efter genre med et nyt udvalg hver dag.",
+  "m_1bc87d83117f13": "Titler, der ligner nyere favoritter, med et nyt udvalg hver dag.",
+  "m_0bd1004a5bd744": "Velbedømte titler uden for seerens sædvanlige genrer.",
+  "m_06b50856ac51a0": "Film, seeren mangler at se i en filmserie, der allerede er påbegyndt.",
+  "m_0f439767897410": "AI-forslag efter tema",
+  "m_18531596a9d850": "AI grupperer titler efter temaer inspireret af seerens nyere favoritter.",
+  "m_1e8a67f1ed608d": "Titler, der er populære blandt folk, som kan lide de samme film og serier.",
+  "m_0a2cdb2e709885": "Aktuelt populære titler hos folk med de samme favoritter som seeren.",
+  "m_01e232117159d3": "Titler, der trender på TMDB i den valgte periode.",
+  "m_08fb8c16e6cf04": "Titler i kombinationer, seeren kan lide, f.eks. science fiction-thrillere.",
+  "m_11bb43ec177572": "Forslag til filmaftenen",
+  "m_13a864218fa38d": "Film til en aften for to, familien eller når tiden er knap, valgt efter seeren og tidspunktet.",
+  "m_10dfa5db2ee54f": "Titler, der har noget til fælles med to forskellige seerfavoritter.",
+  "m_106c1508836a19": "Velbedømte enkeltstående afsnit, der kan ses på én gang.",
+  "m_0344cb92893cc9": "Se videre",
+  "m_046d076e7c818e": "Favoritgenrer og temaer"
 }

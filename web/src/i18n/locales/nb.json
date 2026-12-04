@@ -11402,5 +11402,26 @@
   "m_1ffeff26ceb1db": {
     "one": "{count} mal",
     "other": "{count} maler"
-  }
+  },
+  "m_0b39fa66f977f4": "Varierer fra seer til seer",
+  "m_11c95bf9401992": "Oppdateres fortløpende",
+  "m_04cf414677c77e": "Det {viewer} ser",
+  "m_0a70e13bf1fda6": "Ti titler som passer best til seerens smak akkurat nå.",
+  "m_0962f9e3291bdf": "Ti titler basert på trender, vurderinger og det som blir sett på denne serveren.",
+  "m_1b7f8accf98306": "Populære og godt vurderte titler etter sjanger, med et nytt utvalg hver dag.",
+  "m_1bc87d83117f13": "Titler som ligner på nyere favoritter, med et nytt utvalg hver dag.",
+  "m_0bd1004a5bd744": "Godt vurderte titler utenfor seerens vanlige sjangere.",
+  "m_06b50856ac51a0": "Filmene som gjenstår i en filmserie seeren har begynt på.",
+  "m_0f439767897410": "KI-forslag etter tema",
+  "m_18531596a9d850": "KI grupperer titler etter temaer inspirert av seerens nyere favoritter.",
+  "m_1e8a67f1ed608d": "Titler som er populære blant folk som liker de samme filmene og seriene.",
+  "m_0a2cdb2e709885": "Titler som trender blant folk med samme favoritter som seeren.",
+  "m_01e232117159d3": "Titler som trender på TMDB i perioden du velger.",
+  "m_08fb8c16e6cf04": "Titler gruppert etter kombinasjoner seeren liker, som science fiction-thrillere.",
+  "m_11bb43ec177572": "Forslag til filmkvelden",
+  "m_13a864218fa38d": "Filmer for en kveld for to, med familien eller med lite tid, tilpasset seeren og tidspunktet.",
+  "m_10dfa5db2ee54f": "Titler med noe til felles med to forskjellige favoritter hos seeren.",
+  "m_106c1508836a19": "Godt vurderte frittstående episoder som kan ses på én gang.",
+  "m_0344cb92893cc9": "Fortsett å se",
+  "m_046d076e7c818e": "Favorittsjangre og temaer"
 }

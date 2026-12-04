@@ -127,11 +127,15 @@ func (e *Engine) PageSources(ctx context.Context, key core.PageKey) (core.PageSo
 		}
 		e.pluginSourceRefs(ctx, &ps, pageLibs)
 		if s.Kind == SourceShelf {
-			ids, err := e.shelfCollections(ctx, ps.Refs)
-			if err != nil {
-				return core.PageSources{}, err
+			ps.CollectionIDs = map[string]string{}
+			for _, lib := range pageLibs {
+				for _, shelf := range lib.Shelves {
+					id := shelfCollectionID(lib.PluginID, shelf.Value)
+					if etherNames[id] != "" && ps.CollectionIDs[shelf.Value] == "" {
+						ps.CollectionIDs[shelf.Value] = id
+					}
+				}
 			}
-			ps.CollectionIDs = ids
 		}
 		for id, name := range etherNames {
 			if strings.HasPrefix(id, etherRowCollectionID(s.Kind)+"--") {

@@ -921,7 +921,7 @@ func (e *Engine) HubItemsFor(ctx context.Context, u *core.User, hc core.HubConte
 			}
 			limitN := a.rowCap(c)
 			if cs, ok := e.opts.Collections.(etherCollections); ok && ctx.Value(rawEtherRowsKey{}) == nil {
-				if spec := editedEtherSpec(ctx, cs, pl, core.HomeRow{HubID: id, Kind: c.kind}); spec != nil {
+				if spec := e.editedEtherSpec(ctx, cs, pl, core.HomeRow{HubID: id, Kind: c.kind}); spec != nil {
 					items = e.filterEtherCandidates(ctx, spec, &user, hc, items)
 					a.etherSpecs = map[string]*core.CollectionSpec{id: spec}
 					if spec.Limit > 0 {

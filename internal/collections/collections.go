@@ -92,6 +92,7 @@ type Service struct {
 	librarySections func(context.Context) map[int]core.MediaType
 	cardFilter      func(context.Context, *core.User, core.MediaType) (core.Filter, bool, error)
 	kinds           *KindRegistry
+	rowPlugins      func(context.Context) (map[string]EtherRowPlugin, error)
 	traktCfg        func() config.Trakt
 	sealer          config.FieldSealer
 

@@ -149,6 +149,7 @@ type LookupSourceKind = "tmdbKeyword" | "tmdbCompany" | "tmdbNetwork" | "tmdbPer
 
 export type Source =
   | { kind: "catalog" }
+  | { kind: `ether-row:${string}`; list?: string; params?: Record<string, string> }
   | { kind: "tmdbList"; list: TmdbListName; mediaType: "movie" | "show" }
   | { kind: "tmdbCollection"; id: number; label?: string }
   | { kind: "tmdbDiscover"; params: Record<string, string> }
@@ -179,6 +180,9 @@ export type ArtworkMode = "auto" | "collage" | "backdrop" | "tmdb" | "custom";
 export type DeviceClass = "tv" | "mobile" | "web" | "desktop";
 
 export interface CollectionSpec {
+  updates?: "viewer" | "live";
+  rowPluginId?: string;
+  rowPluginName?: string;
   builtIn?: boolean;
   ownerUserId?: number;
   localOnly?: boolean;

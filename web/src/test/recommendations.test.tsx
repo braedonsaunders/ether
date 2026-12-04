@@ -27,9 +27,11 @@ describe("Recommendations designer", () => {
     expect(within(cw).getByText("Ready-made")).toBeInTheDocument();
     const tonight = screen.getByRole("region", { name: "#2: Tonight" });
     expect(within(tonight).getByText("Only in Vela")).toBeInTheDocument();
-    // Trending, one row per library, sits in one bracket.
+    // Both library shelves share the same slot of the pinned row.
     const block = screen.getByRole("group", { name: /^Trending · one row per library/ });
-    expect(within(block).getByRole("region", { name: "#3: Trending Movies" })).toBeInTheDocument();
+    expect(within(block).getByRole("region", { name: "#4: Trending Movies" })).toHaveTextContent(
+      "Same for everyone · #4",
+    );
     expect(
       within(block).getByRole("region", { name: "#4: Trending TV Shows" }),
     ).toBeInTheDocument();

@@ -434,6 +434,7 @@ func specJSON(sp core.CollectionSpec) (string, error) {
 	// Server-maintained fields are columns, not part of the document.
 	sp.ID, sp.UpdatedAt, sp.LastBuiltAt, sp.ItemCount = "", nil, nil, 0
 	sp.BuiltIn, sp.RatingKey, sp.Warnings, sp.OwnerUserID = false, "", nil, 0
+	sp.RowPluginID, sp.RowPluginName, sp.Updates = "", "", ""
 	b, err := json.Marshal(sp)
 	return string(b), err
 }

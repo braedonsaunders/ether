@@ -11402,5 +11402,26 @@
   "m_1ffeff26ceb1db": {
     "one": "{count} malli",
     "other": "{count} mallia"
-  }
+  },
+  "m_0b39fa66f977f4": "Vaihtelee katsojan mukaan",
+  "m_11c95bf9401992": "Päivittyy reaaliajassa",
+  "m_04cf414677c77e": "Mitä {viewer} näkee",
+  "m_0a70e13bf1fda6": "Kymmenen nimikettä, jotka vastaavat parhaiten katsojan makua juuri nyt.",
+  "m_0962f9e3291bdf": "Kymmenen nimikettä trendien, arvioiden ja tämän palvelimen katselutietojen perusteella.",
+  "m_1b7f8accf98306": "Suosittuja, hyvin arvioituja nimikkeitä lajityypeittäin ja uusi valikoima päivittäin.",
+  "m_1bc87d83117f13": "Viimeaikaisten suosikkien kaltaisia nimikkeitä ja uusi valikoima päivittäin.",
+  "m_0bd1004a5bd744": "Hyvin arvioituja nimikkeitä katsojan tavallisten lajityyppien ulkopuolelta.",
+  "m_06b50856ac51a0": "Elokuvasarjan elokuvat, joita katsoja ei ole vielä nähnyt.",
+  "m_0f439767897410": "Tekoälyn teemasuositukset",
+  "m_18531596a9d850": "Tekoäly ryhmittelee nimikkeitä katsojan viimeaikaisten suosikkien innoittamien teemojen mukaan.",
+  "m_1e8a67f1ed608d": "Nimikkeitä, joista samojen elokuvien ja sarjojen ystävät pitävät.",
+  "m_0a2cdb2e709885": "Nousussa olevia nimikkeitä, joista samojen suosikkien ystävät pitävät.",
+  "m_01e232117159d3": "Valitulla aikavälillä TMDB:ssä pinnalla olevat nimikkeet.",
+  "m_08fb8c16e6cf04": "Katsojalle mieluisia yhdistelmiä, kuten scifitrillereitä.",
+  "m_11bb43ec177572": "Valintoja elokuvailtaan",
+  "m_13a864218fa38d": "Elokuvia kahdenkeskiseen iltaan, perheelle tai lyhyeen katseluhetkeen katsojan ja ajankohdan mukaan.",
+  "m_10dfa5db2ee54f": "Nimikkeitä, joissa on jotain yhteistä kahden eri suosikin kanssa.",
+  "m_106c1508836a19": "Hyvin arvioituja itsenäisiä jaksoja, jotka voi katsoa yhdeltä istumalta.",
+  "m_0344cb92893cc9": "Jatka katselua",
+  "m_046d076e7c818e": "Suosikkilajit ja -teemat"
 }

@@ -11390,5 +11390,26 @@
   "m_1ffeff26ceb1db": {
     "one": "{count} şablon",
     "other": "{count} şablon"
-  }
+  },
+  "m_0b39fa66f977f4": "Her izleyiciye göre değişir",
+  "m_11c95bf9401992": "Canlı güncellenir",
+  "m_04cf414677c77e": "{viewer} ne görüyor?",
+  "m_0a70e13bf1fda6": "Şu anda izleyicinin zevkine en çok uyan on yapım.",
+  "m_0962f9e3291bdf": "Güncel eğilimlere, puanlara ve bu sunucuda izlenenlere göre seçilen on yapım.",
+  "m_1b7f8accf98306": "Türe göre gruplanan, popüler ve yüksek puanlı yapımlardan her gün yeni bir seçki.",
+  "m_1bc87d83117f13": "Son favorilere benzeyen yapımlardan her gün yeni bir seçki.",
+  "m_0bd1004a5bd744": "İzleyicinin alıştığı türlerin dışında, yüksek puanlı yapımlar.",
+  "m_06b50856ac51a0": "İzleyicinin başladığı bir film serisinde henüz izlemediği filmler.",
+  "m_0f439767897410": "Yapay zekânın temalı önerileri",
+  "m_18531596a9d850": "Yapay zekâ, izleyicinin son favorilerinden ilham alan temalara göre yapımları gruplar.",
+  "m_1e8a67f1ed608d": "Aynı film ve dizileri seven kişiler arasında popüler olan yapımlar.",
+  "m_0a2cdb2e709885": "İzleyiciyle aynı favorileri paylaşan kişiler arasında yükselişte olan yapımlar.",
+  "m_01e232117159d3": "Seçtiğiniz dönemde TMDB’de öne çıkan yapımlar.",
+  "m_08fb8c16e6cf04": "Bilim kurgu gerilimleri gibi, izleyicinin sevdiği birleşimlere göre gruplanan yapımlar.",
+  "m_11bb43ec177572": "Film gecesi önerileri",
+  "m_13a864218fa38d": "İzleyiciye ve saate göre seçilen, baş başa, ailece veya kısa sürede izlenebilecek filmler.",
+  "m_10dfa5db2ee54f": "İzleyicinin iki farklı favorisiyle ortak yönleri olan yapımlar.",
+  "m_106c1508836a19": "Tek oturuşta izlenebilecek yüksek puanlı bağımsız bölümler.",
+  "m_0344cb92893cc9": "İzlemeye devam et",
+  "m_046d076e7c818e": "Favori türler ve temalar"
 }

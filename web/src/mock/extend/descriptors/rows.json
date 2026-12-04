@@ -4,7 +4,7 @@
     "id": "continue-watching",
     "owner": "builtin",
     "label": {
-      "source": "Continue"
+      "source": "Continue Watching"
     },
     "hint": {
       "source": "Titles the viewer is part-way through."
@@ -43,7 +43,7 @@
       "source": "Top 10 for You"
     },
     "hint": {
-      "source": "The ten titles the taste model rates highest right now."
+      "source": "Ten titles that best match what the viewer likes right now."
     },
     "group": "foryou",
     "order": 30,
@@ -61,7 +61,7 @@
       "source": "Top 10 Today"
     },
     "hint": {
-      "source": "The server's Top 10 today: trending now, catalogue popularity and what viewers here watch, with trustworthy ratings. Leads new viewers' Homes."
+      "source": "Ten titles based on current trends, ratings and what viewers on this server watch."
     },
     "group": "trending",
     "order": 40,
@@ -79,7 +79,7 @@
       "source": "Acclaimed in a Genre"
     },
     "hint": {
-      "source": "Acclaimed, popular titles of one broad genre. New viewers get three from different genre families, rotating daily, to learn their taste."
+      "source": "Well-rated, popular titles grouped by genre, with a fresh selection each day."
     },
     "group": "browse",
     "order": 50,
@@ -97,7 +97,7 @@
       "source": "Because You Watched"
     },
     "hint": {
-      "source": "Titles similar to something the viewer recently finished. One row per recent favourite, rotating daily; at most two on Home."
+      "source": "Titles similar to recent favourites, with a fresh selection each day."
     },
     "group": "foryou",
     "order": 60,
@@ -205,7 +205,7 @@
       "source": "Something Different"
     },
     "hint": {
-      "source": "Exploration: acclaimed titles outside the viewer's usual genres."
+      "source": "Well-rated titles outside the viewer’s usual genres."
     },
     "group": "foryou",
     "order": 120,
@@ -241,7 +241,7 @@
       "source": "Finish the Franchise"
     },
     "hint": {
-      "source": "The remaining films of a franchise the viewer has started."
+      "source": "Films the viewer still has to watch in a series they’ve started."
     },
     "group": "foryou",
     "order": 140,
@@ -256,10 +256,10 @@
     "id": "llm",
     "owner": "builtin",
     "label": {
-      "source": "Themed Rows (AI)"
+      "source": "AI Picks by Theme"
     },
     "hint": {
-      "source": "Natural-language themed rows from the owner's LLM, seeded by recent favourites."
+      "source": "AI groups titles around themes inspired by the viewer’s recent favourites."
     },
     "group": "foryou",
     "order": 150,
@@ -277,7 +277,7 @@
       "source": "Fans of What You Watch Also Loved"
     },
     "hint": {
-      "source": "What people who loved the viewer's favourites also loved: TMDB's crowd recommendations aggregated over up to 20 recent favourites, strongest where several favourites agree, plus what similar viewers here watched. Films and series separately on the Movies and TV pages."
+      "source": "Titles popular with people who enjoyed the same films and shows as this viewer."
     },
     "group": "foryou",
     "order": 160,
@@ -295,7 +295,7 @@
       "source": "Trending With Fans of What You Watch"
     },
     "hint": {
-      "source": "Titles trending right now (TMDB, and Trakt when it is set up) that fans of the viewer's favourites love: trendy, but personal."
+      "source": "Trending titles popular with people who share the viewer’s favourites."
     },
     "group": "foryou",
     "order": 170,
@@ -313,7 +313,7 @@
       "source": "Trending"
     },
     "hint": {
-      "source": "What is trending on TMDB this week."
+      "source": "Titles trending on TMDB in the time you choose."
     },
     "group": "trending",
     "order": 180,
@@ -490,10 +490,10 @@
     "id": "taste-cluster",
     "owner": "builtin",
     "label": {
-      "source": "Taste Clusters"
+      "source": "Favourite Genres and Themes"
     },
     "hint": {
-      "source": "Named rows built from the viewer's strongest genre and theme combinations (\"Heist Thrillers\", \"Sci-Fi Thrillers\"). Several distinct rows, films and series separately."
+      "source": "Titles grouped by combinations the viewer enjoys, such as sci-fi thrillers."
     },
     "group": "foryou",
     "order": 280,
@@ -544,10 +544,10 @@
     "id": "occasion",
     "owner": "builtin",
     "label": {
-      "source": "Occasions"
+      "source": "Movie Night Picks"
     },
     "hint": {
-      "source": "Date Night and Family Night when the viewer's history supports them, and Under 100 Minutes; each favoured at the times it suits."
+      "source": "Date night, family night and shorter films chosen for the viewer and the time of day."
     },
     "group": "foryou",
     "order": 310,
@@ -601,7 +601,7 @@
       "source": "Where Two Favourites Meet"
     },
     "hint": {
-      "source": "Multi-seed bridge rows connecting two distinct favourites in the viewer's history."
+      "source": "Titles that share something with two different viewer favourites."
     },
     "group": "foryou",
     "order": 340,
@@ -781,7 +781,7 @@
       "source": "Standalone \u0026 Anthology Episodes"
     },
     "hint": {
-      "source": "Acclaimed standalone and anthology episodes that can be watched in one sitting with zero multi-season commitment."
+      "source": "Well-rated standalone episodes you can watch in one sitting."
     },
     "group": "foryou",
     "order": 440,

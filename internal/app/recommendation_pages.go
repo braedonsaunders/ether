@@ -5,6 +5,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/braedonsaunders/ether/internal/admin"
 	"github.com/braedonsaunders/ether/internal/core"
@@ -76,7 +78,8 @@ func (a *App) pageLibraries(ctx context.Context) []core.PageLibrary {
 			pl.Experience = core.EffectiveLibraryExperience(decl.Library.Experience, core.MediaClass(decl.Media))
 			pl.Card = lib.EffectiveCardShape(decl.Library.Card)
 			pl.Caps = pluginLibraryCaps(pl.Experience, decl)
-			pl.Shelves = pluginLibraryShelves(decl)
+			pl.PluginID = lib.PluginID
+			pl.Shelves, pl.ShelfTabs = pluginLibraryShelves(decl, a.pluginsRT.mgr.ResolveTextFunc(ctx, lib.PluginID, "en"))
 		} else {
 			pl.MediaType = lib.MediaType
 			pl.Card = lib.EffectiveCardShape("")
@@ -125,28 +128,34 @@ func catalogueLibraryCaps(t core.MediaType) []string {
 // experience and declaration (design §4.1, §4.2).
 // pluginLibraryShelves are a plugin library's declared shelves (library
 // and rows tabs), the choices of its pages' Plugin Shelf source.
-func pluginLibraryShelves(decl plugins.MediaKindMeta) []core.ParamOption {
+func pluginLibraryShelves(decl plugins.MediaKindMeta, resolve func(string) (string, bool)) ([]core.ParamOption, map[string]string) {
 	var out []core.ParamOption
-	seen := map[string]bool{}
-	add := func(key, label string) {
-		if key == "" || seen[key] {
+	tabs := map[string]string{}
+	add := func(key, label, tab string) {
+		if _, seen := tabs[key]; key == "" || seen {
 			return
 		}
-		seen[key] = true
-		if label == "" || strings.HasPrefix(label, "$t:") {
-			label = key
+		tabs[key] = tab
+		fallback := strings.NewReplacer("-", " ", "_", " ").Replace(key)
+		if fallback != "" {
+			first, size := utf8.DecodeRuneInString(fallback)
+			fallback = string(unicode.ToUpper(first)) + fallback[size:]
+		}
+		label = plugins.ResolveTextValue(label, fallback, resolve)
+		if label == key {
+			label = fallback
 		}
 		out = append(out, core.ParamOption{Value: key, Label: label})
 	}
 	for _, sh := range decl.Library.Shelves {
-		add(sh.Key, sh.Label)
+		add(sh.Key, sh.Label, "")
 	}
 	for _, t := range decl.Library.Tabs {
 		for _, sh := range t.Shelves {
-			add(sh.Key, sh.Label)
+			add(sh.Key, sh.Label, t.Key)
 		}
 	}
-	return out
+	return out, tabs
 }
 
 func pluginLibraryCaps(experience string, decl plugins.MediaKindMeta) []string {

@@ -39,6 +39,8 @@ DROP TABLE personalize_home_layout;`)
 	store.RegisterAfter("personalize", "libraries")
 	store.Register("personalize", 11, `SELECT 1;`)
 	store.RegisterApply("personalize", 11, migratePagePlacement)
+	store.Register("personalize", 12, `SELECT 1;`)
+	store.RegisterApply("personalize", 12, migratePagePinOrder)
 }
 
 // MigrationState reads a one-time migration's state ("" not run).
@@ -81,7 +83,9 @@ func (s *sqlStore) loadPages(ctx context.Context) (map[core.PageKey]core.RowPage
 		if !p.Key.Valid() {
 			continue
 		}
-		out[p.Key], _ = splitAvailabilityRows(p)
+		p, _ = splitAvailabilityRows(p)
+		p.NormalizePins()
+		out[p.Key] = p
 	}
 	return out, rows.Err()
 }

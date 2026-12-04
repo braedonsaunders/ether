@@ -1,3 +1,4 @@
+import { collectionStatus } from "./collectionStatus";
 import {
   Badge,
   Button,
@@ -140,6 +141,14 @@ export default function CollectionsGallery({
   const items = mine.filter(
     (c) => match(c) && (filter === "all" || c.browseInApps === (filter === "shown")),
   );
+  const byPlugin = new Map<string, CollectionSpec[]>();
+  for (const item of items) {
+    if (!item.rowPluginId) continue;
+    const group = byPlugin.get(item.rowPluginId) ?? [];
+    group.push(item);
+    byPlugin.set(item.rowPluginId, group);
+  }
+  const byName = (a: CollectionSpec, b: CollectionSpec) => a.name.localeCompare(b.name);
   const collectionGroups = [
     {
       key: "shared",
@@ -154,8 +163,13 @@ export default function CollectionsGallery({
     {
       key: "built-in",
       label: t("Built in"),
-      collections: items.filter((c) => c.builtIn).sort((a, b) => a.name.localeCompare(b.name)),
+      collections: items.filter((c) => c.builtIn && !c.rowPluginId).sort(byName),
     },
+    ...Array.from(byPlugin, ([key, collections]) => ({
+      key,
+      label: t("From {plugin}", { plugin: collections[0]!.rowPluginName || key }),
+      collections: collections.sort(byName),
+    })).sort((a, b) => a.label.localeCompare(b.label)),
   ];
   const selected = items.find((c) => c.id === params.get("collection")) ?? items[0];
   const posterView = params.get("view") === "posters";
@@ -636,9 +650,7 @@ export default function CollectionsGallery({
                         {c.name}
                       </span>
                       <span className="mt-0.5 block text-xs text-fg-muted">
-                        {c.itemCount === undefined
-                          ? t("Not built yet")
-                          : tn(c.itemCount, "{count} title", "{count} titles")}
+                        {collectionStatus(c)}
                       </span>
                     </button>
                     {!selectMode && (
@@ -961,12 +973,15 @@ function CollectionRow({
         <span className="min-w-0 flex-1">
           <span className="block truncate text-sm font-medium">{c.name}</span>
           <span className="mt-1 block text-[11px] text-fg-muted">
-            {c.itemCount === undefined
-              ? t("Not built yet")
-              : tn(c.itemCount, "{count} title", "{count} titles")}{" "}
-            · {mediaLabel(c)}
+            {collectionStatus(c)}
+            {c.updates ? null : ` · ${mediaLabel(c)}`}
             {owner ? ` · ${owner}` : null}
           </span>
+          {c.updates && c.description ? (
+            <span className="mt-1 block truncate text-[11px] text-fg-muted">
+              {t(c.description)}
+            </span>
+          ) : null}
         </span>
         {removed ? <span className="text-xs text-warning">{t("Removed from add-on")}</span> : null}
       </button>

@@ -620,12 +620,18 @@ Watched**, the same rules, sort and limit apply to each shelf Ether makes for
 the viewer. Existing rows with custom options get their own collections, so
 their options stay intact. Use **Reset to Ether’s default** to restore the
 original settings, or **Duplicate** to make an independent collection. Built-in
-collections start with **Show in Collections** off.
+collections start with **Show in Collections** off. Generated collections
+show how they update in place of a stored title count. Shelves and rows from
+enabled plugins appear under **From [plugin name]** and open in the same editor.
 
 Live rows list channels, playlist rows list playlists, and some plugins draw
 their own rows in Vela. Their row settings show what those rows contain.
 
 ### Choose Home rows
+
+A pinned row’s number is its position in the page list. Drag rows to change
+the list and its pinned positions. Choose a viewer under **Preview** to see
+the rows Ether actually serves in order for that viewer.
 
 1. Open **Recommendations** and choose **Home**.
 2. Use **+**, choose what fills the row, then select **Add to Home**. Use

@@ -120,6 +120,7 @@ export interface FakeOptions {
   hwaccel?: Record<string, unknown>;
   bootstrap?: Partial<Bootstrap>;
   collectionBulkDemo?: boolean;
+  collectionRowsDemo?: boolean;
   /** Preview the one-time release notes drawer after an update. */
   whatsNew?: boolean;
   /** Preview an update status in the header and Maintenance › Updates. */
@@ -1239,6 +1240,42 @@ export function createFakeServer(opts: FakeOptions = {}) {
     spec.itemCount = evaluate(spec).total;
     Object.assign(spec, { ratingKey: String(20000 + seq) });
     state.collections.push(spec);
+  }
+
+  if (opts.collectionRowsDemo) {
+    for (const [kind, name, description, updates] of [
+      ["trending", "Trending", "Titles trending on TMDB in the time you choose.", "live"],
+      [
+        "because-you-watched",
+        "Because You Watched",
+        "Titles similar to recent favourites, with a fresh selection each day.",
+        "viewer",
+      ],
+    ] as const) {
+      state.collections.push(
+        normalizeSpec({
+          id: `ether-row-${kind}`,
+          name,
+          description,
+          updates,
+          builtIn: true,
+          sources: [{ kind: `ether-row:${kind}` }],
+          itemCount: 0,
+        }),
+      );
+    }
+    state.collections.push(
+      normalizeSpec({
+        id: "ether-row-shelf--new",
+        name: "New Releases",
+        builtIn: true,
+        rowPluginId: "org.ether.cinema",
+        rowPluginName: "Cinema Guide",
+        sources: [{ kind: "ether-row:shelf", params: { shelf: "new" } }],
+        updates: "live",
+        itemCount: 0,
+      }),
+    );
   }
 
   if (opts.collectionBulkDemo) {

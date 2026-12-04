@@ -63,7 +63,8 @@ type PageLibrary struct {
 	// MediaType is movie or show for catalogue libraries; "" otherwise.
 	MediaType MediaType `json:"mediaType,omitempty"`
 	// Plugin is the providing plugin's display name ("" for catalogue).
-	Plugin string `json:"plugin,omitempty"`
+	Plugin   string `json:"plugin,omitempty"`
+	PluginID string `json:"-"`
 	// Caps are the Cap* values the library has.
 	Caps []string `json:"caps"`
 	// Card is the library's card shape.
@@ -72,7 +73,8 @@ type PageLibrary struct {
 	RowsTabs []PageTab `json:"rowsTabs,omitempty"`
 	// Shelves are a plugin library's declared shelves (key and label), the
 	// choices of the Plugin Shelf source on its pages.
-	Shelves []ParamOption `json:"shelves,omitempty"`
+	Shelves   []ParamOption     `json:"shelves,omitempty"`
+	ShelfTabs map[string]string `json:"-"`
 }
 
 // PageTab is one rows tab of a library.
@@ -165,7 +167,7 @@ type PagePreviewRequest struct {
 	Count int       `json:"count,omitempty"`
 }
 
-// PagePreview lists rows in page order, including temporarily hidden rows.
+// PagePreview lists served rows in viewer order and includes diagnostics for hidden rows.
 type PagePreview struct {
 	Summary PreviewCounts `json:"summary"`
 	Rows    []HomeRow     `json:"rows"`

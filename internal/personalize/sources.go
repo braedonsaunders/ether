@@ -65,7 +65,7 @@ func paramCount(def int) core.RowParam {
 // sourceTitles are the designer's plain names for engine kinds whose row
 // titles are long or viewer-specific.
 var sourceTitles = map[string]string{
-	KindContinue:      "Continue",
+	KindContinue:      extend.T("Continue Watching").Source,
 	KindTop10:         "Top 10 for You",
 	KindTop10Today:    "Top 10 Today",
 	KindShowcase:      "Acclaimed in a Genre",
@@ -77,7 +77,7 @@ var sourceTitles = map[string]string{
 	KindAiringToday:   "Airing",
 	KindRecentlyAdded: "Recently Added",
 	KindPlaylists:     "Your Playlists",
-	KindTasteCluster:  "Taste Clusters",
+	KindTasteCluster:  extend.T("Favourite Genres and Themes").Source,
 	KindEra:           "Best of a Decade",
 	KindWorld:         "Cinema in a Language",
 	KindTopGenre:      "Top Rated in a Genre",

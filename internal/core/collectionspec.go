@@ -35,9 +35,12 @@ type CollectionSpec struct {
 	LookaheadDays  int    `json:"lookaheadDays,omitempty"` // 1..366 when upcoming is enabled
 	TemplateID     string `json:"templateId,omitempty"`
 	// Server-maintained.
-	UpdatedAt   *time.Time `json:"updatedAt,omitempty"`
-	LastBuiltAt *time.Time `json:"lastBuiltAt,omitempty"`
-	ItemCount   int        `json:"itemCount"`
+	UpdatedAt     *time.Time `json:"updatedAt,omitempty"`
+	LastBuiltAt   *time.Time `json:"lastBuiltAt,omitempty"`
+	ItemCount     int        `json:"itemCount"`
+	Updates       string     `json:"updates,omitempty"` // "viewer" or "live" for generated collections
+	RowPluginID   string     `json:"rowPluginId,omitempty"`
+	RowPluginName string     `json:"rowPluginName,omitempty"`
 
 	// Additive fields beyond the contract (read-only for clients).
 	BuiltIn   bool     `json:"builtIn,omitempty"`   // supplied by Ether and protected from deletion

@@ -70,6 +70,7 @@ import {
   hasOverride,
   insertRow,
   normalizePins,
+  pinRowsInListOrder,
   newRowId,
   loadDraft,
   moveRow,
@@ -382,7 +383,7 @@ function PageRowView({
             mode === "pinned" ? "bg-success-subtle text-success" : "bg-bg-subtle text-fg-muted",
           )}
         >
-          {item.index + 1}
+          {item.position}
         </span>
         <button
           type="button"
@@ -593,7 +594,7 @@ export default function Recommendations() {
     setAdopted(doc.data);
     if (doc.data) {
       const kept = loadDraft(doc.data.page.key, doc.data.page.revision);
-      setDraft(kept ?? doc.data.page);
+      setDraft(normalizePins(kept ?? doc.data.page));
     } else setDraft(null);
   }
   const saved = doc.data?.page ?? null;
@@ -692,10 +693,7 @@ export default function Recommendations() {
   const previewPage = useMemo(
     () =>
       draft && pendingShown
-        ? normalizePins(
-            insertRow(draft, pendingShown.row, pendingShown.beforeId),
-            pendingShown.row.id,
-          )
+        ? normalizePins(insertPending(draft, pendingShown), pendingShown.row.id)
         : draft && normalizePins(draft),
     [draft, pendingShown],
   );
@@ -807,7 +805,7 @@ export default function Recommendations() {
     const rank = new Map((previewPage?.rows ?? []).map((row, i) => [row.id, i]));
     const rows = (preview?.rows ?? []).filter((row) => row.rowId && rank.has(row.rowId));
     rows.sort((a, b) => rank.get(a.rowId!)! - rank.get(b.rowId!)!);
-    return rows.map((row, index) => ({ row, index, position: index + 1 }));
+    return rows.map((row, index) => ({ row, index, position: rank.get(row.rowId!)! + 1 }));
   }, [preview, previewPage]);
 
   // ---- edits --------------------------------------------------------------------------
@@ -902,15 +900,19 @@ export default function Recommendations() {
     setDrawer(null);
     if (params.get("row") || params.get("add")) setQuery({ row: null, add: null });
   };
+  function insertPending(page: RowPage, entry: Pending) {
+    const next = insertRow(page, entry.row, entry.beforeId);
+    return entry.row.placement.mode === "pinned" ? next : pinRowsInListOrder(next);
+  }
   const commitAdd = () => {
     if (!pending || !pendingComplete) return;
-    update((p) => insertRow(p, pending.row, pending.beforeId), pending.row.id);
+    update((p) => insertPending(p, pending), pending.row.id);
     closeDrawer();
   };
   const removeStoredRow = (rowId: string) => {
     const row = effective(rowId);
     if (!row) return;
-    if (editingFor == null) update((p) => removeRow(p, rowId));
+    if (editingFor == null) update((p) => pinRowsInListOrder(removeRow(p, rowId)));
     else updateRow({ ...row, placement: withMode(row.placement, "hide") });
   };
   const removeOpen = () => {
@@ -924,7 +926,7 @@ export default function Recommendations() {
     const pinned = row.placement.mode === "pinned";
     updateRow({
       ...row,
-      placement: withMode(row.placement, pinned ? "auto" : "pinned", d.index + 1),
+      placement: withMode(row.placement, pinned ? "auto" : "pinned", d.position),
     });
   };
 
@@ -969,7 +971,6 @@ export default function Recommendations() {
     const rowId = dragged.rowId;
     if (!rowId) return;
     const block = display.filter((d) => d.row.rowId === rowId).map((d) => d.row.hubId);
-    const rest = display.map((d) => d.row.hubId).filter((h) => !block.includes(h));
     const targetHub = targetIndex == null ? null : display[targetIndex]?.row.hubId;
     if (targetHub && block.includes(targetHub)) {
       // Inside a one-row-per-library block: the drop reorders its libraries.
@@ -995,16 +996,15 @@ export default function Recommendations() {
     if (editingFor != null) {
       updateRow({
         ...row,
-        placement: withMode(row.placement, "pinned", (targetIndex ?? rest.length) + 1),
+        placement: withMode(
+          row.placement,
+          "pinned",
+          (targetIndex == null ? undefined : display[targetIndex]?.position) ?? draft.rows.length,
+        ),
       });
       return;
     }
-    update((p) => {
-      const next = moveRow(p, rowId, beforeId);
-      if (!pinned) return next;
-      const position = next.rows.findIndex((r) => r.id === rowId) + 1;
-      return replaceRow(next, { ...row, placement: withMode(row.placement, "pinned", position) });
-    }, rowId);
+    update((p) => pinRowsInListOrder(moveRow(p, rowId, beforeId)));
   };
 
   // Touch screens have no HTML drag and drop: the row's handle follows the
@@ -1621,6 +1621,20 @@ export default function Recommendations() {
             {t("Change in Viewers ›")}
           </Link>
         </div>
+      ) : null}
+      {previewViewer && preview && !previewError ? (
+        <details open className="mb-4 rounded-lg border border-border bg-surface px-4 py-3">
+          <summary className="cursor-pointer text-sm font-medium">
+            {t("What {viewer} sees", { viewer: viewerName(previewViewer) })}
+          </summary>
+          <ol className="mt-2 list-decimal space-y-1 ps-5 text-sm text-fg-muted">
+            {(preview.rows ?? [])
+              .filter((row) => !row.ghost && !row.pageFull)
+              .map((row) => (
+                <li key={row.hubId}>{row.title}</li>
+              ))}
+          </ol>
+        </details>
       ) : null}
       {previewError ? (
         <ErrorPanel error={previewError} />

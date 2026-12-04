@@ -20,7 +20,7 @@ func TestEtherRowSeedEditReset(t *testing.T) {
 	src := core.CollectionSource{Kind: EtherRowSource(info.Kind)}
 	seed := func() {
 		t.Helper()
-		if err := s.EnsureEtherRow(ctx, "ether-row-trending", info.Title, src); err != nil {
+		if err := s.EnsureEtherRow(ctx, "ether-row-trending", info.Title, src, "", ""); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -60,5 +60,36 @@ func TestEtherRowFiltersBeforeSortAndLimit(t *testing.T) {
 	got, err := s.FilterEtherRow(context.Background(), sp, nil, time.Now(), titles)
 	if err != nil || len(got) != 1 || got[0].Key != titles[2].Key {
 		t.Fatalf("filtered: %+v, %v", got, err)
+	}
+}
+
+func TestEtherRowPluginCollections(t *testing.T) {
+	ctx := t.Context()
+	s := &Service{db: stampsDB(t), now: time.Now, kinds: NewKindRegistry()}
+	src := core.CollectionSource{Kind: EtherRowSource("shelf"), Params: map[string]string{"shelf": "award-winners"}}
+	if err := s.EnsureEtherRow(ctx, "ether-row-shelf--legacy", "award-winners", src, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	src.List = "org.example.cinema"
+	plugins := map[string]EtherRowPlugin{src.List: {Name: "Cinema Guide", Enabled: true}}
+	s.SetEtherRowPlugins(func(context.Context) (map[string]EtherRowPlugin, error) { return plugins, nil })
+	const id = "ether-row-shelf--scoped"
+	if err := s.EnsureEtherRow(ctx, id, "Award Winners", src, "", "ether-row-shelf--legacy"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.GetSpec(ctx, id)
+	if err != nil || got.Name != "Award Winners" || got.RowPluginName != "Cinema Guide" || got.Updates != "live" {
+		t.Fatalf("plugin shelf = %+v, %v", got, err)
+	}
+	plugins[src.List] = EtherRowPlugin{Name: "Cinema Guide"}
+	if _, err := s.GetSpec(ctx, id); !errors.Is(err, core.ErrNotFound) {
+		t.Fatalf("disabled plugin shelf still visible: %v", err)
+	}
+	delete(plugins, src.List)
+	if err := s.PruneEtherRowPlugins(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if s.EtherRowSpec(ctx, id) != nil || s.EtherRowSpec(ctx, "ether-row-shelf--legacy") != nil {
+		t.Fatal("orphaned generated shelf still stored")
 	}
 }

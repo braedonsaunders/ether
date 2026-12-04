@@ -11402,5 +11402,26 @@
   "m_1ffeff26ceb1db": {
     "one": "{count} mall",
     "other": "{count} mallar"
-  }
+  },
+  "m_0b39fa66f977f4": "Varierar för varje tittare",
+  "m_11c95bf9401992": "Uppdateras live",
+  "m_04cf414677c77e": "Vad {viewer} ser",
+  "m_0a70e13bf1fda6": "Tio titlar som bäst passar tittarens smak just nu.",
+  "m_0962f9e3291bdf": "Tio titlar utifrån trender, betyg och vad som ses på den här servern.",
+  "m_1b7f8accf98306": "Populära titlar med bra betyg efter genre, med ett nytt urval varje dag.",
+  "m_1bc87d83117f13": "Titlar som liknar nya favoriter, med ett nytt urval varje dag.",
+  "m_0bd1004a5bd744": "Titlar med bra betyg utanför tittarens vanliga genrer.",
+  "m_06b50856ac51a0": "Filmer som tittaren har kvar i en filmserie som redan påbörjats.",
+  "m_0f439767897410": "AI-tips efter tema",
+  "m_18531596a9d850": "AI grupperar titlar efter teman inspirerade av tittarens senaste favoriter.",
+  "m_1e8a67f1ed608d": "Titlar som är populära bland personer som gillar samma filmer och serier.",
+  "m_0a2cdb2e709885": "Trendande titlar bland personer som delar tittarens favoriter.",
+  "m_01e232117159d3": "Titlar som trendar på TMDB under vald period.",
+  "m_08fb8c16e6cf04": "Titlar grupperade efter kombinationer tittaren gillar, till exempel science fiction-thrillers.",
+  "m_11bb43ec177572": "Tips för filmkvällen",
+  "m_13a864218fa38d": "Filmer för en kväll på tu man hand, med familjen eller när tiden är knapp, utifrån tittare och tid på dagen.",
+  "m_10dfa5db2ee54f": "Titlar som har något gemensamt med två olika tittarfavoriter.",
+  "m_106c1508836a19": "Fristående avsnitt med bra betyg som går att se på en gång.",
+  "m_0344cb92893cc9": "Fortsätt titta",
+  "m_046d076e7c818e": "Favoritgenrer och teman"
 }

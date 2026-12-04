@@ -89,7 +89,17 @@ func prunePageDocument(raw string, ids map[string]bool, revision int64) (string,
 		return false
 	})
 	changed := len(removed) != 0
-	for _, row := range rows {
+	for i, row := range rows {
+		if len(removed) != 0 && row["placement"] != nil {
+			var placement pageDocument
+			if err := json.Unmarshal(row["placement"], &placement); err != nil {
+				return "", false, err
+			}
+			if readString(placement["mode"]) == "pinned" {
+				placement["position"], _ = json.Marshal(i + 1)
+				row["placement"], _ = json.Marshal(placement)
+			}
+		}
 		if row["collectionPage"] == nil {
 			continue
 		}

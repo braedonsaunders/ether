@@ -447,14 +447,18 @@ export function insertRow(page: RowPage, row: PageRow, beforeId: string | null):
   return { ...page, rows };
 }
 
-/**
- * Keeps pinned positions unique, as the server does (core NormalizePins):
- * two rows that show together (same audience, schedule and devices) never
- * hold the same position. On a collision the row that just got its pin
- * (`prefer`) keeps it and the other moves down one, the rows after it
- * following; a pin pushed past the last position becomes unpinned. A viewer's overrides are
- * kept unique among themselves the same way.
- */
+/** Put shared pins in list slots and keep viewer-only overrides separate. */
+export function pinRowsInListOrder(page: RowPage): RowPage {
+  return {
+    ...page,
+    rows: page.rows.map((row, i) =>
+      row.placement.mode === "pinned" && row.placement.position !== i + 1
+        ? { ...row, placement: withMode(row.placement, "pinned", i + 1) }
+        : row,
+    ),
+  };
+}
+
 export function normalizePins(page: RowPage, prefer?: string): RowPage {
   const order = new Map(page.rows.map((r, i) => [r.id, i]));
   const settle = (pins: { id: string; pl: RowPlacement }[]): Map<string, RowPlacement> => {
@@ -491,13 +495,26 @@ export function normalizePins(page: RowPage, prefer?: string): RowPage {
   };
   const pinned = (pl: RowPlacement | undefined) =>
     Boolean(pl && pl.mode === "pinned" && (pl.position ?? 0) > 0);
-  const base = settle(
-    page.rows.filter((r) => pinned(r.placement)).map((r) => ({ id: r.id, pl: r.placement })),
+  const pins = page.rows.filter((r) => pinned(r.placement));
+  pins.sort(
+    (a, b) =>
+      a.placement.position! - b.placement.position! ||
+      (a.id === prefer ? -1 : b.id === prefer ? 1 : 0),
   );
-  let changed = base.size > 0;
-  const rows = base.size
-    ? page.rows.map((r) => (base.has(r.id) ? { ...r, placement: base.get(r.id)! } : r))
-    : page.rows;
+  const rows = new Array<PageRow>(page.rows.length);
+  const automatic = page.rows.filter((r) => !pinned(r.placement));
+  let nextSlot = 0;
+  pins.forEach((row, i) => {
+    const slot = Math.min(
+      Math.max(row.placement.position! - 1, nextSlot),
+      rows.length - pins.length + i,
+    );
+    rows[slot] = row;
+    nextSlot = slot + 1;
+  });
+  let autoIndex = 0;
+  for (let i = 0; i < rows.length; i++) rows[i] ??= automatic[autoIndex++]!;
+  let changed = false;
   const variants = page.variants?.map((v) => {
     const own = settle(
       v.rows
@@ -511,7 +528,15 @@ export function normalizePins(page: RowPage, prefer?: string): RowPage {
       rows: v.rows.map((o) => (o.row && own.has(o.row) ? { ...o, placement: own.get(o.row)! } : o)),
     };
   });
-  return changed ? { ...page, rows, variants } : page;
+  if (
+    !changed &&
+    rows.every(
+      (row, i) =>
+        row === page.rows[i] && (!pinned(row.placement) || row.placement.position === i + 1),
+    )
+  )
+    return page;
+  return pinRowsInListOrder({ ...page, rows, variants });
 }
 
 export function replaceRow(page: RowPage, row: PageRow): RowPage {
