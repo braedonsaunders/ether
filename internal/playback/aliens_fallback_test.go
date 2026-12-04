@@ -20,8 +20,8 @@ type fallbackHistoryResolver struct {
 	history *resolver.Service
 }
 
-func (r fallbackHistoryResolver) RecordDeliveredRelease(key core.RatingKey, title, profile string, rel core.Release, failover bool, reason string) {
-	r.history.RecordDeliveredRelease(key, title, profile, rel, failover, reason)
+func (r fallbackHistoryResolver) RecordDeliveredRelease(key core.RatingKey, title, profile, device string, rel core.Release, failover bool, reason string) {
+	r.history.RecordDeliveredRelease(key, title, profile, device, rel, failover, reason)
 }
 
 type keptFixture struct{ vault.Store }
@@ -66,7 +66,9 @@ func TestAliensStartupFallbackUsesProfileAndRecordsDeliveredRelease(t *testing.T
 	}, nil)
 	h.m.deps.Resolver = fallbackHistoryResolver{Resolver: h.resolver, history: history}
 
-	ps, err := h.m.PrepareSurface(ctx, owner, movieKey, defaultCaps("aliens"), "", false)
+	caps := defaultCaps("aliens")
+	caps.DeviceName = "Living Room TV"
+	ps, err := h.m.PrepareSurface(ctx, owner, movieKey, caps, "", false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -91,7 +93,7 @@ func TestAliensStartupFallbackUsesProfileAndRecordsDeliveredRelease(t *testing.T
 		t.Fatalf("history after delivery = %+v, active=%t, err=%v", rows, ok, err)
 	}
 	if played := rows[0]; !played.Played || !played.Kept || played.ReleaseID != active.Resolution.Release.ID ||
-		!played.Failover || !strings.Contains(played.PlaybackReason, "source unavailable") {
+		played.PlaybackDevice != caps.DeviceName || !played.Failover || !strings.Contains(played.PlaybackReason, "source unavailable") {
 		t.Fatalf("history delivered release = %+v, active release = %s", played, active.Resolution.Release.ID)
 	}
 	if rows[1].ReleaseID != a.ID || rows[1].Played || rows[1].Kept {

@@ -17,6 +17,7 @@ import (
 // HistoryRecord is one persisted resolution outcome.
 type HistoryRecord struct {
 	Played            bool   `json:"played,omitempty"`
+	PlaybackDevice    string `json:"playbackDevice,omitempty"`
 	PlaybackReason    string `json:"playbackReason,omitempty"`
 	Kept              bool   `json:"kept"`
 	indexerID, packID string
@@ -88,7 +89,7 @@ func historyFromTrace(tr Trace) HistoryRecord {
 	h := HistoryRecord{At: tr.At, TitleKey: tr.TitleKey, TitleName: tr.TitleName, Profile: tr.Profile,
 		ReleaseID: tr.Winner, Error: tr.Err, Failover: tr.Failover, Pinned: tr.PinStatus == "used",
 		Unverified: tr.Unverified, Chooser: tr.Chooser, ChosenVersion: tr.ChosenVersion,
-		Candidates: len(tr.Candidates) + tr.Omitted, Played: tr.Played, PlaybackReason: tr.PlaybackReason}
+		Candidates: len(tr.Candidates) + tr.Omitted, Played: tr.Played, PlaybackDevice: tr.PlaybackDevice, PlaybackReason: tr.PlaybackReason}
 	if tr.Limits != nil {
 		h.ProfileMaxHeight, h.ClientMaxHeight, h.EffectiveMaxHeight = tr.Limits.ProfileConfiguredMaxHeight, tr.Limits.ClientMaxHeight, tr.Limits.ProfileMaxHeight
 	}
@@ -111,7 +112,7 @@ func (s *Service) RecordKindDecision(_ context.Context, tr Trace, redact func(co
 
 // RecordDeliveredRelease persists the actual source independently of the
 // resolver's diagnostic traces, including changes that bypass another Resolve.
-func (s *Service) RecordDeliveredRelease(key core.RatingKey, title, profile string, rel core.Release, failover bool, reason string) {
+func (s *Service) RecordDeliveredRelease(key core.RatingKey, title, profile, device string, rel core.Release, failover bool, reason string) {
 	c := CandidateTrace{ReleaseID: rel.ID, Name: rel.Name, Indexer: rel.Indexer, IndexerID: rel.IndexerID, Size: rel.Size}
 	if rel.Target != nil {
 		c.PackID = rel.Target.PackID
@@ -119,7 +120,7 @@ func (s *Service) RecordDeliveredRelease(key core.RatingKey, title, profile stri
 	s.queueHistory(Trace{
 		At: s.now(), TitleKey: key, TitleName: title, Profile: profile,
 		Winner: rel.ID, Candidates: []CandidateTrace{c},
-		Played: true, Failover: failover, PlaybackReason: logredact.String(reason),
+		Played: true, Failover: failover, PlaybackDevice: logredact.String(device), PlaybackReason: logredact.String(reason),
 	}, nil)
 }
 
@@ -252,7 +253,7 @@ func scanHistory(r rowScanner, withTrace bool) (HistoryRecord, error) {
 			if tr.Limits != nil {
 				h.ProfileMaxHeight, h.ClientMaxHeight, h.EffectiveMaxHeight = tr.Limits.ProfileConfiguredMaxHeight, tr.Limits.ClientMaxHeight, tr.Limits.ProfileMaxHeight
 			}
-			h.Played, h.PlaybackReason = tr.Played, tr.PlaybackReason
+			h.Played, h.PlaybackDevice, h.PlaybackReason = tr.Played, tr.PlaybackDevice, tr.PlaybackReason
 			h.Unverified = tr.Unverified
 			h.Chooser = tr.Chooser
 			h.ChosenVersion = tr.ChosenVersion

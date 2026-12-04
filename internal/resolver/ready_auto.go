@@ -25,7 +25,12 @@ func (s *Service) resolveReadyAuto(ctx context.Context, req core.ResolveRequest,
 		(!selection.Options.DirectPlay && !selection.Options.DirectStream)) {
 		return nil
 	}
-	cached, _ := s.peekSearchCacheFor(search)
+	cached, hasSearch := s.peekSearchCacheFor(search)
+	mobile := mobileSourceCeiling(req.Client) > 0
+	// Give mobile Auto a current ranked pool before a ready source can win.
+	if mobile && !hasSearch {
+		return nil
+	}
 	pool := slices.Concat(library, feed, cached)
 	if prepared != nil {
 		pool = withRelease(pool, prepared.Release)
@@ -84,6 +89,9 @@ func (s *Service) resolveReadyAuto(ctx context.Context, req core.ResolveRequest,
 	videoOff, _ := s.transcodeSettingsFor(req.Client)
 	var ready []int
 	for i, c := range ranked {
+		if mobile && (c.keys.position != ranked[0].keys.position || c.keys.height != ranked[0].keys.height) {
+			break
+		}
 		if attempt.Err() != nil {
 			return nil
 		}

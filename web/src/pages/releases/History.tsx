@@ -318,7 +318,7 @@ export function HistoryTab() {
                   key: "title",
                   header: t("Title"),
                   search: (h) =>
-                    `${h.titleName} ${h.profile ?? ""} ${h.releaseName ?? ""} ${decisionErrorSummary(h.error)} ${h.error ?? ""}`,
+                    `${h.titleName} ${h.profile ?? ""} ${h.playbackDevice ?? ""} ${h.releaseName ?? ""} ${decisionErrorSummary(h.error)} ${h.error ?? ""}`,
                   sortValue: (h) => h.titleName,
                   cell: (h) => {
                     const summary = decisionErrorSummary(h.error);
@@ -344,6 +344,9 @@ export function HistoryTab() {
                     return (
                       <span className="flex flex-wrap gap-1">
                         {outcome(h)}
+                        {h.playbackDevice ? (
+                          <Badge variant="outline">{h.playbackDevice}</Badge>
+                        ) : null}
                         {h.played && h.kept && <Badge variant="secondary">{t("Kept")}</Badge>}
                         {choice ? <Badge variant="secondary">{choice}</Badge> : null}
                         {flags(h)}
@@ -407,6 +410,7 @@ export function HistoryTab() {
           open
             ? [
                 open.profile ? t("Profile {profile}", { profile: open.profile }) : "",
+                open.playbackDevice,
                 formatDateTime(open.at),
                 !open.played && trace && !trace.pluginKind
                   ? t("search took {duration}", { duration: formatNanos(trace.searchDuration) })

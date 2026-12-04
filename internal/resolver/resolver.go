@@ -184,6 +184,7 @@ type CandidateTrace struct {
 type Trace struct {
 	preferredRelease          string
 	Played                    bool             `json:"played,omitempty"`
+	PlaybackDevice            string           `json:"playbackDevice,omitempty"`
 	PlaybackReason            string           `json:"playbackReason,omitempty"`
 	PluginKind                bool             `json:"pluginKind,omitempty"`
 	Discovery                 []DiscoveryTrace `json:"discovery,omitempty"`
@@ -3115,7 +3116,7 @@ func (s *Service) rankPass(ctx context.Context, env rankEnv, req core.ResolveReq
 			mode = "only"
 		}
 		previous := ordered[0]
-		ordered = rankDevicePlayback(ordered, mode, pinID, menu, trace)
+		ordered = rankDevicePlayback(ordered, mode, pinID, menu, trace, !videoOff && mobileSourceCeiling(req.Client) > 0)
 		if trace != nil && ordered[0].rel.ID != previous.rel.ID {
 			picked := ordered[0]
 			switch {

@@ -177,7 +177,8 @@ func oversizedVideo(height, maxHeight, bitrate, maxBitrate int) int {
 // number of positions. Only keeps audio conversion behind copy candidates
 // so it can still recover when the compatible releases fail health checks.
 // Video keeps its existing copy filter, with exceptions for pins and menus.
-func rankDevicePlayback(cands []candidate, mode, preferred string, menu bool, trace *Trace) []candidate {
+// For mobile, soft copy preferences stay within the quality group and height.
+func rankDevicePlayback(cands []candidate, mode, preferred string, menu bool, trace *Trace, preserveQuality bool) []candidate {
 	if len(cands) == 0 || mode == "off" {
 		return cands
 	}
@@ -206,6 +207,9 @@ func rankDevicePlayback(cands []candidate, mode, preferred string, menu bool, tr
 	for start := 0; start < len(cands); {
 		end := start + 1
 		for end < len(cands) && sameDevicePreferenceBand(cands[start], cands[end], mode == "only") {
+			if preserveQuality && (cands[start].keys.position != cands[end].keys.position || cands[start].keys.height != cands[end].keys.height) {
+				break
+			}
 			end++
 		}
 		group := cands[start:end]

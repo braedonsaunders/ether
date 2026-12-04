@@ -160,6 +160,7 @@ export interface BlockEntry {
 
 export interface HistoryRecord {
   played?: boolean;
+  playbackDevice?: string;
   playbackReason?: string;
   kept?: boolean;
   id: number;
