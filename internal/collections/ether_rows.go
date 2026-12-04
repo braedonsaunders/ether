@@ -19,6 +19,7 @@ import (
 )
 
 const etherRowPrefix = "ether-row:"
+const etherRowIDBase = 1_000_000
 
 // EtherRowSource is the collection source ID for an Ether row generator.
 func EtherRowSource(kind string) string { return etherRowPrefix + kind }
@@ -88,7 +89,7 @@ func (s *Service) EnsureEtherRow(ctx context.Context, id, title string, src core
 		return err
 	}
 	hash := sha256.Sum256([]byte(id))
-	key := int64(binary.BigEndian.Uint64(hash[:8])&((1<<48)-1)) + 1_000_000
+	key := int64(binary.BigEndian.Uint64(hash[:8])&((1<<48)-1)) + etherRowIDBase
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -141,7 +142,7 @@ func (s *Service) ResetEtherRow(ctx context.Context, id string) (*core.Collectio
 // EtherRowSpec shares the existing request-memoized collection descriptors.
 func (s *Service) EtherRowSpec(ctx context.Context, id string) *core.CollectionSpec {
 	rows, _ := reqmemo.Do(ctx, fmt.Sprintf("ether-row-specs:%p", s), func() (map[string]*core.CollectionSpec, error) {
-		rows, err := s.readSpecRows(ctx, " WHERE builtin=1 AND slug>=? AND slug<?", "ether-row-", "ether-row.")
+		rows, err := s.readSpecRows(ctx, " WHERE id>=? AND builtin=1", etherRowIDBase)
 		out := map[string]*core.CollectionSpec{}
 		for _, row := range rows {
 			if row.builtin && strings.HasPrefix(row.slug, "ether-row-") {
