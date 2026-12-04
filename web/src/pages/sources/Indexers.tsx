@@ -35,6 +35,7 @@ import { SettingsRow } from "../../components/SettingsRow";
 import { api, apiFetch, errorMessage, newId } from "../../lib/api";
 import { formatNumber, isPlainObject, relativeTime } from "../../lib/format";
 import { useAsync } from "../../lib/hooks";
+import { useStreamEvent } from "../../lib/stream";
 import type {
   ClientIdentityConfig,
   Indexer,
@@ -43,6 +44,7 @@ import type {
   SiteDefinition,
   SiteTestResult,
 } from "../../lib/types";
+import { librariesApi } from "../libraries/api";
 import { useResolver } from "../releases/resolverDraft";
 import { LANGUAGE_TAGS } from "../libraries/browser/CatalogPickers";
 import { REGIONAL_TRACK_TAGS } from "../setup/language";
@@ -421,6 +423,8 @@ export function IndexerList({
     const list = Array.isArray(raw) ? raw : (raw?.plugins ?? []);
     return new Map(list.filter((p) => typeof p?.id === "string").map((p) => [p.id, p]));
   }, [pluginsQuery.data]);
+  const categorySources = useAsync((signal) => librariesApi.catalogueSources(signal), [version]);
+  useStreamEvent("plugins.changed", () => void categorySources.reload());
   const newPriority = () => nextIndexerPriority(indexers, order);
 
   /**
@@ -1210,6 +1214,35 @@ export function IndexerList({
                       placeholder="5000, 5040"
                     />
                   </SettingsRow>
+                  {(categorySources.data ?? [])
+                    .filter((source) => source.searchCategories?.length)
+                    .map((source) => {
+                      const key = `${source.pluginId}:${source.kindKey}`;
+                      const label = t("{kind} categories", {
+                        kind: source.kindLabel ?? source.name,
+                      });
+                      return (
+                        <SettingsRow
+                          key={key}
+                          stacked
+                          title={label}
+                          description={t("Empty uses the catalogue’s standard categories.")}
+                        >
+                          <ListInput
+                            numeric
+                            ariaLabel={label}
+                            value={draft.kindCategories?.[key] ?? null}
+                            onChange={(v) => {
+                              const kindCategories = { ...draft.kindCategories };
+                              if (v.length) kindCategories[key] = v as number[];
+                              else delete kindCategories[key];
+                              set({ kindCategories });
+                            }}
+                            placeholder={source.searchCategories?.join(", ")}
+                          />
+                        </SettingsRow>
+                      );
+                    })}
                 </SettingsSection>
               )}
             </MoreOptions>

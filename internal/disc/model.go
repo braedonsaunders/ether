@@ -100,6 +100,9 @@ type DiscState struct {
 	Progress     *float64       `json:"progress,omitempty"`
 	Error        map[string]any `json:"error,omitempty"`
 	Title        *DiscTitle     `json:"-"`
+
+	NavigationReady bool `json:"navigationReady"`
+
 	// PreparationError is projected into Error by the protocol frontend. It is
 	// deliberately not placed on the wire so each frontend can preserve its
 	// established error codes, messages and retry policy.
@@ -194,11 +197,12 @@ type DiscStream struct {
 type DiscKey string
 
 type DiscInput struct {
-	IdempotencyKey  string   `json:"idempotencyKey"`
-	Revision        uint64   `json:"revision"`
-	Action          string   `json:"action"`
-	Button          string   `json:"button,omitempty"`
-	Key             DiscKey  `json:"key,omitempty"`
+	IdempotencyKey string  `json:"idempotencyKey"`
+	Revision       uint64  `json:"revision"`
+	Action         string  `json:"action"`
+	Button         string  `json:"button,omitempty"`
+	Key            DiscKey `json:"key,omitempty"`
+	// Pointer coordinates are normalized to the displayed picture after fitting it in the view.
 	X               *float64 `json:"x,omitempty"`
 	Y               *float64 `json:"y,omitempty"`
 	Kind            string   `json:"kind,omitempty"`

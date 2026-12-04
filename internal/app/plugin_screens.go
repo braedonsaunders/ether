@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"mime"
+	"net/http"
 	"path"
 	"strconv"
 	"strings"
@@ -432,6 +433,10 @@ func (c screenPluginCaller) CallScreen(ctx context.Context, viewer *core.User, p
 	resp, err := c.mgr.Call(ctx, pluginID, req)
 	if err != nil {
 		return 0, nil, err
+	}
+	if resp.Status == http.StatusOK && viewer != nil && viewer.ID > 0 && len(resp.Body) <= 256<<10 &&
+		strings.HasPrefix(path, "/ether/v1/screens/") && strings.Contains(path, "/sources/") {
+		c.mgr.QueueViewJob(pluginID, resp.Body)
 	}
 	return resp.Status, resp.Body, nil
 }

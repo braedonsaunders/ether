@@ -1131,6 +1131,7 @@ func (s *Service) resolve(ctx context.Context, req core.ResolveRequest, profile 
 		trace.UserID = req.User.ID
 	}
 	var choiceReason string
+	requestedPreference, preferredOnly := req.Prefer, req.PreferredOnly
 	trace.Limits = &TraceLimits{ProfileMinHeight: profile.MinHeight, ProfileMaxHeight: profile.MaxHeight, ProfileConfiguredMaxHeight: traceConfiguredMaxHeight(profile), ClientMaxHeight: req.Client.MaxHeight, ClientMaxBitrateKbps: req.Client.MaxBitrateKbps, AllowHDR: profile.AllowHDR, AllowDolbyVision: profile.AllowDolbyVision}
 	if debuggate.Enabled(ctx, s.logger()) {
 		s.logger().Debug("resolver: resolve start",
@@ -1148,6 +1149,10 @@ func (s *Service) resolve(ctx context.Context, req core.ResolveRequest, profile 
 				choiceReason = "the version you picked"
 			}
 			copy.SelectionDetail = sourceSelectionDetail(&trace, req, resolved, choiceReason)
+			if !preferredOnly && choiceReason == "" && copy.AutoSelectionReason == "" &&
+				trace.Pinned != copy.Release.ID && selectedBelow4K(&trace, copy.Release, requestedPreference) {
+				copy.AutoSelectionReason = core.AutoSourceBelow4K
+			}
 			resolved = &copy
 		}
 		trace.TotalDuration = time.Since(started)
@@ -1754,6 +1759,7 @@ func (s *Service) resolve(ctx context.Context, req core.ResolveRequest, profile 
 		cands = s.demoteBackingOffUsenet(cands, &trace)
 	}
 	prioritizeOwnerTracks(cands)
+	early.attach(cands)
 	// resolvePreferred drops the preferred release from cands in place.
 	var preferredCand *candidate
 	if prefer := cmp.Or(req.Prefer, pinID); prefer != "" {
@@ -1785,7 +1791,6 @@ func (s *Service) resolve(ctx context.Context, req core.ResolveRequest, profile 
 		lead = append(lead, *preferredCand)
 	}
 	cands = preferred.candidates
-	early.attach(cands)
 	optimisticErr := preferred.transient
 	preferTried := preferred.attempted
 

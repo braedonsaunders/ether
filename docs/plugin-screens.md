@@ -8,15 +8,15 @@ under `ether.contributes.screens`. A navigation screen opens the document at
 To use a library's navigation slot in Vela, set `libraryKind` to the key of one
 of the same plugin's `ether.contributes.mediaKinds`. Each kind can be bound to
 one screen, and that screen must use navigation placement. For example, a plugin
-that declares the `game` kind can contribute:
+that declares the `recordings` kind can contribute:
 
 ```json
 {
-  "id": "games",
-  "title": "Games",
+  "id": "recordings",
+  "title": "Recordings",
   "placement": "navigation",
-  "libraryKind": "game",
-  "pages": {"index": "screens/games.json"}
+  "libraryKind": "recordings",
+  "pages": {"index": "screens/recordings.json"}
 }
 ```
 
@@ -59,3 +59,19 @@ and staging a checkpoint do not record activity. Client-launch activity is
 only exposed through this scoped plugin history and Continue playing. It
 does not write media watch positions, watched flags, or scrobble events.
 Other watch-history permission levels and their response shape are unchanged.
+## First-open catalogue preparation
+
+An authenticated screen source may return an optional top-level
+`job: "/ether/job/prepare-catalogue"` beside its `value` and
+`nextRefreshSec`. A plugin management page can return the same fields
+beside `spec` and `data`. Ether accepts a local job name beginning with a
+lowercase letter, with up to 64 lowercase letters, digits, and hyphens.
+The normal per-plugin action runner deduplicates the job route and enforces
+its existing concurrency and execution limits. This hook runs on view reads,
+not on installation or bootstrap. Keep the view useful during preparation
+by returning an explicit loading state and a refresh interval.
+
+An authenticated `scope: "viewer"` source may also use
+`ether.kinds.browse(kind, query)` to page through a declared kind it owns.
+For example, set `parentId` and pass the returned `nextCursor` to paginate
+children through the same indexed, viewer-authorized library projection.

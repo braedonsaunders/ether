@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"errors"
 	"io"
 	"strings"
 	"time"
@@ -101,6 +102,12 @@ type FilterGroup struct {
 	Operator         string        `json:"operator"`
 	Filter           *Filter       `json:"filter,omitempty"`
 	Children         []FilterGroup `json:"children,omitempty"`
+}
+
+// LibraryPersonCredit identifies an indexed credit within a library page's scope.
+type LibraryPersonCredit struct {
+	PersonID int64
+	Key      RatingKey
 }
 
 // Filter narrows a browse or a smart collection. Zero values mean "any".
@@ -682,6 +689,8 @@ type SearchRequest struct {
 	Fresh bool `json:"-"`
 	// Category is an explicit Newznab category list for a generic plugin search.
 	Category string
+	// CategoryKey selects an owner override for the calling plugin kind.
+	CategoryKey string
 	// Lookup is an optional typed lookup on a category search; only plugin
 	// sources that declared its type read it (additive).
 	Lookup        *SourceLookup
@@ -837,6 +846,26 @@ type ArticleFetcher interface {
 	BodyPart(ctx context.Context, messageID string, groups []string, prio Priority) ([]byte, ArticlePart, error)
 	// Stat reports whether any provider has the article.
 	Stat(ctx context.Context, messageID string) (bool, error)
+}
+
+// ErrArticleSuperseded is the cancel cause of a fetch whose article another
+// fetch of the same slot already delivered. A fetcher may let a reply already
+// on the wire finish and discard it, rather than break the connection.
+var ErrArticleSuperseded = errors.New("article delivered by another fetch")
+
+type readAheadRaisedKey struct{}
+
+// WithReadAheadRaised marks a read-ahead fetch that a stream queued past its
+// share of connections, on the fetcher's ReadAheadSlots report. A fetcher
+// may send it second on a socket where pipelining pays.
+func WithReadAheadRaised(ctx context.Context) context.Context {
+	return context.WithValue(ctx, readAheadRaisedKey{}, true)
+}
+
+// ReadAheadRaised reports whether ctx carries WithReadAheadRaised.
+func ReadAheadRaised(ctx context.Context) bool {
+	raised, _ := ctx.Value(readAheadRaisedKey{}).(bool)
+	return raised
 }
 
 // BurstArticleFetcher optionally borrows idle live-reserved capacity for a

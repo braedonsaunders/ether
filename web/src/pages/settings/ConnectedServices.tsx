@@ -25,7 +25,7 @@ import { useOwnerViewerPath } from "../../components/pickers";
 import { SaveBar } from "../../components/SaveBar";
 import { localized, t, tn } from "../../i18n";
 import { api, apiFetch, ApiError, errorMessage, type TestFn } from "../../lib/api";
-import { useAsync } from "../../lib/hooks";
+import { useAsync, useInterval } from "../../lib/hooks";
 import type { EtherConfig } from "../../lib/types";
 import { MetadataCatalogue } from "./MetadataCatalogue";
 import {
@@ -42,6 +42,12 @@ import { RatingSources, type RatingSettings } from "../metadata/Ratings";
 import { SimklSettings } from "./SimklIntegration";
 import { MDBListSettings } from "./MDBListIntegration";
 import { PlexServersManager, PlexServersCard, usePlexServers } from "./PlexServers";
+import {
+  ContentIntegrationCards,
+  ContentIntegrationPanel,
+  contentServiceTab,
+  type ContentService,
+} from "./ContentIntegrations";
 import { LanguageFeatures } from "./LanguageFeatures";
 import { LanguageModelSettings } from "./LanguageModel";
 import {
@@ -598,8 +604,25 @@ export function ConnectedServices({
     void catalogue.reload();
   };
   useStreamEvent("plugins.changed", reloadPlugins);
+  const contentServices = (catalogue.data ?? []).filter(
+    (source): source is ContentService => !!source.service,
+  );
+  useInterval(
+    () => void catalogue.reload(),
+    contentServices.some((source) => source.enabled && source.health === "loading") ? 5000 : null,
+  );
+  const enrichmentByProvider = new Map<string, ContentService>();
+  for (const source of contentServices) {
+    if (source.service.role !== "enrichment") continue;
+    const key = `${source.pluginId}:${source.service.key}`;
+    if (!enrichmentByProvider.has(key)) enrichmentByProvider.set(key, source);
+  }
+  const displayedContentServices = [
+    ...contentServices.filter((source) => source.service.role === "catalog"),
+    ...enrichmentByProvider.values(),
+  ];
   const cataloguePlugins = catalogueGroups(
-    (catalogue.data ?? []).filter((source) => source.pluginId),
+    (catalogue.data ?? []).filter((source) => source.pluginId && !source.service),
   );
   const descriptors = registry.descriptors.filter(isPluginDescriptor);
   const subtitlePlugins = (installed.data?.plugins ?? []).flatMap((plugin) => {
@@ -635,6 +658,9 @@ export function ConnectedServices({
   );
 
   const pluginTabs = [
+    ...displayedContentServices
+      .filter((source) => source.service.configured)
+      .map((source) => ({ key: contentServiceTab(source.id), label: source.name })),
     ...cataloguePlugins
       .filter((plugin) => plugin.enabled)
       .map((plugin) => ({
@@ -683,6 +709,9 @@ export function ConnectedServices({
 
   const subtitle = visibleSubtitlePlugins.find(
     (plugin) => plugin.enabled && subtitleTab(plugin.id) === tab,
+  );
+  const activeContent = displayedContentServices.find(
+    (source) => contentServiceTab(source.id) === tab,
   );
   const activePlugin =
     subtitle ??
@@ -1176,6 +1205,8 @@ export function ConnectedServices({
                 <ServiceOverview
                   catalogue={catalogue}
                   cataloguePlugins={cataloguePlugins}
+                  contentServices={displayedContentServices}
+                  reloadContentServices={() => void catalogue.reload()}
                   subtitlePlugins={visibleSubtitlePlugins}
                   builtinSubtitles={builtinSubtitles}
                   pluginBusy={pluginBusy}
@@ -1305,6 +1336,13 @@ export function ConnectedServices({
         </IntegrationTab>
       ) : null}
       {tab === "radarr" || tab === "sonarr" ? <ArrIntegrations tab={tab} {...arr} /> : null}
+      {activeContent ? (
+        <ContentIntegrationPanel
+          key={`${activeContent.id}:${JSON.stringify(activeContent.service.values)}`}
+          source={activeContent}
+          reload={() => void catalogue.reload()}
+        />
+      ) : null}
       {activePlugin ? (
         <section className="space-y-4">
           <InstalledPluginDrawer
@@ -1465,6 +1503,8 @@ function serviceConfigured(service: Service, saved: Obj) {
 function ServiceOverview({
   catalogue,
   cataloguePlugins,
+  contentServices,
+  reloadContentServices,
   subtitlePlugins,
   builtinSubtitles,
   pluginBusy,
@@ -1486,6 +1526,8 @@ function ServiceOverview({
 }: {
   catalogue: ReturnType<typeof useAsync<Awaited<ReturnType<typeof librariesApi.catalogueSources>>>>;
   cataloguePlugins: ReturnType<typeof catalogueGroups>;
+  contentServices: ContentService[];
+  reloadContentServices: () => void;
   subtitlePlugins: PluginSummary[];
   builtinSubtitles: string[];
   pluginBusy: string | null;
@@ -1530,10 +1572,12 @@ function ServiceOverview({
   };
   return (
     <>
-      <IntegrationGroup
-        title={t("Catalogues")}
+      <ContentIntegrationCards
+        groupTitle={t("Catalogues")}
+        services={contentServices.filter((source) => source.service.role === "catalog")}
+        reload={reloadContentServices}
         footer={
-          <div className="space-y-2">
+          <div className="space-y-4">
             <Button variant="secondary" onClick={() => setAddingSource(true)}>
               <Plus size={14} />
               {t("Stremio add-on")}
@@ -1569,7 +1613,7 @@ function ServiceOverview({
             onConfigure={() => void togglePlugin(source.id, true)}
           />
         ))}
-      </IntegrationGroup>
+      </ContentIntegrationCards>
       {catalogue.error ? (
         <ErrorPanel error={catalogue.error} onRetry={() => void catalogue.reload()} />
       ) : null}
@@ -1647,7 +1691,12 @@ function ServiceOverview({
         />
       </IntegrationGroup>
       <>
-        <IntegrationGroup title={t("Artwork and ratings")} footer={posterSavedNote}>
+        <ContentIntegrationCards
+          groupTitle={t("Metadata")}
+          services={contentServices.filter((source) => source.service.role === "enrichment")}
+          reload={reloadContentServices}
+          footer={posterSavedNote}
+        >
           {posterCards}
           {ownerPosters}
           <IntegrationAppCard
@@ -1674,7 +1723,7 @@ function ServiceOverview({
               ) : null
             }
           />
-        </IntegrationGroup>
+        </ContentIntegrationCards>
       </>
       <IntegrationGroup
         title={t("Subtitle providers")}

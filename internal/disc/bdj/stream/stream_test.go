@@ -147,7 +147,9 @@ func TestRepeatedPlaylistStaysInMenuStream(t *testing.T) {
 		t.Fatal(err)
 	}
 	state, err := s.Advance(t.Context())
-	if err != nil || state.Mode != "" || s.State().Mode != disc.Stream {
+	// The playlist opens navigation, so Advance may publish the stream state;
+	// it must never hand off to a title.
+	if err != nil || state.Mode == disc.Play || s.State().Mode != disc.Stream || !s.State().NavigationReady {
 		t.Fatalf("Advance = %q, %v, current mode %q", state.Mode, err, s.State().Mode)
 	}
 }
@@ -281,6 +283,51 @@ func TestLiveHLSBufferBlockingReloadAndDiscontinuity(t *testing.T) {
 	resp.Body.Close()
 	if !strings.Contains(string(pl), "#EXT-X-DISCONTINUITY") || !strings.Contains(string(pl), `URI="init-2.mp4"`) {
 		t.Fatalf("expected discontinuity + init-2.mp4 in playlist:\n%s", string(pl))
+	}
+}
+
+func TestInputWaitsForAuthoredNavigation(t *testing.T) {
+	ctx := t.Context()
+	sidecar := NewFakeSidecar(FakeSidecarConfig{})
+	s, err := NewSession(disc.Disc{Context: ctx}, sidecar, WithEncoderDisabled(true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	if err := s.PushOverlay(ctx, OverlayUpdate{Cmd: OverlayFlush, Plane: 1}); err != nil {
+		t.Fatal(err)
+	}
+	for _, event := range []MediaEvent{
+		{Kind: MediaEventTitle, Title: 1},
+		{Kind: MediaEventPlaylist, Playlist: -1}, // PLAYLIST_STOP
+		{Kind: MediaEventTime, PTS: 90000},
+	} {
+		if err := s.PushMediaEvent(ctx, event); err != nil {
+			t.Fatal(err)
+		}
+	}
+	input := disc.DiscInput{Action: "key", Key: "down"}
+	var notReady disc.NavigationNotReady
+	if _, err := s.HandleInput(ctx, input); !errors.As(err, &notReady) {
+		t.Fatalf("early input error = %v, want NavigationNotReady", err)
+	}
+	if keys, _, _ := sidecar.RecordedInputs(); len(keys) != 0 || s.State().NavigationReady {
+		t.Fatalf("early input reached sidecar or opened gate: keys = %+v", keys)
+	}
+
+	if err := s.PushMediaEvent(ctx, MediaEvent{Kind: MediaEventPlaylist, Playlist: 0}); err != nil {
+		t.Fatal(err)
+	}
+	state, err := s.Advance(ctx)
+	if err != nil || !state.NavigationReady {
+		t.Fatalf("authored playlist did not publish readiness: %+v, %v", state, err)
+	}
+	if _, err := s.HandleInput(ctx, input); err != nil {
+		t.Fatal(err)
+	}
+	if keys, _, _ := sidecar.RecordedInputs(); len(keys) != 1 || keys[0].Key != input.Key {
+		t.Fatalf("applied keys = %+v, want one %q", keys, input.Key)
 	}
 }
 
@@ -607,8 +654,8 @@ func TestStreamToPlayHandoffAndPopup(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stop key: %v", err)
 	}
-	if endedState.Mode != disc.Ended || endedState.Reason != "stopped" {
-		t.Fatalf("expected ended/stopped, got %+v", endedState)
+	if endedState.Mode != disc.Ended || endedState.Reason != "runtime_exited" || endedState.Message == "" {
+		t.Fatalf("expected ended/runtime_exited, got %+v", endedState)
 	}
 }
 
@@ -636,17 +683,21 @@ func TestPlayHandoffFailureStaysInStreamMode(t *testing.T) {
 	defer sess.Close()
 
 	_ = sess.PushMediaEvent(ctx, MediaEvent{Kind: MediaEventPlaylist, Playlist: 800, DurationSeconds: 3600, MainFeature: true})
-	select {
-	case <-notifyCh:
-	case <-time.After(1 * time.Second):
-		t.Fatalf("expected handoff notification")
-	}
-	adv, err := sess.Advance(ctx)
-	if err != nil {
-		t.Fatalf("Advance: %v", err)
-	}
-	if adv.Mode != "" {
-		t.Fatalf("expected unchanged stream mode on Playback error, got %q", adv.Mode)
+	// The playlist selection first opens navigation (one notification), then
+	// the debounced handoff fires (a second). Neither may leave stream mode.
+	for range 2 {
+		select {
+		case <-notifyCh:
+		case <-time.After(1 * time.Second):
+			t.Fatalf("expected handoff notification")
+		}
+		adv, err := sess.Advance(ctx)
+		if err != nil {
+			t.Fatalf("Advance: %v", err)
+		}
+		if adv.Mode == disc.Play {
+			t.Fatalf("Playback error must not hand off to play mode")
+		}
 	}
 	if sess.State().Mode != disc.Stream {
 		t.Fatalf("session mode = %q, want stream", sess.State().Mode)
@@ -1033,4 +1084,63 @@ func httpGetBytes(t *testing.T, url string) []byte {
 		t.Fatalf("GET %s status %d: %s", url, resp.StatusCode, fmt.Sprintf("%q", string(body)))
 	}
 	return body
+}
+
+type pointerTestSidecar struct{ *FakeSidecar }
+
+func (pointerTestSidecar) SupportsPointer() bool { return true }
+
+func TestPointerPressHitsPlayInFittedPortraitPicture(t *testing.T) {
+	ctx := t.Context()
+	fake := NewFakeSidecar(FakeSidecarConfig{Width: 1280, Height: 720})
+	eng := NewEngine(func() Sidecar { return pointerTestSidecar{fake} },
+		WithEncoderDisabled(true), WithPlaySwitchDebounce(time.Millisecond))
+	t.Cleanup(func() { _ = eng.Close() })
+	notify := make(chan struct{}, 1)
+	played := -1
+	state, err := eng.Start(ctx, disc.Disc{
+		Context: ctx,
+		Request: disc.DiscSessionRequest{Viewport: disc.Viewport{Width: 800, Height: 1200}, Pointer: true},
+		Notify: func() {
+			select {
+			case notify <- struct{}{}:
+			default:
+			}
+		},
+		Playback: func(_ context.Context, target disc.PlaybackTarget) (disc.PlaybackPlan, error) {
+			played = *target.Playlist
+			return disc.PlaybackPlan{"sessionId": "play"}, nil
+		},
+	})
+	if err != nil || state.Stream == nil || !state.Stream.Pointer || state.Stream.Width != 800 || state.Stream.Height != 450 {
+		t.Fatalf("start = %+v, %v", state, err)
+	}
+	if _, err := eng.Input(ctx, disc.DiscInput{Action: "key", Key: "down"}); err != nil || fake.Focus() != 1 {
+		t.Fatalf("focus = %d, key error = %v", fake.Focus(), err)
+	}
+	// Vela subtracts the 375px letterbox before normalizing the touch.
+	x, y := 120.0/800, (545.0-375)/450
+	state, err = eng.Input(ctx, disc.DiscInput{Action: "pointer", Kind: "press", X: &x, Y: &y})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, pointers, _ := fake.RecordedInputs()
+	if len(pointers) != 1 || pointers[0].X != 192 || pointers[0].Y != 272 || fake.Focus() != 0 {
+		t.Fatalf("pointer routed to %+v, focus = %d", pointers, fake.Focus())
+	}
+	timeout := time.After(time.Second)
+	for state.Mode != disc.Play {
+		select {
+		case <-timeout:
+			t.Fatal("tap on Play did not hand off")
+		case <-notify:
+			state, err = eng.Advance(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if played != 800 {
+		t.Fatalf("tap handed off playlist %d, want 800", played)
+	}
 }
