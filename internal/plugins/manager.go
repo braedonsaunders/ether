@@ -949,6 +949,14 @@ func (m *Manager) callOnce(ctx context.Context, pluginID string, req Request) (R
 	releaseClient := m.trackRemoteClientCall(r.Manifest, req.Path)
 	defer releaseClient()
 	resp, err := rt.Call(cctx, req)
+	if err == nil && wasm.OptionalCallPath(req.Path) {
+		// The runtime and the deadline can become ready together. Discard a
+		// late success even if the caller's context has not been cancelled.
+		err = cctx.Err()
+		if dl, ok := cctx.Deadline(); err == nil && ok && !time.Now().Before(dl) {
+			err = context.DeadlineExceeded
+		}
+	}
 	ms := m.now().Sub(start).Milliseconds()
 	rec := CallRecord{Plugin: pluginID, Route: req.Path, Method: req.Method, Status: resp.Status, MS: ms}
 	private := req.Path == "/ether/source/file-coverage" || req.Path == "/ether/notify" || req.Path == "/ether/configure" || strings.HasPrefix(req.Path, "/subtitles/")
