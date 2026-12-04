@@ -90,6 +90,7 @@ func (a *App) buildInsights() {
 		if err := a.stats.Close(ctx); err != nil {
 			a.log.Warn("stats: play records lost at shutdown", "err", err)
 		}
+		a.stats.WaitForShutdown()
 	})
 	notifyPlayback := a.notifications.ObservePlayback
 	if a.clustered() {

@@ -181,7 +181,7 @@ func (c *Catalog) searchIndex(ctx context.Context, wait bool) *titleIndex {
 	gen := c.writeGen.Load()
 	st.mu.Lock()
 	stale := ix == nil || (gen != st.gen && now.Sub(st.at) >= searchIndexRefresh) || now.Sub(st.at) >= searchIndexMaxAge
-	if stale && st.building == nil && !now.Before(st.next) {
+	if stale && st.building == nil && !now.Before(st.next) && c.beginBackground() {
 		done := make(chan struct{})
 		st.building = done
 		go c.rebuildSearchIndex(gen, done)
@@ -210,6 +210,7 @@ func (c *Catalog) searchIndexBuilding() bool {
 }
 
 func (c *Catalog) rebuildSearchIndex(gen uint64, done chan struct{}) {
+	defer c.background.Done()
 	st := &c.searchIx
 	defer close(done)
 	ctx, cancel := context.WithTimeout(context.Background(), searchIndexBuildTimeout)

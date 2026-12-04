@@ -93,7 +93,12 @@ func setupTestAppConfigured(t *testing.T, complete bool, opts Options, configure
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(a.Close)
+	t.Cleanup(func() {
+		a.Close()
+		if stats := a.db.Stats(); stats.OpenConnections != 0 {
+			t.Errorf("App.Close left %d database connections open (%d in use)", stats.OpenConnections, stats.InUse)
+		}
+	})
 	return a
 }
 

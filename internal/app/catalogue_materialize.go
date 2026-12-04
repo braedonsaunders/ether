@@ -206,15 +206,30 @@ func (a *App) wireCatalogueSources() {
 		return
 	}
 	appCtx, stopSyncs := context.WithCancel(context.Background())
-	a.closers = append(a.closers, stopSyncs)
-	a.arrEvents = make(chan queuedArrEvent, 64)
-	go a.drainArrEvents(appCtx)
 	slots := make(chan struct{}, catalogueSyncSlots)
 	type sourceFailure struct {
 		at  time.Time
 		err error
 	}
 	var mu sync.Mutex
+	var background backgroundGroup
+	startSync := func(run func()) bool {
+		mu.Lock()
+		defer mu.Unlock()
+		if appCtx.Err() != nil {
+			return false
+		}
+		background.start(run)
+		return true
+	}
+	a.arrEvents = make(chan queuedArrEvent, 64)
+	background.start(func() { a.drainArrEvents(appCtx) })
+	a.closers = append(a.closers, func() {
+		mu.Lock()
+		stopSyncs()
+		mu.Unlock()
+		background.Wait()
+	})
 	failures := map[string]sourceFailure{}
 	type sourceSync struct {
 		done chan struct{}
@@ -367,11 +382,17 @@ func (a *App) wireCatalogueSources() {
 					mu.Unlock()
 				}
 				if firstLoad && !force {
-					go func() {
+					if !startSync(func() {
 						syncCtx, cancel := context.WithTimeout(appCtx, 10*time.Minute)
 						defer cancel()
 						run(syncCtx)
-					}()
+					}) {
+						mu.Lock()
+						op.err = appCtx.Err()
+						delete(inflight, id)
+						close(op.done)
+						mu.Unlock()
+					}
 				} else {
 					run(ctx)
 					return op.err
@@ -405,8 +426,8 @@ func (a *App) wireCatalogueSources() {
 			}
 		}
 		for _, id := range ids {
-			if err := ctx.Err(); err != nil {
-				return err
+			if ctx.Err() != nil {
+				break
 			}
 			if !materializedCatalogueSource(id) {
 				result(nil)
@@ -426,8 +447,8 @@ func (a *App) wireCatalogueSources() {
 				refreshed, limit = readState(resolveCtx, id)
 			}
 			cancel()
-			if err := ctx.Err(); err != nil {
-				return err
+			if ctx.Err() != nil {
+				break
 			}
 			if err != nil {
 				recordError(ctx, id, err, true)
@@ -441,11 +462,11 @@ func (a *App) wireCatalogueSources() {
 			if !force && refreshed > 0 && id != string(core.MetadataTVDB) {
 				// Stale but synced before: serve what is stored and refresh
 				// in the background.
-				bg, bgCancel := context.WithTimeout(appCtx, 10*time.Minute)
-				go func() {
+				startSync(func() {
+					bg, bgCancel := context.WithTimeout(appCtx, 10*time.Minute)
 					defer bgCancel()
 					_ = syncSource(bg, id, ref, false, false)
-				}()
+				})
 				result(nil)
 				continue
 			}
@@ -463,6 +484,9 @@ func (a *App) wireCatalogueSources() {
 			}()
 		}
 		wg.Wait()
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if firstErr != nil && succeeded == 0 {
 			return firstErr
 		}

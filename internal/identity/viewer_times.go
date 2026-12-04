@@ -26,11 +26,12 @@ const activityInterval = 5 * time.Minute
 // ViewerTimes stores observed events, rather than inferring them from grants.
 // Its activity throttle is local; the database update is monotonic across nodes.
 type ViewerTimes struct {
-	db       *sql.DB
-	now      func() time.Time
-	mu       sync.Mutex
-	recent   map[int64]int64
-	inFlight chan struct{}
+	db         *sql.DB
+	now        func() time.Time
+	mu         sync.Mutex
+	recent     map[int64]int64
+	inFlight   chan struct{}
+	background *backgroundWrites
 }
 
 func NewViewerTimes(db *sql.DB, now func() time.Time) (*ViewerTimes, error) {
@@ -40,7 +41,7 @@ func NewViewerTimes(db *sql.DB, now func() time.Time) (*ViewerTimes, error) {
 	if now == nil {
 		now = time.Now
 	}
-	return &ViewerTimes{db: db, now: now, recent: make(map[int64]int64), inFlight: make(chan struct{}, 32)}, nil
+	return &ViewerTimes{db: db, now: now, recent: make(map[int64]int64), inFlight: make(chan struct{}, 32), background: backgroundFor(db)}, nil
 }
 
 func recordLogin(ctx context.Context, tx *sql.Tx, viewerID, at int64) error {
@@ -116,12 +117,14 @@ func (s *ViewerTimes) observeAsync(viewerID int64) {
 		<-s.inFlight
 		return
 	}
-	go func() {
+	if !s.background.start(func() {
 		defer func() { <-s.inFlight }()
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		_ = s.writeObservation(ctx, viewerID, at, previous)
-	}()
+	}) {
+		<-s.inFlight
+	}
 }
 
 func (s *ViewerTimes) reserveObservation(viewerID int64) (at, previous int64, err error) {

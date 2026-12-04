@@ -612,6 +612,7 @@ func New(ctx context.Context, opts Options) (_ *App, err error) {
 		phaseStart = time.Now()
 	}
 	a.closers = append(a.closers, func() { a.db.Close() })
+	a.closers = append(a.closers, identity.TrackBackgroundWrites(a.db))
 	// The rest of construction writes through the gate in startup steps
 	// (restored-dump import, credential sealing, seeding). Hold the gate
 	// in maintenance mode until New returns so anything already writing
@@ -1262,6 +1263,9 @@ func (a *App) housekeeping(ctx context.Context) {
 // Close releases every component in reverse order of construction.
 func (a *App) Close() {
 	a.closeOnce.Do(func() {
+		if a.streamRT != nil {
+			a.streamRT.closeDashboard()
+		}
 		a.familyMu.Lock()
 		a.familyClosed = true
 		a.familyMu.Unlock()
