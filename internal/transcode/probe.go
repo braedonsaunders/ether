@@ -50,7 +50,7 @@ func httpInputArgs(input string, reconnect bool) []string {
 }
 
 func probeArgsMode(input string, a probeAttempt, live bool) []string {
-	args := []string{"-hide_banner", "-v", "warning", "-print_format", "json", "-show_format", "-show_streams", "-show_chapters", "-show_data",
+	args := []string{"-hide_banner", "-v", "level+warning", "-print_format", "json", "-show_format", "-show_streams", "-show_chapters", "-show_data",
 		"-probesize", strconv.FormatInt(a.probesize, 10),
 		"-analyzeduration", strconv.FormatInt(a.analyzeDuration.Microseconds(), 10),
 	}
@@ -85,10 +85,11 @@ func probeMode(ctx context.Context, r Runner, ffprobe, input string, live bool) 
 			lastErr = err
 			continue
 		}
-		// Preserve an observed duration if a subsequent pass finds more
-		// stream details but omits that same source's container duration.
+		// Preserve the prior duration and its provenance if a subsequent
+		// pass finds more stream details but omits the duration.
 		if info.Duration <= 0 && best != nil && best.Duration > 0 {
 			info.Duration = best.Duration
+			info.DurationEstimated = best.DurationEstimated
 		}
 		best = info
 		if probeCompleteMode(info, live) {
@@ -115,13 +116,38 @@ func probeOnceMode(ctx context.Context, r Runner, ffprobe, input string, a probe
 		return nil, ctx.Err()
 	}
 	if err != nil {
-		return nil, fmt.Errorf("transcode: ffprobe: %w: %s", err, tail(stderr.String(), 400))
+		return nil, fmt.Errorf("transcode: ffprobe: %w: %s", err, probeErrorTail(stderr.String()))
 	}
 	// ffprobe puts libavformat's bitrate estimate in format.duration, the
 	// same field it uses for a duration read from the media. The warning is
 	// the only indication in this output that the value came from bitrate.
-	estimatedDuration := bytes.Contains(stderr.Bytes(), []byte("Estimating duration from bitrate, this may be inaccurate"))
-	return parseProbe(stdout.Bytes(), estimatedDuration)
+	info, err := ParseProbe(stdout.Bytes())
+	if err != nil {
+		return nil, err
+	}
+	info.DurationEstimated = info.Duration > 0 && bytes.Contains(stderr.Bytes(), []byte("Estimating duration from bitrate, this may be inaccurate"))
+	return info, nil
+}
+
+// Keep probe failures at error severity even though probing also reads warnings
+// for duration provenance. FFmpeg prints the level after any context prefix.
+func probeErrorTail(log string) string {
+	var errors strings.Builder
+	for line := range strings.SplitSeq(log, "\n") {
+		prefix := ""
+		if label, rest, ok := strings.Cut(line, "] "); ok && strings.HasPrefix(label, "[") && strings.Contains(label, " @ ") {
+			prefix, line = label+"] ", rest
+		}
+		level, message, _ := strings.Cut(line, "] ")
+		switch level {
+		case "[warning":
+			continue
+		case "[error", "[fatal", "[panic":
+			line = message
+		}
+		errors.WriteString(prefix + line + "\n")
+	}
+	return tail(errors.String(), 400)
 }
 
 func probeCompleteMode(m *core.MediaInfo, live bool) bool {
@@ -212,10 +238,6 @@ type ffprobeFormat struct {
 // ParseProbe maps ffprobe -print_format json -show_format -show_streams
 // output to MediaInfo.
 func ParseProbe(b []byte) (*core.MediaInfo, error) {
-	return parseProbe(b, false)
-}
-
-func parseProbe(b []byte, estimatedDuration bool) (*core.MediaInfo, error) {
 	var out ffprobeOutput
 	if err := json.Unmarshal(b, &out); err != nil {
 		return nil, fmt.Errorf("transcode: parse ffprobe json: %w", err)
@@ -226,11 +248,9 @@ func parseProbe(b []byte, estimatedDuration bool) (*core.MediaInfo, error) {
 	m := &core.MediaInfo{
 		Container:      NormalizeContainer(out.Format.FormatName),
 		ChaptersProbed: true,
+		Duration:       parseSeconds(out.Format.Duration),
 		Size:           atoi64(out.Format.Size),
 		BitrateKbps:    probeKbps(atoi64(out.Format.BitRate)),
-	}
-	if !estimatedDuration {
-		m.Duration = parseSeconds(out.Format.Duration)
 	}
 	for _, c := range out.Chapters {
 		start, e1 := strconv.ParseFloat(c.Start, 64)

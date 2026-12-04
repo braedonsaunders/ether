@@ -1426,6 +1426,7 @@ func (m *Manager) probeGenerationFile(ctx context.Context, s *session, res *core
 		// An estimated catalogue runtime is not a container duration. A
 		// guessed end can make part of a longer release unseekable.
 		mi.Duration = 0
+		mi.DurationEstimated = false
 	default:
 		mi = core.CloneMediaInfo(*info)
 	}
@@ -1450,7 +1451,7 @@ func (m *Manager) probeGenerationFile(ctx context.Context, s *session, res *core
 	rt := runtimeTrackerFrom(ctx)
 	effTitle := m.titleWithEffectiveRuntime(s.title)
 	holdRuntimeFallback := false
-	if !mi.Estimated && mi.Duration > 0 && effTitle != nil && !knownDisc && !(s.ident.discNavigation && s.isKind()) {
+	if !mi.Estimated && !mi.DurationEstimated && mi.Duration > 0 && effTitle != nil && !knownDisc && !(s.ident.discNavigation && s.isKind()) {
 		mismatch := releaseRuntimeMismatch(effTitle, res.Release, mi.Duration) ||
 			(m.namesakeRequest(ctx, effTitle) && effTitle.Type != core.TypeEpisode &&
 				namesakeDurationMismatch(effTitle.Runtime, mi.Duration))
@@ -1643,6 +1644,7 @@ func (m *Manager) probeMedia(ctx context.Context, g *generation, src core.MediaS
 	applyAuthoredDuration := func(info *core.MediaInfo) *core.MediaInfo {
 		if info != nil && authoredDuration > 0 {
 			info.Duration = authoredDuration
+			info.DurationEstimated = false
 			if info.Size <= 0 {
 				info.Size = src.Size()
 			}

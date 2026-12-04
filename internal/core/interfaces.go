@@ -1151,7 +1151,7 @@ type Chapter struct {
 // ProbeFactsVersion is the generation of facts a probe is expected to carry,
 // including reference frames, descriptive audio handler titles, HEVC decoder-
 // configuration completeness, in-band-only parameter sets, AAC channels,
-// scan and rotation facts, and duration with bitrate estimates removed.
+// scan and rotation facts, and duration provenance.
 // Persisted probes from an older generation are cache misses.
 const ProbeFactsVersion = 11
 
@@ -1162,6 +1162,7 @@ type MediaInfo struct {
 	ChaptersProbed        bool          `json:"chaptersProbed,omitempty"`
 	Container             string        `json:"container"` // mkv, mp4, avi, mpegts
 	Duration              time.Duration `json:"duration"`
+	DurationEstimated     bool          `json:"durationEstimated,omitempty"` // duration inferred from bitrate
 	Size                  int64         `json:"size"`
 	FileSize              int64         `json:"fileSize,omitempty"` // measured or known file bytes, even when stream facts are estimated
 	BitrateKbps           int           `json:"bitrateKbps"`
