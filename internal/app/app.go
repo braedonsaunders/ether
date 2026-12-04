@@ -279,7 +279,7 @@ type App struct {
 	load                *sysload.Sampler // machine load for the Overview
 	playback            *playback.Manager
 	aiolibStore         *aiolib.Store
-	aiolibNZBStore      *aiolib.BlobCacheNZBStore
+	aiolibNZBStore      *aiolib.FileNZBStore
 	aiolibProbeCacher   *aiolib.ProbeCacher
 	aiolibLibrary       *aiolib.Library
 	aiolibValidator     *aiolib.Validator
@@ -986,6 +986,7 @@ func (a *App) Run(ctx context.Context) error {
 	if a.aiolibQueue != nil {
 		background.start(func() {
 			a.cluster.RunAsLeader(ctx, "aio library validation queue", func(ctx context.Context) {
+				a.healAIOLibMissingNZBs(ctx)
 				_ = a.aiolibQueue.Run(ctx)
 			})
 		})
