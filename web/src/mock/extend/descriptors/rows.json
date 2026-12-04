@@ -346,10 +346,10 @@
     "id": "new-releases",
     "owner": "builtin",
     "label": {
-      "source": "New"
+      "source": "New \u0026 Noteworthy"
     },
     "hint": {
-      "source": "The newest released titles in the catalogue."
+      "source": "The newest movies and shows by release date, when enough recent titles match your filters."
     },
     "group": "new",
     "order": 200,
@@ -403,7 +403,7 @@
       "source": "Airing"
     },
     "hint": {
-      "source": "Shows with an episode airing today."
+      "source": "Shows with an episode airing today or this week, if any match the time you choose."
     },
     "group": "new",
     "order": 230,
@@ -457,7 +457,7 @@
       "source": "Recently Added"
     },
     "hint": {
-      "source": "Built by the Plex front end at the top of each library section."
+      "source": "The latest additions to your libraries, if there are any."
     },
     "group": "new",
     "order": 260,
@@ -637,7 +637,7 @@
       "source": "New Seasons of Your Shows"
     },
     "hint": {
-      "source": "Shows the viewer watched that have a new season out they haven't started."
+      "source": "Shows you’re caught up on that have a recent season you haven’t started, if there are any."
     },
     "group": "new",
     "order": 360,
@@ -817,7 +817,7 @@
       "source": "Upcoming"
     },
     "hint": {
-      "source": "Films coming soon to cinemas and streaming, a few months ahead."
+      "source": "Movies coming to cinemas or streaming in the next few months, if any match your filters."
     },
     "group": "new",
     "order": 460,
@@ -871,7 +871,7 @@
       "source": "Newly available movies"
     },
     "hint": {
-      "source": "Titles that just became playable here."
+      "source": "Movies that became playable on this server in the time you choose, newest first, if any are still available."
     },
     "group": "new",
     "order": 490,
@@ -889,7 +889,7 @@
       "source": "Newly available episodes"
     },
     "hint": {
-      "source": "Titles that just became playable here."
+      "source": "Episodes that became playable on this server in the time you choose, newest first, if any are still available."
     },
     "group": "new",
     "order": 500,
