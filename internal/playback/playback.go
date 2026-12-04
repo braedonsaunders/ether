@@ -1612,7 +1612,7 @@ func (m *Manager) matchVersionSwitchSource(candidate *session, g *generation, id
 		return nil
 	}
 	current := active.snapshot(m.now())
-	if current.SourceReleaseID() != g.releaseID() || current.SegmentStart != segmentStart(candidate.title, g.res.Release, g.infoSnapshot().Duration) {
+	if current.SourceReleaseID() != g.releaseID() || current.SegmentStart != segmentStart(candidate.title, g.res.Release, g.src, g.infoSnapshot().Duration) {
 		return nil
 	}
 	revision := core.SourceRevision(current)

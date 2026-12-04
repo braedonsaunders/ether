@@ -1452,7 +1452,7 @@ func (m *Manager) probeGenerationFile(ctx context.Context, s *session, res *core
 	effTitle := m.titleWithEffectiveRuntime(s.title)
 	holdRuntimeFallback := false
 	if !mi.Estimated && !mi.DurationEstimated && mi.Duration > 0 && effTitle != nil && !knownDisc && !(s.ident.discNavigation && s.isKind()) {
-		mismatch := releaseRuntimeMismatch(effTitle, res.Release, mi.Duration) ||
+		mismatch := releaseRuntimeMismatch(effTitle, res.Release, src.Name(), mi.Duration) ||
 			(m.namesakeRequest(ctx, effTitle) && effTitle.Type != core.TypeEpisode &&
 				namesakeDurationMismatch(effTitle.Runtime, mi.Duration))
 		if mismatch && fileRetry < maxRuntimeFileRetries && res.Release.Protocol == core.ProtocolUsenet {
@@ -1488,7 +1488,7 @@ func (m *Manager) probeGenerationFile(ctx context.Context, s *session, res *core
 				rt.observeMatch(res.Release, mi.Duration)
 			}
 		} else if rt != nil {
-			decision, consensusDur, disagree := rt.observeMismatch(res.Release, mi.Duration, runtimeConsensusEligible(effTitle, res.Release, mi.Duration))
+			decision, consensusDur, disagree := rt.observeMismatch(res.Release, mi.Duration, runtimeConsensusEligible(effTitle, res.Release, src.Name(), mi.Duration))
 			switch decision {
 			case runtimeAcceptLive:
 				m.recordConsensusRuntime(ctx, s.title, consensusDur)

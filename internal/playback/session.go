@@ -652,7 +652,7 @@ func (s *session) snapshot(now time.Time) *core.PlaySession {
 		ps.Source = g.src
 		ps.Info = g.infoSnapshot()
 		ps.AudioFallback = g.audioFallback
-		ps.SegmentStart = segmentStart(s.title, res.Release, ps.Info.Duration)
+		ps.SegmentStart = segmentStart(s.title, res.Release, g.src, ps.Info.Duration)
 		ps.Origin = sourceOrigin(g.src, res.Release)
 		ps.SourceIndexer = res.Release.Indexer
 	}
