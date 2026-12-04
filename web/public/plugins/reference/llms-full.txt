@@ -2886,6 +2886,62 @@ id?, payload?}`. Receivers accept only the message types for their direction.
   integer `seq` within the join, and use the declared `button` label and
   boolean `down` or the axis fields above.
 
+#### Automatic resume
+
+A launch plan can opt in with `resume: {format, compatibilityKey, maxStateBytes}`.
+The format identifies the runtime's state format. The compatibility key identifies
+a build and item that can restore those bytes. Both are nonempty plain strings up
+to 128 UTF-8 bytes. The state limit is at most 32 MiB. The launch response
+advertises `supportsSuspend: true`. The plugin exposes the scoped URLs it uses in
+its opaque descriptor. Renew those URLs with the ordinary launch renewal flow.
+
+The same viewer and title share a single committed checkpoint across devices.
+These routes are relative to the launch ticket and separate from ordinary
+storage. Requests omit credentials and use the player ticket.
+
+- `GET resume` returns `{generation, format, compatibilityKey, savedAt,
+  deviceName?}` and an `ETag`, or 404 before the first commit. `savedAt` is
+  RFC 3339 and assigned by Ether at commit. A generation is a 32-character
+  lowercase hexadecimal string.
+- `GET resume/state` requires the committed `If-Match` ETag and returns
+  `application/octet-stream`. Ether returns 412 for a stale revision and 409
+  for a state incompatible with this launch. The player falls back to
+  ordinary startup with a brief notice if the state cannot load.
+- `PUT resume/staging/{generation}` takes multipart form data with a JSON
+  `metadata` part (`{format, compatibilityKey, deviceName?}`), a binary
+  `state` part, and an optional JPEG `thumbnail` part of at most 256 KiB and
+  640×360 pixels. Device names are plain text of up to 80 Unicode characters.
+  The state declarations must match the ticket. Success returns 204 and leaves
+  the committed state available. Keep at most one staged generation.
+- `POST resume/commit` takes JSON `{generation}` with `If-Match` for the
+  old revision or `If-None-Match: *` for the first. Success returns 204 and
+  the new ETag. Repeating a commit of the already committed generation
+  returns the same ETag. A stale precondition returns 412 and preserves the
+  committed checkpoint. Ether publishes state and thumbnail together.
+
+A Vela title can expose `clientLaunch: {version: 1, resume?: {savedAt,
+deviceName?, thumbnail?}}`. The thumbnail is one ordinary authenticated
+`ArtworkRef` with kind `resume`. The host can show titles with committed
+checkpoints in its existing Home rows. On title launch, `init` may include
+`resumeMode: "resume" | "restart"` (default `resume`) and optional
+`deviceName`. Restore before revealing the runtime's first visible frame.
+Starting over keeps the saved checkpoint until the new session commits one.
+
+If `supportsSuspend` is present, the embedder sends `suspend` with
+`{reason, close}`; reasons are `quit`, `back`, `background`, `hidden`, or
+`pagehide`. For a regular suspend, the player checkpoints and flushes its
+other persistent data, then answers with `ack` or `error`. `close: true`
+closes the player. Otherwise the player pauses and accepts `resume`.
+An embedder can leave after a bounded wait for the acknowledgement. On
+`pagehide`, only the small commit of a successfully staged generation may
+use keepalive. While active, checkpoint changed state at least every 60
+seconds and before ticket expiry. Skip a checkpoint while the previous one
+is in flight. An interrupted or failed checkpoint leaves the last committed
+generation usable. The player may emit `notice` with
+`{code: "resume_incompatible" | "checkpoint_failed", message}` for a quiet
+plain-text status message. The host uses the title's resume mode to show
+resuming progress while the player initializes.
+
 
 ## Source: docs/plugin-screens.md
 
@@ -2920,6 +2976,26 @@ published for browsing, title pages, search and launches.
 
 If the library is missing, unpublished or inaccessible to the viewer, Ether
 omits `library` and the screen remains a standalone navigation entry.
+
+## Viewer-scoped history
+
+A hosted plugin can use a `from: "plugin", scope: "viewer"` source to
+show the current viewer's activity from that plugin. Declare
+`ether.permissions.viewers.watch_history: "own_items"` and call
+`ether.viewers.history(viewerId, limit, offset)`, using the authenticated
+`X-Ether-Viewer` header on the screen source request. This revocable
+permission requires no list of viewer grants. The call returns an array
+whose entries have `id` (the kind's external item ID), `kind`, `level`, and
+`watchedAt` (an RFC 3339 timestamp). Return a `$item` envelope using that
+`kind` and `id` to project a viewer-authorized title card.
+
+Each visible item appears once, ordered by the most recent player launch,
+watch position or committed automatic resume checkpoint. Continue playing
+uses the same order for client-launch titles. Loading a ticket for prefetch
+and staging a checkpoint do not record activity. Client-launch activity is
+only exposed through this scoped plugin history and Continue playing. It
+does not write media watch positions, watched flags, or scrobble events.
+Other watch-history permission levels and their response shape are unchanged.
 
 
 ## Source: internal/config/plugins.go#OfficialCatalogueURL
@@ -7229,7 +7305,7 @@ type Permissions struct {
 | Field | Go type | Wire presence | Description |
 |---|---|---|---|
 | `identity` | `string` | may be omitted (see validation for conditions) | none\|granted_viewers\|all |
-| `watch_history` | `string` | may be omitted (see validation for conditions) | none\|granted_viewers\|all |
+| `watch_history` | `string` | may be omitted (see validation for conditions) | none\|own_items\|granted_viewers\|all |
 | `write_watch_state` | `string` | may be omitted (see validation for conditions) | none\|granted_viewers |
 
 
@@ -7239,7 +7315,7 @@ type Permissions struct {
 // ViewerPerms holds the three viewer permission levels.
 type ViewerPerms struct {
 	Identity        string `json:"identity,omitempty" yaml:"identity,omitempty"`                   // none|granted_viewers|all
-	WatchHistory    string `json:"watch_history,omitempty" yaml:"watch_history,omitempty"`         // none|granted_viewers|all
+	WatchHistory    string `json:"watch_history,omitempty" yaml:"watch_history,omitempty"`         // none|own_items|granted_viewers|all
 	WriteWatchState string `json:"write_watch_state,omitempty" yaml:"write_watch_state,omitempty"` // none|granted_viewers
 }
 ``````
@@ -9571,7 +9647,8 @@ type Host interface {
 	CatalogSearch(ctx context.Context, query string, limit, offset int) (json.RawMessage, error)
 	CatalogGet(ctx context.Context, id string) (json.RawMessage, error)
 
-	// ViewerHistory needs viewers.watch_history for that viewer.
+	// ViewerHistory needs viewers.watch_history for that viewer. With own_items,
+	// it returns only visible items of the calling plugin, in an authenticated viewer-scoped screen source.
 	ViewerGranted(ctx context.Context) (json.RawMessage, error)
 	ViewerHistory(ctx context.Context, viewerID int64, limit, offset int) (json.RawMessage, error)
 	// SetWatchState needs viewers.write_watch_state for the requested viewer.
@@ -10878,7 +10955,7 @@ func PermissionSheet(man Manifest) (lines []string, needsViewers, needsFolders b
 		needsViewers = needsViewers || normLevel(p.Viewers.Identity) == "granted_viewers"
 	}
 	if normLevel(p.Viewers.WatchHistory) != "none" {
-		lines = append(lines, "Reads watch history")
+		lines = append(lines, watchHistoryDescription(p.Viewers.WatchHistory))
 		needsViewers = needsViewers || normLevel(p.Viewers.WatchHistory) == "granted_viewers"
 	}
 	if normLevel(p.Viewers.WriteWatchState) != "none" {
@@ -11021,8 +11098,9 @@ func (m *Manager) permissionDiff(cur, next Manifest) []string {
 	if raised(a.Viewers.Identity, b.Viewers.Identity) {
 		added = append(added, "Sees who is watching (viewers you choose)")
 	}
-	if raised(a.Viewers.WatchHistory, b.Viewers.WatchHistory) {
-		added = append(added, "Reads watch history")
+	historyLevel := map[string]int{"own_items": 1, "granted_viewers": 2, "all": 3}
+	if historyLevel[normLevel(b.Viewers.WatchHistory)] > historyLevel[normLevel(a.Viewers.WatchHistory)] {
+		added = append(added, watchHistoryDescription(b.Viewers.WatchHistory))
 	}
 	if raised(a.Viewers.WriteWatchState, b.Viewers.WriteWatchState) {
 		added = append(added, "Marks titles watched")
@@ -11272,6 +11350,17 @@ func runtimeLimitDiff(cur, next *RuntimeLimits) []string {
 		}
 	}
 	return added
+}
+``````
+
+## Source: internal/plugins/descriptors.go#watchHistoryDescription
+
+``````
+func watchHistoryDescription(level string) string {
+	if normLevel(level) == "own_items" {
+		return "See what each viewer recently played from this plugin"
+	}
+	return "Reads watch history"
 }
 ``````
 
@@ -13909,7 +13998,8 @@ func (h *host) ViewerGranted(ctx context.Context) (json.RawMessage, error) {
 		return nil, err
 	}
 	p := r.Manifest.Ether.Permissions.Viewers
-	allowed := (!g.revoked("viewers.watch_history") && normLevel(p.WatchHistory) != "none") || (!g.revoked("viewers.identity") && normLevel(p.Identity) != "none")
+	history := normLevel(p.WatchHistory)
+	allowed := (!g.revoked("viewers.watch_history") && (history == "all" || history == "granted_viewers")) || (!g.revoked("viewers.identity") && normLevel(p.Identity) != "none")
 	if !allowed || len(g.Viewers) == 0 {
 		return json.RawMessage(`[]`), nil
 	}
@@ -13928,15 +14018,19 @@ func (h *host) ViewerHistory(ctx context.Context, viewerID int64, limit, offset 
 	if err != nil {
 		return nil, err
 	}
-	if err := h.deny(r, g, "viewers.watch_history", normLevel(r.Manifest.Ether.Permissions.Viewers.WatchHistory),
+	level := normLevel(r.Manifest.Ether.Permissions.Viewers.WatchHistory)
+	if limit <= 0 || limit > 200 {
+		limit = 200
+	}
+	if level == "own_items" {
+		return h.ownItemHistory(ctx, r, g, viewerID, limit, offset)
+	}
+	if err := h.deny(r, g, "viewers.watch_history", level,
 		func(l string) bool { return viewerOK(g, l, viewerID) }); err != nil {
 		return nil, err
 	}
 	if h.m.deps.Backends.ViewerHistory == nil {
 		return nil, ErrUnavailable
-	}
-	if limit <= 0 || limit > 200 {
-		limit = 200
 	}
 	return h.m.deps.Backends.ViewerHistory(ctx, viewerID, limit, offset)
 }
@@ -28398,7 +28492,7 @@ func validatePermissions(p Permissions, add func(string, string)) {
 	level("ether.permissions.storage", normLevel(string(p.Storage)), "none", "durable")
 	level("ether.permissions.media", normLevel(p.Media), "none", "probe")
 	level("ether.permissions.viewers.identity", normLevel(p.Viewers.Identity), "none", "granted_viewers", "all")
-	level("ether.permissions.viewers.watch_history", normLevel(p.Viewers.WatchHistory), "none", "granted_viewers", "all")
+	level("ether.permissions.viewers.watch_history", normLevel(p.Viewers.WatchHistory), "none", "own_items", "granted_viewers", "all")
 	level("ether.permissions.viewers.write_watch_state", normLevel(p.Viewers.WriteWatchState), "none", "granted_viewers")
 	for i, s := range p.Secrets {
 		if !keyRe.MatchString(s) {
@@ -37139,7 +37233,7 @@ globalThis.ether = (() => {
             fetchToCache: (req) => call("http.fetchToCache", [req]) },
     catalog: { search: (q) => call("catalog.search", [q]), get: (id) => call("catalog.get", [id]) },
     addon: { get: (route) => call("addon.get", [route]) },
-    viewers: { granted: () => call("viewers.granted", []), history: (id, page) => call("viewers.history", [id, page == null ? 0 : page]),
+    viewers: { granted: () => call("viewers.granted", []), history: (id, limit, offset) => call("viewers.history", [id, limit == null ? 0 : limit, offset == null ? 0 : offset]),
                setWatchState: (v, titleId, watched) => call("viewers.setWatchState",
                  typeof v === "object" && v !== null ? [v.viewerId, v.titleId, v.watched] : [v, titleId, watched]) },
     collections: { upsert: (c) => call("collections.upsert", [c]) },
@@ -40819,7 +40913,7 @@ func (p *Plugin) CallDetailed(ctx context.Context, req Request) (resp Response, 
 | `ether.permissions.storage` | `any` | false | {"description":"Keep up to 1 GiB of durable blobs per plugin. Durable blobs are removed by cache.delete or plugin uninstall.","enum":["none","durable"]} |
 | `ether.permissions.viewers` | `object` | false | {} |
 | `ether.permissions.viewers.identity` | `any` | false | {"enum":["none","granted_viewers","all"]} |
-| `ether.permissions.viewers.watch_history` | `any` | false | {"enum":["none","granted_viewers","all"]} |
+| `ether.permissions.viewers.watch_history` | `any` | false | {"enum":["none","own_items","granted_viewers","all"]} |
 | `ether.permissions.viewers.write_watch_state` | `any` | false | {"enum":["none","granted_viewers"]} |
 | `ether.protocol` | `any` | true | {"const":1} |
 | `ether.repo` | `string` | false | {} |
@@ -43054,6 +43148,7 @@ func (p *Plugin) CallDetailed(ctx context.Context, req Request) (resp Response, 
                 "watch_history": {
                   "enum": [
                     "none",
+                    "own_items",
                     "granted_viewers",
                     "all"
                   ]
@@ -82994,7 +83089,7 @@ export interface ScheduleEntry {
 
 export interface ViewerPermissions {
   identity?: "none" | "granted_viewers" | "all";
-  watch_history?: "none" | "granted_viewers" | "all";
+  watch_history?: "none" | "own_items" | "granted_viewers" | "all";
   write_watch_state?: "none" | "granted_viewers";
 }
 
