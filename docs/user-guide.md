@@ -2039,11 +2039,20 @@ unrated titles every ten minutes so your provider quota stays mostly for
 badges. The title inspector shows where each rating came from.
 
 Library collections and discovery rows are independent. A new install creates
-no collections. Add them from **Collections › Templates**, one at a time or as a
-bundle: **Movie genres**, **TV networks** and **Movie studios** build one
-collection per genre, network or studio from your local catalogue, and the
-setup wizard offers the same bundles. Collections an earlier version created
-stay as you left them, and applying a bundle skips them. Use the
+no collections. On **Collections**, search or filter by status to narrow the
+library list. Select a collection to see its preview. The **Templates** button
+in the header opens a page where you can search by name or description and
+filter by category. Matching templates appear under their bundles or in
+**More templates**.
+
+Open a template card to see a sample of matching titles, then select **Use
+template** to edit and save a collection. **Preview bundle** shows what Ether
+would create or skip. **Apply bundle** adds the entire bundle after you confirm,
+even when a filter shows only some of its templates. Bundles like **Movie
+genres**, **TV networks** and **Movie studios** build one collection per genre,
+network or studio from your local catalogue. The setup wizard offers the same
+bundles. Applying a bundle skips collections already created from its templates.
+Use the
 collection editor to change rules, artwork, audience, or publication targets:
 **Collection only**, **Discovery rows**, or **Both**. Shipped trending and other
 feed sources stay available for rows but no longer clutter Plex's Collections tab.

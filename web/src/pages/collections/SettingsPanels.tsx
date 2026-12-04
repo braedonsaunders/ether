@@ -458,11 +458,13 @@ export function ArtworkPreview({
   items,
   className,
   size = "md",
+  showTitle = true,
 }: {
   spec: CollectionSpec;
   items: TitleCard[];
   className?: string;
   size?: "sm" | "md";
+  showTitle?: boolean;
 }) {
   const posters = items.filter((i) => i.poster);
   const mode =
@@ -519,7 +521,7 @@ export function ArtworkPreview({
           eager
         />
       )}
-      {mode !== "tmdb" && mode !== "custom" ? (
+      {(showTitle || !items.length) && mode !== "tmdb" && mode !== "custom" ? (
         <div
           className={cn(
             "scrim-bottom absolute inset-x-0 bottom-0",

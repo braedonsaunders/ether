@@ -153,8 +153,8 @@ function resolveBuiltinSubparts(
     }
     case "collections": {
       if (tab === "new") return [t("New collection")];
-      if (tab) return [t("Edit collection")];
-      return query.get("tab") === "templates" ? [t("Templates")] : [];
+      if (tab === "templates") return [t("Templates")];
+      return tab ? [t("Edit collection")] : [];
     }
     case "livetv": {
       if (tab === "library") return [t("Library")];

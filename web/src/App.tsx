@@ -106,6 +106,7 @@ import { studioBackLink } from "./pages/collections/links";
 
 const loadRecommendations = () => import("./pages/recommendations/Recommendations");
 const CollectionsGallery = lazy(() => import("./pages/collections/Gallery"));
+const CollectionTemplates = lazy(() => import("./pages/collections/Templates"));
 const CollectionEditor = lazy(() => import("./pages/collections/Editor"));
 const Recommendations = lazy(loadRecommendations);
 const ViewersList = lazy(() => import("./pages/viewers/ViewersList"));
@@ -358,10 +359,16 @@ function versionLabel(v: string): string {
 function CollectionsLayout() {
   const location = useLocation();
   const navigate = useNavigate();
-  const editing = location.pathname.replace(/\/$/, "") !== "/collections";
+  const path = location.pathname.replace(/\/$/, "");
+  const editing = path !== "/collections" && path !== "/collections/templates";
+  const templates =
+    path === "/collections/templates" || (editing && location.state?.fromTemplates === true);
   const browseSearch = useRef(editing ? "" : location.search);
-  if (!editing) browseSearch.current = location.search;
-  const outlet = useOutlet({ close: () => navigate(`/collections${browseSearch.current}`) });
+  if (path === "/collections") browseSearch.current = location.search;
+  const outlet = useOutlet({
+    close: () =>
+      navigate(templates ? "/collections/templates" : `/collections${browseSearch.current}`),
+  });
   return (
     <>
       <div
@@ -369,10 +376,14 @@ function CollectionsLayout() {
         inert={editing}
         className="flex min-h-0 flex-1 flex-col"
       >
-        <CollectionsGallery
-          browseSearch={editing ? browseSearch.current : undefined}
-          active={!editing}
-        />
+        {templates ? (
+          <CollectionTemplates active={!editing} />
+        ) : (
+          <CollectionsGallery
+            browseSearch={editing ? browseSearch.current : undefined}
+            active={!editing}
+          />
+        )}
       </div>
       {outlet}
     </>
@@ -432,6 +443,7 @@ const BUILTIN_PAGES: Record<
     element: <CollectionsLayout />,
     children: (
       <>
+        <Route path="templates" element={<></>} />
         <Route path="new" element={<CollectionDrawer fresh />} />
         <Route path=":id" element={<CollectionDrawer />} />
       </>

@@ -45,7 +45,7 @@ describe("resolveRouteTitle", () => {
     );
     expect(titleFor("/libraries/1/rules")).toBe("Libraries · Rules — Home");
     expect(titleFor("/collections")).toBe("Collections — Home");
-    expect(titleFor("/collections", "?tab=templates")).toBe("Collections · Templates — Home");
+    expect(titleFor("/collections/templates")).toBe("Collections · Templates — Home");
     expect(titleFor("/collections/new")).toBe("Collections · New collection — Home");
     expect(titleFor("/collections/42")).toBe("Collections · Edit collection — Home");
     expect(titleFor("/recommendations")).toBe("Recommendations — Home");

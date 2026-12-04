@@ -323,18 +323,19 @@ describe("Collection Studio gallery", () => {
     fireEvent.click(screen.getByRole("button", { name: "Collection status" }));
     fireEvent.click(await screen.findByRole("menuitemradio", { name: "Drafts" }));
     expect(
-      await screen.findByRole("heading", { name: "Family Movie Night" }, WAIT),
+      await screen.findByRole("heading", { name: "Edge of Your Seat" }, WAIT),
     ).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Preview Edge of Your Seat" })).toBeNull();
     fireEvent.change(screen.getByRole("searchbox", { name: "Search collections" }), {
       target: { value: "no such collection" },
     });
-    expect(await screen.findByRole("heading", { name: "No matches" }, WAIT)).toBeInTheDocument();
+    expect(await screen.findByText("No collections to show.", {}, WAIT)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Preview Family Movie Night" })).toBeNull();
     fireEvent.change(screen.getByRole("searchbox", { name: "Search collections" }), {
       target: { value: "" },
     });
     expect(
-      await screen.findByRole("heading", { name: "Family Movie Night" }, WAIT),
+      await screen.findByRole("heading", { name: "Edge of Your Seat" }, WAIT),
     ).toBeInTheDocument();
   });
 
@@ -389,8 +390,7 @@ describe("Collection Studio gallery", () => {
     expect(
       await screen.findByRole("heading", { name: "Edge of Your Seat" }, WAIT),
     ).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Collection views" }));
-    fireEvent.click(screen.getByRole("menuitemradio", { name: /Templates/ }));
+    fireEvent.click(screen.getByRole("link", { name: "Templates" }));
     fireEvent.click(
       await screen.findByRole("button", { name: "Preview template Hidden Gems" }, WAIT),
     );
