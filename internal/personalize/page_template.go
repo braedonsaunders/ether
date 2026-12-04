@@ -17,7 +17,7 @@ type templateRow struct {
 
 // Default rows per surface, in the order they're offered. Continue Watching
 // is pinned first; every other row is Auto, so Ether chooses per viewer which
-// of them show and where, and the rest wait In rotation.
+// of them show and where. The console preview also lists rows waiting to show.
 var (
 	trendingWeek = templateRow{kind: KindTrending, params: map[string]string{"window": "week"}, name: "Trending This Week"}
 

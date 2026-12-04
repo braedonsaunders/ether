@@ -708,8 +708,7 @@ export function createPagesMock(deps: Deps) {
       (key === "home" ? 10 : 8);
     const pageLib = libOf(key);
     const names = new Map(deps.viewers().map((v) => [v.id, v.title]));
-    const out: PreviewRow[] = [];
-    const notShown: PagePreview["notShown"] = [];
+    const ghosts: PreviewRow[] = [];
     const pinned: { pos: number; rows: PreviewRow[] }[] = [];
     const shown: PreviewRow[][] = [];
     const auto: PreviewRow[][] = [];
@@ -721,43 +720,51 @@ export function createPagesMock(deps: Deps) {
         placement: o?.placement ?? base.placement,
       };
       const pl = r.placement;
-      const title = titleFor(r, undefined, key);
+      const info = sourceInfo(r.source.kind);
+      const ghost = (hiddenReason: string, hints?: Pick<PreviewRow, "previewAs" | "previewAt">) => {
+        ghosts.push({
+          hubId: `${r.id}~ghost`,
+          rowId: r.id,
+          mode: pl.mode,
+          look: r.look,
+          personal: Boolean(info?.personal),
+          ghost: true,
+          hiddenReason,
+          ...hints,
+          present: { rowId: r.id },
+          title: titleFor(r, undefined, key),
+          kind: r.source.kind,
+          items: [],
+        });
+      };
       if (pl.mode === "hide") {
-        notShown.push({ row: r.id, title, reason: "Hidden on this page" });
+        if (
+          base.placement.mode !== "hide" ||
+          base.placement.audience.mode !== "everyone" ||
+          page.variants?.some((v) => v.rows.some((x) => x.row === r.id))
+        ) {
+          ghost(o ? "Hidden for this viewer" : "Hidden on this page");
+        }
         continue;
       }
       const aud = pl.audience;
-      if (viewer && aud?.mode === "only" && !aud.viewers?.includes(viewer)) {
-        notShown.push({
-          row: r.id,
-          title,
-          reason: `Not for ${names.get(viewer) ?? "this viewer"}`,
-          previewAs: aud.viewers?.[0],
-        });
+      if (aud?.mode === "only" && !aud.viewers?.includes(viewer)) {
+        ghost(
+          viewer
+            ? `Not for ${names.get(viewer) ?? "this viewer"}`
+            : `Only for ${(aud.viewers ?? []).map((v) => names.get(v)).join(", ")}`,
+          { previewAs: aud.viewers?.[0] },
+        );
         continue;
       }
       if (viewer && aud?.mode === "except" && aud.viewers?.includes(viewer)) {
-        notShown.push({
-          row: r.id,
-          title,
-          reason: `Not for ${names.get(viewer) ?? "this viewer"}`,
-        });
-        continue;
-      }
-      if (!viewer && aud?.mode === "only") {
-        notShown.push({
-          row: r.id,
-          title,
-          reason: `Only for ${(aud.viewers ?? []).map((v) => names.get(v)).join(", ")}`,
-          previewAs: aud.viewers?.[0],
-        });
+        ghost(`Not for ${names.get(viewer) ?? "this viewer"}`);
         continue;
       }
       if (pl.devices?.length && !pl.devices.includes(device as never)) {
-        notShown.push({ row: r.id, title, reason: "Not on this device" });
+        ghost("Not on this device");
         continue;
       }
-      const info = sourceInfo(r.source.kind);
       const surface = r.source.kind.startsWith("surface:");
       const scopeLibs = pageLib
         ? [pageLib]
@@ -769,36 +776,15 @@ export function createPagesMock(deps: Deps) {
       const visibleLibs = kid ? scopeLibs.filter((l) => l.id !== KID_HIDDEN_LIBRARY) : scopeLibs;
       const fan = !pageLib && r.scope.perLibrary ? visibleLibs.slice(0, 6) : [undefined];
       if (kid && r.source.kind === "top-rated" && r.name?.includes("Horror")) {
-        notShown.push({
-          row: r.id,
-          title,
-          reason: `Nothing within ${names.get(viewer)}'s ${KID_LIMIT} limit`,
-        });
+        ghost(`Nothing within ${names.get(viewer)}'s ${KID_LIMIT} limit`);
         continue;
       }
       if (!scheduleAllows(pl.when, at)) {
         const when = pl.when ? nextAllowed(pl.when, at) : undefined;
-        notShown.push({
-          row: r.id,
-          title,
-          reason: pl.when?.holidays?.length
-            ? "Shows in its holiday season"
-            : "Scheduled for another time",
-          previewAt: when?.toISOString(),
-        });
-        out.push({
-          hubId: `${r.id}~ghost`,
-          rowId: r.id,
-          mode: pl.mode as never,
-          why: "Scheduled away right now",
-          look: r.look,
-          personal: Boolean(info?.personal),
-          ghost: true,
-          present: { rowId: r.id },
-          title,
-          kind: r.source.kind,
-          items: [],
-        });
+        ghost(
+          pl.when?.holidays?.length ? "Shows in its holiday season" : "Scheduled for another time",
+          { previewAt: when?.toISOString() },
+        );
         continue;
       }
       const built: PreviewRow[] = fan.map((l) => {
@@ -810,7 +796,7 @@ export function createPagesMock(deps: Deps) {
           mode: pl.mode as never,
           why: "",
           note:
-            !info?.personal && !r.look.keepWhole && out.length > 1
+            !info?.personal && !r.look.keepWhole && ghosts.length > 1
               ? "2 skipped (shown above)"
               : undefined,
           look: r.look,
@@ -861,7 +847,6 @@ export function createPagesMock(deps: Deps) {
       }
     }
     // Arrange: pinned blocks at their positions, then shown, then Auto up to the length.
-    const ghosts = out.filter((r) => r.ghost);
     let rows: PreviewRow[] = [];
     if (mode === "curated") rows = shown.flat();
     else {
@@ -918,11 +903,18 @@ export function createPagesMock(deps: Deps) {
       while (order.length) rows.push(...order.shift()!);
     }
     // Ghosts sit where their row would be in the owner's order.
+    const served = [...rows];
     for (const g of ghosts) {
       const idx = page.rows.findIndex((r) => r.id === g.rowId);
       const after = page.rows.slice(idx + 1).map((r) => r.id);
-      const pos = rows.findIndex((r) => r.rowId && after.includes(r.rowId));
-      rows.splice(pos < 0 ? rows.length : pos, 0, g);
+      const pin =
+        variant?.rows.find((r) => r.row === g.rowId)?.placement?.position ??
+        page.rows[idx]?.placement.position;
+      const successor = after.find((id) => served.some((r) => r.rowId === id));
+      const anchor =
+        g.mode === "pinned" && pin ? served[pin - 1] : served.find((r) => r.rowId === successor);
+      const pos = anchor ? rows.indexOf(anchor) : rows.length;
+      rows.splice(pos, 0, g);
     }
     const counted = rows.filter((r) => !r.ghost && !r.present.surface);
     const kidViewer = kid ? deps.viewers().find((v) => v.id === KID) : undefined;
@@ -962,7 +954,6 @@ export function createPagesMock(deps: Deps) {
                 why: "Ether picks a genre per viewer",
               },
             ],
-      notShown,
       access: kidViewer
         ? {
             viewer: kidViewer.id,

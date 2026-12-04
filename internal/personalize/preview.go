@@ -46,8 +46,9 @@ func (e *Engine) PreviewPage(ctx context.Context, viewer *core.User, key core.Pa
 	pl := e.planFor(ctx, user.ID, sectionOfKey(key))
 	library, _, _ := key.Library()
 	libs := e.presentationLibraries(ctx)
-	out := &core.PagePreview{Rows: []core.HomeRow{}, Picks: []core.PreviewPick{}, NotShown: []core.NotShownRow{}, GeneratedAt: e.now(), Context: hc}
-	for _, r := range rows {
+	out := &core.PagePreview{Rows: []core.HomeRow{}, Picks: []core.PreviewPick{}, GeneratedAt: e.now(), Context: hc}
+	var ghosts []core.HomeRow
+	for _, r := range e.withAbsentSurfacePreviews(ctx, rows, pl, user.ID, hc) {
 		switch {
 		case !r.Hidden:
 			if r.Source != core.RowSourcePrecomposed || key != core.PageHome {
@@ -57,11 +58,16 @@ func (e *Engine) PreviewPage(ctx context.Context, viewer *core.User, key core.Pa
 			r.Kind = e.previewSourceKind(r.HubID, r.Kind)
 			out.Rows = append(out.Rows, r)
 		case r.RowID != "":
-			ns := core.NotShownRow{RowID: r.RowID, Title: r.Title, Reason: r.HiddenReason}
-			if rr := pl.byRow[r.RowID]; rr != nil {
-				e.notShownHint(&ns, rr, user, hc)
+			rr := pl.byRow[r.RowID]
+			if rr == nil || removedForEveryone(pl.page, rr.row) {
+				continue
 			}
-			out.NotShown = append(out.NotShown, ns)
+			r.Ghost = true
+			r.Kind = e.previewSourceKind(r.HubID, r.Kind)
+			r.HubID = "preview-ghost:" + r.RowID + ":" + r.HubID
+			r.Items, r.Hub, r.ItemReasons = nil, core.Hub{}, nil
+			notShownHint(&r, rr, hc)
+			ghosts = append(ghosts, r)
 		case r.HiddenCode == "page_full":
 			kind := e.previewSourceKind(r.HubID, r.Kind)
 			src, _ := e.sourceInfo(kind)
@@ -100,6 +106,7 @@ func (e *Engine) PreviewPage(ctx context.Context, viewer *core.User, key core.Pa
 			out.Summary.Auto++
 		}
 	}
+	out.Rows = inlinePreviewGhosts(out.Rows, ghosts, pl)
 	e.applyContinuePreviewArtwork(core.WithCatalogViewer(ctx, user), out.Rows)
 	out.Access = e.viewerAccess(ctx, viewer)
 	return out, nil
@@ -323,11 +330,91 @@ func (e *Engine) pageLibraryFor(ctx context.Context, id core.LibraryID) (core.Pa
 	return core.PageLibrary{}, false
 }
 
+// Surface stubs bypass the shelf arranger, so explain missing ones here.
+func (e *Engine) withAbsentSurfacePreviews(ctx context.Context, rows []core.HomeRow, pl *pagePlan, viewer int64, hc core.HubContext) []core.HomeRow {
+	present := make(map[string]bool, len(rows))
+	for _, row := range rows {
+		present[row.RowID] = true
+	}
+	var titles map[string]string
+	for _, r := range pl.rules {
+		if r.Source != SourceSurface || present[r.RowID] || removedForEveryone(pl.page, r.row) {
+			continue
+		}
+		if titles == nil {
+			titles = map[string]string{}
+			if e.opts.Surfaces != nil {
+				for _, info := range e.opts.Surfaces(ctx) {
+					titles[info.Plugin+":"+info.ID] = info.Title
+				}
+			}
+		}
+		key := r.row.Source.Param("surface", "")
+		code, reason := r.hiddenReason(viewer, hc)
+		if reason == "" {
+			code, reason = "wrong_surface", "Not available on this page"
+		}
+		rows = append(rows, core.HomeRow{
+			HubID: "surface:" + key, RowID: r.RowID, Kind: SourceSurface, Source: core.RowSourceOwner,
+			Title: firstNonEmptyString(r.Name, titles[key], key), Mode: r.Mode, Look: r.Look,
+			Hidden: true, HiddenCode: code, HiddenReason: reason,
+		})
+	}
+	return rows
+}
+
+func removedForEveryone(page core.RowPage, row *core.Row) bool {
+	if row == nil || row.Placement.Mode != core.PlacementHide || row.Placement.Audience.Mode != core.AudienceEveryone {
+		return false
+	}
+	for _, variant := range page.Variants {
+		for _, override := range variant.Rows {
+			if override.Row == row.ID {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// inlinePreviewGhosts inserts placeholders without moving or renumbering
+// served rows. An unpinned row follows the page's saved order.
+func inlinePreviewGhosts(shown, ghosts []core.HomeRow, pl *pagePlan) []core.HomeRow {
+	if len(ghosts) == 0 {
+		return shown
+	}
+	slices.SortStableFunc(ghosts, func(a, b core.HomeRow) int {
+		return pl.byRow[a.RowID].Order - pl.byRow[b.RowID].Order
+	})
+	before := make([][]core.HomeRow, len(shown)+1)
+	for _, ghost := range ghosts {
+		r := pl.byRow[ghost.RowID]
+		at := len(shown)
+		if r.Mode == core.PlacementPinned && r.Slot > 0 {
+			at = min(r.Slot-1, len(shown))
+		} else {
+			nextOrder := len(pl.page.Rows)
+			for i, row := range shown {
+				if next := pl.byRow[row.RowID]; next != nil && next.Order > r.Order && next.Order < nextOrder {
+					at, nextOrder = i, next.Order
+				}
+			}
+		}
+		before[at] = append(before[at], ghost)
+	}
+	out := make([]core.HomeRow, 0, len(shown)+len(ghosts))
+	for i, row := range shown {
+		out = append(out, before[i]...)
+		out = append(out, row)
+	}
+	return append(out, before[len(shown)]...)
+}
+
 // notShownHint points at where a not-shown row would show: a schedule's
 // next matching day, or a viewer the row is for.
-func (e *Engine) notShownHint(ns *core.NotShownRow, r *rule, user *core.User, hc core.HubContext) {
-	if r.Gate == "audience" && r.row != nil && r.row.Placement.Audience.Mode == core.AudienceOnly && len(r.row.Placement.Audience.Viewers) > 0 {
-		ns.PreviewAs = r.row.Placement.Audience.Viewers[0]
+func notShownHint(row *core.HomeRow, r *rule, hc core.HubContext) {
+	if r.Gate == "audience" && r.audience.Mode == core.AudienceOnly && len(r.audience.Viewers) > 0 {
+		row.PreviewAs = r.audience.Viewers[0]
 		return
 	}
 	if r.When.IsZero() || r.When.Allows(hc.Now) {
@@ -338,7 +425,7 @@ func (e *Engine) notShownHint(ns *core.NotShownRow, r *rule, user *core.User, hc
 	for d := 1; d <= 366; d++ {
 		t := time.Date(hc.Now.Year(), hc.Now.Month(), hc.Now.Day()+d, 21, 0, 0, 0, hc.Now.Location())
 		if r.When.Allows(t) {
-			ns.PreviewAt = &t
+			row.PreviewAt = &t
 			return
 		}
 	}
@@ -419,7 +506,7 @@ func (e *Engine) PreviewPageRow(ctx context.Context, viewer *core.User, key core
 	}
 	out := &core.RowPreview{Rows: []core.HomeRow{}}
 	for _, r := range pp.Rows {
-		if r.RowID == row.ID {
+		if !r.Ghost && r.RowID == row.ID {
 			out.Rows = append(out.Rows, r)
 			out.Total += len(r.Items) + len(r.Hub.Collections)
 		}

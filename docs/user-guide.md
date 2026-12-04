@@ -582,8 +582,8 @@ Sync keeps existing history and skips anime episodes without a verified mapping.
 
 Home and each library’s Recommended page start with editable rows. The starter
 rows include Continue Watching and discovery rows such as Trending and Top 10.
-A row appears when it has eligible titles. Check **In rotation** for rows that
-are waiting to show.
+In the preview, rows waiting to show stay in place and appear dimmed, with an
+explanation such as “No next episodes in progress for this viewer.”
 
 Open **Recommendations** and select **Home** to edit the shared layout. Select
 a viewer to preview their Home or make personal exceptions. **Ether’s picks**
@@ -628,8 +628,8 @@ ones failed and why. See the [owner API reference](admin-api.md#bulk-collection-
 1. Open **Recommendations**, choose **Home**, and set **Editing for** to
    **Everyone** to change the shared page.
 2. Use **+** where you want a row. Choose its source and the libraries it draws
-   from, then select **Add to page**. Use **Remove** for rows you no longer want,
-   including any in **In rotation**. Drag a row to reorder it.
+   from, then select **Add to page**. Use **Remove** for rows you no longer want.
+   Drag a row to reorder it, including rows waiting to show.
 3. To use only the rows you choose, leave **Ether’s picks** off. Use **Mode and
    tuning → Curated** to keep your exact row order across viewers. On Personalized
    pages, use **Pinned** or **Show** to keep a row visible whenever it has titles.

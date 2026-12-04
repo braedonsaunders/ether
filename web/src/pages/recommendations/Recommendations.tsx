@@ -53,7 +53,6 @@ import { SubtabNav } from "../../components/layout";
 import { useViewers, viewerName } from "../../components/pickers";
 import { ToolbarPicker } from "../../components/ToolbarPicker";
 import { Workspace } from "../../components/workspace";
-import { RotationSection } from "./RotationSection";
 import { t, tn } from "../../i18n";
 import { useLocale } from "../../i18n/react";
 import { ApiError, api, errorMessage, isAbort } from "../../lib/api";
@@ -283,6 +282,8 @@ function PageRowView({
   libraryName,
   viewers,
   onEdit,
+  onPreviewAs,
+  onPreviewAt,
   onPin,
   onHide,
   hideFor,
@@ -308,6 +309,8 @@ function PageRowView({
   libraryName?: string;
   viewers: Viewer[];
   onEdit: () => void;
+  onPreviewAs: (viewer: number) => void;
+  onPreviewAt: (at: string) => void;
   onPin: () => void;
   onHide: () => void;
   /** Editing for one viewer: the row is hidden just for them, not removed. */
@@ -342,12 +345,25 @@ function PageRowView({
   const when = pageRow ? scheduleSummary(pageRow.placement.when, pageRow.placement.devices) : "";
   // Every row on the page moves, Ether's own rows too: dropping one of
   // them keeps it on the page, pinned where it landed.
-  const draggable = !r.ghost;
+  const draggable = !r.ghost || Boolean(pageRow);
   const misplaced =
     !continued &&
     mode === "pinned" &&
     Boolean(pageRow?.placement.position && item.position) &&
     pageRow!.placement.position !== item.position;
+  const editButton = (
+    <Button
+      variant="ghost"
+      size="sm"
+      className="h-7 gap-1 px-2 text-xs"
+      onClick={onEdit}
+      aria-label={t("Edit {row}", { row: r.title })}
+    >
+      <SlidersHorizontal size={13} /> {t("Edit")}
+    </Button>
+  );
+  const hintViewer = viewers.find((v) => v.id === r.previewAs);
+  const hiddenAt = r.previewAt;
   return (
     <section
       aria-label={
@@ -486,11 +502,7 @@ function PageRowView({
                 ? t("Hide {row} for {viewer}", { row: r.title, viewer: hideFor })
                 : t("Remove {row}", { row: r.title })
             }
-            title={
-              hideFor != null
-                ? undefined
-                : t("Takes it out of rotation. Add it again with + or under In rotation.")
-            }
+            title={hideFor != null ? undefined : t("Takes it off the page. Add it again with +.")}
           >
             {hideFor != null ? (
               <>
@@ -502,40 +514,61 @@ function PageRowView({
               </>
             )}
           </Button>
-          <Button
-            variant="ghost"
-            size="sm"
-            className="h-7 gap-1 px-2 text-xs"
-            onClick={onEdit}
-            aria-label={t("Edit {row}", { row: r.title })}
-          >
-            <SlidersHorizontal size={13} /> {t("Edit")}
-          </Button>
+          {r.ghost ? null : editButton}
         </div>
       </div>
-      <p className="mb-2 max-w-3xl text-xs text-fg-muted">
-        <span className="font-medium text-fg">{t("Why here:")} </span>
-        {r.why || r.reason}
-        {sourceTitle ? <span className="ml-1 text-fg-subtle">· {sourceTitle}</span> : null}
-        {libraryName ? <span className="ml-1 text-fg-subtle">· {libraryName}</span> : null}
-        {r.note ? <span className="ml-1 text-fg-subtle">· {r.note}</span> : null}
-      </p>
-      {(r.flags ?? []).map((f) => (
-        <p
-          key={f}
-          className="mb-2 mr-2 inline-flex items-center gap-1.5 rounded-md bg-warning-subtle px-2 py-1 text-xs text-warning"
-        >
-          <AlertTriangle size={12} /> {f}
-        </p>
-      ))}
-      <RowBody
-        row={r}
-        showRating={showRating}
-        style={pageRow?.look.style}
-        card={pageRow?.look.card}
-        numbered={pageRow?.look.numbered ?? undefined}
-        pluginName={pluginName}
-      />
+      {r.ghost ? (
+        <div className="flex flex-wrap items-center gap-x-2 text-xs text-fg-muted">
+          <span>{r.hiddenReason}</span>
+          {hintViewer ? (
+            <Button
+              variant="ghost"
+              size="sm"
+              className="h-7 px-2 text-xs"
+              onClick={() => onPreviewAs(hintViewer.id)}
+            >
+              {t("Preview as {viewer} ›", { viewer: viewerName(hintViewer) })}
+            </Button>
+          ) : null}
+          {hiddenAt ? (
+            <Button
+              variant="ghost"
+              size="sm"
+              className="h-7 px-2 text-xs"
+              onClick={() => onPreviewAt(hiddenAt)}
+            >
+              {t("Preview at {when} ›", { when: formatPreviewAt(new Date(hiddenAt)) })}
+            </Button>
+          ) : null}
+          {editButton}
+        </div>
+      ) : (
+        <>
+          <p className="mb-2 max-w-3xl text-xs text-fg-muted">
+            <span className="font-medium text-fg">{t("Why here:")} </span>
+            {r.why || r.reason}
+            {sourceTitle ? <span className="ml-1 text-fg-subtle">· {sourceTitle}</span> : null}
+            {libraryName ? <span className="ml-1 text-fg-subtle">· {libraryName}</span> : null}
+            {r.note ? <span className="ml-1 text-fg-subtle">· {r.note}</span> : null}
+          </p>
+          {(r.flags ?? []).map((f) => (
+            <p
+              key={f}
+              className="mb-2 mr-2 inline-flex items-center gap-1.5 rounded-md bg-warning-subtle px-2 py-1 text-xs text-warning"
+            >
+              <AlertTriangle size={12} /> {f}
+            </p>
+          ))}
+          <RowBody
+            row={r}
+            showRating={showRating}
+            style={pageRow?.look.style}
+            card={pageRow?.look.card}
+            numbered={pageRow?.look.numbered ?? undefined}
+            pluginName={pluginName}
+          />
+        </>
+      )}
     </section>
   );
 }
@@ -883,9 +916,9 @@ export default function Recommendations() {
     return null;
   };
 
-  const openAdd = (at: number) => {
+  const openAdd = (at: number, beforeIndex?: number) => {
     setPending(null);
-    setDrawer({ kind: "add", at, picking: true });
+    setDrawer({ kind: "add", at, picking: true, beforeIndex });
   };
   /**
    * Opens the drawer for a row that isn't on the page yet (one of Ether's
@@ -900,7 +933,7 @@ export default function Recommendations() {
   ) => {
     if (!draft) return;
     const source = sourceByKind.get(kind);
-    if (!source) return openAdd(at);
+    if (!source) return openAdd(at, beforeIndex ?? undefined);
     const row = rowForSource(
       source,
       {},
@@ -937,7 +970,7 @@ export default function Recommendations() {
   };
   const pickSource = (source: PageSource, params: Record<string, string>) => {
     if (!draft || drawer?.kind !== "add") return;
-    const index = display.findIndex((d) => d.position === drawer.at);
+    const index = drawer.beforeIndex ?? display.findIndex((d) => d.position === drawer.at);
     const beforeId = index < 0 ? null : rowIdAtOrAfter(index);
     const keep = pending?.restore ? undefined : pending?.row;
     const hidden =
@@ -1118,15 +1151,6 @@ export default function Recommendations() {
     keepEtherRow({ ...row, placement: withMode(row.placement, "hide") }, null);
   };
 
-  // ---- in rotation -------------------------------------------------------------------
-  /**
-   * Rows of the page that aren't showing now. A row removed for everyone
-   * isn't listed; one hidden for a viewer is, so it can be edited or shown
-   * again.
-   */
-  const rotationWaiting = (preview?.notShown ?? []).filter(
-    (n) => !(n.row && draft && removedForEveryone(draft, n.row)),
-  );
   /**
    * The page still lets Ether add rows of its own. A plugin library's page
    * is filled from its own shelves, so it keeps them.
@@ -1196,7 +1220,7 @@ export default function Recommendations() {
     dragging.current = null;
     if (!hub || !draft) return;
     const dragged = display.find((d) => d.row.hubId === hub)?.row;
-    if (!dragged || dragged.ghost) return;
+    if (!dragged) return;
     // One of Ether's rows (no page row yet) moves alone.
     const rowId = dragged.rowId && rowOf(dragged.rowId) ? dragged.rowId : null;
     const block = rowId
@@ -1299,11 +1323,11 @@ export default function Recommendations() {
     // Curated: the list order is the page order; a pinned row keeps its pin
     // and takes the new position, as on a Personalized page.
     const placement =
-      curated && row.placement.mode !== "pinned"
+      (curated || dragged.ghost) && row.placement.mode !== "pinned"
         ? row.placement
         : withMode(row.placement, "pinned", position);
     if (editingFor != null) {
-      if (curated && row.placement.mode !== "pinned") return;
+      if (placement === row.placement) return;
       update(
         (p) => setOverride(renumber(p, rowId), editingFor, rowId, { look: row.look, placement }),
         rowId,
@@ -2024,10 +2048,51 @@ export default function Recommendations() {
         </div>
       ) : (
         <div>
+          {etherFills ? (
+            <div className="mb-3 rounded-lg border border-primary/40 bg-primary/5 p-3">
+              <div className="flex items-start gap-2">
+                <Sparkles size={15} className="mt-0.5 text-primary" />
+                <div className="flex-1 space-y-1">
+                  <div className="font-medium text-fg">
+                    {t("Viewers also see rows Ether picks for them")}
+                  </div>
+                  <p className="text-xs text-fg-muted">
+                    {t(
+                      "Those rows aren't in this list, so you can't edit them here. Keep only your rows, or add the default rows to this page so you can edit them.",
+                    )}
+                  </p>
+                </div>
+              </div>
+              {editingFor == null ? (
+                <div className="mt-3 flex flex-wrap gap-2">
+                  <Button size="sm" disabled={loadingTemplate} onClick={() => switchOver(true)}>
+                    {t("Add the default rows")}
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    disabled={loadingTemplate}
+                    onClick={() => switchOver(false)}
+                  >
+                    {t("Keep only my rows")}
+                  </Button>
+                </div>
+              ) : (
+                <p className="mt-2 text-xs text-fg-muted">
+                  {t("Edit for Everyone to switch this page over.")}
+                </p>
+              )}
+            </div>
+          ) : null}
           <InsertGap
             at={1}
-            onAdd={openAdd}
-            active={drawer?.kind === "add" && drawer.at === 1 && drawer.picking}
+            onAdd={(at) => openAdd(at, 0)}
+            active={
+              drawer?.kind === "add" &&
+              drawer.at === 1 &&
+              drawer.picking &&
+              drawer.beforeIndex === 0
+            }
             onDrop={() => dropBefore(0)}
             dropIndex={0}
             dropTarget={touchOver === 0}
@@ -2072,6 +2137,8 @@ export default function Recommendations() {
                   libraryName={d.row.library ? libraryName(d.row.library) : undefined}
                   viewers={viewers ?? []}
                   onEdit={() => openRow(d)}
+                  onPreviewAs={(v) => setQuery({ editing: null, as: String(v) })}
+                  onPreviewAt={(value) => setAt(new Date(value))}
                   onPin={() => pinRow(d)}
                   onHide={() => removeShownRow(d.row)}
                   hideFor={
@@ -2096,16 +2163,18 @@ export default function Recommendations() {
               );
             });
             const last = g.items[g.items.length - 1]!;
-            const nextPos = (last.position ?? 0) + 1;
-            const next = display[last.index + 1];
-            const gapAt = next?.position ?? nextPos;
+            const gapIndex = last.index + 1;
+            const gapAt =
+              (last.position ?? display.slice(0, gapIndex).filter((d) => !d.row.ghost).length) + 1;
             return (
               <div key={`${g.rowId ?? g.items[0]!.row.hubId}-${gi}`}>
                 {g.label && g.items.length > 1 ? <Block label={g.label}>{body}</Block> : body}
                 <InsertGap
                   at={gapAt}
-                  onAdd={openAdd}
-                  active={drawer?.kind === "add" && drawer.picking && drawer.at === gapAt}
+                  onAdd={(at) => openAdd(at, gapIndex)}
+                  active={
+                    drawer?.kind === "add" && drawer.picking && drawer.beforeIndex === gapIndex
+                  }
                   onDrop={() => dropBefore(last.index + 1 < display.length ? last.index + 1 : null)}
                   dropIndex={last.index + 1 < display.length ? last.index + 1 : -1}
                   dropTarget={touchOver === (last.index + 1 < display.length ? last.index + 1 : -1)}
@@ -2113,25 +2182,6 @@ export default function Recommendations() {
               </div>
             );
           })}
-          <div className="mt-3">
-            <RotationSection
-              curated={curated}
-              etherFills={etherFills}
-              canSwitch={editingFor == null}
-              waiting={rotationWaiting}
-              onEditRow={(id) => {
-                setPending(null);
-                setDrawer({ kind: "edit", rowId: id });
-              }}
-              onPreviewAs={(v) => editingFor == null && setQuery({ as: String(v) })}
-              onPreviewAt={(at) => setAt(new Date(at))}
-              previewAsLabel={(v) => (viewerById.get(v) ? viewerName(viewerById.get(v)!) : "")}
-              previewAtLabel={(at) => formatPreviewAt(new Date(at))}
-              busy={loadingTemplate}
-              onUseDefaults={() => switchOver(true)}
-              onKeepMine={() => switchOver(false)}
-            />
-          </div>
         </div>
       )}
     </div>

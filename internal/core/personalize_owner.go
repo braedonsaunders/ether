@@ -106,8 +106,11 @@ type HomeRow struct {
 	Personal bool    `json:"personal"`
 	// Flags are viewer-access flags ("3 unrated titles", "Rating not known").
 	Flags []string `json:"flags,omitempty"`
-	// Ghost marks a scheduled-away row shown faintly in the preview.
+	// Ghost marks a page row shown faintly in the console preview.
 	Ghost bool `json:"ghost,omitempty"`
+	// PreviewAs and PreviewAt suggest a viewer or time that can show the row.
+	PreviewAs int64      `json:"previewAs,omitempty"`
+	PreviewAt *time.Time `json:"previewAt,omitempty"`
 	// Present is the presentation apps receive.
 	Present     RowPresentation      `json:"present"`
 	Title       string               `json:"title"`

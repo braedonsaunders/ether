@@ -189,10 +189,7 @@ func TestLibraryRecommendationDraftInvalidatesRememberedRows(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var previewIDs []string
-	for _, row := range preview.Rows {
-		previewIDs = append(previewIDs, row.HubID)
-	}
+	previewIDs := pageVisibleIDs(preview.Rows)
 	wantPreview := append(slices.Clone(want), "movie.recentlyadded.1")
 	if !slices.Equal(previewIDs, wantPreview) {
 		t.Fatalf("preview rows = %v, want %v", previewIDs, wantPreview)

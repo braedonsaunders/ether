@@ -38,9 +38,8 @@ describe("Recommendations designer", () => {
     expect(body.page).toBeUndefined();
     expect(body.viewer).toBeUndefined();
     expect(body.device).toBe("tv");
-    // In rotation closes the page; this page still lets Ether add its own rows.
-    expect(screen.getByRole("heading", { name: "In rotation" })).toBeInTheDocument();
-    expect(screen.getByText("Viewers also see rows Ether picks for them")).toBeInTheDocument();
+    const notice = screen.getByText("Viewers also see rows Ether picks for them");
+    expect(notice.compareDocumentPosition(cw) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(screen.queryByText("Ether's personal rows")).toBeNull();
     // No row list outside the page.
     expect(screen.queryByRole("tab", { name: "Overrides" })).toBeNull();
@@ -320,7 +319,6 @@ function automaticHome(
         return Response.json({
           ...preview,
           picks: [],
-          notShown: [],
           rows:
             placement?.mode === "hide"
               ? []
@@ -458,6 +456,26 @@ const row = (id: string, kind: string, placement: PageRow["placement"]): PageRow
   placement,
 });
 const everyone = { mode: "everyone" as const };
+
+it("keeps a not-showing row in place without using a visible position", async () => {
+  homeWith([
+    row("rcontinue", "continue", { mode: "pinned", position: 1, audience: everyone }),
+    row("rupnextxx", "up-next", { mode: "show", devices: ["mobile"], audience: everyone }),
+    row("rtrending", "trending", { mode: "show", audience: everyone }),
+    row("rremovedx", "comfort", { mode: "hide", audience: everyone }),
+  ]);
+  const before = await screen.findByRole("region", { name: "#1: Continue Watching" }, WAIT);
+  const hidden = screen.getByRole("region", { name: "Up Next" });
+  const after = screen.getByRole("region", { name: "#2: Trending" });
+  expect(before.compareDocumentPosition(hidden) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  expect(hidden.compareDocumentPosition(after) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  expect(hidden).toHaveClass("opacity-55");
+  expect(hidden).toHaveAttribute("draggable", "true");
+  expect(within(hidden).getByText("Not on this device")).toBeInTheDocument();
+  expect(screen.queryByRole("region", { name: "Comfort" })).toBeNull();
+  fireEvent.click(within(hidden).getByRole("button", { name: "Edit Up Next" }));
+  expect(await screen.findByRole("tab", { name: "Content" }, WAIT)).toBeInTheDocument();
+});
 
 it("Keep only my rows keeps the hidden rows a viewer still sees", async () => {
   const forSam = row("rshownsam", "hidden-gems", { mode: "hide", audience: everyone });

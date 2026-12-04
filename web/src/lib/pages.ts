@@ -224,21 +224,17 @@ export interface PreviewRow {
   look: RowLook;
   personal: boolean;
   flags?: string[] | null;
-  /** A scheduled-away row drawn faintly where it would sit. */
+  /** A row drawn faintly where it would sit. */
   ghost?: boolean;
+  hiddenReason?: string;
+  previewAs?: number;
+  previewAt?: string;
   present: RowPresentation;
   title: string;
   kind: string;
   reason?: string;
   items: TitleCard[] | null;
   itemReasons?: Record<string, string> | null;
-}
-export interface NotShown {
-  row?: string;
-  title: string;
-  reason: string;
-  previewAs?: number;
-  previewAt?: string;
 }
 export interface EtherPick {
   kind: string;
@@ -275,7 +271,6 @@ export interface PagePreview {
   summary: PreviewSummary;
   rows: PreviewRow[] | null;
   picks: EtherPick[] | null;
-  notShown: NotShown[] | null;
   access?: ViewerAccess | null;
 }
 export interface PreviewRequest {

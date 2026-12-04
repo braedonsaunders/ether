@@ -163,15 +163,13 @@ type PagePreviewRequest struct {
 }
 
 // PagePreview is the response: the served rows in order, Ether's picks it
-// could still use (the folded "Ether's picks" section), the rows not shown
-// with a reason, the summary counts, and, for a viewer with limits, the
-// access strip.
+// could still use, the summary counts, and, for a viewer with limits, the
+// access strip. Rows that are temporarily hidden appear in place with a reason.
 type PagePreview struct {
-	Summary  PreviewCounts `json:"summary"`
-	Rows     []HomeRow     `json:"rows"`
-	Picks    []PreviewPick `json:"picks"`
-	NotShown []NotShownRow `json:"notShown"`
-	Access   *ViewerAccess `json:"access,omitempty"`
+	Summary PreviewCounts `json:"summary"`
+	Rows    []HomeRow     `json:"rows"`
+	Picks   []PreviewPick `json:"picks"`
+	Access  *ViewerAccess `json:"access,omitempty"`
 	// GeneratedAt and Context echo the request.
 	GeneratedAt time.Time  `json:"generatedAt"`
 	Context     HubContext `json:"context"`
@@ -203,18 +201,6 @@ type PreviewPick struct {
 	Title    string `json:"title"`
 	Personal bool   `json:"personal"`
 	Why      string `json:"why"`
-}
-
-// NotShownRow is a page row that isn't on the page for this viewer and
-// moment, with the strongest reason and, when previewing elsewhere would
-// show it, where.
-type NotShownRow struct {
-	RowID  string `json:"row,omitempty"`
-	Title  string `json:"title"`
-	Reason string `json:"reason"`
-	// PreviewAs is a viewer who would see it; PreviewAt a moment it shows.
-	PreviewAs int64      `json:"previewAs,omitempty"`
-	PreviewAt *time.Time `json:"previewAt,omitempty"`
 }
 
 // ViewerAccess is the Viewer access strip: what limits the previewed viewer.

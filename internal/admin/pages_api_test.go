@@ -81,7 +81,7 @@ func (f *fakePages) PageSources(context.Context, core.PageKey) (core.PageSources
 	return core.PageSources{Sources: []core.PageSource{}, Libraries: fakeLibraries}, nil
 }
 func (f *fakePages) PreviewPage(context.Context, *core.User, core.PageKey, core.PagePreviewRequest) (*core.PagePreview, error) {
-	return &core.PagePreview{Rows: []core.HomeRow{}, Picks: []core.PreviewPick{}, NotShown: []core.NotShownRow{}}, nil
+	return &core.PagePreview{Rows: []core.HomeRow{}, Picks: []core.PreviewPick{}}, nil
 }
 func (f *fakePages) PreviewPageRow(_ context.Context, _ *core.User, _ core.PageKey, req core.RowPreviewRequest) (*core.RowPreview, error) {
 	out := &core.RowPreview{Rows: []core.HomeRow{{HubID: "h", Title: req.Row.Name, Items: []core.Title{poster}}}, Total: 1}

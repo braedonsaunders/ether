@@ -69,6 +69,7 @@ export type DrawerState =
       kind: "add";
       at: number;
       picking: boolean;
+      beforeIndex?: number;
       tab?: "settings" | "content";
       preset?: { source: string; params: Record<string, string> };
     }

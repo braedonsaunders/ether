@@ -344,7 +344,7 @@ func (h *Handler) handlePagePreview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"summary": out.Summary, "rows": previewRows(out.Rows), "picks": nonNil(out.Picks), "notShown": nonNil(out.NotShown),
+		"summary": out.Summary, "rows": previewRows(out.Rows), "picks": nonNil(out.Picks),
 		"access": out.Access, "generatedAt": out.GeneratedAt.UTC(),
 		"context": map[string]any{"device": out.Context.Device, "daypart": out.Context.Daypart, "weekend": out.Context.Weekend},
 	})
@@ -530,22 +530,25 @@ func (h *Handler) handleRowSourceFacets(w http.ResponseWriter, r *http.Request) 
 // previewRow is a served row as the console draws it: titles as
 // TitleCards with browser-loadable images.
 type previewRow struct {
-	HubID       string               `json:"hubId"`
-	RowID       string               `json:"rowId,omitempty"`
-	Library     core.LibraryID       `json:"library,omitempty"`
-	Mode        string               `json:"mode,omitempty"`
-	Why         string               `json:"why,omitempty"`
-	Note        string               `json:"note,omitempty"`
-	Look        core.RowLook         `json:"look"`
-	Personal    bool                 `json:"personal"`
-	Flags       []string             `json:"flags,omitempty"`
-	Ghost       bool                 `json:"ghost,omitempty"`
-	Present     core.RowPresentation `json:"present"`
-	Title       string               `json:"title"`
-	Kind        string               `json:"kind"`
-	Source      string               `json:"source"`
-	Items       []homeTitleCard      `json:"items"`
-	ItemReasons map[string]string    `json:"itemReasons,omitempty"`
+	HubID        string               `json:"hubId"`
+	RowID        string               `json:"rowId,omitempty"`
+	Library      core.LibraryID       `json:"library,omitempty"`
+	Mode         string               `json:"mode,omitempty"`
+	Why          string               `json:"why,omitempty"`
+	Note         string               `json:"note,omitempty"`
+	Look         core.RowLook         `json:"look"`
+	Personal     bool                 `json:"personal"`
+	Flags        []string             `json:"flags,omitempty"`
+	Ghost        bool                 `json:"ghost,omitempty"`
+	HiddenReason string               `json:"hiddenReason,omitempty"`
+	PreviewAs    int64                `json:"previewAs,omitempty"`
+	PreviewAt    *time.Time           `json:"previewAt,omitempty"`
+	Present      core.RowPresentation `json:"present"`
+	Title        string               `json:"title"`
+	Kind         string               `json:"kind"`
+	Source       string               `json:"source"`
+	Items        []homeTitleCard      `json:"items"`
+	ItemReasons  map[string]string    `json:"itemReasons,omitempty"`
 }
 
 func previewRows(rows []core.HomeRow) []previewRow {
@@ -553,6 +556,7 @@ func previewRows(rows []core.HomeRow) []previewRow {
 	for _, row := range rows {
 		pr := previewRow{HubID: row.HubID, RowID: row.RowID, Library: row.Library, Mode: row.Mode, Why: row.Why, Note: row.Note,
 			Look: row.Look, Personal: row.Personal, Flags: row.Flags, Ghost: row.Ghost, Present: row.Present, Title: row.Title,
+			HiddenReason: row.HiddenReason, PreviewAs: row.PreviewAs, PreviewAt: row.PreviewAt,
 			Kind: row.Kind, Source: row.Source, Items: make([]homeTitleCard, 0, len(row.Items))}
 		for _, t := range row.Items {
 			pr.Items = append(pr.Items, homeCard(t))

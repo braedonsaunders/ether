@@ -113,8 +113,8 @@ func TestUpgradeStoredAvailabilityRows(t *testing.T) {
 						}
 					}
 					if as == nil && mode == core.PlacementHide {
-						if len(shown) != 0 {
-							t.Fatalf("hidden shelves rendered: %v", shown)
+						if len(shown) != 2 || !shown[0].Ghost || !shown[1].Ghost {
+							t.Fatalf("expected placeholders for shelves with viewer overrides: %v", shown)
 						}
 						continue
 					}
