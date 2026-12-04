@@ -51,7 +51,7 @@ var (
 func tpl(name, media string, sources []core.CollectionSource, rules ...core.CollectionRule) core.CollectionSpec {
 	return core.CollectionSpec{
 		Name: name, MediaType: media, Sources: sources, Match: MatchAll, Rules: rules, Exclude: []core.CollectionRule{},
-		Sort: "popularity", SortDesc: true, Limit: 100, Refresh: RefreshDaily, Enabled: true,
+		Sort: "popularity", SortDesc: true, Limit: 100, Refresh: RefreshDaily,
 		Artwork:      core.CollectionArtwork{Mode: "auto"},
 		BrowseInApps: true,
 	}

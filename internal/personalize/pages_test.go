@@ -599,8 +599,8 @@ func TestAbsentDerivedCollectionRowIsListedByItsName(t *testing.T) {
 		row.Name = name
 		pl := compilePage(rpage(core.PageHome, row), true, 1, nil)
 		got := e.appendAbsentPageRows(t.Context(), nil, pl, &core.User{ID: 1}, hubContext(testNow, core.DeviceTV), "", nil)
-		if len(got) != 1 || got[0].Title != want || got[0].Hub.Title != want || got[0].HiddenCode != "collection_disabled" {
-			t.Fatalf("absent row with name %q = %+v, want title %q and disabled reason", name, got, want)
+		if len(got) != 1 || got[0].Title != want || got[0].Hub.Title != want || got[0].HiddenCode != "collection_empty" {
+			t.Fatalf("absent row with name %q = %+v, want title %q and empty reason", name, got, want)
 		}
 	}
 	if collections.reads != 2 {

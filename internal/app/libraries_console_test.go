@@ -112,8 +112,8 @@ func TestLibrariesConsoleCollectionSource(t *testing.T) {
 	// Persist a collection whose members are exactly the listed film.
 	now := time.Now().UTC()
 	for _, stmt := range []string{
-		`INSERT INTO collections_specs(id,slug,builtin,owner_user_id,spec_json,enabled,created_at,updated_at,last_built_at,build_hash,changed_at)
-		 VALUES(31,'',0,0,'{}',1,?,?,?,'built',?)`,
+		`INSERT INTO collections_specs(id,slug,builtin,owner_user_id,spec_json,created_at,updated_at,last_built_at,build_hash,changed_at)
+		 VALUES(31,'',0,0,'{}',?,?,?,'built',?)`,
 		`INSERT INTO collections_members(spec_id,pos,key,shared) VALUES(31,0,?,1)`,
 	} {
 		args := []any{now.Unix(), now.Unix(), now.Unix(), now.Unix()}

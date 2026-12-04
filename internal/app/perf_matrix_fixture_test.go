@@ -137,7 +137,7 @@ func seedPerfMatrixCollections(ctx context.Context, tx *sql.Tx, now time.Time) e
 		}
 		spec := core.CollectionSpec{
 			Name: fmt.Sprintf("Fixture collection %03d", i), MediaType: kind,
-			Sort: "source", Refresh: "weekly", Enabled: true, BrowseInApps: true,
+			Sort: "source", Refresh: "weekly", BrowseInApps: true,
 			Sources: []core.CollectionSource{{Kind: "titles"}},
 		}
 		if i%3 != 0 {

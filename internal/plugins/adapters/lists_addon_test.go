@@ -80,7 +80,7 @@ func TestAddonCatalogMatchesByIDAndCountsUnmatched(t *testing.T) {
 		]}`)}, nil
 	}
 	sp := core.CollectionSpec{
-		Name: "Action picks", MediaType: "movie", Sort: "source", Refresh: "daily", Enabled: true,
+		Name: "Action picks", MediaType: "movie", Sort: "source", Refresh: "daily",
 		Sources:      []core.CollectionSource{{Kind: movies, Params: map[string]string{"genre": "Action"}}},
 		BrowseInApps: true,
 	}
@@ -151,7 +151,7 @@ func TestAddonCatalogPagesWithSkipUntilTheEnd(t *testing.T) {
 	}
 	// skip=3 is not routed: the fake answers 404, the protocol's end of a
 	// paged catalog, which is not a failure.
-	created, err := h.cols.CreateSpec(ctx, core.CollectionSpec{Name: "Series", MediaType: "show", Refresh: "daily", Enabled: true,
+	created, err := h.cols.CreateSpec(ctx, core.CollectionSpec{Name: "Series", MediaType: "show", Refresh: "daily",
 		Sources: []core.CollectionSource{{Kind: series}}, BrowseInApps: true})
 	if err != nil {
 		t.Fatal(err)

@@ -168,7 +168,7 @@ func encodableRules(rules []core.CollectionRule, warnings []string) ([]core.Coll
 // decodeSpec reads a CollectionSpec, tolerating fields the server owns
 // (id, itemCount, artworkUrl…) that the UI sends back unchanged.
 func decodeSpec(r *http.Request) (core.CollectionSpec, error) {
-	var s core.CollectionSpec
+	s := core.CollectionSpec{BrowseInApps: true}
 	if r.Body == nil {
 		return s, errBadJSON
 	}
@@ -280,7 +280,7 @@ func (h *Handler) handleBulkCollections(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	switch req.Action {
-	case "delete", "publish", "unpublish", "rebuild":
+	case "delete", "rebuild":
 	default:
 		writeError(w, http.StatusBadRequest, "invalid_action", "unknown collection action")
 		return

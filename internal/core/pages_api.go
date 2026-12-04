@@ -249,12 +249,13 @@ type RowPreviewRequest struct {
 // PageUsage is one place a collection is used (GET /collections/{id}/usage
 // returns {"uses": []PageUsage}).
 type PageUsage struct {
-	Page      PageKey `json:"page"`
-	PageName  string  `json:"pageName"`
-	RowID     string  `json:"rowId"`
-	RowName   string  `json:"rowName"`
-	Placement string  `json:"placement"` // pinned | show | auto | hide
-	Position  int     `json:"position,omitempty"`
+	Page        PageKey `json:"page"`
+	PageName    string  `json:"pageName"`
+	RowID       string  `json:"rowId"`
+	ParentRowID string  `json:"parentRowId,omitempty"`
+	RowName     string  `json:"rowName"`
+	Placement   string  `json:"placement"` // pinned | show | auto | hide
+	Position    int     `json:"position,omitempty"`
 	// Schedule is a plain-words summary ("Fri–Sat evenings"); "" any time.
 	Schedule string `json:"schedule,omitempty"`
 }

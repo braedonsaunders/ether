@@ -90,7 +90,6 @@ func (a *App) pluginCollectionUpsert(ctx context.Context, raw json.RawMessage) (
 		var fields map[string]json.RawMessage
 		_ = json.Unmarshal(raw, &fields)
 		if _, explicit := fields["enabled"]; !explicit {
-			doc.Enabled = true
 		}
 		if _, explicit := fields["browseInApps"]; !explicit {
 			doc.BrowseInApps = true

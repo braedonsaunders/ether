@@ -324,9 +324,6 @@ func (e *Engine) absentReason(ctx context.Context, pol *rule, hubID, kind string
 	if collID := strings.TrimPrefix(kind, KindCollectionPrefix); collID != kind && collID != "" {
 		cr, hasCR := e.cachedOwnerCollection(user, hc, pl, collID)
 		if spec != nil {
-			if !spec.Enabled {
-				return "collection_disabled", "Collection is disabled in Collection Studio"
-			}
 			var targetUser *core.User
 			if user != nil && user.ID > 0 {
 				targetUser = user
