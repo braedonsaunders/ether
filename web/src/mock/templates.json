@@ -28,7 +28,6 @@
           "accent": "#d4a017"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "star-wars",
         "itemCount": 0
       }
@@ -65,7 +64,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "middle-earth",
         "itemCount": 0
       }
@@ -102,7 +100,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "wizarding-world",
         "itemCount": 0
       }
@@ -141,7 +138,6 @@
           "accent": "#c8102e"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "marvel-cinematic-universe",
         "itemCount": 0
       }
@@ -173,7 +169,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "james-bond",
         "itemCount": 0
       }
@@ -205,7 +200,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "jurassic",
         "itemCount": 0
       }
@@ -238,7 +232,6 @@
           "accent": "#ff5722"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "fast-and-furious",
         "itemCount": 0
       }
@@ -271,7 +264,6 @@
           "accent": "#b71c1c"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "mission-impossible",
         "itemCount": 0
       }
@@ -304,7 +296,6 @@
           "accent": "#6d4c41"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "pirates-of-the-caribbean",
         "itemCount": 0
       }
@@ -337,7 +328,6 @@
           "accent": "#00acc1"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "monsterverse",
         "itemCount": 0
       }
@@ -370,7 +360,6 @@
           "accent": "#263238"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "john-wick",
         "itemCount": 0
       }
@@ -403,7 +392,6 @@
           "accent": "#00c853"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "the-matrix",
         "itemCount": 0
       }
@@ -436,7 +424,6 @@
           "accent": "#1b5e20"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "alien-saga",
         "itemCount": 0
       }
@@ -469,7 +456,6 @@
           "accent": "#ff6f00"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "back-to-the-future",
         "itemCount": 0
       }
@@ -502,7 +488,6 @@
           "accent": "#8d6e63"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "indiana-jones",
         "itemCount": 0
       }
@@ -535,7 +520,6 @@
           "accent": "#d50000"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "spider-verse",
         "itemCount": 0
       }
@@ -568,7 +552,6 @@
           "accent": "#c68400"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "dune-saga",
         "itemCount": 0
       }
@@ -616,7 +599,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "pixar",
         "itemCount": 0
       }
@@ -664,7 +646,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "studio-ghibli",
         "itemCount": 0
       }
@@ -707,7 +688,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "a24",
         "itemCount": 0
       }
@@ -746,7 +726,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "director-christopher-nolan",
         "itemCount": 0
       }
@@ -785,7 +764,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "director-denis-villeneuve",
         "itemCount": 0
       }
@@ -824,7 +802,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "director-quentin-tarantino",
         "itemCount": 0
       }
@@ -863,7 +840,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "director-steven-spielberg",
         "itemCount": 0
       }
@@ -902,7 +878,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "director-martin-scorsese",
         "itemCount": 0
       }
@@ -941,7 +916,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "director-stanley-kubrick",
         "itemCount": 0
       }
@@ -985,7 +959,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "director-hayao-miyazaki",
         "itemCount": 0
       }
@@ -1024,7 +997,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "director-bong-joon-ho",
         "itemCount": 0
       }
@@ -1063,7 +1035,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "director-wes-anderson",
         "itemCount": 0
       }
@@ -1102,7 +1073,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "director-greta-gerwig",
         "itemCount": 0
       }
@@ -1141,7 +1111,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "actor-tom-hanks",
         "itemCount": 0
       }
@@ -1180,7 +1149,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "actor-meryl-streep",
         "itemCount": 0
       }
@@ -1219,7 +1187,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "actor-denzel-washington",
         "itemCount": 0
       }
@@ -1258,7 +1225,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "actor-keanu-reeves",
         "itemCount": 0
       }
@@ -1297,7 +1263,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "actor-leonardo-dicaprio",
         "itemCount": 0
       }
@@ -1343,7 +1308,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "decade-1970s",
         "itemCount": 0
       }
@@ -1389,7 +1353,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "decade-1980s",
         "itemCount": 0
       }
@@ -1435,7 +1398,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "decade-1990s",
         "itemCount": 0
       }
@@ -1481,7 +1443,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "decade-2000s",
         "itemCount": 0
       }
@@ -1527,7 +1488,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "decade-2010s",
         "itemCount": 0
       }
@@ -1568,7 +1528,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "acclaimed-movies",
         "itemCount": 0
       }
@@ -1615,7 +1574,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "acclaimed-series",
         "itemCount": 0
       }
@@ -1662,7 +1620,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "top-100-series",
         "itemCount": 0
       }
@@ -1703,7 +1660,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "top-250-movies",
         "itemCount": 0
       }
@@ -1759,7 +1715,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "hidden-gems",
         "itemCount": 0
       }
@@ -1805,7 +1760,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "modern-classics",
         "itemCount": 0
       }
@@ -1837,7 +1791,6 @@
           "accent": "#d4af37"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "awards-oscar-winners",
         "itemCount": 0
       }
@@ -1869,7 +1822,6 @@
           "accent": "#c5a028"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "awards-golden-globes-winners",
         "itemCount": 0
       }
@@ -1901,7 +1853,6 @@
           "accent": "#fa320a"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "best-of-2023",
         "itemCount": 0
       }
@@ -1933,7 +1884,6 @@
           "accent": "#fa320a"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "best-of-2024",
         "itemCount": 0
       }
@@ -1965,7 +1915,6 @@
           "accent": "#fa320a"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "best-of-2025",
         "itemCount": 0
       }
@@ -1997,7 +1946,6 @@
           "accent": "#1c1c1c"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "criterion-collection",
         "itemCount": 0
       }
@@ -2029,7 +1977,6 @@
           "accent": "#1565c0"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "ifc-films",
         "itemCount": 0
       }
@@ -2075,7 +2022,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "genre-top-rated-action",
         "itemCount": 0
       }
@@ -2121,7 +2067,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "genre-top-rated-animation",
         "itemCount": 0
       }
@@ -2167,7 +2112,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "genre-top-rated-comedy",
         "itemCount": 0
       }
@@ -2213,7 +2157,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "genre-top-rated-crime",
         "itemCount": 0
       }
@@ -2259,7 +2202,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "genre-top-rated-drama",
         "itemCount": 0
       }
@@ -2305,7 +2247,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "genre-top-rated-horror",
         "itemCount": 0
       }
@@ -2351,7 +2292,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "genre-top-rated-scifi",
         "itemCount": 0
       }
@@ -2397,7 +2337,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "genre-top-rated-thriller",
         "itemCount": 0
       }
@@ -2459,7 +2398,6 @@
           "accent": "#b5651d"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "mood-cosy",
         "itemCount": 0
       }
@@ -2518,7 +2456,6 @@
           "accent": "#5b2a86"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "mood-mind-bending",
         "itemCount": 0
       }
@@ -2575,7 +2512,6 @@
           "accent": "#f2a900"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "mood-feel-good",
         "itemCount": 0
       }
@@ -2628,7 +2564,6 @@
           "accent": "#8b0000"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "mood-edge-of-your-seat",
         "itemCount": 0
       }
@@ -2680,7 +2615,6 @@
           "accent": "#4a6fa5"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "mood-tearjerkers",
         "itemCount": 0
       }
@@ -2731,7 +2665,6 @@
           "accent": "#c2185b"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "mood-date-night",
         "itemCount": 0
       }
@@ -2777,7 +2710,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "mood-epic-weekend",
         "itemCount": 0
       }
@@ -2819,7 +2751,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "mood-true-stories",
         "itemCount": 0
       }
@@ -2869,7 +2800,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "short-under-90",
         "itemCount": 0
       }
@@ -2914,7 +2844,6 @@
           "accent": "#e50914"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "streaming-netflix",
         "itemCount": 0
       }
@@ -2959,7 +2888,6 @@
           "accent": "#113ccf"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "streaming-disney-plus",
         "itemCount": 0
       }
@@ -3004,7 +2932,6 @@
           "accent": "#00a8e1"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "streaming-prime-video",
         "itemCount": 0
       }
@@ -3049,7 +2976,6 @@
           "accent": "#002be7"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "streaming-max",
         "itemCount": 0
       }
@@ -3094,7 +3020,6 @@
           "accent": "#333333"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "streaming-apple-tv",
         "itemCount": 0
       }
@@ -3139,7 +3064,6 @@
           "accent": "#1ce783"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "streaming-hulu",
         "itemCount": 0
       }
@@ -3189,7 +3113,6 @@
           "accent": "#0064ff"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "streaming-paramount-plus",
         "itemCount": 0
       }
@@ -3221,7 +3144,6 @@
           "accent": "#333333"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "streaming-apple-tv-originals",
         "itemCount": 0
       }
@@ -3253,7 +3175,6 @@
           "accent": "#113ccf"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "streaming-disney-plus-originals",
         "itemCount": 0
       }
@@ -3285,7 +3206,6 @@
           "accent": "#002be7"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "streaming-max-originals",
         "itemCount": 0
       }
@@ -3317,7 +3237,6 @@
           "accent": "#1ce783"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "streaming-hulu-originals",
         "itemCount": 0
       }
@@ -3349,7 +3268,6 @@
           "accent": "#e50914"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "streaming-netflix-originals",
         "itemCount": 0
       }
@@ -3381,7 +3299,6 @@
           "accent": "#ffb300"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "streaming-peacock-originals",
         "itemCount": 0
       }
@@ -3413,7 +3330,6 @@
           "accent": "#00a8e1"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "streaming-prime-video-originals",
         "itemCount": 0
       }
@@ -3445,7 +3361,6 @@
           "accent": "#b71c1c"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "streaming-shudder",
         "itemCount": 0
       }
@@ -3483,7 +3398,6 @@
           "accent": "#ff6600"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "seasonal-halloween",
         "itemCount": 0
       }
@@ -3532,7 +3446,6 @@
           "accent": "#ff8c00"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "seasonal-halloween-family",
         "itemCount": 0
       }
@@ -3570,7 +3483,6 @@
           "accent": "#b3000c"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "seasonal-christmas",
         "itemCount": 0
       }
@@ -3608,7 +3520,6 @@
           "accent": "#e91e63"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "seasonal-valentines",
         "itemCount": 0
       }
@@ -3640,7 +3551,6 @@
           "accent": "#ab47bc"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "seasonal-easter",
         "itemCount": 0
       }
@@ -3672,7 +3582,6 @@
           "accent": "#d84315"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "seasonal-thanksgiving",
         "itemCount": 0
       }
@@ -3704,7 +3613,6 @@
           "accent": "#ffd54f"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "seasonal-new-year",
         "itemCount": 0
       }
@@ -3736,7 +3644,6 @@
           "accent": "#ec407a"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "seasonal-aapi-heritage",
         "itemCount": 0
       }
@@ -3768,7 +3675,6 @@
           "accent": "#ff7043"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "seasonal-latinx-heritage",
         "itemCount": 0
       }
@@ -3800,7 +3706,6 @@
           "accent": "#7e57c2"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "seasonal-pride-month",
         "itemCount": 0
       }
@@ -3831,7 +3736,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "top-trending",
         "itemCount": 0
       }
@@ -3862,7 +3766,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "top-trending-today",
         "itemCount": 0
       }
@@ -3894,7 +3797,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "top-trending-movies",
         "itemCount": 0
       }
@@ -3926,7 +3828,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "top-trending-shows",
         "itemCount": 0
       }
@@ -3958,7 +3859,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "top-popular-movies",
         "itemCount": 0
       }
@@ -3990,7 +3890,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "top-popular-shows",
         "itemCount": 0
       }
@@ -4022,7 +3921,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "top-now-playing",
         "itemCount": 0
       }
@@ -4054,7 +3952,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "top-airing-today",
         "itemCount": 0
       }
@@ -4086,7 +3983,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "top-on-the-air",
         "itemCount": 0
       }
@@ -4118,7 +4014,6 @@
           "accent": "#f5c518"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "imdb-top-250-movies",
         "itemCount": 0
       }
@@ -4150,7 +4045,6 @@
           "accent": "#f5c518"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "imdb-top-250-shows",
         "itemCount": 0
       }
@@ -4182,7 +4076,6 @@
           "accent": "#e6b800"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "imdb-moviemeter-top-100",
         "itemCount": 0
       }
@@ -4223,7 +4116,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "genre-popular-action",
         "itemCount": 0
       }
@@ -4264,7 +4156,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "genre-popular-adventure",
         "itemCount": 0
       }
@@ -4305,7 +4196,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "genre-popular-animation",
         "itemCount": 0
       }
@@ -4346,7 +4236,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "genre-popular-comedy",
         "itemCount": 0
       }
@@ -4387,7 +4276,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "genre-popular-crime",
         "itemCount": 0
       }
@@ -4428,7 +4316,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "genre-popular-drama",
         "itemCount": 0
       }
@@ -4469,7 +4356,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "genre-popular-fantasy",
         "itemCount": 0
       }
@@ -4510,7 +4396,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "genre-popular-horror",
         "itemCount": 0
       }
@@ -4551,7 +4436,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "genre-popular-mystery",
         "itemCount": 0
       }
@@ -4592,7 +4476,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "genre-popular-romance",
         "itemCount": 0
       }
@@ -4633,7 +4516,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "genre-popular-scifi",
         "itemCount": 0
       }
@@ -4674,7 +4556,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "genre-popular-thriller",
         "itemCount": 0
       }
@@ -4720,7 +4601,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "world-korean",
         "itemCount": 0
       }
@@ -4772,7 +4652,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "world-japanese",
         "itemCount": 0
       }
@@ -4818,7 +4697,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "world-anime-films",
         "itemCount": 0
       }
@@ -4864,7 +4742,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "world-french",
         "itemCount": 0
       }
@@ -4910,7 +4787,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "world-spanish",
         "itemCount": 0
       }
@@ -4956,7 +4832,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "world-bollywood",
         "itemCount": 0
       }
@@ -5002,7 +4877,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "world-nordic-noir",
         "itemCount": 0
       }
@@ -5048,7 +4922,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "world-k-drama",
         "itemCount": 0
       }
@@ -5104,7 +4977,6 @@
           "accent": "#2e7d32"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "family-night",
         "itemCount": 0
       }
@@ -5150,7 +5022,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "family-animated",
         "itemCount": 0
       }
@@ -5196,7 +5067,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "tv-limited-series",
         "itemCount": 0
       }
@@ -5248,7 +5118,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "tv-sitcoms",
         "itemCount": 0
       }
@@ -5294,7 +5163,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "tv-prestige-drama",
         "itemCount": 0
       }
@@ -5340,7 +5208,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "tv-docuseries",
         "itemCount": 0
       }
@@ -5376,7 +5243,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "new-releases",
         "itemCount": 0
       }
@@ -5412,7 +5278,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "new-series",
         "itemCount": 0
       }
@@ -5448,7 +5313,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "recently-added",
         "itemCount": 0
       }
@@ -5494,7 +5358,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "for-you-unseen-acclaimed",
         "itemCount": 0
       }
@@ -5546,7 +5409,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "for-you-comfort-rewatches",
         "itemCount": 0
       }
@@ -5596,7 +5458,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "for-you-any-acclaimed-genre",
         "itemCount": 0
       }
@@ -5642,7 +5503,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "templateId": "any-sci-fi-or-fantasy",
         "itemCount": 0
       }
@@ -5678,7 +5538,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "localOnly": true,
         "templateId": "genre-movie-action",
         "itemCount": 0
@@ -5715,7 +5574,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "localOnly": true,
         "templateId": "genre-movie-adventure",
         "itemCount": 0
@@ -5752,7 +5610,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "localOnly": true,
         "templateId": "genre-movie-animation",
         "itemCount": 0
@@ -5789,7 +5646,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "localOnly": true,
         "templateId": "genre-movie-comedy",
         "itemCount": 0
@@ -5826,7 +5682,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "localOnly": true,
         "templateId": "genre-movie-crime",
         "itemCount": 0
@@ -5863,7 +5718,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "localOnly": true,
         "templateId": "genre-movie-documentary",
         "itemCount": 0
@@ -5900,7 +5754,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "localOnly": true,
         "templateId": "genre-movie-drama",
         "itemCount": 0
@@ -5937,7 +5790,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "localOnly": true,
         "templateId": "genre-movie-family",
         "itemCount": 0
@@ -5974,7 +5826,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "localOnly": true,
         "templateId": "genre-movie-fantasy",
         "itemCount": 0
@@ -6011,7 +5862,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "localOnly": true,
         "templateId": "genre-movie-history",
         "itemCount": 0
@@ -6048,7 +5898,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "localOnly": true,
         "templateId": "genre-movie-horror",
         "itemCount": 0
@@ -6085,7 +5934,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "localOnly": true,
         "templateId": "genre-movie-music",
         "itemCount": 0
@@ -6122,7 +5970,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "localOnly": true,
         "templateId": "genre-movie-mystery",
         "itemCount": 0
@@ -6159,7 +6006,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "localOnly": true,
         "templateId": "genre-movie-romance",
         "itemCount": 0
@@ -6196,7 +6042,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "localOnly": true,
         "templateId": "genre-movie-science-fiction",
         "itemCount": 0
@@ -6233,7 +6078,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "localOnly": true,
         "templateId": "genre-movie-tv-movie",
         "itemCount": 0
@@ -6270,7 +6114,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "localOnly": true,
         "templateId": "genre-movie-thriller",
         "itemCount": 0
@@ -6307,7 +6150,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "localOnly": true,
         "templateId": "genre-movie-war",
         "itemCount": 0
@@ -6344,7 +6186,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "localOnly": true,
         "templateId": "genre-movie-western",
         "itemCount": 0
@@ -6381,7 +6222,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "localOnly": true,
         "templateId": "network-hbo",
         "itemCount": 0
@@ -6418,7 +6258,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "localOnly": true,
         "templateId": "network-netflix",
         "itemCount": 0
@@ -6455,7 +6294,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "localOnly": true,
         "templateId": "network-prime-video",
         "itemCount": 0
@@ -6492,7 +6330,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "localOnly": true,
         "templateId": "network-disney-plus",
         "itemCount": 0
@@ -6529,7 +6366,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "localOnly": true,
         "templateId": "network-apple-tv",
         "itemCount": 0
@@ -6566,7 +6402,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "localOnly": true,
         "templateId": "network-hulu",
         "itemCount": 0
@@ -6603,7 +6438,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "localOnly": true,
         "templateId": "network-hbo-max",
         "itemCount": 0
@@ -6640,7 +6474,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "localOnly": true,
         "templateId": "network-paramount-plus",
         "itemCount": 0
@@ -6677,7 +6510,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "localOnly": true,
         "templateId": "network-peacock",
         "itemCount": 0
@@ -6714,7 +6546,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "localOnly": true,
         "templateId": "network-amc",
         "itemCount": 0
@@ -6751,7 +6582,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "localOnly": true,
         "templateId": "network-fx",
         "itemCount": 0
@@ -6788,7 +6618,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "localOnly": true,
         "templateId": "network-showtime",
         "itemCount": 0
@@ -6825,7 +6654,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "localOnly": true,
         "templateId": "network-starz",
         "itemCount": 0
@@ -6862,7 +6690,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "localOnly": true,
         "templateId": "network-nbc",
         "itemCount": 0
@@ -6899,7 +6726,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "localOnly": true,
         "templateId": "network-cbs",
         "itemCount": 0
@@ -6936,7 +6762,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "localOnly": true,
         "templateId": "network-abc",
         "itemCount": 0
@@ -6973,7 +6798,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "localOnly": true,
         "templateId": "network-fox",
         "itemCount": 0
@@ -7010,7 +6834,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "localOnly": true,
         "templateId": "network-the-cw",
         "itemCount": 0
@@ -7047,7 +6870,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "localOnly": true,
         "templateId": "network-pbs",
         "itemCount": 0
@@ -7084,7 +6906,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "localOnly": true,
         "templateId": "network-bbc-one",
         "itemCount": 0
@@ -7121,7 +6942,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "localOnly": true,
         "templateId": "network-bbc-two",
         "itemCount": 0
@@ -7158,7 +6978,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "localOnly": true,
         "templateId": "network-channel-4",
         "itemCount": 0
@@ -7195,7 +7014,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "localOnly": true,
         "templateId": "network-itv",
         "itemCount": 0
@@ -7232,7 +7050,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "localOnly": true,
         "templateId": "network-adult-swim",
         "itemCount": 0
@@ -7269,7 +7086,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "localOnly": true,
         "templateId": "network-comedy-central",
         "itemCount": 0
@@ -7306,7 +7122,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "localOnly": true,
         "templateId": "network-cartoon-network",
         "itemCount": 0
@@ -7343,7 +7158,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "localOnly": true,
         "templateId": "network-nickelodeon",
         "itemCount": 0
@@ -7380,7 +7194,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "localOnly": true,
         "templateId": "network-disney-channel",
         "itemCount": 0
@@ -7417,7 +7230,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "localOnly": true,
         "templateId": "network-syfy",
         "itemCount": 0
@@ -7454,7 +7266,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "localOnly": true,
         "templateId": "network-usa-network",
         "itemCount": 0
@@ -7491,7 +7302,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "localOnly": true,
         "templateId": "network-tnt",
         "itemCount": 0
@@ -7528,7 +7338,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "localOnly": true,
         "templateId": "network-crunchyroll",
         "itemCount": 0
@@ -7565,7 +7374,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "localOnly": true,
         "templateId": "network-discovery",
         "itemCount": 0
@@ -7602,7 +7410,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "localOnly": true,
         "templateId": "network-national-geographic",
         "itemCount": 0
@@ -7639,7 +7446,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "localOnly": true,
         "templateId": "movie-studio-warner-bros",
         "itemCount": 0
@@ -7676,7 +7482,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "localOnly": true,
         "templateId": "movie-studio-universal",
         "itemCount": 0
@@ -7713,7 +7518,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "localOnly": true,
         "templateId": "movie-studio-paramount",
         "itemCount": 0
@@ -7750,7 +7554,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "localOnly": true,
         "templateId": "movie-studio-columbia",
         "itemCount": 0
@@ -7787,7 +7590,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "localOnly": true,
         "templateId": "movie-studio-disney",
         "itemCount": 0
@@ -7824,7 +7626,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "localOnly": true,
         "templateId": "movie-studio-20th-century",
         "itemCount": 0
@@ -7861,7 +7662,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "localOnly": true,
         "templateId": "movie-studio-marvel",
         "itemCount": 0
@@ -7898,7 +7698,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "localOnly": true,
         "templateId": "movie-studio-lucasfilm",
         "itemCount": 0
@@ -7935,7 +7734,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "localOnly": true,
         "templateId": "movie-studio-dreamworks-animation",
         "itemCount": 0
@@ -7972,7 +7770,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "localOnly": true,
         "templateId": "movie-studio-illumination",
         "itemCount": 0
@@ -8009,7 +7806,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "localOnly": true,
         "templateId": "movie-studio-legendary",
         "itemCount": 0
@@ -8046,7 +7842,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "localOnly": true,
         "templateId": "movie-studio-new-line",
         "itemCount": 0
@@ -8083,7 +7878,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "localOnly": true,
         "templateId": "movie-studio-mgm",
         "itemCount": 0
@@ -8120,7 +7914,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "localOnly": true,
         "templateId": "movie-studio-lionsgate",
         "itemCount": 0
@@ -8157,7 +7950,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "localOnly": true,
         "templateId": "movie-studio-blumhouse",
         "itemCount": 0
@@ -8194,7 +7986,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "localOnly": true,
         "templateId": "movie-studio-focus-features",
         "itemCount": 0
@@ -8231,7 +8022,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "localOnly": true,
         "templateId": "movie-studio-searchlight",
         "itemCount": 0
@@ -8268,7 +8058,6 @@
           "mode": "auto"
         },
         "browseInApps": true,
-        "enabled": true,
         "localOnly": true,
         "templateId": "movie-studio-amblin",
         "itemCount": 0
