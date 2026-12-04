@@ -102,12 +102,20 @@ func (e *Engine) registerEtherCollection(ctx context.Context, info core.RowSourc
 	if err := cs.RegisterEtherRow(info, e.rawEtherTitles); err != nil {
 		return err
 	}
+	params := map[string]string{}
 	for _, p := range info.Params {
-		if p.Required {
-			return nil // these get one collection for each concrete source
+		if !p.Required {
+			continue
+		}
+		if p.Default != "" {
+			params[p.Key] = p.Default
+		} else if len(p.Choices) > 0 {
+			params[p.Key] = p.Choices[0].Value
+		} else {
+			return nil // shelves get one collection for each declared shelf
 		}
 	}
-	return cs.EnsureEtherRow(ctx, etherRowCollectionID(info.Kind), info.Title, core.CollectionSource{Kind: etherSourcePrefix + info.Kind})
+	return cs.EnsureEtherRow(ctx, etherRowCollectionID(info.Kind), info.Title, core.CollectionSource{Kind: etherSourcePrefix + info.Kind, Params: params})
 }
 
 func etherVariantID(kind string, params map[string]string) string {

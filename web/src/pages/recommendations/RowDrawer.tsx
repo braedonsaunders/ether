@@ -2048,7 +2048,9 @@ export function RowDrawer({
     return editCollectionHref(collectionId, `/recommendations?${back}`);
   })();
   const pinnedAt = row?.placement.mode === "pinned" ? row.placement.position : undefined;
-  const missing = (source?.params ?? []).filter((p) => p.required && !row?.source.params?.[p.key]);
+  const missing = builtIn
+    ? []
+    : (source?.params ?? []).filter((p) => p.required && !row?.source.params?.[p.key]);
   const title = adding
     ? source && !picking
       ? pinnedAt

@@ -287,6 +287,7 @@ func (e *Engine) NormalizePage(ctx context.Context, p core.RowPage) (core.RowPag
 	if err := p.ValidateStructure(); err != nil {
 		return p, &ValidationError{Problems: []Problem{{"page", err.Error()}}}
 	}
+	resolved := e.resolveEtherOptions(ctx, p)
 	for i, r := range p.Rows {
 		if err := normalizeCollectionPage(p.Key, &p.Rows[i]); err != nil {
 			return p, &ValidationError{Problems: []Problem{{fmt.Sprintf("rows[%d].collectionPage", i), err.Error()}}}
@@ -300,7 +301,7 @@ func (e *Engine) NormalizePage(ctx context.Context, p core.RowPage) (core.RowPag
 		if !ok {
 			return p, &ValidationError{Problems: []Problem{{fmt.Sprintf("rows[%d].source", i), fmt.Sprintf("%q is not a row source", r.Source.Kind)}}}
 		}
-		if err := src.ValidateParams(r.Source.Params); err != nil {
+		if err := src.ValidateParams(resolved.Rows[i].Source.Params); err != nil {
 			return p, &ValidationError{Problems: []Problem{{fmt.Sprintf("rows[%d].source", i), err.Error()}}}
 		}
 		if r.Scope.PerLibrary && !src.Split {

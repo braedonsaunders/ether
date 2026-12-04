@@ -141,7 +141,7 @@ func (s *Service) ResetEtherRow(ctx context.Context, id string) (*core.Collectio
 // EtherRowSpec shares the existing request-memoized collection descriptors.
 func (s *Service) EtherRowSpec(ctx context.Context, id string) *core.CollectionSpec {
 	rows, _ := reqmemo.Do(ctx, fmt.Sprintf("ether-row-specs:%p", s), func() (map[string]*core.CollectionSpec, error) {
-		rows, err := s.loadRows(ctx)
+		rows, err := s.readSpecRows(ctx, " WHERE builtin=1 AND slug>=? AND slug<?", "ether-row-", "ether-row.")
 		out := map[string]*core.CollectionSpec{}
 		for _, row := range rows {
 			if row.builtin && strings.HasPrefix(row.slug, "ether-row-") {
