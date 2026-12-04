@@ -1,10 +1,12 @@
 package webdav
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -349,5 +351,46 @@ func TestRegisteredRoutesMatchMountedRouter(t *testing.T) {
 	routes := inst.(frontend.RouteSource).Routes()
 	if !slices.Equal(got, routes) || len(routes) != 4 {
 		t.Fatalf("inventory=%v routes=%v", got, routes)
+	}
+}
+
+func TestWebDAVGETLogsWarningWhenClientIPUnavailable(t *testing.T) {
+	movie := frontend.Title{Key: frontend.RatingKey(1000000000000042), Type: "movie", Title: "Film", Year: 2024}
+	var logBuf bytes.Buffer
+	host := frontend.Host{
+		Identity: frontendtest.Identity{ResolveFunc: func(_ context.Context, token string) (*frontend.Viewer, error) {
+			if token != "grant" {
+				return nil, errors.New("bad grant")
+			}
+			return &frontend.Viewer{ID: 7}, nil
+		}},
+		Experience: frontendtest.Experience{
+			ViewsFunc: func(context.Context, *frontend.Viewer) ([]frontend.View, error) {
+				return []frontend.View{{ID: "movies", Type: "movie"}}, nil
+			},
+			LibraryItemsFunc: func(context.Context, *frontend.Viewer, frontend.Device, string, frontend.ItemQuery) (frontend.Page, error) {
+				return frontend.Page{Items: []frontend.Title{movie}, Total: 1}, nil
+			},
+		},
+		Sessions:     frontendtest.Sessions{},
+		LazyStreams:  &authenticatedRanges{},
+		Capabilities: frontendtest.Capabilities{},
+		ClientIP:     func(*http.Request) (netip.Addr, bool) { return netip.Addr{}, false },
+		Log:          slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn})),
+	}
+	inst, err := (Frontend{}).Mount(context.Background(), host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/webdav/Movies/Film%20%282024%29/Film%20%282024%29.mkv", nil)
+	req.SetBasicAuth("7", "grant")
+	req.Header.Set("Range", "bytes=0-1")
+	w := httptest.NewRecorder()
+	inst.Handler().ServeHTTP(w, req)
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status=%d want=503", w.Code)
+	}
+	if !strings.Contains(logBuf.String(), "trustedProxies") {
+		t.Fatalf("expected trustedProxies hint in warning log, got: %q", logBuf.String())
 	}
 }
