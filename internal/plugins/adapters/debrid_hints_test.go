@@ -155,8 +155,7 @@ func TestDebridCacheHintTimeoutsKeepPluginHealthy(t *testing.T) {
 			<-ctx.Done()
 			return plugins.Response{}, ctx.Err()
 		},
-		"late answer": func(ctx context.Context, _ context.CancelFunc) (plugins.Response, error) {
-			<-ctx.Done()
+		"late answer": func(context.Context, context.CancelFunc) (plugins.Response, error) {
 			return plugins.Response{Status: 200, Body: json.RawMessage(`{"cached":{"` + hintHashA + `":["realdebrid"]}}`)}, nil
 		},
 		"route budget spent first": func(context.Context, context.CancelFunc) (plugins.Response, error) {
@@ -175,8 +174,8 @@ func TestDebridCacheHintTimeoutsKeepPluginHealthy(t *testing.T) {
 			defer cancel()
 			var caller context.Context = ctx
 			if name == "late answer" {
-				// The child runtime call sees the expired deadline immediately
-				// while the caller still has a live Done channel.
+				// Let the runtime reply after the reported deadline while
+				// cancellation is still pending.
 				caller = expiredHintDeadline{ctx}
 			}
 			called := false
