@@ -6,6 +6,7 @@ import (
 	"mime"
 	"strings"
 
+	"github.com/braedonsaunders/ether/internal/clientreg"
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
@@ -183,9 +184,17 @@ func (b Builder) Build(ctx context.Context, device DeviceInfo, profile DevicePro
 		c.SubtitleCodecs = []string{}
 	}
 	c.DVProfiles = append([]int(nil), device.DVProfiles...)
-	deriveVideo(&c, profile)
 	if c.Product == "" {
 		c.Product = userAgent
+	}
+	android := clientreg.AndroidMobile(c)
+	if android && device.MaxHeight > 0 {
+		c.ExplicitMaxHeight = true
+		c.MaxHeightSource = "device capability declaration"
+	}
+	deriveVideo(&c, profile, android)
+	if android && c.MaxHeight == 0 {
+		c.MaxHeight, c.MaxHeightSource = 1080, "Android mobile fallback"
 	}
 	for _, s := range device.VideoCodecs {
 		c.VideoCodecs = add(c.VideoCodecs, s)

@@ -1367,6 +1367,7 @@
     {
       "id": "android-mobile-ceiling",
       "role": "quirk",
+      "notes": "Android phones and tablets use a 1080p fallback when the client supplies no UHD decoder evidence. The quirk also identifies the legacy owner quality-rule lift (#187).",
       "quirks": ["android-mobile-ceiling"],
       "match": {
         "all": [

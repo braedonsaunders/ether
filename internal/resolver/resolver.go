@@ -21,6 +21,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/braedonsaunders/ether/internal/clientreg"
 	"github.com/braedonsaunders/ether/internal/clusterbus"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
@@ -996,6 +997,14 @@ func (s *Service) Resolve(ctx context.Context, req core.ResolveRequest) (*core.R
 	inLib := s.membershipFor(ctx, req.Title)
 	dec := decideProfile(q, req.Client, req.User, titleTarget(req.Title, inLib))
 	req.Client = dec.caps
+	if req.Client.Protocol != "plex" && mobileAuto(req.Client) && clientreg.AndroidMobile(req.Client) {
+		if videoOff, _ := s.transcodeSettingsFor(req.Client); !videoOff {
+			if !req.Client.OwnerPlayback.Bitrate && req.Client.MaxBitrateKbps > 0 {
+				req.Client.MaxBitrateKbps = req.Client.QualityRuleMaxBitrateKbps
+			}
+			req.Client.PreferredSourceHeight = 0
+		}
+	}
 	if h := req.RecoveryMaxHeight; h > 0 {
 		if dec.profile.MaxHeight == 0 || dec.profile.MaxHeight > h {
 			dec.profile.MaxHeight = h
@@ -3796,6 +3805,15 @@ func rejectPolicyWithTranscode(rel core.Release, t *core.Title, profile core.Qua
 func rejectPolicy(rel core.Release, t *core.Title, profile core.QualityProfile, caps core.ClientCaps, preferred, ceilingBypass bool) string {
 	if caps.QualityRuleMaxHeight > 0 && rel.Info.Height > caps.QualityRuleMaxHeight {
 		return ReasonAboveProfileMaxResolution
+	}
+	if !ceilingBypass && mobileAuto(caps) && !caps.OwnerPlayback.Height {
+		codec := rel.Info.VideoCodec
+		if h := caps.VideoMaxHeights[codec]; h > 0 && rel.Info.Height > h {
+			return ReasonAboveClientMaxResolution
+		}
+		if h := clientreg.DecoderLevelHeight(codec, caps.VideoLevels[codec]); h > 0 && rel.Info.Height > h {
+			return ReasonAboveClientMaxResolution
+		}
 	}
 	if (!ceilingBypass || caps.Download) && profile.MaxHeight > 0 && rel.Info.Height > profile.MaxHeight {
 		// Offline playback also has a native-file ceiling:

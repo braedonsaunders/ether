@@ -195,3 +195,53 @@ func AppFor(protocol string, id Identity) string {
 	}
 	return ""
 }
+
+// AndroidMobile reports whether the Android phone and tablet fallback applies.
+func AndroidMobile(caps core.ClientCaps) bool {
+	return Mobile(caps) && HasQuirk(Identity{Product: caps.Product, Platform: caps.Platform, Device: caps.Device, Model: caps.Model, Version: caps.Version}, "android-mobile-ceiling")
+}
+
+// UHDDecoder identifies codecs whose unrestricted direct-play declaration
+// is used as UHD evidence for a mobile client.
+func UHDDecoder(codec string) bool {
+	switch codec {
+	case "hevc", "h265", "vp9", "av1":
+		return true
+	default:
+		return false
+	}
+}
+
+// DecoderLevelHeight estimates a standard video height from a codec level.
+// HEVC uses general_level_idc (level 4.0 = 120, level 5.0 = 150).
+func DecoderLevelHeight(codec string, level int) int {
+	if level <= 0 {
+		return 0
+	}
+	switch codec {
+	case "h264":
+		switch {
+		case level <= 30:
+			return 480
+		case level <= 32:
+			return 720
+		case level <= 42:
+			return 1080
+		default:
+			return 2160
+		}
+	case "hevc", "h265":
+		switch {
+		case level < 90:
+			return 480
+		case level < 120:
+			return 720
+		case level < 150:
+			return 1080
+		default:
+			return 2160
+		}
+	default:
+		return 0
+	}
+}

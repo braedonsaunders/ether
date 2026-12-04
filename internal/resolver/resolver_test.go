@@ -207,14 +207,26 @@ func TestAliensAutoSourceFollowsQualityWithinMobileCeiling(t *testing.T) {
 	svc := New(idx, fakeHealth{}, nil, cfg, Options{})
 	t.Cleanup(func() { _ = svc.Close() })
 	title := matrixTitle()
-	title.Title, title.Year = "Aliens", 1986
+	title.Title, title.Year, title.Runtime = "Aliens", 1986, 137*time.Minute
 	phone := core.ClientCaps{Protocol: "plex", Product: "Plex for iOS", Platform: "iOS", Device: "iPhone",
 		MaxHeight: 720, DeviceMaxHeight: 1080, DeviceMaxHeightCaptured: true, VideoCodecs: []string{"h264", "hevc"}}
+	iphone := phone
+	iphone.DeviceMaxHeight = 2160
+	limitedIPhone := iphone
+	limitedIPhone.VideoLevels = map[string]int{"hevc": 120}
+	android := iphone
+	android.Product, android.Platform, android.Device = "Plex for Android (Mobile)", "Android", "Pixel"
+	jellyfin := android
+	jellyfin.Protocol, jellyfin.Product, jellyfin.MaxBitrateKbps = "jellyfin", "Jellyfin Android", 2000
 	for _, tc := range []struct {
 		caps core.ClientCaps
 		want string
 	}{
 		{phone, "hd"},
+		{iphone, "uhd"},
+		{limitedIPhone, "hd"},
+		{android, "uhd"},
+		{jellyfin, "uhd"},
 		{appleTVCaps(), "uhd"},
 	} {
 		got, err := svc.Resolve(context.Background(), core.ResolveRequest{Title: title, Client: tc.caps})

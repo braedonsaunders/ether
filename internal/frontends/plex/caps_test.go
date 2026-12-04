@@ -468,3 +468,32 @@ func TestCapabilityOverrideMatchesDeviceName(t *testing.T) {
 		t.Fatalf("forced DeviceName override did not apply: %+v", forced)
 	}
 }
+
+func TestAndroidMobileDecoderDeclarations(t *testing.T) {
+	const direct = "add-direct-play-profile(type=videoProfile&container=mkv&videoCodec=hevc)"
+	const level = "+add-limitation(scope=videoCodec&scopeName=hevc&type=upperBound&name=video.level&value="
+	const height = "+add-limitation(scope=videoCodec&scopeName=hevc&type=upperBound&name=video.height&value="
+	const hdr = "+add-limitation(scope=videoCodec&scopeName=hevc&type=match&name=video.colorTrc&list=smpte2084)"
+	for _, tc := range []struct {
+		name, extra, legacy string
+		height              int
+		hdr                 bool
+	}{
+		{"registry fallback", "", "", 1080, false},
+		{"HLS target alone", "add-transcode-target(type=videoProfile&protocol=hls&videoCodec=hevc)", "", 1080, false},
+		{"unbounded direct play", direct, "", 2160, false},
+		{"UHD level", direct + level + "153)", "", 2160, false},
+		{"HD level", direct + level + "120)", "", 1080, false},
+		{"HD height", direct + level + "153)" + height + "720)", "", 720, false},
+		{"reported HDR", direct + hdr, "", 2160, true},
+		{"legacy decoder", "", "videoDecoders=h264{resolution:1080},h265{level:153}", 2160, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pr := &Request{Product: "Plex for Android (Mobile)", Platform: "Android", ProfileName: "Android", ProfileExtra: tc.extra, ClientCapabilities: tc.legacy}
+			got := pr.ClientCaps(0)
+			if got.MaxHeight != tc.height || got.HDR10 != tc.hdr {
+				t.Fatalf("height = %d, HDR = %t", got.MaxHeight, got.HDR10)
+			}
+		})
+	}
+}

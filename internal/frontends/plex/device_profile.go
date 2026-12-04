@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/braedonsaunders/ether/internal/clientreg"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontends/plex/model"
 )
@@ -507,7 +508,23 @@ func (s *Server) applyDeviceProfile(pr *Request, t *frontend.Title, ps *frontend
 			return nil
 		}
 	}
+	if resolvedPlayerProfile(pr) == "Android" && clientreg.AndroidMobile(p.caps) && p.caps.MaxHeight > 1080 {
+		// The legacy named profile supplies fallback dimensions. Keep all
+		// request-local limits when extending it with the modern decoder profile.
+		rule.limits = slices.DeleteFunc(slices.Clone(rule.limits), func(l deviceLimit) bool {
+			return l.field == "video.width" || l.field == "video.height"
+		})
+	}
 	rule = extendDeviceProfile(rule, pr.ProfileExtra)
+	if clientreg.AndroidMobile(p.caps) {
+		for i, limit := range rule.limits {
+			if limit.field == "video.level" && normalizeCodec(limit.codec) == "hevc" {
+				if level, err := strconv.Atoi(limit.value); err == nil {
+					rule.limits[i].value = strconv.Itoa(androidDecoderLevel(limit.codec, level))
+				}
+			}
+		}
+	}
 	// Named profiles describe older devices. Carry model-backed AV1 into
 	// a supported file container while keeping the profile's other limits.
 	if v := ps.Info.Video(); v != nil && normalizeCodec(v.Codec) == "av1" &&

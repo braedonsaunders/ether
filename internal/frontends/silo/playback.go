@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/clientreg"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/caps"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
@@ -123,8 +124,10 @@ func (i *instance) playbackStart(w http.ResponseWriter, r *http.Request) {
 	}
 	d := device(r)
 	height, _ := strconv.Atoi(strings.TrimSuffix(b.Capabilities.Resolution, "p"))
-	if h, e := strconv.Atoi(strings.TrimSuffix(b.Quality, "p")); e == nil && h > 0 && (height == 0 || h < height) {
-		height = h
+	qualityHeight, _ := strconv.Atoi(strings.TrimSuffix(b.Quality, "p"))
+	mobile := clientreg.Mobile(frontend.ClientCaps{Product: d.Client, Platform: d.Platform, DeviceName: d.DeviceName})
+	if (!mobile || frontend.IsCatchUpGUID(b.FileID)) && qualityHeight > 0 && (height == 0 || qualityHeight < height) {
+		height = qualityHeight
 	}
 	// The original file plays any codec the device decodes (including player
 	// software decoders listed under original_http.audio_decode_codecs on
@@ -232,6 +235,9 @@ func (i *instance) playbackStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	options := frontend.DecideOptions{DirectPlay: direct, DirectStream: hls, AudioStream: -1, SubtitleStream: -1}
+	if mobile && qualityHeight > 0 {
+		options.MaxHeight = qualityHeight
+	}
 	if (b.Audio != nil && *b.Audio < 0) || (b.Subtitle != nil && *b.Subtitle < -1) {
 		http.Error(w, "Bad Request", 400)
 		return
