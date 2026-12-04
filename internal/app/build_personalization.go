@@ -260,6 +260,9 @@ func (a *App) buildPersonalization(ctx context.Context, cfg config.Config) error
 	if a.personalize, err = personalize.New(personalizeOptions); err != nil {
 		return fmt.Errorf("personalization: %w", err)
 	}
+	if a.collections != nil {
+		a.collections.SetCollectionPageCleanup(a.personalize.WithCollectionPageCleanup)
+	}
 	// One-time: the Home layout and collection rows become Recommendations
 	// pages (rows-pages-v1).
 	if err := a.migrateRowsPages(ctx); err != nil {

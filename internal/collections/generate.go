@@ -159,7 +159,7 @@ func (s *Service) parseDraft(ctx context.Context, content, mediaType string) (*c
 	var notes []string
 	sp := core.CollectionSpec{
 		Name: firstNonEmpty(d.Name, d.Title), Description: d.Description, MediaType: strings.ToLower(d.MediaType),
-		Match: strings.ToLower(d.Match), Sort: d.Sort, Refresh: RefreshDaily, Enabled: true,
+		Match: strings.ToLower(d.Match), Sort: d.Sort, Refresh: RefreshDaily,
 		Artwork:      core.CollectionArtwork{Mode: "auto"},
 		BrowseInApps: true,
 	}

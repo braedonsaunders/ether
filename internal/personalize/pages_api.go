@@ -74,12 +74,10 @@ func (e *Engine) PageSources(ctx context.Context, key core.PageKey) (core.PageSo
 	out := core.PageSources{Sources: []core.PageSource{}, Libraries: libs}
 	var cardRefs []core.ParamOption
 	for _, sp := range e.collectionSpecs(ctx) {
-		if sp.OwnerUserID == 0 && sp.Enabled && sp.RatingKey != "" {
+		if sp.OwnerUserID == 0 && sp.BrowseInApps && sp.RatingKey != "" {
 			cardRefs = append(cardRefs, core.ParamOption{Value: sp.RatingKey, Label: sp.Name})
 		}
-		if sp.OwnerUserID == 0 {
-			out.Collections = append(out.Collections, core.CollectionRef{ID: sp.ID, Name: sp.Name, Count: sp.ItemCount})
-		}
+		out.Collections = append(out.Collections, core.CollectionRef{ID: sp.ID, Name: sp.Name, Count: sp.ItemCount})
 	}
 	for _, s := range e.SourceInfos() {
 		if s.HomeOnly && key != core.PageHome {
@@ -150,15 +148,23 @@ func (e *Engine) CollectionUsage(ctx context.Context, collectionID string, pageN
 	out := []core.PageUsage{}
 	for _, p := range e.Pages(ctx) {
 		for _, r := range p.Rows {
-			if r.Source.Kind != SourceCollection || r.Source.Param("collection", "") != collectionID {
-				continue
-			}
-			u := core.PageUsage{Page: p.Key, RowID: r.ID, RowName: r.Name, Placement: r.Placement.Mode, Position: r.Placement.Position,
+			usage := core.PageUsage{Page: p.Key, RowID: r.ID, RowName: r.Name, Placement: r.Placement.Mode, Position: r.Placement.Position,
 				Schedule: ScheduleSummary(r.Placement.When, r.Placement.Devices)}
 			if pageName != nil {
-				u.PageName = pageName(p.Key)
+				usage.PageName = pageName(p.Key)
 			}
-			out = append(out, u)
+			if r.Source.Kind == SourceCollection && r.Source.Param("collection", "") == collectionID {
+				out = append(out, usage)
+			}
+			if r.CollectionPage != nil {
+				for _, child := range r.CollectionPage.Rows {
+					if child.Source.Kind == SourceCollection && child.Source.Param("collection", "") == collectionID {
+						childUse := usage
+						childUse.RowID, childUse.RowName, childUse.ParentRowID = child.ID, child.Name, r.ID
+						out = append(out, childUse)
+					}
+				}
+			}
 		}
 	}
 	return out

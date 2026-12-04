@@ -54,7 +54,7 @@ func (s *Service) ListSpecs(ctx context.Context) ([]core.CollectionSpec, error) 
 
 // ListSpecsLight returns every collection's stored descriptor without waiting
 // on the catalogue index or recomputing facet item counts (used by Home
-// Designer's AvailableRows, which only reads id, name, enabled and mediaType).
+// Designer's AvailableRows, which only reads id, name, mediaType).
 func (s *Service) ListSpecsLight(ctx context.Context) ([]core.CollectionSpec, error) {
 	rows, err := s.loadRows(ctx)
 	if err != nil {
@@ -108,8 +108,7 @@ func (s *Service) CreateSpecDeferred(ctx context.Context, sp core.CollectionSpec
 	return &v, nil
 }
 
-// UpdateSpec replaces a collection. Built-ins accept only enabled,
-// targets, artwork, rotate and limit.
+// UpdateSpec replaces a collection. Built-ins accept only visibility, artwork, rotate and limit.
 func (s *Service) UpdateSpec(ctx context.Context, id string, sp core.CollectionSpec) (*core.CollectionSpec, error) {
 	row, err := s.rowByID(ctx, id)
 	if err != nil {
@@ -152,7 +151,7 @@ func (s *Service) prepareUpdate(row *specRow, sp *core.CollectionSpec) error {
 			sp.AddonSync = nil
 		}
 	}
-	// Allow unchanged removed add-on sources so owners can unpublish, rename
+	// Allow unchanged removed add-on sources so owners can hide from browse, rename
 	// or reorganize a collection whose catalogue disappeared from its add-on.
 	var allowMissing map[string]bool
 	if row.spec.AddonSync != nil && row.spec.AddonSync.Removed {
@@ -213,7 +212,7 @@ func (s *Service) UpdateSpecFromAddonSync(ctx context.Context, id string, mutate
 
 // membershipSpecEqual reports whether two normalized specs evaluate to the same
 // persisted member set and order. Presentation and publication edits (targets,
-// schedule, artwork, rotate, description, enabled, refresh) do not invalidate
+// schedule, artwork, rotate, description, visibility, refresh) do not invalidate
 // existing built members.
 func membershipSpecEqual(a, b core.CollectionSpec) bool {
 	type key struct {
@@ -264,26 +263,24 @@ func (s *Service) remoteBuildGate() chan struct{} {
 }
 
 func (s *Service) afterSave(ctx context.Context, row *specRow) (*core.CollectionSpec, error) {
-	if row.enabled {
-		if hasRemoteListSource(row.spec) {
-			gate := s.remoteBuildGate()
-			go func() {
-				gate <- struct{}{}
-				defer func() { <-gate }()
-				bctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-				defer cancel()
-				_, _ = s.build(bctx, row)
-			}()
-			v := row.view()
-			return &v, nil
-		}
-		bctx, cancel := context.WithTimeout(ctx, s.buildBudget)
-		_, err := s.build(bctx, row)
-		cancel()
-		if err != nil {
-			// build keeps running for other callers; the scheduler retries.
-			s.log.Debug("collections: initial build did not finish", "id", row.publicID(), "err", err)
-		}
+	if hasRemoteListSource(row.spec) {
+		gate := s.remoteBuildGate()
+		go func() {
+			gate <- struct{}{}
+			defer func() { <-gate }()
+			bctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+			defer cancel()
+			_, _ = s.build(bctx, row)
+		}()
+		v := row.view()
+		return &v, nil
+	}
+	bctx, cancel := context.WithTimeout(ctx, s.buildBudget)
+	_, err := s.build(bctx, row)
+	cancel()
+	if err != nil {
+		// build keeps running for other callers; the scheduler retries.
+		s.log.Debug("collections: initial build did not finish", "id", row.publicID(), "err", err)
 	}
 	fresh, err := s.rowByID(ctx, idString(row.id))
 	if err != nil {
@@ -598,12 +595,12 @@ func (s *Service) FindCollectionCardKeys(ctx context.Context, prefix string, lim
 			seek += " AND " + name + "<?"
 			args = append(args, upper)
 		}
-		rows, err = s.db.QueryContext(ctx, "SELECT id FROM collections_specs WHERE enabled=1 AND owner_user_id=0 AND "+seek+" ORDER BY "+name+",id LIMIT ?", append(args, limit)...)
+		rows, err = s.db.QueryContext(ctx, "SELECT id FROM collections_specs WHERE browse_mode<>0 AND owner_user_id=0 AND "+seek+" ORDER BY "+name+",id LIMIT ?", append(args, limit)...)
 	} else {
 		pattern := strings.NewReplacer(`\`, `\\`, "%", `\%`, "_", `\_`).Replace(prefix) + "%"
 		rows, err = s.db.QueryContext(ctx, `
 			SELECT id FROM collections_specs
-			WHERE enabled=1 AND owner_user_id=0 AND json_extract(spec_json, '$.name') LIKE ? ESCAPE '\'
+			WHERE browse_mode<>0 AND owner_user_id=0 AND json_extract(spec_json, '$.name') LIKE ? ESCAPE '\'
 			ORDER BY json_extract(spec_json, '$.name') COLLATE NOCASE, id LIMIT ?`, pattern, limit)
 	}
 	if err != nil {

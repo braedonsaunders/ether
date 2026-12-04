@@ -46,7 +46,7 @@ func WithCollectionCardFilter(filter func(context.Context, *core.User, core.Medi
 	return func(s *Service) { s.cardFilter = filter }
 }
 
-// CollectionCardHeaders reads enabled shared collection metadata and proves it
+// CollectionCardHeaders reads shared collection metadata and proves it
 // has visible content without building or materializing its members.
 func (s *Service) CollectionCardHeaders(ctx context.Context, user *core.User, keys []core.RatingKey) (map[core.RatingKey]*core.Collection, error) {
 	return s.collectionCardHeaders(ctx, user, keys, false, false)
@@ -82,7 +82,7 @@ func (s *Service) collectionCardHeaders(ctx context.Context, user *core.User, ke
 	}
 	filters := make(map[core.MediaType]policy, 2)
 	for _, row := range rows {
-		if !visible(row, user) || (!extended && row.owner != 0) || (extended && row.owner != 0 && !row.spec.BrowseInApps) {
+		if !visible(row, user) || (!extended && (row.owner != 0 || !row.spec.BrowseInApps)) {
 			continue
 		}
 		facet, value, local := cardFacet(row.spec)
@@ -186,7 +186,7 @@ func (s *Service) collectionCardPage(ctx context.Context, user *core.User, key c
 	if err != nil {
 		return nil, "", err
 	}
-	if !visible(row, user) || (!extended && row.owner != 0) || (extended && row.owner != 0 && !row.spec.BrowseInApps) || (section != "" && row.spec.MediaType != MediaMixed) {
+	if !visible(row, user) || (!extended && (row.owner != 0 || !row.spec.BrowseInApps)) || (section != "" && row.spec.MediaType != MediaMixed) {
 		return nil, "", core.ErrNotFound
 	}
 	facet, value, local := cardFacet(row.spec)
@@ -325,7 +325,7 @@ func (s *Service) CustomCardArtwork(ctx context.Context, id string, width int) (
 	if err != nil {
 		return nil, "", time.Time{}, err
 	}
-	if row.owner != 0 || !row.enabled || row.spec.Artwork.Mode != "custom" || row.spec.Artwork.URL == "" {
+	if row.owner != 0 || row.spec.Artwork.Mode != "custom" || row.spec.Artwork.URL == "" {
 		return nil, "", time.Time{}, core.ErrNotFound
 	}
 	return s.artworkFor(ctx, row, nil, width)
@@ -335,7 +335,7 @@ func (s *Service) CustomCardArtwork(ctx context.Context, id string, width int) (
 // stable order. CollectionReadHeaders resolves their current visibility.
 func (s *Service) PersonalCollectionKeysAfter(ctx context.Context, viewer *core.User, after int64, limit int) ([]core.RatingKey, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT id FROM collections_specs
-		WHERE owner_user_id=? AND enabled=1 AND browse_mode<>0 AND id>? ORDER BY id LIMIT ?`, viewer.ID, after, limit)
+		WHERE owner_user_id=? AND browse_mode<>0 AND id>? ORDER BY id LIMIT ?`, viewer.ID, after, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -352,6 +352,5 @@ func (s *Service) PersonalCollectionKeysAfter(ctx context.Context, viewer *core.
 }
 
 func init() {
-	store.Register("collections_personal_reads", 1, `CREATE INDEX collections_specs_personal_reads
-		ON collections_specs(owner_user_id,id) WHERE enabled=1 AND browse_mode<>0`)
+	store.Register("collections_personal_reads", 1, `SELECT 1;`)
 }

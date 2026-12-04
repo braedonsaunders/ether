@@ -482,7 +482,7 @@ func (s *Service) visitVisibleOwned(ctx context.Context, v *core.User, typ core.
 
 func (s *Service) visitPublishedCollections(ctx context.Context, v *core.User, typ core.MediaType, stored *core.Library, q frontend.CollectionQuery, out *[]core.Collection) (bool, error) {
 	visitor, ok := s.d.Collections.(interface {
-		VisitPublishedCollections(context.Context, *core.User, core.MediaType, string, int, core.RatingKey, func([]core.Collection) (bool, error)) (bool, error)
+		VisitSharedCollections(context.Context, *core.User, core.MediaType, string, int, core.RatingKey, func([]core.Collection) (bool, error)) (bool, error)
 	})
 	if !ok {
 		return false, core.ErrNotAvailable
@@ -499,7 +499,7 @@ func (s *Service) visitPublishedCollections(ctx context.Context, v *core.User, t
 		}
 	}
 	limit := normalizeListLimit(q.Limit)
-	return visitor.VisitPublishedCollections(ctx, v, typ, strings.ToLower(strings.TrimSpace(q.Query)), min(limit, 100), q.After, func(cols []core.Collection) (bool, error) {
+	return visitor.VisitSharedCollections(ctx, v, typ, strings.ToLower(strings.TrimSpace(q.Query)), min(limit, 100), q.After, func(cols []core.Collection) (bool, error) {
 		var counts map[int64]int
 		if counter != nil {
 			var err error

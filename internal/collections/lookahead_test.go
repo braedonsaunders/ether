@@ -27,7 +27,7 @@ func TestLookAheadsListEnabledUpcomingCollections(t *testing.T) {
 	off := spec("Switched off", "movie", catalogSource())
 	off.ReleaseMode = "mixed"
 	off.LookaheadDays = 30
-	off.Enabled = false
+	off.BrowseInApps = false
 	if _, err := e.svc.CreateSpec(e.ctx, off); err != nil {
 		t.Fatal(err)
 	}

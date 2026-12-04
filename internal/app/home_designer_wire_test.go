@@ -43,7 +43,7 @@ func TestHomeDesignerWire(t *testing.T) {
 			}
 			continue
 		}
-		spec, err := a.collections.CreateSpec(ctx, core.CollectionSpec{Name: name, Enabled: true, MediaType: "movie", Sources: []core.CollectionSource{{Kind: "titles", Keys: keys}}, BrowseInApps: true})
+		spec, err := a.collections.CreateSpec(ctx, core.CollectionSpec{Name: name, MediaType: "movie", Sources: []core.CollectionSource{{Kind: "titles", Keys: keys}}, BrowseInApps: true})
 		if err != nil {
 			t.Fatal(err)
 		}

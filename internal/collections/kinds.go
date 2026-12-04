@@ -323,7 +323,7 @@ var defaultKinds = NewKindRegistry()
 // SourceKinds returns the built-in kinds (used by tests and NewKindRegistry).
 func builtinSourceKinds() []SourceKind {
 	return []SourceKind{
-		catalogKind{kindDef: def("catalog", 10, extend.T("Whole catalogue"), extend.T("Everything browsable in Ether"), "library", "none", nil, `{}`)},
+		catalogKind{kindDef: def("catalog", 10, extend.T("Everything in your catalogue"), extend.T("Everything browsable in Ether"), "library", "none", nil, `{}`)},
 		tmdbListKind{},
 		tmdbUserListKind{},
 		titlesKind{},
@@ -391,7 +391,7 @@ func validateLookup(ve *ValidationError, path string, src core.CollectionSource)
 type catalogKind struct{ kindDef }
 
 func (catalogKind) Describe() KindDescribe {
-	return KindDescribe{Label: extend.T("Whole catalogue"), Hint: extend.T("Everything browsable in Ether"),
+	return KindDescribe{Label: extend.T("Everything in your catalogue"), Hint: extend.T("Everything browsable in Ether"),
 		Icon: "library", Order: 10, Editor: "none", Defaults: `{}`}
 }
 func (catalogKind) Validate(*ValidationError, string, core.CollectionSource) {}

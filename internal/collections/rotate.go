@@ -169,9 +169,6 @@ func (s *Service) due(row *specRow) bool {
 	if _, ok := localFacetSpec(row.spec); ok {
 		return false
 	}
-	if !row.enabled {
-		return false
-	}
 	if row.spec.AddonSync != nil && row.spec.AddonSync.Removed {
 		return false
 	}

@@ -30,7 +30,6 @@ type CollectionSpec struct {
 	// Recommendations pages, never here.
 	BrowseInApps   bool   `json:"browseInApps"`
 	PreviewOnFocus bool   `json:"previewOnFocus,omitempty"`
-	Enabled        bool   `json:"enabled"`
 	LocalOnly      bool   `json:"localOnly,omitempty"`     // evaluate rules against the local catalogue only; no remote discovery
 	ReleaseMode    string `json:"releaseMode,omitempty"`   // released (default), upcoming, or mixed
 	LookaheadDays  int    `json:"lookaheadDays,omitempty"` // 1..366 when upcoming is enabled
@@ -41,7 +40,7 @@ type CollectionSpec struct {
 	ItemCount   int        `json:"itemCount"`
 
 	// Additive fields beyond the contract (read-only for clients).
-	BuiltIn   bool     `json:"builtIn,omitempty"`   // shipped with Ether; only targets/artwork/rotate/enabled are editable
+	BuiltIn   bool     `json:"builtIn,omitempty"`   // shipped with Ether; only some fields are editable
 	RatingKey string   `json:"ratingKey,omitempty"` // the Plex ratingKey of the published collection
 	Warnings  []string `json:"warnings,omitempty"`  // from the last build
 	// OwnerUserID is set for private collections created by a Plex user

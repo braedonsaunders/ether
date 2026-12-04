@@ -35,7 +35,7 @@ func (s *Service) LookAheads(ctx context.Context, from, until time.Time, tasteLi
 	}
 	var out []LookAhead
 	for _, r := range rows {
-		if !r.enabled || r.owner != 0 || (r.spec.ReleaseMode != "upcoming" && r.spec.ReleaseMode != "mixed") {
+		if !r.spec.BrowseInApps || r.owner != 0 || (r.spec.ReleaseMode != "upcoming" && r.spec.ReleaseMode != "mixed") {
 			continue
 		}
 		members, err := source.CalendarCollectionMovies(ctx, r.id, from, until, tasteLimit)

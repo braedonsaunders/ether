@@ -466,7 +466,7 @@ type Collection struct {
 	CreatedAt          time.Time `json:"-"`
 }
 
-// OwnedCollectionLister lists the collections the owner made or enabled,
+// OwnedCollectionLister lists the collections the owner made or can browse,
 // without the movie franchises the catalogue derives. Listing franchises
 // groups the whole movie library, so a search never does it.
 type OwnedCollectionLister interface {
@@ -501,7 +501,7 @@ type CollectionLayoutMembers interface {
 }
 
 // CollectionPlaceholder resolves a future title only through a visible,
-// enabled collection in which it is currently a member for this viewer.
+// saved collection in which it is currently a member for this viewer.
 type CollectionPlaceholder interface {
 	AllowsPlaceholders(context.Context, *User, RatingKey, string) bool
 	Placeholder(context.Context, *User, RatingKey, RatingKey, string) (*Title, error)
