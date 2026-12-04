@@ -139,8 +139,9 @@ type CollectionPageRow struct {
 // RowSource is what fills a row: a registered source kind and its
 // parameters (validated against the kind's declared parameters).
 type RowSource struct {
-	Kind   string            `json:"kind"`
-	Params map[string]string `json:"params,omitempty"`
+	CollectionID string            `json:"collectionId,omitempty"`
+	Kind         string            `json:"kind"`
+	Params       map[string]string `json:"params,omitempty"`
 }
 
 // Param returns a parameter value, or def when unset.

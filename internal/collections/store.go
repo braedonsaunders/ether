@@ -230,6 +230,7 @@ func (s *Service) loadRows(ctx context.Context) ([]*specRow, error) {
 }
 
 func (s *Service) forgetRowMemo(ctx context.Context) {
+	reqmemo.Forget(ctx, fmt.Sprintf("ether-row-specs:%p", s))
 	reqmemo.Forget(ctx, fmt.Sprintf("collections-rows:%p", s))
 	reqmemo.ForgetPrefix(ctx, fmt.Sprintf("collections-name-candidates:%p:", s))
 	reqmemo.ForgetPrefix(ctx, fmt.Sprintf("collections-lastchance:%p:", s))

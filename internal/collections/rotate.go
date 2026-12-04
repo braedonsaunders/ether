@@ -166,6 +166,9 @@ func (s *Service) RunDue(ctx context.Context) int {
 }
 
 func (s *Service) due(row *specRow) bool {
+	if _, dynamic := etherSource(row.spec); dynamic {
+		return false
+	}
 	if _, ok := localFacetSpec(row.spec); ok {
 		return false
 	}

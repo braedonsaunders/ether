@@ -134,6 +134,10 @@ type CollectionRef struct {
 // PageSource is one entry of GET /pages/{key}/sources: a source and
 // whether it fits this page.
 type PageSource struct {
+	CollectionID    string            `json:"collectionId,omitempty"`
+	CollectionName  string            `json:"collectionName,omitempty"`
+	CollectionIDs   map[string]string `json:"collectionIds,omitempty"`
+	CollectionNames map[string]string `json:"collectionNames,omitempty"`
 	RowSourceInfo
 	// Available is false when no library of the page has what it needs;
 	// Unavailable says why in plain words.

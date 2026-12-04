@@ -177,6 +177,9 @@ func (e *Engine) SavePage(ctx context.Context, p core.RowPage) (core.RowPage, er
 	if had && cur.Picks && !p.Picks {
 		e.carryAutomaticRowHides(ctx, cur, &p)
 	}
+	if _, err := e.bindEtherCollections(ctx, &p); err != nil {
+		return p, err
+	}
 	p.Revision++
 	p.UpdatedAt = e.now()
 	if err := e.store.savePage(ctx, p); err != nil {

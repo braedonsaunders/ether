@@ -237,7 +237,7 @@ func (e *Engine) previewRows(ctx context.Context, user *core.User, hc core.HubCo
 			}
 			pl := e.pluginDefaultPlan(e.planFor(ctx, user.ID, string(key)), cands)
 			hc.SectionID = int(id)
-			rows := arrangePage(cands, pl, user.ID, hc, e.opts.MaxSectionRows)
+			rows := arrangePage(e.applyEtherCollections(ctx, pl, user, hc, cands), pl, user.ID, hc, e.opts.MaxSectionRows)
 			return e.appendAbsentPageRows(ctx, rows, pl, user, hc, "", map[string]bool{}), nil
 		}
 	}

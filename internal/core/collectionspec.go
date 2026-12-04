@@ -40,7 +40,7 @@ type CollectionSpec struct {
 	ItemCount   int        `json:"itemCount"`
 
 	// Additive fields beyond the contract (read-only for clients).
-	BuiltIn   bool     `json:"builtIn,omitempty"`   // shipped with Ether; only some fields are editable
+	BuiltIn   bool     `json:"builtIn,omitempty"`   // supplied by Ether and protected from deletion
 	RatingKey string   `json:"ratingKey,omitempty"` // the Plex ratingKey of the published collection
 	Warnings  []string `json:"warnings,omitempty"`  // from the last build
 	// OwnerUserID is set for private collections created by a Plex user

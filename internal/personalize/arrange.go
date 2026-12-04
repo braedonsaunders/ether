@@ -618,7 +618,7 @@ func (e *Engine) finalizeHomeRowsWithDefault(ctx context.Context, user *core.Use
 		}
 		kept = append(kept, r)
 	}
-	rows = kept
+	rows = e.applyEtherCollections(ctx, pl, user, hc, kept)
 	out := []core.HomeRow{}
 	for _, row := range arrangePage(rows, pl, user.ID, hc, def) {
 		if !row.Hidden {
@@ -726,7 +726,7 @@ func (e *Engine) finalizeNeutralHome(ctx context.Context, user *core.User, situa
 		if kind == "" {
 			kind = hubKind(candidate.ID)
 		}
-		h := core.Hub{ID: candidate.ID, Title: candidate.Title, Type: candidate.Type, Items: candidate.Items, ItemCount: candidate.ItemCount, PreviewOnFocus: candidate.PreviewOnFocus, RankedTop10: candidate.RankedTop10}
+		h := core.Hub{ID: candidate.ID, CollectionEdited: candidate.CollectionEdited, Title: candidate.Title, Type: candidate.Type, Items: candidate.Items, ItemCount: candidate.ItemCount, PreviewOnFocus: candidate.PreviewOnFocus, RankedTop10: candidate.RankedTop10}
 		rows = append(rows, core.HomeRow{HubID: candidate.ID, Title: candidate.Title, Kind: kind, Source: core.RowSourcePrecomposed, Items: candidate.Items, Hub: h})
 		byID[candidate.ID] = candidate
 	}
@@ -774,6 +774,10 @@ func (e *Engine) finalizeNeutralHome(ctx context.Context, user *core.User, situa
 				continue
 			}
 			candidate = core.NeutralHomeRow{ID: row.HubID, Title: row.Title, Kind: SourceSurface}
+		}
+		if row.Hub.CollectionEdited {
+			candidate.Items, candidate.ItemCount = row.Items, row.Hub.ItemCount
+			candidate.CollectionEdited = true
 		}
 		candidate.PreviewOnFocus = row.Hub.PreviewOnFocus
 		candidate.PreviewOnFocusPolicy = row.Look.Trailer
@@ -1007,12 +1011,21 @@ func (e *Engine) HubItemsFor(ctx context.Context, u *core.User, hc core.HubConte
 				}
 			}
 			limitN := a.rowCap(c)
+			if cs, ok := e.opts.Collections.(etherCollections); ok && ctx.Value(rawEtherRowsKey{}) == nil {
+				if spec := editedEtherSpec(ctx, cs, pl, core.HomeRow{HubID: id, Kind: c.kind}); spec != nil {
+					items = e.filterEtherCandidates(ctx, spec, &user, hc, items)
+					a.etherSpecs = map[string]*core.CollectionSpec{id: spec}
+					if spec.Limit > 0 {
+						limitN = min(limit, spec.Limit)
+					}
+				}
+			}
 			more := len(items) > limitN
 			if more {
 				items = items[:limitN]
 			}
 			hr := a.homeRow(&rankedRow{c: c, items: items, hubID: id}, items, more)
-			return hr.Hub, true
+			return hr.Hub, len(hr.Items) > 0
 		}
 	}
 	return core.Hub{}, false

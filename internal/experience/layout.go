@@ -88,7 +88,7 @@ func LayoutRows(ctx context.Context, source core.NeutralHomeLayoutSource, _ []Li
 		indices[row.ID] = i
 		// Present carries the row's own defaults (a plugin shelf's declared
 		// layout) into the arrangement.
-		n := core.NeutralHomeRow{ID: row.ID, Title: row.Title, Kind: row.Kind, Purpose: row.Purpose, ItemCount: len(row.Entries), Always: row.Layout.Always, PreviewOnFocus: row.PreviewOnFocus, RankedTop10: row.RankedTop10, Present: row.Layout.Present}
+		n := core.NeutralHomeRow{ID: row.ID, CollectionEdited: row.CollectionEdited, Title: row.Title, Kind: row.Kind, Purpose: row.Purpose, ItemCount: len(row.Entries), Always: row.Layout.Always, PreviewOnFocus: row.PreviewOnFocus, RankedTop10: row.RankedTop10, Present: row.Layout.Present}
 		for _, entry := range row.Entries {
 			if entry.Title != nil {
 				n.Items = append(n.Items, *entry.Title)
@@ -115,6 +115,22 @@ func LayoutRows(ctx context.Context, source core.NeutralHomeLayoutSource, _ []Li
 			continue
 		}
 		row := rows[index]
+		if arranged.CollectionEdited {
+			byKey := make(map[core.RatingKey]int, len(row.Entries))
+			for i, entry := range row.Entries {
+				if entry.Title != nil {
+					byKey[entry.Title.Key] = i
+				}
+			}
+			filtered := row.Entries[:0:0]
+			for _, t := range arranged.Items {
+				if i, ok := byKey[t.Key]; ok {
+					filtered = append(filtered, row.Entries[i])
+				}
+			}
+			row.Entries = filtered
+			row.Items = arranged.Items
+		}
 		rank := len(out)
 		row.Title = arranged.Title
 		row.Rank = rank

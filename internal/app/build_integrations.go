@@ -74,6 +74,9 @@ func (a *App) buildIntegrations(ctx context.Context, cfg config.Config) error {
 	if err := a.buildExtensibility(ctx, cfg); err != nil {
 		return err
 	}
+	if err := a.personalize.MigrateEtherRowOptions(ctx); err != nil {
+		return fmt.Errorf("built-in row options: %w", err)
+	}
 	if a.transcoder != nil {
 		if a.subtitles != nil {
 			a.subtitles.SetFFmpeg(a.transcoder.FFmpegPath())

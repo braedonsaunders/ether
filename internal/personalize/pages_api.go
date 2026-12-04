@@ -73,7 +73,12 @@ func (e *Engine) PageSources(ctx context.Context, key core.PageKey) (core.PageSo
 	}
 	out := core.PageSources{Sources: []core.PageSource{}, Libraries: libs}
 	var cardRefs []core.ParamOption
+	etherNames := map[string]string{}
 	for _, sp := range e.collectionSpecs(ctx) {
+		if sp.BuiltIn && strings.HasPrefix(sp.ID, etherCollectionPrefix) {
+			etherNames[sp.ID] = sp.Name
+			continue
+		}
 		if sp.OwnerUserID == 0 && sp.BrowseInApps && sp.RatingKey != "" {
 			cardRefs = append(cardRefs, core.ParamOption{Value: sp.RatingKey, Label: sp.Name})
 		}
@@ -84,6 +89,9 @@ func (e *Engine) PageSources(ctx context.Context, key core.PageKey) (core.PageSo
 			continue
 		}
 		ps := core.PageSource{RowSourceInfo: s, Used: used[s.Kind]}
+		if id := etherRowCollectionID(s.Kind); etherNames[id] != "" {
+			ps.CollectionID, ps.CollectionName = id, etherNames[id]
+		}
 		for _, l := range pageLibs {
 			if s.Library != 0 && s.Library != l.ID {
 				continue
@@ -115,6 +123,21 @@ func (e *Engine) PageSources(ctx context.Context, key core.PageKey) (core.PageSo
 			}
 		}
 		e.pluginSourceRefs(ctx, &ps, pageLibs)
+		if s.Kind == SourceShelf {
+			ids, err := e.shelfCollections(ctx, ps.Refs)
+			if err != nil {
+				return core.PageSources{}, err
+			}
+			ps.CollectionIDs = ids
+		}
+		for id, name := range etherNames {
+			if strings.HasPrefix(id, etherRowCollectionID(s.Kind)+"--") {
+				if ps.CollectionNames == nil {
+					ps.CollectionNames = map[string]string{}
+				}
+				ps.CollectionNames[id] = name
+			}
+		}
 		if s.Kind == SourceCollectionCards {
 			ps.Refs = cardRefs
 		}
@@ -145,6 +168,11 @@ func hasCaps(have, need []string) bool {
 // CollectionUsage lists where a collection is a row ("Used on" in
 // Collection Studio). pageName names a page for the owner.
 func (e *Engine) CollectionUsage(ctx context.Context, collectionID string, pageName func(core.PageKey) string) []core.PageUsage {
+	usesCollection := func(src core.RowSource) bool {
+		return src.CollectionID == collectionID ||
+			src.Kind == SourceCollection && src.Param("collection", "") == collectionID ||
+			editableEtherSource(src.Kind) && src.CollectionID == "" && etherRowCollectionID(src.Kind) == collectionID
+	}
 	out := []core.PageUsage{}
 	for _, p := range e.Pages(ctx) {
 		for _, r := range p.Rows {
@@ -153,12 +181,12 @@ func (e *Engine) CollectionUsage(ctx context.Context, collectionID string, pageN
 			if pageName != nil {
 				usage.PageName = pageName(p.Key)
 			}
-			if r.Source.Kind == SourceCollection && r.Source.Param("collection", "") == collectionID {
+			if usesCollection(r.Source) {
 				out = append(out, usage)
 			}
 			if r.CollectionPage != nil {
 				for _, child := range r.CollectionPage.Rows {
-					if child.Source.Kind == SourceCollection && child.Source.Param("collection", "") == collectionID {
+					if usesCollection(child.Source) {
 						childUse := usage
 						childUse.RowID, childUse.RowName, childUse.ParentRowID = child.ID, child.Name, r.ID
 						out = append(out, childUse)

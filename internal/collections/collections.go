@@ -392,12 +392,13 @@ func (ms *memberSet) personalRules() personalRules {
 }
 
 // ErrBuiltIn is returned when deleting a built-in collection.
-var ErrBuiltIn = errors.New("built-in collections can be disabled but not deleted")
+var ErrBuiltIn = errors.New("built-in collections cannot be deleted")
 
 // conflictError marks errors the API reports as 409.
 type conflictError struct{ error }
 
-func (conflictError) Conflict() bool { return true }
+func (conflictError) Conflict() bool  { return true }
+func (e conflictError) Unwrap() error { return e.error }
 
 func (s *Service) cached(id int64) *memberSet {
 	s.mu.Lock()
@@ -725,6 +726,17 @@ func (s *Service) serve(ctx context.Context, row *specRow, user *core.User, wait
 }
 
 func (s *Service) serveWithMembers(ctx context.Context, row *specRow, user *core.User, wait bool) ([]core.RatingKey, *memberSet, error) {
+	if _, dynamic := etherSource(row.spec); dynamic {
+		items, err := s.etherRowTitles(ctx, row.view(), user)
+		if err != nil {
+			return nil, nil, err
+		}
+		keys := make([]core.RatingKey, len(items))
+		for i, item := range items {
+			keys[i] = item.Key
+		}
+		return keys, s.newMemberSet(row.spec, keys, nil, row.updatedAt, row.updatedAt, ""), nil
+	}
 	ms, err := s.membersFor(ctx, row, wait)
 	if err != nil {
 		return nil, nil, err
@@ -1243,6 +1255,20 @@ func (s *Service) Items(ctx context.Context, user *core.User, key core.RatingKey
 		}
 		if !visible(row, user) || section != "" && row.spec.MediaType != MediaMixed {
 			return core.Page{}, core.ErrNotFound
+		}
+		if _, dynamic := etherSource(row.spec); dynamic {
+			items, err := s.etherRowTitles(ctx, row.view(), user)
+			if err != nil {
+				return core.Page{}, err
+			}
+			if section != "" {
+				items = slices.DeleteFunc(items, func(title core.Title) bool {
+					return title.Type != section && !(section == core.TypeShow && (title.Type == core.TypeEpisode || title.Type == core.TypeSeason))
+				})
+			}
+			total := len(items)
+			start := min(offset, total)
+			return core.Page{Items: items[start:pageEnd(start, limit, total)], Total: total}, nil
 		}
 		keys, err := s.serve(ctx, row, user, true)
 		if err != nil {
