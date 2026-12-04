@@ -4,7 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
-	"fmt"
+	"reflect"
 	"slices"
 	"time"
 
@@ -43,7 +43,7 @@ func (b *Broker) SwitchVersion(ctx context.Context, a frontend.SessionAccess, se
 		return frontend.PlayPlan{}, core.ErrNotAvailable
 	}
 	isPlugin := s.public.Item.IsPluginKey()
-	unlock, err := b.gates.Acquire(ctx, fmt.Sprintf("broker/owner/%d/%s", s.public.ViewerID, s.clientID))
+	unlock, err := b.gates.Acquire(ctx, ownerGateKey(s.public.ViewerID, s.clientID))
 	if err != nil {
 		return frontend.PlayPlan{}, err
 	}
@@ -187,20 +187,28 @@ func (b *Broker) SwitchVersion(ctx context.Context, a frontend.SessionAccess, se
 		}
 		in.Exact = exact
 		in.DeferSupersession = true
-		ps, err = kp.PrepareKind(ctx, viewer, *in, caps)
+		if switcher, ok := kp.(interface {
+			PrepareKindVersionSwitch(context.Context, *core.User, core.KindInput, core.ClientCaps, string) (*core.PlaySession, error)
+		}); ok {
+			ps, err = switcher.PrepareKindVersionSwitch(ctx, viewer, *in, caps, s.playID)
+		} else {
+			ps, err = kp.PrepareKind(ctx, viewer, *in, caps)
+		}
 	} else {
 		playback, ok := b.deps.Playback.(core.SurfaceScopedPlayback)
 		if !ok {
 			return frontend.PlayPlan{}, core.ErrNotAvailable
 		}
 		previous, existed = playback.SessionForSurface(string(s.public.Protocol), viewer.ID, caps.ClientID, s.public.Item, targetSelector, exact)
-		if within, ok := b.deps.Playback.(interface {
-			PrepareWithin(context.Context, time.Duration, *core.User, core.RatingKey, core.ClientCaps, string, bool) (*core.PlaySession, error)
+		wait := versionSwitchWait
+		if chosen != nil && chosen.Availability == core.VersionFetch && chosen.Release.Protocol == core.ProtocolTorrent {
+			wait = versionSwitchFastWait
+		}
+		if switcher, ok := playback.(interface {
+			PrepareVersionSwitch(context.Context, time.Duration, *core.User, core.RatingKey, core.ClientCaps, string, bool, string) (*core.PlaySession, error)
 		}); ok {
-			wait := versionSwitchWait
-			if chosen != nil && chosen.Availability == core.VersionFetch && chosen.Release.Protocol == core.ProtocolTorrent {
-				wait = versionSwitchFastWait
-			}
+			ps, err = switcher.PrepareVersionSwitch(ctx, wait, viewer, s.public.Item, caps, targetSelector, exact, s.playID)
+		} else if within, ok := playback.(core.PlaybackPrepareWithin); ok {
 			ps, err = within.PrepareWithin(ctx, wait, viewer, s.public.Item, caps, targetSelector, exact)
 		} else {
 			if chosen != nil && chosen.Availability == core.VersionFetch {
@@ -307,6 +315,52 @@ func (b *Broker) SwitchVersion(ctx context.Context, a frontend.SessionAccess, se
 	if dec.Reason == "original_runtime" && etag == "" {
 		return frontend.PlayPlan{}, frontend.ErrTrackSourceUnavailable
 	}
+	relID := ps.SourceReleaseID()
+	normHandle := normalizeVersionHandle(versionHandle)
+	// Preparing Auto after an explicit selection can open another playback
+	// ID for the very same file. Compare the active source and admitted
+	// delivery before transferring ownership or retiring the encoder.
+	if before != nil && relID != "" && before.SourceReleaseID() == relID &&
+		(sameSource || (etag != "" && etag == sourceRevision(before))) &&
+		before.SegmentStart == ps.SegmentStart &&
+		s.format != "" && !s.originalFailure && !s.originalReplaced && sameVersionDelivery(s.decision, dec) &&
+		s.opts.SubtitleStream == planReq.Intent.Options.SubtitleStream && b.versionDeliveryActive(s) {
+		current, ok := b.deps.Playback.Session(s.playID)
+		if !ok || current.SourceReleaseID() != relID || sourceRevision(current) != etag {
+			return frontend.PlayPlan{}, frontend.ErrSourceGone
+		}
+		b.mu.Lock()
+		live := b.sessions[sessionID]
+		if live == nil {
+			b.mu.Unlock()
+			return frontend.PlayPlan{}, core.ErrNotFound
+		}
+		live.versionHandle, live.exactRelease, live.autoRelease = normHandle, relID, isAuto
+		b.mu.Unlock()
+		entry.Requested.ExactVersion = exact
+		b.bindings.Put(entry)
+		binding := core.SourceBindingExplicit
+		if isAuto {
+			binding = core.SourceBindingAuto
+		}
+		if binder, ok := b.deps.Playback.(interface {
+			SetVersionSwitchBinding(string, core.SourceBinding)
+		}); ok {
+			binder.SetVersionSwitchBinding(s.playID, binding)
+		} else if binder, ok := b.deps.Playback.(core.SourceBinder); ok {
+			binder.BindSource(s.playID, binding)
+		}
+		var autoReason core.AutoSelectionReason
+		if isAuto {
+			autoReason = admittedAutoReason(ps.Resolution)
+		}
+		return frontend.PlayPlan{
+			DeliveryUnchanged: true,
+			ID:                sessionID, Media: publicMedia(current.Info), Decision: s.decision, ETag: etag,
+			VersionHandle: normHandle, ReleaseID: relID, ReleaseName: frontend.ReleaseDisplayName(current.Resolution.Release),
+			AutoSelectionReason: autoReason,
+		}, nil
+	}
 	if sameSource && s.sourcePinned {
 		current, ok := b.deps.Playback.Session(ps.ID)
 		if !ok || sourceRevision(current) != etag {
@@ -321,12 +375,10 @@ func (b *Broker) SwitchVersion(ctx context.Context, a frontend.SessionAccess, se
 		}
 	}
 
-	var relID, releaseName string
+	var releaseName string
 	if ps.Resolution != nil {
-		relID = ps.Resolution.Release.ID
 		releaseName = frontend.ReleaseDisplayName(ps.Resolution.Release)
 	}
-	normHandle := normalizeVersionHandle(versionHandle)
 
 	if !sameSource {
 		if scoped, ok := b.deps.Playback.(core.SurfaceScopedPlayback); !ok || !scoped.MarkSurfaceOpened(ps.ID) {
@@ -456,6 +508,23 @@ func (b *Broker) SwitchVersion(ctx context.Context, a frontend.SessionAccess, se
 		ReleaseName:           releaseName,
 		OriginalOverClientCap: originalChoice,
 	}, nil
+}
+
+func (b *Broker) versionDeliveryActive(s *brokerSession) bool {
+	if s.format == frontend.StreamDirect {
+		return true
+	}
+	encoder, ok := b.transcodeSession(s.public.ID)
+	return ok && encoder != nil
+}
+
+func sameVersionDelivery(a, b core.Decision) bool {
+	if (a.Reason == "original_runtime") != (b.Reason == "original_runtime") || !slices.Equal(a.AudioFilters, b.AudioFilters) {
+		return false
+	}
+	a.Reason, a.ReasonCode, a.AudioFilters = "", "", nil
+	b.Reason, b.ReasonCode, b.AudioFilters = "", "", nil
+	return reflect.DeepEqual(a, b)
 }
 
 func (b *Broker) retireVersionDelivery(ctx context.Context, s *brokerSession) error {

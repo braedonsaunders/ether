@@ -1128,6 +1128,15 @@ func (i *instance) command(w http.ResponseWriter, r *http.Request) {
 			}
 			return
 		}
+		if plan.DeliveryUnchanged {
+			s.active.handle, s.active.autoReason = plan.VersionHandle, plan.AutoSelectionReason
+			if i.refreshSwitchVersions(w, r, v, s) {
+				s.plan["selectedVersionId"] = plan.VersionHandle
+				s.publish("plan")
+				send(w, 200, s.plan)
+			}
+			return
+		}
 		audioOnly := plan.Media.Video() == nil && plan.Media.HasPlayableMedia()
 		format, transport, mime := playbackTransport(plan, audioOnly, s.client)
 		if format == "" {
@@ -1271,19 +1280,8 @@ func (i *instance) command(w http.ResponseWriter, r *http.Request) {
 		if !s.portSnapshot(w, func(copy *playSession) { i.refreshOutput(r.Context(), id, copy) }) {
 			return
 		}
-		if s.item != 0 {
-			item, caps, dev := s.item, s.declaredCaps, requestDevice(r)
-			active := s.active
-			versionPlan := object{}
-			cold := false
-			var sources []versionHealthRow
-			if !s.port(w, func() {
-				cold, sources = i.attachPlaybackVersions(r.Context(), v, dev, item, caps, active, versionPlan)
-			}) {
-				return
-			}
-			applyVersionPlan(s.plan, versionPlan)
-			s.versionsCold, s.versionSources = cold, sources
+		if !i.refreshSwitchVersions(w, r, v, s) {
+			return
 		}
 	case "replan":
 		ok, changed := i.replanLiveSession(w, r, v, s, id, b.MaxHeight)
@@ -1334,6 +1332,26 @@ func (i *instance) command(w http.ResponseWriter, r *http.Request) {
 	}
 	s.publish(kind)
 	send(w, 200, s.plan)
+}
+
+func (i *instance) refreshSwitchVersions(w http.ResponseWriter, r *http.Request, v *frontend.Viewer, s *playSession) bool {
+	if s.item == 0 {
+		return true
+	}
+	item, caps, dev, active := s.item, s.declaredCaps, requestDevice(r), s.active
+	versionPlan := object{}
+	var cold bool
+	var sources []versionHealthRow
+	if !s.port(w, func() {
+		cold, sources = i.attachPlaybackVersions(r.Context(), v, dev, item, caps, active, versionPlan)
+	}) {
+		return false
+	}
+	if _, ok := versionPlan["versions"]; ok {
+		applyVersionPlan(s.plan, versionPlan)
+		s.versionsCold, s.versionSources = cold, sources
+	}
+	return true
 }
 
 // switchPlaybackPath runs under the command lock and publishes no event itself.

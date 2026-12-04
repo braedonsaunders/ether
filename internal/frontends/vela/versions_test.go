@@ -457,6 +457,7 @@ func TestVelaPlaybackWithVersionAndInSessionVersionSwitch(t *testing.T) {
 	hAuto := "11111111-1111-4111-8111-111111111111"
 	hAlt := "22222222-2222-4222-8222-222222222222"
 	hSlow := "33333333-3333-4333-8333-333333333333"
+	hPlayingSlow := "44444444-4444-4444-8444-444444444444"
 
 	editions := &versionsEditionsFake{
 		slots: []frontend.ReleaseVariant{
@@ -465,7 +466,7 @@ func TestVelaPlaybackWithVersionAndInSessionVersionSwitch(t *testing.T) {
 			{ID: "slot:slow", Availability: frontend.VersionFetch, Release: frontend.Release{ID: "rel-slow", Info: frontend.ReleaseInfo{Height: 2160, Source: frontend.Source("bluray")}}},
 		},
 	}
-	handles := &versionsHandlesFake{item: movieKey, toUUID: map[string]string{"slot:auto": hAuto, "slot:alt1": hAlt, "slot:slow": hSlow}}
+	handles := &versionsHandlesFake{item: movieKey, toUUID: map[string]string{"slot:auto": hAuto, "slot:alt1": hAlt, "slot:slow": hSlow, "rel-slow": hPlayingSlow}}
 	sess := &versionsSessionsFake{}
 	handler := mountVersionsVela(t, movieKey, editions, handles, sess)
 
@@ -584,6 +585,30 @@ func TestVelaPlaybackWithVersionAndInSessionVersionSwitch(t *testing.T) {
 	}
 	if sess.lastSwitchPos != 120*time.Second {
 		t.Fatalf("lastSwitchPos = %v, want 120s (current position)", sess.lastSwitchPos)
+	}
+
+	// Auto can choose the exact release already playing. Update the menu,
+	// leaving the active attachment and the media generations alone.
+	sess.switchFunc = func(_ context.Context, _ frontend.SessionAccess, id, ver string, _ time.Duration) (frontend.PlayPlan, error) {
+		return frontend.PlayPlan{ID: id, VersionHandle: ver, ReleaseID: "rel-slow", DeliveryUnchanged: true}, nil
+	}
+	started := starts
+	w = httptest.NewRecorder()
+	handler.ServeHTTP(w, velaReq("POST", "/vela/v0/sessions/"+playResp.SessionID+"/commands", `{"idempotencyKey":"switch-auto","kind":"version","versionId":"`+hAuto+`","sourceGeneration":2,"seekGeneration":2,"positionSeconds":125}`))
+	var unchanged struct {
+		SessionID         string   `json:"sessionId"`
+		SourceGeneration  uint64   `json:"sourceGeneration"`
+		SeekGeneration    uint64   `json:"seekGeneration"`
+		SelectedVersionID string   `json:"selectedVersionId"`
+		PlayingVersionID  string   `json:"playingVersionId"`
+		PositionSeconds   float64  `json:"positionSeconds"`
+		Paths             []object `json:"paths"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &unchanged); w.Code != 200 || err != nil ||
+		unchanged.SessionID != playResp.SessionID || unchanged.SourceGeneration != 2 || unchanged.SeekGeneration != 2 ||
+		unchanged.SelectedVersionID != hAuto || unchanged.PlayingVersionID != hPlayingSlow || unchanged.PositionSeconds != 120 ||
+		starts != started || len(unchanged.Paths) == 0 || unchanged.Paths[0]["url"] != "/sessions/media/"+playResp.SessionID+"/file" {
+		t.Fatalf("same-release Auto: status=%d %s starts=%d (was %d)", w.Code, w.Body.String(), starts, started)
 	}
 
 	// 5. Stale generation rejected with 409 stale_generation.

@@ -178,6 +178,25 @@ func TestSurfacePlansDoNotReplaceOtherPreparedSources(t *testing.T) {
 	h.m.Stop(third.ID)
 }
 
+func TestPrepareVersionSwitchReusesActiveSource(t *testing.T) {
+	ctx := context.Background()
+	h := newHarness(t, []*fakeRelease{mkv("A", 10000, time.Minute), mkv("B", 10000, time.Minute)}, []string{"A", "B"})
+	caps := defaultCaps("version-switch")
+	caps.Protocol = "vela"
+	active, err := h.m.PrepareSurface(ctx, friend, movieKey, caps, "A", true)
+	if err != nil || !h.m.MarkSurfaceOpened(active.ID) {
+		t.Fatalf("open active source: %v", err)
+	}
+	auto, err := h.m.PrepareVersionSwitch(ctx, 0, friend, movieKey, caps, "", false, active.ID)
+	if err != nil || auto.ID != active.ID || len(h.m.Sessions()) != 1 {
+		t.Fatalf("same-release Auto: %+v, %v (sessions=%d)", auto, err, len(h.m.Sessions()))
+	}
+	other, err := h.m.PrepareVersionSwitch(ctx, 0, friend, movieKey, caps, "B", true, active.ID)
+	if err != nil || other.ID == active.ID || other.SourceReleaseID() != "B" {
+		t.Fatalf("different release: %+v, %v", other, err)
+	}
+}
+
 // A playback request without a selected version must resolve the real source;
 // an estimate is only suitable for browse and cannot describe its bytes.
 func TestColdHandlelessBrokerPlaybackUsesOpenedSource(t *testing.T) {

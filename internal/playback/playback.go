@@ -372,6 +372,7 @@ var (
 // flightKey separates a plain Prepare from a PrepareVariant for a picked
 // release: they must not share one resolution.
 type flightKey struct {
+	reuseID           string
 	offerID           string
 	offerAudio        string
 	id                identity
@@ -430,6 +431,7 @@ type flight struct {
 	abandonDeadline time.Time
 	fallbackWaiters int
 	sess            *session
+	reused          *core.PlaySession // matched active source at admission
 	failedSess      *session
 	err             error
 	// kind, when set, makes this flight open a non-catalogue plugin item
@@ -976,7 +978,7 @@ func (m *Manager) prepareEntry(ctx context.Context, user *core.User, key core.Ra
 }
 
 func (m *Manager) prepareOwnedEntry(ctx context.Context, user *core.User, key core.RatingKey, caps core.ClientCaps, prefer string, exact, deferSupersession bool) (*core.PlaySession, core.SourceRetirement, error) {
-	return m.prepareOwnedWithin(ctx, 0, user, key, caps, prefer, exact, deferSupersession, false)
+	return m.prepareOwnedWithin(ctx, 0, user, key, caps, prefer, exact, deferSupersession, false, "")
 }
 
 // PrepareWithin leaves a timed-out flight running for a subsequent retry.
@@ -987,11 +989,21 @@ func (m *Manager) PrepareWithin(ctx context.Context, wait time.Duration, user *c
 	if exact && release == "" {
 		return nil, core.ErrNotAvailable
 	}
-	ps, _, err := m.prepareOwnedWithin(ctx, wait, user, key, caps, release, exact, true, true)
+	ps, _, err := m.prepareOwnedWithin(ctx, wait, user, key, caps, release, exact, true, true, "")
 	return ps, err
 }
 
-func (m *Manager) prepareOwnedWithin(ctx context.Context, wait time.Duration, user *core.User, key core.RatingKey, caps core.ClientCaps, prefer string, exact, deferSupersession, playRequested bool) (prepared *core.PlaySession, retired core.SourceRetirement, prepareErr error) {
+// PrepareVersionSwitch uses regular source admission, retaining the active
+// playback session if the admitted file has the same revision.
+func (m *Manager) PrepareVersionSwitch(ctx context.Context, wait time.Duration, user *core.User, key core.RatingKey, caps core.ClientCaps, release string, exact bool, active string) (*core.PlaySession, error) {
+	if exact && release == "" {
+		return nil, core.ErrNotAvailable
+	}
+	ps, _, err := m.prepareOwnedWithin(ctx, wait, user, key, caps, release, exact, true, true, active)
+	return ps, err
+}
+
+func (m *Manager) prepareOwnedWithin(ctx context.Context, wait time.Duration, user *core.User, key core.RatingKey, caps core.ClientCaps, prefer string, exact, deferSupersession, playRequested bool, reuseID string) (prepared *core.PlaySession, retired core.SourceRetirement, prepareErr error) {
 	prepareStarted := time.Now()
 	if user == nil {
 		return nil, nil, core.ErrUnauthorized
@@ -1118,7 +1130,7 @@ func (m *Manager) prepareOwnedWithin(ctx context.Context, wait time.Duration, us
 				if !deferSupersession {
 					promotedReplaced = append(promotedReplaced, m.promotePreparedLocked(id, id, s, caps.Protocol != "plex")...)
 				}
-				if play {
+				if play && s.id != reuseID {
 					s.mu.Lock()
 					if s.viewerState == "paused" || s.viewerState == "stopped" || !s.stopAt.IsZero() || s.stoppedBySurface {
 						// This is a new play, not another step in the old
@@ -1142,7 +1154,7 @@ func (m *Manager) prepareOwnedWithin(ctx context.Context, wait time.Duration, us
 				m.mu.Unlock()
 				m.stopReplaced(promotedReplaced)
 				s.touch(now)
-				if play {
+				if play && s.id != reuseID {
 					s.mu.Lock()
 					s.exp.noteRequest(arrived)
 					s.mu.Unlock()
@@ -1168,7 +1180,7 @@ func (m *Manager) prepareOwnedWithin(ctx context.Context, wait time.Duration, us
 	// A chapter read can open an existing source but cannot trial-add one.
 	// Play must be able to resolve independently if the read found nothing.
 	detail := core.IndexerPurpose(ctx) == core.IndexerPurposeDetail
-	fk := flightKey{id: id, prefer: prefer, exact: exact, deferSupersession: deferSupersession, detail: detail, offerID: offerID, offerAudio: offer.AudioLanguage}
+	fk := flightKey{id: id, reuseID: reuseID, prefer: prefer, exact: exact, deferSupersession: deferSupersession, detail: detail, offerID: offerID, offerAudio: offer.AudioLanguage}
 	f := m.flights[fk]
 	if f == nil && !deferSupersession {
 		// Join the bounded decision wait (PrepareWithin) already preparing
@@ -1243,6 +1255,9 @@ func (m *Manager) prepareOwnedWithin(ctx context.Context, wait time.Duration, us
 				return m.snapshotForAdmission(ctx, prior.sess, caps, prepareStarted, wait)
 			}
 			return nil, f.sources, f.err
+		}
+		if f.reused != nil {
+			return f.reused, nil, ctx.Err()
 		}
 		if !deferSupersession && f.sess != nil {
 			m.mu.Lock()
@@ -1360,7 +1375,7 @@ func (m *Manager) runFlight(ctx context.Context, f *flight, fk flightKey, user *
 		f.cancel()
 		close(f.done)
 	}()
-	s, err := m.prepare(ctx, fk.id, user, caps, fk.prefer, fk.exact, fk.deferSupersession, f.kind, f)
+	s, err := m.prepare(ctx, fk.id, user, caps, fk.prefer, fk.exact, fk.deferSupersession, f.kind, f, fk.reuseID)
 	m.mu.Lock()
 	if m.flights[fk] == f {
 		delete(m.flights, fk)
@@ -1403,7 +1418,7 @@ func (m *Manager) runFlight(ctx context.Context, f *flight, fk flightKey, user *
 	}
 }
 
-func (m *Manager) prepare(ctx context.Context, id identity, user *core.User, caps core.ClientCaps, prefer string, exact, deferSupersession bool, kind *core.KindInput, f *flight) (*session, error) {
+func (m *Manager) prepare(ctx context.Context, id identity, user *core.User, caps core.ClientCaps, prefer string, exact, deferSupersession bool, kind *core.KindInput, f *flight, reuseID string) (*session, error) {
 	sources := f.sources
 	log := m.log.With("user", userLabel(user), "client", caps.ClientID, "key", id.key)
 	if err := m.reserve(ctx, user, caps, id); err != nil {
@@ -1508,6 +1523,14 @@ func (m *Manager) prepare(ctx context.Context, id identity, user *core.User, cap
 		log.Info("prepare failed", "err", err)
 		return nil, err
 	}
+	if reuseID != "" {
+		if active := m.matchVersionSwitchSource(s, g, reuseID); active != nil {
+			f.reused = active
+			m.dropGeneration(g)
+			return nil, nil
+		}
+	}
+
 	s.adopt(g)
 	// Pin before the session becomes visible: a Stop racing registration
 	// (a replacing Prepare, Close) must find the pin it releases, or the
@@ -1575,6 +1598,27 @@ func (m *Manager) prepare(ctx context.Context, id identity, user *core.User, cap
 		"container", ginfo.Container, "size", g.src.Size(), "duration", ginfo.Duration, "estimated", ginfo.Estimated)
 	m.emitEvent("start", s, nil)
 	return s, nil
+}
+
+// Check the opened file, not the cached menu entry, before returning the
+// active session to a switch. The candidate never enters the live registry.
+func (m *Manager) matchVersionSwitchSource(candidate *session, g *generation, id string) *core.PlaySession {
+	active := m.lookup(id)
+	if active == nil || candidate.ident.userID != active.ident.userID || candidate.ident.clientID != active.ident.clientID ||
+		candidate.ident.surface != active.ident.surface || candidate.ident.key != active.ident.key {
+		return nil
+	}
+	current := active.snapshot(m.now())
+	if current.SourceReleaseID() != g.releaseID() || current.SegmentStart != segmentStart(candidate.title, g.res.Release, g.infoSnapshot().Duration) {
+		return nil
+	}
+	revision := core.SourceRevision(current)
+	if revision == "" || revision != core.SourceRevision(&core.PlaySession{Key: candidate.ident.key, Source: g.src}) {
+		return nil
+	}
+	resolved := *g.res
+	current.Resolution = &resolved
+	return current
 }
 
 func (m *Manager) lookup(id string) *session {

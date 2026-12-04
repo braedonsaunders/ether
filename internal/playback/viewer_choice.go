@@ -75,7 +75,7 @@ func (m *Manager) observeViewerVersionChoice(s *session, position time.Duration,
 		s.mu.Unlock()
 		return
 	}
-	if s.choiceRecorded || s.cur == nil || s.cur.res == nil || s.cur.res.Release.ID == "" {
+	if s.binding == core.SourceBindingAuto || s.choiceRecorded || s.cur == nil || s.cur.res == nil || s.cur.res.Release.ID == "" {
 		s.mu.Unlock()
 		return
 	}

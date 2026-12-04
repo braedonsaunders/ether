@@ -1383,6 +1383,9 @@ const (
 )
 
 type PlayPlan struct {
+	// DeliveryUnchanged is set by a version command that only changed the
+	// selection. Keep the active media URL, transport and timeline.
+	DeliveryUnchanged          bool
 	AutoSelectionReason        AutoSelectionReason
 	SourceChosenAt, DecisionAt time.Time
 	ID                         string

@@ -140,7 +140,7 @@ func newSwitchOriginalFixture(t *testing.T, deps func(*BrokerDeps), streams map[
 	}
 	bus := NewEventBus(nil, active)
 	t.Cleanup(bus.Close)
-	slots := []string{"slot:a", "slot:b", "slot:c", "slot:dts"}
+	slots := []string{"slot:a", "slot:b", "slot:c", "slot:dts", core.KindAutoVersionID}
 	d := BrokerDeps{DB: db, SurfacePolicy: testSessionPolicy, Playback: src, Transcoder: tx, Events: bus, Progress: &fakeProgress{}, Lookup: lookup, MediaLookup: lookup, ActiveViewer: active,
 		CanPlay:      func(*core.Viewer, bool, time.Time) bool { return true },
 		BitrateLimit: func(*core.Viewer) int { return 0 },
@@ -148,6 +148,10 @@ func newSwitchOriginalFixture(t *testing.T, deps func(*BrokerDeps), streams map[
 		Variants: func(context.Context, *core.Viewer, *core.Title, core.ClientCaps) ([]core.ReleaseVariant, error) {
 			out := make([]core.ReleaseVariant, 0, len(slots))
 			for _, slot := range slots {
+				if slot == core.KindAutoVersionID {
+					out = append(out, core.ReleaseVariant{ID: slot, Auto: true, Release: core.Release{ID: "edition-a"}, Availability: core.VersionInstant})
+					continue
+				}
 				out = append(out, core.ReleaseVariant{ID: slot, Release: core.Release{ID: switchOriginalRelease(slot)}, Availability: core.VersionCached})
 			}
 			return out, nil
@@ -380,6 +384,39 @@ func TestSwitchVersionKeepsClientLimits(t *testing.T) {
 		}
 		if sw.Decision.Kind == core.DecisionDirectPlay || sw.Decision.Kind != fresh.Decision.Kind || sw.Decision.MaxHeight != fresh.Decision.MaxHeight {
 			t.Fatalf("lift=%v: switch %+v, fresh %+v", liftAtStart, sw.Decision, fresh.Decision)
+		}
+	}
+}
+
+func TestSwitchVersionSameSourceKeepsHLS(t *testing.T) {
+	ctx := context.Background()
+	f := newSwitchOriginalFixture(t, nil, nil)
+	r := f.req
+	r.Intent.OriginalPlayback = nil
+	r.Version, r.Intent.ExactVersion = f.handles["slot:a"], true
+	_, s := f.open(t, r)
+	if _, err := f.b.StartStream(ctx, f.access, s.ID, frontend.StreamRequest{
+		Format: frontend.StreamHLS, Position: time.Minute,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	auto := f.handles[core.KindAutoVersionID]
+	before, _, err := f.b.access(ctx, f.access, s.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoder, _ := f.b.transcodeSession(s.ID)
+	for _, handle := range []string{auto, r.Version} {
+		plan, err := f.b.SwitchVersion(ctx, f.access, s.ID, handle, 2*time.Minute)
+		if err != nil || !plan.DeliveryUnchanged || plan.ReleaseID != "edition-a" || plan.VersionHandle != handle {
+			t.Fatalf("same release switch: unchanged=%v release=%q handle=%q err=%v", plan.DeliveryUnchanged, plan.ReleaseID, plan.VersionHandle, err)
+		}
+		after, _, err := f.b.access(ctx, f.access, s.ID)
+		current, _ := f.b.transcodeSession(s.ID)
+		if err != nil || after.playID != before.playID || after.grant != before.grant ||
+			after.public.MediaPath != before.public.MediaPath || after.streamPosition != time.Minute || current != encoder ||
+			after.autoRelease != (handle == auto) {
+			t.Fatalf("switch changed active delivery: before=%+v after=%+v err=%v", before, after, err)
 		}
 	}
 }
