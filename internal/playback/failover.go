@@ -23,6 +23,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/releaseparse"
 	"github.com/braedonsaunders/ether/internal/releasepolicy"
 	"github.com/braedonsaunders/ether/internal/store"
+	"github.com/braedonsaunders/ether/internal/stream"
 	"github.com/braedonsaunders/ether/internal/transcode"
 )
 
@@ -667,6 +668,9 @@ func (m *Manager) openInitial(ctx context.Context, s *session, profile core.Qual
 			rt.tryingPreferred(res.PreferenceUsed)
 		}
 		g, err := m.openGeneration(openCtx, s, res, fallback, cached)
+		if err == nil {
+			res = g.res
+		}
 		if err == nil && fallbackLanguage != "" && g.infoSnapshot().Estimated {
 			m.dropGeneration(g)
 			err = frontend.ErrTrackSourceUnavailable
@@ -1256,7 +1260,7 @@ func (m *Manager) openGeneration(ctx context.Context, s *session, res *core.Reso
 		// Resolve may only know a pack's size. Admit the selected file using
 		// its actual byte size, never the aggregate pack or an unknown size.
 		file := res.Release
-		file.Size, file.Info.FullSeason = src.Size(), false
+		file.Size, file.Info.FullSeason = g.src.Size(), false
 		if video := g.infoSnapshot().Video(); video != nil && video.Height > file.Info.Height {
 			file.Info.Height = video.Height
 		}
@@ -1295,13 +1299,20 @@ func (m *Manager) openGeneration(ctx context.Context, s *session, res *core.Reso
 			Kind:    "candidate",
 			Level:   "info",
 			Message: "Opened candidate " + releaseLabel(res.Release),
-			Detail:  timelineOpenedDetail(g.infoSnapshot(), res.Release, src.Size()),
+			Detail:  timelineOpenedDetail(g.infoSnapshot(), res.Release, g.src.Size()),
 		})
 	}
 	return g, nil
 }
 
 func (m *Manager) probeGeneration(ctx context.Context, s *session, res *core.Resolution, src core.MediaSource, finish func(error), fallback func(int64) core.MediaInfo, cached ...*probeCache) (*generation, error) {
+	return m.probeGenerationFile(ctx, s, res, src, finish, fallback, 0, cached...)
+}
+
+// Bound same-NZB attempts independently of the outer release budget.
+const maxRuntimeFileRetries = 3
+
+func (m *Manager) probeGenerationFile(ctx context.Context, s *session, res *core.Resolution, src core.MediaSource, finish func(error), fallback func(int64) core.MediaInfo, fileRetry int, cached ...*probeCache) (*generation, error) {
 	inner, closeShared := unwrapShared(src)
 	// Probes, revisions and optional source interfaces must see the backend,
 	// not the refcount wrapper. Close stays on the wrapper.
@@ -1401,6 +1412,11 @@ func (m *Manager) probeGeneration(ctx context.Context, s *session, res *core.Res
 	default:
 		mi = core.CloneMediaInfo(*info)
 	}
+	if fileRetry > 0 && (mi.Estimated || mi.Duration <= 0) {
+		m.dropGeneration(g)
+		return nil, fmt.Errorf("probe %s: %w: alternate NZB file has no verified runtime", res.Release.Name, core.ErrNotAvailable)
+	}
+
 	// Vela publishes stable source track identities in its initial plan. A
 	// failed/incomplete probe cannot supply those identities. Let the bounded
 	// candidate loop try another release, without blacklisting this one.
@@ -1426,6 +1442,27 @@ func (m *Manager) probeGeneration(ctx context.Context, s *session, res *core.Res
 		mismatch := releaseRuntimeMismatch(effTitle, res.Release, mi.Duration) ||
 			(m.namesakeRequest(ctx, effTitle) && effTitle.Type != core.TypeEpisode &&
 				namesakeDurationMismatch(effTitle.Runtime, mi.Duration))
+		if mismatch && fileRetry < maxRuntimeFileRetries && res.Release.Protocol == core.ProtocolUsenet {
+			if selector, ok := src.(interface{ NZBWithoutStream([]byte) ([]byte, bool) }); ok {
+				if payload, ok := selector.NZBWithoutStream(res.NZB); ok {
+					next := *res
+					next.NZB = payload
+					m.log.Info("trying next file in NZB", "session", s.id, "release", res.Release.Name,
+						"reason", "runtime doesn't match this title", "file", src.Name(), "file_size", src.Size(),
+						"probed", mi.Duration, "catalogue", effTitle.Runtime)
+					nextSource, nextFinish, err := m.openSource(ctx, s.sources, &next)
+					if err == nil {
+						m.dropGeneration(g)
+						return m.probeGenerationFile(ctx, s, &next, nextSource, nextFinish, fallback, fileRetry+1)
+					}
+					if !errors.Is(err, stream.ErrNoPlayableFile) {
+						m.dropGeneration(g)
+						return nil, fmt.Errorf("open alternate file in %s: %w", res.Release.Name, err)
+					}
+				}
+			}
+		}
+
 		tentative, _ := ctx.Value(tentativeStartupProbeKey{}).(bool)
 		if tentative && mismatch {
 			// This optional race already has a playable primary. A late
@@ -1456,6 +1493,7 @@ func (m *Manager) probeGeneration(ctx context.Context, s *session, res *core.Res
 			case runtimeDefer:
 				m.dropGeneration(g)
 				m.log.Info("trying next candidate", "session", s.id, "release", res.Release.Name, "reason", "runtime doesn't match this title",
+					"file", src.Name(), "file_size", src.Size(),
 					"probed", mi.Duration, "catalogue", effTitle.Runtime)
 				return nil, fmt.Errorf("probe %s: %w: runtime doesn't match this title", res.Release.Name, errRuntimeMismatchDeferred)
 			default:
@@ -1464,6 +1502,7 @@ func (m *Manager) probeGeneration(ctx context.Context, s *session, res *core.Res
 					return nil, fmt.Errorf("remember runtime rejection: %w", err)
 				}
 				m.log.Info("trying next candidate", "session", s.id, "release", res.Release.Name, "reason", "runtime doesn't match this title",
+					"file", src.Name(), "file_size", src.Size(),
 					"probed", mi.Duration, "catalogue", effTitle.Runtime)
 				return nil, fmt.Errorf("probe %s: %w: runtime doesn't match this title", res.Release.Name, core.ErrReleaseRejected)
 			}
@@ -1473,6 +1512,7 @@ func (m *Manager) probeGeneration(ctx context.Context, s *session, res *core.Res
 				return nil, fmt.Errorf("remember runtime rejection: %w", err)
 			}
 			m.log.Info("trying next candidate", "session", s.id, "release", res.Release.Name, "reason", "runtime doesn't match this title",
+				"file", src.Name(), "file_size", src.Size(),
 				"probed", mi.Duration, "catalogue", effTitle.Runtime)
 			return nil, fmt.Errorf("probe %s: %w: runtime doesn't match this title", res.Release.Name, core.ErrReleaseRejected)
 		}
@@ -1543,6 +1583,7 @@ func (m *Manager) probeGeneration(ctx context.Context, s *session, res *core.Res
 			m.dropGeneration(g)
 		}
 		m.log.Info("trying next candidate", "session", s.id, "release", res.Release.Name, "reason", "runtime doesn't match this title",
+			"file", src.Name(), "file_size", src.Size(),
 			"probed", mi.Duration, "catalogue", effTitle.Runtime)
 		return nil, fmt.Errorf("probe %s: %w: runtime doesn't match this title", res.Release.Name, errRuntimeMismatchDeferred)
 	}

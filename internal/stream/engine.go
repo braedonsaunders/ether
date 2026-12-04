@@ -471,7 +471,7 @@ func (e *Engine) openRelease(ctx context.Context, releaseID, feedbackID string, 
 	if e.repairOptions().Enabled && !core.DiscPrewarm(ctx) && rel.par2IndexFile() != nil {
 		e.warmRepair(rel, releaseID)
 	}
-	if cb := e.opts.OnLayout; cb != nil && !p.restored && !p.rawNonVideo && p.kind != kindArchiveRaw && (e.opts.WantLayout == nil || e.opts.WantLayout(feedbackID)) {
+	if cb := e.opts.OnLayout; cb != nil && rel.doc.MetaValue(nzb.MetaRuntimeExcluded) == "" && !p.restored && !p.rawNonVideo && p.kind != kindArchiveRaw && (e.opts.WantLayout == nil || e.opts.WantLayout(feedbackID)) {
 		p.report.Do(func() {
 			e.mu.Lock()
 			defer e.mu.Unlock()

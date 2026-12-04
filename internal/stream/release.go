@@ -34,6 +34,7 @@ type release struct {
 	digest        string
 	doc           *nzb.NZB
 	files         []*postedFile
+	targetFiles   map[*postedFile]bool // resolver-selected episode view, when opening from the vault
 	checkNames    map[string]*postedFile
 	checkArchives map[*postedFile]*articleCheckArchive
 
@@ -132,7 +133,7 @@ func (r *release) ensurePlanWithCandidate(ctx context.Context, prio core.Priorit
 	}
 	probeOnly := ctx.Value(probeOpenKey{}) == true
 	b := &builder{e: r.e, rel: r, prio: prio, fo: fetchOpts{cacheID: cacheID, noRepair: probeOnly}, candidateReady: ready}
-	if r.saved != nil {
+	if r.saved != nil && len(r.doc.Meta[nzb.MetaRuntimeExcluded]) == 0 {
 		p, err := b.restore(ctx, r.saved)
 		if err != nil {
 			return nil, err
@@ -144,7 +145,7 @@ func (r *release) ensurePlanWithCandidate(ctx context.Context, prio core.Priorit
 			// VIDEO_TS/BDMV companions can be expanded to the authored feature.
 			// Re-list only these legacy disc-shaped layouts; ordinary video vault
 			// records retain their fast restore path.
-			if !isRestoredDiscCandidate(p) {
+			if !isRestoredDiscCandidate(p) && !b.undersizedRestoredVideo(p) {
 				r.plan = p
 				if debuggate.Enabled(ctx, r.e.log) {
 					r.e.log.Debug("stream: restored saved plan", "release_ref", logredact.Fingerprint(cacheID), "kind", p.kind, "size", p.size, "volumes", len(p.vols))
@@ -241,6 +242,10 @@ func (b *builder) build(ctx context.Context) (*plan, error) {
 	}
 	if !nonVideo {
 		b.recoverFlatBluRay(ctx, cands)
+		cands = b.playbackCandidates(cands)
+	}
+	if len(cands) == 0 {
+		return nil, ErrNoPlayableFile
 	}
 	// A season held in archives (an nzb.MetaEpisode hint) may list the sets
 	// of other episodes too: one of them being broken or protected says
@@ -311,7 +316,7 @@ func (b *builder) build(ctx context.Context) (*plan, error) {
 				return nil, rerr
 			} else if ok {
 				regrouped = true
-				cands = b.candidates(b.rel.files)
+				cands = b.playbackCandidates(b.candidates(b.rel.files))
 				firstErr = nil
 				i = -1
 				continue
@@ -351,6 +356,9 @@ func (b *builder) candidates(files []*postedFile) []candidate {
 	var vols []*nzb.File
 	byFile := map[*nzb.File]*postedFile{}
 	for _, pf := range files {
+		if b.rel.targetFiles != nil && !b.rel.targetFiles[pf] {
+			continue
+		}
 		f := pf.file
 		byFile[f] = pf
 		switch {
@@ -523,30 +531,65 @@ func (b *builder) nonVideoCandidates(files []*postedFile, hint nzb.NonVideoHint)
 	return out
 }
 
-func (b *builder) hasMultipleMovieCandidates(cands []candidate) bool {
-	if len(cands) <= 1 {
+// A loose video far below the largest video is unlikely to be the feature.
+const minLooseVideoRatio = 0.15
+
+func (b *builder) playbackCandidates(cands []candidate) []candidate {
+	// Archive size measures the whole set, which may contain no video.
+	maxBytes := largestLooseVideoBytes(cands)
+	var out []candidate
+	for _, c := range cands {
+		if c.kind == nzb.KindVideo && float64(c.bytes) < minLooseVideoRatio*float64(maxBytes) &&
+			b.flatBluRayStreams[c.files[0]] == "" && !b.isPostedDiscStream(c.files[0]) {
+			continue
+		}
+		if b.runtimeExcluded(c.files) {
+			continue
+		}
+		out = append(out, c)
+	}
+	return out
+}
+
+func largestLooseVideoBytes(cands []candidate) int64 {
+	var largest int64
+	for _, c := range cands {
+		if c.kind == nzb.KindVideo || c.kind == nzb.KindISO {
+			largest = max(largest, c.bytes)
+		}
+	}
+	return largest
+}
+
+func largestCandidateBytes(cands []candidate) int64 {
+	var largest int64
+	for _, c := range cands {
+		largest = max(largest, c.bytes)
+	}
+	return largest
+}
+
+func (b *builder) undersizedRestoredVideo(p *plan) bool {
+	if p.kind != kindPlain || len(p.vols) != 1 || b.isPostedDiscStream(p.vols[0]) {
 		return false
 	}
-	var maxBytes int64
-	plainVideos := 0
+	cands := b.candidates(b.rel.files)
+	return float64(p.vols[0].file.Bytes()) < minLooseVideoRatio*float64(largestCandidateBytes(cands)) || b.shouldProbe(cands)
+}
+
+func hasMultipleMovieCandidates(cands []candidate) bool {
+	maxBytes, maxVideo := largestCandidateBytes(cands), largestLooseVideoBytes(cands)
+	features, loose := 0, 0
 	for _, c := range cands {
-		if c.bytes > maxBytes {
-			maxBytes = c.bytes
-		}
-		if c.kind == nzb.KindVideo || c.kind == nzb.KindISO {
-			plainVideos++
-		}
-	}
-	if plainVideos > 1 {
-		return true
-	}
-	features := 0
-	for _, c := range cands {
-		if maxBytes <= 0 || c.bytes*100 >= 35*maxBytes {
+		size := float64(c.bytes)
+		if size >= 0.35*float64(maxBytes) {
 			features++
 		}
+		if (c.kind == nzb.KindVideo || c.kind == nzb.KindISO) && size >= minLooseVideoRatio*float64(maxVideo) {
+			loose++
+		}
 	}
-	return features > 1
+	return features > 1 || loose > 1
 }
 
 func (b *builder) planFor(ctx context.Context, c candidate) (*plan, error) {
@@ -572,7 +615,7 @@ func (b *builder) planFor(ctx context.Context, c candidate) (*plan, error) {
 	}
 	switch c.kind {
 	case nzb.KindVideo, nzb.KindISO:
-		if movie, ok := b.rel.doc.MovieHint(); ok && len(movie.Titles) > 0 && b.hasMultipleMovieCandidates(b.candidates(b.rel.files)) && !releaseparse.MovieFileMatches(c.files[0].Name(), movie.Titles, movie.Year) && b.flatBluRayStreams[c.files[0]] == "" && !b.isPostedDiscStream(c.files[0]) {
+		if movie, ok := b.rel.doc.MovieHint(); ok && len(movie.Titles) > 0 && hasMultipleMovieCandidates(b.candidates(b.rel.files)) && !releaseparse.MovieFileMatches(c.files[0].Name(), movie.Titles, movie.Year) && b.flatBluRayStreams[c.files[0]] == "" && !b.isPostedDiscStream(c.files[0]) {
 			return nil, ErrNoPlayableFile
 		}
 		if h, ok := b.rel.doc.EpisodeHint(); ok && !memberMatchesHint(h, c.files[0].Name()) && len(b.candidates(b.rel.files)) > 1 {
