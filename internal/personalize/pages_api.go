@@ -172,7 +172,7 @@ func hasCaps(have, need []string) bool {
 // Collection Studio). pageName names a page for the owner.
 func (e *Engine) CollectionUsage(ctx context.Context, collectionID string, pageName func(core.PageKey) string) []core.PageUsage {
 	usesCollection := func(src core.RowSource) bool {
-		return src.Kind == SourceCollection && src.Param("collection", "") == collectionID ||
+		return src.ReferencesCollection(func(id string) bool { return id == collectionID }) ||
 			editableEtherSource(src.Kind) && etherCollectionForSource(src) == collectionID
 	}
 	pages := e.Pages(ctx)

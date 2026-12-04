@@ -6,13 +6,15 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+
+	"github.com/braedonsaunders/ether/internal/core"
 )
 
 // Page documents carry fields owned by Recommendations. Preserve them when
 // removing collection references, including during a schema upgrade.
 type pageDocument = map[string]json.RawMessage
 
-func pruneCollectionPageRows(ctx context.Context, tx *sql.Tx, ids map[string]bool) error {
+func pruneCollectionPageRows(ctx context.Context, tx *sql.Tx, matchesSource func(core.RowSource) bool) error {
 	rows, err := tx.QueryContext(ctx, `SELECT page, document, revision FROM personalize_pages`)
 	if err != nil {
 		return err
@@ -28,7 +30,7 @@ func pruneCollectionPageRows(ctx context.Context, tx *sql.Tx, ids map[string]boo
 			rows.Close()
 			return err
 		}
-		doc, changed, err := prunePageDocument(u.document, ids, u.revision+1)
+		doc, changed, err := prunePageDocument(u.document, matchesSource, u.revision+1)
 		if err != nil {
 			rows.Close()
 			return fmt.Errorf("remove collection rows from %s: %w", u.page, err)
@@ -56,7 +58,7 @@ func pruneCollectionPageRows(ctx context.Context, tx *sql.Tx, ids map[string]boo
 	return nil
 }
 
-func prunePageDocument(raw string, ids map[string]bool, revision int64) (string, bool, error) {
+func prunePageDocument(raw string, matchesSource func(core.RowSource) bool, revision int64) (string, bool, error) {
 	var doc pageDocument
 	if err := json.Unmarshal([]byte(raw), &doc); err != nil {
 		return "", false, err
@@ -69,12 +71,9 @@ func prunePageDocument(raw string, ids map[string]bool, revision int64) (string,
 	}
 	removed := map[string]bool{}
 	matches := func(row pageDocument) bool {
-		var src struct {
-			Kind   string            `json:"kind"`
-			Params map[string]string `json:"params"`
-		}
+		var src core.RowSource
 		_ = json.Unmarshal(row["source"], &src)
-		return src.Kind == "collection" && ids[src.Params["collection"]]
+		return matchesSource(src)
 	}
 	readString := func(b json.RawMessage) string {
 		var s string
@@ -108,8 +107,13 @@ func prunePageDocument(raw string, ids map[string]bool, revision int64) (string,
 		members = slices.DeleteFunc(members, matches)
 		if len(members) != n {
 			changed = true
-			layout["rows"], _ = json.Marshal(members)
-			row["collectionPage"], _ = json.Marshal(layout)
+			if len(members) == 0 {
+				// A collection page must have at least one child row.
+				delete(row, "collectionPage")
+			} else {
+				layout["rows"], _ = json.Marshal(members)
+				row["collectionPage"], _ = json.Marshal(layout)
+			}
 		}
 	}
 	if b := doc["variants"]; b != nil {

@@ -552,7 +552,12 @@ func (s *Service) deleteRowTx(ctx context.Context, id int64, prunePages bool) er
 		return err
 	}
 	if prunePages {
-		if err := pruneCollectionPageRows(ctx, tx, map[string]bool{idString(id): true}); err != nil {
+		if err := pruneCollectionPageRows(ctx, tx, func(src core.RowSource) bool {
+			return src.ReferencesCollection(func(ref string) bool {
+				n, err := strconv.ParseInt(strings.TrimSpace(ref), 10, 64)
+				return err == nil && n == id
+			})
+		}); err != nil {
 			return err
 		}
 	}

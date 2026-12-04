@@ -3,10 +3,12 @@ package collections
 import (
 	"encoding/json"
 	"log/slog"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -42,11 +44,17 @@ INSERT INTO collections_specs(id, spec_json, enabled) VALUES
   (3, '{"name":"Shown","enabled":true,"browseInApps":true}', 1);
 INSERT INTO personalize_pages VALUES('home', '{"rows":[
   {"id":"draft","source":{"kind":"collection","params":{"collection":"1"}}},
-  {"id":"saved","source":{"kind":"collection","params":{"collection":"2"}}}
-], "variants":[{"viewer":7,"rows":[{"row":"draft"},{"row":"saved"}]}]}',5);
+  {"id":"saved","source":{"kind":"collection","params":{"collection":"2"}}},
+  {"id":"explicit","source":{"kind":"trending","collectionId":"2"}},
+  {"id":"orphan","source":{"kind":"trending","collectionId":"999"}},
+  {"id":"ether","source":{"kind":"trending","collectionId":"ether-row-trending"}},
+  {"id":"plugin","source":{"kind":"plugin:test/list","collectionId":"999"}}
+], "variants":[{"viewer":7,"rows":[{"row":"draft"},{"row":"saved"},{"row":"explicit"},{"row":"orphan"},{"row":"plugin"}]}]}',5);
 INSERT INTO personalize_pages VALUES('movies', '{"rows":[
   {"id":"nested","collectionPage":{"rows":[
-    {"id":"child","source":{"kind":"collection","params":{"collection":"2"}}}
+    {"id":"child","source":{"kind":"collection","params":{"collection":"2"}}},
+    {"id":"child-orphan","source":{"kind":"collection","params":{"collection":"999"}}},
+    {"id":"child-keep","source":{"kind":"collection-recent"}}
   ]}}
 ]}',2);
 `); err != nil {
@@ -72,22 +80,40 @@ INSERT INTO personalize_pages VALUES('movies', '{"rows":[
 			t.Fatalf("collection %s: browse=%v", id, row.spec.BrowseInApps)
 		}
 	}
-	check := func(page string, wantRev int64, absent string) {
+	check := func(page string, wantRev int64, wantRows []string) {
 		t.Helper()
 		var rev int64
 		var raw string
 		if err := db.QueryRowContext(ctx, `SELECT document,revision FROM personalize_pages WHERE page=?`, page).Scan(&raw, &rev); err != nil {
 			t.Fatal(err)
 		}
-		if _, changed, err := prunePageDocument(raw, map[string]bool{absent: true}, rev); err != nil || changed || rev != wantRev || !json.Valid([]byte(raw)) {
-			t.Fatalf("page %s rev %d: %s (%v)", page, rev, raw, err)
+		var doc core.RowPage
+		if err := json.Unmarshal([]byte(raw), &doc); err != nil {
+			t.Fatal(err)
+		}
+		var rows []string
+		for _, row := range doc.Rows {
+			rows = append(rows, row.ID)
+			if row.CollectionPage != nil {
+				for _, child := range row.CollectionPage.Rows {
+					rows = append(rows, child.ID)
+				}
+			}
+		}
+		for _, variant := range doc.Variants {
+			for _, override := range variant.Rows {
+				rows = append(rows, "variant:"+override.Row)
+			}
+		}
+		if !slices.Equal(rows, wantRows) || rev != wantRev || doc.Revision != wantRev {
+			t.Fatalf("page %s rev %d: got %v (%s), want rev %d and %v", page, rev, rows, raw, wantRev, wantRows)
 		}
 	}
-	check("home", 6, "1")
-	check("movies", 2, "1")
+	check("home", 7, []string{"saved", "explicit", "ether", "plugin", "variant:saved", "variant:explicit", "variant:plugin"})
+	check("movies", 3, []string{"nested", "child", "child-keep"})
 	if err := svc.deleteRowTx(ctx, 2, true); err != nil {
 		t.Fatal(err)
 	}
-	check("home", 7, "2")
-	check("movies", 3, "2")
+	check("home", 8, []string{"ether", "plugin", "variant:plugin"})
+	check("movies", 4, []string{"nested", "child-keep"})
 }

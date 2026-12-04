@@ -95,6 +95,10 @@ func (f *fakePages) PreviewPageRow(_ context.Context, _ *core.User, _ core.PageK
 func (f *fakePages) PageImpact(context.Context, core.PageKey, core.RowPage, string, time.Time) (core.PageImpact, error) {
 	return core.PageImpact{Viewers: 3, WithChanges: 1}, nil
 }
+func (f *fakePages) WithCollectionPageCleanup(_ context.Context, remove func() error) error {
+	return remove()
+}
+
 func (f *fakePages) CollectionUsage(_ context.Context, id string, name func(core.PageKey) string) []core.PageUsage {
 	k := core.LibraryPage(12, "kids")
 	return []core.PageUsage{{Page: k, PageName: name(k), RowID: "rabc", RowName: id}}

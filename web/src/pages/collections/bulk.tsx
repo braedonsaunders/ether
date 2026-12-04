@@ -23,7 +23,7 @@ export async function confirmCollectionDeletion(selected: CollectionSpec[]) {
         </p>
         {pages.length > 0 && (
           <p>
-            {selected.length === 1
+            {selected.length === 1 && uses.flat().length === 1
               ? t("Also removes its row from {pages}.", { pages: pageList })
               : t("Also removes their rows from {pages}.", { pages: pageList })}
           </p>

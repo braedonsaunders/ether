@@ -133,6 +133,15 @@ type RowSource struct {
 	Params       map[string]string `json:"params,omitempty"`
 }
 
+// RowSourceCollection uses a saved collection as its source.
+const RowSourceCollection = "collection"
+
+// ReferencesCollection reports whether either stored collection reference matches.
+func (s RowSource) ReferencesCollection(matches func(string) bool) bool {
+	return s.CollectionID != "" && matches(s.CollectionID) ||
+		s.Kind == RowSourceCollection && s.Param("collection", "") != "" && matches(s.Params["collection"])
+}
+
 // Param returns a parameter value, or def when unset.
 func (s RowSource) Param(key, def string) string {
 	if v := s.Params[key]; v != "" {

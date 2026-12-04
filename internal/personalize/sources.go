@@ -13,9 +13,9 @@ import (
 // collections, plugin shelves, and chart rows built only for a page.
 const (
 	SourceCollectionCards = "collection-cards"
-	SourceCollection      = "collection" // params: collection (public id)
-	SourceShelf           = "shelf"      // params: shelf (a plugin library's declared shelf key)
-	SourceSurface         = "surface"    // params: surface ("<pluginID>:<surfaceID>"); a stub Vela draws
+	SourceCollection      = core.RowSourceCollection // params: collection (public id)
+	SourceShelf           = "shelf"                  // params: shelf (a plugin library's declared shelf key)
+	SourceSurface         = "surface"                // params: surface ("<pluginID>:<surfaceID>"); a stub Vela draws
 	// KindLibraryPlaylists is a library's own playlists: the items of its
 	// playlist level (listen libraries).
 	KindLibraryPlaylists   = "library-playlists"

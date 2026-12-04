@@ -35,6 +35,7 @@ type RecommendationPages interface {
 	PreviewPageRow(ctx context.Context, viewer *core.User, key core.PageKey, req core.RowPreviewRequest) (*core.RowPreview, error)
 	PageImpact(ctx context.Context, key core.PageKey, draft core.RowPage, device string, at time.Time) (core.PageImpact, error)
 	CollectionUsage(ctx context.Context, collectionID string, pageName func(core.PageKey) string) []core.PageUsage
+	WithCollectionPageCleanup(ctx context.Context, remove func() error) error
 }
 
 // PageKeyPath is the URL form of a page key ("/" → "~").

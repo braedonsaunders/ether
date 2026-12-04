@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -101,7 +102,9 @@ func migrateCollectionVisibility(ctx context.Context, tx *sql.Tx, dialect store.
 	if exists, err := migrationTableExists(ctx, tx, dialect, "personalize_pages"); err != nil {
 		return err
 	} else if exists {
-		if err := pruneCollectionPageRows(ctx, tx, hidden); err != nil {
+		if err := pruneCollectionPageRows(ctx, tx, func(src core.RowSource) bool {
+			return src.Kind == core.RowSourceCollection && hidden[src.Params["collection"]]
+		}); err != nil {
 			return err
 		}
 	}
