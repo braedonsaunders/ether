@@ -6021,6 +6021,7 @@
   "m_10b7dd055ff58b": "Favoris dans Plex",
   "m_10b85d9e995aff": "Recherches de lecture",
   "m_10b88b9c747433": "Date de sortie / diffusion",
+  "m_10b98d6100e087": "Voir ce que chaque spectateur a lu récemment via cette extension",
   "m_10ba8b31d513a0": {
     "many": "{count} de requêtes doublées, {won} gagnées",
     "one": "{count} requête doublée, {won} gagnée",

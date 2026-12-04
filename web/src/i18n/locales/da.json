@@ -5884,6 +5884,7 @@
   "m_10b7dd055ff58b": "Favoritter i Plex",
   "m_10b85d9e995aff": "Afspilningssøgninger",
   "m_10b88b9c747433": "Udgivelses- / udsendelsesdato",
+  "m_10b98d6100e087": "Se, hvad hver seer for nylig har afspillet fra dette plugin",
   "m_10ba8b31d513a0": {
     "one": "{count} hedged forespørgsel, {won} vundet",
     "other": "{count} hedged forespørgsler, {won} vundet"

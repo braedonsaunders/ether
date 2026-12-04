@@ -6021,6 +6021,7 @@
   "m_10b7dd055ff58b": "Preferiti in Plex",
   "m_10b85d9e995aff": "Ricerche di riproduzione",
   "m_10b88b9c747433": "Data di uscita / trasmissione",
+  "m_10b98d6100e087": "Vedi cosa ha riprodotto di recente ogni spettatore tramite questo plugin",
   "m_10ba8b31d513a0": {
     "many": "{count} richieste hedged, {won} vinte",
     "one": "{count} richiesta hedged, {won} vinta",

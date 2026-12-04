@@ -5891,6 +5891,7 @@
   "m_10b7dd055ff58b": "Favorites in Plex",
   "m_10b85d9e995aff": "Playback searches",
   "m_10b88b9c747433": "Release / air date",
+  "m_10b98d6100e087": "See what each viewer recently played from this plugin",
   "m_10ba8b31d513a0": {
     "one": "{count} hedged request, {won} won",
     "other": "{count} hedged requests, {won} won"

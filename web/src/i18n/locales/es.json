@@ -6021,6 +6021,7 @@
   "m_10b7dd055ff58b": "Favoritos en Plex",
   "m_10b85d9e995aff": "Búsquedas de reproducción",
   "m_10b88b9c747433": "Fecha de estreno / emisión",
+  "m_10b98d6100e087": "Ver qué ha reproducido recientemente cada espectador desde este complemento",
   "m_10ba8b31d513a0": {
     "many": "{count} solicitudes redundantes (hedged), {won} ganadas",
     "one": "{count} solicitud redundante (hedged), {won} ganadas",
