@@ -21,6 +21,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
+	"github.com/braedonsaunders/ether/internal/clientreg"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/reqmemo"
 	"github.com/braedonsaunders/ether/internal/frontends/plex/model"
@@ -997,6 +998,20 @@ func (p *playRequest) sourceSelectionCaps() frontend.ClientCaps {
 		caps.MaxHeightSource = p.sourceLimits.MaxHeightSource
 		caps.MaxBitrateKbps = p.sourceLimits.MaxBitrateKbps
 		caps.DefaultRemoteBitrate = p.sourceLimits.DefaultRemoteBitrate
+	}
+	// Mobile quality presets shape delivery from the preferred source within
+	// its device ceiling. Keep owner bitrate policy and copy-only playback.
+	if clientreg.Mobile(caps) {
+		if caps.NoVideoTranscode && p.caps.MaxHeight > 0 && (caps.MaxHeight == 0 || p.caps.MaxHeight < caps.MaxHeight) {
+			caps.MaxHeight = p.caps.MaxHeight
+		}
+		if !caps.NoVideoTranscode && !p.ownerBitrateCap {
+			if !caps.OwnerPlayback.Bitrate && caps.QualityRuleMaxBitrateKbps == 0 {
+				caps.MaxBitrateKbps = 0
+				caps.DefaultRemoteBitrate = false
+			}
+			return caps
+		}
 	}
 	// SD delivery caps always shape the encode, never source selection.
 	// A client transcode quality hint (maxVideoBitrate) also never caps

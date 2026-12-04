@@ -57,6 +57,21 @@ func Class(id Identity) string {
 	return first("policy", id).Class
 }
 
+// Mobile reports whether streaming caps identify a phone or tablet.
+func Mobile(caps core.ClientCaps) bool {
+	// Cross-device apps can match the generic Android policy even when
+	// their platform explicitly identifies a television.
+	platform := strings.ToLower(strings.TrimSpace(caps.Platform))
+	switch platform {
+	case "android tv", "androidtv", "android-tv", "google tv", "googletv", "google-tv", "fire tv", "firetv", "fire-tv":
+		return false
+	}
+	if core.IsFireTV(caps.Product, caps.Device) || core.IsFireTV("", caps.Model) {
+		return false
+	}
+	return Class(Identity{Product: caps.Product, Platform: caps.Platform, Device: caps.Device, DeviceName: caps.DeviceName, Model: caps.Model, Version: caps.Version}) == ClassMobile
+}
+
 // DeviceTypeInfo is one registry device type a rule can name.
 type DeviceTypeInfo struct {
 	ID      string   `json:"id"`
