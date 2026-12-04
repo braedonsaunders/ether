@@ -417,7 +417,8 @@ type QueueWorkerDeps struct {
 	NZBStore  NZBStore
 	Blocklist ReleaseBlocklist // optional; recommended in production (*resolver.Service)
 	Ranker    CandidateRanker  // optional; defaults to DefaultRankCandidates
-	Targets   TargetResolver   // optional; defaults to Monitor-based target resolution
+	Targets        TargetResolver   // optional; defaults to Monitor-based target resolution
+	PlaybackActive func() bool      // optional; pauses background claims and yields between candidates while live playback is active
 }
 
 // QueueWorkerOptions configures QueueWorker. Zero values take sensible defaults.
@@ -465,8 +466,9 @@ type QueueWorker struct {
 	nzbStore  NZBStore
 	blocklist ReleaseBlocklist
 	ranker    CandidateRanker
-	targets   TargetResolver
-	opts      QueueWorkerOptions
+	targets        TargetResolver
+	playbackActive func() bool
+	opts           QueueWorkerOptions
 	log       *slog.Logger
 	wakeCh    chan struct{}
 }
@@ -534,8 +536,9 @@ func NewQueueWorker(deps QueueWorkerDeps, opts QueueWorkerOptions) (*QueueWorker
 		nzbStore:  deps.NZBStore,
 		blocklist: deps.Blocklist,
 		ranker:    ranker,
-		targets:   deps.Targets,
-		opts:      opts,
+		targets:        deps.Targets,
+		playbackActive: deps.PlaybackActive,
+		opts:           opts,
 		log:       log,
 		wakeCh:    make(chan struct{}, 1),
 	}, nil
@@ -643,6 +646,9 @@ func (w *QueueWorker) RunOnce(ctx context.Context) (res JobResult, worked bool, 
 	if err := ctx.Err(); err != nil {
 		return JobResult{}, false, err
 	}
+	if w.playbackActive != nil && w.playbackActive() {
+		return JobResult{}, false, nil
+	}
 	job, err := w.store.ClaimNextPrioritized(ctx)
 	if errors.Is(err, ErrNotFound) {
 		return JobResult{}, false, nil
@@ -685,6 +691,12 @@ func (w *QueueWorker) processJob(ctx context.Context, job QueueItem) (JobResult,
 		if err := ctx.Err(); err != nil {
 			w.deferShutdown(job.ID)
 			return res, err
+		}
+		if w.playbackActive != nil && w.playbackActive() {
+			w.deferShutdown(job.ID)
+			res.Outcome = OutcomeDeferred
+			res.Reason = "paused for active playback"
+			return res, nil
 		}
 		name := idx.Name()
 		idxByName[name] = idx
@@ -776,6 +788,12 @@ func (w *QueueWorker) processJob(ctx context.Context, job QueueItem) (JobResult,
 		if err := ctx.Err(); err != nil {
 			w.deferShutdown(job.ID)
 			return res, err
+		}
+		if w.playbackActive != nil && w.playbackActive() {
+			w.deferShutdown(job.ID)
+			res.Outcome = OutcomeDeferred
+			res.Reason = "paused for active playback"
+			return res, nil
 		}
 
 		cand.ID = releaseIDFor(cand)

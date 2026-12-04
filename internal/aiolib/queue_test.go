@@ -985,3 +985,45 @@ func TestQueueWorkerBudgetStatusAndConstructorValidation(t *testing.T) {
 		t.Fatalf("unexpected budget status: %+v", st)
 	}
 }
+
+func TestQueueWorkerPausesDuringActivePlayback(t *testing.T) {
+	ctx := context.Background()
+	s, c := newTestStore(t)
+	if _, err := s.UpsertMonitor(ctx, Monitor{CatalogKey: 501, MediaType: MediaMovie, TMDBID: 501, MonitorMode: ModeAll}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.Enqueue(ctx, 501, 0, 0, ReasonInitial, 0); err != nil {
+		t.Fatal(err)
+	}
+
+	idx := &fakeIndexer{
+		name:     "nzbgeek",
+		dailyCap: 100,
+		results:  []core.Release{{ID: "r1", Name: "Movie.2026.2160p", NZBURL: "https://idx/r1.nzb", Indexer: "nzbgeek"}},
+		nzbs:     map[string][]byte{"r1": []byte("<nzb/>"), "https://idx/r1.nzb": []byte("<nzb/>")},
+	}
+	val := stubValidator{fn: func(_ context.Context, _ []byte) (Verdict, error) { return Verdict{Status: StatusComplete}, nil }}
+	nzbStore, _ := newTestBlobNZBStore(t)
+
+	active := true
+	worker, err := NewQueueWorker(QueueWorkerDeps{
+		Store:          s,
+		Indexers:       StaticIndexers(idx),
+		Validator:      val,
+		NZBStore:       nzbStore,
+		PlaybackActive: func() bool { return active },
+	}, QueueWorkerOptions{Now: c.now})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, worked, err := worker.RunOnce(ctx); err != nil || worked {
+		t.Fatalf("RunOnce while playback active = (worked=%v, err=%v), want (false, nil)", worked, err)
+	}
+
+	active = false
+	res, worked, err := worker.RunOnce(ctx)
+	if err != nil || !worked || res.Outcome != OutcomeValidated {
+		t.Fatalf("RunOnce after playback ended = (%+v, worked=%v, err=%v), want validated", res, worked, err)
+	}
+}
