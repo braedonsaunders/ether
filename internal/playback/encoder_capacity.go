@@ -93,12 +93,12 @@ func (m *Manager) preferVideoCopy(ctx context.Context, s *session, profile core.
 		alternates = ranked.PlaybackAlternates(ctx, req, profile, primary.res)
 	}
 	var candidates []core.Release
-	for _, alt := range alternates {
+	for _, alt := range s.orderFallbackQuality(alternates) {
 		if ctx.Err() != nil || len(candidates) >= failoverRaceWidth {
 			break
 		}
 		if alt.ID == "" || alt.ID == primary.releaseID() || alt.OpensOnDemand() ||
-			slices.Contains(tried, alt.ID) || alt.Info.Edition != primary.res.Release.Info.Edition {
+			slices.Contains(tried, alt.ID) {
 			continue
 		}
 		m.mu.Lock()

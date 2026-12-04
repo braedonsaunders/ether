@@ -1459,6 +1459,7 @@ func (m *Manager) prepare(ctx context.Context, id identity, user *core.User, cap
 	f.title = title
 	profile := m.selectProfile(caps, user, title.Key)
 	s := newSession(randomID(16), id, user, caps, title, profileKey(profile), m.now())
+	s.qualityOrder = profile.QualityOrder
 	if f.addonPlay != nil {
 		s.addonPlay = f.addonPlay
 	}
@@ -1750,6 +1751,9 @@ func (m *Manager) TrackEncodedDelivery(id string) (record func(int), finish func
 				s.activeReads.Add(1)
 			}
 			s.recordMediaBytes(n, m.now())
+			if n > 0 {
+				m.recordDeliveredRelease(s, s.current())
+			}
 		}, func() {
 			if active {
 				s.touchMedia(m.now())

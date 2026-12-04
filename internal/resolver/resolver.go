@@ -182,6 +182,9 @@ type CandidateTrace struct {
 
 // Trace is one recorded resolution attempt, for the admin UI.
 type Trace struct {
+	preferredRelease          string
+	Played                    bool             `json:"played,omitempty"`
+	PlaybackReason            string           `json:"playbackReason,omitempty"`
 	PluginKind                bool             `json:"pluginKind,omitempty"`
 	Discovery                 []DiscoveryTrace `json:"discovery,omitempty"`
 	Limits                    *TraceLimits     `json:"limits,omitempty"`
@@ -1138,7 +1141,7 @@ func (s *Service) resolve(ctx context.Context, req core.ResolveRequest, profile 
 	profSource, profRuleID, limitRuleIDs := dec.ruleDecision(q)
 	trace := Trace{TitleKey: t.Key, TitleName: consoleTitleName(t), Profile: profile.Name,
 		ProfileSource: profSource, ProfileRuleID: profRuleID, LimitRuleIDs: limitRuleIDs,
-		At: s.now(), Failover: hasExclude,
+		preferredRelease: req.Prefer, At: s.now(), Failover: hasExclude,
 		ClientID: req.Client.ClientID, Speculative: core.IsSpeculative(ctx) || core.SpeculativeIndexerWork(ctx)}
 	if req.User != nil {
 		trace.UserID = req.User.ID

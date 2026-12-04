@@ -146,6 +146,7 @@ func (m *Manager) ReplaceLostOriginal(ctx context.Context, id, revision string, 
 	}
 	g := winner
 	winner = nil
+	g.historyReason, g.historyFailover = "Provider lost "+releaseLabel(old.res.Release), true
 	s.cur = g
 	s.originalRevision = newRevision
 	s.requiresRemux = false

@@ -183,7 +183,13 @@ export function choiceLabel(chooser?: string, version?: string): string | null {
   return null;
 }
 
-function outcome(h: { error?: string; err?: string; releaseId?: string; winner?: string }) {
+function outcome(h: {
+  error?: string;
+  err?: string;
+  releaseId?: string;
+  winner?: string;
+  played?: boolean;
+}) {
   if (h.error || h.err)
     return (
       <Badge variant="destructive">
@@ -193,7 +199,7 @@ function outcome(h: { error?: string; err?: string; releaseId?: string; winner?:
   if (h.releaseId || h.winner)
     return (
       <Badge variant="success">
-        <CheckCircle2 size={11} /> {t("Picked")}
+        <CheckCircle2 size={11} /> {h.played ? t("Played") : t("Picked")}
       </Badge>
     );
   return <Badge variant="secondary">{t("No pick")}</Badge>;
@@ -338,9 +344,7 @@ export function HistoryTab() {
                     return (
                       <span className="flex flex-wrap gap-1">
                         {outcome(h)}
-                        {"kept" in h && h.kept === true && (
-                          <Badge variant="secondary">{t("Kept")}</Badge>
-                        )}
+                        {h.played && h.kept && <Badge variant="secondary">{t("Kept")}</Badge>}
                         {choice ? <Badge variant="secondary">{choice}</Badge> : null}
                         {flags(h)}
                       </span>
@@ -404,7 +408,7 @@ export function HistoryTab() {
             ? [
                 open.profile ? t("Profile {profile}", { profile: open.profile }) : "",
                 formatDateTime(open.at),
-                trace && !trace.pluginKind
+                !open.played && trace && !trace.pluginKind
                   ? t("search took {duration}", { duration: formatNanos(trace.searchDuration) })
                   : "",
               ]
@@ -419,7 +423,13 @@ export function HistoryTab() {
           ) : detail.data?.id !== open.id ? (
             <LoadingRows rows={4} />
           ) : trace ? (
-            <TraceDetail trace={trace} titleKey={open.titleKey} error={open.error} />
+            <TraceDetail
+              trace={trace}
+              titleKey={open.titleKey}
+              error={open.error}
+              played={open.played}
+              playbackReason={open.playbackReason}
+            />
           ) : (
             <EmptyState
               title={t("No details stored")}
@@ -432,11 +442,11 @@ export function HistoryTab() {
   );
 }
 
-function verdict(c: CandidateTrace, trace: ResolverTrace) {
+function verdict(c: CandidateTrace, trace: ResolverTrace, played?: boolean) {
   if (c.releaseId && c.releaseId === trace.winner)
     return (
       <Badge variant="success">
-        <CheckCircle2 size={11} /> {t("Picked")}
+        <CheckCircle2 size={11} /> {played ? t("Played") : t("Picked")}
       </Badge>
     );
   if (c.rejected) return <Badge variant="destructive">{t("Rejected")}</Badge>;
@@ -486,10 +496,14 @@ export function TraceDetail({
   trace,
   titleKey,
   error,
+  played,
+  playbackReason,
 }: {
   trace: ResolverTrace;
   titleKey?: string;
   error?: string;
+  played?: boolean;
+  playbackReason?: string;
 }) {
   const ceilings = resolutionCeilings(trace);
   const rawError = trace.err || error;
@@ -503,7 +517,7 @@ export function TraceDetail({
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center gap-2">
-        {outcome({ ...trace, error })}
+        {outcome({ ...trace, error, played })}
         {choiceLabel(trace.chooser, trace.chosenVersion) ? (
           <Badge variant="secondary">{choiceLabel(trace.chooser, trace.chosenVersion)}</Badge>
         ) : null}
@@ -520,6 +534,7 @@ export function TraceDetail({
           </code>
         </details>
       ) : null}
+      {playbackReason ? <p className="text-sm text-fg-muted">{playbackReason}</p> : null}
       {ceilings ? <p className="text-sm text-fg-muted">{ceilings}</p> : null}
       {trace.downgrade ? (
         <p className="text-sm text-fg-muted">{qualityFallback(trace.downgrade)}</p>
@@ -529,7 +544,7 @@ export function TraceDetail({
           {t("Source routing: {routing}", { routing: trace.routing })}
         </p>
       ) : null}
-      {!trace.pluginKind ? (
+      {!played && !trace.pluginKind ? (
         <div className="text-sm text-fg-muted">
           <p>
             {t("Discovery:")}{" "}
@@ -589,10 +604,12 @@ export function TraceDetail({
           <TableHeader>
             <TableRow>
               <TableHead>{t("Release")}</TableHead>
-              {!trace.pluginKind ? (
-                <TableHead className="text-right">{t("Score")}</TableHead>
+              {!played && !trace.pluginKind ? (
+                <>
+                  <TableHead className="text-right">{t("Score")}</TableHead>
+                  <TableHead>{t("Health")}</TableHead>
+                </>
               ) : null}
-              {!trace.pluginKind ? <TableHead>{t("Health")}</TableHead> : null}
               <TableHead>{t("Verdict")}</TableHead>
             </TableRow>
           </TableHeader>
@@ -619,7 +636,7 @@ export function TraceDetail({
                     </span>
                   ) : null}
                 </TableCell>
-                {!trace.pluginKind ? (
+                {!played && !trace.pluginKind ? (
                   <>
                     <TableCell className="text-right tabular-nums">
                       {c.rejected && !c.score ? "—" : c.score.toFixed(0)}
@@ -643,7 +660,7 @@ export function TraceDetail({
                   </>
                 ) : null}
                 <TableCell>
-                  {verdict(c, trace)}
+                  {verdict(c, trace, played)}
                   {c.reason ? (
                     <span className="mt-1 block text-xs text-fg-muted">{c.reason}</span>
                   ) : null}

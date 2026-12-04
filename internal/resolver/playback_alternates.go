@@ -56,7 +56,8 @@ func (s *Service) playbackAlternates(ctx context.Context, req core.ResolveReques
 				if ctx.Err() != nil || len(pool) >= maxPool {
 					return
 				}
-				if r.ID == "" || seen[r.ID] || r.Info.Edition != primary.Release.Info.Edition || slices.Contains(req.Exclude, r.ID) ||
+				if r.ID == "" || seen[r.ID] || slices.Contains(req.Exclude, r.ID) ||
+					(betterOnly && r.Info.Edition != primary.Release.Info.Edition) ||
 					(include != nil && !include(r)) {
 					continue
 				}

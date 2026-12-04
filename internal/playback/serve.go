@@ -453,6 +453,7 @@ func (m *Manager) streamClientRange(ctx context.Context, w io.Writer, s *session
 			g.retryPending = false
 			g.mu.Unlock()
 			s.recordMediaBytes(n, now)
+			m.recordDeliveredRelease(s, g)
 		}
 	}
 	for vpos < vend {

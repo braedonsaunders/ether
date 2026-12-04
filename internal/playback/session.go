@@ -34,6 +34,9 @@ type identity struct {
 // generation is one opened source of a session. A failover creates a new
 // generation; the old one is retired and closed once in-flight reads end.
 type generation struct {
+	historyRecorded      atomic.Bool
+	historyReason        string
+	historyFailover      bool
 	warmReads            *core.WarmReadWindow
 	prewarmReads         *core.WarmReadWindow
 	backgroundReadBytes  atomic.Int64
@@ -268,6 +271,7 @@ type session struct {
 	noVideoTranscode      atomic.Int32 // 0=from caps, 1=off, 2=on
 	title                 *core.Title
 	titleName             string
+	qualityOrder          []core.QualityItem
 	profileKey            string // profileKey of the resolving profile
 	originalLanguage      string // catalogue language when this session was selected
 	startedAt             time.Time

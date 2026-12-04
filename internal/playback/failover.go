@@ -393,6 +393,22 @@ func (m *Manager) openInitial(ctx context.Context, s *session, profile core.Qual
 		// fallback and never jumps back to the preference.
 		s.notePreferenceLocked(s.preference, g.releaseID())
 		s.mu.Unlock()
+		g.historyReason = g.res.SelectionDetail
+		if g.historyReason == "" {
+			g.historyReason = g.res.QualityFallback
+		}
+		if len(tried)+len(extraTried) > 0 {
+			g.historyFailover = true
+			if lastErr != nil {
+				g.historyReason = "An earlier release failed playback checks: " + OwnerError(lastErr)
+			} else if g.historyReason == "" {
+				g.historyReason = "An earlier release failed playback checks"
+			}
+		}
+		if g.res.AutoSelectionReason == core.AutoEncoderBusy || g.res.AutoSelectionReason == core.AutoEncoderDisabled {
+			g.historyFailover = true
+			g.historyReason = g.res.SelectionDetail
+		}
 		if s.offlineOriginal == nil {
 			m.startGenerationFills(g)
 		}
@@ -462,6 +478,7 @@ func (m *Manager) openInitial(ctx context.Context, s *session, profile core.Qual
 	continuing := false
 	var continuation *core.ValidationContinuation
 	for attempt := 0; !capFallbackAttempted && (m.attemptAllowed(attempt) || res == nil && preparedFallback != nil) && ctx.Err() == nil && !audioSearch.Exhausted(); attempt++ {
+		alternates = s.orderFallbackQuality(alternates)
 		if res == nil && preparedFallback != nil && (!hdrAuto || len(alternates) == 0) {
 			res, cached, fromResume = preparedFallback, preparedFacts, preparedResume
 			preparedFallback = nil
@@ -2137,14 +2154,14 @@ func (m *Manager) failoverWith(ctx context.Context, s *session, observed *genera
 			return alts
 		}
 		if fo.down {
-			return orderLowerBitrateFirst(alts, current)
+			return s.orderFallbackQuality(orderLowerBitrateFirst(alts, current))
 		}
 		if direct {
 			// Identical-size reposts are worth checking before other
 			// candidates when repairing a byte-range representation.
-			return orderExactSizeFirst(alts, current)
+			return orderExactSizeFirst(s.orderFallbackQuality(alts), current)
 		}
-		return alts
+		return s.orderFallbackQuality(alts)
 	}
 	alternates = orderAlternates(alternates)
 	if fo.encoder {
@@ -2354,7 +2371,10 @@ func (m *Manager) failoverWith(ctx context.Context, s *session, observed *genera
 			// release is kept as a remux-switch fallback rather than being served
 			// under the original representation's validators.
 			if err == nil && direct && (g.releaseID() != cur.releaseID() || g.src.Size() != cur.src.Size() || fo.strictDirect) {
-				if fallbackGen == nil {
+				if fallbackGen == nil || s.compareFallbackQuality(g.res.Release, fallbackGen.res.Release) < 0 {
+					if fallbackGen != nil {
+						m.dropGeneration(fallbackGen)
+					}
 					fallbackGen = g
 				} else {
 					m.dropGeneration(g)
@@ -2365,6 +2385,11 @@ func (m *Manager) failoverWith(ctx context.Context, s *session, observed *genera
 					lastErr = err
 					break
 				}
+			}
+			if err == nil && !direct && fallbackGen != nil && s.compareFallbackQuality(g.res.Release, fallbackGen.res.Release) > 0 {
+				m.dropGeneration(g)
+				g = nil
+				break
 			}
 			if err == nil && preferCopy != nil && !preferCopy(g) {
 				if fallbackGen == nil {
@@ -2643,6 +2668,7 @@ func (m *Manager) failoverWith(ctx context.Context, s *session, observed *genera
 		m.unpinLive(g.releaseID())
 		return nil, fmt.Errorf("playback: session %s ended: %w", s.id, core.ErrNotFound)
 	}
+	g.historyReason, g.historyFailover = "Switched from "+releaseLabel(cur.res.Release)+": "+fo.reason, true
 	s.cur = g
 	if remuxSwitch {
 		s.requiresRemux = true

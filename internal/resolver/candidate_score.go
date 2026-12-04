@@ -342,7 +342,7 @@ func combineSourceCandidateScore(info core.ReleaseInfo, profile core.QualityProf
 	if rejected {
 		return -1_000_000 + clampCandidatePoints(cf, -40_000, 40_000)
 	}
-	pos := qualityPosition(profile.QualityOrder, info, info.Height)
+	pos := core.QualityPosition(profile.QualityOrder, info, info.Height)
 	rev := 0
 	if preferRevision {
 		rev = revisionRank(info)

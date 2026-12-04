@@ -159,6 +159,9 @@ export interface BlockEntry {
 }
 
 export interface HistoryRecord {
+  played?: boolean;
+  playbackReason?: string;
+  kept?: boolean;
   id: number;
   at: string;
   titleKey: string;
