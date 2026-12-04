@@ -57,13 +57,7 @@ func (a *App) extensionHandlers() map[string]http.Handler {
 		m["activity"] = a.stats.ActivityHandler()
 	}
 	m["indexer-order"] = route.Leaf(a.indexerOrderHandler())
-	m["indexer-usage"] = route.Leaf(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if a.indexers == nil {
-			http.NotFound(w, r)
-			return
-		}
-		a.indexers.UsageHandler().ServeHTTP(w, r)
-	}))
+	m["indexer-usage"] = route.Leaf(http.HandlerFunc(a.serveIndexerUsage))
 	if a.notifications != nil {
 		m["notifications"] = a.notifications.Handler()
 	}
@@ -124,4 +118,12 @@ func (a *App) extensionHandlers() map[string]http.Handler {
 	adoptionHandlers(a, m)
 	a.extensibilityHandlers(m)
 	return m
+}
+
+func (a *App) serveIndexerUsage(w http.ResponseWriter, r *http.Request) {
+	if a.indexers == nil {
+		http.NotFound(w, r)
+		return
+	}
+	a.indexers.UsageHandler().ServeHTTP(w, r)
 }
