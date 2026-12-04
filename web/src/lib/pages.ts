@@ -264,7 +264,7 @@ export interface PreviewSummary {
   auto: number;
   /** How many of Ether's picks the page could still use. */
   picks: number;
-  /** Whether Ether adds its picks: the console keeps it on for Personalized pages, off for Curated. */
+  /** Whether this page lets Ether add its own rows. Curated pages always serve only their rows. */
   picksOn?: boolean;
   /** The page's own rows on it (rows less Ether's picks). */
   chosen?: number;

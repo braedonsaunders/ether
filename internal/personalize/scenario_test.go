@@ -201,7 +201,7 @@ func TestScenarioDifferentViewersGetDifferentHomes(t *testing.T) {
 	}
 
 	// Dave: brand new, popular rows only.
-	d := homes["dave"]
+	d := visibleEngineRows(homes["dave"])
 	for _, kind := range []string{KindTop10, KindBecause, KindPerson, KindHiddenGems} {
 		if rowByKind(d, kind) != nil {
 			t.Fatalf("dave (no history) got %s", kind)

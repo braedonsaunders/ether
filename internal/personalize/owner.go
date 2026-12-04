@@ -309,7 +309,7 @@ func (e *Engine) appendAbsentPageRows(ctx context.Context, rows []core.HomeRow, 
 		rows = append(rows, core.HomeRow{
 			HubID: hubID, RowID: r.RowID, Title: title, Kind: kind, Source: source,
 			Items: []core.Title{}, Hub: core.Hub{ID: hubID, Title: title},
-			Hidden: true, HiddenCode: code, HiddenReason: reason,
+			Hidden: true, HiddenCode: code, HiddenReason: reason, Reason: reason,
 			Layer: r.Layer, Mode: r.Mode, Look: r.Look, Personal: personalBadge(kind), Why: r.why(r.Slot),
 		})
 	}

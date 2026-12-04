@@ -287,7 +287,7 @@ func TestPreviewMatchesHubs(t *testing.T) {
 	}
 	for i, r := range p.Rows {
 		// Recently Added sits at slot 8 or later; on a shorter page, last.
-		if r.HubID == "tv.recentlyadded.2" && !r.Hidden && i < min(recentlyAddedMinSlot, len(p.Rows))-1 {
+		if r.HubID == "tv.recentlyadded.2" && !r.Hidden && i < min(recentlyAddedMinSlot, len(pageVisibleIDs(p.Rows)))-1 {
 			t.Fatalf("recently added at row %d: %v", i+1, kindsOf(p.Rows))
 		}
 	}

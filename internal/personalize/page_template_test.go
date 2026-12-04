@@ -50,8 +50,8 @@ func TestTemplatePageHome(t *testing.T) {
 		ids[r.ID] = true
 		names[r.Name] = true
 	}
-	if !names["Trending Now"] || !names["Trending This Week"] {
-		t.Fatalf("Trending Now and This Week missing: %v", names)
+	if !names["Trending This Week"] {
+		t.Fatalf("Trending This Week missing: %v", names)
 	}
 	// The template is a valid page: it saves as is.
 	if _, err := h.e.SavePage(context.Background(), p); err != nil {
@@ -94,22 +94,19 @@ func TestTemplatePageOtherLibraries(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !p.Picks || len(p.Rows) != 0 {
+		if p.Picks || len(p.Rows) != 0 {
 			t.Fatalf("%s = picks %v, %d rows; want its default", key, p.Picks, len(p.Rows))
 		}
 	}
 }
 
-// Upgrading changes no one's pages: a page never saved still lets Ether
-// add its own rows, a saved page keeps its rows, picks and hidden rows, and
-// asking for the default rows stores nothing. Pages move over only when the
-// owner saves them from the console.
+// Loading the new starters preserves existing saved rows and picks.
 func TestTemplatePageLeavesPagesAlone(t *testing.T) {
 	h := templateHarness(t)
 	ctx := context.Background()
 	movies := core.LibraryPage(1, "recommended")
-	if p, saved := h.e.Page(ctx, movies); saved || !p.Picks || len(p.Rows) != 0 {
-		t.Fatalf("unsaved page = saved %v, picks %v, %d rows; want Ether's own rows as before", saved, p.Picks, len(p.Rows))
+	if p, saved := h.e.Page(ctx, movies); saved || p.Picks || len(p.Rows) == 0 {
+		t.Fatalf("unsaved page = saved %v, picks %v, %d rows; want explicit starter rows", saved, p.Picks, len(p.Rows))
 	}
 	hidden := prow(KindTrending, core.PlacementHide, 0)
 	page := rpage(core.PageHome, hidden)

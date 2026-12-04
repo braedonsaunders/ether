@@ -385,7 +385,9 @@ type designerHomeRecommender struct {
 	engine *personalize.Engine
 }
 
-func (r designerHomeRecommender) HasSavedHomePage() bool { return r.engine.HasSavedHomePage() }
+func (r designerHomeRecommender) ViewerHomeLayoutStamp() string {
+	return r.engine.ViewerHomeLayoutStamp()
+}
 
 func (r designerHomeRecommender) FinalizeNeutralHome(ctx context.Context, user *core.User, sit core.HomeSituation, section string, rows []core.NeutralHomeRow) ([]core.NeutralHomeRow, error) {
 	return r.engine.FinalizeNeutralHome(ctx, user, sit, section, rows)

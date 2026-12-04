@@ -696,8 +696,8 @@ func (s *Server) buildHomeHubs(r *http.Request, promotedOnly bool) homeBuild {
 		hubs = append(hubs, source.CollectionCardHubs(ctx, pr.User, hc, count)...)
 	}
 	excludeContinue := metadataOptionOn(q.Get("excludeContinueWatching"))
-	layout, hasLayout := s.recommender().(frontend.SavedHomePageReporter)
-	composed := hasLayout && layout.HasSavedHomePage() && selected == nil
+	layout, hasLayout := s.recommender().(frontend.HomeLayoutStampSource)
+	composed := hasLayout && layout.ViewerHomeLayoutStamp() != "" && selected == nil
 	// A hidden progress row still claims its Designer slot, as on scoped Home.
 	includeContinue := !excludeContinue || composed
 	progress := s.homeProgressSpecs(ctx, pr, selected, includeContinue, count)

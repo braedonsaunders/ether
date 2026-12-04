@@ -569,18 +569,15 @@ titles Ether could not match in the Trakt section.
 
 ## Organise your Home
 
-Movies, TV and Home put populated **Continue Watching** first, followed by
-**Top 10 for You**, **New & Noteworthy**,
-**Trending This Week**, and a **Because You Watched** or **Fans Also Loved**
-row when enough eligible titles are available. Home mixes movies and shows in its leading
-rows; themed and type-specific rows follow. Movies and TV pages keep their own
-types. New viewers get today's Top 10 until there is enough viewing history.
+Home and each library’s Recommended page start with editable rows. The starter
+rows include Continue Watching and discovery rows such as Trending and Top 10.
+A row appears when it has eligible titles. Check **In rotation** for rows that
+are waiting to show.
 
-These are the defaults for every install. Explicit saved layouts take precedence.
-Use **Home** in Ether's sidebar to choose the server's default rows and ordering. Select a
-viewer to preview their Home and make personal exceptions. **Collections** lets
-you build and edit themed lists. Recommendations improve as viewers watch and
-rate titles.
+Open **Recommendations** and select **Home** to edit the shared layout. Select
+a viewer to preview their Home or make personal exceptions. **Ether’s picks**
+is off on pages you have never saved. Turn it on to let Ether add other rows
+as viewers watch and rate titles. Pages you have already saved keep their setting.
 
 A collection can mix movies and TV shows in one Home row. In its editor, choose
 **Contains → Both**, add sources or individual titles, and enable its Home row
@@ -617,18 +614,16 @@ ones failed and why. See the [owner API reference](admin-api.md#bulk-collection-
 
 ### Choose Home rows
 
-1. Open **Home** in Ether. Choose **Everyone** for the default layout, or the
-   same viewer you use in Plex for personal overrides.
-2. Select the page and preview device you want to configure. Device and time
-   conditions can make phone and TV previews differ.
-3. In **Rows**, find the row and choose **Always**, **Eligible** or **Off**.
-   **Always** includes an available row when it has eligible titles;
-   **Eligible** lets personalization choose it; **Off** hides it. Always
-   does not create missing titles or override viewer access restrictions.
-4. To keep a row in a specific position, expand its controls and set
-   **Anchor to slot**. Use **Layout** for the overall page arrangement.
-5. Select **Save layout**, then reload Home in your Plex app. Compare it with
-   Ether's preview for the same viewer, page and device.
+1. Open **Recommendations**, choose **Home**, and set **Editing for** to
+   **Everyone** to change the shared page.
+2. Use **+** where you want a row. Choose its source and the libraries it draws
+   from, then select **Add to page**. Use **Remove** for rows you no longer want,
+   including any in **In rotation**. Drag a row to reorder it.
+3. To use only the rows you choose, leave **Ether’s picks** off. Use **Mode and
+   tuning → Curated** to keep your exact row order across viewers. On Personalized
+   pages, use **Pinned** or **Show** to keep a row visible whenever it has titles.
+4. Select **Save page** and reload Home in your app. Some apps also show sections
+   they manage themselves, such as Plex Discover or native library navigation.
 
 A personalized row can change as its eligible titles, viewing history or
 scheduled conditions change. If it repeatedly disappears and returns without
@@ -648,9 +643,10 @@ cause.
 3. Open **Viewers › People › your viewer › Lists & alerts**. **Sync viewer**
    imports the list. Use **Check availability** to check for playable releases.
    Importing a title alone does not prove it can stream.
-4. Return to **Home** and inspect the same viewer's preview. The watchlist
+4. Return to **Recommendations → Home** and inspect the same viewer's preview. The watchlist
    rows are **Waiting for a stream** and **Now available**. Check that your
-   saved row policies do not hide them, and reload Plex Home.
+   page has a **Watchlist** row. Enable **Split by availability** to show both
+   shelves, then save and reload Plex Home.
 
 A watchlisted show becomes available through its first episode. After that,
 Ether keeps looking for each new regular episode as it airs (hourly for the
@@ -683,7 +679,7 @@ what you want to change:
 | Inspect observed playback | **Activity › History** |
 | Change one viewer's track preferences | **Viewers › viewer › Audio & subtitles** |
 | Change household audio and subtitles | **Playback › Audio** and **Playback › Subtitles** |
-| Arrange rows in Plex | **Home** |
+| Arrange rows in Plex | **Recommendations → Home** |
 | Set up poster providers | **Integrations** |
 | Pick the poster source | **Metadata › Artwork** |
 | Trust a reverse proxy | **Apps › Overview › Away from home › Reverse proxy** (or `ETHER_TRUSTED_PROXIES`, which then replaces that list) |

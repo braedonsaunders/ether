@@ -77,7 +77,7 @@ func TestPersonalizedPinsShowsHidesAndPicks(t *testing.T) {
 	if pageHiddenReason(got, "home.top10") != "hidden" {
 		t.Fatalf("hidden row reason = %q", pageHiddenReason(got, "home.top10"))
 	}
-	// With Ether's picks off only the page's rows (and the app's anchors) show.
+	// With Ether's picks off only the page's rows show.
 	p.Picks = false
 	got = arrangePage(rows, compilePage(p, true, 1, nil), 1, hubContext(testNow, core.DeviceTV), 3)
 	if ids := pageVisibleIDs(got); slices.Contains(ids, "home.hiddengems") || pageHiddenReason(got, "home.hiddengems") != "picks_off" {

@@ -38,7 +38,7 @@ func arrangePage(rows []core.HomeRow, pl *pagePlan, user int64, hc core.HubConte
 	var activeRows []core.HomeRow
 	for _, row := range rows {
 		p := pl.match(row)
-		if p == nil && pl.suppressed(row) {
+		if p == nil && (pl.suppressed(row) || pl != nil && !pl.picks) {
 			continue
 		}
 		if code, _ := p.hiddenReason(user, hc); code != "" {
@@ -59,8 +59,8 @@ func arrangePage(rows []core.HomeRow, pl *pagePlan, user int64, hc core.HubConte
 		if p == nil && pl.suppressed(row) {
 			continue
 		}
-		if p == nil && pl != nil && !pl.picks && !isAppAnchor(row) {
-			row.Hidden, row.HiddenCode, row.HiddenReason = true, "picks_off", "This page is Curated"
+		if p == nil && pl != nil && !pl.picks {
+			row.Hidden, row.HiddenCode, row.HiddenReason = true, "picks_off", "Ether’s picks are off"
 			hidden = append(hidden, row)
 			continue
 		}
@@ -72,8 +72,9 @@ func arrangePage(rows []core.HomeRow, pl *pagePlan, user int64, hc core.HubConte
 		}
 		explicitAlways := p != nil && p.Status == "always"
 		cp := p
-		if cp == nil {
-			if cp = defaults[row.HubID]; cp != nil {
+		if cp == nil || pl.starterAuto(cp) {
+			if fallback := defaults[row.HubID]; fallback != nil {
+				cp = fallback
 				// Worded from its real neighbour once placed (etherPlacedWhy).
 				row.Why = whyFitLeads
 			}
@@ -445,10 +446,6 @@ func pinMovedWhy(p *rule, at int, rows []core.HomeRow) string {
 	return fmt.Sprintf("%s; only %d rows show above it, so it's at #%d", base, at-1, at)
 }
 
-// isAppAnchor reports a row an app builds and places itself (Continue
-// Watching); with picks off it still shows unless the page hides it.
-func isAppAnchor(row core.HomeRow) bool { return row.Kind == KindContinue }
-
 func resetPlacement(row core.HomeRow) core.HomeRow {
 	row.Hidden, row.HiddenCode, row.HiddenReason = false, "", ""
 	row.Slot, row.Pinned = 0, false
@@ -704,7 +701,7 @@ func (e *Engine) HomeRowEnabled(ctx context.Context, user *core.User, hc core.Hu
 	row := core.HomeRow{HubID: id, Kind: hubKind(id)}
 	p := pl.match(row)
 	if p == nil {
-		return !pl.curated || isAppAnchor(row) && !pl.listed[KindContinue]
+		return pl.picks
 	}
 	return p.active(user.ID, hc)
 }

@@ -485,6 +485,21 @@ func (e *Engine) PageImpact(ctx context.Context, key core.PageKey, draft core.Ro
 // the published plugin Home-row surfaces from position 2, as before.
 func (e *Engine) defaultPage(ctx context.Context, key core.PageKey) core.RowPage {
 	p := DefaultPage(key)
+	if id, _, ok := key.Library(); ok {
+		lib, found := e.pageLibraryFor(ctx, id)
+		if !found {
+			lib.MediaType, _ = e.sectionMediaType(ctx, int(id))
+		}
+		if lib.Plugin == "" {
+			switch lib.MediaType {
+			case core.TypeMovie:
+				p.Rows = starterRows(key, moviesTemplate)
+			case core.TypeShow:
+				p.Rows = starterRows(key, showsTemplate)
+			}
+		}
+		return p
+	}
 	if key != core.PageHome || e.opts.Surfaces == nil {
 		return p
 	}
@@ -494,7 +509,6 @@ func (e *Engine) defaultPage(ctx context.Context, key core.PageKey) core.RowPage
 			Placement: core.RowPlacement{Mode: core.PlacementPinned, Position: 2 + i, Audience: core.Audience{Mode: core.AudienceEveryone}}})
 		p.Offered = append(p.Offered, "surface:"+id)
 	}
-	slices.SortStableFunc(p.Rows, func(a, b core.Row) int { return a.Placement.Position - b.Placement.Position })
 	return p
 }
 

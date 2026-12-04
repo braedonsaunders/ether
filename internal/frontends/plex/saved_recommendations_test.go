@@ -170,6 +170,15 @@ func TestPlexWebSharedViewerSavedRecommendations(t *testing.T) {
 		check("/hubs/promoted?contentDirectoryID="+tc.id+"&includeMeta=1&count=12", recommended...)
 	}
 
+	// An open Personalized page can still add its picks. Its pinned library
+	// scope must not introduce a native Recently Added shelf.
+	page.Length.Rows = 20
+	page, err = engine.SavePage(ctx, page)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(home, read("/hubs/promoted?includeMeta=1&count=12")...)
+
 	// The exact same URLs immediately reflect a subsequent Everyone save.
 	page.Picks = false
 	if _, err := engine.SavePage(ctx, page); err != nil {

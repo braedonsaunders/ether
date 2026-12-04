@@ -620,8 +620,8 @@ func (s *Server) buildScopedHomeHubs(r *http.Request, promotedOnly bool) homeBui
 		return b
 	}
 
-	layout, hasLayout := s.recommender().(frontend.SavedHomePageReporter)
-	composed := hasLayout && layout.HasSavedHomePage() && selected == nil
+	layout, hasLayout := s.recommender().(frontend.HomeLayoutStampSource)
+	composed := hasLayout && layout.ViewerHomeLayoutStamp() != "" && selected == nil
 	var onlySection int
 	if composed && perDirectory && len(allowedSecs) == 1 && !wantPlaylists {
 		onlySection = allowedSecs[0].ID
@@ -738,7 +738,9 @@ func (s *Server) buildScopedHomeHubs(r *http.Request, promotedOnly bool) homeBui
 		secProv := false
 		var specs []hubSpec
 
-		if !isKindSection(sec) {
+		// Designer Home uses shared recommendation candidates. The library's
+		// native Recently Added shelf belongs to its Recommended tab.
+		if !composed && !isKindSection(sec) {
 			if ra, err := s.recentlyAddedHub(ctx, pr, sec, count); err == nil {
 				specs = append(specs, ra)
 			}

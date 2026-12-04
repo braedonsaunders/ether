@@ -19,6 +19,14 @@ import (
 	"github.com/braedonsaunders/ether/internal/watchlist"
 )
 
+func saveAutomaticMoviesPage(t *testing.T, engine *personalize.Engine) {
+	t.Helper()
+	page := core.RowPage{Key: core.LibraryPage(1, "recommended"), Mode: core.PagePersonalized, Picks: true}
+	if _, err := engine.SavePage(t.Context(), page); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestSectionHubsMatchPlannedDrawableRows(t *testing.T) {
 	f := newFixture()
 	defer f.srv.Close()
@@ -29,6 +37,7 @@ func TestSectionHubsMatchPlannedDrawableRows(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer engine.Close()
+	saveAutomaticMoviesPage(t, engine)
 
 	future := fightClub
 	future.Key = core.MovieKey(5000)
@@ -155,6 +164,7 @@ func TestPlexWebSectionHubsFollowRecommendationRevision(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(engine.Close)
+		saveAutomaticMoviesPage(t, engine)
 		d.Recommender = &versionedSectionRecommender{
 			fakeRecommender: &fakeRecommender{}, NeutralHomeLayoutSource: engine, revision: &revision, oldRows: oldRows,
 		}

@@ -136,7 +136,7 @@ func (e *Engine) MigrateRowsPages(ctx context.Context, placements []LegacyCollec
 		if p := pages[key]; p != nil {
 			return p
 		}
-		p := DefaultPage(key)
+		p := core.RowPage{Key: key, Mode: core.PagePersonalized, Picks: true}
 		pages[key] = &p
 		order = append(order, key)
 		return &p

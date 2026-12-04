@@ -1372,7 +1372,6 @@ export default function Recommendations() {
   // Personalized means Ether arranges the page's Auto rows per viewer;
   // Curated shows them in order. The mode never turns Ether's own rows
   // (the page's picks) back on: a page moved off them stays off.
-  const withPicks = (p: RowPage): RowPage => p;
   const setMode = (m: PageMode) => {
     if (editingFor != null) {
       update((p) => {
@@ -1382,13 +1381,13 @@ export default function Recommendations() {
         const next = { ...base, mode: m === p.mode ? undefined : m };
         if (i >= 0) variants[i] = next;
         else variants.push(next);
-        return withPicks({ ...p, variants });
+        return { ...p, variants };
       });
       return;
     }
     // Rows keep their placement: a Curated page shows them in its order and
     // ignores Pinned/Show/Auto, so switching back restores every pin.
-    update((p) => withPicks({ ...p, mode: m }));
+    update((p) => ({ ...p, mode: m }));
   };
   const [perDevice, setPerDevice] = useState(false);
 
@@ -1615,7 +1614,7 @@ export default function Recommendations() {
       label: t("Personalized"),
       line: t("Each viewer gets rows that fit them"),
       hint: t(
-        "Each viewer gets their own page: your pinned and shown rows always appear, and Ether fills the rest with rows picked for them.",
+        "Your pinned and shown rows always appear when available. Ether arranges Auto rows for each viewer.",
       ),
     },
     {
@@ -1946,6 +1945,20 @@ export default function Recommendations() {
 
   const pageView = (
     <div>
+      {draft && !curated && !pageLibrary?.plugin ? (
+        <div className="mb-3 inline-flex items-center gap-2 rounded-md border border-border px-3 py-2 text-sm font-medium">
+          <Switch
+            id="recommendations-ether-picks"
+            checked={etherFills}
+            disabled={editingFor != null}
+            onChange={(e) => {
+              const picks = e.currentTarget.checked;
+              update((p) => ({ ...p, picks }));
+            }}
+          />
+          <label htmlFor="recommendations-ether-picks">{t("Ether's picks")}</label>
+        </div>
+      ) : null}
       {editingFor != null || previewViewer ? (
         <p
           className={cn(

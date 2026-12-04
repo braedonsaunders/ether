@@ -122,12 +122,13 @@ func NewRowID() string {
 	return string(out)
 }
 
-// DefaultPage is the page Ether serves before the owner saves one:
-// Personalized with Ether's picks, no rows of its own (Home and catalogue
-// libraries). Plugin libraries are Curated over their declared shelves;
-// that page is built from the library's sources (PluginDefaultPage).
+// DefaultPage starts unsaved pages with explicit rows and automatic picks off.
 func DefaultPage(key core.PageKey) core.RowPage {
-	return core.RowPage{Key: key, Mode: core.PagePersonalized, Picks: true, Rows: []core.Row{}}
+	p := core.RowPage{Key: key, Mode: core.PagePersonalized, Rows: []core.Row{}}
+	if key == core.PageHome {
+		p.Rows = starterRows(key, homeTemplate)
+	}
+	return p
 }
 
 // Pages returns every saved page.
@@ -155,14 +156,6 @@ func (e *Engine) Page(ctx context.Context, key core.PageKey) (core.RowPage, bool
 	d := e.defaultPage(ctx, key)
 	e.mu.Lock()
 	return d, false
-}
-
-// HasSavedHomePage reports whether the Home layout has been configured.
-func (e *Engine) HasSavedHomePage() bool {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	_, saved := e.pages[core.PageHome]
-	return saved
 }
 
 // SavePage validates and stores a page. Rows without an id get one. The

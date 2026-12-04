@@ -233,6 +233,11 @@ describe("Recommendations designer", () => {
       expect(page.rows.some((r) => r.placement.mode === "hide")).toBe(false);
     }, WAIT);
     expect(screen.queryByText("Ether still adds rows of its own to this page")).toBeNull();
+    const picks = screen.getByRole("switch", { name: "Ether's picks" });
+    expect(picks).not.toBeChecked();
+    fireEvent.click(picks);
+    await waitFor(() => expect(lastPreview(fake).page?.picks).toBe(true), WAIT);
+    expect(picks).toBeChecked();
   });
 
   it("switches a page over with the default rows it doesn't have yet", async () => {

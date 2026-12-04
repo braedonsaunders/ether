@@ -114,6 +114,13 @@ func (e *Engine) pageForContext(ctx context.Context, key core.PageKey) (core.Row
 	return e.Page(ctx, key)
 }
 
+// starterAuto keeps the engine's usual ranking and catalogue thresholds for
+// a starter row while its placement is left on Auto.
+func (pl *pagePlan) starterAuto(r *rule) bool {
+	return r != nil && r.Status == "eligible" && r.Priority == 0 && !r.Derived &&
+		r.MinSlot == 0 && r.MaxSlot == 0 && r.RowID == starterRowID(pl.key, r.Source)
+}
+
 // planRowKind maps a page row's source to the engine kind its served rows
 // carry (for the bandit's priors and kind caps).
 func planRowKind(src core.RowSource) string {
@@ -298,7 +305,7 @@ func (pl *pagePlan) match(row core.HomeRow) *rule {
 	}
 	id := core.RowPlacementHub(row.HubID)
 	place, ok := pl.byHub[id]
-	if !ok || (!pl.picks && place.Mode != core.PlacementHide && !isAppAnchor(row)) {
+	if !ok || (!pl.picks && place.Mode != core.PlacementHide) {
 		return nil
 	}
 	r := &rule{Row: id, Source: row.Kind, Mode: place.Mode, Slot: place.Position, Status: "eligible",

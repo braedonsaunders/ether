@@ -20,14 +20,14 @@ func (e *Engine) ViewerRowPage(ctx context.Context, library string) core.RowPage
 	return p
 }
 
-// ViewerHomeLayoutStamp identifies the saved Home layout across restarts.
+// ViewerHomeLayoutStamp identifies the effective Home layout across restarts.
 func (e *Engine) ViewerHomeLayoutStamp() string {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if page, ok := e.pages[core.PageHome]; ok {
 		return strconv.FormatInt(page.Revision, 10) + ":" + page.UpdatedAt.UTC().Format(time.RFC3339Nano)
 	}
-	return ""
+	return "starter-rows-v1"
 }
 
 // ViewerRowBindings maps served hub IDs to the configured row they use or to
