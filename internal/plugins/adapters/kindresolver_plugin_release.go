@@ -57,6 +57,17 @@ func (r *KindResolver) pluginReleaseSource(ctx context.Context, ref core.PluginR
 	return rec, nil
 }
 
+// pluginReleaseStatusError maps a non-2xx answer of a source plugin's open or
+// files route. 404 and 410 mean the plugin no longer has the release: the
+// error also matches kindstream.ErrPluginAnswer so the release is refused and
+// the kind plugin is asked for another. Every other status is transient.
+func pluginReleaseStatusError(route, plugin, id string, status int) error {
+	if status == http.StatusNotFound || status == http.StatusGone {
+		return fmt.Errorf("plugin %s %s %s status %d: %w: %w", plugin, route, id, status, core.ErrSourceUnavailable, kindstream.ErrPluginAnswer)
+	}
+	return fmt.Errorf("plugin %s %s %s status %d: %w", plugin, route, id, status, core.ErrSourceUnavailable)
+}
+
 // pluginReleaseFiles answers release_files for a plugin candidate.
 func (r *KindResolver) pluginReleaseFiles(ctx context.Context, cand core.SourceCandidate) ([]core.SourceCandidate, error) {
 	ref := *cand.PluginRelease
@@ -77,7 +88,7 @@ func (r *KindResolver) pluginReleaseFiles(ctx context.Context, cand core.SourceC
 			return nil, fmt.Errorf("plugin %s files %s: %w", rec.ID, ref.ID, core.ErrSourceUnavailable)
 		}
 		if resp.Status < 200 || resp.Status > 299 {
-			return nil, fmt.Errorf("plugin %s files %s status %d: %w", rec.ID, ref.ID, resp.Status, core.ErrSourceUnavailable)
+			return nil, pluginReleaseStatusError("files", rec.ID, ref.ID, resp.Status)
 		}
 		var answer struct {
 			Files []struct {
@@ -146,7 +157,7 @@ func (r *KindResolver) openPluginRelease(ctx context.Context, ref core.PluginRel
 		return nil, fmt.Errorf("plugin %s open %s: %w", rec.ID, ref.ID, core.ErrSourceUnavailable)
 	}
 	if resp.Status < 200 || resp.Status > 299 {
-		return nil, fmt.Errorf("plugin %s open %s status %d: %w", rec.ID, ref.ID, resp.Status, core.ErrSourceUnavailable)
+		return nil, pluginReleaseStatusError("open", rec.ID, ref.ID, resp.Status)
 	}
 	var opened openResponse
 	if err := json.Unmarshal(resp.Body, &opened); err != nil {
