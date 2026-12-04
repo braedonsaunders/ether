@@ -441,7 +441,7 @@ func (fakeBroadcastIndex) Latest() (transcode.Segment, bool) {
 func (fakeBroadcastIndex) Window(from, until time.Time) []transcode.Segment {
 	var out []transcode.Segment
 	for n := int64(0); n < 6; n++ {
-		seg := transcode.Segment{Seq: n, Start: time.Unix(n*4, 0), Duration: 4 * time.Second}
+		seg := transcode.Segment{Seq: n, Start: time.Unix(n*4, 0), Duration: 4 * time.Second, PolicyTags: []any{(*broadcastPolicyTag)(nil)}}
 		if seg.Start.Before(until) && seg.Start.Add(seg.Duration).After(from) {
 			out = append(out, seg)
 		}

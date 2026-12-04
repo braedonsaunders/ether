@@ -3,6 +3,7 @@ package sessions
 import (
 	"context"
 	"crypto/subtle"
+	"errors"
 	"slices"
 	"strings"
 	"time"
@@ -104,7 +105,8 @@ func (b *Broker) finishSuperseded(ctx context.Context, entries []*brokerSession,
 		if old.live {
 			retired := true
 			if old.playID != newSource && b.deps.Live != nil {
-				if err := b.deps.Live.Stop(ctx, &core.Viewer{ID: old.public.ViewerID}, old.playID); err != nil {
+				// The Live TV service may already have superseded this exact tune.
+				if err := b.deps.Live.Stop(ctx, &core.Viewer{ID: old.public.ViewerID}, old.playID); err != nil && !errors.Is(err, core.ErrNotFound) {
 					retired = false
 					if b.deps.OnEventError != nil {
 						b.deps.OnEventError(err)
