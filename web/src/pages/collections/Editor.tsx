@@ -8,14 +8,12 @@ import {
   EmptyState,
   Input,
   Spinner,
-  confirmDialog,
   toast,
   cn,
 } from "@braedonsaunders/appkit-ui";
 import {
   Copy,
   Eye,
-  Globe2,
   History,
   PencilRuler,
   Redo2,
@@ -25,7 +23,6 @@ import {
   Sparkles,
   Trash2,
   Undo2,
-  EyeOff,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
@@ -49,13 +46,14 @@ import {
 } from "../../lib/history";
 import { useAsync, useDebouncedValue, useMediaQuery } from "../../lib/hooks";
 import { blankSpec, normalizeSpec, previewableSpec, specProblems } from "../../lib/rules";
+import { confirmCollectionDeletion } from "./bulk";
 import { BuildPanel } from "./BuildPanel";
 import { DescribeDialog } from "./DescribeDialog";
 import { isBlankCollectionSpec, newCollectionHref, studioBackLink } from "./links";
 import { ArtworkPanel, ArtworkPreview, SchedulePanel, UsedOnPanel } from "./SettingsPanels";
 import { useCollectionUsage, usedOnSummary } from "./UsedOn";
 
-type Tab = "build" | "schedule" | "artwork" | "used";
+type Tab = "build" | "artwork" | "used";
 
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 
@@ -63,7 +61,7 @@ const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b)
 function refreshBadge(refresh: CollectionSpec["refresh"]): string {
   switch (refresh) {
     case "live":
-      return t("Refresh live");
+      return t("Always up to date");
     case "hourly":
       return t("Refresh hourly");
     case "daily":
@@ -108,8 +106,7 @@ export default function CollectionEditor() {
 
   const source = useAsync(async () => {
     if (id) return normalizeSpec(await api.collection(id));
-    if (incoming)
-      return normalizeSpec({ ...incoming, id: undefined, enabled: incoming.enabled ?? false });
+    if (incoming) return normalizeSpec({ ...incoming, id: undefined, browseInApps: true });
     if (templateId) {
       const tpl = (await api.templates()).find((x) => x.id === templateId);
       if (!tpl) throw new ApiError(404, "not_found", t("That template no longer exists."));
@@ -118,7 +115,7 @@ export default function CollectionEditor() {
         name: t(tpl.spec.name),
         description: t(tpl.spec.description ?? tpl.description),
         id: undefined,
-        enabled: false,
+        browseInApps: true,
         templateId: tpl.id,
       });
     }
@@ -262,57 +259,45 @@ export default function CollectionEditor() {
   const wide = useMediaQuery("(min-width: 1024px)");
   const [pane, setPane] = useState<"edit" | "preview">("edit");
 
-  const save = useCallback(
-    async (publish?: boolean) => {
-      const next = publish === undefined ? spec : { ...spec, enabled: publish };
-      const found = specProblems(next);
-      setProblems(found);
-      if (found.length) {
-        toast.error(t("Not saved yet"), { description: found[0] });
-        return;
-      }
-      setSaving(true);
-      try {
-        const saved = normalizeSpec(
-          id ? await api.updateCollection(id, next) : await api.createCollection(next),
-        );
-        clearDraft(dKey);
-        setRestored(null);
-        setSavedLocallyAt(null);
-        setUserEdited(false);
-        setBaseline(saved);
-        history.reset(saved);
-        setHydration((prev) => ({
-          rev: prev.rev + 1,
-          key: JSON.stringify(previewableSpec(saved)),
-        }));
-        toast.success(
-          publish === true ? t("Published") : publish === false ? t("Unpublished") : t("Saved"),
-          {
-            description: saved.enabled
-              ? t("{name} is live.", { name: saved.name })
-              : t("{name} is saved as a draft. Publish it when you're ready.", {
-                  name: saved.name,
-                }),
-          },
-        );
-        // "New collection…" from a Recommendations row picker: back to the
-        // page, with the new collection as the row's source.
-        const back = search.get("returnTo");
-        if (!id && saved.id && back?.startsWith("/recommendations?"))
-          navigate(`${back}${encodeURIComponent(saved.id)}`, { replace: true });
-        else if (!id && saved.id)
-          navigate(`/collections/${encodeURIComponent(saved.id)}`, { replace: true });
-        // "Edit collection" from a Recommendations row: back to that row.
-        else if (studioBackLink(search)) navigate(studioBackLink(search)!);
-      } catch (e) {
-        toast.error(t("Couldn't save"), { description: errorMessage(e) });
-      } finally {
-        setSaving(false);
-      }
-    },
-    [spec, id, dKey, history, navigate, search],
-  );
+  const save = useCallback(async () => {
+    const next = spec;
+    const found = specProblems(next);
+    setProblems(found);
+    if (found.length) {
+      toast.error(t("Not saved yet"), { description: found[0] });
+      return;
+    }
+    setSaving(true);
+    try {
+      const saved = normalizeSpec(
+        id ? await api.updateCollection(id, next) : await api.createCollection(next),
+      );
+      clearDraft(dKey);
+      setRestored(null);
+      setSavedLocallyAt(null);
+      setUserEdited(false);
+      setBaseline(saved);
+      history.reset(saved);
+      setHydration((prev) => ({
+        rev: prev.rev + 1,
+        key: JSON.stringify(previewableSpec(saved)),
+      }));
+      toast.success(t("Saved"));
+      // "New collection…" from a Recommendations row picker: back to the
+      // page, with the new collection as the row's source.
+      const back = search.get("returnTo");
+      if (!id && saved.id && back?.startsWith("/recommendations?"))
+        navigate(`${back}${encodeURIComponent(saved.id)}`, { replace: true });
+      else if (!id && saved.id)
+        navigate(`/collections/${encodeURIComponent(saved.id)}`, { replace: true });
+      // "Edit collection" from a Recommendations row: back to that row.
+      else if (studioBackLink(search)) navigate(studioBackLink(search)!);
+    } catch (e) {
+      toast.error(t("Couldn't save"), { description: errorMessage(e) });
+    } finally {
+      setSaving(false);
+    }
+  }, [spec, id, dKey, history, navigate, search]);
 
   const rebuild = async () => {
     if (!id) return;
@@ -335,16 +320,8 @@ export default function CollectionEditor() {
 
   const remove = async () => {
     if (!id) return;
-    const ok = await confirmDialog({
-      title: t("Delete collection?"),
-      message: t("“{name}” disappears from Plex for everyone. This can't be undone.", {
-        name: spec.name,
-      }),
-      confirmLabel: t("Delete"),
-      tone: "danger",
-    });
-    if (!ok) return;
     try {
+      if (!(await confirmCollectionDeletion([spec]))) return;
       await api.deleteCollection(id);
       clearDraft(dKey);
       toast.success(t("Collection deleted"));
@@ -360,8 +337,9 @@ export default function CollectionEditor() {
         spec: {
           ...spec,
           id: undefined,
+          addonSync: undefined,
           name: t("{name} (copy)", { name: spec.name }),
-          enabled: false,
+          browseInApps: true,
         },
       },
     });
@@ -427,21 +405,15 @@ export default function CollectionEditor() {
       <header className="shrink-0 border-b border-border bg-surface px-3 py-3 sm:px-6">
         <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
           <span className="flex flex-wrap gap-1.5">
-            {spec.enabled ? (
-              <Badge variant="success">
-                <Globe2 size={11} /> {t("Published")}
-              </Badge>
-            ) : (
-              <Badge variant="secondary">{t("Draft")}</Badge>
-            )}
-            {isNew ? <Badge variant="info">{t("New")}</Badge> : null}
             {dirty ? <Badge variant="warning">{t("Unsaved changes")}</Badge> : null}
           </span>
           <span className="ml-auto text-xs text-fg-subtle" aria-live="polite">
             {savedLocallyAt && dirty ? (
               <>
                 <History size={11} className="mr-1 inline" />
-                {t("Draft kept on this device · {when}", { when: relativeTime(savedLocallyAt) })}
+                {t("Unsaved changes kept on this device · {when}", {
+                  when: relativeTime(savedLocallyAt),
+                })}
               </>
             ) : null}
           </span>
@@ -501,13 +473,6 @@ export default function CollectionEditor() {
                   disabled: isNew || dirty || rebuilding,
                 },
                 {
-                  key: "unpublish",
-                  label: t("Unpublish"),
-                  icon: EyeOff,
-                  onSelect: () => void save(false),
-                  disabled: isNew || !baseline?.enabled,
-                },
-                {
                   key: "discard",
                   label: t("Discard unsaved changes"),
                   icon: Undo2,
@@ -527,7 +492,6 @@ export default function CollectionEditor() {
             />
             <>
               <Button
-                variant="outline"
                 size="sm"
                 className="h-9"
                 onClick={() => void save()}
@@ -535,11 +499,6 @@ export default function CollectionEditor() {
               >
                 <Save size={15} /> {saving ? t("Saving…") : t("Save")}
               </Button>
-              {!spec.enabled || dirty || isNew ? (
-                <Button size="sm" className="h-9" onClick={() => void save(true)} disabled={saving}>
-                  <Globe2 size={15} /> {spec.enabled && !isNew ? t("Save & publish") : t("Publish")}
-                </Button>
-              ) : null}
             </>
           </div>
         </div>
@@ -610,22 +569,18 @@ export default function CollectionEditor() {
                 active={tab}
                 onSelect={(k) => setTab(k as Tab)}
                 tabs={[
-                  { key: "build", label: t("Build") },
-                  { key: "schedule", label: t("Refresh") },
-                  { key: "artwork", label: t("Artwork") },
-                  { key: "used", label: t("Used on") },
+                  { key: "build", label: t("What’s in it") },
+                  { key: "artwork", label: t("Look") },
+                  { key: "used", label: t("Where it shows") },
                 ]}
               />
             </div>
             <div className="min-w-0 p-3 sm:p-5">
-              {tab === "build" ? <BuildPanel spec={spec} update={update} region={region} /> : null}
-              {tab === "schedule" ? (
-                <SchedulePanel
-                  spec={spec}
-                  update={update}
-                  onRebuild={!isNew && !dirty ? () => void rebuild() : undefined}
-                  rebuilding={rebuilding}
-                />
+              {tab === "build" ? (
+                <div className="space-y-6">
+                  <BuildPanel spec={spec} update={update} region={region} />
+                  <SchedulePanel spec={spec} update={update} />
+                </div>
               ) : null}
               {tab === "artwork" ? (
                 <ArtworkPanel spec={spec} update={update} preview={preview?.items ?? []} />
@@ -673,7 +628,7 @@ export default function CollectionEditor() {
                   ) : null}
                   <div className="mt-2 flex flex-wrap gap-1.5">
                     {spec.browseInApps ? (
-                      <Badge variant="default">{t("Browse in apps")}</Badge>
+                      <Badge variant="default">{t("Show in Collections")}</Badge>
                     ) : null}
                     {spec.id ? (
                       <Badge variant="secondary">

@@ -5,7 +5,6 @@ import {
   EmptyState,
   Input,
   Skeleton,
-  confirmDialog,
   toast,
   cn,
 } from "@braedonsaunders/appkit-ui";
@@ -15,9 +14,7 @@ import {
   ChevronRight,
   Copy,
   ListChecks,
-  EyeOff,
   Folder,
-  Globe2,
   Layers,
   LayoutGrid,
   PanelLeft,
@@ -46,13 +43,12 @@ import { relativeTime } from "../../lib/format";
 import { clearDraft, draftKey, listDrafts } from "../../lib/history";
 import { useAsync } from "../../lib/hooks";
 import { addCollectionsToPageHref, addToPageHref } from "../../lib/recommendations";
-import { normalizeSpec } from "../../lib/rules";
 import { confirmCollectionDeletion, runCollectionBulkAction } from "./bulk";
 import { CollectionDetail } from "./CollectionDetail";
 import { DescribeDialog } from "./DescribeDialog";
 import { StremioImportDrawer } from "./StremioImportDrawer";
 import { isBlankCollectionSpec, newCollectionHref } from "./links";
-type Filter = "all" | "live" | "draft";
+type Filter = "all" | "shown" | "hidden";
 
 type CardSelection = {
   checked: Set<string>;
@@ -111,6 +107,9 @@ export default function CollectionsGallery({
   const [busy, setBusy] = useState(false);
   const navigate = useNavigate();
   const collections = useAsync(() => api.collections(), []);
+  const viewers = useAsync(() => api.viewers(), []);
+  const viewerNames = new Map(viewers.data?.map((v) => [v.id, v.title || v.username]));
+  const viewerName = (id: number) => viewerNames.get(id) || t("Viewer {id}", { id });
   const [drafts, setDrafts] = useState(loadUnsavedNewDrafts);
   const importAddonParam = params.get("importAddon");
   useEffect(() => {
@@ -139,19 +138,29 @@ export default function CollectionsGallery({
   const match = (s: { name: string; description?: string; folder?: string }) =>
     !needle || `${s.name} ${s.description ?? ""} ${s.folder ?? ""}`.toLowerCase().includes(needle);
   const items = mine.filter(
-    (c) => match(c) && (filter === "all" || c.enabled === (filter === "live")),
+    (c) => match(c) && (filter === "all" || c.browseInApps === (filter === "shown")),
   );
-  const selected = mine.find((c) => c.id === params.get("collection")) ?? mine[0];
+  const collectionGroups = [
+    { key: "shared", label: t("Your library"), collections: items.filter((c) => !c.ownerUserId) },
+    {
+      key: "viewers",
+      label: t("Viewers’ own collections"),
+      collections: items.filter((c) => c.ownerUserId),
+    },
+  ];
+  const selected = items.find((c) => c.id === params.get("collection")) ?? items[0];
   const posterView = params.get("view") === "posters";
   const selectMode = selecting;
-  const posters = selectMode ? items : mine;
+  const posters = items;
   const visibleDrafts =
-    filter === "live"
+    filter !== "all"
       ? []
       : drafts.filter(({ draft }) =>
           match({ ...draft.value, name: draft.value.name || t("Untitled collection") }),
         );
-  const matchedIds = items.flatMap((c) => (c.id ? [c.id] : []));
+  const matchedIds = collectionGroups.flatMap((group) =>
+    group.collections.flatMap((c) => (c.id ? [c.id] : [])),
+  );
   const selectedItems = items.filter((c) => c.id && checked.has(c.id));
   const clearSelection = () => {
     setSelecting(false);
@@ -191,13 +200,15 @@ export default function CollectionsGallery({
     : undefined;
   const bulkAct = async (action: CollectionBulkAction) => {
     if (busy || !selectedItems.length) return;
-    if (action === "delete" && !(await confirmCollectionDeletion(selectedItems))) return;
     setBusy(true);
     try {
+      if (action === "delete" && !(await confirmCollectionDeletion(selectedItems))) return;
       const failed = await runCollectionBulkAction(selectedItems, action);
       setChecked(failed);
       selectionAnchor.current = null;
       if (action !== "rebuild") await collections.reload();
+    } catch (e) {
+      toast.error(t("That didn't work"), { description: errorMessage(e) });
     } finally {
       setBusy(false);
     }
@@ -229,26 +240,17 @@ export default function CollectionsGallery({
           id: undefined,
           addonSync: undefined,
           name: t("{name} (copy)", { name: c.name }),
-          enabled: false,
+          browseInApps: true,
         },
       },
     });
-  const act = async (c: CollectionSpec, action: "publish" | "unpublish" | "rebuild" | "delete") => {
+  const act = async (c: CollectionSpec, action: "rebuild" | "delete") => {
     if (!c.id || busy) return;
-    if (
-      action === "delete" &&
-      !(await confirmDialog({
-        title: t("Delete collection?"),
-        message: t("“{name}” disappears from Plex for everyone.", { name: c.name }),
-        confirmLabel: t("Delete"),
-        tone: "danger",
-      }))
-    )
-      return;
     setBusy(true);
     const progress = action === "rebuild" ? toast.loading(t("Rebuilding…")) : undefined;
     try {
       if (action === "delete") {
+        if (!(await confirmCollectionDeletion([c]))) return;
         await api.deleteCollection(c.id);
         collections.setData((list) => (list ?? []).filter((x) => x.id !== c.id));
         toast.success(t("Collection deleted"));
@@ -264,15 +266,6 @@ export default function CollectionsGallery({
           description: tn(r.itemCount, "{name}: {count} title.", "{name}: {count} titles.", {
             name: c.name,
           }),
-        });
-      } else {
-        const saved = await api.updateCollection(c.id, {
-          ...normalizeSpec(c),
-          enabled: action === "publish",
-        });
-        collections.setData((list) => (list ?? []).map((x) => (x.id === c.id ? saved : x)));
-        toast.success(action === "publish" ? t("Published") : t("Unpublished"), {
-          description: c.name,
         });
       }
     } catch (e) {
@@ -359,22 +352,6 @@ export default function CollectionsGallery({
                   size="sm"
                   variant="outline"
                   disabled={busy || !selectedItems.length}
-                  onClick={() => void bulkAct("publish")}
-                >
-                  <Globe2 size={14} /> {t("Publish")}
-                </Button>
-                <Button
-                  size="sm"
-                  variant="outline"
-                  disabled={busy || !selectedItems.length}
-                  onClick={() => void bulkAct("unpublish")}
-                >
-                  <EyeOff size={14} /> {t("Unpublish")}
-                </Button>
-                <Button
-                  size="sm"
-                  variant="outline"
-                  disabled={busy || !selectedItems.length}
                   onClick={() => void bulkAct("rebuild")}
                 >
                   <RefreshCw size={14} /> {t("Rebuild")}
@@ -391,7 +368,7 @@ export default function CollectionsGallery({
                     )
                   }
                 >
-                  <Plus size={14} /> {t("Add to page")}
+                  <Plus size={14} /> {t("Add to a page…")}
                 </Button>
                 <Button
                   size="sm"
@@ -425,7 +402,7 @@ export default function CollectionsGallery({
                   />
                 </div>
                 <ToolbarPicker
-                  ariaLabel={t("Collection status")}
+                  ariaLabel={t("Collection visibility")}
                   value={filter}
                   disabled={selectMode && busy}
                   onChange={(value) => {
@@ -433,9 +410,9 @@ export default function CollectionsGallery({
                     setFilter(value);
                   }}
                   options={[
-                    { value: "all", label: t("All statuses") },
-                    { value: "live", label: t("Published") },
-                    { value: "draft", label: t("Drafts") },
+                    { value: "all", label: t("All collections") },
+                    { value: "shown", label: t("Shown in Collections") },
+                    { value: "hidden", label: t("Hidden from Collections") },
                   ]}
                 />
               </div>
@@ -466,11 +443,11 @@ export default function CollectionsGallery({
             >
               {visibleDrafts.length ? (
                 <section
-                  aria-label={t("Unsaved drafts")}
+                  aria-label={t("Unsaved changes")}
                   className="rounded-lg border border-dashed border-border-strong p-2.5"
                 >
                   <h2 className="mb-2 text-[11px] font-medium uppercase tracking-wide text-fg-subtle">
-                    {t("On this device")}
+                    {t("Unsaved changes")}
                   </h2>
                   {visibleDrafts.map((d) => (
                     <div key={d.id} className="flex items-center gap-2 py-1">
@@ -487,7 +464,7 @@ export default function CollectionsGallery({
                         variant="ghost"
                         size="icon"
                         className="size-7"
-                        aria-label={t("Discard draft {name}", {
+                        aria-label={t("Discard unsaved changes to {name}", {
                           name: d.draft.value.name || t("Untitled"),
                         })}
                         onClick={() => {
@@ -511,27 +488,40 @@ export default function CollectionsGallery({
                 </div>
               ) : (
                 <>
-                  <div className="flex items-center justify-between px-2 text-[11px] text-fg-subtle">
-                    <span>{t("Your library")}</span>
-                    <span>{tn(items.length, "{count} collection", "{count} collections")}</span>
-                  </div>
-                  <CollectionList
-                    items={items}
-                    selectedId={selected?.id}
-                    selection={selection}
-                    onToggleChecked={toggleChecked}
-                    collapsedFolders={collapsedFolders}
-                    onToggleFolder={(folder) =>
-                      setCollapsedFolders((prev) => {
-                        const next = new Set(prev);
-                        if (next.has(folder)) next.delete(folder);
-                        else next.add(folder);
-                        return next;
-                      })
-                    }
-                    onSelect={(id) => select(id)}
-                    onManageAddon={(addonId) => setImportDrawer({ open: true, addonId })}
-                  />
+                  {collectionGroups
+                    .filter((group) => group.collections.length)
+                    .map((group) => (
+                      <section key={group.key} aria-label={group.label}>
+                        <div className="flex items-center justify-between px-2 text-[11px] text-fg-subtle">
+                          <span>{group.label}</span>
+                          <span>
+                            {tn(
+                              group.collections.length,
+                              "{count} collection",
+                              "{count} collections",
+                            )}
+                          </span>
+                        </div>
+                        <CollectionList
+                          items={group.collections}
+                          viewerName={viewerName}
+                          selectedId={selected?.id}
+                          selection={selection}
+                          onToggleChecked={toggleChecked}
+                          collapsedFolders={collapsedFolders}
+                          onToggleFolder={(folder) =>
+                            setCollapsedFolders((prev) => {
+                              const next = new Set(prev);
+                              if (next.has(folder)) next.delete(folder);
+                              else next.add(folder);
+                              return next;
+                            })
+                          }
+                          onSelect={(id) => select(id)}
+                          onManageAddon={(addonId) => setImportDrawer({ open: true, addonId })}
+                        />
+                      </section>
+                    ))}
                   {!items.length && !visibleDrafts.length ? <ListEmpty /> : null}
                 </>
               )}
@@ -614,11 +604,6 @@ export default function CollectionsGallery({
                           title={c.name}
                           className="size-full"
                         />
-                        <span className="absolute left-2 top-2">
-                          <Badge variant={c.enabled ? "success" : "secondary"}>
-                            {c.enabled ? t("Published") : t("Draft")}
-                          </Badge>
-                        </span>
                       </div>
                       <span className="mt-2 block truncate text-sm font-medium text-fg">
                         {c.name}
@@ -656,15 +641,6 @@ export default function CollectionsGallery({
                     </Button>
                     <Button variant="outline" size="sm" onClick={() => edit(selected, "artwork")}>
                       <LayoutGrid size={14} /> {t("Artwork")}
-                    </Button>
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      disabled={busy}
-                      onClick={() => void act(selected, selected.enabled ? "unpublish" : "publish")}
-                    >
-                      {selected.enabled ? <EyeOff size={14} /> : <Globe2 size={14} />}
-                      {selected.enabled ? t("Unpublish") : t("Publish")}
                     </Button>
                     <Button variant="outline" size="sm" asChild>
                       <Link to={addToPageHref(selected.id!)}>
@@ -747,6 +723,7 @@ const INACTIVE = "text-fg hover:bg-surface-hover";
 
 function CollectionList({
   items,
+  viewerName,
   selectedId,
   selection,
   onToggleChecked,
@@ -756,6 +733,7 @@ function CollectionList({
   onManageAddon,
 }: {
   items: CollectionSpec[];
+  viewerName: (id: number) => string;
   selectedId?: string;
   selection?: CardSelection;
   onToggleChecked: (id: string, order: string[], range?: boolean) => void;
@@ -772,6 +750,7 @@ function CollectionList({
           <CollectionRow
             key={c.id}
             collection={c}
+            owner={c.ownerUserId ? viewerName(c.ownerUserId) : undefined}
             selected={selectedId === c.id}
             selection={selection}
             onSelect={onSelect}
@@ -882,6 +861,7 @@ function CollectionList({
                   <CollectionRow
                     key={c.id}
                     collection={c}
+                    owner={c.ownerUserId ? viewerName(c.ownerUserId) : undefined}
                     selected={selectedId === c.id}
                     selection={rowSelection}
                     onSelect={onSelect}
@@ -898,11 +878,13 @@ function CollectionList({
 
 function CollectionRow({
   collection: c,
+  owner,
   selected,
   selection,
   onSelect,
 }: {
   collection: CollectionSpec;
+  owner?: string;
   selected: boolean;
   selection?: CardSelection;
   onSelect: (id: string) => void;
@@ -944,18 +926,10 @@ function CollectionRow({
               ? t("Not built yet")
               : tn(c.itemCount, "{count} title", "{count} titles")}{" "}
             · {mediaLabel(c)}
+            {owner ? ` · ${owner}` : null}
           </span>
         </span>
-        <span
-          className={cn(
-            "size-1.5 shrink-0 rounded-full",
-            removed ? "bg-warning" : c.enabled ? "bg-success" : "bg-fg-subtle",
-          )}
-          aria-hidden
-        />
-        <span className="sr-only">
-          {removed ? t("Removed from add-on") : c.enabled ? t("Published") : t("Draft")}
-        </span>
+        {removed ? <span className="text-xs text-warning">{t("Removed from add-on")}</span> : null}
       </button>
     </li>
   );

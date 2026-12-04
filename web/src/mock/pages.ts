@@ -1224,7 +1224,35 @@ export function createPagesMock(deps: Deps) {
     return fail(404, "not_found", "no such API endpoint");
   }
 
-  return { handle, preview, saved };
+  function collectionUsage(id: string) {
+    return pageKeys().flatMap((key) =>
+      current(key)
+        .page.rows.filter(
+          (row) => row.source.kind === "collection" && row.source.params?.collection === id,
+        )
+        .map((row) => ({
+          page: key,
+          pageName: pageName(key),
+          rowId: row.id,
+          rowName: row.name || deps.collections().find((c) => c.id === id)?.name || "",
+          placement: row.placement.mode,
+          position: row.placement.position,
+        })),
+    );
+  }
+
+  function removeCollectionRows(id: string) {
+    for (const use of collectionUsage(id)) {
+      const { page } = current(use.page);
+      saved.set(use.page, {
+        ...page,
+        revision: page.revision + 1,
+        rows: page.rows.filter((row) => row.id !== use.rowId),
+      });
+    }
+  }
+
+  return { handle, preview, saved, collectionUsage, removeCollectionRows };
 }
 
 export type PagesMock = ReturnType<typeof createPagesMock>;

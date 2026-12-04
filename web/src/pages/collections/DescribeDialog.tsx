@@ -290,7 +290,7 @@ export function DescribeDialog({
   );
   const toolLabels = useMemo(
     () => ({
-      collection_draft: t("Draft the collection"),
+      collection_draft: t("Put the collection together"),
       catalog_search: t("Search the catalogue"),
       title_details: t("Title details"),
     }),
@@ -311,7 +311,7 @@ export function DescribeDialog({
         </span>
       }
       description={t(
-        "Say what you want in plain English. Ether drafts the sources and rules; you review them before anything is saved.",
+        "Say what you want in plain English. Ether suggests sources and rules for you to review before saving.",
       )}
       footer={
         <div className="flex w-full flex-wrap items-center justify-end gap-2">

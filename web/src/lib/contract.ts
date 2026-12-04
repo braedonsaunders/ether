@@ -201,7 +201,6 @@ export interface CollectionSpec {
   /** Where the collection is browseable. Rows that show it live on Recommendations pages. */
   /** Browse in apps: listed in its library's Collections view. */
   browseInApps: boolean;
-  enabled: boolean;
   templateId?: string;
   updatedAt?: string;
   lastBuiltAt?: string;
@@ -288,8 +287,6 @@ export interface AddonCatalogSubscription {
   followManifest: boolean;
   refresh: Refresh;
   maxItems: number;
-  enabled: boolean;
-  browseInApps: boolean;
   catalogCount: number;
   managedCount: number;
   removedCount: number;
@@ -342,8 +339,6 @@ export interface AddonCatalogImportRequest {
   followManifest: boolean;
   refresh?: Refresh;
   maxItems?: number;
-  enabled: boolean;
-  browseInApps: boolean;
   items: AddonCatalogImportItem[];
 }
 
@@ -370,6 +365,7 @@ export interface CollectionUse {
   /** The page in words: "Home", "Movies › Recommendations". */
   pageName: string;
   rowId: string;
+  parentRowId?: string;
   rowName: string;
   placement: RowPlacementMode;
   /** 1-based position when the row is pinned. */

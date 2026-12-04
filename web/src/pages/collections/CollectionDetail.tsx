@@ -126,11 +126,6 @@ export function CollectionDetail({
                   ? t("{category} template", { category: t(template.category) })
                   : t("Collection preview")}
               </span>
-              {!template ? (
-                <Badge variant={spec.enabled ? "success" : "secondary"}>
-                  {spec.enabled ? t("Published") : t("Draft")}
-                </Badge>
-              ) : null}
               {!template && spec.folder ? (
                 <Badge variant="secondary">
                   <Folder size={10} className="mr-1" aria-hidden />
@@ -172,7 +167,7 @@ export function CollectionDetail({
               <span>
                 {spec.rules.length
                   ? tn(spec.rules.length, "{count} rule", "{count} rules")
-                  : t("Whole source")}
+                  : t("Everything in your catalogue")}
               </span>
               {spec.limit > 0 ? (
                 <>
@@ -197,19 +192,12 @@ export function CollectionDetail({
           />
           <Readout
             icon={<Layers size={13} />}
-            label={t("Browse in apps")}
+            label={t("Show in Collections")}
             value={spec.browseInApps ? t("On") : t("Off")}
-            detail={
-              template
-                ? t("Customise before publishing")
-                : spec.enabled
-                  ? t("Available in apps")
-                  : t("Publish to make it visible")
-            }
           />
           <Readout
             icon={<CalendarClock size={13} />}
-            label={t("Refresh")}
+            label={t("Updates")}
             value={refresh}
             detail={
               spec.lastBuiltAt
@@ -346,7 +334,7 @@ function Readout({
   icon: ReactNode;
   label: string;
   value: string;
-  detail: string;
+  detail?: string;
 }) {
   return (
     <div className="min-w-0 border-l border-border px-3 first:border-l-0 first:pl-0 sm:px-5">
@@ -355,7 +343,9 @@ function Readout({
         {label}
       </dt>
       <dd className="mt-1 break-words text-xs font-medium leading-relaxed text-fg">{value}</dd>
-      <dd className="mt-0.5 text-[11px] leading-relaxed text-fg-muted">{detail}</dd>
+      {detail ? (
+        <dd className="mt-0.5 text-[11px] leading-relaxed text-fg-muted">{detail}</dd>
+      ) : null}
     </div>
   );
 }

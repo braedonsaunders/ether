@@ -585,16 +585,10 @@ rows include Continue Watching and discovery rows such as Trending and Top 10.
 In the preview, rows waiting to show stay in place and appear dimmed, with an
 explanation such as “No next episodes in progress for this viewer.”
 
-Open **Recommendations** and select **Home** to edit the shared layout. Select
-a viewer to preview their Home or make personal exceptions. **Ether’s picks**
-is off on pages you have never saved. Turn it on to let Ether add other rows
-as viewers watch and rate titles. Pages you have already saved keep their setting.
-
-A collection can mix movies and TV shows in one Home row. In its editor, choose
-**Contains → Both**, add sources or individual titles, and enable its Home row
-or place it in Home Designer. Each item opens its own movie or show page.
-Viewer access and age limits still apply; Movies and TV library pages keep their
-respective types.
+Open **Recommendations** and select **Home** to edit the shared layout. Use the
+preview to see what a specific viewer gets. To show movies and TV together in
+a collection row, choose **Both** under **Contains** in the collection editor.
+Viewer access and age limits still apply.
 
 To follow a public TMDB user list, add the **TMDB user list** source and paste
 its list URL or numeric ID. Choose **Source** sort to keep the list order. Ether
@@ -607,37 +601,15 @@ appear from their air dates. Items with no known release date stay hidden.
 Under **Upcoming content** in Catalog settings, **Show upcoming movies** and
 **Show upcoming episodes** list unreleased titles early; both are off by default.
 
-### Manage collections in bulk
-
-In **Collections**, choose **Select** and tick the collections you want to
-change. Shift-click selects a range in the displayed order. **Select all
-matches** includes every collection matching the search and status filter,
-including collections in collapsed folders. Changing the search or filter
-clears the selection.
-
-Use the action bar to **Publish**, **Unpublish**, **Rebuild**, **Add to page**,
-or **Delete**. Rebuild queues work and reports how many requests were accepted.
-To place several collections as rows, choose a page in Recommendations, review
-the draft, and choose **Save page**. The delete confirmation names collections
-imported from an add-on. A later add-on sync may bring them back. If only some
-collections succeed, expand **see details** in the result to find out which
-ones failed and why. See the [owner API reference](admin-api.md#bulk-collection-actions).
-
 ### Choose Home rows
 
-1. Open **Recommendations**, choose **Home**, and set **Editing for** to
-   **Everyone** to change the shared page.
-2. Use **+** where you want a row. Choose its source and the libraries it draws
-   from, then select **Add to page**. Use **Remove** for rows you no longer want.
-   Drag a row to reorder it, including rows waiting to show.
-3. To use only the rows you choose, leave **Ether’s picks** off. Use **Mode and
-   tuning → Curated** to keep your exact row order across viewers. On Personalized
-   pages, use **Pinned** or **Show** to keep a row visible whenever it has titles.
-   When you switch the shared page to Curated, Ether keeps your rows and adds
-   missing default rows to the draft, skipping row types you turned off. You can
-   remove any rows you do not want before saving.
-4. Select **Save page** and reload Home in your app. Some apps also show sections
-   they manage themselves, such as Plex Discover or native library navigation.
+1. In **Recommendations**, choose **Home**. Use **+** where you want a row.
+2. Choose what fills it, then select **Add to a page…**. Drag to reorder rows or
+   choose **Remove** to take a row off the page.
+3. In **Page settings**, choose **Automatic for each viewer** to let Ether pick
+   and order rows from the page, with pinned rows holding their place. Choose
+   **Same for everyone** to use the listed rows in order for everyone.
+4. Select **Save page** and reload Home in your app.
 
 A personalized row can change as its eligible titles, viewing history or
 scheduled conditions change. If it repeatedly disappears and returns without
@@ -674,11 +646,8 @@ Sharing a server with a friend does not grant access to that friend's Plex
 Watchlist. Trakt watchlist monitoring is a separate option and requires that
 viewer's linked account.
 
-For a hand-picked list independent of watchlist monitoring, create a
-**Collection**, add titles and enable its **Home row**. It becomes a candidate
-row; use Home's **Rows** controls if you want to keep it visible whenever its
-eligible contents are available. The collection's **Collections tab** setting
-is separate from its Home row.
+For a hand-picked list, create a collection and add it to Home from
+**Where it shows** in the collection editor.
 
 ## Edit settings
 
@@ -2038,36 +2007,38 @@ titles TMDB leaves unrated, as Plex Media Server does; Ether looks up a few
 unrated titles every ten minutes so your provider quota stays mostly for
 badges. The title inspector shows where each rating came from.
 
-Library collections and discovery rows are independent. A new install creates
-no collections. On **Collections**, search or filter by status to narrow the
-library list. Select a collection to see its preview. The **Templates** button
-in the header opens a page where you can search by name or description and
-filter by category. Matching templates appear under their bundles or in
-**More templates**.
+### Collections
 
-Open a template card to see a sample of matching titles, then select **Use
-template** to edit and save a collection. **Preview bundle** shows what Ether
-would create or skip. **Apply bundle** adds the entire bundle after you confirm,
-even when a filter shows only some of its templates. Bundles like **Movie
-genres**, **TV networks** and **Movie studios** build one collection per genre,
-network or studio from your local catalogue. The setup wizard offers the same
-bundles. Applying a bundle skips collections already created from its templates.
-Use the
-collection editor to change rules, artwork, audience, or publication targets:
-**Collection only**, **Discovery rows**, or **Both**. Shipped trending and other
-feed sources stay available for rows but no longer clutter Plex's Collections tab.
+Open **Collections** to find collections by name, filter by whether they show
+in apps, and preview their titles. Collections made by viewers, including Plex
+smart collections and saved AI search collections, appear under **Viewers’ own
+collections** with the viewer’s name.
 
-Default discovery starts with Continue Watching when populated, then Trending
-Now, personal picks and New & Noteworthy. Global TMDB daily and weekly charts
-refresh hourly, share one durable cache across viewers, and retain the last
-successful chart during temporary outages. Catalog settings show freshness;
-charts older than seven days are not advertised as current. Owner/viewer Home
-Designer placements still override defaults.
+Choose **New collection** to start from scratch, **Use template** to start with
+rules, or **Describe it** to suggest sources and rules from your description.
+You can also apply a template bundle, import Stremio catalogues, or duplicate
+an existing collection. New collections have **Show in Collections** on.
+You choose which pages use each collection as a row.
 
-Use the **+** picker in Recommendations to add a built-in row or one of
-your collections. Ether fills built-in rows from the source shown in
-**What fills it**. Use the settings there to narrow the results, or create
-and edit a collection in **Collections** for full control over the row.
+- **What’s in it** sets the sources, rules, sort order, title limit, and update
+  schedule. **Everything in your catalogue** can be narrowed with rules.
+  Choose **Always up to date**, **Hourly**, **Daily**, or **Weekly** under
+  **Updates**. Turn on **Show a fresh set** to rotate the titles each day or
+  week. Upcoming titles use the full catalogue and online discovery.
+- **Look** sets the artwork. The preview stays alongside the editor.
+- **Where it shows** controls whether the collection appears in the apps’
+  Collections views and in Collections cards. Use **Add to a page…** to
+  place it in Recommendations. Remove any row directly from the pages list.
+  A collection can stay on a page with **Show in Collections** off.
+
+**Save** makes your changes available. Unsaved changes are kept on the device
+you used to edit. **Delete** names the pages where the collection is used and
+removes its rows along with the collection.
+
+Use **Select** to rebuild, add to a page, or delete several collections at once.
+Shift-click selects a range in the displayed order. **Select all matches**
+includes matches in collapsed folders. Check the result details if any action
+fails. Collections imported from an add-on may return after a later sync.
 
 - **New & Noteworthy** uses recent release dates for movies and shows.
   **Recently Added** uses the dates titles were added to your libraries.

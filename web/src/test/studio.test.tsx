@@ -49,24 +49,18 @@ describe("Collection Studio editor", () => {
     expect(within(drawer).queryByText("Who sees it")).toBeNull();
     const home = await within(drawer).findByRole(
       "link",
-      { name: "Edit the Edge of your seat row on Home" },
+      { name: "Edit the Edge of Your Seat row on Home" },
       WAIT,
     );
-    expect(home).toHaveAttribute("href", "/recommendations?page=home&row=row-edge-of-your-seat");
-    expect(within(home).getByText(/Pinned at #3 · Fri–Sat evenings/)).toBeInTheDocument();
-    expect(
-      within(drawer).getByRole("link", {
-        name: "Edit the Edge of your seat row on Movies › Recommendations",
-      }),
-    ).toHaveAttribute(
+    expect(home).toHaveAttribute(
       "href",
-      "/recommendations?page=library%3A1%2Frecommended&row=row-edge-of-your-seat-movies",
+      expect.stringMatching(/^\/recommendations\?page=home&row=/),
     );
     expect(within(drawer).getByRole("link", { name: /Add to a page…/ })).toHaveAttribute(
       "href",
       "/recommendations?add=collection%3Ac1",
     );
-    fireEvent.click(within(drawer).getByRole("switch", { name: /Browse in apps/ }));
+    fireEvent.click(within(drawer).getByRole("switch", { name: /Show in Collections/ }));
     fireEvent.click(within(drawer).getByRole("button", { name: /^Save$/ }));
     await waitFor(
       () =>
@@ -136,7 +130,7 @@ describe("Collection Studio editor", () => {
     fireEvent.click(screen.getByRole("button", { name: "Undo" }));
     await waitFor(() => expect(screen.getByLabelText("Rule 1 value")).toHaveValue(7));
 
-    // Save creates the collection with the edited spec, unpublished.
+    // Save creates the collection with the edited spec and app listings on.
     fireEvent.click(screen.getByRole("button", { name: /^Save$/ }));
     await waitFor(
       () =>
@@ -148,18 +142,14 @@ describe("Collection Studio editor", () => {
     const created = calls(fake, "POST", "/collections").find((c) => c.path === "/collections")!
       .body as CollectionSpec;
     expect(created.name).toBe("Late-night thrillers");
-    expect(created.enabled).toBe(false);
+    expect(created.browseInApps).toBe(true);
     expect(created.rules).toEqual([{ field: "rating", op: "gte", value: 7 }]);
     // The editor now shows the saved collection.
     await waitFor(
       () => expect(calls(fake, "GET", "/collections/c").length).toBeGreaterThan(0),
       WAIT,
     );
-    expect(
-      await within(
-        await screen.findByRole("region", { name: "Collection Studio" }, WAIT),
-      ).findByText("Draft", {}, WAIT),
-    ).toBeInTheDocument();
+    expect(await screen.findByRole("tab", { name: "Where it shows" }, WAIT)).toBeInTheDocument();
   });
 
   it("adds TV air-date rules and previews matching returning shows", async () => {
@@ -226,7 +216,7 @@ describe("Collection Studio editor", () => {
   it("refuses to save an incomplete collection and says why", async () => {
     const { fake } = renderApp("/collections/new?draft=test-2");
     await screen.findByLabelText("Collection name", {}, WAIT);
-    fireEvent.click(screen.getByRole("button", { name: /^Publish$/ }));
+    fireEvent.click(screen.getByRole("button", { name: /^Save$/ }));
     expect((await screen.findAllByText("Give the collection a name.")).length).toBeGreaterThan(0);
     expect(
       calls(fake, "POST", "/collections").filter((c) => c.path === "/collections"),
@@ -294,7 +284,7 @@ describe("Collection Studio gallery", () => {
     );
   });
 
-  it("previews a selected collection in place and publishes it", async () => {
+  it("previews a selected collection in place", async () => {
     const { fake } = renderApp("/collections?collection=c3");
     expect(
       await screen.findByRole("heading", { name: "Family Movie Night" }, WAIT),
@@ -306,10 +296,6 @@ describe("Collection Studio gallery", () => {
       () => expect(previewBodies(fake).some((s) => s.name === "Family Movie Night")).toBe(true),
       WAIT,
     );
-    fireEvent.click(screen.getByRole("button", { name: "Publish" }));
-    await waitFor(() => expect(calls(fake, "PUT", "/collections/c3")).toHaveLength(1), WAIT);
-    expect(await screen.findByRole("button", { name: "Unpublish" }, WAIT)).toBeInTheDocument();
-    expect(within(row).getByText("Published")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Preview Recently Added" }));
     expect(
       await screen.findByRole("heading", { name: "Recently Added" }, WAIT),
@@ -320,10 +306,10 @@ describe("Collection Studio gallery", () => {
   it("filters the library and recovers from an empty search", async () => {
     renderApp("/collections");
     await screen.findByRole("heading", { name: "Edge of Your Seat" }, WAIT);
-    fireEvent.click(screen.getByRole("button", { name: "Collection status" }));
-    fireEvent.click(await screen.findByRole("menuitemradio", { name: "Drafts" }));
+    fireEvent.click(screen.getByRole("button", { name: "Collection visibility" }));
+    fireEvent.click(await screen.findByRole("menuitemradio", { name: "Hidden from Collections" }));
     expect(
-      await screen.findByRole("heading", { name: "Edge of Your Seat" }, WAIT),
+      await screen.findByRole("heading", { name: "Family Movie Night" }, WAIT),
     ).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Preview Edge of Your Seat" })).toBeNull();
     fireEvent.change(screen.getByRole("searchbox", { name: "Search collections" }), {
@@ -335,7 +321,7 @@ describe("Collection Studio gallery", () => {
       target: { value: "" },
     });
     expect(
-      await screen.findByRole("heading", { name: "Edge of Your Seat" }, WAIT),
+      await screen.findByRole("heading", { name: "Family Movie Night" }, WAIT),
     ).toBeInTheDocument();
   });
 
@@ -424,7 +410,7 @@ describe("Collection Studio gallery", () => {
       await within(wall).findByRole("heading", { name: "Top 10 movies of 2010 to 2020" }, WAIT),
     ).toBeInTheDocument();
     await waitFor(() => expect(within(dialog).queryByText(/Ether is building/)).toBeNull(), WAIT);
-    expect(within(dialog).getAllByText(/Draft the collection/).length).toBeGreaterThan(0);
+    expect(within(dialog).getAllByText(/Put the collection together/).length).toBeGreaterThan(0);
     // A poster opens the catalogue's title drawer on top.
     const posters = within(wall).getByLabelText("Collection posters");
     fireEvent.click(within(posters).getAllByRole("button")[0]!);

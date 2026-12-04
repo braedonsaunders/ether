@@ -194,7 +194,7 @@ export function setToken(token: string): void {
   }
 }
 
-export type CollectionBulkAction = "delete" | "publish" | "unpublish" | "rebuild";
+export type CollectionBulkAction = "delete" | "rebuild";
 export const MAX_BULK_COLLECTIONS = 500;
 
 export type CollectionBulkResult =
