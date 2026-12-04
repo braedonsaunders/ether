@@ -111,7 +111,7 @@ func (i *instance) extraItem(r *http.Request, parent frontend.ItemDetail, clip f
 	if i.protocol == "emby" {
 		item["Etag"] = embyETag(id)
 	}
-	i.completeFileSource(source, frontend.Title{Key: clip.Key}, "")
+	i.completeFileSource(r, source, frontend.Title{Key: clip.Key}, "")
 	i.mediaSourceDialect(source)
 	if i.protocol == "jellyfin" {
 		jellyfinMediaSourceShape(source, name)
@@ -246,7 +246,7 @@ func (i *instance) extraPlayback(w http.ResponseWriter, r *http.Request, viewer 
 	source := sources[0].(map[string]any)
 	if playback {
 		sourceID := i.extraGrants.issue(key, credential, device(r))
-		path := staticSourcePath(key, sourceID, false)
+		path := staticSourcePath(r, key, sourceID, false)
 		source["Id"] = sourceID
 		source["Path"] = path
 		source["DirectStreamUrl"] = path

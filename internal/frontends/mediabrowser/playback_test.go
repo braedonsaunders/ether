@@ -136,7 +136,7 @@ func TestPlaybackInfoEstimatesAndOpens(t *testing.T) {
 			t.Fatal(e)
 		}
 	}
-	if w := call(`{"IsPlayback":true,"EnableDirectStream":false,"EnableTranscoding":false}`); w.Code != 200 || strings.Join(calls, ",") != "estimate,plan,open,stream" || !strings.Contains(w.Body.String(), "/sessions/media/") || !strings.Contains(w.Body.String(), `"ETag":"source-revision"`) {
+	if w := call(`{"IsPlayback":true,"EnableDirectStream":false,"EnableTranscoding":false}`); w.Code != 200 || strings.Join(calls, ",") != "estimate,plan,open,stream" || !strings.Contains(w.Body.String(), "https://ether.example/jellyfin/sessions/media/") || !strings.Contains(w.Body.String(), `"ETag":"source-revision"`) {
 		t.Fatal(w.Code, w.Body.String(), calls)
 	}
 }

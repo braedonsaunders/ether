@@ -201,12 +201,12 @@ func jellyfinListFile(r *http.Request) bool {
 
 // presentJellyfinFile gives a movie or episode row the file description that
 // static clients read before asking for PlaybackInfo.
-func (i *instance) presentJellyfinFile(item, source map[string]any, title frontend.Title) {
+func (i *instance) presentJellyfinFile(r *http.Request, item, source map[string]any, title frontend.Title) {
 	if mbDeclaredNonVideo(title) || (title.Type != "movie" && title.Type != "episode") {
 		return
 	}
 	path, _ := item["Path"].(string)
-	i.completeFileSource(source, title, path)
+	i.completeFileSource(r, source, title, path)
 	if path == "" {
 		item["Path"] = source["Path"]
 	}
@@ -276,7 +276,7 @@ func (i *instance) shapeJellyfinItem(r *http.Request, viewer *frontend.Viewer, i
 		if sources, ok := item["MediaSources"].([]any); ok {
 			path, _ := item["Path"].(string)
 			for _, raw := range sources {
-				i.completeFileSource(raw.(map[string]any), title, path)
+				i.completeFileSource(r, raw.(map[string]any), title, path)
 			}
 		}
 		return
@@ -363,7 +363,7 @@ func (i *instance) shapeJellyfinItem(r *http.Request, viewer *frontend.Viewer, i
 			if dto, ok := source.(map[string]any); ok {
 				jellyfinMediaSourceShape(dto, title.Title)
 				if jellyfinListFile(r) {
-					i.presentJellyfinFile(item, dto, title)
+					i.presentJellyfinFile(r, item, dto, title)
 				}
 			}
 		}
@@ -371,7 +371,7 @@ func (i *instance) shapeJellyfinItem(r *http.Request, viewer *frontend.Viewer, i
 		source := i.defaultMediaSource(r, viewer, authhdr.MediaBrowserToken(r), title.Key)
 		jellyfinMediaSourceShape(source, title.Title)
 		alternatives := i.listedVersionSources(r, viewer, source, title)
-		i.presentJellyfinFile(item, source, title)
+		i.presentJellyfinFile(r, item, source, title)
 		item["MediaSources"] = append([]any{source}, alternatives...)
 	}
 	if title.Type == "season" || title.Type == "show" {

@@ -96,7 +96,7 @@ func (i *instance) listedVersionSources(r *http.Request, viewer *frontend.Viewer
 		i.jellyfinMediaSourceDTO(source, v.Info, false)
 		jellyfinMediaSourceShape(source, title.Title)
 		delete(source, "Chapters")
-		i.completeFileSource(source, title, "")
+		i.completeFileSource(r, source, title, "")
 		out = append(out, source)
 	}
 	if len(out) == 0 {

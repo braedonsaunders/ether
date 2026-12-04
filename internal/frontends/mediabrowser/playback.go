@@ -686,8 +686,12 @@ func (i *instance) playbackInfo(w http.ResponseWriter, r *http.Request) {
 					i.host.Log.Warn("jellyfin static PlaybackInfo stream", "err", err)
 				}
 			} else {
-				// PlaybackInfo paths are relative to the configured server base.
-				// Moonfin and Jellyfin Web add that base when opening the stream.
+				scopedURL := url
+				if format == frontend.StreamDirect {
+					if prefix, ok := r.Context().Value(prefixKey{}).(string); ok {
+						url = prefix + url
+					}
+				}
 				if channel != "" {
 					if session.Media != nil {
 						media = *session.Media
@@ -787,7 +791,11 @@ func (i *instance) playbackInfo(w http.ResponseWriter, r *http.Request) {
 				}
 				playID = session.ID
 				if format == frontend.StreamDirect {
-					if validScopedMediaPath(url) {
+					if path := i.absoluteMediaURL(r, scopedURL); path != "" {
+						source["Path"] = path
+					} else if i.host.SurfaceURL == nil {
+						// Older embedded hosts without a URL facade can still use the
+						// broker's same-origin scoped path. Production uses verified URLs.
 						source["Path"] = url
 					}
 				} else {
@@ -853,7 +861,7 @@ func (i *instance) playbackInfo(w http.ResponseWriter, r *http.Request) {
 		playbackItem.Key = key
 		for _, raw := range sources {
 			file := raw.(map[string]any)
-			i.completeFileSource(file, playbackItem, "")
+			i.completeFileSource(r, file, playbackItem, "")
 			if i.protocol == "jellyfin" {
 				delete(file, "Chapters")
 			}

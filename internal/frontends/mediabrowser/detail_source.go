@@ -1,6 +1,7 @@
 package mediabrowser
 
 import (
+	"net/http"
 	"net/url"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
@@ -10,7 +11,7 @@ import (
 // completeFileSource fills in the wire description of a VOD source from the
 // facts already on hand. These estimates are for browsing only. The broker
 // still discovers the actual representation and track indexes on playback.
-func (i *instance) completeFileSource(source map[string]any, title frontend.Title, itemPath string) {
+func (i *instance) completeFileSource(r *http.Request, source map[string]any, title frontend.Title, itemPath string) {
 	id, _ := source["Id"].(string)
 	streams, _ := source["MediaStreams"].([]any)
 	audio := title.MBItemType == "Audio" || title.MBItemType == "AudioBook"
@@ -55,21 +56,25 @@ func (i *instance) completeFileSource(source map[string]any, title frontend.Titl
 		}
 		return
 	}
-	source["Path"] = staticSourcePath(title.Key, id, audio)
+	source["Path"] = staticSourcePath(r, title.Key, id, audio)
 }
 
 // This is an authenticated server route, with a scoped source id for a
 // version. No upstream path or account credential is included.
-func staticSourcePath(key frontend.RatingKey, sourceID string, audio bool) string {
+func staticSourcePath(r *http.Request, key frontend.RatingKey, sourceID string, audio bool) string {
 	id := sourceID
 	if key != 0 {
 		id = ids.RatingKeyGUID(key)
+	}
+	prefix := ""
+	if r != nil {
+		prefix, _ = r.Context().Value(prefixKey{}).(string)
 	}
 	route := "/Videos/"
 	if audio {
 		route = "/Audio/"
 	}
-	path := route + id + "/stream?Static=true"
+	path := prefix + route + id + "/stream?Static=true"
 	if sourceID != id && sourceID != "" {
 		path += "&MediaSourceId=" + url.QueryEscape(sourceID)
 	}
@@ -78,14 +83,14 @@ func staticSourcePath(key frontend.RatingKey, sourceID string, audio bool) strin
 
 // completeDetailSources keeps the item-level tracks aligned with its default
 // source. Other versions keep their own estimates and probed metadata.
-func (i *instance) completeDetailSources(dto map[string]any, detail frontend.ItemDetail, sources []any) {
+func (i *instance) completeDetailSources(r *http.Request, dto map[string]any, detail frontend.ItemDetail, sources []any) {
 	path, _ := dto["Path"].(string)
 	for n, raw := range sources {
 		source := raw.(map[string]any)
 		if n == 0 && len(detail.Tracks) > 0 && (!hasMediaStreams(source) || (!detail.TracksEstimated && source["SupportsProbing"] != true)) {
 			source["MediaStreams"] = i.mediaStreams(detail.Tracks)
 		}
-		i.completeFileSource(source, detail.Title, path)
+		i.completeFileSource(r, source, detail.Title, path)
 		if n == 0 {
 			dto["MediaStreams"] = source["MediaStreams"]
 			dto["Container"] = source["Container"]

@@ -196,7 +196,7 @@ func (i *instance) probeRokuChapters(r *http.Request, viewer *frontend.Viewer, d
 		source["Name"] = plannedMediaSourceName(plan)
 		i.jellyfinMediaSourceDTO(source, plan.Media, false)
 		sources = []any{source}
-		i.completeDetailSources(dto, detail, sources)
+		i.completeDetailSources(r, dto, detail, sources)
 		dto["MediaSources"] = sources
 	}
 }

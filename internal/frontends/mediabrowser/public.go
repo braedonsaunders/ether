@@ -8,11 +8,9 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
-	"net/url"
 	"strconv"
 	"strings"
 
-	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/clientnet"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
 	"github.com/braedonsaunders/ether/internal/webclient"
@@ -158,9 +156,8 @@ func endpointInfo(r *http.Request, clientIP func(*http.Request) (netip.Addr, boo
 func requestAddress(info PublicInfo, r *http.Request, originFn originResolver, surfaceFn surfaceResolver) string {
 	mountPrefix, _ := r.Context().Value(prefixKey{}).(string)
 	if info.LocalAddress != "" {
-		if base, err := url.Parse(info.LocalAddress); err == nil {
-			base.Path = clientnet.JoinPrefix(base.Path, mountPrefix)
-			return strings.TrimRight(base.String(), "/")
+		if mountPrefix != "" {
+			return strings.TrimRight(info.LocalAddress, "/") + mountPrefix
 		}
 		return info.LocalAddress
 	}
@@ -198,11 +195,7 @@ type prefixKey struct{}
 func StripPrefix(prefix string, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if len(r.URL.Path) >= len(prefix) && strings.EqualFold(r.URL.Path[:len(prefix)], prefix) && (len(r.URL.Path) == len(prefix) || r.URL.Path[len(prefix)] == '/') {
-			ctx := context.WithValue(r.Context(), prefixKey{}, prefix)
-			// The optional protocol alias can also be used on a root listener.
-			// Tell the shared address resolver which base this request reached.
-			ctx = frontend.WithMountPrefix(ctx, frontend.Protocol(strings.TrimPrefix(prefix, "/")), prefix)
-			clone := r.Clone(ctx)
+			clone := r.Clone(context.WithValue(r.Context(), prefixKey{}, prefix))
 			u := *r.URL
 			clone.URL = &u
 			clone.URL.Path = r.URL.Path[len(prefix):]
