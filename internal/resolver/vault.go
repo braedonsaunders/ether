@@ -50,13 +50,7 @@ func (s *Service) libraryCandidates(ctx context.Context, req core.ResolveRequest
 		if e.Health == vault.HealthDead {
 			continue
 		}
-		r := vault.ReleaseFor(e)
-		if e.OwnerMatch && e.TMDB != 0 && int64(e.TMDB) == search.IDs.TMDB {
-			r.TitleIDs = core.IDs{TMDB: int64(e.TMDB)}
-		}
-		r.Private = e.Private
-		r.PubDate = time.Time{}
-		releases = append(releases, r)
+		releases = append(releases, vaultSearchRelease(e, search))
 		fingerprints[e.Key] = e.ProfileFP
 	}
 	core.NotePrivate(ctx, releases) // the library's private copies count after a restart
@@ -148,6 +142,45 @@ func (s *Service) libraryCandidates(ctx context.Context, req core.ResolveRequest
 		}
 	}
 	return nil, s.resolution(req.Title.Key, qualifying, 0, payload, tr), false, nil
+}
+
+func vaultSearchRelease(e vault.Entry, search core.SearchRequest) core.Release {
+	r := vault.ReleaseFor(e)
+	if e.OwnerMatch && e.TMDB != 0 && int64(e.TMDB) == search.IDs.TMDB {
+		r.TitleIDs = core.IDs{TMDB: int64(e.TMDB)}
+	}
+	r.Private = e.Private
+	r.PubDate = time.Time{}
+	return r
+}
+
+// withVaultVersionSources reads stored descriptors' metadata only. Torrent
+// vault entries need provider cache evidence before they can fill this gap.
+func (s *Service) withVaultVersionSources(ctx context.Context, title *core.Title, results []core.Release) []core.Release {
+	if s.vault == nil {
+		return results
+	}
+	search := s.cachedSearchRequest(title)
+	entries, err := s.vault.Search(ctx, search)
+	if err != nil {
+		return results
+	}
+	var stored []core.Release
+	for _, e := range entries {
+		if e.Kind == vault.KindUsenet && e.Health == vault.HealthOK {
+			stored = append(stored, vaultSearchRelease(e, search))
+		}
+	}
+	if len(stored) == 0 {
+		return results
+	}
+	results = slices.Clone(results)
+	for _, r := range s.normalizeSearchResults(search, stored) {
+		if !s.VersionSourceUnavailable(title.Key, r) {
+			results = withRelease(results, r)
+		}
+	}
+	return results
 }
 
 func (s *Service) verifyVault(ctx context.Context, key vault.Key) error {

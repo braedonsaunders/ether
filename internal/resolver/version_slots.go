@@ -195,6 +195,11 @@ func (s *Service) evalVersionSlots(ctx context.Context, req core.ResolveRequest,
 				partialLive = true
 			}
 		}
+		if req.Client.Protocol == "vela" && !req.Client.Download {
+			// A local playback hit can leave indexer discovery cold or partial.
+			// Keep verified Usenet copies selectable from their vault records.
+			results = s.withVaultVersionSources(ctx, req.Title, results)
+		}
 	}
 	versions, err := s.versionSlotsWithResults(ctx, req, limit, labels, results, searchWarm)
 	return versions, partialLive, err
