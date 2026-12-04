@@ -14,9 +14,9 @@ Start here: [libraries and the catalogue](#libraries-catalogue-and-home),
 ## Jellyfin and Emby apps
 
 Jellyfin, Emby and Silo support ships in 0.3.0 without per-app certification.
-Every app below is marked `waived` for 0.3.0: Swiftfin, Infuse and Silo passed
-Apple TV checks for browsing, direct play, resume and sign-in, and the others
-have not been device-tested yet. The reason for each waiver is in
+The 0.3.0 certification waivers cover partial or pending device checks. Swiftfin,
+Infuse and Silo passed Apple TV checks for browsing, direct play, resume and
+sign-in. The reason for each waiver is in
 `docs/certification/matrix.json`. Direct, remux, and transcode are separate
 results. A release tag does not publish until this matrix is reviewed for that
 minor (`scripts/certification-gate`). `unsupported` means the review is finished
@@ -40,7 +40,11 @@ Downloads: not supported.
 | Client | Version | Browse | Direct | Remux | Transcode | Resume | Watched | Skip intro | Subtitles | Live TV | Quick Connect |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | Emby Web (externally hosted) | Not tested | waived | waived | waived | waived | waived | waived | waived | waived | waived | waived |
-| Emby for Android TV | Not tested | waived | waived | waived | waived | waived | waived | waived | waived | waived | waived |
+| Emby for iOS (web-shell) | Version unknown | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported |
+| Emby for Android phones (web-shell) | Version unknown | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported |
+| Emby for Android TV | Version unknown | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported |
+| Emby for Windows (Microsoft Store web-shell) | Version unknown | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported |
+| Emby TV app (reported web-shell) | Model and version unknown | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported |
 | Emby for TV (Apple TV, 2.x web-shell) | 2.0.9 | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported |
 <!-- /certification-matrix:emby -->
 
@@ -48,14 +52,21 @@ Jellyfin's own apps that wrap Jellyfin Web — Android phones, iPhone/iPad,
 Desktop, LG webOS and Xbox — now work: Ether downloads the official Jellyfin Web
 build when you turn Jellyfin on (about 32 MB, once) and serves it at
 `http://<server>:<jellyfin port>/web/`. Opening that URL in a browser works the
-same way. Emby Web is not provided, and Emby apps that need a server-hosted Emby
-Web (Emby for Apple TV 2.x) remain unsupported.
-Ether does not bundle Emby Web; the externally hosted client has not yet been
-certified against Ether. Emby for Android TV is in the matrix and is not
-certified yet. Emby for TV 2.0.9 on Apple TV is unsupported: it
-requests server-hosted Emby Web assets, which Ether does not ship, and reports
-that the server needs updating. For Apple TV, try Infuse or Swiftfin with
-Ether; their feature support remains subject to the test matrix above.
+same way.
+
+Use **Infuse** with Ether’s Emby frontend. The iOS, Android phone, Android TV
+and Apple TV 2.x Emby apps require server-hosted Emby Web, which Ether does
+not provide. The Microsoft Store Windows app reported in [#327](https://github.com/braedonsaunders/ether/issues/327)
+and the TV app reported in [#1143](https://github.com/braedonsaunders/ether/issues/1143)
+also requested Emby Web before sign-in. The TV model and app version are unknown.
+These matrix rows are
+**unsupported (web-shell)**. Compatibility with externally hosted Emby Web
+remains unverified.
+
+On iOS, use Infuse with Emby or Jellyfin, Swiftfin with Jellyfin, or Vela.
+On Android phones, use Findroid or Streamyfin with Jellyfin, or Vela.
+For Android TV, use Jellyfin for Android TV or Silo. On Apple TV, use
+Infuse, Swiftfin, or Vela.
 
 ### Emby Premiere and free playback
 
@@ -68,15 +79,16 @@ Premiere or any paid client feature.
 | --- | --- | --- |
 | Browser TV layout (Emby TV Mode) | Playback in Emby's browser TV layout requires Premiere. Ether does not host Emby Web. | Enable Jellyfin and open `/web/` on its port, or use Jellyfin for Android TV or Roku. On Apple TV, use Swiftfin or Silo. |
 | Desktop and consoles | Emby's Windows, Linux, macOS, Xbox and PS4 apps require Premiere for full playback. Emby lists a one-minute preview on these apps. | Use Jellyfin Web or Stremio on desktop, Jellyfin on Xbox, or Plex on a PS4 on your home network. |
-| iOS and Android mobile apps | Emby lists a one-minute preview without a paid App Unlock or Premiere. The separate App Unlock covers full playback in the mobile app. | Use Jellyfin on either platform, Swiftfin on iOS, or Findroid on Android. |
-| Android TV and Fire TV | Emby allows full library playback for up to five TV devices without Premiere. | Use Jellyfin for Android TV on Android TV and Android-based Fire TV devices. Silo is also an option on Android TV. |
+| iOS and Android mobile apps | These Emby apps require server-hosted Emby Web. App Unlock and Premiere do not supply it. | On iOS, use Infuse, Swiftfin or Vela. On Android, use Findroid, Streamyfin or Vela. |
+| Android TV and Fire TV | Emby allows free playback for up to five devices on Emby servers. Emby for Android TV requires server-hosted Emby Web. | Use Jellyfin for Android TV on Android TV and Android-based Fire TV devices. Silo is also an option on Android TV. |
 | Roku, LG and Samsung TVs, and Apple TV | Emby lists full library playback as free on these platforms. Emby for TV 2.x on Apple TV requires server-hosted Emby Web assets and cannot connect to Ether. | Use Jellyfin for Roku, Jellyfin on LG webOS, a compatible LAN DLNA player, or Swiftfin or Silo on Apple TV. |
 | Live TV in native Emby apps | Emby Live TV requires Premiere even where library playback is free. | Use Ether's [M3U playlist and XMLTV guide](#m3u-and-xmltv) in a compatible IPTV app. VLC can play the M3U playlist. |
 | Now-playing lyrics | The Emby lyrics panel requires Premiere in apps that enforce the gate, even when lyrics are available for a track. | Use Jellyfin Web or another Jellyfin client that displays lyrics. Ether supplies lyrics when available. |
 | Other paid app features | Offline media, CarPlay, Android Auto, Apple Watch support, camera uploads, client themes, theme songs and videos, and subtitle search during playback remain gated where Emby requires Premiere. | Use the free clients above for library playback. Each app has its own feature set. |
 
-The five-device allowance on Android TV and Fire TV is Emby's free playback
-rule. On a server with Premiere, Emby's standard key covers 30 devices using
+The five-device allowance on Android TV and Fire TV is Emby’s free playback
+rule for Emby servers. On a server with Premiere, Emby’s standard key covers
+30 devices using
 Premiere features, counted across the servers on that key. The free alternatives
 above do not use an Emby Premiere device slot. For current rules, see
 [Emby's Premiere feature matrix](https://emby.media/support/articles/Premiere-Feature-Matrix.html)
@@ -160,7 +172,7 @@ certification and exact-build conformance remain pending.
 | Surface | Intended clients and connection | Limits |
 | --- | --- | --- |
 | Jellyfin | Android TV, Swiftfin, Findroid, Streamyfin, Infuse, JellyCon, Roku; also Android phones, iPhone/iPad, Desktop, LG webOS and Xbox through the Jellyfin Web build served at `/web/`; server URL and viewer sign-in | Native feature matrix above is pending; the Jellyfin Web build is downloaded when Jellyfin is turned on (~32 MB) |
-| Emby | Native clients using the server URL and Ether viewer account | No bundled Web; Apple TV Emby for TV 2.x web shell is unsupported; app licensing still applies |
+| Emby | Infuse using the server URL and Ether viewer account | Emby Web shells are unsupported. Infuse licensing still applies. |
 | Silo | Apple and Android native apps; server URL and viewer sign-in or pairing | Versioned device acceptance pending; see Silo limits above |
 | Stremio | Install the viewer-specific addon from the viewer portal in Stremio | Addon API only; no hosted Stremio web player |
 | Files (WebDAV) | Infuse, VLC or Kodi with the viewer’s WebDAV credentials | Read-only virtual files; client playback and resume behavior require verification |

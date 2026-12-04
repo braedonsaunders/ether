@@ -221,7 +221,8 @@
       "identity": {"product": "Emby for Android TV", "platform": "Android", "device": "Android TV"},
       "devices": ["Android TV"],
       "directPlay": "reported",
-      "certification": "pending"
+      "note": "unsupported-shell",
+      "certification": "unsupported"
     },
     {
       "protocol": "emby",
