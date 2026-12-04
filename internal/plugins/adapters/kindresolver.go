@@ -4596,6 +4596,10 @@ func (r *KindResolver) resolveTorrent(ctx context.Context, rel core.Release) (co
 		return rel, err
 	}
 	resolved.Protocol = core.ProtocolTorrent
+	resolved.ScopedQueueKey, resolved.ScopedQueueLimit = rel.ScopedQueueKey, rel.ScopedQueueLimit
+	if resolved.Size <= 0 {
+		resolved.Size = rel.Size
+	}
 	if resolved.FileCount < rel.FileCount {
 		resolved.FileCount = rel.FileCount
 	}

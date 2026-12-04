@@ -3,6 +3,7 @@ package clientlaunch
 import "errors"
 
 const DownloadTimeout = "source_download_timeout"
+const SourceQueued = "source_queued"
 
 // PreviousAttempt is the only retry information given to the plugin.
 type PreviousAttempt struct {
@@ -12,7 +13,7 @@ type PreviousAttempt struct {
 
 func (s *Service) recordRetryCandidate(token, candidateRef string, err error) {
 	var problem *ResourceProblem
-	if candidateRef == "" || !errors.As(err, &problem) || problem.Code != "preparing" {
+	if candidateRef == "" || !errors.As(err, &problem) || (problem.Code != "preparing" && problem.Code != SourceQueued) {
 		return
 	}
 	s.mu.Lock()

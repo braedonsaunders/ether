@@ -409,3 +409,53 @@ func TestTorBoxQueuedReleaseSelectsDeferredFile(t *testing.T) {
 		t.Fatalf("debrid added torrent %d times, want one", f.createCalls)
 	}
 }
+
+func TestScopedLaunchDoesNotFillProviderQueue(t *testing.T) {
+	f := &fakeTorBoxQueuedServer{
+		activeSlots: 3, activeLimit: 3, createReturnsActiveCnt: true,
+		queued: []tbQueued{{ID: "456", Hash: testHash, Name: "Fixture", Type: "torrent"}},
+	}
+	srv := httptest.NewServer(f.handler(t))
+	defer srv.Close()
+	svc := newTorBoxQueuedService(t, srv.URL, false)
+
+	release := core.Release{
+		ID: "first", Name: "First publication", Protocol: core.ProtocolTorrent, InfoHash: testHash,
+		Size: 128 * 1024, ScopedQueueKey: "plugin:example:example:title", ScopedQueueLimit: 1024 * 1024,
+	}
+	oversized := release
+	oversized.Size = 2 * oversized.ScopedQueueLimit
+	if _, err := svc.QueueDownload(t.Context(), oversized); !errors.Is(err, core.ErrReleaseRejected) {
+		t.Fatalf("oversized queue request = %v, want rejected", err)
+	}
+	multipart := release
+	multipart.FileCount = 21
+	if _, err := svc.QueueDownload(t.Context(), multipart); !errors.Is(err, core.ErrReleaseRejected) {
+		t.Fatalf("multi-file queue request = %v, want rejected", err)
+	}
+	if _, err := svc.QueueDownload(t.Context(), release); !errors.Is(err, core.ErrDownloadQueued) {
+		t.Fatalf("initial scoped queue request = %v, want queued", err)
+	}
+	alias := release
+	alias.ID, alias.Name, alias.InfoHash = "second", "Second publication", fmt.Sprintf("%040x", 199)
+	if _, err := svc.QueueDownload(t.Context(), alias); !errors.Is(err, core.ErrDownloadQueued) {
+		t.Fatalf("different release name of the same title = %v, want existing queue state", err)
+	}
+	other := alias
+	other.ScopedQueueKey = "plugin:example:example:other"
+	if _, err := svc.QueueDownload(t.Context(), other); !errors.Is(err, core.ErrScopedQueueBusy) {
+		t.Fatalf("another title while scoped queue occupied = %v, want scoped admission rejection", err)
+	}
+
+	f.mu.Lock()
+	adds, deletes := f.createCalls, len(f.controlQueuedDeletes)
+	// Simulate the owner clearing the provider queue.
+	f.queued = nil
+	f.mu.Unlock()
+	if adds != 1 || deletes != 0 {
+		t.Fatalf("provider adds=%d deletes=%d, want one add and no deletes", adds, deletes)
+	}
+	if _, err := svc.QueueDownload(t.Context(), other); !errors.Is(err, core.ErrDownloadQueued) {
+		t.Fatalf("other title after the provider queue was cleared = %v, want admitted", err)
+	}
+}

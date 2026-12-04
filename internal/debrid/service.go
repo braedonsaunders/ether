@@ -1732,6 +1732,8 @@ const queuedTTL = 6 * time.Hour
 // maxQueued bounds the queued-download memory (one entry per title).
 const maxQueued = 10_000
 
+const scopedQueuePrefix = "client-launch|"
+
 type queuedDownload struct {
 	hash, provider  string
 	providerName    string // display name, for messages
@@ -1746,6 +1748,9 @@ type queuedDownload struct {
 // queueKey identifies what a release is for (a movie, or one episode), so
 // one download is queued per title rather than one per candidate release.
 func queueKey(rel core.Release) string {
+	if rel.ScopedQueueKey != "" {
+		return scopedQueuePrefix + rel.ScopedQueueKey
+	}
 	ids := rel.TitleIDs
 	se := ""
 	if t := rel.Target; t != nil {
@@ -2009,6 +2014,12 @@ func (s *Service) QueueDownload(ctx context.Context, rel core.Release) ([]byte, 
 	if len(entries) == 0 {
 		return nil, ErrNoProvider
 	}
+	if rel.ScopedQueueKey != "" {
+		if rel.Size <= 0 || rel.Size > rel.ScopedQueueLimit || rel.FileCount > 8 || len(rel.TorrentFiles) > 8 {
+			return nil, core.ErrReleaseRejected
+		}
+		s.refreshScopedQueue(ctx, rel, entries)
+	}
 	key := queueKey(rel)
 	now := s.now()
 	s.queuedMu.Lock()
@@ -2023,6 +2034,16 @@ func (s *Service) QueueDownload(ctx context.Context, rel core.Release) ([]byte, 
 		if q, ok := s.queued[hkey]; ok && q.hash == hash && q.provider != "" && now.Sub(q.at) < queuedTTL {
 			s.queuedMu.Unlock()
 			return s.Acquire(ctx, rel) // follow the already-queued hash
+		}
+	}
+	if rel.ScopedQueueKey != "" {
+		// The scoped launch budget is shared across providers and viewers.
+		// Check under the same lock that claims the acquisition.
+		for key, q := range s.queued {
+			if strings.HasPrefix(key, scopedQueuePrefix) && now.Sub(q.at) < queuedTTL {
+				s.queuedMu.Unlock()
+				return nil, core.ErrScopedQueueBusy
+			}
 		}
 	}
 	// Claimed before the provider call, so concurrent plays of the title

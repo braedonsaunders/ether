@@ -17,7 +17,7 @@ func TestLaunchRetryRequiresScopedPreparingAndMatchesDevice(t *testing.T) {
 		Now:   func() time.Time { return now },
 		Check: func(context.Context, int64, string) (Access, error) { return Access{}, nil },
 		Open: func(context.Context, Access, Plan, string) (Resource, error) {
-			return Resource{}, &ResourceProblem{Status: http.StatusServiceUnavailable, Code: "preparing"}
+			return Resource{}, &ResourceProblem{Status: http.StatusServiceUnavailable, Code: SourceQueued}
 		},
 	}
 	plan := Plan{

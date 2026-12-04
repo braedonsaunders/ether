@@ -23,6 +23,7 @@ import (
 func materializedKey(item core.ItemRef, release clientlaunch.ReleaseSpec) string {
 	// The retry correlation ID does not change source bytes or identity.
 	release.CandidateRef = ""
+	release.Queue = nil
 	identity, _ := json.Marshal(release)
 	sum := sha256.Sum256(append([]byte(item.String()+"\x00"), identity...))
 	return fmt.Sprintf("client-release:%x", sum)
@@ -80,7 +81,7 @@ func (r *KindResolver) CachedLaunchRelease(library string, item core.ItemRef, re
 // MaterializeLaunchRelease acquires one selected release and admits its
 // exact payload to the existing media pool. The client ticket establishes
 // item visibility before calling this method.
-func (r *KindResolver) MaterializeLaunchRelease(ctx context.Context, library string, itemRef core.ItemRef, release clientlaunch.ReleaseSpec) (blobcache.Ref, error) {
+func (r *KindResolver) MaterializeLaunchRelease(ctx context.Context, library string, itemRef core.ItemRef, release clientlaunch.ReleaseSpec, allowQueue bool) (blobcache.Ref, error) {
 	if r == nil || r.blobs == nil || !release.Valid() || library == "" {
 		return "", core.ErrNotAvailable
 	}
@@ -108,12 +109,13 @@ func (r *KindResolver) MaterializeLaunchRelease(ctx context.Context, library str
 		return "", blobcache.ErrTooLarge
 	}
 	ctx = core.WithIndexerPurpose(ctx, core.IndexerPurposePlayback)
+	allowQueue = allowQueue && r.allowUncachedReleaseQueue(ctx) && (release.Queue == nil || release.Queue.Limit > 0)
 	source := selectedLaunchRelease(release)
 	if selector := release.FileSelector; selector != nil {
 		limits := r.mgr.SourceDataLimits(ctx, rec.PluginID)
 		source.MaxBytes = min(maxFetch, limits.FetchBytes)
 		deps.OpenReleaseSource = func(ctx context.Context, _ core.PlayableSource) (core.MediaSource, error) {
-			return r.openDeferredLaunchRelease(ctx, *source.Release, selector)
+			return r.openDeferredLaunchRelease(ctx, *source.Release, selector, itemRef.String(), release.Queue, allowQueue)
 		}
 		return cacheSelectedLaunchRelease(ctx, deps.Cache, materializedKey(itemRef, release), release.MaxBytes, func(ctx context.Context, source kindstream.ByteSource, limit int64) (io.ReadCloser, int64, error) {
 			return deferredLaunchPayload(ctx, source, selector, limits, limit)
@@ -137,7 +139,7 @@ func (r *KindResolver) MaterializeLaunchRelease(ctx context.Context, library str
 		}
 	}
 	return cacheSelectedLaunchRelease(ctx, deps.Cache, materializedKey(itemRef, release), release.MaxBytes, extract, func(ctx context.Context) (kindstream.ByteSource, error) {
-		media, err := r.openSingleSource(ctx, rec, lib, item, nil, source, r.allowUncachedReleaseQueue(ctx), nil, nil)
+		media, err := r.openSingleSource(ctx, rec, lib, item, nil, source, allowQueue, nil, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -145,15 +147,20 @@ func (r *KindResolver) MaterializeLaunchRelease(ctx context.Context, library str
 	})
 }
 
-func (r *KindResolver) openDeferredLaunchRelease(ctx context.Context, hint core.ReleaseHint, selector *core.ReleaseFileSelector) (core.MediaSource, error) {
+func (r *KindResolver) openDeferredLaunchRelease(ctx context.Context, hint core.ReleaseHint, selector *core.ReleaseFileSelector, item string, queue *clientlaunch.ReleaseQueue, allowQueue bool) (core.MediaSource, error) {
 	rel, err := releaseFromHint(hint, selector.Title)
 	if err != nil {
 		return nil, err
 	}
 	rel.Target = &core.ReleaseTarget{AllowNonVideo: true, MIME: "application/octet-stream", FileSelector: selector}
+	if queue != nil && queue.Limit > 0 {
+		rel.ScopedQueueKey = item
+		rel.ScopedQueueLimit = queue.Limit
+		rel.Size = queue.Size
+	}
 	media, err := r.openPreparedRelease(ctx, rel)
 	pending := errors.Is(err, core.ErrDownloadQueued) || errors.Is(err, core.ErrDebridAddPaced)
-	if !pending && !errors.Is(err, core.ErrNoMatchingReleaseFile) && errors.Is(err, core.ErrNotCached) && r.allowUncachedReleaseQueue(ctx) {
+	if !pending && !errors.Is(err, core.ErrNoMatchingReleaseFile) && errors.Is(err, core.ErrNotCached) && allowQueue {
 		media, err = r.openPreparedRelease(withReleaseQueueMode(ctx), rel)
 	}
 	if errors.Is(err, core.ErrDownloadQueued) || errors.Is(err, core.ErrDebridAddPaced) {

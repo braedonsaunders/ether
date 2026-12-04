@@ -199,6 +199,9 @@ var ErrDownloadRefused = fmt.Errorf("the debrid service did not take it to downl
 // repeated provider refusals; no download was submitted during the pause.
 var ErrDownloadPaused = fmt.Errorf("torrent adds are temporarily paused after provider refusals: %w", ErrDownloadRefused)
 
+// ErrScopedQueueBusy reserves provider capacity for unrelated downloads.
+var ErrScopedQueueBusy = errors.New("another client launch acquisition is pending")
+
 // ErrDownloadLimit is ErrDownloadRefused because the debrid account is at
 // its active-download limit (Real-Debrid too_many_active_downloads, TorBox
 // ACTIVE_LIMIT): no release of any title can start downloading for now.

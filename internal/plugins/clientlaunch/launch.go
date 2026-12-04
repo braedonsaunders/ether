@@ -57,18 +57,19 @@ type StorageSpec struct {
 }
 
 type Plan struct {
-	Companion    *CompanionSpec      `json:"companion"`
-	MenuActions  []MenuAction        `json:"menuActions"`
-	Modules      map[string]string   `json:"modules"`
-	Controller   *Controller         `json:"controller"`
-	PadDir       string              `json:"padDir"`
-	Descriptor   json.RawMessage     `json:"descriptor"`
-	Script       string              `json:"script"`
-	Resources    map[string]BlobSpec `json:"resources"`
-	Storage      []StorageSpec       `json:"storage"`
-	PrefetchOnly bool                `json:"prefetchOnly,omitempty"`
-	CacheOnly    bool                `json:"cacheOnly,omitempty"`
-	Resume       *ResumeSpec         `json:"resume,omitempty"`
+	Companion      *CompanionSpec      `json:"companion"`
+	MenuActions    []MenuAction        `json:"menuActions"`
+	Modules        map[string]string   `json:"modules"`
+	Controller     *Controller         `json:"controller"`
+	PadDir         string              `json:"padDir"`
+	Descriptor     json.RawMessage     `json:"descriptor"`
+	Script         string              `json:"script"`
+	Resources      map[string]BlobSpec `json:"resources"`
+	Storage        []StorageSpec       `json:"storage"`
+	PrefetchOnly   bool                `json:"prefetchOnly,omitempty"`
+	CacheOnly      bool                `json:"cacheOnly,omitempty"`
+	NoReleaseQueue bool                `json:"-"`
+	Resume         *ResumeSpec         `json:"resume,omitempty"`
 }
 
 type launchResponse struct {

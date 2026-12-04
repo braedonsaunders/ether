@@ -209,12 +209,13 @@ type namedMaterializeFixture struct {
 
 func (f namedMaterializeFixture) Name() string { return f.name }
 
-func TestCandidateRefDoesNotChangeMaterializedCacheIdentity(t *testing.T) {
+func TestLaunchQueuePolicyDoesNotChangeMaterializedCacheIdentity(t *testing.T) {
 	item := core.NewItemRef("example.plugin", "books", "example")
 	source := clientlaunch.ReleaseSpec{TorrentRef: "opaque", File: "payload.bin", MaxBytes: 64}
 	key := materializedKey(item, source)
 	source.CandidateRef = "attempt-1"
+	source.Queue = &clientlaunch.ReleaseQueue{}
 	if got := materializedKey(item, source); got != key {
-		t.Fatal("retry correlation displaced previously materialized bytes")
+		t.Fatal("queue policy or retry correlation displaced previously materialized bytes")
 	}
 }

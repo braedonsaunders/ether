@@ -148,6 +148,7 @@ func (s *surfaceClientLaunch) Launch(ctx context.Context, viewer *frontend.Viewe
 		return nil, 409, "runtime_unavailable", ""
 	}
 	if request.Retry != nil {
+		reply.Launch.NoReleaseQueue = true
 		for _, resource := range reply.Launch.Resources {
 			if resource.Release != nil && resource.Release.CandidateRef == previous.CandidateRef {
 				return nil, http.StatusConflict, "no_alternate_source", "No other matching release was found."
@@ -248,7 +249,7 @@ func (a *App) openLaunchResource(ctx context.Context, access clientlaunch.Access
 	var err error
 	switch {
 	case spec.Release != nil:
-		blob, openErr := a.openMaterializedLaunchRelease(ctx, access, *spec.Release, plan.CacheOnly)
+		blob, openErr := a.openMaterializedLaunchRelease(ctx, access, *spec.Release, plan.CacheOnly, plan.NoReleaseQueue)
 		if openErr != nil {
 			return clientlaunch.Resource{}, openErr
 		}

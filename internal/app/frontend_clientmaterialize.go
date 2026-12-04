@@ -32,7 +32,7 @@ func (a *App) warmLaunchPlan(ctx context.Context, libID core.LibraryID, item cor
 	}
 }
 
-func (a *App) openMaterializedLaunchRelease(ctx context.Context, access clientlaunch.Access, selected clientlaunch.ReleaseSpec, cacheOnly bool) (blobcache.ByteSource, error) {
+func (a *App) openMaterializedLaunchRelease(ctx context.Context, access clientlaunch.Access, selected clientlaunch.ReleaseSpec, cacheOnly, noQueue bool) (blobcache.ByteSource, error) {
 	ref, err := core.ParseItemRef(access.Item)
 	if err != nil || a.pluginsRT.blobcache == nil {
 		return nil, core.ErrNotFound
@@ -49,10 +49,22 @@ func (a *App) openMaterializedLaunchRelease(ctx context.Context, access clientla
 			Status: http.StatusConflict, Code: "play_required", Message: "Start playback to load this content.",
 		}
 	}
-	cached, err := kind.MaterializeLaunchRelease(ctx, access.LibraryKey, ref, selected)
+	cached, err := kind.MaterializeLaunchRelease(ctx, access.LibraryKey, ref, selected, !noQueue)
 	if err != nil {
 		var preparing *core.PreparingError
 		switch {
+		case errors.Is(err, core.ErrScopedQueueBusy):
+			return nil, &clientlaunch.ResourceProblem{
+				Status: http.StatusConflict, Code: "source_queue_busy", Message: "Another release is already downloading. Try again once it finishes.",
+			}
+		case noQueue && (errors.Is(err, core.ErrNotCached) || errors.Is(err, core.ErrDownloadQueued)):
+			return nil, &clientlaunch.ResourceProblem{
+				Status: http.StatusConflict, Code: "no_alternate_source", Message: "No ready alternate source is available. If the original release is queued, it can finish after you go back.",
+			}
+		case errors.As(err, &preparing) && core.DownloadQueuedDetail(err) != "":
+			return nil, &clientlaunch.ResourceProblem{
+				Status: http.StatusServiceUnavailable, Code: clientlaunch.SourceQueued, Message: "The configured source has queued the release behind active downloads.",
+			}
 		case errors.As(err, &preparing):
 			return nil, &clientlaunch.ResourceProblem{
 				Status: http.StatusServiceUnavailable, Code: "preparing", Message: "The configured source is preparing the release.",

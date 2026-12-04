@@ -17,6 +17,13 @@ var launchInfoHash = regexp.MustCompile(`^(?:[a-fA-F0-9]{40}|[a-fA-F0-9]{64})$`)
 
 // ReleaseSpec identifies one exact payload file or archive member. Indexer
 // references are opaque, and the client never receives this declaration.
+// ReleaseQueue bounds an uncached acquisition using indexer size metadata.
+// A zero limit permits only a ready release.
+type ReleaseQueue struct {
+	Size  int64 `json:"size,omitempty"`
+	Limit int64 `json:"limit,omitempty"`
+}
+
 type ReleaseSpec struct {
 	NZBRef                  string                    `json:"nzbRef,omitempty"`
 	TorrentRef              string                    `json:"torrentRef,omitempty"`
@@ -30,9 +37,14 @@ type ReleaseSpec struct {
 	ArchiveMemberName       string                    `json:"archiveMemberName,omitempty"`
 	FileSelector            *core.ReleaseFileSelector `json:"fileSelector,omitempty"`
 	CandidateRef            string                    `json:"candidateRef,omitempty"`
+	Queue                   *ReleaseQueue             `json:"queue,omitempty"`
 }
 
 func (s ReleaseSpec) Valid() bool {
+	if q := s.Queue; q != nil && (q.Size < 0 || q.Limit < 0 || q.Limit > s.MaxBytes ||
+		q.Limit > 0 && (q.Size == 0 || q.Size > q.Limit || s.FileSelector == nil)) {
+		return false
+	}
 	if s.CandidateRef != "" && !validReleaseRef(s.CandidateRef) {
 		return false
 	}

@@ -1952,7 +1952,8 @@ id?, payload?}`. Receivers accept only the message types for their direction.
   gesture and emits `ready` when startup completes.
 - After `init`, a player may emit `startupProgress` with `{phase}`, where
   `phase` is `loading` while assets are being loaded, `downloading` while
-  a scoped request is acquiring content, or `starting` while the runtime
+  a scoped request is acquiring content, `queued` when the source confirms
+  it is waiting behind active downloads, or `starting` while the runtime
   initializes. The embedder can show localized status until `ready`.
 - A player may emit `controls` with `{keyboard: [{code, key, label}]}`.
   Each `code` is a DOM KeyboardEvent code. The short plain-text `key` and
@@ -2111,6 +2112,15 @@ matches against the actual file list, and checks the contents of a selected
 archive if necessary. It returns `503 preparing` while a provider downloads
 and `409 no_matching_file` when the selection is absent or ambiguous.
 
+A release may declare `queue: {size, limit}` to bound its uncached torrent
+admission. A zero limit requires a ready release. A positive limit requires
+a deferred file selector, a positive indexer size no greater than the limit,
+and a limit no greater than `maxBytes`. If resolved metadata indicates a
+larger or multi-file release, Ether refuses the add. Ether deduplicates these
+admissions by the scoped item identity and keeps at most one outstanding
+scoped admission across providers in the running server. Further titles can
+use ready releases while that admission waits.
+
 On the first byte GET under a Play ticket, Ether materializes the selected
 payload into a quota-bound blob in the item's library, reusing existing
 cached bytes when available. Cancelling the request cancels the open or copy.
@@ -2124,7 +2134,8 @@ in the media cache returns `source_too_large`.
 
 A materialized release can declare an opaque `candidateRef`. Reusing that
 identifier for the same candidate does not alter its media cache key. If a
-scoped GET reported `503 preparing` for that candidate and the player reaches
+scoped GET reported HTTP 503 with `preparing` or `source_queued` for that
+candidate and the player reaches
 its download deadline, the player can reply to `init` with
 `source_download_timeout`. The embedder may make one new Play POST with
 `retry: {ticket, reason: "source_download_timeout"}`, using the 48-character
@@ -2134,8 +2145,11 @@ with any further preparation polls for this one attempt.
 Ether checks the previous ticket's lifetime, viewer, authenticated device
 and title and admits one logical retry per ticket. The plugin receives only
 `previousAttempt: {candidateRef, reason}` on its resolve and preparation
-routes. It excludes the failed candidate and can select another. A retry
-that cannot select a different source returns an actionable error. The
+routes. It excludes the previous candidate and can select a ready alternate.
+The replacement ticket cannot enqueue another uncached acquisition. This
+leaves a previously accepted download under the source provider’s control
+when the player leaves. A retry with no ready alternate returns an actionable
+error. The
 replacement launch keeps the title identity and declares compatibility for
 the newly selected content, so older checkpoints remain available when
 compatible.
