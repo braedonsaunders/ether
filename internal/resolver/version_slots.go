@@ -959,7 +959,7 @@ func (s *Service) resolveVersionSlot(ctx context.Context, p slotResolveParams) (
 			rescueReq := *p.req
 			rescueReq.Prefer = ""
 			var err error
-			cands, results, _, err = s.rescueCandidates(ctx, rescueReq, p.sreq, p.profile, results, p.trace, p.pinID)
+			cands, results, _, err = s.rescueCandidates(ctx, rescueReq, p.sreq, p.profile, results, p.trace, p.pinID, "slot-no-ranked-candidates")
 			if err != nil {
 				p.trace.Err = err.Error()
 				return nil, err
@@ -1203,7 +1203,7 @@ func (s *Service) resolveVersionSlot(ctx context.Context, p slotResolveParams) (
 	if !rescueTried && p.searchErr == nil && ctx.Err() == nil && !speculative {
 		rescueReq := *p.req
 		rescueReq.Prefer = ""
-		rescueCands, updatedResults, _, rerr := s.rescueCandidates(ctx, rescueReq, p.sreq, slotProfile, results, p.trace, p.pinID)
+		rescueCands, updatedResults, _, rerr := s.rescueCandidates(ctx, rescueReq, p.sreq, slotProfile, results, p.trace, p.pinID, "slot-no-accepted-primary")
 		results = updatedResults
 		if rerr == nil && len(rescueCands) > 0 {
 			rescueCands = slotCandidates(rescueCands)

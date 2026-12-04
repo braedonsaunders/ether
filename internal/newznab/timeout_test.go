@@ -499,6 +499,43 @@ func testSearchRescueBudget(t *testing.T, inherited bool) {
 	})
 }
 
+func TestSearchRescueKeepsCompletedQueryAtDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, log := core.WithSearchLog(t.Context())
+		ctx, coverage := core.WithSearchCoverage(ctx)
+		ctx, cancel := context.WithTimeout(ctx, time.Second)
+		defer cancel()
+		c := budgetClient(10*time.Second, func(r *http.Request) (*http.Response, error) {
+			switch q := r.URL.Query(); {
+			case q.Get("t") == "caps":
+				return budgetResponse(budgetCaps), nil
+			case q.Get("q") == "Dune":
+				time.Sleep(10 * time.Millisecond)
+				return budgetResponse(`<rss><channel><item><title>Dune.2021.1080p.BluRay.x264</title>
+					<guid>quick</guid><link>http://127.0.0.1:18001/nzb/quick</link></item></channel></rss>`), nil
+			default:
+				<-r.Context().Done()
+				return nil, r.Context().Err()
+			}
+		})
+		req := budgetReq
+		req.AlternativeTitles = []string{"Dune Part One"}
+		results, err := c.SearchRescue(ctx, req)
+		if err != nil || len(results) == 0 || !coverage.Incomplete() {
+			t.Fatalf("partial rescue got %v, %v, incomplete=%t", results, err, coverage.Incomplete())
+		}
+		var completed, canceled bool
+		queries, _ := log.Queries()
+		for _, q := range queries {
+			completed = completed || q.Rescue && q.Duration > 0 && q.Results > 0
+			canceled = canceled || q.Rescue && q.Duration > 0 && q.Err != ""
+		}
+		if !completed || !canceled {
+			t.Fatalf("expected timed entries for successful and canceled queries: %+v", queries)
+		}
+	})
+}
+
 // delayedBudgetDeadline exposes the governing deadline while its cancellation
 // is still pending, as can happen when the context timer callback is delayed.
 type delayedBudgetDeadline struct {

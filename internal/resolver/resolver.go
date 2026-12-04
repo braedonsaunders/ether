@@ -196,6 +196,8 @@ type Trace struct {
 	Winner                    string           `json:"winner,omitempty"` // release id
 	Err                       string           `json:"err,omitempty"`
 	SearchDuration            time.Duration    `json:"searchDuration"`
+	RescueTrigger             string           `json:"rescueTrigger,omitempty"`
+	RescueDuration            time.Duration    `json:"rescueDuration,omitempty"`
 	SourcePreparationDuration time.Duration    `json:"sourcePreparationDuration"`
 	TotalDuration             time.Duration    `json:"totalDuration"`
 	// Failover marks a resolution that excluded already-tried releases.
@@ -1142,6 +1144,7 @@ func (s *Service) resolve(ctx context.Context, req core.ResolveRequest, profile 
 		trace.UserID = req.User.ID
 	}
 	var choiceReason string
+	optimisticPick := false
 	requestedPreference, preferredOnly := req.Prefer, req.PreferredOnly
 	trace.Limits = &TraceLimits{ProfileMinHeight: profile.MinHeight, ProfileMaxHeight: profile.MaxHeight, ProfileConfiguredMaxHeight: traceConfiguredMaxHeight(profile), ClientMaxHeight: req.Client.MaxHeight, ClientMaxBitrateKbps: req.Client.MaxBitrateKbps, AllowHDR: profile.AllowHDR, AllowDolbyVision: profile.AllowDolbyVision}
 	if debuggate.Enabled(ctx, s.logger()) {
@@ -1175,7 +1178,7 @@ func (s *Service) resolve(ctx context.Context, req core.ResolveRequest, profile 
 			// short handoff just as we do for a speculative warm-up; the reuse
 			// path re-ranks it under the current owner/client rules before use.
 			if shareWarmPick && ctx.Err() == nil && (warming || playbackSearch(ctx)) {
-				s.rememberWarmPick(warmKey, resolved, trace.Unverified)
+				s.rememberWarmPick(warmKey, resolved, trace.Unverified, optimisticPick)
 			}
 		}
 		if !core.IsSpeculative(ctx) && !channelAvailabilityCheck(ctx) {
@@ -1370,6 +1373,22 @@ func (s *Service) resolve(ctx context.Context, req core.ResolveRequest, profile 
 				selector, slotRelease = req.Prefer, res.Release.ID
 			}
 			s.RefillSearchCache(t)
+			return res, nil
+		}
+	}
+
+	if !retry && !forgotten && pin == nil && showVC == nil && titleVC == nil && !preferLocal &&
+		playbackSearch(ctx) && core.IsAutoVersionSelector(req.Prefer) && !req.PreferredOnly &&
+		!req.Client.Download && req.Client.BroadcastBitrateKbps == 0 && !core.DiscNavigation(ctx) && !channelAvailabilityCheck(ctx) {
+		pick := recentWarmPick{}
+		if key, ok := playPickKey(req); ok {
+			pick = s.peekWarmPick(key)
+		}
+		if res := s.reuseVerifiedPlay(ctx, req, sreq, profile, prepared, pick, &trace); res != nil {
+			optimisticPick = pick.optimistic
+			if req.Prefer != "" {
+				selector, slotRelease = req.Prefer, res.Release.ID
+			}
 			return res, nil
 		}
 	}
@@ -1700,7 +1719,7 @@ func (s *Service) resolve(ctx context.Context, req core.ResolveRequest, profile 
 	} else if len(cands) == 0 && searchErr == nil && ctx.Err() == nil {
 		rescueTried = true
 		var rejected bool
-		cands, results, rejected, err = s.rescueCandidates(ctx, req, sreq, profile, results, &trace, pinID)
+		cands, results, rejected, err = s.rescueCandidates(ctx, req, sreq, profile, results, &trace, pinID, "no-ranked-candidates")
 		clientRejected = clientRejected || rejected
 		if err != nil {
 			trace.Err = err.Error()
@@ -1867,6 +1886,7 @@ func (s *Service) resolve(ctx context.Context, req core.ResolveRequest, profile 
 				trace.Winner = winner.rel.ID
 				trace.Candidates[winner.trace].Reason = "optimistic start: health check pending"
 				if core.PlaybackAudioSearch(ctx) == nil {
+					optimisticPick = true
 					s.optimisticCheck(winner.rel, nzb)
 				}
 				return s.resolution(t.Key, cands, 0, nzb, &trace), nil
@@ -1930,7 +1950,7 @@ func (s *Service) resolve(ctx context.Context, req core.ResolveRequest, profile 
 		rescueSkipped = true
 		core.NoteSearchIncomplete(ctx)
 	} else if !rescueTried && searchErr == nil && ctx.Err() == nil {
-		rescueCands, updatedResults, rejected, rerr := s.rescueCandidates(ctx, req, sreq, profile, results, &trace, pinID)
+		rescueCands, updatedResults, rejected, rerr := s.rescueCandidates(ctx, req, sreq, profile, results, &trace, pinID, "no-accepted-primary")
 		results = updatedResults
 		clientRejected = clientRejected || rejected
 		if rerr != nil {
@@ -2189,23 +2209,28 @@ func (s *Service) searchRescue(ctx context.Context, req core.SearchRequest) ([]c
 		}
 		return results, "cache"
 	}
-	rctx, coverage := core.WithSearchCoverage(ctx)
+	if ctx.Err() != nil {
+		core.NoteSearchIncomplete(ctx)
+		return nil, "budget-exhausted"
+	}
+	rctx, coverage := core.WithSearchCoverage(core.WithSearchRescue(ctx))
 	rctx, gather, owner := core.WithSearchGather(rctx)
 	core.NotePrivateHashes(rctx, prior)
 	results, err := rs.SearchRescue(rctx, req)
-	if coverage.Incomplete() {
+	if coverage.Incomplete() || rctx.Err() != nil || err != nil {
 		// An indexer was paused or did not answer: whatever came back
 		// neither proves absence nor stands as the fleet's answer.
 		core.NoteSearchIncomplete(ctx)
 	}
-	if err != nil {
-		// A rescue that failed outright did not ask every indexer.
-		core.NoteSearchIncomplete(ctx)
-		return nil, ""
-	}
 	results = s.normalizeSearchResults(req, results)
-	if owner {
+	if rctx.Err() != nil {
+		gather.MarkIncomplete()
+	}
+	if owner && (err == nil || len(results) > 0) {
 		s.finishSearch(rctx, req, results, gather)
+	}
+	if rctx.Err() != nil || err != nil {
+		return results, "live-partial"
 	}
 	if coverage.Incomplete() {
 		return results, "live-complete"

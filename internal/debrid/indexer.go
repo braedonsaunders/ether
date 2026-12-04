@@ -618,7 +618,7 @@ func (x *Indexer) SearchRescue(ctx context.Context, req core.SearchRequest) ([]c
 	} else {
 		results, err = rs.SearchRescue(ctx, req)
 	}
-	if err != nil || len(results) == 0 {
+	if len(results) == 0 {
 		return results, err
 	}
 	core.NotePrivate(ctx, results)
@@ -643,7 +643,7 @@ func (x *Indexer) SearchRescue(ctx context.Context, req core.SearchRequest) ([]c
 		out = append(out, r)
 	}
 	if len(torrents) == 0 {
-		return out, nil
+		return out, err
 	}
 	var cached map[string]bool
 	if early != nil {
@@ -667,7 +667,7 @@ func (x *Indexer) SearchRescue(ctx context.Context, req core.SearchRequest) ([]c
 		x.FinishSearch(ctx, req, kept, gather)
 	}
 	x.rankAvailability(kept, cached)
-	return kept, nil
+	return kept, err
 }
 
 // FinishSearch is the search-time cache-hint ask for one completed logical

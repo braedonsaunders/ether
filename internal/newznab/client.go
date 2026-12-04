@@ -1591,7 +1591,13 @@ func budgetSkipReason(err error) string {
 }
 
 // doSearch caches each exact wire query across title, rescue and plugin paths.
-func (c *Client) doSearch(ctx context.Context, params url.Values, id config.Identity, media config.IdentityMediaType) ([]core.Release, error) {
+func (c *Client) doSearch(ctx context.Context, params url.Values, id config.Identity, media config.IdentityMediaType) (results []core.Release, err error) {
+	if core.SearchIsRescue(ctx) {
+		started := time.Now()
+		defer func() {
+			c.noteQuery(ctx, params.Get("t"), params.Get("q"), params, len(results), err, time.Since(started))
+		}()
+	}
 	if !hasTitleQuery(params) {
 		if core.IndexerPurpose(ctx) != core.IndexerPurposeFeed {
 			return nil, fmt.Errorf("newznab: search request has no usable identifiers")
@@ -1745,7 +1751,9 @@ func (c *Client) requestSearch(ctx context.Context, params url.Values, id config
 			At:              now,
 		})
 	}
-	c.noteQuery(ctx, params.Get("t"), params.Get("q"), params, len(out), err)
+	if !core.SearchIsRescue(ctx) {
+		c.noteQuery(ctx, params.Get("t"), params.Get("q"), params, len(out), err, time.Since(started))
+	}
 	if httpStatus != nil {
 		logAttrs := []any{
 			"purpose", usagePurpose(ctx),
@@ -1824,7 +1832,7 @@ func (c *Client) Search(ctx context.Context, req core.SearchRequest) ([]core.Rel
 				c.logger().Debug("newznab search cache hit", append([]any{"purpose", usagePurpose(ctx), "results", len(cached)}, safeRequestLogAttrs(req)...)...)
 			}
 			c.emit(Event{Kind: "cache", Purpose: usagePurpose(ctx), Success: true, Cached: true, Results: len(cached)})
-			c.noteQuery(ctx, "cache", req.Title, nil, len(cached), nil)
+			c.noteQuery(ctx, "cache", req.Title, nil, len(cached), nil, 0)
 			return cached, nil
 		}
 		if speculative {
@@ -2316,7 +2324,7 @@ func (c *Client) SearchRescue(ctx context.Context, req core.SearchRequest) ([]co
 			c.logger().Debug("newznab rescue cache hit", append([]any{"purpose", usagePurpose(ctx), "results", len(cached)}, safeRequestLogAttrs(req)...)...)
 		}
 		c.emit(Event{Kind: "cache", Purpose: usagePurpose(ctx), Success: true, Cached: true, Results: len(cached)})
-		c.noteQuery(ctx, "cache", req.Title, nil, len(cached), nil)
+		c.noteQuery(ctx, "cache", req.Title, nil, len(cached), nil, 0)
 		return cached, nil
 	}
 	// The drawer's pack search reads a season lookup's answer like its
@@ -2383,14 +2391,14 @@ func (c *Client) SearchRescue(ctx context.Context, req core.SearchRequest) ([]co
 				alt := req
 				alt.Title, alt.OriginalTitle = req.OriginalTitle, ""
 				if err := run(alt); err != nil {
-					return nil, err
+					return merged, err
 				}
 			}
 			for _, altTitle := range rescueAlternativeTitles(req, queryTitles(req))[:min(1, len(rescueAlternativeTitles(req, queryTitles(req))))] {
 				alt := req
 				alt.Title, alt.OriginalTitle = altTitle, ""
 				if err := run(alt); err != nil {
-					return nil, err
+					return merged, err
 				}
 			}
 		}
@@ -2399,13 +2407,13 @@ func (c *Client) SearchRescue(ctx context.Context, req core.SearchRequest) ([]co
 				tvdbPack := req
 				tvdbPack.Season, tvdbPack.Episode = req.CourTVDBSeason, 0
 				if err := run(tvdbPack); err != nil {
-					return nil, err
+					return merged, err
 				}
 			}
 			packReq := req
 			packReq.Episode = 0
 			if err := run(packReq); err != nil {
-				return nil, err
+				return merged, err
 			}
 		}
 		if len(merged) == 0 && firstErr != nil {
@@ -2447,7 +2455,7 @@ func (c *Client) SearchRescue(ctx context.Context, req core.SearchRequest) ([]co
 	if !backgroundSearch(ctx) && c.Config().DailyLimit == 0 {
 		for base := 0; base < len(attempts); {
 			if err := ctx.Err(); err != nil {
-				return nil, err
+				return merged, err
 			}
 			width := c.searchBreaker(ctx).burstLimit(len(attempts))
 			end := min(base+width, len(attempts))
@@ -2504,7 +2512,7 @@ func (c *Client) SearchRescue(ctx context.Context, req core.SearchRequest) ([]co
 	} else {
 		for _, p := range attempts {
 			if err := ctx.Err(); err != nil {
-				return nil, err
+				return merged, err
 			}
 			res, err := c.doSearch(ctx, p, id, media)
 			if err == nil && unfiltered {
@@ -2539,10 +2547,13 @@ func (c *Client) SearchRescue(ctx context.Context, req core.SearchRequest) ([]co
 			}
 		}
 	}
-	if len(merged) == 0 && firstErr != nil {
-		return nil, firstErr
+	if firstErr == nil {
+		firstErr = ctx.Err()
 	}
 	if firstErr != nil {
+		if len(merged) == 0 {
+			return nil, firstErr
+		}
 		core.NoteSearchIncomplete(ctx)
 	} else {
 		c.cachePut(ctx, key, merged)
@@ -2933,6 +2944,7 @@ func (c *Client) backend() (Backend, error) {
 // stopped by budget); callers must not cache an incomplete answer and the
 // caller's fleet search coverage is marked incomplete.
 func (c *Client) backendSearch(ctx context.Context, req core.SearchRequest) ([]core.Release, bool, error) {
+	started := time.Now()
 	b, err := c.backend()
 	if err != nil {
 		return nil, false, err
@@ -2953,7 +2965,7 @@ func (c *Client) backendSearch(ctx context.Context, req core.SearchRequest) ([]c
 	if req.Episode > 0 {
 		params.Set("ep", strconv.Itoa(req.Episode))
 	}
-	c.noteQuery(ctx, "source", req.Title, params, len(rels), err)
+	c.noteQuery(ctx, "source", req.Title, params, len(rels), err, time.Since(started))
 	return rels, incomplete, err
 }
 
@@ -3292,8 +3304,8 @@ func kindLabel(cfg config.Indexer) string {
 }
 
 // noteQuery adds one indexer request to the resolution's query log.
-func (c *Client) noteQuery(ctx context.Context, mode, query string, params url.Values, results int, err error) {
-	q := core.SearchQuery{Indexer: c.Name(), IndexerKind: kindLabel(c.Config()), Mode: mode, Query: query, Results: results}
+func (c *Client) noteQuery(ctx context.Context, mode, query string, params url.Values, results int, err error, duration time.Duration) {
+	q := core.SearchQuery{Indexer: c.Name(), IndexerKind: kindLabel(c.Config()), Mode: mode, Query: query, Results: results, Duration: duration}
 	if params != nil {
 		q.Season, q.Episode = params.Get("season"), params.Get("ep")
 		var ids []string
