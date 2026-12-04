@@ -594,6 +594,9 @@ type Host struct {
 	// stream exists. Nil keeps the caller's own fallback.
 	PickAudio func(MediaInfo, []string) int
 	Log       *slog.Logger
+	// LogEnabled reports whether the configured sink accepts this level.
+	// Diagnostic buffers can accept DEBUG independently of that sink.
+	LogEnabled func(context.Context, slog.Level) bool
 	// ViewerPortalURL returns a reachable owner-selected viewer portal URL for this client.
 	ViewerPortalURL func(context.Context, *http.Request) (string, error)
 	// SecureOrigins returns trusted published HTTPS base origins, preferred first.

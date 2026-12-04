@@ -29,6 +29,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/authhdr"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/reqmemo"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/requestlog"
 	"github.com/braedonsaunders/ether/internal/webclient"
 )
 
@@ -1365,8 +1366,29 @@ func (i *instance) requestCapabilitiesFor(r *http.Request, v *frontend.Viewer, p
 func (i *instance) serveMedia(w http.ResponseWriter, r *http.Request) {
 	rest := strings.TrimPrefix(r.URL.Path, "/sessions/media/")
 	id, tail, ok := strings.Cut(rest, "/")
+	log := slog.Default()
+	var sessionID, clientID string
+	logEnabled := i.host.LogEnabled
+	if logEnabled == nil {
+		logEnabled = log.Enabled
+	}
+	if logEnabled(r.Context(), slog.LevelDebug) {
+		recorder := mediaRequestRecorders.Get().(*requestlog.Recorder)
+		recorder.ResponseWriter = w
+		w = recorder
+		start := time.Now()
+		defer func() {
+			defer func() {
+				*recorder = requestlog.Recorder{}
+				mediaRequestRecorders.Put(recorder)
+			}()
+			logMediaRequest(log, r, recorder, start, tail, sessionID, clientID)
+		}()
+	}
 	if grant, resource, found := strings.Cut(tail, "/"); found && strings.HasPrefix(resource, "disc/") {
-		i.serveDiscMedia(w, r, id, grant)
+		if device, found := i.serveDiscMedia(w, r, id, grant); found {
+			sessionID, clientID = id, device
+		}
 		return
 	}
 	i.mu.Lock()
@@ -1381,6 +1403,7 @@ func (i *instance) serveMedia(w http.ResponseWriter, r *http.Request) {
 	ended := !s.ended.IsZero() || (!s.previewExpires.IsZero() && !s.previewExpires.After(time.Now()))
 	scope, deviceID := s.scope, s.device
 	s.mu.Unlock()
+	sessionID, clientID = id, deviceID
 	if ended {
 		http.NotFound(w, r)
 		return

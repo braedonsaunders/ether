@@ -44,6 +44,7 @@ type DiscSessionRequest struct {
 	// revision. It is not accepted from the wire and the prepared binding
 	// replaces it with the detected engine format.
 	FormatHint DiscFormat `json:"-"`
+	ClientID   string     `json:"-"`
 	// StartTitle is set only when an HDMV session transfers control to a
 	// numbered BD-J title. It is never accepted from the wire.
 	StartTitle *uint16 `json:"-"`

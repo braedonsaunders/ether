@@ -66,6 +66,7 @@ func (i *instance) newDiscSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	dev := requestDevice(r)
+	req.ClientID = dev.ID
 	// Reuse the inline or negotiated Vela client profile when available so disc
 	// playback inherits HEVC/HDR/resolution/bitrate capabilities and adaptive
 	// HLS support, falling back to the shared Vela HLS baseline when cold.
@@ -596,17 +597,18 @@ func isDiscTVPlatform(platform string) bool {
 	}
 }
 
-func (i *instance) serveDiscMedia(w http.ResponseWriter, r *http.Request, id, grant string) {
+func (i *instance) serveDiscMedia(w http.ResponseWriter, r *http.Request, id, grant string) (string, bool) {
 	if i.discs == nil || (r.Method != http.MethodGet && r.Method != http.MethodHead) {
 		http.NotFound(w, r)
-		return
+		return "", false
 	}
-	h, err := i.discs.Stream(r.Context(), id, grant)
+	h, clientID, err := i.discs.Stream(r.Context(), id, grant)
 	if err != nil {
 		http.NotFound(w, r)
-		return
+		return "", false
 	}
 	http.StripPrefix("/sessions/media/"+id+"/"+grant+"/disc", h).ServeHTTP(w, r)
+	return clientID, true
 }
 
 func (i *instance) projectDisc(result object, viewer int64, item frontend.RatingKey) {

@@ -860,21 +860,21 @@ func (s *Service) mountStream(ss *session, h http.Handler) (string, error) {
 	return fmt.Sprintf("/sessions/media/%s/%s/disc/", ss.id, s.signature(ss.id, "stream")), nil
 }
 
-func (s *Service) Stream(ctx context.Context, id, sig string) (http.Handler, error) {
+func (s *Service) Stream(ctx context.Context, id, sig string) (http.Handler, string, error) {
 	if !hmac.Equal([]byte(sig), []byte(s.signature(id, "stream"))) {
-		return nil, ErrNotFound
+		return nil, "", ErrNotFound
 	}
 	s.mu.Lock()
 	ss := s.sessions[id]
 	s.mu.Unlock()
 	if ss == nil || ss.ctx.Err() != nil {
-		return nil, ErrNotFound
+		return nil, "", ErrNotFound
 	}
 	ss.assetsMu.Lock()
 	h, check := ss.stream, ss.mediaAccess
 	ss.assetsMu.Unlock()
 	if h == nil || (check != nil && check(ctx) != nil) || ss.ctx.Err() != nil {
-		return nil, ErrNotFound
+		return nil, "", ErrNotFound
 	}
-	return h, nil
+	return h, ss.request.ClientID, nil
 }
