@@ -985,16 +985,9 @@ func (s *Session) startRunWithDemandLocked(ctx context.Context, seg int, bigProb
 		if proc != nil {
 			s.reapUnpublishedLocked(r, proc)
 		} else {
+			r.removeMuxOutput()
 			r.watchWork.finish()
 			r.stopWork.finish()
-		}
-		if err != nil || proc == nil {
-			if dr != nil {
-				_ = os.RemoveAll(dr.dir)
-			}
-			if cr != nil {
-				_ = os.RemoveAll(cr.dir)
-			}
 		}
 		if ownershipErr != nil {
 			return ownershipErr
@@ -1151,6 +1144,7 @@ func (s *Session) reapUnpublishedLocked(r *run, proc Process) {
 		defer r.watchWork.finish()
 		defer s.watchers.Done()
 		<-proc.Done()
+		r.removeMuxOutput()
 	}()
 	go func() {
 		defer r.stopWork.finish()

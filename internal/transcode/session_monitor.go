@@ -171,12 +171,7 @@ func (s *Session) watch(r *run) {
 			if obsolete && r.spec.SoftSubtitlePath != "" {
 				s.removals.remove(r.spec.SoftSubtitlePath)
 			}
-			if r.dash != nil {
-				_ = os.RemoveAll(r.dash.dir)
-			}
-			if r.chunks != nil {
-				_ = os.RemoveAll(r.chunks.dir)
-			}
+			r.removeMuxOutput()
 			return
 		case <-t.C:
 			collect(false)
@@ -194,6 +189,15 @@ func (s *Session) watch(r *run) {
 			}
 			s.removals.retry()
 		}
+	}
+}
+
+func (r *run) removeMuxOutput() {
+	if r.dash != nil {
+		_ = os.RemoveAll(r.dash.dir)
+	}
+	if r.chunks != nil {
+		_ = os.RemoveAll(r.chunks.dir)
 	}
 }
 

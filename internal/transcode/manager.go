@@ -296,6 +296,7 @@ type Manager struct {
 	encoderTimeout    time.Duration
 	encoderRemove     func(string) error
 	reaperDone        chan struct{}
+	shutdownWorkers   chan struct{}
 
 	log     *slog.Logger
 	opts    options
@@ -1882,8 +1883,18 @@ func (m *Manager) reapIdle(now time.Time) {
 	}
 }
 
-// Close stops every session and the reaper.
+const managerShutdownBudget = time.Minute
+
+// Close stops every session and the reaper. A pending result leaves the
+// retirement workers responsible for any processes and output still draining.
 func (m *Manager) Close() error {
+	budget := managerShutdownBudget
+	if m.encoderTimeout > 0 {
+		budget = m.encoderTimeout
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), budget)
+	defer cancel()
+
 	m.mu.Lock()
 	if !m.closed {
 		m.closed = true
@@ -1897,10 +1908,17 @@ func (m *Manager) Close() error {
 			}
 		}
 	}
-	https := make([]*httpSession, 0, len(m.httpSessions))
-	for _, h := range m.httpSessions {
-		https = append(https, h)
+	if m.shutdownWorkers == nil {
+		m.shutdownWorkers = make(chan struct{})
+		var legacyHTTP []*httpSession
+		for _, h := range m.httpSessions {
+			if h.life == nil {
+				legacyHTTP = append(legacyHTTP, h)
+			}
+		}
+		go m.drainShutdownWorkers(m.shutdownWorkers, legacyHTTP)
 	}
+	workersDone := m.shutdownWorkers
 	lives := make([]*encoderLifetime, 0, len(m.encoders))
 	for life := range m.encoders {
 		lives = append(lives, life)
@@ -1911,21 +1929,10 @@ func (m *Manager) Close() error {
 		setupDone = m.rtxSetup.done
 	}
 	m.mu.Unlock()
-	if m.vaapiSpeed != nil {
-		m.vaapiSpeed.close()
-	}
-	if cache, ok := m.feat.decode.(*decodeProbeCache); ok {
-		cache.close()
-	}
-	textCueDone := m.textCues.close()
-	for _, h := range https {
-		_ = h.Close()
-	}
 	for _, life := range lives {
 		life.seal()
 	}
-	timer := time.NewTimer(m.encoderWait())
-	defer timer.Stop()
+	textCueDone := m.textCues.close()
 	var err error
 	wait := func(done <-chan struct{}) bool {
 		if done == nil {
@@ -1934,22 +1941,56 @@ func (m *Manager) Close() error {
 		select {
 		case <-done:
 			return true
-		case <-timer.C:
-			return false
+		case <-ctx.Done():
+			select {
+			case <-done:
+				return true
+			default:
+				return false
+			}
 		}
 	}
+	pending := 0
 	for _, life := range lives {
 		if !wait(life.done) {
-			return errors.Join(err, core.ErrEncoderPending)
+			pending++
+			continue
 		}
 		err = errors.Join(err, life.legacyResult())
 	}
-	continuousDone := make(chan struct{})
-	go func() { m.continuousWG.Wait(); close(continuousDone) }()
-	if !wait(continuousDone) || !wait(reaperDone) || !wait(setupDone) || !wait(textCueDone) {
-		return errors.Join(err, core.ErrEncoderPending)
+	if pending != 0 {
+		err = errors.Join(err, fmt.Errorf("%d encoder lifetimes: %w", pending, core.ErrEncoderPending))
+	}
+	for _, task := range []struct {
+		name string
+		done <-chan struct{}
+	}{
+		{"process and probe workers", workersDone},
+		{"session reaper", reaperDone},
+		{"RTX setup", setupDone},
+		{"subtitle cue worker", textCueDone},
+	} {
+		if !wait(task.done) {
+			err = errors.Join(err, fmt.Errorf("%s: %w", task.name, core.ErrEncoderPending))
+		}
 	}
 	return err
+}
+
+func (m *Manager) drainShutdownWorkers(done chan struct{}, legacyHTTP []*httpSession) {
+	defer close(done)
+	var workers sync.WaitGroup
+	if m.vaapiSpeed != nil {
+		workers.Go(m.vaapiSpeed.close)
+	}
+	if cache, ok := m.feat.decode.(*decodeProbeCache); ok {
+		workers.Go(cache.close)
+	}
+	for _, h := range legacyHTTP {
+		workers.Go(func() { _ = h.Close() })
+	}
+	m.continuousWG.Wait()
+	workers.Wait()
 }
 
 // ExtractSubtitle writes an embedded text subtitle stream as WebVTT. It

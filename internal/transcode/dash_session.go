@@ -275,6 +275,15 @@ const (
 // into numbered segments and publishes those. exited is true for the final
 // pass after ffmpeg exited.
 func (s *Session) collectDASH(r *run, exited bool) {
+	var retiring <-chan struct{}
+	if s.encoder != nil {
+		retiring = s.encoder.cancel
+	}
+	select {
+	case <-retiring:
+		return
+	default:
+	}
 	s.mu.Lock()
 	skip := s.closed || (r.stopped && s.cur != r)
 	stopped := r.stopped
@@ -333,6 +342,11 @@ func (s *Session) collectDASH(r *run, exited bool) {
 		}
 		tr.drained = false
 		for consumed := 0; ; consumed++ {
+			select {
+			case <-retiring:
+				return
+			default:
+			}
 			if !exited {
 				if consumed >= dashCollectMaxChunks {
 					break
@@ -416,6 +430,11 @@ func (s *Session) collectDASH(r *run, exited bool) {
 	}
 	// Assemble segment files outside the lock.
 	for i := range segs {
+		select {
+		case <-retiring:
+			return
+		default:
+		}
 		sp := &segs[i]
 		if sp.out.alias >= 0 {
 			continue
