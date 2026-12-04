@@ -442,16 +442,14 @@ export function createPagesMock(deps: Deps) {
       scope: extra.scope ?? {},
       name: extra.name,
       look: extra.look ?? {},
-      placement: extra.placement ?? { mode: "show", audience: { mode: "everyone" } },
+      placement: extra.placement ?? { mode: "auto", audience: { mode: "everyone" } },
     });
     if (key === "home") {
       const kid = deps.viewers().find((v) => v.id === KID);
       const col = deps.collections()[0];
       return {
         key,
-        mode: "personalized",
         length: { rows: 9 },
-        picks: true,
         rows: [
           row("continue", {
             placement: { mode: "pinned", position: 1, audience: { mode: "everyone" } },
@@ -468,7 +466,7 @@ export function createPagesMock(deps: Deps) {
           row("new", {
             source: { kind: "new", params: { by: "released" } },
             scope: { libraries: [1, 2], perLibrary: true },
-            placement: { mode: "show", audience: { mode: "everyone" } },
+            placement: { mode: "auto", audience: { mode: "everyone" } },
           }),
           row("because-you-watched", {
             placement: { mode: "auto", audience: { mode: "everyone" } },
@@ -480,7 +478,7 @@ export function createPagesMock(deps: Deps) {
                   scope: { libraries: [1] },
                   look: { style: "wide" },
                   placement: {
-                    mode: "show",
+                    mode: "auto",
                     when: { days: [5, 6], dayparts: ["evening", "late"] },
                     audience: kid ? { mode: "only", viewers: [kid.id] } : { mode: "everyone" },
                   },
@@ -497,7 +495,6 @@ export function createPagesMock(deps: Deps) {
               audience: { mode: "everyone" },
             },
           }),
-          row("by-decade", { placement: { mode: "hide", audience: { mode: "everyone" } } }),
         ],
         variants: kid
           ? [
@@ -514,9 +511,7 @@ export function createPagesMock(deps: Deps) {
     if (lib && (lib.experience === "listen" || lib.plugin)) {
       return {
         key,
-        mode: "curated",
         length: {},
-        picks: false,
         rows: [
           row("continue", { look: { style: lib.experience === "listen" ? "tiles" : "" } }),
           row("shelf", { source: { kind: "shelf", params: { shelf: "new" } } }),
@@ -535,9 +530,7 @@ export function createPagesMock(deps: Deps) {
     }
     return {
       key,
-      mode: "personalized",
       length: { rows: 8 },
-      picks: true,
       rows: [
         row("recently-added", {
           placement: { mode: "pinned", position: 1, audience: { mode: "everyone" } },
@@ -572,7 +565,7 @@ export function createPagesMock(deps: Deps) {
         .map((v) => ({
           id: v.viewer,
           name: names.get(v.viewer) ?? "",
-          changes: v.rows.length + (v.mode ? 1 : 0) + (v.length ? 1 : 0),
+          changes: v.rows.length + (v.length ? 1 : 0),
         }))
         .filter((v) => v.changes > 0)
         .sort((a, b) => b.changes - a.changes),
@@ -701,7 +694,6 @@ export function createPagesMock(deps: Deps) {
     const viewer = body.viewer ?? 0;
     const kid = viewer === KID;
     const variant = page.variants?.find((v) => v.viewer === viewer);
-    const mode = variant?.mode ?? page.mode;
     const length =
       (variant?.length ?? page.length).byDevice?.[device as "tv"] ??
       (variant?.length ?? page.length).rows ??
@@ -710,7 +702,6 @@ export function createPagesMock(deps: Deps) {
     const names = new Map(deps.viewers().map((v) => [v.id, v.title]));
     const ghosts: PreviewRow[] = [];
     const pinned: { pos: number; rows: PreviewRow[] }[] = [];
-    const shown: PreviewRow[][] = [];
     const auto: PreviewRow[][] = [];
     for (const base of page.rows) {
       const o = variant?.rows.find((x) => x.row === base.id);
@@ -738,13 +729,7 @@ export function createPagesMock(deps: Deps) {
         });
       };
       if (pl.mode === "hide") {
-        if (
-          base.placement.mode !== "hide" ||
-          base.placement.audience.mode !== "everyone" ||
-          page.variants?.some((v) => v.rows.some((x) => x.row === r.id))
-        ) {
-          ghost(o ? "Hidden for this viewer" : "Hidden on this page");
-        }
+        ghost("Hidden for this viewer");
         continue;
       }
       const aud = pl.audience;
@@ -829,131 +814,43 @@ export function createPagesMock(deps: Deps) {
                 ),
         };
       });
-      if (mode === "curated") {
-        built.forEach((b) => (b.why = "Curated: in your order"));
-        shown.push(built);
-      } else if (pl.mode === "pinned") {
+      if (pl.mode === "pinned") {
         built.forEach(
           (b, i) =>
             (b.why = i === 0 ? `Pinned to #${pl.position} for everyone` : "Same row, next library"),
         );
         pinned.push({ pos: pl.position ?? 1, rows: built });
-      } else if (pl.mode === "show") {
-        built.forEach((b) => (b.why = "Always shown; its place follows what this viewer plays"));
-        shown.push(built);
       } else {
         built.forEach((b) => (b.why = "Fits what this viewer plays"));
         auto.push(built);
       }
     }
-    // Arrange: pinned blocks at their positions, then shown, then Auto up to the length.
-    let rows: PreviewRow[] = [];
-    if (mode === "curated") rows = shown.flat();
-    else {
-      const flow = [...shown];
-      let room = Math.max(
-        0,
-        length - pinned.reduce((n, p) => n + p.rows.length, 0) - flow.flat().length,
-      );
-      for (const a of auto) {
-        if (room <= 0) break;
-        flow.push(a);
-        room -= a.length;
+    let room = Math.max(
+      0,
+      length - pinned.flatMap((p) => p.rows).filter((r) => !r.present.surface).length,
+    );
+    const rows = [...pinned.flatMap((p) => p.rows), ...ghosts];
+    for (const row of auto.flat()) {
+      if (!row.present.surface && room-- <= 0) {
+        row.pageFull = true;
+        row.hiddenReason = "May not show: the page is full";
       }
-      const picksOn = page.picks;
-      const extra: PreviewRow[][] = [];
-      // Like the engine: Top 10 Today leads as one of Ether's picks (no rowId).
-      if (picksOn && room > 0 && !page.rows.some((r) => r.source.kind === "top-10-today")) {
-        extra.push([
-          {
-            hubId: "ether.top-10-today",
-            why: "Fits this page: the server's Top 10 today",
-            look: {},
-            personal: false,
-            present: { numbered: true },
-            title: "Top 10 on Living Room Ether Today",
-            kind: "top-10-today",
-            items: items("top-10-today", pageLib, kid, 10),
-          },
-        ]);
-        room -= 1;
-      }
-      if (picksOn && room > 0 && !page.rows.some((r) => r.source.kind === "popular-here")) {
-        extra.push([
-          {
-            hubId: "ether.popular-here",
-            why: "Fits this page: what viewers here play most",
-            look: {},
-            personal: false,
-            present: {},
-            title: "Popular on this server",
-            kind: "popular-here",
-            items: items("popular-here", pageLib, kid),
-          },
-        ]);
-      }
-      const order = [...flow, ...extra];
-      // Equal positions: the row listed first in the page wins the slot.
-      const sortedPins = [...pinned].reverse().sort((a, b) => a.pos - b.pos);
-      for (const p of sortedPins) {
-        const at = Math.min(Math.max(0, p.pos - 1), rows.length);
-        while (rows.length < at && order.length) rows.push(...order.shift()!);
-        rows.splice(Math.min(at, rows.length), 0, ...p.rows);
-      }
-      while (order.length) rows.push(...order.shift()!);
+      rows.push(row);
     }
-    // Ghosts sit where their row would be in the owner's order.
-    const served = [...rows];
-    for (const g of ghosts) {
-      const idx = page.rows.findIndex((r) => r.id === g.rowId);
-      const after = page.rows.slice(idx + 1).map((r) => r.id);
-      const pin =
-        variant?.rows.find((r) => r.row === g.rowId)?.placement?.position ??
-        page.rows[idx]?.placement.position;
-      const successor = after.find((id) => served.some((r) => r.rowId === id));
-      const anchor =
-        g.mode === "pinned" && pin ? served[pin - 1] : served.find((r) => r.rowId === successor);
-      const pos = anchor ? rows.indexOf(anchor) : rows.length;
-      rows.splice(pos, 0, g);
-    }
-    const counted = rows.filter((r) => !r.ghost && !r.present.surface);
+    const order = new Map(page.rows.map((r, i) => [r.id, i]));
+    rows.sort((a, b) => (order.get(a.rowId!) ?? 0) - (order.get(b.rowId!) ?? 0));
+    const counted = rows.filter((r) => !r.ghost && !r.pageFull && !r.present.surface);
     const kidViewer = kid ? deps.viewers().find((v) => v.id === KID) : undefined;
     return {
       summary: {
         rows: counted.length,
         length,
         pinned: counted.filter((r) => r.mode === "pinned").length,
-        shown: counted.filter((r) => r.mode === "show").length,
         auto: counted.filter((r) => !r.mode || r.mode === "auto").length,
-        picks: mode === "curated" ? 0 : 3,
-        picksOn: mode !== "curated" && page.picks,
         chosen: counted.filter((r) => r.rowId).length,
         appOnly: rows.filter((r) => !r.ghost && r.present.surface).length,
       },
       rows,
-      picks:
-        mode === "curated"
-          ? []
-          : [
-              {
-                kind: "popular",
-                title: "Popular",
-                personal: false,
-                why: "Fits this page; not on it yet",
-              },
-              {
-                kind: "hidden-gems",
-                title: "Hidden gems",
-                personal: true,
-                why: "Strong for viewers who explore",
-              },
-              {
-                kind: "by-genre",
-                title: "By genre",
-                personal: false,
-                why: "Ether picks a genre per viewer",
-              },
-            ],
       access: kidViewer
         ? {
             viewer: kidViewer.id,
@@ -971,8 +868,6 @@ export function createPagesMock(deps: Deps) {
   }
 
   function validate(page: RowPage): string | null {
-    if (page.mode !== "curated" && page.mode !== "personalized")
-      return "mode: must be curated or personalized";
     const seen = new Set<string>();
     for (const [i, r] of page.rows.entries()) {
       if (!/^r[a-z0-9]{8}$/.test(r.id) || seen.has(r.id))
@@ -1022,7 +917,6 @@ export function createPagesMock(deps: Deps) {
           library: l?.id,
           tab: l ? key.split("/")[1] : undefined,
           experience: l?.experience ?? "",
-          mode: page.mode,
           rowCount: page.rows.length,
           saved: isSaved,
           apps:
@@ -1071,9 +965,7 @@ export function createPagesMock(deps: Deps) {
       const everyone = { mode: "everyone" as const };
       const tpl: RowPage = {
         key,
-        mode: "personalized",
         length: {},
-        picks: false,
         revision: 0,
         rows: [
           {
@@ -1121,12 +1013,10 @@ export function createPagesMock(deps: Deps) {
       };
       const page = {
         ...current(key).page,
-        mode: "curated" as const,
-        picks: false,
         rows: [
           {
             ...b.row,
-            placement: { mode: "show" as const, audience: { mode: "everyone" as const } },
+            placement: { mode: "auto" as const, audience: { mode: "everyone" as const } },
           },
         ],
       };
@@ -1217,8 +1107,7 @@ export function createPagesMock(deps: Deps) {
       const page = (body as { page?: RowPage }).page;
       return ok({
         viewers: deps.viewers().length,
-        withChanges: (page?.variants ?? []).filter((v) => v.rows.length || v.mode || v.length)
-          .length,
+        withChanges: (page?.variants ?? []).filter((v) => v.rows.length || v.length).length,
       });
     }
     return fail(404, "not_found", "no such API endpoint");

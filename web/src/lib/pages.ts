@@ -5,8 +5,7 @@ import { t } from "../i18n";
 import type { Device, TitleCard } from "./contract";
 
 export type PageKey = string;
-export type PageMode = "curated" | "personalized";
-export type PlacementMode = "pinned" | "show" | "auto" | "hide";
+export type PlacementMode = "pinned" | "auto" | "hide";
 export type Experience = "watch" | "listen" | "read" | "gallery" | "live" | "";
 export type RowStyle = "" | "standard" | "hero" | "wide" | "tiles" | "tracks";
 export type RowCard = "" | "poster" | "landscape" | "square" | "round";
@@ -90,21 +89,19 @@ export interface PageRow {
   placement: RowPlacement;
 }
 export interface RowOverride {
-  row: string;
+  row?: string;
+  hub?: string;
   look?: RowLook;
   placement?: RowPlacement;
 }
 export interface PageVariant {
   viewer: number;
-  mode?: PageMode;
   length?: PageLength;
   rows: RowOverride[];
 }
 export interface RowPage {
   key: PageKey;
-  mode: PageMode;
   length: PageLength;
-  picks: boolean;
   tuning?: PageTuning;
   skipHome?: boolean | null;
   rows: PageRow[];
@@ -121,7 +118,6 @@ export interface PageSummary {
   library?: number;
   tab?: string;
   experience: Experience;
-  mode: PageMode;
   rowCount: number;
   saved: boolean;
   apps?: string[];
@@ -214,10 +210,10 @@ export interface RowPresentation {
 /** A served row in a preview. */
 export interface PreviewRow {
   hubId: string;
-  /** The page row it comes from; absent for Ether's own picks. */
+  /** The page row it comes from. */
   rowId?: string;
   library?: number;
-  /** Effective placement of a page row (pinned, show, auto). */
+  /** Effective placement of a page row (pinned, unpinned, or hidden for this viewer). */
   mode?: PlacementMode;
   why?: string;
   note?: string;
@@ -226,6 +222,7 @@ export interface PreviewRow {
   flags?: string[] | null;
   /** A row drawn faintly where it would sit. */
   ghost?: boolean;
+  pageFull?: boolean;
   hiddenReason?: string;
   previewAs?: number;
   previewAt?: string;
@@ -235,12 +232,6 @@ export interface PreviewRow {
   reason?: string;
   items: TitleCard[] | null;
   itemReasons?: Record<string, string> | null;
-}
-export interface EtherPick {
-  kind: string;
-  title: string;
-  personal: boolean;
-  why: string;
 }
 export interface ViewerAccess {
   viewer: number;
@@ -255,14 +246,7 @@ export interface PreviewSummary {
   rows: number;
   length: number;
   pinned: number;
-  shown: number;
-  /** Rows Ether chose (Auto rows and its picks). */
   auto: number;
-  /** How many of Ether's picks the page could still use. */
-  picks: number;
-  /** Whether Ether adds its picks: the console keeps it on for Personalized pages, off for Curated. */
-  picksOn?: boolean;
-  /** The page's own rows on it (rows less Ether's picks). */
   chosen?: number;
   /** Rows only some apps draw (plugin rows in Vela): not in rows, not counted toward the length. */
   appOnly?: number;
@@ -270,7 +254,6 @@ export interface PreviewSummary {
 export interface PagePreview {
   summary: PreviewSummary;
   rows: PreviewRow[] | null;
-  picks: EtherPick[] | null;
   access?: ViewerAccess | null;
 }
 export interface PreviewRequest {
@@ -334,10 +317,6 @@ export function effectiveRow(page: RowPage, row: PageRow, viewer: number | null)
   return { ...row, look: o.look ?? row.look, placement: o.placement ?? row.placement };
 }
 
-export function effectiveMode(page: RowPage, viewer: number | null): PageMode {
-  return variantFor(page, viewer)?.mode ?? page.mode;
-}
-
 export function effectiveLength(page: RowPage, viewer: number | null): PageLength {
   return variantFor(page, viewer)?.length ?? page.length;
 }
@@ -369,7 +348,7 @@ export function setOverride(
 export function clearOverride(page: RowPage, viewer: number, rowId: string): RowPage {
   const variants = (page.variants ?? [])
     .map((v) => (v.viewer === viewer ? { ...v, rows: v.rows.filter((r) => r.row !== rowId) } : v))
-    .filter((v) => v.rows.length > 0 || v.mode || v.length);
+    .filter((v) => v.rows.length > 0 || v.length);
   return { ...page, variants };
 }
 
@@ -380,7 +359,7 @@ export function hasOverride(page: RowPage, viewer: number | null, rowId: string)
 export function changeCount(page: RowPage, viewer: number): number {
   const v = variantFor(page, viewer);
   if (!v) return 0;
-  return v.rows.length + (v.mode ? 1 : 0) + (v.length ? 1 : 0);
+  return v.rows.length + (v.length ? 1 : 0);
 }
 
 // ---------------------------------------------------------------- draft helpers
@@ -396,7 +375,7 @@ export function samePage(a: RowPage, b: RowPage): boolean {
   return pageFingerprint(a) === pageFingerprint(b);
 }
 
-const DRAFT_PREFIX = "ether.recommendations.draft:";
+const DRAFT_PREFIX = "ether.recommendations.draft.v2:";
 
 function draftKey(key: PageKey, revision: number): string {
   return `${DRAFT_PREFIX}${key}@${revision}`;
@@ -469,7 +448,7 @@ export function insertRow(page: RowPage, row: PageRow, beforeId: string | null):
  * two rows that show together (same audience, schedule and devices) never
  * hold the same position. On a collision the row that just got its pin
  * (`prefer`) keeps it and the other moves down one, the rows after it
- * following; a pin pushed past 50 becomes Show. A viewer's overrides are
+ * following; a pin pushed past the last position becomes unpinned. A viewer's overrides are
  * kept unique among themselves the same way.
  */
 export function normalizePins(page: RowPage, prefer?: string): RowPage {
@@ -500,7 +479,7 @@ export function normalizePins(page: RowPage, prefer?: string): RowPage {
           last = x.pl.position!;
           continue;
         }
-        if (last >= 50) changed.set(x.id, withMode(x.pl, "show"));
+        if (last >= Math.max(50, page.rows.length)) changed.set(x.id, withMode(x.pl, "auto"));
         else changed.set(x.id, { ...x.pl, position: ++last });
       }
     }
@@ -517,13 +496,15 @@ export function normalizePins(page: RowPage, prefer?: string): RowPage {
     : page.rows;
   const variants = page.variants?.map((v) => {
     const own = settle(
-      v.rows.filter((o) => pinned(o.placement)).map((o) => ({ id: o.row, pl: o.placement! })),
+      v.rows
+        .filter((o) => o.row && pinned(o.placement))
+        .map((o) => ({ id: o.row!, pl: o.placement! })),
     );
     if (!own.size) return v;
     changed = true;
     return {
       ...v,
-      rows: v.rows.map((o) => (own.has(o.row) ? { ...o, placement: own.get(o.row)! } : o)),
+      rows: v.rows.map((o) => (o.row && own.has(o.row) ? { ...o, placement: own.get(o.row)! } : o)),
     };
   });
   return changed ? { ...page, rows, variants } : page;
@@ -539,7 +520,7 @@ export function removeRow(page: RowPage, rowId: string): RowPage {
     rows: page.rows.filter((r) => r.id !== rowId),
     variants: page.variants
       ?.map((v) => ({ ...v, rows: v.rows.filter((o) => o.row !== rowId) }))
-      .filter((v) => v.rows.length > 0 || v.mode || v.length),
+      .filter((v) => v.rows.length > 0 || v.length),
   };
 }
 
@@ -550,19 +531,17 @@ export function hasCollectionCardSelection(row: PageRow): boolean {
   );
 }
 
-/** A fresh row for a source, placed for the page's mode. */
+/** A fresh row for a source, initially unpinned. */
 export function rowForSource(
   source: PageSource,
   params: Record<string, string>,
   opts: {
     page: RowPage;
-    position: number;
     editingFor: number | null;
     libraries?: number[];
     perLibrary?: boolean;
   },
 ): PageRow {
-  const curated = opts.page.mode === "curated";
   const defaults: Record<string, string> = {};
   for (const p of source.params ?? []) if (p.default) defaults[p.key] = p.default;
   return {
@@ -571,8 +550,7 @@ export function rowForSource(
     scope: { libraries: opts.libraries, perLibrary: opts.perLibrary },
     look: {},
     placement: {
-      mode: curated ? "show" : "pinned",
-      position: curated ? undefined : opts.position,
+      mode: "auto",
       audience:
         opts.editingFor != null
           ? { mode: "only", viewers: [opts.editingFor] }
@@ -586,12 +564,6 @@ export function withMode(p: RowPlacement, mode: PlacementMode, position?: number
   const next: RowPlacement = { ...p, mode };
   if (mode === "pinned") next.position = position ?? p.position ?? 1;
   else delete next.position;
-  if (mode !== "auto") {
-    delete next.notAbove;
-    delete next.notBelow;
-    delete next.daysPerWeek;
-    delete next.priority;
-  }
   return next;
 }
 

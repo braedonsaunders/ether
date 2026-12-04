@@ -1,3 +1,5 @@
+import { ConfigSection } from "../../components/ConfigSection";
+import { PERSONAL_TOUCHES } from "../settings/schema";
 import {
   Avatar,
   Button,
@@ -118,7 +120,16 @@ export default function ViewersList({ tab = "people" }: { tab?: ViewersTab }) {
           />
         </>
       )}
-      {tab === "watchlists" && <WatchlistAlerts />}
+      {tab === "watchlists" && (
+        <>
+          <WatchlistAlerts />
+          <ConfigSection
+            configKey="personalize"
+            groups={PERSONAL_TOUCHES}
+            label={t("Personal touches")}
+          />
+        </>
+      )}
       {tab === "security" && <SignInLockouts />}
     </DomainPage>
   );

@@ -1,7 +1,7 @@
 import { cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
-import type { PageDoc, PagePreview, PageRow, RowPage, SourcesDoc } from "../lib/pages";
-import { calls, renderApp, settleUi } from "./harness";
+import type { PageDoc, PageRow, RowPage } from "../lib/pages";
+import { calls, renderApp } from "./harness";
 
 const WAIT = { timeout: 4000 };
 
@@ -23,8 +23,8 @@ describe("Recommendations designer", () => {
   it("shows the page as the one list of rows, with placement, kind and fan-out", async () => {
     const { fake } = await home();
     const cw = screen.getByRole("region", { name: "#1: Continue Watching" });
-    expect(cw).toHaveTextContent("Pinned #1");
-    expect(within(cw).getByText("Personal")).toBeInTheDocument();
+    expect(cw).toHaveTextContent("Same for everyone · #1");
+    expect(within(cw).getByText("Ready-made")).toBeInTheDocument();
     const tonight = screen.getByRole("region", { name: "#2: Tonight" });
     expect(within(tonight).getByText("Only in Vela")).toBeInTheDocument();
     // Trending, one row per library, sits in one bracket.
@@ -38,9 +38,6 @@ describe("Recommendations designer", () => {
     expect(body.page).toBeUndefined();
     expect(body.viewer).toBeUndefined();
     expect(body.device).toBe("tv");
-    const notice = screen.getByText("Viewers also see rows Ether picks for them");
-    expect(notice.compareDocumentPosition(cw) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    expect(screen.queryByText("Ether's personal rows")).toBeNull();
     // No row list outside the page.
     expect(screen.queryByRole("tab", { name: "Overrides" })).toBeNull();
     expect(screen.getByRole("heading", { name: "Recommendations" })).toBeInTheDocument();
@@ -48,7 +45,7 @@ describe("Recommendations designer", () => {
 
   it("configures and previews how a collection card opens from its own row", async () => {
     const { fake } = await home();
-    expect(screen.queryByRole("button", { name: "Page settings" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Page settings" })).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Add a row at position 1" }));
     const drawer = within(await screen.findByRole("dialog", {}, WAIT));
     fireEvent.click(await drawer.findByRole("button", { name: "Collections" }, WAIT));
@@ -70,7 +67,7 @@ describe("Recommendations designer", () => {
     expect(popular.getAllByRole("listitem").length).toBeGreaterThan(0);
     expect(opening.getByRole("heading", { name: "Edge of Your Seat" })).toBeInTheDocument();
     expect(opening.getByText("See all")).toBeInTheDocument();
-    fireEvent.click(drawer.getByRole("button", { name: "Add to page" }));
+    fireEvent.click(drawer.getByRole("button", { name: "Add to Home" }));
     fireEvent.click(screen.getByRole("button", { name: "Save page" }));
     await waitFor(() => expect(calls(fake, "PUT", "/pages/home")).toHaveLength(1), WAIT);
     const saved = calls(fake, "PUT", "/pages/home")[0]!.body as RowPage;
@@ -103,11 +100,11 @@ describe("Recommendations designer", () => {
     ).toBeInTheDocument();
     const previewed = lastPreview(fake).page!;
     const added = previewed.rows.find((r) => r.source.kind === "top-rated" && !r.name)!;
-    expect(added.placement).toMatchObject({ mode: "pinned", position: 3 });
+    expect(added.placement).toMatchObject({ mode: "auto" });
     expect(added.scope.perLibrary).toBe(true);
     expect(added.id).toMatch(/^r[a-z0-9]{8}$/);
 
-    fireEvent.click(within(drawer).getByRole("button", { name: "Add to page" }));
+    fireEvent.click(within(drawer).getByRole("button", { name: "Add to Home" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull(), WAIT);
     expect(screen.getByText("Unsaved changes · kept if you leave")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: /Save page/ }));
@@ -137,7 +134,7 @@ describe("Recommendations designer", () => {
       () => expect(calls(fake, "POST", "/pages/home/rows/preview").length).toBe(1),
       WAIT,
     );
-    fireEvent.click(within(drawer).getByRole("button", { name: "Remove from page" }));
+    fireEvent.click(within(drawer).getByRole("button", { name: "Remove" }));
     await waitFor(() => {
       const page = lastPreview(fake).page;
       expect(page?.rows.some((r) => r.source.kind === "continue")).toBe(false);
@@ -179,9 +176,7 @@ describe("Recommendations designer", () => {
       headers: { "If-Match": "0" },
       body: JSON.stringify({
         key: "home",
-        mode: "curated",
         length: {},
-        picks: false,
         rows: [],
         revision: 0,
       }),
@@ -203,7 +198,7 @@ describe("Recommendations designer", () => {
   it("edits for one viewer: changes become theirs, and Reset to Everyone drops them", async () => {
     const { fake } = renderApp("/recommendations?editing=2");
     await screen.findByRole("region", { name: "#1: Continue Watching" }, WAIT);
-    expect(screen.getByText(/Editing Sam Rivera's page only/)).toBeInTheDocument();
+    expect(screen.getByText(/Changing Home just for Sam Rivera/)).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Hide Continue Watching for Sam Rivera" }));
     await waitFor(() => {
       const page = lastPreview(fake).page!;
@@ -223,25 +218,13 @@ describe("Recommendations designer", () => {
     }, WAIT);
   });
 
-  it("switches a page off Ether's own rows, keeping only the owner's", async () => {
-    const { fake } = await home();
-    fireEvent.click(screen.getByRole("button", { name: "Keep only my rows" }));
-    await waitFor(() => {
-      const page = lastPreview(fake).page!;
-      expect(page.picks).toBe(false);
-      expect(page.rows.some((r) => r.placement.mode === "hide")).toBe(false);
-    }, WAIT);
-    expect(screen.queryByText("Viewers also see rows Ether picks for them")).toBeNull();
-  });
-
-  it("switches a page over with the default rows it doesn't have yet", async () => {
+  it("appends the suggested rows the page does not have", async () => {
     const { fake } = await home();
     const before = lastPreview(fake).page;
     expect(before).toBeUndefined();
-    fireEvent.click(screen.getByRole("button", { name: "Add the default rows" }));
+    fireEvent.click(screen.getByRole("button", { name: "Add suggested rows" }));
     await waitFor(() => {
       const page = lastPreview(fake).page!;
-      expect(page.picks).toBe(false);
       // New defaults come in as Auto rows; the page's own Continue Watching keeps its pin.
       const gems = page.rows.find((r) => r.source.kind === "hidden-gems");
       expect(gems?.placement.mode).toBe("auto");
@@ -256,175 +239,13 @@ describe("Recommendations designer", () => {
       () => expect(screen.getByRole("button", { name: "Page" })).toHaveTextContent("Music"),
       WAIT,
     );
-    fireEvent.click(screen.getByRole("button", { name: "Mode and tuning" }));
+    fireEvent.click(screen.getByRole("button", { name: "Page settings" }));
     const drawer = await screen.findByRole("dialog", {}, WAIT);
-    expect(within(drawer).getByRole("radio", { name: /Curated/ })).toHaveAttribute(
-      "aria-checked",
-      "true",
-    );
+    expect(within(drawer).getByRole("region", { name: "This library" })).toBeInTheDocument();
   });
 });
 
-function automaticHome(
-  kind: string,
-  hubId: string,
-  title: string,
-  viewer?: number,
-  rows: PageRow[] = [],
-) {
-  return renderApp(
-    viewer ? `/recommendations?editing=${viewer}` : "/recommendations",
-    {},
-    (fake) => {
-      const fetch = fake.fetch;
-      fake.fetch = async (input, init) => {
-        const response = await fetch(input, init);
-        const path = String(input);
-        if (path.endsWith("/pages/home") && (!init?.method || init.method === "GET")) {
-          const doc = (await response.json()) as PageDoc;
-          return Response.json({ ...doc, page: { ...doc.page, rows, variants: [] } });
-        }
-        if (path.endsWith("/pages/home/sources")) {
-          const doc = (await response.json()) as SourcesDoc;
-          return Response.json({
-            ...doc,
-            sources: [
-              {
-                kind,
-                title,
-                description: "",
-                group: "new",
-                available: true,
-                used: 0,
-                libraries: [],
-                look: {},
-                personal: false,
-              },
-            ],
-          });
-        }
-        if (!path.endsWith("/pages/home/preview")) return response;
-        // An unedited draft isn't sent: the preview is of the saved rows.
-        const page = lastPreview(fake).page ?? { rows, variants: [] };
-        const row = page.rows.find(
-          (r) =>
-            r.source.kind === kind &&
-            (r.placement.audience.mode === "everyone" ||
-              (viewer !== undefined && r.placement.audience.viewers?.includes(viewer))),
-        );
-        const placement =
-          page.variants?.find((v) => v.viewer === viewer)?.rows.find((o) => o.row === row?.id)
-            ?.placement ?? row?.placement;
-        const preview = (await response.json()) as PagePreview;
-        return Response.json({
-          ...preview,
-          picks: [],
-          rows:
-            placement?.mode === "hide"
-              ? []
-              : [
-                  {
-                    hubId,
-                    kind,
-                    title,
-                    rowId: row?.id,
-                    look: {},
-                    present: {},
-                    items: [],
-                    personal: false,
-                  },
-                ],
-        });
-      };
-    },
-  );
-}
-
-async function saveHome(fake: Parameters<typeof calls>[0]): Promise<RowPage> {
-  fireEvent.click(screen.getByRole("button", { name: /Save page/ }));
-  await waitFor(() => expect(calls(fake, "PUT", "/pages/home")).toHaveLength(1), WAIT);
-  return calls(fake, "PUT", "/pages/home")[0]!.body as RowPage;
-}
-
-it("saves a re-added automatic row using the hidden row's ID", async () => {
-  const title = "Newly available movies";
-  const kind = "newly-available-movies";
-  const { fake } = automaticHome(kind, "availability.movies", title);
-  fireEvent.click(await screen.findByLabelText(`Edit ${title}`, {}, WAIT));
-  const drawer = screen.getByRole("dialog");
-  fireEvent.click(within(drawer).getByRole("button", { name: "Remove from page" }));
-  await waitFor(() => expect(lastPreview(fake).page?.rows[0]?.placement.mode).toBe("hide"), WAIT);
-  const hidden = lastPreview(fake).page!.rows[0]!;
-  await settleUi(() => expect(screen.queryByRole("dialog")).toBeNull());
-
-  fireEvent.click(screen.getByLabelText("Add a row at position 1"));
-  fireEvent.click(await screen.findByRole("button", { name: title }, WAIT));
-  fireEvent.click(screen.getByRole("button", { name: "Add to page" }));
-  await settleUi(() => expect(screen.queryByRole("dialog")).toBeNull());
-
-  const saved = await saveHome(fake);
-  expect(saved.rows).toHaveLength(1);
-  expect(saved.rows[0]).toMatchObject({
-    id: hidden.id,
-    source: { kind },
-    placement: { mode: "pinned" },
-  });
-});
-
-it("saves a viewer's automatic Watchlist change without adding a row for another viewer", async () => {
-  const other: PageRow = {
-    id: "rwatchlst",
-    source: { kind: "watchlist" },
-    scope: {},
-    look: {},
-    placement: { mode: "show", audience: { mode: "only", viewers: [1] } },
-  };
-  const { fake } = automaticHome("watchlist", "watchlist.saved", "Watchlist", 2, [other]);
-  fireEvent.click(await screen.findByLabelText(/^Hide Watchlist for /, {}, WAIT));
-
-  const saved = await saveHome(fake);
-  expect(saved.rows).toHaveLength(2);
-  expect(saved.rows[0]).toEqual(other);
-  const base = saved.rows[1]!;
-  const audience = { mode: "only", viewers: [2] };
-  expect(base).toMatchObject({
-    source: { kind: "watchlist" },
-    placement: { mode: "auto", audience },
-  });
-  expect(saved.variants).toEqual([
-    expect.objectContaining({
-      viewer: 2,
-      rows: [expect.objectContaining({ row: base.id, placement: { mode: "hide", audience } })],
-    }),
-  ]);
-});
-
-it("Remove on an automatic Home row keeps it off while Ether adds its own rows", async () => {
-  const title = "Newly available movies";
-  const kind = "newly-available-movies";
-  const stored: PageRow = {
-    id: "rnewmovie",
-    source: { kind },
-    scope: {},
-    look: {},
-    placement: { mode: "auto", audience: { mode: "everyone" } },
-  };
-  const { fake } = automaticHome(kind, "availability.movies", title, undefined, [stored]);
-  fireEvent.click(await screen.findByRole("button", { name: `Remove ${title}` }, WAIT));
-  await waitFor(() => expect(lastPreview(fake).page?.rows[0]?.placement.mode).toBe("hide"), WAIT);
-
-  const saved = await saveHome(fake);
-  // The rule stays, hidden, so the row doesn't come straight back.
-  expect(saved.rows).toEqual([
-    expect.objectContaining({
-      id: stored.id,
-      source: { kind },
-      placement: { mode: "hide", audience: { mode: "everyone" } },
-    }),
-  ]);
-});
-
-/** Home with picks on and the given rows and variants. */
+/** Home with the given rows and variants. */
 function homeWith(rows: PageRow[], variants: RowPage["variants"] = [], template?: Promise<void>) {
   return renderApp("/recommendations", {}, (fake) => {
     const fetch = fake.fetch;
@@ -440,7 +261,7 @@ function homeWith(rows: PageRow[], variants: RowPage["variants"] = [], template?
       const response = await fetch(input, init);
       if (path.endsWith("/pages/home") && (!init?.method || init.method === "GET")) {
         const doc = (await response.json()) as PageDoc;
-        saved = { ...doc.page, picks: true, rows, variants };
+        saved = { ...doc.page, rows, variants };
         return Response.json({ ...doc, page: saved });
       }
       return response;
@@ -457,16 +278,15 @@ const row = (id: string, kind: string, placement: PageRow["placement"]): PageRow
 });
 const everyone = { mode: "everyone" as const };
 
-it("keeps a not-showing row in place without using a visible position", async () => {
+it("keeps a not-showing row in place in the list order", async () => {
   homeWith([
     row("rcontinue", "continue", { mode: "pinned", position: 1, audience: everyone }),
-    row("rupnextxx", "up-next", { mode: "show", devices: ["mobile"], audience: everyone }),
-    row("rtrending", "trending", { mode: "show", audience: everyone }),
-    row("rremovedx", "comfort", { mode: "hide", audience: everyone }),
+    row("rupnextxx", "up-next", { mode: "auto", devices: ["mobile"], audience: everyone }),
+    row("rtrending", "trending", { mode: "auto", audience: everyone }),
   ]);
   const before = await screen.findByRole("region", { name: "#1: Continue Watching" }, WAIT);
-  const hidden = screen.getByRole("region", { name: "Up Next" });
-  const after = screen.getByRole("region", { name: "#2: Trending" });
+  const hidden = screen.getByRole("region", { name: "#2: Up Next" });
+  const after = screen.getByRole("region", { name: "#3: Trending" });
   expect(before.compareDocumentPosition(hidden) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   expect(hidden.compareDocumentPosition(after) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   expect(hidden).toHaveClass("opacity-55");
@@ -477,46 +297,29 @@ it("keeps a not-showing row in place without using a visible position", async ()
   expect(await screen.findByRole("tab", { name: "Content" }, WAIT)).toBeInTheDocument();
 });
 
-it("Keep only my rows keeps the hidden rows a viewer still sees", async () => {
-  const forSam = row("rshownsam", "hidden-gems", { mode: "hide", audience: everyone });
-  const onlyKids = row("rkidsonly", "comfort", {
-    mode: "hide",
-    audience: { mode: "only", viewers: [3] },
-  });
-  const leftover = row("rleftover", "crowd", { mode: "hide", audience: everyone });
-  const shown = row("rcontinue", "continue", { mode: "pinned", position: 1, audience: everyone });
-  const { fake } = homeWith(
-    [shown, forSam, onlyKids, leftover],
-    [{ viewer: 2, rows: [{ row: forSam.id, placement: { mode: "auto", audience: everyone } }] }],
+it("keeps a three-row page intact when pinning all rows", async () => {
+  const original = ["continue", "top-10", "hidden-gems"].map((kind, i) =>
+    row(`rrowabcd${i}`, kind, { mode: "auto", audience: everyone }),
   );
-  fireEvent.click(await screen.findByRole("button", { name: "Keep only my rows" }, WAIT));
-  await waitFor(() => expect(lastPreview(fake).page?.picks).toBe(false), WAIT);
-
-  const saved = await saveHome(fake);
-  expect(saved.rows.map((r) => r.id)).toEqual([shown.id, forSam.id, onlyKids.id]);
-  expect(saved.variants?.[0]?.rows[0]?.row).toBe(forSam.id);
-});
-
-it("keeps the page populated when switching the shared layout to Curated", async () => {
-  const kept = row("rkeptrowx", "top-10", { mode: "show", audience: everyone });
-  const hidden = row("rhidgemsx", "hidden-gems", { mode: "hide", audience: everyone });
-  const { fake } = homeWith([kept, hidden]);
-  await screen.findByRole("button", { name: "Add the default rows" }, WAIT);
-  fireEvent.click(screen.getByRole("button", { name: "Mode and tuning" }));
+  const { fake } = homeWith(original);
+  expect(
+    await screen.findByRole("button", { name: "Add suggested rows" }, WAIT),
+  ).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Page settings" }));
   const drawer = await screen.findByRole("dialog", {}, WAIT);
-  fireEvent.click(within(drawer).getByRole("radio", { name: /Curated/ }));
-  await waitFor(() => expect(lastPreview(fake).page?.mode).toBe("curated"), WAIT);
-  const draft = lastPreview(fake).page!;
-  expect(draft.picks).toBe(false);
-  expect(draft.rows.map((r) => r.source.kind)).toEqual([
-    "top-10",
-    "hidden-gems",
-    "continue",
-    "trending",
-  ]);
-  expect(draft.rows[0]).toEqual(kept);
-  expect(draft.rows[1]).toEqual(hidden);
-  expect(calls(fake, "PUT", "/pages/home")).toHaveLength(0);
+  fireEvent.click(
+    within(drawer).getByRole("button", { name: "Pin every row in its current order" }),
+  );
+  await waitFor(
+    () => expect(lastPreview(fake).page?.rows.map((r) => r.placement.position)).toEqual([1, 2, 3]),
+    WAIT,
+  );
+  expect(lastPreview(fake).page!.rows.map((r) => r.id)).toEqual(original.map((r) => r.id));
+  fireEvent.click(within(drawer).getByRole("button", { name: "Unpin every row" }));
+  await waitFor(
+    () => expect(screen.getByRole("button", { name: "Save page" })).toBeDisabled(),
+    WAIT,
+  );
 });
 
 describe("default rows that load slowly", () => {
@@ -531,20 +334,22 @@ describe("default rows that load slowly", () => {
 
   it("waits for them: the buttons can't ask twice", async () => {
     const { fake, release } = slowTemplate();
-    const add = await screen.findByRole("button", { name: "Add the default rows" }, WAIT);
+    const add = await screen.findByRole("button", { name: "Add suggested rows" }, WAIT);
     fireEvent.click(add);
     await waitFor(() => expect(add).toBeDisabled(), WAIT);
-    expect(screen.getByRole("button", { name: "Keep only my rows" })).toBeDisabled();
     fireEvent.click(add);
     release();
-    await waitFor(() => expect(lastPreview(fake).page?.picks).toBe(false), WAIT);
+    await waitFor(
+      () => expect(lastPreview(fake).page?.rows.some((r) => r.name === "Trending Now")).toBe(true),
+      WAIT,
+    );
     expect(calls(fake, "GET", "/pages/home/template")).toHaveLength(1);
     expect(lastPreview(fake).page!.rows.filter((r) => r.name === "Trending Now")).toHaveLength(1);
   });
 
   it("drops them when the draft changed while they loaded", async () => {
     const { fake, release } = slowTemplate();
-    fireEvent.click(await screen.findByRole("button", { name: "Add the default rows" }, WAIT));
+    fireEvent.click(await screen.findByRole("button", { name: "Add suggested rows" }, WAIT));
     fireEvent.click(await screen.findByRole("button", { name: "Remove Continue Watching" }, WAIT));
     await waitFor(() => {
       expect(lastPreview(fake).page?.rows.some((r) => r.source.kind === "continue")).toBe(false);
@@ -552,14 +357,13 @@ describe("default rows that load slowly", () => {
     release();
     await screen.findByText("The page changed while the default rows loaded: try again", {}, WAIT);
     const page = lastPreview(fake).page!;
-    expect(page.picks).toBe(true);
     expect(page.rows.map((r) => r.id)).toEqual(["rtoptenxx"]);
   });
 
   it("drops a Reset that was cancelled while they loaded", async () => {
     const { fake, release } = slowTemplate();
-    await screen.findByRole("button", { name: "Add the default rows" }, WAIT);
-    fireEvent.click(screen.getByRole("button", { name: "Mode and tuning" }));
+    await screen.findByRole("button", { name: "Add suggested rows" }, WAIT);
+    fireEvent.click(screen.getByRole("button", { name: "Page settings" }));
     const settings = await screen.findByRole("dialog", {}, WAIT);
     fireEvent.click(within(settings).getByRole("button", { name: /Reset to default/ }));
     fireEvent.click(within(settings).getByRole("button", { name: "Reset page" }));
@@ -583,7 +387,7 @@ describe("default rows that load slowly", () => {
 
   it("drops them when you open another page while they loaded", async () => {
     const { fake, release } = slowTemplate();
-    fireEvent.click(await screen.findByRole("button", { name: "Add the default rows" }, WAIT));
+    fireEvent.click(await screen.findByRole("button", { name: "Add suggested rows" }, WAIT));
     const posts = calls(fake, "POST", "/pages/home/preview").length;
     fireEvent.click(screen.getByRole("button", { name: "Page" }));
     fireEvent.click(await screen.findByRole("menuitemradio", { name: /Movies/ }, WAIT));

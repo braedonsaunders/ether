@@ -51,7 +51,6 @@ import {
   type PageLibrary,
   type PageRow,
   type PageSource,
-  type PlacementMode,
   type PreviewRow,
   type RowCard,
   type RowLook,
@@ -77,7 +76,8 @@ export type DrawerState =
 
 export interface DrawerContext {
   pageKey: string;
-  curated: boolean;
+  pageName: string;
+
   /** The library of a library page; null on Home. */
   library: PageLibrary | null;
   /** Every library a Home row can draw from. */
@@ -282,7 +282,7 @@ function PickButton({
       >
         <span className="flex flex-wrap items-center gap-1.5">
           <span className="text-sm font-medium text-fg">{e.title}</span>
-          <KindChip personal={e.source.personal} />
+          <KindChip collection={e.source.kind === "collection"} />
           {e.source.kind === "surface" || e.source.kind.startsWith("surface:") ? (
             <VelaOnlyChip />
           ) : null}
@@ -1416,60 +1416,38 @@ function yearlyRange(r: { from: string; to: string; yearly?: boolean }) {
 
 function PlacementSection({
   placement,
-  curated,
+
   viewers,
   onChange,
   lockAudience,
+  rowCount,
 }: {
   placement: RowPlacement;
-  curated: boolean;
+
   viewers: Viewer[];
   onChange: (p: RowPlacement) => void;
   lockAudience?: boolean;
+  rowCount: number;
 }) {
   const [more, setMore] = useState(
     Boolean(
       placement.notAbove || placement.notBelow || placement.daysPerWeek || placement.priority,
     ),
   );
-  const modes: { value: PlacementMode; label: string }[] = curated
-    ? [
-        { value: "pinned", label: t("Pinned") },
-        { value: "show", label: t("On the page") },
-        { value: "hide", label: t("Hide") },
-      ]
-    : [
-        { value: "pinned", label: t("Pinned") },
-        { value: "show", label: t("Show") },
-        { value: "auto", label: t("Auto") },
-        { value: "hide", label: t("Hide") },
-      ];
+  const modes: { value: "pinned" | "auto"; label: string }[] = [
+    { value: "pinned", label: t("Same for everyone") },
+    { value: "auto", label: t("Picked for each viewer") },
+  ];
   const audience = placement.audience?.mode ?? "everyone";
   const set = (p: Partial<RowPlacement>) => onChange({ ...placement, ...p });
   return (
     <Section title={t("Placement")} hint={t("Where, when and for whom.")}>
-      <Line
-        label={t("On this page")}
-        hint={
-          curated
-            ? t(
-                "Curated: pinned rows sit at their number; the others follow in your order. Rows with nothing to show are skipped.",
-              )
-            : t(
-                "Pinned: always at this position. Show: always on the page, Ether picks where. Auto: Ether decides by what each viewer plays.",
-              )
-        }
-      >
+      <Line label={t("On this page")}>
         <Segmented
           ariaLabel={t("Placement")}
           size="sm"
-          value={curated && placement.mode === "auto" ? "show" : placement.mode}
-          onChange={(m) => {
-            // On a Curated page an Auto row is "On the page"; it stays Auto
-            // for when the page is Personalized again.
-            if (curated && m === "show" && placement.mode === "auto") return;
-            onChange(withMode(placement, m));
-          }}
+          value={placement.mode}
+          onChange={(mode) => onChange(withMode(placement, mode === "pinned" ? "pinned" : "auto"))}
           options={modes}
         />
       </Line>
@@ -1477,6 +1455,7 @@ function PlacementSection({
         <Line label={t("Position")}>
           <NumberField
             label={t("Position")}
+            max={Math.max(50, rowCount)}
             value={placement.position}
             onChange={(n) => set({ position: n ?? 1 })}
           />
@@ -1548,7 +1527,7 @@ function PlacementSection({
           ) : null}
         </>
       ) : null}
-      {placement.mode === "auto" && !curated ? (
+      {placement.mode === "auto" ? (
         <>
           <button
             type="button"
@@ -1972,7 +1951,7 @@ export function RowDrawer({
   row,
   source,
   isNew,
-  restoring,
+
   ctx,
   onClose,
   onPick,
@@ -1987,7 +1966,7 @@ export function RowDrawer({
   row: PageRow | null;
   source: PageSource | undefined;
   isNew: boolean;
-  restoring?: boolean;
+
   ctx: DrawerContext;
   onClose: () => void;
   onPick: (s: PageSource, params: Record<string, string>) => void;
@@ -2001,7 +1980,7 @@ export function RowDrawer({
   const adding = state?.kind === "add" && isNew;
   const location = useLocation();
   const picking = adding && (state.picking || !row);
-  const viewerOnly = Boolean(ctx.editingFor) && (!isNew || restoring);
+  const viewerOnly = Boolean(ctx.editingFor) && !isNew;
   const experience: Experience =
     ctx.library?.experience ??
     ctx.libraries.find((l) => l.id === row?.scope.libraries?.[0])?.experience ??
@@ -2040,7 +2019,7 @@ export function RowDrawer({
       ? fillLibrary(row.name, libraryNames[0] ?? "")
       : sourceTitle;
   /** The add button names its effect. */
-  const addLabel = t("Add to page");
+  const addLabel = t("Add to {page}", { page: ctx.pageName });
   const needsCollection = row != null && !hasCollectionCardSelection(row);
   const addNote = needsCollection
     ? t("Add a collection")
@@ -2048,11 +2027,7 @@ export function RowDrawer({
       ? t("Choose {param} first", { param: missing[0]!.label.toLowerCase() })
       : row?.placement.mode === "pinned"
         ? undefined
-        : row?.placement.mode === "hide"
-          ? t("Adds it hidden")
-          : row?.placement.mode === "auto"
-            ? t("Adds one row; Ether decides whether and where")
-            : t("Adds one row; Ether places it");
+        : t("Adds one row; Ether decides whether and where");
   const facetLibrary =
     ctx.library?.id ?? row?.scope.libraries?.[0] ?? source?.libraries?.[0] ?? null;
   const tab = (state && !picking ? state.tab : undefined) ?? "settings";
@@ -2134,7 +2109,9 @@ export function RowDrawer({
           <div className="flex w-full items-center justify-between">
             {onRemove ? (
               <Button variant="ghost" className="text-destructive" onClick={onRemove}>
-                {t("Remove from page")}
+                {ctx.editingFor
+                  ? t("Hide for {viewer}", { viewer: viewerName(ctx.editingFor) })
+                  : t("Remove")}
               </Button>
             ) : (
               <span />
@@ -2183,7 +2160,7 @@ export function RowDrawer({
                   hint={source?.description}
                 >
                   <span className="flex items-center gap-2">
-                    {source ? <KindChip personal={source.personal} /> : null}
+                    {source ? <KindChip collection={source.kind === "collection"} /> : null}
                     {viewerOnly ? null : (
                       <Button
                         variant="ghost"
@@ -2331,7 +2308,8 @@ export function RowDrawer({
               ) : null}
               <PlacementSection
                 placement={row.placement}
-                curated={ctx.curated}
+                rowCount={ctx.rows?.length ?? 0}
+
                 viewers={ctx.viewers}
                 lockAudience={Boolean(ctx.editingFor) && isNew}
                 onChange={(placement) => onChange({ ...row, placement })}
