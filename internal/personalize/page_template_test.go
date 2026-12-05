@@ -7,8 +7,8 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
-// Reset to default gives Home its default rows: Continue Watching pinned
-// first, the rest Auto, and no rows of Ether's own (picks off).
+// The Home template puts the banner above the shelves and pins Continue
+// Watching in the first shelf position.
 func templateHarness(t *testing.T) *harness {
 	caps := []string{core.CapCharts, core.CapTaste, core.CapProgress, core.CapAdded, core.CapReleased, core.CapPopularity, core.CapCatalogue}
 	return newHarness(t, func(o *Options) {
@@ -32,13 +32,17 @@ func TestTemplatePageHome(t *testing.T) {
 	if len(p.Rows) < 8 {
 		t.Fatalf("only %d default rows: %+v", len(p.Rows), p.Rows)
 	}
-	first := p.Rows[0]
+	banner := p.Rows[0]
+	if banner.Source.Kind != KindFeaturedBanner || banner.Placement.Mode != core.PlacementAuto || banner.Placement.Position != 0 {
+		t.Fatalf("banner = %+v, want Featured banner above the shelves", banner)
+	}
+	first := p.Rows[1]
 	if first.Source.Kind != KindContinue || first.Placement.Mode != core.PlacementPinned || first.Placement.Position != 1 {
-		t.Fatalf("first row = %+v, want Continue Watching pinned #1", first)
+		t.Fatalf("first shelf = %+v, want Continue Watching pinned #1", first)
 	}
 	names := map[string]bool{}
-	ids := map[string]bool{}
-	for _, r := range p.Rows[1:] {
+	ids := map[string]bool{banner.ID: true, first.ID: true}
+	for _, r := range p.Rows[2:] {
 		if r.Placement.Mode != core.PlacementAuto && r.Source.Kind != SourceSurface {
 			t.Errorf("%s is %s, want auto", r.Source.Kind, r.Placement.Mode)
 		}
