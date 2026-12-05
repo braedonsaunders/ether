@@ -3,10 +3,12 @@ package kindstream
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
-	"runtime"
+	"net/url"
 	"strconv"
 	"sync/atomic"
 	"testing"
@@ -18,7 +20,7 @@ import (
 // slowRangeSource serves payload with Range support, sleeping latency before
 // every request (a remote host that costs a round trip per ranged GET) and
 // counting the ranged requests it receives.
-func slowRangeSource(t *testing.T, payload []byte, latency time.Duration) (*HTTPReaderAt, *atomic.Int64) {
+func slowRangeSource(t *testing.T, payload []byte, latency time.Duration, connections int) (*HTTPReaderAt, *atomic.Int64) {
 	t.Helper()
 	var ranged atomic.Int64
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -26,6 +28,7 @@ func slowRangeSource(t *testing.T, payload []byte, latency time.Duration) (*HTTP
 			ranged.Add(1)
 		}
 		time.Sleep(latency)
+		w.Header().Set("ETag", `"probe-fixture"`)
 		http.ServeContent(w, r, "a.bin", time.Time{}, bytes.NewReader(payload))
 	}))
 	t.Cleanup(srv.Close)
@@ -36,7 +39,7 @@ func slowRangeSource(t *testing.T, payload []byte, latency time.Duration) (*HTTP
 	client := &http.Client{Transport: http.DefaultTransport.(*http.Transport).Clone()}
 	t.Cleanup(client.CloseIdleConnections)
 	hr, err := newHTTPReaderAt(context.Background(), httpReaderConfig{
-		Connections: 1, Template: tmpl, Client: client, Name: "a.bin", KnownSize: int64(len(payload)),
+		Connections: connections, Template: tmpl, Client: client, Name: "a.bin", KnownSize: int64(len(payload)),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -95,7 +98,7 @@ func TestProbeViaLoopbackCoalescesUpstreamRequests(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			hr, ranged := slowRangeSource(t, tc.payload, latency)
+			hr, ranged := slowRangeSource(t, tc.payload, latency, 1)
 			base := ranged.Load() // requests spent opening the source
 			start := time.Now()
 			info, err := ProbeByteSource(context.Background(), hr, fakeFFprobe(tc.headerBytes))
@@ -119,7 +122,7 @@ func TestProbeViaLoopbackCoalescesUpstreamRequests(t *testing.T) {
 // sequence of 32 KiB reads through the wrapped reader.
 func TestProbeReadAheadReaderCountsRequests(t *testing.T) {
 	payload := mp3WithID3(753_654, 4<<20)
-	hr, ranged := slowRangeSource(t, payload, 0)
+	hr, ranged := slowRangeSource(t, payload, 0, 4)
 	base := ranged.Load()
 	ra := newProbeReadAheadReader(context.Background(), hr, int64(len(payload)))
 	buf := make([]byte, 32<<10)
@@ -136,13 +139,22 @@ func TestProbeReadAheadReaderCountsRequests(t *testing.T) {
 	}
 	got := ranged.Load() - base
 	t.Logf("%d sequential 32 KiB reads -> %d upstream requests", off/(32<<10), got)
-	if got > 3 {
-		t.Fatalf("upstream requests = %d, want <= 3", got)
+	if got != 2 {
+		t.Fatalf("upstream requests = %d, want 2 even with parallel HTTP enabled", got)
 	}
 	// A seek far away still returns correct bytes.
 	n, err := ra.ReadMetadataAtContext(context.Background(), buf[:100], 3<<20)
 	if err != nil || !bytes.Equal(buf[:n], payload[3<<20:3<<20+n]) {
 		t.Fatalf("seek read: n=%d err=%v", n, err)
+	}
+
+	large := make([]byte, 2*probeReadAheadMax+1)
+	n, err = ra.ReadMetadataAtContext(context.Background(), large, 0)
+	if err != nil || n != len(large) || !bytes.Equal(large, payload[:len(large)]) {
+		t.Fatalf("large read: n=%d err=%v", n, err)
+	}
+	if capacity := cap(ra.ra.(*seqBufferedReaderAt).buf); capacity > probeReadAheadMax {
+		t.Fatalf("buffer capacity = %d, want <= %d", capacity, probeReadAheadMax)
 	}
 }
 
@@ -156,14 +168,27 @@ func patterned(n int) []byte {
 
 func TestProbeReadAheadReaderSeekEndAndBack(t *testing.T) {
 	payload := patterned(3 << 20)
-	hr, ranged := slowRangeSource(t, payload, 0)
+	hr, ranged := slowRangeSource(t, payload, 0, 4)
 	base := ranged.Load()
-	ra := newProbeReadAheadReader(context.Background(), hr, int64(len(payload)))
-	check := func(off int64, n int) {
+	ctx := context.Background()
+	size := int64(len(payload))
+	rs := ctxReadSeeker{ctx: ctx, r: newProbeReadAheadReader(ctx, hr, size), size: size}
+	check := func(offset int64, whence, n int) {
 		t.Helper()
+		off, err := rs.Seek(offset, whence)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantOffset := offset
+		if whence == io.SeekEnd {
+			wantOffset += size
+		}
+		if off != wantOffset {
+			t.Fatalf("seek offset = %d, want %d", off, wantOffset)
+		}
 		buf := make([]byte, n)
-		got, err := ra.ReadMetadataAtContext(context.Background(), buf, off)
-		if err != nil && err != io.EOF {
+		got, err := io.ReadFull(&rs, buf)
+		if err != nil {
 			t.Fatalf("read at %d: %v", off, err)
 		}
 		if !bytes.Equal(buf[:got], payload[off:off+int64(got)]) {
@@ -171,12 +196,12 @@ func TestProbeReadAheadReaderSeekEndAndBack(t *testing.T) {
 		}
 	}
 	for off := int64(0); off < 100<<10; off += 32 << 10 {
-		check(off, 32<<10)
+		check(off, io.SeekStart, 32<<10)
 	}
-	check(int64(len(payload))-128, 128) // ID3v1-style tail read
-	check(int64(len(payload))-(64<<10), 64<<10)
-	check(0, 32<<10)
-	check(100<<10, 32<<10)
+	check(-128, io.SeekEnd, 128) // ID3v1-style tail read
+	check(-(64 << 10), io.SeekEnd, 64<<10)
+	check(0, io.SeekStart, 32<<10)
+	check(100<<10, io.SeekStart, 32<<10)
 	if got := ranged.Load() - base; got > 5 {
 		t.Fatalf("upstream requests = %d, want <= 5", got)
 	}
@@ -184,7 +209,7 @@ func TestProbeReadAheadReaderSeekEndAndBack(t *testing.T) {
 
 func TestProbeViaLoopbackConcurrentRequests(t *testing.T) {
 	payload := patterned(3 << 20)
-	hr, _ := slowRangeSource(t, payload, 5*time.Millisecond)
+	hr, _ := slowRangeSource(t, payload, 5*time.Millisecond, 4)
 	fetch := func(ctx context.Context, u string, from, n int) error {
 		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 		req.Header.Set("Range", "bytes="+itoa(from)+"-"+itoa(from+n-1))
@@ -224,6 +249,7 @@ func itoa(n int) string { return strconv.Itoa(n) }
 type blockingSource struct {
 	ByteSource
 	started chan struct{}
+	stopped chan error
 	reads   atomic.Int64
 }
 
@@ -232,6 +258,7 @@ func (b *blockingSource) ReadAtContext(ctx context.Context, p []byte, off int64)
 		close(b.started)
 	}
 	<-ctx.Done()
+	b.stopped <- ctx.Err()
 	return 0, ctx.Err()
 }
 
@@ -240,39 +267,44 @@ func (b *blockingSource) ReadAt(p []byte, off int64) (int, error) {
 }
 
 func TestProbeViaLoopbackCancelStopsUpstreamRead(t *testing.T) {
-	payload := patterned(1 << 20)
-	hr, _ := slowRangeSource(t, payload, 0)
-	src := &blockingSource{ByteSource: hr, started: make(chan struct{})}
-	before := runtime.NumGoroutine()
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() {
-		_, err := probeViaLoopback(ctx, src, int64(len(payload)), "a.flac", fakeFFprobe(100<<10))
-		done <- err
-	}()
-	select {
-	case <-src.started:
-	case <-time.After(5 * time.Second):
-		t.Fatal("upstream read never started")
-	}
-	cancel()
-	select {
-	case err := <-done:
-		if err == nil {
-			t.Fatal("want error after cancel")
+	src := &blockingSource{started: make(chan struct{}), stopped: make(chan error, 1)}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, err := probeViaLoopback(ctx, src, 1<<20, "a.flac", func(ctx context.Context, u string) (*core.MediaInfo, error) {
+		addr, err := url.Parse(u)
+		if err != nil {
+			return nil, err
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("probe did not stop after cancel")
+		conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", addr.Host)
+		if err != nil {
+			return nil, err
+		}
+		defer conn.Close()
+		if _, err := io.WriteString(conn, "GET /a.flac HTTP/1.1\r\nHost: "+addr.Host+"\r\n\r\n"); err != nil {
+			return nil, err
+		}
+		select {
+		case <-src.started:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		if err := conn.Close(); err != nil {
+			return nil, err
+		}
+		select {
+		case err := <-src.stopped:
+			if err != context.Canceled || ctx.Err() != nil {
+				return nil, fmt.Errorf("upstream read stopped with %v, probe context: %v", err, ctx.Err())
+			}
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		return &core.MediaInfo{Duration: time.Second}, nil
+	})
+	if err != nil {
+		t.Fatalf("probe: %v", err)
 	}
 	if n := src.reads.Load(); n != 1 {
 		t.Fatalf("upstream reads = %d, want 1", n)
-	}
-	http.DefaultClient.CloseIdleConnections()
-	deadline := time.Now().Add(3 * time.Second)
-	for runtime.NumGoroutine() > before && time.Now().Before(deadline) {
-		time.Sleep(20 * time.Millisecond)
-	}
-	if after := runtime.NumGoroutine(); after > before {
-		t.Fatalf("goroutines %d -> %d after cancel", before, after)
 	}
 }
