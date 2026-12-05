@@ -127,6 +127,10 @@ func NewManager(db *sql.DB, cfgs []config.Indexer, opts Options) *Manager {
 func (m *Manager) Reload(cfgs []config.Indexer) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.reloadLocked(cfgs)
+}
+
+func (m *Manager) reloadLocked(cfgs []config.Indexer) {
 	old := map[string]*Client{}
 	for _, cl := range m.clients {
 		old[cl.indexerID()] = cl
@@ -141,7 +145,6 @@ func (m *Manager) Reload(cfgs []config.Indexer) {
 			id = cfg.Name
 		}
 		if cl, ok := old[id]; ok {
-			cl.hosts = m.hosts
 			cl.UpdateConfig(cfg)
 			cl.SetClientIdentity(m.opts.ClientIdentity)
 			cl.setOnEvent(m.emitEvent)
@@ -170,13 +173,6 @@ func (m *Manager) Reload(cfgs []config.Indexer) {
 // ApplyConfig reloads indexers and the search-cache TTL from a full
 // config snapshot; subscribe it to config.Store changes.
 func (m *Manager) ApplyConfig(cfg config.Config) {
-	m.opts.ClientIdentity = cfg.ClientIdentity
-	if d := cfg.Resolver.SearchCacheTTL.D(); d > 0 {
-		m.opts.SearchCacheTTL = d
-		for _, cl := range m.Clients() {
-			cl.SetCacheTTL(d)
-		}
-	}
 	indexers := append([]config.Indexer(nil), cfg.Indexers...)
 	if cfg.Prowlarr.Disabled {
 		for i := range indexers {
@@ -185,7 +181,16 @@ func (m *Manager) ApplyConfig(cfg config.Config) {
 			}
 		}
 	}
-	m.Reload(indexers)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.opts.ClientIdentity = cfg.ClientIdentity
+	if d := cfg.Resolver.SearchCacheTTL.D(); d > 0 {
+		m.opts.SearchCacheTTL = d
+		for _, cl := range m.clients {
+			cl.SetCacheTTL(d)
+		}
+	}
+	m.reloadLocked(indexers)
 }
 
 // Clients returns the enabled and disabled clients in priority order.
