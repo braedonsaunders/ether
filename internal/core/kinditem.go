@@ -890,7 +890,9 @@ type SourceCandidate struct {
 	// PluginRelease names a release a stream_source plugin answered for a
 	// category search it declared (ether.contributes.source.search). It has
 	// no info hash, magnet or NZB: release_files asks that plugin for the
-	// files and a release source opens it through the plugin's open route.
+	// files and a release source opens it through the plugin's open route,
+	// or, for an opaque owner-folder reference (PluginFileRefPrefix),
+	// Ether lists and opens the one file itself.
 	PluginRelease *PluginReleaseRef `json:"pluginRelease,omitempty"`
 }
 
@@ -898,6 +900,10 @@ type SourceCandidate struct {
 const (
 	PluginNZBRefPrefix     = "ether-nzb:"
 	PluginTorrentRefPrefix = "ether-torrent:"
+	// PluginFileRefPrefix marks a PluginReleaseRef ID as an opaque Ether
+	// reference to a file in a folder the owner granted the named plugin,
+	// never a filesystem path.
+	PluginFileRefPrefix = "ether-file:"
 )
 
 // NZBIdentity identifies a native indexer release when no search reference is available.
@@ -907,14 +913,14 @@ type NZBIdentity struct {
 }
 
 // PluginReleaseRef identifies one release of a stream_source plugin: the
-// plugin's id and either the lazy stream id it answered the search with or,
-// for an owner-folder file stream, the file inside a folder the owner
-// granted that plugin. A file reference is rechecked against the plugin's
-// current grants every time it is listed or opened.
+// plugin's id and the lazy stream id it answered the search with. For a
+// file inside a folder the owner granted that plugin, ID is instead an
+// opaque Ether reference (PluginFileRefPrefix) that Ether maps back to
+// the file server-side: the path never leaves Ether, and the plugin's
+// grants are rechecked every time the file is listed or opened.
 type PluginReleaseRef struct {
 	Plugin string `json:"plugin"`
-	ID     string `json:"id,omitempty"`
-	File   string `json:"file,omitempty"`
+	ID     string `json:"id"`
 }
 
 // SourceLookup is a typed lookup on a category search, such as an album by

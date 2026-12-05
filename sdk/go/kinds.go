@@ -532,14 +532,15 @@ func (c SourceCandidate) CandidateRef() string {
 }
 
 // PluginReleaseRef identifies a source plugin's release: the plugin and
-// either the lazy stream id it answered the search with or, for an
-// owner-folder file stream, the file inside a folder the owner granted
-// that plugin. A file reference is rechecked against the plugin's current
-// grants every time it is listed or opened.
+// the lazy stream id it answered the search with. For a file inside a
+// folder the owner granted that plugin, ID is instead an opaque Ether
+// reference ("ether-file:...") that Ether maps back to the file
+// server-side: hand it back unchanged, never parse it. The path never
+// leaves Ether, and the plugin's grants are rechecked every time the
+// file is listed or opened.
 type PluginReleaseRef struct {
 	Plugin string `json:"plugin"`
-	ID     string `json:"id,omitempty"`
-	File   string `json:"file,omitempty"`
+	ID     string `json:"id"`
 }
 
 // KindMatchRequest asks a matcher to score candidates for one item.

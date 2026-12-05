@@ -35,7 +35,7 @@ func pluginReleaseOf(hint *core.ReleaseHint) *core.PluginReleaseRef {
 		return nil
 	}
 	ref := hint.Candidate.PluginRelease
-	if strings.TrimSpace(ref.Plugin) == "" || (strings.TrimSpace(ref.ID) == "" && strings.TrimSpace(ref.File) == "") {
+	if strings.TrimSpace(ref.Plugin) == "" || strings.TrimSpace(ref.ID) == "" {
 		return nil
 	}
 	return ref
@@ -50,9 +50,6 @@ func (r *KindResolver) pluginReleaseSource(ctx context.Context, ref core.PluginR
 	}
 	if len(ref.ID) > maxPluginReleaseIDBytes {
 		return plugins.Record{}, fmt.Errorf("plugin release id too long: %w", core.ErrReleaseRejected)
-	}
-	if len(ref.File) > maxPluginReleaseFileBytes {
-		return plugins.Record{}, fmt.Errorf("plugin release file too long: %w", core.ErrReleaseRejected)
 	}
 	rec, err := r.mgr.Get(ctx, ref.Plugin)
 	if err != nil || !rec.Enabled || rec.Manifest.SourceSearch() == nil {
@@ -89,9 +86,30 @@ func (r *KindResolver) fileSources() *StreamSources {
 
 // pluginFileReleaseMissing is a handed-back owner-folder file that no
 // longer passes its grant checks (revoked, unmounted, moved): unavailable
-// now, with nothing remembered against it, as a files route's 404 is.
+// now, with nothing remembered against it, as a files route's 404 is. The
+// error names only the file's base name, never its path.
 func pluginFileReleaseMissing(plugin, file string, err error) error {
+	if file == "" {
+		return fmt.Errorf("plugin %s folder file unavailable: %v: %w: %w", plugin, err, core.ErrSourceUnavailable, kindstream.ErrPluginAnswer)
+	}
 	return fmt.Errorf("plugin %s file %s: %v: %w: %w", plugin, filepath.Base(file), err, core.ErrSourceUnavailable, kindstream.ErrPluginAnswer)
+}
+
+// folderFilePath maps an opaque owner-folder reference back to its file,
+// server-side only. ok is false for an ordinary lazy reference.
+func (r *KindResolver) folderFilePath(ctx context.Context, ref core.PluginReleaseRef) (file string, ok bool, err error) {
+	raw, isFolder := strings.CutPrefix(strings.TrimSpace(ref.ID), core.PluginFileRefPrefix)
+	if !isFolder {
+		return "", false, nil
+	}
+	if r.pluginNZBs == nil {
+		return "", true, pluginFileReleaseMissing(ref.Plugin, "", core.ErrSourceUnavailable)
+	}
+	file, err = r.pluginNZBs.ResolvePluginFolderFile(ctx, ref.Plugin, raw)
+	if err != nil {
+		return "", true, pluginFileReleaseMissing(ref.Plugin, "", err)
+	}
+	return file, true, nil
 }
 
 // pluginReleaseFiles answers release_files for a plugin candidate.
@@ -101,7 +119,10 @@ func (r *KindResolver) pluginReleaseFiles(ctx context.Context, cand core.SourceC
 	if err != nil {
 		return nil, err
 	}
-	if file := strings.TrimSpace(ref.File); file != "" {
+	if file, isFolder, ferr := r.folderFilePath(ctx, ref); isFolder {
+		if ferr != nil {
+			return nil, ferr
+		}
 		local := r.fileSources()
 		var resolved string
 		var size int64
@@ -193,7 +214,10 @@ func (r *KindResolver) openPluginRelease(ctx context.Context, ref core.PluginRel
 			return nil, err
 		}
 	}
-	if file := strings.TrimSpace(ref.File); file != "" {
+	if file, isFolder, ferr := r.folderFilePath(ctx, ref); isFolder {
+		if ferr != nil {
+			return nil, ferr
+		}
 		// An owner-folder file is opened directly, through the same
 		// grant-checked local-file payload a title file stream uses; the
 		// plugin is not asked again.

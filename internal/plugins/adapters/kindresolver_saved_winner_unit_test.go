@@ -18,6 +18,12 @@ func (savedWinnerNZBStub) PluginReleaseIndexer(context.Context, core.Release) (s
 func (savedWinnerNZBStub) PluginReleaseReferences(context.Context, []core.Release) ([]string, []string) {
 	return nil, nil
 }
+func (savedWinnerNZBStub) PluginFolderFileReferences(context.Context, string, []string) []string {
+	return nil
+}
+func (savedWinnerNZBStub) ResolvePluginFolderFile(context.Context, string, string) (string, error) {
+	return "", core.ErrNotAvailable
+}
 func (savedWinnerNZBStub) RequestPluginNZB(context.Context, string, core.Release) ([]byte, string, error) {
 	return nil, "", core.ErrNotAvailable
 }

@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -16,8 +17,10 @@ import (
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/kindstream"
+	"github.com/braedonsaunders/ether/internal/newznab"
 	"github.com/braedonsaunders/ether/internal/plugins"
 	"github.com/braedonsaunders/ether/internal/plugins/adapters"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // A source plugin that declared category 3000 answers a Music
@@ -193,7 +196,14 @@ func TestCategorySearchOffersOwnerFolderFile(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	kr := adapters.NewKindResolver(adapters.KindResolverDeps{Manager: env.mgr, Indexer: env.sources, Sources: env.sources, Resolver: env.res, Engine: env.media})
+	sealer, err := config.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	refs := newznab.NewManager(store.OpenTest(t), nil, newznab.Options{PluginReferences: sealer})
+	t.Cleanup(refs.Close)
+
+	kr := adapters.NewKindResolver(adapters.KindResolverDeps{Manager: env.mgr, Indexer: env.sources, Sources: env.sources, PluginNZBs: refs, Resolver: env.res, Engine: env.media})
 	res, err := kr.ResolveSourcesWithResult(ctx, "community.example.films", core.SourceQuery{
 		Kind: "indexer_search", Query: "Sky Harbour", Category: "2000",
 	})
@@ -204,8 +214,22 @@ func TestCategorySearchOffersOwnerFolderFile(t *testing.T) {
 		t.Fatalf("candidates = %+v, want only the granted file", res.Candidates)
 	}
 	cand := res.Candidates[0]
-	if cand.PluginRelease == nil || cand.PluginRelease.Plugin != rec.ID || cand.PluginRelease.File == "" || cand.PluginRelease.ID != "" {
+	if cand.PluginRelease == nil || cand.PluginRelease.Plugin != rec.ID || !strings.HasPrefix(cand.PluginRelease.ID, core.PluginFileRefPrefix) {
 		t.Fatalf("candidate = %+v", cand)
+	}
+	// The path never leaves Ether: nothing a caller plugin receives may
+	// contain the granted folder or the file's path in it.
+	wire, err := json.Marshal(res)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(wire), granted) || strings.Contains(string(wire), movie) {
+		t.Fatalf("candidate payload leaks the folder path: %s", wire)
+	}
+	// A reference minted for one plugin does not resolve for another.
+	rawRef := strings.TrimPrefix(cand.PluginRelease.ID, core.PluginFileRefPrefix)
+	if _, err := refs.ResolvePluginFolderFile(ctx, "community.example.other", rawRef); err == nil {
+		t.Fatalf("folder reference resolved for the wrong plugin")
 	}
 	if cand.Size != int64(len(payload)) {
 		t.Fatalf("candidate size = %d, want %d", cand.Size, len(payload))

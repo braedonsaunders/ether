@@ -220,7 +220,8 @@ const maxPluginReleaseFileBytes = 4096
 // skipped, never an error, so ordinary sources stay as the fallback. Its
 // GUID matches a title file stream's, so film and episode playback opens
 // it through the local-file payload like a Radarr/Sonarr real file, and a
-// kind candidate handed back carries it as PluginRelease.File.
+// kind candidate handed back carries an opaque Ether reference to it
+// (core.PluginFileRefPrefix), never the path itself.
 func (b *addonBackend) pluginCategoryFileRelease(ctx context.Context, rec plugins.Record, st stremio.Stream, eb etherStream, cat int) (core.Release, bool) {
 	file := strings.TrimSpace(eb.File)
 	if file == "" || len(file) > maxPluginReleaseFileBytes {

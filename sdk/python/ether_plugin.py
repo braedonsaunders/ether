@@ -4338,14 +4338,15 @@ class DebridServiceRef(TypedDict):
 
 
 class PluginReleaseRef(TypedDict, total=False):
-    """A source plugin's release: the plugin and either its lazy stream id
-    or ``file``, a file inside a folder the owner granted that plugin.
-    A file reference is rechecked against the plugin's current grants
-    every time it is listed or opened."""
+    """A source plugin's release: the plugin and its lazy stream id.
+    For a file inside a folder the owner granted that plugin, ``id``
+    is instead an opaque Ether reference (``ether-file:...``) that
+    Ether maps back to the file server-side: hand it back unchanged,
+    never parse it. The path never leaves Ether, and the plugin's
+    grants are rechecked every time the file is listed or opened."""
 
     plugin: str
     id: str
-    file: str
 
 
 class SourceCandidate(TypedDict, total=False):

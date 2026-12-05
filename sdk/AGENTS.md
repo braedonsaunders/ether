@@ -485,10 +485,12 @@ one file itself, and opens it like a Radarr/Sonarr file already on disk —
 no `releaseFiles` / `openStream` handlers needed. A file outside your
 grants or in a folder that is temporarily unmounted is skipped or
 unavailable and the caller's other sources take over; nothing is
-remembered against it. The candidate other plugins receive carries the
-path (`pluginRelease.file`), so use a lazy stream whose open route answers
-`{file}` when you would rather keep paths to yourself. See the
-`sourceSearch` route in `sdk/examples/local-folders`.
+remembered against it. The candidate other plugins receive carries only
+an opaque Ether reference (`pluginRelease.id` starting `ether-file:`) that
+Ether maps back to the file server-side — the path itself never leaves
+Ether towards other plugins, apps or events, and callers hand the
+reference back unchanged. See the `sourceSearch` route in
+`sdk/examples/local-folders`.
 
 If your upstream answers a whole season in one request, set
 `contributes.source.season: true`: "Pin a release for every episode" then

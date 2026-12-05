@@ -527,7 +527,8 @@
         "pluginRelease": {
           "type": "object",
           "required": [
-            "plugin"
+            "plugin",
+            "id"
           ],
           "properties": {
             "plugin": {
@@ -535,15 +536,11 @@
             },
             "id": {
               "type": "string",
-              "maxLength": 512
-            },
-            "file": {
-              "type": "string",
-              "maxLength": 4096,
-              "description": "For an owner-folder candidate: the file inside a folder the owner granted the source plugin, instead of a lazy id. Rechecked against the plugin's current grants on list and open."
+              "maxLength": 512,
+              "description": "The lazy stream id the plugin answered with, or an opaque ether-file: reference Ether minted for a file in a folder the owner granted that plugin. Hand it back unchanged; the file's path never appears here."
             }
           },
-          "description": "A release a stream_source plugin answered for a category it declared (ether.contributes.source.search): the plugin id and either its lazy stream id or an owner-folder file. It has no infoHash, magnet or nzbUrl; release_files lists its files (asking the plugin for a lazy release, or the one file itself) and a release source opens it, a lazy release through the plugin's open route and a file directly under the owner's folder grants."
+          "description": "A release a stream_source plugin answered for a category it declared (ether.contributes.source.search): the plugin id and either its lazy stream id or an opaque ether-file: reference to an owner-folder file. It has no infoHash, magnet or nzbUrl; release_files lists its files (asking the plugin for a lazy release, or the one file itself) and a release source opens it, a lazy release through the plugin's open route and a folder file directly under the owner's folder grants, which Ether rechecks on list and open."
         },
         "nzbRef": {
           "type": "string",

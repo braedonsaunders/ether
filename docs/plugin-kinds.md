@@ -798,12 +798,14 @@ A candidate with `pluginRelease: {plugin, id}` came from a source plugin's
 category search (below). It has no `infoHash` or `nzbUrl`: hand the candidate
 back to `release_files` (Ether asks the plugin for its files) and return it in
 a `release` source with `release.file` or `release.fileIndex`; Ether opens it
-through that plugin. A candidate with `pluginRelease: {plugin, file}` is the
-same idea for one file the plugin keeps in a folder the owner granted it:
-`release_files` lists that one file and Ether opens it directly, checking
-the plugin's folder grants again each time, so a revoked grant or an
-unmounted folder makes the candidate unavailable and your other candidates
-take over. Neither is ever cached on debrid, so skip `debrid_check` and
+through that plugin. A candidate whose `pluginRelease.id` starts with
+`ether-file:` is the same idea for one file the plugin keeps in a folder the
+owner granted it: the id is an opaque Ether reference (the file's path never
+leaves Ether — hand the candidate back unchanged), `release_files` lists
+that one file by name, and Ether opens it directly, checking the plugin's
+folder grants again each time, so a revoked grant or an unmounted folder
+makes the candidate unavailable and your other candidates take over.
+Neither is ever cached on debrid, so skip `debrid_check` and
 `usenet_check` for them.
 
 ### Source plugins that answer category searches
@@ -851,13 +853,14 @@ every other add-on keeps refusing scoped searches:
   other candidates; nothing is remembered against the file, so it simply
   works again when the folder is back. You do not need `/ether/files/{id}`
   or `/ether/open/{id}` for it: the candidate carries
-  `pluginRelease: {plugin, file}`, `release_files` lists the one file, and
-  Ether opens it the same way it opens a Radarr or Sonarr file already on
-  disk. There is no scanning and no library: you answer one search at a
-  time, and matching titles to files stays your job (the
-  `sdk/examples/local-folders` example does this for films and episodes).
-  Prefer a lazy stream whose open route answers `{file}` when you do not
-  want the path itself in the candidate other plugins receive.
+  `pluginRelease: {plugin, id: "ether-file:..."}` — an opaque reference
+  Ether maps back to the file itself, so the path never appears in a
+  candidate, a payload or an event that other plugins (or apps) can read —
+  `release_files` lists the one file by name, and Ether opens it the same
+  way it opens a Radarr or Sonarr file already on disk. There is no scanning
+  and no library: you answer one search at a time, and matching titles to
+  files stays your job (the `sdk/examples/local-folders` example does this
+  for films and episodes).
 - `GET /ether/files/{id}` answers `release_files` for a lazy release:
   `{files: [{path, size?}]}` in the order `fileIndex` counts (at most 2,000).
 - `GET /ether/open/{id}?file=&fileIndex=` opens the chosen file, answering

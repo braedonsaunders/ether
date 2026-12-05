@@ -1393,11 +1393,10 @@ export interface SourceCandidate {
   pluginRelease?: PluginReleaseRef;
 }
 
-/** A source plugin's release: the plugin id and either the lazy stream id it answered the search with, or `file`, a file inside a folder the owner granted that plugin. A file reference is rechecked against the plugin's current grants every time it is listed or opened. */
+/** A source plugin's release: the plugin id and the lazy stream id it answered the search with. For a file inside a folder the owner granted that plugin, `id` is instead an opaque Ether reference (`ether-file:...`) that Ether maps back to the file server-side: hand it back unchanged, never parse it. The path never leaves Ether, and the plugin's grants are rechecked every time the file is listed or opened. */
 export interface PluginReleaseRef {
   plugin: string;
-  id?: string;
-  file?: string;
+  id: string;
 }
 
 /** A typed lookup on a category search. */
