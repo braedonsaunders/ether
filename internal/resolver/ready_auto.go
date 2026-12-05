@@ -124,7 +124,9 @@ func (s *Service) resolveReadyAuto(ctx context.Context, req core.ResolveRequest,
 		}
 		if selection.Decide != nil {
 			d := selection.Decide(probe, &core.Resolution{Release: c.rel, Title: req.Title.Key})
-			if d.Kind == "" || (videoOff || preferReadyCopy && c.knownVideoCopy()) && d.EncodesVideo(probe) ||
+			// An estimate can earn a ready attempt by confirming a copy.
+			// Measured media can also start with an allowed encode.
+			if d.Kind == "" || (videoOff || !ok) && d.EncodesVideo(probe) ||
 				d.Kind == core.DecisionDirectPlay && !selection.Options.DirectPlay ||
 				d.VideoCopy && d.Kind != core.DecisionDirectPlay && !selection.Options.DirectStream {
 				continue

@@ -77,13 +77,17 @@ func TestPreparedAutoRanksReadySourcesBeforeLiveSearchFinishes(t *testing.T) {
 				caps.NoVideoTranscode = videoOff
 				ctx = core.WithIndexerPurpose(ctx, core.IndexerPurposePlayback)
 				ctx, _ = core.WithAudioSearch(ctx, func(core.Release) bool { return false })
+				decide := func(info core.MediaInfo, _ *core.Resolution) core.Decision {
+					if info.Video().Codec == "hevc" {
+						return core.Decision{Kind: core.DecisionTranscode, ToneMap: true}
+					}
+					return core.Decision{Kind: core.DecisionRemux, VideoCopy: true}
+				}
 				ctx = core.WithSourceDecision(ctx, core.SourceDecision{
 					Options: core.DecideOptions{DirectStream: true, AudioStream: -1, SubtitleStream: -1},
-					Decide: func(info core.MediaInfo, _ *core.Resolution) core.Decision {
-						if info.Video().Codec == "hevc" {
-							return core.Decision{Kind: core.DecisionTranscode, ToneMap: true}
-						}
-						return core.Decision{Kind: core.DecisionRemux, VideoCopy: true}
+					Decide:  decide,
+					Compatibility: func(info core.MediaInfo, res *core.Resolution, _ core.ClientCaps) core.Decision {
+						return decide(info, res)
 					},
 				})
 				var got *core.Resolution

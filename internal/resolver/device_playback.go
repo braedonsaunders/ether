@@ -327,6 +327,7 @@ func (s *Service) includeVideoCopyVersion(ctx context.Context, req core.ResolveR
 // preferReadyVelaVideoCopy uses the device video penalty before attempting
 // source opens. A compatible, ready release can avoid a video encode, but
 // must still satisfy the owner's rules, language, edition and delivery fit.
+// Keep the higher resolution when video conversion is available.
 func (s *Service) preferReadyVelaVideoCopy(ctx context.Context, req core.ResolveRequest, cands []candidate, trace *Trace) bool {
 	if len(cands) < 2 || cands[0].videoPenalty == 0 || req.Client.Protocol != "vela" ||
 		s.resolverCfg().PreferDirectVersions == "off" || !playbackSearch(ctx) ||
@@ -340,11 +341,13 @@ func (s *Service) preferReadyVelaVideoCopy(ctx context.Context, req core.Resolve
 		return false
 	}
 	lead := cands[0]
+	videoOff, _ := s.transcodeSettingsFor(req.Client)
 	var ready []candidate
 	var rest []candidate
 	for _, c := range cands {
 		if c.knownVideoCopy() && c.rel.Info.Edition == lead.rel.Info.Edition && c.bandwidth >= lead.bandwidth &&
 			(c.rel.Info.Height >= 720 || c.rel.Info.Height == lead.rel.Info.Height) &&
+			(videoOff || c.rel.Info.Height >= lead.rel.Info.Height) &&
 			sameDevicePreferenceBand(c, lead, true) && c.policy.Fallback <= lead.policy.Fallback &&
 			(!lead.localFirst || c.localFirst) && (!lead.subtitlePriority || c.subtitlePriority) &&
 			c.keys.sourceBand <= lead.keys.sourceBand &&
