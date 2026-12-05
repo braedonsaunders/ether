@@ -25,7 +25,8 @@ type ReadyEntry struct {
 // episode) slot whose monitor has a title and whose cached probe decodes with
 // a positive exact size. Slot selection matches ReadyReleaseForSlot with an
 // empty profile: an unprofiled row first, then the most recently checked.
-// Only monitored titles are listed; the TMDB catalogue is never consulted.
+// Only monitored titles are listed, and never keep-local ones
+// (Monitor.ExposeOverWebDAV); the TMDB catalogue is never consulted.
 //
 // When NZBs is configured, a row whose durable .nzb is missing is unplayable
 // and is skipped, so the slot falls through to its next intact candidate or
@@ -37,7 +38,7 @@ func (l *Library) ReadyEntries(ctx context.Context) ([]ReadyEntry, error) {
 	if l == nil || l.Store == nil {
 		return nil, nil
 	}
-	rows, err := l.Store.db.QueryContext(ctx, `SELECT v.catalog_key, v.season, v.episode, v.release_id, v.probe_json, v.nzb_blob_key, v.checked_at, m.media_type, m.title, m.year
+	rows, err := l.Store.db.QueryContext(ctx, `SELECT v.catalog_key, v.season, v.episode, v.release_id, v.probe_json, v.nzb_blob_key, v.checked_at, m.media_type, m.title, m.year, m.arr_ownership
 FROM validated_releases v JOIN library_monitors m ON m.catalog_key = v.catalog_key
 WHERE v.status = ? AND m.title <> ''
 ORDER BY v.catalog_key, v.season, v.episode, CASE WHEN v.quality_profile = '' THEN 0 ELSE 1 END, v.checked_at DESC, v.id DESC`, ReleaseReady)
@@ -62,9 +63,14 @@ ORDER BY v.catalog_key, v.season, v.episode, CASE WHEN v.quality_profile = '' TH
 			probeJSON string
 			nzbKey    string
 			checkedAt int64
+			ownership string
 		)
-		if err := rows.Scan(&e.CatalogKey, &e.Season, &e.Episode, &e.ReleaseID, &probeJSON, &nzbKey, &checkedAt, &e.MediaType, &e.Title, &e.Year); err != nil {
+		if err := rows.Scan(&e.CatalogKey, &e.Season, &e.Episode, &e.ReleaseID, &probeJSON, &nzbKey, &checkedAt, &e.MediaType, &e.Title, &e.Year, &ownership); err != nil {
 			return nil, err
+		}
+		// keep-local titles are served from disk by their Arr app.
+		if !(Monitor{ArrOwnership: ownership}).ExposeOverWebDAV() {
+			continue
 		}
 		cur := slot{key: e.CatalogKey, season: e.Season, episode: e.Episode}
 		if seen && cur.key == last.key && cur.season == last.season && cur.episode == last.episode {
