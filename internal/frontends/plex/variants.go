@@ -287,6 +287,7 @@ func (s *Server) mediaForVariants(ctx context.Context, pr *Request, t *frontend.
 				active = ps
 			}
 			sel := s.mediaTrackSelection(ctx, pr, t, active, info, partSelection)
+			sel = languageVersionSelection(sel, info, v.ID)
 			m.Part[0].Stream = s.issuedStreams(t.Key, ik, m.ID, info, sel, pr.User, pr)
 		}
 		// The admitted version stays selected while its probe is pending,

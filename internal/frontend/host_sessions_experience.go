@@ -21,6 +21,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/langtag"
 	plexmeta "github.com/braedonsaunders/ether/internal/plexmeta"
+	"github.com/braedonsaunders/ether/internal/releasepolicy"
 	"github.com/braedonsaunders/ether/internal/trackprefs"
 )
 
@@ -1884,6 +1885,13 @@ func HomePurpose(h core.Hub) core.RowPurpose {
 	default:
 		return "recommendation"
 	}
+}
+
+// AudioPositionForLanguage selects the audio stream position in one
+// language (the shared releasepolicy picker, so a rendered badge and
+// the playback plan never disagree), or -1 when none exists.
+func AudioPositionForLanguage(info core.MediaInfo, lang string) int {
+	return releasepolicy.AudioPositionForLanguage(info, lang)
 }
 
 // PickAudio selects an audio stream position, or -1 when none exists.

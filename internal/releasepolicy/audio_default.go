@@ -43,6 +43,14 @@ func audioLanguagePosition(streams []core.StreamInfo, lang string) int {
 	return matching
 }
 
+// AudioPositionForLanguage returns the position in info.Streams of
+// the audio track in lang, or -1 when the media carries none. It is
+// the one picker behind both playback's track selection and every
+// frontend's selected/default stream badge, so the two never disagree.
+func AudioPositionForLanguage(info core.MediaInfo, lang string) int {
+	return audioLanguagePosition(info.Streams, lang)
+}
+
 // AudioStreamForLanguage returns the absolute stream index of the
 // audio track in lang, or -1 when the media carries none.
 func AudioStreamForLanguage(info core.MediaInfo, lang string) int {

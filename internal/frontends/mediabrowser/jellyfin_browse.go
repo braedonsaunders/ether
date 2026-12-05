@@ -1332,6 +1332,7 @@ func (i *instance) jellyfinEditions(r *http.Request, viewer *frontend.Viewer, ti
 		if i.protocol == "emby" {
 			i.versionSourceFacts(source, version)
 			i.embyMediaSourceDTO(source, ids.RatingKeyGUID(title.Key), version.Media)
+			applyLanguageVersionAudioDefault(source, version.Media, version.ID)
 			// Emby list rows omit chapter arrays too. Detail keeps them.
 			delete(source, "Chapters")
 			out = append(out, jellyfinEdition{handle: id, source: source, media: version.Media})
@@ -1339,6 +1340,7 @@ func (i *instance) jellyfinEditions(r *http.Request, viewer *frontend.Viewer, ti
 		}
 		jellyfinMediaSourceShape(source, title.Title)
 		i.jellyfinMediaSourceDTO(source, version.Media, false)
+		applyLanguageVersionAudioDefault(source, version.Media, version.ID)
 		// Jellyfin list rows omit chapter arrays. Detail keeps them.
 		delete(source, "Chapters")
 		out = append(out, jellyfinEdition{handle: id, source: source, media: version.Media})

@@ -59,6 +59,23 @@ func (i *instance) jellyfinViewerStreamDefaults(r *http.Request, v *frontend.Vie
 	}
 }
 
+// applyLanguageVersionAudioDefault points a per-language version's
+// DefaultAudioStreamIndex at its own language's track, ahead of the
+// container's flags and the viewer's general rules. Versions whose
+// selector is not a per-language slot are untouched.
+func applyLanguageVersionAudioDefault(source map[string]any, media frontend.MediaInfo, selector string) {
+	if media.Estimated {
+		return
+	}
+	lang := frontend.VersionSlotLanguage(selector)
+	if lang == "" {
+		return
+	}
+	if pos := frontend.AudioPositionForLanguage(media, lang); pos >= 0 {
+		source["DefaultAudioStreamIndex"] = media.Streams[pos].Index
+	}
+}
+
 // jellyfinDefaultStreamIndexes follows Jellyfin when the container does not
 // mark a default: the first audio stream, and -1 for subtitles so none is
 // selected. A marked default wins, and the earliest mark wins when several

@@ -20,6 +20,9 @@ func TestAudioStreamForLanguage(t *testing.T) {
 	if got := AudioStreamForLanguage(info, "italian"); got != 2 {
 		t.Errorf("italian stream = %d, want 2", got)
 	}
+	if got := AudioPositionForLanguage(info, "italian"); got != 2 {
+		t.Errorf("italian position = %d, want 2", got)
+	}
 	if got := AudioStreamForLanguage(info, "french"); got != -1 {
 		t.Errorf("french stream = %d, want -1", got)
 	}

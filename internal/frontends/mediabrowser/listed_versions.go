@@ -94,6 +94,7 @@ func (i *instance) listedVersionSources(r *http.Request, viewer *frontend.Viewer
 		source["Name"] = quality.DistinctVersionLabel(v.Label, usedLabels)
 		i.mediaSourceDialect(source)
 		i.jellyfinMediaSourceDTO(source, v.Info, false)
+		applyLanguageVersionAudioDefault(source, v.Info, v.ID)
 		jellyfinMediaSourceShape(source, title.Title)
 		delete(source, "Chapters")
 		i.completeFileSource(r, source, title, "")

@@ -192,6 +192,7 @@ func (i *instance) releaseVersionSourceWithHandle(r *http.Request, scope fronten
 		i.jellyfinMediaSourceDTO(source, v.Info, false)
 		i.jellyfinViewerStreamDefaults(r, scope.Viewer, key, original, source, v.Info)
 	}
+	applyLanguageVersionAudioDefault(source, v.Info, v.ID)
 	return source, true
 }
 
@@ -497,6 +498,7 @@ func (i *instance) detailSources(r *http.Request, v *frontend.Viewer, token stri
 			i.jellyfinMediaSourceDTO(source, version.Media, false)
 			i.jellyfinViewerStreamDefaults(r, v, key, d.Title.Language, source, version.Media)
 		}
+		applyLanguageVersionAudioDefault(source, version.Media, version.ID)
 		sources = append(sources, source)
 	}
 	if needDefault && releaseID == "" {

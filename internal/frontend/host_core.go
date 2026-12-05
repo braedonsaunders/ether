@@ -251,6 +251,12 @@ func IsAutoVersionSelector(selector string) bool {
 	return core.IsAutoVersionSelector(selector)
 }
 
+// VersionSlotLanguage returns the audio language a per-language
+// version slot was offered for, or "" for any other version.
+func VersionSlotLanguage(selector string) string {
+	return core.VersionSlotLanguage(selector)
+}
+
 var WithVersionOffer = core.WithVersionOffer
 var WithVersionVariantOffer = core.WithVersionVariantOffer
 var ExactVersionRelease = core.ExactVersionRelease
