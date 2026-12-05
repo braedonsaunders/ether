@@ -98,6 +98,10 @@ type Deps struct {
 	// DebridFileMeta returns already-fetched debrid file path and size from
 	// memory without any database or API calls.
 	DebridFileMeta func(rel core.Release) (path string, size int64, ok bool)
+	// ExternalMediaInfo returns another server's probe of the file rel stands
+	// for (RemuxDB), from memory. It fills only versions Ether has not
+	// probed, and the facts stay Estimated.
+	ExternalMediaInfo func(title *core.Title, rel core.Release, filePath string) (core.MediaInfo, bool)
 	// ContentIDOf maps a release ID to its known W116 content ID in memory.
 	ContentIDOf func(releaseID string) string
 	// OnVersionProbed notifies listeners when probe facts are recorded for a release.

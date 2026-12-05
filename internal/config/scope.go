@@ -49,6 +49,7 @@ var sectionScopes = map[string]Scope{
 	"llm":            Shared,
 	"updates":        Shared, // incl. maxDrain: every node drains the same way
 	"markers":        Shared,
+	"remuxdb":        Shared,
 	"personalize":    Shared,
 	"clients":        Shared,
 	"setupComplete":  Shared,

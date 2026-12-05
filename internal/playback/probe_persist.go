@@ -381,6 +381,18 @@ func (m *Manager) WithCachedVariantInfo(ctx context.Context, user *core.User, ti
 					enrichEstimatedFromDebridMeta(&out[i], title, filePath, size)
 				}
 			}
+			if out[i].Info.Estimated && m.deps.ExternalMediaInfo != nil {
+				var filePath string
+				if m.deps.DebridFileMeta != nil {
+					filePath, _, _ = m.deps.DebridFileMeta(probeRel)
+				}
+				if info, ok := m.deps.ExternalMediaInfo(title, probeRel, filePath); ok {
+					if info.FileSize <= 0 {
+						info.FileSize = out[i].Info.FileSize
+					}
+					out[i].Info = info
+				}
+			}
 			if !out[i].Info.Estimated && out[i].Info.Size > 0 && out[i].Release.Size <= 0 {
 				out[i].Release.Size = out[i].Info.Size
 			}
