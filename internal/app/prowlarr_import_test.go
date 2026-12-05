@@ -491,6 +491,7 @@ func TestProwlarrSyncKeepsOwnerOverrides(t *testing.T) {
 		for i := range c.Indexers {
 			if c.Indexers[i].ID == prefix+"4" {
 				c.Indexers[i].DailyLimit, c.Indexers[i].DailyGrabs, c.Indexers[i].Priority, c.Indexers[i].Enabled, c.Indexers[i].TimeoutSeconds = 50, 5, 1, false, 90
+				c.Indexers[i].Transport = config.IndexerTransportImpersonate
 			}
 		}
 		return nil
@@ -507,10 +508,10 @@ func TestProwlarrSyncKeepsOwnerOverrides(t *testing.T) {
 	for _, ix := range store.Get().Indexers {
 		got[ix.ID] = ix
 	}
-	if ix := got[prefix+"4"]; ix.DailyLimit != 50 || ix.DailyGrabs != 5 || ix.Priority != 1 || ix.Enabled || ix.TimeoutSeconds != 90 {
+	if ix := got[prefix+"4"]; ix.DailyLimit != 50 || ix.DailyGrabs != 5 || ix.Priority != 1 || ix.Enabled || ix.TimeoutSeconds != 90 || ix.Transport != config.IndexerTransportImpersonate {
 		t.Fatalf("owner edits lost on sync: %+v", ix)
 	}
-	if ix := got[prefix+"5"]; ix.DailyLimit != 200 || ix.Priority != 20 || !ix.Enabled {
+	if ix := got[prefix+"5"]; ix.DailyLimit != 200 || ix.Priority != 20 || !ix.Enabled || ix.Transport != "" {
 		t.Fatalf("untouched indexer did not follow the connection: %+v", ix)
 	}
 }

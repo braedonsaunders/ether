@@ -461,6 +461,9 @@ type Indexer struct {
 	// is the site address and Protocol follows the definition; for an
 	// add-on URL is its install link and results are torrents.
 	Kind string `json:"kind,omitempty"`
+	// Transport opts this Newznab/Torznab connection into an alternative
+	// HTTP transport. Empty keeps Ether's regular transport.
+	Transport string `json:"transport,omitempty"`
 	// UseAddonOrder keeps a Stremio add-on's own result order among its
 	// releases instead of re-ranking them with the quality profile. Hard
 	// compatibility, language, reject and health rules still apply; indexer
@@ -539,6 +542,37 @@ func IndexerTimeoutProblem(sec int) string {
 		return fmt.Sprintf("must be between 0 and %d", MaxIndexerTimeoutSeconds)
 	}
 	return ""
+}
+
+const IndexerTransportImpersonate = "impersonate"
+
+// ImpersonateProfile returns the selected wire profile. The original
+// persisted value keeps the NZBGet profile for backwards compatibility.
+func (ix Indexer) ImpersonateProfile() string {
+	switch ix.Transport {
+	case IndexerTransportImpersonate:
+		return "nzbget"
+	case "impersonate:sonarr", "impersonate:radarr", "impersonate:prowlarr", "impersonate:sabnzbd", "impersonate:nzbhydra2", "impersonate:chrome":
+		return strings.TrimPrefix(ix.Transport, "impersonate:")
+	}
+	return ""
+}
+
+// TransportProblem validates the owner's optional indexer transport selection.
+func (ix Indexer) TransportProblem() string {
+	switch ix.Transport {
+	case "":
+		return ""
+	default:
+		if ix.ImpersonateProfile() == "" {
+			return "must be empty or a supported Impersonate profile"
+		}
+		switch ix.Kind {
+		case "", IndexerKindNewznab, IndexerKindZilean:
+			return ""
+		}
+		return "is only supported for Newznab and Torznab connections"
+	}
 }
 
 // IndexerImport is one Prowlarr sync's values for an imported indexer.

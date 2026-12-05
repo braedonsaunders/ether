@@ -22,12 +22,16 @@ describe("Sources › Indexers Zilean instances", () => {
     fireEvent.change(within(drawer).getByLabelText("Instance URL"), {
       target: { value: "  http://zilean:8181  " },
     });
+    const transport = within(drawer).getByRole("combobox", { name: "HTTP transport" });
+    expect(transport).toHaveValue("");
+    fireEvent.change(transport, { target: { value: "impersonate:sonarr" } });
 
     fireEvent.click(within(drawer).getByRole("button", { name: /Test/ }));
     await waitFor(() => expect(calls(fake, "POST", "/test/indexer")).toHaveLength(1));
     expect(calls(fake, "POST", "/test/indexer")[0]!.body).toMatchObject({
       kind: "zilean",
       url: "http://zilean:8181",
+      transport: "impersonate:sonarr",
     });
 
     fireEvent.click(within(drawer).getByRole("button", { name: "Save indexer" }));
@@ -39,6 +43,7 @@ describe("Sources › Indexers Zilean instances", () => {
       protocol: "torrent",
       url: "http://zilean:8181",
       enabled: true,
+      transport: "impersonate:sonarr",
     });
     const list = screen.getByRole("region", { name: "Indexers" });
     await waitFor(() => expect(within(list).getAllByText("Zilean").length).toBeGreaterThan(0));

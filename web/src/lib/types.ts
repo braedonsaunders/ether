@@ -28,6 +28,16 @@ export interface Indexer {
   dailyGrabs: number;
   /** Per-request HTTP timeout in seconds; 0 or omitted uses the automatic default (30s, or 60s for Prowlarr). */
   timeoutSeconds?: number;
+  /** Optional HTTP transport for this Newznab/Torznab connection. */
+  transport?:
+    | ""
+    | "impersonate"
+    | "impersonate:sonarr"
+    | "impersonate:radarr"
+    | "impersonate:prowlarr"
+    | "impersonate:sabnzbd"
+    | "impersonate:nzbhydra2"
+    | "impersonate:chrome";
   prowlarrImport?: object;
   priority: number;
   enabled: boolean;

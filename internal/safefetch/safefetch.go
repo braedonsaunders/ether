@@ -74,10 +74,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
+	"reflect"
 	"strconv"
 	"strings"
 	"time"
@@ -175,6 +177,24 @@ type Guard struct {
 	// Dial opens a connection to a validated "IP:port" address; nil uses
 	// a zero net.Dialer.
 	Dial func(ctx context.Context, network, addr string) (net.Conn, error)
+	// IndexerTransport is an optional transport for validated requests to an
+	// explicit trusted origin. Returning nil, nil keeps the native transport.
+	IndexerTransport func(*http.Request, IndexerRoute) (*http.Response, error)
+	// UseIndexerTransport avoids constructing the route for unselected requests.
+	UseIndexerTransport func(*http.Request) bool
+}
+
+// IndexerRoute is the result of SafeFetch's destination and proxy checks.
+type IndexerRoute struct {
+	Addresses              []string
+	Proxy                  *url.URL
+	ProxyDial              func(context.Context, string, string) (net.Conn, error)
+	TLSHandshakeTimeout    time.Duration
+	ResponseHeaderTimeout  time.Duration
+	MaxResponseHeaderBytes int64
+	// ForwardHTTP writes an HTTP/1.x request in absolute form over a
+	// selected HTTP(S) forward proxy using the already validated address.
+	ForwardHTTP func(*http.Request, string) (*http.Response, error)
 }
 
 func (g *Guard) lookup(ctx context.Context, host string) ([]netip.Addr, error) {
@@ -789,6 +809,14 @@ func (g *Guard) policyTransport(base http.RoundTripper, trusted bool) http.Round
 	if !ok {
 		return unsupportedTransport{base: base}
 	}
+	tlsOverrides := false
+	if ht.TLSClientConfig != nil {
+		cfg := ht.TLSClientConfig.Clone()
+		// net/http fills this field when it configures its HTTP/2 defaults.
+		// ALPN is intentionally part of the selected compatibility profile.
+		cfg.NextProtos = nil
+		tlsOverrides = !reflect.DeepEqual(cfg, &tls.Config{})
+	}
 	dial := func(ctx context.Context, network, addr string) (net.Conn, error) {
 		dec, ok := decisionFromContext(ctx)
 		if !ok || dec.trusted != trusted || addr != dec.poolAddr {
@@ -840,13 +868,14 @@ func (g *Guard) policyTransport(base http.RoundTripper, trusted bool) http.Round
 		}
 	}
 	return policyTransport{
-		guard:     g,
-		trusted:   trusted,
-		selector:  ht.Proxy,
-		tlsConfig: ht.TLSClientConfig,
-		proxyDial: proxyDial,
-		direct:    direct,
-		proxied:   proxied,
+		guard:        g,
+		trusted:      trusted,
+		selector:     ht.Proxy,
+		tlsConfig:    ht.TLSClientConfig,
+		tlsOverrides: tlsOverrides,
+		proxyDial:    proxyDial,
+		direct:       direct,
+		proxied:      proxied,
 	}
 }
 
@@ -901,11 +930,12 @@ type policyTransport struct {
 	// selector is the owner's Proxy function from the base transport.
 	// It is called exactly once per RoundTrip (here), never by the
 	// inner transports.
-	selector  func(*http.Request) (*url.URL, error)
-	tlsConfig *tls.Config // base template; cloned, never mutated
-	proxyDial func(ctx context.Context, network, addr string) (net.Conn, error)
-	direct    *http.Transport
-	proxied   *http.Transport
+	selector     func(*http.Request) (*url.URL, error)
+	tlsConfig    *tls.Config // base template; cloned, never mutated
+	tlsOverrides bool
+	proxyDial    func(ctx context.Context, network, addr string) (net.Conn, error)
+	direct       *http.Transport
+	proxied      *http.Transport
 }
 
 // supportedProxy accepts the schemes that can be pinned to a validated IP.
@@ -941,7 +971,7 @@ func (p policyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if err != nil {
 		return nil, err
 	}
-	ip := ips[0]
+	ip := ips[0].Unmap()
 	// 2) Selecionar a rota UMA vez, sobre a requisição original.
 	// A trusted destination that is not public stays direct: the proxy
 	// must not be asked to dial a LAN address the guard already accepted.
@@ -967,7 +997,34 @@ func (p policyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		host:          req.URL.Hostname(),
 		targetAddr:    net.JoinHostPort(ip.String(), port),
 	}
-	bound := req.Clone(context.WithValue(ctx, routeDecisionKey{}, dec))
+	if alternate := p.guard.IndexerTransport; alternate != nil && p.trusted && trustedOrigin(ctx) == originKey(req.URL) &&
+		(p.guard.UseIndexerTransport == nil || p.guard.UseIndexerTransport(req)) &&
+		p.canUseIndexerTransport(req, proxyURL) {
+		route := IndexerRoute{
+			Addresses: make([]string, len(ips)), Proxy: proxyURL, ProxyDial: p.proxyDial,
+			ResponseHeaderTimeout:  p.direct.ResponseHeaderTimeout,
+			MaxResponseHeaderBytes: p.direct.MaxResponseHeaderBytes,
+		}
+		if proxyURL != nil {
+			route.TLSHandshakeTimeout = p.proxied.TLSHandshakeTimeout
+		}
+		for i, ip := range ips {
+			route.Addresses[i] = ip.Unmap().String()
+		}
+		if proxyURL != nil && (proxyURL.Scheme == "http" || proxyURL.Scheme == "https") && req.URL.Scheme == "http" {
+			route.ForwardHTTP = func(request *http.Request, version string) (*http.Response, error) {
+				bound := boundRequest(request, dec)
+				return p.roundTripViaHTTPProxy(bound, dec, version, true)
+			}
+		}
+		if resp, err := alternate(req, route); resp != nil || err != nil {
+			if resp != nil {
+				resp.Request = req
+			}
+			return resp, err
+		}
+	}
+	bound := boundRequest(req, dec)
 	// Include the entire validated set in the pool key: a connection to any
 	// candidate can only be reused when that complete set is still approved.
 	var poolKey strings.Builder
@@ -975,12 +1032,6 @@ func (p policyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		fmt.Fprintf(&poolKey, "%x-", candidate.As16())
 	}
 	dec.poolAddr = net.JoinHostPort(fmt.Sprintf("%s.%x", poolKey.String(), strings.ToLower(dec.host)), port)
-	bound.URL.Host = dec.targetAddr
-	if bound.Host == "" {
-		// Preserve the original Host header: with the URL rewritten to
-		// an IP, the transport would otherwise send the IP as Host.
-		bound.Host = req.URL.Host
-	}
 	var resp *http.Response
 	switch {
 	case proxyURL == nil:
@@ -1011,12 +1062,32 @@ func (p policyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		resp, err = cloned.RoundTrip(bound)
 	default:
 		// HTTP claro via proxy, escrito pela guarda (abaixo).
-		resp, err = p.roundTripViaHTTPProxy(bound, dec)
+		resp, err = p.roundTripViaHTTPProxy(bound, dec, "HTTP/1.1", false)
 	}
 	if resp != nil {
 		resp.Request = req
 	}
 	return resp, err
+}
+
+// Keep caller-supplied TLS constraints and custom CONNECT callbacks on
+// the native client. The alternate uses the normal Ether egress defaults.
+func (p policyTransport) canUseIndexerTransport(req *http.Request, proxyURL *url.URL) bool {
+	if p.tlsOverrides && (req.URL.Scheme == "https" || proxyURL != nil && proxyURL.Scheme == "https") {
+		return false
+	}
+	return proxyURL == nil || (p.proxied.ProxyConnectHeader == nil && p.proxied.GetProxyConnectHeader == nil && p.proxied.OnProxyConnectResponse == nil)
+}
+
+// boundRequest preserves the original authority while pinning the URL to the
+// validated IP for the selected route.
+func boundRequest(req *http.Request, dec *routeDecision) *http.Request {
+	bound := req.Clone(context.WithValue(req.Context(), routeDecisionKey{}, dec))
+	bound.URL.Host = dec.targetAddr
+	if bound.Host == "" {
+		bound.Host = req.URL.Host
+	}
+	return bound
 }
 
 // roundTripViaHTTPProxy sends one plain-HTTP request through the
@@ -1029,7 +1100,7 @@ func (p policyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 // connection is not pooled (closed with the response body); that is
 // the declared cost of this mode. Proxy auth comes from the proxy
 // URL's userinfo, as http.Transport would do.
-func (p policyTransport) roundTripViaHTTPProxy(bound *http.Request, dec *routeDecision) (*http.Response, error) {
+func (p policyTransport) roundTripViaHTTPProxy(bound *http.Request, dec *routeDecision, version string, alternate bool) (*http.Response, error) {
 	if !httpguts.ValidHostHeader(bound.Host) || (bound.Method != "" && !httpguts.ValidHeaderFieldName(bound.Method)) {
 		if bound.Body != nil {
 			bound.Body.Close()
@@ -1101,7 +1172,7 @@ func (p policyTransport) roundTripViaHTTPProxy(bound *http.Request, dec *routeDe
 	}
 	// bound.URL.Host já é o IP validado (rewrite em RoundTrip): a forma
 	// absoluta sai dele — sem o rewrite, sairia o hostname.
-	if _, err := fmt.Fprintf(bw, "%s http://%s%s HTTP/1.1\r\n", method, bound.URL.Host, bound.URL.RequestURI()); err != nil {
+	if _, err := fmt.Fprintf(bw, "%s http://%s%s %s\r\n", method, bound.URL.Host, bound.URL.RequestURI(), version); err != nil {
 		return fail(err)
 	}
 	if _, err := fmt.Fprintf(bw, "Host: %s\r\n", bound.Host); err != nil {
@@ -1182,7 +1253,17 @@ func (p policyTransport) roundTripViaHTTPProxy(bound *http.Request, dec *routeDe
 	if timeout := p.proxied.ResponseHeaderTimeout; timeout > 0 {
 		_ = conn.SetReadDeadline(time.Now().Add(timeout))
 	}
-	br := bufio.NewReader(conn)
+	var reader io.Reader = conn
+	var headerLimit *io.LimitedReader
+	if alternate {
+		limit := p.proxied.MaxResponseHeaderBytes
+		if limit <= 0 {
+			limit = 10 << 20
+		}
+		headerLimit = &io.LimitedReader{R: conn, N: limit}
+		reader = headerLimit
+	}
+	br := bufio.NewReader(reader)
 	var resp *http.Response
 	for n := 0; ; n++ {
 		resp, err = http.ReadResponse(br, bound)
@@ -1196,6 +1277,10 @@ func (p policyTransport) roundTripViaHTTPProxy(bound *http.Request, dec *routeDe
 		if n >= 9 {
 			return fail(errors.New("safefetch: too many informational responses"))
 		}
+	}
+	if headerLimit != nil {
+		// Once headers are complete, the consuming client limits the body.
+		headerLimit.N = math.MaxInt64
 	}
 	_ = conn.SetReadDeadline(time.Time{})
 	resp.Request = bound

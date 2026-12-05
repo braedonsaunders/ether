@@ -189,6 +189,39 @@ export function isZilean(ix: { kind?: string }) {
   return ix.kind === "zilean";
 }
 
+function IndexerTransportRow({
+  value,
+  error,
+  onChange,
+}: {
+  value: NonNullable<Indexer["transport"]>;
+  error?: string;
+  onChange: (value: NonNullable<Indexer["transport"]>) => void;
+}) {
+  return (
+    <SettingsRow
+      title={t("HTTP transport")}
+      description={error ? <span className="text-danger">{error}</span> : undefined}
+      control={
+        <select
+          aria-label={t("HTTP transport")}
+          value={value}
+          onChange={(event) => onChange(event.target.value as NonNullable<Indexer["transport"]>)}
+        >
+          <option value="">{t("Ether (default)")}</option>
+          <option value="impersonate:sonarr">Impersonate · Sonarr</option>
+          <option value="impersonate:radarr">Impersonate · Radarr</option>
+          <option value="impersonate:prowlarr">Impersonate · Prowlarr</option>
+          <option value="impersonate:sabnzbd">Impersonate · SABnzbd</option>
+          <option value="impersonate">Impersonate · NZBGet</option>
+          <option value="impersonate:nzbhydra2">Impersonate · NZBHydra2</option>
+          <option value="impersonate:chrome">Impersonate · Chrome</option>
+        </select>
+      }
+    />
+  );
+}
+
 /**
  * The per-indexer release language: the audio language of the releases an
  * indexer returns, used only to fill a bare DUAL/MULTI whose name names no
@@ -1009,6 +1042,11 @@ export function IndexerList({
                   error={errors.url}
                   onChange={(v) => set({ url: v })}
                 />
+                <IndexerTransportRow
+                  value={draft.transport ?? ""}
+                  error={errors.transport}
+                  onChange={(transport) => set({ transport })}
+                />
               </SettingsSection>
             ) : (
               <SettingsSection title={t("Connection")}>
@@ -1038,6 +1076,11 @@ export function IndexerList({
                   help={t("/api is added automatically.")}
                   error={errors.url}
                   onChange={(v) => set({ url: v })}
+                />
+                <IndexerTransportRow
+                  value={draft.transport ?? ""}
+                  error={errors.transport}
+                  onChange={(transport) => set({ transport })}
                 />
                 <SettingsRow stacked title={t("API key")}>
                   <SecretInput
