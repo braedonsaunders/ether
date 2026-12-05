@@ -9,12 +9,14 @@ import (
 	"net/netip"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/clientnet"
+	"github.com/braedonsaunders/ether/internal/handles/capability"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -632,6 +634,15 @@ func (fakeWebDAVGrants) ValidateGrantReference(_ context.Context, surface, ref s
 func TestWebDAVServeAuthenticatedExceedsLazyViewerCap(t *testing.T) {
 	ctx := context.Background()
 	db := store.OpenTest(t)
+	now := time.Date(2026, 12, 5, 0, 0, 0, 0, time.UTC)
+	var clock atomic.Int64
+	clock.Store(now.UnixMilli())
+	if _, err := db.Exec(`INSERT INTO capability_headers(namespace,digest,shard,viewer_id,surface,device_id,expires) VALUES('lazy-stream','other-surface',1,1,'stremio','',?)`, now.Add(time.Hour).UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO sessions_lazy_streams VALUES('other-surface','stremio',1,'grant','{}',?)`, now.Add(time.Hour).UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
 	active := func(_ context.Context, id int64) (*core.Viewer, error) { return &core.Viewer{ID: id}, nil }
 	events := NewEventBus(nil, active)
 	defer events.Close()
@@ -641,6 +652,7 @@ func TestWebDAVServeAuthenticatedExceedsLazyViewerCap(t *testing.T) {
 	}
 	broker, err := NewBroker(BrokerDeps{
 		SurfacePolicy: testSessionPolicy,
+		Now:           func() time.Time { return time.UnixMilli(clock.Load()) },
 		Events:        events,
 		Playback:      pb,
 		Transcoder:    fakeBrokerTranscoder{},
@@ -664,18 +676,79 @@ func TestWebDAVServeAuthenticatedExceedsLazyViewerCap(t *testing.T) {
 	// Simulate Plex/rclone scanning more distinct per-file device IDs than
 	// maxLazyViewerCapabilities within a single hour.
 	totalFiles := maxLazyViewerCapabilities + 10
-	for n := 1; n <= totalFiles; n++ {
-		req := frontend.PlanRequest{
+	requestFor := func(n int) frontend.PlanRequest {
+		return frontend.PlanRequest{
 			Viewer:   &core.Viewer{ID: 1},
 			Device:   core.Device{ID: fmt.Sprintf("webdav-file-%d", n)},
 			Protocol: "webdav",
 			Item:     core.MovieKey(int64(n)),
 			Intent:   frontend.PlayIntent{Options: frontend.DecideOptions{DirectPlay: true}},
 		}
+	}
+	bindingFor := func(n int) string {
+		return lazyHash(authenticatedFileToken("account-credential-secret", 1, requestFor(n)))
+	}
+	for n := 1; n <= totalFiles; n++ {
+		clock.Add(1)
+		req := requestFor(n)
 		w := httptest.NewRecorder()
-		lazy.(frontend.AuthenticatedLazyStreams).ServeAuthenticated(w, httptest.NewRequest(http.MethodGet, "/webdav/ready/movie.mkv", nil), "account-credential-secret", req)
+		lazy.(frontend.AuthenticatedLazyStreams).ServeAuthenticated(w, httptest.NewRequest(http.MethodGet, "/webdav/Movies/movie.mkv", nil), "account-credential-secret", req)
 		if w.Code != http.StatusOK {
 			t.Fatalf("file %d/%d: status=%d body=%s", n, totalFiles, w.Code, w.Body.String())
+		}
+		switch n {
+		case 1:
+			// Keep the oldest local transfer active through binding pressure.
+			broker.mu.Lock()
+			id := broker.lazySessions[bindingFor(1)].id
+			broker.mu.Unlock()
+			unregister, ok := broker.registerLazyTransfer(bindingFor(1), id, func() {})
+			if !ok {
+				t.Fatal("cannot register the oldest transfer")
+			}
+			defer unregister()
+		case 2:
+			// Two brokers can share a source. Finishing one response must
+			// leave the other broker's transfer protected.
+			source := capability.Header{HeaderScope: capability.HeaderScope{Namespace: "lazy-stream", ViewerID: 1, Surface: "webdav"}, Digest: bindingFor(2), ExpiresMillis: now.Add(time.Hour).UnixMilli()}
+			target := capability.Header{HeaderScope: capability.HeaderScope{Namespace: brokerTransferNamespace, ViewerID: 1, Surface: "webdav"}, Digest: lazyHash("remote-response-1"), ExpiresMillis: source.ExpiresMillis}
+			if _, err := prepareFlightTransfer(ctx, db, source, target, clock.Load()); err != nil {
+				t.Fatal(err)
+			}
+			other := target
+			other.Digest = lazyHash("remote-response-2")
+			if _, err := prepareFlightTransfer(ctx, db, source, other, clock.Load()); err != nil {
+				t.Fatal(err)
+			}
+			for _, finish := range []func() error{
+				func() error { return dropTransferHeader(ctx, db, target) },
+				func() error { return releaseWebDAVFlightClaim(ctx, db, source, target) },
+				func() error { return releaseRetirementClaim(ctx, db, source) },
+			} {
+				if err := finish(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var claims int
+			if err := db.QueryRow(`SELECT COUNT(*) FROM capability_claims WHERE namespace=? AND digest=?`, source.Namespace, source.Digest).Scan(&claims); err != nil || claims != 2 {
+				t.Fatalf("remaining transfer and retirement claims: count=%d err=%v", claims, err)
+			}
+		case maxLazyViewerBindings + 1:
+			broker.mu.Lock()
+			active, second, third := broker.lazySessions[bindingFor(1)], broker.lazySessions[bindingFor(2)], broker.lazySessions[bindingFor(3)]
+			broker.mu.Unlock()
+			if active.id == "" || second.id != "" || third.id == "" {
+				t.Fatal("binding pressure did not preserve the active transfer and retire the oldest idle binding")
+			}
+		case maxLazyViewerCapabilities:
+			var survivors int
+			if err := db.QueryRow(`SELECT COUNT(*) FROM sessions_lazy_streams WHERE hash IN (?,?,?,?)`, bindingFor(1), bindingFor(2), bindingFor(4), "other-surface").Scan(&survivors); err != nil || survivors != 4 {
+				t.Fatalf("expected active transfers, the next idle row, and the other surface to survive: count=%d err=%v", survivors, err)
+			}
+			var victim int
+			if err := db.QueryRow(`SELECT COUNT(*) FROM sessions_lazy_streams WHERE hash=?`, bindingFor(3)).Scan(&victim); err != nil || victim != 0 {
+				t.Fatalf("oldest idle capability was not evicted: count=%d err=%v", victim, err)
+			}
 		}
 	}
 
@@ -683,21 +756,17 @@ func TestWebDAVServeAuthenticatedExceedsLazyViewerCap(t *testing.T) {
 	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sessions_lazy_streams WHERE protocol='webdav'`).Scan(&persisted); err != nil {
 		t.Fatal(err)
 	}
-	if persisted > maxLazyViewerCapabilities {
-		t.Fatalf("persisted webdav lazy rows = %d, exceeds cap %d", persisted, maxLazyViewerCapabilities)
+	if persisted != maxLazyViewerCapabilities-1 {
+		t.Fatalf("persisted WebDAV lazy rows = %d, want %d", persisted, maxLazyViewerCapabilities-1)
 	}
 
 	// Consecutive Range GET for a recently opened file still reuses the session.
 	beforePrepares := pb.prepares
-	reuseReq := frontend.PlanRequest{
-		Viewer:   &core.Viewer{ID: 1},
-		Device:   core.Device{ID: fmt.Sprintf("webdav-file-%d", totalFiles)},
-		Protocol: "webdav",
-		Item:     core.MovieKey(int64(totalFiles)),
-		Intent:   frontend.PlayIntent{Options: frontend.DecideOptions{DirectPlay: true}},
-	}
+	reuseReq := requestFor(totalFiles)
 	w := httptest.NewRecorder()
-	lazy.(frontend.AuthenticatedLazyStreams).ServeAuthenticated(w, httptest.NewRequest(http.MethodGet, "/webdav/ready/movie.mkv", nil), "account-credential-secret", reuseReq)
+	r := httptest.NewRequest(http.MethodGet, "/webdav/Movies/movie.mkv", nil)
+	r.Header.Set("Range", "bytes=0-")
+	lazy.(frontend.AuthenticatedLazyStreams).ServeAuthenticated(w, r, "account-credential-secret", reuseReq)
 	if w.Code != http.StatusOK || pb.prepares != beforePrepares {
 		t.Fatalf("reuse status=%d prepares=%d want %d", w.Code, pb.prepares, beforePrepares)
 	}

@@ -291,18 +291,33 @@ func (s *lazyStreams) persistLazy(ctx context.Context, token, ref string, viewer
 		return nil
 	}
 	if present == 0 {
-		hdr := []capability.Header{{HeaderScope: capability.HeaderScope{Namespace: "lazy-stream", ViewerID: viewerID, Surface: string(s.protocol)}, Digest: lazyHash(token), ExpiresMillis: expires.UnixMilli()}}
-		lim := capability.Limits{PerScope: maxLazyViewerCapabilities, PerShard: maxLazyCapabilities}
-		if err = capability.AdmitHeadersInTx(ctx, s.db, tx, hdr, lim); err != nil {
-			var capErr *capability.CapacityError
-			if s.protocol == "webdav" && errors.As(err, &capErr) {
-				if evicted, evictErr := s.evictIdleWebDAVInTx(ctx, tx, viewerID); evictErr == nil && evicted > 0 {
-					err = capability.AdmitHeadersInTx(ctx, s.db, tx, hdr, lim)
-				}
-			}
-			if err != nil {
+		header := capability.Header{HeaderScope: capability.HeaderScope{Namespace: "lazy-stream", ViewerID: viewerID, Surface: string(s.protocol)}, Digest: lazyHash(token), ExpiresMillis: expires.UnixMilli()}
+		if s.protocol == "webdav" {
+			// The domain quota counts all surfaces together. Check it before
+			// inserting, since a PostgreSQL trigger error aborts the transaction.
+			var used int
+			if err = tx.QueryRowContext(ctx, `SELECT COALESCE((SELECT used FROM sessions_lazy_viewer_capacity WHERE viewer_id=?),0)`, viewerID).Scan(&used); err != nil {
 				return err
 			}
+			if used > maxLazyViewerCapabilities {
+				return &capability.CapacityError{Scope: "viewer"}
+			}
+			if used == maxLazyViewerCapabilities {
+				unlock, err := s.evictIdleWebDAVInTx(ctx, tx, header.HeaderScope)
+				if err != nil {
+					return err
+				}
+				if unlock == nil {
+					return &capability.CapacityError{Scope: "viewer"}
+				}
+				// Release only after commit or rollback, so local requests
+				// cannot begin using the selected row during eviction.
+				defer unlock()
+				defer tx.Rollback()
+			}
+		}
+		if err = capability.AdmitHeadersInTx(ctx, s.db, tx, []capability.Header{header}, capability.Limits{PerScope: maxLazyViewerCapabilities, PerShard: maxLazyCapabilities}); err != nil {
+			return err
 		}
 	}
 	result, err := tx.ExecContext(ctx, `INSERT INTO sessions_lazy_streams(hash,protocol,viewer_id,grant_reference,request,expires) VALUES(?,?,?,?,?,?) ON CONFLICT(hash) DO NOTHING`, lazyHash(token), string(s.protocol), viewerID, ref, data, expires.UnixMilli())
@@ -1198,99 +1213,4 @@ func (s *lazyStreams) renewHeader(ctx context.Context, tx *sql.Tx, hash string, 
 // or the continuous MPEG-TS stream for IPTV apps that request ".ts".
 func liveEntryTail(tail string) bool {
 	return tail == "live/index.m3u8" || tail == "live/stream.ts"
-}
-
-// evictIdleWebDAVInTx retires the oldest idle WebDAV lazy-stream capability
-// rows for viewerID (those with no active in-flight HTTP transfer) so FUSE /
-// Plex library scans over /webdav/ready do not wedge playback when touching
-// more than maxLazyViewerCapabilities distinct per-file device IDs in an hour.
-func (s *lazyStreams) evictIdleWebDAVInTx(ctx context.Context, tx *sql.Tx, viewerID int64) (int, error) {
-	inFlight := make(map[string]bool)
-	s.broker.mu.Lock()
-	for binding, entry := range s.broker.lazySessions {
-		if entry.id != "" && len(s.broker.lazyTransfers[entry.id]) > 0 {
-			inFlight[binding] = true
-		}
-	}
-	s.broker.mu.Unlock()
-
-	rows, err := tx.QueryContext(ctx, `SELECT hash FROM sessions_lazy_streams WHERE protocol='webdav' AND viewer_id=? ORDER BY expires ASC, hash ASC LIMIT 64`, viewerID)
-	if err != nil {
-		return 0, err
-	}
-	var victims []string
-	for rows.Next() {
-		var h string
-		if err := rows.Scan(&h); err != nil {
-			rows.Close()
-			return 0, err
-		}
-		if !inFlight[h] {
-			victims = append(victims, h)
-		}
-	}
-	if err := rows.Close(); err != nil {
-		return 0, err
-	}
-	if err := rows.Err(); err != nil {
-		return 0, err
-	}
-	evicted := 0
-	for _, h := range victims {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM capability_headers WHERE namespace='lazy-stream' AND digest=?`, h); err != nil {
-			return evicted, err
-		}
-		res, err := tx.ExecContext(ctx, `DELETE FROM sessions_lazy_streams WHERE hash=? AND protocol='webdav'`, h)
-		if err != nil {
-			return evicted, err
-		}
-		if n, _ := res.RowsAffected(); n > 0 {
-			evicted += int(n)
-		}
-	}
-	return evicted, nil
-}
-
-// evictIdleWebDAVBinding closes the oldest idle WebDAV lazy binding (one with
-// no active in-flight HTTP transfer) for viewerID so FUSE/Plex scans touching
-// >maxLazyViewerBindings files do not wedge new WebDAV streams.
-func (s *lazyStreams) evictIdleWebDAVBinding(ctx context.Context, viewerID int64) bool {
-	var (
-		victimKey string
-		victimID  string
-		victimExp int64
-		victimDev core.Device
-	)
-	s.broker.mu.Lock()
-	for key, entry := range s.broker.lazySessions {
-		if entry.viewer != viewerID || entry.id == "" {
-			continue
-		}
-		if len(s.broker.lazyTransfers[entry.id]) > 0 {
-			continue
-		}
-		sess := s.broker.sessions[entry.id]
-		if sess == nil || sess.public.Protocol != "webdav" {
-			continue
-		}
-		if victimKey == "" || entry.expires < victimExp {
-			victimKey = key
-			victimID = entry.id
-			victimExp = entry.expires
-			victimDev = sess.public.Device
-		}
-	}
-	if victimKey != "" {
-		delete(s.broker.lazySessions, victimKey)
-	}
-	s.broker.mu.Unlock()
-	if victimKey == "" {
-		return false
-	}
-	_ = s.broker.Stop(ctx, frontend.SessionAccess{
-		Viewer:   &core.Viewer{ID: viewerID},
-		Device:   victimDev,
-		Protocol: "webdav",
-	}, victimID)
-	return true
 }
