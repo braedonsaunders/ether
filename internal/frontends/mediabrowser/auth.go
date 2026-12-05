@@ -447,20 +447,13 @@ func (i *instance) fastResult(w http.ResponseWriter, r *http.Request, token stri
 	if flusher, ok := w.(http.Flusher); ok {
 		flusher.Flush()
 	}
-	ctx := context.WithoutCancel(r.Context())
-	viewer := *v
-	dev := device(r)
-	go i.finishSignIn(ctx, &viewer, dev)
-}
-
-func (i *instance) finishSignIn(ctx context.Context, v *frontend.Viewer, dev frontend.Device) {
-	if v == nil {
-		return
-	}
 	if note, ok := i.host.Identity.(interface {
 		NoteSignIn(context.Context, int64) error
 	}); ok {
-		_ = note.NoteSignIn(ctx, v.ID)
+		viewerID := v.ID
+		i.startBackground(func(ctx context.Context) {
+			_ = note.NoteSignIn(ctx, viewerID)
+		})
 	}
 }
 

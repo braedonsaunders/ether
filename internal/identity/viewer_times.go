@@ -44,8 +44,10 @@ func NewViewerTimes(db *sql.DB, now func() time.Time) (*ViewerTimes, error) {
 	return &ViewerTimes{db: db, now: now, recent: make(map[int64]int64), inFlight: make(chan struct{}, 32), background: backgroundFor(db)}, nil
 }
 
-func recordLogin(ctx context.Context, tx *sql.Tx, viewerID, at int64) error {
-	_, err := tx.ExecContext(ctx, `INSERT INTO identity_viewer_times(viewer_id,last_login,last_activity) VALUES(?,?,?)
+func recordLogin(ctx context.Context, db interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}, viewerID, at int64) error {
+	_, err := db.ExecContext(ctx, `INSERT INTO identity_viewer_times(viewer_id,last_login,last_activity) VALUES(?,?,?)
  ON CONFLICT(viewer_id) DO UPDATE SET
  last_login=CASE WHEN excluded.last_login>identity_viewer_times.last_login THEN excluded.last_login ELSE identity_viewer_times.last_login END,
  last_activity=CASE WHEN excluded.last_activity>identity_viewer_times.last_activity THEN excluded.last_activity ELSE identity_viewer_times.last_activity END`, viewerID, at, at)
@@ -83,15 +85,9 @@ func (s *ViewerTimes) RecordSignIn(ctx context.Context, viewerID int64) error {
 	if viewerID <= 0 {
 		return core.ErrUnauthorized
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	if err = recordLogin(ctx, tx, viewerID, s.now().UnixMilli()); err != nil {
-		return err
-	}
-	return tx.Commit()
+	// A single upsert is atomic. ExecContext releases the connection before
+	// returning, while a cancelled sql.Tx can roll back asynchronously.
+	return recordLogin(ctx, s.db, viewerID, s.now().UnixMilli())
 }
 
 // Observe records an authenticated request at most once per viewer per node
