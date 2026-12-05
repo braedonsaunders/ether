@@ -25,6 +25,7 @@ import (
 	clientcaps "github.com/braedonsaunders/ether/internal/frontend/kit/caps"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/reqmemo"
 	"github.com/braedonsaunders/ether/internal/frontends/plex/model"
+	"github.com/braedonsaunders/ether/internal/transcode"
 )
 
 // Decision codes. PMS documents the classes (1xxx ok, 2xxx general error,
@@ -2559,20 +2560,17 @@ func (s *Server) writeMasterPlaylist(w http.ResponseWriter, r *http.Request, ses
 	}
 	entry, _ := s.transcodes.get(sessionID)
 	subtitleTags, subtitleGroup := s.textRenditionTags(r, sessionID, hs, entry, info, dec)
-	// A ladder-capable session advertises every rung; the client's native
-	// ABR (AVPlayer, hls.js) steps between them and the session starts a
-	// rung's encoder lazily on its first segment request. The primary
-	// rung keeps the historic "base" URI.
+	// The master lists only rungs the client can switch between. The media
+	// routes still serve every session rung and start its encoder on demand.
 	baseBandwidth := 0
-	if ls, ok := hs.(frontend.HLSLadderSession); ok {
-		rungs := ls.Rungs()
+	if rungs := transcode.HLSMasterRungs(hs); len(rungs) > 0 {
 		if singleRungHLSClient(r, entry, dec) && len(rungs) > 1 {
 			rungs = rungs[:1]
 		}
-		if len(rungs) == 1 {
+		if len(rungs) == 1 && rungs[0].ID == "base" {
 			baseBandwidth = rungs[0].Bandwidth
 		}
-		if len(rungs) > 1 {
+		if len(rungs) > 1 || rungs[0].ID != "base" {
 			var b strings.Builder
 			b.WriteString("#EXTM3U\n" + subtitleTags)
 			for _, rg := range rungs {

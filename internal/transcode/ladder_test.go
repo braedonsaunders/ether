@@ -106,6 +106,39 @@ func TestBuildRungsBelowSourceOnly(t *testing.T) {
 	}
 }
 
+func TestSDRHEVCLadderRequiresClientAndHardwareSupport(t *testing.T) {
+	req := ladderEncodeRequest(t, "hevc-ladder", time.Minute)
+	req.Decision.VideoCodec = "hevc"
+	req.Decision.Container = ContainerFMP4
+	for _, tc := range []struct {
+		name     string
+		codecs   []string
+		hardware core.HWAccel
+		wantHEVC bool
+	}{
+		{"supported", []string{"h264", "hevc"}, core.HWAccel{Name: AccelVAAPI, Encoders: []string{"hevc_vaapi"}}, true},
+		{"unknown client", nil, core.HWAccel{Name: AccelVAAPI, Encoders: []string{"hevc_vaapi"}}, false},
+		{"software only", []string{"hevc"}, core.HWAccel{}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := &Manager{hw: tc.hardware}
+			req.LadderVideoCodecs = tc.codecs
+			adapt := adaptiveSettings{
+				Ladder:        true,
+				LadderSDRHEVC: m.useSDRHEVCLadder(req, core.ProtocolHLS, req.Decision),
+			}
+			rungs := buildRungs(req.Info, req.Decision, adapt)
+			if len(rungs) < 2 || rungs[1].decision.VideoCodec != "h264" {
+				t.Fatalf("missing original lower H.264 encode: %+v", rungs)
+			}
+			gotHEVC := len(rungs) > 2 && rungs[2].id == rungs[1].id+"-hevc" && rungs[2].decision.VideoCodec == "hevc"
+			if gotHEVC != tc.wantHEVC {
+				t.Fatalf("want HEVC alternative %t, got %+v", tc.wantHEVC, rungs)
+			}
+		})
+	}
+}
+
 // ladderEncodeRequest is a high-bitrate encode primary so ABR can attach
 // cheaper rungs (video-copy sessions no longer get a ladder).
 func ladderEncodeRequest(t *testing.T, id string, dur time.Duration) core.HLSRequest {

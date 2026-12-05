@@ -1330,9 +1330,9 @@ func (b *Broker) serveMaster(w http.ResponseWriter, r *http.Request, s *brokerSe
 			http.Error(w, "no playable rendition", http.StatusServiceUnavailable)
 			return
 		}
-	} else if ls, ok := hs.(core.HLSLadderSession); ok && s.public.Protocol != "vela" {
-		if all := ls.Rungs(); len(all) > 1 {
-			rungs = all
+	} else if s.public.Protocol != "vela" {
+		if switchable := transcode.HLSMasterRungs(hs); len(switchable) > 1 {
+			rungs = switchable
 		}
 	}
 	if s.public.Protocol == "vela" {

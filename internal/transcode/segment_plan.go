@@ -53,6 +53,7 @@ type adaptiveSettings struct {
 	FastStartMaxHeight int
 	Ladder             bool
 	LadderUnderCopy    bool // soft encode rungs under a video-copy primary
+	LadderSDRHEVC      bool // client and hardware support HEVC encodes
 	VBV                bool
 	VBVBufSeconds      int
 	Governor           bool

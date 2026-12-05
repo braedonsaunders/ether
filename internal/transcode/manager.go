@@ -1184,6 +1184,7 @@ func (m *Manager) startHLS(ctx context.Context, req core.HLSRequest, life *encod
 			basePeak = req.AdaptiveMaxKbps
 		}
 	}
+	adapt.LadderSDRHEVC = m.useSDRHEVCLadder(req, proto, d)
 	rungs := buildRungs(req.Info, d, adapt)
 	if basePeak > 0 {
 		rungs[0].peakKbps = min(rungs[0].peakKbps, basePeak)

@@ -203,8 +203,8 @@ func buildRungs(info core.MediaInfo, primary core.Decision, adapt adaptiveSettin
 		d.VideoCopy = false
 		d.MaxHeight = h
 		d.BitrateKbps = total
-		// Keep HDR only when the primary keeps it in HEVC; otherwise the
-		// cheap, universally decoded SDR H.264 encode.
+		// Keep the base's HEVC output when both endpoints support it.
+		// Other lower rungs use SDR H.264.
 		d.VideoCodec = "h264"
 		d.ToneMap = primary.ToneMap || encodedRange(v) != rangeSDR
 		if keepsHDR(v) && !primary.ToneMap && (primary.VideoCodec == "hevc" || (primary.VideoCopy && v.Codec == "hevc")) {
@@ -220,9 +220,29 @@ func buildRungs(info core.MediaInfo, primary core.Decision, adapt adaptiveSettin
 			avgKbps: total, peakKbps: peakKbps(total),
 			codecs: rungCodecs(info, d, h),
 		})
+		if adapt.LadderSDRHEVC && encodedRange(v) == rangeSDR {
+			// Preserve the original H.264 rendition for clients with an
+			// earlier playlist. Both encoders still start only on request.
+			hevc := rungs[len(rungs)-1]
+			hevc.id += "-hevc"
+			hevc.decision.VideoCodec = "hevc"
+			hevc.codecs = rungCodecs(info, hevc.decision, h)
+			rungs = append(rungs, hevc)
+		}
 		below = total
 	}
 	return rungs
+}
+
+func (m *Manager) useSDRHEVCLadder(req core.HLSRequest, proto string, d core.Decision) bool {
+	// A copied HEVC base does not establish that this worker can encode
+	// HEVC or that the client accepts HEVC in the transcode target.
+	if proto != core.ProtocolHLS || d.VideoCopy || d.ToneMap || d.VideoCodec != "hevc" ||
+		!slices.Contains(req.LadderVideoCodecs, "hevc") {
+		return false
+	}
+	_, hardware := (runSpec{Info: req.Info, Decision: d, Accel: m.hw, Features: m.feat}).videoEncoder()
+	return hardware
 }
 
 // rungMaxHeightPercent bounds a rung's class height against the
@@ -353,6 +373,46 @@ func (s *Session) AdaptiveRungs() []core.HLSRung {
 	defer s.mu.Unlock()
 	rungs, _ := s.adaptiveRungsLocked()
 	return rungs
+}
+
+// HLSMasterRungs selects the variants a player can switch between. Legacy
+// sessions (including remote encoders) expose the ladder metadata only.
+// Their lower encodes inherit the base's audio and subtitle decisions.
+func HLSMasterRungs(hs core.HLSSession) []core.HLSRung {
+	if adaptive, ok := hs.(core.AdaptiveHLSSession); ok {
+		if rungs := adaptive.AdaptiveRungs(); rungs != nil {
+			return rungs
+		}
+	}
+	ladder, ok := hs.(core.HLSLadderSession)
+	if !ok {
+		return nil
+	}
+	rungs := ladder.Rungs()
+	if len(rungs) < 2 {
+		return rungs
+	}
+	base := rungs[0]
+	video, audio := hlsRungCodecParts(base)
+	switchable := []core.HLSRung{base}
+	for _, r := range rungs[1:] {
+		rungVideo, rungAudio := hlsRungCodecParts(r)
+		if video != "" && video == rungVideo && audio == rungAudio &&
+			r.DynamicRange == base.DynamicRange && r.FrameRate == base.FrameRate &&
+			r.Bandwidth > 0 && r.Bandwidth < base.Bandwidth {
+			switchable = append(switchable, r)
+		}
+	}
+	return switchable
+}
+
+func hlsRungCodecParts(r core.HLSRung) (video, audio string) {
+	video, audio, _ = strings.Cut(r.Codecs, ",")
+	video, _, _ = strings.Cut(video, ".")
+	if r.Codec != "" {
+		video = r.Codec
+	}
+	return video, audio
 }
 
 // SDRFallbackRung implements core.HLSSDRFallbackSession: the tone-mapped
