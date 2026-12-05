@@ -35,14 +35,23 @@ describe("Recommendations designer", () => {
     expect(
       within(block).getByRole("region", { name: "#4: Trending TV Shows" }),
     ).toBeInTheDocument();
-    // The saved page is previewed (no draft), for the typical viewer.
+    // The saved page is previewed (no draft), for the first viewer with history.
     const body = lastPreview(fake);
     expect(body.page).toBeUndefined();
-    expect(body.viewer).toBeUndefined();
+    expect(body.viewer).toBe(1);
     expect(body.device).toBe("tv");
     // No row list outside the page.
     expect(screen.queryByRole("tab", { name: "Overrides" })).toBeNull();
     expect(screen.getByRole("heading", { name: "Recommendations" })).toBeInTheDocument();
+  });
+
+  it("remembers Typical viewer on the page after leaving", async () => {
+    const { fake } = await home();
+    fireEvent.click(screen.getByRole("button", { name: "Typical viewer" }));
+    await waitFor(() => expect(lastPreview(fake).viewer).toBeUndefined(), WAIT);
+    cleanup();
+    const next = await home();
+    expect(lastPreview(next.fake).viewer).toBeUndefined();
   });
 
   it("configures and previews how a collection card opens from its own row", async () => {
@@ -119,7 +128,7 @@ describe("Recommendations designer", () => {
   it("pins in the current slot and moves only when the typed position is committed", async () => {
     await home();
     const banner = screen.getByRole("region", { name: "Featured banner" });
-    const shelf = screen.getByRole("region", { name: "#8: Edge of Your Seat" });
+    const shelf = screen.getByRole("region", { name: "Edge of Your Seat" });
     expect(banner.compareDocumentPosition(shelf) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     fireEvent.click(within(shelf).getByRole("button", { name: "Edit Edge of Your Seat" }));
     const drawer = within(await screen.findByRole("dialog", {}, WAIT));
@@ -154,10 +163,13 @@ describe("Recommendations designer", () => {
       expect(cw?.look.hideWatched).toBe(true);
     }, WAIT);
     fireEvent.click(within(drawer).getByRole("tab", { name: "Content" }));
-    await waitFor(
-      () => expect(calls(fake, "POST", "/pages/home/rows/preview").length).toBe(1),
-      WAIT,
-    );
+    await waitFor(() => {
+      const content = calls(fake, "POST", "/pages/home/rows/preview").at(-1)?.body as PreviewBody;
+      expect(content).toMatchObject({ viewer: 1, device: "tv", at: lastPreview(fake).at });
+      expect(
+        content.page?.rows.find((row) => row.source.kind === "continue")?.look.hideWatched,
+      ).toBe(true);
+    }, WAIT);
     fireEvent.click(within(drawer).getByRole("button", { name: "Remove" }));
     await waitFor(() => {
       const page = lastPreview(fake).page;
@@ -333,8 +345,8 @@ it("keeps a not-showing row in place in the list order", async () => {
     row("rtrending", "trending", { mode: "auto", audience: everyone }),
   ]);
   const before = await screen.findByRole("region", { name: "#1: Continue Watching" }, WAIT);
-  const hidden = screen.getByRole("region", { name: "#2: Up Next" });
-  const after = screen.getByRole("region", { name: "#3: Trending" });
+  const hidden = screen.getByRole("region", { name: "Up Next" });
+  const after = screen.getByRole("region", { name: "Trending" });
   expect(before.compareDocumentPosition(hidden) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   expect(hidden.compareDocumentPosition(after) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   expect(hidden).toHaveClass("opacity-55");

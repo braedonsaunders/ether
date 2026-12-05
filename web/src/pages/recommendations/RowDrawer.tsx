@@ -58,6 +58,7 @@ import {
   type RowLook,
   type RowParam,
   type RowPlacement,
+  type PreviewRequest,
   type RowPreview,
   type RowStyle,
   type Schedule,
@@ -89,7 +90,7 @@ export interface DrawerContext {
   viewers: Viewer[];
   /** Editing for one viewer: only Look and Placement change, just for them. */
   editingFor: Viewer | null;
-  preview: { viewer?: number; device: Device; at: string };
+  preview: PreviewRequest;
   /** The draft's rows, so the picker says what's already on the page. */
   rows?: PageRow[];
   position: number;
@@ -1988,6 +1989,7 @@ function ContentTab({
   useEffect(() => {
     const ctl = new AbortController();
     setError(null);
+    setResult(null);
     api
       .previewPageRow(ctx.pageKey, { row, ...ctx.preview, count: CONTENT_LIMIT }, ctl.signal)
       .then((r) => setResult({ rows: r.rows ?? [], total: r.total }))
@@ -2049,14 +2051,19 @@ function ContentTab({
               </span>
             </h4>
           ) : null}
-          <RowGrid
-            row={r}
-            showRating={source?.kind !== "collection-cards"}
-            style={row.look.style}
-            card={row.look.card}
-            numbered={row.look.numbered ?? undefined}
-            pluginName={source?.plugin}
-          />
+          {r.hiddenReason ? (
+            <p className="break-words text-sm text-fg-muted">{r.hiddenReason}</p>
+          ) : null}
+          {!r.ghost ? (
+            <RowGrid
+              row={r}
+              showRating={source?.kind !== "collection-cards"}
+              style={row.look.style}
+              card={row.look.card}
+              numbered={row.look.numbered ?? undefined}
+              pluginName={source?.plugin}
+            />
+          ) : null}
         </section>
       ))}
     </div>

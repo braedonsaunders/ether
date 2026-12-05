@@ -159,6 +159,7 @@
   "m_0081f8b59a77bb": "Search OpenSubtitles by IMDb, TMDB and release hash.",
   "m_0082d5e1c0e258": "Save and continue",
   "m_0082d828e43df5": "Rename library",
+  "m_00838b4b20f09a": "Ether’s candidate rows",
   "m_0083f079305f0d": "{min} to {max}",
   "m_0084f13b1ffc08": "Approved. Ether will carry on from here.",
   "m_0084f847765f7c": "Nothing found",
@@ -226,6 +227,7 @@
   "m_00b30b4c3c27c6": "Estimated calls: {calls} · up to {time}",
   "m_00b3b9137934b5": "This plugin needs no setup.",
   "m_00b5138d8d1c2c": "All devices",
+  "m_00b51653a52324": "Fixed rows",
   "m_00b6b02be9fe0f": "Smart home",
   "m_00b9b249122bc4": "Upload definition",
   "m_00ba1827498e95": "How Ether searches",
@@ -9357,6 +9359,7 @@
   "m_19cdd503ae7161": "Browsing only",
   "m_19ceac9d1f0a5f": "Live TV",
   "m_19cfc9da8417d6": "Language features",
+  "m_19d22bd0ef520b": "Applies to {library} in {apps}. Home stays the same.",
   "m_19d26fd4d7b1a2": "Release searches in the console",
   "m_19d363abaf0d79": "New collection",
   "m_19d3da3a88107e": "Nowruz",
@@ -9961,7 +9964,6 @@
   "m_1b99f695e00b83": "Pick a value to apply this rule. It's left out of the preview until then.",
   "m_1b9a15507342cc": "Whose calendar",
   "m_1b9a5bdf089518": "A viewer searches subtitles and picks the track made from the audio. Nothing is created until they pick it.",
-  "m_1b9ac64389d73c": "Inside {library} in Vela.",
   "m_1b9ac9e4e167d5": {
     "one": "Covers {count} episode",
     "other": "Covers {count} episodes"

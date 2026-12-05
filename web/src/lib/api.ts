@@ -795,7 +795,8 @@ export const api = {
 
   // ---- Viewers -------------------------------------------------------------------
   viewers: async () => (await apiFetch<{ viewers: Viewer[] | null }>("/viewers")).viewers ?? [],
-  viewer: (id: number) => apiFetch<ViewerDetail>(`/viewers/${id}`),
+  viewer: (id: number, signal?: AbortSignal) =>
+    apiFetch<ViewerDetail>(`/viewers/${id}`, { signal }),
   taste: (id: number) => apiFetch<TasteProfile>(`/viewers/${id}/taste`),
   putOverrides: (id: number, overrides: TasteOverride[]) =>
     put<TasteProfile>(`/viewers/${id}/taste/overrides`, { overrides }),
@@ -844,7 +845,7 @@ export const api = {
     post<PagePreview>(`${pagePath(key)}/preview`, body, signal),
   previewPageRow: (
     key: PageKey,
-    body: Omit<PreviewRequest, "page"> & { row: PageRow; collectionPage?: boolean },
+    body: PreviewRequest & { row: PageRow; collectionPage?: boolean },
     signal?: AbortSignal,
   ) => post<RowPreview>(`${pagePath(key)}/rows/preview`, body, signal),
   pageImpact: (key: PageKey, page: RowPage, signal?: AbortSignal) =>

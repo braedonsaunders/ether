@@ -159,6 +159,7 @@
   "m_0081f8b59a77bb": "Doorzoek OpenSubtitles op IMDb, TMDB en releasehash.",
   "m_0082d5e1c0e258": "Opslaan en doorgaan",
   "m_0082d828e43df5": "Bibliotheek hernoemen",
+  "m_00838b4b20f09a": "Rijen waaruit Ether kan kiezen",
   "m_0083f079305f0d": "{min} tot {max}",
   "m_0084f13b1ffc08": "Goedgekeurd. Ether gaat verder.",
   "m_0084f847765f7c": "Niets gevonden",
@@ -226,6 +227,7 @@
   "m_00b30b4c3c27c6": "Geschatte aanroepen: {calls} · maximaal {time}",
   "m_00b3b9137934b5": "Deze plugin heeft geen instelling nodig.",
   "m_00b5138d8d1c2c": "Alle apparaten",
+  "m_00b51653a52324": "Vaste rijen",
   "m_00b6b02be9fe0f": "Smart home",
   "m_00b9b249122bc4": "Definitie uploaden",
   "m_00ba1827498e95": "Hoe Ether zoekt",
@@ -9342,6 +9344,7 @@
   "m_19cdd503ae7161": "Alleen bij bladeren",
   "m_19ceac9d1f0a5f": "Live tv",
   "m_19cfc9da8417d6": "Taalfuncties",
+  "m_19d22bd0ef520b": "Geldt voor {library} in {apps}. Start blijft hetzelfde.",
   "m_19d26fd4d7b1a2": "Releasezoekopdrachten in de console",
   "m_19d363abaf0d79": "Nieuwe collectie",
   "m_19d3da3a88107e": "Nowruz",
@@ -9946,7 +9949,6 @@
   "m_1b99f695e00b83": "Kies een waarde om deze regel toe te passen. Tot die tijd blijft de regel buiten het voorbeeld.",
   "m_1b9a15507342cc": "Wiens kalender",
   "m_1b9a5bdf089518": "Een kijker zoekt ondertitels en kiest het spoor uit het geluid. Er wordt niets gemaakt tot die keuze.",
-  "m_1b9ac64389d73c": "In {library} in Vela.",
   "m_1b9ac9e4e167d5": {
     "one": "Dekt {count} aflevering",
     "other": "Dekt {count} afleveringen"

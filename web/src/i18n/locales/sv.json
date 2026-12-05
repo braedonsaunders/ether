@@ -159,6 +159,7 @@
   "m_0081f8b59a77bb": "Sök i OpenSubtitles med IMDb, TMDB och release-hash.",
   "m_0082d5e1c0e258": "Spara och fortsätt",
   "m_0082d828e43df5": "Byt namn på bibliotek",
+  "m_00838b4b20f09a": "Rader som Ether kan välja",
   "m_0083f079305f0d": "{min} till {max}",
   "m_0084f13b1ffc08": "Godkänt. Ether fortsätter härifrån.",
   "m_0084f847765f7c": "Inget hittades",
@@ -226,6 +227,7 @@
   "m_00b30b4c3c27c6": "Uppskattade anrop: {calls} · upp till {time}",
   "m_00b3b9137934b5": "Det här pluginet behöver ingen installation.",
   "m_00b5138d8d1c2c": "Alla enheter",
+  "m_00b51653a52324": "Fasta rader",
   "m_00b6b02be9fe0f": "Smarta hemmet",
   "m_00b9b249122bc4": "Ladda upp definition",
   "m_00ba1827498e95": "Hur Ether söker",
@@ -9342,6 +9344,7 @@
   "m_19cdd503ae7161": "Bara vid bläddring",
   "m_19ceac9d1f0a5f": "Live-TV",
   "m_19cfc9da8417d6": "Språkfunktioner",
+  "m_19d22bd0ef520b": "Gäller {library} i {apps}. Hem ändras inte.",
   "m_19d26fd4d7b1a2": "Releasesökningar i konsolen",
   "m_19d363abaf0d79": "Ny samling",
   "m_19d3da3a88107e": "Nowruz",
@@ -9946,7 +9949,6 @@
   "m_1b99f695e00b83": "Välj ett värde för att tillämpa regeln. Den lämnas utanför förhandsvisningen tills dess.",
   "m_1b9a15507342cc": "Vems kalender",
   "m_1b9a5bdf089518": "En tittare söker undertexter och väljer spåret som gjorts från ljudet. Ingenting skapas förrän valet görs.",
-  "m_1b9ac64389d73c": "I {library} i Vela.",
   "m_1b9ac9e4e167d5": {
     "one": "Täcker {count} avsnitt",
     "other": "Täcker {count} avsnitt"

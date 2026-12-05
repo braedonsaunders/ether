@@ -159,6 +159,7 @@
   "m_0081f8b59a77bb": "OpenSubtitles anhand von IMDb, TMDB und Release-Hash durchsuchen.",
   "m_0082d5e1c0e258": "Speichern und fortfahren",
   "m_0082d828e43df5": "Bibliothek umbenennen",
+  "m_00838b4b20f09a": "Reihen, die Ether auswählen kann",
   "m_0083f079305f0d": "{min} bis {max}",
   "m_0084f13b1ffc08": "Zugestimmt. Ether setzt die Aufgabe fort.",
   "m_0084f847765f7c": "Nichts gefunden",
@@ -226,6 +227,7 @@
   "m_00b30b4c3c27c6": "Geschätzte Aufrufe: {calls} · bis zu {time}",
   "m_00b3b9137934b5": "Dieses Plugin braucht keine Einrichtung.",
   "m_00b5138d8d1c2c": "Alle Geräte",
+  "m_00b51653a52324": "Feste Reihen",
   "m_00b6b02be9fe0f": "Smart Home",
   "m_00b9b249122bc4": "Definition hochladen",
   "m_00ba1827498e95": "Wie Ether sucht",
@@ -9342,6 +9344,7 @@
   "m_19cdd503ae7161": "Nur beim Stöbern",
   "m_19ceac9d1f0a5f": "Live-TV",
   "m_19cfc9da8417d6": "Sprachfunktionen",
+  "m_19d22bd0ef520b": "Gilt für {library} in {apps}. Die Startseite bleibt unverändert.",
   "m_19d26fd4d7b1a2": "Release-Suchen in der Konsole",
   "m_19d363abaf0d79": "Neue Sammlung",
   "m_19d3da3a88107e": "Nowruz",
@@ -9946,7 +9949,6 @@
   "m_1b99f695e00b83": "Wähle einen Wert, um diese Regel anzuwenden. Bis dahin bleibt sie in der Vorschau unberücksichtigt.",
   "m_1b9a15507342cc": "Wessen Kalender",
   "m_1b9a5bdf089518": "Ein Zuschauer sucht Untertitel und wählt die Spur aus dem Ton. Es entsteht nichts, bevor die Spur gewählt wird.",
-  "m_1b9ac64389d73c": "In {library} in Vela.",
   "m_1b9ac9e4e167d5": {
     "one": "Deckt {count} Folge ab",
     "other": "Deckt {count} Folgen ab"

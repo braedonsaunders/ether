@@ -159,6 +159,7 @@
   "m_0081f8b59a77bb": "Hae OpenSubtitlesista IMDb:n, TMDB:n ja julkaisun tiivisteen perusteella.",
   "m_0082d5e1c0e258": "Tallenna ja jatka",
   "m_0082d828e43df5": "Nimeä kirjasto uudelleen",
+  "m_00838b4b20f09a": "Rivit, jotka Ether voi valita",
   "m_0083f079305f0d": "{min}–{max}",
   "m_0084f13b1ffc08": "Hyväksytty. Ether jatkaa tästä.",
   "m_0084f847765f7c": "Ei löytynyt mitään",
@@ -226,6 +227,7 @@
   "m_00b30b4c3c27c6": "Arvioidut kutsut: {calls} · enintään {time}",
   "m_00b3b9137934b5": "Tämä laajennus ei tarvitse käyttöönottoa.",
   "m_00b5138d8d1c2c": "Kaikki laitteet",
+  "m_00b51653a52324": "Kiinteät rivit",
   "m_00b6b02be9fe0f": "Älykoti",
   "m_00b9b249122bc4": "Lataa määritys",
   "m_00ba1827498e95": "Miten Ether hakee",
@@ -9342,6 +9344,7 @@
   "m_19cdd503ae7161": "Vain selatessa",
   "m_19ceac9d1f0a5f": "Live-TV",
   "m_19cfc9da8417d6": "Kielitoiminnot",
+  "m_19d22bd0ef520b": "Koskee kirjastoa {library} sovelluksissa {apps}. Koti ei muutu.",
   "m_19d26fd4d7b1a2": "Julkaisuhaut konsolissa",
   "m_19d363abaf0d79": "Uusi kokoelma",
   "m_19d3da3a88107e": "Nowruz",
@@ -9946,7 +9949,6 @@
   "m_1b99f695e00b83": "Valitse arvo, jotta tätä sääntöä voi soveltaa. Se jätetään esikatselun ulkopuolelle siihen asti.",
   "m_1b9a15507342cc": "Kenen kalenteri",
   "m_1b9a5bdf089518": "Katsoja hakee tekstityksiä ja valitsee äänestä tehdyn raidan. Mitään ei luoda ennen valintaa.",
-  "m_1b9ac64389d73c": "Kirjastossa {library} Velassa.",
   "m_1b9ac9e4e167d5": {
     "one": "Kattaa {count} jakson",
     "other": "Kattaa {count} jaksoa"
