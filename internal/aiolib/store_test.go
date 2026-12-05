@@ -123,6 +123,7 @@ func monitoredSet(eps []EpisodeMonitor) map[[2]int]bool {
 		if e.Monitored {
 			out[[2]int{e.Season, e.Episode}] = true
 		}
+	}
 	return out
 }
 
