@@ -14,6 +14,8 @@ func langRel(id string, langs ...string) core.Release {
 }
 
 func TestReleaseCarriesLanguage(t *testing.T) {
+	svc := New(&fakeIndexer{}, fakeHealth{}, nil, testCfg(), Options{})
+	defer svc.Close()
 	for _, tc := range []struct {
 		name string
 		rel  core.Release
@@ -30,13 +32,13 @@ func TestReleaseCarriesLanguage(t *testing.T) {
 		{"bare multi names no dub", langRel("a", "multi"), "italian", false},
 		{"multi carries original", langRel("a", "multi"), "japanese", true},
 	} {
-		if got := releaseCarriesLanguage(tc.rel, tc.lang, "ja"); got != tc.want {
+		if got := languageCovered(svc.releaseAudioLanguages(tc.rel, "ja"), tc.lang); got != tc.want {
 			t.Errorf("%s: carries(%v, %s) = %v, want %v", tc.name, tc.rel.Info.Languages, tc.lang, got, tc.want)
 		}
 	}
 	dub := langRel("a", "dual")
 	dub.SourceLanguage = "it"
-	if !releaseCarriesLanguage(dub, "italian", "ja") {
+	if !languageCovered(svc.releaseAudioLanguages(dub, "ja"), "italian") {
 		t.Error("indexer source language should name a bare DUAL dub")
 	}
 }
@@ -52,10 +54,12 @@ func TestLanguageVersionPicksBestPerLanguage(t *testing.T) {
 		{rel: langRel("eng-dual", "english", "japanese")},
 		{rel: langRel("fre", "french")},
 	}
-	used := map[string]bool{"auto": true}
-	picks := languageVersionPicks(ranked, auto, []string{"english", "italian", "japanese", "french"}, title, used)
+	svc := New(&fakeIndexer{}, fakeHealth{}, nil, testCfg(), Options{})
+	defer svc.Close()
+	versions := []core.ReleaseVariant{{ID: auto.ID, Release: auto, Auto: true}}
+	picks := svc.insertLanguageVersions(core.ResolveRequest{Title: title}, versions, ranked, []string{"english", "italian", "japanese", "french"}, core.QualityProfile{}, false, nil, core.MaxVariants, map[string]string{})
 	var ids []string
-	for _, p := range picks {
+	for _, p := range picks[1:] {
 		ids = append(ids, p.ID)
 	}
 	// Language order, best first per language, Auto's own language
@@ -80,6 +84,39 @@ func TestLanguageVersionLanguagesSetting(t *testing.T) {
 	got := svc2.languageVersionLanguages(core.QualityProfile{}, user)
 	if want := []string{"english", "italian", "french"}; !slices.Equal(got, want) {
 		t.Fatalf("languages = %v, want capped %v", got, want)
+	}
+}
+
+func TestLanguageSlotsOnlyFillMissingAudio(t *testing.T) {
+	cfg := testCfg()
+	cfg.Resolver.LanguageVersions = true
+	cfg.Resolver.SameQualityAlternatives = 1
+	svc := New(&fakeIndexer{}, fakeHealth{}, nil, cfg, Options{})
+	defer svc.Close()
+	title := matrixTitle()
+	title.Language = "en"
+	req := core.ResolveRequest{Title: title, Client: webCaps(), User: &core.User{AudioLanguages: []string{"en", "it", "fr"}}}
+	langs := svc.languageVersionLanguages(core.QualityProfile{}, req.User)
+	auto := langRel("auto", "japanese")
+	svc.SetProbedMedia(func(r core.Release) (core.MediaInfo, bool) {
+		return core.MediaInfo{Streams: []core.StreamInfo{{Type: "audio", Language: "eng"}}}, r.ID == auto.ID
+	})
+	cold, err := svc.VersionSlots(t.Context(), req, core.MaxVariants, false)
+	if err != nil || len(cold) != 2 || core.VersionSlotLanguage(cold[1].ID) != "" {
+		t.Fatalf("cold slots = %+v, %v", cold, err)
+	}
+	alt := langRel("ordinary-ita", "italian")
+	dub := langRel("dub", "english", "italian", "french")
+	dub.Info.Height = 720
+	pool := []candidate{{rel: auto}, {rel: alt}, {rel: dub}}
+	slots, picks := svc.menuSlotPicks(core.QualityProfile{}, req, 4, langs, pool, auto, nil)
+	if len(slots) != 3 || slots[1].Language != "french" || picks[1].ID != dub.ID || picks[2].ID != alt.ID {
+		t.Fatalf("slots %+v, picks %+v, want Auto, French and the ordinary Italian alternative", slots, picks)
+	}
+	req.PresentedAudioLanguages = []string{"fr"}
+	slots, _ = svc.menuSlotPicks(core.QualityProfile{}, req, 4, langs, pool, auto, nil)
+	if len(slots) != 2 || slots[1].Kind != "alternative" {
+		t.Fatalf("already presented French audio left a redundant slot: %+v", slots)
 	}
 }
 
@@ -110,18 +147,21 @@ func TestLanguageVersionsMenu(t *testing.T) {
 			t.Fatal(err)
 		}
 		if on {
-			slots, err := svc.VersionSlots(context.Background(), req, core.MaxVariants, true)
-			if err != nil {
-				t.Fatal(err)
-			}
-			var ids []string
-			for _, v := range slots {
-				if v.Release.ID != v.ID { // filled, not a placeholder
-					ids = append(ids, v.Release.ID)
+			for _, protocol := range []core.Protocol{"vela", "plex", "jellyfin"} {
+				req.Client.Protocol = protocol
+				slots, err := svc.VersionSlots(t.Context(), req, core.MaxVariants, true)
+				if err != nil {
+					t.Fatal(err)
 				}
-			}
-			if len(ids) < 3 || ids[1] != "eng" || ids[2] != "ita" {
-				t.Fatalf("slot language versions after Auto = %v (slots %+v)", ids, slots)
+				listed, err := svc.VersionSlots(t.Context(), req, core.MaxVariants, false)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, menu := range [][]core.ReleaseVariant{slots, listed} {
+					if len(menu) < 3 || !menu[0].Auto || menu[1].Release.ID != "eng" || menu[2].Release.ID != "ita" {
+						t.Fatalf("%s: expected Auto, English and Italian, got %+v", protocol, menu)
+					}
+				}
 			}
 		}
 		return vs

@@ -65,6 +65,11 @@ func (v versionSlot) placeholderHeight(profile core.QualityProfile) int {
 func (s *Service) VersionSlots(ctx context.Context, req core.ResolveRequest, limit int, labels bool) ([]core.ReleaseVariant, error) {
 	ctx = withAlternateTVDBLookupBudget(ctx)
 	req = s.withClientDeliveryBudget(req)
+	if !labels {
+		if versions := s.cachedSlotMenu(req, limit); len(versions) > 0 {
+			return versions, nil
+		}
+	}
 	if labels && core.LocalResponse(ctx) {
 		versions, err := s.detailVariantRead(req, limit, true)
 		if err != nil {
@@ -220,7 +225,6 @@ func (s *Service) versionSlotsWithResults(ctx context.Context, req core.ResolveR
 	req.Client = dec.caps
 	profile := dec.profile
 	langVersions := s.languageVersionLanguages(profile, req.User)
-	slots := s.configuredSlots(profile, req.Client, limit, langVersions)
 	var candidates []candidate
 	var discCandidates []candidate
 	var stereoCandidates []candidate
@@ -269,7 +273,7 @@ func (s *Service) versionSlotsWithResults(ctx context.Context, req core.ResolveR
 			if err == nil {
 				clearCands := clearIdentityVariants(ranked)
 				discCandidates = rankDiscCandidates(clearCands, pinID)
-				strictCands := pinFirst(menuAudioCandidates(clearCands, langVersions, req.Title), pinID)
+				strictCands := pinFirst(s.menuAudioCandidates(clearCands, langVersions, req.Title), pinID)
 				candidates = strictCands
 				matchPool := strictCands
 				if s.resolverCfg().OfferHigherVersions {
@@ -277,7 +281,7 @@ func (s *Service) versionSlotsWithResults(ctx context.Context, req core.ResolveR
 						if pool, _, e := s.rankCandidatesLocal(forVersionMenu(ctx), req, sreq, relaxed, results, nil, pinID, false); e == nil {
 							clearPool := clearIdentityVariants(pool)
 							discCandidates = append(discCandidates, rankDiscCandidates(clearPool, pinID)...)
-							candidates = pinFirst(menuAudioCandidates(clearPool, langVersions, req.Title), pinID)
+							candidates = pinFirst(s.menuAudioCandidates(clearPool, langVersions, req.Title), pinID)
 							matchPool = candidates
 						}
 					}
@@ -298,13 +302,8 @@ func (s *Service) versionSlotsWithResults(ctx context.Context, req core.ResolveR
 			}
 		}
 	}
-	if auto.ID != "" && len(langVersions) > 0 {
-		slots = slices.DeleteFunc(slices.Clone(slots), func(slot versionSlot) bool {
-			return slot.Kind == "language" && releaseCarriesLanguage(auto, slot.Language, titleOriginalLanguage(req.Title))
-		})
-	}
 	stereoCandidates, candidates = splitStereoCandidates(candidates)
-	picks := slotPicks(slots, candidates, auto, req, titleVC)
+	slots, picks := s.menuSlotPicks(profile, req, limit, langVersions, candidates, auto, titleVC)
 	out := make([]core.ReleaseVariant, len(slots))
 	wanted := wantedAudio(profile, req.User, s.catalogLanguage())
 	for i, slot := range slots {
@@ -613,11 +612,34 @@ func slotCandidate(strict, pool []candidate, id string) bool {
 	return slices.ContainsFunc(strict, has) || slices.ContainsFunc(pool, has)
 }
 
-func slotChoices(slots []versionSlot, ranked []candidate, auto core.Release) []core.Release {
-	return slotPicks(slots, ranked, auto, core.ResolveRequest{}, nil)
+func (s *Service) slotChoices(slots []versionSlot, ranked []candidate, auto core.Release) []core.Release {
+	return s.slotPicks(slots, ranked, auto, core.ResolveRequest{}, nil, false)
 }
 
-func slotPicks(slots []versionSlot, ranked []candidate, auto core.Release, req core.ResolveRequest, titleVC *ViewerChoice) []core.Release {
+// menuSlotPicks gives ordinary choices first pick of releases and adds only
+// language slots backed by a release that contributes a missing language.
+// Removing a slot frees space for an ordinary choice that may cover more.
+func (s *Service) menuSlotPicks(profile core.QualityProfile, req core.ResolveRequest, limit int, langs []string, ranked []candidate, auto core.Release, titleVC *ViewerChoice) ([]versionSlot, []core.Release) {
+	if len(ranked) == 0 {
+		langs = nil
+	}
+	for {
+		slots := s.configuredSlots(profile, req.Client, limit, langs)
+		picks := s.slotPicks(slots, ranked, auto, req, titleVC, len(langs) > 0)
+		removed := map[string]bool{}
+		for i, slot := range slots {
+			if slot.Kind == "language" && picks[i].ID == "" {
+				removed[slot.Language] = true
+			}
+		}
+		if len(removed) == 0 {
+			return slots, picks
+		}
+		langs = slices.DeleteFunc(slices.Clone(langs), func(lang string) bool { return removed[lang] })
+	}
+}
+
+func (s *Service) slotPicks(slots []versionSlot, ranked []candidate, auto core.Release, req core.ResolveRequest, titleVC *ViewerChoice, menu bool) []core.Release {
 	out := make([]core.Release, len(slots))
 	if len(ranked) == 0 && auto.ID == "" {
 		return out
@@ -672,9 +694,10 @@ func slotPicks(slots []versionSlot, ranked []candidate, auto core.Release, req c
 			}
 		}
 	}
-	for i, slot := range slots {
+	original := titleOriginalLanguage(req.Title)
+	fill := func(i int, slot versionSlot) {
 		if out[i].ID != "" {
-			continue
+			return
 		}
 		for _, c := range ranked {
 			r := c.rel
@@ -692,12 +715,38 @@ func slotPicks(slots []versionSlot, ranked []candidate, auto core.Release, req c
 			case "tier":
 				match = r.Info.Height == slot.Height && (slot.Source == "" || sourceClass(r.Info.Source) == slot.Source)
 			case "language":
-				match = releaseCarriesLanguage(r, slot.Language, titleOriginalLanguage(req.Title))
+				match = languageCovered(s.releaseAudioLanguages(r, original), slot.Language)
 			}
 			if match {
 				out[i] = r
 				take(r)
 				break
+			}
+		}
+	}
+	for i, slot := range slots {
+		if !menu || slot.Kind != "language" {
+			fill(i, slot)
+		}
+	}
+	if menu {
+		covered := slices.Clone(req.PresentedAudioLanguages)
+		for i, slot := range slots {
+			if slot.Kind != "language" && out[i].ID != "" {
+				covered = append(covered, s.releaseAudioLanguages(out[i], original)...)
+			}
+		}
+		for i, slot := range slots {
+			if slot.Kind != "language" {
+				continue
+			}
+			if languageCovered(covered, slot.Language) {
+				out[i] = core.Release{}
+				continue
+			}
+			fill(i, slot)
+			if out[i].ID != "" {
+				covered = append(covered, s.releaseAudioLanguages(out[i], original)...)
 			}
 		}
 	}
@@ -708,15 +757,11 @@ func slotPicks(slots []versionSlot, ranked []candidate, auto core.Release, req c
 // candidates: the same plan and picks VersionSlots uses, minus choices no
 // release fills. Variants uses it in the per-resolution and per-source modes,
 // so Jellyfin and Emby list what Plex, Vela and Silo list.
-func slotPlanVariants(t *core.Title, plan []versionSlot, pool []candidate, auto core.Release, req core.ResolveRequest, titleVC *ViewerChoice, wanted []string) []core.ReleaseVariant {
+func (s *Service) slotPlanVariants(req core.ResolveRequest, profile core.QualityProfile, limit int, langs []string, pool []candidate, auto core.Release, titleVC *ViewerChoice, wanted []string, pickLangs map[string]string) []core.ReleaseVariant {
+	t := req.Title
 	var out []core.ReleaseVariant
 	seen := map[string]bool{}
-	if auto.ID != "" {
-		plan = slices.DeleteFunc(slices.Clone(plan), func(slot versionSlot) bool {
-			return slot.Kind == "language" && releaseCarriesLanguage(auto, slot.Language, titleOriginalLanguage(t))
-		})
-	}
-	picks := slotPicks(plan, pool, auto, req, titleVC)
+	plan, picks := s.menuSlotPicks(profile, req, limit, langs, pool, auto, titleVC)
 	for i, r := range picks {
 		if r.ID == "" || seen[r.ID] {
 			continue
@@ -729,6 +774,7 @@ func slotPlanVariants(t *core.Title, plan []versionSlot, pool []candidate, auto 
 		pickWanted := wanted
 		if i < len(plan) && plan[i].Kind == "language" {
 			pickWanted = wantedForLanguage(wanted, plan[i].Language)
+			pickLangs[r.ID] = plan[i].Language
 		}
 		out = append(out, core.ReleaseVariant{ID: r.ID, Label: variantLabel(r, kind), Edition: r.Info.Edition, Auto: kind == "auto", Release: r, Info: estimateVariantInfo(t, sizedForEpisode(r), pickWanted)})
 	}
@@ -742,7 +788,7 @@ type slotMatcher struct {
 	targetH    int
 }
 
-func newSlotMatcher(slot versionSlot, selected int, picks []core.Release, auto core.Release, original string) slotMatcher {
+func (s *Service) newSlotMatcher(slot versionSlot, selected int, picks []core.Release, auto core.Release, original string) slotMatcher {
 	var slotPick core.Release
 	if selected >= 0 && selected < len(picks) {
 		slotPick = picks[selected]
@@ -755,7 +801,7 @@ func newSlotMatcher(slot versionSlot, selected int, picks []core.Release, auto c
 		return slotMatcher{
 			targetH: targetH,
 			primary: func(c candidate) bool {
-				return releaseCarriesLanguage(c.rel, slot.Language, original)
+				return languageCovered(s.releaseAudioLanguages(c.rel, original), slot.Language)
 			},
 			sameHeight: func(candidate) bool { return false },
 			stepDown:   func(candidate) bool { return false },
@@ -1046,7 +1092,7 @@ func (s *Service) resolveVersionSlot(ctx context.Context, p slotResolveParams) (
 			if p.slot.Kind == "language" {
 				langs = []string{p.slot.Language}
 			}
-			ranked = menuAudioCandidates(ranked, langs, t)
+			ranked = s.menuAudioCandidates(ranked, langs, t)
 		}
 		return pinFirst(ranked, p.pinID)
 	}
@@ -1066,7 +1112,7 @@ func (s *Service) resolveVersionSlot(ctx context.Context, p slotResolveParams) (
 		}
 	}
 	auto, _ := s.slotAutoWithSource(autoReq, cands, pool, titleVC, showVC)
-	picks := slotPicks(p.plan, pool, auto, *p.req, titleVC)
+	picks := s.slotPicks(p.plan, pool, auto, *p.req, titleVC, false)
 	var slotPick core.Release
 	if p.selected >= 0 && p.selected < len(picks) {
 		slotPick = picks[p.selected]
@@ -1076,7 +1122,7 @@ func (s *Service) resolveVersionSlot(ctx context.Context, p slotResolveParams) (
 		}
 	}
 	allowFulfill := slotPick.ID != ""
-	matcher := newSlotMatcher(p.slot, p.selected, picks, auto, titleOriginalLanguage(t))
+	matcher := s.newSlotMatcher(p.slot, p.selected, picks, auto, titleOriginalLanguage(t))
 	if shown.ID != "" {
 		want := wantedAudio(p.profile, p.req.User, s.catalogLanguage())
 		if releasepolicy.PrefersOriginalAudio(p.profile, p.req.User) && titleOriginalLanguage(t) != "" {

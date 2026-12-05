@@ -779,6 +779,9 @@ type ResolveRequest struct {
 	// PlayedRelease when available (e.g. from playback_resume) so the slot
 	// keeps its release metadata even after the search cache expires.
 	PlayedReleaseRecord *Release
+	// PresentedAudioLanguages are probed audio languages from a source the
+	// client already shows, used only to avoid redundant version choices.
+	PresentedAudioLanguages []string
 	// Exclude releases already tried (failover).
 	Exclude []string
 	// ExcludeReleases excludes every copy/repost matching these releases

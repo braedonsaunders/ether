@@ -1638,7 +1638,12 @@ func (s *Service) resolve(ctx context.Context, req core.ResolveRequest, profile 
 	// in that slot with Auto's failover machinery, stepping down only to lower
 	// tiers the client allows and never up to Auto/4K.
 	if slot, ok := parseVersionSlot(req.Prefer); ok {
-		plan := s.configuredSlots(profile, req.Client, core.MaxVariants, s.languageVersionLanguages(profile, req.User))
+		plan := s.configuredSlots(profile, req.Client, core.MaxVariants, nil)
+		if slot.Kind == "language" && slices.Contains(s.languageVersionLanguages(profile, req.User), slot.Language) {
+			// Language offers only compete for space in the menu. A language
+			// selector that was already issued can still be played.
+			plan = append(plan[:1], slot)
+		}
 		selected := -1
 		for i, configured := range plan {
 			if configured == slot {
@@ -1685,7 +1690,7 @@ func (s *Service) resolve(ctx context.Context, req core.ResolveRequest, profile 
 			titleVC := s.viewerTitleChoiceForResolve(autoReq, nil)
 			showVC := s.viewerShowChoiceForResolve(autoReq)
 			auto, _ := s.slotAutoWithSource(autoReq, cands, pool, titleVC, showVC)
-			picks := slotPicks(plan, pool, auto, req, titleVC)
+			picks := s.slotPicks(plan, pool, auto, req, titleVC, false)
 			if selected >= 0 && selected < len(picks) && picks[selected].ID != "" {
 				selector, slotRelease = req.Prefer, picks[selected].ID
 				slotAutoFulfilled = !req.PreferredOnly

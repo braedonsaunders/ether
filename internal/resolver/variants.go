@@ -115,8 +115,8 @@ func (s *Service) variants(ctx context.Context, req core.ResolveRequest, max int
 		}
 	}
 	langVersions := s.languageVersionLanguages(profile, req.User)
-	strict = menuAudioCandidates(clearIdentityVariants(strict), langVersions, req.Title)
-	pool = menuAudioCandidates(clearIdentityVariants(pool), langVersions, req.Title)
+	strict = s.menuAudioCandidates(clearIdentityVariants(strict), langVersions, req.Title)
+	pool = s.menuAudioCandidates(clearIdentityVariants(pool), langVersions, req.Title)
 	stereo, pool := splitStereoCandidates(pool)
 	_, strict = splitStereoCandidates(strict)
 	wanted := wantedAudio(profile, req.User, s.catalogLanguage())
@@ -143,12 +143,14 @@ func (s *Service) variants(ctx context.Context, req core.ResolveRequest, max int
 	}
 
 	var vs []core.ReleaseVariant
+	pickLangs := map[string]string{}
 	rcfg := s.resolverCfg()
-	if _, perSource := rcfg.SourceVersionPlan(); perSource || rcfg.AlternativesPerResolution {
-		vs = slotPlanVariants(req.Title, s.configuredSlots(profile, req.Client, max, langVersions), pool, autoRel, req, titleVC, wanted)
+	_, perSource := rcfg.SourceVersionPlan()
+	configured := perSource || rcfg.AlternativesPerResolution
+	if configured {
+		vs = s.slotPlanVariants(req, profile, max, langVersions, pool, autoRel, titleVC, wanted, pickLangs)
 	} else {
 		vs = pickVariants(req.Title, req.Client, profile, autoRel, pool, strict, s.sameQualityAlternatives(), max, allowTaller, wanted)
-		vs = insertLanguageVersions(req.Title, vs, pool, autoRel, langVersions, profile, allowTaller, wanted, max)
 	}
 	// A historical play must not put a now-rejected namesake back into Auto,
 	// and an explicit non-Auto version pick stays on its own entry rather than
@@ -186,7 +188,9 @@ func (s *Service) variants(ctx context.Context, req core.ResolveRequest, max int
 		labelPlayedAuto(req.Title, vs, played, results, s.LookupRelease, wanted)
 	}
 	// Every client version picker gets the same honest preference shortfall.
-	pickLangs := languagePickLanguages(pool, autoRel, langVersions, req.Title)
+	if !configured {
+		vs = s.insertLanguageVersions(req, vs, pool, langVersions, profile, allowTaller, wanted, max, pickLangs)
+	}
 	for i := range vs {
 		if info, ok := s.probedMediaFor(vs[i].Release); ok {
 			if lang, isPick := pickLangs[vs[i].Release.ID]; isPick {

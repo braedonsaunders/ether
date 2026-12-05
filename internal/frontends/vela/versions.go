@@ -276,6 +276,9 @@ func (i *instance) titleVersionsProjection(ctx context.Context, v *frontend.View
 		caps.ClientID = frontend.PlaybackClientID("vela", dev.ID)
 	}
 	req := frontend.ResolveRequest{Title: &title, Client: caps, User: v}
+	if activeHandle == "" {
+		req.PresentedAudioLanguages = language.ProbedAudioLanguages(active.media)
+	}
 	var variants []frontend.ReleaseVariant
 	var err error
 	if slots, ok := i.host.Editions.(frontend.VersionSlots); ok {

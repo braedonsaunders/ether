@@ -1,6 +1,8 @@
 package resolver
 
 import (
+	"slices"
+
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
 )
@@ -38,28 +40,26 @@ func (s *Service) languageVersionLanguages(profile core.QualityProfile, user *co
 	return langs
 }
 
-// releaseCarriesLanguage reports whether a release reliably carries
-// audio in lang, reusing the estimate a detail page already shows:
-// concrete declared languages, the original on a DUAL or MULTI copy,
-// and a dub named by the indexer's source language. A bare MULTI with
-// none of that names no dub and matches only the original.
-func releaseCarriesLanguage(rel core.Release, lang, original string) bool {
-	if lang == "" {
-		return false
+func languageCovered(languages []string, lang string) bool {
+	return lang != "" && slices.ContainsFunc(languages, func(l string) bool {
+		return l != "" && releaseparse.LanguageMatch(l, lang) != releaseparse.LanguageNoMatch
+	})
+}
+
+// releaseAudioLanguages prefers known audio tracks. Without a probe, use
+// the same declaration and original-language rules as the version label.
+func (s *Service) releaseAudioLanguages(rel core.Release, original string) []string {
+	if langs := s.probedAudioLanguagesFor(rel); len(langs) > 0 {
+		return langs
 	}
-	for _, l := range estimateAudioLanguages(rel.Info, original, rel.SourceLanguage) {
-		if l != "" && releaseparse.LanguageMatch(l, lang) != releaseparse.LanguageNoMatch {
-			return true
-		}
-	}
-	return false
+	return estimateAudioLanguages(rel.Info, original, rel.SourceLanguage)
 }
 
 // menuAudioCandidates is acceptableVariantAudio plus the releases a
 // per-language version needs: a copy in one of langs stays in the menu
 // pool even when ranking marked its audio unaccepted, so the language
 // entry can be the best such copy. Auto's own pool order is unchanged.
-func menuAudioCandidates(ranked []candidate, langs []string, t *core.Title) []candidate {
+func (s *Service) menuAudioCandidates(ranked []candidate, langs []string, t *core.Title) []candidate {
 	if len(langs) == 0 {
 		return acceptableVariantAudio(ranked)
 	}
@@ -73,7 +73,7 @@ func menuAudioCandidates(ranked []candidate, langs []string, t *core.Title) []ca
 					continue
 				}
 				for _, lang := range langs {
-					if releaseCarriesLanguage(candidate.rel, lang, original) {
+					if languageCovered(s.releaseAudioLanguages(candidate.rel, original), lang) {
 						out = append(out, candidate)
 						break
 					}
@@ -105,98 +105,42 @@ func wantedForLanguage(wanted []string, lang string) []string {
 // insertLanguageVersions adds the per-language picks right after Auto
 // in a menu pickVariants built, within the shared cap. Slots handle the
 // same entries in the per-source and per-resolution modes.
-func insertLanguageVersions(t *core.Title, vs []core.ReleaseVariant, pool []candidate, auto core.Release, langs []string, profile core.QualityProfile, allowTaller bool, wanted []string, max int) []core.ReleaseVariant {
+func (s *Service) insertLanguageVersions(req core.ResolveRequest, vs []core.ReleaseVariant, pool []candidate, langs []string, profile core.QualityProfile, allowTaller bool, wanted []string, limit int, picks map[string]string) []core.ReleaseVariant {
 	if len(langs) == 0 || len(vs) == 0 {
 		return vs
 	}
-	used := make(map[string]bool, len(vs))
-	for _, v := range vs {
-		used[v.Release.ID] = true
-	}
-	eligible := make([]candidate, 0, len(pool))
-	for _, c := range pool {
-		if !releaseAboveProfile(c.rel, t, profile, allowTaller) {
-			eligible = append(eligible, c)
-		}
-	}
-	picks := languageVersionPicks(eligible, auto, langs, t, used)
-	if len(picks) == 0 {
-		return vs
-	}
-	out := make([]core.ReleaseVariant, 0, min(len(vs)+len(picks), max))
-	out = append(out, vs[0])
-	for _, rel := range picks {
-		if len(out) >= max {
-			break
-		}
-		pickWanted := wanted
-		for _, lang := range langs {
-			if releaseCarriesLanguage(rel, lang, titleOriginalLanguage(t)) {
-				pickWanted = wantedForLanguage(wanted, lang)
-				break
-			}
-		}
-		out = append(out, core.ReleaseVariant{
-			ID:      rel.ID,
-			Label:   variantLabel(rel, "alt"),
-			Edition: rel.Info.Edition,
-			Release: rel,
-			Info:    estimateVariantInfo(t, sizedForEpisode(rel), pickWanted),
-		})
-	}
-	for _, v := range vs[1:] {
-		if len(out) >= max {
-			break
-		}
-		out = append(out, v)
-	}
-	return out
-}
-
-// languagePickLanguages maps each per-language pick's release ID to
-// the language it was picked for, using the same selection as
-// languageVersionPicks.
-func languagePickLanguages(ranked []candidate, auto core.Release, langs []string, t *core.Title) map[string]string {
-	used := map[string]bool{}
-	if auto.ID != "" {
-		used[auto.ID] = true
-	}
-	out := map[string]string{}
-	for _, lang := range langs {
-		for _, pick := range languageVersionPicks(ranked, auto, []string{lang}, t, used) {
-			out[pick.ID] = lang
-		}
-	}
-	return out
-}
-
-// languageVersionPicks returns the best ranked release carrying each
-// language Auto does not already carry, in language order, skipping a
-// release already used. It only reads the ranked candidates, so a
-// detail page spends no extra work building it.
-func languageVersionPicks(ranked []candidate, auto core.Release, langs []string, t *core.Title, used map[string]bool) []core.Release {
-	if len(langs) == 0 || auto.ID == "" {
-		return nil
-	}
+	t := req.Title
 	original := titleOriginalLanguage(t)
-	var out []core.Release
+	covered := slices.Clone(req.PresentedAudioLanguages)
+	for _, v := range vs {
+		covered = append(covered, s.releaseAudioLanguages(v.Release, original)...)
+	}
+	var extra []core.ReleaseVariant
 	for _, lang := range langs {
-		if len(out) >= maxLanguageVersions {
-			break
-		}
-		if releaseCarriesLanguage(auto, lang, original) {
+		if len(extra)+1 >= limit || languageCovered(covered, lang) {
 			continue
 		}
-		for _, c := range ranked {
-			if used[c.rel.ID] || c.rel.ID == auto.ID {
+		for _, c := range pool {
+			rel := c.rel
+			if releaseAboveProfile(rel, t, profile, allowTaller) {
 				continue
 			}
-			if releaseCarriesLanguage(c.rel, lang, original) {
-				used[c.rel.ID] = true
-				out = append(out, c.rel)
-				break
+			audio := s.releaseAudioLanguages(rel, original)
+			if !languageCovered(audio, lang) {
+				continue
 			}
+			extra = append(extra, core.ReleaseVariant{
+				ID: rel.ID, Label: variantLabel(rel, "alt"), Edition: rel.Info.Edition, Release: rel,
+				Info: estimateVariantInfo(t, sizedForEpisode(rel), wantedForLanguage(wanted, lang)),
+			})
+			picks[rel.ID] = lang
+			covered = append(covered, audio...)
+			break
 		}
 	}
-	return out
+	if len(extra) == 0 {
+		return vs
+	}
+	out := slices.Concat(vs[:1], extra, vs[1:])
+	return out[:min(len(out), limit)]
 }

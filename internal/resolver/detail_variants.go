@@ -42,15 +42,16 @@ type detailVariantUserKey struct {
 }
 
 type detailVariantCacheKey struct {
-	Title          detailVariantTitleKey
-	User           *detailVariantUserKey
-	Client         core.ClientCaps
-	PlayedRelease  string
-	PlayedSelector string
-	Prefer         string
-	Exclude        []string
-	Limit          int
-	Slots          bool
+	Title                   detailVariantTitleKey
+	User                    *detailVariantUserKey
+	Client                  core.ClientCaps
+	PlayedRelease           string
+	PlayedSelector          string
+	PresentedAudioLanguages []string
+	Prefer                  string
+	Exclude                 []string
+	Limit                   int
+	Slots                   bool
 
 	ClientDeliveryBudgetKbps int
 }
@@ -66,13 +67,14 @@ func (s *Service) detailVariantKey(req core.ResolveRequest, limit int, slots boo
 			Countries: req.Title.Countries,
 			Search:    searchRequestFor(req.Title),
 		},
-		Client:         req.Client,
-		PlayedRelease:  req.PlayedRelease,
-		PlayedSelector: req.PlayedSelector,
-		Prefer:         req.Prefer,
-		Exclude:        req.Exclude,
-		Limit:          limit,
-		Slots:          slots,
+		Client:                  req.Client,
+		PlayedRelease:           req.PlayedRelease,
+		PlayedSelector:          req.PlayedSelector,
+		PresentedAudioLanguages: req.PresentedAudioLanguages,
+		Prefer:                  req.Prefer,
+		Exclude:                 req.Exclude,
+		Limit:                   limit,
+		Slots:                   slots,
 	}
 	if req.User != nil {
 		ck.User = &detailVariantUserKey{
@@ -149,6 +151,25 @@ func (s *Service) cacheDetailVariants(req core.ResolveRequest, limit int, slots 
 		variants: cloneDetailVariants(versions),
 		until:    now.Add(ttl),
 	}
+}
+
+// cachedSlotMenu reuses a ranked menu on cheap list reads without running
+// ranking or scheduling one worker per listed title.
+func (s *Service) cachedSlotMenu(req core.ResolveRequest, limit int) []core.ReleaseVariant {
+	if req.Title == nil || !s.resolverCfg().LanguageVersions {
+		return nil
+	}
+	key, err := s.detailVariantKey(req, limit, true)
+	if err != nil {
+		return nil
+	}
+	now := s.now()
+	s.bgMu.Lock()
+	defer s.bgMu.Unlock()
+	if entry := s.detailVariants[key]; entry != nil && now.Before(entry.until) {
+		return cloneDetailVariants(entry.variants)
+	}
+	return nil
 }
 
 func (s *Service) detailVariantRead(req core.ResolveRequest, limit int, slots bool) ([]core.ReleaseVariant, error) {
