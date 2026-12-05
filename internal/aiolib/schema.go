@@ -7,7 +7,10 @@ package aiolib
 
 import "github.com/braedonsaunders/ether/internal/store"
 
-func init() { store.Register("aio_library", 1, schemaV1) }
+func init() {
+	store.Register("aio_library", 1, schemaV1)
+	store.Register("aio_library", 2, schemaV2)
+}
 
 // schemaV1 is standard SQLite DDL; internal/store translates it for PostgreSQL.
 const schemaV1 = `
@@ -77,6 +80,11 @@ CREATE TABLE indexer_budget_usage (
 );
 `
 
+const schemaV2 = `
+ALTER TABLE library_monitors ADD COLUMN title TEXT NOT NULL DEFAULT '';
+ALTER TABLE library_monitors ADD COLUMN year INTEGER NOT NULL DEFAULT 0;
+`
+
 // Media types.
 const (
 	MediaMovie = "movie"
@@ -129,6 +137,8 @@ type Monitor struct {
 	MediaType       string
 	TMDBID          int64
 	TVDBID          int64
+	Title           string
+	Year            int
 	MonitorMode     string
 	MonitorSpecials bool
 	QualityProfile  string
