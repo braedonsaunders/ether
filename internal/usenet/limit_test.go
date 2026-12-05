@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -178,53 +179,76 @@ func TestDelayedLimitRefusalUsesWavePeak(t *testing.T) {
 // refuses the immediate redial. That refusal is retried after a short pause
 // rather than learned as a limit or counted against the breaker.
 func TestTeardownGraceRetriesRefusal(t *testing.T) {
-	run := func(t *testing.T, grace time.Duration) (ProviderStats, error) {
-		s := nntptest.Start(t, nntptest.Options{MaxConns: 1, TeardownDelay: 100 * time.Millisecond})
+	const grace = time.Second
+	run := func(t *testing.T, closeAge time.Duration) (ProviderStats, error) {
+		teardown := make(chan func())
+		s := nntptest.Start(t, nntptest.Options{MaxConns: 1, TeardownGate: teardown})
 		addSeg(t, s, "a@x", []byte("alpha"))
-		addSeg(t, s, "slow@x", []byte("slow body line\r\nmore"))
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
 		s.SetFault(func(cmd, arg string) nntptest.Fault {
-			if cmd == "BODY" && arg == "slow@x" {
-				return nntptest.Fault{BodyDelay: 5 * time.Second}
+			if cmd == "BODY" && arg == "cancel@x" {
+				cancel()
+				return nntptest.Fault{Drop: true}
 			}
 			return nntptest.Fault{}
 		})
+		var dials atomic.Int32
+		var elapsed atomic.Int64
+		start := time.Unix(1, 0)
 		f := newFetcher(t, []config.UsenetProvider{s.Provider("p", 1)}, Options{
 			BackoffMin: time.Minute, BackoffMax: time.Minute,
-			limits: limitTiming{teardownGrace: grace, refusalPause: 120 * time.Millisecond},
+			KeepAlive: -1,
+			limits: limitTiming{
+				teardownGrace: grace,
+				teardownNow:   func() time.Time { return start.Add(time.Duration(elapsed.Load())) },
+				refusalPause:  time.Nanosecond,
+			},
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				switch dials.Add(1) {
+				case 2:
+					// Checkout has waited for the local close to finish.
+					elapsed.Store(int64(closeAge))
+				case 3:
+					// Release the server's slot after it refused the redial.
+					select {
+					case release := <-teardown:
+						release()
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					}
+				}
+				var d net.Dialer
+				return d.DialContext(ctx, network, addr)
+			},
 		})
-		if _, err := f.Body(context.Background(), "a@x", nil, core.PriorityLive); err != nil {
+		if _, err := f.Body(t.Context(), "a@x", nil, core.PriorityLive); err != nil {
 			t.Fatal(err)
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
-		if _, err := f.Body(ctx, "slow@x", nil, core.PriorityLive); !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("slow fetch: %v", err)
+		if _, err := f.Body(ctx, "cancel@x", nil, core.PriorityLive); !errors.Is(err, context.Canceled) {
+			t.Fatalf("cancelled fetch: %v", err)
 		}
-		cancel()
-		if grace < time.Millisecond {
-			// Windows' monotonic clock advances in steps of up to ~16ms, so a
-			// redial right after the close can measure zero elapsed time and
-			// land inside even a 1ns grace. Wait out one clock step; the
-			// server's 100ms teardown still refuses the redial.
-			time.Sleep(30 * time.Millisecond)
+		_, err := f.Body(t.Context(), "a@x", nil, core.PriorityLive)
+		if got := s.Stats().Rejected; got != 1 {
+			t.Fatalf("server refused %d dials, want 1", got)
 		}
-		_, err := f.Body(context.Background(), "a@x", nil, core.PriorityLive)
 		return statsFor(f, "p"), err
 	}
 	t.Run("grace", func(t *testing.T) {
-		st, err := run(t, 2*time.Second)
+		st, err := run(t, grace/2)
 		if err != nil {
 			t.Fatalf("redial after cancel failed: %v", err)
 		}
-		if st.TeardownRefusals == 0 || st.LimitRefusals != 0 || st.LimitLearned || st.MaxConnections != 1 || st.State != StateOK || st.Errors != 0 {
+		if st.TeardownRefusals != 1 || st.LimitRefusals != 0 || st.LimitLearned || st.MaxConnections != 1 || st.State != StateOK || st.Errors != 0 {
 			t.Fatalf("teardown refusal treated as a limit: %+v", st)
 		}
 	})
 	t.Run("without grace", func(t *testing.T) {
-		st, err := run(t, time.Nanosecond)
+		st, err := run(t, grace*2)
 		if err != nil {
 			t.Fatalf("capacity retry without teardown grace failed: %v", err)
 		}
-		if st.TeardownRefusals != 0 || st.LimitRefusals == 0 || st.Errors != 0 || st.State != StateOK {
+		if st.TeardownRefusals != 0 || st.LimitRefusals != 1 || st.Errors != 0 || st.State != StateOK {
 			t.Fatalf("expected capacity accounting without provider failure: %+v", st)
 		}
 	})

@@ -55,6 +55,8 @@ type limitTiming struct {
 	refusalPause  time.Duration // dial pause after a refusal
 	backoffMin    time.Duration // dial pause after a first failed handshake, doubling
 	backoffMax    time.Duration
+
+	teardownNow func() time.Time // optional clock for recent close accounting
 }
 
 const (
@@ -85,6 +87,13 @@ func (t *limitTiming) withDefaults() {
 	if t.backoffMax < t.backoffMin {
 		t.backoffMax = max(defaultDialBackoffMx, t.backoffMin)
 	}
+}
+
+func (t *limitTiming) teardownTime(now time.Time) time.Time {
+	if t.teardownNow != nil {
+		return t.teardownNow()
+	}
+	return now
 }
 
 // connLimit is a pool's learned limit and dial pacing (guarded by pool.mu).
@@ -241,7 +250,7 @@ func (p *pool) pruneClosesLocked(now time.Time) {
 // were closed within teardownGrace and may still count against the server's
 // connection limit. p.mu must be held.
 func (p *pool) closingLocked(now time.Time) int {
-	p.pruneClosesLocked(now)
+	p.pruneClosesLocked(p.o.limits.teardownTime(now))
 	return p.limit.closing + len(p.limit.recentCloses)
 }
 
@@ -287,7 +296,7 @@ func (p *pool) noteCloseLocked(n int) {
 	if n <= 0 {
 		return
 	}
-	now := time.Now()
+	now := p.o.limits.teardownTime(time.Now())
 	p.pruneClosesLocked(now)
 	l := &p.limit
 	l.lastClose = now
@@ -344,7 +353,7 @@ func (p *pool) refused(err error, widenGeneration uint64) bool {
 	stated := statedConnLimit(err)
 	p.mu.Lock()
 	// An explicit ceiling remains authoritative during local socket teardown.
-	if stated == 0 && p.teardownLocked(now) {
+	if stated == 0 && p.teardownLocked(t.teardownTime(now)) {
 		p.limit.dialAfter = later(p.limit.dialAfter, now.Add(limitJitter(t.refusalPause, t.refusalPause*2)))
 		p.mu.Unlock()
 		p.teardownRefusals.Add(1)
