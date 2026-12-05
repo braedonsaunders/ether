@@ -192,6 +192,7 @@ type versionsProjection struct {
 	// reads now (after any failover); unset outside a session.
 	playingVersionID any
 	playingLabel     string
+	stereo3D         *stereo3D
 	// cold is true while any slot is still a placeholder (the title's
 	// search had not finished when the list was built).
 	cold bool
@@ -211,14 +212,16 @@ type activeVersion struct {
 
 // versionFactFields describe a version's release; an Auto row that is
 // playing reports them for the release it plays now.
-var versionFactFields = []string{"resolution", "dynamicRange", "videoCodec", "audio", "source", "edition", "sizeBytes", "languages", "durationSeconds"}
+var versionFactFields = []string{"resolution", "dynamicRange", "videoCodec", "audio", "source", "edition", "sizeBytes", "languages", "durationSeconds", "stereo3d"}
 
 // versionPlanFields are the plan fields attachPlaybackVersions owns.
-var versionPlanFields = []string{"selectedVersionId", "versions", "rememberedChoice", "playingVersionId", "playingLabel", "autoSelectionReason"}
+var versionPlanFields = []string{"selectedVersionId", "versions", "rememberedChoice", "playingVersionId", "playingLabel", "autoSelectionReason", "stereo3d"}
 
 // attachPlaybackVersions sets the plan's version menu and reports whether it
 // is still cold (placeholder slots), so the session can refresh it.
 func (i *instance) attachPlaybackVersions(ctx context.Context, v *frontend.Viewer, dev frontend.Device, item frontend.RatingKey, caps frontend.ClientCaps, active activeVersion, plan object) (bool, []versionHealthRow) {
+	playing := active.variant()
+	setPlanStereo(plan, versionStereo(quality.StereoLayout(playing.Release, playing.Info)))
 	if reason := autoSelectionReason(active.autoReason, dev.Language); reason != nil {
 		plan["autoSelectionReason"] = reason
 	} else {
@@ -248,6 +251,7 @@ func (i *instance) attachPlaybackVersions(ctx context.Context, v *frontend.Viewe
 		delete(plan, "autoSelectionReason")
 	}
 	if proj.playingLabel != "" {
+		setPlanStereo(plan, proj.stereo3D)
 		plan["playingVersionId"] = proj.playingVersionID
 		plan["playingLabel"] = proj.playingLabel
 	} else {
@@ -324,10 +328,11 @@ func (i *instance) titleVersionsProjection(ctx context.Context, v *frontend.View
 		if playing {
 			variant.Availability, variant.AvailabilityNote = frontend.VersionInstant, ""
 			if !active.media.Estimated && active.media.HasPlayableMedia() {
+				variant.Release.Info.Stereo3D = quality.StereoLayout(variant.Release, variant.Info)
 				variant.Info = active.media
 			}
 		}
-		item := formatVersionItem(handle, variant)
+		item := formatVersionItem(handle, variant, dev.Language)
 		if checker, ok := i.host.Sessions.(frontend.VersionDeliveryChecker); ok {
 			var eligible bool
 			var reason string
@@ -429,7 +434,7 @@ func (i *instance) titleVersionsProjection(ctx context.Context, v *frontend.View
 				}
 				break
 			}
-			playingItem = formatVersionItem("", playing)
+			playingItem = formatVersionItem("", playing, dev.Language)
 			if _, ok := i.host.Sessions.(frontend.VersionDeliveryChecker); ok {
 				playingItem["availability"] = string(frontend.VersionInstant)
 				setVersionDelivery(playingItem, true, "")
@@ -437,6 +442,7 @@ func (i *instance) titleVersionsProjection(ctx context.Context, v *frontend.View
 		}
 	}
 	playingLabel, _ := playingItem["label"].(string)
+	playingStereo, _ := playingItem["stereo3d"].(*stereo3D)
 	autoReason := active.autoReason
 	if autoIdx >= 0 {
 		if activeReleaseID == "" {
@@ -513,6 +519,7 @@ func (i *instance) titleVersionsProjection(ctx context.Context, v *frontend.View
 		rememberedChoice:    rememberedChoice,
 		playingVersionID:    playingID,
 		playingLabel:        playingLabel,
+		stereo3D:            playingStereo,
 		cold:                cold,
 	}, nil
 }
@@ -654,7 +661,7 @@ func setVersionDelivery(item object, eligible bool, reason string) {
 	}
 }
 
-func formatVersionItem(handle string, v frontend.ReleaseVariant) object {
+func formatVersionItem(handle string, v frontend.ReleaseVariant, languages string) object {
 	placeholder := v.Release.ID == "" || strings.HasPrefix(v.Release.ID, frontend.VersionSelectorPrefix)
 	probed := !placeholder && !v.Info.Estimated && len(v.Info.Streams) > 0
 
@@ -688,8 +695,16 @@ func formatVersionItem(handle string, v frontend.ReleaseVariant) object {
 		"recommended":  v.Auto && !v.Remembered,
 		"availability": string(avail),
 	}
-	if !placeholder && frontend.ReleaseDisplayName(v.Release) != "" {
-		item["releaseName"] = label
+	if !placeholder {
+		layout := quality.StereoLayout(v.Release, v.Info)
+		if stereo := versionStereo(layout); stereo != nil {
+			item["stereo3d"] = stereo
+			label = stereoVersionLabel(label, stereo, languages)
+			item["label"] = label
+		}
+		if frontend.ReleaseDisplayName(v.Release) != "" {
+			item["releaseName"] = label
+		}
 	}
 	if v.Remembered {
 		item["remembered"] = true
@@ -728,6 +743,42 @@ func formatVersionItem(handle string, v frontend.ReleaseVariant) object {
 		item["note"] = note
 	}
 	return item
+}
+
+type stereo3D struct {
+	Layout  string `json:"layout"`
+	Packing string `json:"packing,omitempty"`
+}
+
+func versionStereo(layout string) *stereo3D {
+	switch layout {
+	case "", "2D":
+		return nil
+	case "HSBS":
+		return &stereo3D{Layout: "side-by-side", Packing: "half"}
+	case "FSBS":
+		return &stereo3D{Layout: "side-by-side", Packing: "full"}
+	case "SBS":
+		return &stereo3D{Layout: "side-by-side"}
+	case "HOU", "TAB-half", "TAB-HALF":
+		return &stereo3D{Layout: "top-bottom", Packing: "half"}
+	case "FOU":
+		return &stereo3D{Layout: "top-bottom", Packing: "full"}
+	case "OU", "TAB":
+		return &stereo3D{Layout: "top-bottom"}
+	case "MVC":
+		return &stereo3D{Layout: "multiview"}
+	default:
+		return &stereo3D{Layout: "other"}
+	}
+}
+
+func setPlanStereo(plan object, stereo *stereo3D) {
+	if stereo != nil {
+		plan["stereo3d"] = stereo
+	} else {
+		delete(plan, "stereo3d")
+	}
 }
 
 func versionResolution(v frontend.ReleaseVariant, placeholder, probed bool) string {
@@ -1117,11 +1168,9 @@ func (active activeVersion) variant() frontend.ReleaseVariant {
 	return frontend.ReleaseVariant{Release: release, Info: active.media}
 }
 
-// pollPlayingRelease reads the release the session's playback reads now and,
-// when an in-session failover moved it (articles gone mid-stream), rebuilds
-// the version menu so selectedVersionId, playingVersionId and playingLabel
-// name the release actually playing. The read is live session state only;
-// the menu is rebuilt only on a change. Reports whether the plan changed.
+// pollPlayingRelease refreshes the version menu after a failover or when a
+// session probe adds or corrects its stereo layout. The read is live session
+// state only and the menu is rebuilt only on a change.
 func (i *instance) pollPlayingRelease(ctx context.Context, viewer *frontend.Viewer, device frontend.Device, id string, s *playSession) bool {
 	reader, ok := i.host.Sessions.(frontend.PlayingReleaseReader)
 	if !ok || !i.versionsAvailable() {
@@ -1135,18 +1184,30 @@ func (i *instance) pollPlayingRelease(ctx context.Context, viewer *frontend.View
 		return false
 	}
 	rel, media, err := reader.PlayingRelease(ctx, frontend.SessionAccess{Viewer: viewer, Device: device, Protocol: "vela"}, id)
-	if err != nil || rel.ID == "" || rel.ID == before.release.ID {
+	if err != nil || rel.ID == "" {
 		return false
 	}
+	previous := before.variant()
+	sameRelease := rel.ID == before.release.ID
+	if sameRelease {
+		video := media.Video()
+		if media.Estimated || video == nil || video.Stereo3D == "" ||
+			video.Stereo3D == quality.StereoLayout(previous.Release, previous.Info) {
+			return false
+		}
+	}
 	next := activeVersion{intent: before.intent, handle: before.handle, release: rel, releaseName: frontend.ReleaseDisplayName(rel), media: media}
-	if before.autoReason != "" {
+	if sameRelease {
+		next.autoReason = before.autoReason
+	} else if before.autoReason != "" {
 		next.autoReason = frontend.AutoSourceSelection
 	}
 	versionPlan := object{}
 	cold, sources := i.attachPlaybackVersions(ctx, viewer, device, item, caps, next, versionPlan)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.ended.IsZero() || s.commandActive || s.source != source || s.active.release.ID != before.release.ID {
+	if !s.ended.IsZero() || s.commandActive || s.source != source || s.active.release.ID != before.release.ID || s.active.handle != before.handle ||
+		quality.StereoLayout(s.active.variant().Release, s.active.media) != quality.StereoLayout(previous.Release, previous.Info) {
 		return false // a command or another refresh moved the session meanwhile
 	}
 	s.active = next
@@ -1154,8 +1215,9 @@ func (i *instance) pollPlayingRelease(ctx context.Context, viewer *frontend.View
 		applyVersionPlan(s.plan, versionPlan)
 		s.versionsCold = cold
 		s.versionSources = sources
-	} else if next.releaseName == before.releaseName {
-		return false
+	} else {
+		stereo, _ := versionPlan["stereo3d"].(*stereo3D)
+		setPlanStereo(s.plan, stereo)
 	}
 	s.publish("plan")
 	return true

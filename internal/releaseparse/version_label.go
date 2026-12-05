@@ -31,28 +31,53 @@ func DiscSourceLabel(release core.Release, format string) string {
 }
 
 // VersionQualityLabel is the compact video description used by version menus.
-func VersionQualityLabel(release core.Release) string {
-	quality := versionQualityLabel(release)
-	layout := StereoLayout(release, "", core.MediaInfo{})
-	if !IsStereo(layout) {
-		return quality
+func VersionQualityLabel(release core.Release, media core.MediaInfo) string {
+	return WithStereoLabel(versionQualityLabel(release), StereoLayout(release, "", media))
+}
+
+// WithStereoLabel includes the detected stereo layout in an existing version label.
+func WithStereoLabel(label, layout string) string {
+	label, auto := strings.CutPrefix(label, "Auto · ")
+	if rest, ok := strings.CutPrefix(label, "3D · "); ok {
+		description, remaining, _ := strings.Cut(rest, " · ")
+		switch description {
+		case "Half Side by Side", "Full Side by Side", "Side by Side",
+			"Half Top/Bottom", "Full Top/Bottom", "Top/Bottom", "Multiview":
+			rest = remaining
+		}
+		label = rest
 	}
+	var stereo string
 	switch layout {
+	case "", "2D":
 	case "HSBS":
-		return "3D · Half SBS · " + quality
+		stereo = "3D · Half Side by Side"
 	case "FSBS":
-		return "3D · Full SBS · " + quality
-	case "HOU":
-		return "3D · Half Over/Under · " + quality
+		stereo = "3D · Full Side by Side"
+	case "HOU", "TAB-half", "TAB-HALF":
+		stereo = "3D · Half Top/Bottom"
 	case "FOU":
-		return "3D · Full Over/Under · " + quality
+		stereo = "3D · Full Top/Bottom"
 	case "SBS":
-		return "3D · Side by Side · " + quality
+		stereo = "3D · Side by Side"
 	case "OU", "TAB":
-		return "3D · Top and Bottom · " + quality
+		stereo = "3D · Top/Bottom"
+	case "MVC":
+		stereo = "3D · Multiview"
 	default:
-		return "3D · " + quality
+		stereo = "3D"
 	}
+	if stereo != "" {
+		if label != "" {
+			label = stereo + " · " + label
+		} else {
+			label = stereo
+		}
+	}
+	if auto {
+		return "Auto · " + label
+	}
+	return label
 }
 
 func versionQualityLabel(release core.Release) string {
@@ -102,11 +127,11 @@ func versionQualityLabel(release core.Release) string {
 // ("· ENG/JPN") so a dub can be told apart from the original; a bare
 // MULTI or DUAL names no language and adds nothing.
 func VersionLabel(release core.Release, size int64) string {
-	return versionLabel(release, size, LanguageCodesLabel(release.Info.Languages))
+	return versionLabel(release, core.MediaInfo{}, size, LanguageCodesLabel(release.Info.Languages))
 }
 
-func versionLabel(release core.Release, size int64, languages string) string {
-	parts := []string{VersionQualityLabel(release)}
+func versionLabel(release core.Release, media core.MediaInfo, size int64, languages string) string {
+	parts := []string{VersionQualityLabel(release, media)}
 	for _, part := range []string{
 		VersionEditionLabel(release.Info.Edition),
 		core.VersionAudioLabel(release.Info),
@@ -122,7 +147,6 @@ func versionLabel(release core.Release, size int64, languages string) string {
 
 // VersionLabelFromMedia describes a copy from the release and available tracks.
 func VersionLabelFromMedia(release core.Release, media core.MediaInfo) string {
-	release.Info.Stereo3D = StereoLayout(release, "", media)
 	if video := media.Video(); video != nil {
 		release.Info.Height = core.ResolutionTier(video.Width, video.Height)
 		release.Info.DolbyVision = video.DolbyVision
@@ -149,8 +173,8 @@ func VersionLabelFromMedia(release core.Release, media core.MediaInfo) string {
 			}
 		}
 		if label := LanguageCodesLabel(langs); label != "" {
-			return versionLabel(release, size, label)
+			return versionLabel(release, media, size, label)
 		}
 	}
-	return VersionLabel(release, size)
+	return versionLabel(release, media, size, LanguageCodesLabel(release.Info.Languages))
 }

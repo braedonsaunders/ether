@@ -302,7 +302,7 @@ func TestVelaVersionsEndpointAndChoiceClearing(t *testing.T) {
 						AudioCodec: "eac3", Atmos: true, Channels: "5.1", Group: "OTHERGRP",
 					},
 				},
-				Info: frontend.MediaInfo{Estimated: true},
+				Info: frontend.MediaInfo{Streams: []frontend.StreamInfo{{Type: "video", Codec: "h264", Width: 1920, Height: 1080, Stereo3D: "TAB"}}},
 			},
 		},
 	}
@@ -347,20 +347,21 @@ func TestVelaVersionsEndpointAndChoiceClearing(t *testing.T) {
 			Label  string `json:"label"`
 		} `json:"rememberedChoice"`
 		Versions []struct {
-			ID           string   `json:"id"`
-			Label        string   `json:"label"`
-			ReleaseName  string   `json:"releaseName"`
-			Recommended  bool     `json:"recommended"`
-			Remembered   bool     `json:"remembered"`
-			Pinned       bool     `json:"pinned"`
-			Resolution   string   `json:"resolution"`
-			DynamicRange string   `json:"dynamicRange"`
-			VideoCodec   string   `json:"videoCodec"`
-			Source       string   `json:"source"`
-			Edition      string   `json:"edition"`
-			SizeBytes    int64    `json:"sizeBytes"`
-			Languages    []string `json:"languages"`
-			Availability string   `json:"availability"`
+			ID           string            `json:"id"`
+			Label        string            `json:"label"`
+			ReleaseName  string            `json:"releaseName"`
+			Recommended  bool              `json:"recommended"`
+			Remembered   bool              `json:"remembered"`
+			Pinned       bool              `json:"pinned"`
+			Resolution   string            `json:"resolution"`
+			DynamicRange string            `json:"dynamicRange"`
+			VideoCodec   string            `json:"videoCodec"`
+			Source       string            `json:"source"`
+			Edition      string            `json:"edition"`
+			SizeBytes    int64             `json:"sizeBytes"`
+			Languages    []string          `json:"languages"`
+			Availability string            `json:"availability"`
+			Stereo3D     map[string]string `json:"stereo3d"`
 			Audio        *struct {
 				Codec    string `json:"codec"`
 				Channels string `json:"channels"`
@@ -396,6 +397,10 @@ func TestVelaVersionsEndpointAndChoiceClearing(t *testing.T) {
 	v1 := listResp.Versions[1]
 	if v1.ID != hAlt || !v1.Pinned || v1.Remembered || v1.Availability != "cached" {
 		t.Fatalf("v1 = %+v", v1)
+	}
+	if v0.Stereo3D != nil || len(v1.Stereo3D) != 1 || v1.Stereo3D["layout"] != "top-bottom" ||
+		!strings.HasPrefix(v1.Label, "3D · Top/Bottom · 1080p") {
+		t.Fatalf("stereo labels and facts: Auto=%+v, explicit=%+v", v0, v1)
 	}
 	if v0.ReleaseName != strings.TrimPrefix(v0.Label, "Auto · ") || v1.ReleaseName != v1.Label {
 		t.Error("source display names must describe the media")
@@ -512,7 +517,7 @@ func TestVelaPlaybackWithVersionAndInSessionVersionSwitch(t *testing.T) {
 		}
 		return frontend.PlayPlan{
 			ID:            id,
-			Media:         frontend.MediaInfo{Container: "mp4", Duration: 2 * time.Hour},
+			Media:         frontend.MediaInfo{Container: "mp4", Duration: 2 * time.Hour, Streams: []frontend.StreamInfo{{Type: "video", Codec: "h264", Width: 1920, Height: 1080, Stereo3D: "HSBS"}}},
 			Decision:      frontend.Decision{Kind: frontend.DecisionDirectPlay, AudioStream: -1, SubtitleStream: -1, Reason: "direct_play"},
 			DirectPlay:    true,
 			ETag:          "etag-switched",
@@ -570,18 +575,22 @@ func TestVelaPlaybackWithVersionAndInSessionVersionSwitch(t *testing.T) {
 		t.Fatalf("retry switch %d: %s", w.Code, w.Body.String())
 	}
 	var switchResp struct {
-		SessionID         string  `json:"sessionId"`
-		Revision          uint64  `json:"revision"`
-		SourceGeneration  uint64  `json:"sourceGeneration"`
-		SeekGeneration    uint64  `json:"seekGeneration"`
-		PositionSeconds   float64 `json:"positionSeconds"`
-		SelectedVersionID string  `json:"selectedVersionId"`
+		Stereo3D          map[string]string `json:"stereo3d"`
+		SessionID         string            `json:"sessionId"`
+		Revision          uint64            `json:"revision"`
+		SourceGeneration  uint64            `json:"sourceGeneration"`
+		SeekGeneration    uint64            `json:"seekGeneration"`
+		PositionSeconds   float64           `json:"positionSeconds"`
+		SelectedVersionID string            `json:"selectedVersionId"`
 	}
 	if err := json.Unmarshal(w.Body.Bytes(), &switchResp); err != nil {
 		t.Fatal(err)
 	}
 	if switchResp.SessionID != playResp.SessionID || switchResp.SourceGeneration != 2 || switchResp.SeekGeneration != 2 || switchResp.Revision != 2 || switchResp.SelectedVersionID != hSlow || switchResp.PositionSeconds != 120 {
 		t.Fatalf("switchResp = %+v", switchResp)
+	}
+	if switchResp.Stereo3D["layout"] != "side-by-side" || switchResp.Stereo3D["packing"] != "half" {
+		t.Fatalf("switch stereo = %v", switchResp.Stereo3D)
 	}
 	if sess.lastSwitchPos != 120*time.Second {
 		t.Fatalf("lastSwitchPos = %v, want 120s (current position)", sess.lastSwitchPos)
@@ -920,19 +929,19 @@ func TestVersionItemReleaseNameOmitsSourceLocators(t *testing.T) {
 		"",
 	} {
 		rel := frontend.Release{ID: "plugin-source", Name: name, StreamURL: "https://example.invalid/opaque"}
-		if _, ok := formatVersionItem("handle", frontend.ReleaseVariant{Release: rel})["releaseName"]; ok {
+		if _, ok := formatVersionItem("handle", frontend.ReleaseVariant{Release: rel}, "")["releaseName"]; ok {
 			t.Error("version exposed a name for an unnamed or locator-shaped plugin source")
 		}
 	}
 	unnamed := frontend.Release{ID: "unnamed-plugin", Name: "Generated title", DisplayName: new("")}
-	if _, ok := formatVersionItem("handle", frontend.ReleaseVariant{Release: unnamed})["releaseName"]; ok {
+	if _, ok := formatVersionItem("handle", frontend.ReleaseVariant{Release: unnamed}, "")["releaseName"]; ok {
 		t.Fatal("version exposed a synthetic source title")
 	}
 	folder := frontend.Release{
 		ID: "folder-source", Protocol: "direct", Name: "Custom ranking title",
 		GUID: `plugin:folders:file:C:\media\deep\Example.mkv`,
 	}
-	if formatVersionItem("handle", frontend.ReleaseVariant{Release: folder})["releaseName"] != "Standard" {
+	if formatVersionItem("handle", frontend.ReleaseVariant{Release: folder}, "")["releaseName"] != "Standard" {
 		t.Fatal("folder release must show a neutral name when media facts are unknown")
 	}
 }

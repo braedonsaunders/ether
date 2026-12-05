@@ -36,3 +36,13 @@ func VersionSizeLabel(size int64) string { return core.VersionSizeLabel(size) }
 func DistinctVersionLabel(label string, used map[string]bool) string {
 	return core.DistinctVersionLabel(label, used)
 }
+
+// StereoLayout reports the layout from cached media or the release metadata.
+func StereoLayout(release core.Release, media core.MediaInfo) string {
+	return releaseparse.StereoLayout(release, "", media)
+}
+
+// WithStereoLabel includes the detected layout in a version label.
+func WithStereoLabel(label, layout string) string {
+	return releaseparse.WithStereoLabel(label, layout)
+}

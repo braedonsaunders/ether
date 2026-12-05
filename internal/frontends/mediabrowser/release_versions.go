@@ -128,7 +128,7 @@ func mediaSourceName(v frontend.ReleaseVariant) string {
 	if name == "" {
 		name = "Standard"
 	}
-	return name
+	return quality.WithStereoLabel(name, quality.StereoLayout(v.Release, v.Info))
 }
 
 func plannedMediaSourceName(plan frontend.PlayPlan) string {

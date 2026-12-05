@@ -330,10 +330,11 @@ func (s *Service) versionSlotsWithResults(ctx context.Context, req core.ResolveR
 				}
 				info = estimateVariantInfo(req.Title, r, slotWanted)
 			}
-			label = variantLabel(r, "alt")
+			kind := "alt"
 			if i == 0 {
-				label = variantLabel(r, "auto")
+				kind = "auto"
 			}
+			label = releaseparse.WithStereoLabel(variantLabel(r, kind), releaseparse.StereoLayout(r, "", info))
 		} else {
 			// A cold configured slot has neither a picked release nor a probe;
 			// keep one placeholder audio stream without claiming a language it
@@ -373,7 +374,7 @@ func (s *Service) versionSlotsWithResults(ctx context.Context, req core.ResolveR
 				info = estimateVariantInfo(req.Title, r, wanted)
 			}
 			availability, note := s.classifyVariantAvailability(ctx, req.Title.Key, r, false, searchWarm)
-			out = append(out, core.ReleaseVariant{ID: r.ID, Label: variantLabel(r, "alt"), Release: r, Info: info, DiscFormat: format, Availability: availability, AvailabilityNote: note})
+			out = append(out, core.ReleaseVariant{ID: r.ID, Label: releaseparse.WithStereoLabel(variantLabel(r, "alt"), releaseparse.StereoLayout(r, "", info)), Release: r, Info: info, DiscFormat: format, Availability: availability, AvailabilityNote: note})
 			added++
 			if added >= 6 {
 				break

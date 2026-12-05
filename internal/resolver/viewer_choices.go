@@ -368,7 +368,8 @@ func (s *Service) ViewerChoiceSummary(_ context.Context, viewer *core.Viewer, ti
 		active := !s.isBadRelease(vc.Release) && !s.recentlyFailedRelease(vc.Release) && !s.rejectedFor(title.Key, vc.Release)
 		label := VersionProfileLabel(vc.Profile)
 		if label == "" || releaseparse.DiscSourceLabel(vc.Release, "") != "" {
-			label = releaseparse.VersionQualityLabel(vc.Release)
+			media, _ := s.probedMediaFor(vc.Release)
+			label = releaseparse.VersionQualityLabel(vc.Release, media)
 		}
 		return &core.ViewerChoiceSummary{
 			Scope:     "title",

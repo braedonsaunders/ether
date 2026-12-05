@@ -576,7 +576,7 @@ func bestCompat(pool []candidate, caps core.ClientCaps, used map[string]bool) (c
 
 // variantLabel describes the edition and playback facts for a viewer.
 func variantLabel(rel core.Release, kind string) string {
-	quality := releaseparse.VersionQualityLabel(rel)
+	quality := releaseparse.VersionQualityLabel(rel, core.MediaInfo{})
 	edition := releaseparse.VersionEditionLabel(rel.Info.Edition)
 	languages := ""
 	if codes := releaseparse.LanguageCodesLabel(rel.Info.Languages); codes != "" {

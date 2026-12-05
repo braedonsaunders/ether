@@ -377,8 +377,8 @@ func buildMediaVariant(t *frontend.Title, v frontend.ReleaseVariant, stamp, id i
 		m.Part[0].ID = id
 		m.Part[0].Key = mediaPartKey(id, stamp, v.Info)
 	}
-	if v.Label != "" {
-		m.Extra = []model.Attr{model.A("title", v.Label)}
+	if label := quality.WithStereoLabel(v.Label, quality.StereoLayout(v.Release, v.Info)); label != "" {
+		m.Extra = []model.Attr{model.A("title", label)}
 	}
 	return m
 }
@@ -593,6 +593,7 @@ func probedAutoTitle(rel frontend.Release, claimed, probed frontend.MediaInfo) s
 
 func probedVariantTitle(auto bool, rel frontend.Release, claimed, probed frontend.MediaInfo) string {
 	rel.Info = probedReleaseInfo(rel, claimed, probed)
+	rel.Info.Stereo3D = quality.StereoLayout(rel, probed)
 	if auto {
 		return "Auto · " + quality.VersionLabel(rel, 0)
 	}

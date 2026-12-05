@@ -45,7 +45,7 @@ func TestAutoSkipsStereoRelease(t *testing.T) {
 		found := false
 		for _, v := range versions {
 			if v.Release.ID == stereo.ID {
-				found = !v.Auto && strings.Contains(v.Label, "3D · Half SBS")
+				found = !v.Auto && strings.Contains(v.Label, "3D · Half Side by Side")
 			}
 		}
 		if !found {

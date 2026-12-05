@@ -18,6 +18,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/quality"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/reading"
 )
 
@@ -529,6 +530,8 @@ func (i *instance) finishPlayback(w http.ResponseWriter, r *http.Request, v *fro
 			// The authored selection already pins the release. Populate the
 			// optional version menu on a subsequent session snapshot.
 			ps.versionsCold = i.versionsAvailable()
+			playing := ps.active.variant()
+			setPlanStereo(p, versionStereo(quality.StereoLayout(playing.Release, playing.Info)))
 		} else {
 			ps.versionsCold, ps.versionSources = i.attachPlaybackVersions(r.Context(), v, dev, item, clientCaps, ps.active, p)
 		}
@@ -633,7 +636,7 @@ func (s *playSession) updatePlaybackReleaseName() {
 		if path["id"] == s.plan["selectedPathId"] && s.active.releaseName != "" {
 			label, _ := s.plan["playingLabel"].(string)
 			if label == "" {
-				label, _ = formatVersionItem("", s.active.variant())["label"].(string)
+				label, _ = formatVersionItem("", s.active.variant(), s.accessDevice.Language)["label"].(string)
 			}
 			path["releaseName"] = label
 		} else {
@@ -1385,6 +1388,9 @@ func (i *instance) refreshSwitchVersions(w http.ResponseWriter, r *http.Request,
 	if _, ok := versionPlan["versions"]; ok {
 		applyVersionPlan(s.plan, versionPlan)
 		s.versionsCold, s.versionSources = cold, sources
+	} else {
+		stereo, _ := versionPlan["stereo3d"].(*stereo3D)
+		setPlanStereo(s.plan, stereo)
 	}
 	return true
 }

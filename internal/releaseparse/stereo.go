@@ -78,7 +78,12 @@ func stereoWords(s string) []string { return strings.FieldsFunc(strings.ToUpper(
 
 func stereoToken(words []string) (string, int) {
 	switch words[0] {
-	case "SBS", "HSBS", "FSBS", "OU", "TAB", "HOU", "FOU", "MVC", "3D":
+	case "TAB":
+		if len(words) > 1 && words[1] == "HALF" {
+			return "HOU", 2
+		}
+		return "TAB", 1
+	case "SBS", "HSBS", "FSBS", "OU", "HOU", "FOU", "MVC", "3D":
 		return words[0], 1
 	case "BD3D":
 		return "MVC", 1

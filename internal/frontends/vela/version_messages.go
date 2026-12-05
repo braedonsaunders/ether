@@ -133,3 +133,50 @@ func autoSelectionReason(code frontend.AutoSelectionReason, languages string) ob
 	}
 	return object{"code": code, "message": message}
 }
+
+// Each row follows the order of downloadLocaleMatcher. Layout phrases include
+// the packing when known so translators can choose the natural word order.
+var stereoVersionMessages = [20][7]string{
+	{"Side by Side", "Half Side by Side", "Full Side by Side", "Top/Bottom", "Half Top/Bottom", "Full Top/Bottom", "Multiview"},
+	{"Nebeneinander", "Nebeneinander, halbe Breite", "Nebeneinander, volle Breite", "Übereinander", "Übereinander, halbe Höhe", "Übereinander, volle Höhe", "Mehrere Ansichten"},
+	{"Lado a lado", "Lado a lado, ancho medio", "Lado a lado, ancho completo", "Arriba y abajo", "Arriba y abajo, altura media", "Arriba y abajo, altura completa", "Varias vistas"},
+	{"Côte à côte", "Côte à côte, demi-largeur", "Côte à côte, pleine largeur", "Haut et bas", "Haut et bas, demi-hauteur", "Haut et bas, pleine hauteur", "Vues multiples"},
+	{"Affiancate", "Affiancate, larghezza dimezzata", "Affiancate, larghezza piena", "Sopra e sotto", "Sopra e sotto, altezza dimezzata", "Sopra e sotto, altezza piena", "Viste multiple"},
+	{"左右", "左右（幅半分）", "左右（幅そのまま）", "上下", "上下（高さ半分）", "上下（高さそのまま）", "マルチビュー"},
+	{"좌우", "좌우, 절반 너비", "좌우, 전체 너비", "상하", "상하, 절반 높이", "상하, 전체 높이", "다중 시점"},
+	{"Naast elkaar", "Naast elkaar, halve breedte", "Naast elkaar, volle breedte", "Boven en onder", "Boven en onder, halve hoogte", "Boven en onder, volle hoogte", "Meerdere weergaven"},
+	{"Side ved side", "Side ved side, halv bredde", "Side ved side, full bredde", "Over og under", "Over og under, halv høyde", "Over og under, full høyde", "Flere visninger"},
+	{"Obok siebie", "Obok siebie, połowa szerokości", "Obok siebie, pełna szerokość", "Góra i dół", "Góra i dół, połowa wysokości", "Góra i dół, pełna wysokość", "Wiele widoków"},
+	{"Lado a lado", "Lado a lado, meia largura", "Lado a lado, largura total", "Acima e abaixo", "Acima e abaixo, meia altura", "Acima e abaixo, altura total", "Várias vistas"},
+	{"Рядом", "Рядом, половинная ширина", "Рядом, полная ширина", "Сверху и снизу", "Сверху и снизу, половинная высота", "Сверху и снизу, полная высота", "Несколько ракурсов"},
+	{"Sida vid sida", "Sida vid sida, halv bredd", "Sida vid sida, full bredd", "Över och under", "Över och under, halv höjd", "Över och under, full höjd", "Flera vyer"},
+	{"Yan yana", "Yan yana, yarım genişlik", "Yan yana, tam genişlik", "Üst üste", "Üst üste, yarım yükseklik", "Üst üste, tam yükseklik", "Çoklu görünüm"},
+	{"Поруч", "Поруч, половинна ширина", "Поруч, повна ширина", "Зверху та знизу", "Зверху та знизу, половинна висота", "Зверху та знизу, повна висота", "Кілька ракурсів"},
+	{"左右并排", "左右并排（半宽）", "左右并排（全宽）", "上下排列", "上下排列（半高）", "上下排列（全高）", "多视角"},
+	{"左右並排", "左右並排（半寬）", "左右並排（全寬）", "上下排列", "上下排列（半高）", "上下排列（全高）", "多視角"},
+	{"Side om side", "Side om side, halv bredde", "Side om side, fuld bredde", "Over og under", "Over og under, halv højde", "Over og under, fuld højde", "Flere visninger"},
+	{"Vierekkäin", "Vierekkäin, puolikas leveys", "Vierekkäin, täysi leveys", "Päällekkäin", "Päällekkäin, puolikas korkeus", "Päällekkäin, täysi korkeus", "Useita näkymiä"},
+	{"Vedle sebe", "Vedle sebe, poloviční šířka", "Vedle sebe, plná šířka", "Nad sebou", "Nad sebou, poloviční výška", "Nad sebou, plná výška", "Více pohledů"},
+}
+
+func stereoVersionLabel(label string, stereo *stereo3D, languages string) string {
+	var phrase int
+	switch stereo.Layout {
+	case "side-by-side":
+		phrase = 0
+	case "top-bottom":
+		phrase = 3
+	case "multiview":
+		phrase = 6
+	default:
+		return "3D · " + label
+	}
+	switch stereo.Packing {
+	case "half":
+		phrase++
+	case "full":
+		phrase += 2
+	}
+	_, locale := language.MatchStrings(downloadLocaleMatcher, languages)
+	return "3D · " + stereoVersionMessages[locale][phrase] + " · " + label
+}
