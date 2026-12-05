@@ -192,13 +192,13 @@ func (i *instance) warmPersonalIdentities(key string, gen int64, cfg personalHom
 	}
 	i.personal.inflight[key] = true
 	i.personal.mu.Unlock()
-	go func() {
+	if !i.startBackground(func(parent context.Context) {
 		defer func() {
 			i.personal.mu.Lock()
 			delete(i.personal.inflight, key)
 			i.personal.mu.Unlock()
 		}()
-		ctx, cancel := context.WithTimeout(i.life, 15*time.Second)
+		ctx, cancel := context.WithTimeout(parent, 15*time.Second)
 		defer cancel()
 		loaded := i.loadPersonalShelves(ctx, &viewer, dev)
 		if loaded == nil {
@@ -216,7 +216,11 @@ func (i *instance) warmPersonalIdentities(key string, gen int64, cfg personalHom
 			return
 		}
 		i.storePersonalIdentities(key, gen, cfg, &viewer, identities)
-	}()
+	}) {
+		i.personal.mu.Lock()
+		delete(i.personal.inflight, key)
+		i.personal.mu.Unlock()
+	}
 }
 
 func (i *instance) expirePersonalShelves(viewerID int64) {
@@ -884,6 +888,10 @@ func (i *instance) queuePersonalCredit(v *frontend.Viewer, dev frontend.Device, 
 	}
 	credit := personalCredit{viewer: *v, device: dev, placement: placement, viewID: viewID, rowID: rowID, row: row}
 	i.personal.mu.Lock()
+	if i.life.Err() != nil {
+		i.personal.mu.Unlock()
+		return
+	}
 	// Repeated Latest requests for the same shelf share one pending receipt.
 	for n, pending := range i.personal.pending {
 		if pending.viewer.ID == v.ID && pending.device.ID == dev.ID && pending.placement == placement && pending.viewID == viewID && pending.rowID == rowID {
@@ -899,7 +907,9 @@ func (i *instance) queuePersonalCredit(v *frontend.Viewer, dev frontend.Device, 
 	if i.personal.issueTimer != nil {
 		i.personal.issueTimer.Stop()
 	}
-	i.personal.issueTimer = time.AfterFunc(personalHandleDelay, func() { i.flushPersonalCredits() })
+	i.personal.issueTimer = time.AfterFunc(personalHandleDelay, func() {
+		i.startBackground(func(context.Context) { i.flushPersonalCredits() })
+	})
 	i.personal.mu.Unlock()
 }
 

@@ -324,6 +324,7 @@ type Broker struct {
 	historyQueue        chan sourceHistorySample
 	historyCancel       context.CancelFunc
 	historyDone         chan struct{}
+	historyOpenWG       sync.WaitGroup
 	holdMu              sync.Mutex
 	holds               map[string]*capabilityHold
 	discMenuStills      map[discMenuStillKey]discMenuStill
@@ -1457,7 +1458,12 @@ func (b *Broker) Open(ctx context.Context, req frontend.OpenRequest) (frontend.S
 		// The epoch and the opened-file facts are durable bookkeeping. The
 		// session URL does not wait for that write. Start after the session
 		// is visible so the writer can find the row it updates.
-		go b.publishOpenedSource(s)
+		b.mu.Lock()
+		if !b.closed {
+			// Keep the bounded initial write alive through normal shutdown.
+			b.historyOpenWG.Go(func() { b.publishOpenedSource(s) })
+		}
+		b.mu.Unlock()
 	}
 	b.finishSuperseded(ctx, superseded, ps.ID)
 	if b.cluster != nil {
@@ -2459,6 +2465,7 @@ func (b *Broker) Close(ctx context.Context) {
 	for _, cancel := range transferCancels {
 		cancel()
 	}
+	b.historyOpenWG.Wait()
 	b.autoSubtitleWG.Wait()
 	b.previewWG.Wait()
 	// Shutdown must still release sessions when its caller has already been

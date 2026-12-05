@@ -310,18 +310,25 @@ func (i *instance) Status(context.Context) frontend.Status {
 
 // startBackground admits work only while the instance is live. Serialize
 // admission with Close so no worker can start after the shutdown wait.
-func (i *instance) startBackground(run func(context.Context)) {
+func (i *instance) startBackground(run func(context.Context)) bool {
 	i.workMu.Lock()
 	defer i.workMu.Unlock()
-	if i.life.Err() == nil {
-		i.work.Go(func() { run(i.life) })
+	if i.life.Err() != nil {
+		return false
 	}
+	i.work.Go(func() { run(i.life) })
+	return true
 }
 
 func (i *instance) Close(context.Context) error {
 	i.workMu.Lock()
 	i.cancel()
 	i.workMu.Unlock()
+	i.personal.mu.Lock()
+	if i.personal.issueTimer != nil {
+		i.personal.issueTimer.Stop()
+	}
+	i.personal.mu.Unlock()
 	i.work.Wait()
 	return nil
 }

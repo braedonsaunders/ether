@@ -170,6 +170,7 @@ type Options struct {
 
 // App is a running Ether server.
 type App struct {
+	background       appWork
 	proxyAuth        *admin.ProxyAuth
 	adminRoutes      *admin.Handler
 	deployment       *deploymentRuntime
@@ -1110,7 +1111,7 @@ func (a *App) Run(ctx context.Context) error {
 	a.notifyLifecycle("server.started", "Ether is online", cfg.Server.FriendlyName+" is ready for connections.")
 	// Hang watchdog: restart via the supervisor if we stop answering.
 	watchdogErr := make(chan error, 1)
-	go func() {
+	background.start(func() {
 		watchdog := newWatchdog(probeURL(addr), a.log.With("component", "watchdog"))
 		probe := watchdog.probe
 		watchdog.probe = func(ctx context.Context) error {
@@ -1123,7 +1124,7 @@ func (a *App) Run(ctx context.Context) error {
 			return nil
 		}
 		watchdogErr <- watchdog.run(ctx)
-	}()
+	})
 	var runErr error
 	var setupStop <-chan struct{}
 	if a.opts.clusterSetup != nil {
@@ -1268,6 +1269,7 @@ func (a *App) housekeeping(ctx context.Context) {
 // Close releases every component in reverse order of construction.
 func (a *App) Close() {
 	a.closeOnce.Do(func() {
+		a.background.close()
 		if a.streamRT != nil {
 			a.streamRT.closeDashboard()
 		}

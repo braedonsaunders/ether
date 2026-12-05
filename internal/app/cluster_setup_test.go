@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime/pprof"
 	"strings"
 	"testing"
 	"time"
@@ -96,7 +97,9 @@ func setupTestAppConfigured(t *testing.T, complete bool, opts Options, configure
 	t.Cleanup(func() {
 		a.Close()
 		if stats := a.db.Stats(); stats.OpenConnections != 0 {
-			t.Errorf("App.Close left %d database connections open (%d in use)", stats.OpenConnections, stats.InUse)
+			var stacks bytes.Buffer
+			_ = pprof.Lookup("goroutine").WriteTo(&stacks, 2)
+			t.Errorf("App.Close left %d database connections open (%d in use)\n%s", stats.OpenConnections, stats.InUse, stacks.String())
 		}
 	})
 	return a

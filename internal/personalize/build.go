@@ -165,8 +165,11 @@ func (e *Engine) buildAndStore(ctx context.Context, userID int64) (*userModel, e
 	e.log.Debug("personalize: model built", "user", userID, "rows", len(m.rows), "took", m.took,
 		"confidence", fmt.Sprintf("%.2f", m.taste.Confidence))
 	if e.opts.OnBuilt != nil && userID != genericID {
-		id := userID
-		go e.opts.OnBuilt(id)
+		e.mu.Lock()
+		if !e.closed {
+			e.wg.Go(func() { e.opts.OnBuilt(userID) })
+		}
+		e.mu.Unlock()
 	}
 	return m, nil
 }
@@ -941,11 +944,11 @@ func (e *Engine) ownerRows(ctx context.Context, user *core.User, hc core.HubCont
 		e.owner[key] = ent
 	}
 	fresh := !ent.at.IsZero() && now.Sub(ent.at) < ownerRowsTTL
-	if !fresh && !ent.loading {
+	if !e.closed && !fresh && !ent.loading {
 		ent.loading = true
 		ent.done = make(chan struct{})
-		u := *user
-		go e.fetchOwnerRows(key, &u, hc, ent, placed)
+		u, loading := *user, ent
+		e.wg.Go(func() { e.fetchOwnerRows(key, &u, hc, loading, placed) })
 	}
 	done, have := ent.done, !ent.at.IsZero()
 	if !have {

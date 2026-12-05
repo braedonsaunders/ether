@@ -877,9 +877,10 @@ func (a *App) startPluginLiveTV(rec plugins.Record) {
 		return
 	}
 	kind := extend.PluginID(rec.ID, "channels")
-	go func() {
+	a.background.start(func(context.Context) {
 		a.pluginLiveTVMu.Lock()
 		defer a.pluginLiveTVMu.Unlock()
+		// Finish adding the source for an install already acknowledged to the owner.
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
 		// The source kind registers when the install syncs; wait for it.
@@ -902,7 +903,7 @@ func (a *App) startPluginLiveTV(rec plugins.Record) {
 			case <-time.After(time.Second):
 			}
 		}
-	}()
+	})
 }
 
 // pluginPlayableTitle is the viewer check for a plugin library item: the

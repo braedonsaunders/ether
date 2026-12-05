@@ -397,7 +397,7 @@ func TestLibraryRowSnapshotsFollowRecommendationRevision(t *testing.T) {
 			key, _ := svc.rowCacheKey(req)
 			old := svc.rowCache[key].gen
 			revision++
-			svc.refreshRows(key, old, req, false)
+			svc.refreshRows(context.Background(), key, old, req, false)
 			if calls != 1 {
 				t.Fatalf("superseded refresh built rows %d times", calls)
 			}

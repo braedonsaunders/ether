@@ -828,7 +828,7 @@ func (a *App) newSurfaceExperience(protocol core.Protocol, artwork ...frontend.A
 	if a.cfg != nil {
 		detail.enabled = func() bool { return a.cfg.Read().Personalize.MicroReasons }
 	}
-	scoped := &surfaceExperience{Service: service, receipts: receipts, protocol: protocol, artwork: artworkSource, pluginLibs: deps.PluginLibraries, active: a.users.ActiveUser, rowViews: rowViews, revealDetail: func(viewer *core.Viewer, device core.Device, key core.RatingKey) {
+	scoped := &surfaceExperience{background: &a.background, Service: service, receipts: receipts, protocol: protocol, artwork: artworkSource, pluginLibs: deps.PluginLibraries, active: a.users.ActiveUser, rowViews: rowViews, revealDetail: func(viewer *core.Viewer, device core.Device, key core.RatingKey) {
 		if a.playback == nil || viewer == nil {
 			return
 		}
@@ -935,6 +935,7 @@ func (a *App) newSurfaceExperience(protocol core.Protocol, artwork ...frontend.A
 }
 
 type surfaceExperience struct {
+	background *appWork
 	*experience.Service
 	preloadArtworkTitles  func(context.Context, []core.RatingKey)
 	prepareExportChildren func(context.Context, *core.Viewer, []core.Title) (context.Context, error)
@@ -1203,7 +1204,7 @@ func (s *surfaceExperience) startCollage(slotKey, viewID string, gen uint64, typ
 	}
 	s.collage[slotKey] = collageSlot{busy: true}
 	s.collageMu.Unlock()
-	go func() {
+	if !s.background.start(func(parent context.Context) {
 		var result collageSlot
 		defer func() {
 			s.collageMu.Lock()
@@ -1214,7 +1215,7 @@ func (s *surfaceExperience) startCollage(slotKey, viewID string, gen uint64, typ
 			}
 			s.collageMu.Unlock()
 		}()
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(parent, 30*time.Second)
 		defer cancel()
 		titles, err := s.posters(ctx, typ, 16)
 		if err != nil {
@@ -1226,7 +1227,11 @@ func (s *surfaceExperience) startCollage(slotKey, viewID string, gen uint64, typ
 		}
 		img.Subject = viewID
 		result = collageSlot{gen: gen, img: img, ready: true}
-	}()
+	}) {
+		s.collageMu.Lock()
+		delete(s.collage, slotKey)
+		s.collageMu.Unlock()
+	}
 }
 
 func (s *surfaceExperience) ItemArtworkPage(ctx context.Context, viewer *core.Viewer, device core.Device, keys []core.RatingKey) (map[core.RatingKey][]frontend.Image, error) {
@@ -1643,8 +1648,11 @@ func (s *surfaceExperience) readRows(ctx context.Context, req frontend.RowReques
 		slot.busy = true
 		s.rowCache[key] = slot
 		rows := cloneHomeRows(slot.rows)
+		if !s.background.start(func(ctx context.Context) { s.refreshRows(ctx, key, gen, req, issue) }) {
+			slot.busy = false
+			s.rowCache[key] = slot
+		}
 		s.rowMu.Unlock()
-		go s.refreshRows(key, gen, req, issue)
 		return rows, nil
 	}
 	s.rowMu.Unlock()
@@ -1686,8 +1694,8 @@ func (s *surfaceExperience) checkRowCacheRevision(ctx context.Context, req front
 	return nil
 }
 
-func (s *surfaceExperience) refreshRows(key string, gen rowCacheRevision, req frontend.RowRequest, issue bool) {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+func (s *surfaceExperience) refreshRows(parent context.Context, key string, gen rowCacheRevision, req frontend.RowRequest, issue bool) {
+	ctx, cancel := context.WithTimeout(parent, 30*time.Second)
 	defer cancel()
 	defer func() {
 		s.rowMu.Lock()

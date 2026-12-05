@@ -45,11 +45,11 @@ func (a *App) buildLiveTV() error {
 			return
 		}
 		broker := a.frontends.broker
-		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		a.background.start(func(parent context.Context) {
+			ctx, cancel := context.WithTimeout(parent, 5*time.Second)
 			defer cancel()
 			broker.CleanupStoppedLive(ctx, playID)
-		}()
+		})
 	}, ObserveSession: func(p *core.PlaySession, ended bool, problem string) {
 		if a.stats == nil || p == nil {
 			return
