@@ -230,8 +230,8 @@ func (s *Service) runRelay(ss *session, p *relayProducer) *ownedLease {
 	}}
 }
 
-// start retires the previous encoder before starting its replacement so
-// the relay can recover even when its encoder fills the last slot.
+// start keeps the previous producer until its replacement is ready, unless
+// the transcode limit requires releasing its slot to start the replacement.
 // newFormat joins the input at the oldest buffered keyframe of its current
 // format. discard drops queued media from the previous producer.
 func (p *relayProducer) start(ctx context.Context, info core.MediaInfo, dec core.Decision, cut time.Duration, newFormat, discard bool) error {
@@ -241,23 +241,16 @@ func (p *relayProducer) start(ctx context.Context, info core.MediaInfo, dec core
 		return err
 	}
 	p.mu.Lock()
-	if p.closed {
-		p.mu.Unlock()
+	closed := p.closed
+	p.mu.Unlock()
+	if closed {
 		return core.ErrNotFound
 	}
-	old, stop := p.hls, p.cancel
-	p.hls, p.cancel = nil, nil
-	hedge, overlap := p.hedge, p.overlap
-	p.hedge, p.overlap = nil, nil
-	p.mu.Unlock()
-	if old != nil {
-		stop()
-		old.Close()
-	}
-	hedge.close()
-	overlap.close()
 
 	id, hls, cancel, err := p.launch(ctx, info, dec, cut, newFormat)
+	if errors.Is(err, transcode.ErrTooManyTranscodes) && ctx.Err() == nil && p.retireForReplacement() {
+		id, hls, cancel, err = p.launch(ctx, info, dec, cut, newFormat)
+	}
 	if err != nil {
 		return err
 	}
@@ -268,6 +261,25 @@ func (p *relayProducer) start(ctx context.Context, info core.MediaInfo, dec core
 		p.provider.set(g.provider)
 	}
 	return nil
+}
+
+func (p *relayProducer) retireForReplacement() bool {
+	p.mu.Lock()
+	old, stop := p.hls, p.cancel
+	if old == nil {
+		p.mu.Unlock()
+		return false
+	}
+	p.hls, p.cancel = nil, nil
+	hedge, overlap := p.hedge, p.overlap
+	p.hedge, p.overlap = nil, nil
+	p.mu.Unlock()
+
+	stop()
+	old.Close()
+	hedge.close()
+	overlap.close()
+	return true
 }
 
 func (p *relayProducer) servingProvider() *providerChange {

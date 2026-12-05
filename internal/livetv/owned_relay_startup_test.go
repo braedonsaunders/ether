@@ -21,12 +21,19 @@ import (
 	"github.com/braedonsaunders/ether/internal/transcode"
 )
 
-type lazyRelayTranscoder struct{ *transcode.Manager }
+type lazyRelayTranscoder struct {
+	*transcode.Manager
+	onStarted func()
+}
 
 func (m lazyRelayTranscoder) StartHLS(ctx context.Context, req core.HLSRequest) (core.HLSSession, error) {
 	// Register the encode without running FFmpeg or opening an input.
 	req.LazyStart = true
-	return m.Manager.StartHLS(ctx, req)
+	hls, err := m.Manager.StartHLS(ctx, req)
+	if err == nil && m.onStarted != nil {
+		m.onStarted()
+	}
+	return hls, err
 }
 
 func TestOwnedRelayRecoveryAtTranscodeLimit(t *testing.T) {
@@ -46,7 +53,7 @@ func TestOwnedRelayRecoveryAtTranscodeLimit(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer tm.Close()
-	tc := lazyRelayTranscoder{tm}
+	tc := &lazyRelayTranscoder{Manager: tm}
 	ctx := t.Context()
 	ss := &session{info: SessionInfo{ID: "slot-recovery"}, ctx: ctx}
 	s := &Service{o: Options{Transcoder: tc}}
@@ -61,9 +68,24 @@ func TestOwnedRelayRecoveryAtTranscodeLimit(t *testing.T) {
 	p.bind(ss)
 	defer p.close()
 
-	if err := p.start(ctx, info, dec, cut, false, true); err != nil {
+	copyDec := core.Decision{Kind: core.DecisionRemux, Container: transcode.ContainerMPEGTS, VideoCopy: true}
+	if err := p.start(ctx, info, copyDec, cut, false, true); err != nil {
 		t.Fatalf("start initial producer: %v", err)
 	}
+	copyID := p.hls.ID()
+	tc.onStarted = func() {
+		if _, ok := tm.Session(copyID); !ok || p.hls == nil || p.hls.ID() != copyID {
+			t.Error("outgoing copy was retired before adopting the replacement")
+		}
+	}
+	if err := p.start(ctx, info, dec, cut, false, true); err != nil {
+		t.Fatalf("replace copy producer with capacity available: %v", err)
+	}
+	tc.onStarted = nil
+	if _, ok := tm.Session(copyID); ok {
+		t.Fatal("outgoing copy was still registered after adoption")
+	}
+	p.ingest.gapNext = false
 	old := p.hls.ID()
 	assertFull := func() {
 		t.Helper()
