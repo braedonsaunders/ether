@@ -71,6 +71,7 @@ describe("sitemap", () => {
       ["Simkl", "simkl"],
       ["Language model", "llm"],
       ["OpenSubtitles", "opensubtitles"],
+      ["RemuxDB", "remuxdb"],
     ] as const) {
       expect(byTitle.get(title)).toBe(`/services/overview#${card}`);
     }

@@ -794,6 +794,31 @@ export const SUBSOURCE: FieldGroup[] = localized(() => [
   },
 ]);
 
+export const REMUXDB: FieldGroup[] = localized(() => [
+  {
+    title: "RemuxDB",
+    description: t(
+      "Fills in real video, audio and subtitle tracks before Play, sending only the IMDb ID (with season and episode) and a random ID per start.",
+    ),
+    fields: [],
+  },
+  {
+    id: "remuxdb-advanced",
+    title: t("Advanced"),
+    advanced: true,
+    fields: [
+      {
+        key: "baseUrl",
+        label: t("Base URL"),
+        kind: "url",
+        wide: true,
+        placeholder: "https://remuxdb.1632022.xyz",
+        help: t("Leave empty to use the public RemuxDB service."),
+      },
+    ],
+  },
+]);
+
 export const MAINTENANCE_WINDOW: FieldGroup[] = localized(() => [
   {
     title: t("Maintenance window"),

@@ -320,6 +320,7 @@ function resolveBuiltinSubparts(
         subsource: () => "SubSource",
         ratings: () => t("Ratings"),
         introdb: () => "TheIntroDB",
+        remuxdb: () => "RemuxDB",
       });
       return serviceLabel ? [serviceLabel] : [];
     }

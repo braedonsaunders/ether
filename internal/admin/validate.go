@@ -825,7 +825,14 @@ func (v *validator) checkSimkl(cfg config.Config) {
 }
 
 func (v *validator) checkRemuxDB(cfg config.Config) {
-	v.httpURL("remuxdb.baseUrl", cfg.RemuxDB.BaseURL, false)
+	raw := strings.TrimSpace(cfg.RemuxDB.BaseURL)
+	if raw == "" {
+		return
+	}
+	v.httpURL("remuxdb.baseUrl", raw, false)
+	if u, err := url.Parse(raw); err == nil && u.User != nil {
+		v.add("remuxdb.baseUrl", "must not include credentials")
+	}
 }
 
 func (v *validator) checkTrakt(cfg config.Config) {

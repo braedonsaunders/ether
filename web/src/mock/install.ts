@@ -253,6 +253,7 @@ export function installMockBackend(): void {
     c.subdl = { enabled: true, apiKey: "[configured]" };
     c.subsource = { enabled: true, apiKey: "[configured]" };
     c.markers = { ...c.markers, theIntroDb: true, apiKey: "[configured]" };
+    c.remuxdb = { enabled: true, baseUrl: "" };
     c.posters = {
       version: 1,
       enabled: false,

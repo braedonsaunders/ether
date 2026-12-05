@@ -251,6 +251,52 @@ func TestServiceKeepsFilesWhenARefreshFails(t *testing.T) {
 	}
 }
 
+func TestServiceCacheCompactionAndBaseURLSwitch(t *testing.T) {
+	first := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`[]`))
+	}))
+	defer first.Close()
+	second := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(episodeAnswer))
+	}))
+	defer second.Close()
+
+	var base atomic.Value
+	base.Store(first.URL)
+	updated := make(chan struct{}, 2)
+	svc := New(Options{
+		Config:   func() config.RemuxDB { return config.RemuxDB{Enabled: true, BaseURL: base.Load().(string)} },
+		Client:   second.Client(),
+		OnUpdate: func() { updated <- struct{}{} },
+	})
+	defer svc.Close()
+
+	rel := core.Release{ID: "pack", Protocol: core.ProtocolTorrent, InfoHash: packHash}
+	svc.Lookup(episodeTitle(), rel, "")
+	waitIdle(t, svc)
+	if _, ok := svc.Lookup(episodeTitle(), rel, ""); ok {
+		t.Fatal("empty instance matched")
+	}
+
+	// Switching baseUrl invalidates the cached miss from the first instance.
+	base.Store(second.URL)
+	if _, ok := svc.Lookup(episodeTitle(), rel, ""); ok {
+		t.Fatal("switched baseUrl answered before fetching")
+	}
+	<-updated
+	if _, ok := svc.Lookup(episodeTitle(), rel, ""); !ok {
+		t.Fatal("switched baseUrl did not load versions from new instance")
+	}
+
+	svc.mu.Lock()
+	e, ok := svc.titles.Peek("tt0213338:1:1")
+	cost := svc.titles.Cost()
+	svc.mu.Unlock()
+	if !ok || len(e.versions) != 1 || len(e.versions[0].Tracks) != 4 || cost <= 0 || cost > maxCacheBytes {
+		t.Fatalf("compacted entry = %+v (cost=%d)", e, cost)
+	}
+}
+
 func waitIdle(t *testing.T, svc *Service) {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)

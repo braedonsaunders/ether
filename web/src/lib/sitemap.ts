@@ -443,6 +443,12 @@ const PAGES = localized<PageDef[]>(() => [
         title: "TheIntroDB",
         keywords: searchTerms(msg("introdb intro credits markers skip")),
       },
+      {
+        key: "remuxdb",
+        href: "/services/overview#remuxdb",
+        title: "RemuxDB",
+        keywords: searchTerms(msg("remuxdb tracks audio subtitles versions")),
+      },
     ],
     keywords: searchTerms(msg("settings integrations")),
   },

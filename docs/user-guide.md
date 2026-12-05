@@ -754,23 +754,16 @@ the remaining places, higher resolutions first. Every app's version menu
 ### Track details from RemuxDB
 
 Until a version has played or been probed, its tracks are a guess from the
-release name. [RemuxDB](https://remuxdb.1632022.xyz) is a shared database of
-files that other media servers probed during playback. With it on, Ether looks
-each title up there and fills in the real video, audio and subtitle tracks
-(codecs, languages, channels, HDR and Dolby Vision) of versions it hasn't
-probed itself. A file matches only by its torrent's info hash; when the
-torrent holds several probed files, the file Ether would play has to be known,
-so a disc structure or an unidentified pack file keeps its guess.
-
-RemuxDB is off by default because each lookup sends the title's IMDb id (and
-the season and episode) from this server to a third party, with a random id
-that changes every time Ether starts. Turn it on with `"remuxdb": {"enabled":
-true}` in `config.json` or `PATCH /ether/api/config/remuxdb`; `baseUrl`
-points it at another instance. Lookups run in the background and never hold up
-a detail page: a title's tracks appear from the next time its page is shown.
-These tracks are shown and offered to apps as estimates. Ether's checks when it
-opens a file, such as the runtime and audio-language checks, still use only
-its own probe.
+release name. Turn on [RemuxDB](https://remuxdb.1632022.xyz) in **Integrations
+› RemuxDB** (or `"remuxdb": {"enabled": true}` in `config.json`; **Base URL**
+under **Advanced** or `remuxdb.baseUrl` points at another instance) to fill in
+the real video, audio and subtitle tracks of unprobed torrent versions from
+files other media servers probed during playback, matched only by exact info
+hash and known file. RemuxDB is off by default because each lookup sends only
+the title's IMDb ID (with season and episode) and a random ID per start to that
+service; lookups run in the background without holding up detail pages, and
+their tracks stay estimates while Ether's open-time checks still use only its
+own probe.
 
 Plex may check whether these versions are available before Play. These checks
 keep the existing 2-second default so slow sources do not hold up detail pages.

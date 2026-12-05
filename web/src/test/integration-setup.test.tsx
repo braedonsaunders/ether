@@ -391,3 +391,41 @@ it("shows folder guidance and mappings when Sonarr cannot see the mount", async 
   expect(screen.getByText("Ether URL for live updates", { exact: false })).toBeVisible();
   expect(screen.getByLabelText("Completed folder in Ether")).not.toBeVisible();
 });
+
+it("defaults RemuxDB off, toggles on from its card, edits Base URL under Advanced, and respects locks", async () => {
+  const { fake } = renderApp("/services/overview");
+  const toggle = await screen.findByRole("switch", { name: "RemuxDB enabled" });
+  await waitFor(() => expect(toggle).toBeEnabled());
+  expect(toggle).not.toBeChecked();
+  expect(
+    screen.getByText(
+      "Fills in real video, audio and subtitle tracks before Play, sending only the IMDb ID (with season and episode) and a random ID per start.",
+    ),
+  ).toBeInTheDocument();
+
+  fireEvent.click(toggle);
+  await waitFor(() => expect(fake.state.config.remuxdb?.enabled).toBe(true));
+  expect(calls(fake, "PUT", "/config/remuxdb").at(-1)?.body).toEqual({ enabled: true });
+
+  fireEvent.click(await screen.findByRole("link", { name: "Manage RemuxDB" }));
+  expect(await screen.findByRole("tab", { name: "RemuxDB" })).toHaveAttribute(
+    "aria-selected",
+    "true",
+  );
+  expect(screen.queryByLabelText("Base URL")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Advanced" }));
+  fireEvent.change(screen.getByLabelText("Base URL"), {
+    target: { value: "https://remux.example" },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+  await waitFor(() => expect(fake.state.config.remuxdb?.baseUrl).toBe("https://remux.example"));
+
+  cleanup();
+  renderApp("/services/overview", {}, (f) => {
+    f.state.config.remuxdb = { enabled: false, baseUrl: "" };
+    f.state.boot.locked = ["remuxdb.enabled"];
+  });
+  const lockedToggle = await screen.findByRole("switch", { name: "RemuxDB enabled" });
+  expect(lockedToggle).toBeDisabled();
+  expect(screen.getByText("Fixed by operator policy")).toBeVisible();
+});

@@ -670,6 +670,10 @@ export interface EtherConfig {
   simkl?: { enabled: boolean; clientId: string; clientSecret: string };
   mdblist?: { enabled: boolean };
   plexServers?: { enabled: boolean };
+  remuxdb?: {
+    enabled: boolean;
+    baseUrl?: string;
+  };
   markers?: {
     theIntroDb: boolean;
     apiKey: string;

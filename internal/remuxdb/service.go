@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -15,13 +16,14 @@ import (
 )
 
 const (
-	hitTTL       = 6 * time.Hour
-	missTTL      = 30 * time.Minute
-	errorTTL     = time.Minute
-	fetchTimeout = 15 * time.Second
-	maxTitles    = 256
-	workers      = 2
-	queueSize    = 32
+	hitTTL        = 6 * time.Hour
+	missTTL       = 30 * time.Minute
+	errorTTL      = time.Minute
+	fetchTimeout  = 15 * time.Second
+	maxTitles     = 256
+	maxCacheBytes = 16 << 20
+	workers       = 2
+	queueSize     = 32
 )
 
 // Options configures a Service.
@@ -37,6 +39,7 @@ type Options struct {
 }
 
 type entry struct {
+	baseURL  string
 	versions []Version
 	expires  time.Time
 }
@@ -44,12 +47,13 @@ type entry struct {
 // Service answers lookups from memory and fetches cold titles in the
 // background, so a caller never waits on RemuxDB.
 type Service struct {
-	opts     Options
-	clientID string
-	ctx      context.Context
-	cancel   context.CancelFunc
-	queue    chan string
-	wg       sync.WaitGroup
+	opts      Options
+	ownClient bool
+	clientID  string
+	ctx       context.Context
+	cancel    context.CancelFunc
+	queue     chan string
+	wg        sync.WaitGroup
 
 	mu      sync.Mutex
 	titles  *lru.Cache[string, entry]
@@ -59,23 +63,30 @@ type Service struct {
 // New starts the background workers. They stay idle until the owner turns
 // RemuxDB on.
 func New(opts Options) *Service {
+	ownClient := false
 	if opts.Client == nil {
 		opts.Client = egress.Client(egress.CapMetadata, fetchTimeout)
+		ownClient = true
 	}
 	if opts.Now == nil {
 		opts.Now = time.Now
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &Service{
-		opts: opts,
+		opts:      opts,
+		ownClient: ownClient,
 		// RemuxDB requires a client id. A new one per start keeps lookups
 		// from being linked across restarts.
 		clientID: uuid.NewString(),
 		ctx:      ctx,
 		cancel:   cancel,
 		queue:    make(chan string, queueSize),
-		titles:   lru.New(lru.Options[string, entry]{MaxEntries: maxTitles}),
-		pending:  map[string]bool{},
+		titles: lru.New(lru.Options[string, entry]{
+			MaxEntries: maxTitles,
+			MaxCost:    maxCacheBytes,
+			Cost:       entryCost,
+		}),
+		pending: map[string]bool{},
 	}
 	for range workers {
 		s.wg.Go(s.work)
@@ -83,25 +94,45 @@ func New(opts Options) *Service {
 	return s
 }
 
-// Close stops the workers and abandons queued lookups.
+// Close stops the workers, abandons queued lookups, and closes idle HTTP
+// connections on the service's own client.
 func (s *Service) Close() {
 	s.cancel()
 	s.wg.Wait()
+	if s.ownClient {
+		s.opts.Client.CloseIdleConnections()
+	}
+}
+
+func normBaseURL(raw string) string {
+	u := strings.TrimRight(strings.TrimSpace(raw), "/")
+	if u == "" {
+		return BaseURL
+	}
+	return u
 }
 
 // Lookup returns the facts RemuxDB holds for the file rel stands for, from
 // memory only. A cold or stale title is fetched in the background; filePath
 // is the selected file when Ether already knows it.
 func (s *Service) Lookup(title *core.Title, rel core.Release, filePath string) (core.MediaInfo, bool) {
-	if s == nil || !s.opts.Config().Enabled || rel.InfoHash == "" {
+	if s == nil || (rel.Protocol != "" && rel.Protocol != core.ProtocolTorrent) || rel.InfoHash == "" {
+		return core.MediaInfo{}, false
+	}
+	cfg := s.opts.Config()
+	if !cfg.Enabled {
 		return core.MediaInfo{}, false
 	}
 	id := TitleID(title)
 	if id == "" {
 		return core.MediaInfo{}, false
 	}
+	base := normBaseURL(cfg.BaseURL)
 	s.mu.Lock()
 	e, ok := s.titles.Get(id)
+	if ok && e.baseURL != base {
+		ok = false
+	}
 	s.mu.Unlock()
 	if !ok || !s.opts.Now().Before(e.expires) {
 		s.schedule(id)
@@ -149,21 +180,34 @@ func (s *Service) work() {
 }
 
 func (s *Service) fetch(id string) {
+	base := normBaseURL(s.opts.Config().BaseURL)
 	ctx, cancel := context.WithTimeout(s.ctx, fetchTimeout)
 	defer cancel()
-	versions, err := Fetch(ctx, s.opts.Client, s.opts.Config().BaseURL, s.clientID, id)
+	versions, err := Fetch(ctx, s.opts.Client, base, s.clientID, id)
+	compact := compactVersions(versions)
 	now := s.opts.Now()
+	stored := false
 	s.mu.Lock()
 	delete(s.pending, id)
 	switch {
 	case err != nil:
-		// Keep what an earlier lookup found and try again soon.
-		prev, _ := s.titles.Peek(id)
-		s.titles.Add(id, entry{versions: prev.versions, expires: now.Add(errorTTL)})
+		// Keep what an earlier lookup from the same instance found and try again soon.
+		prev, ok := s.titles.Peek(id)
+		if !ok || prev.baseURL != base {
+			prev = entry{}
+		}
+		if !s.titles.Add(id, entry{baseURL: base, versions: prev.versions, expires: now.Add(errorTTL)}) {
+			s.titles.Add(id, entry{baseURL: base, expires: now.Add(errorTTL)})
+		}
 	case len(versions) == 0:
-		s.titles.Add(id, entry{expires: now.Add(missTTL)})
+		s.titles.Add(id, entry{baseURL: base, expires: now.Add(missTTL)})
+	case len(compact) == 0:
+		s.titles.Add(id, entry{baseURL: base, expires: now.Add(hitTTL)})
 	default:
-		s.titles.Add(id, entry{versions: versions, expires: now.Add(hitTTL)})
+		stored = s.titles.Add(id, entry{baseURL: base, versions: compact, expires: now.Add(hitTTL)})
+		if !stored {
+			s.titles.Add(id, entry{baseURL: base, expires: now.Add(errorTTL)})
+		}
 	}
 	s.mu.Unlock()
 	if err != nil {
@@ -172,7 +216,59 @@ func (s *Service) fetch(id string) {
 		}
 		return
 	}
-	if len(versions) > 0 && s.opts.OnUpdate != nil {
+	if stored && s.opts.OnUpdate != nil {
 		s.opts.OnUpdate()
 	}
+}
+
+// compactVersions keeps only torrent sources and embedded media streams, so
+// non-torrent entries, external sidecars and font attachments do not sit in the
+// in-memory cache.
+func compactVersions(versions []Version) []Version {
+	if len(versions) == 0 {
+		return nil
+	}
+	out := make([]Version, 0, len(versions))
+	for _, v := range versions {
+		var sources []Source
+		for _, src := range v.Sources {
+			if src.Kind == "torrent" && strings.TrimSpace(src.TorrentInfoHash) != "" {
+				sources = append(sources, src)
+			}
+		}
+		if len(sources) == 0 {
+			continue
+		}
+		var tracks []Track
+		for _, tr := range v.Tracks {
+			if tr.IsExternal {
+				continue
+			}
+			switch tr.Kind {
+			case "video", "audio", "subtitle":
+				tracks = append(tracks, tr)
+			}
+		}
+		v.Sources = sources
+		v.Tracks = tracks
+		out = append(out, v)
+	}
+	return out
+}
+
+func entryCost(key string, e entry) int64 {
+	cost := int64(len(key) + len(e.baseURL) + 64)
+	for _, v := range e.versions {
+		cost += int64(len(v.ContentHash) + len(v.Container) + 64)
+		for _, src := range v.Sources {
+			cost += int64(len(src.Kind) + len(src.Filename) + len(src.TorrentInfoHash) + 48)
+		}
+		for _, tr := range v.Tracks {
+			cost += int64(len(tr.Kind) + len(tr.Codec) + len(tr.Language) + len(tr.Title) +
+				len(tr.Profile) + len(tr.PixelFormat) + len(tr.AspectRatio) +
+				len(tr.ColorPrimaries) + len(tr.ColorRange) + len(tr.ColorSpace) +
+				len(tr.ColorTransfer) + len(tr.ChannelLayout) + 192)
+		}
+	}
+	return cost
 }

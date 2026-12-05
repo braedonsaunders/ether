@@ -52,6 +52,7 @@ import { LanguageFeatures } from "./LanguageFeatures";
 import { LanguageModelSettings } from "./LanguageModel";
 import {
   asObj,
+  CollapsibleGroup,
   environmentLockNote,
   GenericFields,
   SchemaField,
@@ -82,7 +83,8 @@ export type ServiceTab =
   | "subdl"
   | "subsource"
   | "ratings"
-  | "introdb";
+  | "introdb"
+  | "remuxdb";
 
 const BUILTIN_SUBTITLES = ["opensubtitles", "subdl", "subsource"] as const;
 
@@ -108,6 +110,7 @@ const TAB_ORDER: ServiceTab[] = [
   "subsource",
   "ratings",
   "introdb",
+  "remuxdb",
 ];
 
 /** Overview plus every enabled integration. A disabled URL does not grow a tab. */
@@ -137,6 +140,7 @@ export function integrationTabs(
     subsource: "SubSource",
     ratings: t("OMDb and MDBList"),
     introdb: "TheIntroDB",
+    remuxdb: "RemuxDB",
   };
   return [
     ...TAB_ORDER.filter((key) => key === "overview" || enabled[key]).map((key) => ({
@@ -158,7 +162,8 @@ interface Service {
     | "openSubtitles"
     | "subdl"
     | "subsource"
-    | "markers";
+    | "markers"
+    | "remuxdb";
   endpoint: string;
   /** Boolean this card's switch writes. Omitted fields stay stored. */
   flag: "enabled" | "theIntroDb";
@@ -286,6 +291,14 @@ const SERVICES: Service[] = localized(() => [
     groups: S.MARKERS,
     testLabel: t("Test TheIntroDB"),
     test: (v) => api.testIntroDB(String(v.apiKey ?? "")),
+  },
+  {
+    tab: "remuxdb",
+    configKey: "remuxdb",
+    endpoint: "remuxdb",
+    flag: "enabled",
+    label: "RemuxDB",
+    groups: S.REMUXDB,
   },
 ]);
 
@@ -484,6 +497,16 @@ function mergeSection(
           ...prev,
           theIntroDb: boolField(section, "theIntroDb", prev.theIntroDb),
           apiKey: textField(section, "apiKey", prev.apiKey),
+        },
+      };
+    }
+    case "remuxdb": {
+      const prev = base.remuxdb ?? { enabled: false, baseUrl: "" };
+      return {
+        ...base,
+        remuxdb: {
+          enabled: boolField(section, "enabled", prev.enabled),
+          baseUrl: textField(section, "baseUrl", prev.baseUrl ?? ""),
         },
       };
     }
@@ -1225,6 +1248,9 @@ export function ConnectedServices({
                   busyId={busyId}
                   locked={locked}
                   onToggle={(service, next) => void toggleService(service, next)}
+                  onSetup={(service) =>
+                    openSectionSetup(service, model.current.draft?.[service.configKey] ?? {})
+                  }
                 />
               </div>
             )}
@@ -1234,7 +1260,9 @@ export function ConnectedServices({
       {SERVICES.map((s) => {
         if (s.tab === "plexservers" || (tab !== s.tab && !visited.has(s.tab))) return null;
         const value = draft[s.configKey] ?? {};
-        const flagEnv = boot.environmentLocks?.[`${s.configKey}.${s.flag}`];
+        const flagPath = `${s.configKey}.${s.flag}`;
+        const flagEnv = boot.environmentLocks?.[flagPath];
+        const flagLocked = boot.locked?.includes(flagPath);
         const set = (next: Obj) => setDraft({ ...draft, [s.configKey]: next });
         const testButton =
           s.test && s.testLabel ? (
@@ -1252,37 +1280,51 @@ export function ConnectedServices({
               enabled={flagOf(stored?.[s.configKey], s.flag)}
               ready={!s.blockEnable?.(stored?.[s.configKey] ?? {})}
               statusLabel={
-                s.tab === "llm" && stored?.llm?.builtIn === true ? t("Built in") : undefined
+                s.tab === "remuxdb"
+                  ? t("On")
+                  : s.tab === "llm" && stored?.llm?.builtIn === true
+                    ? t("Built in")
+                    : undefined
               }
               onToggle={(next) => void toggleService(s, next)}
-              disabled={locked || !!flagEnv || boot.locked?.includes(`${s.configKey}.${s.flag}`)}
-              toggleHelp={flagEnv ? environmentLockNote(flagEnv) : undefined}
+              disabled={locked || !!flagEnv || !!flagLocked}
+              toggleHelp={
+                flagEnv
+                  ? environmentLockNote(flagEnv)
+                  : flagLocked
+                    ? t("Fixed by operator policy")
+                    : undefined
+              }
               test={testButton}
               href={
-                s.tab === "introdb"
-                  ? "/playback/extras"
-                  : s.tab === "opensubtitles" || s.tab === "subdl" || s.tab === "subsource"
-                    ? "/playback/subtitles"
-                    : s.tab === "llm"
-                      ? "/recommendations"
-                      : s.tab === "trakt"
-                        ? ownerPath === "/viewers"
-                          ? "/viewers"
-                          : `${ownerPath}/sign-in?signin=sync`
-                        : "/viewers"
+                s.tab === "remuxdb"
+                  ? "/releases/profiles"
+                  : s.tab === "introdb"
+                    ? "/playback/extras"
+                    : s.tab === "opensubtitles" || s.tab === "subdl" || s.tab === "subsource"
+                      ? "/playback/subtitles"
+                      : s.tab === "llm"
+                        ? "/recommendations"
+                        : s.tab === "trakt"
+                          ? ownerPath === "/viewers"
+                            ? "/viewers"
+                            : `${ownerPath}/sign-in?signin=sync`
+                          : "/viewers"
               }
               usage={
-                s.tab === "introdb"
-                  ? t("Choose intro lookups in Playback › Extras.")
-                  : s.tab === "opensubtitles" || s.tab === "subdl" || s.tab === "subsource"
-                    ? t("Supplies subtitles during playback.")
-                    : s.tab === "llm"
-                      ? t("Powers search, collections and Home recommendations.")
-                      : s.tab === "trakt"
-                        ? t(
-                            "Connect Trakt under each viewer's Sign-in & devices tab, or let viewers connect at /ether/me.",
-                          )
-                        : t("Connect viewer accounts to sync watch history.")
+                s.tab === "remuxdb"
+                  ? t("Choose offered versions in Releases › Profiles.")
+                  : s.tab === "introdb"
+                    ? t("Choose intro lookups in Playback › Extras.")
+                    : s.tab === "opensubtitles" || s.tab === "subdl" || s.tab === "subsource"
+                      ? t("Supplies subtitles during playback.")
+                      : s.tab === "llm"
+                        ? t("Powers search, collections and Home recommendations.")
+                        : s.tab === "trakt"
+                          ? t(
+                              "Connect Trakt under each viewer's Sign-in & devices tab, or let viewers connect at /ether/me.",
+                            )
+                          : t("Connect viewer accounts to sync watch history.")
               }
             >
               {s.form ? (
@@ -1435,42 +1477,61 @@ function SchemaGroups({
   errors: Record<string, string>;
   footer?: ReactNode;
 }) {
-  const known = new Set(service.groups.flatMap((g) => g.fields.map((f) => f.key)));
+  const known = new Set(
+    service.groups.flatMap((g) => [...g.fields, ...(g.more ?? [])].map((f) => f.key)),
+  );
   const extra =
     service.configKey === "markers"
       ? []
       : Object.keys(value).filter((k) => !known.has(k) && k !== service.flag);
-  return service.groups.map((g, i) => {
-    const last = i === service.groups.length - 1;
-    return (
-      <SettingsSection
-        key={`${service.configKey}-${g.title ?? i}`}
-        title={g.title && g.title !== service.label ? g.title : undefined}
-        description={g.description}
-        footer={last ? footer : undefined}
-      >
-        {g.fields.map((f) => (
-          <SchemaField
-            key={f.key}
-            def={f}
-            value={value[f.key]}
-            path={`${service.configKey}.${f.key}`}
-            error={errors[`${service.configKey}.${f.key}`]}
-            onChange={(v) => set({ ...value, [f.key]: v })}
-          />
-        ))}
-        {last && extra.length ? (
-          <GenericFields
-            value={value}
-            keys={extra}
-            onChange={set}
-            errors={errors}
-            prefix={service.configKey}
-          />
-        ) : null}
-      </SettingsSection>
-    );
-  });
+  const main = service.groups.filter((g) => !g.advanced);
+  const advanced = service.groups.filter((g) => g.advanced);
+  return (
+    <>
+      {main.map((g, i) => {
+        const last = i === main.length - 1;
+        return (
+          <SettingsSection
+            key={`${service.configKey}-${g.title ?? i}`}
+            title={g.title && g.title !== service.label ? g.title : undefined}
+            description={g.description}
+            footer={last && !advanced.length ? footer : undefined}
+          >
+            {g.fields.map((f) => (
+              <SchemaField
+                key={f.key}
+                def={f}
+                value={value[f.key]}
+                path={`${service.configKey}.${f.key}`}
+                error={errors[`${service.configKey}.${f.key}`]}
+                onChange={(v) => set({ ...value, [f.key]: v })}
+              />
+            ))}
+            {last && extra.length ? (
+              <GenericFields
+                value={value}
+                keys={extra}
+                onChange={set}
+                errors={errors}
+                prefix={service.configKey}
+              />
+            ) : null}
+          </SettingsSection>
+        );
+      })}
+      {advanced.map((g, i) => (
+        <CollapsibleGroup
+          key={`${service.configKey}-${g.id ?? g.title ?? i}`}
+          group={g}
+          value={value}
+          onChange={set}
+          errors={errors}
+          prefix={service.configKey}
+        />
+      ))}
+      {advanced.length && footer ? footer : null}
+    </>
+  );
 }
 
 const catalogueTab = (id: string) => `catalogue-${encodeURIComponent(id)}`;
@@ -1495,6 +1556,8 @@ function serviceConfigured(service: Service, saved: Obj) {
     case "subsource":
     case "introdb":
       return secretConfigured(saved.apiKey);
+    case "remuxdb":
+      return true;
     default:
       return false;
   }
@@ -1516,6 +1579,7 @@ function ServiceOverview({
   busyId,
   locked,
   onToggle,
+  onSetup,
   posterCards,
   posterSavedNote,
   metadataCards,
@@ -1546,6 +1610,7 @@ function ServiceOverview({
   busyId: string | null;
   locked: boolean;
   onToggle: (service: Service, next: boolean) => void;
+  onSetup: (service: Service) => void;
 }) {
   const [addingSource, setAddingSource] = useState(false);
   const { boot } = useApp();
@@ -1554,6 +1619,12 @@ function ServiceOverview({
   const on = (tab: Service["tab"]) => flagOf(saved(tab), service(tab).flag);
   const switchesHeld = locked || busyId !== null;
   const envLocks = boot.environmentLocks;
+  const lockNote = (path: string) =>
+    envLocks?.[path]
+      ? environmentLockNote(envLocks[path])
+      : boot.locked?.includes(path)
+        ? t("Fixed by operator policy")
+        : undefined;
   const controls = (id: Service["tab"]) => {
     const { configKey, flag, label } = service(id);
     const path = `${configKey}.${flag}`;
@@ -1806,6 +1877,20 @@ function ServiceOverview({
           description={t("Intro and credits markers so viewers can skip them.")}
           status={introStatus(on("introdb"), saved("introdb").apiKey)}
           {...controls("introdb")}
+        />
+        <IntegrationAppCard
+          identity={{ id: "remuxdb", name: "RemuxDB" }}
+          description={t(
+            "Fills in real video, audio and subtitle tracks before Play, sending only the IMDb ID (with season and episode) and a random ID per start.",
+          )}
+          status={switchStatus(on("remuxdb"), true, "")}
+          {...controls("remuxdb")}
+          onConfigure={() => onSetup(service("remuxdb"))}
+          details={
+            lockNote("remuxdb.enabled") ? (
+              <p className="text-xs text-fg-muted">{lockNote("remuxdb.enabled")}</p>
+            ) : null
+          }
         />
       </IntegrationGroup>
       <IntegrationGroup title={t("Smart features")}>

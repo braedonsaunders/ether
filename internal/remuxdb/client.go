@@ -111,6 +111,7 @@ func imdbID(id string) string {
 // Fetch lists the probed files RemuxDB holds for id. RemuxDB requires a
 // client id; a 404 means it has none.
 func Fetch(ctx context.Context, client *http.Client, baseURL, clientID, id string) ([]Version, error) {
+	baseURL = strings.TrimSpace(baseURL)
 	if baseURL == "" {
 		baseURL = BaseURL
 	}
@@ -128,13 +129,20 @@ func Fetch(ctx context.Context, client *http.Client, baseURL, clientID, id strin
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusNotFound {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		return nil, nil
 	}
 	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		return nil, fmt.Errorf("remuxdb: HTTP %d", resp.StatusCode)
 	}
+	lr := &io.LimitedReader{R: resp.Body, N: maxBody + 1}
 	var out []Version
-	if err := json.NewDecoder(io.LimitReader(resp.Body, maxBody)).Decode(&out); err != nil {
+	err = json.NewDecoder(lr).Decode(&out)
+	if lr.N <= 0 {
+		return nil, fmt.Errorf("remuxdb: response exceeds %d bytes", maxBody)
+	}
+	if err != nil {
 		return nil, fmt.Errorf("remuxdb: decode: %w", err)
 	}
 	return out, nil

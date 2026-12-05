@@ -528,6 +528,7 @@ function defaultConfig(remoteBudgetDemo = false): EtherConfig {
       prewarmBytes: 48 * 1024 ** 2,
     },
     markers: { theIntroDb: true, apiKey: "" },
+    remuxdb: { enabled: false, baseUrl: "" },
     setupComplete: true,
   };
 }
