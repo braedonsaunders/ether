@@ -79,22 +79,25 @@ type Service struct {
 	withCollectionPageCleanup func(context.Context, func() error) error
 	vibe                      *vibeRegistry
 	// Plugin list rows placed directly on pages (plugin_list_rows.go).
-	listRowsOnce    sync.Once
-	listRows        *listRows
-	vibeTTL         time.Duration
-	vibeMax         int
-	scorer          atomic.Pointer[scorerBox]
-	onBuilt         atomic.Pointer[func()]
-	onRebuilt       atomic.Pointer[func(RebuildEvent)]
-	art             *artwork.Renderer
-	images          *artwork.Images
-	catCfg          func() config.Catalog
-	librarySections func(context.Context) map[int]core.MediaType
-	cardFilter      func(context.Context, *core.User, core.MediaType) (core.Filter, bool, error)
-	kinds           *KindRegistry
-	rowPlugins      func(context.Context) (map[string]EtherRowPlugin, error)
-	traktCfg        func() config.Trakt
-	sealer          config.FieldSealer
+	listRowsOnce        sync.Once
+	listRows            *listRows
+	vibeTTL             time.Duration
+	vibeMax             int
+	scorer              atomic.Pointer[scorerBox]
+	onBuilt             atomic.Pointer[func()]
+	onRebuilt           atomic.Pointer[func(RebuildEvent)]
+	art                 *artwork.Renderer
+	pluginMemberPoster  func(context.Context, core.RatingKey) string
+	posterSamples       map[string]etherPosterSample
+	posterSampleFlights flight.Group[string, []core.Title]
+	images              *artwork.Images
+	catCfg              func() config.Catalog
+	librarySections     func(context.Context) map[int]core.MediaType
+	cardFilter          func(context.Context, *core.User, core.MediaType) (core.Filter, bool, error)
+	kinds               *KindRegistry
+	rowPlugins          func(context.Context) (map[string]EtherRowPlugin, error)
+	traktCfg            func() config.Trakt
+	sealer              config.FieldSealer
 
 	liveTTL                time.Duration
 	tick                   time.Duration

@@ -172,7 +172,7 @@ type frontendArtworkEntry struct {
 	remotePath                    string
 	immutable                     bool
 	channel                       bool
-	programmePath                 string
+	programmePath, programmeTitle string
 	channelLogo                   string
 	channelSourceID               string
 	channelNumber, channelName    string

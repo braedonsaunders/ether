@@ -283,7 +283,10 @@ func (s hubDiscoverySource) Rows(ctx context.Context, viewer *core.User, limit i
 	return rankedCandidates(s.load(ctx, viewer, limit))
 }
 
-type velaHomeLive struct{ *livetv.Service }
+type velaHomeLive struct {
+	*livetv.Service
+	liveRowArtwork
+}
 
 func (l velaHomeLive) OnNowN(ctx context.Context, viewer *core.User, now, until time.Time, limit int) ([]livetv.Channel, []livetv.Programme, error) {
 	return l.HomeOnNow(ctx, viewer, now, until, limit)
@@ -291,6 +294,9 @@ func (l velaHomeLive) OnNowN(ctx context.Context, viewer *core.User, now, until 
 
 func (a *App) experienceAdditionalRows(ctx context.Context, req frontend.RowRequest, playlists core.Playlists, visibility experience.Visibility) ([]frontend.Row, error) {
 	composer := experience.AdditionalRows{Visibility: visibility, Restricted: a.safety.Restricted, Now: time.Now}
+	if sit, ok := ctx.Value(experienceSituationKey{}).(core.HomeSituation); ok {
+		composer.Now = func() time.Time { return sit.Now }
+	}
 	if a.availability != nil {
 		composer.Availability = hubDiscoverySource{a.newlyAvailableHomeHubs}
 	}
@@ -315,7 +321,7 @@ func (a *App) experienceAdditionalRows(ctx context.Context, req frontend.RowRequ
 	if a.livetv != nil {
 		composer.Live = a.livetv
 		if core.LiveApp(ctx) == "vela" {
-			composer.Live = velaHomeLive{a.livetv}
+			composer.Live = velaHomeLive{Service: a.livetv}
 			if !a.cfg.Read().LiveTV.AppsOffered() {
 				composer.Live = nil
 			}

@@ -463,6 +463,19 @@ const (
 // fill the open slots in their previous order. Viewer overrides keep their
 // own positions because they do not change the shared list.
 func (p *RowPage) NormalizePins() {
+	var banners []Row
+	bannerIDs := map[string]bool{}
+	shelves := p.Rows[:0]
+	for _, row := range p.Rows {
+		if row.Source.Kind == RowSourceFeaturedBanner {
+			row.Placement = bannerPlacement(row.Placement)
+			bannerIDs[row.ID] = true
+			banners = append(banners, row)
+		} else {
+			shelves = append(shelves, row)
+		}
+	}
+	p.Rows = shelves
 	type pin struct {
 		pl    *RowPlacement
 		order int
@@ -545,12 +558,32 @@ func (p *RowPage) NormalizePins() {
 	for v := range p.Variants {
 		var own []pin
 		for j := range p.Variants[v].Rows {
-			if pl := p.Variants[v].Rows[j].Placement; pl != nil && pl.Mode == PlacementPinned && pl.Position > 0 {
-				own = append(own, pin{pl, order[p.Variants[v].Rows[j].Row]})
+			override := &p.Variants[v].Rows[j]
+			if override.Placement == nil {
+				continue
+			}
+			if bannerIDs[override.Row] {
+				place := bannerPlacement(*override.Placement)
+				override.Placement = &place
+			} else if pl := override.Placement; pl.Mode == PlacementPinned && pl.Position > 0 {
+				own = append(own, pin{pl, order[override.Row]})
 			}
 		}
 		settle(own)
 	}
+	if len(banners) > 0 {
+		p.Rows = append(banners, p.Rows...)
+	}
+}
+
+const RowSourceFeaturedBanner = "featured-banner"
+
+func bannerPlacement(place RowPlacement) RowPlacement {
+	if place.Mode == PlacementPinned {
+		place.Mode = PlacementAuto
+	}
+	place.Position, place.NotAbove, place.NotBelow = 0, 0, 0
+	return place
 }
 
 // RowPlacementHub names the same automatic shelf across protocol producers.

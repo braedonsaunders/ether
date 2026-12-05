@@ -307,6 +307,9 @@ func (e *Engine) resolveEtherOptions(ctx context.Context, p core.RowPage) core.R
 // context marker prevents the draft from applying its own saved collection.
 func (e *Engine) rawEtherTitles(ctx context.Context, viewer *core.User, src core.RowSource, plugin string) ([][]core.Title, error) {
 	ctx = context.WithValue(ctx, rawEtherRowsKey{}, true)
+	if src.Kind == KindFeaturedBanner {
+		src.Kind = KindTrending
+	}
 	if viewer == nil {
 		viewer = &core.User{}
 	}

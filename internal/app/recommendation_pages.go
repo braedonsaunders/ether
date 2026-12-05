@@ -11,6 +11,8 @@ import (
 	"github.com/braedonsaunders/ether/internal/admin"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/frontends/vela"
+	"github.com/braedonsaunders/ether/internal/livetv"
 	"github.com/braedonsaunders/ether/internal/personalize"
 	"github.com/braedonsaunders/ether/internal/plugins"
 )
@@ -227,10 +229,10 @@ func (a *App) pluginPageCandidates(ctx context.Context, viewer *core.User, id co
 	return rows
 }
 
-// recommendationHomeRows previews a concrete viewer without issuing row
+// recommendationAppRows previews a concrete viewer without issuing row
 // receipts or writing a cached visit. The supplied situation also covers
 // scheduled and device-specific Designer previews.
-func (a *App) recommendationHomeRows(ctx context.Context, viewer *core.User, hc core.HubContext, count int) ([]core.HomeRow, bool, error) {
+func (a *App) recommendationAppRows(ctx context.Context, viewer *core.User, key core.PageKey, hc core.HubContext, count int) ([]core.HomeRow, bool, error) {
 	if viewer.ID <= 0 || a.frontends == nil || a.frontends.velaExperience == nil {
 		return nil, false, nil
 	}
@@ -241,24 +243,51 @@ func (a *App) recommendationHomeRows(ctx context.Context, viewer *core.User, hc 
 		return nil, false, nil
 	}
 	req := frontend.RowRequest{
-		Viewer: viewer, Device: frontend.Device{ID: "ether-home-preview", Product: "Vela", Platform: hc.Device},
+		Viewer: viewer, Device: frontend.Device{ID: "ether-page-preview", Product: "Vela", Platform: previewPlatform(hc.Device)},
 		Placement: frontend.PlacementHome, Limit: 50,
 	}
-	// The wire visit assembles up to 50 entries before it paginates.
-	sit := core.HomeSituation{Device: hc.Device, Now: hc.Now, Daypart: hc.Daypart, Weekend: hc.Weekend}
-	ctx = context.WithValue(svc.NoProviderWait(ctx), experienceSituationKey{}, sit)
-	assembled, err := svc.Service.SnapshotRows(ctx, req)
+	var pluginTab string
+	if id, tab, ok := key.Library(); ok {
+		req.Placement = frontend.PlacementLibrary
+		req.ViewID = strconv.Itoa(int(id))
+		for _, lib := range a.pageLibraries(ctx) {
+			if lib.ID == id && lib.Plugin != "" {
+				pluginTab = tab
+				break
+			}
+		}
+	}
+	ctx = svc.NoProviderWait(ctx)
+	var assembled []frontend.Row
+	var err error
+	if pluginTab != "" {
+		var result frontend.PluginShelfRows
+		result, err = svc.Service.PluginLibraryRowsAt(ctx, viewer, req.Device, req.ViewID, pluginTab, hc.Now)
+		assembled = result.Rows
+	} else {
+		sit := situationFor(req)
+		sit.Device, sit.Now, sit.Daypart, sit.Weekend = hc.Device, hc.Now, hc.Daypart, hc.Weekend
+		assembled, err = svc.Service.SnapshotRows(rowSnapshotContext(ctx, sit), req)
+	}
 	if err != nil {
 		return nil, true, err
 	}
 	rows := make([]core.HomeRow, 0, len(assembled))
+	settings := a.cfg.Read().Frontends["vela"].Settings
 	for _, row := range assembled {
+		if !vela.RowOffered(settings, row.Kind, row.Purpose) {
+			continue
+		}
 		present := row.Layout.Present
 		present.Trailer = row.PreviewOnFocus
 		home := core.HomeRow{
 			HubID: row.ID, RowID: present.RowID, Title: row.Title, Kind: row.Kind,
 			Source: core.RowSourcePrecomposed, Present: present, Library: present.Library, Personal: present.Personal,
 			Hub: core.Hub{ID: row.ID, Title: row.Title, ItemCount: len(row.Entries)},
+		}
+		if len(row.Entries) == 0 {
+			home.Items = slices.Clone(row.Items[:min(count, len(row.Items))])
+			home.Hub.ItemCount = len(row.Items)
 		}
 		for _, entry := range row.Entries[:min(count, len(row.Entries))] {
 			switch {
@@ -270,11 +299,27 @@ func (a *App) recommendationHomeRows(ctx context.Context, viewer *core.User, hc 
 				home.Items = append(home.Items, core.Title{Key: entry.Playlist.Key, Title: entry.Playlist.Title, Type: "playlist"})
 			case entry.LiveChannel != nil && entry.LiveChannel.Current != nil:
 				programme := entry.LiveChannel.Current
-				home.Items = append(home.Items, core.Title{Key: programme.Item, Title: programme.Title})
+				art := livetv.PreviewProgrammeArtPath(viewer, entry.LiveChannel.ID, programme.ID)
+				home.Items = append(home.Items, core.Title{Key: livetv.PreviewChannelKey(entry.LiveChannel.ID), Title: programme.Title, Type: "live", PosterPath: art})
 			}
+		}
+		if surface := present.Surface; surface != nil && a.pluginsRT != nil && a.pluginsRT.screens != nil &&
+			a.pluginsRT.screens.HomeRowEmpty(core.WithLiveApp(ctx, "vela"), viewer, surface.Surface, hc.Now) {
+			home.Hidden, home.HiddenCode, home.EmptyReason = true, "empty", "no-titles"
 		}
 		home.Hub.Items = home.Items
 		rows = append(rows, home)
 	}
 	return rows, true, nil
+}
+
+func previewPlatform(device string) string {
+	switch device {
+	case core.DeviceTV:
+		return "tvOS"
+	case core.DeviceDesktop:
+		return "macOS"
+	default:
+		return device
+	}
 }

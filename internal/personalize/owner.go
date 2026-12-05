@@ -298,7 +298,7 @@ func (e *Engine) appendAbsentPageRows(ctx context.Context, rows []core.HomeRow, 
 		return model
 	}
 	for _, r := range pl.rules {
-		if present[r.RowID] || r.Source == SourceSurface {
+		if present[r.RowID] || r.Source == SourceSurface || r.Source == KindFeaturedBanner {
 			continue
 		}
 		var spec *core.CollectionSpec

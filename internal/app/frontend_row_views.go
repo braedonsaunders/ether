@@ -4,6 +4,8 @@ import (
 	"context"
 	"time"
 
+	artworkservice "github.com/braedonsaunders/ether/internal/artwork/service"
+	"github.com/braedonsaunders/ether/internal/availability"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/experience"
 	"github.com/braedonsaunders/ether/internal/frontend"
@@ -17,7 +19,7 @@ func (a *App) newRowViews(protocol core.Protocol, rows *experience.RowsService, 
 	}
 	d := experience.RuntimeRowViews{DB: a.db, PendingWatch: a.state.PendingWatchRevision, Protocol: protocol, Receipts: receipts, Visibility: visibility, Libraries: libraries, LiveLibraries: liveFn, Active: a.users.PolicyUser, CachedGet: a.catalog.CachedGet, CachedGetMany: a.catalog.CachedGetMany, Playlists: a.playlists, Situation: situationFor,
 		Snapshot: func(ctx context.Context, request frontend.RowRequest, situation core.HomeSituation) ([]frontend.Row, error) {
-			return rows.SnapshotRows(context.WithValue(ctx, experienceSituationKey{}, situation), request, protocol)
+			return rows.SnapshotRows(rowSnapshotContext(ctx, situation), request, protocol)
 		}}
 	if a.collections != nil {
 		d.Collections = a.collections
@@ -35,6 +37,10 @@ func (a *App) newRowViews(protocol core.Protocol, rows *experience.RowsService, 
 		d.HomeRowsRevision = a.velaHomeRowsRevision
 	}
 	return experience.NewRuntimeRowViews(d)
+}
+
+func rowSnapshotContext(ctx context.Context, situation core.HomeSituation) context.Context {
+	return availability.WithDiscoveryMemo(livetv.WithChannelMemo(context.WithValue(ctx, experienceSituationKey{}, situation)))
 }
 
 func (a *App) velaHomeRowsRevision(ctx context.Context, viewer *core.User) string {
@@ -55,7 +61,22 @@ func rowViewCollectionMembers(ctx context.Context, source rowViewCollectionSourc
 }
 
 // liveForApp applies the owner's per-app channel visibility to Home rows.
+// The descriptor builders use only the already-authorized guide records.
+type liveRowArtwork struct{}
+
+func (liveRowArtwork) ChannelImage(u *core.User, c livetv.Channel) frontend.Image {
+	return (artworkservice.Source{}).ChannelImage(u, c)
+}
+func (liveRowArtwork) ProgrammeImages(u *core.User, p livetv.Programme) []frontend.Image {
+	return (artworkservice.Source{}).ProgrammeImages(u, p)
+}
+
+func (liveRowArtwork) ProgrammeCard(u *core.User, p livetv.Programme) frontend.Image {
+	return (artworkservice.Source{}).ProgrammeCard(u, p)
+}
+
 type liveForApp struct {
+	liveRowArtwork
 	svc     *livetv.Service
 	app     string
 	offered func() bool

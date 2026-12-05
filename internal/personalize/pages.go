@@ -41,6 +41,8 @@ DROP TABLE personalize_home_layout;`)
 	store.RegisterApply("personalize", 11, migratePagePlacement)
 	store.Register("personalize", 12, `SELECT 1;`)
 	store.RegisterApply("personalize", 12, migratePagePinOrder)
+	store.Register("personalize", 13, `SELECT 1;`)
+	store.RegisterApply("personalize", 13, migrateFeaturedBanner)
 }
 
 // MigrationState reads a one-time migration's state ("" not run).
@@ -134,6 +136,7 @@ func DefaultPage(key core.PageKey) core.RowPage {
 	p := core.RowPage{Key: key, Rows: []core.Row{}}
 	if key == core.PageHome {
 		p.Rows = starterRows(key, homeTemplate)
+		addFeaturedBanner(&p)
 	}
 	return p
 }

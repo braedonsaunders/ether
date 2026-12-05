@@ -2642,10 +2642,7 @@ func (s *Service) pluginLibraryCandidateRowsForTab(ctx context.Context, v *core.
 	// Probing stays bounded per facet so viewer restrictions never walk
 	// hundreds of buckets.
 	if pres != nil && len(p.Facets) > 0 && len(rows) < maxCandidates {
-		now := time.Now()
-		if s.d.Now != nil {
-			now = s.d.Now()
-		}
+		now := s.pluginRowsNow(ctx)
 		day := now.Local().Format("2006-01-02")
 		shelfFacets := []frontend.ViewFacet{p.Facets[0]}
 		if facet, ok := nextNonPeopleStringFacet(p.Facets); ok {
@@ -2703,6 +2700,28 @@ func (s *Service) pluginLibraryCandidateRowsForTab(ctx context.Context, v *core.
 // placement, length, devices, Look and the page's Hide watched
 // applied. tab "" is the first rows tab.
 func (s *Service) PluginLibraryRows(ctx context.Context, viewer *core.Viewer, dev core.Device, viewID, tab string) (frontend.PluginShelfRows, error) {
+	return s.PluginLibraryRowsAt(ctx, viewer, dev, viewID, tab, time.Time{})
+}
+
+type pluginRowsTimeKey struct{}
+
+func (s *Service) pluginRowsNow(ctx context.Context) time.Time {
+	if at, ok := ctx.Value(pluginRowsTimeKey{}).(time.Time); ok {
+		return at
+	}
+	if s.d.Now != nil {
+		return s.d.Now()
+	}
+	return time.Now()
+}
+
+// PluginLibraryRowsAt uses the same plugin tab assembly for a console preview
+// at a chosen time and for an app visit.
+func (s *Service) PluginLibraryRowsAt(ctx context.Context, viewer *core.Viewer, dev core.Device, viewID, tab string, at time.Time) (frontend.PluginShelfRows, error) {
+	if !at.IsZero() {
+		ctx = context.WithValue(ctx, pluginRowsTimeKey{}, at)
+	}
+
 	ctx = core.WithCatalogViewer(ctx, viewer)
 	v, err := s.viewer(ctx, viewer)
 	if err != nil {
@@ -2719,10 +2738,7 @@ func (s *Service) PluginLibraryRows(ctx context.Context, viewer *core.Viewer, de
 		tab = ""
 	}
 	id, _ := strconv.Atoi(viewID)
-	now := time.Now()
-	if s.d.Now != nil {
-		now = s.d.Now()
-	}
+	now := s.pluginRowsNow(ctx)
 	hc := core.NewHubContext(now.Local(), dev.Product, dev.Platform, dev.DeviceName)
 	req := frontend.RowRequest{
 		Viewer:    v,

@@ -550,6 +550,8 @@ type previewRow struct {
 	Kind         string               `json:"kind"`
 	Source       string               `json:"source"`
 	Items        []homeTitleCard      `json:"items"`
+	DuplicateOf  string               `json:"duplicateOf,omitempty"`
+	EmptyReason  string               `json:"emptyReason,omitempty"`
 	ItemReasons  map[string]string    `json:"itemReasons,omitempty"`
 }
 
@@ -558,7 +560,7 @@ func previewRows(rows []core.HomeRow) []previewRow {
 	for _, row := range rows {
 		pr := previewRow{HubID: row.HubID, RowID: row.RowID, Library: row.Library, Mode: row.Mode, Why: row.Why, Note: row.Note,
 			Look: row.Look, Personal: row.Personal, Flags: row.Flags, Ghost: row.Ghost, PageFull: row.PageFull, Present: row.Present, Title: row.Title,
-			HiddenReason: row.HiddenReason, PreviewAs: row.PreviewAs, PreviewAt: row.PreviewAt,
+			HiddenReason: row.HiddenReason, DuplicateOf: row.DuplicateOf, EmptyReason: row.EmptyReason, PreviewAs: row.PreviewAs, PreviewAt: row.PreviewAt,
 			Kind: row.Kind, Source: row.Source, Items: make([]homeTitleCard, 0, len(row.Items))}
 		for _, t := range row.Items {
 			pr.Items = append(pr.Items, homeCard(t))

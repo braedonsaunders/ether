@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/contentrating"
@@ -48,16 +49,34 @@ func (e *Engine) PreviewPage(ctx context.Context, viewer *core.User, key core.Pa
 	libs := e.presentationLibraries(ctx)
 	out := &core.PagePreview{Rows: []core.HomeRow{}, GeneratedAt: e.now(), Context: hc}
 
-	for _, r := range e.withAbsentSurfacePreviews(ctx, rows, pl, user.ID, hc) {
+	hasHistory := sync.OnceValue(func() bool {
+		if user.ID == 0 {
+			return false
+		}
+		if e.state == nil {
+			return true
+		}
+		history, err := e.state.History(ctx, user.ID, time.Time{}, 1)
+		if err != nil || len(history) > 0 {
+			return true
+		}
+		progress, err := e.state.InProgress(ctx, user.ID, 1)
+		return err != nil || len(progress) > 0
+	})
+	rows = e.withAbsentSurfacePreviews(ctx, rows, pl, user.ID, hc)
+	if key == core.PageHome {
+		rows = append(e.featuredBannerRows(pl, user.ID, hc), rows...)
+	}
+	for _, r := range rows {
 		switch {
 		case !r.Hidden || r.HiddenCode == "page_full":
 			r.PageFull = r.Hidden
-			if r.Source != core.RowSourcePrecomposed || key != core.PageHome {
+			if r.Source != core.RowSourcePrecomposed {
 				r.Present = presentationFor(r, libs, int(library))
 			}
 			r = e.withAccessFlags(ctx, r, user)
 			r.Kind = e.previewSourceKind(r.HubID, r.Kind)
-			if r.RowID != "" {
+			if r.RowID != "" || r.Source == core.RowSourcePrecomposed {
 				out.Rows = append(out.Rows, r)
 			}
 		case r.RowID != "":
@@ -66,6 +85,17 @@ func (e *Engine) PreviewPage(ctx context.Context, viewer *core.User, key core.Pa
 				continue
 			}
 			r.Ghost = true
+			gate, _ := rr.hiddenReason(user.ID, hc)
+			switch {
+			case r.DuplicateOf != "":
+				r.EmptyReason = "duplicate"
+			case gate != "":
+				r.EmptyReason = "not-now"
+			case (rr.Source == KindContinue || rr.Source == KindUpNext || rr.Source == KindBecause) && !hasHistory():
+				r.EmptyReason = "no-history"
+			default:
+				r.EmptyReason = "no-titles"
+			}
 			r.Kind = e.previewSourceKind(r.HubID, r.Kind)
 			r.HubID = "preview-ghost:" + r.RowID + ":" + r.HubID
 			r.Items, r.Hub, r.ItemReasons = nil, core.Hub{}, nil
@@ -88,7 +118,7 @@ func (e *Engine) PreviewPage(ctx context.Context, viewer *core.User, key core.Pa
 		}
 		// App-only rows (plugin surfaces Vela draws) don't count toward
 		// the page length; the summary says so separately.
-		if r.Present.Surface != nil {
+		if r.Present.Surface != nil || r.Kind == KindFeaturedBanner {
 			out.Summary.AppOnly++
 			continue
 		}
@@ -220,6 +250,15 @@ func (e *Engine) previewSourceKind(hubID, kind string) string {
 // then the hidden ones with reasons. Plugin library pages arrange the
 // library's candidate shelves.
 func (e *Engine) previewRows(ctx context.Context, user *core.User, hc core.HubContext, key core.PageKey, count int) ([]core.HomeRow, error) {
+	var served []core.HomeRow
+	var available bool
+	var err error
+	if e.opts.AppPageRows != nil && ctx.Value(rawEtherRowsKey{}) == nil {
+		served, available, err = e.opts.AppPageRows(ctx, user, key, hc, count)
+		if err != nil {
+			return nil, err
+		}
+	}
 	id, tab, isLib := key.Library()
 	if isLib {
 		lib, ok := e.pageLibraryFor(ctx, id)
@@ -231,23 +270,21 @@ func (e *Engine) previewRows(ctx context.Context, user *core.User, hc core.HubCo
 			pl := e.pluginDefaultPlan(e.planFor(ctx, user.ID, string(key)), cands)
 			hc.SectionID = int(id)
 			rows := arrangePage(e.applyEtherCollections(ctx, pl, user, hc, cands), pl, user.ID, hc, e.opts.MaxSectionRows)
-			return e.appendAbsentPageRows(ctx, rows, pl, user, hc, "", map[string]bool{}), nil
+			diagnostics := e.appendAbsentPageRows(ctx, rows, pl, user, hc, "", nil)
+			if available {
+				return e.describeServedPage(ctx, user, key, served, diagnostics), nil
+			}
+			return diagnostics, nil
 		}
 	}
 	p, err := e.PreviewHome(ctx, user, hc, sectionOfKey(key), count)
 	if err != nil {
 		return nil, err
 	}
+	if available {
+		return e.describeServedPage(ctx, user, key, served, p.Rows), nil
+	}
 	if key == core.PageHome {
-		if e.opts.HomePageRows != nil {
-			served, available, err := e.opts.HomePageRows(ctx, user, hc, count)
-			if err != nil {
-				return nil, err
-			}
-			if available {
-				return e.describeServedHome(ctx, user, served, p.Rows), nil
-			}
-		}
 		pl := e.planFor(ctx, user.ID, surfHome)
 		var visible []core.HomeRow
 		for _, r := range p.Rows {
@@ -270,14 +307,14 @@ func (e *Engine) previewRows(ctx context.Context, user *core.User, hc core.HubCo
 	return p.Rows, nil
 }
 
-// describeServedHome adds the Designer's placement explanations to the
+// describeServedPage adds the Designer's placement explanations to the
 // runtime rows. Candidate diagnostics never add a visible row to the visit.
-func (e *Engine) describeServedHome(ctx context.Context, user *core.User, served, preview []core.HomeRow) []core.HomeRow {
+func (e *Engine) describeServedPage(ctx context.Context, user *core.User, key core.PageKey, served, preview []core.HomeRow) []core.HomeRow {
 	byHub := make(map[string]core.HomeRow, len(preview))
 	for _, row := range preview {
 		byHub[row.HubID] = row
 	}
-	pl := e.planFor(ctx, user.ID, surfHome)
+	pl := e.planFor(ctx, user.ID, sectionOfKey(key))
 	shown := make(map[string]bool, len(served))
 	for i := range served {
 		row := &served[i]
@@ -288,13 +325,16 @@ func (e *Engine) describeServedHome(ctx context.Context, user *core.User, served
 		}
 		row.Slot = i + 1
 		shown[row.HubID] = true
-		if row.RowID != "" {
+		if row.RowID != "" && !row.Hidden {
 			shown[row.RowID] = true
 		}
 	}
 	for _, row := range preview {
 		if shown[row.HubID] || row.RowID != "" && shown[row.RowID] && row.HiddenCode != "page_full" {
 			continue
+		}
+		if row.DuplicateOf != "" && !shown[row.DuplicateOf] {
+			row.DuplicateOf = ""
 		}
 		if !row.Hidden {
 			if row.RowID == "" {

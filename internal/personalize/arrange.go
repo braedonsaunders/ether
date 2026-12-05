@@ -59,6 +59,11 @@ func arrangePage(rows []core.HomeRow, pl *pagePlan, user int64, hc core.HubConte
 			hidden = append(hidden, row)
 			continue
 		}
+		if row.DuplicateOf != "" {
+			row.Hidden, row.HiddenCode, row.HiddenReason = true, "duplicate", duplicateRowReason
+			hidden = append(hidden, row)
+			continue
+		}
 		if !rowHasItems(row) {
 			row.Hidden, row.HiddenCode, row.HiddenReason = true, "empty", "No titles right now"
 			hidden = append(hidden, row)

@@ -98,9 +98,8 @@ type Options struct {
 	// Surfaces lists the plugin Home-row surfaces that can be placed as rows
 	// (published for at least one app); the apps gate each viewer and app.
 	Surfaces func(ctx context.Context) []core.SurfaceInfo
-	// HomePageRows reads the same assembled Home used by native app visits.
-	// The bool reports whether the runtime is available for this preview.
-	HomePageRows func(context.Context, *core.User, core.HubContext, int) ([]core.HomeRow, bool, error)
+	// AppPageRows reads the same assembled page used by native app visits.
+	AppPageRows func(context.Context, *core.User, core.PageKey, core.HubContext, int) ([]core.HomeRow, bool, error)
 	// PageCandidates returns a plugin library's candidate shelves (before
 	// arrangement) for previews of its pages.
 	PageCandidates func(ctx context.Context, viewer *core.User, id core.LibraryID, tab string) []core.HomeRow

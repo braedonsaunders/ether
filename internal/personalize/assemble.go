@@ -8,6 +8,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/contentrating"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/extend"
 )
 
 // assembly turns a precomputed userModel into the rows one request
@@ -322,6 +323,7 @@ func (a *assembly) fill(visible, pinned []*rankedRow, maxRows int) []core.HomeRo
 		return placePinned(capped, pinned, func(r *rankedRow) int { return r.d.position })
 	}
 	ordered := order()
+	var duplicates []*rankedRow
 	for attempt := 0; ; attempt++ {
 		var sel []*rankedRow
 		counted := 0
@@ -524,6 +526,9 @@ func (a *assembly) fill(visible, pinned []*rankedRow, maxRows int) []core.HomeRo
 		// go back to the rows above, which may then be full enough to stay.
 		if drop != nil && attempt < maxAttempts {
 			excluded[drop] = true
+			if len(picked[drop]) == 0 && len(drop.items) > 0 {
+				duplicates = append(duplicates, drop)
+			}
 			ordered = order()
 			continue
 		}
@@ -538,8 +543,57 @@ func (a *assembly) fill(visible, pinned []*rankedRow, maxRows int) []core.HomeRo
 			items := picked[r]
 			out = append(out, a.homeRow(r, items, max(len(r.items), len(r.tail)) > len(items)))
 		}
+		return a.describeDuplicates(out, kept, duplicates)
+	}
+}
+
+var duplicateRowReason = extend.T("These titles already show in other rows").Source
+
+// describeDuplicates preserves the cause of a fully drafted-away shelf.
+func (a *assembly) describeDuplicates(out []core.HomeRow, kept, duplicates []*rankedRow) []core.HomeRow {
+	if a.plan == nil || len(duplicates) == 0 {
 		return out
 	}
+	type claim struct {
+		id       string
+		position int
+	}
+	claims := map[core.RatingKey]claim{}
+	for i, row := range out {
+		rule := a.plan.match(row)
+		if rule == nil || kept[i].d.repeats {
+			continue
+		}
+		for _, title := range row.Items {
+			if _, seen := claims[title.Key]; !seen {
+				claims[title.Key] = claim{rule.RowID, i}
+			}
+		}
+	}
+	for _, dropped := range duplicates {
+		row := a.homeRow(dropped, nil, false)
+		rule := a.plan.match(row)
+		if rule == nil {
+			continue
+		}
+		earliest := claim{position: len(out)}
+		for _, item := range dropped.items {
+			owner, found := claims[item.t.Key]
+			if !found {
+				earliest.id = ""
+				break
+			}
+			if owner.position < earliest.position {
+				earliest = owner
+			}
+		}
+		if earliest.id != "" && earliest.id != rule.RowID {
+			row.Hidden, row.HiddenCode, row.HiddenReason = true, "duplicate", duplicateRowReason
+			row.DuplicateOf = earliest.id
+			out = append(out, row)
+		}
+	}
+	return out
 }
 
 // extendLibraryCards fills a larger card window after the draft has locked

@@ -33,7 +33,9 @@ func (a *App) extraHomeRows(ctx context.Context, u *core.User, hc core.HubContex
 		}
 	}
 	if a.livetv != nil {
-		rows.Live = a.livetv.HomeHub
+		rows.Live = func(ctx context.Context, viewer *core.User, count int) (core.Hub, error) {
+			return a.livetv.HomeHubAt(ctx, viewer, hc.Now, count)
+		}
 	}
 	if a.registrar != nil {
 		rows.LiveEnabled = func() bool { return a.registrar.Status().PlexPass }

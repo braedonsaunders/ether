@@ -105,6 +105,9 @@ func builtinSources() []core.RowSourceInfo {
 		out = append(out, sourceForKind(kindByName[k.kind]))
 	}
 	extra := []core.RowSourceInfo{
+		{Kind: KindFeaturedBanner, Title: extend.T("Featured banner").Source,
+			Description: extend.T("Featured titles above the rows on Vela Home.").Source,
+			Group:       groupForYou, Personal: true, HomeOnly: true, Apps: []string{"vela"}},
 		{Kind: KindUpcoming, Title: "Upcoming", Description: extend.T("Movies coming to cinemas or streaming in the next few months, if any match your filters.").Source,
 			Group: groupNew, Needs: []string{core.CapCharts, core.CapMovies}, Split: true, Params: []core.RowParam{paramGenre}},
 		{Kind: KindLive, Title: "Live Now", Description: "What's on your Live TV channels right now.",

@@ -811,6 +811,24 @@
   },
   {
     "kind": "rowSource",
+    "id": "featured-banner",
+    "owner": "builtin",
+    "label": {
+      "source": "Featured banner"
+    },
+    "hint": {
+      "source": "Featured titles above the rows on Vela Home."
+    },
+    "group": "foryou",
+    "order": 460,
+    "meta": {
+      "hubId": "featured-banner",
+      "rowKind": "featured-banner",
+      "source": "engine"
+    }
+  },
+  {
+    "kind": "rowSource",
     "id": "upcoming",
     "owner": "builtin",
     "label": {
@@ -820,7 +838,7 @@
       "source": "Movies coming to cinemas or streaming in the next few months, if any match your filters."
     },
     "group": "new",
-    "order": 460,
+    "order": 470,
     "meta": {
       "hubId": "upcoming",
       "rowKind": "upcoming",
@@ -838,7 +856,7 @@
       "source": "What's on your Live TV channels right now."
     },
     "group": "live",
-    "order": 470,
+    "order": 480,
     "meta": {
       "hubId": "live",
       "rowKind": "live",
@@ -856,7 +874,7 @@
       "source": "Titles on the viewer’s watchlist."
     },
     "group": "keep",
-    "order": 480,
+    "order": 490,
     "meta": {
       "hubId": "watchlist",
       "rowKind": "watchlist",
@@ -874,7 +892,7 @@
       "source": "Movies that became playable on this server in the time you choose, newest first, if any are still available."
     },
     "group": "new",
-    "order": 490,
+    "order": 500,
     "meta": {
       "hubId": "newly-available-movies",
       "rowKind": "newly-available-movies",
@@ -892,7 +910,7 @@
       "source": "Episodes that became playable on this server in the time you choose, newest first, if any are still available."
     },
     "group": "new",
-    "order": 500,
+    "order": 510,
     "meta": {
       "hubId": "newly-available-episodes",
       "rowKind": "newly-available-episodes",
@@ -910,7 +928,7 @@
       "source": "Favourites the viewer hasn't returned to in a long while."
     },
     "group": "foryou",
-    "order": 510,
+    "order": 520,
     "meta": {
       "hubId": "rediscover",
       "rowKind": "rediscover",
@@ -928,7 +946,7 @@
       "source": "The viewer's year in titles."
     },
     "group": "foryou",
-    "order": 520,
+    "order": 530,
     "meta": {
       "hubId": "year-in-review",
       "rowKind": "year-in-review",
@@ -946,7 +964,7 @@
       "source": "One of your collections."
     },
     "group": "collections",
-    "order": 530,
+    "order": 540,
     "meta": {
       "hubId": "collection",
       "rowKind": "collection",
@@ -964,7 +982,7 @@
       "source": "Show collections as clickable cards."
     },
     "group": "collections",
-    "order": 540,
+    "order": 550,
     "meta": {
       "hubId": "collection-cards",
       "rowKind": "collection-cards",
@@ -982,7 +1000,7 @@
       "source": "A row a plugin draws in Vela (Sports Tonight). Only in Vela."
     },
     "group": "plugins",
-    "order": 550,
+    "order": 560,
     "meta": {
       "hubId": "surface",
       "rowKind": "surface",
@@ -1000,7 +1018,7 @@
       "source": "A shelf this library's plugin declares."
     },
     "group": "plugins",
-    "order": 560,
+    "order": 570,
     "meta": {
       "hubId": "shelf",
       "rowKind": "shelf",
@@ -1018,7 +1036,7 @@
       "source": "The library's playlists."
     },
     "group": "keep",
-    "order": 570,
+    "order": 580,
     "meta": {
       "hubId": "library-playlists",
       "rowKind": "library-playlists",

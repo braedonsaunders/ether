@@ -308,6 +308,7 @@ type RowProgramme struct {
 	Start, End              time.Time
 	Season, Episode         int
 	Item                    core.RatingKey
+	Images                  []Image
 }
 
 // RowDirectory identifies a browsable destination in the experience.

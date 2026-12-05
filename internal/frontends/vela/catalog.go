@@ -607,7 +607,7 @@ func (i *instance) homeVisit(r *http.Request, v *frontend.Viewer, token string, 
 	settings, _ := i.velaSettings()
 	showFavorites, showPlaylists := offersFavorites(settings), offersPlaylists(settings)
 	hideRow := func(kind string, purpose frontend.RowPurpose) bool {
-		return (!showFavorites && kind == "favorites") || (!showPlaylists && purpose == "playlist")
+		return !RowOffered(settings, kind, purpose)
 	}
 	views, hasViews := i.host.Experience.(frontend.RowViews)
 	useRowViews := hasViews && !(placement == frontend.PlacementDetail && item.IsPluginKey())
@@ -970,7 +970,27 @@ func (i *instance) rowWire(r *http.Request, v *frontend.Viewer, token string, ro
 			c := e.LiveChannel
 			base["id"] = c.ID
 			base["kind"] = "channel"
-			base["channel"] = object{"id": c.ID, "number": c.Number, "name": c.Name, "kind": "", "favorite": false, "artwork": []object{}}
+			channel := object{"id": c.ID, "number": c.Number, "name": c.Name, "kind": "", "favorite": false, "artwork": []object{}}
+			var art []object
+			if c.Current != nil {
+				for _, img := range c.Current.Images {
+					if granted, err := i.liveArtworkCached(r, token, 0, c.ID, []frontend.Image{img}, nil); err == nil {
+						art = append(art, granted...)
+					}
+				}
+			}
+			if len(art) == 0 {
+				art, _ = i.liveArtworkCached(r, token, 0, c.ID, c.Images, nil)
+				for _, image := range art {
+					// Guide logos are channel artwork. Here the same
+					// signed resource fills the shelf's landscape tile.
+					image["kind"] = "backdrop"
+				}
+			}
+			if len(art) > 0 {
+				channel["artwork"] = art
+			}
+			base["channel"] = channel
 		default:
 			continue
 		}
@@ -1038,14 +1058,24 @@ func (i *instance) buildBootstrap(r *http.Request, v *frontend.Viewer, t string,
 	if e != nil {
 		return nil, e
 	}
-	heroes := heroesFromRows(rows, sources)
-	if len(heroes) < 6 {
+	var heroes []object
+	bannerTitle, bannerEnabled := "", true
+	var bannerFilter func([]frontend.RatingKey) []frontend.RatingKey
+	if page, ok := i.host.ProfileRowPages.(interface {
+		FeaturedBanner(context.Context, *frontend.Viewer, frontend.Device) (string, func([]frontend.RatingKey) []frontend.RatingKey, bool)
+	}); ok {
+		bannerTitle, bannerFilter, bannerEnabled = page.FeaturedBanner(r.Context(), v, requestDevice(r))
+	}
+	if bannerEnabled {
+		heroes = heroesFromRows(filterHeroRows(rows, bannerFilter), sources)
+	}
+	if bannerEnabled && len(heroes) < 6 {
 		fill, err := i.heroFallback(r, v, t, heroes, sources)
 		if err != nil {
 			return nil, err
 		}
 		if len(fill) > 0 {
-			heroes = heroesFromRows(append(rows, fill...), sources)
+			heroes = heroesFromRows(filterHeroRows(append(rows, fill...), bannerFilter), sources)
 		}
 	}
 	viewer, err := i.viewerPolicyWire(r, v, requestDevice(r), avatar)
@@ -1076,6 +1106,9 @@ func (i *instance) buildBootstrap(r *http.Request, v *frontend.Viewer, t string,
 		"rows":          rows,
 	}
 	if len(heroes) > 0 {
+		if bannerTitle != "" {
+			out["featuredBannerTitle"] = bannerTitle
+		}
 		out["heroes"] = heroes
 	}
 	return out, nil
@@ -1781,4 +1814,9 @@ func (i *instance) viewForLibrary(r *http.Request, v *frontend.Viewer, lib front
 		}
 	}
 	return ""
+}
+
+// RowOffered determines which assembled rows Vela exposes under its settings.
+func RowOffered(settings map[string]any, kind string, purpose frontend.RowPurpose) bool {
+	return (offersFavorites(settings) || kind != "favorites") && (offersPlaylists(settings) || purpose != "playlist")
 }

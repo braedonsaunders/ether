@@ -173,6 +173,17 @@ function esc(s: string): string {
   );
 }
 
+export function collectionPosterFor(key: string, title: string, members: string[]): string {
+  const fallback = decodeURIComponent(posterFor(key, title).split(",")[1] ?? "");
+  if (members.length < 4) return fallback;
+  const tiles = members.slice(0, 4).map((name, index) => {
+    const x = (index % 2) * 100;
+    const y = Math.floor(index / 2) * 102;
+    return `<image x="${x}" y="${y}" width="100" height="102" preserveAspectRatio="xMidYMid slice" href="${posterFor(key + name, name)}"/>`;
+  });
+  return fallback.replace("</svg>", `<g>${tiles.join("")}</g></svg>`);
+}
+
 /** A generated poster: gradient + title, deterministic per key. */
 export function posterFor(key: string, title: string, year?: number): string {
   const h = hash(key) % 360;

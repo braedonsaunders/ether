@@ -97,6 +97,8 @@ type HomeRow struct {
 	Why  string `json:"why,omitempty"`
 	Note string `json:"note,omitempty"`
 	// HiddenCode and HiddenReason explain a row that isn't on the page.
+	DuplicateOf  string `json:"duplicateOf,omitempty"`
+	EmptyReason  string `json:"emptyReason,omitempty"`
 	HiddenCode   string `json:"hiddenCode,omitempty"`
 	HiddenReason string `json:"hiddenReason,omitempty"`
 	Hidden       bool   `json:"hidden,omitempty"`

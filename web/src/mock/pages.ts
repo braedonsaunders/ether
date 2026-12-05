@@ -18,7 +18,7 @@ import type {
   Schedule,
   SourcesDoc,
 } from "../lib/pages";
-import type { FakeTitle } from "./data";
+import { posterFor, type FakeTitle } from "./data";
 
 interface Deps {
   catalog: FakeTitle[];
@@ -59,6 +59,15 @@ const CHOICE = (key: string, label: string, choices: [string, string][], def?: s
 function builtinSources(): Omit<PageSource, "available" | "used" | "libraries">[] {
   const watch = ["charts"];
   return [
+    {
+      kind: "featured-banner",
+      title: "Featured banner",
+      description: "Featured titles above the rows on Vela Home.",
+      group: "foryou",
+      homeOnly: true,
+      personal: true,
+      look: {},
+    },
     {
       kind: "continue",
       title: "Continue",
@@ -452,6 +461,8 @@ export function createPagesMock(deps: Deps) {
         key,
         length: { rows: 9 },
         rows: [
+          row("featured-banner"),
+          row("live-now"),
           row("continue", {
             placement: { mode: "pinned", position: 1, audience: { mode: "everyone" } },
           }),
@@ -704,6 +715,7 @@ export function createPagesMock(deps: Deps) {
     const ghosts: PreviewRow[] = [];
     const pinned: { pos: number; rows: PreviewRow[] }[] = [];
     const auto: PreviewRow[][] = [];
+    const banners: PreviewRow[] = [];
     for (const base of page.rows) {
       const o = variant?.rows.find((x) => x.row === base.id);
       const r: PageRow = {
@@ -805,17 +817,29 @@ export function createPagesMock(deps: Deps) {
           kind: r.source.kind,
           items: surface
             ? []
-            : r.source.kind === "collection-cards"
-              ? collectionCards(r, perRow)
-              : items(
-                  `${r.id}${r.source.kind}${JSON.stringify(r.source.params)}${l?.id ?? ""}`,
-                  l ?? pageLib,
-                  kid,
-                  perRow,
-                ),
+            : r.source.kind === "live-now"
+              ? ["Nature at Night", "Saturday Football", "Evening News", "Jazz After Dark"].map(
+                  (title, index) => ({
+                    key: `live-${index}`,
+                    title,
+                    type: "movie",
+                    poster: posterFor(`live-${index}`, title),
+                    backdrop: posterFor(`live-${index}`, title),
+                  }),
+                )
+              : r.source.kind === "collection-cards"
+                ? collectionCards(r, perRow)
+                : items(
+                    `${r.id}${r.source.kind}${JSON.stringify(r.source.params)}${l?.id ?? ""}`,
+                    l ?? pageLib,
+                    kid,
+                    perRow,
+                  ),
         };
       });
-      if (pl.mode === "pinned") {
+      if (r.source.kind === "featured-banner") {
+        banners.push(...built);
+      } else if (pl.mode === "pinned") {
         built.forEach(
           (b, i) =>
             (b.why = i === 0 ? `Pinned to #${pl.position} for everyone` : "Same row, next library"),
@@ -841,8 +865,11 @@ export function createPagesMock(deps: Deps) {
     }
     pinned.sort((a, b) => a.pos - b.pos);
     for (const pin of pinned) rows.splice(pin.pos - 1, 0, ...pin.rows);
+    rows.unshift(...banners);
     rows.push(...ghosts, ...overflow);
-    const counted = rows.filter((r) => !r.ghost && !r.pageFull && !r.present.surface);
+    const counted = rows.filter(
+      (r) => !r.ghost && !r.pageFull && !r.present.surface && r.kind !== "featured-banner",
+    );
     const kidViewer = kid ? deps.viewers().find((v) => v.id === KID) : undefined;
     return {
       summary: {
@@ -850,7 +877,8 @@ export function createPagesMock(deps: Deps) {
         length,
         pinned: counted.filter((r) => r.mode === "pinned").length,
         auto: counted.filter((r) => !r.mode || r.mode === "auto").length,
-        appOnly: rows.filter((r) => !r.ghost && r.present.surface).length,
+        appOnly: rows.filter((r) => !r.ghost && (r.present.surface || r.kind === "featured-banner"))
+          .length,
       },
       rows,
       access: kidViewer

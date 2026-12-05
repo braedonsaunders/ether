@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/catalog"
@@ -322,6 +323,9 @@ func homeCard(t core.Title) homeTitleCard {
 		Poster: adminImageURL(t.PosterPath, 342), Backdrop: adminImageURL(t.BackdropPath, 780),
 		Rating: t.Rating, ContentRating: t.ContentRating, RuntimeMinutes: int(t.Runtime.Minutes()),
 		Genres: t.Genres, ShowTitle: t.ShowTitle, Season: t.Season, Episode: t.Episode,
+	}
+	if t.Type == "live" && strings.HasPrefix(t.PosterPath, "/ether/api/livetv/channels/") {
+		c.Poster, c.Backdrop = t.PosterPath, t.PosterPath
 	}
 	if c.Backdrop == "" && t.StillPath != "" {
 		c.Backdrop = adminImageURL(t.StillPath, 780)

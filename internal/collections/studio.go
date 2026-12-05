@@ -478,6 +478,9 @@ func (s *Service) Artwork(ctx context.Context, id string, w int) ([]byte, string
 	if err != nil {
 		return nil, "", time.Time{}, err
 	}
+	if src, dynamic := etherSource(row.spec); dynamic && row.spec.Artwork.Mode != "custom" {
+		return s.etherRowArtwork(ctx, row, src, w)
+	}
 	keys, ms, err := s.serveWithMembers(ctx, row, nil, true)
 	if err != nil {
 		keys = nil

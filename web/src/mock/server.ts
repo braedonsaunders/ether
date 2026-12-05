@@ -79,6 +79,7 @@ import {
   card,
   hash,
   posterFor,
+  collectionPosterFor,
   type FakeTitle,
 } from "./data";
 import { createMetadataMock } from "./metadata";
@@ -7450,7 +7451,12 @@ export function createFakeServer(opts: FakeOptions = {}) {
       const idx = state.collections.findIndex((c) => c.id === id);
       if (seg[2] === "artwork" && method === "GET") {
         const c = state.collections[idx];
-        const svg = decodeURIComponent(posterFor(id, c?.name ?? "Collection").split(",")[1] ?? "");
+        const members = c?.builtIn
+          ? evaluate(c)
+              .items.slice(0, 4)
+              .map((title) => title.title)
+          : [];
+        const svg = collectionPosterFor(id, c?.name ?? "Collection", members);
         return new Response(svg, { status: 200, headers: { "Content-Type": "image/svg+xml" } });
       }
       if (idx < 0) return err(404, "not_found", "no such collection");
