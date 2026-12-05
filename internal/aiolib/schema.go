@@ -7,7 +7,10 @@ package aiolib
 
 import "github.com/braedonsaunders/ether/internal/store"
 
-func init() { store.Register("aio_library", 1, schemaV1) }
+func init() {
+	store.Register("aio_library", 1, schemaV1)
+	store.Register("aio_library", 2, schemaV2)
+}
 
 // schemaV1 is standard SQLite DDL; internal/store translates it for PostgreSQL.
 const schemaV1 = `
@@ -75,6 +78,11 @@ CREATE TABLE indexer_budget_usage (
 	interactive_calls INTEGER NOT NULL DEFAULT 0,
 	PRIMARY KEY (indexer, day_utc)
 );
+`
+
+const schemaV2 = `
+CREATE INDEX IF NOT EXISTS validation_queue_state_recent ON validation_queue(state, updated_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS validated_releases_status_recent ON validated_releases(status, checked_at DESC, id DESC);
 `
 
 // Media types.
