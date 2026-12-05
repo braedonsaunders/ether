@@ -38,7 +38,10 @@ func rowHasItems(r core.HomeRow) bool {
 
 func leadDefaults(rows []core.HomeRow, pl *pagePlan, maxRows int) (lead string, defaults map[string]*rule) {
 	defaults = map[string]*rule{}
-	covered := func(r core.HomeRow) bool { return pl.match(r) != nil }
+	covered := func(r core.HomeRow) bool {
+		p := pl.match(r)
+		return p != nil && !pl.starterAuto(p)
+	}
 	reserved := map[int]bool{}
 	availableWatchlists := visibleWatchlistCompanions(rows)
 	for _, r := range rows {

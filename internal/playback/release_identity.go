@@ -31,6 +31,9 @@ func payloadMatchesTitle(nzb []byte, title *core.Title) bool {
 	if err := json.Unmarshal(nzb[len(debridPayloadPrefix):], &p); err != nil || p.Path == "" {
 		return true
 	}
+	if p.Target != nil && p.Target.SeasonSplit && title.EpisodeOrder.Source == core.MetadataTVDB {
+		return false
+	}
 	season, episode := title.Season, title.Episode
 	if episode <= 0 {
 		return true
@@ -131,6 +134,9 @@ func releaseMatchesTitle(rel core.Release, title *core.Title) bool {
 	}
 	if title.Type != core.TypeEpisode {
 		return true
+	}
+	if rel.Target != nil && rel.Target.SeasonSplit && title.EpisodeOrder.Source == core.MetadataTVDB {
+		return false
 	}
 	season, episode := title.Season, title.Episode
 	origSeason, origEpisode := season, episode
@@ -312,6 +318,11 @@ func (m *Manager) notePreferredOpenFailure(ctx context.Context, s *session, pref
 	s.mu.Lock()
 	closed := s.closed
 	s.mu.Unlock()
+	if id, _ := m.preferredRelease(s); !closed && id == releaseID {
+		reason := OwnerError(err)
+		m.log.Info("preferred pin failed to open", "session", s.id, "release", releaseID, "reason", reason)
+		m.recordTimeline(s, TimelineEvent{Kind: "source_selection", Level: "warn", Message: "Preferred pin could not open", Detail: reason})
+	}
 	if pins, ok := m.deps.Resolver.(interface {
 		NotePreferredOpenFailure(context.Context, core.ResolveRequest, string, string, bool)
 	}); ok && !closed {
@@ -401,6 +412,10 @@ func (m *Manager) ownerChoiceCovers(s *session, releaseID string) bool {
 // Alternate file numbers are valid only for the canonical episode the resolver
 // explicitly attached them to. Plain targets retain the existing checks.
 func targetEpisodeNumbers(target *core.ReleaseTarget, season, episode int) (int, int, bool) {
+	if target != nil && target.SeasonSplit &&
+		(target.CanonicalSeason != 1 || target.CanonicalEpisode <= 1 || target.Season <= 1) {
+		return season, episode, false
+	}
 	if target == nil || target.CanonicalEpisode <= 0 {
 		return season, episode, true
 	}

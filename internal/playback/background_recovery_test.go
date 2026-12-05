@@ -145,7 +145,7 @@ func TestStopCancelsDownFailoverProviderWork(t *testing.T) {
 		return nil, ctx.Err()
 	}
 	s := h.m.lookup(ps.ID)
-	h.m.backgroundDownFailover(s, s.current(), 10*time.Second, 0, nil)
+	h.m.startDownFailover(s, s.current(), 10*time.Second, failoverOpts{down: true, followPlayer: true, preserveBuffer: true})
 	select {
 	case <-started:
 	case <-time.After(5 * time.Second):

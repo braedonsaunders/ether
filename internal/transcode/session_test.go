@@ -582,6 +582,16 @@ func TestSessionInputFailure(t *testing.T) {
 	}
 }
 
+func TestPlaybackStartupFailureReturnsBadGateway(t *testing.T) {
+	m := newTestManager(t, newFakeRunner(), config.Transcode{})
+	s := startSession(t, m, remuxRequest(t, "startup-failed", time.Hour))
+	s.FailPlaybackStart()
+	r := get(t, s, 0)
+	if r.Code != http.StatusBadGateway || strings.TrimSpace(r.Body.String()) != errPlaybackStart.Error() {
+		t.Fatalf("segment response = %d %q", r.Code, r.Body.String())
+	}
+}
+
 func TestSessionMidStreamFailureReported(t *testing.T) {
 	fr := newFakeRunner()
 	fr.failAfter = 3

@@ -185,6 +185,7 @@ func preferredContentKey(keys []string) string {
 // any missing poster/upload-day pre-fetch identity) from a fetched NZB payload,
 // linking rel.ID to those cross-indexer keys in memory and storage.
 func (s *Service) learnReleaseContent(ctx context.Context, rel core.Release, payload []byte) (core.Release, []string) {
+	rel = s.learnPinnedReleaseFile(ctx, rel, payload)
 	origPre := rel.PreFetchContentID()
 	cid, poster, uploadDate, totalBytes := nzb.InspectContent(payload)
 	if cid != "" {

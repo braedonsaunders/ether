@@ -7,6 +7,8 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 )
@@ -18,6 +20,8 @@ var encoderInputSlots = make(chan struct{}, maxEncoderInputs)
 type encoderInputKey struct{}
 
 type encoderInputScope struct {
+	lastWrite                atomic.Int64
+	pendingWrites            atomic.Int32
 	manager                  *Manager
 	session                  *session
 	source                   *sourceLifetime
@@ -101,6 +105,13 @@ func (s *encoderInputScope) ClaimInput(callback func(error)) error {
 	s.readCtx, s.cancelReads = context.WithCancel(context.Background())
 	return nil
 }
+
+// EncoderInputFlowingSince also counts a source write held by socket
+// backpressure: bytes are available even if FFmpeg has stopped reading.
+func (s *encoderInputScope) EncoderInputFlowingSince(since time.Time) bool {
+	return s.pendingWrites.Load() > 0 || s.lastWrite.Load() > since.UnixNano()
+}
+
 func (s *encoderInputScope) InputDone() <-chan struct{} { return s.done }
 func (s *encoderInputScope) InputErr() error {
 	s.mu.Lock()

@@ -124,6 +124,7 @@ func (s *RowsService) rows(ctx context.Context, req frontend.RowRequest, protoco
 			passCtx = s.d.PrepareRows(ctx, req.Viewer, candidates)
 		}
 		out = make([]frontend.Row, 0, len(candidates))
+		observe := core.ObserveSkippedRowTitles(ctx)
 		expand := false
 		for _, row := range candidates {
 			if !s.d.AllowRow(passCtx, req.Viewer, row) {
@@ -135,9 +136,14 @@ func (s *RowsService) rows(ctx context.Context, req frontend.RowRequest, protoco
 				entry.Handle = ""
 				id := entryIdentity(entry)
 				key := string(entry.Kind) + ":" + id
-				if id != "" && !seen[key] && s.permitted(passCtx, req.Viewer, entry) {
+				if id == "" || seen[key] {
+					continue
+				}
+				if s.permitted(passCtx, req.Viewer, entry) {
 					seen[key] = true
 					entries = append(entries, entry)
+				} else if observe != nil && entry.Title != nil {
+					observe(row.ID, *entry.Title, "restriction", "")
 				}
 			}
 			if len(entries) < limit && len(row.Entries) >= fetch {

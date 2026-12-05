@@ -136,7 +136,6 @@ function planTurn(prompt: string): PlannedTurn {
               id: "draft",
               name: "Family Movie Night",
               number: "14",
-              enabled: true,
               timezone: "America/Toronto",
               kind: "virtual",
               favorite: false,
@@ -316,6 +315,9 @@ function describeSpec(prompts: string[], mediaType: string): CollectionSpec {
     (g) => ask.includes(g.toLowerCase()) || (g === "Science Fiction" && /sci-?fi/.test(ask)),
   );
   const rules: Rule[] = genres.length ? [{ field: "genre", op: "in", value: genres }] : [];
+  if (/\b(family|kids|children|grandkids|grandchildren)\b/.test(ask)) {
+    rules.push({ field: "contentRating", op: "lte", value: "PG" });
+  }
   const years = /(\d{4})\s*(?:to|-|–|and|through)\s*(\d{4})/.exec(ask);
   const decade = /(19|20)(\d)0s/.exec(ask) ?? /\b(\d)0s\b/.exec(ask);
   if (years)
@@ -345,7 +347,6 @@ function describeSpec(prompts: string[], mediaType: string): CollectionSpec {
     sort: ranked ? "rating" : "popularity",
     sortDesc: true,
     limit: top ? Number(top[1]) : 50,
-    enabled: true,
   });
 }
 

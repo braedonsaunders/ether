@@ -5,10 +5,14 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/braedonsaunders/ether/internal/admin"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/frontends/vela"
+	"github.com/braedonsaunders/ether/internal/livetv"
 	"github.com/braedonsaunders/ether/internal/personalize"
 	"github.com/braedonsaunders/ether/internal/plugins"
 )
@@ -76,7 +80,8 @@ func (a *App) pageLibraries(ctx context.Context) []core.PageLibrary {
 			pl.Experience = core.EffectiveLibraryExperience(decl.Library.Experience, core.MediaClass(decl.Media))
 			pl.Card = lib.EffectiveCardShape(decl.Library.Card)
 			pl.Caps = pluginLibraryCaps(pl.Experience, decl)
-			pl.Shelves = pluginLibraryShelves(decl)
+			pl.PluginID = lib.PluginID
+			pl.Shelves, pl.ShelfTabs = pluginLibraryShelves(decl, a.pluginsRT.mgr.ResolveTextFunc(ctx, lib.PluginID, "en"))
 		} else {
 			pl.MediaType = lib.MediaType
 			pl.Card = lib.EffectiveCardShape("")
@@ -125,28 +130,34 @@ func catalogueLibraryCaps(t core.MediaType) []string {
 // experience and declaration (design §4.1, §4.2).
 // pluginLibraryShelves are a plugin library's declared shelves (library
 // and rows tabs), the choices of its pages' Plugin Shelf source.
-func pluginLibraryShelves(decl plugins.MediaKindMeta) []core.ParamOption {
+func pluginLibraryShelves(decl plugins.MediaKindMeta, resolve func(string) (string, bool)) ([]core.ParamOption, map[string]string) {
 	var out []core.ParamOption
-	seen := map[string]bool{}
-	add := func(key, label string) {
-		if key == "" || seen[key] {
+	tabs := map[string]string{}
+	add := func(key, label, tab string) {
+		if _, seen := tabs[key]; key == "" || seen {
 			return
 		}
-		seen[key] = true
-		if label == "" || strings.HasPrefix(label, "$t:") {
-			label = key
+		tabs[key] = tab
+		fallback := strings.NewReplacer("-", " ", "_", " ").Replace(key)
+		if fallback != "" {
+			first, size := utf8.DecodeRuneInString(fallback)
+			fallback = string(unicode.ToUpper(first)) + fallback[size:]
+		}
+		label = plugins.ResolveTextValue(label, fallback, resolve)
+		if label == key {
+			label = fallback
 		}
 		out = append(out, core.ParamOption{Value: key, Label: label})
 	}
 	for _, sh := range decl.Library.Shelves {
-		add(sh.Key, sh.Label)
+		add(sh.Key, sh.Label, "")
 	}
 	for _, t := range decl.Library.Tabs {
 		for _, sh := range t.Shelves {
-			add(sh.Key, sh.Label)
+			add(sh.Key, sh.Label, t.Key)
 		}
 	}
-	return out
+	return out, tabs
 }
 
 func pluginLibraryCaps(experience string, decl plugins.MediaKindMeta) []string {
@@ -218,10 +229,10 @@ func (a *App) pluginPageCandidates(ctx context.Context, viewer *core.User, id co
 	return rows
 }
 
-// recommendationHomeRows previews a concrete viewer without issuing row
+// recommendationAppRows previews a concrete viewer without issuing row
 // receipts or writing a cached visit. The supplied situation also covers
 // scheduled and device-specific Designer previews.
-func (a *App) recommendationHomeRows(ctx context.Context, viewer *core.User, hc core.HubContext, count int) ([]core.HomeRow, bool, error) {
+func (a *App) recommendationAppRows(ctx context.Context, viewer *core.User, key core.PageKey, hc core.HubContext, count int) ([]core.HomeRow, bool, error) {
 	if viewer.ID <= 0 || a.frontends == nil || a.frontends.velaExperience == nil {
 		return nil, false, nil
 	}
@@ -232,24 +243,52 @@ func (a *App) recommendationHomeRows(ctx context.Context, viewer *core.User, hc 
 		return nil, false, nil
 	}
 	req := frontend.RowRequest{
-		Viewer: viewer, Device: frontend.Device{ID: "ether-home-preview", Product: "Vela", Platform: hc.Device},
+		Viewer: viewer, Device: frontend.Device{ID: "ether-page-preview", Product: "Vela", Platform: previewPlatform(hc.Device)},
 		Placement: frontend.PlacementHome, Limit: 50,
 	}
-	// The wire visit assembles up to 50 entries before it paginates.
-	sit := core.HomeSituation{Device: hc.Device, Now: hc.Now, Daypart: hc.Daypart, Weekend: hc.Weekend}
-	ctx = context.WithValue(svc.NoProviderWait(ctx), experienceSituationKey{}, sit)
-	assembled, err := svc.Service.SnapshotRows(ctx, req)
+	var pluginTab string
+	if id, tab, ok := key.Library(); ok {
+		req.Placement = frontend.PlacementLibrary
+		req.ViewID = strconv.Itoa(int(id))
+		req.Tab = tab
+		for _, lib := range a.pageLibraries(ctx) {
+			if lib.ID == id && lib.Plugin != "" {
+				pluginTab = tab
+				break
+			}
+		}
+	}
+	ctx = svc.NoProviderWait(ctx)
+	var assembled []frontend.Row
+	var err error
+	if pluginTab != "" {
+		var result frontend.PluginShelfRows
+		result, err = svc.Service.PluginLibraryRowsAt(ctx, viewer, req.Device, req.ViewID, pluginTab, hc.Now)
+		assembled = result.Rows
+	} else {
+		sit := situationFor(req)
+		sit.Device, sit.Now, sit.Daypart, sit.Weekend = hc.Device, hc.Now, hc.Daypart, hc.Weekend
+		assembled, err = svc.Service.SnapshotRows(rowSnapshotContext(ctx, sit), req)
+	}
 	if err != nil {
 		return nil, true, err
 	}
 	rows := make([]core.HomeRow, 0, len(assembled))
+	settings := a.cfg.Read().Frontends["vela"].Settings
 	for _, row := range assembled {
+		if !vela.RowOffered(settings, row.Kind, row.Purpose) {
+			continue
+		}
 		present := row.Layout.Present
 		present.Trailer = row.PreviewOnFocus
 		home := core.HomeRow{
 			HubID: row.ID, RowID: present.RowID, Title: row.Title, Kind: row.Kind,
 			Source: core.RowSourcePrecomposed, Present: present, Library: present.Library, Personal: present.Personal,
 			Hub: core.Hub{ID: row.ID, Title: row.Title, ItemCount: len(row.Entries)},
+		}
+		if len(row.Entries) == 0 {
+			home.Items = slices.Clone(row.Items[:min(count, len(row.Items))])
+			home.Hub.ItemCount = len(row.Items)
 		}
 		for _, entry := range row.Entries[:min(count, len(row.Entries))] {
 			switch {
@@ -261,11 +300,27 @@ func (a *App) recommendationHomeRows(ctx context.Context, viewer *core.User, hc 
 				home.Items = append(home.Items, core.Title{Key: entry.Playlist.Key, Title: entry.Playlist.Title, Type: "playlist"})
 			case entry.LiveChannel != nil && entry.LiveChannel.Current != nil:
 				programme := entry.LiveChannel.Current
-				home.Items = append(home.Items, core.Title{Key: programme.Item, Title: programme.Title})
+				art := livetv.PreviewProgrammeArtPath(viewer, entry.LiveChannel.ID, programme.ID)
+				home.Items = append(home.Items, core.Title{Key: livetv.PreviewChannelKey(entry.LiveChannel.ID), Title: programme.Title, Type: "live", PosterPath: art})
 			}
+		}
+		if surface := present.Surface; surface != nil && a.pluginsRT != nil && a.pluginsRT.screens != nil &&
+			a.pluginsRT.screens.HomeRowEmpty(core.WithLiveApp(ctx, "vela"), viewer, surface.Surface, hc.Now) {
+			home.Hidden, home.HiddenCode, home.EmptyReason = true, "empty", "no-titles"
 		}
 		home.Hub.Items = home.Items
 		rows = append(rows, home)
 	}
 	return rows, true, nil
+}
+
+func previewPlatform(device string) string {
+	switch device {
+	case core.DeviceTV:
+		return "tvOS"
+	case core.DeviceDesktop:
+		return "macOS"
+	default:
+		return device
+	}
 }

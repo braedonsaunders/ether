@@ -105,6 +105,7 @@ type PluginPresentation struct {
 	HiddenFacets map[string]bool // omitted from picker metadata but accepted by queries
 	Shelves      []PluginShelf
 	TabShelves   map[string][]PluginShelf // per-tab shelves keyed by recommended tab key
+	KindLevels   []core.KindLevelView
 	ListLevels   []string
 	RootLevel    string                     // root hierarchy level key (index 0)
 	LevelMedia   map[string]core.MediaClass // effective media class per declared level
@@ -456,6 +457,7 @@ func (s *Service) storedViews(ctx context.Context, v *core.User) ([]frontend.Vie
 						})
 					}
 					view.ListLevels = p.ListLevels
+					view.KindLevels = p.KindLevels
 				}
 			}
 			if view.Card == "" && lib.CardShape != "" {
@@ -1692,23 +1694,18 @@ func (s *Service) filterLibraryFacets(ctx context.Context, viewer *core.Viewer, 
 	if !v.AllowsLibrary(lib.ID) {
 		return nil, false, core.ErrNotFound
 	}
-	mt, _, ok := s.publishedLibrary(ctx, lib)
-	if !ok {
-		return nil, false, core.ErrNotFound
+	_, mt, err := s.browseLibraryScope(ctx, v, strconv.FormatInt(int64(lib.ID), 10))
+	if err != nil {
+		return nil, false, err
 	}
-	ex := s.d.PageExclusions(ctx, v, mt)
-	if ex.Err != nil {
-		return nil, false, ex.Err
+	f, err := s.indexedLibraryFilter(ctx, v, lib, mt)
+	if err != nil {
+		return nil, false, err
 	}
-	base := s.libraryBrowseFilter(ctx, v, lib, core.Filter{Type: mt})
-	filter, fits, none := viewerBrowseFilter(base, v, ex, mt)
-	if !fits {
-		return nil, false, nil
-	}
-	if none {
+	if f.IncludeKeys != nil && len(f.IncludeKeys) == 0 {
 		return []core.FacetValue{}, true, nil
 	}
-	vals, err := s.d.FacetFilter(ctx, filter, sqlFacet)
+	vals, err := s.d.FacetFilter(ctx, f, sqlFacet)
 	if err != nil {
 		return nil, false, err
 	}
@@ -1721,6 +1718,58 @@ func (s *Service) filterLibraryFacets(ctx context.Context, viewer *core.Viewer, 
 // pluginSearchConcurrency bounds the plugin libraries one search reads at
 // once.
 const pluginSearchConcurrency = 8
+
+func (s *Service) PluginInGlobalSearch(ctx context.Context, pluginID string) bool {
+	policy, ok := s.d.PluginLibraries.(interface {
+		PluginInGlobalSearch(context.Context, string) bool
+	})
+	return !ok || policy.PluginInGlobalSearch(ctx, pluginID)
+}
+
+func (s *Service) globalSearchViews(ctx context.Context, views []frontend.View, query string) []frontend.View {
+	if strings.TrimSpace(query) == "" {
+		return views
+	}
+	ctx = globalSearchMemo(ctx)
+	return slices.DeleteFunc(views, func(view frontend.View) bool {
+		return view.PluginID != "" && !s.PluginInGlobalSearch(ctx, view.PluginID)
+	})
+}
+
+// GlobalSearchTitles rechecks participation for bounded, already-authorized
+// candidates from cached search pages or description results.
+func (s *Service) GlobalSearchTitles(ctx context.Context, titles []core.Title) []core.Title {
+	if s.d.PluginLibraries == nil {
+		return titles
+	}
+	allowed := make(map[core.LibraryID]bool)
+	for _, title := range titles {
+		if title.Key.IsPluginKey() {
+			allowed[title.LibraryID] = false
+		}
+	}
+	if len(allowed) == 0 {
+		return titles
+	}
+	ctx = globalSearchMemo(ctx)
+	if libs, err := s.d.PluginLibraries.Libraries(ctx); err == nil {
+		for _, lib := range libs {
+			if _, wanted := allowed[lib.ID]; wanted && lib.Source == core.LibraryPlugin {
+				allowed[lib.ID] = s.PluginInGlobalSearch(ctx, lib.PluginID)
+			}
+		}
+	}
+	return slices.DeleteFunc(slices.Clone(titles), func(t core.Title) bool {
+		return t.Key.IsPluginKey() && !allowed[t.LibraryID]
+	})
+}
+
+func globalSearchMemo(ctx context.Context) context.Context {
+	if reqmemo.Active(ctx) {
+		return ctx
+	}
+	return reqmemo.With(ctx)
+}
 
 // pluginSearchItems searches the viewer's published plugin libraries for an
 // unscoped search, every library at once. Searches for a catalogue media
@@ -1741,7 +1790,7 @@ func (s *Service) pluginSearchItems(ctx context.Context, v *core.User, query str
 	subQ.Filter.Query = ""
 	var targets []core.Library
 	for _, lib := range libs {
-		if lib.Source != core.LibraryPlugin || !v.AllowsLibrary(lib.ID) {
+		if lib.Source != core.LibraryPlugin || !v.AllowsLibrary(lib.ID) || !s.PluginInGlobalSearch(ctx, lib.PluginID) {
 			continue
 		}
 		if _, _, ok := s.publishedLibrary(ctx, lib); !ok {
@@ -1785,15 +1834,17 @@ func (s *Service) pluginSearchItems(ctx context.Context, v *core.User, query str
 		}
 	}
 	var out []core.Title
-	seen := make(map[core.RatingKey]bool)
+	at := make(map[core.RatingKey]int)
 	for _, group := range hits {
 		for _, item := range group {
-			if !seen[item.Key] {
-				seen[item.Key] = true
-				best = max(best, item.SearchScore)
-				item.SearchScore = unscopedPluginScore(item.SearchScore)
-				out = append(out, item)
+			best = max(best, item.SearchScore)
+			item.SearchScore = unscopedPluginScore(item.SearchScore)
+			if idx, seen := at[item.Key]; seen {
+				out[idx].SearchScore = max(out[idx].SearchScore, item.SearchScore)
+				continue
 			}
+			at[item.Key] = len(out)
+			out = append(out, item)
 		}
 	}
 	if len(out) > 1 {
@@ -1930,7 +1981,7 @@ func (s *Service) LibraryFacetCollections(ctx context.Context, viewer *core.View
 	if err != nil {
 		return frontend.FacetCollectionPage{}, err
 	}
-	lib, mt, err := s.publishedLibraryByViewID(ctx, v, viewID)
+	lib, mt, err := s.browseLibraryScope(ctx, v, viewID)
 	if err != nil {
 		return frontend.FacetCollectionPage{}, core.ErrNotFound
 	}
@@ -1975,6 +2026,9 @@ func (s *Service) LibraryFacetCollections(ctx context.Context, viewer *core.View
 		return out, nil
 	}
 
+	if lib.Source == core.LibraryCollection && lib.CollectionID <= 0 {
+		return frontend.FacetCollectionPage{}, nil
+	}
 	canonFacet, ok := core.NormalizeCatalogueTabFacet(core.TabCollections, field)
 	if !ok || canonFacet == "" {
 		return frontend.FacetCollectionPage{}, core.ErrNotFound
@@ -1991,12 +2045,13 @@ func (s *Service) LibraryFacetCollections(ctx context.Context, viewer *core.View
 		return frontend.FacetCollectionPage{Items: []frontend.FacetCollection{}}, nil
 	}
 	raw, err := catReader.LibraryFacetCollections(ctx, core.CatalogFacetCollectionsQuery{
-		Filter: filter,
-		Facet:  canonFacet,
-		Order:  order,
-		Query:  page.Query,
-		Offset: page.Offset,
-		Limit:  page.Limit,
+		Filter:    filter,
+		Facet:     canonFacet,
+		Order:     order,
+		Query:     page.Query,
+		Offset:    page.Offset,
+		Limit:     page.Limit,
+		NamesOnly: page.NamesOnly,
 	})
 	if err != nil {
 		return frontend.FacetCollectionPage{}, err
@@ -2587,10 +2642,7 @@ func (s *Service) pluginLibraryCandidateRowsForTab(ctx context.Context, v *core.
 	// Probing stays bounded per facet so viewer restrictions never walk
 	// hundreds of buckets.
 	if pres != nil && len(p.Facets) > 0 && len(rows) < maxCandidates {
-		now := time.Now()
-		if s.d.Now != nil {
-			now = s.d.Now()
-		}
+		now := s.pluginRowsNow(ctx)
 		day := now.Local().Format("2006-01-02")
 		shelfFacets := []frontend.ViewFacet{p.Facets[0]}
 		if facet, ok := nextNonPeopleStringFacet(p.Facets); ok {
@@ -2644,10 +2696,32 @@ func (s *Service) pluginLibraryCandidateRowsForTab(ctx context.Context, v *core.
 
 // PluginLibraryRows implements frontend.PluginLibraryRowsReader: the plugin
 // library's candidate shelves for tab, arranged by the Recommendations page
-// "library:<id>/<tab>" exactly like a catalogue library's page (Curated or
-// Personalized, length, devices, Look), with the page's Hide watched
+// "library:<id>/<tab>" exactly like a catalogue library's page, with
+// placement, length, devices, Look and the page's Hide watched
 // applied. tab "" is the first rows tab.
 func (s *Service) PluginLibraryRows(ctx context.Context, viewer *core.Viewer, dev core.Device, viewID, tab string) (frontend.PluginShelfRows, error) {
+	return s.PluginLibraryRowsAt(ctx, viewer, dev, viewID, tab, time.Time{})
+}
+
+type pluginRowsTimeKey struct{}
+
+func (s *Service) pluginRowsNow(ctx context.Context) time.Time {
+	if at, ok := ctx.Value(pluginRowsTimeKey{}).(time.Time); ok {
+		return at
+	}
+	if s.d.Now != nil {
+		return s.d.Now()
+	}
+	return time.Now()
+}
+
+// PluginLibraryRowsAt uses the same plugin tab assembly for a console preview
+// at a chosen time and for an app visit.
+func (s *Service) PluginLibraryRowsAt(ctx context.Context, viewer *core.Viewer, dev core.Device, viewID, tab string, at time.Time) (frontend.PluginShelfRows, error) {
+	if !at.IsZero() {
+		ctx = context.WithValue(ctx, pluginRowsTimeKey{}, at)
+	}
+
 	ctx = core.WithCatalogViewer(ctx, viewer)
 	v, err := s.viewer(ctx, viewer)
 	if err != nil {
@@ -2664,10 +2738,7 @@ func (s *Service) PluginLibraryRows(ctx context.Context, viewer *core.Viewer, de
 		tab = ""
 	}
 	id, _ := strconv.Atoi(viewID)
-	now := time.Now()
-	if s.d.Now != nil {
-		now = s.d.Now()
-	}
+	now := s.pluginRowsNow(ctx)
 	hc := core.NewHubContext(now.Local(), dev.Product, dev.Platform, dev.DeviceName)
 	req := frontend.RowRequest{
 		Viewer:    v,
@@ -2687,7 +2758,7 @@ func (s *Service) PluginLibraryRows(ctx context.Context, viewer *core.Viewer, de
 		ClientID:  dev.ID,
 	}
 	// The page's own length applies; an unsaved page shows its declared
-	// shelves (Curated) or up to eight automatic rows.
+	// shelves or up to eight suggested rows.
 	sit.DefaultMaxRows = 8
 	if declaredShelves && len(result.Rows) > 0 {
 		sit.DefaultMaxRows = len(result.Rows)

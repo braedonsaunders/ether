@@ -277,8 +277,8 @@ func TestOwnerCollectionRows(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Collections show where a page places them: docs on Home, secret on Movies.
-	mustSavePage(t, h.e, rpage(core.PageHome, prow(KindCollectionPrefix+"docs", core.PlacementShow, 0)))
-	mustSavePage(t, h.e, rpage(libPage(1), prow(KindCollectionPrefix+"secret", core.PlacementShow, 0)))
+	mustSavePage(t, h.e, rpage(core.PageHome, prow(KindCollectionPrefix+"docs", core.PlacementAuto, 0)))
+	mustSavePage(t, h.e, rpage(libPage(1), prow(KindCollectionPrefix+"secret", core.PlacementAuto, 0)))
 	u := core.User{ID: 4, Username: "dee"}
 	h.rebuild(u)
 	p, err := h.e.PreviewHome(context.Background(), &u, hubContext(testNow, core.DeviceTV), "", 12)

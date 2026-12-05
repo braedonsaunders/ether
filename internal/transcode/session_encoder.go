@@ -380,8 +380,15 @@ func (s *Session) PrimeOpening() {
 	}
 	if s.adaptiveHLS {
 		rungs, _ := s.adaptiveRungsLocked()
-		if len(rungs) != 1 || rungs[0].ID != s.rungs[0].id {
+		if len(rungs) == 0 || (len(rungs) > 1 && !s.decision.EncodesVideo(s.info)) {
 			return
+		}
+		// Vela's HLS startup master advertises the lowest encode first.
+		for track, rung := range s.rungs {
+			if rung.id == rungs[len(rungs)-1].ID {
+				s.wantTrack = track
+				break
+			}
 		}
 	}
 	if err := s.startRunForLocked(s.startupSegment, false, "prime opening"); err != nil {
@@ -602,7 +609,10 @@ func (s *Session) startRunWithDemandLocked(ctx context.Context, seg int, bigProb
 	if spec.Decision.VideoCodec == s.qsvCodec && spec.Rate.Quality == s.qsvQuality {
 		spec.QSVMode = s.qsvMode
 	}
-	s.normalizeNegativeDTS = false
+	// Live reconnects continue under the init produced by the first run.
+	if !s.liveInput {
+		s.normalizeNegativeDTS = false
+	}
 	s.silenceAudio = false
 	if s.softSubtitleStream != nil && s.softSubtitleInputIndex >= 0 {
 		spec.SoftSubtitleIndex = s.softSubtitleInputIndex
@@ -627,6 +637,7 @@ func (s *Session) startRunWithDemandLocked(ctx context.Context, seg int, bigProb
 		// Its new transport clock is signalled by an HLS discontinuity.
 		spec.Start = 0
 	}
+	s.m.guardDecode(&spec, s.releaseID)
 	if s.container == ContainerFMP4 && !s.isDASH() {
 		_, retained := s.clockLocked(&run{startSeg: seg}, s.wantTrack)
 		if video, ok := retained["vide"]; ok && s.input == s.clockInput {
@@ -727,6 +738,7 @@ func (s *Session) startRunWithDemandLocked(ctx context.Context, seg int, bigProb
 		}
 	}
 	r := &run{
+		releaseID:   s.releaseID,
 		reason:      cause,
 		chunks:      cr,
 		seq:         s.runSeq,
@@ -743,7 +755,12 @@ func (s *Session) startRunWithDemandLocked(ctx context.Context, seg int, bigProb
 		planEnd:     rp.planEnd,
 		track:       s.wantTrack,
 	}
-	if err := graphFailure(spec); err != nil {
+	// Upstream builds can have scale_vt as their only tone-map route. Give
+	// the existing decode capability cache the same bounded wait as argv
+	// construction before rejecting a cold VideoToolbox graph.
+	preflight := spec
+	preflight.waitDecode = spec.Accel.Name == AccelVideoToolbox && spec.Decision.ToneMap
+	if err := graphFailure(preflight); err != nil {
 		return s.reportGraphLocked(err)
 	}
 	if spec.AdaptiveHLS && spec.Decision.EncodesVideo(s.info) && spec.Decision.VideoCodec == "hevc" {
@@ -784,6 +801,7 @@ func (s *Session) startRunWithDemandLocked(ctx context.Context, seg int, bigProb
 			runLog.Debug("ffmpeg progress", "outTime", p.OutTime, "speed", p.Speed, "fps", p.FPS)
 		}
 	}}
+	corruption := newDecodeCorruption()
 	stderr := &lineWriter{fn: func(l string) {
 		if manifest, _, ok := pceSeekInput(spec); ok {
 			l = strings.ReplaceAll(l, manifest, "[source]")
@@ -792,6 +810,7 @@ func (s *Session) startRunWithDemandLocked(ctx context.Context, seg int, bigProb
 		if strings.Contains(strings.ToLower(l), "resize: ngx-vsr ") {
 			r.rtxConfirmed.Store(true)
 		}
+		corruption.observe(l)
 		r.stderr.add(l)
 		runLog.Debug("ffmpeg", "line", l)
 	}}
@@ -801,7 +820,7 @@ func (s *Session) startRunWithDemandLocked(ctx context.Context, seg int, bigProb
 	}
 	resuming := s.pauseReleased
 	if resuming {
-		if err := s.reservePausedRunLocked(encoding); err != nil {
+		if err := s.reservePausedRunLocked(ctx, sequence, seg, encoding); err != nil {
 			return err
 		}
 		defer func() {
@@ -822,7 +841,7 @@ func (s *Session) startRunWithDemandLocked(ctx context.Context, seg int, bigProb
 		// Reserve under the same manager lock that admits other viewers.
 		// runWork takes over the charge until the process and stop fence drain.
 		if !resuming {
-			if err := s.reserveAdaptiveRunLocked(ctx, sequence, seg, demand); err != nil {
+			if err := s.reserveMediaRunLocked(ctx, sequence, seg, demand); err != nil {
 				return err
 			}
 		}
@@ -905,7 +924,7 @@ func (s *Session) startRunWithDemandLocked(ctx context.Context, seg int, bigProb
 	}
 	var finishTone func(Process)
 	if err == nil {
-		finishTone = s.m.admitVAAPITone(&spec)
+		finishTone = s.m.admitVAAPITone(&spec, s.id)
 		if spec.vaapiToneDecision != nil && spec.vaapiToneDecision.Route == "unavailable" {
 			s.m.recordVAAPITone(spec.vaapiToneDecision, s.log, &s.vaapiToneLogged)
 			if spec.vaapiToneDecision.contended {
@@ -961,6 +980,10 @@ func (s *Session) startRunWithDemandLocked(ctx context.Context, seg int, bigProb
 		proc, err = s.m.runner.Start(Command{Path: s.m.ffmpeg, Args: args, Dir: runDir, Stdout: stdout,
 			Stderr: spec.Features.vaapiVulkan.watch(args, stderr), Background: !s.liveInput && !spec.Decision.EncodesVideo(s.info)})
 	}
+	if hasHardwareDecode(args) {
+		r.decodeCorruption = corruption
+		r.decodeInput = trackDecodeInput(spec.Input, inputLease)
+	}
 	if finishTone != nil {
 		finishTone(proc)
 	}
@@ -985,16 +1008,9 @@ func (s *Session) startRunWithDemandLocked(ctx context.Context, seg int, bigProb
 		if proc != nil {
 			s.reapUnpublishedLocked(r, proc)
 		} else {
+			r.removeMuxOutput()
 			r.watchWork.finish()
 			r.stopWork.finish()
-		}
-		if err != nil || proc == nil {
-			if dr != nil {
-				_ = os.RemoveAll(dr.dir)
-			}
-			if cr != nil {
-				_ = os.RemoveAll(cr.dir)
-			}
 		}
 		if ownershipErr != nil {
 			return ownershipErr
@@ -1151,6 +1167,7 @@ func (s *Session) reapUnpublishedLocked(r *run, proc Process) {
 		defer r.watchWork.finish()
 		defer s.watchers.Done()
 		<-proc.Done()
+		r.removeMuxOutput()
 	}()
 	go func() {
 		defer r.stopWork.finish()

@@ -93,6 +93,7 @@ type Session struct {
 	created             time.Time
 	lastAccess          atomic.Int64 // unix nanos
 	lastMediaAccess     atomic.Int64 // unix nanos of last non-HEAD segment/init delivery (0 until media served)
+	mediaReads          atomic.Int32 // in-flight segment and init requests
 	pauseReleased       bool         // under mu, until client media demand starts a replacement
 	pauseInputDrained   <-chan struct{}
 	pausedKeepalive     atomic.Int64
@@ -113,6 +114,7 @@ func (s *Session) IndependentSegments() bool { return s.segmentsIndependent }
 
 // sessionInput owns one aspect of the session. Fields are guarded by Session.mu.
 type sessionInput struct {
+	releaseID              string
 	silenceAudio           bool // one replacement run only; later live reconnects retry source audio
 	textSubtitleStreams    []int
 	textSubtitleSource     string
@@ -142,7 +144,8 @@ type sessionInput struct {
 	sourceLimitPicture  *videoContract
 	copyFallback        bool // copied video failed its packet conversion; encode this session
 	copyDiscontinuities map[int]bool
-	noPause             bool            // platform cannot suspend ffmpeg
+	noPause             bool // platform cannot suspend ffmpeg
+	startupFailed       bool
 	inputFailed         bool            // exhausted this input; HTTP retries cannot restart it
 	failedInputs        map[string]bool // inputs that exhausted encoder failure; never swap back
 	lastFailStderr      string
@@ -301,6 +304,10 @@ type mkvDelivery struct {
 
 // run is one ffmpeg process producing segments from startSeg on.
 type run struct {
+	decodeCorruption    *decodeCorruption
+	decodeInput         decodeInput
+	decodeFallback      string // guarded by Session.mu
+	releaseID           string
 	previewTap          *previewTap
 	archivePrepared     bool // written by the output watcher before publishing segment zero
 	textSubtitles       map[int]*textSubtitleRead
@@ -380,7 +387,7 @@ func (s *Session) LastMediaAccess() time.Time {
 
 var _ core.MediaAccessTracker = (*Session)(nil)
 
-func (s *Session) touchMediaAccess() {
+func (s *Session) touchMediaAccessLocked() {
 	now := s.m.now().UnixNano()
 	s.lastAccess.Store(now)
 	s.lastMediaAccess.Store(now)
@@ -388,7 +395,36 @@ func (s *Session) touchMediaAccess() {
 
 // Touch marks the session as in use (e.g. on a Plex timeline ping while the
 // client is paused) so the idle reaper keeps it.
-func (s *Session) Touch() { s.lastAccess.Store(s.m.now().UnixNano()) }
+func (s *Session) Touch() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.touchLocked()
+}
+
+// TouchPlaylist renews an encoder already held for this playback. A manifest
+// poll alone does not keep unused copy/remux work alive.
+func (s *Session) TouchPlaylist() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.touchPlaylistLocked()
+}
+
+func (s *Session) touchPlaylistLocked() {
+	if s.encoder.holdsVideoSlot() {
+		s.touchLocked()
+	}
+}
+
+func (s *Session) touchLocked() {
+	if !s.closed && s.stoppedAt.Load() == 0 {
+		s.lastAccess.Store(s.m.now().UnixNano())
+	}
+}
+
+// idleFor shares the idle reaper's access and pause rules with admission.
+func (s *Session) idleFor(now time.Time) (time.Duration, bool) {
+	return now.Sub(s.LastAccess()), now.UnixNano() >= s.pauseDeadline()
+}
 
 func (s *Session) pauseDeadline() int64 {
 	at := s.pausedAt.Load()

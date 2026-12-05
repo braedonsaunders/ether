@@ -17,6 +17,7 @@ type Collections = core.Collections
 type OwnedCollectionLister = core.OwnedCollectionLister
 type DownloadRemuxer = core.DownloadRemuxer
 type HomeLayoutSource = core.HomeLayoutSource
+type HomeCollectionSource = core.HomeCollectionSource
 type HubItemSource = core.HubItemSource
 type ImpressionSink = core.ImpressionSink
 type NeutralHomeLayoutSource = core.NeutralHomeLayoutSource
@@ -47,6 +48,7 @@ type ClientCapabilityOverride = core.ClientCapabilityOverride
 type DASHSession = core.DASHSession
 type EncoderStatus = core.EncoderStatus
 type HLSLadderSession = core.HLSLadderSession
+type HLSPlaylistToucher = core.HLSPlaylistToucher
 type HLSRequest = core.HLSRequest
 type HLSSession = core.HLSSession
 type HTTPSession = core.HTTPSession
@@ -249,8 +251,15 @@ func IsAutoVersionSelector(selector string) bool {
 	return core.IsAutoVersionSelector(selector)
 }
 
+// VersionSlotLanguage returns the audio language a per-language
+// version slot was offered for, or "" for any other version.
+func VersionSlotLanguage(selector string) string {
+	return core.VersionSlotLanguage(selector)
+}
+
 var WithVersionOffer = core.WithVersionOffer
 var WithVersionVariantOffer = core.WithVersionVariantOffer
+var ExactVersionRelease = core.ExactVersionRelease
 
 // IsExplicitVersionSlotSelector reports whether selector denotes a non-Auto
 // configured version slot (as opposed to Auto or a legacy concrete release ID).

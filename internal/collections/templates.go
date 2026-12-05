@@ -20,7 +20,11 @@ func Templates() []core.CollectionTemplate {
 			sp.Description = d.desc
 		}
 		Normalize(&sp)
-		out = append(out, core.CollectionTemplate{ID: d.id, Name: d.name, Description: d.desc, Category: d.cat, Spec: cloneSpec(sp)})
+		template := core.CollectionTemplate{ID: d.id, Name: d.name, Description: d.desc, Category: d.cat, Spec: cloneSpec(sp)}
+		if d.id == "awards-best-picture-winners" {
+			template.Tags = []string{extend.T("Oscars").Source, extend.T("Awards").Source}
+		}
+		out = append(out, template)
 	}
 	return out
 }
@@ -51,7 +55,7 @@ var (
 func tpl(name, media string, sources []core.CollectionSource, rules ...core.CollectionRule) core.CollectionSpec {
 	return core.CollectionSpec{
 		Name: name, MediaType: media, Sources: sources, Match: MatchAll, Rules: rules, Exclude: []core.CollectionRule{},
-		Sort: "popularity", SortDesc: true, Limit: 100, Refresh: RefreshDaily, Enabled: true,
+		Sort: "popularity", SortDesc: true, Limit: 100, Refresh: RefreshDaily,
 		Artwork:      core.CollectionArtwork{Mode: "auto"},
 		BrowseInApps: true,
 	}
@@ -138,6 +142,7 @@ var (
 	notGrim   = mkRule("genre", "in", []string{"Horror", "War", "Crime", "Thriller"})
 	// notTV drops talk, news, reality and soap programming from show lists.
 	notTV      = mkRule("genre", "in", []string{"Talk", "News", "Reality", "Soap"})
+	scriptedTV = mkRule("genre", "in", []string{"Animation", "Documentary", "Talk", "News", "Reality", "Soap"})
 	chronology = sortBy("released", false)
 )
 
@@ -254,6 +259,8 @@ var templateDefs = []templateDef{
 			sortBy("rating", true), limit(60), rotateDaily(20), excl(mkRule("genre", "in", []string{"Documentary", "Music", "TV Movie"})))},
 	{"modern-classics", extend.T("Modern Classics").Source, extend.T("Acclaimed films from 2000 to 2015.").Source, catAcclaimed,
 		with(tpl(extend.T("Modern Classics").Source, MediaMovie, catalogSrc(), mkRule("year", "between", []int{2000, 2015}), mkRule("rating", "gte", 7.8), mkRule("votes", "gte", 3000)), sortBy("rating", true))},
+	{"awards-best-picture-winners", extend.T("Academy Award Best Picture winners").Source, extend.T("Films that won Best Picture at the Oscars, updated from MDBList.").Source, catAcclaimed,
+		with(mdbTpl(extend.T("Academy Award Best Picture winners").Source, MediaMovie, "https://mdblist.com/lists/sheeper/oscar-best-picture-winners/json", "#d4af37"), limit(0), refresh(RefreshWeekly))},
 	{"awards-oscar-winners", extend.T("Oscar Winners").Source, extend.T("Academy Award winning films across categories, synced from MDBList.").Source, catAcclaimed,
 		with(mdbTpl(extend.T("Oscar Winners").Source, MediaMovie, "https://mdblist.com/lists/atalante421/oscar-winners/json", "#d4af37"), refresh(RefreshWeekly))},
 	{"awards-golden-globes-winners", extend.T("Golden Globes Winners").Source, extend.T("Golden Globe winning films across categories, synced from MDBList.").Source, catAcclaimed,
@@ -443,12 +450,12 @@ var templateDefs = []templateDef{
 	// --- TV -------------------------------------------------------------------
 	{"tv-limited-series", extend.T("Binge-Worthy Limited Series").Source, extend.T("Complete stories you can finish in a weekend.").Source, catTV,
 		with(tpl(extend.T("Binge-Worthy Limited Series").Source, MediaShow, srcs(core.CollectionSource{Kind: "tmdbDiscover", Params: map[string]string{
-			"with_type": "2", "vote_count.gte": "300"}}), mkRule("rating", "gte", 7.3)), sortBy("rating", true), excl(notTV))},
+			"with_type": "2", "vote_count.gte": "300"}}), mkRule("rating", "gte", 7.3)), sortBy("rating", true), excl(scriptedTV))},
 	{"tv-sitcoms", extend.T("Comfort Sitcoms").Source, extend.T("Feel-good comedy series to put on again and again.").Source, catTV,
 		with(tpl(extend.T("Comfort Sitcoms").Source, MediaShow, catalogSrc(), mkRule("genre", "is", "Comedy"), mkRule("rating", "gte", 7.5), mkRule("votes", "gte", 300)),
-			excl(mkRule("genre", "in", []string{"Animation", "Crime"})))},
+			excl(mkRule("genre", "in", []string{"Animation", "Crime", "Documentary", "Talk", "News", "Reality", "Soap"})))},
 	{"tv-prestige-drama", extend.T("Prestige Drama").Source, extend.T("Landmark drama series.").Source, catTV,
-		with(tpl(extend.T("Prestige Drama").Source, MediaShow, catalogSrc(), mkRule("genre", "is", "Drama"), mkRule("rating", "gte", 8.0), mkRule("votes", "gte", 1000)), sortBy("rating", true))},
+		with(tpl(extend.T("Prestige Drama").Source, MediaShow, catalogSrc(), mkRule("genre", "is", "Drama"), mkRule("rating", "gte", 8.0), mkRule("votes", "gte", 1000)), sortBy("rating", true), excl(scriptedTV))},
 	{"tv-docuseries", extend.T("Docuseries").Source, extend.T("Gripping documentary series.").Source, catTV,
 		tpl(extend.T("Docuseries").Source, MediaShow, catalogSrc(), mkRule("genre", "is", "Documentary"), mkRule("rating", "gte", 7.5), mkRule("votes", "gte", 50))},
 

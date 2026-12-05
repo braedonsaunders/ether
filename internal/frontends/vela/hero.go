@@ -1,9 +1,11 @@
 package vela
 
 import (
+	"maps"
+	"net/http"
+
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
-	"net/http"
 )
 
 // heroSource is an internal sidecar, never a client-supplied or wire row name.
@@ -19,6 +21,49 @@ type heroSource struct {
 type heroCandidate struct {
 	hero                                  object
 	personal, pinned, playable, ownerHero bool
+}
+
+// filterHeroRows applies an edited banner collection to the titles from the
+// visit. The original rows and their row and entry receipts stay intact.
+func filterHeroRows(rows []object, filter func([]frontend.RatingKey) []frontend.RatingKey) []object {
+	if filter == nil {
+		return rows
+	}
+	key := func(entry object) frontend.RatingKey {
+		title, _ := entry["title"].(object)
+		id, _ := title["id"].(string)
+		k, _ := ids.ParseRatingKeyGUID(id)
+		return k
+	}
+	var keys []frontend.RatingKey
+	seen := map[frontend.RatingKey]bool{}
+	for _, row := range rows {
+		entries, _ := row["items"].([]object)
+		for _, entry := range entries {
+			if k := key(entry); k != 0 && !seen[k] {
+				seen[k] = true
+				keys = append(keys, k)
+			}
+		}
+	}
+	allowed := map[frontend.RatingKey]bool{}
+	for _, k := range filter(keys) {
+		allowed[k] = true
+	}
+	out := make([]object, 0, len(rows))
+	for _, row := range rows {
+		filtered := maps.Clone(row)
+		var kept []object
+		entries, _ := row["items"].([]object)
+		for _, entry := range entries {
+			if allowed[key(entry)] {
+				kept = append(kept, entry)
+			}
+		}
+		filtered["items"] = kept
+		out = append(out, filtered)
+	}
+	return out
 }
 
 // heroesFromRows consumes the already-ranked, policy-checked visit. It does

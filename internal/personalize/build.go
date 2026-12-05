@@ -165,10 +165,28 @@ func (e *Engine) buildAndStore(ctx context.Context, userID int64) (*userModel, e
 	e.log.Debug("personalize: model built", "user", userID, "rows", len(m.rows), "took", m.took,
 		"confidence", fmt.Sprintf("%.2f", m.taste.Confidence))
 	if e.opts.OnBuilt != nil && userID != genericID {
-		id := userID
-		go e.opts.OnBuilt(id)
+		e.mu.Lock()
+		if !e.closed {
+			e.wg.Go(func() { e.opts.OnBuilt(userID) })
+		}
+		e.mu.Unlock()
 	}
 	return m, nil
+}
+
+// RecommendationRevision identifies the installed candidate model without
+// requesting a build or consulting the catalog. A cold viewer follows the
+// generic model until their own model is published.
+func (e *Engine) RecommendationRevision(viewerID int64) uint64 {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if m := e.models[viewerID]; m != nil && viewerID > 0 {
+		return m.version
+	}
+	if m := e.models[genericID]; m != nil {
+		return m.version
+	}
+	return 0
 }
 
 // ModelReady reports whether a request can rank without waiting for a build.
@@ -367,7 +385,7 @@ func (e *Engine) scheduler(ctx context.Context) {
 	lastPurge := time.Time{}
 	tick := func() {
 		e.refreshActive(ctx)
-		if e.now().Round(0).Sub(lastPurge.Round(0)) > 24*time.Hour {
+		if !e.opts.ScheduleMaintenanceExternally && e.now().Round(0).Sub(lastPurge.Round(0)) > 24*time.Hour {
 			lastPurge = e.now()
 			if n, err := e.store.purge(ctx, e.now(), e.opts.Retention); err != nil {
 				e.log.Warn("personalize: retention failed", "err", err)
@@ -926,11 +944,11 @@ func (e *Engine) ownerRows(ctx context.Context, user *core.User, hc core.HubCont
 		e.owner[key] = ent
 	}
 	fresh := !ent.at.IsZero() && now.Sub(ent.at) < ownerRowsTTL
-	if !fresh && !ent.loading {
+	if !e.closed && !fresh && !ent.loading {
 		ent.loading = true
 		ent.done = make(chan struct{})
-		u := *user
-		go e.fetchOwnerRows(key, &u, hc, ent, placed)
+		u, loading := *user, ent
+		e.wg.Go(func() { e.fetchOwnerRows(key, &u, hc, loading, placed) })
 	}
 	done, have := ent.done, !ent.at.IsZero()
 	if !have {
@@ -1014,8 +1032,9 @@ func (e *Engine) fetchOwnerRows(key string, user *core.User, hc core.HubContext,
 	e.mu.Unlock()
 }
 
+const collectionMinItems = 3
+
 func (e *Engine) ownerCandidate(cr core.CollectionRow, section core.MediaType, user *core.User) *candRow {
-	const collectionMinItems = 3
 	if len(cr.Hub.Items) == 0 {
 		return nil
 	}

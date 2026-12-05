@@ -128,6 +128,18 @@ func decisionAudioKbps(info core.MediaInfo, d core.Decision) int {
 	}
 }
 
+// EncodedBitrates returns the target rates used for the streams being encoded.
+// A copied stream retains its measured bitrate in the input metadata.
+func EncodedBitrates(info core.MediaInfo, d core.Decision) (video, audio int) {
+	if d.EncodesVideo(info) {
+		video = videoBitrate(info, d)
+	}
+	if !d.AudioCopy {
+		audio = decisionAudioKbps(info, d)
+	}
+	return video, audio
+}
+
 // minRungVideoKbps is the floor videoBitrate gives an encode's video.
 const minRungVideoKbps = 200
 
@@ -611,6 +623,7 @@ func (s *Session) ServeRungPlaylist(w http.ResponseWriter, r *http.Request, rung
 		http.NotFound(w, r)
 		return
 	}
+	s.touchPlaylistLocked()
 	s.mu.Unlock()
 	if err := s.awaitLiveTarget(r.Context(), t); err != nil {
 		http.Error(w, "live playlist unavailable", http.StatusServiceUnavailable)

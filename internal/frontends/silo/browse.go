@@ -1004,6 +1004,14 @@ func (i *instance) detail(w http.ResponseWriter, r *http.Request) {
 				if ordered && i.host.PickAudio != nil {
 					wantedAudio = i.host.PickAudio(frontend.MediaInfo{Streams: streams}, langs)
 				}
+				// A per-language version's effective track is its own
+				// language's, ahead of the viewer's general preference.
+				slotAudio := -1
+				if lang := frontend.VersionSlotLanguage(version.ID); lang != "" {
+					if pos := frontend.AudioPositionForLanguage(frontend.MediaInfo{Streams: streams}, lang); pos >= 0 {
+						wantedAudio, slotAudio, ordered = pos, pos, true
+					}
+				}
 				for si, stream := range streams {
 					if stream.Type == "video" {
 						video = stream.Codec
@@ -1120,7 +1128,7 @@ func (i *instance) detail(w http.ResponseWriter, r *http.Request) {
 						audio = stream.Codec
 					}
 					if stream.Type == "audio" {
-						if ordered && i.host.PickAudio != nil {
+						if ordered && (i.host.PickAudio != nil || slotAudio >= 0) {
 							if si == wantedAudio {
 								chosenAudio = audioOrdinal
 								chosenLanguage = siloAudioLanguage(stream.Language)
@@ -1132,6 +1140,9 @@ func (i *instance) detail(w http.ResponseWriter, r *http.Request) {
 						}
 						audioOrdinal++
 						track := map[string]any{"default": stream.Default}
+						if slotAudio >= 0 {
+							track["default"] = si == slotAudio
+						}
 						if stream.Codec != "" {
 							track["codec"] = stream.Codec
 						}
