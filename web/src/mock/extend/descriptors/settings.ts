@@ -690,6 +690,17 @@ export const descriptors: Descriptor<SettingsSchemaMeta>[] = [
                 kind: "bool",
               },
               {
+                key: "languageVersions",
+                label: {
+                  source: "Offer a version in each audio language",
+                },
+                help: {
+                  source:
+                    "After Auto, the version menu adds the best copy it can find in each of the viewer's other audio languages, up to three. Auto does not change.",
+                },
+                kind: "bool",
+              },
+              {
                 key: "offerHigherVersions",
                 label: {
                   source: "Offer higher versions",

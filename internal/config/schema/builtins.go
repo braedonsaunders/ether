@@ -93,6 +93,7 @@ func Builtins() []Builtin {
 				{Key: "sameQualityAlternatives", Label: extend.T("Same-quality versions to offer"), Kind: KindNumber, Help: extend.T("Listed after Auto in the app's version menu."), Min: F(0), Max: F(3), Step: F(1)},
 				{Key: "alternativesPerResolution", Label: extend.T("Offer alternatives at every resolution"), Kind: KindBool, Help: extend.T("Apply the alternatives count to each available resolution, up to seven versions total. Auto stays first; profile and device limits still apply.")},
 				{Key: "alternativesPerSource", Label: extend.T("Offer each source at every resolution"), Kind: KindBool, Help: extend.T("Keep one WEB-DL, Blu-ray and Remux choice at each resolution in Play Version when available. Auto still follows your profile.")},
+				{Key: "languageVersions", Label: extend.T("Offer a version in each audio language"), Kind: KindBool, Help: extend.T("After Auto, the version menu adds the best copy it can find in each of the viewer's other audio languages, up to three. Auto does not change.")},
 				{Key: "offerHigherVersions", Label: extend.T("Offer higher versions"), Kind: KindBool, Help: extend.T("Version menus can list releases taller than the profile. Off keeps the ceiling you set. HDR and file-size limits still apply.")},
 			}},
 		}}},

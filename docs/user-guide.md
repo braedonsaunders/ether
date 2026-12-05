@@ -751,6 +751,15 @@ at that resolution that your profile and the device allow. Offered choices fill
 the remaining places, higher resolutions first. Every app's version menu
 (Plex, Jellyfin, Emby, Vela and Silo) lists the same choices.
 
+Version names show the audio languages a copy carries, such as `· ENG/JPN`,
+when its name or a check of the file says so, so a dubbed copy can be told
+apart from the original. Turn on **Offer a version in each audio language**
+(`resolver.languageVersions` in `config.json`, off by default) and the menu
+also adds, right after Auto, the best copy it can find in each of the viewer's
+other audio languages — up to three, ranked by the same profile rules, and
+never a copy the menu already lists. Auto does not change. A language with no
+copy is simply left out.
+
 Plex may check whether these versions are available before Play. These checks
 keep the existing 2-second default so slow sources do not hold up detail pages.
 For unusual backends that need more time, set `plex.fileCheckTimeout` in

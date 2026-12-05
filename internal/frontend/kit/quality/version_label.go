@@ -26,7 +26,13 @@ func DiscSourceLabel(release core.Release, format string) string {
 
 func VersionEditionLabel(edition string) string      { return releaseparse.VersionEditionLabel(edition) }
 func VersionAudioLabel(info core.ReleaseInfo) string { return core.VersionAudioLabel(info) }
-func VersionSizeLabel(size int64) string             { return core.VersionSizeLabel(size) }
+
+// VersionLanguageLabel lists the audio language codes a release declares
+// ("ENG/JPN"), or "" when it declares none reliably.
+func VersionLanguageLabel(info core.ReleaseInfo) string {
+	return releaseparse.LanguageCodesLabel(info.Languages)
+}
+func VersionSizeLabel(size int64) string { return core.VersionSizeLabel(size) }
 func DistinctVersionLabel(label string, used map[string]bool) string {
 	return core.DistinctVersionLabel(label, used)
 }

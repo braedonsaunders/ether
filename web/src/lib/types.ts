@@ -600,6 +600,7 @@ export interface EtherConfig {
     alternativesPerResolution?: boolean;
     alternativesPerSource?: boolean;
     offerHigherVersions?: boolean;
+    languageVersions?: boolean;
     preferDirectVersions?: "off" | "prefer" | "strong" | "only";
     blockedGroups: string[] | null;
     blockedTerms: string[] | null;

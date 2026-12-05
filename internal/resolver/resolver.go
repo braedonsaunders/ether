@@ -1635,7 +1635,7 @@ func (s *Service) resolve(ctx context.Context, req core.ResolveRequest, profile 
 	// in that slot with Auto's failover machinery, stepping down only to lower
 	// tiers the client allows and never up to Auto/4K.
 	if slot, ok := parseVersionSlot(req.Prefer); ok {
-		plan := s.configuredSlots(profile, req.Client, core.MaxVariants)
+		plan := s.configuredSlots(profile, req.Client, core.MaxVariants, s.languageVersionLanguages(profile, req.User))
 		selected := -1
 		for i, configured := range plan {
 			if configured == slot {

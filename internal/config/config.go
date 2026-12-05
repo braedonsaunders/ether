@@ -730,6 +730,10 @@ type Resolver struct {
 	// Nil falls back to AlternativesPerSource (SourceVersionPlan). Auto is
 	// unchanged either way.
 	SourceVersions *SourceVersions `json:"sourceVersions,omitempty"`
+	// LanguageVersions adds, after Auto, the best release for each of the
+	// viewer's other audio languages (at most three), ranked by the same
+	// profile rules. Off by default; Auto is unchanged either way.
+	LanguageVersions bool `json:"languageVersions,omitempty"`
 	// PreferDirectVersions controls how Auto weighs a device's ability to copy video.
 	PreferDirectVersions string `json:"preferDirectVersions,omitempty"` // off, prefer (default), strong, only
 	// OfferHigherVersions lets Play Version list releases taller than the

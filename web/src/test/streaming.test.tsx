@@ -795,6 +795,7 @@ describe("Release selection", () => {
     expect(calls(fake, "PUT", "/config/resolver")[0]!.body).toEqual({
       sameQualityAlternatives: 3,
       offerHigherVersions: false,
+      languageVersions: false,
     });
   });
 

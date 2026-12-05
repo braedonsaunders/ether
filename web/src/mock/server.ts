@@ -381,6 +381,7 @@ function defaultConfig(remoteBudgetDemo = false): EtherConfig {
       maxCandidates: 3,
       sameQualityAlternatives: 1,
       offerHigherVersions: false,
+      languageVersions: false,
       preferDirectVersions: "prefer",
       blockedGroups: null,
       blockedTerms: null,

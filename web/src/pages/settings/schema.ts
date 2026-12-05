@@ -435,6 +435,14 @@ export const PLAY_VERSIONS: FieldGroup[] = localized(() => [
         ),
       },
       {
+        key: "languageVersions",
+        label: t("Offer a version in each audio language"),
+        kind: "bool",
+        help: t(
+          "After Auto, the version menu adds the best copy it can find in each of the viewer's other audio languages, up to three. Auto does not change.",
+        ),
+      },
+      {
         key: "offerHigherVersions",
         label: t("Offer higher versions"),
         kind: "bool",

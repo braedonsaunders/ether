@@ -118,6 +118,9 @@ func mediaSourceName(v frontend.ReleaseVariant) string {
 	if audio := quality.VersionAudioLabel(info); audio != "" {
 		parts = append(parts, audio)
 	}
+	if langs := quality.VersionLanguageLabel(info); langs != "" {
+		parts = append(parts, langs)
+	}
 	if size := quality.VersionSizeLabel(v.Release.Size); size != "" {
 		parts = append(parts, size)
 	}

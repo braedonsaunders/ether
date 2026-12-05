@@ -113,8 +113,9 @@ func (s *Service) variants(ctx context.Context, req core.ResolveRequest, max int
 			}
 		}
 	}
-	strict = acceptableVariantAudio(clearIdentityVariants(strict))
-	pool = acceptableVariantAudio(clearIdentityVariants(pool))
+	langVersions := s.languageVersionLanguages(profile, req.User)
+	strict = menuAudioCandidates(clearIdentityVariants(strict), langVersions, req.Title)
+	pool = menuAudioCandidates(clearIdentityVariants(pool), langVersions, req.Title)
 	if len(strict) == 0 {
 		return nil, nil
 	}
@@ -135,9 +136,10 @@ func (s *Service) variants(ctx context.Context, req core.ResolveRequest, max int
 	rcfg := s.resolverCfg()
 	wanted := wantedAudio(profile, req.User, s.catalogLanguage())
 	if _, perSource := rcfg.SourceVersionPlan(); perSource || rcfg.AlternativesPerResolution {
-		vs = slotPlanVariants(req.Title, s.configuredSlots(profile, req.Client, max), pool, autoRel, req, titleVC, wanted)
+		vs = slotPlanVariants(req.Title, s.configuredSlots(profile, req.Client, max, langVersions), pool, autoRel, req, titleVC, wanted)
 	} else {
 		vs = pickVariants(req.Title, req.Client, profile, autoRel, pool, strict, s.sameQualityAlternatives(), max, allowTaller, wanted)
+		vs = insertLanguageVersions(req.Title, vs, pool, autoRel, langVersions, profile, allowTaller, wanted, max)
 	}
 	// A historical play must not put a now-rejected namesake back into Auto,
 	// and an explicit non-Auto version pick stays on its own entry rather than
@@ -558,22 +560,26 @@ func bestCompat(pool []candidate, caps core.ClientCaps, used map[string]bool) (c
 func variantLabel(rel core.Release, kind string) string {
 	quality := releaseparse.VersionQualityLabel(rel)
 	edition := releaseparse.VersionEditionLabel(rel.Info.Edition)
+	languages := ""
+	if codes := releaseparse.LanguageCodesLabel(rel.Info.Languages); codes != "" {
+		languages = " · " + codes
+	}
 	switch kind {
 	case "auto":
 		return autoLabel(rel)
 	case "compat":
-		return quality + " (High Compatibility)"
+		return quality + " (High Compatibility)" + languages
 	case "edition":
 		if edition != "" {
-			return edition + " — " + quality
+			return edition + " — " + quality + languages
 		}
 	case "alt":
 		return releaseparse.VersionLabel(rel, rel.Size)
 	}
 	if edition != "" {
-		return quality + " · " + edition
+		return quality + " · " + edition + languages
 	}
-	return quality
+	return quality + languages
 }
 
 func autoLabel(rel core.Release) string {

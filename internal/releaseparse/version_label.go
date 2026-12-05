@@ -73,12 +73,20 @@ func VersionQualityLabel(release core.Release) string {
 	return video
 }
 
-// VersionLabel describes a release from its structured facts.
+// VersionLabel describes a release from its structured facts. The audio
+// languages the name declares are listed after the audio facts
+// ("· ENG/JPN") so a dub can be told apart from the original; a bare
+// MULTI or DUAL names no language and adds nothing.
 func VersionLabel(release core.Release, size int64) string {
+	return versionLabel(release, size, LanguageCodesLabel(release.Info.Languages))
+}
+
+func versionLabel(release core.Release, size int64, languages string) string {
 	parts := []string{VersionQualityLabel(release)}
 	for _, part := range []string{
 		VersionEditionLabel(release.Info.Edition),
 		core.VersionAudioLabel(release.Info),
+		languages,
 		core.VersionSizeLabel(size),
 	} {
 		if part != "" {
@@ -104,6 +112,20 @@ func VersionLabelFromMedia(release core.Release, media core.MediaInfo) string {
 	size := media.Size
 	if size <= 0 {
 		size = release.Size
+	}
+	// A probe knows the real audio tracks; its languages replace what
+	// the name declares. An estimate invents tracks (an untagged copy
+	// is shown in the original language), so it keeps the name's facts.
+	if !media.Estimated {
+		var langs []string
+		for _, stream := range media.Streams {
+			if stream.Type == "audio" && stream.Language != "" {
+				langs = append(langs, stream.Language)
+			}
+		}
+		if label := LanguageCodesLabel(langs); label != "" {
+			return versionLabel(release, size, label)
+		}
 	}
 	return VersionLabel(release, size)
 }

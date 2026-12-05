@@ -651,6 +651,16 @@
             },
             {
               "help": {
+                "source": "After Auto, the version menu adds the best copy it can find in each of the viewer's other audio languages, up to three. Auto does not change."
+              },
+              "key": "languageVersions",
+              "kind": "bool",
+              "label": {
+                "source": "Offer a version in each audio language"
+              }
+            },
+            {
+              "help": {
                 "source": "Version menus can list releases taller than the profile. Off keeps the ceiling you set. HDR and file-size limits still apply."
               },
               "key": "offerHigherVersions",
