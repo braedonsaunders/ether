@@ -2,11 +2,17 @@ package admin_test
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
+	"github.com/braedonsaunders/ether/internal/store"
+	"github.com/braedonsaunders/ether/internal/config"
+	"github.com/braedonsaunders/ether/internal/admin"
+	"net/http/httptest"
 	"strconv"
 	"testing"
 
 	"github.com/braedonsaunders/ether/internal/aiolib"
+	"github.com/braedonsaunders/ether/internal/core"
 )
 
 func TestAIOLibActivityQueueIsBoundedAndPaginated(t *testing.T) {
@@ -100,5 +106,85 @@ func TestAIOLibActivityQueueIsBoundedAndPaginated(t *testing.T) {
 		if rec := h.do(http.MethodGet, "/api/library/activity"+bad, ""); rec.Code != http.StatusBadRequest {
 			t.Fatalf("%s: got %d want 400", bad, rec.Code)
 		}
+	}
+}
+
+type fakeActivityCatalogHelper struct {
+	admin.CatalogHelper
+	titles map[core.RatingKey]*core.Title
+}
+
+func (f fakeActivityCatalogHelper) TitleDetail(_ context.Context, k core.RatingKey) (*core.Title, error) {
+	return f.titles[k], nil
+}
+
+func (f fakeActivityCatalogHelper) StoredTitles(_ context.Context, keys []core.RatingKey) map[core.RatingKey]*core.Title {
+	out := make(map[core.RatingKey]*core.Title, len(keys))
+	for _, k := range keys {
+		if t := f.titles[k]; t != nil {
+			out[k] = t
+		}
+	}
+	return out
+}
+
+func TestAIOLibActivityResolvesStoredTitles(t *testing.T) {
+	ctx := context.Background()
+	clk := newAIOLibClock()
+	aioStore, err := aiolib.NewStore(store.OpenTest(t), clk.now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgStore := newStore(t, func(c *config.Config) {
+		seededConfig(c)
+		c.SetupComplete = true
+	})
+	movieKey := int64(1000000000000603)
+	showKey := int64(2000000000001421)
+	handler := admin.NewHandler(admin.Deps{
+		Config:       cfgStore,
+		IsOwnerToken: func(_ context.Context, tok string) bool { return tok == "owner-tok" },
+		AIOLibrary:   &admin.AIOLibraryDeps{Store: aioStore, Now: clk.now},
+		CatalogHelper: fakeActivityCatalogHelper{
+			titles: map[core.RatingKey]*core.Title{
+				core.RatingKey(movieKey): {Key: core.RatingKey(movieKey), Title: "The Matrix", Year: 1999},
+				core.RatingKey(showKey):  {Key: core.RatingKey(showKey), Title: "Modern Family", Year: 2009},
+			},
+		},
+	})
+
+	if _, _, err := aioStore.Enqueue(ctx, movieKey, 0, 0, aiolib.ReasonInitial, 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := aioStore.Enqueue(ctx, showKey, 3, 17, aiolib.ReasonDecayReplace, 0); err != nil {
+		t.Fatal(err)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/api/library/activity?limit=10", nil)
+	req.Header.Set("Authorization", "Bearer owner-tok")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var got struct {
+		Queue []struct {
+			CatalogKey int64  `json:"catalog_key"`
+			Title      string `json:"title"`
+			Year       int    `json:"year"`
+		} `json:"queue"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	byKey := map[int64]struct{ title string; year int }{}
+	for _, q := range got.Queue {
+		byKey[q.CatalogKey] = struct{ title string; year int }{q.Title, q.Year}
+	}
+	if byKey[movieKey].title != "The Matrix" || byKey[movieKey].year != 1999 {
+		t.Fatalf("movie = %+v, want The Matrix (1999)", byKey[movieKey])
+	}
+	if byKey[showKey].title != "Modern Family" || byKey[showKey].year != 2009 {
+		t.Fatalf("show = %+v, want Modern Family (2009)", byKey[showKey])
 	}
 }

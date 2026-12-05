@@ -1687,6 +1687,8 @@ export type LibraryQueueState = "queued" | "running" | "failed" | "done";
 export interface LibraryQueueItem {
   id: number;
   catalog_key: number;
+  title?: string;
+  year?: number;
   season: number;
   episode: number;
   reason: string;
@@ -1712,6 +1714,8 @@ export interface LibraryBudgetStatus {
 export interface LibraryValidatedRelease {
   id: number;
   catalog_key: number;
+  title?: string;
+  year?: number;
   season: number;
   episode: number;
   release_id: string;
