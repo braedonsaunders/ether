@@ -700,9 +700,10 @@ export const api = {
     post<CollectionTemplateBundlePreview>(
       `/collections/template-bundles/${encodeURIComponent(id)}/preview`,
     ),
-  applyTemplateBundle: (id: string) =>
+  applyTemplateBundle: (id: string, templateIds?: string[]) =>
     post<CollectionTemplateBundleApplyResult>(
       `/collections/template-bundles/${encodeURIComponent(id)}/apply`,
+      templateIds === undefined ? undefined : { templateIds },
     ),
   addonCatalogImports: async (): Promise<AddonCatalogImportList> => {
     const res = await apiFetch<AddonCatalogImportList | null>("/collections/addon-imports");

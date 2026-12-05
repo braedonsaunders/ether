@@ -518,17 +518,17 @@ export function isRuleComplete(rule: Rule): boolean {
   return isNonEmptyScalar(v);
 }
 
-function listText(rule: Rule, values: unknown[]): string {
+function listText(rule: Rule, values: unknown[], all: boolean): string {
   const labels = rule.label ? rule.label.split(", ").filter(Boolean) : [];
   const shown = labels.length === values.length ? labels : values.map(String);
-  if (shown.length <= 3) return shown.join(", ");
+  if (all || shown.length <= 3) return shown.join(", ");
   return tn(shown.length - 2, "{names} and {count} more", "{names} and {count} more", {
     names: shown.slice(0, 2).join(", "),
   });
 }
 
 /** One-line human description, e.g. "Genre is any of Horror, Thriller". */
-export function describeRule(rule: Rule): string {
+export function describeRule(rule: Rule, allValues = false): string {
   const meta = fieldMeta(rule.field);
   const label = meta?.label ?? rule.field;
   const v = rule.value;
@@ -568,7 +568,8 @@ export function describeRule(rule: Rule): string {
       min: String(v[0]),
       max: `${String(v[1])}${unit}`,
     });
-  if (Array.isArray(v)) return opPhrase(rule.op, meta?.kind, label, listText(rule, v) || "…");
+  if (Array.isArray(v))
+    return opPhrase(rule.op, meta?.kind, label, listText(rule, v, allValues) || "…");
   const text = rule.label || (v === "" || v === undefined || v === null ? "…" : String(v));
   return opPhrase(rule.op, meta?.kind, label, `${text}${typeof v === "number" ? unit : ""}`);
 }
@@ -680,6 +681,7 @@ export function newSourceFromDescriptor(
 export function isSourceComplete(s: Source): boolean {
   const v = s as unknown as Record<string, unknown>;
   if (s.kind.startsWith("ether-row:")) return true;
+  if (s.kind === "tmdbPerson") return Number(v.id) > 0 || Boolean(String(v.label ?? "").trim());
   if (s.kind === "tmdbUserList" && typeof v.url === "string")
     return (
       v.url === "••••" ||

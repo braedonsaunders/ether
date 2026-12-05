@@ -9,6 +9,7 @@ import {
   EmptyState,
   Input,
   Spinner,
+  SearchSelect,
   toast,
   cn,
 } from "@braedonsaunders/appkit-ui";
@@ -18,6 +19,7 @@ import {
   History,
   LayoutTemplate,
   Plus,
+  ListPlus,
   PencilRuler,
   Redo2,
   RefreshCw,
@@ -32,14 +34,20 @@ import { useLocation, useNavigate, useParams, useSearchParams } from "react-rout
 import { ActionMenu } from "../../components/ActionMenu";
 import { Artwork } from "../../components/Artwork";
 import { ErrorPanel, PosterSkeletons } from "../../components/feedback";
+import { useViewers } from "../../components/pickers";
 import { Segmented } from "../../components/fields";
 import { PosterGrid } from "../../components/Poster";
-import { addToPageHref } from "../../lib/recommendations";
+import {
+  addToPageHref,
+  designerAddCollectionHref,
+  pageFitsCollection,
+} from "../../lib/recommendations";
 import { api, ApiError, errorMessage, isAbort } from "../../lib/api";
 import { usePageTitle } from "../../lib/document-title";
 import { t, tn } from "../../i18n";
 import { useLocale } from "../../i18n/react";
 import type { CollectionPreview, CollectionSpec, Source } from "../../lib/contract";
+import { canonicalRating } from "../../lib/contentRatings";
 import { formatNumber, relativeTime } from "../../lib/format";
 import {
   clearDraft,
@@ -240,10 +248,16 @@ export default function CollectionEditor() {
   );
 
   const choosingStart =
-    isNew && !buildChosen && !includeEverything && isBlankCollectionSpec({ ...spec, name: "" });
-  const emptyPicked =
-    spec.sources.some((s) => s.kind === "titles" && !s.keys?.length) &&
-    !spec.sources.some(isSourceComplete);
+    isNew &&
+    !templateId &&
+    !incoming &&
+    !pluginSource &&
+    !buildChosen &&
+    !includeEverything &&
+    isBlankCollectionSpec({ ...spec, name: "" });
+  const incompleteSource = !spec.sources.some(isSourceComplete);
+  const emptyPicked = incompleteSource && spec.sources.some((s) => s.kind === "titles");
+  const missingPerson = spec.sources.some((s) => s.kind === "tmdbPerson" && !isSourceComplete(s));
   const needsRule =
     isNew &&
     !templateId &&
@@ -253,7 +267,7 @@ export default function CollectionEditor() {
     spec.sources.length === 1 &&
     spec.sources[0]?.kind === "catalog" &&
     ![...spec.rules, ...spec.exclude].some(isRuleComplete);
-  const hidePreview = choosingStart || emptyPicked || needsRule;
+  const hidePreview = choosingStart || incompleteSource || needsRule;
   const usagePages = [
     ...new Map(
       usage.data?.map((use) => [use.page, use.pageName.split(" › ")[0] ?? use.pageName]),
@@ -311,6 +325,26 @@ export default function CollectionEditor() {
     return section === "artwork" || section === "used" ? section : "build";
   });
   const wide = useMediaQuery("(min-width: 1024px)");
+  const savedId = location.state?.savedCollection as string | undefined;
+  const origin = studioBackLink(search) ?? search.get("returnTo");
+  const originParams = new URLSearchParams(origin?.split("?")[1]);
+  const placementPage =
+    (location.state?.placementPage as string | undefined) ?? originParams.get("page") ?? "home";
+  const placementViewer =
+    (location.state?.placementViewer as string | undefined) ?? originParams.get("editing") ?? "";
+  const [viewerOverride, setViewerOverride] = useState<string | null>(null);
+  const viewerId = viewerOverride ?? placementViewer;
+  const { viewers } = useViewers();
+  const placementPages = useAsync(() => (savedId ? api.pages() : Promise.resolve([])), [savedId]);
+  const destination = placementPages.data?.find(
+    (page) => page.key === placementPage && pageFitsCollection(page, spec),
+  );
+  const placementKey = destination?.key ?? "home";
+  const placementName = destination?.name ?? t("Home");
+  const placementHref = (collectionId: string) => {
+    const href = designerAddCollectionHref(placementKey, collectionId);
+    return viewerId ? `${href}&${new URLSearchParams({ editing: viewerId })}` : href;
+  };
   const [pane, setPane] = useState<"edit" | "preview">("edit");
 
   const save = useCallback(
@@ -344,23 +378,25 @@ export default function CollectionEditor() {
           key: JSON.stringify(previewableSpec(saved)),
         }));
         toast.success(t("Collection saved"));
-        // "New collection…" from a Recommendations row picker: back to the
-        // page, with the new collection as the row's source.
-        const back = search.get("returnTo");
         if (addToPage && saved.id) navigate(addToPageHref(saved.id), { replace: true });
-        else if (!id && saved.id && back?.startsWith("/recommendations?"))
-          navigate(`${back}${encodeURIComponent(saved.id)}`, { replace: true });
-        else if (!id && saved.id)
-          navigate(`/collections/${encodeURIComponent(saved.id)}`, {
+        else if (!id && saved.id) {
+          const returnTo = search.get("returnTo");
+          const backParams = new URLSearchParams(returnTo?.split("?")[1]);
+          backParams.delete("add");
+          const back = returnTo?.startsWith("/recommendations?")
+            ? `?${new URLSearchParams({ back: `/recommendations?${backParams}` })}`
+            : "";
+          navigate(`/collections/${encodeURIComponent(saved.id)}${back}`, {
             replace: true,
-            state: { savedCollection: saved.id },
+            state: { savedCollection: saved.id, placementPage, placementViewer },
           });
+        }
         // "Edit collection" from a Recommendations row: back to that row.
         else if (studioBackLink(search)) navigate(studioBackLink(search)!);
         else if (saved.id)
           navigate(location.pathname + location.search, {
             replace: true,
-            state: { savedCollection: saved.id },
+            state: { savedCollection: saved.id, placementPage, placementViewer },
           });
       } catch (e) {
         toast.error(t("Couldn't save"), { description: errorMessage(e) });
@@ -377,6 +413,8 @@ export default function CollectionEditor() {
       search,
       saving,
       needsRule,
+      placementPage,
+      placementViewer,
       location.pathname,
       location.search,
     ],
@@ -504,6 +542,14 @@ export default function CollectionEditor() {
       match: draft.match,
       sort: draft.sort,
       sortDesc: draft.sortDesc,
+      ...(isNew
+        ? {
+            limit: draft.limit,
+            releaseMode: draft.releaseMode,
+            lookaheadDays: draft.lookaheadDays,
+            localOnly: draft.localOnly,
+          }
+        : {}),
       mediaType: draft.mediaType,
       name: spec.name.trim() ? spec.name : draft.name,
       description: spec.description || draft.description,
@@ -639,24 +685,86 @@ export default function CollectionEditor() {
           </p>
         )}
       </header>
-      {choosingStart && tab === "build" && (
-        <div className="grid gap-3 border-b border-border bg-surface p-4 sm:grid-cols-3 sm:p-6">
-          <Button variant="outline" className="h-16" onClick={() => setDescribeOpen(true)}>
-            <Sparkles size={17} /> {t("Describe it")}
-          </Button>
+      {savedId === id && savedId && !dirty && (
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border bg-surface px-3 py-3 sm:px-6">
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              onClick={() => navigate(placementHref(savedId))}
+              disabled={placementPage !== "home" && placementPages.loading}
+            >
+              <Plus size={15} /> {t("Put on {page}", { page: placementName })}
+            </Button>
+            <div className="min-w-44">
+              <SearchSelect
+                value={viewerId || "everyone"}
+                onChange={(value) => setViewerOverride(value === "everyone" ? "" : value)}
+                ariaLabel={t("Who sees this row?")}
+                options={[
+                  { value: "everyone", label: t("Everyone") },
+                  ...(viewers ?? []).map((viewer) => ({
+                    value: String(viewer.id),
+                    label: t("Just for {viewer}", { viewer: viewer.title || viewer.username }),
+                  })),
+                ]}
+              />
+            </div>
+          </div>
           <Button
-            variant="outline"
-            className="h-16"
-            onClick={() => {
-              if (dirty) saveDraft(dKey, spec, baseline?.updatedAt);
-              navigate("/collections/templates", { state: { name: spec.name, draftKey: dKey } });
-            }}
+            variant="ghost"
+            onClick={() =>
+              navigate(
+                viewerId
+                  ? `${addToPageHref(savedId)}&${new URLSearchParams({ editing: viewerId })}`
+                  : addToPageHref(savedId),
+              )
+            }
           >
-            <LayoutTemplate size={17} /> {t("Start from a template")}
+            {t("Choose another page")}
           </Button>
-          <Button variant="outline" className="h-16" onClick={() => setBuildChosen(true)}>
-            <PencilRuler size={17} /> {t("Build it yourself")}
-          </Button>
+        </div>
+      )}
+      {choosingStart && tab === "build" && (
+        <div className="mx-auto w-full max-w-3xl space-y-5 p-4 sm:px-6 sm:py-10">
+          <Segmented
+            ariaLabel={t("Media type")}
+            value={spec.mediaType}
+            onChange={(mediaType) => update({ mediaType })}
+            options={[
+              { value: "movie", label: t("Movies") },
+              { value: "show", label: t("TV shows") },
+              { value: "mixed", label: t("Both") },
+            ]}
+          />
+          <div className="grid gap-3 sm:grid-cols-2">
+            <Button variant="default" className="h-16" onClick={() => setDescribeOpen(true)}>
+              <Sparkles size={17} /> {t("Describe it")}
+            </Button>
+            <Button
+              variant="outline"
+              className="h-16"
+              onClick={() => {
+                if (dirty) saveDraft(dKey, spec, baseline?.updatedAt);
+                navigate("/collections/templates", {
+                  state: { name: spec.name, draftKey: dKey, returnTo: search.get("returnTo") },
+                });
+              }}
+            >
+              <LayoutTemplate size={17} /> {t("Start from a template")}
+            </Button>
+            <Button
+              variant="outline"
+              className="h-16"
+              onClick={() => {
+                setBuildChosen(true);
+                update({ sources: [{ kind: "titles", keys: [] }], sort: "source", limit: 0 });
+              }}
+            >
+              <ListPlus size={17} /> {t("Hand-pick titles")}
+            </Button>
+            <Button variant="outline" className="h-16" onClick={() => setBuildChosen(true)}>
+              <PencilRuler size={17} /> {t("Build with rules")}
+            </Button>
+          </div>
         </div>
       )}
 
@@ -691,7 +799,7 @@ export default function CollectionEditor() {
         </div>
       ) : null}
 
-      {!wide ? (
+      {!wide && !choosingStart ? (
         <div className="shrink-0 border-b border-border bg-surface px-3 py-2">
           <Segmented
             ariaLabel={t("Show")}
@@ -711,7 +819,7 @@ export default function CollectionEditor() {
       ) : null}
 
       <div className="flex min-h-0 flex-1">
-        {showEdit ? (
+        {showEdit && (!choosingStart || tab !== "build") ? (
           <aside
             className={cn(
               "app-scroll min-h-0 overflow-y-auto bg-surface",
@@ -763,6 +871,11 @@ export default function CollectionEditor() {
                     spec={spec}
                     update={update}
                     region={region}
+                    kidContext={["G", "PG"].includes(
+                      canonicalRating(
+                        viewers?.find((viewer) => String(viewer.id) === viewerId)?.ageLimit ?? "",
+                      ),
+                    )}
                     defaultPickedOrder={
                       isNew &&
                       !sortChosen &&
@@ -868,7 +981,7 @@ export default function CollectionEditor() {
                       ? collectionStatus(spec, preview.matchedTotal ?? preview.total)
                       : ""}
                   </span>
-                  {previewLoading && !emptyPicked ? (
+                  {previewLoading && !hidePreview ? (
                     <Spinner size={14} label={t("Updating preview")} />
                   ) : null}
                 </h2>
@@ -880,6 +993,11 @@ export default function CollectionEditor() {
                   </span>
                 ) : null}
               </div>
+              {missingPerson && !incompleteSource && (
+                <Alert variant="info">
+                  <AlertDescription>{t("Pick a person")}</AlertDescription>
+                </Alert>
+              )}
               {!hidePreview &&
                 preview?.warnings?.map((w) => (
                   <Alert key={w} variant="warning">
@@ -900,6 +1018,15 @@ export default function CollectionEditor() {
                 />
               ) : emptyPicked ? (
                 <EmptyState icon={<SearchX />} title={t("Add titles to see them here")} />
+              ) : incompleteSource ? (
+                <EmptyState
+                  icon={<SearchX />}
+                  title={
+                    missingPerson
+                      ? t("Pick a person")
+                      : t("Finish or remove the incomplete source.")
+                  }
+                />
               ) : previewError ? (
                 <ErrorPanel error={previewError} onRetry={() => setPreviewNonce((n) => n + 1)} />
               ) : !preview ? (
@@ -922,6 +1049,7 @@ export default function CollectionEditor() {
 
       <DescribeDialog
         open={describeOpen}
+        initialMedia={spec.mediaType}
         onClose={() => setDescribeOpen(false)}
         applyLabel={isNew ? t("Use these rules") : t("Create a new collection")}
         onApply={

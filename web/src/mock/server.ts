@@ -7498,7 +7498,12 @@ export function createFakeServer(opts: FakeOptions = {}) {
       const bundleId = decodeURIComponent(seg[2]);
       const bundle = TEMPLATE_BUNDLES.find((b) => b.id === bundleId);
       if (!bundle) return err(404, "not_found", "no such template bundle");
+      const selection =
+        seg[3] === "apply"
+          ? (body as { templateIds?: string[] } | undefined)?.templateIds
+          : undefined;
       const items = bundle.templateIds
+        .filter((id) => selection === undefined || selection.includes(id))
         .map((tid) => {
           const tpl = TEMPLATES.find((t) => t.id === tid);
           if (!tpl) return null;

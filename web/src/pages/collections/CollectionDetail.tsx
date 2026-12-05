@@ -30,6 +30,9 @@ import {
   REFRESH_OPTIONS,
   describeRule,
   describeSource,
+  paramField,
+  paramOptions,
+  sourceDescriptor,
   type SourceDescriptor,
   previewableSpec,
 } from "../../lib/rules";
@@ -84,6 +87,85 @@ export function CollectionDetail({
     : spec.rotate.every === "weekly"
       ? tn(spec.rotate.size, "Rotates {count} title weekly", "Rotates {count} titles weekly")
       : tn(spec.rotate.size, "Rotates {count} title daily", "Rotates {count} titles daily");
+  const rules = (
+    <details
+      open={template ? true : undefined}
+      className="group rounded-lg border border-border bg-surface"
+    >
+      <summary className="flex cursor-pointer items-center gap-2 p-3 text-xs font-medium text-fg marker:content-none">
+        <Filter size={13} className="text-fg-muted" /> {t("How titles are selected")}{" "}
+        <span className="ml-auto text-fg-subtle group-open:hidden">{t("View rules ↓")}</span>
+      </summary>
+      <div className="space-y-4 border-t border-border p-4 text-xs text-fg-muted">
+        <div>
+          <h4 className="mb-1.5 font-medium text-fg">{t("Sources")}</h4>
+          <ul className="space-y-1">
+            {spec.sources.map((source, index) => {
+              const descriptors = sourceKinds.descriptors as SourceDescriptor[];
+              const descriptor = sourceDescriptor(descriptors, source.kind);
+              if (
+                source.kind === "tmdbDiscover" &&
+                source.params.with_type === "2" &&
+                Object.keys(source.params).every((key) =>
+                  ["with_type", "vote_count.gte"].includes(key),
+                )
+              ) {
+                const votes = Number(source.params["vote_count.gte"]);
+                return (
+                  <li key={index}>
+                    {t("Limited series")}
+                    {votes > 0
+                      ? ` · ${describeRule({ field: "votes", op: "gte", value: votes })}`
+                      : null}
+                  </li>
+                );
+              }
+              const role =
+                source.kind === "tmdbPerson"
+                  ? paramOptions(paramField(descriptor, "role")).find(
+                      (option) => option.value === source.role,
+                    )?.label
+                  : undefined;
+              return (
+                <li key={index}>
+                  {describeSource(source, descriptors)}
+                  {role ? ` · ${role}` : null}
+                </li>
+              );
+            })}
+          </ul>
+        </div>
+        <div>
+          <h4 className="mb-1.5 font-medium text-fg">
+            {spec.match === "any" ? t("Match any rule") : t("Match every rule")}
+          </h4>
+          {spec.rules.length ? (
+            <ul className="space-y-1">
+              {spec.rules.map((r, i) => (
+                <li key={i}>{describeRule(r, Boolean(template))}</li>
+              ))}
+            </ul>
+          ) : (
+            <p>{t("No additional rules.")}</p>
+          )}
+        </div>
+        {spec.exclude.length ? (
+          <div>
+            <h4 className="mb-1.5 font-medium text-fg">{t("Exclude")}</h4>
+            <ul className="space-y-1">
+              {spec.exclude.map((r, i) => (
+                <li key={i}>{describeRule(r, Boolean(template))}</li>
+              ))}
+            </ul>
+          </div>
+        ) : null}
+        <p>
+          {sorted}
+          {rotation ? ` · ${rotation}` : ""}.
+        </p>
+      </div>
+    </details>
+  );
   return (
     <div className="min-w-0">
       <section
@@ -252,6 +334,7 @@ export function CollectionDetail({
         </dl>
       </section>
       <div className="space-y-6 p-5 sm:p-6">
+        {template ? rules : null}
         {!template && spec.addonSync?.removed ? (
           <Alert variant="warning">
             <AlertDescription>
@@ -318,52 +401,7 @@ export function CollectionDetail({
             />
           )}
         </section>
-        <details className="group rounded-lg border border-border bg-surface">
-          <summary className="flex cursor-pointer items-center gap-2 p-3 text-xs font-medium text-fg marker:content-none">
-            <Filter size={13} className="text-fg-muted" /> {t("How titles are selected")}{" "}
-            <span className="ml-auto text-fg-subtle group-open:hidden">{t("View rules ↓")}</span>
-          </summary>
-          <div className="space-y-4 border-t border-border p-4 text-xs text-fg-muted">
-            <div>
-              <h4 className="mb-1.5 font-medium text-fg">{t("Sources")}</h4>
-              <ul className="space-y-1">
-                {spec.sources.map((s, i) => (
-                  <li key={i}>
-                    {describeSource(s, sourceKinds.descriptors as SourceDescriptor[])}
-                  </li>
-                ))}
-              </ul>
-            </div>
-            <div>
-              <h4 className="mb-1.5 font-medium text-fg">
-                {spec.match === "any" ? t("Match any rule") : t("Match every rule")}
-              </h4>
-              {spec.rules.length ? (
-                <ul className="space-y-1">
-                  {spec.rules.map((r, i) => (
-                    <li key={i}>{describeRule(r)}</li>
-                  ))}
-                </ul>
-              ) : (
-                <p>{t("No additional rules.")}</p>
-              )}
-            </div>
-            {spec.exclude.length ? (
-              <div>
-                <h4 className="mb-1.5 font-medium text-fg">{t("Exclude")}</h4>
-                <ul className="space-y-1">
-                  {spec.exclude.map((r, i) => (
-                    <li key={i}>{describeRule(r)}</li>
-                  ))}
-                </ul>
-              </div>
-            ) : null}
-            <p>
-              {sorted}
-              {rotation ? ` · ${rotation}` : ""}.
-            </p>
-          </div>
-        </details>
+        {template ? null : rules}
       </div>
     </div>
   );

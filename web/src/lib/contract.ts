@@ -145,7 +145,7 @@ type StevenLuList =
   | "movies-rottentomatoes-min70"
   | "movies-rottentomatoes-min80";
 
-type LookupSourceKind = "tmdbKeyword" | "tmdbCompany" | "tmdbNetwork" | "tmdbPerson";
+type LookupSourceKind = "tmdbKeyword" | "tmdbCompany" | "tmdbNetwork";
 
 export type Source =
   | { kind: "catalog" }
@@ -154,6 +154,7 @@ export type Source =
   | { kind: "tmdbCollection"; id: number; label?: string }
   | { kind: "tmdbDiscover"; params: Record<string, string> }
   | { kind: LookupSourceKind; id: number; label?: string }
+  | { kind: "tmdbPerson"; id: number; label?: string; role?: string }
   | { kind: "watchProvider"; id: number; region?: string; label?: string }
   | { kind: "tmdbUserList"; url: string }
   | { kind: "traktList"; url: string }

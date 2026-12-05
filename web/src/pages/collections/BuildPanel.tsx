@@ -24,6 +24,8 @@ import { t, tn, tx } from "../../i18n";
 import { isPluginDescriptor, textOf, useRegistry } from "../../lib/extend";
 import {
   FIELDS,
+  paramField,
+  paramOptions,
   SORTS,
   newRule,
   newSourceFromDescriptor,
@@ -32,6 +34,7 @@ import {
   type SourceDescriptor,
 } from "../../lib/rules";
 import { AddonCatalogDrawer, type AddonCatalogChoice } from "./AddonCatalogDrawer";
+import { canonicalRating } from "../../lib/contentRatings";
 import { formatNumber } from "../../lib/format";
 import { RuleRow } from "./RuleRow";
 import { SourceEditor } from "./SourceEditor";
@@ -75,6 +78,7 @@ export function BuildPanel({
   previewTotal,
   previewCurrent,
   onIncludeEverything,
+  kidContext: viewerForKids,
 }: {
   spec: CollectionSpec;
   update: SpecUpdate;
@@ -85,6 +89,7 @@ export function BuildPanel({
   previewTotal?: number;
   previewCurrent?: boolean;
   onIncludeEverything?: () => void;
+  kidContext?: boolean;
 }) {
   const [ruleMenu, setRuleMenu] = useState<"rules" | "exclude" | null>(null);
   const hasFamilyGenre = spec.rules.some(
@@ -98,6 +103,16 @@ export function BuildPanel({
   const hasRatingRule = [...spec.rules, ...spec.exclude].some(
     (rule) => rule.field === "contentRating",
   );
+  const kidContext =
+    viewerForKids ||
+    hasFamilyGenre ||
+    spec.templateId?.startsWith("family-") ||
+    spec.rules.some(
+      (rule) =>
+        rule.field === "contentRating" &&
+        rule.op === "lte" &&
+        ["G", "PG"].includes(canonicalRating(String(rule.value))),
+    );
   const [addonCatalogs, setAddonCatalogs] = useState(false);
   const upcoming = spec.releaseMode === "upcoming" || spec.releaseMode === "mixed";
   const metadata = useAsync(metadataSources, []);
@@ -120,7 +135,7 @@ export function BuildPanel({
     const keep =
       (loneCatalog && d.id !== "catalog") || d.id.startsWith("ether-row:") || etherRow
         ? []
-        : spec.sources;
+        : spec.sources.filter((s) => d.id !== "titles" || s.kind !== "catalog");
     update({
       sources: [...keep, newSourceFromDescriptor(d, spec.mediaType, region)],
       ...(d.id.startsWith("ether-row:")
@@ -173,27 +188,21 @@ export function BuildPanel({
       onSelect: () => setAddonCatalogs(true),
     },
   ];
+  const personRoles = paramOptions(paramField(filmography, "role"));
   const ruleHelp = (field: RuleField) => (
     <>
-      {field === "person" && (
-        <p className="px-2 pt-1 text-xs text-fg-muted">
-          {t("Person matches any role, including acting, directing and writing.")}
-          {filmography && (
-            <>
-              {" "}
-              <button
-                type="button"
-                className="text-primary underline"
-                onClick={() => {
-                  if (!spec.sources.some((s) => s.kind === "tmdbPerson")) addSource(filmography);
-                  document.getElementById("sources-section")?.scrollIntoView({ block: "start" });
-                }}
-              >
-                {t("Use Person’s filmography to choose a role")}
-              </button>
-            </>
-          )}
-        </p>
+      {field === "person" && filmography && !tmdbUnavailable && (
+        <button
+          type="button"
+          className="px-2 pt-1 text-xs text-primary underline"
+          onClick={() => {
+            if (!spec.sources.some((source) => source.kind === "tmdbPerson"))
+              addSource(filmography);
+            document.getElementById("sources-section")?.scrollIntoView({ block: "start" });
+          }}
+        >
+          {t("Use Person’s filmography to choose a role")}
+        </button>
       )}
       {field === "popularity" && (
         <div className="space-y-1 px-2 pt-1 text-xs text-fg-muted">
@@ -319,7 +328,13 @@ export function BuildPanel({
           }
           actions={
             !upcoming && !(spec.builtIn && etherRow) ? (
-              <ActionMenu items={sourceItems} variant="outline" size="sm" label={t("Add source")}>
+              <ActionMenu
+                scrollable
+                items={sourceItems}
+                variant="outline"
+                size="sm"
+                label={t("Add source")}
+              >
                 <ListPlus size={14} /> {t("Add source")}
               </ActionMenu>
             ) : undefined
@@ -449,6 +464,8 @@ export function BuildPanel({
                   rule={r}
                   mediaType={spec.mediaType}
                   region={region}
+                  kidContext={kidContext}
+                  personRoles={personRoles}
                   onChange={(next) =>
                     setRules(
                       "rules",
@@ -516,6 +533,8 @@ export function BuildPanel({
                   rule={r}
                   mediaType={spec.mediaType}
                   region={region}
+                  kidContext={kidContext}
+                  personRoles={personRoles}
                   onChange={(next) =>
                     setRules(
                       "exclude",

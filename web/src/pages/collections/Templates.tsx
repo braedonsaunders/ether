@@ -49,7 +49,14 @@ function bundleSummary({ willCreate, willSkip }: CollectionTemplateBundlePreview
 
 export default function CollectionTemplates({ active = true }: { active?: boolean }) {
   const navigate = useNavigate();
-  const start = useLocation().state as { name?: string; draftKey?: string } | null;
+  const start = useLocation().state as {
+    name?: string;
+    draftKey?: string;
+    returnTo?: string;
+  } | null;
+  const templateContext: Record<string, string> = start?.returnTo
+    ? { returnTo: start.returnTo }
+    : {};
   const [describePrompt, setDescribePrompt] = useState<string | null>(null);
   const abandonStart = () => {
     if (start?.draftKey) clearDraft(start.draftKey);
@@ -61,17 +68,21 @@ export default function CollectionTemplates({ active = true }: { active?: boolea
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [bundlePreview, setBundlePreview] = useState<CollectionTemplateBundlePreview | null>(null);
-  const [templates, bundles] = catalogue.data ?? [[], []];
+  const [selectedTemplates, setSelectedTemplates] = useState<string[]>([]);
+  const [templates, rawBundles] = catalogue.data ?? [[], []];
+  const bundles = [...rawBundles].sort(
+    (a, b) => Number(a.category === "Library") - Number(b.category === "Library"),
+  );
+  const bundledIds = new Set(bundles.flatMap((bundle) => bundle.templateIds));
   const needle = query.trim().toLocaleLowerCase();
 
-  // Order categories in page-display order: bundled sections first (Movie
-  // genres, TV genres, TV networks, Movie studios), then More templates
-  // sections in catalogue order.
+  // Editorial sections and bundles come before the genre, network and studio bundles.
   const allById = new Map(templates.map((template) => [template.id, template]));
-  const knownCategories = new Set(templates.map((template) => template.category));
   const orderedCategories = [
     ...new Set([
-      ...bundles.map((bundle) => bundle.name).filter((name) => knownCategories.has(name)),
+      ...templates
+        .filter((template) => !bundledIds.has(template.id))
+        .map((template) => template.category),
       ...bundles.flatMap((bundle) =>
         bundle.templateIds
           .map((id) => allById.get(id)?.category)
@@ -99,7 +110,6 @@ export default function CollectionTemplates({ active = true }: { active?: boolea
       ),
   );
   const byId = new Map(matching.map((template) => [template.id, template]));
-  const bundledIds = new Set(bundles.flatMap((bundle) => bundle.templateIds));
   const more = new Map<string, CollectionTemplate[]>();
   for (const template of matching) {
     if (bundledIds.has(template.id)) continue;
@@ -109,7 +119,7 @@ export default function CollectionTemplates({ active = true }: { active?: boolea
   }
   const selected = selectedId ? byId.get(selectedId) : undefined;
 
-  const bundleAction = async (id: string, apply: boolean) => {
+  const bundleAction = async (id: string, apply: boolean, selection?: string[]) => {
     if (busy) return;
     if (!apply && bundlePreview?.bundle.id === id) {
       setBundlePreview(null);
@@ -120,17 +130,33 @@ export default function CollectionTemplates({ active = true }: { active?: boolea
       const preview = await api.previewTemplateBundle(id);
       if (!apply) {
         setBundlePreview(preview);
+        setSelectedTemplates(
+          preview.items.filter((item) => item.action === "create").map((item) => item.templateId),
+        );
         return;
       }
       if (
         !(await confirmDialog({
           title: t("Apply bundle"),
-          message: `${t(preview.bundle.name)}\n${bundleSummary(preview)}`,
+          message: `${t(preview.bundle.name)}\n${bundleSummary(
+            selection
+              ? {
+                  ...preview,
+                  willCreate: preview.items.filter(
+                    (item) => item.action === "create" && selection.includes(item.templateId),
+                  ).length,
+                  willSkip: preview.items.filter(
+                    (item) =>
+                      item.action === "skip_existing" && selection.includes(item.templateId),
+                  ).length,
+                }
+              : preview,
+          )}`,
           confirmLabel: t("Apply bundle"),
         }))
       )
         return;
-      const result = await api.applyTemplateBundle(id);
+      const result = await api.applyTemplateBundle(id, selection);
       toast.success(t("Template bundle applied"), {
         description: tn(
           result.createdCount,
@@ -139,7 +165,17 @@ export default function CollectionTemplates({ active = true }: { active?: boolea
           { skipped: result.skippedCount },
         ),
       });
-      if (bundlePreview?.bundle.id === id) setBundlePreview(await api.previewTemplateBundle(id));
+      if (bundlePreview?.bundle.id === id) {
+        const updated = await api.previewTemplateBundle(id);
+        setBundlePreview(updated);
+        setSelectedTemplates((previous) =>
+          previous.filter((templateId) =>
+            updated.items.some(
+              (item) => item.templateId === templateId && item.action === "create",
+            ),
+          ),
+        );
+      }
     } catch (error) {
       toast.error(t("That didn't work"), { description: errorMessage(error) });
     } finally {
@@ -248,6 +284,16 @@ export default function CollectionTemplates({ active = true }: { active?: boolea
             />
           ) : (
             <>
+              {more.size > 0 && (
+                <section className="space-y-5">
+                  {[...more].map(([group, cards]) => (
+                    <section key={group} className="space-y-3">
+                      <h2 className="text-lg font-semibold text-fg">{t(group)}</h2>
+                      <TemplateGrid templates={cards} onSelect={setSelectedId} />
+                    </section>
+                  ))}
+                </section>
+              )}
               {bundles.map((bundle) => {
                 const cards = bundle.templateIds.flatMap((id) => byId.get(id) ?? []);
                 if (!cards.length) return null;
@@ -276,10 +322,17 @@ export default function CollectionTemplates({ active = true }: { active?: boolea
                         </Button>
                         <Button
                           size="sm"
-                          disabled={busy}
-                          onClick={() => void bundleAction(bundle.id, true)}
+                          disabled={busy || (Boolean(preview) && selectedTemplates.length === 0)}
+                          onClick={() =>
+                            void bundleAction(
+                              bundle.id,
+                              true,
+                              preview ? selectedTemplates : undefined,
+                            )
+                          }
                         >
-                          <Plus size={14} /> {t("Apply bundle")}
+                          <Plus size={14} />{" "}
+                          {preview ? t("Add selected templates") : t("Apply bundle")}
                         </Button>
                       </div>
                     </div>
@@ -287,23 +340,37 @@ export default function CollectionTemplates({ active = true }: { active?: boolea
                       <div className="space-y-2 rounded-lg border border-border bg-surface p-3 text-xs">
                         <p className="font-medium text-fg">{bundleSummary(preview)}</p>
                         <ul className="max-h-36 space-y-1 overflow-y-auto">
-                          {preview.items
-                            .filter((item) => byId.has(item.templateId))
-                            .map((item) => (
-                              <li
-                                key={item.templateId}
-                                className="flex justify-between gap-2 text-fg-muted"
-                              >
-                                <span>{t(item.name)}</span>
-                                {item.action === "skip_existing" ? (
-                                  <span className="inline-flex shrink-0 items-center gap-1 text-success">
-                                    <Check size={11} /> {t("Added")}
-                                  </span>
-                                ) : (
-                                  <span className="shrink-0">{t("Will create")}</span>
-                                )}
-                              </li>
-                            ))}
+                          {preview.items.map((item) => (
+                            <li
+                              key={item.templateId}
+                              className="flex justify-between gap-2 text-fg-muted"
+                            >
+                              <label className="flex items-center gap-2">
+                                <input
+                                  type="checkbox"
+                                  className="accent-primary"
+                                  disabled={busy || item.action === "skip_existing"}
+                                  checked={selectedTemplates.includes(item.templateId)}
+                                  onChange={(event) => {
+                                    const checked = event.currentTarget.checked;
+                                    setSelectedTemplates((previous) =>
+                                      checked
+                                        ? [...previous, item.templateId]
+                                        : previous.filter((id) => id !== item.templateId),
+                                    );
+                                  }}
+                                />
+                                {t(item.name)}
+                              </label>
+                              {item.action === "skip_existing" ? (
+                                <span className="inline-flex shrink-0 items-center gap-1 text-success">
+                                  <Check size={11} /> {t("Added")}
+                                </span>
+                              ) : (
+                                <span className="shrink-0">{t("Will create")}</span>
+                              )}
+                            </li>
+                          ))}
                         </ul>
                       </div>
                     )}
@@ -311,17 +378,6 @@ export default function CollectionTemplates({ active = true }: { active?: boolea
                   </section>
                 );
               })}
-              {more.size > 0 && (
-                <section className="space-y-5">
-                  <h2 className="text-lg font-semibold text-fg">{t("More templates")}</h2>
-                  {[...more].map(([group, cards]) => (
-                    <section key={group} className="space-y-3">
-                      <h3 className="text-sm font-semibold text-fg-muted">{t(group)}</h3>
-                      <TemplateGrid templates={cards} onSelect={setSelectedId} />
-                    </section>
-                  ))}
-                </section>
-              )}
             </>
           )}
         </main>
@@ -350,7 +406,7 @@ export default function CollectionTemplates({ active = true }: { active?: boolea
                   onClick={() => {
                     setSelectedId(null);
                     abandonStart();
-                    navigate(newCollectionHref({ template: selected.id }), {
+                    navigate(newCollectionHref({ ...templateContext, template: selected.id }), {
                       state: { fromTemplates: true, name: start?.name },
                     });
                   }}
@@ -368,7 +424,7 @@ export default function CollectionTemplates({ active = true }: { active?: boolea
         onClose={() => setDescribePrompt(null)}
         onApply={(spec) => {
           abandonStart();
-          navigate(newCollectionHref(), {
+          navigate(newCollectionHref(templateContext), {
             state: {
               spec: { ...spec, name: start?.name?.trim() || spec.name },
               fromTemplates: true,

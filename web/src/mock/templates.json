@@ -5088,7 +5088,7 @@
           {
             "field": "genre",
             "op": "in",
-            "value": ["Talk", "News", "Reality", "Soap"]
+            "value": ["Animation", "Documentary", "Talk", "News", "Reality", "Soap"]
           }
         ],
         "sort": "rating",
@@ -5139,7 +5139,7 @@
           {
             "field": "genre",
             "op": "in",
-            "value": ["Animation", "Crime"]
+            "value": ["Animation", "Crime", "Documentary", "Talk", "News", "Reality", "Soap"]
           }
         ],
         "sort": "popularity",
@@ -5186,7 +5186,13 @@
             "value": 1000
           }
         ],
-        "exclude": [],
+        "exclude": [
+          {
+            "field": "genre",
+            "op": "in",
+            "value": ["Animation", "Documentary", "Talk", "News", "Reality", "Soap"]
+          }
+        ],
         "sort": "rating",
         "sortDesc": true,
         "limit": 100,

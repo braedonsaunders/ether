@@ -20,7 +20,7 @@ describe("Collection Studio editor", () => {
     const { fake } = renderApp("/collections/new?draft=test-upcoming");
     const name = await screen.findByLabelText("Collection name", {}, { timeout: 10000 });
     fireEvent.change(name, { target: { value: "Look Ahead" } });
-    fireEvent.click(screen.getByRole("button", { name: "Build it yourself" }));
+    fireEvent.click(screen.getByRole("button", { name: "Build with rules" }));
     expect(screen.queryByLabelText("Look ahead (days)")).toBeNull();
     fireEvent.click(screen.getByRole("radio", { name: "Upcoming" }));
     fireEvent.change(screen.getByLabelText("Look ahead (days)"), { target: { value: "45" } });
@@ -103,7 +103,7 @@ describe("Collection Studio editor", () => {
     const name = await screen.findByLabelText("Collection name", {}, WAIT);
     fireEvent.change(name, { target: { value: "Late-night thrillers" } });
 
-    fireEvent.click(screen.getByRole("button", { name: "Build it yourself" }));
+    fireEvent.click(screen.getByRole("button", { name: "Build with rules" }));
     fireEvent.click(screen.getByRole("button", { name: "Include everything" }));
     // The chosen catalogue preview arrives without any rules.
     await waitFor(() => expect(previewBodies(fake).length).toBeGreaterThan(0), WAIT);
@@ -173,7 +173,7 @@ describe("Collection Studio editor", () => {
   it("adds TV air-date rules and previews matching returning shows", async () => {
     const { fake } = renderApp("/collections/new?draft=air-rules");
     await screen.findByLabelText("Collection name", {}, WAIT);
-    fireEvent.click(screen.getByRole("button", { name: "Build it yourself" }));
+    fireEvent.click(screen.getByRole("button", { name: "Build with rules" }));
     fireEvent.click(screen.getByRole("radio", { name: "TV shows" }));
     fireEvent.click(screen.getByRole("button", { name: /Add rule/ }));
     fireEvent.click(await screen.findByRole("menuitem", { name: "Latest season premiere" }));
@@ -210,7 +210,7 @@ describe("Collection Studio editor", () => {
   it("sends each air-date sort and direction to the live preview", async () => {
     const { fake } = renderApp("/collections/new?draft=air-sort");
     await screen.findByLabelText("Collection name", {}, WAIT);
-    fireEvent.click(screen.getByRole("button", { name: "Build it yourself" }));
+    fireEvent.click(screen.getByRole("button", { name: "Build with rules" }));
     fireEvent.click(screen.getByRole("button", { name: "Include everything" }));
     for (const [label, sort] of [
       ["Latest aired episode", "latestEpisode"],
@@ -485,7 +485,7 @@ describe("Collection Studio gallery", () => {
   it("replaces Whole catalogue with hand-picked titles, removes the 50-item cap, and describes hand-picked collections accurately", async () => {
     const { fake } = renderApp("/collections/new?draft=test-handpick-2");
     await screen.findByLabelText("Collection name", {}, WAIT);
-    fireEvent.click(screen.getByRole("button", { name: "Build it yourself" }));
+    fireEvent.click(screen.getByRole("button", { name: "Build with rules" }));
     fireEvent.click(screen.getByRole("button", { name: /Add source/ }));
     fireEvent.click(await screen.findByRole("menuitem", { name: /Hand-picked/ }, WAIT));
     // Replacing the lone Whole catalogue switches sort to Your order ("source") and removes the 50-item cap.
@@ -537,10 +537,16 @@ describe("Collection Studio gallery", () => {
       .getAllByRole("menuitemradio")
       .map((item) => item.textContent);
     expect(optionLabels[0]).toMatch(/^All categories/);
-    expect(optionLabels[1]).toMatch(/^Movie genres/);
-    expect(optionLabels[2]).toMatch(/^TV genres/);
-    expect(optionLabels[3]).toMatch(/^TV networks/);
-    expect(optionLabels[4]).toMatch(/^Movie studios/);
+    const editorial = optionLabels.findIndex((label) => label?.match(/^TV\d/));
+    const movieGenres = optionLabels.findIndex((label) => label?.startsWith("Movie genres"));
+    expect(editorial).toBeGreaterThan(0);
+    expect(movieGenres).toBeGreaterThan(editorial);
+    expect(optionLabels.slice(movieGenres, movieGenres + 4)).toEqual([
+      expect.stringMatching(/^Movie genres/),
+      expect.stringMatching(/^TV genres/),
+      expect.stringMatching(/^TV networks/),
+      expect.stringMatching(/^Movie studios/),
+    ]);
 
     const mediaGroup = screen.getByRole("radiogroup", { name: "Media type" });
     fireEvent.click(within(mediaGroup).getByRole("radio", { name: "TV shows" }));

@@ -96,6 +96,7 @@ func (s *Service) evaluate(ctx context.Context, spIn core.CollectionSpec, opt ev
 	rules = splitPersonal(rules, &res.personal)
 	excludes = splitPersonal(excludes, &res.personalX)
 
+	core.ReportDescribeStage(ctx, "find")
 	snap, err := s.evaluationSnapshot(ctx, sp)
 	if err != nil {
 		return nil, fmt.Errorf("collections: catalogue index: %w", err)
@@ -205,6 +206,7 @@ func (s *Service) evaluate(ctx context.Context, spIn core.CollectionSpec, opt ev
 		}
 	}
 
+	core.ReportDescribeStage(ctx, "check")
 	if sp.ReleaseMode == "upcoming" || sp.ReleaseMode == "mixed" {
 		candidates := map[core.RatingKey]bool{}
 		for _, e := range snap.order {

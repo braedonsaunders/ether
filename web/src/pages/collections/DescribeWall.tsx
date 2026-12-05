@@ -46,15 +46,11 @@ function geometry({ width, height }: Size) {
 export function DescribeWall({
   spec,
   building,
-  examples,
-  onExample,
   onOpenTitle,
   onShowMore,
 }: {
   spec: CollectionSpec | null;
   building: boolean;
-  examples: readonly string[];
-  onExample: (text: string) => void;
   onOpenTitle: (key: string) => void;
   onShowMore: () => void;
 }) {
@@ -175,20 +171,6 @@ export function DescribeWall({
                       "Say it in plain words. Ether searches your catalogue and shows the posters as it goes. Nothing is saved until you choose.",
                     )}
               </p>
-              {building ? null : (
-                <div className="mt-4 flex flex-wrap justify-center gap-1.5">
-                  {examples.map((ex) => (
-                    <button
-                      key={ex}
-                      type="button"
-                      onClick={() => onExample(ex)}
-                      className="rounded-full border border-border px-2.5 py-1 text-xs text-fg-muted transition-colors hover:border-border-strong hover:text-fg"
-                    >
-                      {ex}
-                    </button>
-                  ))}
-                </div>
-              )}
             </div>
           </div>
         </div>
