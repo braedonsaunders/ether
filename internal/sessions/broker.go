@@ -2466,6 +2466,9 @@ func (b *Broker) Close(ctx context.Context) {
 		cancel()
 	}
 	b.historyOpenWG.Wait()
+	if b.historyDone != nil {
+		<-b.historyDone
+	}
 	b.autoSubtitleWG.Wait()
 	b.previewWG.Wait()
 	// Shutdown must still release sessions when its caller has already been
@@ -2477,17 +2480,6 @@ func (b *Broker) Close(ctx context.Context) {
 		case <-timelineDone:
 		case <-cleanupCtx.Done():
 		}
-	}
-	if b.historyDone != nil {
-		drainCtx, drainCancel := context.WithTimeout(cleanupCtx, 150*time.Millisecond)
-		select {
-		case <-b.historyDone:
-		case <-drainCtx.Done():
-			if b.deps.OnEventError != nil {
-				b.deps.OnEventError(errors.New("sessions: source history writer did not stop after cancellation"))
-			}
-		}
-		drainCancel()
 	}
 	if lazyCancel != nil {
 		lazyCancel()
