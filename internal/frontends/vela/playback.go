@@ -930,6 +930,39 @@ func (i *instance) command(w http.ResponseWriter, r *http.Request) {
 		paths := s.plan["paths"].([]object)
 		path := selectedPlaybackPath(s.plan, paths)
 		if path["transport"] == "hls" {
+			duration := s.media.Duration
+			if duration > time.Millisecond && pos >= duration-time.Millisecond && pos-duration <= time.Millisecond && !s.media.Estimated &&
+				s.titleID != "" && s.media.Video() != nil && !strings.HasPrefix(s.active.release.ID, "disc:") {
+				// End targets the duration itself. A restarted HLS stream has
+				// no playable frame beyond that position for the client to land on.
+				// Allow for rounding when the client sums playlist durations.
+				s.stopping = true
+				defer func() { s.stopping = false }()
+				var err error
+				if !s.stopPort(w, func() {
+					access := i.access(r, v)
+					err = i.host.Sessions.Report(r.Context(), access, id, frontend.Timeline{Position: duration, Duration: duration, State: "ended"})
+					if err == nil {
+						err = i.host.Sessions.Stop(r.Context(), access, id)
+					}
+				}) {
+					return
+				}
+				if err != nil {
+					fail(w, err, r)
+					return
+				}
+				s.seek++
+				s.position = duration
+				s.ended = time.Now()
+				s.clearDisconnectTimerLocked()
+				s.plan["state"] = "ended"
+				// Send the full plan so event-only clients see the new position
+				// and seek generation along with the terminal state.
+				s.publish("plan")
+				send(w, 200, s.plan)
+				return
+			}
 			var url string
 			var e error
 			cap := s.restartAdaptiveCap(path)
