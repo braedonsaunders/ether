@@ -422,3 +422,29 @@ func TestLibraryPageFillsWhenPreferredShelfLosesItsTitles(t *testing.T) {
 		t.Fatalf("want %d shelves including the alternate showcase, got %v", pageLength, got)
 	}
 }
+
+func TestKeepWholeStillClaimsTitlesForLaterRows(t *testing.T) {
+	cat := newFakeCatalog(testNow)
+	shared, extra := movieKey(0, 1), movieKey(0, 2)
+	first := testRow(KindTopRated, "toprated", items(cat, shared))
+	later := testRow(KindTrending, "trending", items(cat, shared, extra))
+	later.minItems = 1
+	fixed := prow(KindTopRated, core.PlacementPinned, 1)
+	fixed.Look.KeepWhole = true
+	page := rpage(core.PageHome, fixed, prow(KindTrending, core.PlacementAuto, 0))
+	rows := run(emptyModel(first, later), func(a *assembly) {
+		a.plan = compilePage(page, true, 1, nil)
+	})
+	row := rowByKind(rows, KindTrending)
+	if row == nil || len(row.Items) != 1 || row.Items[0].Key != extra {
+		t.Fatalf("trending row after keep-whole row: %+v", row)
+	}
+	page.Rows[1].Placement.Mode, page.Rows[1].Placement.Position = core.PlacementPinned, 2
+	later.items = items(cat, shared)
+	rows = run(emptyModel(first, later), func(a *assembly) {
+		a.plan = compilePage(page, true, 1, nil)
+	})
+	if row := rowByKind(rows, KindTrending); row != nil && !row.Hidden {
+		t.Fatalf("pinned generic row repeated a title from the keep-whole row: %+v", row)
+	}
+}

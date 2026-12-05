@@ -325,7 +325,8 @@ type Deps struct {
 	ActivityStats ActivityStats
 
 	// Collections backs /api/collections* (Collection Studio).
-	Collections CollectionStudio
+	Collections           CollectionStudio
+	CollectionViewerCount func(context.Context, *core.User, core.LibraryID, core.CollectionSpec) (int, error)
 	// AddonCatalogImports backs /api/collections/addon-imports*.
 	AddonCatalogImports AddonCatalogImporter
 	// CatalogHelper backs /api/catalog/*.

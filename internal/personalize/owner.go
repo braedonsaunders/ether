@@ -83,6 +83,7 @@ func (e *Engine) PreviewHome(ctx context.Context, user *core.User, hc core.HubCo
 	if e.extraHomeRows != nil {
 		p.Rows = append(p.Rows, rowsFromHubs(e.extraHomeRows(ctx, user, hc, sectionName(section), limit))...)
 	}
+	observe := core.ObserveSkippedRowTitles(ctx)
 	emptiedByRestrictions := map[string]bool{}
 	if e.opts.Allowed != nil {
 		kept := p.Rows[:0]
@@ -97,6 +98,8 @@ func (e *Engine) PreviewHome(ctx context.Context, user *core.User, hc core.HubCo
 					if reason, ok := row.ItemReasons[title.Key]; ok {
 						reasons[title.Key] = reason
 					}
+				} else if observe != nil {
+					observe(row.HubID, title, "restriction", "")
 				}
 			}
 			row.Items = items
@@ -122,7 +125,7 @@ func (e *Engine) PreviewHome(ctx context.Context, user *core.User, hc core.HubCo
 		def = e.opts.MaxSectionRows
 	}
 	pl := e.planFor(ctx, user.ID, e.sectionFor(section, hc))
-	p.Rows = arrangePage(e.applyEtherCollections(ctx, pl, user, hc, slices.Clone(p.Rows)), pl, user.ID, hc, pl.maxRows(hc.Device, def))
+	p.Rows = arrangePageWithSkips(e.applyEtherCollections(ctx, pl, user, hc, slices.Clone(p.Rows)), pl, user.ID, hc, pl.maxRows(hc.Device, def), observe)
 	p.Rows = e.appendAbsentPageRows(ctx, p.Rows, pl, user, hc, section, emptiedByRestrictions)
 	return &p, nil
 }
@@ -450,7 +453,7 @@ func (e *Engine) absentReason(ctx context.Context, pol *rule, hubID, kind string
 	case kind == KindFavorites:
 		return "no_favorites", "Viewer has no favorites"
 	case kind == KindUpNext:
-		return "no_in_progress", "No next episodes in progress for this viewer"
+		return "no_in_progress", "No next episodes are ready for this viewer"
 	case kind == KindFinishShow:
 		return "no_in_progress", "No stalled series in progress for this viewer"
 	case kind == KindTop10 && conf < top10Confidence:

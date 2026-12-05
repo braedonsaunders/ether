@@ -792,6 +792,10 @@ func (e *Engine) homeWithPolicy(ctx context.Context, user *core.User, hc core.Hu
 	}
 	layoutVer := e.layoutVersion()
 	pl := e.planFor(ctx, u.ID, e.sectionFor(section, hc))
+	observe := core.ObserveSkippedRowTitles(ctx)
+	if preview, ok := previewKey(ctx); !ok || preview != pl.key {
+		observe = nil
+	}
 	owner, ownerVer := e.ownerRows(ctx, &u, hc, section, pl, wait)
 	// Rows the page builds for itself (another window, chosen libraries,
 	// one row per library) join the owner rows: the same gates, dedupe and
@@ -807,7 +811,7 @@ func (e *Engine) homeWithPolicy(ctx context.Context, user *core.User, hc core.Hu
 	if section != "" && !hc.HomeScoped && pl.skipHome() {
 		lead = e.homeLeadFor(ctx, &u, hc, libraryCardWindow, wait, allow)
 	}
-	key := memoKey{user: u.ID, section: section, homeScoped: hc.HomeScoped, bucket: hc.Bucket(), day: day, hour: hc.Now.Hour(), limit: limit, model: m.version,
+	key := memoKey{user: u.ID, page: pl.key, section: section, homeScoped: hc.HomeScoped, bucket: hc.Bucket(), day: day, hour: hc.Now.Hour(), limit: limit, model: m.version,
 		layout: layoutVer, stats: stats.at.UnixNano(), owner: ownerVer, cw: progressSig(inprog), nextUp: nextUp.String(),
 		limits: u.MaxContentRating + "|" + fmt.Sprint(u.AllowedLibraries, u.IsOwner), intent: intentVer, tuning: tune.key(), exclusions: exclusionSig}
 	// A section is one library: same-type libraries never share an assembly.
@@ -927,7 +931,7 @@ func (e *Engine) homeWithPolicy(ctx context.Context, user *core.User, hc core.Hu
 	}
 	assemblyKinds := assembly{plan: pl, section: section}
 	etherSpecs := e.etherCandidateFilters(ctx, &assemblyKinds, m.rows, owner)
-	if ent, ok := e.memoGet(key); ok && !draft && len(etherSpecs) == 0 {
+	if ent, ok := e.memoGet(key); ok && !draft && observe == nil && len(etherSpecs) == 0 {
 		e.touchPresentation(key, m.generic)
 		p.Rows, p.HomeDeduped = ent.rows, ent.deduped
 		if libraryPage {
@@ -937,7 +941,7 @@ func (e *Engine) homeWithPolicy(ctx context.Context, user *core.User, hc core.Hu
 	}
 	a := &assembly{
 		minRow: max(e.opts.MinRowItems, 0), metadataRows: metadataRows,
-		hidden: hidden, excluded: excluded,
+		hidden: hidden, excluded: excluded, observe: observe,
 		plan:  pl,
 		model: m, user: u, hc: hc, section: section, limit: limit, owner: owner,
 		global: stats.global, arms: stats.users[u.ID], allowed: e.allowedFor(&u), explore: e.opts.Exploration, day: day,
@@ -969,14 +973,14 @@ func (e *Engine) homeWithPolicy(ctx context.Context, user *core.User, hc core.Hu
 	// Every row is assembled (the preview explains the ones the page cuts),
 	// but only the rows that survive the page length claim titles (fill).
 	a.maxRows = 100
-	a.rk = e.newRankPass(u, hc, section, draft) // learned ranker (ranker.go)
+	a.rk = e.newRankPass(u, hc, section, draft || observe != nil) // learned ranker (ranker.go)
 	p.Rows = e.assemblePage(a, key, draft || len(etherSpecs) > 0)
 	p.HomeDeduped = a.homeDeduped
 	a.rk.publishRows(p.Rows) // feature snapshots for the serve log (ranker.go)
 	for _, r := range p.Rows {
 		e.registerHub(r.HubID, r.Kind)
 	}
-	if !draft && len(etherSpecs) == 0 {
+	if !draft && observe == nil && len(etherSpecs) == 0 {
 		e.memoPut(key, memoEntry{rows: p.Rows, deduped: p.HomeDeduped})
 	}
 	if libraryPage {
@@ -1015,6 +1019,7 @@ func limitLibraryCards(rows []core.HomeRow, requested, assembled int) []core.Hom
 // new model, layout, statistics snapshot, owner rows or Continue Watching
 // change produces a new key, so entries never need invalidating.
 type memoKey struct {
+	page           core.PageKey
 	user           int64
 	section        core.MediaType
 	homeScoped     bool

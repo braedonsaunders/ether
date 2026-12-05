@@ -243,7 +243,23 @@ func (h *Handler) handlePutPage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p.Key, p.Revision = key, rev
-	if _, err := e.SavePage(r.Context(), p); err != nil {
+	if r.URL.Query().Has("variant") {
+		viewer, parseErr := strconv.ParseInt(r.URL.Query().Get("variant"), 10, 64)
+		if parseErr != nil || viewer < 0 {
+			writeValidationError(w, []FieldError{{Field: "variant", Message: "Choose Everyone or a viewer"}})
+			return
+		}
+		if scoped, ok := e.(interface {
+			SavePageVariant(context.Context, core.RowPage, int64) (core.RowPage, error)
+		}); ok {
+			_, err = scoped.SavePageVariant(r.Context(), p, viewer)
+		} else {
+			err = core.ErrNotAvailable
+		}
+	} else {
+		_, err = e.SavePage(r.Context(), p)
+	}
+	if err != nil {
 		writePageError(w, err)
 		return
 	}

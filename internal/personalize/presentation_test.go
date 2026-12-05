@@ -161,12 +161,12 @@ func TestPresentationDoesNotOverrideOrderedRows(t *testing.T) {
 	}
 }
 
-func TestPresentationVisitSeedIsStableUntilIdleOrNewClientSession(t *testing.T) {
+func TestPresentationSeedMatchesPreviewInTheSameTimeBucket(t *testing.T) {
 	now := testNow
 	e := &Engine{opts: Options{Now: func() time.Time { return now }}}
 	key := memoKey{user: 1}
 	makeA := func() *assembly {
-		return &assembly{model: emptyModel(), hc: hubContext(testNow, core.DeviceTV), user: core.User{ID: 1}}
+		return &assembly{model: emptyModel(), hc: hubContext(now, core.DeviceTV), user: core.User{ID: 1}}
 	}
 	a := makeA()
 	e.assemblePage(a, key, false)
@@ -179,11 +179,16 @@ func TestPresentationVisitSeedIsStableUntilIdleOrNewClientSession(t *testing.T) 
 	if a.visit != first {
 		t.Fatal("active browsing shuffled")
 	}
-	now = now.Add(presentationTTL + time.Second)
+	preview := makeA()
+	e.assemblePage(preview, key, true)
+	if preview.visit != first {
+		t.Fatal("preview and client sampled different rows")
+	}
+	now = now.Add(time.Hour)
 	a = makeA()
 	e.assemblePage(a, key, false)
 	if a.visit == first {
-		t.Fatal("idle visit did not rotate")
+		t.Fatal("next time bucket did not rotate")
 	}
 	first = a.visit
 	now = now.Add(time.Second)

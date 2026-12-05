@@ -300,6 +300,12 @@ func (a *App) buildAdmin() http.Handler {
 		ViewerDirectory: a.viewerDirectory,
 		Personalization: a.personalize,
 		Collections:     a.collections,
+		CollectionViewerCount: func(ctx context.Context, viewer *core.User, library core.LibraryID, sp core.CollectionSpec) (int, error) {
+			if a.frontends == nil || a.frontends.velaExperience == nil {
+				return 0, core.ErrNotAvailable
+			}
+			return a.frontends.velaExperience.Service.CollectionViewerCount(ctx, viewer, library, sp)
+		},
 		AddonCatalogImports: func() admin.AddonCatalogImporter {
 			if a.pluginsRT == nil || a.pluginsRT.catalogImports == nil {
 				return nil

@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -41,6 +43,13 @@ func (e *Engine) PreviewPage(ctx context.Context, viewer *core.User, key core.Pa
 	if count <= 0 {
 		count = 12
 	}
+	skipped := make(map[string][]core.SkippedRowTitle)
+	ctx = core.WithRowPreviewObserver(ctx, func(hub string, title core.Title, reason, earlier string) {
+		const maxSkippedPerRow = 100
+		if len(skipped[hub]) < maxSkippedPerRow {
+			skipped[hub] = append(skipped[hub], core.SkippedRowTitle{RatingKey: title.Key, Title: title.Title, Reason: reason, EarlierRowHubID: earlier})
+		}
+	})
 	rows, err := e.previewRows(ctx, user, hc, key, count)
 	if err != nil {
 		return nil, err
@@ -49,6 +58,20 @@ func (e *Engine) PreviewPage(ctx context.Context, viewer *core.User, key core.Pa
 	library, _, _ := key.Library()
 	libs := e.presentationLibraries(ctx)
 	out := &core.PagePreview{Rows: []core.HomeRow{}, GeneratedAt: e.now(), Context: hc}
+	skippedByRow := make(map[string][]core.SkippedRowTitle)
+	for _, hub := range slices.Sorted(maps.Keys(skipped)) {
+		titles := skipped[hub]
+		stem, _, _ := strings.Cut(hub, "@")
+		kind := hubKind(stem)
+		e.hubMu.RLock()
+		if registered := e.hubKinds[hub]; registered != "" {
+			kind = registered
+		}
+		e.hubMu.RUnlock()
+		if rule := pl.match(core.HomeRow{HubID: hub, Kind: kind}); rule != nil {
+			skippedByRow[rule.RowID] = append(skippedByRow[rule.RowID], titles...)
+		}
+	}
 
 	hasHistory := sync.OnceValue(func() bool {
 		if user.ID == 0 {
@@ -69,6 +92,11 @@ func (e *Engine) PreviewPage(ctx context.Context, viewer *core.User, key core.Pa
 		rows = append(e.featuredBannerRows(pl, user.ID, hc), rows...)
 	}
 	for _, r := range rows {
+		observed := skipped[r.HubID]
+		if len(observed) == 0 && r.Hidden && r.Library == 0 {
+			observed = skippedByRow[r.RowID]
+		}
+		r.SkippedTitles = mergeSkippedTitles(r, observed)
 		switch {
 		case !r.Hidden || r.HiddenCode == "page_full":
 			r.PageFull = r.Hidden
@@ -89,6 +117,17 @@ func (e *Engine) PreviewPage(ctx context.Context, viewer *core.User, key core.Pa
 			gate, _ := rr.hiddenReason(user.ID, hc)
 			switch {
 			case r.EmptyReason != "": // Shared assembly already recorded the cause.
+			case r.HiddenCode == "only_fixed":
+				r.EmptyReason = "not-now"
+			case len(r.SkippedTitles) > 0:
+				r.EmptyReason = "no-titles"
+				switch r.SkippedTitles[0].Reason {
+				case "watched":
+					r.HiddenCode, r.HiddenReason = "watched", "This viewer has already watched these titles"
+				case "restriction":
+					r.HiddenCode, r.HiddenReason = "restricted", "These titles are unavailable to this viewer"
+				}
+
 			case r.DuplicateOf != "":
 				r.EmptyReason = "duplicate"
 			case gate != "":
@@ -320,12 +359,20 @@ func (e *Engine) describeServedPage(ctx context.Context, user *core.User, key co
 	}
 	pl := e.planFor(ctx, user.ID, sectionOfKey(key))
 	shown := make(map[string]bool, len(served))
+	watchlists := visibleWatchlistCompanions(served)
 	for i := range served {
 		row := &served[i]
 		previous := byHub[row.HubID]
 		row.Why, row.Note, row.ItemReasons = previous.Why, previous.Note, previous.ItemReasons
-		if rule := pl.byRow[row.RowID]; rule != nil {
-			row.Look, row.Mode = rule.Look, rule.Mode
+		if len(row.SkippedTitles) == 0 {
+			row.SkippedTitles = previous.SkippedTitles
+		}
+		rule := pl.byRow[row.RowID]
+		if row.RowID == "" {
+			rule = matchPlacement(pl, *row, watchlists)
+		}
+		if rule != nil {
+			row.RowID, row.Look, row.Mode = rule.RowID, rule.Look, rule.Mode
 		}
 		if !row.Hidden {
 			row.Slot = i + 1
@@ -546,13 +593,14 @@ func (e *Engine) PageImpact(ctx context.Context, key core.PageKey, draft core.Ro
 	saved, _ := e.pageForContext(ctx, key)
 	shared := func(p core.RowPage) string {
 		p.Variants, p.Revision, p.UpdatedAt, p.Offered = nil, 0, time.Time{}, nil
+		p.ScopeRevisions, p.ScopeBaseRevision = nil, 0
 		b, _ := json.Marshal(p)
 		return string(b)
 	}
 	baseChanged := shared(saved) != shared(draft)
 	variant := func(p core.RowPage, viewer int64) string {
 		v := p.VariantFor(viewer)
-		if v == nil || len(v.Rows) == 0 && v.Length == nil {
+		if v == nil || len(v.Rows) == 0 && v.Length == nil && v.OnlyFixed == nil {
 			return ""
 		}
 		b, _ := json.Marshal(v)

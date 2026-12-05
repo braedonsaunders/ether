@@ -117,14 +117,15 @@ type HomeRow struct {
 	PreviewAs int64      `json:"previewAs,omitempty"`
 	PreviewAt *time.Time `json:"previewAt,omitempty"`
 	// Present is the presentation apps receive.
-	Present     RowPresentation      `json:"present"`
-	Title       string               `json:"title"`
-	Kind        string               `json:"kind"` // e.g. "because-you-watched", "collection:<id>"
-	Reason      string               `json:"reason"`
-	Score       float64              `json:"score"` // predicted engagement used for ordering
-	Source      string               `json:"source"`
-	Items       []Title              `json:"items"`
-	ItemReasons map[RatingKey]string `json:"itemReasons,omitempty"`
+	Present       RowPresentation      `json:"present"`
+	Title         string               `json:"title"`
+	Kind          string               `json:"kind"` // e.g. "because-you-watched", "collection:<id>"
+	Reason        string               `json:"reason"`
+	Score         float64              `json:"score"` // predicted engagement used for ordering
+	Source        string               `json:"source"`
+	Items         []Title              `json:"items"`
+	SkippedTitles []SkippedRowTitle    `json:"skippedTitles,omitempty"`
+	ItemReasons   map[RatingKey]string `json:"itemReasons,omitempty"`
 	// Hub is the row as handed to the front ends.
 	Hub Hub `json:"-"`
 }

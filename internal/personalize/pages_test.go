@@ -621,3 +621,59 @@ func TestPreviewListsServedRowsBeforeRowsCutByLength(t *testing.T) {
 		t.Fatalf("preview in served order = %+v", rows)
 	}
 }
+
+func TestScopedPageSavesPreserveOtherEdits(t *testing.T) {
+	h := newHarness(t, nil)
+	ctx := t.Context()
+	trending := prow(KindTrending, core.PlacementAuto, 0)
+	base := mustSavePage(t, h.e, rpage(core.PageHome, trending))
+	const viewer = 7
+	everyone := clonePage(base)
+	everyone.Rows[0].Name = "Trending this week"
+	kid := clonePage(base)
+	kid.Rows = append(kid.Rows, prow(KindContinue, core.PlacementPinned, 1))
+	kid.Rows[1].Placement.Audience = core.Audience{Mode: core.AudienceOnly, Viewers: []int64{viewer}}
+	onlyFixed := true
+	kid.Variants = []core.PageVariant{{Viewer: viewer, OnlyFixed: &onlyFixed}}
+	save := func(p core.RowPage, scope int64) core.RowPage {
+		t.Helper()
+		saved, err := h.e.SavePageVariant(ctx, p, scope)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return saved
+	}
+	save(kid, viewer)
+	merged := save(everyone, 0)
+	if merged.RowByID(trending.ID).Name != everyone.Rows[0].Name ||
+		merged.RowByID(kid.Rows[1].ID) == nil || !compilePage(merged, true, viewer, nil).onlyFixed() ||
+		compilePage(merged, true, viewer+1, nil).onlyFixed() {
+		t.Fatalf("scoped saves did not merge: %+v", merged)
+	}
+	if _, err := h.e.SavePageVariant(ctx, kid, viewer); !errors.Is(err, ErrPageConflict) {
+		t.Fatalf("stale save in the same scope returned %v", err)
+	}
+
+	laterKid := clonePage(merged)
+	laterKid.Variants[0].OnlyFixed = nil
+	laterEveryone := clonePage(merged)
+	laterEveryone.RowByID(trending.ID).Name = "Fresh picks"
+	save(laterEveryone, 0)
+	merged = save(laterKid, viewer)
+	if merged.RowByID(trending.ID).Name != "Fresh picks" || compilePage(merged, true, viewer, nil).onlyFixed() {
+		t.Fatalf("reverse-order scoped saves did not merge: %+v", merged)
+	}
+}
+
+func TestEmptyFixedRowCollapsesBeforeAutomaticRows(t *testing.T) {
+	page := rpage(libPage(2), prow(KindContinue, core.PlacementPinned, 1),
+		prow(KindTrending, core.PlacementAuto, 0), prow(KindUpNext, core.PlacementPinned, 3))
+	rows := []core.HomeRow{
+		pageServedRow("tv.trending@2", KindTrending, 12),
+		pageServedRow("tv.ondeck@2", KindUpNext, 1),
+	}
+	got := pageVisibleIDs(arrangePage(rows, compilePage(page, true, 1, nil), 1, hubContext(testNow, core.DeviceTV), 8))
+	if !slices.Equal(got, []string{"tv.ondeck@2", "tv.trending@2"}) {
+		t.Fatalf("page order = %v", got)
+	}
+}

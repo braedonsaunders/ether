@@ -168,6 +168,9 @@ func compilePage(p core.RowPage, saved bool, viewer int64, libs map[core.Library
 		libraries: libs}
 	v := p.VariantFor(viewer)
 	if v != nil {
+		if v.OnlyFixed != nil {
+			p.OnlyFixed = v.OnlyFixed
+		}
 		if v.Length != nil {
 			p.Length = *v.Length
 		}
@@ -184,6 +187,9 @@ func compilePage(p core.RowPage, saved bool, viewer int64, libs map[core.Library
 	for i := range p.Rows {
 		row := p.Rows[i]
 		look, place, layer := row.Look, row.Placement, core.RowLayerEveryone
+		if viewer > 0 && pageRowScope(row) == viewer {
+			layer = core.RowLayerViewer
+		}
 		if v != nil {
 			for _, o := range v.Rows {
 				if o.Row != row.ID {
@@ -371,6 +377,10 @@ func (pl *pagePlan) maxRows(device string, def int) int {
 		return n
 	}
 	return def
+}
+
+func (pl *pagePlan) onlyFixed() bool {
+	return pl != nil && pl.page.OnlyFixed != nil && *pl.page.OnlyFixed
 }
 
 // skipHome reports whether a library page keeps Home's titles off it.

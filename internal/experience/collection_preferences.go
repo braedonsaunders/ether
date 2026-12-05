@@ -3,6 +3,7 @@ package experience
 import (
 	"context"
 	"errors"
+	"strconv"
 	"strings"
 	"time"
 
@@ -158,6 +159,75 @@ func (s *Service) Collections(ctx context.Context, viewer *core.Viewer, _ core.D
 	}
 	start, end := sliceBounds(len(visible), q.Offset, q.Limit)
 	return frontend.CollectionPage{Items: visible[start:end], Total: len(visible)}, nil
+}
+
+// CollectionViewerCount reports the same visible count as the viewer's
+// Collections tab, without listing or counting other collections.
+func (s *Service) CollectionViewerCount(ctx context.Context, viewer *core.User, library core.LibraryID, spec core.CollectionSpec) (int, error) {
+	v, err := s.viewer(ctx, viewer)
+	if err != nil {
+		return 0, err
+	}
+	if !spec.BrowseInApps || !v.AllowsLibrary(library) {
+		return 0, nil
+	}
+	ctx = core.WithCatalogViewer(ctx, v)
+	lib, typ, err := s.browseLibraryScope(ctx, v, strconv.FormatInt(int64(library), 10))
+	if err != nil {
+		return 0, err
+	}
+	if lib.Source == core.LibraryPlugin || lib.Source == core.LibraryCollection && lib.CollectionID <= 0 {
+		return 0, nil
+	}
+	key, err := core.ParseRatingKey(spec.RatingKey)
+	if err != nil {
+		return 0, err
+	}
+	c := core.Collection{Key: key, Title: spec.Name, Type: core.MediaType(spec.MediaType),
+		Kind: "smart", ChildCount: spec.ItemCount, OwnerUserID: spec.OwnerUserID, Upcoming: spec.ReleaseMode == "upcoming"}
+	var stored *core.Library
+	if s.d.PluginLibraries != nil {
+		stored = &lib
+	}
+	if c.Type != typ || !s.d.Visibility.CollectionAllowed(v, &c) || c.OwnerUserID != 0 && c.OwnerUserID != v.ID {
+		return 0, nil
+	}
+	counter, err := s.ownedMemberBatchCounter(ctx, v, stored, typ)
+	if err != nil {
+		return 0, err
+	}
+	if id := ownedCountID(c); counter != nil && id != 0 {
+		counts, err := counter([]core.Collection{c})
+		if count := counts[id]; err != nil || count > 0 || stored != nil && filterHasLibraryScope(s.libraryBrowseFilter(ctx, v, *stored, core.Filter{})) {
+			return count, err
+		}
+	}
+	// The cheaper listing probe can use a source-reported total after
+	// checking its first visible title. Here the owner asked for the exact
+	// visible count of one collection, so filter its members if SQL cannot.
+	items, err := s.collectionItemsFor(ctx, v, c.Key, c.Upcoming)
+	if err != nil {
+		return 0, err
+	}
+	var allowed map[core.RatingKey]bool
+	var scoped bool
+	if stored != nil && stored.ID != core.LibraryMovies && stored.ID != core.LibraryShows && s.d.LibraryMembers != nil {
+		keys := make([]core.RatingKey, 0, len(items))
+		for _, item := range items {
+			keys = append(keys, item.Key)
+		}
+		allowed, _, scoped, err = s.d.LibraryMembers(ctx, stored.ID, keys)
+		if err != nil {
+			return 0, err
+		}
+	}
+	count := 0
+	for _, item := range items {
+		if item.Type == typ && (!scoped || allowed[item.Key]) {
+			count++
+		}
+	}
+	return count, nil
 }
 
 func (s *Service) viewCollections(ctx context.Context, v *core.User, q frontend.CollectionQuery) (frontend.CollectionPage, error) {

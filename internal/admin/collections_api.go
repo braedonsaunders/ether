@@ -110,7 +110,15 @@ func (h *Handler) collectionRoutes(mux *route.Mux, api func(string, http.Handler
 // collectionView is a spec plus browser-loadable artwork.
 type collectionView struct {
 	core.CollectionSpec
-	ArtworkURL string `json:"artworkUrl,omitempty"`
+	ArtworkURL   string                  `json:"artworkUrl,omitempty"`
+	VisibleCount *collectionVisibleCount `json:"visibleCount,omitempty"`
+}
+
+type collectionVisibleCount struct {
+	Viewer  int64          `json:"viewer"`
+	Name    string         `json:"name"`
+	Library core.LibraryID `json:"library"`
+	Count   int            `json:"count"`
 }
 
 func viewOf(s core.CollectionSpec) collectionView {
@@ -213,7 +221,42 @@ func (h *Handler) handleGetCollection(w http.ResponseWriter, r *http.Request) {
 		h.writeServiceError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, viewOf(*s))
+	view := viewOf(*s)
+	if raw := r.URL.Query().Get("viewer"); raw != "" {
+		id, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || id <= 0 {
+			writeValidationError(w, []FieldError{{Field: "viewer", Message: "Choose a viewer"}})
+			return
+		}
+		viewer, ok := h.previewViewer(w, r, id)
+		if !ok {
+			return
+		}
+		library := core.CanonicalLibraryForTitle(core.MediaType(s.MediaType))
+		if raw := r.URL.Query().Get("library"); raw != "" {
+			id, err := strconv.ParseInt(raw, 10, 64)
+			if err != nil || id <= 0 {
+				writeValidationError(w, []FieldError{{Field: "library", Message: "Choose a library"}})
+				return
+			}
+			library = core.LibraryID(id)
+		}
+		if h.deps.CollectionViewerCount == nil || library == 0 {
+			h.writeServiceError(w, core.ErrNotAvailable)
+			return
+		}
+		count, err := h.deps.CollectionViewerCount(r.Context(), viewer, library, *s)
+		if err != nil {
+			h.writeServiceError(w, err)
+			return
+		}
+		name := viewer.Title
+		if name == "" {
+			name = viewer.Username
+		}
+		view.VisibleCount = &collectionVisibleCount{Viewer: viewer.ID, Name: name, Library: library, Count: count}
+	}
+	writeJSON(w, http.StatusOK, view)
 }
 
 func (h *Handler) invalidateOwnerRows() {

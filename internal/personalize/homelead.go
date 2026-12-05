@@ -170,19 +170,21 @@ func (a *assembly) holdBackHomeLead(c *candRow, items []candItem) (kept, held []
 		return items, nil, false
 	}
 	thin, empty := max(c.minItems, 4), 2
-	if c.minItems <= 1 {
+	if c.minItems <= 1 || smallPersonalRow(c.kind) {
 		thin, empty = 1, 1 // rows that are fine with one title (new seasons)
 	}
 	if len(kept) < thin {
 		hubID := a.hubID(c)
-		if len(kept) < empty && !a.ownerPlaced(c, hubID) && !a.ownerAlways(c, hubID) {
+		if len(kept) < empty && !smallPersonalRow(c.kind) && !a.ownerPlaced(c, hubID) && !a.ownerAlways(c, hubID) {
 			// Nothing of its own to lead with: the page would only repeat
 			// the Home's row.
+			a.observeHomeOverlap(c, held)
 			return nil, nil, false
 		}
 		a.demoted[c] = true
 		return kept, held, true
 	}
+	a.observeHomeOverlap(c, held)
 	a.held[c] = visible
 	return kept, nil, false
 }
@@ -215,7 +217,8 @@ func (e *Engine) skipHomeUtilityTitles(ctx context.Context, user *core.User, hc 
 		return rows
 	}
 	hc.SectionID = 0
-	home, ok, err := e.opts.AppPageRows(ctx, user, core.PageHome, hc, libraryCardWindow)
+	observe := core.ObserveSkippedRowTitles(ctx)
+	home, ok, err := e.opts.AppPageRows(core.WithRowPreviewObserver(ctx, nil), user, core.PageHome, hc, libraryCardWindow)
 	if !ok || err != nil {
 		return rows
 	}
@@ -238,7 +241,12 @@ func (e *Engine) skipHomeUtilityTitles(ctx context.Context, user *core.User, hc 
 		if (row.Kind != KindContinue && row.Kind != KindRecentlyAdded) || len(row.Items) == 0 {
 			continue
 		}
-		kept := slices.DeleteFunc(slices.Clone(row.Items), func(t core.Title) bool { return keys[t.Key] })
+		kept := slices.DeleteFunc(slices.Clone(row.Items), func(t core.Title) bool {
+			if keys[t.Key] && observe != nil {
+				observe(row.HubID, t, "home_overlap", "")
+			}
+			return keys[t.Key]
+		})
 		if len(kept) == len(row.Items) {
 			continue
 		}

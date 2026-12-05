@@ -116,7 +116,7 @@ var kinds = []kindInfo{
 	{kind: KindContinue, title: "Continue Watching", description: "Titles the viewer is part-way through. Pin, schedule or hide this row with Home policies.",
 		prior: 0.30, slug: "continue", context: "continue", source: core.RowSourcePlex, surfaces: onHome, group: groupPlex},
 	{kind: KindUpNext, title: "Up Next", description: "The next episode of shows the viewer recently finished an episode of.",
-		prior: 0.22, slug: "ondeck", context: "ondeck", surfaces: onHome, fits: fitsShows, group: groupPicks},
+		prior: 0.22, slug: "ondeck", context: "ondeck", surfaces: map[string]float64{surfHome: 1, surfShows: 1}, fits: fitsShows, group: groupPicks},
 	{kind: KindTop10, title: "Top 10 for You", description: extend.T("Ten titles that best match what the viewer likes right now.").Source,
 		prior: 0.11, slug: "top10", context: "toppicks", surfaces: everywhere, group: groupPicks},
 	{kind: KindTop10Today, title: "Top 10 Today", description: extend.T("Ten titles based on current trends, ratings and what viewers on this server watch.").Source,

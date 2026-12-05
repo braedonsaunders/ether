@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"reflect"
 	"slices"
 	"sort"
 	"strconv"
@@ -86,7 +88,9 @@ func (s *sqlStore) loadPages(ctx context.Context) (map[core.PageKey]core.RowPage
 			continue
 		}
 		p, _ = splitAvailabilityRows(p)
-		p.NormalizePins()
+		if len(p.ScopeRevisions) == 0 {
+			p.NormalizePins()
+		}
 		out[p.Key] = p
 	}
 	return out, rows.Err()
@@ -174,15 +178,50 @@ func (e *Engine) Page(ctx context.Context, key core.PageKey) (core.RowPage, bool
 func (e *Engine) SavePage(ctx context.Context, p core.RowPage) (core.RowPage, error) {
 	e.saveMu.Lock()
 	defer e.saveMu.Unlock()
+	return e.savePage(ctx, p, nil)
+}
+
+// SavePageVariant merges one edit scope under the same lock as whole-page saves.
+func (e *Engine) SavePageVariant(ctx context.Context, p core.RowPage, viewer int64) (core.RowPage, error) {
+	e.saveMu.Lock()
+	defer e.saveMu.Unlock()
+	return e.savePage(ctx, p, &viewer)
+}
+
+func (e *Engine) savePage(ctx context.Context, p core.RowPage, scope *int64) (core.RowPage, error) {
+	cur, saved := e.Page(ctx, p.Key)
+	if scope == nil {
+		if cur.Revision != p.Revision {
+			return p, ErrPageConflict
+		}
+		p.ScopeRevisions = nil
+		p.ScopeBaseRevision = cur.Revision + 1
+	} else {
+		if !saved {
+			cur = e.editableDefaultPage(ctx, cur)
+		}
+		var err error
+		p, err = mergePageVariant(cur, p, *scope)
+		if err != nil {
+			return p, err
+		}
+	}
 	p, err := e.NormalizePage(ctx, p)
 	if err != nil {
 		return p, err
 	}
-	e.mu.Lock()
-	cur, had := e.pages[p.Key]
-	e.mu.Unlock()
-	if had && cur.Revision != p.Revision || !had && p.Revision != 0 {
-		return p, ErrPageConflict
+	if scope != nil && *scope > 0 {
+		oldRows := make(map[string]core.RowPlacement, len(cur.Rows))
+		for _, row := range cur.Rows {
+			if pageRowScope(row) != *scope {
+				oldRows[row.ID] = row.Placement
+			}
+		}
+		for i := range p.Rows {
+			if placement, ok := oldRows[p.Rows[i].ID]; ok {
+				p.Rows[i].Placement = placement
+			}
+		}
 	}
 	for _, row := range p.Rows {
 		if row.Source.Kind == SourceCollection {
@@ -207,6 +246,108 @@ func (e *Engine) SavePage(ctx context.Context, p core.RowPage) (core.RowPage, er
 	e.mu.Unlock()
 	e.notify("layout")
 	return clonePage(p), nil
+}
+
+// Rows added in the viewer editor carry an audience of exactly that viewer.
+func pageRowScope(r core.Row) int64 {
+	a := r.Placement.Audience
+	if a.Mode == core.AudienceOnly && len(a.Viewers) == 1 {
+		return a.Viewers[0]
+	}
+	return 0
+}
+
+func mergePageVariant(cur, draft core.RowPage, viewer int64) (core.RowPage, error) {
+	base := cur.ScopeBaseRevision
+	latest := base
+	for _, revision := range cur.ScopeRevisions {
+		latest = max(latest, revision)
+	}
+	if latest != cur.Revision {
+		base = cur.Revision // Legacy documents and writes outside the scoped API.
+	}
+	match := draft.Revision
+	if match > cur.Revision || match < max(base, cur.ScopeRevisions[viewer]) {
+		return draft, ErrPageConflict
+	}
+	revisions := maps.Clone(cur.ScopeRevisions)
+	if revisions == nil {
+		revisions = make(map[int64]int64)
+	}
+	revisions[viewer] = cur.Revision + 1
+
+	p := cur
+	if viewer == 0 {
+		p.Length, p.Tuning, p.SkipHome, p.OnlyFixed = draft.Length, draft.Tuning, draft.SkipHome, draft.OnlyFixed
+	}
+	p.Rows = make([]core.Row, 0, len(cur.Rows)+len(draft.Rows))
+	incoming := make(map[string]core.Row, len(draft.Rows))
+	for _, row := range draft.Rows {
+		if row.ID != "" {
+			incoming[row.ID] = row
+		}
+	}
+	current := make(map[string]core.Row, len(cur.Rows))
+	for _, row := range cur.Rows {
+		current[row.ID] = row
+	}
+	if viewer > 0 {
+		for _, row := range draft.Rows {
+			if pageRowScope(row) != viewer {
+				continue
+			}
+			if old, found := current[row.ID]; found && pageRowScope(old) != viewer {
+				continue
+			}
+			p.Rows = append(p.Rows, row)
+		}
+		for _, row := range cur.Rows {
+			if pageRowScope(row) != viewer {
+				p.Rows = append(p.Rows, row)
+			}
+		}
+	} else {
+		for _, row := range draft.Rows {
+			to := pageRowScope(row)
+			from := pageRowScope(current[row.ID])
+			if cur.ScopeRevisions[to] > match || cur.ScopeRevisions[from] > match {
+				continue
+			}
+			p.Rows = append(p.Rows, row)
+			if !reflect.DeepEqual(current[row.ID], row) {
+				revisions[to], revisions[from] = cur.Revision+1, cur.Revision+1
+			}
+		}
+		for _, row := range cur.Rows {
+			from := pageRowScope(row)
+			to := pageRowScope(incoming[row.ID])
+			if cur.ScopeRevisions[from] > match || cur.ScopeRevisions[to] > match {
+				p.Rows = append(p.Rows, row)
+			} else if _, found := incoming[row.ID]; !found {
+				revisions[from] = cur.Revision + 1
+			}
+		}
+	}
+	p.Variants = slices.DeleteFunc(slices.Clone(cur.Variants), func(v core.PageVariant) bool { return viewer > 0 && v.Viewer == viewer })
+	if v := draft.VariantFor(viewer); v != nil {
+		p.Variants = append(p.Variants, *v)
+	}
+	// A concurrent shared edit can remove a row referenced by a viewer draft.
+	// Preserve every override that still has a row (or binds to a runtime hub).
+	rowIDs := make(map[string]bool, len(p.Rows))
+	for _, row := range p.Rows {
+		rowIDs[row.ID] = true
+	}
+	for i := range p.Variants {
+		v := &p.Variants[i]
+		v.Rows = slices.DeleteFunc(slices.Clone(v.Rows), func(o core.RowOverride) bool {
+			_, known := incoming[o.Row]
+			_, existed := current[o.Row]
+			return o.Row != "" && !rowIDs[o.Row] && (known || existed)
+		})
+	}
+	p.ScopeRevisions, p.ScopeBaseRevision = revisions, base
+	return p, nil
 }
 
 // ResetPage deletes a saved page; the seeded default applies again.

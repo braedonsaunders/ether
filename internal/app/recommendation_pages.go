@@ -250,6 +250,7 @@ func (a *App) recommendationAppRows(ctx context.Context, viewer *core.User, key 
 	if id, tab, ok := key.Library(); ok {
 		req.Placement = frontend.PlacementLibrary
 		req.ViewID = strconv.Itoa(int(id))
+		req.Tab = tab
 		for _, lib := range a.pageLibraries(ctx) {
 			if lib.ID == id && lib.Plugin != "" {
 				pluginTab = tab

@@ -26,6 +26,66 @@ type arrangeCandidate struct {
 // arrangePage arranges rows under a page plan. def is the length when the
 // owner set none.
 func arrangePage(rows []core.HomeRow, pl *pagePlan, user int64, hc core.HubContext, def int) []core.HomeRow {
+	return arrangePageWithSkips(rows, pl, user, hc, def, nil)
+}
+
+func arrangePageWithSkips(rows []core.HomeRow, pl *pagePlan, user int64, hc core.HubContext, def int, observe core.RowPreviewObserver) []core.HomeRow {
+	out := arrangePageRows(rows, pl, user, hc, def)
+	var continuing map[core.RatingKey]string
+	for _, row := range out {
+		if row.Hidden || row.Kind != KindContinue || len(row.Items) == 0 {
+			continue
+		}
+		if continuing == nil {
+			continuing = make(map[core.RatingKey]string, len(row.Items))
+		}
+		for _, item := range row.Items {
+			continuing[progressShowKey(item)] = row.HubID
+		}
+	}
+	if len(continuing) == 0 {
+		return out
+	}
+	var filtered []core.HomeRow
+	for i, row := range rows {
+		if row.Kind != KindUpNext || len(row.Items) == 0 {
+			continue
+		}
+		items := slices.DeleteFunc(slices.Clone(row.Items), func(item core.Title) bool {
+			hub := continuing[progressShowKey(item)]
+			if hub != "" && observe != nil {
+				observe(row.HubID, item, "earlier_row", hub)
+			}
+			return hub != ""
+		})
+		if len(items) == len(row.Items) {
+			continue
+		}
+		if len(items) == 0 {
+			row.EmptyReason, row.HiddenCode = "duplicate", "duplicate"
+			row.HiddenReason = "These shows are already in Continue Watching"
+		}
+		row.Items, row.Hub.Items, row.Hub.ItemCount = items, items, len(items)
+		row.Hub.CollectionEdited = true
+		if filtered == nil {
+			filtered = slices.Clone(rows)
+		}
+		filtered[i] = row
+	}
+	if filtered == nil {
+		return out
+	}
+	return arrangePageRows(filtered, pl, user, hc, def)
+}
+
+func progressShowKey(item core.Title) core.RatingKey {
+	if item.ShowKey != 0 {
+		return item.ShowKey
+	}
+	return tasteKey(item.Key)
+}
+
+func arrangePageRows(rows []core.HomeRow, pl *pagePlan, user int64, hc core.HubContext, def int) []core.HomeRow {
 	maxRows := pl.maxRows(hc.Device, def)
 	if maxRows <= 0 {
 		maxRows = 14
@@ -57,6 +117,11 @@ func arrangePage(rows []core.HomeRow, pl *pagePlan, user int64, hc core.HubConte
 		if code, why := p.hiddenReason(user, hc); why != "" {
 			row.Hidden, row.HiddenCode, row.HiddenReason = true, code, why
 			row.EmptyReason, row.EmptyCount, row.MinimumCount = "", 0, 0
+			hidden = append(hidden, row)
+			continue
+		}
+		if pl.onlyFixed() && p.Mode != core.PlacementPinned {
+			row.Hidden, row.HiddenCode, row.HiddenReason = true, "only_fixed", "This page only shows fixed rows"
 			hidden = append(hidden, row)
 			continue
 		}
@@ -246,25 +311,44 @@ func compactMissingPins(pl *pagePlan, pool []arrangeCandidate) {
 		return
 	}
 	present := map[int]bool{}
-	for _, c := range pool {
+	var pins []int
+	last := 0
+	for i, c := range pool {
 		if c.explicitAlways && c.p.Slot > 0 {
+			pins = append(pins, i)
 			present[c.p.Slot] = true
+			last = max(last, c.p.Slot)
 		}
 	}
-	gaps := missingPinSlots(pl, present)
-	for i, c := range pool {
-		if !c.explicitAlways || c.p.Slot <= 1 {
-			continue
+	if !missingPinBefore(pl, present, last) {
+		return
+	}
+	slices.SortStableFunc(pins, func(a, b int) int {
+		left, right := pool[a].p, pool[b].p
+		if left.Slot != right.Slot {
+			return left.Slot - right.Slot
 		}
-		p := *c.p
-		p.Slot = compactPinSlot(c.p.Slot, gaps)
+		if left.Layer == right.Layer || left.Layer != core.RowLayerViewer && right.Layer != core.RowLayerViewer {
+			return 0
+		}
+		if left.Layer == core.RowLayerViewer {
+			return -1
+		}
+		return 1
+	})
+	slots := make(map[string]int, len(pins))
+	for _, i := range pins {
+		p := *pool[i].p
+		if slots[p.Row] == 0 {
+			slots[p.Row] = len(slots) + 1
+		}
+		p.Slot = slots[p.Row]
 		pool[i].p = &p
 	}
 }
 
 // A configured fixed spot only takes space when its row can show.
-func missingPinSlots(pl *pagePlan, present map[int]bool) []int {
-	var gaps []int
+func missingPinBefore(pl *pagePlan, present map[int]bool, last int) bool {
 	for _, p := range pl.rules {
 		slot := p.Slot
 		switch {
@@ -274,22 +358,11 @@ func missingPinSlots(pl *pagePlan, present map[int]bool) []int {
 		default:
 			continue
 		}
-		if slot > 0 && !present[slot] {
-			gaps = append(gaps, slot)
-			present[slot] = true // Count a shared slot once.
+		if slot > 0 && slot < last && !present[slot] {
+			return true
 		}
 	}
-	return gaps
-}
-
-func compactPinSlot(slot int, gaps []int) int {
-	at := slot
-	for _, gap := range gaps {
-		if gap < slot {
-			at--
-		}
-	}
-	return at
+	return false
 }
 
 // A split watchlist occupies two slots only when both shelves have titles.
@@ -349,10 +422,16 @@ func pinToPositions(rows []core.HomeRow, pl *pagePlan) []core.HomeRow {
 	for _, p := range pins {
 		present[p.at] = true
 	}
-	gaps := missingPinSlots(pl, present)
-	for _, p := range pins {
-		at := min(compactPinSlot(p.at, gaps)-1, len(rest))
+	compact := missingPinBefore(pl, present, pins[len(pins)-1].at)
+	next := 0
+	for i, p := range pins {
+		slot := p.at - 1
+		if compact {
+			slot = i
+		}
+		at := min(max(slot, next), len(rest))
 		rest = append(rest[:at], append([]core.HomeRow{p.row}, rest[at:]...)...)
+		next = at + 1
 	}
 	return rest
 }
@@ -631,10 +710,10 @@ func (e *Engine) finalizeHomeRowsWithDefault(ctx context.Context, user *core.Use
 	rows = e.applyEtherCollections(ctx, pl, user, hc, kept)
 	rows = e.skipHomeUtilityTitles(ctx, user, hc, pl, rows)
 	out := []core.HomeRow{}
-	for _, row := range arrangePage(rows, pl, user.ID, hc, def) {
+	for _, row := range arrangePageWithSkips(rows, pl, user.ID, hc, def, core.ObserveSkippedRowTitles(ctx)) {
 		if !row.Hidden {
 			out = append(out, row)
-		} else if diagnostics, ok := ctx.Value(pageDiagnosticsKey{}).(*[]core.HomeRow); ok && pl.key != core.PageHome && row.EmptyReason != "" {
+		} else if diagnostics, ok := ctx.Value(pageDiagnosticsKey{}).(*[]core.HomeRow); ok && row.EmptyReason != "" {
 			*diagnostics = append(*diagnostics, row)
 		}
 	}
@@ -805,7 +884,7 @@ func (e *Engine) withSurfaceRows(ctx context.Context, rows []core.HomeRow, pl *p
 		byKey[s.Plugin+":"+s.ID] = s
 	}
 	for _, r := range pl.rules {
-		if r.Source != SourceSurface || r.row == nil || !r.active(user, hc) {
+		if r.Source != SourceSurface || r.row == nil || !r.active(user, hc) || pl.onlyFixed() && r.Mode != core.PlacementPinned {
 			continue
 		}
 		key := r.row.Source.Param("surface", "")

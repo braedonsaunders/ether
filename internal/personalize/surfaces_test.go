@@ -357,7 +357,7 @@ func TestSurvivorsReserveSectionFrontEndRows(t *testing.T) {
 		sel = append(sel, &rankedRow{c: c, items: c.items, hubID: "movie." + kind})
 	}
 	got := a.survivors(sel)
-	if len(got) != 2 || !got[sel[0]] || !got[sel[1]] {
+	if len(got) != 2 || got[sel[0]] == 0 || got[sel[1]] == 0 {
 		t.Fatalf("Continue Watching and Recently Added take two of four slots: %v", got)
 	}
 }

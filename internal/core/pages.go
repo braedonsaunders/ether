@@ -57,6 +57,8 @@ type RowPage struct {
 
 	// Length is how many rows the page grows to.
 	Length PageLength `json:"length"`
+	// OnlyFixed limits the page to fixed rows.
+	OnlyFixed *bool `json:"onlyFixed,omitempty"`
 	// Tuning shapes how Ether chooses rows and titles.
 	Tuning *PageTuning `json:"tuning,omitempty"`
 	// SkipHome keeps titles the viewer's Home leads with off a library
@@ -69,6 +71,10 @@ type RowPage struct {
 	// Offered lists plugin sources (surfaces, a new plugin library's shelves)
 	// already added once, so an owner's later removal sticks.
 	Offered []string `json:"offered,omitempty"`
+	// ScopeRevisions records the last save of each independently edited variant.
+	ScopeRevisions map[int64]int64 `json:"scopeRevisions,omitempty"`
+	// ScopeBaseRevision is the last whole-page write.
+	ScopeBaseRevision int64 `json:"scopeBaseRevision,omitempty"`
 	// Revision increments on every save (optimistic concurrency).
 	Revision  int64     `json:"revision"`
 	UpdatedAt time.Time `json:"updatedAt,omitempty"`
@@ -250,9 +256,10 @@ func (a Audience) Includes(viewer int64) bool {
 // PageVariant is "changes just for <viewer>": Look and Placement overrides
 // of rows on the page, and optionally the viewer's own length.
 type PageVariant struct {
-	Viewer int64         `json:"viewer"`
-	Length *PageLength   `json:"length,omitempty"`
-	Rows   []RowOverride `json:"rows"`
+	Viewer    int64         `json:"viewer"`
+	Length    *PageLength   `json:"length,omitempty"`
+	OnlyFixed *bool         `json:"onlyFixed,omitempty"`
+	Rows      []RowOverride `json:"rows"`
 }
 
 // RowOverride replaces a row's Look and/or Placement for one viewer.
