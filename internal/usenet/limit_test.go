@@ -181,19 +181,28 @@ func TestDelayedLimitRefusalUsesWavePeak(t *testing.T) {
 func TestTeardownGraceRetriesRefusal(t *testing.T) {
 	const grace = time.Second
 	run := func(t *testing.T, closeAge time.Duration) (ProviderStats, error) {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		bodyCtx, cancelBody := context.WithCancel(ctx)
+		defer cancelBody()
 		teardown := make(chan func())
+		finishCommand := make(chan struct{})
 		s := nntptest.Start(t, nntptest.Options{MaxConns: 1, TeardownGate: teardown})
 		addSeg(t, s, "a@x", []byte("alpha"))
-		ctx, cancel := context.WithCancel(t.Context())
-		defer cancel()
 		s.SetFault(func(cmd, arg string) nntptest.Fault {
 			if cmd == "BODY" && arg == "cancel@x" {
-				cancel()
+				// Keep the command pending as cancellation reaches the worker.
+				// An earlier server EOF could start a stale-socket replay.
+				cancelBody()
+				select {
+				case <-finishCommand:
+				case <-ctx.Done():
+				}
 				return nntptest.Fault{Drop: true}
 			}
 			return nntptest.Fault{}
 		})
-		var dials atomic.Int32
+		var releaseSlot func()
 		var elapsed atomic.Int64
 		start := time.Unix(1, 0)
 		f := newFetcher(t, []config.UsenetProvider{s.Provider("p", 1)}, Options{
@@ -205,32 +214,34 @@ func TestTeardownGraceRetriesRefusal(t *testing.T) {
 				refusalPause:  time.Nanosecond,
 			},
 			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-				switch dials.Add(1) {
-				case 2:
-					// Checkout has waited for the local close to finish.
-					elapsed.Store(int64(closeAge))
-				case 3:
-					// Release the server's slot after it refused the redial.
-					select {
-					case release := <-teardown:
-						release()
-					case <-ctx.Done():
-						return nil, ctx.Err()
-					}
+				// Keep the old slot held until the server actually refuses a dial.
+				if releaseSlot != nil && s.Stats().Rejected == 1 {
+					releaseSlot()
+					releaseSlot = nil
 				}
 				var d net.Dialer
 				return d.DialContext(ctx, network, addr)
 			},
 		})
-		if _, err := f.Body(t.Context(), "a@x", nil, core.PriorityLive); err != nil {
+		f.live.policy.off = true
+		if _, err := f.Body(ctx, "a@x", nil, core.PriorityLive); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := f.Body(ctx, "cancel@x", nil, core.PriorityLive); !errors.Is(err, context.Canceled) {
+		if _, err := f.Body(bodyCtx, "cancel@x", nil, core.PriorityLive); !errors.Is(err, context.Canceled) {
 			t.Fatalf("cancelled fetch: %v", err)
 		}
-		_, err := f.Body(t.Context(), "a@x", nil, core.PriorityLive)
+		// The waiter can return before the BODY worker discards its socket.
+		poolFor(t, f, "p").bodyWG.Wait()
+		close(finishCommand)
+		select {
+		case releaseSlot = <-teardown:
+		case <-ctx.Done():
+			t.Fatalf("waiting for server to hold the closed slot: %v", ctx.Err())
+		}
+		elapsed.Store(int64(closeAge))
+		_, err := f.Body(ctx, "a@x", nil, core.PriorityLive)
 		if got := s.Stats().Rejected; got != 1 {
-			t.Fatalf("server refused %d dials, want 1", got)
+			t.Fatalf("server refused %d dials, want 1 (redial error: %v)", got, err)
 		}
 		return statsFor(f, "p"), err
 	}
