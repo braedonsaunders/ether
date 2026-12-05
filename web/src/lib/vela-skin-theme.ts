@@ -73,9 +73,14 @@ export function chooseSkin(appearance: Appearance | null, stored: string): strin
 }
 
 function swatchList(v: unknown): string[] | null {
-  if (!Array.isArray(v)) return null;
-  const out = v.filter((c): c is string => typeof c === "string" && COLOUR.test(c));
-  return out.length >= 3 ? out.slice(0, 3) : null;
+  // Background, text, accent, in that order. The server accepts other CSS
+  // colour spellings in a skin ("rgb(...)", named colours), so a list whose
+  // first three entries are not all #rrggbb is not used at all: dropping just
+  // the unparsable entries would shift the remaining colours into the wrong
+  // roles.
+  if (!Array.isArray(v) || v.length < 3) return null;
+  const out = v.slice(0, 3);
+  return out.every((c): c is string => typeof c === "string" && COLOUR.test(c)) ? out : null;
 }
 
 /** The swatches of skin id from the installed skins, the release catalog, or the built-ins. */
@@ -95,18 +100,14 @@ export function skinSwatches(
   return BUILTIN_SWATCHES[id] ?? null;
 }
 
-function rgb(hex: string): RGB {
-  const n = parseInt(hex.slice(1, 7), 16);
+function rgb(hex: string, fallback: string): RGB {
+  const n = parseInt((COLOUR.test(hex) ? hex : fallback).slice(1, 7), 16);
   return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
 }
 
 function mix(a: RGB, b: RGB, t: number): RGB {
-  const at = (c: RGB, d: RGB) => Math.round(c[0] + (d[0] - c[0]) * t);
-  return [
-    at(a, b),
-    at([a[1], a[2], a[0]], [b[1], b[2], b[0]]),
-    at([a[2], a[0], a[1]], [b[2], b[0], b[1]]),
-  ];
+  const at = (x: number, y: number) => Math.round(x + (y - x) * t);
+  return [at(a[0], b[0]), at(a[1], b[1]), at(a[2], b[2])];
 }
 
 function luminance([r, g, b]: RGB): number {
@@ -122,9 +123,9 @@ const channel = (c: RGB) => c.join(" ");
 /** The AppKit colour channels (--ch-*) for a skin, and whether it is a dark skin. */
 export function skinTokens(swatches: string[]): { tokens: Record<string, string>; dark: boolean } {
   const [bgHex = "#000000", fgHex = "#ffffff", accentHex = "#888888"] = swatches;
-  const bg = rgb(bgHex);
-  const fg = rgb(fgHex);
-  const accent = rgb(accentHex);
+  const bg = rgb(bgHex, "#000000");
+  const fg = rgb(fgHex, "#ffffff");
+  const accent = rgb(accentHex, "#888888");
   const dark = luminance(bg) < luminance(fg);
   const black: RGB = [0, 0, 0];
   const white: RGB = [255, 255, 255];

@@ -45,6 +45,25 @@ describe("vela skin theme for the viewer portal", () => {
     expect(skinSwatches("unknown", null, null)).toBeNull();
   });
 
+  it("never shifts colours into the wrong roles or emits non-colours as CSS", () => {
+    // The server accepts other CSS colour spellings in a skin; such a skin
+    // is skipped whole rather than recoloured by dropping one entry.
+    const odd = {
+      documents: [
+        { id: "odd", swatches: ["rgb(1, 2, 3)", "#ffffff", "#ff00ff"] },
+        { id: "wide", swatches: ["#000000", "#ffffff", "#ff0000", "url(evil)"] },
+        { id: "short", swatches: ["#000000", "#ffffff"] },
+      ],
+    };
+    expect(skinSwatches("odd", odd, null)).toBeNull();
+    expect(skinSwatches("wide", odd, null)).toEqual(["#000000", "#ffffff", "#ff0000"]);
+    expect(skinSwatches("short", odd, null)).toBeNull();
+    // Even handed unparsable colours directly, tokens stay plain numbers.
+    const { tokens } = skinTokens(["red; } body { display:none", "#zzz", ""]);
+    for (const value of Object.values(tokens)) expect(value).toMatch(/^\d+ \d+ \d+$/);
+    expect(tokens["--ch-bg"]).toBe("0 0 0");
+  });
+
   it("derives the console tokens from a skin's three colours", () => {
     const { tokens, dark } = skinTokens(["#1b1524", "#f9eefb", "#f49ac2"]);
     expect(dark).toBe(true);
