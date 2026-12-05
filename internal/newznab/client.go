@@ -81,6 +81,9 @@ type Options struct {
 	// ClientIdentity is the owner's policy for the client Ether presents to
 	// indexers; the zero value keeps the Ether identity.
 	ClientIdentity config.ClientIdentity
+	// ProwlarrURL is the configured Prowlarr instance URL, if any, so
+	// Prowlarr-backed indexers report the prowlarr route.
+	ProwlarrURL string
 	// Backend builds the search backend for an indexer whose Kind is not
 	// Newznab (built-in sites, internal/cardigann). Nil disables them.
 	Backend func(config.Indexer) (Backend, error)
@@ -181,6 +184,7 @@ type Client struct {
 	searchMode   searchCatState
 	budgetMu     sync.Mutex
 	mem          memBudget
+	memIdentity  map[identityDayKey]int64
 	rate         rateLimitState
 	apiLimit     apiLimitState
 
@@ -210,6 +214,7 @@ type Client struct {
 	nzbStoreFailures map[string]time.Time
 
 	cfgMu            sync.RWMutex
+	prowlarrURL      string
 	eventMu          sync.RWMutex
 	onEvent          func(Event)
 	events           *events.Bus
@@ -243,7 +248,7 @@ var _ core.Indexer = (*Client)(nil)
 // New builds a Client for one indexer. db may be nil (budgets and cache
 // then live in memory).
 func New(cfg config.Indexer, db *sql.DB, opts Options) *Client {
-	c := &Client{cfg: cfg, db: db, reqTimeout: opts.RequestTimeout, customHTTP: opts.HTTPClient != nil, onEvent: opts.onEvent, events: opts.Events, vault: opts.Vault, legacyDir: opts.LegacyNZBDir, publicIndexer: opts.PublicIndexer, backends: opts.Backend}
+	c := &Client{cfg: cfg, db: db, prowlarrURL: strings.TrimSpace(opts.ProwlarrURL), reqTimeout: opts.RequestTimeout, customHTTP: opts.HTTPClient != nil, onEvent: opts.onEvent, events: opts.Events, vault: opts.Vault, legacyDir: opts.LegacyNZBDir, publicIndexer: opts.PublicIndexer, backends: opts.Backend}
 	c.backgroundBR.threshold = backgroundBreakerThreshold
 	hc := opts.HTTPClient
 	if hc == nil {
@@ -312,7 +317,7 @@ func (c *Client) requestTimeout() time.Duration {
 	if c.reqTimeout > 0 {
 		return c.reqTimeout
 	}
-	if isProwlarrIndexer(cfg) {
+	if c.isProwlarr() {
 		return prowlarrHTTPTimeout
 	}
 	return defaultHTTPTimeout
@@ -711,14 +716,16 @@ func (c *Client) applyIdentity(req *http.Request, id config.Identity) {
 // send performs req with non-User-Agent headers confined to the matched origin:
 // net/http copies non-sensitive headers onto a redirect, including one that
 // leaves the origin.
-func (c *Client) send(client *http.Client, req *http.Request, id config.Identity) (*http.Response, error) {
-	if len(id.Headers) == 0 && len(id.Ordered) <= 1 {
-		return client.Do(req)
-	}
-	origin := c.identityOrigin(req.URL.String(), id)
+func (c *Client) send(client *http.Client, req *http.Request, id config.Identity) (*http.Response, string, error) {
+	initialURL := req.URL.String()
+	origin := c.identityOrigin(initialURL, id)
+	redirected := false
 	hc := *client
 	inner := hc.CheckRedirect
 	hc.CheckRedirect = func(next *http.Request, via []*http.Request) error {
+		if !safefetch.SameOrigin(initialURL, next.URL.String()) {
+			redirected = true
+		}
 		c.dropForeignIdentityHeaders(next, origin, id)
 		if inner != nil {
 			return inner(next, via)
@@ -728,7 +735,8 @@ func (c *Client) send(client *http.Client, req *http.Request, id config.Identity
 		}
 		return nil
 	}
-	return hc.Do(req)
+	resp, err := hc.Do(req)
+	return resp, c.classifyRoute(initialURL, redirected), err
 }
 
 // dropForeignIdentityHeaders clears non-User-Agent identity headers from a
@@ -799,7 +807,8 @@ func (c *Client) get(ctx context.Context, client *http.Client, rawURL string, li
 		return nil, redactURLError(err)
 	}
 	c.applyIdentity(req, id)
-	resp, err := c.send(client, req, id)
+	resp, route, err := c.send(client, req, id)
+	c.recordIdentityRequest(hctx, id, identityRequestType(hctx), route)
 	if err != nil {
 		// url.Error embeds the request URL, which carries the indexer API
 		// key; callers log and surface this error.
@@ -947,19 +956,20 @@ func (c *Client) fetchCaps(ctx context.Context) (*Caps, error) {
 		return nil, err
 	}
 	defer releaseHost()
-	if err := c.reserve(capsPurpose(hctx), "hit"); err != nil {
+	pctx := capsPurpose(hctx)
+	if err := c.reserve(pctx, "hit"); err != nil {
 		return nil, err
 	}
-	body, err := c.get(hctx, c.searchClient(hctx), u, 5<<20, id)
+	body, err := c.get(pctx, c.searchClient(pctx), u, 5<<20, id)
 	if err != nil && c.canFallbackNewznabPath(err, usedNewznab) {
 		alt, aerr := c.apiURLForPath(url.Values{"t": {"caps"}}, id, true)
 		if aerr != nil {
 			return nil, aerr
 		}
-		if err := c.reserve(capsPurpose(hctx), "hit"); err != nil {
+		if err := c.reserve(pctx, "hit"); err != nil {
 			return nil, err
 		}
-		if body, err = c.get(hctx, c.searchClient(hctx), alt, 5<<20, id); err == nil {
+		if body, err = c.get(pctx, c.searchClient(pctx), alt, 5<<20, id); err == nil {
 			usedNewznab = true
 			c.newznabPath.Store(true)
 		}
@@ -2845,7 +2855,8 @@ func (c *Client) fetchNZB(ctx context.Context, r core.Release) ([]byte, bool, er
 	// flight context still caps the combined time spent on any fallback.
 	hc := *c.guarded
 	hc.Timeout = c.nzbTimeout
-	body, err := c.get(hctx, &hc, rawURL, c.maxNZB, id)
+	gctx := withIdentityRequestType(hctx, RequestTypeNZBGrab)
+	body, err := c.get(gctx, &hc, rawURL, c.maxNZB, id)
 	if err != nil && guidParams != nil && c.canFallbackNewznabPath(err, usedNewznab) {
 		alt, aerr := c.apiURLForPath(guidParams, id, true)
 		if aerr != nil {
@@ -2854,7 +2865,7 @@ func (c *Client) fetchNZB(ctx context.Context, r core.Release) ([]byte, bool, er
 		if err := c.reserve(hctx, "grab"); err != nil {
 			return nil, true, err
 		}
-		if body, err = c.get(hctx, &hc, alt, c.maxNZB, id); err == nil {
+		if body, err = c.get(gctx, &hc, alt, c.maxNZB, id); err == nil {
 			c.rememberNewznabPath(ctx)
 		}
 	}
@@ -3137,27 +3148,48 @@ func Test(ctx context.Context, cfg config.Indexer, policy config.ClientIdentity)
 	return TestWithOptions(ctx, cfg, Options{ClientIdentity: policy})
 }
 
+// TestDetailed runs Test and returns credential-free identity and route details.
+func TestDetailed(ctx context.Context, cfg config.Indexer, policy config.ClientIdentity) (TestReport, error) {
+	return TestDetailedWithOptions(ctx, cfg, Options{ClientIdentity: policy})
+}
+
 // TestWithOptions is Test with injectable transport/clock (tests).
 func TestWithOptions(ctx context.Context, cfg config.Indexer, opts Options) error {
+	_, err := TestDetailedWithOptions(ctx, cfg, opts)
+	return err
+}
+
+// TestDetailedWithOptions is TestDetailed with injectable transport/clock.
+func TestDetailedWithOptions(ctx context.Context, cfg config.Indexer, opts Options) (TestReport, error) {
 	if cfg.URL == "" {
-		return fmt.Errorf("indexer %q: URL is empty", cfg.Name)
+		return TestReport{}, fmt.Errorf("indexer %q: URL is empty", cfg.Name)
 	}
+	ctx = core.WithIndexerPurpose(ctx, core.IndexerPurposeTest)
 	// Test always runs, even for a not-yet-enabled config.
 	testCfg := cfg
 	testCfg.Enabled = true
 	c := New(testCfg, opts.testDB, opts)
+	id := c.clientIdentity()
+	fallback := TestReport{
+		Profile:     sanitizeIdentityProfile(id.Profile),
+		RuleID:      id.RuleID,
+		UserAgent:   id.UserAgent,
+		RequestType: RequestTypeTest,
+		Route:       c.classifyRoute(testCfg.URL, false),
+	}
+	octx, obs := withIdentityObserver(ctx)
 	name := cfg.Name
 	if name == "" {
 		name = c.Name()
 	}
-	if _, err := c.fetchCaps(ctx); err != nil {
-		return humanError(name, err)
+	if _, err := c.fetchCaps(octx); err != nil {
+		return obs.report(fallback), humanError(name, err)
 	}
 	params := url.Values{"t": {"search"}, "q": {"test"}, "limit": {"1"}, "extended": {"1"}}
-	if _, err := c.doSearch(ctx, params, c.clientIdentity(), config.IdentityMediaAny); err != nil {
-		return humanError(name, err)
+	if _, err := c.doSearch(octx, params, id, config.IdentityMediaAny); err != nil {
+		return obs.report(fallback), humanError(name, err)
 	}
-	return nil
+	return obs.report(fallback), nil
 }
 
 // TestCaps runs a single t=caps request against cfg using the identity
@@ -3166,23 +3198,50 @@ func TestCaps(ctx context.Context, cfg config.Indexer, policy config.ClientIdent
 	return TestCapsWithOptions(ctx, cfg, Options{ClientIdentity: policy})
 }
 
+// TestCapsDetailed runs TestCaps and returns credential-free identity, request
+// type, and route details.
+func TestCapsDetailed(ctx context.Context, cfg config.Indexer, policy config.ClientIdentity) (TestReport, error) {
+	return TestCapsDetailedWithOptions(ctx, cfg, Options{ClientIdentity: policy})
+}
+
 // TestCapsWithOptions is TestCaps with injectable options (usage tracking/tests).
 func TestCapsWithOptions(ctx context.Context, cfg config.Indexer, opts Options) (config.Identity, error) {
+	_, id, err := testCapsInternal(ctx, cfg, opts)
+	return id, err
+}
+
+// TestCapsDetailedWithOptions is TestCapsDetailed with injectable options.
+func TestCapsDetailedWithOptions(ctx context.Context, cfg config.Indexer, opts Options) (TestReport, error) {
+	rep, _, err := testCapsInternal(ctx, cfg, opts)
+	return rep, err
+}
+
+func testCapsInternal(ctx context.Context, cfg config.Indexer, opts Options) (TestReport, config.Identity, error) {
 	if cfg.URL == "" {
-		return config.DefaultIdentity(), fmt.Errorf("indexer %q: URL is empty", cfg.Name)
+		def := config.DefaultIdentity()
+		return TestReport{}, def, fmt.Errorf("indexer %q: URL is empty", cfg.Name)
 	}
+	ctx = core.WithIndexerPurpose(ctx, core.IndexerPurposeTest)
 	testCfg := cfg
 	testCfg.Enabled = true
 	c := New(testCfg, opts.testDB, opts)
 	id := c.clientIdentity()
+	fallback := TestReport{
+		Profile:     sanitizeIdentityProfile(id.Profile),
+		RuleID:      id.RuleID,
+		UserAgent:   id.UserAgent,
+		RequestType: RequestTypeCaps,
+		Route:       c.classifyRoute(testCfg.URL, false),
+	}
+	octx, obs := withIdentityObserver(ctx)
 	name := cfg.Name
 	if name == "" {
 		name = c.Name()
 	}
-	if _, err := c.fetchCaps(ctx); err != nil {
-		return id, humanError(name, err)
+	if _, err := c.fetchCaps(octx); err != nil {
+		return obs.report(fallback), id, humanError(name, err)
 	}
-	return id, nil
+	return obs.report(fallback), id, nil
 }
 
 func (c *Client) keptNZB(ctx context.Context, r core.Release) ([]byte, error) {

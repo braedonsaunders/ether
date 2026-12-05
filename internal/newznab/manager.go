@@ -122,6 +122,12 @@ func NewManager(db *sql.DB, cfgs []config.Indexer, opts Options) *Manager {
 	return m
 }
 
+func (m *Manager) prowlarrURL() string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.opts.ProwlarrURL
+}
+
 // Reload replaces the indexer set (call on config change). Existing
 // clients with an unchanged ID keep their in-memory caches.
 func (m *Manager) Reload(cfgs []config.Indexer) {
@@ -142,6 +148,7 @@ func (m *Manager) Reload(cfgs []config.Indexer) {
 		}
 		if cl, ok := old[id]; ok {
 			cl.hosts = m.hosts
+			cl.setProwlarrURL(m.opts.ProwlarrURL)
 			cl.UpdateConfig(cfg)
 			cl.SetClientIdentity(m.opts.ClientIdentity)
 			cl.setOnEvent(m.emitEvent)
@@ -170,9 +177,14 @@ func (m *Manager) Reload(cfgs []config.Indexer) {
 // ApplyConfig reloads indexers and the search-cache TTL from a full
 // config snapshot; subscribe it to config.Store changes.
 func (m *Manager) ApplyConfig(cfg config.Config) {
+	m.mu.Lock()
 	m.opts.ClientIdentity = cfg.ClientIdentity
+	m.opts.ProwlarrURL = cfg.Prowlarr.URL
 	if d := cfg.Resolver.SearchCacheTTL.D(); d > 0 {
 		m.opts.SearchCacheTTL = d
+	}
+	m.mu.Unlock()
+	if d := cfg.Resolver.SearchCacheTTL.D(); d > 0 {
 		for _, cl := range m.Clients() {
 			cl.SetCacheTTL(d)
 		}

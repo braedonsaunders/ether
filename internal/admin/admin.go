@@ -130,6 +130,16 @@ type ConsoleListenerStatus struct {
 // collections, catalogue helper, image proxy) are required. Only the
 // tuning knobs, Logger/Logs, the dashboard status providers, Extensions,
 // ValidateExtra, DiskUsage and UI have defaults or may be left empty.
+// IndexerTestReport carries credential-free identity and route diagnostics for
+// an indexer or identity test.
+type IndexerTestReport struct {
+	Profile     string `json:"profile,omitempty"`
+	RuleID      string `json:"ruleId,omitempty"`
+	UserAgent   string `json:"userAgent,omitempty"`
+	RequestType string `json:"requestType,omitempty"`
+	Route       string `json:"route,omitempty"`
+}
+
 type Deps struct {
 	ProxyAuth          *ProxyAuth
 	SetupCode          *SetupCode
@@ -223,10 +233,12 @@ type Deps struct {
 	// Provider/integration testers used by the wizard and settings pages.
 	TestProviderSpeed func(context.Context, string, string) speedtest.Result
 	TestUsenet        func(ctx context.Context, p config.UsenetProvider) error
-	TestIndexer       func(ctx context.Context, ix config.Indexer) error
+	TestIndexer         func(ctx context.Context, ix config.Indexer) error
+	TestIndexerDetailed func(ctx context.Context, ix config.Indexer) (IndexerTestReport, error)
 	// TestIndexerIdentity runs a single caps request through the resolved
 	// identity for ix under policy.
-	TestIndexerIdentity func(ctx context.Context, ix config.Indexer, policy config.ClientIdentity) (config.Identity, error)
+	TestIndexerIdentity         func(ctx context.Context, ix config.Indexer, policy config.ClientIdentity) (config.Identity, error)
+	TestIndexerIdentityDetailed func(ctx context.Context, ix config.Indexer, policy config.ClientIdentity) (IndexerTestReport, error)
 	// IndexerPreview renders the masked sample requests for a rule or indexer draft.
 	IndexerPreview    func(req IndexerPreviewRequest) (any, error)
 	TestDebrid        func(ctx context.Context, p config.DebridProvider) error

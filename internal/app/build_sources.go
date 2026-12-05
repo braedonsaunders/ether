@@ -148,6 +148,7 @@ func (a *App) buildSources(ctx context.Context, cfg config.Config) error {
 			return err == nil && d.Type == "public"
 		},
 		ClientIdentity: cfg.ClientIdentity,
+		ProwlarrURL:    cfg.Prowlarr.URL,
 		HostLimiter:    indexerHosts,
 		Backend: func(ix config.Indexer) (newznab.Backend, error) {
 			if ix.IsStremio() {

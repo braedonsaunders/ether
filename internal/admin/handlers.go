@@ -411,6 +411,16 @@ func withProvider(p config.UsenetProvider) config.Config {
 	return c
 }
 
+type indexerTestResult struct {
+	OK          bool   `json:"ok"`
+	Error       string `json:"error,omitempty"`
+	DurationMs  int64  `json:"durationMs"`
+	Profile     string `json:"profile,omitempty"`
+	RuleID      string `json:"ruleId,omitempty"`
+	RequestType string `json:"requestType,omitempty"`
+	Route       string `json:"route,omitempty"`
+}
+
 func (h *Handler) handleTestIndexer(w http.ResponseWriter, r *http.Request) {
 	var ix config.Indexer
 	if err := decodeJSONLenient(r, &ix); err != nil {
@@ -424,7 +434,35 @@ func (h *Handler) handleTestIndexer(w http.ResponseWriter, r *http.Request) {
 		writeSecretRequired(w, perrs)
 		return
 	}
-	h.runTest(w, r, func(ctx context.Context) error { return h.deps.TestIndexer(ctx, ix) })
+	if h.deps.TestIndexerDetailed == nil {
+		h.runTest(w, r, func(ctx context.Context) error { return h.deps.TestIndexer(ctx, ix) })
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), h.deps.TestTimeout)
+	defer cancel()
+	start := time.Now()
+	var rep IndexerTestReport
+	err := func() (err error) {
+		defer func() {
+			if rec := recover(); rec != nil {
+				err = fmt.Errorf("tester panicked: %v", rec)
+			}
+		}()
+		rep, err = h.deps.TestIndexerDetailed(ctx, ix)
+		return err
+	}()
+	res := indexerTestResult{
+		OK:          err == nil,
+		DurationMs:  time.Since(start).Milliseconds(),
+		Profile:     rep.Profile,
+		RuleID:      rep.RuleID,
+		RequestType: rep.RequestType,
+		Route:       rep.Route,
+	}
+	if err != nil {
+		res.Error = err.Error()
+	}
+	writeJSON(w, http.StatusOK, res)
 }
 
 // IndexerPreviewRequest is the payload accepted by POST /api/indexer/preview.
@@ -479,7 +517,7 @@ func (h *Handler) handleIndexerPreview(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleTestIndexerIdentity(w http.ResponseWriter, r *http.Request) {
-	if h.deps.TestIndexerIdentity == nil {
+	if h.deps.TestIndexerIdentity == nil && h.deps.TestIndexerIdentityDetailed == nil {
 		writeError(w, http.StatusNotImplemented, "not_available", "identity test is not available")
 		return
 	}
@@ -538,13 +576,37 @@ func (h *Handler) handleTestIndexerIdentity(w http.ResponseWriter, r *http.Reque
 	ctx, cancel := context.WithTimeout(r.Context(), h.deps.TestTimeout)
 	defer cancel()
 	start := time.Now()
-	id, testErr := h.deps.TestIndexerIdentity(ctx, target, policy)
+	var rep IndexerTestReport
+	var testErr error
+	if h.deps.TestIndexerIdentityDetailed != nil {
+		rep, testErr = h.deps.TestIndexerIdentityDetailed(ctx, target, policy)
+	} else {
+		id, err := h.deps.TestIndexerIdentity(ctx, target, policy)
+		testErr = err
+		route := "direct"
+		if target.ProwlarrImport != nil || strings.HasPrefix(target.ID, "prowlarr-") {
+			route = "prowlarr"
+		}
+		rep = IndexerTestReport{
+			Profile:     id.Profile,
+			RuleID:      id.RuleID,
+			UserAgent:   id.UserAgent,
+			RequestType: "caps",
+			Route:       route,
+		}
+	}
+	ua := rep.UserAgent
+	if target.APIKey != "" {
+		ua = strings.ReplaceAll(ua, target.APIKey, "••••")
+	}
 	res := map[string]any{
-		"ok":         testErr == nil,
-		"durationMs": time.Since(start).Milliseconds(),
-		"profile":    id.Profile,
-		"ruleId":     id.RuleID,
-		"userAgent":  id.UserAgent,
+		"ok":          testErr == nil,
+		"durationMs":  time.Since(start).Milliseconds(),
+		"profile":     rep.Profile,
+		"ruleId":      rep.RuleID,
+		"userAgent":   ua,
+		"requestType": rep.RequestType,
+		"route":       rep.Route,
 	}
 	if testErr != nil {
 		res["error"] = testErr.Error()

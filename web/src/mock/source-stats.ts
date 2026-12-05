@@ -395,6 +395,41 @@ export function indexerUsage() {
           hits: Math.round(hits * SHARE[i]!),
           grabs: purpose === "playback" ? grabs : 0,
         })),
+        requests:
+          id === "i4" || id.startsWith("plugin:")
+            ? []
+            : [
+                {
+                  requestType: "feed",
+                  profile: id === "i1" ? "sonarr" : "ether",
+                  route: id === "i2" ? "prowlarr" : "direct",
+                  count: Math.round(hits * 0.42),
+                },
+                {
+                  requestType: "background",
+                  profile: id === "i1" ? "sonarr" : "ether",
+                  route: id === "i2" ? "prowlarr" : "direct",
+                  count: Math.round(hits * 0.34),
+                },
+                {
+                  requestType: "search",
+                  profile: id === "i1" ? "sonarr" : id === "i2" ? "radarr" : "ether",
+                  route: id === "i2" ? "prowlarr" : "direct",
+                  count: Math.round(hits * 0.19),
+                },
+                {
+                  requestType: id === "i3" ? "torrent_grab" : "nzb_grab",
+                  profile: id === "i1" ? "sabnzbd" : "ether",
+                  route: id === "i2" ? "prowlarr_redirect" : grabs > 0 ? "redirect" : "direct",
+                  count: grabs,
+                },
+                {
+                  requestType: "caps",
+                  profile: id === "i1" ? "sonarr" : "ether",
+                  route: id === "i2" ? "prowlarr" : "direct",
+                  count: Math.max(1, Math.round(hits * 0.03)),
+                },
+              ].filter((r) => r.count > 0),
       };
     };
     return {

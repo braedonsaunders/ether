@@ -62,6 +62,7 @@ import type {
   IdentityRule,
   IdentityTestResult,
   Indexer,
+  IndexerTestResult,
   IndexerOrder,
   IndexerPreviewRequest,
   LLMModel,
@@ -492,7 +493,7 @@ export const api = {
   testUsenet: (p: UsenetProvider) => post<TestResult>("/test/usenet", p),
   setupPreset: (id: string) =>
     apiFetch<{ name: string; url: string }>(`/setup/presets/${encodeURIComponent(id)}`),
-  testIndexer: (ix: Indexer) => post<TestResult>("/test/indexer", ix),
+  testIndexer: (ix: Indexer) => post<IndexerTestResult>("/test/indexer", ix),
   /** The one indexer search order: owner indexers and plugin sources together. */
   indexerOrder: (signal?: AbortSignal) => apiFetch<IndexerOrder>("/indexer-order", { signal }),
   saveIndexerOrder: (order: string[]) => put<IndexerOrder>("/indexer-order", { order }),

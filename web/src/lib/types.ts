@@ -159,10 +159,16 @@ export interface IndexerPreviewRequest {
   indexer?: Indexer;
 }
 
-/** Result from POST /test/indexer-identity. */
-export interface IdentityTestResult extends TestResult {
+/** Result from POST /test/indexer. */
+export interface IndexerTestResult extends TestResult {
   profile?: string;
   ruleId?: string;
+  requestType?: string;
+  route?: string;
+}
+
+/** Result from POST /test/indexer-identity. */
+export interface IdentityTestResult extends IndexerTestResult {
   userAgent?: string;
 }
 

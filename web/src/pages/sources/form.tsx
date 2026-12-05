@@ -242,7 +242,13 @@ export function useTests() {
   const runTest = useCallback(
     (
       key: string,
-      fn: () => Promise<{ ok: boolean; message?: string; error?: string; durationMs: number }>,
+      fn: () => Promise<{
+        ok: boolean;
+        message?: string;
+        detail?: string;
+        error?: string;
+        durationMs: number;
+      }>,
     ) => {
       setTests((s) => ({ ...s, [key]: { status: "running" } }));
       fn().then(
@@ -250,8 +256,12 @@ export function useTests() {
           setTests((s) => ({
             ...s,
             [key]: r.ok
-              ? { status: "ok", durationMs: r.durationMs, message: r.message }
-              : { status: "fail", message: r.error ?? r.message ?? t("failed") },
+              ? { status: "ok", durationMs: r.durationMs, message: r.message, detail: r.detail }
+              : {
+                  status: "fail",
+                  message: r.error ?? r.message ?? t("failed"),
+                  detail: r.detail,
+                },
           })),
         (e) =>
           setTests((s) => ({ ...s, [key]: { status: "fail", message: (e as Error).message } })),

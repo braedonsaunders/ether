@@ -1,10 +1,22 @@
 import { localized, t, tn } from "../../i18n";
 import { Meter } from "../../components/charts";
 import { formatNumber, formatPercent } from "../../lib/format";
+import { identityShortLabel, indexerRequestTypeLabel, indexerRouteLabel } from "./IdentityRules";
 
 /** GET /indexer-usage: real API requests per indexer, as the indexer counts them. */
 type UsageCount = { purpose: string; hits: number; grabs: number };
-type UsageWindow = { hits: number; grabs: number; purposes: UsageCount[] | null };
+export type IdentityRequestCount = {
+  requestType: string;
+  profile: string;
+  route: string;
+  count: number;
+};
+type UsageWindow = {
+  hits: number;
+  grabs: number;
+  purposes: UsageCount[] | null;
+  requests?: IdentityRequestCount[] | null;
+};
 type UsageDay = { day: string; hits: number; grabs: number };
 export type IndexerUsage = {
   id: string;
@@ -110,6 +122,7 @@ export function IndexerUsageDetails({
 }) {
   const window = usage[period];
   const purposes = (window.purposes ?? []).filter((p) => p.hits > 0 || p.grabs > 0);
+  const requests = (window.requests ?? []).filter((r) => r.count > 0);
   const hitsTotal = window.hits || 1;
   return (
     <div className="space-y-3">
@@ -174,6 +187,32 @@ export function IndexerUsageDetails({
           </p>
         )}
       </div>
+      {requests.length > 0 ? (
+        <div className="space-y-1.5">
+          <p className="text-xs font-medium text-fg">
+            {t("Identity and route · {period}", { period: periodLabel(period) })}
+          </p>
+          <ul className="max-w-xl space-y-1" aria-label={t("Requests by identity and route")}>
+            {requests.map((r) => (
+              <li
+                key={`${r.requestType}:${r.profile}:${r.route}`}
+                className="flex items-baseline justify-between gap-3 text-xs"
+              >
+                <span className="min-w-0 truncate text-fg">
+                  {[
+                    identityShortLabel(r.profile),
+                    indexerRequestTypeLabel(r.requestType),
+                    indexerRouteLabel(r.route),
+                  ].join(" · ")}
+                </span>
+                <span className="shrink-0 tabular-nums text-fg-muted">
+                  {tn(r.count, "{count} request", "{count} requests")}
+                </span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      ) : null}
     </div>
   );
 }

@@ -5838,11 +5838,14 @@ export function createFakeServer(opts: FakeOptions = {}) {
           }
         }
         const profile = matched?.profile || "ether";
+        const routeName = ix.id.startsWith("prowlarr-") ? "prowlarr" : "direct";
         return json({
           ok: true,
           durationMs: 48 + (hash(ix.id) % 120),
           profile,
           ruleId: matched?.id || undefined,
+          requestType: "caps",
+          route: routeName,
           userAgent:
             matched?.headers?.find((h) => h.name.toLowerCase() === "user-agent" && !h.remove)
               ?.value || DEFAULT_USER_AGENT,
@@ -5857,8 +5860,47 @@ export function createFakeServer(opts: FakeOptions = {}) {
         );
         return json({ ok: Boolean(key && key !== "••••") || configured, durationMs: 73 });
       }
+      case "POST /test/indexer": {
+        const ix = (body ?? {}) as { id?: string; url?: string; kind?: string };
+        const durationMs = 40 + (hash(ix.id || route) % 200);
+        if (ix.kind === "stremio" || ix.kind === "cardigann") {
+          return json({ ok: true, durationMs });
+        }
+        const rules = state.config.clientIdentity?.rules ?? [];
+        let host = "";
+        try {
+          host = new URL(ix.url ?? "").hostname.toLowerCase();
+        } catch {
+          host = "";
+        }
+        let bestSpec = 0;
+        let matched: (typeof rules)[number] | null = null;
+        for (const r of rules) {
+          if ((r.mediaType ?? "").trim()) continue;
+          let spec = 0;
+          if (r.target === "indexer" && r.indexerId === ix.id && r.scope !== "download") spec = 4;
+          else if (r.target === "host" && r.scope !== "download") {
+            const p = (r.host ?? "").trim().toLowerCase();
+            if (p.startsWith("*.")) {
+              const suf = p.slice(1);
+              if (host.length > suf.length && host.endsWith(suf)) spec = 2;
+            } else if (p && host === p) spec = 3;
+          } else if (r.target === "all_searches") spec = 1;
+          if (spec > bestSpec) {
+            bestSpec = spec;
+            matched = r;
+          }
+        }
+        return json({
+          ok: true,
+          durationMs,
+          profile: matched?.profile || "ether",
+          ruleId: matched?.id || undefined,
+          requestType: "test",
+          route: (ix.id ?? "").startsWith("prowlarr-") ? "prowlarr" : "direct",
+        });
+      }
       case "POST /test/usenet":
-      case "POST /test/indexer":
       case "POST /test/debrid":
       case "POST /test/introdb":
       case "POST /test/llm":
