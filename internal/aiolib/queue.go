@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/blobcache"
@@ -688,40 +689,38 @@ func (w *QueueWorker) processJob(ctx context.Context, job QueueItem) (JobResult,
 		lastSearchErr        error
 	)
 	for _, idx := range indexers {
-		if err := ctx.Err(); err != nil {
-			w.deferShutdown(job.ID)
-			return res, err
+		idxByName[idx.Name()] = idx
+	}
+	// Search every indexer concurrently. Results land in per-indexer slots
+	// and merge in configured indexer order, so ranking stays deterministic.
+	searchCtx := queueIndexerContext(ctx)
+	outcomes := make([]indexerSearchOutcome, len(indexers))
+	var swg sync.WaitGroup
+	for i, idx := range indexers {
+		swg.Add(1)
+		go func(i int, idx BudgetedIndexer) {
+			defer swg.Done()
+			outcomes[i] = w.searchIndexer(searchCtx, idx, target.Request)
+		}(i, idx)
+	}
+	swg.Wait()
+	if err := ctx.Err(); err != nil {
+		w.deferShutdown(job.ID)
+		return res, err
+	}
+	for _, o := range outcomes {
+		if o.reserveErr != nil {
+			return w.failTransient(ctx, res, fmt.Sprintf("budget reserve %s: %v", o.name, o.reserveErr))
 		}
-		name := idx.Name()
-		idxByName[name] = idx
-		capVal := w.effectiveCap(idx.DailyCap())
-		ok, berr := w.store.TryReserveBackgroundCapped(ctx, name, capVal, w.opts.InteractiveReserve)
-		if berr != nil {
-			return w.failTransient(ctx, res, fmt.Sprintf("budget reserve %s: %v", name, berr))
-		}
-		if !ok {
+	}
+	for _, o := range outcomes {
+		switch {
+		case o.budgetExhausted:
 			budgetExhaustedCount++
-			continue
-		}
-		rels, serr := idx.Search(ctx, target.Request)
-		if serr != nil {
-			if ctx.Err() != nil {
-				w.deferShutdown(job.ID)
-				return res, ctx.Err()
-			}
-			if errors.Is(serr, core.ErrBudgetExhausted) {
-				budgetExhaustedCount++
-				continue
-			}
-			lastSearchErr = serr
-			continue
-		}
-		for _, r := range rels {
-			if r.Indexer == "" {
-				r.Indexer = name
-			}
-			r.ID = releaseIDFor(r)
-			rawReleases = append(rawReleases, r)
+		case o.err != nil:
+			lastSearchErr = o.err
+		default:
+			rawReleases = append(rawReleases, o.releases...)
 		}
 	}
 
@@ -954,7 +953,7 @@ func (w *QueueWorker) fetchCandidateNZB(ctx context.Context, cand core.Release, 
 			anyBudgetExhausted = true
 			continue
 		}
-		data, err := idx.FetchNZB(ctx, rel)
+		data, err := idx.FetchNZB(queueIndexerContext(ctx), rel)
 		if err == nil {
 			return data, rel, fetchOK, nil
 		}
@@ -1166,4 +1165,66 @@ func releaseDedupeKey(r core.Release) string {
 		return fmt.Sprintf("%s|%d", name, r.Size)
 	}
 	return name
+}
+
+// queueIndexerContext tags the validation queue's indexer searches and NZB
+// downloads as unattended warm-up work, so newznab counts them as
+// background: they take background host slots, leaving the last per-host
+// slot to interactive and playback searches.
+func queueIndexerContext(ctx context.Context) context.Context {
+	if core.IndexerPurpose(ctx) == core.IndexerPurposeOther {
+		ctx = core.WithIndexerPurpose(ctx, core.IndexerPurposeWarmup)
+	}
+	return core.WithUnattendedSearch(ctx)
+}
+
+// indexerSearchOutcome is one indexer's share of a job's candidate search.
+type indexerSearchOutcome struct {
+	name            string
+	releases        []core.Release
+	budgetExhausted bool  // the indexer's background budget is spent
+	reserveErr      error // budget store failure; fails the job transiently
+	err             error // search failure
+}
+
+// searchIndexer reserves one background call on idx and runs the search.
+func (w *QueueWorker) searchIndexer(ctx context.Context, idx BudgetedIndexer, req core.SearchRequest) indexerSearchOutcome {
+	name := idx.Name()
+	out := indexerSearchOutcome{name: name}
+	if err := ctx.Err(); err != nil {
+		out.err = err
+		return out
+	}
+	capVal := w.effectiveCap(idx.DailyCap())
+	ok, berr := w.store.TryReserveBackgroundCapped(ctx, name, capVal, w.opts.InteractiveReserve)
+	if berr != nil {
+		if ctx.Err() != nil {
+			out.err = ctx.Err()
+			return out
+		}
+		out.reserveErr = berr
+		return out
+	}
+	if !ok {
+		out.budgetExhausted = true
+		return out
+	}
+	rels, serr := idx.Search(ctx, req)
+	if serr != nil {
+		if errors.Is(serr, core.ErrBudgetExhausted) && ctx.Err() == nil {
+			out.budgetExhausted = true
+			return out
+		}
+		out.err = serr
+		return out
+	}
+	out.releases = make([]core.Release, 0, len(rels))
+	for _, r := range rels {
+		if r.Indexer == "" {
+			r.Indexer = name
+		}
+		r.ID = releaseIDFor(r)
+		out.releases = append(out.releases, r)
+	}
+	return out
 }
