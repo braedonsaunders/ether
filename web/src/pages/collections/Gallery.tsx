@@ -171,7 +171,7 @@ export default function CollectionsGallery({
       collections: collections.sort(byName),
     })).sort((a, b) => a.label.localeCompare(b.label)),
   ];
-  const selected = items.find((c) => c.id === params.get("collection")) ?? items[0];
+  const selected = mine.find((c) => c.id === params.get("collection")) ?? items[0];
   const posterView = params.get("view") === "posters";
   const selectMode = selecting;
   const posters = items;
@@ -755,7 +755,11 @@ export default function CollectionsGallery({
         open={describe}
         onClose={() => setDescribe(false)}
         onApply={(spec) => navigate(newCollectionHref(), { state: { spec } })}
-        onSaved={(saved) => navigate(`/collections/${encodeURIComponent(saved.id!)}`)}
+        onSaved={(saved) =>
+          navigate(`/collections/${encodeURIComponent(saved.id!)}`, {
+            state: { savedCollection: saved.id },
+          })
+        }
       />
       <StremioImportDrawer
         open={importDrawer.open}

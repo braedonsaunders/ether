@@ -4,6 +4,9 @@ import (
 	"context"
 	"strings"
 
+	"github.com/braedonsaunders/ether/internal/extend"
+	"github.com/braedonsaunders/ether/internal/stremio"
+
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
@@ -61,6 +64,60 @@ func (s *Service) etherStudioView(row *specRow, plugins map[string]EtherRowPlugi
 		v.RowPluginID, v.RowPluginName = id, plugin.Name
 	}
 	return v, true
+}
+
+// pluginShelfCopy names the default, so an existing shelf follows the new
+// wording only if the owner has not renamed it.
+func pluginShelfCopy(title, description string, src core.CollectionSource) (string, string) {
+	if description == "" {
+		description = extend.T("Titles chosen by this plugin.").Source
+	}
+	shelf := src.Params["shelf"]
+	words := strings.FieldsFunc(strings.ToLower(shelf), func(r rune) bool {
+		return r == '-' || r == '_' || r == '/' || r == ':' || r == '.'
+	})
+	media := src.MediaType
+	for _, word := range words {
+		switch word {
+		case "movie", "movies", "film", "films":
+			media = MediaMovie
+		case "show", "shows", "tv", "series":
+			media = MediaShow
+		}
+	}
+	// Add-on catalogue IDs may be encoded as stable hashes.
+	for _, kind := range []string{"featured", "new", "popular", "top"} {
+		if shelf == (stremio.Catalog{Type: "movie", ID: kind}).Key() {
+			media = MediaMovie
+		}
+		if shelf == (stremio.Catalog{Type: "series", ID: kind}).Key() {
+			media = MediaShow
+		}
+	}
+	switch strings.ToLower(title) {
+	case "featured":
+		if media == MediaMovie {
+			title = extend.T("Featured movies").Source
+		}
+		if media == MediaShow {
+			title = extend.T("Featured series").Source
+		}
+	case "new":
+		if media == MediaMovie {
+			title = extend.T("New movies").Source
+		}
+		if media == MediaShow {
+			title = extend.T("New series").Source
+		}
+	case "popular":
+		if media == MediaMovie {
+			title = extend.T("Popular movies").Source
+		}
+		if media == MediaShow {
+			title = extend.T("Popular series").Source
+		}
+	}
+	return title, description
 }
 
 // PruneEtherRowPlugins removes generated rows for uninstalled plugins and the

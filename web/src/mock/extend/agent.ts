@@ -315,6 +315,9 @@ function describeSpec(prompts: string[], mediaType: string): CollectionSpec {
     (g) => ask.includes(g.toLowerCase()) || (g === "Science Fiction" && /sci-?fi/.test(ask)),
   );
   const rules: Rule[] = genres.length ? [{ field: "genre", op: "in", value: genres }] : [];
+  if (/\b(family|kids|children|grandkids|grandchildren)\b/.test(ask)) {
+    rules.push({ field: "contentRating", op: "lte", value: "PG" });
+  }
   const years = /(\d{4})\s*(?:to|-|–|and|through)\s*(\d{4})/.exec(ask);
   const decade = /(19|20)(\d)0s/.exec(ask) ?? /\b(\d)0s\b/.exec(ask);
   if (years)

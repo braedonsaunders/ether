@@ -1765,6 +1765,38 @@
       }
     },
     {
+      "id": "awards-best-picture-winners",
+      "name": "Academy Award Best Picture winners",
+      "description": "Films that won Best Picture at the Oscars, updated from MDBList.",
+      "category": "Critically acclaimed",
+      "tags": ["Oscars", "Awards"],
+      "spec": {
+        "name": "Academy Award Best Picture winners",
+        "description": "Films that won Best Picture at the Oscars, updated from MDBList.",
+        "mediaType": "movie",
+        "sources": [
+          {
+            "kind": "mdblist",
+            "url": "https://mdblist.com/lists/sheeper/oscar-best-picture-winners/json"
+          }
+        ],
+        "match": "all",
+        "rules": [],
+        "exclude": [],
+        "sort": "source",
+        "sortDesc": false,
+        "limit": 0,
+        "refresh": "weekly",
+        "artwork": {
+          "mode": "auto",
+          "accent": "#d4af37"
+        },
+        "browseInApps": true,
+        "templateId": "awards-best-picture-winners",
+        "itemCount": 0
+      }
+    },
+    {
       "id": "awards-oscar-winners",
       "name": "Oscar Winners",
       "description": "Academy Award winning films across categories, synced from MDBList.",

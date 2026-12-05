@@ -434,6 +434,7 @@ func (s *Service) Preview(ctx context.Context, sp core.CollectionSpec, n int) (*
 	if res.total > len(res.keys) {
 		total += res.total - len(res.keys)
 	}
+	matchedTotal := total
 	if sp.Limit > 0 && total > sp.Limit {
 		total = sp.Limit
 	}
@@ -458,7 +459,18 @@ func (s *Service) Preview(ctx context.Context, sp core.CollectionSpec, n int) (*
 	if warnings == nil {
 		warnings = []string{}
 	}
-	return &core.CollectionPreview{Total: total, Items: items, Warnings: warnings, TookMs: time.Since(started).Milliseconds()}, nil
+	preview := &core.CollectionPreview{Total: total, MatchedTotal: matchedTotal, Items: items, Warnings: warnings, TookMs: time.Since(started).Milliseconds()}
+	for _, rules := range [][]core.CollectionRule{sp.Rules, sp.Exclude} {
+		for _, rule := range rules {
+			if rule.Field == "popularity" {
+				if snap := s.idx.current(); snap != nil {
+					preview.PopularityRange = snap.popularityRange
+				}
+				return preview, nil
+			}
+		}
+	}
+	return preview, nil
 }
 
 // Templates returns the curated starting points.

@@ -195,12 +195,13 @@ type index struct {
 }
 
 type snapshot struct {
-	facetsOnce sync.Once
-	facets     map[string][]core.RatingKey
-	entries    map[core.RatingKey]*entry
-	order      []*entry // popularity desc, stable
-	print      fingerprint
-	builtAt    time.Time
+	facetsOnce      sync.Once
+	facets          map[string][]core.RatingKey
+	entries         map[core.RatingKey]*entry
+	order           []*entry // popularity desc, stable
+	print           fingerprint
+	builtAt         time.Time
+	popularityRange *core.CollectionPopularityRange
 }
 
 type fingerprint struct {
@@ -361,7 +362,7 @@ func (ix *index) add(ts []core.Title) {
 
 func mergeEntries(base *snapshot, add []*entry) *snapshot {
 	out := &snapshot{entries: make(map[core.RatingKey]*entry, len(base.entries)+len(add)),
-		order: make([]*entry, 0, len(base.order)+len(add)), print: base.print, builtAt: base.builtAt}
+		order: make([]*entry, 0, len(base.order)+len(add)), print: base.print, builtAt: base.builtAt, popularityRange: base.popularityRange}
 	for k, e := range base.entries {
 		out.entries[k] = e
 	}
@@ -479,5 +480,22 @@ func (ix *index) load(ctx context.Context) (*snapshot, error) {
 		snap.entries[e.key] = e
 		snap.order = append(snap.order, e)
 	}
+	snap.popularityRange = cataloguePopularityRange(snap)
 	return snap, nil
+}
+
+// The mirror's unmodified snapshot is already sorted by popularity. Zero
+// scores also represent missing metadata, so leave them out of the range.
+func cataloguePopularityRange(snap *snapshot) *core.CollectionPopularityRange {
+	if snap == nil {
+		return nil
+	}
+	n := sort.Search(len(snap.order), func(i int) bool { return snap.order[i].pop <= 0 })
+	if n == 0 {
+		return nil
+	}
+	return &core.CollectionPopularityRange{
+		Low:  snap.order[(n-1)*9/10].pop,
+		High: snap.order[(n-1)/10].pop,
+	}
 }

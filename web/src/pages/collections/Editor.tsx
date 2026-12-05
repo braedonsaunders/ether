@@ -16,6 +16,8 @@ import {
   Copy,
   Eye,
   History,
+  LayoutTemplate,
+  Plus,
   PencilRuler,
   Redo2,
   RefreshCw,
@@ -32,9 +34,11 @@ import { Artwork } from "../../components/Artwork";
 import { ErrorPanel, PosterSkeletons } from "../../components/feedback";
 import { Segmented } from "../../components/fields";
 import { PosterGrid } from "../../components/Poster";
+import { addToPageHref } from "../../lib/recommendations";
 import { api, ApiError, errorMessage, isAbort } from "../../lib/api";
 import { usePageTitle } from "../../lib/document-title";
 import { t, tn } from "../../i18n";
+import { useLocale } from "../../i18n/react";
 import type { CollectionPreview, CollectionSpec, Source } from "../../lib/contract";
 import { formatNumber, relativeTime } from "../../lib/format";
 import {
@@ -46,7 +50,14 @@ import {
   type StoredDraft,
 } from "../../lib/history";
 import { useAsync, useDebouncedValue, useMediaQuery } from "../../lib/hooks";
-import { blankSpec, normalizeSpec, previewableSpec, specProblems } from "../../lib/rules";
+import {
+  blankSpec,
+  isRuleComplete,
+  isSourceComplete,
+  normalizeSpec,
+  previewableSpec,
+  specProblems,
+} from "../../lib/rules";
 import { confirmCollectionDeletion } from "./bulk";
 import { BuildPanel } from "./BuildPanel";
 import { DescribeDialog } from "./DescribeDialog";
@@ -87,13 +98,24 @@ function isTextTarget(target: EventTarget | null): boolean {
 
 export default function CollectionEditor() {
   const { id } = useParams();
+  const { locale } = useLocale();
   const [search, setSearch] = useSearchParams();
   const location = useLocation();
   const navigate = useNavigate();
   const templateId = search.get("template");
   const pluginSource = search.get("pluginSource");
   const pluginName = search.get("name") ?? "";
-  const incoming = (location.state as { spec?: CollectionSpec } | null)?.spec;
+  const incoming = (location.state as { spec?: CollectionSpec; name?: string } | null)?.spec;
+  const templateName = (location.state as { name?: string } | null)?.name;
+  const [buildChosen, setBuildChosen] = useState(false);
+  const includeEverything = search.has("allTitles");
+  const includeAllTitles = () => {
+    setBuildChosen(true);
+    const next = new URLSearchParams(search);
+    next.set("allTitles", "1");
+    setSearch(next, { replace: true, state: location.state });
+  };
+  const [sortChosen, setSortChosen] = useState(false);
   const [newDraftId] = useState(() => search.get("draft") ?? `new-${Date.now().toString(36)}`);
 
   // Keep the draft id in the URL so a reload of a new collection restores it.
@@ -113,7 +135,7 @@ export default function CollectionEditor() {
       if (!tpl) throw new ApiError(404, "not_found", t("That template no longer exists."));
       return normalizeSpec({
         ...tpl.spec,
-        name: t(tpl.spec.name),
+        name: templateName?.trim() || t(tpl.spec.name),
         description: t(tpl.spec.description ?? tpl.description),
         id: undefined,
         browseInApps: true,
@@ -124,7 +146,7 @@ export default function CollectionEditor() {
       return { ...blankSpec(), name: pluginName, sources: [{ kind: pluginSource } as Source] };
     }
     return blankSpec();
-  }, [id, templateId, pluginSource, pluginName]);
+  }, [id, templateId, pluginSource, pluginName, incoming, templateName]);
 
   const config = useAsync(() => api.getConfig(), []);
   const region = config.data?.catalog.region || "US";
@@ -181,6 +203,7 @@ export default function CollectionEditor() {
   useEffect(() => {
     if (
       !ready ||
+      !userEdited ||
       debouncedDraft.dKey !== dKey ||
       debouncedDraft.rev !== hydration.rev ||
       !debouncedDraft.userEdited
@@ -197,7 +220,7 @@ export default function CollectionEditor() {
       clearDraft(dKey);
       setSavedLocallyAt(null);
     }
-  }, [debouncedDraft, baseline, dKey, hydration.rev, isNew, ready]);
+  }, [debouncedDraft, baseline, dKey, hydration.rev, isNew, ready, userEdited]);
 
   useEffect(() => {
     if (!dirty) return;
@@ -216,6 +239,30 @@ export default function CollectionEditor() {
     [history],
   );
 
+  const choosingStart =
+    isNew && !buildChosen && !includeEverything && isBlankCollectionSpec({ ...spec, name: "" });
+  const emptyPicked =
+    spec.sources.some((s) => s.kind === "titles" && !s.keys?.length) &&
+    !spec.sources.some(isSourceComplete);
+  const needsRule =
+    isNew &&
+    !templateId &&
+    !incoming &&
+    !includeEverything &&
+    (!spec.releaseMode || spec.releaseMode === "released") &&
+    spec.sources.length === 1 &&
+    spec.sources[0]?.kind === "catalog" &&
+    ![...spec.rules, ...spec.exclude].some(isRuleComplete);
+  const hidePreview = choosingStart || emptyPicked || needsRule;
+  const usagePages = [
+    ...new Map(
+      usage.data?.map((use) => [use.page, use.pageName.split(" › ")[0] ?? use.pageName]),
+    ).values(),
+  ];
+  const pages = new Intl.ListFormat(locale, { style: "long", type: "conjunction" }).format(
+    usagePages,
+  );
+
   // ---- Live preview ---------------------------------------------------------
   // i18n: memo holds no copy (the server preview request key)
   const previewKey = useMemo(() => JSON.stringify(previewableSpec(spec)), [spec]);
@@ -230,12 +277,18 @@ export default function CollectionEditor() {
   const [previewLoading, setPreviewLoading] = useState(false);
   const [previewNonce, setPreviewNonce] = useState(0);
   useEffect(() => {
-    if (!ready || !activePreviewKey) return;
+    if (!ready || !activePreviewKey || hidePreview) {
+      setPreview(null);
+      setPreviewError(null);
+      setPreviewLoading(false);
+      return;
+    }
     const ctl = new AbortController();
     setPreviewLoading(true);
     api
       .previewCollection(JSON.parse(activePreviewKey) as CollectionSpec, ctl.signal)
       .then((p) => {
+        if (ctl.signal.aborted) return;
         setPreview(p);
         setPreviewError(null);
       })
@@ -246,7 +299,7 @@ export default function CollectionEditor() {
         if (!ctl.signal.aborted) setPreviewLoading(false);
       });
     return () => ctl.abort();
-  }, [activePreviewKey, ready, previewNonce]);
+  }, [activePreviewKey, ready, previewNonce, hidePreview]);
 
   // ---- Persistence ------------------------------------------------------------
   const [saving, setSaving] = useState(false);
@@ -260,45 +313,74 @@ export default function CollectionEditor() {
   const wide = useMediaQuery("(min-width: 1024px)");
   const [pane, setPane] = useState<"edit" | "preview">("edit");
 
-  const save = useCallback(async () => {
-    const next = spec;
-    const found = specProblems(next);
-    setProblems(found);
-    if (found.length) {
-      toast.error(t("Not saved yet"), { description: found[0] });
-      return;
-    }
-    setSaving(true);
-    try {
-      const saved = normalizeSpec(
-        id ? await api.updateCollection(id, next) : await api.createCollection(next),
-      );
-      clearDraft(dKey);
-      setRestored(null);
-      setSavedLocallyAt(null);
-      setUserEdited(false);
-      setBaseline(saved);
-      history.reset(saved);
-      setHydration((prev) => ({
-        rev: prev.rev + 1,
-        key: JSON.stringify(previewableSpec(saved)),
-      }));
-      toast.success(t("Saved"));
-      // "New collection…" from a Recommendations row picker: back to the
-      // page, with the new collection as the row's source.
-      const back = search.get("returnTo");
-      if (!id && saved.id && back?.startsWith("/recommendations?"))
-        navigate(`${back}${encodeURIComponent(saved.id)}`, { replace: true });
-      else if (!id && saved.id)
-        navigate(`/collections/${encodeURIComponent(saved.id)}`, { replace: true });
-      // "Edit collection" from a Recommendations row: back to that row.
-      else if (studioBackLink(search)) navigate(studioBackLink(search)!);
-    } catch (e) {
-      toast.error(t("Couldn't save"), { description: errorMessage(e) });
-    } finally {
-      setSaving(false);
-    }
-  }, [spec, id, dKey, history, navigate, search]);
+  const save = useCallback(
+    async (addToPage = false) => {
+      if (saving) return;
+      const next = spec;
+      const found = specProblems(next);
+      if (!found.length && needsRule) {
+        setTab("build");
+        setBuildChosen(true);
+        found.push(t("Add a rule to choose titles"));
+      }
+      setProblems(found);
+      if (found.length) {
+        toast.error(t("Not saved yet"), { description: found[0] });
+        return;
+      }
+      setSaving(true);
+      try {
+        const saved = normalizeSpec(
+          id ? await api.updateCollection(id, next) : await api.createCollection(next),
+        );
+        clearDraft(dKey);
+        setRestored(null);
+        setSavedLocallyAt(null);
+        setUserEdited(false);
+        setBaseline(saved);
+        history.reset(saved);
+        setHydration((prev) => ({
+          rev: prev.rev + 1,
+          key: JSON.stringify(previewableSpec(saved)),
+        }));
+        toast.success(t("Collection saved"));
+        // "New collection…" from a Recommendations row picker: back to the
+        // page, with the new collection as the row's source.
+        const back = search.get("returnTo");
+        if (addToPage && saved.id) navigate(addToPageHref(saved.id), { replace: true });
+        else if (!id && saved.id && back?.startsWith("/recommendations?"))
+          navigate(`${back}${encodeURIComponent(saved.id)}`, { replace: true });
+        else if (!id && saved.id)
+          navigate(`/collections/${encodeURIComponent(saved.id)}`, {
+            replace: true,
+            state: { savedCollection: saved.id },
+          });
+        // "Edit collection" from a Recommendations row: back to that row.
+        else if (studioBackLink(search)) navigate(studioBackLink(search)!);
+        else if (saved.id)
+          navigate(location.pathname + location.search, {
+            replace: true,
+            state: { savedCollection: saved.id },
+          });
+      } catch (e) {
+        toast.error(t("Couldn't save"), { description: errorMessage(e) });
+      } finally {
+        setSaving(false);
+      }
+    },
+    [
+      spec,
+      id,
+      dKey,
+      history,
+      navigate,
+      search,
+      saving,
+      needsRule,
+      location.pathname,
+      location.search,
+    ],
+  );
 
   const rebuild = async () => {
     if (!id) return;
@@ -413,6 +495,20 @@ export default function CollectionEditor() {
       </div>
     );
 
+  const applyRules = (draft: CollectionSpec) => {
+    setBuildChosen(true);
+    update({
+      sources: draft.sources,
+      rules: draft.rules,
+      exclude: draft.exclude,
+      match: draft.match,
+      sort: draft.sort,
+      sortDesc: draft.sortDesc,
+      mediaType: draft.mediaType,
+      name: spec.name.trim() ? spec.name : draft.name,
+      description: spec.description || draft.description,
+    });
+  };
   const showEdit = wide || pane === "edit";
   const showPreview = wide || pane === "preview";
 
@@ -438,13 +534,16 @@ export default function CollectionEditor() {
           </span>
         </div>
         <div className="mt-2 flex flex-wrap items-center gap-2">
-          <Input
-            value={spec.name}
-            onChange={(e) => update({ name: e.currentTarget.value }, "name")}
-            placeholder={t("Name your collection")}
-            aria-label={t("Collection name")}
-            className="h-11 min-w-0 flex-1 basis-full border-transparent sm:min-w-64 sm:basis-0 bg-transparent px-1 text-xl font-semibold shadow-none hover:border-border focus-visible:border-primary sm:text-xl"
-          />
+          <label className="min-w-0 flex-1 basis-full text-sm font-medium sm:min-w-64 sm:basis-0">
+            {t("Name")}
+            <Input
+              value={spec.name}
+              onChange={(e) => update({ name: e.currentTarget.value }, "name")}
+              placeholder={t("Name your collection")}
+              aria-label={t("Collection name")}
+              className="mt-1 h-11 w-full text-xl font-semibold"
+            />
+          </label>
           <div className="flex flex-wrap items-center gap-1.5">
             <Button
               variant="ghost"
@@ -474,9 +573,11 @@ export default function CollectionEditor() {
             >
               <Redo2 size={16} />
             </Button>
-            <Button variant="ghost" size="sm" onClick={() => setDescribeOpen(true)}>
-              <Sparkles size={15} /> {t("Describe it")}
-            </Button>
+            {!choosingStart && (
+              <Button variant="ghost" size="sm" onClick={() => setDescribeOpen(true)}>
+                <Sparkles size={15} /> {t("Describe it")}
+              </Button>
+            )}
             <ActionMenu
               label={t("Collection actions")}
               variant="outline"
@@ -532,7 +633,32 @@ export default function CollectionEditor() {
             </>
           </div>
         </div>
+        {usagePages.length > 1 && (
+          <p className="mt-2 text-sm text-fg-muted">
+            {t("Used on {pages}. Changes apply to all of them.", { pages })}
+          </p>
+        )}
       </header>
+      {choosingStart && tab === "build" && (
+        <div className="grid gap-3 border-b border-border bg-surface p-4 sm:grid-cols-3 sm:p-6">
+          <Button variant="outline" className="h-16" onClick={() => setDescribeOpen(true)}>
+            <Sparkles size={17} /> {t("Describe it")}
+          </Button>
+          <Button
+            variant="outline"
+            className="h-16"
+            onClick={() => {
+              if (dirty) saveDraft(dKey, spec, baseline?.updatedAt);
+              navigate("/collections/templates", { state: { name: spec.name, draftKey: dKey } });
+            }}
+          >
+            <LayoutTemplate size={17} /> {t("Start from a template")}
+          </Button>
+          <Button variant="outline" className="h-16" onClick={() => setBuildChosen(true)}>
+            <PencilRuler size={17} /> {t("Build it yourself")}
+          </Button>
+        </div>
+      )}
 
       {restored || problems.length ? (
         <div className="shrink-0 space-y-2 border-b border-border bg-surface px-3 py-2 sm:px-6">
@@ -604,23 +730,80 @@ export default function CollectionEditor() {
                   { key: "used", label: t("Where it shows") },
                 ]}
               />
+              {tab === "build" && !choosingStart && (
+                <nav
+                  aria-label={t("Jump to a section")}
+                  className="flex flex-wrap gap-x-3 gap-y-1 py-2 text-xs font-medium"
+                >
+                  {(
+                    [
+                      ["sources-section", t("Sources")],
+                      ["rules-section", t("Rules")],
+                      ["sort-section", t("Sort and limit")],
+                    ] as const
+                  ).map(([target, label]) => (
+                    <button
+                      key={target}
+                      type="button"
+                      className="text-primary hover:underline"
+                      onClick={() =>
+                        document.getElementById(target)?.scrollIntoView({ block: "start" })
+                      }
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </nav>
+              )}
             </div>
             <div className="min-w-0 p-3 sm:p-5">
-              {tab === "build" ? (
+              {tab === "build" && !choosingStart ? (
                 <div className="space-y-6">
-                  <BuildPanel spec={spec} update={update} region={region} />
+                  <BuildPanel
+                    spec={spec}
+                    update={update}
+                    region={region}
+                    defaultPickedOrder={
+                      isNew &&
+                      !sortChosen &&
+                      spec.sort === blankSpec().sort &&
+                      !templateId &&
+                      !incoming
+                    }
+                    onChooseSort={() => setSortChosen(true)}
+                    popularityRange={preview?.popularityRange}
+                    previewTotal={preview?.matchedTotal ?? preview?.total}
+                    onIncludeEverything={needsRule ? includeAllTitles : undefined}
+                    previewCurrent={
+                      activePreviewKey === previewKey && !previewLoading && !previewError
+                    }
+                  />
                   <SchedulePanel spec={spec} update={update} />
                 </div>
               ) : null}
               {tab === "artwork" ? (
                 <ArtworkPanel spec={spec} update={update} preview={preview?.items ?? []} />
               ) : null}
-              {tab === "used" ? <UsedOnPanel spec={spec} update={update} usage={usage} /> : null}
+              {tab === "used" ? (
+                <UsedOnPanel
+                  spec={spec}
+                  update={update}
+                  usage={usage}
+                  titleCount={hidePreview ? 0 : (preview?.total ?? spec.itemCount)}
+                  action={
+                    !spec.id ? (
+                      <Button disabled={saving} onClick={() => void save(true)}>
+                        <Plus size={15} /> {t("Save and add to a page…")}
+                      </Button>
+                    ) : undefined
+                  }
+                />
+              ) : null}
             </div>
           </aside>
         ) : null}
 
-        {showPreview ? (
+        {showPreview && (!choosingStart || tab !== "build") ? (
           <section
             className="app-scroll min-h-0 min-w-0 flex-1 overflow-y-auto bg-bg-subtle"
             aria-label={t("Live preview")}
@@ -641,7 +824,7 @@ export default function CollectionEditor() {
                 ) : (
                   <ArtworkPreview
                     spec={spec}
-                    items={preview?.items ?? []}
+                    items={emptyPicked ? [] : (preview?.items ?? [])}
                     size="sm"
                     className="w-20 shrink-0 sm:w-24"
                   />
@@ -681,27 +864,43 @@ export default function CollectionEditor() {
                 <h2 className="flex items-center gap-2 text-sm font-semibold text-fg">
                   {t("Preview")}
                   <span className="font-normal text-fg-muted" aria-live="polite">
-                    {preview && !spec.updates ? collectionStatus(spec, preview.total) : ""}
+                    {preview && !hidePreview && !spec.updates
+                      ? collectionStatus(spec, preview.matchedTotal ?? preview.total)
+                      : ""}
                   </span>
-                  {previewLoading ? <Spinner size={14} label={t("Updating preview")} /> : null}
+                  {previewLoading && !emptyPicked ? (
+                    <Spinner size={14} label={t("Updating preview")} />
+                  ) : null}
                 </h2>
-                {preview ? (
+                {preview && !hidePreview ? (
                   <span className="text-xs text-fg-subtle">
-                    {preview.items.length < preview.total
-                      ? t("Showing the first {count} · {ms} ms", {
-                          count: formatNumber(preview.items.length),
-                          ms: preview.tookMs,
-                        })
-                      : `${preview.tookMs} ms`}
+                    {preview.items.length < (preview.matchedTotal ?? preview.total)
+                      ? t("Showing {count}", { count: formatNumber(preview.items.length) })
+                      : null}
                   </span>
                 ) : null}
               </div>
-              {preview?.warnings?.map((w) => (
-                <Alert key={w} variant="warning">
-                  <AlertDescription>{w}</AlertDescription>
-                </Alert>
-              ))}
-              {previewError ? (
+              {!hidePreview &&
+                preview?.warnings?.map((w) => (
+                  <Alert key={w} variant="warning">
+                    <AlertDescription>{w}</AlertDescription>
+                  </Alert>
+                ))}
+              {needsRule ? (
+                <EmptyState
+                  icon={<SearchX />}
+                  title={t("Add a rule to choose titles")}
+                  action={
+                    !wide ? (
+                      <Button variant="outline" onClick={includeAllTitles}>
+                        {t("Include everything")}
+                      </Button>
+                    ) : undefined
+                  }
+                />
+              ) : emptyPicked ? (
+                <EmptyState icon={<SearchX />} title={t("Add titles to see them here")} />
+              ) : previewError ? (
                 <ErrorPanel error={previewError} onRetry={() => setPreviewNonce((n) => n + 1)} />
               ) : !preview ? (
                 <PosterSkeletons count={18} />
@@ -724,24 +923,13 @@ export default function CollectionEditor() {
       <DescribeDialog
         open={describeOpen}
         onClose={() => setDescribeOpen(false)}
-        applyLabel={t("Replace rules")}
-        onApply={(g) =>
-          update({
-            sources: g.sources,
-            rules: g.rules,
-            exclude: g.exclude,
-            match: g.match,
-            sort: g.sort,
-            sortDesc: g.sortDesc,
-            mediaType: g.mediaType,
-            name: spec.name.trim() ? spec.name : g.name,
-            description: spec.description || g.description,
-          })
+        applyLabel={isNew ? t("Use these rules") : t("Create a new collection")}
+        onApply={
+          isNew ? applyRules : (draft) => navigate(newCollectionHref(), { state: { spec: draft } })
         }
-        secondary={{
-          label: t("Open as new collection"),
-          onApply: (g) => navigate(newCollectionHref(), { state: { spec: g } }),
-        }}
+        secondary={
+          isNew ? undefined : { label: t("Replace rules in this collection"), onApply: applyRules }
+        }
       />
     </section>
   );

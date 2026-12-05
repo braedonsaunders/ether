@@ -9,7 +9,7 @@ import {
 } from "@braedonsaunders/appkit-ui";
 import { Check, ChevronLeft, LayoutTemplate, Plus, Search } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
-import { Link, useNavigate } from "react-router-dom";
+import { Link, useLocation, useNavigate } from "react-router-dom";
 import { Drawer } from "../../components/Drawer";
 import { ErrorPanel } from "../../components/feedback";
 import { ToolbarPicker } from "../../components/ToolbarPicker";
@@ -36,8 +36,16 @@ function bundleSummary({ willCreate, willSkip }: CollectionTemplateBundlePreview
   );
 }
 
+import { DescribeDialog } from "./DescribeDialog";
+import { clearDraft } from "../../lib/history";
+
 export default function CollectionTemplates({ active = true }: { active?: boolean }) {
   const navigate = useNavigate();
+  const start = useLocation().state as { name?: string; draftKey?: string } | null;
+  const [describePrompt, setDescribePrompt] = useState<string | null>(null);
+  const abandonStart = () => {
+    if (start?.draftKey) clearDraft(start.draftKey);
+  };
   const catalogue = useAsync(() => Promise.all([api.templates(), api.templateBundles()]), []);
   const [query, setQuery] = useState("");
   const [category, setCategory] = useState("all");
@@ -50,7 +58,10 @@ export default function CollectionTemplates({ active = true }: { active?: boolea
   const matching = templates.filter(
     (template) =>
       (category === "all" || template.category === category) &&
-      `${t(template.name)} ${t(template.description)}`.toLocaleLowerCase().includes(needle),
+      [template.name, template.description, template.category, ...(template.tags ?? [])].some(
+        (text) =>
+          t(text).toLocaleLowerCase().includes(needle) || text.toLocaleLowerCase().includes(needle),
+      ),
   );
   const byId = new Map(matching.map((template) => [template.id, template]));
   const bundledIds = new Set(bundles.flatMap((bundle) => bundle.templateIds));
@@ -152,6 +163,13 @@ export default function CollectionTemplates({ active = true }: { active?: boolea
             <EmptyState
               icon={<LayoutTemplate />}
               title={t("No templates match")}
+              action={
+                needle ? (
+                  <Button onClick={() => setDescribePrompt(query.trim())}>
+                    {t("Describe it instead")}
+                  </Button>
+                ) : undefined
+              }
               className="py-16"
             />
           ) : (
@@ -257,8 +275,9 @@ export default function CollectionTemplates({ active = true }: { active?: boolea
                   aria-label={t("Use template {name}", { name: t(selected.name) })}
                   onClick={() => {
                     setSelectedId(null);
+                    abandonStart();
                     navigate(newCollectionHref({ template: selected.id }), {
-                      state: { fromTemplates: true },
+                      state: { fromTemplates: true, name: start?.name },
                     });
                   }}
                 >
@@ -269,6 +288,20 @@ export default function CollectionTemplates({ active = true }: { active?: boolea
           )}
         </Drawer>
       )}
+      <DescribeDialog
+        open={describePrompt !== null}
+        initialPrompt={describePrompt ?? undefined}
+        onClose={() => setDescribePrompt(null)}
+        onApply={(spec) => {
+          abandonStart();
+          navigate(newCollectionHref(), {
+            state: {
+              spec: { ...spec, name: start?.name?.trim() || spec.name },
+              fromTemplates: true,
+            },
+          });
+        }}
+      />
     </Workspace>
   );
 }

@@ -38,6 +38,8 @@ export function SourceEditor({
   unavailable,
   mediaType,
   label: customLabel,
+  pickedSort,
+  onUsePickedOrder,
 }: {
   source: Source;
   onChange: (s: Source) => void;
@@ -50,6 +52,8 @@ export function SourceEditor({
   unavailable?: string;
   mediaType?: "movie" | "show";
   label?: string;
+  pickedSort?: string;
+  onUsePickedOrder?: () => void;
   lookupPolicy?: { storedOnly: boolean; onChange: (storedOnly: boolean) => void };
 }) {
   const n = index + 1;
@@ -117,6 +121,14 @@ export function SourceEditor({
           </MoreOptions>
         </div>
       ) : null}
+      {source.kind === "titles" && pickedSort && (
+        <p className="mt-2 text-xs text-fg-muted">
+          {t("Shown sorted by {sort}. Choose Your order to keep this order.", { sort: pickedSort })}{" "}
+          <button type="button" className="text-primary underline" onClick={onUsePickedOrder}>
+            {t("Your order")}
+          </button>
+        </p>
+      )}
       {unavailable ? (
         <p className="mt-2 text-sm text-fg-muted">{unavailable}</p>
       ) : (
@@ -568,9 +580,7 @@ function HandPicked({ keys, onChange }: { keys: string[]; onChange: (k: string[]
       )}
       {keys.length > 1 ? (
         <p className="text-[11px] text-fg-subtle">
-          {t(
-            "Drag the handle or use the arrows to reorder. Sort by “Source order” to keep this order.",
-          )}
+          {t("Drag the handle or use the arrows to reorder.")}
         </p>
       ) : null}
     </div>

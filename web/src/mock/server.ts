@@ -836,6 +836,14 @@ export function createFakeServer(opts: FakeOptions = {}) {
     }[]
   >();
   const catalog = buildCatalog();
+  const popularity = catalog
+    .map((item) => item.popularity)
+    .filter((score) => score > 0)
+    .sort((a, b) => a - b);
+  const popularityRange = {
+    low: popularity[Math.floor((popularity.length - 1) / 10)] ?? 0,
+    high: popularity[Math.floor(((popularity.length - 1) * 9) / 10)] ?? 0,
+  };
   const byKey = new Map(catalog.map((t) => [t.key, t]));
   const overrides = new Map<string, Partial<Fields>>();
   const sources = new Map<string, Fields>();
@@ -1264,18 +1272,29 @@ export function createFakeServer(opts: FakeOptions = {}) {
         }),
       );
     }
-    state.collections.push(
-      normalizeSpec({
-        id: "ether-row-shelf--new",
-        name: "New Releases",
-        builtIn: true,
-        rowPluginId: "org.ether.cinema",
-        rowPluginName: "Cinema Guide",
-        sources: [{ kind: "ether-row:shelf", params: { shelf: "new" } }],
-        updates: "live",
-        itemCount: 0,
-      }),
-    );
+    for (const name of [
+      "Featured movies",
+      "Featured series",
+      "New movies",
+      "New series",
+      "Popular movies",
+      "Popular series",
+    ]) {
+      const shelf = name.toLowerCase().replace(" ", "-");
+      state.collections.push(
+        normalizeSpec({
+          id: `ether-row-shelf--${shelf}`,
+          name,
+          description: "Titles chosen by this plugin.",
+          builtIn: true,
+          rowPluginId: "org.ether.cinema",
+          rowPluginName: "Cinemeta",
+          sources: [{ kind: "ether-row:shelf", params: { shelf } }],
+          updates: "live",
+          itemCount: 0,
+        }),
+      );
+    }
   }
 
   if (opts.collectionBulkDemo) {
@@ -1587,6 +1606,8 @@ export function createFakeServer(opts: FakeOptions = {}) {
       spec.rotate && spec.rotate.size > 0 ? limited.slice(0, spec.rotate.size) : limited;
     return {
       total,
+      matchedTotal: items.length,
+      popularityRange,
       items: shown.slice(0, 60).map(card),
       warnings,
       tookMs: Math.max(1, Math.round(performance.now() - started)) + 9,

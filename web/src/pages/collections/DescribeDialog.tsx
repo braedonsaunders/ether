@@ -105,7 +105,8 @@ export function DescribeDialog({
   open,
   onClose,
   onApply,
-  applyLabel = t("Open in editor"),
+  applyLabel = t("Create a new collection"),
+  initialPrompt,
   onSaved,
   secondary,
 }: {
@@ -113,6 +114,7 @@ export function DescribeDialog({
   onClose: () => void;
   onApply: (spec: CollectionSpec) => void;
   applyLabel?: string;
+  initialPrompt?: string;
   /** Offers one-click save; called with the stored collection. */
   onSaved?: (saved: CollectionSpec) => void;
   /** A second way to use the draft, beside applyLabel. */
@@ -247,6 +249,9 @@ export function DescribeDialog({
   const [browsing, setBrowsing] = useState(false);
   const [browseParams, setBrowseParams] = useState(() => new URLSearchParams());
   const chat = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (open && initialPrompt) fillComposer(chat.current, initialPrompt);
+  }, [open, initialPrompt]);
   const lastAssistant = [...messages].reverse().find((m) => m.role === "assistant");
 
   /** Ends the conversation: the collection (or nothing) is the outcome. */

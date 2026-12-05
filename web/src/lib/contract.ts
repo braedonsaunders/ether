@@ -384,9 +384,11 @@ export interface CollectionUsage {
 
 export interface CollectionPreview {
   total: number;
+  matchedTotal?: number;
   items: TitleCard[];
   warnings: string[];
   tookMs: number;
+  popularityRange?: { low: number; high: number };
 }
 
 export interface CollectionTemplate {
@@ -394,6 +396,7 @@ export interface CollectionTemplate {
   name: string;
   description: string;
   category: string;
+  tags?: string[];
   spec: CollectionSpec;
 }
 

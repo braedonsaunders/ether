@@ -55,6 +55,8 @@ const SpecGuide = `- name (short, like a streaming-service row title), descripti
 - fields and value types:
   genre (TMDB genre names: Action, Adventure, Animation, Comedy, Crime, Documentary, Drama, Family, Fantasy, History, Horror, Music, Mystery, Romance, Science Fiction, Thriller, War, Western), keyword (TMDB keyword names), person (names), studio, network, country (ISO codes like "KR"), language (ISO 639-1 like "ko"), contentRating ("PG-13"…)
      ops: is (has all), in (any of), isNot / notIn (none of); value: a string or a list of strings
+     contentRating also accepts lte with one rating, e.g. {"field":"contentRating","op":"lte","value":"PG"}.
+     When suitability for children or a family audience is requested, always apply a contentRating ceiling based on the youngest age mentioned. Default to PG for families or elementary-school children when no stricter limit is requested. Use G or TV-Y for very young children. Do not treat Family or Animation as a substitute for an age limit. Use match all for a ceiling that applies to every title. If other rules must use match any, put a contentRating notIn rule in exclude, listing all allowed ratings (e.g. G and PG for a PG ceiling). Exclude unrated titles for these requests. Keep the age limit through refinements unless the owner asks to change it.
   year, decade (e.g. 1980), rating (TMDB 0-10), votes (vote count), popularity, runtime (minutes)
      ops: gte, lte, between ([lo, hi]), is
   released, latestEpisode (TV), latestSeasonPremiere (TV): ops within ("90d", "2y") or gte/lte/between with "YYYY-MM-DD" or offsets like "-30d", "+90d"

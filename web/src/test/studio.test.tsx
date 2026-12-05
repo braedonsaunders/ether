@@ -20,6 +20,7 @@ describe("Collection Studio editor", () => {
     const { fake } = renderApp("/collections/new?draft=test-upcoming");
     const name = await screen.findByLabelText("Collection name", {}, { timeout: 10000 });
     fireEvent.change(name, { target: { value: "Look Ahead" } });
+    fireEvent.click(screen.getByRole("button", { name: "Build it yourself" }));
     expect(screen.queryByLabelText("Look ahead (days)")).toBeNull();
     fireEvent.click(screen.getByRole("radio", { name: "Upcoming" }));
     fireEvent.change(screen.getByLabelText("Look ahead (days)"), { target: { value: "45" } });
@@ -60,7 +61,7 @@ describe("Collection Studio editor", () => {
       "href",
       "/recommendations?add=collection%3Ac1",
     );
-    fireEvent.click(within(drawer).getByRole("switch", { name: /Show in Collections/ }));
+    fireEvent.click(within(drawer).getByRole("switch", { name: /Show in the Collections tab/ }));
     fireEvent.click(within(drawer).getByRole("button", { name: /^Save$/ }));
     await waitFor(
       () =>
@@ -87,7 +88,9 @@ describe("Collection Studio editor", () => {
     const name = await screen.findByLabelText("Collection name", {}, WAIT);
     fireEvent.change(name, { target: { value: "Late-night thrillers" } });
 
-    // The initial preview arrives without any rules.
+    fireEvent.click(screen.getByRole("button", { name: "Build it yourself" }));
+    fireEvent.click(screen.getByRole("button", { name: "Include everything" }));
+    // The chosen catalogue preview arrives without any rules.
     await waitFor(() => expect(previewBodies(fake).length).toBeGreaterThan(0), WAIT);
     expect(
       await within(await screen.findByRole("region", { name: "Live preview" }, WAIT)).findByText(
@@ -155,6 +158,7 @@ describe("Collection Studio editor", () => {
   it("adds TV air-date rules and previews matching returning shows", async () => {
     const { fake } = renderApp("/collections/new?draft=air-rules");
     await screen.findByLabelText("Collection name", {}, WAIT);
+    fireEvent.click(screen.getByRole("button", { name: "Build it yourself" }));
     fireEvent.click(screen.getByRole("radio", { name: "TV shows" }));
     fireEvent.click(screen.getByRole("button", { name: /Add rule/ }));
     fireEvent.click(await screen.findByRole("menuitem", { name: "Latest season premiere" }));
@@ -191,6 +195,8 @@ describe("Collection Studio editor", () => {
   it("sends each air-date sort and direction to the live preview", async () => {
     const { fake } = renderApp("/collections/new?draft=air-sort");
     await screen.findByLabelText("Collection name", {}, WAIT);
+    fireEvent.click(screen.getByRole("button", { name: "Build it yourself" }));
+    fireEvent.click(screen.getByRole("button", { name: "Include everything" }));
     for (const [label, sort] of [
       ["Latest aired episode", "latestEpisode"],
       ["Latest season premiere", "latestSeasonPremiere"],

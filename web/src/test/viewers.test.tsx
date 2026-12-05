@@ -630,7 +630,7 @@ it("shows an unbounded responsive dashboard and ordered viewer sections", async 
   ]);
   const dashboard = screen.getByLabelText("Viewer dashboard");
   expect(dashboard).not.toHaveClass("overflow-hidden");
-  expect(dashboard.firstElementChild).toHaveClass("grid-cols-1", "sm:grid-cols-3");
+  expect(dashboard.querySelector(".grid")).toHaveClass("grid-cols-1", "sm:grid-cols-3");
   expect(screen.getByText("Plays in 30 days")).toBeInTheDocument();
   expect(screen.queryByText("How they sign in")).toBeNull();
   fireEvent.click(within(tabs).getByRole("tab", { name: "Recent activity" }));

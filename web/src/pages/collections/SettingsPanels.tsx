@@ -14,7 +14,7 @@ import { Field, NumberInput } from "../../components/fields";
 import { TitleSearch } from "../../components/pickers";
 import type { ArtworkMode, CollectionSpec, CollectionUse, TitleCard } from "../../lib/contract";
 import type { AsyncState } from "../../lib/hooks";
-import { localized, t } from "../../i18n";
+import { localized, t, tn } from "../../i18n";
 import { REFRESH_OPTIONS } from "../../lib/rules";
 import type { SpecUpdate } from "./BuildPanel";
 import { artworkPreviewURL, artworkSource } from "./artwork";
@@ -521,16 +521,22 @@ export function UsedOnPanel({
   spec,
   update,
   usage,
+  action,
+  titleCount,
 }: {
   spec: CollectionSpec;
   update: SpecUpdate;
   usage: AsyncState<CollectionUse[]>;
+  action?: React.ReactNode;
+  titleCount?: number;
 }) {
   return (
     <div className="space-y-6">
       <ToggleRow
-        title={t("Show in Collections")}
-        description={t("Show it in the apps’ Collections view and in Collections cards.")}
+        title={t("Show in the Collections tab for everyone who can see these titles")}
+        description={
+          titleCount == null ? undefined : tn(titleCount, "{count} title", "{count} titles")
+        }
         checked={spec.browseInApps}
         onChange={(browseInApps) => update({ browseInApps })}
       />
@@ -538,7 +544,7 @@ export function UsedOnPanel({
         <h3 id="used-on-h" className="text-sm font-semibold text-fg">
           {t("Pages")}
         </h3>
-        <UsedOn collectionId={spec.id} collectionName={spec.name} usage={usage} />
+        {action ?? <UsedOn collectionId={spec.id} collectionName={spec.name} usage={usage} />}
       </section>
     </div>
   );

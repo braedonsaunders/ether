@@ -146,7 +146,8 @@ function limitsSummary(u: EtherUser | undefined): string {
         rating: ratingLevelLabel(u.maxContentRating).split(" · ").join("/"),
       }),
     );
-  return parts.length ? parts.join(" · ") : t("Server defaults");
+  if (!u.maxContentRating && !u.isOwner) parts.push(t("No content rating limit"));
+  return parts.length ? parts.join(" · ") : "—";
 }
 
 function People() {
@@ -285,7 +286,7 @@ function People() {
           },
           {
             key: "limits",
-            header: t("Limits"),
+            header: t("Viewing limits"),
             cell: (v) => (
               <span className="text-fg-muted">
                 {users.data ? limitsSummary(byId.get(v.id)) : ""}

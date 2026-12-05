@@ -20,7 +20,11 @@ func Templates() []core.CollectionTemplate {
 			sp.Description = d.desc
 		}
 		Normalize(&sp)
-		out = append(out, core.CollectionTemplate{ID: d.id, Name: d.name, Description: d.desc, Category: d.cat, Spec: cloneSpec(sp)})
+		template := core.CollectionTemplate{ID: d.id, Name: d.name, Description: d.desc, Category: d.cat, Spec: cloneSpec(sp)}
+		if d.id == "awards-best-picture-winners" {
+			template.Tags = []string{extend.T("Oscars").Source, extend.T("Awards").Source}
+		}
+		out = append(out, template)
 	}
 	return out
 }
@@ -254,6 +258,8 @@ var templateDefs = []templateDef{
 			sortBy("rating", true), limit(60), rotateDaily(20), excl(mkRule("genre", "in", []string{"Documentary", "Music", "TV Movie"})))},
 	{"modern-classics", extend.T("Modern Classics").Source, extend.T("Acclaimed films from 2000 to 2015.").Source, catAcclaimed,
 		with(tpl(extend.T("Modern Classics").Source, MediaMovie, catalogSrc(), mkRule("year", "between", []int{2000, 2015}), mkRule("rating", "gte", 7.8), mkRule("votes", "gte", 3000)), sortBy("rating", true))},
+	{"awards-best-picture-winners", extend.T("Academy Award Best Picture winners").Source, extend.T("Films that won Best Picture at the Oscars, updated from MDBList.").Source, catAcclaimed,
+		with(mdbTpl(extend.T("Academy Award Best Picture winners").Source, MediaMovie, "https://mdblist.com/lists/sheeper/oscar-best-picture-winners/json", "#d4af37"), limit(0), refresh(RefreshWeekly))},
 	{"awards-oscar-winners", extend.T("Oscar Winners").Source, extend.T("Academy Award winning films across categories, synced from MDBList.").Source, catAcclaimed,
 		with(mdbTpl(extend.T("Oscar Winners").Source, MediaMovie, "https://mdblist.com/lists/atalante421/oscar-winners/json", "#d4af37"), refresh(RefreshWeekly))},
 	{"awards-golden-globes-winners", extend.T("Golden Globes Winners").Source, extend.T("Golden Globe winning films across categories, synced from MDBList.").Source, catAcclaimed,

@@ -366,8 +366,12 @@ function CollectionsLayout() {
   const browseSearch = useRef(editing ? "" : location.search);
   if (path === "/collections") browseSearch.current = location.search;
   const outlet = useOutlet({
-    close: () =>
-      navigate(templates ? "/collections/templates" : `/collections${browseSearch.current}`),
+    close: () => {
+      const savedId = (location.state as { savedCollection?: string } | null)?.savedCollection;
+      const params = new URLSearchParams(browseSearch.current);
+      if (savedId) params.set("collection", savedId);
+      navigate(templates ? "/collections/templates" : `/collections?${params}`);
+    },
   });
   return (
     <>

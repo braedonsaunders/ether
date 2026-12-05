@@ -82,6 +82,9 @@ func (s *Service) RegisterEtherRow(info core.RowSourceInfo, load func(context.Co
 // Both inserts are idempotent across restarts and safe to retry after a
 // page save fails. IDs are disjoint from ordinary and shipped collections.
 func (s *Service) EnsureEtherRow(ctx context.Context, id, title string, src core.CollectionSource, description, previousID string) error {
+	if src.Kind == EtherRowSource("shelf") && src.List != "" {
+		title, description = pluginShelfCopy(title, description, src)
+	}
 	sp := core.CollectionSpec{Name: title, Description: description, MediaType: MediaMixed, Sources: []core.CollectionSource{src}, Sort: "source", Refresh: RefreshLive}
 	Normalize(&sp)
 	raw, err := specJSON(sp)
