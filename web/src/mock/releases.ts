@@ -96,6 +96,12 @@ const VARIANTS: Variant[] = [
     gb: 1.4,
     indexer: "Indexer One",
   },
+  {
+    suffix: "3D.HSBS.1080p.BluRay.x264-GROUP",
+    info: { height: 1080, source: "bluray", videoCodec: "h264", stereo3d: "HSBS" },
+    gb: 10.8,
+    indexer: "Indexer Two",
+  },
 ];
 
 interface Playable {
@@ -306,6 +312,7 @@ export function createReleaseConsoleMock(catalog: FakeTitle[]) {
       (info.dolbyVision ? 10 : 0) +
       Math.min(9, Math.log10((rel.grabs ?? 0) + 1) * 3);
     if (blocks.has(rel.id)) return { reason: "marked bad", score };
+    if (info.stereo3d) return { reason: "3D copies require Play Version", score };
     if (info.source === "cam") return { reason: "cam not allowed", score };
     if (info.source === "screener") return { reason: "screener not allowed", score };
     const max = profile === "4K" || profile === "none" ? 2160 : profile === "720p" ? 720 : 1080;

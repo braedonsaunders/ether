@@ -1137,7 +1137,7 @@ func ChooseFile(files []File, target *core.ReleaseTarget) (File, error) {
 		copy.Episode = target.AddonSpecialEpisode
 		target = &copy
 	}
-	if f, ok := sourceNamedFile(files, target); ok {
+	if f, ok := sourceNamedFile(files, target); ok && !releaseparse.IsStereo(releaseparse.StereoName(f.Path)) {
 		return f, nil
 	}
 	var videos []File
@@ -1159,7 +1159,16 @@ func ChooseFile(files []File, target *core.ReleaseTarget) (File, error) {
 		}
 		return File{}, fmt.Errorf("%w (%s)", errNoVideo, torrentFileSummary(files))
 	}
-	sort.SliceStable(videos, func(i, j int) bool { return videos[i].Size > videos[j].Size })
+	stereo := make(map[string]bool, len(videos))
+	for _, f := range videos {
+		stereo[f.Path] = releaseparse.IsStereo(releaseparse.StereoName(f.Path))
+	}
+	sort.SliceStable(videos, func(i, j int) bool {
+		if stereo[videos[i].Path] != stereo[videos[j].Path] {
+			return !stereo[videos[i].Path]
+		}
+		return videos[i].Size > videos[j].Size
+	})
 	if target == nil || target.Episode <= 0 {
 		if target != nil && len(videos) > 1 && len(target.WantedLanguages) > 0 {
 			mc := make([]releaseparse.MovieCandidate, len(videos))

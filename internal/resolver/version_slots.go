@@ -223,6 +223,7 @@ func (s *Service) versionSlotsWithResults(ctx context.Context, req core.ResolveR
 	slots := s.configuredSlots(profile, req.Client, limit, langVersions)
 	var candidates []candidate
 	var discCandidates []candidate
+	var stereoCandidates []candidate
 	var auto core.Release
 	var autoRemembered bool
 	var autoReason core.AutoSelectionReason
@@ -302,6 +303,7 @@ func (s *Service) versionSlotsWithResults(ctx context.Context, req core.ResolveR
 			return slot.Kind == "language" && releaseCarriesLanguage(auto, slot.Language, titleOriginalLanguage(req.Title))
 		})
 	}
+	stereoCandidates, candidates = splitStereoCandidates(candidates)
 	picks := slotPicks(slots, candidates, auto, req, titleVC)
 	out := make([]core.ReleaseVariant, len(slots))
 	wanted := wantedAudio(profile, req.User, s.catalogLanguage())
@@ -379,7 +381,7 @@ func (s *Service) versionSlotsWithResults(ctx context.Context, req core.ResolveR
 			}
 		}
 	}
-	return out, nil
+	return s.appendStereoVersions(ctx, req, out, stereoCandidates, wanted, searchWarm), nil
 }
 
 // dedupeVersionSlots drops a filled slot whose release is already listed by
@@ -1443,7 +1445,7 @@ func (s *Service) DiscVariants(ctx context.Context, req core.ResolveRequest, exa
 			return false
 		}
 		return slices.ContainsFunc(offers, func(v core.ReleaseVariant) bool {
-			return v.DiscFormat != "" && (exact == "" || exact == v.Release.ID)
+			return v.DiscFormat != "" && (exact == v.Release.ID || exact == "" && !releaseparse.IsStereo(v.Release.Info.Stereo3D))
 		})
 	}
 	prep.offerReady = func(results []core.Release) bool {
@@ -1478,36 +1480,14 @@ func rankDiscCandidates(cands []candidate, pinID string) []candidate {
 	}
 	out := append([]candidate(nil), cands[:start]...)
 	for _, c := range cands[start:] {
-		if !discRelease3DOnly(c.rel) {
+		if !releaseparse.IsStereo(c.rel.Info.Stereo3D) {
 			out = append(out, c)
 		}
 	}
 	for _, c := range cands[start:] {
-		if discRelease3DOnly(c.rel) {
+		if releaseparse.IsStereo(c.rel.Info.Stereo3D) {
 			out = append(out, c)
 		}
 	}
 	return out
-}
-
-func discRelease3DOnly(r core.Release) bool {
-	tokens := strings.FieldsFunc(strings.ToUpper(r.Name), func(ch rune) bool {
-		return ch == ' ' || ch == '.' || ch == '_' || ch == '-'
-	})
-	seenYear := r.Info.Year == 0
-	for _, token := range tokens {
-		if !seenYear && len(token) == 4 && token[0] >= '1' && token[0] <= '2' &&
-			token[1] >= '0' && token[1] <= '9' && token[2] >= '0' && token[2] <= '9' && token[3] >= '0' && token[3] <= '9' {
-			seenYear = true
-			continue
-		}
-		if !seenYear {
-			continue
-		}
-		switch token {
-		case "3D", "SBS", "HSBS", "FSBS", "OU", "HOU", "FOU":
-			return true
-		}
-	}
-	return false
 }

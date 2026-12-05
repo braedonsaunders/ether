@@ -117,8 +117,17 @@ func (s *Service) variants(ctx context.Context, req core.ResolveRequest, max int
 	langVersions := s.languageVersionLanguages(profile, req.User)
 	strict = menuAudioCandidates(clearIdentityVariants(strict), langVersions, req.Title)
 	pool = menuAudioCandidates(clearIdentityVariants(pool), langVersions, req.Title)
+	stereo, pool := splitStereoCandidates(pool)
+	_, strict = splitStereoCandidates(strict)
+	wanted := wantedAudio(profile, req.User, s.catalogLanguage())
 	if len(strict) == 0 {
-		return nil, nil
+		if len(stereo) == 0 {
+			return nil, nil
+		}
+		slot := versionSlot{Kind: "auto"}
+		placeholder := core.Release{ID: slot.id(), Name: slotLabel(slot)}
+		auto := core.ReleaseVariant{ID: placeholder.ID, Label: placeholder.Name, Auto: true, Release: placeholder, Availability: core.VersionUnavailable}
+		return s.appendStereoVersions(ctx, req, []core.ReleaseVariant{auto}, stereo, wanted, ok), nil
 	}
 	autoStrict := s.autoVersionCandidates(req.Client, strict)
 	autoRel := strict[0].rel
@@ -135,7 +144,6 @@ func (s *Service) variants(ctx context.Context, req core.ResolveRequest, max int
 
 	var vs []core.ReleaseVariant
 	rcfg := s.resolverCfg()
-	wanted := wantedAudio(profile, req.User, s.catalogLanguage())
 	if _, perSource := rcfg.SourceVersionPlan(); perSource || rcfg.AlternativesPerResolution {
 		vs = slotPlanVariants(req.Title, s.configuredSlots(profile, req.Client, max, langVersions), pool, autoRel, req, titleVC, wanted)
 	} else {
@@ -168,7 +176,7 @@ func (s *Service) variants(ctx context.Context, req core.ResolveRequest, max int
 		}
 		if found {
 			identity := s.localEpisodeIdentity(ctx, req.Title, sreq, results)
-			if identity.reject(r, req.Title, sreq) != "" || (identity.ambiguous(r, req.Title, sreq) && !strict[0].identityWeak) {
+			if s.stereoRelease(r) || identity.reject(r, req.Title, sreq) != "" || (identity.ambiguous(r, req.Title, sreq) && !strict[0].identityWeak) {
 				played = ""
 			}
 		}
@@ -202,7 +210,8 @@ func (s *Service) variants(ctx context.Context, req core.ResolveRequest, max int
 			break
 		}
 	}
-	return s.includeVideoCopyVersion(ctx, req, pool, vs, wanted, max), nil
+	vs = s.includeVideoCopyVersion(ctx, req, pool, vs, wanted, max)
+	return s.appendStereoVersions(ctx, req, vs, stereo, wanted, ok), nil
 }
 
 // acceptableVariantAudio keeps unwanted single-language dubs as a last resort,

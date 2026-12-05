@@ -956,7 +956,7 @@ func searchExhausted(err error) bool {
 func settledOpenFailure(err error) bool {
 	return errors.Is(err, core.ErrArticleMissing) || errors.Is(err, core.ErrArticleCorrupt) ||
 		errors.Is(err, core.ErrReleaseRejected) || errors.Is(err, core.ErrWrongContent) ||
-		errors.Is(err, core.ErrVideoTranscodingDisabled)
+		errors.Is(err, core.ErrVideoTranscodingDisabled) || errors.Is(err, core.ErrStereoRequiresVersion)
 }
 
 // releasesFailed is the error after every attempted release failed to open.
@@ -1278,6 +1278,7 @@ func (m *Manager) openGeneration(ctx context.Context, s *session, res *core.Reso
 		// its actual byte size, never the aggregate pack or an unknown size.
 		file := res.Release
 		file.Size, file.Info.FullSeason = g.src.Size(), false
+		file.Info.Stereo3D = releaseparse.StereoLayout(file, g.src.Name(), g.infoSnapshot())
 		if video := g.infoSnapshot().Video(); video != nil && video.Height > file.Info.Height {
 			file.Info.Height = video.Height
 		}
@@ -1430,6 +1431,28 @@ func (m *Manager) probeGenerationFile(ctx context.Context, s *session, res *core
 	default:
 		mi = core.CloneMediaInfo(*info)
 	}
+	stereo := releaseparse.StereoLayout(res.Release, src.Name(), mi)
+	explicit := s.exact && res.Release.ID == s.prefer && !s.ident.automaticVersion && s.caps.BroadcastBitrateKbps == 0
+	if releaseparse.IsStereo(stereo) && !explicit {
+		if fileRetry < maxRuntimeFileRetries && res.Release.Protocol == core.ProtocolUsenet {
+			if selector, ok := src.(interface{ NZBWithoutStream([]byte) ([]byte, bool) }); ok {
+				if payload, ok := selector.NZBWithoutStream(res.NZB); ok {
+					next := *res
+					next.NZB = payload
+					if nextSource, nextFinish, err := m.openSource(ctx, s.sources, &next); err == nil {
+						m.dropGeneration(g)
+						return m.probeGenerationFile(ctx, s, &next, nextSource, nextFinish, fallback, fileRetry+1)
+					}
+				}
+			}
+		}
+		m.dropGeneration(g)
+		if !mi.Estimated && mi.Video() != nil && mi.Video().Stereo3D != "" {
+			m.persistReleaseProbe(ctx, res.Release, res.NZB, mi)
+		}
+		return nil, core.ErrStereoRequiresVersion
+	}
+
 	// Vela publishes stable source track identities in its initial plan. A
 	// failed/incomplete probe cannot supply those identities. Let the bounded
 	// candidate loop try another release, without blacklisting this one.

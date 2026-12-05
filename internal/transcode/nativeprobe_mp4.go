@@ -398,6 +398,18 @@ func mp4Video(b []byte, e mp4Box, si *core.StreamInfo) error {
 			displayW, displayH = si.Width*h, si.Height*v
 		}
 	}
+	if st := find("st3d"); len(st) >= 5 && st[0] == 0 {
+		switch st[4] {
+		case 0:
+			si.Stereo3D = "2D"
+		case 1:
+			si.Stereo3D = "TAB"
+		case 2:
+			si.Stereo3D = "SBS"
+		case 3:
+			si.Stereo3D = "3D"
+		}
+	}
 	dovi := find("dvcC")
 	if dovi == nil {
 		dovi = find("dvvC")

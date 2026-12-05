@@ -1027,6 +1027,9 @@ func (s *Service) Resolve(ctx context.Context, req core.ResolveRequest) (*core.R
 	if channelAvailabilityCheck(ctx) {
 		key += "/channel-availability"
 	}
+	if core.AutomaticVersion(ctx) {
+		key += "/automatic-version"
+	}
 	if core.SpeculativeIndexerWork(ctx) || core.IsBackgroundCheck(ctx) {
 		key += "/background"
 	}
@@ -2821,6 +2824,16 @@ func (s *Service) rankPass(ctx context.Context, env rankEnv, req core.ResolveReq
 		probe, probed := s.probedMediaFor(rel)
 		if prepared.releaseID != "" && rel.ID == prepared.releaseID {
 			probe, probed = prepared.info, true
+		}
+		if rel.Info.Stereo3D == "" || probed {
+			rel.Info.Stereo3D = releaseparse.StereoLayout(rel, "", probe)
+		}
+		if releaseparse.IsStereo(rel.Info.Stereo3D) && !menu && !(req.PreferredOnly && req.Prefer == rel.ID && req.Client.BroadcastBitrateKbps == 0 && !core.AutomaticVersion(ctx)) {
+			ct.Rejected, ct.Reason = true, "3D copies require Play Version"
+			if trace != nil {
+				trace.Candidates = append(trace.Candidates, ct)
+			}
+			continue
 		}
 		probedLangs := releasepolicy.ProbedAudioLanguages(probe.Streams)
 		langRel := withProbedAudioLanguages(rel, probedLangs)

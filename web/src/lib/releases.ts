@@ -4,7 +4,18 @@ import type { QualityProfile, ResolverTrace, ReleasePreferenceResult } from "./t
 
 /** Release console API (/ether/api/releases): search, pins, blocklist, history. */
 
+export function releaseReasonLabel(reason: string): string {
+  if (
+    reason === "3D copies require Play Version" ||
+    reason === "skipped: 3D copies require Play Version"
+  ) {
+    return t("Choose this 3D copy in Play Version.");
+  }
+  return reason;
+}
+
 export interface ReleaseInfo {
+  stereo3d?: string;
   title?: string;
   edition?: string;
   year?: number;

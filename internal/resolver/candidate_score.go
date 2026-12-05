@@ -302,7 +302,7 @@ func scoreSourceRelease(s *Service, scorer *FormatScorer, rel core.Release, prof
 }
 
 func isRejectedSourceRelease(s *Service, rel core.Release, profile core.QualityProfile, rcfg config.Resolver, policyResult releasepolicy.Result, hardSubbed bool) bool {
-	if rcfg.HardSubtitles == "exclude" && hardSubbed {
+	if s.stereoRelease(rel) || rcfg.HardSubtitles == "exclude" && hardSubbed {
 		return true
 	}
 	if rel.Password && rel.Protocol == core.ProtocolTorrent {

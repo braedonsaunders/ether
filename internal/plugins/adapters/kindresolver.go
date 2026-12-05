@@ -920,10 +920,14 @@ func (r *KindResolver) KindVersions(ctx context.Context, viewer *core.Viewer, ke
 		}
 		seen[rel.ID] = true
 		variant := r.kindVariantFor(src, rel, itemDur)
-		if localPath != "" {
-			if info, ok := r.cachedSourceProbe(rec.PluginID, src, "", src.Size); ok {
-				variant.Info = info
+		if info, ok := r.cachedSourceProbe(rec.PluginID, src, "", src.Size); ok {
+			variant.Info = info
+			variant.Release.Info.Stereo3D = releaseparse.StereoLayout(rel, "", info)
+			if video := info.Video(); video != nil && video.Stereo3D != "" {
+				variant.Label = releaseparse.VersionLabelFromMedia(variant.Release, info)
 			}
+		}
+		if localPath != "" {
 			labelLocalKindVariant(&variant)
 		}
 		entries = append(entries, entry{variant: variant, source: src, localPath: localPath})
@@ -935,7 +939,10 @@ func (r *KindResolver) KindVersions(ctx context.Context, viewer *core.Viewer, ke
 		return nil, nil
 	}
 
-	autoIdx := 0
+	isStereo := func(e entry) bool {
+		return releaseparse.IsStereo(releaseparse.StereoLayout(e.variant.Release, "", e.variant.Info))
+	}
+	autoIdx := slices.IndexFunc(entries, func(e entry) bool { return !isStereo(e) })
 	autoRemembered := false
 	if r.resolver != nil {
 		title := r.projectedTitle(ctx, item, rec, lib)
@@ -943,7 +950,7 @@ func (r *KindResolver) KindVersions(ctx context.Context, viewer *core.Viewer, ke
 		for i, e := range entries {
 			rels[i] = e.variant.Release
 		}
-		if idx, _ := r.resolver.MatchViewerChoice(viewer.ID, title, rels); idx >= 0 {
+		if idx, _ := r.resolver.MatchViewerChoice(viewer.ID, title, rels); idx >= 0 && !isStereo(entries[idx]) {
 			autoIdx = idx
 			autoRemembered = true
 		}
@@ -951,21 +958,32 @@ func (r *KindResolver) KindVersions(ctx context.Context, viewer *core.Viewer, ke
 
 	// An interactive version request can read the selected local file's
 	// header when playback hasn't recorded its dimensions yet.
-	pick := &entries[autoIdx]
-	if pick.localPath != "" && pick.variant.Info.Estimated && allowResolve &&
-		!core.LocalResponse(ctx) && !speculative && !core.IsBackgroundCheck(ctx) {
-		local := &StreamSources{mgr: r.mgr}
-		if f, err := local.openGrantedLocalFile(ctx, rec.PluginID, pick.localPath); err == nil {
-			bs := &kindLocalFile{File: f, size: pick.source.Size, mime: pick.source.MIME}
-			info, err := r.probeOpenByteSource(ctx, rec.PluginID, pick.source, "", bs)
-			_ = bs.Close()
-			if err == nil && info != nil {
-				pick.variant.Info = *info
-				labelLocalKindVariant(&pick.variant)
+	autoEntry := core.ReleaseVariant{Availability: core.VersionUnavailable}
+	if autoIdx >= 0 {
+		pick := &entries[autoIdx]
+		if pick.localPath != "" && pick.variant.Info.Estimated && allowResolve &&
+			!core.LocalResponse(ctx) && !speculative && !core.IsBackgroundCheck(ctx) {
+			local := &StreamSources{mgr: r.mgr}
+			if f, err := local.openGrantedLocalFile(ctx, rec.PluginID, pick.localPath); err == nil {
+				bs := &kindLocalFile{File: f, size: pick.source.Size, mime: pick.source.MIME}
+				info, err := r.probeOpenByteSource(ctx, rec.PluginID, pick.source, "", bs)
+				_ = bs.Close()
+				if err == nil && info != nil {
+					pick.variant.Info = *info
+					labelLocalKindVariant(&pick.variant)
+				}
+			}
+		}
+		if !isStereo(*pick) {
+			autoEntry = pick.variant
+		} else {
+			autoRemembered = false
+			autoIdx = slices.IndexFunc(entries, func(e entry) bool { return !isStereo(e) })
+			if autoIdx >= 0 {
+				autoEntry = entries[autoIdx].variant
 			}
 		}
 	}
-	autoEntry := pick.variant
 	autoLabel := "Auto"
 	if lbl := strings.TrimSpace(autoEntry.Label); lbl != "" {
 		autoLabel = "Auto · " + lbl
@@ -1002,6 +1020,7 @@ func (r *KindResolver) KindVersions(ctx context.Context, viewer *core.Viewer, ke
 // labelLocalKindVariant updates the label from probed picture facts.
 func labelLocalKindVariant(v *core.ReleaseVariant) {
 	info := &v.Release.Info
+	info.Stereo3D = releaseparse.StereoLayout(v.Release, "", v.Info)
 	if video := v.Info.Video(); video != nil && !v.Info.Estimated {
 		info.Height = core.ResolutionTier(video.Width, video.Height)
 		info.VideoCodec = video.Codec
@@ -1257,7 +1276,7 @@ func (r *KindResolver) OpenKindExcluding(ctx context.Context, viewer *core.Viewe
 						live := make([]core.PlayableSource, 0, len(sources))
 						rels := make([]core.Release, 0, len(sources))
 						for _, src := range sources {
-							if sourceExcluded(src, item.Title, refused) || (src.ExpiresAt > 0 && nowUnix >= src.ExpiresAt) {
+							if r.stereoKindSource(rec.PluginID, src, item.Title) || sourceExcluded(src, item.Title, refused) || (src.ExpiresAt > 0 && nowUnix >= src.ExpiresAt) {
 								continue
 							}
 							live = append(live, src)
@@ -3101,7 +3120,7 @@ func (r *KindResolver) reopenableSavedWinner(ctx context.Context, item core.Kind
 		return core.PlayableSource{}, false
 	}
 	refused := r.refused.get(refusedKey(item.Ref, partIdx), r.refusedNow())
-	return src, !sourceExcluded(src, item.Title, refused) && !r.isSourceBackingOff(src)
+	return src, !stereoKindSource(src, item.Title) && !sourceExcluded(src, item.Title, refused) && !r.isSourceBackingOff(src)
 }
 
 func (r *KindResolver) openItemByteSourceExcluding(ctx context.Context, rec pluginitems.KindRecord, lib core.Library, item core.KindItem, partIdx *int, accept, exclude []string) (_ kindstream.ByteSource, winner core.PlayableSource, err error) {
@@ -3183,7 +3202,7 @@ func (r *KindResolver) openItemByteSourceExcluding(ctx context.Context, rec plug
 		return nil, core.PlayableSource{}, err
 	}
 	if ok {
-		if sourceExcluded(cachedSrc, item.Title, exclude) {
+		if r.stereoKindSource(rec.PluginID, cachedSrc, item.Title) || sourceExcluded(cachedSrc, item.Title, exclude) {
 			_ = r.items.InvalidatePartResolution(ctx, item.Ref, partIdx)
 		} else if r.isSourceBackingOff(cachedSrc) {
 			if !expired {
@@ -3244,7 +3263,7 @@ func (r *KindResolver) openItemByteSourceExcluding(ctx context.Context, rec plug
 	// the plugin runtime.
 	if !resolveAfterSavedFailure && (len(exclude) > 0 || backingOffCached != nil) {
 		if stored, hasStored, cerr := r.cachedCandidatesFor(ctx, item, partIdx); cerr == nil && hasStored {
-			cands := r.filterAndOrderCandidates(stored, item.Title, exclude)
+			cands := r.filterAndOrderCandidates(rec.PluginID, stored, item.Title, exclude)
 			hasReady := slices.ContainsFunc(cands, func(s core.PlayableSource) bool { return !r.isSourceBackingOff(s) })
 			if len(cands) > 0 && (backingOffCached == nil || hasReady) {
 				candidates = stored
@@ -3291,7 +3310,7 @@ func (r *KindResolver) openItemByteSourceExcluding(ctx context.Context, rec plug
 	}
 
 	candidates = result.sources
-	cands := r.filterAndOrderCandidates(result.sources, item.Title, exclude)
+	cands := r.filterAndOrderCandidates(rec.PluginID, result.sources, item.Title, exclude)
 	if len(cands) == 0 {
 		if backingOffCached != nil {
 			bs, oerr := kindstream.Open(ctx, *backingOffCached, ksDeps)
@@ -3416,7 +3435,7 @@ func (r *KindResolver) reaskAfterRefusal(ctx context.Context, rec pluginitems.Ki
 	if err != nil {
 		return nil, took, err
 	}
-	return r.filterAndOrderCandidates(result.sources, item.Title, exclude), took, nil
+	return r.filterAndOrderCandidates(rec.PluginID, result.sources, item.Title, exclude), took, nil
 }
 
 func (r *KindResolver) logReask(rec pluginitems.KindRecord, lib core.Library, item core.KindItem, refused, cands int, took time.Duration, outcome string) {
@@ -3874,7 +3893,7 @@ func (r *KindResolver) isSourceBackingOff(src core.PlayableSource) bool {
 	return false
 }
 
-func (r *KindResolver) filterAndOrderCandidates(sources []core.PlayableSource, defaultTitle string, exclude []string) []core.PlayableSource {
+func (r *KindResolver) filterAndOrderCandidates(pluginID string, sources []core.PlayableSource, defaultTitle string, exclude []string) []core.PlayableSource {
 	if len(sources) == 0 {
 		return nil
 	}
@@ -3885,7 +3904,7 @@ func (r *KindResolver) filterAndOrderCandidates(sources []core.PlayableSource, d
 		if src.ExpiresAt > 0 && nowUnix >= src.ExpiresAt {
 			continue
 		}
-		if sourceExcluded(src, defaultTitle, exclude) {
+		if r.stereoKindSource(pluginID, src, defaultTitle) || sourceExcluded(src, defaultTitle, exclude) {
 			continue
 		}
 		if r.isSourceBackingOff(src) {
@@ -4398,13 +4417,27 @@ func releaseFromSource(src core.PlayableSource, defaultTitle, fallbackMIME strin
 	return rel, nil
 }
 
+func stereoKindSource(src core.PlayableSource, title string) bool {
+	return releaseparse.IsStereo(releaseparse.StereoLayout(playableSourceRelease(src, title), "", core.MediaInfo{}))
+}
+
+func (r *KindResolver) stereoKindSource(pluginID string, src core.PlayableSource, title string) bool {
+	if info, ok := r.cachedSourceProbe(pluginID, src, "", 0); ok {
+		if video := info.Video(); video != nil && video.Stereo3D != "" {
+			return releaseparse.IsStereo(video.Stereo3D)
+		}
+	}
+	return stereoKindSource(src, title)
+}
+
 func playableSourceRelease(src core.PlayableSource, defaultTitle string) core.Release {
 	if strings.EqualFold(strings.TrimSpace(src.Pattern), kindstream.PatternRelease) && src.Release != nil {
 		if rel, err := releaseFromSource(src, defaultTitle, ""); err == nil {
 			if rel.Size <= 0 && src.Size > 0 {
 				rel.Size = src.Size
 			}
-			rel.Info = releaseparse.Parse(firstNonEmpty(rel.Name, src.Release.FileHint, src.Label))
+			rel.FileName = firstNonEmpty(src.Release.File, src.Release.FileHint)
+			rel.Info = releaseparse.Parse(firstNonEmpty(rel.Name, rel.FileName, src.Label))
 			if cand := src.Release.Candidate; cand != nil {
 				if cand.Resolution > 0 {
 					rel.Info.Height = cand.Resolution
@@ -4440,7 +4473,17 @@ func playableSourceRelease(src core.PlayableSource, defaultTitle string) core.Re
 		parseName = name
 		synthetic = false
 	}
+	filename := strings.TrimSpace(src.Path)
+	if filename == "" && src.Container != nil {
+		filename = src.Container.Member
+	}
+	if filename == "" && src.URL != "" {
+		if u, err := url.Parse(src.URL); err == nil {
+			filename = u.Path
+		}
+	}
 	rel := core.Release{
+		FileName: filename,
 		ID:       "kind:src:" + hex.EncodeToString(sum[:8]),
 		Name:     name,
 		Protocol: core.ProtocolHTTP,

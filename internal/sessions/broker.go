@@ -953,6 +953,9 @@ func (b *Broker) plan(ctx context.Context, req frontend.PlanRequest, play bool) 
 	}
 	var ps *core.PlaySession
 	automatic := detail == nil && (release == "" || autoRelease || rememberedFallback)
+	if autoDiscRelease || autoRelease || rememberedFallback {
+		ctx = core.WithAutomaticVersion(ctx)
+	}
 	prepStarted := time.Now()
 	if selectedDisc {
 		kind, ok := b.deps.Playback.(core.KindPlayback)

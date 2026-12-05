@@ -369,6 +369,8 @@ func (s *Service) pinForResolve(req core.ResolveRequest) (*Pin, string) {
 		return nil, ""
 	}
 	switch {
+	case !(req.PreferredOnly && req.Prefer == p.Release.ID) && s.stereoRelease(p.Release):
+		return nil, "skipped: 3D copies require Play Version"
 	case req.Prefer != "" && req.Prefer != p.Release.ID && !autoVersion(req.Prefer):
 		return nil, "skipped: viewer picked another version"
 	case p.Fallback && req.Prefer != "" && !autoVersion(req.Prefer):

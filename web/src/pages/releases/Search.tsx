@@ -31,6 +31,7 @@ import {
   qualityLabel,
   rangeLabel,
   releaseConsole,
+  releaseReasonLabel,
   type ChildTitle,
   type ConsoleRelease,
   type ConsoleSearch,
@@ -198,7 +199,7 @@ function verdict(r: ConsoleRelease) {
                   score: r.formatScore,
                   minimum: r.minimumFormatScore,
                 })
-              : r.reason}
+              : releaseReasonLabel(r.reason)}
           </span>
         ) : null}
       </span>
@@ -431,7 +432,9 @@ export function ReleaseSearch({ onPinsChanged }: { onPinsChanged?: () => void })
                   <Badge variant="secondary">{pinModeLabel(data.pin.fallback)}</Badge>
                 </p>
                 <p className="break-all font-mono text-xs text-fg-muted">{data.pin.release.name}</p>
-                {data.pinNote ? <p className="text-xs text-warning">{data.pinNote}</p> : null}
+                {data.pinNote ? (
+                  <p className="text-xs text-warning">{releaseReasonLabel(data.pinNote)}</p>
+                ) : null}
                 {data.pin.note ? <p className="text-xs text-fg-muted">{data.pin.note}</p> : null}
               </div>
               <Button variant="outline" size="sm" disabled={busy} onClick={() => void unpin()}>

@@ -41,6 +41,7 @@ func IsPluginRankingStep(step string) bool {
 
 // ReleaseInfo is what can be parsed from a release name.
 type ReleaseInfo struct {
+	Stereo3D    string   `json:"stereo3d,omitempty"`
 	HardSubbed  bool     `json:"hardSubbed,omitempty"`
 	Title       string   `json:"title"`
 	Edition     string   `json:"edition,omitempty"`

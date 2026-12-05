@@ -67,6 +67,7 @@ const (
 	mkvFlagInterlaced = 0x9a
 	mkvFieldOrder     = 0x9d
 	mkvPixelWidth     = 0xb0
+	mkvStereoMode     = 0x53b8
 	mkvPixelHeight    = 0xba
 	mkvColour         = 0x55b0
 	mkvBitsPerChan    = 0x55b2
@@ -328,6 +329,7 @@ type mkvTrack struct {
 	height      uint64
 	interlaced  uint64
 	fieldOrder  *uint64
+	stereo3D    string
 
 	transfer    int
 	primaries   int
@@ -1033,6 +1035,17 @@ func mkvTracksOf(b []byte) ([]mkvTrack, error) {
 					case mkvFieldOrder:
 						order := mkvUint(v.body)
 						t.fieldOrder = &order
+					case mkvStereoMode:
+						switch mkvUint(v.body) {
+						case 0:
+							t.stereo3D = "2D"
+						case 1, 11:
+							t.stereo3D = "SBS"
+						case 2, 3:
+							t.stereo3D = "TAB"
+						case 4, 5, 6, 7, 8, 9, 10, 12, 13, 14:
+							t.stereo3D = "3D"
+						}
 					case mkvPixelWidth:
 						t.width = mkvUint(v.body)
 					case mkvPixelHeight:
@@ -1246,6 +1259,7 @@ func (t mkvTrack) video(si *core.StreamInfo) error {
 		return incomplete("video geometry or frame rate missing")
 	}
 	si.Width, si.Height = int(t.width), int(t.height)
+	si.Stereo3D = t.stereo3D
 	si.CodedHeight = si.Height
 	si.CodedWidth = si.Width
 	// libavformat reduces 1e9/DefaultDuration with av_reduce's 30000 cap,

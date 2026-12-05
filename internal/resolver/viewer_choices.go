@@ -405,7 +405,7 @@ func (s *Service) MatchViewerChoice(userID int64, title *core.Title, releases []
 	if vc, ok := s.ViewerChoiceFor(userID, title.Key); ok && vc.Scope == "title" && vc.Release.ID != "" {
 		if !s.isBadRelease(vc.Release) && !s.recentlyFailedRelease(vc.Release) && !s.rejectedFor(title.Key, vc.Release) {
 			for i, rel := range releases {
-				if rel.ID == vc.Release.ID && !s.isBadRelease(rel) && !s.recentlyFailedRelease(rel) && !s.rejectedFor(title.Key, rel) {
+				if rel.ID == vc.Release.ID && !s.stereoRelease(rel) && !s.isBadRelease(rel) && !s.recentlyFailedRelease(rel) && !s.rejectedFor(title.Key, rel) {
 					return i, "title"
 				}
 			}
@@ -415,7 +415,7 @@ func (s *Service) MatchViewerChoice(userID int64, title *core.Title, releases []
 		if sk := showKeyForTitle(title); sk.Valid() {
 			if vc, ok := s.ViewerChoiceFor(userID, sk); ok && vc.Scope == "show" {
 				for i, rel := range releases {
-					if s.isBadRelease(rel) || s.recentlyFailedRelease(rel) || s.rejectedFor(title.Key, rel) {
+					if s.stereoRelease(rel) || s.isBadRelease(rel) || s.recentlyFailedRelease(rel) || s.rejectedFor(title.Key, rel) {
 						continue
 					}
 					if s.profileMatchesRelease(vc.Profile, rel) {
@@ -436,7 +436,7 @@ func (s *Service) viewerTitleChoiceForResolve(req core.ResolveRequest, exclude m
 		return nil
 	}
 	vc, ok := s.ViewerChoiceFor(req.User.ID, req.Title.Key)
-	if !ok || vc.Scope != "title" || vc.Release.ID == "" {
+	if !ok || vc.Scope != "title" || vc.Release.ID == "" || s.stereoRelease(vc.Release) {
 		return nil
 	}
 	if exclude[vc.Release.ID] || excludedByRelease(req.ExcludeReleases, vc.Release) || s.isBadRelease(vc.Release) || s.recentlyFailedRelease(vc.Release) || s.rejectedFor(req.Title.Key, vc.Release) {

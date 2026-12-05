@@ -290,6 +290,12 @@ func Parse(name string) core.ReleaseInfo {
 		info.Subbed = true
 	}
 	info.Title = extractTitle(spaced, yearAt, markerAt, airAt, metaAt, floor, &info)
+	if layout, title := stereoName(normStem, spaced, yearAt, markerAt, airAt, metaAt); layout != "" {
+		info.Stereo3D = layout
+		if title != "" {
+			info.Title = extractTitle(title, -1, -1, -1, -1, -1, &info)
+		}
+	}
 	return info
 }
 

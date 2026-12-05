@@ -199,6 +199,7 @@ type candidate struct {
 	bytes       int64
 	rawNonVideo bool
 	matchRank   int
+	stereo      bool
 }
 
 func (b *builder) build(ctx context.Context) (*plan, error) {
@@ -385,6 +386,9 @@ func (b *builder) candidates(files []*postedFile) []candidate {
 		}
 		out = append(out, c)
 	}
+	for i := range out {
+		out[i].stereo = releaseparse.IsStereo(releaseparse.StereoName(out[i].files[0].Name()))
+	}
 	sort.SliceStable(out, func(i, j int) bool { return out[i].bytes > out[j].bytes })
 	if movie, ok := b.rel.doc.MovieHint(); ok && len(movie.WantedLanguages) > 0 && len(out) > 1 {
 		mc := make([]releaseparse.MovieCandidate, len(out))
@@ -405,6 +409,7 @@ func (b *builder) candidates(files []*postedFile) []candidate {
 		}
 		out = reordered
 	}
+	sort.SliceStable(out, func(i, j int) bool { return !out[i].stereo && out[j].stereo })
 	return out
 }
 

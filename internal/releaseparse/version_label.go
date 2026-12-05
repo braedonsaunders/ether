@@ -32,6 +32,30 @@ func DiscSourceLabel(release core.Release, format string) string {
 
 // VersionQualityLabel is the compact video description used by version menus.
 func VersionQualityLabel(release core.Release) string {
+	quality := versionQualityLabel(release)
+	layout := StereoLayout(release, "", core.MediaInfo{})
+	if !IsStereo(layout) {
+		return quality
+	}
+	switch layout {
+	case "HSBS":
+		return "3D · Half SBS · " + quality
+	case "FSBS":
+		return "3D · Full SBS · " + quality
+	case "HOU":
+		return "3D · Half Over/Under · " + quality
+	case "FOU":
+		return "3D · Full Over/Under · " + quality
+	case "SBS":
+		return "3D · Side by Side · " + quality
+	case "OU", "TAB":
+		return "3D · Top and Bottom · " + quality
+	default:
+		return "3D · " + quality
+	}
+}
+
+func versionQualityLabel(release core.Release) string {
 	info := release.Info
 	disc := DiscSourceLabel(release, "")
 	res := "SD"
@@ -98,6 +122,7 @@ func versionLabel(release core.Release, size int64, languages string) string {
 
 // VersionLabelFromMedia describes a copy from the release and available tracks.
 func VersionLabelFromMedia(release core.Release, media core.MediaInfo) string {
+	release.Info.Stereo3D = StereoLayout(release, "", media)
 	if video := media.Video(); video != nil {
 		release.Info.Height = core.ResolutionTier(video.Width, video.Height)
 		release.Info.DolbyVision = video.DolbyVision

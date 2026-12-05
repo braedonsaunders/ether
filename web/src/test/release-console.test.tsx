@@ -33,6 +33,7 @@ describe("Release search", () => {
     ).toBeInTheDocument();
     expect(await screen.findByText("above profile max resolution", {}, WAIT)).toBeInTheDocument();
     expect(screen.getByText("cam not allowed")).toBeInTheDocument();
+    expect(screen.getByText("Choose this 3D copy in Play Version.")).toBeInTheDocument();
     expect(screen.getByText("Plays first")).toBeInTheDocument();
     expect(calls(fake, "POST", `/releases/search?key=${movie.key}`)).toHaveLength(1);
 

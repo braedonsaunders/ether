@@ -1759,6 +1759,17 @@ func (b *builder) checkCachedRAR(ctx context.Context, c candidate) error {
 // largest file without a known non-video type if it dominates the archive.
 func chooseMember(members []archive.Member) *archive.Member {
 	var best, disc, anon *archive.Member
+	better := func(candidate, current *archive.Member) bool {
+		if current == nil {
+			return true
+		}
+		candidateStereo := releaseparse.IsStereo(releaseparse.StereoName(candidate.Name))
+		currentStereo := releaseparse.IsStereo(releaseparse.StereoName(current.Name))
+		if candidateStereo != currentStereo {
+			return !candidateStereo
+		}
+		return candidate.Size > current.Size
+	}
 	var total int64
 	for i := range members {
 		m := &members[i]
@@ -1769,11 +1780,11 @@ func chooseMember(members []archive.Member) *archive.Member {
 		info := nzb.Classify(m.Name)
 		switch {
 		case info.Kind == nzb.KindVideo && !info.Sample && !info.Extra:
-			if best == nil || m.Size > best.Size {
+			if better(m, best) {
 				best = m
 			}
 		case info.Kind == nzb.KindISO:
-			if disc == nil || m.Size > disc.Size {
+			if better(m, disc) {
 				disc = m
 			}
 		case info.Kind == nzb.KindUnknown:

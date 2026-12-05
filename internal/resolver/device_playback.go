@@ -6,6 +6,7 @@ import (
 	"sort"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/releaseparse"
 	"github.com/braedonsaunders/ether/internal/trackprefs"
 	"github.com/braedonsaunders/ether/internal/transcode"
 )
@@ -248,12 +249,10 @@ func sameDevicePreferenceBand(a, b candidate, only bool) bool {
 }
 
 func (s *Service) autoVersionCandidates(caps core.ClientCaps, candidates []candidate) []candidate {
-	if videoOff, _ := s.transcodeSettingsFor(caps); !videoOff {
-		return candidates
-	}
+	videoOff, _ := s.transcodeSettingsFor(caps)
 	var eligible []candidate
 	for _, c := range candidates {
-		if c.videoPenalty == 0 {
+		if !releaseparse.IsStereo(c.rel.Info.Stereo3D) && (!videoOff || c.videoPenalty == 0) {
 			eligible = append(eligible, c)
 		}
 	}

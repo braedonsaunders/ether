@@ -225,6 +225,10 @@ type ffprobeStream struct {
 	Disposition    map[string]int    `json:"disposition"`
 	Tags           map[string]string `json:"tags"`
 	SideDataList   []map[string]any  `json:"side_data_list"`
+
+	StereoMode       string          `json:"stereo_mode"`
+	ViewIDsAvailable json.RawMessage `json:"view_ids_available"`
+	ViewID           json.RawMessage `json:"view_id"`
 }
 
 type ffprobeFormat struct {
@@ -369,6 +373,7 @@ func mapStream(s ffprobeStream) (core.StreamInfo, bool) {
 	}
 	switch s.CodecType {
 	case "video":
+		si.Stereo3D = stereoProbe(s)
 		si.Width, si.Height = s.Width, s.Height
 		si.ChromaLocation = probedColour(s.ChromaLocation)
 		si.CodedWidth, si.CodedHeight = s.CodedWidth, s.CodedHeight

@@ -1016,6 +1016,7 @@ func (m *Manager) prepareOwnedWithin(ctx context.Context, wait time.Duration, us
 	}
 	id := m.prepareIdentity(user.ID, key, caps, prefer, exact, deferSupersession)
 	id.discNavigation = core.DiscNavigation(ctx)
+	id.automaticVersion = exact && core.AutomaticVersion(ctx)
 	picked := prefer
 	offer := core.PlaybackVersionOfferDetails(ctx, prefer)
 	offerID := offer.Release.ID
@@ -1030,7 +1031,7 @@ func (m *Manager) prepareOwnedWithin(ctx context.Context, wait time.Duration, us
 		}
 		var promotedReplaced []string
 		if !deferSupersession && picked != "" {
-			variantID := identity{userID: user.ID, clientID: caps.ClientID, key: key, surface: id.surface, variant: picked, exact: exact}
+			variantID := identity{userID: user.ID, clientID: caps.ClientID, key: key, surface: id.surface, variant: picked, exact: exact, automaticVersion: id.automaticVersion}
 			if prep := m.byIdent[variantID]; prep != nil {
 				stale := !exact && m.preferenceStaleLocked(key, picked, m.now())
 				if m.sessionFitsSelection(prep, caps, "", exact) && (m.sessionFitsSelection(prep, caps, picked, exact) || (stale && prep.prefer == picked)) {

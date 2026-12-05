@@ -25,7 +25,7 @@ import {
 } from "../../lib/format";
 import { decisionErrorSummary, qualityFallback } from "../../lib/quality-fallback";
 import { useAsync } from "../../lib/hooks";
-import { releaseConsole, type HistoryRecord } from "../../lib/releases";
+import { releaseConsole, releaseReasonLabel, type HistoryRecord } from "../../lib/releases";
 import type { CandidateTrace, ResolverTrace } from "../../lib/types";
 import { pagedTableLabels } from "../../i18n/appkit-labels";
 import { useLocale } from "../../i18n/react";
@@ -586,7 +586,7 @@ export function TraceDetail({
       {trace.pinStatus && trace.pinStatus !== "used" ? (
         <p className="text-sm text-fg-muted">
           <PinIcon size={13} className="mr-1 inline" aria-hidden />
-          {t("Owner pin: {status}", { status: trace.pinStatus })}
+          {t("Owner pin: {status}", { status: releaseReasonLabel(trace.pinStatus) })}
         </p>
       ) : null}
       {titleKey && !trace.pluginKind ? (
@@ -666,7 +666,9 @@ export function TraceDetail({
                 <TableCell>
                   {verdict(c, trace, played)}
                   {c.reason ? (
-                    <span className="mt-1 block text-xs text-fg-muted">{c.reason}</span>
+                    <span className="mt-1 block text-xs text-fg-muted">
+                      {releaseReasonLabel(c.reason)}
+                    </span>
                   ) : null}
                   {c.compatibilityReason ? (
                     <span className="mt-1 block text-[11px] text-fg-subtle">

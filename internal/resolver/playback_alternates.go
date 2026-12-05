@@ -5,6 +5,7 @@ import (
 	"slices"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/releaseparse"
 	"github.com/braedonsaunders/ether/internal/vault"
 )
 
@@ -103,6 +104,9 @@ func (s *Service) playbackAlternates(ctx context.Context, req core.ResolveReques
 	baseline := candidate{langOK: true}
 	var found bool
 	for _, c := range ranked {
+		if releaseparse.IsStereo(c.rel.Info.Stereo3D) {
+			continue
+		}
 		if c.rel.ID == primary.Release.ID {
 			baseline, found = c, true
 			break
@@ -113,6 +117,9 @@ func (s *Service) playbackAlternates(ctx context.Context, req core.ResolveReques
 	}
 	var alternates []candidate
 	for _, c := range ranked {
+		if releaseparse.IsStereo(c.rel.Info.Stereo3D) {
+			continue
+		}
 		if c.rel.ID == primary.Release.ID {
 			if betterOnly {
 				break

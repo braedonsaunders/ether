@@ -87,7 +87,8 @@ func (v *VersionFlows) Call(ctx context.Context, k VersionFlowKey, vs []core.Rel
 		}
 		return VersionSnapshot{}, nil
 	}
-	if len(vs) > core.MaxVariants {
+	// The explicit 3D entry can sit alongside the configured version slots.
+	if len(vs) > core.MaxVariants+1 {
 		return VersionSnapshot{}, errors.New("too many versions")
 	}
 	rows := make([]storedVersion, 0, len(vs))
@@ -215,7 +216,7 @@ ON CONFLICT(user_id,client_id,title_key) DO UPDATE SET
 	if err = json.Unmarshal([]byte(data), &rows); err != nil {
 		return VersionSnapshot{}, err
 	}
-	if len(rows) > core.MaxVariants {
+	if len(rows) > core.MaxVariants+1 {
 		return VersionSnapshot{}, fmt.Errorf("stored version count %d", len(rows))
 	}
 	out := make([]core.ReleaseVariant, len(rows))

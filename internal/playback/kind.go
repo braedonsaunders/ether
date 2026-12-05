@@ -51,7 +51,7 @@ func (m *Manager) prepareKind(ctx context.Context, user *core.User, in core.Kind
 	}
 	exact := in.Exact && prefer != ""
 	deferSupersession := in.DeferSupersession
-	id := identity{userID: user.ID, clientID: caps.ClientID, key: in.Title.Key, surface: m.playbackSurface(string(caps.Protocol)), staticRead: caps.StaticRead, discNavigation: core.DiscNavigation(ctx)}
+	id := identity{userID: user.ID, clientID: caps.ClientID, key: in.Title.Key, surface: m.playbackSurface(string(caps.Protocol)), staticRead: caps.StaticRead, discNavigation: core.DiscNavigation(ctx), automaticVersion: exact && core.AutomaticVersion(ctx)}
 	if deferSupersession {
 		id.variant, id.exact = prefer, exact
 	}
@@ -260,7 +260,7 @@ func (m *Manager) openKindInitial(ctx context.Context, s *session) (*generation,
 	)
 	for attempt := 0; attempt < core.MaxVariants && ctx.Err() == nil; attempt++ {
 		g, res, err = m.openKindCandidate(ctx, s, excluded, fallback)
-		if err == nil || s.exact || res == nil || !errors.Is(err, core.ErrReleaseRejected) {
+		if err == nil || s.exact || res == nil || !(errors.Is(err, core.ErrReleaseRejected) || errors.Is(err, core.ErrStereoRequiresVersion)) {
 			break
 		}
 		excluded = append(excluded, res.Release.ID)
