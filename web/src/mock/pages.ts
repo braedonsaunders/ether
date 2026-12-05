@@ -18,7 +18,7 @@ import type {
   Schedule,
   SourcesDoc,
 } from "../lib/pages";
-import { posterFor, type FakeTitle } from "./data";
+import { backdropFor, posterFor, type FakeTitle } from "./data";
 
 interface Deps {
   catalog: FakeTitle[];
@@ -461,7 +461,7 @@ export function createPagesMock(deps: Deps) {
         key,
         length: { rows: 9 },
         rows: [
-          row("featured-banner"),
+          row("featured-banner", { look: { style: "wide" } }),
           row("live-now"),
           row("continue", {
             placement: { mode: "pinned", position: 1, audience: { mode: "everyone" } },
@@ -824,7 +824,7 @@ export function createPagesMock(deps: Deps) {
                     title,
                     type: "movie",
                     poster: posterFor(`live-${index}`, title),
-                    backdrop: posterFor(`live-${index}`, title),
+                    backdrop: backdropFor(`live-${index}`, title),
                   }),
                 )
               : r.source.kind === "collection-cards"

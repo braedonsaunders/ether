@@ -178,8 +178,8 @@ export function collectionPosterFor(key: string, title: string, members: string[
   if (members.length < 4) return fallback;
   const tiles = members.slice(0, 4).map((name, index) => {
     const x = (index % 2) * 100;
-    const y = Math.floor(index / 2) * 102;
-    return `<image x="${x}" y="${y}" width="100" height="102" preserveAspectRatio="xMidYMid slice" href="${posterFor(key + name, name)}"/>`;
+    const y = Math.floor(index / 2) * 90;
+    return `<image x="${x}" y="${y}" width="100" height="90" preserveAspectRatio="xMidYMid slice" href="${posterFor(key + name, name)}"/>`;
   });
   return fallback.replace("</svg>", `<g>${tiles.join("")}</g></svg>`);
 }
@@ -206,7 +206,7 @@ export function posterFor(key: string, title: string, year?: number): string {
   );
 }
 
-function backdropFor(key: string, title: string): string {
+export function backdropFor(key: string, title: string): string {
   const h = hash(key) % 360;
   return svgData(
     `<svg xmlns="http://www.w3.org/2000/svg" width="640" height="360" viewBox="0 0 640 360"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="0.6"><stop offset="0" stop-color="hsl(${(h + 30) % 360},45%,30%)"/><stop offset="1" stop-color="hsl(${h},55%,10%)"/></linearGradient></defs><rect width="640" height="360" fill="url(#g)"/><circle cx="480" cy="140" r="120" fill="white" fill-opacity="0.08"/><text x="36" y="320" font-family="Georgia,serif" font-size="34" font-weight="700" fill="white" fill-opacity="0.85">${esc(title)}</text></svg>`,
