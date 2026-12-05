@@ -179,6 +179,13 @@ type builder struct {
 	prio           core.Priority
 	fo             fetchOpts
 	candidateReady func([]*postedFile)
+	// budget is the header byte budget of an archive listing (nil outside one);
+	// the parallel RAR scan charges it in volume order.
+	budget *atomic.Int64
+	// rarFellBack and rarParallelBytes report the last parallel RAR scan: it hit
+	// its byte ceiling and the serial scan ran instead, and the bytes it read.
+	rarFellBack      bool
+	rarParallelBytes int64
 	// missingOpaqueHeadSet is the leading RAR set when identification observed
 	// a separate provider miss for an opaque file. Its volume is unknown.
 	missingOpaqueHeadSet string
