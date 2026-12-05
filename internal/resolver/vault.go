@@ -146,8 +146,13 @@ func (s *Service) libraryCandidates(ctx context.Context, req core.ResolveRequest
 
 func vaultSearchRelease(e vault.Entry, search core.SearchRequest) core.Release {
 	r := vault.ReleaseFor(e)
-	if e.OwnerMatch && e.TMDB != 0 && int64(e.TMDB) == search.IDs.TMDB {
-		r.TitleIDs = core.IDs{TMDB: int64(e.TMDB)}
+	if e.OwnerMatch {
+		r.OwnerMatch = true
+		if search.IDs != (core.IDs{}) {
+			r.TitleIDs = search.IDs
+		} else if e.TMDB != 0 {
+			r.TitleIDs = core.IDs{TMDB: int64(e.TMDB)}
+		}
 	}
 	r.Private = e.Private
 	r.PubDate = time.Time{}

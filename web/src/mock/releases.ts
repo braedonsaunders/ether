@@ -27,6 +27,7 @@ const fail = (status: number, code: string, message: string): Reply => ({
 });
 
 const PROFILES = ["4K", "1080p", "720p"];
+const MAX_NZB_UPLOAD_BYTES = 64 * 1024 * 1024;
 
 interface Variant {
   suffix: string;
@@ -250,7 +251,72 @@ function parseMockInfo(name: string): ReleaseInfo {
   else if (/web-?dl/i.test(name)) info.source = "webdl";
   else if (/blu-?ray/i.test(name)) info.source = "bluray";
   else if (/webrip/i.test(name)) info.source = "webrip";
+  if (/hevc|x265|h\.?265/i.test(name)) info.videoCodec = "hevc";
+  else if (/x264|h\.?264/i.test(name)) info.videoCodec = "h264";
+  if (/truehd/i.test(name)) info.audioCodec = "truehd";
+  else if (/ddp|eac3/i.test(name)) info.audioCodec = "eac3";
+  else if (/dts-?hd/i.test(name)) info.audioCodec = "dtshd";
+  else if (/aac/i.test(name)) info.audioCodec = "aac";
+  if (/atmos/i.test(name)) info.atmos = true;
+  if (/\bdv\b|dolby[ ._-]?vision/i.test(name)) info.dolbyVision = true;
+  if (/hdr/i.test(name)) info.hdr10 = true;
+  const grp = /-([A-Za-z0-9]+)$/.exec(name);
+  if (grp?.[1]) info.group = grp[1];
   return info;
+}
+
+function uploadedNzbStem(filename: string): string {
+  let name = filename.trim().replace(/\\/g, "/").split("/").pop() ?? "";
+  for (const suffix of [".queued", ".gz", ".nzb"]) {
+    if (name.toLowerCase().endsWith(suffix)) name = name.slice(0, -suffix.length);
+  }
+  const brace = name.indexOf("{");
+  if (brace >= 0) name = name.slice(0, brace);
+  return name.trim();
+}
+
+function parseMockNzb(xml: string): {
+  segments: string[];
+  bytes: number;
+  metaName: string;
+  subjectName: string;
+} | null {
+  if (!/<nzb[\s>]/i.test(xml) || !/<\/nzb\s*>/i.test(xml)) return null;
+  const segments: string[] = [];
+  let bytes = 0;
+  const segRe = /<segment\b([^>]*)>([\s\S]*?)<\/segment\s*>/gi;
+  let m: RegExpExecArray | null;
+  while ((m = segRe.exec(xml)) !== null) {
+    const id = (m[2] ?? "").trim();
+    if (!id) continue;
+    segments.push(id);
+    const bMatch = /\bbytes\s*=\s*["'](\d+)["']/i.exec(m[1] ?? "");
+    if (bMatch?.[1]) bytes += Number(bMatch[1]);
+  }
+  if (segments.length === 0) return null;
+  let metaName = "";
+  const metaRe = /<meta\b[^>]*\btype\s*=\s*["'](name|title)["'][^>]*>([\s\S]*?)<\/meta\s*>/gi;
+  const metaMatch = metaRe.exec(xml);
+  if (metaMatch?.[2]?.trim()) metaName = metaMatch[2].trim();
+  let subjectName = "";
+  const fileMatch = /<file\b[^>]*\bsubject\s*=\s*["']([^"']+)["']/i.exec(xml);
+  if (fileMatch?.[1]) {
+    const quoted = /"([^"]+)"/.exec(fileMatch[1]);
+    subjectName = (quoted?.[1] ?? fileMatch[1]).trim();
+  }
+  return {
+    segments: [...segments].sort(),
+    bytes: bytes > 0 ? bytes : Math.round(4.2 * 1024 ** 3),
+    metaName,
+    subjectName,
+  };
+}
+
+function nzbVaultKey(segments: string[]): string {
+  const joined = segments.join("\n");
+  const h1 = hash(joined).toString(16).padStart(8, "0");
+  const h2 = hash(`nzb:${joined}`).toString(16).padStart(8, "0");
+  return `nzb:${h1}${h2}${h1}${h2}${h1}${h2}${h1}${h2}`;
 }
 
 export function createReleaseConsoleMock(catalog: FakeTitle[]) {
@@ -259,10 +325,12 @@ export function createReleaseConsoleMock(catalog: FakeTitle[]) {
   const blocks = new Map<string, BlockEntry>();
   const checks = new Map<string, HealthResult>();
   const releases = new Map<string, { rel: Release; key: string; title: string }>();
+  const vaultEntries = new Map<string, { rel: Release; key: string }>();
   const history: HistoryRecord[] = [];
   let historySeq = 0;
 
-  // Episode keys are "<showKey>.s<N>.e<M>"; season keys "<showKey>.s<N>".
+  // Episode keys are "<showKey>.s<N>.e<M>" or 16-digit KindEpisode ("4...");
+  // season keys "<showKey>.s<N>" or 16-digit KindSeason ("3...").
   function playable(key: string): Playable | null {
     const ep = /^(\d+)\.s(\d+)\.e(\d+)$/.exec(key);
     if (ep) {
@@ -278,13 +346,34 @@ export function createReleaseConsoleMock(catalog: FakeTitle[]) {
       };
     }
     const t = byKey.get(key);
-    if (!t || t.type !== "movie") return null;
-    return {
-      key,
-      name: `${t.title} (${t.year})`,
-      base: `${t.title.replace(/ /g, ".")}.${t.year}`,
-      year: t.year,
-    };
+    if (t && t.type === "movie") {
+      return {
+        key,
+        name: `${t.title} (${t.year})`,
+        base: `${t.title.replace(/ /g, ".")}.${t.year}`,
+        year: t.year,
+      };
+    }
+    if (/^1\d{15}$/.test(key)) {
+      return {
+        key,
+        name: `Movie ${key.slice(-4)}`,
+        base: `Movie.${key.slice(-4)}.2026`,
+        year: 2026,
+      };
+    }
+    if (/^4\d{15}$/.test(key)) {
+      const num = Number(key.slice(-8));
+      const s = Math.max(1, Math.floor(num / 10000) || 1);
+      const e = Math.max(1, num % 10000 || 1);
+      const code = `S${String(s).padStart(2, "0")}E${String(e).padStart(2, "0")}`;
+      return {
+        key,
+        name: `Series ${code}`,
+        base: `Series.${code}`,
+      };
+    }
+    return null;
   }
 
   function buildHashRelease(key: string, rawHash: string, rawName?: string): Release | null {
@@ -312,7 +401,7 @@ export function createReleaseConsoleMock(catalog: FakeTitle[]) {
   }
 
   function releasesFor(p: Playable): Release[] {
-    return VARIANTS.map((v, i) => {
+    const list = VARIANTS.map((v, i) => {
       const id = `${p.key}-r${i}`;
       const rel: Release = {
         id,
@@ -328,6 +417,12 @@ export function createReleaseConsoleMock(catalog: FakeTitle[]) {
       releases.set(id, { rel, key: p.key, title: p.name });
       return rel;
     });
+    for (const entry of vaultEntries.values()) {
+      if (entry.key === p.key && !list.some((r) => r.id === entry.rel.id)) {
+        list.push(entry.rel);
+      }
+    }
+    return list;
   }
 
   function judge(rel: Release, profile: string): { reason?: string; score: number } {
@@ -342,6 +437,7 @@ export function createReleaseConsoleMock(catalog: FakeTitle[]) {
             ? 20
             : 5) +
       (info.dolbyVision ? 10 : 0) +
+      (rel.indexer === "Library" ? 10 : 0) +
       Math.min(9, Math.log10((rel.grabs ?? 0) + 1) * 3);
     if (blocks.has(rel.id)) return { reason: "marked bad", score };
     if (info.source === "cam") return { reason: "cam not allowed", score };
@@ -559,6 +655,64 @@ export function createReleaseConsoleMock(catalog: FakeTitle[]) {
     return ok({ items });
   }
 
+  async function addNzb(q: URLSearchParams, body: unknown): Promise<Reply> {
+    let rawKey = (q.get("key") ?? "").trim();
+    let customName = (q.get("name") ?? "").trim();
+    let filename = (q.get("filename") ?? "").trim();
+    let xml = "";
+
+    if (body instanceof FormData) {
+      const formKey = body.get("key");
+      if (!rawKey && typeof formKey === "string") rawKey = formKey.trim();
+      const formName = body.get("name");
+      if (!customName && typeof formName === "string") customName = formName.trim();
+      const file = body.get("file") ?? body.get("nzb");
+      if (file instanceof Blob) {
+        if (!filename && "name" in file && typeof file.name === "string") filename = file.name;
+        if (file.size > MAX_NZB_UPLOAD_BYTES) {
+          return fail(413, "too_large", "NZB file exceeds the 64 MB upload limit");
+        }
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        xml = new TextDecoder("utf-8", { fatal: false }).decode(bytes);
+      }
+    } else if (typeof body === "string") {
+      xml = body;
+    }
+
+    if (customName.length > 500) return fail(400, "invalid", "name is too long");
+    const p = playable(rawKey);
+    if (!p) return fail(400, "invalid", "key must be a movie or episode rating key");
+    if (!xml.trim()) return fail(400, "invalid", "file is not a valid NZB");
+    const parsed = parseMockNzb(xml);
+    if (!parsed) return fail(400, "invalid", "file is not a valid NZB");
+
+    const vaultKey = nzbVaultKey(parsed.segments);
+    const prev = vaultEntries.get(vaultKey);
+    const duplicate = Boolean(prev);
+    let releaseName =
+      customName ||
+      (duplicate && prev?.rel.name ? prev.rel.name : "") ||
+      parsed.metaName ||
+      uploadedNzbStem(filename) ||
+      parsed.subjectName ||
+      "Uploaded NZB";
+    releaseName = releaseName.trim();
+
+    const rel: Release = {
+      id: `vault-${vaultKey}`,
+      guid: `vault:${vaultKey}`,
+      indexer: "Library",
+      name: releaseName,
+      size: parsed.bytes,
+      pubDate: "",
+      info: parseMockInfo(releaseName),
+      score: 0,
+    };
+    vaultEntries.set(vaultKey, { rel, key: p.key });
+    releases.set(rel.id, { rel, key: p.key, title: p.name });
+    return ok({ vaultKey, duplicate, release: rel });
+  }
+
   function block(releaseId: string, reason: string, manual: boolean, key = ""): BlockEntry {
     const known = releases.get(releaseId);
     const now = new Date().toISOString();
@@ -699,9 +853,15 @@ export function createReleaseConsoleMock(catalog: FakeTitle[]) {
     return ok({ releases: rows, warning });
   }
 
-  function handle(method: string, seg: string[], q: URLSearchParams, body: unknown): Reply | null {
+  function handle(
+    method: string,
+    seg: string[],
+    q: URLSearchParams,
+    body: unknown,
+  ): Reply | Promise<Reply> | null {
     if (seg[0] !== "releases") return null;
     const route = `${method} /${seg.slice(1).join("/")}`;
+    if (route === "POST /nzb") return addNzb(q, body);
     const b = (body ?? {}) as Record<string, string>;
     switch (route) {
       case "GET /profiles":
@@ -904,5 +1064,5 @@ export function createReleaseConsoleMock(catalog: FakeTitle[]) {
     return fail(404, "not_found", "no such release console endpoint");
   }
 
-  return { handle, pins, blocks, history };
+  return { handle, pins, blocks, history, vaultEntries };
 }

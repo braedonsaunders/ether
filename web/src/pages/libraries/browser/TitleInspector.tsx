@@ -1,9 +1,9 @@
 import { WarmingControls } from "../../cache/WarmingControls";
 import { PanelSlots, PluginActionMenu } from "../../../viewspec/slots/Slots";
-import { Badge, Button, Spinner, SubtabNav } from "@braedonsaunders/appkit-ui";
+import { Badge, Button, Popover, Spinner, SubtabNav } from "@braedonsaunders/appkit-ui";
 import { useState, type ReactNode } from "react";
 import { Link } from "react-router-dom";
-import { ArrowUpRight, Film, Star } from "lucide-react";
+import { ArrowUpRight, Ellipsis, Film, Pencil, Star, Upload } from "lucide-react";
 import { Artwork } from "../../../components/Artwork";
 import { Drawer } from "../../../components/Drawer";
 import { ErrorPanel } from "../../../components/feedback";
@@ -14,6 +14,7 @@ import { formatRating, ratingSource } from "../../../lib/contentRatings";
 import { fixed } from "../../../lib/format";
 import { useAsync } from "../../../lib/hooks";
 import { localToday } from "../../calendar/model";
+import { AddNzbDrawer, type AddNzbTarget } from "./AddNzbDrawer";
 import { CatalogTags } from "./CatalogTags";
 import { TitleAvailability } from "./TitleAvailability";
 import { TitleEpisodeOrder } from "./TitleEpisodeOrder";
@@ -27,6 +28,7 @@ import { TitleReleases, milestone } from "./TitleReleases";
 import {
   countryName,
   longDate,
+  shortCode,
   shortDate,
   titleScheduleApi,
   type MovieReleases,
@@ -86,8 +88,11 @@ export function TitleInspector({
     [titleKey, isMovie],
   );
   const [editing, setEditing] = useState<{ key: string; title: string }>();
+  const [addingNzb, setAddingNzb] = useState<{ target?: AddNzbTarget } | null>(null);
+  const [episodeMenuOpen, setEpisodeMenuOpen] = useState(false);
   const [episodeRevision, setEpisodeRevision] = useState(0);
   const [artworkRevision, setArtworkRevision] = useState(0);
+  const [availabilityRevision, setAvailabilityRevision] = useState(0);
   const [orderOpen, setOrderOpen] = useState(openEpisodeOrder);
   const [tab, setTab] = useState<InspectorTab>("overview");
   const [focus, setFocus] = useState<EpisodeFocus | null>(null);
@@ -134,6 +139,18 @@ export function TitleInspector({
             arr={arr}
             manualSeed={manualSeed}
             onEdit={() => setEditing({ key: title.key, title: title.title })}
+            onAddNzb={() =>
+              setAddingNzb(
+                isMovie
+                  ? {
+                      target: {
+                        key: title.key,
+                        label: title.year ? `${title.title} (${title.year})` : title.title,
+                      },
+                    }
+                  : {},
+              )
+            }
             onEpisodeOrder={
               title.episodeOrder && !title.manualType ? () => setOrderOpen(true) : undefined
             }
@@ -157,13 +174,49 @@ export function TitleInspector({
             }}
           />
         ) : title?.type === "episode" && !editing ? (
-          <Button
-            size="sm"
-            variant="outline"
-            onClick={() => setEditing({ key: title.key, title: title.title })}
+          <Popover
+            open={episodeMenuOpen}
+            onOpenChange={setEpisodeMenuOpen}
+            align="end"
+            trigger={
+              <Button
+                variant="ghost"
+                size="sm"
+                aria-expanded={episodeMenuOpen}
+                aria-label={t("Metadata")}
+                onClick={() => setEpisodeMenuOpen(!episodeMenuOpen)}
+              >
+                <Ellipsis size={16} />
+              </Button>
+            }
           >
-            {t("Edit details")}
-          </Button>
+            <div className="grid min-w-44 gap-0.5 p-1">
+              <Button
+                variant="ghost"
+                size="sm"
+                className="justify-start"
+                onClick={() => {
+                  setEpisodeMenuOpen(false);
+                  setEditing({ key: title.key, title: title.title });
+                }}
+              >
+                <Pencil size={15} />
+                {t("Edit details")}
+              </Button>
+              <Button
+                variant="ghost"
+                size="sm"
+                className="justify-start"
+                onClick={() => {
+                  setEpisodeMenuOpen(false);
+                  setAddingNzb({ target: { key: title.key, label: title.title } });
+                }}
+              >
+                <Upload size={15} />
+                {t("Add NZB")}
+              </Button>
+            </div>
+          </Popover>
         ) : null
       }
       subtabs={
@@ -177,6 +230,22 @@ export function TitleInspector({
         ) : undefined
       }
     >
+      {title && addingNzb ? (
+        <AddNzbDrawer
+          title={title}
+          schedule={schedule.data ?? null}
+          target={addingNzb.target}
+          defaultEpisodeKey={availabilityKey ?? focus?.key ?? null}
+          onClose={() => setAddingNzb(null)}
+          onAdded={(addedKey) => {
+            setAvailabilityRevision((n) => n + 1);
+            if (isShow) setAvailabilityKey(addedKey);
+            void state.reload();
+            void library.reload();
+            onLibraryChange?.();
+          }}
+        />
+      ) : null}
       {title?.episodeOrder && !title.manualType && !state.error ? (
         <TitleEpisodeOrder
           key={titleKey}
@@ -220,6 +289,11 @@ export function TitleInspector({
           schedule={schedule}
           focus={focus}
           onCheck={checkEpisode}
+          onAddNzb={(e) =>
+            setAddingNzb({
+              target: { key: e.key, label: `${title.title} ${shortCode(e)} · ${e.title}` },
+            })
+          }
           onEdit={(e) => {
             setFocus({ season: e.season, key: e.key });
             setEditing({ key: e.key, title: e.title });
@@ -235,6 +309,7 @@ export function TitleInspector({
           schedule={schedule.data ?? null}
           episodeKey={availabilityKey}
           onEpisodeKey={setAvailabilityKey}
+          revision={availabilityRevision}
         />
       ) : (
         <Overview

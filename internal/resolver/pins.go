@@ -613,7 +613,7 @@ func (s *Service) pinRejectReason(rel core.Release, sreq core.SearchRequest, _ c
 // among them.
 func withRelease(results []core.Release, rel core.Release) []core.Release {
 	for _, r := range results {
-		if r.ID == rel.ID {
+		if r.ID == rel.ID || (rel.ContentID != "" && r.ContentID == rel.ContentID) {
 			return results
 		}
 	}

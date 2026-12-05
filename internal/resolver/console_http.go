@@ -88,6 +88,7 @@ func (s *Service) ConsoleHandler(deps ConsoleDeps) http.Handler {
 	mux.HandleFunc("POST /titles/{key}/children", h.children)
 	mux.HandleFunc("POST /health", h.health)
 	mux.HandleFunc("POST /forget", h.forget)
+	mux.HandleFunc("POST /nzb", h.addNZB)
 	mux.HandleFunc("GET /pins", h.listPins)
 	mux.HandleFunc("POST /pins", h.pin)
 	mux.HandleFunc("POST /pins/batch", h.pinBatch)

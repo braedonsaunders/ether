@@ -990,7 +990,7 @@ func (s *Service) Resolve(ctx context.Context, req core.ResolveRequest) (*core.R
 	if req.Title == nil {
 		return nil, fmt.Errorf("resolver: nil title")
 	}
-	if s.indexer == nil {
+	if s.indexer == nil && s.vault == nil {
 		return nil, fmt.Errorf("resolver: no indexer configured")
 	}
 	q := s.qualityCfg()
@@ -2108,6 +2108,9 @@ type sourceInventory interface {
 // missingSources reports core.ErrNoSources (or core.ErrNoTorrentSources)
 // when the indexer can tell there is nothing to search.
 func (s *Service) missingSources() error {
+	if s.indexer == nil {
+		return fmt.Errorf("resolver: no indexer configured")
+	}
 	if inv, ok := s.indexer.(sourceInventory); ok {
 		return inv.MissingSources()
 	}
@@ -2442,6 +2445,9 @@ func (s *Service) searchCached(ctx context.Context, req core.SearchRequest, fres
 			s.finishLiveSearch(ls, nil)
 		}
 	}()
+	if s.indexer == nil {
+		return nil, false, nil
+	}
 	partial := false
 	req.Fresh = fresh
 	if early, ok := ctx.Value(searchPreparationKey{}).(*searchPreparation); ok && early != nil {
@@ -3434,6 +3440,9 @@ func rejectIdentityYears(rel core.Release, t *core.Title, sreq core.SearchReques
 func rejectIdentityMetadata(rel core.Release, t *core.Title, sreq core.SearchRequest, catalogLang string, acceptYear func(int) bool, metadataMatch bool) string {
 	if releaseparse.IsPlaceholderResult(rel.Name) {
 		return "indexer placeholder"
+	}
+	if rel.OwnerMatch && vault.KeyOf(rel) != "" {
+		return ""
 	}
 	isEpisode := sreq.Type == core.TypeEpisode
 	if isEpisode && sreq.Season == 0 && !releaseparse.SpecialMatches(rel.Name, sreq.EpisodeTitle, sreq.SpecialTitles, specialShowTitles(sreq)) {

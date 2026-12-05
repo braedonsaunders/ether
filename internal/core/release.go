@@ -111,6 +111,10 @@ type Release struct {
 	// A pointer to an empty string marks a source with no display name.
 	DisplayName *string `json:"-"`
 
+	// OwnerMatch marks a vault release explicitly attached to the target
+	// title or episode by the owner.
+	OwnerMatch bool `json:"-"`
+
 	// IndexerID binds a result to its configured origin; Indexer is a display label.
 	IndexerID string `json:"indexerId,omitempty"`
 	// SourceOrder is the 1-based position of this result in the source's own

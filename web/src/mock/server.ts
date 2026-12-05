@@ -4477,7 +4477,7 @@ export function createFakeServer(opts: FakeOptions = {}) {
     );
     if (qm) return json(qm.body, qm.status);
 
-    const rc = releaseConsole.handle(method, seg, q, body);
+    const rc = await releaseConsole.handle(method, seg, q, body);
     if (rc)
       return rc.status === 204 ? new Response(null, { status: 204 }) : json(rc.body, rc.status);
 

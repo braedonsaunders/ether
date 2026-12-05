@@ -272,7 +272,26 @@ func (s *Service) fetchPlaybackCandidate(ctx context.Context, rel core.Release) 
 	if !core.PlaybackAudioSearch(ctx).Admit() {
 		return nil, errHealthBudget
 	}
-	return s.FetchPlaybackNZB(ctx, rel, s.indexer.FetchNZB)
+	fetch := func(ctx context.Context, r core.Release) ([]byte, error) {
+		if key := vault.KeyOf(r); key != "" && s.vault != nil && r.Protocol != core.ProtocolTorrent {
+			rec, err := s.vault.Get(ctx, key)
+			if err == nil && rec != nil && rec.Kind == vault.KindUsenet && len(rec.XML) > 0 {
+				_ = s.vault.Touch(ctx, key, true)
+				return rec.XML, nil
+			}
+			if s.indexer == nil {
+				if err != nil {
+					return nil, err
+				}
+				return nil, vault.ErrPayloadMissing
+			}
+		}
+		if s.indexer == nil {
+			return nil, core.ErrNotAvailable
+		}
+		return s.indexer.FetchNZB(ctx, r)
+	}
+	return s.FetchPlaybackNZB(ctx, rel, fetch)
 }
 
 func (s *Service) validateOne(ctx context.Context, rel core.Release) validation {

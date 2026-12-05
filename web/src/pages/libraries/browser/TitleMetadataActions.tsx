@@ -1,5 +1,13 @@
 import { Badge, Button, Input, Popover, Select, toast } from "@braedonsaunders/appkit-ui";
-import { ArrowUpRight, Ellipsis, ListOrdered, Pencil, RefreshCw, Search } from "lucide-react";
+import {
+  ArrowUpRight,
+  Ellipsis,
+  ListOrdered,
+  Pencil,
+  RefreshCw,
+  Search,
+  Upload,
+} from "lucide-react";
 import { useId, useState, type FormEvent } from "react";
 import { Artwork } from "../../../components/Artwork";
 import { Drawer } from "../../../components/Drawer";
@@ -19,6 +27,7 @@ export function TitleMetadataActions({
   arr,
   onRefresh,
   onEpisodeOrder,
+  onAddNzb,
   onEdit,
   manualSeed,
   onMatch,
@@ -29,6 +38,7 @@ export function TitleMetadataActions({
   onEdit: () => void;
   manualSeed?: ManualTitleSeed;
   onEpisodeOrder?: () => void;
+  onAddNzb?: () => void;
   onMatch: (key: string) => void;
 }) {
   const [create, setCreate] = useState<ManualTitleSeed>();
@@ -104,6 +114,20 @@ export function TitleMetadataActions({
             <Search size={15} />
             {t("Fix match")}
           </Button>
+          {onAddNzb ? (
+            <Button
+              variant="ghost"
+              size="sm"
+              className="justify-start"
+              onClick={() => {
+                setMenuOpen(false);
+                onAddNzb();
+              }}
+            >
+              <Upload size={15} />
+              {t("Add NZB")}
+            </Button>
+          ) : null}
           {arr?.facts
             .filter((fact) => fact.canAdd)
             .map((fact) => (
