@@ -9,6 +9,7 @@ type Prowlarr struct {
 	URL        string `json:"url"`
 	APIKey     string `json:"apiKey"`
 	DailyLimit int    `json:"dailyLimit"`
+	UnlimitedDailyLimit bool `json:"unlimitedDailyLimit,omitempty"`
 	DailyGrabs int    `json:"dailyGrabs"`
 	Priority   int    `json:"priority"`
 	// Tags are Prowlarr tag ids from /api/v1/tag. Empty syncs every enabled

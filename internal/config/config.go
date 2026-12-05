@@ -453,6 +453,10 @@ type Indexer struct {
 	URL        string `json:"url"` // base URL; /api is appended
 	APIKey     string `json:"apiKey"`
 	DailyLimit int    `json:"dailyLimit"` // optional cap on searches, caps and grabs per UTC day; 0 = automatic service limits
+	// UnlimitedDailyLimit disables local daily API limit and AssumedDailyLimit
+	// background/speculative throttling for this indexer (remote 429 Retry-After
+	// pauses are still respected).
+	UnlimitedDailyLimit bool `json:"unlimitedDailyLimit,omitempty"`
 	DailyGrabs int    `json:"dailyGrabs"` // optional personal NZB cap per UTC day; 0 = automatic service limits
 	Priority   int    `json:"priority"`
 	Enabled    bool   `json:"enabled"`

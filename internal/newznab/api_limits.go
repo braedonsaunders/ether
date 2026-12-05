@@ -179,6 +179,9 @@ func usagePurpose(ctx context.Context) string {
 // Fallbacks and rescues inherit their originating class, so they cannot
 // escape its allowance. Playback and owner actions bypass these shares.
 func (c *Client) speculativeRoom(ctx context.Context, kind string) error {
+	if cfg := c.Config(); cfg.UnlimitedDailyLimit && (kind != "grab" || cfg.DailyGrabs <= 0) {
+		return nil
+	}
 	purposes, share, label := warmupHitPurposes, warmupShare, "background"
 	col := "hits"
 	if kind == "grab" {

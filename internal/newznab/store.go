@@ -140,10 +140,19 @@ func (c *Client) reserve(ctx context.Context, kind string) error {
 	}
 	cfg := c.Config()
 	limit := c.reportedLimit(kind)
-	if kind == "grab" {
+	if cfg.UnlimitedDailyLimit {
+		if kind == "grab" {
+			limit = cfg.DailyGrabs
+		} else {
+			limit = 0
+		}
+	} else if kind == "grab" {
 		limit = lowerLimit(limit, cfg.DailyGrabs)
 	}
 	totalLimit := cfg.DailyLimit
+	if cfg.UnlimitedDailyLimit {
+		totalLimit = 0
+	}
 	feed := kind == "hit" && core.IndexerPurpose(ctx) == core.IndexerPurposeFeed
 	background := backgroundSearch(ctx)
 	if wasBackground, caps := ctx.Value(capsRequestKey{}).(bool); caps {
@@ -152,7 +161,7 @@ func (c *Client) reserve(ctx context.Context, kind string) error {
 	if err := c.speculativeRoom(ctx, kind); err != nil {
 		return err
 	}
-	if background {
+	if background && !cfg.UnlimitedDailyLimit {
 		// Every background producer shares a ceiling on total consumption,
 		// including foreground work already spent today.
 		all := lowerLimit(totalLimit, c.reportedLimit("hit"))
@@ -194,7 +203,7 @@ func (c *Client) reserve(ctx context.Context, kind string) error {
 			used = c.mem.grabs
 		}
 		if (limit > 0 && used >= limit) || (totalLimit > 0 && c.mem.hits+c.mem.grabs >= totalLimit) ||
-			(feed && c.mem.feedHits >= maxDailyFeedHits) {
+			(feed && !cfg.UnlimitedDailyLimit && c.mem.feedHits >= maxDailyFeedHits) {
 			c.budgetMu.Unlock()
 			if !background {
 				effective := lowerLimit(limit, totalLimit)
@@ -246,7 +255,7 @@ func (c *Client) reserve(ctx context.Context, kind string) error {
 		q += ` AND hits+grabs<?`
 		args = append(args, totalLimit)
 	}
-	if feed {
+	if feed && !cfg.UnlimitedDailyLimit {
 		q += ` AND feed_hits<?`
 		args = append(args, maxDailyFeedHits)
 	}
