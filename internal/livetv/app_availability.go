@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -30,9 +31,14 @@ type appAvailabilityRevision struct {
 
 type appAvailabilityEntry struct {
 	revision     appAvailabilityRevision
-	pending      bool
+	check        *appAvailabilityCheck
 	checked      time.Time
 	availability appAvailability
+}
+
+type appAvailabilityCheck struct {
+	done chan struct{}
+	err  error
 }
 
 type appAvailability struct {
@@ -76,22 +82,52 @@ func (s *Service) appAvailabilityFor(ctx context.Context, u *core.User) appAvail
 	if u == nil {
 		return appAvailability{}
 	}
-	key := appAudience{app: core.LiveApp(ctx), user: u.ID, owner: u.IsOwner, rating: u.MaxContentRating}
+	key := availabilityAudience(ctx, u)
 	value, _ := reqmemo.Do(ctx, fmt.Sprintf("livetv-app:%+v", key), func() (appAvailability, error) {
-		return s.readAppAvailability(ctx, u, key), nil
+		value, _, _ := s.readAppAvailability(ctx, u, key)
+		return value, nil
 	})
 	return value
 }
 
-func (s *Service) readAppAvailability(ctx context.Context, u *core.User, key appAudience) appAvailability {
+func availabilityAudience(ctx context.Context, u *core.User) appAudience {
+	return appAudience{app: core.LiveApp(ctx), user: u.ID, owner: u.IsOwner, rating: u.MaxContentRating}
+}
+
+// WaitForAppAvailability joins the background check for the current app and
+// viewer. Request handlers use AppAvailability to read without waiting.
+func (s *Service) WaitForAppAvailability(ctx context.Context, u *core.User) error {
+	if u == nil {
+		return nil
+	}
+	key := availabilityAudience(ctx, u)
+	for {
+		_, check, err := s.readAppAvailability(ctx, u, key)
+		if check == nil || err != nil {
+			return err
+		}
+		select {
+		case <-check.done:
+			if check.err != nil && !errors.Is(check.err, core.ErrPreparing) {
+				return check.err
+			}
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-s.appAvailabilityDone:
+			return context.Canceled
+		}
+	}
+}
+
+func (s *Service) readAppAvailability(ctx context.Context, u *core.User, key appAudience) (appAvailability, *appAvailabilityCheck, error) {
 	// The cheap existence probe detects the first channel committed by a peer.
 	if !s.hasChannels.Load() && !s.enabled(ctx) {
-		return appAvailability{}
+		return appAvailability{}, nil, ctx.Err()
 	}
 	var revision appAvailabilityRevision
 	if err := s.o.DB.QueryRowContext(ctx, `SELECT c.generation, v.generation
 		FROM livetv_channel_epoch c CROSS JOIN viewer_policy_epoch v WHERE c.id=1 AND v.id=1`).Scan(&revision.lineup, &revision.policy); err != nil {
-		return appAvailability{visible: true}
+		return appAvailability{visible: true}, nil, err
 	}
 	cache := &s.appAvailability
 	cache.mu.Lock()
@@ -99,35 +135,37 @@ func (s *Service) readAppAvailability(ctx context.Context, u *core.User, key app
 
 	entry := cache.entries[key]
 	if entry == nil || entry.revision != revision {
-		if entry != nil && entry.pending {
-			return appAvailability{visible: true}
+		if entry != nil && entry.check != nil {
+			return appAvailability{visible: true}, entry.check, nil
 		}
 		if len(cache.entries) >= appAvailabilityLimit && entry == nil {
 			for oldKey, old := range cache.entries {
-				if !old.pending {
+				if old.check == nil {
 					delete(cache.entries, oldKey)
 					break
 				}
 			}
 			if len(cache.entries) >= appAvailabilityLimit {
-				return appAvailability{visible: true}
+				return appAvailability{visible: true}, nil, core.ErrPreparing
 			}
 		}
 		entry = &appAvailabilityEntry{revision: revision, availability: appAvailability{visible: true}}
 	}
-	if !entry.pending && time.Since(entry.checked) >= appAvailabilityAge {
+	if entry.check == nil && time.Since(entry.checked) >= appAvailabilityAge {
 		viewer := *u
+		check := &appAvailabilityCheck{done: make(chan struct{})}
 		select {
-		case cache.work <- func() { s.updateAppAvailability(key, entry, &viewer) }:
-			entry.pending = true
+		case cache.work <- func() { s.updateAppAvailability(key, entry, check, &viewer) }:
+			entry.check = check
 			cache.entries[key] = entry
 		default:
+			return entry.availability, nil, core.ErrPreparing
 		}
 	}
-	return entry.availability
+	return entry.availability, entry.check, nil
 }
 
-func (s *Service) updateAppAvailability(key appAudience, entry *appAvailabilityEntry, u *core.User) {
+func (s *Service) updateAppAvailability(key appAudience, entry *appAvailabilityEntry, check *appAvailabilityCheck, u *core.User) {
 	ctx, cancel := context.WithTimeout(core.WithLiveApp(s.appAvailabilityContext, key.app), 10*time.Second)
 	defer cancel()
 	ctx, policy, err := s.withPolicy(ctx, u)
@@ -153,7 +191,9 @@ func (s *Service) updateAppAvailability(key appAudience, entry *appAvailabilityE
 	cache := &s.appAvailability
 	cache.mu.Lock()
 	defer cache.mu.Unlock()
-	entry.pending = false
+	entry.check = nil
+	check.err = err
+	defer close(check.done)
 	if err == nil {
 		entry.availability.visible = len(channels) > 0
 		entry.availability.archiveDays = archiveDays

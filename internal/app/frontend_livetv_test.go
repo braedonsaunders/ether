@@ -30,17 +30,16 @@ func (testRemoteLogo) GetUntrustedURL(context.Context, string) ([]byte, string, 
 	return []byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="10" height="10" fill="#f00"/></svg>`), "image/svg+xml", nil
 }
 
-// Wait until an asynchronous visibility check has published the expected flag.
 func requireLiveTVAvailability(t *testing.T, live surfaceLiveTV, viewer *core.User, want bool) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	for live.VisibleTo(ctx, viewer) != want {
-		select {
-		case <-ctx.Done():
-			t.Fatalf("Live TV availability never became %v for %s on %q", want, viewer.Username, live.surface)
-		case <-time.After(10 * time.Millisecond):
+	ctx := t.Context()
+	if live.appsOffered() {
+		if err := live.app.livetv.WaitForAppAvailability(live.withApp(ctx), viewer); err != nil {
+			t.Fatalf("check Live TV availability for %s on %q: %v", viewer.Username, live.surface, err)
 		}
+	}
+	if got := live.VisibleTo(ctx, viewer); got != want {
+		t.Fatalf("Live TV availability for %s on %q = %v, want %v", viewer.Username, live.surface, got, want)
 	}
 }
 
@@ -321,23 +320,9 @@ func TestFrontendLiveTVHonoursPerAppVisibility(t *testing.T) {
 	q := frontend.LiveGuideQuery{From: now, Until: now.Add(2 * time.Hour)}
 	requireLineup := func(facade surfaceLiveTV, want int) {
 		t.Helper()
-		lineupCtx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
-		defer cancel()
-		for {
-			rows, err := facade.Channels(lineupCtx, owner)
-			// Visibility can advertise Live TV while the virtual guide is
-			// preparing. Once ready, the lineup must still match exactly.
-			if want == 0 || !errors.Is(err, core.ErrPreparing) {
-				if err != nil || len(rows) != want {
-					t.Fatalf("%q lineup: got %v, %v, want %d channels", facade.surface, rows, err, want)
-				}
-				return
-			}
-			select {
-			case <-lineupCtx.Done():
-				t.Fatalf("%q lineup still preparing: %v", facade.surface, lineupCtx.Err())
-			case <-time.After(10 * time.Millisecond):
-			}
+		rows, err := facade.Channels(t.Context(), owner)
+		if err != nil || len(rows) != want {
+			t.Fatalf("%q lineup: got %v, %v, want %d channels", facade.surface, rows, err, want)
 		}
 	}
 	for _, app := range []string{"", "jellyfin", "emby", "silo", "xtream", "m3u"} {
@@ -369,9 +354,7 @@ func TestFrontendLiveTVHonoursPerAppVisibility(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		if got := facade.VisibleTo(ctx, owner); got != offer {
-			t.Fatalf("offer %v: visibility %v", offer, got)
-		}
+		requireLiveTVAvailability(t, facade, owner, offer)
 		want := 0
 		if offer {
 			want = 1

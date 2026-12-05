@@ -33,13 +33,9 @@ func TestAppAvailabilityOffersLiveTVUntilViewerCheckCompletes(t *testing.T) {
 		t.Fatalf("cold availability = %v, %d archive days", visible, archiveDays)
 	}
 
-	checked := make(chan struct{})
-	s.appAvailability.work <- func() { close(checked) }
 	release()
-	select {
-	case <-checked:
-	case <-time.After(5 * time.Second):
-		t.Fatal("viewer availability check did not finish")
+	if err := s.WaitForAppAvailability(ctx, viewer); err != nil {
+		t.Fatal(err)
 	}
 	if visible, _ := s.AppAvailability(ctx, viewer); visible {
 		t.Fatal("Live TV remained advertised after confirming no visible channels")
