@@ -1,13 +1,18 @@
-import { Badge, Button, Skeleton, toast } from "@braedonsaunders/appkit-ui";
-import { ArrowRight, Plus, X } from "lucide-react";
+import { Badge, Button, Popover, Skeleton, Spinner, toast } from "@braedonsaunders/appkit-ui";
+import { ArrowRight, ChevronRight, Plus, X } from "lucide-react";
 import { useState } from "react";
 import { Link } from "react-router-dom";
 import { ErrorPanel } from "../../components/feedback";
 import { t } from "../../i18n";
 import { api, errorMessage } from "../../lib/api";
-import type { CollectionUse, RowPlacementMode } from "../../lib/contract";
+import type { CollectionSpec, CollectionUse, RowPlacementMode } from "../../lib/contract";
 import { useAsync, type AsyncState } from "../../lib/hooks";
-import { addToPageHref, designerHref } from "../../lib/recommendations";
+import type { PageSummary } from "../../lib/pages";
+import {
+  designerAddCollectionHref,
+  designerHref,
+  pageFitsCollection,
+} from "../../lib/recommendations";
 
 const PLACEMENT: Record<RowPlacementMode, () => string> = {
   pinned: () => t("Fixed spot"),
@@ -28,16 +33,126 @@ export function useCollectionUsage(id: string | undefined) {
 }
 
 /**
+ * Popover button that offers only Recommendations pages compatible with the
+ * collection and jumps directly into that page's draft with the row added.
+ */
+export function AddToPageButton({
+  spec,
+  usedPages,
+  variant = "link",
+}: {
+  spec: Partial<Pick<CollectionSpec, "id" | "name" | "mediaType" | "rowPluginId" | "sources">>;
+  usedPages?: ReadonlySet<string>;
+  variant?: "link" | "button";
+}) {
+  const [open, setOpen] = useState(false);
+  const collectionId = spec.id;
+  const target = useAsync(
+    async (signal) => {
+      if (!open || !collectionId) return null;
+      const [rawPages, uses] = await Promise.all([
+        api.pages(),
+        usedPages ? Promise.resolve(null) : api.collectionUsage(collectionId, signal),
+      ]);
+      const list = (
+        Array.isArray(rawPages) ? rawPages : ((rawPages as { pages?: PageSummary[] }).pages ?? [])
+      ) as PageSummary[];
+      return {
+        pages: list.filter((p) => pageFitsCollection(p, spec)),
+        used: usedPages ?? new Set((uses ?? []).map((u) => u.page)),
+      };
+    },
+    [open, collectionId, spec.mediaType, spec.rowPluginId],
+  );
+
+  if (!collectionId) return null;
+
+  return (
+    <Popover
+      open={open}
+      onOpenChange={setOpen}
+      align="start"
+      side="bottom"
+      className="w-80 max-w-[calc(100vw-1rem)] p-1.5"
+      trigger={
+        variant === "button" ? (
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            aria-haspopup="menu"
+            aria-expanded={open}
+            onClick={() => setOpen((o) => !o)}
+          >
+            <Plus size={14} /> {t("Add to a page…")}
+          </Button>
+        ) : (
+          <button
+            type="button"
+            aria-haspopup="menu"
+            aria-expanded={open}
+            onClick={() => setOpen((o) => !o)}
+            className="inline-flex items-center gap-1.5 text-sm font-medium text-primary hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/60"
+          >
+            <Plus size={14} aria-hidden /> {t("Add to a page…")}
+          </button>
+        )
+      }
+    >
+      <div role="menu" aria-label={t("Which page should the row go on?")} className="space-y-1">
+        <p className="px-2.5 pb-1 pt-1.5 text-xs font-medium text-fg-muted">
+          {t("Which page should the row go on?")}
+        </p>
+        {target.error ? (
+          <p className="px-2.5 py-2 text-xs text-danger">{errorMessage(target.error)}</p>
+        ) : !target.data ? (
+          <div className="grid place-items-center py-4">
+            <Spinner size={16} label={t("Loading")} />
+          </div>
+        ) : (
+          <div className="max-h-72 space-y-0.5 overflow-y-auto">
+            {target.data.pages.map((p) => {
+              const already = target.data?.used.has(p.key);
+              return (
+                <Link
+                  key={p.key}
+                  role="menuitem"
+                  to={designerAddCollectionHref(p.key, collectionId)}
+                  onClick={() => setOpen(false)}
+                  className="flex items-center justify-between gap-2 rounded-md px-2.5 py-2 text-sm text-fg transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+                >
+                  <span className="min-w-0 flex-1">
+                    <span className="block truncate font-medium">{p.name}</span>
+                    {already ? (
+                      <span className="block truncate text-xs text-fg-subtle">
+                        {t("Already on this page")}
+                      </span>
+                    ) : null}
+                  </span>
+                  <ChevronRight size={14} className="shrink-0 text-fg-subtle" aria-hidden />
+                </Link>
+              );
+            })}
+          </div>
+        )}
+      </div>
+    </Popover>
+  );
+}
+
+/**
  * "Used on": the Recommendations pages whose rows show this collection. Each
  * entry opens the designer at that row; placement is edited only there.
  */
 export function UsedOn({
   collectionId,
   collectionName,
+  spec,
   usage,
 }: {
   collectionId?: string;
   collectionName: string;
+  spec?: Partial<Pick<CollectionSpec, "id" | "name" | "mediaType" | "rowPluginId" | "sources">>;
   usage: AsyncState<CollectionUse[]>;
 }) {
   const [removing, setRemoving] = useState(false);
@@ -137,12 +252,11 @@ export function UsedOn({
           {t("Not on any page yet. Add it as a row on Home or a library's Recommendations.")}
         </p>
       )}
-      <Link
-        to={addToPageHref(collectionId)}
-        className="inline-flex items-center gap-1.5 text-sm font-medium text-primary hover:underline"
-      >
-        <Plus size={14} aria-hidden /> {t("Add to a page…")}
-      </Link>
+      <AddToPageButton
+        spec={spec ?? { id: collectionId, name: collectionName }}
+        usedPages={new Set(usage.data.map((u) => u.page))}
+        variant="link"
+      />
     </div>
   );
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -123,8 +124,11 @@ func pageSummaries(ctx context.Context, e RecommendationPages) ([]core.PageSumma
 	if err != nil {
 		return nil, err
 	}
-	out := []core.PageSummary{summary(home.Page, home.Saved, "Home", 0, "", "", []string{"vela", "plex", "mediaBrowser", "silo"})}
+	homeSummary := summary(home.Page, home.Saved, "Home", 0, "", "", []string{"vela", "plex", "mediaBrowser", "silo"})
+	homeSummary.Catalogue = true
+	out := []core.PageSummary{homeSummary}
 	for _, l := range home.Libraries {
+		catalogue := l.Plugin == "" && l.PluginID == "" && (slices.Contains(l.Caps, core.CapCatalogue) || l.MediaType != "")
 		for i, t := range l.RowsTabs {
 			key := core.LibraryPage(l.ID, t.Key)
 			p, saved := e.Page(ctx, key)
@@ -138,7 +142,11 @@ func pageSummaries(ctx context.Context, e RecommendationPages) ([]core.PageSumma
 					apps = append(apps, "plex", "mediaBrowser")
 				}
 			}
-			out = append(out, summary(p, saved, l.Name+" › "+t.Label, l.ID, t.Key, l.Experience, apps))
+			ps := summary(p, saved, l.Name+" › "+t.Label, l.ID, t.Key, l.Experience, apps)
+			ps.MediaType = l.MediaType
+			ps.PluginID = l.PluginID
+			ps.Catalogue = catalogue
+			out = append(out, ps)
 		}
 	}
 	return out, nil

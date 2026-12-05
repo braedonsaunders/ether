@@ -227,6 +227,16 @@ export function avatarFor(name: string): string {
 
 const RATINGS_MOVIE = ["G", "PG", "PG-13", "R"];
 const RATINGS_TV = ["TV-Y7", "TV-PG", "TV-14", "TV-MA"];
+const TV_ONLY_GENRES = [
+  "Action & Adventure",
+  "Sci-Fi & Fantasy",
+  "War & Politics",
+  "Reality",
+  "Kids",
+  "News",
+  "Soap",
+  "Talk",
+];
 const COUNTRIES = ["US", "GB", "FR", "KR", "JP", "CA", "DE"];
 const LANGS = ["en", "en", "en", "fr", "ko", "ja", "de"];
 
@@ -244,6 +254,10 @@ export function buildCatalog(count = 180, now = new Date("2026-10-19T12:00:00Z")
     const g1 = GENRES[Math.floor(r() * GENRES.length)] as string;
     const g2 = GENRES[Math.floor(r() * GENRES.length)] as string;
     const genres = g1 === g2 ? [g1] : [g1, g2];
+    if (isShow) {
+      const tvGenre = TV_ONLY_GENRES[i % TV_ONLY_GENRES.length]!;
+      if (!genres.includes(tvGenre)) genres.push(tvGenre);
+    }
     const relDate = new Date(Date.UTC(year, Math.floor(r() * 12), 1 + Math.floor(r() * 27)));
     if (relDate > now) relDate.setUTCFullYear(now.getUTCFullYear() - 1);
     const added = new Date(now.getTime() - Math.floor(r() * 400) * 86400000);

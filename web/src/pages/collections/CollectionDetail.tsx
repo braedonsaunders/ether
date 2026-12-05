@@ -168,22 +168,52 @@ export function CollectionDetail({
                       : t("Movies")}
                 </span>
               )}
-              {!spec.updates || spec.rules.length ? (
-                <>
-                  <span aria-hidden>·</span>
-                  <span>
-                    {spec.rules.length
-                      ? tn(spec.rules.length, "{count} rule", "{count} rules")
-                      : t("Everything in your catalogue")}
-                  </span>
-                </>
-              ) : null}
-              {spec.limit > 0 ? (
-                <>
-                  <span aria-hidden>·</span>
-                  <span>{tn(spec.limit, "Up to {count} title", "Up to {count} titles")}</span>
-                </>
-              ) : null}
+              {(() => {
+                const pickedOnly =
+                  spec.sources.length > 0 && spec.sources.every((s) => s.kind === "titles");
+                const pickedCount = spec.sources.reduce(
+                  (n, s) => n + (s.kind === "titles" && Array.isArray(s.keys) ? s.keys.length : 0),
+                  0,
+                );
+                const loneCatalog =
+                  spec.sources.length === 0 ||
+                  (spec.sources.length === 1 && spec.sources[0]?.kind === "catalog");
+                return (
+                  <>
+                    {!spec.updates || spec.rules.length ? (
+                      <>
+                        <span aria-hidden>·</span>
+                        <span>
+                          {spec.rules.length
+                            ? tn(spec.rules.length, "{count} rule", "{count} rules")
+                            : pickedOnly
+                              ? tn(
+                                  pickedCount,
+                                  "{count} hand-picked title",
+                                  "{count} hand-picked titles",
+                                )
+                              : loneCatalog
+                                ? t("Everything in your catalogue")
+                                : spec.sources
+                                    .map((s) =>
+                                      describeSource(
+                                        s,
+                                        sourceKinds.descriptors as SourceDescriptor[],
+                                      ),
+                                    )
+                                    .join(" · ")}
+                        </span>
+                      </>
+                    ) : null}
+                    {spec.limit > 0 && !(pickedOnly && pickedCount <= spec.limit) ? (
+                      <>
+                        <span aria-hidden>·</span>
+                        <span>{tn(spec.limit, "Up to {count} title", "Up to {count} titles")}</span>
+                      </>
+                    ) : null}
+                  </>
+                );
+              })()}
             </div>
             <div className="mt-5 flex flex-wrap items-center gap-1.5">{actions}</div>
           </div>

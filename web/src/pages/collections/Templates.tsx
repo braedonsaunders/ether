@@ -12,6 +12,7 @@ import { useEffect, useRef, useState } from "react";
 import { Link, useLocation, useNavigate } from "react-router-dom";
 import { Drawer } from "../../components/Drawer";
 import { ErrorPanel } from "../../components/feedback";
+import { Segmented } from "../../components/fields";
 import { ToolbarPicker } from "../../components/ToolbarPicker";
 import { Workspace } from "../../components/workspace";
 import { t, tn } from "../../i18n";
@@ -26,6 +27,16 @@ import { normalizeSpec, previewableSpec } from "../../lib/rules";
 import { CollectionDetail } from "./CollectionDetail";
 import { ArtworkPreview } from "./SettingsPanels";
 import { newCollectionHref } from "./links";
+import { DescribeDialog } from "./DescribeDialog";
+import { clearDraft } from "../../lib/history";
+
+type MediaFilter = "all" | "movie" | "show";
+
+function matchesTemplateMedia(mediaType: string | undefined, filter: MediaFilter): boolean {
+  if (filter === "all") return true;
+  if (filter === "movie") return !mediaType || mediaType === "movie" || mediaType === "mixed";
+  return mediaType === "show" || mediaType === "mixed";
+}
 
 function bundleSummary({ willCreate, willSkip }: CollectionTemplateBundlePreview) {
   return tn(
@@ -35,9 +46,6 @@ function bundleSummary({ willCreate, willSkip }: CollectionTemplateBundlePreview
     { skipped: willSkip },
   );
 }
-
-import { DescribeDialog } from "./DescribeDialog";
-import { clearDraft } from "../../lib/history";
 
 export default function CollectionTemplates({ active = true }: { active?: boolean }) {
   const navigate = useNavigate();
@@ -49,15 +57,42 @@ export default function CollectionTemplates({ active = true }: { active?: boolea
   const catalogue = useAsync(() => Promise.all([api.templates(), api.templateBundles()]), []);
   const [query, setQuery] = useState("");
   const [category, setCategory] = useState("all");
+  const [mediaFilter, setMediaFilter] = useState<MediaFilter>("all");
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [bundlePreview, setBundlePreview] = useState<CollectionTemplateBundlePreview | null>(null);
   const [templates, bundles] = catalogue.data ?? [[], []];
-  const categories = [...new Set(templates.map((template) => template.category))];
   const needle = query.trim().toLocaleLowerCase();
-  const matching = templates.filter(
+
+  // Order categories in page-display order: bundled sections first (Movie
+  // genres, TV genres, TV networks, Movie studios), then More templates
+  // sections in catalogue order.
+  const allById = new Map(templates.map((template) => [template.id, template]));
+  const knownCategories = new Set(templates.map((template) => template.category));
+  const orderedCategories = [
+    ...new Set([
+      ...bundles.map((bundle) => bundle.name).filter((name) => knownCategories.has(name)),
+      ...bundles.flatMap((bundle) =>
+        bundle.templateIds
+          .map((id) => allById.get(id)?.category)
+          .filter((c): c is string => Boolean(c)),
+      ),
+      ...templates.map((template) => template.category),
+    ]),
+  ];
+  const mediaTemplates = templates.filter((template) =>
+    matchesTemplateMedia(template.spec.mediaType, mediaFilter),
+  );
+  const categoryCounts = new Map<string, number>();
+  for (const template of mediaTemplates) {
+    categoryCounts.set(template.category, (categoryCounts.get(template.category) ?? 0) + 1);
+  }
+  const categories = orderedCategories.filter((value) => (categoryCounts.get(value) ?? 0) > 0);
+  const activeCategory = category !== "all" && !categoryCounts.has(category) ? "all" : category;
+
+  const matching = mediaTemplates.filter(
     (template) =>
-      (category === "all" || template.category === category) &&
+      (activeCategory === "all" || template.category === activeCategory) &&
       [template.name, template.description, template.category, ...(template.tags ?? [])].some(
         (text) =>
           t(text).toLocaleLowerCase().includes(needle) || text.toLocaleLowerCase().includes(needle),
@@ -141,13 +176,52 @@ export default function CollectionTemplates({ active = true }: { active?: boolea
                 className="ps-9"
               />
             </div>
+            <Segmented
+              size="sm"
+              ariaLabel={t("Media type")}
+              value={mediaFilter}
+              onChange={(next) => {
+                setMediaFilter(next);
+                if (
+                  category !== "all" &&
+                  !templates.some(
+                    (tmpl) =>
+                      tmpl.category === category && matchesTemplateMedia(tmpl.spec.mediaType, next),
+                  )
+                ) {
+                  setCategory("all");
+                }
+              }}
+              options={[
+                { value: "all", label: t("All") },
+                { value: "movie", label: t("Movies") },
+                { value: "show", label: t("TV shows") },
+              ]}
+            />
             <ToolbarPicker
               ariaLabel={t("Template category")}
-              value={category}
+              value={activeCategory}
               onChange={setCategory}
+              maxHeight={680}
               options={[
-                { value: "all", label: t("All categories") },
-                ...categories.map((value) => ({ value, label: t(value) })),
+                {
+                  value: "all",
+                  label: t("All categories"),
+                  meta: (
+                    <span className="text-xs tabular-nums text-fg-subtle">
+                      {mediaTemplates.length}
+                    </span>
+                  ),
+                },
+                ...categories.map((value) => ({
+                  value,
+                  label: t(value),
+                  meta: (
+                    <span className="text-xs tabular-nums text-fg-subtle">
+                      {categoryCounts.get(value) ?? 0}
+                    </span>
+                  ),
+                })),
               ]}
             />
           </div>
@@ -185,7 +259,7 @@ export default function CollectionTemplates({ active = true }: { active?: boolea
                         <div className="flex flex-wrap items-center gap-2">
                           <h2 className="text-lg font-semibold text-fg">{t(bundle.name)}</h2>
                           <Badge variant="secondary">
-                            {tn(bundle.templateIds.length, "{count} template", "{count} templates")}
+                            {tn(cards.length, "{count} template", "{count} templates")}
                           </Badge>
                         </div>
                         <p className="text-sm text-fg-muted">{t(bundle.description)}</p>

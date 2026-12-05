@@ -26,7 +26,7 @@ interface Deps {
   card: (t: FakeTitle) => TitleCard;
   libraries: () => PageLibrary[];
   viewers: () => { id: number; title: string }[];
-  collections: () => { id?: string; name: string }[];
+  collections: () => { id?: string; name: string; mediaType?: string }[];
   collectionMembers: (index: number) => FakeTitle[];
 }
 
@@ -629,9 +629,12 @@ export function createPagesMock(deps: Deps) {
     return {
       sources,
       libraries: pageLibs.map((l) => ({ ...l, caps: capsOf(l) })),
-      collections: deps
-        .collections()
-        .map((c, i) => ({ id: String(c.id ?? i + 1), name: c.name, count: 24 })),
+      collections: deps.collections().map((c, i) => ({
+        id: String(c.id ?? i + 1),
+        name: c.name,
+        count: 24,
+        mediaType: c.mediaType ?? "movie",
+      })),
     };
   }
 
@@ -974,12 +977,18 @@ export function createPagesMock(deps: Deps) {
       const out: PageSummary[] = pageKeys().map((key) => {
         const { page, saved: isSaved } = current(key);
         const l = libOf(key);
+        const catalogue =
+          !l ||
+          (!l.plugin && !l.pluginId && (capsOf(l).includes("catalogue") || Boolean(l.mediaType)));
         return {
           key,
           name: pageName(key),
           library: l?.id,
           tab: l ? key.split("/")[1] : undefined,
           experience: l?.experience ?? "",
+          mediaType: l?.mediaType,
+          pluginId: l?.pluginId,
+          catalogue,
           rowCount: page.rows.length,
           saved: isSaved,
           apps:

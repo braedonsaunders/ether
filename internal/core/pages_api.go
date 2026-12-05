@@ -90,6 +90,9 @@ type PageSummary struct {
 	Library    LibraryID `json:"library,omitempty"`
 	Tab        string    `json:"tab,omitempty"`
 	Experience string    `json:"experience"`
+	MediaType  MediaType `json:"mediaType,omitempty"`
+	PluginID   string    `json:"pluginId,omitempty"`
+	Catalogue  bool      `json:"catalogue,omitempty"`
 	RowCount   int       `json:"rowCount"`
 	Saved      bool      `json:"saved"`
 	// Apps lists the apps that show the page (vela, plex, mediaBrowser, silo).
@@ -127,9 +130,10 @@ type PageSources struct {
 
 // CollectionRef names a collection for the source picker.
 type CollectionRef struct {
-	ID    string `json:"id"`
-	Name  string `json:"name"`
-	Count int    `json:"count"`
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	Count     int    `json:"count"`
+	MediaType string `json:"mediaType,omitempty"`
 }
 
 // PageSource is one entry of GET /pages/{key}/sources: a source and

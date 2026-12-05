@@ -46,6 +46,7 @@ import { useAsync } from "../../lib/hooks";
 import { addCollectionsToPageHref, addToPageHref } from "../../lib/recommendations";
 import { confirmCollectionDeletion, runCollectionBulkAction } from "./bulk";
 import { CollectionDetail } from "./CollectionDetail";
+import { AddToPageButton } from "./UsedOn";
 import { DescribeDialog } from "./DescribeDialog";
 import { StremioImportDrawer } from "./StremioImportDrawer";
 import { isBlankCollectionSpec, newCollectionHref } from "./links";
@@ -681,11 +682,7 @@ export default function CollectionsGallery({
                     <Button variant="outline" size="sm" onClick={() => edit(selected, "artwork")}>
                       <LayoutGrid size={14} /> {t("Artwork")}
                     </Button>
-                    <Button variant="outline" size="sm" asChild>
-                      <Link to={addToPageHref(selected.id!)}>
-                        <Plus size={14} /> {t("Add to a page…")}
-                      </Link>
-                    </Button>
+                    <AddToPageButton spec={selected} variant="button" />
                     <PluginActionMenu
                       slot="actionMenu.collection"
                       recordId={String(selected.id)}

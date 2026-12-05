@@ -1,6 +1,13 @@
 import { cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
-import { FEATURED_BANNER, peekDraft, type PageDoc, type PageRow, type RowPage } from "../lib/pages";
+import {
+  FEATURED_BANNER,
+  loadDraft,
+  peekDraft,
+  type PageDoc,
+  type PageRow,
+  type RowPage,
+} from "../lib/pages";
 import { calls, renderApp } from "./harness";
 
 const WAIT = { timeout: 4000 };
@@ -453,5 +460,46 @@ describe("default rows that load slowly", () => {
     expect(
       screen.queryByText("Default rows are in the draft: save the page to keep them"),
     ).toBeNull();
+  });
+
+  it("adds a linked collection directly into the target page draft and filters Your collections by Movies / TV", async () => {
+    const added = renderApp("/recommendations?page=library%3A1%2Frecommended&add=collection%3Ac1");
+    const editDrawer = await screen.findByRole("dialog", {}, WAIT);
+    expect(
+      await screen.findByText("Unsaved changes · kept if you leave", {}, WAIT),
+    ).toBeInTheDocument();
+    // Closing the drawer keeps the newly added collection row in the draft.
+    fireEvent.click(within(editDrawer).getAllByRole("button", { name: "Close" })[0]!);
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull(), WAIT);
+    expect(screen.getByText("Unsaved changes · kept if you leave")).toBeInTheDocument();
+    expect(
+      loadDraft("library:1/recommended", 0)?.rows.some(
+        (r) => r.source.kind === "collection" && r.source.params?.collection === "c1",
+      ),
+    ).toBe(true);
+    added.unmount();
+
+    await home();
+    fireEvent.click(screen.getByRole("button", { name: "Add a row at position 1" }));
+    const picker = await screen.findByRole("dialog", {}, WAIT);
+    const collectionsGroup = await within(picker).findByRole(
+      "group",
+      { name: "Your collections" },
+      WAIT,
+    );
+    const filter = within(collectionsGroup).getByRole("radiogroup", {
+      name: "Filter collections by media type",
+    });
+    expect(
+      within(collectionsGroup).getByRole("button", { name: "Edge of Your Seat" }),
+    ).toBeInTheDocument();
+    fireEvent.click(within(filter).getByRole("radio", { name: "TV shows" }));
+    expect(
+      within(collectionsGroup).queryByRole("button", { name: "Edge of Your Seat" }),
+    ).toBeNull();
+    fireEvent.click(within(filter).getByRole("radio", { name: "Movies" }));
+    expect(
+      within(collectionsGroup).getByRole("button", { name: "Edge of Your Seat" }),
+    ).toBeInTheDocument();
   });
 });

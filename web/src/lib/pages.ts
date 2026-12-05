@@ -120,6 +120,9 @@ export interface PageSummary {
   library?: number;
   tab?: string;
   experience: Experience;
+  mediaType?: "movie" | "show";
+  pluginId?: string;
+  catalogue?: boolean;
   rowCount: number;
   saved: boolean;
   apps?: string[];
@@ -131,6 +134,7 @@ export interface PageLibrary {
   experience: Experience;
   mediaType?: "movie" | "show";
   plugin?: string;
+  pluginId?: string;
   caps?: string[];
   card?: RowCard;
   rowsTabs?: { key: string; label: string }[];
@@ -196,7 +200,7 @@ export interface PageSource extends RowSourceInfo {
 export interface SourcesDoc {
   sources: PageSource[];
   libraries: PageLibrary[];
-  collections?: { id: string; name: string; count: number }[];
+  collections?: { id: string; name: string; count: number; mediaType?: string }[];
 }
 
 export interface RowPresentation {

@@ -100,7 +100,7 @@ import {
   type RowPage,
   type RowPlacement,
 } from "../../lib/pages";
-import { collectionIdsFromAddParam } from "../../lib/recommendations";
+import { collectionIdsFromAddParam, pageFitsCollection } from "../../lib/recommendations";
 import { RowDrawer, type DrawerState } from "./RowDrawer";
 import { KindChip, PlacementChip, RowBody, VelaOnlyChip } from "./RowVisuals";
 import { TuningPanel } from "./TuningPanel";
@@ -609,6 +609,15 @@ export default function Recommendations() {
     const r = await api.pages();
     return (Array.isArray(r) ? r : ((r as { pages?: PageSummary[] }).pages ?? [])) as PageSummary[];
   }, []);
+  const addCollections = useAsync(async () => {
+    if (pageKey || (!addParam?.startsWith("collection:") && !addParam?.startsWith("collections:")))
+      return null;
+    const ids = addParam.startsWith("collections:")
+      ? collectionIdsFromAddParam(addParam)
+      : [addParam.slice("collection:".length)];
+    const all = await api.collections();
+    return all.filter((c) => c.id && ids.includes(c.id));
+  }, [pageKey, addParam]);
   const doc = useAsync<PageDoc | null>(
     (signal) => (pageKey ? api.page(pageKey, signal) : Promise.resolve(null)),
     [pageKey],
@@ -705,20 +714,56 @@ export default function Recommendations() {
       const ref = separator < 0 ? "" : addParam.slice(separator + 1);
       const at = draft.rows.filter((row) => row.source.kind !== FEATURED_BANNER).length + 1;
       const row = linkedRow(kind, ref);
-      if (row)
-        setPending({
-          row: {
+      const rowSource = row ? listed.find((s) => s.kind === row.source.kind) : undefined;
+      const rowComplete = Boolean(
+        row &&
+        !audienceNeedsViewer(row.placement) &&
+        hasCollectionCardSelection(row) &&
+        (row.source.collectionId ||
+          !(rowSource?.params ?? []).some((p) => p.required && !row.source.params?.[p.key])),
+      );
+      if (row && rowComplete) {
+        const existing =
+          kind === "collection" && ref
+            ? draft.rows.find(
+                (r) =>
+                  (r.source.kind === "collection" && r.source.params?.collection === ref) ||
+                  r.source.collectionId === ref,
+              )
+            : undefined;
+        if (existing) {
+          setPending(null);
+          setDrawer({ kind: "edit", rowId: existing.id });
+        } else {
+          const addedRow = {
             ...row,
             placement: withMode(
               row.placement,
               row.source.kind === FEATURED_BANNER ? "auto" : "pinned",
               at,
             ),
-          },
-          beforeId: null,
-          at,
-        });
-      setDrawer({ kind: "add", at, picking: !row });
+          };
+          setPending(null);
+          setDraft(insertPending(draft, { row: addedRow, beforeId: null, at }));
+          setDrawer({ kind: "edit", rowId: addedRow.id });
+        }
+        setQuery({ add: null });
+      } else {
+        if (row)
+          setPending({
+            row: {
+              ...row,
+              placement: withMode(
+                row.placement,
+                row.source.kind === FEATURED_BANNER ? "auto" : "pinned",
+                at,
+              ),
+            },
+            beforeId: null,
+            at,
+          });
+        setDrawer({ kind: "add", at, picking: !row });
+      }
     }
   }, [draft, sources.data, params, addParam, editingFor, setQuery]);
 
@@ -1387,6 +1432,17 @@ export default function Recommendations() {
   const editingRowId = drawer?.kind === "edit" ? drawer.rowId : pending?.row.id;
 
   if (!pageKey) {
+    const needsSpecFilter = Boolean(
+      addParam?.startsWith("collection:") || addParam?.startsWith("collections:"),
+    );
+    const waitingForSpecs = needsSpecFilter && addCollections.loading;
+    const compatiblePages = waitingForSpecs
+      ? []
+      : (pages.data ?? []).filter(
+          (p) =>
+            !addCollections.data?.length ||
+            addCollections.data.every((c) => pageFitsCollection(p, c)),
+        );
     return (
       <Workspace
         title={t("Recommendations")}
@@ -1397,7 +1453,7 @@ export default function Recommendations() {
         }
       >
         <div className="mx-auto max-w-lg space-y-2 p-6">
-          {(pages.data ?? []).map((p) => (
+          {compatiblePages.map((p) => (
             <button
               key={p.key}
               type="button"
@@ -1408,7 +1464,7 @@ export default function Recommendations() {
               <ChevronRight size={16} className="text-fg-subtle" />
             </button>
           ))}
-          {pages.loading ? <Spinner size={18} /> : null}
+          {pages.loading || waitingForSpecs ? <Spinner size={18} /> : null}
         </div>
       </Workspace>
     );
@@ -2121,6 +2177,7 @@ export default function Recommendations() {
           library: pageLibrary,
           libraries,
           sources: pageSources ?? null,
+          collections: sources.data?.collections,
           sourcesError: sources.error,
           viewers: viewers ?? [],
           editingFor: editingViewer,

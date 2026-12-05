@@ -134,6 +134,7 @@ export function BuildPanel({
       ...(d.id === "titles" && defaultPickedOrder && (loneCatalog || pickedOnly)
         ? { sort: "source" as const }
         : {}),
+      ...(d.id === "titles" && loneCatalog && spec.limit === 50 ? { limit: 0 } : {}),
       ...(d.id !== "catalog" ? { localOnly: false } : {}),
     });
   };

@@ -85,7 +85,12 @@ func (e *Engine) PageSources(ctx context.Context, key core.PageKey) (core.PageSo
 			etherNames[sp.ID] = sp.Name
 			continue
 		}
-		out.Collections = append(out.Collections, core.CollectionRef{ID: sp.ID, Name: sp.Name, Count: sp.ItemCount})
+		out.Collections = append(out.Collections, core.CollectionRef{
+			ID:        sp.ID,
+			Name:      sp.Name,
+			Count:     sp.ItemCount,
+			MediaType: sp.MediaType,
+		})
 	}
 	for _, s := range e.SourceInfos() {
 		if s.HomeOnly && key != core.PageHome {

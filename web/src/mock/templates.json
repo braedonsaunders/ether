@@ -5543,7 +5543,7 @@
       "id": "genre-movie-action",
       "name": "Action Movies",
       "description": "Every film in this genre from your catalogue, most popular first.",
-      "category": "Genres",
+      "category": "Movie genres",
       "spec": {
         "name": "Action Movies",
         "description": "Every film in this genre from your catalogue, most popular first.",
@@ -5579,7 +5579,7 @@
       "id": "genre-movie-adventure",
       "name": "Adventure Movies",
       "description": "Every film in this genre from your catalogue, most popular first.",
-      "category": "Genres",
+      "category": "Movie genres",
       "spec": {
         "name": "Adventure Movies",
         "description": "Every film in this genre from your catalogue, most popular first.",
@@ -5615,7 +5615,7 @@
       "id": "genre-movie-animation",
       "name": "Animated Movies",
       "description": "Every film in this genre from your catalogue, most popular first.",
-      "category": "Genres",
+      "category": "Movie genres",
       "spec": {
         "name": "Animated Movies",
         "description": "Every film in this genre from your catalogue, most popular first.",
@@ -5651,7 +5651,7 @@
       "id": "genre-movie-comedy",
       "name": "Comedy Movies",
       "description": "Every film in this genre from your catalogue, most popular first.",
-      "category": "Genres",
+      "category": "Movie genres",
       "spec": {
         "name": "Comedy Movies",
         "description": "Every film in this genre from your catalogue, most popular first.",
@@ -5687,7 +5687,7 @@
       "id": "genre-movie-crime",
       "name": "Crime Movies",
       "description": "Every film in this genre from your catalogue, most popular first.",
-      "category": "Genres",
+      "category": "Movie genres",
       "spec": {
         "name": "Crime Movies",
         "description": "Every film in this genre from your catalogue, most popular first.",
@@ -5723,7 +5723,7 @@
       "id": "genre-movie-documentary",
       "name": "Documentaries",
       "description": "Every film in this genre from your catalogue, most popular first.",
-      "category": "Genres",
+      "category": "Movie genres",
       "spec": {
         "name": "Documentaries",
         "description": "Every film in this genre from your catalogue, most popular first.",
@@ -5759,7 +5759,7 @@
       "id": "genre-movie-drama",
       "name": "Drama Movies",
       "description": "Every film in this genre from your catalogue, most popular first.",
-      "category": "Genres",
+      "category": "Movie genres",
       "spec": {
         "name": "Drama Movies",
         "description": "Every film in this genre from your catalogue, most popular first.",
@@ -5795,7 +5795,7 @@
       "id": "genre-movie-family",
       "name": "Family Movies",
       "description": "Every film in this genre from your catalogue, most popular first.",
-      "category": "Genres",
+      "category": "Movie genres",
       "spec": {
         "name": "Family Movies",
         "description": "Every film in this genre from your catalogue, most popular first.",
@@ -5831,7 +5831,7 @@
       "id": "genre-movie-fantasy",
       "name": "Fantasy Movies",
       "description": "Every film in this genre from your catalogue, most popular first.",
-      "category": "Genres",
+      "category": "Movie genres",
       "spec": {
         "name": "Fantasy Movies",
         "description": "Every film in this genre from your catalogue, most popular first.",
@@ -5867,7 +5867,7 @@
       "id": "genre-movie-history",
       "name": "Historical Movies",
       "description": "Every film in this genre from your catalogue, most popular first.",
-      "category": "Genres",
+      "category": "Movie genres",
       "spec": {
         "name": "Historical Movies",
         "description": "Every film in this genre from your catalogue, most popular first.",
@@ -5903,7 +5903,7 @@
       "id": "genre-movie-horror",
       "name": "Horror Movies",
       "description": "Every film in this genre from your catalogue, most popular first.",
-      "category": "Genres",
+      "category": "Movie genres",
       "spec": {
         "name": "Horror Movies",
         "description": "Every film in this genre from your catalogue, most popular first.",
@@ -5939,7 +5939,7 @@
       "id": "genre-movie-music",
       "name": "Music Movies",
       "description": "Every film in this genre from your catalogue, most popular first.",
-      "category": "Genres",
+      "category": "Movie genres",
       "spec": {
         "name": "Music Movies",
         "description": "Every film in this genre from your catalogue, most popular first.",
@@ -5975,7 +5975,7 @@
       "id": "genre-movie-mystery",
       "name": "Mystery Movies",
       "description": "Every film in this genre from your catalogue, most popular first.",
-      "category": "Genres",
+      "category": "Movie genres",
       "spec": {
         "name": "Mystery Movies",
         "description": "Every film in this genre from your catalogue, most popular first.",
@@ -6011,7 +6011,7 @@
       "id": "genre-movie-romance",
       "name": "Romance Movies",
       "description": "Every film in this genre from your catalogue, most popular first.",
-      "category": "Genres",
+      "category": "Movie genres",
       "spec": {
         "name": "Romance Movies",
         "description": "Every film in this genre from your catalogue, most popular first.",
@@ -6047,7 +6047,7 @@
       "id": "genre-movie-science-fiction",
       "name": "Science Fiction Movies",
       "description": "Every film in this genre from your catalogue, most popular first.",
-      "category": "Genres",
+      "category": "Movie genres",
       "spec": {
         "name": "Science Fiction Movies",
         "description": "Every film in this genre from your catalogue, most popular first.",
@@ -6083,7 +6083,7 @@
       "id": "genre-movie-tv-movie",
       "name": "TV Movies",
       "description": "Every film in this genre from your catalogue, most popular first.",
-      "category": "Genres",
+      "category": "Movie genres",
       "spec": {
         "name": "TV Movies",
         "description": "Every film in this genre from your catalogue, most popular first.",
@@ -6119,7 +6119,7 @@
       "id": "genre-movie-thriller",
       "name": "Thrillers",
       "description": "Every film in this genre from your catalogue, most popular first.",
-      "category": "Genres",
+      "category": "Movie genres",
       "spec": {
         "name": "Thrillers",
         "description": "Every film in this genre from your catalogue, most popular first.",
@@ -6155,7 +6155,7 @@
       "id": "genre-movie-war",
       "name": "War Movies",
       "description": "Every film in this genre from your catalogue, most popular first.",
-      "category": "Genres",
+      "category": "Movie genres",
       "spec": {
         "name": "War Movies",
         "description": "Every film in this genre from your catalogue, most popular first.",
@@ -6191,7 +6191,7 @@
       "id": "genre-movie-western",
       "name": "Westerns",
       "description": "Every film in this genre from your catalogue, most popular first.",
-      "category": "Genres",
+      "category": "Movie genres",
       "spec": {
         "name": "Westerns",
         "description": "Every film in this genre from your catalogue, most popular first.",
@@ -6220,6 +6220,582 @@
         "browseInApps": true,
         "localOnly": true,
         "templateId": "genre-movie-western",
+        "itemCount": 0
+      }
+    },
+    {
+      "id": "genre-tv-action-adventure",
+      "name": "Action \u0026 Adventure Series",
+      "description": "Every series in this genre from your catalogue, most popular first.",
+      "category": "TV genres",
+      "spec": {
+        "name": "Action \u0026 Adventure Series",
+        "description": "Every series in this genre from your catalogue, most popular first.",
+        "mediaType": "show",
+        "sources": [
+          {
+            "kind": "catalog"
+          }
+        ],
+        "match": "all",
+        "rules": [
+          {
+            "field": "genre",
+            "op": "is",
+            "value": "Action \u0026 Adventure"
+          }
+        ],
+        "exclude": [],
+        "sort": "popularity",
+        "sortDesc": true,
+        "limit": 0,
+        "refresh": "live",
+        "artwork": {
+          "mode": "auto"
+        },
+        "browseInApps": true,
+        "localOnly": true,
+        "templateId": "genre-tv-action-adventure",
+        "itemCount": 0
+      }
+    },
+    {
+      "id": "genre-tv-animation",
+      "name": "Animated Series",
+      "description": "Every series in this genre from your catalogue, most popular first.",
+      "category": "TV genres",
+      "spec": {
+        "name": "Animated Series",
+        "description": "Every series in this genre from your catalogue, most popular first.",
+        "mediaType": "show",
+        "sources": [
+          {
+            "kind": "catalog"
+          }
+        ],
+        "match": "all",
+        "rules": [
+          {
+            "field": "genre",
+            "op": "is",
+            "value": "Animation"
+          }
+        ],
+        "exclude": [],
+        "sort": "popularity",
+        "sortDesc": true,
+        "limit": 0,
+        "refresh": "live",
+        "artwork": {
+          "mode": "auto"
+        },
+        "browseInApps": true,
+        "localOnly": true,
+        "templateId": "genre-tv-animation",
+        "itemCount": 0
+      }
+    },
+    {
+      "id": "genre-tv-comedy",
+      "name": "Comedy Series",
+      "description": "Every series in this genre from your catalogue, most popular first.",
+      "category": "TV genres",
+      "spec": {
+        "name": "Comedy Series",
+        "description": "Every series in this genre from your catalogue, most popular first.",
+        "mediaType": "show",
+        "sources": [
+          {
+            "kind": "catalog"
+          }
+        ],
+        "match": "all",
+        "rules": [
+          {
+            "field": "genre",
+            "op": "is",
+            "value": "Comedy"
+          }
+        ],
+        "exclude": [],
+        "sort": "popularity",
+        "sortDesc": true,
+        "limit": 0,
+        "refresh": "live",
+        "artwork": {
+          "mode": "auto"
+        },
+        "browseInApps": true,
+        "localOnly": true,
+        "templateId": "genre-tv-comedy",
+        "itemCount": 0
+      }
+    },
+    {
+      "id": "genre-tv-crime",
+      "name": "Crime Series",
+      "description": "Every series in this genre from your catalogue, most popular first.",
+      "category": "TV genres",
+      "spec": {
+        "name": "Crime Series",
+        "description": "Every series in this genre from your catalogue, most popular first.",
+        "mediaType": "show",
+        "sources": [
+          {
+            "kind": "catalog"
+          }
+        ],
+        "match": "all",
+        "rules": [
+          {
+            "field": "genre",
+            "op": "is",
+            "value": "Crime"
+          }
+        ],
+        "exclude": [],
+        "sort": "popularity",
+        "sortDesc": true,
+        "limit": 0,
+        "refresh": "live",
+        "artwork": {
+          "mode": "auto"
+        },
+        "browseInApps": true,
+        "localOnly": true,
+        "templateId": "genre-tv-crime",
+        "itemCount": 0
+      }
+    },
+    {
+      "id": "genre-tv-documentary",
+      "name": "Documentary Series",
+      "description": "Every series in this genre from your catalogue, most popular first.",
+      "category": "TV genres",
+      "spec": {
+        "name": "Documentary Series",
+        "description": "Every series in this genre from your catalogue, most popular first.",
+        "mediaType": "show",
+        "sources": [
+          {
+            "kind": "catalog"
+          }
+        ],
+        "match": "all",
+        "rules": [
+          {
+            "field": "genre",
+            "op": "is",
+            "value": "Documentary"
+          }
+        ],
+        "exclude": [],
+        "sort": "popularity",
+        "sortDesc": true,
+        "limit": 0,
+        "refresh": "live",
+        "artwork": {
+          "mode": "auto"
+        },
+        "browseInApps": true,
+        "localOnly": true,
+        "templateId": "genre-tv-documentary",
+        "itemCount": 0
+      }
+    },
+    {
+      "id": "genre-tv-drama",
+      "name": "Drama Series",
+      "description": "Every series in this genre from your catalogue, most popular first.",
+      "category": "TV genres",
+      "spec": {
+        "name": "Drama Series",
+        "description": "Every series in this genre from your catalogue, most popular first.",
+        "mediaType": "show",
+        "sources": [
+          {
+            "kind": "catalog"
+          }
+        ],
+        "match": "all",
+        "rules": [
+          {
+            "field": "genre",
+            "op": "is",
+            "value": "Drama"
+          }
+        ],
+        "exclude": [],
+        "sort": "popularity",
+        "sortDesc": true,
+        "limit": 0,
+        "refresh": "live",
+        "artwork": {
+          "mode": "auto"
+        },
+        "browseInApps": true,
+        "localOnly": true,
+        "templateId": "genre-tv-drama",
+        "itemCount": 0
+      }
+    },
+    {
+      "id": "genre-tv-family",
+      "name": "Family Series",
+      "description": "Every series in this genre from your catalogue, most popular first.",
+      "category": "TV genres",
+      "spec": {
+        "name": "Family Series",
+        "description": "Every series in this genre from your catalogue, most popular first.",
+        "mediaType": "show",
+        "sources": [
+          {
+            "kind": "catalog"
+          }
+        ],
+        "match": "all",
+        "rules": [
+          {
+            "field": "genre",
+            "op": "is",
+            "value": "Family"
+          }
+        ],
+        "exclude": [],
+        "sort": "popularity",
+        "sortDesc": true,
+        "limit": 0,
+        "refresh": "live",
+        "artwork": {
+          "mode": "auto"
+        },
+        "browseInApps": true,
+        "localOnly": true,
+        "templateId": "genre-tv-family",
+        "itemCount": 0
+      }
+    },
+    {
+      "id": "genre-tv-kids",
+      "name": "Kids Series",
+      "description": "Every series in this genre from your catalogue, most popular first.",
+      "category": "TV genres",
+      "spec": {
+        "name": "Kids Series",
+        "description": "Every series in this genre from your catalogue, most popular first.",
+        "mediaType": "show",
+        "sources": [
+          {
+            "kind": "catalog"
+          }
+        ],
+        "match": "all",
+        "rules": [
+          {
+            "field": "genre",
+            "op": "is",
+            "value": "Kids"
+          }
+        ],
+        "exclude": [],
+        "sort": "popularity",
+        "sortDesc": true,
+        "limit": 0,
+        "refresh": "live",
+        "artwork": {
+          "mode": "auto"
+        },
+        "browseInApps": true,
+        "localOnly": true,
+        "templateId": "genre-tv-kids",
+        "itemCount": 0
+      }
+    },
+    {
+      "id": "genre-tv-mystery",
+      "name": "Mystery Series",
+      "description": "Every series in this genre from your catalogue, most popular first.",
+      "category": "TV genres",
+      "spec": {
+        "name": "Mystery Series",
+        "description": "Every series in this genre from your catalogue, most popular first.",
+        "mediaType": "show",
+        "sources": [
+          {
+            "kind": "catalog"
+          }
+        ],
+        "match": "all",
+        "rules": [
+          {
+            "field": "genre",
+            "op": "is",
+            "value": "Mystery"
+          }
+        ],
+        "exclude": [],
+        "sort": "popularity",
+        "sortDesc": true,
+        "limit": 0,
+        "refresh": "live",
+        "artwork": {
+          "mode": "auto"
+        },
+        "browseInApps": true,
+        "localOnly": true,
+        "templateId": "genre-tv-mystery",
+        "itemCount": 0
+      }
+    },
+    {
+      "id": "genre-tv-news",
+      "name": "News \u0026 Current Affairs",
+      "description": "Every series in this genre from your catalogue, most popular first.",
+      "category": "TV genres",
+      "spec": {
+        "name": "News \u0026 Current Affairs",
+        "description": "Every series in this genre from your catalogue, most popular first.",
+        "mediaType": "show",
+        "sources": [
+          {
+            "kind": "catalog"
+          }
+        ],
+        "match": "all",
+        "rules": [
+          {
+            "field": "genre",
+            "op": "is",
+            "value": "News"
+          }
+        ],
+        "exclude": [],
+        "sort": "popularity",
+        "sortDesc": true,
+        "limit": 0,
+        "refresh": "live",
+        "artwork": {
+          "mode": "auto"
+        },
+        "browseInApps": true,
+        "localOnly": true,
+        "templateId": "genre-tv-news",
+        "itemCount": 0
+      }
+    },
+    {
+      "id": "genre-tv-reality",
+      "name": "Reality TV",
+      "description": "Every series in this genre from your catalogue, most popular first.",
+      "category": "TV genres",
+      "spec": {
+        "name": "Reality TV",
+        "description": "Every series in this genre from your catalogue, most popular first.",
+        "mediaType": "show",
+        "sources": [
+          {
+            "kind": "catalog"
+          }
+        ],
+        "match": "all",
+        "rules": [
+          {
+            "field": "genre",
+            "op": "is",
+            "value": "Reality"
+          }
+        ],
+        "exclude": [],
+        "sort": "popularity",
+        "sortDesc": true,
+        "limit": 0,
+        "refresh": "live",
+        "artwork": {
+          "mode": "auto"
+        },
+        "browseInApps": true,
+        "localOnly": true,
+        "templateId": "genre-tv-reality",
+        "itemCount": 0
+      }
+    },
+    {
+      "id": "genre-tv-sci-fi-fantasy",
+      "name": "Sci-Fi \u0026 Fantasy Series",
+      "description": "Every series in this genre from your catalogue, most popular first.",
+      "category": "TV genres",
+      "spec": {
+        "name": "Sci-Fi \u0026 Fantasy Series",
+        "description": "Every series in this genre from your catalogue, most popular first.",
+        "mediaType": "show",
+        "sources": [
+          {
+            "kind": "catalog"
+          }
+        ],
+        "match": "all",
+        "rules": [
+          {
+            "field": "genre",
+            "op": "is",
+            "value": "Sci-Fi \u0026 Fantasy"
+          }
+        ],
+        "exclude": [],
+        "sort": "popularity",
+        "sortDesc": true,
+        "limit": 0,
+        "refresh": "live",
+        "artwork": {
+          "mode": "auto"
+        },
+        "browseInApps": true,
+        "localOnly": true,
+        "templateId": "genre-tv-sci-fi-fantasy",
+        "itemCount": 0
+      }
+    },
+    {
+      "id": "genre-tv-soap",
+      "name": "Soap Operas",
+      "description": "Every series in this genre from your catalogue, most popular first.",
+      "category": "TV genres",
+      "spec": {
+        "name": "Soap Operas",
+        "description": "Every series in this genre from your catalogue, most popular first.",
+        "mediaType": "show",
+        "sources": [
+          {
+            "kind": "catalog"
+          }
+        ],
+        "match": "all",
+        "rules": [
+          {
+            "field": "genre",
+            "op": "is",
+            "value": "Soap"
+          }
+        ],
+        "exclude": [],
+        "sort": "popularity",
+        "sortDesc": true,
+        "limit": 0,
+        "refresh": "live",
+        "artwork": {
+          "mode": "auto"
+        },
+        "browseInApps": true,
+        "localOnly": true,
+        "templateId": "genre-tv-soap",
+        "itemCount": 0
+      }
+    },
+    {
+      "id": "genre-tv-talk",
+      "name": "Talk Shows",
+      "description": "Every series in this genre from your catalogue, most popular first.",
+      "category": "TV genres",
+      "spec": {
+        "name": "Talk Shows",
+        "description": "Every series in this genre from your catalogue, most popular first.",
+        "mediaType": "show",
+        "sources": [
+          {
+            "kind": "catalog"
+          }
+        ],
+        "match": "all",
+        "rules": [
+          {
+            "field": "genre",
+            "op": "is",
+            "value": "Talk"
+          }
+        ],
+        "exclude": [],
+        "sort": "popularity",
+        "sortDesc": true,
+        "limit": 0,
+        "refresh": "live",
+        "artwork": {
+          "mode": "auto"
+        },
+        "browseInApps": true,
+        "localOnly": true,
+        "templateId": "genre-tv-talk",
+        "itemCount": 0
+      }
+    },
+    {
+      "id": "genre-tv-war-politics",
+      "name": "War \u0026 Politics Series",
+      "description": "Every series in this genre from your catalogue, most popular first.",
+      "category": "TV genres",
+      "spec": {
+        "name": "War \u0026 Politics Series",
+        "description": "Every series in this genre from your catalogue, most popular first.",
+        "mediaType": "show",
+        "sources": [
+          {
+            "kind": "catalog"
+          }
+        ],
+        "match": "all",
+        "rules": [
+          {
+            "field": "genre",
+            "op": "is",
+            "value": "War \u0026 Politics"
+          }
+        ],
+        "exclude": [],
+        "sort": "popularity",
+        "sortDesc": true,
+        "limit": 0,
+        "refresh": "live",
+        "artwork": {
+          "mode": "auto"
+        },
+        "browseInApps": true,
+        "localOnly": true,
+        "templateId": "genre-tv-war-politics",
+        "itemCount": 0
+      }
+    },
+    {
+      "id": "genre-tv-western",
+      "name": "Western Series",
+      "description": "Every series in this genre from your catalogue, most popular first.",
+      "category": "TV genres",
+      "spec": {
+        "name": "Western Series",
+        "description": "Every series in this genre from your catalogue, most popular first.",
+        "mediaType": "show",
+        "sources": [
+          {
+            "kind": "catalog"
+          }
+        ],
+        "match": "all",
+        "rules": [
+          {
+            "field": "genre",
+            "op": "is",
+            "value": "Western"
+          }
+        ],
+        "exclude": [],
+        "sort": "popularity",
+        "sortDesc": true,
+        "limit": 0,
+        "refresh": "live",
+        "artwork": {
+          "mode": "auto"
+        },
+        "browseInApps": true,
+        "localOnly": true,
+        "templateId": "genre-tv-western",
         "itemCount": 0
       }
     },
@@ -7451,7 +8027,7 @@
       "id": "movie-studio-warner-bros",
       "name": "Warner Bros.",
       "description": "Every film from this studio in your catalogue, most popular first.",
-      "category": "Studios",
+      "category": "Movie studios",
       "spec": {
         "name": "Warner Bros.",
         "description": "Every film from this studio in your catalogue, most popular first.",
@@ -7487,7 +8063,7 @@
       "id": "movie-studio-universal",
       "name": "Universal",
       "description": "Every film from this studio in your catalogue, most popular first.",
-      "category": "Studios",
+      "category": "Movie studios",
       "spec": {
         "name": "Universal",
         "description": "Every film from this studio in your catalogue, most popular first.",
@@ -7523,7 +8099,7 @@
       "id": "movie-studio-paramount",
       "name": "Paramount",
       "description": "Every film from this studio in your catalogue, most popular first.",
-      "category": "Studios",
+      "category": "Movie studios",
       "spec": {
         "name": "Paramount",
         "description": "Every film from this studio in your catalogue, most popular first.",
@@ -7559,7 +8135,7 @@
       "id": "movie-studio-columbia",
       "name": "Columbia Pictures",
       "description": "Every film from this studio in your catalogue, most popular first.",
-      "category": "Studios",
+      "category": "Movie studios",
       "spec": {
         "name": "Columbia Pictures",
         "description": "Every film from this studio in your catalogue, most popular first.",
@@ -7595,7 +8171,7 @@
       "id": "movie-studio-disney",
       "name": "Walt Disney Pictures",
       "description": "Every film from this studio in your catalogue, most popular first.",
-      "category": "Studios",
+      "category": "Movie studios",
       "spec": {
         "name": "Walt Disney Pictures",
         "description": "Every film from this studio in your catalogue, most popular first.",
@@ -7631,7 +8207,7 @@
       "id": "movie-studio-20th-century",
       "name": "20th Century Studios",
       "description": "Every film from this studio in your catalogue, most popular first.",
-      "category": "Studios",
+      "category": "Movie studios",
       "spec": {
         "name": "20th Century Studios",
         "description": "Every film from this studio in your catalogue, most popular first.",
@@ -7667,7 +8243,7 @@
       "id": "movie-studio-marvel",
       "name": "Marvel Studios",
       "description": "Every film from this studio in your catalogue, most popular first.",
-      "category": "Studios",
+      "category": "Movie studios",
       "spec": {
         "name": "Marvel Studios",
         "description": "Every film from this studio in your catalogue, most popular first.",
@@ -7703,7 +8279,7 @@
       "id": "movie-studio-lucasfilm",
       "name": "Lucasfilm",
       "description": "Every film from this studio in your catalogue, most popular first.",
-      "category": "Studios",
+      "category": "Movie studios",
       "spec": {
         "name": "Lucasfilm",
         "description": "Every film from this studio in your catalogue, most popular first.",
@@ -7739,7 +8315,7 @@
       "id": "movie-studio-dreamworks-animation",
       "name": "DreamWorks Animation",
       "description": "Every film from this studio in your catalogue, most popular first.",
-      "category": "Studios",
+      "category": "Movie studios",
       "spec": {
         "name": "DreamWorks Animation",
         "description": "Every film from this studio in your catalogue, most popular first.",
@@ -7775,7 +8351,7 @@
       "id": "movie-studio-illumination",
       "name": "Illumination",
       "description": "Every film from this studio in your catalogue, most popular first.",
-      "category": "Studios",
+      "category": "Movie studios",
       "spec": {
         "name": "Illumination",
         "description": "Every film from this studio in your catalogue, most popular first.",
@@ -7811,7 +8387,7 @@
       "id": "movie-studio-legendary",
       "name": "Legendary Pictures",
       "description": "Every film from this studio in your catalogue, most popular first.",
-      "category": "Studios",
+      "category": "Movie studios",
       "spec": {
         "name": "Legendary Pictures",
         "description": "Every film from this studio in your catalogue, most popular first.",
@@ -7847,7 +8423,7 @@
       "id": "movie-studio-new-line",
       "name": "New Line Cinema",
       "description": "Every film from this studio in your catalogue, most popular first.",
-      "category": "Studios",
+      "category": "Movie studios",
       "spec": {
         "name": "New Line Cinema",
         "description": "Every film from this studio in your catalogue, most popular first.",
@@ -7883,7 +8459,7 @@
       "id": "movie-studio-mgm",
       "name": "MGM",
       "description": "Every film from this studio in your catalogue, most popular first.",
-      "category": "Studios",
+      "category": "Movie studios",
       "spec": {
         "name": "MGM",
         "description": "Every film from this studio in your catalogue, most popular first.",
@@ -7919,7 +8495,7 @@
       "id": "movie-studio-lionsgate",
       "name": "Lionsgate",
       "description": "Every film from this studio in your catalogue, most popular first.",
-      "category": "Studios",
+      "category": "Movie studios",
       "spec": {
         "name": "Lionsgate",
         "description": "Every film from this studio in your catalogue, most popular first.",
@@ -7955,7 +8531,7 @@
       "id": "movie-studio-blumhouse",
       "name": "Blumhouse",
       "description": "Every film from this studio in your catalogue, most popular first.",
-      "category": "Studios",
+      "category": "Movie studios",
       "spec": {
         "name": "Blumhouse",
         "description": "Every film from this studio in your catalogue, most popular first.",
@@ -7991,7 +8567,7 @@
       "id": "movie-studio-focus-features",
       "name": "Focus Features",
       "description": "Every film from this studio in your catalogue, most popular first.",
-      "category": "Studios",
+      "category": "Movie studios",
       "spec": {
         "name": "Focus Features",
         "description": "Every film from this studio in your catalogue, most popular first.",
@@ -8027,7 +8603,7 @@
       "id": "movie-studio-searchlight",
       "name": "Searchlight Pictures",
       "description": "Every film from this studio in your catalogue, most popular first.",
-      "category": "Studios",
+      "category": "Movie studios",
       "spec": {
         "name": "Searchlight Pictures",
         "description": "Every film from this studio in your catalogue, most popular first.",
@@ -8063,7 +8639,7 @@
       "id": "movie-studio-amblin",
       "name": "Amblin Entertainment",
       "description": "Every film from this studio in your catalogue, most popular first.",
-      "category": "Studios",
+      "category": "Movie studios",
       "spec": {
         "name": "Amblin Entertainment",
         "description": "Every film from this studio in your catalogue, most popular first.",
@@ -8142,6 +8718,30 @@
         "genre-movie-thriller",
         "genre-movie-war",
         "genre-movie-western"
+      ]
+    },
+    {
+      "id": "tv-genres",
+      "name": "TV genres",
+      "description": "One collection per TV genre, from Action \u0026 Adventure to Westerns, built from your own catalogue.",
+      "category": "Library",
+      "templateIds": [
+        "genre-tv-action-adventure",
+        "genre-tv-animation",
+        "genre-tv-comedy",
+        "genre-tv-crime",
+        "genre-tv-documentary",
+        "genre-tv-drama",
+        "genre-tv-family",
+        "genre-tv-kids",
+        "genre-tv-mystery",
+        "genre-tv-news",
+        "genre-tv-reality",
+        "genre-tv-sci-fi-fantasy",
+        "genre-tv-soap",
+        "genre-tv-talk",
+        "genre-tv-war-politics",
+        "genre-tv-western"
       ]
     },
     {

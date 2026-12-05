@@ -544,7 +544,9 @@ export function UsedOnPanel({
         <h3 id="used-on-h" className="text-sm font-semibold text-fg">
           {t("Pages")}
         </h3>
-        {action ?? <UsedOn collectionId={spec.id} collectionName={spec.name} usage={usage} />}
+        {action ?? (
+          <UsedOn collectionId={spec.id} collectionName={spec.name} spec={spec} usage={usage} />
+        )}
       </section>
     </div>
   );

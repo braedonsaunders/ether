@@ -57,10 +57,25 @@ describe("Collection Studio editor", () => {
       "href",
       expect.stringMatching(/^\/recommendations\?page=home&row=/),
     );
-    expect(within(drawer).getByRole("link", { name: /Add to a page…/ })).toHaveAttribute(
-      "href",
-      "/recommendations?add=collection%3Ac1",
+    fireEvent.click(within(drawer).getByRole("button", { name: /Add to a page…/ }));
+    const pageMenu = await screen.findByRole(
+      "menu",
+      { name: "Which page should the row go on?" },
+      WAIT,
     );
+    const homeChoice = await within(pageMenu).findByRole("menuitem", { name: /Home/ }, WAIT);
+    expect(homeChoice).toHaveTextContent("Already on this page");
+    expect(homeChoice).toHaveAttribute("href", "/recommendations?page=home&add=collection%3Ac1");
+    expect(
+      within(pageMenu).getByRole("menuitem", { name: /Movies › Recommendations/ }),
+    ).toHaveAttribute(
+      "href",
+      "/recommendations?page=library%3A1%2Frecommended&add=collection%3Ac1",
+    );
+    // Movie collection c1 is not offered on TV Shows or non-catalogue plugin libraries.
+    expect(within(pageMenu).queryByRole("menuitem", { name: /TV Shows/ })).toBeNull();
+    expect(within(pageMenu).queryByRole("menuitem", { name: /Music/ })).toBeNull();
+    expect(within(pageMenu).queryByRole("menuitem", { name: /Studio Clips/ })).toBeNull();
     fireEvent.click(within(drawer).getByRole("switch", { name: /Show in the Collections tab/ }));
     fireEvent.click(within(drawer).getByRole("button", { name: /^Save$/ }));
     await waitFor(
@@ -465,5 +480,73 @@ describe("Collection Studio gallery", () => {
     } finally {
       setMockAgentEnabled(true);
     }
+  });
+
+  it("replaces Whole catalogue with hand-picked titles, removes the 50-item cap, and describes hand-picked collections accurately", async () => {
+    const { fake } = renderApp("/collections/new?draft=test-handpick-2");
+    await screen.findByLabelText("Collection name", {}, WAIT);
+    fireEvent.click(screen.getByRole("button", { name: "Build it yourself" }));
+    fireEvent.click(screen.getByRole("button", { name: /Add source/ }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: /Hand-picked/ }, WAIT));
+    // Replacing the lone Whole catalogue switches sort to Your order ("source") and removes the 50-item cap.
+    expect(screen.getByRole("button", { name: /Sort by/ })).toHaveTextContent("Your order");
+    expect(screen.getByLabelText("Limit")).toHaveValue(0);
+
+    void fake;
+  });
+
+  it("describes hand-picked collections without Whole catalogue or a redundant limit badge", async () => {
+    renderAppWith("/collections?collection=c1", (method, path) => {
+      if (method === "POST" && path === "/collections/list") {
+        return {
+          collections: [
+            {
+              id: "c1",
+              name: "Staff Picks",
+              description: "Hand-picked favourites",
+              mediaType: "movie",
+              sources: [{ kind: "titles", keys: ["1000001", "1000002", "1000003"] }],
+              match: "all",
+              rules: [],
+              exclude: [],
+              sort: "source",
+              sortDesc: true,
+              limit: 50,
+              refresh: "live",
+              browseInApps: true,
+            },
+          ],
+        };
+      }
+      return undefined;
+    });
+    expect(await screen.findByRole("heading", { name: "Staff Picks" }, WAIT)).toBeInTheDocument();
+    expect(screen.getAllByText("3 hand-picked titles").length).toBeGreaterThan(0);
+    expect(screen.queryByText("Everything in your catalogue")).toBeNull();
+    expect(screen.queryByText("Up to 50 titles")).toBeNull();
+  });
+
+  it("orders template categories to match section headings, includes TV genres, and filters by Movies / TV", async () => {
+    renderApp("/collections/templates");
+    expect(await screen.findByRole("heading", { name: "Movie genres" }, WAIT)).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "TV genres" })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Template category" }));
+    const categoryMenu = await screen.findByRole("menu", { name: "Template category" }, WAIT);
+    const optionLabels = within(categoryMenu)
+      .getAllByRole("menuitemradio")
+      .map((item) => item.textContent);
+    expect(optionLabels[0]).toMatch(/^All categories/);
+    expect(optionLabels[1]).toMatch(/^Movie genres/);
+    expect(optionLabels[2]).toMatch(/^TV genres/);
+    expect(optionLabels[3]).toMatch(/^TV networks/);
+    expect(optionLabels[4]).toMatch(/^Movie studios/);
+
+    const mediaGroup = screen.getByRole("radiogroup", { name: "Media type" });
+    fireEvent.click(within(mediaGroup).getByRole("radio", { name: "TV shows" }));
+    expect(screen.queryByRole("heading", { name: "Movie genres" })).toBeNull();
+    expect(screen.queryByRole("heading", { name: "Movie studios" })).toBeNull();
+    expect(screen.getByRole("heading", { name: "TV genres" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "TV networks" })).toBeInTheDocument();
   });
 });

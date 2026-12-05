@@ -1268,6 +1268,7 @@ export function createFakeServer(opts: FakeOptions = {}) {
           id: `ether-row-${kind}`,
           name,
           description,
+          mediaType: "mixed",
           updates,
           builtIn: true,
           sources: [{ kind: `ether-row:${kind}` }],
@@ -1289,6 +1290,7 @@ export function createFakeServer(opts: FakeOptions = {}) {
           id: `ether-row-shelf--${shelf}`,
           name,
           description: "Titles chosen by this plugin.",
+          mediaType: "mixed",
           builtIn: true,
           rowPluginId: "org.ether.cinema",
           rowPluginName: "Cinemeta",
@@ -2906,6 +2908,7 @@ export function createFakeServer(opts: FakeOptions = {}) {
           const kind = l.kind as { media?: string } | undefined;
           const media = kind?.media;
           const plugin = l.source === "plugin" ? String(l.pluginName ?? l.name) : undefined;
+          const pluginId = l.source === "plugin" ? String(l.pluginId ?? "") : undefined;
           return {
             id: Number(l.id),
             name: String(l.name),
@@ -2914,6 +2917,7 @@ export function createFakeServer(opts: FakeOptions = {}) {
             mediaType:
               l.source === "plugin" ? undefined : l.mediaType === "show" ? "show" : "movie",
             plugin,
+            pluginId,
           };
         }),
     viewers: () => VIEWERS.map((v) => ({ id: v.id, title: v.title })),
