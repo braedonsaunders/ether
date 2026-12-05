@@ -72,6 +72,8 @@ type playSession struct {
 	// versionsCold: the version menu was built before the title's search
 	// finished; snapshots rebuild it from the cached results until it is not.
 	versionsCold      bool
+	versionRefresh    bool
+	versionsDeferred  bool
 	versionSources    []versionHealthRow
 	qualityRungs      map[string]string
 	scope             string
@@ -524,25 +526,52 @@ func (i *instance) finishPlayback(w http.ResponseWriter, r *http.Request, v *fro
 	if b.ChannelID != "" {
 		alignUnobservedLivePosition(ps)
 	}
+	versionStarted := time.Now()
+	deferVersions := !b.discAuthored && b.TitleID != "" && format == frontend.StreamHLS && !audioOnly
 	if b.TitleID != "" {
-		if b.discAuthored {
-			// The authored selection already pins the release. Populate the
-			// optional version menu on a subsequent session snapshot.
+		if b.discAuthored || deferVersions {
+			ps.versionsDeferred = deferVersions
+			// Publish the playlist without waiting to rank and issue handles
+			// for every alternative. Session updates carry the complete menu.
+			if deferVersions {
+				i.attachActivePlaybackVersion(r.Context(), v, dev, item, clientCaps, ps.active, p)
+			}
+			if reason := autoSelectionReason(ps.active.autoReason, dev.Language); reason != nil {
+				p["autoSelectionReason"] = reason
+			}
 			ps.versionsCold = i.versionsAvailable()
 		} else {
 			ps.versionsCold, ps.versionSources = i.attachPlaybackVersions(r.Context(), v, dev, item, clientCaps, ps.active, p)
 		}
 	}
+	versionReady := time.Now()
 	i.refreshInitialTrickplay(r.Context(), i.access(r, v), s.ID, ps)
 	ps.updatePlaybackReleaseName()
 	i.registerPlaySession(ps)
 	send(w, 200, p)
 	projectedAt := time.Now()
+	if deferVersions && !b.Queued && plan.Decision.Kind == frontend.DecisionTranscode && !plan.Decision.VideoCopy {
+		// Prime only after the initial response is projected. Output facts
+		// above must never wait on FFmpeg startup.
+		if hs, ok := i.host.Sessions.TranscodeFor(r.Context(), s.ID); ok {
+			if opening, ok := hs.(interface{ PrimeOpening() }); ok {
+				go opening.PrimeOpening()
+			}
+		}
+	}
 	i.watchSession(v, dev, s.ID, scope, ps)
+	if deferVersions {
+		i.refreshColdVersions(r.Context(), v, dev, ps)
+	}
 	if b.discAuthored {
 		slog.InfoContext(r.Context(), "Vela authored playback plan projected", "session", s.ID,
 			"open", openedAt.Sub(started), "stream", streamReady.Sub(openedAt), "tracks", tracksReady.Sub(streamReady),
 			"output", outputReady.Sub(tracksReady), "finalize", projectedAt.Sub(outputReady), "watch", time.Since(projectedAt))
+	} else {
+		slog.DebugContext(r.Context(), "Vela playback plan projected", "session", s.ID,
+			"open", openedAt.Sub(started), "stream", streamReady.Sub(openedAt), "tracks", tracksReady.Sub(streamReady),
+			"output", outputReady.Sub(tracksReady), "versions", versionReady.Sub(versionStarted),
+			"finalize", projectedAt.Sub(versionReady), "watch", time.Since(projectedAt))
 	}
 }
 
@@ -674,7 +703,7 @@ func (i *instance) snapshot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	i.pollOriginalRecovery(r.Context(), v, requestDevice(r), r.PathValue("id"), s)
-	i.refreshColdVersions(r, v, s)
+	i.refreshColdVersions(r.Context(), v, requestDevice(r), s)
 	i.pollPlayingRelease(r.Context(), v, requestDevice(r), r.PathValue("id"), s)
 	i.refreshVersionHealth(s)
 	i.refreshSessionLiveEvent(r.Context(), v, s)
@@ -684,38 +713,56 @@ func (i *instance) snapshot(w http.ResponseWriter, r *http.Request) {
 	send(w, 200, s.snapshot())
 }
 
-// refreshColdVersions rebuilds a version menu that was built before the
-// title's search finished. It reads the cached search only; it never starts
-// one.
-func (i *instance) refreshColdVersions(r *http.Request, v *frontend.Viewer, s *playSession) {
+const versionProjectionBudget = 15 * time.Second
+
+// refreshColdVersions builds a deferred or incomplete menu from known
+// releases. A snapshot can retry if the background read didn't finish.
+func (i *instance) refreshColdVersions(ctx context.Context, v *frontend.Viewer, dev frontend.Device, s *playSession) {
 	s.mu.Lock()
-	cold, item, caps, active := s.versionsCold, s.item, s.declaredCaps, s.active
+	if !s.versionsCold || s.versionRefresh || s.item == 0 || v == nil || s.commandActive || !s.ended.IsZero() {
+		s.mu.Unlock()
+		return
+	}
+	item, caps, active, source, background := s.item, s.declaredCaps, s.active, s.source, s.versionsDeferred
+	s.versionRefresh = true
 	s.mu.Unlock()
-	if !cold || item == 0 || v == nil {
-		return
-	}
-	versionPlan := object{}
-	stillCold, sources := i.attachPlaybackVersions(r.Context(), v, requestDevice(r), item, caps, active, versionPlan)
-	if _, ok := versionPlan["versions"]; !ok {
-		return
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if !s.versionsCold || s.commandActive || !s.ended.IsZero() || s.active.release.ID != active.release.ID || s.active.handle != active.handle {
-		return // a command, failover or another refresh superseded this read
-	}
-	changed := false
-	for _, key := range versionPlanFields {
-		if !reflect.DeepEqual(s.plan[key], versionPlan[key]) {
-			changed = true
-			break
+
+	project := func(ctx context.Context) {
+		started := time.Now()
+		versionPlan := object{}
+		stillCold, sources := i.attachPlaybackVersions(ctx, v, dev, item, caps, active, versionPlan)
+		slog.DebugContext(ctx, "Vela session versions projected", "session", s.id, "duration", time.Since(started), "err", ctx.Err())
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.versionRefresh = false
+		if _, ok := versionPlan["versions"]; !ok || ctx.Err() != nil {
+			return
 		}
+		if !s.versionsCold || s.commandActive || !s.ended.IsZero() || s.source != source || s.active.release.ID != active.release.ID || s.active.handle != active.handle {
+			return // a command or failover superseded this read
+		}
+		changed := false
+		for _, key := range versionPlanFields {
+			if !reflect.DeepEqual(s.plan[key], versionPlan[key]) {
+				changed = true
+				break
+			}
+		}
+		if changed {
+			applyVersionPlan(s.plan, versionPlan)
+			s.publish("plan")
+		}
+		s.versionsCold, s.versionSources = stillCold, sources
 	}
-	if changed {
-		applyVersionPlan(s.plan, versionPlan)
-		s.publish("plan")
+	if background {
+		go func() {
+			ctx, cancel := context.WithTimeout(i.ctx, versionProjectionBudget)
+			defer cancel()
+			project(ctx)
+		}()
+		return
 	}
-	s.versionsCold, s.versionSources = stillCold, sources
+	project(ctx)
 }
 func stale(w http.ResponseWriter, s *playSession, source, seek uint64) bool {
 	if source == s.source && seek == s.seek {

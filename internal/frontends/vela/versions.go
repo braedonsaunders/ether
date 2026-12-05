@@ -216,6 +216,35 @@ var versionFactFields = []string{"resolution", "dynamicRange", "videoCodec", "au
 // versionPlanFields are the plan fields attachPlaybackVersions owns.
 var versionPlanFields = []string{"selectedVersionId", "versions", "rememberedChoice", "playingVersionId", "playingLabel", "autoSelectionReason"}
 
+// attachActivePlaybackVersion gives the client the release it just opened
+// while the version menu is being built. Handle only the active release here.
+func (i *instance) attachActivePlaybackVersion(ctx context.Context, v *frontend.Viewer, dev frontend.Device, item frontend.RatingKey, caps frontend.ClientCaps, active activeVersion, plan object) {
+	if active.handle != "" {
+		plan["selectedVersionId"] = active.handle
+	}
+	if active.release.ID == "" || strings.HasPrefix(active.release.ID, "disc:") {
+		return
+	}
+	variant := active.variant()
+	plan["playingLabel"] = formatVersionItem("", variant)["label"]
+	if i.host.VersionHandles == nil {
+		return
+	}
+	caps.Protocol = "vela"
+	if dev.ID != "" {
+		caps.ClientID = frontend.PlaybackClientID("vela", dev.ID)
+	}
+	scope := frontend.VersionScope{Viewer: v, Device: dev, Protocol: "vela", Caps: caps}
+	ctx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+	defer cancel()
+	if handle, err := i.host.VersionHandles.Issue(ctx, scope, item, active.release.ID); err == nil && handle != "" {
+		plan["playingVersionId"] = handle
+		if offers, ok := i.host.VersionHandles.(frontend.VersionOfferRecorder); ok {
+			offers.RememberVersionOffer(scope, handle, variant)
+		}
+	}
+}
+
 // attachPlaybackVersions sets the plan's version menu and reports whether it
 // is still cold (placeholder slots), so the session can refresh it.
 func (i *instance) attachPlaybackVersions(ctx context.Context, v *frontend.Viewer, dev frontend.Device, item frontend.RatingKey, caps frontend.ClientCaps, active activeVersion, plan object) (bool, []versionHealthRow) {

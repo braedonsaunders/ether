@@ -18,8 +18,9 @@ A VOD playback plan with an active release includes `playingVersionId`
 and `playingLabel`. The ID is an opaque version handle for that exact
 release. It can be outside `versions[]`, including when Auto is selected
 or when Auto has failed over. `selectedVersionId` continues to describe
-the selection in the version menu. Read the latest plan or session
-snapshot to follow changes to the playing release.
+the selection in the version menu. Video HLS starts can publish the version
+menu in a subsequent plan event. Read the latest plan or session snapshot
+to get the menu and follow changes to the playing release.
 
 Pass `playingVersionId` as `versionId` on `POST /vela/v0/playback` to
 reopen that release, or send it on

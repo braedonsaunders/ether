@@ -79,6 +79,7 @@ func (s *Service) resolveReadyAuto(ctx context.Context, req core.ResolveRequest,
 	}
 	favorRequestedSource(ranked, req.Client)
 	prioritizeOwnerTracks(ranked)
+	preferReadyCopy := !mobile && s.preferReadyVelaVideoCopy(ctx, req, ranked, &local)
 	var baseline candidate
 	if prepared != nil {
 		baseline.rel = prepared.Release
@@ -108,8 +109,14 @@ func (s *Service) resolveReadyAuto(ctx context.Context, req core.ResolveRequest,
 			continue
 		}
 		probe, ok := s.probedMediaFor(c.rel)
+		if !ok && preferReadyCopy && c.knownVideoCopy() {
+			// A known-cached release can be tried before discovery using
+			// its existing compatibility estimate. Open still probes the
+			// actual media before choosing delivery.
+			probe = estimateVariantInfo(req.Title, sizedForEpisode(c.rel), nil)
+		}
 		video := probe.Video()
-		if !ok || video == nil || video.Codec == "" ||
+		if video == nil || video.Codec == "" ||
 			profile.MinHeight > 0 && max(video.Height, core.ResolutionTier(video.Width, video.Height)) < profile.MinHeight {
 			continue
 		}

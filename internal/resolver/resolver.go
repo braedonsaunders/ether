@@ -1829,6 +1829,9 @@ func (s *Service) resolve(ctx context.Context, req core.ResolveRequest, profile 
 		cands = s.demoteBackingOffUsenet(cands, &trace)
 	}
 	prioritizeOwnerTracks(cands)
+	if pin == nil && titleVC == nil && showVC == nil {
+		s.preferReadyVelaVideoCopy(ctx, req, cands, &trace)
+	}
 	early.attach(cands)
 	// resolvePreferred drops the preferred release from cands in place.
 	var preferredCand *candidate
