@@ -316,6 +316,9 @@ func (s *Service) versionSlotsWithResults(ctx context.Context, req core.ResolveR
 			placeholder = false
 			if probed, ok := s.probedMediaFor(r); ok {
 				info = probed
+				if slot.Kind == "language" {
+					info = releasepolicy.MarkDefaultAudioLanguage(info, slot.Language)
+				}
 				if r.Size <= 0 && info.Size > 0 {
 					r.Size = info.Size
 				}

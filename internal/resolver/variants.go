@@ -11,6 +11,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/langtag"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
+	"github.com/braedonsaunders/ether/internal/releasepolicy"
 )
 
 var _ core.VariantResolver = (*Service)(nil)
@@ -177,8 +178,12 @@ func (s *Service) variants(ctx context.Context, req core.ResolveRequest, max int
 		labelPlayedAuto(req.Title, vs, played, results, s.LookupRelease, wanted)
 	}
 	// Every client version picker gets the same honest preference shortfall.
+	pickLangs := languagePickLanguages(pool, autoRel, langVersions, req.Title)
 	for i := range vs {
 		if info, ok := s.probedMediaFor(vs[i].Release); ok {
+			if lang, isPick := pickLangs[vs[i].Release.ID]; isPick {
+				info = releasepolicy.MarkDefaultAudioLanguage(info, lang)
+			}
 			vs[i].Info = info
 		}
 		vs[i].Remembered = i == 0 && autoRemembered

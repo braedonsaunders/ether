@@ -284,6 +284,23 @@ func (b *Broker) SwitchVersion(ctx context.Context, a frontend.SessionAccess, se
 	if before != nil {
 		manualSubtitle = carryVersionTracks(s, before.Info, ps.Info, sameSource, &planReq.Intent)
 	}
+	// Switching to a per-language version defaults to its language's
+	// track instead of the track carried from the previous version:
+	// choosing the version is the viewer's newest audio choice.
+	{
+		chosenID, fulfilled := "", ""
+		if chosen != nil {
+			chosenID = chosen.ID
+		}
+		if ps.Resolution != nil {
+			fulfilled = ps.Resolution.VersionSelector
+		}
+		carried := planReq.Intent.AudioSet
+		planReq.Intent.AudioSet = false
+		if !applyLanguageSlotAudio(&planReq.Intent, ps.Info, fulfilled, chosenID, selector, targetSelector) {
+			planReq.Intent.AudioSet = carried
+		}
+	}
 	if b.deps.SelectScopedTracks != nil || b.deps.SelectTracks != nil {
 		var selected core.DecideOptions
 		var terr error

@@ -11,6 +11,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
+	"github.com/braedonsaunders/ether/internal/releasepolicy"
 	"github.com/braedonsaunders/ether/internal/reqmemo"
 	"github.com/braedonsaunders/ether/internal/store"
 )
@@ -384,6 +385,12 @@ func (m *Manager) WithCachedVariantInfo(ctx context.Context, user *core.User, ti
 			if !out[i].Info.Estimated && out[i].Info.Size > 0 && out[i].Release.Size <= 0 {
 				out[i].Release.Size = out[i].Info.Size
 			}
+		}
+		// A per-language version's streams default to its language's
+		// track, probe or estimate alike; the shared probe is not
+		// mutated (MarkDefaultAudioLanguage copies).
+		if lang := core.VersionSlotLanguage(out[i].ID); lang != "" {
+			out[i].Info = releasepolicy.MarkDefaultAudioLanguage(out[i].Info, lang)
 		}
 		unconfirmedPack := out[i].Availability == core.VersionFetch && releaseparse.TorrentNeedsFileCacheConfirmation(out[i].Release)
 		if out[i].Availability != core.VersionUnavailable && !unconfirmedPack {

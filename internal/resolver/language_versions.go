@@ -153,6 +153,23 @@ func insertLanguageVersions(t *core.Title, vs []core.ReleaseVariant, pool []cand
 	return out
 }
 
+// languagePickLanguages maps each per-language pick's release ID to
+// the language it was picked for, using the same selection as
+// languageVersionPicks.
+func languagePickLanguages(ranked []candidate, auto core.Release, langs []string, t *core.Title) map[string]string {
+	used := map[string]bool{}
+	if auto.ID != "" {
+		used[auto.ID] = true
+	}
+	out := map[string]string{}
+	for _, lang := range langs {
+		for _, pick := range languageVersionPicks(ranked, auto, []string{lang}, t, used) {
+			out[pick.ID] = lang
+		}
+	}
+	return out
+}
+
 // languageVersionPicks returns the best ranked release carrying each
 // language Auto does not already carry, in language order, skipping a
 // release already used. It only reads the ranked candidates, so a

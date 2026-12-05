@@ -3436,7 +3436,25 @@ func (m *Manager) probedAudioAcceptable(s *session, profile core.QualityProfile,
 	return audioCount == 0
 }
 
+// wantedAudioLanguages is the session's audio preference order. A
+// per-language version slot the viewer picked leads it, ahead of the
+// profile's and the viewer's general preferences, so playing the
+// Italian version defaults to the Italian track of a dual-audio file.
 func (m *Manager) wantedAudioLanguages(s *session, profile core.QualityProfile) ([]string, bool) {
+	wanted, original := m.baseWantedAudioLanguages(s, profile)
+	if lang := core.VersionSlotLanguage(s.prefer); lang != "" {
+		out := []string{lang}
+		for _, w := range wanted {
+			if releaseparse.LanguageMatch(w, lang) == releaseparse.LanguageNoMatch {
+				out = append(out, w)
+			}
+		}
+		return out, false
+	}
+	return wanted, original
+}
+
+func (m *Manager) baseWantedAudioLanguages(s *session, profile core.QualityProfile) ([]string, bool) {
 	if s.title == nil {
 		return nil, false
 	}

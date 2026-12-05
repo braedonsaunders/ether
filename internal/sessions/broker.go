@@ -1088,6 +1088,17 @@ func (b *Broker) plan(ctx context.Context, req frontend.PlanRequest, play bool) 
 	if err := bindSourceTracks(&req.Intent, ps.Info); err != nil {
 		return frontend.PlayPlan{}, err
 	}
+	// A per-language version the viewer picked defaults to that
+	// language's track on the opened (probed) source, ahead of the
+	// session's fallback defaults and the viewer's general rules.
+	chosenID, fulfilled := "", ""
+	if chosen != nil {
+		chosenID = chosen.ID
+	}
+	if ps.Resolution != nil {
+		fulfilled = ps.Resolution.VersionSelector
+	}
+	applyLanguageSlotAudio(&req.Intent, ps.Info, fulfilled, chosenID, selector, req.Version)
 	audioSet, subtitleSet := req.Intent.AudioSet, req.Intent.SubtitleSet
 	if defaults := ps.AudioFallback; defaults != nil {
 		if !audioSet && defaults.Audio >= 0 {
