@@ -244,6 +244,7 @@ var configChecks = []struct {
 	{"trakt", (*validator).checkTrakt},
 	{"updates", (*validator).checkUpdates},
 	{"clients", (*validator).checkClients},
+	{"remuxdb", (*validator).checkRemuxDB},
 }
 
 func (v *validator) checkReleaseHealth(cfg config.Config) {
@@ -821,6 +822,10 @@ func (v *validator) checkSimkl(cfg config.Config) {
 	if cfg.Simkl.Enabled && strings.TrimSpace(cfg.Simkl.ClientID) == "" {
 		v.add("simkl.clientId", "is required when Simkl is enabled")
 	}
+}
+
+func (v *validator) checkRemuxDB(cfg config.Config) {
+	v.httpURL("remuxdb.baseUrl", cfg.RemuxDB.BaseURL, false)
 }
 
 func (v *validator) checkTrakt(cfg config.Config) {
