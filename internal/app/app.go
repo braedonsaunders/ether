@@ -145,6 +145,8 @@ type Options struct {
 	CatalogNow func() time.Time
 	// fixtureNow supplies a shared clock to time-sensitive fixture services.
 	fixtureNow func() time.Time
+	// fixtureDisablePluginScheduler keeps periodic plugin work out of response fixtures.
+	fixtureDisablePluginScheduler bool
 	// fixtureStartupSubtitleWait overrides the broker's foreground wait in tests.
 	fixtureStartupSubtitleWait time.Duration
 	// FlowActions optionally injects a Flows action registry; nil creates an

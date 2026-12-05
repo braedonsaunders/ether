@@ -755,7 +755,9 @@ func (a *App) buildPlugins(ctx context.Context, cfg config.Config) (*pluginRunti
 	}
 
 	var pluginWorkers backgroundGroup
-	pluginWorkers.start(func() { mgr.Run(runCtx) })
+	if !a.opts.fixtureDisablePluginScheduler {
+		pluginWorkers.start(func() { mgr.Run(runCtx) })
+	}
 	if a.cfg.OperatorPolicy().Allows(operatorpolicy.Marketplace) {
 		pluginWorkers.start(func() { cat.RunRevocations(runCtx, catalogue.DefaultRefreshInterval) })
 	}

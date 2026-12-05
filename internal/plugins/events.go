@@ -104,7 +104,8 @@ func (m *Manager) StartEventBridge(ctx context.Context) func() {
 		m.eventBridgeMu.Unlock()
 		return func() {}
 	}
-	sub := bus.SubscribeFunc(ctx, events.SubscriptionOptions{
+	bridgeCtx, cancel := context.WithCancel(ctx)
+	sub := bus.SubscribeFunc(bridgeCtx, events.SubscriptionOptions{
 		Name:   "plugins.bridge",
 		Buffer: events.DefaultSubscriberBuffer,
 	}, m.HandleBusEvent)
@@ -116,7 +117,9 @@ func (m *Manager) StartEventBridge(ctx context.Context) func() {
 			m.eventBridgeSub = nil
 		}
 		m.eventBridgeMu.Unlock()
+		cancel()
 		sub.Unsubscribe()
+		sub.Wait()
 	}
 }
 
