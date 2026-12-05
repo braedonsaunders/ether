@@ -510,13 +510,10 @@ func (p *pool) hedgeBody(ctx context.Context, id string, groups []string) (*yenc
 	return part, wire, nil
 }
 
-// decodeHedge keeps a transmitted duplicate readable after supersession.
+// decodeHedge lets an in-flight BODY finish after supersession.
 // Ordinary cancellation, provider shutdown and connection timeouts still
 // interrupt it.
 func (p *pool) decodeHedge(ctx context.Context, c *Conn, id string) (*yenc.Part, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
 	readCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	defer cancel()
 	if deadline, ok := ctx.Deadline(); ok {
@@ -524,21 +521,23 @@ func (p *pool) decodeHedge(ctx context.Context, c *Conn, id string) (*yenc.Part,
 		readCtx, stopDeadline = context.WithDeadline(readCtx, deadline)
 		defer stopDeadline()
 	}
-	var sent atomic.Bool
 	stop := context.AfterFunc(ctx, func() {
-		if !sent.Load() || !errors.Is(context.Cause(ctx), core.ErrArticleSuperseded) {
+		if !errors.Is(context.Cause(ctx), core.ErrArticleSuperseded) {
 			cancel()
 		}
 	})
 	defer stop()
-	if ctx.Err() != nil {
-		cancel()
-	}
 	stopPool := context.AfterFunc(p.ctx, cancel)
 	defer stopPool()
-	return c.bodyDecode(readCtx, id, &yenc.DecodeOptions{MaxSize: p.o.MaxArticleSize}, func() {
-		sent.Store(true)
-	})
+	if err := p.ctx.Err(); err != nil {
+		return nil, err
+	}
+	// Commit to BODY before entering the command. The server can receive it
+	// before the socket write returns, so a post-write check is too late.
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return c.BodyDecode(readCtx, id, &yenc.DecodeOptions{MaxSize: p.o.MaxArticleSize})
 }
 
 // superseded reports whether a fetch or its parent was cancelled because the

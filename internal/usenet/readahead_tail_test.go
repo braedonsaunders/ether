@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"net"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -289,16 +290,35 @@ func TestLiveTailRacesNextLiveSocket(t *testing.T) {
 	wantB(t, live, "live read after a socket freed")
 }
 
-// A live fetch cancelled because another fetch delivered its article does not
-// charge its hedge as a loss or its bytes as waste.
+// holdHedgeWrite lets the server receive BODY before the client finishes
+// flushing the command.
+type holdHedgeWrite struct {
+	net.Conn
+	release <-chan struct{}
+}
+
+func (c holdHedgeWrite) Write(b []byte) (int, error) {
+	n, err := c.Conn.Write(b)
+	if err == nil && bytes.HasPrefix(b, []byte("BODY ")) {
+		<-c.release
+	}
+	return n, err
+}
+
+// A superseded hedge drains its reply and returns the socket without charging
+// loss or waste, even if cancellation reaches the client during the write.
 func TestSupersededLiveFetchChargesNoHedgeLoss(t *testing.T) {
 	want := randData(8, 100_000)
 	a, b, pa, pb := twoTiers(t, "a@x", want, 2, 4)
 	aGate, releaseA := gateRelease(t)
+	defer releaseA()
 	bGate, releaseB := gateRelease(t)
+	defer releaseB()
+	primarySent := make(chan struct{}, 1)
 	hedged := make(chan struct{}, 1)
 	a.SetFault(func(cmd, _ string) nntptest.Fault {
 		if cmd == "BODY" {
+			primarySent <- struct{}{}
 			<-aGate
 		}
 		return nntptest.Fault{}
@@ -310,11 +330,34 @@ func TestSupersededLiveFetchChargesNoHedgeLoss(t *testing.T) {
 		}
 		return nntptest.Fault{}
 	})
-	f := newFetcher(t, []config.UsenetProvider{pa, pb}, Options{IdleReadTimeout: 10 * time.Second})
-	fastHedge(f, 20*time.Millisecond)
-	ctx, cancel := context.WithCancelCause(context.Background())
+	writeGate, releaseWrite := gateRelease(t)
+	defer releaseWrite()
+	dialer := &net.Dialer{}
+	f := newFetcher(t, []config.UsenetProvider{pa, pb}, Options{
+		IdleReadTimeout: 10 * time.Second,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			c, err := dialer.DialContext(ctx, network, addr)
+			if err == nil && addr == b.Addr() {
+				return holdHedgeWrite{Conn: c, release: writeGate}, nil
+			}
+			return c, err
+		},
+	})
+	// Trigger the hedge by overtaking the primary once its BODY is on the wire.
+	f.live.policy.floor = time.Hour
+	f.live.policy.cold = time.Hour
+	f.live.policy.overtakenFloor = 0
+	const streamKey = "superseded-hedge"
+	ctx, cancel := context.WithCancelCause(core.WithStreamKey(context.Background(), streamKey))
+	defer cancel(nil)
 	done := make(chan error, 1)
 	go func() { _, err := f.Body(ctx, "a@x", nil, core.PriorityLive); done <- err }()
+	select {
+	case <-primarySent:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no primary BODY sent")
+	}
+	f.live.end(f.live.begin(streamKey), true)
 	select {
 	case <-hedged:
 	case <-time.After(5 * time.Second):
@@ -322,12 +365,16 @@ func TestSupersededLiveFetchChargesNoHedgeLoss(t *testing.T) {
 	}
 	cancel(core.ErrArticleSuperseded)
 	select {
-	case <-done:
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("superseded fetch returned %v, want cancellation", err)
+		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("live fetch did not end")
 	}
 	releaseA()
 	releaseB()
+	releaseWrite()
 	target := f.pools[1]
 	target.bodyWG.Wait()
 	target.mu.Lock()
