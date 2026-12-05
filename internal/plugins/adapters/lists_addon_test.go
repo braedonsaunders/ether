@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -66,9 +67,9 @@ func TestAddonCatalogMatchesByIDAndCountsUnmatched(t *testing.T) {
 		t.Fatalf("add-on catalog %s is not a Home row kind", movies)
 	}
 
-	calls := 0
+	var calls atomic.Int32
 	h.rt.routes["/catalog/movie/top/genre=Action.json"] = func(plugins.Request) (plugins.Response, error) {
-		calls++
+		calls.Add(1)
 		// tt0133093 and tmdb:102 are in the catalogue; kitsu:999 has no id
 		// Ether can match (never matched by its title); tt0999999 is not in
 		// the catalogue.
@@ -105,8 +106,8 @@ func TestAddonCatalogMatchesByIDAndCountsUnmatched(t *testing.T) {
 	// The catalog does not declare skip: one page per read. Creating a
 	// remote-source collection starts an initial build, so the explicit
 	// rebuild below can add a third read when that build wins the race.
-	if calls < 2 || calls > 3 {
-		t.Fatalf("catalog reads = %d, want 2 or 3 one-page reads", calls)
+	if count := calls.Load(); count < 2 || count > 3 {
+		t.Fatalf("catalog reads = %d, want 2 or 3 one-page reads", count)
 	}
 
 	// The source's own limit bounds the read.
