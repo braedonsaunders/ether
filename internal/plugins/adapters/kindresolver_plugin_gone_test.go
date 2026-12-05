@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -30,10 +31,11 @@ type goneRig struct {
 	viewer *core.Viewer
 	item   core.KindItem
 
-	mu         sync.Mutex
-	openStatus map[string]int
-	resolves   int
-	answer     []string // release ids offered by /resolve, in order
+	mu          sync.Mutex
+	openStatus  map[string]int
+	excludes    [][]string
+	hostRefused [][]string
+	answer      func(exclude []string) []string // release ids offered, given client.exclude
 }
 
 func goneSource(id string) core.PlayableSource {
@@ -62,9 +64,22 @@ func newGoneRig(t *testing.T) *goneRig {
 		case req.Path == "/ether/health":
 			return plugins.Response{Status: 200, Body: json.RawMessage(`{"status":"ok"}`)}, nil
 		case req.Path == "/ether/v1/kinds/recordings/resolve":
+			var body core.KindResolveRequest
+			_ = json.Unmarshal(req.Body, &body)
+			list := func(name string) []string {
+				var out []string
+				if raw, ok := body.Client[name].([]any); ok {
+					for _, v := range raw {
+						out = append(out, v.(string))
+					}
+				}
+				return out
+			}
+			exclude := list("exclude")
 			g.mu.Lock()
-			g.resolves++
-			ids := g.answer
+			g.excludes = append(g.excludes, exclude)
+			g.hostRefused = append(g.hostRefused, list("host_refused"))
+			ids := g.answer(exclude)
 			g.mu.Unlock()
 			var resp core.KindResolveResponse
 			for _, id := range ids {
@@ -162,13 +177,31 @@ func (g *goneRig) press(t *testing.T) string {
 func (g *goneRig) resolveCalls() int {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	return g.resolves
+	return len(g.excludes)
 }
 
-// S1: 404 and 410 from a source plugin's open and files routes are plugin
+func (g *goneRig) savedID(t *testing.T) string {
+	t.Helper()
+	src, ok, _, err := g.h.items.GetPartResolutionForOpen(context.Background(), g.item.Ref, nil)
+	if err != nil || !ok {
+		return ""
+	}
+	return src.ID
+}
+
+// answerUnlessExcluded offers a first, and b only once a is excluded.
+func answerUnlessExcluded(exclude []string) []string {
+	if slices.Contains(exclude, "A") {
+		return []string{"B"}
+	}
+	return []string{"A"}
+}
+
+// 404 and 410 from a source plugin's open and files routes are plugin
 // answers (and still source-unavailable); every other failure is transient.
 func TestPluginReleaseGoneStatusIsPluginAnswer(t *testing.T) {
 	g := newGoneRig(t)
+	g.answer = answerUnlessExcluded
 	cand := core.SourceCandidate{PluginRelease: &core.PluginReleaseRef{Plugin: goneSourcePlugin, ID: "A"}}
 	for _, tc := range []struct {
 		status int
@@ -204,7 +237,7 @@ func TestPluginGoneOpenDropsCandidatesButTransientKeepsThem(t *testing.T) {
 	}{{404, 2}, {410, 2}, {502, 1}} {
 		t.Run(fmt.Sprint(tc.status), func(t *testing.T) {
 			g := newGoneRig(t)
-			g.answer = []string{"A", "B"}
+			g.answer = func([]string) []string { return []string{"A", "B"} }
 			g.setStatus("A", tc.status)
 			for i := 0; i < 2; i++ {
 				if got := g.press(t); got != "audio:/B.flac" {
@@ -215,5 +248,96 @@ func TestPluginGoneOpenDropsCandidatesButTransientKeepsThem(t *testing.T) {
 				t.Fatalf("resolve calls after two presses = %d, want %d", n, tc.wantResolves)
 			}
 		})
+	}
+}
+
+// A candidate whose open answers gone is excluded, the plugin is re-asked
+// in the same press.
+func TestPluginGoneCandidateIsExcludedAndReasked(t *testing.T) {
+	g := newGoneRig(t)
+	g.answer = answerUnlessExcluded
+	g.setStatus("A", 404)
+	if got := g.press(t); got != "audio:/B.flac" {
+		t.Fatalf("served %q, want B", got)
+	}
+	if n := g.resolveCalls(); n != 2 {
+		t.Fatalf("resolve calls = %d, want 2", n)
+	}
+	if !slices.Contains(g.excludes[1], "A") || !slices.Contains(g.hostRefused[1], "A") {
+		t.Fatalf("re-ask exclude %v host_refused %v, want A in both", g.excludes[1], g.hostRefused[1])
+	}
+}
+
+// With the saved winner and candidates dropped, a second press within the
+// refused window still sends A on its first /resolve.
+func TestPluginGoneRefusalSurvivesToNextPress(t *testing.T) {
+	g := newGoneRig(t)
+	g.answer = answerUnlessExcluded
+	g.setStatus("A", 404)
+	g.press(t)
+	if err := g.h.items.InvalidatePartResolution(context.Background(), g.item.Ref, nil); err != nil {
+		t.Fatal(err)
+	}
+	g.kr.InvalidatePlugin("community.example.gonekind")
+	before := g.resolveCalls()
+	// B is saved by press 1; make B dead too so press 2 must ask again.
+	g.setStatus("B", 404)
+	g.answer = func(exclude []string) []string {
+		if slices.Contains(exclude, "B") {
+			return nil
+		}
+		return []string{"A", "B"}
+	}
+	_, _ = g.kr.OpenKindExcluding(context.Background(), g.viewer, g.item.Key, nil, nil)
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if len(g.excludes) <= before {
+		t.Fatal("second press did not call /resolve")
+	}
+	if !slices.Contains(g.excludes[before], "A") || !slices.Contains(g.hostRefused[before], "A") {
+		t.Fatalf("second press first exclude %v host_refused %v, want A in both", g.excludes[before], g.hostRefused[before])
+	}
+}
+
+// A saved winner whose open answers gone is refused before the fresh
+// search: the resolve carries it in exclude and host_refused.
+func TestSavedWinnerGoneIsRefusedBeforeResolve(t *testing.T) {
+	g := newGoneRig(t)
+	g.answer = answerUnlessExcluded
+	g.setStatus("A", 404)
+	if err := g.h.items.SavePartResolution(context.Background(), g.item.Ref, nil, goneSource("A")); err != nil {
+		t.Fatal(err)
+	}
+	if got := g.press(t); got != "audio:/B.flac" {
+		t.Fatalf("served %q, want B", got)
+	}
+	if n := g.resolveCalls(); n != 1 {
+		t.Fatalf("resolve calls = %d, want exactly 1 (A excluded from the first)", n)
+	}
+	if !slices.Contains(g.excludes[0], "A") || !slices.Contains(g.hostRefused[0], "A") {
+		t.Fatalf("resolve exclude %v host_refused %v, want A in both", g.excludes[0], g.hostRefused[0])
+	}
+	if id := g.savedID(t); id != "B" {
+		t.Fatalf("saved winner = %q, want B", id)
+	}
+}
+
+// A saved winner that fails transiently is not refused: the fresh resolve
+// carries no exclude.
+func TestSavedWinnerTransientFailureIsNotRefused(t *testing.T) {
+	g := newGoneRig(t)
+	g.answer = func([]string) []string { return []string{"B"} }
+	g.setStatus("A", 502)
+	if err := g.h.items.SavePartResolution(context.Background(), g.item.Ref, nil, goneSource("A")); err != nil {
+		t.Fatal(err)
+	}
+	if got := g.press(t); got != "audio:/B.flac" {
+		t.Fatalf("served %q, want B", got)
+	}
+	if n := g.resolveCalls(); n != 1 {
+		t.Fatalf("resolve calls = %d, want 1", n)
+	}
+	if len(g.excludes[0]) != 0 || len(g.hostRefused[0]) != 0 {
+		t.Fatalf("resolve exclude %v host_refused %v, want none", g.excludes[0], g.hostRefused[0])
 	}
 }
