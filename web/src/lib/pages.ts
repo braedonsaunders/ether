@@ -97,11 +97,13 @@ export interface RowOverride {
   placement?: RowPlacement;
 }
 export interface PageVariant {
+  onlyFixed?: boolean;
   viewer: number;
   length?: PageLength;
   rows: RowOverride[];
 }
 export interface RowPage {
+  onlyFixed?: boolean;
   key: PageKey;
   length: PageLength;
   tuning?: PageTuning;
@@ -234,6 +236,7 @@ export interface PreviewRow {
   ghost?: boolean;
   pageFull?: boolean;
   hiddenReason?: string;
+  hiddenCode?: string;
   duplicateOf?: string;
   emptyReason?:
     "no-history" | "duplicate" | "no-titles" | "not-now" | "home-overlap" | "minimum-size";
@@ -247,6 +250,12 @@ export interface PreviewRow {
   reason?: string;
   items: TitleCard[] | null;
   itemReasons?: Record<string, string> | null;
+  skippedTitles?: {
+    ratingKey: string;
+    title: string;
+    reason: "earlier_row" | "home_overlap" | "watched" | "restriction";
+    earlierRowHubId?: string;
+  }[];
 }
 export interface ViewerAccess {
   viewer: number;
@@ -362,7 +371,9 @@ export function setOverride(
 export function clearOverride(page: RowPage, viewer: number, rowId: string): RowPage {
   const variants = (page.variants ?? [])
     .map((v) => (v.viewer === viewer ? { ...v, rows: v.rows.filter((r) => r.row !== rowId) } : v))
-    .filter((v) => v.viewer !== viewer || v.rows.length > 0 || v.length);
+    .filter(
+      (v) => v.viewer !== viewer || v.rows.length > 0 || v.length || v.onlyFixed !== undefined,
+    );
   return { ...page, variants };
 }
 
@@ -399,11 +410,6 @@ function draftKey(key: PageKey, revision: number): string {
 export function loadDraft(key: PageKey, revision: number): RowPage | null {
   try {
     const mine = draftKey(key, revision);
-    const prefix = `${DRAFT_PREFIX}${key}@`;
-    for (let i = localStorage.length - 1; i >= 0; i--) {
-      const k = localStorage.key(i);
-      if (k && k.startsWith(prefix) && k !== mine) localStorage.removeItem(k);
-    }
     const raw = localStorage.getItem(mine);
     if (!raw) return null;
     const page = JSON.parse(raw) as RowPage;
@@ -416,13 +422,21 @@ export function loadDraft(key: PageKey, revision: number): RowPage | null {
 /** Any kept draft of a page (whatever its revision), for the page picker's counts. */
 export function peekDraft(key: PageKey): RowPage | null {
   try {
+    let found: RowPage | null = null;
     const prefix = `${DRAFT_PREFIX}${key}@`;
     for (let i = 0; i < localStorage.length; i++) {
       const k = localStorage.key(i);
       if (!k || !k.startsWith(prefix)) continue;
       const page = JSON.parse(localStorage.getItem(k) ?? "null") as RowPage | null;
-      if (page && page.key === key && Array.isArray(page.rows)) return page;
+      if (
+        page &&
+        page.key === key &&
+        Array.isArray(page.rows) &&
+        (!found || page.revision > found.revision)
+      )
+        found = page;
     }
+    return found;
   } catch {
     // Unreadable storage: no draft.
   }
@@ -573,7 +587,7 @@ export function removeRow(page: RowPage, rowId: string): RowPage {
     rows: page.rows.filter((r) => r.id !== rowId),
     variants: page.variants
       ?.map((v) => ({ ...v, rows: v.rows.filter((o) => o.row !== rowId) }))
-      .filter((v) => v.rows.length > 0 || v.length),
+      .filter((v) => v.rows.length > 0 || v.length || v.onlyFixed !== undefined),
   };
 }
 

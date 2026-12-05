@@ -65,7 +65,13 @@ import {
   type SchedulePreset,
   type SourcesDoc,
 } from "../../lib/pages";
-import { KindChip, previewCountReason, RowGrid, VelaOnlyChip } from "./RowVisuals";
+import {
+  KindChip,
+  previewCountReason,
+  previewHiddenReason,
+  RowGrid,
+  VelaOnlyChip,
+} from "./RowVisuals";
 
 export type DrawerState =
   | {
@@ -76,7 +82,7 @@ export type DrawerState =
       tab?: "settings" | "content";
       preset?: { source: string; params: Record<string, string> };
     }
-  | { kind: "edit"; rowId: string; tab?: "settings" | "content" };
+  | { kind: "edit"; rowId: string; tab?: "settings" | "content"; focusLook?: boolean };
 
 export interface DrawerContext {
   pageKey: string;
@@ -1559,6 +1565,13 @@ function PlacementSection({
 }) {
   return (
     <Section title={t("Who sees it and where")}>
+      <p className="text-xs text-fg-muted">
+        {placement.mode === "pinned"
+          ? t("Shows in this spot when it has titles and the viewer can see it.")
+          : t(
+              "Ether decides, per viewer, whether it shows and where, in the slots between your pinned rows",
+            )}
+      </p>
       <Segmented
         ariaLabel={t("Who sees it and where")}
         size="sm"
@@ -1569,13 +1582,6 @@ function PlacementSection({
           { value: "auto", label: t("Ether places it") },
         ]}
       />
-      <p className="text-xs text-fg-muted">
-        {placement.mode === "pinned"
-          ? t("Shows in this spot when it has titles and the viewer can see it.")
-          : t(
-              "Ether decides, per viewer, whether it shows and where, in the slots between your pinned rows",
-            )}
-      </p>
       {placement.mode === "pinned" ? (
         <Line label={t("Position")}>
           <PositionField
@@ -2096,9 +2102,9 @@ function ContentTab({
               </span>
             </h4>
           ) : null}
-          {(previewCountReason(r) ?? r.hiddenReason) ? (
+          {(previewCountReason(r) ?? previewHiddenReason(r)) ? (
             <p className="break-words text-sm text-fg-muted">
-              {previewCountReason(r) ?? r.hiddenReason}
+              {previewCountReason(r) ?? previewHiddenReason(r)}
             </p>
           ) : null}
           {!r.ghost ? (
@@ -2130,6 +2136,8 @@ export function RowDrawer({
   onPick,
   onChange,
   onAdd,
+  movingExisting,
+  onAddCopy,
   onRemove,
   onChangeSource,
   onTab,
@@ -2145,11 +2153,20 @@ export function RowDrawer({
   onPick: (s: PageSource, params: Record<string, string>) => void;
   onChange: (r: PageRow) => void;
   onAdd: () => void;
+  movingExisting?: boolean;
+  onAddCopy?: () => void;
   onRemove?: () => void;
   onChangeSource: () => void;
   onTab: (tab: "settings" | "content") => void;
 }) {
   // A row already on the page (stored or not yet) edits like any other row.
+  const lookRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (state?.kind === "edit" && state.focusLook && state.tab !== "content") {
+      lookRef.current?.scrollIntoView({ block: "start" });
+      lookRef.current?.focus({ preventScroll: true });
+    }
+  }, [state]);
   const adding = state?.kind === "add" && isNew;
   const location = useLocation();
   const picking = adding && (state.picking || !row);
@@ -2212,7 +2229,9 @@ export function RowDrawer({
       ? fillLibrary(row.name, libraryNames[0] ?? "")
       : sourceTitle;
   /** The add button names its effect. */
-  const addLabel = t("Add to {page}", { page: ctx.pageName });
+  const addLabel = movingExisting
+    ? t("Move the existing row here")
+    : t("Add to {page}", { page: ctx.pageName });
   const needsCollection = row != null && !hasCollectionCardSelection(row);
   const incompleteAudience = audienceNeedsViewer(row?.placement);
   const addNote = incompleteAudience
@@ -2291,10 +2310,15 @@ export function RowDrawer({
                       : t("Adds one row at #{at}", { at: pinnedAt ?? state.at })))
                 : addSummary}
             </span>
-            <div className="flex gap-2">
+            <div className="flex flex-wrap gap-2">
               <Button variant="ghost" onClick={onClose}>
                 {t("Cancel")}
               </Button>
+              {onAddCopy ? (
+                <Button variant="outline" onClick={onAddCopy}>
+                  {t("Add another copy")}
+                </Button>
+              ) : null}
               <Button
                 disabled={
                   !row || picking || needsCollection || incompleteAudience || missing.length > 0
@@ -2366,7 +2390,7 @@ export function RowDrawer({
                           ctx.rows?.filter((r) => r.source.kind !== FEATURED_BANNER).length ?? 0,
                         )
                       : (ctx.rows?.filter((r) => r.source.kind !== FEATURED_BANNER).length ?? 0) +
-                        Number(isNew)
+                        Number(isNew && !movingExisting)
                   }
                   onChange={(placement) => onChange({ ...row, placement })}
                 />
@@ -2524,12 +2548,14 @@ export function RowDrawer({
                 />
               ) : null}
               {source ? (
-                <LookSection
-                  look={row.look}
-                  source={source}
-                  experience={experience}
-                  onChange={(look) => onChange({ ...row, look })}
-                />
+                <div ref={lookRef} tabIndex={-1}>
+                  <LookSection
+                    look={row.look}
+                    source={source}
+                    experience={experience}
+                    onChange={(look) => onChange({ ...row, look })}
+                  />
+                </div>
               ) : null}
               <VisibilitySection
                 key={`visibility-${row.id}`}

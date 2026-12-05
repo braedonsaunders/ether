@@ -49,7 +49,16 @@ import {
   type PointerEvent as ReactPointerEvent,
   type ReactNode,
 } from "react";
-import { Link, useSearchParams } from "react-router-dom";
+import { Link, useNavigate, useSearchParams } from "react-router-dom";
+import { RatingLimitRow } from "../../components/UserLimits";
+import {
+  equalValue,
+  pageSettingKeys,
+  rebasePage,
+  rowEdits,
+  saveScope,
+  variantEdits,
+} from "./draftChanges";
 import { Drawer } from "../../components/Drawer";
 import { ErrorPanel } from "../../components/feedback";
 import { SubtabNav } from "../../components/layout";
@@ -102,7 +111,14 @@ import {
 } from "../../lib/pages";
 import { collectionIdsFromAddParam, pageFitsCollection } from "../../lib/recommendations";
 import { RowDrawer, type DrawerState } from "./RowDrawer";
-import { KindChip, PlacementChip, previewCountReason, RowBody, VelaOnlyChip } from "./RowVisuals";
+import {
+  KindChip,
+  PlacementChip,
+  previewCountReason,
+  previewHiddenReason,
+  RowBody,
+  VelaOnlyChip,
+} from "./RowVisuals";
 import { TuningPanel } from "./TuningPanel";
 
 const DEVICES: Device[] = ["tv", "mobile", "desktop", "web"];
@@ -249,6 +265,8 @@ function PageRowView({
   item,
   title,
   emptySurface,
+  onSkippedSetting,
+  previewNames,
   pageRow,
 
   showRating,
@@ -279,6 +297,8 @@ function PageRowView({
   item: DisplayRow;
   title: string;
   emptySurface: boolean;
+  previewNames: ReadonlyMap<string, string>;
+  onSkippedSetting: (reason: NonNullable<PreviewRow["skippedTitles"]>[number]["reason"]) => void;
   pageRow: PageRow | undefined;
 
   showRating: boolean;
@@ -475,7 +495,13 @@ function PageRowView({
                   ? t("Hide {row} for {viewer}", { row: title, viewer: hideFor })
                   : t("Remove {row}", { row: title })
             }
-            title={hideFor != null ? undefined : t("Takes it off the page. Add it again with +.")}
+            title={
+              hideFor != null
+                ? r.kind === "genre-showcase"
+                  ? t("Hides this row whichever genre it shows.")
+                  : undefined
+                : t("Takes it off the page. Add it again with +.")
+            }
           >
             {hideFor != null ? (
               <>
@@ -498,13 +524,59 @@ function PageRowView({
           {editButton}
         </div>
       </div>
+      {hideFor != null && mode !== "hide" && r.kind === "genre-showcase" ? (
+        <p className="mb-1 text-xs text-fg-muted">
+          {t("Hides this row whichever genre it shows.")}
+        </p>
+      ) : null}
+      {r.skippedTitles?.length ? (
+        <details className="my-2 text-xs text-fg-muted">
+          <summary className="cursor-pointer">
+            {tn(r.skippedTitles.length, "{count} title skipped", "{count} titles skipped")}
+          </summary>
+          <ul className="mt-2 list-disc space-y-1 ps-5">
+            {r.skippedTitles.map((item) => (
+              <li key={`${item.ratingKey}:${item.reason}`}>
+                <span className="font-medium text-fg">{item.title}</span> ·{" "}
+                {
+                  {
+                    earlier_row:
+                      item.earlierRowHubId && previewNames.has(item.earlierRowHubId)
+                        ? t("Already shows in {row}", {
+                            row: previewNames.get(item.earlierRowHubId)!,
+                          })
+                        : t("Already shows in an earlier row"),
+                    home_overlap: t("Already shows on Home"),
+                    watched: t("Already watched"),
+                    restriction: t("Hidden by this viewer’s limits"),
+                  }[item.reason]
+                }{" "}
+                <button
+                  type="button"
+                  className="text-primary underline"
+                  onClick={() => onSkippedSetting(item.reason)}
+                >
+                  {
+                    {
+                      earlier_row: t("Keep this row whole"),
+                      home_overlap: t("Skip titles Home already shows"),
+                      watched: t("Hide watched"),
+                      restriction: t("Content rating limit"),
+                    }[item.reason]
+                  }
+                </button>
+              </li>
+            ))}
+          </ul>
+        </details>
+      ) : null}
       {emptyHint ? <p className="text-xs text-fg-muted">{emptyHint}</p> : null}
       {r.pageFull ? (
         <p className="mb-2 text-xs text-fg-muted">{t("May not show: the page is full")}</p>
       ) : null}
       {emptyHint ? null : r.ghost ? (
         <div className="flex flex-wrap items-center gap-x-2 text-xs text-fg-muted">
-          <span className="break-words">{r.hiddenReason}</span>
+          <span className="break-words">{previewHiddenReason(r)}</span>
           {hintViewer ? (
             <Button
               variant="ghost"
@@ -579,10 +651,12 @@ interface Pending {
   row: PageRow;
   beforeId: string | null;
   at: number;
+  duplicate?: PageRow;
 }
 
 export default function Recommendations() {
   const [params, setParams] = useSearchParams();
+  const navigate = useNavigate();
   const { locale } = useLocale();
   const addParam = params.get("add");
   const pageKey = params.get("page") ?? (addParam ? null : PAGE_HOME);
@@ -675,18 +749,43 @@ export default function Recommendations() {
   // ---- the draft ------------------------------------------------------------
   const [draft, setDraft] = useState<RowPage | null>(null);
   const [adopted, setAdopted] = useState<PageDoc | null | undefined>(undefined);
+  const [originalBase, setOriginalBase] = useState<RowPage | null>(null);
+  const [recovery, setRecovery] = useState<{ page: RowPage; base?: RowPage } | null>(null);
+  const [changeDetails, setChangeDetails] = useState(false);
+  const [limits, setLimits] = useState<Record<number, string>>({});
+  const [ratingDraft, setRatingDraft] = useState<{ viewer: number; value: string } | null>(null);
+  const [savingRating, setSavingRating] = useState(false);
+  const [previewRefresh, setPreviewRefresh] = useState(0);
   if (doc.data !== adopted) {
     setAdopted(doc.data);
     if (doc.data) {
       const kept = loadDraft(doc.data.page.key, doc.data.page.revision);
-      setDraft(normalizePins(kept ?? doc.data.page));
+      const incoming = doc.data.page;
+      const stale = !kept && peekDraft(incoming.key);
+      const base = stale ? readDraftBase(stale) : undefined;
+      const canRecover = stale && stale.revision !== incoming.revision && recovery?.page !== stale;
+      if (canRecover && recovery?.page.revision !== stale.revision)
+        setRecovery({ page: stale, base });
+      const rebased =
+        canRecover && base && recovery?.page.revision !== stale.revision
+          ? rebasePage(base, stale, incoming)
+          : null;
+      setOriginalBase(null);
+      setDraft(normalizePins(kept ?? rebased ?? incoming));
     } else setDraft(null);
   }
-  const saved = doc.data?.page ?? null;
+  const saved = originalBase?.key === pageKey ? originalBase : (doc.data?.page ?? null);
   const dirty = Boolean(draft && saved && !samePage(draft, saved));
   useEffect(() => {
     if (!draft || !saved) return;
     storeDraft(dirty ? draft : null, saved.key, saved.revision);
+    if (dirty) {
+      try {
+        localStorage.setItem(draftBaseKey(saved), JSON.stringify(saved));
+      } catch {
+        /* Storage can be unavailable. */
+      }
+    }
   }, [draft, saved, dirty]);
   // No "Leave site?" prompt: the draft is kept in local storage, which is
   // what "kept if you leave" promises.
@@ -834,7 +933,14 @@ export default function Recommendations() {
       ));
   const previewPage = useMemo(() => {
     if (!draft) return null;
-    const page = pendingShown ? insertPending(draft, pendingShown) : draft;
+    const page = pendingShown
+      ? editingFor != null && pendingShown.duplicate
+        ? setOverride(draft, editingFor, pendingShown.row.id, {
+            placement: pendingShown.row.placement,
+            look: pendingShown.row.look,
+          })
+        : insertPending(draft, pendingShown)
+      : draft;
     if (!incompleteAudience) return normalizePins(page);
     // Keep showing the last saved audience while an editor is choosing viewers.
     const audience = (placement: RowPlacement, fallback?: RowPlacement) =>
@@ -866,7 +972,7 @@ export default function Recommendations() {
         }),
       })),
     });
-  }, [draft, pendingShown, incompleteAudience, saved]);
+  }, [draft, pendingShown, incompleteAudience, saved, editingFor]);
 
   // ---- the live preview -------------------------------------------------------
   const [preview, setPreview] = useState<PagePreview | null>(null);
@@ -880,6 +986,7 @@ export default function Recommendations() {
           k: previewPage.key,
           r: previewPage.revision,
           v: previewAs,
+          refresh: previewRefresh,
           device,
           atIso,
         })
@@ -965,10 +1072,35 @@ export default function Recommendations() {
         .filter((row) => row.source.kind !== FEATURED_BANNER)
         .map((row, i) => [row.id, i]),
     );
-    const rows = (preview?.rows ?? []).filter((row) => row.rowId && rank.has(row.rowId));
+    const stored = (previewPage?.rows ?? []).filter((row) => row.source.kind !== FEATURED_BANNER);
+    const byKind = new Map<string, (typeof stored)[number][]>();
+    for (const row of stored)
+      byKind.set(row.source.kind, [...(byKind.get(row.source.kind) ?? []), row]);
+    const rows = (preview?.rows ?? []).flatMap((row) => {
+      if (row.rowId && rank.has(row.rowId)) return [row];
+      const matches = byKind.get(row.kind);
+      if (!row.rowId && matches?.length === 1) return [{ ...row, rowId: matches[0]!.id }];
+      return [];
+    });
+    // The editor owns the list. A viewer's preview can omit even a fixed row.
+    for (const row of stored) {
+      if (rows.some((r) => r.rowId === row.id)) continue;
+      rows.push({
+        hubId: row.id,
+        rowId: row.id,
+        mode: row.placement.mode,
+        ghost: true,
+        look: row.look,
+        personal: false,
+        present: {},
+        kind: row.source.kind,
+        title: row.name || sourceByKind.get(row.source.kind)?.title || row.source.kind,
+        items: [],
+      });
+    }
     rows.sort((a, b) => rank.get(a.rowId!)! - rank.get(b.rowId!)!);
     return rows.map((row, index) => ({ row, index, position: rank.get(row.rowId!)! + 1 }));
-  }, [preview, previewPage]);
+  }, [preview, previewPage, sourceByKind]);
 
   // ---- edits --------------------------------------------------------------------------
   /**
@@ -1038,24 +1170,46 @@ export default function Recommendations() {
       libraries: collectionCards ? undefined : keep?.scope.libraries,
       perLibrary: collectionCards ? undefined : keep?.scope.perLibrary,
     });
+    const existing =
+      !keep && source.kind !== FEATURED_BANNER
+        ? draft.rows.find(
+            (candidate) =>
+              sourceIdentity(candidate, source) === sourceIdentity(row, source) &&
+              (!candidate.placement.audience.viewers?.length ||
+                (editingFor != null && candidate.placement.audience.viewers.includes(editingFor))),
+          )
+        : undefined;
     setPending({
-      row: keep
+      duplicate: existing ? row : undefined,
+      row: existing
         ? {
-            ...row,
-            id: keep.id,
-            collectionPage: collectionCards ? keep.collectionPage : undefined,
-            look: collectionCards && keep.source.kind !== source.kind ? {} : keep.look,
-            placement:
-              source.kind === FEATURED_BANNER ? withMode(keep.placement, "auto") : keep.placement,
-          }
-        : {
-            ...row,
+            ...existing,
             placement: withMode(
-              row.placement,
-              source.kind === FEATURED_BANNER ? "auto" : "pinned",
-              drawer.at,
+              existing.placement,
+              "pinned",
+              Math.min(
+                drawer.at,
+                draft.rows.filter((row) => row.source.kind !== FEATURED_BANNER).length,
+              ),
             ),
-          },
+          }
+        : keep
+          ? {
+              ...row,
+              id: keep.id,
+              collectionPage: collectionCards ? keep.collectionPage : undefined,
+              look: collectionCards && keep.source.kind !== source.kind ? {} : keep.look,
+              placement:
+                source.kind === FEATURED_BANNER ? withMode(keep.placement, "auto") : keep.placement,
+            }
+          : {
+              ...row,
+              placement: withMode(
+                row.placement,
+                source.kind === FEATURED_BANNER ? "auto" : "pinned",
+                drawer.at,
+              ),
+            },
       beforeId,
       at: drawer.at,
     });
@@ -1080,38 +1234,64 @@ export default function Recommendations() {
   function insertPending(page: RowPage, entry: Pending) {
     const beforeId =
       entry.row.placement.mode === "pinned"
-        ? (page.rows.filter((row) => row.source.kind !== FEATURED_BANNER)[
-            (entry.row.placement.position ?? entry.at) - 1
-          ]?.id ?? null)
+        ? (page.rows.filter(
+            (row) => row.source.kind !== FEATURED_BANNER && row.id !== entry.row.id,
+          )[(entry.row.placement.position ?? entry.at) - 1]?.id ?? null)
         : entry.beforeId;
     return pinRowsInListOrder(insertRow(page, entry.row, beforeId));
   }
   const commitAdd = () => {
     if (!pending || !pendingComplete) return;
-    update((p) => insertPending(p, pending), pending.row.id);
+    update(
+      (p) =>
+        editingFor != null && p.rows.some((row) => row.id === pending.row.id)
+          ? setOverride(p, editingFor, pending.row.id, {
+              placement: pending.row.placement,
+              look: pending.row.look,
+            })
+          : insertPending(p, pending),
+      pending.row.id,
+    );
     closeDrawer();
   };
   const removeStoredRow = (rowId: string) => {
     const row = effective(rowId);
     if (!row) return;
     if (editingFor == null) update((p) => pinRowsInListOrder(removeRow(p, rowId)));
-    else if (row.placement.mode === "hide") {
-      const basePlacement = rowOf(rowId)?.placement;
-      if (basePlacement && basePlacement.mode !== "hide") {
-        update((p) =>
-          JSON.stringify(row.look) === JSON.stringify(rowOf(rowId)?.look)
-            ? clearOverride(p, editingFor, rowId)
-            : setOverride(p, editingFor, rowId, { placement: undefined }),
-        );
-      } else {
-        updateRow({ ...row, placement: withMode(row.placement, "auto") });
-      }
-    } else updateRow({ ...row, placement: withMode(row.placement, "hide") });
+    else
+      update((p) => {
+        const base = p.rows.find((candidate) => candidate.id === rowId);
+        if (!base) return p;
+        const current = effectiveRow(p, base, editingFor);
+        if (row.placement.mode !== "hide")
+          return setOverride(p, editingFor, rowId, {
+            placement: withMode(current.placement, "hide"),
+          });
+        if (base.placement.mode === "hide")
+          return setOverride(p, editingFor, rowId, {
+            placement: withMode(current.placement, "auto"),
+          });
+        return equalValue(current.look, base.look)
+          ? clearOverride(p, editingFor, rowId)
+          : setOverride(p, editingFor, rowId, { placement: undefined });
+      });
   };
   const removeOpen = () => {
     if (drawer?.kind !== "edit") return;
     removeStoredRow(drawer.rowId);
     closeDrawer();
+  };
+  const firstFreePin = (id?: string) => {
+    const positions = new Set(
+      draft?.rows
+        .filter((row) => row.id !== id && row.source.kind !== FEATURED_BANNER)
+        .map((row) => effectiveRow(draft, row, editingFor).placement)
+        .filter((placement) => placement.mode === "pinned")
+        .map((placement) => placement.position),
+    );
+    let position = 1;
+    while (positions.has(position)) position++;
+    return position;
   };
   const pinRow = (d: DisplayRow) => {
     const row = effective(d.row.rowId);
@@ -1119,7 +1299,7 @@ export default function Recommendations() {
     const pinned = row.placement.mode === "pinned";
     updateRow({
       ...row,
-      placement: withMode(row.placement, pinned ? "auto" : "pinned", d.position),
+      placement: withMode(row.placement, pinned ? "auto" : "pinned", firstFreePin(row.id)),
     });
   };
 
@@ -1261,8 +1441,35 @@ export default function Recommendations() {
     if (!draft || !saved || incompleteAudience) return;
     setSaving(true);
     try {
-      const next = await api.putPage(normalizePins(draft));
-      storeDraft(null, saved.key, saved.revision);
+      const scope = saveScope(saved, draft);
+      let submitted = normalizePins(draft);
+      let next: PageDoc;
+      try {
+        next = await api.putPage(submitted, scope);
+      } catch (error) {
+        if (!(error instanceof ApiError) || ![409, 412].includes(error.status)) throw error;
+        const latest = await api.page(draft.key);
+        const rebased = rebasePage(saved, draft, latest.page);
+        if (!rebased) throw error;
+        submitted = normalizePins(rebased);
+        next = await api.putPage(submitted, scope);
+      }
+      if (live.current.pageKey !== draft.key) return;
+      const newest = live.current.draft;
+      const queued = newest && newest !== draft ? rebasePage(draft, newest, next.page) : null;
+      if (newest && newest !== draft && !queued) {
+        setRecovery({ page: newest, base: draft });
+        storeDraft(newest, saved.key, saved.revision);
+        try {
+          localStorage.setItem(draftBaseKey(draft), JSON.stringify(draft));
+        } catch {
+          /* Keep recovery in memory if storage is unavailable. */
+        }
+      } else {
+        storeDraft(null, saved.key, saved.revision);
+      }
+      if (queued) storeDraft(queued, next.page.key, next.page.revision);
+      setOriginalBase(null);
       doc.setData(next);
       void pages.reload();
       setConflict(false);
@@ -1283,7 +1490,7 @@ export default function Recommendations() {
       if (e instanceof ApiError && (e.status === 409 || e.status === 412)) {
         setConflict(true);
         toast.error(t("Someone else saved this page"), {
-          description: t("Your draft is kept. Load their version to start again from it."),
+          description: t("Your draft is still here."),
         });
       } else toast.error(t("Couldn't save the page"), { description: errorMessage(e) });
     } finally {
@@ -1307,15 +1514,42 @@ export default function Recommendations() {
       return;
     if (live.current.draft !== draft) return;
     storeDraft(null, saved.key, saved.revision);
-    setDraft(saved);
+    setOriginalBase(null);
+    setDraft(doc.data?.page ?? saved);
     setPending(null);
     setDrawer(null);
   };
   const loadTheirs = async () => {
-    if (saved) storeDraft(null, saved.key, saved.revision);
-    setConflict(false);
-    setAdopted(undefined);
-    await doc.reload();
+    if (!draft || !saved) return;
+    const accepted = await confirmDialog({
+      title: t("Open the latest version?"),
+      message: (
+        <ul className="list-disc space-y-1 ps-5">
+          {changeList.map((change, index) => (
+            <li key={index}>{change}</li>
+          ))}
+        </ul>
+      ),
+      confirmLabel: t("Keep my draft and open latest"),
+    });
+    if (!accepted || live.current.draft !== draft) return;
+    try {
+      const latest = await api.page(draft.key);
+      if (live.current.draft !== draft) return;
+      setRecovery({ page: draft, base: saved });
+      setOriginalBase(null);
+      setConflict(false);
+      doc.setData(latest);
+      setDraft(latest.page);
+    } catch (error) {
+      toast.error(errorMessage(error));
+    }
+  };
+  const recover = () => {
+    if (!recovery || recovery.page.key !== pageKey) return;
+    setOriginalBase(recovery.base ?? null);
+    setDraft(recovery.page);
+    setConflict(true);
   };
   const [confirmReset, setConfirmReset] = useState(false);
   /** Puts the page's default rows in the draft: Save keeps them, Discard drops them. */
@@ -1402,7 +1636,53 @@ export default function Recommendations() {
   // ---- layout ------------------------------------------------------------------------
   const pageName = summary?.name ?? (pageKey === PAGE_HOME ? t("Home") : t("This page"));
 
-  const changes = draft && saved ? countPageChanges(saved, draft) : 0;
+  const nameOf = (row?: PageRow) =>
+    row?.name || sourceByKind.get(row?.source.kind ?? "")?.title || row?.source.kind || t("Row");
+  const changeList: string[] = [];
+  if (draft && saved) {
+    for (const edit of rowEdits(saved, draft)) {
+      const row = nameOf(edit.row ?? edit.old);
+      changeList.push(
+        !edit.old
+          ? edit.row?.placement.position
+            ? t("Added {row} at #{position}", { row, position: edit.row.placement.position })
+            : t("Added {row}", { row })
+          : !edit.row
+            ? t("Removed {row}", { row })
+            : edit.moved
+              ? t("Moved {row}", { row })
+              : t("Changed {row}", { row }),
+      );
+    }
+    for (const edit of variantEdits(saved, draft)) {
+      const viewer = viewerById.get(edit.viewer);
+      const name = viewer ? viewerName(viewer) : String(edit.viewer);
+      for (const item of edit.rows) {
+        const row = nameOf(draft.rows.find((row) => row.id === item.id));
+        changeList.push(
+          item.row?.placement?.mode === "hide"
+            ? t("Hid {row} for {viewer}", { row, viewer: name })
+            : t("Changed {row} for {viewer}", { row, viewer: name }),
+        );
+      }
+      if (edit.length) changeList.push(t("Changed page length for {viewer}", { viewer: name }));
+      if (edit.onlyFixed)
+        changeList.push(t("Changed row suggestions for {viewer}", { viewer: name }));
+    }
+    for (const key of pageSettingKeys) {
+      if (!equalValue(saved[key], draft[key])) {
+        changeList.push(
+          {
+            length: t("Changed page length"),
+            tuning: t("Changed page tuning"),
+            skipHome: t("Changed whether to skip titles already on Home"),
+            onlyFixed: t("Changed row suggestions"),
+          }[key],
+        );
+      }
+    }
+  }
+  const changes = changeList.length;
   const affected = useMemo(
     () =>
       draft && saved && dirty && !incompleteAudience
@@ -1421,14 +1701,34 @@ export default function Recommendations() {
   const audienceHint = t(
     "“Who sees it” controls one row on the shared page. Edit just for a viewer to change their own version of the page.",
   );
-  const hasNoRatingLimit =
+  const onlyFixed = draft
+    ? (variantFor(draft, editingFor)?.onlyFixed ?? draft.onlyFixed ?? false)
+    : false;
+  const setOnlyFixed = (value: boolean) => {
+    if (editingFor == null) return;
+    update((page) => ({
+      ...page,
+      variants: [
+        ...(page.variants ?? []).filter((variant) => variant.viewer !== editingFor),
+        { ...(variantFor(page, editingFor) ?? { viewer: editingFor, rows: [] }), onlyFixed: value },
+      ],
+    }));
+  };
+  const configuredRating =
     previewViewer &&
-    !(preview?.access?.viewer === previewViewer.id
-      ? preview.access.ageLimit
-      : previewViewer.ageLimit) &&
-    !dismissedLimits.includes(previewViewer.id);
+    (limits[previewViewer.id] ??
+      (preview?.access?.viewer === previewViewer.id
+        ? preview.access.ageLimit
+        : previewViewer.ageLimit));
+  const hasNoRatingLimit =
+    previewViewer && !configuredRating && !dismissedLimits.includes(previewViewer.id);
   const visiblePreview = (preview?.rows ?? []).filter(
-    (row) => !row.ghost && !row.pageFull && !row.emptyReason && row.kind !== FEATURED_BANNER,
+    (row) =>
+      !row.ghost &&
+      row.mode !== "hide" &&
+      !row.pageFull &&
+      !row.emptyReason &&
+      row.kind !== FEATURED_BANNER,
   );
   const pageRows =
     draft?.rows
@@ -1439,14 +1739,21 @@ export default function Recommendations() {
   const previewLength = draft ? effectiveLength(draft, previewAs) : {};
   const previewLimit =
     previewLength.byDevice?.[device] ?? previewLength.rows ?? doc.data?.defaultLength ?? 20;
-  const picked = Math.min(unpinned, Math.max(0, previewLimit - pinned));
+  const picked = onlyFixed ? 0 : Math.min(unpinned, Math.max(0, previewLimit - pinned));
 
   const actions = (
     <div className="flex flex-wrap items-center gap-2">
       {dirty ? (
         <div className="flex flex-wrap items-center gap-2">
           <Badge variant="warning">{t("Unsaved changes · kept if you leave")}</Badge>
-          <span role="status">{tn(changes, "{count} change", "{count} changes")}</span>
+          <Button
+            variant="ghost"
+            size="sm"
+            aria-expanded={changeDetails}
+            onClick={() => setChangeDetails(!changeDetails)}
+          >
+            {tn(changes, "{count} change", "{count} changes")}
+          </Button>
         </div>
       ) : null}
       {dirty && affectedLabel ? (
@@ -1756,7 +2063,7 @@ export default function Recommendations() {
               aria-haspopup="dialog"
               aria-expanded={previewOpen}
             >
-              <Eye size={13} /> {t("Preview")} ·{" "}
+              <Eye size={13} /> {t("Preview as…")} ·{" "}
               {previewViewer ? viewerName(previewViewer) : t("Typical viewer")} ·{" "}
               {deviceLabel(device)} · {at ? formatPreviewAt(at) : t("Now")}{" "}
               <ChevronDown size={13} />
@@ -1840,6 +2147,13 @@ export default function Recommendations() {
       {dirty ? (
         <div className="mt-2 rounded-lg border border-warning/40 bg-warning-subtle px-3 py-2 text-sm">
           {actions}
+          {changeDetails && (
+            <ul className="max-h-40 list-disc overflow-auto ps-5 text-xs">
+              {changeList.map((change, index) => (
+                <li key={index}>{change}</li>
+              ))}
+            </ul>
+          )}
         </div>
       ) : null}
     </div>
@@ -1885,13 +2199,16 @@ export default function Recommendations() {
   const poolGroups = groups.filter((group) => !fixedGroup(group));
   const sections = [
     { groups: fixedGroups, title: t("Fixed rows") },
-    { groups: poolGroups, title: t("Ether’s candidate rows") },
+    { groups: poolGroups, title: t("Rows Ether can show") },
   ];
 
+  const previewNames = new Map(preview?.rows?.map((row) => [row.hubId, row.title]));
   const renderRow = (d: DisplayRow, j: number) => {
     const pr =
       rowOf(d.row.rowId) ?? (pending && pending.row.id === d.row.rowId ? pending.row : undefined);
-    const eff = pr && draft ? effectiveRow(draft, pr, editingFor) : pr;
+    const previewRow = previewPage?.rows.find((row) => row.id === d.row.rowId) ?? pr;
+    const eff =
+      previewRow && previewPage ? effectiveRow(previewPage, previewRow, editingFor) : previewRow;
     const source = pr ? sourceByKind.get(pr.source.kind) : sourceByKind.get(d.row.kind);
     const fresh = Boolean(d.row.rowId && !savedIds.has(d.row.rowId));
     const duplicate = d.row.duplicateOf
@@ -1901,6 +2218,10 @@ export default function Recommendations() {
       : -1;
     const emptyHint =
       previewCountReason(d.row) ??
+      (["only_fixed", "watched", "restricted", "no_in_progress"].includes(d.row.hiddenCode ?? "") ||
+      (d.row.hiddenCode === "duplicate" && d.row.kind === "up-next")
+        ? previewHiddenReason(d.row)
+        : undefined) ??
       (d.row.emptyReason === "no-history" && previewAs == null
         ? t("Typical viewer has no watch history. Pick a real viewer in Preview to see theirs.")
         : d.row.emptyReason === "duplicate"
@@ -1922,6 +2243,16 @@ export default function Recommendations() {
           (d.row.present.surface != null || d.row.kind.startsWith("surface:")) &&
           d.row.emptyReason === "no-titles"
         }
+        previewNames={previewNames}
+        onSkippedSetting={(reason) => {
+          if (reason === "restriction" && previewViewer) {
+            navigate(`/viewers/${previewViewer.id}/limits`);
+          } else if (reason === "home_overlap") openSettings();
+          else if (d.row.rowId && rowOf(d.row.rowId)) {
+            setPending(null);
+            setDrawer({ kind: "edit", rowId: d.row.rowId, focusLook: true });
+          }
+        }}
         pageRow={eff}
 
         compact={compact}
@@ -1966,11 +2297,7 @@ export default function Recommendations() {
     <div>
       <div className="mb-3 flex flex-wrap items-start justify-between gap-2">
         <div className="space-y-1 text-sm text-fg-muted">
-          <p>
-            {t(
-              "Pinned rows have a set spot. Ether can still show unpinned rows in the gaps, based on who is watching.",
-            )}
-          </p>
+          <p>{t("Choose where a row goes, or let Ether choose what fits each viewer.")}</p>
         </div>
         <Button
           variant="outline"
@@ -2011,13 +2338,56 @@ export default function Recommendations() {
           </Button>
         </div>
       ) : null}
+      {recovery?.page.key === pageKey ? (
+        <Button variant="outline" size="sm" className="mb-3" onClick={recover}>
+          {t("Recover draft")}
+        </Button>
+      ) : null}
       <p className="mb-3 text-xs text-fg-muted">{audienceHint}</p>
-      {hasNoRatingLimit ? (
-        <div className="mb-3 flex flex-wrap items-center gap-x-3 gap-y-1 rounded-lg border border-border px-3 py-2 text-xs text-fg-muted">
+      {editingViewer ? (
+        <div className="mb-3 rounded-lg border border-border px-3 py-2 text-sm">
+          <div className="flex items-center justify-between gap-2">
+            <div className="inline-flex items-center gap-2">
+              <Switch
+                id="recommendations-allow-suggestions"
+                checked={!onlyFixed}
+                onChange={(event) => setOnlyFixed(!event.currentTarget.checked)}
+              />
+              <label htmlFor="recommendations-allow-suggestions">{t("Let Ether add rows")}</label>
+            </div>
+            <span>
+              {t("Content rating limit")} · {configuredRating || t("Unrestricted")}
+            </span>
+          </div>
+          {onlyFixed && preview ? (
+            <p className="mt-2 text-fg-muted">
+              {t("{viewer} will only see: {rows}", {
+                viewer: viewerName(editingViewer),
+                rows:
+                  new Intl.ListFormat(locale).format(visiblePreview.map((row) => row.title)) ||
+                  t("No rows"),
+              })}
+            </p>
+          ) : null}
+        </div>
+      ) : null}
+      {(hasNoRatingLimit || (editingViewer && !configuredRating && !editingViewer.isOwner)) &&
+      previewViewer ? (
+        <div
+          className={cn(
+            "mb-3 flex flex-wrap items-center gap-x-3 gap-y-1 rounded-lg border px-3 py-2 text-xs text-fg-muted",
+            editingViewer ? "border-warning/40 bg-warning-subtle" : "border-border",
+          )}
+        >
           <span>
-            {t("Home rows don’t limit what {viewer} can browse.", {
-              viewer: viewerName(previewViewer),
-            })}
+            {editingViewer && !editingViewer.isOwner
+              ? t("{viewer} can still browse everything, including R-rated titles.", {
+                  viewer: viewerName(editingViewer),
+                })
+              : t("Rows on {page} don’t limit what {viewer} can browse.", {
+                  page: pageName,
+                  viewer: viewerName(previewViewer),
+                })}
           </span>
           <Link
             to={`/viewers/${previewViewer.id}/limits`}
@@ -2025,6 +2395,41 @@ export default function Recommendations() {
           >
             {t("Set Parental controls →")}
           </Link>
+          {editingViewer && !editingViewer.isOwner ? (
+            <div className="w-full">
+              <RatingLimitRow
+                value={ratingDraft?.viewer === editingViewer.id ? ratingDraft.value : ""}
+                onChange={(value) => setRatingDraft({ viewer: editingViewer.id, value })}
+              />
+              <Button
+                size="sm"
+                disabled={
+                  savingRating || !ratingDraft?.value || ratingDraft.viewer !== editingViewer.id
+                }
+                onClick={async () => {
+                  if (!ratingDraft || ratingDraft.viewer !== editingViewer.id) return;
+                  setSavingRating(true);
+                  try {
+                    const updated = await api.updateUser(editingViewer.id, {
+                      maxContentRating: ratingDraft.value,
+                    });
+                    setLimits((current) => ({
+                      ...current,
+                      [editingViewer.id]: updated?.maxContentRating ?? ratingDraft.value,
+                    }));
+                    setPreviewRefresh((revision) => revision + 1);
+                    toast.success(t("Rating limit saved"));
+                  } catch (error) {
+                    toast.error(errorMessage(error));
+                  } finally {
+                    setSavingRating(false);
+                  }
+                }}
+              >
+                {t("Set a content rating limit")}
+              </Button>
+            </div>
+          ) : null}
           <Button
             variant="ghost"
             size="sm"
@@ -2077,11 +2482,20 @@ export default function Recommendations() {
           <summary className="cursor-pointer text-sm font-medium">
             {t("What {viewer} sees", { viewer: viewerName(previewViewer) })}
           </summary>
-          <ol className="mt-2 list-decimal space-y-1 ps-5 text-sm text-fg-muted">
-            {visiblePreview.map((row) => (
-              <li key={row.hubId}>{previewRowName(row, sourceByKind.get(row.kind)?.title)}</li>
+          <div className="mt-3 max-h-[34rem] space-y-4 overflow-auto rounded-xl border-4 border-border bg-bg p-3">
+            <p className="text-xs font-medium text-fg-muted">
+              {deviceLabel(device)} · {pageName}
+            </p>
+            {visiblePreview.map((row, index) => (
+              <section key={row.hubId} className="min-w-0">
+                <h3 className="mb-1 text-sm font-semibold">
+                  <span className="me-2 text-fg-muted">{index + 1}.</span>
+                  {previewRowName(row, sourceByKind.get(row.kind)?.title)}
+                </h3>
+                <RowBody row={row} showRating={Boolean(preview.access)} />
+              </section>
             ))}
-          </ol>
+          </div>
         </details>
       ) : null}
       {previewError ? (
@@ -2161,10 +2575,11 @@ export default function Recommendations() {
               </section>
             ))}
           <p className="mt-3 text-sm font-medium text-fg">
-            {t(
-              "Each viewer can see {pinned} pinned rows with titles, plus up to {picked} rows Ether picks for them from {unpinned} unpinned rows.",
-              { pinned, picked, unpinned },
-            )}
+            {t("Viewers get {fixed}, plus up to {suggested} that Ether picks from {available}.", {
+              fixed: tn(pinned, "{count} fixed row with titles", "{count} fixed rows with titles"),
+              suggested: tn(picked, "{count} row", "{count} rows"),
+              available: tn(unpinned, "{count} other row", "{count} other rows"),
+            })}
           </p>
           <div className="mt-3 flex flex-wrap items-center justify-between gap-3 border-t border-border pt-3">
             <label className="flex flex-wrap items-center gap-2 text-sm text-fg-muted">
@@ -2278,18 +2693,31 @@ export default function Recommendations() {
           viewers: viewers ?? [],
           editingFor: editingViewer,
           rows: draft?.rows,
-          position:
-            drawer?.kind === "add"
-              ? drawer.at
-              : (draft?.rows
-                  .filter((row) => row.source.kind !== FEATURED_BANNER)
-                  .findIndex((row) => row.id === editingRowId) ?? -1) + 1,
+          position: drawer?.kind === "add" ? drawer.at : firstFreePin(editingRowId),
           preview: { ...previewContext, page: previewPage ?? undefined },
         }}
         onClose={closeDrawer}
         onPick={pickSource}
         onChange={updateRow}
         onAdd={commitAdd}
+        movingExisting={Boolean(pending?.duplicate)}
+        onAddCopy={
+          pending?.duplicate
+            ? () =>
+                setPending({
+                  ...pending,
+                  row: {
+                    ...pending.duplicate!,
+                    placement: withMode(
+                      pending.duplicate!.placement,
+                      "pinned",
+                      pending.row.placement.position ?? pending.at,
+                    ),
+                  },
+                  duplicate: undefined,
+                })
+            : undefined
+        }
         onRemove={removeOpen}
         onChangeSource={changeSource}
         onTab={(tab) => drawer && setDrawer({ ...drawer, tab })}
@@ -2323,31 +2751,34 @@ function appsLine(
   });
 }
 
-/** Count affected rows and settings relative to the saved page. */
-function countPageChanges(saved: RowPage, draft: RowPage): number {
-  const { rows: before, variants: beforeVariants, ...beforeSettings } = saved;
-  const { rows: after, variants: afterVariants, ...afterSettings } = draft;
-  const countDifferences = <K, V>(a: Map<K, V>, b: Map<K, V>) =>
-    [...new Set([...a.keys(), ...b.keys()])].filter(
-      (key) => JSON.stringify(a.get(key) ?? null) !== JSON.stringify(b.get(key) ?? null),
-    ).length;
-  const rows = (entries: PageRow[]) => new Map(entries.map((row, index) => [row.id, [row, index]]));
-  const variants = (entries: RowPage["variants"]) =>
-    new Map<string, unknown>(
-      entries?.flatMap(({ viewer, rows, length }) => [
-        [`${viewer}:length`, length] as const,
-        ...rows.map((row) => [`${viewer}:row:${row.row}`, row] as const),
-      ]),
-    );
-  return Math.max(
-    1,
-    countDifferences(rows(before), rows(after)) +
-      countDifferences(variants(beforeVariants), variants(afterVariants)) +
-      countDifferences(
-        new Map(Object.entries(beforeSettings)),
-        new Map(Object.entries(afterSettings)),
-      ),
-  );
+function draftBaseKey(page: RowPage): string {
+  return `ether.recommendations.base:${page.key}@${page.revision}`;
+}
+
+function readDraftBase(page: RowPage): RowPage | undefined {
+  try {
+    return JSON.parse(localStorage.getItem(draftBaseKey(page)) ?? "null") ?? undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function sourceIdentity(row: PageRow, source: PageSource): string {
+  const { kind, collectionId, params } = row.source;
+  const collection = collectionId ?? (kind === "collection" ? params?.collection : undefined);
+  return collection
+    ? `collection:${collection}`
+    : JSON.stringify([
+        kind,
+        Object.entries(params ?? {})
+          .filter(
+            ([key, value]) =>
+              key !== "count" &&
+              value &&
+              value !== source.params?.find((param) => param.key === key)?.default,
+          )
+          .sort(),
+      ]);
 }
 
 const rotatingSources = new Set([
@@ -2382,6 +2813,7 @@ function pageForViewer(page: RowPage, viewer: number): RowPage {
   return {
     ...pinRowsInListOrder({ ...page, rows }),
     length: variantFor(page, viewer)?.length ?? page.length,
+    onlyFixed: variantFor(page, viewer)?.onlyFixed ?? page.onlyFixed,
     variants: undefined,
   };
 }

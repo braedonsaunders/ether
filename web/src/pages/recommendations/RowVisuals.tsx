@@ -5,7 +5,7 @@ import { Badge, cn } from "@braedonsaunders/appkit-ui";
 import { Pin, Puzzle, Sparkles } from "lucide-react";
 import { Artwork } from "../../components/Artwork";
 import { PosterCard, PosterGrid } from "../../components/Poster";
-import { t } from "../../i18n";
+import { t, tn } from "../../i18n";
 import type { TitleCard } from "../../lib/contract";
 import type { PlacementMode, PreviewRow, RowCard, RowStyle } from "../../lib/pages";
 
@@ -14,7 +14,9 @@ export function previewCountReason(row: PreviewRow): string | undefined {
     return t("Home already shows every title in this row ({count}).", { count: row.emptyCount });
   }
   if (row.emptyReason === "minimum-size" && row.emptyCount != null && row.minimumCount != null) {
-    return t(
+    return tn(
+      row.emptyCount,
+      "This row has {count} title and needs {minimum}. Give it a fixed spot to show it anyway.",
       "This row has {count} titles and needs {minimum}. Give it a fixed spot to show it anyway.",
       {
         count: row.emptyCount,
@@ -398,4 +400,25 @@ export function RowGrid({
       }
     />
   );
+}
+
+export function previewHiddenReason(row: PreviewRow): string | undefined {
+  switch (row.hiddenCode) {
+    case "only_fixed":
+      return t("Only fixed rows are shown");
+    case "watched":
+      return t("Already watched");
+    case "restricted":
+      return t("Hidden by this viewer’s limits");
+    case "no_in_progress":
+      return t("No next episodes are ready");
+    case "duplicate":
+      if (
+        row.kind === "up-next" &&
+        row.skippedTitles?.some((item) => item.reason === "earlier_row")
+      ) {
+        return t("These shows already appear in Continue Watching");
+      }
+  }
+  return row.hiddenReason;
 }

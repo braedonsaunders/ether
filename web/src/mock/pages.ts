@@ -822,6 +822,14 @@ export function createPagesMock(deps: Deps) {
           items: [],
         });
       };
+      if (
+        (variant?.onlyFixed ?? page.onlyFixed) &&
+        pl.mode === "auto" &&
+        r.source.kind !== "featured-banner"
+      ) {
+        ghost("Only fixed rows are shown");
+        continue;
+      }
       if (pl.mode === "hide") {
         ghost("Hidden for this viewer");
         continue;
@@ -986,19 +994,25 @@ export function createPagesMock(deps: Deps) {
           (row.source.kind === "collection" ? row.source.params?.collection : undefined),
       ]),
     );
-    const seenCollections = new Map<string, string>();
+    const seenCollections = new Map<string, PreviewRow>();
     for (const row of rows) {
       if (!row.rowId || row.ghost || row.pageFull || !row.items?.length) continue;
       const collection = collectionRows.get(row.rowId);
       if (!collection) continue;
       const key = JSON.stringify([collection, row.library]);
       const duplicateOf = seenCollections.get(key);
-      if (duplicateOf) {
+      if (duplicateOf && !row.look.keepWhole) {
+        row.skippedTitles = duplicateOf.items?.map((item) => ({
+          ratingKey: item.key,
+          title: item.title,
+          reason: "earlier_row",
+          earlierRowHubId: duplicateOf.hubId,
+        }));
         row.items = [];
         row.ghost = true;
         row.emptyReason = "duplicate";
-        row.duplicateOf = duplicateOf;
-      } else seenCollections.set(key, row.rowId);
+        row.duplicateOf = duplicateOf.rowId;
+      } else if (!duplicateOf) seenCollections.set(key, row);
     }
     const counted = rows.filter(
       (r) => !r.ghost && !r.pageFull && !r.present.surface && r.kind !== "featured-banner",

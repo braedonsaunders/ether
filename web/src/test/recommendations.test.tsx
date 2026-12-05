@@ -105,6 +105,10 @@ describe("Recommendations designer", () => {
     expect(
       await within(drawer).findByRole("region", { name: "Libraries" }, WAIT),
     ).toBeInTheDocument();
+    expect(
+      within(drawer).getByRole("button", { name: "Move the existing row here" }),
+    ).toBeInTheDocument();
+    fireEvent.click(within(drawer).getByRole("button", { name: "Add another copy" }));
     // The new rows preview in place, outlined as new, before anything is added.
     await waitFor(
       () => expect(screen.getByRole("region", { name: "#3: Top rated" })).toBeInTheDocument(),
@@ -113,8 +117,13 @@ describe("Recommendations designer", () => {
     expect(
       within(screen.getByRole("region", { name: "#3: Top rated" })).getByText("New · in the draft"),
     ).toBeInTheDocument();
-    const previewed = lastPreview(fake).page!;
-    const added = previewed.rows.find((r) => r.source.kind === "top-rated" && !r.name)!;
+    const added = await waitFor(() => {
+      const row = lastPreview(fake).page?.rows.find(
+        (r) => r.source.kind === "top-rated" && !r.name,
+      );
+      expect(row).toBeDefined();
+      return row!;
+    }, WAIT);
     expect(added.placement).toMatchObject({ mode: "pinned", position: 3 });
     expect(added.scope.perLibrary).toBeFalsy();
     expect(added.id).toMatch(/^r[a-z0-9]{8}$/);
@@ -132,7 +141,7 @@ describe("Recommendations designer", () => {
     );
   });
 
-  it("pins in the current slot and moves only when the typed position is committed", async () => {
+  it("uses the next free fixed slot and moves only when the typed position is committed", async () => {
     await home();
     const banner = screen.getByRole("region", { name: "Featured banner" });
     const shelf = screen.getByRole("region", { name: "Edge of Your Seat" });
@@ -141,7 +150,7 @@ describe("Recommendations designer", () => {
     const drawer = within(await screen.findByRole("dialog", {}, WAIT));
     fireEvent.click(drawer.getByRole("radio", { name: "Fixed spot" }));
     const position = drawer.getByRole("spinbutton", { name: "Position" });
-    expect(position).toHaveValue("8");
+    expect(position).toHaveValue("5");
     const before = peekDraft("home")!.rows;
     fireEvent.change(position, { target: { value: "2" } });
     expect(peekDraft("home")!.rows).toEqual(before);
@@ -150,7 +159,7 @@ describe("Recommendations designer", () => {
     expect(before[0]?.source.kind).toBe(FEATURED_BANNER);
     expect(after[0]).toEqual(before[0]);
     const shelves = before.filter((row) => row.source.kind !== FEATURED_BANNER);
-    const moved = shelves[7]!;
+    const moved = shelves.find((row) => row.source.kind === "collection")!;
     expect(after[2]).toMatchObject({ id: moved.id, placement: { mode: "pinned", position: 2 } });
     const orderAndMode = (rows: PageRow[]) =>
       rows.filter((row) => row.id !== moved.id).map((row) => [row.id, row.placement.mode]);
@@ -212,21 +221,55 @@ describe("Recommendations designer", () => {
     const { fake } = await home();
     fireEvent.click(screen.getByRole("button", { name: "Remove Continue Watching" }));
     await screen.findByText("Unsaved changes · kept if you leave", {}, WAIT);
-    // Another owner saves first.
+    // Another owner edits the same row first.
+    const savedBefore = (await fake
+      .fetch("/ether/api/pages/home")
+      .then((response) => response.json())) as PageDoc;
     await fake.fetch("/ether/api/pages/home", {
       method: "PUT",
       headers: { "If-Match": "0" },
       body: JSON.stringify({
-        key: "home",
-        length: {},
-        rows: [],
-        revision: 0,
+        ...savedBefore.page,
+        rows: savedBefore.page.rows.map((row) =>
+          row.source.kind === "continue" ? { ...row, name: "Their change" } : row,
+        ),
       }),
     });
     fireEvent.click(screen.getByRole("button", { name: /Save page/ }));
     expect(
       await screen.findByText(/Someone else saved this page while you were editing/, {}, WAIT),
     ).toBeInTheDocument();
+  });
+
+  it("reapplies a viewer hide after an unrelated shared save", async () => {
+    const { fake } = renderApp("/recommendations?editing=2");
+    const hide = await screen.findByRole(
+      "button",
+      { name: "Hide Continue Watching for Sam Rivera" },
+      WAIT,
+    );
+    fireEvent.click(hide);
+    const current = (await fake
+      .fetch("/ether/api/pages/home")
+      .then((response) => response.json())) as PageDoc;
+    await fake.fetch("/ether/api/pages/home", {
+      method: "PUT",
+      headers: { "If-Match": String(current.page.revision) },
+      body: JSON.stringify({ ...current.page, length: { rows: 12 } }),
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save page" }));
+    await waitFor(() => expect(peekDraft("home")).toBeNull(), WAIT);
+    const latest = (await fake
+      .fetch("/ether/api/pages/home")
+      .then((response) => response.json())) as PageDoc;
+    expect(latest.page.length.rows).toBe(12);
+    const row = latest.page.rows.find((row) => row.source.kind === "continue")!;
+    expect(latest.page.variants?.find((variant) => variant.viewer === 2)?.rows).toContainEqual(
+      expect.objectContaining({
+        row: row.id,
+        placement: expect.objectContaining({ mode: "hide" }),
+      }),
+    );
   });
 
   it("previews as a child: the access strip and rows hidden for them", async () => {

@@ -807,8 +807,8 @@ export const api = {
   pages: () => apiFetch<PageSummary[]>("/pages"),
   page: (key: PageKey, signal?: AbortSignal) => apiFetch<PageDoc>(`${pagePath(key)}`, { signal }),
   /** Saves the whole page; the server answers 409 when someone else saved it first. */
-  putPage: (page: RowPage) =>
-    apiFetch<PageDoc>(pagePath(page.key), {
+  putPage: (page: RowPage, variant?: number) =>
+    apiFetch<PageDoc>(`${pagePath(page.key)}${qs({ variant })}`, {
       method: "PUT",
       body: JSON.stringify(page),
       headers: { "If-Match": String(page.revision) },
