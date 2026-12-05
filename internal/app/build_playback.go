@@ -111,6 +111,7 @@ func (a *App) buildPlayback(ctx context.Context, cfg config.Config) error {
 			}
 			return meta.Path, meta.Size, true
 		},
+		ExternalMediaInfo: a.newRemuxDB().Lookup,
 		ContentIDOf: func(releaseID string) string {
 			if a.resolver == nil {
 				return ""

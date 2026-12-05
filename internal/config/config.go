@@ -82,6 +82,7 @@ type Config struct {
 	Spike       Spike       `json:"spike"`
 	Downloads   Downloads   `json:"downloads"`
 	Markers     Markers     `json:"markers"`
+	RemuxDB     RemuxDB     `json:"remuxdb"`
 	Personalize Personalize `json:"personalize"`
 	Extras      Extras      `json:"extras"`
 	Debrid      Debrid      `json:"debrid"`
