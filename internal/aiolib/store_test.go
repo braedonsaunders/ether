@@ -123,7 +123,6 @@ func monitoredSet(eps []EpisodeMonitor) map[[2]int]bool {
 		if e.Monitored {
 			out[[2]int{e.Season, e.Episode}] = true
 		}
-	}
 	return out
 }
 
@@ -533,8 +532,8 @@ func TestMigrationTranslatesToPostgres(t *testing.T) {
 			t.Fatalf("table %s missing from translated DDL", table)
 		}
 	}
-	if v := store.KnownMigrations()["aio_library"]; v != 1 {
-		t.Fatalf("aio_library registered at version %d, want 1", v)
+	if v := store.KnownMigrations()["aio_library"]; v != 2 {
+		t.Fatalf("aio_library registered at version %d, want 2", v)
 	}
 }
 
