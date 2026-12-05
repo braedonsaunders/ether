@@ -602,7 +602,10 @@ func (s *Session) startRunWithDemandLocked(ctx context.Context, seg int, bigProb
 	if spec.Decision.VideoCodec == s.qsvCodec && spec.Rate.Quality == s.qsvQuality {
 		spec.QSVMode = s.qsvMode
 	}
-	s.normalizeNegativeDTS = false
+	// Live reconnects continue under the init produced by the first run.
+	if !s.liveInput {
+		s.normalizeNegativeDTS = false
+	}
 	s.silenceAudio = false
 	if s.softSubtitleStream != nil && s.softSubtitleInputIndex >= 0 {
 		spec.SoftSubtitleIndex = s.softSubtitleInputIndex
@@ -745,7 +748,12 @@ func (s *Session) startRunWithDemandLocked(ctx context.Context, seg int, bigProb
 		planEnd:     rp.planEnd,
 		track:       s.wantTrack,
 	}
-	if err := graphFailure(spec); err != nil {
+	// Upstream builds can have scale_vt as their only tone-map route. Give
+	// the existing decode capability cache the same bounded wait as argv
+	// construction before rejecting a cold VideoToolbox graph.
+	preflight := spec
+	preflight.waitDecode = spec.Accel.Name == AccelVideoToolbox && spec.Decision.ToneMap
+	if err := graphFailure(preflight); err != nil {
 		return s.reportGraphLocked(err)
 	}
 	if spec.AdaptiveHLS && spec.Decision.EncodesVideo(s.info) && spec.Decision.VideoCodec == "hevc" {

@@ -22,7 +22,7 @@ type runSpec struct {
 	ArchiveTrim       time.Duration
 	ArchiveRetuned    bool
 	MeasuredArchive   bool
-	waitDecode        bool // only argv construction may spend the bounded admission budget
+	waitDecode        bool // encoder startup may spend the bounded admission budget
 	SoftwareDecode    bool // keep hardware encode after a decoder init failure
 	HealTimestamps    bool
 	CopyOrigin        bool // retain audio from the measured video presentation origin

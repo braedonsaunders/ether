@@ -701,6 +701,9 @@ func (s *Session) finish(r *run) {
 	}
 	log := s.log.With("run", r.seq)
 	if s.liveInput && s.cur == r {
+		if s.retryNegativeFMP4DecodeTimeLocked(r, err) {
+			return
+		}
 		if err != nil && s.retryMissingLiveAudioLocked(r) {
 			return
 		}
@@ -814,17 +817,8 @@ func (s *Session) finish(r *run) {
 		s.notifyInputFailureLocked(r)
 		return
 	}
-	// Normalization changes the output clock. Retry only before an init has
-	// been published in this scope; an established player clock must not move.
-	if errors.Is(err, errNegativeFMP4DecodeTime) && r.produced == 0 && !r.spec.NormalizeNegativeDTS {
-		_, retained := s.clockLocked(r, runTrack(s, r))
-		if retained == nil {
-			s.normalizeNegativeDTS = true
-			if retryErr := s.startRunForLocked(r.startSeg, r.spec.BigProbe, "negative fMP4 decode time"); retryErr != nil {
-				s.failErr = retryErr
-			}
-			return
-		}
+	if s.retryNegativeFMP4DecodeTimeLocked(r, err) {
+		return
 	}
 	if r.stalled && !s.inputFailed && s.takeStallRetry(time.Now()) {
 		if startErr := s.startRunForLocked(r.next(), false, "stalled encoder recovery"); startErr == nil {
@@ -1068,6 +1062,22 @@ func (b *restartBudget) take(now time.Time, limit int, window time.Duration) boo
 // required before invoking this shared encoder transition.
 func (s *Session) continueAfterExitLocked(r *run, reason string) error {
 	return s.startRunForLocked(r.next(), false, reason)
+}
+
+// Normalization changes the output clock. Retry once before publishing the
+// init for this scope so an established player clock stays fixed.
+func (s *Session) retryNegativeFMP4DecodeTimeLocked(r *run, err error) bool {
+	if !errors.Is(err, errNegativeFMP4DecodeTime) || r.produced != 0 || r.spec.NormalizeNegativeDTS {
+		return false
+	}
+	if _, retained := s.clockLocked(r, runTrack(s, r)); retained != nil {
+		return false
+	}
+	s.normalizeNegativeDTS = true
+	if retryErr := s.startRunForLocked(r.startSeg, r.spec.BigProbe, "negative fMP4 decode time"); retryErr != nil {
+		s.failErr = fmt.Errorf("retry after %w: %w", err, retryErr)
+	}
+	return true
 }
 
 // recoverLiveLocked reconnects an active live HLS session at the next
