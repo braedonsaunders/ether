@@ -6,14 +6,18 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path"
 	"slices"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/debrid"
+	"github.com/braedonsaunders/ether/internal/newznab"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
 	"github.com/braedonsaunders/ether/internal/store"
+	"github.com/braedonsaunders/ether/internal/vault"
 )
 
 // Owner pins
@@ -70,6 +74,151 @@ type Pin struct {
 
 func pinnableKey(k core.RatingKey) bool {
 	return k.Valid() && (k.Kind() == core.KindMovie || k.Kind() == core.KindEpisode)
+}
+
+// infoHashRelease builds a torrent release from a normalized 40-char hex or
+// 32-char base32 BitTorrent v1 info hash without making any network call. No
+// URL, magnet or tracker is ever read from caller input; Ether constructs a
+// bare magnet from the hash alone.
+func (s *Service) infoHashRelease(ctx context.Context, key core.RatingKey, t *core.Title, rawHash, rawName string) (core.Release, bool) {
+	hash := newznab.NormalizeInfoHash(rawHash)
+	if hash == "" {
+		return core.Release{}, false
+	}
+	name := strings.TrimSpace(rawName)
+	var size int64
+	if name == "" && s != nil && s.vault != nil {
+		if e, err := s.vault.Entry(ctx, vault.TorrentKey(hash)); err == nil && e.Name != "" && newznab.NormalizeInfoHash(e.Name) == "" {
+			name = e.Name
+			if key.Kind() != core.KindEpisode {
+				size = e.Size
+			}
+		}
+	}
+	var info core.ReleaseInfo
+	if name != "" && newznab.NormalizeInfoHash(name) == "" {
+		info = releaseparse.Parse(name)
+	} else {
+		name = hash
+	}
+	baseID := "btih:" + hash
+	rel := core.Release{
+		ID:        baseID,
+		GUID:      "urn:btih:" + hash,
+		Indexer:   "Info hash",
+		Protocol:  core.ProtocolTorrent,
+		InfoHash:  hash,
+		MagnetURL: newznab.BareMagnet(hash),
+		Name:      name,
+		Size:      size,
+		Info:      info,
+	}
+	targetTitle := t
+	if targetTitle == nil && key.Kind() == core.KindEpisode {
+		targetTitle = &core.Title{
+			Key:     key,
+			Type:    core.TypeEpisode,
+			Season:  key.Season(),
+			Episode: key.Episode(),
+		}
+	}
+	if targetTitle != nil && s != nil {
+		sreq := s.cachedSearchRequest(targetTitle)
+		rel = withTarget(rel, sreq)
+		if key.Kind() == core.KindEpisode {
+			var target core.ReleaseTarget
+			if rel.Target != nil {
+				target = *rel.Target
+			} else {
+				target = core.ReleaseTarget{Season: sreq.Season, Episode: sreq.Episode}
+			}
+			target.PackID = baseID
+			rel.Target = &target
+			rel.ID = core.TargetReleaseID(baseID, target)
+		}
+	}
+	return rel, true
+}
+
+// learnPinnedReleaseFile fills size, file name, and (when the pin only had a
+// bare info hash) the release name and parsed info once a debrid payload is
+// resolved during playback or an on-demand health check.
+func (s *Service) learnPinnedReleaseFile(ctx context.Context, rel core.Release, payload []byte) core.Release {
+	p, err := debrid.DecodePayload(payload)
+	if err != nil {
+		return rel
+	}
+	if rel.Size <= 0 && p.Size > 0 {
+		rel.Size = p.Size
+	}
+	fileName := p.Name()
+	if fileName == "." || fileName == "/" {
+		fileName = ""
+	}
+	if rel.FileName == "" && fileName != "" {
+		rel.FileName = fileName
+	}
+	if newznab.NormalizeInfoHash(rel.Name) != "" && fileName != "" {
+		stem := strings.TrimSuffix(fileName, path.Ext(fileName))
+		if stem != "" && newznab.NormalizeInfoHash(stem) == "" {
+			rel.Name = stem
+			rel.Info = releaseparse.Parse(stem)
+		}
+	}
+	if s == nil || rel.ID == "" {
+		return rel
+	}
+	type pinUpdate struct {
+		key core.RatingKey
+		rel core.Release
+	}
+	var updates []pinUpdate
+	s.con.mu.Lock()
+	for _, k := range s.con.pinsByRelease[rel.ID] {
+		pin, ok := s.con.pins[k]
+		if !ok || pin.Release.ID != rel.ID {
+			continue
+		}
+		changed := false
+		if pin.Release.Size <= 0 && rel.Size > 0 {
+			pin.Release.Size = rel.Size
+			changed = true
+		}
+		if pin.Release.FileName == "" && rel.FileName != "" {
+			pin.Release.FileName = rel.FileName
+			changed = true
+		}
+		if newznab.NormalizeInfoHash(pin.Release.Name) != "" && newznab.NormalizeInfoHash(rel.Name) == "" {
+			pin.Release.Name = rel.Name
+			pin.Release.Info = rel.Info
+			changed = true
+		}
+		if changed {
+			s.con.pins[k] = pin
+			updates = append(updates, pinUpdate{key: k, rel: pin.Release})
+		}
+	}
+	s.con.mu.Unlock()
+	if len(updates) > 0 && s.db != nil && ctx.Value(speculativeHealthKey{}) == nil {
+		relID := rel.ID
+		s.persistBookkeeping(ctx, func(ctx context.Context) {
+			if s.db == nil {
+				return
+			}
+			for _, u := range updates {
+				raw, err := json.Marshal(u.rel)
+				if err != nil {
+					continue
+				}
+				if _, err := s.db.ExecContext(ctx,
+					`UPDATE resolver_pins SET release_json=? WHERE rating_key=? AND release_id=?`,
+					string(raw), int64(u.key), relID); err == nil {
+					s.notifyPin(u.key)
+				}
+			}
+		})
+	}
+	return rel
 }
 
 // Pin pins rel to a movie or episode, replacing any earlier pin. The full
@@ -468,7 +617,7 @@ func withRelease(results []core.Release, rel core.Release) []core.Release {
 			return results
 		}
 	}
-	if rel.Info.Title == "" && rel.Info.Height == 0 && rel.Info.Source == core.SourceUnknown {
+	if rel.Info.Title == "" && rel.Info.Height == 0 && rel.Info.Source == core.SourceUnknown && newznab.NormalizeInfoHash(rel.Name) == "" {
 		rel.Info = releaseparse.Parse(rel.Name)
 	}
 	return append(results, rel)

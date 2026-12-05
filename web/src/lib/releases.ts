@@ -29,6 +29,7 @@ export interface Release {
   id: string;
   guid?: string;
   indexer: string;
+  infoHash?: string;
   name: string;
   size: number;
   pubDate: string;
@@ -97,6 +98,9 @@ export interface Pin {
   upkeepStatus?: PinUpkeep;
   upkeepCheckedAt?: string;
 }
+
+export type PinBatchItem =
+  { key: string; releaseId: string } | { key: string; infoHash: string; name?: string };
 
 export interface ConsoleSearch {
   titleKey: string;
@@ -418,7 +422,19 @@ export const releaseConsole = {
     (await apiFetch<{ pins: Pin[] | null }>(`${base}/pins`, { signal })).pins ?? [],
   pin: (key: string, releaseId: string, note: string, fallback = false) =>
     post<Pin>("/pins", { key, releaseId, note, fallback }),
-  pinBatch: async (pins: { key: string; releaseId: string }[], note: string, fallback = false) =>
+  pinByHash: (
+    key: string,
+    infoHash: string,
+    opts: { name?: string; note?: string; fallback?: boolean } = {},
+  ) =>
+    post<Pin>("/pins", {
+      key,
+      infoHash: infoHash.trim(),
+      ...(opts.name?.trim() ? { name: opts.name.trim() } : {}),
+      note: opts.note ?? "",
+      fallback: opts.fallback ?? false,
+    }),
+  pinBatch: async (pins: PinBatchItem[], note: string, fallback = false) =>
     (await post<{ pins: Pin[] | null }>("/pins/batch", { pins, note, fallback })).pins ?? [],
   unpin: (key: string) => del(`/pins/${encodeURIComponent(key)}`),
   blocklist: async (
@@ -482,6 +498,40 @@ export const releaseConsole = {
   /** Run the automatic guide sync once and return what it changed. */
   syncQuality: () => post<QualitySyncReport>("/quality/sync", {}),
 };
+
+const BASE32_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+
+/**
+ * Normalize a 40-char hex or 32-char base32 BitTorrent v1 info hash to
+ * lower-case 40-char hex; returns "" for anything else (including URLs/magnets).
+ */
+export function normalizeInfoHash(raw: string): string {
+  const s = raw.trim();
+  if (/^[0-9a-fA-F]{40}$/.test(s)) return s.toLowerCase();
+  if (!/^[A-Za-z2-7]{32}$/.test(s)) return "";
+  const upper = s.toUpperCase();
+  let bits = 0;
+  let value = 0;
+  let hex = "";
+  for (let i = 0; i < upper.length; i++) {
+    const idx = BASE32_ALPHABET.indexOf(upper[i]!);
+    if (idx < 0) return "";
+    value = (value << 5) | idx;
+    bits += 5;
+    if (bits >= 8) {
+      bits -= 8;
+      hex += ((value >> bits) & 0xff).toString(16).padStart(2, "0");
+    }
+  }
+  return hex.length === 40 ? hex : "";
+}
+
+/** Whether parsed release info has known video/audio quality details. */
+export function hasReleaseQuality(info: ReleaseInfo | undefined): boolean {
+  return Boolean(
+    info && ((info.height ?? 0) > 0 || info.source || info.videoCodec || info.audioCodec),
+  );
+}
 
 /** "WEB-DL 1080p" for an imported quality gate such as "webdl-1080"; DVD has no resolution. */
 export function qualityGateLabel(gate: string): string {

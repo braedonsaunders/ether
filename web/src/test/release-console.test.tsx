@@ -83,6 +83,50 @@ describe("Release search", () => {
     );
   });
 
+  it("pins a release by info hash and reports when a check cannot find it", async () => {
+    const { fake } = renderApp("/releases/pinned");
+    const movie = fake.catalog.filter((t) => t.type === "movie")[3]!;
+    await pickTitle(movie.title);
+    await screen.findByText("Plays first", {}, WAIT);
+
+    fireEvent.click(screen.getByRole("button", { name: "Pin by info hash" }));
+    const drawer = await screen.findByRole("dialog", { name: "Pin by info hash" });
+    const saveBtn = within(drawer).getByRole("button", { name: "Pin release" });
+    expect(saveBtn).toBeDisabled();
+
+    fireEvent.change(within(drawer).getByLabelText("Info hash"), {
+      target: { value: "https://example.com/bad.torrent" },
+    });
+    expect(saveBtn).toBeDisabled();
+
+    const hash = "deadbeef0123456789abcdef0123456789abcdef";
+    fireEvent.change(within(drawer).getByLabelText("Info hash"), { target: { value: hash } });
+    fireEvent.change(within(drawer).getByLabelText("Release name"), {
+      target: { value: "Held.Movie.2024.2160p.WEB-DL" },
+    });
+    expect(saveBtn).toBeEnabled();
+    fireEvent.click(saveBtn);
+
+    await waitFor(() => expect(calls(fake, "POST", "/releases/pins")).toHaveLength(1));
+    expect(calls(fake, "POST", "/releases/pins")[0]!.body).toMatchObject({
+      key: movie.key,
+      infoHash: hash,
+      name: "Held.Movie.2024.2160p.WEB-DL",
+    });
+    expect(await screen.findByText("Pinned release", {}, WAIT)).toBeInTheDocument();
+
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: `Check health of the pin for ${movie.title} (${movie.year})`,
+      }),
+    );
+    await waitFor(() => expect(calls(fake, "POST", "/releases/health")).toHaveLength(1));
+    expect(await screen.findByText("Check failed", {}, WAIT)).toBeInTheDocument();
+    expect((await screen.findAllByText(/release not available/, {}, WAIT)).length).toBeGreaterThan(
+      0,
+    );
+  });
+
   it("blocks a release with a reason and searches again without the cache", async () => {
     const { fake } = renderApp("/releases/pinned");
     const movie = fake.catalog.filter((t) => t.type === "movie")[4]!;

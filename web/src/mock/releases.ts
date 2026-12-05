@@ -3,15 +3,16 @@
  * pins, blocklist and history over the mock catalogue. Used by mock mode and
  * the tests; never shipped.
  */
-import type {
-  BlockEntry,
-  ChildTitle,
-  ConsoleRelease,
-  HealthResult,
-  HistoryRecord,
-  Pin,
-  Release,
-  ReleaseInfo,
+import {
+  normalizeInfoHash,
+  type BlockEntry,
+  type ChildTitle,
+  type ConsoleRelease,
+  type HealthResult,
+  type HistoryRecord,
+  type Pin,
+  type Release,
+  type ReleaseInfo,
 } from "../lib/releases";
 import type { ResolverTrace } from "../lib/types";
 import { hash, type FakeTitle } from "./data";
@@ -239,6 +240,19 @@ function draftConflict(rules: RuleDraft[]): string {
   return "";
 }
 
+function parseMockInfo(name: string): ReleaseInfo {
+  if (!name || normalizeInfoHash(name)) return {};
+  const info: ReleaseInfo = {};
+  if (/2160p|4k/i.test(name)) info.height = 2160;
+  else if (/1080p/i.test(name)) info.height = 1080;
+  else if (/720p/i.test(name)) info.height = 720;
+  if (/remux/i.test(name)) info.source = "remux";
+  else if (/web-?dl/i.test(name)) info.source = "webdl";
+  else if (/blu-?ray/i.test(name)) info.source = "bluray";
+  else if (/webrip/i.test(name)) info.source = "webrip";
+  return info;
+}
+
 export function createReleaseConsoleMock(catalog: FakeTitle[]) {
   const byKey = new Map(catalog.map((t) => [t.key, t]));
   const pins = new Map<string, Pin>();
@@ -271,6 +285,30 @@ export function createReleaseConsoleMock(catalog: FakeTitle[]) {
       base: `${t.title.replace(/ /g, ".")}.${t.year}`,
       year: t.year,
     };
+  }
+
+  function buildHashRelease(key: string, rawHash: string, rawName?: string): Release | null {
+    const normalized = normalizeInfoHash(rawHash);
+    if (!normalized) return null;
+    const p = playable(key);
+    if (!p) return null;
+    const ep = /^(\d+)\.s(\d+)\.e(\d+)$/.exec(key);
+    const id = ep ? `btih:${normalized}:s${ep[2]}e${ep[3]}` : `btih:${normalized}`;
+    const trimmed = rawName?.trim() ?? "";
+    const name = trimmed && !normalizeInfoHash(trimmed) ? trimmed : normalized;
+    const rel: Release = {
+      id,
+      guid: `urn:btih:${normalized}`,
+      indexer: "Info hash",
+      infoHash: normalized,
+      name,
+      size: 0,
+      pubDate: "",
+      info: parseMockInfo(name),
+      score: 0,
+    };
+    releases.set(id, { rel, key: p.key, title: p.name });
+    return rel;
   }
 
   function releasesFor(p: Playable): Release[] {
@@ -323,7 +361,11 @@ export function createReleaseConsoleMock(catalog: FakeTitle[]) {
       return fail(400, "invalid", `no such quality profile: "${name}"`);
     const pin = pins.get(key) ?? null;
     const pinUsable = pin && !blocks.has(pin.release.id) ? pin.release.id : "";
-    const rows: ConsoleRelease[] = releasesFor(p).map((rel) => {
+    const candidates = releasesFor(p);
+    if (pin && !candidates.some((r) => r.id === pin.release.id)) {
+      candidates.push(pin.release);
+    }
+    const rows: ConsoleRelease[] = candidates.map((rel) => {
       const j = judge(rel, name === "download" ? "1080p" : name);
       const pinned = rel.id === pin?.release.id;
       const rejected = pinned ? blocks.has(rel.id) : Boolean(j.reason);
@@ -417,6 +459,9 @@ export function createReleaseConsoleMock(catalog: FakeTitle[]) {
       const pin = pins.get(epKey) ?? null;
       const pinUsable = pin && !blocks.has(pin.release.id) ? pin.release.id : "";
       const allRels = [...releasesFor(p), packRel];
+      if (pin && !allRels.some((r) => r.id === pin.release.id)) {
+        allRels.push(pin.release);
+      }
       const rows: ConsoleRelease[] = [];
       for (const rel of allRels) {
         const j = judge(rel, name === "download" ? "1080p" : name);
@@ -683,18 +728,34 @@ export function createReleaseConsoleMock(catalog: FakeTitle[]) {
             "unknown_release",
             "release is not among recent search results; search again",
           );
-        const healthy = !/YTS/.test(known.rel.name);
+        const unavailable = Boolean(known.rel.infoHash?.startsWith("dead"));
+        const healthy = !unavailable && !/YTS/.test(known.rel.name);
         const res: HealthResult = {
           releaseId: known.rel.id,
           checkedAt: new Date().toISOString(),
           healthy,
-          reason: healthy ? undefined : "health: unhealthy",
+          reason: unavailable
+            ? "nzb fetch: release not available"
+            : healthy
+              ? undefined
+              : "health: unhealthy",
           duration: 9e8,
           source: "check",
-          blocked: !healthy,
+          blocked: !healthy && !unavailable,
         };
-        if (!healthy) block(known.rel.id, "owner health check: health: unhealthy", false);
+        if (!healthy && !unavailable)
+          block(known.rel.id, "owner health check: health: unhealthy", false);
         checks.set(known.rel.id, res);
+        for (const [pinKey, p] of pins) {
+          if (p.release.id === known.rel.id) {
+            pins.set(pinKey, {
+              ...p,
+              lastStatus: healthy ? "healthy" : unavailable ? "unavailable" : "unhealthy",
+              lastReason: res.reason,
+              lastCheckedAt: res.checkedAt,
+            });
+          }
+        }
         return ok(res);
       }
       case "GET /pins":
@@ -702,19 +763,42 @@ export function createReleaseConsoleMock(catalog: FakeTitle[]) {
           pins: [...pins.values()].sort((a, b2) => b2.pinnedAt.localeCompare(a.pinnedAt)),
         });
       case "POST /pins": {
-        const known = releases.get(b.releaseId ?? "");
-        if (!known)
-          return fail(
-            404,
-            "unknown_release",
-            "release is not among recent search results; search again",
-          );
-        if (blocks.has(known.rel.id))
+        const hasId = Boolean((b.releaseId ?? "").trim());
+        const hasHash = Boolean((b.infoHash ?? "").trim());
+        if (hasId === hasHash) return fail(400, "invalid", "provide releaseId or infoHash");
+        let targetKey = b.key ?? "";
+        let targetTitle = "";
+        let rel: Release;
+        if (hasId) {
+          const known = releases.get(b.releaseId ?? "");
+          if (!known)
+            return fail(
+              404,
+              "unknown_release",
+              "release is not among recent search results; search again",
+            );
+          targetKey = targetKey || known.key;
+          targetTitle = known.title;
+          rel = known.rel;
+        } else {
+          const p = playable(targetKey);
+          if (!p) return fail(400, "invalid", "key must be a movie or episode rating key");
+          const built = buildHashRelease(targetKey, b.infoHash ?? "", b.name);
+          if (!built)
+            return fail(
+              400,
+              "invalid",
+              "infoHash must be a 40-character hex or 32-character base32 info hash",
+            );
+          targetTitle = p.name;
+          rel = built;
+        }
+        if (blocks.has(rel.id))
           return fail(409, "blocked", "release is blocklisted; unblock it before pinning");
         const pin: Pin = {
-          titleKey: b.key ?? known.key,
-          titleName: known.title,
-          release: known.rel,
+          titleKey: targetKey,
+          titleName: targetTitle,
+          release: rel,
           note: b.note || undefined,
           fallback: (body as { fallback?: boolean } | undefined)?.fallback === true || undefined,
           pinnedAt: new Date().toISOString(),
@@ -725,7 +809,7 @@ export function createReleaseConsoleMock(catalog: FakeTitle[]) {
       }
       case "POST /pins/batch": {
         const batch = (body ?? {}) as {
-          pins?: { key?: string; releaseId?: string }[];
+          pins?: { key?: string; releaseId?: string; infoHash?: string; name?: string }[];
           note?: string;
           fallback?: boolean;
         };
@@ -733,16 +817,35 @@ export function createReleaseConsoleMock(catalog: FakeTitle[]) {
         if (items.length === 0) return fail(400, "invalid", "at least one pin is required");
         const prepared: { key: string; title: string; rel: Release }[] = [];
         for (const item of items) {
-          const known = releases.get(item.releaseId ?? "");
-          if (!known)
-            return fail(
-              404,
-              "unknown_release",
-              "release is not among recent search results; search again",
-            );
-          if (blocks.has(known.rel.id))
-            return fail(409, "blocked", "release is blocklisted; unblock it before pinning");
-          prepared.push({ key: item.key ?? known.key, title: known.title, rel: known.rel });
+          const hasId = Boolean((item.releaseId ?? "").trim());
+          const hasHash = Boolean((item.infoHash ?? "").trim());
+          if (hasId === hasHash) return fail(400, "invalid", "provide releaseId or infoHash");
+          if (hasId) {
+            const known = releases.get(item.releaseId ?? "");
+            if (!known)
+              return fail(
+                404,
+                "unknown_release",
+                "release is not among recent search results; search again",
+              );
+            if (blocks.has(known.rel.id))
+              return fail(409, "blocked", "release is blocklisted; unblock it before pinning");
+            prepared.push({ key: item.key ?? known.key, title: known.title, rel: known.rel });
+          } else {
+            const k = item.key ?? "";
+            const p = playable(k);
+            if (!p) return fail(400, "invalid", "key must be a movie or episode rating key");
+            const built = buildHashRelease(k, item.infoHash ?? "", item.name);
+            if (!built)
+              return fail(
+                400,
+                "invalid",
+                "infoHash must be a 40-character hex or 32-character base32 info hash",
+              );
+            if (blocks.has(built.id))
+              return fail(409, "blocked", "release is blocklisted; unblock it before pinning");
+            prepared.push({ key: k, title: p.name, rel: built });
+          }
         }
         const now = new Date().toISOString();
         const saved: Pin[] = prepared.map((item) => {
