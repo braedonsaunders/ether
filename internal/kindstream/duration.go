@@ -203,9 +203,52 @@ func containerHint(name, mime string) string {
 	return ""
 }
 
+// probeReadAheadWindow and probeReadAheadMax bound the loopback probe's
+// read-ahead: 256 KiB first, then 1 MiB, never 4 MiB. ffprobe reads through
+// http.ServeContent in ~32 KiB copies and every uncoalesced copy is its own
+// ranged request to the source; a remote source at ~1.4 s per request needed
+// ~11 s for a FLAC with a 239 KB cover block. The cap keeps over-fetch small
+// for metered (usenet) sources.
+const (
+	probeReadAheadWindow = 256 << 10
+	probeReadAheadMax    = 1 << 20
+)
+
+// probeReadAheadReader coalesces one loopback request's small sequential reads
+// into larger metadata reads. It keeps ReadMetadataAtContext semantics by
+// reading the source through probeMetadataReader. It is built per request with
+// the request's context, so a closed connection stops its fetch.
+type probeReadAheadReader struct {
+	ra io.ReaderAt
+}
+
+func newProbeReadAheadReader(ctx context.Context, bs ByteSource, size int64) probeReadAheadReader {
+	src := probeMetadataReader{bs: bs}
+	return probeReadAheadReader{ra: newSeqBufferedReaderAtWindows(ctx, probeCtxReaderAt{src}, size, probeReadAheadWindow, probeReadAheadMax)}
+}
+
+func (r probeReadAheadReader) ReadMetadataAtContext(ctx context.Context, p []byte, off int64) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.ra.ReadAt(p, off)
+}
+
+// probeCtxReaderAt exposes probeMetadataReader as a core.ContextReaderAt so
+// the read-ahead reader's fetches use the metadata read path.
+type probeCtxReaderAt struct{ probeMetadataReader }
+
+func (r probeCtxReaderAt) ReadAtContext(ctx context.Context, p []byte, off int64) (int, error) {
+	return r.ReadMetadataAtContext(ctx, p, off)
+}
+
+type probeReader interface {
+	ReadMetadataAtContext(ctx context.Context, p []byte, off int64) (int, error)
+}
+
 type ctxReadSeeker struct {
 	ctx     context.Context
-	r       probeMetadataReader
+	r       probeReader
 	size    int64
 	off     int64
 	readErr *atomic.Pointer[error]
@@ -266,7 +309,7 @@ func probeViaLoopback(ctx context.Context, bs ByteSource, size int64, name strin
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			rs := &ctxReadSeeker{
 				ctx:     r.Context(),
-				r:       probeMetadataReader{bs: bs},
+				r:       newProbeReadAheadReader(r.Context(), bs, size),
 				size:    size,
 				readErr: &readErr,
 			}
