@@ -339,6 +339,12 @@ func (s *continuousSegmentIndex) Wait(ctx context.Context, after int64) (Segment
 		case <-ctx.Done():
 			return Segment{}, ctx.Err()
 		case <-s.enc.ctx.Done():
+			s.enc.mu.Lock()
+			err := s.enc.fatalErr
+			s.enc.mu.Unlock()
+			if err != nil {
+				return Segment{}, err
+			}
 			return Segment{}, io.EOF
 		case <-changed:
 		}
