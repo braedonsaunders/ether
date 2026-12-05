@@ -1393,10 +1393,11 @@ export interface SourceCandidate {
   pluginRelease?: PluginReleaseRef;
 }
 
-/** A source plugin's release: the plugin id and the lazy stream id it answered the search with. */
+/** A source plugin's release: the plugin id and either the lazy stream id it answered the search with, or `file`, a file inside a folder the owner granted that plugin. A file reference is rechecked against the plugin's current grants every time it is listed or opened. */
 export interface PluginReleaseRef {
   plugin: string;
-  id: string;
+  id?: string;
+  file?: string;
 }
 
 /** A typed lookup on a category search. */
@@ -1755,7 +1756,7 @@ export interface SourceSearchRequest {
   purpose?: string;
 }
 
-/** Answers in the stream route's shape: lazy streams (`ether.lazy`, `ether.id`, `ether.releaseName`) or torrents (`infoHash`). */
+/** Answers in the stream route's shape: lazy streams (`ether.lazy`, `ether.id`, `ether.releaseName`), a file inside an owner-granted folder (`ether.file`, needs `folders: read`), or torrents (`infoHash`). */
 export type SourceSearchResponse = StreamResponse;
 
 /** GET /ether/files/{id} for a lazy release a search answered. */

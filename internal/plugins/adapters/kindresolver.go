@@ -4201,7 +4201,11 @@ func releaseFromHint(hint core.ReleaseHint, defaultTitle string) (core.Release, 
 		ref := hint.Candidate.PluginRelease
 		rel.Protocol = "direct"
 		rel.Indexer = firstNonEmpty(rel.Indexer, ref.Plugin)
-		rel.GUID = fmt.Sprintf("plugin:%s:lazy:%s", ref.Plugin, ref.ID)
+		if file := strings.TrimSpace(ref.File); file != "" {
+			rel.GUID = fmt.Sprintf("plugin:%s:file:%s", ref.Plugin, file)
+		} else {
+			rel.GUID = fmt.Sprintf("plugin:%s:lazy:%s", ref.Plugin, ref.ID)
+		}
 	}
 	assignKindReleaseID(&rel)
 	if rel.Name == "" {

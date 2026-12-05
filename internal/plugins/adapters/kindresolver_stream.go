@@ -381,6 +381,10 @@ func (r *KindResolver) scoreIndexerReleases(ctx context.Context, query, profile 
 			// A plugin source's category answer: no link of its own, the
 			// plugin lists and opens it (#792).
 			scored[i].PluginRelease = &core.PluginReleaseRef{Plugin: plugin, ID: ref}
+		} else if ok && kind == "file" {
+			// An owner-folder file answer: Ether lists and opens the one
+			// file, rechecking the grant each time (#1131).
+			scored[i].PluginRelease = &core.PluginReleaseRef{Plugin: plugin, File: ref}
 		}
 		if fc := rels[i].KnownFileCount(); fc > scored[i].FileCount {
 			scored[i].FileCount = fc

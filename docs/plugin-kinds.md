@@ -798,8 +798,13 @@ A candidate with `pluginRelease: {plugin, id}` came from a source plugin's
 category search (below). It has no `infoHash` or `nzbUrl`: hand the candidate
 back to `release_files` (Ether asks the plugin for its files) and return it in
 a `release` source with `release.file` or `release.fileIndex`; Ether opens it
-through that plugin. It is never cached on debrid, so skip `debrid_check` and
-`usenet_check` for it.
+through that plugin. A candidate with `pluginRelease: {plugin, file}` is the
+same idea for one file the plugin keeps in a folder the owner granted it:
+`release_files` lists that one file and Ether opens it directly, checking
+the plugin's folder grants again each time, so a revoked grant or an
+unmounted folder makes the candidate unavailable and your other candidates
+take over. Neither is ever cached on debrid, so skip `debrid_check` and
+`usenet_check` for them.
 
 ### Source plugins that answer category searches
 
@@ -830,9 +835,29 @@ every other add-on keeps refusing scoped searches:
   `{streams: [...]}`: a lazy stream (`ether: {lazy: true, id, releaseName,
   size?, languages?}`) becomes a candidate with `pluginRelease`; a torrent
   (`infoHash`) or NZB stream becomes an ordinary torrent or Usenet candidate.
-  Plain `url` streams and owner-folder `file` streams are skipped there. The
-  answer goes through Ether's search cache, the plugin's search limits and
-  the caller's quality profile like any indexer result.
+  Plain `url` streams are skipped there. The answer goes through Ether's
+  search cache, the plugin's search limits and the caller's quality profile
+  like any indexer result.
+- A file you already keep on disk can be a candidate too: with
+  `permissions.folders: "read"`, answer `ether: {file: "<path inside a
+  granted folder>", releaseName, size?, languages?}`. The release name,
+  size and languages you give are what ranking and the caller see; when
+  `size` is missing Ether reads the file's own size for hosted files.
+  Ether checks the file is inside a folder the owner granted you (links
+  included) before it becomes a candidate, and checks again when the file
+  is listed and when it is opened. A file outside your grants, a missing
+  file or a grant the owner has since revoked is skipped or reported
+  unavailable — never an error for the caller, who falls back to their
+  other candidates; nothing is remembered against the file, so it simply
+  works again when the folder is back. You do not need `/ether/files/{id}`
+  or `/ether/open/{id}` for it: the candidate carries
+  `pluginRelease: {plugin, file}`, `release_files` lists the one file, and
+  Ether opens it the same way it opens a Radarr or Sonarr file already on
+  disk. There is no scanning and no library: you answer one search at a
+  time, and matching titles to files stays your job (the
+  `sdk/examples/local-folders` example does this for films and episodes).
+  Prefer a lazy stream whose open route answers `{file}` when you do not
+  want the path itself in the candidate other plugins receive.
 - `GET /ether/files/{id}` answers `release_files` for a lazy release:
   `{files: [{path, size?}]}` in the order `fileIndex` counts (at most 2,000).
 - `GET /ether/open/{id}?file=&fileIndex=` opens the chosen file, answering

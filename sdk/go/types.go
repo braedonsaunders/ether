@@ -1034,8 +1034,10 @@ type SourceSearchRequest struct {
 
 // SourceSearchResponse answers a category search in the stream route's
 // shape. Return releases as lazy streams (Ether.Lazy with Ether.ID and
-// Ether.ReleaseName) that ReleaseFiles lists and OpenStream opens, or as
-// torrents (InfoHash) Ether opens through debrid.
+// Ether.ReleaseName) that ReleaseFiles lists and OpenStream opens, as a
+// file inside an owner-granted folder (Ether.File, needs folders: read)
+// that Ether lists and opens itself, or as torrents (InfoHash) Ether opens
+// through debrid.
 type SourceSearchResponse = StreamResponse
 
 // ReleaseFilesRequest is passed to a ReleaseFiles route handler

@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"sync"
 	"testing"
 	"time"
@@ -132,6 +133,107 @@ func installCategorySource(t *testing.T, env *streamTestEnv, host string, handle
 		t.Fatal("install dropped the search declaration")
 	}
 	return rec
+}
+
+// #1131: a file inside an owner-granted folder answered on a category
+// search becomes a candidate a kind can hand back, list and open; a file
+// outside the grants is skipped, and revoking the grant makes the handed
+// back candidate unavailable instead of opening it.
+func TestCategorySearchOffersOwnerFolderFile(t *testing.T) {
+	env := newStreamTestEnv(t)
+	ctx := context.Background()
+	granted := t.TempDir()
+	movie := granted + "/Sky.Harbour.2024.1080p.WEB-DL.mkv"
+	payload := bytes.Repeat([]byte("folder-movie-"), 2048)
+	if err := os.WriteFile(movie, payload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	outside := t.TempDir() + "/Secret.2024.1080p.WEB-DL.mkv"
+	if err := os.WriteFile(outside, payload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	const id = "community.example.folderfilms"
+	env.mu.Lock()
+	env.rts[id] = &fakePluginRuntime{handler: func(_ context.Context, req plugins.Request) (plugins.Response, error) {
+		if req.Path != "/ether/search" {
+			return plugins.Response{Status: 404}, nil
+		}
+		st := func(name string, ether map[string]any) map[string]any {
+			return map[string]any{"name": "Folder", "ether": ether}
+		}
+		body, _ := json.Marshal(map[string]any{"streams": []map[string]any{
+			st("granted", map[string]any{"file": movie, "releaseName": "Sky.Harbour.2024.1080p.WEB-DL-GRP", "languages": []string{"en"}}),
+			st("outside", map[string]any{"file": outside, "releaseName": "Secret.2024.1080p.WEB-DL-GRP"}),
+		}})
+		return plugins.Response{Status: 200, Body: body}, nil
+	}}
+	env.mu.Unlock()
+	raw, _ := json.Marshal(map[string]any{
+		"id": id, "version": "1.0.0", "name": "Folder Films",
+		"ether": map[string]any{
+			"protocol": 1, "kind": "source", "summary": "Films the owner keeps in a granted folder",
+			"capabilities": []string{"stream_source"},
+			"runtime":      map[string]any{"kind": "hosted", "entry": "dist/plugin.js"},
+			"permissions":  map[string]any{"folders": "read"},
+			"contributes": map[string]any{"source": map[string]any{
+				"class": "direct", "search": map[string]any{"categories": []int{2000}},
+			}},
+		},
+	})
+	prev, err := env.mgr.PreviewInstall(ctx, plugins.Source{Kind: "studio", Manifest: raw, Files: map[string][]byte{"dist/plugin.js": []byte("// plugin")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec, err := env.mgr.Install(ctx, prev, plugins.InstallOptions{AcceptAddedPermissions: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := env.mgr.SetGrants(ctx, rec.ID, plugins.Grants{Folders: []string{granted}}); err != nil {
+		t.Fatal(err)
+	}
+
+	kr := adapters.NewKindResolver(adapters.KindResolverDeps{Manager: env.mgr, Indexer: env.sources, Sources: env.sources, Resolver: env.res, Engine: env.media})
+	res, err := kr.ResolveSourcesWithResult(ctx, "community.example.films", core.SourceQuery{
+		Kind: "indexer_search", Query: "Sky Harbour", Category: "2000",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Candidates) != 1 {
+		t.Fatalf("candidates = %+v, want only the granted file", res.Candidates)
+	}
+	cand := res.Candidates[0]
+	if cand.PluginRelease == nil || cand.PluginRelease.Plugin != rec.ID || cand.PluginRelease.File == "" || cand.PluginRelease.ID != "" {
+		t.Fatalf("candidate = %+v", cand)
+	}
+	if cand.Size != int64(len(payload)) {
+		t.Fatalf("candidate size = %d, want %d", cand.Size, len(payload))
+	}
+
+	files, err := kr.ResolveSources(ctx, "community.example.films", core.SourceQuery{Kind: "release_files", Candidate: &cand})
+	if err != nil || len(files) != 1 || len(files[0].Files) != 1 || files[0].Files[0].Path != "Sky.Harbour.2024.1080p.WEB-DL.mkv" || files[0].Files[0].Size != int64(len(payload)) {
+		t.Fatalf("release_files = %+v, %v", files, err)
+	}
+
+	ms, err := kr.OpenReleaseSource(ctx, core.PlayableSource{ID: "m1", Pattern: "release", MIME: "video/x-matroska", Release: &core.ReleaseHint{Candidate: &cand}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := make([]byte, 16)
+	if _, err := ms.ReadAt(got, 5); err != nil || ms.Size() != int64(len(payload)) || !bytes.Equal(got, payload[5:21]) {
+		t.Fatalf("read %q size %d err %v", got, ms.Size(), err)
+	}
+	_ = ms.Close()
+
+	// Normal sources stay as the fallback once the grant is gone: the
+	// handed-back candidate reports unavailable, never opens the file.
+	if err := env.mgr.SetGrants(ctx, rec.ID, plugins.Grants{Folders: []string{granted}, Revoked: []string{"folders"}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := kr.OpenReleaseSource(ctx, core.PlayableSource{ID: "m1", Pattern: "release", Release: &core.ReleaseHint{Candidate: &cand}}); !errors.Is(err, core.ErrSourceUnavailable) {
+		t.Fatalf("open after revoke: %v", err)
+	}
 }
 
 func TestCategorySearchReportsMissingPluginRecord(t *testing.T) {

@@ -4337,6 +4337,17 @@ class DebridServiceRef(TypedDict):
     name: str
 
 
+class PluginReleaseRef(TypedDict, total=False):
+    """A source plugin's release: the plugin and either its lazy stream id
+    or ``file``, a file inside a folder the owner granted that plugin.
+    A file reference is rechecked against the plugin's current grants
+    every time it is listed or opened."""
+
+    plugin: str
+    id: str
+    file: str
+
+
 class SourceCandidate(TypedDict, total=False):
     """One Ether-found release candidate returned by sources.resolve.
 
@@ -4367,6 +4378,7 @@ class SourceCandidate(TypedDict, total=False):
     files: List[ReleaseFile]
     fileCount: int
     usenetCheck: UsenetCheckResult
+    pluginRelease: PluginReleaseRef
 
 
 class IndexerRef(TypedDict, total=False):

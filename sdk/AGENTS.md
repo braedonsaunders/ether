@@ -476,6 +476,20 @@ To serve Music or Books searches too, declare
 the host the opened URL lives on in `permissions.network`. See
 "Source plugins that answer category searches" in docs/plugin-kinds.md.
 
+If the file is already on disk in a folder the owner granted you, skip the
+lazy round trip: with `folders:read`, answer the same searches with
+`ether: {file: "<path inside a granted folder>", releaseName, size?,
+languages?}`. Ether checks the grant and containment (links included)
+before the file becomes a candidate and again on list and open, lists the
+one file itself, and opens it like a Radarr/Sonarr file already on disk —
+no `releaseFiles` / `openStream` handlers needed. A file outside your
+grants or in a folder that is temporarily unmounted is skipped or
+unavailable and the caller's other sources take over; nothing is
+remembered against it. The candidate other plugins receive carries the
+path (`pluginRelease.file`), so use a lazy stream whose open route answers
+`{file}` when you would rather keep paths to yourself. See the
+`sourceSearch` route in `sdk/examples/local-folders`.
+
 If your upstream answers a whole season in one request, set
 `contributes.source.season: true`: "Pin a release for every episode" then
 asks the season lookup (`/stream/series/{id}:{season}:1.json` with the

@@ -915,6 +915,9 @@ func (s *StreamSources) noteFailure(pluginID string) {
 }
 
 func (s *StreamSources) usageForLocked(pluginID string) *pluginUsage {
+	if s.usage == nil {
+		s.usage = map[string]*pluginUsage{}
+	}
 	u := s.usage[pluginID]
 	if u == nil {
 		u = &pluginUsage{}

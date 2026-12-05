@@ -907,10 +907,14 @@ type NZBIdentity struct {
 }
 
 // PluginReleaseRef identifies one release of a stream_source plugin: the
-// plugin's id and the lazy stream id it answered the search with.
+// plugin's id and either the lazy stream id it answered the search with or,
+// for an owner-folder file stream, the file inside a folder the owner
+// granted that plugin. A file reference is rechecked against the plugin's
+// current grants every time it is listed or opened.
 type PluginReleaseRef struct {
 	Plugin string `json:"plugin"`
-	ID     string `json:"id"`
+	ID     string `json:"id,omitempty"`
+	File   string `json:"file,omitempty"`
 }
 
 // SourceLookup is a typed lookup on a category search, such as an album by

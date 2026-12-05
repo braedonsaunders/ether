@@ -527,8 +527,7 @@
         "pluginRelease": {
           "type": "object",
           "required": [
-            "plugin",
-            "id"
+            "plugin"
           ],
           "properties": {
             "plugin": {
@@ -537,9 +536,14 @@
             "id": {
               "type": "string",
               "maxLength": 512
+            },
+            "file": {
+              "type": "string",
+              "maxLength": 4096,
+              "description": "For an owner-folder candidate: the file inside a folder the owner granted the source plugin, instead of a lazy id. Rechecked against the plugin's current grants on list and open."
             }
           },
-          "description": "A release a stream_source plugin answered for a category it declared (ether.contributes.source.search): the plugin id and its lazy stream id. It has no infoHash, magnet or nzbUrl; release_files asks the plugin for the files and a release source opens it through the plugin's open route with the chosen file."
+          "description": "A release a stream_source plugin answered for a category it declared (ether.contributes.source.search): the plugin id and either its lazy stream id or an owner-folder file. It has no infoHash, magnet or nzbUrl; release_files lists its files (asking the plugin for a lazy release, or the one file itself) and a release source opens it, a lazy release through the plugin's open route and a file directly under the owner's folder grants."
         },
         "nzbRef": {
           "type": "string",
