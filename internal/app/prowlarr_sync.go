@@ -257,6 +257,7 @@ func mergeProwlarrIndexer(old, fresh config.Indexer) config.Indexer {
 		fresh.Enabled = old.Enabled
 	}
 	fresh.TimeoutSeconds = old.TimeoutSeconds
+	fresh.Transport = old.Transport
 	return fresh
 }
 

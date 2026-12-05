@@ -26,6 +26,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/AIOStreams/impersonate/profile"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/debuggate"
@@ -89,6 +90,9 @@ type Options struct {
 	onEvent func(Event)
 	// Events receives non-blocking indexer.* domain events when set.
 	Events *events.Bus
+
+	// impersonate is an optional fixture transport with isolated test roots.
+	impersonate *impersonateHTTPTransport
 }
 
 // Backend searches a site that is not a Newznab API, such as a built-in
@@ -252,7 +256,24 @@ func New(cfg config.Indexer, db *sql.DB, opts Options) *Client {
 	} else {
 		c.nzbTimeout = hc.Timeout
 	}
-	c.guarded = (&safefetch.Guard{}).Client(hc)
+	c.guarded = (&safefetch.Guard{
+		UseIndexerTransport: c.useImpersonate,
+		IndexerTransport: func(req *http.Request, route safefetch.IndexerRoute) (*http.Response, error) {
+			cfg := c.Config()
+			if !useIndexerImpersonate(cfg, req) {
+				return nil, nil
+			}
+			selected, ok := profile.Lookup(cfg.ImpersonateProfile())
+			if !ok {
+				return nil, nil
+			}
+			backend := opts.impersonate
+			if backend == nil {
+				backend = sharedImpersonate()
+			}
+			return backend.roundTripProfile(req, route, selected)
+		},
+	}).Client(hc)
 	c.log = opts.Logger
 	if c.log == nil {
 		c.log = slog.Default()
@@ -458,11 +479,19 @@ func (c *Client) Config() config.Indexer {
 func (c *Client) UpdateConfig(cfg config.Indexer) {
 	c.cfgMu.Lock()
 	changed := c.cfg.URL != cfg.URL || c.cfg.APIKey != cfg.APIKey
+	transportChanged := c.cfg.Transport != cfg.Transport
 	c.cfg = cfg
 	c.cfgMu.Unlock()
 	c.idMu.Lock()
 	c.id = c.policy.ResolveIndexer(cfg, config.RequestSearch, cfg.URL)
 	c.idMu.Unlock()
+	if transportChanged && !changed {
+		// A transient error on the previous transport must not pause Caps
+		// on the newly selected transport. Valid cached data remains useful.
+		c.capsMu.Lock()
+		c.capsFailAt, c.capsBackgroundFailAt = time.Time{}, time.Time{}
+		c.capsMu.Unlock()
+	}
 	if changed {
 		// A corrected URL or key deserves a fresh caps attempt, and the
 		// old endpoint's caps no longer describe this indexer.

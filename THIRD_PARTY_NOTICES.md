@@ -82,6 +82,8 @@ SOFTWARE.
 | `github.com/evanw/esbuild` | TypeScript-to-JavaScript compilation for hosted plugins (Go API), `internal/plugins/wasm` | MIT (© Evan Wallace) |
 | `github.com/PuerkitoBio/goquery` | HTML/XML selection for built-in indexer definitions, `internal/cardigann` | BSD-3-Clause (© Martin Angers and contributors) |
 | `github.com/andybalholm/cascadia` | CSS selector engine used with goquery, `internal/cardigann` | BSD-2-Clause (© Andy Balholm) |
+| [`github.com/AIOStreams/impersonate`](https://github.com/AIOStreams/impersonate/blob/v0.1.2/LICENSE) | Optional HTTP/TLS transport for selected indexers, with local integration patches in `third_party/impersonate` | MIT |
+| [`github.com/refraction-networking/utls`](https://github.com/refraction-networking/utls/blob/v1.8.2/LICENSE), [`github.com/andybalholm/brotli`](https://github.com/andybalholm/brotli/blob/v1.0.6/LICENSE) | TLS and certificate compression in the optional test transport (indirect) | BSD-3-Clause and MIT respectively |
 | `golang.org/x/net` (`html`) | HTML parsing for built-in indexer definitions, `internal/cardigann` | BSD-3-Clause |
 | `go.yaml.in/yaml/v3` | Reading owner-supplied indexer definitions, `internal/cardigann` | MIT and Apache-2.0 (© Canonical Ltd. and the YAML maintainers) |
 | `github.com/shirou/gopsutil/v4` | CPU, memory, network and process load on the Overview, `internal/sysload` | BSD-3-Clause (© WAKAYAMA Shirou and contributors) |

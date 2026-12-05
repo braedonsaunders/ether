@@ -55,6 +55,7 @@ type sourcesFile struct {
 		TVCategories    []int   `json:"tvCategories"`
 		Protocol        string  `json:"protocol"`
 		Kind            string  `json:"kind"`
+		Transport       string  `json:"transport"`
 		Language        string  `json:"language"`
 		TimeoutSeconds  int     `json:"timeoutSeconds"`
 	} `json:"indexers"`
@@ -194,12 +195,16 @@ func readSourcesFile(path string) (Config, error) {
 		if err != nil {
 			return Config{}, fmt.Errorf("indexers[%d].apiKey: %w", i, err)
 		}
-		cfg.Indexers = append(cfg.Indexers, Indexer{
+		indexer := Indexer{
 			ID: p.ID, Name: p.Name, URL: p.URL, APIKey: key, Kind: p.Kind, Protocol: p.Protocol,
 			Priority: p.Priority, Enabled: enabled(p.Enabled), MovieCategories: p.MovieCategories,
 			TVCategories: p.TVCategories, DailyLimit: p.DailyLimit, DailyGrabs: p.DailyGrabs, Language: p.Language,
-			TimeoutSeconds: p.TimeoutSeconds,
-		})
+			TimeoutSeconds: p.TimeoutSeconds, Transport: p.Transport,
+		}
+		if problem := indexer.TransportProblem(); problem != "" {
+			return Config{}, fmt.Errorf("indexers[%d].transport: %s", i, problem)
+		}
+		cfg.Indexers = append(cfg.Indexers, indexer)
 	}
 	cfg.ArrIntegrations, err = readArrSourceEntries(file.ArrIntegrations, dir)
 	if err != nil {

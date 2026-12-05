@@ -417,6 +417,10 @@ func (h *Handler) handleTestIndexer(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "bad_json", err.Error())
 		return
 	}
+	if problem := ix.TransportProblem(); problem != "" {
+		writeValidationError(w, []FieldError{{Field: "indexer.transport", Message: problem}})
+		return
+	}
 	prev := h.deps.Config.Get()
 	var perrs placeholderErrors
 	ix = perrs.unredactIndexer("indexer", ix, prev.IndexerSites.FlareSolverrURL, prev)

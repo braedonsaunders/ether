@@ -533,6 +533,9 @@ func (v *validator) checkIndexers(cfg config.Config) {
 		if problem := config.IndexerTimeoutProblem(ix.TimeoutSeconds); problem != "" {
 			v.add(f+".timeoutSeconds", "%s", problem)
 		}
+		if problem := ix.TransportProblem(); problem != "" {
+			v.add(f+".transport", "%s", problem)
+		}
 		if ix.Protocol != "" {
 			v.oneOf(f+".protocol", ix.Protocol, "usenet", "torrent")
 		}
