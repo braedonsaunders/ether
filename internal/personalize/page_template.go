@@ -37,7 +37,7 @@ var (
 		{kind: KindContinue}, {kind: KindUpNext}, {kind: KindTop10Today}, {kind: KindNewReleases}, {kind: KindPopular}, {kind: KindNewSeasons}, {kind: KindAiringTaste},
 		trendingWeek, {kind: KindTrendingTaste}, {kind: KindTop10}, {kind: KindBecause}, {kind: KindTopRated},
 		{kind: KindBinge}, {kind: KindFinishShow}, {kind: KindStartNew}, {kind: KindLimited},
-		{kind: KindHiddenGems}, {kind: KindRecentlyAdded}, {kind: KindAiringToday}, {kind: KindStandalone}, {kind: KindAcclaimed},
+		{kind: KindHiddenGems}, {kind: KindRecentlyAdded}, {kind: KindAiringToday}, {kind: KindStandalone},
 	}
 )
 

@@ -231,7 +231,10 @@ export interface PreviewRow {
   pageFull?: boolean;
   hiddenReason?: string;
   duplicateOf?: string;
-  emptyReason?: "no-history" | "duplicate" | "no-titles" | "not-now";
+  emptyReason?:
+    "no-history" | "duplicate" | "no-titles" | "not-now" | "home-overlap" | "minimum-size";
+  emptyCount?: number;
+  minimumCount?: number;
   previewAs?: number;
   previewAt?: string;
   present: RowPresentation;

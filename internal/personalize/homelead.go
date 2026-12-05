@@ -2,7 +2,9 @@ package personalize
 
 import (
 	"context"
+	"fmt"
 	"hash/fnv"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -202,4 +204,53 @@ func (a *assembly) countHeld(out []core.HomeRow) {
 		}
 	}
 	a.homeDeduped = len(keys)
+}
+
+// Utility shelves are composed outside the engine's discovery draft. Compare
+// their titles with the assembled Home for the same viewer and situation.
+func (e *Engine) skipHomeUtilityTitles(ctx context.Context, user *core.User, hc core.HubContext, pl *pagePlan, rows []core.HomeRow) []core.HomeRow {
+	if pl.key == core.PageHome || !pl.skipHome() || e.opts.AppPageRows == nil || !slices.ContainsFunc(rows, func(r core.HomeRow) bool {
+		return r.Kind == KindContinue || r.Kind == KindRecentlyAdded
+	}) {
+		return rows
+	}
+	hc.SectionID = 0
+	home, ok, err := e.opts.AppPageRows(ctx, user, core.PageHome, hc, libraryCardWindow)
+	if !ok || err != nil {
+		return rows
+	}
+	keys := make(map[core.RatingKey]bool)
+	for i, row := range home {
+		kind, _ := sourceOf(row.HubID, row.Kind)
+		utility := kind == KindContinue || kind == KindRecentlyAdded
+		if row.Hidden || (i >= leadRows && !utility) {
+			continue
+		}
+		items := row.Items
+		if !utility {
+			items = items[:min(leadItems, len(items))]
+		}
+		for _, title := range items {
+			keys[title.Key] = true
+		}
+	}
+	for i, row := range rows {
+		if (row.Kind != KindContinue && row.Kind != KindRecentlyAdded) || len(row.Items) == 0 {
+			continue
+		}
+		kept := slices.DeleteFunc(slices.Clone(row.Items), func(t core.Title) bool { return keys[t.Key] })
+		if len(kept) == len(row.Items) {
+			continue
+		}
+		removed := len(row.Items) - len(kept)
+		row.Items, row.Hub.Items = kept, kept
+		row.Hub.ItemCount = max(0, row.Hub.ItemCount-removed)
+		if len(kept) == 0 {
+			row.EmptyReason, row.EmptyCount = "home-overlap", removed
+			row.HiddenCode = row.EmptyReason
+			row.HiddenReason = fmt.Sprintf("All %d titles already show on Home.", removed)
+		}
+		rows[i] = row
+	}
+	return rows
 }

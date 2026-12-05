@@ -1257,6 +1257,12 @@ export function createFakeServer(opts: FakeOptions = {}) {
     for (const [kind, name, description, updates] of [
       ["trending", "Trending", "Titles trending on TMDB in the time you choose.", "live"],
       [
+        "newly-available-episodes",
+        "Newly available episodes",
+        "Episodes that became playable on this server in the time you choose, newest first, if any are still available.",
+        "live",
+      ],
+      [
         "because-you-watched",
         "Because You Watched",
         "Titles similar to recent favourites, with a fresh selection each day.",

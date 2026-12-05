@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"slices"
+	"strconv"
 	"testing"
 	"time"
 
@@ -12,7 +13,13 @@ import (
 	"github.com/braedonsaunders/ether/internal/plextv"
 )
 
-func TestMoviesPreviewMatchesVelaRowSnapshot(t *testing.T) {
+func TestLibraryPreviewMatchesVelaRowSnapshot(t *testing.T) {
+	for _, media := range []core.MediaType{core.TypeMovie, core.TypeShow} {
+		t.Run(string(media), func(t *testing.T) { checkLibraryPreviewMatchesVela(t, media) })
+	}
+}
+
+func checkLibraryPreviewMatchesVela(t *testing.T, media core.MediaType) {
 	a := setupTestApp(t, true)
 	ctx := t.Context()
 	if err := a.users.SetOwner(ctx, plextv.Account{ID: 42, Username: "owner"}, "owner-token"); err != nil {
@@ -23,13 +30,34 @@ func TestMoviesPreviewMatchesVelaRowSnapshot(t *testing.T) {
 		t.Fatal(err)
 	}
 	at := time.Date(2026, time.November, 20, 20, 0, 0, 0, time.Local)
-	source := parityRowCandidates{
+	source := parityRowCandidates{library: []frontend.Row{
 		{ID: "library.recent.1", Kind: "recently-added", Title: "Recently Added", Purpose: frontend.RowRecentlyAdded,
 			Entries: []frontend.RowEntry{{Kind: frontend.RowEntryTitle, Title: &core.Title{Key: core.MovieKey(11), Type: core.TypeMovie, Title: "Newest movie"}}}},
 		{ID: "movie.inprogress.1", Kind: "continue-watching", Title: "Continue Watching", Purpose: frontend.RowContinue,
 			Entries: []frontend.RowEntry{{Kind: frontend.RowEntryTitle, Title: &core.Title{Key: core.MovieKey(12), Type: core.TypeMovie, Title: "Unfinished movie"}}}},
+	},
 	}
-	libraries := []experience.Library{{ID: 1, Type: core.TypeMovie}}
+	id := 1
+	if media == core.TypeShow {
+		id = 2
+		episodes := make([]frontend.RowEntry, 0, 5)
+		for i := 1; i <= 5; i++ {
+			title := core.Title{Key: core.EpisodeKey(30, 1, i), Type: core.TypeEpisode, Title: "In progress"}
+			episodes = append(episodes, frontend.RowEntry{Kind: frontend.RowEntryTitle, Title: &title})
+		}
+		source.home = []frontend.Row{{ID: "home.continue", Kind: "continue-watching", Title: "Continue Watching", Purpose: frontend.RowContinue, Entries: episodes}}
+		upNext := []frontend.RowEntry{}
+		for i := 1; i <= 3; i++ {
+			title := core.Title{Key: core.EpisodeKey(31, 1, i), Type: core.TypeEpisode, Title: "Next up"}
+			upNext = append(upNext, frontend.RowEntry{Kind: frontend.RowEntryTitle, Title: &title})
+		}
+		source.library = []frontend.Row{
+			{ID: "tv.trending@2", Kind: "trending", Title: "Trending", Entries: []frontend.RowEntry{{Kind: frontend.RowEntryTitle, Title: &core.Title{Key: core.ShowKey(33), Type: core.TypeShow, Title: "Trending show"}}}},
+			{ID: "tv.inprogress.2", Kind: "continue-watching", Title: "Continue Watching", Purpose: frontend.RowContinue, Entries: episodes},
+			{ID: "tv.ondeck@2", Kind: "up-next", Title: "Up Next", Purpose: frontend.RowNextUp, Entries: upNext},
+		}
+	}
+	libraries := []experience.Library{{ID: id, Type: media}}
 	vis := experienceVisibility(a.safety, a.catalog.CachedGet, nil, nil, libraries)
 	active := func(context.Context, *core.User) bool { return true }
 	rowService, err := experience.NewRowsService(experience.RowServiceDeps{
@@ -62,18 +90,23 @@ func TestMoviesPreviewMatchesVelaRowSnapshot(t *testing.T) {
 		t.Fatal(err)
 	}
 	a.frontends.velaExperience = &surfaceExperience{Service: service, active: a.users.ActiveUser, protocol: "vela"}
-	key := core.LibraryPage(1, "recommended")
+	key := core.LibraryPage(core.LibraryID(id), "recommended")
 	page := core.RowPage{Key: key, Length: core.PageLength{Rows: 2}, Rows: []core.Row{
 		{ID: "raaaaaaaa", Source: core.RowSource{Kind: "recently-added"},
 			Placement: core.RowPlacement{Mode: core.PlacementPinned, Position: 1}},
 		{ID: "rbbbbbbbb", Source: core.RowSource{Kind: "continue-watching"},
 			Placement: core.RowPlacement{Mode: core.PlacementPinned, Position: 2}},
 	}}
+	if media == core.TypeShow {
+		page.Rows[0].Source.Kind = "continue-watching"
+		page.Rows[1].Source.Kind = "up-next"
+		page.Rows = append(page.Rows, core.Row{ID: "rcccccccc", Source: core.RowSource{Kind: "trending"}, Placement: core.RowPlacement{Mode: core.PlacementAuto}})
+	}
 	if _, err := a.personalize.SavePage(ctx, page); err != nil {
 		t.Fatal(err)
 	}
 	exp := a.frontends.velaExperience
-	req := frontend.RowRequest{Viewer: viewer, Placement: frontend.PlacementLibrary, ViewID: "1",
+	req := frontend.RowRequest{Viewer: viewer, Placement: frontend.PlacementLibrary, ViewID: strconv.Itoa(id),
 		Device: frontend.Device{ID: "real-web-device", Product: "Vela", Platform: "Web"}, Limit: 50}
 	sit := situationFor(req)
 	sit.Now, sit.Daypart, sit.Weekend = at, core.DaypartAt(at), core.IsWeekend(at)
@@ -84,6 +117,21 @@ func TestMoviesPreviewMatchesVelaRowSnapshot(t *testing.T) {
 	preview, err := a.personalize.PreviewPage(ctx, viewer, key, core.PagePreviewRequest{Device: core.DeviceWeb, At: at, Count: 50})
 	if err != nil {
 		t.Fatal(err)
+	}
+	if media == core.TypeShow {
+		ghost := slices.IndexFunc(preview.Rows, func(r core.HomeRow) bool { return r.RowID == page.Rows[0].ID })
+		if ghost == -1 || !preview.Rows[ghost].Ghost || preview.Rows[ghost].EmptyReason != "home-overlap" || preview.Rows[ghost].EmptyCount != 5 {
+			t.Fatalf("expected Home overlap for all five Continue Watching titles: %+v", preview.Rows)
+		}
+		if len(rows) == 0 || rows[0].Layout.Present.RowID != page.Rows[1].ID || len(rows[0].Entries) != 3 {
+			t.Fatalf("expected fixed Up Next with three episodes before Trending: %+v", rows)
+		}
+		drawer, err := a.personalize.PreviewPageRow(ctx, viewer, key, core.RowPreviewRequest{
+			Page: &page, Row: page.Rows[0], Device: core.DeviceWeb, At: at,
+		})
+		if err != nil || len(drawer.Rows) != 1 || drawer.Rows[0].EmptyReason != "home-overlap" {
+			t.Fatalf("Content preview = %+v, %v", drawer, err)
+		}
 	}
 	shown := slices.DeleteFunc(preview.Rows, func(row core.HomeRow) bool { return row.Ghost || row.PageFull })
 	if len(rows) != 2 || len(shown) != len(rows) {
@@ -107,8 +155,13 @@ func TestMoviesPreviewMatchesVelaRowSnapshot(t *testing.T) {
 	}
 }
 
-type parityRowCandidates []frontend.Row
+type parityRowCandidates struct {
+	home, library []frontend.Row
+}
 
-func (rows parityRowCandidates) Rows(context.Context, frontend.RowRequest) ([]frontend.Row, error) {
-	return cloneHomeRows(rows), nil
+func (rows parityRowCandidates) Rows(_ context.Context, req frontend.RowRequest) ([]frontend.Row, error) {
+	if req.Placement == frontend.PlacementHome {
+		return cloneHomeRows(rows.home), nil
+	}
+	return cloneHomeRows(rows.library), nil
 }

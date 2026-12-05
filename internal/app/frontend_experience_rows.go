@@ -51,10 +51,19 @@ func (r appCandidateRanker) Library(ctx context.Context, viewer *core.User, kind
 	if allow == nil {
 		allow = r.fallback
 	}
+	hc := candidateHubContext(sit)
+	var hubs []core.Hub
+	var err error
 	if allow != nil {
-		return rankedCandidates(r.app.personalize.SectionCandidatesWithPolicy(ctx, viewer, kind, candidateHubContext(sit), limit, allow))
+		hubs, err = r.app.personalize.SectionCandidatesWithPolicy(ctx, viewer, kind, hc, limit, allow)
+	} else {
+		hubs, err = r.app.personalize.SectionCandidatesFor(ctx, viewer, kind, hc, limit)
 	}
-	return rankedCandidates(r.app.personalize.SectionCandidatesFor(ctx, viewer, kind, candidateHubContext(sit), limit))
+	if err != nil {
+		return nil, err
+	}
+	utility := r.app.personalize.LibraryUtilityHubs(ctx, viewer, kind, hc, limit, allow)
+	return rankedCandidates(append(utility, hubs...), nil)
 }
 
 type appResumeCandidates struct {

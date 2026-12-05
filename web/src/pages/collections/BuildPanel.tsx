@@ -341,6 +341,9 @@ export function BuildPanel({
               key={i}
               index={i}
               source={s}
+              mediaType={
+                s.kind === "titles" && spec.mediaType !== "mixed" ? spec.mediaType : undefined
+              }
               pickedSort={
                 spec.sort === "source" ? "" : SORTS.find((sort) => sort.value === spec.sort)?.label
               }

@@ -33,7 +33,7 @@ func arrangePage(rows []core.HomeRow, pl *pagePlan, user int64, hc core.HubConte
 	var activeRows []core.HomeRow
 	for _, row := range rows {
 		p := pl.match(row)
-		if p == nil || !rowHasItems(row) {
+		if p == nil || row.EmptyReason != "" || !rowHasItems(row) {
 			continue
 		}
 		if code, _ := p.hiddenReason(user, hc); code != "" {
@@ -56,11 +56,17 @@ func arrangePage(rows []core.HomeRow, pl *pagePlan, user int64, hc core.HubConte
 		applyRule(&row, p)
 		if code, why := p.hiddenReason(user, hc); why != "" {
 			row.Hidden, row.HiddenCode, row.HiddenReason = true, code, why
+			row.EmptyReason, row.EmptyCount, row.MinimumCount = "", 0, 0
 			hidden = append(hidden, row)
 			continue
 		}
 		if row.DuplicateOf != "" {
 			row.Hidden, row.HiddenCode, row.HiddenReason = true, "duplicate", duplicateRowReason
+			hidden = append(hidden, row)
+			continue
+		}
+		if row.EmptyReason != "" {
+			row.Hidden = true
 			hidden = append(hidden, row)
 			continue
 		}
@@ -80,6 +86,7 @@ func arrangePage(rows []core.HomeRow, pl *pagePlan, user int64, hc core.HubConte
 		}
 		pool = append(pool, arrangeCandidate{row, cp, 0, explicitAlways})
 	}
+	compactMissingPins(pl, pool)
 	// Explanation-only hidden rows are absent from the apps' candidate list.
 	// Compute ranking from the eligible pool so their presence in a preview
 	// cannot change the relative effect of owner priority weights.
@@ -216,8 +223,10 @@ func arrangePage(rows []core.HomeRow, pl *pagePlan, user int64, hc core.HubConte
 	}
 	orderFanOuts(out, placed)
 	for i, p := range placed {
-		if p != nil && p.Mode == core.PlacementPinned && p.Slot > 0 && p.Slot != i+1 {
-			out[i].Why = pinMovedWhy(p, i+1, out)
+		if p != nil && p.Mode == core.PlacementPinned {
+			if original := pl.byRow[p.RowID]; original != nil && original.Slot > 0 && original.Slot != i+1 {
+				out[i].Why = pinMovedWhy(original, i+1, out)
+			}
 		}
 	}
 	etherPlacedWhy(out)
@@ -230,6 +239,57 @@ func arrangePage(rows []core.HomeRow, pl *pagePlan, user int64, hc core.HubConte
 		}
 	}
 	return append(out, hidden...)
+}
+
+func compactMissingPins(pl *pagePlan, pool []arrangeCandidate) {
+	if pl == nil {
+		return
+	}
+	present := map[int]bool{}
+	for _, c := range pool {
+		if c.explicitAlways && c.p.Slot > 0 {
+			present[c.p.Slot] = true
+		}
+	}
+	gaps := missingPinSlots(pl, present)
+	for i, c := range pool {
+		if !c.explicitAlways || c.p.Slot <= 1 {
+			continue
+		}
+		p := *c.p
+		p.Slot = compactPinSlot(c.p.Slot, gaps)
+		pool[i].p = &p
+	}
+}
+
+// A configured fixed spot only takes space when its row can show.
+func missingPinSlots(pl *pagePlan, present map[int]bool) []int {
+	var gaps []int
+	for _, p := range pl.rules {
+		slot := p.Slot
+		switch {
+		case p.Mode == core.PlacementPinned:
+		case p.Mode == core.PlacementHide && p.row != nil && p.row.Placement.Mode == core.PlacementPinned:
+			slot = p.row.Placement.Position
+		default:
+			continue
+		}
+		if slot > 0 && !present[slot] {
+			gaps = append(gaps, slot)
+			present[slot] = true // Count a shared slot once.
+		}
+	}
+	return gaps
+}
+
+func compactPinSlot(slot int, gaps []int) int {
+	at := slot
+	for _, gap := range gaps {
+		if gap < slot {
+			at--
+		}
+	}
+	return at
 }
 
 // A split watchlist occupies two slots only when both shelves have titles.
@@ -285,8 +345,13 @@ func pinToPositions(rows []core.HomeRow, pl *pagePlan) []core.HomeRow {
 		return rows
 	}
 	sort.SliceStable(pins, func(i, j int) bool { return pins[i].at < pins[j].at })
+	present := map[int]bool{}
 	for _, p := range pins {
-		at := min(p.at-1, len(rest))
+		present[p.at] = true
+	}
+	gaps := missingPinSlots(pl, present)
+	for _, p := range pins {
+		at := min(compactPinSlot(p.at, gaps)-1, len(rest))
 		rest = append(rest[:at], append([]core.HomeRow{p.row}, rest[at:]...)...)
 	}
 	return rest
@@ -385,7 +450,9 @@ func pinMovedWhy(p *rule, at int, rows []core.HomeRow) string {
 }
 
 func resetPlacement(row core.HomeRow) core.HomeRow {
-	row.Hidden, row.HiddenCode, row.HiddenReason = false, "", ""
+	if row.EmptyReason == "" {
+		row.Hidden, row.HiddenCode, row.HiddenReason = false, "", ""
+	}
 	row.Slot, row.Pinned = 0, false
 	row.Layer, row.Mode, row.RowID, row.Why = core.RowLayerEther, "", "", "Fits what this viewer plays"
 	return row
@@ -539,6 +606,10 @@ func (e *Engine) finalizeHomeRowsWithDefault(ctx context.Context, user *core.Use
 			always := p != nil && p.Status == "always" && p.active(user.ID, hc)
 			curated := curateFeed(r, taste)
 			if curated.Hidden {
+				if !always && len(curated.Items) > 0 {
+					setMinimumDiagnostic(&curated, len(curated.Items), 3)
+					kept = append(kept, curated)
+				}
 				if always {
 					if len(curated.Items) > 0 {
 						curated.Hidden = false
@@ -558,10 +629,13 @@ func (e *Engine) finalizeHomeRowsWithDefault(ctx context.Context, user *core.Use
 		kept = append(kept, r)
 	}
 	rows = e.applyEtherCollections(ctx, pl, user, hc, kept)
+	rows = e.skipHomeUtilityTitles(ctx, user, hc, pl, rows)
 	out := []core.HomeRow{}
 	for _, row := range arrangePage(rows, pl, user.ID, hc, def) {
 		if !row.Hidden {
 			out = append(out, row)
+		} else if diagnostics, ok := ctx.Value(pageDiagnosticsKey{}).(*[]core.HomeRow); ok && pl.key != core.PageHome && row.EmptyReason != "" {
+			*diagnostics = append(*diagnostics, row)
 		}
 	}
 	return out
@@ -692,7 +766,7 @@ func (e *Engine) finalizeNeutralHome(ctx context.Context, user *core.User, situa
 			}
 			candidate = core.NeutralHomeRow{ID: row.HubID, Title: row.Title, Kind: SourceSurface}
 		}
-		if row.Hub.CollectionEdited {
+		if row.Hub.CollectionEdited || (row.Kind == KindContinue || row.Kind == KindRecentlyAdded) && len(candidate.Items) != len(row.Items) {
 			candidate.Items, candidate.ItemCount = row.Items, row.Hub.ItemCount
 			candidate.CollectionEdited = true
 		}
@@ -825,6 +899,22 @@ var _ core.PolicyHomeCandidateSource = (*Engine)(nil)
 
 func (e *Engine) SectionCandidatesFor(ctx context.Context, u *core.User, t core.MediaType, hc core.HubContext, limit int) ([]core.Hub, error) {
 	return toHubs(e.home(ctx, u, hc, t, limit, false).Rows), nil
+}
+
+// LibraryUtilityHubs supplies library rows to apps that do not build their own
+// Continue Watching and Recently Added shelves.
+func (e *Engine) LibraryUtilityHubs(ctx context.Context, user *core.User, media core.MediaType, hc core.HubContext, limit int, allow func(context.Context, *core.User, *core.Title) bool) []core.Hub {
+	pl := e.planFor(ctx, userID(user), e.sectionFor(media, hc))
+	if user == nil || hc.HomeScoped || !pl.listed[KindContinue] && !pl.listed[KindRecentlyAdded] {
+		return nil
+	}
+	var out []core.Hub
+	for _, row := range e.libraryUtilityRows(ctx, user, media, hc.SectionID, max(1, limit), allow) {
+		if p := pl.match(row); p != nil && p.active(user.ID, hc) {
+			out = append(out, row.Hub)
+		}
+	}
+	return out
 }
 
 func (e *Engine) LayoutDefaults() map[string]int {

@@ -151,6 +151,9 @@ export function CollectionDetail({
             >
               {spec.name}
             </h2>
+            {spec.builtIn && spec.id === "ether-row-newly-available-episodes" ? (
+              <p className="mt-2 text-sm text-fg-muted">{t("Available as a row on Home only.")}</p>
+            ) : null}
             {spec.description ? (
               <p className="mt-2 max-w-xl text-sm leading-relaxed text-fg-muted">
                 {spec.updates ? t(spec.description) : spec.description}

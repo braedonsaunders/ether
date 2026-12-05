@@ -339,7 +339,11 @@ function SourceBody({
       );
     case "titles":
       return (
-        <HandPicked keys={(source.keys ?? []) as string[]} onChange={(keys) => set({ keys })} />
+        <HandPicked
+          mediaType={fixedMediaType}
+          keys={(source.keys ?? []) as string[]}
+          onChange={(keys) => set({ keys })}
+        />
       );
     default:
       return <GenericParams descriptor={descriptor} source={source} set={set} label={label} />;
@@ -539,7 +543,15 @@ function DiscoverParams({
 }
 
 /** Hand-picked titles: search to add, drag (or use the arrows) to set the order. */
-function HandPicked({ keys, onChange }: { keys: string[]; onChange: (k: string[]) => void }) {
+function HandPicked({
+  keys,
+  onChange,
+  mediaType,
+}: {
+  keys: string[];
+  onChange: (k: string[]) => void;
+  mediaType?: "movie" | "show";
+}) {
   const [known, setKnown] = useState<Record<string, TitleCard>>({});
   const move = (i: number, d: -1 | 1) => {
     const j = i + d;
@@ -549,6 +561,8 @@ function HandPicked({ keys, onChange }: { keys: string[]; onChange: (k: string[]
   return (
     <div className="space-y-3">
       <TitleSearch
+        type={mediaType}
+        showMediaType
         excludeKeys={new Set(keys)}
         onPick={(title) => {
           setKnown((k) => ({ ...k, [title.key]: title }));

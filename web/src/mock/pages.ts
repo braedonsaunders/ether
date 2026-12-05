@@ -544,9 +544,21 @@ export function createPagesMock(deps: Deps) {
       key,
       length: { rows: 8 },
       rows: [
-        row("recently-added", {
-          placement: { mode: "pinned", position: 1, audience: { mode: "everyone" } },
-        }),
+        ...(lib?.mediaType === "show"
+          ? [
+              row("continue", {
+                placement: { mode: "pinned", position: 1, audience: { mode: "everyone" } },
+              }),
+              row("up-next", {
+                placement: { mode: "pinned", position: 2, audience: { mode: "everyone" } },
+              }),
+              row("recently-added"),
+            ]
+          : [
+              row("recently-added", {
+                placement: { mode: "pinned", position: 1, audience: { mode: "everyone" } },
+              }),
+            ]),
         row("new"),
         row("trending", { source: { kind: "trending", params: { window: "week" } } }),
         row("top-rated", { placement: { mode: "auto", audience: { mode: "everyone" } } }),
@@ -714,6 +726,7 @@ export function createPagesMock(deps: Deps) {
     const names = new Map(deps.viewers().map((v) => [v.id, v.title]));
     const ghosts: PreviewRow[] = [];
     const pinned: { pos: number; rows: PreviewRow[] }[] = [];
+    const fixedSlots = new Set<number>();
     const auto: PreviewRow[][] = [];
     const banners: PreviewRow[] = [];
     for (const base of page.rows) {
@@ -725,9 +738,16 @@ export function createPagesMock(deps: Deps) {
       };
       const pl = r.placement;
       const info = sourceInfo(r.source.kind);
+      if (pl.mode === "pinned") fixedSlots.add(pl.position ?? 1);
+      if (pl.mode === "hide" && base.placement.mode === "pinned") {
+        fixedSlots.add(base.placement.position ?? 1);
+      }
       const ghost = (
         hiddenReason: string,
-        hints?: Pick<PreviewRow, "previewAs" | "previewAt" | "emptyReason">,
+        hints?: Pick<
+          PreviewRow,
+          "previewAs" | "previewAt" | "emptyReason" | "emptyCount" | "minimumCount"
+        >,
       ) => {
         ghosts.push({
           hubId: `${r.id}~ghost`,
@@ -796,6 +816,23 @@ export function createPagesMock(deps: Deps) {
         ghost("Hidden for Typical viewer: personal row", { emptyReason: "no-history" });
         continue;
       }
+      if (
+        viewer &&
+        pageLib?.mediaType === "show" &&
+        page.skipHome !== false &&
+        r.source.kind === "continue"
+      ) {
+        ghost("All 5 titles already show on Home.", { emptyReason: "home-overlap", emptyCount: 5 });
+        continue;
+      }
+      if (pageLib?.mediaType === "show" && pl.mode === "auto" && r.source.kind === "top-rated") {
+        ghost("Only 3 titles. Give this row a fixed spot to show it.", {
+          emptyReason: "minimum-size",
+          emptyCount: 3,
+          minimumCount: 5,
+        });
+        continue;
+      }
       const built: PreviewRow[] = fan.map((l) => {
         const libName = l?.name;
         return {
@@ -844,7 +881,7 @@ export function createPagesMock(deps: Deps) {
                     `${r.id}${r.source.kind}${JSON.stringify(r.source.params)}${l?.id ?? ""}`,
                     l ?? pageLib,
                     kid,
-                    perRow,
+                    r.source.kind === "up-next" ? Math.min(3, perRow) : perRow,
                   ),
         };
       });
@@ -875,7 +912,11 @@ export function createPagesMock(deps: Deps) {
       } else rows.push(row);
     }
     pinned.sort((a, b) => a.pos - b.pos);
-    for (const pin of pinned) rows.splice(pin.pos - 1, 0, ...pin.rows);
+    const filledSlots = new Set(pinned.map(({ pos }) => pos));
+    for (const pin of pinned) {
+      const gaps = [...fixedSlots].filter((pos) => pos < pin.pos && !filledSlots.has(pos)).length;
+      rows.splice(pin.pos - gaps - 1, 0, ...pin.rows);
+    }
     rows.unshift(...banners);
     rows.push(...ghosts, ...overflow);
     // Collection copies in the mock stand in for identical title lists.
@@ -1068,21 +1109,30 @@ export function createPagesMock(deps: Deps) {
     if (sub === "rows" && seg[3] === "preview" && method === "POST") {
       const b = body as {
         row: PageRow;
+        page?: RowPage;
         collectionPage?: boolean;
         viewer?: number;
         device?: string;
         at?: string;
         count?: number;
       };
-      const page = {
-        ...current(key).page,
-        rows: [
-          {
-            ...b.row,
-            placement: { mode: "auto" as const, audience: { mode: "everyone" as const } },
-          },
-        ],
-      };
+      const page =
+        b.page && !b.collectionPage
+          ? {
+              ...b.page,
+              rows: b.page.rows.some((r) => r.id === b.row.id)
+                ? b.page.rows.map((r) => (r.id === b.row.id ? b.row : r))
+                : [...b.page.rows, b.row],
+            }
+          : {
+              ...current(key).page,
+              rows: [
+                {
+                  ...b.row,
+                  placement: { mode: "auto" as const, audience: { mode: "everyone" as const } },
+                },
+              ],
+            };
       const p = preview(key, {
         page,
         viewer: b.viewer,
@@ -1090,7 +1140,7 @@ export function createPagesMock(deps: Deps) {
         at: b.at,
         count: b.count,
       });
-      const rows = p.rows?.filter((r) => !r.ghost) ?? [];
+      const rows = p.rows?.filter((r) => r.rowId === b.row.id && (b.page || !r.ghost)) ?? [];
       const collection = rows[0]?.items?.[0];
       const layout = b.collectionPage && b.row.collectionPage;
       let collectionPage;

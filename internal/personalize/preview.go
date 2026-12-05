@@ -18,6 +18,7 @@ import (
 // stored, memoized or recorded as an impression.
 
 type previewPageKey struct{}
+type pageDiagnosticsKey struct{}
 
 // previewKey returns the page a preview asks for, when it is a rows tab of
 // the section's library (a library's second rows tab is not its default).
@@ -87,6 +88,7 @@ func (e *Engine) PreviewPage(ctx context.Context, viewer *core.User, key core.Pa
 			r.Ghost = true
 			gate, _ := rr.hiddenReason(user.ID, hc)
 			switch {
+			case r.EmptyReason != "": // Shared assembly already recorded the cause.
 			case r.DuplicateOf != "":
 				r.EmptyReason = "duplicate"
 			case gate != "":
@@ -254,7 +256,9 @@ func (e *Engine) previewRows(ctx context.Context, user *core.User, hc core.HubCo
 	var available bool
 	var err error
 	if e.opts.AppPageRows != nil && ctx.Value(rawEtherRowsKey{}) == nil {
-		served, available, err = e.opts.AppPageRows(ctx, user, key, hc, count)
+		var suppressed []core.HomeRow
+		served, available, err = e.opts.AppPageRows(context.WithValue(ctx, pageDiagnosticsKey{}, &suppressed), user, key, hc, count)
+		served = append(served, suppressed...)
 		if err != nil {
 			return nil, err
 		}
@@ -323,9 +327,11 @@ func (e *Engine) describeServedPage(ctx context.Context, user *core.User, key co
 		if rule := pl.byRow[row.RowID]; rule != nil {
 			row.Look, row.Mode = rule.Look, rule.Mode
 		}
-		row.Slot = i + 1
+		if !row.Hidden {
+			row.Slot = i + 1
+		}
 		shown[row.HubID] = true
-		if row.RowID != "" && !row.Hidden {
+		if row.RowID != "" {
 			shown[row.RowID] = true
 		}
 	}
@@ -486,13 +492,25 @@ func (e *Engine) PreviewPageRow(ctx context.Context, viewer *core.User, key core
 	probe := core.RowPage{Key: key, Length: core.PageLength{Rows: core.MaxRowsPerLibraryRow + 1}, SkipHome: base.SkipHome}
 	row.Placement = core.RowPlacement{Mode: core.PlacementPinned, Position: 1, Audience: core.Audience{Mode: core.AudienceEveryone}}
 	probe.Rows = []core.Row{row}
-	pp, err := e.PreviewPage(ctx, viewer, key, core.PagePreviewRequest{Page: &probe, Device: req.Device, At: req.At, Count: max(req.Count, 24)})
+	page := probe
+	if req.Page != nil && !req.CollectionPage {
+		page = clonePage(*req.Page)
+		row = req.Row
+		row.ID = probe.Rows[0].ID
+		i := slices.IndexFunc(page.Rows, func(r core.Row) bool { return r.ID == row.ID })
+		if i >= 0 {
+			page.Rows[i] = row
+		} else {
+			page.Rows = append(page.Rows, row)
+		}
+	}
+	pp, err := e.PreviewPage(ctx, viewer, key, core.PagePreviewRequest{Page: &page, Device: req.Device, At: req.At, Count: max(req.Count, 24)})
 	if err != nil {
 		return nil, err
 	}
 	out := &core.RowPreview{Rows: []core.HomeRow{}}
 	for _, r := range pp.Rows {
-		if !r.Ghost && r.RowID == row.ID {
+		if r.RowID == row.ID && (req.Page != nil || !r.Ghost) {
 			out.Rows = append(out.Rows, r)
 			out.Total += len(r.Items) + len(r.Hub.Collections)
 		}

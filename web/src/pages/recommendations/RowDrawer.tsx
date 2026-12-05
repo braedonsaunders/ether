@@ -53,6 +53,7 @@ import {
   type PageLibrary,
   type PageRow,
   type PageSource,
+  type PreviewRequest,
   type PreviewRow,
   type RowCard,
   type RowLook,
@@ -63,7 +64,7 @@ import {
   type Schedule,
   type SchedulePreset,
 } from "../../lib/pages";
-import { KindChip, RowGrid, VelaOnlyChip } from "./RowVisuals";
+import { KindChip, previewCountReason, RowGrid, VelaOnlyChip } from "./RowVisuals";
 
 export type DrawerState =
   | {
@@ -89,7 +90,7 @@ export interface DrawerContext {
   viewers: Viewer[];
   /** Editing for one viewer: only Look and Placement change, just for them. */
   editingFor: Viewer | null;
-  preview: { viewer?: number; device: Device; at: string };
+  preview: PreviewRequest;
   /** The draft's rows, so the picker says what's already on the page. */
   rows?: PageRow[];
   position: number;
@@ -2049,14 +2050,18 @@ function ContentTab({
               </span>
             </h4>
           ) : null}
-          <RowGrid
-            row={r}
-            showRating={source?.kind !== "collection-cards"}
-            style={row.look.style}
-            card={row.look.card}
-            numbered={row.look.numbered ?? undefined}
-            pluginName={source?.plugin}
-          />
+          {r.ghost || r.pageFull ? (
+            <p className="text-sm text-fg-muted">{previewCountReason(r) ?? r.hiddenReason}</p>
+          ) : (
+            <RowGrid
+              row={r}
+              showRating={source?.kind !== "collection-cards"}
+              style={row.look.style}
+              card={row.look.card}
+              numbered={row.look.numbered ?? undefined}
+              pluginName={source?.plugin}
+            />
+          )}
         </section>
       ))}
     </div>

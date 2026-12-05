@@ -178,11 +178,20 @@ func (a *assembly) run() []core.HomeRow {
 		return a.maxRows + 1
 	}
 	sort.SliceStable(visible, func(i, j int) bool { return priority(visible[i]) < priority(visible[j]) })
+	var tooSmall []core.HomeRow
 	visible = slices.DeleteFunc(visible, func(r *rankedRow) bool {
-		return behaviorForRowSource(r.c.source).requiresMinimum && len(r.items) < a.minItemsFor(r)
+		minimum := a.minItemsFor(r)
+		if !behaviorForRowSource(r.c.source).requiresMinimum || len(r.items) >= minimum {
+			return false
+		}
+		if len(r.items) > 0 {
+			tooSmall = append(tooSmall, a.minimumDiagnostic(r, len(r.items), minimum))
+		}
+		return true
 	})
 	out := a.fill(visible, pinned, a.maxRows)
 	a.countHeld(out)
+	out = append(out, tooSmall...)
 	for _, r := range hidden {
 		items := r.items
 		limit := a.limit
@@ -247,19 +256,22 @@ func (a *assembly) applyRowCaps(visible, pinned []*rankedRow, excluded map[*rank
 // Sparse candidates are omitted and their titles redrafted into fuller rows.
 const minRowItems = 12
 
-// rowFloor is the minimum for a row kind. Continue Watching and Up Next are
-// utility rows: one in-progress title is still worth showing.
-func (a *assembly) rowFloor(kind string) int {
-	if kind == KindContinue || kind == KindUpNext || kind == KindFavorites {
-		return 0
+// Progress rows remain useful with a single title.
+func smallPersonalRow(kind string) bool {
+	switch kind {
+	case KindContinue, KindUpNext, KindNewSeasons, KindFinishShow, KindFavorites:
+		return true
+	default:
+		return false
 	}
-	return a.minRow
 }
 
 func (a *assembly) minItemsFor(r *rankedRow) int {
 	min := r.c.minItems
-	if a.etherSpecs[r.hubID] == nil && r.c.source != core.RowSourceOwner && !a.ownerPlaced(r.c, r.hubID) {
-		floor := a.rowFloor(r.c.kind)
+	if smallPersonalRow(r.c.kind) {
+		min = 1
+	} else if a.etherSpecs[r.hubID] == nil && r.c.source != core.RowSourceOwner && !a.ownerPlaced(r.c, r.hubID) {
+		floor := a.minRow
 		if cap := a.rowCap(r.c); floor > cap {
 			floor = cap
 		}
@@ -324,6 +336,7 @@ func (a *assembly) fill(visible, pinned []*rankedRow, maxRows int) []core.HomeRo
 	}
 	ordered := order()
 	var duplicates []*rankedRow
+	var tooSmall []core.HomeRow
 	for attempt := 0; ; attempt++ {
 		var sel []*rankedRow
 		counted := 0
@@ -528,6 +541,8 @@ func (a *assembly) fill(visible, pinned []*rankedRow, maxRows int) []core.HomeRo
 			excluded[drop] = true
 			if len(picked[drop]) == 0 && len(drop.items) > 0 {
 				duplicates = append(duplicates, drop)
+			} else if count := len(picked[drop]); count > 0 {
+				tooSmall = append(tooSmall, a.minimumDiagnostic(drop, count, a.minItemsFor(drop)))
 			}
 			ordered = order()
 			continue
@@ -543,8 +558,20 @@ func (a *assembly) fill(visible, pinned []*rankedRow, maxRows int) []core.HomeRo
 			items := picked[r]
 			out = append(out, a.homeRow(r, items, max(len(r.items), len(r.tail)) > len(items)))
 		}
-		return a.describeDuplicates(out, kept, duplicates)
+		return append(a.describeDuplicates(out, kept, duplicates), tooSmall...)
 	}
+}
+
+func (a *assembly) minimumDiagnostic(r *rankedRow, count, minimum int) core.HomeRow {
+	row := a.homeRow(r, nil, false)
+	setMinimumDiagnostic(&row, count, minimum)
+	return row
+}
+
+func setMinimumDiagnostic(row *core.HomeRow, count, minimum int) {
+	row.Hidden, row.HiddenCode, row.EmptyReason = true, "minimum-size", "minimum-size"
+	row.EmptyCount, row.MinimumCount = count, minimum
+	row.HiddenReason = fmt.Sprintf("Only %d titles. Ether shows rows with %d or more here. Give this row a fixed spot to show it.", count, minimum)
 }
 
 var duplicateRowReason = extend.T("These titles already show in other rows").Source

@@ -36,8 +36,9 @@ func TestShelfIdentitySurvivesSmallCardWindows(t *testing.T) {
 			}
 			// A genuine shortage still suppresses the row at the normal window.
 			row.items = row.items[:3]
-			if rows := run(emptyModel(row), func(a *assembly) { a.limit = 12; a.minRow = 12 }); len(rows) != 0 {
-				t.Fatalf("genuinely thin shelf retained: %v", kindsOf(rows))
+			rows := run(emptyModel(row), func(a *assembly) { a.limit = 12; a.minRow = 12 })
+			if len(rows) != 1 || !rows[0].Hidden || rows[0].EmptyReason != "minimum-size" || rows[0].EmptyCount != 3 || rows[0].MinimumCount != 12 {
+				t.Fatalf("expected a hidden shelf with its actual and minimum counts: %+v", rows)
 			}
 		})
 	}

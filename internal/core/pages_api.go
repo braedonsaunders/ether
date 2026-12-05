@@ -225,6 +225,7 @@ type PageImpact struct {
 // titles for the drawer's Content tab (a fan-out returns one per library).
 type RowPreviewRequest struct {
 	CollectionPage bool      `json:"collectionPage,omitempty"`
+	Page           *RowPage  `json:"page,omitempty"`
 	Row            Row       `json:"row"`
 	Viewer         int64     `json:"viewer,omitempty"`
 	Device         string    `json:"device"`

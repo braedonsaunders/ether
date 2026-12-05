@@ -77,28 +77,8 @@ func (e *Engine) PreviewHome(ctx context.Context, user *core.User, hc core.HubCo
 			p.Rows = insertBeforeHidden(p.Rows, row)
 		}
 	} else {
-		prefix := sectionPrefix(section)
-		sidStr := fmt.Sprint(hc.SectionID)
-		var cw []candItem
-		for _, it := range e.continueItems(ctx, user, 50) {
-			if (section == core.TypeMovie) == (it.t.Type == core.TypeMovie) {
-				cw = append(cw, it)
-			}
-		}
-		cw = e.filterLibraryCandItems(ctx, hc.SectionID, cw)
-		if len(cw) > limit {
-			cw = cw[:limit]
-		}
-		var head []core.HomeRow
-		if len(cw) > 0 {
-			head = append(head, legacyRow(prefix+".inprogress."+sidStr, "Continue Watching", KindContinue,
-				"Titles you're part-way through in this library (Plex's own row).", cw))
-		}
-		if ra := e.recentlyAddedForSection(ctx, user, section, hc.SectionID, limit); len(ra) > 0 {
-			head = append(head, legacyRow(prefix+".recentlyadded."+sidStr, "Recently Added", KindRecentlyAdded,
-				"The newest additions to this library (Plex's own row).", ra))
-		}
-		p.Rows = append(head, p.Rows...)
+		p.Rows = append(e.libraryUtilityRows(ctx, user, section, hc.SectionID, limit, nil), p.Rows...)
+
 	}
 	if e.extraHomeRows != nil {
 		p.Rows = append(p.Rows, rowsFromHubs(e.extraHomeRows(ctx, user, hc, sectionName(section), limit))...)
@@ -544,6 +524,31 @@ func (e *Engine) filterLibraryCandItems(ctx context.Context, sectionID int, item
 		}
 	}
 	return out
+}
+
+// libraryUtilityRows supplies the same catalogue feeds to the console and
+// the shared app candidate path.
+func (e *Engine) libraryUtilityRows(ctx context.Context, user *core.User, section core.MediaType, id, limit int, allow func(context.Context, *core.User, *core.Title) bool) []core.HomeRow {
+	ctx = core.WithCatalogViewer(ctx, user)
+	prefix := sectionPrefix(section)
+	suffix := fmt.Sprint(id)
+	var progress []candItem
+	for _, it := range e.continueItems(ctx, user, max(50, limit)) {
+		if (section == core.TypeMovie) == (it.t.Type == core.TypeMovie) && (allow == nil || allow(ctx, user, &it.t)) {
+			progress = append(progress, it)
+		}
+	}
+	progress = e.filterLibraryCandItems(ctx, id, progress)
+	var rows []core.HomeRow
+	if len(progress) > 0 {
+		rows = append(rows, legacyRow(prefix+".inprogress."+suffix, "Continue Watching", KindContinue,
+			"Titles you're part-way through in this library.", progress[:min(len(progress), limit)]))
+	}
+	if recent := e.recentlyAddedForSection(ctx, user, section, id, limit); len(recent) > 0 {
+		rows = append(rows, legacyRow(prefix+".recentlyadded."+suffix, "Recently Added", KindRecentlyAdded,
+			"The newest additions to this library.", recent))
+	}
+	return rows
 }
 
 func legacyRow(hubID, title, kind, reason string, items []candItem) core.HomeRow {

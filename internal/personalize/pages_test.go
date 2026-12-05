@@ -59,6 +59,14 @@ func TestPinnedPageShowsListedRowsInOrder(t *testing.T) {
 	if pageHiddenReason(got, "home.top10") != "" || pageHiddenReason(got, "home.popular") != "empty" {
 		t.Fatalf("hidden reasons: %+v", got)
 	}
+	p.Rows = append(p.Rows, prow(KindTop10, core.PlacementAuto, 0))
+	p.Variants = []core.PageVariant{{Viewer: 1, Rows: []core.RowOverride{{
+		Row: p.Rows[0].ID, Placement: &core.RowPlacement{Mode: core.PlacementHide},
+	}}}}
+	got = arrangePage(rows, compilePage(p, true, 1, nil), 1, hubContext(testNow, core.DeviceTV), 20)
+	if ids := pageVisibleIDs(got); !slices.Equal(ids, []string{"home.continue", "home.top10"}) {
+		t.Fatalf("pinned page with first row hidden for the viewer = %v", ids)
+	}
 }
 
 func TestPageLengthKeepsPinsAndExcludesUnlistedRows(t *testing.T) {

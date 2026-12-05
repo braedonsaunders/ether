@@ -9,6 +9,21 @@ import { t } from "../../i18n";
 import type { TitleCard } from "../../lib/contract";
 import type { PlacementMode, PreviewRow, RowCard, RowStyle } from "../../lib/pages";
 
+export function previewCountReason(row: PreviewRow): string | undefined {
+  if (row.emptyReason === "home-overlap" && row.emptyCount != null) {
+    return t("Home already shows every title in this row ({count}).", { count: row.emptyCount });
+  }
+  if (row.emptyReason === "minimum-size" && row.emptyCount != null && row.minimumCount != null) {
+    return t(
+      "This row has {count} titles and needs {minimum}. Give it a fixed spot to show it anyway.",
+      {
+        count: row.emptyCount,
+        minimum: row.minimumCount,
+      },
+    );
+  }
+}
+
 export function PlacementChip({ mode, position }: { mode: PlacementMode; position?: number }) {
   if (mode === "hide") return null;
   return mode === "pinned" ? (

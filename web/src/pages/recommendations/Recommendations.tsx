@@ -102,7 +102,7 @@ import {
 } from "../../lib/pages";
 import { collectionIdsFromAddParam } from "../../lib/recommendations";
 import { RowDrawer, type DrawerState } from "./RowDrawer";
-import { KindChip, PlacementChip, RowBody, VelaOnlyChip } from "./RowVisuals";
+import { KindChip, PlacementChip, previewCountReason, RowBody, VelaOnlyChip } from "./RowVisuals";
 import { TuningPanel } from "./TuningPanel";
 
 const DEVICES: Device[] = ["tv", "mobile", "desktop", "web"];
@@ -793,6 +793,10 @@ export default function Recommendations() {
         atIso,
       })
     : null;
+  const previewContext = useMemo(
+    () => ({ viewer: previewAs ?? undefined, device, at: atIso ?? new Date().toISOString() }),
+    [previewAs, device, atIso, previewSig],
+  );
   useEffect(() => {
     if (!previewSig || !previewPage) return;
     const ctl = new AbortController();
@@ -803,9 +807,7 @@ export default function Recommendations() {
           previewPage.key,
           {
             page: dirty || pendingShown ? previewPage : undefined,
-            viewer: previewAs ?? undefined,
-            device,
-            at: atIso ?? new Date().toISOString(),
+            ...previewContext,
           },
           ctl.signal,
         )
@@ -1766,7 +1768,8 @@ export default function Recommendations() {
           .findIndex((row) => row.id === d.row.duplicateOf) ?? -1)
       : -1;
     const emptyHint =
-      d.row.emptyReason === "no-history" && previewAs == null
+      previewCountReason(d.row) ??
+      (d.row.emptyReason === "no-history" && previewAs == null
         ? t("Typical viewer has no watch history. Pick a real viewer in Preview to see theirs.")
         : d.row.emptyReason === "duplicate"
           ? duplicate >= 0
@@ -1777,7 +1780,7 @@ export default function Recommendations() {
             : t(
                 "The titles in this row already show elsewhere on the page. Ether shows each title only once.",
               )
-          : undefined;
+          : undefined);
     return (
       <PageRowView
         key={d.row.hubId}
@@ -2132,9 +2135,8 @@ export default function Recommendations() {
                   .filter((row) => row.source.kind !== FEATURED_BANNER)
                   .findIndex((row) => row.id === editingRowId) ?? -1) + 1,
           preview: {
-            viewer: previewAs ?? undefined,
-            device,
-            at: atIso ?? new Date().toISOString(),
+            ...previewContext,
+            page: previewPage ?? undefined,
           },
         }}
         onClose={closeDrawer}

@@ -457,6 +457,7 @@ export function TitleSearch({
   excludeKeys,
   action,
   includeUnbrowsable,
+  showMediaType,
   placeholder = t("Search the catalogue…"),
   label,
 }: {
@@ -467,6 +468,7 @@ export function TitleSearch({
   action?: TitleSearchAction;
   /** Include non-adult titles currently hidden by catalogue rules or release gates. */
   includeUnbrowsable?: boolean;
+  showMediaType?: boolean;
   /** Accessible name for the search box. Defaults to "Search titles". */
   label?: string;
   placeholder?: string;
@@ -526,7 +528,7 @@ export function TitleSearch({
           {t("No titles match “{query}”.", { query: debounced })}
         </p>
       ) : null}
-      {items.length ? (
+      {!loading && items.length ? (
         <ul className="max-h-72 space-y-1 overflow-auto" aria-label={t("Search results")}>
           {items.map((item) => {
             const added = excludeKeys?.has(item.key);
@@ -548,7 +550,18 @@ export function TitleSearch({
                   <span className="min-w-0 flex-1">
                     <span className="block truncate text-fg">{item.title}</span>
                     <span className="block truncate text-xs text-fg-muted">
-                      {titleSubtitle(item)}
+                      {showMediaType
+                        ? [
+                            titleSubtitle(item),
+                            item.type === "movie"
+                              ? t("Movie")
+                              : item.type !== "show"
+                                ? t("TV")
+                                : undefined,
+                          ]
+                            .filter(Boolean)
+                            .join(" · ")
+                        : titleSubtitle(item)}
                     </span>
                   </span>
                   {added ? (

@@ -319,10 +319,10 @@ func TestDedupeBeforeTruncation(t *testing.T) {
 			}
 		})
 	}
-	// Without the page length every row drafts as an equal: Comfort steals
-	// two titles and New This Week is too thin to show.
-	if r := rowByKind(page(0), KindNewThisWeek); r != nil {
-		t.Fatalf("expected the old starvation without a page length: %v", kindsOf(page(0)))
+	// Without the page length every row drafts as an equal: Comfort takes
+	// enough titles to leave New This Week below its minimum.
+	if r := rowByKind(page(0), KindNewThisWeek); r == nil || !r.Hidden || r.EmptyCount != 5 || r.MinimumCount != 6 {
+		t.Fatalf("expected the thin-row diagnosis without a page length: %+v", r)
 	}
 	rows := page(2)
 	nt := rowByKind(rows, KindNewThisWeek)
