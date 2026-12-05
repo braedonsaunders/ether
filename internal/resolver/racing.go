@@ -15,6 +15,7 @@ import (
 )
 
 type candidate struct {
+	media              core.MediaInfo
 	rangeFit           int
 	sourcePreferred    bool     // source routing deliberately selected this candidate as the leader
 	knownCachedHint    bool     // caller already knows this torrent candidate is cached on debrid

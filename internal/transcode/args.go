@@ -1890,6 +1890,11 @@ func planFilterChain(s runSpec, v *core.StreamInfo, pic picturePlan, accel strin
 				chain = append(chain, "format=yuv420p10le", "tonemapx=tonemap=hable:desat=0:t=bt709:m=bt709:p=bt709:format=yuv420p")
 			} else if !dv5 {
 				if filt, ok := cpuToneMap(s.Features); ok {
+					if v.DolbyVision && v.DolbyVisionProfile == 7 && !burn && s.PictureCrop == nil && pic.scaling && v.Width > 0 && v.Height > 0 &&
+						pic.w <= v.Width && pic.h <= v.Height && s.Features.hasFilter("zscale") && s.Features.hasFilter("tonemap") {
+						chain = size(chain)
+						preScaled = true
+					}
 					chain = append(chain, filt)
 				}
 			}

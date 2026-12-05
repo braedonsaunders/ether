@@ -57,7 +57,7 @@ func (i *instance) versions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	dev := requestDevice(r)
-	d, err := i.host.Experience.Item(frontend.WithColdDetail(r.Context(), k), frontend.ItemRequest{Viewer: v, Device: dev, Key: k})
+	d, err := i.versionItem(r.Context(), v, dev, k)
 	if err != nil {
 		fail(w, err, r)
 		return
@@ -92,8 +92,19 @@ func (i *instance) versions(w http.ResponseWriter, r *http.Request) {
 	if proj.autoSelectionReason != nil {
 		out["autoSelectionReason"] = proj.autoSelectionReason
 	}
-	i.prewarmDiscVersion(r, v, d.Title)
 	cache(w, r, out)
+}
+
+func (i *instance) versionItem(ctx context.Context, viewer *frontend.Viewer, dev frontend.Device, key frontend.RatingKey) (frontend.ItemDetail, error) {
+	req := frontend.ItemRequest{Viewer: viewer, Device: dev, Key: key}
+	if stored, ok := i.host.Experience.(interface {
+		StoredItem(context.Context, frontend.ItemRequest) (frontend.ItemDetail, error)
+	}); ok && !key.IsPluginKey() {
+		if detail, err := stored.StoredItem(ctx, req); err == nil {
+			return detail, nil
+		}
+	}
+	return i.host.Experience.Item(frontend.WithColdDetail(ctx, key), req)
 }
 
 func (i *instance) clearVersionChoice(w http.ResponseWriter, r *http.Request) {
@@ -201,6 +212,7 @@ type versionsProjection struct {
 // with ("" for Auto) and the release it reads now, which moves on a failover.
 // Release carries at least its ID; Media is the session's media when known.
 type activeVersion struct {
+	caps        *frontend.ClientCaps
 	intent      *frontend.PlayIntent
 	autoReason  frontend.AutoSelectionReason
 	handle      string
@@ -237,7 +249,15 @@ func (i *instance) attachActivePlaybackVersion(ctx context.Context, v *frontend.
 	scope := frontend.VersionScope{Viewer: v, Device: dev, Protocol: "vela", Caps: caps}
 	ctx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
 	defer cancel()
-	if handle, err := i.host.VersionHandles.Issue(ctx, scope, item, active.release.ID); err == nil && handle != "" {
+	offered := []frontend.ReleaseVariant{variant}
+	if _, ok := i.host.VersionHandles.(frontend.ProjectedVersionHandles); ok && active.handle == "" {
+		offered = append(offered, frontend.ReleaseVariant{ID: frontend.KindAutoVersionID})
+	}
+	handles := i.issueVersionHandles(ctx, scope, item, offered)
+	if handle := handles[frontend.KindAutoVersionID]; handle != "" {
+		plan["selectedVersionId"] = handle
+	}
+	if handle := handles[active.release.ID]; handle != "" {
 		plan["playingVersionId"] = handle
 		if offers, ok := i.host.VersionHandles.(frontend.VersionOfferRecorder); ok {
 			offers.RememberVersionOffer(scope, handle, variant)
@@ -256,7 +276,7 @@ func (i *instance) attachPlaybackVersions(ctx context.Context, v *frontend.Viewe
 	if !i.versionsAvailable() || item == 0 || item.Kind() == frontend.KindShow || item.Kind() == frontend.KindSeason {
 		return false, nil
 	}
-	d, err := i.host.Experience.Item(frontend.WithColdDetail(ctx, item), frontend.ItemRequest{Viewer: v, Device: dev, Key: item})
+	d, err := i.versionItem(ctx, v, dev, item)
 	if err != nil {
 		return false, nil
 	}
@@ -305,9 +325,13 @@ func (i *instance) titleVersionsProjection(ctx context.Context, v *frontend.View
 		caps.ClientID = frontend.PlaybackClientID("vela", dev.ID)
 	}
 	req := frontend.ResolveRequest{Title: &title, Client: caps, User: v}
+	if active.caps != nil {
+		req.Client = *active.caps
+	}
 	if activeHandle == "" {
 		req.PresentedAudioLanguages = language.ProbedAudioLanguages(active.media)
 	}
+	ctx = frontend.WithLocalResponse(frontend.WithColdDetail(ctx, title.Key))
 	var variants []frontend.ReleaseVariant
 	var err error
 	if slots, ok := i.host.Editions.(frontend.VersionSlots); ok {
@@ -625,6 +649,10 @@ func (i *instance) issueVersionHandles(ctx context.Context, scope frontend.Versi
 	}
 	if len(ids) == 0 {
 		return nil
+	}
+	if projected, ok := i.host.VersionHandles.(frontend.ProjectedVersionHandles); ok {
+		out, _ := projected.IssueProjectedVersions(ctx, scope, key, ids)
+		return out
 	}
 	if batch, ok := i.host.VersionHandles.(frontend.VersionHandleBatch); ok {
 		if out, err := batch.IssueBatch(ctx, scope, key, ids); err == nil && len(out) > 0 {
@@ -1134,7 +1162,7 @@ func pickListed(listed []frontend.ReleaseVariant, autoIdx int) bool {
 func planActiveVersion(plan frontend.PlayPlan, c client, allowTranscoding *bool) activeVersion {
 	intent := versionDeliveryIntent(c, true)
 	intent.AllowTranscoding = allowTranscoding
-	return activeVersion{intent: intent, autoReason: plan.AutoSelectionReason, handle: plan.VersionHandle, release: frontend.Release{ID: plan.ReleaseID}, releaseName: plan.ReleaseName, media: plan.Media}
+	return activeVersion{caps: plan.VersionCaps, intent: intent, autoReason: plan.AutoSelectionReason, handle: plan.VersionHandle, release: frontend.Release{ID: plan.ReleaseID}, releaseName: plan.ReleaseName, media: plan.Media}
 }
 
 func (active activeVersion) variant() frontend.ReleaseVariant {
@@ -1167,7 +1195,7 @@ func (i *instance) pollPlayingRelease(ctx context.Context, viewer *frontend.View
 	if err != nil || rel.ID == "" || rel.ID == before.release.ID {
 		return false
 	}
-	next := activeVersion{intent: before.intent, handle: before.handle, release: rel, releaseName: frontend.ReleaseDisplayName(rel), media: media}
+	next := activeVersion{caps: before.caps, intent: before.intent, handle: before.handle, release: rel, releaseName: frontend.ReleaseDisplayName(rel), media: media}
 	if before.autoReason != "" {
 		next.autoReason = frontend.AutoSourceSelection
 	}

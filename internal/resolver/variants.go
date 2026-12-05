@@ -654,7 +654,9 @@ func estimateVariantInfo(t *core.Title, rel core.Release, wanted []string) core.
 		switch {
 		case info.Source == core.SourceRemux || info.Source == core.SourceBluRay:
 			video.DolbyVisionProfile = 7
-			video.DolbyVisionCompatibilityID = 6
+			if info.HDR10 {
+				video.DolbyVisionCompatibilityID = 6
+			}
 		case !info.HDR10:
 			video.DolbyVisionProfile = 5
 		default:

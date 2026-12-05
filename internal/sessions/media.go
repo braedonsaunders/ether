@@ -256,6 +256,9 @@ func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id s
 				}
 				if entry, ok := b.bindings.Get(id); ok && entry.Started && !req.PrepareOnly {
 					b.recordPlaybackDecision(s.playID, entry.Decision)
+					if ps, ok := b.deps.Playback.Session(s.playID); ok && ps != nil {
+						mediaPath = primeOpening(req, s, hs, entry.Decision.EncodesVideo(ps.Info), adaptive, mediaPath)
+					}
 				}
 				return mediaPath, nil
 			}
@@ -667,12 +670,20 @@ func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id s
 		b.transcodeStop(id)
 		return "", err
 	}
-	if req.PrimeOpening && !req.PrepareOnly && proto == core.ProtocolHLS {
-		if opening, ok := hs.(interface{ PrimeOpening() }); ok {
-			go opening.PrimeOpening()
+	return primeOpening(req, s, hs, request.Decision.EncodesVideo(request.Info), request.AdaptiveHLS, mediaPath), nil
+}
+
+func primeOpening(req frontend.StreamRequest, s *brokerSession, hs core.HLSSession, videoEncode, adaptive bool, path string) string {
+	if !req.PrimeOpening || req.PrepareOnly || req.Format != frontend.StreamHLS || (!s.discAuthored && !videoEncode) {
+		return path
+	}
+	if opening, ok := hs.(interface{ PrimeOpening() }); ok {
+		go opening.PrimeOpening()
+		if s.public.Protocol == "vela" && adaptive && videoEncode {
+			return path + "?start=low"
 		}
 	}
-	return mediaPath, nil
+	return path
 }
 
 func httpStreamExt(container, audioCodec string) string {

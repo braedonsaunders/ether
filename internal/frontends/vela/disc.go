@@ -659,7 +659,7 @@ func (i *instance) projectDiscVersion(r *http.Request, result object, viewer *fr
 	caps.Protocol = "vela"
 	caps.ClientID = frontend.PlaybackClientID("vela", dev.ID)
 	scope := frontend.VersionScope{Viewer: viewer, Device: dev, Protocol: "vela", Caps: caps}
-	variants, err := slots.VersionSlots(r.Context(), frontend.ResolveRequest{Title: &title, User: viewer, Client: caps}, frontend.MaxVariants, true)
+	variants, err := slots.VersionSlots(frontend.WithLocalResponse(r.Context()), frontend.ResolveRequest{Title: &title, User: viewer, Client: caps}, frontend.MaxVariants, true)
 	if err != nil {
 		return
 	}
@@ -675,66 +675,8 @@ func (i *instance) projectDiscVersion(r *http.Request, result object, viewer *fr
 		}
 		meta.VersionID = id
 		result["disc"] = meta
-		i.queueDiscPrewarm(viewer, dev, title.Key, caps, id)
 		return
 	}
-	// Cold catalogue projections often do not yet know that an otherwise
-	// ordinary release is a full disc. Let the broker's disc-only resolver do
-	// that bounded discovery in the background; a later detail projection uses
-	// CachedDisc without repeating it.
-	i.queueDiscPrewarm(viewer, dev, title.Key, caps, "")
-}
-
-func (i *instance) queueDiscPrewarm(viewer *frontend.Viewer, dev frontend.Device, item frontend.RatingKey, caps frontend.ClientCaps, version string) {
-	warmer, ok := i.discSources.(interface {
-		PrewarmDisc(frontend.PlanRequest, string)
-	})
-	if !ok || viewer == nil {
-		return
-	}
-	warmer.PrewarmDisc(frontend.PlanRequest{
-		Protocol: "vela", Viewer: viewer, Device: dev, Item: item, Version: version, Caps: caps,
-		Intent: frontend.PlayIntent{ExactVersion: true, DeclaredCaps: true, Options: frontend.DecideOptions{
-			DirectPlay: true, DirectStream: true, AudioStream: -1, SubtitleStream: -1,
-		}},
-	}, "topMenu")
-}
-
-// prewarmDiscVersion is used by the standalone versions document, which does
-// not otherwise pass through projectDiscVersion. VersionSlots is a cached,
-// bounded projection; the broker independently suppresses work under load.
-func (i *instance) prewarmDiscVersion(r *http.Request, viewer *frontend.Viewer, title frontend.Title) {
-	if !i.discMenusOn() || i.discSources == nil || !i.versionsAvailable() || viewer == nil || title.Key.IsPluginKey() {
-		return
-	}
-	slots, ok := i.host.Editions.(frontend.VersionSlots)
-	if !ok {
-		return
-	}
-	dev := requestDevice(r)
-	c, _ := i.discClientFor(r)
-	declared, err := i.clientCapabilities(r, viewer, c)
-	if err != nil {
-		return
-	}
-	caps := declared.Client
-	caps.Protocol = "vela"
-	caps.ClientID = frontend.PlaybackClientID("vela", dev.ID)
-	variants, err := slots.VersionSlots(r.Context(), frontend.ResolveRequest{Title: &title, User: viewer, Client: caps}, frontend.MaxVariants, true)
-	if err != nil {
-		return
-	}
-	scope := frontend.VersionScope{Viewer: viewer, Device: dev, Protocol: "vela", Caps: caps}
-	for _, variant := range variants {
-		if _, ok := i.discVersionMeta(viewer.ID, title.Key, variant); !ok {
-			continue
-		}
-		selector := variantSelectorID(variant)
-		id := i.issueVersionHandles(r.Context(), scope, title.Key, []frontend.ReleaseVariant{variant})[selector]
-		i.queueDiscPrewarm(viewer, dev, title.Key, caps, id)
-		return
-	}
-	i.queueDiscPrewarm(viewer, dev, title.Key, caps, "")
 }
 
 func (i *instance) discVersionMeta(viewer int64, item frontend.RatingKey, variant frontend.ReleaseVariant) (frontend.TitleDisc, bool) {

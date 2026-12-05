@@ -1426,6 +1426,8 @@ type PlayPlan struct {
 	// VersionHandle is the opaque VersionHandles ID for the admitted version
 	// when one was resolved or matched for this plan.
 	VersionHandle string
+	// VersionCaps carries source selection caps to the deferred menu.
+	VersionCaps *core.ClientCaps `json:"-"`
 	// ReleaseID is the internal resolved release identity used by frontends
 	// to correlate the admitted source with offered VersionSlots (never
 	// exposed directly on external APIs).

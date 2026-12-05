@@ -411,6 +411,7 @@ type Service struct {
 	bookkeepingRunning       bool
 	bookkeepingIdle          chan struct{}
 	bgWG                     sync.WaitGroup
+	versionRankings          map[[32]byte]versionRanking
 	detailVariants           map[[32]byte]*detailVariantSnapshot        // bgMu; lazy detail labels
 	detailVariantWorkers     int                                        // bgMu
 	refills                  map[string]searchRefill                    // search key -> in-flight discovery; guarded by bgMu
@@ -1612,7 +1613,7 @@ func (s *Service) resolve(ctx context.Context, req core.ResolveRequest, profile 
 				}
 			}
 		}
-		if matched := s.matchShowChoiceCandidates(showVC, showPool); len(matched) > 0 {
+		if matched := s.matchShowChoiceCandidates(showVC, showPool, req.Client.Protocol); len(matched) > 0 {
 			if idx, payload, verr := s.validateCandidates(ctx, matched, &trace, 0); verr == nil && idx >= 0 {
 				trace.Winner = matched[idx].rel.ID
 				s.setAvailability(ctx, int64(t.Key), true, s.searchTTL())
@@ -2388,6 +2389,27 @@ func (s *Service) searchCached(ctx context.Context, req core.SearchRequest, fres
 	key := searchCacheKey(req)
 	ls, _ := ctx.Value(liveSearchContextKey{}).(*liveSearch)
 	speculative := core.SpeculativeIndexerWork(ctx)
+	readCache := func() (searchCacheEntry, bool) {
+		if fresh {
+			return searchCacheEntry{}, false
+		}
+		s.mu.RLock()
+		entry, ok := s.searchCache[key]
+		s.mu.RUnlock()
+		return entry, ok && s.now().Before(entry.expires) && entry.serves(req)
+	}
+	fromCache := func(entry searchCacheEntry) []core.Release {
+		cached := slices.Clone(entry.results)
+		core.NotePrivateHashes(ctx, entry.private)
+		if ls != nil {
+			s.finishLiveSearch(ls, cached)
+		}
+		return cached
+	}
+	entry, cacheHit := readCache()
+	if cacheHit && len(entry.results) > 0 {
+		return fromCache(entry), true, nil
+	}
 	var mark refillMark
 	// A detail search starts before playback preparation. Join it rather
 	// than spending a second set of indexer requests for the same title.
@@ -2412,6 +2434,7 @@ func (s *Service) searchCached(ctx context.Context, req core.SearchRequest, fres
 				gather.MarkIncomplete()
 				return results, false, err
 			}
+			entry, cacheHit = readCache()
 			if complete && speculative {
 				s.bgMu.Lock()
 				mark = s.refillRetryAfter[key]
@@ -2419,16 +2442,8 @@ func (s *Service) searchCached(ctx context.Context, req core.SearchRequest, fres
 			}
 		}
 	}
-	s.mu.RLock()
-	e, ok := s.searchCache[key]
-	s.mu.RUnlock()
-	if ok && !fresh && s.now().Before(e.expires) && e.serves(req) {
-		cachedRes := append([]core.Release(nil), e.results...)
-		core.NotePrivateHashes(ctx, e.private)
-		if ls != nil {
-			s.finishLiveSearch(ls, cachedRes)
-		}
-		return cachedRes, true, nil
+	if cacheHit {
+		return fromCache(entry), true, nil
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, false, err
@@ -2713,6 +2728,17 @@ func (s *Service) rankPass(ctx context.Context, env rankEnv, req core.ResolveReq
 	t := req.Title
 	videoOff, remoteCap := s.transcodeSettingsFor(req.Client)
 	menu, _ := ctx.Value(versionMenuKey{}).(bool)
+	var rankKey [32]byte
+	var reuseRanking bool
+	if len(results) > 0 && (menu || playbackSearch(ctx) && !channelAvailabilityCheck(ctx) && !core.DiscNavigation(ctx)) {
+		rankKey, reuseRanking = s.versionRankingKey(req, sreq, profile, pinID)
+	}
+	if menu && reuseRanking {
+		if ranked, ok := s.readVersionRanking(rankKey, results); ok {
+			return rankDevicePlayback(ranked, env.rcfg.PreferDirectVersions, pinID, true, nil, mobileAuto(req.Client)), false, titleRej, nil
+		}
+	}
+	captureRanking := reuseRanking && !menu && env.hot == nil && env.skipPreference == ""
 	policy, hot, exclude, rcfg, wanted, accepted := env.policy, env.hot, env.exclude, env.rcfg, env.wanted, env.accepted
 	deviceCaps, deviceRemoteCap := devicePlaybackCaps(req.Client, remoteCap, videoOff)
 	if !req.Client.Download && core.IsAutoVersionSelector(req.Prefer) && req.Client.PreferredSourceHeight >= 720 {
@@ -2762,6 +2788,7 @@ func (s *Service) rankPass(ctx context.Context, env rankEnv, req core.ResolveReq
 	preferOriginal := original != "" && releasepolicy.PrefersOriginalAudio(profile, req.User)
 	preferSubs := prefersViewerSubtitles(profile, req.User)
 	var cands []candidate
+	sourceDecision, _ := core.PlaybackSourceDecision(ctx)
 	prepared, _ := ctx.Value(preparedVideoKey{}).(preparedVideo)
 	clientRejected := false
 	// For a known catalogue namesake, a corroborated result makes name-only
@@ -2843,6 +2870,7 @@ func (s *Service) rankPass(ctx context.Context, env rankEnv, req core.ResolveReq
 			rel.Info.Stereo3D = releaseparse.StereoLayout(rel, "", probe)
 		}
 		if releaseparse.IsStereo(rel.Info.Stereo3D) && !menu && !(req.PreferredOnly && req.Prefer == rel.ID && req.Client.BroadcastBitrateKbps == 0 && !core.AutomaticVersion(ctx)) {
+			captureRanking = false // the menu must retain this release
 			ct.Rejected, ct.Reason = true, "3D copies require Play Version"
 			if trace != nil {
 				trace.Candidates = append(trace.Candidates, ct)
@@ -2897,8 +2925,20 @@ func (s *Service) rankPass(ctx context.Context, env rankEnv, req core.ResolveReq
 		}
 		videoPenalty, audio := 0, audioUnknown
 		if (reason == "" || (videoOff && reason == ReasonAboveProfileMaxResolution)) &&
-			(videoOff || rcfg.PreferDirectVersions != "off" || menu || req.Client.PreferredSourceHeight >= 720) {
+			(videoOff || rcfg.PreferDirectVersions != "off" || menu || captureRanking || req.Client.PreferredSourceHeight >= 720) {
 			videoPenalty, audio = releaseDevicePenalties(rel, t, deviceCaps, deviceRemoteCap, probe, probed, rcfg.PreferDirectVersions != "off", wanted)
+			if req.Client.Protocol == "vela" && videoPenalty == 0 && sourceDecision.Compatibility != nil {
+				facts := probe
+				if !probed && (rel.Info.DolbyVision || rel.Info.HDR10 || rel.Info.VideoCodec != "") {
+					facts = estimateVariantInfo(t, sizedForEpisode(rel), wanted)
+				}
+				if v := facts.Video(); v != nil {
+					d := sourceDecision.Compatibility(facts, &core.Resolution{Title: t.Key, Release: rel, HealthVerified: verifiedIDs[rel.ID]}, deviceCaps)
+					if d.Kind == "" || d.EncodesVideo(facts) {
+						videoPenalty = 2 + oversizedVideo(v.Height, deviceCaps.MaxHeight, facts.BitrateKbps, deviceCaps.MaxBitrateKbps)
+					}
+				}
+			}
 			if videoOff && videoPenalty > 0 && !menu {
 				reason = ReasonNeedsVideoTranscode
 			}
@@ -3045,7 +3085,7 @@ func (s *Service) rankPass(ctx context.Context, env rankEnv, req core.ResolveReq
 			ct.CompatibilityReason = strings.TrimPrefix(ct.CompatibilityReason, "; ")
 		}
 		ct.AudioUnverified = audioUnverified
-		if velaHDRSourcePreference(req.Client, profile) && core.IsAutoVersionSelector(req.Prefer) {
+		if videoPenalty == 0 && velaHDRSourcePreference(req.Client, profile) && core.IsAutoVersionSelector(req.Prefer) {
 			ct.rangeFit = velaRangeFit(rel, t, deviceCaps, probe, probed, profile)
 		}
 		tr := -1
@@ -3121,7 +3161,7 @@ func (s *Service) rankPass(ctx context.Context, env rankEnv, req core.ResolveReq
 		if addonOrdered {
 			cf = 0
 		}
-		cands = append(cands, candidate{rangeFit: ct.rangeFit, videoPenalty: videoPenalty, videoProbed: probed && probe.Video() != nil, audio: audio, localFirst: localFirst(rc, rel, policyResult.Fallback, langOK), identityWeak: !pinned && identity.ambiguous(rel, t, sreq), identityConflict: namesake && identityEv == "" && episodeRegionConflict(rel, t), audioUnverified: audioUnverified, unverifiedLangs: unverifiedLangs, fallback: belowQuality, belowScore: belowScore, counted: sc.counted, policy: policyResult, rel: rel, trace: tr, verified: verified, langOK: langOK, preferredSubtitles: preferredSubtitles, trackPreference: trackPreference, subtitlePriority: subtitlePriority, langRank: langRank, starved: starved, bandwidth: bandwidth, preDeliveryBandwidth: baseBandwidth, deliveryDemotion: deliveryDemotion, delivery: delivery, yearGuessed: yearGuessed, cf: cf, keys: keys})
+		cands = append(cands, candidate{media: probe, rangeFit: ct.rangeFit, videoPenalty: videoPenalty, videoProbed: probed && probe.Video() != nil, audio: audio, localFirst: localFirst(rc, rel, policyResult.Fallback, langOK), identityWeak: !pinned && identity.ambiguous(rel, t, sreq), identityConflict: namesake && identityEv == "" && episodeRegionConflict(rel, t), audioUnverified: audioUnverified, unverifiedLangs: unverifiedLangs, fallback: belowQuality, belowScore: belowScore, counted: sc.counted, policy: policyResult, rel: rel, trace: tr, verified: verified, langOK: langOK, preferredSubtitles: preferredSubtitles, trackPreference: trackPreference, subtitlePriority: subtitlePriority, langRank: langRank, starved: starved, bandwidth: bandwidth, preDeliveryBandwidth: baseBandwidth, deliveryDemotion: deliveryDemotion, delivery: delivery, yearGuessed: yearGuessed, cf: cf, keys: keys})
 	}
 	if env.seaDex != nil && len(cands) > 0 {
 		s.addSeaDexScores(env.seaDex, cands, trace)
@@ -3138,6 +3178,9 @@ func (s *Service) rankPass(ctx context.Context, env rankEnv, req core.ResolveReq
 		sort.SliceStable(ordered, func(i, j int) bool {
 			return ordered[i].keys.addonOrder < ordered[j].keys.addonOrder
 		})
+	}
+	if captureRanking && !inferAddonOrder && len(ordered) > 0 && !slices.ContainsFunc(ordered, func(c candidate) bool { return c.audioUnverified }) {
+		s.storeVersionRanking(rankKey, results, ordered)
 	}
 	if !inferAddonOrder && len(ordered) > 0 && core.IsAutoVersionSelector(req.Prefer) {
 		mode := rcfg.PreferDirectVersions

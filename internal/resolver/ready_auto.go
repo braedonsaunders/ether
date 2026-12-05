@@ -39,7 +39,9 @@ func (s *Service) resolveReadyAuto(ctx context.Context, req core.ResolveRequest,
 	if len(pool) == 0 {
 		return nil
 	}
-	pool = s.normalizeSearchResults(search, pool)
+	if len(library)+len(feed) != 0 || prepared != nil {
+		pool = s.normalizeSearchResults(search, pool)
+	}
 	seen := make(map[string]bool, len(pool))
 	pool = slices.DeleteFunc(pool, func(r core.Release) bool {
 		duplicate := seen[r.ID]
@@ -108,7 +110,7 @@ func (s *Service) resolveReadyAuto(ctx context.Context, req core.ResolveRequest,
 		if !isPrepared && !c.verified && !s.candidateKnownCached(c) && vault.KeyOf(c.rel) == "" {
 			continue
 		}
-		probe, ok := s.probedMediaFor(c.rel)
+		probe, ok := c.media, c.videoProbed
 		if !ok && preferReadyCopy && c.knownVideoCopy() {
 			// A known-cached release can be tried before discovery using
 			// its existing compatibility estimate. Open still probes the
@@ -122,7 +124,7 @@ func (s *Service) resolveReadyAuto(ctx context.Context, req core.ResolveRequest,
 		}
 		if selection.Decide != nil {
 			d := selection.Decide(probe, &core.Resolution{Release: c.rel, Title: req.Title.Key})
-			if d.Kind == "" || videoOff && d.EncodesVideo(probe) ||
+			if d.Kind == "" || (videoOff || preferReadyCopy && c.knownVideoCopy()) && d.EncodesVideo(probe) ||
 				d.Kind == core.DecisionDirectPlay && !selection.Options.DirectPlay ||
 				d.VideoCopy && d.Kind != core.DecisionDirectPlay && !selection.Options.DirectStream {
 				continue

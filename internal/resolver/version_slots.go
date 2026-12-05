@@ -128,12 +128,13 @@ func (s *Service) currentDiscVariants(ctx context.Context, req core.ResolveReque
 			results = append(results, r)
 		}
 	}
+	results = slices.DeleteFunc(results, func(r core.Release) bool {
+		return releaseparse.DiscBackupFormat(r.Name) == ""
+	})
 	if len(results) == 0 {
 		return nil
 	}
-	// Ranking the already-local snapshots is safe here, while clearing the
-	// response marker preserves the normal play-intent eligibility rules.
-	versions, err := s.versionSlotsWithResults(core.WithoutLocalResponse(ctx), req, limit, true, results, true)
+	versions, err := s.versionSlotsWithResults(ctx, req, limit, true, results, true)
 	if err != nil {
 		return nil
 	}
@@ -572,7 +573,7 @@ func (s *Service) slotAutoWithSource(req core.ResolveRequest, strict, pool []can
 		}
 	}
 	if showVC != nil {
-		if matched := s.matchShowChoiceCandidates(showVC, pool); len(matched) > 0 {
+		if matched := s.matchShowChoiceCandidates(showVC, pool, req.Client.Protocol); len(matched) > 0 {
 			return matched[0].rel, true
 		}
 	}

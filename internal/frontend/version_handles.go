@@ -59,6 +59,12 @@ type EditionBatch interface {
 	EditionsMany(context.Context, *core.Viewer, core.Device, []core.RatingKey) (map[core.RatingKey][]Version, error)
 }
 
+// ProjectedVersionHandles stores handles from an authoritative server-side
+// version projection. Playback still verifies authorization and eligibility.
+type ProjectedVersionHandles interface {
+	IssueProjectedVersions(context.Context, VersionScope, RatingKey, []string) (map[string]string, error)
+}
+
 // VersionHandleBatch is an optional bounded batch capability. It validates the
 // whole requested offer set once and issues all handles atomically.
 type VersionHandleBatch interface {

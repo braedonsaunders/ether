@@ -190,6 +190,23 @@ func (v *versionHandles) addActiveOffers(viewer int64, device string, item core.
 	}
 }
 
+func (v *versionHandles) IssueProjectedVersions(ctx context.Context, scope frontend.VersionScope, item core.RatingKey, releases []string) (map[string]string, error) {
+	if scope.Protocol != v.protocol || scope.Viewer == nil || scope.Device.ID == "" || item == 0 || len(releases) == 0 || len(releases) > 128 {
+		return nil, core.ErrNotFound
+	}
+	out := make(map[string]string, len(releases))
+	for _, release := range releases {
+		if release == "" || len(release) > 512 {
+			return nil, core.ErrNotFound
+		}
+		out[release] = versionID(v.key, v.protocol, item, release)
+	}
+	if err := v.remember(ctx, item, out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (v *versionHandles) IssueBatch(ctx context.Context, scope frontend.VersionScope, item core.RatingKey, releases []string) (map[string]string, error) {
 	out, err := v.versionHandles(ctx, scope, item, releases, false)
 	if err != nil {

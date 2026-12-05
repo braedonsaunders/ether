@@ -374,7 +374,7 @@ func (i *instance) finishPlayback(w http.ResponseWriter, r *http.Request, v *fro
 		return
 	}
 	url, e := i.host.Sessions.StartStream(r.Context(), i.access(r, v), s.ID, frontend.StreamRequest{
-		Format: format, Position: pos, LazyStart: true, PrimeOpening: b.discAuthored && format == frontend.StreamHLS,
+		Format: format, Position: pos, LazyStart: true, PrimeOpening: format == frontend.StreamHLS && (b.discAuthored || b.TitleID != "" && !b.Queued && !audioOnly),
 		Continuous: true, AdaptiveHLS: b.Client.Features.AdaptiveHLS,
 	})
 	if e != nil {
@@ -527,7 +527,7 @@ func (i *instance) finishPlayback(w http.ResponseWriter, r *http.Request, v *fro
 		alignUnobservedLivePosition(ps)
 	}
 	versionStarted := time.Now()
-	deferVersions := !b.discAuthored && b.TitleID != "" && format == frontend.StreamHLS && !audioOnly
+	deferVersions := !b.discAuthored && b.TitleID != ""
 	if b.TitleID != "" {
 		if b.discAuthored || deferVersions {
 			ps.versionsDeferred = deferVersions
@@ -550,15 +550,6 @@ func (i *instance) finishPlayback(w http.ResponseWriter, r *http.Request, v *fro
 	i.registerPlaySession(ps)
 	send(w, 200, p)
 	projectedAt := time.Now()
-	if deferVersions && !b.Queued && plan.Decision.Kind == frontend.DecisionTranscode && !plan.Decision.VideoCopy {
-		// Prime only after the initial response is projected. Output facts
-		// above must never wait on FFmpeg startup.
-		if hs, ok := i.host.Sessions.TranscodeFor(r.Context(), s.ID); ok {
-			if opening, ok := hs.(interface{ PrimeOpening() }); ok {
-				go opening.PrimeOpening()
-			}
-		}
-	}
 	i.watchSession(v, dev, s.ID, scope, ps)
 	if deferVersions {
 		i.refreshColdVersions(r.Context(), v, dev, ps)

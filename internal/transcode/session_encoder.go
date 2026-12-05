@@ -380,8 +380,15 @@ func (s *Session) PrimeOpening() {
 	}
 	if s.adaptiveHLS {
 		rungs, _ := s.adaptiveRungsLocked()
-		if len(rungs) != 1 || rungs[0].ID != s.rungs[0].id {
+		if len(rungs) == 0 || (len(rungs) > 1 && !s.decision.EncodesVideo(s.info)) {
 			return
+		}
+		// Vela's HLS startup master advertises the lowest encode first.
+		for track, rung := range s.rungs {
+			if rung.id == rungs[len(rungs)-1].ID {
+				s.wantTrack = track
+				break
+			}
 		}
 	}
 	if err := s.startRunForLocked(s.startupSegment, false, "prime opening"); err != nil {

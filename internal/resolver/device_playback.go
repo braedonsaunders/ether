@@ -101,7 +101,7 @@ func releaseDevicePenalties(rel core.Release, title *core.Title, caps core.Clien
 			videoPenalty = 2 + oversizedVideo(rel.Info.Height, caps.MaxHeight, bitrateForRelease(rel, title), caps.MaxBitrateKbps)
 		}
 		// Missing video facts leave the release eligible for probing.
-		checkVideo = checkVideo && videoPenalty == 0 && rel.Info.VideoCodec != "" &&
+		checkVideo = checkVideo && videoPenalty == 0 && (rel.Info.VideoCodec != "" || rel.Info.DolbyVision || rel.Info.HDR10) &&
 			(rel.Info.Container != "" || caps.Protocol == "vela")
 		if !checkVideo && (!weighAudio || rel.Info.AudioCodec == "") {
 			return videoPenalty, audioUnknown

@@ -101,7 +101,7 @@ func (s *Service) reuseWarmPick(ctx context.Context, key warmPickKey, ranked []c
 		return nil
 	}
 	pick := s.takeWarmPick(key)
-	if len(pick.nzb) == 0 || pick.optimistic || s.recentlyFailedRelease(pick.release) || s.isBadRelease(pick.release) ||
+	if !rememberedVersionEligible(core.Protocol(key.surface), pick.release) || len(pick.nzb) == 0 || pick.optimistic || s.recentlyFailedRelease(pick.release) || s.isBadRelease(pick.release) ||
 		(pick.verified && s.readyPeer(ranked) >= 0) {
 		return nil
 	}
@@ -144,6 +144,9 @@ func (s *Service) reuseVerifiedPlay(ctx context.Context, req core.ResolveRequest
 		s.now().Before(prepared.ResolvedAt.Add(recentWarmPickTTL)) {
 		pick = recentWarmPick{release: prepared.Release, nzb: prepared.NZB}
 	} else if !pick.optimistic {
+		return nil
+	}
+	if !rememberedVersionEligible(req.Client.Protocol, pick.release) {
 		return nil
 	}
 	if pick.release.Protocol != core.ProtocolUsenet || len(pick.nzb) == 0 ||

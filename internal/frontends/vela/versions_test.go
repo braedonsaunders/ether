@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -477,7 +478,7 @@ func TestVelaPlaybackWithVersionAndInSessionVersionSwitch(t *testing.T) {
 		t.Fatalf("channel+versionId = %d %s", w.Code, w.Body.String())
 	}
 
-	// 2. POST /playback with valid versionId returns PlaybackPlan containing versions + selectedVersionId.
+	// 2. POST /playback with valid versionId returns the active version while the menu is deferred.
 	w = httptest.NewRecorder()
 	handler.ServeHTTP(w, velaReq("POST", "/vela/v0/playback", `{"idempotencyKey":"play-1","titleId":"`+movieGUID+`","versionId":"`+hAuto+`","positionSeconds":120,"client":{"device":{"id":"dev-1"},"hls":true}}`))
 	if w.Code != 200 {
@@ -495,7 +496,7 @@ func TestVelaPlaybackWithVersionAndInSessionVersionSwitch(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &playResp); err != nil {
 		t.Fatal(err)
 	}
-	if playResp.SelectedVersionID != hAuto || len(playResp.Versions) != 3 || len(playResp.Paths) == 0 {
+	if playResp.SelectedVersionID != hAuto || len(playResp.Versions) != 0 || len(playResp.Paths) == 0 {
 		t.Fatalf("playResp = %+v", playResp)
 	}
 
@@ -580,7 +581,7 @@ func TestVelaPlaybackWithVersionAndInSessionVersionSwitch(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &switchResp); err != nil {
 		t.Fatal(err)
 	}
-	if switchResp.SessionID != playResp.SessionID || switchResp.SourceGeneration != 2 || switchResp.SeekGeneration != 2 || switchResp.Revision != 2 || switchResp.SelectedVersionID != hSlow || switchResp.PositionSeconds != 120 {
+	if switchResp.SessionID != playResp.SessionID || switchResp.SourceGeneration != 2 || switchResp.SeekGeneration != 2 || switchResp.Revision <= playResp.Revision || switchResp.SelectedVersionID != hSlow || switchResp.PositionSeconds != 120 {
 		t.Fatalf("switchResp = %+v", switchResp)
 	}
 	if sess.lastSwitchPos != 120*time.Second {
@@ -839,8 +840,24 @@ func TestVelaVersionsReportPlayingReleaseAfterFallback(t *testing.T) {
 	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &plan) != nil {
 		t.Fatalf("POST playback %d: %s", w.Code, w.Body.String())
 	}
-	if plan.SelectedVersionID != hAuto || plan.PlayingVersionID == nil || *plan.PlayingVersionID != h1080 || !strings.HasPrefix(plan.PlayingLabel, "1080p") {
+	if len(plan.Versions) != 0 || plan.PlayingVersionID == nil || *plan.PlayingVersionID != h1080 || !strings.HasPrefix(plan.PlayingLabel, "1080p") {
 		t.Fatalf("plan selected=%q playing=%v/%q", plan.SelectedVersionID, plan.PlayingVersionID, plan.PlayingLabel)
+	}
+	for range 10_000 {
+		w = httptest.NewRecorder()
+		handler.ServeHTTP(w, velaReq("GET", "/vela/v0/sessions/"+plan.SessionID, ""))
+		var snapshot struct{ Plan versionsShape }
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &snapshot) != nil {
+			t.Fatalf("snapshot %d: %s", w.Code, w.Body.String())
+		}
+		if len(snapshot.Plan.Versions) > 0 {
+			plan = snapshot.Plan
+			break
+		}
+		runtime.Gosched()
+	}
+	if len(plan.Versions) != 2 || plan.SelectedVersionID != hAuto {
+		t.Fatalf("deferred menu was not published: %+v", plan)
 	}
 	if label, _ := plan.Versions[0]["label"].(string); label != "Auto · now "+plan.PlayingLabel || plan.Versions[0]["resolution"] != "1080p" {
 		t.Fatalf("playing Auto row = %+v", plan.Versions[0])
