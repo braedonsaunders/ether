@@ -44,8 +44,9 @@ const (
 
 	// Movies → Recommended lenses (lenses.go): type-native rows that
 	// explore the viewer's film taste from one angle each.
-	KindTasteCluster  = "taste-cluster"      // "Heist Thrillers", "Sci-Fi Thrillers"
-	KindEra           = "era-favourites"     // "Best of the '90s for You"
+	KindTasteCluster  = "taste-cluster"  // "Heist Thrillers", "Sci-Fi Thrillers"
+	KindEra           = "era-favourites" // "Best of the '90s for You"
+	KindCountry       = "made-in-a-country"
 	KindWorld         = "world-cinema"       // "Korean Cinema for You"
 	KindOccasion      = "occasion"           // "Date Night", "Family Night", "Under 100 Minutes"
 	KindAcclaimed     = "acclaimed-unseen"   // acclaimed titles by fit
@@ -174,6 +175,8 @@ var kinds = []kindInfo{
 		prior: 0.06, slug: "era", context: "era", dynamic: true, surfaces: onMovies, fits: fitsMovies, group: groupExplore, lean: leanEvergreen},
 	{kind: KindWorld, title: "<Language> Cinema for You", description: "Films in a language the viewer's history shows they watch (or world cinema across several), ranked by taste.",
 		prior: 0.06, slug: "world", context: "world", dynamic: true, surfaces: onMovies, fits: fitsMovies, group: groupExplore, lean: leanExplore},
+	{kind: KindCountry, title: extend.T("Made in a Country").Source, description: extend.T("Movies and shows from the country or region you choose.").Source,
+		prior: 0.06, slug: "country", context: "country", group: groupExplore},
 	{kind: KindOccasion, title: extend.T("Movie Night Picks").Source, description: extend.T("Date night, family night and shorter films chosen for the viewer and the time of day.").Source,
 		prior: 0.06, slug: "occasion", context: "occasion", cap: 1, sectionCap: 2, dynamic: true, surfaces: onMovies, fits: fitsMovies, group: groupExplore},
 	{kind: KindAcclaimed, title: "Acclaimed & Unseen", description: "Films with a trustworthy high rating the viewer hasn't seen, ranked by how well they fit.",

@@ -262,6 +262,51 @@ function builtinSources(): Omit<PageSource, "available" | "used" | "libraries">[
       look: {},
     },
     {
+      kind: "world-cinema",
+      title: "Cinema in a Language",
+      description:
+        "Films in a language the viewer's history shows they watch (or world cinema across several), ranked by taste.",
+      group: "browse",
+      personal: true,
+      params: [
+        CHOICE(
+          "language",
+          "Original language",
+          [
+            ["en", "English"],
+            ["fr", "French"],
+            ["ko", "Korean"],
+          ],
+          "",
+        ),
+      ],
+      look: {},
+    },
+    {
+      kind: "made-in-a-country",
+      title: "Made in a Country",
+      description: "Movies and shows from the country or region you choose.",
+      group: "browse",
+      personal: false,
+      split: true,
+      params: [
+        {
+          ...CHOICE(
+            "country",
+            "Country or region of origin",
+            [
+              ["CA", "Canada"],
+              ["KR", "South Korea"],
+              ["US", "United States"],
+            ],
+            "US",
+          ),
+          required: true,
+        },
+      ],
+      look: {},
+    },
+    {
       kind: "by-genre",
       title: "By genre",
       description: "Ether picks a genre per viewer, or pin one (Anime, Horror…)",
@@ -661,14 +706,24 @@ export function createPagesMock(deps: Deps) {
     return libName ? `${base} ${libName}` : base;
   }
 
-  function items(seed: string, lib: PageLibrary | undefined, kid: boolean, n = 12): TitleCard[] {
-    const pool = deps.catalog.filter((t) =>
-      !lib || lib.experience !== "watch" || lib.plugin
-        ? true
-        : lib.mediaType === "show"
-          ? t.type === "show"
-          : t.type === "movie",
-    );
+  function items(
+    seed: string,
+    lib: PageLibrary | undefined,
+    kid: boolean,
+    n = 12,
+    source?: PageRow["source"],
+  ): TitleCard[] {
+    const pool = deps.catalog.filter((t) => {
+      if (source?.kind === "made-in-a-country" && t.country !== (source.params?.country || "US"))
+        return false;
+      if (
+        source?.kind === "world-cinema" &&
+        (t.type !== "movie" || (source.params?.language && t.language !== source.params.language))
+      )
+        return false;
+      if (!lib || lib.experience !== "watch" || lib.plugin) return true;
+      return t.type === (lib.mediaType === "show" ? "show" : "movie");
+    });
     const start = hash(seed) % Math.max(1, pool.length - n);
     return pool.slice(start, start + n).map((t) => {
       const c = deps.card(t);
@@ -845,6 +900,7 @@ export function createPagesMock(deps: Deps) {
                     l ?? pageLib,
                     kid,
                     perRow,
+                    r.source,
                   ),
         };
       });

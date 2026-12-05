@@ -325,3 +325,26 @@ func TestContentRatingRulesMatchByLevel(t *testing.T) {
 		}
 	}
 }
+
+func TestOriginalLanguageAndOriginAreIndependent(t *testing.T) {
+	language, err := compileRules([]core.CollectionRule{cr("language", "is", "ko")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	country, err := compileRules([]core.CollectionRule{cr("country", "is", "KR")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if koreanInCanada := (&entry{lang: "ko", countriesLC: []string{"canada"}}); !language[0].matchTags(koreanInCanada) || country[0].matchTags(koreanInCanada) {
+		t.Fatal("a Korean-language Canadian title must match only the language rule")
+	}
+	if !countryEqual("ge", "georgia") {
+		t.Error("the same origin should match by code and name outside the legacy country list")
+	}
+	for _, stored := range []string{"kr", "south korea"} {
+		englishInKorea := &entry{lang: "en", countriesLC: []string{stored}}
+		if language[0].matchTags(englishInKorea) || !country[0].matchTags(englishInKorea) {
+			t.Fatalf("production origin %q must match independently of language", stored)
+		}
+	}
+}

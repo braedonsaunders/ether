@@ -2538,6 +2538,7 @@ export function createFakeServer(opts: FakeOptions = {}) {
 
   // ---- Router ------------------------------------------------------------------------
 
+  const viewerRecommendationLanguages = new Map<number, string[]>();
   const viewerCatalogRules = new Map<number, unknown>();
 
   const booksIcon = `data:image/svg+xml,${encodeURIComponent(
@@ -7814,6 +7815,12 @@ export function createFakeServer(opts: FakeOptions = {}) {
       const id = Number(seg[1]);
       const v = [...VIEWERS, ...state.dlnaGuests, ...state.addedViewers].find((x) => x.id === id);
       if (!v || state.removedViewers.has(id)) return err(404, "not_found", "no such viewer");
+      if (seg[2] === "recommendation-languages") {
+        if (method === "PUT") {
+          viewerRecommendationLanguages.set(id, (body as { languages: string[] }).languages);
+        }
+        return json({ languages: viewerRecommendationLanguages.get(id) ?? [] });
+      }
       if (seg[2] === "catalog-rules") {
         if (method === "PUT") viewerCatalogRules.set(id, body);
         const globalRules = [

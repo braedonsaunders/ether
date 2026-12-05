@@ -296,6 +296,14 @@ func (e *Engine) pageRowBase(ctx context.Context, row *core.Row, m *userModel, o
 		} else if base = fromModel(KindAiringToday); base == nil {
 			base = fromList(KindAiringToday, "airing_today", "New episode today", core.TypeShow)
 		}
+	case KindCountry:
+		base = e.originRow(ctx, src)
+	case KindWorld:
+		if src.Param("language", "") == "" {
+			base = fromModel(KindWorld)
+		} else {
+			base = e.originRow(ctx, src)
+		}
 	case KindUpcoming:
 		base = fromList(KindUpcoming, "upcoming", "Coming soon", core.TypeMovie)
 	case SourceCollection:

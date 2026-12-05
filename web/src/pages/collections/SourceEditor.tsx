@@ -389,14 +389,15 @@ function ParamInput({
 }) {
   const value = source[field.name];
   if (field.kind === "select") {
+    const options = paramOptions(field);
     return (
       <Field label={textOf(field.label)}>
         <SearchSelect
           value={String(value ?? field.placeholder ?? "")}
           onChange={(v) => v !== null && set({ [field.name]: v })}
-          options={paramOptions(field)}
+          options={options}
           ariaLabel={t("{label} {field}", { label, field: textOf(field.label) })}
-          searchable={false}
+          searchable={options.length > 8}
           {...searchSelectLabels()}
         />
       </Field>

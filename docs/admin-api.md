@@ -32,3 +32,11 @@ current publication state succeeds without changing it. A successful rebuild
 result means the existing refresh scheduler accepted the request. Pending
 rebuilds for the same collection are coalesced. A later rebuild request after
 completion schedules another build.
+
+## Viewer recommendation languages
+
+`GET /ether/api/viewers/{id}/recommendation-languages` returns the viewer's
+saved original-language preferences as `{"languages":["ko","es"]}`.
+`PUT` to the same path replaces the list. Send an empty list to clear it.
+Both methods require owner authentication. Ether gives each selected language
+the same ranking boost the next time it rebuilds the viewer's recommendations.

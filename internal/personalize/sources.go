@@ -79,7 +79,7 @@ var sourceTitles = map[string]string{
 	KindPlaylists:     "Your Playlists",
 	KindTasteCluster:  extend.T("Favourite Genres and Themes").Source,
 	KindEra:           "Best of a Decade",
-	KindWorld:         "Cinema in a Language",
+	KindWorld:         extend.T("Cinema in a Language").Source,
 	KindTopGenre:      "Top Rated in a Genre",
 	KindBridge:        "Where Two Favourites Meet",
 	KindStudio:        "More from a Studio",
@@ -93,7 +93,7 @@ var sourceGroups = map[string]string{
 	KindTrending: groupTrending, KindPopular: groupTrending, KindTop10Today: groupTrending, KindPopularServer: groupTrending,
 	KindNewReleases: groupNew, KindRecentlyAdded: groupNew, KindAiringToday: groupNew, KindNewSeasons: groupNew,
 	KindTopRated: groupTop, KindAcclaimed: groupTop, KindTopGenre: groupTop,
-	KindShowcase: groupBrowse, KindPerson: groupBrowse, KindStudio: groupBrowse, KindNetwork: groupBrowse, KindEra: groupBrowse, KindWorld: groupBrowse,
+	KindShowcase: groupBrowse, KindPerson: groupBrowse, KindStudio: groupBrowse, KindNetwork: groupBrowse, KindEra: groupBrowse, KindWorld: groupBrowse, KindCountry: groupBrowse,
 }
 
 // chartKinds draw on TMDB charts and can be one row per library.
@@ -160,6 +160,11 @@ func sourceForKind(k kindInfo) core.RowSourceInfo {
 		Personal: personalBadge(k.kind), Needs: kindNeeds(k), Split: chartKinds[k.kind] || k.kind == KindPopularServer,
 	}
 	switch k.kind {
+	case KindCountry:
+		info.Params = []core.RowParam{countryRowParam()}
+		info.Needs, info.Split = []string{core.CapCatalogue}, true
+	case KindWorld:
+		info.Params = []core.RowParam{languageRowParam()}
 	case KindTrending:
 		info.Params = []core.RowParam{paramWindow, paramGenre}
 	case KindPopular, KindTopRated, KindNewReleases:

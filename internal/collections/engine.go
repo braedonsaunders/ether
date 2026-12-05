@@ -1123,12 +1123,7 @@ func countryCode(c string) string {
 	if len(up) == 2 {
 		return up
 	}
-	for code, name := range countryNames {
-		if strings.EqualFold(name, c) {
-			return code
-		}
-	}
-	return ""
+	return countryCodesByName[up]
 }
 
 // providerSet lists what a watch-provider rule's services stream, from

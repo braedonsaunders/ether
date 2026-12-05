@@ -695,7 +695,7 @@ func (e *Engine) SetTasteOverrides(ctx context.Context, user *core.User, os []co
 	if err := ve.orNil(); err != nil {
 		return nil, err
 	}
-	if err := e.store.setOverrides(ctx, user.ID, clean, e.now()); err != nil {
+	if err := e.store.replaceOverrides(ctx, user.ID, clean, e.now(), false); err != nil {
 		return nil, err
 	}
 	e.notify("overrides:" + strconv.FormatInt(user.ID, 10))

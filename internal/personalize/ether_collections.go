@@ -289,6 +289,9 @@ func (e *Engine) resolveEtherOptions(ctx context.Context, p core.RowPage) core.R
 			maps.Copy(params, sp.Sources[0].Params)
 			if src.CollectionID != "" {
 				maps.Copy(params, src.Params)
+				if src.Kind == KindCountry {
+					params["country"] = sp.Sources[0].Params["country"]
+				}
 			} else {
 				info, _ := e.sourceInfo(src.Kind)
 				for _, param := range info.Params {

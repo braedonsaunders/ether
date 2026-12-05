@@ -51,6 +51,8 @@ func (h *Handler) personalizationRoutes(api func(pattern string, fn http.Handler
 	api("GET /api/viewers/{id}/catalog-rules", h.handleViewerCatalogRules)
 	api("PUT /api/viewers/{id}/catalog-rules", h.handleViewerCatalogRules)
 	api("GET /api/viewers/{id}", h.handleViewer)
+	api("GET /api/viewers/{id}/recommendation-languages", h.handleViewerRecommendationLanguages)
+	api("PUT /api/viewers/{id}/recommendation-languages", h.handleViewerRecommendationLanguages)
 	api("GET /api/viewers/{id}/taste", h.handleViewerTaste)
 	api("PUT /api/viewers/{id}/taste/overrides", h.handleViewerOverrides)
 	api("POST /api/viewers/{id}/refresh", h.handleViewerRefresh)
@@ -234,6 +236,41 @@ func (h *Handler) handleViewer(w http.ResponseWriter, r *http.Request) {
 		viewer
 		Recent []recentViewing `json:"recent"`
 	}{toViewer(*u, stats[u.ID]), rv})
+}
+
+type viewerRecommendationLanguages interface {
+	PreferredLanguages(context.Context, int64) ([]string, error)
+	SetPreferredLanguages(context.Context, *core.User, []string) ([]string, error)
+}
+
+func (h *Handler) handleViewerRecommendationLanguages(w http.ResponseWriter, r *http.Request) {
+	u, ok := h.viewerByID(w, r)
+	if !ok {
+		return
+	}
+	service, ok := h.deps.Personalization.(viewerRecommendationLanguages)
+	if !ok {
+		writeError(w, http.StatusServiceUnavailable, "unavailable", "Recommendation preferences are unavailable")
+		return
+	}
+	var body struct {
+		Languages []string `json:"languages"`
+	}
+	var err error
+	if r.Method == http.MethodPut {
+		if err := decodeJSON(r, &body); err != nil {
+			writeError(w, http.StatusBadRequest, "bad_json", err.Error())
+			return
+		}
+		body.Languages, err = service.SetPreferredLanguages(r.Context(), &u.User, body.Languages)
+	} else {
+		body.Languages, err = service.PreferredLanguages(r.Context(), u.ID)
+	}
+	if err != nil {
+		writeEngineError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, body)
 }
 
 func (h *Handler) handleViewerTaste(w http.ResponseWriter, r *http.Request) {

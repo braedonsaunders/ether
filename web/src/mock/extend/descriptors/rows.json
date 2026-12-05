@@ -541,6 +541,24 @@
   },
   {
     "kind": "rowSource",
+    "id": "made-in-a-country",
+    "owner": "builtin",
+    "label": {
+      "source": "Made in a Country"
+    },
+    "hint": {
+      "source": "Movies and shows from the country or region you choose."
+    },
+    "group": "browse",
+    "order": 310,
+    "meta": {
+      "hubId": "made-in-a-country",
+      "rowKind": "made-in-a-country",
+      "source": "engine"
+    }
+  },
+  {
+    "kind": "rowSource",
     "id": "occasion",
     "owner": "builtin",
     "label": {
@@ -550,7 +568,7 @@
       "source": "Date night, family night and shorter films chosen for the viewer and the time of day."
     },
     "group": "foryou",
-    "order": 310,
+    "order": 320,
     "meta": {
       "hubId": "occasion",
       "rowKind": "occasion",
@@ -568,7 +586,7 @@
       "source": "Films with a trustworthy high rating the viewer hasn't seen, ranked by how well they fit."
     },
     "group": "top",
-    "order": 320,
+    "order": 330,
     "meta": {
       "hubId": "acclaimed-unseen",
       "rowKind": "acclaimed-unseen",
@@ -586,7 +604,7 @@
       "source": "The best-rated titles in each of the viewer's favourite genres, films and series separately."
     },
     "group": "top",
-    "order": 330,
+    "order": 340,
     "meta": {
       "hubId": "top-rated-in-genre",
       "rowKind": "top-rated-in-genre",
@@ -604,7 +622,7 @@
       "source": "Titles that share something with two different viewer favourites."
     },
     "group": "foryou",
-    "order": 340,
+    "order": 350,
     "meta": {
       "hubId": "taste-bridge",
       "rowKind": "taste-bridge",
@@ -622,7 +640,7 @@
       "source": "More films from a studio or boutique label (A24, Neon, Studio Ghibli...) the viewer keeps watching."
     },
     "group": "browse",
-    "order": 350,
+    "order": 360,
     "meta": {
       "hubId": "more-from-studio",
       "rowKind": "more-from-studio",
@@ -640,7 +658,7 @@
       "source": "Shows you’re caught up on that have a recent season you haven’t started, if there are any."
     },
     "group": "new",
-    "order": 360,
+    "order": 370,
     "meta": {
       "hubId": "new-seasons",
       "rowKind": "new-seasons",
@@ -658,7 +676,7 @@
       "source": "Series the viewer started and stalled on for two weeks or more, closest to finished first."
     },
     "group": "foryou",
-    "order": 370,
+    "order": 380,
     "meta": {
       "hubId": "finish-what-you-started",
       "rowKind": "finish-what-you-started",
@@ -676,7 +694,7 @@
       "source": "Series the viewer hasn't started, ranked by fit: start with the pilot."
     },
     "group": "foryou",
-    "order": 380,
+    "order": 390,
     "meta": {
       "hubId": "start-something-new",
       "rowKind": "start-something-new",
@@ -694,7 +712,7 @@
       "source": "Ended series with every season out, that fit the viewer's taste."
     },
     "group": "foryou",
-    "order": 390,
+    "order": 400,
     "meta": {
       "hubId": "complete-series",
       "rowKind": "complete-series",
@@ -712,7 +730,7 @@
       "source": "Completed series whose finale and final season rated as high as or higher than where they began."
     },
     "group": "foryou",
-    "order": 400,
+    "order": 410,
     "meta": {
       "hubId": "sticks-the-landing",
       "rowKind": "sticks-the-landing",
@@ -730,7 +748,7 @@
       "source": "One-season stories with an ending, ranked by fit."
     },
     "group": "foryou",
-    "order": 410,
+    "order": 420,
     "meta": {
       "hubId": "limited-series",
       "rowKind": "limited-series",
@@ -748,7 +766,7 @@
       "source": "Series in an active run (airing today, or returning and recently premiered) that match the viewer's taste."
     },
     "group": "foryou",
-    "order": 420,
+    "order": 430,
     "meta": {
       "hubId": "airing-for-you",
       "rowKind": "airing-for-you",
@@ -766,7 +784,7 @@
       "source": "More series from a network or studio the viewer keeps watching."
     },
     "group": "browse",
-    "order": 430,
+    "order": 440,
     "meta": {
       "hubId": "more-from-network",
       "rowKind": "more-from-network",
@@ -784,7 +802,7 @@
       "source": "Well-rated standalone episodes you can watch in one sitting."
     },
     "group": "foryou",
-    "order": 440,
+    "order": 450,
     "meta": {
       "hubId": "standalone-episodes",
       "rowKind": "standalone-episodes",
@@ -802,7 +820,7 @@
       "source": "Titles this viewer marked as favorites."
     },
     "group": "keep",
-    "order": 450,
+    "order": 460,
     "meta": {
       "hubId": "favorites",
       "rowKind": "favorites",
@@ -820,7 +838,7 @@
       "source": "Featured titles above the rows on Vela Home."
     },
     "group": "foryou",
-    "order": 460,
+    "order": 470,
     "meta": {
       "hubId": "featured-banner",
       "rowKind": "featured-banner",
@@ -838,7 +856,7 @@
       "source": "Movies coming to cinemas or streaming in the next few months, if any match your filters."
     },
     "group": "new",
-    "order": 470,
+    "order": 480,
     "meta": {
       "hubId": "upcoming",
       "rowKind": "upcoming",
@@ -856,7 +874,7 @@
       "source": "What's on your Live TV channels right now."
     },
     "group": "live",
-    "order": 480,
+    "order": 490,
     "meta": {
       "hubId": "live",
       "rowKind": "live",
@@ -874,7 +892,7 @@
       "source": "Titles on the viewer’s watchlist."
     },
     "group": "keep",
-    "order": 490,
+    "order": 500,
     "meta": {
       "hubId": "watchlist",
       "rowKind": "watchlist",
@@ -892,7 +910,7 @@
       "source": "Movies that became playable on this server in the time you choose, newest first, if any are still available."
     },
     "group": "new",
-    "order": 500,
+    "order": 510,
     "meta": {
       "hubId": "newly-available-movies",
       "rowKind": "newly-available-movies",
@@ -910,7 +928,7 @@
       "source": "Episodes that became playable on this server in the time you choose, newest first, if any are still available."
     },
     "group": "new",
-    "order": 510,
+    "order": 520,
     "meta": {
       "hubId": "newly-available-episodes",
       "rowKind": "newly-available-episodes",
@@ -928,7 +946,7 @@
       "source": "Favourites the viewer hasn't returned to in a long while."
     },
     "group": "foryou",
-    "order": 520,
+    "order": 530,
     "meta": {
       "hubId": "rediscover",
       "rowKind": "rediscover",
@@ -946,7 +964,7 @@
       "source": "The viewer's year in titles."
     },
     "group": "foryou",
-    "order": 530,
+    "order": 540,
     "meta": {
       "hubId": "year-in-review",
       "rowKind": "year-in-review",
@@ -964,7 +982,7 @@
       "source": "One of your collections."
     },
     "group": "collections",
-    "order": 540,
+    "order": 550,
     "meta": {
       "hubId": "collection",
       "rowKind": "collection",
@@ -982,7 +1000,7 @@
       "source": "Show collections as clickable cards."
     },
     "group": "collections",
-    "order": 550,
+    "order": 560,
     "meta": {
       "hubId": "collection-cards",
       "rowKind": "collection-cards",
@@ -1000,7 +1018,7 @@
       "source": "A row a plugin draws in Vela (Sports Tonight). Only in Vela."
     },
     "group": "plugins",
-    "order": 560,
+    "order": 570,
     "meta": {
       "hubId": "surface",
       "rowKind": "surface",
@@ -1018,7 +1036,7 @@
       "source": "A shelf this library's plugin declares."
     },
     "group": "plugins",
-    "order": 570,
+    "order": 580,
     "meta": {
       "hubId": "shelf",
       "rowKind": "shelf",
@@ -1036,7 +1054,7 @@
       "source": "The library's playlists."
     },
     "group": "keep",
-    "order": 580,
+    "order": 590,
     "meta": {
       "hubId": "library-playlists",
       "rowKind": "library-playlists",

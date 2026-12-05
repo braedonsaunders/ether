@@ -133,6 +133,10 @@ func planRowKind(src core.RowSource) string {
 // plainParams reports whether a row's parameters are ones the engine's own
 // row already serves (so the row binds to it instead of being built).
 func plainParams(src core.RowSource) bool {
+	// The country source always uses the country selected in its collection.
+	if src.Kind == KindCountry {
+		return false
+	}
 	for k, v := range src.Params {
 		if v == "" {
 			continue

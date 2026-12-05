@@ -92,13 +92,13 @@ export const FIELDS = localized<FieldMeta[]>(() => [
   },
   {
     field: "country",
-    label: t("Country"),
+    label: t("Country or region of origin"),
     group: t("Content"),
     kind: "facet",
     facet: "country",
     ops: SET_OPS,
     defaultOp: "in",
-    hint: t("Production country"),
+    hint: t("Where the title was made"),
   },
   {
     field: "language",

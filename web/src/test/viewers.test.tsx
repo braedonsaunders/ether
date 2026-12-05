@@ -102,6 +102,20 @@ describe("Viewers", () => {
     expect(await screen.findByText("Pick 2", {}, WAIT)).toBeInTheDocument();
   });
 
+  it("saves recommendation languages separately from taste corrections", async () => {
+    const { fake } = renderApp("/viewers/2/taste");
+    fireEvent.click(await screen.findByRole("button", { name: "Languages I'd like more of" }));
+    fireEvent.click(await screen.findByRole("option", { name: "Korean" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+    await waitFor(() => {
+      expect(calls(fake, "PUT", "/viewers/2/recommendation-languages")[0]?.body).toEqual({
+        languages: ["ko"],
+      });
+    });
+    expect(screen.getByRole("button", { name: "Remove Korean" })).toBeInTheDocument();
+    expect(calls(fake, "PUT", "/viewers/2/taste/overrides")).toHaveLength(0);
+  });
+
   it("corrects taste from the genre chart and saves overrides", async () => {
     const { fake } = renderApp("/viewers/2/taste");
     fireEvent.click(await screen.findByRole("tab", { name: "Genres" }));
@@ -185,7 +199,8 @@ describe("Viewers", () => {
     fireEvent.focus(search);
     fireEvent.change(search, { target: { value: "Ada" } });
     fireEvent.click(await screen.findByRole("button", { name: /Ada Moreau/ }, WAIT));
-    fireEvent.click(await screen.findByRole("button", { name: /Save changes/ }));
+    const saveBar = await screen.findByRole("region", { name: "Unsaved changes" });
+    fireEvent.click(within(saveBar).getByRole("button", { name: "Save changes" }));
     await waitFor(
       () => expect(calls(fake, "PUT", "/viewers/1/taste/overrides")).toHaveLength(1),
       WAIT,

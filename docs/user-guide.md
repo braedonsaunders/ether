@@ -610,6 +610,24 @@ appear from their air dates. Items with no known release date stay hidden.
 Under **Upcoming content** in Catalog settings, **Show upcoming movies** and
 **Show upcoming episodes** list unreleased titles early; both are off by default.
 
+### Browse by language or country
+
+In **Recommendations**, open the **+** picker and look under **Browse**.
+**Cinema in a Language** can pick a language from viewing history or use a
+language you choose. **Made in a Country** shows movies and shows from the
+country or region you choose. Both use the information already in the
+catalogue.
+
+In a collection, use **Original language** to match the language a title was
+filmed in and **Country or region of origin** to match where it was made. For
+example, use both rules with **Match all** to find Korean-language productions
+from South Korea. Use **Viewers → Limits → Catalogue rules** to control which
+titles a viewer can see.
+
+Under **Viewers → People → viewer → Taste**, open **Languages I'd like more
+of**. Choose languages and save. These titles can rank higher as Ether
+updates recommendations, and titles in other languages stay eligible.
+
 ### Built-in collections: every row is editable
 
 In **Recommendations**, open a row and choose **Edit collection** under
