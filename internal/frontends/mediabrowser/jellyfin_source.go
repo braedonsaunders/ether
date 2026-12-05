@@ -31,14 +31,16 @@ func (i *instance) jellyfinViewerStreamDefaults(r *http.Request, v *frontend.Vie
 		return
 	}
 	var selection frontend.PlaybackPreferenceSelection
+	var applied bool
 	var err error
 	type scopedSelector interface {
 		SelectScoped(context.Context, int64, frontend.RatingKey, frontend.MediaInfo, string, frontend.PlaybackPreferenceScope) (frontend.PlaybackPreferenceSelection, bool, error)
 	}
 	if scoped, ok := i.host.TrackPreferences.(scopedSelector); ok {
 		dev := device(r)
-		selection, _, err = scoped.SelectScoped(r.Context(), v.ID, key, media, original, frontend.PlaybackPreferenceScope{Device: dev.ID})
-	} else {
+		selection, applied, err = scoped.SelectScoped(r.Context(), v.ID, key, media, original, frontend.PlaybackPreferenceScope{Device: dev.ID})
+	}
+	if err == nil && !applied {
 		selection, err = i.host.TrackPreferences.Select(r.Context(), v.ID, key, media, original)
 	}
 	if err != nil {
