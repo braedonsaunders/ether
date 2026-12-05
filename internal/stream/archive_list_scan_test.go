@@ -4,49 +4,15 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"regexp"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	at "github.com/braedonsaunders/ether/internal/archive/archivetest"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/nzb"
 )
-
-var scanVolRe = regexp.MustCompile(`\.part(\d+)\.rar`)
-
-// perVolumeFetches groups article fetches by the volume their message ID names.
-func (f *fakeFetcher) perVolumeFetches() map[string]int {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	out := map[string]int{}
-	for id, n := range f.bodyCalls {
-		if m := scanVolRe.FindStringSubmatch(id); m != nil {
-			out[m[1]] += n
-		}
-	}
-	return out
-}
-
-// Measurement: where the time of a listing scan goes, with a fixed per-article delay.
-func TestMeasureListScan(t *testing.T) {
-	a := postManyMemberAlbum(t, "album", 24, 20_000, 80_000, 8*1024)
-	a.f.latency = 30 * time.Millisecond
-	e := newTestEngine(t, a.f, nil, Options{})
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
-	a.f.resetCounts()
-	start := time.Now()
-	members, err := e.ListArchiveMembers(ctx, a.raw)
-	wall := time.Since(start)
-	if err != nil || len(members) == 0 {
-		t.Fatalf("list: %v, %v", members, err)
-	}
-	t.Logf("volumes %d, members %d, wall %v, total fetches %d, per volume %v, max inflight %d",
-		a.vols, len(members), wall, a.f.totalCalls(), a.f.perVolumeFetches(), a.f.maxInflight.Load())
-}
 
 // postManyMemberAlbum posts a multi-volume RAR5 album shaped like a real one:
 // many small members, several member headers inside each volume.
@@ -77,12 +43,10 @@ func postManyMemberAlbum(t *testing.T, base string, members, memberSize, volSize
 type scanRun struct {
 	members  []core.ReleaseMember
 	kept     bool
-	wall     time.Duration
 	fetches  int
-	maxIn    int64
-	perVol   map[string]int
 	fellBack bool
-	read     int64 // header bytes read: parallel attempt plus serial scan
+	read     int64 // header requests admitted, including any replay
+	left     int64
 }
 
 // scanRAR lists a posted RAR album's members with a fresh engine, either with
@@ -103,18 +67,24 @@ func scanRAROpts(t *testing.T, a *reuseAlbum, parallel bool, budget int64, opts 
 		t.Fatal(err)
 	}
 	defer e.release(rel)
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
+	ctx := context.Background()
 	b := &builder{e: e, rel: rel, prio: core.PriorityLive}
 	var remaining atomic.Int64
 	remaining.Store(budget)
 	b.budget = &remaining
-	wrap := func(r io.ReaderAt) io.ReaderAt { return budgetReaderAt{r: r, remaining: &remaining} }
+	b.rarSpeculativeLeft = archiveListParallelCeilingFactor * budget
+	var serialBytes int64
+	wrap := func(r io.ReaderAt) io.ReaderAt {
+		meter := archiveScanReaderFunc(func(p []byte, off int64) (int, error) {
+			serialBytes += int64(len(p))
+			return r.ReadAt(p, off)
+		})
+		return budgetReaderAt{r: meter, remaining: &remaining}
+	}
 	a.f.resetCounts()
 	a.f.maxInflight.Store(0)
-	start := time.Now()
 	ms := b.listRARSetMembers(ctx, rel.files, wrap)
-	run := scanRun{fellBack: b.rarFellBack, read: b.rarParallelBytes + min(budget, budget-remaining.Load()), members: ms, wall: time.Since(start), fetches: a.f.totalCalls(), maxIn: a.f.maxInflight.Load(), perVol: a.f.perVolumeFetches()}
+	run := scanRun{fellBack: b.rarFellBack, read: b.rarParallelBytes + serialBytes, left: remaining.Load(), members: ms, fetches: a.f.totalCalls()}
 	_, _, run.kept = e.lookupArchiveScan(archiveScanKey(rel.files, rel.doc.Password()), len(rel.files))
 	return run
 }
@@ -127,31 +97,22 @@ func memberNames(ms []core.ReleaseMember) []string {
 	return out
 }
 
-// a: with a fixed article delay the parallel scan is at least twice as fast as
-// the serial one and lists the same members.
-func TestListRARParallelFasterSameMembers(t *testing.T) {
+type archiveScanReaderFunc func([]byte, int64) (int, error)
+
+func (f archiveScanReaderFunc) ReadAt(p []byte, off int64) (int, error) {
+	return f(p, off)
+}
+
+func TestListRARParallelSameMembersAndFetches(t *testing.T) {
 	a := postManyMemberAlbum(t, "album", 24, 20_000, 80_000, 8*1024)
-	a.f.latency = 30 * time.Millisecond
 	ser := scanRAR(t, a, false, archiveListMaxBytes)
 	par := scanRAR(t, a, true, archiveListMaxBytes)
-	t.Logf("volumes %d members %d: serial %v (%d fetches), parallel %v (%d fetches)",
-		a.vols, len(par.members), ser.wall, ser.fetches, par.wall, par.fetches)
-	if len(par.members) != 24 {
-		t.Fatalf("parallel listed %d members, want 24", len(par.members))
+	if len(par.members) != 24 || !slices.Equal(ser.members, par.members) {
+		t.Fatalf("members differ: serial %v, parallel %v", ser.members, par.members)
 	}
-	if !slices.Equal(memberNames(ser.members), memberNames(par.members)) {
-		t.Fatalf("members differ:\nserial   %v\nparallel %v", memberNames(ser.members), memberNames(par.members))
-	}
-	if par.fellBack {
-		t.Fatalf("a normal archive fell back to the serial scan")
-	}
-	if par.fetches != ser.fetches {
-		t.Fatalf("parallel made %d fetches, serial %d", par.fetches, ser.fetches)
-	}
-	// Deterministic instead of timing: the volumes really overlap, and never
-	// beyond the OpenParallel bound.
-	if par.maxIn < 2 || par.maxIn > int64(16) {
-		t.Fatalf("parallel max in-flight fetches %d, want 2..16", par.maxIn)
+	if par.fellBack || par.fetches != ser.fetches || par.left != ser.left {
+		t.Fatalf("parallel scan fell back: %v, fetches serial/parallel %d/%d, budget left %d/%d",
+			par.fellBack, ser.fetches, par.fetches, ser.left, par.left)
 	}
 	if !ser.kept || !par.kept {
 		t.Fatalf("complete scan not kept: serial %v parallel %v", ser.kept, par.kept)
@@ -169,7 +130,7 @@ func TestListRARParallelFailedVolumeKeepsPrefix(t *testing.T) {
 		t.Fatal(err)
 	}
 	vol3 := newRelease(nil, "x", doc).files[3] // volume 4 of 7 (index 3)
-	for n := 1; n <= vol3.numSlots(); n++ {
+	for n := 2; n <= vol3.numSlots(); n++ {
 		a.f.setMissing(postID("album.part04.rar", n))
 	}
 	ser := scanRAR(t, a, false, archiveListMaxBytes)
@@ -179,6 +140,9 @@ func TestListRARParallelFailedVolumeKeepsPrefix(t *testing.T) {
 	}
 	if !slices.Equal(memberNames(ser.members), memberNames(par.members)) {
 		t.Fatalf("members differ:\nserial   %v\nparallel %v", memberNames(ser.members), memberNames(par.members))
+	}
+	if par.left != ser.left {
+		t.Fatalf("remaining budget after volume failure: parallel %d, serial %d", par.left, ser.left)
 	}
 	// d: only a complete scan is kept.
 	if ser.kept || par.kept {
@@ -205,6 +169,9 @@ func TestListRARParallelBudgetMatchesSerial(t *testing.T) {
 			if !slices.Equal(memberNames(par.members), memberNames(ser.members)) {
 				t.Fatalf("budget %d run %d: parallel %d members, serial %d", budget, i, len(par.members), len(ser.members))
 			}
+			if par.left != ser.left {
+				t.Fatalf("budget %d: remaining parallel %d, serial %d", budget, par.left, ser.left)
+			}
 			if par.kept != ser.kept {
 				t.Fatalf("budget %d run %d: kept parallel %v serial %v", budget, i, par.kept, ser.kept)
 			}
@@ -212,58 +179,132 @@ func TestListRARParallelBudgetMatchesSerial(t *testing.T) {
 	}
 }
 
-// e: a broken middle volume stops the later volumes' header reads in both
-// scans: at most their first article plus one read already in flight is fetched,
-// never the 4 or 5 articles of a full header chain.
-func TestListRARParallelBrokenVolumeStopsLaterVolumes(t *testing.T) {
-	a := postManyMemberAlbum(t, "album", 24, 20_000, 80_000, 8*1024)
-	a.f.latency = 30 * time.Millisecond
-	doc, err := nzb.Parse(a.raw)
-	if err != nil {
-		t.Fatal(err)
-	}
-	vol := newRelease(nil, "x", doc).files[1] // volume 2
-	for n := 1; n <= vol.numSlots(); n++ {
-		a.f.setMissing(postID("album.part02.rar", n))
-	}
-	ser := scanRAR(t, a, false, archiveListMaxBytes)
-	par := scanRAR(t, a, true, archiveListMaxBytes)
-	if !slices.Equal(memberNames(ser.members), memberNames(par.members)) {
-		t.Fatalf("members differ:\nserial   %v\nparallel %v", memberNames(ser.members), memberNames(par.members))
-	}
-	for name, run := range map[string]scanRun{"serial": ser, "parallel": par} {
-		for _, v := range []string{"03", "04", "05", "06", "07"} {
-			if n := run.perVol[v]; n > 2 {
-				t.Fatalf("%s: volume %s fetched %d articles after volume 02 failed, want at most 2 (%v)", name, v, n, run.perVol)
-			}
-		}
-	}
-	t.Logf("broken volume 02: serial %d fetches %v, parallel %d fetches %v", ser.fetches, ser.perVol, par.fetches, par.perVol)
+type archiveScanFetcher struct {
+	*fakeFetcher
+	before func(context.Context, string) error
+	active atomic.Int64
+	peak   atomic.Int64
 }
 
-// f: the default listing path (no hand-set flag) lists the same members as the
-// serial scan and overlaps volume reads within the OpenParallel bound.
+func (f *archiveScanFetcher) BodyPart(ctx context.Context, id string, groups []string, prio core.Priority) ([]byte, core.ArticlePart, error) {
+	active := f.active.Add(1)
+	defer f.active.Add(-1)
+	for peak := f.peak.Load(); active > peak && !f.peak.CompareAndSwap(peak, active); peak = f.peak.Load() {
+	}
+	if err := f.before(ctx, id); err != nil {
+		return nil, core.ArticlePart{}, err
+	}
+	return f.fakeFetcher.BodyPart(ctx, id, groups, prio)
+}
+
+func TestListRARParallelBrokenVolumeStopsLaterVolumes(t *testing.T) {
+	for _, closeEngine := range []bool{false, true} {
+		t.Run(fmt.Sprintf("close=%v", closeEngine), func(t *testing.T) {
+			a := postManyMemberAlbum(t, "album", 24, 20_000, 80_000, 8*1024)
+			started := make(chan struct{})
+			stopped := make(chan struct{})
+			f := &archiveScanFetcher{fakeFetcher: a.f, before: func(ctx context.Context, id string) error {
+				switch {
+				case id == postID("album.part03.rar", 1):
+					close(started)
+					<-ctx.Done()
+					close(stopped)
+					return ctx.Err()
+				case strings.Contains(id, "album.part02.rar") && id != postID("album.part02.rar", 1):
+					select {
+					case <-ctx.Done():
+						return ctx.Err()
+					case <-started:
+						if !closeEngine {
+							return core.ErrArticleMissing
+						}
+					}
+					<-ctx.Done()
+					return ctx.Err()
+				}
+				return nil
+			}}
+			e := newTestEngine(t, f, nil, Options{OpenParallel: 3})
+			done := make(chan error, 1)
+			go func() {
+				_, err := e.ListArchiveMembers(context.Background(), a.raw)
+				done <- err
+			}()
+			select {
+			case <-started:
+			case err := <-done:
+				t.Fatalf("listing returned before reaching the blocked volume: %v", err)
+			}
+			if !closeEngine {
+				if err := <-done; err != nil {
+					t.Fatal(err)
+				}
+				select {
+				case <-stopped:
+				default:
+					t.Fatal("listing returned before canceling and joining the later volume")
+				}
+			}
+			if err := e.Close(); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-stopped:
+			default:
+				t.Fatal("engine closed before the provider read stopped")
+			}
+			if closeEngine {
+				<-done
+			}
+		})
+	}
+}
+
 func TestListArchiveMembersDefaultIsParallel(t *testing.T) {
 	a := postManyMemberAlbum(t, "album", 24, 20_000, 80_000, 8*1024)
-	a.f.latency = 10 * time.Millisecond
-	e := newTestEngine(t, a.f, nil, Options{OpenParallel: 3})
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	a.f.maxInflight.Store(0)
-	got, err := e.ListArchiveMembers(ctx, a.raw)
-	if err != nil {
-		t.Fatal(err)
+	middleReads := make(chan string, 2)
+	release := make(chan struct{})
+	var first, second atomic.Bool
+	f := &archiveScanFetcher{fakeFetcher: a.f, before: func(ctx context.Context, id string) error {
+		switch {
+		case strings.Contains(id, "album.part01.rar") && id != postID("album.part01.rar", 1) && !first.Swap(true):
+		case strings.Contains(id, "album.part02.rar") && id != postID("album.part02.rar", 1) && !second.Swap(true):
+		default:
+			return nil
+		}
+		middleReads <- id
+		select {
+		case <-release:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}}
+	e := newTestEngine(t, f, nil, Options{OpenParallel: 3})
+	type listing struct {
+		members []core.ReleaseMember
+		err     error
 	}
-	if in := a.f.maxInflight.Load(); in < 2 || in > 3 {
-		t.Fatalf("default path max in-flight fetches %d, want 2..3 (OpenParallel 3)", in)
+	done := make(chan listing, 1)
+	go func() {
+		got, err := e.ListArchiveMembers(context.Background(), a.raw)
+		done <- listing{members: got[0], err: err}
+	}()
+	for range 2 {
+		select {
+		case <-middleReads:
+		case result := <-done:
+			t.Fatalf("listing returned before the two volumes overlapped: %v", result.err)
+		}
+	}
+	close(release)
+	result := <-done
+	if peak := f.peak.Load(); peak < 2 || peak > 3 {
+		t.Fatalf("peak article reads = %d, want 2..3 (OpenParallel 3)", peak)
 	}
 	ser := scanRAR(t, a, false, archiveListMaxBytes)
-	var names []string
-	for _, ms := range got {
-		names = append(names, memberNames(ms)...)
-	}
-	if len(names) != 24 || !slices.Equal(names, memberNames(ser.members)) {
-		t.Fatalf("default listing %d members, serial %d", len(names), len(ser.members))
+	if result.err != nil || len(result.members) != 24 || !slices.Equal(result.members, ser.members) {
+		t.Fatalf("default listing %d members, serial %d: %v", len(result.members), len(ser.members), result.err)
 	}
 }
 

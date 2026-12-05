@@ -48,6 +48,9 @@ type archiveListCacheEntry struct {
 	lastUsed  time.Time
 }
 
+// An archive scan owns its canceled segment flights until they exit.
+type archiveListWorkKey struct{}
+
 type archiveListFlight struct {
 	done    chan struct{}
 	members map[int][]core.ReleaseMember
@@ -57,22 +60,24 @@ type archiveListFlight struct {
 type budgetReaderAt struct {
 	r         io.ReaderAt
 	remaining *atomic.Int64
-	// total, when set, counts the bytes every volume of a parallel scan has
-	// read and refuses a read that would pass ceiling, calling trip.
-	total   *atomic.Int64
-	ceiling int64
-	trip    func()
+	// speculative limits header reads across all parallel attempts in one listing.
+	speculative *atomic.Int64
+	ctx         context.Context
+	trip        func()
 }
 
 func (b budgetReaderAt) ReadAt(p []byte, off int64) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
+	if b.ctx != nil && b.ctx.Err() != nil {
+		return 0, b.ctx.Err()
+	}
 	if b.remaining.Add(-int64(len(p))) < 0 {
 		return 0, errArchiveListBudget
 	}
-	if b.total != nil && b.total.Add(int64(len(p))) > b.ceiling {
-		b.total.Add(-int64(len(p)))
+	if b.speculative != nil && b.speculative.Add(-int64(len(p))) < 0 {
+		b.speculative.Add(int64(len(p)))
 		b.trip()
 		return 0, errArchiveListBudget
 	}
@@ -238,6 +243,7 @@ func (e *Engine) scanArchiveMembers(ctx context.Context, nzbData []byte) (map[in
 	listCtx, cancel := context.WithTimeout(ctx, archiveListTimeout)
 	defer cancel()
 	listCtx = core.WithStreamKey(listCtx, rel)
+	listCtx = context.WithValue(listCtx, archiveListWorkKey{}, true)
 
 	b := &builder{e: e, rel: rel, prio: core.PriorityLive}
 	var remaining atomic.Int64
@@ -246,6 +252,7 @@ func (e *Engine) scanArchiveMembers(ctx context.Context, nzbData []byte) (map[in
 		return budgetReaderAt{r: r, remaining: &remaining}
 	}
 	b.budget = &remaining
+	b.rarSpeculativeLeft = archiveListParallelCeilingFactor * archiveListMaxBytes
 
 	out := make(map[int][]core.ReleaseMember)
 	for _, s := range sets {
@@ -379,25 +386,32 @@ scan:
 // Header bytes: every volume reads against its own copy of the budget left when
 // the scan started, and the bytes it read are then charged to the shared budget
 // in volume order. A volume is accepted only while the running total stays
-// within that budget, which is exactly when the serial scan would have read it
-// to the end, so the result does not depend on which volume reads first.
+// within that budget. The boundary volume is replayed with the exact
+// remaining budget if the serial scanner would have stopped earlier.
 //
 // Failure: when volume k fails, the volumes after it are cancelled, as the
 // serial scan cancelled its head prefetch. A volume's error is recorded in its
 // slot and not returned, so a later failure never discards the prefix before it.
 func (b *builder) readRARVolumesParallel(ctx context.Context, vols []*postedFile, wrap func(io.ReaderAt) io.ReaderAt) []*archive.RARVolume {
-	if b.budget == nil {
+	if b.budget == nil || len(vols) == 1 {
 		return b.readRARVolumesSerial(ctx, vols, wrap)
 	}
 	start := b.budget.Load()
-	var fetched atomic.Int64
+	ceiling := min(archiveListParallelCeilingFactor*start, b.rarSpeculativeLeft)
+	if ceiling <= 0 {
+		return b.readRARVolumesSerial(ctx, vols, wrap)
+	}
+	var speculative atomic.Int64
+	speculative.Store(ceiling)
 	var tripped atomic.Bool
 	slots := make([]*archive.RARVolume, len(vols))
 	used := make([]int64, len(vols))
+	attemptCtx, cancelAttempt := context.WithCancel(ctx)
+	defer cancelAttempt()
 	ctxs := make([]context.Context, len(vols))
 	cancels := make([]context.CancelFunc, len(vols))
 	for k := range vols {
-		ctxs[k], cancels[k] = context.WithCancel(ctx)
+		ctxs[k], cancels[k] = context.WithCancel(attemptCtx)
 	}
 	defer func() {
 		for _, c := range cancels {
@@ -406,16 +420,14 @@ func (b *builder) readRARVolumesParallel(ctx context.Context, vols []*postedFile
 	}()
 	trip := func() {
 		tripped.Store(true)
-		for _, c := range cancels {
-			c()
-		}
+		cancelAttempt()
 	}
 	fail := func(k int) {
 		for j := k + 1; j < len(vols); j++ {
 			cancels[j]()
 		}
 	}
-	_ = b.parallel(ctx, len(vols), func(_ context.Context, k int) error {
+	_ = b.parallel(attemptCtx, len(vols), func(_ context.Context, k int) error {
 		vctx := ctxs[k]
 		if vctx.Err() != nil {
 			return nil
@@ -433,7 +445,7 @@ func (b *builder) readRARVolumesParallel(ctx context.Context, vols []*postedFile
 		}
 		var left atomic.Int64
 		left.Store(start)
-		r := budgetReaderAt{r: b.reader(vctx, vols[k]), remaining: &left, total: &fetched, ceiling: archiveListParallelCeilingFactor * start, trip: trip}
+		r := budgetReaderAt{r: b.reader(vctx, vols[k]), remaining: &left, speculative: &speculative, ctx: vctx, trip: trip}
 		v, err := archive.ReadRARVolume(r, vols[k].Size(), b.rarOptionsFor(vctx, vols[k], archiveListMaxMembers))
 		used[k] = start - left.Load()
 		if err != nil {
@@ -444,24 +456,30 @@ func (b *builder) readRARVolumesParallel(ctx context.Context, vols []*postedFile
 		return nil
 	})
 	// b.parallel has returned: every volume goroutine is joined.
-	b.rarParallelBytes = fetched.Load()
-	if tripped.Load() {
+	b.rarParallelBytes = ceiling - speculative.Load()
+	b.rarSpeculativeLeft -= b.rarParallelBytes
+	if tripped.Load() && ctx.Err() == nil {
 		b.rarFellBack = true
 		return b.readRARVolumesSerial(ctx, vols, wrap)
 	}
 	parsed := make([]*archive.RARVolume, 0, len(vols))
-	var total int64
 	for k, v := range slots {
+		left := b.budget.Load()
+		if used[k] > left && left != start {
+			if ctx.Err() != nil {
+				break
+			}
+			// The serial parser would hit its budget at an earlier read.
+			// Replay from this volume with the exact remaining budget so
+			// both the result and the charge match the serial scan.
+			return append(parsed, b.readRARVolumesSerial(ctx, vols[k:], wrap)...)
+		}
+		b.budget.Add(-used[k])
 		if v == nil {
 			break
 		}
-		total += used[k]
-		if total > start {
-			break // the serial scan ran out of budget inside this volume
-		}
 		parsed = append(parsed, v)
 	}
-	b.budget.Add(-total)
 	return parsed
 }
 

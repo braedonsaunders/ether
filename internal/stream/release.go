@@ -181,7 +181,8 @@ type builder struct {
 	candidateReady func([]*postedFile)
 	// budget is the header byte budget of an archive listing (nil outside one);
 	// the parallel RAR scan charges it in volume order.
-	budget *atomic.Int64
+	budget             *atomic.Int64
+	rarSpeculativeLeft int64
 	// rarFellBack and rarParallelBytes report the last parallel RAR scan: it hit
 	// its byte ceiling and the serial scan ran instead, and the bytes it read.
 	rarFellBack      bool

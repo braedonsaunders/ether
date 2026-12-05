@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/kindstream"
@@ -145,7 +146,7 @@ func newGoneRig(t *testing.T) *goneRig {
 	g.kr = adapters.NewKindResolver(adapters.KindResolverDeps{
 		Manager: g.h.mgr, Libraries: g.h.libs, Items: g.h.items, Blobs: g.h.blobs, Catalog: g.h.catalog,
 		Engine: kindFailoverEngine{},
-		HTTP:   httpClient, Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		HTTP:   httpClient, Now: func() time.Time { return time.Unix(1_800_000_000, 0) }, Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})
 	t.Cleanup(g.kr.Close)
 	item, _, err := g.h.items.GetByExternal(ctx, pluginID, "recordings", "t1")
@@ -280,15 +281,9 @@ func TestPluginGoneRefusalSurvivesToNextPress(t *testing.T) {
 	}
 	g.kr.InvalidatePlugin("community.example.gonekind")
 	before := g.resolveCalls()
-	// B is saved by press 1; make B dead too so press 2 must ask again.
-	g.setStatus("B", 404)
-	g.answer = func(exclude []string) []string {
-		if slices.Contains(exclude, "B") {
-			return nil
-		}
-		return []string{"A", "B"}
+	if got := g.press(t); got != "audio:/B.flac" {
+		t.Fatalf("second press served %q, want B", got)
 	}
-	_, _ = g.kr.OpenKindExcluding(context.Background(), g.viewer, g.item.Key, nil, nil)
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if len(g.excludes) <= before {

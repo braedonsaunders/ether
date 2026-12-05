@@ -285,6 +285,9 @@ func (e *Engine) segmentOnce(ctx context.Context, rel *release, pf *postedFile, 
 		if fo.drain && (!joined || last) {
 			<-fl.stored
 		}
+		if last && ctx.Value(archiveListWorkKey{}) == true {
+			<-fl.done
+		}
 		return last
 	}
 
