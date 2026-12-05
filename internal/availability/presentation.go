@@ -122,7 +122,7 @@ func (s *Service) Status(ctx context.Context) (Status, error) {
 	if err != nil {
 		return out, err
 	}
-	if used := out.Usage["feedRequests"]; used > int64(live.FeedRequests) && out.Ceilings["feedRequests"] >= used {
+	if used := out.Usage["feedRequests"]; (live.FeedRequests > 0 || live.CustomBudgets()) && used > int64(live.FeedRequests) && out.Ceilings["feedRequests"] >= used {
 		out.OverAllowance = true
 	}
 	rows, err = s.db.QueryContext(ctx, `SELECT CASE WHEN state='verified' AND (verified_at<? OR policy<>?) THEN 'stale' ELSE state END AS label,COUNT(*) FROM availability_releases GROUP BY label`, s.now().Add(-6*time.Hour).Unix(), s.policy())

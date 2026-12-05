@@ -2452,7 +2452,7 @@ func (c *Client) SearchRescue(ctx context.Context, req core.SearchRequest) ([]co
 	seen := map[string]bool{}
 	var firstErr error
 	// As for Search: a capped indexer's rescue goes one query at a time.
-	if !backgroundSearch(ctx) && c.Config().DailyLimit == 0 {
+	if !backgroundSearch(ctx) && (c.Config().DailyLimit == 0 || c.Config().UnlimitedDailyLimit) {
 		for base := 0; base < len(attempts); {
 			if err := ctx.Err(); err != nil {
 				return merged, err

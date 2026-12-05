@@ -217,7 +217,10 @@ stable **Source ID** and **Priority**. Lower priorities are tried first, and
 indexers and plugin sources share the same search order. On Usenet providers,
 **Warm connections** uses the Usenet default at zero and disables the warm
 floor for that provider with a negative value. On debrid accounts,
-**Account capacity** uses automatic measurement at zero.
+**Account capacity** uses automatic measurement at zero. On indexers and
+**Import from Prowlarr**, **Daily limit** chooses **Unknown (Ether assumes
+1,000)**, **Unlimited**, or a daily API request count; synced Prowlarr indexers
+show the synced limit and whether it was overridden on that indexer.
 
 A row labelled **From the sources file** was declared by the person hosting
 Ether. Select **View** to see its locked settings and masked credentials.
@@ -1895,7 +1898,9 @@ the indexer's daily API limit (Gentle 5%; Unlimited up to your `reservePercent`
 share). The limit is the one you set on the indexer, else the one it reports
 (Newznab `apilimits`), else 1,000 a day, the entry tier of strict private
 indexers, so an indexer that reports nothing gets 100 background requests a
-day. The day's remaining head polls are reserved first, so gap pages and
+day. Marking an indexer **Unlimited** removes that per-indexer daily API cap
+and the assumed 1,000 limit while keeping the three-second spacing and
+honouring rate-limit responses. The day's remaining head polls are reserved first, so gap pages and
 searches can never starve the feeds, and a feed whose allowance is too small for
 30-minute polls is read less often. Background requests to one indexer are at
 least three seconds apart. On a typical household with two Usenet indexers and

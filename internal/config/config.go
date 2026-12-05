@@ -558,11 +558,12 @@ func IndexerTimeoutProblem(sec int) string {
 type IndexerImport struct {
 	// ConnectionKey means the imported gateway uses the Prowlarr connection
 	// key. The import never copies an environment credential into this row.
-	ConnectionKey bool `json:"connectionKey,omitempty"`
-	DailyLimit    int  `json:"dailyLimit"`
-	DailyGrabs    int  `json:"dailyGrabs"`
-	Priority      int  `json:"priority"`
-	Enabled       bool `json:"enabled"`
+	ConnectionKey       bool `json:"connectionKey,omitempty"`
+	DailyLimit          int  `json:"dailyLimit"`
+	UnlimitedDailyLimit bool `json:"unlimitedDailyLimit,omitempty"`
+	DailyGrabs          int  `json:"dailyGrabs"`
+	Priority            int  `json:"priority"`
+	Enabled             bool `json:"enabled"`
 }
 
 // Indexer kinds (Indexer.Kind).

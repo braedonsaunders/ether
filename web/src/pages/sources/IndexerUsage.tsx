@@ -12,6 +12,7 @@ export type IndexerUsage = {
   enabled: boolean;
   torrent: boolean;
   dailyLimit: number;
+  unlimitedDailyLimit?: boolean;
   totalCap?: number;
   resetAt?: number;
   last24Hours?: { searches: number; grabs: number; background: number };
@@ -115,8 +116,12 @@ export function IndexerUsageDetails({
     <div className="space-y-3">
       <div className="grid max-w-xl gap-3 sm:grid-cols-2">
         <DailyMeter
-          used={usage.today.hits + (usage.totalCap ? usage.today.grabs : 0)}
-          limit={usage.totalCap || usage.dailyLimit}
+          used={
+            usage.today.hits +
+            (!usage.unlimitedDailyLimit && usage.totalCap ? usage.today.grabs : 0)
+          }
+          limit={usage.unlimitedDailyLimit ? 0 : usage.totalCap || usage.dailyLimit}
+          unlimited={usage.unlimitedDailyLimit}
           kind="hits"
         />
         <DailyMeter used={usage.today.grabs} limit={usage.dailyGrabs} kind="grabs" />
@@ -181,12 +186,20 @@ export function IndexerUsageDetails({
 function DailyMeter({
   used,
   limit,
+  unlimited,
   kind,
 }: {
   used: number;
   limit: number;
+  unlimited?: boolean;
   kind: "hits" | "grabs";
 }) {
+  if (kind === "hits" && unlimited)
+    return (
+      <p className="text-xs text-fg-muted">
+        {tn(used, "{count} API hit today · Unlimited", "{count} API hits today · Unlimited")}
+      </p>
+    );
   if (limit <= 0)
     return (
       <p className="text-xs text-fg-muted">

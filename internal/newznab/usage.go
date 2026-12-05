@@ -140,12 +140,13 @@ type RequestUsage struct {
 }
 
 type IndexerUsage struct {
-	ID                string       `json:"id"`
-	Name              string       `json:"name"`
-	Enabled           bool         `json:"enabled"`
-	Torrent           bool         `json:"torrent"`
-	DailyLimit        int          `json:"dailyLimit"`
-	TotalCap          int          `json:"totalCap"`
+	ID                  string       `json:"id"`
+	Name                string       `json:"name"`
+	Enabled             bool         `json:"enabled"`
+	Torrent             bool         `json:"torrent"`
+	DailyLimit          int          `json:"dailyLimit"`
+	UnlimitedDailyLimit bool         `json:"unlimitedDailyLimit,omitempty"`
+	TotalCap            int          `json:"totalCap"`
 	ResetAt           int64        `json:"resetAt"`
 	Last24Hours       RequestUsage `json:"last24Hours"`
 	DailyGrabs        int          `json:"dailyGrabs"`
@@ -254,10 +255,15 @@ FROM newznab_request_usage WHERE at>? GROUP BY indexer_id`, t.Add(-24*time.Hour)
 	for _, cl := range m.Clients() {
 		cfg := cl.Config()
 		clNow := cl.now()
+		totalCap := cfg.DailyLimit
+		if cfg.UnlimitedDailyLimit {
+			totalCap = 0
+		}
 		u := IndexerUsage{
 			ID: cl.indexerID(), Name: cl.Name(), Enabled: cfg.Enabled, Torrent: cfg.IsTorrent(),
-			DailyLimit: cl.DailyAPILimit(), DailyGrabs: lowerLimit(cfg.DailyGrabs, cl.reportedLimit("grab")),
-			TotalCap: cfg.DailyLimit, ResetAt: nextBudgetDay(t).Unix(), Last24Hours: recent[cl.indexerID()],
+			DailyLimit: cl.DailyAPILimit(), UnlimitedDailyLimit: cfg.UnlimitedDailyLimit,
+			DailyGrabs: cl.dailyGrabLimit(),
+			TotalCap:   totalCap, ResetAt: nextBudgetDay(t).Unix(), Last24Hours: recent[cl.indexerID()],
 			PausedUntil:       cl.br.pausedUntil(clNow),
 			MissingDefinition: cl.missingDefinition(),
 			Days:              []UsageDay{},

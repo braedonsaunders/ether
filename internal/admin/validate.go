@@ -229,6 +229,7 @@ var configChecks = []struct {
 	{"usenet", (*validator).checkUsenet},
 	{"clientIdentity", (*validator).checkClientIdentity},
 	{"indexers", (*validator).checkIndexers},
+	{"prowlarr", (*validator).checkProwlarr},
 	{"indexerSites", (*validator).checkIndexerSites},
 	{"debrid", (*validator).checkDebrid},
 	{"cache", (*validator).checkCache},
@@ -527,6 +528,9 @@ func (v *validator) checkIndexers(cfg config.Config) {
 		if ix.DailyLimit < 0 {
 			v.add(f+".dailyLimit", "must be >= 0")
 		}
+		if ix.UnlimitedDailyLimit && ix.DailyLimit > 0 {
+			v.add(f+".dailyLimit", "must be 0 when unlimitedDailyLimit is true")
+		}
 		if ix.DailyGrabs < 0 {
 			v.add(f+".dailyGrabs", "must be >= 0")
 		}
@@ -542,6 +546,20 @@ func (v *validator) checkIndexers(cfg config.Config) {
 			}
 			seenIx[ix.ID] = true
 		}
+	}
+}
+
+func (v *validator) checkProwlarr(cfg config.Config) {
+	p := cfg.Prowlarr
+	v.httpURL("prowlarr.url", p.URL, false)
+	if p.DailyLimit < 0 {
+		v.add("prowlarr.dailyLimit", "must be >= 0")
+	}
+	if p.UnlimitedDailyLimit && p.DailyLimit > 0 {
+		v.add("prowlarr.dailyLimit", "must be 0 when unlimitedDailyLimit is true")
+	}
+	if p.DailyGrabs < 0 {
+		v.add("prowlarr.dailyGrabs", "must be >= 0")
 	}
 }
 

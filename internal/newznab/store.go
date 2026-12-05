@@ -64,11 +64,12 @@ var ErrMissingDefinition = fmt.Errorf("indexer definition is not installed: %w",
 // Remaining reports one indexer's budget state for today (UTC).
 // A remaining value of -1 means there is no personal cap; service limits still apply.
 type Remaining struct {
-	Indexer           string `json:"indexer"`
-	Day               string `json:"day"`
-	HitsUsed          int    `json:"hitsUsed"`
-	HitsLimit         int    `json:"hitsLimit"`
-	HitsRemaining     int    `json:"hitsRemaining"`
+	Indexer             string `json:"indexer"`
+	Day                 string `json:"day"`
+	HitsUsed            int    `json:"hitsUsed"`
+	HitsLimit           int    `json:"hitsLimit"`
+	HitsRemaining       int    `json:"hitsRemaining"`
+	UnlimitedDailyLimit bool   `json:"unlimitedDailyLimit,omitempty"`
 	GrabsUsed         int    `json:"grabsUsed"`
 	GrabsLimit        int    `json:"grabsLimit"`
 	GrabsRemaining    int    `json:"grabsRemaining"`
@@ -292,18 +293,21 @@ func (c *Client) Remaining(ctx context.Context) (Remaining, error) {
 	r := Remaining{
 		Indexer: c.Name(), Day: c.today(),
 		HitsUsed: hits, HitsLimit: c.DailyAPILimit(), HitsRemaining: -1,
-		GrabsUsed: grabs, GrabsLimit: lowerLimit(cfg.DailyGrabs, c.reportedLimit("grab")), GrabsRemaining: -1,
+		UnlimitedDailyLimit: cfg.UnlimitedDailyLimit,
+		GrabsUsed:           grabs, GrabsLimit: c.dailyGrabLimit(), GrabsRemaining: -1,
 		PausedUntil:       c.br.pausedUntil(now),
 		MissingDefinition: c.missingDefinition(),
 		Enabled:           cfg.Enabled, Torrent: cfg.IsTorrent(),
 	}
-	if limit := c.reportedLimit("hit"); limit > 0 {
-		r.HitsRemaining = max(0, limit-hits)
+	if !cfg.UnlimitedDailyLimit {
+		if limit := c.reportedLimit("hit"); limit > 0 {
+			r.HitsRemaining = max(0, limit-hits)
+		}
 	}
 	if r.GrabsLimit > 0 {
 		r.GrabsRemaining = max(0, r.GrabsLimit-grabs)
 	}
-	if cfg.DailyLimit > 0 {
+	if !cfg.UnlimitedDailyLimit && cfg.DailyLimit > 0 {
 		left := max(0, cfg.DailyLimit-hits-grabs)
 		if r.HitsRemaining < 0 || r.HitsRemaining > left {
 			r.HitsRemaining = left

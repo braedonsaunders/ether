@@ -290,7 +290,7 @@ func (s *Service) budgets() config.Availability {
 			if !selected(raw.IndexerIDs, f.ID) {
 				continue
 			}
-			caps = append(caps, config.IndexerCap{ID: f.ID, DailyLimit: f.DailyLimit, PageMax: f.PageMax})
+			caps = append(caps, config.IndexerCap{ID: f.ID, DailyLimit: f.DailyLimit, Unlimited: f.UnlimitedDailyLimit, PageMax: f.PageMax})
 		}
 	}
 	return raw.Resolved(caps)

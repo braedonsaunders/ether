@@ -50,6 +50,11 @@ import { LANGUAGE_TAGS } from "../libraries/browser/CatalogPickers";
 import { REGIONAL_TRACK_TAGS } from "../setup/language";
 import { IdentityRulesCard, IdentityRulesDrawer, IndexerIdentityRow } from "./IdentityRules";
 import { hasUsableDebrid } from "./Debrid";
+import {
+  DailyLimitField,
+  formatDailyLimitLabel,
+  prowlarrLimitMatches,
+} from "../../components/DailyLimitField";
 import type { IndexerUsage, UsageReport } from "./IndexerUsage";
 import {
   BoolRow,
@@ -88,11 +93,26 @@ import {
   siteProtocolLabel,
 } from "./IndexerSites";
 
-function IndexerRequestSummary({ usage }: { usage: IndexerUsage }) {
+function IndexerRequestSummary({
+  usage,
+  prowlarrImport,
+}: {
+  usage: IndexerUsage;
+  prowlarrImport?: Indexer["prowlarrImport"];
+}) {
   const rollup = usage.last24Hours;
   if (!rollup) return null;
-  const cap = usage.totalCap || usage.dailyLimit;
+  const cap = usage.unlimitedDailyLimit ? 0 : usage.totalCap || usage.dailyLimit;
   const reset = usage.resetAt;
+  const sourceNote = prowlarrImport
+    ? prowlarrLimitMatches(
+        usage.unlimitedDailyLimit ? 0 : usage.totalCap || usage.dailyLimit,
+        usage.unlimitedDailyLimit,
+        prowlarrImport,
+      )
+      ? t("Synced from Prowlarr")
+      : t("Set on this indexer")
+    : "";
   return (
     <div className="space-y-1">
       <div className="flex flex-wrap items-baseline gap-x-3 gap-y-0.5 text-sm">
@@ -111,14 +131,17 @@ function IndexerRequestSummary({ usage }: { usage: IndexerUsage }) {
         </dl>
       </div>
       <p className="text-xs text-fg-subtle">
-        {cap > 0 && reset
-          ? t("Daily cap {cap} · resets {time}", {
-              cap: formatNumber(cap),
-              time: relativeTime(new Date(reset * 1000)),
-            })
-          : cap > 0
-            ? tn(cap, "{count} API request a day", "{count} API requests a day")
-            : t("Automatic limits")}
+        {usage.unlimitedDailyLimit
+          ? t("Unlimited")
+          : cap > 0 && reset
+            ? t("Daily cap {cap} · resets {time}", {
+                cap: formatNumber(cap),
+                time: relativeTime(new Date(reset * 1000)),
+              })
+            : cap > 0
+              ? tn(cap, "{count} API request a day", "{count} API requests a day")
+              : t("Automatic limits")}
+        {sourceNote ? ` · ${sourceNote}` : ""}
         {usage.retryAt
           ? ` · ${t("Retries {time}", { time: relativeTime(new Date(usage.retryAt * 1000)) })}`
           : ""}
@@ -131,10 +154,12 @@ function IndexerRequestSummary({ usage }: { usage: IndexerUsage }) {
 function LiveStatusBadge({
   s,
   dailyLimit,
+  unlimitedDailyLimit,
   dailyGrabs,
 }: {
   s: Record<string, unknown> | undefined;
   dailyLimit: number;
+  unlimitedDailyLimit?: boolean;
   dailyGrabs: number;
 }) {
   if (!s) return null;
@@ -146,7 +171,7 @@ function LiveStatusBadge({
     return <Badge variant="warning">{t("Waiting for service · retries automatically")}</Badge>;
   }
   if (
-    (dailyLimit > 0 && Number(s.hitsRemaining) === 0) ||
+    (!unlimitedDailyLimit && dailyLimit > 0 && Number(s.hitsRemaining) === 0) ||
     (dailyGrabs > 0 && Number(s.grabsRemaining) === 0)
   ) {
     return <Badge variant="warning">{t("Personal cap reached")}</Badge>;
@@ -504,15 +529,20 @@ export function IndexerList({
       return;
     }
     const { index } = editing;
-    const draft = isStremio(editing.draft)
+    const normalized: Indexer = {
+      ...editing.draft,
+      dailyLimit: editing.draft.unlimitedDailyLimit ? 0 : editing.draft.dailyLimit,
+      unlimitedDailyLimit: editing.draft.unlimitedDailyLimit ? true : undefined,
+    };
+    const draft = isStremio(normalized)
       ? {
-          ...editing.draft,
-          url: normalizeAddonUrl(editing.draft.url),
+          ...normalized,
+          url: normalizeAddonUrl(normalized.url),
           protocol: "torrent" as const,
         }
-      : isZilean(editing.draft)
-        ? { ...editing.draft, url: editing.draft.url.trim(), protocol: "torrent" as const }
-        : editing.draft;
+      : isZilean(normalized)
+        ? { ...normalized, url: normalized.url.trim(), protocol: "torrent" as const }
+        : normalized;
     const list =
       index < indexers.length
         ? indexers.map((ix, j) => (j === index ? draft : ix))
@@ -756,7 +786,21 @@ export function IndexerList({
                           .filter(Boolean)
                           .join(" · ")}
                       </p>
-                      {usage ? <IndexerRequestSummary usage={usage} /> : null}
+                      {usage?.last24Hours ? (
+                        <IndexerRequestSummary usage={usage} prowlarrImport={ix.prowlarrImport} />
+                      ) : ix.prowlarrImport ? (
+                        <p className="text-xs text-fg-subtle">
+                          {formatDailyLimitLabel(ix.dailyLimit, ix.unlimitedDailyLimit)}
+                          {" · "}
+                          {prowlarrLimitMatches(
+                            ix.dailyLimit,
+                            ix.unlimitedDailyLimit,
+                            ix.prowlarrImport,
+                          )
+                            ? t("Synced from Prowlarr")
+                            : t("Set on this indexer")}
+                        </p>
+                      ) : null}
                     </div>
                   }
                   meta={
@@ -795,6 +839,7 @@ export function IndexerList({
                       <LiveStatusBadge
                         s={s}
                         dailyLimit={ix.dailyLimit}
+                        unlimitedDailyLimit={ix.unlimitedDailyLimit}
                         dailyGrabs={ix.dailyGrabs}
                       />
                     </>
@@ -928,7 +973,9 @@ export function IndexerList({
       >
         {draft ? (
           <>
-            {draftUsage ? <IndexerRequestSummary usage={draftUsage} /> : null}
+            {draftUsage ? (
+              <IndexerRequestSummary usage={draftUsage} prowlarrImport={draft.prowlarrImport} />
+            ) : null}
             {builtin && definitions && !draftDef ? (
               <MissingDefinition id={draft.definition} />
             ) : null}
@@ -1068,7 +1115,10 @@ export function IndexerList({
             {builtin && draftDef ? (
               <SiteSettingsFields def={draftDef} draft={draft} onChange={set} errors={errors} />
             ) : null}
-            <MoreOptions label={t("More options")} reveal={fileLocked || Boolean(errors.id)}>
+            <MoreOptions
+              label={t("More options")}
+              reveal={fileLocked || Boolean(errors.id) || Boolean(errors.dailyLimit)}
+            >
               <TextRow
                 label={t("Source ID")}
                 value={draft.id}
@@ -1117,15 +1167,21 @@ export function IndexerList({
                         )
                 }
               >
-                <NumRow
-                  label={t("API requests per day")}
-                  value={draft.dailyLimit}
-                  min={0}
-                  help={t(
-                    "Includes searches, downloads and capability checks. 0 uses the service limit.",
-                  )}
+                <DailyLimitField
+                  dailyLimit={draft.dailyLimit}
+                  unlimitedDailyLimit={draft.unlimitedDailyLimit}
+                  prowlarrImport={draft.prowlarrImport}
                   error={errors.dailyLimit}
-                  onChange={(n) => set({ dailyLimit: n })}
+                  disabled={fileLocked}
+                  lockNote={
+                    boot.locked?.includes("indexers") ? t("Fixed by operator policy") : undefined
+                  }
+                  onChange={(next) =>
+                    set({
+                      dailyLimit: next.dailyLimit,
+                      unlimitedDailyLimit: next.unlimitedDailyLimit || undefined,
+                    })
+                  }
                 />
                 {stremio ? null : (
                   <NumRow

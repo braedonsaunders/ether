@@ -188,6 +188,15 @@ func readSourcesFile(path string) (Config, error) {
 		if p.Kind != "" && p.Kind != IndexerKindNewznab {
 			return Config{}, fmt.Errorf("indexers[%d].kind: must be newznab", i)
 		}
+		if p.DailyLimit < 0 {
+			return Config{}, fmt.Errorf("indexers[%d].dailyLimit: must be >= 0", i)
+		}
+		if p.UnlimitedDailyLimit && p.DailyLimit > 0 {
+			return Config{}, fmt.Errorf("indexers[%d].dailyLimit: must be 0 when unlimitedDailyLimit is true", i)
+		}
+		if p.DailyGrabs < 0 {
+			return Config{}, fmt.Errorf("indexers[%d].dailyGrabs: must be >= 0", i)
+		}
 		if problem := IndexerTimeoutProblem(p.TimeoutSeconds); problem != "" {
 			return Config{}, fmt.Errorf("indexers[%d].timeoutSeconds: %s", i, problem)
 		}

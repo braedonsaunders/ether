@@ -19,16 +19,26 @@ export interface UsenetProvider {
   minIdle?: number;
 }
 
+export interface ProwlarrImportProvenance {
+  connectionKey?: boolean;
+  dailyLimit?: number;
+  unlimitedDailyLimit?: boolean;
+  dailyGrabs?: number;
+  priority?: number;
+  enabled?: boolean;
+}
+
 export interface Indexer {
   id: string;
   name: string;
   url: string;
   apiKey: string;
   dailyLimit: number;
+  unlimitedDailyLimit?: boolean;
   dailyGrabs: number;
   /** Per-request HTTP timeout in seconds; 0 or omitted uses the automatic default (30s, or 60s for Prowlarr). */
   timeoutSeconds?: number;
-  prowlarrImport?: object;
+  prowlarrImport?: ProwlarrImportProvenance;
   priority: number;
   enabled: boolean;
   movieCategories: number[] | null;

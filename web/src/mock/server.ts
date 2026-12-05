@@ -2003,11 +2003,15 @@ export function createFakeServer(opts: FakeOptions = {}) {
           indexer: ix.name,
           day: new Date().toISOString().slice(0, 10),
           hitsUsed: 6 + i * 15,
-          hitsLimit: ix.dailyLimit,
-          hitsRemaining: Math.max(0, ix.dailyLimit - 6 - i * 15),
+          hitsLimit: ix.unlimitedDailyLimit ? 0 : ix.dailyLimit,
+          hitsRemaining:
+            ix.unlimitedDailyLimit || ix.dailyLimit <= 0
+              ? -1
+              : Math.max(0, ix.dailyLimit - 6 - i * 15),
+          ...(ix.unlimitedDailyLimit ? { unlimitedDailyLimit: true } : {}),
           grabsUsed: 3,
           grabsLimit: ix.dailyGrabs,
-          grabsRemaining: ix.dailyGrabs - 3,
+          grabsRemaining: ix.dailyGrabs > 0 ? Math.max(0, ix.dailyGrabs - 3) : -1,
           enabled: ix.enabled,
           torrent: ix.protocol === "torrent" || ix.kind === "stremio",
         })),
@@ -5127,7 +5131,7 @@ export function createFakeServer(opts: FakeOptions = {}) {
       case "GET /dashboard":
         return json(dashboard());
       case "GET /indexer-usage":
-        return json(indexerUsage());
+        return json(indexerUsage(state.config.indexers));
       case "GET /indexer-order":
         return json(indexerOrder());
       case "PUT /indexer-order": {
@@ -6422,7 +6426,10 @@ export function createFakeServer(opts: FakeOptions = {}) {
         };
         return json(bdjOverride);
       case "GET /playback/prowlarr":
-        return json({ config: {}, status: "" });
+        return json({
+          config: (state.config as Record<string, unknown>).prowlarr ?? {},
+          status: "",
+        });
       case "POST /playback/prowlarr/tags":
         return json({
           tags: [
@@ -6432,31 +6439,59 @@ export function createFakeServer(opts: FakeOptions = {}) {
         });
       case "POST /playback/prowlarr": {
         const req = body as {
-          config?: { dailyLimit?: number; dailyGrabs?: number };
+          config?: {
+            url?: string;
+            apiKey?: string;
+            disabled?: boolean;
+            tags?: number[];
+            dailyLimit?: number;
+            unlimitedDailyLimit?: boolean;
+            dailyGrabs?: number;
+            priority?: number;
+          };
           import?: boolean;
         };
+        const unlimited = Boolean(req.config?.unlimitedDailyLimit);
+        const dailyLimit = unlimited ? 0 : (req.config?.dailyLimit ?? 0);
+        const dailyGrabs = req.config?.dailyGrabs ?? 0;
         const found = [
           { id: "prowlarr-1", name: "Prowlarr Usenet", protocol: "usenet" as const },
           { id: "prowlarr-2", name: "Prowlarr Torrents", protocol: "torrent" as const },
-        ].map((ix, i) => ({
-          ...ix,
-          url: `http://localhost:9696/${i + 1}/`,
-          apiKey: "••••",
-          dailyLimit: req.config?.dailyLimit ?? 0,
-          dailyGrabs: req.config?.dailyGrabs ?? 0,
-          priority: (state.config.indexers ?? []).length + i,
-          enabled: true,
-          movieCategories: null,
-          tvCategories: null,
-        }));
+        ].map((ix, i) => {
+          const priority = (state.config.indexers ?? []).length + i;
+          return {
+            ...ix,
+            url: `http://localhost:9696/${i + 1}/`,
+            apiKey: "••••",
+            dailyLimit,
+            ...(unlimited ? { unlimitedDailyLimit: true } : {}),
+            dailyGrabs,
+            priority,
+            enabled: true,
+            prowlarrImport: {
+              dailyLimit,
+              ...(unlimited ? { unlimitedDailyLimit: true } : {}),
+              dailyGrabs,
+              priority,
+              enabled: true,
+            },
+            movieCategories: null,
+            tvCategories: null,
+          };
+        });
         if (req.import) {
-          const have = new Set((state.config.indexers ?? []).map((ix) => ix.id));
-          state.config.indexers = [
-            ...(state.config.indexers ?? []),
-            ...found.filter((ix) => !have.has(ix.id)),
-          ];
+          (state.config as Record<string, unknown>).prowlarr = {
+            ...req.config,
+            apiKey: req.config?.apiKey ? "••••" : "",
+          };
+          const byId = new Map(found.map((ix) => [ix.id, ix]));
+          const updated = (state.config.indexers ?? []).map((old) =>
+            byId.has(old.id) ? byId.get(old.id)! : old,
+          );
+          const have = new Set(updated.map((ix) => ix.id));
+          state.config.indexers = [...updated, ...found.filter((ix) => !have.has(ix.id))];
         }
-        return json({ indexers: found, imported: Boolean(req.import) });
+        return json({ indexers: found, imported: Boolean(req.import), status: "ok" });
       }
       case "GET /subtitle-sync":
         return json([

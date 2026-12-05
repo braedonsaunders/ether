@@ -550,3 +550,58 @@ func TestProwlarrEnvironmentKeyIsLinkedWithoutSavingIt(t *testing.T) {
 		t.Fatal("the connection credential followed an unrelated URL")
 	}
 }
+
+func TestProwlarrUnlimitedDailyLimitPropagatesAndKeepsOwnerOverrides(t *testing.T) {
+	body := `[{"id":4,"name":"Slug","enable":true,"protocol":"usenet"},{"id":5,"name":"Geek","enable":true,"protocol":"usenet"}]`
+	status := http.StatusOK
+	a, store, url := prowlarrTestApp(t, &body, &status, "")
+	cfg := config.Prowlarr{URL: url, APIKey: "k", UnlimitedDailyLimit: true}
+	if w := postProwlarrConfig(t, a, cfg, true); w.Code != http.StatusOK {
+		t.Fatalf("import code=%d body=%s", w.Code, w.Body.String())
+	}
+	prefix := newznab.ProwlarrIDPrefix(cfg)
+	for _, ix := range store.Get().Indexers {
+		if !ix.UnlimitedDailyLimit || ix.ProwlarrImport == nil || !ix.ProwlarrImport.UnlimitedDailyLimit {
+			t.Fatalf("expected synced unlimited indexer, got %+v (import=%+v)", ix, ix.ProwlarrImport)
+		}
+	}
+	// Switch Prowlarr connection back to unknown, but override Slug to stay unlimited.
+	cfg.UnlimitedDailyLimit = false
+	if w := postProwlarrConfig(t, a, cfg, true); w.Code != http.StatusOK {
+		t.Fatalf("resync to unknown code=%d body=%s", w.Code, w.Body.String())
+	}
+	if err := store.Update(func(c *config.Config) error {
+		for i := range c.Indexers {
+			if c.Indexers[i].ID == prefix+"4" {
+				c.Indexers[i].UnlimitedDailyLimit = true
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if w := postProwlarrConfig(t, a, cfg, true); w.Code != http.StatusOK {
+		t.Fatalf("resync after override code=%d body=%s", w.Code, w.Body.String())
+	}
+	got := map[string]config.Indexer{}
+	for _, ix := range store.Get().Indexers {
+		got[ix.ID] = ix
+	}
+	if !got[prefix+"4"].UnlimitedDailyLimit || got[prefix+"4"].ProwlarrImport.UnlimitedDailyLimit {
+		t.Fatalf("owner unlimited override lost or provenance wrong: %+v (import=%+v)", got[prefix+"4"], got[prefix+"4"].ProwlarrImport)
+	}
+	if got[prefix+"5"].UnlimitedDailyLimit {
+		t.Fatalf("untouched indexer kept unlimited after connection cleared it: %+v", got[prefix+"5"])
+	}
+
+	// Conflicting UnlimitedDailyLimit + DailyLimit > 0 is rejected.
+	bad := config.Prowlarr{URL: url, APIKey: "k", DailyLimit: 50, UnlimitedDailyLimit: true}
+	if w := postProwlarrConfig(t, a, bad, true); w.Code != http.StatusBadRequest {
+		t.Fatalf("bad prowlarr config code=%d, want 400", w.Code)
+	}
+	badCfg := store.Read()
+	badCfg.Prowlarr = bad
+	if errs := admin.ValidateConfigSections(badCfg, []string{"prowlarr"}); len(errs) == 0 {
+		t.Fatal("ValidateConfigSections accepted conflicting prowlarr dailyLimit + unlimitedDailyLimit")
+	}
+}
