@@ -368,6 +368,20 @@ With `kind_resolver` and `permissions.sources: "search"` (or `"acquire"`, plus
   indexers in `indexers: [{indexerId, indexer, kind, medianMs?, lastMs?, lastError?}]`
   (`kind`: `newznab`, `torznab`, `builtin`, `stremio`, `zilean`, `addon`), with
   sanitized error codes and no API keys, URLs, or cookies.
+- **Usenet file listings and wait limits:** use
+  `{kind: "release_files", candidate, detach: true}` to start or join a listing
+  without waiting. Up to three new detached listings can be active per plugin.
+  Use `timeoutMs: 2000` on Usenet `release_files` or `usenet_check` to limit the
+  wait. If either call returns `{candidates: [], started: true}`, repeat the same
+  query later to collect the result. Use `ResolveSourcesWithResult` in Go
+  to read `Started`. These fields require hosted API revision 2.
+- **Source search purpose:** on Ether-started hosted `stream` and `sourceSearch`
+  calls, read `ctx.searchPurpose` (`ctx.SearchPurpose` in Go). Possible values
+  are `playback`, `detail`, `warmup`, `availability`, and `unknown`. Use a
+  conservative search when the value is missing or unknown. Ether supplies
+  this metadata separately from client query parameters. Check
+  `ctx.hostApiVersion >= 2` (`ctx.HostAPIVersion` in Go) for revision 2 support.
+
 - **Usenet article availability (`kind: "usenet_check"`):** pass `candidate` or
   `nzbUrl` for a bounded (32-article) background-priority NNTP check sharing
   Ether's per-NZB verdict cache (good 15 min, bad 30 min; reused at Play and

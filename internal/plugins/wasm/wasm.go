@@ -102,13 +102,15 @@ type FrontendUploadBlob struct {
 
 // Request is the HTTP-shaped plugin request (SPEC 5.1.2 / 5.2).
 type Request struct {
-	Op      string              `json:"op,omitempty"`
-	ID      string              `json:"id,omitempty"`
-	Method  string              `json:"method"`
-	Path    string              `json:"path"`
-	Query   map[string][]string `json:"query,omitempty"`
-	Headers map[string]string   `json:"headers,omitempty"`
-	Body    json.RawMessage     `json:"body,omitempty"`
+	HostAPIVersion int                 `json:"hostApiVersion,omitempty"`
+	SearchPurpose  string              `json:"searchPurpose,omitempty"`
+	Op             string              `json:"op,omitempty"`
+	ID             string              `json:"id,omitempty"`
+	Method         string              `json:"method"`
+	Path           string              `json:"path"`
+	Query          map[string][]string `json:"query,omitempty"`
+	Headers        map[string]string   `json:"headers,omitempty"`
+	Body           json.RawMessage     `json:"body,omitempty"`
 	// BodyBase64 is the exact request bytes when the caller needs them
 	// byte-for-byte; ContentType is the caller's Content-Type. A non-JSON
 	// body arrives only in BodyBase64.

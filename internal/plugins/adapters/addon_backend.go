@@ -192,6 +192,7 @@ func (b *addonBackend) Search(ctx context.Context, req core.SearchRequest, reser
 			// Ether source plugins may read search hints; third-party add-ons
 			// get exactly the Stremio request.
 			call.Query = searchHintsForLookup(req, look)
+			call.SearchPurpose = hostedSearchPurpose(ctx, rec)
 		}
 		resp, err := mgr.Call(ctx, rec.ID, call)
 		if err != nil {
@@ -472,7 +473,7 @@ func (b *addonBackend) seasonStreams(ctx context.Context, mgr *plugins.Manager, 
 	if err := b.s.spendSearch(ctx, rec); err != nil {
 		return nil, err
 	}
-	resp, err := mgr.Call(ctx, rec.ID, plugins.Request{Method: http.MethodGet, Path: look.Route(), Query: searchHintsForLookup(req, look)})
+	resp, err := mgr.Call(ctx, rec.ID, plugins.Request{Method: http.MethodGet, Path: look.Route(), Query: searchHintsForLookup(req, look), SearchPurpose: hostedSearchPurpose(ctx, rec)})
 	if err == nil && (resp.Status < 200 || resp.Status > 299) {
 		he := &stremio.HTTPError{Status: resp.Status, RetryAfter: header(resp.Headers, "Retry-After")}
 		if he.RateLimited() {
@@ -640,6 +641,23 @@ func (s *StreamSources) nzbClient() *http.Client {
 		s.nzb = stremio.DefaultNZBClient()
 	}
 	return s.nzb
+}
+
+// hostedSearchPurpose reads only Ether's internal context. Hosted runtimes
+// deliver it outside query parameters, which other plugin routes can accept
+// from clients.
+func hostedSearchPurpose(ctx context.Context, rec plugins.Record) string {
+	if rec.Manifest.Ether == nil || rec.Manifest.Ether.Runtime.Kind != "hosted" {
+		return ""
+	}
+	switch purpose := core.IndexerPurpose(ctx); purpose {
+	case core.IndexerPurposePlayback, core.IndexerPurposeDetail, core.IndexerPurposeWarmup, core.IndexerPurposeAvailability:
+		return purpose
+	case core.IndexerPurposeOther:
+		return ""
+	default:
+		return "unknown"
+	}
 }
 
 func searchHints(req core.SearchRequest) map[string]string {

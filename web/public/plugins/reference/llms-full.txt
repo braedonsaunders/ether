@@ -464,7 +464,9 @@ The declarations and implementations below specify arguments, return types, defa
 
 ## Source discovery
 
-Requires kind_resolver and sources: search, search+check, acquire, or acquire+check. Search permits indexer discovery, debrid checks, release inspection, and on-demand usenet_check; acquire permits opening content; +check additionally permits background usenet_check in jobs and schedules within the owner's per-plugin daily allowance (default 20/UTC day, configurable under Sources › Indexers › Daily budgets, answering rate_limited with retryAfterSec/retryAt once spent; on-demand viewer calls never count against it and verdicts are shared with Ether's availability/Play cache for 15 min good / 30 min bad). On viewer or deadline-bounded requests, indexer_search is deadline-aware by default: Ether caps the wait to remaining time minus max(1.5 s, 35%) (unbounded/background jobs still wait up to the 30 s ceiling), returning arrived results while stragglers finish into Ether's search cache as status: "pending". Indexers that repeatedly time out or fail enter Ether's shared circuit-breaker backoff (2 min..30 min) and are skipped immediately with status: "skipped" and reason: "paused_backoff". Optional firstResults (with settleMs, default 250 ms), minResults, skipIndexers, onlyIndexers, and timeoutMs (capped at 30000 ms and any tighter deadline reserve) further tune fan-out latency, and the response envelope includes per-indexer status in indexers: [{indexerId, indexer, status, results?, ms, reason?, error?}] (omitted for other source query kinds). Cached debrid candidates report holding services in acquisition order via cachedBy: [{id, name}] (omitted when uncached; on debrid_acquire, the service that served it). Return a release source after choosing a candidate instead of downloading in the request handler. Torrent releases follow the owner's debrid setting (queueing uncached downloads and answering preparing / 503 Retry-After when Cached torrents only is off); set release.cachedOnly: true to opt out.
+Requires kind_resolver and sources: search, search+check, acquire, or acquire+check.
+
+For Usenet file listings, pass detach: true to start without waiting. Pass timeoutMs on Usenet release_files or usenet_check to limit how long the call waits. When the reply says started: true, repeat the same query later to collect the result. On hosted source searches, ctx.searchPurpose says why Ether started the search. Search conservatively if it is missing or unknown. Check ctx.hostApiVersion for revision 2. Search permits indexer discovery, debrid checks, release inspection, and on-demand usenet_check; acquire permits opening content; +check additionally permits background usenet_check in jobs and schedules within the owner's per-plugin daily allowance (default 20/UTC day, configurable under Sources › Indexers › Daily budgets, answering rate_limited with retryAfterSec/retryAt once spent; on-demand viewer calls never count against it and verdicts are shared with Ether's availability/Play cache for 15 min good / 30 min bad). On viewer or deadline-bounded requests, indexer_search is deadline-aware by default: Ether caps the wait to remaining time minus max(1.5 s, 35%) (unbounded/background jobs still wait up to the 30 s ceiling), returning arrived results while stragglers finish into Ether's search cache as status: "pending". Indexers that repeatedly time out or fail enter Ether's shared circuit-breaker backoff (2 min..30 min) and are skipped immediately with status: "skipped" and reason: "paused_backoff". Optional firstResults (with settleMs, default 250 ms), minResults, skipIndexers, onlyIndexers, and timeoutMs (capped at 30000 ms and any tighter deadline reserve) further tune fan-out latency, and the response envelope includes per-indexer status in indexers: [{indexerId, indexer, status, results?, ms, reason?, error?}] (omitted for other source query kinds). Cached debrid candidates report holding services in acquisition order via cachedBy: [{id, name}] (omitted when uncached; on debrid_acquire, the service that served it). Return a release source after choosing a candidate instead of downloading in the request handler. Torrent releases follow the owner's debrid setting (queueing uncached downloads and answering preparing / 503 Retry-After when Cached torrents only is off); set release.cachedOnly: true to opt out.
 
 ```ts
 const { candidates, indexers } = ether.sources.resolve({
@@ -1689,6 +1691,29 @@ to `source.size`, and setting `release.fileHint` to an exact member path from
 `members` or `release.track` when matching by disc/track/title); the choice is
 honoured on Usenet as on debrid.
 
+Hosted API revision 2 adds two ways to let a plugin continue while Ether
+works:
+
+- `{kind: "release_files", candidate, detach: true}` starts or joins a Usenet
+  file listing and returns `{candidates: [], started: true}` right away. A cached
+  listing returns the files immediately. Each plugin can start up to three
+  detached listings at a time. Joining an existing listing does not use a slot.
+  A fourth new listing returns `rate_limited`. Torrent and plugin-release listings
+  ignore `detach`.
+- `{kind: "release_files", candidate, timeoutMs: 2000}` and
+  `{kind: "usenet_check", candidate, timeoutMs: 2000}` wait up to the requested
+  time, subject to a 250 ms minimum and the time available in the plugin call.
+  Ether leaves 1.5 seconds for the plugin to use the answer when the call has
+  enough time left. If work is still running, the reply is
+  `{candidates: [], started: true}`. Omit `timeoutMs` or use zero for the
+  usual wait.
+
+Repeat the same query with the same candidate and listing or check options to
+join the work or read its cached result. Leave out `detach` when you want to
+wait for the listing. Use `resolveSourcesWithResult` in TypeScript, `ResolveSourcesWithResult` in Go,
+or `resolve_sources_with_result` in Python to read the full reply. Older hosts ignore these options. Hosted plugins can
+check `ctx.hostApiVersion >= 2` in TypeScript or `ctx.HostAPIVersion >= 2` in Go.
+
 A Usenet `release_files` call can carry `skipProbe: true` to skip the content
 probe. By default Ether reads the release's PAR2 index and the first article of
 each file to learn exact decoded sizes, which is most of the listing time. With
@@ -1731,6 +1756,11 @@ also answer the category searches content kinds make (Music searches
   }
 }
 ```
+
+On Ether-started hosted stream or category searches, SDK route contexts may
+carry `searchPurpose` (`SearchPurpose` in Go). Values are `playback`, `detail`,
+`warmup`, `availability`, and `unknown`. Use a conservative search for a missing
+or unknown purpose. This value is set by Ether outside the query string.
 
 `categories` lists 1 to 16 Newznab categories; a top category (`3000`) covers
 its subcategories (`3010`, `3040`), a subcategory covers only itself.
@@ -3226,6 +3256,14 @@ An authenticated `scope: "viewer"` source may also use
 For example, set `parentId` and pass the returned `nextCursor` to paginate
 children through the same indexed, viewer-authorized library projection.
 
+For a plugin route that lists Usenet release files or checks article
+availability, use a short `timeoutMs` to keep the screen responsive. A Usenet
+`release_files` route call to `sources.resolve` can also use `detach: true` to
+start the listing without waiting. If the host returns `started: true`, show a
+loading state and repeat the same host query on a subsequent refresh. These
+options belong to the plugin handler's host call. The screen document still
+uses the same source declaration. See [Source queries](plugin-kinds.md).
+
 ## Paged plugin sources
 
 From renderer 28, a `from: "plugin"` source can be paged. Declare which page
@@ -4155,6 +4193,7 @@ type KindMatchResponse struct {
 | `probe` | `bool` | may be omitted (see validation for conditions) | Probe asks usenet_check to read container facts after the article check passes, using the candidate's fileIndex when present. |
 | `fileCount` | `int` | may be omitted (see validation for conditions) | FileCount optionally hints how many files a torrent contains when Ether has not seen its file list yet (e.g. a magnet for a large collection), so zip-only debrid caches are checked via cached-only add. |
 | `skipProbe` | `bool` | may be omitted (see validation for conditions) | SkipProbe (release_files, Usenet releases only) skips the PAR2/yEnc content probe when every file name in the NZB is readable. A file whose size is already known keeps it; any other file gets a size estimated from the NZB and marked SizeApproximate. If any name is obfuscated the probe still runs. The answer's ProbeSkipped says which happened. Older hosts ignore the field and probe as usual. |
+| `detach` | `bool` | may be omitted (see validation for conditions) | Detach starts or joins a Usenet release_files listing without waiting. |
 | `archiveFile` | `string` | may be omitted (see validation for conditions) | ArchiveFile asks release_files to list members of this exact outer file in a cached release. Large archives are read within the plugin's data grants. The default returns the provider's file list unchanged. |
 | `stream` | `bool` | may be omitted (see validation for conditions) | Stream, when true on indexer_search, starts the indexer fan-out and returns immediately with a searchId handle to poll via indexer_search_results or stop via indexer_search_cancel. |
 | `searchId` | `string` | may be omitted (see validation for conditions) | SearchID identifies a streaming search started by indexer_search with stream:true; required on indexer_search_results and indexer_search_cancel. |
@@ -4164,7 +4203,7 @@ type KindMatchResponse struct {
 | `minResults` | `int` | may be omitted (see validation for conditions) | MinResults sets a minimum deduplicated candidate count for early return on indexer_search. Once at least MinResults unique results have arrived, Ether returns early while remaining indexers keep filling Ether's search cache. Combined with FirstResults, returns as soon as either MinResults is reached or the settle window elapses. |
 | `skipIndexers` | `[]string` | may be omitted (see validation for conditions) | SkipIndexers excludes matching enabled indexers from an indexer_search fan-out by indexerId or indexer name (case-insensitive, trimmed). |
 | `onlyIndexers` | `[]string` | may be omitted (see validation for conditions) | OnlyIndexers, when non-empty, restricts an indexer_search fan-out to matching enabled indexers by indexerId or indexer name (case-insensitive, trimmed). Entries also matching SkipIndexers are excluded. |
-| `timeoutMs` | `int` | may be omitted (see validation for conditions) | TimeoutMS sets a per-call wait limit in milliseconds for indexer_search, capped by Ether's 30 s indexer-search ceiling and any shorter route deadline. When TimeoutMS is shorter than the ceiling and expires while slow indexers keep filling the search cache, those indexers are reported as pending (and listed in top-level pending); indexers that hit the 30 s ceiling are reported as timed_out. Omit or 0 keeps the 30 s default. |
+| `timeoutMs` | `int` | may be omitted (see validation for conditions) | TimeoutMS sets a per-call wait limit in milliseconds for indexer_search, capped by Ether's 30 s indexer-search ceiling and any shorter route deadline. When TimeoutMS is shorter than the ceiling and expires while slow indexers keep filling the search cache, those indexers are reported as pending (and listed in top-level pending); indexers that hit the 30 s ceiling are reported as timed_out. On Usenet release_files and usenet_check, expiry returns Started while work continues. Omit or 0 uses the default wait. |
 
 
 ## Source: internal/core/kinditem.go#SourceQuery
@@ -4217,6 +4256,8 @@ type SourceQuery struct {
 	// probe still runs. The answer's ProbeSkipped says which happened.
 	// Older hosts ignore the field and probe as usual.
 	SkipProbe bool `json:"skipProbe,omitempty"`
+	// Detach starts or joins a Usenet release_files listing without waiting.
+	Detach bool `json:"detach,omitempty"`
 	// ArchiveFile asks release_files to list members of this exact outer file
 	// in a cached release. Large archives are read within the plugin's data
 	// grants. The default returns the provider's file list unchanged.
@@ -4261,7 +4302,8 @@ type SourceQuery struct {
 	// deadline. When TimeoutMS is shorter than the ceiling and expires while
 	// slow indexers keep filling the search cache, those indexers are reported
 	// as pending (and listed in top-level pending); indexers that hit the 30 s
-	// ceiling are reported as timed_out. Omit or 0 keeps the 30 s default.
+	// ceiling are reported as timed_out. On Usenet release_files and usenet_check,
+	// expiry returns Started while work continues. Omit or 0 uses the default wait.
 	TimeoutMS int `json:"timeoutMs,omitempty"`
 }
 ``````
@@ -4418,6 +4460,7 @@ func (s IndexerSearchStatus) MarshalJSON() ([]byte, error) {
 | `searchId` | `string` | may be omitted (see validation for conditions) |  |
 | `done` | `*bool` | may be omitted (see validation for conditions) |  |
 | `probeSkipped` | `bool` | may be omitted (see validation for conditions) | ProbeSkipped reports that a release_files listing ran without the content probe (SkipProbe was honoured). Absent means the probe ran or the host does not support SkipProbe. |
+| `started` | `bool` | may be omitted (see validation for conditions) | Started means Usenet work is still running. Repeat the same query to collect it. |
 
 
 ## Source: internal/core/kinditem.go#SourceResolveResult
@@ -4440,6 +4483,8 @@ type SourceResolveResult struct {
 	// content probe (SkipProbe was honoured). Absent means the probe ran or
 	// the host does not support SkipProbe.
 	ProbeSkipped bool `json:"probeSkipped,omitempty"`
+	// Started means Usenet work is still running. Repeat the same query to collect it.
+	Started bool `json:"started,omitempty"`
 }
 ``````
 
@@ -4468,12 +4513,14 @@ func (r SourceResolveResult) MarshalJSON() ([]byte, error) {
 		SearchID     string                 `json:"searchId,omitempty"`
 		Done         *bool                  `json:"done,omitempty"`
 		ProbeSkipped bool                   `json:"probeSkipped,omitempty"`
+		Started      bool                   `json:"started,omitempty"`
 	}{
 		Candidates:   cands,
 		CachedOnly:   r.CachedOnly,
 		SearchID:     r.SearchID,
 		Done:         r.Done,
 		ProbeSkipped: r.ProbeSkipped,
+		Started:      r.Started,
 	}
 	if r.Indexers != nil {
 		s := r.Indexers
@@ -7201,6 +7248,14 @@ func (m *Manager) handleCancelActionJob(w http.ResponseWriter, r *http.Request) 
 const Protocol = 1
 ``````
 
+## Source: internal/plugins/contract.go#HostedAPIVersion
+
+``````
+// HostedAPIVersion tracks additive hosted APIs within EPP/1. An absent value
+// indicates the original API. Revision 2 adds Usenet wait controls and search purpose.
+const HostedAPIVersion = 2
+``````
+
 ## Source: internal/plugins/contract.go#Kind
 
 ``````
@@ -9705,6 +9760,8 @@ type Request struct {
 	Method   string            `json:"method"`
 	Path     string            `json:"path"`
 	Query    map[string]string `json:"query,omitempty"`
+	// SearchPurpose is Ether-owned metadata for hosted source searches.
+	SearchPurpose string `json:"-"`
 	// RepeatedQuery holds every value of query keys that appeared more than
 	// once on a frontend adapter request (Subsonic sends id=1&id=2). Hosted
 	// runtimes deliver those keys as arrays; the remote wire keeps Query's
@@ -21547,6 +21604,12 @@ func (h *host) ResolveSourcesWithResult(ctx context.Context, q core.SourceQuery)
 		h.noteDenied(string(CapKindResolver))
 		return core.SourceResolveResult{}, fmt.Errorf("%w: %s", ErrPermissionDenied, CapKindResolver)
 	}
+	if q.TimeoutMS < 0 && (q.Kind == "indexer_search" || q.Kind == "release_files" || q.Kind == "usenet_check") {
+		return core.SourceResolveResult{}, &ValidationError{Fields: []FieldError{{
+			Field:   "timeoutMs",
+			Message: "timeoutMs must be non-negative",
+		}}}
+	}
 	need := "search"
 	switch q.Kind {
 	case "indexer_search":
@@ -21579,12 +21642,6 @@ func (h *host) ResolveSourcesWithResult(ctx context.Context, q core.SourceQuery)
 			return core.SourceResolveResult{}, &ValidationError{Fields: []FieldError{{
 				Field:   "minResults",
 				Message: "minResults must be non-negative",
-			}}}
-		}
-		if q.TimeoutMS < 0 {
-			return core.SourceResolveResult{}, &ValidationError{Fields: []FieldError{{
-				Field:   "timeoutMs",
-				Message: "timeoutMs must be non-negative",
 			}}}
 		}
 		if len(q.SkipIndexers) > MaxSourceIndexerFilters {
@@ -23358,7 +23415,7 @@ func (r *hostedRuntime) Call(ctx context.Context, req Request) (Response, error)
 		headers = cloneHeaders(headers)
 		headers["X-Ether-Locale"] = req.Locale
 	}
-	resp, err := r.p.Call(ctx, wasm.Request{Op: req.Op, ID: req.ID, Method: req.Method, Path: req.Path, Query: q, Headers: headers, Body: req.Body, BodyBase64: req.BodyBase64, ContentType: req.ContentType, Upload: req.Upload, Foreground: req.Foreground, Deadline: req.Deadline, AISearch: req.AISearch, CacheHintSearch: req.CacheHintSearch})
+	resp, err := r.p.Call(ctx, wasm.Request{HostAPIVersion: HostedAPIVersion, SearchPurpose: req.SearchPurpose, Op: req.Op, ID: req.ID, Method: req.Method, Path: req.Path, Query: q, Headers: headers, Body: req.Body, BodyBase64: req.BodyBase64, ContentType: req.ContentType, Upload: req.Upload, Foreground: req.Foreground, Deadline: req.Deadline, AISearch: req.AISearch, CacheHintSearch: req.CacheHintSearch})
 	if err != nil {
 		return Response{}, err
 	}
@@ -39015,6 +39072,8 @@ type FrontendUploadBlob struct {
 
 | Field | Go type | Wire presence | Description |
 |---|---|---|---|
+| `hostApiVersion` | `int` | may be omitted (see validation for conditions) |  |
+| `searchPurpose` | `string` | may be omitted (see validation for conditions) |  |
 | `op` | `string` | may be omitted (see validation for conditions) |  |
 | `id` | `string` | may be omitted (see validation for conditions) |  |
 | `method` | `string` | emitted (validation may require a value) |  |
@@ -39032,13 +39091,15 @@ type FrontendUploadBlob struct {
 ``````
 // Request is the HTTP-shaped plugin request (SPEC 5.1.2 / 5.2).
 type Request struct {
-	Op      string              `json:"op,omitempty"`
-	ID      string              `json:"id,omitempty"`
-	Method  string              `json:"method"`
-	Path    string              `json:"path"`
-	Query   map[string][]string `json:"query,omitempty"`
-	Headers map[string]string   `json:"headers,omitempty"`
-	Body    json.RawMessage     `json:"body,omitempty"`
+	HostAPIVersion int                 `json:"hostApiVersion,omitempty"`
+	SearchPurpose  string              `json:"searchPurpose,omitempty"`
+	Op             string              `json:"op,omitempty"`
+	ID             string              `json:"id,omitempty"`
+	Method         string              `json:"method"`
+	Path           string              `json:"path"`
+	Query          map[string][]string `json:"query,omitempty"`
+	Headers        map[string]string   `json:"headers,omitempty"`
+	Body           json.RawMessage     `json:"body,omitempty"`
 	// BodyBase64 is the exact request bytes when the caller needs them
 	// byte-for-byte; ContentType is the caller's Content-Type. A non-JSON
 	// body arrives only in BodyBase64.
@@ -44992,6 +45053,20 @@ With `kind_resolver` and `permissions.sources: "search"` (or `"acquire"`, plus
   indexers in `indexers: [{indexerId, indexer, kind, medianMs?, lastMs?, lastError?}]`
   (`kind`: `newznab`, `torznab`, `builtin`, `stremio`, `zilean`, `addon`), with
   sanitized error codes and no API keys, URLs, or cookies.
+- **Usenet file listings and wait limits:** use
+  `{kind: "release_files", candidate, detach: true}` to start or join a listing
+  without waiting. Up to three new detached listings can be active per plugin.
+  Use `timeoutMs: 2000` on Usenet `release_files` or `usenet_check` to limit the
+  wait. If either call returns `{candidates: [], started: true}`, repeat the same
+  query later to collect the result. Use `ResolveSourcesWithResult` in Go
+  to read `Started`. These fields require hosted API revision 2.
+- **Source search purpose:** on Ether-started hosted `stream` and `sourceSearch`
+  calls, read `ctx.searchPurpose` (`ctx.SearchPurpose` in Go). Possible values
+  are `playback`, `detail`, `warmup`, `availability`, and `unknown`. Use a
+  conservative search when the value is missing or unknown. Ether supplies
+  this metadata separately from client query parameters. Check
+  `ctx.hostApiVersion >= 2` (`ctx.HostAPIVersion` in Go) for revision 2 support.
+
 - **Usenet article availability (`kind: "usenet_check"`):** pass `candidate` or
   `nzbUrl` for a bounded (32-article) background-priority NNTP check sharing
   Ether's per-NZB verdict cache (good 15 min, bad 30 min; reused at Play and
@@ -62368,7 +62443,7 @@ type KindChangesRequest struct {
 | `minResults` | `int` | may be omitted (see validation for conditions) | MinResults (indexer_search only) is the minimum deduplicated candidate count required before returning early. |
 | `skipIndexers` | `[]string` | may be omitted (see validation for conditions) | SkipIndexers (indexer_search only) excludes matching indexer IDs or display names (case-insensitive). Precedence over OnlyIndexers. |
 | `onlyIndexers` | `[]string` | may be omitted (see validation for conditions) | OnlyIndexers (indexer_search only) restricts the search to matching indexer IDs or display names (case-insensitive). |
-| `timeoutMs` | `int` | may be omitted (see validation for conditions) | TimeoutMS (indexer_search only) caps how long the call waits in milliseconds, bounded by Ether's 30000 ms ceiling (and any shorter parent request deadline). When shorter than the ceiling, slow indexers still running in the background are reported as pending (and listed in Pending); indexers that hit the ceiling are reported as timed_out. |
+| `timeoutMs` | `int` | may be omitted (see validation for conditions) | TimeoutMS caps how long the call waits. For Usenet release_files and usenet_check, expiry returns Started while work continues. For indexer_search it caps the wait in milliseconds, bounded by Ether's 30000 ms ceiling (and any shorter parent request deadline). When shorter than the ceiling, slow indexers still running in the background are reported as pending (and listed in Pending); indexers that hit the ceiling are reported as timed_out. |
 | `infoHashes` | `[]string` | may be omitted (see validation for conditions) |  |
 | `infoHash` | `string` | may be omitted (see validation for conditions) |  |
 | `magnet` | `string` | may be omitted (see validation for conditions) |  |
@@ -62381,6 +62456,7 @@ type KindChangesRequest struct {
 | `probe` | `bool` | may be omitted (see validation for conditions) | Probe asks usenet_check to read container facts after the article check passes, using the candidate's fileIndex when present. |
 | `fileCount` | `int` | may be omitted (see validation for conditions) | FileCount optionally hints how many files a torrent contains when passing a magnet or infoHash without a file list (e.g. large collection torrents held as zip-only caches on TorBox). |
 | `skipProbe` | `bool` | may be omitted (see validation for conditions) | SkipProbe (release_files, Usenet releases only) skips the PAR2/yEnc content probe when every file name in the NZB is readable. A file whose size is already known keeps it; any other file gets a size estimated from the NZB and marked SizeApproximate. If any name is obfuscated the probe still runs. The answer's ProbeSkipped says which happened. Older hosts ignore the field and probe as usual. |
+| `detach` | `bool` | may be omitted (see validation for conditions) | Detach starts or joins a Usenet release_files listing without waiting. |
 | `archiveFile` | `string` | may be omitted (see validation for conditions) | ArchiveFile lists members of this exact outer file in a cached release. |
 
 
@@ -62431,7 +62507,9 @@ type SourceQuery struct {
 	// OnlyIndexers (indexer_search only) restricts the search to matching
 	// indexer IDs or display names (case-insensitive).
 	OnlyIndexers []string `json:"onlyIndexers,omitempty"`
-	// TimeoutMS (indexer_search only) caps how long the call waits in
+	// TimeoutMS caps how long the call waits. For Usenet release_files and
+	// usenet_check, expiry returns Started while work continues. For
+	// indexer_search it caps the wait in
 	// milliseconds, bounded by Ether's 30000 ms ceiling (and any shorter parent
 	// request deadline). When shorter than the ceiling, slow indexers still
 	// running in the background are reported as pending (and listed in Pending);
@@ -62464,6 +62542,8 @@ type SourceQuery struct {
 	// probe still runs. The answer's ProbeSkipped says which happened.
 	// Older hosts ignore the field and probe as usual.
 	SkipProbe bool `json:"skipProbe,omitempty"`
+	// Detach starts or joins a Usenet release_files listing without waiting.
+	Detach bool `json:"detach,omitempty"`
 	// ArchiveFile lists members of this exact outer file in a cached release.
 	ArchiveFile string `json:"archiveFile,omitempty"`
 }
@@ -62604,6 +62684,7 @@ func (s IndexerSearchStatus) MarshalJSON() ([]byte, error) {
 | `searchId` | `string` | may be omitted (see validation for conditions) |  |
 | `done` | `*bool` | may be omitted (see validation for conditions) |  |
 | `probeSkipped` | `bool` | may be omitted (see validation for conditions) | ProbeSkipped reports that a release_files listing ran without the content probe (SkipProbe was honoured). Absent means the probe ran or the host does not support SkipProbe. |
+| `started` | `bool` | may be omitted (see validation for conditions) | Started means Usenet work is still running. Repeat the same query to collect it. |
 
 
 ## Source: sdk/go/kinds.go#SourceResolveResult
@@ -62624,6 +62705,8 @@ type SourceResolveResult struct {
 	// content probe (SkipProbe was honoured). Absent means the probe ran or
 	// the host does not support SkipProbe.
 	ProbeSkipped bool `json:"probeSkipped,omitempty"`
+	// Started means Usenet work is still running. Repeat the same query to collect it.
+	Started bool `json:"started,omitempty"`
 }
 ``````
 
@@ -62650,12 +62733,14 @@ func (r SourceResolveResult) MarshalJSON() ([]byte, error) {
 		SearchID     string                 `json:"searchId,omitempty"`
 		Done         *bool                  `json:"done,omitempty"`
 		ProbeSkipped bool                   `json:"probeSkipped,omitempty"`
+		Started      bool                   `json:"started,omitempty"`
 	}{
 		Candidates:   cands,
 		CachedOnly:   r.CachedOnly,
 		SearchID:     r.SearchID,
 		Done:         r.Done,
 		ProbeSkipped: r.ProbeSkipped,
+		Started:      r.Started,
 	}
 	if r.Indexers != nil {
 		s := r.Indexers
@@ -66623,6 +66708,10 @@ type Context struct {
 	Query     map[string]string
 	Ether     Host
 	I18n      *I18n
+	// HostAPIVersion is the hosted API revision, or zero when absent.
+	HostAPIVersion int
+	// SearchPurpose is Ether-owned metadata for hosted source searches.
+	SearchPurpose SearchPurpose
 }
 ``````
 
@@ -67012,16 +67101,18 @@ func (p *Plugin) buildContext(ctx context.Context, req RawRequest) *Context {
 	}
 
 	return &Context{
-		Context:   ctx,
-		Manifest:  p.manifest,
-		Settings:  p.GetSettings(),
-		Locale:    locale,
-		PickToken: headerValue(req.Headers, "X-Ether-Pick"),
-		RequestID: headerValue(req.Headers, "X-Ether-Request-ID"),
-		Headers:   hdrs,
-		Query:     query,
-		Ether:     hostClient,
-		I18n:      p.i18n,
+		Context:        ctx,
+		Manifest:       p.manifest,
+		HostAPIVersion: req.HostAPIVersion,
+		SearchPurpose:  req.SearchPurpose,
+		Settings:       p.GetSettings(),
+		Locale:         locale,
+		PickToken:      headerValue(req.Headers, "X-Ether-Pick"),
+		RequestID:      headerValue(req.Headers, "X-Ether-Request-ID"),
+		Headers:        hdrs,
+		Query:          query,
+		Ether:          hostClient,
+		I18n:           p.i18n,
 	}
 }
 ``````
@@ -71673,6 +71764,26 @@ type StreamItem struct {
 }
 ``````
 
+## Source: sdk/go/types.go#SearchPurpose
+
+``````
+// SearchPurpose explains why Ether started a hosted source search. An empty
+// or unknown purpose calls for a conservative search.
+type SearchPurpose string
+``````
+
+## Source: sdk/go/types.go#SearchPurposePlayback
+
+``````
+const (
+	SearchPurposePlayback     SearchPurpose = "playback"
+	SearchPurposeDetail       SearchPurpose = "detail"
+	SearchPurposeWarmup       SearchPurpose = "warmup"
+	SearchPurposeAvailability SearchPurpose = "availability"
+	SearchPurposeUnknown      SearchPurpose = "unknown"
+)
+``````
+
 ## Source: sdk/go/types.go#StreamRequest.fields.md
 
 | Field | Go type | Wire presence | Description |
@@ -72677,6 +72788,8 @@ type CandidateFacts struct {
 
 | Field | Go type | Wire presence | Description |
 |---|---|---|---|
+| `hostApiVersion` | `int` | may be omitted (see validation for conditions) |  |
+| `searchPurpose` | `SearchPurpose` | may be omitted (see validation for conditions) |  |
 | `pluginId` | `string` | may be omitted (see validation for conditions) |  |
 | `method` | `string` | may be omitted (see validation for conditions) |  |
 | `path` | `string` | emitted (validation may require a value) |  |
@@ -72692,14 +72805,16 @@ type CandidateFacts struct {
 ``````
 // RawRequest is the low-level transport-agnostic request passed to Plugin.Dispatch.
 type RawRequest struct {
-	PluginID string            `json:"pluginId,omitempty"`
-	Method   string            `json:"method,omitempty"`
-	Path     string            `json:"path"`
-	Query    map[string]string `json:"query,omitempty"`
-	Headers  map[string]string `json:"headers,omitempty"`
-	Body     json.RawMessage   `json:"body,omitempty"`
-	Upload   *FrontendUpload   `json:"upload,omitempty"`
-	Locale   string            `json:"locale,omitempty"`
+	HostAPIVersion int               `json:"hostApiVersion,omitempty"`
+	SearchPurpose  SearchPurpose     `json:"searchPurpose,omitempty"`
+	PluginID       string            `json:"pluginId,omitempty"`
+	Method         string            `json:"method,omitempty"`
+	Path           string            `json:"path"`
+	Query          map[string]string `json:"query,omitempty"`
+	Headers        map[string]string `json:"headers,omitempty"`
+	Body           json.RawMessage   `json:"body,omitempty"`
+	Upload         *FrontendUpload   `json:"upload,omitempty"`
+	Locale         string            `json:"locale,omitempty"`
 }
 ``````
 
@@ -76351,7 +76466,7 @@ class MockHostClient:
                     out["searchId"] = str(res["searchId"])
                 if res and "done" in res and res["done"] is not None:
                     out["done"] = bool(res["done"])
-                for key in ("enabled", "cachedOnly"):
+                for key in ("enabled", "cachedOnly", "probeSkipped", "started"):
                     if isinstance(res.get(key), bool):
                         out[key] = res[key]
                 return out  # type: ignore[return-value]
@@ -77359,6 +77474,7 @@ class SourceResolveResult(TypedDict, total=False):
     pending: List[IndexerRef]
     searchId: str
     done: bool
+    started: bool  # repeat the same query to collect the running Usenet work
     probeSkipped: bool  # release_files ran without the content probe; files without a known size are approximate (see sizeApproximate)
 
 
@@ -77393,7 +77509,8 @@ class SourceQuery(TypedDict, total=False):
     minResults: int
     skipIndexers: List[str]
     onlyIndexers: List[str]
-    timeoutMs: int
+    timeoutMs: int  # wait budget for indexer_search, Usenet release_files and usenet_check
+    detach: bool  # start or join a Usenet release_files listing without waiting
     infoHashes: List[str]
     infoHash: str
     magnet: str
@@ -77793,7 +77910,7 @@ class _KindsClient:
             out["searchId"] = str(result["searchId"])
         if "done" in result and result["done"] is not None:
             out["done"] = bool(result["done"])
-        for key in ("enabled", "cachedOnly"):
+        for key in ("enabled", "cachedOnly", "probeSkipped", "started"):
             if isinstance(result.get(key), bool):
                 out[key] = result[key]
         return out  # type: ignore[return-value]
@@ -79077,7 +79194,7 @@ export interface EtherHost {
     /** Browses or searches a kind library with Rules and viewer policy applied for the requesting adapter viewer (#615). */
     browse(kind: string, query?: import("./types.ts").KindBrowseQuery, viewerToken?: string): MaybePromise<import("./types.ts").KindPage>;
     resolveSources(q: import("./types.ts").SourceQuery): MaybePromise<import("./types.ts").SourceCandidate[]>;
-    /** Runs sources.resolve and returns both candidates and per-indexer status entries for indexer_search queries (#733). */
+    /** Runs sources.resolve and returns the full reply, including Usenet started and indexer search status. */
     resolveSourcesWithResult?(q: import("./types.ts").SourceQuery): MaybePromise<import("./types.ts").SourceResolveResult>;
   };
   cache?: {
@@ -79565,6 +79682,8 @@ export function createHostedClient(): EtherHost {
         if (r?.done !== undefined) out.done = r.done;
         if (r?.enabled !== undefined) out.enabled = r.enabled;
         if (r?.cachedOnly !== undefined) out.cachedOnly = r.cachedOnly;
+        if (r?.probeSkipped !== undefined) out.probeSkipped = r.probeSkipped;
+        if (r?.started !== undefined) out.started = r.started;
         return out;
       },
     },
@@ -79936,6 +80055,8 @@ export function createRemoteHostClient(opts: RemoteHostOptions = {}): EtherHost 
         if (r?.done !== undefined) out.done = r.done;
         if (r?.enabled !== undefined) out.enabled = r.enabled;
         if (r?.cachedOnly !== undefined) out.cachedOnly = r.cachedOnly;
+        if (r?.probeSkipped !== undefined) out.probeSkipped = r.probeSkipped;
+        if (r?.started !== undefined) out.started = r.started;
         return out;
       },
     },
@@ -81465,6 +81586,7 @@ import type {
   ReleaseFilesResponse,
   FileCoverageRequest,
   FileCoverageResponse,
+  SearchPurpose,
   SourceSearchRequest,
   SourceSearchResponse,
   RankKeyFn,
@@ -81527,6 +81649,8 @@ export interface PluginContext<S = Record<string, unknown>> {
   readonly locale: string;
   readonly pickToken?: string;
   readonly requestId?: string;
+  readonly hostApiVersion?: number;
+  readonly searchPurpose?: SearchPurpose;
   readonly headers: Record<string, string | string[]>;
   readonly query: Record<string, string>;
   readonly ether: EtherHost;
@@ -81862,6 +81986,8 @@ export function plugin<S = Record<string, unknown>>(
       locale,
       pickToken,
       requestId,
+      hostApiVersion: req.hostApiVersion,
+      searchPurpose: req.searchPurpose,
       headers: req.headers ?? {},
       query,
       ether: hostClient,
@@ -84734,7 +84860,7 @@ export interface SourceQuery {
   skipIndexers?: string[];
   /** indexer_search only: restrict search to matching indexer IDs or display names (case-insensitive). */
   onlyIndexers?: string[];
-  /** indexer_search only: per-call wait budget in ms, capped at Ether's 30000 ms ceiling (and any shorter parent deadline). */
+  /** Wait budget in ms for indexer_search, Usenet release_files, or usenet_check. Usenet calls can return started while work continues. */
   timeoutMs?: number;
   infoHashes?: string[];
   infoHash?: string;
@@ -84754,6 +84880,8 @@ export interface SourceQuery {
   fileCount?: number;
   /** release_files for a Usenet release: skip the PAR2/yEnc content probe when every file name is readable. A file whose size is already known keeps it; any other file gets a size estimated from the NZB and marked `sizeApproximate`; if any name is obfuscated the probe still runs. The result says which happened in `probeSkipped`. Hosts without this field ignore it and probe as usual. */
   skipProbe?: boolean;
+  /** Start or join a Usenet release_files listing without waiting. */
+  detach?: boolean;
   /** release_files for cached debrid releases: inspect members of this exact outer file. */
   archiveFile?: string;
 }
@@ -84808,6 +84936,8 @@ export interface SourceResolveResult {
   done?: boolean;
   /** True when a skipProbe:true release_files listing ran without the content probe. Absent means the probe ran or the host does not support skipProbe. */
   probeSkipped?: boolean;
+  /** Usenet work is still running. Repeat the same query to collect it. */
+  started?: boolean;
 }
 
 /** One non-directory file inside an archive (RAR, 7z, ZIP) from a release_files query. */
@@ -85692,7 +85822,12 @@ export interface CachePutOptions {
   fromBlob?: string;
 }
 
+/** Ether-owned hint for hosted source searches. Search conservatively when absent or unknown. */
+export type SearchPurpose = "playback" | "detail" | "warmup" | "availability" | "unknown";
+
 export interface RawRequest {
+  hostApiVersion?: number;
+  searchPurpose?: SearchPurpose;
   pluginId?: string;
   method?: string;
   path: string;

@@ -2,20 +2,23 @@ package adapters
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/plugins"
 )
 
 const (
-	maxSourceWorkFlights        = 256
-	maxReleaseFilesCacheEntries = 256
-	releaseFilesCacheTTL        = 15 * time.Minute
-	maxSourceHandoffEntries     = 128
-	sourceHandoffTTL            = 60 * time.Second
+	maxSourceWorkFlights         = 256
+	maxDetachedListingsPerPlugin = 3
+	maxReleaseFilesCacheEntries  = 256
+	releaseFilesCacheTTL         = 15 * time.Minute
+	maxSourceHandoffEntries      = 128
+	sourceHandoffTTL             = 60 * time.Second
 
 	resolvePrepareBudget       = 90 * time.Second
 	resolveProgressIdleTTL     = 2 * time.Minute
@@ -24,7 +27,27 @@ const (
 	maxResolveProgressWorkKeys = 128
 )
 
+var errSourceWorkStarted = errors.New("source work is still running")
+
+type sourceFlightWait struct {
+	detach    bool
+	pluginID  string
+	timeoutMS int
+}
+
+// duration leaves the guest time to use the answer before its slice ends.
+func (w sourceFlightWait) duration(ctx context.Context, workTimeout time.Duration) time.Duration {
+	ms := min(int64(w.timeoutMS), workTimeout.Milliseconds())
+	wait := time.Duration(ms) * time.Millisecond
+	if deadline, ok := ctx.Deadline(); ok {
+		wait = min(wait, time.Until(deadline)-1500*time.Millisecond)
+	}
+	return max(wait, 250*time.Millisecond)
+}
+
 type sourceWorkFlight struct {
+	detachedBy string
+	detached   bool
 	done       chan struct{}
 	cancel     context.CancelFunc
 	abandoned  bool
@@ -74,6 +97,17 @@ func (r *KindResolver) runDetachedSourceFlight(
 	fn func(workCtx context.Context) (any, error),
 	onAbandonedDone func(res any),
 ) (res any, joined bool, err error) {
+	return r.runSourceFlight(ctx, flightKey, timeout, sourceFlightWait{}, fn, onAbandonedDone)
+}
+
+func (r *KindResolver) runSourceFlight(
+	ctx context.Context,
+	flightKey string,
+	timeout time.Duration,
+	wait sourceFlightWait,
+	fn func(workCtx context.Context) (any, error),
+	onAbandonedDone func(res any),
+) (res any, joined bool, err error) {
 	if r == nil {
 		return nil, false, core.ErrNotAvailable
 	}
@@ -89,8 +123,23 @@ func (r *KindResolver) runDetachedSourceFlight(
 			r.sourceFlightMu.Unlock()
 			return nil, false, cerr
 		}
+		if wait.detach {
+			active := 0
+			for _, flight := range r.sourceFlights {
+				if flight.detached && flight.detachedBy == wait.pluginID {
+					active++
+				}
+			}
+			if active >= maxDetachedListingsPerPlugin {
+				r.sourceFlightMu.Unlock()
+				return nil, false, &plugins.RateLimitError{Message: "You can start up to 3 file listings at a time."}
+			}
+		}
 		if len(r.sourceFlights) >= maxSourceWorkFlights {
 			r.sourceFlightMu.Unlock()
+			if wait.detach || wait.timeoutMS > 0 {
+				return nil, false, &plugins.RateLimitError{Message: "Too many source requests are running. Try again shortly."}
+			}
 			wctx, cancel := withHardTimeout(ctx, timeout)
 			defer cancel()
 			out, ferr := fn(wctx)
@@ -98,8 +147,10 @@ func (r *KindResolver) runDetachedSourceFlight(
 		}
 		workCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
 		fl = &sourceWorkFlight{
-			done:   make(chan struct{}),
-			cancel: cancel,
+			detached:   wait.detach,
+			detachedBy: wait.pluginID,
+			done:       make(chan struct{}),
+			cancel:     cancel,
 		}
 		if r.sourceFlights == nil {
 			r.sourceFlights = make(map[string]*sourceWorkFlight)
@@ -139,32 +190,47 @@ func (r *KindResolver) runDetachedSourceFlight(
 			out, ferr = fn(workCtx)
 		}()
 	}
+	if wait.detach {
+		fl.abandoned = true
+		r.sourceFlightMu.Unlock()
+		return nil, exists, errSourceWorkStarted
+	}
 	r.sourceFlightMu.Unlock()
 
+	var waitDone <-chan time.Time
+	if wait.timeoutMS > 0 {
+		timer := time.NewTimer(wait.duration(ctx, timeout))
+		defer timer.Stop()
+		waitDone = timer.C
+	}
 	select {
 	case <-fl.done:
 		return fl.res, exists, fl.err
 	default:
 	}
 
+	var waitErr error
 	select {
 	case <-fl.done:
 		return fl.res, exists, fl.err
+	case <-waitDone:
+		waitErr = errSourceWorkStarted
 	case <-ctx.Done():
-		r.sourceFlightMu.Lock()
-		fl.abandoned = true
-		runHandoff := fl.finished && fl.ok && !fl.handoffRun && onAbandonedDone != nil
-		var handoffRes any
-		if runHandoff {
-			fl.handoffRun = true
-			handoffRes = fl.res
-		}
-		r.sourceFlightMu.Unlock()
-		if runHandoff {
-			onAbandonedDone(handoffRes)
-		}
-		return nil, exists, ctx.Err()
+		waitErr = ctx.Err()
 	}
+	r.sourceFlightMu.Lock()
+	fl.abandoned = true
+	runHandoff := fl.finished && fl.ok && !fl.handoffRun && onAbandonedDone != nil
+	var handoffRes any
+	if runHandoff {
+		fl.handoffRun = true
+		handoffRes = fl.res
+	}
+	r.sourceFlightMu.Unlock()
+	if runHandoff {
+		onAbandonedDone(handoffRes)
+	}
+	return nil, exists, waitErr
 }
 
 func (r *KindResolver) closeSourceFlights() {

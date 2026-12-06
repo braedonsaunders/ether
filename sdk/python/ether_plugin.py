@@ -3407,7 +3407,7 @@ class MockHostClient:
                     out["searchId"] = str(res["searchId"])
                 if res and "done" in res and res["done"] is not None:
                     out["done"] = bool(res["done"])
-                for key in ("enabled", "cachedOnly"):
+                for key in ("enabled", "cachedOnly", "probeSkipped", "started"):
                     if isinstance(res.get(key), bool):
                         out[key] = res[key]
                 return out  # type: ignore[return-value]
@@ -4415,6 +4415,7 @@ class SourceResolveResult(TypedDict, total=False):
     pending: List[IndexerRef]
     searchId: str
     done: bool
+    started: bool  # repeat the same query to collect the running Usenet work
     probeSkipped: bool  # release_files ran without the content probe; files without a known size are approximate (see sizeApproximate)
 
 
@@ -4449,7 +4450,8 @@ class SourceQuery(TypedDict, total=False):
     minResults: int
     skipIndexers: List[str]
     onlyIndexers: List[str]
-    timeoutMs: int
+    timeoutMs: int  # wait budget for indexer_search, Usenet release_files and usenet_check
+    detach: bool  # start or join a Usenet release_files listing without waiting
     infoHashes: List[str]
     infoHash: str
     magnet: str
@@ -4849,7 +4851,7 @@ class _KindsClient:
             out["searchId"] = str(result["searchId"])
         if "done" in result and result["done"] is not None:
             out["done"] = bool(result["done"])
-        for key in ("enabled", "cachedOnly"):
+        for key in ("enabled", "cachedOnly", "probeSkipped", "started"):
             if isinstance(result.get(key), bool):
                 out[key] = result[key]
         return out  # type: ignore[return-value]

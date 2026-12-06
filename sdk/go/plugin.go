@@ -28,6 +28,10 @@ type Context struct {
 	Query     map[string]string
 	Ether     Host
 	I18n      *I18n
+	// HostAPIVersion is the hosted API revision, or zero when absent.
+	HostAPIVersion int
+	// SearchPurpose is Ether-owned metadata for hosted source searches.
+	SearchPurpose SearchPurpose
 }
 
 // T resolves a localized string key with optional parameter interpolation.
@@ -335,16 +339,18 @@ func (p *Plugin) buildContext(ctx context.Context, req RawRequest) *Context {
 	}
 
 	return &Context{
-		Context:   ctx,
-		Manifest:  p.manifest,
-		Settings:  p.GetSettings(),
-		Locale:    locale,
-		PickToken: headerValue(req.Headers, "X-Ether-Pick"),
-		RequestID: headerValue(req.Headers, "X-Ether-Request-ID"),
-		Headers:   hdrs,
-		Query:     query,
-		Ether:     hostClient,
-		I18n:      p.i18n,
+		Context:        ctx,
+		Manifest:       p.manifest,
+		HostAPIVersion: req.HostAPIVersion,
+		SearchPurpose:  req.SearchPurpose,
+		Settings:       p.GetSettings(),
+		Locale:         locale,
+		PickToken:      headerValue(req.Headers, "X-Ether-Pick"),
+		RequestID:      headerValue(req.Headers, "X-Ether-Request-ID"),
+		Headers:        hdrs,
+		Query:          query,
+		Ether:          hostClient,
+		I18n:           p.i18n,
 	}
 }
 

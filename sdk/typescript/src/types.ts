@@ -1221,7 +1221,7 @@ export interface SourceQuery {
   skipIndexers?: string[];
   /** indexer_search only: restrict search to matching indexer IDs or display names (case-insensitive). */
   onlyIndexers?: string[];
-  /** indexer_search only: per-call wait budget in ms, capped at Ether's 30000 ms ceiling (and any shorter parent deadline). */
+  /** Wait budget in ms for indexer_search, Usenet release_files, or usenet_check. Usenet calls can return started while work continues. */
   timeoutMs?: number;
   infoHashes?: string[];
   infoHash?: string;
@@ -1241,6 +1241,8 @@ export interface SourceQuery {
   fileCount?: number;
   /** release_files for a Usenet release: skip the PAR2/yEnc content probe when every file name is readable. A file whose size is already known keeps it; any other file gets a size estimated from the NZB and marked `sizeApproximate`; if any name is obfuscated the probe still runs. The result says which happened in `probeSkipped`. Hosts without this field ignore it and probe as usual. */
   skipProbe?: boolean;
+  /** Start or join a Usenet release_files listing without waiting. */
+  detach?: boolean;
   /** release_files for cached debrid releases: inspect members of this exact outer file. */
   archiveFile?: string;
 }
@@ -1295,6 +1297,8 @@ export interface SourceResolveResult {
   done?: boolean;
   /** True when a skipProbe:true release_files listing ran without the content probe. Absent means the probe ran or the host does not support skipProbe. */
   probeSkipped?: boolean;
+  /** Usenet work is still running. Repeat the same query to collect it. */
+  started?: boolean;
 }
 
 /** One non-directory file inside an archive (RAR, 7z, ZIP) from a release_files query. */
@@ -2179,7 +2183,12 @@ export interface CachePutOptions {
   fromBlob?: string;
 }
 
+/** Ether-owned hint for hosted source searches. Search conservatively when absent or unknown. */
+export type SearchPurpose = "playback" | "detail" | "warmup" | "availability" | "unknown";
+
 export interface RawRequest {
+  hostApiVersion?: number;
+  searchPurpose?: SearchPurpose;
   pluginId?: string;
   method?: string;
   path: string;

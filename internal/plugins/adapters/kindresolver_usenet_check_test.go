@@ -123,6 +123,38 @@ func sampleTestNZB(tag string) []byte {
 </nzb>`, tag, tag))
 }
 
+func TestUsenetCheckTimeoutLeavesVerdictAvailable(t *testing.T) {
+	unblock := make(chan struct{})
+	release := sync.OnceFunc(func() { close(unblock) })
+	idx := &stubUsenetIndexer{fetchFn: func(ctx context.Context, _ core.Release) ([]byte, error) {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-unblock:
+			return sampleTestNZB("slow"), nil
+		}
+	}}
+	eng := &stubUsenetEngine{checkRes: core.UsenetCheckResult{Available: true}}
+	kr := NewKindResolver(KindResolverDeps{Indexer: idx, Engine: eng})
+	t.Cleanup(kr.closeSourceFlights)
+	t.Cleanup(release)
+
+	q := core.SourceQuery{Kind: "usenet_check", NZBURL: "https://idx.example/slow.nzb", TimeoutMS: 1}
+	res, err := kr.ResolveSourcesWithResult(t.Context(), "p", q)
+	if err != nil || !res.Started || len(res.Candidates) != 0 {
+		t.Fatalf("timed check = %+v, %v", res, err)
+	}
+	release()
+	q.TimeoutMS = 0
+	res, err = kr.ResolveSourcesWithResult(t.Context(), "p", q)
+	if err != nil || res.Started || len(res.Candidates) != 1 || res.Candidates[0].UsenetCheck == nil || !res.Candidates[0].UsenetCheck.Available {
+		t.Fatalf("collected check = %+v, %v", res, err)
+	}
+	if idx.fetches() != 1 || eng.checks() != 1 {
+		t.Fatalf("fetches = %d, checks = %d; want one of each", idx.fetches(), eng.checks())
+	}
+}
+
 func TestKindResolverUsenetCheckCacheHashAndTTL(t *testing.T) {
 	ctx := context.Background()
 	now := time.Date(2026, 11, 20, 15, 0, 0, 0, time.UTC)

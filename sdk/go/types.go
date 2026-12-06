@@ -992,6 +992,18 @@ type StreamItem struct {
 	Ether       *StreamEtherExt `json:"ether,omitempty"`
 }
 
+// SearchPurpose explains why Ether started a hosted source search. An empty
+// or unknown purpose calls for a conservative search.
+type SearchPurpose string
+
+const (
+	SearchPurposePlayback     SearchPurpose = "playback"
+	SearchPurposeDetail       SearchPurpose = "detail"
+	SearchPurposeWarmup       SearchPurpose = "warmup"
+	SearchPurposeAvailability SearchPurpose = "availability"
+	SearchPurposeUnknown      SearchPurpose = "unknown"
+)
+
 // StreamRequest is passed to a Stream route handler.
 type StreamRequest struct {
 	Type  string            `json:"type"`
@@ -1363,14 +1375,16 @@ type CandidateFacts struct {
 
 // RawRequest is the low-level transport-agnostic request passed to Plugin.Dispatch.
 type RawRequest struct {
-	PluginID string            `json:"pluginId,omitempty"`
-	Method   string            `json:"method,omitempty"`
-	Path     string            `json:"path"`
-	Query    map[string]string `json:"query,omitempty"`
-	Headers  map[string]string `json:"headers,omitempty"`
-	Body     json.RawMessage   `json:"body,omitempty"`
-	Upload   *FrontendUpload   `json:"upload,omitempty"`
-	Locale   string            `json:"locale,omitempty"`
+	HostAPIVersion int               `json:"hostApiVersion,omitempty"`
+	SearchPurpose  SearchPurpose     `json:"searchPurpose,omitempty"`
+	PluginID       string            `json:"pluginId,omitempty"`
+	Method         string            `json:"method,omitempty"`
+	Path           string            `json:"path"`
+	Query          map[string]string `json:"query,omitempty"`
+	Headers        map[string]string `json:"headers,omitempty"`
+	Body           json.RawMessage   `json:"body,omitempty"`
+	Upload         *FrontendUpload   `json:"upload,omitempty"`
+	Locale         string            `json:"locale,omitempty"`
 }
 
 // FrontendBlob selects host-served bytes for a frontend adapter response.

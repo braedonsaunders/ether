@@ -2399,6 +2399,9 @@ func (r *KindResolver) ResolveSourcesWithResult(ctx context.Context, pluginID st
 	}
 	ctx, note := withReleaseFilesNote(ctx)
 	cands, err := r.ResolveSources(ctx, pluginID, q)
+	if errors.Is(err, errSourceWorkStarted) {
+		return core.SourceResolveResult{Started: true}, nil
+	}
 	noteKindSourceFailure(ctx, err)
 	if err != nil {
 		return core.SourceResolveResult{}, err
@@ -2581,7 +2584,11 @@ func (r *KindResolver) ResolveSources(ctx context.Context, pluginID string, q co
 			}
 			endWork := beginResolveSourceWork(ctx, workKey)
 			defer endWork()
-			raw, _, err := r.runDetachedSourceFlight(ctx, workKey, sourceReleaseFilesTimeout, func(workCtx context.Context) (any, error) {
+			wait := sourceFlightWait{detach: q.Detach, pluginID: pluginID, timeoutMS: q.TimeoutMS}
+			raw, _, err := r.runSourceFlight(ctx, workKey, sourceReleaseFilesTimeout, wait, func(workCtx context.Context) (any, error) {
+				if files, skipped, ok := r.lookupUsenetReleaseFiles(releaseKey, q.SkipProbe); ok {
+					return usenetListing{files: files, probeSkipped: skipped}, nil
+				}
 				// Fetching through the originating indexer is the same call
 				// playback makes, so the NZB lands in the vault and playback
 				// does not fetch it again.
@@ -2604,6 +2611,7 @@ func (r *KindResolver) ResolveSources(ctx context.Context, pluginID string, q co
 					"probeMs", stats.ProbeDuration.Milliseconds(),
 					"probeSkipped", stats.ProbeSkipped)
 				archiveOK := true
+				archives, membersListed := 0, 0
 				if lister, ok := r.engine.(interface {
 					ListArchiveMembers(context.Context, []byte) (map[int][]core.ReleaseMember, error)
 				}); ok && lister != nil {
@@ -2614,10 +2622,16 @@ func (r *KindResolver) ResolveSources(ctx context.Context, pluginID string, q co
 						for idx, members := range byVol {
 							if idx >= 0 && idx < len(files) {
 								files[idx].Members = members
+								archives++
+								membersListed += len(members)
 							}
 						}
 					}
 				}
+				finished := time.Now()
+				r.log.Debug("release_files listing done", "release", rel.ID,
+					"scanMs", finished.Sub(listed).Milliseconds(), "totalMs", finished.Sub(start).Milliseconds(),
+					"archives", archives, "members", membersListed)
 				if archiveOK && workCtx.Err() == nil && len(files) > 0 {
 					r.storeUsenetReleaseFiles(releaseKey, files, stats.ProbeSkipped)
 				}
@@ -2702,7 +2716,7 @@ func (r *KindResolver) ResolveSources(ctx context.Context, pluginID string, q co
 
 	case "usenet_check":
 		cand := r.stripCandidateAuth(usenetCheckCandidate(q))
-		res, err := r.checkUsenetCandidate(ctx, pluginID, cand, q.Probe)
+		res, err := r.checkUsenetCandidate(ctx, pluginID, cand, q.Probe, q.TimeoutMS)
 		if err != nil {
 			return nil, err
 		}

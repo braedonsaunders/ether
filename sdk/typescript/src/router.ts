@@ -33,6 +33,7 @@ import type {
   ReleaseFilesResponse,
   FileCoverageRequest,
   FileCoverageResponse,
+  SearchPurpose,
   SourceSearchRequest,
   SourceSearchResponse,
   RankKeyFn,
@@ -95,6 +96,8 @@ export interface PluginContext<S = Record<string, unknown>> {
   readonly locale: string;
   readonly pickToken?: string;
   readonly requestId?: string;
+  readonly hostApiVersion?: number;
+  readonly searchPurpose?: SearchPurpose;
   readonly headers: Record<string, string | string[]>;
   readonly query: Record<string, string>;
   readonly ether: EtherHost;
@@ -430,6 +433,8 @@ export function plugin<S = Record<string, unknown>>(
       locale,
       pickToken,
       requestId,
+      hostApiVersion: req.hostApiVersion,
+      searchPurpose: req.searchPurpose,
       headers: req.headers ?? {},
       query,
       ether: hostClient,

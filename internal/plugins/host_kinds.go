@@ -832,6 +832,12 @@ func (h *host) ResolveSourcesWithResult(ctx context.Context, q core.SourceQuery)
 		h.noteDenied(string(CapKindResolver))
 		return core.SourceResolveResult{}, fmt.Errorf("%w: %s", ErrPermissionDenied, CapKindResolver)
 	}
+	if q.TimeoutMS < 0 && (q.Kind == "indexer_search" || q.Kind == "release_files" || q.Kind == "usenet_check") {
+		return core.SourceResolveResult{}, &ValidationError{Fields: []FieldError{{
+			Field:   "timeoutMs",
+			Message: "timeoutMs must be non-negative",
+		}}}
+	}
 	need := "search"
 	switch q.Kind {
 	case "indexer_search":
@@ -864,12 +870,6 @@ func (h *host) ResolveSourcesWithResult(ctx context.Context, q core.SourceQuery)
 			return core.SourceResolveResult{}, &ValidationError{Fields: []FieldError{{
 				Field:   "minResults",
 				Message: "minResults must be non-negative",
-			}}}
-		}
-		if q.TimeoutMS < 0 {
-			return core.SourceResolveResult{}, &ValidationError{Fields: []FieldError{{
-				Field:   "timeoutMs",
-				Message: "timeoutMs must be non-negative",
 			}}}
 		}
 		if len(q.SkipIndexers) > MaxSourceIndexerFilters {

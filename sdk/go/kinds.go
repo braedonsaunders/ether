@@ -221,7 +221,9 @@ type SourceQuery struct {
 	// OnlyIndexers (indexer_search only) restricts the search to matching
 	// indexer IDs or display names (case-insensitive).
 	OnlyIndexers []string `json:"onlyIndexers,omitempty"`
-	// TimeoutMS (indexer_search only) caps how long the call waits in
+	// TimeoutMS caps how long the call waits. For Usenet release_files and
+	// usenet_check, expiry returns Started while work continues. For
+	// indexer_search it caps the wait in
 	// milliseconds, bounded by Ether's 30000 ms ceiling (and any shorter parent
 	// request deadline). When shorter than the ceiling, slow indexers still
 	// running in the background are reported as pending (and listed in Pending);
@@ -254,6 +256,8 @@ type SourceQuery struct {
 	// probe still runs. The answer's ProbeSkipped says which happened.
 	// Older hosts ignore the field and probe as usual.
 	SkipProbe bool `json:"skipProbe,omitempty"`
+	// Detach starts or joins a Usenet release_files listing without waiting.
+	Detach bool `json:"detach,omitempty"`
 	// ArchiveFile lists members of this exact outer file in a cached release.
 	ArchiveFile string `json:"archiveFile,omitempty"`
 }
@@ -351,6 +355,8 @@ type SourceResolveResult struct {
 	// content probe (SkipProbe was honoured). Absent means the probe ran or
 	// the host does not support SkipProbe.
 	ProbeSkipped bool `json:"probeSkipped,omitempty"`
+	// Started means Usenet work is still running. Repeat the same query to collect it.
+	Started bool `json:"started,omitempty"`
 }
 
 // MarshalJSON emits the debrid policy or the candidate response envelope.
@@ -373,12 +379,14 @@ func (r SourceResolveResult) MarshalJSON() ([]byte, error) {
 		SearchID     string                 `json:"searchId,omitempty"`
 		Done         *bool                  `json:"done,omitempty"`
 		ProbeSkipped bool                   `json:"probeSkipped,omitempty"`
+		Started      bool                   `json:"started,omitempty"`
 	}{
 		Candidates:   cands,
 		CachedOnly:   r.CachedOnly,
 		SearchID:     r.SearchID,
 		Done:         r.Done,
 		ProbeSkipped: r.ProbeSkipped,
+		Started:      r.Started,
 	}
 	if r.Indexers != nil {
 		s := r.Indexers

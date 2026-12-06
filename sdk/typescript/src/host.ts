@@ -625,7 +625,7 @@ export interface EtherHost {
     /** Browses or searches a kind library with Rules and viewer policy applied for the requesting adapter viewer (#615). */
     browse(kind: string, query?: import("./types.ts").KindBrowseQuery, viewerToken?: string): MaybePromise<import("./types.ts").KindPage>;
     resolveSources(q: import("./types.ts").SourceQuery): MaybePromise<import("./types.ts").SourceCandidate[]>;
-    /** Runs sources.resolve and returns both candidates and per-indexer status entries for indexer_search queries (#733). */
+    /** Runs sources.resolve and returns the full reply, including Usenet started and indexer search status. */
     resolveSourcesWithResult?(q: import("./types.ts").SourceQuery): MaybePromise<import("./types.ts").SourceResolveResult>;
   };
   cache?: {
@@ -1113,6 +1113,8 @@ export function createHostedClient(): EtherHost {
         if (r?.done !== undefined) out.done = r.done;
         if (r?.enabled !== undefined) out.enabled = r.enabled;
         if (r?.cachedOnly !== undefined) out.cachedOnly = r.cachedOnly;
+        if (r?.probeSkipped !== undefined) out.probeSkipped = r.probeSkipped;
+        if (r?.started !== undefined) out.started = r.started;
         return out;
       },
     },
@@ -1484,6 +1486,8 @@ export function createRemoteHostClient(opts: RemoteHostOptions = {}): EtherHost 
         if (r?.done !== undefined) out.done = r.done;
         if (r?.enabled !== undefined) out.enabled = r.enabled;
         if (r?.cachedOnly !== undefined) out.cachedOnly = r.cachedOnly;
+        if (r?.probeSkipped !== undefined) out.probeSkipped = r.probeSkipped;
+        if (r?.started !== undefined) out.started = r.started;
         return out;
       },
     },

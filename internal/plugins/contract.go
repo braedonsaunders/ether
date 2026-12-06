@@ -32,6 +32,10 @@ import (
 // Protocol is the Ether Plugin Protocol major this host speaks (EPP/1).
 const Protocol = 1
 
+// HostedAPIVersion tracks additive hosted APIs within EPP/1. An absent value
+// indicates the original API. Revision 2 adds Usenet wait controls and search purpose.
+const HostedAPIVersion = 2
+
 // Kind decides where the owner meets a plugin (SPEC §5.1.1).
 type Kind string
 
@@ -1338,6 +1342,8 @@ type Request struct {
 	Method   string            `json:"method"`
 	Path     string            `json:"path"`
 	Query    map[string]string `json:"query,omitempty"`
+	// SearchPurpose is Ether-owned metadata for hosted source searches.
+	SearchPurpose string `json:"-"`
 	// RepeatedQuery holds every value of query keys that appeared more than
 	// once on a frontend adapter request (Subsonic sends id=1&id=2). Hosted
 	// runtimes deliver those keys as arrays; the remote wire keeps Query's

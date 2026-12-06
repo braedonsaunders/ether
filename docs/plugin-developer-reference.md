@@ -75,3 +75,10 @@ embedded console build; no server index or background work is involved.
 `go generate ./internal/plugins/devreference` updates all three artifacts. The
 same `TestReferenceMatchesContract` CI gate checks both text files for drift,
 including changes to authored guides and `sdk/AGENTS.md`.
+
+Hosted API revision 2 (Ether 0.3.32) adds `detach` and `timeoutMs` for Usenet
+file listings, `timeoutMs` for Usenet availability checks, and
+`searchPurpose` for Ether-started hosted source searches. See
+[Source queries](plugin-kinds.md) for usage and retry examples. Hosted SDK
+route contexts expose the API revision as `hostApiVersion` in TypeScript and
+`HostAPIVersion` in Go. Continue to declare protocol 1 in the manifest.

@@ -57,7 +57,7 @@ func (b *addonBackend) categorySearch(ctx context.Context, mgr *plugins.Manager,
 	if err := b.s.spendSearch(ctx, rec); err != nil {
 		return nil, err
 	}
-	resp, err := mgr.Call(ctx, rec.ID, plugins.Request{Method: http.MethodGet, Path: sourceSearchRoute, Query: sourceSearchQuery(ctx, req, cats, decl)})
+	resp, err := mgr.Call(ctx, rec.ID, plugins.Request{Method: http.MethodGet, Path: sourceSearchRoute, Query: sourceSearchQuery(ctx, req, cats, decl), SearchPurpose: hostedSearchPurpose(ctx, rec)})
 	if err != nil {
 		b.s.noteFailure(rec.ID)
 		return nil, err

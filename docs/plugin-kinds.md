@@ -780,6 +780,29 @@ to `source.size`, and setting `release.fileHint` to an exact member path from
 `members` or `release.track` when matching by disc/track/title); the choice is
 honoured on Usenet as on debrid.
 
+Hosted API revision 2 adds two ways to let a plugin continue while Ether
+works:
+
+- `{kind: "release_files", candidate, detach: true}` starts or joins a Usenet
+  file listing and returns `{candidates: [], started: true}` right away. A cached
+  listing returns the files immediately. Each plugin can start up to three
+  detached listings at a time. Joining an existing listing does not use a slot.
+  A fourth new listing returns `rate_limited`. Torrent and plugin-release listings
+  ignore `detach`.
+- `{kind: "release_files", candidate, timeoutMs: 2000}` and
+  `{kind: "usenet_check", candidate, timeoutMs: 2000}` wait up to the requested
+  time, subject to a 250 ms minimum and the time available in the plugin call.
+  Ether leaves 1.5 seconds for the plugin to use the answer when the call has
+  enough time left. If work is still running, the reply is
+  `{candidates: [], started: true}`. Omit `timeoutMs` or use zero for the
+  usual wait.
+
+Repeat the same query with the same candidate and listing or check options to
+join the work or read its cached result. Leave out `detach` when you want to
+wait for the listing. Use `resolveSourcesWithResult` in TypeScript, `ResolveSourcesWithResult` in Go,
+or `resolve_sources_with_result` in Python to read the full reply. Older hosts ignore these options. Hosted plugins can
+check `ctx.hostApiVersion >= 2` in TypeScript or `ctx.HostAPIVersion >= 2` in Go.
+
 A Usenet `release_files` call can carry `skipProbe: true` to skip the content
 probe. By default Ether reads the release's PAR2 index and the first article of
 each file to learn exact decoded sizes, which is most of the listing time. With
@@ -822,6 +845,11 @@ also answer the category searches content kinds make (Music searches
   }
 }
 ```
+
+On Ether-started hosted stream or category searches, SDK route contexts may
+carry `searchPurpose` (`SearchPurpose` in Go). Values are `playback`, `detail`,
+`warmup`, `availability`, and `unknown`. Use a conservative search for a missing
+or unknown purpose. This value is set by Ether outside the query string.
 
 `categories` lists 1 to 16 Newznab categories; a top category (`3000`) covers
 its subcategories (`3010`, `3040`), a subcategory covers only itself.
