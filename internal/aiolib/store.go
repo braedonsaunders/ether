@@ -782,6 +782,22 @@ WHERE state=? AND last_error LIKE ?`, QueueQueued, s.unix(), QueueFailed, "%"+fo
 	return res.RowsAffected()
 }
 
+// RequeueHostBusyFailed returns failed jobs whose cause was an indexer host
+// limiter refusal or a candidate validation timeout (stored raw by older
+// releases, humanized by newer ones) to the queue with a fresh attempt count.
+// It returns the number of requeued jobs.
+func (s *Store) RequeueHostBusyFailed(ctx context.Context) (int64, error) {
+	res, err := s.db.ExecContext(ctx, `UPDATE validation_queue
+SET state=?, attempts=0, not_before=0, last_error='', updated_at=?
+WHERE state=? AND (last_error LIKE '%indexer host busy%' OR last_error LIKE '%waiting for indexer (host busy)%'
+ OR last_error LIKE '%candidate validation timed out%' OR last_error LIKE 'usenet check timed out%')`,
+		QueueQueued, s.unix(), QueueFailed)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
 // ---- indexer budgets ----
 
 // DayUTC formats t as the budget day key (YYYY-MM-DD, UTC).

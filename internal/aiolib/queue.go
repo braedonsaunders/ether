@@ -53,6 +53,10 @@ const (
 
 	// DefaultCandidateTimeout is the default QueueWorkerOptions.CandidateTimeout.
 	DefaultCandidateTimeout = 5 * time.Minute
+
+	// DefaultHostBusyDeferDelay is how long a job waits when an indexer's
+	// per-host limiter refuses a call. No attempt is consumed.
+	DefaultHostBusyDeferDelay = 15 * time.Second
 )
 
 // ReasonPriority returns the numeric priority rank of a validation_queue
@@ -509,6 +513,10 @@ type QueueWorkerOptions struct {
 	// Probe) so a stalled connection cannot hold the worker forever.
 	// Defaults to DefaultCandidateTimeout (5m).
 	CandidateTimeout time.Duration
+	// HostBusyDeferDelay is how long a job is deferred, without consuming an
+	// attempt, when an indexer host limiter is busy. Defaults to
+	// DefaultHostBusyDeferDelay (15s).
+	HostBusyDeferDelay time.Duration
 	// Now overrides the clock. Nil inherits deps.Store's clock (or time.Now).
 	Now func() time.Time
 	// Logger overrides the logger. Nil uses slog.Default().
@@ -575,6 +583,9 @@ func NewQueueWorker(deps QueueWorkerDeps, opts QueueWorkerOptions) (*QueueWorker
 	}
 	if opts.CandidateTimeout <= 0 {
 		opts.CandidateTimeout = DefaultCandidateTimeout
+	}
+	if opts.HostBusyDeferDelay <= 0 {
+		opts.HostBusyDeferDelay = DefaultHostBusyDeferDelay
 	}
 	if opts.Now == nil {
 		if deps.Store.now != nil {
@@ -676,6 +687,11 @@ func (w *QueueWorker) recoverBacklogOnStartup(ctx context.Context) {
 		w.log.Warn("aiolib: requeue foreground-only failures failed", "err", err)
 	} else if n > 0 {
 		w.log.Info("aiolib: requeued validation jobs failed by foreground-only refusal", "count", n)
+	}
+	if n, err := w.store.RequeueHostBusyFailed(ctx); err != nil {
+		w.log.Warn("aiolib: requeue host-busy and timeout failures failed", "err", err)
+	} else if n > 0 {
+		w.log.Info("aiolib: requeued validation jobs failed by indexer host busy or candidate timeout", "count", n)
 	}
 	if !w.anyIndexerHasBackgroundBudget(ctx) {
 		return
@@ -804,6 +820,7 @@ func (w *QueueWorker) processJob(ctx context.Context, job QueueItem) (JobResult,
 		rawReleases   []core.Release
 		budget        budgetTally
 		lastSearchErr error
+		hostBusy      bool // an indexer search was refused by its host limiter
 	)
 	for _, idx := range indexers {
 		idxByName[idx.Name()] = idx
@@ -837,6 +854,9 @@ func (w *QueueWorker) processJob(ctx context.Context, job QueueItem) (JobResult,
 		case o.err != nil:
 			budget.searched++
 			lastSearchErr = o.err
+			if errors.Is(o.err, core.ErrIndexerHostBusy) {
+				hostBusy = true
+			}
 		default:
 			budget.searched++
 			rawReleases = append(rawReleases, o.releases...)
@@ -846,6 +866,9 @@ func (w *QueueWorker) processJob(ctx context.Context, job QueueItem) (JobResult,
 	if len(rawReleases) == 0 {
 		if budget.shouldDefer() {
 			return w.deferBudgetExhausted(ctx, res, "indexer background budget exhausted")
+		}
+		if hostBusy {
+			return w.deferHostBusy(ctx, res, lastSearchErr)
 		}
 		if lastSearchErr != nil {
 			return w.failTransient(ctx, res, fmt.Sprintf("indexer search failed: %v", lastSearchErr))
@@ -1043,6 +1066,9 @@ func (w *QueueWorker) processJob(ctx context.Context, job QueueItem) (JobResult,
 		return w.deferBudgetExhausted(ctx, res, "indexer background budget exhausted")
 	}
 	if lastTransientErr != nil {
+		if errors.Is(lastTransientErr, core.ErrIndexerHostBusy) {
+			return w.deferHostBusy(ctx, res, lastTransientErr)
+		}
 		return w.failTransient(ctx, res, lastTransientErr.Error())
 	}
 	if budget.mandatory > 0 {
@@ -1264,7 +1290,7 @@ func (w *QueueWorker) deferShutdown(jobID int64) {
 func (w *QueueWorker) failPermanent(ctx context.Context, res JobResult, reason string) (JobResult, error) {
 	// job.Attempts is at least 1 after ClaimNextPrioritized, so maxAttempts=1
 	// transitions running -> failed immediately.
-	if err := w.store.Fail(ctx, res.Job.ID, reason, 0, 1); err != nil {
+	if err := w.store.Fail(ctx, res.Job.ID, humanizeQueueError(reason), 0, 1); err != nil {
 		return res, err
 	}
 	res.Outcome = OutcomeFailed
@@ -1274,7 +1300,7 @@ func (w *QueueWorker) failPermanent(ctx context.Context, res JobResult, reason s
 
 func (w *QueueWorker) failTransient(ctx context.Context, res JobResult, reason string) (JobResult, error) {
 	retryAt := w.opts.Now().Add(w.opts.RetryDelay).Unix()
-	if err := w.store.Fail(ctx, res.Job.ID, reason, retryAt, w.opts.MaxAttempts); err != nil {
+	if err := w.store.Fail(ctx, res.Job.ID, humanizeQueueError(reason), retryAt, w.opts.MaxAttempts); err != nil {
 		return res, err
 	}
 	if res.Job.Attempts >= w.opts.MaxAttempts {
@@ -1285,6 +1311,83 @@ func (w *QueueWorker) failTransient(ctx context.Context, res JobResult, reason s
 	}
 	res.Reason = reason
 	return res, nil
+}
+
+// deferHostBusy returns a job to the queue shortly, without consuming an
+// attempt, because an indexer's host limiter refused the call.
+func (w *QueueWorker) deferHostBusy(ctx context.Context, res JobResult, cause error) (JobResult, error) {
+	notBefore := w.opts.Now().Add(w.opts.HostBusyDeferDelay).Unix()
+	reason := humanizeQueueError(cause.Error())
+	if err := w.store.Defer(ctx, res.Job.ID, reason, notBefore); err != nil {
+		return res, err
+	}
+	res.Outcome = OutcomeDeferred
+	res.NotBefore = notBefore
+	res.Reason = reason
+	w.log.Debug("aiolib: indexer host busy; deferring validation job",
+		"job_id", res.Job.ID,
+		"catalog_key", res.Job.CatalogKey,
+		"not_before", notBefore,
+		"err", cause,
+	)
+	return res, nil
+}
+
+// humanizeQueueError turns a technical job failure into the short English
+// message stored in validation_queue.last_error. The full error stays in the
+// logs. Budget deferral reasons pass through unchanged so
+// Store.ReleaseBudgetDeferred still matches them.
+func humanizeQueueError(raw string) string {
+	l := strings.ToLower(raw)
+	has := func(subs ...string) bool {
+		for _, sub := range subs {
+			if strings.Contains(l, sub) {
+				return true
+			}
+		}
+		return false
+	}
+	switch {
+	case has("budget exhausted", "budgeted indexers", "over budget"):
+		return raw
+	case has("indexer host busy"):
+		return "Waiting for indexer (host busy)"
+	case has("candidate validation timed out"):
+		const marker = "timed out after "
+		if i := strings.Index(l, marker); i >= 0 {
+			rest := raw[i+len(marker):]
+			if j := strings.IndexAny(rest, ":, "); j >= 0 {
+				rest = rest[:j]
+			}
+			if d, err := time.ParseDuration(rest); err == nil {
+				return "Usenet check timed out after " + formatShortDuration(d) + " (provider slow or busy)"
+			}
+		}
+		return "Usenet check timed out (provider slow or busy)"
+	case has("430 no such article", "article missing", "missing articles"):
+		return "Release incomplete on Usenet (missing articles)"
+	case has("native container probe failed", "probe failed", "invalid nzb"):
+		return "Release failed media check (corrupt or unsupported)"
+	case has("no releases found"):
+		return "No releases found on indexers"
+	case has("no eligible candidates after ranking"):
+		return "No releases matched quality profile"
+	case has("all ranked candidates are blocklisted"):
+		return "All matching releases are blocklisted"
+	}
+	return raw
+}
+
+// formatShortDuration renders d without zero tails: 5m0s becomes 5m.
+func formatShortDuration(d time.Duration) string {
+	s := d.String()
+	if strings.HasSuffix(s, "m0s") {
+		s = strings.TrimSuffix(s, "0s")
+	}
+	if strings.HasSuffix(s, "h0m") {
+		s = strings.TrimSuffix(s, "0m")
+	}
+	return s
 }
 
 func (w *QueueWorker) budgetDeferUntil() time.Time {
