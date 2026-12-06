@@ -29,6 +29,7 @@ func TestArrIntegrationProvisioning(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	data = bytes.Replace(data, []byte(`"apiKeyFile":`), []byte(`"tagIds":[],"apiKeyFile":`), 1)
 	if err := os.WriteFile(sources, data, 0600); err != nil {
 		t.Fatal(err)
 	}

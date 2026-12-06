@@ -92,11 +92,15 @@ func pluginFileReleaseMissing(plugin, file string, err error) error {
 	if file == "" {
 		return fmt.Errorf("plugin %s folder file unavailable: %v: %w: %w", plugin, err, core.ErrSourceUnavailable, kindstream.ErrPluginAnswer)
 	}
-	return fmt.Errorf("plugin %s file %s: %v: %w: %w", plugin, filepath.Base(file), err, core.ErrSourceUnavailable, kindstream.ErrPluginAnswer)
+	return fmt.Errorf("plugin %s file %s: %v: %w: %w", plugin, pluginFileBase(file), err, core.ErrSourceUnavailable, kindstream.ErrPluginAnswer)
 }
 
 // folderFilePath maps an opaque owner-folder reference back to its file,
 // server-side only. ok is false for an ordinary lazy reference.
+func pluginFileBase(file string) string {
+	return filepath.Base(strings.ReplaceAll(file, "\\", "/"))
+}
+
 func (r *KindResolver) folderFilePath(ctx context.Context, ref core.PluginReleaseRef) (file string, ok bool, err error) {
 	raw, isFolder := strings.CutPrefix(strings.TrimSpace(ref.ID), core.PluginFileRefPrefix)
 	if !isFolder {
@@ -144,7 +148,7 @@ func (r *KindResolver) pluginReleaseFiles(ctx context.Context, cand core.SourceC
 			resolved, size = checked, info.Size()
 		}
 		out := cand
-		out.Files = []core.ReleaseFile{{Index: 0, Path: filepath.Base(resolved), Size: size}}
+		out.Files = []core.ReleaseFile{{Index: 0, Path: pluginFileBase(resolved), Size: size}}
 		out.FileCount = 1
 		return []core.SourceCandidate{out}, nil
 	}
@@ -225,7 +229,7 @@ func (r *KindResolver) openPluginRelease(ctx context.Context, ref core.PluginRel
 			if t.FileIndex != nil && *t.FileIndex != 0 {
 				return nil, fmt.Errorf("plugin %s file release has one file, index %d: %w: %w", rec.ID, *t.FileIndex, core.ErrReleaseRejected, kindstream.ErrPluginAnswer)
 			}
-			if exact := strings.TrimSpace(t.ExactFile); exact != "" && exact != file && exact != filepath.Base(file) {
+			if exact := strings.TrimSpace(t.ExactFile); exact != "" && exact != file && exact != pluginFileBase(file) {
 				return nil, fmt.Errorf("plugin %s file release has no file %q: %w: %w", rec.ID, exact, core.ErrReleaseRejected, kindstream.ErrPluginAnswer)
 			}
 		}

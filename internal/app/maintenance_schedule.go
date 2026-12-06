@@ -20,6 +20,7 @@ import (
 )
 
 const maintenancePoll = 5 * time.Second
+const retentionRunLimit = 15 * time.Minute
 
 func init() {
 	store.Register("maintenance", 1, `
@@ -391,7 +392,19 @@ func (a *App) performMaintenance(ctx context.Context, now time.Time, task mainte
 	if req != nil && !override && active != 0 {
 		return a.saveMaintenance(ctx, task.id, valueTime(row.LastRun), row.due, "Playback started before the task could run.")
 	}
-	work, cancel := context.WithCancel(ctx)
+	// Scheduled retention can be admitted in the last minute of the window.
+	// Give an admitted run a bounded time to finish while guarding playback.
+	finishRetention := req == nil && task.id == "retention"
+	if req == nil && !updater.InMaintenanceWindow(time.Now(), a.cfg.Read().Updates) {
+		return nil
+	}
+	var work context.Context
+	var cancel context.CancelFunc
+	if finishRetention {
+		work, cancel = context.WithTimeout(ctx, retentionRunLimit)
+	} else {
+		work, cancel = context.WithCancel(ctx)
+	}
 	defer cancel()
 	done := make(chan struct{})
 	go func() {
@@ -403,18 +416,13 @@ func (a *App) performMaintenance(ctx context.Context, now time.Time, task mainte
 			case <-work.Done():
 				return
 			case <-tick.C:
-				if (req == nil && !updater.InMaintenanceWindow(time.Now(), a.cfg.Read().Updates)) || a.maintenanceStreams(work) > active {
+				if (req == nil && !finishRetention && !updater.InMaintenanceWindow(time.Now(), a.cfg.Read().Updates)) || a.maintenanceStreams(work) > active {
 					cancel()
 					return
 				}
 			}
 		}
 	}()
-	if req == nil && !updater.InMaintenanceWindow(time.Now(), a.cfg.Read().Updates) {
-		cancel()
-		<-done
-		return nil
-	}
 	run := task.run
 	var alerts *backupAlerts
 	var retry time.Time
@@ -427,10 +435,12 @@ func (a *App) performMaintenance(ctx context.Context, now time.Time, task mainte
 		alerts = &a.maintenance.backupAlerts
 	}
 	runErr := run(work)
-	interrupted := work.Err() != nil
+	workErr := work.Err()
 	cancel()
 	<-done
-	if interrupted {
+	if finishRetention && ctx.Err() == nil && errors.Is(workErr, context.DeadlineExceeded) {
+		runErr = errors.Join(runErr, workErr)
+	} else if workErr != nil {
 		return nil
 	}
 	if alerts != nil {

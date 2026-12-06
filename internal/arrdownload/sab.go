@@ -38,7 +38,7 @@ func (h Handler) sab(w http.ResponseWriter, r *http.Request, c Connection) {
 		respond(w, map[string]any{"status": map[string]any{"complete_dir": c.Path}})
 	case "queue", "history":
 		if r.Form.Get("name") == "delete" {
-			err = h.Backend.Delete(r.Context(), c, core.ProtocolUsenet, strings.Split(r.Form.Get("value"), ","))
+			err = h.Backend.Delete(r.Context(), c, core.ProtocolUsenet, strings.Split(r.Form.Get("value"), ","), true)
 			if err == nil {
 				respond(w, map[string]bool{"status": true})
 			}

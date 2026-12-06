@@ -21,20 +21,26 @@ import (
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
-type fakeSources struct{}
+type fakeSources struct{ pin func() }
 
 func (fakeSources) Prepare(_ context.Context, grab Grab) (Prepared, error) {
 	name := "Example.2024.1080p"
-	if grab.URL == "magnet:pack" {
+	if grab.URL == "magnet:pack" || grab.URL == "magnet:outage" {
 		name = "Example.S01.1080p"
 	}
 	if grab.URL == "magnet:missing" || string(grab.Data) == "dead" {
 		return Prepared{ID: "missing", Name: name}, errors.New("Release is unavailable")
 	}
+	if grab.URL == "magnet:outage" {
+		return Prepared{ID: "cache123", Name: name, Release: core.Release{ID: "outage"}}, nil
+	}
 	return Prepared{ID: "cache123", Name: name, Release: core.Release{Protocol: grab.Protocol, Name: name}}, nil
 }
 
 func (fakeSources) Resolve(_ context.Context, _ string, grab Prepared) ([]File, error) {
+	if grab.Release.ID == "outage" {
+		return nil, errors.New("Provider is unavailable")
+	}
 	first := File{Name: grab.Name + ".mkv", Size: 10, Release: grab.Release}
 	if grab.Name == "Example.S01.1080p" {
 		first.Name = "Example.S01E01.1080p.mkv"
@@ -43,7 +49,12 @@ func (fakeSources) Resolve(_ context.Context, _ string, grab Prepared) ([]File, 
 	return []File{first}, nil
 }
 
-func (fakeSources) Pin(context.Context, string, []File) error { return nil }
+func (s fakeSources) Pin(_ context.Context, _ string, files []File) error {
+	if s.pin != nil && len(files) == 2 {
+		s.pin()
+	}
+	return nil
+}
 
 type media struct{ *strings.Reader }
 
@@ -60,7 +71,20 @@ func TestArrDownloadGrab(t *testing.T) {
 	row := config.ArrIntegration{ID: "home", Kind: "sonarr", Mode: "full",
 		DownloadClient: config.ArrDownloadClient{CompletedPath: t.TempDir(), RemotePath: "/downloads"},
 	}
-	svc := &Service{DB: store.OpenTest(t), Source: fakeSources{}, Lookup: func(id string) (config.ArrIntegration, bool) { return row, id == row.ID }}
+	svc := &Service{DB: store.OpenTest(t), Lookup: func(id string) (config.ArrIntegration, bool) { return row, id == row.ID }}
+	other := &Service{DB: svc.DB, Source: fakeSources{}, Lookup: svc.Lookup}
+	firstPin := true
+	svc.Source = fakeSources{pin: func() {
+		if !firstPin {
+			return
+		}
+		firstPin = false
+		c, _ := other.Connection(ctx, row.ID)
+		_, err := other.Add(ctx, c, Grab{Protocol: core.ProtocolTorrent, URL: "magnet:pack"})
+		if !errors.Is(err, errReleaseFolderExists) {
+			t.Errorf("second writer while publishing: %v", err)
+		}
+	}}
 	server := httptest.NewServer(Handler{Backend: svc})
 	t.Cleanup(server.Close)
 	row.DownloadClient.EtherURL = server.URL
@@ -154,6 +178,15 @@ func TestArrDownloadGrab(t *testing.T) {
 	if _, err := svc.ResolveSTRM(ctx, row.ID, &tampered); err == nil {
 		t.Fatal("accepted an invalid token")
 	}
+	formRequest(qb+"torrents/delete", url.Values{"hashes": {"cache123"}, "deleteFiles": {"false"}}, http.StatusOK)
+	if _, err := os.Stat(file); err != nil {
+		t.Fatal(err)
+	}
+	formRequest(qb+"torrents/add", url.Values{"urls": {"magnet:outage"}}, http.StatusUnprocessableEntity)
+	if _, err := svc.ResolveSTRM(ctx, row.ID, uri); err != nil {
+		t.Fatalf("failed retry broke the imported link: %v", err)
+	}
+	formRequest(qb+"torrents/add", url.Values{"urls": {"magnet:pack"}}, http.StatusOK)
 	imported := filepath.Join(t.TempDir(), "imported.strm")
 	if err := os.WriteFile(imported, link, 0o600); err != nil {
 		t.Fatal(err)

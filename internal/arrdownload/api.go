@@ -48,7 +48,7 @@ type Backend interface {
 	Connection(context.Context, string) (Connection, bool)
 	Add(context.Context, Connection, Grab) (Job, error)
 	List(context.Context, Connection, string) ([]Job, error)
-	Delete(context.Context, Connection, string, []string) error
+	Delete(context.Context, Connection, string, []string, bool) error
 	SetCategory(context.Context, Connection, []string, string) error
 	Categories(context.Context, Connection) ([]string, error)
 	CreateCategory(context.Context, Connection, string) error

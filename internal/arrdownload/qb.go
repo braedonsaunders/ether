@@ -88,7 +88,7 @@ func (h Handler) qbMutation(w http.ResponseWriter, r *http.Request, c Connection
 		}
 		_, _ = io.WriteString(w, "Ok.")
 	case "torrents/delete":
-		err = h.Backend.Delete(r.Context(), c, core.ProtocolTorrent, hashes)
+		err = h.Backend.Delete(r.Context(), c, core.ProtocolTorrent, hashes, r.Form.Get("deleteFiles") != "false")
 	case "torrents/setCategory":
 		err = h.Backend.SetCategory(r.Context(), c, hashes, category)
 	case "torrents/createCategory":

@@ -441,6 +441,9 @@ func sourceLockError(section, variable string, envIDs []string) func(string) err
 
 func (s *Store) restoreSources(next *Config, raw Config) error {
 	locks := s.sources.SourceFileLocks()
+	for i := range next.ArrIntegrations {
+		next.ArrIntegrations[i].normalizeTagIDs()
+	}
 	var err error
 	next.ArrIntegrations, err = restoreSourceRows(next.ArrIntegrations, raw.ArrIntegrations, s.sources.ArrIntegrations, arrSourceID, sourceLockError("arrIntegrations", "", nil))
 	if err != nil {

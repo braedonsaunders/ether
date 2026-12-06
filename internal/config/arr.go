@@ -41,7 +41,14 @@ type ArrSyncSettings struct {
 	SeasonFolder     bool   `json:"seasonFolder,omitempty"`
 }
 
+func (a *ArrSyncSettings) normalizeTagIDs() {
+	if len(a.TagIDs) == 0 {
+		a.TagIDs = nil
+	}
+}
+
 func (a *ArrSyncSettings) normalize() error {
+	a.normalizeTagIDs()
 	a.WebhookBaseURL = strings.TrimRight(strings.TrimSpace(a.WebhookBaseURL), "/")
 	if a.WebhookBaseURL != "" {
 		u, err := url.Parse(a.WebhookBaseURL)

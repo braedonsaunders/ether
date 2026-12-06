@@ -70,6 +70,8 @@ type Service struct {
 	mu sync.Mutex
 }
 
+var errReleaseFolderExists = errors.New("Ether could not create the release folder")
+
 type Status struct {
 	Registered  bool   `json:"registered"`
 	LastGrab    int64  `json:"lastGrab,omitempty"`
@@ -229,6 +231,10 @@ func (s *Service) Add(ctx context.Context, c Connection, g Grab) (Job, error) {
 	if err == nil {
 		err = s.complete(storageCtx, row, c, g.Protocol, &job)
 	}
+	if errors.Is(err, errReleaseFolderExists) {
+		// Another completion owns the folder. Leave its files and history alone.
+		return job, err
+	}
 	if err != nil {
 		job.Failure = err.Error()
 		job.Files = nil
@@ -265,16 +271,15 @@ func (s *Service) complete(ctx context.Context, row config.ArrIntegration, c Con
 		return errors.New("Ether could not open the completed folder")
 	}
 	defer dir.Close()
-	folder := filepath.Join(job.ID, job.Name)
-	if err := dir.MkdirAll(folder, 0o750); err != nil {
+	staging := ".grab-" + rand.Text()
+	if err := dir.Mkdir(staging, 0o750); err != nil {
 		return errors.New("Ether could not create the release folder")
 	}
-	done := false
-	defer func() {
-		if !done {
-			_ = dir.RemoveAll(job.ID)
-		}
-	}()
+	defer func() { _ = dir.RemoveAll(staging) }()
+	folder := filepath.Join(staging, job.Name)
+	if err := dir.Mkdir(folder, 0o750); err != nil {
+		return errors.New("Ether could not create the release folder")
+	}
 	for i, file := range job.Files {
 		index := strconv.Itoa(i)
 		uri := c.EtherURL + Prefix + c.ID + "/stream/" + job.ID + "/" + index + "?token=" + url.QueryEscape(StreamToken(c.Secret, job.ID, index))
@@ -288,6 +293,20 @@ func (s *Service) complete(ctx context.Context, row config.ArrIntegration, c Con
 			return errors.New("Ether could not write a stream file")
 		}
 	}
+	// Publishing a populated directory cannot replace another populated job.
+	// Each attempt owns its staging folder until this rename succeeds.
+	if err := dir.Rename(staging, job.ID); err != nil {
+		if _, statErr := dir.Stat(job.ID); statErr == nil {
+			return s.reuseCompletedFolder(ctx, dir, root, c, protocol, job)
+		}
+		return errors.New("Ether could not create the release folder")
+	}
+	done := false
+	defer func() {
+		if !done {
+			_ = dir.RemoveAll(job.ID)
+		}
+	}()
 	job.Path = remoteJoin(c.Path, job.ID, job.Name)
 	if err := s.Source.Pin(ctx, c.ID, job.Files); err != nil {
 		return err
@@ -296,6 +315,34 @@ func (s *Service) complete(ctx context.Context, row config.ArrIntegration, c Con
 		return errors.New("Ether could not save the completed download")
 	}
 	done = true
+	return nil
+}
+
+func (s *Service) reuseCompletedFolder(ctx context.Context, dir *os.Root, root string, c Connection, protocol string, job *Job) error {
+	if existing, err := s.find(ctx, c.ID, protocol, job.ID, false); err == nil && existing.Failure == "" {
+		*job = existing
+		return nil
+	}
+	existing, err := s.find(ctx, c.ID, protocol, job.ID, true)
+	if err != nil || existing.Path == "" || len(existing.Files) == 0 {
+		return errReleaseFolderExists
+	}
+	// A previous delete may have kept the files. Their links depend on the
+	// original order of the descriptors.
+	for _, file := range existing.Files {
+		if _, err := dir.Stat(filepath.Join(job.ID, existing.Name, streamFilename(file.Name))); err != nil {
+			return errReleaseFolderExists
+		}
+	}
+	existing.Path = remoteJoin(c.Path, job.ID, existing.Name)
+	existing.Category, existing.Failure = job.Category, ""
+	if err := s.Source.Pin(ctx, c.ID, existing.Files); err != nil {
+		return err
+	}
+	if err := s.save(ctx, c.ID, protocol, root, existing); err != nil {
+		return errors.New("Ether could not save the completed download")
+	}
+	*job = existing
 	return nil
 }
 
@@ -310,9 +357,15 @@ func (s *Service) save(ctx context.Context, conn, protocol, root string, job Job
 	if err != nil {
 		return err
 	}
+	// A failed attempt can update history, but an imported stream still
+	// needs the last known descriptors and a retained folder still needs its path.
 	_, err = s.DB.ExecContext(ctx, `INSERT INTO arr_download_jobs(connection_id,protocol,id,name,category,path,local_root,files,failure,created)
- VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(connection_id,protocol,id) DO UPDATE SET name=excluded.name,
- category=excluded.category,path=excluded.path,local_root=excluded.local_root,files=excluded.files,
+ VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(connection_id,protocol,id) DO UPDATE SET
+ name=CASE WHEN excluded.files IN ('null','[]') AND arr_download_jobs.path<>'' THEN arr_download_jobs.name ELSE excluded.name END,
+ category=excluded.category,
+ path=CASE WHEN excluded.files IN ('null','[]') THEN arr_download_jobs.path ELSE excluded.path END,
+ local_root=CASE WHEN excluded.files IN ('null','[]') THEN arr_download_jobs.local_root ELSE excluded.local_root END,
+ files=CASE WHEN excluded.files IN ('null','[]') THEN arr_download_jobs.files ELSE excluded.files END,
  failure=excluded.failure,removed=0,created=excluded.created WHERE arr_download_jobs.removed<>0 OR arr_download_jobs.failure<>''`,
 		conn, protocol, job.ID, job.Name, job.Category, job.Path, root, string(files), job.Failure, time.Now().Unix())
 	return err
@@ -351,7 +404,7 @@ func (s *Service) List(ctx context.Context, c Connection, protocol string) ([]Jo
 	return jobs, rows.Err()
 }
 
-func (s *Service) Delete(ctx context.Context, c Connection, protocol string, ids []string) error {
+func (s *Service) Delete(ctx context.Context, c Connection, protocol string, ids []string, deleteFiles bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, id := range ids {
@@ -366,7 +419,7 @@ func (s *Service) Delete(ctx context.Context, c Connection, protocol string, ids
 		if err != nil {
 			return err
 		}
-		if completedPath != "" {
+		if deleteFiles && completedPath != "" {
 			dir, err := os.OpenRoot(root)
 			if err == nil {
 				err = dir.RemoveAll(id)
@@ -375,10 +428,11 @@ func (s *Service) Delete(ctx context.Context, c Connection, protocol string, ids
 			if err != nil && !errors.Is(err, os.ErrNotExist) {
 				return errors.New("Ether could not remove the completed folder")
 			}
+			completedPath = ""
 		}
 		// Keep the release descriptor so a stream file already imported by
 		// Radarr/Sonarr still plays after the download entry is removed.
-		if _, err := s.DB.ExecContext(ctx, `UPDATE arr_download_jobs SET removed=1 WHERE connection_id=? AND protocol=? AND id=?`, c.ID, protocol, id); err != nil {
+		if _, err := s.DB.ExecContext(ctx, `UPDATE arr_download_jobs SET removed=1,path=? WHERE connection_id=? AND protocol=? AND id=?`, completedPath, c.ID, protocol, id); err != nil {
 			return err
 		}
 	}
@@ -454,7 +508,7 @@ func (s *Service) release(ctx context.Context, conn, id string, index int) (core
 		protocol = core.ProtocolUsenet
 	}
 	job, err := s.find(ctx, conn, protocol, id, true)
-	if err != nil || index < 0 || index >= len(job.Files) || job.Failure != "" {
+	if err != nil || index < 0 || index >= len(job.Files) {
 		return core.Release{}, errors.New("Grabbed release not found")
 	}
 	return job.Files[index].Release, nil
