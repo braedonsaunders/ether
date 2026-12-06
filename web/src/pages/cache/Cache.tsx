@@ -215,7 +215,9 @@ function DurationPicker({
 export default function Cache() {
   const { boot, health } = useApp();
   const persistent = boot.capabilities?.["cache.persistent"] !== false;
-  const policyEditable = persistent && !boot.locked?.some((path) => path.startsWith("cache."));
+  const policyEditable =
+    persistent &&
+    !boot.locked?.some((path) => path.startsWith("cache.") && path !== "cache.memoryBytes");
   const tabs = CACHE_TABS.filter((item) => {
     if (item.key === "preloading") return policyEditable;
     if (item.key === "explorer") return persistent;
@@ -264,7 +266,7 @@ export default function Cache() {
     setSaving(true);
     setError(null);
     try {
-      await api.putSection("cache", draft);
+      await api.putSection("cache", { ...draft, memoryBytes: undefined });
       await config.reload();
       await live.reload();
       setEditor(null);
