@@ -862,7 +862,17 @@ func TestWebDAVRangesAfterDeliveryGrantExpires(t *testing.T) {
 		{135 * time.Second, "bytes=9-11"},
 		{6 * time.Minute, "bytes=100-102"},
 	} {
-		fx.clock.Store(now.Add(read.offset).UnixMilli())
+		at := now.Add(read.offset)
+		fx.clock.Store(at.UnixMilli())
+		if read.offset == 135*time.Second {
+			// Publishing another file retires this file's expired grant.
+			if err := deliveryTestPublishSurface(t, fx.db, "webdav", req.Viewer.ID, int64(req.Item)+1, req.Device.ID, at); err != nil {
+				t.Fatal(err)
+			}
+			if _, ok, err := lookupDeliveryAuthority(t.Context(), fx.db, req.Viewer.ID, int64(req.Item), "webdav", req.Device.ID); err != nil || ok {
+				t.Fatalf("expected the expired delivery grant to be retired: found=%v err=%v", ok, err)
+			}
+		}
 		w := httptest.NewRecorder()
 		r := httptest.NewRequest(http.MethodGet, "/webdav/Movies/movie.mkv", nil)
 		r.Header.Set("Range", read.bytes)

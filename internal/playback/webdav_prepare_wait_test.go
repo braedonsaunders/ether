@@ -10,13 +10,24 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
+func newPrepareWaitHarness(t *testing.T) *harness {
+	t.Helper()
+	h := newHarness(t, []*fakeRelease{mkv("A", 10000, time.Minute)}, []string{"A"})
+	// A real listener prevents synctest from advancing. Preparation uses
+	// the fake engine directly.
+	if err := h.m.srv.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return h
+}
+
 // A WebDAV read waits a bounded time on a cold preparation (ErrPrepareSlow)
 // while the shared flight keeps running. The retry joins or reuses it; a caller
 // without a bound still waits for completion.
 func TestWebDAVPrepareWaitLeavesFlightRunning(t *testing.T) {
+	const bound = 7 * time.Second
 	synctest.Test(t, func(t *testing.T) {
-		const bound = 7 * time.Second
-		h := newHarness(t, []*fakeRelease{mkv("A", 10000, time.Minute)}, []string{"A"})
+		h := newPrepareWaitHarness(t)
 		e := &ownedTestEngine{Engine: h.engine, openEntered: make(chan struct{}), openRelease: make(chan struct{})}
 		var once bool
 		unblock := func() {
@@ -71,7 +82,7 @@ func TestWebDAVPrepareWaitLeavesFlightRunning(t *testing.T) {
 
 func TestUnboundedSurfacePrepareStillWaits(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		h := newHarness(t, []*fakeRelease{mkv("A", 10000, time.Minute)}, []string{"A"})
+		h := newPrepareWaitHarness(t)
 		e := &ownedTestEngine{Engine: h.engine, openEntered: make(chan struct{}), openRelease: make(chan struct{})}
 		var once bool
 		unblock := func() {
@@ -122,7 +133,7 @@ func (e webDAVWaitEngine) Open(ctx context.Context, _ string, _ []byte) (core.Me
 
 func TestDetachedWebDAVPrepareExpiresWithoutRetry(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		h := newHarness(t, []*fakeRelease{mkv("A", 10000, time.Minute)}, []string{"A"})
+		h := newPrepareWaitHarness(t)
 		canceled := make(chan error, 1)
 		h.m.deps.Engine = webDAVWaitEngine{Engine: h.engine, canceled: canceled}
 		caps := defaultCaps("webdav-client")
