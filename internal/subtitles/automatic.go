@@ -220,20 +220,33 @@ func (s *Service) runAutomaticLanguage(ctx context.Context, budget *AutomaticBud
 		finish("error")
 		return err
 	}
-	var chosen *Candidate
+	var chosen, nearest *Candidate
 	release := releaseSig(p.Release)
 	for _, c := range candidates {
-		// Automatic choices require affirmative release compatibility. A high
-		// popularity score alone must not spend quota on a different edition.
-		if !c.HashMatch && releaseMatch(p.Release, c) < 2 && (release == "any" || releaseSig(c.Release) != release) {
-			continue
-		}
 		if langtag.MatchTier(lang, c.Language) == 0 || !selectionSatisfies(selection{Forced: c.Forced, SDH: c.HearingImp}, p.Preferences) {
 			continue
 		}
-		copy := c
-		chosen = &copy
-		break
+		// A subtitle made for this release (its hash, or its exact name)
+		// is taken first.
+		if c.HashMatch || releaseMatch(p.Release, c) >= 2 || (release != "any" && releaseSig(c.Release) == release) {
+			copy := c
+			chosen = &copy
+			break
+		}
+		// Otherwise the best-ranked subtitle of the same edition, which the
+		// caller aligns to the playing source (StartCorrection). A debrid or
+		// Usenet release rarely has a subtitle filed under its exact name,
+		// so without this most automatic lookups ended in no_match while a
+		// manual search found a usable subtitle at once. A popularity score
+		// alone still never picks a different cut, nor a machine translation.
+		if nearest == nil && !c.AITranslated && sameEdition(p.Release, c) {
+			copy := c
+			nearest = &copy
+		}
+	}
+	if chosen == nil && nearest != nil {
+		chosen = nearest
+		s.log.Info("automatic subtitle nearest release", "viewer", p.Viewer, "key", p.Title.Key, "language", lang, "release", chosen.Release)
 	}
 	if chosen == nil {
 		finish("no_match")
@@ -291,4 +304,40 @@ func (s *Service) runAutomaticLanguage(ctx context.Context, budget *AutomaticBud
 	}
 	finish("attached")
 	return nil
+}
+
+// editionWords name a cut of a film whose running time and timing differ
+// from the theatrical one. "directors" also matches "Director's" (the
+// apostrophe splits it into "director" and a dropped "s").
+var editionWords = map[string]string{
+	"extended": "extended", "unrated": "unrated", "uncut": "uncut",
+	"director": "directors", "directors": "directors", "ultimate": "ultimate", "redux": "redux",
+}
+
+func editions(names ...string) map[string]bool {
+	out := map[string]bool{}
+	for _, name := range names {
+		for word := range tokens(name) {
+			if e, ok := editionWords[word]; ok {
+				out[e] = true
+			}
+		}
+	}
+	return out
+}
+
+// sameEdition reports whether candidate c names the same cut as the release:
+// both the theatrical one, or both the same extended, unrated or other cut.
+func sameEdition(release string, c Candidate) bool {
+	want := editions(release)
+	have := editions(append([]string{c.Release, c.FileName}, c.Releases...)...)
+	if len(want) != len(have) {
+		return false
+	}
+	for e := range want {
+		if !have[e] {
+			return false
+		}
+	}
+	return true
 }
