@@ -94,8 +94,8 @@ func TestPlainStremioManifestUsesTheRemoteRuntime(t *testing.T) {
 	if err != nil || rt == nil {
 		t.Fatalf("a plain Stremio add-on must open on the remote runtime: %v", err)
 	}
-	if env.fake.inst.ID != plain.ID {
-		t.Fatalf("remote factory opened %q", env.fake.inst.ID)
+	if got := env.fake.installed().ID; got != plain.ID {
+		t.Fatalf("remote factory opened %q", got)
 	}
 }
 

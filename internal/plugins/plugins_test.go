@@ -31,6 +31,19 @@ type fakeRuntime struct {
 	inst   Installed
 }
 
+func (f *fakeRuntime) open(inst Installed) (Runtime, error) {
+	f.mu.Lock()
+	f.inst = inst
+	f.mu.Unlock()
+	return f, nil
+}
+
+func (f *fakeRuntime) installed() Installed {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.inst
+}
+
 func (f *fakeRuntime) Call(ctx context.Context, req Request) (Response, error) {
 	f.mu.Lock()
 	f.calls = append(f.calls, req)
@@ -94,7 +107,6 @@ func newTestEnv(t *testing.T) *testEnv {
 	t.Helper()
 	env := &testEnv{fake: &fakeRuntime{routes: map[string]func(Request) (Response, error){}},
 		reg: extend.New(), tools: tools.NewCatalogue(), lead: true}
-	env.fake.inst = Installed{}
 	m, err := New(Deps{
 		DB: store.OpenTest(t), Registry: env.reg, Tools: env.tools,
 		Logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
@@ -107,14 +119,8 @@ func newTestEnv(t *testing.T) *testEnv {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m.RegisterRuntime("hosted", func(inst Installed) (Runtime, error) {
-		env.fake.inst = inst
-		return env.fake, nil
-	})
-	m.RegisterRuntime("remote", func(inst Installed) (Runtime, error) {
-		env.fake.inst = inst
-		return env.fake, nil
-	})
+	m.RegisterRuntime("hosted", env.fake.open)
+	m.RegisterRuntime("remote", env.fake.open)
 	env.m = m
 	t.Cleanup(func() {
 		env.m.cancelActionJobs("")
