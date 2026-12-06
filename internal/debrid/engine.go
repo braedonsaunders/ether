@@ -6,13 +6,12 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
-	"github.com/braedonsaunders/ether/internal/httpclient"
-	"github.com/braedonsaunders/ether/internal/retryafter"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptrace"
+	"path"
 	"strconv"
 	"strings"
 	"sync"
@@ -22,7 +21,10 @@ import (
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/egress"
+	"github.com/braedonsaunders/ether/internal/httpclient"
 	"github.com/braedonsaunders/ether/internal/lru"
+	"github.com/braedonsaunders/ether/internal/nzb"
+	"github.com/braedonsaunders/ether/internal/retryafter"
 )
 
 // Streaming parameters. The segment cache stores fixed blocks; HTTP range
@@ -1986,13 +1988,17 @@ func (f *remoteFile) rangeGet(ctx context.Context, start, end int64, urgent bool
 		// routing, replay marker and, for a short link, its expiry check.
 		prepare := func() context.Context {
 			rctx := ctx
+			ext := strings.TrimPrefix(path.Ext(payload.Name()), ".")
+			if nzb.IsVideoExt(ext) {
+				rctx = context.WithValue(rctx, videoRangeKey{}, true)
+			}
 			// One flag for both lanes: the mark that mints the request with a
 			// redirect-refusing client also decides who answers its 3xx below.
 			replayRead = !payload.IsDirect() && !payload.IsPluginProvider() && payload.OnReplayEdge
 			if payload.IsDirect() || payload.IsPluginProvider() {
-				rctx = withDirect(ctx, payload)
+				rctx = withDirect(rctx, payload)
 			} else if replayRead {
-				rctx = withReplay(ctx)
+				rctx = withReplay(rctx)
 			}
 			if p := payload; p.hardExpiry() {
 				rctx = context.WithValue(rctx, linkExpiredKey{}, func() bool { return f.e.svc.expired(p) })
@@ -2234,11 +2240,21 @@ func drain(resp *http.Response) {
 	resp.Body.Close()
 }
 
+type videoRangeKey struct{}
+
+func isVideoRange(resp *http.Response) bool {
+	if resp.Request == nil {
+		return false
+	}
+	video, _ := resp.Request.Context().Value(videoRangeKey{}).(bool)
+	return video
+}
+
 // A short error document can be returned as 200 or even as a 206. Use
 // content type and size so small valid byte ranges do not trigger a relink.
 func rangeErrorDocument(resp *http.Response) bool {
 	ctype, _, _ := strings.Cut(strings.ToLower(resp.Header.Get("Content-Type")), ";")
-	return resp.ContentLength <= 64<<10 &&
+	return isVideoRange(resp) && resp.ContentLength <= 64<<10 &&
 		(strings.HasPrefix(ctype, "text/") || strings.Contains(ctype, "json") || strings.Contains(ctype, "xml"))
 }
 
@@ -2250,7 +2266,7 @@ func expiredRangeResponse(resp *http.Response, start, size int64) bool {
 		return start != 0 || resp.ContentLength != size || rangeErrorDocument(resp)
 	case http.StatusPartialContent:
 		total := contentRangeTotal(resp.Header.Get("Content-Range"))
-		return rangeErrorDocument(resp) || total > 0 && total <= 64<<10 && size > 64<<10
+		return rangeErrorDocument(resp) || isVideoRange(resp) && total > 0 && total <= 64<<10 && size > 64<<10
 	default:
 		return false
 	}
