@@ -273,7 +273,6 @@ export function SeasonPinDrawer({
                 id={`${id}-hash`}
                 className="font-mono"
                 value={hashValue}
-                maxLength={80}
                 autoComplete="off"
                 spellCheck={false}
                 onChange={(e) => setHashValue(e.currentTarget.value)}

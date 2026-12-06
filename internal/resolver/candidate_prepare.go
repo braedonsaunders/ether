@@ -329,10 +329,15 @@ func (s *Service) validateOne(ctx context.Context, rel core.Release) validation 
 			rel.SourceHash = fmt.Sprintf("%x", sha256.Sum256(v.nzb))
 		}
 		var extraKeys []string
-		rel, extraKeys = s.learnReleaseContent(ctx, rel, v.nzb)
+		title, _ := ctx.Value(observationTitleKey{}).(*core.Title)
+		var key core.RatingKey
+		if title != nil {
+			key = title.Key
+		}
+		rel, extraKeys = s.learnReleaseContent(ctx, key, rel, v.nzb)
 		v.rel = rel
 		v.extraContentKeys = extraKeys
-		if title, ok := ctx.Value(observationTitleKey{}).(*core.Title); ok && title != nil && s.rejectedFor(title.Key, rel) {
+		if title != nil && s.rejectedFor(key, rel) {
 			v.err = core.ErrReleaseRejected
 			return v
 		}

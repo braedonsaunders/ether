@@ -1242,7 +1242,7 @@ func (s *Service) resolveVersionSlot(ctx context.Context, p slotResolveParams) (
 				p.trace.Candidates[m.trace].FetchDuration = time.Since(at)
 				if err == nil {
 					winner := m
-					winner.rel, _ = s.learnReleaseContent(ctx, winner.rel, nzb)
+					winner.rel, _ = s.learnReleaseContent(ctx, t.Key, winner.rel, nzb)
 					slotPrimary[0] = winner
 					p.trace.Winner = winner.rel.ID
 					p.trace.Candidates[winner.trace].Reason = "optimistic start: health check pending"

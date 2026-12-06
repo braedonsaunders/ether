@@ -3,6 +3,7 @@ package resolver
 import (
 	"context"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -20,6 +21,7 @@ type seasonSplitKey struct{}
 
 type splitPreference struct {
 	language, original string
+	key                core.RatingKey
 }
 
 // withSeasonSplit lets a search for one title widen to later-season numbers: it
@@ -27,6 +29,9 @@ type splitPreference struct {
 // notes the viewer's first audio language, so results lacking it are widened too.
 func withSeasonSplit(ctx context.Context, wanted []string, t *core.Title) context.Context {
 	pref := splitPreference{original: originalLanguage(t)}
+	if t != nil {
+		pref.key = t.Key
+	}
 	if len(wanted) > 0 {
 		pref.language = wanted[0]
 	}
@@ -288,8 +293,17 @@ func canRetargetSplit(rel core.Release, req core.SearchRequest) bool {
 
 // servesViewer reports that results already hold this episode, in language
 // when one is given.
-func servesViewer(results []core.Release, req core.SearchRequest, audio splitPreference) bool {
+func (s *Service) servesViewer(results []core.Release, req core.SearchRequest, audio splitPreference) bool {
+	rcfg := s.resolverCfg()
 	for _, rel := range results {
+		targeted := withTarget(rel, req)
+		if s.isBadRelease(targeted) || (rel.ID != targeted.ID && s.isBadRelease(rel)) || s.rejectedFor(audio.key, targeted) {
+			continue
+		}
+		if slices.ContainsFunc(rcfg.BlockedTerms, func(term string) bool { return releaseparse.KeywordMatch(rel.Name, term) }) ||
+			slices.ContainsFunc(rcfg.BlockedGroups, func(group string) bool { return group != "" && strings.EqualFold(rel.Info.Group, group) }) {
+			continue
+		}
 		if !numberingTitleMatches(rel, req) || canRetargetSplit(rel, req) {
 			continue
 		}
@@ -330,7 +344,7 @@ func (s *Service) addSeasonSplit(ctx context.Context, req core.SearchRequest, re
 	if gather := core.SearchGatherFrom(ctx); gather != nil && gather.Incomplete() {
 		return results
 	}
-	if servesViewer(results, req, audio) {
+	if s.servesViewer(results, req, audio) {
 		return results
 	}
 	split := s.cachedSplitMetadata(ctx, req)
@@ -338,7 +352,7 @@ func (s *Service) addSeasonSplit(ctx context.Context, req core.SearchRequest, re
 		return results
 	}
 	var only splitPreference
-	if servesViewer(results, req, splitPreference{}) {
+	if s.servesViewer(results, req, splitPreference{key: audio.key}) {
 		only = audio
 	}
 	evidence := slices.Clone(results)
@@ -366,7 +380,7 @@ func (s *Service) addSeasonSplit(ctx context.Context, req core.SearchRequest, re
 		},
 	}
 	for _, search := range searches {
-		if extra.Err() != nil || servesViewer(out, req, audio) {
+		if extra.Err() != nil || s.servesViewer(out, req, audio) {
 			break
 		}
 		searchCtx, _ := core.WithSearchCoverage(extra)

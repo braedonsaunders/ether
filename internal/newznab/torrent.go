@@ -652,7 +652,7 @@ func (c *Client) resolveTorrent(ctx context.Context, r core.Release) (core.Relea
 	if resp != nil && resp.StatusCode/100 == 3 && strings.HasPrefix(strings.ToLower(resp.Header.Get("Location")), "magnet:") {
 		redirected = true
 	}
-	c.recordIdentityRequest(hctx, id, RequestTypeTorrentGrab, c.classifyRoute(initialURL, redirected))
+	defer c.recordIdentityRequest(hctx, id, RequestTypeTorrentGrab, c.classifyRoute(initialURL, redirected))
 	if err != nil {
 		// url.Error embeds the URL, which can carry the indexer API key.
 		var ue *url.Error

@@ -631,10 +631,8 @@ func (s *Service) SeasonReleases(ctx context.Context, season *core.Title, episod
 	}
 	wg.Wait()
 
-	for _, f := range fetched {
-		if f.err != nil {
-			return nil, f.err
-		}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 
 	var rawPacks []core.Release
@@ -656,6 +654,17 @@ func (s *Service) SeasonReleases(ctx context.Context, season *core.Title, episod
 	for _, f := range fetched {
 		for _, rel := range f.results {
 			collectPack(rel)
+		}
+	}
+
+	// A failed episode lookup can still be covered by a pack or coexist
+	// with results for other episodes. Report an error only if no lookup
+	// supplied anything the drawer can show.
+	if len(rawPacks) == 0 && !slices.ContainsFunc(fetched, func(f epFetch) bool { return len(f.results) > 0 }) {
+		for _, f := range fetched {
+			if f.err != nil {
+				return nil, f.err
+			}
 		}
 	}
 
@@ -857,7 +866,18 @@ func (s *Service) verifiedAt(ctx context.Context, id string) (time.Time, bool) {
 // failures are reported but change nothing. titleKey, when known, names
 // the title for the blocklist.
 func (s *Service) CheckRelease(ctx context.Context, releaseID string, titleKey core.RatingKey) (HealthResult, error) {
+	// A release ID can be shared by pins targeting different files.
+	// Without a title, only a single matching pin is unambiguous.
+	s.con.mu.Lock()
+	if keys := s.con.pinsByRelease[releaseID]; titleKey == 0 && len(keys) == 1 {
+		titleKey = keys[0]
+	}
+	pin, hasPin := s.con.pins[titleKey]
+	s.con.mu.Unlock()
 	rel, ok := s.LookupRelease(releaseID)
+	if hasPin && pin.Release.ID == releaseID {
+		rel, ok = pin.Release, true
+	}
 	if !ok {
 		return HealthResult{}, ErrUnknownRelease
 	}
@@ -886,7 +906,7 @@ func (s *Service) CheckRelease(ctx context.Context, releaseID string, titleKey c
 	}
 	var extraKeys []string
 	if err == nil {
-		rel, extraKeys = s.learnReleaseContent(ctx, rel, nzb)
+		rel, extraKeys = s.learnReleaseContent(ctx, titleKey, rel, nzb)
 	}
 	switch {
 	case err != nil:

@@ -241,30 +241,66 @@ func (c *Client) recordIdentityRequest(ctx context.Context, id config.Identity, 
 	profile := sanitizeIdentityProfile(id.Profile)
 	rt := sanitizeIdentityRequestType(reqType)
 	r := sanitizeIdentityRoute(route)
-	if obs, ok := ctx.Value(identityObserverCtxKey{}).(*identityObserver); ok && obs != nil {
+	key := identityDayKey{day: c.today(), identityReqKey: identityReqKey{reqType: rt, profile: profile, route: r}}
+	obs, _ := ctx.Value(identityObserverCtxKey{}).(*identityObserver)
+	if obs != nil {
 		obs.record(id, profile, rt, r)
 	}
-	db := c.db
-	if db == nil {
+	if c.db == nil {
 		c.budgetMu.Lock()
 		if c.memIdentity == nil {
 			c.memIdentity = map[identityDayKey]int64{}
 		}
-		c.memIdentity[identityDayKey{
-			day:            c.today(),
-			identityReqKey: identityReqKey{reqType: rt, profile: profile, route: r},
-		}]++
+		c.memIdentity[key]++
 		c.budgetMu.Unlock()
 		return
 	}
-	_, err := db.ExecContext(context.WithoutCancel(ctx),
-		`INSERT INTO newznab_identity_usage(indexer_id, day, request_type, profile, route, count) VALUES (?,?,?,?,?,1)
-ON CONFLICT(indexer_id, day, request_type, profile, route) DO UPDATE SET count=newznab_identity_usage.count+1`,
-		c.indexerID(), c.today(), rt, profile, r)
-	if err != nil {
-		if debuggate.Enabled(context.Background(), c.log) {
-			c.log.Debug("newznab: record identity usage", "outcome", logredact.ErrorKind(err))
+	if obs != nil {
+		// Explicit connection tests return their diagnostics immediately.
+		c.writeIdentityUsage(key, 1)
+		return
+	}
+	// Coalesce counts while a single writer per indexer drains the pending
+	// batch. The HTTP response and its search deadline never wait on SQLite.
+	c.identityMu.Lock()
+	defer c.identityMu.Unlock()
+	if c.identityPending == nil {
+		c.identityPending = map[identityDayKey]int64{}
+	}
+	c.identityPending[key]++
+	if c.identityDone == nil {
+		c.identityDone = make(chan struct{})
+		go c.drainIdentityUsage()
+	}
+}
+
+func (c *Client) drainIdentityUsage() {
+	for {
+		c.identityMu.Lock()
+		batch := c.identityPending
+		c.identityPending = nil
+		if len(batch) == 0 {
+			close(c.identityDone)
+			c.identityDone = nil
+			c.identityMu.Unlock()
+			return
 		}
+		c.identityMu.Unlock()
+		for key, count := range batch {
+			c.writeIdentityUsage(key, count)
+		}
+	}
+}
+
+func (c *Client) writeIdentityUsage(key identityDayKey, count int64) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, err := c.db.ExecContext(ctx,
+		`INSERT INTO newznab_identity_usage(indexer_id, day, request_type, profile, route, count) VALUES (?,?,?,?,?,?)
+ON CONFLICT(indexer_id, day, request_type, profile, route) DO UPDATE SET count=newznab_identity_usage.count+excluded.count`,
+		c.indexerID(), key.day, key.reqType, key.profile, key.route, count)
+	if err != nil && debuggate.Enabled(ctx, c.log) {
+		c.log.Debug("newznab: record identity usage", "outcome", logredact.ErrorKind(err))
 	}
 }
 

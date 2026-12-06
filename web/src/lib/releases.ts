@@ -532,8 +532,20 @@ const BASE32_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
  */
 export function normalizeInfoHash(raw: string): string {
   const trimmed = raw.trim();
-  const btih = /urn:btih:([^&\s]+)/i.exec(trimmed);
-  const s = btih ? btih[1]! : trimmed;
+  if (/^magnet:/i.test(trimmed)) {
+    const query = trimmed.slice("magnet:".length);
+    for (const xt of new URLSearchParams(query).getAll("xt")) {
+      if (!/^urn:btih:/i.test(xt)) continue;
+      const hash = normalizeBareInfoHash(xt.slice("urn:btih:".length));
+      if (hash) return hash;
+    }
+    return "";
+  }
+  return normalizeBareInfoHash(trimmed.replace(/^urn:btih:/i, ""));
+}
+
+function normalizeBareInfoHash(raw: string): string {
+  const s = raw.trim();
   if (/^[0-9a-fA-F]{40}$/.test(s)) return s.toLowerCase();
   if (!/^[A-Za-z2-7]{32}$/.test(s)) return "";
   const upper = s.toUpperCase();

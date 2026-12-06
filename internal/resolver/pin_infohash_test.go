@@ -119,6 +119,11 @@ func TestPinByInfoHashValidationAndLifecycle(t *testing.T) {
 		t.Fatalf("stored pin = %+v, upkeepHash=%q", stored, UpkeepHash(stored))
 	}
 
+	otherKey := core.MovieKey(9999)
+	if _, err := svc.Pin(t.Context(), otherKey, "Another film", stored.Release, ""); err != nil {
+		t.Fatal(err)
+	}
+
 	// First health check resolves the debrid payload, marks the pin healthy, and learns the file name, quality, and size.
 	var hr HealthResult
 	if status := f.do(t, http.MethodPost, "/health",
@@ -139,6 +144,12 @@ func TestPinByInfoHashValidationAndLifecycle(t *testing.T) {
 	reloaded, _ := svc.PinFor(movie.Key)
 	if reloaded.Release.Name != "The.Signal.1999.2160p.UHD.BluRay.REMUX.HEVC-GRP" || reloaded.Release.Size != 42<<30 {
 		t.Fatalf("reloaded pin = %+v", reloaded.Release)
+	}
+
+	otherPin, ok := svc.PinFor(otherKey)
+	if !ok || otherPin.Release.Name != hexHash || otherPin.Release.FileName != "" ||
+		otherPin.Release.Info.Height != 0 || otherPin.Release.Size != 0 {
+		t.Fatalf("checking one film changed the other film's pin: %+v", otherPin)
 	}
 
 	// When the release later disappears from the debrid account, the existing pin check reports it unavailable.

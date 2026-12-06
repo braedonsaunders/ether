@@ -143,7 +143,7 @@ func (s *Service) infoHashRelease(ctx context.Context, key core.RatingKey, t *co
 // learnPinnedReleaseFile fills size, file name, and (when the pin only had a
 // bare info hash) the release name and parsed info once a debrid payload is
 // resolved during playback or an on-demand health check.
-func (s *Service) learnPinnedReleaseFile(ctx context.Context, rel core.Release, payload []byte) core.Release {
+func (s *Service) learnPinnedReleaseFile(ctx context.Context, key core.RatingKey, rel core.Release, payload []byte) core.Release {
 	p, err := debrid.DecodePayload(payload)
 	if err != nil {
 		return rel
@@ -165,56 +165,43 @@ func (s *Service) learnPinnedReleaseFile(ctx context.Context, rel core.Release, 
 			rel.Info = releaseparse.Parse(stem)
 		}
 	}
-	if s == nil || rel.ID == "" {
+	if s == nil || key == 0 || rel.ID == "" {
 		return rel
 	}
-	type pinUpdate struct {
-		key core.RatingKey
-		rel core.Release
-	}
-	var updates []pinUpdate
 	s.con.mu.Lock()
-	for _, k := range s.con.pinsByRelease[rel.ID] {
-		pin, ok := s.con.pins[k]
-		if !ok || pin.Release.ID != rel.ID {
-			continue
-		}
-		changed := false
-		if pin.Release.Size <= 0 && rel.Size > 0 {
-			pin.Release.Size = rel.Size
-			changed = true
-		}
-		if pin.Release.FileName == "" && rel.FileName != "" {
-			pin.Release.FileName = rel.FileName
-			changed = true
-		}
-		if newznab.NormalizeInfoHash(pin.Release.Name) != "" && newznab.NormalizeInfoHash(rel.Name) == "" {
-			pin.Release.Name = rel.Name
-			pin.Release.Info = rel.Info
-			changed = true
-		}
-		if changed {
-			s.con.pins[k] = pin
-			updates = append(updates, pinUpdate{key: k, rel: pin.Release})
-		}
+	pin, ok := s.con.pins[key]
+	if !ok || pin.Release.ID != rel.ID {
+		s.con.mu.Unlock()
+		return rel
+	}
+	changed := false
+	if pin.Release.Size <= 0 && rel.Size > 0 {
+		pin.Release.Size = rel.Size
+		changed = true
+	}
+	if pin.Release.FileName == "" && rel.FileName != "" {
+		pin.Release.FileName = rel.FileName
+		changed = true
+	}
+	if newznab.NormalizeInfoHash(pin.Release.Name) != "" && newznab.NormalizeInfoHash(rel.Name) == "" {
+		pin.Release.Name = rel.Name
+		pin.Release.Info = rel.Info
+		changed = true
+	}
+	if changed {
+		s.con.pins[key] = pin
 	}
 	s.con.mu.Unlock()
-	if len(updates) > 0 && s.db != nil && ctx.Value(speculativeHealthKey{}) == nil {
-		relID := rel.ID
+	if changed && s.db != nil && ctx.Value(speculativeHealthKey{}) == nil {
 		s.persistBookkeeping(ctx, func(ctx context.Context) {
-			if s.db == nil {
+			raw, err := json.Marshal(pin.Release)
+			if err != nil {
 				return
 			}
-			for _, u := range updates {
-				raw, err := json.Marshal(u.rel)
-				if err != nil {
-					continue
-				}
-				if _, err := s.db.ExecContext(ctx,
-					`UPDATE resolver_pins SET release_json=? WHERE rating_key=? AND release_id=?`,
-					string(raw), int64(u.key), relID); err == nil {
-					s.notifyPin(u.key)
-				}
+			if _, err := s.db.ExecContext(ctx,
+				`UPDATE resolver_pins SET release_json=? WHERE rating_key=? AND release_id=? AND pinned_at=?`,
+				string(raw), int64(key), pin.Release.ID, pin.PinnedAt.Unix()); err == nil {
+				s.notifyPin(key)
 			}
 		})
 	}

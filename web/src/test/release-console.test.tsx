@@ -101,7 +101,8 @@ describe("Release search", () => {
     expect(saveBtn).toBeDisabled();
 
     const hash = "deadbeef0123456789abcdef0123456789abcdef";
-    fireEvent.change(within(drawer).getByLabelText("Info hash"), { target: { value: hash } });
+    const magnet = `magnet:?dn=${"Long+movie+name+".repeat(6)}&xt=urn%3Abtih%3A${hash}`;
+    fireEvent.change(within(drawer).getByLabelText("Info hash"), { target: { value: magnet } });
     fireEvent.change(within(drawer).getByLabelText("Release name"), {
       target: { value: "Held.Movie.2024.2160p.WEB-DL" },
     });
@@ -111,7 +112,7 @@ describe("Release search", () => {
     await waitFor(() => expect(calls(fake, "POST", "/releases/pins")).toHaveLength(1));
     expect(calls(fake, "POST", "/releases/pins")[0]!.body).toMatchObject({
       key: movie.key,
-      infoHash: hash,
+      infoHash: magnet,
       name: "Held.Movie.2024.2160p.WEB-DL",
     });
     expect(await screen.findByText("Pinned release", {}, WAIT)).toBeInTheDocument();

@@ -109,7 +109,7 @@ func (s *Service) optimisticCheck(r core.Release, nzb []byte) {
 		// released. A no-op budget marks the check background without charging
 		// the availability ledger.
 		ctx = core.WithBackgroundBudget(ctx, func(context.Context, string, string, int64) error { return nil })
-		r, extraKeys := s.learnReleaseContent(ctx, r, nzb)
+		r, extraKeys := s.learnReleaseContent(ctx, 0, r, nzb)
 		ok, _, err := s.checkHealthCachedKeys(ctx, r.ID, s.allVerificationKeys(r, extraKeys...), nzb)
 		if ctx.Err() != nil {
 			return

@@ -769,7 +769,6 @@ export function ReleaseSearch({ onPinsChanged }: { onPinsChanged?: () => void })
               id={`${id}-hash`}
               className="font-mono"
               value={hashValue}
-              maxLength={80}
               autoComplete="off"
               spellCheck={false}
               onChange={(e) => setHashValue(e.currentTarget.value)}

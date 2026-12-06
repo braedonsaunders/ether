@@ -180,13 +180,16 @@ type Client struct {
 	backends      func(config.Indexer) (Backend, error)
 	hosts         *HostLimiter
 
-	searchModeMu sync.Mutex
-	searchMode   searchCatState
-	budgetMu     sync.Mutex
-	mem          memBudget
-	memIdentity  map[identityDayKey]int64
-	rate         rateLimitState
-	apiLimit     apiLimitState
+	searchModeMu    sync.Mutex
+	searchMode      searchCatState
+	budgetMu        sync.Mutex
+	mem             memBudget
+	memIdentity     map[identityDayKey]int64
+	identityMu      sync.Mutex
+	identityPending map[identityDayKey]int64
+	identityDone    chan struct{}
+	rate            rateLimitState
+	apiLimit        apiLimitState
 
 	queryFlights searchFlights
 	cacheMu      sync.RWMutex
@@ -808,7 +811,7 @@ func (c *Client) get(ctx context.Context, client *http.Client, rawURL string, li
 	}
 	c.applyIdentity(req, id)
 	resp, route, err := c.send(client, req, id)
-	c.recordIdentityRequest(hctx, id, identityRequestType(hctx), route)
+	defer c.recordIdentityRequest(hctx, id, identityRequestType(hctx), route)
 	if err != nil {
 		// url.Error embeds the request URL, which carries the indexer API
 		// key; callers log and surface this error.

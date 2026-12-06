@@ -182,6 +182,14 @@ func TestIdentityUsageAndRouteDiagnostics(t *testing.T) {
 		t.Fatalf("FetchNZB: %v", err)
 	}
 
+	for _, cl := range m.Clients() {
+		cl.identityMu.Lock()
+		done := cl.identityDone
+		cl.identityMu.Unlock()
+		if done != nil {
+			<-done
+		}
+	}
 	usage, err := m.Usage(ctx)
 	if err != nil {
 		t.Fatalf("Usage: %v", err)
