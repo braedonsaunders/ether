@@ -2363,6 +2363,7 @@ func (m *Manager) failoverWith(ctx context.Context, s *session, observed *genera
 	const maxHLSSwapAttempts = 3
 	var newInfo core.MediaInfo
 	var releaseClaim func()
+	var usenetLimitErr error
 	defer func() {
 		if releaseClaim != nil {
 			releaseClaim()
@@ -2537,6 +2538,9 @@ func (m *Manager) failoverWith(ctx context.Context, s *session, observed *genera
 			if fo.stillNeeded != nil && !fo.stillNeeded() {
 				return cur, nil
 			}
+			if usenetLimitErr != nil && ctx.Err() == nil {
+				return cur, usenetLimitErr
+			}
 			if !fo.startup && maxOutputBps > 0 && !direct && ctx.Err() == nil {
 				if err := m.reduceOutputBitrate(ctx, s, cur, int(maxOutputBps*8/1000)); err == nil {
 					return cur, nil
@@ -2579,7 +2583,20 @@ func (m *Manager) failoverWith(ctx context.Context, s *session, observed *genera
 		releaseClaim, err = m.claimUsenetStream(ctx, s, g)
 		if err != nil {
 			m.dropGeneration(g)
-			return cur, err
+			if !errors.Is(err, core.ErrStreamLimit) || ctx.Err() != nil {
+				return cur, err
+			}
+			// A full Usenet pool only rules out this candidate. Keep
+			// searching for another delivery source.
+			usenetLimitErr = err
+			tried = append(tried, g.releaseID())
+			if len(g.res.Alternates) > 0 {
+				alternates = orderAlternates(g.res.Alternates)
+			}
+			g = nil
+			remuxSwitch = false
+			hlsSwapAttempt-- // No encoder swap was attempted.
+			continue
 		}
 
 		// An HLS session restarts ffmpeg on fresh headers; anything else that

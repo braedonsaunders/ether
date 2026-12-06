@@ -31,8 +31,11 @@ func (m *Manager) usenetCountLocked(id identity) int {
 // enforces the actual socket ceiling.
 func (m *Manager) claimUsenetStream(ctx context.Context, s *session, g *generation) (func(), error) {
 	noop := func() {}
+	if !g.usesUsenet() || s.current().usesUsenet() {
+		return noop, nil
+	}
 	cfg := m.config()
-	if cfg.Server.MaxStreams > 0 || !g.usesUsenet() || s.current().usesUsenet() {
+	if cfg.Server.MaxStreams > 0 {
 		return noop, nil
 	}
 	limit := ServerStreamLimit(cfg, m.opts.ConnectionsPerStream)

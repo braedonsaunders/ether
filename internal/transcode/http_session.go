@@ -63,6 +63,7 @@ type httpSession struct {
 	pipe            *io.PipeReader
 	spool           *audioSpool
 	mux             *progressiveMux
+	muxes           map[*progressiveMux]struct{}
 	requestSeq      uint64
 	closed          bool
 	softwareDecode  bool
@@ -178,8 +179,7 @@ func (s *httpSession) SwapInput(ctx context.Context, inputURL string, info core.
 		_ = os.Remove(s.spool.path)
 		s.spool = nil
 	}
-	s.mux.close()
-	s.mux = nil
+	s.closeProgressiveMuxesLocked()
 	s.req.InputURL = inputURL
 	s.req.Info = info
 	s.req.StartOffset = at
@@ -238,12 +238,15 @@ func (s *httpSession) busy() bool {
 }
 
 func (s *httpSession) busyLocked() bool {
-	if s.mux == nil {
-		return s.proc != nil
+	for p := range s.muxes {
+		p.mu.Lock()
+		active := len(p.readers) > 0
+		p.mu.Unlock()
+		if active {
+			return true
+		}
 	}
-	s.mux.mu.Lock()
-	defer s.mux.mu.Unlock()
-	return s.mux.readers > 0
+	return s.proc != nil
 }
 
 // rangeStartsAfterZero reports whether a Range header asks for bytes
@@ -866,8 +869,7 @@ func (s *httpSession) Close() error {
 		return nil
 	}
 	s.closed = true
-	s.mux.close()
-	s.mux = nil
+	s.closeProgressiveMuxesLocked()
 	proc := s.proc
 	pipe := s.pipe
 	spool := s.spool
@@ -982,8 +984,7 @@ func (s *httpSession) detachOwnedHTTP() {
 	s.mu.Lock()
 	s.closed = true
 	s.requestSeq++
-	s.mux.close()
-	s.mux = nil
+	s.closeProgressiveMuxesLocked()
 	proc, pipe, spool := s.proc, s.pipe, s.spool
 	s.proc, s.pipe, s.spool = nil, nil, nil
 	s.mu.Unlock()
