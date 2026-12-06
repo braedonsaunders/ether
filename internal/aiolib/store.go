@@ -751,6 +751,20 @@ func (s *Store) PruneQueue(ctx context.Context, olderThan int64) (int64, error) 
 	return res.RowsAffected()
 }
 
+// ReleaseBudgetDeferred clears not_before and last_error on queued jobs
+// previously deferred due to indexer background budget exhaustion so they
+// become immediately runnable. It returns the number of released jobs.
+func (s *Store) ReleaseBudgetDeferred(ctx context.Context) (int64, error) {
+	res, err := s.db.ExecContext(ctx, `UPDATE validation_queue
+SET not_before=0, last_error='', updated_at=?
+WHERE state=? AND (last_error LIKE '%budget exhausted%' OR last_error LIKE '%budgeted indexers%' OR last_error LIKE '%over budget%')`,
+		s.unix(), QueueQueued)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
 // ---- indexer budgets ----
 
 // DayUTC formats t as the budget day key (YYYY-MM-DD, UTC).

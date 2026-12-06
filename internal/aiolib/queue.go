@@ -132,13 +132,21 @@ WHERE id=? AND state=?`,
 // (BackgroundLimit(dailyCap, interactiveReserve)) AND the total daily cap
 // (background_calls + interactive_calls < dailyCap). This ensures background
 // work never consumes the interactive reserve and never pushes total usage
-// past dailyCap after interactive searches.
+// past dailyCap after interactive searches. A non-positive dailyCap means the
+// owner removed the limit: usage is recorded but never refused.
 func (s *Store) TryReserveBackgroundCapped(ctx context.Context, indexer string, dailyCap int, interactiveReserve float64) (bool, error) {
 	if indexer == "" {
 		return false, errors.New("aiolib: indexer required")
 	}
+	if dailyCap <= 0 {
+		// Unlimited: record usage without refusing.
+		_, err := s.db.ExecContext(ctx, `INSERT INTO indexer_budget_usage(indexer,day_utc,background_calls,interactive_calls) VALUES(?,?,1,0)
+ON CONFLICT(indexer,day_utc) DO UPDATE SET background_calls=indexer_budget_usage.background_calls+1`,
+			indexer, DayUTC(s.now()))
+		return err == nil, err
+	}
 	bgLimit := BackgroundLimit(dailyCap, interactiveReserve)
-	if bgLimit <= 0 || dailyCap <= 0 {
+	if bgLimit <= 0 {
 		return false, nil
 	}
 	var n int
@@ -180,6 +188,37 @@ type BudgetedIndexer interface {
 	FetchNZB(ctx context.Context, rel core.Release) ([]byte, error)
 }
 
+// OptionalIndexer is implemented by indexers the owner marked optional:
+// library indexing can finish without them when they are over budget or rate
+// limited. An indexer that does not implement it is mandatory.
+type OptionalIndexer interface {
+	Optional() bool
+}
+
+// callChargedIndexer is implemented by indexers that report each real
+// (uncached) network call through core.WithCallCharge. The queue charges the
+// indexer's background budget from that callback, so cache hits and local
+// pauses spend nothing. Other indexers are charged before each call.
+type callChargedIndexer interface {
+	ChargesOnAdmission() bool
+}
+
+// unlimitedIndexer is implemented by indexers whose owner turned off the
+// local daily limit: the aiolib daily cap does not apply to them.
+type unlimitedIndexer interface {
+	UnlimitedDaily() bool
+}
+
+func indexerOptional(idx BudgetedIndexer) bool {
+	o, ok := idx.(OptionalIndexer)
+	return ok && o.Optional()
+}
+
+func indexerChargesOnAdmission(idx BudgetedIndexer) bool {
+	c, ok := idx.(callChargedIndexer)
+	return ok && c.ChargesOnAdmission()
+}
+
 // IndexerProvider returns the currently enabled Usenet indexers in priority
 // order.
 type IndexerProvider interface {
@@ -203,6 +242,16 @@ type newznabIndexer struct {
 
 func (n newznabIndexer) Name() string  { return n.client.Name() }
 func (n newznabIndexer) DailyCap() int { return n.client.DailyAPILimit() }
+
+// Optional reports the owner's optional flag for the indexer.
+func (n newznabIndexer) Optional() bool { return n.client.Config().Optional }
+
+// ChargesOnAdmission marks newznab calls as charged only when the client
+// admits an uncached network request.
+func (n newznabIndexer) ChargesOnAdmission() bool { return true }
+
+// UnlimitedDaily reports that the owner removed the local daily limit.
+func (n newznabIndexer) UnlimitedDaily() bool { return n.client.Config().UnlimitedDailyLimit }
 
 func (n newznabIndexer) Search(ctx context.Context, req core.SearchRequest) ([]core.Release, error) {
 	return n.client.Search(ctx, req)
@@ -556,6 +605,17 @@ func (w *QueueWorker) Wake() {
 	}
 }
 
+// ReleaseBudgetDeferred clears not_before and last_error on queued jobs
+// previously deferred due to indexer background budget exhaustion and wakes the
+// worker if any jobs were released.
+func (w *QueueWorker) ReleaseBudgetDeferred(ctx context.Context) (int64, error) {
+	n, err := w.store.ReleaseBudgetDeferred(ctx)
+	if err == nil && n > 0 {
+		w.Wake()
+	}
+	return n, err
+}
+
 // BackgroundLimitFor returns the background daily call allowance for an
 // indexer with dailyCap under this worker's InteractiveReserve.
 func (w *QueueWorker) BackgroundLimitFor(dailyCap int) int {
@@ -684,9 +744,9 @@ func (w *QueueWorker) processJob(ctx context.Context, job QueueItem) (JobResult,
 	// Search each enabled indexer whose background daily budget allows a call.
 	idxByName := make(map[string]BudgetedIndexer, len(indexers))
 	var (
-		rawReleases          []core.Release
-		budgetExhaustedCount int
-		lastSearchErr        error
+		rawReleases   []core.Release
+		budget        budgetTally
+		lastSearchErr error
 	)
 	for _, idx := range indexers {
 		idxByName[idx.Name()] = idx
@@ -716,16 +776,18 @@ func (w *QueueWorker) processJob(ctx context.Context, job QueueItem) (JobResult,
 	for _, o := range outcomes {
 		switch {
 		case o.budgetExhausted:
-			budgetExhaustedCount++
+			budget.exhausted(o.optional)
 		case o.err != nil:
+			budget.searched++
 			lastSearchErr = o.err
 		default:
+			budget.searched++
 			rawReleases = append(rawReleases, o.releases...)
 		}
 	}
 
 	if len(rawReleases) == 0 {
-		if budgetExhaustedCount > 0 {
+		if budget.shouldDefer() {
 			return w.deferBudgetExhausted(ctx, res, "indexer background budget exhausted")
 		}
 		if lastSearchErr != nil {
@@ -744,7 +806,7 @@ func (w *QueueWorker) processJob(ctx context.Context, job QueueItem) (JobResult,
 		return w.failTransient(ctx, res, fmt.Sprintf("rank candidates: %v", err))
 	}
 	if len(ranked) == 0 {
-		if budgetExhaustedCount > 0 {
+		if budget.shouldDefer() {
 			return w.deferBudgetExhausted(ctx, res, "no ranked candidates from budgeted indexers")
 		}
 		return w.failPermanent(ctx, res, "no eligible candidates after ranking")
@@ -761,7 +823,7 @@ func (w *QueueWorker) processJob(ctx context.Context, job QueueItem) (JobResult,
 	}
 	res.CandidatesSkippedBlocked = skippedBlocked
 	if len(candidates) == 0 {
-		if budgetExhaustedCount > 0 {
+		if budget.shouldDefer() {
 			return w.deferBudgetExhausted(ctx, res, "all searchable candidates blocklisted; remaining indexers over budget")
 		}
 		return w.failPermanent(ctx, res, "all ranked candidates are blocklisted")
@@ -771,6 +833,7 @@ func (w *QueueWorker) processJob(ctx context.Context, job QueueItem) (JobResult,
 	var (
 		tried            int
 		budgetDeferred   bool
+		optionalSkipped  bool // a candidate's only copies sit on over-budget optional indexers
 		lastBadReason    string
 		lastTransientErr error
 	)
@@ -788,6 +851,9 @@ func (w *QueueWorker) processJob(ctx context.Context, job QueueItem) (JobResult,
 		switch fetchState {
 		case fetchBudgetExhausted:
 			budgetDeferred = true
+			continue
+		case fetchOptionalBudgetExhausted:
+			optionalSkipped = true
 			continue
 		case fetchCanceled:
 			w.deferShutdown(job.ID)
@@ -899,14 +965,19 @@ func (w *QueueWorker) processJob(ctx context.Context, job QueueItem) (JobResult,
 	}
 
 	res.CandidatesTried = tried
-	if budgetDeferred || (budgetExhaustedCount > 0 && tried == 0) {
+	if budgetDeferred || (budget.mandatory > 0 && tried == 0) {
 		return w.deferBudgetExhausted(ctx, res, "indexer background budget exhausted")
 	}
 	if lastTransientErr != nil {
 		return w.failTransient(ctx, res, lastTransientErr.Error())
 	}
-	if budgetExhaustedCount > 0 {
+	if budget.mandatory > 0 {
 		return w.deferBudgetExhausted(ctx, res, "candidates from available indexers failed; remaining indexers over budget")
+	}
+	if optionalSkipped && lastBadReason == "" {
+		// Only optional indexers could have served the NZB: retry on the
+		// normal schedule rather than waiting for the next UTC day.
+		return w.failTransient(ctx, res, "optional indexer budget exhausted")
 	}
 	reason := "candidates exhausted"
 	if lastBadReason != "" {
@@ -920,6 +991,7 @@ type fetchOutcome int
 const (
 	fetchOK fetchOutcome = iota
 	fetchBudgetExhausted
+	fetchOptionalBudgetExhausted // only optional indexers were over budget
 	fetchNotFound
 	fetchTransientError
 	fetchCanceled
@@ -934,7 +1006,8 @@ func (w *QueueWorker) fetchCandidateNZB(ctx context.Context, cand core.Release, 
 	copies = append(copies, cand.Fallbacks...)
 
 	var (
-		anyBudgetExhausted bool
+		mandatoryExhausted bool
+		optionalExhausted  bool
 		anyNotFound        bool
 		lastErr            error
 	)
@@ -943,17 +1016,35 @@ func (w *QueueWorker) fetchCandidateNZB(ctx context.Context, cand core.Release, 
 		if !ok {
 			continue
 		}
-		capVal := w.effectiveCap(idx.DailyCap())
-		allowed, berr := w.store.TryReserveBackgroundCapped(ctx, idx.Name(), capVal, w.opts.InteractiveReserve)
-		if berr != nil {
+		optional := indexerOptional(idx)
+		exhausted := func() {
+			if optional {
+				optionalExhausted = true
+			} else {
+				mandatoryExhausted = true
+			}
+		}
+		fctx := queueIndexerContext(ctx)
+		var charge *callCharger
+		if indexerChargesOnAdmission(idx) {
+			charge = w.newCallCharger(idx)
+			fctx = core.WithCallCharge(fctx, charge.charge)
+		} else {
+			allowed, berr := w.reserveBackground(ctx, idx)
+			if berr != nil {
+				lastErr = berr
+				continue
+			}
+			if !allowed {
+				exhausted()
+				continue
+			}
+		}
+		data, err := idx.FetchNZB(fctx, rel)
+		if berr := charge.storeErr(); berr != nil {
 			lastErr = berr
 			continue
 		}
-		if !allowed {
-			anyBudgetExhausted = true
-			continue
-		}
-		data, err := idx.FetchNZB(queueIndexerContext(ctx), rel)
 		if err == nil {
 			return data, rel, fetchOK, nil
 		}
@@ -961,7 +1052,7 @@ func (w *QueueWorker) fetchCandidateNZB(ctx context.Context, cand core.Release, 
 			return nil, rel, fetchCanceled, ctx.Err()
 		}
 		if errors.Is(err, core.ErrBudgetExhausted) {
-			anyBudgetExhausted = true
+			exhausted()
 			continue
 		}
 		if errors.Is(err, core.ErrNotFound) {
@@ -971,8 +1062,11 @@ func (w *QueueWorker) fetchCandidateNZB(ctx context.Context, cand core.Release, 
 		}
 		lastErr = err
 	}
-	if anyBudgetExhausted {
+	if mandatoryExhausted {
 		return nil, cand, fetchBudgetExhausted, core.ErrBudgetExhausted
+	}
+	if optionalExhausted {
+		return nil, cand, fetchOptionalBudgetExhausted, core.ErrBudgetExhausted
 	}
 	if anyNotFound {
 		return nil, cand, fetchNotFound, lastErr
@@ -1180,6 +1274,7 @@ func queueIndexerContext(ctx context.Context) context.Context {
 // indexerSearchOutcome is one indexer's share of a job's candidate search.
 type indexerSearchOutcome struct {
 	name            string
+	optional        bool
 	releases        []core.Release
 	budgetExhausted bool  // the indexer's background budget is spent
 	reserveErr      error // budget store failure; fails the job transiently
@@ -1189,14 +1284,33 @@ type indexerSearchOutcome struct {
 // searchIndexer reserves one background call on idx and runs the search.
 func (w *QueueWorker) searchIndexer(ctx context.Context, idx BudgetedIndexer, req core.SearchRequest) indexerSearchOutcome {
 	name := idx.Name()
-	out := indexerSearchOutcome{name: name}
+	out := indexerSearchOutcome{name: name, optional: indexerOptional(idx)}
 	if err := ctx.Err(); err != nil {
 		out.err = err
 		return out
 	}
-	capVal := w.effectiveCap(idx.DailyCap())
-	ok, berr := w.store.TryReserveBackgroundCapped(ctx, name, capVal, w.opts.InteractiveReserve)
-	if berr != nil {
+	var charge *callCharger
+	if indexerChargesOnAdmission(idx) {
+		// Charged when the client admits an uncached call, not here.
+		charge = w.newCallCharger(idx)
+		ctx = core.WithCallCharge(ctx, charge.charge)
+	} else {
+		ok, berr := w.reserveBackground(ctx, idx)
+		if berr != nil {
+			if ctx.Err() != nil {
+				out.err = ctx.Err()
+				return out
+			}
+			out.reserveErr = berr
+			return out
+		}
+		if !ok {
+			out.budgetExhausted = true
+			return out
+		}
+	}
+	rels, serr := idx.Search(ctx, req)
+	if berr := charge.storeErr(); berr != nil {
 		if ctx.Err() != nil {
 			out.err = ctx.Err()
 			return out
@@ -1204,11 +1318,6 @@ func (w *QueueWorker) searchIndexer(ctx context.Context, idx BudgetedIndexer, re
 		out.reserveErr = berr
 		return out
 	}
-	if !ok {
-		out.budgetExhausted = true
-		return out
-	}
-	rels, serr := idx.Search(ctx, req)
 	if serr != nil {
 		if errors.Is(serr, core.ErrBudgetExhausted) && ctx.Err() == nil {
 			out.budgetExhausted = true
@@ -1226,4 +1335,79 @@ func (w *QueueWorker) searchIndexer(ctx context.Context, idx BudgetedIndexer, re
 		out.releases = append(out.releases, r)
 	}
 	return out
+}
+
+// budgetTally counts how a job's indexers fared against their budgets.
+type budgetTally struct {
+	mandatory int // mandatory indexers over budget
+	optional  int // optional indexers over budget
+	searched  int // indexers searched without hitting their budget
+}
+
+func (b *budgetTally) exhausted(optional bool) {
+	if optional {
+		b.optional++
+	} else {
+		b.mandatory++
+	}
+}
+
+// shouldDefer decides whether a job with no usable release waits for budget:
+// when a mandatory indexer was over budget, or when nothing could be searched
+// at all and an optional indexer was over budget.
+func (b budgetTally) shouldDefer() bool {
+	return b.mandatory > 0 || (b.searched == 0 && b.optional > 0)
+}
+
+// errAIOLibCap reports that the aiolib daily cap for an indexer is spent.
+var errAIOLibCap = fmt.Errorf("aiolib daily cap: %w", core.ErrBudgetExhausted)
+
+// reserveBackground reserves one background call for idx under the aiolib
+// daily cap. An indexer whose owner removed the local daily limit records
+// usage but is never refused.
+func (w *QueueWorker) reserveBackground(ctx context.Context, idx BudgetedIndexer) (bool, error) {
+	capVal := w.effectiveCap(idx.DailyCap())
+	if u, ok := idx.(unlimitedIndexer); ok && u.UnlimitedDaily() {
+		capVal = 0
+	}
+	return w.store.TryReserveBackgroundCapped(ctx, idx.Name(), capVal, w.opts.InteractiveReserve)
+}
+
+// callCharger charges one indexer's background budget for each uncached call
+// its client admits. A refusal surfaces as core.ErrBudgetExhausted from the
+// call; a store failure is kept for the caller to fail the job.
+type callCharger struct {
+	w   *QueueWorker
+	idx BudgetedIndexer
+	mu  sync.Mutex
+	err error
+}
+
+func (w *QueueWorker) newCallCharger(idx BudgetedIndexer) *callCharger {
+	return &callCharger{w: w, idx: idx}
+}
+
+func (c *callCharger) charge(ctx context.Context, _, _ string) error {
+	ok, err := c.w.reserveBackground(ctx, c.idx)
+	if err != nil {
+		c.mu.Lock()
+		c.err = err
+		c.mu.Unlock()
+		return err
+	}
+	if !ok {
+		return errAIOLibCap
+	}
+	return nil
+}
+
+// storeErr returns the budget store failure seen by charge, if any. A nil
+// receiver (an indexer charged before the call) has none.
+func (c *callCharger) storeErr() error {
+	if c == nil {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.err
 }
