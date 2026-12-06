@@ -56,6 +56,8 @@ type Config struct {
 	// Prowlarr is the saved connection for indexer sync. Empty means the
 	// owner has not saved one. The API key is a secret, redacted like indexer keys.
 	Prowlarr      Prowlarr      `json:"prowlarr,omitempty"`
+	// ArrSync configures optional ongoing Sonarr/Radarr v3 library sync sources.
+	ArrSync       ArrSync       `json:"arrSync,omitempty"`
 	Cache         Cache         `json:"cache"`
 	Catalog       Catalog       `json:"catalog"`
 	Resolver      Resolver      `json:"resolver"`
@@ -288,6 +290,10 @@ type Plex struct {
 	// eligible TorBox part read with a temporary file URL after admission.
 	// The player fetches the bytes directly. Unrecognised values relay.
 	Delivery string `json:"delivery,omitempty"`
+	// ExposeTmdbDiscover, when true, also shows the full TMDB Discover
+	// catalogue (with play-time resolution) in Plex Movies and TV sections.
+	// Off by default: Plex lists only titles the owner added to the Library.
+	ExposeTmdbDiscover bool `json:"exposeTmdbDiscover"`
 	// Remote access
 	RemoteAccess bool     `json:"remoteAccess"`
 	UseUPnP      bool     `json:"useUpnp"`
@@ -461,6 +467,11 @@ type Indexer struct {
 	DailyGrabs          int  `json:"dailyGrabs"` // optional personal NZB cap per UTC day; 0 = automatic service limits
 	Priority            int  `json:"priority"`
 	Enabled             bool `json:"enabled"`
+	// Optional marks an indexer library indexing can do without: when it is
+	// over budget or rate limited, validation jobs finish with the mandatory
+	// indexers instead of waiting for the next UTC day. Default false =
+	// mandatory. It is the owner's setting and survives Prowlarr syncs.
+	Optional bool `json:"optional,omitempty"`
 	// Categories override; empty uses Newznab defaults (2000 movies, 5000 TV).
 	MovieCategories []int            `json:"movieCategories"`
 	TVCategories    []int            `json:"tvCategories"`
