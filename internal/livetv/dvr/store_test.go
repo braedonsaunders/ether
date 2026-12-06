@@ -201,7 +201,7 @@ func TestRecordingsPageAndTotals(t *testing.T) {
 			t.Fatalf("recording %s listed twice", r.ID)
 		}
 		seen[r.ID] = true
-		if i > 0 && (r.Created.After(got[i-1].Created) || r.Created.Equal(got[i-1].Created) && r.ID < got[i-1].ID) {
+		if i > 0 && (r.Created.After(got[i-1].Created) || r.Created.Equal(got[i-1].Created) && r.ID > got[i-1].ID) {
 			t.Fatalf("out of order at %d: %+v after %+v", i, r, got[i-1])
 		}
 	}
