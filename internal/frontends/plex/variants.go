@@ -719,6 +719,25 @@ func versionSourceUnavailable(err error) bool {
 		errors.Is(err, frontend.ErrArticleMissing) || errors.Is(err, frontend.ErrArchiveUnstreamable)
 }
 
+// partDownloadCtxKey carries handlePart's download flag to the fallback log line.
+type partDownloadCtxKey struct{}
+
+// partAllowsFallback says whether a Part read may fall back to the automatic
+// selection when the release its id was issued for can no longer be opened.
+// Plugin kind tracks are read as download ranges, and a plugin source is one
+// copy of a track rather than a version the viewer chose, so they fall back
+// whatever the query; every other item keeps the exact release on download=1.
+func partAllowsFallback(download bool, key frontend.RatingKey) bool {
+	return !download || key.IsPluginKey()
+}
+
+// partKeepsAdmittedRelease says whether later Part reads stay on the release a
+// decision admitted. Plugin tracks do so on download=1 reads too, or each range
+// read would re-open the stale issued release and then fall back again.
+func partKeepsAdmittedRelease(download bool, key frontend.RatingKey) bool {
+	return !download || key.IsPluginKey()
+}
+
 func (s *Server) prepareIssuedVersion(ctx context.Context, pr *Request, key frontend.RatingKey, caps frontend.ClientCaps, selector string, allowSlotDiscovery bool) (*frontend.PlaySession, error) {
 	if isReleaseChoice(selector) {
 		return s.prepareReleaseChoice(ctx, pr, key, caps, selector)
@@ -731,19 +750,36 @@ func (s *Server) prepareIssuedVersion(ctx context.Context, pr *Request, key fron
 	open := func(openCtx context.Context, release string) (*frontend.PlaySession, error) {
 		return s.prepareForRelease(openCtx, pr.User, key, caps, release, true)
 	}
+	fellBack := func(issued string, err error) {
+		download, _ := ctx.Value(partDownloadCtxKey{}).(bool)
+		s.log.Info("plex part: issued release unavailable, falling back", "key", key, "release", issued, "err", err, "download", download)
+	}
+	// A plugin track's source is one copy of a track, not a version the viewer
+	// picked: when its issued release is gone it falls back to the automatic
+	// selection instead of failing the Part read (upstream's pick-exact rule
+	// stays for every other item).
+	pluginFallsBack := func(err error) bool {
+		return allowSlotDiscovery && key.IsPluginKey() && versionSourceUnavailable(err) && ctx.Err() == nil
+	}
+	skipExact := false
 	if pinned {
 		ps, err := open(ctx, restart)
 		if err == nil {
 			return ps, nil
 		}
-		if !frontend.IsAutoVersionSelector(selector) {
-			return nil, err
+		if pluginFallsBack(err) {
+			skipExact = release == restart
+		} else {
+			if !frontend.IsAutoVersionSelector(selector) {
+				return nil, err
+			}
+			if !allowSlotDiscovery || !versionSourceUnavailable(err) || ctx.Err() != nil {
+				return nil, err
+			}
 		}
-		if !allowSlotDiscovery || !versionSourceUnavailable(err) || ctx.Err() != nil {
-			return nil, err
-		}
+		fellBack(restart, err)
 	}
-	if frontend.IsAutoVersionSelector(selector) {
+	if frontend.IsAutoVersionSelector(selector) || skipExact {
 		// Auto's stream start is the viewer's Play, as a picked version's
 		// is below: mark it so source preparation asks the debrid cache
 		// hints (debrid/cache_hints.go), as Vela's and Silo's Auto starts
@@ -778,7 +814,12 @@ func (s *Server) prepareIssuedVersion(ctx context.Context, pr *Request, key fron
 	if issued && offer.Release.ID == release {
 		openCtx = frontend.WithExactReleaseChoice(ctx, offer.Release)
 	}
-	return open(openCtx, release)
+	ps, err := open(openCtx, release)
+	if err != nil && pluginFallsBack(err) {
+		fellBack(release, err)
+		return s.prepareForRelease(ctx, pr.User, key, caps, "", false)
+	}
+	return ps, err
 }
 
 // admittedMedia is the Media id a prepared request plays: the Part it
