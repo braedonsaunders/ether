@@ -1631,7 +1631,11 @@ func (s *Server) awaitSource(ctx context.Context, r *http.Request, pr *Request) 
 	if !strings.HasSuffix(r.URL.Path, "/decision") {
 		endpoint = "start"
 	}
-	source, err := pw.PrepareWithin(p.sourceDecisionContext(ctx), decisionSourceWait, pr.User, p.key, p.sourceSelectionCaps(), release, exact)
+	sourceCtx, caps := p.sourceDecisionContext(ctx), p.sourceSelectionCaps()
+	source, err := pw.PrepareWithin(sourceCtx, decisionSourceWait, pr.User, p.key, caps, release, exact)
+	if exact && ctx.Err() == nil && versionSourceUnavailable(err) {
+		source, err = pw.PrepareWithin(sourceCtx, decisionSourceWait, pr.User, p.key, caps, "", false)
+	}
 	if err != nil {
 		s.log.Debug("Plex source wait failed", "key", p.key, "session", p.sessionID, "endpoint", endpoint, "duration", time.Since(start), "err", err)
 		return ctx, t, err
@@ -3726,12 +3730,23 @@ func (s *Server) handlePart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer unlockOwner()
-	partRelease, err := s.issuedRelease(s.playIdentityFor(pr, key), releaseID)
-	if err != nil {
-		s.writePartErr(w, r, pr, err)
-		return
+	ik := s.playIdentityFor(pr, key)
+	partRelease := frontend.ExactVersionRelease(releaseID, frontend.ReleaseVariant{})
+	if frontend.IsExplicitVersionSlotSelector(releaseID) {
+		offer, _ := s.issuedVersion(ik, releaseID)
+		partRelease = frontend.ExactVersionRelease(releaseID, offer)
+	}
+	// A decision can admit a replacement for this Part. Keep subsequent
+	// reads on that same source, including range requests.
+	if releaseID != "" && !download {
+		if admitted, ok := s.playIDs.admittedPartRelease(ik, id); ok {
+			partRelease = admitted
+		}
 	}
 	source := s.plexSources().Part(pr.User.ID, pr.ClientID, key, partRelease)
+	if partRelease == "" && !frontend.IsAutoVersionSelector(releaseID) {
+		source.Matches, source.AnonymousContinuation = false, false
+	}
 	ps, ok := source.Session, source.Matches
 	live, anonymousContinuation := source.PreviousID, source.AnonymousContinuation
 	if anonymousContinuation {
@@ -3776,7 +3791,7 @@ func (s *Server) handlePart(w http.ResponseWriter, r *http.Request) {
 		}
 		s.observeClientAdmission(pr, caps)
 		// A restart after a track change keeps the release being watched.
-		ps, err = s.prepareIssuedVersion(ctx, pr, key, caps, releaseID)
+		ps, err = s.prepareIssuedVersion(ctx, pr, key, caps, releaseID, s.selections.get(pr.User.ID, int64(key)).audioStream, !download)
 		if playbackAdmissionInterrupted(w, r, ctx) {
 			return
 		}

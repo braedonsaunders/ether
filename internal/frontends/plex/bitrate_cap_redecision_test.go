@@ -220,17 +220,7 @@ func TestRedecisionWithBitrateCapSwitchesReleaseAndDirectStreams(t *testing.T) {
 					t.Fatalf("re-decision %d: %s", decResp.Code, decResp.Body.String())
 				}
 				startResp := w.f.get(t, "/video/:/transcode/universal/start.m3u8?"+reQ.Encode(), hdr...)
-				if mediaIndex == "1" {
-					if startResp.Code != http.StatusConflict {
-						t.Fatalf("unavailable explicit version start = %d, want 409", startResp.Code)
-					}
-					cur, ok := w.mgr.SessionFor(ownerUser.ID, "04a814bdf7a4d41c-com-plexapp-android", fightClub.Key)
-					if !ok || cur.ID != first.ID {
-						t.Fatalf("explicit failure replaced the existing source: %+v", cur)
-					}
-					return
-				}
-				if startResp.Code != 200 {
+				if startResp.Code != http.StatusOK {
 					t.Fatalf("start.m3u8 %d: %s", startResp.Code, startResp.Body.String())
 				}
 

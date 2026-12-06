@@ -669,41 +669,69 @@ func (s *Server) preparePlayback(ctx context.Context, pr *Request, p *playReques
 	}
 	p.mediaID = mediaID
 	// A restart after a track change keeps the release being watched.
-	ps, err := s.prepareIssuedVersion(p.sourceDecisionContext(ctx), pr, p.key, p.sourceSelectionCaps(), p.variantRelease)
+	ps, err := s.prepareIssuedVersion(p.sourceDecisionContext(ctx), pr, p.key, p.sourceSelectionCaps(), p.variantRelease, p.audioStream, true)
 	if err != nil {
 		s.endVersionFlow(ctx, s.playIdentityFor(pr, p.key))
 	}
 	return ps, err
 }
 
-// issuedRelease maps a configured slot to the release on the issued Media row.
-func (s *Server) issuedRelease(ik playIdentityKey, selector string) (string, error) {
-	if !frontend.IsExplicitVersionSlotSelector(selector) {
-		return frontend.ExactVersionRelease(selector, frontend.ReleaseVariant{}), nil
-	}
+// issuedVersion reads the offer that gave this client's logical slot its
+// label and stream list. A cold slot can be issued before it has a release.
+func (s *Server) issuedVersion(ik playIdentityKey, selector string) (frontend.ReleaseVariant, bool) {
 	now := s.now()
 	for _, v := range s.playIDs.pinned(ik, s.trackRestarts.pending(ik, now), now).variants {
 		if versionIdentity(v) == selector {
-			if release := frontend.ExactVersionRelease(selector, v); release != "" {
-				return release, nil
-			}
-			break
+			return v, true
 		}
 	}
-	return "", frontend.ErrVersionUnavailable
+	return frontend.ReleaseVariant{}, false
 }
 
-func (s *Server) prepareIssuedVersion(ctx context.Context, pr *Request, key frontend.RatingKey, caps frontend.ClientCaps, selector string) (*frontend.PlaySession, error) {
+func versionSourceUnavailable(err error) bool {
+	return errors.Is(err, frontend.ErrVersionUnavailable) || errors.Is(err, frontend.ErrNotAvailable) ||
+		errors.Is(err, frontend.ErrNotFound) || errors.Is(err, frontend.ErrSourceChanged) ||
+		errors.Is(err, frontend.ErrNotCached) || errors.Is(err, frontend.ErrReleaseRejected) ||
+		errors.Is(err, frontend.ErrArticleMissing) || errors.Is(err, frontend.ErrArchiveUnstreamable)
+}
+
+func (s *Server) prepareIssuedVersion(ctx context.Context, pr *Request, key frontend.RatingKey, caps frontend.ClientCaps, selector string, audio *frontend.StreamInfo, allowFallback bool) (*frontend.PlaySession, error) {
 	ik := s.playIdentityFor(pr, key)
-	release, err := s.issuedRelease(ik, selector)
-	if err != nil {
-		return nil, err
+	slot := frontend.IsExplicitVersionSlotSelector(selector)
+	var offer frontend.ReleaseVariant
+	var issued bool
+	if slot {
+		offer, issued = s.issuedVersion(ik, selector)
 	}
-	if release != "" {
-		return s.prepareForRelease(frontend.WithExplicitPlay(ctx), pr.User, key, caps, release, true)
+	release := frontend.ExactVersionRelease(selector, offer)
+	restart, pinned := s.restartRelease(ik, selector)
+	if pinned {
+		ps, err := s.prepareForRelease(ctx, pr.User, key, caps, restart, true)
+		if !allowFallback || !versionSourceUnavailable(err) || ctx.Err() != nil {
+			return ps, err
+		}
 	}
-	release, exact := s.restartRelease(ik, selector)
-	return s.prepareForRelease(ctx, pr.User, key, caps, release, exact)
+	if release != "" && (!pinned || release != restart) {
+		ps, err := s.prepareForRelease(frontend.WithExplicitPlay(ctx), pr.User, key, caps, release, true)
+		if !allowFallback || !versionSourceUnavailable(err) || ctx.Err() != nil {
+			return ps, err
+		}
+	}
+	if slot && issued {
+		if !allowFallback {
+			return nil, frontend.ErrVersionUnavailable
+		}
+		language := ""
+		if audio != nil {
+			language = audio.Language
+		}
+		ctx = frontend.WithVersionVariantOffer(ctx, selector, offer, language)
+		return s.prepareForRelease(frontend.WithExplicitPlay(ctx), pr.User, key, caps, selector, false)
+	}
+	if slot && !allowFallback {
+		return nil, frontend.ErrVersionUnavailable
+	}
+	return s.prepareForRelease(ctx, pr.User, key, caps, "", false)
 }
 
 // admittedMedia is the Media id a prepared request plays: the Part it
