@@ -282,3 +282,46 @@ func TestExactEpisodeSubtitleIdentity(t *testing.T) {
 		})
 	}
 }
+
+func TestReportedExactEpisodeSubtitleIdentity(t *testing.T) {
+	// The reporter provided only the leading portion of names ending in "...".
+	for _, tc := range []struct {
+		show, name, want string
+		season, episode  int
+		siblingEpisode   int
+		sibling          string
+		reason           string
+	}{
+		{"Spider-Noir", "Spider-Noir.S01E01.BW.2160p.AMZN.WEB-DL.DUAL.DDP5.1.Atmos.DoVi.HDR.H.265-TURG", "Step into My Office", 1, 1, 0, "", ""},
+		{"Star Wars Visions Presents The Ninth Jedi", "Star.Wars.Visions.Presents.The.Ninth.Jedi.S01E08.FiNAL.The.Ninth.Jedi.MULTi.AD.2160p.DSNP.WEB.DV.HDR.H265-BYOR", "The Ninth Jedi", 1, 8, 0, "", ""},
+		{"The Ghost in the Shell", "The.Ghost.in.the.Shell.S01E10.FiNAL.MULTi.VFF.1080p.WEB.EAC3.2.0.x265-MTLQC", "EPISODE 10: BRAIN DRAIN iii + GHOST COAST + EPILOGUE", 1, 10, 0, "", ""},
+		{"The Walking Dead", "The.Walking.Dead.S01E04.Vatos.2010.BluRay.1080p.AVC.TrueHD.5.1.REMUX-FraMeSToR", "Vatos", 1, 4, 0, "", ""},
+		{"Silo", "Silo.S02E02.Order.REPACK2.2160p.ATVP.WEB-DL.DDP5.1.Atmos.DV.HDR.H.265-Kitsune", "Order", 2, 2, 0, "", ""},
+		{"Slow Horses", "Slow.Horses.S06E06.Judgment.Day...", "Judgement Day", 6, 6, 0, "", ""},
+		{"Taskmaster Australia", "Taskmaster.Australia.S05E04.Jesus.would.have.nailed.this...", "Jesus Would've Nailed This", 5, 4, 0, "", ""},
+		{"The Chelsea Detective", "The.Chelsea.Detective.S01E02.Mrs.and.Mrs.Romano...", "Mrs Romano", 1, 2, 0, "", ""},
+		{"The Middle", "The.Middle.S09E13.Mamapalooza...", "Mommapalooza", 9, 13, 0, "", ""},
+		{"The First 48", "The.First.48.S29E02.Betrayed...", "Betrayal", 29, 2, 0, "", ""},
+		{"Avatar Seven Havens", "Avatar.Seven.Havens.S01E13.The.Root.of.Chakra...", "The Root Chakra", 1, 13, 0, "", ""},
+		{"FBI", "FBI.S08E17.Shabadah...", "Shahadah", 8, 17, 0, "", ""},
+		{"Boardwalk Empire", "Boardwalk.Empire.S02E05.Gimcrack.&.Bunkum...", "Gimcrack & Bunkum", 2, 5, 0, "", ""},
+		{"FBI", "FBI.S08E01.Takedown...", "Takeover", 8, 1, 0, "", ""},
+		{"The Chelsea Detective", "The.Chelsea.Detective.S04E02.The.13th.Earl.1080p.AMZN.WEB-DL.DDP5.1.H.264-playWEB", "Death on the Aether (2)", 4, 2, 3, "The 13th Earl (1)", "subtitle_names_another_episode"},
+		{"The Chelsea Detective", "The.Chelsea.Detective.S04E03.Beauty.Costs...", "The 13th Earl (1)", 4, 3, 5, "Beauty Costs", "subtitle_names_another_episode"},
+		{"Coven Academy", "Coven.Academy.S01E10.Time.Warp.MULTI.1080p.DSNP.US.WEB-DL.DDP5.1.x264-AndreMor", "Bloodlines / After the Ashes", 1, 10, 5, "Time Warp / The Night It Happened", "subtitle_names_another_episode"},
+		{"Coven Academy", "Coven.Academy.S01E10.Bloodlines.MULTI.1080p.DSNP.US.WEB-DL.DDP5.1.x264-AndreMor", "Bloodlines / After the Ashes", 1, 10, 5, "Bloodlines", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			key := core.EpisodeKey(100, tc.season, tc.episode)
+			stored := map[core.RatingKey][]string{key: {tc.want}}
+			if tc.sibling != "" {
+				stored[core.EpisodeKey(100, tc.season, tc.siblingEpisode)] = []string{tc.sibling}
+			}
+			m := Manager{deps: Deps{Catalog: episodeSubtitleCatalog{titles: stored}}}
+			title := &core.Title{Key: key, Type: core.TypeEpisode, ShowTitle: tc.show, Season: tc.season, Episode: tc.episode, Title: tc.want}
+			if got := m.releaseIdentityRejection(context.Background(), core.Release{Name: tc.name}, title); got != tc.reason {
+				t.Fatalf("rejection = %q, want %q", got, tc.reason)
+			}
+		})
+	}
+}

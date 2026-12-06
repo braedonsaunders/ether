@@ -208,6 +208,7 @@ func splitEpisodeTail(tailWords []string) (words, rest []string, boundary bool) 
 			"DV", "DOVI", "HDR10PLUS", "SDR", "HYBRID", "RERIP", "REAL", "10BIT", "DUAL", "DL",
 			"SUBT", "SUBTITULADO", "VOSE", "VOS",
 			"UNCUT", "REMASTERED", "IMAX",
+			"BW", "FINAL", "REPACK2", "REPACK3", "PROPER2",
 			"ALL4", "IP", "ITVX", "MY5", "NORDIC", "DSNP", "AMZN", "ATVP", "NF", "HMAX", "MAX",
 			"PCOK", "HULU", "STAN", "CRAV", "APTV", "APTV+", "CR", "PMTP", "PPLUS", "SHO", "RKTN", "VIKI":
 			technical = true
@@ -276,13 +277,44 @@ func ExactNumberedEpisode(name string, info core.ReleaseInfo, season, episode in
 		reSE.MatchString(spacify(name))
 }
 
+var (
+	episodeTitleSeparators = strings.NewReplacer(" / ", "\n", " + ", "\n", "; ", "\n")
+	episodeTitlePartSuffix = regexp.MustCompile(`(?i)\s+(?:\([0-9]+\)|(?:part\s+|pt\.?\s*)[0-9]+)$`)
+)
+
+// A catalogue can split numbered parts or combine segments under one title.
+// Keep the full title as evidence and also recognize a named segment or
+// a title whose release omits the catalogue's part suffix.
+func matchesCatalogEpisodeTitle(title string, matches func(string) bool) bool {
+	matchesPart := func(part string) bool {
+		if matches(part) {
+			return true
+		}
+		part = strings.TrimSpace(part)
+		suffix := episodeTitlePartSuffix.FindStringIndex(part)
+		return suffix != nil && matches(part[:suffix[0]])
+	}
+	if matchesPart(title) {
+		return true
+	}
+	for segment := range strings.SplitSeq(episodeTitleSeparators.Replace(title), "\n") {
+		if segment != title && matchesPart(segment) {
+			return true
+		}
+	}
+	return false
+}
+
 // EpisodeSubtitleConflict requires a known title of another episode. Titles
 // shared with the requested episode do not distinguish the two.
 func EpisodeSubtitleConflict(name string, title *core.Title, loadTitles func() map[core.RatingKey][]string) bool {
 	if title == nil || title.Key == 0 {
 		return false
 	}
-	matches, hasSubtitle := extractEpisodeTitleMatcher(name, true)
+	matchSubtitle, hasSubtitle := extractEpisodeTitleMatcher(name, true)
+	matches := func(storedTitle string) bool {
+		return matchesCatalogEpisodeTitle(storedTitle, matchSubtitle)
+	}
 	if !hasSubtitle || matches(title.Title) || matches(title.OriginalTitle) || matches(title.EnglishTitle) ||
 		slices.ContainsFunc(title.AlternativeTitles, matches) {
 		return false

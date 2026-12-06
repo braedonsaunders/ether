@@ -1,6 +1,10 @@
 package releaseparse
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/braedonsaunders/ether/internal/core"
+)
 
 func TestEpisodeTitleIdentity(t *testing.T) {
 	for _, tc := range []struct {
@@ -30,5 +34,29 @@ func TestEpisodeTitleIdentity(t *testing.T) {
 	}
 	if got := EpisodeSeriesYear("Space.Pilot.S02E02.2006.1080p", 2006); got != 0 {
 		t.Fatalf("episode title became series year: %d", got)
+	}
+}
+
+func TestEpisodeSubtitleConflictCatalogueTitles(t *testing.T) {
+	const name = "Example.Show.S01E02.The.13th.Earl.1080p.WEB"
+	title := &core.Title{Key: 2, Title: "Death on the Aether (2)"}
+	for _, sibling := range []string{
+		"The 13th Earl (1)", "The 13th Earl (2)", "The 13th Earl Part 1", "The 13th Earl Pt. 2",
+		"The 13th Earl / Beauty Costs", "Beauty Costs + The 13th Earl", "Beauty Costs; The 13th Earl (1)",
+	} {
+		if !EpisodeSubtitleConflict(name, title, func() map[core.RatingKey][]string {
+			return map[core.RatingKey][]string{3: {sibling}}
+		}) {
+			t.Errorf("subtitle did not identify sibling %q", sibling)
+		}
+	}
+}
+
+func TestEpisodeSubtitleReleaseTags(t *testing.T) {
+	for _, tag := range []string{"BW", "FiNAL", "REPACK2", "REPACK3", "PROPER2"} {
+		name := "Example.Show.S01E02.Order." + tag + ".1080p.WEB"
+		if _, subtitle, ok := EpisodeNameParts(name); !ok || subtitle != "Order" {
+			t.Errorf("%q: subtitle = %q, parsed = %t", name, subtitle, ok)
+		}
 	}
 }
