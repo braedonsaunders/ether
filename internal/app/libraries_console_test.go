@@ -834,6 +834,7 @@ func TestLibraryConsoleCountsTitlesAndContainers(t *testing.T) {
 	if titles != 10 || containers == nil || *containers != 5 {
 		t.Fatalf("media hierarchy counted %d titles and %v containers", titles, containers)
 	}
+}
 
 // withoutDVRViews leaves out the Recorded TV and Recorded Movies libraries
 // Ether adds by itself; the lifecycle test is about the owner's sections.
