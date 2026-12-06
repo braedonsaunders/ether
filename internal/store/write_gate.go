@@ -164,10 +164,14 @@ func (g *writeGate) acquire(ctx context.Context) error {
 		case g.slot <- struct{}{}:
 			g.held()
 			wait := time.Since(start)
+			args := []any{"wait", wait}
+			if prior != "" && !priorStart.IsZero() {
+				args = append(args, "holder_at_start", prior, "holder_age_at_start", max(0, start.Sub(priorStart)))
+			}
 			if wait >= time.Second {
-				storeLog().Warn("sqlite writer waited", "wait", wait, "holder_at_start", prior, "holder_age_at_start", start.Sub(priorStart))
+				storeLog().Warn("sqlite writer waited", args...)
 			} else if wait >= 20*time.Millisecond && debuggate.Enabled(ctx, slog.Default()) {
-				storeLog().Debug("sqlite writer waited", "wait", wait, "holder_at_start", prior, "holder_age_at_start", start.Sub(priorStart))
+				storeLog().Debug("sqlite writer waited", args...)
 			}
 			return nil
 		case <-ctx.Done():
@@ -242,7 +246,7 @@ const writerStallThreshold = 30 * time.Second
 
 func (g *writeGate) logStall(holder string, started time.Time, goroutine string, callers []uintptr) {
 	g.mu.Lock()
-	active := g.started == started
+	active := !started.IsZero() && g.started == started
 	g.mu.Unlock()
 	if !active {
 		return
@@ -312,16 +316,15 @@ func (g *writeGate) release() {
 	g.pausedUntil = time.Time{}
 	g.mu.Unlock()
 	<-g.slot
-	elapsed := time.Since(started)
-	if !started.IsZero() {
-		writeGateHolds.add(elapsed)
+	if started.IsZero() {
+		return
 	}
-	if !started.IsZero() {
-		if elapsed >= time.Second {
-			storeLog().Warn("sqlite writer held", "holder", label, "duration", elapsed)
-		} else if elapsed >= 50*time.Millisecond && debuggate.Enabled(context.Background(), slog.Default()) {
-			storeLog().Debug("sqlite writer held", "holder", label, "duration", elapsed)
-		}
+	elapsed := time.Since(started)
+	writeGateHolds.add(elapsed)
+	if elapsed >= time.Second {
+		storeLog().Warn("sqlite writer held", "holder", label, "duration", elapsed)
+	} else if elapsed >= 50*time.Millisecond && debuggate.Enabled(context.Background(), slog.Default()) {
+		storeLog().Debug("sqlite writer held", "holder", label, "duration", elapsed)
 	}
 }
 
