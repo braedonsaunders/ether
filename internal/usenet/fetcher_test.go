@@ -684,8 +684,8 @@ func TestStatManyFallsBackToSequentialOnMidPipelineDrop(t *testing.T) {
 	}
 }
 
-func TestStatManyScalesWorkersAndStepsDown64To16To1(t *testing.T) {
-	// 1. Verify StatMany scales beyond 4 workers and pipelines up to 64-deep.
+func TestPrefetchStatManyScalesWorkersAndStepsDown16To4To1(t *testing.T) {
+	// 1. Verify StatMany scales beyond 4 workers and pipelines up to 16-deep.
 	s := nntptest.Start(t, nntptest.Options{MaxConns: 12})
 	const totalIDs = 512
 	ids := make([]string, totalIDs)
@@ -695,7 +695,7 @@ func TestStatManyScalesWorkersAndStepsDown64To16To1(t *testing.T) {
 		addSeg(t, s, id, []byte("ok"))
 	}
 	f := newFetcher(t, []config.UsenetProvider{s.Provider("primary", 10)}, Options{CommandTimeout: 2 * time.Second, PrefetchFraction: 0.8})
-	// Hold the first STAT from each 64-article batch until all eight
+	// Hold the first STAT from each worker until all eight
 	// workers have acquired a connection. Fast replies can otherwise let
 	// the workers reuse idle sockets and hide the actual fan-out.
 	ctx, cancel := context.WithCancel(t.Context())
@@ -734,7 +734,7 @@ func TestStatManyScalesWorkersAndStepsDown64To16To1(t *testing.T) {
 		t.Fatalf("peak concurrent STAT connections = %d, want %d", active, workers)
 	}
 
-	// 2. Verify graceful step-down: 64 -> 16 -> 1 on repeated mid-batch stalls.
+	// 2. Verify two mid-batch stalls step down from 16 to 4 to sequential STAT.
 	s2 := nntptest.Start(t, nntptest.Options{})
 	const stepIDsCount = 80
 	stepIDs := make([]string, stepIDsCount)
@@ -743,15 +743,12 @@ func TestStatManyScalesWorkersAndStepsDown64To16To1(t *testing.T) {
 		stepIDs[i] = id
 		addSeg(t, s2, id, []byte("ok"))
 	}
-	// Drop once on the 20th article (mid-64 batch -> steps down 64 -> 16),
-	// then drop once on the 30th article (mid-16 batch -> steps down 16 -> 1),
-	// then answer sequential STATs cleanly.
-	var drop64, drop16 atomic.Bool
+	// Drop once midway through the 16-deep batch, then again within the
+	// first four-deep retry. Already received replies are carried forward.
+	var drop16, drop4 atomic.Bool
 	s2.SetFault(func(cmd, arg string) nntptest.Fault {
-		if cmd == "STAT" && arg == "step-019@x" && drop64.CompareAndSwap(false, true) {
-			return nntptest.Fault{Drop: true}
-		}
-		if cmd == "STAT" && arg == "step-025@x" && drop16.CompareAndSwap(false, true) {
+		if cmd == "STAT" && (arg == "step-010@x" && drop16.CompareAndSwap(false, true) ||
+			arg == "step-012@x" && drop4.CompareAndSwap(false, true)) {
 			return nntptest.Fault{Drop: true}
 		}
 		return nntptest.Fault{}
@@ -761,7 +758,7 @@ func TestStatManyScalesWorkersAndStepsDown64To16To1(t *testing.T) {
 		FailThreshold:  1,
 		Retries:        0,
 	})
-	got2, err := f2.StatMany(context.Background(), stepIDs)
+	got2, err := f2.StatMany(bgCtx, stepIDs)
 	if err != nil {
 		t.Fatalf("StatMany step-down: %v", err)
 	}
@@ -771,7 +768,7 @@ func TestStatManyScalesWorkersAndStepsDown64To16To1(t *testing.T) {
 		}
 	}
 	if limit := f2.pools[0].statPipeLimit.Load(); limit != 1 {
-		t.Fatalf("statPipeLimit = %d, want 1 after 64->16->1 step-down", limit)
+		t.Fatalf("statPipeLimit = %d, want 1 after the 16- and four-deep batches stalled", limit)
 	}
 	if st := f2.Stats()[0]; st.State != StateOK {
 		t.Fatalf("step-down should not trip breaker; state=%s lastErr=%q", st.State, st.LastError)

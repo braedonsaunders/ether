@@ -1164,13 +1164,6 @@ func statDepth(prio core.Priority, learned int) int {
 // it can be attributed to a provider outage or to pipelining.
 var errRetryStatSequential = errors.New("nntp: retry STAT batch sequentially")
 
-func stepDownStatPipelineLimit(current int) int {
-	if current > 16 {
-		return 16
-	}
-	return 1
-}
-
 // isStatPipelineStallOrDrop reports whether a mid-batch STAT pipeline error is
 // a real pipeline stall or transport drop (EOF, timeout, broken socket) rather
 // than a genuine service/auth/protocol error.
@@ -1216,6 +1209,7 @@ func (p *pool) statSequential(ctx context.Context, prio core.Priority, ids []str
 				if err != nil {
 					return err
 				}
+				p.brk.commandCompleted()
 				result[id] = present
 				rtt = c.lastRTT
 				batch = batch[1:]
@@ -1237,6 +1231,13 @@ func (p *pool) statMany(ctx context.Context, ids []string) (map[string]bool, err
 	}
 	statStart := debuggate.Start(ctx, p.log)
 	prio := commandPriority(ctx)
+	// Batch workers share the readahead lane so overlapping checks still
+	// leave a live slot for BODY reads. The original context keeps live
+	// STAT command deadlines and routing.
+	slotPrio := prio
+	if slotPrio == core.PriorityLive {
+		slotPrio = core.PriorityReadahead
+	}
 	var rtt time.Duration
 	remaining := ids
 	for len(remaining) > 0 {
@@ -1249,7 +1250,7 @@ func (p *pool) statMany(ctx context.Context, ids []string) (map[string]bool, err
 
 			n := min(statSequentialBatchSize, len(remaining))
 			var err error
-			rtt, err = p.statSequential(ctx, prio, remaining[:n], result)
+			rtt, err = p.statSequential(ctx, slotPrio, remaining[:n], result)
 			if err != nil {
 				return nil, err
 			}
@@ -1261,7 +1262,7 @@ func (p *pool) statMany(ctx context.Context, ids []string) (map[string]bool, err
 		sub := remaining[:n]
 		rest := remaining[n:]
 		var stalled bool
-		err := p.withConn(ctx, prio, func(c *Conn) error {
+		err := p.withConn(ctx, slotPrio, func(c *Conn) error {
 			started := time.Now()
 			if c.recoveryProbe != 0 {
 
@@ -1298,8 +1299,8 @@ func (p *pool) statMany(ctx context.Context, ids []string) (map[string]bool, err
 			}
 			// If the server answered at least one pipelined STAT before
 			// stalling or dropping mid-batch, the provider is alive but does
-			// not reliably handle deep STAT pipelines. Preserve the partial
-			// replies, step down to sequential STAT for this provider, and
+			// not reliably handle this STAT pipeline depth. Preserve the partial
+			// replies, lower the depth for this provider, and
 			// finish the remaining IDs on a fresh connection without tripping
 			// the circuit breaker.
 			for k, v := range partial {
@@ -1313,10 +1314,13 @@ func (p *pool) statMany(ctx context.Context, ids []string) (map[string]bool, err
 			}
 			remaining = append(unchecked, rest...)
 			stalled = true
-			nextLimit := stepDownStatPipelineLimit(learned)
+			nextLimit := 1
+			if limit > liveStatPipelineLimit {
+				nextLimit = liveStatPipelineLimit
+			}
 			if p.statPipeLimit.CompareAndSwap(int32(learned), int32(nextLimit)) {
 				p.log.Info("usenet: STAT pipeline stalled mid-batch; stepping down STAT pipeline limit",
-					"from", learned,
+					"from", limit,
 					"to", nextLimit,
 					"received", len(partial),
 					"batch_size", len(sub),
@@ -1327,7 +1331,7 @@ func (p *pool) statMany(ctx context.Context, ids []string) (map[string]bool, err
 		})
 		if err == errRetryStatSequential {
 
-			rtt, err = p.statSequential(ctx, prio, sub, result)
+			rtt, err = p.statSequential(ctx, slotPrio, sub, result)
 		}
 		if err != nil {
 			return nil, err
@@ -1497,7 +1501,6 @@ func (p *pool) failed(err error, reused bool, ctx context.Context) error {
 		// A 430 is a completed command: the connect path works. It must
 		// not clear a cooldown earned by failed BODY commands.
 		p.misses.Add(1)
-		p.brk.commandCompleted()
 		p.brk.connectOK(0)
 	case errors.Is(err, ErrInvalidMessageID), errors.Is(err, core.ErrBudgetExhausted):
 	default:
@@ -1519,13 +1522,9 @@ func (p *pool) failed(err error, reused bool, ctx context.Context) error {
 		if isNetworkError(err) || errors.Is(err, ErrServiceUnavailable) {
 			// The socket was already up. This is not a dial failure, so
 			// idle siblings are paused with it.
-			if isTimeoutError(err) && !errors.Is(err, ErrServiceUnavailable) {
-				// A read timeout trips only after readTimeoutTripCount in a
-				// row (see breaker.readTimeout).
-				if n, tripped := p.brk.readTimeout(err); !tripped && debuggate.Enabled(context.Background(), p.log) {
-					p.log.Debug("usenet: read timeout counted; breaker not tripped yet",
-						"provider", providerLabel(p.cfg), "count", n, "trip_count", readTimeoutTripCount)
-				}
+			var opErr *net.OpError
+			if errors.As(err, &opErr) && opErr.Op == "read" && isTimeoutError(opErr) {
+				p.brk.readTimeout(err)
 			} else {
 				p.brk.commandFailure(err)
 			}

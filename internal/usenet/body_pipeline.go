@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/debuggate"
 	"github.com/braedonsaunders/ether/internal/yenc"
 )
 
@@ -350,9 +351,11 @@ func (p *pool) bodyWorker(prio core.Priority) {
 			p.completeBody(f, nil, err)
 			continue
 		}
-		waitStart := time.Now()
+		waitStart := debuggate.Start(f.ctx, p.log)
 		c, err := p.get(f.ctx, prio)
-		f.poolWait = time.Since(waitStart)
+		if !waitStart.IsZero() {
+			f.poolWait = time.Since(waitStart)
+		}
 		if err != nil {
 			p.completeBody(f, nil, err)
 			continue

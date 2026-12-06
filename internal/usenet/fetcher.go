@@ -546,11 +546,6 @@ func validateArticleSlot(ctx context.Context, part *yenc.Part) error {
 // when the flight completes, so the fetch log can report pool wait.
 type poolWaitKey struct{}
 
-// hedgedKey carries a *atomic.Bool in the context of a live body fetch. The
-// hedge race sets it once a hedge to another provider has started, so the
-// fetch log can say whether its result came from a hedge.
-type hedgedKey struct{}
-
 // bodyOutcome classifies a body fetch's error for the debug log.
 func bodyOutcome(err error) string {
 	switch {
@@ -565,6 +560,29 @@ func bodyOutcome(err error) string {
 	}
 }
 
+// logBodyFetch is called only when debug logging is enabled.
+func (f *Fetcher) logBodyFetch(p *pool, prio core.Priority, part *yenc.Part, wire int64, duration, poolWait time.Duration, hedged bool, err error) {
+	n := f.bodyLogSeq.Add(1)
+	if n%50 != 1 && duration < 500*time.Millisecond {
+		return
+	}
+	var decoded int
+	if part != nil {
+		decoded = len(part.Data)
+	}
+	f.log.Debug("usenet: body fetched",
+		"provider", cmp.Or(p.cfg.Name, p.cfg.ID),
+		"prio", prio,
+		"wire_bytes", wire,
+		"decoded_bytes", decoded,
+		"duration", duration,
+		"pool_wait", poolWait,
+		"hedged", hedged,
+		"outcome", bodyOutcome(err),
+		"sample_seq", n,
+	)
+}
+
 // bodyChain fetches one article through the ordinary coalesced provider
 // chain. serving, when set, tracks the provider currently being asked.
 func (f *Fetcher) bodyChain(ctx context.Context, id string, groups []string, prio core.Priority, serving *atomic.Pointer[pool], progress *core.ArticleProgress) (*yenc.Part, error) {
@@ -575,9 +593,6 @@ func (f *Fetcher) bodyChain(ctx context.Context, id string, groups []string, pri
 	if !metered {
 		req.joinable = func(p *pool) bool { return p.joinable(id, groups, rprio) }
 	}
-	var poolWait time.Duration
-	ctx = context.WithValue(ctx, poolWaitKey{}, &poolWait)
-	hedgedFlag, _ := ctx.Value(hedgedKey{}).(*atomic.Bool)
 	err := f.each(ctx, id, "fetch-body", req, func(ctx context.Context, p *pool) error {
 		if core.IsBackgroundCheck(ctx) {
 			prio = core.PriorityPrefetch
@@ -600,36 +615,27 @@ func (f *Fetcher) bodyChain(ctx context.Context, id string, groups []string, pri
 		if serving != nil {
 			serving.Store(p)
 		}
-		start := time.Now()
+		debug := debuggate.Enabled(ctx, f.log)
+		var start time.Time
+		var poolWait *time.Duration
+		if debug {
+			poolWait = new(time.Duration)
+			ctx = context.WithValue(ctx, poolWaitKey{}, poolWait)
+		}
+		if prio == core.PriorityLive || debug {
+			start = time.Now()
+		}
 		var wire int64
-		poolWait = 0
 		part, wire, e = p.body(ctx, id, groups, prio, progress)
 		settle(wire)
 		if e == nil {
 			e = validateArticleSlot(ctx, part)
 		}
-		d := time.Since(start)
 		if e == nil && prio == core.PriorityLive {
-			p.noteLiveFetch(d)
+			p.noteLiveFetch(time.Since(start))
 		}
-		if debug := debuggate.Enabled(ctx, f.log); debug {
-			if n := f.bodyLogSeq.Add(1); n%50 == 1 || d >= 500*time.Millisecond {
-				var decoded int
-				if part != nil {
-					decoded = len(part.Data)
-				}
-				f.log.Debug("usenet: body fetched",
-					"provider", providerLabel(p.cfg),
-					"prio", prio,
-					"wire_bytes", wire,
-					"decoded_bytes", decoded,
-					"duration", d,
-					"pool_wait", poolWait,
-					"hedged", hedgedFlag != nil && hedgedFlag.Load(),
-					"outcome", bodyOutcome(e),
-					"sample_seq", n,
-				)
-			}
+		if debug {
+			f.logBodyFetch(p, prio, part, wire, time.Since(start), *poolWait, false, e)
 		}
 		return e
 	})
@@ -727,8 +733,8 @@ func (f *Fetcher) Stat(ctx context.Context, messageID string) (bool, error) {
 }
 
 // liveStatFanout is the most connections one live or readahead STAT check
-// spreads over. Each worker pipelines at most liveStatPipelineLimit deep, so
-// 63 IDs finish in about one shallow round trip on a serial provider.
+// spreads over. Each worker sends shallow batches so serial providers can
+// answer several batches concurrently.
 const liveStatFanout = 16
 
 // StatStream checks a set of articles with pipelined STAT, reporting each
@@ -819,22 +825,11 @@ func (f *Fetcher) StatStream(ctx context.Context, messageIDs []string, fn func(i
 		if untrusted {
 			claimedSet = make(map[string]bool)
 		}
-		var workers int
+		workers := max(1, min(liveStatFanout, p.target()-1, len(ids)))
 		if commandPriority(ctx) == core.PriorityPrefetch {
 			pipeLimit := statDepth(core.PriorityPrefetch, int(p.statPipeLimit.Load()))
-			connBudget := p.target()
-			if pm := p.sem.stats().PrefetchMax; pm > 0 {
-				connBudget = min(connBudget, pm)
-			}
-			maxUseful := max(1, (len(ids)+pipeLimit-1)/pipeLimit)
-			workers = max(1, min(connBudget, maxUseful, len(ids)))
-		} else {
-			// Live and readahead checks fan out over the connections that
-			// prefetch is not holding, each at a shallow depth (statDepth),
-			// so a serial provider answers a whole chunk in a few round trips.
-			// One connection stays free for body reads of streams in flight.
-			free := p.target() - p.sem.stats().Prefetching - 1
-			workers = max(1, min(liveStatFanout, free, len(ids)))
+			connBudget := min(p.target(), p.sem.stats().PrefetchMax)
+			workers = max(1, min(connBudget, (len(ids)+pipeLimit-1)/pipeLimit))
 		}
 		chunks := make([][]string, workers)
 		for i, id := range ids {

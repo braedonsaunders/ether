@@ -38,15 +38,16 @@ func TestReadTimeoutOneOrTwoDoNotTrip(t *testing.T) {
 	}
 }
 
-func TestReadTimeoutThreeInWindowTrips(t *testing.T) {
+func TestThreeConsecutiveReadTimeoutsTripEvenWhenSlow(t *testing.T) {
 	clock := time.Unix(1_800_000_000, 0)
 	p := newReadTimeoutPool(&clock)
-	for i := 0; i < readTimeoutTripCount; i++ {
+	for range 2 {
 		p.failed(readTimeoutErr(), false, context.Background())
-		clock = clock.Add(5 * time.Second)
+		clock = clock.Add(time.Minute)
 	}
+	p.failed(readTimeoutErr(), false, context.Background())
 	if st := stateOf(p); st != StateBackoff {
-		t.Fatalf("after %d read timeouts in window state = %q, want %q", readTimeoutTripCount, st, StateBackoff)
+		t.Fatalf("after three read timeouts state = %q, want %q", st, StateBackoff)
 	}
 }
 
@@ -68,21 +69,17 @@ func TestReadTimeoutSuccessResetsStreak(t *testing.T) {
 	if st := stateOf(p); st != StateOK {
 		t.Fatalf("two timeouts after a 430 state = %q, want %q", st, StateOK)
 	}
+	// A successful STAT (present or absent) also proves the command path.
+	p.brk.connectOK(0)
+	for range 2 {
+		p.failed(readTimeoutErr(), false, context.Background())
+	}
+	if st := stateOf(p); st != StateOK {
+		t.Fatalf("two timeouts after a STAT reply state = %q, want %q", st, StateOK)
+	}
 	p.failed(readTimeoutErr(), false, context.Background())
 	if st := stateOf(p); st != StateBackoff {
 		t.Fatalf("third consecutive timeout state = %q, want %q", st, StateBackoff)
-	}
-}
-
-func TestReadTimeoutSpreadBeyondWindowDoesNotTrip(t *testing.T) {
-	clock := time.Unix(1_800_000_000, 0)
-	p := newReadTimeoutPool(&clock)
-	for i := 0; i < readTimeoutTripCount; i++ {
-		p.failed(readTimeoutErr(), false, context.Background())
-		clock = clock.Add(readTimeoutTripWindow - 10*time.Second)
-	}
-	if st := stateOf(p); st != StateOK {
-		t.Fatalf("timeouts spread beyond the window state = %q, want %q", st, StateOK)
 	}
 }
 
@@ -100,10 +97,10 @@ func TestConnectFailureStillTripsAsBefore(t *testing.T) {
 	}
 }
 
-func TestNonTimeoutCommandFailureStillTripsAsBefore(t *testing.T) {
+func TestWriteTimeoutAndOtherCommandFailureStillTripAsBefore(t *testing.T) {
 	clock := time.Unix(1_800_000_000, 0)
 	p := newReadTimeoutPool(&clock)
-	p.failed(io.ErrUnexpectedEOF, false, context.Background())
+	p.failed(&net.OpError{Op: "write", Net: "tcp", Err: os.ErrDeadlineExceeded}, false, context.Background())
 	p.failed(io.ErrUnexpectedEOF, false, context.Background())
 	if st := stateOf(p); st != StateBackoff {
 		t.Fatalf("two command failures state = %q, want %q", st, StateBackoff)
