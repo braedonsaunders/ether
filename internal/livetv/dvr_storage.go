@@ -152,3 +152,54 @@ func (d *dvrRuntime) diskFull(ctx context.Context) bool {
 	sp, err := d.cleanStorage(ctx, 0)
 	return err == nil && sp.FreeKnown && sp.Free < dvrDiskFloor
 }
+
+// applyRuleRetention deletes the recordings one rule's keep policy no longer
+// keeps, reading that rule's recordings only.
+func (d *dvrRuntime) applyRuleRetention(ctx context.Context, rule dvr.Rule) error {
+	switch rule.Keep.Mode {
+	case dvr.KeepLatest, dvr.KeepDays, dvr.KeepUntilWatched:
+	default:
+		// "all" and "until space is needed" never expire a recording.
+		return nil
+	}
+	recs, err := d.store.RuleRecordings(ctx, rule.ID)
+	if err != nil {
+		return err
+	}
+	expired, _ := dvr.Retention(recs, map[string]dvr.Rule{rule.ID: rule}, d.watched, d.s.o.Now())
+	dir := d.settings().Dir
+	for _, r := range expired {
+		if err := d.removeRecording(ctx, dir, r, "its rule no longer keeps it"); err != nil && ctx.Err() != nil {
+			return ctx.Err()
+		}
+	}
+	return nil
+}
+
+// sweepStorage is the periodic retention pass. Only rules whose keep policy
+// depends on time (a day count, or until watched) are read, each by its own
+// recordings; "keep the latest N" applies when a recording finishes or the
+// rule changes. The recordings folder is read in full only when space is
+// actually short, from the SQL totals.
+func (d *dvrRuntime) sweepStorage(ctx context.Context) error {
+	rules, err := d.store.Rules(ctx, 0)
+	if err != nil {
+		return err
+	}
+	for _, rule := range rules {
+		if rule.Keep.Mode != dvr.KeepDays && rule.Keep.Mode != dvr.KeepUntilWatched {
+			continue
+		}
+		if err := d.applyRuleRetention(ctx, rule); err != nil {
+			return err
+		}
+	}
+	totals, err := d.store.Totals(ctx, 0)
+	if err != nil {
+		return err
+	}
+	if d.diskSpace(d.settings(), totals.Bytes).short(0) {
+		_, err = d.cleanStorage(ctx, 0)
+	}
+	return err
+}

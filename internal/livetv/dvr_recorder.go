@@ -368,6 +368,14 @@ func (r *dvrRecorder) finish(ctx context.Context, rec dvr.Recording, prog dvrPro
 	}
 	log.Info("dvr recording finished", "status", status, "bytes", prog.bytes, "gaps", prog.gaps, "path", rec.Path)
 	r.d.recordingsChanged()
+	// A new recording is what makes "keep the latest N" drop an older one.
+	if rec.RuleID != "" {
+		if rule, err := r.d.store.Rule(ctx, rec.RuleID); err == nil {
+			if err := r.d.applyRuleRetention(ctx, rule); err != nil && ctx.Err() == nil {
+				log.Warn("dvr retention failed", "rule", rule.ID, "error", err)
+			}
+		}
+	}
 }
 
 // finishInterrupted closes a job left recording by a process that stopped

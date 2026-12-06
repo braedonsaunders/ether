@@ -105,6 +105,33 @@ type RecordingPage struct {
 	Next  string      `json:"next,omitempty"`
 }
 
+// RuleRecordings are the recordings one rule made, newest first, read by
+// the (rule_id, created_ms) index. Retention applies a rule's keep policy to
+// these alone, so a large recordings folder is never read in full for it.
+func (s *Store) RuleRecordings(ctx context.Context, ruleID string) ([]Recording, error) {
+	if ruleID == "" {
+		return []Recording{}, nil
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT data FROM livetv_dvr_recordings WHERE rule_id=? ORDER BY created_ms DESC, id`, ruleID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []Recording{}
+	for rows.Next() {
+		var data string
+		if err := rows.Scan(&data); err != nil {
+			return nil, err
+		}
+		var r Recording
+		if err := json.Unmarshal([]byte(data), &r); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
 // RecordingsPage lists a page of a user's recordings (all users for 0),
 // newest first, after cursor (from a previous page's Next). It reads only
 // the rows of that page, using the (created_ms, id) index.

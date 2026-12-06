@@ -139,6 +139,10 @@ func (s *Service) dvrRoutes(r chi.Router) {
 		err = d.store.SaveRule(r.Context(), &rule)
 		if err == nil {
 			d.Replan()
+			// A lower keep count or day limit applies at once, to this rule.
+			if err := d.applyRuleRetention(r.Context(), rule); err != nil {
+				s.logger().Warn("dvr retention failed", "rule", rule.ID, "error", err)
+			}
 		}
 		ownerResult(w, rule, err)
 	}))

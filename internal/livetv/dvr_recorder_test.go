@@ -421,3 +421,95 @@ func TestDVRCleanStorageAppliesRuleRetention(t *testing.T) {
 		t.Fatalf("totals = %+v, %v", totals, err)
 	}
 }
+
+// dvrRetentionFixture saves one rule with n recordings, an hour apart and the
+// newest first, and returns their paths in that order.
+func dvrRetentionFixture(t *testing.T, s *Service, dir string, keep dvr.Keep, n int) (dvr.Rule, []string) {
+	t.Helper()
+	rule := dvr.Rule{UserID: 1, Title: "Show " + string(keep.Mode), SlotMinute: -1, Enabled: true, Keep: keep}
+	if err := s.recorder.store.SaveRule(t.Context(), &rule); err != nil {
+		t.Fatal(err)
+	}
+	var paths []string
+	for i := range n {
+		name := fmt.Sprintf("%s-%d", keep.Mode, i)
+		path := filepath.Join(dir, "TV", string(keep.Mode), name+".ts")
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		rec := dvr.Recording{UserID: 1, JobID: name, RuleID: rule.ID, MatchKey: name, Path: path, Status: dvr.JobCompleted, SizeBytes: 1, Created: time.Now().Add(-time.Duration(i+1) * 72 * time.Hour)}
+		if err := s.recorder.store.SaveRecording(t.Context(), &rec); err != nil {
+			t.Fatal(err)
+		}
+		paths = append(paths, path)
+	}
+	return rule, paths
+}
+
+func dvrExists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
+}
+
+// The periodic pass reads only rules whose keep policy depends on time.
+// "Keep the latest N" waits for a new recording or a rule change, which
+// then apply to that rule alone.
+func TestDVRSweepStorageIsPerRule(t *testing.T) {
+	dir := t.TempDir()
+	s := testService(t, Options{DVR: func() DVRSettings { return DVRSettings{Dir: dir} }})
+	free := int64(1 << 40)
+	old := dvrDiskUsage
+	dvrDiskUsage = func(string) (int64, int64, error) { return free, free, nil }
+	t.Cleanup(func() { dvrDiskUsage = old })
+
+	_, days := dvrRetentionFixture(t, s, dir, dvr.Keep{Mode: dvr.KeepDays, N: 5}, 3)
+	latest, newest := dvrRetentionFixture(t, s, dir, dvr.Keep{Mode: dvr.KeepLatest, N: 1}, 3)
+	_, all := dvrRetentionFixture(t, s, dir, dvr.Keep{Mode: dvr.KeepAll}, 2)
+
+	if err := s.recorder.sweepStorage(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	// Recordings are 3, 6 and 9 days old: a 5-day rule keeps only the first.
+	if !dvrExists(days[0]) || dvrExists(days[1]) || dvrExists(days[2]) {
+		t.Fatalf("day rule after sweep: %v %v %v", dvrExists(days[0]), dvrExists(days[1]), dvrExists(days[2]))
+	}
+	for _, p := range append(append([]string{}, newest...), all...) {
+		if !dvrExists(p) {
+			t.Fatalf("sweep touched a count or keep-all rule: %s", p)
+		}
+	}
+
+	if err := s.recorder.applyRuleRetention(t.Context(), latest); err != nil {
+		t.Fatal(err)
+	}
+	if !dvrExists(newest[0]) || dvrExists(newest[1]) || dvrExists(newest[2]) {
+		t.Fatalf("keep-latest rule: %v %v %v", dvrExists(newest[0]), dvrExists(newest[1]), dvrExists(newest[2]))
+	}
+	for _, p := range all {
+		if !dvrExists(p) {
+			t.Fatalf("one rule's retention removed another rule's recording: %s", p)
+		}
+	}
+}
+
+func TestDVRRuleRecordingsReadsOneRule(t *testing.T) {
+	dir := t.TempDir()
+	s := testService(t, Options{DVR: func() DVRSettings { return DVRSettings{Dir: dir} }})
+	a, _ := dvrRetentionFixture(t, s, dir, dvr.Keep{Mode: dvr.KeepAll}, 2)
+	dvrRetentionFixture(t, s, dir, dvr.Keep{Mode: dvr.KeepDays, N: 1}, 3)
+	recs, err := s.recorder.store.RuleRecordings(t.Context(), a.ID)
+	if err != nil || len(recs) != 2 || !recs[0].Created.After(recs[1].Created) {
+		t.Fatalf("rule recordings = %d, %v", len(recs), err)
+	}
+	for _, r := range recs {
+		if r.RuleID != a.ID {
+			t.Fatalf("another rule's recording: %+v", r)
+		}
+	}
+	if none, err := s.recorder.store.RuleRecordings(t.Context(), ""); err != nil || len(none) != 0 {
+		t.Fatalf("one-offs listed for an empty rule id: %d %v", len(none), err)
+	}
+}

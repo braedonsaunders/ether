@@ -137,7 +137,7 @@ func (s *Service) dvrLoop() {
 		if now.Sub(cleaned) >= dvrStorageEvery {
 			cleaned = now
 			steps("dvrStorage", func() {
-				if _, err := d.cleanStorage(ctx, 0); err != nil && ctx.Err() == nil {
+				if err := d.sweepStorage(ctx); err != nil && ctx.Err() == nil {
 					s.logger().Warn("dvr storage check failed", "error", err)
 				}
 			})
