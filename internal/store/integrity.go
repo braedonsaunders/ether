@@ -145,5 +145,6 @@ func sqliteFileURI(path string) string {
 	if len(path) >= 2 && path[1] == ':' && 'a' <= path[0]|0x20 && path[0]|0x20 <= 'z' {
 		path = "/" + strings.ReplaceAll(path, `\`, "/")
 	}
-	return (&url.URL{Scheme: "file", Path: path}).String()
+	// A relative file URI must not acquire an authority from URL.String.
+	return (&url.URL{Scheme: "file", Path: path, OmitHost: !strings.HasPrefix(path, "/")}).String()
 }

@@ -51,3 +51,10 @@ func TestSQLiteHealthReadsPastHeldWriter(t *testing.T) {
 		t.Fatalf("stalled reader missing from health: %+v", h)
 	}
 }
+
+func TestSQLiteFileURIRelativePath(t *testing.T) {
+	const want = "file:config%20%3F/ether.db"
+	if got := sqliteFileURI("config ?/ether.db"); got != want {
+		t.Fatalf("relative SQLite URI = %q, want %q", got, want)
+	}
+}
