@@ -194,7 +194,7 @@ func (a *App) buildSources(ctx context.Context, cfg config.Config) error {
 	}
 	ss.SetUsenetReady(usenetReady)
 	eng := ss.WrapEngine(a.engine)
-	a.media = debrid.NewEngine(a.debrid, debrid.EngineOptions{Inner: eng, Health: eng, Cache: a.cache, Logger: log.With("component", "debrid")})
+	a.media = debrid.NewEngine(a.debrid, debrid.EngineOptions{Inner: eng, Health: eng, Cache: a.cache, MemoryCache: a.memoryCache, Logger: log.With("component", "debrid")})
 	a.closers = append(a.closers, func() { a.media.Close() })
 	a.sources = debrid.NewIndexer(&livetv.VODIndexer{Inner: ss, Service: func() *livetv.Service { return a.livetv }}, a.debrid)
 	a.sources.SetPackNamer(a.engine)

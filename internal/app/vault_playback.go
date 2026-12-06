@@ -22,6 +22,7 @@ const vaultStreamPrefix = "vault-record:"
 
 func (a *App) vaultStreamOptions(cfg config.Config) stream.Options {
 	o := stream.OptionsFromConfig(cfg)
+	o.MemoryCache = a.memoryCache
 	cacheDir := filepath.Join(a.opts.DataDir, "cache")
 	if a.cache != nil {
 		cacheDir = a.cache.Directory()

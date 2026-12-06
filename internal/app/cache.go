@@ -52,6 +52,7 @@ func (a *App) adoptMountedCache(cfg config.Config) config.Config {
 }
 
 func (a *App) configureCache(c config.Cache) {
+	a.memoryCache.SetBudget(c.MemoryBytes)
 	// Keep the active backend and its policy together until the node restarts.
 	if a.cache.Directory() != c.Dir || a.cache.Shared() != (c.Storage == "shared") {
 		return
@@ -79,7 +80,7 @@ func (a *App) cacheHandler() http.Handler {
 			cacheConflict(w)
 			return
 		}
-		var freed int64
+		freed := a.memoryCache.Clear()
 		complete := true
 		pins := a.cache.Pins()
 		for _, release := range a.cache.Releases() {
@@ -263,7 +264,7 @@ func (a *App) cacheHandler() http.Handler {
 			}
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{"files": files, "policy": a.runningCacheConfig(), "shared": a.cache.Shared(), "clustered": a.clustered(), "storageError": a.cache.StorageError(), "restartRequired": a.cacheRestartRequired(), "used": used, "budget": budget, "directory": a.cache.Directory(), "protectedBytes": pinnedBytes, "releases": releases, "metrics": a.cache.Metrics(), "prefetch": a.prefetch.Stats(), "preload": preload})
+		_ = json.NewEncoder(w).Encode(map[string]any{"files": files, "policy": a.runningCacheConfig(), "shared": a.cache.Shared(), "clustered": a.clustered(), "storageError": a.cache.StorageError(), "restartRequired": a.cacheRestartRequired(), "used": used, "budget": budget, "memory": a.memoryCache.Stats(), "directory": a.cache.Directory(), "protectedBytes": pinnedBytes, "releases": releases, "metrics": a.cache.Metrics(), "prefetch": a.prefetch.Stats(), "preload": preload})
 	})
 	mux.HandleFunc("POST /warm", func(w http.ResponseWriter, r *http.Request) {
 		if !a.cfg.OperatorPolicy().AdmitHTTP(w, operatorpolicy.PersistentCache) {

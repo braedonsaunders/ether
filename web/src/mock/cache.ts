@@ -211,6 +211,8 @@ export function createCacheMock(
     includeFiles = false,
   ) => {
     if (seg[0] !== "cache") return undefined;
+    const requestedBytes = cfg.cache.memoryBytes ?? 0;
+    const limitBytes = Math.min(requestedBytes, 4 * GiB);
     if (method === "GET" && seg.length === 1)
       return {
         status: 200,
@@ -223,6 +225,7 @@ export function createCacheMock(
             files.reduce((sum, f) => sum + f.size, 0),
           ...(includeFiles ? { files } : {}),
           budget: cfg.cache.budgetBytes,
+          memory: { requestedBytes, limitBytes, usedBytes: Math.floor(limitBytes / 3) },
           directory: cfg.cache.dir,
           protectedBytes: releases
             .filter((r) => r.Pins?.length)

@@ -170,7 +170,7 @@ function warmingRuleLabel(
         policy?.mode === "adaptive"
           ? t("Adaptive repeat-watch retention")
           : policy?.mode === "off"
-            ? t("Pass-through stream")
+            ? t("No disk cache")
             : t("On-demand stream retention");
       break;
   }

@@ -610,7 +610,8 @@ func (ix Indexer) IsAddon() bool { return ix.Kind == IndexerKindAddon }
 func (ix Indexer) UsesBackend() bool { return ix.IsBuiltin() || ix.IsStremio() || ix.IsAddon() }
 
 type Cache struct {
-	Storage string `json:"storage,omitempty"` // local (default) or shared; restart required
+	MemoryBytes int64  `json:"memoryBytes,omitempty"` // optional in-process playback retention
+	Storage     string `json:"storage,omitempty"`     // local (default) or shared; restart required
 
 	PreloadEnabled         bool   `json:"preloadEnabled,omitempty"`
 	PreloadBudgetBytes     int64  `json:"preloadBudgetBytes,omitempty"`
@@ -1870,7 +1871,7 @@ func (c Cache) PlaybackReadAhead() time.Duration {
 func (c Config) EffectiveCache() Cache {
 	if c.Cache.Storage == "shared" && c.SharedCache != nil {
 		p := *c.SharedCache
-		p.Dir, p.Storage = c.Cache.Dir, "shared"
+		p.Dir, p.Storage, p.MemoryBytes = c.Cache.Dir, "shared", c.Cache.MemoryBytes
 		return p
 	}
 	return c.Cache
@@ -1880,7 +1881,7 @@ func (c Config) EffectiveCache() Cache {
 func (c *Config) SetCachePolicy(p Cache) {
 	c.Cache = p
 	if p.Storage == "shared" {
-		p.Dir, p.Storage = "", ""
+		p.Dir, p.Storage, p.MemoryBytes = "", "", 0
 		c.SharedCache = &p
 	}
 }

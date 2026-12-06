@@ -94,7 +94,7 @@ describe("Cache management", () => {
     expect(
       within(dialog).queryByRole("switch", { name: "Warm detail pages" }),
     ).not.toBeInTheDocument();
-    await pickToolbarOption("Retention strategy", "No persistent media");
+    await pickToolbarOption("Retention strategy", "No disk cache");
     fireEvent.click(screen.getByRole("button", { name: "Save policy" }));
     await waitFor(() => expect(fake.state.config.cache.mode).toBe("off"));
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
@@ -110,7 +110,7 @@ describe("Cache management", () => {
     fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
     await waitFor(() => expect(fake.state.config.cache.playbackReadAheadMinutes).toBe(10));
     fireEvent.click(await screen.findByRole("button", { name: "Edit policy" }, WAIT));
-    await pickToolbarOption("Retention strategy", "No persistent media");
+    await pickToolbarOption("Retention strategy", "No disk cache");
     fireEvent.click(screen.getByRole("button", { name: "Save policy" }));
     await waitFor(() => expect(fake.state.config.cache.mode).toBe("off"));
     expect(screen.getByRole("button", { name: "Read ahead while playing" })).toBeDisabled();
@@ -372,7 +372,7 @@ describe("Cache management", () => {
     expect(await screen.findByText("Playback readiness")).toBeInTheDocument();
     expect(screen.queryByLabelText("Search cached media")).not.toBeInTheDocument();
   });
-  it("styles Clear cache as outline and points Media disk budget to Back to presets → Pass-through", async () => {
+  it("styles Clear cache as outline and points Media disk budget to Back to presets → No disk cache", async () => {
     renderApp("/cache");
     const clearBtn = await screen.findByRole("button", { name: "Clear cache" }, WAIT);
     const editBtn = screen.getByRole("button", { name: "Edit policy" });
@@ -383,9 +383,7 @@ describe("Cache management", () => {
     fireEvent.click(editBtn);
     const dialog = await screen.findByRole("dialog", { name: "Edit cache policy" }, WAIT);
     expect(
-      within(dialog).getByText(
-        /Use Back to presets and choose Pass-through to turn disk caching off/,
-      ),
+      within(dialog).getByText(/Choose No disk cache under Back to presets to turn it off/),
     ).toBeInTheDocument();
   });
   it("hides raw SHA1 keys behind a compact copyable drawer field and merges live playback pills", async () => {

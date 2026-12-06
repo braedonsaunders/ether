@@ -990,6 +990,9 @@ func (v *validator) cache(section string, c config.Cache) {
 	if strings.TrimSpace(c.Dir) == "" {
 		v.add(section+".dir", "is required")
 	}
+	if c.MemoryBytes < 0 {
+		v.add(section+".memoryBytes", "must be >= 0")
+	}
 	if c.BudgetBytes < 0 {
 		v.add(section+".budgetBytes", "must be >= 0")
 	}

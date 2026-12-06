@@ -9,6 +9,8 @@ import (
 	"os"
 	"path/filepath"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/ramcache"
 )
 
 // HasBufferedPosition reports whether a seek can reuse an already published segment.
@@ -1013,13 +1015,24 @@ func (s *Session) serveFiles(w http.ResponseWriter, r *http.Request, paths []str
 	var buf bytes.Buffer
 	var mod time.Time
 	for _, p := range paths {
-		b, err := os.ReadFile(p)
+		f, err := os.Open(p)
 		if err != nil {
 			return false
 		}
-		buf.Write(b)
-		if st, err := os.Stat(p); err == nil && st.ModTime().After(mod) {
-			mod = st.ModTime()
+		st, err := f.Stat()
+		if err == nil {
+			if data := s.cachedOutput(f, st); data != nil {
+				buf.Write(data)
+			} else {
+				_, err = buf.ReadFrom(f)
+			}
+			if st.ModTime().After(mod) {
+				mod = st.ModTime()
+			}
+		}
+		_ = f.Close()
+		if err != nil {
+			return false
 		}
 	}
 	work[0].finish() // all files are closed; the response now uses memory
@@ -1209,8 +1222,29 @@ func (s *Session) serveOpened(w http.ResponseWriter, r *http.Request, f *os.File
 	}
 	armSegmentDeadline(w)
 	var content io.ReadSeeker = f
+	if r.Method != http.MethodHead {
+		if data := s.cachedOutput(f, st); data != nil {
+			content = bytes.NewReader(data)
+		}
+	}
 	s.serveCounted(w, r, name, st.ModTime(), content, t, n)
 	return true
+}
+
+// cachedOutput retains completed muxer files for repeated reads. FFmpeg still
+// publishes to the session's run directory, which also backs cache misses.
+func (s *Session) cachedOutput(f *os.File, st os.FileInfo) []byte {
+	// Very large responses can stream from the file without first buffering
+	// their entire contents and competing with source reads.
+	if st.Size() > 16<<20 {
+		return nil
+	}
+	key := ramcache.Key{Kind: ramcache.Transcode, ID: f.Name(), Index: st.ModTime().UnixNano()}
+	binary.LittleEndian.PutUint64(key.Tag[:], uint64(st.Size()))
+	return s.m.opts.memoryCache.Load(key, st.Size(), func(b []byte) error {
+		_, err := f.ReadAt(b, 0)
+		return err
+	})
 }
 
 // segmentWriteTimeout bounds delivering one finished segment. Servers have

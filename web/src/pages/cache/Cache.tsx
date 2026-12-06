@@ -149,6 +149,7 @@ export type CacheSnapshot = {
   preload: PreloadStatus;
   used: number;
   budget: number;
+  memory?: { requestedBytes: number; limitBytes: number; usedBytes: number };
   directory: string;
   protectedBytes: number;
   releases: Release[];
@@ -373,11 +374,11 @@ export default function Cache() {
   const savedPreset = CACHE_PRESETS.find((p) => p.key === matched);
   const policyName =
     saved.mode === "off" || matched === "pass-through"
-      ? t("Pass-through")
+      ? t("No disk cache")
       : savedPreset?.name || t("Custom policy");
   const activePolicyName = snap?.policy
     ? snap.policy.mode === "off"
-      ? t("Pass-through")
+      ? t("No disk cache")
       : (CACHE_PRESETS.find((p) => p.key === cachePresetKey(snap.policy!))?.name ??
         t("Custom policy"))
     : policyName;
@@ -505,6 +506,14 @@ export default function Cache() {
                 policy={snap?.policy ?? saved}
                 name={activePolicyName}
                 freeBytes={disk.data?.freeBytes}
+                memoryBytes={saved.memoryBytes ?? 0}
+                memoryLocked={Boolean(
+                  boot.locked?.some((path) => path === "cache" || path === "cache.memoryBytes"),
+                )}
+                onMemorySaved={async () => {
+                  await config.reload();
+                  await live.reload();
+                }}
                 busy={busy !== null}
                 onProfile={
                   policyEditable
@@ -1485,7 +1494,7 @@ export default function Cache() {
                 description={
                   <>
                     {t(
-                      "Zero means unlimited, not disabled. Use Back to presets and choose Pass-through to turn disk caching off.",
+                      "A disk budget of 0 allows unlimited space. Choose No disk cache under Back to presets to turn it off.",
                     )}
                     {disk.data && draft.dir === activeDirectory && (
                       <span className="mt-1.5 flex items-center gap-1.5 text-xs text-fg-muted">
@@ -1589,7 +1598,7 @@ export default function Cache() {
                     searchable={false}
                     className="h-9 min-w-48 justify-between px-3"
                     options={[
-                      { value: "off", label: t("No persistent media") },
+                      { value: "off", label: t("No disk cache") },
                       { value: "demand", label: t("Keep what is streamed") },
                       { value: "adaptive", label: t("Favour repeat watches") },
                     ]}

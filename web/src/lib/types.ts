@@ -589,6 +589,7 @@ export interface EtherConfig {
     inProgressPinMaxAge?: string;
     dir: string;
     budgetBytes: number;
+    memoryBytes?: number;
     libraryBudgetBytes?: number;
     prefetchNextEpisode: boolean;
     prefetchBytes: number;

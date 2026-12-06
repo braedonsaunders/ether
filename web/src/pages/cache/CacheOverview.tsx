@@ -9,12 +9,16 @@ import { causeLabel, pinLabel } from "./reasons";
 import { useAsync } from "../../lib/hooks";
 import { apiFetch } from "../../lib/api";
 import { Kpi } from "../../components/Kpi";
+import { MemoryCacheSettings } from "./MemoryCacheSettings";
 
 export function CacheOverview({
   snapshot: s,
   policy: p,
   name,
   freeBytes,
+  memoryBytes,
+  memoryLocked,
+  onMemorySaved,
   busy,
   onProfile,
   onPreloading,
@@ -25,6 +29,9 @@ export function CacheOverview({
   policy: EtherConfig["cache"];
   name: string;
   freeBytes?: number;
+  memoryBytes: number;
+  memoryLocked: boolean;
+  onMemorySaved: () => Promise<void>;
   busy: boolean;
   onProfile?: () => void;
   onPreloading?: () => void;
@@ -66,7 +73,7 @@ export function CacheOverview({
       <div className="grid shrink-0 grid-cols-2 gap-3 lg:grid-cols-5">
         {[
           [
-            t("Retained"),
+            t("On disk"),
             s ? formatBytes(used) : "—",
             s?.shared
               ? s.clustered
@@ -190,7 +197,7 @@ export function CacheOverview({
                 <p className="text-xs text-fg-muted">{t("Media budget")}</p>
                 <p className="font-semibold">
                   {p.mode === "off"
-                    ? t("Pass-through")
+                    ? t("No disk cache")
                     : budget
                       ? formatBytes(budget)
                       : t("Unlimited")}
@@ -204,6 +211,12 @@ export function CacheOverview({
               </div>
             </div>
           </div>
+          <MemoryCacheSettings
+            memory={s?.memory}
+            savedBytes={memoryBytes}
+            locked={memoryLocked}
+            onSaved={onMemorySaved}
+          />
           <div className="space-y-2 border-t border-border pt-4">
             <div className="flex h-2 overflow-hidden rounded-full bg-primary/10" aria-hidden="true">
               <span
@@ -319,7 +332,7 @@ export function CacheOverview({
             <p className="text-lg font-semibold">{name}</p>
             <p className="mt-1 text-xs text-fg-muted">
               {p.mode === "off"
-                ? t("No persistent media")
+                ? t("No disk cache")
                 : p.mode === "adaptive"
                   ? t("Adaptive retention")
                   : t("Keep recently streamed media")}

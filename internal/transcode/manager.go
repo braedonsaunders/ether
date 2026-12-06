@@ -27,6 +27,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/events"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/subtext"
+	"github.com/braedonsaunders/ether/internal/ramcache"
 )
 
 // ErrTooManyTranscodes is returned by StartHLS when config MaxTranscodes
@@ -44,6 +45,7 @@ var ErrImageSubtitle = errors.New("transcode: bitmap subtitles cannot be convert
 type Option func(*options)
 
 type options struct {
+	memoryCache                       *ramcache.Cache
 	cpuLoad                           func() float64
 	decodeDB                          *sql.DB
 	capabilityNode, capabilityVersion string
@@ -165,6 +167,11 @@ func WithoutHWDetection() Option { return func(o *options) { o.detectHW = false 
 
 // WithIdleTimeout sets how long an unrequested session lives (default 2m).
 func WithIdleTimeout(d time.Duration) Option { return func(o *options) { o.idleTimeout = d } }
+
+// WithMemoryCache retains completed muxer output for repeated playback reads.
+func WithMemoryCache(cache *ramcache.Cache) Option {
+	return func(o *options) { o.memoryCache = cache }
+}
 
 // WithPauseRetention sets how long a paused session is kept before closing
 // and the fallback write timeout for progressive HTTP streams. Zero uses

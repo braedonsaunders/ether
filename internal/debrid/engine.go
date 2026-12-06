@@ -24,6 +24,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/httpclient"
 	"github.com/braedonsaunders/ether/internal/lru"
 	"github.com/braedonsaunders/ether/internal/nzb"
+	"github.com/braedonsaunders/ether/internal/ramcache"
 	"github.com/braedonsaunders/ether/internal/retryafter"
 )
 
@@ -71,7 +72,8 @@ type EngineOptions struct {
 	// core.HealthChecker.
 	Health core.HealthChecker
 	// Cache stores fetched blocks on disk (nil keeps them in memory only).
-	Cache core.SegmentCache
+	Cache       core.SegmentCache
+	MemoryCache *ramcache.Cache
 	// HTTPClient and HedgeClient read media; they must use separate
 	// connection pools so a hedged request opens a fresh connection.
 	HTTPClient  *http.Client
@@ -88,17 +90,18 @@ type EngineOptions struct {
 // Engine implements core.Engine and core.HealthChecker: debrid payloads
 // are served from HTTPS range requests; anything else goes to Inner.
 type Engine struct {
-	svc   *Service
-	inner core.Engine
-	inHC  core.HealthChecker
-	cache core.SegmentCache
-	hc    *http.Client
-	hedge *http.Client
-	log   *slog.Logger
-	now   func() time.Time
-	delay time.Duration
-	block int64
-	stall time.Duration // bodyStallTimeout; tests shorten it
+	svc         *Service
+	inner       core.Engine
+	inHC        core.HealthChecker
+	cache       core.SegmentCache
+	memoryCache *ramcache.Cache
+	hc          *http.Client
+	hedge       *http.Client
+	log         *slog.Logger
+	now         func() time.Time
+	delay       time.Duration
+	block       int64
+	stall       time.Duration // bodyStallTimeout; tests shorten it
 
 	historyMu sync.Mutex
 	history   *lru.Cache[historyKey, []byte] // pass-through only
@@ -214,7 +217,7 @@ func streamingTransport(limit *connCap, cap egress.Capability) *http.Transport {
 
 // NewEngine wraps inner with debrid streaming.
 func NewEngine(svc *Service, opts EngineOptions) *Engine {
-	e := &Engine{svc: svc, inner: opts.Inner, inHC: opts.Health, cache: opts.Cache, hc: opts.HTTPClient, hedge: opts.HedgeClient,
+	e := &Engine{svc: svc, inner: opts.Inner, inHC: opts.Health, cache: opts.Cache, memoryCache: opts.MemoryCache, hc: opts.HTTPClient, hedge: opts.HedgeClient,
 		log: opts.Logger, now: opts.Now, delay: opts.HedgeDelay, block: opts.BlockSize, stall: bodyStallTimeout, files: map[string]*remoteFile{}}
 	if e.inHC == nil {
 		e.inHC, _ = opts.Inner.(core.HealthChecker)
@@ -1226,7 +1229,19 @@ func (f *remoteFile) memGetLocked(idx int64) []byte {
 	if data, ok := f.mem.Get(idx); ok {
 		return data
 	}
+	if data := f.cacheBlock(idx); data != nil {
+		return data
+	}
 	return f.historyBlock(idx)
+}
+
+func (f *remoteFile) memoryKey(idx int64) ramcache.Key {
+	return ramcache.Key{Kind: ramcache.Debrid, ID: f.id, Tag: f.tag, Index: idx}
+}
+
+func (f *remoteFile) cacheBlock(idx int64) []byte {
+	data, _ := f.e.memoryCache.Get(f.memoryKey(idx)).([]byte)
+	return data
 }
 
 func (f *remoteFile) pinnedBlock(idx int64) bool {
@@ -1237,6 +1252,7 @@ func (f *remoteFile) pinnedBlock(idx int64) bool {
 func (f *remoteFile) memPutLocked(idx int64, data []byte) {
 	// Cache only completed blocks. Failed/cancelled flights never publish here.
 	// The remoteFile key and tag bind these bytes to one release and file.
+	f.e.memoryCache.Put(f.memoryKey(idx), data, int64(cap(data)))
 	if f.pinnedBlock(idx) {
 		if f.edges == nil {
 			f.edges = make(map[int64][]byte)
@@ -1256,7 +1272,7 @@ func (f *remoteFile) dropMemory() {
 
 // present reports whether a block needs no fetch.
 func (f *remoteFile) presentLocked(idx int64) bool {
-	if f.edges[idx] != nil || f.mem.Contains(idx) || f.historyBlock(idx) != nil {
+	if f.edges[idx] != nil || f.mem.Contains(idx) || f.cacheBlock(idx) != nil || f.historyBlock(idx) != nil {
 		return true
 	}
 	if _, ok := f.flights[idx]; ok {

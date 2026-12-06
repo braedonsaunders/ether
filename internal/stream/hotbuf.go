@@ -3,6 +3,8 @@ package stream
 import (
 	"container/list"
 	"sync"
+
+	"github.com/braedonsaunders/ether/internal/ramcache"
 )
 
 // segKey identifies a decoded segment in memory: the release state (by NZB
@@ -31,12 +33,13 @@ func (s *segData) end() int64 { return s.begin + int64(len(s.data)) }
 // source of an Engine. A repaired span is stored under each slot it covers;
 // its bytes are charged once, while any of those keys holds it.
 type hotBuffer struct {
-	mu    sync.Mutex
-	limit int64
-	used  int64
-	ll    *list.List
-	items map[segKey]*list.Element
-	refs  map[*segData]int
+	extended *ramcache.Cache
+	mu       sync.Mutex
+	limit    int64
+	used     int64
+	ll       *list.List
+	items    map[segKey]*list.Element
+	refs     map[*segData]int
 }
 
 type hotEntry struct {
@@ -48,12 +51,17 @@ func newHotBuffer(limit int64) *hotBuffer {
 	return &hotBuffer{limit: limit, ll: list.New(), items: map[segKey]*list.Element{}, refs: map[*segData]int{}}
 }
 
+func (k segKey) memoryKey() ramcache.Key {
+	return ramcache.Key{Kind: ramcache.Usenet, ID: k.rel, Index: int64(k.seg)}
+}
+
 func (h *hotBuffer) get(k segKey) (*segData, bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	el, ok := h.items[k]
 	if !ok {
-		return nil, false
+		seg, ok := h.extended.Get(k.memoryKey()).(*segData)
+		return seg, ok
 	}
 	h.ll.MoveToFront(el)
 	return el.Value.(*hotEntry).seg, true
@@ -63,15 +71,22 @@ func (h *hotBuffer) has(k segKey) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	_, ok := h.items[k]
-	return ok
+	return ok || h.extended.Get(k.memoryKey()) != nil
 }
 
 func (h *hotBuffer) put(k segKey, s *segData) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	// A repaired span can cover many keys. Keep its existing shared
+	// accounting in the small hot buffer.
+	if !s.repairedSpan {
+		h.extended.Put(k.memoryKey(), s, int64(cap(s.data))+int64(len(s.name)))
+	} else {
+		h.extended.Remove(k.memoryKey())
+	}
 	if h.limit <= 0 || int64(len(s.data)) > h.limit {
 		return
 	}
-	h.mu.Lock()
-	defer h.mu.Unlock()
 	if el, ok := h.items[k]; ok {
 		old := el.Value.(*hotEntry)
 		if old.seg != s {
