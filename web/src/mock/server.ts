@@ -315,8 +315,8 @@ function defaultConfig(remoteBudgetDemo = false): EtherConfig {
         dailyGrabs: 0,
         priority: 2,
         enabled: true,
-        movieCategories: null,
-        tvCategories: null,
+        movieCategories: [5070],
+        tvCategories: [5070],
         protocol: "torrent",
       },
       {
@@ -1021,7 +1021,16 @@ export function createFakeServer(opts: FakeOptions = {}) {
       ...(state.config.indexers ?? []).map((ix) => ({ id: ix.id, priority: ix.priority })),
       ...plugins.map((p) => ({ id: p.id, priority: p.priority })),
     ].sort((a, b) => a.priority - b.priority);
-    return { order: rows.map((r) => r.id), plugins };
+    const animeOnly = (state.config.indexers ?? [])
+      .filter(
+        (ix) =>
+          ix.id === "i3" &&
+          ix.movieCategories?.length &&
+          ix.tvCategories?.length &&
+          [...ix.movieCategories, ...ix.tvCategories].every((id) => id === 5070 || id === 5000),
+      )
+      .map((ix) => ix.id);
+    return { order: rows.map((r) => r.id), plugins, animeOnly };
   };
   const velaBranding = createVelaBrandingMock();
   const prerolls = createPrerollsMock({

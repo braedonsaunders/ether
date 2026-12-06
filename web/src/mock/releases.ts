@@ -628,6 +628,7 @@ export function createReleaseConsoleMock(catalog: FakeTitle[]) {
       profile: name === "download" ? "1080p+download" : name,
       searchedAt: new Date().toISOString(),
       duration: 9e8,
+      partial: true,
       packs,
       episodes,
     });

@@ -221,7 +221,7 @@ func TestRescueAttemptsKeepAlternativeEpisodeQueriesBeforeSeasonPacks(t *testing
 			Episode:           674,
 			Released:          time.Date(2024, 11, 15, 0, 0, 0, 0, time.UTC),
 		}
-		attempts := cl.rescueAttempts(req, &Caps{})
+		attempts := cl.rescueAttempts(req, &Caps{}, false)
 		altIdx, packIdx := -1, -1
 		for i, a := range attempts {
 			if a.Get("q") == "I Live Alone S01E674" && altIdx < 0 {

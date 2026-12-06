@@ -81,7 +81,7 @@ func (s *Service) searchWithNumbering(ctx context.Context, req *core.SearchReque
 func (s *Service) searchNumbered(ctx context.Context, req *core.SearchRequest, fresh bool) ([]core.Release, bool, error) {
 	*req = s.explicitNumberedRequest(ctx, *req)
 	results, cached, err := s.searchCached(ctx, *req, fresh)
-	if err != nil || req.Type != core.TypeEpisode || req.ReleaseNumberingKnown || core.SpeculativeIndexerWork(ctx) || core.IsBackgroundCheck(ctx) {
+	if err != nil || ctx.Err() != nil || req.Type != core.TypeEpisode || req.ReleaseNumberingKnown || core.SpeculativeIndexerWork(ctx) || core.IsBackgroundCheck(ctx) {
 		return results, cached, err
 	}
 	for _, r := range results {

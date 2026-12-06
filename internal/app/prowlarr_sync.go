@@ -214,6 +214,9 @@ func applyProwlarrSync(c *config.Config, cfg config.Prowlarr, found []config.Ind
 	for _, x := range found {
 		kept[x.ID] = true
 		imported := config.IndexerImport{DailyLimit: x.DailyLimit, UnlimitedDailyLimit: x.UnlimitedDailyLimit, DailyGrabs: x.DailyGrabs, Priority: x.Priority, Enabled: x.Enabled, ConnectionKey: linkKey}
+		imported.CategoriesKnown = true
+		imported.MovieCategories = slices.Clone(x.MovieCategories)
+		imported.TVCategories = slices.Clone(x.TVCategories)
 		x.ProwlarrImport = &imported
 		if linkKey {
 			x.APIKey = ""
@@ -251,7 +254,7 @@ func applyProwlarrSync(c *config.Config, cfg config.Prowlarr, found []config.Ind
 
 // mergeProwlarrIndexer updates a stored Prowlarr indexer from a sync's
 // fresh import. The owner's edits in Ether win: a daily limit, grab limit,
-// priority or enabled state that differs from what the previous sync wrote
+// priority, category list or enabled state that differs from what the previous sync wrote
 // (old.ProwlarrImport) is the owner's and is kept; a value the owner never
 // touched follows Prowlarr. With no record of the previous sync (an indexer
 // imported before it was kept), every stored value is kept. Request identity
@@ -271,6 +274,13 @@ func mergeProwlarrIndexer(old, fresh config.Indexer) config.Indexer {
 	if prev == nil || old.Enabled != prev.Enabled {
 		fresh.Enabled = old.Enabled
 	}
+	if prev == nil || !prev.CategoriesKnown || !slices.Equal(old.MovieCategories, prev.MovieCategories) {
+		fresh.MovieCategories = old.MovieCategories
+	}
+	if prev == nil || !prev.CategoriesKnown || !slices.Equal(old.TVCategories, prev.TVCategories) {
+		fresh.TVCategories = old.TVCategories
+	}
+	fresh.KindCategories = old.KindCategories
 	fresh.TimeoutSeconds = old.TimeoutSeconds
 	return fresh
 }

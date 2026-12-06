@@ -891,10 +891,39 @@ func (c *Client) capsEndpoint() string {
 	return hex.EncodeToString(sum[:12])
 }
 
+// cachedCaps reads only caps already fetched for the current endpoint.
+func (c *Client) cachedCaps(ctx context.Context) *Caps {
+	ep := c.capsEndpoint()
+	c.capsMu.Lock()
+	if c.caps != nil && c.capsEP == ep && c.now().Sub(c.capsAt) < 24*time.Hour {
+		caps := c.caps
+		c.capsMu.Unlock()
+		return caps
+	}
+	c.capsMu.Unlock()
+	caps, _ := c.capsFromDB(ctx, ep)
+	return caps
+}
+
 // Caps returns the indexer's capabilities, cached for 24h per endpoint
 // (URL and API key): an indexer edited to point elsewhere fetches anew,
 // and a response from the old endpoint still in flight is not kept.
 func (c *Client) Caps(ctx context.Context) (*Caps, error) {
+	if lookup := core.SeasonLookupFrom(ctx); lookup != nil && c.isProwlarr() {
+		// All episodes in this drawer use the same capabilities. On a cold
+		// cache ask Prowlarr once, before starting per-episode requests.
+		value, err := lookup.Answer(ctx, "newznab-caps:"+c.indexerID()+":"+c.capsEndpoint(), func() (any, error) {
+			return c.capsForEndpoint(ctx)
+		})
+		if err != nil {
+			return nil, err
+		}
+		return value.(*Caps), nil
+	}
+	return c.capsForEndpoint(ctx)
+}
+
+func (c *Client) capsForEndpoint(ctx context.Context) (*Caps, error) {
 	ep := c.capsEndpoint()
 	background := backgroundSearch(ctx)
 	c.capsMu.Lock()
@@ -1051,7 +1080,12 @@ func cacheKey(c *Client, req core.SearchRequest) string {
 	// The indexer's search identity: an edited URL, key, category list or
 	// built-in site setting must not be answered from the old config's
 	// results (in memory, or persisted for a fresh client).
-	fmt.Fprintf(h, "routed:%s|", searchIdentity(c.Config()))
+	cfg := c.Config()
+	fmt.Fprintf(h, "routed:%s|", searchIdentity(cfg))
+	if !cfg.UsesBackend() && len(cfg.MovieCategories) > 0 && len(cfg.TVCategories) > 0 {
+		// Both category lists can now specialize a source with mixed caps.
+		fmt.Fprint(h, "anime-category-routing-v1|")
+	}
 	// The client identity decides outbound headers and parameter overrides: a
 	// cached answer fetched under one identity must not serve another.
 	fmt.Fprintf(h, "client-id-v2:%s|", c.searchIdentityFor(req).Fingerprint())
@@ -1673,6 +1707,16 @@ func (c *Client) requestSearch(ctx context.Context, params url.Values, id config
 	if !hasTitleQuery(parsed.Query()) && core.IndexerPurpose(ctx) != core.IndexerPurposeFeed {
 		return nil, fmt.Errorf("newznab: search request has no usable identifiers")
 	}
+	if lookup := core.SeasonLookupFrom(ctx); lookup != nil && c.isProwlarr() {
+		// Prowlarr already paces requests to each indexer. Queue a drawer's
+		// requests for the same indexer here, before claiming an origin slot
+		// or starting an HTTP timeout, without holding up other indexers.
+		release, err := lookup.Turn(ctx, "newznab:"+c.indexerID())
+		if err != nil {
+			return nil, err
+		}
+		defer release()
+	}
 	started := time.Now()
 	admitted := false
 	reserved := false
@@ -1810,7 +1854,7 @@ func (c *Client) Search(ctx context.Context, req core.SearchRequest) ([]core.Rel
 	if err != nil {
 		return nil, err
 	}
-	if namedAnimeSource(cfg) && !isAnimeSearch(req) {
+	if !isAnimeSearch(req) && (namedAnimeSource(cfg) || (!cfg.UsesBackend() && animeOnly(cfg, c.cachedCaps(ctx)))) {
 		return nil, nil
 	}
 	if err := c.checkSearchCategory(ctx, cfg, req.Category, cats); err != nil {
@@ -1973,6 +2017,11 @@ func (c *Client) Search(ctx context.Context, req core.SearchRequest) ([]core.Rel
 		}
 		return nil, firstErr
 	}
+	if fallbacks, ok := ctx.Value(consoleFallbackKey{}).(consoleFallbacks); ok {
+		var done func()
+		searchCtx, done = fallbacks.context(searchCtx)
+		defer done()
+	}
 	rest := attempts[1:]
 	if len(rest) > 0 {
 		// When the primary attempt misses on an uncapped indexer, fan out the
@@ -1983,7 +2032,7 @@ func (c *Client) Search(ctx context.Context, req core.SearchRequest) ([]core.Rel
 		if !backgroundSearch(ctx) && c.DailyAPILimit() == 0 && firstErr == nil {
 			const maxBurstWidth = 4
 			for base := 0; base < len(rest); {
-				if err := ctx.Err(); err != nil {
+				if err := searchCtx.Err(); err != nil {
 					return nil, err
 				}
 				width := c.searchBreaker(ctx).burstLimit(maxBurstWidth)
@@ -2035,7 +2084,11 @@ func (c *Client) Search(ctx context.Context, req core.SearchRequest) ([]core.Rel
 				}
 				if len(merged) > 0 {
 					confirmCatMode()
-					c.cachePut(ctx, key, merged)
+					if searchCtx.Err() == nil {
+						c.cachePut(ctx, key, merged)
+					} else {
+						core.NoteSearchIncomplete(ctx)
+					}
 					return merged, nil
 				}
 				if budgetErr != nil {
@@ -2047,7 +2100,7 @@ func (c *Client) Search(ctx context.Context, req core.SearchRequest) ([]core.Rel
 			}
 		} else {
 			for _, params := range rest {
-				if err := ctx.Err(); err != nil {
+				if err := searchCtx.Err(); err != nil {
 					return nil, err
 				}
 				results, err := c.doSearch(searchCtx, params, id, media)
@@ -2079,7 +2132,7 @@ func (c *Client) Search(ctx context.Context, req core.SearchRequest) ([]core.Rel
 	}
 	if firstErr == nil && usesDefaultCat && !catState.verified && catState.mode == searchCatDefault && !c.now().Before(catState.probeBackoffUntil) &&
 		len(capsSubcategories(caps, isTVRequest(req))) > 0 {
-		probed, mode, perr := c.probeBroaderSearchCats(ctx, req, caps, attempts, id, media, identity)
+		probed, mode, perr := c.probeBroaderSearchCats(searchCtx, req, caps, attempts, id, media, identity)
 		if perr != nil {
 			if errors.Is(perr, core.ErrBudgetExhausted) || errors.Is(perr, core.ErrIndexerHostBusy) || transientFailure(perr) {
 				return nil, perr
@@ -2096,6 +2149,9 @@ func (c *Client) Search(ctx context.Context, req core.SearchRequest) ([]core.Rel
 	if firstErr != nil {
 		return nil, firstErr
 	}
+	if err := searchCtx.Err(); err != nil {
+		return nil, err
+	}
 	c.cachePut(ctx, key, nil)
 	return nil, nil
 }
@@ -2103,7 +2159,7 @@ func (c *Client) Search(ctx context.Context, req core.SearchRequest) ([]core.Rel
 // rescueAttempts builds broader keyword, alias, season-pack and miniseries
 // queries for a second-pass rescue when the primary search returned only
 // dead/unhealthy or non-matching releases.
-func (c *Client) rescueAttempts(req core.SearchRequest, caps *Caps) []url.Values {
+func (c *Client) rescueAttempts(req core.SearchRequest, caps *Caps, packsFirst bool) []url.Values {
 	cfg := c.Config()
 	isTV := isTVRequest(req)
 	catMode := c.currentSearchCatMode()
@@ -2129,6 +2185,11 @@ func (c *Client) rescueAttempts(req core.SearchRequest, caps *Caps) []url.Values
 		}
 		seen[enc] = true
 		out = append(out, v)
+	}
+	if packsFirst {
+		for _, p := range packs {
+			add(p)
+		}
 	}
 	for _, p := range primary[min(1, len(primary)):] {
 		add(p)
@@ -2320,11 +2381,15 @@ func (c *Client) SearchRescue(ctx context.Context, req core.SearchRequest) ([]co
 		return nil, nil
 	}
 	cfg := c.Config()
-	if namedAnimeSource(cfg) && !isAnimeSearch(req) {
+	if !isAnimeSearch(req) && (namedAnimeSource(cfg) || (!cfg.UsesBackend() && animeOnly(cfg, c.cachedCaps(ctx)))) {
 		return nil, nil
 	}
 	catState := c.loadSearchCatState(ctx, searchIdentity(cfg))
+	packsFirst := core.SeasonLookupFrom(ctx) != nil
 	key := cacheKey(c, req) + "|rescue"
+	if packsFirst {
+		key += "|packs-first"
+	}
 	// A cached rescue can only answer for the alternate-title queries it tried.
 	if aliases := rescueAlternativeTitles(req, queryTitles(req)); len(aliases) > 0 {
 		key += fmt.Sprintf(":%q", aliases)
@@ -2452,7 +2517,7 @@ func (c *Client) SearchRescue(ctx context.Context, req core.SearchRequest) ([]co
 		return nil, nil
 	}
 	usesDefaultCat := c.usesDefaultSearchCats(cfg, req) && !animeOnly(cfg, caps)
-	attempts := c.rescueAttempts(req, caps)
+	attempts := c.rescueAttempts(req, caps, packsFirst)
 	routeSearchAttempts(attempts, cats, usesDefaultCat, catState.mode)
 	unfiltered := len(attempts) > 0 && attempts[0].Get("cat") == ""
 	if len(attempts) == 0 {
@@ -2465,7 +2530,7 @@ func (c *Client) SearchRescue(ctx context.Context, req core.SearchRequest) ([]co
 	seen := map[string]bool{}
 	var firstErr error
 	// As for Search: a capped indexer's rescue goes one query at a time.
-	if !backgroundSearch(ctx) && (c.Config().DailyLimit == 0 || c.Config().UnlimitedDailyLimit) {
+	if !backgroundSearch(ctx) && c.DailyAPILimit() == 0 {
 		for base := 0; base < len(attempts); {
 			if err := ctx.Err(); err != nil {
 				return merged, err

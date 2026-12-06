@@ -12,6 +12,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/newznab"
 	"github.com/braedonsaunders/ether/internal/releasepolicy"
 	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/vault"
@@ -366,7 +367,8 @@ func (s *Service) SearchReleases(ctx context.Context, t *core.Title, opts Search
 	var cached bool
 	if s.indexer != nil {
 		fresh := opts.Fresh || s.searchNeedsRefresh(ctx, t, sreq)
-		results, cached, err = s.searchWithNumbering(withSeasonSplit(ctx, wantedAudio(profile, nil, s.catalogLanguage()), t), &sreq, fresh)
+		searchCtx := withSeasonSplit(ctx, wantedAudio(profile, nil, s.catalogLanguage()), t)
+		results, cached, err = s.searchConsoleTitle(searchCtx, req, &sreq, profile, fresh, opts.Fresh)
 		if err != nil && len(library) == 0 {
 			return nil, err
 		}
@@ -452,7 +454,36 @@ func (s *Service) SearchReleases(ctx context.Context, t *core.Title, opts Search
 	return out, nil
 }
 
-const seasonSearchParallel = 4
+func (s *Service) searchConsoleTitle(ctx context.Context, req core.ResolveRequest, sreq *core.SearchRequest, profile core.QualityProfile, fresh, exhaustive bool) ([]core.Release, bool, error) {
+	if exhaustive || usesPluginRanking(profile) {
+		return s.searchWithNumbering(ctx, sreq, fresh)
+	}
+	initialReq := *sreq
+	usable := func(rows []core.Release) bool {
+		rows = s.normalizeSearchResults(initialReq, rows)
+		ranked, _, err := s.rankCandidatesLocal(core.WithLocalResponse(ctx), req, initialReq, profile, rows, nil, "", false)
+		return err == nil && slices.ContainsFunc(ranked, func(c candidate) bool {
+			return !s.isBadRelease(c.rel)
+		})
+	}
+	short, stop, found := newznab.UntilConsoleMatch(ctx, usable)
+	results, cached, err := s.searchWithNumbering(short, sreq, fresh)
+	matched := found()
+	stop()
+	// Transport and debrid policy can remove a candidate after the source
+	// returns it. Give the alternates their turn in that case.
+	if matched && ctx.Err() == nil && !usable(results) {
+		*sreq = initialReq
+		return s.searchWithNumbering(ctx, sreq, fresh)
+	}
+	return results, cached, err
+}
+
+const (
+	seasonSearchParallel   = 4
+	seasonDiscoveryBudget  = 45 * time.Second
+	minSeasonEpisodeBudget = 12 * time.Second
+)
 
 // ConsoleSeasonPack is a season pack whose targeted episode files can be pinned
 // across a season in one action.
@@ -488,6 +519,7 @@ type ConsoleSeasonSearch struct {
 	Profile    string                 `json:"profile"`
 	SearchedAt time.Time              `json:"searchedAt"`
 	Duration   time.Duration          `json:"duration"`
+	Partial    bool                   `json:"partial,omitempty"`
 	Packs      []ConsoleSeasonPack    `json:"packs"`
 	Episodes   []ConsoleSeasonEpisode `json:"episodes"`
 }
@@ -591,49 +623,64 @@ func (s *Service) SeasonReleases(ctx context.Context, season *core.Title, episod
 		return out, nil
 	}
 
+	// Leave time for ranking and encoding before the drawer's HTTP deadline.
+	discovery, stopDiscovery := context.WithTimeout(ctx, seasonDiscoveryBudget)
+	defer stopDiscovery()
 	sreqs := make([]core.SearchRequest, len(eps))
 	for i := range eps {
-		sreqs[i] = s.searchRequest(ctx, &eps[i])
+		sreqs[i] = s.searchRequest(discovery, &eps[i])
 	}
 
 	type epFetch struct {
 		results []core.Release
 		err     error
+		partial bool
 	}
 	fetched := make([]epFetch, len(eps))
 	var rescuePacks []core.Release
+	packCtx, packCoverage := core.WithSearchCoverage(discovery)
 	var wg sync.WaitGroup
-	sem := make(chan struct{}, seasonSearchParallel)
 
 	// The pack search gets its own copy: episode searches rewrite their
 	// request in place (searchWithNumbering) while this one runs.
 	packReq := sreqs[0]
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		rescuePacks = s.searchSeasonPacks(ctx, packReq, opts.Fresh)
-	}()
+	wg.Go(func() {
+		rescuePacks = s.searchSeasonPacks(packCtx, packReq, opts.Fresh)
+	})
 
+	// Queue episodes in order and limit how long each can occupy a worker.
+	// A slow first wave otherwise holds all four slots for up to 60 seconds.
+	jobs := make(chan int, len(eps))
 	for i := range eps {
-		i := i
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			select {
-			case sem <- struct{}{}:
-			case <-ctx.Done():
-				fetched[i].err = ctx.Err()
-				return
+		jobs <- i
+	}
+	close(jobs)
+	waves := (len(eps) + seasonSearchParallel - 1) / seasonSearchParallel
+	episodeBudget := max(minSeasonEpisodeBudget, seasonDiscoveryBudget/time.Duration(waves))
+	for range min(seasonSearchParallel, len(eps)) {
+		wg.Go(func() {
+			for i := range jobs {
+				episodeCtx, stopEpisode := context.WithTimeout(discovery, episodeBudget)
+				episodeCtx, coverage := core.WithSearchCoverage(episodeCtx)
+				resolve := core.ResolveRequest{Title: &eps[i], Client: caps}
+				results, _, err := s.searchConsoleTitle(episodeCtx, resolve, &sreqs[i], profile, opts.Fresh, opts.Fresh)
+				if episodeCtx.Err() != nil && len(results) == 0 {
+					err = episodeCtx.Err()
+				}
+				fetched[i] = epFetch{results, err, episodeCtx.Err() != nil || coverage.Incomplete()}
+				stopEpisode()
 			}
-			defer func() { <-sem }()
-			fetched[i].results, _, fetched[i].err = s.searchWithNumbering(ctx, &sreqs[i], opts.Fresh)
-		}()
+		})
 	}
 	wg.Wait()
 
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	out.Partial = packCoverage.Incomplete() || discovery.Err() != nil || slices.ContainsFunc(fetched, func(f epFetch) bool {
+		return f.partial || f.err != nil
+	})
+	stopDiscovery()
 
 	var rawPacks []core.Release
 	seenPack := map[string]bool{}
@@ -662,7 +709,7 @@ func (s *Service) SeasonReleases(ctx context.Context, season *core.Title, episod
 	// supplied anything the drawer can show.
 	if len(rawPacks) == 0 && !slices.ContainsFunc(fetched, func(f epFetch) bool { return len(f.results) > 0 }) {
 		for _, f := range fetched {
-			if f.err != nil {
+			if f.err != nil && !errors.Is(f.err, context.DeadlineExceeded) {
 				return nil, f.err
 			}
 		}
