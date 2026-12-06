@@ -39,6 +39,10 @@ func serveWeb(w http.ResponseWriter, r *http.Request, emby bool, originFn origin
 		http.Redirect(w, r, target, http.StatusFound)
 		return
 	}
+	if rel == "ether-extras.js" {
+		serveWebExtrasJS(w, r)
+		return
+	}
 	if client == nil {
 		webPage(w, r, originFn)
 		return
@@ -83,6 +87,9 @@ func serveWeb(w http.ResponseWriter, r *http.Request, emby bool, originFn origin
 		if err != nil {
 			http.Error(w, "web player unavailable", http.StatusServiceUnavailable)
 			return
+		}
+		if rel == "index.html" {
+			raw = withWebExtras(raw)
 		}
 		// Revalidate across Ether upgrades even though upstream filenames are hashed.
 		w.Header().Set("Cache-Control", "no-cache")

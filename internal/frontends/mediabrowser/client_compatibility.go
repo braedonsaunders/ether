@@ -56,6 +56,9 @@ func (i *instance) clientCompatibilityRoutes() error {
 		if err := i.router.Handle("POST", "/ClientLog/Document", http.HandlerFunc(i.clientLogDocument)); err != nil {
 			return err
 		}
+		if err := i.router.Handle("GET", "/Ether/WebExtras", http.HandlerFunc(i.webExtras)); err != nil {
+			return err
+		}
 	}
 	if err := i.router.Handle("DELETE", "/Videos/ActiveEncodings", http.HandlerFunc(i.stopEncoding)); err != nil {
 		return err
