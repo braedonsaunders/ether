@@ -72,7 +72,7 @@ func (m *Manager) raceGenerations(ctx context.Context, s *session, tried []strin
 		gate.untried = ""
 	}
 	for _, alt := range alternates {
-		if alt.ID != "" && m.ownerPinAllows(s, alt.ID) && !gate.blocks(alt.ID) && !alt.OpensOnDemand() && !slices.Contains(tried, alt.ID) && !m.titleReleaseRejected(ctx, s.ident.key, alt) && releaseMatchesTitle(alt, s.title) {
+		if alt.ID != "" && m.ownerPinAllows(s, alt.ID) && !gate.blocks(alt.ID) && !alt.OpensOnDemand() && !slices.Contains(tried, alt.ID) && !m.titleReleaseRejected(ctx, s.ident.key, alt) && m.releaseMatchesTitle(ctx, alt, s.title) {
 			cands = append(cands, alt)
 		}
 	}
@@ -290,7 +290,7 @@ func (m *Manager) raceInitialAlternates(openCtx context.Context, s *session, pro
 	for _, alt := range alternates {
 		if alt.ID == "" || !m.ownerPinAllows(s, alt.ID) || gate.blocks(alt.ID) || !m.channelSourceAllowed(s, alt) ||
 			slices.Contains(tried, alt.ID) || slices.Contains(s.caps.BroadcastExclude, alt.ID) ||
-			openFailed[alt.ID] || m.titleReleaseRejected(openCtx, s.ident.key, alt) || audioExcluded(audioRejected, alt) || !releaseMatchesTitle(alt, s.title) {
+			openFailed[alt.ID] || m.titleReleaseRejected(openCtx, s.ident.key, alt) || audioExcluded(audioRejected, alt) || !m.releaseMatchesTitle(openCtx, alt, s.title) {
 			continue
 		}
 		if m.releaseNamesakeRejected(openCtx, s, alt) {

@@ -60,12 +60,28 @@ func TestEpisodeIdentityIncludesGenresAndAnimeKeywords(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	sibling := core.EpisodeKey(37854, 2, 4)
+	if err := c.UpsertTitle(ctx, core.Title{
+		Key: sibling, Type: core.TypeEpisode, ShowKey: animeShow, Season: 2, Episode: 4,
+		Title: "The Long Journey", OriginalTitle: "La Longue Route",
+	}, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO catalog_alt_titles(key, title) VALUES (?, ?)`, sibling, "The Long Road"); err != nil {
+		t.Fatal(err)
+	}
+
 	got, err := c.EpisodeIdentity(ctx, animeShow, 1, 1, []string{"One Piece"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !slices.Contains(got.Genres, "Animation") || !slices.Equal(got.Keywords, []string{"anime"}) {
 		t.Fatalf("show genres=%v keywords=%v, want Animation and [anime]", got.Genres, got.Keywords)
+	}
+	titles := got.StoredTitles[sibling]
+	if len(got.StoredTitles) != 1 || len(titles) != 3 ||
+		!slices.Contains(titles, "The Long Journey") || !slices.Contains(titles, "La Longue Route") || !slices.Contains(titles, "The Long Road") {
+		t.Fatalf("stored titles = %v, want only the requested show's episode and its aliases", got.StoredTitles)
 	}
 	others := got.OtherShows["One Piece"]
 	if len(others) != 1 {

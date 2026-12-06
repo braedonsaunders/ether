@@ -2,6 +2,7 @@ package releaseparse
 
 import (
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -69,15 +70,11 @@ func EpisodeTitleEvidence(name, want string) bool {
 }
 
 func episodeTitleMatches(name, want string, requireEvidence bool) bool {
-	if strings.TrimSpace(want) == "" {
-		return !requireEvidence
-	}
-	generic := strings.Fields(strings.ToLower(want))
-	if len(generic) == 2 && isGenericEpisodeLabel(generic[0]) {
-		if _, err := strconv.Atoi(generic[1]); err == nil {
-			return !requireEvidence
-		}
-	}
+	match, _ := extractEpisodeTitleMatcher(name, requireEvidence)
+	return match(want)
+}
+
+func extractEpisodeTitleMatcher(name string, requireEvidence bool) (func(string) bool, bool) {
 	if absolute, start, end := seasonAbsoluteAnnotation(name); absolute > 0 {
 		name = name[:start] + " " + name[end:]
 	}
@@ -110,63 +107,74 @@ func episodeTitleMatches(name, want string, requireEvidence bool) bool {
 		}
 	}
 	if loc == nil {
-		return !requireEvidence
+		return func(string) bool { return !requireEvidence }, false
 	}
-	words, _, boundary := splitEpisodeTail(strings.Fields(strings.Trim(spaced[loc[1]:], " -")))
-	if len(words) == 0 {
-		return !requireEvidence
-	}
-	if !boundary && !requireEvidence {
-		return true
+	words, _, boundary := episodeTail(spaced, loc)
+	if len(words) == 0 || (!boundary && !requireEvidence) {
+		return func(string) bool { return !requireEvidence }, false
 	}
 	got := normalizeEpisodeTitle(strings.Join(words, " "))
-	expected := normalizeEpisodeTitle(want)
-	// A hyphenated catalogue word ("Expo-tations") is sometimes written
-	// joined in a release name ("Expotations"); keep that form as an
-	// alternative spelling of the same title.
-	expectedJoined := ""
-	if strings.Contains(want, "-") {
-		expectedJoined = normalizeEpisodeTitle(strings.ReplaceAll(want, "-", ""))
-	}
+	multi := multiEpisodeName(spaced)
 	if requireEvidence {
 		got = joinEpisodePossessives(got)
-		expected = joinEpisodePossessives(expected)
-		if expectedJoined != "" {
-			expectedJoined = joinEpisodePossessives(expectedJoined)
-		}
 	}
-	if got == "" || got == "the" || got == "a" || got == "an" {
-		return !requireEvidence
-	}
-	// Russian and P2P releases frequently place the season/air year right
-	// after SxxExx ("Doktor.Krasnov.S01.E01.2023.WEB-DLRip", "s02.E01.(2025).WEBRip").
-	// When the wanted episode title is not itself a year, that bare year is
-	// release metadata rather than a conflicting episode title.
-	if len(words) == 1 && reYear.MatchString(got) && !reYear.MatchString(expected) {
-		return !requireEvidence
-	}
-	if usedMiniseriesPart {
-		// When "Part N" was the episode marker itself ("Band.of.Brothers.Part.1.Currahee"),
-		// a catalogue episode titled "Part 1" / "Part One" (normalized to "1") or
-		// "Part 1: Currahee" (normalized to "1 currahee") matches the subtitle tail.
-		if _, err := strconv.Atoi(expected); err == nil {
+	return func(want string) bool {
+		if strings.TrimSpace(want) == "" {
 			return !requireEvidence
 		}
-		if strings.HasSuffix(expected, " "+got) {
+		generic := strings.Fields(strings.ToLower(want))
+		if len(generic) == 2 && isGenericEpisodeLabel(generic[0]) {
+			if _, err := strconv.Atoi(generic[1]); err == nil {
+				return !requireEvidence
+			}
+		}
+		expected := normalizeEpisodeTitle(want)
+		// A hyphenated catalogue word ("Expo-tations") is sometimes written
+		// joined in a release name ("Expotations"); keep that form as an
+		// alternative spelling of the same title.
+		expectedJoined := ""
+		if strings.Contains(want, "-") {
+			expectedJoined = normalizeEpisodeTitle(strings.ReplaceAll(want, "-", ""))
+		}
+		if requireEvidence {
+			expected = joinEpisodePossessives(expected)
+			if expectedJoined != "" {
+				expectedJoined = joinEpisodePossessives(expectedJoined)
+			}
+		}
+		if got == "" || got == "the" || got == "a" || got == "an" {
+			return !requireEvidence
+		}
+		// Russian and P2P releases frequently place the season/air year right
+		// after SxxExx ("Doktor.Krasnov.S01.E01.2023.WEB-DLRip", "s02.E01.(2025).WEBRip").
+		// When the wanted episode title is not itself a year, that bare year is
+		// release metadata rather than a conflicting episode title.
+		if len(words) == 1 && reYear.MatchString(got) && !reYear.MatchString(expected) {
+			return !requireEvidence
+		}
+		if usedMiniseriesPart {
+			// When "Part N" was the episode marker itself ("Band.of.Brothers.Part.1.Currahee"),
+			// a catalogue episode titled "Part 1" / "Part One" (normalized to "1") or
+			// "Part 1: Currahee" (normalized to "1 currahee") matches the subtitle tail.
+			if _, err := strconv.Atoi(expected); err == nil {
+				return !requireEvidence
+			}
+			if strings.HasSuffix(expected, " "+got) {
+				return true
+			}
+		}
+		if equivalentEpisodeTitles(got, expected) || (expectedJoined != "" && got == expectedJoined) || (!requireEvidence && strings.HasPrefix(expected, got+" ")) {
 			return true
 		}
-	}
-	if got == expected || (expectedJoined != "" && got == expectedJoined) || (!requireEvidence && strings.HasPrefix(expected, got+" ")) {
-		return true
-	}
-	// A combined release ("S01E01-E02.First.Title.Second.Title") carries
-	// every covered episode's title in the tail, so the wanted title
-	// appears there as one whole phrase among the others.
-	if !multiEpisodeName(spaced) {
-		return false
-	}
-	return strings.Contains(" "+got+" ", " "+expected+" ") ||
-		(expectedJoined != "" && strings.Contains(" "+got+" ", " "+expectedJoined+" "))
+		// A combined release ("S01E01-E02.First.Title.Second.Title") carries
+		// every covered episode's title in the tail, so the wanted title
+		// appears there as one whole phrase among the others.
+		if !multi {
+			return false
+		}
+		return strings.Contains(" "+got+" ", " "+expected+" ") ||
+			(expectedJoined != "" && strings.Contains(" "+got+" ", " "+expectedJoined+" "))
+	}, got != "" && got != "the" && got != "a" && got != "an"
 }
 
 // splitEpisodeTail divides what follows an episode marker into subtitle words
@@ -199,7 +207,9 @@ func splitEpisodeTail(tailWords []string) (words, rest []string, boundary bool) 
 			// episode title words ("Show.S01E01.DV.2160p.WEB").
 			"DV", "DOVI", "HDR10PLUS", "SDR", "HYBRID", "RERIP", "REAL", "10BIT", "DUAL", "DL",
 			"SUBT", "SUBTITULADO", "VOSE", "VOS",
-			"AMZN", "NF", "DSNP", "HMAX", "ATVP", "APTV", "APTV+", "PCOK", "HULU", "UNCUT", "REMASTERED", "IMAX":
+			"UNCUT", "REMASTERED", "IMAX",
+			"ALL4", "IP", "ITVX", "MY5", "NORDIC", "DSNP", "AMZN", "ATVP", "NF", "HMAX", "MAX",
+			"PCOK", "HULU", "STAN", "CRAV", "APTV", "APTV+", "CR", "PMTP", "PPLUS", "SHO", "RKTN", "VIKI":
 			technical = true
 		}
 		if technical {
@@ -208,6 +218,85 @@ func splitEpisodeTail(tailWords []string) (words, rest []string, boundary bool) 
 		words = append(words, w)
 	}
 	return words, nil, false
+}
+
+func episodeTail(spaced string, marker []int) (words, rest []string, boundary bool) {
+	tail := strings.Fields(strings.Trim(spaced[marker[1]:], " -"))
+	prefix := strings.Trim(spaced[:marker[0]], " -")
+	if _, at := parseYearAt(prefix); at > 0 {
+		prefix = strings.Trim(prefix[:at], " -")
+	}
+	if show := strings.Fields(prefix); len(show) > 0 && len(show) <= len(tail) &&
+		NormalizeTitle(prefix) == NormalizeTitle(strings.Join(tail[:len(show)], " ")) {
+		tail = tail[len(show):]
+	}
+	words, rest, boundary = splitEpisodeTail(tail)
+	if len(words) > 1 && slices.IndexFunc(words, func(word string) bool {
+		return strings.Trim(word, "0123456789") != ""
+	}) < 0 {
+		return nil, tail, boundary
+	}
+	return words, rest, boundary
+}
+
+var episodeTitleDigits = regexp.MustCompile(`[0-9]+`)
+
+func equivalentEpisodeTitles(a, b string) bool {
+	if a == b {
+		return true
+	}
+	left, right := []rune(a), []rune(b)
+	// Keep the threshold conservative and preserve numbers such as part numbers.
+	if min(len(left), len(right)) < 12 || !slices.Equal(episodeTitleDigits.FindAllString(a, -1), episodeTitleDigits.FindAllString(b, -1)) {
+		return false
+	}
+	if len(left) > len(right) {
+		left, right = right, left
+	}
+	// One insertion, deletion or substitution per comparison. Short titles
+	// and different numbered parts need an exact match.
+	if len(right)-len(left) > 1 {
+		return false
+	}
+	for i, r := range left {
+		if r != right[i] {
+			if len(left) == len(right) {
+				return slices.Equal(left[i+1:], right[i+1:])
+			}
+			return slices.Equal(left[i:], right[i+1:])
+		}
+	}
+	return true
+}
+
+// ExactNumberedEpisode identifies single SxxEyy names with the requested numbers.
+func ExactNumberedEpisode(name string, info core.ReleaseInfo, season, episode int) bool {
+	return season > 0 && episode > 0 && !info.FullSeason && len(info.Seasons) == 1 &&
+		len(info.Episodes) == 1 && info.Seasons[0] == season && info.Episodes[0] == episode &&
+		reSE.MatchString(spacify(name))
+}
+
+// EpisodeSubtitleConflict requires a known title of another episode. Titles
+// shared with the requested episode do not distinguish the two.
+func EpisodeSubtitleConflict(name string, title *core.Title, loadTitles func() map[core.RatingKey][]string) bool {
+	if title == nil || title.Key == 0 {
+		return false
+	}
+	matches, hasSubtitle := extractEpisodeTitleMatcher(name, true)
+	if !hasSubtitle || matches(title.Title) || matches(title.OriginalTitle) || matches(title.EnglishTitle) ||
+		slices.ContainsFunc(title.AlternativeTitles, matches) {
+		return false
+	}
+	stored := loadTitles()
+	if slices.ContainsFunc(stored[title.Key], matches) {
+		return false
+	}
+	for key, titles := range stored {
+		if key != title.Key && slices.ContainsFunc(titles, matches) {
+			return true
+		}
+	}
+	return false
 }
 
 var reChecksumTag = regexp.MustCompile(`[\[(][0-9A-Fa-f]{8}[\])]`)
@@ -222,7 +311,7 @@ func EpisodeNameParts(name string) (style, subtitle string, ok bool) {
 	if loc == nil {
 		return "", "", false
 	}
-	words, rest, _ := splitEpisodeTail(strings.Fields(strings.Trim(spaced[loc[1]:], " -")))
+	words, rest, _ := episodeTail(spaced, loc)
 	style = strings.Join(strings.Fields(spaced[:loc[0]]+" # "+strings.Join(rest, " ")), " ")
 	return strings.ToLower(style), strings.Join(words, " "), true
 }

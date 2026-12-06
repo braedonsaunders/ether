@@ -238,3 +238,47 @@ func TestOpenTimeAnimeBareEpisodeUsesAbsoluteNumber(t *testing.T) {
 		t.Fatal("anime S05E01 absolute 89 rejected season-less E089 at open time")
 	}
 }
+
+func releaseMatchesTitle(rel core.Release, title *core.Title) bool {
+	return (&Manager{}).releaseMatchesTitle(context.Background(), rel, title)
+}
+
+type episodeSubtitleCatalog struct {
+	core.Catalog
+	titles map[core.RatingKey][]string
+}
+
+func (c episodeSubtitleCatalog) StoredEpisodeTitles(context.Context, core.RatingKey) (map[core.RatingKey][]string, error) {
+	return c.titles, nil
+}
+
+func TestExactEpisodeSubtitleIdentity(t *testing.T) {
+	const source = ".2160p.DSNP.WEB-DL.DDP5.1.DV.HDR.H.265.DUAL-Full3R"
+	for _, tc := range []struct {
+		episode    int
+		name, want string
+		alias      []string
+		reason     string
+	}{
+		{episode: 1, name: "Chad.Powers.S02E01.7deg.Quarto" + source, want: "Seventh Quarter"},
+		{episode: 2, name: "Chad.Powers.S02E02.8deg.Quarto" + source, want: "Eighth Quarter"},
+		{episode: 1, name: "Chad.Powers.S02E01.Time.Warp" + source, want: "Seventh Quarter", reason: "subtitle_names_another_episode"},
+		{episode: 1, name: "Chad.Powers.S02E01.Dobra.No.Tempo" + source, want: "Seventh Quarter", reason: "subtitle_names_another_episode"},
+		{episode: 1, name: "Chad.Powers.S02E01.Time.Warp" + source, want: "Seventh Quarter", alias: []string{"Time Warp"}},
+		{episode: 1, name: "Chad.Powers.S02E01.ITVX.1080p.WEB", want: "Seventh Quarter"},
+		{episode: 1, name: "Chad.Powers.S02E01.Chad.Powers.Seventh.Quarter.1080p.WEB-playWEB", want: "Seventh Quarter"},
+		{episode: 3, name: "Chad.Powers.S02E03.0.21.1080p.WEB", want: "Ninth Quarter"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			key := core.EpisodeKey(100, 2, tc.episode)
+			m := Manager{deps: Deps{Catalog: episodeSubtitleCatalog{titles: map[core.RatingKey][]string{
+				core.EpisodeKey(100, 1, 8): {"Time Warp", "Dobra no Tempo"},
+				key:                        tc.alias,
+			}}}}
+			title := &core.Title{Key: key, Type: core.TypeEpisode, ShowTitle: "Chad Powers", Season: 2, Episode: tc.episode, Title: tc.want}
+			if got := m.releaseIdentityRejection(context.Background(), core.Release{Name: tc.name}, title); got != tc.reason {
+				t.Fatalf("rejection = %q, want %q", got, tc.reason)
+			}
+		})
+	}
+}

@@ -3,6 +3,7 @@ package catalog
 import (
 	"context"
 	"strings"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
@@ -179,7 +180,9 @@ func (c *Catalog) EpisodeIdentity(ctx context.Context, show core.RatingKey, seas
 		}
 		out.Seasons[n] = title
 	}
-	if err := rows.Err(); err != nil || season <= 0 {
+	err = rows.Err()
+	rows.Close()
+	if err != nil || season <= 0 {
 		return out, err
 	}
 	// Sibling titles let the resolver reject a release that names another
@@ -188,16 +191,63 @@ func (c *Catalog) EpisodeIdentity(ctx context.Context, show core.RatingKey, seas
 	if err != nil {
 		return out, err
 	}
-	defer eps.Close()
 	for eps.Next() {
 		var n int
 		var title string
 		if err := eps.Scan(&n, &title); err != nil {
+			eps.Close()
 			return out, err
 		}
 		if n != episode && title != "" {
 			out.Episodes[n] = title
 		}
 	}
-	return out, eps.Err()
+	err = eps.Err()
+	eps.Close()
+	if err != nil {
+		return out, err
+	}
+	// The existing namesake facts remain usable if the subtitle lookup fails.
+	if titles, err := c.StoredEpisodeTitles(ctx, show); err == nil {
+		out.StoredTitles = titles
+	}
+	return out, nil
+}
+
+// StoredEpisodeTitles reads only names already stored for episodes of show.
+// Provider order rows use the same canonical keys as the episode mirror.
+func (c *Catalog) StoredEpisodeTitles(ctx context.Context, show core.RatingKey) (map[core.RatingKey][]string, error) {
+	const maxTitles = 8192
+	ctx, cancel := context.WithTimeout(ctx, 150*time.Millisecond)
+	defer cancel()
+	rows, err := c.db.QueryContext(ctx, `WITH episodes AS (
+		SELECT key, title, original_title, english_title FROM catalog_titles`+c.indexedBy("catalog_titles_show")+`
+		WHERE show_key=? AND type='episode' LIMIT ?
+	)
+	SELECT key, title FROM episodes
+	UNION ALL SELECT key, original_title FROM episodes WHERE original_title<>''
+	UNION ALL SELECT key, english_title FROM episodes WHERE english_title<>''
+	UNION ALL SELECT e.key, a.title FROM episodes e JOIN catalog_alt_titles a ON a.key=e.key
+	UNION ALL SELECT episode_key, title FROM catalog_order_episodes WHERE show_key=? AND title<>''
+	LIMIT ?`, show, maxTitles+1, show, maxTitles+1)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	titles := make(map[core.RatingKey][]string)
+	for n := 0; rows.Next(); n++ {
+		// An incomplete result could omit a title of the requested episode.
+		if n == maxTitles {
+			return nil, nil
+		}
+		var key core.RatingKey
+		var title string
+		if err := rows.Scan(&key, &title); err != nil {
+			return nil, err
+		}
+		if title != "" {
+			titles[key] = append(titles[key], title)
+		}
+	}
+	return titles, rows.Err()
 }

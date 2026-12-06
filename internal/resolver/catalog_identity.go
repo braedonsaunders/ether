@@ -304,6 +304,12 @@ func (f localIdentity) reject(rel core.Release, t *core.Title, req core.SearchRe
 // another by release groups (segments vs broadcast episodes) carry the same
 // SxxEyy on different content; the episode title tells them apart.
 func (f localIdentity) otherEpisode(rel core.Release, t *core.Title, req core.SearchRequest) string {
+	if releaseparse.ExactNumberedEpisode(rel.Name, rel.Info, req.Season, req.Episode) {
+		if releaseparse.EpisodeSubtitleConflict(rel.Name, t, func() map[core.RatingKey][]string { return f.StoredTitles }) {
+			return "episode title mismatch"
+		}
+		return ""
+	}
 	if req.Season <= 0 || rel.Info.FullSeason || len(f.Episodes) == 0 || distinctiveEpisode(rel.Name, req.EpisodeTitle) {
 		return ""
 	}

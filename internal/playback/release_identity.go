@@ -9,9 +9,12 @@ import (
 	"path"
 	"slices"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/lru"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
 )
 
@@ -117,12 +120,41 @@ func payloadMatchesTitle(nzb []byte, title *core.Title) bool {
 	return true
 }
 
-// releaseMatchesTitle applies the same episode identity constraints to fresh,
+type identityRejectionLogs struct {
+	mu   sync.Mutex
+	last *lru.Cache[string, time.Time]
+}
+
+func (m *Manager) releaseMatchesTitle(ctx context.Context, rel core.Release, title *core.Title) bool {
+	reason := m.releaseIdentityRejection(ctx, rel, title)
+	if reason == "" {
+		return true
+	}
+	if m.log != nil && m.identityLogs.allow(rel.Name, time.Now()) {
+		m.log.Info("playback: release identity rejected", "reason", reason, "release", rel.Name, "season", title.Season, "episode", title.Episode)
+	}
+	return false
+}
+
+func (l *identityRejectionLogs) allow(release string, now time.Time) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.last == nil {
+		l.last = lru.New(lru.Options[string, time.Time]{MaxEntries: 4096})
+	}
+	if last, ok := l.last.Get(release); ok && now.Sub(last) < time.Minute {
+		return false
+	}
+	l.last.Add(release, now)
+	return true
+}
+
+// releaseIdentityRejection applies the same episode identity constraints to fresh,
 // warmed, remembered and failover choices. Unknown filename metadata is not
 // proof of identity; it only permits the resolver/file selector to continue.
-func releaseMatchesTitle(rel core.Release, title *core.Title) bool {
+func (m *Manager) releaseIdentityRejection(ctx context.Context, rel core.Release, title *core.Title) string {
 	if title == nil {
-		return true
+		return ""
 	}
 	expected := title.IDs
 	if title.Type == core.TypeEpisode {
@@ -130,13 +162,13 @@ func releaseMatchesTitle(rel core.Release, title *core.Title) bool {
 	}
 	idMatch, idConflict := releaseparse.CompareTitleIDs(rel.ReportedTitleIDs(), expected)
 	if idConflict {
-		return false
+		return "reported_title_id"
 	}
 	if title.Type != core.TypeEpisode {
-		return true
+		return ""
 	}
 	if rel.Target != nil && rel.Target.SeasonSplit && title.EpisodeOrder.Source == core.MetadataTVDB {
-		return false
+		return "tvdb_season_split"
 	}
 	season, episode := title.Season, title.Episode
 	origSeason, origEpisode := season, episode
@@ -144,7 +176,7 @@ func releaseMatchesTitle(rel core.Release, title *core.Title) bool {
 	var valid bool
 	season, episode, valid = targetEpisodeNumbers(rel.Target, season, episode)
 	if !valid {
-		return false
+		return "invalid_target_numbering"
 	}
 	// Zero season denotes a special only when an episode number is known.
 	// Partially hydrated titles still carry usable series/year identity.
@@ -155,7 +187,7 @@ func releaseMatchesTitle(rel core.Release, title *core.Title) bool {
 			siblings = rel.Target.SpecialTitles
 		}
 		if !releaseparse.SpecialMatches(rel.Name, title.Title, siblings, shows) {
-			return false
+			return "special_title"
 		}
 	}
 	info := rel.Info
@@ -177,7 +209,7 @@ func releaseMatchesTitle(rel core.Release, title *core.Title) bool {
 					}
 				}
 				if !found {
-					return false
+					return "season_pack_number"
 				}
 			}
 		} else {
@@ -198,21 +230,21 @@ func releaseMatchesTitle(rel core.Release, title *core.Title) bool {
 				}
 			}
 			if !matched {
-				return false
+				return "episode_number"
 			}
 		}
 	}
 	if rel.Target != nil && episode > 0 &&
 		(rel.Target.Episode != episode || rel.Target.Season != season) {
-		return false
+		return "target_number"
 	}
 	addonEpisode, lookupConflict := releaseparse.CompareTitleIDs(core.IDs{IMDB: rel.StremioEpisodeIMDb}, title.ShowIDs)
 	if lookupConflict {
-		return false
+		return "addon_lookup_id"
 	}
 	addonEpisode = addonEpisode && season > 0
 	if (rel.OpensOnDemand() || addonEpisode) && season > 0 && !title.IsAnime() && addonEpisodeSeriesConflict(info.Title, title) {
-		return false
+		return "addon_series_title"
 	}
 	year := releaseparse.EpisodeSeriesYear(rel.Name, rel.Info.Year)
 	// A dated TVDB release can identify itself with a series name and
@@ -222,14 +254,39 @@ func releaseMatchesTitle(rel core.Release, title *core.Title) bool {
 	dailyMatch := daily && releaseparse.EpisodeMatchesAirDate(info, cmp.Or(title.EpisodeAirDate, title.Released)) &&
 		(releaseparse.TitleMatchesAny(info, title.ShowTitle, title.ShowAlternativeTitles) ||
 			releaseparse.TitleMatchesAny(info, title.ShowOriginalTitle, []string{title.ShowEnglishTitle}))
-	if (daily && !idMatch && !dailyMatch) || !releaseparse.SeriesYearMatches(year, title.ShowYear) ||
-		((season != 0 || episode <= 0) && year == 0 && !idMatch && !dailyMatch && !addonEpisode && !releaseparse.EpisodeTitleMatches(rel.Name, title.Title)) {
-		return false
+	if daily && !idMatch && !dailyMatch {
+		return "daily_episode_identity"
 	}
-	// A torrent descriptor embeds the expected identity for file selection.
-	// Older cached descriptors must be resolved again to acquire that target.
-	return rel.Protocol != core.ProtocolTorrent || title.ShowYear <= 0 ||
-		(rel.Target != nil && rel.Target.ShowYear == title.ShowYear && rel.Target.EpisodeTitle == title.Title)
+	if !releaseparse.SeriesYearMatches(year, title.ShowYear) {
+		return "series_year"
+	}
+	if releaseparse.ExactNumberedEpisode(rel.Name, info, season, episode) {
+		if releaseparse.EpisodeSubtitleConflict(rel.Name, title, func() map[core.RatingKey][]string {
+			show := title.EpisodeShowKey()
+			catalog, ok := m.deps.Catalog.(interface {
+				StoredEpisodeTitles(context.Context, core.RatingKey) (map[core.RatingKey][]string, error)
+			})
+			if !ok || show == 0 {
+				return nil
+			}
+			titles, err := catalog.StoredEpisodeTitles(ctx, show)
+			if err != nil {
+				return nil
+			}
+			return titles
+		}) {
+			return "subtitle_names_another_episode"
+		}
+	} else if (season != 0 || episode <= 0) && year == 0 && !idMatch && !dailyMatch && !addonEpisode &&
+		!releaseparse.EpisodeTitleMatches(rel.Name, title.Title) {
+		return "episode_subtitle"
+	}
+	// Older torrent descriptors must be resolved again to acquire a current file target.
+	if rel.Protocol == core.ProtocolTorrent && title.ShowYear > 0 &&
+		(rel.Target == nil || rel.Target.ShowYear != title.ShowYear || rel.Target.EpisodeTitle != title.Title) {
+		return "torrent_target_identity"
+	}
+	return ""
 }
 
 func addonEpisodeSeriesConflict(name string, title *core.Title) bool {
@@ -245,7 +302,7 @@ func (m *Manager) rememberedReleaseMatchesTitle(ctx context.Context, rel core.Re
 	}); ok {
 		return checker.RememberedReleaseAllowed(ctx, title, rel)
 	}
-	return releaseMatchesTitle(rel, title)
+	return m.releaseMatchesTitle(ctx, rel, title)
 }
 
 // Use the same known absolute number as the resolver, including season one's

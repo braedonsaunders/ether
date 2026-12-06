@@ -117,7 +117,7 @@ func (m *Manager) preferVideoCopy(ctx context.Context, s *session, profile core.
 			}
 			facts = estimator.EstimateReleaseMedia(s.title, alt, s.user.AudioLanguages)
 		}
-		if !canCopy(facts, &core.Resolution{Release: alt}) || !releaseMatchesTitle(alt, s.title) {
+		if !canCopy(facts, &core.Resolution{Release: alt}) || !m.releaseMatchesTitle(ctx, alt, s.title) {
 			continue
 		}
 		if m.releaseBlocked(ctx, alt.ID) || m.titleReleaseRejected(ctx, s.ident.key, alt) ||
