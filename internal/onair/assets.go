@@ -71,21 +71,29 @@ func (s *Service) AssetMetadata(ctx context.Context, digest string) (Asset, erro
 	return a, nil
 }
 func (s *Service) UploadAsset(ctx context.Context, name, kind, license string, r io.Reader) (Asset, error) {
+	b, mime, err := s.validateAssetUpload(ctx, kind, license, r)
+	if err != nil {
+		return Asset{}, err
+	}
+	return s.putAsset(ctx, name, kind, license, mime, b)
+}
+
+func (s *Service) validateAssetUpload(ctx context.Context, kind, license string, r io.Reader) ([]byte, string, error) {
 	b, e := io.ReadAll(io.LimitReader(r, assetLimit+1))
 	if e != nil {
-		return Asset{}, e
+		return nil, "", e
 	}
 	if len(b) == 0 || len(b) > assetLimit {
-		return Asset{}, fmt.Errorf("asset must be between 1 byte and 32 MB")
+		return nil, "", fmt.Errorf("asset must be between 1 byte and 32 MB")
 	}
 	mime := http.DetectContentType(b)
 	switch kind {
 	case "font":
 		if strings.TrimSpace(license) == "" {
-			return Asset{}, fmt.Errorf("font licence required")
+			return nil, "", fmt.Errorf("font licence required")
 		}
 		if _, e = opentype.Parse(b); e != nil {
-			return Asset{}, e
+			return nil, "", e
 		}
 		mime = "font/ttf"
 	case "image":
@@ -105,20 +113,20 @@ func (s *Service) UploadAsset(ctx context.Context, name, kind, license string, r
 			}
 		}
 		if e != nil {
-			return Asset{}, e
+			return nil, "", e
 		}
 	case "audio", "video":
 		if s.o.Probe == nil {
-			return Asset{}, fmt.Errorf("media probe unavailable")
+			return nil, "", fmt.Errorf("media probe unavailable")
 		}
 		f, e := os.CreateTemp(s.o.Dir, ".probe-*")
 		if e != nil {
-			return Asset{}, e
+			return nil, "", e
 		}
 		defer os.Remove(f.Name())
 		if _, e = f.Write(b); e != nil {
 			f.Close()
-			return Asset{}, e
+			return nil, "", e
 		}
 		f.Close()
 		// Lossless owner stings have a separate, explicitly selected demuxer.
@@ -136,7 +144,7 @@ func (s *Service) UploadAsset(ctx context.Context, name, kind, license string, r
 			}
 			if format != "" {
 				if s.o.FFmpeg == nil {
-					return Asset{}, fmt.Errorf("audio conversion unavailable")
+					return nil, "", fmt.Errorf("audio conversion unavailable")
 				}
 				out := f.Name() + ".m4a"
 				defer os.Remove(out)
@@ -144,24 +152,24 @@ func (s *Service) UploadAsset(ctx context.Context, name, kind, license string, r
 				defer cancel()
 				cmd := exec.CommandContext(cctx, s.o.FFmpeg(), "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-protocol_whitelist", "file,pipe", "-format_whitelist", format, "-f", format, "-i", f.Name(), "-map", "0:a:0", "-vn", "-t", "31", "-ac", "2", "-ar", "48000", "-c:a", "aac", "-b:a", "192k", "-threads", "1", out)
 				if e = cmd.Run(); e != nil {
-					return Asset{}, fmt.Errorf("convert audio asset: %w", e)
+					return nil, "", fmt.Errorf("convert audio asset: %w", e)
 				}
 				b, e = os.ReadFile(out)
 				if e != nil {
-					return Asset{}, e
+					return nil, "", e
 				}
 				if e = os.WriteFile(f.Name(), b, 0600); e != nil {
-					return Asset{}, e
+					return nil, "", e
 				}
 				mime = "audio/mp4"
 			}
 		}
 		info, e := s.o.Probe(ctx, f.Name())
 		if e != nil {
-			return Asset{}, e
+			return nil, "", e
 		}
 		if info.Duration <= 0 || info.Duration > 30*time.Second {
-			return Asset{}, fmt.Errorf("asset duration must be at most 30 seconds")
+			return nil, "", fmt.Errorf("asset duration must be at most 30 seconds")
 		}
 		found := false
 		for _, st := range info.Streams {
@@ -170,12 +178,12 @@ func (s *Service) UploadAsset(ctx context.Context, name, kind, license string, r
 			}
 		}
 		if !found {
-			return Asset{}, fmt.Errorf("asset has no %s stream", kind)
+			return nil, "", fmt.Errorf("asset has no %s stream", kind)
 		}
 	default:
-		return Asset{}, fmt.Errorf("unknown asset kind")
+		return nil, "", fmt.Errorf("unknown asset kind")
 	}
-	return s.putAsset(ctx, name, kind, license, mime, b)
+	return b, mime, nil
 }
 func (s *Service) Assets(ctx context.Context) ([]Asset, error) {
 	rows, e := s.db.QueryContext(ctx, "SELECT digest,name,kind,size,license,mime,source,attribution,COALESCE(duration_ms,0),width,height FROM onair_assets ORDER BY created_at")

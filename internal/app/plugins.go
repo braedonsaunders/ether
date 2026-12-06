@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -150,6 +151,12 @@ func (a *App) buildPlugins(ctx context.Context, cfg config.Config) (*pluginRunti
 			}
 			_, err := a.onair.ImportStyleFiles(ctx, id, files)
 			return err
+		},
+		StageStyleUpdate: func(ctx context.Context, id string, files map[string][]byte) (func(context.Context, *sql.Tx) error, func(), error) {
+			if a.onair == nil {
+				return nil, nil, fmt.Errorf("On Air is unavailable")
+			}
+			return a.onair.StageStyleUpdate(ctx, id, files)
 		},
 		DB: a.db, Sealer: a.cfg,
 		CheckPackage: kit.CheckInstall,

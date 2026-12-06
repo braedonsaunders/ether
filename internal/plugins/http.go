@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"mime"
 	"net/http"
 	"net/url"
 	"slices"
@@ -402,7 +403,10 @@ func (m *Manager) fail(w http.ResponseWriter, err error) {
 		for i, a := range pie.Added {
 			fields[i] = FieldError{"permissions", a}
 		}
-		writeErr(w, http.StatusConflict, "permission_increase", "This update asks for more access. Review it, then confirm.", fields)
+		writeJSON(w, http.StatusConflict, map[string]any{"error": map[string]any{
+			"code": "permission_increase", "message": "This update asks for more access. Review it, then confirm.",
+			"fields": fields, "confirmation": pie.confirmation,
+		}})
 	case errors.Is(err, ErrNoUpdateSource):
 		writeErr(w, http.StatusConflict, "no_update_source", "This plugin was installed from a file and the marketplace doesn't list it, so there's nothing to check for updates. Install a newer package file to update it.", nil)
 	case errors.Is(err, ErrDigestMismatch):
@@ -1068,27 +1072,28 @@ func (m *Manager) handleUpdate(w http.ResponseWriter, r *http.Request) {
 		AcceptAddedPermissions bool   `json:"acceptAddedPermissions"`
 		ReplaceLibraries       bool   `json:"replaceLibraries"`
 		RebuildConfirmation    string `json:"rebuildConfirmation"`
+		PermissionConfirmation string `json:"permissionConfirmation"`
 	}
-	ct := r.Header.Get("Content-Type")
+	ct, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	var pkgBytes []byte
 	isFileUpload := false
-	if strings.HasPrefix(ct, "multipart/form-data") {
+	if ct == "multipart/form-data" {
 		isFileUpload = true
 		r.Body = http.MaxBytesReader(w, r.Body, 64<<20)
 		if err := r.ParseMultipartForm(1 << 20); err != nil {
 			writeErr(w, http.StatusBadRequest, "invalid", "The package could not be read.", nil)
 			return
 		}
-		defer r.MultipartForm.RemoveAll()
+		defer r.MultipartForm.RemoveAll() //nolint:errcheck
 		file, _, err := r.FormFile("package")
 		if err != nil {
 			writeErr(w, http.StatusBadRequest, "invalid", "The package is missing.", nil)
 			return
 		}
-		defer file.Close()
+		defer file.Close() //nolint:errcheck
 		b, err := io.ReadAll(file)
 		if err != nil {
-			m.fail(w, err)
+			writeErr(w, http.StatusBadRequest, "invalid", "The package could not be read.", nil)
 			return
 		}
 		pkgBytes = b
@@ -1098,11 +1103,11 @@ func (m *Manager) handleUpdate(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-	} else if strings.HasPrefix(ct, "application/octet-stream") || strings.HasPrefix(ct, "application/zip") {
+	} else if ct == "application/octet-stream" || ct == "application/zip" {
 		isFileUpload = true
-		b, err := io.ReadAll(io.LimitReader(r.Body, 64<<20))
+		b, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 64<<20))
 		if err != nil {
-			m.fail(w, err)
+			writeErr(w, http.StatusBadRequest, "invalid", "The package could not be read.", nil)
 			return
 		}
 		pkgBytes = b
@@ -1115,6 +1120,7 @@ func (m *Manager) handleUpdate(w http.ResponseWriter, r *http.Request) {
 		ReplaceLibraries:           body.ReplaceLibraries,
 		requireRebuildConfirmation: true,
 		rebuildConfirmation:        body.RebuildConfirmation,
+		permissionConfirmation:     body.PermissionConfirmation,
 	}
 	var (
 		rec Record

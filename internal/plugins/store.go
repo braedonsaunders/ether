@@ -449,25 +449,28 @@ func digestOf(b []byte) string {
 }
 
 // putFiles stores a version's artifact files (manifest, code, strings).
-func (s *storage) putFiles(ctx context.Context, plugin, version string, files map[string][]byte) error {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
+func (s *storage) putFiles(ctx context.Context, db sqlExecutor, plugin, version string, files map[string][]byte) error {
+	// Replace the complete bundle, including files removed by same-version builds.
+	if _, err := db.ExecContext(ctx, `DELETE FROM plugins_artifacts WHERE plugin=? AND version=?`, plugin, version); err != nil {
 		return err
 	}
-	defer tx.Rollback() //nolint:errcheck
 	for path, content := range files {
-		if _, err := tx.ExecContext(ctx, `INSERT INTO plugins_artifacts(plugin,version,path,content,digest,created) VALUES(?,?,?,?,?,?) ON CONFLICT(plugin,version,path) DO UPDATE SET content=excluded.content,digest=excluded.digest`,
+		if _, err := db.ExecContext(ctx, `INSERT INTO plugins_artifacts(plugin,version,path,content,digest,created) VALUES(?,?,?,?,?,?)`,
 			plugin, version, path, content, digestOf(content), s.now().Unix()); err != nil {
 			return err
 		}
 	}
-	return tx.Commit()
+	return nil
 }
 
 // dropOtherVersions deletes a plugin's artifact files except the current
 // and previous versions, the only two install, runtime and rollback read.
 func (s *storage) dropOtherVersions(ctx context.Context, plugin, current, previous string) error {
-	_, err := s.db.ExecContext(ctx, `DELETE FROM plugins_artifacts WHERE plugin=? AND version<>? AND version<>?`, plugin, current, previous)
+	return dropPluginVersions(ctx, s.db, plugin, current, previous)
+}
+
+func dropPluginVersions(ctx context.Context, db sqlExecutor, plugin, current, previous string) error {
+	_, err := db.ExecContext(ctx, `DELETE FROM plugins_artifacts WHERE plugin=? AND version<>? AND version<>?`, plugin, current, previous)
 	return err
 }
 
@@ -504,11 +507,7 @@ func readGrants(ctx context.Context, db rowQueryer, plugin string) (Grants, erro
 }
 
 // saveGrants commits a folder change and its private outbox entry together.
-func (s *storage) saveGrants(ctx context.Context, r Record, g Grants, previous Manifest, install bool) (int, error) {
-	raw, err := json.Marshal(g)
-	if err != nil {
-		return 0, err
-	}
+func (s *storage) saveGrants(ctx context.Context, r Record, g *Grants, previous Manifest, preserve bool, install func(*sql.Tx) error) (int, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, err
@@ -518,6 +517,16 @@ func (s *storage) saveGrants(ctx context.Context, r Record, g Grants, previous M
 		return 0, err
 	}
 
+	if preserve {
+		*g, err = readGrants(ctx, tx, r.ID)
+		if err != nil {
+			return 0, err
+		}
+	}
+	raw, err := json.Marshal(g)
+	if err != nil {
+		return 0, err
+	}
 	var change *Event
 	if r.Enabled && declaresFolderRead(r.Manifest) && r.Manifest.HasCapability(CapEvents) && !g.revoked("events") {
 		if meta := r.Manifest.Ether.Contributes.Events; meta != nil && slices.Contains(meta.Subscribe, EventPluginFoldersChanged) {
@@ -525,7 +534,7 @@ func (s *storage) saveGrants(ctx context.Context, r Record, g Grants, previous M
 			if err != nil {
 				return 0, err
 			}
-			roots := folderRoots(r.Manifest, g)
+			roots := folderRoots(r.Manifest, *g)
 			if !slices.Equal(folderRoots(previous, old), roots) || old.revoked("folders") != g.revoked("folders") {
 				payload, _ := json.Marshal(FolderRootsChangedPayload{Roots: roots})
 				change = &Event{ID: newEventID(), Name: EventPluginFoldersChanged, At: s.now(), Payload: payload}
@@ -536,8 +545,8 @@ func (s *storage) saveGrants(ctx context.Context, r Record, g Grants, previous M
 	if _, err := tx.ExecContext(ctx, `INSERT INTO plugins_grants(plugin,grants) VALUES(?,?) ON CONFLICT(plugin) DO UPDATE SET grants=excluded.grants`, r.ID, string(raw)); err != nil {
 		return 0, err
 	}
-	if install {
-		if err := s.upsertRecord(ctx, tx, r); err != nil {
+	if install != nil {
+		if err := install(tx); err != nil {
 			return 0, err
 		}
 	}
@@ -561,7 +570,11 @@ type settingsRow struct {
 type settingsDocument struct{ settings, secrets, strings, schema string }
 
 func (s *storage) settings(ctx context.Context, plugin string) (settingsRow, error) {
-	doc, err := s.readSettings(ctx, plugin)
+	return readSettingsRow(ctx, s.db, plugin)
+}
+
+func readSettingsRow(ctx context.Context, db rowQueryer, plugin string) (settingsRow, error) {
+	doc, err := readSettingsDocument(ctx, db, plugin)
 	if err != nil {
 		return settingsRow{}, err
 	}
@@ -582,8 +595,12 @@ func (s *storage) requestSettings(ctx context.Context, plugin string) (settingsR
 }
 
 func (s *storage) readSettings(ctx context.Context, plugin string) (settingsDocument, error) {
+	return readSettingsDocument(ctx, s.db, plugin)
+}
+
+func readSettingsDocument(ctx context.Context, db rowQueryer, plugin string) (settingsDocument, error) {
 	var doc settingsDocument
-	err := s.db.QueryRowContext(ctx, `SELECT settings,secrets,strings,schema_doc FROM plugins_settings WHERE plugin=?`, plugin).
+	err := db.QueryRowContext(ctx, `SELECT settings,secrets,strings,schema_doc FROM plugins_settings WHERE plugin=?`, plugin).
 		Scan(&doc.settings, &doc.secrets, &doc.strings, &doc.schema)
 	if errors.Is(err, sql.ErrNoRows) {
 		return settingsDocument{settings: "{}", secrets: "{}", strings: "{}"}, nil
@@ -618,6 +635,14 @@ func (doc settingsDocument) decode() (settingsRow, error) {
 }
 
 func (s *storage) putSettings(ctx context.Context, plugin string, row settingsRow) error {
+	if err := s.writeSettings(ctx, s.db, plugin, row); err != nil {
+		return err
+	}
+	s.settingsRevision.Add(1)
+	return nil
+}
+
+func (s *storage) writeSettings(ctx context.Context, db sqlExecutor, plugin string, row settingsRow) error {
 	set, err := json.Marshal(row.Settings)
 	if err != nil {
 		return err
@@ -630,11 +655,8 @@ func (s *storage) putSettings(ctx context.Context, plugin string, row settingsRo
 	if err != nil {
 		return err
 	}
-	_, err = s.db.ExecContext(ctx, `INSERT INTO plugins_settings(plugin,settings,secrets,strings,schema_doc) VALUES(?,?,?,?,?) ON CONFLICT(plugin) DO UPDATE SET settings=excluded.settings,secrets=excluded.secrets,strings=excluded.strings,schema_doc=excluded.schema_doc`,
+	_, err = db.ExecContext(ctx, `INSERT INTO plugins_settings(plugin,settings,secrets,strings,schema_doc) VALUES(?,?,?,?,?) ON CONFLICT(plugin) DO UPDATE SET settings=excluded.settings,secrets=excluded.secrets,strings=excluded.strings,schema_doc=excluded.schema_doc`,
 		plugin, string(set), string(sec), string(str), string(row.Schema))
-	if err == nil {
-		s.settingsRevision.Add(1)
-	}
 	return err
 }
 

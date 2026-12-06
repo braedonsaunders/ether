@@ -51,7 +51,16 @@ func newID() string {
 func normalizeFont(s string) string {
 	return strings.ToLower(strings.NewReplacer(" ", "", "-", "", "_", "").Replace(s))
 }
+
+type lookAssetQueryer interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
 func (s *Service) validateLook(ctx context.Context, l Look) error {
+	return validateLookWithAssets(ctx, s.db, l)
+}
+
+func validateLookWithAssets(ctx context.Context, assets lookAssetQueryer, l Look) error {
 	if l.Screens != nil {
 		for _, v := range []string{l.Screens.OffAir, l.Screens.NoSignal} {
 			if !strings.Contains(" card static bars brb testcard error ", " "+v+" ") {
@@ -70,7 +79,7 @@ func (s *Service) validateLook(ctx context.Context, l Look) error {
 	for _, f := range []string{l.Brand.Type.Display, l.Brand.Type.Body} {
 		if !strings.Contains(known, " "+normalizeFont(f)+" ") {
 			var n int
-			if e := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM onair_assets WHERE digest=? AND kind='font'", f).Scan(&n); e != nil || n == 0 {
+			if e := assets.QueryRowContext(ctx, "SELECT COUNT(*) FROM onair_assets WHERE digest=? AND kind='font'", f).Scan(&n); e != nil || n == 0 {
 				return fmt.Errorf("unknown font %q", f)
 			}
 		}
@@ -113,7 +122,7 @@ func (s *Service) validateLook(ctx context.Context, l Look) error {
 	if l.Brand.Energy < 0 || l.Brand.Energy > 1 {
 		return fmt.Errorf("energy must be between 0 and 1")
 	}
-	return s.validateScenes(ctx, l)
+	return validateScenes(ctx, assets, l)
 }
 func (s *Service) Looks(ctx context.Context) ([]Look, error) {
 	rows, e := s.db.QueryContext(ctx, "SELECT data FROM onair_looks ORDER BY id")
@@ -197,43 +206,52 @@ func (s *Service) saveLook(ctx context.Context, l Look) (Look, error) {
 	}
 	l.Render = nil
 	l.Pack = nil
-	b, e := json.Marshal(l)
-	if e != nil {
-		return l, e
-	}
 	s.assetMu.Lock()
 	defer s.assetMu.Unlock()
-
-	tx, e := s.db.BeginTx(ctx, nil)
-	if e != nil {
-		return l, e
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return l, err
 	}
 	defer tx.Rollback()
-	if _, e = tx.ExecContext(ctx, "INSERT INTO onair_looks(id,data,updated_at) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data,updated_at=excluded.updated_at", l.ID, string(b), time.Now().Unix()); e != nil {
-		return l, e
+	if err := writeLook(ctx, tx, l, ""); err != nil {
+		return l, err
 	}
-	if _, e = tx.ExecContext(ctx, "DELETE FROM onair_look_assets WHERE look_id=?", l.ID); e != nil {
-		return l, e
+	if err := tx.Commit(); err != nil {
+		return l, err
+	}
+	s.publishLook(l)
+	return l, nil
+}
+
+func writeLook(ctx context.Context, tx *sql.Tx, l Look, packID string) error {
+	b, err := json.Marshal(l)
+	if err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, "INSERT INTO onair_looks(id,data,updated_at,pack_id) VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data,updated_at=excluded.updated_at,pack_id=COALESCE(NULLIF(excluded.pack_id,''),onair_looks.pack_id)", l.ID, string(b), time.Now().Unix(), packID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, "DELETE FROM onair_look_assets WHERE look_id=?", l.ID); err != nil {
+		return err
 	}
 	re := regexp.MustCompile(`"([a-f0-9]{64})"`)
 	for _, m := range re.FindAllSubmatch(b, -1) {
-		if _, e = tx.ExecContext(ctx, "INSERT INTO onair_look_assets(look_id,digest) VALUES(?,?) ON CONFLICT(look_id,digest) DO NOTHING", l.ID, string(m[1])); e != nil {
-			return l, fmt.Errorf("referenced asset missing: %w", e)
+		if _, err := tx.ExecContext(ctx, "INSERT INTO onair_look_assets(look_id,digest) VALUES(?,?) ON CONFLICT(look_id,digest) DO NOTHING", l.ID, string(m[1])); err != nil {
+			return fmt.Errorf("referenced asset missing: %w", err)
 		}
 	}
-	e = tx.Commit()
-
-	if e == nil {
-		s.mu.Lock()
-		s.looks[l.ID] = l
-		s.mu.Unlock()
-		// Never eagerly render on look save; only update cached-hash accounting
-		// and wake watchUpcoming in case an active viewer is currently watching.
-		s.refreshLookHashes(l)
-		s.WakeUpcoming()
-	}
-	return l, e
+	return nil
 }
+
+func (s *Service) publishLook(l Look) {
+	s.mu.Lock()
+	s.looks[l.ID] = l
+	s.mu.Unlock()
+	// Only refresh accounting here. Rendering starts when a viewer needs it.
+	s.refreshLookHashes(l)
+	s.WakeUpcoming()
+}
+
 func (s *Service) DeleteLook(ctx context.Context, id string) error {
 	_, e := s.db.ExecContext(ctx, "DELETE FROM onair_looks WHERE id=?", id)
 	if e == nil {

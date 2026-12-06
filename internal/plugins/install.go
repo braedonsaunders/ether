@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -483,7 +484,7 @@ const (
 )
 
 func previewSourceCacheKey(src Source) string {
-	if src.Kind != "url" && src.Kind != "catalogue" {
+	if len(src.Pkg) > 0 || (src.Kind != "url" && src.Kind != "catalogue") {
 		return ""
 	}
 	if strings.TrimSpace(src.URL) == "" {
@@ -697,6 +698,8 @@ type InstallOptions struct {
 	ReplaceLibraries           bool
 	rebuildConfirmation        string
 	requireRebuildConfirmation bool
+	fileUpdateDigest           string
+	permissionConfirmation     string
 }
 
 type libraryLevelChangeError struct {
@@ -777,6 +780,19 @@ func (m *Manager) Install(ctx context.Context, p *Preview, opts InstallOptions) 
 		return Record{}, curErr
 	}
 	existing := curErr == nil
+	if opts.fileUpdateDigest != "" {
+		if !existing {
+			return Record{}, ErrNotFound
+		}
+		if cur.Manifest.IsStremioOnly() || man.IsStremioOnly() {
+			return Record{}, &ValidationError{Fields: []FieldError{{Field: "package", Message: "The package could not be read."}}}
+		}
+		if (cur.Verified || cur.SourceKind == "catalogue") && !p.source.Verified {
+			return Record{}, ErrDigestMismatch
+		}
+		opts.Grants, opts.Settings = Grants{}, nil
+		opts.AutoUpdate, opts.Shadow = cur.AutoUpdate, cur.Shadow
+	}
 	replaceLibraries := false
 	if existing {
 		if CompareSemVer(man.Version, cur.Version) <= 0 && man.Version != cur.Version {
@@ -786,8 +802,14 @@ func (m *Manager) Install(ctx context.Context, p *Preview, opts InstallOptions) 
 			}
 		}
 		added := m.permissionDiff(cur.Manifest, man)
-		if len(added) > 0 && !opts.AcceptAddedPermissions {
-			return Record{}, &PermissionIncreaseError{Added: added}
+		if len(added) > 0 {
+			var confirmation string
+			if opts.fileUpdateDigest != "" {
+				confirmation = digestOf(append(bytes.Clone(cur.ManifestRaw), opts.fileUpdateDigest...))
+			}
+			if !opts.AcceptAddedPermissions || (confirmation != "" && opts.permissionConfirmation != confirmation) {
+				return Record{}, &PermissionIncreaseError{Added: added, confirmation: confirmation}
+			}
 		}
 		prevKinds, nextKinds := mediaKindsOf(cur.Manifest), mediaKindsOf(man)
 		if err := ValidateMediaKindsUpgrade(prevKinds, nextKinds); err != nil {
@@ -806,16 +828,26 @@ func (m *Manager) Install(ctx context.Context, p *Preview, opts InstallOptions) 
 			replaceLibraries = true
 		}
 	}
-	if man.Ether != nil && man.Ether.Runtime.Kind == "data" {
-		if m.deps.ImportStylePack == nil {
-			return Record{}, fmt.Errorf("plugins: style import is unavailable")
+	var writeStyle func(context.Context, *sql.Tx) error
+	var publishStyle func()
+	if man.RuntimeKind() == "data" {
+		if opts.fileUpdateDigest != "" {
+			if m.deps.StageStyleUpdate == nil {
+				return Record{}, fmt.Errorf("plugins: style import is unavailable")
+			}
+			var err error
+			writeStyle, publishStyle, err = m.deps.StageStyleUpdate(ctx, man.ID, p.files)
+			if err != nil {
+				return Record{}, err
+			}
+		} else {
+			if m.deps.ImportStylePack == nil {
+				return Record{}, fmt.Errorf("plugins: style import is unavailable")
+			}
+			if err := m.deps.ImportStylePack(ctx, man.ID, p.files); err != nil {
+				return Record{}, err
+			}
 		}
-		if err := m.deps.ImportStylePack(ctx, man.ID, p.files); err != nil {
-			return Record{}, err
-		}
-	}
-	if err := m.store.putFiles(ctx, man.ID, man.Version, p.files); err != nil {
-		return Record{}, err
 	}
 	r := Record{
 		ID: man.ID, Name: man.Name, Version: man.Version, Manifest: man, ManifestRaw: p.manifestRaw,
@@ -828,6 +860,9 @@ func (m *Manager) Install(ctx context.Context, p *Preview, opts InstallOptions) 
 	if existing {
 		r.InstalledAt = cur.InstalledAt
 		r.Enabled = cur.Enabled
+		if opts.fileUpdateDigest != "" && !cur.Verified && cur.SourceKind != "catalogue" && cur.SourceURL != "" {
+			r.SourceKind, r.SourceURL = cur.SourceKind, cur.SourceURL
+		}
 		if cur.Version != man.Version {
 			r.PrevVersion = cur.Version
 		} else {
@@ -838,9 +873,11 @@ func (m *Manager) Install(ctx context.Context, p *Preview, opts InstallOptions) 
 	// on fresh install, pre-grant any local-network hosts declared in the manifest.
 	g := opts.Grants
 	if existing && g.Viewers == nil && g.Folders == nil && g.LocalHosts == nil && g.OperatorHosts == nil && g.Revoked == nil {
-		if old, err := m.store.grants(ctx, man.ID); err == nil {
-			g = old
+		old, err := m.store.grants(ctx, man.ID)
+		if err != nil {
+			return Record{}, err
 		}
+		g = old
 	} else if !existing && g.LocalHosts == nil {
 		g.LocalHosts = DeclaredLocalHosts(man)
 	}
@@ -861,45 +898,92 @@ func (m *Manager) Install(ctx context.Context, p *Preview, opts InstallOptions) 
 	if p.source.LAN {
 		g.LAN = true
 	}
-	row, err := m.store.settings(ctx, man.ID)
-	if err != nil {
-		return Record{}, err
+	// Pause new calls to this plugin while its bundle changes. Other plugins
+	// can keep using their cached runtimes while the write is in progress.
+	m.mu.Lock()
+	if m.runtimeReplacing[man.ID] {
+		m.mu.Unlock()
+		return Record{}, ErrBusy
 	}
-	if existing {
-		if _, err := m.store.sealSettings(cur, row); err != nil {
-			return Record{}, err
+	if m.runtimeReplacing == nil {
+		m.runtimeReplacing = map[string]bool{}
+	}
+	m.runtimeReplacing[man.ID] = true
+	m.mu.Unlock()
+	dropped, err := m.store.saveGrants(ctx, r, &g, cur.Manifest, opts.fileUpdateDigest != "", func(tx *sql.Tx) error {
+		if opts.fileUpdateDigest != "" {
+			// Lock the installed row and make sure the update we reviewed is
+			// still based on the installed package and its current controls.
+			result, err := tx.ExecContext(ctx, `UPDATE plugins_installed SET version=version
+				WHERE id=? AND manifest=? AND verified=? AND source_kind=? AND enabled=? AND shadow=? AND auto_update=? AND prev_version=?`,
+				cur.ID, string(cur.ManifestRaw), bi(cur.Verified), cur.SourceKind, bi(cur.Enabled), bi(cur.Shadow), bi(cur.AutoUpdate), cur.PrevVersion)
+			if err != nil {
+				return err
+			}
+			if n, err := result.RowsAffected(); err != nil || n != 1 {
+				return &ValidationError{Fields: []FieldError{{Field: "package", Message: "The request was not understood."}}}
+			}
 		}
-	}
-	row.Strings = p.resolvedStrings
-	row.Schema = p.resolvedSettings
-	if _, err := m.store.sealSettings(r, row); err != nil {
-		return Record{}, err
-	}
-	if opts.Settings != nil {
-		if err := m.store.applySettings(r, &row, opts.Settings); err != nil {
-			return Record{}, err
+		row, err := readSettingsRow(ctx, tx, man.ID)
+		if err != nil {
+			return err
 		}
-	}
-	if err := m.store.putSettings(ctx, man.ID, row); err != nil {
-		return Record{}, err
-	}
-	dropped, err := m.store.saveGrants(ctx, r, g, cur.Manifest, true)
+		if existing {
+			if _, err := m.store.sealSettings(cur, row); err != nil {
+				return err
+			}
+		}
+		row.Strings = p.resolvedStrings
+		row.Schema = p.resolvedSettings
+		if _, err := m.store.sealSettings(r, row); err != nil {
+			return err
+		}
+		if opts.Settings != nil {
+			if err := m.store.applySettings(r, &row, opts.Settings); err != nil {
+				return err
+			}
+		}
+		if err := m.store.putFiles(ctx, tx, man.ID, man.Version, p.files); err != nil {
+			return err
+		}
+		if err := m.store.writeSettings(ctx, tx, man.ID, row); err != nil {
+			return err
+		}
+		if err := m.store.upsertRecord(ctx, tx, r); err != nil {
+			return err
+		}
+		if writeStyle != nil {
+			if err := writeStyle(ctx, tx); err != nil {
+				return err
+			}
+		}
+		if existing {
+			return dropPluginVersions(ctx, tx, man.ID, r.Version, r.PrevVersion)
+		}
+		return nil
+	})
+	m.mu.Lock()
 	if err != nil {
+		delete(m.runtimeReplacing, man.ID)
+		m.mu.Unlock()
 		return Record{}, err
+	}
+	m.store.settingsRevision.Add(1)
+	runtimes := m.detachRuntimesLocked(man.ID)
+	m.mu.Unlock()
+	m.finishRuntimeClose(man.ID, runtimes)
+	m.mu.Lock()
+	delete(m.runtimeReplacing, man.ID)
+	m.mu.Unlock()
+	if publishStyle != nil {
+		publishStyle()
 	}
 	m.pruneBlockedOperatorHosts(man.ID, g.OperatorHosts)
 	m.noteOutboxDrops(ctx, r, dropped)
-	if existing {
-		// Only the current and previous bundles are ever read again
-		// (runtime, rollback); older ones are dead blobs.
-		if err := m.store.dropOtherVersions(ctx, man.ID, r.Version, r.PrevVersion); err != nil {
-			m.log.Warn("plugin install: dropping old artifacts failed", "plugin", man.ID, "err", err)
-		}
-	}
 	if h, err := m.store.health(ctx, man.ID); err == nil && h.Status == "" {
 		_ = m.store.putHealth(ctx, man.ID, Health{Status: "ok", Observed: map[string]int{}})
 	}
-	m.closeRuntime(man.ID)
+	ctx = context.WithoutCancel(ctx)
 	saved, err := m.store.record(ctx, man.ID)
 	if err != nil {
 		return Record{}, err
@@ -950,7 +1034,10 @@ func sourceKindOf(s Source) string {
 var ErrNoUpdateSource = errors.New("this plugin was installed from a file and the marketplace does not list it, so Ether cannot check it for updates")
 
 // PermissionIncreaseError reports an update that asks for more access.
-type PermissionIncreaseError struct{ Added []string }
+type PermissionIncreaseError struct {
+	Added        []string
+	confirmation string
+}
 
 func (e *PermissionIncreaseError) Error() string {
 	return "plugins: this update asks for more access: " + strings.Join(e.Added, "; ")
@@ -1052,31 +1139,36 @@ func (m *Manager) UpdateFromPackage(ctx context.Context, id string, pkg []byte, 
 	if err != nil {
 		return Record{}, err
 	}
-	p, err := m.PreviewInstall(ctx, Source{Kind: "pkg", Pkg: pkg})
+	src := Source{Kind: "pkg", Pkg: pkg}
+	if cur.Verified || cur.SourceKind == "catalogue" {
+		// Ether signs the catalogue, which pins the archive's SHA-256.
+		// An archive's optional internal digest cannot prove who published it.
+		raw, _, err := readPkg(pkg)
+		if err != nil {
+			return Record{}, err
+		}
+		man, err := ParseManifest(raw)
+		if err != nil {
+			return Record{}, err
+		}
+		if man.ID != id {
+			return Record{}, packageIDMismatch()
+		}
+		src.Kind, src.ID, src.Version = "catalogue", id, man.Version
+	}
+	p, err := m.PreviewInstall(ctx, src)
 	if err != nil {
 		return Record{}, err
 	}
 	if p.Manifest.ID != id {
-		return Record{}, &ValidationError{
-			Fields: []FieldError{{
-				Field:   "package",
-				Message: fmt.Sprintf("This package is for %q, not %q.", p.Manifest.ID, id),
-			}},
-		}
+		return Record{}, packageIDMismatch()
 	}
-	// Preserve existing operational state and grants when updating in place.
-	opts.Grants = Grants{}
-	opts.Settings = nil
-	opts.AutoUpdate = cur.AutoUpdate
-	opts.Shadow = cur.Shadow
-	rec, err := m.Install(ctx, p, opts)
-	if err != nil {
-		return Record{}, err
-	}
-	// Clear any stale pending update banner after a manual file update.
-	_, _ = m.store.db.ExecContext(ctx, `UPDATE plugins SET update_version='', update_manifest='', update_url='', update_sha256='', update_files_json='' WHERE id=?`, id)
-	rec.UpdateVersion = ""
-	return rec, nil
+	opts.fileUpdateDigest = digestOf(pkg)
+	return m.Install(ctx, p, opts)
+}
+
+func packageIDMismatch() error {
+	return &ValidationError{Fields: []FieldError{{Field: "package", Message: "The package could not be read."}}}
 }
 
 // ApplyUpdate installs a pending update previously stored by CheckUpdate.

@@ -2023,26 +2023,31 @@ export function createPluginsMock(): {
       });
     }
     if (method === "POST" && seg[2] === "update" && seg.length === 3) {
-      const accept = Boolean(
-        (body as { acceptAddedPermissions?: boolean } | null)?.acceptAddedPermissions,
-      );
-      if (!d.updateVersion) {
+      const fromFile = body instanceof FormData;
+      const options = fromFile ? JSON.parse(String(body.get("options") ?? "{}")) : body;
+      const accept = fromFile
+        ? options?.acceptAddedPermissions && options?.permissionConfirmation === "mock-file-access"
+        : options?.acceptAddedPermissions;
+      const nextVersion = fromFile ? (d.updateVersion ?? "2.0.0") : d.updateVersion;
+      const added = fromFile ? ["Connects to api.example.com"] : (d.addedPermissions ?? []);
+      if (!nextVersion) {
         return json({ error: { code: "error", message: "No update is waiting." } }, 400);
       }
-      if ((d.addedPermissions?.length ?? 0) > 0 && !accept) {
+      if (added.length > 0 && !accept) {
         return json(
           {
             error: {
               code: "permission_increase",
               message: "This update asks for more access. Review it, then confirm.",
-              fields: (d.addedPermissions ?? []).map((a) => ({ field: "permissions", message: a })),
+              fields: added.map((a) => ({ field: "permissions", message: a })),
+              confirmation: fromFile ? "mock-file-access" : undefined,
             },
           },
           409,
         );
       }
       d.prevVersion = d.version;
-      d.version = d.updateVersion;
+      d.version = nextVersion;
       d.updateVersion = undefined;
       d.addedPermissions = undefined;
       bump();

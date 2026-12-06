@@ -14,7 +14,7 @@ import (
 
 var controlToken = regexp.MustCompile(`\{control\.([^{}]+)\}`)
 
-func (s *Service) validateScenes(ctx context.Context, l Look) error {
+func validateScenes(ctx context.Context, assets lookAssetQueryer, l Look) error {
 	controls := map[string]StyleControl{}
 	for _, c := range l.Controls {
 		if c.ID == "" || controls[c.ID].ID != "" {
@@ -52,7 +52,7 @@ func (s *Service) validateScenes(ctx context.Context, l Look) error {
 			query += " AND kind=?"
 			args = append(args, kind)
 		}
-		if err := s.db.QueryRowContext(ctx, query, args...).Scan(&n); err != nil {
+		if err := assets.QueryRowContext(ctx, query, args...).Scan(&n); err != nil {
 			return err
 		}
 		if n == 0 {

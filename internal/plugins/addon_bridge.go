@@ -46,7 +46,7 @@ func (m *Manager) AddonFetch(ctx context.Context, id, route string) (Response, e
 	if rec.SourceURL == "" {
 		return Response{}, ErrNoAddon
 	}
-	rt, err := m.addonRuntime(rec)
+	rt, err := m.addonRuntime(ctx, rec)
 	if err != nil {
 		return Response{}, err
 	}
@@ -56,33 +56,58 @@ func (m *Manager) AddonFetch(ctx context.Context, id, route string) (Response, e
 }
 
 // addonRuntime is the add-on transport for a plugin that wraps one.
-func (m *Manager) addonRuntime(r Record) (Runtime, error) {
+func (m *Manager) addonRuntime(ctx context.Context, r Record) (Runtime, error) {
 	if m.settingsQuarantined(r.ID) {
 		return nil, ErrDisabled
 	}
 	key := r.ID + addonRuntimeSuffix
 	m.mu.Lock()
+	if m.runtimeReplacing[r.ID] {
+		m.mu.Unlock()
+		return nil, ErrUnavailable
+	}
 	rt, ok := m.runtimes[key]
+	epoch := m.runtimeEpoch[r.ID]
+	doc := m.runtimeManifestDocs[key]
 	f, hasFactory := m.fatories["remote"]
 	m.mu.Unlock()
 	if ok {
+		if doc != string(r.ManifestRaw) {
+			return nil, ErrUnavailable
+		}
 		return rt, nil
+	}
+	current, err := m.store.record(ctx, r.ID)
+	if err != nil {
+		return nil, err
+	}
+	if !current.Enabled || string(current.ManifestRaw) != string(r.ManifestRaw) || current.SourceURL != r.SourceURL {
+		return nil, ErrUnavailable
 	}
 	if !hasFactory {
 		return nil, ErrNoRuntime
 	}
 	plain := r.Manifest
 	plain.Ether = nil // the add-on side is a plain Stremio add-on
-	rt, err := f(Installed{ID: r.ID, Manifest: plain, SourceURL: r.SourceURL, Host: m.HostFor(r.ID)})
+	rt, err = f(Installed{ID: r.ID, Manifest: plain, SourceURL: r.SourceURL, Host: m.HostFor(r.ID)})
 	if err != nil {
 		return nil, err
 	}
 	m.mu.Lock()
+	if epoch != m.runtimeEpoch[r.ID] || m.runtimeReplacing[r.ID] {
+		m.mu.Unlock()
+		_ = rt.Close()
+		return nil, ErrUnavailable
+	}
 	if existing, ok := m.runtimes[key]; ok {
 		m.mu.Unlock()
 		_ = rt.Close()
 		return existing, nil
 	}
+	if m.runtimeManifestDocs == nil {
+		m.runtimeManifestDocs = map[string]string{}
+	}
+	m.runtimeManifestDocs[key] = string(r.ManifestRaw)
 	m.runtimes[key] = rt
 	m.mu.Unlock()
 	return rt, nil

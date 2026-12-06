@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -139,6 +140,33 @@ func TestUpdateFromPackageInPlace(t *testing.T) {
 		t.Fatalf("grants lost on update: %+v err=%v", gotGrants, err)
 	}
 
+	// A failed same-version update must keep the current bundle and runtime.
+	current, err := m.store.record(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtime, err := m.runtimeFor(ctx, current)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.store.db.ExecContext(ctx, `CREATE TRIGGER fail_file_update BEFORE UPDATE ON plugins_installed
+		WHEN NEW.manifest <> OLD.manifest BEGIN SELECT RAISE(ABORT, 'failed to save plugin'); END`); err != nil {
+		t.Fatal(err)
+	}
+	replacement := buildTestEtherPkg(t, id, "1.1.0", []string{})
+	if _, err := m.UpdateFromPackage(ctx, id, replacement, InstallOptions{}); err == nil {
+		t.Fatal("expected failed update")
+	}
+	if got, _ := m.store.file(ctx, id, current.Version, "manifest.json"); !bytes.Equal(got, current.ManifestRaw) {
+		t.Fatal("failed install replaced the active bundle")
+	}
+	if got, err := m.runtimeFor(ctx, current); err != nil || got != runtime {
+		t.Fatalf("failed install displaced the active runtime: %v", err)
+	}
+	if _, err := m.store.db.ExecContext(ctx, `DROP TRIGGER fail_file_update`); err != nil {
+		t.Fatal(err)
+	}
+
 	// 4. Permission increase requires explicit acceptAddedPermissions.
 	pkgV3 := buildTestEtherPkg(t, id, "1.2.0", []string{"example.com", "api.example.org"})
 	req = httptest.NewRequest(http.MethodPost, "/"+id+"/update", bytes.NewReader(pkgV3))
@@ -148,11 +176,17 @@ func TestUpdateFromPackageInPlace(t *testing.T) {
 	if rec.Code == http.StatusOK {
 		t.Fatalf("permission increase unexpectedly succeeded without approval")
 	}
+	var denial struct {
+		Error struct{ Confirmation string }
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &denial); err != nil || denial.Error.Confirmation == "" {
+		t.Fatalf("missing permission confirmation: %s (%v)", rec.Body.String(), err)
+	}
 	var body3 bytes.Buffer
 	mw3 := multipart.NewWriter(&body3)
 	part3, _ := mw3.CreateFormFile("package", "file-update-1.2.0.etherpkg")
 	_, _ = part3.Write(pkgV3)
-	_ = mw3.WriteField("options", `{"acceptAddedPermissions":true}`)
+	_ = mw3.WriteField("options", `{"acceptAddedPermissions":true,"permissionConfirmation":"`+denial.Error.Confirmation+`"}`)
 	_ = mw3.Close()
 	req = httptest.NewRequest(http.MethodPost, "/"+id+"/update", &body3)
 	req.Header.Set("Content-Type", mw3.FormDataContentType())
@@ -160,5 +194,43 @@ func TestUpdateFromPackageInPlace(t *testing.T) {
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("approved v3 update status=%d body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+type fileUpdateCatalogue struct {
+	http.Handler
+	artifact CatalogueArtifact
+}
+
+func (c fileUpdateCatalogue) Resolve(context.Context, string, string) (CatalogueArtifact, error) {
+	return c.artifact, nil
+}
+
+func TestFileUpdateKeepsCatalogueVerification(t *testing.T) {
+	env := newTestEnv(t)
+	m, ctx := env.m, context.Background()
+	const id = "org.example.verified-file-update"
+	v1 := buildTestEtherPkg(t, id, "1.0.0", nil)
+	v2 := buildTestEtherPkg(t, id, "1.1.0", nil)
+	cat := fileUpdateCatalogue{artifact: CatalogueArtifact{
+		ID: id, Version: "1.0.0", Kind: "extension", URL: "https://example.com/plugin.etherpkg", SHA256: digestOf(v1),
+	}}
+	m.SetCatalogue(cat)
+	p, err := m.PreviewInstall(ctx, Source{Kind: "catalogue", ID: id, Version: "1.0.0", Pkg: v1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Install(ctx, p, InstallOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	cat.artifact.Version, cat.artifact.SHA256 = "1.1.0", digestOf(v2)
+	m.SetCatalogue(cat)
+	other := buildTestEtherPkg(t, id, "1.1.0", []string{"example.com"})
+	if _, err := m.UpdateFromPackage(ctx, id, other, InstallOptions{}); !errors.Is(err, ErrDigestMismatch) {
+		t.Fatalf("expected digest mismatch, got %v", err)
+	}
+	r, err := m.UpdateFromPackage(ctx, id, v2, InstallOptions{})
+	if err != nil || !r.Verified || r.SourceKind != "catalogue" || r.Version != "1.1.0" {
+		t.Fatalf("signed update metadata: %+v, %v", r, err)
 	}
 }

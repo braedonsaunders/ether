@@ -109,6 +109,7 @@ type Deps struct {
 	ReadRuntimeConfig                 func() config.Plugins
 	SaveRuntimeConfig                 func(string, config.PluginRuntimeLimits) error
 	ImportStylePack                   func(context.Context, string, map[string][]byte) error
+	StageStyleUpdate                  func(context.Context, string, map[string][]byte) (func(context.Context, *sql.Tx) error, func(), error)
 	OnAirContent                      *onair.PluginContentCache
 	DB                                *sql.DB
 	Sealer                            config.FieldSealer
@@ -242,7 +243,9 @@ type Manager struct {
 	runtimeEpoch map[string]uint64 // guarded by mu; rejects stale in-flight loads
 	// runtimeManifests holds the manifest each cached runtime was opened
 	// from (guarded by mu).
-	runtimeManifests map[string]Manifest
+	runtimeManifests    map[string]Manifest
+	runtimeManifestDocs map[string]string
+	runtimeReplacing    map[string]bool // guarded by mu
 	// shadow mirrors each plugin's shadow flag (guarded by mu) so the play
 	// path can skip shadow plugins without a database read.
 	shadow map[string]bool
@@ -531,7 +534,7 @@ func (m *Manager) SetGrants(ctx context.Context, id string, g Grants) error {
 		}
 		g.OperatorHosts = normalized
 	}
-	dropped, err := m.store.saveGrants(ctx, r, g, r.Manifest, false)
+	dropped, err := m.store.saveGrants(ctx, r, &g, r.Manifest, false, nil)
 	if err != nil {
 		return err
 	}
@@ -591,12 +594,29 @@ func (m *Manager) runtimeForWithEpoch(ctx context.Context, r Record) (Runtime, u
 		return nil, 0, ErrDisabled
 	}
 	m.mu.Lock()
+	if m.runtimeReplacing[r.ID] {
+		m.mu.Unlock()
+		return nil, 0, ErrUnavailable
+	}
 	rt, ok := m.runtimes[r.ID]
 	epoch := m.runtimeEpoch[r.ID]
 	f, hasFactory := m.fatories[r.Manifest.RuntimeKind()]
+	doc := m.runtimeManifestDocs[r.ID]
 	m.mu.Unlock()
 	if ok {
+		if string(r.ManifestRaw) != doc {
+			return nil, 0, ErrUnavailable
+		}
 		return rt, epoch, nil
+	}
+	if len(r.ManifestRaw) != 0 {
+		current, err := m.store.record(ctx, r.ID)
+		if err != nil {
+			return nil, 0, err
+		}
+		if !current.Enabled || string(current.ManifestRaw) != string(r.ManifestRaw) {
+			return nil, 0, ErrUnavailable
+		}
 	}
 	if !hasFactory {
 		return nil, 0, ErrNoRuntime
@@ -615,7 +635,7 @@ func (m *Manager) runtimeForWithEpoch(ctx context.Context, r Record) (Runtime, u
 		return nil, 0, err
 	}
 	m.mu.Lock()
-	if epoch != m.runtimeEpoch[r.ID] {
+	if epoch != m.runtimeEpoch[r.ID] || m.runtimeReplacing[r.ID] {
 		m.mu.Unlock()
 		_ = rt.Close()
 		return nil, 0, ErrUnavailable
@@ -629,6 +649,10 @@ func (m *Manager) runtimeForWithEpoch(ctx context.Context, r Record) (Runtime, u
 	if m.runtimeManifests == nil {
 		m.runtimeManifests = map[string]Manifest{}
 	}
+	if m.runtimeManifestDocs == nil {
+		m.runtimeManifestDocs = map[string]string{}
+	}
+	m.runtimeManifestDocs[r.ID] = string(r.ManifestRaw)
 	m.runtimeManifests[r.ID] = r.Manifest
 	m.mu.Unlock()
 	m.deliverSettings(ctx, r.ID, rt)
@@ -734,19 +758,29 @@ func (m *Manager) runtimeEpochMatches(id string, epoch uint64) bool {
 
 func (m *Manager) closeRuntime(id string) {
 	m.mu.Lock()
+	runtimes := m.detachRuntimesLocked(id)
+	m.mu.Unlock()
+	m.finishRuntimeClose(id, runtimes)
+}
+
+func (m *Manager) detachRuntimesLocked(id string) [2]Runtime {
 	if m.runtimeEpoch == nil {
 		m.runtimeEpoch = map[string]uint64{}
 	}
 	m.runtimeEpoch[id]++
-	rt := m.runtimes[id]
-	addon := m.runtimes[id+addonRuntimeSuffix]
+	runtimes := [2]Runtime{m.runtimes[id], m.runtimes[id+addonRuntimeSuffix]}
 	delete(m.runtimes, id)
 	delete(m.runtimes, id+addonRuntimeSuffix)
 	delete(m.runtimeManifests, id)
-	m.mu.Unlock()
+	delete(m.runtimeManifestDocs, id)
+	delete(m.runtimeManifestDocs, id+addonRuntimeSuffix)
+	return runtimes
+}
+
+func (m *Manager) finishRuntimeClose(id string, runtimes [2]Runtime) {
 	m.cancelActionJobs(id)
 	m.cancelRemoteHashes(id)
-	for _, r := range []Runtime{rt, addon} {
+	for _, r := range runtimes {
 		if r != nil {
 			_ = r.Close()
 		}
@@ -786,23 +820,9 @@ func (m *Manager) closeRuntimeAtEpoch(id string, epoch uint64) bool {
 		m.mu.Unlock()
 		return false
 	}
-	if m.runtimeEpoch == nil {
-		m.runtimeEpoch = map[string]uint64{}
-	}
-	m.runtimeEpoch[id]++
-	rt := m.runtimes[id]
-	addon := m.runtimes[id+addonRuntimeSuffix]
-	delete(m.runtimes, id)
-	delete(m.runtimes, id+addonRuntimeSuffix)
-	delete(m.runtimeManifests, id)
+	runtimes := m.detachRuntimesLocked(id)
 	m.mu.Unlock()
-	m.cancelActionJobs(id)
-	m.cancelRemoteHashes(id)
-	for _, r := range []Runtime{rt, addon} {
-		if r != nil {
-			_ = r.Close()
-		}
-	}
+	m.finishRuntimeClose(id, runtimes)
 	return true
 }
 

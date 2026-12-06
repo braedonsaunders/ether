@@ -300,7 +300,11 @@ func (m *Manager) HotReady(pluginID string) (HotRuntime, bool) {
 	m.mu.Lock()
 	rt, ok := m.runtimes[pluginID]
 	shadow := m.shadow[pluginID]
+	replacing := m.runtimeReplacing[pluginID]
 	m.mu.Unlock()
+	if replacing {
+		return nil, false
+	}
 	if shadow {
 		// A plugin in shadow mode never changes real picks; replay and the
 		// shadow report show what it would have done.

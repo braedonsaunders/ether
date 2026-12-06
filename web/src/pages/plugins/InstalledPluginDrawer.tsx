@@ -307,13 +307,14 @@ export function InstalledPluginDrawer({
   const updateFromFile = (file: File) => {
     if (!detail) return;
     void run("update-file", async () => {
-      const send = (acceptAddedPermissions: boolean, rebuildConfirmation?: string) => {
+      const send = (permissionConfirmation?: string, rebuildConfirmation?: string) => {
         const form = new FormData();
         form.append("package", file);
         form.append(
           "options",
           JSON.stringify({
-            acceptAddedPermissions,
+            acceptAddedPermissions: Boolean(permissionConfirmation),
+            permissionConfirmation,
             replaceLibraries: rebuildConfirmation ? true : undefined,
             rebuildConfirmation,
           }),
@@ -324,19 +325,22 @@ export function InstalledPluginDrawer({
         });
       };
 
-      let acceptAdded = false;
+      let permissionConfirmation: string | undefined;
       let rebuildConfirmation: string | undefined;
       for (;;) {
         try {
-          await send(acceptAdded, rebuildConfirmation);
+          await send(permissionConfirmation, rebuildConfirmation);
           break;
         } catch (e) {
           if (
-            !acceptAdded &&
+            !permissionConfirmation &&
             e instanceof ApiError &&
             e.code === "permission_increase" &&
             e.fields?.length
           ) {
+            const confirmation = (e.body as { error?: { confirmation?: unknown } } | undefined)
+              ?.error?.confirmation;
+            if (typeof confirmation !== "string" || !confirmation) throw e;
             const ok = await confirmDialog({
               title: t("Update {name}?", { name: detail.name }),
               message: t("This package asks for new access: {access}", {
@@ -345,15 +349,20 @@ export function InstalledPluginDrawer({
               confirmLabel: t("Allow and update"),
             });
             if (!ok) return;
-            acceptAdded = true;
+            permissionConfirmation = confirmation;
             continue;
           }
-          if (!rebuildConfirmation) {
+          if (
+            !rebuildConfirmation &&
+            e instanceof ApiError &&
+            e.code === "library_levels_changed"
+          ) {
             const confirmation = await confirmLibraryRebuild(e);
             if (confirmation) {
               rebuildConfirmation = confirmation;
               continue;
             }
+            return;
           }
           throw e;
         }
@@ -510,7 +519,7 @@ export function InstalledPluginDrawer({
                   <MenuItem
                     icon={<Upload size={14} />}
                     label={busy === "update-file" ? t("Updating…") : t("Update from file…")}
-                    disabled={busy === "update-file"}
+                    disabled={busy !== null}
                     onClick={() => {
                       setMenu(false);
                       fileInputRef.current?.click();
