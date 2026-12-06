@@ -418,19 +418,14 @@ type staticReadKey struct{}
 // request, so a cold read is answered 503 (Retry-After 2) at 7 s instead, which
 // leaves headroom for the ~50 ms of pre-plan work and the response. The flight
 // keeps running detached, and the client's retry joins it or reuses its result.
-var webdavPrepareWait = 7 * time.Second
+const webdavPrepareWait = 7 * time.Second
 
-type prepareWaitKey struct{}
+type prepareDeadlineKey struct{}
 
-// withPrepareWait bounds the shared prepare wait for the broker calls made under
-// ctx. Only the WebDAV surface sets it (ServeAuthenticated).
+// The deadline is a wait budget, so it does not cancel either the request
+// (which still needs to send a response) or the shared preparation.
 func withPrepareWait(ctx context.Context, wait time.Duration) context.Context {
-	return context.WithValue(ctx, prepareWaitKey{}, wait)
-}
-
-func prepareWaitFrom(ctx context.Context) time.Duration {
-	wait, _ := ctx.Value(prepareWaitKey{}).(time.Duration)
-	return wait
+	return context.WithValue(ctx, prepareDeadlineKey{}, time.Now().Add(wait))
 }
 
 func (s *lazyStreams) ServeAuthenticated(w http.ResponseWriter, r *http.Request, credential string, req frontend.PlanRequest) {

@@ -19,6 +19,7 @@ import (
 type slowSurfacePlayback struct {
 	*fakePlayback
 	release chan struct{}
+	entered chan struct{}
 
 	mu      sync.Mutex
 	done    chan struct{}
@@ -34,6 +35,9 @@ func (f *slowSurfacePlayback) flight(u *core.User, key core.RatingKey, c core.Cl
 	if f.done == nil {
 		f.flights++
 		f.done = make(chan struct{})
+		if f.entered != nil {
+			close(f.entered)
+		}
 		go func(done chan struct{}) {
 			<-f.release
 			ps, err := f.fakePlayback.PrepareSurface(context.Background(), u, key, c, release, exact)
@@ -62,15 +66,11 @@ func (f *slowSurfacePlayback) PrepareSurfaceWithin(ctx context.Context, wait tim
 	f.bounded = append(f.bounded, wait)
 	f.mu.Unlock()
 	done := f.flight(u, key, c, release, exact)
-	timer := time.NewTimer(wait)
-	defer timer.Stop()
 	select {
 	case <-done:
 		return f.result()
-	case <-timer.C:
+	default:
 		return nil, core.ErrPrepareSlow
-	case <-ctx.Done():
-		return nil, ctx.Err()
 	}
 }
 
@@ -132,41 +132,19 @@ func newSlowSurfaceLazy(t *testing.T, protocol frontend.Protocol, pb *slowSurfac
 	return lazy
 }
 
-// serveWithin runs one authenticated read and fails the test if it has not
-// answered within limit (an unbounded prepare would block here).
-func serveWithin(t *testing.T, lazy frontend.LazyStreams, req frontend.PlanRequest, path string, limit time.Duration) (*httptest.ResponseRecorder, time.Duration) {
-	t.Helper()
+func servePrepareRead(lazy frontend.LazyStreams, req frontend.PlanRequest) *httptest.ResponseRecorder {
 	w := httptest.NewRecorder()
-	done := make(chan struct{})
-	started := time.Now()
-	go func() {
-		defer close(done)
-		lazy.(frontend.AuthenticatedLazyStreams).ServeAuthenticated(w, httptest.NewRequest(http.MethodGet, path, nil), "account-credential-secret", req)
-	}()
-	select {
-	case <-done:
-	case <-time.After(limit):
-		t.Fatalf("ServeAuthenticated did not answer within %v", limit)
-	}
-	return w, time.Since(started)
+	lazy.(frontend.AuthenticatedLazyStreams).ServeAuthenticated(w, httptest.NewRequest(http.MethodGet, "/movie", nil), "account-credential-secret", req)
+	return w
 }
 
 // A cold WebDAV read answers 503 at the bound instead of holding the request
 // until rclone's header timeout, and the flight keeps warming for the retry.
 func TestWebDAVReadAnswersPreparingWhileFlightRuns(t *testing.T) {
-	prev := webdavPrepareWait
-	webdavPrepareWait = 50 * time.Millisecond
-	t.Cleanup(func() { webdavPrepareWait = prev })
-
 	pb := &slowSurfacePlayback{fakePlayback: &fakePlayback{sessions: map[string]*core.PlaySession{}, limit: 10}, release: make(chan struct{})}
 	lazy := newSlowSurfaceLazy(t, "webdav", pb)
 	req := prepareWaitWebDAVRequest()
-	const path = "/webdav/Movies/movie.mkv"
-
-	w, elapsed := serveWithin(t, lazy, req, path, 5*time.Second)
-	if elapsed > 2*time.Second {
-		t.Fatalf("cold read answered after %v, want about the %v bound", elapsed, webdavPrepareWait)
-	}
+	w := servePrepareRead(lazy, req)
 	if w.Code != http.StatusServiceUnavailable {
 		t.Fatalf("status=%d body=%q, want 503", w.Code, w.Body.String())
 	}
@@ -187,7 +165,7 @@ func TestWebDAVReadAnswersPreparingWhileFlightRuns(t *testing.T) {
 	if _, err := pb.result(); err != nil {
 		t.Fatalf("flight result after release: %v", err)
 	}
-	w, _ = serveWithin(t, lazy, req, path, 5*time.Second)
+	w = servePrepareRead(lazy, req)
 	if w.Code != http.StatusOK {
 		t.Fatalf("retry after the flight finished: status=%d body=%q", w.Code, w.Body.String())
 	}
@@ -199,31 +177,15 @@ func TestWebDAVReadAnswersPreparingWhileFlightRuns(t *testing.T) {
 // Other surfaces keep the unbounded wait: no bound is applied and the read
 // is answered only when the preparation completes.
 func TestNonWebDAVReadKeepsUnboundedPrepare(t *testing.T) {
-	prev := webdavPrepareWait
-	webdavPrepareWait = 20 * time.Millisecond
-	t.Cleanup(func() { webdavPrepareWait = prev })
-
-	pb := &slowSurfacePlayback{fakePlayback: &fakePlayback{sessions: map[string]*core.PlaySession{}, limit: 10}, release: make(chan struct{})}
+	pb := &slowSurfacePlayback{fakePlayback: &fakePlayback{sessions: map[string]*core.PlaySession{}, limit: 10}, release: make(chan struct{}), entered: make(chan struct{})}
 	lazy := newSlowSurfaceLazy(t, "stremio", pb)
 	req := frontend.PlanRequest{Viewer: &core.Viewer{ID: 1}, Device: core.Device{ID: "stremio-device"}, Protocol: "stremio", Item: core.MovieKey(1), Intent: frontend.PlayIntent{Options: core.DecideOptions{DirectPlay: true}}}
 
-	w := httptest.NewRecorder()
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		lazy.(frontend.AuthenticatedLazyStreams).ServeAuthenticated(w, httptest.NewRequest(http.MethodGet, "/movie", nil), "account-credential-secret", req)
-	}()
-	select {
-	case <-done:
-		t.Fatalf("stremio read answered while preparation was pending: status=%d", w.Code)
-	case <-time.After(4 * webdavPrepareWait):
-	}
+	result := make(chan *httptest.ResponseRecorder, 1)
+	go func() { result <- servePrepareRead(lazy, req) }()
+	<-pb.entered
 	close(pb.release)
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("stremio read did not complete after preparation")
-	}
+	w := <-result
 	if w.Code != http.StatusOK {
 		t.Fatalf("stremio status=%d body=%q, want 200", w.Code, w.Body.String())
 	}

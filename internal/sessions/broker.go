@@ -569,7 +569,11 @@ func publicMedia(info core.MediaInfo) core.MediaInfo {
 // wait (see ServeAuthenticated), so it answers ErrPrepareSlow while the flight
 // keeps warming; every other surface waits as before.
 func (b *Broker) prepareSurface(ctx context.Context, playback core.SurfaceScopedPlayback, v *core.User, key core.RatingKey, caps core.ClientCaps, release string, exact bool) (*core.PlaySession, error) {
-	if wait := prepareWaitFrom(ctx); wait > 0 {
+	if deadline, ok := ctx.Value(prepareDeadlineKey{}).(time.Time); ok {
+		wait := time.Until(deadline)
+		if wait <= 0 {
+			return nil, core.ErrPrepareSlow
+		}
 		if bounded, ok := playback.(core.SurfacePrepareWithin); ok {
 			return bounded.PrepareSurfaceWithin(ctx, wait, v, key, caps, release, exact)
 		}
@@ -986,10 +990,11 @@ func (b *Broker) plan(ctx context.Context, req frontend.PlanRequest, play bool) 
 		}
 	} else {
 		ps, err = b.prepareSurface(ctx, playback, v, req.Item, req.Caps, release, prepareExact)
+		_, boundedPrepare := ctx.Value(prepareDeadlineKey{}).(time.Time)
 		// Only automatic choices can reopen on a different release. A source
 		// still preparing (ErrPrepareSlow) is not a failed choice: its flight
 		// keeps running for the retry, so no other release is started here.
-		if err != nil && !errors.Is(err, core.ErrPrepareSlow) && !discStart && detail == nil && req.ExpectedSourceETag == "" && (rememberedFallback || autoRelease) {
+		if err != nil && !(boundedPrepare && errors.Is(err, core.ErrPrepareSlow)) && !discStart && detail == nil && req.ExpectedSourceETag == "" && (rememberedFallback || autoRelease) {
 			if fallbackPS, fallbackErr := b.prepareSurface(ctx, playback, v, req.Item, req.Caps, "", false); fallbackErr == nil && fallbackPS != nil {
 				ps, err = fallbackPS, nil
 				prepareExact, rememberedFallback = false, false
@@ -998,7 +1003,7 @@ func (b *Broker) plan(ctx context.Context, req frontend.PlanRequest, play bool) 
 					req.Version = ps.Resolution.Release.ID
 					release = ps.Resolution.Release.ID
 				}
-			} else if errors.Is(fallbackErr, core.ErrVideoTranscodingDisabled) || errors.As(fallbackErr, new(*core.RequiredAudioLanguageError)) {
+			} else if (boundedPrepare && errors.Is(fallbackErr, core.ErrPrepareSlow)) || errors.Is(fallbackErr, core.ErrVideoTranscodingDisabled) || errors.As(fallbackErr, new(*core.RequiredAudioLanguageError)) {
 				err = fallbackErr
 			}
 		}

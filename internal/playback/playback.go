@@ -1252,7 +1252,11 @@ func (m *Manager) prepareOwnedWithin(ctx context.Context, wait time.Duration, us
 	m.mu.Unlock()
 	var timeout <-chan time.Time
 	if wait > 0 {
-		timer := time.NewTimer(wait)
+		remaining := wait
+		if caps.Protocol == "webdav" {
+			remaining -= time.Since(prepareStarted)
+		}
+		timer := time.NewTimer(remaining)
 		defer timer.Stop()
 		timeout = timer.C
 	}
