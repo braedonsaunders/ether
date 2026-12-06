@@ -36,6 +36,8 @@ type CollectionStudio interface {
 	DeleteSpec(ctx context.Context, id string) error
 	BulkAction(ctx context.Context, ids []string, action string) []error
 	Preview(ctx context.Context, spec core.CollectionSpec, n int) (*core.CollectionPreview, error)
+	PreviewBuild(ctx context.Context, spec core.CollectionSpec, n int) (*core.CollectionPreview, error)
+	SavedBuild(ctx context.Context, id string) ([]core.Title, time.Time, error)
 	Rebuild(ctx context.Context, id string) (*core.CollectionSpec, error)
 	Templates() []core.CollectionTemplate
 	// Artwork returns the collection's poster at width w.
@@ -71,6 +73,7 @@ func (h *Handler) collectionRoutes(mux *route.Mux, api func(string, http.Handler
 	api("POST /api/collections/addon-imports/{id}/sync", h.handleSyncAddonImport)
 	api("DELETE /api/collections/addon-imports/{id}", h.handleDeleteAddonImport)
 	api("GET /api/collections/{id}", h.handleGetCollection)
+	api("GET /api/collections/{id}/saved-build", h.handleSavedCollectionBuild)
 	api("PUT /api/collections/{id}", h.handleUpdateCollection)
 	api("DELETE /api/collections/{id}", h.handleDeleteCollection)
 	api("POST /api/collections/{id}/reset", h.handleResetEtherCollection)
@@ -399,6 +402,23 @@ type previewResponse struct {
 	Items           []TitleCard                     `json:"items"`
 	Warnings        []string                        `json:"warnings"`
 	TookMs          int64                           `json:"tookMs"`
+	BuildItems      *[]TitleCard                    `json:"buildItems,omitempty"`
+}
+
+func (h *Handler) handleSavedCollectionBuild(w http.ResponseWriter, r *http.Request) {
+	items, at, err := h.deps.Collections.SavedBuild(r.Context(), r.PathValue("id"))
+	if err != nil {
+		h.writeServiceError(w, err)
+		return
+	}
+	out := struct {
+		Items       []TitleCard `json:"items"`
+		LastBuiltAt *time.Time  `json:"lastBuiltAt,omitempty"`
+	}{Items: cardsFor(items)}
+	if !at.IsZero() {
+		out.LastBuiltAt = &at
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 func (h *Handler) handlePreviewCollection(w http.ResponseWriter, r *http.Request) {
@@ -414,7 +434,11 @@ func (h *Handler) handlePreviewCollection(w http.ResponseWriter, r *http.Request
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
 	started := time.Now()
-	p, err := h.deps.Collections.Preview(ctx, spec, n)
+	preview := h.deps.Collections.Preview
+	if r.URL.Query().Get("compareBuild") == "true" {
+		preview = h.deps.Collections.PreviewBuild
+	}
+	p, err := preview(ctx, spec, n)
 	if err != nil {
 		h.writeServiceError(w, err)
 		return
@@ -427,7 +451,12 @@ func (h *Handler) handlePreviewCollection(w http.ResponseWriter, r *http.Request
 	if took == 0 {
 		took = time.Since(started).Milliseconds()
 	}
-	writeJSON(w, http.StatusOK, previewResponse{Total: p.Total, MatchedTotal: p.MatchedTotal, PopularityRange: p.PopularityRange, Items: cardsFor(p.Items), Warnings: warnings, TookMs: took})
+	out := previewResponse{Total: p.Total, MatchedTotal: p.MatchedTotal, PopularityRange: p.PopularityRange, Items: cardsFor(p.Items), Warnings: warnings, TookMs: took}
+	if p.BuildItems != nil {
+		cards := cardsFor(p.BuildItems)
+		out.BuildItems = &cards
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 func (h *Handler) handleCollectionTemplates(w http.ResponseWriter, r *http.Request) {

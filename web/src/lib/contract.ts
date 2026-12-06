@@ -391,6 +391,7 @@ export interface CollectionPreview {
   items: TitleCard[];
   warnings: string[];
   tookMs: number;
+  buildItems?: TitleCard[];
   popularityRange?: { low: number; high: number };
 }
 

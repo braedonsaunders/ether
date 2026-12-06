@@ -96,6 +96,22 @@ func (f *fakeStudio) BulkAction(_ context.Context, ids []string, _ string) []err
 	return make([]error, len(ids))
 }
 
+func (f *fakeStudio) PreviewBuild(ctx context.Context, s core.CollectionSpec, n int) (*core.CollectionPreview, error) {
+	p, err := f.Preview(ctx, s, n)
+	if err == nil {
+		p.BuildItems = p.Items
+	}
+	return p, err
+}
+
+func (f *fakeStudio) SavedBuild(ctx context.Context, id string) ([]core.Title, time.Time, error) {
+	sp, err := f.GetSpec(ctx, id)
+	if err != nil || sp.LastBuiltAt == nil {
+		return nil, time.Time{}, err
+	}
+	return nil, *sp.LastBuiltAt, nil
+}
+
 func (f *fakeStudio) Rebuild(ctx context.Context, id string) (*core.CollectionSpec, error) {
 	if f.rebuild != nil {
 		return f.rebuild(ctx, id)

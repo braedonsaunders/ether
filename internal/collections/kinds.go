@@ -81,9 +81,13 @@ func (g *Gather) Paged(listed, limit int) { g.Listed, g.Limit = listed, limit }
 // Fail ends a preview when a source cannot be evaluated.
 func (g *Gather) Fail(err error) { g.Res.err = err }
 
+// Incomplete marks a source whose preview cannot confirm build membership.
+func (g *Gather) Incomplete() { g.Res.incomplete = true }
+
 // SourceError preserves the previous snapshot on catalogue sync failures
 // while collection builds report the same failure as a warning.
 func (g *Gather) SourceError(format string, args ...any) {
+	g.Incomplete()
 	if g.Strict {
 		g.Fail(fmt.Errorf(format, args...))
 	}
@@ -151,6 +155,7 @@ func (g *Gather) ResolveExternal(sourceLabel string, refs []ExternalRef, unident
 		g.Warn("%s: %s", sourceLabel, detail)
 	}
 	if pending > 0 {
+		g.Incomplete()
 		g.Warn("%d items in %s are still being matched; they will appear after the next refresh", pending, sourceLabel)
 	}
 	return titles, unresolved + unidentified + pending
@@ -726,6 +731,7 @@ func (k externalKind) Gather(g *Gather) {
 	}
 	var partial *partialListError
 	if !g.Strict && errors.As(err, &partial) && len(refs) > 0 {
+		g.Incomplete()
 		g.Warn("%v", err)
 	} else if err != nil {
 		g.SourceError("%v", err)
@@ -745,6 +751,7 @@ func (k externalKind) Gather(g *Gather) {
 		g.Warn("%d of %d items in %s could not be matched to TMDB", unresolved, len(refs), sourceName(g.Src))
 	}
 	if pending > 0 {
+		g.Incomplete()
 		g.Warn("%d items in %s are still being matched; they will appear after the next refresh", pending, sourceName(g.Src))
 	}
 }
@@ -777,6 +784,7 @@ func (stevenLuKind) Gather(g *Gather) {
 	refs, err := g.Svc.fetchStevenLu(g.Ctx, g.Src.List)
 	var partial *partialListError
 	if !g.Strict && errors.As(err, &partial) && len(refs) > 0 {
+		g.Incomplete()
 		g.Warn("%v", err)
 	} else if err != nil {
 		g.SourceError("%v", err)
@@ -792,6 +800,7 @@ func (stevenLuKind) Gather(g *Gather) {
 		g.Warn("%d of %d items in %s could not be matched to TMDB", unresolved, len(refs), sourceName(g.Src))
 	}
 	if pending > 0 {
+		g.Incomplete()
 		g.Warn("%d items in %s are still being matched; they will appear after the next refresh", pending, sourceName(g.Src))
 	}
 }

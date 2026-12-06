@@ -369,10 +369,54 @@ func (s *Service) Rebuild(ctx context.Context, id string) (*core.CollectionSpec,
 	return &v, nil
 }
 
+// SavedBuild reads the shared titles and time from the same persisted build.
+// It does not evaluate the spec or refresh its sources.
+func (s *Service) SavedBuild(ctx context.Context, id string) ([]core.Title, time.Time, error) {
+	row, err := s.rowByID(ctx, id)
+	if err != nil {
+		return nil, time.Time{}, err
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT s.last_built_at, s.item_count, m.key
+		FROM collections_specs s
+		LEFT JOIN collections_members m ON m.spec_id=s.id AND m.shared=1
+		WHERE s.id=? ORDER BY m.pos`, row.id)
+	if err != nil {
+		return nil, time.Time{}, err
+	}
+	defer rows.Close()
+	var builtAt int64
+	var count int
+	var keys []core.RatingKey
+	for rows.Next() {
+		var key sql.NullInt64
+		if err := rows.Scan(&builtAt, &count, &key); err != nil {
+			return nil, time.Time{}, err
+		}
+		if key.Valid && len(keys) < count {
+			keys = append(keys, core.RatingKey(key.Int64))
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, time.Time{}, err
+	}
+	items, err := s.mirror.ServeTitles(ctx, keys, true)
+	return items, unixStamp(builtAt), err
+}
+
 // Preview evaluates an unsaved spec and returns the first n titles. Titles
 // come from the in-memory catalogue index, so a preview over the whole
 // catalogue never waits on the database.
 func (s *Service) Preview(ctx context.Context, sp core.CollectionSpec, n int) (*core.CollectionPreview, error) {
+	return s.preview(ctx, sp, n, false)
+}
+
+// PreviewBuild evaluates the same sources as Preview, with membership before
+// display truncation and before per-viewer rules and ordering are applied.
+func (s *Service) PreviewBuild(ctx context.Context, sp core.CollectionSpec, n int) (*core.CollectionPreview, error) {
+	return s.preview(ctx, sp, n, true)
+}
+
+func (s *Service) preview(ctx context.Context, sp core.CollectionSpec, n int, compareBuild bool) (*core.CollectionPreview, error) {
 	started := time.Now()
 	if n <= 0 || n > 200 {
 		n = 60
@@ -417,6 +461,19 @@ func (s *Service) Preview(ctx context.Context, sp core.CollectionSpec, n int) (*
 		return nil, err
 	}
 	keys := res.keys
+	var buildItems []core.Title
+	if compareBuild && !res.incomplete {
+		count := min(len(keys), res.itemCount())
+		buildItems = make([]core.Title, 0, count)
+		for _, key := range keys {
+			if len(buildItems) == count {
+				break
+			}
+			if e := res.snap.entries[key]; e != nil && !res.unshared[key] {
+				buildItems = append(buildItems, e.card())
+			}
+		}
+	}
 	warnings := res.warnings
 	if len(res.personal)+len(res.personalX) > 0 {
 		var owner *core.User
@@ -459,7 +516,7 @@ func (s *Service) Preview(ctx context.Context, sp core.CollectionSpec, n int) (*
 	if warnings == nil {
 		warnings = []string{}
 	}
-	preview := &core.CollectionPreview{Total: total, MatchedTotal: matchedTotal, Items: items, Warnings: warnings, TookMs: time.Since(started).Milliseconds()}
+	preview := &core.CollectionPreview{Total: total, MatchedTotal: matchedTotal, Items: items, Warnings: warnings, TookMs: time.Since(started).Milliseconds(), BuildItems: buildItems}
 	for _, rules := range [][]core.CollectionRule{sp.Rules, sp.Exclude} {
 		for _, rule := range rules {
 			if rule.Field == "popularity" {

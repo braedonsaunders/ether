@@ -173,11 +173,13 @@ export function PosterGrid({
   caption,
   onSelect,
   badge,
+  itemClassName,
   className,
 }: {
   items: TitleCard[];
   reasons?: Record<string, string>;
-  caption?: (item: TitleCard) => string;
+  caption?: (item: TitleCard) => ReactNode;
+  itemClassName?: (item: TitleCard) => string | undefined;
   onSelect?: (item: TitleCard) => void;
   /** A corner badge per card (a rank, an age rating). */
   badge?: (item: TitleCard, index: number) => ReactNode;
@@ -197,6 +199,7 @@ export function PosterGrid({
             item={it}
             reason={reasons?.[it.key]}
             badge={badge?.(it, i)}
+            className={itemClassName?.(it)}
             onClick={onSelect ? () => onSelect(it) : undefined}
             eager={i < 12}
           />

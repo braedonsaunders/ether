@@ -70,12 +70,64 @@ export function CollectionDetail({
   actions: ReactNode;
 }) {
   const sourceKinds = useRegistry("collectionSource");
+  const savedId =
+    !template &&
+    spec.sources.some(
+      ({ kind }) => kind !== "catalog" && kind !== "titles" && !kind.startsWith("ether-row:"),
+    )
+      ? spec.id
+      : undefined;
   const previewKey = JSON.stringify(previewableSpec(spec));
   const preview = useAsync(
-    (signal) => api.previewCollection(previewableSpec(spec), signal),
-    [previewKey, spec.lastBuiltAt],
+    async (signal) => ({
+      key: previewKey,
+      result: await api.previewCollection(
+        previewableSpec(spec),
+        signal,
+        undefined,
+        savedId ? "true" : undefined,
+      ),
+    }),
+    [previewKey, savedId, spec.lastBuiltAt],
   );
-  const items = preview.data?.items ?? [];
+  const saved = useAsync(
+    (signal) => (savedId ? api.savedCollectionBuild(savedId, signal) : Promise.resolve(undefined)),
+    [savedId, spec.lastBuiltAt],
+  );
+  const currentPreview =
+    !savedId || preview.data?.key === previewKey ? preview.data?.result : undefined;
+  const savedItems = savedId ? saved.data?.items : undefined;
+  const nextItems = !preview.error && savedItems ? currentPreview?.buildItems : undefined;
+  const savedKeys = new Set(savedItems?.map(({ key }) => key));
+  const nextKeys = new Set(nextItems?.map(({ key }) => key));
+  const additions = nextItems?.filter(({ key }) => !savedKeys.has(key)) ?? [];
+  const removals = new Set(
+    nextItems ? savedItems?.filter(({ key }) => !nextKeys.has(key)).map(({ key }) => key) : [],
+  );
+  const items = savedId ? [...(savedItems ?? []), ...additions] : (currentPreview?.items ?? []);
+  const heroItem = savedId ? savedItems?.[0] : items[0];
+  const builtAt = savedId ? saved.data?.lastBuiltAt : spec.lastBuiltAt;
+  const buildTime = builtAt
+    ? t("Built {when}", { when: relativeTime(builtAt) })
+    : t("Not built yet");
+  const summary = savedItems
+    ? [
+        tn(savedItems.length, "{count} title", "{count} titles"),
+        buildTime,
+        additions.length || removals.size
+          ? t("Next rebuild adds {added}, removes {removed}", {
+              added: additions.length,
+              removed: removals.size,
+            })
+          : null,
+      ]
+        .filter(Boolean)
+        .join(" · ")
+    : "";
+  const reload = () => {
+    void preview.reload();
+    if (savedId) void saved.reload();
+  };
   const usage = useCollectionUsage(template ? undefined : spec.id);
   const refresh = REFRESH_OPTIONS.find((r) => r.value === spec.refresh)?.label ?? spec.refresh;
   const sort = SORT_PHRASE[spec.sort] ?? spec.sort;
@@ -176,10 +228,10 @@ export function CollectionDetail({
         className="relative isolate overflow-hidden border-b border-border bg-surface"
         aria-labelledby="collection-title"
       >
-        {items[0] ? (
+        {heroItem ? (
           <>
             <Artwork
-              src={items[0].backdrop ?? items[0].poster}
+              src={heroItem.backdrop ?? heroItem.poster}
               alt=""
               title=""
               icon={<span />}
@@ -327,13 +379,7 @@ export function CollectionDetail({
             icon={<CalendarClock size={13} />}
             label={t("Updates")}
             value={spec.updates ? collectionStatus(spec) : refresh}
-            detail={
-              spec.updates
-                ? undefined
-                : spec.lastBuiltAt
-                  ? t("Built {when}", { when: relativeTime(spec.lastBuiltAt) })
-                  : t("Not built yet")
-            }
+            detail={spec.updates || (savedId && !saved.data) ? undefined : buildTime}
           />
         </dl>
       </section>
@@ -351,12 +397,12 @@ export function CollectionDetail({
         ) : null}
         <section aria-labelledby="collection-titles">
           <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-baseline gap-2">
+            <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
               <h3 id="collection-titles" className="text-sm font-semibold text-fg">
                 {template ? t("A taste of this template") : t("In this collection")}
               </h3>
               <span aria-live="polite" className="text-xs tabular-nums text-fg-muted">
-                {preview.data ? previewCount(preview.data) : ""}
+                {savedId ? summary : currentPreview ? previewCount(currentPreview) : ""}
               </span>
               {preview.loading ? <Spinner size={12} label={t("Loading title preview")} /> : null}
             </div>
@@ -364,39 +410,72 @@ export function CollectionDetail({
               variant="ghost"
               size="sm"
               className="h-7 px-2 text-xs"
-              disabled={preview.loading}
-              onClick={() => void preview.reload()}
+              disabled={preview.loading || Boolean(savedId && saved.loading)}
+              onClick={reload}
             >
               <RefreshCw size={12} /> {t("Refresh preview")}
             </Button>
           </div>
-          {preview.data?.warnings?.map((w) => (
+          {currentPreview?.warnings?.map((w) => (
             <Alert key={w} variant="warning" className="mb-3">
               <AlertDescription>{t(w)}</AlertDescription>
             </Alert>
           ))}
           {preview.error ? (
-            <ErrorPanel
-              error={collectionPreviewError(preview.error)}
-              onRetry={() => void preview.reload()}
-            />
-          ) : !preview.data ? (
-            <PosterSkeletons count={12} />
-          ) : items.length ? (
+            <ErrorPanel error={collectionPreviewError(preview.error)} onRetry={reload} />
+          ) : null}
+          {savedId && saved.error ? <ErrorPanel error={saved.error} onRetry={reload} /> : null}
+          {savedId && currentPreview && !preview.error && !currentPreview.buildItems ? (
+            <p className="mb-3 text-xs text-fg-muted">
+              {t("Changes for the next rebuild are unavailable.")}
+            </p>
+          ) : null}
+          {!(savedId ? savedItems : currentPreview) ? (
+            !(savedId ? saved.error : preview.error) && <PosterSkeletons count={12} />
+          ) : !savedId && preview.error ? null : items.length ? (
             <>
-              <PosterGrid items={items} caption={(item) => previewScores(item, spec)} />
-              <p className="mt-4 text-[11px] text-fg-subtle">
-                {t("Preview of current catalogue matches.")}
-              </p>
+              <PosterGrid
+                items={items}
+                itemClassName={({ key }) => (removals.has(key) ? "opacity-60" : undefined)}
+                caption={(item) => {
+                  const scores = previewScores(item, spec);
+                  const leaving = removals.has(item.key);
+                  const status = leaving
+                    ? t("Leaves on next rebuild")
+                    : savedItems && !savedKeys.has(item.key)
+                      ? t("Next rebuild")
+                      : null;
+                  return status ? (
+                    <>
+                      {scores ? <span className="mb-1 block">{scores}</span> : null}
+                      <Badge
+                        variant={leaving ? "warning" : "secondary"}
+                        className="whitespace-normal"
+                      >
+                        {status}
+                      </Badge>
+                    </>
+                  ) : (
+                    scores
+                  );
+                }}
+              />
+              {savedId ? null : (
+                <p className="mt-4 text-[11px] text-fg-subtle">
+                  {t("Preview of current catalogue matches.")}
+                </p>
+              )}
             </>
-          ) : !preview.data.warnings?.length ? (
+          ) : savedId || !currentPreview?.warnings?.length ? (
             <EmptyState
               icon={<SearchX />}
-              title={t("No titles match yet")}
+              title={savedId ? t("No saved titles yet") : t("No titles match yet")}
               description={
-                template
-                  ? t("Try customising this template to match more of your catalogue.")
-                  : t("Edit the collection to broaden its sources or rules.")
+                savedId
+                  ? undefined
+                  : template
+                    ? t("Try customising this template to match more of your catalogue.")
+                    : t("Edit the collection to broaden its sources or rules.")
               }
               className="py-10"
             />

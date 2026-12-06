@@ -148,6 +148,8 @@ type CollectionPreview struct {
 	Warnings        []string                   `json:"warnings"`
 	TookMs          int64                      `json:"tookMs"`
 	PopularityRange *CollectionPopularityRange `json:"popularityRange,omitempty"`
+	// BuildItems is supplied only for a complete comparison with a saved build.
+	BuildItems []Title `json:"-"`
 }
 
 // CollectionPopularityRange is the middle 80% of positive scores in the catalogue.

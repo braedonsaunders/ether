@@ -122,6 +122,7 @@ export interface FakeOptions {
   bootstrap?: Partial<Bootstrap>;
   collectionBulkDemo?: boolean;
   collectionRowsDemo?: boolean;
+  collectionBuildDemo?: boolean;
   /** Preview the one-time release notes drawer after an update. */
   whatsNew?: boolean;
   /** Preview an update status in the header and Maintenance › Updates. */
@@ -1271,6 +1272,41 @@ export function createFakeServer(opts: FakeOptions = {}) {
     state.collections.push(spec);
   }
 
+  const demoBuildItems = new Map<string, TitleCard[]>();
+  if (opts.collectionBuildDemo) {
+    for (const [id, name] of [
+      ["festival-picks", "Festival Picks"],
+      ["weekend-watchlist", "Weekend Watchlist"],
+    ] as const) {
+      const spec = normalizeSpec({
+        id,
+        name,
+        sources: [{ kind: "mdblist", url: `https://mdblist.com/lists/demo/${id}` }],
+        refresh: "hourly",
+        sort: "source",
+        limit: id === "festival-picks" ? 5 : 6,
+        lastBuiltAt: new Date(Date.now() - 3 * 3600_000).toISOString(),
+      });
+      const { items } = evaluate(spec);
+      const savedItems =
+        id === "festival-picks"
+          ? [
+              items[2]!,
+              card(
+                catalog.find(
+                  (title) =>
+                    title.type === "movie" && !items.some((item) => item.key === title.key),
+                )!,
+              ),
+              items[0]!,
+              items[3]!,
+            ]
+          : items;
+      demoBuildItems.set(id, savedItems);
+      state.collections.push({ ...spec, itemCount: savedItems.length });
+    }
+  }
+
   if (opts.collectionRowsDemo) {
     for (const [kind, name, description, updates] of [
       ["trending", "Trending", "Titles trending on TMDB in the time you choose.", "live"],
@@ -1576,7 +1612,7 @@ export function createFakeServer(opts: FakeOptions = {}) {
     return false;
   }
 
-  function evaluate(spec: CollectionSpec) {
+  function evaluate(spec: CollectionSpec, compareBuild = false) {
     const started = performance.now();
     const warnings: string[] = [];
     let items = candidates(spec);
@@ -1634,13 +1670,17 @@ export function createFakeServer(opts: FakeOptions = {}) {
     const limited = spec.limit > 0 ? items.slice(0, spec.limit) : items;
     const shown =
       spec.rotate && spec.rotate.size > 0 ? limited.slice(0, spec.rotate.size) : limited;
+    const titleCard = (title: FakeTitle) => ({
+      ...card(title),
+      voteCount: title.votes,
+      popularity: title.popularity,
+    });
     return {
       total,
+      ...(compareBuild ? { buildItems: limited.slice(0, 5000).map(titleCard) } : {}),
       matchedTotal: items.length,
       popularityRange,
-      items: shown
-        .slice(0, 60)
-        .map((title) => ({ ...card(title), voteCount: title.votes, popularity: title.popularity })),
+      items: shown.slice(0, 60).map(titleCard),
       warnings,
       tookMs: Math.max(1, Math.round(performance.now() - started)) + 9,
     };
@@ -6857,7 +6897,7 @@ export function createFakeServer(opts: FakeOptions = {}) {
             tookMs: 0,
           });
         }
-        return json(evaluate(spec));
+        return json(evaluate(spec, q.get("compareBuild") === "true"));
       }
       case "GET /collections/templates":
         return json({ templates: TEMPLATES });
@@ -7636,8 +7676,15 @@ export function createFakeServer(opts: FakeOptions = {}) {
       if (seg[2] === "usage" && method === "GET") {
         return json({ uses: pagesMock.collectionUsage(id) } satisfies CollectionUsage);
       }
+      if (seg[2] === "saved-build" && method === "GET") {
+        return json({
+          items: demoBuildItems.get(id) ?? evaluate(current, true).buildItems,
+          lastBuiltAt: current.lastBuiltAt,
+        });
+      }
       if (seg[2] === "rebuild" && method === "POST") {
-        const r = evaluate(current);
+        const r = evaluate(current, true);
+        demoBuildItems.delete(id);
         current.itemCount = r.total;
         current.lastBuiltAt = new Date().toISOString();
         return json({ job: id, id });
@@ -7655,6 +7702,7 @@ export function createFakeServer(opts: FakeOptions = {}) {
           itemCount: evaluate(spec).total,
           lastBuiltAt: new Date().toISOString(),
         };
+        demoBuildItems.delete(id);
         state.collections[idx] = saved;
         return json(saved);
       }

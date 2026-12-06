@@ -305,6 +305,7 @@ func (k *listSourceKind) catalogs(kinds []string) []stremio.Catalog {
 // match are counted with the unmatched ones, never guessed by title.
 func (k *listSourceKind) Gather(g *collections.Gather) {
 	if k.mgr == nil {
+		g.Incomplete()
 		if g.Strict {
 			g.Fail(fmt.Errorf("%s can't be read because plugins are not running on this server", k.label()))
 			return
@@ -314,6 +315,7 @@ func (k *listSourceKind) Gather(g *collections.Gather) {
 	}
 	rec, err := k.mgr.Get(g.Ctx, k.pluginID)
 	if err != nil {
+		g.Incomplete()
 		if g.Strict {
 			g.Fail(err)
 			return
@@ -328,7 +330,8 @@ func (k *listSourceKind) Gather(g *collections.Gather) {
 			return
 		}
 	}
-	limit, granted := k.maxItems(g.Src)
+	buildLimit, granted := k.maxItems(g.Src)
+	limit := buildLimit
 	if preview && limit > collections.PreviewItems {
 		limit = collections.PreviewItems
 	}
@@ -340,6 +343,9 @@ func (k *listSourceKind) Gather(g *collections.Gather) {
 	read, total, unidentified := false, 0, 0
 	for _, cat := range k.catalogs(g.Kinds) {
 		if total >= limit {
+			if preview && limit < buildLimit {
+				g.Incomplete()
+			}
 			break
 		}
 		fetcher := &healthFetcher{inner: k.mgr.Fetcher(rec.ID)}
@@ -347,11 +353,17 @@ func (k *listSourceKind) Gather(g *collections.Gather) {
 		addon.Fetcher = fetcher
 		var metas []stremio.MetaPreview
 		if preview {
-			metas, _, err = addon.CatalogPage(g.Ctx, cat.Type, cat.ID, extra)
+			var more *bool
+			metas, more, err = addon.CatalogPage(g.Ctx, cat.Type, cat.ID, extra)
+			if (limit < buildLimit && total+len(metas) > limit) ||
+				(total+len(metas) < buildLimit && cat.SupportsSkip() && len(metas) > 0 && (more == nil || *more)) {
+				g.Incomplete()
+			}
 		} else {
 			metas, err = addon.Catalog(g.Ctx, cat, extra, limit-total)
 		}
 		if err != nil {
+			g.Incomplete()
 			var he *stremio.HTTPError
 			rateLimited := errors.As(err, &he) && he.RateLimited()
 			if rateLimited && k.bridge != nil {

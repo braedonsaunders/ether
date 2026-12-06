@@ -29,6 +29,7 @@ export function installMockBackend(): void {
     manualTitles: params.has("manualTitles"),
     collectionRowsDemo: params.get("collections") === "rows",
     collectionBulkDemo: params.get("collections") === "bulk",
+    collectionBuildDemo: params.get("collections") === "build",
     fastUsenetSpeed: params.get("usenetSpeed") === "fast",
     whatsNew: params.has("whatsNew"),
     updateState:
