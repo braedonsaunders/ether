@@ -279,7 +279,10 @@ func (s *lazyStreams) persistLazy(ctx context.Context, token, ref string, viewer
 	if _, err = capability.PruneHeadersInTx(ctx, tx, "lazy-stream", now.UnixMilli(), capability.HeaderBatchMax); err != nil {
 		return err
 	}
-	if _, err = tx.ExecContext(ctx, `DELETE FROM sessions_lazy_streams WHERE expires<=? AND NOT EXISTS(SELECT 1 FROM capability_headers WHERE namespace='lazy-stream' AND digest=sessions_lazy_streams.hash)`, now.UnixMilli()); err != nil {
+	if _, err = tx.ExecContext(ctx, `DELETE FROM sessions_lazy_streams WHERE hash IN (
+		SELECT s.hash FROM sessions_lazy_streams s WHERE s.expires<=?
+		AND NOT EXISTS (SELECT 1 FROM capability_headers h WHERE h.namespace='lazy-stream' AND h.digest=s.hash)
+		ORDER BY s.expires LIMIT ?)`, now.UnixMilli(), capability.HeaderBatchMax); err != nil {
 		return err
 	}
 
@@ -302,6 +305,9 @@ func (s *lazyStreams) persistLazy(ctx context.Context, token, ref string, viewer
 			if used >= maxLazyViewerCapabilities {
 				// Expired rows keep their slots until their headers are pruned.
 				// Drain this viewer's expired rows before refusing or evicting live work.
+				if err = capability.LockHeaderScopeInTx(ctx, s.db, tx, header.HeaderScope); err != nil {
+					return err
+				}
 				if err = pruneExpiredViewerLazyInTx(ctx, tx, viewerID, now.UnixMilli()); err != nil {
 					return err
 				}
@@ -427,6 +433,7 @@ func (s *lazyStreams) ServeAuthenticated(w http.ResponseWriter, r *http.Request,
 		http.NotFound(w, r)
 		return
 	}
+	r = r.WithContext(context.WithValue(r.Context(), staticReadKey{}, s.protocol == "jellyfin" || s.protocol == "emby"))
 	path, err := s.issueOutput(r.Context(), credential, req, true, nil, false, true)
 	if err != nil {
 		if errors.Is(err, core.ErrUnauthorized) {
@@ -436,7 +443,7 @@ func (s *lazyStreams) ServeAuthenticated(w http.ResponseWriter, r *http.Request,
 		s.writePlaybackError(w, r, err)
 		return
 	}
-	clone := r.Clone(context.WithValue(r.Context(), staticReadKey{}, s.protocol == "jellyfin" || s.protocol == "emby"))
+	clone := r.Clone(r.Context())
 	u := *r.URL
 	u.Path = path
 	u.RawPath = ""
@@ -995,7 +1002,7 @@ func (s *lazyStreams) writePlaybackError(w http.ResponseWriter, r *http.Request,
 		http.Error(w, core.JobsBusyMessage(err), http.StatusServiceUnavailable)
 		return
 	}
-	if markViewerCapacity(w, err) {
+	if (s.protocol == "webdav" || r.Context().Value(staticReadKey{}) == nil) && markViewerCapacity(w, err) {
 		http.Error(w, "playback unavailable", http.StatusServiceUnavailable)
 		return
 	}
@@ -1046,8 +1053,7 @@ func markViewerCapacity(w http.ResponseWriter, err error) bool {
 	if !errors.As(err, &capacity) {
 		return false
 	}
-	w.Header().Set("Retry-After", "5")
-	w.Header().Set("X-Ether-Media-Error", "viewer_capacity")
+	frontend.SetPlaybackRetry(w, "viewer_capacity", 5)
 	return true
 }
 

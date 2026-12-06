@@ -346,11 +346,15 @@ func retireExpiredDeliveryInTx(ctx context.Context, tx *sql.Tx, viewer int64, no
 		}
 		stale = append(stale, e)
 	}
+	if err = rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
 	if err = rows.Close(); err != nil {
 		return err
 	}
 	for _, e := range stale {
-		if _, err = tx.ExecContext(ctx, `DELETE FROM sessions_delivery_authority WHERE viewer_id=? AND surface=? AND device_id=? AND header_digest=?`, e.scope.ViewerID, e.scope.Surface, e.scope.DeviceID, e.digest); err != nil {
+		if _, err = tx.ExecContext(ctx, `DELETE FROM sessions_delivery_authority WHERE header_digest=? AND viewer_id=? AND surface=? AND device_id=?`, e.digest, e.scope.ViewerID, e.scope.Surface, e.scope.DeviceID); err != nil {
 			return err
 		}
 		if _, err = tx.ExecContext(ctx, `DELETE FROM capability_claims WHERE namespace=? AND digest=?`, deliveryNamespace, e.digest); err != nil {

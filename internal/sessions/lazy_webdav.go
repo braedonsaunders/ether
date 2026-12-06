@@ -9,53 +9,33 @@ import (
 	"github.com/braedonsaunders/ether/internal/handles/capability"
 )
 
-// maxViewerPruneRounds bounds the expired-row drain for one viewer and surface.
-// Each round deletes at most capability.HeaderBatchMax headers.
-const maxViewerPruneRounds = 20
-
 func viewerLazyUsedInTx(ctx context.Context, tx *sql.Tx, viewerID int64) (int, error) {
 	var used int
 	err := tx.QueryRowContext(ctx, `SELECT COALESCE((SELECT used FROM sessions_lazy_viewer_capacity WHERE viewer_id=?),0)`, viewerID).Scan(&used)
 	return used, err
 }
 
-// pruneExpiredViewerLazyInTx drops this viewer's expired lazy headers, round by
-// round, until a round deletes nothing or the round bound is reached. It then
-// deletes the viewer's expired stream rows that no longer have a header, so
-// the quota recount sees them gone. Protected headers are never pruned.
+// Retire up to one viewer's normal allotment in one transaction. The
+// viewer/expiry index bounds the candidate search to this viewer's expired
+// rows, and a transfer's retirement-owner claim protects its header.
 func pruneExpiredViewerLazyInTx(ctx context.Context, tx *sql.Tx, viewerID, cutoff int64) error {
-	rows, err := tx.QueryContext(ctx, `SELECT DISTINCT surface FROM capability_headers WHERE namespace='lazy-stream' AND viewer_id=? AND expires<=?`, viewerID, cutoff)
+	_, err := tx.ExecContext(ctx, `DELETE FROM capability_headers
+		WHERE namespace='lazy-stream' AND expires<=? AND digest IN (
+			SELECT s.hash FROM sessions_lazy_streams s WHERE s.viewer_id=? AND s.expires<=?
+			AND EXISTS (SELECT 1 FROM capability_headers h WHERE h.namespace='lazy-stream' AND h.digest=s.hash)
+			AND NOT EXISTS (SELECT 1 FROM capability_claims c
+				WHERE c.namespace='lazy-stream' AND c.digest=s.hash AND c.purpose=?)
+			ORDER BY s.expires LIMIT ?
+		) AND NOT EXISTS (SELECT 1 FROM capability_claims c
+			WHERE c.namespace='lazy-stream' AND c.digest=capability_headers.digest AND c.purpose=?)`,
+		cutoff, viewerID, cutoff, capability.RetirementOwnerClaim, maxLazyViewerCapabilities, capability.RetirementOwnerClaim)
 	if err != nil {
 		return err
 	}
-	var surfaces []string
-	for rows.Next() {
-		var surface string
-		if err := rows.Scan(&surface); err != nil {
-			rows.Close()
-			return err
-		}
-		surfaces = append(surfaces, surface)
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return err
-	}
-	if err := rows.Close(); err != nil {
-		return err
-	}
-	for _, surface := range surfaces {
-		for round := 0; round < maxViewerPruneRounds; round++ {
-			n, err := capability.PruneScopedHeadersInTx(ctx, tx, "lazy-stream", viewerID, surface, cutoff, capability.HeaderBatchMax)
-			if err != nil {
-				return err
-			}
-			if n == 0 {
-				break
-			}
-		}
-	}
-	_, err = tx.ExecContext(ctx, `DELETE FROM sessions_lazy_streams WHERE viewer_id=? AND expires<=? AND NOT EXISTS(SELECT 1 FROM capability_headers WHERE namespace='lazy-stream' AND digest=sessions_lazy_streams.hash)`, viewerID, cutoff)
+	_, err = tx.ExecContext(ctx, `DELETE FROM sessions_lazy_streams WHERE hash IN (
+		SELECT s.hash FROM sessions_lazy_streams s WHERE s.viewer_id=? AND s.expires<=?
+		AND NOT EXISTS (SELECT 1 FROM capability_headers h WHERE h.namespace='lazy-stream' AND h.digest=s.hash)
+		ORDER BY s.expires LIMIT ?)`, viewerID, cutoff, maxLazyViewerCapabilities)
 	return err
 }
 
