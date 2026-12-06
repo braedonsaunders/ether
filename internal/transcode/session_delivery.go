@@ -1234,6 +1234,9 @@ func (s *Session) serveOpened(w http.ResponseWriter, r *http.Request, f *os.File
 // cachedOutput retains completed muxer files for repeated reads. FFmpeg still
 // publishes to the session's run directory, which also backs cache misses.
 func (s *Session) cachedOutput(f *os.File, st os.FileInfo) []byte {
+	if s.m == nil || s.m.opts.memoryCache == nil {
+		return nil
+	}
 	// Very large responses can stream from the file without first buffering
 	// their entire contents and competing with source reads.
 	if st.Size() > 16<<20 {
