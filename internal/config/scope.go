@@ -111,6 +111,7 @@ var mixedSections = map[string]map[string]Scope{
 		"usePlexMetadata":            Shared,
 		"disableWebhooks":            Shared,
 		"delivery":                   Shared,
+		"exposeTmdbDiscover":         Shared,
 		// Each node is reached through its own port forward.
 		"useUpnp":    Local,
 		"publicPort": Local,
