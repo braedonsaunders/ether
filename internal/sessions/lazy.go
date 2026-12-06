@@ -316,6 +316,11 @@ func (s *lazyStreams) persistLazy(ctx context.Context, token, ref string, viewer
 				}
 			}
 			if used > maxLazyViewerCapabilities {
+				// Keep the bounded cleanup even when a grandfathered viewer
+				// still exceeds the quota, so the next retry makes progress.
+				if err := tx.Commit(); err != nil {
+					return err
+				}
 				return &capability.CapacityError{Scope: "viewer", Domain: "lazy-stream"}
 			}
 			if used == maxLazyViewerCapabilities {
@@ -324,6 +329,9 @@ func (s *lazyStreams) persistLazy(ctx context.Context, token, ref string, viewer
 					return err
 				}
 				if unlock == nil {
+					if err := tx.Commit(); err != nil {
+						return err
+					}
 					return &capability.CapacityError{Scope: "viewer", Domain: "lazy-stream"}
 				}
 				// Release only after commit or rollback, so local requests
@@ -798,6 +806,9 @@ func (s *lazyStreams) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if id == "" {
 		if !s.broker.reserveLazyBinding(binding, viewerID) {
 			if s.protocol != "webdav" || !s.evictIdleWebDAVBinding(ctx, viewerID) || !s.broker.reserveLazyBinding(binding, viewerID) {
+				if s.protocol == "webdav" {
+					frontend.SetPlaybackRetry(w, "viewer_capacity", 5)
+				}
 				http.Error(w, "playback unavailable", http.StatusServiceUnavailable)
 				return
 			}

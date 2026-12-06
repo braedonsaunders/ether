@@ -844,3 +844,38 @@ func TestWebDAVViewerCapacityPrunesExpiredRowsBeforeAdmission(t *testing.T) {
 		t.Fatalf("expired viewer rows left after admission: streams=%d headers=%d", stale, staleHeaders)
 	}
 }
+
+func TestWebDAVRangesAfterDeliveryGrantExpires(t *testing.T) {
+	now := time.Date(2026, 12, 5, 0, 0, 0, 0, time.UTC)
+	fx := newWebDAVLazyFixture(t, now)
+	req := webDAVRequestFor(1)
+	if err := deliveryTestPublishSurface(t, fx.db, "webdav", req.Viewer.ID, int64(req.Item), req.Device.ID, now); err != nil {
+		t.Fatal(err)
+	}
+	for _, read := range []struct {
+		offset time.Duration
+		bytes  string
+	}{
+		{0, "bytes=0-2"},
+		{45 * time.Second, "bytes=3-5"},
+		{90 * time.Second, "bytes=6-8"},
+		{135 * time.Second, "bytes=9-11"},
+		{6 * time.Minute, "bytes=100-102"},
+	} {
+		fx.clock.Store(now.Add(read.offset).UnixMilli())
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest(http.MethodGet, "/webdav/Movies/movie.mkv", nil)
+		r.Header.Set("Range", read.bytes)
+		r.Header.Set("User-Agent", "rclone/v1")
+		if read.offset == 6*time.Minute {
+			r.Header.Set("User-Agent", "Infuse")
+		}
+		fx.lazy.(frontend.AuthenticatedLazyStreams).ServeAuthenticated(w, r, "account-credential-secret", req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("range %s at %v: status=%d body=%q", read.bytes, read.offset, w.Code, w.Body.String())
+		}
+		if read.offset <= 135*time.Second && fx.pb.prepares != 1 {
+			t.Fatalf("range %s at %v reopened the source", read.bytes, read.offset)
+		}
+	}
+}
