@@ -343,7 +343,7 @@ func openSQLiteWithLog(ctx context.Context, path string, log *slog.Logger, files
 	cacheKiB, mmapBytes := sqliteCachePragmas(path)
 	log.Info("store: sqlite page cache sized from host memory",
 		"cache_kib_per_conn", cacheKiB, "warm_conns", sqliteIdleConns, "mmap_bytes", mmapBytes)
-	dsn := "file:" + path + "?_txlock=immediate&_pragma=busy_timeout(10000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)&_pragma=synchronous(NORMAL)&_pragma=wal_autocheckpoint(0)&_pragma=temp_store(MEMORY)" +
+	dsn := sqliteFileURI(path) + "?_txlock=immediate&_pragma=busy_timeout(10000)&_pragma=foreign_keys(1)&_pragma=synchronous(NORMAL)&_pragma=wal_autocheckpoint(0)&_pragma=temp_store(MEMORY)" +
 		fmt.Sprintf("&_pragma=cache_size(%d)&_pragma=mmap_size(%d)&_pragma=journal_size_limit(%d)", -cacheKiB, mmapBytes, journalSizeLimit)
 	if path == ":memory:" {
 		// Only migratedImage opens ":memory:" here, to build the image every
@@ -374,12 +374,29 @@ func openSQLiteWithLog(ctx context.Context, path string, log *slog.Logger, files
 	}
 	if path == ":memory:" {
 		db.SetMaxOpenConns(1)
-	} else if ok, err := snapshotBeforeMigrate(ctx, db, path, registered(), files, progress); err != nil {
-		// Best effort: a full disk or read-only directory must not stop
-		// the server from starting.
-		log.Warn("store: could not snapshot the database before migrating", "path", path+PreMigrateSuffix, "err", err)
-	} else if ok {
-		log.Info("store: snapshot taken before applying database migrations", "path", path+PreMigrateSuffix)
+	} else {
+		// WAL mode persists in the database. Set it at startup only so
+		// opening another pooled connection for a SELECT does not try to
+		// change journal mode while the database is serving requests.
+		var mode string
+		if err := db.QueryRowContext(ctx, `PRAGMA journal_mode=WAL`).Scan(&mode); err != nil {
+			db.Close()
+			return nil, err
+		}
+		if !strings.EqualFold(mode, "wal") {
+			db.Close()
+			return nil, fmt.Errorf("store: could not enable WAL mode (got %q)", mode)
+		}
+	}
+	if path != ":memory:" {
+		ok, err := snapshotBeforeMigrate(ctx, db, path, registered(), files, progress)
+		if err != nil {
+			// Best effort: a full disk or read-only directory must not stop
+			// the server from starting.
+			log.Warn("store: could not snapshot the database before migrating", "path", path+PreMigrateSuffix, "err", err)
+		} else if ok {
+			log.Info("store: snapshot taken before applying database migrations", "path", path+PreMigrateSuffix)
+		}
 	}
 	if err := migrateSQLiteWithLog(ctx, db, log, progress); err != nil {
 		db.Close()

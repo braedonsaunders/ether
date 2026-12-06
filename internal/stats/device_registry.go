@@ -38,18 +38,20 @@ type deviceResult struct {
 	err    error
 }
 type deviceRegistry struct {
-	log       *slog.Logger
-	seeded    bool
-	db        *sql.DB
-	requests  chan deviceRequest
-	stop      chan struct{}
-	done      chan struct{}
-	once      sync.Once
-	closeOnce sync.Once
+	log          *slog.Logger
+	seeded       bool
+	db           *sql.DB
+	requests     chan deviceRequest
+	observed     chan func()
+	observerDone chan struct{}
+	stop         chan struct{}
+	done         chan struct{}
+	once         sync.Once
+	closeOnce    sync.Once
 }
 
 func newDeviceRegistry(db *sql.DB, log *slog.Logger) *deviceRegistry {
-	return &deviceRegistry{db: db, log: log, requests: make(chan deviceRequest, 64), stop: make(chan struct{}), done: make(chan struct{})}
+	return &deviceRegistry{db: db, log: log, requests: make(chan deviceRequest, 64), observed: make(chan func(), 64), observerDone: make(chan struct{}), stop: make(chan struct{}), done: make(chan struct{})}
 }
 func (r *deviceRegistry) load() ([]Device, error) {
 	if err := r.seedHistory(); err != nil {
@@ -70,7 +72,24 @@ func (r *deviceRegistry) load() ([]Device, error) {
 	}
 	return devices, rows.Err()
 }
-func (r *deviceRegistry) start() { r.once.Do(func() { go r.run() }) }
+func (r *deviceRegistry) start() {
+	r.once.Do(func() {
+		go r.run()
+		go r.runObservations()
+	})
+}
+
+func (r *deviceRegistry) runObservations() {
+	defer close(r.observerDone)
+	for {
+		select {
+		case <-r.stop:
+			return
+		case observe := <-r.observed:
+			observe()
+		}
+	}
+}
 func (r *deviceRegistry) allocate(device Device) (Device, error) {
 	r.start()
 	done := make(chan deviceResult, 1)
@@ -105,7 +124,12 @@ func (r *deviceRegistry) close(ctx context.Context) error {
 	r.closeOnce.Do(func() { close(r.stop) })
 	select {
 	case <-r.done:
-		return nil
+		select {
+		case <-r.observerDone:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	case <-ctx.Done():
 		return ctx.Err()
 	}

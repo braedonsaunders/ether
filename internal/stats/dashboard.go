@@ -153,6 +153,29 @@ func (d *Dashboard) SeeDevice(clientID, name, platform string) Device {
 	return dev
 }
 
+// ObserveDevice records activity without waiting for a durable device ID.
+// Playback and history callers that need that ID still use SeeDevice.
+func (d *Dashboard) ObserveDevice(clientID, name, platform string) {
+	if d.registry == nil {
+		d.SeeDevice(clientID, name, platform)
+		return
+	}
+	if d.devMu.TryLock() {
+		dev := d.byClient[clientID]
+		unchanged := dev != nil && (name == "" || name == dev.Name) && (platform == "" || platform == dev.Platform)
+		d.devMu.Unlock()
+		if unchanged {
+			return
+		}
+	}
+	d.registry.start()
+	select {
+	case <-d.registry.stop:
+	case d.registry.observed <- func() { d.SeeDevice(clientID, name, platform) }:
+	default: // Device activity is retried by the next request from this client.
+	}
+}
+
 func (d *Dashboard) seeLocked(clientID, name, platform string) (Device, bool) {
 	if dev, ok := d.byClient[clientID]; ok {
 		changed := name != "" && name != dev.Name || platform != "" && platform != dev.Platform

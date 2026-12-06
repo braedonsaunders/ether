@@ -425,6 +425,17 @@ func (c *Catalog) openSourceTitle(ctx context.Context, key core.RatingKey, typ c
 	}
 	for _, ref := range refs {
 		if source := c.metadataSources.Get(ref.Source); source != nil && source.Configured() {
+			if noReadWait(ctx) {
+				wait := WithReadWaitBudget(ctx, hydrateWait)
+				loaded, err := c.hydrateValue(wait, "source-open:"+key.String(), hydrateWait, func(bg context.Context) (any, error) {
+					return c.MaterializeSourceTitle(bg, ref)
+				})
+				if err != nil {
+					return nil, err
+				}
+				copy := cloneTitle(*loaded.(*core.Title))
+				return &copy, nil
+			}
 			return c.MaterializeSourceTitle(ctx, ref)
 		}
 	}

@@ -1008,9 +1008,14 @@ func (s *storage) health(ctx context.Context, plugin string) (Health, error) {
 	return h, nil
 }
 
+// Keep the registry update to one statement. Provider checks and encoding
+// run outside the write gate, and a health update should not queue behind an
+// unrelated stalled writer for the full default busy timeout.
 func (s *storage) putHealth(ctx context.Context, plugin string, h Health) error {
 	failures, _ := json.Marshal(h.Failures)
 	observed, _ := json.Marshal(h.Observed)
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
 	_, err := s.db.ExecContext(ctx, `INSERT INTO plugins_health(plugin,status,reason,failures,restarts,slow,drops,last_error,last_ok,next_retry,observed,egress_bytes,ranking_skipped,ranking_skipped_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(plugin) DO UPDATE SET status=excluded.status,reason=excluded.reason,failures=excluded.failures,restarts=excluded.restarts,slow=excluded.slow,drops=excluded.drops,last_error=excluded.last_error,last_ok=excluded.last_ok,next_retry=excluded.next_retry,observed=excluded.observed,egress_bytes=excluded.egress_bytes,ranking_skipped=excluded.ranking_skipped,ranking_skipped_at=excluded.ranking_skipped_at`,
 		plugin, h.Status, h.Reason, string(failures), h.Restarts, h.Slow, h.Drops, h.LastError, unixOr0(h.LastOK), unixOr0(h.NextRetry), string(observed), h.EgressBytes, h.RankingSkipped, unixOr0(h.RankingSkippedAt))
 	return err

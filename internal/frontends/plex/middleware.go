@@ -354,7 +354,12 @@ func (s *Server) noteAuthenticatedClient(r *http.Request, pr *Request) {
 	if pr.Remote && s.svc().remoteClientSeen != nil {
 		s.svc().remoteClientSeen(pr.RemoteIP.String())
 	}
-	s.dashboard().SeeDevice(pr.ClientID, pr.DeviceName, pr.Platform)
+	dashboard := s.dashboard()
+	if observer, ok := dashboard.(interface{ ObserveDevice(string, string, string) }); ok {
+		observer.ObserveDevice(pr.ClientID, pr.DeviceName, pr.Platform)
+	} else {
+		dashboard.SeeDevice(pr.ClientID, pr.DeviceName, pr.Platform)
+	}
 	s.recentClients.recordRequest(r, pr, s.now())
 	s.observePlaybackRequestStart(r, pr)
 }

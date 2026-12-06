@@ -269,6 +269,7 @@ type Catalog struct {
 	visibility               *libraryfilter.Filter // every rule: browsing and discovery
 	searchVis                *libraryfilter.Filter // rules scoped everywhere: explicit search
 	db                       *sql.DB
+	metadataReadDB           *sql.DB
 	remote                   atomic.Pointer[tmdbRef]
 	configUpdateMu           sync.Mutex // serializes transitions without blocking config readers
 	cfgMu                    sync.RWMutex
@@ -484,6 +485,18 @@ type listEntry struct {
 
 // Option customises a Catalog.
 type Option func(*Catalog)
+
+// WithMetadataReader gives stored metadata reads their own connection pool.
+func WithMetadataReader(db *sql.DB) Option {
+	return func(c *Catalog) { c.metadataReadDB = db }
+}
+
+func (c *Catalog) metadataReader(ctx context.Context) *sql.DB {
+	if _, bounded := ctx.Deadline(); c.metadataReadDB != nil && bounded && noReadWait(ctx) {
+		return c.metadataReadDB
+	}
+	return c.db
+}
 
 // LibraryPolicies holds the canonical Movies (id=1) and TV Shows (id=2)
 // visibility rules and defaults.

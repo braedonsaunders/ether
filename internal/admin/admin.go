@@ -43,6 +43,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/identity"
 	"github.com/braedonsaunders/ether/internal/plextv"
 	"github.com/braedonsaunders/ether/internal/speedtest"
+	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/veladist"
 	"github.com/go-chi/chi/v5/middleware"
 )
@@ -141,6 +142,7 @@ type IndexerTestReport struct {
 }
 
 type Deps struct {
+	SQLiteHealth       func() *store.SQLiteHealth
 	ProxyAuth          *ProxyAuth
 	SetupCode          *SetupCode
 	ViewerCatalogRules ViewerCatalogRules
@@ -557,7 +559,7 @@ func (h *Handler) routes() *route.Mux {
 	}
 	// Public bootstrap: minimal, non-sensitive; the SPA needs it before auth.
 	mux.HandleFunc("GET /api/bootstrap", h.handleBootstrap)
-	mux.HandleFunc("GET /api/health", h.handleBootstrap)
+	mux.HandleFunc("GET /api/health", h.handleHealth)
 	mux.HandleFunc("POST /api/auth/local", h.handleLocalOwnerLogin)
 	if h.deps.OwnerReset != nil {
 		mux.HandleFunc("POST /api/auth/owner-reset/{action}", h.handleOwnerReset)

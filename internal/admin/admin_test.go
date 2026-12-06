@@ -19,6 +19,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/plextv"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 const ownerToken = "owner-secret-token"
@@ -1322,5 +1323,27 @@ func TestLiveTVOfferToAppsConfig(t *testing.T) {
 	rec = serve(h, req(http.MethodPut, section, `{"offerToApps":"true"}`))
 	if rec.Code != http.StatusBadRequest || store.Get().LiveTV.AppsOffered() {
 		t.Fatalf("invalid value changed config: %d %s", rec.Code, rec.Body)
+	}
+}
+
+func TestStorageHealthSkipsBootstrapChecks(t *testing.T) {
+	checkOwner := func(context.Context) bool {
+		t.Fatal("health consulted the owner database")
+		return false
+	}
+	h := admin.NewHandler(admin.Deps{
+		Config:               newStore(t, nil),
+		OwnerConfigured:      checkOwner,
+		LocalOwnerConfigured: checkOwner,
+		ProxyAuth:            &admin.ProxyAuth{},
+		SQLiteHealth: func() *store.SQLiteHealth {
+			return &store.SQLiteHealth{State: "degraded", Writer: "catalogue", WriterHeldSeconds: 42, Probe: "ok"}
+		},
+	})
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req(http.MethodGet, "/ether/api/health", ""))
+	if w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), `"ok":false`) ||
+		!strings.Contains(w.Body.String(), `"writerHeldSeconds":42`) {
+		t.Fatalf("health status %d body %s", w.Code, w.Body.String())
 	}
 }

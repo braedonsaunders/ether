@@ -158,7 +158,7 @@ type Server struct {
 	liveLogoKeyOnce  sync.Once
 	liveLogoKey      []byte
 	publishedLogos   publishedLiveLogoIndex
-	guidResolving    map[string]bool
+	guidResolving    map[string]*guidResolution
 	home             *homeCache
 
 	d              Deps
@@ -170,6 +170,7 @@ type Server struct {
 	experience     frontend.Experience
 	log            *slog.Logger
 	router         chi.Router
+	metadataReads  http.Handler
 
 	sections []Section
 
@@ -331,6 +332,7 @@ func NewServer(d Deps) *Server {
 	}
 	s.starts = rt.NewStartGuard()
 	s.router = s.routes()
+	s.metadataReads = boundedMetadataReads(s.router)
 	s.bindHost(host)
 	s.wg.Add(1)
 	go s.writeShelves()
@@ -854,7 +856,13 @@ func (s *Server) sessionHeartbeat() time.Duration {
 }
 
 // ServeHTTP implements http.Handler.
-func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) { s.router.ServeHTTP(w, r) }
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if s.metadataReads != nil && isMetadataRead(r) {
+		s.metadataReads.ServeHTTP(w, r)
+		return
+	}
+	s.router.ServeHTTP(w, r)
+}
 
 // Closed reports whether Close has begun.
 func (s *Server) Closed() bool {

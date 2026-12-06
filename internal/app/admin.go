@@ -46,6 +46,7 @@ func (a *App) buildAdmin() http.Handler {
 	a.wireIdentityQuickConnect(quick)
 	a.wireIdentityInvite(invites)
 	deps := admin.Deps{
+		SQLiteHealth:     a.sqliteHealth,
 		EventBus:         a.eventBus,
 		Flows:            a.flowsAdminDeps(),
 		FavoritesMirror:  a.favorites,

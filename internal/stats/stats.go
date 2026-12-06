@@ -335,6 +335,7 @@ func (s *Service) Close(ctx context.Context) error {
 func (s *Service) WaitForShutdown() {
 	if s.dash.registry != nil {
 		<-s.dash.registry.done
+		<-s.dash.registry.observerDone
 	}
 	if s.timelineDone != nil {
 		<-s.timelineDone

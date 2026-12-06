@@ -128,7 +128,11 @@ func integrityReader(ctx context.Context, db *sql.DB) (*sql.DB, func(), error) {
 
 // integrityReaderDSN is the read-only SQLite URI of a database file.
 func integrityReaderDSN(path string) string {
-	q := url.Values{"mode": {"ro"}, "_pragma": {"query_only(1)", "busy_timeout(3000)"}}
+	return sqliteReadDSN(path, "3000")
+}
+
+func sqliteReadDSN(path, busyMillis string) string {
+	q := url.Values{"mode": {"ro"}, "_pragma": {"query_only(1)", "busy_timeout(" + busyMillis + ")"}}
 	return sqliteFileURI(path) + "?" + q.Encode()
 }
 

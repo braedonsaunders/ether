@@ -103,6 +103,9 @@ func viewerConsolePath(p string) bool {
 }
 
 func (h *Handler) admitProxyConsole(w http.ResponseWriter, r *http.Request) (*http.Request, bool) {
+	if r.URL.Path == "/api/health" && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
+		return r, true
+	}
 	p := h.deps.ProxyAuth
 	apiAfterSetup := strings.HasPrefix(r.URL.Path, "/api/") && h.deps.Config.Read().SetupComplete
 	required := apiAfterSetup && h.deps.Config.OperatorPolicy().ConsoleProxyKeyRequired()

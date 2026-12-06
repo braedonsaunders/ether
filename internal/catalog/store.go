@@ -98,7 +98,7 @@ func (c *Catalog) loadByKey(ctx context.Context, key core.RatingKey) (*storedTit
 			return &cp, nil
 		}
 	}
-	row := c.db.QueryRowContext(ctx, `SELECT `+titleCols+`,detail_at FROM catalog_titles WHERE key=?`, int64(key))
+	row := c.metadataReader(ctx).QueryRowContext(ctx, `SELECT `+titleCols+`,detail_at FROM catalog_titles WHERE key=?`, int64(key))
 	var detailAt int64
 	st, err := scanTitle(extraScan{row, []any{&detailAt}})
 	if errors.Is(err, sql.ErrNoRows) {
@@ -158,7 +158,7 @@ func (c *Catalog) PreloadStored(ctx context.Context, keys []core.RatingKey) {
 	}
 	{
 		ph, part := c.hydrationKeys(missing)
-		rows, err := c.db.QueryContext(ctx, `SELECT `+titleCols+`,detail_at FROM catalog_titles WHERE key IN (`+ph+`)`, part...)
+		rows, err := c.metadataReader(ctx).QueryContext(ctx, `SELECT `+titleCols+`,detail_at FROM catalog_titles WHERE key IN (`+ph+`)`, part...)
 		if err != nil {
 			return
 		}
@@ -528,7 +528,7 @@ func (c *Catalog) hydrateFactBatch(ctx context.Context, items []core.Title, idx 
 	for range parts {
 		bound = append(bound, args...)
 	}
-	rows, err := c.db.QueryContext(ctx, q, bound...)
+	rows, err := c.metadataReader(ctx).QueryContext(ctx, q, bound...)
 	if err != nil {
 		return err
 	}
@@ -1026,9 +1026,15 @@ func (c *Catalog) upsertTx(ctx context.Context, items []upsertItem, budget time.
 	for i := range items {
 		titles[i] = items[i].t
 	}
+	// Prepare inputs before writer admission. The transaction reads the
+	// current keys and keeps the row, facet and search-index updates atomic.
+	now := c.now().Unix()
+	anyCredits := false
+	for i := range titles {
+		anyCredits = anyCredits || hasCredits(&titles[i])
+	}
 	var fresh []int64
 	held, err := c.runWriteChunk(ctx, budget, func(ctx context.Context, tx *sql.Tx) error {
-		now := c.now().Unix()
 		stored, err := storedKeys(ctx, tx, titles)
 		if err != nil {
 			return err
@@ -1043,10 +1049,6 @@ func (c *Catalog) upsertTx(ctx context.Context, items []upsertItem, budget time.
 		}
 		// A bulk transaction (two or more new titles, or credits) sets the
 		// marker the search-index triggers check, and folds instead.
-		anyCredits := false
-		for i := range titles {
-			anyCredits = anyCredits || hasCredits(&titles[i])
-		}
 		// The marker is a write, so it is set only when a fold will run: up
 		// front for new titles, and around the credit inserts themselves for
 		// person names (join_batch.go), so an unchanged refresh writes nothing.

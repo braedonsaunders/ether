@@ -26,11 +26,12 @@ func init() {
 type stmtDriver struct{ inner driver.Driver }
 
 func (d *stmtDriver) Open(name string) (driver.Conn, error) {
+	gate := gateFor(name)
 	inner, err := d.inner.Open(name)
 	if err != nil {
-		return nil, err
+		return nil, gate.observeIO(err)
 	}
-	return &stmtConn{inner: inner, free: map[string][]driver.Stmt{}, gate: gateFor(name)}, nil
+	return &stmtConn{inner: inner, free: map[string][]driver.Stmt{}, gate: gate}, nil
 }
 
 const stmtPoolCap = 4
@@ -89,14 +90,14 @@ func (c *stmtConn) admitWrite(ctx context.Context, query string) (func(), error)
 }
 
 func (c *stmtConn) Prepare(query string) (driver.Stmt, error) {
-	return c.prepare(query)
+	return c.prepare(context.Background(), query)
 }
 
-func (c *stmtConn) PrepareContext(_ context.Context, query string) (driver.Stmt, error) {
-	return c.prepare(query)
+func (c *stmtConn) PrepareContext(ctx context.Context, query string) (driver.Stmt, error) {
+	return c.prepare(ctx, query)
 }
 
-func (c *stmtConn) prepare(query string) (driver.Stmt, error) {
+func (c *stmtConn) prepare(ctx context.Context, query string) (driver.Stmt, error) {
 	c.mu.Lock()
 	if n := len(c.free[query]); n > 0 {
 		stmt := c.free[query][n-1]
@@ -116,9 +117,15 @@ func (c *stmtConn) prepare(query string) (driver.Stmt, error) {
 	c.mu.Unlock()
 	// Prepare off the cache lock so one in-flight query cannot block another
 	// connection from taking a statement.
-	prepared, err := c.inner.Prepare(query)
+	var prepared driver.Stmt
+	var err error
+	if p, ok := c.inner.(driver.ConnPrepareContext); ok {
+		prepared, err = p.PrepareContext(ctx, query)
+	} else {
+		prepared, err = c.inner.Prepare(query)
+	}
 	if err != nil {
-		return nil, err
+		return nil, c.gate.observeIO(err)
 	}
 	return stmtHold{owner: c, query: query, inner: prepared}, nil
 }
@@ -254,6 +261,7 @@ func (c *stmtConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.T
 	} else {
 		tx, err = c.inner.Begin() //nolint:staticcheck // driver wrapper: fall back to the inner driver's legacy method
 	}
+	err = c.gate.observeIO(err)
 	if err == nil && !opts.ReadOnly {
 		if rec := recorderFrom(ctx); rec != nil {
 			rec.beganWrite()
@@ -279,7 +287,7 @@ func (c *stmtConn) ResetSession(ctx context.Context) error {
 
 func (c *stmtConn) Ping(ctx context.Context) error {
 	if ping, ok := c.inner.(driver.Pinger); ok {
-		return ping.Ping(ctx)
+		return c.gate.observeIO(ping.Ping(ctx))
 	}
 	return nil
 }
@@ -309,7 +317,7 @@ func (c *stmtConn) Close() error {
 		c.reserved = false
 	}
 	c.mu.Unlock()
-	return c.inner.Close()
+	return c.gate.observeIO(c.inner.Close())
 }
 
 type stmtHold struct {
@@ -334,7 +342,8 @@ func (s stmtHold) Query(args []driver.Value) (driver.Rows, error) {
 	return s.inner.Query(args) //nolint:staticcheck // driver.Stmt requires Query; delegate to the inner statement
 }
 
-func (s stmtHold) ExecContext(ctx context.Context, args []driver.NamedValue) (driver.Result, error) {
+func (s stmtHold) ExecContext(ctx context.Context, args []driver.NamedValue) (_ driver.Result, err error) {
+	defer func() { s.owner.gate.observeIO(err) }()
 	release, err := s.owner.admitWrite(ctx, s.query)
 	if err != nil {
 		return nil, err
@@ -378,7 +387,10 @@ func (s stmtHold) QueryContext(ctx context.Context, args []driver.NamedValue) (d
 	rows, err := s.queryRows(ctx, args)
 	if err != nil {
 		release()
-		return nil, err
+		return nil, s.owner.gate.observeIO(err)
+	}
+	if s.owner.gate != nil {
+		rows = ioRows{rowsExtras: rowsExtras{rows}, gate: s.owner.gate}
 	}
 	if gated {
 		return &gatedRows{rowsExtras: rowsExtras{rows}, release: release}, nil

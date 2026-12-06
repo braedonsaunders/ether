@@ -1,11 +1,13 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"database/sql/driver"
 	"errors"
 	"log/slog"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -31,11 +33,14 @@ type writeGate struct {
 	// While any hold is active, other writers queue until maintUntil
 	// instead of failing at writeGateWait. Unlike pausedUntil it is not
 	// cleared by a holder's release, only when the last hold ends.
-	maintRefs  int
-	maintUntil time.Time
-	mu         sync.Mutex
-	holder     string
-	started    time.Time
+	maintRefs   int
+	maintUntil  time.Time
+	mu          sync.Mutex
+	holder      string
+	started     time.Time
+	watchdog    *time.Timer
+	ioErrors    int64
+	lastIOError *sqliteIOError
 }
 
 // queueWaitLocked is how long a new writer waits for the gate: the plain
@@ -219,9 +224,54 @@ func (g *writeGate) held() {
 			break
 		}
 	}
+	// runtime.Stack identifies the acquiring goroutine. Keep its call
+	// frames as a fallback if database/sql hands rollback to another goroutine.
+	var header [128]byte
+	nHeader := runtime.Stack(header[:], false)
+	id, _, _ := bytes.Cut(header[:nHeader], []byte(" ["))
+	started := time.Now()
 	g.mu.Lock()
-	g.holder, g.started = label, time.Now()
+	g.holder, g.started = label, started
+	g.watchdog = time.AfterFunc(writerStallThreshold, func() {
+		g.logStall(label, started, string(id), pcs[:n])
+	})
 	g.mu.Unlock()
+}
+
+const writerStallThreshold = 30 * time.Second
+
+func (g *writeGate) logStall(holder string, started time.Time, goroutine string, callers []uintptr) {
+	g.mu.Lock()
+	active := g.started == started
+	g.mu.Unlock()
+	if !active {
+		return
+	}
+	duration := time.Since(started)
+	var stack string
+	for size := 64 << 10; size <= 4<<20; size *= 2 {
+		buf := make([]byte, size)
+		n := runtime.Stack(buf, true)
+		for _, trace := range bytes.Split(buf[:n], []byte("\n\n")) {
+			if bytes.HasPrefix(trace, []byte(goroutine+" [")) {
+				stack = string(trace)
+				break
+			}
+		}
+		if stack != "" || n < size {
+			break
+		}
+	}
+	var acquired strings.Builder
+	frames := runtime.CallersFrames(callers)
+	for {
+		frame, more := frames.Next()
+		acquired.WriteString(frame.Function + "\n\t" + frame.File + ":" + strconv.Itoa(frame.Line) + "\n")
+		if !more {
+			break
+		}
+	}
+	storeLog().Warn("sqlite writer stalled", "holder", holder, "duration", duration, "stack", stack, "acquired_at", acquired.String())
 }
 
 func (g *writeGate) logHolder(wait time.Duration) {
@@ -254,6 +304,10 @@ func (g *writeGate) extendHeld(until time.Time) {
 func (g *writeGate) release() {
 	g.mu.Lock()
 	label, started := g.holder, g.started
+	if g.watchdog != nil {
+		g.watchdog.Stop()
+		g.watchdog = nil
+	}
 	g.holder, g.started = "", time.Time{}
 	g.pausedUntil = time.Time{}
 	g.mu.Unlock()
@@ -355,12 +409,12 @@ type gatedTx struct {
 
 func (t gatedTx) Commit() error {
 	defer t.conn.endTx()
-	return t.Tx.Commit()
+	return t.conn.gate.observeIO(t.Tx.Commit())
 }
 
 func (t gatedTx) Rollback() error {
 	defer t.conn.endTx()
-	return t.Tx.Rollback()
+	return t.conn.gate.observeIO(t.Tx.Rollback())
 }
 
 // gatedRows releases the gate when a writing query's rows are closed

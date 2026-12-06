@@ -4,8 +4,10 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 )
@@ -106,6 +108,29 @@ func (c *Catalog) sourceTitleDetails(ctx context.Context, t *core.Title, source 
 		}
 		return nil, err
 	}
+	if !force && noReadWait(ctx) {
+		seed := cloneTitle(*t)
+		key := fmt.Sprintf("source-detail:%s:%s", source, t.Key)
+		var wait time.Duration
+		if stored != source && core.ColdDetail(ctx, t.Key) {
+			// A first open can still get the provider payload from the
+			// shared fill. Stored details never wait for a refresh.
+			wait = hydrateWait
+			ctx = WithReadWaitBudget(ctx, wait)
+		}
+		loaded, err := c.hydrateValue(ctx, key, wait, func(bg context.Context) (any, error) {
+			return c.fetchSourceTitleDetails(bg, &seed, src, ref, false)
+		})
+		if err != nil {
+			return t, nil
+		}
+		resolved := cloneTitle(*loaded.(*core.Title))
+		return &resolved, nil
+	}
+	return c.fetchSourceTitleDetails(ctx, t, src, ref, force)
+}
+
+func (c *Catalog) fetchSourceTitleDetails(ctx context.Context, t *core.Title, src core.MetadataSource, ref core.ProviderRef, force bool) (*core.Title, error) {
 	fresh, err := src.Lookup(ctx, ref)
 	if err != nil {
 		if !force {
@@ -120,7 +145,7 @@ func (c *Catalog) sourceTitleDetails(ctx context.Context, t *core.Title, source 
 	if err := c.reconcileTitleIdentity(ctx, fresh); err != nil {
 		return nil, err
 	}
-	if err := c.storeSourceDetails(ctx, fresh, source, true); err != nil {
+	if err := c.storeSourceDetails(ctx, fresh, src.ID(), true); err != nil {
 		return nil, err
 	}
 	return c.storedTitle(ctx, fresh.Key)

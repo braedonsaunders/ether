@@ -103,6 +103,7 @@ import (
 	"net/http"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -221,6 +222,7 @@ type App struct {
 	familyClosed  bool
 	familyPending map[string]bool
 	db            *sql.DB
+	sqliteMonitor *store.SQLiteMonitor
 	// databaseURL is the cluster database, placed in join tokens
 	// (cluster_settings.go); empty on a standalone server.
 	databaseURL string
@@ -615,6 +617,11 @@ func New(ctx context.Context, opts Options) (_ *App, err error) {
 		phaseStart = time.Now()
 	}
 	a.closers = append(a.closers, func() { a.db.Close() })
+	if dialect == store.SQLite {
+		monitor, stop := store.MonitorSQLite(filepath.Join(opts.DataDir, "ether.db"))
+		a.sqliteMonitor = monitor
+		a.closers = append(a.closers, stop)
+	}
 	a.closers = append(a.closers, identity.TrackBackgroundWrites(a.db))
 	// The rest of construction writes through the gate in startup steps
 	// (restored-dump import, credential sealing, seeding). Hold the gate

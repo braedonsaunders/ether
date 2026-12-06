@@ -206,6 +206,23 @@ func (h *Handler) portalSignInMethods(plexClaimed bool) (local, plex bool) {
 		h.deps.SignIn != nil && plexClaimed
 }
 
+// handleHealth must only inspect in-memory status. Bootstrap can require
+// SQLite reads to answer questions about setup and viewer identity.
+func (h *Handler) handleHealth(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	status := http.StatusOK
+	body := map[string]any{"ok": true, "version": h.version}
+	if h.deps.SQLiteHealth != nil {
+		if storage := h.deps.SQLiteHealth(); storage != nil {
+			body["storage"] = storage
+			if storage.State == "degraded" {
+				status, body["ok"] = http.StatusServiceUnavailable, false
+			}
+		}
+	}
+	writeJSON(w, status, body)
+}
+
 // handleBootstrap is intentionally public and minimal: version, whether
 // setup is complete, and whether the caller will need a token. It carries
 // no secrets and no configuration.

@@ -28,14 +28,14 @@ func TestStatementCacheBoundAndHotSurvivesOneOffQueries(t *testing.T) {
 	defer c.Close()
 	hot := "SELECT 42"
 	for i := 0; i < 10; i++ {
-		s, err := c.prepare(hot)
+		s, err := c.Prepare(hot)
 		if err != nil {
 			t.Fatal(err)
 		}
 		_ = s.Close()
 	}
 	for i := 0; i < stmtCacheEntries*3; i++ {
-		s, err := c.prepare(fmt.Sprintf("SELECT %d", 1000+i))
+		s, err := c.Prepare(fmt.Sprintf("SELECT %d", 1000+i))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -58,7 +58,7 @@ func TestStatementCacheBoundAndHotSurvivesOneOffQueries(t *testing.T) {
 	}
 	t.Logf("retained entries=%d SQLite statement bytes=%d accounting overhead=%d", entries, bytes, overhead)
 	oversized := "SELECT '" + strings.Repeat("x", stmtCacheBytes) + "'"
-	s, err := c.prepare(oversized)
+	s, err := c.Prepare(oversized)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -90,7 +90,7 @@ func TestStatementCacheReservationsAreProcessBounded(t *testing.T) {
 		}
 		c := &stmtConn{inner: inner, free: map[string][]driver.Stmt{}}
 		conns = append(conns, c)
-		s, err := c.prepare("SELECT 1")
+		s, err := c.Prepare("SELECT 1")
 		if err != nil {
 			t.Fatal(err)
 		}

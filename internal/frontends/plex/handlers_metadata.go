@@ -91,7 +91,7 @@ func (s *Server) metadataKeys(ctx, lookupParent context.Context, raw string) ([]
 				if len(guids) == 1 {
 					if errors.Is(err, frontend.ErrNotFound) {
 						lookupCtx, cancel := context.WithTimeout(lookupParent, 5*time.Second)
-						k, err = guidSrc.Lookup(lookupCtx, guid)
+						k, err = s.resolveGUID(lookupCtx, guid)
 						cancel()
 						if err == nil {
 							return []frontend.RatingKey{k}, nil
@@ -164,12 +164,17 @@ func (s *Server) handleMetadata(w http.ResponseWriter, r *http.Request) {
 	}
 	keys, err := s.metadataKeys(ctx, reqCtx, chi.URLParam(r, "key"))
 	if err != nil {
-		writeHTTPError(w, http.StatusNotFound)
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, frontend.ErrNotAvailable) {
+			s.writeErr(w, r, err)
+		} else {
+			writeHTTPError(w, http.StatusNotFound)
+		}
 		return
 	}
 	if len(keys) > 1 {
 		mc, ok := s.handleMetadataBatch(ctx, r, pr, q, keys)
 		if !ok {
+			s.writeErr(w, r, ctx.Err())
 			return
 		}
 		if mc == nil {
@@ -229,6 +234,7 @@ func (s *Server) handleMetadata(w http.ResponseWriter, r *http.Request) {
 			// Policy/storage reads can fail closed on cancellation. Do not turn
 			// that interrupted lookup into a claim that the title disappeared.
 			if ctx.Err() != nil {
+				s.writeErr(w, r, ctx.Err())
 				return
 			}
 			if err != nil && q.Get("collection") == "" {
