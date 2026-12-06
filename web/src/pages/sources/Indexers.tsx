@@ -1247,6 +1247,11 @@ export function IndexerList({
               )}
               {builtin || stremio ? null : (
                 <SettingsSection title={t("Categories")}>
+                  {order?.animeOnly?.includes(draft.id) ? (
+                    <p className="px-4 py-2 text-sm text-fg-muted">
+                      {t("Anime only: Ether skips this source for other titles")}
+                    </p>
+                  ) : null}
                   <SettingsRow
                     stacked
                     title={t("Movie categories")}

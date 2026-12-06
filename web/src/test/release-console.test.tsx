@@ -221,6 +221,7 @@ describe("Release search", () => {
       WAIT,
     );
     await within(drawer).findByText("E01 · Chapter 1", {}, WAIT);
+    expect(within(drawer).getByRole("status")).toHaveTextContent("Some sources did not finish.");
     expect(calls(fake, "POST", `/releases/season?key=${show.key}.s1`)).toHaveLength(1);
 
     // Switch from per-episode best candidates to the discovered season pack.

@@ -565,6 +565,10 @@ type IndexerImport struct {
 	DailyGrabs          int  `json:"dailyGrabs"`
 	Priority            int  `json:"priority"`
 	Enabled             bool `json:"enabled"`
+	// CategoriesKnown distinguishes older imports from a sync with empty lists.
+	CategoriesKnown bool  `json:"categoriesKnown,omitempty"`
+	MovieCategories []int `json:"movieCategories,omitempty"`
+	TVCategories    []int `json:"tvCategories,omitempty"`
 }
 
 // Indexer kinds (Indexer.Kind).

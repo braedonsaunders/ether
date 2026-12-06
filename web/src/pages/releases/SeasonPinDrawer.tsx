@@ -244,6 +244,15 @@ export function SeasonPinDrawer({
           </div>
         ) : null}
 
+        {data?.partial && !result.loading && !result.error ? (
+          <p
+            role="status"
+            className="rounded-lg border border-border bg-bg-subtle p-3 text-sm text-fg"
+          >
+            {t("Some sources did not finish. You can use these results or search again.")}
+          </p>
+        ) : null}
+
         {result.error ? (
           <ErrorPanel error={result.error} onRetry={() => void result.reload()} />
         ) : result.loading || !data ? (

@@ -162,6 +162,7 @@ export interface ConsoleSeasonSearch {
   profile: string;
   searchedAt: string;
   duration: number;
+  partial?: boolean;
   packs: ConsoleSeasonPack[] | null;
   episodes: ConsoleSeasonEpisode[] | null;
 }

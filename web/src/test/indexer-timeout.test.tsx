@@ -13,6 +13,15 @@ async function chooseDailyLimit(optionLabel: string) {
 }
 
 describe("Newznab indexer request timeout field", () => {
+  it("shows the inferred anime routing beside the categories", async () => {
+    renderApp("/sources/indexers");
+    fireEvent.click(await screen.findByRole("button", { name: "Edit Torrent Tracker" }, WAIT));
+    fireEvent.click(await screen.findByRole("button", { name: "More options" }, WAIT));
+    expect(
+      await screen.findByText("Anime only: Ether skips this source for other titles"),
+    ).toBeVisible();
+  });
+
   it("shows Automatic default, saves timeoutSeconds, and reloads the saved value", async () => {
     const first = renderApp("/sources/indexers", {}, (server) => {
       server.state.config.indexers = [

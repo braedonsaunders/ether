@@ -596,7 +596,8 @@ func (s *Service) UpdateConfig(cfg config.Config) {
 func sourcesKey(cfg config.Config) string {
 	var b strings.Builder
 	for _, ix := range cfg.Indexers {
-		fmt.Fprintf(&b, "i|%s|%t|%s|%s|%s|%t\n", ix.ID, ix.Enabled, ix.URL, ix.Kind, ix.Protocol, ix.UseAddonOrder)
+		fmt.Fprintf(&b, "i|%s|%t|%s|%s|%s|%t|%q|%v|%v\n",
+			ix.ID, ix.Enabled, ix.URL, ix.Kind, ix.Protocol, ix.UseAddonOrder, ix.Name, ix.MovieCategories, ix.TVCategories)
 	}
 	for _, p := range cfg.Usenet.Providers {
 		fmt.Fprintf(&b, "u|%s|%t\n", p.ID, p.Enabled)
@@ -2287,7 +2288,7 @@ func (s *Service) searchRescue(ctx context.Context, req core.SearchRequest) ([]c
 }
 
 func (s *Service) searchSeasonPacks(ctx context.Context, req core.SearchRequest, fresh bool) []core.Release {
-	return s.searchRescueRows(ctx, req, fresh, "|rescue")
+	return s.searchRescueRows(ctx, req, fresh, "|season-packs")
 }
 
 func (s *Service) searchRescueRows(ctx context.Context, req core.SearchRequest, fresh bool, cacheSuffix string) []core.Release {
@@ -2309,7 +2310,10 @@ func (s *Service) searchRescueRows(ctx context.Context, req core.SearchRequest, 
 	rctx, private := core.WithPrivateHashes(rctx)
 	req.Fresh = fresh
 	results, err := rs.SearchRescue(rctx, req)
-	if err != nil {
+	if err != nil || coverage.Incomplete() {
+		core.NoteSearchIncomplete(ctx)
+	}
+	if err != nil && len(results) == 0 {
 		return nil
 	}
 	results = slices.Clone(expandReleaseFallbacks(results))
@@ -2319,7 +2323,7 @@ func (s *Service) searchRescueRows(ctx context.Context, req core.SearchRequest, 
 		}
 		results[i] = withTarget(results[i], req)
 	}
-	if !coverage.Incomplete() {
+	if err == nil && rctx.Err() == nil && !coverage.Incomplete() {
 		s.mu.Lock()
 		now := s.now()
 		boundMap(s.searchCache, maxSearchCache, func(e searchCacheEntry) bool { return !now.Before(e.expires) })
@@ -2484,9 +2488,28 @@ func (s *Service) searchCached(ctx context.Context, req core.SearchRequest, fres
 			results, err = s.indexer.Search(ctx, req)
 		}
 	} else if streaming, ok := s.indexer.(core.StreamingIndexer); ok {
+		var streamed []core.Release
+		var streamedMu sync.Mutex
+		season := core.SeasonLookupFrom(ctx) != nil
 		results, err = streaming.SearchWith(ctx, req, func(batch []core.Release) {
 			ls.add(s, batch)
+			if season {
+				streamedMu.Lock()
+				streamed = append(streamed, batch...)
+				streamedMu.Unlock()
+			}
 		})
+		if season && ctx.Err() != nil {
+			// Some wrappers discard their final answer when the episode
+			// deadline hits. Keep eligible rows already delivered to us.
+			streamedMu.Lock()
+			results = append(results, novelReleases(results, streamed)...)
+			streamedMu.Unlock()
+			if len(results) > 0 {
+				partial, err = true, nil
+				core.NoteSearchIncomplete(ctx)
+			}
+		}
 	} else {
 		results, err = s.indexer.Search(ctx, req)
 	}

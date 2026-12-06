@@ -104,6 +104,7 @@ export interface IndexerOrder {
   /** Owner indexer ids and plugin source ids, searched first to last. */
   order: string[];
   plugins: PluginIndexerRow[];
+  animeOnly?: string[];
 }
 
 /** What an identity rule applies to. */
