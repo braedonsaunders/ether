@@ -57,6 +57,9 @@ func (x *Indexer) fetchTorrent(ctx context.Context, rel core.Release) ([]byte, e
 	if lowPriority(ctx) {
 		key += "\x00background"
 	}
+	if core.IsReleaseHealthCheck(ctx) {
+		key += "\x00health"
+	}
 	if rel.Target != nil {
 		target, _ := json.Marshal(rel.Target)
 		key += "\x00" + string(target)

@@ -334,7 +334,7 @@ func (p *accountPacer) acquireRemembered(ctx context.Context, req AcquireRequest
 	defer unlock()
 	key := answerKey{hash: req.InfoHash}
 	a := p.answer(ctx, key, now())
-	if err := a.refusal(); err != nil && (a.verdict != answerCold || req.CachedOnly) {
+	if err := a.refusal(); err != nil && (a.verdict != answerCold || req.CachedOnly && req.TorrentID == "") {
 		p.noteRemembered()
 		return nil, err
 	}

@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
@@ -1081,4 +1082,35 @@ func TestRealDebridFindStopsAtAggregateByteBudget(t *testing.T) {
 		t.Fatalf("over-budget lookup = %q, %v", id, err)
 	}
 	wantRequests(t, a, "recent", "0/5000", "4999/5000", "9998/5000")
+}
+
+func TestPinnedTorrentUsesLowerPriorityRealDebridAccount(t *testing.T) {
+	first := newRDAccount(t, 0)
+	second := newRDAccount(t, 150)
+	providers := map[string]Provider{"first": first.start(), "second": second.start()}
+	cfg := config.Debrid{CachedOnly: true, RemoveUncached: true, Providers: []config.DebridProvider{
+		{ID: "first", Kind: config.DebridRealDebrid, APIKey: "first", Enabled: true},
+		{ID: "second", Kind: config.DebridRealDebrid, APIKey: "second", Enabled: true, Priority: 1},
+	}}
+	svc := NewService(cfg, Options{NewProvider: func(c config.DebridProvider, _ ProviderOptions) (Provider, error) {
+		return providers[c.ID], nil
+	}})
+	t.Cleanup(svc.Close)
+
+	for _, row := range []int{100, 101} {
+		rel := torrentRelease(fmt.Sprintf("pin-%d", row))
+		rel.InfoHash = rdRowHash(row)
+		raw, err := svc.Acquire(t.Context(), rel)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p, err := DecodePayload(raw)
+		if err != nil || p.Provider != "second" || p.TorrentID != fmt.Sprintf("R%d", row) {
+			t.Fatalf("payload provider=%q torrent=%q: %v", p.Provider, p.TorrentID, err)
+		}
+	}
+	wantRequests(t, first, "recent")
+	if second.count("add") != 0 || strings.Join(second.lists(), ",") != "recent,0/5000" {
+		t.Fatalf("expected the second account's shared list and no adds, got %v", second.requests())
+	}
 }

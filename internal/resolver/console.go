@@ -928,6 +928,9 @@ func (s *Service) CheckRelease(ctx context.Context, releaseID string, titleKey c
 	if !ok {
 		return HealthResult{}, ErrUnknownRelease
 	}
+	if rel.Protocol == core.ProtocolTorrent {
+		ctx = core.WithReleaseHealthCheck(ctx)
+	}
 	vkey := vault.KeyOf(rel)
 	if s.indexer == nil && (vkey == "" || s.vault == nil || rel.Protocol == core.ProtocolTorrent) {
 		return HealthResult{}, fmt.Errorf("resolver: no indexer configured")

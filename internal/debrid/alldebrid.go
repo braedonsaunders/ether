@@ -247,10 +247,18 @@ func (p *allDebrid) Find(ctx context.Context, hash string) (string, error) {
 		if err != nil {
 			return nil, err
 		}
-		m := map[string]string{}
-		for _, mg := range adMagnets(data) {
-			if mg.StatusCode == adStatusReady {
-				m[strings.ToLower(mg.Hash)] = mg.ID.String()
+		magnets, err := adMagnetList(data)
+		if err != nil {
+			return nil, err
+		}
+		m := make(map[string]string)
+		for _, mg := range magnets {
+			if mg.ID == "" || mg.StatusCode == nil || *mg.StatusCode > adStatusReady {
+				continue
+			}
+			hash := strings.ToLower(mg.Hash)
+			if m[hash] == "" || *mg.StatusCode == adStatusReady {
+				m[hash] = mg.ID.String()
 			}
 		}
 		return m, nil

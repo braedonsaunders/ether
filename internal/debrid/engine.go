@@ -1662,6 +1662,9 @@ func callerUrgent(ctx context.Context) bool {
 func inheritReadPriority(dst, src context.Context) context.Context {
 	origin := core.SourceReadOrigin(src)
 	dst = core.WithReadOrigin(dst, origin.Component, origin.Reason)
+	if core.IsReleaseHealthCheck(src) {
+		dst = core.WithReleaseHealthCheck(dst)
+	}
 	return context.WithValue(dst, readPriorityKey{}, func() bool { return callerUrgent(src) })
 }
 

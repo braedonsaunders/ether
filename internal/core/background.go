@@ -11,6 +11,18 @@ import (
 // source absence: a foreground caller tries the source itself.
 var ErrForegroundOnly = errors.New("background check cannot decide this source")
 
+type releaseHealthCheckKey struct{}
+
+// WithReleaseHealthCheck identifies a manual release check. Debrid uses it
+// to avoid creating copies on other accounts when one already holds the hash.
+func WithReleaseHealthCheck(ctx context.Context) context.Context {
+	return context.WithValue(ctx, releaseHealthCheckKey{}, true)
+}
+
+func IsReleaseHealthCheck(ctx context.Context) bool {
+	return ctx.Value(releaseHealthCheckKey{}) == true
+}
+
 // BackgroundBudget is an optional admission hook for speculative work. Ordinary
 // playback has no hook. Implementations must be concurrency safe; denied work
 // returns ErrBudgetExhausted and is never evidence of source absence. A

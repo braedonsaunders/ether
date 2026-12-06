@@ -996,13 +996,48 @@ func (s *Service) ApplyHints(ctx context.Context, rels []core.Release) {
 	}
 }
 
-// markedFirst returns entries with those marked as holding the release moved
-// ahead, owner order kept within each group: the release's own marker
-// (rel.DebridCached), or a live cached hint ApplyHints recorded for that
-// provider and hash. A provider's own "not cached" answer outranks either.
-// Without a marker or hint the order is unchanged: answers from bulk checks
-// alone never reorder.
-func (s *Service) markedFirst(ctx context.Context, entries []*entry, rel core.Release) []*entry {
+// accountTorrents uses the providers' read-only, cached account lookups.
+// Limit concurrent reads and how long selection can wait for them. Real-Debrid
+// also bounds its shared paginated refresh. A single account needs no preflight.
+func (s *Service) accountTorrents(ctx context.Context, entries []*entry, hash string) map[*entry]string {
+	if len(entries) < 2 || hash == "" {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	ids := make([]string, len(entries))
+	workers := min(providerParallel, len(entries))
+	var wg sync.WaitGroup
+	for worker := range workers {
+		wg.Go(func() {
+			for i := worker; i < len(entries) && ctx.Err() == nil; i += workers {
+				e := entries[i]
+				if e.blocked(s.now()) != nil || e.acquire(ctx) != nil {
+					continue
+				}
+				id, err := e.p.Find(ctx, hash)
+				e.release()
+				if err == nil {
+					ids[i] = id
+				}
+			}
+		})
+	}
+	wg.Wait()
+	torrents := make(map[*entry]string)
+	for i, id := range ids {
+		if id != "" {
+			torrents[entries[i]] = id
+		}
+	}
+	return torrents
+}
+
+// markedFirst puts holding accounts first in priority order. For the rest,
+// positive release markers and live hints move accounts ahead of plain
+// priority unless the provider reported a cache miss.
+func (s *Service) markedFirst(ctx context.Context, entries []*entry, rel core.Release) ([]*entry, map[*entry]string) {
+	torrents := s.accountTorrents(ctx, entries, rel.InfoHash)
 	hash := strings.ToLower(rel.InfoHash)
 	now := s.now()
 	hinted := func(e *entry) bool {
@@ -1020,16 +1055,44 @@ func (s *Service) markedFirst(ctx context.Context, entries []*entry, rel core.Re
 		s.knownMu.Unlock()
 		return ok && k.hint && k.cached && now.Before(k.until)
 	}
-	marked := make([]*entry, 0, len(entries))
-	var rest []*entry
+	var held, marked, rest []*entry
 	for _, e := range entries {
-		if hinted(e) && !s.knownUncachedForRelease(ctx, e, rel) {
+		if torrents[e] != "" {
+			held = append(held, e)
+		} else if hinted(e) && !s.knownUncachedForRelease(ctx, e, rel) {
 			marked = append(marked, e)
 		} else {
 			rest = append(rest, e)
 		}
 	}
-	return append(marked, rest...)
+	return append(append(held, marked...), rest...), torrents
+}
+
+// holdingFirst preserves plain priority within both groups.
+func holdingFirst(entries []*entry, held map[*entry]string) []*entry {
+	if len(held) == 0 {
+		return entries
+	}
+	ordered := slices.Clone(entries)
+	slices.SortStableFunc(ordered, func(a, b *entry) int {
+		switch {
+		case held[a] != "" && held[b] == "":
+			return -1
+		case held[a] == "" && held[b] != "":
+			return 1
+		default:
+			return 0
+		}
+	})
+	return ordered
+}
+
+func canCheckAccount(ctx context.Context, e *entry, held map[*entry]string) bool {
+	if !core.IsReleaseHealthCheck(ctx) || len(held) == 0 || held[e] != "" {
+		return true
+	}
+	p, ok := e.p.(backgroundCacheOnlyProvider)
+	return ok && p.supportsBackgroundCacheOnly()
 }
 
 func (e *entry) serviceRef() core.DebridServiceRef {
@@ -1366,19 +1429,24 @@ func (s *Service) Acquire(ctx context.Context, rel core.Release) ([]byte, error)
 	var errs []error
 	addDeferred := false
 	notCached := 0
-	for _, e := range s.markedFirst(ctx, entries, rel) {
+	ordered, held := s.markedFirst(ctx, entries, rel)
+	for _, e := range ordered {
+		if !canCheckAccount(ctx, e, held) {
+			continue
+		}
+		base.TorrentID = held[e]
 		if err := e.blocked(s.now()); err != nil {
 			errs = append(errs, err)
 			continue
 		}
-		if _, paced := e.p.(pacedProvider); !paced && s.knownUncachedForRelease(ctx, e, rel) {
+		if _, paced := e.p.(pacedProvider); !paced && base.TorrentID == "" && s.knownUncachedForRelease(ctx, e, rel) {
 			notCached++
 			continue
 		}
 		started := s.now()
 		play := &apiPlayCalls{account: e.api}
 		playCtx := context.WithValue(ctx, apiPlayKey{}, play)
-		p, err := s.acquireReleaseOn(playCtx, e, rel, base, choose)
+		p, err := s.acquireReleaseOn(playCtx, e, rel, base, choose, len(held) > 1)
 		if err == nil {
 			if e.api != nil && !lowPriority(ctx) {
 				e.api.mu.Lock()
@@ -1455,10 +1523,10 @@ func (s *Service) Acquire(ctx context.Context, rel core.Release) ([]byte, error)
 	return nil, joined
 }
 
-func (s *Service) acquireReleaseOn(ctx context.Context, e *entry, rel core.Release, base Payload, choose func([]File) (File, error)) (Payload, error) {
+func (s *Service) acquireReleaseOn(ctx context.Context, e *entry, rel core.Release, base Payload, choose func([]File) (File, error), skipReadd bool) (Payload, error) {
 	provider, ok := e.p.(*debridge)
 	if !ok || rel.Target == nil || rel.Target.FileIndex == nil {
-		return s.acquireOn(ctx, e, base, choose, false)
+		return s.acquireOn(ctx, e, base, choose, false, skipReadd)
 	}
 	target := *rel.Target
 	if target.ExactFile != "" || target.Episode > 0 {
@@ -1466,7 +1534,7 @@ func (s *Service) acquireReleaseOn(ctx context.Context, e *entry, rel core.Relea
 		return s.acquireOn(ctx, e, base, func(files []File) (File, error) {
 			s.recordTorrentFiles(ctx, rel, files)
 			return ChooseFile(files, &target)
-		}, false)
+		}, false, skipReadd)
 	}
 	listed, err := s.debridgeListedFiles(ctx, e, provider, base.InfoHash)
 	if err != nil {
@@ -1474,7 +1542,7 @@ func (s *Service) acquireReleaseOn(ctx context.Context, e *entry, rel core.Relea
 	}
 	if len(listed) == 0 {
 		// Listing falls back to the stream list when no cache files are returned.
-		return s.acquireOn(ctx, e, base, choose, false)
+		return s.acquireOn(ctx, e, base, choose, false, skipReadd)
 	}
 	wanted, err := ChooseFile(listed, &target)
 	if err != nil {
@@ -1489,7 +1557,7 @@ func (s *Service) acquireReleaseOn(ctx context.Context, e *entry, rel core.Relea
 			}
 		}
 		return File{}, fmt.Errorf("debridge: no stream link for %q: %w", wanted.Path, errSelectionMismatch)
-	}, false)
+	}, false, skipReadd)
 }
 
 // ListReleaseFiles lists the files of a torrent cached on a debrid provider,
@@ -1526,11 +1594,17 @@ func (s *Service) ListReleaseFiles(ctx context.Context, rel core.Release) ([]cor
 
 	base := Payload{ReleaseID: rel.ID, InfoHash: hash, Magnet: magnet, Private: rel.Private, Release: rel.Name, Target: &core.ReleaseTarget{AllowNonVideo: true}}
 	var errs []error
-	for _, e := range s.markedFirst(ctx, entries, rel) {
+	rel.InfoHash = hash
+	ordered, held := s.markedFirst(ctx, entries, rel)
+	for _, e := range ordered {
+		if !canCheckAccount(ctx, e, held) {
+			continue
+		}
+		base.TorrentID = held[e]
 		if e.blocked(s.now()) != nil {
 			continue
 		}
-		if s.knownUncachedForRelease(ctx, e, rel) {
+		if base.TorrentID == "" && s.knownUncachedForRelease(ctx, e, rel) {
 			continue
 		}
 		if p, ok := e.p.(*debridge); ok {
@@ -1574,7 +1648,7 @@ func (s *Service) ListReleaseFiles(ctx context.Context, rel core.Release) ([]cor
 			}
 			return File{}, core.ErrWrongContent
 		}
-		_, err := s.acquireOn(ctx, e, base, choose, false)
+		_, err := s.acquireOn(ctx, e, base, choose, false, len(held) > 1)
 		if (err == nil || errors.Is(err, errProviderZipped)) && len(captured) > 0 {
 			return releaseFiles(captured), nil
 		}
@@ -1675,7 +1749,12 @@ func (s *Service) CachedPackMatcher(ctx context.Context, rel core.Release) (func
 	}
 	base := Payload{ReleaseID: rel.ID, InfoHash: hash, Magnet: magnet, Private: rel.Private, Release: rel.Name}
 	definitive := true
-	for _, e := range s.markedFirst(ctx, entries, rel) {
+	ordered, held := s.markedFirst(ctx, entries, rel)
+	for _, e := range ordered {
+		if !canCheckAccount(ctx, e, held) {
+			continue
+		}
+		base.TorrentID = held[e]
 		if e.blocked(s.now()) != nil {
 			definitive = false
 			continue
@@ -1692,7 +1771,7 @@ func (s *Service) CachedPackMatcher(ctx context.Context, rel core.Release) (func
 				}, true
 			}
 		}
-		if s.knownUncachedForRelease(ctx, e, rel) {
+		if base.TorrentID == "" && s.knownUncachedForRelease(ctx, e, rel) {
 			continue
 		}
 		var captured []File
@@ -1701,7 +1780,7 @@ func (s *Service) CachedPackMatcher(ctx context.Context, rel core.Release) (func
 			captured = slices.Clone(files)
 			return ChooseFile(files, nil)
 		}
-		_, err := s.acquireOn(ctx, e, base, choose, false)
+		_, err := s.acquireOn(ctx, e, base, choose, false, len(held) > 1)
 		if err == nil && len(captured) > 0 {
 			files := captured
 			return func(target *core.ReleaseTarget) bool {
@@ -1908,6 +1987,9 @@ func (s *Service) followQueued(ctx context.Context, rel core.Release, entries []
 	if e == nil || e.blocked(s.now()) != nil || s.checkMediaPaused(q.provider, "") != nil {
 		return nil, nil, false
 	}
+	if core.IsReleaseHealthCheck(ctx) && !canCheckAccount(ctx, e, s.accountTorrents(ctx, entries, base.InfoHash)) {
+		return nil, nil, false
+	}
 	if q.torrent == "" && q.queuedID != "" {
 		if _, canFollow := e.p.(queuedTorrentFollower); canFollow {
 			st, err := s.followQueuedOn(ctx, e, q)
@@ -1957,7 +2039,7 @@ func (s *Service) followQueued(ctx context.Context, rel core.Release, entries []
 		base.TorrentID = q.torrent
 	}
 	started := s.now()
-	p, err := s.acquireOn(ctx, e, base, choose, q.torrent != "")
+	p, err := s.acquireOn(ctx, e, base, choose, q.torrent != "", true)
 	switch {
 	case err == nil:
 		s.savePayload(ctx, p)
@@ -2063,7 +2145,12 @@ func (s *Service) QueueDownload(ctx context.Context, rel core.Release) ([]byte, 
 	var errs []error
 	addDeferred := false
 	var lookupDeferred error
-	for _, e := range entries {
+	held := s.accountTorrents(ctx, entries, hash)
+	for _, e := range holdingFirst(entries, held) {
+		if !canCheckAccount(ctx, e, held) {
+			continue
+		}
+		base.TorrentID = held[e]
 		if err := e.blocked(s.now()); err != nil {
 			errs = append(errs, err)
 			continue
@@ -2073,7 +2160,7 @@ func (s *Service) QueueDownload(ctx context.Context, rel core.Release) ([]byte, 
 			continue
 		}
 		started := s.now()
-		p, err := s.acquireOn(ctx, e, base, choose, true)
+		p, err := s.acquireOn(ctx, e, base, choose, true, len(held) > 1)
 		if err == nil {
 			s.forgetQueued(rel, hash)
 			s.savePayload(ctx, p)
@@ -2160,7 +2247,7 @@ var errBackgroundUndecided = fmt.Errorf("%w: %w", ErrUnsupported, core.ErrForegr
 // (base.TorrentID, else one remembered by hash), else add it; then generate
 // a direct link. Unless download is set, a torrent that is not ready is
 // removed again (RemoveUncached): only QueueDownload leaves one downloading.
-func (s *Service) acquireOn(ctx context.Context, e *entry, base Payload, choose func([]File) (File, error), download bool) (Payload, error) {
+func (s *Service) acquireOn(ctx context.Context, e *entry, base Payload, choose func([]File) (File, error), download, skipReadd bool) (Payload, error) {
 	wallStarted := time.Now()
 	var queueDuration, findDuration, readyDuration, linkDuration time.Duration
 	defer func() {
@@ -2199,7 +2286,7 @@ func (s *Service) acquireOn(ctx context.Context, e *entry, base Payload, choose 
 	var remembered learnedAnswer
 	if e.api != nil && !isDebridge {
 		remembered = e.api.answer(ctx, answerKey{hash: hash}, e.api.now())
-		if err := remembered.refusal(); err != nil && (remembered.verdict != answerCold || !download) {
+		if err := remembered.refusal(); err != nil && (remembered.verdict != answerCold || !download && base.TorrentID == "") {
 			e.api.noteRemembered()
 			return Payload{}, err
 		}
@@ -2356,7 +2443,7 @@ func (s *Service) acquireOn(ctx context.Context, e *entry, base Payload, choose 
 	}
 	acq, err := acquire()
 	_, isQueuedPending := pendingQueue(err)
-	if err != nil && !core.IsBackgroundCheck(ctx) && torrentID != "" && pendingTorrent(err) == "" && !isQueuedPending &&
+	if err != nil && !skipReadd && !core.IsBackgroundCheck(ctx) && torrentID != "" && pendingTorrent(err) == "" && !isQueuedPending &&
 		(errors.Is(err, ErrGone) || e.api == nil && errors.Is(err, core.ErrNotCached)) && !refusal(err) {
 		// The remembered torrent is gone or lacks the wanted file: add anew.
 		// One still downloading (pending) stays as it is.
@@ -2561,6 +2648,7 @@ func (s *Service) Refresh(ctx context.Context, p Payload, force bool) (Payload, 
 		}
 		errs = append(errs, err)
 	}
+	var retry *entry
 	if e := s.entryByID(p.Provider); e != nil {
 		if err := e.blocked(s.now()); err != nil {
 			errs = append(errs, err)
@@ -2577,24 +2665,42 @@ func (s *Service) Refresh(ctx context.Context, p Payload, force bool) (Payload, 
 				}
 				return p, ctx.Err()
 			}
-			note(err)
+			if errors.Is(err, ErrGone) {
+				retry = e
+				s.forgetTorrent(ctx, e.config().ID, p.InfoHash)
+			} else {
+				note(err)
+			}
 		}
 	}
 	// Another provider may hold the same torrent.
-	for _, e := range s.active() {
-		if e.config().ID == p.Provider {
+	entries := s.active()
+	held := s.accountTorrents(ctx, entries, p.InfoHash)
+	if retry != nil && held[retry] == p.TorrentID {
+		delete(held, retry)
+	}
+	if retry != nil && len(held) == 0 {
+		entries = append([]*entry{retry}, slices.DeleteFunc(entries, func(e *entry) bool { return e == retry })...)
+	}
+	for _, e := range holdingFirst(entries, held) {
+		if !canCheckAccount(ctx, e, held) {
+			continue
+		}
+		if e.config().ID == p.Provider && e != retry {
 			continue
 		}
 		if err := e.blocked(s.now()); err != nil {
 			errs = append(errs, err)
 			continue
 		}
-		base := Payload{Key: p.Key, ReleaseID: p.ReleaseID, InfoHash: p.InfoHash, Magnet: p.Magnet, Private: p.Private, Target: p.Target, Release: p.Release}
-		out, err := s.acquireOn(ctx, e, base, sameFile(p), false)
+		base := Payload{TorrentID: held[e], Key: p.Key, ReleaseID: p.ReleaseID, InfoHash: p.InfoHash, Magnet: p.Magnet, Private: p.Private, Target: p.Target, Release: p.Release}
+		out, err := s.acquireOn(ctx, e, base, sameFile(p), false, len(held) > 1)
 		if err == nil {
 			e.count(func(st *ProviderStats) { st.LinksRefreshed++ })
 			s.savePayload(ctx, out)
-			s.log.Info("debrid release moved to another provider", "release", p.Release, "provider", displayName(e.config()))
+			if e != retry {
+				s.log.Info("debrid release moved to another provider", "release", p.Release, "provider", displayName(e.config()))
+			}
 			return out, nil
 		}
 		if ctx.Err() != nil {
@@ -2625,12 +2731,21 @@ func (s *Service) Refresh(ctx context.Context, p Payload, force bool) (Payload, 
 // a media host refuses connections. It never treats a different signed URL
 // on the same host as a change of route.
 func (s *Service) alternateProvider(ctx context.Context, p Payload) (Payload, error) {
-	for _, e := range s.active() {
+	entries := s.active()
+	if !core.IsReleaseHealthCheck(ctx) {
+		// Playback may move to another account when the current CDN fails.
+		entries = slices.DeleteFunc(entries, func(e *entry) bool { return e.config().ID == p.Provider })
+	}
+	held := s.accountTorrents(ctx, entries, p.InfoHash)
+	for _, e := range holdingFirst(entries, held) {
+		if !canCheckAccount(ctx, e, held) {
+			continue
+		}
 		if e.config().ID == p.Provider || e.blocked(s.now()) != nil {
 			continue
 		}
-		base := Payload{Key: p.Key, ReleaseID: p.ReleaseID, InfoHash: p.InfoHash, Magnet: p.Magnet, Private: p.Private, Target: p.Target, Release: p.Release}
-		out, err := s.acquireOn(ctx, e, base, sameFile(p), false)
+		base := Payload{TorrentID: held[e], Key: p.Key, ReleaseID: p.ReleaseID, InfoHash: p.InfoHash, Magnet: p.Magnet, Private: p.Private, Target: p.Target, Release: p.Release}
+		out, err := s.acquireOn(ctx, e, base, sameFile(p), false, len(held) > 1)
 		if err == nil && dialAddr(out.URL) != "" && dialAddr(out.URL) != dialAddr(p.URL) {
 			s.savePayload(ctx, out)
 			return out, nil
@@ -2686,19 +2801,7 @@ func (s *Service) relink(ctx context.Context, e *entry, p Payload) (Payload, err
 		s.blockedFile(ctx, e, p.InfoHash, p.TorrentID, false, nil)
 		return p, err
 	}
-	if !errors.Is(err, ErrGone) {
-		return p, err
-	}
-	// The torrent was removed from the account: re-add it by magnet.
-	base := Payload{Key: p.Key, ReleaseID: p.ReleaseID, InfoHash: p.InfoHash, Magnet: p.Magnet, Private: p.Private, Target: p.Target, Release: p.Release}
-	s.forgetTorrent(ctx, e.config().ID, p.InfoHash)
-	out, err := s.acquireOn(ctx, e, base, sameFile(p), false)
-	if err != nil {
-		return p, err
-	}
-	e.count(func(st *ProviderStats) { st.LinksRefreshed++ })
-	s.savePayload(ctx, out)
-	return out, nil
+	return p, err
 }
 
 // blockedFile records a file the provider refuses to serve as not cached
