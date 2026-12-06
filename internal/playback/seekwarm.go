@@ -2,11 +2,12 @@ package playback
 
 import (
 	"context"
-	"github.com/braedonsaunders/ether/internal/core"
 	"net/url"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/core"
 )
 
 // Seek warming. When an encoder run starts at a position, the first output
@@ -94,6 +95,17 @@ func (m *Manager) WarmInput(inputURL string, from, to time.Duration) {
 			m.log.Info("seek warm", "session", s.id, "from", from, "offset", lo, "bytes", hi-lo, "warmed", warmed, "took", time.Since(started), "cancelled", ctx.Err() != nil)
 		}
 	}()
+}
+
+// directSeekSpan reuses the encoder's indexed warm window in source byte
+// coordinates. The source calls it only on a cold seek.
+func (g *generation) directSeekSpan(offset int64) (int64, int64) {
+	tm := g.timeMapSnapshot()
+	if len(tm.Points) == 0 {
+		return 0, 0
+	}
+	at := tm.TimeAt(offset)
+	return warmSpanFor(tm, at, at+warmUnindexed)
 }
 
 // warmSpan is the byte range covering [from, to) snapped outward to

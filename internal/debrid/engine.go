@@ -97,6 +97,9 @@ type Engine struct {
 	block int64
 	stall time.Duration // bodyStallTimeout; tests shorten it
 
+	historyMu sync.Mutex
+	history   *lru.Cache[historyKey, []byte] // pass-through only
+
 	// limit caps connections per media host across both owned transports;
 	// backoff spaces requests to a host whose connections keep failing.
 	limit   *connCap
@@ -255,6 +258,12 @@ func NewEngine(svc *Service, opts EngineOptions) *Engine {
 	}
 	if e.delay == 0 {
 		e.delay = defaultHedgeDelay
+	}
+	if _, configurable := e.cache.(passThroughCache); configurable || e.cache == nil {
+		e.history = lru.New(lru.Options[historyKey, []byte]{
+			MaxCost: historyBytesTotal,
+			Cost:    func(_ historyKey, data []byte) int64 { return int64(len(data)) },
+		})
 	}
 	if e.block <= 0 {
 		e.block = defaultBlockSize
@@ -610,6 +619,7 @@ func (e *Engine) releaseFile(f *remoteFile) {
 	replaced := idle && e.files[f.id] != f
 	var hunt context.CancelFunc
 	if idle {
+		f.clearHistory()
 		// The transition completes inside e.mu: acquireFile revives files
 		// under the same lock, so a concurrent reopen can neither slip a
 		// closed stamp onto the revived file nor dodge it.
@@ -728,6 +738,7 @@ type remoteFile struct {
 	mediaPauseKey   string
 	mediaPause      mediaPause
 
+	delivered    *lru.Cache[int64, struct{}] // guarded by Engine.historyMu
 	bmu          sync.Mutex
 	flights      map[int64]*blockFlight
 	mem          *lru.Cache[int64, []byte]
@@ -1143,15 +1154,21 @@ func (f *remoteFile) memGetLocked(idx int64) []byte {
 	if data := f.edges[idx]; data != nil {
 		return data
 	}
-	data, _ := f.mem.Get(idx)
-	return data
+	if data, ok := f.mem.Get(idx); ok {
+		return data
+	}
+	return f.historyBlock(idx)
+}
+
+func (f *remoteFile) pinnedBlock(idx int64) bool {
+	start := idx * f.e.block
+	return start < pinnedHeadBytes || start >= max(pinnedHeadBytes, f.size-pinnedTailBytes)
 }
 
 func (f *remoteFile) memPutLocked(idx int64, data []byte) {
 	// Cache only completed blocks. Failed/cancelled flights never publish here.
 	// The remoteFile key and tag bind these bytes to one release and file.
-	start := idx * f.e.block
-	if start < pinnedHeadBytes || start >= max(pinnedHeadBytes, f.size-pinnedTailBytes) {
+	if f.pinnedBlock(idx) {
 		if f.edges == nil {
 			f.edges = make(map[int64][]byte)
 		}
@@ -1170,7 +1187,7 @@ func (f *remoteFile) dropMemory() {
 
 // present reports whether a block needs no fetch.
 func (f *remoteFile) presentLocked(idx int64) bool {
-	if f.edges[idx] != nil || f.mem.Contains(idx) {
+	if f.edges[idx] != nil || f.mem.Contains(idx) || f.historyBlock(idx) != nil {
 		return true
 	}
 	if _, ok := f.flights[idx]; ok {
@@ -1238,7 +1255,7 @@ func (f *remoteFile) diskHas(idx int64) bool {
 }
 
 func (f *remoteFile) diskPut(idx int64, data []byte) {
-	if f.e.cache == nil {
+	if f.e.passThrough() {
 		return
 	}
 	buf := make([]byte, 8+len(data))
@@ -1354,6 +1371,10 @@ func (f *remoteFile) startRun(ctx context.Context, idx, n int64, mode fetchMode,
 	if fl := f.flights[idx]; fl != nil {
 		f.bmu.Unlock()
 		return fl, false
+	}
+	if slotHeld && f.presentLocked(idx) {
+		f.bmu.Unlock()
+		return nil, false
 	}
 	runs, _ := ctx.Value(seekRunsKey{}).(*seekRuns)
 	if !runs.register() {
@@ -2913,7 +2934,10 @@ func (s *httpSource) read(ctx context.Context, p []byte, off int64, mode fetchMo
 		liveRun = ctx
 	}
 	n := 0
-	if live && callerUrgent(ctx) && !core.IsPlaybackProbe(ctx) && !core.IsSpeculative(ctx) {
+	foreground := live && callerUrgent(ctx) && !core.IsPlaybackProbe(ctx) && !core.IsSpeculative(ctx)
+	direct := core.DirectSeekReadFrom(ctx)
+	retain := foreground && f.e.passThrough()
+	if foreground {
 		s.beginConsumption(f.e.now())
 		defer func() {
 			s.recordConsumption(n, off, meterEpoch)
@@ -2946,9 +2970,15 @@ func (s *httpSource) read(ctx context.Context, p []byte, off int64, mode fetchMo
 			sequential = f.presentLocked(first)
 			f.bmu.Unlock()
 		}
-		// The first live read needs the same handover as a seek, even at
-		// the head: preparation must yield before playback takes a slot.
-		seek := s.last < 0 || !sequential
+		// A disjoint head/tail probe can arrive between the player's seek
+		// ranges. Keep its producer independent of the playhead epoch.
+		sideRead := retain && direct.Span != nil && direct.Length <= 2<<20 &&
+			s.last >= 0 && f.pinnedBlock(first) &&
+			(first < s.last-2 || first > s.last+2)
+		backward := s.last >= 0 && first < s.last
+		// The first live read also needs the handover from preparation.
+		seek := !sideRead && (s.last < 0 || !sequential)
+		warmSeek := seek && s.last >= 0 && retain && direct.Span != nil
 		var oldRuns *seekRuns
 		seekEnded := false
 		if seek {
@@ -2966,15 +2996,19 @@ func (s *httpSource) read(ctx context.Context, p []byte, off int64, mode fetchMo
 		if sequential {
 			runLen = min(maxRun, 4)
 		}
-		s.last = lastBlock
+		if !sideRead {
+			s.last = lastBlock
+		}
 		// Encoder range bytes belong to their active request. A concurrent
 		// Matroska header/tail/seek range may retire the source's speculative
 		// epoch, but cannot cancel another live HTTP response's producer.
 		// Request cancellation still retires the urgent run; joined readers
 		// retry an abandoned flight under their own request context.
 		liveRun = s.raCtx
-		meterEpoch = s.raCtx
-		if concurrent, _ := ctx.Value(concurrentRangeKey{}).(bool); concurrent {
+		if !sideRead {
+			meterEpoch = s.raCtx
+		}
+		if concurrent, _ := ctx.Value(concurrentRangeKey{}).(bool); concurrent || sideRead {
 			liveRun = ctx
 		}
 		s.mu.Unlock()
@@ -2995,16 +3029,21 @@ func (s *httpSource) read(ctx context.Context, p []byte, off int64, mode fetchMo
 		present := f.presentLocked(first)
 		fl := f.flights[first]
 		f.bmu.Unlock()
+		demandBlocks := min(maxRun, max(runLen, lastBlock-first+1))
 		if !present {
 			fl, _ = f.startRun(withAccountSample(inheritReadPriority(liveRun, ctx), ctx), first,
-				min(maxRun, max(runLen, lastBlock-first+1)), mode, false)
+				demandBlocks, mode, false)
 		}
 		firstFlight = fl
 		if fl != nil && fl.demand != nil && callerUrgent(ctx) {
 			f.promoteDemand(fl)
 		}
-		// Start the entire bounded burst before waiting for the playhead.
-		s.readAhead(ctx, lastBlock)
+		warmed := warmSeek && !present && f.warmSeekNeighbours(meterEpoch, first, demandBlocks, backward, direct.Span)
+		// The seek burst already uses this read's speculative budget. The
+		// next range tops up ordinary read-ahead after it has landed.
+		if !sideRead && !warmed {
+			s.readAhead(ctx, lastBlock)
+		}
 	}
 	for idx := first; idx <= lastBlock; idx++ {
 		var initial *blockFlight
@@ -3027,6 +3066,9 @@ func (s *httpSource) read(ctx context.Context, p []byte, off int64, mode fetchMo
 			from = off - idx*f.e.block
 		}
 		n += copy(p[n:], data[from:])
+		if retain {
+			s.rememberDelivery(idx, data)
+		}
 	}
 	// Cached deliveries must keep a degraded route exploring too: a fully
 	// buffered reader may otherwise never complete another network fetch.

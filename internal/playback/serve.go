@@ -469,6 +469,9 @@ func (m *Manager) streamClientRange(ctx context.Context, w io.Writer, s *session
 				cancel()
 			}
 		}
+		if s.ident.surface != "webdav" && !core.IsPlaybackProbe(readCtx) {
+			readCtx = core.WithDirectSeekRead(readCtx, core.DirectSeekRead{Span: g.directSeekSpan, Length: vend - vpos})
+		}
 		n, rerr, werr := m.copyRange(readCtx, w, g, srcpos, vend-vpos, count, false, grant)
 		endRead()
 		if errors.Is(rerr, context.Canceled) && ctx.Err() == nil && g.ctx != nil && g.ctx.Err() != nil {

@@ -69,6 +69,13 @@ type Metrics struct {
 func (c *Cache) Metrics() Metrics  { c.mu.Lock(); defer c.mu.Unlock(); return c.metrics }
 func (c *Cache) Directory() string { return c.dir }
 
+// PassThrough reports whether the current policy disables media retention.
+func (c *Cache) PassThrough() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.policy.Mode == "off"
+}
+
 func (c *Cache) SetPolicy(p Policy) {
 	if c.passThrough {
 		return
