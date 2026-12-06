@@ -281,13 +281,16 @@ function SourceBody({
             </p>
           ) : source.kind === "mdblist" ? (
             <p className="text-xs text-fg-muted">
-              {tx("Uses the MDBList account connected in {link}.", {
-                link: (
-                  <Link to="/services/ratings" className="text-primary underline">
-                    {t("Integrations")}
-                  </Link>
-                ),
-              })}
+              {tx(
+                "Open an Unlisted list with its share link. For Private lists, add your MDBList API key in {link}.",
+                {
+                  link: (
+                    <Link to="/services/ratings" className="text-primary underline">
+                      {t("Integrations")}
+                    </Link>
+                  ),
+                },
+              )}
             </p>
           ) : null}
         </div>

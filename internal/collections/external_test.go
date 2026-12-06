@@ -69,6 +69,25 @@ func TestExternalListSources(t *testing.T) {
 		case "/lists/bob/top-picks/json":
 			fmt.Fprint(w, `[{"id":108,"title":"Knight Returns","imdb_id":"tt0000108","mediatype":"movie","release_year":2008,"rank":1},
 				{"id":509,"title":"Space Show","mediatype":"show","release_year":2013,"rank":2}]`)
+		case "/lists/share/keyless-demo":
+			q := r.URL.Query()
+			if q.Get("ether_refresh") == "" || q.Has("apikey") {
+				t.Error("share page must be fetched fresh and without credentials")
+			}
+			if q.Get("q_current_page") == "1" {
+				if q.Get("append") != "yes" || q.Get("sort") != "srank" || r.Header.Get("X-Requested-With") != "XMLHttpRequest" {
+					t.Errorf("unexpected page request: %s", r.URL)
+				}
+				fmt.Fprint(w, `<div class="card" data-media-id="9002" data-mediatype="show"><a href="https://www.themoviedb.org/tv/509"></a></div>`)
+				return
+			}
+			fmt.Fprint(w, `<div id="list-items-count" data-total="2"></div><input id="sort" value="srank">
+				<div class="card" data-media-id="9001" data-mediatype="movie"><a href="https://www.themoviedb.org/movie/108"></a></div>`)
+		case "/lists/share/json-demo/json":
+			if r.URL.Query().Has("apikey") || r.URL.Query().Get("ether_refresh") == "" {
+				t.Error("share export must be fetched fresh and without credentials")
+			}
+			fmt.Fprint(w, `[{"id":108,"mediatype":"movie"}]`)
 		case "/lists/share/Fixture_aB-012/items":
 			if r.URL.Query().Get("apikey") != "fixture-key" || r.URL.Query().Get("unified") != "true" {
 				http.Error(w, "missing configured credentials or unified mode", http.StatusUnauthorized)
@@ -126,6 +145,17 @@ func TestExternalListSources(t *testing.T) {
 		t.Fatalf("mdblist object shape: %v %v", titlesOf(split), split.Warnings)
 	}
 
+	for token, want := range map[string]string{"keyless-demo": "Knight Returns,Space Show", "json-demo": "Knight Returns"} {
+		got := preview(core.CollectionSource{Kind: "mdblist", URL: "https://mdblist.com/lists/share/" + token})
+		if strings.Join(titlesOf(got), ",") != want || len(got.Warnings) != 0 {
+			t.Fatalf("keyless MDBList %s: %v, warnings=%v", token, titlesOf(got), got.Warnings)
+		}
+	}
+	private := preview(core.CollectionSource{Kind: "mdblist", URL: "https://mdblist.com/lists/share/private-demo"})
+	if private.Total != 0 || len(private.Warnings) != 1 || !strings.Contains(private.Warnings[0], "Private lists need an MDBList API key.") {
+		t.Fatalf("private MDBList without a key: %+v", private)
+	}
+
 	prefs := ratings.New(e.db.(*sql.DB), ratings.Options{Sealer: sealer})
 	if err := prefs.SaveSettings(e.ctx, ratings.Settings{Provider: "mdblist", APIKey: "fixture-key", CacheHours: 24}); err != nil {
 		t.Fatal(err)
@@ -134,6 +164,14 @@ func TestExternalListSources(t *testing.T) {
 	if got := strings.Join(titlesOf(shared), ","); got != "Knight Returns,Space Show" {
 		t.Fatalf("shared MDBList: %q, warnings=%v", got, shared.Warnings)
 	}
+
+	mu.Lock()
+	for _, suffix := range []string{"", "/json", "/items"} {
+		if hits["/lists/share/Fixture_aB-012"+suffix] != 1 {
+			t.Errorf("expected one request to the private-list route with suffix %q", suffix)
+		}
+	}
+	mu.Unlock()
 
 	// Missing lists and missing credentials are warnings.
 	missing := preview(core.CollectionSource{Kind: "mdblist", URL: "https://mdblist.com/lists/bob/gone"})

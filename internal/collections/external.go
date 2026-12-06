@@ -594,7 +594,7 @@ func parseMDBInt64(nums ...json.Number) int64 {
 
 func decodeMDBListPage(body []byte) ([]mdbListItem, error) {
 	var items []mdbListItem
-	if err := json.Unmarshal(body, &items); err == nil {
+	if err := json.Unmarshal(body, &items); err == nil && items != nil {
 		return items, nil
 	}
 	var obj struct {
@@ -721,24 +721,64 @@ func (s *Service) fetchMDBList(ctx context.Context, rawURL string) ([]extRef, er
 	if err != nil {
 		return nil, err
 	}
-	base, suffix := s.bases.MDBList, "/json"
+	// MDBList's CDN can serve stale pages even with Cache-Control: no-cache.
+	// Use one fresh token across the web requests for this read.
+	token := rand.Text()
 	shared := strings.HasPrefix(path, "/lists/share/")
-	if shared {
-		key := s.mdbListOwnerKey(ctx)
-		if key == "" {
-			return nil, errors.New(extend.T("Couldn't read this MDBList link. Connect your MDBList account to read shared lists.").Source)
-		}
-		base, suffix = s.bases.MDBListAPI, "/items"
-		if sort := query.Get("sort"); sort == "srank" {
-			query.Set("sort", "rank")
-		}
-		if direction := query.Get("sortorder"); direction != "" && !query.Has("order") {
-			query.Set("order", direction)
-		}
-		query.Del("sortorder")
-		query.Set("unified", "true")
-		query.Set("apikey", key)
+	webQuery := url.Values{}
+	for key, values := range query {
+		webQuery[key] = values
 	}
+	if direction := webQuery.Get("order"); direction != "" && !webQuery.Has("sortorder") {
+		webQuery.Set("sortorder", direction)
+	}
+	webQuery.Del("order")
+	if shared || len(webQuery) == 0 {
+		pageQuery := url.Values{"ether_refresh": {token}}
+		for key, values := range webQuery {
+			pageQuery[key] = values
+		}
+		body, _, err := s.web.do(ctx, http.MethodGet, s.bases.MDBList+path+"?"+pageQuery.Encode(), nil, nil, nil, false)
+		if err == nil {
+			sortBy, direction := mdbListSavedOrder(body)
+			if !webQuery.Has("sort") && sortBy != "" {
+				webQuery.Set("sort", sortBy)
+			}
+			if !webQuery.Has("sortorder") && (direction == "desc" || (direction == "asc" && sortBy != "")) {
+				webQuery.Set("sortorder", direction)
+			}
+			if shared {
+				if refs, ok := s.mdbListShareCards(ctx, path, body, webQuery, token); ok {
+					return refs, nil
+				}
+			}
+		}
+	}
+	webQuery.Set("ether_refresh", token)
+	refs, err := s.fetchMDBListJSON(ctx, s.bases.MDBList, path+"/json", webQuery, false)
+	if err == nil || !shared {
+		return refs, err
+	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	key := s.mdbListOwnerKey(ctx)
+	if key == "" {
+		return nil, errors.New(extend.T("Couldn't read this MDBList link. Private lists need an MDBList API key.").Source)
+	}
+	if query.Get("sort") == "srank" {
+		query.Set("sort", "rank")
+	}
+	if direction := query.Get("sortorder"); direction != "" && !query.Has("order") {
+		query.Set("order", direction)
+	}
+	query.Del("sortorder")
+	query.Set("unified", "true")
+	query.Set("apikey", key)
+	return s.fetchMDBListJSON(ctx, s.bases.MDBListAPI, path+"/items", query, true)
+}
+
+func (s *Service) fetchMDBListJSON(ctx context.Context, base, path string, query url.Values, api bool) ([]extRef, error) {
 	pageSize := s.bases.MDBListPageSize
 	if pageSize <= 0 {
 		pageSize = mdbListDefaultPageSize
@@ -755,30 +795,10 @@ func (s *Service) fetchMDBList(ctx context.Context, rawURL string) ([]extRef, er
 	var out []extRef
 	seen := make(map[string]struct{})
 	offset := 0
-	// MDBList's CDN can serve a cached export even with Cache-Control: no-cache.
-	// Use a new URL for each export, with one token shared by all its pages.
-	token := rand.Text()
-	if !shared && len(query) == 0 {
-		rawPage := s.bases.MDBList + path + "?ether_refresh=" + token
-		// If the page isn't available, the public JSON export can still work.
-		body, _, err := s.web.do(ctx, http.MethodGet, rawPage, nil, nil, nil, false)
-		if err == nil {
-			sortBy, direction := mdbListSavedOrder(body)
-			if sortBy != "" {
-				query.Set("sort", sortBy)
-			}
-			if direction == "desc" || (direction == "asc" && sortBy != "") {
-				query.Set("sortorder", direction)
-			}
-		}
-	}
 	query.Set("limit", strconv.Itoa(pageSize))
-	if !shared {
-		query.Set("ether_refresh", token)
-	}
 	for page := 1; ; page++ {
 		query.Set("offset", strconv.Itoa(offset))
-		pageURL := strings.TrimRight(base, "/") + path + suffix + "?" + query.Encode()
+		pageURL := strings.TrimRight(base, "/") + path + "?" + query.Encode()
 		body, headers, err := s.web.do(ctx, http.MethodGet, pageURL, nil, hdr, nil, false)
 		if err != nil {
 			if page == 1 || ctx.Err() != nil {
@@ -810,7 +830,7 @@ func (s *Service) fetchMDBList(ctx context.Context, rawURL string) ([]extRef, er
 			out = append(out, r)
 			addedOnPage++
 		}
-		if shared && headers.Get("X-Has-More") == "false" || (headers.Get("X-Has-More") != "true" && len(items) < pageSize) {
+		if api && headers.Get("X-Has-More") == "false" || (headers.Get("X-Has-More") != "true" && len(items) < pageSize) {
 			break
 		}
 		if page > 1 && addedOnPage == 0 {

@@ -6840,9 +6840,7 @@ export function createFakeServer(opts: FakeOptions = {}) {
           return json({
             total: 0,
             items: [],
-            warnings: [
-              "Couldn't read this MDBList link. The list is private or the link no longer works.",
-            ],
+            warnings: ["Couldn't read this MDBList link. Private lists need an MDBList API key."],
             tookMs: 0,
           });
         }
