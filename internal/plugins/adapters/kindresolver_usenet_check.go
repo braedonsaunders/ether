@@ -547,6 +547,11 @@ func (s *usenetObservedSource) MediaCapWaitKnown() bool {
 	return false
 }
 
+func (s *usenetObservedSource) UsesUsenetReadCallback() bool {
+	src, ok := s.MediaSource.(core.UsenetArticleSource)
+	return ok && src.UsesUsenetReadCallback()
+}
+
 func (s *usenetObservedSource) Origin() string {
 	if os, ok := s.MediaSource.(core.OriginSource); ok {
 		if name := os.Origin(); name != "" {

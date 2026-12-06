@@ -79,8 +79,8 @@ func TestEvaluateSessionLiveness(t *testing.T) {
 			OpenedAt:   t0,
 			LastActive: t0.Add(119 * time.Second), // simulated SSE keepalive
 		}
-		// Immediately after open: starting (not visible, not active for restart/budget).
-		if got := EvaluateSessionLiveness(in, t0.Add(5*time.Second)); got.State != SessionLivenessStarting || got.Visible() || got.Active() || !got.CountsForLimit() {
+		// Immediately after open: starting (visible, not active for restart/budget).
+		if got := EvaluateSessionLiveness(in, t0.Add(5*time.Second)); got.State != SessionLivenessStarting || !got.Visible() || got.Active() || !got.CountsForLimit() {
 			t.Fatalf("at 5s starting: %+v", got)
 		}
 		// Past startup grace: idle, not counting for limits either.

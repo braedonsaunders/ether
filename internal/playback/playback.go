@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"os"
@@ -317,8 +318,8 @@ type Manager struct {
 	flights        map[flightKey]*flight
 	pending        map[int64]int
 	pendingN       int
-	reservations   map[identity]struct{}
-	usenetClaims   map[*session]struct{}
+	reservations   map[identity]core.PlaySession
+	usenetClaims   map[*session]int
 	channelGroups  map[identity]string
 	externalGroups map[string]externalGroup
 	lastCaps       map[int64]core.ClientCaps
@@ -892,9 +893,18 @@ func (m *Manager) reserve(ctx context.Context, user *core.User, caps core.Client
 		return &core.ServerStreamLimitError{Limit: serverLimit}
 	}
 	if m.reservations == nil {
-		m.reservations = map[identity]struct{}{}
+		m.reservations = map[identity]core.PlaySession{}
 	}
-	m.reservations[id] = struct{}{}
+	node := ""
+	if m.reg != nil {
+		node = m.reg.self
+	}
+	pending := core.PlaySession{
+		ID: pendingID(node, id), Key: id.key, UserID: user.ID, Username: user.Username,
+		ClientID: caps.ClientID, Client: caps, StartedAt: m.now(), PlaybackGroup: group,
+		Liveness: core.SessionLivenessStarting,
+	}
+	m.reservations[id] = pending
 	m.pending[user.ID]++
 	m.pendingN++
 	m.mu.Unlock()
@@ -909,7 +919,7 @@ func (m *Manager) reserve(ctx context.Context, user *core.User, caps core.Client
 		m.reg.poke()
 		return nil
 	}
-	claim := unitRow{id: pendingID(m.reg.self, id), user: id.userID, client: clusterClientID(id), grp: group, kind: unitPending}
+	claim := unitRow{id: pending.ID, user: id.userID, client: clusterClientID(id), grp: group, kind: unitPending, data: sharedSnapshot(&pending), started: pending.StartedAt.UnixMilli()}
 	if err := m.reg.admit(ctx, user, id, claim, userN, total, userLimit, serverLimit); err != nil {
 		m.mu.Lock()
 		m.unreserveLocked(id)
@@ -1112,7 +1122,8 @@ func (m *Manager) prepareOwnedWithin(ctx context.Context, wait time.Duration, us
 					userLimit := UserStreamLimit(cfg, user)
 					serverLimit := cfg.Server.MaxStreams
 					userN, total, _ := m.reservationCountsLocked(id)
-					if serverLimit == 0 && s.current().usesUsenet() {
+					automaticUsenet := serverLimit == 0 && s.current().usesUsenet()
+					if automaticUsenet {
 						serverLimit = ServerStreamLimit(cfg, m.opts.ConnectionsPerStream)
 						total = m.usenetCountLocked(id)
 					}
@@ -1131,6 +1142,9 @@ func (m *Manager) prepareOwnedWithin(ctx context.Context, wait time.Duration, us
 						m.stopReplaced(promotedReplaced)
 						m.emitConcurrencyExceeded(user, caps, key, serverLimit, total)
 						err := &core.ServerStreamLimitError{Limit: serverLimit}
+						if automaticUsenet {
+							err.UsenetConnectionsPerStream = m.opts.ConnectionsPerStream
+						}
 						if recordRefusal {
 							m.noteStreamRefusal(ctx, user, key, s.title, caps, arrived, err)
 						}
@@ -1692,7 +1706,7 @@ func (m *Manager) sessionLiveness(s *session, now time.Time) core.SessionLivenes
 		if hls, ok := m.deps.HLSLookup(s.id); ok && hls != nil {
 			in.IsHLS = true
 			if _, progressive := hls.(core.HTTPSession); progressive && encodedOutput {
-				return core.EvaluateSessionLiveness(in, now)
+				return sourceLiveness(s, core.EvaluateSessionLiveness(in, now), now)
 			}
 			var la time.Time
 			if tracker, ok := hls.(core.MediaAccessTracker); ok {
@@ -1705,22 +1719,28 @@ func (m *Manager) sessionLiveness(s *session, now time.Time) core.SessionLivenes
 			}
 		}
 	}
-	return core.EvaluateSessionLiveness(in, now)
+	return sourceLiveness(s, core.EvaluateSessionLiveness(in, now), now)
 }
 
 // sessionCountsForLimit reports whether s occupies a stream-limit slot under
 // the shared liveness rule and any surface-specific retention.
 func (m *Manager) sessionCountsForLimit(s *session, now time.Time) bool {
-	return countsSourceForLimit(s.ident, m.sessionLiveness(s, now))
+	return m.sessionLiveness(s, now).CountsForLimit()
 }
 
-func countsSourceForLimit(id identity, l core.SessionLiveness) bool {
-	// A warm range source can serve its next range without a new Prepare.
-	// Hold its slot until retirement so reusing it cannot bypass admission.
-	if id.surface == "webdav" || id.staticRead {
-		return l.State != core.SessionLivenessStopped
+func sourceLiveness(s *session, l core.SessionLiveness, now time.Time) core.SessionLiveness {
+	if g := s.current(); g != nil && l.State == core.SessionLivenessIdle &&
+		g.usenetReadUntil.Load() > now.UnixNano() {
+		l.State = core.SessionLivenessStarting
+		l.Expired = false
 	}
-	return l.CountsForLimit()
+	id := s.ident
+	// A warm range source can serve its next range without a new Prepare.
+	if !l.Expired && (id.surface == "webdav" || id.staticRead) &&
+		(l.State == core.SessionLivenessIdle || l.State == core.SessionLivenessPaused) {
+		l.State = core.SessionLivenessOpen
+	}
+	return l
 }
 
 // SessionActive reports whether a playback session occupies a stream-limit slot.
@@ -1794,7 +1814,11 @@ func (m *Manager) Session(id string) (*core.PlaySession, bool) {
 
 func (m *Manager) snapshotWithEncoder(s *session, now time.Time) *core.PlaySession {
 	ps := s.snapshot(now)
-	ps.Liveness = m.sessionLiveness(s, now).State
+	liveness := m.sessionLiveness(s, now)
+	ps.Liveness = liveness.State
+	if liveness.Expired {
+		ps.Liveness = core.SessionLivenessStopped
+	}
 	if m.deps.HLSLookup == nil {
 		return ps
 	}
@@ -2053,16 +2077,33 @@ func bytesForDuration(info core.MediaInfo, d time.Duration) int64 {
 
 // Sessions returns snapshots of every live session, oldest first.
 func (m *Manager) Sessions() []*core.PlaySession {
+	return m.snapshotSessions(false)
+}
+
+// ActivitySessions includes pending admissions in the same snapshot as open sessions.
+func (m *Manager) ActivitySessions() []*core.PlaySession {
+	return m.snapshotSessions(true)
+}
+
+func (m *Manager) snapshotSessions(includeReservations bool) []*core.PlaySession {
 	m.mu.Lock()
 	list := make([]*session, 0, len(m.sessions))
 	for _, s := range m.sessions {
 		list = append(list, s)
 	}
+	out := make([]*core.PlaySession, 0, len(list))
+	var claims map[*session]int
+	if includeReservations {
+		out = append(out, m.pendingSessionsLocked()...)
+		claims = maps.Clone(m.usenetClaims)
+	}
 	m.mu.Unlock()
 	now := m.now()
-	out := make([]*core.PlaySession, 0, len(list))
 	for _, s := range list {
 		ps := m.snapshotWithEncoder(s, now)
+		if claims[s] > 0 && !core.SessionVisible(ps) {
+			ps.Liveness = core.SessionLivenessStarting
+		}
 		m.addBuffered(ps)
 		m.addReserved(s, ps)
 		out = append(out, ps)
@@ -2432,4 +2473,21 @@ func (m *Manager) DrainBackgroundSource(ctx context.Context, id string) error {
 		}
 	}
 	return nil
+}
+
+// pendingSessionsLocked reports admission reservations that have no source session yet.
+func (m *Manager) pendingSessionsLocked() []*core.PlaySession {
+	out := make([]*core.PlaySession, 0, len(m.reservations))
+	for _, pending := range m.reservations {
+		out = append(out, &pending)
+	}
+	for s := range m.usenetClaims {
+		if m.sessions[s.id] == nil {
+			out = append(out, startingUsenetSnapshot(s))
+		}
+	}
+	for group, slot := range m.externalGroups {
+		out = append(out, slot.snapshot(group))
+	}
+	return out
 }

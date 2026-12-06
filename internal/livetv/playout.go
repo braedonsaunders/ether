@@ -307,7 +307,13 @@ func (s *Service) sessionSnapshotLockedWithUsage(ss *session, now time.Time, usa
 		ch.Provider, ch.PreviousProvider = ss.servingProviderLocked().snapshot(usage)
 		p.LiveChannel = &ch
 	}
-	p.Liveness = s.sessionLivenessLocked(ss, now).State
+	liveness := s.sessionLivenessLocked(ss, now)
+	p.Liveness = liveness.State
+	if !ss.closed && ss.reserved && (p.Liveness == core.SessionLivenessIdle || liveness.Expired) {
+		// The viewer still owns its output reservation until the reaper
+		// closes it, including while the client is between requests.
+		p.Liveness = core.SessionLivenessOpen
+	}
 	p.LastActive = ss.last
 	p.BytesServed = ss.bytesServed
 	if ss.firstMediaDelivered {

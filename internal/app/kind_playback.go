@@ -267,6 +267,11 @@ func (k *kindMediaSource) MediaCapWaitKnown() bool {
 	}
 	return false
 }
+func (k *kindMediaSource) UsesUsenetReadCallback() bool {
+	src, ok := k.inner.(core.UsenetArticleSource)
+	return ok && src.UsesUsenetReadCallback()
+}
+
 func (k *kindMediaSource) Origin() string {
 	if os, ok := k.inner.(core.OriginSource); ok {
 		return os.Origin()

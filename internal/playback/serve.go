@@ -493,6 +493,8 @@ func (m *Manager) streamClientRange(ctx context.Context, w io.Writer, s *session
 		}
 		var at time.Duration
 		switch {
+		case errors.Is(rerr, core.ErrStreamLimit):
+			return rerr
 		case grant != nil && errors.Is(rerr, errUnconfirmed):
 			return rerr
 		case errors.Is(rerr, errRetired):
@@ -737,6 +739,7 @@ func (m *Manager) copyRange(ctx context.Context, w io.Writer, g *generation, off
 	}
 	if !background {
 		m.installDamageHandler(g)
+		ctx = m.withUsenetRead(ctx, g)
 	}
 	var retired func()
 	tracker := core.ReadRetirementFrom(ctx)
@@ -929,7 +932,7 @@ func (m *Manager) copyRange(ctx context.Context, w io.Writer, g *generation, off
 			if err == nil && n == 0 {
 				err = io.ErrNoProgress
 			}
-			if err != nil && ctx.Err() == nil && !errors.Is(err, context.Canceled) && !errors.Is(err, errDirectReadDeadline) && !recoverableSourceFailure(err) {
+			if err != nil && ctx.Err() == nil && !errors.Is(err, context.Canceled) && !errors.Is(err, errDirectReadDeadline) && !errors.Is(err, core.ErrStreamLimit) && !recoverableSourceFailure(err) {
 				// An active reader cannot produce a usable source after an
 				// unclassified ReadAt failure either. Preserve the cause but
 				// treat it as a transient source failure, never a permanent

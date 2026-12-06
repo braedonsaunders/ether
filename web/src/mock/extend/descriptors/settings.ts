@@ -180,7 +180,7 @@ export const descriptors: Descriptor<SettingsSchemaMeta>[] = [
                 },
                 help: {
                   source:
-                    "With 0, only Usenet playback is limited. Ether allows one stream per eight connections from enabled primary providers, rounded up.",
+                    "0 = automatic, based on your Usenet connections. Ether allows one Usenet stream per eight connections from enabled primary providers, rounded up.",
                 },
                 kind: "number",
                 min: 0,
@@ -2072,7 +2072,7 @@ export const descriptors: Descriptor<SettingsSchemaMeta>[] = [
                 },
                 help: {
                   source:
-                    "With 0, only Usenet playback is limited. Ether allows one stream per eight connections from enabled primary providers, rounded up.",
+                    "0 = automatic, based on your Usenet connections. Ether allows one Usenet stream per eight connections from enabled primary providers, rounded up.",
                 },
                 kind: "number",
                 min: 0,

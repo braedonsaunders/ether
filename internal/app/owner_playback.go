@@ -23,7 +23,7 @@ func (p ownerPlayback) Sessions() []*core.PlaySession {
 	if p.app != nil && p.app.playback != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		for _, s := range p.app.playback.RemoteSessions(ctx) {
-			if core.SessionVisible(s) && !liveProgrammeSource(s) {
+			if core.SessionVisible(s) {
 				out = append(out, s)
 			}
 		}
@@ -38,7 +38,7 @@ func (p ownerPlayback) activeSessions() []*core.PlaySession {
 	all := p.Sessions()
 	out := make([]*core.PlaySession, 0, len(all))
 	for _, s := range all {
-		if core.SessionActiveStream(s) {
+		if core.SessionActiveStream(s) && !liveProgrammeSource(s) {
 			out = append(out, s)
 		}
 	}
@@ -50,7 +50,7 @@ func (p ownerPlayback) activeLocalSessions() []*core.PlaySession {
 	all := p.localSessions()
 	out := make([]*core.PlaySession, 0, len(all))
 	for _, s := range all {
-		if core.SessionActiveStream(s) {
+		if core.SessionActiveStream(s) && !liveProgrammeSource(s) {
 			out = append(out, s)
 		}
 	}
@@ -59,7 +59,7 @@ func (p ownerPlayback) activeLocalSessions() []*core.PlaySession {
 
 // localSessions is this node's share of Sessions: in-memory snapshots only,
 // no cluster calls, so the console stream can watch it cheaply. Both Overview
-// and Activity read this same shared liveness filter (playing + explicitly paused).
+// and Activity use the same liveness filter.
 func (p ownerPlayback) localSessions() []*core.PlaySession {
 	var live []*core.PlaySession
 	if p.app != nil && p.app.livetv != nil {
@@ -67,7 +67,9 @@ func (p ownerPlayback) localSessions() []*core.PlaySession {
 	}
 	groups := map[string]bool{}
 	for _, s := range live {
-		groups[s.ID] = true
+		if core.SessionVisible(s) {
+			groups[s.ID] = true
+		}
 	}
 	out := make([]*core.PlaySession, 0, len(live))
 	backend := p.Playback
@@ -82,11 +84,13 @@ func (p ownerPlayback) localSessions() []*core.PlaySession {
 		backend = nil
 	}
 	var local []*core.PlaySession
-	if backend != nil {
+	if manager, ok := backend.(*playback.Manager); ok {
+		local = manager.ActivitySessions()
+	} else if backend != nil {
 		local = backend.Sessions()
 	}
 	for _, s := range local {
-		if !core.SessionVisible(s) || (s.PlaybackGroup != "" && groups[s.PlaybackGroup]) || liveProgrammeSource(s) {
+		if !core.SessionVisible(s) || groups[s.ID] || groups[s.PlaybackGroup] {
 			continue
 		}
 		out = append(out, s)
@@ -99,9 +103,8 @@ func (p ownerPlayback) localSessions() []*core.PlaySession {
 	return out
 }
 
-// liveProgrammeSource recognises the source a Live TV channel opens to feed its
-// broadcast (the programme it is airing). It belongs to the channel's viewing
-// row, not to a viewer of its own, even when the backend could not group it.
+// The programme's input is visible when it holds a slot of its own, but
+// restart gating tracks viewers rather than the broadcast decoder.
 func liveProgrammeSource(s *core.PlaySession) bool {
 	return strings.HasPrefix(s.ClientID, "channel-input/") || strings.HasPrefix(s.Client.ClientID, "channel-input/")
 }

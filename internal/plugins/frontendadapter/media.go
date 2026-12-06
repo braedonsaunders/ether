@@ -227,6 +227,9 @@ func (h *MediaHandler) refuse(w http.ResponseWriter, status int, code, message s
 
 // openFailure classifies why an authorized item could not be opened.
 func openFailure(err error) (int, string, string) {
+	if code, status, message := frontend.PlaybackSourceProblem(err); code == "usenet_stream_limit" {
+		return status, code, message
+	}
 	switch {
 	case errors.Is(err, core.ErrStreamLimit):
 		return http.StatusTooManyRequests, "stream_limit", "The viewer has reached their simultaneous stream limit."

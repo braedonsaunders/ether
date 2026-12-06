@@ -1254,6 +1254,7 @@ func (m *Manager) openGeneration(ctx context.Context, s *session, res *core.Reso
 	if !m.releaseMatchesTitle(ctx, res.Release, s.title) || !payloadMatchesTitle(res.NZB, s.title) {
 		return nil, fmt.Errorf("%w: release does not match requested episode", core.ErrWrongContent)
 	}
+	ctx = observeUsenetOpen(ctx)
 	openStarted := time.Now()
 	src, finish, err := m.openSource(ctx, s.sources, res)
 	m.log.Debug("playback candidate open", "session", s.id, "release", res.Release.ID, "duration", time.Since(openStarted), "ok", err == nil)
@@ -1380,6 +1381,9 @@ func (m *Manager) probeGenerationFile(ctx context.Context, s *session, res *core
 		(cached[0].nzbHash == "" || (len(res.NZB) > 0 && cached[0].nzbHash == nzbHash(res.NZB))) {
 		g.prewarmReads = cached[0].warmReads
 	}
+	if used, _ := ctx.Value(usenetOpenKey{}).(*atomic.Bool); used != nil {
+		g.usenetUsed.Store(used.Load())
+	}
 	g.ctx, g.cancel = context.WithCancel(m.ctx)
 	if core.IsBackgroundAnalysis(ctx) {
 		g.ctx = core.WithBackgroundAnalysis(g.ctx)
@@ -1388,6 +1392,10 @@ func (m *Manager) probeGenerationFile(ctx context.Context, s *session, res *core
 	m.tokens[s.id+"/"+g.token] = g
 	m.mu.Unlock()
 
+	ctx = core.WithUsenetRead(ctx, func(context.Context) error {
+		g.usenetUsed.Store(true)
+		return nil
+	})
 	probeStarted := time.Now()
 	pctx, cancel := context.WithTimeout(ctx, m.opts.ProbeTimeout)
 	var info *core.MediaInfo

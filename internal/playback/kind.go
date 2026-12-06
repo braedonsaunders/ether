@@ -158,6 +158,7 @@ func (m *Manager) openKindCandidate(ctx context.Context, s *session, exclude []s
 	if !s.isKind() {
 		return nil, nil, fmt.Errorf("playback: session %s is not a kind session", s.id)
 	}
+	ctx = observeUsenetOpen(ctx)
 	var (
 		src core.MediaSource
 		rel core.Release

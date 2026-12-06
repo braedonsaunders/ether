@@ -47,7 +47,14 @@ import { getLocale, localized, t, tn } from "../i18n";
 import { api } from "../lib/api";
 import type { ActivityDay, RowInsight, Viewer } from "../lib/contract";
 import { fixed, formatNumber, formatPercent, formatRate, relativeTime } from "../lib/format";
-import { channelLabel, isPausedSession, type HealthItem, type NowPlaying } from "../lib/health";
+import {
+  channelLabel,
+  isPausedSession,
+  isPlayingSession,
+  reservationLabel,
+  type HealthItem,
+  type NowPlaying,
+} from "../lib/health";
 import { useAsync, useInterval } from "../lib/hooks";
 import { fetchLiveSessions, useLiveSessionsRefresh, useSessionsChanged } from "../lib/sessions";
 import { useTitle } from "../lib/titles";
@@ -252,8 +259,8 @@ function NowPlayingPanel({
   onSelect: (id: string) => void;
   className?: string;
 }) {
-  const activeSessions = sessions.filter((s) => !isPausedSession(s));
-  const pausedCount = sessions.length - activeSessions.length;
+  const activeSessions = sessions.filter(isPlayingSession);
+  const pausedCount = sessions.filter(isPausedSession).length;
   const total = activeSessions.reduce((n, s) => n + s.speedBps, 0);
   return (
     <DashboardPanel
@@ -344,13 +351,14 @@ function SessionCard({ s, onOpen }: { s: NowPlaying; onOpen: () => void }) {
               variant={s.decision === "transcode" ? "warning" : "success"}
               title={s.decisionReason || undefined}
             >
-              {s.decision === "transcode"
-                ? t("Transcoding")
-                : s.decision === "copy"
-                  ? t("Direct stream")
-                  : s.decision
-                    ? t("Direct play")
-                    : t("Starting")}
+              {reservationLabel(s) ||
+                (s.decision === "transcode"
+                  ? t("Transcoding")
+                  : s.decision === "copy"
+                    ? t("Direct stream")
+                    : s.decision
+                      ? t("Direct play")
+                      : t("Starting"))}
             </Badge>
             {s.origin ? <Badge variant="secondary">{s.origin}</Badge> : null}
             {s.remote ? <Badge variant="info">{t("Remote")}</Badge> : null}

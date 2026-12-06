@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend"
 )
 
 // byteRange is one satisfiable range of a representation.
@@ -202,6 +203,12 @@ func serveSingleRangeBody(w http.ResponseWriter, r *http.Request, status int, st
 		h.Del("Content-Range")
 		h.Del("Content-Length")
 		h.Set("Cache-Control", "no-store")
+		if code, status, message := frontend.PlaybackSourceProblem(err, r.Header.Get("Accept-Language")); code == "usenet_stream_limit" {
+			h.Set("X-Ether-Media-Error", code)
+			h.Set("Retry-After", "5")
+			http.Error(w, message, status)
+			return err
+		}
 		if errors.Is(err, errStartupSourceUnavailable) {
 			http.Error(w, errStartupSourceUnavailable.Error(), http.StatusBadGateway)
 			return err

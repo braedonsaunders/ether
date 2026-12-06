@@ -149,6 +149,11 @@ func (s *foreignFeature) Close() error {
 	return s.closeErr
 }
 
+func (s *foreignFeature) UsesUsenetReadCallback() bool {
+	src, ok := s.backing.source.(core.UsenetArticleSource)
+	return ok && src.UsesUsenetReadCallback()
+}
+
 func (s *foreignFeature) Origin() string {
 	if src, ok := s.backing.source.(core.OriginSource); ok {
 		return src.Origin()

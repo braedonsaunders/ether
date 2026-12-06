@@ -35,6 +35,9 @@ type identity struct {
 // generation is one opened source of a session. A failover creates a new
 // generation; the old one is retired and closed once in-flight reads end.
 type generation struct {
+	usenetUsed           atomic.Bool
+	usenetReadUntil      atomic.Int64
+	usenetAdmission      sync.Mutex
 	historyRecorded      atomic.Bool
 	historyReason        string
 	historyFailover      bool

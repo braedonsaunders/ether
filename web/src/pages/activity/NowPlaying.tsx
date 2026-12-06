@@ -27,6 +27,8 @@ import {
   channelLabel,
   decisionLabel,
   isPausedSession,
+  isPlayingSession,
+  reservationLabel,
   type NowPlaying as Stream,
 } from "../../lib/health";
 import type { AsyncState } from "../../lib/hooks";
@@ -135,7 +137,9 @@ function StreamCard({
                   {s.resourcesReleased ? t("Paused (resources released)") : t("Paused")}
                 </Badge>
               ) : null}
-              <Badge variant={converting ? "warning" : "success"}>{decisionLabel(s)}</Badge>
+              <Badge variant={converting ? "warning" : "success"}>
+                {reservationLabel(s) || decisionLabel(s)}
+              </Badge>
               {s.bitrateCapSource === "upload_budget" ? (
                 <Badge variant="info">{t("Upload budget")}</Badge>
               ) : null}
@@ -337,7 +341,7 @@ function StreamRow({
               </Badge>
             ) : null}
             <Badge variant={converting ? "warning" : "success"} className="shrink-0">
-              {decisionLabel(s)}
+              {reservationLabel(s) || decisionLabel(s)}
             </Badge>
             {s.bitrateCapSource === "upload_budget" ? (
               <Badge variant="info" className="shrink-0">
@@ -551,8 +555,8 @@ export function NowPlaying({
   const [playId, openPlay] = usePlayParam();
   const streams = state.data ?? [];
   const filtered = protocol ? streams.filter((stream) => stream.protocol === protocol) : streams;
-  const active = filtered.filter((s) => !isPausedSession(s));
-  const pausedCount = filtered.length - active.length;
+  const active = filtered.filter(isPlayingSession);
+  const pausedCount = filtered.filter(isPausedSession).length;
   const converting = active.filter(isTranscoding).length;
   const throughput = active.reduce((sum, s) => sum + (s.speedBps || 0), 0);
   const activeStream = playId ? (streams.find((s) => streamIdOf(s) === playId) ?? null) : null;

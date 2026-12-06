@@ -1347,6 +1347,18 @@ export function isPausedSession(
   );
 }
 
+export function isPlayingSession(
+  s: Pick<NowPlaying, "paused" | "liveness" | "viewerState">,
+): boolean {
+  return s.liveness ? s.liveness === "playing" : !isPausedSession(s);
+}
+
+export function reservationLabel(s: Pick<NowPlaying, "liveness" | "protocol">): string {
+  if (s.liveness === "starting") return t("Starting");
+  if (s.liveness !== "open") return "";
+  return s.protocol === "webdav" ? t("Files (WebDAV)") : t("Open");
+}
+
 /** Selected channel, independent of the programme title. */
 export type LiveProviderIdentity = {
   sourceName: string;

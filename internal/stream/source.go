@@ -120,8 +120,10 @@ func newSource(e *Engine, rel *release, p *plan, releaseID string) *source {
 	return s
 }
 
-func (s *source) Size() int64                     { return s.plan.size }
-func (s *source) Name() string                    { return s.plan.name }
+func (s *source) Size() int64                { return s.plan.size }
+func (s *source) Name() string               { return s.plan.name }
+func (*source) UsesUsenetReadCallback() bool { return true }
+
 func (s *source) Origin() string                  { return "Usenet" }
 func (s *source) ReleaseID() string               { return s.releaseID }
 func (s *source) AuthoredDuration() time.Duration { return s.plan.authoredDuration }
@@ -146,6 +148,8 @@ func (a *archiveVolumesSource) Size() int64 {
 	}
 	return a.vols[0].Size()
 }
+
+func (*archiveVolumesSource) UsesUsenetReadCallback() bool { return true }
 
 func (a *archiveVolumesSource) Origin() string    { return "Usenet" }
 func (a *archiveVolumesSource) Name() string      { return a.name }
@@ -284,7 +288,7 @@ func (s *source) readAtWithPriority(parent context.Context, p []byte, off int64,
 	if rem := size - off; int64(len(want)) > rem {
 		want = want[:rem]
 	}
-	ahead = ahead && !core.IsPlaybackProbe(parent)
+	ahead = ahead && !core.IsPlaybackProbe(parent) && core.UsenetReadAheadAllowed(parent)
 	var cur *cursor
 	var afterJump bool
 	if ahead {

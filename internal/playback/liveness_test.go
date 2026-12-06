@@ -44,16 +44,16 @@ func TestLivenessAbandonedSessionExpiresCleanlyAndRecordsHistory(t *testing.T) {
 	})
 
 	ps := h.prepare(owner, movieKey, "vela-api-test")
-	// Never served media bytes and never reported a position: not visible or active.
+	// The startup reservation is visible without reporting active playback.
 	snap, ok := h.m.Session(ps.ID)
 	if !ok {
 		t.Fatal("prepared session missing")
 	}
-	if core.SessionVisible(snap) || core.SessionActiveStream(snap) {
-		t.Fatalf("unplayed session must not be visible or active: liveness=%q", snap.Liveness)
+	if !core.SessionVisible(snap) || core.SessionActiveStream(snap) {
+		t.Fatalf("startup should be visible and inactive: liveness=%q", snap.Liveness)
 	}
-	if h.m.SessionVisible(ps.ID) {
-		t.Fatal("SessionVisible reported true for never-played session")
+	if !h.m.SessionVisible(ps.ID) {
+		t.Fatal("SessionVisible hid a startup reservation")
 	}
 
 	// HEAD requests serve zero media bytes and must not mark the session playing.
@@ -64,7 +64,7 @@ func TestLivenessAbandonedSessionExpiresCleanlyAndRecordsHistory(t *testing.T) {
 		t.Fatal(err)
 	}
 	resp.Body.Close()
-	if snap, _ := h.m.Session(ps.ID); core.SessionVisible(snap) || core.SessionActiveStream(snap) {
+	if snap, _ := h.m.Session(ps.ID); core.SessionActiveStream(snap) {
 		t.Fatalf("HEAD request falsely marked session playing: liveness=%q", snap.Liveness)
 	}
 
@@ -148,8 +148,8 @@ func TestLivenessHLSSegmentWindow(t *testing.T) {
 		return nil, false
 	}
 
-	// Before any segment fetch, HLS session is not playing.
-	if snap, _ := h.m.Session(ps.ID); core.SessionVisible(snap) || core.SessionActiveStream(snap) {
+	// Before any segment fetch, HLS shows a startup reservation.
+	if snap, _ := h.m.Session(ps.ID); snap.Liveness != core.SessionLivenessStarting || !core.SessionVisible(snap) || core.SessionActiveStream(snap) {
 		t.Fatalf("HLS session before segment fetch should not be playing: %q", snap.Liveness)
 	}
 

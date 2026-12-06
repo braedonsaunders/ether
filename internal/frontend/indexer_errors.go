@@ -147,6 +147,30 @@ var debridThrottledText = [...]string{
 	"%s požádal Ether o snížení počtu požadavků",
 }
 
+// The order matches playbackErrorLocaleMatcher. English uses the core wording.
+var usenetLimitText = [...]string{
+	"",
+	"Das Usenet-Streamlimit (%d) ist erreicht. Ether erlaubt einen Stream pro %d Usenet-Verbindungen. Beende einen anderen Stream oder lege in den Wiedergabeeinstellungen ein serverweites Limit fest.",
+	"Se alcanzó el límite de reproducciones de Usenet (%d). Ether permite una reproducción por cada %d conexiones de Usenet. Detén otra reproducción o establece un límite para todo el servidor en los ajustes de reproducción.",
+	"La limite de lectures Usenet (%d) est atteinte. Ether autorise une lecture pour %d connexions Usenet. Arrêtez une autre lecture ou définissez une limite pour le serveur dans les réglages de lecture.",
+	"È stato raggiunto il limite di stream Usenet (%d). Ether consente uno stream ogni %d connessioni Usenet. Interrompi un altro stream o imposta un limite per il server nelle impostazioni di riproduzione.",
+	"Usenet ストリームの上限（%d 本）に達しました。Ether では Usenet 接続 %d 本につき 1 ストリームを利用できます。別のストリームを停止するか、再生設定でサーバー全体の上限を設定してください。",
+	"Usenet 스트림 한도(%d개)에 도달했습니다. Ether에서는 Usenet 연결 %d개당 스트림 1개를 사용할 수 있습니다. 다른 스트림을 중지하거나 재생 설정에서 서버 전체 한도를 설정하세요.",
+	"De limiet voor Usenet-streams (%d) is bereikt. Ether staat één stream per %d Usenet-verbindingen toe. Stop een andere stream of stel een serverbrede limiet in bij de afspeelinstellingen.",
+	"Grensen for Usenet-strømmer (%d) er nådd. Ether tillater én strøm per %d Usenet-tilkoblinger. Stopp en annen strøm, eller angi en grense for hele serveren i avspillingsinnstillingene.",
+	"Osiągnięto limit strumieni Usenetu (%d). Ether zezwala na jeden strumień na %d połączeń z Usenetem. Zatrzymaj inny strumień lub ustaw limit dla całego serwera w ustawieniach odtwarzania.",
+	"O limite de reproduções do Usenet (%d) foi atingido. O Ether permite uma reprodução a cada %d conexões do Usenet. Pare outra reprodução ou defina um limite para o servidor nas configurações de reprodução.",
+	"Достигнут предел потоков Usenet (%d). Ether разрешает один поток на каждые %d подключений к Usenet. Остановите другой поток или задайте общий предел для сервера в настройках воспроизведения.",
+	"Gränsen för Usenet-strömmar (%d) har nåtts. Ether tillåter en ström per %d Usenet-anslutningar. Stoppa en annan ström eller ange en gräns för hela servern i uppspelningsinställningarna.",
+	"Usenet yayın sınırına (%d) ulaşıldı. Ether, her %d Usenet bağlantısı için bir yayına izin verir. Başka bir yayını durdurun veya Oynatma ayarlarında sunucu genelinde bir sınır belirleyin.",
+	"Досягнуто ліміту потоків Usenet (%d). Ether дозволяє один потік на кожні %d з’єднань з Usenet. Зупиніть інший потік або встановіть ліміт для всього сервера в налаштуваннях відтворення.",
+	"Usenet 播放已达到上限（%d 路）。Ether 每 %d 个 Usenet 连接允许一路播放。请停止另一路播放，或在播放设置中设置服务器范围的上限。",
+	"Usenet 播放已達上限（%d 路）。Ether 每 %d 個 Usenet 連線允許一路播放。請停止另一路播放，或在播放設定中設定伺服器的整體上限。",
+	"Grænsen for Usenet-streams (%d) er nået. Ether tillader én stream pr. %d Usenet-forbindelser. Stop en anden stream, eller sæt en grænse for hele serveren i afspilningsindstillingerne.",
+	"Usenet-toistojen enimmäismäärä (%d) on saavutettu. Ether sallii yhden toiston jokaista %d Usenet-yhteyttä kohti. Lopeta toinen toisto tai aseta koko palvelimen raja toistoasetuksissa.",
+	"Byl dosažen limit streamů z Usenetu (%d). Ether povoluje jeden stream na každých %d připojení k Usenetu. Zastavte jiný stream nebo v nastavení přehrávání zadejte limit pro celý server.",
+}
+
 // PlaybackSourceProblem exposes only localised, credential-free diagnostics.
 func PlaybackSourceProblem(err error, languages ...string) (code string, status int, message string) {
 	if msg := IndexersPausedMessage(err, languages...); msg != "" {
@@ -155,7 +179,14 @@ func PlaybackSourceProblem(err error, languages ...string) (code string, status 
 	_, locale := language.MatchStrings(playbackErrorLocaleMatcher, languages...)
 	var throttled *core.DebridThrottleError
 	var picked *core.PickedVersionError
+	var limit *core.ServerStreamLimitError
 	switch {
+	case errors.As(err, &limit) && limit.UsenetConnectionsPerStream > 0:
+		message := limit.UsenetMessage()
+		if format := usenetLimitText[locale]; format != "" {
+			message = fmt.Sprintf(format, limit.Limit, limit.UsenetConnectionsPerStream)
+		}
+		return "usenet_stream_limit", http.StatusTooManyRequests, message
 	case errors.As(err, &picked):
 		return "version_unavailable", http.StatusConflict, picked.Error()
 	case errors.As(err, &throttled):

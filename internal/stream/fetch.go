@@ -138,10 +138,8 @@ func (e *Engine) segmentRaw(ctx context.Context, rel *release, pf *postedFile, i
 		if !abandoned {
 			return seg, err
 		}
-		// The flight was abandoned by its other waiters just as this request
-		// joined it; fetch again on our own behalf. segmentOnce reports
-		// abandonment only after that flight ended, so each retry makes
-		// progress; the abandoned flight's cancellation is not ours to report.
+		// The completed flight was abandoned, or its owner was refused
+		// admission. Retry on behalf of this request.
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
@@ -239,7 +237,11 @@ func (e *Engine) segmentOnce(ctx context.Context, rel *release, pf *postedFile, 
 	} else {
 		// The owner's stream key lets the fetcher tell this stream's stalls
 		// from other viewers' variance.
-		fctx, cancel := context.WithCancelCause(core.WithStreamKey(core.InheritBackground(e.ctx, ctx), core.StreamKey(ctx)))
+		parent := core.WithStreamKey(core.InheritBackground(e.ctx, ctx), core.StreamKey(ctx))
+		if admit := core.UsenetRead(ctx); admit != nil && prio == core.PriorityLive {
+			parent = core.WithUsenetRead(parent, admit)
+		}
+		fctx, cancel := context.WithCancelCause(parent)
 		liveCtx, liveCancel := context.WithCancel(fctx)
 		fl = &flight{
 			decoded:    make(chan struct{}),
@@ -321,6 +323,11 @@ func (e *Engine) segmentOnce(ctx context.Context, rel *release, pf *postedFile, 
 				holdTimer.Stop()
 			}
 			if fl.err != nil && errors.Is(fl.err, context.Canceled) && ctx.Err() == nil && e.ctx.Err() == nil {
+				return nil, true, fl.err
+			}
+			if joined && errors.Is(fl.err, core.ErrStreamLimit) {
+				// Admission belongs to the request that owned the miss.
+				// Let a different viewer retry with its own admission callback.
 				return nil, true, fl.err
 			}
 			return fl.seg, false, fl.err
@@ -768,6 +775,11 @@ func (e *Engine) loadFlight(ctx context.Context, fl *flight, pf *postedFile, i i
 		if seg, ok := e.cachedSegment(fo.cacheID, global, pf, i); ok {
 			e.cacheHits.Add(1)
 			return seg, true, nil
+		}
+	}
+	if admit := core.UsenetRead(ctx); admit != nil {
+		if err := admit(ctx); err != nil {
+			return nil, false, err
 		}
 	}
 	var lastErr error

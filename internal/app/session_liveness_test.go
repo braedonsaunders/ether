@@ -19,10 +19,10 @@ func TestOverviewActivityAndRestartGateShareLivenessRule(t *testing.T) {
 	owner := ownerPlayback{Playback: p, app: a}
 
 	// Overview & Activity (/ether/api/status/sessions) read ownerPlayback.Sessions():
-	// only genuinely playing and explicitly paused sessions are visible.
+	// playback reservations, playing streams, and explicitly paused streams are visible.
 	visible := owner.Sessions()
-	if len(visible) != 2 {
-		t.Fatalf("visible sessions = %d (%+v), want 2 (playing + paused)", len(visible), visible)
+	if len(visible) != 4 {
+		t.Fatalf("visible sessions = %d (%+v), want 4 (playing, paused, and two starting)", len(visible), visible)
 	}
 	seen := map[string]core.SessionLivenessState{}
 	for _, s := range visible {
@@ -51,7 +51,7 @@ func TestOverviewActivityAndRestartGateShareLivenessRule(t *testing.T) {
 	if got := a.activeSessionCount(); got != 0 {
 		t.Fatalf("activeSessionCount with only paused streams = %d, want 0", got)
 	}
-	if got := len(owner.Sessions()); got != 2 {
+	if got := len(owner.Sessions()); got != 4 {
 		t.Fatalf("paused streams should remain visible in Activity/Overview, got %d", got)
 	}
 }

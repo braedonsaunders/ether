@@ -866,11 +866,23 @@ type ManualFilePage struct {
 // ServerStreamLimitError identifies a refusal by the server's concurrent
 // stream cap. It also matches ErrStreamLimit for generic admission handling.
 type ServerStreamLimitError struct {
-	Limit int
+	Limit                      int
+	UsenetConnectionsPerStream int
 }
 
 func (e *ServerStreamLimitError) Error() string {
+	if e.UsenetConnectionsPerStream > 0 {
+		return e.UsenetMessage()
+	}
 	return fmt.Sprintf("%s: server is at its limit of %d streams", ErrStreamLimit, e.Limit)
 }
 
 func (e *ServerStreamLimitError) Unwrap() error { return ErrStreamLimit }
+
+// UsenetMessage describes the automatic cap without changing the per-user error.
+func (e *ServerStreamLimitError) UsenetMessage() string {
+	if e.Limit == 1 {
+		return fmt.Sprintf("The Usenet stream is in use. Ether allows one stream per %d Usenet connections. Stop another stream, or set a server-wide limit in Playback settings.", e.UsenetConnectionsPerStream)
+	}
+	return fmt.Sprintf("All %d Usenet streams are in use. Ether allows one stream per %d Usenet connections. Stop another stream, or set a server-wide limit in Playback settings.", e.Limit, e.UsenetConnectionsPerStream)
+}
