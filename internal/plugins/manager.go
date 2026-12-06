@@ -243,9 +243,8 @@ type Manager struct {
 	runtimeEpoch map[string]uint64 // guarded by mu; rejects stale in-flight loads
 	// runtimeManifests holds the manifest each cached runtime was opened
 	// from (guarded by mu).
-	runtimeManifests    map[string]Manifest
-	runtimeManifestDocs map[string]string
-	runtimeReplacing    map[string]bool // guarded by mu
+	runtimeManifests map[string]Manifest
+	runtimeReplacing map[string]bool // guarded by mu
 	// shadow mirrors each plugin's shadow flag (guarded by mu) so the play
 	// path can skip shadow plugins without a database read.
 	shadow map[string]bool
@@ -601,12 +600,8 @@ func (m *Manager) runtimeForWithEpoch(ctx context.Context, r Record) (Runtime, u
 	rt, ok := m.runtimes[r.ID]
 	epoch := m.runtimeEpoch[r.ID]
 	f, hasFactory := m.fatories[r.Manifest.RuntimeKind()]
-	doc := m.runtimeManifestDocs[r.ID]
 	m.mu.Unlock()
 	if ok {
-		if string(r.ManifestRaw) != doc {
-			return nil, 0, ErrUnavailable
-		}
 		return rt, epoch, nil
 	}
 	if len(r.ManifestRaw) != 0 {
@@ -649,10 +644,6 @@ func (m *Manager) runtimeForWithEpoch(ctx context.Context, r Record) (Runtime, u
 	if m.runtimeManifests == nil {
 		m.runtimeManifests = map[string]Manifest{}
 	}
-	if m.runtimeManifestDocs == nil {
-		m.runtimeManifestDocs = map[string]string{}
-	}
-	m.runtimeManifestDocs[r.ID] = string(r.ManifestRaw)
 	m.runtimeManifests[r.ID] = r.Manifest
 	m.mu.Unlock()
 	m.deliverSettings(ctx, r.ID, rt)
@@ -772,8 +763,6 @@ func (m *Manager) detachRuntimesLocked(id string) [2]Runtime {
 	delete(m.runtimes, id)
 	delete(m.runtimes, id+addonRuntimeSuffix)
 	delete(m.runtimeManifests, id)
-	delete(m.runtimeManifestDocs, id)
-	delete(m.runtimeManifestDocs, id+addonRuntimeSuffix)
 	return runtimes
 }
 
@@ -862,6 +851,10 @@ func (m *Manager) callOnce(ctx context.Context, pluginID string, req Request) (R
 			return Response{Status: http.StatusForbidden}, ErrPermissionDenied
 		}
 	}
+	// Keep route authorization and dispatch on the same runtime generation.
+	m.mu.Lock()
+	recordEpoch := m.runtimeEpoch[pluginID]
+	m.mu.Unlock()
 	r, err := m.store.record(ctx, pluginID)
 	if err != nil {
 		return Response{}, err
@@ -948,6 +941,9 @@ func (m *Manager) callOnce(ctx context.Context, pluginID string, req Request) (R
 			err = errors.New(message)
 		}
 		return Response{Failure: failure}, err
+	}
+	if epoch != recordEpoch {
+		return Response{}, ErrUnavailable
 	}
 	if cacheHintAsk(req) && !m.runtimeCacheHintEligible(pluginID, epoch, req.CacheHintSearch) {
 		// The runtime may have been opened from another version (a cached

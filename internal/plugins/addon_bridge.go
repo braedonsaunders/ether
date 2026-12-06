@@ -28,6 +28,9 @@ func (m *Manager) AddonFetch(ctx context.Context, id, route string) (Response, e
 	if !strings.HasPrefix(route, "/") || strings.Contains(route, "..") || len(route) > 4096 {
 		return Response{}, &ValidationError{[]FieldError{{"route", "must be an add-on path such as /catalog/movie/top.json"}}}
 	}
+	m.mu.Lock()
+	recordEpoch := m.runtimeEpoch[id]
+	m.mu.Unlock()
 	rec, err := m.store.record(ctx, id)
 	if err != nil {
 		return Response{}, err
@@ -46,7 +49,7 @@ func (m *Manager) AddonFetch(ctx context.Context, id, route string) (Response, e
 	if rec.SourceURL == "" {
 		return Response{}, ErrNoAddon
 	}
-	rt, err := m.addonRuntime(ctx, rec)
+	rt, err := m.addonRuntime(ctx, rec, recordEpoch)
 	if err != nil {
 		return Response{}, err
 	}
@@ -56,25 +59,20 @@ func (m *Manager) AddonFetch(ctx context.Context, id, route string) (Response, e
 }
 
 // addonRuntime is the add-on transport for a plugin that wraps one.
-func (m *Manager) addonRuntime(ctx context.Context, r Record) (Runtime, error) {
+func (m *Manager) addonRuntime(ctx context.Context, r Record, recordEpoch uint64) (Runtime, error) {
 	if m.settingsQuarantined(r.ID) {
 		return nil, ErrDisabled
 	}
 	key := r.ID + addonRuntimeSuffix
 	m.mu.Lock()
-	if m.runtimeReplacing[r.ID] {
+	if m.runtimeReplacing[r.ID] || recordEpoch != m.runtimeEpoch[r.ID] {
 		m.mu.Unlock()
 		return nil, ErrUnavailable
 	}
 	rt, ok := m.runtimes[key]
-	epoch := m.runtimeEpoch[r.ID]
-	doc := m.runtimeManifestDocs[key]
 	f, hasFactory := m.fatories["remote"]
 	m.mu.Unlock()
 	if ok {
-		if doc != string(r.ManifestRaw) {
-			return nil, ErrUnavailable
-		}
 		return rt, nil
 	}
 	current, err := m.store.record(ctx, r.ID)
@@ -94,7 +92,7 @@ func (m *Manager) addonRuntime(ctx context.Context, r Record) (Runtime, error) {
 		return nil, err
 	}
 	m.mu.Lock()
-	if epoch != m.runtimeEpoch[r.ID] || m.runtimeReplacing[r.ID] {
+	if recordEpoch != m.runtimeEpoch[r.ID] || m.runtimeReplacing[r.ID] {
 		m.mu.Unlock()
 		_ = rt.Close()
 		return nil, ErrUnavailable
@@ -104,10 +102,6 @@ func (m *Manager) addonRuntime(ctx context.Context, r Record) (Runtime, error) {
 		_ = rt.Close()
 		return existing, nil
 	}
-	if m.runtimeManifestDocs == nil {
-		m.runtimeManifestDocs = map[string]string{}
-	}
-	m.runtimeManifestDocs[key] = string(r.ManifestRaw)
 	m.runtimes[key] = rt
 	m.mu.Unlock()
 	return rt, nil
