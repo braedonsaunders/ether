@@ -712,6 +712,13 @@ func (s *Server) prepareIssuedVersion(ctx context.Context, pr *Request, key fron
 		}
 	}
 	if release != "" && (!pinned || release != restart) {
+		if !key.IsPluginKey() {
+			if _, ok := s.playback().(interface {
+				PrepareExactVariant(context.Context, *frontend.User, frontend.RatingKey, frontend.ClientCaps, string) (*frontend.PlaySession, error)
+			}); !ok {
+				return nil, frontend.ErrVersionUnavailable
+			}
+		}
 		ps, err := s.prepareForRelease(frontend.WithExplicitPlay(ctx), pr.User, key, caps, release, true)
 		if !allowFallback || !versionSourceUnavailable(err) || ctx.Err() != nil {
 			return ps, err

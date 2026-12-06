@@ -253,8 +253,8 @@ func TestPlayIdentityStableAcrossRefillProbeFailover(t *testing.T) {
 	setSession("rel-failover", failover)
 	check("after failover")
 	reopened := f.get(t, decisionPath, web...)
-	if media := decodeWireMedia(t, "explicit reopen after failover", reopened.Body); len(media) != 0 {
-		t.Fatalf("explicit reopen silently accepted the replacement: %+v", media)
+	if media := decodeWireMedia(t, "reopen after failover", reopened.Body); len(media) != 1 || media[0].ID != played.ID || media[0].Part[0].ID != played.Part[0].ID {
+		t.Fatalf("reopen changed the issued Media or Part: %+v", media)
 	}
 }
 
