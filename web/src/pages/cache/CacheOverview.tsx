@@ -332,7 +332,7 @@ export function CacheOverview({
             <p className="text-lg font-semibold">{name}</p>
             <p className="mt-1 text-xs text-fg-muted">
               {p.mode === "off"
-                ? t("No disk cache")
+                ? t("Streams without keeping playback data in the disk cache.")
                 : p.mode === "adaptive"
                   ? t("Adaptive retention")
                   : t("Keep recently streamed media")}
