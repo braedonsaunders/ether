@@ -355,7 +355,7 @@ func (s *Server) noteAuthenticatedClient(r *http.Request, pr *Request) {
 		s.svc().remoteClientSeen(pr.RemoteIP.String())
 	}
 	dashboard := s.dashboard()
-	if observer, ok := dashboard.(interface{ ObserveDevice(string, string, string) }); ok {
+	if observer, ok := dashboard.(frontend.DashboardDeviceObserver); ok {
 		observer.ObserveDevice(pr.ClientID, pr.DeviceName, pr.Platform)
 	} else {
 		dashboard.SeeDevice(pr.ClientID, pr.DeviceName, pr.Platform)

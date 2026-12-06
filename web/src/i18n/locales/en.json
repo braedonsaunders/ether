@@ -7795,6 +7795,7 @@
   "m_15034580889255": "e.g. wrong language, bad encode",
   "m_15044f41415e23": "Default Vela icon",
   "m_1504d34f864b2f": "Fallback",
+  "m_15057e3b1ffb7e": "Let this viewer pick a specific copy of a movie or episode in Plex. By default, the owner and viewers without viewing restrictions can choose.",
   "m_1506311ff360c8": "Maintenance window starts",
   "m_1506442f50ac00": "Gap",
   "m_150663e51eee21": "Release channel",
@@ -8168,6 +8169,7 @@
   "m_1606fc993473b3": "Y position",
   "m_16085b241c4dff": "Saved for {name}.",
   "m_160876dd37ae79": "Minutes (episode length for shows)",
+  "m_1608ce725a85cc": "Can choose a release",
   "m_160bae1c06ddde": "Use for movies & shows",
   "m_160bc78eb67a68": {
     "one": "{count} listing",

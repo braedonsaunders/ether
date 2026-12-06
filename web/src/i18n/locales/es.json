@@ -7970,6 +7970,7 @@
   "m_15034580889255": "p. ej., idioma incorrecto, mala codificación",
   "m_15044f41415e23": "Icono predeterminado de Vela",
   "m_1504d34f864b2f": "Alternativa",
+  "m_15057e3b1ffb7e": "Permite que esta persona elija una copia concreta de una película o un episodio en Plex. De forma predeterminada, pueden elegir el propietario y los espectadores sin restricciones de visualización.",
   "m_1506311ff360c8": "Inicio de la ventana de mantenimiento",
   "m_1506442f50ac00": "Hueco",
   "m_150663e51eee21": "Canal de versiones",
@@ -8352,6 +8353,7 @@
   "m_1606fc993473b3": "Posición Y",
   "m_16085b241c4dff": "Guardado para {name}.",
   "m_160876dd37ae79": "Minutos (duración del episodio en series)",
+  "m_1608ce725a85cc": "Puede elegir una versión",
   "m_160bae1c06ddde": "Usar para películas y series",
   "m_160bc78eb67a68": {
     "many": "{count} programas",

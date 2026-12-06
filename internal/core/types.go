@@ -549,6 +549,8 @@ type User struct {
 	UpdatedAt time.Time `json:"-"`
 	// Delegated marks short-lived server credentials; these never grant owner access.
 	Delegated bool `json:"-"`
+	// PlexRestricted marks a managed Plex Home profile.
+	PlexRestricted bool `json:"-"`
 	// Hidden hides the viewer from public sign-in user pickers (Jellyfin/Emby IsHidden).
 	Hidden   bool   `json:"-"`
 	ID       int64  `json:"id"` // local id

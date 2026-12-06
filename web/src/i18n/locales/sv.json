@@ -7788,6 +7788,7 @@
   "m_15034580889255": "t.ex. fel språk, dålig kodning",
   "m_15044f41415e23": "Standardikon för Vela",
   "m_1504d34f864b2f": "Reserv",
+  "m_15057e3b1ffb7e": "Låt den här tittaren välja en viss kopia av en film eller ett avsnitt i Plex. Som standard får ägaren och tittare utan visningsbegränsningar välja.",
   "m_1506311ff360c8": "Underhållsfönstret börjar",
   "m_1506442f50ac00": "Lucka",
   "m_150663e51eee21": "Utgivningskanal",
@@ -8161,6 +8162,7 @@
   "m_1606fc993473b3": "Y-position",
   "m_16085b241c4dff": "Sparat för {name}.",
   "m_160876dd37ae79": "Minuter (avsnittslängd för serier)",
+  "m_1608ce725a85cc": "Får välja en version",
   "m_160bae1c06ddde": "Använd för filmer och serier",
   "m_160bc78eb67a68": {
     "one": "{count} program",

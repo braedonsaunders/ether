@@ -10,6 +10,11 @@ func VersionLabel(release core.Release, size int64) string {
 	return releaseparse.VersionLabel(release, size)
 }
 
+// VersionQualityLabel describes the release’s picture quality and source.
+func VersionQualityLabel(release core.Release, media core.MediaInfo) string {
+	return releaseparse.VersionQualityLabel(release, media)
+}
+
 // VersionLabelFromMedia describes a version from a plan or probed copy.
 func VersionLabelFromMedia(release core.Release, media core.MediaInfo) string {
 	return releaseparse.VersionLabelFromMedia(release, media)

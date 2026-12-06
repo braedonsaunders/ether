@@ -7779,6 +7779,7 @@
   "m_15034580889255": "ör. yanlış dil, kötü kodlama",
   "m_15044f41415e23": "Varsayılan Vela simgesi",
   "m_1504d34f864b2f": "Yedek",
+  "m_15057e3b1ffb7e": "Bu izleyicinin Plex’te bir film veya bölümün belirli bir kopyasını seçmesine izin verin. Varsayılan olarak sahip ve izleme kısıtlaması olmayan izleyiciler seçim yapabilir.",
   "m_1506311ff360c8": "Bakım penceresi başlangıcı",
   "m_1506442f50ac00": "Boşluk",
   "m_150663e51eee21": "Sürüm kanalı",
@@ -8152,6 +8153,7 @@
   "m_1606fc993473b3": "Y konumu",
   "m_16085b241c4dff": "{name} için kaydedildi.",
   "m_160876dd37ae79": "Dakika (dizilerde bölüm uzunluğu)",
+  "m_1608ce725a85cc": "Sürüm seçebilir",
   "m_160bae1c06ddde": "Filmler ve diziler için kullan",
   "m_160bc78eb67a68": {
     "one": "{count} program",

@@ -223,3 +223,30 @@ func (s surfaceEditions) ClearViewerChoice(ctx context.Context, viewer *core.Vie
 	}
 	return s.app.resolver.ClearViewerChoice(ctx, viewer.ID, title, scope)
 }
+
+var _ frontend.ReleaseChoiceSource = surfaceEditions{}
+
+// ReleaseChoices is used by Plex's detail version menu and release endpoint.
+func (s surfaceEditions) ReleaseChoices(ctx context.Context, req core.ResolveRequest, live bool) ([]core.ReleaseVariant, error) {
+	if s.app == nil || s.app.resolver == nil {
+		return nil, nil
+	}
+	req.User = s.app.withEffectiveLanguages(ctx, req.User)
+	return s.app.resolver.ReleaseChoices(ctx, req, live)
+}
+
+func (s surfaceEditions) CheckReleaseChoice(ctx context.Context, req core.ResolveRequest, release core.Release, actual core.MediaInfo) error {
+	if s.app == nil || s.app.resolver == nil {
+		return core.ErrVersionUnavailable
+	}
+	req.User = s.app.withEffectiveLanguages(ctx, req.User)
+	return s.app.resolver.CheckReleaseChoice(ctx, req, release, actual)
+}
+
+func (s surfaceEditions) LookupReleaseChoice(key core.RatingKey, id string) (core.Release, bool) {
+	if s.app == nil || s.app.resolver == nil {
+		return core.Release{}, false
+	}
+	rel, item, ok := s.app.resolver.LookupReleaseMeta(id)
+	return rel, ok && key == item
+}

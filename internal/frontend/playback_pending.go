@@ -48,6 +48,10 @@ func PlaybackPending(err error, languages ...string) (code, message string, seco
 	default:
 		return "", "", 0
 	}
+	var override interface{ PlaybackPendingCode() string }
+	if errors.As(err, &override) {
+		code = override.PlaybackPendingCode()
+	}
 	_, locale := language.MatchStrings(playbackErrorLocaleMatcher, languages...)
 	msg := playbackPendingText[locale]
 	if queued || errors.Is(err, core.ErrDownloadWaiting) {

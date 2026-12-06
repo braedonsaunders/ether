@@ -27,6 +27,11 @@ type Dashboard interface {
 	RecordPlay(accountID int64, accountName, clientID string, metadataType int, durationSec int64)
 }
 
+// DashboardDeviceObserver records a known device without registering it.
+type DashboardDeviceObserver interface {
+	ObserveDevice(clientID, name, platform string)
+}
+
 type ResourceStatistics interface {
 	Query(span int, atMin, atMax, exactAt int64, hasExact, hasMin, hasMax bool) []ResourceSample
 }

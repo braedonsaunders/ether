@@ -7788,6 +7788,7 @@
   "m_15034580889255": "bijv. verkeerde taal, slechte encode",
   "m_15044f41415e23": "Standaard Vela-pictogram",
   "m_1504d34f864b2f": "Terugval",
+  "m_15057e3b1ffb7e": "Laat deze kijker in Plex een specifieke kopie van een film of aflevering kiezen. Standaard mogen de eigenaar en kijkers zonder kijkbeperkingen kiezen.",
   "m_1506311ff360c8": "Onderhoudsvenster begint",
   "m_1506442f50ac00": "Leegte",
   "m_150663e51eee21": "Releasekanaal",
@@ -8161,6 +8162,7 @@
   "m_1606fc993473b3": "Y-positie",
   "m_16085b241c4dff": "Opgeslagen voor {name}.",
   "m_160876dd37ae79": "Minuten (afleveringsduur voor series)",
+  "m_1608ce725a85cc": "Mag een versie kiezen",
   "m_160bae1c06ddde": "Gebruiken voor films en series",
   "m_160bc78eb67a68": {
     "one": "{count} programma",

@@ -7788,6 +7788,7 @@
   "m_15034580889255": "esim. väärä kieli, huono koodaus",
   "m_15044f41415e23": "Oletusarvoinen Vela-kuvake",
   "m_1504d34f864b2f": "Varavaihtoehto",
+  "m_15057e3b1ffb7e": "Anna katsojan valita elokuvan tai jakson tietty versio Plexissä. Oletuksena omistaja ja katsojat, joilla ei ole katselurajoituksia, voivat valita.",
   "m_1506311ff360c8": "Huoltoikkuna alkaa",
   "m_1506442f50ac00": "Aukko",
   "m_150663e51eee21": "Julkaisukanava",
@@ -8161,6 +8162,7 @@
   "m_1606fc993473b3": "Y-sijainti",
   "m_16085b241c4dff": "Tallennettu: {name}.",
   "m_160876dd37ae79": "Minuutit (sarjoilla jakson pituus)",
+  "m_1608ce725a85cc": "Voi valita julkaisun",
   "m_160bae1c06ddde": "Käytä elokuviin ja sarjoihin",
   "m_160bc78eb67a68": {
     "one": "{count} ohjelma",

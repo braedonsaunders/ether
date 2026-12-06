@@ -163,6 +163,7 @@ func (s surfaceViewerPolicy) BrowseShareFilter(u *core.User, typ core.MediaType)
 
 var (
 	_ frontend.ViewerPolicy               = surfaceViewerPolicy{}
+	_ frontend.ReleaseChoicePolicy        = surfaceViewerPolicy{}
 	_ frontend.PlaybackAccessPolicy       = surfaceViewerPolicy{}
 	_ frontend.PlaybackConfirmationPolicy = surfaceViewerPolicy{}
 	_ frontend.BitrateAccessPolicy        = surfaceViewerPolicy{}
@@ -173,3 +174,7 @@ var (
 	_ frontend.BrowseBlocksPolicy         = surfaceViewerPolicy{}
 	_ frontend.BrowseShareFilterPolicy    = surfaceViewerPolicy{}
 )
+
+func (s surfaceViewerPolicy) CanChooseRelease(u *core.User) bool {
+	return s.app != nil && s.app.safety != nil && s.app.safety.CanChooseRelease(u)
+}

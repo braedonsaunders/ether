@@ -7970,6 +7970,7 @@
   "m_15034580889255": "p. ex. mauvaise langue, encodage défectueux",
   "m_15044f41415e23": "Icône Vela par défaut",
   "m_1504d34f864b2f": "Repli",
+  "m_15057e3b1ffb7e": "Permet à cette personne de choisir une copie précise d’un film ou d’un épisode dans Plex. Par défaut, le propriétaire et les personnes sans restrictions de visionnage peuvent choisir.",
   "m_1506311ff360c8": "Début de la fenêtre de maintenance",
   "m_1506442f50ac00": "Intervalle",
   "m_150663e51eee21": "Canal de publication",
@@ -8352,6 +8353,7 @@
   "m_1606fc993473b3": "Position Y",
   "m_16085b241c4dff": "Enregistré pour {name}.",
   "m_160876dd37ae79": "Minutes (durée d’un épisode pour les séries)",
+  "m_1608ce725a85cc": "Peut choisir une version",
   "m_160bae1c06ddde": "Utiliser pour les films et séries",
   "m_160bc78eb67a68": {
     "many": "{count} de programmes",

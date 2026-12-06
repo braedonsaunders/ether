@@ -703,14 +703,21 @@ func (s *Server) parsePlayRequest(r *http.Request) (playRequest, error) {
 	}
 	// A "Play Version" pick may address the chosen Part key directly.
 	var partReleaseID string
-	if key == 0 {
-		for _, v := range []string{q.Get("path"), q.Get("key")} {
-			if partID, ok := partIDFromPath(v); ok {
-				if k, rel, found := s.partTitle(partID); found {
-					key, partReleaseID = k, rel
-					break
-				}
+	for _, v := range []string{q.Get("path"), q.Get("key")} {
+		partID, ok := partIDFromPath(v)
+		if !ok {
+			continue
+		}
+		k, rel, found := s.partTitle(partID)
+		if !found && partID >= releaseHandlePartBase && partID < 2*releaseHandlePartBase {
+			return playRequest{}, fmt.Errorf("release handle expired")
+		}
+		if found && (key == 0 || isReleaseChoice(rel)) {
+			if key != 0 && key != k {
+				return playRequest{}, fmt.Errorf("part does not belong to requested item")
 			}
+			key, partReleaseID = k, rel
+			break
 		}
 	}
 	if key == 0 || !isPlayableKey(key) {
@@ -3626,6 +3633,10 @@ func (s *Server) handlePart(w http.ResponseWriter, r *http.Request) {
 		writeHTTPError(w, http.StatusNotFound)
 		return
 	}
+	if isReleaseChoice(releaseID) && (download || !s.canChooseRelease(pr.User)) {
+		writeHTTPError(w, http.StatusForbidden)
+		return
+	}
 	title, titleErr := s.metadataTitle(ctx, pr, key)
 	if titleErr != nil || !s.pluginAwarePlayable(ctx, pr.User, title) {
 		writeHTTPError(w, http.StatusNotFound)
@@ -3729,15 +3740,30 @@ func (s *Server) handlePart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer unlockOwner()
+	var choiceHandle releaseChoiceHandle
+	if strings.HasPrefix(releaseID, releaseHandlePrefix) {
+		// Concurrent range requests wait on admission before checking which
+		// session this handle may continue.
+		choiceHandle, err = s.releaseChoices.handle(releaseID, pr.User.ID, key, s.now(), false)
+		if err != nil {
+			s.writePartErr(w, r, pr, err)
+			return
+		}
+	}
 	ik := s.playIdentityFor(pr, key)
 	partRelease := frontend.ExactVersionRelease(releaseID, frontend.ReleaseVariant{})
+	if id, stock := strings.CutPrefix(releaseID, releaseChoicePrefix); stock {
+		partRelease = id
+	} else if choiceHandle.release.ID != "" {
+		partRelease = choiceHandle.release.ID
+	}
 	if frontend.IsExplicitVersionSlotSelector(releaseID) {
 		offer, _ := s.issuedVersion(ik, releaseID)
 		partRelease = frontend.ExactVersionRelease(releaseID, offer)
 	}
 	// A decision can admit a replacement for this Part. Keep subsequent
 	// reads on that same source, including range requests.
-	if releaseID != "" && !download {
+	if releaseID != "" && !download && !isReleaseChoice(releaseID) {
 		if admitted, ok := s.playIDs.admittedPartRelease(ik, id); ok {
 			partRelease = admitted
 		}
@@ -3747,7 +3773,30 @@ func (s *Server) handlePart(w http.ResponseWriter, r *http.Request) {
 		source.Matches, source.AnonymousContinuation = false, false
 	}
 	ps, ok := source.Session, source.Matches
+	if choiceHandle.release.ID != "" {
+		if choiceHandle.playID != "" && (!ok || ps == nil || ps.ID != choiceHandle.playID) {
+			s.writePartErr(w, r, pr, frontend.ErrVersionUnavailable)
+			return
+		}
+		if choiceHandle.playID == "" {
+			ok = false
+		} else {
+			s.releaseChoices.continuePlay(releaseID, choiceHandle.playID, s.now())
+		}
+	}
 	live, anonymousContinuation := source.PreviousID, source.AnonymousContinuation
+	if strings.HasPrefix(releaseID, releaseChoicePrefix) {
+		// A matching source might have been prepared by Auto, or refused
+		// when its probe exceeded this picker’s ceiling. Only reuse it
+		// after this Part was actually admitted on that source.
+		if admitted, found := s.playIDs.admittedPartRelease(ik, id); !found || admitted != partRelease ||
+			ps == nil || s.playIDs.admittedPlayID(ik) != ps.ID {
+			ok, anonymousContinuation = false, false
+		}
+	}
+	if choiceHandle.release.ID != "" && choiceHandle.playID == "" {
+		anonymousContinuation = false
+	}
 	if anonymousContinuation {
 		if confirm := s.brokerRuntime(); confirm != nil {
 			viewer, err := confirm.ConfirmAdmission(ctx, pr.User, pr.ClientCaps(0).Remote)
@@ -3778,6 +3827,9 @@ func (s *Server) handlePart(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		caps := s.clientCapsForKey(pr, key)
+		if isReleaseChoice(releaseID) {
+			caps = s.releaseChoiceCaps(pr, key)
+		}
 		if download && releaseID == "" {
 			if mh := s.cfg().Downloads.MaxHeight; mh > 0 && (caps.MaxHeight == 0 || caps.MaxHeight > mh) {
 				caps.MaxHeight = mh

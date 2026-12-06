@@ -1065,6 +1065,27 @@ it("explains Live TV and Always convert video conflicts for per-viewer No video 
   });
 });
 
+it("saves and clears the Plex release choice override", async () => {
+  const { fake } = renderApp("/viewers/2/limits");
+  const choice = await screen.findByRole("radiogroup", { name: "Can choose a release" }, WAIT);
+  expect(within(choice).getByRole("radio", { name: "Default" })).toBeChecked();
+
+  fireEvent.click(within(choice).getByRole("radio", { name: "Block" }));
+  fireEvent.click(await screen.findByRole("button", { name: /Save changes/ }));
+  await waitFor(() => expect(calls(fake, "PUT", "/safety/policies/2")).toHaveLength(1), WAIT);
+  expect(calls(fake, "PUT", "/safety/policies/2")[0]!.body).toHaveProperty(
+    "allowReleaseChoice",
+    false,
+  );
+
+  fireEvent.click(within(choice).getByRole("radio", { name: "Default" }));
+  fireEvent.click(await screen.findByRole("button", { name: /Save changes/ }));
+  await waitFor(() => expect(calls(fake, "PUT", "/safety/policies/2")).toHaveLength(2), WAIT);
+  expect(calls(fake, "PUT", "/safety/policies/2")[1]!.body).not.toHaveProperty(
+    "allowReleaseChoice",
+  );
+});
+
 it("controls per-viewer downloads with effective status, moot server-off state, and hides it on the owner", async () => {
   const { fake } = renderApp("/viewers/2/limits");
   const downloads = await screen.findByRole("radiogroup", { name: "Downloads" }, WAIT);

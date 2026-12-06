@@ -1513,7 +1513,12 @@ func (s *Service) resolve(ctx context.Context, req core.ResolveRequest, profile 
 	var searchErr error
 	// Disc admission already resolved a concrete, title-scoped offer. Reuse
 	// that release as ranking input instead of waiting for the fleet again.
-	if core.DiscNavigation(ctx) && req.PreferredOnly && req.Prefer != "" {
+	exactChoice := core.PlaybackVersionOfferDetails(ctx, req.Prefer)
+	if req.PreferredOnly && exactChoice.ExactChoice {
+		results, _ = s.peekSearchCacheFor(sreq)
+		results = withRelease(results, exactChoice.Release)
+		cached = true
+	} else if core.DiscNavigation(ctx) && req.PreferredOnly && req.Prefer != "" {
 		if rel, key, ok := s.LookupReleaseMeta(req.Prefer); ok && key == t.Key && releaseparse.DiscBackupFormat(rel.Name) != "" {
 			results = []core.Release{rel}
 			cached = true

@@ -198,6 +198,7 @@ type Server struct {
 	trackRestarts     *trackRestarts
 	versionFlows      *versionFlowStore
 	variantWatch      variantWatches
+	releaseChoices    releaseChoices
 	plezyReasks       plezyReaskStore
 	queueProbeWaits   queueProbeWaits
 	downloads         frontend.DownloadQueueStore

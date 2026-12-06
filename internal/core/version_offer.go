@@ -14,6 +14,7 @@ type VersionOffer struct {
 	Info          MediaInfo
 	Label         string
 	AudioLanguage string
+	ExactChoice   bool
 }
 
 type versionOffer struct {
@@ -36,10 +37,17 @@ func WithVersionVariantOffer(ctx context.Context, selector string, variant Relea
 
 func WithPlaybackVersionOffer(ctx context.Context, selector string, offer VersionOffer) context.Context {
 	id := offer.Release.ID
-	if !IsExplicitVersionSlotSelector(selector) || id == "" || IsExplicitVersionSlotSelector(id) || IsAutoVersionSelector(id) {
+	if id == "" || IsExplicitVersionSlotSelector(id) || IsAutoVersionSelector(id) ||
+		(!IsExplicitVersionSlotSelector(selector) && !(offer.ExactChoice && selector == id)) {
 		return ctx
 	}
 	return context.WithValue(ctx, versionOfferKey{}, versionOffer{selector: selector, offer: offer})
+}
+
+// WithExactReleaseChoice carries a validated concrete release from a viewer's
+// release picker into exact playback without triggering a second search.
+func WithExactReleaseChoice(ctx context.Context, release Release) context.Context {
+	return WithPlaybackVersionOffer(ctx, release.ID, VersionOffer{Release: release, ExactChoice: true})
 }
 
 func PlaybackVersionOffer(ctx context.Context, selector string) Release {

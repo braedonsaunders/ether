@@ -193,6 +193,7 @@ func (s *Server) routesWithWildcardObserver(observe func(string)) chi.Router {
 		get("/library/search", s.handleLibrarySearch)
 		get("/search", s.handleSearch)
 		get("/library/metadata/{key}", directLookup(s.handleMetadata))
+		get("/library/metadata/{key}/ether/releases", directLookup(s.handleReleaseChoices))
 		get("/library/metadata/plex:/*", directLookup(s.handleMetadataGUIDPath))
 		r.Delete("/library/metadata/{key}", s.handlePlaylistMetadataRefusal)
 		r.Put("/library/metadata/{key}/prefs", s.handlePlaylistMetadataRefusal)

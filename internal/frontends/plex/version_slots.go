@@ -189,7 +189,7 @@ func (s *Server) slotMedia(ctx context.Context, pr *Request, t *frontend.Title, 
 				v.Release.Size = v.Info.Size
 			}
 			bareLabel := v.Label == "" || !strings.Contains(v.Label, " · ")
-			if appliedSlotProbe || bareLabel || probeDisagrees(claimed, v.Info) {
+			if !isReleaseChoice(v.ID) && (appliedSlotProbe || bareLabel || probeDisagrees(claimed, v.Info)) {
 				v.Label = probedVariantTitle(v.Auto, v.Release, claimed, v.Info)
 			}
 		}

@@ -83,6 +83,13 @@ type VersionHandlePreview interface {
 	PreviewVersionHandles(context.Context, VersionScope, core.RatingKey, []string) (map[string]string, error)
 }
 
+// ReleaseChoiceSource lists and revalidates exact, viewer-picked releases.
+type ReleaseChoiceSource interface {
+	ReleaseChoices(context.Context, ResolveRequest, bool) ([]ReleaseVariant, error)
+	CheckReleaseChoice(context.Context, ResolveRequest, Release, MediaInfo) error
+	LookupReleaseChoice(RatingKey, string) (Release, bool)
+}
+
 // VersionSlots is the cache-independent, configured version menu capability.
 // labels permits cached release facts on detail responses; false is the cheap
 // browse projection and must never search or resolve a title.

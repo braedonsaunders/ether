@@ -7788,6 +7788,7 @@
   "m_15034580889255": "f.eks. feil språk, dårlig koding",
   "m_15044f41415e23": "Standard Vela-ikon",
   "m_1504d34f864b2f": "Reserve",
+  "m_15057e3b1ffb7e": "La denne seeren velge en bestemt utgave av en film eller episode i Plex. Som standard kan eieren og seere uten visningsbegrensninger velge.",
   "m_1506311ff360c8": "Vedlikeholdsvinduet starter",
   "m_1506442f50ac00": "Mellomrom",
   "m_150663e51eee21": "Utgivelseskanal",
@@ -8161,6 +8162,7 @@
   "m_1606fc993473b3": "Y-posisjon",
   "m_16085b241c4dff": "Lagret for {name}.",
   "m_160876dd37ae79": "Minutter (episodelengde for serier)",
+  "m_1608ce725a85cc": "Kan velge en utgave",
   "m_160bae1c06ddde": "Bruk til filmer og serier",
   "m_160bc78eb67a68": {
     "one": "{count} programoppføring",

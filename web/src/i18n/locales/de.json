@@ -7788,6 +7788,7 @@
   "m_15034580889255": "z. B. falsche Sprache, schlechte Kodierung",
   "m_15044f41415e23": "Standard-Vela-Symbol",
   "m_1504d34f864b2f": "Ersatz",
+  "m_15057e3b1ffb7e": "Erlaubt dieser Person, in Plex eine bestimmte Fassung eines Films oder einer Folge auszuwählen. Standardmäßig dürfen der Besitzer und Zuschauer ohne Wiedergabebeschränkungen auswählen.",
   "m_1506311ff360c8": "Wartungsfenster beginnt",
   "m_1506442f50ac00": "Lücke",
   "m_150663e51eee21": "Release-Kanal",
@@ -8161,6 +8162,7 @@
   "m_1606fc993473b3": "Y-Position",
   "m_16085b241c4dff": "Für {name} gespeichert.",
   "m_160876dd37ae79": "Minuten (bei Serien die Episodenlänge)",
+  "m_1608ce725a85cc": "Darf eine Version auswählen",
   "m_160bae1c06ddde": "Für Filme und Serien verwenden",
   "m_160bc78eb67a68": {
     "one": "{count} Programmeintrag",

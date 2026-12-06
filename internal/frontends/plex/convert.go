@@ -8,6 +8,7 @@ import (
 	"hash/fnv"
 	"math"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -954,8 +955,18 @@ func (s *Server) mediaForWithInfo(ctx context.Context, pr *Request, t *frontend.
 		var err error
 		if withStreams && pin.frozen && pin.configured && len(pin.variants) > 0 {
 			versions = pin.variants
+			// Release choices follow the configured slots. Trim only their
+			// suffix if the owner revoked access during a pinned menu flow.
+			if first := slices.IndexFunc(versions, func(v frontend.ReleaseVariant) bool {
+				return isReleaseChoice(v.ID)
+			}); first >= 0 && !s.canChooseRelease(pr.User) {
+				versions = versions[:first]
+			}
 		} else {
 			versions, err = source.VersionSlots(vctx, req, frontend.MaxVariants, withVariants && withStreams)
+			if err == nil && len(versions) > 0 && singleDetail && withVariants {
+				versions = s.appendReleaseChoices(ctx, pr, t, req, versions)
+			}
 		}
 		if err != nil {
 			pr.versionErr = err

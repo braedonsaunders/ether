@@ -8154,6 +8154,7 @@
   "m_15034580889255": "np. zły język, kiepskie kodowanie",
   "m_15044f41415e23": "Domyślna ikona Vela",
   "m_1504d34f864b2f": "Zapasowe",
+  "m_15057e3b1ffb7e": "Pozwól temu widzowi wybrać konkretną kopię filmu lub odcinka w Plex. Domyślnie mogą wybierać właściciel i widzowie bez ograniczeń oglądania.",
   "m_1506311ff360c8": "Początek okna konserwacji",
   "m_1506442f50ac00": "Luka",
   "m_150663e51eee21": "Kanał wydań",
@@ -8545,6 +8546,7 @@
   "m_1606fc993473b3": "Pozycja Y",
   "m_16085b241c4dff": "Zapisano dla: {name}.",
   "m_160876dd37ae79": "Minuty (długość odcinka w przypadku seriali)",
+  "m_1608ce725a85cc": "Może wybrać wydanie",
   "m_160bae1c06ddde": "Używaj do filmów i seriali",
   "m_160bc78eb67a68": {
     "few": "{count} wpisy programu",

@@ -242,6 +242,7 @@ export function ViewerAccess({ viewer }: { viewer: Viewer }) {
       if ("allowDownloads" in p && p.allowDownloads == null) {
         delete next.allowDownloads;
       }
+      if (next.allowReleaseChoice === undefined) delete next.allowReleaseChoice;
       return next;
     });
 
@@ -251,7 +252,12 @@ export function ViewerAccess({ viewer }: { viewer: Viewer }) {
       const { maxContentRating, ...preset } = await apiFetch<
         Partial<SafetyPolicy> & { maxContentRating?: string }
       >(`/safety/policies/presets/kids?age=${age}`);
-      rules.setDraft(normalizePolicy(preset));
+      rules.setDraft((current) => ({
+        ...normalizePolicy(preset),
+        ...(current?.allowReleaseChoice === undefined
+          ? {}
+          : { allowReleaseChoice: current.allowReleaseChoice }),
+      }));
       setPresetEdited(true);
       if (maxContentRating !== undefined) patchLimits({ maxContentRating });
     } catch (e) {
@@ -445,6 +451,34 @@ export function ViewerAccess({ viewer }: { viewer: Viewer }) {
           />
 
           <SettingsSection title={t("Playback restrictions")}>
+            <SettingsRow
+              title={t("Can choose a release")}
+              description={t(
+                "Let this viewer pick a specific copy of a movie or episode in Plex. By default, the owner and viewers without viewing restrictions can choose.",
+              )}
+              control={
+                <Segmented
+                  ariaLabel={t("Can choose a release")}
+                  value={
+                    p.allowReleaseChoice === undefined
+                      ? "default"
+                      : p.allowReleaseChoice
+                        ? "allow"
+                        : "block"
+                  }
+                  options={[
+                    { value: "default", label: t("Default") },
+                    { value: "allow", label: t("Allow") },
+                    { value: "block", label: t("Block") },
+                  ]}
+                  onChange={(mode) =>
+                    patchPolicy({
+                      allowReleaseChoice: mode === "default" ? undefined : mode === "allow",
+                    })
+                  }
+                />
+              }
+            />
             {user && l ? (
               <StreamLimitRow
                 value={l.streamLimit}

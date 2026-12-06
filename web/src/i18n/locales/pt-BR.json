@@ -7970,6 +7970,7 @@
   "m_15034580889255": "ex.: idioma errado, codificação ruim",
   "m_15044f41415e23": "Ícone padrão do Vela",
   "m_1504d34f864b2f": "Alternativa",
+  "m_15057e3b1ffb7e": "Permite que este espectador escolha uma cópia específica de um filme ou episódio no Plex. Por padrão, o proprietário e os espectadores sem restrições de visualização podem escolher.",
   "m_1506311ff360c8": "Início da janela de manutenção",
   "m_1506442f50ac00": "Lacuna",
   "m_150663e51eee21": "Canal de lançamento",
@@ -8352,6 +8353,7 @@
   "m_1606fc993473b3": "Posição Y",
   "m_16085b241c4dff": "Salvo para {name}.",
   "m_160876dd37ae79": "Minutos (duração do episódio, no caso de séries)",
+  "m_1608ce725a85cc": "Pode escolher uma versão",
   "m_160bae1c06ddde": "Usar para filmes e séries",
   "m_160bc78eb67a68": {
     "many": "{count} programas",

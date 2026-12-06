@@ -606,6 +606,7 @@ export type SafetyPolicy = {
   videoTranscodingDisabled?: boolean;
   /** Owner override for offline downloads; absent follows the server setting. */
   allowDownloads?: boolean | null;
+  allowReleaseChoice?: boolean;
   /** Downloads only from releases that need no video conversion. */
   downloadTranscodingDisabled?: boolean;
   /** "" follows the server, "none" is no limit, else what the limit counts. */

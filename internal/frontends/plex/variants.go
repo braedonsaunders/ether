@@ -33,6 +33,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -49,6 +50,9 @@ const variantRenderBudget = 3 * time.Second // incl. the resolver's in-flight wa
 // the Auto part, or a registry id for a variant part (with its release).
 // releaseID is non-empty only when the registry resolved a variant.
 func (s *Server) partTitle(partID int64) (key frontend.RatingKey, releaseID string, ok bool) {
+	if partID >= releaseHandlePartBase && partID < 2*releaseHandlePartBase {
+		return s.releaseChoices.partHandle(partID)
+	}
 	if s.variantIDs != nil {
 		if ref, found := s.variantIDs.lookup(partID); found {
 			return ref.key, ref.releaseID, true
@@ -696,6 +700,9 @@ func versionSourceUnavailable(err error) bool {
 }
 
 func (s *Server) prepareIssuedVersion(ctx context.Context, pr *Request, key frontend.RatingKey, caps frontend.ClientCaps, selector string, audio *frontend.StreamInfo, allowFallback bool) (*frontend.PlaySession, error) {
+	if isReleaseChoice(selector) {
+		return s.prepareReleaseChoice(ctx, pr, key, caps, selector)
+	}
 	ik := s.playIdentityFor(pr, key)
 	slot := frontend.IsExplicitVersionSlotSelector(selector)
 	var offer frontend.ReleaseVariant
@@ -800,6 +807,11 @@ func (s *Server) watchVariants(pr *Request, t *frontend.Title) {
 	s.variantWatch.pending[key] = true
 	s.variantWatch.mu.Unlock()
 	caps := s.clientCapsForKey(pr, t.Key)
+	choices, watchingChoices := s.svc().variants.(frontend.ReleaseChoiceSource)
+	watchingChoices = watchingChoices && s.canChooseRelease(pr.User)
+	if watchingChoices {
+		caps = s.releaseChoiceCaps(pr, t.Key)
+	}
 	user, title := *pr.User, *t
 	// Retry admission uses the original client identity and current settings.
 	client := Request{Product: pr.Product, Platform: pr.Platform, Device: pr.Device}
@@ -826,9 +838,19 @@ func (s *Server) watchVariants(pr *Request, t *frontend.Title) {
 				retryAdmission = s.svc().variants.RefillSearchCache(&title) == nil
 			}
 			vctx, cancel := context.WithTimeout(s.ctx, variantRenderBudget)
-			vs, err := s.svc().variants.Variants(vctx, frontend.ResolveRequest{Title: &title, Client: caps, User: &user}, frontend.MaxVariants)
+			req := frontend.ResolveRequest{Title: &title, Client: caps, User: &user}
+			var updated bool
+			if watchingChoices {
+				vs, err := choices.ReleaseChoices(frontend.WithLocalResponse(vctx), req, false)
+				updated = err == nil && slices.ContainsFunc(vs, func(v frontend.ReleaseVariant) bool {
+					return v.Availability != frontend.VersionUnavailable
+				})
+			} else {
+				vs, err := s.svc().variants.Variants(vctx, req, frontend.MaxVariants)
+				updated = err == nil && len(vs) >= 2
+			}
 			cancel()
-			if err == nil && len(vs) >= 2 {
+			if updated {
 				s.notifyTimeline(title.Key, title.Type, "", user.ID)
 				return
 			}

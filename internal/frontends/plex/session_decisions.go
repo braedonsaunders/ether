@@ -3,6 +3,7 @@ package plex
 import (
 	"errors"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -51,6 +52,18 @@ func (s *Server) admitStart(w http.ResponseWriter, r *http.Request) *http.Reques
 	p, err := s.parsePlayRequest(r)
 	if err != nil {
 		return r // the start's own parse answers 400
+	}
+	if selector := s.resolveVariantSelection(ctx, pr, &p); isReleaseChoice(selector) {
+		if !s.canChooseRelease(pr.User) {
+			writePlaybackStatus(w, http.StatusForbidden)
+			return nil
+		}
+		if strings.HasPrefix(selector, releaseHandlePrefix) {
+			if _, err := s.releaseChoices.handle(selector, pr.User.ID, p.key, s.now(), false); err != nil {
+				s.writeStartErr(w, r, pr, err)
+				return nil
+			}
+		}
 	}
 	if s.decisionArmed(pr, p.key) {
 		if !p.key.IsPluginKey() {
