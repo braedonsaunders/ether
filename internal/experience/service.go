@@ -1962,7 +1962,7 @@ func (s *Service) Children(ctx context.Context, viewer *core.Viewer, device core
 		}
 		return core.Page{Items: items[start:end], Total: total}, nil
 	}
-	if key.Kind() == core.KindShow || key.Kind() == core.KindSeason {
+	if key.Kind() == core.KindShow {
 		ctx = core.WithColdDetail(ctx, key)
 	}
 
