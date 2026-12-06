@@ -804,6 +804,9 @@ func (s *Service) RefreshGuide(ctx context.Context) error {
 		return ctx.Err()
 	}
 	warm := s.invalidateGuide()
+	if s.recorder != nil {
+		s.recorder.Replan()
+	}
 	if (s.serviceContext() == nil && !warm) || (s.serviceContext() != nil && !s.virtualGuideActive(s.o.Now())) {
 		return nil
 	}

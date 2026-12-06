@@ -316,8 +316,8 @@ func (v *validator) checkLiveTV(cfg config.Config) {
 	if dvr := cfg.LiveTV.DVR; dvr.PrePadSeconds < 0 || dvr.PrePadSeconds > 10800 || dvr.PostPadSeconds < 0 || dvr.PostPadSeconds > 10800 {
 		v.add("liveTV.dvr", "padding must be between 0 and 10800 seconds")
 	}
-	if dvr := cfg.LiveTV.DVR; dvr.MaxGB < 0 || dvr.MinFreeGB < -1 {
-		v.add("liveTV.dvr", "storage limits must not be negative")
+	if dvr := cfg.LiveTV.DVR; dvr.MaxGB < 0 || dvr.MinFreeGB < -1 || int64(dvr.MaxGB) >= 1<<33 || int64(dvr.MinFreeGB) >= 1<<33 {
+		v.add("liveTV.dvr", "storage limits are out of range")
 	}
 }
 

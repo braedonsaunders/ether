@@ -2983,7 +2983,7 @@ func (r *KindResolver) kindstreamDeps(ctx context.Context, rec pluginitems.KindR
 	return kindstream.Deps{
 		LimitRangeTransport: r.mgr.LimitRangeTransport,
 		OpenFile: func(ctx context.Context, src core.PlayableSource) (kindstream.ByteSource, error) {
-			if hk := lookupHostKind(rec.PluginID, rec.KindKey); hk != nil {
+			if hk := r.catalog.lookupHostKind(rec.PluginID, rec.KindKey); hk != nil {
 				return openHostFile(hk, src)
 			}
 			s := &StreamSources{mgr: r.mgr}
@@ -3936,7 +3936,7 @@ func stripKindURLIDs(ids []string) []string {
 
 func (r *KindResolver) callPluginResolve(ctx context.Context, rec pluginitems.KindRecord, lib core.Library, item core.KindItem, partIdx *int, source string, accept, exclude []string) (_ kindResolveResult, err error) {
 	defer func() { err = logredact.SourceError(err) }()
-	if hk := lookupHostKind(rec.PluginID, rec.KindKey); hk != nil {
+	if hk := r.catalog.lookupHostKind(rec.PluginID, rec.KindKey); hk != nil {
 		sources, err := hk.Resolve(ctx, item)
 		return kindResolveResult{sources: sources}, err
 	}

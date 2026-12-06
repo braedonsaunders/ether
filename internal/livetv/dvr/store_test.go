@@ -124,15 +124,15 @@ func TestStoreRecordingsAndLeases(t *testing.T) {
 	if err := st.SaveRecording(ctx, &rec); err != nil {
 		t.Fatal(err)
 	}
-	if keys, err := st.RecordedKeys(ctx, 3); err != nil || keys["ep:x:1:1"] {
-		t.Fatalf("an unfinished recording counted as recorded: %v %v", keys, err)
+	if has, err := st.HasRecording(ctx, 3, "ep:x:1:1"); err != nil || has {
+		t.Fatalf("an unfinished recording counted as recorded: %v %v", has, err)
 	}
 	rec.Status, rec.SizeBytes = JobCompleted, 42
 	if err := st.SaveRecording(ctx, &rec); err != nil {
 		t.Fatal(err)
 	}
-	if keys, err := st.RecordedKeys(ctx, 3); err != nil || !keys["ep:x:1:1"] {
-		t.Fatalf("recorded keys = %v %v", keys, err)
+	if has, err := st.HasRecording(ctx, 3, "ep:x:1:1"); err != nil || !has {
+		t.Fatalf("recorded keys = %v %v", has, err)
 	}
 	if got, err := st.Recording(ctx, rec.ID); err != nil || got.SizeBytes != 42 {
 		t.Fatalf("recording = %+v %v", got, err)

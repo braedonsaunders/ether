@@ -13,12 +13,15 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/livetv/dvr"
 	"github.com/braedonsaunders/ether/internal/transcode"
 )
+
+var errDVRLeaseLost = errors.New("the recording moved to another server")
 
 const (
 	dvrPartialSuffix = ".partial"
@@ -48,8 +51,11 @@ var dvrCaps = core.ClientCaps{
 // session's segments to the file. Segment numbers are the session's own,
 // so a segment is never written twice within one session.
 type dvrRecorder struct {
-	d   *dvrRuntime
-	job dvr.Job
+	d       *dvrRuntime
+	job     dvr.Job
+	userID  int64
+	session atomic.Pointer[string]
+	waitFor func(context.Context, time.Duration)
 
 	mu      sync.Mutex
 	cancel  context.CancelFunc
@@ -87,6 +93,7 @@ func (r *dvrRecorder) run(parent context.Context) {
 	stopped := r.stopped
 	r.mu.Unlock()
 	defer cancel()
+	defer r.d.releaseSpace(r.job.ID)
 	if stopped {
 		cancel()
 	}
@@ -98,21 +105,27 @@ func (r *dvrRecorder) run(parent context.Context) {
 		r.fail(bg, "the account that scheduled this recording is gone")
 		return
 	}
-	if r.job.RecordingID == "" {
-		if reason := r.d.preflight(ctx, r.job); reason != "" {
+	if reason := r.d.preflight(ctx, r.job); reason != "" {
+		if r.job.RecordingID != "" {
+			r.finishInterrupted(bg)
+		} else {
 			r.fail(bg, reason)
-			return
 		}
+		return
 	}
 	rec, f, err := r.open(bg)
 	if err != nil {
 		log.Warn("dvr cannot write recording", "error", err)
-		r.fail(bg, "cannot write the recording: "+err.Error())
+		r.finishInterrupted(bg)
 		return
 	}
 	r.job.Status, r.job.Reason, r.job.RecordingID, r.job.Node = dvr.JobRecording, "", rec.ID, r.d.holder
 	if err := r.d.store.UpdateJob(bg, &r.job); err != nil {
 		log.Warn("dvr job update failed", "error", err)
+	}
+	if f == nil {
+		r.finishInterrupted(bg)
+		return
 	}
 	log.Info("dvr recording started", "path", rec.Path)
 	prog := dvrProgress{bytes: rec.SizeBytes, duration: time.Duration(rec.DurationMS) * time.Millisecond, gaps: rec.Gaps}
@@ -121,6 +134,9 @@ func (r *dvrRecorder) run(parent context.Context) {
 	}
 	writeErr := r.pull(ctx, user, f, &rec, &prog, log)
 	closeErr := f.Close()
+	if errors.Is(writeErr, errDVRLeaseLost) {
+		return
+	}
 	if writeErr == nil {
 		writeErr = closeErr
 	}
@@ -134,7 +150,12 @@ func (r *dvrRecorder) run(parent context.Context) {
 		}
 		return
 	}
+	rec.SizeBytes, rec.DurationMS, rec.Gaps = prog.bytes, prog.duration.Milliseconds(), prog.gaps
+	if err := r.d.store.SaveRecording(bg, &rec); err != nil {
+		log.Warn("dvr progress save failed", "error", err)
+	}
 	if writeErr != nil {
+		prog.gaps++
 		prog.lastErr = "writing the file failed: " + writeErr.Error()
 	}
 	r.finish(bg, rec, prog)
@@ -146,48 +167,60 @@ func (r *dvrRecorder) open(ctx context.Context) (dvr.Recording, *os.File, error)
 	if dir == "" || !filepath.IsAbs(dir) {
 		return dvr.Recording{}, nil, fmt.Errorf("no recordings folder is set")
 	}
-	var rec dvr.Recording
-	if r.job.RecordingID != "" {
-		var err error
-		if rec, err = r.d.store.Recording(ctx, r.job.RecordingID); err != nil && !errors.Is(err, core.ErrNotFound) {
-			return dvr.Recording{}, nil, err
-		}
+	rec, err := r.d.store.RecordingForJob(ctx, r.job.ID)
+	if err != nil && !errors.Is(err, core.ErrNotFound) {
+		return dvr.Recording{}, nil, err
 	}
-	var f *os.File
-	fresh := rec.ID == "" || !dvrInside(dir, rec.Path)
+	fresh := rec.ID == ""
 	if fresh {
-		// A new recording reserves its file name atomically.
-		want := filepath.Join(dir, dvrRelPath(r.job.Programme))
-		if err := os.MkdirAll(filepath.Dir(want), 0o755); err != nil {
-			return dvr.Recording{}, nil, err
-		}
-		path, reserved, err := dvrReservePath(want)
-		if err != nil {
-			return dvr.Recording{}, nil, err
-		}
-		f = reserved
-		rec = dvr.Recording{UserID: r.job.UserID, JobID: r.job.ID, RuleID: r.job.RuleID, MatchKey: r.job.MatchKey, Path: path, Programme: r.job.Programme}
-	} else {
-		// A restart resumes the job's own partial file, which it reserved.
-		if err := os.MkdirAll(filepath.Dir(rec.Path), 0o755); err != nil {
-			return dvr.Recording{}, nil, err
-		}
-		var err error
-		if f, err = os.OpenFile(rec.Path+dvrPartialSuffix, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o644); err != nil {
+		name := dvrRelPath(r.job.Programme)
+		ext := filepath.Ext(name)
+		id := randomID()
+		// Persist the reservation before creating anything on disk. The
+		// unique name lets recovery distinguish this job's file from others.
+		name = strings.TrimSuffix(name, ext) + " (" + id[:12] + ")" + ext
+		rec = dvr.Recording{ID: id, UserID: r.job.UserID, JobID: r.job.ID, RuleID: r.job.RuleID, MatchKey: r.job.MatchKey, Path: filepath.Join(dir, name), Programme: r.job.Programme, Status: dvr.JobRecording}
+		if err := r.d.store.SaveRecording(ctx, &rec); err != nil {
 			return dvr.Recording{}, nil, err
 		}
 	}
-	rec.Status = dvr.JobRecording
+	if !dvrInside(dir, rec.Path) {
+		return dvr.Recording{}, nil, os.ErrPermission
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return dvr.Recording{}, nil, err
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return dvr.Recording{}, nil, err
+	}
+	defer root.Close()
+	rel, err := filepath.Rel(dir, rec.Path)
+	if err != nil {
+		return dvr.Recording{}, nil, err
+	}
+	if err := root.MkdirAll(filepath.Dir(rel), 0o755); err != nil {
+		return dvr.Recording{}, nil, err
+	}
+	if _, err := root.Lstat(rel); err == nil {
+		// The former process renamed the file before updating the database.
+		return rec, nil, nil
+	} else if !os.IsNotExist(err) {
+		return dvr.Recording{}, nil, err
+	}
+	flags := os.O_WRONLY | os.O_CREATE | os.O_EXCL | os.O_APPEND
+	f, err := root.OpenFile(rel+dvrPartialSuffix, flags, 0o644)
+	if os.IsExist(err) && !fresh {
+		if info, statErr := root.Lstat(rel + dvrPartialSuffix); statErr != nil || !info.Mode().IsRegular() {
+			return dvr.Recording{}, nil, os.ErrPermission
+		}
+		f, err = root.OpenFile(rel+dvrPartialSuffix, os.O_WRONLY|os.O_APPEND, 0o644)
+	}
+	if err != nil {
+		return dvr.Recording{}, nil, err
+	}
 	if info, err := f.Stat(); err == nil {
 		rec.SizeBytes = info.Size()
-	}
-	if err := r.d.store.SaveRecording(ctx, &rec); err != nil {
-		f.Close()
-		if fresh {
-			// Nothing was written yet; give the name back.
-			_ = os.Remove(rec.Path + dvrPartialSuffix)
-		}
-		return dvr.Recording{}, nil, err
 	}
 	return rec, f, nil
 }
@@ -211,6 +244,7 @@ func (r *dvrRecorder) pull(ctx context.Context, user *core.User, f *os.File, rec
 		if sessionID != "" {
 			_ = s.Stop(bg, sessionID, user)
 			sessionID = ""
+			r.session.Store(nil)
 		}
 	}
 	defer closeSession()
@@ -221,26 +255,30 @@ func (r *dvrRecorder) pull(ctx context.Context, user *core.User, f *os.File, rec
 		}
 		if now.Sub(leaseAt) >= dvrLeaseFor/4 {
 			ok, err := r.d.store.AcquireLease(bg, r.job.ID, r.d.holder, now.Add(dvrLeaseFor))
-			if err == nil && !ok {
-				prog.lastErr = "another server took over this recording"
-				return nil
+			if err != nil || !ok {
+				return errDVRLeaseLost
 			}
 			leaseAt = now
 			// Checkpoint the size so storage limits see this recording.
+			written := prog.bytes - rec.SizeBytes
 			rec.SizeBytes, rec.DurationMS, rec.Gaps = prog.bytes, prog.duration.Milliseconds(), prog.gaps
 			if err := r.d.store.SaveRecording(bg, rec); err != nil {
 				log.Warn("dvr progress save failed", "error", err)
 			}
-			if r.d.diskFull(bg) {
+			if r.d.diskFull(bg, r.job.ID, written) {
 				prog.lastErr = "the disk filled up"
 				prog.gaps++
 				return nil
 			}
 		}
 		if sessionID == "" {
+			if r.d.viewerTunes.Load() > 0 {
+				r.wait(ctx, time.Second, end)
+				continue
+			}
 			caps := dvrCaps
 			caps.ClientID = "ether-dvr-" + r.job.ID
-			info, err := r.d.tune(ctx, user, r.job.Programme.ChannelID, caps, caps.ClientID)
+			info, err := r.d.tune(context.WithValue(ctx, dvrTuneKey{}, true), user, r.job.Programme.ChannelID, caps, caps.ClientID)
 			if err != nil {
 				if ctx.Err() == nil {
 					prog.lastErr = "tuning failed: " + err.Error()
@@ -250,6 +288,8 @@ func (r *dvrRecorder) pull(ctx context.Context, user *core.User, f *os.File, rec
 				continue
 			}
 			sessionID, variant, last, lastNew, failures = info.ID, "", -1, now, 0
+			id := info.ID
+			r.session.Store(&id)
 			if prog.bytes > 0 {
 				prog.gaps++
 			}
@@ -280,6 +320,9 @@ func (r *dvrRecorder) pull(ctx context.Context, user *core.User, f *os.File, rec
 		for _, seg := range pl.segments {
 			if seg.n <= last {
 				continue
+			}
+			if last >= 0 && seg.n > last+1 {
+				prog.gaps++
 			}
 			data, err := r.segment(ctx, user, sessionID, seg.n)
 			if err != nil {
@@ -319,6 +362,10 @@ func (r *dvrRecorder) wait(ctx context.Context, d time.Duration, end time.Time) 
 	if left := end.Sub(r.d.s.o.Now()); left < d {
 		d = max(left, 0)
 	}
+	if r.waitFor != nil {
+		r.waitFor(ctx, d)
+		return
+	}
 	t := r.d.s.newTimer(d)
 	defer t.Stop()
 	select {
@@ -330,8 +377,24 @@ func (r *dvrRecorder) wait(ctx context.Context, d time.Duration, end time.Time) 
 // finish renames the file and closes the job.
 func (r *dvrRecorder) finish(ctx context.Context, rec dvr.Recording, prog dvrProgress) {
 	log := r.d.s.logger().With("dvrJob", r.job.ID)
+	dir := r.d.settings().Dir
+	if !dvrInside(dir, rec.Path) {
+		r.fail(ctx, "the file is outside the recordings folder")
+		return
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		r.fail(ctx, "cannot open the recordings folder")
+		return
+	}
+	defer root.Close()
+	rel, err := filepath.Rel(dir, rec.Path)
+	if err != nil {
+		r.fail(ctx, "cannot find the recording file")
+		return
+	}
 	if prog.bytes == 0 {
-		_ = os.Remove(rec.Path + dvrPartialSuffix)
+		_ = root.Remove(rel + dvrPartialSuffix)
 		_ = r.d.store.DeleteRecording(ctx, rec.ID)
 		reason := prog.lastErr
 		if reason == "" {
@@ -341,10 +404,12 @@ func (r *dvrRecorder) finish(ctx context.Context, rec dvr.Recording, prog dvrPro
 		r.fail(ctx, reason)
 		return
 	}
-	if err := os.Rename(rec.Path+dvrPartialSuffix, rec.Path); err != nil {
-		log.Warn("dvr rename failed", "error", err)
-		r.fail(ctx, "cannot finish the file: "+err.Error())
-		return
+	if err := root.Rename(rel+dvrPartialSuffix, rel); err != nil {
+		// A restart may find the file already finalized on disk.
+		if info, statErr := root.Lstat(rel); !os.IsNotExist(err) || statErr != nil || !info.Mode().IsRegular() {
+			log.Warn("dvr rename failed", "error", err)
+			return // leave the job for the scheduler to recover
+		}
 	}
 	status, reason := dvr.JobCompleted, ""
 	now := r.d.s.o.Now()
@@ -361,6 +426,7 @@ func (r *dvrRecorder) finish(ctx context.Context, rec dvr.Recording, prog dvrPro
 	rec.Status, rec.SizeBytes, rec.DurationMS, rec.Gaps = status, prog.bytes, prog.duration.Milliseconds(), prog.gaps
 	if err := r.d.store.SaveRecording(ctx, &rec); err != nil {
 		log.Warn("dvr recording save failed", "error", err)
+		return
 	}
 	r.job.Status, r.job.Reason, r.job.RecordingID = status, reason, rec.ID
 	if err := r.d.store.UpdateJob(ctx, &r.job); err != nil {
@@ -381,16 +447,21 @@ func (r *dvrRecorder) finish(ctx context.Context, rec dvr.Recording, prog dvrPro
 // finishInterrupted closes a job left recording by a process that stopped
 // before its window ended, keeping what was written.
 func (r *dvrRecorder) finishInterrupted(ctx context.Context) {
-	rec, err := r.d.store.Recording(ctx, r.job.RecordingID)
+	rec, err := r.d.store.RecordingForJob(ctx, r.job.ID)
 	if err != nil {
 		r.fail(ctx, "the recording was interrupted")
 		return
 	}
 	prog := dvrProgress{bytes: rec.SizeBytes, duration: time.Duration(rec.DurationMS) * time.Millisecond, gaps: rec.Gaps + 1, lastErr: "the server stopped during the recording"}
-	if info, err := os.Stat(rec.Path + dvrPartialSuffix); err == nil {
-		prog.bytes = info.Size()
-	} else {
-		prog.bytes = 0
+	prog.bytes = 0
+	dir := r.d.settings().Dir
+	if dvrSafeParent(dir, rec.Path) {
+		for _, path := range []string{rec.Path + dvrPartialSuffix, rec.Path} {
+			if info, err := os.Lstat(path); err == nil && info.Mode().IsRegular() {
+				prog.bytes = info.Size()
+				break
+			}
+		}
 	}
 	r.finish(ctx, rec, prog)
 }
@@ -424,6 +495,8 @@ func (w *dvrResponse) Write(p []byte) (int, error) {
 }
 
 func (r *dvrRecorder) call(ctx context.Context, path string, serve func(http.ResponseWriter, *http.Request)) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://ether-dvr.invalid"+path, nil)
 	if err != nil {
 		return nil, err

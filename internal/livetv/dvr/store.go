@@ -165,6 +165,7 @@ type JobQuery struct {
 	Statuses    []JobStatus
 	From, Until time.Time
 	Limit       int
+	After       *Job
 }
 
 func (s *Store) Jobs(ctx context.Context, q JobQuery) ([]Job, error) {
@@ -192,6 +193,10 @@ func (s *Store) Jobs(ctx context.Context, q JobQuery) ([]Job, error) {
 	}
 	if !q.Until.IsZero() {
 		where, args = append(where, "start_ms<?"), append(args, q.Until.UnixMilli())
+	}
+	if q.After != nil {
+		where = append(where, "(start_ms,id)>(?,?)")
+		args = append(args, q.After.Programme.Start.UnixMilli(), q.After.ID)
 	}
 	query := `SELECT data FROM livetv_dvr_jobs`
 	if len(where) > 0 {
@@ -239,14 +244,14 @@ func (s *Store) Job(ctx context.Context, id string) (Job, error) {
 
 // InsertJob stores a new job. ID and times are filled in.
 func (s *Store) InsertJob(ctx context.Context, j *Job) error {
-	return insertJob(ctx, s.db, s.now(), j)
+	return insertJob(ctx, s.db, s.now(), j, false)
 }
 
 type execer interface {
 	ExecContext(context.Context, string, ...any) (sql.Result, error)
 }
 
-func insertJob(ctx context.Context, db execer, now time.Time, j *Job) error {
+func insertJob(ctx context.Context, db execer, now time.Time, j *Job, planned bool) error {
 	if j.UserID == 0 || j.Programme.ChannelID == "" || !j.Programme.End.After(j.Programme.Start) {
 		return fmt.Errorf("a job needs an owner, a channel and an airing")
 	}
@@ -265,24 +270,33 @@ func insertJob(ctx context.Context, db execer, now time.Time, j *Job) error {
 	if err != nil {
 		return err
 	}
-	_, err = db.ExecContext(ctx, `INSERT INTO livetv_dvr_jobs(id,user_id,rule_id,match_key,channel_id,start_ms,end_ms,status,data,created_ms,updated_ms) VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
+	q := `INSERT INTO livetv_dvr_jobs(id,user_id,rule_id,match_key,channel_id,start_ms,end_ms,status,data,created_ms,updated_ms) VALUES(?,?,?,?,?,?,?,?,?,?,?)`
+	if planned {
+		q += ` ON CONFLICT DO NOTHING`
+	}
+	_, err = db.ExecContext(ctx, q,
 		j.ID, j.UserID, j.RuleID, j.MatchKey, j.Programme.ChannelID, j.Programme.Start.UnixMilli(), j.Programme.End.UnixMilli(), string(j.Status), string(data), now.UnixMilli(), now.UnixMilli())
 	return err
 }
 
 // UpdateJob replaces a stored job.
 func (s *Store) UpdateJob(ctx context.Context, j *Job) error {
-	return updateJob(ctx, s.db, s.now(), j)
+	return updateJob(ctx, s.db, s.now(), j, false, "")
 }
 
-func updateJob(ctx context.Context, db execer, now time.Time, j *Job) error {
+func updateJob(ctx context.Context, db execer, now time.Time, j *Job, unleased bool, expected JobStatus) error {
 	j.Updated = now.UTC()
 	data, err := json.Marshal(j)
 	if err != nil {
 		return err
 	}
-	res, err := db.ExecContext(ctx, `UPDATE livetv_dvr_jobs SET rule_id=?,match_key=?,channel_id=?,start_ms=?,end_ms=?,status=?,data=?,updated_ms=? WHERE id=?`,
-		j.RuleID, j.MatchKey, j.Programme.ChannelID, j.Programme.Start.UnixMilli(), j.Programme.End.UnixMilli(), string(j.Status), string(data), j.Updated.UnixMilli(), j.ID)
+	q := `UPDATE livetv_dvr_jobs SET rule_id=?,match_key=?,channel_id=?,start_ms=?,end_ms=?,status=?,data=?,updated_ms=? WHERE id=?`
+	args := []any{j.RuleID, j.MatchKey, j.Programme.ChannelID, j.Programme.Start.UnixMilli(), j.Programme.End.UnixMilli(), string(j.Status), string(data), j.Updated.UnixMilli(), j.ID}
+	if unleased {
+		q += ` AND status=? AND NOT EXISTS (SELECT 1 FROM livetv_dvr_leases WHERE job_id=livetv_dvr_jobs.id AND until_ms>?)`
+		args = append(args, expected, now.UnixMilli())
+	}
+	res, err := db.ExecContext(ctx, q, args...)
 	if err != nil {
 		return err
 	}
@@ -305,14 +319,14 @@ func (s *Store) ScheduleOnce(ctx context.Context, userID int64, p Programme, pre
 	if !p.End.After(s.now()) {
 		return Job{}, fmt.Errorf("the programme has ended")
 	}
-	existing, err := s.Jobs(ctx, JobQuery{UserID: userID, ChannelID: p.ChannelID, From: p.Start, Until: p.End})
-	if err != nil {
-		return Job{}, err
+	var activeID string
+	err = s.db.QueryRowContext(ctx, `SELECT id FROM livetv_dvr_jobs WHERE user_id=? AND channel_id=? AND start_ms=?
+AND status IN ('scheduled','conflict','recording') LIMIT 1`, userID, p.ChannelID, p.Start.UnixMilli()).Scan(&activeID)
+	if err == nil {
+		return s.Job(ctx, activeID)
 	}
-	for _, j := range existing {
-		if j.Programme.Start.Equal(p.Start) && !j.Status.Final() {
-			return j, nil
-		}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return Job{}, err
 	}
 	j := Job{UserID: userID, Programme: p, MatchKey: EpisodeKey(p), PrePad: prePad, PostPad: postPad, Priority: priority}
 	if err := s.InsertJob(ctx, &j); err != nil {
@@ -329,6 +343,7 @@ func (s *Store) CancelJob(ctx context.Context, id string) (Job, error) {
 	if err != nil {
 		return Job{}, err
 	}
+	previous := j.Status
 	switch {
 	case j.Status == JobRecording:
 		return j, ErrRunning
@@ -340,26 +355,18 @@ func (s *Store) CancelJob(ctx context.Context, id string) (Job, error) {
 		j.Status = JobSkipped
 	}
 	j.Reason = "cancelled"
-	return j, s.UpdateJob(ctx, &j)
-}
-
-// RecordedKeys is the set of episode keys a user has complete recordings
-// of, for rules that skip episodes already recorded.
-func (s *Store) RecordedKeys(ctx context.Context, userID int64) (map[string]bool, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT match_key FROM livetv_dvr_recordings WHERE user_id=? AND status=?`, userID, string(JobCompleted))
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := map[string]bool{}
-	for rows.Next() {
-		var key string
-		if err := rows.Scan(&key); err != nil {
-			return nil, err
+	err = updateJob(ctx, s.db, s.now(), &j, true, previous)
+	if errors.Is(err, core.ErrNotFound) {
+		current, e := s.Job(ctx, id)
+		if e != nil {
+			return Job{}, e
 		}
-		out[key] = true
+		if current.Status.Pending() || current.Status == JobRecording {
+			return current, ErrRunning
+		}
+		return current, nil
 	}
-	return out, rows.Err()
+	return j, err
 }
 
 func boolInt(b bool) int {

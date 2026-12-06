@@ -95,6 +95,7 @@ func Expand(now time.Time, loc *time.Location, rules []Rule, guide []Programme, 
 	for _, list := range byChannel {
 		sort.Slice(list, func(i, j int) bool { return list[i].Start.Before(list[j].Start) })
 	}
+	index := indexGuide(rules, guide, now, horizon)
 	covered := func(channel string, start, end time.Time) bool {
 		for _, p := range byChannel[channel] {
 			if p.Start.Before(end) && p.End.After(start) {
@@ -125,35 +126,35 @@ func Expand(now time.Time, loc *time.Location, rules []Rule, guide []Programme, 
 		}
 		chosen := map[string]Programme{}
 		var keys []string
-		for _, list := range byChannel {
-			for _, p := range list {
-				if !p.End.After(now) || !p.Start.Before(horizon) || !rule.Matches(p, loc) {
-					continue
-				}
-				key := EpisodeKey(p)
-				prev, seen := chosen[key]
-				switch {
-				case !seen:
-					keys = append(keys, key)
-					chosen[key] = p
-				case prev.Start.Before(now) && !p.Start.Before(now):
-					// A full later airing beats one already in progress.
-					chosen[key] = p
-				case !p.Start.Before(now) && p.Start.Before(prev.Start):
-					chosen[key] = p
-				}
+		for _, i := range index.candidates(rule) {
+			p := guide[i]
+			if !rule.Matches(p, loc) || rule.NewOnly && !p.Premiere {
+				continue
+			}
+			key := EpisodeKey(p)
+			prev, seen := chosen[key]
+			switch {
+			case !seen:
+				keys = append(keys, key)
+				chosen[key] = p
+			case prev.Start.Before(now) && !p.Start.Before(now):
+				// A full later airing beats one already in progress.
+				chosen[key] = p
+			case p.Start.Before(prev.Start) && (p.Start.Before(now) == prev.Start.Before(now)):
+				chosen[key] = p
 			}
 		}
 		sort.Strings(keys)
+		byKey := map[string][]int{}
+		for _, i := range own {
+			byKey[jobs[i].MatchKey] = append(byKey[jobs[i].MatchKey], i)
+		}
 		claimed := map[int]bool{}
 		for _, key := range keys {
 			p := chosen[key]
-			if rule.NewOnly && !p.Premiere {
-				continue
-			}
 			at := -1
-			for _, i := range own {
-				if jobs[i].MatchKey == key && !claimed[i] && (at < 0 || jobs[at].Status.Final() && !jobs[i].Status.Final()) {
+			for _, i := range byKey[key] {
+				if !claimed[i] && (at < 0 || jobs[at].Status.Final() && !jobs[i].Status.Final()) {
 					at = i
 				}
 			}
@@ -280,4 +281,62 @@ func absDuration(d time.Duration) time.Duration {
 		return -d
 	}
 	return d
+}
+
+// Unrestricted rules share one index of the bounded guide window. Keywords
+// index their first word and still verify the full phrase in Matches.
+type guideIndex struct {
+	channels, series, titles, guids, keywords map[string][]int
+}
+
+func indexGuide(rules []Rule, guide []Programme, now, horizon time.Time) guideIndex {
+	index := guideIndex{map[string][]int{}, map[string][]int{}, map[string][]int{}, map[string][]int{}, map[string][]int{}}
+	words := map[string]bool{}
+	for _, rule := range rules {
+		if rule.Enabled && rule.ChannelID == "" && rule.Kind == RuleKeyword {
+			word, _, _ := strings.Cut(NormTitle(rule.Keyword), " ")
+			words[word] = true
+		}
+	}
+	for i, p := range guide {
+		if !p.End.After(p.Start) || !p.End.After(now) || !p.Start.Before(horizon) {
+			continue
+		}
+		index.channels[p.ChannelID] = append(index.channels[p.ChannelID], i)
+		title, show := NormTitle(p.Title), NormTitle(p.Show())
+		index.titles[title] = append(index.titles[title], i)
+		index.series[show] = append(index.series[show], i)
+		if p.ShowGUID != "" {
+			index.guids[p.ShowGUID] = append(index.guids[p.ShowGUID], i)
+		}
+		if len(words) != 0 {
+			for word := range strings.FieldsSeq(NormTitle(p.Title + " " + p.EpisodeTitle + " " + p.Summary)) {
+				matches := index.keywords[word]
+				if words[word] && (len(matches) == 0 || matches[len(matches)-1] != i) {
+					index.keywords[word] = append(matches, i)
+				}
+			}
+		}
+	}
+	return index
+}
+
+func (i guideIndex) candidates(rule Rule) []int {
+	if rule.ChannelID != "" {
+		return i.channels[rule.ChannelID]
+	}
+	switch rule.Kind {
+	case RuleKeyword:
+		word, _, _ := strings.Cut(NormTitle(rule.Keyword), " ")
+		return i.keywords[word]
+	case RuleMovie:
+		return i.titles[NormTitle(rule.Title)]
+	default:
+		title := i.series[NormTitle(rule.Title)]
+		if rule.ShowGUID == "" {
+			return title
+		}
+		out := append([]int(nil), title...)
+		return append(out, i.guids[rule.ShowGUID]...)
+	}
 }

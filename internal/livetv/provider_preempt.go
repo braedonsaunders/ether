@@ -21,7 +21,16 @@ func (s *Service) withProviderCapacity(ctx context.Context, c Channel, src Strea
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
+	if ctx.Value(dvrTuneKey{}) != nil {
+		return err
+	}
 	account := providerSourceID(c, src)
+	if s.recorder != nil && s.recorder.yieldSession(ctx, 0, map[string]bool{account: true}) {
+		s.preemptIdleProvider(account, c.ID)
+		if err = admit(ctx); !errors.Is(err, ErrProviderBusy) {
+			return err
+		}
+	}
 	entry, lookupErr := s.sourceEntry(ctx, account)
 	if lookupErr == nil && entry.slotWait > 0 {
 		err = s.providerWait.wait(ctx, account, entry.slotWait, err, admit)

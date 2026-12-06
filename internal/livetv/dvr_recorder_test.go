@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -38,10 +39,19 @@ func (f *growingLiveRelay) ServeSegment(w http.ResponseWriter, r *http.Request, 
 }
 func (f *growingLiveRelay) Close() error { return nil }
 
+func dvrTestClock() (func() time.Time, func(context.Context, time.Duration)) {
+	var elapsed atomic.Int64
+	base := time.Date(2026, 11, 27, 21, 0, 0, 0, time.UTC)
+	return func() time.Time { return base.Add(time.Duration(elapsed.Load())) },
+		func(_ context.Context, delay time.Duration) { elapsed.Add(int64(delay)) }
+}
+
 func TestDVRRecorderWritesSessionSegments(t *testing.T) {
+	nowFn, wait := dvrTestClock()
 	dir := t.TempDir()
 	owner := &core.User{ID: 1, IsOwner: true}
 	s := testService(t, Options{
+		Now:       nowFn,
 		DVR:       func() DVRSettings { return DVRSettings{Dir: dir} },
 		InputUser: func(context.Context) (*core.User, error) { return owner, nil },
 	})
@@ -65,12 +75,12 @@ func TestDVRRecorderWritesSessionSegments(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	now := time.Now()
+	now := nowFn()
 	p := dvr.Programme{ID: "c-1", ChannelID: c.ID, Start: now.Add(-time.Second), End: now.Add(6 * time.Second), Title: "Evening News", EpisodeTitle: "Friday"}
 	// Saving a channel starts the service's own recorder loop. The job is
 	// marked active first so only this test's recorder runs it.
 	job := dvr.Job{ID: "job-under-test", UserID: owner.ID, Programme: p}
-	rec := &dvrRecorder{d: s.recorder, job: job}
+	rec := &dvrRecorder{d: s.recorder, job: job, waitFor: wait}
 	s.recorder.mu.Lock()
 	s.recorder.active[job.ID] = rec
 	s.recorder.mu.Unlock()
@@ -119,20 +129,23 @@ func TestDVRRecorderWritesSessionSegments(t *testing.T) {
 }
 
 func TestDVRRecorderFailsWithoutMedia(t *testing.T) {
+	nowFn, wait := dvrTestClock()
+	dir := t.TempDir()
 	owner := &core.User{ID: 1, IsOwner: true}
 	s := testService(t, Options{
-		DVR:       func() DVRSettings { return DVRSettings{Dir: t.TempDir()} },
+		Now:       nowFn,
+		DVR:       func() DVRSettings { return DVRSettings{Dir: dir} },
 		InputUser: func(context.Context) (*core.User, error) { return owner, nil },
 	})
 	s.recorder.tune = func(context.Context, *core.User, string, core.ClientCaps, string) (SessionInfo, error) {
 		return SessionInfo{}, core.ErrNotAvailable
 	}
-	now := time.Now()
+	now := nowFn()
 	job, err := s.recorder.store.ScheduleOnce(t.Context(), owner.ID, dvr.Programme{ID: "x", ChannelID: "c", Start: now, End: now.Add(1500 * time.Millisecond), Title: "Nothing"}, 0, 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	(&dvrRecorder{d: s.recorder, job: job}).run(t.Context())
+	(&dvrRecorder{d: s.recorder, job: job, waitFor: wait}).run(t.Context())
 	got, _ := s.recorder.store.Job(t.Context(), job.ID)
 	if got.Status != dvr.JobFailed || !strings.Contains(got.Reason, "tuning failed") {
 		t.Fatalf("job = %+v", got)
@@ -173,57 +186,6 @@ func TestDVRNames(t *testing.T) {
 	dir := t.TempDir()
 	if !dvrInside(dir, filepath.Join(dir, "TV", "a.ts")) || dvrInside(dir, filepath.Join(dir, "..", "a.ts")) || dvrInside(dir, dir) {
 		t.Fatal("dvrInside")
-	}
-	first := filepath.Join(dir, "a.ts")
-	if err := os.WriteFile(first, nil, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	got, f, err := dvrReservePath(first)
-	if err != nil || got != filepath.Join(dir, "a (2).ts") {
-		t.Fatalf("reserve = %q, %v", got, err)
-	}
-	f.Close()
-}
-
-// Recordings that start together with the same name each get their own
-// file: the partial is claimed with O_EXCL before anything is written.
-func TestDVRReservePathConcurrent(t *testing.T) {
-	dir := t.TempDir()
-	want := filepath.Join(dir, "Show - S01E01.ts")
-	const n = 16
-	var wg sync.WaitGroup
-	paths := make([]string, n)
-	errs := make([]error, n)
-	start := make(chan struct{})
-	for i := 0; i < n; i++ {
-		wg.Add(1)
-		go func(i int) {
-			defer wg.Done()
-			<-start
-			p, f, err := dvrReservePath(want)
-			paths[i], errs[i] = p, err
-			if err == nil {
-				f.Close()
-			}
-		}(i)
-	}
-	close(start)
-	wg.Wait()
-	seen := map[string]bool{}
-	for i, p := range paths {
-		if errs[i] != nil {
-			t.Fatalf("reserve %d: %v", i, errs[i])
-		}
-		if seen[p] {
-			t.Fatalf("two recordings reserved %q", p)
-		}
-		seen[p] = true
-		if _, err := os.Stat(p + dvrPartialSuffix); err != nil {
-			t.Fatalf("partial for %q: %v", p, err)
-		}
-	}
-	if !seen[want] {
-		t.Fatalf("nobody got the plain name: %v", paths)
 	}
 }
 
@@ -342,8 +304,7 @@ func TestDVRRecorderOpenResumesAfterRestart(t *testing.T) {
 	}
 	f.Close()
 
-	// The service restarts: the job row remembers its recording.
-	job.RecordingID = rec.ID
+	// The process stopped after opening the file, before the job was updated.
 	again := &dvrRecorder{d: s.recorder, job: job}
 	resumed, f, err := again.open(t.Context())
 	if err != nil {
@@ -368,7 +329,7 @@ func TestDVRRecorderOpenResumesAfterRestart(t *testing.T) {
 
 // A rule that keeps the latest episode expires the older ones; protected
 // and in-progress recordings are never removed, whatever the rule says.
-func TestDVRCleanStorageAppliesRuleRetention(t *testing.T) {
+func TestDVRLatestRuleRetention(t *testing.T) {
 	dir := t.TempDir()
 	s := testService(t, Options{DVR: func() DVRSettings { return DVRSettings{Dir: dir} }})
 	free := int64(1 << 40)
@@ -407,7 +368,7 @@ func TestDVRCleanStorageAppliesRuleRetention(t *testing.T) {
 		}
 		paths[r.name] = path
 	}
-	if _, err := s.recorder.cleanStorage(t.Context(), 0); err != nil {
+	if err := s.recorder.applyRuleRetention(t.Context(), rule); err != nil {
 		t.Fatal(err)
 	}
 	for name, gone := range map[string]bool{"oldest": true, "older": true, "protected": false, "latest": false, "recording": false} {

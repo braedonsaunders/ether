@@ -26,9 +26,11 @@ type dvrJobRequest struct {
 }
 
 type dvrStatus struct {
-	Enabled bool   `json:"enabled"`
-	Dir     string `json:"dir,omitempty"`
-	Active  int    `json:"active"`
+	Available      bool   `json:"available"`
+	Dir            string `json:"dir,omitempty"`
+	Active         int    `json:"active"`
+	PrePadSeconds  int    `json:"prePadSeconds"`
+	PostPadSeconds int    `json:"postPadSeconds"`
 }
 
 func decodeOwnerJSON(r *http.Request, v any) error {
@@ -61,10 +63,16 @@ func (s *Service) dvrRoutes(r chi.Router) {
 		d.mu.Lock()
 		active := len(d.active)
 		d.mu.Unlock()
-		ownerResult(w, dvrStatus{Enabled: true, Dir: d.settings().Dir, Active: active}, nil)
+		settings := d.settings()
+		ownerResult(w, dvrStatus{Available: true, Dir: settings.Dir, Active: active,
+			PrePadSeconds: int(settings.PrePad.Seconds()), PostPadSeconds: int(settings.PostPad.Seconds())}, nil)
 	})
 	r.Get("/dvr/jobs", on(func(w http.ResponseWriter, r *http.Request) {
-		q := dvr.JobQuery{RuleID: r.URL.Query().Get("ruleId"), ChannelID: r.URL.Query().Get("channelId")}
+		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+		if limit <= 0 || limit > 200 {
+			limit = 200
+		}
+		q := dvr.JobQuery{Limit: limit, RuleID: r.URL.Query().Get("ruleId"), ChannelID: r.URL.Query().Get("channelId")}
 		for _, st := range strings.Split(r.URL.Query().Get("status"), ",") {
 			if st = strings.TrimSpace(st); st != "" {
 				q.Statuses = append(q.Statuses, dvr.JobStatus(st))
@@ -72,6 +80,14 @@ func (s *Service) dvrRoutes(r chi.Router) {
 		}
 		if r.URL.Query().Get("upcoming") == "1" {
 			q.From = s.o.Now()
+		}
+		if after := r.URL.Query().Get("after"); after != "" {
+			job, err := d.store.Job(r.Context(), after)
+			if err != nil {
+				ownerResult(w, nil, err)
+				return
+			}
+			q.After = &job
 		}
 		jobs, err := d.store.Jobs(r.Context(), q)
 		ownerResult(w, jobs, err)
@@ -106,7 +122,7 @@ func (s *Service) dvrRoutes(r chi.Router) {
 		ownerResult(w, rules, err)
 	}))
 	r.Post("/dvr/rules", on(func(w http.ResponseWriter, r *http.Request) {
-		var rule dvr.Rule
+		rule := dvr.Rule{SlotMinute: -1, Enabled: true, PrePad: d.settings().PrePad, PostPad: d.settings().PostPad}
 		if err := decodeOwnerJSON(r, &rule); err != nil {
 			ownerResult(w, nil, err)
 			return
@@ -117,7 +133,6 @@ func (s *Service) dvrRoutes(r chi.Router) {
 			return
 		}
 		rule.ID, rule.UserID = "", owner.ID
-		s.dvrRuleDefaults(&rule)
 		err = d.store.SaveRule(r.Context(), &rule)
 		if err == nil {
 			d.Replan()
@@ -161,12 +176,14 @@ func (s *Service) dvrRoutes(r chi.Router) {
 		ownerResult(w, page, err)
 	}))
 	r.Delete("/dvr/recordings/{id}", on(func(w http.ResponseWriter, r *http.Request) {
+		d.storageMu.Lock()
+		defer d.storageMu.Unlock()
 		rec, err := d.store.Recording(r.Context(), chi.URLParam(r, "id"))
 		if err == nil && rec.Status == dvr.JobRecording {
 			err = fmt.Errorf("stop the recording before deleting it")
 		}
 		if err == nil {
-			err = d.removeRecording(r.Context(), d.settings().Dir, rec, "deleted by the owner")
+			err = d.removeRecording(r.Context(), d.settings().Dir, rec, "deleted by the owner", true)
 			if errors.Is(err, os.ErrPermission) {
 				err = fmt.Errorf("the file is outside the recordings folder")
 			}
@@ -181,10 +198,11 @@ func (s *Service) dvrRoutes(r chi.Router) {
 			ownerResult(w, nil, err)
 			return
 		}
+		d.storageMu.Lock()
+		defer d.storageMu.Unlock()
 		rec, err := d.store.Recording(r.Context(), chi.URLParam(r, "id"))
 		if err == nil && req.Protect != nil {
-			rec.Protect = *req.Protect
-			err = d.store.SaveRecording(r.Context(), &rec)
+			rec, err = d.store.ProtectRecording(r.Context(), rec.ID, *req.Protect)
 		}
 		ownerResult(w, rec, err)
 	}))
@@ -204,27 +222,16 @@ func (s *Service) dvrRoutes(r chi.Router) {
 	}))
 }
 
-// dvrRuleDefaults gives a new rule the server's default padding and an
-// any-time slot when the request left them out.
-func (s *Service) dvrRuleDefaults(rule *dvr.Rule) {
-	set := s.recorder.settings()
-	if rule.PrePad == 0 {
-		rule.PrePad = set.PrePad
-	}
-	if rule.PostPad == 0 {
-		rule.PostPad = set.PostPad
-	}
-	if rule.SlotMinute == 0 && rule.Weekdays == 0 {
-		rule.SlotMinute = -1
-	}
-}
-
 const dvrMaxInstantMinutes = 12 * 60
 
 func (s *Service) dvrScheduleOnce(r *http.Request, owner *core.User, req dvrJobRequest) (dvr.Job, error) {
 	ctx := r.Context()
 	set := s.recorder.settings()
 	pre, post := set.PrePad, set.PostPad
+	if req.PrePadSeconds != nil && (*req.PrePadSeconds < 0 || *req.PrePadSeconds > 10800) ||
+		req.PostPadSeconds != nil && (*req.PostPadSeconds < 0 || *req.PostPadSeconds > 10800) {
+		return dvr.Job{}, fmt.Errorf("recording padding must be between 0 and 10800 seconds")
+	}
 	if req.PrePadSeconds != nil {
 		pre = time.Duration(*req.PrePadSeconds) * time.Second
 	}
@@ -273,14 +280,30 @@ func (s *Service) dvrScheduleOnce(r *http.Request, owner *core.User, req dvrJobR
 
 // dvrFindProgramme looks a guide programme up by ID in the planner's window.
 func (s *Service) dvrFindProgramme(r *http.Request, u *core.User, id string) (dvr.Programme, error) {
-	now := s.o.Now()
-	ps, err := dvrGuide{s}.DVRGuide(r.Context(), u.ID, now.Add(-12*time.Hour), now.Add(dvr.Horizon))
+	cut := strings.LastIndexByte(id, '-')
+	if cut <= 0 {
+		return dvr.Programme{}, core.ErrNotFound
+	}
+	ms, err := strconv.ParseInt(id[cut+1:], 10, 64)
+	if err != nil {
+		return dvr.Programme{}, core.ErrNotFound
+	}
+	start, now := time.UnixMilli(ms), s.o.Now()
+	if start.Before(now.Add(-12*time.Hour)) || !start.Before(now.Add(dvr.Horizon)) {
+		return dvr.Programme{}, core.ErrNotFound
+	}
+	ctx := r.Context()
+	channel, err := s.AllowedChannel(ctx, u, id[:cut])
+	if err != nil {
+		return dvr.Programme{}, err
+	}
+	ps, err := s.GuideForChannels(ctx, u, start, start.Add(time.Second), []string{channel.ID})
 	if err != nil {
 		return dvr.Programme{}, err
 	}
 	for _, p := range ps {
-		if p.ID == id {
-			return p, nil
+		if p.ID == id && p.Item.Slate == "" {
+			return dvrProgramme(p, channel.Name), nil
 		}
 	}
 	return dvr.Programme{}, core.ErrNotFound

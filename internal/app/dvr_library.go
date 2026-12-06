@@ -17,6 +17,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/pluginitems"
 	"github.com/braedonsaunders/ether/internal/plugins"
 	"github.com/braedonsaunders/ether/internal/plugins/adapters"
+	"github.com/braedonsaunders/ether/internal/state"
 )
 
 // Finished Live TV recordings appear as two Ether libraries, Recorded TV
@@ -129,6 +130,7 @@ func (a *App) buildDVRLibrary(ctx context.Context) {
 			}
 		}
 	}
+	a.livetv.SetDVRWatched(l.watched(a.state))
 	a.livetv.SetDVRRecordingsChanged(l.changed)
 	l.changed()
 }
@@ -154,15 +156,16 @@ func (l *dvrLibrary) changed() {
 	}
 	l.running = true
 	l.mu.Unlock()
-	go func() {
+	accepted := l.a.background.start(func(parent context.Context) {
 		for {
-			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-			if err := l.sync(ctx); err != nil {
+			ctx, cancel := context.WithTimeout(parent, 2*time.Minute)
+			more, err := l.sync(ctx)
+			cancel()
+			if err != nil && parent.Err() == nil {
 				l.a.log.Warn("recordings library sync failed", "error", err)
 			}
-			cancel()
 			l.mu.Lock()
-			if !l.again {
+			if parent.Err() != nil || !l.again && !more {
 				l.running = false
 				l.mu.Unlock()
 				return
@@ -170,59 +173,71 @@ func (l *dvrLibrary) changed() {
 			l.again = false
 			l.mu.Unlock()
 		}
-	}()
+	})
+	if !accepted {
+		l.mu.Lock()
+		l.running = false
+		l.mu.Unlock()
+	}
 }
 
-func (l *dvrLibrary) sync(ctx context.Context) error {
-	recs, err := l.store.Recordings(ctx, 0)
+func (l *dvrLibrary) sync(ctx context.Context) (bool, error) {
+	pending, err := l.store.PendingProjection(ctx)
 	if err != nil {
+		return false, err
+	}
+	for _, change := range pending {
+		if err := l.project(ctx, change); err != nil {
+			return false, err
+		}
+		if err := l.store.AckProjection(ctx, change); err != nil {
+			return false, err
+		}
+	}
+	return len(pending) == dvr.ProjectionBatchSize, nil
+}
+
+func (l *dvrLibrary) project(ctx context.Context, change dvr.Projection) error {
+	r := change.Recording
+	kind := dvrTVKind
+	if r.Programme.IsMovie() {
+		kind = dvrMoviesKind
+	}
+	if !change.Deleted {
+		l.registerOnce(ctx)
+	}
+	if _, err := l.items.GetKind(ctx, dvrLibraryPlugin, kind); err != nil {
+		return nil // the owner deleted this library
+	}
+	tv, movies := dvrLibraryItems([]dvr.Recording{r})
+	items := tv
+	if kind == dvrMoviesKind {
+		items = movies
+	}
+	if !change.Deleted {
+		_, err := l.items.UpsertItems(ctx, dvrLibraryPlugin, kind, items)
 		return err
 	}
-	tv, movies := dvrLibraryItems(recs)
-	if len(tv) == 0 && len(movies) == 0 {
-		l.mu.Lock()
-		registered := l.registered
-		l.mu.Unlock()
-		if !registered {
-			return nil // no recordings yet: no libraries yet
-		}
+	if err := l.items.DeleteItems(ctx, dvrLibraryPlugin, kind, []string{"rec-" + r.ID}); err != nil {
+		return err
 	}
-	l.registerOnce(ctx)
-	items := l.items
-	for kind, want := range map[string][]core.KindItem{dvrTVKind: tv, dvrMoviesKind: movies} {
-		if _, err := items.GetKind(ctx, dvrLibraryPlugin, kind); err != nil {
-			continue // the owner deleted this library
+	// Clean up empty seasons and shows, checking for a sibling with an
+	// indexed one-child read before deleting each parent.
+	for i := len(tv) - 2; i >= 0; i-- {
+		id := tv[i].ID
+		ref := core.NewItemRef(dvrLibraryPlugin, kind, id)
+		if _, _, err := l.items.GetByRef(ctx, ref); err != nil {
+			continue
 		}
-		if len(want) > 0 {
-			if _, err := items.UpsertItems(ctx, dvrLibraryPlugin, kind, want); err != nil {
-				return fmt.Errorf("%s: %w", kind, err)
-			}
+		children, err := l.items.Children(ctx, ref, "", 1)
+		if err != nil {
+			return err
 		}
-		keep := make(map[string]bool, len(want))
-		for _, it := range want {
-			keep[it.ID] = true
+		if len(children.Items) != 0 {
+			break
 		}
-		var stale []string
-		cursor := ""
-		for {
-			page, err := items.KindItems(ctx, dvrLibraryPlugin, kind, cursor, 500)
-			if err != nil {
-				return err
-			}
-			for _, it := range page.Items {
-				if !keep[it.ID] {
-					stale = append(stale, it.ID)
-				}
-			}
-			if page.NextCursor == "" || page.NextCursor == cursor {
-				break
-			}
-			cursor = page.NextCursor
-		}
-		if len(stale) > 0 {
-			if err := items.DeleteItems(ctx, dvrLibraryPlugin, kind, stale); err != nil {
-				return err
-			}
+		if err := l.items.DeleteItems(ctx, dvrLibraryPlugin, kind, []string{id}); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -301,4 +316,21 @@ func dvrResolve(_ context.Context, item core.KindItem) ([]core.PlayableSource, e
 		return nil, core.ErrSourceUnavailable
 	}
 	return []core.PlayableSource{{ID: "recording", Label: "Recording", Pattern: "file", Path: h.Path, MIME: "video/mp2t", Size: info.Size(), DurationSec: h.DurationSec}}, nil
+}
+
+func (l *dvrLibrary) watched(state *state.State) func(dvr.Recording) (bool, time.Time) {
+	return func(r dvr.Recording) (bool, time.Time) {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		kind := dvrTVKind
+		if r.Programme.IsMovie() {
+			kind = dvrMoviesKind
+		}
+		item, _, err := l.items.GetByExternal(ctx, dvrLibraryPlugin, kind, "rec-"+r.ID)
+		if err != nil || state == nil {
+			return false, time.Time{}
+		}
+		watch, err := state.Get(ctx, r.UserID, item.Key)
+		return err == nil && watch.ViewCount > 0, watch.LastViewedAt
+	}
 }

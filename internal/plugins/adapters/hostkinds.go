@@ -7,7 +7,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/kindstream"
@@ -30,18 +29,16 @@ type HostKind struct {
 	Resolve func(context.Context, core.KindItem) ([]core.PlayableSource, error)
 }
 
-var hostKinds = struct {
-	mu sync.RWMutex
-	m  map[string]*HostKind
-}{m: map[string]*HostKind{}}
-
 func hostKindKey(pluginID, kindKey string) string { return pluginID + "\x00" + kindKey }
 
-// lookupHostKind returns the registered host kind, or nil.
-func lookupHostKind(pluginID, kindKey string) *HostKind {
-	hostKinds.mu.RLock()
-	defer hostKinds.mu.RUnlock()
-	return hostKinds.m[hostKindKey(pluginID, kindKey)]
+// lookupHostKind resolves only host kinds installed in this app instance.
+func (c *KindCatalog) lookupHostKind(pluginID, kindKey string) *HostKind {
+	if c == nil {
+		return nil
+	}
+	c.hostKindsMu.RLock()
+	defer c.hostKindsMu.RUnlock()
+	return c.hostKinds[hostKindKey(pluginID, kindKey)]
 }
 
 // RegisterHostKind creates (or reconciles) the kind's library and record
@@ -58,10 +55,12 @@ func (c *KindCatalog) RegisterHostKind(ctx context.Context, hk HostKind) (core.L
 			return core.Library{}, fmt.Errorf("adapters: %s is an installed plugin", hk.PluginID)
 		}
 	}
-	copy := hk
-	hostKinds.mu.Lock()
-	hostKinds.m[hostKindKey(hk.PluginID, hk.Kind.Key)] = &copy
-	hostKinds.mu.Unlock()
+	c.hostKindsMu.Lock()
+	if c.hostKinds == nil {
+		c.hostKinds = make(map[string]*HostKind)
+	}
+	c.hostKinds[hostKindKey(hk.PluginID, hk.Kind.Key)] = &hk
+	c.hostKindsMu.Unlock()
 
 	presInput := kindPresentationInput(hk.Kind)
 	initial := libraries.ResolveKindPresentations(presInput, core.PresentationOverrides{})

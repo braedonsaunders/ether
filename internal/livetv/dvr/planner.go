@@ -2,9 +2,13 @@ package dvr
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 	"sort"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/core"
 )
 
 // Guide supplies the airings one user may record: the channels they can
@@ -72,19 +76,49 @@ func (p *Planner) Run(ctx context.Context) (Plan, error) {
 }
 
 func (p *Planner) runUser(ctx context.Context, now time.Time, userID int64, rules []Rule) (Plan, error) {
-	guide, err := p.Guide.DVRGuide(ctx, userID, now.Add(-12*time.Hour), now.Add(Horizon))
+	from, until := now.Add(-12*time.Hour), now.Add(Horizon)
+	jobs, err := p.Store.Jobs(ctx, JobQuery{UserID: userID, From: now.Add(-lookback), Until: until})
 	if err != nil {
 		return Plan{}, err
 	}
-	jobs, err := p.Store.Jobs(ctx, JobQuery{UserID: userID, From: now.Add(-lookback)})
+	var guide []Programme
+	if scoped, ok := p.Guide.(interface {
+		DVRGuideForChannels(context.Context, int64, time.Time, time.Time, []string) ([]Programme, error)
+	}); ok {
+		ids := planChannels(rules, jobs)
+		if ids == nil || len(ids) > 0 {
+			guide, err = scoped.DVRGuideForChannels(ctx, userID, from, until, ids)
+		}
+	} else {
+		guide, err = p.Guide.DVRGuide(ctx, userID, from, until)
+	}
 	if err != nil {
 		return Plan{}, err
 	}
-	recorded, err := p.Store.RecordedKeys(ctx, userID)
-	if err != nil {
-		return Plan{}, err
+	plan := Expand(now, p.Location, rules, guide, jobs, nil)
+	recordAgain := make(map[string]bool, len(rules))
+	for _, rule := range rules {
+		recordAgain[rule.ID] = rule.RecordAgain
 	}
-	plan := Expand(now, p.Location, rules, guide, jobs, recorded)
+	recorded := make(map[string]bool)
+	inserts := plan.Insert[:0]
+	for _, job := range plan.Insert {
+		if !recordAgain[job.RuleID] && !isAiringKey(job.MatchKey) {
+			found, checked := recorded[job.MatchKey]
+			if !checked {
+				found, err = p.Store.HasRecording(ctx, userID, job.MatchKey)
+				if err != nil {
+					return Plan{}, err
+				}
+				recorded[job.MatchKey] = found
+			}
+			if found {
+				continue
+			}
+		}
+		inserts = append(inserts, job)
+	}
+	plan.Insert = inserts
 	if plan.Empty() {
 		return plan, nil
 	}
@@ -101,7 +135,7 @@ func (s *Store) apply(ctx context.Context, now time.Time, plan *Plan) error {
 	}
 	defer tx.Rollback()
 	for i := range plan.Insert {
-		if err := insertJob(ctx, tx, now, &plan.Insert[i]); err != nil {
+		if err := insertJob(ctx, tx, now, &plan.Insert[i], true); err != nil {
 			return err
 		}
 	}
@@ -110,12 +144,18 @@ func (s *Store) apply(ctx context.Context, now time.Time, plan *Plan) error {
 		j := &plan.Update[i]
 		var status string
 		if err := tx.QueryRowContext(ctx, `SELECT status FROM livetv_dvr_jobs WHERE id=?`, j.ID).Scan(&status); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				continue
+			}
 			return err
 		}
 		if st := JobStatus(status); !st.Pending() && st != JobSkipped {
 			continue
 		}
-		if err := updateJob(ctx, tx, now, j); err != nil {
+		if err := updateJob(ctx, tx, now, j, true, JobStatus(status)); err != nil {
+			if errors.Is(err, core.ErrNotFound) {
+				continue
+			}
 			return err
 		}
 		kept = append(kept, *j)
@@ -139,4 +179,30 @@ func (s *Store) pendingOneOffUsers(ctx context.Context, now time.Time) ([]int64,
 		out = append(out, u)
 	}
 	return out, rows.Err()
+}
+
+// planChannels returns nil for a rule that can match any channel and an
+// empty slice when no guide data is needed.
+func planChannels(rules []Rule, jobs []Job) []string {
+	channels := map[string]bool{}
+	for _, rule := range rules {
+		if !rule.Enabled {
+			continue
+		}
+		if rule.ChannelID == "" {
+			return nil
+		}
+		channels[rule.ChannelID] = true
+	}
+	for _, job := range jobs {
+		if job.RuleID == "" && job.Status.Pending() {
+			channels[job.Programme.ChannelID] = true
+		}
+	}
+	ids := make([]string, 0, len(channels))
+	for id := range channels {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	return ids
 }
