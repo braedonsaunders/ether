@@ -1381,10 +1381,12 @@ export function createFakeServer(opts: FakeOptions = {}) {
   // ---- Collection evaluation ---------------------------------------------------
 
   function candidates(spec: CollectionSpec): FakeTitle[] {
-    const media = (t: FakeTitle) => spec.mediaType === "mixed" || t.type === spec.mediaType;
+    const scope = spec.contentScope ?? [spec.mediaType];
+    const allowed = (title: FakeTitle) =>
+      scope.some((choice) => matchesCollectionScope(title, choice));
     const out = new Map<string, FakeTitle>();
     for (const s of spec.sources) {
-      for (const t of sourceTitles(s)) if (media(t) || s.kind === "titles") out.set(t.key, t);
+      for (const t of sourceTitles(s)) if (allowed(t)) out.set(t.key, t);
     }
     return [...out.values()];
   }
@@ -2924,6 +2926,17 @@ export function createFakeServer(opts: FakeOptions = {}) {
     },
     sync: { pluginId: "ether.music", kindKey: "recording", generation: 1, items: 18 },
   });
+  function matchesCollectionScope(title: FakeTitle, scope: string): boolean {
+    if (scope === "all" || scope === "mixed" || scope === title.type) return true;
+    if (!scope.startsWith("library:")) return false;
+    const library = mockLibs.find((lib) => `library:${lib.id}` === scope);
+    if (!library || library.source === "plugin" || library.mediaType !== title.type) return false;
+    return !hiddenByRules(
+      title,
+      (library.rules ?? []) as VisibilityGroup[],
+      String(library.visibilityDefault ?? "show"),
+    );
+  }
   const pagesMock = createPagesMock({
     metadataListsAvailable: () =>
       metadataSources().some((source) => source.id === "tmdb" && source.configured),
@@ -2950,6 +2963,7 @@ export function createFakeServer(opts: FakeOptions = {}) {
         }),
     viewers: () => VIEWERS.map((v) => ({ id: v.id, title: v.title })),
     collections: () => state.collections,
+    matchesCollectionScope,
     collectionMembers: (index) => {
       const collection = state.collections[index];
       if (!collection) return [];

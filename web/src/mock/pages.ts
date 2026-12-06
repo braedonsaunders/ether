@@ -26,8 +26,12 @@ interface Deps {
   card: (t: FakeTitle) => TitleCard;
   libraries: () => PageLibrary[];
   viewers: () => { id: number; title: string }[];
-  collections: () => Pick<CollectionSpec, "id" | "name" | "mediaType" | "builtIn" | "sources">[];
+  collections: () => Pick<
+    CollectionSpec,
+    "id" | "name" | "mediaType" | "contentScope" | "builtIn" | "sources"
+  >[];
   collectionMembers: (index: number) => FakeTitle[];
+  matchesCollectionScope: (title: FakeTitle, scope: string) => boolean;
 }
 
 type Json = { status: number; body: unknown };
@@ -727,6 +731,8 @@ export function createPagesMock(deps: Deps) {
         name: c.name,
         count: 24,
         mediaType: c.mediaType ?? "movie",
+        contentScope:
+          c.contentScope ?? (c.mediaType === "mixed" ? ["movie", "show"] : [c.mediaType]),
       })),
     };
   }
@@ -1287,7 +1293,7 @@ export function createPagesMock(deps: Deps) {
               date === "added" ? title.addedAt : title.released;
             let titles = members.filter(
               (title) =>
-                (media === "all" || title.type === media) &&
+                deps.matchesCollectionScope(title, media) &&
                 (b.viewer !== KID ||
                   title.contentRating === "G" ||
                   title.contentRating === "PG" ||

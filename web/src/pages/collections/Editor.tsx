@@ -1,3 +1,4 @@
+import { ContentScopePicker, scopeForType } from "./ContentScope";
 import {
   collectionPreviewError,
   collectionStatus,
@@ -683,6 +684,7 @@ export default function CollectionEditor() {
           }
         : {}),
       mediaType: draft.mediaType,
+      contentScope: draft.contentScope ?? scopeForType(draft.mediaType),
       name: spec.name.trim() ? spec.name : draft.name,
       description: spec.description || draft.description,
     });
@@ -879,16 +881,7 @@ export default function CollectionEditor() {
       )}
       {choosingStart && tab === "build" && (
         <div className="mx-auto w-full max-w-3xl space-y-5 p-4 sm:px-6 sm:py-10">
-          <Segmented
-            ariaLabel={t("Media type")}
-            value={spec.mediaType}
-            onChange={(mediaType) => update({ mediaType })}
-            options={[
-              { value: "movie", label: t("Movies") },
-              { value: "show", label: t("TV shows") },
-              { value: "mixed", label: t("Both") },
-            ]}
-          />
+          <ContentScopePicker spec={spec} onChange={update} />
           <div className="grid gap-3 sm:grid-cols-2">
             <Button
               variant="default"
@@ -1276,6 +1269,7 @@ export default function CollectionEditor() {
       <DescribeDialog
         open={describeOpen}
         initialMedia={spec.mediaType}
+        initialScope={spec.contentScope}
         initialPrompt={describePrompt ?? undefined}
         onClose={() => {
           setDescribeOpen(false);

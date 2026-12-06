@@ -1,3 +1,4 @@
+import { useCollectionLibraries } from "../collections/ContentScope";
 // The one row drawer (design §2.6): "+" opens it at "What fills this row?",
 // picking a source turns it into that row's settings, and clicking a row
 // opens the same drawer to edit it. Every change goes straight into the page
@@ -225,14 +226,15 @@ interface PickEntry {
   /** Rows of exactly this entry (this collection, this shelf) in the draft. */
   used: number;
   existingPosition?: number;
-  mediaType?: string;
+  collectionScope?: string[];
 }
 
 function entriesFor(
   sources: PageSource[],
   rows: PageRow[] | undefined,
   libraryNames: Map<number, string>,
-  collectionMediaTypes?: Map<string, string>,
+  collectionScopes?: Map<string, string[] | undefined>,
+  scopeNames?: Map<string, string>,
   specs?: ReadonlyMap<string | undefined, CollectionSpec>,
   rowPositions?: ReadonlyMap<string, number>,
 ): PickEntry[] {
@@ -259,23 +261,21 @@ function entriesFor(
           ? (r.label.split(" › ", 2) as [string, string])
           : ["", r.label];
         const sub = s.group === "plugins" ? lib || s.plugin || undefined : undefined;
-        const mediaType = s.kind === "collection" ? collectionMediaTypes?.get(r.value) : undefined;
+        const collectionScope =
+          s.kind === "collection" ? collectionScopes?.get(r.value) : undefined;
         out.push({
           key: `${s.kind}:${r.value}`,
           source: s,
           sub,
-          mediaType,
+          collectionScope,
           terms: `${terms} ${lib} ${collectionSearchTerms(specs?.get(r.value))}`,
           title: humanize(shelf),
           description:
             s.kind === "collection"
-              ? mediaType === "show"
-                ? t("TV shows")
-                : mediaType === "mixed"
-                  ? t("Movies & TV shows")
-                  : mediaType === "movie"
-                    ? t("Movies")
-                    : t("Your collection")
+              ? collectionScope
+                  ?.map((scope) => scopeNames?.get(scope))
+                  .filter(Boolean)
+                  .join(" · ") || t("Your collection")
               : s.kind === "surface"
                 ? t("Drawn by {plugin} in Vela", {
                     plugin: s.plugin ?? r.label.split(" · ")[0] ?? t("a plugin"),
@@ -434,20 +434,21 @@ function SourcePicker({
   libraries: PageLibrary[];
 }) {
   const [q, setQ] = useState("");
-  const [collectionMedia, setCollectionMedia] = useState<"all" | "movie" | "show">("all");
+  const [collectionMedia, setCollectionMedia] = useState("all");
   const { locale } = useLocale();
-  const collectionMediaTypes = useMemo(
-    () => new Map((collections ?? []).map((c) => [c.id, c.mediaType ?? ""])),
-    [collections],
-  );
+  const scopeLibraries = useCollectionLibraries();
   const groups = useMemo(() => {
     const needle = q.trim().toLowerCase();
     const names = new Map(libraries.map((l) => [l.id, l.name]));
+    const scopes = new Map((collections ?? []).map((c) => [c.id, c.contentScope]));
+    const scopeNames = new Map(scopeLibraries.map((l) => [l.value, l.label]));
+    scopeNames.set("all", t("All"));
     const entries = entriesFor(
       sources ?? [],
       rows,
       names,
-      collectionMediaTypes,
+      scopes,
+      scopeNames,
       specs,
       rowPositions,
     ).filter((e) => {
@@ -479,11 +480,23 @@ function SourcePicker({
           g === "plugins"
             ? [...items].sort((a, b) => (a.sub ?? "").localeCompare(b.sub ?? ""))
             : g === "collections" && collectionMedia !== "all"
-              ? items.filter((item) =>
-                  collectionMedia === "movie"
-                    ? !item.mediaType || item.mediaType === "movie" || item.mediaType === "mixed"
-                    : item.mediaType === "show" || item.mediaType === "mixed",
-                )
+              ? items.filter((item) => {
+                  if (!item.collectionScope) return true;
+                  const selected = scopeLibraries.find(
+                    (library) => library.value === collectionMedia,
+                  );
+                  return item.collectionScope.some(
+                    (entry) =>
+                      entry === "all" ||
+                      entry === collectionMedia ||
+                      entry === selected?.mediaType ||
+                      (selected?.value === selected?.mediaType &&
+                        scopeLibraries.some(
+                          (library) =>
+                            library.value === entry && library.mediaType === collectionMedia,
+                        )),
+                  );
+                })
               : items,
       }))
       .map((group) =>
@@ -503,7 +516,8 @@ function SourcePicker({
     locale,
     rows,
     libraries,
-    collectionMediaTypes,
+    collections,
+    scopeLibraries,
     collectionMedia,
     specs,
     rowPositions,
@@ -564,17 +578,12 @@ function SourcePicker({
               <h4 className="text-xs font-semibold uppercase tracking-wider text-fg-subtle">
                 {g.label}
               </h4>
-              {g.group === "collections" && collectionMediaTypes.size > 0 ? (
-                <Segmented
-                  size="sm"
+              {g.group === "collections" && scopeLibraries.length > 0 ? (
+                <ToolbarPicker
                   ariaLabel={t("Filter collections by media type")}
                   value={collectionMedia}
                   onChange={setCollectionMedia}
-                  options={[
-                    { value: "all", label: t("All") },
-                    { value: "movie", label: t("Movies") },
-                    { value: "show", label: t("TV shows") },
-                  ]}
+                  options={[{ value: "all", label: t("All") }, ...scopeLibraries]}
                 />
               ) : null}
             </div>
@@ -1888,17 +1897,13 @@ function VisibilitySection({
   );
 }
 
-function collectionPageSources(): PageSource[] {
+function collectionPageSources(libraries: ReturnType<typeof useCollectionLibraries>): PageSource[] {
   const media: RowParam = {
     key: "media",
     label: t("Titles"),
     type: "choice",
     default: "all",
-    choices: [
-      { value: "all", label: t("Movies and series") },
-      { value: "movie", label: t("Movies") },
-      { value: "show", label: t("Series") },
-    ],
+    choices: [{ value: "all", label: t("All") }, ...libraries],
   };
   return [
     {
@@ -2021,7 +2026,7 @@ function CollectionOpening({
   const [previewing, setPreviewing] = useState(false);
   const page = row.collectionPage;
   const rows = page?.rows ?? [];
-  const sources = collectionPageSources();
+  const sources = collectionPageSources(useCollectionLibraries());
   const update = (rows: CollectionPageRow[]) => onChange({ ...row, collectionPage: { rows } });
   const makeRow = (
     kind: string,

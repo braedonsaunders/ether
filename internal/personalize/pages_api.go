@@ -86,10 +86,11 @@ func (e *Engine) PageSources(ctx context.Context, key core.PageKey) (core.PageSo
 			continue
 		}
 		out.Collections = append(out.Collections, core.CollectionRef{
-			ID:        sp.ID,
-			Name:      sp.Name,
-			Count:     sp.ItemCount,
-			MediaType: sp.MediaType,
+			ID:           sp.ID,
+			Name:         sp.Name,
+			Count:        sp.ItemCount,
+			MediaType:    sp.MediaType,
+			ContentScope: sp.ContentScope,
 		})
 	}
 	for _, s := range e.SourceInfos() {

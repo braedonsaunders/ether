@@ -195,6 +195,7 @@ export interface CollectionSpec {
   name: string;
   description?: string;
   mediaType: "movie" | "show" | "mixed";
+  contentScope?: string[];
   sources: Source[];
   match: "all" | "any";
   rules: Rule[];

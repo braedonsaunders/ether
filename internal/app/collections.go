@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"path/filepath"
 	"strings"
@@ -52,6 +53,7 @@ func (a *App) collectionOptions(cfg config.Config) []collections.Option {
 		collections.WithLLM(chat),
 		collections.WithUserAgent(httpclient.FormatUserAgent(a.opts.Version)),
 		collections.WithOnRebuilt(a.onCollectionRebuilt),
+		collections.WithScopeMembers(a.collectionScopeMembers),
 	}, parityCollectionOptions()...)
 }
 
@@ -102,4 +104,24 @@ func (s collectionMemberArtwork) pluginPoster(ctx context.Context, key core.Rati
 		}
 	}
 	return nil, req, frontend.Image{}, artwork.ErrNotFound
+}
+
+func (a *App) collectionScopeMembers(ctx context.Context, id core.LibraryID, keys []core.RatingKey) (map[core.RatingKey]bool, error) {
+	if a.libraries == nil {
+		return nil, core.ErrNotAvailable
+	}
+	lib, err := a.libraries.Get(ctx, id)
+	if errors.Is(err, core.ErrNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if lib.Source != core.LibraryCatalog && lib.Source != core.LibraryCollection {
+		return nil, nil
+	}
+	if lib.Source == core.LibraryCollection && lib.CollectionID <= 0 {
+		return nil, nil
+	}
+	return a.catalog.TitlesInFilter(core.WithoutCatalogViewer(ctx), libraryScopeFilter(lib, core.Filter{}), keys)
 }

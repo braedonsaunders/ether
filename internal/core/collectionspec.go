@@ -2,6 +2,9 @@ package core
 
 import (
 	"encoding/json"
+	"slices"
+	"strconv"
+	"strings"
 	"time"
 )
 
@@ -9,14 +12,16 @@ import (
 // Sources, filtered by Rules, sorted and limited. A collection is content
 // only; any Recommendations page can show it as a row.
 type CollectionSpec struct {
-	ID          string             `json:"id,omitempty"` // server-assigned
-	Name        string             `json:"name"`
-	Description string             `json:"description,omitempty"`
-	MediaType   string             `json:"mediaType"` // "movie" | "show" | "mixed"
-	Sources     []CollectionSource `json:"sources"`
-	Match       string             `json:"match"` // "all" | "any"
-	Rules       []CollectionRule   `json:"rules"`
-	Exclude     []CollectionRule   `json:"exclude"`
+	ID          string `json:"id,omitempty"` // server-assigned
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
+	MediaType   string `json:"mediaType"` // "movie" | "show" | "mixed"
+	// ContentScope selects a union of catalogue types or exact libraries.
+	ContentScope []string           `json:"contentScope,omitempty"`
+	Sources      []CollectionSource `json:"sources"`
+	Match        string             `json:"match"` // "all" | "any"
+	Rules        []CollectionRule   `json:"rules"`
+	Exclude      []CollectionRule   `json:"exclude"`
 	// Sort: popularity | rating | released | title | added | random | personal | source.
 	RankedTop10 bool              `json:"rankedTop10,omitempty"`
 	Sort        string            `json:"sort"`
@@ -163,4 +168,37 @@ type LookupResult struct {
 	Name      string `json:"name"`
 	Subtitle  string `json:"subtitle,omitempty"`
 	ImagePath string `json:"imagePath,omitempty"` // TMDB image path
+}
+
+// ParseCollectionLibraryScope recognizes an exact library selector.
+func ParseCollectionLibraryScope(scope string) (LibraryID, bool) {
+	raw, ok := strings.CutPrefix(scope, "library:")
+	if !ok {
+		return 0, false
+	}
+	id, err := strconv.ParseInt(raw, 10, 64)
+	return LibraryID(id), err == nil && id > 0 && strconv.FormatInt(id, 10) == raw
+}
+
+// ContainsLibrary reports whether a collection's declared scope includes a
+// library in a console tab. Type-wide selections include custom libraries
+// of that type. Published tabs also check actual viewer-visible membership.
+func (s CollectionSpec) ContainsLibrary(library Library) bool {
+	if library.Source == LibraryPlugin {
+		return false
+	}
+	if len(s.ContentScope) == 0 || IsBuiltinLibrary(library.ID) {
+		return s.MediaType == "" || s.MediaType == "mixed" || s.MediaType == string(library.MediaType)
+	}
+	return slices.Contains(s.ContentScope, "all") ||
+		slices.Contains(s.ContentScope, string(library.MediaType)) ||
+		slices.Contains(s.ContentScope, "library:"+strconv.FormatInt(int64(library.ID), 10))
+}
+
+// HasLibraryScope reports whether the spec requires exact library membership.
+func (s CollectionSpec) HasLibraryScope() bool {
+	return slices.ContainsFunc(s.ContentScope, func(scope string) bool {
+		_, ok := ParseCollectionLibraryScope(scope)
+		return ok
+	})
 }

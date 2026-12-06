@@ -111,8 +111,9 @@ type TurnContext struct {
 	Draft json.RawMessage `json:"draft,omitempty"`
 	// MediaType is the kind of titles the owner picked on pages that ask
 	// (movie, show or mixed); empty elsewhere.
-	MediaType string `json:"mediaType,omitempty"`
-	Record    *struct {
+	MediaType    string   `json:"mediaType,omitempty"`
+	ContentScope []string `json:"contentScope,omitempty"`
+	Record       *struct {
 		Type string `json:"type"`
 		ID   string `json:"id"`
 	} `json:"record,omitempty"`

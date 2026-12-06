@@ -197,7 +197,7 @@ func (s *Service) plainPersistedMembers(row *specRow) bool {
 
 func plainCollectionSpec(sp core.CollectionSpec) bool {
 	if sp.Refresh == RefreshLive || sp.ReleaseMode == "upcoming" || sp.ReleaseMode == "mixed" ||
-		sp.MediaType == MediaMixed || sp.Sort == "personal" || sp.Limit > 0 || sp.Rotate != nil {
+		sp.HasLibraryScope() || sp.MediaType == MediaMixed || sp.Sort == "personal" || sp.Limit > 0 || sp.Rotate != nil {
 		return false
 	}
 	if _, facet := localFacetSpec(sp); facet {

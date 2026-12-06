@@ -71,7 +71,7 @@ type cand struct {
 // evaluate runs a spec end to end: gather, join, filter, sort.
 func (s *Service) evaluate(ctx context.Context, spIn core.CollectionSpec, opt evalOptions) (*buildResult, error) {
 	sp := cloneSpec(spIn)
-	Normalize(&sp)
+	s.normalizeScope(ctx, &sp)
 	if err := s.validate(&sp); err != nil {
 		return nil, err
 	}
@@ -313,6 +313,17 @@ func (s *Service) evaluate(ctx context.Context, spIn core.CollectionSpec, opt ev
 				m[x] = true
 			}
 		}
+	}
+	if sp.HasLibraryScope() {
+		keys := make([]core.RatingKey, len(cands))
+		for i, c := range cands {
+			keys[i] = c.e.key
+		}
+		members, err := s.scopedMembers(ctx, sp, keys)
+		if err != nil {
+			return nil, err
+		}
+		cands = slices.DeleteFunc(cands, func(c *cand) bool { return !members[c.e.key] })
 	}
 	for k, as := range assured {
 		if c := seen[k]; c != nil {

@@ -92,6 +92,7 @@ type Service struct {
 	posterSampleFlights flight.Group[string, []core.Title]
 	images              *artwork.Images
 	catCfg              func() config.Catalog
+	scopeMembers        func(context.Context, core.LibraryID, []core.RatingKey) (map[core.RatingKey]bool, error)
 	librarySections     func(context.Context) map[int]core.MediaType
 	cardFilter          func(context.Context, *core.User, core.MediaType) (core.Filter, bool, error)
 	kinds               *KindRegistry

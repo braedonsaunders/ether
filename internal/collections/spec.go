@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -142,6 +143,20 @@ func Normalize(s *core.CollectionSpec) {
 	if s.MediaType == "tv" || s.MediaType == "series" {
 		s.MediaType = MediaShow
 	}
+	if len(s.ContentScope) > 0 {
+		s.ContentScope = slices.Clone(s.ContentScope)
+		slices.Sort(s.ContentScope)
+		s.ContentScope = slices.Compact(s.ContentScope)
+		switch {
+		case slices.Contains(s.ContentScope, "all"):
+			s.ContentScope = []string{"all"}
+			s.MediaType = MediaMixed
+		case len(s.ContentScope) == 1 && (s.ContentScope[0] == MediaMovie || s.ContentScope[0] == MediaShow):
+			s.MediaType = s.ContentScope[0]
+		case !s.HasLibraryScope():
+			s.MediaType = MediaMixed
+		}
+	}
 	if len(s.Sources) == 0 {
 		s.Sources = []core.CollectionSource{{Kind: "catalog"}}
 	}
@@ -189,6 +204,14 @@ func Validate(s *core.CollectionSpec) error { return validateWith(defaultKinds, 
 
 func validateWith(reg *KindRegistry, s *core.CollectionSpec, allowMissing map[string]bool) error {
 	ve := &ValidationError{}
+	for _, scope := range s.ContentScope {
+		if scope == "all" || scope == MediaMovie || scope == MediaShow {
+			continue
+		}
+		if _, ok := core.ParseCollectionLibraryScope(scope); !ok {
+			ve.add("contentScope", "Choose a library or content type.")
+		}
+	}
 	switch s.ReleaseMode {
 	case "", "released":
 	case "upcoming", "mixed":

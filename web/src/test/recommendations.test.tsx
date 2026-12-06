@@ -946,7 +946,7 @@ describe("default rows that load slowly", () => {
     ).toBeNull();
   });
 
-  it("adds a linked collection directly into the target page draft and filters Your collections by Movies / TV", async () => {
+  it("adds a linked collection directly into the target page draft and filters Your collections by server libraries", async () => {
     const added = renderApp("/recommendations?page=library%3A1%2Frecommended&add=collection%3Ac1");
     const placement = within(
       await screen.findByRole("dialog", { name: "Where should Edge of Your Seat go?" }, WAIT),
@@ -973,17 +973,21 @@ describe("default rows that load slowly", () => {
       { name: "Your collections" },
       WAIT,
     );
-    const filter = within(collectionsGroup).getByRole("radiogroup", {
+    const filter = await within(collectionsGroup).findByRole("button", {
       name: "Filter collections by media type",
     });
     expect(
       within(collectionsGroup).getByRole("button", { name: "Edge of Your Seat" }),
     ).toBeInTheDocument();
-    fireEvent.click(within(filter).getByRole("radio", { name: "TV shows" }));
+    fireEvent.click(filter);
+    expect(screen.getByRole("menuitemradio", { name: "Anime Shows" })).toBeInTheDocument();
+    expect(screen.queryByRole("menuitemradio", { name: /^Music$/ })).toBeNull();
+    fireEvent.click(screen.getByRole("menuitemradio", { name: "TV Shows" }));
     expect(
       within(collectionsGroup).queryByRole("button", { name: "Edge of Your Seat" }),
     ).toBeNull();
-    fireEvent.click(within(filter).getByRole("radio", { name: "Movies" }));
+    fireEvent.click(filter);
+    fireEvent.click(screen.getByRole("menuitemradio", { name: "Movies" }));
     expect(
       within(collectionsGroup).getByRole("button", { name: "Edge of Your Seat" }),
     ).toBeInTheDocument();

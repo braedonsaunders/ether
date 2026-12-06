@@ -105,7 +105,7 @@ func (s *Service) GetSpec(ctx context.Context, id string) (*core.CollectionSpec,
 // CreateSpec validates, saves and builds a new collection. The build is
 // bounded; if it runs long it finishes in the background.
 func (s *Service) CreateSpec(ctx context.Context, sp core.CollectionSpec) (*core.CollectionSpec, error) {
-	Normalize(&sp)
+	s.normalizeScope(ctx, &sp)
 	if err := s.validate(&sp); err != nil {
 		return nil, err
 	}
@@ -121,7 +121,7 @@ func (s *Service) CreateSpec(ctx context.Context, sp core.CollectionSpec) (*core
 // remote catalogues lets the scheduler build them in bounded batches instead
 // of launching a burst of concurrent upstream requests.
 func (s *Service) CreateSpecDeferred(ctx context.Context, sp core.CollectionSpec) (*core.CollectionSpec, error) {
-	Normalize(&sp)
+	s.normalizeScope(ctx, &sp)
 	if err := s.validate(&sp); err != nil {
 		return nil, err
 	}
@@ -139,7 +139,7 @@ func (s *Service) UpdateSpec(ctx context.Context, id string, sp core.CollectionS
 	if err != nil {
 		return nil, err
 	}
-	if err := s.prepareUpdate(row, &sp); err != nil {
+	if err := s.prepareUpdate(ctx, row, &sp); err != nil {
 		return nil, err
 	}
 	keepBuild := row.buildHash != "" && !row.lastBuilt.IsZero() && membershipSpecEqual(row.spec, sp)
@@ -160,14 +160,14 @@ func (s *Service) UpdateSpec(ctx context.Context, id string, sp core.CollectionS
 }
 
 // prepareUpdate applies the Studio's validation rules to an existing collection.
-func (s *Service) prepareUpdate(row *specRow, sp *core.CollectionSpec) error {
+func (s *Service) prepareUpdate(ctx context.Context, row *specRow, sp *core.CollectionSpec) error {
 	if src, dynamic := etherSource(row.spec); row.builtin && dynamic {
 		next, ok := etherSource(*sp)
 		if !ok || next.Kind != src.Kind || next.List != src.List {
 			return &ValidationError{Fields: map[string]string{"sources": "Keep this collection’s Ether row source"}}
 		}
 	}
-	Normalize(sp)
+	s.normalizeScope(ctx, sp)
 	// If the owner swapped away from the synced add-on catalogue source,
 	// detach the add-on sync metadata automatically.
 	if sp.AddonSync != nil {
@@ -217,7 +217,7 @@ func (s *Service) UpdateSpecFromAddonSync(ctx context.Context, id string, mutate
 	}
 	sp := cloneSpec(row.spec)
 	warnings, setWarnings := mutate(&sp, append([]string(nil), row.warnings...))
-	Normalize(&sp)
+	s.normalizeScope(ctx, &sp)
 	allowMissing := map[string]bool{}
 	if sp.AddonSync != nil && sp.AddonSync.Removed {
 		for _, src := range sp.Sources {
@@ -248,6 +248,7 @@ func (s *Service) UpdateSpecFromAddonSync(ctx context.Context, id string, mutate
 // existing built members.
 func membershipSpecEqual(a, b core.CollectionSpec) bool {
 	type key struct {
+		ContentScope  []string
 		MediaType     string                  `json:"mediaType"`
 		Sources       []core.CollectionSource `json:"sources"`
 		Match         string                  `json:"match"`
@@ -263,6 +264,7 @@ func membershipSpecEqual(a, b core.CollectionSpec) bool {
 	}
 	makeKey := func(sp core.CollectionSpec) key {
 		k := key{
+			ContentScope:  sp.ContentScope,
 			MediaType:     sp.MediaType,
 			Sources:       sp.Sources,
 			Match:         sp.Match,
@@ -377,7 +379,7 @@ func (s *Service) Preview(ctx context.Context, sp core.CollectionSpec, n int) (*
 	if n <= 0 || n > 200 {
 		n = 60
 	}
-	Normalize(&sp)
+	s.normalizeScope(ctx, &sp)
 	// A preview is of an unsaved draft: everything must be valid except
 	// that it may not have a name yet.
 	named := sp

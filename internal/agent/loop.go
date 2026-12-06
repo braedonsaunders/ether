@@ -109,6 +109,9 @@ func (s *Service) loop(ctx context.Context, p tools.Principal, threadID, turnID,
 			}
 		}
 		ctx = collections.WithDescribeAudience(ctx, requests)
+		if tc.Route == DescribeCollectionRoute && len(tc.ContentScope) != 0 {
+			ctx = collections.WithDescribeScope(ctx, tc.MediaType, tc.ContentScope)
+		}
 	}
 	messages = append(messages, extra...)
 

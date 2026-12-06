@@ -130,10 +130,11 @@ type PageSources struct {
 
 // CollectionRef names a collection for the source picker.
 type CollectionRef struct {
-	ID        string `json:"id"`
-	Name      string `json:"name"`
-	Count     int    `json:"count"`
-	MediaType string `json:"mediaType,omitempty"`
+	ID           string   `json:"id"`
+	Name         string   `json:"name"`
+	Count        int      `json:"count"`
+	MediaType    string   `json:"mediaType,omitempty"`
+	ContentScope []string `json:"contentScope,omitempty"`
 }
 
 // PageSource is one entry of GET /pages/{key}/sources: a source and

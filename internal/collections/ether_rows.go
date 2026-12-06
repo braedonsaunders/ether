@@ -233,7 +233,7 @@ func (s *Service) EtherRowSpec(ctx context.Context, id string) *core.CollectionS
 // It reads only these candidates, preserving episodes, source metadata and
 // source order. Each generated shelf is filtered and limited independently.
 func (s *Service) FilterEtherRow(ctx context.Context, sp core.CollectionSpec, viewer *core.User, now time.Time, titles []core.Title) ([]core.Title, error) {
-	if len(sp.Rules)+len(sp.Exclude) == 0 && sp.Sort == "source" && sp.Limit == 0 &&
+	if !sp.HasLibraryScope() && len(sp.Rules)+len(sp.Exclude) == 0 && sp.Sort == "source" && sp.Limit == 0 &&
 		sp.Rotate == nil && sp.MediaType == MediaMixed {
 		return titles, nil
 	}
@@ -269,7 +269,21 @@ func (s *Service) FilterEtherRow(ctx context.Context, sp core.CollectionSpec, vi
 	if s.idx != nil {
 		snap = s.idx.current()
 	}
+	var members map[core.RatingKey]bool
+	if sp.HasLibraryScope() {
+		keys := make([]core.RatingKey, len(titles))
+		for i, t := range titles {
+			keys[i] = t.Key
+		}
+		members, err = s.scopedMembers(ctx, sp, keys)
+		if err != nil {
+			return nil, err
+		}
+	}
 	for i, t := range titles {
+		if members != nil && !members[t.Key] {
+			continue
+		}
 		show := t.Type == core.TypeShow || t.Type == core.TypeSeason || t.Type == core.TypeEpisode
 		if sp.MediaType == MediaMovie && t.Type != core.TypeMovie || sp.MediaType == MediaShow && !show {
 			continue

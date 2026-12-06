@@ -203,7 +203,8 @@ describe("Collection Studio editor", () => {
     const { fake } = renderApp("/collections/new?draft=air-rules");
     await screen.findByLabelText("Collection name", {}, WAIT);
     fireEvent.click(screen.getByRole("button", { name: "Build with rules" }));
-    fireEvent.click(screen.getByRole("radio", { name: "TV shows" }));
+    fireEvent.click(await screen.findByRole("button", { name: "TV Shows" }, WAIT));
+    fireEvent.click(screen.getByRole("button", { name: "Movies" }));
     fireEvent.click(screen.getByRole("button", { name: /Add rule/ }));
     fireEvent.click(await screen.findByRole("menuitem", { name: "Latest season premiere" }));
     await waitFor(

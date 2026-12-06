@@ -431,6 +431,9 @@ func nextSpecID(ctx context.Context, tx *sql.Tx) (int64, error) {
 }
 
 func specJSON(sp core.CollectionSpec) (string, error) {
+	if len(sp.ContentScope) == 0 {
+		sp.ContentScope = scopeForType(sp.MediaType)
+	}
 	// Server-maintained fields are columns, not part of the document.
 	sp.ID, sp.UpdatedAt, sp.LastBuiltAt, sp.ItemCount = "", nil, nil, 0
 	sp.BuiltIn, sp.RatingKey, sp.Warnings, sp.OwnerUserID = false, "", nil, 0

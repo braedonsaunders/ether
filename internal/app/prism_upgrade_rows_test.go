@@ -148,7 +148,7 @@ var upgradeRenamedColumns = map[string]map[string]upgradeColumnRename{
 
 // Compare the complete collection document after applying the expected
 // visibility change, and keep comparing every surviving delivered column.
-func migratedCollectionRows(t *testing.T, columns []string, rows []string, dropEnabled bool) []string {
+func migratedCollectionRows(t *testing.T, columns []string, rows []string, dropEnabled, scope bool) []string {
 	t.Helper()
 	enabled := slices.Index(columns, "enabled")
 	specJSON := slices.Index(columns, "spec_json")
@@ -165,6 +165,16 @@ func migratedCollectionRows(t *testing.T, columns []string, rows []string, dropE
 		var spec map[string]json.RawMessage
 		if err := json.Unmarshal([]byte(raw), &spec); err != nil {
 			t.Fatal(err)
+		}
+		if scope {
+			switch string(spec["mediaType"]) {
+			case `"mixed"`:
+				spec["contentScope"] = json.RawMessage(`["movie","show"]`)
+			case `"show"`:
+				spec["contentScope"] = json.RawMessage(`["show"]`)
+			default:
+				spec["contentScope"] = json.RawMessage(`["movie"]`)
+			}
 		}
 		delete(spec, "enabled")
 		if string(values[enabled]) == "0" {
@@ -211,7 +221,7 @@ func assertUpgradeTables(t *testing.T, db *sql.DB, before map[string]upgradeTabl
 		want := withoutSeededMeta(t, name, table.rows)
 		if name == "collections_specs" && applied["collections"] >= 19 {
 			dropEnabled := applied["collections"] >= 20
-			want = migratedCollectionRows(t, columns, want, dropEnabled)
+			want = migratedCollectionRows(t, columns, want, dropEnabled, applied["collections"] >= 22)
 			if dropEnabled {
 				columns = slices.DeleteFunc(columns, func(col string) bool { return col == "enabled" })
 			}

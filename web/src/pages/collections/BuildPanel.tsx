@@ -1,3 +1,4 @@
+import { ContentScopePicker, scopeForType } from "./ContentScope";
 import {
   Button,
   Input,
@@ -175,7 +176,11 @@ export function BuildPanel({
     update({
       sources: [...(loneCatalog ? [] : spec.sources), src],
       localOnly: false,
-      ...(loneCatalog && c.mediaType ? { mediaType: c.mediaType } : {}),
+      ...(loneCatalog &&
+      c.mediaType &&
+      !spec.contentScope?.some((scope) => scope.startsWith("library:"))
+        ? { mediaType: c.mediaType, contentScope: scopeForType(c.mediaType) }
+        : {}),
     });
   };
   const sourceItems: ContextMenuEntry[] = [
@@ -249,16 +254,7 @@ export function BuildPanel({
   return (
     <div className="space-y-7">
       <Field label={t("Contains")}>
-        <Segmented
-          ariaLabel={t("Media type")}
-          value={spec.mediaType}
-          onChange={(m) => update({ mediaType: m })}
-          options={[
-            { value: "movie", label: t("Movies") },
-            { value: "show", label: t("TV shows") },
-            { value: "mixed", label: t("Both") },
-          ]}
-        />
+        <ContentScopePicker spec={spec} onChange={update} />
       </Field>
       <section id="sources-section" className="scroll-mt-28" aria-labelledby="sources-h">
         <SectionHeading

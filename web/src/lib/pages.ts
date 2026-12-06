@@ -203,7 +203,13 @@ export interface PageSource extends RowSourceInfo {
 export interface SourcesDoc {
   sources: PageSource[];
   libraries: PageLibrary[];
-  collections?: { id: string; name: string; count: number; mediaType?: string }[];
+  collections?: {
+    id: string;
+    name: string;
+    count: number;
+    mediaType?: string;
+    contentScope?: string[];
+  }[];
 }
 
 export interface RowPresentation {

@@ -4,7 +4,7 @@ import { Sparkles } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { Drawer } from "../../components/Drawer";
-import { Segmented } from "../../components/fields";
+import { ContentScopePicker } from "./ContentScope";
 import {
   agentPanelLabels,
   cancelAgentTurn,
@@ -108,6 +108,7 @@ export function DescribeDialog({
   applyLabel = t("Create a new collection"),
   initialPrompt,
   initialMedia = "movie",
+  initialScope,
   onSaved,
   prepareSave,
   secondary,
@@ -118,6 +119,7 @@ export function DescribeDialog({
   applyLabel?: string;
   initialPrompt?: string;
   initialMedia?: Media;
+  initialScope?: string[];
   /** Offers one-click save; called with the stored collection. */
   onSaved?: (saved: CollectionSpec) => void;
   prepareSave?: (spec: CollectionSpec) => CollectionSpec;
@@ -127,8 +129,11 @@ export function DescribeDialog({
   const { locale } = useLocale();
   const [enabled, setEnabled] = useState<boolean | null>(null);
   const [messages, setMessages] = useState<AgentMessage[]>([]);
-  const [spec, setSpec] = useState<CollectionSpec | null>(null);
-  const [media, setMedia] = useState<Media>("movie");
+  const [draft, setSpec] = useState<CollectionSpec | null>(null);
+  const [scope, setScope] = useState<Pick<CollectionSpec, "mediaType" | "contentScope">>({
+    mediaType: "movie",
+  });
+  const spec = draft && scope.contentScope ? { ...draft, ...scope } : draft;
   const [streaming, setStreaming] = useState(false);
   const [stage, setStage] = useState<"read" | "find" | "check" | "build">("read");
   const [started, setStarted] = useState<number | null>(null);
@@ -185,7 +190,7 @@ export function DescribeDialog({
   useEffect(() => {
     if (!open) return;
     closing.current = false;
-    setMedia(initialMedia);
+    setScope({ mediaType: initialMedia, contentScope: initialScope });
     let live = true;
     void fetchAgentStatus()
       .then((s) => live && setEnabled(s.enabled))
@@ -246,7 +251,7 @@ export function DescribeDialog({
       body: JSON.stringify({
         threadId: thread.current,
         prompt,
-        context: { route: ROUTE, mediaType: media },
+        context: { route: ROUTE, ...scope },
       }),
     }).catch((error) => {
       setStarted(null);
@@ -459,22 +464,7 @@ export function DescribeDialog({
             ) : null
           }
           suggestions={[...EXAMPLES]}
-          composerActions={
-            // The composer row aligns to its bottom; centre the switch on the input line.
-            <div className="flex h-10 shrink-0 items-center">
-              <Segmented
-                ariaLabel={t("Media type")}
-                size="sm"
-                value={media}
-                onChange={setMedia}
-                options={[
-                  { value: "movie", label: t("Movies") },
-                  { value: "show", label: t("TV") },
-                  { value: "mixed", label: t("Both") },
-                ]}
-              />
-            </div>
-          }
+          composerActions={<ContentScopePicker spec={scope} onChange={setScope} />}
         />
       </div>
       <Drawer

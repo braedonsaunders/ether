@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -110,9 +111,20 @@ func (s *Service) Generate(ctx context.Context, prompt, mediaType string) (*core
 // validated spec without calling a model: lists and URLs are dropped, names
 // are resolved to TMDB ids. notes say what was changed or dropped.
 func (s *Service) Draft(ctx context.Context, raw, mediaType string) (*core.CollectionSpec, []string, error) {
+	choice, scoped := ctx.Value(describeScopeKey{}).(core.CollectionSpec)
+	if scoped {
+		mediaType = choice.MediaType
+	}
 	sp, _, notes, err := s.parseDraft(ctx, raw, mediaType)
 	if err != nil {
 		return nil, nil, err
+	}
+	if scoped {
+		sp.ContentScope = slices.Clone(choice.ContentScope)
+		s.normalizeScope(ctx, sp)
+		if err := s.validate(sp); err != nil {
+			return nil, nil, err
+		}
 	}
 	return sp, notes, nil
 }
