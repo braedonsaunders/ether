@@ -1217,4 +1217,36 @@ describe("Apps connection hub", () => {
     await waitFor(() => expect(screen.queryByText("Wizarr")).not.toBeInTheDocument());
     expect(screen.getByText("Jellyseerr")).toBeInTheDocument();
   });
+
+  it("saves a Jellyfin Web theme and custom CSS on Apps › Jellyfin", async () => {
+    let savedSettings: Record<string, unknown> | undefined;
+    vi.mocked(apiFetch).mockImplementation(async (path, options) => {
+      if (path === "/frontends") return [row("jellyfin", "Jellyfin", true)];
+      if (path === "/config") return { server: { port: 32400 } };
+      if (path === "/frontends/jellyfin/settings" && options?.method === "PUT") {
+        savedSettings = JSON.parse(String(options.body)) as Record<string, unknown>;
+        return { ok: true };
+      }
+      if (path === "/frontends/jellyfin/settings") return { port: 8096 };
+      if (path === "/frontends/jellyfin/api-keys") return [];
+      throw new Error(`Unexpected request: ${path}`);
+    });
+
+    renderApps("/apps/jellyfin");
+    expect(await screen.findByRole("heading", { name: "Jellyfin Web look" })).toBeInTheDocument();
+    const trigger = screen.getByRole("button", { name: "Theme" });
+    expect(trigger).toHaveTextContent("Jellyfin default");
+    fireEvent.click(trigger);
+    fireEvent.click(await screen.findByRole("option", { name: "Mochi" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "Custom CSS" }), {
+      target: { value: ".skinHeader { opacity: .9 }" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+    await waitFor(() =>
+      expect(savedSettings).toMatchObject({
+        webTheme: "mochi",
+        customCss: ".skinHeader { opacity: .9 }",
+      }),
+    );
+  });
 });

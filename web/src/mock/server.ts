@@ -4705,6 +4705,17 @@ export function createFakeServer(opts: FakeOptions = {}) {
             { key: "publicViewerPicker", kind: "bool", more: true },
           ],
         },
+        ...(quickConnect
+          ? [
+              {
+                key: "look",
+                fields: [
+                  { key: "webTheme", kind: "string", max: 40 },
+                  { key: "customCss", kind: "string", max: 65536 },
+                ],
+              },
+            ]
+          : []),
       ],
     });
     const accountSchema = (note: string) => ({

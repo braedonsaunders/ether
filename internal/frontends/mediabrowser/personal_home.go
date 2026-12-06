@@ -61,6 +61,14 @@ func validatePersonalSettings(s frontend.Settings) error {
 	for key := range s {
 		switch key {
 		case "port", "serverName", "discovery", "quickConnect", "publicViewerPicker":
+		case "webTheme":
+			if name, ok := s[key].(string); !ok || !validWebTheme(name) {
+				return fmt.Errorf("invalid %s", key)
+			}
+		case "customCss":
+			if css, ok := s[key].(string); !ok || len(css) > maxCustomCSS {
+				return fmt.Errorf("invalid %s", key)
+			}
 		default:
 			return fmt.Errorf("unknown setting %s", key)
 		}

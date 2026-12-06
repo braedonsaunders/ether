@@ -83,6 +83,7 @@ func mount(ctx context.Context, host frontend.Host, machineID string, protocol f
 			current.ServerName = frontend.AdvertisedName(host.Config())
 		}
 		current.LoginHint = inst.loginHint
+		current.BrandingCSS = inst.brandingCSS
 		return current
 	}, inst.publicViewers, host.ClientIP, host.Origin, host.SurfaceURL, inst.webClient, inst.playbackLAN); err != nil {
 		return nil, err

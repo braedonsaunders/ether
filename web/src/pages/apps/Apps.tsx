@@ -1,4 +1,5 @@
 import { JellyfinWebClient } from "./JellyfinWebClient";
+import { JellyfinWebLook } from "./JellyfinWebLook";
 import { VelaDistribution } from "./VelaDistribution";
 import { VelaSkins } from "./VelaSkins";
 import { Button, Input, SettingsSection, SearchSelect, Switch } from "@braedonsaunders/appkit-ui";
@@ -61,6 +62,8 @@ type Settings = {
   passwordSignIn?: boolean;
   plexSignIn?: boolean;
   publicViewerPicker?: boolean;
+  webTheme?: string;
+  customCss?: string;
   viewerId?: number;
   defaultSkinId?: string;
   force?: boolean;
@@ -1059,6 +1062,14 @@ function ProtocolSettings({
                   }
                 : undefined
             }
+          />
+        ) : null}
+        {id === "jellyfin" && !hidden ? (
+          <JellyfinWebLook
+            theme={draft.webTheme ?? ""}
+            customCss={draft.customCss ?? ""}
+            onThemeChange={(webTheme) => setDraft({ ...draft, webTheme })}
+            onCustomCssChange={(customCss) => setDraft({ ...draft, customCss })}
           />
         ) : null}
         {id === "jellyfin" && !hidden ? <JellyfinWebClient /> : null}
