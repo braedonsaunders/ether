@@ -30,7 +30,12 @@ type engineRig struct {
 }
 
 func newEngineRig(t testing.TB, size int, hedge time.Duration) *engineRig {
-	h := newHarness(t, size, "realdebrid")
+	return newEngineRigWithProvider(t, size, hedge, "realdebrid")
+}
+
+func newEngineRigWithProvider(t testing.TB, size int, hedge time.Duration, provider string) *engineRig {
+	t.Helper()
+	h := newHarness(t, size, provider)
 	h.cacheEverywhere(testHash)
 	r := &engineRig{harness: h, cache: newMemCache(), inner: &fakeInner{}, rel: torrentRelease("rel-e")}
 	r.eng = NewEngine(h.svc, EngineOptions{Inner: r.inner, Cache: r.cache, HedgeDelay: hedge, BlockSize: testBlock, Logger: h.svc.log})

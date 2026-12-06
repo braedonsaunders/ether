@@ -1,0 +1,76 @@
+package debrid
+
+import (
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/braedonsaunders/ether/internal/lru"
+)
+
+const (
+	maxAdaptiveSpan = 64 << 20
+	spanSampleTTL   = 5 * time.Minute
+	// On fast edges the request overhead is small even if the local
+	// connection can transfer a whole small range even faster.
+	minAdaptiveStartup = 250 * time.Millisecond
+)
+
+type hostSpanSample struct {
+	at       time.Time
+	startup  float64 // seconds to the first media byte, after connection admission
+	bodyRate float64 // bytes per second after the first byte
+}
+
+type hostSpans struct {
+	mu    sync.Mutex
+	hosts *lru.Cache[string, hostSpanSample]
+}
+
+func (s *hostSpans) record(host string, now time.Time, startup, transfer time.Duration, bytes int64) {
+	if startup <= 0 || transfer <= 0 || bytes < defaultBlockSize {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.hosts == nil {
+		s.hosts = lru.New(lru.Options[string, hostSpanSample]{MaxEntries: 256})
+	}
+	host = strings.ToLower(host)
+	prev, ok := s.hosts.Get(host)
+	first := !ok || now.Sub(prev.at) >= spanSampleTTL
+	s.hosts.Add(host, hostSpanSample{
+		at: now, startup: ewma(prev.startup, startup.Seconds(), first),
+		bodyRate: ewma(prev.bodyRate, float64(bytes)/transfer.Seconds(), first),
+	})
+}
+
+func (s *hostSpans) span(host string, now time.Time, base int64) int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.hosts == nil {
+		return base
+	}
+	sample, ok := s.hosts.Get(strings.ToLower(host))
+	if !ok || now.Sub(sample.at) >= spanSampleTTL || sample.startup < minAdaptiveStartup.Seconds() {
+		return base
+	}
+	// Aim to spend at least as long transferring the body as waiting for
+	// it. Step through sizes to avoid jitter from small timing changes.
+	target := sample.startup * sample.bodyRate
+	span := int64(defaultMaxRunBytes)
+	for span < maxAdaptiveSpan && target > float64(span) {
+		span *= 2
+	}
+	return max(base, span)
+}
+
+func (f *remoteFile) readAheadSpan(base int64) int64 {
+	f.mu.Lock()
+	host := urlHost(f.pl.URL)
+	if f.spanHost != "" && f.spanGen == f.gen {
+		host = f.spanHost
+	}
+	f.mu.Unlock()
+	return f.e.spans.span(host, f.e.now(), base*f.e.block) / f.e.block
+}

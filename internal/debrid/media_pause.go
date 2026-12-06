@@ -28,7 +28,7 @@ func mediaPauseKey(provider, raw string) string {
 }
 
 func mediaPausedError(p mediaPause, now time.Time) error {
-	if p.status == http.StatusTooManyRequests || p.status >= 500 {
+	if p.status == http.StatusNoContent || p.status == http.StatusTooManyRequests || p.status >= 500 {
 		return fmt.Errorf("debrid: media HTTP %d; retry in %s: %w: %w", p.status, p.until.Sub(now).Round(time.Millisecond), core.ErrSourceUnavailable, ErrRateLimited)
 	}
 	return fmt.Errorf("debrid: media HTTP %d; retry in %s: %w", p.status, p.until.Sub(now).Round(time.Millisecond), core.ErrSourceUnavailable)

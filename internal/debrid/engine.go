@@ -118,6 +118,7 @@ type Engine struct {
 	// account, so a file whose provider-pinned edge died can replay its
 	// link on another edge of the same account (see reroute).
 	recent recentEdges
+	spans  hostSpans
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -717,6 +718,8 @@ type remoteFile struct {
 	mu             sync.Mutex
 	pl             Payload
 	gen            int
+	spanHost       string // last edge serving ranges for spanGen
+	spanGen        int
 	expiredGen     int          // guarded by mu, like gen
 	expiryAttempts [2]time.Time // guarded by linkMu, oldest first
 	expiryRetryAt  time.Time    // guarded by linkMu
@@ -1621,17 +1624,21 @@ func (f *remoteFile) fetchRun(ctx context.Context, first int64, fls []*blockFlig
 	accountSample, _ := ctx.Value(accountSampleKey{}).(bool)
 	measureAccount := accountSample && served.provider != "" && end+1-start >= minAccountSampleBytes &&
 		(mode == fetchUrgent || mode == fetchReadAhead) && f.playback.Load() > 0
-	var bodyElapsed time.Duration
+	var bodyElapsed, firstBodyWait, firstBlockElapsed time.Duration
+	measureSpan := served.host != "" && !isAnalysisRead(ctx) &&
+		(mode == fetchUrgent || mode == fetchReadAhead) && f.playback.Load() > 0
 	for ; i < len(fls); i++ {
 		idx := first + int64(i)
 		buf := make([]byte, f.blockLen(idx))
 		for {
-			if measureAccount && bodyRetries == 0 {
+			if (measureAccount || measureSpan) && bodyRetries == 0 {
 				dst := buf
 				if i == 0 {
 					// The first byte may already be buffered by the hedge.
 					// Either way, exclude the wait for it from the sample.
+					firstAt := f.e.now()
 					_, err = io.ReadFull(body, dst[:1])
+					firstBodyWait = f.e.now().Sub(firstAt)
 					if err == nil {
 						dst = dst[1:]
 					}
@@ -1639,7 +1646,11 @@ func (f *remoteFile) fetchRun(ctx context.Context, first int64, fls []*blockFlig
 				if err == nil {
 					readAt := f.e.now()
 					_, err = io.ReadFull(body, dst)
-					bodyElapsed += f.e.now().Sub(readAt)
+					elapsed := f.e.now().Sub(readAt)
+					bodyElapsed += elapsed
+					if i == 0 {
+						firstBlockElapsed = elapsed
+					}
 				}
 			} else {
 				_, err = io.ReadFull(body, buf)
@@ -1714,6 +1725,18 @@ func (f *remoteFile) fetchRun(ctx context.Context, first int64, fls []*blockFlig
 		f.bmu.Unlock()
 	}
 	if err != nil || bodyRetries != 0 || ctx.Err() != nil || reqCtx.Err() != nil || httpCtx.Err() != nil {
+		bodyElapsed = 0
+	}
+	if measureSpan && tm.headerWait > 0 && bodyElapsed > firstBlockElapsed && got > f.e.block {
+		// Some edges flush headers or a byte and then wait for the
+		// media. Estimate transfer from later blocks so that wait is
+		// counted as startup, less the first block's normal transfer.
+		transfer := bodyElapsed - firstBlockElapsed
+		firstBlockTransfer := time.Duration(float64(transfer) * float64(f.e.block-1) / float64(got-f.e.block))
+		startup := tm.headerWait + tm.bodyWait + firstBodyWait + max(0, firstBlockElapsed-firstBlockTransfer)
+		f.e.spans.record(served.host, f.e.now(), startup, transfer, got-f.e.block)
+	}
+	if !measureAccount {
 		bodyElapsed = 0
 	}
 	f.e.svc.recordStream(served.provider, tm.connect, tm.ttfb, got, bodyElapsed)
@@ -1900,7 +1923,10 @@ func (f *remoteFile) prefetch(ctx context.Context, ranges [][2]int64) error {
 // ---------------------------------------------------------------------------
 // HTTP.
 
-type timing struct{ connect, ttfb time.Duration }
+type timing struct {
+	connect, ttfb        time.Duration
+	headerWait, bodyWait time.Duration
+}
 
 // rangeGet requests bytes [start, end] and returns the body positioned at
 // start, retrying transient failures and renewing links that expire in use.
@@ -2012,6 +2038,13 @@ func (f *remoteFile) rangeGet(ctx context.Context, start, end int64, urgent bool
 		}
 		wireStart, wireEnd, wireSize := payload.wireRange(start, end)
 		relinkFailed, replaced := false, false
+		allDebridMedia := func() bool {
+			if f.e.svc == nil || payload.IsDirect() || payload.IsPluginProvider() {
+				return false
+			}
+			e := f.e.svc.entryByID(payload.Provider)
+			return e != nil && e.config().Kind == config.DebridAllDebrid
+		}
 		resp, tm, err := f.e.get(rctx, u, wireStart, wireEnd, wireSize, urgent, f.conns, func() (admittedRequest, error) {
 			// A link can expire while the request waits for a connection:
 			// take one new link before sending, never the old. Past its
@@ -2021,6 +2054,10 @@ func (f *remoteFile) rangeGet(ctx context.Context, start, end int64, urgent bool
 			f.mu.Unlock()
 			if expired {
 				return admittedRequest{}, errLinkExpired
+			}
+			if err := f.checkMediaPause(payload.Provider, u); err != nil {
+				relinkFailed = true
+				return admittedRequest{}, err
 			}
 			if !payload.hardExpiry() || !f.e.svc.expired(payload) {
 				return admittedRequest{rctx, u, wireStart, wireEnd, wireSize}, nil
@@ -2108,6 +2145,9 @@ func (f *remoteFile) rangeGet(ctx context.Context, start, end int64, urgent bool
 				// Read the addon's redirect target directly until it fails.
 				f.pl.URL = final
 			}
+			if served.host != "" && f.gen == gen {
+				f.spanHost, f.spanGen = served.host, gen
+			}
 			f.linkFails = 0
 			f.mediaHealthyKey = mediaPauseKey(payload.Provider, u)
 			f.mu.Unlock()
@@ -2149,6 +2189,10 @@ func (f *remoteFile) rangeGet(ctx context.Context, start, end int64, urgent bool
 		case resp.StatusCode == http.StatusRequestedRangeNotSatisfiable:
 			drain(resp)
 			return nil, tm, servedBy{}, fmt.Errorf("debrid: %s is shorter than expected: %w", f.name(), core.ErrArticleCorrupt)
+		case resp.StatusCode == http.StatusNoContent && allDebridMedia():
+			resp.Body.Close()
+			after, _ := retryafter.Parse(resp.Header.Get("Retry-After"), f.e.now(), 0)
+			return nil, tm, servedBy{}, f.pauseMedia(payload.Provider, u, resp.StatusCode, after)
 		case resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500:
 			ra, _ := retryafter.Parse(resp.Header.Get("Retry-After"), f.e.now(), 0)
 			lastErr = fmt.Errorf("HTTP %d", resp.StatusCode)
@@ -2474,7 +2518,10 @@ func (e *Engine) get(ctx context.Context, u string, start, end, size int64, urge
 			}
 			if usable {
 				br := newPeekBody(resp.Body)
-				if head, perr := br.peek(); perr != nil && perr != io.EOF {
+				at := e.now()
+				head, perr := br.peek()
+				tm.bodyWait = e.now().Sub(at)
+				if perr != nil && perr != io.EOF {
 					resp.Body.Close()
 					err, usable = perr, false
 				} else if len(head) == 0 {
@@ -2848,6 +2895,9 @@ func (e *Engine) send(ctx context.Context, hc *http.Client, u string, start, end
 		}
 	}
 	tm := timing{connect: time.Duration(connect.Load()), ttfb: time.Duration(ttfb.Load())}
+	if at := gotConn.Load(); at > 0 {
+		tm.headerWait = tm.ttfb - time.Duration(at)
+	}
 	if took := time.Since(began); took > time.Second {
 		// A slow first byte stalls ffmpeg at a start or seek; say whether
 		// the time went to waiting for a connection, dialing or the CDN.
@@ -3056,6 +3106,7 @@ func (s *httpSource) read(ctx context.Context, p []byte, off int64, mode fetchMo
 	}
 	var liveRun, meterEpoch context.Context
 	var firstFlight *blockFlight
+	var refillAfterFirst bool
 	if mode == fetchMetadata {
 		liveRun = ctx
 	}
@@ -3168,7 +3219,12 @@ func (s *httpSource) read(ctx context.Context, p []byte, off int64, mode fetchMo
 		// The seek burst already uses this read's speculative budget. The
 		// next range tops up ordinary read-ahead after it has landed.
 		if !sideRead && !warmed {
-			s.readAhead(ctx, lastBlock)
+			// Let the new playhead get its first block before starting a
+			// large refill. Keep the existing startup ramp on unknown edges.
+			refillAfterFirst = seek && f.readAheadSpan(maxRun) > maxRun
+			if !refillAfterFirst {
+				s.readAhead(ctx, meterEpoch, lastBlock)
+			}
 		}
 	}
 	for idx := first; idx <= lastBlock; idx++ {
@@ -3192,6 +3248,9 @@ func (s *httpSource) read(ctx context.Context, p []byte, off int64, mode fetchMo
 			from = off - idx*f.e.block
 		}
 		n += copy(p[n:], data[from:])
+		if idx == first && refillAfterFirst {
+			s.readAhead(ctx, meterEpoch, lastBlock)
+		}
 		if retain {
 			s.rememberDelivery(idx, data)
 		}
@@ -3208,7 +3267,7 @@ func (s *httpSource) read(ctx context.Context, p []byte, off int64, mode fetchMo
 }
 
 // readAhead is topped up only by a live reader; it has no background pump.
-func (s *httpSource) readAhead(caller context.Context, from int64) {
+func (s *httpSource) readAhead(caller, epoch context.Context, from int64) {
 	f := s.f
 	maxRun, _, fixed := f.e.tuning()
 	if fixed < 0 || f.isRateLimited() {
@@ -3217,12 +3276,11 @@ func (s *httpSource) readAhead(caller context.Context, from int64) {
 	s.mu.Lock()
 	ctx, closed, rate, measured := s.raCtx, s.closed, s.sustain.rate, s.sustain.measured
 	s.mu.Unlock()
-	if closed || ctx.Err() != nil {
+	if closed || ctx != epoch || ctx.Err() != nil {
 		return
 	}
 	// Evaluate the source's current reserve when the transport actually dials,
 	// including retries after a run has waited in admission.
-	epoch := ctx
 	ctx = withAccountSample(ctx, caller)
 	ctx = core.WithReadOrigin(ctx, "debrid.readahead", "after client read")
 	ctx = context.WithValue(ctx, readAheadDialKey{}, func() bool { return s.readAheadDialUrgent(epoch) })
@@ -3237,7 +3295,14 @@ func (s *httpSource) readAhead(caller context.Context, from int64) {
 	f.bmu.Lock()
 	tput := f.tput
 	f.bmu.Unlock()
-	window, parallel := sustainPolicy(rate, float64(f.bitrateFloor.Load()), tput, s.aheadBudget(), fixed, capRuns, measured)
+	budget := s.aheadBudget()
+	window, parallel := sustainPolicy(rate, float64(f.bitrateFloor.Load()), tput, budget, fixed, capRuns, measured)
+	span := f.readAheadSpan(maxRun)
+	if fixed == 0 && span > maxRun {
+		window = max(window, min(budget, (span+maxRun)*f.e.block))
+	}
+	span = min(span, window/f.e.block)
+	adaptive := span > maxRun
 	lastIdx := min(f.nblocks-1, from+window/f.e.block)
 	run := min(maxRun, freshRunBlocks)
 	if measured {
@@ -3245,6 +3310,9 @@ func (s *httpSource) readAhead(caller context.Context, from int64) {
 		if parallel == 1 && capRuns > 1 && s.readAheadDialUrgent(epoch) {
 			parallel = 2
 		}
+	}
+	if adaptive {
+		run = span
 	}
 	for idx := from + 1; idx <= lastIdx; {
 		f.bmu.Lock()
@@ -3254,6 +3322,11 @@ func (s *httpSource) readAhead(caller context.Context, from int64) {
 		if present {
 			idx++
 			continue
+		}
+		// Once the reserve is healthy, batch new space at the window
+		// edge. A depleted reserve or an EOF tail can still refill now.
+		if adaptive && lastIdx-idx+1 < run && lastIdx < f.nblocks-1 && !s.readAheadDialUrgent(epoch) {
+			return
 		}
 		if runs >= parallel {
 			return
@@ -3278,7 +3351,7 @@ func (s *httpSource) readAhead(caller context.Context, from int64) {
 			}
 		}
 		n := min(run, lastIdx-idx+1)
-		if !measured {
+		if !measured && !adaptive {
 			// Share even a small startup horizon across all available slots,
 			// including when the foreground run already covers its head.
 			n = min(n, max(1, (lastIdx-idx+1)/int64(max(1, parallel-runs))))
@@ -3287,6 +3360,8 @@ func (s *httpSource) readAhead(caller context.Context, from int64) {
 			<-slot
 		}
 		idx += n
-		run = min(run*2, maxRun)
+		if !adaptive {
+			run = min(run*2, maxRun)
+		}
 	}
 }
