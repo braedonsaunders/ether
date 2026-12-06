@@ -92,7 +92,7 @@ describe("Recommendations designer", () => {
   it("previews Everyone without borrowing watch history and remembers the choice", async () => {
     const { fake } = await home();
     fireEvent.click(screen.getByRole("button", { name: "Whose screen" }));
-    fireEvent.click(await screen.findByRole("option", { name: /^Everyone/ }, WAIT));
+    fireEvent.click(await screen.findByRole("menuitemradio", { name: /^Everyone/ }, WAIT));
     await waitFor(() => expect(lastPreview(fake).viewer).toBeUndefined(), WAIT);
     cleanup();
     const next = renderApp("/recommendations");
@@ -110,18 +110,18 @@ describe("Recommendations designer", () => {
   it("opens Edit on a named Web preview and pins for that viewer from the same toolbar", async () => {
     const { fake } = renderApp("/recommendations?page=home&as=2");
     await screen.findByRole("region", { name: "#1: Continue Watching" }, WAIT);
-    fireEvent.click(screen.getByRole("button", { name: /Preview on:/ }));
+    fireEvent.click(screen.getByRole("button", { name: /Preview on/ }));
     fireEvent.click(screen.getByRole("button", { name: "Device" }));
     fireEvent.click(screen.getByRole("option", { name: "Web" }));
     await waitFor(
       () => expect(lastPreview(fake)).toMatchObject({ device: "web", viewer: 2 }),
       WAIT,
     );
-    fireEvent.click(screen.getByRole("button", { name: /Preview on:/ }));
+    fireEvent.click(screen.getByRole("button", { name: /Preview on/ }));
     const title = await screen.findByRole("button", { name: "Edit Continue Watching" }, WAIT);
     fireEvent.click(title);
     const scope = await screen.findByRole("group", { name: "Who should see this change?" }, WAIT);
-    expect(scope.closest("[data-workspace-scroll]")?.firstElementChild).toContainElement(scope);
+    expect(scope.closest("header")).toContainElement(scope);
     fireEvent.click(within(scope).getByRole("button", { name: "Just for Sam Rivera" }));
     const drawer = await screen.findByRole("dialog", { name: "Continue Watching" }, WAIT);
     fireEvent.click(within(drawer).getAllByRole("button", { name: "Close" }).at(-1)!);
@@ -255,14 +255,11 @@ describe("Recommendations designer", () => {
     expect(screen.getByRole("region", { name: "#2: Up Next" })).toHaveTextContent(
       "Each viewer’s own",
     );
-    expect(screen.getByText("Applies to: Vela, Silo, Jellyfin, Emby, Plex")).toBeVisible();
     const request = calls(fake, "POST", `${endpoint}/preview`).at(-1)?.body as PreviewBody;
     expect(request.page).toBeUndefined();
     expect(request).not.toHaveProperty("viewer");
     expect(calls(fake, "PUT", "/pages")).toHaveLength(0);
     expect(peekDraft(key)).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "Change the order" }));
-    expect(row).toContainElement(document.activeElement as HTMLElement);
     fireEvent.click(within(row).getByRole("button", { name: "Move down" }));
     expect(await screen.findByRole("region", { name: "#1: Up Next" }, WAIT)).toBeVisible();
     expect(screen.getByRole("region", { name: "#2: Continue Watching" })).toBeVisible();
@@ -271,7 +268,7 @@ describe("Recommendations designer", () => {
   it("shares a page with Collections without passing along a preview-only viewer", async () => {
     await home();
     fireEvent.click(screen.getByRole("button", { name: "Whose screen" }));
-    fireEvent.click(await screen.findByRole("option", { name: /The Kids/ }, WAIT));
+    fireEvent.click(await screen.findByRole("menuitemradio", { name: /The Kids/ }, WAIT));
     await waitFor(() => expect(recommendationContext()).toEqual({ page: "home", viewer: null }));
     fireEvent.click(screen.getByRole("button", { name: "Page settings" }));
     const prompt = await screen.findByRole("group", { name: "Who should see this change?" }, WAIT);
@@ -567,7 +564,8 @@ describe("Recommendations designer", () => {
     const row = await screen.findByRole("region", { name: "#1: Continue Watching" }, WAIT);
     fireEvent.click(within(row).getByRole("button", { name: "Move down" }));
     await screen.findByRole("button", { name: "Save" }, WAIT);
-    fireEvent.click(await screen.findByRole("button", { name: "Make a kid’s Home" }, WAIT));
+    fireEvent.click(screen.getByRole("button", { name: "Whose screen" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Set up a kid’s viewing" }));
     const setup = await screen.findByRole("dialog", { name: "Set up The Kids as a child" }, WAIT);
     const wizard = within(setup);
     expect(await wizard.findByLabelText("Blocked genres", {}, WAIT)).toHaveValue(
@@ -839,23 +837,22 @@ it("closes the released slots without leaving Continue Watching behind automatic
   ).toBe(1);
 });
 
-it("keeps a three-row page intact when pinning all rows", async () => {
-  const original = ["continue", "top-10", "hidden-gems"].map((kind, i) =>
-    row(`rrowabcd${i}`, kind, { mode: "auto", audience: everyone }),
+it("pins a dragged automatic row on Save while leaving other automatic rows alone", async () => {
+  const { fake } = await home("everyone");
+  const automatic = screen.getByRole("region", { name: /: Live now$/ });
+  const first = screen.getByRole("region", { name: "#1: Continue Watching" });
+  expect(automatic).toHaveTextContent("Ether picks");
+  fireEvent.dragStart(automatic, { dataTransfer: { setData() {} } });
+  fireEvent.drop(first);
+
+  expect(await screen.findByRole("region", { name: "#1: Live now" }, WAIT)).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(calls(fake, "PUT", "/pages/home")).toHaveLength(1), WAIT);
+  await waitFor(() => expect(lastPreview(fake).page).toBeUndefined(), WAIT);
+  expect(await screen.findByRole("region", { name: "#1: Live now" }, WAIT)).toHaveTextContent(
+    "Always #1",
   );
-  const { fake } = homeWith(original);
-  await pageDetails();
-  expect(screen.getByRole("button", { name: "Add suggested rows" })).toBeInTheDocument();
-  fireEvent.click(screen.getByRole("button", { name: "Page settings" }));
-  const drawer = await screen.findByRole("dialog", {}, WAIT);
-  fireEvent.click(within(drawer).getByRole("button", { name: "Keep all rows in this order" }));
-  await waitFor(
-    () => expect(lastPreview(fake).page?.rows.map((r) => r.placement.position)).toEqual([1, 2, 3]),
-    WAIT,
-  );
-  expect(lastPreview(fake).page!.rows.map((r) => r.id)).toEqual(original.map((r) => r.id));
-  fireEvent.click(within(drawer).getByRole("button", { name: "Let Ether place all rows" }));
-  await waitFor(() => expect(screen.queryByRole("button", { name: "Save" })).toBeNull(), WAIT);
+  expect(screen.getByRole("region", { name: /: New Movies$/ })).toHaveTextContent("Ether picks");
 });
 
 describe("default rows that load slowly", () => {

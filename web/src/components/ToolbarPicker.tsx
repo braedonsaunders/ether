@@ -53,7 +53,7 @@ export function ToolbarPicker<T extends string>({
   searchable?: boolean;
   className?: string;
   menuClassName?: string;
-  footer?: ReactNode;
+  footer?: ReactNode | ((close: () => void) => ReactNode);
   /** Open the menu above the trigger, e.g. in a sidebar footer. */
   side?: "top" | "bottom";
   /** Make the menu exactly as wide as a full-width trigger. */
@@ -238,7 +238,16 @@ export function ToolbarPicker<T extends string>({
             </div>
           );
         })}
-        {footer ? <div className="border-t border-border p-1">{footer}</div> : null}
+        {footer ? (
+          <div className="border-t border-border p-1">
+            {typeof footer === "function"
+              ? footer(() => {
+                  setOpen(false);
+                  setQ("");
+                })
+              : footer}
+          </div>
+        ) : null}
       </div>
     </Popover>
   );

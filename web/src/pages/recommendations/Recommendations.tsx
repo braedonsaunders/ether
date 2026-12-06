@@ -10,7 +10,6 @@ import {
   Input,
   Popover,
   Select,
-  SearchSelect,
   Spinner,
   Switch,
   cn,
@@ -351,7 +350,7 @@ function PageRowView({
   const mode = row.mode ?? pageRow?.placement.mode ?? "auto";
   const pinnedPosition = position ?? pageRow?.placement.position;
   const personal = row.personal || row.kind === "continue" || row.kind === "up-next";
-  const draggable = Boolean(pageRow && !banner && mode === "pinned" && !unavailable);
+  const draggable = Boolean(pageRow && !banner && mode !== "hide" && !unavailable);
   const pinLabel = mode === "pinned" ? placementLabel("auto") : t("Keep in this spot");
   const hideLabel =
     mode === "hide"
@@ -439,7 +438,6 @@ function PageRowView({
           {draggable ? (
             <>
               <Button
-                data-row-move=""
                 variant="ghost"
                 size="sm"
                 className="size-8 px-0"
@@ -451,7 +449,6 @@ function PageRowView({
                 <ArrowUp size={15} />
               </Button>
               <Button
-                data-row-move=""
                 variant="ghost"
                 size="sm"
                 className="size-8 px-0"
@@ -789,6 +786,7 @@ function PageEditor({
   setParams: ReturnType<typeof useSearchParams>[1];
 }) {
   const { locale } = useLocale();
+  const workspaceTitle = t("Home screens");
   const navigate = useNavigate();
   const addParam = params.get("add");
   const asParam = params.get("as");
@@ -812,19 +810,10 @@ function PageEditor({
   const [scopeRequest, setScopeRequest] = useState<{ run: (viewer: number | null) => void } | null>(
     null,
   );
-  const [launcher, setLauncher] = useState(() => {
-    try {
-      return localStorage.getItem("ether.recommendations.hide-tasks") !== "1";
-    } catch {
-      return true;
-    }
-  });
-  const [guidedTask, setGuidedTask] = useState<"child" | "hide" | "order" | null>(null);
   const [availableOpen, setAvailableOpen] = useState(false);
   const [rowMenu, setRowMenu] = useState<string | null>(null);
   const [rowDetails, setRowDetails] = useState(false);
-  const screenPicker = useRef<HTMLDivElement>(null);
-  const rowList = useRef<HTMLDivElement>(null);
+  const [childPickerOpen, setChildPickerOpen] = useState(false);
   const scopePromptRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (!scopeRequest) return;
@@ -2394,19 +2383,6 @@ function PageEditor({
     setRowMenu(null);
     setScopeRequest(null);
     setQuery({ editing: null, as: value, row: null, add: null });
-    if (guidedTask === "child" && Number(value)) {
-      const viewer = viewerById.get(Number(value));
-      if (viewer && !viewer.isOwner) {
-        launchChild(viewer.id);
-        setGuidedTask(null);
-      }
-    }
-    if (guidedTask === "hide" && Number(value)) {
-      const row = visibleRows.find(
-        (entry) => entry.row.kind !== FEATURED_BANNER && entry.row.rowId,
-      );
-      if (row) setRowMenu(row.row.hubId);
-    }
   }
 
   const actions = (
@@ -2489,7 +2465,7 @@ function PageEditor({
         );
     return (
       <Workspace
-        title={t("Home screens")}
+        title={workspaceTitle}
         subtitle={
           addParam?.startsWith("collections:")
             ? t("Which page should the collections go on?")
@@ -2548,7 +2524,6 @@ function PageEditor({
       />
     </div>
   ) : null;
-  const pageRows = draft?.rows.filter((row) => row.source.kind !== FEATURED_BANNER) ?? [];
   const pageLength = draft ? effectiveLength(draft, previewAs) : {};
   const rowLimit =
     pageLength.byDevice?.[device] ?? pageLength.rows ?? doc.data?.defaultLength ?? 20;
@@ -2557,40 +2532,6 @@ function PageEditor({
   ).length;
   const settingsBody = draft ? (
     <div className="space-y-5">
-      {editingFor == null ? (
-        <div className="space-y-2">
-          <Button
-            variant="outline"
-            size="sm"
-            disabled={!pageRows.length}
-            onClick={() => {
-              const allPinned = draft.rows.every(
-                (r) => r.source.kind === FEATURED_BANNER || r.placement.mode === "pinned",
-              );
-              update((p) =>
-                pinRowsInListOrder({
-                  ...p,
-                  rows: p.rows.map((row) =>
-                    row.source.kind === FEATURED_BANNER
-                      ? row
-                      : {
-                          ...row,
-                          placement: withMode(row.placement, allPinned ? "auto" : "pinned"),
-                        },
-                  ),
-                }),
-              );
-            }}
-          >
-            {pageRows.length &&
-            draft.rows.every(
-              (r) => r.source.kind === FEATURED_BANNER || r.placement.mode === "pinned",
-            )
-              ? t("Let Ether place all rows")
-              : t("Keep all rows in this order")}
-          </Button>
-        </div>
-      ) : null}
       <Section title={t("Length")}>
         <Line
           label={t("Up to")}
@@ -2723,16 +2664,10 @@ function PageEditor({
       </div>
     ) : null;
 
+  const childViewers = (viewers ?? []).filter((viewer) => !viewer.isOwner);
   const toolbar = (
-    <div className="sticky top-0 z-20 border-b border-border bg-bg/95 px-3 py-2 backdrop-blur sm:px-6">
-      {guidedTask === "hide" ? (
-        <p
-          role="status"
-          className="mb-2 max-w-full whitespace-normal break-words text-sm text-fg-muted"
-        >
-          {t("Choose a viewer, then use the row’s menu to hide it.")}
-        </p>
-      ) : null}
+    <header className="shrink-0 border-b border-border bg-bg px-3 py-2 sm:px-6">
+      <h1 className="sr-only">{workspaceTitle}</h1>
       <div className="flex flex-wrap items-center gap-2">
         <ToolbarPicker
           ariaLabel={t("Page")}
@@ -2743,7 +2678,7 @@ function PageEditor({
             setQuery({ page: v, row: null, add: null });
           }}
           searchable
-          className="order-1 min-w-0 max-w-[60vw] justify-start text-left font-semibold sm:max-w-xs"
+          className="min-w-0 max-w-[60vw] justify-start text-left font-semibold sm:max-w-xs"
           trigger={
             <span className="inline-flex min-w-0 items-center gap-1.5">
               {pageKey === PAGE_HOME ? (
@@ -2760,36 +2695,42 @@ function PageEditor({
               : [{ value: pageKey, label: pageName, group: "", icon: null, hint: "" }]),
           ]}
         />
-        <div
-          ref={screenPicker}
-          className="order-1 inline-flex min-w-0 items-center gap-2 text-xs font-medium text-fg-muted"
-        >
-          {t("Showing")}
-          <SearchSelect
-            ariaLabel={t("Whose screen")}
-            className="max-w-64"
-            value={shown}
-            searchPlaceholder={t("Search viewers by name")}
-            searchable
-            onChange={chooseScreen}
-            options={[
-              {
-                value: "everyone",
-                label: t("Everyone"),
-                hint: t("Typical viewer, no watch history"),
-              },
-              ...[...(viewers ?? [])]
-                .sort((a, b) => viewerSortPriority(b) - viewerSortPriority(a))
-                .map((viewer) => ({
-                  value: String(viewer.id),
-                  label:
-                    pageKey === PAGE_HOME
-                      ? t("{viewer}’s {page}", { viewer: viewerName(viewer), page: pageName })
-                      : viewerName(viewer),
-                })),
-            ]}
-          />
-        </div>
+        <ToolbarPicker
+          ariaLabel={t("Whose screen")}
+          className="max-w-64"
+          value={shown}
+          searchPlaceholder={t("Search viewers by name")}
+          searchable
+          onChange={chooseScreen}
+          trigger={<span className="truncate">{shownName ?? t("Everyone")}</span>}
+          options={[
+            {
+              value: "everyone",
+              label: t("Everyone"),
+              hint: t("Typical viewer, no watch history"),
+            },
+            ...[...(viewers ?? [])]
+              .sort((a, b) => viewerSortPriority(b) - viewerSortPriority(a))
+              .map((viewer) => ({
+                value: String(viewer.id),
+                label: viewerName(viewer),
+              })),
+          ]}
+          footer={
+            childViewers.length
+              ? (close) => (
+                  <RowAction
+                    label={t("Set up a kid’s viewing")}
+                    close={close}
+                    onClick={() => {
+                      if (shownViewer && !shownViewer.isOwner) launchChild(shownViewer.id);
+                      else setChildPickerOpen(true);
+                    }}
+                  />
+                )
+              : undefined
+          }
+        />
         <Popover
           open={previewOpen}
           onOpenChange={setPreviewOpen}
@@ -2799,16 +2740,18 @@ function PageEditor({
             <Button
               variant="outline"
               size="sm"
-              className="order-2 gap-1.5"
+              className="h-8 gap-1.5"
               onClick={() => setPreviewOpen(!previewOpen)}
               aria-haspopup="dialog"
               aria-expanded={previewOpen}
             >
               <Eye size={13} />{" "}
-              {t("Preview on: {device} · {when}", {
-                device: deviceLabel(device),
-                when: at ? formatPreviewAt(at) : t("Now"),
-              })}
+              {at
+                ? t("Preview on: {device} · {when}", {
+                    device: deviceLabel(device),
+                    when: formatPreviewAt(at),
+                  })
+                : t("Preview on {device}", { device: deviceLabel(device) })}
               <ChevronDown size={13} />
             </Button>
           }
@@ -2850,26 +2793,25 @@ function PageEditor({
             ) : null}
           </label>
         </Popover>
-        <span className="order-2 ml-auto flex items-center gap-2 sm:order-3">
+        <div className="ml-auto flex min-w-0 items-center gap-2">
           {previewing ? <Spinner size={12} label={t("Building the page")} /> : null}
           <Button
             variant="outline"
             size="sm"
             className="h-8 gap-1.5"
+            aria-label={t("Page settings")}
             onClick={() => withScope(openSettings)}
           >
             <Settings2 size={14} />
-            {t("Page settings")}
+            {tn(rowLimit, "Up to {count} row", "Up to {count} rows")}
           </Button>
-        </span>
+          <Button size="sm" className="h-8 gap-1.5" disabled={!draft} onClick={openRecommendedAdd}>
+            <Plus size={15} /> {t("Add a row")}
+          </Button>
+        </div>
       </div>
       {scopePrompt}
-      {guidedTask === "child" ? (
-        <p className="mt-2 max-w-full whitespace-normal break-words text-sm text-fg-muted">
-          {t("Choose the viewer you want to set up as a child.")}
-        </p>
-      ) : null}
-    </div>
+    </header>
   );
 
   const saveConfirmation =
@@ -2956,12 +2898,6 @@ function PageEditor({
       </div>
     ) : null;
 
-  const startOrder = () => {
-    setGuidedTask("order");
-    rowList.current
-      ?.querySelector<HTMLButtonElement>("button[data-row-move]:enabled")
-      ?.focus({ preventScroll: true });
-  };
   function launchChild(viewer: number) {
     if (pageKey !== PAGE_HOME) {
       setQuery({
@@ -2977,20 +2913,6 @@ function PageEditor({
     setQuery({ editing: String(viewer), as: null, row: null, add: null });
     setChildSetup(true);
   }
-
-  const startViewerTask = (task: "child" | "hide") => {
-    if (shownViewer && task === "child" && !shownViewer.isOwner) {
-      launchChild(shownViewer.id);
-    } else if (shownViewer && task === "hide") {
-      setGuidedTask("hide");
-      rowList.current
-        ?.querySelector<HTMLButtonElement>('button[aria-haspopup="menu"]')
-        ?.focus({ preventScroll: true });
-    } else {
-      setGuidedTask(task);
-      screenPicker.current?.querySelector("button")?.click();
-    }
-  };
 
   const hiddenIsGone =
     hidePreview?.context === dedupeContext &&
@@ -3202,111 +3124,15 @@ function PageEditor({
   };
 
   const pageView = (
-    <div className="mx-auto max-w-6xl">
-      <header className="mb-4">
-        <h2 className="text-2xl font-semibold tracking-tight text-fg sm:text-3xl">{pageName}</h2>
-        <p className="mt-1 text-sm text-fg-muted">
-          {pageKey === PAGE_HOME && !shownName
-            ? t("This is your Home screen: what every app shows first.")
-            : t(
-                "This is what {viewer} sees first on {page}. Drag to reorder or click a row to change it.",
-                {
-                  viewer: shownName ?? t("a typical viewer"),
-                  page: pageName,
-                },
-              )}
+    <div className="min-w-0">
+      {preview?.personalPicksPendingFor ? (
+        <p className="mb-3 text-xs text-fg-muted" role="status">
+          {t("Personal picks are still being prepared for {viewer}", {
+            viewer: preview.personalPicksPendingFor,
+          })}
         </p>
-        <p className="mt-1 text-xs text-fg-muted">
-          {appsLine(summary?.apps, pageKey === PAGE_HOME, locale)}
-          {preview ? (
-            <span>
-              {" · "}
-              {t("Rows shown: {count}", {
-                count: visibleRows.filter(
-                  ({ position, row }) =>
-                    position != null && (!provisionalRowId || row.rowId !== provisionalRowId),
-                ).length,
-              })}
-              {visibleRows.some(({ row }) => row.kind === FEATURED_BANNER) ? (
-                <>
-                  {" · "}
-                  {t("Top banner")}
-                </>
-              ) : null}
-            </span>
-          ) : null}
-        </p>
-        {preview?.personalPicksPendingFor ? (
-          <p className="mt-2 text-sm text-fg-muted" role="status">
-            {t("Personal picks are still being prepared for {viewer}", {
-              viewer: preview.personalPicksPendingFor,
-            })}
-          </p>
-        ) : null}
-      </header>
+      ) : null}
       {saveConfirmation}
-      {launcher ? (
-        <div className="mb-4 flex flex-wrap items-center gap-2 rounded-xl border border-border bg-surface p-2.5">
-          <Button
-            size="sm"
-
-            onClick={openRecommendedAdd}
-          >
-            <Plus size={15} /> {t("Add a row")}
-          </Button>
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={startOrder}
-            disabled={visibleRows.filter(({ position }) => position != null).length < 2}
-          >
-            {t("Change the order")}
-          </Button>
-          <Button variant="outline" size="sm" onClick={() => startViewerTask("hide")}>
-            {t("Hide a row for someone")}
-          </Button>
-          <Button variant="outline" size="sm" onClick={() => startViewerTask("child")}>
-            {pageKey === PAGE_HOME ? t("Make a kid’s Home") : t("Set up a kid’s viewing")}
-          </Button>
-          <Button
-            variant="ghost"
-            size="sm"
-            className="ml-auto size-8 px-0"
-            aria-label={t("Dismiss")}
-            onClick={() => {
-              setLauncher(false);
-              try {
-                localStorage.setItem("ether.recommendations.hide-tasks", "1");
-              } catch {
-                /* Storage may be disabled. */
-              }
-            }}
-          >
-            <X size={14} />
-          </Button>
-        </div>
-      ) : (
-        <div className="mb-3 flex gap-2">
-          <Button size="sm" onClick={openRecommendedAdd}>
-            <Plus size={15} /> {t("Add a row")}
-          </Button>
-          <Button
-            variant="ghost"
-            size="sm"
-            onClick={() => {
-              setLauncher(true);
-              try {
-                localStorage.removeItem("ether.recommendations.hide-tasks");
-              } catch {
-                /* Storage may be disabled. */
-              }
-            }}
-          >
-            {t("Show setup shortcuts")}
-          </Button>
-        </div>
-      )}
-
       {shownViewerId &&
       (unfinishedChild === shownViewerId || unfinishedSetup(shownViewerId)) &&
       !childSetup ? (
@@ -3389,11 +3215,6 @@ function PageEditor({
                 </p>
               ) : null}
             </div>
-          ) : null}
-          {shownViewer && !shownViewer.isOwner ? (
-            <Button variant="ghost" size="sm" onClick={() => startViewerTask("child")}>
-              {t("Set up {viewer} as a child", { viewer: viewerName(shownViewer) })}
-            </Button>
           ) : null}
           {(hasNoRatingLimit || (editingViewer && !configuredRating && !editingViewer.isOwner)) &&
           previewViewer ? (
@@ -3510,29 +3331,7 @@ function PageEditor({
           <Spinner size={22} label={t("Building the page")} />
         </div>
       ) : (
-        <div
-          ref={rowList}
-          className={cn(
-            "space-y-2",
-            device === "tv" &&
-              "rounded-[1.35rem] border-4 border-border bg-bg-subtle/45 p-2 ring-1 ring-border-subtle sm:p-3",
-          )}
-        >
-          {device === "tv" ? (
-            <div aria-hidden className="flex justify-center pb-1">
-              <span className="h-1 w-10 rounded-full bg-border" />
-            </div>
-          ) : null}
-          {guidedTask === "order" ? (
-            <p
-              role="status"
-              className="rounded-lg border border-primary/35 bg-primary-subtle p-2.5 text-sm"
-            >
-              {t(
-                "Use the arrows on rows with a set position. For other rows, choose Keep in this spot first.",
-              )}
-            </p>
-          ) : null}
+        <div className="space-y-2">
           {visibleRows.map((item, index) => (
             <div key={item.row.hubId}>
               {renderRow(item, index)}
@@ -3556,13 +3355,6 @@ function PageEditor({
                 unavailableRows.length
                   ? t("See the available rows below or choose Add a row.")
                   : undefined
-              }
-              action={
-                !launcher ? (
-                  <Button size="sm" onClick={openRecommendedAdd}>
-                    <Plus size={15} /> {t("Add a row")}
-                  </Button>
-                ) : undefined
               }
             />
           ) : null}
@@ -3591,16 +3383,6 @@ function PageEditor({
               )}
             </p>
             <div className="flex flex-wrap items-center gap-2">
-              <label className="flex items-center gap-2">
-                {t("Viewers see up to")}
-                <LengthInput
-                  label={t("Up to how many rows")}
-                  value={length.rows}
-                  placeholder={doc.data?.defaultLength}
-                  onChange={(rows) => withScope((scope) => setLength({ ...length, rows }, scope))}
-                />
-                {t("rows")}
-              </label>
               <Button
                 variant="ghost"
                 size="sm"
@@ -3646,13 +3428,12 @@ function PageEditor({
 
   return (
     <>
-      <Workspace title={t("Home screens")}>
+      <Workspace title={workspaceTitle} header={toolbar}>
         {state ?? (
           <div
             data-workspace-scroll=""
             className="app-scroll flex min-h-0 flex-1 flex-col overflow-y-auto overflow-x-hidden bg-bg"
           >
-            {toolbar}
             <main
               aria-label={t("The page: edit rows right here")}
               className="flex-1 p-3 sm:px-6 sm:py-4"
@@ -3695,6 +3476,30 @@ function PageEditor({
             ]}
           />
           {settingsTab === "tuning" ? tuningBody : settingsBody}
+        </div>
+      </Drawer>
+      <Drawer
+        open={childPickerOpen}
+        onClose={() => setChildPickerOpen(false)}
+        title={t("Set up a kid’s viewing")}
+        size="sm"
+      >
+        <div className="grid gap-2">
+          <p className="text-sm text-fg-muted">
+            {t("Choose the viewer you want to set up as a child.")}
+          </p>
+          {childViewers.map((viewer) => (
+            <Button
+              key={viewer.id}
+              variant="outline"
+              onClick={() => {
+                setChildPickerOpen(false);
+                launchChild(viewer.id);
+              }}
+            >
+              {viewerName(viewer)}
+            </Button>
+          ))}
         </div>
       </Drawer>
       {childSetup && editingViewer && !editingViewer.isOwner && saved ? (
@@ -3996,20 +3801,6 @@ function PageEditor({
       />
     </>
   );
-}
-
-function appsLine(apps: string[] | undefined, home: boolean, locale: string): string | null {
-  if (!apps?.length && !home) return null;
-  const labels = [
-    { id: "vela", names: ["Vela"] },
-    { id: "silo", names: ["Silo"] },
-    { id: "mediaBrowser", names: ["Jellyfin", "Emby"] },
-    { id: "plex", names: ["Plex"] },
-  ];
-  const names = labels.filter(({ id }) => home || apps?.includes(id)).flatMap((app) => app.names);
-  return t("Applies to: {apps}", {
-    apps: new Intl.ListFormat(locale, { type: "unit" }).format(names),
-  });
 }
 
 function draftBaseKey(page: RowPage): string {
