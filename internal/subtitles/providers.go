@@ -313,14 +313,7 @@ func releaseMatch(wanted string, c Candidate) int {
 	want := tokens(wanted)
 	best := 0
 	for _, name := range names {
-		clean := func(s string) string {
-			s = strings.ToLower(strings.TrimSpace(s))
-			for _, ext := range []string{".mkv", ".mp4", ".avi", ".srt", ".zip"} {
-				s = strings.TrimSuffix(s, ext)
-			}
-			return s
-		}
-		if clean(name) == clean(wanted) {
+		if cleanReleaseName(name) == cleanReleaseName(wanted) {
 			return 2
 		}
 		have := tokens(name)
@@ -335,6 +328,14 @@ func releaseMatch(wanted string, c Candidate) int {
 		}
 	}
 	return best
+}
+
+func cleanReleaseName(name string) string {
+	name = strings.ToLower(strings.TrimSpace(name))
+	for _, ext := range []string{".mkv", ".mp4", ".avi", ".srt", ".zip"} {
+		name = strings.TrimSuffix(name, ext)
+	}
+	return name
 }
 
 func languagePreference(langs, actual string) int {

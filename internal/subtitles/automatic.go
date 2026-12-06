@@ -6,8 +6,10 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"maps"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -220,32 +222,8 @@ func (s *Service) runAutomaticLanguage(ctx context.Context, budget *AutomaticBud
 		finish("error")
 		return err
 	}
-	var chosen, nearest *Candidate
-	release := releaseSig(p.Release)
-	for _, c := range candidates {
-		if langtag.MatchTier(lang, c.Language) == 0 || !selectionSatisfies(selection{Forced: c.Forced, SDH: c.HearingImp}, p.Preferences) {
-			continue
-		}
-		// A subtitle made for this release (its hash, or its exact name)
-		// is taken first.
-		if c.HashMatch || releaseMatch(p.Release, c) >= 2 || (release != "any" && releaseSig(c.Release) == release) {
-			copy := c
-			chosen = &copy
-			break
-		}
-		// Otherwise the best-ranked subtitle of the same edition, which the
-		// caller aligns to the playing source (StartCorrection). A debrid or
-		// Usenet release rarely has a subtitle filed under its exact name,
-		// so without this most automatic lookups ended in no_match while a
-		// manual search found a usable subtitle at once. A popularity score
-		// alone still never picks a different cut, nor a machine translation.
-		if nearest == nil && !c.AITranslated && sameEdition(p.Release, c) {
-			copy := c
-			nearest = &copy
-		}
-	}
-	if chosen == nil && nearest != nil {
-		chosen = nearest
+	chosen, fallback := automaticCandidate(p.Release, lang, p.Preferences, candidates)
+	if fallback {
 		s.log.Info("automatic subtitle nearest release", "viewer", p.Viewer, "key", p.Title.Key, "language", lang, "release", chosen.Release)
 	}
 	if chosen == nil {
@@ -306,38 +284,51 @@ func (s *Service) runAutomaticLanguage(ctx context.Context, budget *AutomaticBud
 	return nil
 }
 
-// editionWords name a cut of a film whose running time and timing differ
-// from the theatrical one. "directors" also matches "Director's" (the
-// apostrophe splits it into "director" and a dropped "s").
-var editionWords = map[string]string{
-	"extended": "extended", "unrated": "unrated", "uncut": "uncut",
-	"director": "directors", "directors": "directors", "ultimate": "ultimate", "redux": "redux",
+// The list is already ranked by the provider search. Keep its first eligible
+// fallback while looking for an exact release anywhere in the list.
+func automaticCandidate(release, lang string, prefs Preferences, candidates []Candidate) (*Candidate, bool) {
+	var nearest *Candidate
+	clean := cleanReleaseName(release)
+	words := tokens(clean)
+	for i := range candidates {
+		c := &candidates[i]
+		if c.AITranslated || langtag.MatchTier(lang, c.Language) == 0 || !selectionSatisfies(selection{Forced: c.Forced, SDH: c.HearingImp}, prefs) {
+			continue
+		}
+		names := append([]string{c.Release, c.FileName}, c.Releases...)
+		if c.HashMatch || slices.ContainsFunc(names, func(name string) bool {
+			name = cleanReleaseName(name)
+			return name == clean || (len(words) > 0 && maps.Equal(words, tokens(name)))
+		}) {
+			return c, false
+		}
+		if nearest == nil && sameEdition(release, *c) {
+			nearest = c
+		}
+	}
+	return nearest, nearest != nil
 }
+
+// Match whole labels after normalizing release separators and apostrophes.
+var editionLabel = regexp.MustCompile(`\b(extended|unrated|uncut|director(?:s| s)? cut|ultimate|redux|imax|theatrical|final cut|special edition|remastered)\b`)
 
 func editions(names ...string) map[string]bool {
 	out := map[string]bool{}
 	for _, name := range names {
-		for word := range tokens(name) {
-			if e, ok := editionWords[word]; ok {
-				out[e] = true
+		normalized := tokenSplit.ReplaceAllString(strings.ToLower(name), " ")
+		for _, label := range editionLabel.FindAllString(normalized, -1) {
+			if strings.HasPrefix(label, "director") {
+				label = "directors cut"
 			}
+			out[label] = true
 		}
 	}
 	return out
 }
 
-// sameEdition reports whether candidate c names the same cut as the release:
-// both the theatrical one, or both the same extended, unrated or other cut.
+// sameEdition requires matching labels, including when neither side has one.
 func sameEdition(release string, c Candidate) bool {
 	want := editions(release)
 	have := editions(append([]string{c.Release, c.FileName}, c.Releases...)...)
-	if len(want) != len(have) {
-		return false
-	}
-	for e := range want {
-		if !have[e] {
-			return false
-		}
-	}
-	return true
+	return maps.Equal(want, have)
 }
