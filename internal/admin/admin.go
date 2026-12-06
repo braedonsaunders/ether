@@ -41,6 +41,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
 	"github.com/braedonsaunders/ether/internal/identity"
+	"github.com/braedonsaunders/ether/internal/llm"
 	"github.com/braedonsaunders/ether/internal/plextv"
 	"github.com/braedonsaunders/ether/internal/speedtest"
 	"github.com/braedonsaunders/ether/internal/store"
@@ -248,6 +249,7 @@ type Deps struct {
 	TestOpenSubtitles func(ctx context.Context, cfg config.OpenSubtitles) error
 	TestSubDL         func(ctx context.Context, cfg config.SubDL) error
 	TestSubSource     func(ctx context.Context, cfg config.SubSource) error
+	LLMHealth         *llm.HealthTracker
 	TestLLM           func(ctx context.Context, cfg config.LLM) error
 	// LLMModels lists the models the provider in cfg offers.
 	LLMModels func(ctx context.Context, cfg config.LLM) ([]LLMModel, error)
@@ -655,6 +657,10 @@ func (h *Handler) routes() *route.Mux {
 	api("POST /api/test/subdl", h.handleTestSubDL)
 	api("POST /api/test/subsource", h.handleTestSubSource)
 	api("POST /api/test/llm", h.handleTestLLM)
+	api("GET /api/llm/health", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, http.StatusOK, h.deps.LLMHealth.Snapshot())
+	})
 	api("GET /api/llm/providers", h.handleLLMProviders)
 	api("POST /api/llm/models", h.handleLLMModels)
 	api("POST /api/test/trakt", h.handleTestTrakt)

@@ -26,7 +26,7 @@ import { SaveBar } from "../../components/SaveBar";
 import { localized, t, tn } from "../../i18n";
 import { api, apiFetch, ApiError, errorMessage, type TestFn } from "../../lib/api";
 import { useAsync, useInterval } from "../../lib/hooks";
-import type { EtherConfig } from "../../lib/types";
+import type { EtherConfig, LLMHealth } from "../../lib/types";
 import { MetadataCatalogue } from "./MetadataCatalogue";
 import {
   builtinMetadataSources,
@@ -49,6 +49,7 @@ import {
   type ContentService,
 } from "./ContentIntegrations";
 import { LanguageFeatures } from "./LanguageFeatures";
+import { LanguageModelHealth, languageModelStatus } from "./LanguageModelHealth";
 import { LanguageModelSettings } from "./LanguageModel";
 import {
   asObj,
@@ -558,6 +559,19 @@ export function ConnectedServices({
   const config = useAsync(() => api.getConfig(), []);
   const ratings = useAsync(() => apiFetch<RatingSettings>("/discovery/ratings/settings"), []);
   const cfg = config.data;
+  const showLLMHealth = Boolean(cfg?.llm?.enabled && (tab === "llm" || tab === "overview"));
+  const llmHealth = useAsync(
+    async (signal) =>
+      showLLMHealth
+        ? { config: cfg?.llm, health: await apiFetch<LLMHealth>("/llm/health", { signal }) }
+        : undefined,
+    [cfg?.llm, showLLMHealth, tab],
+  );
+  const reloadLLMHealth = llmHealth.reload;
+  useInterval(() => void reloadLLMHealth(), showLLMHealth ? 15000 : null);
+  const modelHealth =
+    !llmHealth.error && llmHealth.data?.config === cfg?.llm ? llmHealth.data?.health : undefined;
+  const aiStatus = languageModelStatus(cfg?.llm, modelHealth, Boolean(llmHealth.error));
   const sources = useAsync(metadataSourcesOverview, []);
   const metadataList = sources.data?.sources;
   const metadataEndpoints = sources.data?.endpoints;
@@ -776,24 +790,31 @@ export function ConnectedServices({
     }
   }
 
-  const runTest = useCallback((s: Service, value: Obj) => {
-    if (!s.test) return;
-    setTests((prev) => ({ ...prev, [s.configKey]: { status: "running" } }));
-    s.test(value).then(
-      (r) =>
-        setTests((prev) => ({
-          ...prev,
-          [s.configKey]: r.ok
-            ? { status: "ok", durationMs: r.durationMs }
-            : { status: "fail", message: r.error ?? t("failed") },
-        })),
-      (e) =>
-        setTests((prev) => ({
-          ...prev,
-          [s.configKey]: { status: "fail", message: (e as Error).message },
-        })),
-    );
-  }, []);
+  const runTest = useCallback(
+    (s: Service, value: Obj) => {
+      if (!s.test) return;
+      setTests((prev) => ({ ...prev, [s.configKey]: { status: "running" } }));
+      s.test(value)
+        .then(
+          (r) =>
+            setTests((prev) => ({
+              ...prev,
+              [s.configKey]: r.ok
+                ? { status: "ok", durationMs: r.durationMs }
+                : { status: "fail", message: r.error ?? t("failed") },
+            })),
+          (e) =>
+            setTests((prev) => ({
+              ...prev,
+              [s.configKey]: { status: "fail", message: (e as Error).message },
+            })),
+        )
+        .finally(() => {
+          if (s.tab === "llm") void reloadLLMHealth();
+        });
+    },
+    [reloadLLMHealth],
+  );
 
   const applySection = (
     key: Service["configKey"] | "catalog" | "availability",
@@ -1244,6 +1265,7 @@ export function ConnectedServices({
                   onPlexSetup={setupPlex}
                   plexServers={plexServers}
                   stored={stored}
+                  aiStatus={aiStatus}
                   ratings={ratings.data}
                   busyId={busyId}
                   locked={locked}
@@ -1280,12 +1302,9 @@ export function ConnectedServices({
               enabled={flagOf(stored?.[s.configKey], s.flag)}
               ready={!s.blockEnable?.(stored?.[s.configKey] ?? {})}
               statusLabel={
-                s.tab === "remuxdb"
-                  ? t("On")
-                  : s.tab === "llm" && stored?.llm?.builtIn === true
-                    ? t("Built in")
-                    : undefined
+                s.tab === "remuxdb" ? t("On") : s.tab === "llm" ? aiStatus.label : undefined
               }
+              statusVariant={s.tab === "llm" ? aiStatus.variant : undefined}
               onToggle={(next) => void toggleService(s, next)}
               disabled={locked || !!flagEnv || !!flagLocked}
               toggleHelp={
@@ -1327,6 +1346,9 @@ export function ConnectedServices({
                           : t("Connect viewer accounts to sync watch history.")
               }
             >
+              {s.tab === "llm" && modelHealth?.configured && stored?.llm?.enabled ? (
+                <LanguageModelHealth health={modelHealth} />
+              ) : null}
               {s.form ? (
                 <s.form
                   value={value}
@@ -1575,6 +1597,7 @@ function ServiceOverview({
   arrCards,
   ownerPosters,
   stored,
+  aiStatus,
   ratings,
   busyId,
   locked,
@@ -1606,6 +1629,7 @@ function ServiceOverview({
   posterCards: ReactNode;
   posterSavedNote?: ReactNode;
   stored: Record<string, Obj> | null;
+  aiStatus: ReturnType<typeof languageModelStatus>;
   ratings: RatingSettings | undefined;
   busyId: string | null;
   locked: boolean;
@@ -1899,18 +1923,13 @@ function ServiceOverview({
           description={t(
             "Describe-it collections, themed Home rows, natural-language search and recaps.",
           )}
-          status={llmStatus(on("llm"), saved("llm"))}
+          status={<Badge variant={aiStatus.variant}>{aiStatus.label}</Badge>}
+          sourceLabel={saved("llm").builtIn === true ? t("Built in") : undefined}
           {...controls("llm")}
         />
       </IntegrationGroup>
     </>
   );
-}
-
-function llmStatus(enabled: boolean, saved: Obj) {
-  if (!enabled) return <Badge variant="secondary">{t("Off")}</Badge>;
-  if (saved.builtIn === true) return <Badge variant="success">{t("Built in")}</Badge>;
-  return switchStatus(enabled, Boolean(saved.model), t("Needs a model"));
 }
 
 function introStatus(enabled: boolean, apiKey: unknown) {

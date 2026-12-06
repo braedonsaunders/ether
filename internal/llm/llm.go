@@ -39,6 +39,7 @@ type Message struct {
 // Client talks to the owner's chosen provider (config.LLMProviders).
 type Client struct {
 	cfg        config.LLM
+	health     *HealthTracker
 	http       *http.Client
 	retryDelay func(int) time.Duration
 	log        *slog.Logger
@@ -48,6 +49,7 @@ type Client struct {
 // ClientOptions build a Client from a config snapshot.
 type ClientOptions struct {
 	Config     config.LLM
+	Health     *HealthTracker
 	HTTPClient *http.Client
 	Logger     *slog.Logger
 }
@@ -64,7 +66,7 @@ func NewClient(opts ClientOptions) *Client {
 	if !cfg.BuiltIn {
 		cfg = cfg.Effective()
 	}
-	return &Client{cfg: cfg, http: opts.HTTPClient, log: opts.Logger, retryDelay: completionRetryDelay}
+	return &Client{cfg: cfg, health: opts.Health, http: opts.HTTPClient, log: opts.Logger, retryDelay: completionRetryDelay}
 }
 
 // UpdateConfig swaps the LLM settings.
@@ -152,6 +154,7 @@ func (c *Client) chat(ctx context.Context, msgs []Message, jsonMode bool) (strin
 	if base == "" || cfg.Model == "" {
 		return "", fmt.Errorf("llm endpoint and model are required")
 	}
+	generation := c.health.begin(cfg)
 	var content string
 	var err error
 	switch p.API {
@@ -162,6 +165,7 @@ func (c *Client) chat(ctx context.Context, msgs []Message, jsonMode bool) (strin
 	default:
 		content, err = c.openAIChat(ctx, base, cfg, msgs, jsonMode)
 	}
+	c.health.finish(generation, err)
 	return StripReasoning(content), err
 }
 
@@ -183,6 +187,7 @@ func (c *Client) Complete(ctx context.Context, opts CompleteOptions) (string, er
 	if budget <= 0 {
 		budget = defaultChatMaxTokens
 	}
+	generation := c.health.begin(cfg)
 	var content string
 	var err error
 	switch p.API {
@@ -193,6 +198,7 @@ func (c *Client) Complete(ctx context.Context, opts CompleteOptions) (string, er
 	default:
 		content, err = c.openAIComplete(ctx, base, cfg, opts.Messages, opts.JSONMode, budget, opts.Temperature)
 	}
+	c.health.finish(generation, err)
 	if errors.Is(err, errTruncated) {
 		err = nil
 	}
@@ -389,7 +395,12 @@ type providerHTTPError struct {
 	message string
 }
 
-func (e *providerHTTPError) Error() string { return e.status + ": " + e.message }
+func (e *providerHTTPError) Error() string {
+	if e.status == "" {
+		return e.message
+	}
+	return e.status + ": " + e.message
+}
 
 // providerMessage pulls error.message out of an error body (OpenAI and
 // Anthropic both use that shape; Gemini wraps it in a one-element array),

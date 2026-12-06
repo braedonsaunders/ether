@@ -270,6 +270,7 @@ type App struct {
 	simklDevice         *simkl.DeviceManager
 	mdblistTokens       *mdblist.TokenStore
 	llm                 *llm.Service
+	llmHealth           llm.HealthTracker
 	recommend           *recommend.Recommender
 	personalize         *personalize.Engine
 	subtitles           *subtitles.Service
@@ -825,6 +826,7 @@ func (a *App) applyConfig(c config.Config) {
 	c.Cache = c.EffectiveCache()
 	a.applyOutbound(c)
 	a.tmdb.UpdateConfig(c.Catalog)
+	a.llmHealth.SetConfig(c.LLM)
 	a.llm.UpdateConfig(c.LLM)
 	a.fetcher.UpdateConfig(c.Usenet)
 	a.sites.ApplyConfig(c)

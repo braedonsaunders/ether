@@ -21,6 +21,7 @@ admin/admin.go routes GET /api/frontends/{id}/health | read
 admin/admin.go routes GET /api/frontends/{id}/settings | read
 admin/admin.go routes GET /api/frontends/{id}/status | read
 admin/admin.go routes GET /api/health | read
+admin/admin.go routes GET /api/llm/health | read
 admin/admin.go routes GET /api/llm/providers | read
 admin/admin.go routes GET /api/logs | read
 admin/admin.go routes GET /api/logs/download | read

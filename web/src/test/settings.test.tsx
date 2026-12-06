@@ -294,7 +294,9 @@ describe("Settings", () => {
       expect(within(item).getByRole("switch")).toBeInTheDocument();
     }
     expect(within(posters).getByRole("switch")).toBeInTheDocument();
-    expect(within(screen.getByRole("listitem", { name: "Language model" })).getByText("On"));
+    expect(
+      within(screen.getByRole("listitem", { name: "Language model" })).getByText("No calls yet"),
+    ).toBeVisible();
     expect(screen.queryByRole("button", { name: "Test Trakt" })).toBeNull();
     expect(screen.getByRole("listitem", { name: "TheIntroDB" })).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Save Simkl settings" })).toBeNull();
@@ -451,7 +453,7 @@ describe("Settings", () => {
   });
 
   it("gives each service its own tab with its connection test", async () => {
-    renderApp("/services/trakt", {}, (f) => {
+    const { fake } = renderApp("/services/trakt", { llmHealth: "failing" }, (f) => {
       f.state.config.llm.enabled = true;
       f.state.config.trakt = {
         enabled: true,
@@ -464,6 +466,11 @@ describe("Settings", () => {
     fireEvent.click(await screen.findByRole("tab", { name: "Language model" }, WAIT));
     expect(await screen.findByRole("button", { name: "Test endpoint" }, WAIT)).toBeInTheDocument();
     expect(await screen.findByRole("heading", { name: "Language features" }, WAIT)).toBeVisible();
+    expect(
+      (await screen.findAllByText("Calls failing")).some((badge) => !badge.closest("[hidden]")),
+    ).toBe(true);
+    expect(screen.getByText("The provider is unavailable.")).toBeVisible();
+    expect(calls(fake, "POST", "/test/llm")).toHaveLength(0);
   });
 
   it("picks a language-model provider and a model from its live list", async () => {

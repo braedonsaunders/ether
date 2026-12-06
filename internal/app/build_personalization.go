@@ -136,8 +136,9 @@ func (a *App) buildPersonalization(ctx context.Context, cfg config.Config) error
 	})
 	a.closers = append(a.closers, unsubMDBList)
 	a.closers = append(a.closers, a.trakt.Close)
+	a.llmHealth.SetConfig(cfg.LLM)
 	a.llm = llm.New(llm.ServiceOptions{
-		Client:  llm.NewClient(llm.ClientOptions{Config: cfg.LLM, Logger: log.With("component", "llm")}),
+		Client:  llm.NewClient(llm.ClientOptions{Health: &a.llmHealth, Config: cfg.LLM, Logger: log.With("component", "llm")}),
 		Catalog: a.catalog,
 		Logger:  log.With("component", "llm"),
 	})

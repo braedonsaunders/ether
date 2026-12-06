@@ -34,7 +34,7 @@ func (a *App) collectionOptions(cfg config.Config) []collections.Option {
 	a.closers = append(a.closers, a.images.Close)
 	memberArt := collectionMemberArtwork{app: a}
 	renderer := artwork.NewRenderer(memberArt, filepath.Join(dataDir, "cache", "posters"), a.log.With("component", "artwork"))
-	chat := llm.NewClient(llm.ClientOptions{Config: cfg.LLM, Logger: a.log.With("component", "llm")})
+	chat := llm.NewClient(llm.ClientOptions{Health: &a.llmHealth, Config: cfg.LLM, Logger: a.log.With("component", "llm")})
 	a.cfg.Subscribe(func(c config.Config) { chat.UpdateConfig(c.LLM) })
 	return append([]collections.Option{
 		collections.WithTMDB(a.tmdb),

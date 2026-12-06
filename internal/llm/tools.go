@@ -149,7 +149,7 @@ func toolsRefusal(status int, body []byte) error {
 		isToolRefusal(msg) {
 		return fmt.Errorf("%w: %s", ErrToolsUnsupported, msg)
 	}
-	return fmt.Errorf("llm stream: %s", msg)
+	return &providerHTTPError{code: status, message: "llm stream: " + msg}
 }
 
 // StreamTools streams a tool-calling chat. The channel closes after a done
@@ -166,6 +166,7 @@ func (c *Client) StreamTools(ctx context.Context, req ToolRequest) (<-chan Event
 		return nil, fmt.Errorf("%w: %s", ErrToolsUnsupported, reason)
 	}
 	p, base := cfg.Endpoint()
+	generation := c.health.begin(cfg)
 	out := make(chan Event, 32)
 	go func() {
 		defer close(out)
@@ -184,10 +185,15 @@ func (c *Client) StreamTools(ctx context.Context, req ToolRequest) (<-chan Event
 		default:
 			err = c.streamOpenAI(ctx, base, cfg, req, out)
 		}
-		if err != nil {
-			if ctx.Err() != nil {
-				err = ctx.Err()
+		healthErr := err
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			healthErr = ctxErr
+			if err != nil {
+				err = ctxErr
 			}
+		}
+		c.health.finish(generation, healthErr)
+		if err != nil {
 			sendEvent(ctx, out, Event{Kind: EventError, Err: err})
 			return
 		}
@@ -443,6 +449,7 @@ func (c *Client) streamOpenAI(ctx context.Context, base string, cfg config.LLM, 
 			sendEvent(ctx, out, Event{Kind: EventToolCall, ToolCallID: a.id, ToolName: a.name, Input: in})
 		}
 	}
+	var responseErr error
 	err = scanSSE(ctx, rc, func(data []byte) bool {
 		var chunk struct {
 			Choices []struct {
@@ -471,7 +478,7 @@ func (c *Client) streamOpenAI(ctx context.Context, base string, cfg config.LLM, 
 			return true
 		}
 		if chunk.Error != nil {
-			sendEvent(ctx, out, Event{Kind: EventError, Err: toolsRefusal(400, data)})
+			responseErr = toolsRefusal(http.StatusBadRequest, data)
 			return false
 		}
 		if chunk.Usage != nil {
@@ -509,6 +516,9 @@ func (c *Client) streamOpenAI(ctx context.Context, base string, cfg config.LLM, 
 		}
 		return true
 	})
+	if responseErr != nil {
+		return responseErr
+	}
 	if err != nil {
 		return err
 	}
@@ -798,7 +808,8 @@ func (c *Client) streamAnthropic(ctx context.Context, base string, cfg config.LL
 		tool     bool
 	}
 	blocks := map[int]*acc{}
-	return scanSSE(ctx, rc, func(data []byte) bool {
+	var responseErr error
+	err = scanSSE(ctx, rc, func(data []byte) bool {
 		var ev struct {
 			Type    string `json:"type"`
 			Index   int    `json:"index"`
@@ -832,7 +843,7 @@ func (c *Client) streamAnthropic(ctx context.Context, base string, cfg config.LL
 		switch ev.Type {
 		case "error":
 			if ev.Error != nil {
-				sendEvent(ctx, out, Event{Kind: EventError, Err: toolsRefusal(400, data)})
+				responseErr = toolsRefusal(http.StatusBadRequest, data)
 				return false
 			}
 		case "message_start":
@@ -869,6 +880,10 @@ func (c *Client) streamAnthropic(ctx context.Context, base string, cfg config.LL
 		}
 		return true
 	})
+	if responseErr != nil {
+		return responseErr
+	}
+	return err
 }
 
 // --- Google Gemini (native) ---
@@ -978,7 +993,8 @@ func (c *Client) streamGemini(ctx context.Context, base string, cfg config.LLM, 
 	}
 	defer rc.Close()
 	callN := 0
-	return scanSSE(ctx, rc, func(data []byte) bool {
+	var responseErr error
+	err = scanSSE(ctx, rc, func(data []byte) bool {
 		var chunk struct {
 			Candidates []struct {
 				Content struct {
@@ -1004,7 +1020,7 @@ func (c *Client) streamGemini(ctx context.Context, base string, cfg config.LLM, 
 			return true
 		}
 		if chunk.Error != nil {
-			sendEvent(ctx, out, Event{Kind: EventError, Err: toolsRefusal(400, data)})
+			responseErr = toolsRefusal(http.StatusBadRequest, data)
 			return false
 		}
 		if chunk.UsageMetadata != nil {
@@ -1030,4 +1046,8 @@ func (c *Client) streamGemini(ctx context.Context, base string, cfg config.LLM, 
 		}
 		return true
 	})
+	if responseErr != nil {
+		return responseErr
+	}
+	return err
 }

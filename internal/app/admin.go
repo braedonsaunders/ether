@@ -199,9 +199,10 @@ func (a *App) buildAdmin() http.Handler {
 		TestSkipDB: func(ctx context.Context, apiKey string) error {
 			return markers.ProbeSkipDB(ctx, "", apiKey)
 		},
+		LLMHealth: &a.llmHealth,
 		TestLLM: func(ctx context.Context, c config.LLM) error {
 			c.Enabled = true // test the settings before the owner switches them on
-			_, err := llm.NewClient(llm.ClientOptions{Config: c, Logger: a.log.With("component", "llm")}).Chat(ctx,
+			_, err := llm.NewClient(llm.ClientOptions{Health: &a.llmHealth, Config: c, Logger: a.log.With("component", "llm")}).Chat(ctx,
 				[]llm.Message{{Role: "user", Content: "Reply with the word ok."}}, false)
 			return err
 		},

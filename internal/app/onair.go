@@ -48,7 +48,7 @@ func (a *App) buildOnAir() error {
 	}
 	a.pluginContent = onair.NewPluginContentCache()
 	o.PluginSegment = a.pluginContent.Lookup
-	chat := llm.NewClient(llm.ClientOptions{Config: a.cfg.Read().LLM, Logger: a.log.With("component", "onair-llm")})
+	chat := llm.NewClient(llm.ClientOptions{Health: &a.llmHealth, Config: a.cfg.Read().LLM, Logger: a.log.With("component", "onair-llm")})
 	a.cfg.Subscribe(func(c config.Config) { chat.UpdateConfig(c.LLM) })
 	o.Chat = chat
 	o.StaticRequests = func(ctx context.Context, id string) []core.ClipRequest { return a.livetv.GraphicsRequests(ctx, id) }

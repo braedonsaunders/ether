@@ -20,7 +20,7 @@ func (a *App) buildAgent(ctx context.Context, cfg config.Config) (*agentRuntime,
 		// Share the personalization client so applyConfig updates reach the agent.
 		client = a.llm.Client()
 	} else {
-		client = llm.NewClient(llm.ClientOptions{Config: cfg.LLM, Logger: a.log.With("component", "llm")})
+		client = llm.NewClient(llm.ClientOptions{Health: &a.llmHealth, Config: cfg.LLM, Logger: a.log.With("component", "llm")})
 	}
 	svc := agent.New(agent.Options{
 		Model:     client,

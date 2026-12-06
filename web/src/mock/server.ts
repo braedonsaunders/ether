@@ -169,6 +169,7 @@ export interface FakeOptions {
   clientsDir?: "ro" | "ro-missing";
   /** Simulates ETHER_AI_BASE_URL + ETHER_AI_MODEL applied once on an untouched instance. */
   envBuiltInAI?: boolean;
+  llmHealth?: "healthy" | "failing";
   hostedHealth?: boolean;
 }
 
@@ -5355,6 +5356,17 @@ export function createFakeServer(opts: FakeOptions = {}) {
         const cleared = state.lockouts.length;
         state.lockouts = [];
         return json({ ok: true, cleared });
+      }
+      case "GET /llm/health": {
+        const configured =
+          state.config.llm.enabled && Boolean(state.config.llm.model || state.config.llm.builtIn);
+        const scenario = configured ? opts.llmHealth : undefined;
+        return json({
+          configured,
+          lastSuccessAt: scenario ? "2026-12-06T18:20:00Z" : undefined,
+          lastError: scenario === "failing" ? "unavailable" : undefined,
+          consecutiveFailures: scenario === "failing" ? 3 : 0,
+        });
       }
       case "GET /llm/providers":
         return json({ providers: MOCK_LLM_PROVIDERS });

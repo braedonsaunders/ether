@@ -17,7 +17,9 @@ export function installMockBackend(): void {
   // `?agentPace=` sets milliseconds between streamed agent words (default 70).
   setMockAgentEnabled(params.get("model") !== "off");
   setMockAgentPace(Number(params.get("agentPace") ?? 70));
+  const llmHealth = params.get("llmHealth");
   const fake = createFakeServer({
+    llmHealth: llmHealth === "healthy" || llmHealth === "failing" ? llmHealth : undefined,
     latencyMs: 120,
     bootstrap: params.has("ownerSignIn")
       ? {
