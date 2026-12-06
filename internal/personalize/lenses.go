@@ -629,9 +629,6 @@ func languageOrCode(l string) string {
 // genOccasions builds Date Night and Family Night when the viewer's
 // history supports them, and Under 100 Minutes.
 func (b *builder) genOccasions() []*candRow {
-	if !b.personal() {
-		return nil
-	}
 	liked := b.likedOfType(core.TypeMovie)
 	countGenre := func(gs ...string) int {
 		n := 0
@@ -746,29 +743,12 @@ func runtimePhrase(t *core.Title) string {
 // genAcclaimed: films with a trustworthy high rating the viewer hasn't
 // seen, ranked by fit (Top Rated ranks by rating alone).
 func (b *builder) genAcclaimed() []*candRow {
-	if !b.personal() {
-		return nil
-	}
 	src := append(b.list("top_rated", core.TypeMovie, 100),
 		b.browse(core.BrowseQuery{Filter: core.Filter{Type: core.TypeMovie, MinRating: 7}, Sort: core.SortPopularity, Desc: true, Limit: 400})...)
 	src = append(src, b.typedPool(core.TypeMovie)...)
-	var good []core.Title
-	for i := range src {
-		if b.acclaimed(&src[i], 1.5, 7.3) {
-			good = append(good, src[i])
-		}
-	}
-	items := b.rankType(good, core.TypeMovie, func(t *core.Title, _, _ int, fit float64, why string) (float64, string) {
-		return 0.55*fit + 0.35*quality(t) + 0.1*popularity(t), withWhy(ratedPhrase(t), why)
-	})
-	kept := items[:0:0]
-	for _, it := range items {
-		if it.fit >= 0.05 {
-			kept = append(kept, it)
-		}
-	}
+	items := b.rankAcclaimed(src, 1.5, 7.3, 5, 0.55, 0.35, 0.1)
 	r := newRow(KindAcclaimed, "acclaimed", "Acclaimed & Unseen",
-		"Films with a trustworthy high rating you haven't seen, ranked by how well they fit you.", kept)
+		"Well-rated films you haven't watched yet.", items)
 	r.minItems = 5
 	return []*candRow{r}
 }
@@ -776,51 +756,53 @@ func (b *builder) genAcclaimed() []*candRow {
 // genTopGenre: the best-rated titles in each of the viewer's favourite
 // genres of each type.
 func (b *builder) genTopGenre() []*candRow {
-	if !b.personal() {
-		return nil
-	}
 	var rows []*candRow
 	for _, typ := range []core.MediaType{core.TypeMovie, core.TypeShow} {
-		weight := map[string]float64{}
-		for _, e := range b.likedOfType(typ) {
-			for _, g := range normGenres(e.Title.Genres) {
-				weight[g] += e.Weight
+		var genres []string
+		if b.personal() {
+			weight := map[string]float64{}
+			for _, e := range b.likedOfType(typ) {
+				for _, g := range normGenres(e.Title.Genres) {
+					weight[g] += e.Weight
+				}
 			}
+			for g := range weight {
+				if b.taste.Genre[g] >= 0.3 {
+					genres = append(genres, g)
+				}
+			}
+			sort.Slice(genres, func(i, j int) bool {
+				if weight[genres[i]] != weight[genres[j]] {
+					return weight[genres[i]] > weight[genres[j]]
+				}
+				return genres[i] < genres[j]
+			})
 		}
-		genres := make([]string, 0, len(weight))
-		for g := range weight {
-			if b.taste.Genre[g] >= 0.3 {
-				genres = append(genres, g)
+		maxRows := 3
+		if len(genres) == 0 {
+			src := b.browse(core.BrowseQuery{Filter: core.Filter{Type: typ}, Sort: core.SortPopularity, Desc: true, Limit: 300})
+			for _, item := range b.rankAcclaimed(src, 1, 7.2, 5, 0, 0.75, 0.25) {
+				if gs := normGenres(item.t.Genres); len(gs) > 0 {
+					genres = gs
+					break
+				}
 			}
+			maxRows = 1
 		}
-		sort.Slice(genres, func(i, j int) bool {
-			if weight[genres[i]] != weight[genres[j]] {
-				return weight[genres[i]] > weight[genres[j]]
-			}
-			return genres[i] < genres[j]
-		})
 		n := 0
 		var thinFallback *candRow
 		for _, g := range genres {
-			if n >= 3 {
+			if n >= maxRows {
 				break
 			}
 			src := b.browse(core.BrowseQuery{Filter: core.Filter{Type: typ, Genres: []string{g}, MinRating: 7}, Sort: core.SortPopularity, Desc: true, Limit: 300})
-			var good []core.Title
-			for i := range src {
-				if b.acclaimed(&src[i], 1, 7.2) {
-					good = append(good, src[i])
-				}
-			}
-			items := b.rankType(good, typ, func(t *core.Title, _, _ int, fit float64, why string) (float64, string) {
-				return 0.75*quality(t) + 0.25*fit, withWhy(ratedPhrase(t), why)
-			})
+			items := b.rankAcclaimed(src, 1, 7.2, 5, 0.25, 0.75, 0)
 			if len(items) == 0 {
 				continue
 			}
 			noun := genreNoun(g, typ)
 			r := newRow(KindTopGenre, "toprated.genre."+typeTag(typ)+genreSlug(g), "Top-Rated "+noun,
-				fmt.Sprintf("The best-rated %s with enough votes to trust, in one of your favourite genres.", strings.ToLower(noun)), items)
+				fmt.Sprintf("The best-rated %s you haven't watched in this genre.", strings.ToLower(noun)), items)
 			r.minItems = 5
 			if len(items) < 5 {
 				if thinFallback == nil {

@@ -1276,6 +1276,18 @@ export function createFakeServer(opts: FakeOptions = {}) {
       ["trending", "Trending", "Titles trending on TMDB in the time you choose.", "live"],
       ["recently-added", "Recently Added", "Newest additions to a library", "live"],
       [
+        "acclaimed-unseen",
+        "Acclaimed & Unseen",
+        "Highly rated films each viewer hasn't seen, ordered by their taste.",
+        "viewer",
+      ],
+      [
+        "genre-showcase",
+        "Acclaimed in a Genre",
+        "Well-rated, popular titles grouped by genre, with a fresh selection each day.",
+        "viewer",
+      ],
+      [
         "newly-available-episodes",
         "Newly available episodes",
         "Episodes that became playable on this server in the time you choose, newest first, if any are still available.",
@@ -1393,6 +1405,10 @@ export function createFakeServer(opts: FakeOptions = {}) {
     switch (s.kind) {
       case "catalog":
         return catalog;
+      case "ether-row:acclaimed-unseen":
+        return catalog.filter((t) => t.type === "movie" && (t.rating ?? 0) >= 7.3);
+      case "ether-row:genre-showcase":
+        return catalog.filter((t) => (t.rating ?? 0) >= 7 && t.genres?.includes("Drama"));
       case "titles":
         return s.keys.map((k) => byKey.get(k)).filter((t): t is FakeTitle => Boolean(t));
       case "tmdbPerson":

@@ -251,9 +251,6 @@ func limited(t *core.Title) bool {
 
 // genStartNew: series the viewer hasn't started, by fit.
 func (b *builder) genStartNew() []*candRow {
-	if !b.personal() {
-		return nil
-	}
 	items := b.rankType(b.tvCandidates(), core.TypeShow, func(t *core.Title, _, _ int, fit float64, why string) (float64, string) {
 		r := "Start with the pilot"
 		if s := seasonsPhrase(t); s != "" {
@@ -263,7 +260,7 @@ func (b *builder) genStartNew() []*candRow {
 	})
 	kept := items[:0:0]
 	for _, it := range items {
-		if it.fit >= 0.05 {
+		if !b.personal() || it.fit >= 0.05 {
 			kept = append(kept, it)
 		}
 	}
@@ -274,9 +271,6 @@ func (b *builder) genStartNew() []*candRow {
 
 // genBinge: ended multi-season series that fit.
 func (b *builder) genBinge() []*candRow {
-	if !b.personal() {
-		return nil
-	}
 	var in []core.Title
 	for _, t := range b.tvCandidates() {
 		if ended(&t) && t.ChildCount >= 2 && !limited(&t) {
@@ -288,7 +282,7 @@ func (b *builder) genBinge() []*candRow {
 	})
 	kept := items[:0:0]
 	for _, it := range items {
-		if it.fit >= 0.05 {
+		if !b.personal() || it.fit >= 0.05 {
 			kept = append(kept, it)
 		}
 	}
@@ -299,9 +293,6 @@ func (b *builder) genBinge() []*candRow {
 
 // genLimited: one-season stories with an ending.
 func (b *builder) genLimited() []*candRow {
-	if !b.personal() {
-		return nil
-	}
 	var in []core.Title
 	for _, t := range b.tvCandidates() {
 		if limited(&t) {
@@ -329,9 +320,6 @@ func (b *builder) genLimited() []*candRow {
 // genAiringTaste: series in an active run that match the viewer: airing an
 // episode today, or returning series that premiered in the last two years.
 func (b *builder) genAiringTaste() []*candRow {
-	if !b.personal() {
-		return nil
-	}
 	today := map[core.RatingKey]bool{}
 	src := b.list("airing_today", core.TypeShow, 40)
 	for _, t := range src {
@@ -352,7 +340,7 @@ func (b *builder) genAiringTaste() []*candRow {
 	})
 	kept := items[:0:0]
 	for _, it := range items {
-		if it.fit >= 0.08 {
+		if !b.personal() || it.fit >= 0.08 {
 			kept = append(kept, it)
 		}
 	}
@@ -447,9 +435,6 @@ type standaloneEpisodeSource interface {
 // terms (Status == "Ended", never "Canceled") and whose finale season held or
 // exceeded the series' early rating bar.
 func (b *builder) genSticksLanding() []*candRow {
-	if !b.personal() {
-		return nil
-	}
 	cands := b.tvCandidates()
 	var endedKeys []core.RatingKey
 	for _, t := range cands {
@@ -499,7 +484,7 @@ func (b *builder) genSticksLanding() []*candRow {
 	})
 	kept := items[:0:0]
 	for _, it := range items {
-		if it.fit >= 0.05 {
+		if !b.personal() || it.fit >= 0.05 {
 			kept = append(kept, it)
 		}
 	}
@@ -512,9 +497,6 @@ func (b *builder) genSticksLanding() []*candRow {
 // genStandalone: acclaimed standalone and anthology episodes that can be
 // watched tonight in a single sitting without committing to a full series.
 func (b *builder) genStandalone() []*candRow {
-	if !b.personal() {
-		return nil
-	}
 	ss, ok := b.e.catalog.(standaloneEpisodeSource)
 	if !ok {
 		return nil

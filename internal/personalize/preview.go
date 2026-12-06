@@ -128,7 +128,7 @@ func (e *Engine) PreviewPage(ctx context.Context, viewer *core.User, key core.Pa
 	for _, r := range rows {
 		kind := e.previewSourceKind(r.HubID, r.Kind)
 		info, _ := e.sourceInfo(kind)
-		if user.ID == 0 && (r.Personal || info.Personal) {
+		if user.ID == 0 && (r.Personal || info.Personal) && !hasColdStartFill(kind) {
 			rule := pl.byRow[r.RowID]
 			if rule == nil || personalRows[r.RowID] {
 				continue
@@ -646,7 +646,7 @@ func (e *Engine) PreviewPageRow(ctx context.Context, viewer *core.User, key core
 	}
 	out := &core.RowPreview{Rows: []core.HomeRow{}}
 	for _, r := range pp.Rows {
-		if r.RowID == row.ID && (req.Page != nil || !r.Ghost) {
+		if r.RowID == row.ID && (req.Page != nil || !r.Ghost || (!req.CollectionPage && (hasColdStartFill(r.Kind) || isPersonalKind(r.Kind)))) {
 			out.Rows = append(out.Rows, r)
 			out.Total += len(r.Items) + len(r.Hub.Collections)
 		}

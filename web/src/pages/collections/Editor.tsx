@@ -317,6 +317,15 @@ export default function CollectionEditor() {
     spec.sources.length === 1 &&
     spec.sources[0]?.kind === "catalog" &&
     ![...spec.rules, ...spec.exclude].some(isRuleComplete);
+  const acclaimPreview = [
+    "ether-row:acclaimed-unseen",
+    "ether-row:genre-showcase",
+    "ether-row:top-rated-in-genre",
+  ].includes(spec.sources[0]?.kind ?? "");
+  const acclaimEmptyReason =
+    acclaimPreview && !spec.rules.length && !spec.exclude.length
+      ? t("There are no unwatched titles with high enough ratings for this row.")
+      : undefined;
   const hidePreview = choosingStart || incompleteSource || needsRule;
   const usagePages = [
     ...new Map(
@@ -338,6 +347,12 @@ export default function CollectionEditor() {
     : hydration.key;
   const [preview, setPreview] = useState<CollectionPreview | null>(null);
   const [previewError, setPreviewError] = useState<unknown>(null);
+  const acclaimPreviewNote =
+    acclaimPreview && preview?.items.length ? (
+      <p className="text-sm text-fg-muted">
+        {t("This row changes based on what each viewer watches.")}
+      </p>
+    ) : null;
   const [resolvedRequest, setResolvedRequest] = useState("");
   const [previewNonce, setPreviewNonce] = useState(0);
   const activeRequest = JSON.stringify([previewPrefix, activePreviewKey, previewNonce]);
@@ -1120,6 +1135,7 @@ export default function CollectionEditor() {
           >
             <div className="mx-auto max-w-6xl space-y-5 p-4 sm:p-6">
               <DescribeSummary spec={spec} locale={locale} />
+              {acclaimPreviewNote}
               {previewCurrent && previewError ? (
                 <ErrorPanel
                   error={collectionPreviewError(previewError)}
@@ -1130,7 +1146,11 @@ export default function CollectionEditor() {
               ) : preview?.items.length ? (
                 <Shelf items={preview.items} ariaLabel={t("Collection posters")} />
               ) : !preview?.warnings?.length ? (
-                <EmptyState icon={<SearchX />} title={t("No titles match")} />
+                <EmptyState
+                  icon={<SearchX />}
+                  title={t("No titles match")}
+                  description={acclaimEmptyReason}
+                />
               ) : null}
               {previewCurrent &&
                 !previewError &&
@@ -1214,6 +1234,7 @@ export default function CollectionEditor() {
                   <AlertDescription>{t("Pick a person")}</AlertDescription>
                 </Alert>
               )}
+              {!hidePreview && acclaimPreviewNote}
               {!hidePreview &&
                 previewCurrent &&
                 !previewError &&
@@ -1257,7 +1278,10 @@ export default function CollectionEditor() {
                   <EmptyState
                     icon={<SearchX />}
                     title={t("No titles match")}
-                    description={t("Loosen a rule, switch “all” to “any”, or add another source.")}
+                    description={
+                      acclaimEmptyReason ??
+                      t("Loosen a rule, switch “all” to “any”, or add another source.")
+                    }
                   />
                 )
               ) : (

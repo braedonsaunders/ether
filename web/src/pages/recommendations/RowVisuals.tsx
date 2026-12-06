@@ -427,6 +427,8 @@ export function previewHiddenReason(row: PreviewRow): string | undefined {
   switch (row.hiddenCode) {
     case "only_fixed":
       return t("This page only shows rows you chose");
+    case "not_enough_acclaimed":
+      return t("There are no unwatched titles with high enough ratings for this row.");
     case "watched":
       return t("Already watched");
     case "restricted":

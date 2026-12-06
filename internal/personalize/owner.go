@@ -145,13 +145,25 @@ func isPersonalKind(kind string) bool {
 	return false
 }
 
+// hasColdStartFill identifies built-in rows whose selection can adapt to a
+// viewer but can also be built from the catalogue alone.
+func hasColdStartFill(kind string) bool {
+	switch kind {
+	case KindAcclaimed, KindTopGenre, KindShowcase, KindTrendingTaste, KindHiddenGems,
+		KindNewThisWeek, KindOccasion, KindStartNew, KindBinge, KindLimited,
+		KindAiringTaste, KindSticksLanding, KindStandalone:
+		return true
+	}
+	return false
+}
+
 // personalBadge reports a row whose titles differ per viewer, for the
 // Personal/Shared badge: the personal kinds, plus rows Ether fits to the
 // viewer's habits or taste that still serve cold viewers (so they aren't
 // gated like isPersonalKind).
 func personalBadge(kind string) bool {
 	switch kind {
-	case KindShortOnTime, KindBinge, KindLimited:
+	case KindShortOnTime, KindBinge, KindLimited, KindSticksLanding, KindStandalone:
 		return true
 	}
 	return isPersonalKind(kind)
@@ -437,7 +449,7 @@ func (e *Engine) absentReason(ctx context.Context, pol *rule, hubID, kind string
 			}
 		}
 	}
-	if user.ID <= 0 && isPersonalKind(kind) {
+	if user.ID <= 0 && isPersonalKind(kind) && !hasColdStartFill(kind) {
 		return "typical_viewer_personal", "Hidden for Typical viewer: personal row"
 	}
 	conf := 0.0
@@ -445,8 +457,6 @@ func (e *Engine) absentReason(ctx context.Context, pol *rule, hubID, kind string
 		conf = m.taste.Confidence
 	}
 	switch {
-	case kind == KindShowcase && conf >= coldStartConfidence:
-		return "cold_start_only", "Only shown for new viewers while learning their taste"
 	case kind == KindTraktRecs || kind == KindTraktWatch:
 		return "needs_trakt", "No Trakt titles for this viewer"
 	case kind == KindLLM:
@@ -469,7 +479,7 @@ func (e *Engine) absentReason(ctx context.Context, pol *rule, hubID, kind string
 		return "needs_watch_history", "Needs more watch history for this viewer"
 	case kind == KindDifferent && conf < 0.2:
 		return "needs_watch_history", "Needs more watch history for this viewer"
-	case isPersonalKind(kind) && conf < minPersonalConfidence:
+	case isPersonalKind(kind) && !hasColdStartFill(kind) && conf < minPersonalConfidence:
 		return "needs_watch_history", "Needs more watch history for this viewer"
 	}
 	if m != nil {
@@ -482,6 +492,11 @@ func (e *Engine) absentReason(ctx context.Context, pol *rule, hubID, kind string
 			}
 		}
 	}
+	switch kind {
+	case KindAcclaimed, KindShowcase, KindTopGenre:
+		return "not_enough_acclaimed", "There are no unwatched titles with high enough ratings for this row."
+	}
+
 	return "no_matching_titles", "No matching titles for this viewer"
 }
 

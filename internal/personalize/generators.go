@@ -786,9 +786,6 @@ func (b *builder) genBridge() []*candRow {
 }
 
 func (b *builder) genTrendingTaste() []*candRow {
-	if !b.personal() {
-		return nil
-	}
 	src := append(b.both(func(t core.MediaType) []core.Title { return b.list("trending_week", t, 40) }),
 		b.both(func(t core.MediaType) []core.Title { return b.list("trending_day", t, 20) })...)
 	items := b.rank(src, func(t *core.Title, idx, n int, fit float64, why string) (float64, string) {
@@ -801,7 +798,7 @@ func (b *builder) genTrendingTaste() []*candRow {
 	})
 	kept := items[:0:0]
 	for _, it := range items {
-		if it.fit > 0.08 {
+		if !b.personal() || it.fit > 0.08 {
 			kept = append(kept, it)
 		}
 	}
@@ -812,9 +809,6 @@ func (b *builder) genTrendingTaste() []*candRow {
 }
 
 func (b *builder) genHiddenGems() []*candRow {
-	if !b.personal() {
-		return nil
-	}
 	var src []core.Title
 	for _, g := range b.taste.TopGenres(4) {
 		// Popular-first within the genre: obscure titles sort first by raw
@@ -855,7 +849,7 @@ func (b *builder) genHiddenGems() []*candRow {
 	})
 	kept := items[:0:0]
 	for _, it := range items {
-		if it.fit >= 0.12 {
+		if !b.personal() || it.fit >= 0.12 {
 			kept = append(kept, it)
 		}
 	}
@@ -877,18 +871,19 @@ func votesPhrase(n int) string {
 }
 
 func (b *builder) genNewThisWeek() []*candRow {
-	if !b.personal() {
-		return nil
-	}
 	genres := b.taste.TopGenres(3)
 	if len(genres) == 0 {
-		return nil
+		genres = []string{""}
 	}
 	var src []core.Title
 	for _, g := range genres {
+		var filter core.Filter
+		if g != "" {
+			filter.Genres = []string{g}
+		}
 		// Generous limits: catalogues showing unreleased titles list
 		// upcoming ones first, and those are filtered out.
-		src = append(src, b.browse(core.BrowseQuery{Filter: core.Filter{Genres: []string{g}}, Sort: core.SortReleased, Desc: true, Limit: 300})...)
+		src = append(src, b.browse(core.BrowseQuery{Filter: filter, Sort: core.SortReleased, Desc: true, Limit: 300})...)
 	}
 	within := func(days int) []core.Title {
 		var out []core.Title
@@ -911,6 +906,9 @@ func (b *builder) genNewThisWeek() []*candRow {
 		}
 		return 0.45*fit + 0.25*recency(t, b.now) + 0.15*popularity(t) + 0.15*quality(t), r
 	})
+	if genres[0] == "" {
+		return []*candRow{newRow(KindNewThisWeek, "newthisweek", "New This Week", "Recently released titles you haven't watched.", capItems(items, 40))}
+	}
 	title := "New This Week in " + genres[0]
 	if len(genres) > 1 {
 		title += " & " + genres[1]
@@ -1506,9 +1504,6 @@ func (b *builder) serverPlays(days int) map[core.RatingKey]int {
 // viewers get three of them, one per genre cluster, rotating daily: what
 // they play from them is the first evidence of their taste.
 func (b *builder) genShowcase() []*candRow {
-	if b.taste != nil && b.taste.Confidence >= coldStartConfidence {
-		return nil
-	}
 	windows, batched := b.showcaseWindows()
 	var rows []*candRow
 	for ci, cluster := range showcaseClusters {
@@ -1517,15 +1512,7 @@ func (b *builder) genShowcase() []*candRow {
 			if !batched {
 				candidates = b.browse(core.BrowseQuery{Filter: core.Filter{Genres: []string{g}}, Sort: core.SortPopularity, Desc: true, Limit: 200})
 			}
-			var qualified []core.Title
-			for _, t := range candidates {
-				if b.acclaimed(&t, 1, 7.0) {
-					qualified = append(qualified, t)
-				}
-			}
-			items := b.rank(qualified, func(t *core.Title, _, _ int, fit float64, _ string) (float64, string) {
-				return 0.5*quality(t) + 0.35*popularity(t) + 0.15*fit, fmt.Sprintf("Rated %.1f by %s viewers", t.Rating, votesPhrase(t.VoteCount))
-			})
+			items := b.rankAcclaimed(candidates, 1, 7.0, 6, 0.15, 0.5, 0.35)
 			if len(items) == 0 {
 				continue
 			}
@@ -1559,7 +1546,7 @@ func (b *builder) showcaseWindows() (map[string][]core.Title, bool) {
 		// The scalar projection omits the release date. Applying the older
 		// title's vote floor here cannot exclude a recently released title
 		// that passes the stricter floor after release facts are hydrated.
-		return b.acclaimed(&t, 1, 7.0)
+		return b.acclaimed(&t, 1, 7.0) || t.VoteCount == 0 && t.Rating >= 7.0
 	})
 	if err != nil {
 		b.e.log.Debug("personalize: batch showcase windows failed", "err", err)

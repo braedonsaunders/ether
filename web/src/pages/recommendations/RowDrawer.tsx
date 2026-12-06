@@ -2207,11 +2207,19 @@ function ContentTab({
   if (personalPlaceholder) {
     return <p className="text-sm text-fg-muted">{previewCountReason(rows[0]!)}</p>;
   }
+  const adaptsToViewer =
+    !ctx.preview.viewer &&
+    rows.some((entry) => !entry.ghost && (entry.personal || entry.kind === "genre-showcase"));
   const fanOut = rows.length > 1;
   const capped = rows.some((r) => (r.items?.length ?? 0) >= CONTENT_LIMIT);
   const shown = rows.reduce((n, r) => n + (r.items?.length ?? 0), 0);
   return (
     <div className="space-y-5">
+      {adaptsToViewer ? (
+        <p className="text-sm text-fg-muted">
+          {t("This row changes based on what each viewer watches.")}
+        </p>
+      ) : null}
       <p className="text-sm text-fg-muted">
         {total > 0 && source?.kind === "collection-cards"
           ? tn(total, "{count} collection", "{count} collections")

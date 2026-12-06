@@ -108,7 +108,7 @@ func TestGeneratorsForAFan(t *testing.T) {
 	}
 	watched[showKey(0, 1)] = true
 
-	discovery := []string{KindTop10, KindBecause, KindPerson, KindTrendingTaste, KindHiddenGems, KindNewThisWeek, KindDifferent, KindShortOnTime, KindTrending, KindPopularServer, KindLLM, KindTraktRecs}
+	discovery := []string{KindTop10, KindBecause, KindPerson, KindDifferent, KindShortOnTime, KindTrending, KindPopularServer, KindLLM, KindTraktRecs}
 	for _, kind := range discovery {
 		for _, r := range rowsOfKind(m, kind) {
 			for _, it := range r.items {
@@ -239,18 +239,18 @@ func TestGeneratorsForAFan(t *testing.T) {
 	}
 }
 
-func TestGenericModelHasNoPersonalRows(t *testing.T) {
+func TestGenericModelHasNoHistoryDependentRows(t *testing.T) {
 	h := newHarness(t, nil)
 	m, err := h.e.buildModel(context.Background(), core.User{ID: genericID}, true)
 	if err != nil || !m.generic {
 		t.Fatalf("generic model: %v", err)
 	}
-	for _, kind := range []string{KindTop10, KindBecause, KindPerson, KindTrendingTaste, KindHiddenGems, KindNewThisWeek, KindDifferent, KindComfort, KindFranchise, KindContinue, KindUpNext} {
+	for _, kind := range []string{KindTop10, KindBecause, KindPerson, KindDifferent, KindComfort, KindFranchise, KindContinue, KindUpNext} {
 		if rows := rowsOfKind(m, kind); len(rows) > 0 {
 			t.Errorf("generic model has a %s row", kind)
 		}
 	}
-	for _, kind := range []string{KindTrending, KindNewReleases, KindTopRated, KindPopular, KindAiringToday, KindShortOnTime} {
+	for _, kind := range []string{KindTrending, KindNewReleases, KindTopRated, KindPopular, KindAiringToday, KindShortOnTime, KindTrendingTaste, KindHiddenGems, KindNewThisWeek, KindAcclaimed} {
 		if rows := rowsOfKind(m, kind); len(rows) != 1 || len(rows[0].items) == 0 {
 			t.Errorf("generic model lacks %s", kind)
 		}
