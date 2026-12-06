@@ -810,7 +810,7 @@ export const REFRESH_OPTIONS = localized<
 >(() => [
   { value: "live", label: t("Always up to date"), hint: t("Always up to date") },
   { value: "hourly", label: t("Hourly"), hint: t("Rebuilt every hour") },
-  { value: "daily", label: t("Daily"), hint: t("Rebuilt overnight") },
+  { value: "daily", label: t("Daily"), hint: t("Rebuilt once a day") },
   { value: "weekly", label: t("Weekly"), hint: t("Rebuilt once a week") },
 ]);
 

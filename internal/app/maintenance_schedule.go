@@ -63,6 +63,23 @@ type maintenanceRow struct {
 	due     time.Time
 }
 
+const collectionRefreshTask = "collections"
+
+func (task maintenanceTask) needsWindow() bool {
+	return task.id != collectionRefreshTask
+}
+
+func (a *App) collectionRefresh() maintenanceTask {
+	return maintenanceTask{collectionRefreshTask, 15 * time.Minute, false, func(ctx context.Context) error {
+		if updater.InMaintenanceWindow(time.Now(), a.cfg.Read().Updates) {
+			a.collections.RunDue(ctx)
+		} else {
+			a.collections.RunDueRebuilds(ctx)
+		}
+		return ctx.Err()
+	}}
+}
+
 func (a *App) maintenanceTasks(ctx context.Context) ([]maintenanceTask, error) {
 	tasks := []maintenanceTask{
 		{"retention", 24 * time.Hour, true, a.runPruners},
@@ -72,10 +89,7 @@ func (a *App) maintenanceTasks(ctx context.Context) ([]maintenanceTask, error) {
 		tasks = append(tasks, maintenanceTask{"media-cache", 24 * time.Hour, false, a.maintainMediaCache})
 	}
 	if a.collections != nil {
-		tasks = append(tasks, maintenanceTask{"collections", 15 * time.Minute, false, func(ctx context.Context) error {
-			a.collections.RunDue(ctx)
-			return ctx.Err()
-		}})
+		tasks = append(tasks, a.collectionRefresh())
 	}
 	if a.catalog != nil && parityRunCatalogueWorkers() {
 		tasks = append(tasks, maintenanceTask{"catalogue", a.catalog.MaintenanceInterval(), false, a.catalog.Maintain})
@@ -231,7 +245,10 @@ func (a *App) maintenanceRows(ctx context.Context, tasks []maintenanceTask, now 
 			}
 		}
 		if task.interval > 0 && !row.Running {
-			next := nextMaintenanceOpening(maxTime(now, row.due), cfg)
+			next := maxTime(now, row.due)
+			if task.needsWindow() {
+				next = nextMaintenanceOpening(next, cfg)
+			}
 			row.NextRun = &next
 		}
 		rows = append(rows, row)
@@ -334,20 +351,31 @@ func (a *App) maintenancePass(ctx context.Context, quietest *int) error {
 	c.mu.Unlock()
 	if !open {
 		*quietest = math.MaxInt
-		if req == nil {
+	}
+	var tasks []maintenanceTask
+	if !open && req == nil {
+		if a.collections == nil {
 			return nil
 		}
-	}
-	tasks, err := a.maintenanceTasks(ctx)
-	if err != nil {
-		return err
+		tasks = []maintenanceTask{a.collectionRefresh()}
+	} else {
+		var err error
+		tasks, err = a.maintenanceTasks(ctx)
+		if err != nil {
+			return err
+		}
 	}
 	rows, err := a.maintenanceRows(ctx, tasks, now)
 	if err != nil {
 		return err
 	}
-	active := a.maintenanceStreams(ctx)
-	*quietest = min(*quietest, active)
+	active := 0
+	if open || req != nil {
+		active = a.maintenanceStreams(ctx)
+	}
+	if open {
+		*quietest = min(*quietest, active)
+	}
 	for i, task := range tasks {
 		row := rows[i]
 		manual := req != nil && req.id == task.id
@@ -364,11 +392,18 @@ func (a *App) maintenancePass(ctx context.Context, quietest *int) error {
 				return err
 			}
 		}
-		if manual || maintenanceDue(now, row.due, cfg, active, *quietest, task.allowBusy) {
+		if manual || task.due(now, row.due, cfg, active, *quietest) {
 			return a.performMaintenance(ctx, now, task, row, req, active)
 		}
 	}
 	return nil
+}
+
+func (task maintenanceTask) due(now, due time.Time, cfg config.Updates, active, quietest int) bool {
+	if task.needsWindow() {
+		return maintenanceDue(now, due, cfg, active, quietest, task.allowBusy)
+	}
+	return !now.Before(due)
 }
 
 func (a *App) performMaintenance(ctx context.Context, now time.Time, task maintenanceTask, row maintenanceRow, req *maintenanceRequest, active int) error {
@@ -395,7 +430,8 @@ func (a *App) performMaintenance(ctx context.Context, now time.Time, task mainte
 	// Scheduled retention can be admitted in the last minute of the window.
 	// Give an admitted run a bounded time to finish while guarding playback.
 	finishRetention := req == nil && task.id == "retention"
-	if req == nil && !updater.InMaintenanceWindow(time.Now(), a.cfg.Read().Updates) {
+	guardWindow := req == nil && task.needsWindow()
+	if guardWindow && !updater.InMaintenanceWindow(time.Now(), a.cfg.Read().Updates) {
 		return nil
 	}
 	var work context.Context
@@ -411,12 +447,12 @@ func (a *App) performMaintenance(ctx context.Context, now time.Time, task mainte
 		defer close(done)
 		tick := time.NewTicker(250 * time.Millisecond)
 		defer tick.Stop()
-		for !override {
+		for !override && (req != nil || task.needsWindow()) {
 			select {
 			case <-work.Done():
 				return
 			case <-tick.C:
-				if (req == nil && !finishRetention && !updater.InMaintenanceWindow(time.Now(), a.cfg.Read().Updates)) || a.maintenanceStreams(work) > active {
+				if (guardWindow && !finishRetention && !updater.InMaintenanceWindow(time.Now(), a.cfg.Read().Updates)) || a.maintenanceStreams(work) > active {
 					cancel()
 					return
 				}
