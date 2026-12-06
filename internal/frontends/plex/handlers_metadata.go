@@ -778,7 +778,19 @@ func (s *Server) sameDayUnavailableFunc(ctx context.Context, pr *Request, items 
 // showOnDeck picks the episode to resume or start next.
 func (s *Server) showOnDeck(ctx context.Context, pr *Request, show frontend.RatingKey, memo showEpisodes) (*frontend.Title, map[frontend.RatingKey]frontend.WatchStatus) {
 	eps, err := s.episodesOfShow(ctx, pr, memo, show)
-	if err != nil || len(eps) == 0 {
+	if err != nil {
+		return nil, nil
+	}
+	if len(eps) == 0 && frontend.ColdDetail(ctx, show) {
+		seasons, _ := s.metadataChildren(ctx, pr, show)
+		for _, season := range seasons {
+			if season.Season > 0 && season.ChildCount > 0 && s.visibleTitle(ctx, pr.User, &season) {
+				eps, _ = s.metadataChildren(frontend.WithColdDetail(ctx, season.Key), pr, season.Key)
+				break
+			}
+		}
+	}
+	if len(eps) == 0 {
 		return nil, nil
 	}
 	st := s.stateFor(ctx, pr, eps)
@@ -1123,6 +1135,9 @@ func (s *Server) handleAllLeaves(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx = frontend.WithColdDetail(ctx, k)
+	if k.Kind() == frontend.KindShow {
+		ctx = frontend.WithCompleteEpisodeList(ctx, k)
+	}
 	parent, err := s.metadataTitle(frontend.WithNoContainerExpand(ctx), pr, k)
 	if err == nil && !k.IsPluginKey() && !s.visibleTitle(ctx, pr.User, parent) {
 		err = frontend.ErrNotFound
@@ -1340,6 +1355,7 @@ func (s *Server) handleItemOnDeck(w http.ResponseWriter, r *http.Request) {
 	}
 	mc := libraryContainer()
 	if k.Kind() == frontend.KindShow {
+		ctx = frontend.WithColdDetail(s.exp().NoProviderWait(ctx), k)
 		show, err := s.metadataTitle(ctx, pr, k)
 		if err == nil && !s.visibleTitle(ctx, pr.User, show) {
 			err = frontend.ErrNotFound

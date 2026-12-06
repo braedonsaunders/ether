@@ -1962,6 +1962,14 @@ func (s *Service) Children(ctx context.Context, viewer *core.Viewer, device core
 		}
 		return core.Page{Items: items[start:end], Total: total}, nil
 	}
+	if key.Kind() == core.KindShow || key.Kind() == core.KindSeason {
+		ctx = core.WithColdDetail(ctx, key)
+	}
+
+	if key.Kind() == core.KindShow && q.Recursive && q.Season == nil && !q.FilterByProviderIDs && q.Watched == nil && q.Favorite == nil {
+		ctx = core.WithCompleteEpisodeList(ctx, key)
+	}
+
 	parent, err := s.item(ctx, v, key)
 	if err != nil {
 		return core.Page{}, err
@@ -1992,6 +2000,13 @@ func (s *Service) Children(ctx context.Context, viewer *core.Viewer, device core
 		}
 		if s.d.Grandchildren == nil {
 			return core.Page{}, errors.New("experience: recursive children unavailable")
+		}
+		if q.Season != nil && s.d.SeasonEpisodes != nil {
+			// Filters and navigation anchors use the existing whole-show
+			// ordering below. Fill only the season that query will keep.
+			if _, _, err := s.d.SeasonEpisodes(ctx, v, key, *q.Season, 0, 1); err != nil && !errors.Is(err, core.ErrNotFound) {
+				return core.Page{}, err
+			}
 		}
 		items, err = s.d.Grandchildren(ctx, v, key)
 	} else {

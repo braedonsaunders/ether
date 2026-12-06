@@ -415,7 +415,7 @@ func (i *instance) childItems(w http.ResponseWriter, r *http.Request) {
 	}
 	page, err := i.host.Experience.Children(r.Context(), v, device(r), key, query)
 	if err != nil {
-		if r.PathValue("season") != "" {
+		if r.PathValue("season") != "" && !errors.Is(err, frontend.ErrNotAvailable) {
 			reply(w, 200, map[string]any{"items": []any{}, "page": map[string]any{"has_more": false}})
 			return
 		}

@@ -327,3 +327,11 @@ func WithDetailPending(ctx context.Context, key RatingKey) (context.Context, *De
 
 var IsWatchlistHub = core.IsWatchlistHub
 var WatchlistHubAvailable = core.WatchlistHubAvailable
+
+func WithCompleteEpisodeList(ctx context.Context, show RatingKey) context.Context {
+	return core.WithCompleteEpisodeList(ctx, show)
+}
+
+func CompleteEpisodeList(ctx context.Context, show RatingKey) bool {
+	return core.CompleteEpisodeList(ctx, show)
+}
