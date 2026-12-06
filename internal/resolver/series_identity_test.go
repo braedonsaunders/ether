@@ -9,13 +9,19 @@ import (
 )
 
 func TestEpisodeRejectsSameNamedRebootAndUsesSeriesYear(t *testing.T) {
-	title := &core.Title{Key: core.EpisodeKey(100, 2, 2), Type: core.TypeEpisode, Title: "Stone and Sky", ShowTitle: "Space Pilot", ShowYear: 2005, Year: 2006, Season: 2, Episode: 2, Runtime: 45 * time.Minute}
+	title := &core.Title{Key: core.EpisodeKey(100, 2, 2), Type: core.TypeEpisode, Title: "Stone and Sky", ShowKey: core.ShowKey(100), ShowTitle: "Space Pilot", ShowYear: 2005, Year: 2006, Season: 2, Episode: 2, Runtime: 45 * time.Minute}
 	wrong := rel("reboot", "Space.Pilot.2023.S02E02.1080p.WEB.H264-GRP", 2000)
 	wrong.Grabs = 10000
 	right := rel("original", "Space.Pilot.2005.S02E02.1080p.WEB.H264-GRP", 2000)
 	for _, r := range []core.Release{right, rel("no-year", "Space.Pilot.S02E02.1080p.WEB.H264-GRP", 2000)} {
 		idx := &fakeIndexer{releases: []core.Release{wrong, rel("unnamed-reboot", "Space.Pilot.S02E02.Light.1080p.WEB.H264-GRP", 2000), r}}
-		svc := New(idx, fakeHealth{}, nil, testCfg(), Options{})
+		svc := New(idx, fakeHealth{}, nil, testCfg(), Options{
+			EpisodeIdentity: func(context.Context, core.RatingKey, int, int, []string) (core.EpisodeIdentity, error) {
+				return core.EpisodeIdentity{OtherShows: map[string][]core.EpisodeNamesake{
+					"Space Pilot": {{Year: 2023, EpisodeTitle: "Light"}},
+				}}, nil
+			},
+		})
 		got, err := svc.Resolve(context.Background(), core.ResolveRequest{Title: title, Client: webCaps()})
 		if err != nil || got.Release.ID != r.ID {
 			t.Fatalf("selected a reboot for the original: %+v %v", got, err)
