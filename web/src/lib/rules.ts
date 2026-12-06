@@ -718,6 +718,7 @@ export function isSourceComplete(s: Source): boolean {
         v.url.trim(),
       )
     );
+  if (s.kind === "mdblist") return typeof v.url === "string" && Boolean(v.url.trim());
   if (typeof v.url === "string") return v.url === "••••" || /^https?:\/\/\S+$/.test(v.url.trim());
   if (Array.isArray(v.keys)) return v.keys.length > 0;
   if (v.params && typeof v.params === "object")

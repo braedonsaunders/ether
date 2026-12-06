@@ -6828,8 +6828,26 @@ export function createFakeServer(opts: FakeOptions = {}) {
         state.collections.push(saved);
         return json(saved);
       }
-      case "POST /collections/preview":
-        return json(evaluate(normalizeSpec(body as CollectionSpec)));
+      case "POST /collections/preview": {
+        const spec = normalizeSpec(body as CollectionSpec);
+        if (
+          spec.sources.some(
+            (source) =>
+              source.kind === "mdblist" &&
+              source.url === "https://mdblist.com/lists/share/expired-demo-link",
+          )
+        ) {
+          return json({
+            total: 0,
+            items: [],
+            warnings: [
+              "Couldn't read this MDBList link. The list is private or the link no longer works.",
+            ],
+            tookMs: 0,
+          });
+        }
+        return json(evaluate(spec));
+      }
       case "GET /collections/templates":
         return json({ templates: TEMPLATES });
       case "GET /collections/template-bundles":

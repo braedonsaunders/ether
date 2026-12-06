@@ -256,7 +256,7 @@ function SourceBody({
       return (
         <div className="space-y-1">
           <Input
-            type={source.kind === "tmdbUserList" ? "text" : "url"}
+            type={source.kind === "tmdbUserList" || source.kind === "mdblist" ? "text" : "url"}
             value={url}
             placeholder={field?.placeholder}
             aria-label={t("{label} URL", { label })}

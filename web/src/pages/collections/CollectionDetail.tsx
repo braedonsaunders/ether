@@ -1,4 +1,9 @@
-import { collectionStatus, previewCount, previewScores } from "./collectionStatus";
+import {
+  collectionPreviewError,
+  collectionStatus,
+  previewCount,
+  previewScores,
+} from "./collectionStatus";
 import {
   Alert,
   AlertDescription,
@@ -367,11 +372,14 @@ export function CollectionDetail({
           </div>
           {preview.data?.warnings?.map((w) => (
             <Alert key={w} variant="warning" className="mb-3">
-              <AlertDescription>{w}</AlertDescription>
+              <AlertDescription>{t(w)}</AlertDescription>
             </Alert>
           ))}
           {preview.error ? (
-            <ErrorPanel error={preview.error} onRetry={() => void preview.reload()} />
+            <ErrorPanel
+              error={collectionPreviewError(preview.error)}
+              onRetry={() => void preview.reload()}
+            />
           ) : !preview.data ? (
             <PosterSkeletons count={12} />
           ) : items.length ? (
@@ -381,7 +389,7 @@ export function CollectionDetail({
                 {t("Preview of current catalogue matches.")}
               </p>
             </>
-          ) : (
+          ) : !preview.data.warnings?.length ? (
             <EmptyState
               icon={<SearchX />}
               title={t("No titles match yet")}
@@ -392,7 +400,7 @@ export function CollectionDetail({
               }
               className="py-10"
             />
-          )}
+          ) : null}
         </section>
         {template ? null : rules}
       </div>

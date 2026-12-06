@@ -1,4 +1,9 @@
-import { collectionStatus, previewCount, previewScores } from "./collectionStatus";
+import {
+  collectionPreviewError,
+  collectionStatus,
+  previewCount,
+  previewScores,
+} from "./collectionStatus";
 import { SubtabNav } from "../../components/layout";
 import {
   Alert,
@@ -1116,19 +1121,22 @@ export default function CollectionEditor() {
             <div className="mx-auto max-w-6xl space-y-5 p-4 sm:p-6">
               <DescribeSummary spec={spec} locale={locale} />
               {previewCurrent && previewError ? (
-                <ErrorPanel error={previewError} onRetry={() => setPreviewNonce((n) => n + 1)} />
+                <ErrorPanel
+                  error={collectionPreviewError(previewError)}
+                  onRetry={() => setPreviewNonce((n) => n + 1)}
+                />
               ) : previewLoading ? (
                 <PosterSkeletons count={6} />
               ) : preview?.items.length ? (
                 <Shelf items={preview.items} ariaLabel={t("Collection posters")} />
-              ) : (
+              ) : !preview?.warnings?.length ? (
                 <EmptyState icon={<SearchX />} title={t("No titles match")} />
-              )}
+              ) : null}
               {previewCurrent &&
                 !previewError &&
                 preview?.warnings?.map((warning) => (
                   <Alert key={warning} variant="warning">
-                    <AlertDescription>{warning}</AlertDescription>
+                    <AlertDescription>{t(warning)}</AlertDescription>
                   </Alert>
                 ))}
             </div>
@@ -1211,7 +1219,7 @@ export default function CollectionEditor() {
                 !previewError &&
                 preview?.warnings?.map((w) => (
                   <Alert key={w} variant="warning">
-                    <AlertDescription>{w}</AlertDescription>
+                    <AlertDescription>{t(w)}</AlertDescription>
                   </Alert>
                 ))}
               {needsRule ? (
@@ -1238,15 +1246,20 @@ export default function CollectionEditor() {
                   }
                 />
               ) : previewCurrent && previewError ? (
-                <ErrorPanel error={previewError} onRetry={() => setPreviewNonce((n) => n + 1)} />
+                <ErrorPanel
+                  error={collectionPreviewError(previewError)}
+                  onRetry={() => setPreviewNonce((n) => n + 1)}
+                />
               ) : !preview ? (
                 <PosterSkeletons count={18} />
               ) : preview.items.length === 0 && !previewLoading ? (
-                <EmptyState
-                  icon={<SearchX />}
-                  title={t("No titles match")}
-                  description={t("Loosen a rule, switch “all” to “any”, or add another source.")}
-                />
+                preview.warnings?.length ? null : (
+                  <EmptyState
+                    icon={<SearchX />}
+                    title={t("No titles match")}
+                    description={t("Loosen a rule, switch “all” to “any”, or add another source.")}
+                  />
+                )
               ) : (
                 <div
                   className={cn("relative transition-opacity", previewLoading && "opacity-35")}

@@ -348,3 +348,30 @@ func TestOriginalLanguageAndOriginAreIndependent(t *testing.T) {
 		}
 	}
 }
+
+func TestParseMDBListShareURL(t *testing.T) {
+	const token = "Fixture_aB-012"
+	for _, raw := range []string{
+		"https://mdblist.com/lists/share/" + token + "/",
+		"https://mdblist.com/share/" + token,
+		"https://api.mdblist.com/lists/share/" + token,
+		"https://api.mdblist.com/lists/share/" + token + "/items?apikey=ignore-me",
+		"https://mdblist.com/lists/alice/next-up?share_token=" + token,
+		"https://mdblist.com/lists/alice/next-up?share=" + token,
+		"https://mdblist.com/lists/alice/next-up?token=" + token,
+	} {
+		path, query, err := parseMDBListURL(raw)
+		if err != nil || path != "/lists/share/"+token || len(query) != 0 {
+			t.Errorf("parse %q = %q, %v, %v", raw, path, query, err)
+		}
+	}
+	for _, raw := range []string{
+		"https://example.com/lists/share/" + token,
+		"https://mdblist.com/lists/share/%2e%2e",
+		"https://mdblist.com/lists/alice/next-up?share_token=",
+	} {
+		if _, _, err := parseMDBListURL(raw); err == nil {
+			t.Errorf("accepted invalid share link %q", raw)
+		}
+	}
+}

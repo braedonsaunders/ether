@@ -19,6 +19,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/catalog"
 	"github.com/braedonsaunders/ether/internal/contentrating"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/extend"
 	"github.com/braedonsaunders/ether/internal/libraryfilter"
 )
 
@@ -417,8 +418,12 @@ func (s *Service) evaluate(ctx context.Context, spIn core.CollectionSpec, opt ev
 		res.keys[i] = c.e.key
 	}
 	res.snap = snap
-	if len(kept) == 0 {
-		warn("no titles match; loosen the rules or add a source")
+	if len(kept) == 0 && len(res.warnings) == 0 {
+		if len(cands) == 0 && IsPreview(ctx) {
+			warn("%s", extend.T("No titles are available from these sources yet.").Source)
+		} else if len(cands) > 0 && !IsPreview(ctx) {
+			warn("no titles match; loosen the rules or add a source")
+		}
 	}
 	res.hash = buildHash(sp, res.keys, res.unshared)
 	return res, nil

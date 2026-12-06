@@ -143,12 +143,16 @@ func (s *Service) settings(ctx context.Context) (Settings, error) {
 	if snap, ok := ctx.Value(settingsSnapshotKey{s}).(settingsSnapshot); ok {
 		return snap.value, snap.err
 	}
+	return readSettings(ctx, s.db, s.o.Sealer)
+}
+
+func readSettings(ctx context.Context, db *sql.DB, sealer config.FieldSealer) (Settings, error) {
 	v := Settings{Provider: "omdb", Critic: "tomatoes", Audience: "imdb", CacheHours: 168}
 	// Rendering a list asks for the settings once per item; read the row
 	// once per request.
-	row, e := reqmemo.Do(ctx, fmt.Sprintf("ratings:settings:%p", s), func() (storedSettings, error) {
+	row, e := reqmemo.Do(ctx, fmt.Sprintf("ratings:settings:%p", db), func() (storedSettings, error) {
 		var raw string
-		err := s.db.QueryRowContext(ctx, `SELECT value FROM ratings_settings WHERE id=1`).Scan(&raw)
+		err := db.QueryRowContext(ctx, `SELECT value FROM ratings_settings WHERE id=1`).Scan(&raw)
 		if errors.Is(err, sql.ErrNoRows) {
 			return storedSettings{}, nil
 		}
@@ -164,10 +168,10 @@ func (s *Service) settings(ctx context.Context) (Settings, error) {
 	if e = json.Unmarshal([]byte(raw), &v); e != nil {
 		return v, e
 	}
-	if v.APIKey, _, e = config.OpenWith(s.o.Sealer, v.APIKey, apiKeyContext(v.Provider)...); e != nil {
+	if v.APIKey, _, e = config.OpenWith(sealer, v.APIKey, apiKeyContext(v.Provider)...); e != nil {
 		return v, fmt.Errorf("ratings: stored API key: %w", e)
 	}
-	if v.BackupAPIKey, _, e = config.OpenWith(s.o.Sealer, v.BackupAPIKey, backupKeyContext(v.BackupProvider)...); e != nil {
+	if v.BackupAPIKey, _, e = config.OpenWith(sealer, v.BackupAPIKey, backupKeyContext(v.BackupProvider)...); e != nil {
 		return v, fmt.Errorf("ratings: stored backup API key: %w", e)
 	}
 	return v, nil
@@ -255,6 +259,22 @@ func (s *Service) Settings(ctx context.Context) (Settings, error) {
 	}
 	return v, e
 }
+
+// MDBListAPIKey returns the configured MDBList credential for server-side list reads.
+func MDBListAPIKey(ctx context.Context, db *sql.DB, sealer config.FieldSealer) string {
+	cfg, err := readSettings(ctx, db, sealer)
+	if err != nil {
+		return ""
+	}
+	if cfg.Provider == "mdblist" {
+		return cfg.APIKey
+	}
+	if cfg.BackupProvider == "mdblist" {
+		return cfg.BackupAPIKey
+	}
+	return ""
+}
+
 func (s *Service) SaveSettings(ctx context.Context, v Settings) error {
 	if v.Provider != "omdb" && v.Provider != "mdblist" {
 		return errors.New("provider must be omdb or mdblist")

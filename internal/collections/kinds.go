@@ -345,7 +345,7 @@ func builtinSourceKinds() []SourceKind {
 			fetch: func(s *Service, ctx context.Context, src core.CollectionSource) ([]extRef, error) {
 				return s.fetchLetterboxd(ctx, src.URL)
 			}},
-		externalKind{id: "mdblist", order: 130, label: extend.T("MDBList"), hint: extend.T("A public MDBList URL"), icon: "list-video", placeholder: "https://mdblist.com/lists/…",
+		externalKind{id: "mdblist", order: 130, label: extend.T("MDBList"), hint: extend.T("A public or shared MDBList link"), icon: "list-video", placeholder: "https://mdblist.com/lists/…",
 			validateURL: func(u string) error { _, _, err := parseMDBListURL(u); return err },
 			fetch: func(s *Service, ctx context.Context, src core.CollectionSource) ([]extRef, error) {
 				return s.fetchMDBList(ctx, src.URL)
@@ -732,6 +732,10 @@ func (k externalKind) Gather(g *Gather) {
 		return
 	}
 	if len(refs) == 0 {
+		if k.id == "mdblist" {
+			g.Warn("%s", extend.T("Couldn't read any titles from this MDBList link. The list is empty.").Source)
+			return
+		}
 		g.Warn("%s is empty", sourceName(g.Src))
 		return
 	}
