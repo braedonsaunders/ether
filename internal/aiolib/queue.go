@@ -50,6 +50,9 @@ const (
 	// DefaultInitialRecheckInterval is the initial next_check_at offset for a
 	// newly validated release (stage 0 -> 1 day).
 	DefaultInitialRecheckInterval = 24 * time.Hour
+
+	// DefaultCandidateTimeout is the default QueueWorkerOptions.CandidateTimeout.
+	DefaultCandidateTimeout = 5 * time.Minute
 )
 
 // ReasonPriority returns the numeric priority rank of a validation_queue
@@ -502,6 +505,10 @@ type QueueWorkerOptions struct {
 	// InitialRecheckInterval sets next_check_at for newly validated releases.
 	// Defaults to DefaultInitialRecheckInterval (24h).
 	InitialRecheckInterval time.Duration
+	// CandidateTimeout bounds one candidate's Usenet stage (Validate plus
+	// Probe) so a stalled connection cannot hold the worker forever.
+	// Defaults to DefaultCandidateTimeout (5m).
+	CandidateTimeout time.Duration
 	// Now overrides the clock. Nil inherits deps.Store's clock (or time.Now).
 	Now func() time.Time
 	// Logger overrides the logger. Nil uses slog.Default().
@@ -565,6 +572,9 @@ func NewQueueWorker(deps QueueWorkerDeps, opts QueueWorkerOptions) (*QueueWorker
 	}
 	if opts.InitialRecheckInterval <= 0 {
 		opts.InitialRecheckInterval = DefaultInitialRecheckInterval
+	}
+	if opts.CandidateTimeout <= 0 {
+		opts.CandidateTimeout = DefaultCandidateTimeout
 	}
 	if opts.Now == nil {
 		if deps.Store.now != nil {
@@ -658,6 +668,52 @@ func (w *QueueWorker) BudgetStatus(ctx context.Context) ([]IndexerBudgetStatus, 
 	return out, nil
 }
 
+// recoverBacklogOnStartup self-heals jobs stranded by earlier releases: it
+// requeues jobs that failed with core.ErrForegroundOnly, and releases
+// budget-deferred jobs when an enabled indexer can take them now.
+func (w *QueueWorker) recoverBacklogOnStartup(ctx context.Context) {
+	if n, err := w.store.RequeueForegroundOnlyFailed(ctx); err != nil {
+		w.log.Warn("aiolib: requeue foreground-only failures failed", "err", err)
+	} else if n > 0 {
+		w.log.Info("aiolib: requeued validation jobs failed by foreground-only refusal", "count", n)
+	}
+	if !w.anyIndexerHasBackgroundBudget(ctx) {
+		return
+	}
+	if n, err := w.store.ReleaseBudgetDeferred(ctx); err != nil {
+		w.log.Warn("aiolib: release budget-deferred jobs failed", "err", err)
+	} else if n > 0 {
+		w.log.Info("aiolib: released budget-deferred validation jobs", "count", n)
+	}
+}
+
+// anyIndexerHasBackgroundBudget reports whether an enabled indexer is
+// unlimited, optional, or has background allowance left today.
+func (w *QueueWorker) anyIndexerHasBackgroundBudget(ctx context.Context) bool {
+	for _, idx := range w.indexers.Indexers() {
+		if indexerOptional(idx) {
+			return true
+		}
+		if u, ok := idx.(unlimitedIndexer); ok && u.UnlimitedDaily() {
+			return true
+		}
+		capVal := w.effectiveCap(idx.DailyCap())
+		if capVal <= 0 {
+			return true
+		}
+		u, err := w.store.BudgetFor(ctx, idx.Name())
+		if err != nil {
+			continue
+		}
+		remByShare := BackgroundLimit(capVal, w.opts.InteractiveReserve) - u.BackgroundCalls
+		remByTotal := capVal - u.BackgroundCalls - u.InteractiveCalls
+		if remByShare > 0 && remByTotal > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 // Run loops claiming and executing queued validation jobs until ctx is
 // cancelled. On startup, if StaleTimeout > 0, it returns stale running jobs
 // back to queued.
@@ -670,6 +726,7 @@ func (w *QueueWorker) Run(ctx context.Context) error {
 			w.log.Info("aiolib: requeued stale validation jobs", "count", n)
 		}
 	}
+	w.recoverBacklogOnStartup(ctx)
 
 	timer := time.NewTimer(w.opts.PollInterval)
 	defer timer.Stop()
@@ -871,12 +928,20 @@ func (w *QueueWorker) processJob(ctx context.Context, job QueueItem) (JobResult,
 		}
 
 		tried++
-		verdict, verr := w.validator.Validate(ctx, nzbData)
+		candCtx, cancelCand := context.WithTimeout(ctx, w.opts.CandidateTimeout)
+		verdict, verr := w.validator.Validate(candCtx, nzbData)
 		if ctx.Err() != nil {
+			cancelCand()
 			w.deferShutdown(job.ID)
 			return res, ctx.Err()
 		}
+		if candCtx.Err() != nil {
+			cancelCand()
+			lastTransientErr = candidateTimeoutErr(w.opts.CandidateTimeout, verr)
+			continue
+		}
 		if verr != nil {
+			cancelCand()
 			if errors.Is(verr, nzb.ErrInvalid) {
 				reason := fmt.Sprintf("invalid nzb: %v", verr)
 				lastBadReason = reason
@@ -887,6 +952,7 @@ func (w *QueueWorker) processJob(ctx context.Context, job QueueItem) (JobResult,
 			continue
 		}
 		if !verdict.Playable() {
+			cancelCand()
 			reason := strings.TrimSpace(verdict.Reason)
 			if reason == "" {
 				reason = string(verdict.Status)
@@ -899,12 +965,19 @@ func (w *QueueWorker) processJob(ctx context.Context, job QueueItem) (JobResult,
 		// Optional head/tail container probe before persisting ready row.
 		var probeRes ProbeResult
 		if w.prober != nil {
-			pr, perr := w.prober.Probe(ctx, fetchedCopy, nzbData, verdict)
+			pr, perr := w.prober.Probe(candCtx, fetchedCopy, nzbData, verdict)
 			if ctx.Err() != nil {
+				cancelCand()
 				w.deferShutdown(job.ID)
 				return res, ctx.Err()
 			}
+			if candCtx.Err() != nil {
+				cancelCand()
+				lastTransientErr = candidateTimeoutErr(w.opts.CandidateTimeout, perr)
+				continue
+			}
 			if perr != nil {
+				cancelCand()
 				if errors.Is(perr, ErrProbeRejected) || IsProbeRejection(perr) {
 					reason := perr.Error()
 					lastBadReason = reason
@@ -916,6 +989,7 @@ func (w *QueueWorker) processJob(ctx context.Context, job QueueItem) (JobResult,
 			}
 			probeRes = pr
 		}
+		cancelCand()
 
 		// Passed validation: persist .nzb and upsert ready row in validated_releases.
 		storedID := releaseIDFor(fetchedCopy)
@@ -1024,7 +1098,9 @@ func (w *QueueWorker) fetchCandidateNZB(ctx context.Context, cand core.Release, 
 				mandatoryExhausted = true
 			}
 		}
-		fctx := queueIndexerContext(ctx)
+		// The owner enabled this queue, so its NZB downloads are not
+		// speculative grabs that a background context must refuse.
+		fctx := core.WithSpeculativeGrabs(queueIndexerContext(ctx))
 		var charge *callCharger
 		if indexerChargesOnAdmission(idx) {
 			charge = w.newCallCharger(idx)
@@ -1410,4 +1486,13 @@ func (c *callCharger) storeErr() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.err
+}
+
+// candidateTimeoutErr describes a candidate whose Usenet stage hit its
+// per-candidate deadline; cause is whatever the stalled call returned.
+func candidateTimeoutErr(d time.Duration, cause error) error {
+	if cause == nil || errors.Is(cause, context.DeadlineExceeded) {
+		return fmt.Errorf("candidate validation timed out after %s: %w", d, context.DeadlineExceeded)
+	}
+	return fmt.Errorf("candidate validation timed out after %s: %w", d, cause)
 }

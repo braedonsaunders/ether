@@ -765,6 +765,23 @@ WHERE state=? AND (last_error LIKE '%budget exhausted%' OR last_error LIKE '%bud
 	return res.RowsAffected()
 }
 
+// foregroundOnlyFailure is the last_error core.ErrForegroundOnly leaves on
+// jobs that an older queue worker failed before it could download an NZB.
+const foregroundOnlyFailure = "background check cannot decide this source"
+
+// RequeueForegroundOnlyFailed returns failed jobs whose only cause was
+// core.ErrForegroundOnly to the queue with a fresh attempt count. It returns
+// the number of requeued jobs.
+func (s *Store) RequeueForegroundOnlyFailed(ctx context.Context) (int64, error) {
+	res, err := s.db.ExecContext(ctx, `UPDATE validation_queue
+SET state=?, attempts=0, not_before=0, last_error='', updated_at=?
+WHERE state=? AND last_error LIKE ?`, QueueQueued, s.unix(), QueueFailed, "%"+foregroundOnlyFailure+"%")
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
 // ---- indexer budgets ----
 
 // DayUTC formats t as the budget day key (YYYY-MM-DD, UTC).
