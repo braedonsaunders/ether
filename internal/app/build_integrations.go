@@ -80,6 +80,7 @@ func (a *App) buildIntegrations(ctx context.Context, cfg config.Config) error {
 	if err := a.collections.PruneEtherRowPlugins(ctx); err != nil {
 		return fmt.Errorf("plugin row collections: %w", err)
 	}
+	a.buildDVRLibrary(ctx)
 	if a.transcoder != nil {
 		if a.subtitles != nil {
 			a.subtitles.SetFFmpeg(a.transcoder.FFmpegPath())
