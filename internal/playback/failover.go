@@ -646,6 +646,9 @@ func (m *Manager) openInitial(ctx context.Context, s *session, profile core.Qual
 			res = &copy
 		}
 		if m.titleReleaseRejected(ctx, s.ident.key, res.Release) || (auto && audioExcluded(audioRejected, res.Release)) {
+			if auto && !slices.Contains(tried, res.Release.ID) {
+				attempt--
+			}
 			tried = append(tried, res.Release.ID)
 			alternates = res.Alternates
 			res, cached, fromResume = nil, nil, false
@@ -654,6 +657,9 @@ func (m *Manager) openInitial(ctx context.Context, s *session, profile core.Qual
 		if m.releaseNamesakeRejected(ctx, s, res.Release) {
 			// Reported identifiers name the namesake title, not this one.
 			m.markBad(res.Release.ID, "release names the other title")
+			if auto && !slices.Contains(tried, res.Release.ID) {
+				attempt--
+			}
 			tried = append(tried, res.Release.ID)
 			alternates = res.Alternates
 			res, cached, fromResume = nil, nil, false
@@ -673,6 +679,9 @@ func (m *Manager) openInitial(ctx context.Context, s *session, profile core.Qual
 					}
 					searchIncomplete = true // probe budget spent; later candidates went unchecked
 					allUncached = false
+					if auto && !slices.Contains(tried, res.Release.ID) {
+						attempt--
+					}
 					tried = append(tried, res.Release.ID)
 					alternates = res.Alternates
 					res, cached, fromResume = nil, nil, false

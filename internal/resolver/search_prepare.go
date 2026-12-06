@@ -41,6 +41,7 @@ type searchPreparation struct {
 	first           time.Time
 	closed          bool        // set by close; no check starts after it
 	partial         atomic.Bool // set before returning an early Play start
+	live            *liveSearch // retained by Resolve even after the search completes
 	hedge           *time.Timer // pumps again when a held-back grab may start
 	offerReady      func([]core.Release) bool
 	offerCount      int
@@ -296,6 +297,7 @@ const (
 	// Usenet health wave held Play to a 25–30 s timeout, past the client's
 	// decision budget.
 	playStartDeadline = 5 * time.Second
+	lateSearchWait    = 1500 * time.Millisecond
 )
 
 func (p *searchPreparation) readyResults() []core.Release {
@@ -448,6 +450,7 @@ func (p *searchPreparation) searchLive(ctx context.Context, indexer core.Streami
 					return nil, false, ctx.Err()
 				}
 				p.svc.log.Info(why, "candidates", len(ready), "elapsed", time.Since(p.first))
+				p.live = ls
 				p.partial.Store(true)
 				// SearchWith keeps running on bgCtx; the worker defers cancel.
 				p.svc.keepSearchCancel(cancel)
@@ -493,9 +496,29 @@ func (refill searchRefill) wait(ctx context.Context, req core.SearchRequest, p *
 				ls.mu.Unlock()
 			}
 			if ready := p.readyResults(); len(ready) > 0 {
+				p.live = ls
 				p.partial.Store(true)
 				return ready, false, nil
 			}
+		}
+	}
+}
+
+// nextResults follows the same search after its initial snapshot failed.
+func (p *searchPreparation) nextResults(ctx context.Context, seen []core.Release) []core.Release {
+	ids := make(map[string]bool, len(seen))
+	for _, r := range seen {
+		ids[r.ID] = true
+	}
+	for {
+		results, _, done, changed := p.live.snapshot()
+		extra := slices.DeleteFunc(results, func(r core.Release) bool { return ids[r.ID] })
+		if len(extra) > 0 || done || ctx.Err() != nil {
+			return extra
+		}
+		select {
+		case <-ctx.Done():
+		case <-changed:
 		}
 	}
 }

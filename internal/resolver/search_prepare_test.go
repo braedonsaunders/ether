@@ -689,3 +689,71 @@ func TestDebridAccountEstimateIsSoftAndPreservesStallEvidence(t *testing.T) {
 		t.Fatalf("stall evidence: bandwidth=%d delivery=%d reason=%q", bw, soft, reason)
 	}
 }
+
+type fallbackTailIndexer struct {
+	fakeIndexer
+	later core.Release
+	grabs atomic.Int64
+}
+
+func (f *fallbackTailIndexer) SearchWith(ctx context.Context, _ core.SearchRequest, arrived func([]core.Release)) ([]core.Release, error) {
+	f.searches.Add(1)
+	arrived(f.releases)
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-time.After(playStartDeadline + 250*time.Millisecond):
+		// This tier is still in flight when foreground validation starts.
+	}
+	arrived([]core.Release{f.later})
+	return append(append([]core.Release(nil), f.releases...), f.later), nil
+}
+
+func (f *fallbackTailIndexer) FetchNZB(ctx context.Context, r core.Release) ([]byte, error) {
+	f.grabs.Add(1)
+	return f.fakeIndexer.FetchNZB(ctx, r)
+}
+
+func TestAutoContinuesAfterFourEarlyCandidatesAreRuledOut(t *testing.T) {
+	for _, tc := range []struct {
+		name, selector string
+	}{
+		{name: "implicit Auto"},
+		{name: "Auto slot", selector: core.KindAutoVersionID},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				cfg := testCfg()
+				for i := range cfg.Quality.Profiles {
+					cfg.Quality.Profiles[i].Language = "English"
+					cfg.Quality.Profiles[i].AudioLanguageMode = core.AudioLanguageModeRequired
+				}
+				idx := &fallbackTailIndexer{
+					fakeIndexer: fakeIndexer{releases: []core.Release{
+						rel("french", "The.Signal.1999.French.1080p.WEB-DL.x264-ONE", 6000),
+						rel("german", "The.Signal.1999.German.1080p.WEB-DL.x264-TWO", 6000),
+						rel("namesake", "Other.Signal.1999.English.1080p.WEB-DL.x264-THREE", 6000),
+						rel("broken", "The.Signal.1999.English.1080p.WEB-DL.x264-FOUR", 6000),
+					}},
+					later: rel("healthy", "The.Signal.1999.English.1080p.WEB-DL.x264-FIVE", 6200),
+				}
+				var checks atomic.Int64
+				s := New(idx, fakeHealth{unhealthy: map[string]bool{"broken": true}, checks: &checks}, nil, cfg, Options{})
+				defer s.Close()
+				ctx, cancel := context.WithTimeout(core.WithIndexerPurpose(t.Context(), core.IndexerPurposePlayback), 10*time.Second)
+				defer cancel()
+				got, err := s.Resolve(ctx, core.ResolveRequest{Title: matrixTitle(), Client: webCaps(), Prefer: tc.selector})
+				if err != nil || got.Release.ID != idx.later.ID {
+					t.Fatalf("Auto got %v, %v, want %s", got, err, idx.later.ID)
+				}
+				if searches, grabs, health := idx.searches.Load(), idx.grabs.Load(), checks.Load(); searches != 1 || grabs != 2 || health != 2 {
+					t.Fatalf("searches, grabs, health checks = %d, %d, %d, want 1, 2, 2", searches, grabs, health)
+				}
+				trace := s.Traces()[0]
+				if len(trace.Discovery) == 0 || trace.Discovery[0].Path != "live-early" || trace.Discovery[0].Count != 4 {
+					t.Fatalf("expected four early results: %+v", trace.Discovery)
+				}
+			})
+		})
+	}
+}

@@ -1467,7 +1467,8 @@ func (s *Service) resolve(ctx context.Context, req core.ResolveRequest, profile 
 	// picked a specific version, or the owner pinned a release.
 	forceFresh := retry || forgotten
 	if playbackSearch(ctx) && !req.PreferredOnly {
-		forceFresh = forceFresh || s.searchNeedsRefresh(ctx, t, sreq)
+		followingSearch := hasExclude && core.IsAutoVersionSelector(req.Prefer) && s.activeLiveSearch(searchCacheKey(sreq)) != nil
+		forceFresh = forceFresh || (!followingSearch && s.searchNeedsRefresh(ctx, t, sreq))
 	} else if !forceFresh && !hasExclude && req.Prefer == "" && pin == nil && len(discovered) == 0 && len(library) == 0 {
 		if e, ok := s.getAvailability(ctx, int64(t.Key)); ok && !e.available {
 			// With cached-only off, a remembered unavailable answer older
@@ -1602,6 +1603,52 @@ func (s *Service) resolve(ctx context.Context, req core.ResolveRequest, profile 
 		trace.Err = err.Error()
 		return nil, err
 	}
+	// Allow a failed early slate to follow the search past the startup
+	// target, with one shared wait budget under the caller's play deadline.
+	var tailCtx context.Context
+	var cancelTail context.CancelFunc
+	defer func() {
+		if cancelTail != nil {
+			cancelTail()
+		}
+	}()
+	tailEligible := early.live != nil && playbackSearch(ctx) && core.IsAutoVersionSelector(req.Prefer) && !req.PreferredOnly
+	nextBatch := func() ([]candidate, error) {
+		if !tailEligible || pastPlayDeadlineWithUnverified(ctx) || core.PlaybackAudioSearch(ctx).Exhausted() {
+			return nil, nil
+		}
+		if tailCtx == nil {
+			tailCtx, cancelTail = context.WithTimeout(ctx, lateSearchWait)
+		}
+		core.NoteSearchIncomplete(ctx)
+		for {
+			start := time.Now()
+			extra := early.nextResults(tailCtx, results)
+			trace.SearchDuration += time.Since(start)
+			if len(extra) == 0 || ctx.Err() != nil {
+				return nil, nil
+			}
+			results = append(results, extra...)
+			core.NotePrivate(ctx, extra)
+			s.rememberReleases(t, extra)
+			ranked, rejected, err := s.rankCandidates(ctx, req, sreq, profile, extra, &trace, pinID)
+			clientRejected = clientRejected || rejected
+			if autoVersion(early.req.Prefer) {
+				ranked = pinFirst(acceptableVariantAudio(clearIdentityVariants(ranked)), pinID)
+			}
+			if len(ranked) > 0 || err != nil {
+				return ranked, err
+			}
+		}
+	}
+	if len(cands) == 0 && tailEligible {
+		cands, err = nextBatch()
+		if err != nil {
+			trace.Err = err.Error()
+			return nil, err
+		}
+	}
+
 	// Show-level episode preference (e.g. "4K DV" or "1080p Remux") applies in
 	// the Auto slot ahead of owner pins and owner quality rules. If no matching
 	// healthy release exists, fall back silently.
@@ -1721,6 +1768,18 @@ func (s *Service) resolve(ctx context.Context, req core.ResolveRequest, profile 
 		}
 	}
 
+	// The Auto slot can still filter a ranked slate down to zero.
+	if len(cands) == 0 && tailEligible && tailCtx == nil {
+		cands, err = nextBatch()
+		if err != nil {
+			trace.Err = err.Error()
+			return nil, err
+		}
+		if len(cands) > 0 && autoVersion(early.req.Prefer) {
+			selector, slotAutoFulfilled = early.req.Prefer, true
+		}
+	}
+
 	// Speculative work (warm-ups, detail discovery) never runs a rescue: it
 	// is Play's second pass. What speculative work did not find proves
 	// nothing about the title, so it is not remembered unavailable either.
@@ -1822,11 +1881,14 @@ func (s *Service) resolve(ctx context.Context, req core.ResolveRequest, profile 
 	}
 
 	// Preserve normal ranking within each codec family, after policy gates.
-	if req.PreferVideoCodec != "" {
-		sort.SliceStable(cands, func(i, j int) bool {
-			return strings.EqualFold(cands[i].rel.Info.VideoCodec, req.PreferVideoCodec) && !strings.EqualFold(cands[j].rel.Info.VideoCodec, req.PreferVideoCodec)
-		})
+	favorRequestedCodec := func(batch []candidate) {
+		if req.PreferVideoCodec != "" {
+			sort.SliceStable(batch, func(i, j int) bool {
+				return strings.EqualFold(batch[i].rel.Info.VideoCodec, req.PreferVideoCodec) && !strings.EqualFold(batch[j].rel.Info.VideoCodec, req.PreferVideoCodec)
+			})
+		}
 	}
+	favorRequestedCodec(cands)
 	if req.Prefer == "" && pin == nil {
 		cands = s.demoteBackingOffUsenet(cands, &trace)
 	}
@@ -1844,6 +1906,27 @@ func (s *Service) resolve(ctx context.Context, req core.ResolveRequest, profile 
 		}
 	}
 	preferred, err := s.resolvePreferred(ctx, req, pin, cands, &trace, rcfg.HealthRace)
+	// The Auto slot can promote the only early candidate to the preferred
+	// position. If it fails, that preference must not end discovery.
+	if err != nil && tailEligible && preferred.attempted && len(cands) == 1 && ctx.Err() == nil &&
+		!errors.Is(err, core.ErrPreparing) && !errors.Is(err, errOnDemandForeground) && !errors.Is(err, errHealthBudget) {
+		batch, rankErr := nextBatch()
+		if rankErr != nil {
+			trace.Err = rankErr.Error()
+			return nil, rankErr
+		}
+		if len(batch) > 0 {
+			if !errors.Is(err, core.ErrNotAvailable) {
+				preferred.transient = err
+			}
+			favorRequestedCodec(batch)
+			preferred.candidates = batch
+			early.attach(batch)
+			trace.Err = ""
+			err = nil
+		}
+	}
+
 	if err != nil {
 		if req.PreferredOnly {
 			return nil, err
@@ -1937,36 +2020,66 @@ func (s *Service) resolve(ctx context.Context, req core.ResolveRequest, profile 
 	// waits until everything comparable, a rescue search included, has
 	// failed. Then it plays, and the trace says why.
 	reference := s.referenceHeight(cands, req.Exclude)
-	primary, downgrades := splitDowngrades(cands, reference)
+	var primary, downgrades []candidate
 	var primaryErr error
 	primaryUncached := false
-	if len(primary) > 0 {
-		index, nzb, err := s.validateCandidates(ctx, primary, &trace, rcfg.HealthRace)
+	for batch := cands; ; {
+		check, lower := splitDowngrades(batch, reference)
+		downgrades = append(downgrades, lower...)
+		if len(check) > 0 {
+			index, nzb, verr := s.validateCandidates(ctx, check, &trace, rcfg.HealthRace)
+			if verr == nil && index >= 0 {
+				return s.acceptResolution(ctx, t.Key, check, index, nzb, &trace), nil
+			}
+			if errors.Is(verr, core.ErrPreparing) || errors.Is(verr, context.Canceled) {
+				trace.Err = verr.Error()
+				return nil, verr
+			}
+			primary = append(primary, check...)
+			if primaryErr == nil {
+				primaryErr = verr
+			} else if verr != nil {
+				primaryErr = errors.Join(primaryErr, verr)
+			}
+		}
+		if !tailEligible || ctx.Err() != nil || errors.Is(primaryErr, errOnDemandForeground) || errors.Is(primaryErr, errHealthBudget) {
+			break
+		}
+		batch, err = nextBatch()
 		if err != nil {
-			if errors.Is(err, core.ErrPreparing) || errors.Is(err, context.Canceled) {
-				trace.Err = err.Error()
-				return nil, err
+			trace.Err = err.Error()
+			return nil, err
+		}
+		if len(batch) == 0 {
+			break
+		}
+		favorRequestedSource(batch, req.Client)
+		favorRequestedCodec(batch)
+		batch = s.demoteBackingOffUsenet(batch, &trace)
+		prioritizeOwnerTracks(batch)
+		early.attach(batch)
+		at := time.Now()
+		batch = s.prepareSources(ctx, batch, req.Title, &trace, &checks)
+		batch = groupRepostCandidates(batch)
+		trace.SourcePreparationDuration += time.Since(at)
+		cands = append(cands, batch...)
+	}
+	if primaryErr != nil {
+		if ctx.Err() == nil && !errors.Is(primaryErr, errOnDemandForeground) && onlyUncachedOrDead(primary, &trace) {
+			primaryUncached = true
+		} else {
+			if res := s.lastResort(ctx, inconclusive, t.Key, concat(lead, primary, downgrades), &trace); res != nil {
+				return res, nil
 			}
-			if ctx.Err() == nil && !errors.Is(err, errOnDemandForeground) && onlyUncachedOrDead(primary, &trace) {
-				primaryErr = err
-				primaryUncached = true
-			} else {
-				if res := s.lastResort(ctx, inconclusive, t.Key, concat(lead, primary, downgrades), &trace); res != nil {
-					return res, nil
+			tried := concat(lead, primary)
+			if i, payload, uerr, ok := s.uncachedOutcome(ctx, tried, results, &trace); ok {
+				if i >= 0 {
+					return s.acceptResolution(ctx, t.Key, tried, i, payload, &trace), nil
 				}
-				// The viewer's own pick (lead) is the one sent to download.
-				tried := concat(lead, primary)
-				if i, payload, uerr, ok := s.uncachedOutcome(ctx, tried, results, &trace); ok {
-					if i >= 0 {
-						return s.acceptResolution(ctx, t.Key, tried, i, payload, &trace), nil
-					}
-					return nil, uerr
-				}
-				trace.Err = err.Error()
-				return nil, err
+				return nil, uerr
 			}
-		} else if index >= 0 {
-			return s.acceptResolution(ctx, t.Key, primary, index, nzb, &trace), nil
+			trace.Err = primaryErr.Error()
+			return nil, primaryErr
 		}
 	}
 
@@ -2414,6 +2527,23 @@ func (s *Service) searchCached(ctx context.Context, req core.SearchRequest, fres
 	if cacheHit && len(entry.results) > 0 {
 		return fromCache(entry), true, nil
 	}
+	if early, _ := ctx.Value(searchPreparationKey{}).(*searchPreparation); early != nil &&
+		!early.disabled && !fresh && playbackSearch(ctx) && core.IsAutoVersionSelector(early.req.Prefer) &&
+		(len(early.req.Exclude) > 0 || len(early.req.ExcludeReleases) > 0) {
+		if live := s.activeLiveSearch(key); live != nil {
+			live.mu.Lock()
+			serves := (searchCacheEntry{req: live.req}).serves(req)
+			live.mu.Unlock()
+			if results, _, _, _ := live.snapshot(); serves && len(results) > 0 {
+				early.live = live
+				early.partial.Store(true)
+				gather.MarkIncomplete()
+				core.NotePrivate(ctx, results)
+				return results, false, nil
+			}
+		}
+	}
+
 	var mark refillMark
 	// A detail search starts before playback preparation. Join it rather
 	// than spending a second set of indexer requests for the same title.
