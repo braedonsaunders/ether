@@ -2251,7 +2251,11 @@ func (e *Engine) get(ctx context.Context, u string, start, end, size int64, urge
 	if !direct {
 		addr = dialAddr(u)
 	}
-	priority := func() bool { return gateUrgent(ctx) }
+	// The gate keeps calling this after admission. Bind it to the
+	// admission context so relinking can replace ctx without racing it.
+	priorityFor := func(admissionCtx context.Context) func() bool {
+		return func() bool { return gateUrgent(admissionCtx) }
+	}
 	send := func(c context.Context, hc *http.Client, w *connWatch, host func()) (*http.Response, timing, error) {
 		var once sync.Once
 		release := func() { once.Do(func() { host(); <-slots }) }
@@ -2271,7 +2275,7 @@ func (e *Engine) get(ctx context.Context, u string, start, end, size int64, urge
 		return resp, tm, err
 	}
 	if !acquire(false) {
-		if priority() {
+		if gateUrgent(ctx) {
 			if stop, ok := e.speedChecks.Load(slots); ok {
 				stop.(context.CancelFunc)()
 			}
@@ -2281,7 +2285,7 @@ func (e *Engine) get(ctx context.Context, u string, start, end, size int64, urge
 		}
 	}
 	preempt, _ := ctx.Value(fetchPreemptKey{}).(context.CancelFunc)
-	host, err := e.gate.acquire(ctx, addr, priority, preempt)
+	host, err := e.gate.acquire(ctx, addr, priorityFor(ctx), preempt)
 	if err != nil {
 		<-slots
 		return nil, timing{}, err
@@ -2314,12 +2318,12 @@ func (e *Engine) get(ctx context.Context, u string, start, end, size int64, urge
 			done := e.gate.beginForeground(addr)
 			defer done()
 		}
-		if host, err = e.gate.acquire(ctx, addr, priority, preempt); err != nil {
+		if host, err = e.gate.acquire(ctx, addr, priorityFor(ctx), preempt); err != nil {
 			<-slots
 			return nil, timing{}, err
 		}
 	}
-	if !urgent || !priority() || e.delay < 0 {
+	if !urgent || !gateUrgent(ctx) || e.delay < 0 {
 		return send(ctx, e.hc, nil, host)
 	}
 	type result struct {
