@@ -28,6 +28,7 @@ import (
 )
 
 type deferGenerationFillsKey struct{}
+type unreadableInputRecoveryKey struct{}
 
 func withDeferredGenerationFills(ctx context.Context) context.Context {
 	return context.WithValue(ctx, deferGenerationFillsKey{}, true)
@@ -1158,6 +1159,12 @@ func (m *Manager) nextResolutionTracking(ctx context.Context, s *session, tried 
 		// exact-release fence as a misleading ErrSourceChanged.
 		PreferredOnly: s.exact,
 	}
+	if _, recovering := ctx.Value(unreadableInputRecoveryKey{}).(releasepolicy.VersionFallback); recovering {
+		req.PreferredOnly = false
+		if !isSlot {
+			req.Prefer = ""
+		}
+	}
 	if mode == searchStallRecovery && s.offer.Release.ID == "" {
 		req.Prefer, req.PreferredOnly = "", false
 		if g := s.current(); g != nil {
@@ -1468,6 +1475,10 @@ func (m *Manager) probeGenerationFile(ctx context.Context, s *session, res *core
 	if s.offer.Release.ID != "" && !s.versionFallback.Allows(res.Release, mi) {
 		m.dropGeneration(g)
 		return nil, s.offer.Unavailable()
+	}
+	if version, recovering := ctx.Value(unreadableInputRecoveryKey{}).(releasepolicy.VersionFallback); recovering && !version.Allows(res.Release, mi) {
+		m.dropGeneration(g)
+		return nil, core.ErrVersionUnavailable
 	}
 	// Reused persisted probes pass through here too, including a remembered
 	// playback_resume release played from zero with no requested offset.
@@ -1961,11 +1972,11 @@ func (m *Manager) dropGeneration(g *generation) {
 // resolver, a remembered resume nor another candidate pass of this title
 // picks it again.
 func (m *Manager) forgetUnreadable(s *session, g *generation, reason string) {
-	if g == nil || g.res == nil || g.releaseID() == "" || s.isKind() {
+	if g == nil || g.res == nil || g.releaseID() == "" || s.isKind() || !g.badReadMarked.CompareAndSwap(false, true) {
 		return
 	}
-	m.markBad(g.releaseID(), reason)
 	m.rememberOpenFailure(s, g.res.Release, g.sourceFailure())
+	m.markBad(g.releaseID(), reason)
 }
 
 func (m *Manager) markBad(releaseID, reason string) {
@@ -2006,7 +2017,7 @@ func (m *Manager) FailoverInput(ctx context.Context, sessionID, inputURL string,
 	if g == nil || m.urlFor(g) != inputURL {
 		return nil // another reader already recovered this input
 	}
-	_, err := m.failoverWith(ctx, s, g, at, failoverOpts{reason: "encoder input failed", stopOnFailure: true})
+	_, err := m.failoverWith(ctx, s, g, at, failoverOpts{reason: "encoder input failed", stopOnFailure: true, inputFailure: true})
 	return err
 }
 
@@ -2024,6 +2035,7 @@ type failoverOpts struct {
 	sourceMeasured bool
 	startup        bool
 	stopOnFailure  bool
+	inputFailure   bool // recovery of an encoder input, by the reader or the encoder
 	strictDirect   bool // a different release needs a new direct-play decision
 	// stallRecovery: the trigger is a stalled media host, not bad data.
 	// When every alternate fails fast, the session may continue its
@@ -2102,6 +2114,8 @@ func (m *Manager) failoverWith(ctx context.Context, s *session, observed *genera
 	}
 	unreadable := !fo.encoder && permanentSourceFailure(sourceErr)
 	replaceable := s.replaceableLocked(unreadable || fo.repeatedStalls || fo.startup)
+	picked := s.binding == core.SourceBindingExplicit
+	canSwapPick := picked && s.sourcePins == 0 && s.originalRevision == "" && !s.isKind()
 	direct := fo.strictDirect || (s.decision == core.DecisionDirectPlay && !spliceable(s.container, s.name))
 	s.mu.Unlock()
 	if closed {
@@ -2116,9 +2130,17 @@ func (m *Manager) failoverWith(ctx context.Context, s *session, observed *genera
 	if fo.stillNeeded != nil && !fo.stillNeeded() {
 		return cur, nil
 	}
+	deadInput := unreadable && fo.inputFailure
+	if deadInput {
+		fo.stopOnFailure = true
+	}
 	if fo.stopOnFailure {
 		defer func() {
 			if retErr != nil && !errors.Is(retErr, errRequireRemux) {
+				if deadInput && s.stopCtx.Err() == nil {
+					retErr = fmt.Errorf("release %s: %w", cur.releaseID(), core.ErrVersionUnreadable)
+					m.emitEvent("error", s, retErr)
+				}
 				if fo.startup {
 					m.failStarvedStartup(s, cur)
 				} else {
@@ -2127,22 +2149,41 @@ func (m *Manager) failoverWith(ctx context.Context, s *session, observed *genera
 			}
 		}()
 	}
+	// Record bad data even when policy or the failover limit prevents a swap.
+	if unreadable {
+		m.forgetUnreadable(s, cur, fo.reason)
+	}
+	if deadInput {
+		var version releasepolicy.VersionFallback
+		if canSwapPick && m.startupHasOutput(s) {
+			if hls, ok := m.deps.HLSLookup(s.id); ok && hls != nil {
+				replaceable = true
+				direct = false
+				// Exact picks have no slot offer. Use the source's inspected
+				// facts with the same equivalence rule as an offered slot.
+				if s.offer.Release.ID == "" {
+					version = releasepolicy.NewVersionFallback(core.VersionOffer{
+						Release: cur.res.Release, Info: cur.infoSnapshot(),
+					}, nil)
+				}
+			}
+		}
+		ctx = context.WithValue(ctx, unreadableInputRecoveryKey{}, version)
+	}
 	if !replaceable {
 		if fo.stopOnFailure && !fo.startup && m.trySkipDamagedSegment(ctx, s, cur, at) {
 			return cur, nil
 		}
 		if unreadable {
-			// The viewer's own pick (or a pinned source) stays put, but it
-			// cannot play: end with a reason the viewer can act on, and keep
-			// every later start off this release.
-			m.forgetUnreadable(s, cur, fo.reason)
-			m.recordTimeline(s, TimelineEvent{
-				Kind:    "error",
-				Level:   "error",
-				Failing: true,
-				Message: "This version can't be played: the file is incomplete on your provider",
-				Detail:  OwnerError(cur.sourceFailure()),
-			})
+			if !deadInput {
+				m.recordTimeline(s, TimelineEvent{
+					Kind:    "error",
+					Level:   "error",
+					Failing: true,
+					Message: "This version can't be played: the file is incomplete on your provider",
+					Detail:  OwnerError(cur.sourceFailure()),
+				})
+			}
 			return nil, fmt.Errorf("release %s: %w", cur.releaseID(), core.ErrVersionUnreadable)
 		}
 		return nil, fmt.Errorf("%w: selected release cannot be replaced", core.ErrNotAvailable)
@@ -2169,10 +2210,6 @@ func (m *Manager) failoverWith(ctx context.Context, s *session, observed *genera
 		Message: failMsg,
 		Detail:  fo.reason,
 	})
-	// A provider outage is not evidence that the release itself is invalid.
-	if unreadable {
-		m.forgetUnreadable(s, cur, fo.reason)
-	}
 	// An unexplained encoder exit can be a truncated file. Only a known
 	// slowdown or provider outage gets the shorter slot cooldown.
 	if !fo.encoder && core.IsExplicitVersionSlotSelector(s.prefer) {
@@ -2558,7 +2595,7 @@ func (m *Manager) failoverWith(ctx context.Context, s *session, observed *genera
 			}
 			if fo.quietFailure {
 				log.Debug("failover found no working release", "err", lastErr)
-			} else if !fo.startup {
+			} else if !fo.startup && !deadInput {
 				log.Error("failover found no working release", "err", lastErr)
 				m.recordTimeline(s, TimelineEvent{
 					Kind:    "failover",
@@ -2683,9 +2720,11 @@ func (m *Manager) failoverWith(ctx context.Context, s *session, observed *genera
 				case m.urlFor(g):
 					err = nil
 				case m.urlFor(cur):
-					m.dropGeneration(g)
-					m.unpinLive(g.releaseID())
-					return cur, nil
+					if !deadInput {
+						m.dropGeneration(g)
+						m.unpinLive(g.releaseID())
+						return cur, nil
+					}
 				}
 			}
 		}
@@ -2717,6 +2756,9 @@ func (m *Manager) failoverWith(ctx context.Context, s *session, observed *genera
 		releaseClaim()
 		releaseClaim = nil
 		failedID := g.releaseID()
+		if permanentSourceFailure(g.sourceFailure()) {
+			m.forgetUnreadable(s, g, fo.reason)
+		}
 		m.dropGeneration(g)
 		m.unpinLive(failedID)
 		tried = append(tried, failedID)

@@ -534,9 +534,9 @@ type SourceBinding uint8
 const (
 	// SourceBindingUnspecified keeps the exact selection locked.
 	SourceBindingUnspecified SourceBinding = iota
-	// SourceBindingExplicit is a version the viewer picked. It is never
-	// replaced. A provably unreadable release ends playback with
-	// ErrVersionUnreadable instead.
+	// SourceBindingExplicit is a version the viewer picked. Active encoder
+	// playback can recover an unreadable source with an equivalent release.
+	// Otherwise permanent read failures end it with ErrVersionUnreadable.
 	SourceBindingExplicit
 	// SourceBindingRemembered resumes the release this viewer last played.
 	// It is replaced only when it is proven unreadable.

@@ -1009,28 +1009,29 @@ func (m *Manager) serveLoopback(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unverified input", http.StatusForbidden)
 		return
 	}
-	if cluster := r.URL.Query().Get("cluster"); cluster != "" {
-		m.serveIndexedLoopback(w, r, g, cluster)
-		return
-	}
 	s := g.sess
-	s.mu.Lock()
-	registered := s.registered
-	s.mu.Unlock()
-	// ffmpeg and background probes are producers, not viewers. Their reads
-	// must not keep an abandoned playback alive.
-	size := g.src.Size()
-	sum := g.releaseID()
-	rep := representation{
-		size:        size,
-		etag:        `"` + sum + "-" + g.token[:8] + `"`,
-		contentType: contentTypeForInfo(g.infoSnapshot(), g.src.Name(), sourceMIME(g.src)),
-	}
+	registered := s.isRegistered()
 	background := r.URL.Query().Get("background") == "1"
 	preview, valid := m.previewRead(r)
 	if !valid {
 		http.Error(w, "expired preview input", http.StatusGone)
 		return
+	}
+	if registered && !background && preview == nil && s.caps.BroadcastBitrateKbps == 0 && permanentSourceFailure(g.sourceFailure()) {
+		m.backgroundFailover(s, g, 0)
+		http.Error(w, "gone", http.StatusGone)
+		return
+	}
+	if cluster := r.URL.Query().Get("cluster"); cluster != "" {
+		m.serveIndexedLoopback(w, r, g, cluster)
+		return
+	}
+	// ffmpeg and background probes are producers, not viewers. Their reads
+	// must not keep an abandoned playback alive.
+	rep := representation{
+		size:        g.src.Size(),
+		etag:        `"` + g.releaseID() + "-" + g.token[:8] + `"`,
+		contentType: contentTypeForInfo(g.infoSnapshot(), g.src.Name(), sourceMIME(g.src)),
 	}
 	readCtx := context.WithValue(r.Context(), encoderRangeKey{}, true)
 	if r.URL.Query().Get("probe") == "1" {
@@ -1084,17 +1085,27 @@ func (m *Manager) serveLoopback(w http.ResponseWriter, r *http.Request) {
 		if werr != nil {
 			return werr
 		}
-		if rerr != nil && recoverableSourceFailure(rerr) && r.Context().Err() == nil && !background {
-			g.noteReadFailure(rerr)
-			m.log.Warn("source read failed", "session", s.id, "release", g.releaseID(), "offset", start+n, "err", rerr)
-			if registered {
-				m.backgroundFailover(s, g, g.timeMapSnapshot().TimeAt(start+n))
-			}
+		if !background {
+			m.noteEncoderReadFailure(r.Context(), g, start+n, rerr)
 		}
 		return rerr
 	}
 	if err := serveRepresentation(w, r, rep); err != nil && r.Context().Err() == nil {
 		m.log.Debug("loopback response ended early", "session", s.id, "err", err)
+	}
+}
+
+func (m *Manager) noteEncoderReadFailure(ctx context.Context, g *generation, offset int64, err error) {
+	if !recoverableSourceFailure(err) || ctx.Err() != nil {
+		return
+	}
+	firstPermanent := g.noteReadFailure(err)
+	s := g.sess
+	if firstPermanent || !permanentSourceFailure(err) {
+		m.log.Warn("source read failed", "session", s.id, "release", g.releaseID(), "offset", offset, "err", err)
+	}
+	if s.isRegistered() {
+		m.backgroundFailover(s, g, g.timeMapSnapshot().TimeAt(offset))
 	}
 }
 
@@ -1107,7 +1118,7 @@ func (m *Manager) backgroundFailover(s *session, g *generation, at time.Duration
 	if s.caps.BroadcastBitrateKbps > 0 {
 		return
 	}
-	if s.isClosed() || !g.backgroundFailover.CompareAndSwap(false, true) {
+	if s.isClosed() || s.current() != g || !g.backgroundFailover.CompareAndSwap(false, true) {
 		return
 	}
 	m.mu.Lock()
@@ -1133,7 +1144,8 @@ func (m *Manager) backgroundFailover(s *session, g *generation, at time.Duration
 			reason:         "source read failed while transcoding",
 			preserveBuffer: true,
 			followPlayer:   true,
-		}); err != nil && ctx.Err() == nil && !errors.Is(err, errRequireRemux) {
+			inputFailure:   true,
+		}); err != nil && ctx.Err() == nil && !errors.Is(err, errRequireRemux) && !errors.Is(err, core.ErrVersionUnreadable) {
 			m.log.Error("background failover failed", "session", s.id, "err", err)
 		}
 	}()

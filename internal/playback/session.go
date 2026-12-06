@@ -77,6 +77,7 @@ type generation struct {
 	// articleMissing records that a read hit core.ErrArticleMissing.
 	articleMissing     atomic.Bool
 	backgroundFailover atomic.Bool // at most one recovery worker for this source
+	badReadMarked      atomic.Bool // record permanent read failure once per source
 	originalRejected   bool        // guarded by the failover semaphore
 	readFailure        error       // protected by mu; distinguishes transient failover from bad data
 	retryEpoch         uint64
@@ -779,17 +780,20 @@ func (r *rateMeter) rate(now time.Time) int64 {
 	return sum / rateWindow
 }
 
-func (g *generation) noteReadFailure(err error) {
+// noteReadFailure reports whether this is the first permanent read failure.
+func (g *generation) noteReadFailure(err error) bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	wasPermanent := permanentSourceFailure(g.readFailure)
 	// Keep the strongest evidence for recovery and slot cooldown decisions.
 	if g.readFailure == nil || errors.Is(err, core.ErrOriginalLost) ||
-		(!permanentSourceFailure(g.readFailure) &&
+		(!wasPermanent &&
 			(permanentSourceFailure(err) ||
 				(truncatedSourceFailure(err) && !truncatedSourceFailure(g.readFailure)) ||
 				(errors.Is(err, debrid.ErrRateLimited) && !truncatedSourceFailure(g.readFailure)))) {
 		g.readFailure = err
 	}
+	return !wasPermanent && permanentSourceFailure(err)
 }
 
 func (s *session) setAlternateMeta(versionSelector, qualityFallback string) {
