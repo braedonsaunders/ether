@@ -77,12 +77,13 @@ type Payload struct {
 	// stream link, Headers the request headers it requires and Origin the
 	// owner-configured addon origin. Link and Headers can carry the
 	// addon's credentials.
-	MediaLink      bool              `json:"mediaLink,omitempty"` // owner-managed HTTP file link
-	OnDemand       bool              `json:"onDemand,omitempty"`
-	PluginStream   bool              `json:"pluginStream,omitempty"`
-	StreamProvider string            `json:"streamProvider,omitempty"`
-	Headers        map[string]string `json:"headers,omitempty"`
-	Origin         string            `json:"origin,omitempty"`
+	AddonStream    *core.AddonStreamRef `json:"addonStream,omitempty"`
+	MediaLink      bool                 `json:"mediaLink,omitempty"` // owner-managed HTTP file link
+	OnDemand       bool                 `json:"onDemand,omitempty"`
+	PluginStream   bool                 `json:"pluginStream,omitempty"`
+	StreamProvider string               `json:"streamProvider,omitempty"`
+	Headers        map[string]string    `json:"headers,omitempty"`
+	Origin         string               `json:"origin,omitempty"`
 	// Zip is set when the provider holds the torrent only as a server-side ZIP
 	// and Path/Size name a member inside that archive.
 	Zip *ZipMember `json:"zip,omitempty"`

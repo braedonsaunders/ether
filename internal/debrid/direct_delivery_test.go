@@ -34,8 +34,9 @@ func TestHTTPSourceDirectURL(t *testing.T) {
 		name string
 		pl   Payload
 		// closed is the file's released flag, read under f.mu like pl is.
-		closed bool
-		want   bool
+		closed  bool
+		expired bool
+		want    bool
 		// edge is the expected Edge host of an accepted link.
 		edge string
 	}{
@@ -65,6 +66,11 @@ func TestHTTPSourceDirectURL(t *testing.T) {
 		{
 			name: "expired signature",
 			pl:   Payload{Kind: config.DebridTorBox, Provider: providerID, URL: signedURL, Expires: time.Now().Add(-time.Hour)},
+		},
+		{
+			name:    "host rejected the link before its signed expiry",
+			pl:      Payload{Kind: config.DebridTorBox, Provider: providerID, URL: signedURL, Expires: fresh},
+			expired: true,
 		},
 		{
 			// Ether reads a replay edge with redirects refused; a player sent
@@ -124,7 +130,10 @@ func TestHTTPSourceDirectURL(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			f := &remoteFile{e: eng, pl: tc.pl, closed: tc.closed}
+			f := &remoteFile{e: eng, pl: tc.pl, closed: tc.closed, expiredGen: -1}
+			if tc.expired {
+				f.markLinkExpired(0)
+			}
 			got, ok := (&httpSource{f: f}).DirectURL()
 			if ok != tc.want {
 				t.Fatalf("DirectURL() ok = %v, want %v (link %+v)", ok, tc.want, got)

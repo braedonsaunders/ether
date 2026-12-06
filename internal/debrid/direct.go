@@ -161,7 +161,7 @@ func (s *Service) directPayload(ctx context.Context, rel core.Release, mediaLink
 		return nil, fmt.Errorf("debrid: add-on stream %q opens only for Play: %w", rel.Name, core.ErrForegroundOnly)
 	}
 	base := Payload{Key: payloadKey(rel), ReleaseID: rel.ID, Kind: KindHTTP, MediaLink: mediaLink, Link: rel.StreamURL, URL: rel.StreamURL,
-		PluginStream: rel.PluginStream, StreamProvider: rel.StreamProvider, Headers: rel.StreamHeaders, Origin: rel.StreamOrigin, Release: rel.Name, Target: rel.Target}
+		AddonStream: rel.AddonStream, PluginStream: rel.PluginStream, StreamProvider: rel.StreamProvider, Headers: rel.StreamHeaders, Origin: rel.StreamOrigin, Release: rel.Name, Target: rel.Target}
 	if err := s.checkMediaPaused("", base.URL); err != nil {
 		return nil, err
 	}
@@ -295,6 +295,39 @@ func (s *Service) directPayload(ctx context.Context, rel core.Release, mediaLink
 		base.URL = final // the addon's redirect target; the link stays in Link
 	}
 	return base.Encode(), nil
+}
+
+func (s *Service) refreshAddonStream(ctx context.Context, p Payload) (Payload, error) {
+	// Older payloads may only know the stable add-on redirect endpoint.
+	rel := core.Release{Name: p.Release, StreamURL: p.Link, StreamOrigin: p.Origin,
+		StreamHeaders: p.Headers, StreamOnDemand: p.OnDemand, PluginStream: p.PluginStream, Size: p.Size}
+	if p.AddonStream != nil && p.AddonStream.IndexerID != "" && s.opts.RefreshAddonStream != nil {
+		var err error
+		rel, err = s.opts.RefreshAddonStream(ctx, *p.AddonStream)
+		if err != nil {
+			return p, err
+		}
+	} else if p.Link == p.URL {
+		return p, core.ErrSourceUnavailable
+	}
+	rel.ID, rel.Protocol, rel.Target = p.ReleaseID, core.ProtocolHTTP, p.Target
+	if s.Config().CachedOnly && rel.AddonMarkedUncached() {
+		return p, core.ErrNotCached
+	}
+	raw, err := s.DirectPayload(ctx, rel)
+	if err != nil {
+		return p, err
+	}
+	next, err := DecodePayload(raw)
+	if err != nil {
+		return p, err
+	}
+	if next.Size != p.Size {
+		return p, fmt.Errorf("the add-on returned a different file size: %w", core.ErrSourceUnavailable)
+	}
+	p.URL, p.Link, p.Headers, p.Origin = next.URL, next.Link, next.Headers, next.Origin
+	p.OnDemand = next.OnDemand
+	return p, nil
 }
 
 func preparingBody(resp *http.Response) bool {

@@ -180,6 +180,7 @@ type Release struct {
 	StreamProvider string            `json:"streamProvider,omitempty"` // stored provider connection budget
 	StreamURL      string            `json:"streamUrl,omitempty"`
 	StreamHeaders  map[string]string `json:"streamHeaders,omitempty"`
+	AddonStream    *AddonStreamRef   `json:"addonStream,omitempty"`
 	StreamOrigin   string            `json:"streamOrigin,omitempty"`
 	// StreamOnDemand marks a StreamURL whose source prepares the release
 	// when the link is opened (a Stremio add-on resolving, downloading or
@@ -193,6 +194,15 @@ type Release struct {
 	// release (the Newznab "subs" attribute), as release language names.
 	// Empty means the indexer said nothing, not that there are none (additive).
 	IndexerSubtitles []string `json:"indexerSubtitles,omitempty"`
+}
+
+// AddonStreamRef lets playback ask the same source for the same stream
+// without saving the add-on's signed media URL as the stream identity.
+type AddonStreamRef struct {
+	IndexerID string
+	GUIDHash  [32]byte // hash of the original source GUID
+	Identity  string   // a direct stream identity independent of its media host
+	Search    SearchRequest
 }
 
 const AddonSubtitleSealContext = "addon-stream-subtitle"

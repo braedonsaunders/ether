@@ -1890,6 +1890,10 @@ func (c *Client) Search(ctx context.Context, req core.SearchRequest) ([]core.Rel
 			}
 			c.emit(Event{Kind: "cache", Purpose: usagePurpose(ctx), Success: true, Cached: true, Results: len(cached)})
 			c.noteQuery(ctx, "cache", req.Title, nil, len(cached), nil, 0)
+			if cfg.IsAddon() || cfg.IsStremio() {
+				cached = slices.Clone(cached)
+				setAddonStreamRefs(cached, req)
+			}
 			return cached, nil
 		}
 		if speculative {
@@ -3032,6 +3036,9 @@ func (c *Client) backendSearch(ctx context.Context, req core.SearchRequest) ([]c
 	rels, err := c.stampBackend(subCtx, "search", c.readsSeason(ctx, req), func(ctx context.Context, reserve func(context.Context, string) error) ([]core.Release, error) {
 		return b.Search(ctx, req, reserve)
 	})
+	if cfg := c.Config(); cfg.IsAddon() || cfg.IsStremio() {
+		setAddonStreamRefs(rels, req)
+	}
 	core.NotePrivate(ctx, rels)
 	incomplete := subCov.Incomplete()
 	if incomplete {
@@ -3046,6 +3053,20 @@ func (c *Client) backendSearch(ctx context.Context, req core.SearchRequest) ([]c
 	}
 	c.noteQuery(ctx, "source", req.Title, params, len(rels), err, time.Since(started))
 	return rels, incomplete, err
+}
+
+func setAddonStreamRefs(rels []core.Release, req core.SearchRequest) {
+	for i := range rels {
+		r := &rels[i]
+		if r.StreamURL == "" || r.GUID == "" {
+			continue
+		}
+		ref := core.AddonStreamRef{IndexerID: r.IndexerID, GUIDHash: sha256.Sum256([]byte(r.GUID)), Search: req}
+		if r.AddonStream != nil {
+			ref.Identity = r.AddonStream.Identity
+		}
+		r.AddonStream = &ref
+	}
 }
 
 // backendRecent lists a built-in site's latest releases.

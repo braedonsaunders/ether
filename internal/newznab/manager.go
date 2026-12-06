@@ -543,6 +543,42 @@ func mergeDedupeKey(r core.Release) string {
 	return key
 }
 
+// RefreshAddonStream bypasses the search cache and reselects only the
+// original stream from its originating add-on.
+func (m *Manager) RefreshAddonStream(ctx context.Context, ref core.AddonStreamRef) (core.Release, error) {
+	cl, err := m.releaseClient(core.Release{IndexerID: ref.IndexerID})
+	if err != nil {
+		return core.Release{}, err
+	}
+	if cfg := cl.Config(); !cfg.IsStremio() && !cfg.IsAddon() {
+		return core.Release{}, core.ErrSourceUnavailable
+	}
+	req := ref.Search
+	req.Fresh = true
+	results, err := cl.Search(core.WithIndexerPurpose(ctx, core.IndexerPurposePlayback), req)
+	if err != nil {
+		return core.Release{}, err
+	}
+	var match core.Release
+	matches := 0
+	for _, rel := range results {
+		if rel.StreamURL == "" || rel.AddonStream == nil {
+			continue
+		}
+		if rel.AddonStream.GUIDHash == ref.GUIDHash {
+			return rel, nil
+		}
+		if ref.Identity != "" && rel.AddonStream.Identity == ref.Identity {
+			match = rel
+			matches++
+		}
+	}
+	if matches == 1 {
+		return match, nil
+	}
+	return core.Release{}, fmt.Errorf("the add-on did not provide a matching stream: %w", core.ErrSourceUnavailable)
+}
+
 // FetchNZB implements core.Indexer by routing to the originating client.
 // Events are emitted by the client at the point of cache hit, budget refusal
 // or HTTP download.

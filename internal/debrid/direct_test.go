@@ -64,6 +64,7 @@ type directRig struct {
 	addonHeaders, cdnHeaders []string
 	cdnFail                  atomic.Int64 // answer this many CDN requests with 403
 	cdnThrottled             atomic.Bool
+	cdnStub                  atomic.Bool
 	svc                      *Service
 }
 
@@ -82,6 +83,13 @@ func newDirectRig(t *testing.T, cfg config.Debrid) *directRig {
 		if r.cdnThrottled.Load() {
 			w.Header().Set("Retry-After", "300")
 			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		if r.cdnStub.Load() {
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Content-Length", "26624")
+			w.WriteHeader(http.StatusPartialContent)
+			fmt.Fprint(w, `{"error":"expired"}`+strings.Repeat(" ", 26624-len(`{"error":"expired"}`)))
 			return
 		}
 		if r.cdnFail.Load() > 0 {
@@ -248,6 +256,47 @@ func TestDirectPayloadRejectsWhatIsNotTheRelease(t *testing.T) {
 	rel.StreamOrigin = "http://other.example"
 	if _, err := r.svc.DirectPayload(context.Background(), rel); err == nil {
 		t.Fatal("loopback link fetched without its origin being trusted")
+	}
+}
+
+func TestEngineRelinksAnExpiredAddonStream(t *testing.T) {
+	r := newDirectRig(t, config.Debrid{CachedOnly: true, ReadAheadChunks: -1})
+	eng := NewEngine(r.svc, EngineOptions{BlockSize: testBlock, HedgeDelay: -1, Logger: r.svc.log})
+	defer eng.Close()
+	ctx := context.Background()
+	ref := core.AddonStreamRef{IndexerID: "addon", Identity: "stream"}
+	rel := r.release("resolve")
+	rel.AddonStream, rel.StreamOnDemand = &ref, true
+	var queries atomic.Int64
+	r.svc.opts.RefreshAddonStream = func(_ context.Context, got core.AddonStreamRef) (core.Release, error) {
+		if got.IndexerID != ref.IndexerID || got.Identity != ref.Identity {
+			return core.Release{}, fmt.Errorf("unexpected stream reference: %+v", got)
+		}
+		queries.Add(1)
+		next := r.release("same-origin.mkv")
+		next.AddonStream, next.StreamOnDemand = &ref, true
+		return next, nil
+	}
+	raw, err := r.svc.DirectPayload(ctx, rel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	src, err := eng.Open(ctx, rel.ID, raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+	var buf [1]byte
+	if _, err := src.(*httpSource).ReadAtContext(ctx, buf[:], 0); err != nil {
+		t.Fatal(err)
+	}
+	r.cdnStub.Store(true) // the old URL now returns a 26 KiB error instead of media
+	const offset = 17 << 20
+	if _, err := src.(*httpSource).ReadAtContext(ctx, buf[:], offset); err != nil || buf[0] != byte(offset%251) {
+		t.Fatalf("read at %d: byte %d, err %v", offset, buf[0], err)
+	}
+	if got := queries.Load(); got != 1 {
+		t.Fatalf("add-on lookups = %d, want 1", got)
 	}
 }
 

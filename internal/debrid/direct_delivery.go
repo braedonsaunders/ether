@@ -25,9 +25,9 @@ import (
 func (s *httpSource) DirectURL() (core.DirectSourceLink, bool) {
 	f := s.f
 	f.mu.Lock()
-	p, closed := f.pl, f.closed
+	p, unavailable := f.pl, f.closed || f.expiredGen == f.gen
 	f.mu.Unlock()
-	if closed || p.Kind != "torbox" || p.Provider == "" || p.OnReplayEdge || p.Zip != nil || !f.e.svc.fresh(p) {
+	if unavailable || p.Kind != "torbox" || p.Provider == "" || p.OnReplayEdge || p.Zip != nil || !f.e.svc.fresh(p) {
 		return core.DirectSourceLink{}, false
 	}
 	dest, err := url.Parse(p.URL)

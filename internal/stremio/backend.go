@@ -569,6 +569,11 @@ func convertWith(streams []stream, req core.SearchRequest, packs bool, opts conv
 			rel.GUID = "http:" + opts.instance + ":" + linkIdentity(name, size, streamURL, s, req)
 			rel.Protocol = core.ProtocolHTTP
 			rel.StreamURL, rel.StreamHeaders, rel.StreamOrigin = streamURL, s.requestHeaders(), opts.origin
+			if size > 0 && name != req.Title {
+				// An add-on can move this stream to a new media host when
+				// it reissues the URL. Keep a host-independent match key.
+				rel.AddonStream = &core.AddonStreamRef{Identity: linkIdentity(name, size, "", s, req)}
+			}
 		}
 		if seen[rel.GUID] {
 			continue

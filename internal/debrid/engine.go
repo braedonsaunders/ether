@@ -44,6 +44,7 @@ const (
 	tailPrefetchBytes   = 2 << 20  // container index (MKV Cues / MP4 moov) at the end
 	maxRangeAttempts    = 4
 	maxLinkFailures     = 3
+	expiryRelinkWindow  = 5 * time.Minute
 	readAtDefaultBudget = 2 * time.Minute
 	// bodyStallTimeout bounds a media read that receives no bytes at all.
 	// The transport only times out headers; a CDN connection that stays
@@ -714,6 +715,10 @@ type remoteFile struct {
 	mu             sync.Mutex
 	pl             Payload
 	gen            int
+	expiredGen     int          // guarded by mu, like gen
+	expiryAttempts [2]time.Time // guarded by linkMu, oldest first
+	expiryRetryAt  time.Time    // guarded by linkMu
+	hasMedia       atomic.Bool
 	linkFails      int                  // link generations that failed in a row
 	failedGen      int                  // last generation counted in linkFails (-1 = none)
 	replayAt       time.Time            // replay probes have their own pacing, independent of API backoff
@@ -767,7 +772,7 @@ func (e *Engine) newFile(id string, p Payload) *remoteFile {
 	_, conns, _ := e.tuning()
 	size := p.streamSize()
 	f := &remoteFile{e: e, id: id, tag: p.fileTag(), size: size, pl: p,
-		flights: map[int64]*blockFlight{}, mem: lru.New(lru.Options[int64, []byte]{MaxEntries: memBlocksPerFile}), stored: map[int64]bool{}, failedGen: -1,
+		flights: map[int64]*blockFlight{}, mem: lru.New(lru.Options[int64, []byte]{MaxEntries: memBlocksPerFile}), stored: map[int64]bool{}, failedGen: -1, expiredGen: -1,
 		conns: make(chan struct{}, conns), raSlots: make(chan struct{}, max(1, conns-1)),
 		sustainSlot: make(chan struct{}, 1), yieldSig: make(chan struct{}), rerouteSem: make(chan struct{}, 1)}
 	f.nblocks = (size + e.block - 1) / e.block
@@ -836,6 +841,9 @@ func (f *remoteFile) endHuntLocked() context.CancelFunc {
 
 func (f *remoteFile) adopt(p Payload) {
 	f.mu.Lock()
+	if f.pl.AddonStream == nil {
+		f.pl.AddonStream = p.AddonStream
+	}
 	var hunt context.CancelFunc
 	if p.URL != "" && p.Expires.After(f.pl.Expires) {
 		hunt = f.endHuntLocked()
@@ -868,28 +876,40 @@ func (f *remoteFile) payload() (Payload, int) {
 // account and replay marker travel together), refreshing when the current
 // one is stale or (force) failed at generation gen.
 func (f *remoteFile) link(ctx context.Context, force bool, gen ...int) (Payload, int, error) {
-	p, g := f.payload()
-	if !force && f.e.svc.fresh(p) {
+	p, g, expired := f.linkSnapshot()
+	if !force && !expired && f.e.svc.fresh(p) {
 		return p, g, nil
 	}
 	f.linkMu.Lock()
 	defer f.linkMu.Unlock()
-	p, g = f.payload()
-	if force && len(gen) > 0 && g != gen[0] {
-		return p, g, nil // someone else already refreshed
-	}
-	if !force && f.e.svc.fresh(p) {
+	p, g, expired = f.linkSnapshot()
+	if !expired && (force && len(gen) > 0 && g != gen[0] || !force && f.e.svc.fresh(p)) {
 		return p, g, nil
 	}
-	out, err := f.e.svc.Refresh(ctx, p, force)
+	var out Payload
+	var err error
+	if expired {
+		out, err = f.renewExpiredLink(ctx, p)
+	} else {
+		out, err = f.e.svc.Refresh(ctx, p, force)
+	}
 	if err != nil {
 		f.e.stats.errors.Add(1)
 		return Payload{}, g, err
 	}
 	f.e.stats.refreshes.Add(1)
 	f.mu.Lock()
-	if !f.pl.sameStreamEncoding(out) || out.streamSize() != f.size {
+	if f.gen != g {
+		p, g = f.pl, f.gen
 		f.mu.Unlock()
+		return p, g, nil
+	}
+	if !p.sameStreamEncoding(out) || out.streamSize() != f.size {
+		f.mu.Unlock()
+		if expired {
+			f.expiryRetryAt = f.e.now().Add(expiryRelinkWindow)
+			return Payload{}, g, fmt.Errorf("the renewed link served a different file size: %w", core.ErrSourceUnavailable)
+		}
 		return Payload{}, g, fmt.Errorf("debrid: %s changed size: %w", p.Name(), core.ErrArticleCorrupt)
 	}
 	moved := out.TorrentID != p.TorrentID || out.Provider != p.Provider
@@ -906,6 +926,53 @@ func (f *remoteFile) link(ctx context.Context, force bool, gen ...int) (Payload,
 		f.e.kickLeases() // lease the torrent the file now streams from
 	}
 	return out, g, nil
+}
+
+// renewExpiredLink runs under linkMu so one file only has one active renewal.
+func (f *remoteFile) renewExpiredLink(ctx context.Context, p Payload) (Payload, error) {
+	if err := ctx.Err(); err != nil {
+		return p, err
+	}
+	if p.OnDemand && !core.OnDemandStreamsAllowed(ctx) {
+		return p, core.ErrForegroundOnly
+	}
+	now := f.e.now()
+	if now.Before(f.expiryRetryAt) || now.Before(f.expiryAttempts[0].Add(expiryRelinkWindow)) {
+		return p, fmt.Errorf("debrid: could not renew the expired link for %s: %w", p.Name(), core.ErrSourceUnavailable)
+	}
+	f.expiryAttempts[0], f.expiryAttempts[1] = f.expiryAttempts[1], now
+
+	refreshCtx, cancel := context.WithTimeout(ctx, probeTimeout)
+	defer cancel()
+	svc := f.e.svc
+	var out Payload
+	var err error
+	if p.IsDirect() && (p.OnDemand || p.AddonStream != nil && p.AddonStream.IndexerID != "") {
+		out, err = svc.refreshAddonStream(refreshCtx, p)
+	} else {
+		out, err = svc.Refresh(refreshCtx, p, true)
+	}
+	if err != nil && ctx.Err() == nil {
+		// Concurrent reads must not each submit an add-on open or provider
+		// request after a renewal has already failed.
+		f.expiryRetryAt = now.Add(expiryRelinkWindow)
+		err = fmt.Errorf("debrid: could not renew the expired link for %s: %w: %w", p.Name(), core.ErrSourceUnavailable, sanitize(err))
+	}
+	return out, err
+}
+
+func (f *remoteFile) linkSnapshot() (Payload, int, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.pl, f.gen, f.expiredGen == f.gen
+}
+
+func (f *remoteFile) markLinkExpired(gen int) {
+	f.mu.Lock()
+	if f.gen == gen {
+		f.expiredGen = gen
+	}
+	f.mu.Unlock()
 }
 
 // moveFromHost changes provider without regenerating links on the blocked host.
@@ -1620,6 +1687,7 @@ func (f *remoteFile) fetchRun(ctx context.Context, first int64, fls []*blockFlig
 			// a replay (recentEdges); header-only answers never get here.
 			f.e.recent.record(served.provider, served.host, f.e.now())
 		}
+		f.hasMedia.Store(true)
 		got += int64(len(buf))
 		remaining.Store(max(0, end+1-(idx*f.e.block+int64(len(buf)))))
 		f.e.stats.fetched.Add(1)
@@ -1833,9 +1901,8 @@ func (f *remoteFile) prefetch(ctx context.Context, ranges [][2]int64) error {
 type timing struct{ connect, ttfb time.Duration }
 
 // rangeGet requests bytes [start, end] and returns the body positioned at
-// start, retrying transient failures and refreshing the link on 401, 403,
-// 404, 410 or expiry. Native provider CDN failures are transient;
-// provider refresh can confirm core.ErrOriginalLost. Error responses can also
+// start, retrying transient failures and renewing links that expire in use.
+// Provider refresh can confirm core.ErrOriginalLost. Error responses can also
 // report core.ErrArticleMissing (a missing file) or core.ErrArticleCorrupt
 // (the file is not what the payload describes).
 func (f *remoteFile) rangeGet(ctx context.Context, start, end int64, urgent bool) (result io.ReadCloser, measured timing, served servedBy, resultErr error) {
@@ -1943,6 +2010,12 @@ func (f *remoteFile) rangeGet(ctx context.Context, start, end int64, urgent bool
 			// A link can expire while the request waits for a connection:
 			// take one new link before sending, never the old. Past its
 			// refresh point alone it is still sent.
+			f.mu.Lock()
+			expired := f.expiredGen == gen
+			f.mu.Unlock()
+			if expired {
+				return admittedRequest{}, errLinkExpired
+			}
 			if !payload.hardExpiry() || !f.e.svc.expired(payload) {
 				return admittedRequest{rctx, u, wireStart, wireEnd, wireSize}, nil
 			}
@@ -2006,6 +2079,11 @@ func (f *remoteFile) rangeGet(ctx context.Context, start, end int64, urgent bool
 			continue
 		}
 		switch {
+		case f.hasMedia.Load() && expiredRangeResponse(resp, wireStart, wireSize):
+			resp.Body.Close()
+			f.markLinkExpired(gen)
+			lastErr = core.ErrSourceUnavailable
+			rerouted = true // refresh and retry the same range without the retry delay
 		case resp.StatusCode == http.StatusPartialContent:
 			if err := checkPartialResponse(resp, wireStart, wireEnd, wireSize); err != nil {
 				resp.Body.Close()
@@ -2028,7 +2106,7 @@ func (f *remoteFile) rangeGet(ctx context.Context, start, end int64, urgent bool
 			f.mediaHealthyKey = mediaPauseKey(payload.Provider, u)
 			f.mu.Unlock()
 			return resp.Body, tm, served, nil
-		case resp.StatusCode == http.StatusOK && wireStart == 0 && resp.ContentLength == wireSize:
+		case resp.StatusCode == http.StatusOK && wireStart == 0 && resp.ContentLength == wireSize && !rangeErrorDocument(resp):
 			// A server that ignores Range but serves exactly this file.
 			f.mu.Lock()
 			f.mediaHealthyKey = mediaPauseKey(payload.Provider, u)
@@ -2156,7 +2234,32 @@ func drain(resp *http.Response) {
 	resp.Body.Close()
 }
 
+// A short error document can be returned as 200 or even as a 206. Use
+// content type and size so small valid byte ranges do not trigger a relink.
+func rangeErrorDocument(resp *http.Response) bool {
+	ctype, _, _ := strings.Cut(strings.ToLower(resp.Header.Get("Content-Type")), ";")
+	return resp.ContentLength <= 64<<10 &&
+		(strings.HasPrefix(ctype, "text/") || strings.Contains(ctype, "json") || strings.Contains(ctype, "xml"))
+}
+
+func expiredRangeResponse(resp *http.Response, start, size int64) bool {
+	switch resp.StatusCode {
+	case http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusGone:
+		return true
+	case http.StatusOK:
+		return start != 0 || resp.ContentLength != size || rangeErrorDocument(resp)
+	case http.StatusPartialContent:
+		total := contentRangeTotal(resp.Header.Get("Content-Range"))
+		return rangeErrorDocument(resp) || total > 0 && total <= 64<<10 && size > 64<<10
+	default:
+		return false
+	}
+}
+
 func checkPartialResponse(resp *http.Response, start, end, size int64) error {
+	if rangeErrorDocument(resp) {
+		return fmt.Errorf("debrid: media host returned a short error response: %w", core.ErrSourceUnavailable)
+	}
 	if err := checkContentRange(resp.Header.Get("Content-Range"), start, end, size); err != nil {
 		return err
 	}
@@ -2350,7 +2453,7 @@ func (e *Engine) get(ctx context.Context, u string, start, end, size int64, urge
 				case http.StatusPartialContent:
 					usable = checkPartialResponse(resp, start, end, size) == nil
 				case http.StatusOK:
-					usable = start == 0 && resp.ContentLength == size
+					usable = start == 0 && resp.ContentLength == size && !rangeErrorDocument(resp)
 				}
 			}
 			if usable {
@@ -2403,12 +2506,11 @@ func (e *Engine) get(ctx context.Context, u string, start, end, size int64, urge
 		switch s := resp.StatusCode; {
 		case s == http.StatusTooManyRequests || s >= 500 && retryAfter(resp.Header.Get("Retry-After")) > 0:
 			return 2
+		case expiredRangeResponse(resp, start, size), s/100 == 3 && onReplayEdge(ctx):
+			return 1
 		case s == http.StatusPartialContent || s == http.StatusRequestedRangeNotSatisfiable:
 			// Prefer a retryable status over an unusable range.
 			return -1
-		case s == http.StatusUnauthorized || s == http.StatusForbidden || s == http.StatusNotFound || s == http.StatusGone || s == http.StatusOK,
-			s/100 == 3 && onReplayEdge(ctx):
-			return 1
 		}
 		return 0
 	}
@@ -2834,7 +2936,11 @@ func (s *httpSource) Origin() string {
 // RetryDirectPlay keeps the file representation stable across a temporary CDN
 // failure: native clients retry the same Range URL without a new decision.
 func (s *httpSource) RetryDirectPlay() bool {
-	return s == nil || s.f == nil || !s.f.isRateLimited()
+	if s == nil || s.f == nil {
+		return true
+	}
+	_, _, expired := s.f.linkSnapshot()
+	return !expired && !s.f.isRateLimited()
 }
 
 func (s *httpSource) Close() error {

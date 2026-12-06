@@ -571,7 +571,7 @@ func (m *Manager) streamClientRange(ctx context.Context, w io.Writer, s *session
 					m.limitDirectRetry(s, g, g.timeMapSnapshot().TimeAt(srcpos))
 					return rerr
 				}
-				// A provider pause cannot improve by retrying this source.
+				// A paused provider or an expired link needs a replacement.
 				boundedDirect = true
 			}
 			g.noteReadFailure(rerr)

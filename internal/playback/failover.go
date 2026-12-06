@@ -2266,7 +2266,21 @@ func (m *Manager) failoverWith(ctx context.Context, s *session, observed *genera
 		if direct {
 			// Identical-size reposts are worth checking before other
 			// candidates when repairing a byte-range representation.
-			return orderExactSizeFirst(s.orderFallbackQuality(alts), current)
+			ordered := orderExactSizeFirst(s.orderFallbackQuality(alts), current)
+			if len(ordered) < 2 {
+				return ordered
+			}
+			sortStableByRank(ordered, func(r core.Release) int {
+				switch {
+				case len(r.DebridCached) > 0 && !r.AddonMarkedUncached():
+					return 0
+				case r.AddonMarkedUncached():
+					return 2
+				default:
+					return 1
+				}
+			})
+			return ordered
 		}
 		return s.orderFallbackQuality(alts)
 	}
@@ -2494,7 +2508,7 @@ func (m *Manager) failoverWith(ctx context.Context, s *session, observed *genera
 					m.dropGeneration(g)
 				}
 				g = nil
-				err = fmt.Errorf("incompatible direct-play replacement: %w", core.ErrNotAvailable)
+				err = fmt.Errorf("the replacement is ready and needs a playback restart: %w", core.ErrNotAvailable)
 				if s.isKind() && fallbackGen != nil && !fo.down {
 					lastErr = err
 					break
