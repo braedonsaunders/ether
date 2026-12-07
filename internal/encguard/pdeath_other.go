@@ -1,6 +1,6 @@
 //go:build !windows && !linux
 
-package mediaproc
+package encguard
 
 import "syscall"
 
