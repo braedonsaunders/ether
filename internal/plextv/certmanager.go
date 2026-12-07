@@ -108,6 +108,11 @@ type CertManager struct {
 	cert *tls.Certificate
 	info CertInfo
 
+	// tlsCfg is the shared server config (see TLSConfig), under mu; nil
+	// until asked for, and again after a different certificate is
+	// installed.
+	tlsCfg *tls.Config
+
 	trustRoots *x509.CertPool
 	trustDial  trustDialFunc
 	trust      certTrust
@@ -313,6 +318,13 @@ func (m *CertManager) install(pair *tls.Certificate, leaf *x509.Certificate, cer
 	info.LastAttempt, info.LastError, info.RetryAfter = m.info.LastAttempt, m.info.LastError, m.info.RetryAfter
 	info.ReissueRequired = m.info.ReissueRequired
 	info.rateLimitFailures = m.info.rateLimitFailures
+	if info.Fingerprint != m.info.Fingerprint {
+		// A new config has new session ticket keys. Connections that
+		// select their config after a certificate change reject tickets
+		// from the previous config. Handshakes already using the old
+		// config can finish with it.
+		m.tlsCfg = nil
+	}
 	m.cert = pair
 	m.info = info
 	m.mu.Unlock()
@@ -360,9 +372,26 @@ func (m *CertManager) GetCertificate(*tls.ClientHelloInfo) (*tls.Certificate, er
 	return m.cert, nil
 }
 
-// TLSConfig returns a server TLS config backed by GetCertificate.
+// TLSConfig returns the server TLS config, backed by GetCertificate. It is
+// shared until a different certificate is installed: crypto/tls keeps the
+// session ticket keys in the config, so a config per connection would make
+// every returning client repeat the full handshake. After a certificate
+// change it is a new config: connections that select their config after the
+// change reject tickets from the previous config; handshakes already using
+// the old config can finish with it. Callers must not modify it.
 func (m *CertManager) TLSConfig() *tls.Config {
-	return &tls.Config{MinVersion: tls.VersionTLS12, GetCertificate: m.GetCertificate}
+	m.mu.RLock()
+	cfg := m.tlsCfg
+	m.mu.RUnlock()
+	if cfg != nil {
+		return cfg
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.tlsCfg == nil {
+		m.tlsCfg = &tls.Config{MinVersion: tls.VersionTLS12, GetCertificate: m.GetCertificate}
+	}
+	return m.tlsCfg
 }
 
 func (m *CertManager) renewBefore(leaf CertInfo) time.Duration {
