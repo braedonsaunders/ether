@@ -149,6 +149,7 @@ func TestParseProbeGolden(t *testing.T) {
 				v.PixelFormat = "yuv420p10le"
 				v.TimeBase = "1/1000"
 				v.ReferenceFrames = integer(1)
+				v.VideoDelay = integer(2)
 				v.DisplayAspectRatio = "16:9"
 				v.FieldOrder = "progressive"
 				v.ProbedInterlaced = boolean(false)

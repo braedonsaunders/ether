@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -196,8 +197,26 @@ func previewSourceCurrent(ctx context.Context, src core.TrickplaySource) bool {
 	return ctx.Err() == nil && (src.Current == nil || src.Current())
 }
 
-func previewSeek(points []core.KeyframePoint, at time.Duration) time.Duration {
-	index, found := slices.BinarySearchFunc(points, at, func(p core.KeyframePoint, tm time.Duration) int {
+// previewSeek returns the -ss value whose input seek lands on the indexed
+// keyframe at or before at (title time). Container index times (Matroska
+// cues, MP4 stss or sidx) are presentation timestamps while -ss counts from
+// the format start time, so they are rebased by start. Points without a
+// container source (a packet scan of an MPEG-TS title) are already title
+// time and are used as they are.
+//
+// For Matroska and WebM, ffmpeg moves an input seek 3/23 s earlier when a
+// stream reorders frames (has_b_frames, the dts heuristic in fftools; the
+// MP4 demuxer seeks by presentation time and gets no shift), so a seek to the
+// cue's own time lands on the cue before it. When reorder says a stream
+// may reorder (previewInputReorders), the seek goes 150 ms past the cue, or halfway to
+// the next later cue when that is closer. Without reordering there is no
+// shift and the cue's own time is used. Without an indexed keyframe at or
+// before at, at itself is used.
+func previewSeek(points []core.KeyframePoint, source core.KeyframeIndexSource, at, start time.Duration, reorder bool) time.Duration {
+	if source == "" {
+		start = 0
+	}
+	index, found := slices.BinarySearchFunc(points, at+start, func(p core.KeyframePoint, tm time.Duration) int {
 		switch {
 		case p.Time < tm:
 			return -1
@@ -207,14 +226,59 @@ func previewSeek(points []core.KeyframePoint, at time.Duration) time.Duration {
 			return 0
 		}
 	})
-	if found {
-		return points[index].Time
+	if !found {
+		if index == 0 {
+			return at
+		}
+		index--
 	}
-	if index > 0 {
-		return max(0, points[index-1].Time)
+	key := points[index].Time
+	seek := key - start
+	if source == core.KeyframeIndexMKVCues && reorder {
+		lead := previewSeekLead
+		next := index + 1
+		for next < len(points) && points[next].Time <= key {
+			next++
+		}
+		if next < len(points) {
+			lead = min(lead, (points[next].Time-key)/2)
+		}
+		seek += lead
 	}
-	return at
+	return max(0, seek)
 }
+
+// previewInputReorders reports whether a stream may have a frame reorder
+// delay, the condition for ffmpeg's dts heuristic. A reported delay decides.
+// The native probe and older stored probes do not report it; then a video
+// codec that can carry B-frames counts as reordering. Known limit: an
+// intra-only stream in such a codec (all-intra H.264 or HEVC in Matroska)
+// then gets the capped lead and can copy a frame up to the lead late.
+func previewInputReorders(info core.MediaInfo) bool {
+	for _, s := range info.Streams {
+		if s.VideoDelay != nil {
+			if *s.VideoDelay > 0 {
+				return true
+			}
+			continue
+		}
+		if s.Type == "video" && previewReorderCodecs[strings.ToLower(s.Codec)] {
+			return true
+		}
+	}
+	return false
+}
+
+// previewReorderCodecs are the video codecs that can reorder frames.
+var previewReorderCodecs = map[string]bool{
+	"h264": true, "hevc": true, "vvc": true, "mpeg1video": true, "mpeg2video": true,
+	"mpeg4": true, "vc1": true, "wmv3": true,
+}
+
+// previewSeekLead is how far past a Matroska cue a preview seeks: more than
+// the 3/23 s by which ffmpeg moves an input seek on B-frame content, and well
+// short of the next keyframe in ordinary GOPs.
+const previewSeekLead = 150 * time.Millisecond
 
 // extractPreviews first remuxes one keyframe per sparse input, then decodes
 // the small, finite clips. Ending each input at its first packet flushes
@@ -237,6 +301,11 @@ func (t *Thumbnails) extractPreviews(ctx context.Context, src core.TrickplaySour
 	defer os.RemoveAll(dir)
 	const prefix = "keyframe-"
 	copyArgs := []string{"-nostdin", "-hide_banner", "-loglevel", "error"}
+	var start time.Duration
+	if src.Info.FormatStartTime != nil {
+		start = *src.Info.FormatStartTime
+	}
+	reorder := previewInputReorders(src.Info)
 	for _, at := range targets {
 		input := backgroundReadURL(src.InputURL)
 		if t.previewInput != nil {
@@ -248,7 +317,7 @@ func (t *Thumbnails) extractPreviews(ctx context.Context, src core.TrickplaySour
 			input = scoped
 		}
 		copyArgs = append(copyArgs, inputSafetyArgs(input, false)...)
-		seek := previewSeek(src.Info.Keyframes, at)
+		seek := previewSeek(src.Info.Keyframes, src.Info.KeyframesSource, at, start, reorder)
 		copyArgs = append(copyArgs, "-threads", "1", "-probesize", "1048576", "-analyzeduration", "500000",
 			"-ss", strconv.FormatFloat(seek.Seconds(), 'f', 6, 64), "-noaccurate_seek", "-i", input)
 	}
@@ -346,8 +415,14 @@ func previewScale(width int) string {
 	return fmt.Sprintf("scale=%[1]d:%[2]d:force_original_aspect_ratio=decrease:force_divisible_by=2,pad=%[1]d:%[2]d:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuvj420p", width, core.TrickplayPreviewHeight)
 }
 
+// previewFileVersion is part of a stored preview's name. It changed when
+// Matroska previews stopped copying the keyframe before the planned one, so
+// files from before are not restored; they are rebuilt on next use, and the
+// cache trim removes the old files oldest first.
+const previewFileVersion = "seek-v2\x00"
+
 func (t *Thumbnails) previewFile(key string) string {
-	return filepath.Join(t.cacheDir, fmt.Sprintf("%x.bif", sha256.Sum256([]byte(key))))
+	return filepath.Join(t.cacheDir, fmt.Sprintf("%x.bif", sha256.Sum256([]byte(previewFileVersion+key))))
 }
 
 func (t *Thumbnails) restorePreview(key string) {

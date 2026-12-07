@@ -1099,10 +1099,13 @@ type StreamInfo struct {
 	TimeBase           string   `json:"timeBase,omitempty"`
 	NALLengthSize      *int     `json:"nalLengthSize,omitempty"`
 	ReferenceFrames    *int     `json:"referenceFrames,omitempty"`
-	BitsPerRawSample   *int     `json:"bitsPerRawSample,omitempty"`
-	ProbedLevel        *int     `json:"probedLevel,omitempty"`
-	FieldOrder         string   `json:"fieldOrder,omitempty"`
-	ProbedInterlaced   *bool    `json:"probedInterlaced,omitempty"`
+	// VideoDelay is ffprobe's has_b_frames: the decoder's frame reorder
+	// delay. Nil when the probe did not report it.
+	VideoDelay       *int   `json:"videoDelay,omitempty"`
+	BitsPerRawSample *int   `json:"bitsPerRawSample,omitempty"`
+	ProbedLevel      *int   `json:"probedLevel,omitempty"`
+	FieldOrder       string `json:"fieldOrder,omitempty"`
+	ProbedInterlaced *bool  `json:"probedInterlaced,omitempty"`
 	// Rotation is ffprobe display-matrix rotation in degrees (counterclockwise).
 	// Nil means no rotation evidence, distinct from an explicit zero.
 	Rotation      *float64 `json:"rotation,omitempty"`

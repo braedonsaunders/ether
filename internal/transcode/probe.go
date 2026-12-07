@@ -212,6 +212,7 @@ type ffprobeStream struct {
 	TimeBase       string            `json:"time_base"`
 	NALLengthSize  json.RawMessage   `json:"nal_length_size"`
 	Refs           *int              `json:"refs"`
+	HasBFrames     *int              `json:"has_b_frames"`
 	RFrameRate     string            `json:"r_frame_rate"`
 	AvgFrameRate   string            `json:"avg_frame_rate"`
 	SampleFmt      string            `json:"sample_fmt"`
@@ -399,6 +400,10 @@ func mapStream(s ffprobeStream) (core.StreamInfo, bool) {
 		if s.Refs != nil && *s.Refs >= 0 {
 			v := *s.Refs
 			si.ReferenceFrames = &v
+		}
+		if s.HasBFrames != nil && *s.HasBFrames >= 0 {
+			v := *s.HasBFrames
+			si.VideoDelay = &v
 		}
 		if v, ok := optionalProbeInt(s.NALLengthSize); ok && v > 0 {
 			si.NALLengthSize = &v

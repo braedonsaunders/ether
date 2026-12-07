@@ -551,7 +551,7 @@ func copyStream(stream core.StreamInfo) core.StreamInfo {
 			*field = &value
 		}
 	}
-	for _, field := range []**int{&stream.NALLengthSize, &stream.ReferenceFrames, &stream.BitsPerRawSample, &stream.ProbedLevel, &stream.ProbedDolbyVisionProfile, &stream.ProbedDolbyVisionLevel} {
+	for _, field := range []**int{&stream.NALLengthSize, &stream.ReferenceFrames, &stream.VideoDelay, &stream.BitsPerRawSample, &stream.ProbedLevel, &stream.ProbedDolbyVisionProfile, &stream.ProbedDolbyVisionLevel} {
 		if *field != nil {
 			value := **field
 			*field = &value

@@ -3,7 +3,9 @@ package transcode
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -701,5 +703,48 @@ func TestPreviewDemandPersistsOnlyRequestedWindow(t *testing.T) {
 	reopened.wg.Wait()
 	if _, ok := reopened.TrickplayFrame(source.ReleaseID, source.Request.Start); !ok {
 		t.Fatal("next playback could not make a late preview")
+	}
+}
+
+// A preview stored before the Matroska seek fix (named without the version
+// prefix) is not restored: the slot is extracted again.
+func TestPreviewDemandRebuildsPreviewsFromBeforeSeekFix(t *testing.T) {
+	ctx := context.Background()
+	runner := &previewBatchRunner{}
+	dir := t.TempDir()
+	options := ThumbOptions{Runner: runner, FFmpeg: "ffmpeg", CacheDir: dir, OnDemand: true}
+	source := core.TrickplaySource{
+		ReleaseID: "preview-key", InputURL: "http://example.test/video",
+		Info:    core.MediaInfo{Duration: 121 * time.Second},
+		Request: &core.TrickplayRequest{Start: time.Minute, Slots: 1},
+	}
+	store := NewThumbnails(options)
+	store.RequestTrickplay(ctx, source)
+	store.wg.Wait()
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	stored, err := filepath.Glob(filepath.Join(dir, "*.bif"))
+	if err != nil || len(stored) != 1 || len(runner.commands) != 2 {
+		t.Fatalf("stored %v (err %v) after %d invocations", stored, err, len(runner.commands))
+	}
+	// Give the stored file the name it had before.
+	key := source.ReleaseID
+	if store.previewFile(key) != stored[0] {
+		t.Fatal("stored preview not named after the release")
+	}
+	old := filepath.Join(dir, fmt.Sprintf("%x.bif", sha256.Sum256([]byte(key))))
+	if old == stored[0] {
+		t.Fatal("preview file name has no version")
+	}
+	if err := os.Rename(stored[0], old); err != nil {
+		t.Fatal(err)
+	}
+	reopened := NewThumbnails(options)
+	t.Cleanup(func() { _ = reopened.Close() })
+	reopened.RequestTrickplay(ctx, source)
+	reopened.wg.Wait()
+	if _, ok := reopened.TrickplayFrame(source.ReleaseID, time.Minute); !ok || len(runner.commands) != 4 {
+		t.Fatalf("old preview file restored instead of rebuilt: %d invocations", len(runner.commands))
 	}
 }

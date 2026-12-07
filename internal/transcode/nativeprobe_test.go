@@ -243,6 +243,9 @@ func normalizeForNative(want, got *core.MediaInfo) {
 			if g.ChromaLocation == "" {
 				w.ChromaLocation = ""
 			}
+			if g.VideoDelay == nil {
+				w.VideoDelay = nil
+			}
 			if g.AverageFrameRate == nil {
 				w.AverageFrameRate = nil
 			}
