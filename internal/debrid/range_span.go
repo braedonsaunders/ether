@@ -20,6 +20,7 @@ type hostSpanSample struct {
 	at       time.Time
 	startup  float64 // seconds to the first media byte, after connection admission
 	bodyRate float64 // bytes per second after the first byte
+	clip     int64   // longest range the host served, 0 if it never cut one short
 }
 
 type hostSpans struct {
@@ -39,10 +40,33 @@ func (s *hostSpans) record(host string, now time.Time, startup, transfer time.Du
 	host = strings.ToLower(host)
 	prev, ok := s.hosts.Get(host)
 	first := !ok || now.Sub(prev.at) >= spanSampleTTL
-	s.hosts.Add(host, hostSpanSample{
+	next := hostSpanSample{
 		at: now, startup: ewma(prev.startup, startup.Seconds(), first),
 		bodyRate: ewma(prev.bodyRate, float64(bytes)/transfer.Seconds(), first),
-	})
+	}
+	if !first {
+		next.clip = prev.clip
+	}
+	s.hosts.Add(host, next)
+}
+
+// clip records that host answered a longer range with only bytes of it.
+// Its span stays within that until the sample expires.
+func (s *hostSpans) clip(host string, now time.Time, bytes int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.hosts == nil || bytes <= 0 {
+		return
+	}
+	host = strings.ToLower(host)
+	sample, ok := s.hosts.Get(host)
+	if !ok || now.Sub(sample.at) >= spanSampleTTL {
+		return
+	}
+	if sample.clip == 0 || bytes < sample.clip {
+		sample.clip = bytes
+		s.hosts.Add(host, sample)
+	}
 }
 
 func (s *hostSpans) span(host string, now time.Time, base int64) int64 {
@@ -61,6 +85,9 @@ func (s *hostSpans) span(host string, now time.Time, base int64) int64 {
 	span := int64(defaultMaxRunBytes)
 	for span < maxAdaptiveSpan && target > float64(span) {
 		span *= 2
+	}
+	if sample.clip > 0 {
+		span = min(span, sample.clip)
 	}
 	return max(base, span)
 }

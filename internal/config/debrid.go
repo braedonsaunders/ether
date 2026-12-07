@@ -74,7 +74,9 @@ type Debrid struct {
 	// cached, keeping the owner's account clean (CachedOnly only).
 	RemoveUncached bool `json:"removeUncached"`
 	// ChunkBytes caps one HTTP range request (0 = 8 MiB). Requests start
-	// small for a fast first byte and grow towards this size.
+	// small for a fast first byte and grow towards this size. Left at 0, a
+	// seek's first request to a host with a measured slow start may be that
+	// host's adaptive span, up to 64 MiB.
 	ChunkBytes int64 `json:"chunkBytes,omitempty"`
 	// ReadAheadChunks fixes the sequential read-ahead window in chunks
 	// (0 = adaptive to measured throughput; negative disables read-ahead).

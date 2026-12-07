@@ -1012,7 +1012,7 @@ export const DEBRID: FieldGroup[] = localized(() => [
         kind: "bytes",
         unit: "MiB",
         help: t(
-          "Requests start at 512 KiB for a fast first byte and grow up to this size. 0 = 8 MiB; at most 64 MiB.",
+          "Requests start at 512 KiB for a fast first byte and grow up to this size; at most 64 MiB. At 0, read-ahead uses 8 MiB, and a seek on a host that is slow to start may use one larger request, up to 64 MiB.",
         ),
       },
       {

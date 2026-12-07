@@ -295,7 +295,7 @@ export interface DebridConfig {
   providers: DebridProvider[] | null;
   cachedOnly: boolean;
   removeUncached: boolean;
-  /** Largest HTTP range request; requests start at 512 KiB and grow. 0 = 8 MiB; max 64 MiB. */
+  /** Largest HTTP range request; requests start at 512 KiB and grow; max 64 MiB. 0 = 8 MiB for read-ahead; a seek on a slow-start host may use one request up to 64 MiB. */
   chunkBytes?: number;
   /** Fixed read-ahead window in chunks; 0 = adaptive to throughput, negative disables; max 32. */
   readAheadChunks?: number;
