@@ -2,7 +2,6 @@ package plex
 
 import (
 	"bytes"
-	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -518,9 +517,7 @@ func gzipBody(body []byte) []byte {
 		return nil
 	}
 	var buf bytes.Buffer
-	gz := gzip.NewWriter(&buf)
-	_, _ = gz.Write(body)
-	_ = gz.Close()
+	_ = writeGzip(&buf, body)
 	return buf.Bytes()
 }
 

@@ -1,7 +1,6 @@
 package plex
 
 import (
-	"compress/gzip"
 	"context"
 	"errors"
 	"log/slog"
@@ -616,9 +615,7 @@ func (s *Server) writeBody(w http.ResponseWriter, r *http.Request, status int, b
 			_, _ = w.Write(gz)
 			return
 		}
-		zw := gzip.NewWriter(w)
-		_, _ = zw.Write(body)
-		_ = zw.Close()
+		_ = writeGzip(w, body)
 		return
 	}
 	h.Set("Content-Length", strconv.Itoa(len(body)))
