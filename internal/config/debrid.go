@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"unicode"
+	"unicode/utf8"
 )
 
 type DebridKindPolicyError struct {
@@ -85,6 +87,63 @@ type Debrid struct {
 	// endpoint per account (0 = 20 seconds, capped at 5 minutes). Reads are
 	// never delayed by it.
 	RealDebridAddSpacingSeconds int `json:"realDebridAddSpacingSeconds,omitempty"`
+	// RealDebridSkipAddNames is an owner-kept list of text that Real-Debrid
+	// declines in a release name. A release whose name contains an entry is
+	// not added to a Real-Debrid account; the next account is tried instead.
+	// If an entry contains an uppercase letter, its text must match exactly.
+	// Otherwise, both strings are lowercased before matching. Torrents
+	// already on the account are unaffected. Empty (the default) checks
+	// nothing.
+	RealDebridSkipAddNames []string `json:"realDebridSkipAddNames,omitempty"`
+}
+
+// Bounds of Debrid.RealDebridSkipAddNames.
+const (
+	RealDebridSkipAddNamesMax    = 32
+	RealDebridSkipAddNameMaxRune = 64
+)
+
+// RealDebridSkipAddNamesProblem reports why RealDebridSkipAddNames cannot be
+// saved, or "" when it can.
+func (d Debrid) RealDebridSkipAddNamesProblem() string {
+	if len(d.RealDebridSkipAddNames) > RealDebridSkipAddNamesMax {
+		return fmt.Sprintf("must have at most %d entries", RealDebridSkipAddNamesMax)
+	}
+	for _, entry := range d.RealDebridSkipAddNames {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			return "entries must not be empty"
+		}
+		if utf8.RuneCountInString(entry) > RealDebridSkipAddNameMaxRune {
+			return fmt.Sprintf("entries must be at most %d characters", RealDebridSkipAddNameMaxRune)
+		}
+	}
+	return ""
+}
+
+// RealDebridSkippedAddName returns the RealDebridSkipAddNames entry that
+// name contains, or "" when there is none. If an entry contains an
+// uppercase letter, its text must match exactly. Otherwise, both strings
+// are lowercased before matching. Blank entries never match.
+func (d Debrid) RealDebridSkippedAddName(name string) string {
+	if len(d.RealDebridSkipAddNames) == 0 || name == "" {
+		return ""
+	}
+	lower := strings.ToLower(name)
+	for _, entry := range d.RealDebridSkipAddNames {
+		text := strings.TrimSpace(entry)
+		if text == "" {
+			continue
+		}
+		if strings.ContainsFunc(text, unicode.IsUpper) {
+			if strings.Contains(name, text) {
+				return entry
+			}
+		} else if strings.Contains(lower, strings.ToLower(text)) {
+			return entry
+		}
+	}
+	return ""
 }
 
 // DebridProvider is one debrid account.

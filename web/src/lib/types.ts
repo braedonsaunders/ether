@@ -302,6 +302,8 @@ export interface DebridConfig {
   maxConnections?: number;
   /** Seconds between Real-Debrid adds per account. 0 = 20; max 300. */
   realDebridAddSpacingSeconds?: number;
+  /** Real-Debrid adds are skipped for release names containing any entry (ignoring case). Empty = off; at most 32 entries of 64 characters. */
+  realDebridSkipAddNames?: string[];
 }
 
 /** GET /status/debrid. */

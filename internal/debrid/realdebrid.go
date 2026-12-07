@@ -696,6 +696,8 @@ func (p *realDebrid) acquire(ctx context.Context, req AcquireRequest) (_ *Acquir
 			if err != nil {
 				return nil, err
 			}
+		} else if req.skipAdd {
+			return nil, errAddNameSkipped
 		} else {
 			var out struct {
 				ID string `json:"id"`

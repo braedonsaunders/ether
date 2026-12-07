@@ -243,6 +243,22 @@ func (e *entry) addsPaused(now time.Time) error {
 // errAddsPaused is a release skipped while a provider's adds are paused.
 var errAddsPaused = fmt.Errorf("debrid: adds paused after refusals: %w", core.ErrDownloadPaused)
 
+// errAddNameSkipped is an add Real-Debrid was not asked for because the
+// release name contains an entry of the owner's name list
+// (config.Debrid.RealDebridSkipAddNames). Nothing is remembered about the
+// torrent. It unwraps to ErrBlockedHash, so callers treat it like a
+// remembered decline of the hash: the release goes to the next account
+// and is not queued on this one. Only its message differs: it names the
+// list.
+var errAddNameSkipped error = addNameSkipped{}
+
+type addNameSkipped struct{}
+
+func (addNameSkipped) Error() string { return "skipped by your Real-Debrid name list" }
+
+// Unwrap makes every errors.Is or Unwrap walk see a remembered decline.
+func (addNameSkipped) Unwrap() error { return ErrBlockedHash }
+
 // ProviderStats are one provider's counters and latency EWMAs.
 type ProviderStats struct {
 	ID               string        `json:"id"`
@@ -2231,6 +2247,10 @@ func (s *Service) QueueDownload(ctx context.Context, rel core.Release) ([]byte, 
 			s.emitDebridFailed(e, rel, hash, err)
 			return nil, err
 		}
+		if errors.Is(err, errAddNameSkipped) {
+			errs = append(errs, err) // acquireOn already named the account
+			continue
+		}
 		errs = append(errs, fmt.Errorf("%s: %w", displayName(e.config()), err))
 	}
 	s.forgetQueued(rel, hash)
@@ -2408,6 +2428,14 @@ func (s *Service) acquireOn(ctx context.Context, e *entry, base Payload, choose 
 	}
 	findDuration = time.Since(findStarted)
 	readyStarted := time.Now()
+	// The owner's Real-Debrid name list stops only the add request itself
+	// (the provider checks it right before sending one): a torrent already
+	// on the account, found by any route, is still used.
+	skipEntry := ""
+	if e.config().Kind == config.DebridRealDebrid {
+		skipEntry = cfg.RealDebridSkippedAddName(base.Release)
+		req.skipAdd = skipEntry != ""
+	}
 	if torrentID == "" && !cacheOnlyBackground {
 		if err := e.addsPaused(s.now()); err != nil {
 			return Payload{}, err
@@ -2478,6 +2506,11 @@ func (s *Service) acquireOn(ctx context.Context, e *entry, base Payload, choose 
 	if errors.Is(err, errAddsPaused) {
 		// Skipped without a provider call: says nothing about the torrent.
 		return Payload{}, err
+	}
+	if errors.Is(err, errAddNameSkipped) {
+		// No add was sent: says nothing about the torrent.
+		s.log.Debug("debrid add skipped by release name", "provider", cleanDiagnostic(displayName(e.config()), e.config().APIKey), "release", cleanDiagnostic(base.Release, e.config().APIKey), "entry", skipEntry)
+		return Payload{}, fmt.Errorf("%s: %w", displayName(e.config()), err)
 	}
 	observe(err)
 	if errors.Is(err, ErrAddRefused) {

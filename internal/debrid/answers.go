@@ -373,6 +373,8 @@ func (p *accountPacer) acquireRemembered(ctx context.Context, req AcquireRequest
 		if p.answer(ctx, file, now()).verdict != answerBlockedFile {
 			p.writeAnswer(ctx, file, learnedAnswer{verdict: answerBlockedFile}, now())
 		}
+	case errors.Is(err, errAddNameSkipped):
+		// Real-Debrid was not asked: nothing is learned about the hash.
 	case errors.Is(err, errRDAddBlockedRecorded):
 		err = ErrBlockedHash // Recorded with the add pacing update.
 	case errors.Is(err, ErrBlockedHash) || errors.Is(err, ErrBlocked) && !errors.Is(err, ErrBlockedFile):

@@ -592,6 +592,9 @@ func (v *validator) checkDebrid(cfg config.Config) {
 	if cfg.Debrid.ReadAheadChunks > 32 {
 		v.add("debrid.readAheadChunks", "must be at most 32")
 	}
+	if problem := cfg.Debrid.RealDebridSkipAddNamesProblem(); problem != "" {
+		v.add("debrid.realDebridSkipAddNames", "%s", problem)
+	}
 }
 
 func (v *validator) checkCache(cfg config.Config) {
