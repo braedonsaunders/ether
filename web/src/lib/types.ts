@@ -36,6 +36,8 @@ export interface Indexer {
   dailyLimit: number;
   unlimitedDailyLimit?: boolean;
   dailyGrabs: number;
+  /** Spaces requests to this indexer by 1 minute / N (60 = 1 req/s); 0 or omitted = unlimited. Range 0..600. */
+  maxRequestsPerMinute?: number;
   /** Per-request HTTP timeout in seconds; 0 or omitted uses the automatic default (30s, or 60s for Prowlarr). */
   timeoutSeconds?: number;
   prowlarrImport?: ProwlarrImportProvenance;

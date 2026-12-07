@@ -457,8 +457,11 @@ type Indexer struct {
 	// pauses are still respected).
 	UnlimitedDailyLimit bool `json:"unlimitedDailyLimit,omitempty"`
 	DailyGrabs          int  `json:"dailyGrabs"` // optional personal NZB cap per UTC day; 0 = automatic service limits
-	Priority            int  `json:"priority"`
-	Enabled             bool `json:"enabled"`
+	// MaxRequestsPerMinute spaces outbound requests to this indexer by
+	// 1 minute / N (60 = 1 req/s). 0 = unlimited; valid range 0..600.
+	MaxRequestsPerMinute int  `json:"maxRequestsPerMinute,omitempty"`
+	Priority             int  `json:"priority"`
+	Enabled              bool `json:"enabled"`
 	// Categories override; empty uses Newznab defaults (2000 movies, 5000 TV).
 	MovieCategories []int            `json:"movieCategories"`
 	TVCategories    []int            `json:"tvCategories"`
