@@ -1362,10 +1362,18 @@ func (f *remoteFile) diskPut(idx int64, data []byte) {
 	if f.e.passThrough() {
 		return
 	}
-	buf := make([]byte, 8+len(data))
-	copy(buf, f.tag[:])
-	copy(buf[8:], data)
-	if err := f.e.cache.Put(f.id, int(idx), buf); err == nil {
+	var err error
+	if pw, ok := f.e.cache.(core.SegmentPartsWriter); ok {
+		// The cache writes the tag and the block as they are: no joined
+		// copy of each block just to prepend eight bytes.
+		err = pw.PutParts(f.id, int(idx), f.tag[:], data)
+	} else {
+		buf := make([]byte, 8+len(data))
+		copy(buf, f.tag[:])
+		copy(buf[8:], data)
+		err = f.e.cache.Put(f.id, int(idx), buf)
+	}
+	if err == nil {
 		f.bmu.Lock()
 		f.stored[idx] = true
 		f.bmu.Unlock()
