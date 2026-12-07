@@ -245,7 +245,7 @@ func (s *Session) retireIdleAdaptiveRunLocked(now time.Time) bool {
 }
 
 func (s *Session) poll(r *run, playlist string, exited bool) {
-	p, err := readFFmpegPlaylist(playlist, exited)
+	p, err := r.readPlaylist(playlist, exited)
 	if err != nil {
 		return
 	}

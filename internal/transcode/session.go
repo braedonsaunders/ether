@@ -316,7 +316,8 @@ type run struct {
 	decodeFallback      string // guarded by Session.mu
 	releaseID           string
 	previewTap          *previewTap
-	archivePrepared     bool // written by the output watcher before publishing segment zero
+	archivePrepared     bool          // written by the output watcher before publishing segment zero
+	playlist            playlistCache // the watcher's last parse of ffmpeg's playlist
 	textSubtitles       map[int]*textSubtitleRead
 	releaseArchiveInput func()
 

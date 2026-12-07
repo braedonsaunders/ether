@@ -61,7 +61,7 @@ func matroskaVideoStart(path string, track uint64) (time.Duration, error) {
 // used for the final segment, where there is no next keyframe.
 func (s *Session) collectMeasuredMatroska(r *run, exited, eof bool) {
 	cr := r.chunks
-	p, err := readFFmpegPlaylist(filepath.Join(r.spec.Dir, r.spec.Playlist), exited)
+	p, err := r.readPlaylist(filepath.Join(r.spec.Dir, r.spec.Playlist), exited)
 	if err != nil || cr.next >= len(p.entries) {
 		return
 	}

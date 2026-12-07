@@ -4,7 +4,9 @@ import (
 	"bufio"
 	"bytes"
 	"fmt"
+	"io"
 	"math"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -295,6 +297,64 @@ func readFFmpegPlaylist(path string, exited bool) (ffmpegPlaylist, error) {
 	}
 	if err != nil {
 		return ffmpegPlaylist{}, err
+	}
+	return p, nil
+}
+
+// playlistCache is a run's last parsed ffmpeg playlist and the size and
+// modification time of the file it came from. Only the run's watcher uses it.
+type playlistCache struct {
+	size int64
+	mod  time.Time
+	p    ffmpegPlaylist
+	ok   bool
+	off  bool // the playlist was replaced without growing: never cache it
+}
+
+// playlistEvent marks the HLS muxer's EVENT playlist (-hls_list_size 0
+// -hls_playlist_type event). Ether always writes it with temp_file, so each
+// version replaces the file whole and has one more entry than the last.
+var playlistEvent = []byte("\n#EXT-X-PLAYLIST-TYPE:EVENT\n")
+
+// readPlaylist returns the run's ffmpeg playlist. A run is polled for its
+// whole life, paused or not, and re-parsing an unchanged EVENT playlist on
+// every poll cost time proportional to how far the run had got. So an EVENT
+// playlist is parsed again only when its size or modification time changes:
+// it is replaced whole (temp_file) and grows with every version. Other
+// playlists are read on every poll: a finite live window (-hls_list_size N)
+// can keep its size from one version to the next, and the Matroska segment
+// list has no EVENT marker. The first EVENT read seeds the cache; a later
+// EVENT version that is read and did not grow turns the cache off for the
+// run. An exited run always reads the final file.
+func (r *run) readPlaylist(path string, exited bool) (ffmpegPlaylist, error) {
+	if exited || r.playlist.off {
+		r.playlist.ok, r.playlist.p = false, ffmpegPlaylist{}
+		return readFFmpegPlaylist(path, exited)
+	}
+	if r.playlist.ok {
+		if st, err := os.Stat(path); err == nil && st.Size() == r.playlist.size && st.ModTime().Equal(r.playlist.mod) {
+			return r.playlist.p, nil
+		}
+	}
+	prev := r.playlist
+	r.playlist = playlistCache{}
+	f, err := openMuxOutput(path)
+	if err != nil {
+		return ffmpegPlaylist{}, err
+	}
+	st, statErr := f.Stat()
+	b, err := io.ReadAll(f)
+	f.Close()
+	if err != nil {
+		return ffmpegPlaylist{}, err
+	}
+	p := parseFFmpegPlaylist(b)
+	switch {
+	case statErr != nil || int64(len(b)) != st.Size() || p.ended || !bytes.Contains(b, playlistEvent):
+	case prev.ok && st.Size() <= prev.size:
+		r.playlist.off = true
+	default:
+		r.playlist = playlistCache{size: st.Size(), mod: st.ModTime(), p: p, ok: true}
 	}
 	return p, nil
 }
