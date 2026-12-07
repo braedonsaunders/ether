@@ -439,7 +439,7 @@ func writeArtworkBytes(w http.ResponseWriter, r *http.Request, data []byte, cont
 	h.Set("Cache-Control", cacheControl)
 	if kitimages.NoStore(r.Context()) {
 		h.Set("Cache-Control", "private, no-store")
-	} else if kitimages.NotModified(w, r, kitimages.ETag(data, contentType)) {
+	} else if kitimages.NotModified(w, r, kitimages.ETagFor(r.Context(), data, contentType)) {
 		return
 	}
 	h.Set("Content-Length", strconv.Itoa(len(data)))

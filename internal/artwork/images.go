@@ -31,6 +31,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/egress"
 	"github.com/braedonsaunders/ether/internal/flight"
+	kitimages "github.com/braedonsaunders/ether/internal/frontend/kit/images"
 	"github.com/braedonsaunders/ether/internal/httpclient"
 	"github.com/braedonsaunders/ether/internal/lru"
 	"github.com/braedonsaunders/ether/internal/safefetch"
@@ -194,6 +195,7 @@ type memImage struct {
 	expires      time.Time
 	hasMeta      bool
 	provider     *providerImage
+	dig          *kitimages.Digest // created on first use, under mu
 }
 
 type negEntry struct {
@@ -510,6 +512,7 @@ func (im *Images) get(ctx context.Context, key string, load func(context.Context
 	im.mu.Lock()
 	if img, ok := im.items.Get(key); ok {
 		im.mu.Unlock()
+		im.noteDigest(ctx, img)
 		return img.data, img.ct, nil
 	}
 	im.mu.Unlock()
@@ -531,7 +534,24 @@ func (im *Images) get(ctx context.Context, key string, load func(context.Context
 	if err != nil {
 		return nil, "", err
 	}
+	im.noteDigest(ctx, img)
 	return img.data, img.ct, nil
+}
+
+// noteDigest hands img's Digest to the request (kitimages.NoteDigest), so the
+// variant keys and ETags of a cached image are hashed once per entry, not
+// once per request.
+func (im *Images) noteDigest(ctx context.Context, img *memImage) {
+	if img == nil || !kitimages.TracksDigests(ctx) {
+		return
+	}
+	im.mu.Lock()
+	if img.dig == nil {
+		img.dig = kitimages.NewDigest(img.data)
+	}
+	d := img.dig
+	im.mu.Unlock()
+	kitimages.NoteDigest(ctx, d)
 }
 
 func (im *Images) loadShared(ctx context.Context, key string, load func(context.Context) ([]byte, string, error)) (*memImage, error) {
@@ -560,6 +580,7 @@ func (im *Images) getImmutableURL(ctx context.Context, key string, client *http.
 	im.mu.Lock()
 	if img, ok := im.items.Get(key); ok {
 		im.mu.Unlock()
+		im.noteDigest(ctx, img)
 		return img.data, img.ct, nil
 	}
 	if err, ok := im.negErrorLocked(key, im.now()); ok {
@@ -574,9 +595,11 @@ func (im *Images) getImmutableURL(ctx context.Context, key string, client *http.
 
 	// A disk hit needs no download slot, even when the CDN queue is full.
 	if data, ct, ok := im.readDisk(key); ok {
+		img := &memImage{key: key, data: data, ct: ct}
 		im.mu.Lock()
-		im.addLocked(&memImage{key: key, data: data, ct: ct})
+		im.addLocked(img)
 		im.mu.Unlock()
+		im.noteDigest(ctx, img)
 		return data, ct, nil
 	}
 
@@ -651,6 +674,7 @@ func (im *Images) getImmutableURL(ctx context.Context, key string, client *http.
 	if err != nil {
 		return nil, "", err
 	}
+	im.noteDigest(ctx, img)
 	return img.data, img.ct, nil
 }
 

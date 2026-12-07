@@ -148,11 +148,12 @@ func (im *Images) recordVaultUse(ctx context.Context, key string) {
 	}
 }
 
-func (im *Images) variantContext(ctx context.Context, data []byte) context.Context {
+// variantContext marks a variant of kept source artwork as kept. digest is
+// the SHA-256 of the source bytes.
+func (im *Images) variantContext(ctx context.Context, digest [32]byte) context.Context {
 	if im.vault == nil || ctx.Value(keptArtworkKey{}) == true {
 		return ctx
 	}
-	digest := sha256.Sum256(data)
 	var exists int
 	err := im.vault.db.QueryRowContext(ctx, `SELECT 1 FROM artwork_entries WHERE node=? AND digest=? AND kept=1 LIMIT 1`, im.vault.node, hex.EncodeToString(digest[:])).Scan(&exists)
 	if err == nil {
