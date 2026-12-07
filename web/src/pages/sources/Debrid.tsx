@@ -826,6 +826,7 @@ function DebridSettings({
       readAheadChunks: 0,
       maxConnections: 0,
       realDebridAddSpacingSeconds: 0,
+      realDebridSkipAddNames: [],
       ...rest,
     };
   }, [debrid]);
@@ -865,6 +866,7 @@ function DebridSettings({
     "readAheadChunks",
     "maxConnections",
     "realDebridAddSpacingSeconds",
+    "realDebridSkipAddNames",
   ]);
   const collapsed = new Map<string, FieldDef>();
   for (const group of DEBRID) {

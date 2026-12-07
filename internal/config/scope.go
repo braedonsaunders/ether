@@ -237,6 +237,7 @@ var mixedSections = map[string]map[string]Scope{
 		"cachedOnly":                  Shared,
 		"removeUncached":              Shared,
 		"realDebridAddSpacingSeconds": Shared,
+		"realDebridSkipAddNames":      Shared,
 		// Range-request tuning follows this node's network.
 		"chunkBytes":      Local,
 		"readAheadChunks": Local,

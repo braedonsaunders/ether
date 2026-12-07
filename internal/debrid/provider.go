@@ -213,6 +213,10 @@ type AcquireRequest struct {
 	// removed again (RemoveUncached); false keeps it on the account because
 	// a cluster node is streaming from it.
 	MayRemove func(ctx context.Context, torrentID string) bool
+	// skipAdd forbids adding the torrent (the owner's Real-Debrid name list
+	// matched the release): a provider answers errAddNameSkipped instead of
+	// sending an add request. A torrent already on the account is used.
+	skipAdd bool
 }
 
 // mayRemove reports whether a torrent added by this request may be removed.

@@ -1048,6 +1048,14 @@ export const DEBRID: FieldGroup[] = localized(() => [
           "Minimum time between adds on each Real-Debrid account. Reads are unaffected. 0 = 20 seconds; at most 300 seconds.",
         ),
       },
+      {
+        key: "realDebridSkipAddNames",
+        label: t("Skip Real-Debrid adds for names containing"),
+        kind: "list",
+        help: t(
+          "A release whose name contains one of these is not added to a Real-Debrid account; Ether tries your next debrid service instead. If an entry contains an uppercase letter, its text must match exactly. Otherwise, Ether lowercases both strings before matching. Torrents already on the account still play. Empty checks nothing.",
+        ),
+      },
     ],
   },
 ]);

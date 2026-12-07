@@ -1710,6 +1710,17 @@ export const descriptors: Descriptor<SettingsSchemaMeta>[] = [
                   source: "seconds",
                 },
               },
+              {
+                key: "realDebridSkipAddNames",
+                label: {
+                  source: "Skip Real-Debrid adds for names containing",
+                },
+                help: {
+                  source:
+                    "A release whose name contains one of these is not added to a Real-Debrid account; Ether tries your next debrid service instead. If an entry contains an uppercase letter, its text must match exactly. Otherwise, Ether lowercases both strings before matching. Torrents already on the account still play. Empty checks nothing.",
+                },
+                kind: "list",
+              },
             ],
           },
         ],
