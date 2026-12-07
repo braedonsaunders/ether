@@ -79,7 +79,7 @@ func (s *Session) collectMeasuredMatroska(r *run, exited, eof bool) {
 		path := filepath.Join(cr.dir, entry.name)
 		start, err := matroskaVideoStart(path, cr.mkvVideo)
 		if err != nil {
-			if !exited && cr.noteParseErr() < maxChunkParseRetries {
+			if !exited && cr.retryParseErr(s.m.now(), s.chunkParseRetryWindow()) {
 				return
 			}
 			s.failChunkRun(r, cr, path, err)
@@ -114,7 +114,7 @@ func (s *Session) collectMeasuredMatroska(r *run, exited, eof bool) {
 			return
 		}
 		if err != nil {
-			if !exited && cr.noteParseErr() < maxChunkParseRetries {
+			if !exited && cr.retryParseErr(s.m.now(), s.chunkParseRetryWindow()) {
 				return
 			}
 			s.failChunkRun(r, cr, path, err)

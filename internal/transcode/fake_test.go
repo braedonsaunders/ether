@@ -45,6 +45,7 @@ type fakeRunner struct {
 	starts        [][]string
 	procs         []*fakeProc
 	runFunc       func(ctx context.Context, cmd Command) error
+	segGate       chan struct{} // when set, an HLS run writes each segment only after a receive
 	startError    error
 	noPause       bool // processes cannot be suspended (Windows)
 
@@ -241,6 +242,8 @@ func (f *fakeRunner) Start(cmd Command) (Process, error) {
 		resumed: make(chan struct{}),
 		args:    cmd.Args,
 		noPause: f.noPause,
+		gate:    f.segGate,
+		last:    -1, // nothing written yet
 	}
 	close(p.resumed)
 	stderr := ""
@@ -320,6 +323,7 @@ type fakeProc struct {
 	pauses  int
 	killed  bool
 	noPause bool
+	gate    <-chan struct{}
 }
 
 func (p *fakeProc) Done() <-chan struct{} { return p.done }
@@ -503,6 +507,14 @@ func (p *fakeProc) simulate(cmd Command, delay time.Duration, lastSeg, failAfter
 		if !p.awaitResume() {
 			p.err = errors.New("signal: killed")
 			return
+		}
+		if p.gate != nil {
+			select {
+			case <-p.kill:
+				p.err = errors.New("signal: killed")
+				return
+			case <-p.gate:
+			}
 		}
 		select {
 		case <-p.kill:

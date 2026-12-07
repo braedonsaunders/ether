@@ -958,6 +958,68 @@ func TestCollectChunksBoundsLiveParseRetries(t *testing.T) {
 		}
 	})
 
+	// The retry bound is a time window, not a poll count: polled every
+	// 20 ms, a chunk that becomes readable 120 ms after its first failed
+	// read (six failed polls) is still published, and a chunk that stays
+	// unreadable fails the run once the regular-interval window has passed.
+	fastPolls := func(t *testing.T, s *Session) *time.Time {
+		clock := time.Unix(1000, 0)
+		s.m = &Manager{opts: options{pollInterval: 150 * time.Millisecond, now: func() time.Time { return clock }}}
+		return &clock
+	}
+	t.Run("late_recovery_at_fast_polls", func(t *testing.T) {
+		s, r, _, dir, chunks := newLiveSession(t)
+		clock := fastPolls(t, s)
+		c0 := filepath.Join(chunks, "00000.m4s")
+		if err := os.WriteFile(c0, []byte("partial"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "run-0.m3u8"), []byte("#EXTM3U\n#EXTINF:4.0,\n00000.m4s\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		for ms := 0; ms <= 100; ms += 20 {
+			s.collectChunks(r, false)
+			if r.chunks.failed {
+				t.Fatalf("run failed %d ms after the first failed read", ms)
+			}
+			*clock = clock.Add(20 * time.Millisecond)
+		}
+		if err := os.WriteFile(c0, testChunk(1, 0, 90000, 4, []byte("ok0")), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(chunks, "00001.m4s"), testChunk(2, 4*90000, 90000, 4, []byte("ok1")), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "run-0.m3u8"), []byte("#EXTM3U\n#EXTINF:4.0,\n00000.m4s\n#EXTINF:4.0,\n00001.m4s\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		s.collectChunks(r, false) // 120 ms after the first failed read
+		if r.chunks.failed || !s.done[0][0] {
+			t.Fatalf("after recovery at 120 ms: failed=%v done=%v", r.chunks.failed, s.done[0])
+		}
+	})
+	t.Run("persistent_error_at_fast_polls_fails_after_window", func(t *testing.T) {
+		s, r, _, dir, chunks := newLiveSession(t)
+		clock := fastPolls(t, s)
+		if err := os.WriteFile(filepath.Join(chunks, "00000.m4s"), []byte("styp-only-broken"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "run-0.m3u8"), []byte("#EXTM3U\n#EXTINF:4.0,\n00000.m4s\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		for ms := 0; ms < 600; ms += 20 {
+			s.collectChunks(r, false)
+			if r.chunks.failed {
+				t.Fatalf("run failed %d ms after the first failed read, before the 600 ms window", ms)
+			}
+			*clock = clock.Add(20 * time.Millisecond)
+		}
+		s.collectChunks(r, false)
+		if !r.chunks.failed {
+			t.Fatal("run did not fail 600 ms after the first failed read")
+		}
+	})
+
 	t.Run("persistent_error_fails_live_run", func(t *testing.T) {
 		s, r, p, dir, chunks := newLiveSession(t)
 		if err := os.WriteFile(filepath.Join(chunks, "00000.m4s"), []byte("styp-only-broken"), 0o644); err != nil {

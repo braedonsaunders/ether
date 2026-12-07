@@ -129,7 +129,18 @@ func (s *Session) watch(r *run) {
 		r.watchWork.finish()
 	}()
 	defer s.watchers.Done()
-	t := time.NewTicker(s.m.opts.pollInterval)
+	// A new run's first segment is what its player waits for (session start
+	// and seeks that start a new run): poll fast until it is published, until
+	// the run is openingPollWindow old, while the run is the session's
+	// current one and is not suspended. Everything else polls at the regular
+	// interval.
+	slow := s.m.opts.pollInterval
+	fast := min(slow, openingPollInterval)
+	boostEnd := r.started.Add(openingPollWindow)
+	s.mu.Lock()
+	interval := s.openingPollLocked(r, boostEnd, fast, slow)
+	s.mu.Unlock()
+	t := time.NewTicker(interval)
 	defer t.Stop()
 	playlist := filepath.Join(r.spec.Dir, r.spec.Playlist)
 	// Failure wrappers replace proc under the session lock, but retain the
@@ -211,7 +222,12 @@ func (s *Session) watch(r *run) {
 			if s.cur == r && !s.retireIdleAdaptiveRunLocked(s.m.now()) {
 				s.throttleLocked()
 			}
+			next := s.openingPollLocked(r, boostEnd, fast, slow)
 			s.mu.Unlock()
+			if next != interval {
+				interval = next
+				t.Reset(interval)
+			}
 			watchdog.check(s, r)
 			if s.traceOn() {
 				s.mu.Lock()
@@ -221,6 +237,25 @@ func (s *Session) watch(r *run) {
 			s.removals.retry()
 		}
 	}
+}
+
+// openingPollInterval is how often a new run's output is checked until its
+// first segment is published. At the regular interval a finished segment
+// waits half of it, on average, before its player hears of it.
+const openingPollInterval = 20 * time.Millisecond
+
+// openingPollWindow bounds the fast polling of a run whose first segment does
+// not come (a slow encode or a stalled input).
+const openingPollWindow = 2 * time.Second
+
+// openingPollLocked returns the watcher's next poll interval: fast while the
+// session's current, running run has not published a segment and the window
+// has not ended, else slow.
+func (s *Session) openingPollLocked(r *run, end time.Time, fast, slow time.Duration) time.Duration {
+	if r.produced == 0 && !r.paused && s.cur == r && time.Now().Before(end) {
+		return fast
+	}
+	return slow
 }
 
 func (r *run) removeMuxOutput() {

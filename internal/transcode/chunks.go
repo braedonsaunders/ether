@@ -57,6 +57,9 @@ const tsMuxDelay = 1400 * time.Millisecond
 
 // maxChunkParseRetries bounds consecutive live polls that fail to parse the
 // same listed chunk before failing the run so normal retry/failover runs.
+// The run also gets maxChunkParseRetries-1 regular poll intervals from the
+// first error (600 ms at the default 150 ms; see retryParseErr), so polling
+// faster does not shorten the window.
 const maxChunkParseRetries = 5
 
 // maxReinitChunks bounds consecutive fMP4 re-init chunks (moov without moof)
@@ -99,6 +102,8 @@ type chunkRun struct {
 	parseErrAt   int  // playlist index of consecutive live parse errors
 	parseErrs    int  // consecutive live parse errors at parseErrAt
 	failed       bool // output that cannot be published: see failChunkRun
+	// parseErrFrom is when the first of parseErrs happened.
+	parseErrFrom time.Time
 	tsBoundary   *tsDiscontinuity
 }
 
@@ -732,13 +737,24 @@ func copyMP4Boxes(w io.Writer, path string, keepStyp bool) error {
 	return nil
 }
 
-func (cr *chunkRun) noteParseErr() int {
-	if cr.parseErrAt != cr.next {
+// retryParseErr notes a live parse error of the listed chunk at cr.next and
+// reports whether to poll it again. The run fails only after
+// maxChunkParseRetries consecutive errors spanning at least window.
+func (cr *chunkRun) retryParseErr(now time.Time, window time.Duration) bool {
+	if cr.parseErrAt != cr.next || cr.parseErrs == 0 {
 		cr.parseErrAt = cr.next
 		cr.parseErrs = 0
+		cr.parseErrFrom = now
 	}
 	cr.parseErrs++
-	return cr.parseErrs
+	return cr.parseErrs < maxChunkParseRetries || now.Sub(cr.parseErrFrom) < window
+}
+
+// chunkParseRetryWindow is the time a listed chunk may keep failing to
+// parse: maxChunkParseRetries polls at the regular interval, from the first
+// error to the last.
+func (s *Session) chunkParseRetryWindow() time.Duration {
+	return time.Duration(maxChunkParseRetries-1) * s.m.opts.pollInterval
 }
 
 func (cr *chunkRun) fmp4InitPath(r *run) string {
@@ -1363,7 +1379,7 @@ func (s *Session) collectChunks(r *run, exited bool) {
 			if cr.container == ContainerFMP4 {
 				skipChunk, err := cr.prepareFMP4Chunk(path, r)
 				if err != nil {
-					if !exited && cr.noteParseErr() < maxChunkParseRetries {
+					if !exited && cr.retryParseErr(s.m.now(), s.chunkParseRetryWindow()) {
 						break
 					}
 					s.failChunkRun(r, cr, path, fmt.Errorf("transcode: read chunk %s: %w", e.name, err))
@@ -1393,7 +1409,7 @@ func (s *Session) collectChunks(r *run, exited bool) {
 				// silently remove a GOP. Retry a bounded number of times
 				// while the producer is alive; persistent parse errors and
 				// unusable post-exit media take the normal failover path.
-				if !exited && cr.noteParseErr() < maxChunkParseRetries {
+				if !exited && cr.retryParseErr(s.m.now(), s.chunkParseRetryWindow()) {
 					break
 				}
 				s.failChunkRun(r, cr, path, fmt.Errorf("transcode: read chunk %s: %w", e.name, err))
