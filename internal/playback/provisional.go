@@ -19,7 +19,7 @@ func (m *Manager) copyArticlePrefix(ctx context.Context, g *generation, src core
 	}
 	send := func(bp *[]byte, n int, err error) bool {
 		select {
-		case ch <- chunk{bp, n, err}:
+		case ch <- chunk{buf: bp, n: n, err: err}:
 			return err == nil
 		case <-ctx.Done():
 			pool.Put(bp)

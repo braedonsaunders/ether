@@ -59,6 +59,15 @@ type ContextReaderAt interface {
 	ReadAtContext(context.Context, []byte, int64) (int, error)
 }
 
+// ViewReaderAt reads like ContextReaderAt but may lend bytes the source
+// already holds instead of copying them into p. ReadViewsAtContext returns
+// either views (in order, n bytes in all; p unwritten) or nil views with the
+// n bytes in p. Views are read-only and stay valid and unchanged for as long
+// as the caller holds them.
+type ViewReaderAt interface {
+	ReadViewsAtContext(ctx context.Context, p []byte, off int64) (int, [][]byte, error)
+}
+
 // DamageReporter exposes the optional SetDamageHandler capability.
 type DamageReporter interface{ SetDamageHandler(func(int64, int64) bool) }
 

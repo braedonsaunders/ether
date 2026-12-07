@@ -106,6 +106,7 @@ type fetchOpts struct {
 	prefix         *articlePrefix        // a live flight this fetch starts publishes its decoded prefix here
 	progress       *core.ArticleProgress // non-nil for the opt-in fetch, including CRC-only retry
 	prefixFailure  *prefixFailure        // the provisional read already tried the first slot
+	views          *viewSink             // readFile lends segment bytes here instead of copying (ReadViewsAtContext)
 
 	// Keep the flags together so fetch options retain their ordinary size.
 	layoutProbe  bool // optional sibling discovery does not establish playback health
@@ -1201,6 +1202,9 @@ func (e *Engine) readFile(ctx context.Context, rel *release, pf *postedFile, p [
 	if len(p) == 0 {
 		return 0, nil
 	}
+	// Only this assembly lends views; nothing it calls does.
+	views := fo.views
+	fo.views = nil
 	ctx, cancel := context.WithCancel(ctx)
 	var workers sync.WaitGroup
 	// Join the bounded queue on every return, including health cancellation.
@@ -1312,7 +1316,14 @@ func (e *Engine) readFile(ctx context.Context, rel *release, pf *postedFile, p [
 		if !fo.noRepair && e.repairOptions().Enabled {
 			e.observeRepair(rel, pf, seg)
 		}
-		c := copy(p[n:], seg.data[cur-seg.begin:])
+		var c int
+		if views != nil {
+			from := cur - seg.begin
+			c = int(min(int64(len(p)-n), int64(len(seg.data))-from))
+			views.add(seg.data[from : from+int64(c)])
+		} else {
+			c = copy(p[n:], seg.data[cur-seg.begin:])
+		}
 		n += c
 		cur += int64(c)
 	}

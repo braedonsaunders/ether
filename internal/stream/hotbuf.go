@@ -15,6 +15,12 @@ type segKey struct {
 }
 
 // segData is a decoded segment plus where it sits in its posted file.
+//
+// data is immutable once a segData is published (to the hot buffer, the RAM
+// cache or a caller): reads lend it to response writers as views (see
+// ReadViewsAtContext) that may outlive its place in any cache. Never write
+// to it, and never give its memory back to a pool; eviction only drops the
+// reference.
 type segData struct {
 	repairedSpan  bool // verified bytes covering several absent article slots
 	rangeExact    bool // decoded length matches an explicit yEnc part range

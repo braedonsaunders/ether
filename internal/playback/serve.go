@@ -708,6 +708,28 @@ type chunk struct {
 	buf *[]byte
 	n   int
 	err error
+	// views, when set, hold the n bytes instead of buf: segment bytes the
+	// source lent rather than copied (core.ViewReaderAt).
+	views [][]byte
+}
+
+// write writes the chunk's bytes: its views in order, or its buffer.
+func (c chunk) write(w io.Writer) (int, error) {
+	if c.views == nil {
+		return w.Write((*c.buf)[:c.n])
+	}
+	n := 0
+	for _, v := range c.views {
+		k, err := w.Write(v)
+		n += k
+		if err != nil {
+			return n, err
+		}
+		if k < len(v) {
+			return n, io.ErrShortWrite
+		}
+	}
+	return n, nil
 }
 
 // A cancelled request may leave a non-cooperative ReaderAt or Close running.
@@ -888,6 +910,7 @@ func (m *Manager) copyRange(ctx context.Context, w io.Writer, g *generation, off
 			}
 			var n int
 			var err error
+			var views [][]byte
 			readAt := time.Now()
 			var readFinished func()
 			if meter && g.sess.current() == g {
@@ -916,7 +939,11 @@ func (m *Manager) copyRange(ctx context.Context, w io.Writer, g *generation, off
 						readCtx, cancelRead = context.WithTimeout(ctx, budget)
 					}
 				}
-				n, err = cr.ReadAtContext(readCtx, (*bp)[:want], pos)
+				if vr, ok := g.src.(core.ViewReaderAt); ok {
+					n, views, err = vr.ReadViewsAtContext(readCtx, (*bp)[:want], pos)
+				} else {
+					n, err = cr.ReadAtContext(readCtx, (*bp)[:want], pos)
+				}
 				if err != nil && errors.Is(readCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
 					err = errDirectReadDeadline
 				}
@@ -955,7 +982,7 @@ func (m *Manager) copyRange(ctx context.Context, w io.Writer, g *generation, off
 				err = fmt.Errorf("%w: %w", core.ErrSourceUnavailable, err)
 			}
 			select {
-			case ch <- chunk{bp, n, err}:
+			case ch <- chunk{buf: bp, n: n, err: err, views: views}:
 			case <-ctx.Done():
 				pool.Put(bp)
 				return
@@ -974,7 +1001,7 @@ func (m *Manager) copyRange(ctx context.Context, w io.Writer, g *generation, off
 			if trackInput {
 				input.pendingWrites.Add(1)
 			}
-			k, err := w.Write((*c.buf)[:c.n])
+			k, err := c.write(w)
 			if trackInput {
 				if k > 0 {
 					input.lastWrite.Store(time.Now().UnixNano())

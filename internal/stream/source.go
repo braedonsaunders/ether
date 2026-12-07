@@ -98,6 +98,12 @@ func (s *probeSource) ReadAtContext(ctx context.Context, p []byte, off int64) (i
 	return s.ReadAtPrefetchContext(ctx, p, off)
 }
 
+// ReadViewsAtContext keeps a probe on its own lane: it copies, never lends.
+func (s *probeSource) ReadViewsAtContext(ctx context.Context, p []byte, off int64) (int, [][]byte, error) {
+	n, err := s.ReadAtContext(ctx, p, off)
+	return n, nil, err
+}
+
 func newSource(e *Engine, rel *release, p *plan, releaseID string) *source {
 
 	ctx, cancel := context.WithCancel(e.ctx)
@@ -271,6 +277,12 @@ func (s *source) readAtPriority(parent context.Context, p []byte, off int64, pri
 // With ahead, read-ahead follows the read, starting no earlier than
 // aheadPast (0: right after it).
 func (s *source) readAtWithPriority(parent context.Context, p []byte, off int64, ahead bool, aheadPast int64, prio core.Priority, failure *prefixFailure) (int, error) {
+	return s.readAtOpts(parent, p, off, ahead, aheadPast, prio, failure, nil)
+}
+
+// readAtOpts is readAtWithPriority; with views, the read lends segment bytes
+// there instead of copying them into p (see ReadViewsAtContext).
+func (s *source) readAtOpts(parent context.Context, p []byte, off int64, ahead bool, aheadPast int64, prio core.Priority, failure *prefixFailure, views *viewSink) (int, error) {
 	if s.fo.noRepair {
 		parent = context.WithValue(parent, healthWorkKey{}, true)
 	}
@@ -306,6 +318,7 @@ func (s *source) readAtWithPriority(parent context.Context, p []byte, off int64,
 	fo := s.fo
 	fo.prefixFailure = failure
 	fo.afterJump = afterJump
+	fo.views = views
 	n, err := s.read(ctx, want, off, prio, fo)
 	if err != nil {
 		if errors.Is(err, context.Canceled) && s.ctx.Err() != nil {
@@ -351,6 +364,10 @@ func (s *source) readAtWithPriority(parent context.Context, p []byte, off int64,
 
 // read fills p (within the video) at off.
 func (s *source) read(ctx context.Context, p []byte, off int64, prio core.Priority, fo fetchOpts) (int, error) {
+	if fo.views != nil && len(s.plan.spans) > 0 {
+		fo.views.spoil() // remux rewrites the bytes in p
+		fo.views = nil
+	}
 	read := s.readWithDamageRecovery
 	if core.DownloadRange(ctx) {
 		// Shared sources can have playback damage concealment installed.
@@ -371,6 +388,10 @@ func (s *source) read(ctx context.Context, p []byte, off int64, prio core.Priori
 // readPlan reads video bytes through the plan's layout, verifying volumes
 // before serving from them.
 func readPlan(ctx context.Context, e *Engine, rel *release, p *plan, buf []byte, off int64, prio core.Priority, fo fetchOpts) (int, error) {
+	if fo.views != nil && (len(p.sub) > 0 || p.encrypted != nil) {
+		fo.views.spoil() // these assemble the bytes in buf
+		fo.views = nil
+	}
 	if len(p.sub) > 0 {
 		return readSub(ctx, e, rel, p, buf, off, prio, fo)
 	}
@@ -378,6 +399,7 @@ func readPlan(ctx context.Context, e *Engine, rel *release, p *plan, buf []byte,
 		return readEncryptedPlan(ctx, e, rel, p, buf, off, prio, fo)
 	}
 	v := verifier{e: e, prio: prio, fo: fo}
+	v.fo.views = nil // volume checks read headers into their own buffers
 	for attempt := 0; ; attempt++ {
 		lay := p.layout()
 		pcs := lay.pieces(off, int64(len(buf)))
@@ -429,6 +451,7 @@ func readPlan(ctx context.Context, e *Engine, rel *release, p *plan, buf []byte,
 func speculate(ctx context.Context, e *Engine, rel *release, p *plan, pcs []piece, prio core.Priority, fo fetchOpts) func() {
 	ctx, cancel := context.WithCancel(ctx)
 	fo.noRepair = true
+	fo.views = nil
 	var wg sync.WaitGroup
 	for _, pc := range pcs {
 		pf := p.vols[pc.vol]

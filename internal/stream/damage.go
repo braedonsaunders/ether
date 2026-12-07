@@ -81,7 +81,11 @@ func (s *source) readWithDamageRecovery(ctx context.Context, p []byte, off int64
 		}
 		s.damage.mu.Unlock()
 		if fill > 0 {
-			clear(p[n : n+int(fill)])
+			if fo.views != nil {
+				fo.views.zeros(int(fill))
+			} else {
+				clear(p[n : n+int(fill)])
+			}
 			n += int(fill)
 			continue
 		}
@@ -90,7 +94,9 @@ func (s *source) readWithDamageRecovery(ctx context.Context, p []byte, off int64
 		s.damage.mu.Lock()
 		for _, span := range s.damage.spans {
 			lo, hi := max(pos, span.begin), min(pos+int64(m), span.end)
-			if hi > lo {
+			if hi > lo && fo.views != nil {
+				fo.views.zero(n+int(lo-pos), n+int(hi-pos))
+			} else if hi > lo {
 				clear(p[n+int(lo-pos) : n+int(hi-pos)])
 			}
 		}
