@@ -16,7 +16,13 @@ import (
 
 const (
 	// DefaultStatBatchSize is the number of articles pipelined per STAT batch.
-	DefaultStatBatchSize = 64
+	DefaultStatBatchSize = 512
+
+	// DefaultMaxSampleArticles is the recommended payload segment sample cap
+	// for background library validation. Releases with more payload segments
+	// than this cap are verified via a deterministic boundary + strided sample
+	// (4 batches of 64) instead of STATing tens of thousands of segments.
+	DefaultMaxSampleArticles = 256
 
 	// defaultMaxPar2IndexBytes caps bytes read for PAR2 index metadata.
 	defaultMaxPar2IndexBytes = 8 << 20
@@ -75,10 +81,42 @@ type BatchStatter interface {
 	StatMany(ctx context.Context, messageIDs []string) (map[string]bool, error)
 }
 
+// StreamStatter is the streaming STAT extension implemented by
+// *usenet.Fetcher. StatStream reports each article to fn as its fate is
+// decided and cancels all outstanding work as soon as fn returns false, so a
+// caller can stop once a release is provably dead instead of waiting for
+// every STAT. fn is called from one goroutine at a time.
+type StreamStatter interface {
+	StatStream(ctx context.Context, messageIDs []string, fn func(id string, present bool) bool) error
+}
+
+// ConnectionCapacityProvider reports the total available NNTP connections
+// across configured Usenet servers. *usenet.Fetcher satisfies this directly.
+type ConnectionCapacityProvider interface {
+	MaxConnections() int
+}
+
+// PrefetchCapacityProvider reports the effective NNTP connection budget
+// available for background validation/prefetch on the primary provider tier.
+// *usenet.Fetcher satisfies this directly.
+type PrefetchCapacityProvider interface {
+	PrefetchConnections() int
+}
+
+// ValidationCapacityProvider reports the NNTP connection budget background
+// validation can keep busy across every primary tier, read at the idle
+// prefetch ceiling rather than the momentary playback pare-back (the Usenet
+// semaphores enforce that per request). *usenet.Fetcher satisfies this.
+type ValidationCapacityProvider interface {
+	ValidationConnections() int
+}
+
 // ValidatorOptions configures a Validator. Zero fields take defaults.
 type ValidatorOptions struct {
 	// BatchSize is how many message-IDs are pipelined per STAT batch.
-	// Defaults to DefaultStatBatchSize (64).
+	// Defaults to DefaultStatBatchSize (512), or 64 * PrefetchConnections()
+	// when larger so all available prefetch connections stream full 64-deep
+	// STAT bursts.
 	BatchSize int
 	// MaxPar2IndexBytes caps bytes fetched for a PAR2 index file (default 8 MiB).
 	MaxPar2IndexBytes int64
@@ -87,6 +125,12 @@ type ValidatorOptions struct {
 	// MaxPar2ScanBytes caps total PAR2 recovery volume bytes downloaded while
 	// counting verified recovery blocks (default 32 MiB).
 	MaxPar2ScanBytes int64
+	// MaxSampleArticles caps the number of payload segments checked via STAT
+	// per validation when > 0. Releases with more payload segments than this
+	// cap are verified with a deterministic sample covering file boundaries
+	// (head/tail) plus evenly strided interior segments. Zero checks all
+	// payload segments.
+	MaxSampleArticles int
 	// Now overrides the clock used for CheckedDuration. Nil uses time.Now.
 	Now func() time.Time
 }
@@ -94,16 +138,21 @@ type ValidatorOptions struct {
 // Validator performs full-NZB pipelined STAT and PAR2 repairability checks
 // completely off the playback path (background/prefetch priority).
 type Validator struct {
-	fetcher ArticleFetcher
-	opts    ValidatorOptions
+	fetcher       ArticleFetcher
+	opts          ValidatorOptions
+	autoBatchSize bool
 }
+
+// MaxSampleArticles reports the configured payload sampling cap (0 = no cap).
+func (v *Validator) MaxSampleArticles() int { return v.opts.MaxSampleArticles }
 
 // NewValidator returns a Validator backed by fetcher.
 func NewValidator(fetcher ArticleFetcher, opts ValidatorOptions) (*Validator, error) {
 	if fetcher == nil {
 		return nil, errors.New("aiolib: article fetcher required")
 	}
-	if opts.BatchSize <= 0 {
+	autoBatchSize := opts.BatchSize <= 0
+	if autoBatchSize {
 		opts.BatchSize = DefaultStatBatchSize
 	}
 	if opts.MaxPar2IndexBytes <= 0 {
@@ -118,7 +167,44 @@ func NewValidator(fetcher ArticleFetcher, opts ValidatorOptions) (*Validator, er
 	if opts.Now == nil {
 		opts.Now = time.Now
 	}
-	return &Validator{fetcher: fetcher, opts: opts}, nil
+	return &Validator{fetcher: fetcher, opts: opts, autoBatchSize: autoBatchSize}, nil
+}
+
+// MaxConnections returns the underlying fetcher's configured NNTP connection
+// capacity when it implements ConnectionCapacityProvider, or 0 otherwise.
+func (v *Validator) MaxConnections() int {
+	if cp, ok := v.fetcher.(ConnectionCapacityProvider); ok {
+		return cp.MaxConnections()
+	}
+	return 0
+}
+
+// PrefetchConnections returns the underlying fetcher's primary-tier prefetch
+// connection budget when it implements PrefetchCapacityProvider, or 0 otherwise.
+func (v *Validator) PrefetchConnections() int {
+	if pp, ok := v.fetcher.(PrefetchCapacityProvider); ok {
+		return pp.PrefetchConnections()
+	}
+	return 0
+}
+
+// ValidationConnections returns the underlying fetcher's cross-tier
+// validation budget when it implements ValidationCapacityProvider, or 0.
+func (v *Validator) ValidationConnections() int {
+	if vp, ok := v.fetcher.(ValidationCapacityProvider); ok {
+		return vp.ValidationConnections()
+	}
+	return 0
+}
+
+func (v *Validator) hasValidationCapacity() bool {
+	_, ok := v.fetcher.(ValidationCapacityProvider)
+	return ok
+}
+
+func (v *Validator) hasPrefetchCapacity() bool {
+	_, ok := v.fetcher.(PrefetchCapacityProvider)
+	return ok
 }
 
 // Validate parses nzbData via internal/nzb and runs full-article STAT plus
@@ -166,23 +252,18 @@ func (v *Validator) validateNZB(ctx context.Context, doc *nzb.NZB, started time.
 
 	var (
 		totalArticles int
-		payloadFiles  int
-		primaryIDs    []string
-		seenID        = make(map[string]struct{})
+		payloadFiles  []*nzb.File
+		par2Files     []*nzb.File
 	)
 	for _, f := range doc.Files {
 		totalArticles += f.SegmentCount()
-		if f.Info.Kind != nzb.KindPar2 {
-			payloadFiles++
-		}
-		for _, seg := range f.Segments {
-			if _, ok := seenID[seg.MessageID]; !ok {
-				seenID[seg.MessageID] = struct{}{}
-				primaryIDs = append(primaryIDs, seg.MessageID)
-			}
+		if f.Info.Kind == nzb.KindPar2 {
+			par2Files = append(par2Files, f)
+		} else {
+			payloadFiles = append(payloadFiles, f)
 		}
 	}
-	if payloadFiles == 0 {
+	if len(payloadFiles) == 0 {
 		return v.finish(started, Verdict{
 			Status:        StatusUnrepairable,
 			TotalArticles: totalArticles,
@@ -190,7 +271,26 @@ func (v *Validator) validateNZB(ctx context.Context, doc *nzb.NZB, started time.
 		})
 	}
 
-	present, checked, err := v.statBatches(ctx, primaryIDs)
+	selectedByFile, primaryIDs, seenID := selectPayloadSegments(payloadFiles, v.opts.MaxSampleArticles)
+
+	var present map[string]bool
+	var checked int
+	var err error
+	if streamer, ok := v.fetcher.(StreamStatter); ok {
+		var stop *earlyStop
+		present, checked, stop, err = v.statPrimaryStream(ctx, streamer, payloadFiles, par2Files, selectedByFile, primaryIDs)
+		if err == nil && stop != nil {
+			return v.finish(started, Verdict{
+				Status:          StatusUnrepairable,
+				TotalArticles:   totalArticles,
+				CheckedArticles: checked,
+				MissingArticles: stop.missingSegs,
+				Reason:          stop.reason,
+			})
+		}
+	} else {
+		present, checked, err = v.statBatches(ctx, primaryIDs)
+	}
 	if err != nil {
 		return v.finish(started, Verdict{
 			TotalArticles:   totalArticles,
@@ -199,11 +299,11 @@ func (v *Validator) validateNZB(ctx context.Context, doc *nzb.NZB, started time.
 		})
 	}
 
-	// If any segment's primary article is missing, pipeline-STAT its repost
-	// alternates before declaring the segment missing.
+	// If any checked payload segment's primary article is missing, pipeline-STAT
+	// its repost alternates before declaring the segment missing.
 	var altIDs []string
-	for _, f := range doc.Files {
-		for _, seg := range f.Segments {
+	for _, f := range payloadFiles {
+		for _, seg := range selectedByFile[f] {
 			if present[seg.MessageID] || len(seg.Alternates) == 0 {
 				continue
 			}
@@ -232,15 +332,12 @@ func (v *Validator) validateNZB(ctx context.Context, doc *nzb.NZB, started time.
 
 	missingByFile := make(map[*nzb.File][]int)
 	missingArticles := 0
-	for _, f := range doc.Files {
-		if f.Info.Kind == nzb.KindPar2 {
-			continue
-		}
+	for _, f := range payloadFiles {
 		var missing []int
 		if xmlMiss := f.Missing(); len(xmlMiss) > 0 {
 			missing = append(missing, xmlMiss...)
 		}
-		for _, seg := range f.Segments {
+		for _, seg := range selectedByFile[f] {
 			if !segmentPresent(seg, present) {
 				missing = append(missing, seg.Number)
 			}
@@ -260,6 +357,73 @@ func (v *Validator) validateNZB(ctx context.Context, doc *nzb.NZB, started time.
 		})
 	}
 
+	// Skip the PAR2 STATs when the damage already exceeds what any PAR2 set in
+	// this NZB could repair.
+	if len(par2Files) > 0 && par2CannotRepair(payloadFiles, par2Files, selectedByFile, missingByFile) {
+		return v.finish(started, Verdict{
+			Status:          StatusUnrepairable,
+			TotalArticles:   totalArticles,
+			CheckedArticles: checked,
+			MissingArticles: missingArticles,
+			Reason:          par2FastFailReason,
+		})
+	}
+
+	// Only STAT PAR2 files when payload articles are actually missing.
+	if len(par2Files) > 0 {
+		var par2IDs []string
+		for _, f := range par2Files {
+			for _, seg := range f.Segments {
+				if _, ok := seenID[seg.MessageID]; !ok {
+					seenID[seg.MessageID] = struct{}{}
+					par2IDs = append(par2IDs, seg.MessageID)
+				}
+			}
+		}
+		if len(par2IDs) > 0 {
+			par2Present, par2Checked, par2Err := v.statBatches(ctx, par2IDs)
+			checked += par2Checked
+			if par2Err != nil {
+				return v.finish(started, Verdict{
+					TotalArticles:   totalArticles,
+					CheckedArticles: checked,
+					Err:             par2Err,
+				})
+			}
+			for id, ok := range par2Present {
+				present[id] = ok
+			}
+		}
+		var par2AltIDs []string
+		for _, f := range par2Files {
+			for _, seg := range f.Segments {
+				if present[seg.MessageID] || len(seg.Alternates) == 0 {
+					continue
+				}
+				for _, alt := range seg.Alternates {
+					if _, ok := seenID[alt]; !ok {
+						seenID[alt] = struct{}{}
+						par2AltIDs = append(par2AltIDs, alt)
+					}
+				}
+			}
+		}
+		if len(par2AltIDs) > 0 {
+			altPresent, altChecked, altErr := v.statBatches(ctx, par2AltIDs)
+			checked += altChecked
+			if altErr != nil {
+				return v.finish(started, Verdict{
+					TotalArticles:   totalArticles,
+					CheckedArticles: checked,
+					Err:             altErr,
+				})
+			}
+			for id, ok := range altPresent {
+				present[id] = ok
+			}
+		}
+	}
+
 	verdict := Verdict{
 		TotalArticles:   totalArticles,
 		CheckedArticles: checked,
@@ -269,6 +433,180 @@ func (v *Validator) validateNZB(ctx context.Context, doc *nzb.NZB, started time.
 	return v.finish(started, verdict)
 }
 
+// par2CannotRepair reports whether the missing payload clearly exceeds the
+// total size of the NZB's PAR2 files, so no recovery could cover it. Recovery
+// data can never exceed the PAR2 bytes, so the confirmed check is exact. When
+// only a sample of payload segments was checked, the missing share of the
+// sample is extrapolated, and only a majority-missing sample whose estimate
+// exceeds twice the PAR2 bytes counts, so boundary-only damage is never
+// misjudged.
+func par2CannotRepair(payloadFiles, par2Files []*nzb.File, selectedByFile map[*nzb.File][]nzb.Segment, missingByFile map[*nzb.File][]int) bool {
+	var par2Bytes int64
+	for _, f := range par2Files {
+		for _, seg := range f.Segments {
+			par2Bytes += seg.Bytes
+		}
+	}
+	if par2Bytes <= 0 {
+		return false
+	}
+	var totalBytes, checkedBytes, missingBytes int64
+	var totalSegs, checkedSegs, missingSegs int
+	for _, f := range payloadFiles {
+		bytesByNum := make(map[int]int64, len(f.Segments))
+		for _, seg := range f.Segments {
+			totalBytes += seg.Bytes
+			bytesByNum[seg.Number] = seg.Bytes
+		}
+		totalSegs += len(f.Segments)
+		for _, seg := range selectedByFile[f] {
+			checkedBytes += seg.Bytes
+		}
+		checkedSegs += len(selectedByFile[f])
+		for _, n := range missingByFile[f] {
+			missingBytes += bytesByNum[n]
+			missingSegs++
+		}
+	}
+	if missingBytes > par2Bytes {
+		return true
+	}
+	if checkedSegs >= totalSegs || checkedBytes <= 0 || missingSegs*2 <= checkedSegs {
+		return false
+	}
+	estimated := float64(missingBytes) / float64(checkedBytes) * float64(totalBytes)
+	return estimated > 2*float64(par2Bytes)
+}
+
+type payloadSegRef struct {
+	file *nzb.File
+	seg  nzb.Segment
+}
+
+// selectPayloadSegments chooses which payload segments to STAT. When maxSample
+// <= 0 or the total payload segment count is within maxSample, every payload
+// segment is selected. Otherwise it deterministically picks file boundary
+// segments (head/tail) and fills the remaining budget with evenly strided
+// interior segments across all payload files.
+func selectPayloadSegments(payloadFiles []*nzb.File, maxSample int) (map[*nzb.File][]nzb.Segment, []string, map[string]struct{}) {
+	totalSegs := 0
+	for _, f := range payloadFiles {
+		totalSegs += len(f.Segments)
+	}
+	selected := make(map[*nzb.File][]nzb.Segment, len(payloadFiles))
+	seenID := make(map[string]struct{})
+	if maxSample <= 0 || totalSegs <= maxSample {
+		primaryIDs := make([]string, 0, totalSegs)
+		for _, f := range payloadFiles {
+			selected[f] = f.Segments
+			for _, seg := range f.Segments {
+				if _, ok := seenID[seg.MessageID]; !ok {
+					seenID[seg.MessageID] = struct{}{}
+					primaryIDs = append(primaryIDs, seg.MessageID)
+				}
+			}
+		}
+		return selected, primaryIDs, seenID
+	}
+
+	flat := make([]payloadSegRef, 0, totalSegs)
+	fileRanges := make([][2]int, 0, len(payloadFiles))
+	for _, f := range payloadFiles {
+		start := len(flat)
+		for _, seg := range f.Segments {
+			flat = append(flat, payloadSegRef{file: f, seg: seg})
+		}
+		if len(flat) > start {
+			fileRanges = append(fileRanges, [2]int{start, len(flat) - 1})
+		}
+	}
+
+	picked := make([]bool, len(flat))
+	pickedCount := 0
+	pick := func(idx int) {
+		if idx >= 0 && idx < len(flat) && !picked[idx] && pickedCount < maxSample {
+			picked[idx] = true
+			pickedCount++
+		}
+	}
+
+	// 1. Always cover release head and tail.
+	if len(flat) > 0 {
+		pick(0)
+		pick(len(flat) - 1)
+	}
+
+	// 2. Cover per-file boundaries (head + tail when budget allows, else head).
+	switch {
+	case 2*len(fileRanges) <= maxSample:
+		for _, r := range fileRanges {
+			pick(r[0])
+			pick(r[1])
+		}
+	case len(fileRanges) <= maxSample:
+		for _, r := range fileRanges {
+			pick(r[0])
+		}
+	default:
+		// More files than sample budget: stride evenly across files.
+		for i := 0; i < maxSample && pickedCount < maxSample; i++ {
+			fi := i * (len(fileRanges) - 1) / max(1, maxSample-1)
+			pick(fileRanges[fi][0])
+		}
+	}
+
+	// 3. Fill remaining budget with evenly strided interior segments.
+	if rem := maxSample - pickedCount; rem > 0 {
+		step := float64(len(flat)-1) / float64(rem+1)
+		for i := 1; i <= rem && pickedCount < maxSample; i++ {
+			target := int(math.Round(float64(i) * step))
+			if target < 0 {
+				target = 0
+			} else if target >= len(flat) {
+				target = len(flat) - 1
+			}
+			if !picked[target] {
+				pick(target)
+				continue
+			}
+			// Find nearest unpicked index if target collided with a boundary.
+			for d := 1; d < len(flat); d++ {
+				if target+d < len(flat) && !picked[target+d] {
+					pick(target + d)
+					break
+				}
+				if target-d >= 0 && !picked[target-d] {
+					pick(target - d)
+					break
+				}
+			}
+		}
+	}
+
+	primaryIDs := make([]string, 0, pickedCount)
+	for i, ok := range picked {
+		if !ok {
+			continue
+		}
+		ref := flat[i]
+		selected[ref.file] = append(selected[ref.file], ref.seg)
+		if _, seen := seenID[ref.seg.MessageID]; !seen {
+			seenID[ref.seg.MessageID] = struct{}{}
+			primaryIDs = append(primaryIDs, ref.seg.MessageID)
+		}
+	}
+	return selected, primaryIDs, seenID
+}
+
+func (v *Validator) effectiveBatchSize() int {
+	if v.autoBatchSize {
+		if conns := v.PrefetchConnections(); conns > 0 {
+			return max(DefaultStatBatchSize, 64*conns)
+		}
+	}
+	return v.opts.BatchSize
+}
+
 func (v *Validator) statBatches(ctx context.Context, ids []string) (map[string]bool, int, error) {
 	results := make(map[string]bool, len(ids))
 	checked := 0
@@ -276,12 +614,14 @@ func (v *Validator) statBatches(ctx context.Context, ids []string) (map[string]b
 		return results, 0, nil
 	}
 	statter, hasBatch := v.fetcher.(BatchStatter)
-	for start := 0; start < len(ids); start += v.opts.BatchSize {
+	for start := 0; start < len(ids); {
 		if err := ctx.Err(); err != nil {
 			return results, checked, err
 		}
-		end := min(start+v.opts.BatchSize, len(ids))
+		batchSize := max(1, v.effectiveBatchSize())
+		end := min(start+batchSize, len(ids))
 		batch := ids[start:end]
+		start = end
 		if hasBatch {
 			res, err := statter.StatMany(ctx, batch)
 			if err != nil {
@@ -306,6 +646,111 @@ func (v *Validator) statBatches(ctx context.Context, ids []string) (map[string]b
 		}
 	}
 	return results, checked, nil
+}
+
+// earlyStop describes a release proven unrepairable before every sampled
+// payload STAT finished.
+type earlyStop struct {
+	reason      string
+	missingSegs int
+}
+
+const (
+	par2FastFailReason = "missing payload exceeds par2 recovery capacity"
+	// minEarlyStopSample is how many sampled primary articles must be
+	// answered before the extrapolated fast-fail may fire.
+	minEarlyStopSample = 32
+)
+
+// statPrimaryStream STATs the primary payload articles through StatStream and
+// stops as soon as the release is provably unrepairable: there is no PAR2 at
+// all, the confirmed-missing bytes exceed the PAR2 bytes, or a sufficiently
+// large sample is overwhelmingly missing. Only articles without repost
+// alternates count as missing, since an alternate may still exist.
+func (v *Validator) statPrimaryStream(ctx context.Context, st StreamStatter, payloadFiles, par2Files []*nzb.File, selectedByFile map[*nzb.File][]nzb.Segment, ids []string) (map[string]bool, int, *earlyStop, error) {
+	results := make(map[string]bool, len(ids))
+	if len(ids) == 0 {
+		return results, 0, nil, nil
+	}
+	type idInfo struct {
+		bytes int64
+		noAlt bool
+	}
+	info := make(map[string]idInfo, len(ids))
+	for _, f := range payloadFiles {
+		for _, seg := range selectedByFile[f] {
+			cur, ok := info[seg.MessageID]
+			if !ok {
+				info[seg.MessageID] = idInfo{bytes: seg.Bytes, noAlt: len(seg.Alternates) == 0}
+				continue
+			}
+			cur.noAlt = cur.noAlt && len(seg.Alternates) == 0
+			info[seg.MessageID] = cur
+		}
+	}
+	var par2Bytes, totalPayloadBytes int64
+	for _, f := range par2Files {
+		for _, seg := range f.Segments {
+			par2Bytes += seg.Bytes
+		}
+	}
+	totalPayloadSegs := 0
+	for _, f := range payloadFiles {
+		totalPayloadSegs += len(f.Segments)
+		for _, seg := range f.Segments {
+			totalPayloadBytes += seg.Bytes
+		}
+	}
+	sampled := len(ids) < totalPayloadSegs
+
+	var (
+		answered, missingNoAltSegs       int
+		answeredBytes, missingNoAltBytes int64
+		stop                             *earlyStop
+	)
+	fn := func(id string, ok bool) bool {
+		results[id] = ok
+		in := info[id]
+		answered++
+		answeredBytes += in.bytes
+		if ok || !in.noAlt {
+			return true
+		}
+		missingNoAltSegs++
+		missingNoAltBytes += in.bytes
+		reason := ""
+		switch {
+		case len(par2Files) == 0:
+			reason = "no par2 files"
+		case par2Bytes > 0 && missingNoAltBytes > par2Bytes:
+			reason = par2FastFailReason
+		case sampled && par2Bytes > 0 && answered >= minEarlyStopSample &&
+			missingNoAltSegs*4 >= answered*3 && answeredBytes > 0 &&
+			float64(missingNoAltBytes)/float64(answeredBytes)*float64(totalPayloadBytes) > 2*float64(par2Bytes):
+			reason = par2FastFailReason
+		}
+		if reason == "" {
+			return true
+		}
+		stop = &earlyStop{reason: reason, missingSegs: missingNoAltSegs}
+		return false
+	}
+
+	for start := 0; start < len(ids); {
+		if err := ctx.Err(); err != nil {
+			return results, answered, nil, err
+		}
+		end := min(start+max(1, v.effectiveBatchSize()), len(ids))
+		batch := ids[start:end]
+		start = end
+		if err := st.StatStream(ctx, batch, fn); err != nil {
+			return results, answered, nil, err
+		}
+		if stop != nil {
+			return results, answered, stop, nil
+		}
+	}
+	return results, answered, nil, nil
 }
 
 func segmentPresent(seg nzb.Segment, present map[string]bool) bool {
