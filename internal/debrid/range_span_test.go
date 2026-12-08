@@ -17,6 +17,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/lru"
 )
 
 func TestHostSpanUsesTransferCost(t *testing.T) {
@@ -790,6 +791,14 @@ func clippedRetry(t *testing.T, drop int64) {
 		t.Fatal(err)
 	}
 	defer src.Close()
+	// The run publishes blocks faster than this read takes them; with the
+	// per-file memory LRU (24 blocks of 64 KiB here) it could drop one first,
+	// and the read would fetch it again. Hold every block of the run so the
+	// check below sees only requests the run itself makes.
+	f := src.(*httpSource).f
+	f.bmu.Lock()
+	f.mem = lru.New(lru.Options[int64, []byte]{MaxEntries: 1024})
+	f.bmu.Unlock()
 	buf := make([]byte, 3<<20)
 	if _, err := src.(core.ConcurrentRangeReaderAt).ReadAtConcurrentContext(ctx, buf, seek); err != nil {
 		mu.Lock()
