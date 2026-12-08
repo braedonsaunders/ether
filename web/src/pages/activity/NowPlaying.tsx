@@ -33,6 +33,7 @@ import {
 } from "../../lib/health";
 import type { AsyncState } from "../../lib/hooks";
 import { qualityFallback } from "../../lib/quality-fallback";
+import { useLiveSessionProgress } from "../../lib/sessions";
 import { useTitle } from "../../lib/titles";
 import { networkReasonLabel } from "./types";
 import { LiveProvider } from "./LiveProvider";
@@ -553,7 +554,7 @@ export function NowPlaying({
 }) {
   const [stopping, setStopping] = useState<string | null>(null);
   const [playId, openPlay] = usePlayParam();
-  const streams = state.data ?? [];
+  const streams = useLiveSessionProgress(state.data ?? []);
   const filtered = protocol ? streams.filter((stream) => stream.protocol === protocol) : streams;
   const active = filtered.filter(isPlayingSession);
   const pausedCount = filtered.filter(isPausedSession).length;

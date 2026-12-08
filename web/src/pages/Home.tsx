@@ -56,7 +56,12 @@ import {
   type NowPlaying,
 } from "../lib/health";
 import { useAsync, useInterval } from "../lib/hooks";
-import { fetchLiveSessions, useLiveSessionsRefresh, useSessionsChanged } from "../lib/sessions";
+import {
+  fetchLiveSessions,
+  useLiveSessionProgress,
+  useLiveSessionsRefresh,
+  useSessionsChanged,
+} from "../lib/sessions";
 import { useTitle } from "../lib/titles";
 import type { EtherConfig } from "../lib/types";
 import { useLocale } from "../i18n/react";
@@ -199,7 +204,7 @@ export default function Home() {
   useSessionsChanged(reloadSlow);
   useInterval(reloadSlow, OVERVIEW_POLL_MS);
   const [playId, openPlay] = usePlayParam();
-  const sessions = live.data ?? [];
+  const sessions = useLiveSessionProgress(live.data ?? []);
   const activeSession = playId ? (sessions.find((s) => (s.id || s.key) === playId) ?? null) : null;
   const hw = dashboard?.sections.hwaccel as
     { hwaccel?: { name?: string }; ffmpeg?: string; error?: string } | undefined;

@@ -1,11 +1,25 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { t } from "../i18n";
 import { ApiError, apiFetch } from "./api";
-import { normalizeSessions, type NowPlaying } from "./health";
+import { isPlayingSession, normalizeSessions, type NowPlaying } from "./health";
 import { useStreamEvent } from "./stream";
 
 /** How often an open Overview or Activity re-reads the live streams. */
 export const LIVE_SESSIONS_MS = 10_000;
+
+/** How often the live playhead clock ticks between server polls. */
+export const LIVE_PROGRESS_TICK_MS = 1_000;
+
+/**
+ * Cap client-side extrapolation between player timeline reports so a stale or
+ * stalled session does not race ahead indefinitely when reports stop arriving.
+ */
+export const MAX_LIVE_ADVANCE_MS = 30_000;
+
+export interface ProgressAnchor {
+  reportedProgress: number;
+  observedAt: number;
+}
 
 /**
  * The live streams, as Overview and Activity both show them. They read this
@@ -87,4 +101,79 @@ export function useLiveSessionsRefresh(reload: () => unknown, ms: number = LIVE_
       document.removeEventListener("visibilitychange", onShow);
     };
   }, [ms]);
+}
+
+/**
+ * Advance a playing VOD session's progress from its last server-reported
+ * anchor so Activity and Overview clocks tick smoothly every second between
+ * `/status/sessions` polls.
+ */
+export function advanceSessionProgress(
+  session: NowPlaying,
+  anchor: ProgressAnchor | undefined,
+  nowMs: number,
+  maxAdvanceMs: number = MAX_LIVE_ADVANCE_MS,
+): NowPlaying {
+  if (
+    session.isLive ||
+    session.progress === null ||
+    !(session.durationMs > 0) ||
+    !isPlayingSession(session) ||
+    !anchor
+  ) {
+    return session;
+  }
+  const deltaMs = Math.max(0, Math.min(maxAdvanceMs, nowMs - anchor.observedAt));
+  if (deltaMs === 0) return session;
+  const elapsedMs = Math.min(
+    session.durationMs,
+    anchor.reportedProgress * session.durationMs + deltaMs,
+  );
+  const nextProgress = Math.max(0, Math.min(1, elapsedMs / session.durationMs));
+  return nextProgress === session.progress ? session : { ...session, progress: nextProgress };
+}
+
+/**
+ * Extrapolate live playhead clocks once per second for active VOD streams,
+ * anchored to each server-reported position so unchanging polls never jump
+ * backwards while seeks or fresh reports snap cleanly.
+ */
+export function useLiveSessionProgress(sessions: NowPlaying[]): NowPlaying[] {
+  const anchorsRef = useRef<Map<string, ProgressAnchor>>(new Map());
+  const [tickNow, setTickNow] = useState(() => Date.now());
+  const currentNow = Date.now();
+
+  const nextAnchors = new Map<string, ProgressAnchor>();
+  let hasTicking = false;
+  for (const s of sessions) {
+    if (s.isLive || s.progress === null || !(s.durationMs > 0) || !isPlayingSession(s)) {
+      continue;
+    }
+    hasTicking = true;
+    const id = s.id || s.key;
+    const prev = anchorsRef.current.get(id);
+    if (prev && prev.reportedProgress === s.progress) {
+      nextAnchors.set(id, prev);
+    } else {
+      nextAnchors.set(id, { reportedProgress: s.progress, observedAt: currentNow });
+    }
+  }
+  anchorsRef.current = nextAnchors;
+
+  useEffect(() => {
+    if (!hasTicking) return;
+    const tick = () => {
+      if (document.visibilityState !== "hidden") setTickNow(Date.now());
+    };
+    const timer = window.setInterval(tick, LIVE_PROGRESS_TICK_MS);
+    document.addEventListener("visibilitychange", tick);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", tick);
+    };
+  }, [hasTicking]);
+
+  if (!hasTicking) return sessions;
+  const nowMs = Math.max(tickNow, currentNow);
+  return sessions.map((s) => advanceSessionProgress(s, nextAnchors.get(s.id || s.key), nowMs));
 }
