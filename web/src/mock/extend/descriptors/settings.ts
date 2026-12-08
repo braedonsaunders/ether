@@ -1656,7 +1656,7 @@ export const descriptors: Descriptor<SettingsSchemaMeta>[] = [
                 },
                 help: {
                   source:
-                    "Requests start at 512 KiB for a fast first byte and grow up to this size; at most 64 MiB. At 0, read-ahead uses 8 MiB, and a seek on a host that is slow to start may use one larger request, up to 64 MiB.",
+                    "Requests start at 512 KiB for a fast first byte and grow up to this size; at most 64 MiB. At 0, requests are up to 8 MiB, except that on a host that is slow to start, read-ahead and a seek may ask for up to 64 MiB in one request.",
                 },
                 kind: "bytes",
                 unit: {

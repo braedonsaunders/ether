@@ -206,8 +206,8 @@ func TestAdaptiveSeekRequestsOneSpan(t *testing.T) {
 					t.Fatalf("range %q: %v", rng, err)
 				}
 				// An owner's setting caps every request. Left at the
-				// default, only the seek's first request may be longer.
-				if tc.chunk > 0 && end-start+1 > tc.chunk || tc.chunk == 0 && rng != tc.first && end-start+1 > defaultMaxRunBytes {
+				// default, a slow host's span may be up to 64 MiB.
+				if tc.chunk > 0 && end-start+1 > tc.chunk || tc.chunk == 0 && end-start+1 > maxAdaptiveSpan {
 					t.Fatalf("range %s exceeds the largest range request", rng)
 				}
 				if tc.only && rng != tc.first && start >= seek && start <= firstEnd {
@@ -772,7 +772,12 @@ func clippedRetry(t *testing.T, drop int64) {
 		ranges = append(ranges, rng)
 		firstSpan := start == seek && end-start+1 > clip
 		if !firstSpan && end-start+1 > clip {
-			clipped++
+			// At the default setting, read-ahead past the span may start a
+			// long request before the clip is known; it falls back on its
+			// own (TestReadAheadSpanFallsBack*). Count the seek's requests.
+			if start < seek+maxAdaptiveSpan {
+				clipped++
+			}
 			req = req.Clone(req.Context())
 			req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, start+clip-1))
 		}
@@ -855,4 +860,39 @@ func countOf(list []string, s string) int {
 		}
 	}
 	return n
+}
+
+// Left at the default setting, read-ahead on a slow-start host asks for the
+// host's span again (up to 64 MiB), as before the largest range request
+// capped it; an owner's setting still caps it.
+func TestDefaultSettingReadAheadUsesSpan(t *testing.T) {
+	const size = 160 << 20
+	for _, tc := range []struct {
+		name    string
+		chunk   int64
+		longest int64
+	}{
+		{"default setting", 0, maxAdaptiveSpan},
+		{"owner set 8 MiB", 8 << 20, 8 << 20},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			// A proxy that never clips: every range is served whole.
+			rc, r, log := newClipRig(t, size, size, 0, nil)
+			cfg := r.svc.Config()
+			cfg.ChunkBytes = tc.chunk
+			r.svc.UpdateConfig(cfg)
+			readSequential(t, ctx, rc, r, 1<<20, size/2, log)
+			var longest int64
+			for _, q := range log.snapshot() {
+				if q.mode == fetchReadAhead {
+					longest = max(longest, q.end-q.start+1)
+				}
+			}
+			if longest != tc.longest {
+				t.Fatalf("longest read-ahead request %d bytes, want %d: %v", longest, tc.longest, log.snapshot())
+			}
+		})
+	}
 }

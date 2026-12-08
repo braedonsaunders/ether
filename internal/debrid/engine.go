@@ -1541,6 +1541,7 @@ func (f *remoteFile) finish(idx int64, fl *blockFlight, data []byte, err error, 
 // publishing each block as soon as its bytes arrive. It drops each
 // published flight from fls, so a long run does not keep its blocks alive.
 func (f *remoteFile) fetchRun(ctx context.Context, first int64, fls []*blockFlight, mode fetchMode, slotHeld bool) {
+	runCtx := ctx
 	ctx = context.WithValue(ctx, capWaitKey{}, fls[0].capWait)
 	var stopCallerWatch func() bool
 	if caller, _ := ctx.Value(pluginReadCallerKey{}).(context.Context); caller != nil {
@@ -1618,12 +1619,17 @@ func (f *remoteFile) fetchRun(ctx context.Context, first int64, fls []*blockFlig
 			close(fls[i].done)
 		}
 	}
+	var slotGiven bool // a read-ahead follow-on took this run's slot
 	if slotHeld {
 		slot := f.raSlots
 		if extra, _ := ctx.Value(sustainSlotKey{}).(bool); extra {
 			slot = f.sustainSlot
 		}
-		defer func() { <-slot }()
+		defer func() {
+			if !slotGiven {
+				<-slot
+			}
+		}()
 	}
 	if err := reqCtx.Err(); err != nil {
 		fail(err)
@@ -1645,20 +1651,27 @@ func (f *remoteFile) fetchRun(ctx context.Context, first int64, fls []*blockFlig
 	start := first * f.e.block
 	end := min((first+int64(len(fls)))*f.e.block, f.size) - 1
 	began := f.e.now()
-	// A seek's span may meet a host that serves shorter ranges. Ask once
-	// for the rest of the first request a seek made before. The served
-	// length is remembered with the host's span sample: while the sample
-	// lasts, it limits how far a seek enlarges its ordinary first request.
-	// Blocks already published stay as they are; the tail past the old
-	// size is retired.
-	seekFallback, _ := ctx.Value(seekSpanKey{}).(int64)
+	// A span run (a seek's first request or adaptive read-ahead longer
+	// than the plain limit) may meet a host that serves shorter ranges.
+	// Ask once again from the same offset, within both what the host
+	// served and the request the run would have made without the span.
+	// The served length is remembered with the host's span sample: while
+	// the sample lasts, it limits how far later spans enlarge a request.
+	// Blocks already published stay as they are; the tail is retired and
+	// its waiters fetch again.
+	fallback, _ := ctx.Value(spanFallbackKey{}).(int64)
 	fallBack := func(err error) bool {
 		var short *shortRangeError
-		if seekFallback <= 0 || int64(len(fls)) <= seekFallback || !errors.As(err, &short) {
+		if fallback <= 0 || int64(len(fls)) <= fallback || !errors.As(err, &short) {
 			return false
 		}
-		f.e.spans.clip(short.host, f.e.now(), short.last+1-short.first)
-		keep := max(seekFallback, int64(i))
+		clip := short.last + 1 - short.first
+		f.e.spans.clip(short.host, f.e.now(), clip)
+		// The answer starts at block i (short's offsets are the wire's, which
+		// differ from the file's inside a ZIP member).
+		servedBlocks := int64(i) + clip/f.e.block
+		keep := max(min(fallback, servedBlocks), int64(i))
+		retired, next := int64(len(fls))-keep, max(1, min(fallback, clip/f.e.block))
 		f.bmu.Lock()
 		for j := keep; j < int64(len(fls)); j++ {
 			if idx := first + j; f.flights[idx] == fls[j] {
@@ -1672,11 +1685,23 @@ func (f *remoteFile) fetchRun(ctx context.Context, first int64, fls []*blockFlig
 		}
 		fls = fls[:keep]
 		end = min((first+keep)*f.e.block, f.size) - 1
-		seekFallback = 0 // once
+		fallback = 0 // once
+		if mode == fetchReadAhead && slotHeld && retired > 0 {
+			// Ask for what follows now, at a size the host serves, rather
+			// than when playback reaches the end of the retry. It takes this
+			// run's slot.
+			nextCtx := context.WithValue(context.WithValue(runCtx, spanFallbackKey{}, int64(0)), runDoneKey{}, context.CancelFunc(nil))
+			if _, started := f.startRun(nextCtx, first+keep, min(retired, next), mode, true); started {
+				slotGiven = true
+			}
+		}
 		return true
 	}
 	body, tm, served, err := f.rangeGet(httpCtx, start, end, mode == fetchUrgent || mode == fetchDurable)
 	if fallBack(err) {
+		if len(fls) == 0 {
+			return // the host served less than a block; every waiter fetches again
+		}
 		body, tm, served, err = f.rangeGet(httpCtx, start, end, mode == fetchUrgent || mode == fetchDurable)
 	}
 	if err == nil {
@@ -1776,7 +1801,7 @@ func (f *remoteFile) fetchRun(ctx context.Context, first int64, fls []*blockFlig
 			body, tm, served, err = f.rangeGet(retryCtx, idx*f.e.block, end, mode == fetchUrgent || mode == fetchDurable)
 			if fallBack(err) {
 				if i == len(fls) {
-					// The old size was already published.
+					// Everything the fallback keeps is published.
 					body, err, stopped = nil, nil, true
 					break
 				}
@@ -3420,7 +3445,7 @@ func (s *httpSource) read(ctx context.Context, p []byte, off int64, mode fetchMo
 			runCtx, release := liveRun, context.CancelFunc(nil)
 			if seek && foreground && !warmSeek {
 				if span := s.seekSpan(maxRun); span > demandBlocks {
-					runCtx = context.WithValue(runCtx, seekSpanKey{}, demandBlocks)
+					runCtx = context.WithValue(runCtx, spanFallbackKey{}, demandBlocks)
 					demandBlocks = span
 					if liveRun != meterEpoch {
 						// The span is this position's refill as much as this
@@ -3496,9 +3521,10 @@ func (s *httpSource) read(ctx context.Context, p []byte, off int64, mode fetchMo
 	return n, nil
 }
 
-// seekSpanKey marks a seek's span run with the length, in blocks, of the
-// first request the seek would make without it.
-type seekSpanKey struct{}
+// spanFallbackKey marks a span run with the length, in blocks, of the
+// request it would make without the span: a seek's ordinary first request,
+// or read-ahead's largest range request.
+type spanFallbackKey struct{}
 
 // runDoneKey carries a function startRun calls when the run it starts ends.
 type runDoneKey struct{}
@@ -3526,10 +3552,9 @@ func whileEither(a, b context.Context) (context.Context, context.CancelFunc) {
 // whose requests carry a measured start cost. A 4 MiB request followed by a
 // refill pays the start cost twice before the bytes after the first 4 MiB
 // arrive; one request pays it once. The request is the host's adaptive span
-// (at most 64 MiB) when the largest range request is left at its default,
-// and at most that setting when the owner chose one. Zero when read-ahead
-// is fixed or off, the source is rate limited or a plugin stream, or the
-// host has no adaptive span.
+// (at most 64 MiB, or the largest range request when the owner set one).
+// Zero when read-ahead is fixed or off, the source is rate limited or a
+// plugin stream, or the host has no adaptive span.
 func (s *httpSource) seekSpan(maxRun int64) int64 {
 	f := s.f
 	if _, _, fixed := f.e.tuning(); fixed != 0 || f.isRateLimited() {
@@ -3538,7 +3563,7 @@ func (s *httpSource) seekSpan(maxRun int64) int64 {
 	if p, _ := f.payload(); p.PluginStream {
 		return 0
 	}
-	span := min(f.readAheadSpan(f.e.seekRunLimit(maxRun)), s.aheadBudget()/f.e.block)
+	span := min(f.readAheadSpan(maxRun), s.aheadBudget()/f.e.block)
 	// A cap at or below the fresh-run size leaves the first request as it
 	// was.
 	if span <= min(maxRun, freshRunBlocks) {
@@ -3547,10 +3572,10 @@ func (s *httpSource) seekSpan(maxRun int64) int64 {
 	return span
 }
 
-// seekRunLimit is the most seekSpan may ask for, in blocks: the largest
-// range request when the owner set one, else the largest adaptive span.
-// Read-ahead stays at the largest range request either way.
-func (e *Engine) seekRunLimit(maxRun int64) int64 {
+// spanLimit is the longest adaptive span, in blocks, that read-ahead and a
+// seek's first request may ask a slow-start host for: the largest range
+// request when the owner set one, else the largest adaptive span.
+func (e *Engine) spanLimit(maxRun int64) int64 {
 	if e.svc.Config().ChunkBytes > 0 {
 		return maxRun
 	}
@@ -3647,6 +3672,9 @@ func (s *httpSource) readAhead(caller, epoch context.Context, from int64) {
 			// Share even a small startup horizon across all available slots,
 			// including when the foreground run already covers its head.
 			n = min(n, max(1, (lastIdx-idx+1)/int64(max(1, parallel-runs))))
+		}
+		if n > maxRun {
+			runCtx = context.WithValue(runCtx, spanFallbackKey{}, maxRun)
 		}
 		if _, started := f.startRun(runCtx, idx, n, fetchReadAhead, true); !started {
 			<-slot

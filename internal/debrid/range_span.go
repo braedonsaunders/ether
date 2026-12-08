@@ -87,7 +87,9 @@ func (s *hostSpans) span(host string, now time.Time, base int64) int64 {
 		span *= 2
 	}
 	if sample.clip > 0 {
-		span = min(span, sample.clip)
+		// Within what the host served and the plain limit, so a span never
+		// meets a second clip.
+		span = min(span, sample.clip, defaultMaxRunBytes)
 	}
 	return max(base, span)
 }
@@ -100,5 +102,5 @@ func (f *remoteFile) readAheadSpan(maxRun int64) int64 {
 		host = f.spanHost
 	}
 	f.mu.Unlock()
-	return min(maxRun, f.e.spans.span(host, f.e.now(), base*f.e.block)/f.e.block)
+	return min(f.e.spanLimit(maxRun), f.e.spans.span(host, f.e.now(), base*f.e.block)/f.e.block)
 }
