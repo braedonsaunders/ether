@@ -1238,13 +1238,29 @@ func queryTitles(req core.SearchRequest) []string {
 }
 
 // cleanSearchTitle drops the punctuation release names never contain
-// (colons, quotes, brackets, commas…) and collapses spaces; hyphens stay
-// ("Spider-Man"). Apostrophes are
-// removed without a gap ("Ocean's" → "Oceans"); "&" is kept.
+// (colons, quotes, brackets, commas…) and collapses spaces; hyphens inside a
+// word stay ("Spider-Man"), hyphens at a word's edge go, since many indexers
+// read a leading "-" as "exclude this word" ("Re:ZERO -Starting Life in
+// Another World-" → "Re ZERO Starting Life in Another World"). Apostrophes
+// are removed without a gap ("Ocean's" → "Oceans"); "&" is kept.
 func cleanSearchTitle(s string) string {
+	cleaned := cleanSearchPunct(s)
+	var out []string
+	for _, w := range strings.Fields(cleaned) {
+		if w = strings.Trim(w, "-"); w != "" {
+			out = append(out, w)
+		}
+	}
+	if len(out) == 0 {
+		return cleaned // a title of hyphens only ("-") is kept as it was
+	}
+	return strings.Join(out, " ")
+}
+
+func cleanSearchPunct(s string) string {
 	var b strings.Builder
 	space := false
-	for _, r := range s {
+	for _, r := range composeKanaMarks(s) {
 		switch {
 		case r == '\'' || r == '’' || r == '‘' || r == '`':
 			continue
@@ -1261,12 +1277,40 @@ func cleanSearchTitle(s string) string {
 	return b.String()
 }
 
-// foldSearchTitle removes diacritics ("Anéis" → "Aneis").
+// composeKanaMarks joins a kana and a following combining voiced or
+// semi-voiced mark (U+3099, U+309A) into one letter ("カ" + U+3099 → "ガ"),
+// so the punctuation cleanup does not take the mark for a separator. Nothing
+// else is normalised.
+func composeKanaMarks(s string) string {
+	if !strings.ContainsRune(s, '\u3099') && !strings.ContainsRune(s, '\u309A') {
+		return s
+	}
+	out := make([]rune, 0, len(s))
+	for _, r := range s {
+		if n := len(out); n > 0 && (r == '\u3099' || r == '\u309A') && unicode.In(out[n-1], unicode.Hiragana, unicode.Katakana) {
+			if c := []rune(norm.NFC.String(string([]rune{out[n-1], r}))); len(c) == 1 {
+				out[n-1] = c[0]
+				continue
+			}
+		}
+		out = append(out, r)
+	}
+	return string(out)
+}
+
+// foldSearchTitle removes diacritics ("Anéis" → "Aneis", "Ёлки" → "Елки").
+// The kana voiced marks stay: they change the word (ド is not ト), so
+// "メイドインアビス" must not become "メイトインアヒス".
 func foldSearchTitle(s string) string {
 	var b strings.Builder
+	kanaBase := false
 	for _, r := range norm.NFD.String(s) {
 		if unicode.Is(unicode.Mn, r) {
-			continue
+			if !kanaBase || (r != '\u3099' && r != '\u309A') {
+				continue
+			}
+		} else {
+			kanaBase = unicode.In(r, unicode.Hiragana, unicode.Katakana)
 		}
 		b.WriteRune(r)
 	}
