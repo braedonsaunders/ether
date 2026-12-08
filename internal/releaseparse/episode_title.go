@@ -393,6 +393,22 @@ func normalizeEpisodeTitle(title string) string {
 // an episode title or after a season/episode/air-date boundary must not be
 // mistaken for the show's premiere year.
 func EpisodeSeriesYear(name string, parsedYear int) int {
+	if y := memoized(seriesYears, name, episodeSeriesYear); y.cut {
+		return y.year
+	}
+	return parsedYear
+}
+
+// seriesYear is the year before a TV name's episode boundary, when the
+// name has a boundary (cut).
+type seriesYear struct {
+	year int
+	cut  bool
+}
+
+var seriesYears = newMemo[seriesYear]()
+
+func episodeSeriesYear(name string) seriesYear {
 	normName := normalizeSpanishCapRange(name)
 	spaced := spacify(normName)
 	cut := -1
@@ -424,10 +440,10 @@ func EpisodeSeriesYear(name string, parsedYear int) int {
 	consider(reRussianEpisode.FindStringIndex(spaced))
 	consider(reRussianEpisodeSuffix.FindStringIndex(spaced))
 	if cut < 0 {
-		return parsedYear
+		return seriesYear{}
 	}
 	info := core.ReleaseInfo{}
-	return parseYear(spaced[:cut], &info)
+	return seriesYear{year: parseYear(spaced[:cut], &info), cut: true}
 }
 
 // Scene separators can split apostrophes ("I.ll"), while catalogue titles
