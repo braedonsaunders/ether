@@ -3,6 +3,7 @@ package app
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -179,5 +180,111 @@ func TestArrSTRMHTTPRangeAndBlockedFallback(t *testing.T) {
 	}
 	if found, err := sources.Search(ctx, req); err != nil || len(found) != 1 || found[0].ID != "remote" {
 		t.Fatalf("oversized STRM did not fall back: %d, %v", len(found), err)
+	}
+}
+
+func TestArrLocalReleasesAllowedDuringSpeculativePrewarm(t *testing.T) {
+	ctx := context.Background()
+	db := store.OpenTest(t)
+	cat, err := catalog.New(db, nil, config.Catalog{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cols, err := collections.New(db, cat, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	row := config.ArrIntegration{
+		ID:   "tv",
+		Kind: "sonarr",
+		Name: "Sonarr",
+		URL:  "http://sonarr.test",
+		ArrSyncSettings: config.ArrSyncSettings{
+			ArrPath:   "/tv",
+			EtherPath: root,
+		},
+	}
+	if err := cfg.Update(func(c *config.Config) error {
+		c.ArrIntegrations = []config.ArrIntegration{row}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	a := &App{cfg: cfg, db: db, catalog: cat, collections: cols}
+
+	show := core.Title{Key: core.ShowKey(81723), Type: core.TypeShow, Title: "Show", IDs: core.IDs{TMDB: 81723}}
+	if err := os.WriteFile(filepath.Join(root, "ep1.mkv"), []byte("video-data"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "ep2.strm"), []byte("http://media.test/ep2.mkv"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(root, "ep2.strm"), filepath.Join(root, "ep3-link.mkv")); err != nil {
+		t.Fatal(err)
+	}
+	item := collections.ArrItem{
+		ID:   1221,
+		TMDB: 81723,
+		EpisodePaths: []collections.ArrEpisodePath{
+			{Season: 4, Episode: 6, Path: "/tv/ep1.mkv"},
+			{Season: 4, Episode: 7, Path: "/tv/ep2.strm"},
+			{Season: 4, Episode: 8, Path: "/tv/ep3-link.mkv"},
+		},
+	}
+	if err := a.refreshArrItem(ctx, row, item.ID, item, &show); err != nil {
+		t.Fatal(err)
+	}
+	rawItem, err := json.Marshal(item)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE arr_titles SET data=? WHERE key=?`, string(rawItem), int64(show.Key)); err != nil {
+		t.Fatal(err)
+	}
+
+	detailCtx := core.WithIndexerPurpose(ctx, core.IndexerPurposeDetail)
+	unattendedCtx := core.WithUnattendedSearch(core.WithIndexerPurpose(ctx, core.IndexerPurposeWarmup))
+	specCtx, cancelSpec := core.WithSpeculative(core.WithIndexerPurpose(ctx, core.IndexerPurposeWarmup))
+	defer cancelSpec()
+	bgCtx := core.WithBackgroundBudget(ctx, func(context.Context, string, string, int64) error { return nil })
+
+	for _, tc := range []struct {
+		name string
+		ctx  context.Context
+	}{
+		{name: "detail", ctx: detailCtx},
+		{name: "unattended", ctx: unattendedCtx},
+		{name: "speculative", ctx: specCtx},
+		{name: "background", ctx: bgCtx},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reqMKV := core.SearchRequest{Type: core.TypeEpisode, ArrTitleKey: show.Key, Season: 4, Episode: 6}
+			releases := a.arrLocalReleases(tc.ctx, reqMKV)
+			if len(releases) != 1 || releases[0].Name != "ep1.mkv" {
+				t.Fatalf("arrLocalReleases(mkv) = %+v, want ep1.mkv", releases)
+			}
+			if _, err := a.prepareArrFile(tc.ctx, releases[0]); err != nil {
+				t.Fatalf("prepareArrFile(mkv) failed under %s: %v", tc.name, err)
+			}
+
+			for _, ep := range []int{7, 8} {
+				reqStrm := core.SearchRequest{Type: core.TypeEpisode, ArrTitleKey: show.Key, Season: 4, Episode: ep}
+				if got := a.arrLocalReleases(tc.ctx, reqStrm); len(got) != 0 {
+					t.Fatalf("arrLocalReleases(ep%d strm) = %+v, want skipped under %s", ep, got, tc.name)
+				}
+				fg := a.arrLocalReleases(ctx, reqStrm)
+				if len(fg) != 1 {
+					t.Fatalf("foreground arrLocalReleases(ep%d strm) = %+v, want 1 release", ep, fg)
+				}
+				if _, err := a.prepareArrFile(tc.ctx, fg[0]); !errors.Is(err, core.ErrForegroundOnly) {
+					t.Fatalf("prepareArrFile(ep%d strm) err = %v, want ErrForegroundOnly", ep, err)
+				}
+			}
+		})
 	}
 }

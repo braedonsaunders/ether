@@ -91,9 +91,10 @@ func (a *App) openArrFile(ctx context.Context, guid string) (*os.File, error) {
 }
 
 func (a *App) arrLocalReleases(ctx context.Context, req core.SearchRequest) []core.Release {
-	if req.ArrTitleKey == 0 || req.ReleaseAliasesOnly || core.IsBackgroundCheck(ctx) || core.SpeculativeIndexerWork(ctx) {
+	if req.ArrTitleKey == 0 || req.ReleaseAliasesOnly {
 		return nil
 	}
+	foregroundOnly := core.IsBackgroundCheck(ctx) || core.SpeculativeIndexerWork(ctx)
 	var out []core.Release
 	for _, row := range a.cfg.Read().ArrIntegrations {
 		if row.Disabled || row.ArrPath == "" {
@@ -105,6 +106,9 @@ func (a *App) arrLocalReleases(ctx context.Context, req core.SearchRequest) []co
 		}
 		season, episode := arrPlaybackCoordinates(item, req)
 		raw := arrPlaybackPath(item, season, episode)
+		if foregroundOnly && arrStreamLink(raw) {
+			continue
+		}
 		f, err := a.checkArrFile(row, raw)
 		if err != nil {
 			continue
@@ -116,6 +120,10 @@ func (a *App) arrLocalReleases(ctx context.Context, req core.SearchRequest) []co
 		}
 		name, size := filepath.Base(f.Name()), fi.Size()
 		strm := arrStreamLink(raw) || arrStreamLink(name)
+		if strm && foregroundOnly {
+			_ = f.Close()
+			continue
+		}
 		var grabID string
 		if strm && size <= maxArrSTRMBytes && a.arrDownloads != nil {
 			if link, err := readArrSTRM(f); err == nil {
