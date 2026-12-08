@@ -294,7 +294,7 @@ func TestAlternativeTitleMatchesRomanizedRelease(t *testing.T) {
 		t.Fatalf("romanized release rejected: %q", got)
 	}
 	other := withParsed(rel("other", "Dungeon.Meshi.S01E01.1080p.BluRay.Remux-GRP", 8<<10))
-	if got := rejectIdentity(other, title, sreq, "en-US"); got != `title mismatch (parsed "Dungeon Meshi"; expected "Frieren: Beyond Journey's End", "葬送のフリーレン" or "Frieren")` {
+	if got := rejectIdentity(other, title, sreq, "en-US"); got != `title mismatch (parsed "Dungeon Meshi"; expected "Frieren: Beyond Journey's End", "葬送のフリーレン" or "Frieren" (+1 more))` {
 		t.Fatalf("unrelated release: %q", got)
 	}
 	title.ShowAlternativeTitles = nil

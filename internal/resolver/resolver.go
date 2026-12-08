@@ -4010,15 +4010,21 @@ func formatTitleMismatch(parsed string, expected []string) string {
 		}
 		quoted = append(quoted, fmt.Sprintf("%q", e))
 	}
+	// Only three titles are shown; say how many more were checked so the
+	// list does not read as complete.
+	more := ""
+	if n := len(expected) - len(quoted); n > 0 {
+		more = fmt.Sprintf(" (+%d more)", n)
+	}
 	switch {
 	case parsed != "" && len(quoted) == 1:
 		return fmt.Sprintf("title mismatch (parsed %q; expected %s)", parsed, quoted[0])
 	case parsed != "" && len(quoted) > 1:
-		return fmt.Sprintf("title mismatch (parsed %q; expected %s)", parsed, strings.Join(quoted[:len(quoted)-1], ", ")+" or "+quoted[len(quoted)-1])
+		return fmt.Sprintf("title mismatch (parsed %q; expected %s%s)", parsed, strings.Join(quoted[:len(quoted)-1], ", ")+" or "+quoted[len(quoted)-1], more)
 	case parsed != "":
 		return fmt.Sprintf("title mismatch (parsed %q)", parsed)
 	default:
-		return fmt.Sprintf("title mismatch (expected %s)", strings.Join(quoted, " or "))
+		return fmt.Sprintf("title mismatch (expected %s%s)", strings.Join(quoted, " or "), more)
 	}
 }
 
