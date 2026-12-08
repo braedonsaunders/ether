@@ -116,7 +116,9 @@ func (s *playSession) handoffPath(mediaBps float64) object {
 			continue
 		}
 		if s.client.Features.AdaptiveHLS {
-			if path["id"] == adaptivePathID && (path["adaptive"] == true || path["readiness"] == "ready") {
+			// The handoff re-encodes, so an offer without a switching set
+			// still serves it.
+			if path["id"] == adaptivePathID && (path["adaptive"] == true || path["readiness"] == "ready" || path["readiness"] == "on-demand") {
 				return path
 			}
 			continue

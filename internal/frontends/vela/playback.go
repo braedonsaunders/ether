@@ -92,6 +92,10 @@ type playSession struct {
 	observedRecords   []object
 	diagnosticHistory []object
 	clientErrors      []object
+	// adaptiveUnavailable: why an adaptive start from the original would
+	// carry one variant, known from the decisions when it was offered.
+	adaptiveUnavailable string
+	adaptiveOffered     bool
 	// observedState and observedAt are the client's last reported player
 	// state, logged on change so a rebuffer shows beside the server's log.
 	observedState  string
@@ -1163,6 +1167,9 @@ func (i *instance) command(w http.ResponseWriter, r *http.Request) {
 			s.plan["selectedSubtitleTrackId"] = subID
 		}
 		s.invalidatePrepared(path)
+		if path["id"] != adaptivePathID && !i.recheckAdaptiveOffer(w, r, v, s, id) {
+			return
+		}
 		s.retainDiagnostics()
 		s.source++
 		s.seek++
@@ -1356,6 +1363,7 @@ func (i *instance) command(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.qualityRungs = qSnap.qualityRungs
+		s.adaptiveUnavailable, s.adaptiveOffered = qSnap.adaptiveUnavailable, qSnap.adaptiveOffered
 		s.canHandoff = plan.Transcoding && !plan.VideoTranscodingOff
 		s.plan["paths"] = qSnap.plan["paths"]
 		if fb, ok := qSnap.plan["fallback"]; ok {
@@ -1508,6 +1516,9 @@ func (i *instance) switchPlaybackPath(w http.ResponseWriter, r *http.Request, v 
 		if !s.portSnapshot(w, func(copy *playSession) { i.refreshTrackDelivery(r.Context(), i.access(r, v), id, copy) }) {
 			return false, nil
 		}
+	}
+	if pathID != adaptivePathID && !i.recheckAdaptiveOffer(w, r, v, s, id) {
+		return false, nil
 	}
 	return s.portSnapshot(w, func(copy *playSession) { i.refreshOutput(r.Context(), id, copy) }), nil
 }

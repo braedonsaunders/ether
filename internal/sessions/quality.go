@@ -143,6 +143,94 @@ func prefersVelaLocalCopy(s *brokerSession, d core.Decision, maxKbps int) bool {
 	return false
 }
 
+// adaptiveSet decides an adaptive HLS presentation over an HLS decision
+// without starting it: the shared base and its variants, or why it would
+// carry a single variant.
+func (b *Broker) adaptiveSet(ps *core.PlaySession, s *brokerSession, dec core.Decision, maxKbps int) (core.Decision, []core.QualityVariant, []core.QualityLimitation, string) {
+	switch {
+	case s.allowTranscoding != nil && !*s.allowTranscoding || b.videoOff(s.caps):
+		return dec, nil, nil, "transcoding_disabled"
+	case prefersVelaLocalCopy(s, dec, maxKbps):
+		return dec, nil, nil, "local_video_copy"
+	}
+	base := b.adaptiveVideoDecision(ps, s, dec)
+	base, shared := transcode.AdaptiveAudio(ps.Info, base, s.caps)
+	if !shared || !profileDeliveryAllowed(s.caps.Profiles, base, ps.Info, "hls") {
+		return dec, nil, nil, "shared_audio_unavailable"
+	}
+	variants, limits := b.qualityVariants(ps.Info, base, s, s.caps, maxKbps, true)
+	return base, variants, limits, ""
+}
+
+func noAdaptiveRungs(limits []core.QualityLimitation) string {
+	for _, limit := range limits {
+		if limit.Reason == "encoder_hevc_unavailable" || limit.Reason == "dynamic_range_unavailable" {
+			return limit.Reason
+		}
+	}
+	return "no_compatible_rungs"
+}
+
+// AdaptiveHLSUnavailable reports, from decisions alone, why an adaptive HLS
+// start of this Vela session at its current options would carry a single
+// variant: the reason StartStream passes to the encoder, or "" for a switching
+// set. The answer is advisory: gates the encoder applies to the started run are
+// not covered. It reads no media bytes, probes nothing, waits for no encoder
+// and starts no stream; it takes brief locks, looks up the viewer's policy and
+// may stat a pinned local source. An error means HLS would not start.
+func (b *Broker) AdaptiveHLSUnavailable(ctx context.Context, a frontend.SessionAccess, id string) (string, error) {
+	s, viewer, err := b.accessSessionBinding(ctx, a, id, true, false)
+	if err != nil {
+		return "", err
+	}
+	if viewer.ID != s.public.ViewerID {
+		if viewer, err = b.deps.ActiveViewer(ctx, s.public.ViewerID); err != nil {
+			return "", err
+		}
+	}
+	if s.public.Protocol != "vela" || s.live || s.restored || s.originalFailure || b.deps.Transcoder == nil || !b.currentMediaPolicy(ctx, viewer, s) {
+		return "", core.ErrNotAvailable
+	}
+	ps, ok := b.deps.Playback.Session(s.playID)
+	if !ok || ps == nil || ps.Info.Video() == nil || s.sourcePinned && sourceRevision(ps) != s.sourceETag {
+		return "", core.ErrNotAvailable
+	}
+	// As StartStream re-decides an original or direct-play session for HLS.
+	dec, options := s.decision, s.opts
+	if dec.Reason == "original_runtime" || dec.Kind == core.DecisionDirectPlay {
+		options.DirectPlay = false
+		if dec, err = b.decideProfile(ps, frontend.PlanRequest{Viewer: viewer, Device: s.public.Device, Protocol: s.public.Protocol, Item: s.public.Item, Caps: s.caps, Intent: frontend.PlayIntent{Options: options, AllowTranscoding: s.allowTranscoding}}); err != nil {
+			return "", err
+		}
+	}
+	if len(textSubtitleStreams(string(s.public.Protocol), s.caps, ps.Info)) > 0 && dec.Kind == core.DecisionDirectPlay {
+		segmented := options
+		segmented.DirectPlay, segmented.SubtitleStream, segmented.BurnSubtitles = false, -1, false
+		dec = b.deps.Transcoder.Decide(ps.Info, s.caps, segmented)
+	}
+	dec, allowed := b.hlsOutputDecision(ps, s.caps, options, s.allowTranscoding, dec)
+	if !allowed || b.videoOff(s.caps) && decisionEncodesVideo(dec, ps.Info) ||
+		s.allowTranscoding != nil && !*s.allowTranscoding && decisionEncodes(dec, ps.Info) ||
+		!profileDeliveryAllowed(s.caps.Profiles, dec, ps.Info, "hls") || dec.Kind == core.DecisionRemux && !options.DirectStream {
+		return "", core.ErrNotAvailable
+	}
+	demand := 0
+	if s.caps.Remote && dec.VideoCopy {
+		demand = transcode.HLSCopyPeakKbps(ps.Info, 0)
+	}
+	maxKbps := b.qualityBitrateCap(ctx, s, viewer, demand)
+	_, variants, limits, unavailable := b.adaptiveSet(ps, s, dec, maxKbps)
+	if unavailable == "" && len(variants) == 0 {
+		unavailable = noAdaptiveRungs(limits)
+	}
+	if maxKbps > 0 && dec.VideoCopy && len(variants) == 0 && unavailable != "local_video_copy" {
+		if peak := transcode.HLSCopyPeakKbps(ps.Info, 0); peak == 0 || peak > maxKbps {
+			return "", core.ErrNotAvailable
+		}
+	}
+	return unavailable, nil
+}
+
 // Use a single H.264 decoder across an SDR adaptive presentation when the
 // client accepts it. Preserve the negotiated codec for HDR sources, including
 // those already planned as a tone-mapped encode.

@@ -527,6 +527,16 @@ func (s scorecardSessionWrapper) PrepareQuality(ctx context.Context, a frontend.
 	return quality.PrepareQuality(ctx, a, id, rung, position)
 }
 
+func (s scorecardSessionWrapper) AdaptiveHLSUnavailable(ctx context.Context, a frontend.SessionAccess, id string) (string, error) {
+	q, ok := s.embeddedScorecardSessions.(interface {
+		AdaptiveHLSUnavailable(context.Context, frontend.SessionAccess, string) (string, error)
+	})
+	if !ok {
+		return "", core.ErrNotAvailable
+	}
+	return q.AdaptiveHLSUnavailable(ctx, a, id)
+}
+
 func (s scorecardSessionWrapper) ExtraPlaybackAvailable() bool {
 	p, ok := s.embeddedScorecardSessions.(frontend.ExtraPlaybacks)
 	return ok && p.ExtraPlaybackAvailable()

@@ -63,7 +63,7 @@ func (s *playSession) outputSnapshot() *playSession {
 	}
 	return &playSession{archive: archive, client: s.client, channelID: s.channelID, accessDevice: s.accessDevice, position: s.position, plan: copyPlanValue(s.plan).(object), source: s.source, seek: s.seek,
 		qualityRungs: s.qualityRungs, media: s.media, subtitleFormats: s.subtitleFormats,
-		canBurn: s.canBurn, preparation: s.preparation, diagnostics: s.diagnostics}
+		canBurn: s.canBurn, adaptiveUnavailable: s.adaptiveUnavailable, preparation: s.preparation, diagnostics: s.diagnostics}
 }
 func (s *playSession) applyOutput(copy *playSession) {
 	// Output refresh changes evidence on existing paths. Keep those maps in

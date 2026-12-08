@@ -75,6 +75,7 @@ func (i *instance) pollOriginalRecovery(ctx context.Context, v *frontend.Viewer,
 	}
 	s.media, s.active, s.position = state.Media, active, state.Position
 	s.canBurn, s.qualityRungs = false, nil
+	s.adaptiveOffered, s.adaptiveUnavailable = false, ""
 	s.versionsCold, s.versionSources = cold, sources
 	applyVersionPlan(s.plan, versionPlan)
 	delete(s.plan, "serverHandoff")

@@ -3,6 +3,7 @@ package vela
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -13,6 +14,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/frontendtest"
+	brokersessions "github.com/braedonsaunders/ether/internal/sessions"
 )
 
 type adaptiveOutputFixture struct {
@@ -31,7 +33,7 @@ func (f *adaptiveOutputFixture) AdaptiveBitrateLimit() int { return int(f.cap.Lo
 
 func TestVelaAdaptivePlaybackPaths(t *testing.T) {
 	const reportedTitle = "000000000000000100038d7ea4cf6b8a"
-	for _, route := range []string{"fresh", "resume_source", "source_below_4k", "remembered_choice", "original", "original_auto", "original_stall", "original_windows"} {
+	for _, route := range []string{"fresh", "resume_source", "source_below_4k", "remembered_choice", "original", "original_switch", "original_version", "original_no_hls", "original_hdr", "original_local_copy", "original_no_transcoding", "original_gate_error", "original_gate_recovers", "original_auto", "original_stall", "original_windows"} {
 		t.Run(route, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
@@ -42,6 +44,15 @@ func TestVelaAdaptivePlaybackPaths(t *testing.T) {
 				{ID: "480p", Bandwidth: 1800000, Width: 854, Height: 480},
 			}}}
 			var requests []frontend.StreamRequest
+			hlsStarts := func() int {
+				n := 0
+				for _, req := range requests {
+					if req.Format == frontend.StreamHLS {
+						n++
+					}
+				}
+				return n
+			}
 			sessions := frontendtest.Sessions{
 				TranscodeForFunc: func(context.Context, string) (core.HLSSession, bool) { return output, true },
 				PlanFunc: func(_ context.Context, _ frontend.PlanRequest) (frontend.PlayPlan, error) {
@@ -56,6 +67,9 @@ func TestVelaAdaptivePlaybackPaths(t *testing.T) {
 							{Type: "video", Codec: "h264", Width: 1920, Height: 1080},
 							{Type: "audio", Codec: audio, Channels: 2},
 						}}}
+					if route == "original_no_hls" {
+						plan.HLS = false
+					}
 					if route == "resume_source" {
 						plan.AutoSelectionReason = frontend.AutoResumeSource
 					}
@@ -77,6 +91,27 @@ func TestVelaAdaptivePlaybackPaths(t *testing.T) {
 				},
 			}
 			i := &instance{ctx: ctx, host: frontend.Host{Identity: identityFake{}, Sessions: sessions, Capabilities: frontendtest.Capabilities{}}, sessions: map[string]*playSession{}}
+			// The broker's answer from decisions alone, asked once per offer.
+			// Production wiring: the broker reaches Vela through its surface binding.
+			gateCalls, gateReason := 0, map[string]string{
+				"original_hdr": "dynamic_range_unavailable", "original_local_copy": "local_video_copy", "original_no_transcoding": "transcoding_disabled",
+			}[route]
+			var gateErr error
+			gate := adaptiveGateSessions{sessionFake: sessions, calls: &gateCalls, reason: &gateReason, err: &gateErr}
+			if route == "original_gate_error" || route == "original_gate_recovers" {
+				gateErr = frontend.ErrNotAvailable
+			}
+			if original {
+				i.host.Sessions = brokersessions.BindSurface(gate, "vela")
+			}
+			if route == "original_version" {
+				i.host.Sessions = brokersessions.BindSurface(adaptiveVersionSessions{gate}, "vela")
+				i.host.Editions = &versionsEditionsFake{}
+				i.host.VersionHandles = &versionsHandlesFake{}
+				i.host.Experience = frontendtest.Experience{ItemFunc: func(context.Context, frontend.ItemRequest) (frontend.ItemDetail, error) {
+					return frontend.ItemDetail{}, frontend.ErrNotFound
+				}}
+			}
 			call := func(handler http.HandlerFunc, payload object) *httptest.ResponseRecorder {
 				raw, _ := json.Marshal(payload)
 				r := httptest.NewRequest(http.MethodPost, "/", nil)
@@ -160,23 +195,153 @@ func TestVelaAdaptivePlaybackPaths(t *testing.T) {
 				}
 				return
 			}
-			if !requests[len(requests)-1].AdaptiveHLS {
+			if !original && !requests[len(requests)-1].AdaptiveHLS {
 				t.Fatal("HLS request lost opt-in")
 			}
-			if route == "original" && (paths[0]["transport"] != "file" || len(paths) < 2 || paths[1]["id"] != adaptivePathID || paths[1]["adaptive"] != true || !requests[1].PrepareOnly) {
-				t.Fatalf("original did not retain a separate adaptive master: %+v", paths)
+			// The original plays at once; the adaptive master is offered on demand
+			// and starts only when a switch or the server's handoff needs it.
+			onDemand := func(paths []object) {
+				t.Helper()
+				if hlsStarts() != 0 {
+					t.Fatalf("plan started HLS for an unused adaptive path: %+v", requests)
+				}
+				if paths[0]["transport"] != "file" || paths[0]["original"] != true || len(paths) < 2 || paths[1]["id"] != adaptivePathID ||
+					paths[1]["adaptive"] != true || paths[1]["readiness"] != "on-demand" || paths[1]["url"] != nil || paths[1]["timelineOriginSeconds"] != nil {
+					t.Fatalf("original did not offer an on-demand adaptive master: %+v", paths)
+				}
 			}
-			if route == "original_auto" || route == "original_stall" {
-				if !strings.Contains(initial.Body.String(), `"serverHandoff":"pending"`) {
+			if route == "original_no_hls" {
+				why, _ := paths[len(paths)-1]["adaptiveUnavailable"].(object)
+				if len(requests) != 1 || len(paths) != 2 || paths[1]["id"] != adaptivePathID || paths[1]["readiness"] != "unavailable" ||
+					paths[1]["url"] != nil || why["reason"] != "hls_unavailable" || s.plan["serverHandoff"] != nil {
+					t.Fatalf("original without HLS: %+v, %+v", requests, paths)
+				}
+				return
+			}
+			generations := func() object {
+				s.mu.Lock()
+				defer s.mu.Unlock()
+				return object{"sourceGeneration": s.source, "seekGeneration": s.seek}
+			}
+			command := func(payload object) {
+				for k, v := range generations() {
+					payload[k] = v
+				}
+				call(i.command, payload)
+			}
+			if gateReason != "" || gateErr != nil {
+				adaptive := paths[1]
+				why, _ := adaptive["adaptiveUnavailable"].(object)
+				want, readiness := gateReason, "on-demand"
+				if gateErr != nil {
+					want, readiness = "hls_unavailable", "unavailable"
+				}
+				if hlsStarts() != 0 || gateCalls != 1 || adaptive["id"] != adaptivePathID || adaptive["readiness"] != readiness || adaptive["url"] != nil ||
+					adaptive["adaptive"] != nil || why["reason"] != want || why["message"] == "" {
+					t.Fatalf("known unavailable adaptive offer: %d starts, %+v", hlsStarts(), adaptive)
+				}
+				if route == "original_gate_recovers" {
+					// A passing failure keeps the last answer; the next answer restores the offer and the handoff.
+					gateErr = errors.New("temporary")
+					command(object{"kind": "switch", "pathId": "primary"})
+					if adaptive = assertPaths()[1]; gateCalls != 2 || adaptive["readiness"] != "unavailable" {
+						t.Fatalf("passing failure: %d calls, %+v", gateCalls, adaptive)
+					}
+					gateErr = nil
+					command(object{"kind": "switch", "pathId": "primary"})
+					if adaptive = assertPaths()[1]; gateCalls != 3 || adaptive["readiness"] != "on-demand" || adaptive["adaptive"] != true || adaptive["adaptiveUnavailable"] != nil {
+						t.Fatalf("recovered check did not restore the offer: %d calls, %+v", gateCalls, adaptive)
+					}
+					observation := generations()
+					observation["sequence"], observation["positionSeconds"], observation["state"], observation["selectedPathId"] = 1, 300, "buffering", "primary"
+					observation["error"] = object{"class": "transient", "message": "Core startup made no byte, packet or PCM progress for 8 seconds"}
+					call(i.observe, observation)
+					if path := selectedPlaybackPath(s.plan, assertPaths()); path["id"] != adaptivePathID || path["readiness"] != "ready" || s.plan["serverHandoff"] != "completed" {
+						t.Fatalf("recovered offer did not hand off: %+v, %s", path, s.plan["serverHandoff"])
+					}
+					gateErr = context.Canceled
+					command(object{"kind": "switch", "pathId": "primary"})
+					if adaptive = assertPaths()[1]; gateCalls != 4 || adaptive["readiness"] != "on-demand" || adaptive["adaptive"] != true {
+						t.Fatalf("passing failure withdrew the offer: %d calls, %+v", gateCalls, adaptive)
+					}
+				}
+				if route != "original_hdr" {
+					return
+				}
+				// A seek keeps the reason; the server's handoff re-encodes and still serves the offer.
+				call(i.command, object{"kind": "seek", "positionSeconds": 240, "sourceGeneration": 1, "seekGeneration": 1})
+				adaptive = assertPaths()[1]
+				why, _ = adaptive["adaptiveUnavailable"].(object)
+				if hlsStarts() != 0 || adaptive["adaptive"] != nil || why["reason"] != want || s.plan["serverHandoff"] != "pending" {
+					t.Fatalf("seek lost the known reason: %+v, %s", adaptive, s.plan["serverHandoff"])
+				}
+				call(i.observe, object{"sourceGeneration": 1, "seekGeneration": 2, "sequence": 1, "positionSeconds": 257, "state": "buffering", "selectedPathId": "primary",
+					"error": object{"class": "transient", "message": "Core startup made no byte, packet or PCM progress for 8 seconds"}})
+				req := requests[len(requests)-1]
+				path := selectedPlaybackPath(s.plan, assertPaths())
+				if hlsStarts() != 1 || !req.ReencodeVideo || req.Position != 257*time.Second || path["id"] != adaptivePathID || path["readiness"] != "ready" ||
+					path["timelineOriginSeconds"] != float64(257) || s.plan["serverHandoff"] != "completed" || s.source != 2 || s.seek != 3 {
+					t.Fatalf("handoff from a known single-variant offer: %+v, %+v, %d/%d", req, path, s.source, s.seek)
+				}
+				// Returning to the original asks again: the decisions may have changed.
+				gateReason = ""
+				call(i.command, object{"kind": "switch", "pathId": "primary", "sourceGeneration": 2, "seekGeneration": 3})
+				adaptive = assertPaths()[1]
+				if gateCalls != 2 || adaptive["readiness"] != "on-demand" || adaptive["adaptive"] != true || adaptive["adaptiveUnavailable"] != nil {
+					t.Fatalf("switch back to the original kept a stale reason: %d calls, %+v", gateCalls, adaptive)
+				}
+				// A track change on a fixed rung asks again: a burned subtitle can end a video copy.
+				i.host.Sessions = brokersessions.BindSurface(adaptiveTrackSessions{gate}, "vela")
+				s.mu.Lock()
+				s.qualityRungs = map[string]string{"quality-720p": "720p"}
+				s.plan["paths"] = append(s.plan["paths"].([]object), object{"id": "quality-720p", "kind": "transcode", "transport": "hls", "readiness": "ready", "url": "/sessions/media/session/grant/720p/index.m3u8"})
+				s.plan["selectedPathId"] = "quality-720p"
+				s.plan["audioTracks"] = []object{{"id": "1"}, {"id": "2"}}
+				s.mu.Unlock()
+				gateReason = "local_video_copy"
+				command(object{"kind": "tracks", "audioTrackId": "2"})
+				adaptive = assertPaths()[1]
+				why, _ = adaptive["adaptiveUnavailable"].(object)
+				if gateCalls != 3 || s.plan["selectedPathId"] != "quality-720p" || adaptive["readiness"] != "on-demand" || adaptive["adaptive"] != nil || why["reason"] != "local_video_copy" {
+					t.Fatalf("track change kept a stale offer: %d calls, %+v", gateCalls, adaptive)
+				}
+				return
+			}
+			if original {
+				onDemand(paths)
+			}
+			if route == "original_switch" {
+				call(i.command, object{"kind": "switch", "pathId": adaptivePathID, "atSeconds": 120, "sourceGeneration": 1, "seekGeneration": 1})
+				req := requests[len(requests)-1]
+				path := selectedPlaybackPath(s.plan, assertPaths())
+				if hlsStarts() != 1 || !req.AdaptiveHLS || req.PrepareOnly || req.ReencodeVideo || req.Position != 120*time.Second ||
+					path["id"] != adaptivePathID || path["readiness"] != "ready" || path["url"] != "/sessions/media/session/grant/master.m3u8" ||
+					path["timelineOriginSeconds"] != float64(120) || len(path["qualities"].([]object)) != 3 || s.source != 2 || s.seek != 2 {
+					t.Fatalf("switch to the on-demand adaptive path: %+v, %+v, %d/%d", req, path, s.source, s.seek)
+				}
+				return
+			}
+			generation := 1
+			if route == "original_version" {
+				call(i.command, object{"kind": "version", "versionId": "other", "positionSeconds": 200, "sourceGeneration": 1, "seekGeneration": 1})
+				generation = 2
+				paths = assertPaths()
+				onDemand(paths)
+				if s.source != 2 || s.seek != 2 || len(requests) != 2 || requests[1].Format != frontend.StreamDirect {
+					t.Fatalf("version change: %+v, %d/%d", requests, s.source, s.seek)
+				}
+			}
+			if route == "original_auto" || route == "original_stall" || route == "original_version" {
+				if !strings.Contains(initial.Body.String(), `"serverHandoff":"pending"`) || s.plan["serverHandoff"] != "pending" {
 					t.Fatal("original did not signal that a handoff was armed")
 				}
-				observation := object{"sourceGeneration": 1, "seekGeneration": 1, "sequence": 1,
+				observation := object{"sourceGeneration": generation, "seekGeneration": generation, "sequence": 1,
 					"positionSeconds": 257, "state": "buffering", "selectedPathId": paths[0]["id"]}
-				if route == "original_stall" {
+				if route == "original_stall" || route == "original_version" {
 					observation["error"] = object{"class": "transient", "message": "Core startup made no byte, packet or PCM progress for 8 seconds"}
 				} else {
 					call(i.observe, observation)
-					if len(requests) != 2 {
+					if hlsStarts() != 0 {
 						t.Fatal("one buffering observation switched away from direct play")
 					}
 					s.mu.Lock()
@@ -192,7 +357,7 @@ func TestVelaAdaptivePlaybackPaths(t *testing.T) {
 					s.mu.Unlock()
 					observation["sequence"] = 2
 					call(i.observe, observation)
-					if len(requests) != 2 {
+					if hlsStarts() != 0 {
 						t.Fatal("server estimate overrode fresh client throughput")
 					}
 					s.mu.Lock()
@@ -203,13 +368,14 @@ func TestVelaAdaptivePlaybackPaths(t *testing.T) {
 				call(i.observe, observation)
 				req := requests[len(requests)-1]
 				path := selectedPlaybackPath(s.plan, assertPaths())
-				if !req.ReencodeVideo || req.AdaptiveMaxBitrate != 0 || req.Position != 257*time.Second ||
-					path["id"] != adaptivePathID || path["url"] != "/sessions/media/session/grant/master.m3u8?start=low" ||
-					len(path["qualities"].([]object)) != 3 || s.plan["serverHandoff"] != "completed" ||
-					s.source != 2 || s.seek != 2 {
+				if hlsStarts() != 1 || req.Format != frontend.StreamHLS || !req.AdaptiveHLS || req.PrepareOnly ||
+					!req.ReencodeVideo || req.AdaptiveMaxBitrate != 0 || req.Position != 257*time.Second ||
+					path["id"] != adaptivePathID || path["readiness"] != "ready" || path["url"] != "/sessions/media/session/grant/master.m3u8?start=low" ||
+					path["timelineOriginSeconds"] != float64(257) || len(path["qualities"].([]object)) != 3 || s.plan["serverHandoff"] != "completed" ||
+					s.source != uint64(generation+1) || s.seek != uint64(generation+1) {
 					t.Fatalf("automatic adaptive handoff: %+v, %s, %d/%d", req, s.plan["selectedPathId"], s.source, s.seek)
 				}
-				call(i.command, object{"kind": "switch", "pathId": "primary", "sourceGeneration": 2, "seekGeneration": 2})
+				call(i.command, object{"kind": "switch", "pathId": "primary", "sourceGeneration": generation + 1, "seekGeneration": generation + 1})
 				for _, path := range assertPaths() {
 					if path["id"] == adaptivePathID && (path["adaptive"] != true || path["readiness"] != "on-demand") {
 						t.Fatalf("returning to primary lost the Automatic offer: %+v", path)
@@ -267,4 +433,32 @@ func TestVelaAdaptivePlaybackPaths(t *testing.T) {
 			}
 		})
 	}
+}
+
+// adaptiveGateSessions answers the broker's decision-only adaptive check.
+type adaptiveGateSessions struct {
+	sessionFake
+	reason *string
+	err    *error
+	calls  *int
+}
+
+func (s adaptiveGateSessions) AdaptiveHLSUnavailable(context.Context, frontend.SessionAccess, string) (string, error) {
+	*s.calls++
+	return *s.reason, *s.err
+}
+
+type adaptiveTrackSessions struct{ adaptiveGateSessions }
+
+func (adaptiveTrackSessions) StreamDecision(context.Context, frontend.SessionAccess, string) (core.Decision, error) {
+	return core.Decision{Kind: core.DecisionTranscode}, nil
+}
+
+// adaptiveVersionSessions switches to another release that also plays as the original.
+type adaptiveVersionSessions struct{ adaptiveGateSessions }
+
+func (s adaptiveVersionSessions) SwitchVersion(ctx context.Context, _ frontend.SessionAccess, _, _ string, _ time.Duration) (frontend.PlayPlan, error) {
+	plan, err := s.Plan(ctx, frontend.PlanRequest{})
+	plan.ETag = "other"
+	return plan, err
 }

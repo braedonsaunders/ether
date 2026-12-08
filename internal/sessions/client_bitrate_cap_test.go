@@ -17,8 +17,12 @@ import (
 // encoder start, so planning can be shown to start none.
 type capTranscoder struct {
 	*fakeMediaTranscoder
-	starts int
+	starts  int
+	last    core.HLSRequest
+	support transcode.QualitySupport
 }
+
+func (t *capTranscoder) QualitySupport() transcode.QualitySupport { return t.support }
 
 func (*capTranscoder) ProactiveFallbackAvailable() bool { return true }
 func (t *capTranscoder) Decide(info core.MediaInfo, caps core.ClientCaps, opts core.DecideOptions) core.Decision {
@@ -26,6 +30,7 @@ func (t *capTranscoder) Decide(info core.MediaInfo, caps core.ClientCaps, opts c
 }
 func (t *capTranscoder) StartHLS(ctx context.Context, r core.HLSRequest) (core.HLSSession, error) {
 	t.starts++
+	t.last = r
 	return t.fakeMediaTranscoder.StartHLS(ctx, r)
 }
 

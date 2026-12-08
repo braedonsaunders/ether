@@ -60,8 +60,13 @@ func (i *instance) refreshOutput(ctx context.Context, id string, s *playSession)
 		masterURL, query, _ := strings.Cut(url, "?")
 		master := hls && strings.HasSuffix(masterURL, "/master.m3u8")
 		if s.client.Features.AdaptiveHLS && hls && path["id"] == adaptivePathID && path["readiness"] == "on-demand" && url == "" {
-			path["adaptive"] = true
-			delete(path, "adaptiveUnavailable")
+			if s.adaptiveUnavailable != "" {
+				delete(path, "adaptive")
+				setAdaptiveUnavailable(path, s.adaptiveUnavailable, s.accessDevice.Language)
+			} else {
+				path["adaptive"] = true
+				delete(path, "adaptiveUnavailable")
+			}
 			continue
 		}
 		handoff := master && path["id"] == adaptivePathID && s.plan["selectedPathId"] == adaptivePathID && s.plan["serverHandoff"] == "completed"

@@ -452,23 +452,17 @@ func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id s
 			request.AdaptiveMaxKbps = stricterLimit(hardCap, max(1, req.AdaptiveMaxBitrate/1000))
 		}
 		request.LazyStart, request.Continuous, request.QualityRungs = true, true, true
+		base, variants, limits, unavailable := b.adaptiveSet(ps, s, dec, request.AdaptiveMaxKbps)
 		switch {
-		case s.allowTranscoding != nil && !*s.allowTranscoding || b.videoOff(s.caps):
-			request.AdaptiveUnavailable = "transcoding_disabled"
-		case prefersVelaLocalCopy(s, dec, request.AdaptiveMaxKbps):
-			request.AdaptiveUnavailable = "local_video_copy"
+		case unavailable == "local_video_copy":
+			request.AdaptiveUnavailable = unavailable
 			if err := b.addVelaQualityRungs(ctx, &request, s, viewer); err != nil {
 				return "", err
 			}
+		case unavailable != "":
+			request.AdaptiveUnavailable = unavailable
 		default:
-			base := b.adaptiveVideoDecision(ps, s, dec)
-			base, shared := transcode.AdaptiveAudio(ps.Info, base, s.caps)
-			if !shared || !profileDeliveryAllowed(s.caps.Profiles, base, ps.Info, "hls") {
-				request.AdaptiveUnavailable = "shared_audio_unavailable"
-				break
-			}
 			request.Decision = base
-			variants, limits := b.qualityVariants(ps.Info, base, s, s.caps, request.AdaptiveMaxKbps, true)
 			if len(variants) == 0 && s.public.Protocol == "vela" && req.AdaptiveMaxBitrate > 0 && request.AdaptiveMaxKbps != hardCap {
 				// A client bandwidth estimate can fall below the encoder floor.
 				// Find the lowest rendition that still fits every policy cap.
@@ -484,13 +478,7 @@ func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id s
 			}
 			if len(variants) == 0 {
 				request.Decision = dec
-				request.AdaptiveUnavailable = "no_compatible_rungs"
-				for _, limit := range limits {
-					if limit.Reason == "encoder_hevc_unavailable" || limit.Reason == "dynamic_range_unavailable" {
-						request.AdaptiveUnavailable = limit.Reason
-						break
-					}
-				}
+				request.AdaptiveUnavailable = noAdaptiveRungs(limits)
 				break
 			}
 			for _, variant := range variants {

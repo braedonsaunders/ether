@@ -955,6 +955,16 @@ func (s surface) QualityLimitations(ctx context.Context, a frontend.SessionAcces
 	return q.QualityLimitations(ctx, a, id)
 }
 
+func (s surface) AdaptiveHLSUnavailable(ctx context.Context, a frontend.SessionAccess, id string) (string, error) {
+	q, ok := s.broker.(interface {
+		AdaptiveHLSUnavailable(context.Context, frontend.SessionAccess, string) (string, error)
+	})
+	if !ok || a.Protocol != s.protocol {
+		return "", core.ErrNotAvailable
+	}
+	return q.AdaptiveHLSUnavailable(ctx, a, id)
+}
+
 func (s surface) LiveWindow(ctx context.Context, id string) (frontend.LiveWindow, error) {
 	if reader, ok := s.broker.(frontend.LiveWindowReader); ok {
 		return reader.LiveWindow(ctx, id)
