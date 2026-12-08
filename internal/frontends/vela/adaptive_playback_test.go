@@ -104,6 +104,10 @@ func TestVelaAdaptivePlaybackPaths(t *testing.T) {
 			if original {
 				i.host.Sessions = brokersessions.BindSurface(gate, "vela")
 			}
+			if route == "original_hdr" {
+				// Track changes need the session's stream decision.
+				i.host.Sessions = brokersessions.BindSurface(adaptiveTrackSessions{gate}, "vela")
+			}
 			if route == "original_version" {
 				i.host.Sessions = brokersessions.BindSurface(adaptiveVersionSessions{gate}, "vela")
 				i.host.Editions = &versionsEditionsFake{}
@@ -291,7 +295,6 @@ func TestVelaAdaptivePlaybackPaths(t *testing.T) {
 					t.Fatalf("switch back to the original kept a stale reason: %d calls, %+v", gateCalls, adaptive)
 				}
 				// A track change on a fixed rung asks again: a burned subtitle can end a video copy.
-				i.host.Sessions = brokersessions.BindSurface(adaptiveTrackSessions{gate}, "vela")
 				s.mu.Lock()
 				s.qualityRungs = map[string]string{"quality-720p": "720p"}
 				s.plan["paths"] = append(s.plan["paths"].([]object), object{"id": "quality-720p", "kind": "transcode", "transport": "hls", "readiness": "ready", "url": "/sessions/media/session/grant/720p/index.m3u8"})
