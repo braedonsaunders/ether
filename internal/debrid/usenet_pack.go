@@ -40,7 +40,7 @@ func (x *Indexer) episodeNZB(ctx context.Context, r core.Release, data []byte) (
 		}
 		data = named
 	}
-	return EpisodeNZB(data, r.Target)
+	return PackEpisodeNZB(data, r)
 }
 
 func hasUnnamedFiles(data []byte) bool {
@@ -92,6 +92,24 @@ func coreTrackToNZB(t *core.TrackHint) *nzb.TrackHint {
 		Number: t.Number,
 		Title:  strings.TrimSpace(t.Title),
 	}
+}
+
+// PackEpisodeNZB narrows the NZB of a Usenet episode pack to the release's
+// target episode. A season pack always narrows. A range pack (S01E59-E70)
+// narrows too, unless it has at most one playable unit (a single combined
+// file such as S01E01E02.mkv, or one archive set): that unit is the only
+// thing to play for every episode the name covers, so it stays whole.
+func PackEpisodeNZB(data []byte, r core.Release) ([]byte, error) {
+	if !r.Info.FullSeason {
+		doc, err := nzb.Parse(data)
+		if err != nil {
+			return nil, err
+		}
+		if len(packUnits(doc)) <= 1 {
+			return data, nil
+		}
+	}
+	return EpisodeNZB(data, r.Target)
 }
 
 // EpisodeNZB narrows the NZB of a Usenet season pack to the files of the

@@ -3757,10 +3757,10 @@ func withTarget(rel core.Release, sreq core.SearchRequest) core.Release {
 	}
 	aliases := core.EpisodeAliases(sreq)
 	alternate := targetSeason != sreq.Season || targetEpisode != sreq.Episode
-	// A Usenet season pack is narrowed to the episode's files when its NZB
+	// A Usenet season or range pack is narrowed to the episode's files when its NZB
 	// is fetched; other non-torrent releases need no target unless aliases
 	// apply at open-time file verification.
-	if !alternate && len(aliases) == 0 && rel.Target == nil && rel.Protocol != core.ProtocolTorrent && !(rel.Protocol == core.ProtocolUsenet && rel.Info.FullSeason) {
+	if !alternate && len(aliases) == 0 && rel.Target == nil && rel.Protocol != core.ProtocolTorrent && !rel.UsenetEpisodePack() {
 		return rel
 	}
 	if rel.Target != nil {
@@ -3806,7 +3806,7 @@ func withTarget(rel core.Release, sreq core.SearchRequest) core.Release {
 	if sreq.Season == 0 {
 		target.ShowTitles, target.SpecialTitles = specialShowTitles(sreq), sreq.SpecialTitles
 	}
-	if rel.Info.FullSeason {
+	if rel.Info.FullSeason || rel.UsenetEpisodePack() {
 		target.PackID = rel.ID
 		rel.ID = core.TargetReleaseID(rel.ID, target)
 	}

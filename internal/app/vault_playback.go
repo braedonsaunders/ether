@@ -142,12 +142,15 @@ func (a *App) openVaultResolution(ctx context.Context, res *core.Resolution) (sr
 	}
 	copyRec.NZB = &doc
 	var target []byte
-	if len(res.NZB) == 0 && r.Info.FullSeason && r.Target != nil && r.Target.Episode > 0 {
+	if len(res.NZB) == 0 && r.UsenetEpisodePack() && r.Target != nil && r.Target.Episode > 0 {
 		// A record-only resume has no resolver payload. Recreate the same
 		// episode selection as FetchNZB so subsequent warmers see its slots.
-		target, err = debrid.EpisodeNZB(rec.XML, r.Target)
+		target, err = debrid.PackEpisodeNZB(rec.XML, r)
 		if err != nil {
 			return nil, err
+		}
+		if bytes.Equal(target, rec.XML) {
+			target = nil // a pack with one playable unit stays whole
 		}
 	} else if !bytes.Equal(res.NZB, rec.XML) {
 		target = res.NZB
@@ -225,10 +228,13 @@ func (a *App) openVaultedForProbe(ctx context.Context, r core.Release) (core.Med
 	}
 	copyRec.NZB = &doc
 	var target []byte
-	if r.Info.FullSeason && r.Target != nil && r.Target.Episode > 0 {
-		target, err = debrid.EpisodeNZB(rec.XML, r.Target)
+	if r.UsenetEpisodePack() && r.Target != nil && r.Target.Episode > 0 {
+		target, err = debrid.PackEpisodeNZB(rec.XML, r)
 		if err != nil {
 			return nil, nil, err
+		}
+		if bytes.Equal(target, rec.XML) {
+			target = nil // a pack with one playable unit stays whole
 		}
 	}
 	bgCtx := ctx

@@ -78,7 +78,7 @@ func TestEpisodeNZBNamesObfuscatedPackFirst(t *testing.T) {
 	obf := []byte("<nzb>" + big("&quot;q01X9k3Pq9LmZr7Tb2Wc8Hn4Jd&quot; yEnc (1/1)", 1) + big("&quot;q02X9k3Pq9LmZr7Tb2Wc8Hn4Jd&quot; yEnc (1/1)", 2) + "</nzb>")
 	named := []byte("<nzb>" + big("&quot;Show.S01E01.mkv&quot; yEnc (1/1)", 1) + big("&quot;Show.S01E02.mkv&quot; yEnc (1/1)", 2) + "</nzb>")
 	x := &Indexer{packNamer: fakeNamer{named}}
-	out, err := x.episodeNZB(context.Background(), core.Release{ID: "r", Target: &core.ReleaseTarget{Season: 1, Episode: 2}}, obf)
+	out, err := x.episodeNZB(context.Background(), core.Release{ID: "r", Info: core.ReleaseInfo{FullSeason: true}, Target: &core.ReleaseTarget{Season: 1, Episode: 2}}, obf)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -87,7 +87,7 @@ func TestEpisodeNZBNamesObfuscatedPackFirst(t *testing.T) {
 		t.Fatalf("files = %+v", doc.Files)
 	}
 	// Without a namer the obfuscated pack cannot be narrowed.
-	if _, err := (&Indexer{}).episodeNZB(context.Background(), core.Release{Target: &core.ReleaseTarget{Season: 1, Episode: 2}}, obf); err == nil {
+	if _, err := (&Indexer{}).episodeNZB(context.Background(), core.Release{Info: core.ReleaseInfo{FullSeason: true}, Target: &core.ReleaseTarget{Season: 1, Episode: 2}}, obf); err == nil {
 		t.Fatal("expected error")
 	}
 }
@@ -385,5 +385,90 @@ func TestIndexerFetchNZBExactFileIndexNamesObfuscatedFile(t *testing.T) {
 	parsed, err := nzb.Parse(out)
 	if err != nil || len(parsed.Files) != 1 || parsed.Files[0].Name != "01 - Hidden.flac" {
 		t.Fatalf("parsed = %+v, err=%v", parsed, err)
+	}
+}
+
+// sizedPackNZB builds an NZB from name/size pairs (the subject carries the name).
+func sizedPackNZB(files map[string]int, order []string) []byte {
+	var b strings.Builder
+	b.WriteString(`<nzb>`)
+	for i, name := range order {
+		fmt.Fprintf(&b, `<file poster="p" date="1" subject="&quot;%s&quot; yEnc (1/1)"><groups><group>a.b</group></groups><segments><segment bytes="%d" number="1">id%d@x</segment></segments></file>`, name, files[name], i)
+	}
+	b.WriteString(`</nzb>`)
+	return []byte(b.String())
+}
+
+func TestPackEpisodeNZBRangePackKeepsOnlyWantedEpisode(t *testing.T) {
+	const base = "Hunter.x.Hunter.2011.S01E%d.1080p.BluRay.Opus.2.0.x264-CUMiSYUM"
+	sizes := map[string]int{}
+	var order []string
+	for e := 59; e <= 70; e++ {
+		name := fmt.Sprintf(base, e) + ".mkv"
+		sizes[name] = 1_000_000
+		if e == 64 {
+			sizes[name] = 1_565_882
+		}
+		order = append(order, name)
+	}
+	par := "Hunter.x.Hunter.2011.S01E59-E70.1080p.BluRay.Opus.2.0.x264-CUMiSYUM.vol-01.par2"
+	sizes[par] = 1000
+	order = append(order, par)
+	data := sizedPackNZB(sizes, order)
+
+	rel := core.Release{
+		Info:   core.ReleaseInfo{Episodes: []int{59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70}},
+		Target: &core.ReleaseTarget{Season: 1, Episode: 60},
+	}
+	out, err := PackEpisodeNZB(data, rel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc, err := nzb.Parse(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var videos []string
+	for _, f := range doc.Files {
+		if f.Info.Kind == nzb.KindVideo {
+			videos = append(videos, f.Name)
+		}
+	}
+	if len(videos) != 1 || videos[0] != fmt.Sprintf(base, 60)+".mkv" {
+		t.Fatalf("videos = %v", videos)
+	}
+}
+
+func TestPackEpisodeNZBSinglePlayableUnitStaysWhole(t *testing.T) {
+	rel := func(e int) core.Release {
+		return core.Release{
+			Info:   core.ReleaseInfo{Episodes: []int{1, 2}},
+			Target: &core.ReleaseTarget{Season: 1, Episode: e},
+		}
+	}
+	for name, data := range map[string][]byte{
+		"named": packNZB(
+			`&quot;Show.S01E01E02.1080p.mkv&quot; yEnc (1/1)`,
+			`&quot;Show.S01E01E02.1080p.par2&quot; yEnc (1/1)`,
+		),
+		"obfuscated": packNZB(`&quot;••••••••&quot; yEnc (1/1)`),
+	} {
+		for _, e := range []int{1, 2} {
+			out, err := PackEpisodeNZB(data, rel(e))
+			if err != nil {
+				t.Fatalf("%s E%d: %v", name, e, err)
+			}
+			if string(out) != string(data) {
+				t.Fatalf("%s E%d: NZB was narrowed", name, e)
+			}
+		}
+	}
+}
+
+func TestPackEpisodeNZBSeasonPackMissingEpisode(t *testing.T) {
+	data := packNZB(`&quot;Ted.Lasso.S03E01.1080p.mkv&quot; yEnc (1/1)`)
+	rel := core.Release{Info: core.ReleaseInfo{FullSeason: true}, Target: &core.ReleaseTarget{Season: 3, Episode: 5}}
+	if _, err := PackEpisodeNZB(data, rel); !errors.Is(err, core.ErrNotAvailable) {
+		t.Fatalf("err = %v, want ErrNotAvailable", err)
 	}
 }

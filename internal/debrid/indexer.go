@@ -712,8 +712,8 @@ func (x *Indexer) FetchNZB(ctx context.Context, r core.Release) ([]byte, error) 
 				return nil, err
 			}
 		}
-		if r.Info.FullSeason {
-			// A Usenet season pack plays as its wanted episode's files only.
+		if r.UsenetEpisodePack() {
+			// A Usenet season or range pack plays as its wanted episode's files only.
 			return x.episodeNZB(ctx, r, data)
 		}
 		if r.Target.AllowNonVideo && (r.Target.FileIndex != nil || r.Target.ExactFile != "" ||

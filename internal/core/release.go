@@ -220,6 +220,14 @@ func (r Release) KnownFileCount() int {
 	return max(r.FileCount, len(r.TorrentFiles))
 }
 
+// UsenetEpisodePack reports whether r is a Usenet release that carries more
+// than one episode: a season pack or a range such as S01E59-E70. Such an NZB
+// holds one file set per episode, so playback must narrow it to the wanted
+// episode's files; without that the stream engine plays the biggest file.
+func (r Release) UsenetEpisodePack() bool {
+	return r.Protocol == ProtocolUsenet && (r.Info.FullSeason || len(r.Info.Episodes) > 1)
+}
+
 // PreFetchContentIDPrefix namespaces Usenet pre-fetch content identities
 // ("pre:<sizeBucket>|<poster>|<uploadDay>").
 const PreFetchContentIDPrefix = "pre:"
