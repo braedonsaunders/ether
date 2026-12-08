@@ -517,10 +517,7 @@ func (c *decodeProbeCache) probe(k decodeKey) (bool, string) {
 			args = append(args, "-hwaccel_device", k.device)
 		}
 	}
-	download := "nv12"
-	if pixel == "yuv420p10le" {
-		download = "p010le"
-	}
+	download := hwDownloadFormat(k)
 	// hwdownload requires actual hardware frames: a successful software fallback
 	// into the null muxer alone would otherwise falsely report support.
 	args = append(args, "-i", sample, "-frames:v", "2", "-an", "-vf", "hwdownload,format="+download, "-f", "null", "-")
@@ -538,6 +535,15 @@ func (c *decodeProbeCache) probe(k decodeKey) (bool, string) {
 		}
 	}
 	return false, decodeFailurePrefix + detail
+}
+
+// hwDownloadFormat is the system-memory format the decode probe downloads
+// a source's hardware frames to.
+func hwDownloadFormat(k decodeKey) string {
+	if _, pixel, _ := decodeSample(k); pixel == "yuv420p10le" {
+		return "p010le"
+	}
+	return "nv12"
 }
 
 func decodeInitFailure(stderr string, spec runSpec) bool {

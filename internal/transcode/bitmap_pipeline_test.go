@@ -79,7 +79,13 @@ func TestBitmapHDRHardwareRoutes(t *testing.T) {
 			s.Decision.Container = ContainerFMP4
 			delete(s.Features.filters, tc.mapper)
 			mustContain(t, buildArgs(s), "tonemapx=tonemap=hable")
-			mustNotContain(t, buildArgs(s), tc.mapper+"=", "-hwaccel_output_format")
+			mustNotContain(t, buildArgs(s), tc.mapper+"=")
+			if tc.accel == AccelQSV {
+				// Software filters receive downloaded QSV frames.
+				mustContain(t, buildArgs(s), "-hwaccel qsv -hwaccel_output_format qsv", "[0:0]hwdownload,format=p010le,")
+			} else {
+				mustNotContain(t, buildArgs(s), "-hwaccel_output_format")
+			}
 			// RPU reshaping stays on the validated CPU path, even if all hardware
 			// filters exist.
 			s.Features.filters[tc.mapper] = true

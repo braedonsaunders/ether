@@ -169,10 +169,13 @@ func (s *Session) retryQSVLocked(r *run) bool {
 }
 
 // qsvSoftwareFilterInput selects the proven Intel decoder when the video
-// filter chain consumes system-memory frames.
-func qsvSoftwareFilterInput(route string) []string {
+// filter chain consumes system-memory frames. The returned filters must head
+// that chain. Without -hwaccel_output_format, FFmpeg 7 and later still output
+// QSV surfaces, which no software filter accepts. Decode to surfaces and
+// download them in format, as the decode probe does.
+func qsvSoftwareFilterInput(route, format string) (input, download []string) {
 	if route == "d3d11va" {
-		return []string{"-init_hw_device", intelD3D11Device, "-hwaccel", "d3d11va", "-hwaccel_device", "dx"}
+		return []string{"-init_hw_device", intelD3D11Device, "-hwaccel", "d3d11va", "-hwaccel_device", "dx"}, nil
 	}
-	return []string{"-hwaccel", "qsv"}
+	return []string{"-hwaccel", "qsv", "-hwaccel_output_format", "qsv"}, []string{"hwdownload", "format=" + format}
 }

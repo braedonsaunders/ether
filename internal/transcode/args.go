@@ -1847,7 +1847,9 @@ func planFilterChain(s runSpec, v *core.StreamInfo, pic picturePlan, accel strin
 	case accel == AccelNVENC && decodeOK:
 		inputArgs = append(inputArgs, "-hwaccel", "cuda")
 	case accel == AccelQSV && s.Features.hwaccels["qsv"] && decodeOK:
-		inputArgs = append(inputArgs, qsvSoftwareFilterInput(s.gpuDecodeRoute(v))...)
+		input, download := qsvSoftwareFilterInput(s.gpuDecodeRoute(v), hwDownloadFormat(sourceDecodeKey(s.Accel, v)))
+		inputArgs = append(inputArgs, input...)
+		chain = append(chain, download...)
 	case accel == AccelAMF && decodeOK:
 		route := s.gpuDecodeRoute(v)
 		inputArgs = append(inputArgs, "-hwaccel", route)

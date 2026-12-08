@@ -291,12 +291,17 @@ func (c *vaapiSpeedCache) benchmark(ctx context.Context, key vaapiSpeedKey, meth
 	cpuChain := cpuFilter + ",format=" + pixel + ",hwupload"
 	swDecode := false
 	var alternateCPU []string
+	cpuDownload := ""
 	if m.hw.Name == AccelQSV {
 		cpuInput = nil
 		swDecode = true
 		if cache, ok := m.feat.decode.(*decodeProbeCache); ok && cache.supports(m.hw, &main10DecodeSample) {
 			route := cache.route(m.hw, &main10DecodeSample)
-			cpuInput = qsvSoftwareFilterInput(route)
+			var download []string
+			cpuInput, download = qsvSoftwareFilterInput(route, hwDownloadFormat(sourceDecodeKey(m.hw, &main10DecodeSample)))
+			if len(download) > 0 {
+				cpuDownload = strings.Join(download, ",") + ","
+			}
 			swDecode = false
 			if route == "d3d11va" {
 				// On older Intel drivers the download can cost more than
@@ -309,7 +314,7 @@ func (c *vaapiSpeedCache) benchmark(ctx context.Context, key vaapiSpeedKey, meth
 		}
 		cpuChain = cpuFilter + ",format=" + pixel
 	}
-	cpu, err := measure(cpuInput, cpuChain, true)
+	cpu, err := measure(cpuInput, cpuDownload+cpuChain, true)
 	if alternateCPU != nil {
 		if alternate, alternateErr := measure(alternateCPU, cpuChain, true); alternate > cpu && alternateErr == nil {
 			cpu, err, swDecode = alternate, nil, true

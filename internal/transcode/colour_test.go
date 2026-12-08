@@ -134,11 +134,11 @@ func TestQSVHDRToneMapUsesHardwareDecodeAndTonemapx(t *testing.T) {
 	s.Features.filters["tonemapx"] = true
 
 	args := buildArgs(s)
-	mustContain(t, args, "-hwaccel qsv", "-filter_complex_threads", "-c:v h264_qsv")
-	mustNotContain(t, args, "-hwaccel_output_format", "vpp_qsv=", "zscale=", "gbrpf32le")
+	mustContain(t, args, "-hwaccel qsv -hwaccel_output_format qsv", "-filter_complex_threads", "-c:v h264_qsv")
+	mustNotContain(t, args, "vpp_qsv=", "zscale=", "gbrpf32le")
 
 	graph := argValue(args, "-filter_complex")
-	for _, want := range []string{"scale=1920:1080", "format=yuv420p10le", "tonemapx=tonemap=hable:desat=0:t=bt709:m=bt709:p=bt709:format=yuv420p", "format=nv12[vout]"} {
+	for _, want := range []string{"[0:0]hwdownload,format=p010le,scale=1920:1080", "format=yuv420p10le", "tonemapx=tonemap=hable:desat=0:t=bt709:m=bt709:p=bt709:format=yuv420p", "format=nv12[vout]"} {
 		if !strings.Contains(graph, want) {
 			t.Fatalf("graph %q missing %q", graph, want)
 		}

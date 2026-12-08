@@ -123,8 +123,8 @@ func TestQSVHardwareToneMapDolbyVisionProfile5KeepsCPURPU(t *testing.T) {
 	s.Features = qsvHDRTestFeatures(staticQSVToneMapper{m: qsvToneMapVPP})
 
 	args := buildArgs(s)
-	mustContain(t, args, "-hwaccel qsv", "tonemapx=", "apply_dovi=1", "scale=1280:720", "-c:v h264_qsv")
-	mustNotContain(t, args, "-hwaccel_output_format", "vpp_qsv=", "tonemap_opencl=")
+	mustContain(t, args, "-hwaccel qsv -hwaccel_output_format qsv", "[0:0]hwdownload,format=p010le,", "tonemapx=", "apply_dovi=1", "scale=1280:720", "-c:v h264_qsv")
+	mustNotContain(t, args, "vpp_qsv=", "tonemap_opencl=")
 }
 
 func TestQSVToneMapLazyValidationFallbackAndPersistence(t *testing.T) {
@@ -274,8 +274,8 @@ func TestQSVToneMapLazyValidationFallbackAndPersistence(t *testing.T) {
 		s.waitDecode = true
 
 		args := buildArgs(s)
-		mustContain(t, args, "-qsv_device /dev/dri/renderD128", "-hwaccel qsv", "tonemapx=", "scale=1280:720", "-c:v h264_qsv")
-		mustNotContain(t, args, "-hwaccel_output_format", "vpp_qsv=", "tonemap_opencl=")
+		mustContain(t, args, "-qsv_device /dev/dri/renderD128", "-hwaccel qsv -hwaccel_output_format qsv", "[0:0]hwdownload,format=p010le,scale=1280:720,", "tonemapx=", "-c:v h264_qsv")
+		mustNotContain(t, args, "vpp_qsv=", "tonemap_opencl=")
 
 		// Repeated calls must not emit duplicate warning lines.
 		_ = cache.method(hw, f, true)
