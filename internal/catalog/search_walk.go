@@ -41,6 +41,21 @@ type searchHit struct {
 	pop float64
 }
 
+func searchWalkCountQuery(d store.Dialect, adult, fts, like string, ftsArgs []any, denseLimit int) (string, []any) {
+	if d == store.Postgres {
+		q := `SELECT COUNT(*) FROM (` +
+			`(SELECT key FROM catalog_titles WHERE type IN ('movie','show','season','episode')` + adult + ` AND (title ILIKE ? ESCAPE '\' OR original_title ILIKE ? ESCAPE '\') LIMIT ?)` +
+			` UNION ` +
+			`(SELECT key FROM catalog_titles WHERE type IN ('movie','show','season','episode')` + adult + ` AND catalog_titles.key IN (SELECT a.key FROM catalog_alt_titles a WHERE a.title ILIKE ? ESCAPE '\') LIMIT ?)` +
+			` LIMIT ?) AS matches`
+		return q, []any{like, like, denseLimit, like, denseLimit, denseLimit}
+	}
+	args := make([]any, 0, len(ftsArgs)+1)
+	args = append(args, ftsArgs...)
+	args = append(args, denseLimit)
+	return `SELECT COUNT(*) FROM (SELECT 1 FROM catalog_titles WHERE type IN ('movie','show','season','episode')` + adult + ` AND ` + fts + ` LIMIT ?) AS matches`, args
+}
+
 // searchByPopularity returns the keys of the n most popular titles of the
 // four searchable types matching query, most popular first, exactly as the
 // sorted query would choose and order them. ok is false when the walk does
@@ -61,8 +76,9 @@ func (c *Catalog) searchByPopularity(ctx context.Context, query string, n int, u
 	if utf8.RuneCountInString(query) >= 3 && !strings.ContainsAny(query, `%_\`) {
 		// Count matches through the trigram index, up to the threshold.
 		fts, args := c.titleMatch("", query)
+		countQ, countArgs := searchWalkCountQuery(store.DialectOf(c.db), adult, fts, like, args, searchDenseMatches)
 		var count int
-		if err := c.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM (SELECT 1 FROM catalog_titles WHERE type IN ('movie','show','season','episode')`+adult+` AND `+fts+` LIMIT ?) AS matches`, append(args, searchDenseMatches)...).Scan(&count); err != nil {
+		if err := c.db.QueryRowContext(ctx, countQ, countArgs...).Scan(&count); err != nil {
 			return nil, false, err
 		}
 		if count < searchDenseMatches {

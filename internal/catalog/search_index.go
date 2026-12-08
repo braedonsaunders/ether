@@ -141,21 +141,29 @@ CREATE INDEX catalog_titles_type_browse_count ON catalog_titles(type, browsable,
 // titleMatch is the substring match of query against a title's name,
 // original name or one of its alternative titles (romanized and regional
 // names, so "Sousou no Frieren" finds Frieren). alias qualifies the
-// catalogue's columns ("t." or "", meaning catalog_titles itself). On SQLite
-// a query of three or more characters with no LIKE metacharacters is answered from
-// the trigram index (FTS5 uses the index only without an ESCAPE clause);
-// anything else keeps the plain LIKE.
+// catalogue's columns ("t." or "", meaning catalog_titles itself). For queries
+// of three or more characters, SQLite uses its FTS5 trigram tables (when there
+// are no LIKE metacharacters) and PostgreSQL splits the alternatives into a
+// UNION so the planner uses its pg_trgm GIN indexes instead of falling back to
+// a sequential scan under OR EXISTS; anything else keeps the plain LIKE.
 func (c *Catalog) titleMatch(alias, query string) (string, []any) {
+	return titleMatchForDialect(store.DialectOf(c.db), alias, query)
+}
+
+func titleMatchForDialect(d store.Dialect, alias, query string) (string, []any) {
 	if alias == "" {
 		// Qualified, so the alternative-title subquery's key never binds to
 		// its own table.
 		alias = "catalog_titles."
 	}
 	like := "%" + escapeLike(query) + "%"
-	d := store.DialectOf(c.db)
 	if d == store.SQLite && utf8.RuneCountInString(query) >= 3 && !strings.ContainsAny(query, `%_\`) {
 		return alias + `key IN (SELECT rowid FROM catalog_titles_fts WHERE title LIKE ? UNION SELECT rowid FROM catalog_titles_fts WHERE original_title LIKE ?
 			UNION SELECT a.key FROM catalog_alt_titles a WHERE a.rowid IN (SELECT rowid FROM catalog_alt_titles_fts WHERE title LIKE ?))`, []any{like, like, like}
+	}
+	if d == store.Postgres && utf8.RuneCountInString(query) >= 3 {
+		return alias + `key IN (SELECT key FROM catalog_titles WHERE title ILIKE ? ESCAPE '\' OR original_title ILIKE ? ESCAPE '\'
+			UNION SELECT a.key FROM catalog_alt_titles a WHERE a.title ILIKE ? ESCAPE '\')`, []any{like, like, like}
 	}
 	op := store.Like(d)
 	return "(" + alias + "title " + op + ` ? ESCAPE '\' OR ` + alias + "original_title " + op + ` ? ESCAPE '\' OR EXISTS (SELECT 1 FROM catalog_alt_titles a WHERE a.key=` + alias + "key AND a.title " + op + ` ? ESCAPE '\'))`, []any{like, like, like}

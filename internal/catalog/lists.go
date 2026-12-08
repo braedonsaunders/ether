@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
@@ -822,15 +823,6 @@ func (c *Catalog) searchLiteral(ctx context.Context, query, types string, year, 
 			return c.searchCandidates(ctx, keys, unfiltered, partial)
 		}
 	}
-	match, args := c.titleMatch("", query)
-	if bounded {
-		match = "catalog_titles.key IN (" + placeholders(len(keys)) + ") AND " + match
-		keyArgs := make([]any, 0, len(keys)+len(args))
-		for _, key := range keys {
-			keyArgs = append(keyArgs, int64(key))
-		}
-		args = append(keyArgs, args...)
-	}
 	adult := ""
 	if unfiltered {
 		adult = "adult=0 AND "
@@ -849,9 +841,26 @@ func (c *Catalog) searchLiteral(ctx context.Context, query, types string, year, 
 			gateArgs = ga
 		}
 	}
-	q := `SELECT ` + titleCols + ` FROM catalog_titles WHERE ` + adult + `type IN (` + types + `) AND ` + match + gateWhere + ` ORDER BY CASE WHEN ?>0 AND year=? THEN 0 ELSE 1 END, ` + pop + ` DESC LIMIT ?`
-	args = append(args, gateArgs...)
-	args = append(args, year, year, n)
+	var q string
+	var args []any
+	if store.DialectOf(c.db) == store.Postgres && !bounded && utf8.RuneCountInString(query) >= 3 {
+		q, args = searchLiteralPostgresQuery(query, types, adult, pop, gateWhere, gateArgs, year, n)
+	} else {
+		match, matchArgs := c.titleMatch("", query)
+		if bounded {
+			match = "catalog_titles.key IN (" + placeholders(len(keys)) + ") AND " + match
+			keyArgs := make([]any, 0, len(keys)+len(matchArgs))
+			for _, key := range keys {
+				keyArgs = append(keyArgs, int64(key))
+			}
+			args = append(keyArgs, matchArgs...)
+		} else {
+			args = matchArgs
+		}
+		q = `SELECT ` + titleCols + ` FROM catalog_titles WHERE ` + adult + `type IN (` + types + `) AND ` + match + gateWhere + ` ORDER BY CASE WHEN ?>0 AND year=? THEN 0 ELSE 1 END, ` + pop + ` DESC LIMIT ?`
+		args = append(args, gateArgs...)
+		args = append(args, year, year, n)
+	}
 	if deferFacts {
 		return c.querySearchRows(ctx, unfiltered, partial, false, q, args...)
 	}
@@ -864,6 +873,38 @@ func (c *Catalog) searchLiteral(ctx context.Context, query, types string, year, 
 		ctx = context.WithValue(ctx, listDisplayFactsKey{}, true)
 	}
 	return c.queryTitlesRows(ctx, false, partial, q, args...)
+}
+
+// searchLiteralPostgresQuery splits primary title matching from alternative-title
+// matching into a UNION of two bounded top-N legs so PostgreSQL uses its
+// pg_trgm BitmapOr plan on catalog_titles and catalog_alt_titles_title_trgm
+// without scanning catalog_titles or fetching matching heap blocks twice.
+func searchLiteralPostgresQuery(query, types, adult, pop, gateWhere string, gateArgs []any, year, n int) (string, []any) {
+	like := "%" + escapeLike(query) + "%"
+	legs := []struct {
+		cond string
+		args []any
+	}{
+		{
+			cond: `(title ILIKE ? ESCAPE '\' OR original_title ILIKE ? ESCAPE '\')`,
+			args: []any{like, like},
+		},
+		{
+			cond: `catalog_titles.key IN (SELECT a.key FROM catalog_alt_titles a WHERE a.title ILIKE ? ESCAPE '\')`,
+			args: []any{like},
+		},
+	}
+	parts := make([]string, 0, len(legs))
+	args := make([]any, 0, len(legs)*(2+len(gateArgs)+3)+3)
+	for _, leg := range legs {
+		parts = append(parts, `(SELECT `+titleCols+`, `+pop+` AS _search_pop FROM catalog_titles WHERE `+adult+`type IN (`+types+`) AND `+leg.cond+gateWhere+` ORDER BY CASE WHEN ?>0 AND year=? THEN 0 ELSE 1 END, `+pop+` DESC LIMIT ?)`)
+		args = append(args, leg.args...)
+		args = append(args, gateArgs...)
+		args = append(args, year, year, n)
+	}
+	q := `SELECT ` + titleCols + ` FROM (` + strings.Join(parts, ` UNION `) + `) _search_u ORDER BY CASE WHEN ?>0 AND year=? THEN 0 ELSE 1 END, _search_pop DESC LIMIT ?`
+	args = append(args, year, year, n)
+	return q, args
 }
 
 // List returns curated and trending rows from a configured metadata source.
