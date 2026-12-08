@@ -182,13 +182,64 @@ func hostKey(rawURL string) string {
 	return scheme + "://" + net.JoinHostPort(host, port)
 }
 
+// paceKey identifies the upstream rate-limit domain for rawURL. Direct
+// indexers (no feed path beyond /api or /api/v1/api) collapse to hostKey so
+// multiple accounts on the same indexer share pacing. Proxy feeds such as
+// Prowlarr (http://prowlarr:9696/19) or Jackett (/api/v2.0/indexers/<id>/...)
+// retain their configured feed base path when rawURL shares that origin, so
+// one throttled upstream feed does not pace unrelated feeds on the same proxy.
+func paceKey(rawURL, configURL string) string {
+	origin := hostKey(rawURL)
+	if origin == "" {
+		return ""
+	}
+	if configURL != "" && hostKey(configURL) == origin {
+		if fp := feedPacePath(configURL); fp != "" {
+			return origin + fp
+		}
+	}
+	return origin
+}
+
+func feedPacePath(rawURL string) string {
+	raw := strings.TrimSpace(rawURL)
+	if raw == "" {
+		return ""
+	}
+	if len(raw) >= len("stremio://") && strings.EqualFold(raw[:len("stremio://")], "stremio://") {
+		raw = "https://" + raw[len("stremio://"):]
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return ""
+	}
+	p := strings.TrimRight(u.Path, "/")
+	lower := strings.ToLower(p)
+	switch {
+	case strings.HasSuffix(lower, "/api/v1/api"):
+		p = p[:len(p)-len("/api/v1/api")]
+	case strings.HasSuffix(lower, "/api"):
+		p = p[:len(p)-len("/api")]
+	}
+	p = strings.TrimRight(p, "/")
+	if p == "" {
+		return ""
+	}
+	return strings.ToLower(p)
+}
+
+func (c *Client) paceKey(rawURL string) string {
+	return paceKey(rawURL, c.Config().URL)
+}
+
 type heldHostKey struct{}
 
 // heldHost is the host slot a context already holds. turn is true while a
 // pacer departure taken for it has not been used by a request yet.
 type heldHost struct {
-	key  string
-	turn atomic.Bool
+	key     string
+	paceKey string
+	turn    atomic.Bool
 }
 
 // acquireHost paces the request and claims one slot on c.hosts for rawURL,
@@ -197,16 +248,17 @@ type heldHost struct {
 // further request on it (a fallback path) is paced again.
 func (c *Client) acquireHost(ctx context.Context, rawURL string) (context.Context, func(), error) {
 	key := hostKey(rawURL)
+	pKey := c.paceKey(rawURL)
 	if held, _ := ctx.Value(heldHostKey{}).(*heldHost); held != nil && key != "" && held.key == key {
 		if !held.turn.CompareAndSwap(true, false) {
-			if err := c.waitForPacer(ctx, key); err != nil {
+			if err := c.waitForPacer(ctx, pKey); err != nil {
 				return ctx, nil, err
 			}
 		}
 		return ctx, func() {}, nil
 	}
 	// Pace before taking a host slot so a waiting request never holds one.
-	if err := c.waitForPacer(ctx, key); err != nil {
+	if err := c.waitForPacer(ctx, pKey); err != nil {
 		return ctx, nil, err
 	}
 	return c.acquireHostPaced(ctx, rawURL, true)
@@ -230,7 +282,7 @@ func (c *Client) acquireHostPaced(ctx context.Context, rawURL string, turn bool)
 			return ctx, nil, err
 		}
 	}
-	h := &heldHost{key: key}
+	h := &heldHost{key: key, paceKey: c.paceKey(rawURL)}
 	h.turn.Store(turn)
 	return context.WithValue(ctx, heldHostKey{}, h), release, nil
 }

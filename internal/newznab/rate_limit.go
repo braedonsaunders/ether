@@ -103,7 +103,7 @@ func (c *Client) recordRateLimit(ctx context.Context, retryAfter string, cause e
 			until = now.Add(24 * time.Hour)
 		}
 	}
-	if key := c.requestHostKey(ctx); key != "" {
+	if key := c.requestPaceKey(ctx); key != "" {
 		c.hosts.pacer(key).noteThrottle()
 	}
 	ctx = context.WithoutCancel(ctx)
@@ -125,11 +125,11 @@ ON CONFLICT(indexer_id) DO UPDATE SET retry_at=CASE WHEN excluded.retry_at > new
 	return cause
 }
 
-func (c *Client) requestHostKey(ctx context.Context) string {
-	if held, _ := ctx.Value(heldHostKey{}).(*heldHost); held != nil {
-		return held.key
+func (c *Client) requestPaceKey(ctx context.Context) string {
+	if held, _ := ctx.Value(heldHostKey{}).(*heldHost); held != nil && held.paceKey != "" {
+		return held.paceKey
 	}
-	return hostKey(c.Config().URL)
+	return c.paceKey(c.Config().URL)
 }
 
 func rateLimitedHTTP(resp *http.Response, now time.Time) bool {
@@ -145,7 +145,7 @@ func rateLimitedHTTP(resp *http.Response, now time.Time) bool {
 func (c *Client) observeRateHeaders(ctx context.Context, resp *http.Response) string {
 	headers := resp.Header
 	retry := headers.Get("Retry-After")
-	key := c.requestHostKey(ctx)
+	key := c.requestPaceKey(ctx)
 	if key == "" {
 		return retry
 	}
