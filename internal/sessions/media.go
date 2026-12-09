@@ -1206,6 +1206,9 @@ func (b *Broker) serveMediaAt(protocol frontend.Protocol, access *frontend.Sessi
 		return
 	}
 	if len(tail) == 1 && tail[0] == "file" && (s.format == frontend.StreamDirect || (s.public.Protocol == "vela" && (s.opts.DirectPlay || s.opts.DirectStream))) {
+		if !isDirectHop && b.labPartRedirect(w, r, s) {
+			return
+		}
 		if b.redirectOriginal(w, r, s, isDirectHop) {
 			return
 		}
