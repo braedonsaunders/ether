@@ -3,7 +3,8 @@ package plex
 // LAB-ONLY PROBE. Never merge. Lets the lab answer chosen Plex part reads with
 // a single 307 to a capture URL, after normal authorisation, so we can measure
 // which Plex apps resend X-Plex-Token to another host on a redirect.
-// ETHER_LAB_PART_REDIRECT="<partID>=<url>,<partID>=<url>"
+// ETHER_LAB_PART_REDIRECT="<partID>=<url>,<partID>=<url>" (partID may be *), or
+// ETHER_LAB_PART_REDIRECT_FILE naming a file with that text, re-read per request.
 
 import (
 	"net/http"
@@ -16,6 +17,11 @@ import (
 
 func (s *Server) labPartRedirect(w http.ResponseWriter, r *http.Request) bool {
 	spec := os.Getenv("ETHER_LAB_PART_REDIRECT")
+	if f := os.Getenv("ETHER_LAB_PART_REDIRECT_FILE"); f != "" {
+		if b, err := os.ReadFile(f); err == nil {
+			spec = strings.TrimSpace(string(b))
+		}
+	}
 	if spec == "" {
 		return false
 	}
