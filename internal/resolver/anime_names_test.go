@@ -229,6 +229,40 @@ func TestAnimePlayAndRememberedStayOffline(t *testing.T) {
 	}
 }
 
+func TestAnimeMenuRefresh(t *testing.T) {
+	mapper := &entryFixture{rows: []animemap.Entry{{Kind: "TV", Season: 7, Names: []string{"Localized Series"}}, {Kind: "TV", Season: 8}}}
+	s := New(&fakeIndexer{}, fakeHealth{}, nil, testCfg(), Options{AnimeIDs: mapper})
+	defer s.Close()
+	title := metadataEpisode()
+	title.Keywords = []string{"anime"}
+	req := core.ResolveRequest{Title: title, Client: webCaps()}
+	req.Client.Protocol = "vela"
+	profile := SelectProfile(testCfg().Quality, req.Client, nil)
+	search := s.searchRequest(t.Context(), title)
+	old, ok := s.versionRankingKey(req, search, profile, "")
+	if !ok {
+		t.Fatal("ranking disabled")
+	}
+	s.cacheDetailVariants(req, 1, true, []core.ReleaseVariant{{ID: "cached"}})
+	if len(s.cachedSlotMenu(req, 1)) != 1 {
+		t.Fatal("menu did not warm")
+	}
+	r := withParsed(core.Release{Name: "Localized Series S07E03 [1080p]"})
+	if reason := rejectIdentity(r, title, search, "en-US"); reason != "" {
+		t.Fatal(reason)
+	}
+	mapper.generation++
+	mapper.rows[0].Names, mapper.rows[1].Names = nil, mapper.rows[0].Names
+	search = s.searchRequest(t.Context(), title)
+	if reason := rejectIdentity(r, title, search, "en-US"); reason == "" {
+		t.Fatal("Play admitted stale entry")
+	}
+	key, ok := s.versionRankingKey(req, search, profile, "")
+	if !ok || key == old || len(s.cachedSlotMenu(req, 1)) != 0 {
+		t.Fatal("stale menu or ranking after mapping change")
+	}
+}
+
 func TestOrdinaryRequestWireSchema(t *testing.T) {
 	mapper := new(entryFixture)
 	svc := New(&fakeIndexer{}, fakeHealth{}, nil, testCfg(), Options{AnimeIDs: mapper})
