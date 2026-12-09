@@ -133,6 +133,8 @@ type Release struct {
 	// StremioEpisodeIMDb is the show's IMDb ID from the episode stream request.
 	// It scopes the lookup and carries no independently reported title evidence.
 	StremioEpisodeIMDb string `json:"stremioEpisodeImdb,omitempty"`
+	// TorrentName retains the outer anime entry name when the add-on selects a file or label.
+	TorrentName string `json:"torrentName,omitempty"`
 	// FileName retains the add-on's matched filename for torrent file selection.
 	FileName string `json:"fileName,omitempty"`
 

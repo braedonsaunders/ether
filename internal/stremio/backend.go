@@ -541,6 +541,9 @@ func convertWith(streams []stream, req core.SearchRequest, packs bool, opts conv
 			}
 		}
 		rel.Name = cmp.Or(s.ReleaseLabel, rel.Name)
+		if req.AnimeEpisode() && torrent != rel.Name && torrent != file {
+			rel.TorrentName = torrent
+		}
 		name = rel.Name
 		rel.StremioEpisodeIMDb = episodeIMDb
 		if rel.Name == "" {
