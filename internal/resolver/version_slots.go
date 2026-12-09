@@ -1241,7 +1241,10 @@ func (s *Service) resolveVersionSlot(ctx context.Context, p slotResolveParams) (
 		slotPrimary = groupRepostCandidates(slotPrimary, p.pinID, slotPick.ID)
 		p.trace.SourcePreparationDuration = time.Since(prepareStart)
 
-		if !p.req.PreferredOnly && p.rcfg.OptimisticStart && len(slotPrimary) > 0 && vault.KeyOf(slotPrimary[0].rel) == "" {
+		if (!p.req.PreferredOnly || (playbackSearch(ctx) && !core.IsSpeculative(ctx) && !core.IsBackgroundCheck(ctx) &&
+			core.PlaybackAudioSearch(ctx) == nil && protocolOf(slotPrimary[0].rel) == core.ProtocolUsenet &&
+			!slotPrimary[0].rel.OpensOnDemand() && !slotPrimary[0].rel.GrantedLocalFile())) &&
+			p.rcfg.OptimisticStart && len(slotPrimary) > 0 && vault.KeyOf(slotPrimary[0].rel) == "" {
 			if slotPrimary[0].rel.OpensOnDemand() && !core.OnDemandAllowedAt(ctx, slotPrimary[0].rel, 0) {
 				p.trace.Err = errOnDemandForeground.Error()
 				return nil, errOnDemandForeground
@@ -1266,7 +1269,11 @@ func (s *Service) resolveVersionSlot(ctx context.Context, p slotResolveParams) (
 					p.trace.Candidates[winner.trace].Reason = "optimistic start: health check pending"
 					s.optimisticCheck(winner.rel, nzb)
 					fulfill(winner.rel.ID, allowFulfill)
-					return s.resolution(t.Key, slotPrimary, 0, nzb, p.trace), nil
+					res := s.resolution(t.Key, slotPrimary, 0, nzb, p.trace)
+					if p.req.PreferredOnly {
+						res.Alternates = nil
+					}
+					return res, nil
 				}
 				if ctx.Err() != nil {
 					return nil, ctx.Err()
@@ -1279,6 +1286,10 @@ func (s *Service) resolveVersionSlot(ctx context.Context, p slotResolveParams) (
 				} else if !permanentFailure(err) {
 					optimisticErr = err
 				}
+			}
+			if p.req.PreferredOnly && offeredFirst && slotPrimary[0].rel.ID == slotPick.ID {
+				p.trace.Err = "picked version unavailable"
+				return nil, core.ErrNotAvailable
 			}
 			slotPrimary = slotPrimary[1:]
 		}

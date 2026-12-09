@@ -48,6 +48,7 @@ type preferredOutcome struct {
 	candidates []candidate
 	resolution *core.Resolution
 	attempted  bool
+	optimistic bool
 	transient  error
 }
 
@@ -90,6 +91,60 @@ func (s *Service) resolvePreferred(ctx context.Context, req core.ResolveRequest,
 		return out, nil
 	}
 	out.attempted = true
+	cand := candidates[index]
+	if s.resolverCfg().OptimisticStart && !channelAvailabilityCheck(ctx) && pin == nil &&
+		playbackSearch(ctx) && !core.IsSpeculative(ctx) && !core.IsBackgroundCheck(ctx) &&
+		core.PlaybackAudioSearch(ctx) == nil && vault.KeyOf(cand.rel) == "" &&
+		!cand.rel.OpensOnDemand() && !cand.rel.GrantedLocalFile() &&
+		protocolOf(cand.rel) == core.ProtocolUsenet &&
+		!s.isBadRelease(cand.rel) && !s.recentlyFailedRelease(cand.rel) {
+		if !reserveSpeculativeCheck(ctx) {
+			return out, errHealthBudget
+		}
+		at := time.Now()
+		fetchCtx, cancel := context.WithTimeout(ctx, candidateBudget)
+		nzb, fetchErr := s.fetchPlaybackCandidate(fetchCtx, cand.rel)
+		cancel()
+		trace.Candidates[cand.trace].Attempted = true
+		trace.Candidates[cand.trace].FetchDuration = time.Since(at)
+		if fetchErr == nil {
+			winner := cand
+			winner.rel, _ = s.learnReleaseContent(ctx, req.Title.Key, winner.rel, nzb)
+			candidates[index] = winner
+			trace.Winner = winner.rel.ID
+			trace.Candidates[winner.trace].Reason = "optimistic start: health check pending"
+			s.optimisticCheck(winner.rel, nzb)
+			out.optimistic = true
+			res := s.resolution(req.Title.Key, candidates, index, nzb, trace)
+			if req.PreferredOnly {
+				res.Alternates = nil
+			}
+			out.resolution = res
+			return out, nil
+		}
+		if ctx.Err() != nil {
+			return out, ctx.Err()
+		}
+		trace.Candidates[cand.trace].Rejected = true
+		trace.Candidates[cand.trace].Reason = "nzb fetch: " + fetchErr.Error()
+		trace.Candidates[cand.trace].err = fetchErr
+		if permanentGrabFailure(fetchErr) {
+			s.recordFailedValidation(ctx, cand.rel, validation{err: fetchErr})
+		}
+		if req.PreferredOnly {
+			return out, core.ErrNotAvailable
+		}
+		if !permanentFailure(fetchErr) {
+			out.transient = fetchErr
+		}
+		s.log.Info("preferred release unavailable; falling back to normal ranking", "title", req.Title.Key, "preferred_ref", logredact.Fingerprint(prefer), "outcome", logredact.ErrorKind(fetchErr))
+		out.candidates = append(candidates[:index], candidates[index+1:]...)
+		if len(out.candidates) == 0 {
+			trace.Err = "preferred release unhealthy and no other candidates"
+			return out, fmt.Errorf("%q: %w", req.Title.Title, core.ErrNotAvailable)
+		}
+		return out, nil
+	}
 	var inconclusive *unverifiedPool
 	strictPin := pin != nil && !pin.Fallback
 	if pin != nil {

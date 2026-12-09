@@ -2058,6 +2058,9 @@ func (s *Service) resolvePass(ctx context.Context, req core.ResolveRequest, prof
 		return nil, err
 	}
 	if preferred.resolution != nil {
+		if preferred.optimistic {
+			optimisticPick = true
+		}
 		return preferred.resolution, nil
 	}
 	// Keep candidates tried before the main slate in playback order so their
