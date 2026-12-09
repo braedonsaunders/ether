@@ -136,6 +136,7 @@ func NewRunner(svc *Service, opts RunnerOptions) *Runner {
 	r.scanner = &scan.Scanner{
 		State: scanStateAdapter{r: r}, Sink: scanSinkAdapter{r: r},
 		Gate: opts.Gate, SettleAge: opts.SettleAge,
+		AllowedSymlinkRoots: svc.AllowedSymlinkRoots(),
 	}
 	return r
 }

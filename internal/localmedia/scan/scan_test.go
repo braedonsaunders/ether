@@ -496,3 +496,43 @@ func TestGateWaits(t *testing.T) {
 		t.Fatal("scan should proceed once the gate opens")
 	}
 }
+
+func TestAllowedSymlinkRoots(t *testing.T) {
+	root := t.TempDir()
+	allowed := t.TempDir()
+	untrusted := t.TempDir()
+
+	writeOld(t, filepath.Join(allowed, "complete", "MovieA", "movieA.mkv"), "a")
+	writeOld(t, filepath.Join(allowed, "complete", "dirMovie", "movieB.mkv"), "b")
+	writeOld(t, filepath.Join(untrusted, "secret.mkv"), "x")
+	if err := os.MkdirAll(filepath.Join(root, "MovieA"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(allowed, "complete", "MovieA", "movieA.mkv"), filepath.Join(root, "MovieA", "movieA.mkv")); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	if err := os.Symlink(filepath.Join(allowed, "complete", "dirMovie"), filepath.Join(root, "dirMovie")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(untrusted, "secret.mkv"), filepath.Join(root, "escape.mkv")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(root, filepath.Join(root, "loop")); err != nil {
+		t.Fatal(err)
+	}
+
+	st := newMemState()
+	s := newScanner(st, root)
+	s.AllowedSymlinkRoots = []string{allowed}
+	sum, err := s.ScanRoot(context.Background(), "r1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := ops(st.drain())
+	if len(got) != 2 || got["MovieA/movieA.mkv"] != Added || got["dirMovie/movieB.mkv"] != Added {
+		t.Fatalf("allowed symlink scan = %v, want MovieA/movieA.mkv and dirMovie/movieB.mkv", got)
+	}
+	if len(sum.SkippedLinks) != 2 {
+		t.Fatalf("skipped links = %v, want 2 (escape.mkv and loop)", sum.SkippedLinks)
+	}
+}

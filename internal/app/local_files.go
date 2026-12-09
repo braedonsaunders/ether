@@ -3,6 +3,8 @@ package app
 import (
 	"context"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 
@@ -18,6 +20,21 @@ import (
 
 var localMediaMu sync.Mutex
 
+func parseLocalSymlinkRoots(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	var out []string
+	for _, part := range strings.Split(raw, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		out = append(out, filepath.Clean(part))
+	}
+	return out
+}
+
 func (a *App) localMediaService() *localmedia.Service {
 	if a == nil || a.db == nil {
 		return nil
@@ -27,7 +44,10 @@ func (a *App) localMediaService() *localmedia.Service {
 	if a.localMedia != nil {
 		return a.localMedia
 	}
-	svc, err := localmedia.New(a.db, localmedia.Options{Logger: a.log})
+	svc, err := localmedia.New(a.db, localmedia.Options{
+		Logger:              a.log,
+		AllowedSymlinkRoots: parseLocalSymlinkRoots(os.Getenv("ETHER_LOCAL_SYMLINK_ROOTS")),
+	})
 	if err != nil {
 		if a.log != nil {
 			a.log.Warn("local files unavailable", "err", err)

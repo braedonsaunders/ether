@@ -1049,3 +1049,107 @@ func TestOpMissingIdempotentBatchYieldingAndRemoveRootPreservesDisk(t *testing.T
 		t.Fatalf("RemoveRoot touched disk file: %q, %v", string(b), err)
 	}
 }
+
+func TestOpenFileAllowedSymlinkRootsAndCrossRoot(t *testing.T) {
+	ctx := context.Background()
+	base := t.TempDir()
+	rootA := filepath.Join(base, "rootA")
+	rootB := filepath.Join(base, "rootB")
+	allowedDir := filepath.Join(base, "storage", "complete")
+	outsideDir := filepath.Join(base, "untrusted")
+	for _, d := range []string{filepath.Join(rootA, "Movies"), rootB, allowedDir, outsideDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	targetInB := filepath.Join(rootB, "inB.mkv")
+	targetInAllowed := filepath.Join(allowedDir, "allowed.mkv")
+	targetOutside := filepath.Join(outsideDir, "secret.mkv")
+	for path, data := range map[string]string{
+		targetInB:       "cross-root-bytes",
+		targetInAllowed: "allowed-bytes",
+		targetOutside:   "secret-bytes",
+	} {
+		if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := os.Symlink(targetInB, filepath.Join(rootA, "Movies", "cross.mkv")); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	if err := os.Symlink(targetInAllowed, filepath.Join(rootA, "Movies", "allowed.mkv")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(targetOutside, filepath.Join(rootA, "Movies", "escape.mkv")); err != nil {
+		t.Fatal(err)
+	}
+
+	db, svc := openSvcDB(t, localmedia.Options{AllowedSymlinkRoots: []string{filepath.Join(base, "storage")}})
+	rA, err := svc.CreateRoot(ctx, 7, rootA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.CreateRoot(ctx, 7, rootB); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := svc.ApplyChanges(ctx, rA.ID, []localmedia.Change{
+		{Op: localmedia.OpAdded, Entry: localmedia.Entry{RelPath: "Movies/cross.mkv", Size: 16, Kind: localmedia.KindVideo, Key: localmedia.FileKey{Volume: 1, Index: 1}}},
+		{Op: localmedia.OpAdded, Entry: localmedia.Entry{RelPath: "Movies/allowed.mkv", Size: 13, Kind: localmedia.KindVideo, Key: localmedia.FileKey{Volume: 1, Index: 2}}},
+		{Op: localmedia.OpAdded, Entry: localmedia.Entry{RelPath: "Movies/escape.mkv", Size: 12, Kind: localmedia.KindVideo, Key: localmedia.FileKey{Volume: 1, Index: 3}}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.ApplyProposals(ctx, rA.ID, []localmedia.Proposal{
+		{RelPath: "Movies/cross.mkv", Kind: "movie", Confidence: 0.95, Source: "nfo", Candidates: []localmedia.Candidate{{TMDB: 10, Kind: "movie"}}},
+		{RelPath: "Movies/allowed.mkv", Kind: "movie", Confidence: 0.95, Source: "nfo", Candidates: []localmedia.Candidate{{TMDB: 11, Kind: "movie"}}},
+		{RelPath: "Movies/escape.mkv", Kind: "movie", Confidence: 0.95, Source: "nfo", Candidates: []localmedia.Candidate{{TMDB: 12, Kind: "movie"}}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	files, _ := svc.ListFilesInDir(ctx, rA.ID, "Movies")
+	byRel := map[string]localmedia.File{}
+	for _, f := range files {
+		byRel[f.RelPath] = f
+	}
+
+	// Cross-root symlink opens.
+	of, err := svc.OpenFile(ctx, byRel["Movies/cross.mkv"].ID)
+	if err != nil {
+		t.Fatalf("OpenFile(cross.mkv): %v", err)
+	}
+	got, _ := io.ReadAll(of)
+	_ = of.Close()
+	if string(got) != "cross-root-bytes" {
+		t.Fatalf("cross.mkv bytes = %q", string(got))
+	}
+
+	// Trusted external AllowedSymlinkRoots symlink opens.
+	of, err = svc.OpenFile(ctx, byRel["Movies/allowed.mkv"].ID)
+	if err != nil {
+		t.Fatalf("OpenFile(allowed.mkv): %v", err)
+	}
+	got, _ = io.ReadAll(of)
+	_ = of.Close()
+	if string(got) != "allowed-bytes" {
+		t.Fatalf("allowed.mkv bytes = %q", string(got))
+	}
+
+	// Untrusted outside symlink must still be rejected.
+	if f, err := svc.OpenFile(ctx, byRel["Movies/escape.mkv"].ID); err == nil {
+		_ = f.Close()
+		t.Fatal("OpenFile followed untrusted outside symlink")
+	}
+
+	// Tampered disk_relpath traversal must still be rejected.
+	if _, err := db.ExecContext(ctx, `UPDATE local_files SET disk_relpath='../storage/complete/allowed.mkv' WHERE id=?`, byRel["Movies/allowed.mkv"].ID); err != nil {
+		t.Fatal(err)
+	}
+	if f, err := svc.OpenFile(ctx, byRel["Movies/allowed.mkv"].ID); err == nil {
+		_ = f.Close()
+		t.Fatal("OpenFile allowed tampered disk_relpath traversal")
+	}
+}

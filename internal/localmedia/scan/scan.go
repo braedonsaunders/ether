@@ -210,6 +210,10 @@ type Scanner struct {
 	// Full forces a full walk even when fingerprints match. Full walks
 	// still only stat; they never read files.
 	Full bool
+	// AllowedSymlinkRoots lists additional directory trees that symlinks
+	// inside scanned roots may resolve into without registering those target
+	// trees as library roots themselves.
+	AllowedSymlinkRoots []string
 
 	// readDirFn is overridden in tests to inject mid-walk ReadDir errors.
 	readDirFn func(abs string) ([]os.DirEntry, error)

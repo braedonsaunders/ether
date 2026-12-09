@@ -328,7 +328,7 @@ func discModTime(abs string, base time.Time) time.Time {
 }
 
 // resolveLink follows a symlink only when the target stays inside one of
-// the registered roots.
+// the registered roots or AllowedSymlinkRoots.
 func (run *scanRun) resolveLink(abs string) (string, bool) {
 	target, err := filepath.EvalSymlinks(abs)
 	if err != nil {
@@ -341,6 +341,18 @@ func (run *scanRun) resolveLink(abs string) (string, bool) {
 			rootAbs = r.Path
 		}
 		if pathInside(filepath.Clean(rootAbs), target) {
+			return target, true
+		}
+	}
+	for _, base := range run.s.AllowedSymlinkRoots {
+		if base == "" {
+			continue
+		}
+		baseAbs, err := filepath.EvalSymlinks(base)
+		if err != nil {
+			baseAbs = base
+		}
+		if pathInside(filepath.Clean(baseAbs), target) {
 			return target, true
 		}
 	}

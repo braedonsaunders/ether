@@ -365,9 +365,13 @@ func (s *Service) openRootRegularFile(ctx context.Context, fileID int64, allowKi
 		return nil, core.ErrNotAvailable
 	}
 	defer func() { _ = rootFS.Close() }()
-	of, err := rootFS.Open(filepath.FromSlash(onDisk))
+	osRel := filepath.FromSlash(onDisk)
+	of, err := rootFS.Open(osRel)
 	if err != nil {
-		return nil, core.ErrNotAvailable
+		of, err = s.openAllowedSymlink(ctx, root.Path, osRel)
+		if err != nil {
+			return nil, core.ErrNotAvailable
+		}
 	}
 	fi, err := of.Stat()
 	if err != nil || !fi.Mode().IsRegular() || fi.Size() <= 0 {
@@ -375,6 +379,51 @@ func (s *Service) openRootRegularFile(ctx context.Context, fileID int64, allowKi
 		return nil, core.ErrNotAvailable
 	}
 	return of, nil
+}
+
+// openAllowedSymlink opens a file whose path in rootPath resolves through a
+// symlink into another registered root or configured AllowedSymlinkRoots,
+// enforcing os.OpenRoot containment on the resolved target base.
+func (s *Service) openAllowedSymlink(ctx context.Context, rootPath, osRel string) (*os.File, error) {
+	if !filepath.IsLocal(osRel) {
+		return nil, core.ErrNotAvailable
+	}
+	candidate := filepath.Join(rootPath, osRel)
+	target, err := filepath.EvalSymlinks(candidate)
+	if err != nil {
+		return nil, err
+	}
+	target = filepath.Clean(target)
+	var bases []string
+	if roots, rerr := s.ListRoots(ctx, 0); rerr == nil {
+		for _, r := range roots {
+			if r.Path != "" {
+				bases = append(bases, r.Path)
+			}
+		}
+	}
+	bases = append(bases, s.allowedSymlinkRoots...)
+	for _, base := range bases {
+		baseAbs, berr := filepath.EvalSymlinks(base)
+		if berr != nil {
+			baseAbs = base
+		}
+		baseAbs = filepath.Clean(baseAbs)
+		rel, rerr := filepath.Rel(baseAbs, target)
+		if rerr != nil || rel == "." || !filepath.IsLocal(rel) {
+			continue
+		}
+		targetFS, oerr := os.OpenRoot(baseAbs)
+		if oerr != nil {
+			continue
+		}
+		f, ferr := targetFS.Open(rel)
+		_ = targetFS.Close()
+		if ferr == nil {
+			return f, nil
+		}
+	}
+	return nil, core.ErrNotAvailable
 }
 
 // OpenGUID opens the video/disc file named by a "local-file:<id>" GUID.

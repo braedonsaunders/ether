@@ -29,15 +29,19 @@ type Options struct {
 	Yield func(ctx context.Context) error
 	// BatchSize overrides the default 500 (tests).
 	BatchSize int
+	// AllowedSymlinkRoots lists additional directory trees that symlinks
+	// inside registered roots may resolve into during scan and open.
+	AllowedSymlinkRoots []string
 }
 
 // Service is the local-files store. db must already be migrated.
 type Service struct {
-	db    *sql.DB
-	log   *slog.Logger
-	now   func() time.Time
-	yield func(ctx context.Context) error
-	batch int
+	db                  *sql.DB
+	log                 *slog.Logger
+	now                 func() time.Time
+	yield               func(ctx context.Context) error
+	batch               int
+	allowedSymlinkRoots []string
 
 	// countMu guards appliedSinceCount, the per-root count of bulk
 	// rows applied since the root's health counts were last recounted
@@ -73,8 +77,22 @@ func New(db *sql.DB, o Options) (*Service, error) {
 	if b <= 0 {
 		b = BatchSize
 	}
+	var allowed []string
+	for _, p := range o.AllowedSymlinkRoots {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		allowed = append(allowed, filepath.Clean(p))
+	}
 	return &Service{db: db, log: o.Logger.With("component", "localmedia"), now: o.Now, yield: o.Yield, batch: b,
-		appliedSinceCount: map[int64]int64{}}, nil
+		allowedSymlinkRoots: allowed, appliedSinceCount: map[int64]int64{}}, nil
+}
+
+// AllowedSymlinkRoots returns a copy of the configured trusted external
+// symlink target roots.
+func (s *Service) AllowedSymlinkRoots() []string {
+	return append([]string(nil), s.allowedSymlinkRoots...)
 }
 
 // NormalizeRelPath NFC-normalises a slash-separated relative path and
