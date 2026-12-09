@@ -23,6 +23,7 @@ import { useAsync, useDebouncedValue } from "../../../lib/hooks";
 import type { CollectionSpec } from "../../../lib/contract";
 import { CreateTitleDrawer, type ManualTitleSeed } from "./CreateTitleDrawer";
 import { UnmatchedFiles } from "./UnmatchedFiles";
+import { LibraryPicks } from "./LibraryPicks";
 import { TitleInspector } from "./TitleInspector";
 import { CatalogueResults } from "./CatalogueResults";
 import "./catalog.css";
@@ -59,6 +60,8 @@ export function CatalogBrowser({
   libraryScope?: {
     id?: number;
     type: string;
+    name?: string;
+    acceptsPickedTitles?: boolean;
     arrSource?: string;
     filter?: Record<string, unknown>;
   };
@@ -121,6 +124,7 @@ export function CatalogBrowser({
   const canAdd =
     !!libraryScope?.id && (libraryScope.type === "movie" || libraryScope.type === "show");
   const [lookupOpen, setLookupOpen] = useState(false);
+  const [picking, setPicking] = useState(false);
   // Router transitions can update the URL before the previous controls commit.
   // Merge rapid interactions into the latest requested state, not a stale render.
   const latestParams = useRef(params);
@@ -490,6 +494,11 @@ export function CatalogBrowser({
         actions={
           <>
             {headerActions}
+            {libraryScope?.acceptsPickedTitles ? (
+              <Button size="sm" variant="outline" onClick={() => setPicking(true)}>
+                {t("Search and add titles")}
+              </Button>
+            ) : null}
             {canAdd ? (
               <>
                 <Button
@@ -810,6 +819,17 @@ export function CatalogBrowser({
           }}
         />
       </Drawer>
+      {picking && libraryScope?.id && libraryScope.name ? (
+        <LibraryPicks
+          target={{ id: libraryScope.id, name: libraryScope.name, mediaType: libraryScope.type }}
+          onClose={() => setPicking(false)}
+          onAdded={() => {
+            void browsed.reload();
+            void count.reload();
+          }}
+        />
+      ) : null}
+
       {selected ? (
         <TitleInspector
           key={selected}

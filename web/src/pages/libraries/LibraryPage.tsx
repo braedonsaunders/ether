@@ -304,6 +304,10 @@ export function LibraryPage() {
               refreshHealth={refreshDashboard}
               libraryScope={{
                 id: lib.id,
+                name: lib.name,
+                acceptsPickedTitles:
+                  (lib.source === "collection" && !!lib.collectionId) ||
+                  (lib.source === "catalogue" && lib.sources?.includes("manual")),
                 type: catalogType,
                 arrSource:
                   lib.sources?.length === 1 && lib.sources[0]?.startsWith("arr:")

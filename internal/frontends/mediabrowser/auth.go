@@ -323,6 +323,9 @@ func (i *instance) userDTO(r *http.Request, v *frontend.Viewer) map[string]any {
 		}
 	}
 	i.applyOrderedViews(r, v, configuration)
+	if i.protocol == "jellyfin" {
+		policy["EnableCollectionManagement"] = v.IsOwner && !v.Delegated
+	}
 	liveAccess := i.liveTVEnabled(r.Context(), v)
 	policy["EnableLiveTvAccess"] = liveAccess
 	if i.protocol == "emby" && !v.CreatedAt.IsZero() {

@@ -612,6 +612,25 @@ func (c *librariesConsole) libraryHasTitleWithinRating(ctx context.Context, lib 
 func (c *librariesConsole) handler() http.Handler {
 	mux := &route.Mux{}
 	mux.HandleFunc("GET /child-setup", c.childLibraryChoices)
+	mux.HandleFunc("GET /pickable", func(w http.ResponseWriter, r *http.Request) {
+		libs, err := c.app.libraries.List(r.Context())
+		if err != nil {
+			libError(w, libErrStatus(err), "Could not list libraries")
+			return
+		}
+		type choice struct {
+			ID        core.LibraryID `json:"id"`
+			Name      string         `json:"name"`
+			MediaType core.MediaType `json:"mediaType"`
+		}
+		out := []choice{}
+		for _, lib := range libs {
+			if lib.AcceptsPickedTitles() {
+				out = append(out, choice{lib.ID, lib.Name, lib.MediaType})
+			}
+		}
+		libJSON(w, http.StatusOK, out)
+	})
 	mux.HandleFunc("POST /list", func(w http.ResponseWriter, r *http.Request) {
 		libs, err := c.app.libraries.List(r.Context())
 		if err != nil {
@@ -1004,6 +1023,7 @@ func (c *librariesConsole) handler() http.Handler {
 	mux.HandleFunc("GET /{id}/live/sessions/{session}/resource/{resource}", c.handleLiveSessionResource)
 	mux.HandleFunc("DELETE /{id}/live/sessions/{session}", c.handleLiveSessionStop)
 	mux.HandleFunc("POST /{id}/items", c.handleItems)
+	mux.HandleFunc("PUT /{id}/titles/{key}", c.handleAddLibraryTitle)
 	mux.HandleFunc("POST /collection-sources", c.handleCollectionSources)
 	mux.HandleFunc("GET /catalogue-sources", c.handleCatalogueSources)
 	mux.HandleFunc("POST /catalogue-sources/{source}/sync", c.handleCatalogueSourceSync)

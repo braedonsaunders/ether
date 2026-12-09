@@ -1285,7 +1285,26 @@ func (i *instance) applyOrderedViews(r *http.Request, v *frontend.Viewer, config
 		views, _ := i.host.Experience.Views(r.Context(), v)
 		libraries := libraryViewIDs(views)
 		shelves := i.personalShelvesWithWait(r, v, personalConfigurationWait)
-		configuration["OrderedViews"] = personalViewOrder(i.personalViewShelves(r, shelves), libraries)
+		rowViews := i.personalViewShelves(r, shelves)
+		configuration["OrderedViews"] = personalViewOrder(rowViews, libraries)
+		// Latest still needs these IDs for clients that discover Home rows
+		// through folders. My Media can omit them independently.
+		if len(rowViews) > 0 {
+			excludes, _ := configuration["MyMediaExcludes"].([]string)
+			if values, ok := configuration["MyMediaExcludes"].([]any); ok {
+				for _, value := range values {
+					if id, ok := value.(string); ok {
+						excludes = append(excludes, id)
+					}
+				}
+			}
+			for _, shelf := range rowViews {
+				if !slices.Contains(excludes, shelf.wireID) {
+					excludes = append(excludes, shelf.wireID)
+				}
+			}
+			configuration["MyMediaExcludes"] = excludes
+		}
 		// Native activity rows have no personal folders, but still belong to Home.
 		if len(shelves) > 0 {
 			configuration["LatestItemsExcludes"] = libraries

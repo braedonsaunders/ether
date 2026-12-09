@@ -2821,6 +2821,10 @@ export function createFakeServer(opts: FakeOptions = {}) {
   const subsonicId = "plugin:ether.music:subsonic";
   const subsonicEnabled = () =>
     state.config.setupComplete && (state.config.frontends?.[subsonicId]?.enabled ?? true);
+  const pickedTitles = new Map<number, Set<string>>();
+  const isPickable = (lib: Record<string, unknown>) =>
+    (lib.source === "collection" && !!lib.collectionId) ||
+    (lib.source === "catalogue" && Array.isArray(lib.sources) && lib.sources.includes("manual"));
   const mockLibs: Record<string, unknown>[] = [
     {
       id: 1,
@@ -3819,6 +3823,11 @@ export function createFakeServer(opts: FakeOptions = {}) {
               .map((lib) => ({ id: lib.id, name: lib.name })),
           })),
       });
+    if (seg[1] === "pickable" && method === "GET") {
+      return json(
+        mockLibs.filter(isPickable).map(({ id, name, mediaType }) => ({ id, name, mediaType })),
+      );
+    }
     if (seg[1] === "list" && method === "POST") {
       return json({
         libraries: [...mockLibs].map(hydrateLib).sort((a, z) => Number(a.sort) - Number(z.sort)),
@@ -3916,6 +3925,16 @@ export function createFakeServer(opts: FakeOptions = {}) {
       }
       if (method === "POST") return json(hydrateLib(lib));
       return err(405, "method_not_allowed", "method not allowed");
+    }
+    if (seg[2] === "titles" && seg[3] && method === "PUT" && isPickable(lib)) {
+      const key = decodeURIComponent(seg[3]);
+      if (!catalog.some((title) => title.key === key && title.type === lib.mediaType)) {
+        return err(404, "not_found", "Title not found");
+      }
+      const picks = pickedTitles.get(Number(lib.id)) ?? new Set<string>();
+      picks.add(key);
+      pickedTitles.set(Number(lib.id), picks);
+      return new Response(null, { status: 204 });
     }
     if (seg[2] === "items" && method === "POST") {
       const items =
@@ -7631,7 +7650,18 @@ export function createFakeServer(opts: FakeOptions = {}) {
         const sort = q.get("sort");
         const ruleVisibility = q.get("ruleVisibility");
         const ruleGroups = JSON.parse(q.get("rules") || "[]") as VisibilityGroup[];
-        const pool = arrDemoTitle && q.get("libraryId") === "10" ? [arrDemoTitle] : catalog;
+        const lib = mockLibs.find((lib) => lib.id === Number(q.get("libraryId")));
+        const manualOnly =
+          lib?.source === "catalogue" &&
+          Array.isArray(lib.sources) &&
+          lib.sources.length === 1 &&
+          lib.sources[0] === "manual";
+        const picks = pickedTitles.get(Number(lib?.id));
+        const pool = manualOnly
+          ? catalog.filter((title) => picks?.has(title.key))
+          : arrDemoTitle && q.get("libraryId") === "10"
+            ? [arrDemoTitle]
+            : catalog;
         const items = pool.filter(
           (t) =>
             (!ruleVisibility ||

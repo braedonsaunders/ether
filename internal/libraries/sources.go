@@ -77,6 +77,9 @@ func (s *Service) SourceMember(ctx context.Context, lib core.Library, key core.R
 		}
 	}
 	for _, id := range lib.Sources {
+		if id == string(core.MetadataManual) {
+			id = core.ManualMembershipSource(lib.ID)
+		}
 		var n int
 		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM libraries_catalogue_members WHERE source_id=? AND key=?`, core.CatalogueSourceStorageKey(id), int64(key)).Scan(&n); err != nil {
 			return false, err

@@ -20,7 +20,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { useEffect, useState, type ReactNode } from "react";
-import { Link, Navigate, Route, Routes, useNavigate } from "react-router-dom";
+import { Link, Navigate, Route, Routes, useNavigate, useSearchParams } from "react-router-dom";
 import { useApp } from "../../app-context";
 import { ActionMenu } from "../../components/ActionMenu";
 import { Drawer } from "../../components/Drawer";
@@ -34,6 +34,7 @@ import { formatNumber } from "../../lib/format";
 import { useAsync } from "../../lib/hooks";
 import { librariesApi, publishedTo, type Library, type LibrarySync } from "./api";
 import { NewLibraryDrawer } from "./LibraryEditor";
+import { TitleInspector } from "./browser/TitleInspector";
 import { LibraryPage } from "./LibraryPage";
 import { LibraryVisibilityWarning } from "./LibraryVisibilityWarning";
 import {
@@ -47,10 +48,31 @@ import "./libraries.css";
 export default function Libraries() {
   return (
     <Routes>
-      <Route index element={<LibrariesList />} />
+      <Route index element={<LibrariesIndex />} />
       <Route path=":id/:tab?" element={<LibraryPage />} />
       <Route path="*" element={<Navigate to="/libraries" replace />} />
     </Routes>
+  );
+}
+
+function LibrariesIndex() {
+  const [params, setParams] = useSearchParams();
+  const titleKey = params.get("title");
+  return (
+    <>
+      <LibrariesList />
+      {titleKey ? (
+        <TitleInspector
+          key={titleKey}
+          titleKey={titleKey}
+          onClose={() => {
+            const next = new URLSearchParams(params);
+            next.delete("title");
+            setParams(next, { replace: true });
+          }}
+        />
+      ) : null}
+    </>
   );
 }
 

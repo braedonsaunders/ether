@@ -21,6 +21,7 @@ import { TitleEpisodeOrder } from "./TitleEpisodeOrder";
 import { EditTitleDetails } from "./EditTitleDetails";
 import type { ManualTitleSeed } from "./CreateTitleDrawer";
 import { ArrTitleFacts, useArrTitle, type ArrTitle } from "./arrTitle";
+import { LibraryPicks, pickableLibraries } from "./LibraryPicks";
 import { TitleMetadataActions } from "./TitleMetadataActions";
 import { TitleCalendar } from "./TitleCalendar";
 import { NextEpisodeCard, TitleEpisodes } from "./TitleEpisodes";
@@ -70,6 +71,14 @@ export function TitleInspector({
   const state = useAsync(() => api.title(titleKey), [titleKey]);
   const title = state.data;
   const isShow = title?.type === "show";
+  const canPick = !!title?.tmdbId && (isShow || title.type === "movie");
+  const choices = useAsync(
+    (signal) => (canPick ? pickableLibraries(signal) : Promise.resolve([])),
+    [canPick],
+  );
+  const matchingLibraries = choices.data?.filter((library) => library.mediaType === title?.type);
+  const [picking, setPicking] = useState(false);
+
   const arr = useArrTitle(isShow || title?.type === "movie" ? title?.key : undefined);
   // Loaded after title details settle so the server reads the cached row and
   // performs one primary-key lookup against catalog_owner_includes.
@@ -135,46 +144,53 @@ export function TitleInspector({
       bodyClassName="overflow-y-auto p-0"
       headerActions={
         title && !editing && (isShow || isMovie) ? (
-          <TitleMetadataActions
-            key={title.key}
-            title={title}
-            arr={arr}
-            manualSeed={manualSeed}
-            onEdit={() => setEditing({ key: title.key, title: title.title })}
-            onAddNzb={() =>
-              setAddingNzb(
-                isMovie
-                  ? {
-                      target: {
-                        key: title.key,
-                        label: title.year ? `${title.title} (${title.year})` : title.title,
-                      },
-                    }
-                  : {},
-              )
-            }
-            onEpisodeOrder={
-              title.episodeOrder && !title.manualType ? () => setOrderOpen(true) : undefined
-            }
-            onRefresh={async () => {
-              await Promise.all([
-                state.reload(),
-                schedule.reload(),
-                releases.reload(),
-                library.reload(),
-              ]);
-              setArtworkRevision((revision) => revision + 1);
-              onLibraryChange?.();
-            }}
-            onMatch={(key) => {
-              if (key === titleKey) {
-                void state.reload();
-              } else {
-                onMatch?.(key);
+          <>
+            {matchingLibraries?.length ? (
+              <Button size="sm" variant="outline" onClick={() => setPicking(true)}>
+                {t("Add to library")}
+              </Button>
+            ) : null}
+            <TitleMetadataActions
+              key={title.key}
+              title={title}
+              arr={arr}
+              manualSeed={manualSeed}
+              onEdit={() => setEditing({ key: title.key, title: title.title })}
+              onAddNzb={() =>
+                setAddingNzb(
+                  isMovie
+                    ? {
+                        target: {
+                          key: title.key,
+                          label: title.year ? `${title.title} (${title.year})` : title.title,
+                        },
+                      }
+                    : {},
+                )
               }
-              onLibraryChange?.();
-            }}
-          />
+              onEpisodeOrder={
+                title.episodeOrder && !title.manualType ? () => setOrderOpen(true) : undefined
+              }
+              onRefresh={async () => {
+                await Promise.all([
+                  state.reload(),
+                  schedule.reload(),
+                  releases.reload(),
+                  library.reload(),
+                ]);
+                setArtworkRevision((revision) => revision + 1);
+                onLibraryChange?.();
+              }}
+              onMatch={(key) => {
+                if (key === titleKey) {
+                  void state.reload();
+                } else {
+                  onMatch?.(key);
+                }
+                onLibraryChange?.();
+              }}
+            />
+          </>
         ) : title?.type === "episode" && !editing ? (
           <Popover
             open={episodeMenuOpen}
@@ -246,6 +262,14 @@ export function TitleInspector({
             void library.reload();
             onLibraryChange?.();
           }}
+        />
+      ) : null}
+      {picking && title ? (
+        <LibraryPicks
+          titleKey={title.key}
+          choices={matchingLibraries}
+          onClose={() => setPicking(false)}
+          onAdded={() => onLibraryChange?.()}
         />
       ) : null}
       {title?.episodeOrder && !title.manualType && !state.error ? (
@@ -443,7 +467,7 @@ function LibraryStatusSection({
             disabled={saving}
             onClick={() => void act(() => api.includeTitle(titleKey))}
           >
-            {t("Add to library")}
+            {t("Show in catalogue")}
           </Button>
         ) : status.included ? (
           <Button

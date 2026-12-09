@@ -847,3 +847,51 @@ func withoutDVRViews(views []frontend.View) []frontend.View {
 	}
 	return out
 }
+
+func TestLibrariesConsoleManualPicksAreScoped(t *testing.T) {
+	a := setupTestApp(t, true)
+	ctx := t.Context()
+	movie := core.Title{
+		Key: core.MovieKey(701), Title: "Picked movie", Type: core.TypeMovie,
+		Released:     time.Date(2004, 1, 1, 0, 0, 0, 0, time.UTC),
+		HomeReleased: time.Date(2004, 6, 1, 0, 0, 0, 0, time.UTC),
+	}
+	if err := a.catalog.UpsertTitle(ctx, movie, true); err != nil {
+		t.Fatal(err)
+	}
+	c := &librariesConsole{app: a}
+	makeLibrary := func(name string) core.Library {
+		t.Helper()
+		lib, err := a.libraries.Create(ctx, name, core.TypeMovie, nil, "", core.Presentations{}, libraries.WithCatalogueSources([]string{"manual"}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return lib
+	}
+	picked, other := makeLibrary("Picked"), makeLibrary("Other")
+	read := func(lib core.Library) []core.Title {
+		t.Helper()
+		page, err := c.browseTitles(ctx, lib, core.Filter{}, core.BrowseQuery{Limit: 5})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return page.Items
+	}
+	if items := read(picked); len(items) != 0 {
+		t.Fatalf("new manual library contains %v", items)
+	}
+	path := "/" + strconv.FormatInt(int64(picked.ID), 10) + "/titles/" + movie.Key.String()
+	for range 2 {
+		w := httptest.NewRecorder()
+		c.handler().ServeHTTP(w, httptest.NewRequest(http.MethodPut, path, nil))
+		if w.Code != http.StatusNoContent {
+			t.Fatalf("add: %d %s", w.Code, w.Body)
+		}
+	}
+	if items := read(picked); len(items) != 1 || items[0].Key != movie.Key {
+		t.Fatalf("picked library contains %v", items)
+	}
+	if items := read(other); len(items) != 0 {
+		t.Fatalf("other manual library contains %v", items)
+	}
+}

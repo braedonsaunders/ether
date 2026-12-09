@@ -112,7 +112,7 @@ describe("Catalog library explanations, overrides, and search affordances", () =
       within(detail).getByText("Excluded by your catalogue rule “No Slow Cinema”"),
     ).toBeInTheDocument();
 
-    fireEvent.click(within(detail).getByRole("button", { name: "Add to library" }));
+    fireEvent.click(within(detail).getByRole("button", { name: "Show in catalogue" }));
     expect(await within(detail).findByText("Added to library")).toBeInTheDocument();
     expect(
       within(detail).getByText("Included in your browsable library by you."),
@@ -124,7 +124,7 @@ describe("Catalog library explanations, overrides, and search affordances", () =
     expect(calls(fake, "DELETE", `/catalog/title/${hiddenMovie.key}/library`)).toHaveLength(1);
   });
 
-  it("explains release-gated new movies without offering Add to library", async () => {
+  it("explains release-gated new movies without offering Show in catalogue", async () => {
     renderAppWith(`/catalog?title=${gatedMovie.key}`, (_method, path) => {
       if (path === "/catalog/browse") return { items: [], total: 0 };
       if (path === `/catalog/title/${gatedMovie.key}`) {
@@ -160,7 +160,7 @@ describe("Catalog library explanations, overrides, and search affordances", () =
       ),
     ).toBeInTheDocument();
     expect(
-      within(detail).queryByRole("button", { name: "Add to library" }),
+      within(detail).queryByRole("button", { name: "Show in catalogue" }),
     ).not.toBeInTheDocument();
   });
 

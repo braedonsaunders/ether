@@ -571,6 +571,20 @@ func withoutSectionCheck(vis Visibility) Visibility {
 	return vis
 }
 
+func (s *Service) canonicalSearchSection(typ core.MediaType, legacy func(core.MediaType) (int, bool)) (int, bool) {
+	if s.d.PluginLibraries == nil {
+		return legacy(typ)
+	}
+	switch typ {
+	case core.TypeMovie:
+		return int(core.LibraryMovies), true
+	case core.TypeShow, core.TypeSeason, core.TypeEpisode:
+		return int(core.LibraryShows), true
+	default:
+		return legacy(typ)
+	}
+}
+
 // sectionOrFilterAllowed reports whether v may access a TMDB title via either
 // its canonical built-in library or an allowed, published filter library whose
 // saved predicate matches the title (or its parent show for seasons/episodes).
@@ -578,7 +592,7 @@ func (s *Service) sectionOrFilterAllowed(ctx context.Context, v *core.User, titl
 	if title == nil || sectionFor == nil {
 		return false
 	}
-	id, ok := sectionFor(title.Type)
+	id, ok := s.canonicalSearchSection(title.Type, sectionFor)
 	if ok && SectionAllowed(v, id) {
 		if s.d.PluginLibraries == nil {
 			return true
@@ -678,7 +692,7 @@ func (s *Service) sectionOrFilterAllowedBatchWithParents(ctx context.Context, v 
 			return builtinOK[typ]
 		}
 		builtinChecked[typ] = true
-		id, ok := sectionFor(typ)
+		id, ok := s.canonicalSearchSection(typ, sectionFor)
 		if !ok || !SectionAllowed(v, id) {
 			return false
 		}

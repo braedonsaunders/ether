@@ -659,11 +659,14 @@ func TestSavedDesignerHomeProjectsActivityInOrder(t *testing.T) {
 				t.Fatalf("views = %v, want %v", names, want)
 			}
 			var user struct {
-				Configuration struct{ OrderedViews, LatestItemsExcludes []string }
+				Configuration struct{ OrderedViews, LatestItemsExcludes, MyMediaExcludes []string }
 			}
 			get("/Users/"+userID, "Infuse-Direct", &user)
 			if !slices.Equal(user.Configuration.OrderedViews, order) || !slices.Equal(user.Configuration.LatestItemsExcludes, []string{movieView}) {
 				t.Errorf("home configuration = %+v, want order %v and excludes %s", user.Configuration, order, movieView)
+			}
+			if !slices.Equal(user.Configuration.MyMediaExcludes, order[:2]) {
+				t.Errorf("My Media excludes = %v, want only Home rows %v", user.Configuration.MyMediaExcludes, order[:2])
 			}
 			latestPath := "/Items/Latest?userId=" + userID + "&parentId="
 			var latest []struct{ Name string }

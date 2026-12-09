@@ -14,6 +14,11 @@ import (
 // AddExplicitTitle adds the title to the same source a collection uses for
 // titles picked by hand. The normal demand build applies the collection rules.
 func AddExplicitTitle(ctx context.Context, tx *sql.Tx, id string, key core.RatingKey) (int64, error) {
+	return AddExplicitTitles(ctx, tx, id, []core.RatingKey{key})
+}
+
+// AddExplicitTitles adds a batch to the collection's existing hand-picked source.
+func AddExplicitTitles(ctx context.Context, tx *sql.Tx, id string, keys []core.RatingKey) (int64, error) {
 	var collectionID int64
 	var raw string
 	field, value := "slug", any(id)
@@ -31,28 +36,36 @@ func AddExplicitTitle(ctx context.Context, tx *sql.Tx, id string, key core.Ratin
 	if err := json.Unmarshal([]byte(raw), &spec); err != nil {
 		return 0, err
 	}
-	expected := "movie"
-	if key.Kind() == core.KindShow {
-		expected = "show"
-	}
-	if spec.MediaType != expected && spec.MediaType != "mixed" {
-		return 0, core.ErrUnsupported
-	}
-	found := false
-	for i := range spec.Sources {
-		source := &spec.Sources[i]
-		if source.Kind != "titles" {
-			continue
+	for _, key := range keys {
+		expected := "movie"
+		if key.Kind() == core.KindShow {
+			expected = "show"
 		}
-		if slices.Contains(source.Keys, key.String()) {
-			return collectionID, nil
+		if spec.MediaType != expected && spec.MediaType != "mixed" {
+			return 0, core.ErrUnsupported
 		}
-		source.Keys = append(source.Keys, key.String())
-		found = true
-		break
 	}
-	if !found {
-		spec.Sources = append(spec.Sources, core.CollectionSource{Kind: "titles", Keys: []string{key.String()}})
+	index := slices.IndexFunc(spec.Sources, func(source core.CollectionSource) bool {
+		return source.Kind == "titles"
+	})
+	if index < 0 {
+		index = len(spec.Sources)
+		spec.Sources = append(spec.Sources, core.CollectionSource{Kind: "titles"})
+	}
+	source := &spec.Sources[index]
+	seen := make(map[string]bool, len(source.Keys))
+	for _, key := range source.Keys {
+		seen[key] = true
+	}
+	before := len(source.Keys)
+	for _, key := range keys {
+		if name := key.String(); !seen[name] {
+			source.Keys = append(source.Keys, name)
+			seen[name] = true
+		}
+	}
+	if len(source.Keys) == before {
+		return collectionID, nil
 	}
 	data, err := json.Marshal(spec)
 	if err != nil {

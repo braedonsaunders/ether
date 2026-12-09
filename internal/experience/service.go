@@ -2252,21 +2252,23 @@ func (s *Service) search(ctx context.Context, viewer *core.Viewer, device core.D
 	show := false
 	seenType := make(map[core.MediaType]bool)
 	if s.d.PluginLibraries != nil {
-		views, err := s.storedViews(ctx, v)
+		libs, err := s.d.PluginLibraries.Libraries(ctx)
 		if err != nil {
 			return frontend.SearchPage{}, false, err
 		}
-		for _, view := range views {
-			if view.KindKey != "" {
+		for _, lib := range libs {
+			if lib.Source == core.LibraryPlugin || !v.AllowsLibrary(lib.ID) {
 				continue
 			}
-			if !seenType[view.Type] {
-				seenType[view.Type] = true
-				types = append(types, view.Type)
+			typ, _, published := s.publishedLibrary(ctx, lib)
+			if !published {
+				continue
 			}
-			if view.Type == core.TypeShow {
-				show = true
+			if !seenType[typ] {
+				seenType[typ] = true
+				types = append(types, typ)
 			}
+			show = show || typ == core.TypeShow
 		}
 	} else {
 		for _, lib := range s.libraries() {
@@ -2338,7 +2340,13 @@ func (s *Service) search(ctx context.Context, viewer *core.Viewer, device core.D
 	}()
 	var items []core.Title
 	if len(types) > 0 {
-		candidates, err := s.d.Search.Find(findCtx, v, query, types, window)
+		search := s.d.Search
+		if s.d.PluginLibraries != nil {
+			// The first shelf of this media type is not an access verdict.
+			// Authorize the candidates against all allowed libraries below.
+			search.Visibility = withoutSectionCheck(search.Visibility)
+		}
+		candidates, err := search.Find(findCtx, v, query, types, window)
 		if err != nil {
 			<-pluginDone
 			return frontend.SearchPage{}, false, err

@@ -182,7 +182,7 @@ export function CommandSearch({ compact = false }: { compact?: boolean } = {}) {
             `${ACTION_PREFIX}${encodeURIComponent(c.owner)}/${encodeURIComponent(c.meta!.action!)}`,
         }));
       if (actions.length) groups.push({ id: "actions", label: t("Actions"), hits: actions });
-      const [viewers, collections, liveTV] = await Promise.all([
+      const [viewers, collections, liveTV, titles] = await Promise.all([
         loadViewers().catch(() => []),
         api.collections().catch(() => []),
         q.trim()
@@ -191,8 +191,23 @@ export function CommandSearch({ compact = false }: { compact?: boolean } = {}) {
               programmes: { id: string; channelId: string; title: string; episodeTitle?: string }[];
             }>(`/livetv/search?q=${encodeURIComponent(q)}`, { signal }).catch(() => null)
           : null,
+        q.trim().length >= 3
+          ? api.searchCatalog(q.trim(), undefined, 6, signal, true).catch(() => [])
+          : [],
       ]);
       if (signal.aborted) return { groups: [], total: 0 };
+      if (titles.length)
+        groups.push({
+          id: "titles",
+          label: t("Titles"),
+          hits: titles.map((title) => ({
+            id: title.key,
+            type: title.type,
+            title: title.title,
+            subtitle: title.year ? String(title.year) : undefined,
+            href: `/libraries?title=${encodeURIComponent(title.key)}`,
+          })),
+        });
       const people = viewers
         .filter((v) => matches(q, viewerName(v), v.username))
         .slice(0, 5)

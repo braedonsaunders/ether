@@ -884,6 +884,9 @@ func (i *instance) browseRoutes() error {
 	if err := i.clientCompatibilityRoutes(); err != nil {
 		return err
 	}
+	if err := add("POST", "/Collections/{collectionId}/Items", i.addCollectionItems); err != nil {
+		return err
+	}
 	return i.playlistRoutes()
 }
 
