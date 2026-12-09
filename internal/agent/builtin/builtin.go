@@ -40,7 +40,9 @@ type Deps struct {
 	QualityRules QualityRulesService // optional
 	Frontends    FrontendService
 	Server       ServerService
-	Flows        FlowsService // optional
+	Flows        FlowsService  // optional
+	Viewers      ViewerService // optional
+	Pages        PageService   // optional
 	OwnerUser    func(ctx context.Context) (*core.User, error)
 	Routes       func() []RouteInfo
 	Now          func() time.Time
@@ -266,6 +268,7 @@ func All(d Deps) []tools.Tool {
 	out = append(out, onairTools(d)...)
 	out = append(out, channelBuilderTools(d)...)
 	out = append(out, flowsTools(d)...)
+	out = append(out, homeScreenTools(d)...)
 	if d.LiveTV == nil {
 		out = slices.DeleteFunc(out, func(t tools.Tool) bool {
 			return strings.HasPrefix(t.Name, "livetv_") || t.Name == "source_add_m3u" || t.Name == "look_draft"
