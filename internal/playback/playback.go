@@ -1476,9 +1476,15 @@ func (m *Manager) runFlight(ctx context.Context, f *flight, fk flightKey, user *
 	}
 	playAt, attemptAt, canceledAt := f.playAt, f.attemptAt, f.canceledAt
 	m.mu.Unlock()
-	if s != nil && !playAt.IsZero() {
+	if s != nil && (!playAt.IsZero() || !attemptAt.IsZero()) {
+		// A bounded surface prepare (Vela) returns ErrPrepareSlow and the
+		// client polls until a retry finds the session. Only the first
+		// poll is the viewer's Play, and it is recorded as the attempt,
+		// not as playAt; without it the start time would count from the
+		// last poll. The earliest request wins.
 		s.mu.Lock()
 		s.exp.noteRequest(playAt)
+		s.exp.noteRequest(attemptAt)
 		s.mu.Unlock()
 	}
 	f.sess, f.err = s, err
