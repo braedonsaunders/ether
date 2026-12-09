@@ -183,6 +183,8 @@ function protocolLabel(value: string) {
       return "Silo";
     case "stremio":
       return "Stremio";
+    case "vela":
+      return "Vela";
     case "webdav":
       return t("Files");
     case "dlna":
