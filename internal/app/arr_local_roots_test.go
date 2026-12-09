@@ -909,3 +909,47 @@ func mustJSON(t *testing.T, v any) string {
 	}
 	return string(b)
 }
+
+func TestLocalArrForRootPreservesSymlinkRelPath(t *testing.T) {
+	ctx := context.Background()
+	a := arrRootsTestApp(t)
+	base := t.TempDir()
+	etherRoot := filepath.Join(base, "library", "movies")
+	externalDir := filepath.Join(base, "downloads", "complete", "Film.2024")
+	if err := os.MkdirAll(filepath.Join(etherRoot, "Film (2024)"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(externalDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	targetFile := filepath.Join(externalDir, "film.mkv")
+	if err := os.WriteFile(targetFile, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	linkPath := filepath.Join(etherRoot, "Film (2024)", "film.mkv")
+	if err := os.Symlink(targetFile, linkPath); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+
+	row := config.ArrIntegration{
+		ID: "radarr-1", Kind: "radarr", Name: "Radarr", URL: "http://radarr.test", APIKey: "k",
+		ArrSyncSettings: config.ArrSyncSettings{ArrPath: etherRoot, EtherPath: etherRoot},
+	}
+	if err := a.cfg.Update(func(c *config.Config) error { c.ArrIntegrations = []config.ArrIntegration{row}; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	seedArrSnapshot(t, a, row, collections.ArrItem{
+		ID: 5, TMDB: 603, HasFile: true,
+		Path:      filepath.ToSlash(filepath.Join(etherRoot, "Film (2024)")),
+		MovieFile: collections.ArrFile{RelativePath: "film.mkv", Size: 1},
+	}, core.MovieKey(603))
+
+	infos, err := a.localArrForRoot(ctx, localmedia.Root{Path: etherRoot})
+	if err != nil {
+		t.Fatalf("localArrForRoot: %v", err)
+	}
+	info, ok := infos["Film (2024)/film.mkv"]
+	if !ok || info.IDs.TMDB != 603 || info.Kind != "movie" {
+		t.Fatalf("expected symlinked movie relative path to map to TMDB 603, got %+v", infos)
+	}
+}

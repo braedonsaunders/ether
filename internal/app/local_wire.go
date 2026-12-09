@@ -155,6 +155,7 @@ func (a *App) localArrForRoot(ctx context.Context, root localmedia.Root) (map[st
 		return nil, nil
 	}
 	rootPath := filepath.Clean(root.Path)
+	canonicalRoot := canonicalFolder(rootPath)
 	out := map[string]identify.ArrInfo{}
 	for _, row := range a.cfg.Read().ArrIntegrations {
 		if row.Disabled {
@@ -163,6 +164,17 @@ func (a *App) localArrForRoot(ctx context.Context, root localmedia.Root) (map[st
 		mappings := a.arrPathMappings(ctx, row)
 		if len(mappings) == 0 {
 			continue
+		}
+		type resolvedMapping struct {
+			ArrPathMapping
+			canonicalEther string
+		}
+		resolvedMappings := make([]resolvedMapping, len(mappings))
+		for i, m := range mappings {
+			resolvedMappings[i] = resolvedMapping{
+				ArrPathMapping: m,
+				canonicalEther: canonicalFolder(m.EtherRoot),
+			}
 		}
 		source := core.CatalogueSourceStorageKey(core.ArrCatalogueSourcePrefix + row.ID)
 		rows, err := a.db.QueryContext(ctx,
@@ -202,17 +214,19 @@ func (a *App) localArrForRoot(ctx context.Context, root localmedia.Root) (map[st
 				if raw == "" {
 					return
 				}
-				for _, m := range mappings {
+				for _, m := range resolvedMappings {
 					rel, ok := relativeArrPath(m.ArrRoot, slashArrPath(raw))
 					if !ok {
 						continue
 					}
-					etherAbs := filepath.Join(m.EtherRoot, filepath.FromSlash(rel))
-					rootRel, ok := folderRel(rootPath, etherAbs)
-					if !ok || rootRel == "" {
+					etherAbs := filepath.Join(m.canonicalEther, filepath.FromSlash(rel))
+					// Compute relative path lexically under the canonical root instead of
+					// dereferencing leaf file symlinks that point to external mounts.
+					rootRel, err := filepath.Rel(canonicalRoot, etherAbs)
+					if err != nil || rootRel == "." || !filepath.IsLocal(rootRel) {
 						continue
 					}
-					out[rootRel] = info
+					out[filepath.ToSlash(rootRel)] = info
 					return
 				}
 			}
