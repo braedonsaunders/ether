@@ -124,17 +124,23 @@ func New(opts Options) *Service {
 }
 
 // entry is one anime database entry (a season, cour, film or special).
-type entry struct {
-	IDs        map[string]int64 `json:"ids"`
-	Kind       string           `json:"kind,omitempty"`       // TV, ONA, OVA, MOVIE, SPECIAL
-	Season     int              `json:"season"`               // TMDB (or TVDB in tvdbShows) season; -1 when none
-	Offset     int              `json:"offset,omitempty"`     // episodes before the entry's first episode
-	TVDBSeason int              `json:"tvdbSeason"`           // TVDB season; -1 when none or non-numeric
-	TVDBOffset int              `json:"tvdbOffset,omitempty"` // TVDB episodes before the entry's first episode
-	Fribb      bool             `json:"fribb,omitempty"`      // true when authoritative from Fribb
+type entry = Entry
+
+// Entry describes one anime mapping in the selected provider order. Cached entries are read-only.
+type Entry struct {
+	Names        []string         `json:"names,omitempty"`
+	EpisodeCount int              `json:"episodeCount,omitempty"`
+	IDs          map[string]int64 `json:"ids"`
+	Kind         string           `json:"kind,omitempty"`       // TV, ONA, OVA, MOVIE, SPECIAL
+	Season       int              `json:"season"`               // TMDB (or TVDB in tvdbShows) season; -1 when none
+	Offset       int              `json:"offset,omitempty"`     // episodes before the entry's first episode
+	TVDBSeason   int              `json:"tvdbSeason"`           // TVDB season; -1 when none or non-numeric
+	TVDBOffset   int              `json:"tvdbOffset,omitempty"` // TVDB episodes before the entry's first episode
+	Fribb        bool             `json:"fribb,omitempty"`      // true when authoritative from Fribb
 }
 
 type index struct {
+	generation uint64
 	shows      map[int64][]entry  // TMDB tv id
 	movies     map[int64][]entry  // TMDB movie id
 	tvdbShows  map[int64][]entry  // TVDB show id (Season/Offset hold TVDB numbering)
@@ -152,6 +158,8 @@ type persistedIndex struct {
 
 // rawRecord is an intermediate dataset entry prior to multi-source merging.
 type rawRecord struct {
+	names         []string
+	episodes      int
 	ids           map[string]int64
 	kind          string
 	tmdbTV        []int64
@@ -332,7 +340,10 @@ func parseAnimeListsRecords(r io.Reader) ([]*rawRecord, error) {
 				imdbStr = attr.Value
 			}
 		}
-		if err := dec.Skip(); err != nil {
+		var body struct {
+			Name string `xml:"name"`
+		}
+		if err := dec.DecodeElement(&body, &se); err != nil {
 			return nil, fmt.Errorf("animemap: bad anime-lists XML anime entry: %w", err)
 		}
 		anidb, err := strconv.ParseInt(strings.TrimSpace(anidbStr), 10, 64)
@@ -344,6 +355,7 @@ func parseAnimeListsRecords(r io.Reader) ([]*rawRecord, error) {
 			season:     -1,
 			tvdbSeason: -1,
 		}
+		rec.names = entryNames(nil, body.Name)
 		rec.tmdbTV = csvPositiveInts(tmdbTVStr)
 		for _, m := range csvPositiveInts(tmdbMovieStr) {
 			if len(rec.tmdbTV) == 0 || !slices.Contains(rec.tmdbTV, m) {
@@ -437,8 +449,11 @@ func parseOfflineDatabaseRecords(r io.Reader) ([]*rawRecord, error) {
 		sawData = true
 		for dec.More() {
 			var item struct {
-				Type    string   `json:"type"`
-				Sources []string `json:"sources"`
+				Title    string   `json:"title"`
+				Synonyms []string `json:"synonyms"`
+				Episodes int      `json:"episodes"`
+				Type     string   `json:"type"`
+				Sources  []string `json:"sources"`
 			}
 			if err := dec.Decode(&item); err != nil {
 				return nil, fmt.Errorf("animemap: bad offline database entry: %w", err)
@@ -448,8 +463,10 @@ func parseOfflineDatabaseRecords(r io.Reader) ([]*rawRecord, error) {
 				continue
 			}
 			out = append(out, &rawRecord{
-				ids:  ids,
-				kind: strings.ToUpper(strings.TrimSpace(item.Type)),
+				names:    entryNames([]string{item.Title}, item.Synonyms...),
+				episodes: max(0, item.Episodes),
+				ids:      ids,
+				kind:     strings.ToUpper(strings.TrimSpace(item.Type)),
 			})
 		}
 		if endTok, err := dec.Token(); err != nil || endTok != json.Delim(']') {
@@ -522,6 +539,28 @@ func parseSourceURL(u string) (string, int64) {
 	return db, v
 }
 
+func entryNames(first []string, more ...string) []string {
+	var out []string
+	seen := make(map[string]bool)
+	for _, group := range [][]string{first, more} {
+		for _, name := range group {
+			name = strings.TrimSpace(name)
+			if len(name) == 0 || len(name) > 512 {
+				continue
+			}
+			key := strings.ToLower(name)
+			if !seen[key] {
+				seen[key] = true
+				out = append(out, name)
+				if len(out) == 128 {
+					return out
+				}
+			}
+		}
+	}
+	return out
+}
+
 // buildIndex merges Fribb (authoritative) with Anime-Lists XML and
 // anime-offline-database JSON ("Fribb wins, others fill gaps").
 func buildIndex(fribb, xmlList, aodb []*rawRecord) *index {
@@ -584,6 +623,10 @@ func buildIndex(fribb, xmlList, aodb []*rawRecord) *index {
 		if len(matches) == 0 {
 			return
 		}
+		if len(matches) == 1 {
+			rec.names = entryNames(rec.names, matches[0].names...)
+			rec.episodes = matches[0].episodes
+		}
 		for _, db := range allDatabases {
 			if rec.ids[db] > 0 {
 				continue // Existing ID wins.
@@ -631,6 +674,7 @@ func buildIndex(fribb, xmlList, aodb []*rawRecord) *index {
 		if anidb := f.ids[AniDB]; anidb > 0 {
 			if xs := xmlByAniDB[anidb]; len(xs) == 1 {
 				x := xs[0]
+				f.names = entryNames(x.names, f.names...)
 				if len(f.tmdbTV) == 0 && len(f.tmdbMovies) == 0 {
 					f.tmdbTV = x.tmdbTV
 					f.tmdbMovies = x.tmdbMovies
@@ -686,16 +730,18 @@ func buildIndex(fribb, xmlList, aodb []*rawRecord) *index {
 			TVDBOffset: rec.tvdbOffset,
 			Fribb:      rec.fribb,
 		}
+		show := e
+		show.Names, show.EpisodeCount = rec.names, rec.episodes
 		if allowTMDB {
 			for _, tv := range rec.tmdbTV {
-				idx.shows[tv] = append(idx.shows[tv], e)
+				idx.shows[tv] = append(idx.shows[tv], show)
 			}
 			for _, m := range rec.tmdbMovies {
 				idx.movies[m] = append(idx.movies[m], e)
 			}
 		}
 		if allowTVDB {
-			tvdbEntry := e
+			tvdbEntry := show
 			tvdbEntry.Season = rec.tvdbSeason
 			tvdbEntry.Offset = rec.tvdbOffset
 			for _, tvdb := range rec.tvdb {
@@ -830,20 +876,48 @@ func (s *Service) Lookup(ctx context.Context, req core.SearchRequest, db string)
 // LookupCached answers from the in-memory index or the durable local disk
 // cache (even if past TTL) without ever performing network I/O.
 func (s *Service) LookupCached(req core.SearchRequest, db string) (id int64, episode int, ok bool) {
+	idx := s.cachedIndex()
+	if idx == nil {
+		return 0, 0, false
+	}
+	return idx.lookup(req, db)
+}
+
+// EntriesCached reads an immutable show bucket without initiating a refresh.
+func (s *Service) EntriesCached(req core.SearchRequest) ([]Entry, uint64) {
+	if !req.AnimeEpisode() {
+		return nil, 0
+	}
+	order := req.EffectiveEpisodeOrder()
+	if order.Kind != core.OrderAired {
+		return nil, 0
+	}
+	idx := s.cachedIndex()
+	if idx == nil {
+		return nil, 0
+	}
+	switch order.Source {
+	case core.MetadataTMDB:
+		return idx.shows[req.IDs.TMDB], idx.generation
+	case core.MetadataTVDB:
+		return idx.tvdbShows[req.IDs.TVDB], idx.generation
+	}
+	return nil, 0
+}
+
+func (s *Service) cachedIndex() *index {
 	s.mu.Lock()
 	if s.idx == nil && s.opts.CacheDir != "" && !s.diskChecked {
 		s.diskChecked = true
 		if idx, savedAt, err := s.readDiskCache(); err == nil {
+			idx.generation = 1
 			s.idx = idx
 			s.loadedAt = savedAt
 		}
 	}
 	idx := s.idx
 	s.mu.Unlock()
-	if idx == nil {
-		return 0, 0, false
-	}
-	return idx.lookup(req, db)
+	return idx
 }
 
 // LookupCour maps an offset TMDB anime season episode to its 1-based cour
@@ -1152,6 +1226,7 @@ func (s *Service) load(ctx context.Context) (*index, error) {
 		if s.idx == nil && s.opts.CacheDir != "" && !s.diskChecked {
 			s.diskChecked = true
 			if diskIdx, savedAt, err := s.readDiskCache(); err == nil {
+				diskIdx.generation = 1
 				s.idx = diskIdx
 				s.loadedAt = savedAt
 			}
@@ -1202,6 +1277,10 @@ func (s *Service) load(ctx context.Context) (*index, error) {
 				return stale, nil
 			}
 			return nil, ErrUnavailable
+		}
+		idx.generation = 1
+		if s.idx != nil {
+			idx.generation = s.idx.generation + 1
 		}
 		s.idx, s.loadedAt, s.failedAt = idx, savedAt, time.Time{}
 		s.mu.Unlock()
@@ -1343,6 +1422,9 @@ func (s *Service) writeDiskCache(idx *index, savedAt time.Time) error {
 	data, err := json.Marshal(snap)
 	if err != nil {
 		return err
+	}
+	if int64(len(data)) > s.opts.MaxBytes {
+		return fmt.Errorf("animemap: snapshot exceeds %d bytes", s.opts.MaxBytes)
 	}
 	return atomicfile.Write(s.cacheFilePath(), data, 0o644)
 }

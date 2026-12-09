@@ -764,6 +764,11 @@ type SearchRequest struct {
 	Released time.Time `json:"-"`
 }
 
+// AnimeEpisode limits entry matching to numbered seasons of flagged episodes.
+func (r SearchRequest) AnimeEpisode() bool {
+	return r.Anime && r.Type == TypeEpisode && r.Season > 0
+}
+
 // EffectiveEpisodeOrder returns the episode order whose coordinates this
 // search uses, defaulting to EpisodeSource (or TMDB) aired order.
 func (r SearchRequest) EffectiveEpisodeOrder() EpisodeOrder {
