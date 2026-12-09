@@ -79,10 +79,10 @@ func serveWeb(w http.ResponseWriter, r *http.Request, emby bool, originFn origin
 	}
 	w.Header().Set("Content-Type", webContentType(rel))
 	w.Header().Set("Cache-Control", webCacheControl(rel))
-	if webclient.SubtitleAdapterAsset(rel) {
+	if webclient.AdaptedAsset(rel) {
 		raw, err := os.ReadFile(info)
 		if err == nil {
-			raw, err = webclient.AdaptSubtitles(rel, raw)
+			raw, err = webclient.Adapt(rel, raw)
 		}
 		if err != nil {
 			http.Error(w, "web player unavailable", http.StatusServiceUnavailable)
