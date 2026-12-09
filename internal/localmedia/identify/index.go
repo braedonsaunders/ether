@@ -558,7 +558,7 @@ func (ix *index) setVersionGroup(p *Proposal, parsed parsedName, fc folderContex
 	if key == "" {
 		return
 	}
-	p.VersionGroup = dirOf(p.RelPath) + "\x00" + key + "\x00" + strconv.Itoa(parsed.Year)
+	p.VersionGroup = dirOf(p.RelPath) + "\x1f" + key + "\x1f" + strconv.Itoa(parsed.Year)
 }
 
 // nfoFor finds and parses the NFO that identifies an item: movie.nfo

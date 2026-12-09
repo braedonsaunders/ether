@@ -505,3 +505,28 @@ func TestReviewSidecars(t *testing.T) {
 		}
 	})
 }
+
+func TestVersionGroupNoNULBytes(t *testing.T) {
+	entries := []Entry{
+		{RelPath: "Film (2024)/Film (2024) - 2160p.mkv", Kind: KindVideo},
+		{RelPath: "Film (2024)/Film (2024) - 1080p.mkv", Kind: KindVideo},
+	}
+	props, err := Identify(context.Background(), entries, Options{})
+	if err != nil {
+		t.Fatalf("Identify: %v", err)
+	}
+	if len(props) != 2 {
+		t.Fatalf("expected 2 proposals, got %d", len(props))
+	}
+	for _, p := range props {
+		if p.VersionGroup == "" {
+			t.Fatalf("%s has empty VersionGroup", p.RelPath)
+		}
+		if strings.ContainsRune(p.VersionGroup, 0) {
+			t.Fatalf("%s VersionGroup %q contains NUL byte", p.RelPath, p.VersionGroup)
+		}
+	}
+	if props[0].VersionGroup != props[1].VersionGroup {
+		t.Fatalf("VersionGroup mismatch: %q != %q", props[0].VersionGroup, props[1].VersionGroup)
+	}
+}
