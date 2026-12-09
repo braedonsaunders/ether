@@ -22,7 +22,7 @@ func (s *Server) labPartRedirect(w http.ResponseWriter, r *http.Request) bool {
 	part := chi.URLParam(r, "part")
 	for _, pair := range strings.Split(spec, ",") {
 		id, target, ok := strings.Cut(strings.TrimSpace(pair), "=")
-		if !ok || id != part || target == "" {
+		if !ok || (id != part && id != "*") || target == "" {
 			continue
 		}
 		names := make([]string, 0, len(r.Header))
