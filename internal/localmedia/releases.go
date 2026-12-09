@@ -68,8 +68,29 @@ func identityMatchCTE(id TitleIdentity) (string, []any, bool) {
 	return `WITH matches(id) AS (` + strings.Join(branches, ` UNION `) + `) `, args, true
 }
 
-func appendAllowedLibrariesFilter(ctx context.Context, q string, args []any) (string, []any) {
+func (s *Service) effectiveAllowedLibraries(ctx context.Context, matchKind string) ([]core.LibraryID, bool) {
 	allowed, restricted := core.CatalogViewerAllowedLibraries(ctx)
+	if !restricted {
+		return nil, false
+	}
+	if matchKind == "" || s.expandAllowedLibraries == nil {
+		return allowed, true
+	}
+	extra := s.expandAllowedLibraries(ctx, allowed, matchKind)
+	if len(extra) == 0 {
+		return allowed, true
+	}
+	out := slices.Clone(allowed)
+	for _, id := range extra {
+		if !slices.Contains(out, id) {
+			out = append(out, id)
+		}
+	}
+	return out, true
+}
+
+func (s *Service) appendAllowedLibrariesFilter(ctx context.Context, matchKind, q string, args []any) (string, []any) {
+	allowed, restricted := s.effectiveAllowedLibraries(ctx, matchKind)
 	if !restricted {
 		return q, args
 	}
@@ -101,7 +122,7 @@ func (s *Service) LocalReleases(ctx context.Context, id TitleIdentity, season, e
 			WHERE r.online<>0 AND f.match_state='matched' AND f.missing_since=0 AND f.unreadable=0 AND (f.size>0 OR f.kind=?)
 			AND f.kind IN (?, ?, ?) AND f.match_kind='movie'`
 		args = append(args, int(KindDisc), int(KindVideo), int(KindDisc), int(KindStrm))
-		q, args = appendAllowedLibrariesFilter(ctx, q, args)
+		q, args = s.appendAllowedLibrariesFilter(ctx, "movie", q, args)
 		q += ` ORDER BY f.size DESC, f.id`
 	} else {
 		q = cte + `SELECT f.id, f.relpath, f.size, f.mtime, f.match_kind, f.season, f.edition, f.probe, f.kind,
@@ -114,7 +135,7 @@ func (s *Service) LocalReleases(ctx context.Context, id TitleIdentity, season, e
 			AND f.kind IN (?, ?, ?) AND f.match_kind='episode'
 			AND EXISTS (SELECT 1 FROM local_file_episodes e WHERE e.file_id=f.id AND e.season=? AND e.episode=?)`
 		args = append(args, int(KindDisc), int(KindVideo), int(KindDisc), int(KindStrm), season, episode)
-		q, args = appendAllowedLibrariesFilter(ctx, q, args)
+		q, args = s.appendAllowedLibrariesFilter(ctx, "episode", q, args)
 		q += ` ORDER BY f.size DESC, f.id, ep.season, ep.episode`
 	}
 	rows, err := s.db.QueryContext(ctx, q, args...)
@@ -236,14 +257,16 @@ func (s *Service) HasLocalFile(ctx context.Context, id TitleIdentity, season, ep
 		WHERE r.online<>0 AND f.match_state='matched' AND f.missing_since=0 AND f.unreadable=0 AND (f.size>0 OR f.kind=?)
 		AND f.kind IN (?, ?, ?)`
 	args = append(args, int(KindDisc), int(KindVideo), int(KindDisc), int(KindStrm))
+	matchKind := "episode"
 	if season < 0 {
 		q += ` AND f.match_kind='movie'`
+		matchKind = "movie"
 	} else {
 		q += ` AND f.match_kind='episode' AND EXISTS (SELECT 1 FROM local_file_episodes e
 			WHERE e.file_id=f.id AND e.season=? AND e.episode=?)`
 		args = append(args, season, episode)
 	}
-	q, args = appendAllowedLibrariesFilter(ctx, q, args)
+	q, args = s.appendAllowedLibrariesFilter(ctx, matchKind, q, args)
 	q += ` LIMIT 1`
 	var one int
 	err := s.db.QueryRowContext(ctx, q, args...).Scan(&one)
@@ -306,7 +329,11 @@ func (s *Service) AbsolutePath(ctx context.Context, fileID int64) (string, Root,
 	if err != nil {
 		return "", Root{}, File{}, err
 	}
-	if allowed, restricted := core.CatalogViewerAllowedLibraries(ctx); restricted && !slices.Contains(allowed, root.LibraryID) {
+	matchKind := ""
+	if f.MatchState == StateMatched && (f.MatchKind == "movie" || f.MatchKind == "episode") {
+		matchKind = f.MatchKind
+	}
+	if allowed, restricted := s.effectiveAllowedLibraries(ctx, matchKind); restricted && !slices.Contains(allowed, root.LibraryID) {
 		return "", Root{}, File{}, ErrNotFound
 	}
 	if !root.Online || !f.MissingSince.IsZero() {
@@ -610,7 +637,7 @@ func (s *Service) ListPersonal(ctx context.Context, libraryID core.LibraryID, li
 		q += ` AND r.library_id=?`
 		args = append(args, int64(libraryID))
 	}
-	q, args = appendAllowedLibrariesFilter(ctx, q, args)
+	q, args = s.appendAllowedLibrariesFilter(ctx, "", q, args)
 	q += ` ORDER BY p.folder_chain, p.title, p.file_id LIMIT ? OFFSET ?`
 	args = append(args, limit, offset)
 	rows, err := s.db.QueryContext(ctx, q, args...)

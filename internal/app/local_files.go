@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 
@@ -27,7 +28,10 @@ func (a *App) localMediaService() *localmedia.Service {
 	if a.localMedia != nil {
 		return a.localMedia
 	}
-	svc, err := localmedia.New(a.db, localmedia.Options{Logger: a.log})
+	svc, err := localmedia.New(a.db, localmedia.Options{
+		Logger:                 a.log,
+		ExpandAllowedLibraries: a.expandLocalAllowedLibraries,
+	})
 	if err != nil {
 		if a.log != nil {
 			a.log.Warn("local files unavailable", "err", err)
@@ -45,6 +49,59 @@ func (a *App) localMediaService() *localmedia.Service {
 		return svc.OpenSidecar(context.Background(), fileID, index)
 	})
 	return svc
+}
+
+func isUnpresented(p core.Presentations) bool {
+	return !p.AdapterOnly &&
+		p.Vela == nil &&
+		p.Plex == nil &&
+		p.MediaBrowser == nil &&
+		p.Stremio == nil &&
+		p.Xtream == nil &&
+		p.Silo == nil
+}
+
+// expandLocalAllowedLibraries extends a restricted viewer's library access
+// to unpresented local-folders backing libraries for matched movies or episodes
+// when the viewer already has access to a catalogue library of that media type.
+func (a *App) expandLocalAllowedLibraries(ctx context.Context, allowed []core.LibraryID, matchKind string) []core.LibraryID {
+	if a == nil || a.libraries == nil || len(allowed) == 0 {
+		return nil
+	}
+	var wantType core.MediaType
+	var builtinID core.LibraryID
+	switch matchKind {
+	case "movie":
+		wantType, builtinID = core.TypeMovie, core.LibraryMovies
+	case "episode":
+		wantType, builtinID = core.TypeShow, core.LibraryShows
+	default:
+		return nil
+	}
+	libs, err := a.libraries.List(ctx)
+	if err != nil {
+		return nil
+	}
+	hasCatalogue := slices.Contains(allowed, builtinID)
+	if !hasCatalogue {
+		for _, lib := range libs {
+			if !lib.Hidden && (lib.Source == core.LibraryBuiltin || lib.Source == core.LibraryCatalog) &&
+				lib.MediaType == wantType && slices.Contains(allowed, lib.ID) {
+				hasCatalogue = true
+				break
+			}
+		}
+	}
+	if !hasCatalogue {
+		return nil
+	}
+	var extra []core.LibraryID
+	for _, lib := range libs {
+		if lib.Source == core.LibraryLocalFolders && !lib.Hidden && isUnpresented(lib.Present) && !slices.Contains(allowed, lib.ID) {
+			extra = append(extra, lib.ID)
+		}
+	}
+	return extra
 }
 
 // localSidecars lists a title's local-file sidecar subtitles for

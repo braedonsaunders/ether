@@ -8,6 +8,33 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
+func isNativeLocalFile(r core.Release) bool {
+	return strings.HasPrefix(r.GUID, "local-file:")
+}
+
+// stripNativeLocalFiles removes native local-file: releases from shared
+// search batches and cache entries when the indexer supports viewer-scoped
+// NativeLocalFileReleases, so detached/shared searches cannot leak
+// restricted local files across viewers.
+func (s *Service) stripNativeLocalFiles(in []core.Release) []core.Release {
+	if s == nil || s.indexer == nil {
+		return in
+	}
+	if _, ok := s.indexer.(core.NativeLocalFileIndexer); !ok {
+		return in
+	}
+	if !slices.ContainsFunc(in, isNativeLocalFile) {
+		return in
+	}
+	out := make([]core.Release, 0, len(in))
+	for _, r := range in {
+		if !isNativeLocalFile(r) {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
 // MayHaveLocalFile reports without running plugin searches or filesystem I/O
 // whether req.Title may have a reachable local file.
 func (s *Service) MayHaveLocalFile(ctx context.Context, req core.ResolveRequest) bool {

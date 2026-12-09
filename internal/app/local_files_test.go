@@ -18,6 +18,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/debrid"
+	"github.com/braedonsaunders/ether/internal/libraries"
 	"github.com/braedonsaunders/ether/internal/localmedia"
 	"github.com/braedonsaunders/ether/internal/plugins/adapters"
 	"github.com/braedonsaunders/ether/internal/safefetch"
@@ -270,5 +271,107 @@ func TestPrepareLocalFilePlaysSTRMPlainAndArrDownload(t *testing.T) {
 	}
 	if string(gotArr) != "GRABBED-NZB-BYTES" || stubSrc.fetched.ID != arrGrab.ID {
 		t.Fatalf("arr download .strm resolved wrong payload: %q fetched=%+v", string(gotArr), stubSrc.fetched)
+	}
+}
+
+func TestExpandLocalAllowedLibrariesCatalogueVsPresented(t *testing.T) {
+	ctx := context.Background()
+	db := store.OpenTest(t)
+	libSvc, err := libraries.New(ctx, db, libraries.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := &App{db: db, libraries: libSvc}
+	svc := a.localMediaService()
+	if svc == nil {
+		t.Fatal("localMediaService returned nil")
+	}
+
+	moviesLib, err := libSvc.CreateLocalFolders(ctx, "Movies on disk", core.Presentations{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	showsLib, err := libSvc.CreateLocalFolders(ctx, "Shows on disk", core.Presentations{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	presentedLib, err := libSvc.CreateLocalFolders(ctx, "Private Rips", core.Presentations{
+		Plex: &core.PlexPresentation{Base: "movie"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	addRootAndFiles := func(libID core.LibraryID, files []string, proposals []localmedia.Proposal) map[string]core.Release {
+		dir := t.TempDir()
+		var changes []localmedia.Change
+		for i, name := range files {
+			if err := os.WriteFile(filepath.Join(dir, name), []byte("video-data"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			changes = append(changes, localmedia.Change{
+				Op: localmedia.OpAdded,
+				Entry: localmedia.Entry{
+					RelPath: name, Size: 10, Kind: localmedia.KindVideo,
+					Key: localmedia.FileKey{Volume: 1, Index: uint64(i + 1)},
+				},
+			})
+		}
+		root, err := svc.CreateRoot(ctx, libID, dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := svc.ApplyChanges(ctx, root.ID, changes); err != nil {
+			t.Fatal(err)
+		}
+		if err := svc.ApplyProposals(ctx, root.ID, proposals); err != nil {
+			t.Fatal(err)
+		}
+		stored, err := svc.ListFilesInDir(ctx, root.ID, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := make(map[string]core.Release, len(stored))
+		for _, f := range stored {
+			guid := localmedia.GUIDFor(f.ID)
+			out[f.RelPath] = core.Release{
+				ID: localmedia.ReleaseIDFor(guid), GUID: guid, Name: f.RelPath, Protocol: "direct", Size: f.Size,
+			}
+		}
+		return out
+	}
+
+	moviesRels := addRootAndFiles(moviesLib.ID, []string{"movie.mkv", "personal.mkv"}, []localmedia.Proposal{
+		{RelPath: "movie.mkv", Kind: "movie", Confidence: 0.95, Source: "nfo", Candidates: []localmedia.Candidate{{TMDB: 603, Kind: "movie"}}},
+		{RelPath: "personal.mkv", Kind: "personal", Source: "parse+search"},
+	})
+	showsRels := addRootAndFiles(showsLib.ID, []string{"ep.mkv"}, []localmedia.Proposal{
+		{RelPath: "ep.mkv", Kind: "episode", Confidence: 0.95, Source: "nfo", Season: 1, Episodes: []int{1}, Candidates: []localmedia.Candidate{{TMDB: 1396, Kind: "episode"}}},
+	})
+	presentedRels := addRootAndFiles(presentedLib.ID, []string{"private.mkv"}, []localmedia.Proposal{
+		{RelPath: "private.mkv", Kind: "movie", Confidence: 0.95, Source: "nfo", Candidates: []localmedia.Candidate{{TMDB: 604, Kind: "movie"}}},
+	})
+
+	movieViewer := core.WithCatalogViewer(ctx, &core.User{ID: 10, AllowedLibraries: []core.LibraryID{core.LibraryMovies}})
+	showViewer := core.WithCatalogViewer(ctx, &core.User{ID: 11, AllowedLibraries: []core.LibraryID{core.LibraryShows}})
+
+	if payload, err := a.prepareLocalFile(movieViewer, moviesRels["movie.mkv"]); err != nil || !adapters.IsLocalPayload(payload) {
+		t.Fatalf("movieViewer prepareLocalFile(movie) = %q, %v", string(payload), err)
+	}
+	if _, err := a.prepareLocalFile(movieViewer, showsRels["ep.mkv"]); !errors.Is(err, core.ErrSourceUnavailable) {
+		t.Fatalf("movieViewer prepareLocalFile(episode) = %v, want ErrSourceUnavailable", err)
+	}
+	if _, err := a.prepareLocalFile(movieViewer, moviesRels["personal.mkv"]); !errors.Is(err, core.ErrSourceUnavailable) {
+		t.Fatalf("movieViewer prepareLocalFile(personal) = %v, want ErrSourceUnavailable", err)
+	}
+	if _, err := a.prepareLocalFile(movieViewer, presentedRels["private.mkv"]); !errors.Is(err, core.ErrSourceUnavailable) {
+		t.Fatalf("movieViewer prepareLocalFile(presented local lib) = %v, want ErrSourceUnavailable", err)
+	}
+
+	if payload, err := a.prepareLocalFile(showViewer, showsRels["ep.mkv"]); err != nil || !adapters.IsLocalPayload(payload) {
+		t.Fatalf("showViewer prepareLocalFile(episode) = %q, %v", string(payload), err)
+	}
+	if _, err := a.prepareLocalFile(showViewer, moviesRels["movie.mkv"]); !errors.Is(err, core.ErrSourceUnavailable) {
+		t.Fatalf("showViewer prepareLocalFile(movie) = %v, want ErrSourceUnavailable", err)
 	}
 }

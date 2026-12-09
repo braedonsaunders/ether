@@ -801,6 +801,96 @@ func TestViewerAllowedLibrariesEnforced(t *testing.T) {
 	}
 }
 
+func TestExpandAllowedLibrariesScopesMatchKind(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	for _, name := range []string{"movie.mkv", "ep.mkv", "personal.mkv"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("video"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, svc := openSvcDB(t, localmedia.Options{
+		ExpandAllowedLibraries: func(_ context.Context, allowed []core.LibraryID, matchKind string) []core.LibraryID {
+			if matchKind == "movie" && slices.Contains(allowed, core.LibraryMovies) {
+				return []core.LibraryID{8}
+			}
+			return nil
+		},
+	})
+	root, err := svc.CreateRoot(ctx, 8, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	add(t, svc, root.ID, "movie.mkv", 1)
+	add(t, svc, root.ID, "ep.mkv", 2)
+	add(t, svc, root.ID, "personal.mkv", 3)
+	if err := svc.ApplyProposals(ctx, root.ID, []localmedia.Proposal{
+		{RelPath: "movie.mkv", Kind: "movie", Confidence: 0.95, Source: "nfo", Candidates: []localmedia.Candidate{{TMDB: 603, Kind: "movie"}}},
+		{RelPath: "ep.mkv", Kind: "episode", Confidence: 0.95, Source: "nfo", Season: 1, Episodes: []int{1}, Candidates: []localmedia.Candidate{{TMDB: 1396, Kind: "episode"}}},
+		{RelPath: "personal.mkv", Kind: "personal", Source: "parse+search"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	files, err := svc.ListFilesInDir(ctx, root.ID, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	byName := map[string]localmedia.File{}
+	for _, f := range files {
+		byName[f.RelPath] = f
+	}
+
+	movieViewerCtx := core.WithCatalogViewer(ctx, &core.User{ID: 2, AllowedLibraries: []core.LibraryID{core.LibraryMovies}})
+	otherViewerCtx := core.WithCatalogViewer(ctx, &core.User{ID: 3, AllowedLibraries: []core.LibraryID{core.LibraryShows}})
+
+	idMovie := localmedia.IdentityFromIDs(core.IDs{TMDB: 603}, "movie")
+	idShow := localmedia.IdentityFromIDs(core.IDs{TMDB: 1396}, "episode")
+
+	// Movie viewer gets matched movies in expanded library 8, never episodes or personal items.
+	if !svc.HasLocalFile(movieViewerCtx, idMovie, -1, 0) {
+		t.Fatal("movie viewer expected HasLocalFile=true via ExpandAllowedLibraries")
+	}
+	if rels, err := svc.LocalReleases(movieViewerCtx, idMovie, -1, 0); err != nil || len(rels) != 1 {
+		t.Fatalf("movie viewer LocalReleases = %+v, %v", rels, err)
+	}
+	if src, err := svc.OpenSourceGUID(movieViewerCtx, localmedia.GUIDFor(byName["movie.mkv"].ID), "r1"); err != nil {
+		t.Fatalf("movie viewer OpenSourceGUID(movie) = %v", err)
+	} else {
+		_ = src.Close()
+	}
+
+	if svc.HasLocalFile(movieViewerCtx, idShow, 1, 1) {
+		t.Fatal("movie viewer unexpectedly saw episode via movie expansion")
+	}
+	if src, err := svc.OpenSourceGUID(movieViewerCtx, localmedia.GUIDFor(byName["ep.mkv"].ID), "r2"); !errors.Is(err, localmedia.ErrNotFound) {
+		if src != nil {
+			_ = src.Close()
+		}
+		t.Fatalf("movie viewer OpenSourceGUID(ep) = %v, want ErrNotFound", err)
+	}
+	if personal, err := svc.ListPersonal(movieViewerCtx, 0, 10, 0); err != nil || len(personal) != 0 {
+		t.Fatalf("movie viewer saw personal items via expansion: %+v, %v", personal, err)
+	}
+	if src, err := svc.OpenSourceGUID(movieViewerCtx, localmedia.GUIDFor(byName["personal.mkv"].ID), "r3"); !errors.Is(err, localmedia.ErrNotFound) {
+		if src != nil {
+			_ = src.Close()
+		}
+		t.Fatalf("movie viewer OpenSourceGUID(personal) = %v, want ErrNotFound", err)
+	}
+
+	// Viewer without Movies access cannot see or open the movie when hook returns nil.
+	if svc.HasLocalFile(otherViewerCtx, idMovie, -1, 0) {
+		t.Fatal("shows-only viewer saw movie when hook did not expand")
+	}
+	if src, err := svc.OpenSourceGUID(otherViewerCtx, localmedia.GUIDFor(byName["movie.mkv"].ID), "r4"); !errors.Is(err, localmedia.ErrNotFound) {
+		if src != nil {
+			_ = src.Close()
+		}
+		t.Fatalf("shows-only viewer OpenSourceGUID(movie) = %v, want ErrNotFound", err)
+	}
+}
+
 type stubPreviewIdentifier struct {
 	fn func(relDir string, entries []localmedia.Entry) []localmedia.Proposal
 }

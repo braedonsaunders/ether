@@ -29,15 +29,21 @@ type Options struct {
 	Yield func(ctx context.Context) error
 	// BatchSize overrides the default 500 (tests).
 	BatchSize int
+	// ExpandAllowedLibraries optionally expands a restricted viewer's allowed
+	// library IDs for matched catalogue files ("movie" or "episode") stored
+	// inside unpresented backing local-folders libraries. Personal items always
+	// pass an empty matchKind and never expand.
+	ExpandAllowedLibraries func(ctx context.Context, allowed []core.LibraryID, matchKind string) []core.LibraryID
 }
 
 // Service is the local-files store. db must already be migrated.
 type Service struct {
-	db    *sql.DB
-	log   *slog.Logger
-	now   func() time.Time
-	yield func(ctx context.Context) error
-	batch int
+	db                     *sql.DB
+	log                    *slog.Logger
+	now                    func() time.Time
+	yield                  func(ctx context.Context) error
+	batch                  int
+	expandAllowedLibraries func(ctx context.Context, allowed []core.LibraryID, matchKind string) []core.LibraryID
 
 	// countMu guards appliedSinceCount, the per-root count of bulk
 	// rows applied since the root's health counts were last recounted
@@ -74,7 +80,8 @@ func New(db *sql.DB, o Options) (*Service, error) {
 		b = BatchSize
 	}
 	return &Service{db: db, log: o.Logger.With("component", "localmedia"), now: o.Now, yield: o.Yield, batch: b,
-		appliedSinceCount: map[int64]int64{}}, nil
+		expandAllowedLibraries: o.ExpandAllowedLibraries,
+		appliedSinceCount:      map[int64]int64{}}, nil
 }
 
 // NormalizeRelPath NFC-normalises a slash-separated relative path and

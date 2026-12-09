@@ -528,12 +528,16 @@ func (p *searchPreparation) searchPlaybackSources(ctx context.Context, indexer c
 
 func (p *searchPreparation) searchLive(ctx context.Context, indexer core.StreamingIndexer, req core.SearchRequest, ls *liveSearch) ([]core.Release, bool, error) {
 	onArrived := func(batch []core.Release) {
+		batch = p.svc.stripNativeLocalFiles(batch)
+		if len(batch) == 0 {
+			return
+		}
 		ls.add(p.svc, batch)
 		p.arrived(batch)
 	}
 	if p.disabled {
 		r, e := indexer.SearchWith(ctx, req, onArrived)
-		return filterOutPlaceholders(r), false, e
+		return p.svc.stripNativeLocalFiles(filterOutPlaceholders(r)), false, e
 	}
 	// Detach from Play cancel so a first healthy hit can start while the
 	// remaining indexers finish into the search cache (better versions and
@@ -566,7 +570,7 @@ func (p *searchPreparation) searchLive(ctx context.Context, indexer core.Streami
 		defer cancel()
 		defer p.svc.finishLiveSearch(ls, nil)
 		r, cutoff, e := p.searchPlaybackSources(searchCtx, indexer, req, onArrived)
-		r = filterOutPlaceholders(r)
+		r = p.svc.stripNativeLocalFiles(filterOutPlaceholders(r))
 		var norm []core.Release
 		if e == nil && searchCtx.Err() == nil && !ls.isCanceled() {
 			norm = p.svc.normalizeSearchResults(req, r)
@@ -666,7 +670,7 @@ func (p *searchPreparation) searchShared(ctx context.Context, indexer core.Index
 		defer cancel()
 		defer p.svc.finishLiveSearch(ls, nil)
 		r, e := indexer.Search(searchCtx, req)
-		r = filterOutPlaceholders(r)
+		r = p.svc.stripNativeLocalFiles(filterOutPlaceholders(r))
 		var norm []core.Release
 		if e == nil && searchCtx.Err() == nil && !ls.isCanceled() {
 			norm = p.svc.normalizeSearchResults(req, r)

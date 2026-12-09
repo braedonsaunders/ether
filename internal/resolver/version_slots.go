@@ -273,6 +273,13 @@ func (s *Service) versionSlotsWithResults(ctx context.Context, req core.ResolveR
 		hasOwnerPin = false
 	}
 	if labels {
+		viewerCtx := ctx
+		if req.User != nil {
+			viewerCtx = core.WithCatalogViewer(ctx, req.User)
+		}
+		for _, r := range s.localFilesFor(viewerCtx, s.titleSearchRequest(req.Title)) {
+			results = withRelease(results, r)
+		}
 		titleVC = s.viewerTitleChoiceForResolve(req, nil)
 		showVC := s.viewerShowChoiceForResolve(req)
 		playedRel, hasPlayed := s.playedReleaseForSlots(req)
