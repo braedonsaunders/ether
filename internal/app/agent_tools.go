@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"maps"
 	"net/url"
-	"slices"
 	"strings"
 	"time"
 
@@ -194,9 +193,9 @@ func builtinToolLabel(name, fallback string) extend.Text {
 	case "page_reset":
 		return extend.T("Reset Home screen")
 	case "viewer_catalog_rules_set":
-		return extend.T("Set viewer catalog visibility rules")
+		return extend.T("Set viewer catalogue rules")
 	case "viewer_taste_set":
-		return extend.T("Set viewer taste overrides")
+		return extend.T("Set viewer taste corrections")
 	default:
 		return extend.Text{Source: fallback}
 	}
@@ -1292,18 +1291,20 @@ func (vs *appViewerService) SetTasteOverrides(ctx context.Context, user *core.Us
 	return vs.a.personalize.SetTasteOverrides(ctx, user, overrides)
 }
 
-func (vs *appViewerService) RefreshViewer(ctx context.Context, user *core.User) error {
-	if vs.a.personalize == nil {
-		return core.ErrNotAvailable
-	}
-	return vs.a.personalize.Refresh(ctx, user)
-}
+
 
 func (vs *appViewerService) CatalogRules(_ context.Context, viewerID int64) (catalog.ViewerRules, error) {
 	if vs.a.catalog == nil {
 		return catalog.ViewerRules{}, core.ErrNotAvailable
 	}
 	return vs.a.catalog.ViewerRules(viewerID), nil
+}
+
+func (vs *appViewerService) ValidateCatalogRules(_ context.Context, rules catalog.ViewerRules) error {
+	if vs.a.catalog == nil {
+		return core.ErrNotAvailable
+	}
+	return vs.a.catalog.ValidateViewerRules(rules)
 }
 
 func (vs *appViewerService) SetCatalogRules(ctx context.Context, viewerID int64, rules catalog.ViewerRules) error {
@@ -1321,46 +1322,28 @@ func (ps *appPageService) ListPages(ctx context.Context) ([]core.PageSummary, er
 	if ps.a.personalize == nil {
 		return nil, core.ErrNotAvailable
 	}
-	home, err := ps.a.personalize.PageDocument(ctx, core.PageHome)
-	if err != nil {
-		return nil, err
+	return ps.a.personalize.PageSummaries(ctx)
+}
+
+func (ps *appPageService) ValidatePage(ctx context.Context, p core.RowPage, pendingCollectionRowIDs map[string]bool) error {
+	if ps.a.personalize == nil {
+		return core.ErrNotAvailable
 	}
-	out := []core.PageSummary{{
-		Key:       home.Page.Key,
-		Name:      "Home",
-		RowCount:  len(home.Page.Rows),
-		Saved:     home.Saved,
-		Apps:      []string{"vela", "plex", "mediaBrowser", "silo"},
-		Catalogue: true,
-	}}
-	for _, l := range home.Libraries {
-		catalogue := l.Plugin == "" && l.PluginID == "" && (slices.Contains(l.Caps, core.CapCatalogue) || l.MediaType != "")
-		for i, t := range l.RowsTabs {
-			key := core.LibraryPage(l.ID, t.Key)
-			p, saved := ps.a.personalize.Page(ctx, key)
-			apps := []string{"vela"}
-			if i == 0 {
-				apps = append(apps, "silo")
-				if l.MediaType != "" {
-					apps = append(apps, "plex", "mediaBrowser")
+	norm, err := ps.a.personalize.NormalizePage(ctx, p)
+	if err != nil {
+		return err
+	}
+	if ps.a.collections != nil {
+		for _, row := range norm.Rows {
+			if row.Source.Kind == core.RowSourceCollection && !pendingCollectionRowIDs[row.ID] {
+				colID := row.Source.Param("collection", "")
+				if spec, err := ps.a.collections.GetSpec(ctx, colID); err != nil || spec == nil {
+					return tools.Userf("collection %q no longer exists", colID)
 				}
 			}
-			out = append(out, core.PageSummary{
-				Key:        p.Key,
-				Name:       l.Name + " › " + t.Label,
-				Library:    l.ID,
-				Tab:        t.Key,
-				Experience: l.Experience,
-				MediaType:  l.MediaType,
-				PluginID:   l.PluginID,
-				Catalogue:  catalogue,
-				RowCount:   len(p.Rows),
-				Saved:      saved,
-				Apps:       apps,
-			})
 		}
 	}
-	return out, nil
+	return nil
 }
 
 func (ps *appPageService) PageDocument(ctx context.Context, key core.PageKey) (core.PageDocument, error) {

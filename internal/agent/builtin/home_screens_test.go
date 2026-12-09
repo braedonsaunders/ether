@@ -3,31 +3,39 @@ package builtin_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/agent"
 	"github.com/braedonsaunders/ether/internal/agent/builtin"
 	"github.com/braedonsaunders/ether/internal/agent/tools"
 	"github.com/braedonsaunders/ether/internal/catalog"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/libraryfilter"
+	"github.com/braedonsaunders/ether/internal/personalize"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 type fakeHomeEnv struct {
 	*fakeEnv
-	viewers       map[int64]core.User
-	summaries     map[int64]builtin.ViewerSummary
-	tastes        map[int64]*core.TasteProfile
-	catalogRules  map[int64]catalog.ViewerRules
-	refreshed     []int64
-	pages         map[core.PageKey]core.RowPage
-	savedCalls    int
-	variantCalls  int
-	lastVariantID int64
-	resetCalls    int
-	draftCalls    int
-	previewCalls  []time.Time
+	viewers         map[int64]core.User
+	summaries       map[int64]builtin.ViewerSummary
+	tastes          map[int64]*core.TasteProfile
+	catalogRules    map[int64]catalog.ViewerRules
+	pages           map[core.PageKey]core.RowPage
+	knownColls      map[string]bool
+	deletedSpecs    []string
+	failSaveErr     error
+	savedCalls      int
+	variantCalls    int
+	lastVariantID   int64
+	resetCalls      int
+	draftCalls      int
+	listViewerCalls int
+	previewCalls    []time.Time
 }
 
 func newFakeHomeEnv() (*fakeHomeEnv, builtin.Deps) {
@@ -58,6 +66,10 @@ func newFakeHomeEnv() (*fakeHomeEnv, builtin.Deps) {
 			2: {Mode: "inherit", Exclusions: []core.LibraryExclusion{}, Exemptions: []string{}},
 			3: {Mode: "inherit", Exclusions: []core.LibraryExclusion{}, Exemptions: []string{}},
 		},
+		knownColls: map[string]bool{
+			"nature-1": true,
+			"xmas-1":   true,
+		},
 		pages: map[core.PageKey]core.RowPage{
 			core.PageHome: {
 				Key:       core.PageHome,
@@ -86,7 +98,21 @@ func newFakeHomeEnv() (*fakeHomeEnv, builtin.Deps) {
 	return h, d
 }
 
+func newHomeReplayHarness(t *testing.T) (*fakeHomeEnv, *tools.Catalogue, *agent.Service, *agent.Store) {
+	t.Helper()
+	h, d := newFakeHomeEnv()
+	cat := tools.NewCatalogue()
+	if err := cat.Register(builtin.All(d)...); err != nil {
+		t.Fatal(err)
+	}
+	db := store.OpenTest(t)
+	st := agent.NewStore(db)
+	svc := agent.New(agent.Options{Catalogue: cat, Store: st})
+	return h, cat, svc, st
+}
+
 func (h *fakeHomeEnv) ListViewers(_ context.Context) ([]builtin.ViewerSummary, error) {
+	h.listViewerCalls++
 	out := make([]builtin.ViewerSummary, 0, len(h.summaries))
 	for _, id := range []int64{1, 2, 3} {
 		out = append(out, h.summaries[id])
@@ -126,22 +152,36 @@ func (h *fakeHomeEnv) SetTasteOverrides(_ context.Context, user *core.User, over
 	return &cp, nil
 }
 
-func (h *fakeHomeEnv) RefreshViewer(_ context.Context, user *core.User) error {
-	h.refreshed = append(h.refreshed, user.ID)
-	return nil
-}
-
 func (h *fakeHomeEnv) CatalogRules(_ context.Context, viewerID int64) (catalog.ViewerRules, error) {
 	return h.catalogRules[viewerID], nil
 }
 
+func (h *fakeHomeEnv) ValidateCatalogRules(_ context.Context, rules catalog.ViewerRules) error {
+	rules.Exclusions = core.NormalizeLibraryRules(rules.Exclusions)
+	switch rules.Mode {
+	case "", "inherit", "exempt":
+		return nil
+	case "custom":
+		if core.HasLibraryScopedRules(rules.Exclusions) {
+			return fmt.Errorf("only library rules can use library scope")
+		}
+		_, err := libraryfilter.CompilePolicy(rules.Exclusions, rules.VisibilityDefault)
+		return err
+	default:
+		return fmt.Errorf("invalid catalogue rule mode")
+	}
+}
+
 func (h *fakeHomeEnv) SetCatalogRules(_ context.Context, viewerID int64, rules catalog.ViewerRules) error {
+	if err := h.ValidateCatalogRules(context.Background(), rules); err != nil {
+		return err
+	}
 	h.writes++
 	h.catalogRules[viewerID] = rules
 	return nil
 }
 
-func (h *fakeHomeEnv) Draft(ctx context.Context, raw, mediaType string) (*core.CollectionSpec, []string, error) {
+func (h *fakeHomeEnv) Draft(_ context.Context, raw, mediaType string) (*core.CollectionSpec, []string, error) {
 	h.draftCalls++
 	var parsed struct {
 		Name      string `json:"name"`
@@ -168,7 +208,7 @@ func (h *fakeHomeEnv) Draft(ctx context.Context, raw, mediaType string) (*core.C
 	}, nil, nil
 }
 
-func (h *fakeHomeEnv) Preview(_ context.Context, sp core.CollectionSpec, n int) (*core.CollectionPreview, error) {
+func (h *fakeHomeEnv) Preview(_ context.Context, sp core.CollectionSpec, _ int) (*core.CollectionPreview, error) {
 	return &core.CollectionPreview{
 		Total: 12,
 		Items: []core.Title{{Key: 501, Title: sp.Name + " Sample", Type: core.TypeMovie, Year: 2025, Rating: 8.4}},
@@ -181,8 +221,21 @@ func (h *fakeHomeEnv) CreateSpec(_ context.Context, sp core.CollectionSpec) (*co
 		sp.ID = fmt.Sprintf("coll_%d", len(h.createdSpecs)+1)
 	}
 	h.createdSpecs = append(h.createdSpecs, sp)
+	h.knownColls[sp.ID] = true
 	cp := sp
 	return &cp, nil
+}
+
+func (h *fakeHomeEnv) DeleteSpec(_ context.Context, id string) error {
+	h.deletedSpecs = append(h.deletedSpecs, id)
+	delete(h.knownColls, id)
+	for i, sp := range h.createdSpecs {
+		if sp.ID == id {
+			h.createdSpecs = append(h.createdSpecs[:i], h.createdSpecs[i+1:]...)
+			return nil
+		}
+	}
+	return core.ErrNotFound
 }
 
 func (h *fakeHomeEnv) ListPages(_ context.Context) ([]core.PageSummary, error) {
@@ -193,21 +246,42 @@ func (h *fakeHomeEnv) ListPages(_ context.Context) ([]core.PageSummary, error) {
 }
 
 func (h *fakeHomeEnv) PageDocument(_ context.Context, key core.PageKey) (core.PageDocument, error) {
+	libs := []core.PageLibrary{
+		{ID: 1, Name: "Movies", Experience: "watch", MediaType: core.TypeMovie},
+		{ID: 2, Name: "TV Shows", Experience: "watch", MediaType: core.TypeShow},
+	}
+	if libID, _, isLib := key.Library(); isLib {
+		var found *core.PageLibrary
+		for i := range libs {
+			if libs[i].ID == libID {
+				cp := libs[i]
+				found = &cp
+				break
+			}
+		}
+		p, ok := h.pages[key]
+		if !ok {
+			p = core.RowPage{Key: key, ListOrder: true}
+		}
+		return core.PageDocument{
+			Page:      p,
+			Saved:     ok,
+			Library:   found,
+			Libraries: libs,
+		}, nil
+	}
 	p, ok := h.pages[key]
 	if !ok {
 		return core.PageDocument{}, core.ErrNotFound
 	}
 	return core.PageDocument{
-		Page:  p,
-		Saved: true,
-		Libraries: []core.PageLibrary{
-			{ID: 1, Name: "Movies", Experience: "watch", MediaType: core.TypeMovie},
-			{ID: 2, Name: "TV Shows", Experience: "watch", MediaType: core.TypeShow},
-		},
+		Page:      p,
+		Saved:     true,
+		Libraries: libs,
 	}, nil
 }
 
-func (h *fakeHomeEnv) PageSources(_ context.Context, key core.PageKey) (core.PageSources, error) {
+func (h *fakeHomeEnv) PageSources(_ context.Context, _ core.PageKey) (core.PageSources, error) {
 	return core.PageSources{
 		Sources: []core.PageSource{
 			{RowSourceInfo: core.RowSourceInfo{Kind: core.RowSourceCollection, Title: "Collection"}, Available: true},
@@ -218,6 +292,21 @@ func (h *fakeHomeEnv) PageSources(_ context.Context, key core.PageKey) (core.Pag
 			{ID: "xmas-1", Name: "Christmas Classics", Count: 22, MediaType: "movie"},
 		},
 	}, nil
+}
+
+func (h *fakeHomeEnv) ValidatePage(_ context.Context, p core.RowPage, pendingCollectionRowIDs map[string]bool) error {
+	if err := p.ValidateStructure(); err != nil {
+		return err
+	}
+	for _, r := range p.Rows {
+		if r.Source.Kind == core.RowSourceCollection && !pendingCollectionRowIDs[r.ID] {
+			id := r.Source.Param("collection", "")
+			if id == "" || !h.knownColls[id] {
+				return fmt.Errorf("row %q references unknown collection %q", r.Name, id)
+			}
+		}
+	}
+	return nil
 }
 
 func (h *fakeHomeEnv) PreviewPage(_ context.Context, viewer *core.User, key core.PageKey, req core.PagePreviewRequest) (*core.PagePreview, error) {
@@ -274,6 +363,12 @@ func (h *fakeHomeEnv) PreviewPage(_ context.Context, viewer *core.User, key core
 }
 
 func (h *fakeHomeEnv) SavePage(_ context.Context, p core.RowPage) (core.RowPage, error) {
+	if h.failSaveErr != nil {
+		return core.RowPage{}, h.failSaveErr
+	}
+	if cur, ok := h.pages[p.Key]; ok && p.Revision != cur.Revision {
+		return core.RowPage{}, personalize.ErrPageConflict
+	}
 	h.writes++
 	h.savedCalls++
 	p.Revision++
@@ -282,6 +377,12 @@ func (h *fakeHomeEnv) SavePage(_ context.Context, p core.RowPage) (core.RowPage,
 }
 
 func (h *fakeHomeEnv) SavePageVariant(_ context.Context, p core.RowPage, viewer int64) (core.RowPage, error) {
+	if h.failSaveErr != nil {
+		return core.RowPage{}, h.failSaveErr
+	}
+	if cur, ok := h.pages[p.Key]; ok && p.Revision != cur.Revision {
+		return core.RowPage{}, personalize.ErrPageConflict
+	}
 	h.writes++
 	h.variantCalls++
 	h.lastVariantID = viewer
@@ -290,10 +391,53 @@ func (h *fakeHomeEnv) SavePageVariant(_ context.Context, p core.RowPage, viewer 
 	return p, nil
 }
 
-func (h *fakeHomeEnv) ResetPage(_ context.Context, key core.PageKey) error {
+func (h *fakeHomeEnv) ResetPage(_ context.Context, _ core.PageKey) error {
 	h.writes++
 	h.resetCalls++
 	return nil
+}
+
+func TestHomeScreenToolsScopeAndAudience(t *testing.T) {
+	_, d := newFakeHomeEnv()
+	cat := tools.NewCatalogue()
+	if err := cat.Register(builtin.All(d)...); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	nonOwnerConsole := tools.Principal{ViewerID: 2, IsOwner: false, Surface: "console"}
+	nonOwnerMCP := tools.Principal{ViewerID: 2, IsOwner: false, Surface: "mcp", Scopes: []string{"full"}}
+	ownerMCPRead := tools.Principal{ViewerID: 1, IsOwner: true, Surface: "mcp", Scopes: []string{"read"}}
+	ownerMCPFull := tools.Principal{ViewerID: 1, IsOwner: true, Surface: "mcp", Scopes: []string{"full"}}
+
+	cases := []struct {
+		name     string
+		readOnly bool
+	}{
+		{"viewers_list", true},
+		{"viewer_profile", true},
+		{"pages_list", true},
+		{"page_get", true},
+		{"page_sources", true},
+		{"page_preview", true},
+		{"page_apply", false},
+		{"page_reset", false},
+		{"viewer_catalog_rules_set", false},
+		{"viewer_taste_set", false},
+	}
+	for _, tc := range cases {
+		if _, ok := cat.Lookup(ctx, nonOwnerConsole, tc.name); ok {
+			t.Errorf("%s visible to non-owner console principal", tc.name)
+		}
+		if _, ok := cat.Lookup(ctx, nonOwnerMCP, tc.name); ok {
+			t.Errorf("%s visible to non-owner MCP principal", tc.name)
+		}
+		if _, ok := cat.Lookup(ctx, ownerMCPRead, tc.name); ok != tc.readOnly {
+			t.Errorf("%s visibility under MCP read scope = %v, want %v", tc.name, ok, tc.readOnly)
+		}
+		if tl, ok := cat.Lookup(ctx, ownerMCPFull, tc.name); !ok || tl.ReadOnly != tc.readOnly {
+			t.Errorf("%s under MCP full scope: ok=%v readOnly=%v", tc.name, ok, tl.ReadOnly)
+		}
+	}
 }
 
 func TestHomeScreenReadAndPreviewTools(t *testing.T) {
@@ -324,13 +468,25 @@ func TestHomeScreenReadAndPreviewTools(t *testing.T) {
 		t.Fatalf("unexpected viewer_profile data: %+v", res.Data)
 	}
 
-	// pages_list & page_get & page_sources
+	// pages_list & page_get (page_get skips ListViewers when there are no variants)
 	if _, err := callTool(t, cat, ctx, p, "pages_list", map[string]any{}); err != nil {
 		t.Fatal(err)
 	}
+	beforeViewerCalls := h.listViewerCalls
 	if _, err := callTool(t, cat, ctx, p, "page_get", map[string]any{"page": "home"}); err != nil {
 		t.Fatal(err)
 	}
+	if h.listViewerCalls != beforeViewerCalls {
+		t.Fatalf("page_get with no variants should not call ListViewers (got %d -> %d)", beforeViewerCalls, h.listViewerCalls)
+	}
+
+	// Nonexistent library page rejected across page tools
+	for _, toolName := range []string{"page_get", "page_sources", "page_preview"} {
+		if _, err := callTool(t, cat, ctx, p, toolName, map[string]any{"page": "library:999/recommended"}); err == nil {
+			t.Errorf("%s accepted nonexistent library page", toolName)
+		}
+	}
+
 	srcRes, err := callTool(t, cat, ctx, p, "page_sources", map[string]any{"page": "home", "query": "nature"})
 	if err != nil {
 		t.Fatal(err)
@@ -356,7 +512,7 @@ func TestHomeScreenReadAndPreviewTools(t *testing.T) {
 				"sourceKind":    "collection",
 				"collectionRef": "xmas_new",
 				"name":          "Cozy Christmas Picks",
-				"position":      1,
+				"position":      float64(1),
 			},
 			map[string]any{
 				"sourceKind":   "collection",
@@ -375,20 +531,19 @@ func TestHomeScreenReadAndPreviewTools(t *testing.T) {
 	if prevRes.Data["newCollectionPreviews"] == nil {
 		t.Fatalf("expected newCollectionPreviews in page_preview response")
 	}
+	if h.writes != 0 {
+		t.Fatalf("read/preview tools mutated state: writes=%d", h.writes)
+	}
 }
 
 func TestPageApplyChristmasEveryoneAndReplay(t *testing.T) {
-	h, d := newFakeHomeEnv()
-	cat := tools.NewCatalogue()
-	if err := cat.Register(builtin.All(d)...); err != nil {
-		t.Fatal(err)
-	}
+	h, cat, svc, st := newHomeReplayHarness(t)
 	ctx := context.Background()
 	p := tools.Principal{ViewerID: 1, IsOwner: true, Surface: "console"}
 
-	res, err := callTool(t, cat, ctx, p, "page_apply", map[string]any{
+	input := map[string]any{
 		"page":     "home",
-		"viewerId": 0,
+		"viewerId": float64(0),
 		"summary":  "Christmas Home screen for everyone",
 		"newCollections": []any{
 			map[string]any{
@@ -402,7 +557,7 @@ func TestPageApplyChristmasEveryoneAndReplay(t *testing.T) {
 				"sourceKind":    "collection",
 				"collectionRef": "xmas_top",
 				"name":          "Top Rated Christmas",
-				"position":      1,
+				"position":      float64(1),
 				"look":          map[string]any{"style": "hero", "card": "landscape"},
 				"when":          map[string]any{"holidays": []any{"christmas"}},
 			},
@@ -413,52 +568,103 @@ func TestPageApplyChristmasEveryoneAndReplay(t *testing.T) {
 				"when":         map[string]any{"holidays": []any{"christmas"}},
 			},
 		},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if res.Proposal == nil {
-		t.Fatal("expected proposal")
-	}
-	if h.writes != 0 {
-		t.Fatalf("mutated before approval: writes=%d", h.writes)
 	}
 
-	// Re-execute with stored Proposal.Input should not call Draft again.
-	draftsBefore := h.draftCalls
-	res2, err := callTool(t, cat, ctx, p, "page_apply", res.Proposal.Input)
-	if err != nil {
-		t.Fatalf("replay failed: %v", err)
-	}
-	if h.draftCalls != draftsBefore {
-		t.Fatalf("expected replay to skip Draft (got %d -> %d)", draftsBefore, h.draftCalls)
+	// Reject unknown collection ID before proposing.
+	if _, err := callTool(t, cat, ctx, p, "page_apply", map[string]any{
+		"page": "home",
+		"addRows": []any{map[string]any{
+			"sourceKind": "collection", "collectionId": "does-not-exist", "name": "Missing",
+		}},
+	}); err == nil {
+		t.Fatal("expected unknown collectionId to be rejected before proposal")
 	}
 
-	applied, err := res2.Proposal.Apply(ctx)
-	if err != nil {
-		t.Fatalf("Apply failed: %v", err)
+	// Approve through real agent.Service.DecideApproval (validates Proposal.Input
+	// against InputSchema after JSON roundtrip, replays tool without calling Draft again).
+	proposeAndApprove(t, cat, svc, st, "page_apply", input)
+
+	if h.draftCalls != 1 {
+		t.Fatalf("expected Draft to run once during proposal and be skipped on replay, got %d", h.draftCalls)
 	}
-	if applied.Data["saved"] != true || h.savedCalls != 1 || len(h.createdSpecs) != 1 {
-		t.Fatalf("unexpected apply outcome: data=%+v savedCalls=%d created=%d", applied.Data, h.savedCalls, len(h.createdSpecs))
+	if h.savedCalls != 1 || len(h.createdSpecs) != 1 {
+		t.Fatalf("unexpected apply outcome: savedCalls=%d created=%d", h.savedCalls, len(h.createdSpecs))
 	}
 	savedPage := h.pages[core.PageHome]
 	if savedPage.Rows[0].Name != "Top Rated Christmas" || savedPage.Rows[0].Source.Param("collection", "") != "coll_1" {
 		t.Fatalf("expected created collection bound at position 1, got %+v", savedPage.Rows[0])
 	}
+
+	// Rollback: if SavePage fails after CreateSpec, the newly created collection is deleted.
+	h.failSaveErr = errors.New("simulated save failure")
+	res, err := callTool(t, cat, ctx, p, "page_apply", map[string]any{
+		"page": "home",
+		"newCollections": []any{map[string]any{
+			"tempId": "rollback_coll", "mediaType": "movie", "draft": `{"name":"Should Roll Back"}`,
+		}},
+		"addRows": []any{map[string]any{
+			"sourceKind": "collection", "collectionRef": "rollback_coll", "name": "Should Roll Back",
+		}},
+	})
+	if err != nil {
+		t.Fatalf("propose failed: %v", err)
+	}
+	if _, err := res.Proposal.Apply(ctx); err == nil {
+		t.Fatal("expected Apply to fail when SavePage fails")
+	}
+	if len(h.deletedSpecs) != 1 || len(h.createdSpecs) != 1 {
+		t.Fatalf("expected rolled-back collection to be deleted, deleted=%v remaining=%+v", h.deletedSpecs, h.createdSpecs)
+	}
 }
 
 func TestPageApplyViewerScopedCurationAndReset(t *testing.T) {
-	h, d := newFakeHomeEnv()
-	cat := tools.NewCatalogue()
-	if err := cat.Register(builtin.All(d)...); err != nil {
-		t.Fatal(err)
-	}
+	h, cat, svc, st := newHomeReplayHarness(t)
 	ctx := context.Background()
 	p := tools.Principal{ViewerID: 1, IsOwner: true, Surface: "console"}
 
-	res, err := callTool(t, cat, ctx, p, "page_apply", map[string]any{
+	// Seed a private row belonging to Alex (viewer 2) and an existing non-hide
+	// override for Sam (viewer 3) on rtrend123.
+	home := h.pages[core.PageHome]
+	home.Rows = append(home.Rows, core.Row{
+		ID:     "ralexonly",
+		Source: core.RowSource{Kind: "collection", Params: map[string]string{"collection": "xmas-1"}},
+		Name:   "Alex Secret Picks",
+		Placement: core.RowPlacement{
+			Mode:     core.PlacementAuto,
+			Audience: core.Audience{Mode: core.AudienceOnly, Viewers: []int64{2}},
+		},
+	})
+	home.Variants = []core.PageVariant{{
+		Viewer: 3,
+		Rows: []core.RowOverride{{
+			Row:       "rtrend123",
+			Placement: &core.RowPlacement{Mode: core.PlacementPinned, Position: 2},
+		}},
+	}}
+	h.pages[core.PageHome] = home
+
+	// Cross-viewer isolation: viewer 3 cannot update or remove viewer 2's private row.
+	if _, err := callTool(t, cat, ctx, p, "page_apply", map[string]any{
+		"page":         "home",
+		"viewerId":     float64(3),
+		"removeRowIds": []any{"ralexonly"},
+	}); err == nil {
+		t.Fatal("expected viewer 3 removeRowIds on viewer 2 private row to fail")
+	}
+	if _, err := callTool(t, cat, ctx, p, "page_apply", map[string]any{
+		"page":     "home",
+		"viewerId": float64(3),
+		"updateRows": []any{map[string]any{
+			"rowId": "ralexonly", "mode": "hide",
+		}},
+	}); err == nil {
+		t.Fatal("expected viewer 3 updateRows on viewer 2 private row to fail")
+	}
+
+	// Curate Sam's (viewer 3) Home screen via real DecideApproval replay.
+	proposeAndApprove(t, cat, svc, st, "page_apply", map[string]any{
 		"page":             "home",
-		"viewerId":         3,
+		"viewerId":         float64(3),
 		"hideAllOtherRows": true,
 		"summary":          "Nature-only Home screen for Sam",
 		"addRows": []any{
@@ -466,19 +672,10 @@ func TestPageApplyViewerScopedCurationAndReset(t *testing.T) {
 				"sourceKind":   "collection",
 				"collectionId": "nature-1",
 				"name":         "Nature & Ocean",
-				"position":     1,
+				"position":     float64(1),
 			},
 		},
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if h.writes != 0 {
-		t.Fatal("mutated before approval")
-	}
-	if _, err := res.Proposal.Apply(ctx); err != nil {
-		t.Fatal(err)
-	}
 	if h.variantCalls != 1 || h.lastVariantID != 3 {
 		t.Fatalf("expected SavePageVariant for viewer 3, got calls=%d viewer=%d", h.variantCalls, h.lastVariantID)
 	}
@@ -487,46 +684,49 @@ func TestPageApplyViewerScopedCurationAndReset(t *testing.T) {
 	if vr == nil || vr.OnlyFixed == nil || !*vr.OnlyFixed {
 		t.Fatalf("expected viewer 3 OnlyFixed=true, got %+v", vr)
 	}
+	// Only the 2 rows visible to viewer 3 should be hidden (not Alex's private row),
+	// and viewer 3's prior non-hide override on rtrend123 must be overwritten with hide.
 	if len(vr.Rows) != 2 {
-		t.Fatalf("expected both shared rows hidden for viewer 3, got %+v", vr.Rows)
+		t.Fatalf("expected exactly 2 hidden rows for viewer 3 (excluding Alex's private row), got %+v", vr.Rows)
+	}
+	for _, ov := range vr.Rows {
+		if ov.Row == "ralexonly" {
+			t.Fatalf("viewer 3 variant leaked/hid viewer 2's private row: %+v", vr.Rows)
+		}
+		if ov.Placement == nil || ov.Placement.Mode != core.PlacementHide {
+			t.Fatalf("expected hide override for %s, got %+v", ov.Row, ov)
+		}
 	}
 	if page.Rows[0].Placement.Audience.Mode != core.AudienceOnly || page.Rows[0].Placement.Audience.Viewers[0] != 3 {
 		t.Fatalf("expected viewer-only row for viewer 3, got %+v", page.Rows[0].Placement.Audience)
 	}
 
-	// Reset viewer variant
-	resetRes, err := callTool(t, cat, ctx, p, "page_reset", map[string]any{"page": "home", "viewerId": 3})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := resetRes.Proposal.Apply(ctx); err != nil {
-		t.Fatal(err)
-	}
+	// Reset viewer 3 variant via real DecideApproval replay; Alex's private row stays intact.
+	proposeAndApprove(t, cat, svc, st, "page_reset", map[string]any{
+		"page":     "home",
+		"viewerId": float64(3),
+	})
 	afterReset := h.pages[core.PageHome]
-	if afterReset.VariantFor(3) != nil || len(afterReset.Rows) != 2 {
-		t.Fatalf("expected viewer 3 customizations removed, got rows=%d variant=%+v", len(afterReset.Rows), afterReset.VariantFor(3))
+	if afterReset.VariantFor(3) != nil || len(afterReset.Rows) != 3 {
+		t.Fatalf("expected viewer 3 customizations removed and Alex's row preserved, got rows=%d variant=%+v", len(afterReset.Rows), afterReset.VariantFor(3))
 	}
 }
 
 func TestViewerCatalogRulesAndTasteTools(t *testing.T) {
-	h, d := newFakeHomeEnv()
-	cat := tools.NewCatalogue()
-	if err := cat.Register(builtin.All(d)...); err != nil {
-		t.Fatal(err)
-	}
+	h, cat, svc, st := newHomeReplayHarness(t)
 	ctx := context.Background()
 	p := tools.Principal{ViewerID: 1, IsOwner: true, Surface: "console"}
 
 	// Reject owner restriction
 	if _, err := callTool(t, cat, ctx, p, "viewer_catalog_rules_set", map[string]any{
-		"viewerId": 1, "mode": "custom", "visibilityDefault": "hide",
+		"viewerId": float64(1), "mode": "custom", "visibilityDefault": "hide",
 	}); err == nil || !strings.Contains(err.Error(), "owner") {
 		t.Fatalf("expected owner rejection, got %v", err)
 	}
 
 	// Reject library scope
 	if _, err := callTool(t, cat, ctx, p, "viewer_catalog_rules_set", map[string]any{
-		"viewerId": 3, "mode": "custom", "visibilityDefault": "show",
+		"viewerId": float64(3), "mode": "custom", "visibilityDefault": "show",
 		"exclusions": []any{map[string]any{
 			"mediaType": "mixed", "match": "any", "action": "hide", "scope": "library",
 			"rules": []any{map[string]any{"field": "genre", "op": "is", "value": "Horror"}},
@@ -535,9 +735,9 @@ func TestViewerCatalogRulesAndTasteTools(t *testing.T) {
 		t.Fatalf("expected library scope rejection, got %v", err)
 	}
 
-	// Valid allowlist rules for Sam
-	res, err := callTool(t, cat, ctx, p, "viewer_catalog_rules_set", map[string]any{
-		"viewerId":          3,
+	// Valid allowlist rules for Sam through real DecideApproval replay
+	proposeAndApprove(t, cat, svc, st, "viewer_catalog_rules_set", map[string]any{
+		"viewerId":          float64(3),
 		"mode":              "custom",
 		"visibilityDefault": "hide",
 		"exclusions": []any{
@@ -553,19 +753,18 @@ func TestViewerCatalogRulesAndTasteTools(t *testing.T) {
 			},
 		},
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := res.Proposal.Apply(ctx); err != nil {
-		t.Fatal(err)
-	}
 	if h.catalogRules[3].VisibilityDefault != "hide" || len(h.catalogRules[3].Exclusions) != 1 {
 		t.Fatalf("expected saved catalog rules, got %+v", h.catalogRules[3])
 	}
 
-	// viewer_taste_set (merge=true preserves existing Horror suppression and adds Science)
-	tasteRes, err := callTool(t, cat, ctx, p, "viewer_taste_set", map[string]any{
-		"viewerId": 2,
+	// viewer_taste_set replay integrity: merge=true resolves the final override list
+	// at proposal time so concurrent edits before approval cannot change what is written.
+	tl, ok := cat.Lookup(ctx, p, "viewer_taste_set")
+	if !ok {
+		t.Fatal("viewer_taste_set not found")
+	}
+	tasteRes, err := tl.Execute(ctx, p, map[string]any{
+		"viewerId": float64(2),
 		"overrides": []any{
 			map[string]any{"kind": "genre", "value": "Science", "weight": 0.9},
 		},
@@ -573,10 +772,38 @@ func TestViewerCatalogRulesAndTasteTools(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := tasteRes.Proposal.Apply(ctx); err != nil {
+	if tasteRes.Proposal == nil {
+		t.Fatal("expected proposal")
+	}
+	// Simulate concurrent mutation to viewer 2's taste overrides before approval.
+	h.tastes[2].Overrides = append(h.tastes[2].Overrides, core.TasteOverride{Kind: "genre", Value: "Comedy", Weight: 0.5})
+
+	th, err := st.CreateThread(ctx, "taste")
+	if err != nil {
 		t.Fatal(err)
 	}
-	if len(h.tastes[2].Overrides) != 2 || len(h.refreshed) != 1 || h.refreshed[0] != 2 {
-		t.Fatalf("expected merged taste overrides + refresh for viewer 2, got overrides=%+v refreshed=%+v", h.tastes[2].Overrides, h.refreshed)
+	msg, err := st.AppendMessage(ctx, th.ID, "assistant", json.RawMessage(`[]`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawDetails, _ := json.Marshal(tasteRes.Proposal.Details)
+	appr, err := st.CreateApproval(ctx, agent.Approval{
+		ThreadID:    th.ID,
+		MessageID:   msg.ID,
+		ToolName:    "viewer_taste_set",
+		Category:    tasteRes.Proposal.Category,
+		Description: tasteRes.Proposal.Description,
+		Details:     rawDetails,
+		Input:       tasteRes.Proposal.Input,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	decided, err := svc.DecideApproval(ctx, p, appr.ID, "approved", "")
+	if err != nil || decided.Status != "approved" {
+		t.Fatalf("DecideApproval(viewer_taste_set) failed: err=%v status=%q reason=%q", err, decided.Status, decided.FailureReason)
+	}
+	if len(h.tastes[2].Overrides) != 2 {
+		t.Fatalf("expected exact 2 overrides from proposal (no concurrent drift), got %+v", h.tastes[2].Overrides)
 	}
 }

@@ -233,6 +233,15 @@ func (c *Catalog) ViewerRules(id int64) ViewerRules {
 	}
 	return out
 }
+// ValidateViewerRules validates viewer rules with the same normalization and
+// bound predicate compilation as PutViewerRules, without writing.
+func (c *Catalog) ValidateViewerRules(p ViewerRules) error {
+	p.Broken = false
+	p.Exclusions = core.NormalizeLibraryRules(p.Exclusions)
+	_, err := c.compileViewerRules(p, c.LibraryPolicies())
+	return err
+}
+
 func (c *Catalog) PutViewerRules(ctx context.Context, id int64, p ViewerRules) error {
 	c.configUpdateMu.Lock()
 	defer c.configUpdateMu.Unlock()

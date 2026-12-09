@@ -96,6 +96,7 @@ func (s *stubServices) Preview(ctx context.Context, sp core.CollectionSpec, n in
 func (s *stubServices) CreateSpec(ctx context.Context, sp core.CollectionSpec) (*core.CollectionSpec, error) {
 	return &sp, nil
 }
+func (s *stubServices) DeleteSpec(ctx context.Context, id string) error { return nil }
 func (s *stubServices) Channels(ctx context.Context) ([]livetv.Channel, error) { return nil, nil }
 func (s *stubServices) StreamSourceStatuses(ctx context.Context, channelID string) ([]livetv.StreamSourceStatus, error) {
 	return nil, nil

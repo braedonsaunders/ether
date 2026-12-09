@@ -56,16 +56,33 @@ func TestMCPBuiltinToolsAndEndToEndWorkflow(t *testing.T) {
 	}
 	t.Cleanup(a.Close)
 
-	// 1. Verify all 66 built-in tools are registered in both the tool catalogue
-	// and the descriptor registry (extend.KindTool). web_search and web_fetch
-	// are among them but stay invisible to MCP principals.
+	// 1. Verify extend.KindTool descriptors stay in sync with the tool catalogue
+	// (every descriptor resolves to a registered console tool, and web_search /
+	// web_fetch stay invisible to MCP principals).
+	consoleOwner := tools.Principal{IsOwner: true, Surface: "console"}
 	toolDescs := a.extendRT.registry.List(extend.KindTool)
-	if len(toolDescs) != 66 {
-		t.Fatalf("expected 66 extend.KindTool descriptors, got %d", len(toolDescs))
+	if len(toolDescs) == 0 {
+		t.Fatal("expected extend.KindTool descriptors")
+	}
+	descByID := make(map[string]extend.Descriptor, len(toolDescs))
+	for _, d := range toolDescs {
+		descByID[d.ID] = d
+		if _, found := a.extendRT.tools.Lookup(ctx, consoleOwner, d.ID); !found {
+			t.Errorf("extend.KindTool descriptor %q not registered in tool catalogue", d.ID)
+		}
 	}
 
 	owner := tools.Principal{IsOwner: true, Surface: "mcp", Scopes: []string{"full"}}
+	ownerReadOnly := tools.Principal{IsOwner: true, Surface: "mcp", Scopes: []string{"read"}}
 	viewer := tools.Principal{Surface: "mcp", Scopes: []string{"full"}}
+	for _, name := range []string{"web_search", "web_fetch"} {
+		if _, ok := descByID[name]; !ok {
+			t.Errorf("expected descriptor for %s", name)
+		}
+		if _, found := a.extendRT.tools.Lookup(ctx, owner, name); found {
+			t.Errorf("%s should stay hidden from MCP principals", name)
+		}
+	}
 	for _, tc := range []struct {
 		name     string
 		readOnly bool
@@ -73,13 +90,30 @@ func TestMCPBuiltinToolsAndEndToEndWorkflow(t *testing.T) {
 		{"arr_options", true},
 		{"arr_title_state", true},
 		{"arr_title_apply", false},
+		{"viewers_list", true},
+		{"viewer_profile", true},
+		{"pages_list", true},
+		{"page_get", true},
+		{"page_sources", true},
+		{"page_preview", true},
+		{"page_apply", false},
+		{"page_reset", false},
+		{"viewer_catalog_rules_set", false},
+		{"viewer_taste_set", false},
 	} {
+		if _, ok := descByID[tc.name]; !ok {
+			t.Errorf("tool %s missing extend.KindTool descriptor", tc.name)
+		}
 		tool, found := a.extendRT.tools.Lookup(ctx, owner, tc.name)
 		if !found || tool.ReadOnly != tc.readOnly {
 			t.Errorf("owner MCP tool %s: found=%v, read-only=%v, want read-only=%v", tc.name, found, tool.ReadOnly, tc.readOnly)
 		}
 		if _, found := a.extendRT.tools.Lookup(ctx, viewer, tc.name); found {
 			t.Errorf("viewer can access owner MCP tool %s", tc.name)
+		}
+		_, readVisible := a.extendRT.tools.Lookup(ctx, ownerReadOnly, tc.name)
+		if readVisible != tc.readOnly {
+			t.Errorf("read-scope MCP visibility for %s = %v, want %v", tc.name, readVisible, tc.readOnly)
 		}
 	}
 

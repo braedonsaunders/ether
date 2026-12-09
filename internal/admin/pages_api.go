@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -121,41 +120,7 @@ func writePageError(w http.ResponseWriter, err error) {
 // pageSummaries lists Home and every rows tab of every library, in
 // library and tab order.
 func pageSummaries(ctx context.Context, e RecommendationPages) ([]core.PageSummary, error) {
-	home, err := e.PageDocument(ctx, core.PageHome)
-	if err != nil {
-		return nil, err
-	}
-	homeSummary := summary(home.Page, home.Saved, "Home", 0, "", "", []string{"vela", "plex", "mediaBrowser", "silo"})
-	homeSummary.Catalogue = true
-	out := []core.PageSummary{homeSummary}
-	for _, l := range home.Libraries {
-		catalogue := l.Plugin == "" && l.PluginID == "" && (slices.Contains(l.Caps, core.CapCatalogue) || l.MediaType != "")
-		for i, t := range l.RowsTabs {
-			key := core.LibraryPage(l.ID, t.Key)
-			p, saved := e.Page(ctx, key)
-			// The first rows tab is what Plex, Jellyfin, Emby and Silo
-			// show as the library's Recommended page; the others are
-			// Vela-only tabs.
-			apps := []string{"vela"}
-			if i == 0 {
-				apps = append(apps, "silo")
-				if l.MediaType != "" {
-					apps = append(apps, "plex", "mediaBrowser")
-				}
-			}
-			ps := summary(p, saved, l.Name+" › "+t.Label, l.ID, t.Key, l.Experience, apps)
-			ps.MediaType = l.MediaType
-			ps.PluginID = l.PluginID
-			ps.Catalogue = catalogue
-			out = append(out, ps)
-		}
-	}
-	return out, nil
-}
-
-func summary(p core.RowPage, saved bool, name string, lib core.LibraryID, tab, experience string, apps []string) core.PageSummary {
-	return core.PageSummary{Key: p.Key, Name: name, Library: lib, Tab: tab, Experience: experience,
-		RowCount: len(p.Rows), Saved: saved, Apps: apps}
+	return personalize.PageSummaries(ctx, e)
 }
 
 func (h *Handler) handleListPages(w http.ResponseWriter, r *http.Request) {

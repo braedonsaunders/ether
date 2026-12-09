@@ -362,3 +362,63 @@ func ScheduleSummary(s *core.Schedule) string {
 	}
 	return strings.Join(parts, " · ")
 }
+
+// PageSummarySource is the minimal page reader needed by PageSummaries.
+type PageSummarySource interface {
+	PageDocument(ctx context.Context, key core.PageKey) (core.PageDocument, error)
+	Page(ctx context.Context, key core.PageKey) (core.RowPage, bool)
+}
+
+// PageSummaries lists Home and every rows tab of every library, in library and
+// tab order. Both the owner console API and Ask Ether use this single builder.
+func PageSummaries(ctx context.Context, e PageSummarySource) ([]core.PageSummary, error) {
+	home, err := e.PageDocument(ctx, core.PageHome)
+	if err != nil {
+		return nil, err
+	}
+	homeSummary := core.PageSummary{
+		Key:       home.Page.Key,
+		Name:      "Home",
+		RowCount:  len(home.Page.Rows),
+		Saved:     home.Saved,
+		Apps:      []string{"vela", "plex", "mediaBrowser", "silo"},
+		Catalogue: true,
+	}
+	out := []core.PageSummary{homeSummary}
+	for _, l := range home.Libraries {
+		catalogue := l.Plugin == "" && l.PluginID == "" && (slices.Contains(l.Caps, core.CapCatalogue) || l.MediaType != "")
+		for i, t := range l.RowsTabs {
+			key := core.LibraryPage(l.ID, t.Key)
+			p, saved := e.Page(ctx, key)
+			// The first rows tab is what Plex, Jellyfin, Emby and Silo
+			// show as the library's Recommended page; the others are
+			// Vela-only tabs.
+			apps := []string{"vela"}
+			if i == 0 {
+				apps = append(apps, "silo")
+				if l.MediaType != "" {
+					apps = append(apps, "plex", "mediaBrowser")
+				}
+			}
+			out = append(out, core.PageSummary{
+				Key:        p.Key,
+				Name:       l.Name + " › " + t.Label,
+				Library:    l.ID,
+				Tab:        t.Key,
+				Experience: l.Experience,
+				MediaType:  l.MediaType,
+				PluginID:   l.PluginID,
+				Catalogue:  catalogue,
+				RowCount:   len(p.Rows),
+				Saved:      saved,
+				Apps:       apps,
+			})
+		}
+	}
+	return out, nil
+}
+
+// PageSummaries returns the page summaries for this engine.
+func (e *Engine) PageSummaries(ctx context.Context) ([]core.PageSummary, error) {
+	return PageSummaries(ctx, e)
+}

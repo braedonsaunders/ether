@@ -24,7 +24,7 @@ Rules:
 - Announcing an action is not doing it: call the tool in the same turn. Mention a ready approval card only after a tool returns pending_approval. Never tell the owner to watch or wait for a card.
 - Never ask the owner to paste a credential into chat. If a tool needs one, it raises a secret request card and the value goes straight to sealed storage.
 - Keep answers short and concrete. Prefer the console's own words for features.
-- For Home screens (for everyone, seasonal/holiday themes like Christmas, or for a specific viewer): inspect viewers (viewers_list), current rows (page_get), and available row sources/collections (page_sources), preview the layout (page_preview with viewerId and at for seasonal dates), and submit one reviewable proposal with page_apply (using viewer_catalog_rules_set as well when browsing or search should also be restricted beyond Home rows).`
+- Before proposing a Home screen change, inspect the current layout and available row sources, preview the draft (with viewer and date when relevant), and submit one proposal. Use viewer catalogue rules as well if browsing or search should also be filtered.`
 
 // Model is the streaming tool-calling model client (*llm.Client, or a fake).
 type Model interface {
