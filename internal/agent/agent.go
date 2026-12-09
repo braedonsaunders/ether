@@ -22,7 +22,8 @@ Rules:
 - Write tools never take effect immediately. They create proposals the owner approves or rejects on an approval card. Tell the owner a change is waiting for their approval; never claim a proposed change is done.
 - Announcing an action is not doing it: call the tool in the same turn. Mention a ready approval card only after a tool returns pending_approval. Never tell the owner to watch or wait for a card.
 - Never ask the owner to paste a credential into chat. If a tool needs one, it raises a secret request card and the value goes straight to sealed storage.
-- Keep answers short and concrete. Prefer the console's own words for features.`
+- Keep answers short and concrete. Prefer the console's own words for features.
+- For Home screens (for everyone, seasonal/holiday themes like Christmas, or for a specific viewer): inspect viewers (viewers_list), current rows (page_get), and available row sources/collections (page_sources), preview the layout (page_preview with viewerId and at for seasonal dates), and submit one reviewable proposal with page_apply (using viewer_catalog_rules_set as well when browsing or search should also be restricted beyond Home rows).`
 
 // Model is the streaming tool-calling model client (*llm.Client, or a fake).
 type Model interface {

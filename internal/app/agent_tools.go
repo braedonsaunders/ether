@@ -9,12 +9,14 @@ import (
 	"fmt"
 	"maps"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/admin"
 	"github.com/braedonsaunders/ether/internal/agent/builtin"
 	"github.com/braedonsaunders/ether/internal/agent/tools"
+	"github.com/braedonsaunders/ether/internal/catalog"
 	"github.com/braedonsaunders/ether/internal/clientreg"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
@@ -60,6 +62,12 @@ func (a *App) registerBuiltinTools(c *tools.Catalogue) error {
 	}
 	if a.onair != nil {
 		deps.OnAir = a.onair
+	}
+	if a.users != nil {
+		deps.Viewers = &appViewerService{a: a}
+	}
+	if a.personalize != nil {
+		deps.Pages = &appPageService{a: a}
 	}
 	built := append(builtin.All(deps), a.arrTools()...)
 	if err := c.Register(built...); err != nil {
@@ -169,6 +177,26 @@ func builtinToolLabel(name, fallback string) extend.Text {
 		return extend.T("Test-run a flow")
 	case "flow_runs":
 		return extend.T("Flow runs")
+	case "viewers_list":
+		return extend.T("Viewers")
+	case "viewer_profile":
+		return extend.T("Viewer profile")
+	case "pages_list":
+		return extend.T("Home and library pages")
+	case "page_get":
+		return extend.T("Page layout")
+	case "page_sources":
+		return extend.T("Page row sources")
+	case "page_preview":
+		return extend.T("Preview Home screen")
+	case "page_apply":
+		return extend.T("Update Home screen")
+	case "page_reset":
+		return extend.T("Reset Home screen")
+	case "viewer_catalog_rules_set":
+		return extend.T("Set viewer catalog visibility rules")
+	case "viewer_taste_set":
+		return extend.T("Set viewer taste overrides")
 	default:
 		return extend.Text{Source: fallback}
 	}
@@ -1169,6 +1197,212 @@ type appServerService struct {
 
 func (ss *appServerService) Restart(ctx context.Context, whenIdle bool) error {
 	return ss.a.scheduleRestart("restart approved in Ask Ether", whenIdle)
+}
+
+type appViewerService struct {
+	a *App
+}
+
+func (vs *appViewerService) ListViewers(ctx context.Context) ([]builtin.ViewerSummary, error) {
+	if vs.a.users == nil {
+		return nil, core.ErrNotAvailable
+	}
+	users, err := vs.a.users.AllUsers(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var stats map[int64]core.ViewerStats
+	if vs.a.personalize != nil && len(users) > 0 {
+		ids := make([]int64, len(users))
+		for i, u := range users {
+			ids[i] = u.ID
+		}
+		if st, err := vs.a.personalize.ViewerStats(ctx, ids); err == nil {
+			stats = st
+		}
+	}
+	out := make([]builtin.ViewerSummary, 0, len(users))
+	for _, u := range users {
+		st := stats[u.ID]
+		out = append(out, builtin.ViewerSummary{
+			ID:               u.ID,
+			Username:         u.Username,
+			Title:            u.Title,
+			IsOwner:          u.IsOwner,
+			Active:           u.Active,
+			Origin:           u.Origin,
+			MaxContentRating: u.MaxContentRating,
+			AllowedLibraries: u.AllowedLibraries,
+			Plays30d:         st.Plays30d,
+			HoursWatched30d:  st.HoursWatched30d,
+			LastActive:       st.LastActive,
+		})
+	}
+	return out, nil
+}
+
+func (vs *appViewerService) GetViewer(ctx context.Context, id int64) (*core.User, *builtin.ViewerSummary, error) {
+	if vs.a.users == nil {
+		return nil, nil, core.ErrNotAvailable
+	}
+	users, err := vs.a.users.AllUsers(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	for i := range users {
+		if users[i].ID != id {
+			continue
+		}
+		u := users[i].User
+		var st core.ViewerStats
+		if vs.a.personalize != nil {
+			if stats, err := vs.a.personalize.ViewerStats(ctx, []int64{id}); err == nil {
+				st = stats[id]
+			}
+		}
+		sum := builtin.ViewerSummary{
+			ID:               u.ID,
+			Username:         u.Username,
+			Title:            u.Title,
+			IsOwner:          u.IsOwner,
+			Active:           users[i].Active,
+			Origin:           users[i].Origin,
+			MaxContentRating: u.MaxContentRating,
+			AllowedLibraries: u.AllowedLibraries,
+			Plays30d:         st.Plays30d,
+			HoursWatched30d:  st.HoursWatched30d,
+			LastActive:       st.LastActive,
+		}
+		return &u, &sum, nil
+	}
+	return nil, nil, core.ErrNotFound
+}
+
+func (vs *appViewerService) Taste(ctx context.Context, user *core.User) (*core.TasteProfile, error) {
+	if vs.a.personalize == nil {
+		return nil, core.ErrNotAvailable
+	}
+	return vs.a.personalize.Taste(ctx, user)
+}
+
+func (vs *appViewerService) SetTasteOverrides(ctx context.Context, user *core.User, overrides []core.TasteOverride) (*core.TasteProfile, error) {
+	if vs.a.personalize == nil {
+		return nil, core.ErrNotAvailable
+	}
+	return vs.a.personalize.SetTasteOverrides(ctx, user, overrides)
+}
+
+func (vs *appViewerService) RefreshViewer(ctx context.Context, user *core.User) error {
+	if vs.a.personalize == nil {
+		return core.ErrNotAvailable
+	}
+	return vs.a.personalize.Refresh(ctx, user)
+}
+
+func (vs *appViewerService) CatalogRules(_ context.Context, viewerID int64) (catalog.ViewerRules, error) {
+	if vs.a.catalog == nil {
+		return catalog.ViewerRules{}, core.ErrNotAvailable
+	}
+	return vs.a.catalog.ViewerRules(viewerID), nil
+}
+
+func (vs *appViewerService) SetCatalogRules(ctx context.Context, viewerID int64, rules catalog.ViewerRules) error {
+	if vs.a.catalog == nil {
+		return core.ErrNotAvailable
+	}
+	return vs.a.catalog.PutViewerRules(ctx, viewerID, rules)
+}
+
+type appPageService struct {
+	a *App
+}
+
+func (ps *appPageService) ListPages(ctx context.Context) ([]core.PageSummary, error) {
+	if ps.a.personalize == nil {
+		return nil, core.ErrNotAvailable
+	}
+	home, err := ps.a.personalize.PageDocument(ctx, core.PageHome)
+	if err != nil {
+		return nil, err
+	}
+	out := []core.PageSummary{{
+		Key:       home.Page.Key,
+		Name:      "Home",
+		RowCount:  len(home.Page.Rows),
+		Saved:     home.Saved,
+		Apps:      []string{"vela", "plex", "mediaBrowser", "silo"},
+		Catalogue: true,
+	}}
+	for _, l := range home.Libraries {
+		catalogue := l.Plugin == "" && l.PluginID == "" && (slices.Contains(l.Caps, core.CapCatalogue) || l.MediaType != "")
+		for i, t := range l.RowsTabs {
+			key := core.LibraryPage(l.ID, t.Key)
+			p, saved := ps.a.personalize.Page(ctx, key)
+			apps := []string{"vela"}
+			if i == 0 {
+				apps = append(apps, "silo")
+				if l.MediaType != "" {
+					apps = append(apps, "plex", "mediaBrowser")
+				}
+			}
+			out = append(out, core.PageSummary{
+				Key:        p.Key,
+				Name:       l.Name + " › " + t.Label,
+				Library:    l.ID,
+				Tab:        t.Key,
+				Experience: l.Experience,
+				MediaType:  l.MediaType,
+				PluginID:   l.PluginID,
+				Catalogue:  catalogue,
+				RowCount:   len(p.Rows),
+				Saved:      saved,
+				Apps:       apps,
+			})
+		}
+	}
+	return out, nil
+}
+
+func (ps *appPageService) PageDocument(ctx context.Context, key core.PageKey) (core.PageDocument, error) {
+	if ps.a.personalize == nil {
+		return core.PageDocument{}, core.ErrNotAvailable
+	}
+	return ps.a.personalize.PageDocument(ctx, key)
+}
+
+func (ps *appPageService) PageSources(ctx context.Context, key core.PageKey) (core.PageSources, error) {
+	if ps.a.personalize == nil {
+		return core.PageSources{}, core.ErrNotAvailable
+	}
+	return ps.a.personalize.PageSources(ctx, key)
+}
+
+func (ps *appPageService) PreviewPage(ctx context.Context, viewer *core.User, key core.PageKey, req core.PagePreviewRequest) (*core.PagePreview, error) {
+	if ps.a.personalize == nil {
+		return nil, core.ErrNotAvailable
+	}
+	return ps.a.personalize.PreviewPage(ctx, viewer, key, req)
+}
+
+func (ps *appPageService) SavePage(ctx context.Context, p core.RowPage) (core.RowPage, error) {
+	if ps.a.personalize == nil {
+		return core.RowPage{}, core.ErrNotAvailable
+	}
+	return ps.a.personalize.SavePage(ctx, p)
+}
+
+func (ps *appPageService) SavePageVariant(ctx context.Context, p core.RowPage, viewer int64) (core.RowPage, error) {
+	if ps.a.personalize == nil {
+		return core.RowPage{}, core.ErrNotAvailable
+	}
+	return ps.a.personalize.SavePageVariant(ctx, p, viewer)
+}
+
+func (ps *appPageService) ResetPage(ctx context.Context, key core.PageKey) error {
+	if ps.a.personalize == nil {
+		return core.ErrNotAvailable
+	}
+	return ps.a.personalize.ResetPage(ctx, key)
 }
 
 func (a *App) consoleRoutes() []builtin.RouteInfo {
