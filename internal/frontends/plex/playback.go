@@ -4049,6 +4049,9 @@ func (s *Server) handlePart(w http.ResponseWriter, r *http.Request) {
 	// already been allowed to play. A download keeps Ether's file name, and a
 	// HEAD stays with the relay so the client's size probe is answered by the
 	// session that knows the container.
+	if !download && r.Method == http.MethodGet && s.labPartRedirect(w, r) {
+		return
+	}
 	if !download && r.Method == http.MethodGet && s.partDirectDelivery(w, r, ps.ID) {
 		return
 	}
