@@ -36,6 +36,9 @@ func Serve(w http.ResponseWriter, r *http.Request, log *slog.Logger, frontend, p
 			names = append(names, k)
 		}
 		slices.Sort(names)
+		if log == nil {
+			log = slog.Default()
+		}
 		log.Info("LAB PROBE part redirect", "frontend", frontend, "part", part, "path", path,
 			"headerNames", strings.Join(names, ","), "plexTokenHeader", r.Header.Get("X-Plex-Token") != "",
 			"plexTokenQuery", r.URL.Query().Get("X-Plex-Token") != "", "ua", r.UserAgent(), "target", target)
