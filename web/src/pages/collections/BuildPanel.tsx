@@ -13,12 +13,14 @@ import {
   FilterX,
   ListPlus,
   Plus,
+  Undo2,
 } from "lucide-react";
 import { useState } from "react";
 import { ActionMenu } from "../../components/ActionMenu";
 import { SectionHeading } from "../../components/feedback";
 import { ChipGroup, Field, NumberInput, Segmented } from "../../components/fields";
 import { useAsync } from "../../lib/hooks";
+import { useTitle } from "../../lib/titles";
 import { metadataSources } from "../../lib/metadataSources";
 import type { CollectionSpec, Rule, RuleField, Source } from "../../lib/contract";
 import { t, tn, tx } from "../../i18n";
@@ -525,6 +527,27 @@ export function BuildPanel({
         )}
       </section>
 
+      {spec.excludeKeys?.length ? (
+        <section className="scroll-mt-28" aria-labelledby="removed-h">
+          <SectionHeading
+            id="removed-h"
+            title={t("Removed titles")}
+            description={t("Titles you removed by hand stay out of every rebuild.")}
+          />
+          <ul className="space-y-1.5">
+            {spec.excludeKeys.map((key) => (
+              <RemovedTitle
+                key={key}
+                titleKey={key}
+                onRestore={() =>
+                  update({ excludeKeys: spec.excludeKeys?.filter((k) => k !== key) ?? [] })
+                }
+              />
+            ))}
+          </ul>
+        </section>
+      ) : null}
+
       <section id="sort-section" aria-labelledby="sort-h" className="scroll-mt-28 space-y-4">
         <SectionHeading id="sort-h" title={t("Order and size")} />
         <div className="flex flex-wrap items-end gap-3">
@@ -693,6 +716,24 @@ export function BuildPanel({
         </div>
       </details>
     </div>
+  );
+}
+
+function RemovedTitle({ titleKey, onRestore }: { titleKey: string; onRestore: () => void }) {
+  const title = useTitle(titleKey);
+  const name = title ? (title.year ? `${title.title} (${title.year})` : title.title) : titleKey;
+  return (
+    <li className="flex items-center justify-between gap-2 rounded-lg border border-border px-3 py-1.5 text-sm">
+      <span className="min-w-0 truncate">{name}</span>
+      <Button
+        size="sm"
+        variant="ghost"
+        aria-label={t("Restore {name}", { name })}
+        onClick={onRestore}
+      >
+        <Undo2 size={14} /> {t("Restore")}
+      </Button>
+    </li>
   );
 }
 

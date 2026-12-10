@@ -54,6 +54,30 @@ func (s *Service) Handler() http.Handler {
 		}
 		reply(w, 200, map[string]bool{"ok": true})
 	})
+	m.HandleFunc("POST /sessions/{id}/message", func(w http.ResponseWriter, r *http.Request) {
+		if s.opts.MessageSession == nil {
+			fail(w, 503, "Messages unavailable")
+			return
+		}
+		var body struct {
+			Message string `json:"message"`
+			Stop    bool   `json:"stop"`
+		}
+		if json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&body) != nil {
+			fail(w, 400, "Invalid message")
+			return
+		}
+		result, ok, err := s.opts.MessageSession(r.Context(), r.PathValue("id"), body.Message, body.Stop)
+		if err != nil {
+			fail(w, 400, err.Error())
+			return
+		}
+		if !ok {
+			fail(w, 404, "Session not found")
+			return
+		}
+		reply(w, 200, result)
+	})
 	m.HandleFunc("GET /history", func(w http.ResponseWriter, r *http.Request) {
 		since, until, user := s.period(r)
 		p, err := s.History(r.Context(), since, until, user, 500)

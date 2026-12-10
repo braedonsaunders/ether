@@ -244,6 +244,22 @@ describe("Viewers", () => {
     expect(screen.queryByLabelText("Blocked keywords")).toBeNull();
   });
 
+  it("allows only tagged titles and excludes tags for a viewer", async () => {
+    const { fake } = renderApp("/viewers/4/limits");
+    const allow = await screen.findByLabelText("Allow only tags", {}, WAIT);
+    fireEvent.change(allow, { target: { value: " Kids " } });
+    fireEvent.keyDown(allow, { key: "Enter" });
+    expect(await screen.findByRole("button", { name: "Remove kids" }, WAIT)).toBeInTheDocument();
+    const exclude = screen.getByLabelText("Exclude tags");
+    fireEvent.change(exclude, { target: { value: "scary," } });
+    fireEvent.click(await screen.findByRole("button", { name: /Save changes/ }));
+    await waitFor(() => expect(calls(fake, "PUT", "/safety/policies/4")).toHaveLength(1), WAIT);
+    expect(calls(fake, "PUT", "/safety/policies/4")[0]!.body).toMatchObject({
+      allowedTags: ["kids"],
+      excludedTags: ["scary"],
+    });
+  });
+
   it("picks the allowed-times timezone from a searchable list", async () => {
     const { fake } = renderApp("/viewers/4/limits");
     fireEvent.click(await screen.findByLabelText("Playback timezone", {}, WAIT));
@@ -298,26 +314,26 @@ describe("Viewers", () => {
         return undefined;
       }),
     );
-    fireEvent.click(await screen.findByRole("button", { name: "Teens" }, WAIT));
-    await waitFor(
-      () =>
-        expect(screen.getByLabelText("Blocked keywords")).toHaveValue("pornography, erotic movie"),
-      WAIT,
-    );
-    expect(screen.getByRole("button", { name: "Teens" })).toHaveAttribute("aria-pressed", "true");
-    expect(screen.getByText(/Preset changes not saved yet:/)).toHaveTextContent("Blocked keywords");
+    const keywords = await screen.findByLabelText("Blocked keywords", {}, WAIT);
+    // The age groups live in the Kids section: no "Start from a preset" row.
+    expect(screen.queryByText("Start from a preset")).toBeNull();
+    for (const preset of ["Young children", "Teens"])
+      expect(screen.queryByRole("button", { name: preset })).toBeNull();
+    fireEvent.change(keywords, { target: { value: "pornography, erotic movie" } });
     fireEvent.change(screen.getByLabelText("Blocked genres"), {
       target: { value: "Horror, Thriller" },
     });
     fireEvent.click(screen.getByLabelText("Local network only"));
     fireEvent.change(screen.getByLabelText("Streams at once"), { target: { value: "2" } });
-    expect(screen.getByLabelText("Bedtime")).toBeChecked();
-    fireEvent.change(screen.getByLabelText("Bedtime starts"), { target: { value: "21:30" } });
+    fireEvent.click(screen.getByRole("switch", { name: "Bedtime" }));
+    expect(screen.getByRole("switch", { name: "Bedtime" })).toBeChecked();
+    fireEvent.change(screen.getByLabelText("Bedtime on school nights"), {
+      target: { value: "21:30" },
+    });
     fireEvent.change(screen.getByLabelText("Wake time"), { target: { value: "07:15" } });
     const days = within(screen.getByRole("group", { name: "Days" }));
     fireEvent.click(days.getByRole("button", { name: "Monday" }));
     fireEvent.click(days.getByRole("button", { name: "Tuesday" }));
-    expect(screen.getByText("Rating limit: PG-13, not saved yet")).toBeVisible();
     const allLibraries = screen.getByRole("switch", { name: "All libraries" });
     expect(allLibraries).toBeChecked();
     fireEvent.click(screen.getByText("All libraries", { exact: true }));
@@ -334,14 +350,13 @@ describe("Viewers", () => {
       blockedKeywords: ["pornography", "erotic movie"],
       remoteDisabled: true,
       allowedHours: [],
-      bedtime: { time: "21:30", wakeTime: "07:15", days: [1, 2], timezone: "" },
+      bedtime: { time: "21:30", wakeTime: "07:15", days: [1, 2], timezone: "UTC" },
     });
     expect(saved).not.toHaveProperty("maxContentRating");
     expect(saved).not.toHaveProperty("streamLimit");
-    // The preset's rating limit and the stream limit go to the user record.
+    // The stream limit and libraries go to the user record.
     await waitFor(() => expect(calls(fake, "PATCH", "/users/3")).toHaveLength(1), WAIT);
     expect(calls(fake, "PATCH", "/users/3")[0]!.body).toMatchObject({
-      maxContentRating: "PG-13",
       streamLimit: 2,
       allowedLibraries: expect.any(Array),
     });

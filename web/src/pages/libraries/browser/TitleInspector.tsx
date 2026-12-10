@@ -50,6 +50,7 @@ export function TitleInspector({
   onClose,
   watchlistAction,
   watchlistViewers,
+  collectionActions,
   onLibraryChange,
   onMatch,
   manualSeed,
@@ -62,6 +63,8 @@ export function TitleInspector({
   onClose: () => void;
   watchlistAction?: ReactNode;
   watchlistViewers?: ReactNode;
+  /** Add the title to a collection, or remove it from this library's collection. */
+  collectionActions?: ReactNode;
   onLibraryChange?: () => void;
   onMatch?: (key: string) => void;
   openEpisodeOrder?: boolean;
@@ -326,6 +329,7 @@ export function TitleInspector({
           arr={arr}
           watchlistAction={watchlistAction}
           watchlistViewers={watchlistViewers}
+          collectionActions={collectionActions}
           title={
             artworkRevision
               ? {
@@ -480,6 +484,7 @@ function Overview({
   arr,
   watchlistAction,
   watchlistViewers,
+  collectionActions,
   title,
   library,
   onLibraryReload,
@@ -495,6 +500,7 @@ function Overview({
   arr: ArrTitle;
   watchlistAction?: ReactNode;
   watchlistViewers?: ReactNode;
+  collectionActions?: ReactNode;
   title: TitleDetail;
   library: TitleLibraryStatus | null;
   onLibraryReload: () => Promise<void>;
@@ -582,6 +588,11 @@ function Overview({
           <p>{title.summary || t("No overview is available for this title yet.")}</p>
         </section>
         <CatalogTags titleKey={title.key} />
+        {collectionActions && (title.type === "movie" || title.type === "show") ? (
+          <section aria-label={t("Collections")} className="flex flex-wrap items-center gap-2">
+            {collectionActions}
+          </section>
+        ) : null}
         <ReleaseEvidence titleKey={title.key} type={title.type} />
         <PanelSlots
           slot="title.panel"

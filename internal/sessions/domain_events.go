@@ -15,7 +15,7 @@ func admissionPolicyName(err error, remote bool, lookupDenied bool) string {
 	var bedtime *core.ErrBedtime
 	switch {
 	case errors.As(err, &bedtime):
-		return "bedtime"
+		return bedtime.Code()
 	case errors.Is(err, core.ErrUnreleased):
 		return "unreleased"
 	case lookupDenied:

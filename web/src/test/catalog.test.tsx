@@ -178,6 +178,26 @@ describe("Catalog workspace", () => {
     expect(calls(fake, "PUT", `/discovery/users/1/catalog/${title.key}`)).toHaveLength(1);
   });
 
+  it("tags a selected set of titles from the selection bar", async () => {
+    const { fake } = renderAppWith("/catalog", (_method, path) => {
+      if (path === "/catalog/browse") return { items: [title], total: 1 };
+    });
+    await screen.findByRole("button", { name: "Inspect Seven" });
+    const selectLoaded = await screen.findByRole("button", { name: "Select loaded titles" });
+    const toolbar = selectLoaded.parentElement!;
+    fireEvent.click(selectLoaded);
+    expect(within(toolbar).getByRole("button", { name: "Add to collection…" })).toBeInTheDocument();
+    fireEvent.click(within(toolbar).getByRole("button", { name: "Add tag…" }));
+    fireEvent.change(await screen.findByLabelText("Tag to add"), { target: { value: "Kids" } });
+    fireEvent.click(within(toolbar).getByRole("button", { name: "Apply" }));
+    await waitFor(() => expect(calls(fake, "POST", "/catalog/tags/bulk")).toHaveLength(1));
+    expect(calls(fake, "POST", "/catalog/tags/bulk")[0]!.body).toEqual({
+      keys: [title.key],
+      add: ["kids"],
+      remove: [],
+    });
+  });
+
   it("sends effective primary and secondary sort directions and reverses title on the first click", async () => {
     const { fake } = renderAppWith("/catalog?sort=title&secondarySort=rating", (_method, path) =>
       path === "/catalog/browse" ? { items: [title], total: 1 } : undefined,

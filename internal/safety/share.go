@@ -16,11 +16,13 @@ type PlexShare struct {
 	AllowSync        *bool
 }
 
-// LabelMapNote records what a plex.tv label clause can match on Ether.
-// Owner collections and Plex item labels are not stored on the title row;
-// looking them up on a browse path would scale with library size. A title
-// without a TMDB collection name is allowed (the clause is a no-op).
-const LabelMapNote = "TMDB collection name only. Titles without a collection name are not hidden. Owner collections and Plex item labels are not on the title row."
+// LabelMapNote records what a plex.tv label clause can match on Ether: the
+// TMDB collection name and the owner's own title tags. While no title
+// carries one of an allow clause's labels as a tag, a title without a
+// collection name is allowed (the clause is a no-op for it); once the owner
+// tags titles with the label, only titles with the label (as a tag or as
+// their collection) pass. A deny clause hides titles tagged with the label.
+const LabelMapNote = "TMDB collection name and owner tags. Once a title carries the label as a tag, an allow-label share shows only titles with that tag or collection; until then titles without a collection name are not hidden. Plex item labels are not on the title row."
 
 type shareClause struct {
 	negate bool
@@ -176,7 +178,7 @@ func shareFilterFor(t *core.Title, share compiledShare) compiledFilter {
 	}
 }
 
-func sharePassesCompiled(t *core.Title, f compiledFilter) bool {
+func sharePassesCompiled(t *core.Title, f compiledFilter, tags OwnerTagSource) bool {
 	if t == nil {
 		return true
 	}
@@ -184,7 +186,7 @@ func sharePassesCompiled(t *core.Title, f compiledFilter) bool {
 	if !ratingCompiledPasses(t.ContentRating, enf, f) {
 		return false
 	}
-	return labelCompiledPasses(t, f)
+	return labelCompiledPasses(t, f, tags)
 }
 
 func (f compiledFilter) hasRatingRestriction() bool {
@@ -214,14 +216,28 @@ func ratingCompiledPasses(rating, enf string, f compiledFilter) bool {
 	return true
 }
 
-func labelCompiledPasses(t *core.Title, f compiledFilter) bool {
-	if len(f.allowLabels) > 0 && !labelClausePasses(t, shareClause{values: f.allowLabels}) {
+func labelCompiledPasses(t *core.Title, f compiledFilter, tags OwnerTagSource) bool {
+	if len(f.allowLabels) > 0 && !labelClausePasses(t, shareClause{values: f.allowLabels}, tags) {
 		return false
 	}
-	if len(f.denyLabels) > 0 && !labelClausePasses(t, shareClause{negate: true, values: f.denyLabels}) {
+	if len(f.denyLabels) > 0 && !labelClausePasses(t, shareClause{negate: true, values: f.denyLabels}, tags) {
 		return false
 	}
 	return true
+}
+
+// labelsAreTags reports whether the owner has tagged some title with one of
+// labels, which makes an allow-label clause decidable for every title.
+func labelsAreTags(labels []string, tags OwnerTagSource) bool {
+	if tags == nil {
+		return false
+	}
+	for _, label := range labels {
+		if tags.OwnerTagInUse(label) {
+			return true
+		}
+	}
+	return false
 }
 
 func ratingClausePasses(rating, enf string, c shareClause) bool {
@@ -287,23 +303,33 @@ func isNoneRating(v string) bool {
 	return strings.EqualFold(v, "None") || strings.EqualFold(v, "NR")
 }
 
-func labelClausePasses(t *core.Title, c shareClause) bool {
+func labelClausePasses(t *core.Title, c shareClause, tags OwnerTagSource) bool {
 	have := strings.TrimSpace(t.CollectionName)
-	if have == "" {
-		// Unmappable: no TMDB collection name. Do not hide the title.
-		return true
-	}
 	match := false
 	for _, want := range c.values {
-		if want != "" && strings.EqualFold(have, want) {
+		if want != "" && have != "" && strings.EqualFold(have, want) {
 			match = true
 			break
 		}
 	}
+	if !match && tags != nil {
+		owned, ok := tags.OwnerTagsOf(t.Key, t.ShowKey)
+		if !ok {
+			// The tag index is not loaded: a deny clause cannot be cleared
+			// and an allow clause cannot be proven.
+			return false
+		}
+		match = hasAnyTag(owned, c.values)
+	}
 	if c.negate {
 		return !match
 	}
-	return match
+	if match {
+		return true
+	}
+	// Unmappable: no TMDB collection name and the owner tags no title with
+	// the label. Do not hide the title.
+	return have == "" && !labelsAreTags(c.values, tags)
 }
 
 func ownerSetsRating(u *core.User) bool {

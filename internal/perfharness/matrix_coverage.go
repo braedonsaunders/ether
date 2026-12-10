@@ -90,6 +90,9 @@ func addMatrixConsoleCoverage(c *Client, availabilityMonitor bool) {
 		c.Steps = append(c.Steps, Step{Name: "fixture POST " + path, Class: classConsole, Method: http.MethodPost, Path: path})
 	}
 	c.Steps = append(c.Steps, Step{Name: "viewer safety policy", Class: classConsole, Path: "/safety/policies/{viewerId}"})
+	c.Steps = append(c.Steps, Step{Name: "kids accounts", Class: classConsole, Path: "/safety/viewers/status"})
+	c.Steps = append(c.Steps, Step{Name: "viewer watch time today", Class: classConsole, Path: "/safety/viewers/{viewerId}"})
+	c.Steps = append(c.Steps, Step{Name: "kids title suggestions", Class: classConsole, Path: "/safety/viewers/kids/suggestions?type=movie&age=family&limit=48"})
 	const draftHome = `{"mode":"curated","picks":false,"length":{},"rows":[]}`
 	const spec = `{"name":"Matrix scratch collection","mediaType":"movie","sources":[{"kind":"titles","keys":["{consoleMovieKey}"]}],"sort":"source","refresh":"weekly","enabled":true,"artwork":{"mode":"custom","url":"/p.jpg"}}`
 	steps := []Step{
@@ -118,6 +121,8 @@ func addMatrixConsoleCoverage(c *Client, availabilityMonitor bool) {
 		{Name: "fixture remove invitation-only viewer", Method: http.MethodDelete, Path: "/users/{consoleInvitedViewer}"},
 		{Name: "fixture viewer catalogue rules", Method: http.MethodPut, Path: "/viewers/{consoleScratchViewer}/catalog-rules", Body: `{"mode":"inherit","exclusions":[],"exemptions":[]}`},
 		{Name: "fixture save viewer safety policy", Method: http.MethodPut, Path: "/safety/policies/{consoleScratchViewer}", Body: `{"blockedGenres":["Horror"],"remoteDisabled":true}`},
+		{Name: "fixture grant viewer bonus time", Method: http.MethodPost, Path: "/safety/viewers/{consoleScratchViewer}/bonus", Body: `{"minutes":15}`},
+		{Name: "fixture message viewer streams", Method: http.MethodPost, Path: "/safety/viewers/{consoleScratchViewer}/message", Body: `{"message":"Matrix message"}`},
 		{Name: "fixture save viewer taste override", Method: http.MethodPut, Path: "/viewers/{consoleScratchViewer}/taste/overrides", Body: `{"overrides":[{"kind":"genre","value":"Drama","weight":1}]}`},
 		{Name: "fixture refresh viewer taste", Method: http.MethodPost, Path: "/viewers/{consoleScratchViewer}/refresh"},
 		{Name: "fixture save viewer favorites mirror", Method: http.MethodPost, Path: "/viewers/{consoleScratchViewer}/favorites-mirror", Body: `{"enabled":false}`},

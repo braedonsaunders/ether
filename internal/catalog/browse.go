@@ -769,6 +769,9 @@ func (c *Catalog) browseWhereTier(f core.Filter, membershipOnly bool, tier brows
 		conds = append(conds, "t.key IN (SELECT key FROM catalog_owner_tags WHERE tag=?)")
 		args = append(args, strings.ToLower(strings.TrimSpace(tag)))
 	}
+	tagConds, tagArgs := ownerTagConds(&f, "t.key", "t.show_key")
+	conds = append(conds, tagConds...)
+	args = append(args, tagArgs...)
 	gateConds, gateArgs := c.consoleGateConditions(f)
 	conds = append(conds, gateConds...)
 	args = append(args, gateArgs...)
@@ -1217,8 +1220,17 @@ func (c *Catalog) browseWhereTier(f core.Filter, membershipOnly bool, tier brows
 			folded[i] = strings.ToLower(strings.TrimSpace(v))
 		}
 		pred, fArgs := store.FoldInSQL(d, "t.collection_name", folded)
-		conds = append(conds, "(t.collection_name='' OR "+pred+")")
-		args = append(args, fArgs...)
+		if len(f.IncludeLabelTags) > 0 {
+			// The label names owner tags too: it is decidable for every
+			// title, so a title with neither the collection nor the tag
+			// does not pass.
+			tagged, tArgs := ownerTagMatch(f.IncludeLabelTags, "t.key", "t.show_key")
+			conds = append(conds, "("+pred+" OR "+tagged+")")
+			args = append(append(args, fArgs...), tArgs...)
+		} else {
+			conds = append(conds, "(t.collection_name='' OR "+pred+")")
+			args = append(args, fArgs...)
+		}
 	}
 	if len(f.ExcludeCollectionNames) > 0 {
 		folded := make([]string, len(f.ExcludeCollectionNames))

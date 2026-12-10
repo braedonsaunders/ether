@@ -41,6 +41,7 @@ import { ViewerRecommendationLanguages } from "./ViewerRecommendationLanguages";
 import { TasteView } from "./TasteView";
 import { ViewerDashboard } from "./ViewerDashboard";
 import { ViewerAccess, ViewerAccountSync } from "./ViewerAccess";
+import { KidsBadge, useKidsAccounts } from "./KidsAccount";
 import { ViewerActions, TvCodeForm } from "./ViewerActions";
 import { ViewerPlayback } from "./ViewerPlayback";
 import { ViewerStatus, viewerLifecycle, viewerStatus } from "./ViewerStatus";
@@ -75,6 +76,7 @@ export default function ViewerProfile() {
 
   const viewer = useAsync<ViewerDetail | null>(() => api.viewer(id), [id]);
   const taste = useAsync(() => api.taste(id), [id]);
+  const kids = useKidsAccounts();
   const [refreshing, setRefreshing] = useState(false);
   const [settingsRev, setSettingsRev] = useState(0);
   const loadFavorites = useCallback(
@@ -218,6 +220,7 @@ export default function ViewerProfile() {
                 ) : (
                   <ViewerStatus viewer={v} />
                 )}
+                {kids.has(v.id) ? <KidsBadge /> : null}
               </h1>
               <p className="text-sm text-fg-muted">
                 {v.username} · {t("Active {time}", { time: relativeTime(v.lastActive) })}

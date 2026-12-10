@@ -14,6 +14,8 @@ import { formatNumber, formatPercent } from "../../lib/format";
 import { useAsync } from "../../lib/hooks";
 import { affinityLabel, extractTopPicks } from "./TasteView";
 import { Kpi } from "../../components/Kpi";
+import { WatchToday } from "./KidsAccount";
+import { viewerName } from "../../components/pickers";
 
 function KidSafetyChecklist({ viewer }: { viewer: ViewerDetail }) {
   const storageKey = `ether.viewer.${viewer.id}.kid-safety-dismissed`;
@@ -52,7 +54,7 @@ function KidSafetyChecklist({ viewer }: { viewer: ViewerDetail }) {
       <ol className="mt-2 list-decimal space-y-1.5 ps-5 text-sm">
         <li>
           <Link className="text-primary hover:underline" to={limitsHref}>
-            {t("Set a content rating limit")}
+            {t("Turn on Kids account, or set a content rating limit")}
           </Link>
         </li>
         <li>
@@ -89,6 +91,7 @@ export function ViewerDashboard({
   return (
     <div aria-label={t("Viewer dashboard")} className="flex flex-col gap-4">
       <KidSafetyChecklist key={viewer.id} viewer={viewer} />
+      {viewer.isOwner ? null : <WatchToday viewerId={viewer.id} name={viewerName(viewer)} />}
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
         {[
           [t("Plays in 30 days"), formatNumber(viewer.plays30d)],

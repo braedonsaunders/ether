@@ -824,6 +824,7 @@ func (a *App) build(ctx context.Context, cfg config.Config) error {
 	for phase, build := range []func(context.Context, config.Config) error{
 		a.buildCatalogue, func(context.Context, config.Config) error {
 			a.safety.SetCatalogPolicy(a.catalog.VisibleForViewer, a.catalog.DiscoveryVisibleForViewer)
+			a.safety.SetOwnerTags(a.catalog)
 			return a.rebuildPolicyInputs(ctx)
 		}, a.buildIdentity, a.buildSessionEvents, a.buildPersonalization,
 		a.buildSources, a.buildPlayback, a.buildClusterPlayback, a.buildPrefetch, a.buildIntegrations,
@@ -1124,6 +1125,8 @@ func (a *App) Run(ctx context.Context) error {
 	background.start(func() { a.runSystemEvents(ctx) })
 	background.start(func() { a.runFlows(ctx) })
 	background.start(func() { a.runLiveEvents(ctx) })
+	// Every node enforces viewers' time limits on its own streams.
+	background.start(func() { a.runViewerLimits(ctx) })
 
 	if next := startupNextStep(cfg, uiURL); next != "" {
 		a.log.Info(next)

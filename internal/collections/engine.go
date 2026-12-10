@@ -366,9 +366,10 @@ func (s *Service) evaluate(ctx context.Context, spIn core.CollectionSpec, opt ev
 		}
 		return e.typ == core.TypeMovie || e.typ == core.TypeShow
 	}
+	removed := excludedKeySet(sp.ExcludeKeys)
 	var kept []*cand
 	for _, c := range cands {
-		if !want(c.e) {
+		if !want(c.e) || removed[c.e.key] {
 			continue
 		}
 		if c.e.released == 0 || (sp.ReleaseMode == "upcoming" && c.e.released <= nowUnix) ||

@@ -176,9 +176,12 @@ func (s *Service) ExportPolicy(ctx context.Context, viewer *core.Viewer, _ core.
 		ExtraFallback               string
 		CatalogueSources            []string
 		CollectionMembers           int64
+		RequireTags, NotTags        []string
+		LabelTags                   []string
 	}{v.ID, v.IsOwner, v.MaxContentRating, sections, scope.library.ID, scope.library.Type, scope.none, ex.Keys, ex.ExcludeGenres, ex.ExcludeKeywords,
 		share.ContentRatings, share.ExcludeContentRatings, share.MinContentRating, share.MaxContentRating, share.IncludeCollectionNames, share.ExcludeCollectionNames, facts, rules, rulesJudged,
-		scope.filter.ExtraRules, scope.filter.ExtraFallback, scope.filter.CatalogueSources, scope.filter.CollectionMembers}
+		scope.filter.ExtraRules, scope.filter.ExtraFallback, scope.filter.CatalogueSources, scope.filter.CollectionMembers,
+		share.RequireAnyTags, share.ExcludeTags, share.IncludeLabelTags}
 	raw, err := json.Marshal(stamp)
 	if err != nil {
 		return frontend.ExportPolicy{}, err
@@ -187,7 +190,8 @@ func (s *Service) ExportPolicy(ctx context.Context, viewer *core.Viewer, _ core.
 	judged := v.MaxContentRating != "" || len(sections) > 0 || len(ex.ExcludeGenres) > 0 || len(ex.ExcludeKeywords) > 0 || facts != 0 || rulesJudged ||
 		len(scope.filter.ExtraRules) > 0 || scope.filter.ExtraFallback != "" || len(scope.filter.CatalogueSources) > 0 || scope.filter.CollectionMembers > 0 ||
 		len(share.ContentRatings) > 0 || len(share.ExcludeContentRatings) > 0 || share.MinContentRating != "" || share.MaxContentRating != "" ||
-		len(share.IncludeCollectionNames) > 0 || len(share.ExcludeCollectionNames) > 0
+		len(share.IncludeCollectionNames) > 0 || len(share.ExcludeCollectionNames) > 0 ||
+		len(share.RequireAnyTags) > 0 || len(share.ExcludeTags) > 0 || len(share.IncludeLabelTags) > 0
 	return frontend.ExportPolicy{Stamp: hex.EncodeToString(sum[:]), TitleJudged: judged}, nil
 }
 

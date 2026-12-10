@@ -110,8 +110,12 @@ type Options struct {
 	// do not send a timeline. The callback must return without blocking.
 	DeliveredVOD func(id string, viewerID int64, key core.RatingKey, app core.Protocol, started time.Time)
 
-	Newsletter     func(context.Context, string) error
-	StopSession    func(string) error
+	Newsletter  func(context.Context, string) error
+	StopSession func(string) error
+	// MessageSession shows an owner message on a stream's player, and with
+	// stop ends the stream with it as the reason. The result is sent back
+	// as the response body; ok is false when the stream is gone.
+	MessageSession func(ctx context.Context, id, message string, stop bool) (result any, ok bool, err error)
 	SessionExists  func(string) bool
 	Session        func(string) (*core.PlaySession, bool)
 	LiveSessions   func() []*core.PlaySession

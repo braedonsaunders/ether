@@ -30,6 +30,7 @@ import { useAsync } from "../../lib/hooks";
 import type { EtherUser } from "../../lib/types";
 import { pagedTableLabels } from "../../i18n/appkit-labels";
 import { isActiveViewer, isPlexSource, LifecycleBadges, lifecycleOf } from "./lifecycle";
+import { KidsBadge, useKidsAccounts } from "./KidsAccount";
 import { AddViewerDrawer } from "./ManageViewers";
 import { ImportPlexViewersDrawer } from "./ImportPlexViewersDrawer";
 import { SignInLockouts } from "./sections/SignInLockouts";
@@ -171,6 +172,7 @@ function People() {
   // Limits come from the user records; the list still works without them.
   const users = useAsync(() => api.users().catch(() => [] as EtherUser[]), []);
   const byId = new Map((users.data ?? []).map((u) => [u.id, u]));
+  const kids = useKidsAccounts();
   const viewers = state.data ?? [];
   const isPaused = (v: Viewer) => lifecycleOf(v).paused;
   const fromPlex = (v: Viewer) => isPlexSource(lifecycleOf(v).source);
@@ -265,6 +267,7 @@ function People() {
                   <span className="flex flex-wrap items-center gap-1.5 font-medium text-fg">
                     {v.isOwner ? t("You") : viewerName(v)}{" "}
                     <LifecycleBadges viewer={v} plexConnected={plexConnected} />
+                    {kids.has(v.id) ? <KidsBadge /> : null}
                   </span>
                   <span className="block text-xs text-fg-muted">
                     {v.isOwner ? `${viewerName(v)} · ${v.username}` : v.username}

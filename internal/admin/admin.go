@@ -164,10 +164,12 @@ type Deps struct {
 	ConsoleListener    func() ConsoleListenerStatus
 	ViewerPortalURL    func(context.Context, *http.Request) (string, error)
 	StremioPortalURL   func(context.Context, *http.Request) (string, error)
-	CreateDLNAGuest    func(context.Context) (*core.Viewer, error)
-	LocalIdentity      *identity.Local
-	IdentityGrants     *identity.Grants
-	IdentityLimiter    *identity.LoginLimiter
+	// MyKids backs a parent's "My kids" section on /ether/me. Nil hides it.
+	MyKids          MyKids
+	CreateDLNAGuest func(context.Context) (*core.Viewer, error)
+	LocalIdentity   *identity.Local
+	IdentityGrants  *identity.Grants
+	IdentityLimiter *identity.LoginLimiter
 	// OwnerCredentialChanged runs after an owner local sign-in, setup and
 	// any local password change (the app refreshes the owner's recovery
 	// sign-in from it). Nil does nothing.
@@ -342,7 +344,11 @@ type Deps struct {
 	// AddonCatalogImports backs /api/collections/addon-imports*.
 	AddonCatalogImports AddonCatalogImporter
 	// CatalogHelper backs /api/catalog/*.
-	CatalogHelper   CatalogHelper
+	CatalogHelper CatalogHelper
+	// CatalogTags backs the owner tag routes under /api/catalog (the
+	// catalog, not the collections service behind CatalogHelper). Nil falls
+	// back to CatalogHelper.
+	CatalogTags     any
 	TitleManagement CatalogTitleManagement
 	MetadataSources *core.MetadataSources
 	// PluginTitleDetail resolves plugin-library rating keys for
@@ -591,6 +597,11 @@ func (h *Handler) routes() *route.Mux {
 	mux.HandleFunc("GET /api/me/favorites-mirror", h.portalFavoritesMirror)
 	mux.HandleFunc("POST /api/me/favorites-mirror", h.portalFavoritesMirror)
 	mux.HandleFunc("GET /api/me/apps", h.portalConnectApps)
+	mux.HandleFunc("GET /api/me/kids", h.handleMyKids)
+	mux.HandleFunc("GET /api/me/kids/{id}/policy", h.handleMyKidPolicy)
+	mux.HandleFunc("PUT /api/me/kids/{id}/policy", h.handleMyKidPolicy)
+	mux.HandleFunc("POST /api/me/kids/{id}/bonus", h.handleMyKidBonus)
+	mux.HandleFunc("POST /api/me/kids/{id}/message", h.handleMyKidMessage)
 	mux.HandleFunc("POST /api/me/apps/{surface}", h.portalConnectApps)
 	mux.HandleFunc("POST /api/me/trakt", h.portalTraktStatus)
 	mux.HandleFunc("POST /api/me/trakt/device", h.portalTraktStart)

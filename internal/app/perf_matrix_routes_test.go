@@ -42,6 +42,7 @@ func matrixRouteExceptions() map[perfharness.MatrixRouteKey]string {
 		"/ether/api/plugins", "/ether/api/plugins/", "/ether/api/plugins-setup", "/ether/api/libraries/", "/ether/api/adoption/backups/",
 		"/ether/api/quality", "/ether/api/quality/", "/ether/api/releases", "/ether/api/releases/",
 		"/ether/api/safety/diagnostics", "/ether/api/safety/diagnostics/", "/ether/api/safety/policies", "/ether/api/safety/policies/",
+		"/ether/api/safety/viewers", "/ether/api/safety/viewers/",
 		"/ether/api/server/restart", "/ether/api/simkl", "/ether/api/simkl/", "/ether/api/stats", "/ether/api/stats/",
 		"/ether/api/stream-preferences", "/ether/api/stream-preferences/", "/ether/api/subtitle-sync", "/ether/api/subtitle-sync/",
 		"/ether/api/updates", "/ether/api/viewer-plex-defaults", "/ether/api/viewer-plex-defaults/")
@@ -239,7 +240,19 @@ func matrixRouteExceptions() map[perfharness.MatrixRouteKey]string {
 	add("console", http.MethodPut, "requires a clip already uploaded to the scratch reel", "/ether/api/onair/reels/{id}/clips/{clip}")
 	add("console", http.MethodDelete, "requires a clip already uploaded to the scratch reel", "/ether/api/onair/reels/{id}/clips/{clip}")
 	add("console", http.MethodPost, "requires a resolvable plugin live stream or active playback session",
-		"/ether/api/libraries/{id}/live/play", "/ether/api/stats/sessions/{id}/stop")
+		"/ether/api/libraries/{id}/live/play", "/ether/api/stats/sessions/{id}/stop", "/ether/api/stats/sessions/{id}/message")
+	add("console", http.MethodPost, "creates the shared Kids libraries, which changes the library inventory later steps read",
+		"/ether/api/safety/viewers/{id}/kids")
+	add("console", http.MethodPut, "marks a library for adults, which changes what kids accounts can open in later steps",
+		"/ether/api/safety/viewers/libraries/{lib}/adult")
+	add("console", http.MethodPut, "requires a Kids account and a second viewer to link as its parent",
+		"/ether/api/safety/viewers/{id}/parents")
+	add("console", http.MethodGet, "requires a viewer portal sign-in linked as a Kids account's parent",
+		"/ether/api/me/kids/{id}/policy")
+	add("console", http.MethodPut, "requires a viewer portal sign-in linked as a Kids account's parent",
+		"/ether/api/me/kids/{id}/policy")
+	add("console", http.MethodPost, "requires a viewer portal sign-in linked as a Kids account's parent",
+		"/ether/api/me/kids/{id}/bonus", "/ether/api/me/kids/{id}/message")
 	add("console", http.MethodDelete, "requires a live session with a working source",
 		"/ether/api/libraries/{id}/live/sessions/{session}")
 	add("console", http.MethodPost, "requires a second registered cluster node to receive the control action",

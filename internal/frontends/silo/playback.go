@@ -850,6 +850,14 @@ func playbackErrorFor(w http.ResponseWriter, policy any, viewer *frontend.Viewer
 		http.Error(w, frontend.VideoTranscodingOffMessage(policy, viewer), http.StatusUnprocessableEntity)
 		return
 	}
+	// A time limit (bedtime, allowed hours, daily watch time, episodes in
+	// a row) is a refusal the viewer must read, not a server fault.
+	var bedtime *frontend.ErrBedtime
+	if errors.As(err, &bedtime) {
+		w.Header().Set("Cache-Control", "no-store")
+		problemReply(w, http.StatusForbidden, map[string]any{"type": "about:blank", "title": bedtime.Error(), "status": http.StatusForbidden, "detail": bedtime.Error(), "code": bedtime.Code(), "next_allowed_at": bedtime.NextAllowedAt.UTC().Format(time.RFC3339)})
+		return
+	}
 	var reqLang *frontend.RequiredAudioLanguageError
 	if errors.As(err, &reqLang) {
 		http.Error(w, reqLang.Error(), http.StatusUnprocessableEntity)

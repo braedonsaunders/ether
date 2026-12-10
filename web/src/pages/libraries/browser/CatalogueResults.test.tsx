@@ -85,6 +85,49 @@ describe("CatalogueResults", () => {
     expect(bulk).toHaveBeenCalledWith(["1"]);
     expect(screen.getByText("1 selected")).toBeInTheDocument();
   });
+  it("puts more bulk actions beside Add to Watchlist and clears the selection after them", () => {
+    const base = props();
+    const done = vi.fn();
+    renderPage(
+      <CatalogueResults
+        {...base}
+        items={titles(0, 3)}
+        onBulkWatchlist={vi.fn()}
+        renderBulkActions={(keys, clear) => (
+          <button
+            type="button"
+            onClick={() => {
+              done(keys);
+              clear();
+            }}
+          >
+            Add to collection…
+          </button>
+        )}
+      />,
+    );
+    fireEvent.click(screen.getByLabelText("Select Film 0"));
+    fireEvent.click(screen.getByLabelText("Select Film 2"));
+    const watchlist = screen.getByRole("button", { name: "Add to Watchlist" });
+    const collection = screen.getByRole("button", { name: "Add to collection…" });
+    expect(watchlist.nextElementSibling).toBe(collection);
+    fireEvent.click(collection);
+    expect(done).toHaveBeenCalledWith(["0", "2"]);
+    expect(screen.queryByText("2 selected")).not.toBeInTheDocument();
+  });
+  it("lets titles be selected for bulk actions without watchlists", () => {
+    const base = props();
+    renderPage(
+      <CatalogueResults
+        {...base}
+        items={titles(0, 2)}
+        renderBulkActions={() => <button type="button">Add tag…</button>}
+      />,
+    );
+    fireEvent.click(screen.getByLabelText("Select Film 1"));
+    expect(screen.getByRole("button", { name: "Add tag…" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Add to Watchlist" })).not.toBeInTheDocument();
+  });
   it("reports only the virtual viewport keys for bounded membership lookups", () => {
     const base = props();
     const onVisibleKeys = vi.fn();

@@ -20,7 +20,8 @@ func (s *Service) ConfirmPlayback(ctx context.Context, u *core.User, remote bool
 	return s.confirmPlayback(ctx, u, remote, now, false)
 }
 
-// ConfirmAdmission adds bedtime only when starting a new item or tuning a channel.
+// ConfirmAdmission adds the time limits (bedtime, allowed hours, daily watch
+// time, episodes in a row) only when starting a new item or tuning a channel.
 func (s *Service) ConfirmAdmission(ctx context.Context, u *core.User, remote bool, now time.Time) (*core.User, error) {
 	return s.confirmPlayback(ctx, u, remote, now, true)
 }
@@ -47,6 +48,9 @@ func (s *Service) PreviewPlayback(ctx context.Context, u *core.User, remote bool
 		if err := CheckBedtime(fresh, policy, now); err != nil {
 			return nil, err
 		}
+		if err := s.CheckWatchTime(ctx, fresh, policy, now); err != nil {
+			return nil, err
+		}
 	}
 	return fresh, nil
 }
@@ -65,6 +69,9 @@ func (s *Service) confirmPlayback(ctx context.Context, u *core.User, remote bool
 				}
 				if admission {
 					if err := CheckBedtime(merged, policy, now); err != nil {
+						return nil, err
+					}
+					if err := s.CheckWatchTime(ctx, merged, policy, now); err != nil {
 						return nil, err
 					}
 				}
@@ -122,6 +129,9 @@ func (s *Service) confirmPlayback(ctx context.Context, u *core.User, remote bool
 		}
 		if admission {
 			if err := CheckBedtime(merged, policy, now); err != nil {
+				return nil, err
+			}
+			if err := s.CheckWatchTime(ctx, merged, policy, now); err != nil {
 				return nil, err
 			}
 		}

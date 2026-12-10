@@ -1140,8 +1140,12 @@ func (s *Service) pluginPolicyPassiveFor(ctx context.Context, v *core.User, lib 
 // television caps agree (one library page can hold either projected type).
 func pluginShareCap(movie, television core.Filter) (string, bool) {
 	for _, f := range []core.Filter{movie, television} {
+		// Plugin titles carry no owner tags: an allow-only tag list (or a
+		// strict share label) hides them all, which only the in-process
+		// walk decides. An excluded tag never matches them.
 		if len(f.ContentRatings) > 0 || len(f.ExcludeContentRatings) > 0 || f.MinContentRating != "" ||
-			len(f.IncludeCollectionNames) > 0 || len(f.ExcludeCollectionNames) > 0 {
+			len(f.IncludeCollectionNames) > 0 || len(f.ExcludeCollectionNames) > 0 ||
+			len(f.RequireAnyTags) > 0 || f.AnyOwnerTag || len(f.IncludeLabelTags) > 0 {
 			return "", false
 		}
 	}

@@ -482,7 +482,7 @@ func failWithPolicy(w http.ResponseWriter, policy any, viewer *frontend.Viewer, 
 	}
 	var bedtime *frontend.ErrBedtime
 	if errors.As(err, &bedtime) {
-		send(w, http.StatusForbidden, object{"error": object{"class": "policy", "code": "bedtime", "message": bedtime.Error(), "nextAllowedAt": bedtime.NextAllowedAt.UTC().Format(time.RFC3339), "retry": object{"allowed": false}}})
+		send(w, http.StatusForbidden, object{"error": object{"class": "policy", "code": bedtime.Code(), "message": bedtime.Error(), "nextAllowedAt": bedtime.NextAllowedAt.UTC().Format(time.RFC3339), "retry": object{"allowed": false}}})
 		return
 	}
 

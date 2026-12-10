@@ -114,12 +114,14 @@ const FIELDS: RuleField[] = [
   "votes",
   "popularity",
   "runtime",
+  "tag",
 ];
 
 function metaFor(field: RuleField): FieldMeta | undefined {
   const base = fieldMeta(field);
   if (!base) return undefined;
   if (field === "title") return { ...base, label: t("Specific titles") };
+  if (field === "tag") return base;
   const extra = [...base.ops, "unknown" as const, "known" as const];
   if (field === "keyword")
     return { ...base, kind: "facet", facet: "keyword", ops: extra, defaultOp: "in" };

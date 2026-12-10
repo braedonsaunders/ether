@@ -30,7 +30,8 @@ func (c *Catalog) histogramVisible(p *core.Filter) bool {
 	if p.SaferPlexRating && c.saferRating != nil && p.MaxContentRating != "" {
 		return false
 	}
-	return len(p.ExcludeGenres) == 0 && len(p.ExcludeKeywords) == 0
+	return len(p.ExcludeGenres) == 0 && len(p.ExcludeKeywords) == 0 &&
+		len(p.RequireAnyTags) == 0 && len(p.ExcludeTags) == 0 && !p.AnyOwnerTag && len(p.IncludeLabelTags) == 0
 }
 
 func (c *Catalog) childVisibilityCondsOn(p *core.Filter, e childCols) ([]string, []any) {
@@ -83,6 +84,14 @@ func (c *Catalog) childVisibilityCondsOn(p *core.Filter, e childCols) ([]string,
 		args = append(args, vals...)
 	}
 	d := store.DialectOf(c.db)
+	// Owner tags live on the show (t) and, rarely, on the episode itself.
+	tagKeys := []string{"t.key"}
+	if e.key != "" {
+		tagKeys = append(tagKeys, e.key)
+	}
+	tagConds, tagArgs := ownerTagConds(p, tagKeys...)
+	conds = append(conds, tagConds...)
+	args = append(args, tagArgs...)
 	for _, part := range []struct {
 		values []string
 		negate bool
@@ -97,6 +106,15 @@ func (c *Catalog) childVisibilityCondsOn(p *core.Filter, e childCols) ([]string,
 		pred, fArgs := store.FoldInSQL(d, "TRIM("+e.collection+")", folded)
 		if part.negate {
 			pred = "NOT (" + pred + ")"
+		}
+		if !part.negate && len(p.IncludeLabelTags) > 0 {
+			// A share label that names owner tags is strict: the episode,
+			// its show's collection or a tag must carry it.
+			show, sArgs := store.FoldInSQL(d, "TRIM(t.collection_name)", folded)
+			tagged, tArgs := ownerTagMatch(p.IncludeLabelTags, tagKeys...)
+			conds = append(conds, "("+pred+" OR "+show+" OR "+tagged+")")
+			args = append(append(append(args, fArgs...), sArgs...), tArgs...)
+			continue
 		}
 		conds = append(conds, "(TRIM("+e.collection+")='' OR "+pred+")")
 		args = append(args, fArgs...)

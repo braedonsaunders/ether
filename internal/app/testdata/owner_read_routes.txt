@@ -35,6 +35,8 @@ admin/admin.go routes GET /api/me/devices | read
 admin/admin.go routes GET /api/me/favorite-episode-alert | read
 admin/admin.go routes GET /api/me/favorites-mirror | read
 admin/admin.go routes GET /api/me/identities | read
+admin/admin.go routes GET /api/me/kids | read
+admin/admin.go routes GET /api/me/kids/{id}/policy | read
 admin/admin.go routes GET /api/metadata/sources | read
 admin/admin.go routes GET /api/outbound/connection | read
 admin/admin.go routes GET /api/plex/status | read
@@ -72,6 +74,7 @@ admin/admin.go routes pattern prefix + "/" | mount
 admin/admin.go routes pattern prefix | mount
 admin/collections_api.go collectionRoutes GET /api/catalog/interpret | read
 admin/collections_api.go collectionRoutes GET /api/catalog/lookup | read
+admin/collections_api.go collectionRoutes GET /api/catalog/tags | read
 admin/collections_api.go collectionRoutes GET /api/catalog/title/{key}/library | read
 admin/collections_api.go collectionRoutes GET /api/catalog/title/{key}/matches | read
 admin/collections_api.go collectionRoutes GET /api/catalog/title/{key}/releases | read
@@ -200,6 +203,7 @@ app/extensions.go extensionHandlers mount "quality" | mount
 app/extensions.go extensionHandlers mount "releases" | mount
 app/extensions.go extensionHandlers mount "safety/diagnostics" | mount
 app/extensions.go extensionHandlers mount "safety/policies" | mount
+app/extensions.go extensionHandlers mount "safety/viewers" | mount
 app/extensions.go extensionHandlers mount "server/restart" | mount
 app/extensions.go extensionHandlers mount "simkl" | mount
 app/extensions.go extensionHandlers mount "stats" | mount
@@ -269,6 +273,9 @@ app/vault_admin.go registerVaultAdmin GET /vault/import/{id} | read
 app/vault_admin.go registerVaultAdmin GET /vault/releases | read
 app/vault_admin.go registerVaultAdmin pattern pattern | mount
 app/vault_cluster.go clusterVault GET /private/vault/{key} | protocol
+app/viewer_safety_console.go viewerSafetyHandler GET /kids/suggestions | read
+app/viewer_safety_console.go viewerSafetyHandler GET /status | read
+app/viewer_safety_console.go viewerSafetyHandler GET /{id} | read
 availability/presentation.go Handler GET / | read
 availability/presentation.go Handler GET /summary | read
 availability/presentation.go Handler GET /title/{key} | read

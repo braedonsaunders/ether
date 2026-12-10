@@ -1,5 +1,5 @@
 import { Badge, Button, toast } from "@braedonsaunders/appkit-ui";
-import { ArrowLeft, Plus, RefreshCw } from "lucide-react";
+import { ArrowLeft, Pencil, Plus, RefreshCw, Sparkles } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { useApp } from "../../app-context";
@@ -15,6 +15,7 @@ import { usePageTitle } from "../../lib/document-title";
 import { useAsync } from "../../lib/hooks";
 import { isRuleComplete } from "../../lib/rules";
 import { asObj } from "../settings/SchemaForm";
+import { editCollectionHref } from "../collections/links";
 import { librariesApi, type Library, type LibrarySyncRequest } from "./api";
 import { LibrarySourceIcon } from "./CatalogueSources";
 import { CatalogBrowser } from "./browser/Catalog";
@@ -24,6 +25,13 @@ import { LibraryEditor } from "./LibraryEditor";
 import { LibrarySettings } from "./LibrarySettings";
 import { LibraryTabsSection } from "./LibraryTabsSection";
 import { PluginBrowse } from "./PluginBrowse";
+import {
+  KidsSuggestions,
+  KidsSuggestionsNotice,
+  kidsLibraryType,
+  useLibraryTitleCount,
+} from "./KidsSuggestions";
+import { SUGGEST_PARAM } from "../viewers/KidsAccount";
 import {
   DeleteGuardChoice,
   formatSyncProgress,
@@ -146,6 +154,8 @@ export function LibraryPage() {
   const [params, setParams] = useSearchParams();
   const [savingAsLibrary, setSavingAsLibrary] = useState(false);
   const [syncBusy, setSyncBusy] = useState<"keep" | "force" | "sync" | "full" | null>(null);
+  const [suggesting, setSuggesting] = useState(false);
+  const [tagged, setTagged] = useState(0);
   const id = Number(rawId);
   const { locale } = useLocale();
   const library = useAsync((signal) => librariesApi.get(id, signal, locale), [id, locale]);
@@ -160,6 +170,16 @@ export function LibraryPage() {
           : null;
   usePageTitle(lib ? [t("Libraries"), lib.name, activeTabLabel] : null);
   const catalogHealth = health.find((h) => h.id === "catalog");
+  // A Kids library (rule "Tag is kids") offers suggested titles to tag.
+  const kidsType = lib ? kidsLibraryType(lib) : null;
+  const kidsCount = useLibraryTitleCount(id, kidsType !== null, tagged);
+  useEffect(() => {
+    if (!kidsType || !params.has(SUGGEST_PARAM)) return;
+    setSuggesting(true);
+    const next = new URLSearchParams(params);
+    next.delete(SUGGEST_PARAM);
+    setParams(next, { replace: true });
+  }, [kidsType, params, setParams]);
   const pluginRunning = Boolean(lib?.source === "plugin" && lib.sync?.running);
 
   const visibilityPending = lib?.visibilityPending && rawTab === "rules";
@@ -245,6 +265,20 @@ export function LibraryPage() {
             ) : lib.sync?.lastError ? (
               <LevelBadge level="error" label={t("Sync failed")} />
             ) : null}
+            {lib.source === "collection" && lib.collectionId ? (
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => navigate(editCollectionHref(String(lib.collectionId)))}
+              >
+                <Pencil size={14} /> {t("Edit collection")}
+              </Button>
+            ) : null}
+            {kidsType ? (
+              <Button size="sm" variant="outline" onClick={() => setSuggesting(true)}>
+                <Sparkles size={14} /> {t("Suggest titles")}
+              </Button>
+            ) : null}
             {tab === "browse" && lib.source !== "plugin" ? (
               <Button size="sm" variant="outline" onClick={() => setSavingAsLibrary(true)}>
                 <Plus size={14} /> {t("Save view as library")}
@@ -298,19 +332,26 @@ export function LibraryPage() {
               }
             />
           ) : (
-            <CatalogBrowser
-              params={params}
-              setParams={setParams}
-              refreshHealth={refreshDashboard}
-              libraryScope={{
-                id: lib.id,
-                type: catalogType,
-                arrSource:
-                  lib.sources?.length === 1 && lib.sources[0]?.startsWith("arr:")
-                    ? lib.sources[0].slice(4)
-                    : undefined,
-              }}
-            />
+            <>
+              {kidsType ? (
+                <KidsSuggestionsNotice count={kidsCount.data} onOpen={() => setSuggesting(true)} />
+              ) : null}
+              <CatalogBrowser
+                key={tagged}
+                params={params}
+                setParams={setParams}
+                refreshHealth={refreshDashboard}
+                libraryScope={{
+                  id: lib.id,
+                  type: catalogType,
+                  arrSource:
+                    lib.sources?.length === 1 && lib.sources[0]?.startsWith("arr:")
+                      ? lib.sources[0].slice(4)
+                      : undefined,
+                  collectionId: lib.source === "collection" ? lib.collectionId : undefined,
+                }}
+              />
+            </>
           )
         ) : tab === "rules" ? (
           <LibraryRulesTab
@@ -335,6 +376,14 @@ export function LibraryPage() {
           </div>
         )}
       </Workspace>
+      {kidsType ? (
+        <KidsSuggestions
+          open={suggesting}
+          mediaType={kidsType}
+          onClose={() => setSuggesting(false)}
+          onTagged={() => setTagged((n) => n + 1)}
+        />
+      ) : null}
       {savingAsLibrary ? (
         <LibraryEditor
           sources={lib.sources}

@@ -19,7 +19,7 @@ import (
 // extensionHandlers keeps optional owner features behind the same LAN, token
 // and CSRF boundaries as the existing admin API.
 func (a *App) extensionHandlers() map[string]http.Handler {
-	m := map[string]http.Handler{"safety/policies": a.safety.Handler()}
+	m := map[string]http.Handler{"safety/policies": a.safety.Handler(), "safety/viewers": a.viewerSafetyHandler()}
 	m["viewer-plex-defaults"] = route.Leaf(a.users.PlexDefaultsHandler())
 	m["simkl"] = simkl.Handler(simkl.HandlerDeps{Device: a.simklDevice, Service: a.simklService, Enabled: a.simklEnabled, Viewer: func(ctx context.Context, id int64) bool {
 		users, err := a.users.Users(ctx)

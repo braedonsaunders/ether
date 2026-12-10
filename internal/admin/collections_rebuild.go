@@ -3,10 +3,13 @@ package admin
 import (
 	"context"
 	"crypto/rand"
+	"encoding/json"
+	"io"
 	"net/http"
 	"sync"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/collections"
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
@@ -108,4 +111,55 @@ func (h *Handler) handleCollectionRebuildStatus(w http.ResponseWriter, r *http.R
 	default:
 		writeJSON(w, http.StatusAccepted, map[string]string{"status": "running"})
 	}
+}
+
+// collectionMemberEditor adds and removes a collection's titles by hand
+// (collections.Service.EditMembers).
+type collectionMemberEditor interface {
+	EditMembers(ctx context.Context, id string, add, remove []core.RatingKey) (*collections.MemberEdit, error)
+}
+
+// handleCollectionMembers adds titles to a collection and removes titles
+// from it, then returns the rebuilt collection.
+func (h *Handler) handleCollectionMembers(w http.ResponseWriter, r *http.Request) {
+	editor, ok := h.deps.Collections.(collectionMemberEditor)
+	if !ok {
+		writeError(w, http.StatusServiceUnavailable, "unavailable", "Collections cannot be edited here")
+		return
+	}
+	var input struct {
+		Add    []string `json:"add"`
+		Remove []string `json:"remove"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&input); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_members", "Send the titles to add or remove")
+		return
+	}
+	if len(input.Add)+len(input.Remove) == 0 || len(input.Add)+len(input.Remove) > 2000 {
+		writeError(w, http.StatusBadRequest, "invalid_members", "Choose between 1 and 2000 titles")
+		return
+	}
+	parse := func(raw []string) ([]core.RatingKey, bool) {
+		out := make([]core.RatingKey, 0, len(raw))
+		for _, s := range raw {
+			key, err := core.ParseRatingKey(s)
+			if err != nil || !key.IsTitleKey() {
+				return nil, false
+			}
+			out = append(out, key)
+		}
+		return out, true
+	}
+	add, okAdd := parse(input.Add)
+	remove, okRemove := parse(input.Remove)
+	if !okAdd || !okRemove {
+		writeError(w, http.StatusBadRequest, "invalid_members", "Only movies and shows can be added or removed")
+		return
+	}
+	edit, err := editor.EditMembers(r.Context(), r.PathValue("id"), add, remove)
+	if err != nil {
+		h.writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, edit)
 }

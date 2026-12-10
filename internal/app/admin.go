@@ -61,6 +61,7 @@ func (a *App) buildAdmin() http.Handler {
 		ConsoleListener:  a.consoleListenerStatus,
 		ViewerPortalURL:  a.frontends.viewerPortalURL,
 		StremioPortalURL: a.frontends.viewerPortalSecureURL,
+		MyKids:           myKidsPortal{a},
 		CreateDLNAGuest:  a.createDLNAGuest,
 		Invites:          invites,
 		Lifecycle:        a.users,
@@ -319,6 +320,7 @@ func (a *App) buildAdmin() http.Handler {
 			return a.pluginsRT.catalogImports
 		}(),
 		CatalogHelper:      a.collections,
+		CatalogTags:        a.catalog,
 		TitleManagement:    a,
 		MetadataSources:    a.metadataSources,
 		PluginTitleDetail:  a.pluginTitleDetail,

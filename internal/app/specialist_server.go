@@ -34,6 +34,7 @@ func (a *App) buildServerRole(ctx context.Context, _ config.Config) error {
 		return err
 	}
 	a.safety.SetCatalogPolicy(a.catalog.VisibleForViewer, a.catalog.DiscoveryVisibleForViewer)
+	a.safety.SetOwnerTags(a.catalog)
 	if err = a.buildIdentity(ctx, cfg); err != nil {
 		return err
 	}

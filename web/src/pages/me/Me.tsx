@@ -7,6 +7,7 @@ import { EtherLogo } from "../../components/brand";
 import type { Bootstrap } from "../../lib/types";
 import { useVelaSkinTheme } from "../../lib/vela-skin-theme";
 import { ConnectApps } from "./ConnectApps";
+import { MyKids } from "./MyKids";
 import { PortalTrakt } from "./PortalTrakt";
 import SignInMethods, { MIN_LOCAL_PASSWORD } from "./SignInMethods";
 
@@ -591,6 +592,7 @@ export default function Me() {
         {signedIn ? (
           <>
             <ConnectApps base="/me" token={token} />
+            <MyKids token={token} />
             <PortalTrakt token={token} />
             <SignInMethods base="/me" token={token} />
           </>

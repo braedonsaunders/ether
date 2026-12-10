@@ -598,9 +598,20 @@ export function StreamRulesFields({
 // ---- Safety policy (/safety/policies/:user) ----------------------------------------
 
 export type SafetyPolicy = {
-  bedtime?: { time: string; wakeTime: string; timezone: string; days?: number[] } | null;
+  bedtime?: {
+    time: string;
+    /** Bedtime on weekend nights (the nights before a weekend day); absent uses `time`. */
+    weekendTime?: string;
+    wakeTime: string;
+    timezone: string;
+    days?: number[];
+  } | null;
   blockedGenres: string[];
   blockedKeywords: string[];
+  /** Show only titles carrying one of these owner tags; empty is off. */
+  allowedTags?: string[];
+  /** Hide titles carrying any of these owner tags. */
+  excludedTags?: string[];
   remoteDisabled: boolean;
   maxBitrateKbps: number;
   videoTranscodingDisabled?: boolean;
@@ -617,6 +628,27 @@ export type SafetyPolicy = {
   downloadMaxHeight?: number;
   allowedHours: number[];
   timezone: string;
+  /** Daily watch time in minutes on school days; 0 or absent is no limit. */
+  dailyMinutesSchoolDay?: number;
+  /** Daily watch time in minutes on weekend days. */
+  dailyMinutesWeekend?: number;
+  /** The weekend: "sat-sun" (the default, also for empty) or "fri-sat". */
+  weekend?: "" | "sat-sun" | "fri-sat";
+  /** Titles in a row before a 30-minute break; 0 or absent is no limit. */
+  episodesInARow?: number;
+  /** Stop what is playing at bedtime instead of letting it finish. */
+  stopAtBedtime?: boolean;
+  /** Warnings before a limit stops playback; empty uses 10, 5 and 1 minutes. */
+  limitWarnings?: { minutes: number; text?: string }[];
+  limitWarningsOff?: boolean;
+  /** Final message when today's watch time stops playback; empty uses the default. */
+  limitStopMessage?: string;
+  /** Final message when bedtime stops playback; empty uses the default. */
+  bedtimeStopMessage?: string;
+  /** Stop a stream paused this many minutes; 0 or absent is off. */
+  pausedStopMinutes?: number;
+  /** The Kids account switch's age group: preschool, family or teens. */
+  kidsAge?: string;
 };
 
 function emptyPolicy(): SafetyPolicy {
@@ -637,6 +669,8 @@ export function normalizePolicy(p: Partial<SafetyPolicy> | null | undefined): Sa
     ...p,
     blockedGenres: p?.blockedGenres ?? [],
     blockedKeywords: p?.blockedKeywords ?? [],
+    allowedTags: p?.allowedTags ?? [],
+    excludedTags: p?.excludedTags ?? [],
     allowedHours: [...(p?.allowedHours ?? [])].sort((a, b) => a - b),
     timezone:
       p?.bedtime?.timezone || p?.timezone || (p?.allowedHours?.length ? "UTC" : base.timezone),

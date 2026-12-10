@@ -176,6 +176,10 @@ func (i *instance) watchSession(viewer *frontend.Viewer, device frontend.Device,
 						case frontend.CommandUnpause:
 							s.plan["state"] = "playing"
 							s.publish("plan")
+						case frontend.CommandMessage:
+							if e.Command.Sticky {
+								s.endReason = e.Command.Message
+							}
 						}
 					}
 				}

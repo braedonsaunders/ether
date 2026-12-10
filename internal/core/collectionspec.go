@@ -22,6 +22,10 @@ type CollectionSpec struct {
 	Match        string             `json:"match"` // "all" | "any"
 	Rules        []CollectionRule   `json:"rules"`
 	Exclude      []CollectionRule   `json:"exclude"`
+	// ExcludeKeys are titles the owner removed from this collection by
+	// hand. The build drops them after its sources and rules, so they stay
+	// out of every rebuild until the owner restores them.
+	ExcludeKeys []string `json:"excludeKeys,omitempty"`
 	// Sort: popularity | rating | released | title | added | random | personal | source.
 	RankedTop10 bool              `json:"rankedTop10,omitempty"`
 	Sort        string            `json:"sort"`

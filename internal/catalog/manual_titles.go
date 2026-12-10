@@ -189,6 +189,9 @@ func (c *Catalog) CreateManualTitle(ctx context.Context, in ManualTitleInput, pr
 	if t.Type == core.TypeShow {
 		c.hasEpisodeLayouts.Store(true)
 	}
+	if len(in.Tags) > 0 {
+		c.staleOwnerTags()
+	}
 	c.noteSearchWrites([]core.Title{t})
 	return &t, nil
 }

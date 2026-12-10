@@ -697,3 +697,35 @@ func (s *Service) ListRetained(ctx context.Context) ([]core.Library, error) {
 	}
 	return out, rows.Err()
 }
+
+// State reads a marker other components keep with the library declarations
+// (libraries_state), such as which library they created for a purpose.
+func (s *Service) State(ctx context.Context, key string) (string, bool, error) {
+	var v string
+	err := s.db.QueryRowContext(ctx, `SELECT v FROM libraries_state WHERE k=?`, key).Scan(&v)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	return v, true, nil
+}
+
+// SetState writes a marker read by State; an empty value removes it.
+func (s *Service) SetState(ctx context.Context, key, value string) error {
+	if value == "" {
+		_, err := s.db.ExecContext(ctx, `DELETE FROM libraries_state WHERE k=?`, key)
+		return err
+	}
+	_, err := s.db.ExecContext(ctx, `INSERT INTO libraries_state(k, v) VALUES(?, ?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`, key, value)
+	return err
+}
+
+// DefaultPresentations publishes a catalogue library of mediaType in every
+// app, as the seeded Movies and TV Shows libraries are.
+func DefaultPresentations(mediaType core.MediaType) core.Presentations {
+	var p core.Presentations
+	_ = json.Unmarshal([]byte(defaultPresentation(mediaType)), &p)
+	return p
+}

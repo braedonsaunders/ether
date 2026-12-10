@@ -1340,7 +1340,9 @@ func (h *Hub) deliverAlertLocal(ctx context.Context, viewerID int64, alert core.
 	if h == nil || h.alertHub == nil || h.alertHub.SubscriberCount(viewerID) == 0 {
 		return 0
 	}
-	if !AllowAlertWhenSpoilerFree(alert.Kind) && h.spoilers.maskEvent(ctx, viewerID, alert.EventID) {
+	// An alert about no event (a server message to the viewer) has no
+	// score to spoil.
+	if alert.EventID != "" && !AllowAlertWhenSpoilerFree(alert.Kind) && h.spoilers.maskEvent(ctx, viewerID, alert.EventID) {
 		return 0
 	}
 	return h.alertHub.PublishAlert(viewerID, alert)

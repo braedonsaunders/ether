@@ -606,7 +606,9 @@ func (b *Broker) titleUnreleased(ctx context.Context, title *core.Title) bool {
 // explicit Play only when the frontend set PlayIntent.ViewerPlay and the
 // plan is not a queued next item.
 func (b *Broker) Plan(ctx context.Context, req frontend.PlanRequest) (frontend.PlayPlan, error) {
-	return b.plan(ctx, req, true)
+	// The item lets admission tell a viewer's next episode from the one
+	// already playing (episodes in a row).
+	return b.plan(core.WithAdmissionItem(ctx, req.Item), req, true)
 }
 
 // plan serves Plan and DetailPlan; play is false for a detail plan.

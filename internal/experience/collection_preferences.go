@@ -924,6 +924,9 @@ func (s *Service) franchiseFilterUnrestricted(v *core.User, f core.Filter, extra
 	if len(f.IncludeCollectionNames) > 0 || len(f.ExcludeCollectionNames) > 0 {
 		return false
 	}
+	if len(f.RequireAnyTags) > 0 || len(f.ExcludeTags) > 0 || f.AnyOwnerTag || len(f.IncludeLabelTags) > 0 {
+		return false
+	}
 	if v != nil && s.d.Franchises.HasActiveViewerRules(v.ID) {
 		return false
 	}

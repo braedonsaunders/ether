@@ -7,6 +7,7 @@ import {
   Globe,
   Home,
   LayoutGrid,
+  MessageSquare,
   PlayCircle,
   Radio,
   Rows3,
@@ -38,6 +39,7 @@ import { useTitle } from "../../lib/titles";
 import { networkReasonLabel } from "./types";
 import { LiveProvider } from "./LiveProvider";
 import { clockOf, Flow, PlayDrawer, progressLabel, usePlayParam } from "./PlayDrawer";
+import { PlayerMessageDialog, reportMessage, type MessageResult } from "../viewers/KidsAccount";
 
 /** Mbps, the unit Activity uses everywhere. */
 export const mbpsOf = formatBitrate;
@@ -89,11 +91,13 @@ function StreamCard({
   stopping,
   onOpen,
   onStop,
+  onMessage,
 }: {
   s: Stream;
   stopping: boolean;
   onOpen: () => void;
   onStop: () => void;
+  onMessage: () => void;
 }) {
   const title = useTitle(s.ratingKey ? String(s.ratingKey) : s.key || undefined);
   const converting = isTranscoding(s);
@@ -188,7 +192,19 @@ function StreamCard({
               <p className="text-xs text-on-scrim/75">{t("Waiting for playback position")}</p>
             )}
           </div>
-          <div className="col-span-full flex justify-end border-t border-white/15 pt-2.5 sm:col-span-1 sm:self-start sm:border-t-0 sm:pt-0">
+          <div className="col-span-full flex justify-end gap-2 border-t border-white/15 pt-2.5 sm:col-span-1 sm:self-start sm:border-t-0 sm:pt-0">
+            <Button
+              variant="outline"
+              size="sm"
+              className="shrink-0 border-white/25 bg-black/30 text-on-scrim hover:bg-black/50"
+              onClick={(e) => {
+                e.stopPropagation();
+                onMessage();
+              }}
+              aria-label={t("Send a message to {viewer}", { viewer: s.user })}
+            >
+              <MessageSquare size={13} /> {t("Message")}
+            </Button>
             <Button
               variant="outline"
               size="sm"
@@ -285,11 +301,13 @@ function StreamRow({
   stopping,
   onOpen,
   onStop,
+  onMessage,
 }: {
   s: Stream;
   stopping: boolean;
   onOpen: () => void;
   onStop: () => void;
+  onMessage: () => void;
 }) {
   const title = useTitle(s.ratingKey ? String(s.ratingKey) : s.key || undefined);
   const converting = isTranscoding(s);
@@ -444,7 +462,19 @@ function StreamRow({
             <p className="text-xs text-fg-muted">{t("Waiting for playback position")}</p>
           )}
         </div>
-        <div className="col-span-full flex justify-end border-t border-border/60 pt-3 sm:col-span-1 sm:col-start-3 sm:row-start-1 sm:border-t-0 sm:pt-0 lg:col-auto lg:row-auto">
+        <div className="col-span-full flex justify-end gap-2 border-t border-border/60 pt-3 sm:col-span-1 sm:col-start-3 sm:row-start-1 sm:border-t-0 sm:pt-0 lg:col-auto lg:row-auto">
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={(e) => {
+              e.stopPropagation();
+              onMessage();
+            }}
+            aria-label={t("Send a message to {viewer}", { viewer: s.user })}
+            className="shrink-0"
+          >
+            <MessageSquare size={13} /> {t("Message")}
+          </Button>
           <Button
             variant="outline"
             size="sm"
@@ -553,6 +583,7 @@ export function NowPlaying({
   view?: NowView;
 }) {
   const [stopping, setStopping] = useState<string | null>(null);
+  const [messaging, setMessaging] = useState<Stream | null>(null);
   const [playId, openPlay] = usePlayParam();
   const streams = useLiveSessionProgress(state.data ?? []);
   const filtered = protocol ? streams.filter((stream) => stream.protocol === protocol) : streams;
@@ -578,6 +609,31 @@ export function NowPlaying({
       setStopping(null);
     }
   };
+
+  const message = async (text: string, stop: boolean) => {
+    if (!messaging) return false;
+    try {
+      const r = await apiFetch<MessageResult>(
+        `/stats/sessions/${encodeURIComponent(messaging.id)}/message`,
+        { method: "POST", body: JSON.stringify({ message: text, stop }) },
+      );
+      const ok = reportMessage(r, stop);
+      if (stop) await state.reload();
+      return ok;
+    } catch (e) {
+      toast.error(errorMessage(e));
+      return false;
+    }
+  };
+  const messageDialog = (
+    <PlayerMessageDialog
+      open={messaging !== null}
+      title={messaging ? t("Send a message to {viewer}", { viewer: messaging.user }) : ""}
+      plex={messaging?.protocol === "plex"}
+      onClose={() => setMessaging(null)}
+      onSend={message}
+    />
+  );
 
   if (state.error && !state.data)
     return (
@@ -629,6 +685,7 @@ export function NowPlaying({
                 stopping={stopping === s.id}
                 onOpen={() => openPlay(streamIdOf(s))}
                 onStop={() => void stop(s.id)}
+                onMessage={() => setMessaging(s)}
               />
             ))}
           </ul>
@@ -641,6 +698,7 @@ export function NowPlaying({
                 stopping={stopping === s.id}
                 onOpen={() => openPlay(streamIdOf(s))}
                 onStop={() => void stop(s.id)}
+                onMessage={() => setMessaging(s)}
               />
             ))}
           </div>
@@ -655,6 +713,7 @@ export function NowPlaying({
         />
       )}
       {drawer}
+      {messageDialog}
     </>
   );
 }

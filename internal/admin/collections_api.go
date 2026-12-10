@@ -78,6 +78,7 @@ func (h *Handler) collectionRoutes(mux *route.Mux, api func(string, http.Handler
 	api("DELETE /api/collections/{id}", h.handleDeleteCollection)
 	api("POST /api/collections/{id}/reset", h.handleResetEtherCollection)
 	api("POST /api/collections/{id}/rebuild", h.handleRebuildCollection)
+	api("POST /api/collections/{id}/members", h.handleCollectionMembers)
 	api("GET /api/collections/{id}/rebuild", h.handleCollectionRebuildStatus)
 	mux.HandleFunc("GET /api/collections/{id}/artwork", h.handleCollectionArtwork)
 
@@ -100,6 +101,8 @@ func (h *Handler) collectionRoutes(mux *route.Mux, api func(string, http.Handler
 	api("PUT /api/catalog/title/{key}/episode-order", h.handleTitleEpisodeOrder)
 	api("GET /api/catalog/title/{key}/tags", h.handleCatalogTags)
 	api("PUT /api/catalog/title/{key}/tags", h.handleCatalogTags)
+	api("GET /api/catalog/tags", h.handleCatalogTagList)
+	api("POST /api/catalog/tags/bulk", h.handleCatalogBulkTags)
 	api("GET /api/catalog/title/{key}/library", h.handleCatalogTitleLibrary)
 	api("PUT /api/catalog/title/{key}/library", h.handleCatalogTitleLibrary)
 	api("DELETE /api/catalog/title/{key}/library", h.handleCatalogTitleLibrary)

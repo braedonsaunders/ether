@@ -254,6 +254,7 @@ func membershipSpecEqual(a, b core.CollectionSpec) bool {
 		Match         string                  `json:"match"`
 		Rules         []core.CollectionRule   `json:"rules"`
 		Exclude       []core.CollectionRule   `json:"exclude"`
+		ExcludeKeys   []string                `json:"excludeKeys"`
 		Sort          string                  `json:"sort"`
 		SortDesc      bool                    `json:"sortDesc"`
 		Limit         int                     `json:"limit"`
@@ -270,6 +271,7 @@ func membershipSpecEqual(a, b core.CollectionSpec) bool {
 			Match:         sp.Match,
 			Rules:         sp.Rules,
 			Exclude:       sp.Exclude,
+			ExcludeKeys:   sp.ExcludeKeys,
 			Sort:          sp.Sort,
 			SortDesc:      sp.SortDesc,
 			Limit:         sp.Limit,

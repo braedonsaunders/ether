@@ -62,6 +62,9 @@ type audioOutput struct {
 	Lossless      bool     `json:"lossless"`
 }
 type playSession struct {
+	// endReason is a stop's reason sent just before the stop (a sticky
+	// CommandMessage); the ended event carries it so Vela shows it.
+	endReason        string
 	archive          *catchUpPlayback
 	id               string
 	item             frontend.RatingKey
@@ -697,6 +700,9 @@ func (s *playSession) publish(kind string) {
 	event := object{"type": kind, "cursor": strconv.FormatUint(s.cursor, 10), "revision": s.revision, "sessionId": s.plan["sessionId"]}
 	if kind == "ended" {
 		event["reason"] = "stopped"
+		if s.endReason != "" {
+			event["reason"] = s.endReason
+		}
 	} else {
 		event["plan"] = p
 	}

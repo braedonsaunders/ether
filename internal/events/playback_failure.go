@@ -56,7 +56,14 @@ func (p *PlaybackSessionFailedPayload) SetPlaybackFailureReason(err error, title
 	case errors.Is(err, core.ErrPlaybackContentPolicy):
 		p.ReasonCode, p.Reason = "content_policy", "this viewer can't play this title under their access rules"
 	case errors.As(err, &bedtime):
-		p.ReasonCode, p.Reason = "bedtime", "playback is blocked by this viewer's bedtime settings"
+		switch bedtime.Limit {
+		case core.TimeLimitDailyWatch:
+			p.ReasonCode, p.Reason = bedtime.Code(), "this viewer's daily watch time is used up"
+		case core.TimeLimitItemsInARow:
+			p.ReasonCode, p.Reason = bedtime.Code(), "this viewer reached their episodes-in-a-row limit"
+		default:
+			p.ReasonCode, p.Reason = "bedtime", "playback is blocked by this viewer's bedtime settings"
+		}
 	case errors.Is(err, core.ErrUnauthorized):
 		p.ReasonCode, p.Reason = "access_denied", "this viewer isn't allowed to play here"
 	case errors.As(err, &providerLimit):
