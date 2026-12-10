@@ -695,6 +695,7 @@ type Auth interface {
 // Indexers and resolver (internal/newznab, internal/resolver)
 
 type SearchRequest struct {
+	animeNames *AnimeEntryNames
 	// UsenetOnly skips torrent discovery and debrid cache enquiries during
 	// a search for playback configured to use only Usenet.
 	UsenetOnly bool `json:"-"`
@@ -762,6 +763,23 @@ type SearchRequest struct {
 	// unknown). Indexer caches keep results for older titles longer; never
 	// part of a query or cache key (additive).
 	Released time.Time `json:"-"`
+}
+
+// AnimeEntryNames holds the request's local mapping generation and name matcher.
+type AnimeEntryNames struct {
+	Generation uint64
+	Match      func(ReleaseInfo, SearchRequest) (allowed bool, sibling string)
+}
+
+func (r SearchRequest) AnimeNames() *AnimeEntryNames { return r.animeNames }
+func (r SearchRequest) WithAnimeNames(names *AnimeEntryNames) SearchRequest {
+	r.animeNames = names
+	return r
+}
+
+// AnimeEpisode limits entry matching to numbered seasons of flagged episodes.
+func (r SearchRequest) AnimeEpisode() bool {
+	return r.Anime && r.Type == TypeEpisode && r.Season > 0
 }
 
 // EffectiveEpisodeOrder returns the episode order whose coordinates this

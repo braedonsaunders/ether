@@ -957,8 +957,8 @@ func (p *searchPreparation) waitForPlaySearch(ctx context.Context, ls *liveSearc
 		if ready := p.readyResults(); len(ready) > 0 {
 			return p.followPlaySearch(ls, ready), nil
 		}
-		if overdue {
-			if snap, _, _, _ := ls.snapshot(); len(snap) > 0 {
+		if overdue && (len(results) > 0 || !p.search.AnimeEpisode() || p.search.AnimeNames() == nil) {
+			if snap, _, _, _ := ls.snapshot(); len(snap) > 0 && p.canUsePartial(ctx, snap) {
 				return p.followPlaySearch(ls, snap), nil
 			}
 		}
@@ -969,11 +969,20 @@ func (p *searchPreparation) waitForPlaySearch(ctx context.Context, ls *liveSearc
 		case <-ticker.C:
 		case <-deadline.C:
 			overdue = true
-			if snap, _, _, _ := ls.snapshot(); len(snap) > 0 {
+			if snap, _, _, _ := ls.snapshot(); len(snap) > 0 && p.canUsePartial(ctx, snap) {
 				return p.followPlaySearch(ls, snap), nil
 			}
 		}
 	}
+}
+
+// Raw snapshots have not passed this viewer's discovery ranking.
+func (p *searchPreparation) canUsePartial(ctx context.Context, rows []core.Release) bool {
+	if !p.search.AnimeEpisode() || p.search.AnimeNames() == nil {
+		return true
+	}
+	ranked, _, err := p.svc.rankCandidatesLocal(core.WithLocalResponse(ctx), p.req, p.search, p.profile, rows, nil, "", false)
+	return err == nil && len(ranked) > 0
 }
 
 func (p *searchPreparation) followPlaySearch(ls *liveSearch, results []core.Release) *searchCacheEntry {
@@ -1116,6 +1125,9 @@ func (p *searchPreparation) overdueResults(ctx context.Context) []core.Release {
 	if core.IsExplicitVersionSlotSelector(p.req.Prefer) {
 		// An unhealthy offer needs a complete search for equivalent sources.
 		// The healthy-offer fast path is handled by readyResults.
+		return nil
+	}
+	if p.search.AnimeEpisode() && p.search.AnimeNames() != nil && len(p.ranked) == 0 {
 		return nil
 	}
 	if p.preferredID != "" && !p.seen[p.preferredID] {
