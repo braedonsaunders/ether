@@ -171,7 +171,7 @@ func canLookupReleaseTitle(parsed string, t *core.Title, sreq core.SearchRequest
 }
 
 func (s *Service) titleMismatchIdentityOnly(rel core.Release, t *core.Title, sreq core.SearchRequest, catalogLang string) bool {
-	if sreq.AnimeEpisode() {
+	if sreq.AnimeEpisode() && sreq.AnimeNames() != nil {
 		return false
 	}
 	if !canLookupReleaseTitle(rel.Info.Title, t, sreq) {
@@ -203,7 +203,7 @@ func (s *Service) prepareReleaseTitlesLastResort(ctx context.Context, t *core.Ti
 }
 
 func (s *Service) prepareReleaseTitlesBound(ctx context.Context, t *core.Title, req core.SearchRequest, results []core.Release, stopOnMatch bool) bool {
-	if req.AnimeEpisode() {
+	if req.AnimeEpisode() && req.AnimeNames() != nil {
 		return false
 	}
 	if s.releaseTitleIDs == nil || t == nil || req.IDs == (core.IDs{}) || (req.Type != core.TypeEpisode && req.Type != core.TypeMovie) {
@@ -528,7 +528,7 @@ func (s *Service) noteReleaseTitleWarmError(key releaseTitleKey) {
 // warmReleaseTitlesForSearch queues async verification for releases from a
 // background/detail search that fail identity only on title mismatch.
 func (s *Service) warmReleaseTitlesForSearch(t *core.Title, req core.SearchRequest, results []core.Release) {
-	if req.AnimeEpisode() {
+	if req.AnimeEpisode() && req.AnimeNames() != nil {
 		return
 	}
 	if s.releaseTitleIDs == nil || t == nil || req.IDs == (core.IDs{}) || (req.Type != core.TypeEpisode && req.Type != core.TypeMovie) {
@@ -553,7 +553,7 @@ func (s *Service) warmReleaseTitlesForSearch(t *core.Title, req core.SearchReque
 // verification for releases rejected only on title mismatch so future searches
 // can accept verified aliases from the local durable table without TMDB waits.
 func (s *Service) queueReleaseTitleWarm(t *core.Title, req core.SearchRequest, results []core.Release) {
-	if req.AnimeEpisode() {
+	if req.AnimeEpisode() && req.AnimeNames() != nil {
 		return
 	}
 	if s.releaseTitleIDs == nil || t == nil || req.IDs == (core.IDs{}) || (req.Type != core.TypeEpisode && req.Type != core.TypeMovie) {

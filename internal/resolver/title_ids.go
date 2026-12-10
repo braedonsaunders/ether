@@ -98,7 +98,7 @@ func ClaimAlternateTVDBLookup(ctx context.Context) bool {
 // releases that already pass every other identity gate (title/alias, year,
 // episode/air-date). Unrelated shows never trigger lookups.
 func (s *Service) prepareTitleIDVerifications(ctx context.Context, t *core.Title, sreq core.SearchRequest, catalogLang string, results []core.Release) {
-	if sreq.AnimeEpisode() {
+	if sreq.AnimeEpisode() && sreq.AnimeNames() != nil {
 		return
 	}
 	if s.verifyTitleIDs == nil || t == nil || sreq.IDs == (core.IDs{}) {

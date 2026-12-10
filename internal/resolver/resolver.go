@@ -3244,6 +3244,7 @@ func (env *rankEnv) audio(profile core.QualityProfile, req core.ResolveRequest) 
 
 // rankWith is rankCandidates with its environment already prepared.
 func (s *Service) rankWith(ctx context.Context, env rankEnv, req core.ResolveRequest, sreq core.SearchRequest, profile core.QualityProfile, results []core.Release, trace *Trace, pinID string) ([]candidate, bool, error) {
+	sreq = s.withAnimeNames(sreq, req.Title)
 	results = routedReleases(ctx, results)
 	if !core.LocalResponse(ctx) {
 		s.prepareSeriesYears(ctx, req.Title, sreq, results)
@@ -3309,8 +3310,7 @@ func (s *Service) rankRejected(env rankEnv, key core.RatingKey, rel core.Release
 
 func (s *Service) rankPass(ctx context.Context, env rankEnv, req core.ResolveRequest, sreq core.SearchRequest, profile core.QualityProfile, results []core.Release, trace *Trace, pinID string) ([]candidate, bool, releaseTitleRejections, error) {
 	var titleRej releaseTitleRejections
-	sreq = s.withAnimeNames(sreq, req.Title)
-	t := req.Title
+		t := req.Title
 	videoOff, remoteCap := s.transcodeSettingsFor(req.Client)
 	menu, _ := ctx.Value(versionMenuKey{}).(bool)
 	effectiveThreeD := releaseparse.EffectiveThreeDMode(profile.ThreeDMode, req.Client)

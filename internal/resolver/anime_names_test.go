@@ -146,14 +146,11 @@ func (f *countingFetch) RoundTrip(*http.Request) (*http.Response, error) {
 	return nil, errors.New("unexpected fetch")
 }
 
-func TestAnimePlayAndRememberedStayOffline(t *testing.T) {
+func TestMappedAnimePlayAndRememberedStayOffline(t *testing.T) {
 	for _, stale := range []bool{false, true} {
 		dir := t.TempDir()
-		if stale {
-			err := os.WriteFile(filepath.Join(dir, "animemap-v1.json"), []byte(`{"version":1,"savedAt":1,"shows":{"456":[{"season":1,"kind":"TV","ids":{"mal":1},"names":["Mapped Alias"]}]}}`), 0600)
-			if err != nil {
-				t.Fatal(err)
-			}
+		if err := os.WriteFile(filepath.Join(dir, "animemap-v1.json"), []byte(`{"version":1,"savedAt":1,"shows":{"456":[{"season":1,"kind":"TV","ids":{"mal":1},"names":["Mapped Alias"]}]}}`), 0600); err != nil {
+			t.Fatal(err)
 		}
 		transport := new(countingFetch)
 		client := &http.Client{Transport: transport}
@@ -213,8 +210,8 @@ func TestAnimePlayAndRememberedStayOffline(t *testing.T) {
 		svc.storeTitleIDVerdict(makeTitleIDCacheKey(core.TypeShow, conflict.TitleIDs, req.IDs), TitleIDVerified, now)
 		svc.storeReleaseTitleMem(svc.releaseTitleKey(alias, req), req.IDs, now.Add(time.Hour), true, now)
 		got := svc.applyVerifiedTitleIDs(conflict, title, req)
-		if (got.TitleIDs == req.IDs) != (!stale) || svc.metadataTitleMatches(alias, req) != (!stale) {
-			t.Fatalf("fresh cached ID evidence, mapped=%v: %+v", stale, got)
+		if got.TitleIDs == req.IDs || svc.metadataTitleMatches(alias, req) {
+			t.Fatalf("mapped request used fresh cached ID evidence: %+v", got)
 		}
 		svc.clearReleaseTitlesMem()
 		conflict.TitleIDs.TMDB++
@@ -226,6 +223,52 @@ func TestAnimePlayAndRememberedStayOffline(t *testing.T) {
 			t.Fatal("ordinary lookup controls did not fire")
 		}
 		svc.Close()
+	}
+}
+
+func TestUnmappedAnimeKeepsBaseLookups(t *testing.T) {
+	// Exercise foreground title lookups, the warm worker and conflicting-ID
+	// verification on independent cache keys, so each counter has a positive control.
+	run := func(anime bool, entries []animemap.Entry) [2]int32 {
+		var titles, verified atomic.Int32
+		s := New(&fakeIndexer{}, fakeHealth{}, nil, testCfg(), Options{AnimeIDs: &entryFixture{rows: entries},
+			ReleaseTitleIDs: func(context.Context, core.MediaType, string) (core.IDs, error) {
+				titles.Add(1)
+				return core.IDs{TMDB: 456}, nil
+			},
+			VerifyTitleIDs: func(context.Context, core.MediaType, core.IDs, core.IDs) (TitleIDVerdict, error) {
+				verified.Add(1)
+				return TitleIDVerified, nil
+			},
+		})
+		defer s.Close()
+		title := metadataEpisode()
+		if anime {
+			title.Keywords = []string{"anime"}
+		}
+		req := s.withAnimeNames(searchRequestFor(title), title)
+		if req.AnimeNames() != nil {
+			t.Fatal("unexpected mapped names")
+		}
+		r := withParsed(core.Release{Name: "Los Simpson S07E03", TitleIDs: core.IDs{TMDB: 999}})
+		if !s.RememberedReleaseAllowed(t.Context(), title, r) {
+			t.Fatal("verified conflict was not recovered")
+		}
+		s.prepareReleaseTitles(t.Context(), title, req, []core.Release{withParsed(core.Release{Name: "Localized Series S07E03"})})
+		s.warmReleaseTitlesForSearch(title, req, []core.Release{withParsed(core.Release{Name: "Another Translation S07E03"})})
+		if err := s.flushReleaseTitleWarm(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		return [2]int32{titles.Load(), verified.Load()}
+	}
+	base := run(false, nil)
+	if base != [2]int32{2, 1} {
+		t.Fatalf("base lookups %v", base)
+	}
+	for _, rows := range [][]animemap.Entry{nil, {{Kind: "TV", Season: 7}}} {
+		if got := run(true, rows); got != base {
+			t.Errorf("entries=%v lookups=%v base=%v", rows, got, base)
+		}
 	}
 }
 
