@@ -244,6 +244,22 @@ describe("Viewers", () => {
     expect(screen.queryByLabelText("Blocked keywords")).toBeNull();
   });
 
+  it("allows only tagged titles and excludes tags for a viewer", async () => {
+    const { fake } = renderApp("/viewers/4/limits");
+    const allow = await screen.findByLabelText("Allow only tags", {}, WAIT);
+    fireEvent.change(allow, { target: { value: " Kids " } });
+    fireEvent.keyDown(allow, { key: "Enter" });
+    expect(await screen.findByRole("button", { name: "Remove kids" }, WAIT)).toBeInTheDocument();
+    const exclude = screen.getByLabelText("Exclude tags");
+    fireEvent.change(exclude, { target: { value: "scary," } });
+    fireEvent.click(await screen.findByRole("button", { name: /Save changes/ }));
+    await waitFor(() => expect(calls(fake, "PUT", "/safety/policies/4")).toHaveLength(1), WAIT);
+    expect(calls(fake, "PUT", "/safety/policies/4")[0]!.body).toMatchObject({
+      allowedTags: ["kids"],
+      excludedTags: ["scary"],
+    });
+  });
+
   it("picks the allowed-times timezone from a searchable list", async () => {
     const { fake } = renderApp("/viewers/4/limits");
     fireEvent.click(await screen.findByLabelText("Playback timezone", {}, WAIT));

@@ -59,6 +59,18 @@ const libraryField = (): FieldMeta => ({
   hint: "",
 });
 
+/** Library rules only: the owner's own tags on a title (an episode reads its show's). */
+const tagField = (): FieldMeta => ({
+  field: "tag",
+  label: t("Tag"),
+  group: t("Content"),
+  kind: "facet",
+  facet: "tag",
+  ops: ["in", "notIn", "known", "unknown"],
+  defaultOp: "in",
+  hint: t("Your own tags on titles"),
+});
+
 export const FIELDS = localized<FieldMeta[]>(() => [
   {
     field: "genre",
@@ -307,7 +319,9 @@ export const FIELD_BY_NAME: Record<RuleField, FieldMeta> = localized(
 export function fieldMeta(field: string): FieldMeta | undefined {
   return field === "library"
     ? libraryField()
-    : (FIELD_BY_NAME as Record<string, FieldMeta | undefined>)[field];
+    : field === "tag"
+      ? tagField()
+      : (FIELD_BY_NAME as Record<string, FieldMeta | undefined>)[field];
 }
 
 const OP_LABELS = localized<Record<RuleOp, string>>(() => ({

@@ -309,7 +309,8 @@ func (a *App) viewerHasPluginContentFilter(viewer *core.User) bool {
 		return true
 	}
 	p := a.safety.ForUser(viewer)
-	return len(p.BlockedGenres) > 0 || len(p.BlockedKeywords) > 0
+	// Plugin items carry no owner tags, so an allow-only tag list hides them.
+	return len(p.BlockedGenres) > 0 || len(p.BlockedKeywords) > 0 || len(p.AllowedTags) > 0
 }
 
 func (a *App) adapterKindLibrary(ctx context.Context, pluginID string, viewerID int64, kindKey string) (*core.User, core.Library, bool, error) {

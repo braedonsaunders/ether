@@ -37,6 +37,7 @@ import { ViewerMDBList } from "./sections/ViewerMDBList";
 import { ViewerTrakt } from "./sections/ViewerTrakt";
 import { KID_PRESETS, ListText, normalizePolicy, type SafetyPolicy } from "./shared";
 import { librariesApi } from "../libraries/api";
+import { TagPicker, useOwnerTags } from "../../components/TagPicker";
 
 /** A searchable IANA timezone picker; a stored zone the browser lacks stays listed. */
 function TimeZoneSelect({
@@ -233,6 +234,7 @@ export function ViewerAccess({ viewer }: { viewer: Viewer }) {
   const [presetBusy, setPresetBusy] = useState(false);
   const [selectedPreset, setSelectedPreset] = useState<string | null>(null);
   const [presetChanges, setPresetChanges] = useState<string[]>([]);
+  const ownerTags = useOwnerTags();
   const [error, setError] = useState<unknown>(null);
 
   const patchLimits = (p: Partial<UserLimits>) => limits.setDraft((d) => (d ? { ...d, ...p } : d));
@@ -257,6 +259,9 @@ export function ViewerAccess({ viewer }: { viewer: Viewer }) {
       const next = normalizePolicy(preset);
       if (current?.allowReleaseChoice !== undefined)
         next.allowReleaseChoice = current.allowReleaseChoice;
+      // Presets set ratings and times; the owner's tag lists stay as they are.
+      next.allowedTags = current?.allowedTags ?? [];
+      next.excludedTags = current?.excludedTags ?? [];
       const fields = [
         [t("Blocked genres"), current?.blockedGenres, next.blockedGenres],
         [t("Blocked keywords"), current?.blockedKeywords, next.blockedKeywords],
@@ -474,6 +479,36 @@ export function ViewerAccess({ viewer }: { viewer: Viewer }) {
                       ariaLabel={t("Blocked keywords")}
                       value={p.blockedKeywords}
                       onChange={(v) => patchPolicy({ blockedKeywords: v })}
+                    />
+                  </div>
+                }
+              />
+              <SettingsRow
+                title={t("Allow only tags")}
+                description={t(
+                  "Hide every title without one of these tags. Episodes follow their show. The rating limit still applies.",
+                )}
+                control={
+                  <div className="w-64">
+                    <TagPicker
+                      ariaLabel={t("Allow only tags")}
+                      value={p.allowedTags ?? []}
+                      suggestions={ownerTags.data}
+                      onChange={(v) => patchPolicy({ allowedTags: v })}
+                    />
+                  </div>
+                }
+              />
+              <SettingsRow
+                title={t("Exclude tags")}
+                description={t("Hide titles with any of these tags.")}
+                control={
+                  <div className="w-64">
+                    <TagPicker
+                      ariaLabel={t("Exclude tags")}
+                      value={p.excludedTags ?? []}
+                      suggestions={ownerTags.data}
+                      onChange={(v) => patchPolicy({ excludedTags: v })}
                     />
                   </div>
                 }

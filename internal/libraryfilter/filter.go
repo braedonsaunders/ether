@@ -296,6 +296,9 @@ func compileConditionDepth(r core.CollectionRule, depth int, browse BrowseCompil
 		}
 		return condition{field: r.Field, op: r.Op, predicate: &f}, nil
 	}
+	if r.Field == core.RuleFieldTag {
+		return compileTag(r, plugin)
+	}
 	field := r.Field
 	if field == "network" {
 		field = "studio" // networks are stored with studios
@@ -375,6 +378,49 @@ func compileConditionDepth(r core.CollectionRule, depth int, browse BrowseCompil
 	default:
 		return condition{}, fmt.Errorf("unsupported catalogue field %q", r.Field)
 	}
+	return c, nil
+}
+
+// compileTag compiles an owner-tag condition (catalog_owner_tags) into a
+// catalogue predicate, so SQL and single-title checks read the same tag
+// rows. in/is match a title carrying any of the values; notIn/isNot match a
+// title carrying none; known and unknown ask whether it has any tag. An
+// episode or season reads its show's tags.
+func compileTag(r core.CollectionRule, plugin bool) (condition, error) {
+	if plugin {
+		return condition{}, fmt.Errorf("tags apply only to catalogue titles")
+	}
+	c := condition{field: r.Field, op: "is"}
+	switch r.Op {
+	case "known", "unknown":
+		if r.Op == "unknown" {
+			c.op = "isNot"
+		}
+		c.predicate = &core.Filter{AnyOwnerTag: true}
+		return c, nil
+	case "in", "is", "notIn", "isNot":
+	default:
+		return condition{}, fmt.Errorf("unsupported tag comparison")
+	}
+	if r.Op == "notIn" || r.Op == "isNot" {
+		c.op = "isNot"
+	}
+	vals, err := textValues(r.Value)
+	if err != nil {
+		return condition{}, fmt.Errorf("tag needs text values")
+	}
+	if len(vals) == 0 || len(vals) > 100 {
+		return condition{}, fmt.Errorf("tag needs 1–100 values")
+	}
+	var tags []string
+	for _, v := range vals {
+		v = strings.ToLower(strings.TrimSpace(v))
+		if v == "" || len([]rune(v)) > 64 {
+			return condition{}, fmt.Errorf("invalid tag value")
+		}
+		tags = append(tags, v)
+	}
+	c.predicate = &core.Filter{RequireAnyTags: tags}
 	return c, nil
 }
 

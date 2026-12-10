@@ -350,6 +350,8 @@ type Catalog struct {
 
 	// High-speed in-memory read caches, invalidated atomically on writes.
 	writeGen atomic.Uint64
+	// ownerTags is every owner tag, for single-title policy checks.
+	ownerTags ownerTagIndex
 	// frozenMinute drops the wall-clock minute from cache keys
 	// (FreezeCacheMinute).
 	frozenMinute atomic.Bool
@@ -648,6 +650,11 @@ func New(db *sql.DB, client TMDB, cfg config.Catalog, log *slog.Logger, opts ...
 	}
 	if err := c.reloadOwnerIncludes(context.Background()); err != nil {
 		return nil, err
+	}
+	if err := c.reloadOwnerTags(context.Background()); err != nil {
+		// Tag lookups report the index unloaded, so tag policies refuse
+		// until a later lookup reloads it.
+		c.log.Warn("catalog: owner tags did not load", "err", err)
 	}
 	c.loadTierHints(context.Background())
 	ctx := c.startupContext

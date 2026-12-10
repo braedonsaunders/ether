@@ -8,6 +8,10 @@ import (
 // RuleFieldLibrary compares a title with the membership of a library by ID.
 const RuleFieldLibrary = "library"
 
+// RuleFieldTag compares a title with the owner's tags on it (or, for an
+// episode or season, on its show).
+const RuleFieldTag = "tag"
+
 // LibraryExclusion is one ordered visibility rule. Slice order is evaluation
 // order: the first match wins. Action is "show" or "hide"; an empty Action is
 // "hide", so a saved exclusion group stays a hide rule. Conditions inside a

@@ -601,6 +601,10 @@ export type SafetyPolicy = {
   bedtime?: { time: string; wakeTime: string; timezone: string; days?: number[] } | null;
   blockedGenres: string[];
   blockedKeywords: string[];
+  /** Show only titles carrying one of these owner tags; empty is off. */
+  allowedTags?: string[];
+  /** Hide titles carrying any of these owner tags. */
+  excludedTags?: string[];
   remoteDisabled: boolean;
   maxBitrateKbps: number;
   videoTranscodingDisabled?: boolean;
@@ -637,6 +641,8 @@ export function normalizePolicy(p: Partial<SafetyPolicy> | null | undefined): Sa
     ...p,
     blockedGenres: p?.blockedGenres ?? [],
     blockedKeywords: p?.blockedKeywords ?? [],
+    allowedTags: p?.allowedTags ?? [],
+    excludedTags: p?.excludedTags ?? [],
     allowedHours: [...(p?.allowedHours ?? [])].sort((a, b) => a - b),
     timezone:
       p?.bedtime?.timezone || p?.timezone || (p?.allowedHours?.length ? "UTC" : base.timezone),

@@ -176,8 +176,19 @@ type Filter struct {
 	CatalogueSources  []string `json:"catalogueSources,omitempty"`
 	// ExcludeGenres and ExcludeKeywords remove viewer-blocked facts before
 	// counting and pagination. Matching is case-insensitive.
-	ExcludeGenres          []string        `json:"-"`
-	ExcludeKeywords        []string        `json:"-"`
+	ExcludeGenres   []string `json:"-"`
+	ExcludeKeywords []string `json:"-"`
+	// RequireAnyTags keeps only titles carrying at least one of these owner
+	// tags (catalog_owner_tags); ExcludeTags removes titles carrying any of
+	// them. An episode or season also reads its show's tags. Matching is
+	// case-insensitive. AnyOwnerTag keeps only titles with some owner tag.
+	RequireAnyTags []string `json:"-"`
+	ExcludeTags    []string `json:"-"`
+	AnyOwnerTag    bool     `json:"-"`
+	// IncludeLabelTags makes the IncludeCollectionNames clause (a plex.tv
+	// share label) strict and also satisfied by these owner tags: a title
+	// passes when its collection name or one of its owner tags matches.
+	IncludeLabelTags       []string        `json:"-"`
 	AddedAfter             int64           `json:"-"`              // inclusive Unix timestamp bound on added/release time
 	AddedBefore            int64           `json:"-"`              // inclusive Unix timestamp bound on added/release time
 	UpdatedAfter           int64           `json:"-"`              // inclusive Unix timestamp bound on metadata update time

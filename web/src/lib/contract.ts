@@ -103,7 +103,7 @@ const RULE_FIELDS = [
   "addedAt",
 ] as const;
 export type RuleField =
-  (typeof RULE_FIELDS)[number] | `browse:${string}` | "group" | "viewer" | "library";
+  (typeof RULE_FIELDS)[number] | `browse:${string}` | "group" | "viewer" | "library" | "tag";
 
 const RULE_OPS = [
   "is",
@@ -201,6 +201,8 @@ export interface CollectionSpec {
   match: "all" | "any";
   rules: Rule[];
   exclude: Rule[];
+  /** Titles removed by hand; every rebuild leaves them out until restored. */
+  excludeKeys?: string[];
   sort: CollectionSort;
   sortDesc: boolean;
   limit: number;

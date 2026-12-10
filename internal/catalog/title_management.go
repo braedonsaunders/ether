@@ -112,6 +112,7 @@ func (c *Catalog) TitleTreeArtwork(ctx context.Context, key core.RatingKey) ([]s
 
 // TitleBindingsChanged invalidates catalogue reads affected by a rematch.
 func (c *Catalog) TitleBindingsChanged(from, to core.RatingKey) {
+	c.staleOwnerTags() // RekeyTitle moved the title's owner tags
 	c.ownerIncludes.Lock()
 	_, included := c.ownerIncludes.keys[from]
 	if included {

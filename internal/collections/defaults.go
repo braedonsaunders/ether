@@ -85,7 +85,8 @@ func localFacetSpec(sp core.CollectionSpec) (string, bool) {
 	if sp.ReleaseMode == "upcoming" || sp.ReleaseMode == "mixed" {
 		return "", false
 	}
-	if sp.HasLibraryScope() || !sp.LocalOnly || sp.Match != MatchAll || len(sp.Sources) != 1 || sp.Sources[0].Kind != "catalog" || len(sp.Rules) != 1 || len(sp.Exclude) != 0 || sp.Sort != "popularity" || !sp.SortDesc || sp.MediaType == MediaMixed {
+	// Titles removed by hand need the build, which leaves them out.
+	if sp.HasLibraryScope() || len(sp.ExcludeKeys) > 0 || !sp.LocalOnly || sp.Match != MatchAll || len(sp.Sources) != 1 || sp.Sources[0].Kind != "catalog" || len(sp.Rules) != 1 || len(sp.Exclude) != 0 || sp.Sort != "popularity" || !sp.SortDesc || sp.MediaType == MediaMixed {
 		return "", false
 	}
 	r := sp.Rules[0]

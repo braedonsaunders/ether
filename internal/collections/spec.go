@@ -270,6 +270,15 @@ func validateWith(reg *KindRegistry, s *core.CollectionSpec, allowMissing map[st
 	if len(s.Rules)+len(s.Exclude) > 50 {
 		ve.add("rules", "at most 50 rules")
 	}
+	if len(s.ExcludeKeys) > maxExcludedKeys {
+		ve.add("excludeKeys", fmt.Sprintf("at most %d removed titles", maxExcludedKeys))
+	}
+	for _, raw := range s.ExcludeKeys {
+		if key, err := core.ParseRatingKey(raw); err != nil || !key.IsTitleKey() {
+			ve.add("excludeKeys", "Removed titles must be catalogue titles")
+			break
+		}
+	}
 	for i, r := range s.Rules {
 		if _, err := compileRule(r); err != nil {
 			ve.add(fmt.Sprintf("rules[%d]", i), err.Error())

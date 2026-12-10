@@ -1,5 +1,5 @@
 import { Badge, Button, toast } from "@braedonsaunders/appkit-ui";
-import { ArrowLeft, Plus, RefreshCw } from "lucide-react";
+import { ArrowLeft, Pencil, Plus, RefreshCw } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { useApp } from "../../app-context";
@@ -15,6 +15,7 @@ import { usePageTitle } from "../../lib/document-title";
 import { useAsync } from "../../lib/hooks";
 import { isRuleComplete } from "../../lib/rules";
 import { asObj } from "../settings/SchemaForm";
+import { editCollectionHref } from "../collections/links";
 import { librariesApi, type Library, type LibrarySyncRequest } from "./api";
 import { LibrarySourceIcon } from "./CatalogueSources";
 import { CatalogBrowser } from "./browser/Catalog";
@@ -245,6 +246,15 @@ export function LibraryPage() {
             ) : lib.sync?.lastError ? (
               <LevelBadge level="error" label={t("Sync failed")} />
             ) : null}
+            {lib.source === "collection" && lib.collectionId ? (
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => navigate(editCollectionHref(String(lib.collectionId)))}
+              >
+                <Pencil size={14} /> {t("Edit collection")}
+              </Button>
+            ) : null}
             {tab === "browse" && lib.source !== "plugin" ? (
               <Button size="sm" variant="outline" onClick={() => setSavingAsLibrary(true)}>
                 <Plus size={14} /> {t("Save view as library")}
@@ -309,6 +319,7 @@ export function LibraryPage() {
                   lib.sources?.length === 1 && lib.sources[0]?.startsWith("arr:")
                     ? lib.sources[0].slice(4)
                     : undefined,
+                collectionId: lib.source === "collection" ? lib.collectionId : undefined,
               }}
             />
           )

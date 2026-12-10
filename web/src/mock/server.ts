@@ -7712,6 +7712,33 @@ export function createFakeServer(opts: FakeOptions = {}) {
             }),
         });
       }
+      case "GET /catalog/tags": {
+        const counts = new Map<string, number>();
+        for (const tags of ownerTags.values())
+          for (const tag of tags) counts.set(tag, (counts.get(tag) ?? 0) + 1);
+        return json({
+          tags: [...counts]
+            .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+            .map(([tag, count]) => ({ tag, count })),
+        });
+      }
+      case "POST /catalog/tags/bulk": {
+        const input = body as { keys?: string[]; add?: string[]; remove?: string[] };
+        const clean = (list?: string[]) =>
+          (list ?? []).map((tag) => tag.trim().toLowerCase()).filter(Boolean);
+        const add = clean(input.add);
+        const remove = new Set(clean(input.remove));
+        let changed = 0;
+        for (const key of input.keys ?? []) {
+          const before = ownerTags.get(key) ?? [];
+          const next = [...new Set([...before.filter((tag) => !remove.has(tag)), ...add])].sort();
+          if (next.join("\u0000") !== [...before].sort().join("\u0000")) {
+            ownerTags.set(key, next);
+            changed++;
+          }
+        }
+        return json({ changed });
+      }
       case "POST /catalog/facets": {
         const facet = q.get("facet");
         const type = q.get("type");
@@ -7861,6 +7888,32 @@ export function createFakeServer(opts: FakeOptions = {}) {
         );
       case "GET /insights/activity":
         return json({ days: activity() });
+    }
+
+    if (seg[0] === "collections" && seg[1] && seg[2] === "members" && method === "POST") {
+      const wanted = decodeURIComponent(seg[1]);
+      const current = state.collections.find(
+        (c, i) => c.id === wanted || (/^\d+$/.test(wanted) && 31 + i === Number(wanted)),
+      );
+      if (!current) return err(404, "not_found", "no such collection");
+      const input = body as { add?: string[]; remove?: string[] };
+      const removed = new Set(current.excludeKeys ?? []);
+      for (const key of input.remove ?? []) removed.add(key);
+      for (const key of input.add ?? []) {
+        removed.delete(key);
+        const picked = current.sources.find(
+          (src): src is Extract<Source, { kind: "titles" }> => src.kind === "titles",
+        );
+        if (picked && !picked.keys.includes(key)) picked.keys = [...picked.keys, key];
+        else if (!picked) current.sources.push({ kind: "titles", keys: [key] });
+      }
+      current.excludeKeys = [...removed];
+      return json({
+        collection: current,
+        added: input.add?.length ?? 0,
+        removed: input.remove?.length ?? 0,
+        skipped: 0,
+      });
     }
 
     if (seg[0] === "collections" && seg[1] === "addon-imports" && seg[2]) {

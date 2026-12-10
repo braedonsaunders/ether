@@ -386,7 +386,7 @@ func (e *Engine) editedEtherSpec(ctx context.Context, cs etherCollections, pl *p
 		id = shelfCollectionID(e.shelfPlugin(ctx, pl.page.Key, libraries, shelf), shelf)
 	}
 	sp := cs.EtherRowSpec(ctx, id)
-	if sp == nil || !sp.HasLibraryScope() && len(sp.Rules)+len(sp.Exclude) == 0 && sp.Sort == "source" && sp.Limit == 0 &&
+	if sp == nil || !sp.HasLibraryScope() && len(sp.Rules)+len(sp.Exclude)+len(sp.ExcludeKeys) == 0 && sp.Sort == "source" && sp.Limit == 0 &&
 		sp.Rotate == nil && sp.MediaType == "mixed" {
 		return nil
 	}

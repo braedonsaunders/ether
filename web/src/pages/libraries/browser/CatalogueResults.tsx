@@ -31,6 +31,8 @@ export interface CatalogueResultsProps {
   renderAction?: (key: string) => ReactNode;
   onVisibleKeys?: (keys: string[]) => void;
   onBulkWatchlist?: (keys: string[]) => Promise<void>;
+  /** More actions for the selected titles; call clear() once they are done. */
+  renderBulkActions?: (keys: string[], clear: () => void) => ReactNode;
 }
 
 const LIST_COLUMNS = ["year", "rating", "runtime", "genres"] as const;
@@ -48,6 +50,7 @@ export function CatalogueResults({
   renderAction,
   onVisibleKeys,
   onBulkWatchlist,
+  renderBulkActions,
 }: CatalogueResultsProps) {
   const [pages, setPages] = useState<{ key: string; pages: Record<number, CatalogueCard[]> }>({
     key: queryKey,
@@ -205,10 +208,11 @@ export function CatalogueResults({
       .join(" "),
   } as CSSProperties;
   const hasSelection = selected.size > 0;
+  const selectable = Boolean(onBulkWatchlist || renderBulkActions);
   return (
     <div className="catalogue-result-browser" style={list ? listColsStyle : undefined}>
       <div className="catalogue-result-options">
-        {onBulkWatchlist ? (
+        {selectable ? (
           <>
             {!!selected.size && (
               <span role="status">{tn(selected.size, "{count} selected", "{count} selected")}</span>
@@ -223,25 +227,28 @@ export function CatalogueResults({
             </Button>
             {!!selected.size && (
               <>
-                <Button
-                  size="sm"
-                  variant="outline"
-                  disabled={writing}
-                  onClick={async () => {
-                    setWriting(true);
-                    setBulkError(false);
-                    try {
-                      await onBulkWatchlist([...selected]);
-                      setSelected(new Set());
-                    } catch {
-                      setBulkError(true);
-                    } finally {
-                      setWriting(false);
-                    }
-                  }}
-                >
-                  {t("Add to Watchlist")}
-                </Button>
+                {onBulkWatchlist ? (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={writing}
+                    onClick={async () => {
+                      setWriting(true);
+                      setBulkError(false);
+                      try {
+                        await onBulkWatchlist([...selected]);
+                        setSelected(new Set());
+                      } catch {
+                        setBulkError(true);
+                      } finally {
+                        setWriting(false);
+                      }
+                    }}
+                  >
+                    {t("Add to Watchlist")}
+                  </Button>
+                ) : null}
+                {renderBulkActions?.([...selected], () => setSelected(new Set()))}
                 <Button size="sm" variant="ghost" onClick={() => setSelected(new Set())}>
                   {t("Clear selection")}
                 </Button>
@@ -281,7 +288,7 @@ export function CatalogueResults({
       {bulkError && <p role="alert">{t("Some watchlists could not be updated. Try again.")}</p>}
       {list && titles.length > 0 && (
         <div className="catalogue-list-header" role="row">
-          {onBulkWatchlist && <span className="catalogue-list-select-spacer" aria-hidden />}
+          {selectable && <span className="catalogue-list-select-spacer" aria-hidden />}
           <div className="catalogue-list-header-open">
             <span aria-hidden />
             <div className="catalogue-list-header-cols">
@@ -346,7 +353,7 @@ export function CatalogueResults({
                 onMouseEnter={() => setPeek(title.key)}
                 onMouseLeave={() => setPeek(null)}
               >
-                {onBulkWatchlist && (
+                {selectable && (
                   <label className="catalogue-result-select">
                     <Checkbox
                       checked={isSelected}

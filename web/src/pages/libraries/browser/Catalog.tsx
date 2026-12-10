@@ -25,6 +25,7 @@ import { CreateTitleDrawer, type ManualTitleSeed } from "./CreateTitleDrawer";
 import { UnmatchedFiles } from "./UnmatchedFiles";
 import { TitleInspector } from "./TitleInspector";
 import { CatalogueResults } from "./CatalogueResults";
+import { BulkTitleActions } from "./BulkTitleActions";
 import "./catalog.css";
 import { useCatalogAISearch } from "./useCatalogAISearch";
 import { CatalogFilterBar, compileQuery, readQuery } from "./CatalogFilterBar";
@@ -61,6 +62,8 @@ export function CatalogBrowser({
     type: string;
     arrSource?: string;
     filter?: Record<string, unknown>;
+    /** A library made from a collection: its titles can be removed here. */
+    collectionId?: number;
   };
   /** Browse one collection's titles, in its own order, instead of the catalogue. */
   collection?: CollectionSpec;
@@ -771,6 +774,22 @@ export function CatalogBrowser({
               renderAction={watchButton}
               onVisibleKeys={setVisibleKeys}
               onBulkWatchlist={targets.length ? addBulkWatchlist : undefined}
+              renderBulkActions={
+                collection
+                  ? undefined
+                  : (keys, clear) => (
+                      <BulkTitleActions
+                        keys={keys}
+                        types={Object.fromEntries(items.map((item) => [item.key, item.type]))}
+                        collectionId={libraryScope?.collectionId}
+                        onChanged={() => {
+                          void browsed.reload();
+                          void count.reload();
+                        }}
+                        onDone={clear}
+                      />
+                    )
+              }
             />
           )}
         </section>
@@ -824,6 +843,17 @@ export function CatalogBrowser({
           }}
           watchlistAction={watchButton(selected)}
           watchlistViewers={watchlistPicker()}
+          collectionActions={
+            <BulkTitleActions
+              keys={[selected]}
+              tags={false}
+              collectionId={libraryScope?.collectionId}
+              onChanged={() => {
+                void browsed.reload();
+                void count.reload();
+              }}
+            />
+          }
         />
       ) : null}
     </div>

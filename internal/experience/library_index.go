@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 
 	"github.com/braedonsaunders/ether/internal/contentrating"
 	"github.com/braedonsaunders/ether/internal/core"
@@ -277,7 +278,37 @@ func MergeShareFilter(filter, share core.Filter) (out core.Filter, none bool) {
 	filter.MaxContentRating = tightenRating(filter.MaxContentRating, share.MaxContentRating)
 	filter.IncludeCollectionNames = append(append([]string{}, share.IncludeCollectionNames...), filter.IncludeCollectionNames...)
 	filter.ExcludeCollectionNames = append(append([]string{}, share.ExcludeCollectionNames...), filter.ExcludeCollectionNames...)
+	filter.IncludeLabelTags = append(append([]string{}, share.IncludeLabelTags...), filter.IncludeLabelTags...)
+	filter.ExcludeTags = append(append([]string{}, share.ExcludeTags...), filter.ExcludeTags...)
+	if len(share.RequireAnyTags) > 0 {
+		if len(filter.RequireAnyTags) > 0 {
+			// Both lists must hold: a title needs a tag from each. One
+			// list in SQL cannot say that; their intersection is at least
+			// as strict (it may hide a title carrying one tag from each
+			// list), and an empty intersection admits nothing.
+			filter.RequireAnyTags = intersectTags(filter.RequireAnyTags, share.RequireAnyTags)
+			if len(filter.RequireAnyTags) == 0 {
+				none = true
+			}
+		} else {
+			filter.RequireAnyTags = append([]string(nil), share.RequireAnyTags...)
+		}
+	}
+	filter.AnyOwnerTag = filter.AnyOwnerTag || share.AnyOwnerTag
 	return filter, none
+}
+
+func intersectTags(a, b []string) []string {
+	var out []string
+	for _, x := range a {
+		for _, y := range b {
+			if strings.EqualFold(strings.TrimSpace(x), strings.TrimSpace(y)) {
+				out = append(out, strings.ToLower(strings.TrimSpace(x)))
+				break
+			}
+		}
+	}
+	return out
 }
 
 // intersectRatingAllow is the intersection of a client rating allow list with
