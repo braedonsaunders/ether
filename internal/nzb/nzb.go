@@ -278,9 +278,17 @@ func ParseReader(r io.Reader) (*NZB, error) {
 		}
 		out.Meta[t] = append(out.Meta[t], strings.TrimSpace(m.Value))
 	}
+	var built []*File
 	for _, xf := range doc.Files {
-		f := buildFile(xf)
-		if f == nil {
+		if f := buildFile(xf); f != nil {
+			built = append(built, f)
+		}
+	}
+	discountSubjectCounts(built)
+	for _, f := range built {
+		// Reject a subject claiming far more parts than the file lists, before any consumer
+		// sizes a per-part table from it (checked once the counts above are settled).
+		if f.ExpectedSegments > len(f.Segments)*2+10 {
 			continue
 		}
 		f.Index = len(out.Files)
@@ -377,12 +385,78 @@ func buildFile(xf xmlFile) *File {
 	f.SubjectName = f.Name
 	f.SubjectIndex, f.SubjectCount = subjectFileCounter(f.Subject)
 	f.ExpectedSegments = subjectSegmentCount(f.Subject)
-	if f.ExpectedSegments > len(dedup)*2+10 {
-		return nil
-	}
 	f.Info = Classify(f.Name)
 	f.Obfuscated = IsObfuscated(f.Name)
 	return f
+}
+
+// discountSubjectCounts drops "(1/N)" part counts that the NZB itself shows to be wrong.
+//
+// Posters that disguise a release often scramble the counters in their subjects as well:
+// "[25/39] ... yEnc (1/47)" on a file of 20 parts, a different total on every file. Taken at
+// face value, every such file looks truncated, so a complete post is rejected as missing parts
+// (segment_absent_from_nzb), although download clients, which go by the parts the NZB lists,
+// fetch it without trouble. A subject count is ignored when:
+//
+//   - the file's listed parts run 1..n without gaps and the last one is short: only a file's
+//     final part is smaller than the rest, so the file ends at n whatever the subject says; or
+//   - files listing the same number of full-size parts, without gaps (the volumes of one archive
+//     set, which are all the same size), announce different totals: at most one of those totals
+//     could be true of all of them, so none is trusted.
+//
+// A genuinely truncated post still shows its gaps: one whose files stop early on a full-size
+// part under a common, consistent total keeps that total, and gaps inside a file's listing are
+// never affected.
+func discountSubjectCounts(files []*File) {
+	var full int64
+	for _, f := range files {
+		for _, s := range f.Segments {
+			full = max(full, s.Bytes)
+		}
+	}
+	contiguous := func(f *File) bool {
+		for i, s := range f.Segments {
+			if s.Number != i+1 {
+				return false
+			}
+		}
+		return len(f.Segments) > 0
+	}
+	type siblings struct {
+		files  []*File
+		totals map[int]bool
+	}
+	groups := map[int]*siblings{}
+	for _, f := range files {
+		n := len(f.Segments)
+		if f.ExpectedSegments <= n || !contiguous(f) {
+			continue
+		}
+		last := f.Segments[n-1].Bytes
+		if full > 0 && last > 0 && last*10 < full*9 {
+			// Ends on a short part: complete at n.
+			f.ExpectedSegments = n
+			continue
+		}
+		if n < 2 || last != full {
+			continue
+		}
+		g := groups[n]
+		if g == nil {
+			g = &siblings{totals: map[int]bool{}}
+			groups[n] = g
+		}
+		g.files = append(g.files, f)
+		g.totals[f.ExpectedSegments] = true
+	}
+	for _, g := range groups {
+		if len(g.files) < 2 || len(g.totals) < 2 {
+			continue
+		}
+		for _, f := range g.files {
+			f.ExpectedSegments = len(f.Segments)
+		}
+	}
 }
 
 // addAlternate keeps id as a fallback for s unless it is already known.
