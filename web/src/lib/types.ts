@@ -2,6 +2,7 @@
 
 import type { ViewerLifecycle } from "./contract";
 import type { AdminsSession } from "./admins";
+import type { ContactFields } from "./contact";
 
 export interface UsenetProvider {
   id: string;
@@ -478,6 +479,8 @@ export interface EtherConfig {
     friendlyName: string;
     resumeAfterSeconds?: number;
     pausedStreamMinutes?: number;
+    /** How viewers reach the owner; every field optional. */
+    contact?: ContactFields;
     machineIdentifier: string;
     logLevel: string;
     defaultStreamLimit: number;

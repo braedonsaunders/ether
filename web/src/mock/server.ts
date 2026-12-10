@@ -1181,6 +1181,7 @@ export function createFakeServer(opts: FakeOptions = {}) {
       allowedLibraries: [],
     })),
     favoritesMirror: new Map<number, boolean>(),
+    contactInfo: new Map<number, Record<string, string>>(),
     dlnaGuests: [] as Viewer[],
     addedViewers: [] as Viewer[],
     frontendApiKeys: {
@@ -4633,6 +4634,23 @@ export function createFakeServer(opts: FakeOptions = {}) {
       };
       state.dlnaGuests.push(viewer);
       return json(viewer, 201);
+    }
+
+    if (p === "/me/owner-contact") {
+      return json({ contact: state.config.server.contact ?? {} });
+    }
+    if (p === "/me/contact-info" || (seg[0] === "viewers" && seg[1] && seg[2] === "contact-info")) {
+      const id = seg[0] === "viewers" ? Number(seg[1]) : 1;
+      if (method === "PUT") state.contactInfo.set(id, body as Record<string, string>);
+      return json(
+        state.contactInfo.get(id) ?? {
+          email: "",
+          discord: "",
+          whatsapp: "",
+          telegram: "",
+          note: "",
+        },
+      );
     }
 
     if (p === "/me/favorites-mirror") {

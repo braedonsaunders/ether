@@ -34,7 +34,7 @@ func addMatrixConsoleCoverage(c *Client, availabilityMonitor bool) {
 			}
 		},
 	}
-	for _, path := range []string{"/me", "/me/apps", "/me/devices", "/me/favorite-episode-alert", "/me/favorites-mirror", "/me/identities", "/me/trakt"} {
+	for _, path := range []string{"/me", "/me/apps", "/me/contact-info", "/me/devices", "/me/favorite-episode-alert", "/me/favorites-mirror", "/me/identities", "/me/trakt"} {
 		c.Steps = append(c.Steps, Step{Name: "GET " + path, Class: classConsole, Path: path, Headers: func(h http.Header, vars map[string]string) {
 			h.Del("X-Ether-Admin-Token")
 			h.Set("Authorization", "Bearer "+vars["token"])
@@ -76,7 +76,7 @@ func addMatrixConsoleCoverage(c *Client, availabilityMonitor bool) {
 		"/metadata/shows/{consoleKey}/groups", "/metadata/shows/{consoleKey}/release-numbering",
 		"/metadata/shows/{consoleKey}/users/{viewerId}",
 		"/mdblist/{viewerId}/status", "/users/{viewerId}", "/users/{viewerId}/devices", "/users/{viewerId}/identities",
-		"/viewers/{viewerId}/apps", "/viewers/{viewerId}/catalog-rules",
+		"/viewers/{viewerId}/apps", "/viewers/{viewerId}/catalog-rules", "/viewers/{viewerId}/contact-info",
 		"/viewers/{viewerId}/favorite-episode-alert", "/viewers/{viewerId}/favorites-mirror",
 		"/viewers/{viewerId}/not-interested", "/viewers/{viewerId}/plex-servers",
 		"/viewers/{viewerId}/plex-watch", "/viewers/{viewerId}/trakt",
@@ -121,6 +121,7 @@ func addMatrixConsoleCoverage(c *Client, availabilityMonitor bool) {
 		{Name: "fixture save viewer taste override", Method: http.MethodPut, Path: "/viewers/{consoleScratchViewer}/taste/overrides", Body: `{"overrides":[{"kind":"genre","value":"Drama","weight":1}]}`},
 		{Name: "fixture refresh viewer taste", Method: http.MethodPost, Path: "/viewers/{consoleScratchViewer}/refresh"},
 		{Name: "fixture save viewer favorites mirror", Method: http.MethodPost, Path: "/viewers/{consoleScratchViewer}/favorites-mirror", Body: `{"enabled":false}`},
+		{Name: "fixture save viewer contact info", Method: http.MethodPut, Path: "/viewers/{consoleScratchViewer}/contact-info", Body: `{"email":"","discord":"matrix.viewer","whatsapp":"","telegram":"","note":""}`},
 		{Name: "fixture approve viewer Quick Connect", Method: http.MethodPost, Path: "/viewers/{consoleScratchViewer}/quickconnect", Body: `{"code":"{consoleOwnerQuickCode}"}`},
 		{Name: "fixture disconnect viewer Trakt", Method: http.MethodPost, Path: "/viewers/{consoleScratchViewer}/trakt/disconnect"},
 		{Name: "fixture disconnect viewer MDBList", Method: http.MethodPost, Path: "/mdblist/{consoleScratchViewer}/disconnect"},

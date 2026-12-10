@@ -42,6 +42,63 @@ export const SERVER: FieldGroup[] = localized(() => [
     ],
   },
   {
+    id: "contact",
+    title: t("Contact"),
+    description: t(
+      "How viewers can reach you, shown on the viewer portal. Leave every field empty to show nothing.",
+    ),
+    fields: [
+      {
+        key: "contact",
+        label: t("Contact"),
+        kind: "group",
+        fields: [
+          { key: "email", label: t("Email"), kind: "text", placeholder: "name@example.com" },
+          {
+            key: "discord",
+            label: "Discord",
+            kind: "text",
+            help: t("A username or an invite link."),
+          },
+          {
+            key: "whatsapp",
+            label: "WhatsApp",
+            kind: "text",
+            placeholder: "+15551234567",
+            help: t("A phone number with its country code, or a wa.me link."),
+          },
+          {
+            key: "telegram",
+            label: "Telegram",
+            kind: "text",
+            placeholder: "@username",
+            help: t("An @name or a t.me link."),
+          },
+          {
+            key: "otherUrl",
+            label: t("Other link"),
+            kind: "url",
+            placeholder: "https://",
+            help: t("Any other web address, such as a status page."),
+          },
+          {
+            key: "otherLabel",
+            label: t("Link name"),
+            kind: "text",
+            help: t("Shown instead of the address. Up to 60 characters."),
+          },
+          {
+            key: "note",
+            label: t("Note"),
+            kind: "text",
+            placeholder: t("Message me if something doesn't play"),
+            help: t("A short message for viewers, up to 280 characters."),
+          },
+        ],
+      },
+    ],
+  },
+  {
     id: "console",
     title: t("Console"),
     fields: [

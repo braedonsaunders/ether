@@ -17,6 +17,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/artwork"
 	"github.com/braedonsaunders/ether/internal/auth"
 	"github.com/braedonsaunders/ether/internal/config"
+	"github.com/braedonsaunders/ether/internal/contactinfo"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/experience"
 	"github.com/braedonsaunders/ether/internal/frontend"
@@ -54,6 +55,7 @@ func (a *App) buildAdmin() http.Handler {
 		Admins:           a.adminRoles,
 		Flows:            a.flowsAdminDeps(),
 		FavoritesMirror:  a.favorites,
+		ViewerContacts:   &contactinfo.Store{DB: a.db},
 		NotInterested:    notInterestedPortal{a},
 		ViewerAlerts:     &notify.ViewerAlerts{DB: a.db, Active: a.users.ActiveUser},
 		ActiveViewer:     a.users.ActiveUser,

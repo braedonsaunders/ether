@@ -106,8 +106,8 @@ export function ConfigSection({
   label: string;
   /** Status or context rendered above the fields, given the live draft. */
   before?: (draft: Obj, cfg: EtherConfig) => ReactNode;
-  /** Content rendered right after a group's section (e.g. a related panel). */
-  afterGroup?: (group: FieldGroup, index: number) => ReactNode;
+  /** Content rendered right after a group's section (e.g. a related panel), given the live draft. */
+  afterGroup?: (group: FieldGroup, index: number, draft: Obj) => ReactNode;
   /** A connection test rendered under the fields, given the live draft. */
   test?: (draft: Obj) => ReactNode;
   onSaved?: (value: Obj) => void;
@@ -220,7 +220,7 @@ export function ConfigSection({
                 </MoreOptions>
               ) : null}
             </SettingsSection>
-            {afterGroup?.(g, i)}
+            {afterGroup?.(g, i, draft)}
           </Fragment>
         ),
       )}

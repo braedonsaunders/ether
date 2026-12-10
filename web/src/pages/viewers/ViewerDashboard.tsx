@@ -14,6 +14,8 @@ import { formatNumber, formatPercent } from "../../lib/format";
 import { useAsync } from "../../lib/hooks";
 import { affinityLabel, extractTopPicks } from "./TasteView";
 import { Kpi } from "../../components/Kpi";
+import { ViewerContactCard } from "./ViewerContact";
+import { useAppOptional } from "../../app-context";
 
 function KidSafetyChecklist({ viewer }: { viewer: ViewerDetail }) {
   const storageKey = `ether.viewer.${viewer.id}.kid-safety-dismissed`;
@@ -86,6 +88,8 @@ export function ViewerDashboard({
     [viewer.id],
   );
   const picks = extractTopPicks(home.data, 6).map((pick) => pick.item);
+  // A viewer's contact info is for the owner only, not administrators.
+  const ownerSignedIn = !useAppOptional()?.boot.admins;
   return (
     <div aria-label={t("Viewer dashboard")} className="flex flex-col gap-4">
       <KidSafetyChecklist key={viewer.id} viewer={viewer} />
@@ -142,6 +146,9 @@ export function ViewerDashboard({
           )}
         </DashboardPanel>
         <div className="flex flex-col gap-4">
+          {viewer.isOwner || !ownerSignedIn ? null : (
+            <ViewerContactCard key={viewer.id} viewerId={viewer.id} />
+          )}
           <DashboardPanel title={t("When they watch")} icon={<Clock3 size={16} />}>
             {taste ? (
               <div className="space-y-4">

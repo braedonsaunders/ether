@@ -157,6 +157,7 @@ type Deps struct {
 	Frontends          FrontendAdmin
 	FrontendAPIKeys    FrontendAPIKeys
 	FavoritesMirror    FavoritesMirror
+	ViewerContacts     ViewerContacts
 	NotInterested      NotInterestedPortal
 	ViewerAlerts       ViewerAlertPreferences
 	ActiveViewer       func(context.Context, int64) (*core.User, error)
@@ -586,6 +587,10 @@ func (h *Handler) routes() *route.Mux {
 	mux.HandleFunc("POST /api/setup/local", h.handleLocalSetup)
 	mux.HandleFunc("POST /api/me/login", h.handleLocalViewerLogin)
 	mux.HandleFunc("GET /api/me", h.handleMe)
+	// Public: the portal sign-in screen shows the owner's contact before sign-in.
+	mux.HandleFunc("GET /api/me/owner-contact", h.handleOwnerContact)
+	mux.HandleFunc("GET /api/me/contact-info", h.handleMeContactInfo)
+	mux.HandleFunc("PUT /api/me/contact-info", requireCSRF(h.handleMeContactInfo))
 	mux.HandleFunc("GET /api/me/favorite-episode-alert", h.portalFavoriteEpisodeAlert)
 	mux.HandleFunc("POST /api/me/favorite-episode-alert", h.portalFavoriteEpisodeAlert)
 	mux.HandleFunc("GET /api/me/favorites-mirror", h.portalFavoritesMirror)
@@ -623,6 +628,8 @@ func (h *Handler) routes() *route.Mux {
 	api("GET /api/viewers/{id}/favorite-episode-alert", h.ownerFavoriteEpisodeAlert)
 	api("GET /api/viewers/{id}/favorites-mirror", h.ownerFavoritesMirror)
 	api("POST /api/viewers/{id}/favorites-mirror", h.ownerFavoritesMirror)
+	api("GET /api/viewers/{id}/contact-info", h.handleViewerContactInfo)
+	api("PUT /api/viewers/{id}/contact-info", h.handleViewerContactInfo)
 	api("GET /api/viewers/{id}/apps", h.ownerConnectApps)
 	api("POST /api/viewers/{id}/apps/{surface}", h.ownerConnectApps)
 	api("POST /api/frontends/dlna/guest", h.ownerCreateDLNAGuest)

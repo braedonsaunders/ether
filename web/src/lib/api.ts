@@ -89,6 +89,7 @@ import type {
   UsenetProvider,
 } from "./types";
 import { t } from "../i18n";
+import { contactFieldMessage } from "./contact";
 
 export interface SupportDevice {
   id: string;
@@ -335,7 +336,9 @@ export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise
               ...field,
               message: t("Enter a specific IP address, subnet, or fully qualified host name."),
             }
-          : field,
+          : field.field.startsWith("server.contact.")
+            ? { ...field, message: contactFieldMessage(field.field) ?? field.message }
+            : field,
     );
     const error = new ApiError(res.status, errCode, errMsg, fields);
     error.phase = errObj?.phase;

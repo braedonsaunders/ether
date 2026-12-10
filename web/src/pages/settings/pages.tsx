@@ -5,6 +5,8 @@ import { useCallback, useState } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { useApp } from "../../app-context";
 import { ConfigSection } from "../../components/ConfigSection";
+import { ContactLinks } from "../../components/ContactLinks";
+import { hasContact, type ContactFields } from "../../lib/contact";
 import { DomainPage, useRouteTab } from "../../components/layout";
 import { RestartButton } from "../../components/RestartDrawer";
 import { SettingsRow } from "../../components/SettingsRow";
@@ -55,13 +57,36 @@ export function GeneralPage() {
           )}
         label={t("General")}
         before={() => <ServerStatus />}
-        afterGroup={(group) => (group.id === "identity" ? <GeneralServerAddress /> : null)}
+        afterGroup={(group, _index, draft) =>
+          group.id === "identity" ? (
+            <GeneralServerAddress />
+          ) : group.id === "contact" ? (
+            <OwnerContactPreview contact={draft.contact as ContactFields | undefined} />
+          ) : null
+        }
         onSaved={() => void reloadBoot()}
       />
       <ConsolePortSection />
       <OutboundInternet />
       <RunSetupWizard />
     </DomainPage>
+  );
+}
+
+/** What viewers see of the Contact fields, as they are typed. Viewers never see the console. */
+function OwnerContactPreview({ contact }: { contact: ContactFields | undefined }) {
+  return (
+    <SettingsSection title={t("Preview")} description={t("What viewers see on the viewer portal.")}>
+      <div className="px-5 py-4">
+        {hasContact(contact) ? (
+          <ContactLinks contact={contact} />
+        ) : (
+          <p className="text-sm text-fg-muted">
+            {t("Nothing is shown to viewers while every field is empty.")}
+          </p>
+        )}
+      </div>
+    </SettingsSection>
   );
 }
 

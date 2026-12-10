@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/config"
+	"github.com/braedonsaunders/ether/internal/contactinfo"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/clientnet"
 	"github.com/braedonsaunders/ether/internal/identity"
@@ -390,6 +391,9 @@ func (v *validator) checkServer(cfg config.Config) {
 	}
 	if _, err := frameOrigins(cfg.Server.WebFrameOrigins); err != nil {
 		v.add("server.webFrameOrigins", "%s", err)
+	}
+	for _, p := range contactinfo.ValidateOwner(cfg.Server.Contact) {
+		v.add("server.contact."+p.Field, "%s", p.Message)
 	}
 	for _, raw := range cfg.Server.TrustedProxyCIDRs {
 		if strings.TrimSpace(raw) == "" {

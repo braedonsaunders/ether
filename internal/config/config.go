@@ -249,6 +249,8 @@ type Server struct {
 	// WebFrameOrigins permits embedding the owner UI in these exact HTTP(S)
 	// origins (for example a dashboard). Empty denies framing everywhere.
 	WebFrameOrigins []string `json:"webFrameOrigins,omitempty"`
+	// Contact is how viewers reach the owner, shown on the viewer portal.
+	Contact OwnerContact `json:"contact,omitzero"`
 }
 
 // PausedStreamRetention returns the configured paused-stream retention, or 0
