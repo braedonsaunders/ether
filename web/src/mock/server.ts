@@ -424,6 +424,7 @@ function defaultConfig(remoteBudgetDemo = false): EtherConfig {
             "ether:audio-truehd": 8,
             "ether:audio-eac3": 4,
             "ether:atmos": 3,
+            "ether:chapters": 3,
             "ether:audio-direct": 10,
             "ether:audio-transcode": -15,
             "ether:tone-mapping": -15,

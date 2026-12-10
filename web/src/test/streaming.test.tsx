@@ -2,6 +2,7 @@ import { fireEvent, render, screen, waitFor, within } from "@testing-library/rea
 import { MemoryRouter } from "react-router-dom";
 import { beforeAll, describe, expect, it } from "vitest";
 import { decisionErrorSummary } from "../lib/quality-fallback";
+import { BUILTIN_FORMATS } from "../lib/qualityRanking";
 import type { EtherConfig, UsenetProvider } from "../lib/types";
 import {
   choiceLabel,
@@ -635,6 +636,27 @@ describe("Releases", () => {
     const saved4k = body.profiles?.find((p) => p.name === "4K");
     expect(saved4k?.qualityOrder?.map((i) => i.name)).toEqual(["1080p", "2160p"]);
     expect(saved4k?.customFormatScores?.["ether:remux"]).toBe(7000);
+  });
+
+  it("lists the Likely has chapters format with its score and saves a change", async () => {
+    const chapters = BUILTIN_FORMATS.find((f) => f.id === "ether:chapters");
+    expect(chapters).toMatchObject({ kind: "release", label: "Likely has chapters" });
+    expect(chapters?.help).toBe(
+      "WEB-DL from a streaming service, or a release group that has shipped chapters before. Chapters show as marks on the seek bar.",
+    );
+    const { fake } = renderApp("/releases/profiles");
+    fireEvent.click(await screen.findByRole("button", { name: "Edit 4K" }, WAIT));
+    const drawer = await screen.findByRole("dialog", { name: "4K" });
+    fireEvent.click(within(drawer).getByRole("tab", { name: "Scoring" }));
+    expect(within(drawer).getByText("Likely has chapters")).toBeInTheDocument();
+    const score = within(drawer).getByLabelText("Score for Likely has chapters");
+    expect(score).toHaveValue(3);
+    fireEvent.change(score, { target: { value: "8" } });
+    fireEvent.click(within(drawer).getByRole("button", { name: "Save profile" }));
+    await waitFor(() => expect(calls(fake, "PUT", "/config/quality")).toHaveLength(1));
+    const body = calls(fake, "PUT", "/config/quality")[0]!.body as EtherConfig["quality"];
+    const saved4k = body.profiles?.find((p) => p.name === "4K");
+    expect(saved4k?.customFormatScores?.["ether:chapters"]).toBe(8);
   });
 
   it("resets merged resolution groups to the shipped grouping in one click", async () => {

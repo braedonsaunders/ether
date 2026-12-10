@@ -38,6 +38,7 @@ const (
 	FormatHDR10                   = "ether:hdr10"
 	FormatAtmos                   = "ether:atmos"
 	FormatRepackProper            = "ether:repack-proper"
+	FormatChapters                = "ether:chapters"
 	FormatLowBitrate              = "ether:low-bitrate"
 	FormatPreferredLanguage       = "ether:preferred-language"
 	FormatPreferredLanguageRegion = "ether:preferred-language-region"
@@ -96,7 +97,7 @@ func BuiltinFormats() []BuiltinFormat {
 	for _, a := range FormatAudioCodecs {
 		out = append(out, BuiltinFormat{ID: AudioFormat(a), Kind: FormatKindRelease, Family: FamilyAudio})
 	}
-	for _, id := range []string{FormatAtmos, FormatRepackProper, FormatLowBitrate, FormatPreferredLanguage, FormatPreferredLanguageRegion, FormatOtherLanguage, FormatPreferredSubtitles} {
+	for _, id := range []string{FormatAtmos, FormatRepackProper, FormatChapters, FormatLowBitrate, FormatPreferredLanguage, FormatPreferredLanguageRegion, FormatOtherLanguage, FormatPreferredSubtitles} {
 		out = append(out, BuiltinFormat{ID: id, Kind: FormatKindRelease})
 	}
 	for _, id := range []string{FormatViewerLanguage, FormatViewerSubtitles, FormatSeriesYearDiffers, FormatVideoTranscode, FormatAudioDirect, FormatAudioTranscode, FormatAtmosPassthrough, FormatToneMapping, FormatPastRetention} {
@@ -119,7 +120,8 @@ func IsBuiltinFormat(id string) bool {
 }
 
 // StreamingFormatScores are the scores the device and identity streaming
-// formats carry on every profile Ether creates or imports. Viewer's
+// formats, and the "Likely has chapters" hint (FormatChapters), carry on
+// every profile Ether creates or imports. Viewer's
 // language is not among them: a profile scores it only when it expresses
 // that preference (Ether's own profiles do; an imported pack's language
 // formats are its authors' choice).
@@ -129,6 +131,12 @@ func IsBuiltinFormat(id string) bool {
 // subtitle language, without forcing video transcodes (-20), expired posts
 // (-20), low-bitrate encodes (-60) or overriding imported pack tiers.
 const ViewerSubtitlesScore = 15
+
+// ChaptersScore is the default weight of FormatChapters ("Likely has
+// chapters"): a tiebreaker below every codec (6 a place), audio (4 a place)
+// and Repack/Proper (6) step, and far below release type (1000+) and HDR
+// steps. Resolution and health are not scores, so it never outranks them.
+const ChaptersScore = 3
 
 func StreamingFormatScores() map[string]int {
 	return map[string]int{
@@ -140,6 +148,7 @@ func StreamingFormatScores() map[string]int {
 		FormatAtmosPassthrough:  5,
 		FormatToneMapping:       -15,
 		FormatPastRetention:     -20,
+		FormatChapters:          ChaptersScore,
 	}
 }
 

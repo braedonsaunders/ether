@@ -57,6 +57,7 @@ func normalizeSharedDocument(doc map[string]any) []string {
 // idempotent: a settled section comes back unchanged and with no notes.
 func normalizeQualityDocument(quality map[string]any) []string {
 	notes := migrateMediaProfiles(quality)
+	notes = append(notes, addLateFormatDefaults(quality)...)
 	profiles, _ := quality["profiles"].([]any)
 	if len(profiles) == 0 {
 		return notes
@@ -104,6 +105,68 @@ func normalizeQualityDocument(quality map[string]any) []string {
 		if changed {
 			quality["rules"] = rules
 		}
+	}
+	return notes
+}
+
+// lateFormatDefaults are built-in formats added after profiles existed, in
+// the order they were added, with the score each existing profile gets
+// once. Append only: quality.formatDefaults counts how many were applied.
+var lateFormatDefaults = []struct {
+	id    string
+	score int
+}{
+	{core.FormatChapters, core.ChaptersScore},
+}
+
+// addLateFormatDefaults gives every stored profile the defaults of the
+// built-in formats added since it was saved (lateFormatDefaults), keeping a
+// score the profile already sets, and records them as applied so a format
+// the owner later removes is not added back.
+func addLateFormatDefaults(quality map[string]any) []string {
+	applied := 0
+	switch v := quality["formatDefaults"].(type) {
+	case json.Number:
+		n, _ := v.Int64()
+		applied = int(n)
+	case float64:
+		applied = int(v)
+	case int:
+		applied = v
+	}
+	if applied >= len(lateFormatDefaults) {
+		return nil
+	}
+	var notes []string
+	profiles, _ := quality["profiles"].([]any)
+	for _, f := range lateFormatDefaults[max(applied, 0):] {
+		added := 0
+		for i, item := range profiles {
+			p, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			scores, _ := p["customFormatScores"].(map[string]any)
+			if _, set := scores[f.id]; set {
+				continue
+			}
+			c := maps.Clone(p)
+			next := maps.Clone(scores)
+			if next == nil {
+				next = map[string]any{}
+			}
+			next[f.id] = json.Number(fmt.Sprint(f.score))
+			c["customFormatScores"] = next
+			profiles[i] = c
+			added++
+		}
+		if added > 0 {
+			notes = append(notes, fmt.Sprintf("added built-in format %s (score %d) to %d profiles", f.id, f.score, added))
+		}
+	}
+	quality["formatDefaults"] = json.Number(fmt.Sprint(len(lateFormatDefaults)))
+	if len(notes) == 0 {
+		notes = append(notes, "recorded built-in format defaults")
 	}
 	return notes
 }

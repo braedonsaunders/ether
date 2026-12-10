@@ -1,6 +1,8 @@
 package config
 
 import (
+	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -117,5 +119,75 @@ func TestNormalizeProfileDatabase(t *testing.T) {
 
 	if _, err := NormalizeProfileDatabase("http://github.com/a/b", ""); err == nil {
 		t.Fatal("expected http URL to be rejected")
+	}
+}
+
+// Existing profiles get a late built-in format's default once; a score
+// the profile already sets is kept, and a format the owner later removes
+// is not added back.
+func TestLateBuiltinFormatDefaultsApplyOnce(t *testing.T) {
+	quality := map[string]any{
+		"default": "A",
+		"profiles": []any{
+			map[string]any{"name": "A", "customFormatScores": map[string]any{"ether:webdl": json.Number("1")}},
+			map[string]any{"name": "B", "customFormatScores": map[string]any{core.FormatChapters: json.Number("0")}},
+			map[string]any{"name": "C"},
+		},
+	}
+	if notes := normalizeQualityDocument(quality); len(notes) == 0 {
+		t.Fatal("expected a note for the added format")
+	}
+	scores := func(i int) map[string]any {
+		m, _ := quality["profiles"].([]any)[i].(map[string]any)["customFormatScores"].(map[string]any)
+		return m
+	}
+	want := json.Number(fmt.Sprint(core.ChaptersScore))
+	if scores(0)[core.FormatChapters] != want || scores(0)["ether:webdl"] != json.Number("1") {
+		t.Fatalf("A scores %v", scores(0))
+	}
+	if scores(1)[core.FormatChapters] != json.Number("0") {
+		t.Fatalf("B's own score was replaced: %v", scores(1))
+	}
+	if scores(2)[core.FormatChapters] != want {
+		t.Fatalf("C scores %v", scores(2))
+	}
+	if notes := normalizeQualityDocument(quality); len(notes) != 0 {
+		t.Fatalf("second pass changed %v", notes)
+	}
+	delete(scores(0), core.FormatChapters)
+	if notes := normalizeQualityDocument(quality); len(notes) != 0 || scores(0)[core.FormatChapters] != nil {
+		t.Fatalf("a removed format came back: %v %v", notes, scores(0))
+	}
+
+	// Ether's own profiles ship with it, already settled.
+	q := DefaultQuality()
+	for _, p := range q.Profiles {
+		if p.CustomFormatScores[core.FormatChapters] != core.ChaptersScore {
+			t.Fatalf("%s scores chapters %d", p.Name, p.CustomFormatScores[core.FormatChapters])
+		}
+	}
+	if notes := normalizeQuality(&q); len(notes) != 0 {
+		t.Fatalf("default quality not settled: %v", notes)
+	}
+}
+
+// A stored config from before the format gains it on Open.
+func TestOpenAddsChaptersFormatToStoredProfiles(t *testing.T) {
+	old := `{"quality":{"default":"Mine","profiles":[{"name":"Mine","maxHeight":1080,"customFormatScores":{"ether:webdl":2000}}]}}`
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte(old), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := s.Get().Quality
+	p, ok := core.FindProfile(q.Profiles, "Mine")
+	if !ok || p.CustomFormatScores[core.FormatChapters] != core.ChaptersScore || p.CustomFormatScores["ether:webdl"] != 2000 {
+		t.Fatalf("profile after Open = %+v", p)
+	}
+	if q.FormatDefaults != len(lateFormatDefaults) {
+		t.Fatalf("formatDefaults = %d", q.FormatDefaults)
 	}
 }

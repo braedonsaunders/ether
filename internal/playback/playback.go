@@ -114,6 +114,10 @@ type Deps struct {
 	ContentIDOf func(releaseID string) string
 	// OnVersionProbed notifies listeners when probe facts are recorded for a release.
 	OnVersionProbed func(key core.RatingKey, rel core.Release)
+	// OnChaptersProbed reports a probe that read a release's chapter facts:
+	// whether the file has chapter marks. It must not block (the resolver
+	// learns which release groups ship chapters from it).
+	OnChaptersProbed func(rel core.Release, hasChapters bool)
 	// ResolveViewerLanguages applies the viewer's saved language rules to
 	// the user passed to source ranking and probe validation.
 	ResolveViewerLanguages func(context.Context, *core.User) *core.User

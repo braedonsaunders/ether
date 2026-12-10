@@ -144,6 +144,7 @@ func (h *Handler) saveConfig(prepare func(config.Config) (config.Config, []Field
 		keepSetup := c.SetupComplete
 		keepExtrasMigrated := c.Extras.DefaultOnMigrated
 		keepMigratedRules := c.Quality.MigratedRules
+		keepFormatDefaults := c.Quality.FormatDefaults
 		keepPosterGen := c.Posters.Generation
 		keepLLMOwnerConfigured := c.LLM.OwnerConfigured
 		keepLLMDefaultApplied := c.LLM.DefaultApplied
@@ -157,6 +158,9 @@ func (h *Handler) saveConfig(prepare func(config.Config) (config.Config, []Field
 		c.LLM.BuiltIn = false
 		if keepMigratedRules > c.Quality.MigratedRules {
 			c.Quality.MigratedRules = keepMigratedRules
+		}
+		if keepFormatDefaults > c.Quality.FormatDefaults {
+			c.Quality.FormatDefaults = keepFormatDefaults
 		}
 		if rollPosters {
 			c.Posters.Generation = keepPosterGen + 1

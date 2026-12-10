@@ -795,6 +795,10 @@ type Quality struct {
 	// (per-media defaults, library profiles, remote and viewer caps) into
 	// rules as done, so cluster peers do not repeat it.
 	MigratedRules int `json:"migratedRules,omitempty"`
+	// FormatDefaults is how many late built-in format defaults
+	// (lateFormatDefaults) existing profiles have been given, once each,
+	// so a format the owner later removes stays removed.
+	FormatDefaults int `json:"formatDefaults,omitempty"`
 	// RulesMigration is the v0.3.20 mapping config load could not finish
 	// alone (it needs the libraries and viewers); the app applies it once
 	// at startup and clears it. Delete with the migration.

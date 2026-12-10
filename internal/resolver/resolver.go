@@ -401,6 +401,10 @@ type Service struct {
 	seaDexKeyMiss    map[string]time.Time
 	seaDexFail       map[int64]time.Time
 
+	// chapters remembers which release groups ship chapter marks
+	// (chapter_groups.go).
+	chapters chapterLearning
+
 	tracesMu  sync.Mutex
 	traces    []Trace
 	maxTraces int
@@ -3844,6 +3848,9 @@ func (s *Service) scoreRelease(rel core.Release, profile core.QualityProfile, ca
 	}
 	if facts.originalLanguage == "" && t != nil {
 		facts.originalLanguage = titleOriginalLanguage(t)
+	}
+	if !facts.chapterGroup {
+		facts.chapterGroup = s.groupShipsChapters(formatRel.Info.Group)
 	}
 	codec := formatRel.Info.VideoCodec
 	for _, id := range builtinFormatMatches(formatRel, profile, caps, facts) {

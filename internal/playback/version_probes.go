@@ -181,6 +181,10 @@ func (m *Manager) noteReleaseProbeMemory(rel core.Release, rawPayload []byte, in
 	if !ok {
 		return core.MediaInfo{}, nil, false
 	}
+	// The resolver learns which release groups ship chapters (a map update).
+	if m.deps.OnChaptersProbed != nil && (facts.ChaptersProbed || len(facts.Chapters) > 0) {
+		m.deps.OnChaptersProbed(rel, len(facts.Chapters) > 0)
+	}
 	keys := releaseProbeContentKeys(rel, rawPayload, m.deps.ContentIDOf)
 	if len(keys) == 0 {
 		return core.MediaInfo{}, nil, false

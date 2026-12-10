@@ -208,9 +208,10 @@ func splitEpisodeTail(tailWords []string) (words, rest []string, boundary bool) 
 			"DV", "DOVI", "HDR10PLUS", "SDR", "HYBRID", "RERIP", "REAL", "10BIT", "DUAL", "DL",
 			"SUBT", "SUBTITULADO", "VOSE", "VOS",
 			"UNCUT", "REMASTERED", "IMAX",
-			"BW", "FINAL", "REPACK2", "REPACK3", "PROPER2",
-			"ALL4", "IP", "ITVX", "MY5", "NORDIC", "DSNP", "AMZN", "ATVP", "NF", "HMAX", "MAX",
-			"PCOK", "HULU", "STAN", "CRAV", "APTV", "APTV+", "CR", "PMTP", "PPLUS", "SHO", "RKTN", "VIKI":
+			"BW", "FINAL", "REPACK2", "REPACK3", "PROPER2", "NORDIC":
+			technical = true
+		}
+		if streamingServices[u] {
 			technical = true
 		}
 		if technical {

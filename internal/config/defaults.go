@@ -129,8 +129,9 @@ const DefaultPort = 32400
 // codec, audio and how well the release plays on the device.
 func DefaultQuality() Quality {
 	q := Quality{
-		Default: "4K",
-		Rules:   []QualityRule{},
+		Default:        "4K",
+		Rules:          []QualityRule{},
+		FormatDefaults: len(lateFormatDefaults),
 		Profiles: []core.QualityProfile{
 			{
 				Name:              "4K",

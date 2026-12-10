@@ -124,6 +124,7 @@ Release formats (preferences; the defaults below are the 4K profile's):
 | TrueHD, E-AC-3, DTS-HD, AC-3, AAC (also DTS, FLAC, Opus, MP3) | The audio format | 20, 16, 12, 8, 4 |
 | Atmos | Dolby Atmos | 3 |
 | Repack/Proper | A Repack or Proper | 6 |
+| Likely has chapters | A WEB-DL with a streaming-service tag (AMZN, NF, DSNP, ATVP, ...), or a release group whose probed files had chapters (at least 3 files, 70% with chapters) | 3 |
 | Low bitrate | Below the bitrate floor for its resolution | −60 |
 | Preferred language, Preferred language (other region), Not a preferred language, Preferred subtitles | The profile's Languages | 5, 2, −25, 2 when Languages are set |
 
@@ -146,6 +147,13 @@ because device fit is Ether's job; at these sizes they only separate
 releases a pack scores alike. Imports get Series year differs too, but not
 Viewer's language: language preference is the pack's to express. Series
 year differs only matches episodes, so it never changes a film's rank.
+
+Likely has chapters is a tiebreaker: a release name never says whether the
+file has chapter marks, so Ether guesses from the source and from what it
+learned when it probed earlier files of the same group during playback.
+Ranking only reads that memory; it never probes. Every profile Ether
+creates or imports scores it 3, and profiles saved before it existed get
+3 once on upgrade (removing it from a profile keeps it removed).
 
 Prefer rules are formats too: each Prefer rule has a score (a new one
 starts above everything else the profile scores). A plugin ranking step

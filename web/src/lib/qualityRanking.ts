@@ -102,6 +102,14 @@ export const BUILTIN_FORMATS: BuiltinFormat[] = localized(() => [
     help: t("A fixed re-release of the same quality."),
   },
   {
+    id: `${BUILTIN_PREFIX}chapters`,
+    kind: "release",
+    label: t("Likely has chapters"),
+    help: t(
+      "WEB-DL from a streaming service, or a release group that has shipped chapters before. Chapters show as marks on the seek bar.",
+    ),
+  },
+  {
     id: `${BUILTIN_PREFIX}low-bitrate`,
     kind: "release",
     label: t("Low bitrate"),

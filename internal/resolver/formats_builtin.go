@@ -20,6 +20,7 @@ var builtinFormatNames = map[string]string{
 	core.FormatHDR10:                   "HDR10",
 	core.FormatAtmos:                   "Atmos",
 	core.FormatRepackProper:            "Repack/Proper",
+	core.FormatChapters:                "Likely has chapters",
 	core.FormatLowBitrate:              "Low bitrate",
 	core.FormatPreferredLanguage:       "Preferred language",
 	core.FormatPreferredLanguageRegion: "Preferred language (other region)",
@@ -65,6 +66,7 @@ type formatFacts struct {
 	viewerSubs       bool                // the indexer lists subtitles in the viewer's language
 	yearDiffers      bool                // accepted although its series year differs
 	pastRetention    bool                // a Usenet post older than provider retention
+	chapterGroup     bool                // its release group has shipped chapters before (chapterGroups)
 }
 
 // builtinFormatMatches lists the built-in formats a release matches for a
@@ -108,6 +110,9 @@ func builtinFormatMatches(rel core.Release, profile core.QualityProfile, caps co
 	if info.Proper || info.Repack {
 		add(core.FormatRepackProper)
 	}
+	if likelyHasChapters(rel, f) {
+		add(core.FormatChapters)
+	}
 	if f.lowBitrate {
 		add(core.FormatLowBitrate)
 	}
@@ -138,6 +143,17 @@ func builtinFormatMatches(rel core.Release, profile core.QualityProfile, caps co
 		add(core.FormatPastRetention)
 	}
 	return out
+}
+
+// likelyHasChapters guesses, from the name alone, that a release carries
+// chapter marks: a WEB-DL from a streaming service (they ship chapters with
+// the stream), or a release group Ether has seen ship chapters before.
+// Chapters are only known once a file is probed, so this is a hint.
+func likelyHasChapters(rel core.Release, f formatFacts) bool {
+	if f.chapterGroup {
+		return true
+	}
+	return rel.Info.Source == core.SourceWEBDL && releaseparse.StreamingService(rel.Name, rel.Info.Group) != ""
 }
 
 // languageFormats applies a profile's Languages, which are opt-in (an

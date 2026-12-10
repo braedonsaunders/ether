@@ -125,6 +125,11 @@ func (a *App) buildPlayback(ctx context.Context, cfg config.Config) error {
 				a.resolver.RefreshDetailVariants()
 			}
 		},
+		OnChaptersProbed: func(rel core.Release, hasChapters bool) {
+			if a.resolver != nil {
+				a.resolver.RecordChapterProbe(rel, hasChapters)
+			}
+		},
 		Events:             a.eventBus,
 		EnrichEventContext: a.enrichPlaybackEventContext,
 		CachedMarkers:      a.cachedPlaybackMarkers,
