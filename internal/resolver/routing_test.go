@@ -453,3 +453,111 @@ func TestUsenetFirstPreservesCooloffPinsChoicesAndLocal(t *testing.T) {
 		}
 	})
 }
+
+// Under "Always Usenet" routing drops every non-Usenet release, so a pin on one
+// must not bind playback either: the pin layer skips it, and the resolver and
+// playback (PinnedReleaseID) agree.
+func TestAlwaysUsenetSkipsPinsRoutingExcludes(t *testing.T) {
+	newService := func(releases []core.Release, always bool) *Service {
+		cfg := testCfg()
+		cfg.Resolver.SourcePreference = PreferUsenet
+		cfg.Resolver.SourceAlwaysFirst = always
+		s := New(&fakeIndexer{releases: releases}, fakeHealth{}, nil, cfg, Options{})
+		s.SetSourceSignals(cachedSet{hashA: true})
+		return s
+	}
+	play := core.WithIndexerPurpose(t.Context(), core.IndexerPurposePlayback)
+	torrentName := "The.Signal.1999.1080p.WEB-DL.DDP5.1.H.264-TORRENT"
+
+	t.Run("strict torrent pin is skipped and playback agrees", func(t *testing.T) {
+		releases := routingReleases(torrentName)
+		s := newService(releases, true)
+		defer s.Close()
+		title := matrixTitle()
+		if _, err := s.Pin(t.Context(), title.Key, title.Title, releases[1], "strict torrent"); err != nil {
+			t.Fatal(err)
+		}
+		req := core.ResolveRequest{Title: title, Client: webCaps()}
+		res, err := s.Resolve(play, req)
+		if err != nil || res == nil || res.Release.ID != "usenet" {
+			t.Fatalf("got res=%v err=%v, want usenet release", res, err)
+		}
+		if id := s.PinnedReleaseID(req); id != "" {
+			t.Fatalf("PinnedReleaseID = %q, want none (routing excludes the pin)", id)
+		}
+		if tr := s.Traces()[0]; !strings.Contains(tr.PinStatus, "Always Usenet") {
+			t.Fatalf("trace pin status %q, want the Always Usenet note", tr.PinStatus)
+		}
+		if p, _ := s.PinFor(title.Key); p.LastStatus != PinRejected || !strings.Contains(p.LastReason, "Always Usenet") {
+			t.Fatalf("pin list status %q %q, want rejected with the Always Usenet note", p.LastStatus, p.LastReason)
+		}
+	})
+
+	t.Run("strict Usenet pin still plays", func(t *testing.T) {
+		releases := routingReleases(torrentName)
+		s := newService(releases, true)
+		defer s.Close()
+		title := matrixTitle()
+		if _, err := s.Pin(t.Context(), title.Key, title.Title, releases[0], "strict usenet"); err != nil {
+			t.Fatal(err)
+		}
+		req := core.ResolveRequest{Title: title, Client: webCaps()}
+		res, err := s.Resolve(play, req)
+		if err != nil || res == nil || res.Release.ID != "usenet" {
+			t.Fatalf("got res=%v err=%v, want pinned usenet", res, err)
+		}
+		if id := s.PinnedReleaseID(req); id != "usenet" {
+			t.Fatalf("PinnedReleaseID = %q, want usenet", id)
+		}
+	})
+
+	t.Run("preferred torrent pin is skipped", func(t *testing.T) {
+		releases := routingReleases(torrentName)
+		s := newService(releases, true)
+		defer s.Close()
+		title := matrixTitle()
+		if _, err := s.PinWithFallback(t.Context(), title.Key, title.Title, releases[1], "preferred torrent", true); err != nil {
+			t.Fatal(err)
+		}
+		if id, ok := s.PreferredRelease(core.ResolveRequest{Title: title, Client: webCaps()}); ok || id != "" {
+			t.Fatalf("PreferredRelease = %q, %v, want none", id, ok)
+		}
+	})
+
+	t.Run("preferred torrent pin still applies under Usenet first", func(t *testing.T) {
+		releases := routingReleases(torrentName)
+		s := newService(releases, false)
+		defer s.Close()
+		title := matrixTitle()
+		if _, err := s.PinWithFallback(t.Context(), title.Key, title.Title, releases[1], "preferred torrent", true); err != nil {
+			t.Fatal(err)
+		}
+		if id, ok := s.PreferredRelease(core.ResolveRequest{Title: title, Client: webCaps()}); !ok || id != "torrent" {
+			t.Fatalf("PreferredRelease = %q, %v, want torrent", id, ok)
+		}
+	})
+
+	t.Run("strict source-plugin pin is excluded, untagged release stays pinned", func(t *testing.T) {
+		releases := routingReleases(torrentName)
+		plug := rel("plugin-file", "The.Signal.1999.1080p.WEB-DL.DDP5.1.H.264-PLUG", 8000)
+		plug.Protocol = "direct"
+		plug.GUID = "plugin:x:file:1"
+		plug.NZBURL = ""
+		s := newService(append(releases, plug), true)
+		defer s.Close()
+		title := matrixTitle()
+		req := core.ResolveRequest{Title: title, Client: webCaps()}
+		if _, err := s.Pin(t.Context(), title.Key, title.Title, plug, "strict plugin"); err != nil {
+			t.Fatal(err)
+		}
+		if id := s.PinnedReleaseID(req); id != "" {
+			t.Fatalf("plugin pin PinnedReleaseID = %q, want none", id)
+		}
+		if _, err := s.Pin(t.Context(), title.Key, title.Title, releases[0], "strict untagged"); err != nil {
+			t.Fatal(err)
+		}
+		if id := s.PinnedReleaseID(req); id != "usenet" {
+			t.Fatalf("untagged pin PinnedReleaseID = %q, want usenet", id)
+		}
+	})
+}

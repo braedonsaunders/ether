@@ -1294,6 +1294,9 @@ func (s *Service) resolvePass(ctx context.Context, req core.ResolveRequest, prof
 	if pin != nil && !route.allowsExplicit(pin.Release) {
 		pin, pinNote = nil, ""
 	}
+	if pin == nil && pinNote == pinSkippedByRoutingNote {
+		s.notePinSkippedByRouting(ctx, req, pinNote)
+	}
 	if route != nil && route.fallback && route.pinStatus != "" && pinNote == "" {
 		pinNote = route.pinStatus
 	}

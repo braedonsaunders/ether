@@ -514,8 +514,26 @@ func (s *Service) pinForResolve(req core.ResolveRequest) (*Pin, string) {
 		return nil, "skipped: viewer picked a version"
 	case req.Client.Download:
 		return nil, "skipped: downloads use their own profile"
+	case pinExcludedByRouting(s.resolverCfg(), p.Release):
+		// Routing drops this release from every pass, so the resolver would
+		// never pick it. Playback reads the pin here too and must not refuse
+		// the release the resolver chose instead.
+		return nil, pinSkippedByRoutingNote
 	}
 	return &p, ""
+}
+
+// notePinSkippedByRouting shows in the Pinned list why a pin is not being
+// used. It writes only when the shown status would change.
+func (s *Service) notePinSkippedByRouting(ctx context.Context, req core.ResolveRequest, reason string) {
+	if req.Title == nil {
+		return
+	}
+	p, ok := s.PinFor(req.Title.Key)
+	if !ok || (p.LastStatus == PinRejected && p.LastReason == reason) {
+		return
+	}
+	s.notePinForClient(ctx, req.Title.Key, p.Release.ID, PinRejected, reason, clientDisplayName(req.Client))
 }
 
 // PinnedReleaseID returns the authoritative playback source, if this request
