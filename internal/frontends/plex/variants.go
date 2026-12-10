@@ -277,7 +277,7 @@ func (s *Server) mediaForVariants(ctx context.Context, pr *Request, t *frontend.
 		// Listed release choices and versions that cannot start now keep
 		// their labels but publish no file facts, so the app's own choice
 		// stays on Auto while a viewer can still pick them.
-		if !v.Auto && !played && i != admittedIdx && manualOnlyOffer(v, variant.Info) {
+		if !v.Auto && !played && i != admittedIdx && hidesManualOfferFacts(pr) && manualOnlyOffer(v, variant.Info) {
 			variant.Info = frontend.MediaInfo{Estimated: true, Duration: variant.Info.Duration}
 		}
 		m := buildMediaVariant(t, variant, stamp, s.variantMediaID(t, variant, ids))
@@ -896,6 +896,16 @@ func detailVariantContext(ctx context.Context, pr *Request) (context.Context, co
 		budget = min(budget, time.Until(pr.detailWaitUntil))
 	}
 	return context.WithTimeout(ctx, budget)
+}
+
+// hidesManualOfferFacts reports whether the client gets a manual-only offer
+// without file facts. Plex's HTML TV apps (Samsung, LG, VIDAA...) build
+// their playback settings from each Media's facts and streams and leave a
+// factless Media out of MediaVersion; Play then fails with "Unable to find
+// setting item: MediaVersion" before any decision request. They keep the
+// estimate, as they did through v0.3.34.
+func hidesManualOfferFacts(pr *Request) bool {
+	return !plexSmartTVClient(pr)
 }
 
 // manualOnlyOffer reports a version a Plex app must not choose by itself:

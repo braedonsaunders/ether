@@ -217,10 +217,11 @@ func (s *Server) slotMedia(ctx context.Context, pr *Request, t *frontend.Title, 
 		// Plex apps choose a Media on their own for the main Play action, by
 		// its file facts, and send it exactly like a Watch Version pick.
 		// Listed release choices and versions that cannot start now get the
-		// cold-slot shape until admission, on every app. Apple TV also treats
-		// offers above Auto's ceiling that way. Watch Version still has the
-		// label, position and stable ID.
-		manualOffer := !v.Auto && id != selected && ((appleTV && v.AboveProfileLimit) || manualOnlyOffer(v, v.Info))
+		// cold-slot shape until admission, except on the HTML TV apps (see
+		// hidesManualOfferFacts). Apple TV also treats offers above Auto's
+		// ceiling that way. Watch Version still has the label, position and
+		// stable ID.
+		manualOffer := !v.Auto && id != selected && ((appleTV && v.AboveProfileLimit) || (hidesManualOfferFacts(pr) && manualOnlyOffer(v, v.Info)))
 		if manualOffer {
 			v.Info = frontend.MediaInfo{Estimated: true, Duration: v.Info.Duration}
 		}
