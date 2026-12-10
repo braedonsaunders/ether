@@ -58,10 +58,12 @@ export function RuleRow({
   facetLibraryId,
   facetFields,
   libraryChoices,
+  collectionTitleRefs,
 }: {
   facetLibraryId?: number;
   facetFields?: Record<string, string>;
   libraryChoices?: LibraryChoice[];
+  collectionTitleRefs?: boolean;
   allowedFields?: RuleField[];
   /** Visibility rules add operators (is not set) and facet-backed studio/keyword. */
   metaFor?: (field: RuleField) => FieldMeta | undefined;
@@ -95,7 +97,16 @@ export function RuleRow({
   const fieldOptions = allowedFields
     ? allowedFields.flatMap((f) => {
         const m = metaFor?.(f) ?? fieldMeta(f);
-        return m ? [{ value: m.field, label: m.label, hint: m.hint, group: m.group }] : [];
+        return m
+          ? [
+              {
+                value: m.field,
+                label: m.label,
+                hint: collectionTitleRefs && f === "title" ? t("Search titles") : m.hint,
+                group: m.group,
+              },
+            ]
+          : [];
       })
     : FIELD_OPTIONS;
   return (
@@ -147,6 +158,7 @@ export function RuleRow({
               facetLibraryId={facetLibraryId}
               facetFields={facetFields}
               libraryChoices={libraryChoices}
+              collectionTitleRefs={collectionTitleRefs}
               rule={rule}
               meta={meta}
               onChange={onChange}
@@ -178,6 +190,7 @@ export function RuleRow({
               facetLibraryId={facetLibraryId}
               facetFields={facetFields}
               libraryChoices={libraryChoices}
+              collectionTitleRefs={collectionTitleRefs}
               rule={rule}
               meta={meta}
               onChange={onChange}
@@ -335,6 +348,7 @@ function ValueEditor({
   facetLibraryId,
   facetFields,
   libraryChoices,
+  collectionTitleRefs,
   rule,
   meta,
   onChange,
@@ -347,6 +361,7 @@ function ValueEditor({
   facetLibraryId?: number;
   facetFields?: Record<string, string>;
   libraryChoices?: LibraryChoice[];
+  collectionTitleRefs?: boolean;
   rule: Rule;
   meta: FieldMeta;
   onChange: (r: Rule) => void;
@@ -383,7 +398,8 @@ function ValueEditor({
     case "title":
       return (
         <TitleListPicker
-          type={facetType}
+          type={collectionTitleRefs && mediaType !== "mixed" ? mediaType : facetType}
+          useItemRef={collectionTitleRefs}
           value={pickedTitlesOf(rule)}
           ariaLabel={t("{label} search", { label })}
           onChange={(picked) =>

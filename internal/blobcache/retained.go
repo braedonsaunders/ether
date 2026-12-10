@@ -12,7 +12,7 @@ func (n *Namespace) PutRetained(ctx context.Context, key string, r io.Reader, si
 	if !n.cache.options.Unified || n.cache.options.Disabled || size <= 0 || key == "" {
 		return "", ErrTooLarge
 	}
-	return n.putUnified(ctx, key, r, size, "", "", true)
+	return n.putUnified(ctx, key, r, size, "", "", true, nil)
 }
 
 // RemoveRetained releases a retained object once its owner no longer refers to it.

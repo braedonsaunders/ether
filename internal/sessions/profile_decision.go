@@ -1341,6 +1341,13 @@ func (b *Broker) decideProfile(ps *core.PlaySession, req frontend.PlanRequest) (
 	if err == nil && d.Reason == "remux for failover safety: health unverified" && b.deps.Logger != nil {
 		b.deps.Logger.Debug(d.Reason, "session", ps.ID)
 	}
+	if err == nil && d.Kind != core.DecisionDirectPlay && !d.AudioCopy && androidMediaBrowser(req.Caps) {
+		for _, delivery := range []string{"hls", "http"} {
+			if fallback, ok := b.mediaBrowserFallback(ps, req.Caps, req.Intent.Options, req.Intent.AllowTranscoding, delivery); ok {
+				return fallback, nil
+			}
+		}
+	}
 	// A profile that lists no direct-play and no transcoding formats declares
 	// nothing about playback (Findroid's "Direct play all"); the ordinary
 	// capability decision stands.
@@ -1409,9 +1416,10 @@ func (b *Broker) decideProfile(ps *core.PlaySession, req frontend.PlanRequest) (
 	}
 	var encodeFallback *core.Decision
 	for _, candidate := range req.Caps.Profiles.Transcoding {
+		progressive := (req.Protocol == "jellyfin" || req.Protocol == "emby") && candidate.Delivery == "http"
 		reject(candidate.Delivery, "no output matches declared containers ["+strings.Join(candidate.Containers, ",")+"] video ["+strings.Join(candidate.VideoCodecs, ",")+"] audio ["+strings.Join(candidate.AudioCodecs, ",")+"] and profile constraints")
 		if (candidate.MediaType != "" && !strings.EqualFold(candidate.MediaType, "video")) ||
-			(!strings.EqualFold(candidate.Delivery, "hls") && !strings.EqualFold(candidate.Delivery, "dash")) {
+			(!progressive && !strings.EqualFold(candidate.Delivery, "hls") && !strings.EqualFold(candidate.Delivery, "dash")) {
 			continue
 		}
 		tryOutput := func(videoCodecs, audioCodecs []string) (core.Decision, bool) {
@@ -1433,6 +1441,17 @@ func (b *Broker) decideProfile(ps *core.PlaySession, req frontend.PlanRequest) (
 			}
 			opts := req.Intent.Options
 			opts.DirectPlay = false
+			if progressive {
+				opts.Protocol = core.ProtocolHTTP
+				switch {
+				case profileContains(candidate.Containers, transcode.ContainerFMP4):
+					opts.HTTPContainer = transcode.ContainerFMP4
+				case profileContains(candidate.Containers, transcode.ContainerMPEGTS):
+					opts.HTTPContainer = transcode.ContainerMPEGTS
+				default:
+					opts.HTTPContainer = transcode.ContainerMatroska
+				}
+			}
 			for _, condition := range candidate.Conditions {
 				limit, err := strconv.Atoi(condition.Value)
 				if err != nil || limit <= 0 || !strings.EqualFold(condition.Operator, "LessThanEqual") {
@@ -1601,6 +1620,14 @@ func (b *Broker) decideProfile(ps *core.PlaySession, req frontend.PlanRequest) (
 			b.profileDiagnostic(ProfileFallbackRemux)
 		}
 		return *encodeFallback, nil
+	}
+	for _, delivery := range []string{"hls", "http"} {
+		if fallback, ok := b.mediaBrowserFallback(ps, req.Caps, req.Intent.Options, req.Intent.AllowTranscoding, delivery); ok {
+			b.profileDiagnostic(ProfileFallbackTranscode)
+			return fallback, nil
+		} else if videoOff && decisionEncodesVideo(fallback, ps.Info) {
+			rejectedForVideoOff = true
+		}
 	}
 	b.profileDiagnostic(ProfileNoDelivery)
 	outErr := &frontend.NoCompatiblePathError{RejectedPaths: rejected}

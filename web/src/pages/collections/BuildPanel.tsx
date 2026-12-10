@@ -18,6 +18,7 @@ import { t, tn, tx } from "../../i18n";
 import { isPluginDescriptor, textOf, useRegistry } from "../../lib/extend";
 import {
   FIELDS,
+  fieldMeta,
   paramField,
   paramOptions,
   SORTS,
@@ -38,9 +39,11 @@ export type SpecUpdate = (patch: Partial<CollectionSpec>, coalesceKey?: string) 
 
 function FieldMenu({ onPick }: { onPick: (field: RuleField) => void }) {
   const [query, setQuery] = useState("");
+  const titleField = { ...fieldMeta("title")!, hint: t("Search titles") };
   const priority = ["rating", "votes", "popularity"];
   const fields = [
     ...priority.flatMap((key) => FIELDS.filter((field) => field.field === key)),
+    titleField,
     ...FIELDS.filter((field) => !priority.includes(field.field)),
   ].filter((field) => field.label.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase()));
   return (
@@ -276,7 +279,10 @@ export function BuildPanel({
           region={region}
           kidContext={kidContext}
           personRoles={personRoles}
-          allowedFields={inGroup ? ["rating", "votes"] : undefined}
+          allowedFields={
+            inGroup ? ["rating", "votes"] : ["title", ...FIELDS.map((field) => field.field)]
+          }
+          collectionTitleRefs
           onChange={onChange}
           onRemove={onRemove}
         />

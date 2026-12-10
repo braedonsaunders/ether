@@ -694,6 +694,18 @@ INSERT INTO plugin_items(
 			}
 		}
 
+		if isExisting || len(restored) != 0 {
+			changedPicks, err := refreshRepublishedPicks(ctx, tx, *it)
+			if err != nil {
+				return 0, fmt.Errorf("pluginitems: kind item %q chapters: %w", it.ID, err)
+			}
+			if changedPicks {
+				if err := s.refreshPickedPartPostings(ctx, tx, it.Ref); err != nil {
+					return 0, fmt.Errorf("pluginitems: kind item %q chapter postings: %w", it.ID, err)
+				}
+			}
+		}
+
 		// Replace indexed fields for this item. An existing item's rows are
 		// diffed against what is stored: a typical republish changes few or
 		// no indexed values, and rewriting every row churned five indexes

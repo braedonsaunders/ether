@@ -558,7 +558,7 @@ func (i *instance) finishPlayback(w http.ResponseWriter, r *http.Request, v *fro
 	}
 	versionReady := time.Now()
 	i.refreshInitialTrickplay(r.Context(), i.access(r, v), s.ID, ps)
-	ps.updatePlaybackReleaseName()
+	ps.updatePlaybackSource()
 	i.registerPlaySession(ps)
 	send(w, 200, p)
 	projectedAt := time.Now()
@@ -657,7 +657,7 @@ func (s *playSession) snapshot() object {
 }
 func (s *playSession) revisePlan() {
 	s.updateServerHandoff()
-	s.updatePlaybackReleaseName()
+	s.updatePlaybackSource()
 	s.revision++
 	s.plan["revision"] = s.revision
 	s.plan["sourceGeneration"] = s.source
@@ -666,15 +666,16 @@ func (s *playSession) revisePlan() {
 	s.updateBehindLive()
 }
 
-func (s *playSession) updatePlaybackReleaseName() {
+func (s *playSession) updatePlaybackSource() {
+	if s.active.sourceOrigin != "" {
+		s.plan["sourceOrigin"] = s.active.sourceOrigin
+	} else {
+		delete(s.plan, "sourceOrigin")
+	}
 	paths, _ := s.plan["paths"].([]object)
 	for _, path := range paths {
 		if path["id"] == s.plan["selectedPathId"] && s.active.releaseName != "" {
-			label, _ := s.plan["playingLabel"].(string)
-			if label == "" {
-				label, _ = formatVersionItem("", s.active.variant(), s.accessDevice.Language)["label"].(string)
-			}
-			path["releaseName"] = label
+			path["releaseName"] = s.active.releaseName
 		} else {
 			delete(path, "releaseName")
 		}
@@ -1225,6 +1226,7 @@ func (i *instance) command(w http.ResponseWriter, r *http.Request) {
 		}
 		if plan.DeliveryUnchanged {
 			s.active.handle, s.active.autoReason = plan.VersionHandle, plan.AutoSelectionReason
+			s.active.releaseName, s.active.sourceOrigin = plan.ReleaseName, plan.SourceOrigin
 			if i.refreshSwitchVersions(w, r, v, s) {
 				s.publish("plan")
 				send(w, 200, s.plan)
@@ -1316,7 +1318,6 @@ func (i *instance) command(w http.ResponseWriter, r *http.Request) {
 		s.active = active
 		delete(s.plan, "sourceFailure")
 		delete(s.plan, "replacementSourceId")
-		delete(s.plan, "sourceOrigin")
 		s.plan["paths"] = paths
 		delete(s.plan, "serverHandoff")
 		s.plan["selectedPathId"] = "primary"

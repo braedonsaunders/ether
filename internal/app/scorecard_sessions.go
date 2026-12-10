@@ -482,11 +482,11 @@ func (s scorecardSessionWrapper) StreamDecision(ctx context.Context, a frontend.
 	return core.Decision{}, core.ErrNotAvailable
 }
 
-func (s scorecardSessionWrapper) PlayingRelease(ctx context.Context, a frontend.SessionAccess, id string) (core.Release, core.MediaInfo, error) {
+func (s scorecardSessionWrapper) PlayingRelease(ctx context.Context, a frontend.SessionAccess, id string) (frontend.PlayingReleaseState, error) {
 	if reader, ok := s.embeddedScorecardSessions.(frontend.PlayingReleaseReader); ok {
 		return reader.PlayingRelease(ctx, a, id)
 	}
-	return core.Release{}, core.MediaInfo{}, core.ErrNotAvailable
+	return frontend.PlayingReleaseState{}, core.ErrNotAvailable
 }
 
 func (s scorecardSessionWrapper) AudioFallbackAvailable() bool {

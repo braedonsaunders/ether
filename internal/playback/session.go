@@ -271,8 +271,10 @@ type session struct {
 	choicePlayed          time.Duration   // guarded by mu
 	choiceRecorded        bool            // guarded by mu
 	exp                   experienceState // guarded by mu
+	playbackInfoRead      bool            // guarded by mu
 	stallObserved         int             // guarded by mu; timeline stalls evaluated against delivery
 	timelineEnabled       bool
+	firstMediaRequestSeen bool
 	timelineStalls        int
 	timelineDecided       bool
 	timelineDecision      core.DecisionKind
@@ -685,6 +687,7 @@ func (s *session) snapshot(now time.Time) *core.PlaySession {
 		ps.ViewOffset = &offset
 	}
 	ps.Watched, ps.PlayedTo = s.viewing.watched, s.viewing.reached
+	ps.PlaybackInfoRead = s.playbackInfoRead
 	if !s.caps.NoPlaybackTelemetry {
 		ps.Experience = s.exp.snapshot(now)
 	}

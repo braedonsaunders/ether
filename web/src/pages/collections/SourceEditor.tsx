@@ -50,7 +50,7 @@ export function SourceEditor({
   descriptor?: SourceDescriptor;
   descriptors: readonly SourceDescriptor[];
   unavailable?: string;
-  mediaType?: "movie" | "show";
+  mediaType?: string;
   label?: string;
   pickedSort?: string;
   onUsePickedOrder?: () => void;
@@ -167,7 +167,7 @@ function SourceBody({
   onChange: (s: Source) => void;
   region: string;
   label: string;
-  fixedMediaType?: "movie" | "show";
+  fixedMediaType?: string;
 }) {
   const set = (patch: Record<string, unknown>) => onChange({ ...source, ...patch } as Source);
   switch (descriptor?.meta?.editor) {
@@ -175,11 +175,16 @@ function SourceBody({
       return null;
     case "tmdbChart": {
       const all = paramOptions(paramField(descriptor, "list"));
-      const mediaType = fixedMediaType ?? (source.mediaType === "show" ? "show" : "movie");
+      const mediaType =
+        fixedMediaType === "movie" || fixedMediaType === "show"
+          ? fixedMediaType
+          : source.mediaType === "show"
+            ? "show"
+            : "movie";
       const lists = all.filter((l) => !l.media || l.media.includes(mediaType));
       return (
         <div className="flex flex-wrap items-center gap-2">
-          {!fixedMediaType ? (
+          {fixedMediaType !== "movie" && fixedMediaType !== "show" ? (
             <Segmented
               ariaLabel={t("{label} media", { label })}
               size="sm"
@@ -554,7 +559,7 @@ function HandPicked({
 }: {
   keys: string[];
   onChange: (k: string[]) => void;
-  mediaType?: "movie" | "show";
+  mediaType?: string;
 }) {
   const [known, setKnown] = useState<Record<string, TitleCard>>({});
   const move = (i: number, d: -1 | 1) => {
@@ -567,10 +572,12 @@ function HandPicked({
       <TitleSearch
         type={mediaType}
         showMediaType
+        useItemRef
         excludeKeys={new Set(keys)}
         onPick={(title) => {
-          setKnown((k) => ({ ...k, [title.key]: title }));
-          onChange([...keys, title.key]);
+          const id = title.itemRef || title.key;
+          setKnown((k) => ({ ...k, [id]: title }));
+          onChange([...keys, id]);
         }}
       />
       {keys.length === 0 ? (
@@ -633,7 +640,13 @@ function PickedRow({
     <div className="flex items-center gap-2 rounded-md border border-border-subtle bg-bg-subtle p-1.5">
       <DragHandle handle={handle} label={t("Reorder {name}", { name })} />
       <span className="w-5 text-right text-xs tabular-nums text-fg-subtle">{index + 1}</span>
-      <Artwork src={card?.poster} alt="" title="" className="h-12 w-8 shrink-0 rounded" />
+      <Artwork
+        src={card?.poster}
+        mediaClass={card?.mediaClass}
+        alt=""
+        title=""
+        className="h-12 w-8 shrink-0 rounded"
+      />
       <span className="min-w-0 flex-1">
         <span className="block truncate text-sm text-fg">{name}</span>
         {card ? (

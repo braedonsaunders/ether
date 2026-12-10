@@ -686,6 +686,17 @@ func New(ctx context.Context, opts Options) (_ *App, err error) {
 		if a.pluginsRT == nil || a.pluginsRT.pluginitems == nil {
 			return nil, fmt.Errorf("plugin items unavailable")
 		}
+		lib, err := a.libraries.Get(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		if lib.Source == core.LibraryCollection && lib.IsPluginBacked() {
+			kind, err := a.pluginsRT.pluginitems.GetKind(ctx, lib.PluginID, lib.KindKey)
+			if err != nil {
+				return nil, err
+			}
+			id = kind.LibraryID
+		}
 		return a.pluginsRT.pluginitems.CompilePolicy(ctx, id, specs, fallback)
 	}}); err != nil {
 		a.Close()

@@ -141,9 +141,7 @@ export function FromPlexDefaults({
           />
           <SettingsRow title={t("Downloads")} control={<Badge>{yesNo(d.allowSync)}</Badge>} />
           <p className="px-5 py-2 text-xs text-fg-muted">
-            {t(
-              "Label filters apply to the TMDB collection name only. Titles without a collection name are not hidden.",
-            )}
+            {t("Label filters match collection names from Ether and TMDB.")}
           </p>
         </>
       )}

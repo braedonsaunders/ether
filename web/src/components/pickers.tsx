@@ -659,6 +659,7 @@ export function TitleSearch({
   action,
   includeUnbrowsable,
   showMediaType,
+  useItemRef,
   placeholder = t("Search the catalogue…"),
   label,
   disabled,
@@ -671,6 +672,7 @@ export function TitleSearch({
   /** Include non-adult titles currently hidden by catalogue rules or release gates. */
   includeUnbrowsable?: boolean;
   showMediaType?: boolean;
+  useItemRef?: boolean;
   /** Accessible name for the search box. Defaults to "Search titles". */
   label?: string;
   placeholder?: string;
@@ -761,7 +763,9 @@ export function TitleSearch({
       {!loading && items.length ? (
         <ul className="max-h-72 space-y-1 overflow-auto" aria-label={t("Search results")}>
           {items.map((item) => {
-            const added = excludeKeys?.has(item.key);
+            const added =
+              excludeKeys?.has(item.key) ||
+              (useItemRef && !!item.itemRef && excludeKeys?.has(item.itemRef));
             return (
               <li key={item.key}>
                 <button
@@ -773,6 +777,7 @@ export function TitleSearch({
                 >
                   <Artwork
                     src={item.poster}
+                    mediaClass={item.mediaClass}
                     alt=""
                     title=""
                     className="h-12 w-8 shrink-0 rounded"
@@ -783,11 +788,12 @@ export function TitleSearch({
                       {showMediaType
                         ? [
                             titleSubtitle(item),
-                            item.type === "movie"
-                              ? t("Movie")
-                              : item.type !== "show"
-                                ? t("TV")
-                                : undefined,
+                            item.kindLabel ||
+                              (item.type === "movie"
+                                ? t("Movie")
+                                : item.type === "show"
+                                  ? t("TV")
+                                  : undefined),
                           ]
                             .filter(Boolean)
                             .join(" · ")
@@ -848,11 +854,13 @@ export function TitleListPicker({
   onChange,
   type,
   ariaLabel,
+  useItemRef,
 }: {
   value: PickedTitle[];
   onChange: (next: { key: string; title: string }[]) => void;
   type?: string;
   ariaLabel: string;
+  useItemRef?: boolean;
 }) {
   const excludeKeys = useMemo(() => new Set(value.map((v) => v.key)), [value]);
   const toNamed = (items: PickedTitle[]) =>
@@ -875,11 +883,14 @@ export function TitleListPicker({
           type={type || undefined}
           excludeKeys={excludeKeys}
           action="add"
+          useItemRef={useItemRef}
+          showMediaType={useItemRef}
           includeUnbrowsable
           label={ariaLabel}
           onPick={(picked) => {
-            if (excludeKeys.has(picked.key) || value.length >= MAX_RULE_TITLES) return;
-            onChange([...toNamed(value), { key: picked.key, title: picked.title }]);
+            const key = (useItemRef && picked.itemRef) || picked.key;
+            if (excludeKeys.has(key) || value.length >= MAX_RULE_TITLES) return;
+            onChange([...toNamed(value), { key, title: picked.title }]);
           }}
         />
       ) : null}

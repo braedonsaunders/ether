@@ -16,6 +16,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/clusterbus"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/faillog"
+	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -236,6 +237,7 @@ func sharedSnapshot(ps *core.PlaySession) string {
 		return ""
 	}
 	cp := *ps
+	cp.PlaybackSource = frontend.PlayingSourceDisplay(ps)
 	cp.Source = nil
 	if cp.Resolution != nil {
 		res := core.Resolution{Title: cp.Resolution.Title, Release: cp.Resolution.Release, ResolvedAt: cp.Resolution.ResolvedAt, AutoSelectionReason: cp.Resolution.AutoSelectionReason}

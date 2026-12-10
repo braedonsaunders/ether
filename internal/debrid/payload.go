@@ -95,6 +95,7 @@ type Payload struct {
 	PluginStream   bool                 `json:"pluginStream,omitempty"`
 	StreamProvider string               `json:"streamProvider,omitempty"`
 	Headers        map[string]string    `json:"headers,omitempty"`
+	DisplayOrigin  string               `json:"displayOrigin,omitempty"`
 	Origin         string               `json:"origin,omitempty"`
 	// Zip is set when the provider holds the torrent only as a server-side ZIP
 	// and Path/Size name a member inside that archive.

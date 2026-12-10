@@ -1,3 +1,4 @@
+import { checksumMismatchSummary } from "../../lib/quality-fallback";
 import type { ReactNode } from "react";
 import { Link } from "react-router-dom";
 import { getLocale, t, tn, tx } from "../../i18n";
@@ -159,7 +160,7 @@ export function decisionLabel(decision: string): string {
 
 /** The failed-start reason as recorded, or plain words when the viewer left. */
 export function failedReason(reason: string): string {
-  return reason || t("Left before the picture appeared");
+  return checksumMismatchSummary(reason) || reason || t("Left before the picture appeared");
 }
 
 /** Viewing time in hours. */

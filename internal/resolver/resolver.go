@@ -3213,6 +3213,9 @@ func (s *Service) rankCandidatesLocal(ctx context.Context, req core.ResolveReque
 }
 
 func (s *Service) rankCandidatesWith(ctx context.Context, req core.ResolveRequest, sreq core.SearchRequest, profile core.QualityProfile, results []core.Release, trace *Trace, pinID string, env rankEnv) ([]candidate, bool, error) {
+	if req.Title == nil {
+		return nil, false, core.ErrNotFound
+	}
 	policy, err := s.compileRules(profile.ReleaseRules)
 	if err != nil {
 		return nil, true, err
@@ -3273,6 +3276,9 @@ func (env *rankEnv) audio(profile core.QualityProfile, req core.ResolveRequest) 
 
 // rankWith is rankCandidates with its environment already prepared.
 func (s *Service) rankWith(ctx context.Context, env rankEnv, req core.ResolveRequest, sreq core.SearchRequest, profile core.QualityProfile, results []core.Release, trace *Trace, pinID string) ([]candidate, bool, error) {
+	if req.Title == nil {
+		return nil, false, core.ErrNotFound
+	}
 	sreq = s.withAnimeNames(sreq, req.Title)
 	results = routedReleases(ctx, results)
 	if !core.LocalResponse(ctx) {
@@ -3340,6 +3346,9 @@ func (s *Service) rankRejected(env rankEnv, key core.RatingKey, rel core.Release
 func (s *Service) rankPass(ctx context.Context, env rankEnv, req core.ResolveRequest, sreq core.SearchRequest, profile core.QualityProfile, results []core.Release, trace *Trace, pinID string) ([]candidate, bool, releaseTitleRejections, error) {
 	var titleRej releaseTitleRejections
 	t := req.Title
+	if t == nil {
+		return nil, false, titleRej, core.ErrNotFound
+	}
 	videoOff, remoteCap := s.transcodeSettingsFor(req.Client)
 	menu, _ := ctx.Value(versionMenuKey{}).(bool)
 	effectiveThreeD := releaseparse.EffectiveThreeDMode(profile.ThreeDMode, req.Client)
@@ -3813,8 +3822,14 @@ func (s *Service) rankPass(ctx context.Context, env rankEnv, req core.ResolveReq
 	}
 	if !inferAddonOrder && len(ordered) > 0 && core.IsAutoVersionSelector(req.Prefer) {
 		mode := rcfg.PreferDirectVersions
+		previous := ordered[0]
 		if !videoOff && !menu && playbackSearch(ctx) {
 			// Encoder capacity is checked against the measured primary at open.
+			// Audio conversion alone can break an otherwise playable tie.
+			if mode != "off" && pinID == "" && mobileAuto(req.Client) &&
+				(req.Client.Protocol == "jellyfin" || req.Client.Protocol == "emby") {
+				preferMobileAudioCopy(ordered)
+			}
 			mode = "off"
 		}
 		if videoOff && menu {
@@ -3823,7 +3838,6 @@ func (s *Service) rankPass(ctx context.Context, env rankEnv, req core.ResolveReq
 			// chosen preference weight to audio.
 			mode = "only"
 		}
-		previous := ordered[0]
 		ordered = rankDevicePlayback(ordered, mode, pinID, menu, trace, !videoOff && mobileAuto(req.Client))
 		if trace != nil && ordered[0].rel.ID != previous.rel.ID {
 			picked := ordered[0]

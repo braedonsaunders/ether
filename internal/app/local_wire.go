@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -13,6 +14,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/localmedia"
 	"github.com/braedonsaunders/ether/internal/localmedia/identify"
+	"github.com/braedonsaunders/ether/internal/tmdb"
 	"github.com/braedonsaunders/ether/internal/transcode"
 )
 
@@ -47,6 +49,7 @@ func (a *App) localRunner() *localmedia.Runner {
 		Searcher:        search,
 		EpisodeChecker:  search.EpisodeExists,
 		ArrForRoot:      a.localArrForRoot,
+		ResolveNFO:      a.resolveLocalNFO,
 		Materialize:     a.materializeLocalTitles,
 		Gate:            &localPlaybackGate{app: a},
 		ProbeFile:       a.probeLocalFile,
@@ -144,6 +147,32 @@ func (a *App) materializeLocalTitles(ctx context.Context, titles []localmedia.Ma
 	}
 }
 
+// resolveLocalNFO uses the same type-specific provider lookup as the old
+// plugin when an NFO has an IMDb or TVDB ID but no TMDB ID for browsing.
+func (a *App) resolveLocalNFO(ctx context.Context, ids identify.IDs, kind string) int64 {
+	if a.catalog == nil {
+		return 0
+	}
+	typ := core.TypeMovie
+	if kind == "episode" {
+		typ = core.TypeShow
+	}
+	ctx = tmdb.Background(ctx)
+	for _, id := range []localNFOID{
+		{provider: "imdb", id: ids.IMDB},
+		{provider: "tvdb", id: strconv.FormatInt(ids.TVDB, 10)},
+	} {
+		if id.id == "" || id.id == "0" {
+			continue
+		}
+		if title, err := a.catalog.ByExternalIDForType(ctx, id.provider, id.id, typ); err == nil &&
+			title != nil && title.IDs.TMDB > 0 && !title.Adult && title.ManualType == "" {
+			return title.IDs.TMDB
+		}
+	}
+	return 0
+}
+
 // localArrForRoot returns Arr-asserted identities for the files an
 // Arr manages under one local root, keyed by path relative to the
 // root. It reads the stored Arr snapshots (no Arr round trips) and
@@ -213,8 +242,11 @@ func (a *App) localArrForRoot(ctx context.Context, root localmedia.Root) (map[st
 					if !ok || rootRel == "" {
 						continue
 					}
-					out[rootRel] = info
-					return
+					normalized, err := localmedia.NormalizeRelPath(filepath.ToSlash(rootRel))
+					if err == nil {
+						out[normalized] = info
+						return
+					}
 				}
 			}
 			if row.Kind == "sonarr" {

@@ -267,8 +267,16 @@ type DecideOptions struct {
 // release. The indices are absolute stream indices, with -1 for no match.
 type AudioFallbackTracks struct{ Audio, Subtitle int }
 
+// PlaybackSourceDisplay carries safe labels when the open source cannot travel
+// with a session snapshot, such as across cluster nodes.
+type PlaybackSourceDisplay struct {
+	ReleaseName  string `json:"releaseName,omitempty"`
+	SourceOrigin string `json:"sourceOrigin,omitempty"`
+}
+
 type PlaySession struct {
-	AudioFallback *AudioFallbackTracks `json:"-"`
+	PlaybackSource *PlaybackSourceDisplay `json:"playbackSource,omitempty"`
+	AudioFallback  *AudioFallbackTracks   `json:"-"`
 
 	// OriginalRevision is the revision a replanned native file URL must name.
 	OriginalRevision string `json:"-"`
@@ -321,6 +329,9 @@ type PlaySession struct {
 	// ViewOffset is the client's last reported playhead in milliseconds.
 	// Nil means no timeline has arrived; source bytes do not imply progress.
 	ViewOffset *int64 `json:"viewOffset,omitempty"`
+	// PlaybackInfoRead is a file GET tied to a recent explicit PlaybackInfo
+	// request on the same binding. It is evidence of an attempt, not progress.
+	PlaybackInfoRead bool `json:"-"`
 	// Watched is how long the viewer watched this session, from its own
 	// timeline reports: the playhead's advance between reports while
 	// playing. PlayedTo is the furthest position it reported while playing

@@ -49,10 +49,11 @@ const (
 	classNumber                       // year, decade, rating, votes, popularity, runtime
 	classDate                         // released, addedAt, latestEpisode, latestSeasonPremiere
 	classBool                         // watched, inProgress (per user)
+	classTitle                        // catalogue RatingKey or plugin ItemRef
 )
 
 var ruleFields = map[string]fieldClass{
-	"genre": classTags, "country": classTags, "language": classTags, "contentRating": classTags,
+	"title": classTitle, "genre": classTags, "country": classTags, "language": classTags, "contentRating": classTags,
 	"keyword": classRefs, "person": classRefs, "studio": classRefs, "network": classRefs,
 	"collection": classRefs, "watchProvider": classRefs,
 	"year": classNumber, "decade": classNumber, "rating": classNumber, "votes": classNumber,
@@ -63,6 +64,7 @@ var ruleFields = map[string]fieldClass{
 
 var classOps = map[fieldClass]map[string]bool{
 	classTags:   {"is": true, "isNot": true, "in": true, "notIn": true},
+	classTitle:  {"is": true, "isNot": true, "in": true, "notIn": true},
 	classRefs:   {"is": true, "isNot": true, "in": true, "notIn": true},
 	classNumber: {"is": true, "isNot": true, "in": true, "notIn": true, "gte": true, "lte": true, "between": true},
 	classDate:   {"gte": true, "lte": true, "between": true, "within": true},
@@ -119,7 +121,11 @@ func Normalize(s *core.CollectionSpec) {
 			}
 		}
 	}
-	s.MediaType = core.NormalizeRuleMediaType(s.MediaType)
+	if canonical, ok := canonicalPluginMediaType(s.MediaType); ok {
+		s.MediaType = canonical
+	} else {
+		s.MediaType = core.NormalizeRuleMediaType(s.MediaType)
+	}
 	s.Name = strings.TrimSpace(s.Name)
 	s.Description = strings.TrimSpace(s.Description)
 	s.Folder = strings.TrimSpace(s.Folder)
@@ -144,14 +150,22 @@ func Normalize(s *core.CollectionSpec) {
 		s.MediaType = MediaShow
 	}
 	if len(s.ContentScope) > 0 {
-		s.ContentScope = slices.Clone(s.ContentScope)
-		slices.Sort(s.ContentScope)
-		s.ContentScope = slices.Compact(s.ContentScope)
+		cleaned := make([]string, 0, len(s.ContentScope))
+		for _, scope := range s.ContentScope {
+			scope = strings.TrimSpace(scope)
+			if canonical, ok := canonicalPluginMediaType(scope); ok {
+				cleaned = append(cleaned, canonical)
+			} else {
+				cleaned = append(cleaned, scope)
+			}
+		}
+		slices.Sort(cleaned)
+		s.ContentScope = slices.Compact(cleaned)
 		switch {
 		case slices.Contains(s.ContentScope, "all"):
 			s.ContentScope = []string{"all"}
 			s.MediaType = MediaMixed
-		case len(s.ContentScope) == 1 && (s.ContentScope[0] == MediaMovie || s.ContentScope[0] == MediaShow):
+		case len(s.ContentScope) == 1 && (s.ContentScope[0] == MediaMovie || s.ContentScope[0] == MediaShow || isPluginMediaType(s.ContentScope[0])):
 			s.MediaType = s.ContentScope[0]
 		case !s.HasLibraryScope():
 			s.MediaType = MediaMixed
@@ -205,7 +219,7 @@ func Validate(s *core.CollectionSpec) error { return validateWith(defaultKinds, 
 func validateWith(reg *KindRegistry, s *core.CollectionSpec, allowMissing map[string]bool) error {
 	ve := &ValidationError{}
 	for _, scope := range s.ContentScope {
-		if scope == "all" || scope == MediaMovie || scope == MediaShow {
+		if scope == "all" || scope == MediaMovie || scope == MediaShow || isPluginMediaType(scope) {
 			continue
 		}
 		if _, ok := core.ParseCollectionLibraryScope(scope); !ok {
@@ -250,7 +264,9 @@ func validateWith(reg *KindRegistry, s *core.CollectionSpec, allowMissing map[st
 	switch s.MediaType {
 	case MediaMovie, MediaShow, MediaMixed:
 	default:
-		ve.add("mediaType", `must be "movie", "show" or "mixed"`)
+		if !isPluginMediaType(s.MediaType) {
+			ve.add("mediaType", `must be "movie", "show", "mixed" or a registered content kind`)
+		}
 	}
 	if len(s.Sources) > 25 {
 		ve.add("sources", "at most 25 sources")

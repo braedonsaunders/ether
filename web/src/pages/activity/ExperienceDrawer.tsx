@@ -9,6 +9,7 @@ import { getLocale, t, tn } from "../../i18n";
 import { apiFetch } from "../../lib/api";
 import { qualityFallback } from "../../lib/quality-fallback";
 import { relativeTime } from "../../lib/format";
+import { playbackOriginLabel } from "../../lib/health";
 import { useAsync } from "../../lib/hooks";
 import {
   BUFFER_GOOD_PER_HOUR,
@@ -366,7 +367,7 @@ function PlayRow({ p }: { p: ExperiencePlay }) {
         {decision ? (
           <Badge variant={p.decision === "transcode" ? "warning" : "secondary"}>{decision}</Badge>
         ) : null}
-        {p.origin ? <Badge variant="secondary">{p.origin}</Badge> : null}
+        {p.origin ? <Badge variant="secondary">{playbackOriginLabel(p.origin)}</Badge> : null}
         {p.remote ? (
           <span className="inline-flex items-center gap-0.5">
             <MapPin size={11} /> {t("Away")}

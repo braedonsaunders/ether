@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"runtime/debug"
 	"slices"
 	"strconv"
 	"strings"
@@ -249,6 +250,7 @@ func discoveryIdentity(rel core.Release) string {
 }
 
 func (p *searchPreparation) arrived(batch []core.Release) {
+	defer p.recoverSearchPanic("rank arriving sources", nil)
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.disabled || p.ctx.Err() != nil {
@@ -687,7 +689,9 @@ func (p *searchPreparation) foregroundLeadEligible(c candidate, audio *core.Audi
 }
 
 func (p *searchPreparation) searchPlaybackSources(ctx context.Context, indexer core.StreamingIndexer, req core.SearchRequest, arrived func([]core.Release)) ([]core.Release, bool, error) {
-	if !playbackSearch(p.ctx) || !core.IsAutoVersionSelector(p.req.Prefer) {
+	// Offer discovery applies its own eligibility check as rows arrive.
+	// A normal playable release must not cut off an alternate query for a disc.
+	if p.offerReady != nil || !playbackSearch(p.ctx) || !core.IsAutoVersionSelector(p.req.Prefer) {
 		r, err := indexer.SearchWith(ctx, req, arrived)
 		return r, false, err
 	}
@@ -697,6 +701,7 @@ func (p *searchPreparation) searchPlaybackSources(ctx context.Context, indexer c
 		rankCtx = context.WithValue(rankCtx, usenetRoutingKey{}, route)
 	}
 	usable := func(rows []core.Release) bool {
+		defer p.recoverSearchPanic("rank source for fallback", nil)
 		rows = p.svc.normalizeSearchResults(req, p.svc.stripNativeLocalFiles(rows))
 		ranked, _, err := p.svc.rankCandidatesLocal(rankCtx, p.req, req, p.profile, rows, nil, "", false)
 		return err == nil && slices.ContainsFunc(ranked, func(c candidate) bool {
@@ -715,8 +720,19 @@ func (p *searchPreparation) searchPlaybackSources(ctx context.Context, indexer c
 	return results, found(), err
 }
 
+// Source callbacks can run on indexer goroutines, outside the search worker.
+func (p *searchPreparation) recoverSearchPanic(operation string, report func(error)) {
+	if value := recover(); value != nil {
+		p.svc.logger().Error("resolver search panic", "operation", operation, "title", p.search.ArrTitleKey, "panic", value, "stack", string(debug.Stack()))
+		if report != nil {
+			report(core.ErrNotAvailable)
+		}
+	}
+}
+
 func (p *searchPreparation) searchLive(ctx context.Context, indexer core.StreamingIndexer, req core.SearchRequest, ls *liveSearch) ([]core.Release, bool, error) {
 	onArrived := func(batch []core.Release) {
+		defer p.recoverSearchPanic("publish arriving sources", nil)
 		batch = p.svc.stripNativeLocalFiles(batch)
 		if len(batch) == 0 {
 			return
@@ -759,28 +775,37 @@ func (p *searchPreparation) searchLive(ctx context.Context, indexer core.Streami
 		defer p.svc.bgWG.Done()
 		defer cancel()
 		defer p.svc.finishLiveSearch(ls, nil)
+		sent := false
+		defer p.recoverSearchPanic("progressive search", func(err error) {
+			if !sent {
+				done <- answer{err: err}
+			}
+		})
 		r, cutoff, e := p.searchPlaybackSources(searchCtx, indexer, req, onArrived)
 		r = p.svc.stripNativeLocalFiles(filterOutPlaceholders(r))
 		var norm []core.Release
 		if e == nil && searchCtx.Err() == nil && !ls.isCanceled() {
 			norm = p.svc.normalizeSearchResults(req, r)
 		}
-		publishMu.Lock()
-		if e == nil && searchCtx.Err() == nil && !ls.isCanceled() {
-			incomplete, gapUntil := p.svc.searchCoverage(coverage, norm)
-			scope := ""
-			if incomplete && cutoff {
-				scope = p.shareKey
+		func() {
+			publishMu.Lock()
+			defer publishMu.Unlock()
+			if e == nil && searchCtx.Err() == nil && !ls.isCanceled() {
+				incomplete, gapUntil := p.svc.searchCoverage(coverage, norm)
+				scope := ""
+				if incomplete && cutoff {
+					scope = p.shareKey
+				}
+				p.svc.publishSearchAnswer(ctx, ls, searchCacheEntry{
+					req: req, results: norm, private: core.PrivateHashesFrom(searchCtx).Hashes(),
+					incomplete: incomplete, incompleteScope: scope, gapUntil: gapUntil,
+				})
 			}
-			p.svc.publishSearchAnswer(ctx, ls, searchCacheEntry{
-				req: req, results: norm, private: core.PrivateHashesFrom(searchCtx).Hashes(),
-				incomplete: incomplete, incompleteScope: scope, gapUntil: gapUntil,
-			})
-		}
-		finished = true
-		publishMu.Unlock()
+			finished = true
+		}()
 		p.svc.finishLiveSearch(ls, norm)
 		done <- answer{r, e}
+		sent = true
 		p.noteSourceAnswers(searchCtx, round, req, norm, cutoff)
 	}()
 	ticker := time.NewTicker(25 * time.Millisecond)
@@ -863,6 +888,9 @@ func (p *searchPreparation) searchShared(ctx context.Context, indexer core.Index
 		defer p.svc.bgWG.Done()
 		defer cancel()
 		defer p.svc.finishLiveSearch(ls, nil)
+		defer p.recoverSearchPanic("shared search", func(err error) {
+			done <- answer{err: err}
+		})
 		r, e := indexer.Search(searchCtx, req)
 		r = p.svc.stripNativeLocalFiles(filterOutPlaceholders(r))
 		var norm []core.Release

@@ -407,15 +407,31 @@ func (t *ownedTimeline) startWaitRemaining() time.Duration {
 	return 0
 }
 
-func (t *ownedTimeline) projectedTargetLocked() time.Duration {
-	// The target covers the source's own target and every segment already in
-	// hand (Apple rule 7.7: no segment may exceed it). RFC 8216 compares
-	// rounded EXTINF durations with the target.
-	secs := max(math.Ceil(t.targetFloor.Seconds()-0.001), 1)
-	for _, s := range t.pending {
-		secs = max(secs, math.Round(s.dur.Seconds()))
+// segmentHLSTarget accounts for the playlist's millisecond precision before
+// rounding to whole seconds. For example, 3.4996 prints as 3.500 and needs a target of 4.
+func segmentHLSTarget(d time.Duration) time.Duration {
+	return d.Round(time.Millisecond).Round(time.Second)
+}
+
+// fitRelayCut reserves the opening floor under the publication lock. The
+// timeline may publish its existing cuts before the accepted cut is queued.
+func (t *ownedTimeline) fitRelayCut(d, cadence time.Duration) (time.Duration, bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	required := segmentHLSTarget(d)
+	if t.target == 0 {
+		t.targetFloor = max(t.targetFloor, required, segmentHLSTarget(cadence))
+		return 0, true
 	}
-	return time.Duration(secs) * time.Second
+	return t.target, required <= t.target
+}
+
+func (t *ownedTimeline) projectedTargetLocked() time.Duration {
+	target := time.Duration(max(math.Ceil(t.targetFloor.Seconds()-0.001), 1)) * time.Second
+	for _, s := range t.pending {
+		target = max(target, segmentHLSTarget(s.dur))
+	}
+	return target
 }
 
 func (t *ownedTimeline) startWaitLocked() time.Duration {
@@ -984,7 +1000,7 @@ func (t *ownedTimeline) warmSlate() {
 
 func (t *ownedTimeline) publishSlateLocked() bool {
 	clip := t.slates(t.slateProfileLocked())
-	if clip == nil || clip.dur <= 0 {
+	if clip == nil || clip.dur <= 0 || segmentHLSTarget(clip.dur) > t.target {
 		return false
 	}
 	seg := &ownedSegment{dur: clip.dur, ext: clip.ext, slate: true, origin: "slate"}

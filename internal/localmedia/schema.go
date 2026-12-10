@@ -21,6 +21,12 @@ import (
 // needs-a-look and personal pages sorted every queued or personal
 // row to render their first page, so those pages' database time grew
 // with the library.
+const (
+	personalFilterSchemaVersion    = 8
+	personalSearchSchemaVersion    = 9
+	personalSecondarySchemaVersion = 10
+)
+
 func init() {
 	store.RegisterAfter("localmedia", "libraries", "state", "favorites")
 	store.Register("localmedia", 1, schemaSQLite)
@@ -47,7 +53,7 @@ CREATE TABLE local_import_state (
 	store.Register("localmedia", 4, schemaV4SQLite)
 	store.RegisterDialect("localmedia", 4, store.Postgres, schemaV4Postgres)
 	store.Register("localmedia", 5, personalIndexMigration(store.SQLite))
-	store.RegisterRestore("localmedia_personal_index", restorePersonalIndex, personalEntriesTable, personalCountsTable, personalRankRows, personalRankCounts, personalRankWatch)
+	store.RegisterRestore("localmedia_personal_index", restorePersonalIndex, personalEntriesTable, personalCountsTable, personalRankRows, personalRankCounts, personalRankWatch, personalRankFavorite)
 	store.RegisterDialect("localmedia", 5, store.Postgres, personalIndexMigration(store.Postgres))
 	store.Register("localmedia", 6, "SELECT 1;")
 	store.RegisterSQLiteApply("localmedia", 6, func(ctx context.Context, tx *sql.Tx) error {
@@ -63,6 +69,53 @@ CREATE INDEX local_files_runtime_review ON local_files(root_id, id)
 `
 	store.Register("localmedia", 7, v7)
 	store.RegisterDialect("localmedia", 7, store.Postgres, v7)
+
+	store.Register("localmedia", personalFilterSchemaVersion, "SELECT 1;")
+	store.RegisterSQLiteApply("localmedia", personalFilterSchemaVersion, func(ctx context.Context, tx *sql.Tx) error {
+		return migratePersonalRankFilters(ctx, tx, store.SQLite)
+	})
+	store.RegisterPostgresApply("localmedia", personalFilterSchemaVersion, func(ctx context.Context, tx *sql.Tx) error {
+		return migratePersonalRankFilters(ctx, tx, store.Postgres)
+	})
+	store.Register("localmedia", personalSearchSchemaVersion, "SELECT 1;")
+	store.RegisterSQLiteApply("localmedia", personalSearchSchemaVersion, func(ctx context.Context, tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, personalSearchMigration(store.SQLite)); err != nil {
+			return err
+		}
+		return BackfillPersonalSearch(ctx, tx)
+	})
+	store.RegisterPostgresApply("localmedia", personalSearchSchemaVersion, func(ctx context.Context, tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, personalSearchMigration(store.Postgres)); err != nil {
+			return err
+		}
+		return BackfillPersonalSearch(ctx, tx)
+	})
+	store.RegisterRestore("localmedia_personal_search", func(context.Context, *sql.Tx) (func(context.Context, *sql.Tx) error, error) {
+		return func(ctx context.Context, tx *sql.Tx) error {
+			if store.RestoreSourceVersion(ctx, "localmedia") < personalSearchSchemaVersion {
+				return BackfillPersonalSearch(ctx, tx)
+			}
+			return nil
+		}, nil
+	}, personalSearchTable)
+
+	store.Register("localmedia", personalSecondarySchemaVersion, "SELECT 1;")
+	store.RegisterSQLiteApply("localmedia", personalSecondarySchemaVersion, func(ctx context.Context, tx *sql.Tx) error {
+		return migrateSecondaryRanks(ctx, tx, store.SQLite)
+	})
+	store.RegisterPostgresApply("localmedia", personalSecondarySchemaVersion, func(ctx context.Context, tx *sql.Tx) error {
+		return migrateSecondaryRanks(ctx, tx, store.Postgres)
+	})
+	store.RegisterRestore("localmedia_secondary_ranks", func(context.Context, *sql.Tx) (func(context.Context, *sql.Tx) error, error) {
+		return func(ctx context.Context, tx *sql.Tx) error {
+			if store.RestoreSourceVersion(ctx, "localmedia") < personalSecondarySchemaVersion {
+				return rebuildSecondaryRanks(ctx, tx, store.RestoreDialect(ctx))
+			}
+			return nil
+		}, nil
+	})
+	store.Register("localmedia", 11, personalScanRankMigration())
+	store.RegisterDialect("localmedia", 11, store.Postgres, "SELECT 1;")
 }
 
 const schemaV2 = `

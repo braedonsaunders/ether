@@ -12,6 +12,7 @@ import (
 	"hash/crc32"
 	"io"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -23,7 +24,10 @@ import (
 var (
 	// ErrDigestMismatch is returned when served bytes do not match a digest
 	// or expected size the plugin declared on the source.
-	ErrDigestMismatch = errors.New("kindstream: bytes do not match the declared digest")
+	ErrDigestMismatch = errors.New("kindstream: file verification failed")
+
+	// NoMatchingDumpMessage is the owner-facing reason recorded for a digest mismatch.
+	NoMatchingDumpMessage = "The file matched none of the copies listed by the plugin"
 
 	// ErrPluginAnswer marks an open failure that points at the plugin's own
 	// answer — a missing archive member, an out-of-range member index, a
@@ -44,14 +48,36 @@ const (
 
 // expectedDigests is the set of checks a PlayableSource declares.
 type expectedDigests struct {
-	sha256          string
-	sha1            string
-	crc32           string
+	sha256          []string
+	sha1            []string
+	crc32           []string
 	size            int64
 	sizeApproximate bool
 }
 
-func digestsOf(src core.PlayableSource) expectedDigests {
+func digestsOf(src core.PlayableSource) (expectedDigests, error) {
+	sha256s, err := digestSet("SHA-256", src.SHA256, src.SHA256s, sha256.Size)
+	if err != nil {
+		return expectedDigests{}, err
+	}
+	sha1s, err := digestSet("SHA-1", src.SHA1, src.SHA1s, sha1.Size)
+	if err != nil {
+		return expectedDigests{}, err
+	}
+	// Keep accepting the legacy scalar CRC32 syntax (short or prefixed).
+	crc := strings.ToLower(strings.TrimSpace(src.CRC32))
+	if crc != "" {
+		value, err := strconv.ParseUint(strings.TrimPrefix(crc, "0x"), 16, 32)
+		if err != nil {
+			return expectedDigests{}, fmt.Errorf("CRC32 must be hexadecimal: %w", ErrPluginAnswer)
+		}
+		crc = fmt.Sprintf("%08x", value)
+	}
+	crc32s, err := digestSet("CRC32", crc, src.CRC32s, crc32.Size)
+	if err != nil {
+		return expectedDigests{}, err
+	}
+
 	approx := src.SizeApproximate
 	if !approx && src.Size > 0 && src.Release != nil && src.Release.Candidate != nil {
 		if f, ok := selectedCandidateFile(src.Release); ok && f.SizeApproximate && f.Size == src.Size {
@@ -67,12 +93,36 @@ func digestsOf(src core.PlayableSource) expectedDigests {
 		size = 0
 	}
 	return expectedDigests{
-		sha256:          strings.ToLower(strings.TrimSpace(src.SHA256)),
-		sha1:            strings.ToLower(strings.TrimSpace(src.SHA1)),
-		crc32:           strings.ToLower(strings.TrimSpace(src.CRC32)),
+		sha256:          sha256s,
+		sha1:            sha1s,
+		crc32:           crc32s,
 		size:            size,
 		sizeApproximate: approx,
+	}, nil
+}
+
+func digestSet(kind, scalar string, list []string, size int) ([]string, error) {
+	const maxDigests = 64
+	if len(list) > maxDigests {
+		return nil, fmt.Errorf("%s accepts up to %d checksums: %w", kind, maxDigests, ErrPluginAnswer)
 	}
+	values := make([]string, 0, len(list)+1)
+	if scalar = strings.TrimSpace(scalar); scalar != "" {
+		values = append(values, scalar)
+	}
+	values = append(values, list...)
+	for i, value := range values {
+		value = strings.TrimSpace(value)
+		if len(value) != 2*size {
+			return nil, fmt.Errorf("%s checksums must have %d hex digits: %w", kind, 2*size, ErrPluginAnswer)
+		}
+		if _, err := hex.DecodeString(value); err != nil {
+			return nil, fmt.Errorf("%s checksums must have %d hex digits: %w", kind, 2*size, ErrPluginAnswer)
+		}
+		values[i] = strings.ToLower(value)
+	}
+	slices.Sort(values)
+	return slices.Compact(values), nil
 }
 
 func selectedCandidateFile(rel *core.ReleaseHint) (core.ReleaseFile, bool) {
@@ -113,7 +163,7 @@ func selectedCandidateFile(rel *core.ReleaseHint) (core.ReleaseFile, bool) {
 	return core.ReleaseFile{}, false
 }
 
-func (d expectedDigests) hasHash() bool  { return d.sha256 != "" || d.sha1 != "" || d.crc32 != "" }
+func (d expectedDigests) hasHash() bool  { return len(d.sha256)+len(d.sha1)+len(d.crc32) > 0 }
 func (d expectedDigests) hasCheck() bool { return d.hasHash() || d.size > 0 }
 
 // cacheKey binds a cache hit to the same verification contract as the writer.
@@ -121,7 +171,7 @@ func (d expectedDigests) cacheKey(key string) string {
 	if !d.hasCheck() {
 		return key
 	}
-	sum := sha256.Sum256(fmt.Appendf(nil, "%q|%q|%q|%q|%d|%t", key, d.sha256, d.sha1, d.crc32, d.size, d.sizeApproximate))
+	sum := sha256.Sum256(fmt.Appendf(nil, "%q|%q|%q|%q|%d|%t", key, strings.Join(d.sha256, ","), strings.Join(d.sha1, ","), strings.Join(d.crc32, ","), d.size, d.sizeApproximate))
 	return "verified-" + hex.EncodeToString(sum[:])
 }
 
@@ -159,48 +209,64 @@ func (d expectedDigests) checkSize(got int64) error {
 	return nil
 }
 
+func checkDigest(kind, got string, allowed []string) error {
+	if len(allowed) > 0 && !slices.Contains(allowed, got) {
+		return fmt.Errorf("%s (%s): %w: %w", NoMatchingDumpMessage, kind, ErrDigestMismatch, ErrPluginAnswer)
+	}
+	return nil
+}
+
 func (d expectedDigests) hashers() (writers []io.Writer, finish func() error) {
-	var h256, h1 hash.Hash
-	var hcrc hash.Hash32
-	if d.sha256 != "" {
+	var h256, h1, hcrc hash.Hash
+	if len(d.sha256) > 0 {
 		h256 = sha256.New()
 		writers = append(writers, h256)
 	}
-	if d.sha1 != "" {
+	if len(d.sha1) > 0 {
 		h1 = sha1.New()
 		writers = append(writers, h1)
 	}
-	if d.crc32 != "" {
+	if len(d.crc32) > 0 {
 		hcrc = crc32.NewIEEE()
 		writers = append(writers, hcrc)
 	}
 	finish = func() error {
-		if h256 != nil {
-			if got := hex.EncodeToString(h256.Sum(nil)); got != d.sha256 {
-				return fmt.Errorf("%w: sha256 %s, want %s: %w", ErrDigestMismatch, got, d.sha256, ErrPluginAnswer)
-			}
-		}
-		if h1 != nil {
-			if got := hex.EncodeToString(h1.Sum(nil)); got != d.sha1 {
-				return fmt.Errorf("%w: sha1 %s, want %s: %w", ErrDigestMismatch, got, d.sha1, ErrPluginAnswer)
-			}
-		}
-		if hcrc != nil {
-			want, err := strconv.ParseUint(strings.TrimPrefix(d.crc32, "0x"), 16, 32)
-			if err != nil {
-				return fmt.Errorf("%w: declared crc32 %q is not hex: %w", ErrDigestMismatch, d.crc32, ErrPluginAnswer)
-			}
-			if got := hcrc.Sum32(); uint64(got) != want {
-				return fmt.Errorf("%w: crc32 %08x, want %08x: %w", ErrDigestMismatch, got, want, ErrPluginAnswer)
-			}
-		}
-		return nil
+		return d.checkHashes(hashHex(h256), hashHex(h1), hashHex(hcrc))
 	}
 	return writers, finish
 }
 
-// verifyReaderAt hashes a whole ByteSource sequentially and compares every
-// declared digest.
+func hashHex(h hash.Hash) string {
+	if h == nil {
+		return ""
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func (d expectedDigests) checkHashes(sha256, sha1, crc32 string) error {
+	if err := checkDigest("SHA-256", sha256, d.sha256); err != nil {
+		return err
+	}
+	if err := checkDigest("SHA-1", sha1, d.sha1); err != nil {
+		return err
+	}
+	return checkDigest("CRC32", crc32, d.crc32)
+}
+
+func (d expectedDigests) put(ctx context.Context, cache *blobcache.Namespace, key string, r io.Reader, size int64, mime string) (blobcache.Ref, error) {
+	if !d.hasCheck() {
+		return cache.PutWithExpectedSHA256(ctx, key, r, size, "", mime)
+	}
+	return cache.PutVerified(ctx, key, r, size, mime, func(stat blobcache.Stat) error {
+		if err := d.checkSize(stat.Size); err != nil {
+			return err
+		}
+		return d.checkHashes(stat.SHA256, stat.SHA1, stat.CRC32)
+	})
+}
+
+// verifyReaderAt hashes a whole ByteSource sequentially and checks the accepted
+// values for each declared kind.
 func (d expectedDigests) verifyReaderAt(r io.ReaderAt, size int64) error {
 	if err := d.checkSize(size); err != nil {
 		return err
@@ -213,18 +279,6 @@ func (d expectedDigests) verifyReaderAt(r io.ReaderAt, size int64) error {
 	if _, err := io.CopyBuffer(io.MultiWriter(writers...), sr, make([]byte, 256<<10)); err != nil {
 		return err
 	}
-	return finish()
-}
-
-func (d expectedDigests) verifyBytes(b []byte) error {
-	if err := d.checkSize(int64(len(b))); err != nil {
-		return err
-	}
-	if !d.hasHash() {
-		return nil
-	}
-	writers, finish := d.hashers()
-	_, _ = io.MultiWriter(writers...).Write(b)
 	return finish()
 }
 
@@ -413,7 +467,7 @@ func applyDigests(ctx context.Context, bs ByteSource, d expectedDigests, maxByte
 		cacheKey = d.cacheKey(cacheKey)
 		ref, err := deps.Cache.SingleFlightPut(ctx, cacheKey, func(ctx context.Context) (blobcache.Ref, error) {
 			sr := io.NewSectionReader(digestReaderAt{bs, ctx}, 0, size)
-			ref, err := deps.Cache.PutWithExpectedSHA256(ctx, cacheKey, newDigestVerifyReader(sr, d), size, d.sha256, mime)
+			ref, err := d.put(ctx, deps.Cache, cacheKey, sr, size, mime)
 			if err != nil {
 				if errors.Is(err, blobcache.ErrTooLarge) {
 					return "", fmt.Errorf("%w: %v", ErrSizeLimitExceeded, err)
@@ -434,16 +488,13 @@ func applyDigests(ctx context.Context, bs ByteSource, d expectedDigests, maxByte
 		return &renamedByteSource{ByteSource: cached, name: name, mime: mime}, nil
 	}
 	sr := io.NewSectionReader(digestReaderAt{bs, ctx}, 0, size)
-	data, err := io.ReadAll(sr)
+	data, err := io.ReadAll(newDigestVerifyReader(sr, d))
 	_ = bs.Close()
 	if err != nil {
 		return nil, err
 	}
 	if int64(len(data)) != size {
 		return nil, io.ErrUnexpectedEOF
-	}
-	if err := d.verifyBytes(data); err != nil {
-		return nil, err
 	}
 	return &bytesByteSource{r: bytes.NewReader(data), size: int64(len(data)), name: name, mime: mime}, nil
 }

@@ -78,7 +78,7 @@ func TestRankedHomeArtwork(t *testing.T) {
 						if scope {
 							scoped := f.srv.placeholderMetadata(context.Background(), pr, &title, ck)
 							items := []model.Metadata{scoped}
-							rankedMetadata(items)
+							rankedMetadataOffset(items, 0)
 							item = items[0]
 						}
 						for _, img := range item.Image {
@@ -267,5 +267,21 @@ func TestRankedClientDisplayImageInvariant(t *testing.T) {
 	}
 	if iosRaster.Bounds().Dx() <= iosRaster.Bounds().Dy() {
 		t.Fatalf("Plex for iOS ranked coverArt dimensions = %v, want wide", iosRaster.Bounds())
+	}
+}
+
+func TestRankedMixedHubUsesBothCardTypes(t *testing.T) {
+	items := []model.Metadata{{Type: "show", RatingKey: "1", Thumb: "/show"}, {Type: "movie", RatingKey: "2", Thumb: "/movie"}}
+	rows := stableHomeHubs(nil, []model.Hub{{Type: "mixed", HubIdentifier: "chart", RankedTop10: true, Metadata: items}})
+	got := rows[0]
+	if !strings.Contains(got.Metadata[0].Thumb, "ranked=1") || !strings.Contains(got.Metadata[1].Thumb, "ranked=2") {
+		t.Fatal(got.Metadata)
+	}
+	styles := got.Meta.DisplayImage
+	if len(styles) != 2 || styles[0].Type != "show" || styles[1].Type != "movie" {
+		t.Fatal(styles)
+	}
+	if items[0].Thumb != "/show" || items[1].Thumb != "/movie" {
+		t.Fatal("ranked variants replaced canonical artwork")
 	}
 }

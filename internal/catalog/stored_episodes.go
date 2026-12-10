@@ -87,8 +87,8 @@ func emptyStoredChildPage(q core.BrowseQuery) core.Page {
 	return page
 }
 
-func storedBrowseUncacheable(f core.Filter) bool {
-	return filterHasViewerState(f) || hasCollectionMembers(f)
+func (c *Catalog) storedBrowseUncacheable(f core.Filter) bool {
+	return filterHasViewerState(f) || hasCollectionMembers(f) || c.hasLiveCollectionLabels(f)
 }
 
 func hasCollectionMembers(f core.Filter) bool {
@@ -523,7 +523,7 @@ func (c *Catalog) CountStoredEpisodes(ctx context.Context, show core.Filter) (in
 	if err != nil {
 		return 0, err
 	}
-	uncacheable := storedBrowseUncacheable(show)
+	uncacheable := c.storedBrowseUncacheable(show)
 	ckey := "stored-episodes:" + browseFilterKey(c.policyKeyFilter(show)) + c.consoleGateKey(show)
 	gen, minute := c.writeGen.Load(), c.minuteBucket()
 	c.cacheMu.RLock()
@@ -619,7 +619,7 @@ func (c *Catalog) BrowseStoredEpisodes(ctx context.Context, q core.BrowseQuery) 
 	}
 	offset := max(q.Offset, 0)
 	gen, minBucket := c.writeGen.Load(), c.minuteBucket()
-	uncacheable := storedBrowseUncacheable(q.Filter)
+	uncacheable := c.storedBrowseUncacheable(q.Filter)
 	ckey := "ep:" + browseFilterKey(c.policyKeyFilter(q.Filter)) + c.consoleGateKey(q.Filter)
 	bkey := fmt.Sprintf("%s|%s|%v|%v|%d|%d|%v", ckey, q.Sort, q.Desc, q.SecondarySorts, offset, limit, q.NoTotal)
 	if q.ListDisplayFacts {
@@ -978,7 +978,7 @@ func (c *Catalog) CountStoredSeasons(ctx context.Context, show core.Filter) (int
 		return 0, err
 	}
 	scoped := storedShowScoped(show)
-	uncacheable := show.Group != nil || storedBrowseUncacheable(show)
+	uncacheable := show.Group != nil || c.storedBrowseUncacheable(show)
 	ckey := "stored-seasons:" + browseFilterKey(c.policyKeyFilter(show)) + c.consoleGateKey(show)
 	gen, minute := c.writeGen.Load(), c.minuteBucket()
 	c.cacheMu.RLock()
@@ -1079,7 +1079,7 @@ func (c *Catalog) BrowseStoredSeasons(ctx context.Context, q core.BrowseQuery) (
 	}
 	offset := max(q.Offset, 0)
 	gen, minBucket := c.writeGen.Load(), c.minuteBucket()
-	cacheable := q.Filter.Group == nil && !storedBrowseUncacheable(q.Filter)
+	cacheable := q.Filter.Group == nil && !c.storedBrowseUncacheable(q.Filter)
 	ckey := "sn:" + browseFilterKey(c.policyKeyFilter(q.Filter)) + c.consoleGateKey(q.Filter)
 	bkey := fmt.Sprintf("%s|%s|%v|%v|%d|%d|%v", ckey, q.Sort, q.Desc, q.SecondarySorts, offset, limit, q.NoTotal)
 	cursorPrefix := fmt.Sprintf("cursor:%s|%s|%v|%v|", ckey, q.Sort, q.Desc, q.SecondarySorts)

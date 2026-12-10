@@ -45,6 +45,7 @@ export function PosterCard({
       <div className="relative aspect-[2/3] w-full overflow-hidden rounded-md shadow-sm ring-1 ring-border-subtle transition duration-200 group-hover:shadow-md group-hover:ring-border-strong motion-safe:group-hover:-translate-y-0.5">
         <Artwork
           src={item.poster}
+          mediaClass={item.mediaClass}
           alt={item.title}
           title={item.title}
           className="size-full"

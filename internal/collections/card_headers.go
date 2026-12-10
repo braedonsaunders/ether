@@ -66,7 +66,7 @@ func (s *Service) collectionCardHeaders(ctx context.Context, user *core.User, ke
 	ctx = core.WithCatalogViewer(ctx, user)
 	ids := make([]int64, 0, len(keys))
 	for _, key := range keys {
-		base, section := key.CollectionSection()
+		base, section := s.collectionSection(ctx, key)
 		if base.Kind() == core.KindSmart && (extended || section == "") && !key.IsEphemeral() {
 			ids = append(ids, base.TMDB())
 			byBase[base] = append(byBase[base], key)
@@ -97,12 +97,46 @@ func (s *Service) collectionCardHeaders(ctx context.Context, user *core.User, ke
 			}
 			continue
 		}
+		if rowNeedsPluginServing(row.spec) {
+			if row.itemCount == 0 || row.buildHash == "" {
+				continue
+			}
+			served, ms, err := s.serveWithMembers(ctx, row, user, false)
+			if err != nil {
+				continue
+			}
+			for _, key := range byBase[row.key()] {
+				_, section := s.collectionSection(ctx, key)
+				if section != "" && row.spec.MediaType != MediaMixed {
+					continue
+				}
+				secKeys := s.sectionKeysFor(ctx, served, section)
+				if len(secKeys) == 0 {
+					continue
+				}
+				c := s.collectionFor(ctx, row.withMembership(ms), user, section, served)
+				c.Key = key
+				if exactCount {
+					c.ChildCount = min(len(secKeys), collectionReadLimit(row.spec))
+				} else {
+					c.ChildCount = 1
+					if user.IsOwner {
+						c.ChildCount = max(1, len(secKeys))
+					}
+					if c.RankedTop10 {
+						c.ChildCount = min(c.ChildCount, 10)
+					}
+				}
+				out[key] = &c
+			}
+			continue
+		}
 		facet, value, local := cardFacet(row.spec)
 		if !local && (row.itemCount == 0 || row.buildHash == "") {
 			continue
 		}
 		for _, key := range byBase[row.key()] {
-			_, section := key.CollectionSection()
+			_, section := s.collectionSection(ctx, key)
 			if section != "" && row.spec.MediaType != MediaMixed {
 				continue
 			}
@@ -189,7 +223,7 @@ func (s *Service) CollectionReadPage(ctx context.Context, user *core.User, key c
 
 func (s *Service) collectionCardPage(ctx context.Context, user *core.User, key core.RatingKey, after int64, offset, limit int, extended bool, layout *core.Collection) ([]core.CollectionCardMember, string, error) {
 	source, ok := s.cat.(cardMemberSource)
-	base, section := key.CollectionSection()
+	base, section := s.collectionSection(ctx, key)
 	if !ok || s.cardFilter == nil || user == nil || base.Kind() != core.KindSmart || (!extended && section != "") || key.IsEphemeral() {
 		return nil, "", core.ErrNotFound
 	}
@@ -221,6 +255,54 @@ func (s *Service) collectionCardPage(ctx context.Context, user *core.User, key c
 			members = append(members, core.CollectionCardMember{Position: int64(i), Key: key})
 		}
 		return members, card.MembershipRevision, nil
+	}
+	if rowNeedsPluginServing(row.spec) {
+		if row.itemCount == 0 || row.buildHash == "" {
+			return nil, "", core.ErrNotFound
+		}
+		served, ms, err := s.serveWithMembers(ctx, row, user, false)
+		if err != nil {
+			return nil, "", err
+		}
+		header := row.withMembership(ms)
+		if layout != nil {
+			*layout = s.collectionFor(ctx, header, user, section, served)
+			if row.spec.MediaType == MediaMixed && section == "" {
+				layout.Type = ""
+			}
+			limit = maxMembers
+		} else {
+			limit = min(limit, 101)
+		}
+		cap := row.spec.Limit
+		if extended {
+			cap = collectionReadLimit(row.spec)
+		}
+		if cap > 0 {
+			limit = min(limit, cap-offset)
+		}
+		if row.spec.RankedTop10 {
+			limit = min(limit, 10-offset)
+		}
+		revision := header.buildHash + ":" + strconv.FormatInt(header.stamp().UnixNano(), 10)
+		if limit <= 0 {
+			return nil, revision, nil
+		}
+		secKeys := s.sectionKeysFor(ctx, served, section)
+		if cap > 0 && len(secKeys) > cap {
+			secKeys = secKeys[:cap]
+		}
+		members := make([]core.CollectionCardMember, 0, min(len(secKeys), max(0, limit)))
+		for i, k := range secKeys {
+			if int64(i) <= after || i < offset {
+				continue
+			}
+			if len(members) >= limit {
+				break
+			}
+			members = append(members, core.CollectionCardMember{Position: int64(i), Key: k})
+		}
+		return members, revision, nil
 	}
 	facet, value, local := cardFacet(row.spec)
 	if !local && (row.itemCount == 0 || row.buildHash == "") {
@@ -289,7 +371,7 @@ func (s *Service) etherRowCard(ctx context.Context, row *specRow, user *core.Use
 	if err != nil {
 		return core.Collection{}, nil, err
 	}
-	_, section := key.CollectionSection()
+	_, section := s.collectionSection(ctx, key)
 	limit := collectionReadLimit(row.spec)
 	var keys []core.RatingKey
 	art := make(map[core.RatingKey]core.Title)

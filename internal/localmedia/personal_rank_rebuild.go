@@ -109,22 +109,38 @@ func writeRankRebuild(ctx context.Context, tx *sql.Tx, nodes []rankRebuildSummar
 // load a disposable read fixture.
 func RebuildPersonalRanks(ctx context.Context, tx *sql.Tx, dialect store.Dialect) error {
 	if _, err := tx.ExecContext(ctx, `
-		UPDATE local_personal_rank_rows SET ranked=0 WHERE ranked=1;
+		UPDATE local_personal_rank_rows SET ranked=0 WHERE ranked=1 AND kind<=1;
 		DELETE FROM local_personal_rank_watch;
-		DELETE FROM local_personal_rank_counts;
-		DELETE FROM local_personal_rank_rows;
+		DELETE FROM local_personal_rank_favorite;
+		DELETE FROM local_personal_rank_counts WHERE kind<=1;
+		DELETE FROM local_personal_rank_rows WHERE kind<=1;
 	`); err != nil {
 		return err
 	}
-	return rebuildPersonalRankData(ctx, tx, dialect)
+	if err := rebuildPersonalRankData(ctx, tx, dialect); err != nil {
+		return err
+	}
+	if err := backfillPersonalRankFilters(ctx, tx, dialect); err != nil {
+		return err
+	}
+	return backfillSecondaryRanks(ctx, tx, dialect)
 }
 
 func rebuildPersonalRankData(ctx context.Context, tx *sql.Tx, dialect store.Dialect) error {
 	if _, err := tx.ExecContext(ctx, personalRankRowInsert(dialect, "SELECT * FROM local_personal_entries", true)); err != nil {
 		return err
 	}
+	if err := rebuildPersonalRankCounts(ctx, tx, "library_id<>0 AND ordering<3 AND kind<=1"); err != nil {
+		return err
+	}
+	return rebuildPersonalWatchData(ctx, tx, dialect)
+}
+
+func rebuildPersonalRankCounts(ctx context.Context, tx *sql.Tx, scope string) error {
 	columns := rankGroupColumns + ",sort_key"
-	query := "SELECT " + columns + " FROM local_personal_rank_rows"
+	source := "SELECT " + columns + " FROM local_personal_rank_rows WHERE "
+
+	query := source + scope
 	order := " ORDER BY " + columns + " LIMIT 20000"
 	var b rankRebuildTree
 	var args []any
@@ -163,33 +179,39 @@ func rebuildPersonalRankData(ctx context.Context, tx *sql.Tx, dialect store.Dial
 		if n < 20000 {
 			break
 		}
-		query = "SELECT " + columns + " FROM local_personal_rank_rows WHERE (" + columns + ")>(?,?,?,?,?,?)"
+		query = source + scope + " AND (" + columns + ")>(?,?,?,?,?,?)"
 		args = append(b.group.args(), b.last)
 	}
-	return rebuildPersonalWatchData(ctx, tx, dialect)
+	return nil
 }
 
 func rebuildPersonalWatchData(ctx context.Context, tx *sql.Tx, dialect store.Dialect) error {
+	return rebuildPersonalWatchOrders(ctx, tx, dialect, " AND r.ordering<3")
+}
+
+func rebuildPersonalWatchOrders(ctx context.Context, tx *sql.Tx, dialect store.Dialect, modeFilter string) error {
+	kind, id := personalRankEntryFromKey("w.rating_key")
+	seed := `SELECT r.library_id,r.scope,r.kind,r.coverage,r.ordering,r.sort_key,w.user_id
+		FROM state_watch w JOIN local_personal_rank_rows r ON r.kind=(` + kind + `)
+			AND r.entry_id=(` + id + `) WHERE w.view_count>0 AND r.ordering<>2`
+	return rebuildPersonalMembership(ctx, tx, dialect, personalRankWatch, seed+modeFilter)
+}
+
+func rebuildPersonalMembership(ctx context.Context, tx *sql.Tx, dialect store.Dialect, table, seed string) error {
 	query := `
-		INSERT INTO local_personal_rank_watch(library_id,scope,kind,coverage,ordering,prefix,user_id,total)
+		INSERT INTO ` + table + `(library_id,scope,kind,coverage,ordering,prefix,user_id,total)
 		WITH RECURSIVE path(library_id,scope,kind,coverage,ordering,sort_key,user_id,prefix) AS (
-			SELECT r.library_id,r.scope,r.kind,r.coverage,r.ordering,r.sort_key,w.user_id,CAST('' AS TEXT)
-			FROM state_watch w
-			JOIN local_personal_rank_rows r ON r.kind=CASE WHEN w.rating_key>? THEN 0 ELSE 1 END
-				AND r.entry_id=w.rating_key-CASE WHEN w.rating_key>? THEN CAST(? AS BIGINT) ELSE CAST(? AS BIGINT) END
-			WHERE w.view_count>0 AND w.rating_key>? AND r.ordering<>2
+			SELECT s.*,CAST('' AS TEXT) FROM (` + seed + `) s
 			UNION ALL
 			SELECT p.library_id,p.scope,p.kind,p.coverage,p.ordering,p.sort_key,p.user_id,
 				substr(p.sort_key,1,length(p.prefix)+1)
 			FROM path p CROSS JOIN local_personal_rank_counts c WHERE ` + personalRankGroup("p", "c") + ` AND c.prefix=p.prefix AND c.split=1
 		)
 		SELECT library_id,scope,kind,coverage,ordering,prefix,user_id,COUNT(*) FROM path
-		GROUP BY library_id,scope,kind,coverage,ordering,prefix,user_id
-
-	`
+		GROUP BY library_id,scope,kind,coverage,ordering,prefix,user_id`
 	if dialect == store.Postgres {
 		query = strings.ReplaceAll(query, "CAST('' AS TEXT)", `CAST('' AS TEXT) COLLATE "C"`)
 	}
-	_, err := tx.ExecContext(ctx, query, rankFolderBase, rankFolderBase, rankFolderBase, rankVideoBase, rankVideoBase)
+	_, err := tx.ExecContext(ctx, query)
 	return err
 }

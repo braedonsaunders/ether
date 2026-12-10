@@ -112,6 +112,18 @@ func TestLocalFoldersCatalogueMembership(t *testing.T) {
 
 	source := core.LocalCatalogueSource(libID)
 	for _, tc := range []struct {
+		kind core.MediaType
+		keys []core.RatingKey
+	}{
+		{core.TypeSeason, []core.RatingKey{season1, season2}},
+		{core.TypeEpisode, []core.RatingKey{ep1, ep2}},
+	} {
+		members, err := c.TitlesInFilter(ctx, core.Filter{Type: tc.kind, CatalogueSources: []string{source}}, tc.keys)
+		if err != nil || len(members) != 1 || !members[tc.keys[1]] {
+			t.Fatalf("%s direct membership: %+v, err=%v", tc.kind, members, err)
+		}
+	}
+	for _, tc := range []struct {
 		name string
 		kind core.MediaType
 		want []core.RatingKey

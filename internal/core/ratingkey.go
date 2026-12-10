@@ -20,7 +20,7 @@ import (
 //	KindEpisode     payload = show*10^7 + season*10^4 + ep  (show < 10^8, season < 1000, ep < 10^4)
 //	KindCollection  payload = tmdb collection id (franchise)
 //	KindSmart       payload = local smart-collection / generated hub id;
-//	                payloads 701*10^12 through 703*10^12 are reserved
+//	                payloads 600*10^12 through EphemeralSmartBase are reserved
 //	                for section-specific persisted collections;
 //	                payloads in [EphemeralSmartBase, EphemeralSmartEnd)
 //	                are reserved for ephemeral (in-memory, per-viewer)
@@ -272,8 +272,13 @@ func (k RatingKey) PluginSeq() int64 {
 
 // SectionCollectionKey gives a persisted smart collection a distinct Plex
 // identity per library. The reserved range is below ephemeral smart keys.
-const sectionCollectionBase int64 = 700_000_000_000_000
-const sectionCollectionStride int64 = 1_000_000_000_000
+const (
+	sectionCollectionBase   int64 = 700_000_000_000_000
+	sectionCollectionStride int64 = 1_000_000_000_000
+	pluginCollectionBase    int64 = 600_000_000_000_000
+	legacyPluginSectionBase int64 = sectionCollectionBase + 3*sectionCollectionStride
+	pluginCollectionStride  int64 = 10_000_000
+)
 
 func SectionCollectionKey(k RatingKey, t MediaType) RatingKey {
 	if k.Kind() != KindSmart || k.payload() <= 0 || k.payload() >= sectionCollectionStride {
@@ -286,16 +291,68 @@ func SectionCollectionKey(k RatingKey, t MediaType) RatingKey {
 	case TypeShow:
 		n = 2
 	default:
+		// Plugin collection views use the canonical collection key. Their
+		// content kind comes from the library view, never a process-local ID.
 		return k
 	}
 	return SmartKey(sectionCollectionBase + n*sectionCollectionStride + k.payload())
 }
 
+// PluginSectionCollectionKey encodes the assigned library ID and collection ID
+// directly, so the key is independent of manifest registration and process state.
+func PluginSectionCollectionKey(k RatingKey, id LibraryID) RatingKey {
+	if k.Kind() != KindSmart || k.payload() <= 0 || k.payload() >= pluginCollectionStride ||
+		id <= 0 || int64(id) >= (sectionCollectionBase-pluginCollectionBase)/pluginCollectionStride {
+		return k
+	}
+	return SmartKey(pluginCollectionBase + int64(id)*pluginCollectionStride + k.payload())
+}
+
+// PluginCollectionSection identifies a stable library scope encoded in a key.
+func (k RatingKey) PluginCollectionSection() (RatingKey, LibraryID, bool) {
+	if k.Kind() == KindSmart && k.payload() >= pluginCollectionBase && k.payload() < sectionCollectionBase {
+		raw := k.payload() - pluginCollectionBase
+		library, id := raw/pluginCollectionStride, raw%pluginCollectionStride
+		if library > 0 && id > 0 {
+			return SmartKey(id), LibraryID(library), true
+		}
+	}
+	return k, 0, false
+}
+
+// LegacyPluginCollectionSection recognizes keys issued by the hash-slot encoder.
+func (k RatingKey) LegacyPluginCollectionSection() (RatingKey, int64, bool) {
+	if k.Kind() == KindSmart && k.payload() >= legacyPluginSectionBase && k.payload() < EphemeralSmartBase {
+		raw := k.payload() - legacyPluginSectionBase
+		if id := raw % pluginCollectionStride; id != 0 {
+			return SmartKey(id), raw / pluginCollectionStride, true
+		}
+	}
+	return k, 0, false
+}
+
+// LegacyPluginSectionSlots is the size of the historical linear-probing range.
+const LegacyPluginSectionSlots = (EphemeralSmartBase - legacyPluginSectionBase) / pluginCollectionStride
+
+// LegacyPluginSectionSlot is the initial slot assigned by the historical encoder.
+func LegacyPluginSectionSlot(kind MediaType) int64 {
+	sum := sha256.Sum256([]byte("plugin-section:" + string(kind)))
+	return int64(binary.BigEndian.Uint64(sum[:8]) % uint64(LegacyPluginSectionSlots))
+}
+
 func (k RatingKey) CollectionSection() (RatingKey, MediaType) {
+	if base, slot, ok := k.LegacyPluginCollectionSection(); ok {
+		return base, MediaType("legacy-plugin-slot:" + strconv.FormatInt(slot, 10))
+	}
+	if base, id, ok := k.PluginCollectionSection(); ok {
+		return base, MediaType("library:" + strconv.FormatInt(int64(id), 10))
+	}
 	if k.Kind() != KindSmart {
 		return k, ""
 	}
-	p := k.payload() - sectionCollectionBase
+	raw := k.payload()
+
+	p := raw - sectionCollectionBase
 	if p <= sectionCollectionStride || p >= 3*sectionCollectionStride {
 		return k, ""
 	}

@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -427,7 +428,15 @@ func (catalogKind) Gather(g *Gather) {
 		return
 	}
 	g.Res.all = true
-	if g.Spec.ReleaseMode != "upcoming" && g.Spec.ReleaseMode != "mixed" {
+	if pc := g.Svc.pluginCatalog(); pc != nil && g.Svc.specIncludesPluginContent(g.Ctx, *g.Spec) {
+		titles, err := pc.CandidateTitles(g.Ctx, g.Svc.effectiveScopes(*g.Spec))
+		if err != nil {
+			g.Fail(err)
+			return
+		}
+		g.Res.titles = append(g.Res.titles, titles...)
+	}
+	if g.Spec.ReleaseMode != "upcoming" && g.Spec.ReleaseMode != "mixed" || len(g.Kinds) == 0 {
 		return
 	}
 	if !g.NeedTMDB() {
@@ -512,16 +521,45 @@ func (titlesKind) Validate(ve *ValidationError, path string, src core.Collection
 		ve.add(path+".keys", fmt.Sprintf("at most %d titles", maxMembers))
 	}
 	for _, k := range src.Keys {
-		rk, err := core.ParseRatingKey(k)
-		if err != nil || (rk.Kind() != core.KindMovie && rk.Kind() != core.KindShow) {
-			ve.add(path+".keys", "only movies and shows can be hand-picked ("+k+")")
+		if !isValidHandPickToken(k) {
+			ve.add(path+".keys", "invalid title key ("+k+")")
 			break
 		}
 	}
 }
 func (titlesKind) Gather(g *Gather) {
+	var plugTokens []string
+	seenToken := make(map[string]bool)
 	for _, k := range g.Src.Keys {
-		if rk, err := core.ParseRatingKey(k); err == nil {
+		tok := strings.TrimSpace(k)
+		if isPluginHandPickToken(tok) && !seenToken[tok] {
+			seenToken[tok] = true
+			plugTokens = append(plugTokens, tok)
+		}
+	}
+	var resolved map[string]core.RatingKey
+	pc := g.Svc.pluginCatalog()
+	if len(plugTokens) > 0 && pc != nil {
+		var err error
+		resolved, err = pc.ResolveTokens(g.Ctx, plugTokens)
+		if err != nil {
+			g.Fail(err)
+			return
+		}
+	}
+	for _, k := range g.Src.Keys {
+		tok := strings.TrimSpace(k)
+		if isPluginHandPickToken(tok) {
+			if pc != nil {
+				if rk := resolved[tok]; rk != 0 {
+					g.Res.keys = append(g.Res.keys, rk)
+				}
+			} else if rk, err := core.ParseRatingKey(tok); err == nil {
+				g.Res.keys = append(g.Res.keys, rk)
+			}
+			continue
+		}
+		if rk, err := core.ParseRatingKey(tok); err == nil {
 			g.Res.keys = append(g.Res.keys, rk)
 		}
 	}

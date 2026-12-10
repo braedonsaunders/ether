@@ -149,6 +149,12 @@ func WithoutDirectLookup(ctx context.Context) context.Context {
 	return context.WithValue(ctx, directLookupKey{}, false)
 }
 
+// WithDiscoverabilityRules applies browsing visibility even when this request
+// was initiated by a search or a direct lookup.
+func WithDiscoverabilityRules(ctx context.Context) context.Context {
+	return context.WithValue(WithoutDirectLookup(ctx), explicitSearchKey{}, false)
+}
+
 // DiscoveryRulesWaived reports that rules scoped to discovery do not apply
 // to ctx: an explicit search or a direct lookup.
 func DiscoveryRulesWaived(ctx context.Context) bool {

@@ -1322,12 +1322,8 @@ func (s *Server) handleHubItems(w http.ResponseWriter, r *http.Request) {
 	start, _ := pr.window(total)
 	mc.Size = len(mc.Metadata)
 	mc.SetPage(start, total)
-	if ranked && start < 10 && len(mc.Metadata) > 0 {
-		numbered := min(len(mc.Metadata), 10-start)
-		rankedMetadataOffset(mc.Metadata[:numbered], start)
-		if numbered == len(mc.Metadata) {
-			mc.Meta = rankedDisplayImageMeta(pr, mc.Metadata[0].Type)
-		}
+	if ranked && rankedMetadataOffset(mc.Metadata, start) {
+		mc.Meta = rankedDisplayImageMeta(pr, mc.Metadata)
 	}
 	s.log.Debug("shelf items rendered", "id", id, "user", pr.User.ID, "start", pr.Start, "requested", pr.Size, "size", mc.Size, "total", total)
 	s.write(w, r, mc)

@@ -243,6 +243,10 @@ type TitleCard struct {
 	ManualType    string  `json:"manualType,omitempty"`
 	Key           string  `json:"key"`
 	Type          string  `json:"type"`
+	ContentKind   string  `json:"contentKind,omitempty"`
+	MediaClass    string  `json:"mediaClass,omitempty"`
+	KindLabel     string  `json:"kindLabel,omitempty"`
+	ItemRef       string  `json:"itemRef,omitempty"`
 	Title         string  `json:"title"`
 	Year          int     `json:"year,omitempty"`
 	Summary       string  `json:"summary,omitempty"`
@@ -284,7 +288,8 @@ func pluginImageURL(path string) string {
 // CardFor converts a catalogue title to a TitleCard.
 func CardFor(t core.Title) TitleCard {
 	c := TitleCard{
-		Key: t.Key.String(), Type: string(t.Type), TMDBID: t.IDs.TMDB, ManualType: t.ManualType, Title: t.Title, Year: t.Year, Summary: t.Summary,
+		Key: t.Key.String(), Type: string(t.Type), ContentKind: string(t.ContentKind), MediaClass: string(t.MediaClass), KindLabel: t.KindLabel, ItemRef: string(t.ItemRef),
+		TMDBID: t.IDs.TMDB, ManualType: t.ManualType, Title: t.Title, Year: t.Year, Summary: t.Summary,
 		Rating: roundRating(t.Rating), VoteCount: t.VoteCount, Popularity: t.Popularity, ContentRating: t.ContentRating, ContentRatingSource: t.ContentRatingSource, RuntimeMinutes: int(t.Runtime / time.Minute),
 		Genres: t.Genres, ShowTitle: t.ShowTitle, Season: t.Season, Episode: t.Episode,
 	}
@@ -373,6 +378,10 @@ func cardsFor(ts []core.Title) []TitleCard {
 func roundRating(r float64) float64 { return float64(int(r*10+0.5)) / 10 }
 
 func mediaTypeParam(v string) core.MediaType {
+	v = strings.TrimSpace(v)
+	if pluginID, kindKey, ok := core.ParsePluginMediaType(v); ok {
+		return core.MediaType(core.PluginMediaType(pluginID, kindKey))
+	}
 	switch strings.ToLower(v) {
 	case "movie", "movies":
 		return core.TypeMovie
@@ -542,6 +551,16 @@ func people(ps []core.Person, max int) []personCard {
 
 func (h *Handler) handleCatalogTitle(w http.ResponseWriter, r *http.Request) {
 	key, err := core.ParseRatingKey(r.PathValue("key"))
+	if err != nil {
+		if ref, refErr := core.ParseItemRef(r.PathValue("key")); refErr == nil {
+			if resolver, ok := h.deps.CatalogHelper.(interface {
+				ResolvePluginTitle(context.Context, core.ItemRef) (core.RatingKey, error)
+			}); ok {
+				key, err = resolver.ResolvePluginTitle(r.Context(), ref)
+			}
+		}
+	}
+
 	if err != nil {
 		writeError(w, http.StatusNotFound, "not_found", "no such title")
 		return

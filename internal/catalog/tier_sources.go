@@ -248,6 +248,7 @@ var tierUntouchedTables = []string{
 	// title only ends the grant.
 	"safety_offline_download_grants",
 	"collections_addon_imports", "collections_console_favorites",
+	"collections_plugin_members", "collections_legacy_plugin_sections", // durable plugin references, with no catalogue tier key
 	// Arr download jobs store release files. Connections, categories and
 	// webhook registrations store integration state.
 	"arr_download_categories", "arr_download_connections", "arr_download_jobs", "arr_webhooks", "arr_local_roots",
@@ -255,7 +256,7 @@ var tierUntouchedTables = []string{
 	// here record paths, file details, personal labels or scan bookkeeping.
 	"local_candidates", "local_dirs", "local_file_episodes", "local_file_parts", "local_import_state",
 	"local_personal", "local_personal_counts", "local_personal_entries", "local_personal_folders",
-	"local_personal_rank_counts", "local_personal_rank_rows", "local_personal_rank_watch", "local_roots", "local_seq", "local_sidecars",
+	"local_personal_rank_counts", "local_personal_rank_favorite", "local_personal_rank_rows", "local_personal_rank_watch", "local_personal_scan_rank_guard", "local_personal_search", "local_personal_search_fts", "local_personal_search_fts_", "local_roots", "local_seq", "local_sidecars",
 	// Expiring audio fallback verdicts are rebuilt on playback.
 	"playback_audio_fallback",
 	// A derived index of the title references in collections_specs, which

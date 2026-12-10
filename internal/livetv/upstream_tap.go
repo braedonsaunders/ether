@@ -392,15 +392,16 @@ type upstreamTap struct {
 	lastRaceAt time.Time
 
 	// Reserve state; ts is nil for an input that is not a transport stream.
-	ts        *tsSplicer
-	marks     []tsMark
-	active    map[*tapReader]struct{}
-	resume    map[*inputGrant]tapResume // where each grant's last reader started and stopped
-	paces     map[*inputGrant]*tapPace
-	lastData  time.Time
-	quietCut  tapStallDecision // watchdog decision when it closed the socket for a serial reopen
-	dataAt    atomic.Int64     // lastData for lock-free health (unix nanoseconds)
-	published int              // format generation last published
+	ts               *tsSplicer
+	marks            []tsMark
+	active           map[*tapReader]struct{}
+	resume           map[*inputGrant]tapResume // where each grant's last reader started and stopped
+	paces            map[*inputGrant]*tapPace
+	lastData         time.Time
+	quietCut         tapStallDecision // watchdog decision when it closed the socket for a serial reopen
+	dataAt           atomic.Int64     // lastData for lock-free health (unix nanoseconds)
+	published        int              // format generation last published
+	publishedCadence time.Duration    // keyframe cadence last published
 	// Source-history reporting: what was last reported, the stall count and
 	// the connect burst of the current connection.
 	rep        tapReport
@@ -1841,9 +1842,10 @@ func (t *upstreamTap) fillTS(body io.Reader) error {
 					t.cond.Broadcast()
 				}
 				adaptLog, learnedGap, stallAfter = t.observeRhythmLocked(now, gap, clockBefore, marks)
-				if t.ts.format != t.published {
-					// A program change: tell consumers now, not at the next tick.
+				if c := t.ts.cadence(); t.ts.format != t.published || c != t.publishedCadence {
+					// A program or keyframe-cadence change: tell consumers now, not at the next tick.
 					t.published = t.ts.format
+					t.publishedCadence = c
 					t.publishLocked()
 				}
 				if time.Duration(t.ts.clock-t.epochClock)*time.Second/tsClockHz >= tapHealthy {
@@ -2671,6 +2673,7 @@ func (t *upstreamTap) healthForLocked(g *inputGrant, now time.Time, decision tap
 		h.pictureStallAfter = decision.pictureThreshold
 		h.bufferedEOFReconnect = !t.closed && !liveSocket && t.eofReconnect && decision.minDepth >= standbyReserveFloor
 		h.EdgePTS = t.ts.maxPTS
+		h.copyCadence = t.ts.cadence()
 	}
 	h.Connected = liveSocket && !t.stalled
 	if !t.lastData.IsZero() {

@@ -543,12 +543,17 @@ Patterns:
   Ether unwraps the inner member transparently and checks declared digests
   against the final bytes served.
 
-Any source may declare `sha256`, `sha1` or `crc32` (hex; CRC32 is the IEEE
-polynomial as 8 hex digits) and `size` (plus optional `sizeApproximate: true`
-when `size` is a decoded estimate rather than an exact byte length). Ether
-checks them against the bytes actually served — for a release, the selected
-file; for a container, the member (whose size the archive directory reveals
-before any data is read). Exact sizes (`sizeApproximate` false or omitted)
+A source can declare a single checksum with `sha256`, `sha1`, or `crc32`,
+or offer several known copies with `sha256s`, `sha1s`, or `crc32s`. Each
+list accepts up to 64 hexadecimal values (64 digits for SHA-256, 40 for
+SHA-1, and 8 for IEEE CRC32). For each kind declared, the served bytes must
+match one value from its list or its single-value field. Ether checks the
+selected release file or archive member when the source serves one. When a
+`direct` source declares a digest list, Ether serves the file through its
+range reader so it can verify the bytes.
+
+A source can also declare `size` and set `sizeApproximate: true` when the
+size is a decoded estimate. Exact sizes (`sizeApproximate` false or omitted)
 require exact byte equality; approximate sizes (`sizeApproximate: true`) are
 treated as a hint with a tolerance band. Bytes that fit `maxBytes` are read
 into the library cache and verified

@@ -11,6 +11,8 @@ import (
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/localmedia/identify"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 const fileCols = `id, root_id, relpath, disk_relpath, dir, size, mtime, key_volume, key_index, kind,
@@ -142,16 +144,117 @@ func (s *Service) ListFilesInDir(ctx context.Context, rootID int64, dir string) 
 	return out, nil
 }
 
-// filesNeedingIdentify lists unmatched video/disc files in a directory, for
-// the wave-2 wiring to hand to the Identifier.
-func (s *Service) filesNeedingIdentify(ctx context.Context, rootID int64, dir string) ([]File, error) {
-	files, err := s.ListFilesInDir(ctx, rootID, dir)
+// dirsNeedingIdentify finds files that need another pass even if the scanner
+// skipped their directory because its contents have not changed.
+func (s *Service) dirsNeedingIdentify(ctx context.Context, rootID int64, arr map[string]identify.ArrInfo, selected map[string]bool) error {
+	const eligible = ` FROM local_files
+		WHERE root_id=? AND missing_since=0 AND manual=0 AND unreadable=0
+		AND match_source<>'arr' AND kind IN (?,?,?)`
+	args := []any{rootID, int(KindVideo), int(KindDisc), int(KindStrm)}
+	add := func(filter string, args []any) error {
+		rows, err := s.db.QueryContext(ctx, "SELECT DISTINCT dir"+eligible+filter, args...)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = rows.Close() }()
+		for rows.Next() {
+			var dir string
+			if err := rows.Scan(&dir); err != nil {
+				return err
+			}
+			selected[dir] = true
+		}
+		return rows.Err()
+	}
+	if err := add(` AND (match_state IN ('unmatched','needs_look')
+		OR (match_state='matched' AND match_source='nfo' AND title_key=0))`, args); err != nil {
+		return err
+	}
+
+	// Only saved matches and personal files at newly mapped Arr paths
+	// need the second pass. Look those up by path in bounded batches.
+	const batch = 256
+	values := make([]any, 0, batch)
+	flush := func() error {
+		if len(values) == 0 {
+			return nil
+		}
+		query := ` AND match_state IN ('matched','personal') AND relpath IN (` +
+			strings.TrimSuffix(strings.Repeat("?,", len(values)), ",") + ")"
+		err := add(query, append(args, values...))
+		values = values[:0]
+		return err
+	}
+	for rel := range arr {
+		if selected[dirOf(rel)] {
+			continue
+		}
+		values = append(values, rel)
+		if len(values) == batch {
+			if err := flush(); err != nil {
+				return err
+			}
+		}
+	}
+	return flush()
+}
+
+func needsIdentify(rel, state, source string, key core.RatingKey, hasArr func(string) bool) bool {
+	switch state {
+	case StateUnmatched, StateNeedsLook:
+		return true
+	case StateMatched:
+		return (source == "nfo" && key == 0) ||
+			(source != "arr" && hasArr(rel))
+	case StatePersonal:
+		return hasArr(rel)
+	default:
+		return false
+	}
+}
+
+// Only carry the facts identification and runtime review need across the
+// matching window. In particular, don't load the existing match payload.
+type identifyFile struct {
+	id, size, mtime int64
+	relPath, probe  string
+	kind            Kind
+	partContext     bool
+}
+
+func (s *Service) filesNeedingIdentify(ctx context.Context, rootID int64, dir string, hasArr func(string) bool) ([]identifyFile, error) {
+	normDir, err := normalizeDirPrefix(dir)
 	if err != nil {
 		return nil, err
 	}
-	return slices.DeleteFunc(files, func(f File) bool {
-		return f.MatchState != StateUnmatched || !f.MissingSince.IsZero()
-	}), nil
+	// As in ListFilesInDir, sort after the directory seek. An SQL sort
+	// can make SQLite walk the whole root before it has statistics.
+	rows, err := s.db.QueryContext(ctx, `SELECT id,relpath,size,mtime,kind,probe,match_state,match_source,title_key
+		FROM local_files WHERE root_id=? AND dir=? AND missing_since=0 AND manual=0 AND unreadable=0`, rootID, normDir)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var files []identifyFile
+	for rows.Next() {
+		var f identifyFile
+		var probe sql.NullString
+		var state string
+		var source string
+		var key core.RatingKey
+		if err := rows.Scan(&f.id, &f.relPath, &f.size, &f.mtime, &f.kind, &probe, &state, &source, &key); err != nil {
+			return nil, err
+		}
+		// Secondary parts must be visible to the identifier on retry.
+		f.partContext = state == StateIgnored && (f.kind == KindVideo || f.kind == KindStrm)
+		if !f.partContext && !needsIdentify(f.relPath, state, source, key, hasArr) {
+			continue
+		}
+		f.probe = probe.String
+		files = append(files, f)
+	}
+	slices.SortFunc(files, func(a, b identifyFile) int { return strings.Compare(a.relPath, b.relPath) })
+	return files, rows.Err()
 }
 
 // clearMatchTx resets a file to unmatched, dropping candidates and personal
@@ -476,7 +579,7 @@ func (s *Service) applyChangeTx(ctx context.Context, tx *sql.Tx, root Root, ch C
 		clearProbe := e.Size != f.Size || timeNano(e.ModTime) != timeNano(f.ModTime)
 		if clearProbe {
 			_, err = tx.ExecContext(ctx, `UPDATE local_files SET relpath=?, disk_relpath=?, dir=?, size=?, mtime=?,
-				key_volume=?, key_index=?, kind=?, unreadable=?, probe=NULL, strikes=0, missing_since=0, updated_at=? WHERE id=?`,
+				key_volume=?, key_index=?, kind=?, unreadable=?, probe=NULL, personal_runtime=0, strikes=0, missing_since=0, updated_at=? WHERE id=?`,
 				rel, diskRel, dirOf(rel), e.Size, timeNano(e.ModTime), int64(e.Key.Volume), int64(e.Key.Index), int(e.Kind), b2i(e.Unreadable), now, f.ID) //nolint:gosec
 		} else {
 			_, err = tx.ExecContext(ctx, `UPDATE local_files SET relpath=?, disk_relpath=?, dir=?, size=?, mtime=?,
@@ -513,7 +616,7 @@ func (s *Service) applyChangeTx(ctx context.Context, tx *sql.Tx, root Root, ch C
 		bytesChanged := replaced || e.Size != f.Size || timeNano(e.ModTime) != timeNano(f.ModTime)
 		if bytesChanged {
 			_, err = tx.ExecContext(ctx, `UPDATE local_files SET disk_relpath=?, size=?, mtime=?, key_volume=?, key_index=?,
-				kind=?, unreadable=?, probe=NULL, strikes=0, missing_since=0, updated_at=? WHERE id=?`,
+				kind=?, unreadable=?, probe=NULL, personal_runtime=0, strikes=0, missing_since=0, updated_at=? WHERE id=?`,
 				diskRel, e.Size, timeNano(e.ModTime), int64(e.Key.Volume), int64(e.Key.Index), int(e.Kind), b2i(e.Unreadable), now, f.ID) //nolint:gosec
 		} else {
 			_, err = tx.ExecContext(ctx, `UPDATE local_files SET disk_relpath=?, size=?, mtime=?, key_volume=?, key_index=?,
@@ -527,7 +630,7 @@ func (s *Service) applyChangeTx(ctx context.Context, tx *sql.Tx, root Root, ch C
 			// The bytes changed: the stored probe describes other
 			// bytes. The scan job re-probes; an unchanged file
 			// keeps its probe and is never re-probed.
-			if _, err := tx.ExecContext(ctx, `UPDATE local_files SET probe=NULL WHERE id=? AND probe IS NOT NULL`, f.ID); err != nil {
+			if _, err := tx.ExecContext(ctx, `UPDATE local_files SET probe=NULL, personal_runtime=0 WHERE id=? AND probe IS NOT NULL`, f.ID); err != nil {
 				return err
 			}
 		}
@@ -602,11 +705,18 @@ func (s *Service) ApplyProposals(ctx context.Context, rootID int64, props []Prop
 			return err
 		}
 		defer func() { _ = tx.Rollback() }()
+		ctx, ranks, err := startPersonalScanRankBatch(ctx, tx, store.DialectOf(s.db), props[lo:hi])
+		if err != nil {
+			return err
+		}
 		batchTouched := false
 		for _, p := range props[lo:hi] {
 			if err := s.applyProposalTx(ctx, tx, root, p, &batchTouched); err != nil {
 				return err
 			}
+		}
+		if err := ranks.finish(ctx, tx); err != nil {
+			return err
 		}
 		if err := tx.Commit(); err != nil {
 			return err
@@ -630,10 +740,19 @@ func (s *Service) applyProposalTx(ctx context.Context, tx *sql.Tx, root Root, p 
 	if err != nil {
 		return err
 	}
-	f, ok, err := s.getFileByPathTx(ctx, tx, root.ID, rel)
-	if err != nil || !ok {
-		return err // proposal for an unknown file: nothing to store yet
+	f := File{RelPath: rel}
+	var mtime int64
+	var manual int
+	err = tx.QueryRowContext(ctx, `SELECT id,mtime,manual,match_state,match_source,title_key
+		FROM local_files WHERE root_id=? AND relpath=?`, root.ID, rel).
+		Scan(&f.ID, &mtime, &manual, &f.MatchState, &f.MatchSource, &f.TitleKey)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil // proposal for an unknown file: nothing to store yet
 	}
+	if err != nil {
+		return err
+	}
+	f.Manual = manual != 0
 	now := s.now().Unix()
 
 	// Sidecars and parts are facts about the file, kept even for manuals.
@@ -697,7 +816,7 @@ func (s *Service) applyProposalTx(ctx context.Context, tx *sql.Tx, root Root, p 
 			p.Source, p.Confidence, now, f.ID); err != nil {
 			return err
 		}
-		if err := s.upsertPersonalTx(ctx, tx, root.LibraryID, f.ID, timeNano(f.ModTime), chain, title); err != nil {
+		if err := s.upsertPersonalTx(ctx, tx, root.LibraryID, f.ID, mtime, chain, title); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM local_file_episodes WHERE file_id=?`, f.ID); err != nil {

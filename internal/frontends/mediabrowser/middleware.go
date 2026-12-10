@@ -70,6 +70,8 @@ var publicRoutesAllowlist = map[route.Route]bool{
 var anonymousStreamRoutes = map[route.Route]bool{
 	{Method: "GET", Pattern: "/Videos/{id}/{name}"}:  true,
 	{Method: "HEAD", Pattern: "/Videos/{id}/{name}"}: true,
+	{Method: "GET", Pattern: hlsRenditionAlias}:      true,
+	{Method: "HEAD", Pattern: hlsRenditionAlias}:     true,
 	{Method: "GET", Pattern: "/Audio/{id}/{name}"}:   true,
 	{Method: "HEAD", Pattern: "/Audio/{id}/{name}"}:  true,
 }
@@ -136,6 +138,9 @@ func (i *instance) routeMiddleware(rt route.Route, next http.Handler) http.Handl
 		if (r.Method == http.MethodGet || r.Method == http.MethodHead || rt.Pattern == "/Items/{id}/PlaybackInfo") && !reqmemo.Active(r.Context()) {
 			r = r.WithContext(reqmemo.With(r.Context()))
 		}
+		if trace := playbackRequestTrace(rt, r); trace != "" {
+			r = r.WithContext(frontend.WithPlaybackRequestTrace(r.Context(), trace))
+		}
 		inner.ServeHTTP(w, r)
 	}))
 }
@@ -184,7 +189,8 @@ func (i *instance) authenticatedRoute(rt route.Route, next http.Handler) http.Ha
 		return next
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if anonymousStreamRoutes[rt] && !validStreamAlias(r.PathValue("id"), r.PathValue("name")) {
+		if rt.Pattern == hlsRenditionAlias && hlsRenditionResource(r) == "" ||
+			anonymousStreamRoutes[rt] && rt.Pattern != hlsRenditionAlias && !validStreamAlias(r.PathValue("id"), r.PathValue("name")) {
 			mediaBrowserError(w, r, http.StatusNotFound)
 			return
 		}

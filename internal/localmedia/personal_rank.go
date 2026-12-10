@@ -53,6 +53,9 @@ func personalRankOrder(lib core.LibraryID, q PersonalBrowse, kind int) ([]any, s
 	if q.ByDate && kind == 1 {
 		ordering = 1
 	}
+	if q.Secondary > 0 {
+		return []any{int64(lib), q.Scope, kind, coverage, q.Secondary}, " ASC"
+	}
 	dir := " ASC"
 	if q.Desc && (!q.ByDate || kind == 1) {
 		dir = " DESC"

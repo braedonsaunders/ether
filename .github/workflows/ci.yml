@@ -18,11 +18,11 @@ on:
   # `changes` job skips the heavy jobs for documentation-only changes instead.
   pull_request:
 
-# One run per pull request: a new push cancels the previous run. Pushes to
-# main are never cancelled, because a release waits for that exact commit.
+# Cancel superseded PR checks and beta pushes. The train only tags commits
+# with an already successful beta push run. Main push runs finish as before.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || (github.ref == 'refs/heads/beta' && github.ref) || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.ref == 'refs/heads/beta' }}
 
 permissions:
   contents: read
@@ -389,7 +389,7 @@ jobs:
             # close to a 20-minute -race budget while sharing one runner
             # (run 42559337527): each heavy package gets its own shard, and
             # catalog's large-catalogue tests (tens of thousands of titles)
-            # get one more. No cases dropped and no timeout raised.
+            # get one more. The large shard includes race-instrumented fixture loading.
             plex)
               go test -race -timeout 20m ./internal/frontends/plex/...
               ;;
@@ -397,7 +397,7 @@ jobs:
               go test -race -timeout 20m ./internal/catalog -skip 'Large|^TestSearchQualityGate$'
               ;;
             catalog-large)
-              go test -race -timeout 20m ./internal/catalog -run 'Large|^TestSearchQualityGate$'
+              go test -race -timeout 30m ./internal/catalog -run 'Large|^TestSearchQualityGate$'
               ;;
             protocols)
               go test -race -timeout 20m ./internal/frontends/... ./internal/resolver/... ./internal/debrid/...

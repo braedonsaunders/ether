@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/clientnet"
 )
 
@@ -729,11 +730,18 @@ func liveRelease(p *core.PlaySession) string {
 	if p == nil || p.Resolution == nil {
 		return ""
 	}
-	r := p.Resolution.Release.Name
+	r := frontend.PlayingReleaseName(p)
 	if len(r) > maxReleaseName {
 		r = r[:maxReleaseName]
 	}
 	return r
+}
+
+func liveOrigin(p *core.PlaySession) string {
+	if p.Resolution != nil && p.LiveChannel == nil {
+		return frontend.PlayingSourceOrigin(p)
+	}
+	return p.Origin
 }
 
 func (s *Service) localityReason(ip string, remote bool) string {
@@ -823,7 +831,7 @@ func (s *Service) livePlayDetail(id string, live *core.PlaySession, lv liveViewi
 		"failed":         false,
 		"reasonKind":     q.reasonKind,
 		"reasonDetail":   q.reasonDetail,
-		"origin":         live.Origin,
+		"origin":         liveOrigin(live),
 		"release":        rel,
 		"releaseName":    rel,
 		"remote":         live.Client.Remote,
@@ -906,11 +914,12 @@ func (s *Service) overlayLivePlay(out map[string]any, live *core.PlaySession, lv
 	if live.QualityFallback != "" {
 		out["qualityFallback"] = live.QualityFallback
 	}
-	if live.Origin != "" {
-		out["origin"] = live.Origin
-	}
-	if rel := liveRelease(live); rel != "" {
+	if live.Resolution != nil {
+		rel := liveRelease(live)
 		out["release"], out["releaseName"] = rel, rel
+	}
+	if origin := liveOrigin(live); origin != "" || live.Resolution != nil {
+		out["origin"] = origin
 	}
 	ipStr, _ := out["ip"].(string)
 	if live.Client.ClientIP != "" {

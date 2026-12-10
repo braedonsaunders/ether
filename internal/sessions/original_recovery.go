@@ -195,9 +195,9 @@ func (b *Broker) OriginalPlaybackState(ctx context.Context, a frontend.SessionAc
 		out.Media, out.URL, out.Revision = *s.public.Media, s.public.MediaPath, s.sourceETag
 		out.ReleaseID, out.Decision, out.Position = s.exactRelease, s.decision, s.originalResumeAt
 		if ps, ok := b.deps.Playback.Session(s.playID); ok && ps != nil {
-			out.Origin = ps.Origin
 			if ps.Resolution != nil && ps.Resolution.Release.ID == out.ReleaseID {
-				out.ReleaseName = frontend.ReleaseDisplayName(ps.Resolution.Release)
+				out.ReleaseName = frontend.PlayingReleaseName(ps)
+				out.Origin = frontend.PlayingSourceOrigin(ps)
 			}
 		}
 	}

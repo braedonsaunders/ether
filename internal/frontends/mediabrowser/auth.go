@@ -79,13 +79,25 @@ func device(r *http.Request) frontend.Device {
 		return stored
 	}
 	client := get("Client", "X-Emby-Client")
+	name := get("Device", "X-Emby-Device-Name")
+	platform := platformFromRequest(client, r.UserAgent())
+	if platform == "" || platform == "Android" {
+		switch reported := platformFromRequest("", name); reported {
+		case "Android TV", "Fire TV":
+			platform = reported
+		default:
+			if platform == "" && strings.EqualFold(name, "Android") {
+				platform = "Android"
+			}
+		}
+	}
 	return frontend.Device{
 		ID:         get("DeviceId", "X-Emby-Device-Id"),
 		Client:     client,
 		Product:    client,
 		Version:    get("Version", "X-Emby-Client-Version"),
-		DeviceName: get("Device", "X-Emby-Device-Name"),
-		Platform:   platformFromRequest(client, r.UserAgent()),
+		DeviceName: name,
+		Platform:   platform,
 		Language:   culture,
 	}
 }
@@ -127,7 +139,9 @@ func platformFromRequest(client, userAgent string) string {
 		return "iPadOS"
 	case strings.Contains(ua, "iphone"), strings.Contains(ua, "ios"):
 		return "iOS"
-	case strings.Contains(ua, "android"):
+	case strings.Contains(ua, "android"),
+		strings.EqualFold(strings.TrimSpace(client), "Findroid"),
+		strings.EqualFold(strings.TrimSpace(client), "Streamyfin") && strings.HasPrefix(ua, "okhttp/"):
 		return "Android"
 	case strings.Contains(ua, "mac os"), strings.Contains(ua, "macos"), strings.Contains(ua, "macintosh"):
 		return "macOS"

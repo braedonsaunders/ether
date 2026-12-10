@@ -94,16 +94,16 @@ func (b *Broker) withSourceDecision(ctx context.Context, req frontend.PlanReques
 	})
 }
 
-func (b *Broker) recordPlanLimit(viewer *core.Viewer, title *core.Title, caps core.ClientCaps, started time.Time) {
-	b.recordAdmissionAttempt(viewer, title, caps, started, fmt.Errorf("%w: too many playback requests in progress", core.ErrStreamLimit))
+func (b *Broker) recordPlanLimit(ctx context.Context, viewer *core.Viewer, title *core.Title, caps core.ClientCaps, started time.Time) {
+	b.recordAdmissionAttempt(ctx, viewer, title, caps, started, fmt.Errorf("%w: too many playback requests in progress", core.ErrStreamLimit))
 }
 
-func (b *Broker) recordAdmissionAttempt(viewer *core.Viewer, title *core.Title, caps core.ClientCaps, started time.Time, err error) {
+func (b *Broker) recordAdmissionAttempt(ctx context.Context, viewer *core.Viewer, title *core.Title, caps core.ClientCaps, started time.Time, err error) {
 	if recorder, ok := b.deps.Playback.(interface {
-		NoteRefusedAttempt(*core.User, *core.Title, core.ClientCaps, time.Time, string)
+		NoteRefusedAttempt(context.Context, *core.User, *core.Title, core.ClientCaps, time.Time, string)
 	}); ok {
 		if reason := admissionRefusalReason(err); reason != "" {
-			recorder.NoteRefusedAttempt(viewer, title, caps, started, reason)
+			recorder.NoteRefusedAttempt(ctx, viewer, title, caps, started, reason)
 		}
 	}
 }

@@ -3,6 +3,9 @@ package transcode
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,6 +17,43 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 )
+
+func TestSeekPreviewUsesBoundedHTTPRanges(t *testing.T) {
+	e := newRealEnv(t)
+	help, err := exec.Command(e.ffmpeg, "-hide_banner", "-h", "protocol=http").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(help), "-initial_request_size") || !strings.Contains(string(help), "-request_size") {
+		t.Skip("ffmpeg has no bounded HTTP request options")
+	}
+	e.genAt(t, "320x240", "preview.mp4", 10, "-c:v", "libx264", "-g", "24", "-c:a", "aac")
+	files := http.FileServer(http.Dir(e.dir))
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var start, end int64
+		if n, _ := fmt.Sscanf(r.Header.Get("Range"), "bytes=%d-%d", &start, &end); n != 2 || end < start || end-start >= 256<<10 {
+			http.Error(w, "preview requires a bounded range", http.StatusRequestedRangeNotSatisfiable)
+			return
+		}
+		files.ServeHTTP(w, r)
+	}))
+	defer server.Close()
+
+	thumbs := NewThumbnails(ThumbOptions{
+		FFmpeg: e.ffmpeg, OnDemand: true, Logger: testLogger(t),
+		PreviewInput: func(_ context.Context, input string) (string, func(), error) {
+			return input, func() {}, nil
+		},
+	})
+	defer func() { _ = thumbs.Close() }()
+	src := core.TrickplaySource{InputURL: server.URL + "/preview.mp4", Info: core.MediaInfo{Duration: 10 * time.Second}}
+	for _, at := range []time.Duration{0, 7 * time.Second} {
+		jpegs, err := thumbs.extractPreviews(t.Context(), src, []time.Duration{at})
+		if err != nil || len(jpegs) != 1 || !IsJPEG(jpegs[0]) {
+			t.Fatalf("preview at %v produced no JPEG: %v", at, err)
+		}
+	}
+}
 
 // previewCopyRunner runs commands for real and, after the keyframe copy,
 // hashes the first video packet of each copied clip before extractPreviews

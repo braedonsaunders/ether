@@ -51,6 +51,7 @@ func (r *KindResolver) resolveSourcesFlight(ctx context.Context, rec pluginitems
 	// press must not join a flight capped to a few seconds.
 	hostRefused, _ := ctx.Value(hostRefusedKey{}).([]string)
 	callCap, _ := ctx.Value(resolveCallCapKey{}).(time.Duration)
+	trackPlay := play && callCap == 0 && isKindTrack(rec, lib, item)
 	if play || len(accept) > 0 || len(exclude) > 0 || len(hostRefused) > 0 || callCap > 0 {
 		variant, _ := json.Marshal(struct {
 			Play        bool
@@ -141,12 +142,12 @@ func (r *KindResolver) resolveSourcesFlight(ctx context.Context, rec pluginitems
 				case <-timer.C:
 				}
 				if rctx.Err() != nil {
-					fl.err = state.resolveEndError(rctx.Err())
+					fl.err = state.resolveFlightEndError(rctx.Err(), trackPlay)
 					return
 				}
 			}
 			if rctx.Err() != nil {
-				fl.err = state.resolveEndError(rctx.Err())
+				fl.err = state.resolveFlightEndError(rctx.Err(), trackPlay)
 				return
 			}
 			// A mixed reply includes a request-bound fallback. Resolve again on
@@ -164,7 +165,7 @@ func (r *KindResolver) resolveSourcesFlight(ctx context.Context, rec pluginitems
 	var wait <-chan time.Time
 	if play && callCap == 0 && !plugins.FrontendPreparationHold(ctx) {
 		budget := r.preparingWait
-		if isKindTrack(rec, lib, item) {
+		if trackPlay {
 			budget = min(max(budget, kindTrackPreparingWait), kindResolveFlightBudget)
 		}
 		if deadline, ok := ctx.Deadline(); ok {
@@ -224,4 +225,27 @@ func (s *resolveSearchState) resolveEndError(err error) error {
 		return err
 	}
 	return s.searchError(core.PreparingFromPending(2000), "timed out")
+}
+
+func (s *resolveSearchState) resolveFlightEndError(err error, trackPlay bool) error {
+	// This flight used its budget and its indexers finished with incomplete
+	// results. Retrying would immediately repeat that failed search.
+	if trackPlay && errors.Is(err, context.DeadlineExceeded) && s.settledIncompleteSearch() {
+		return s.searchError(core.ErrSourceUnavailable, "timed out")
+	}
+	return s.resolveEndError(err)
+}
+
+func (s *resolveSearchState) settledIncompleteSearch() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.inFlight > 0 || len(s.searches) == 0 {
+		return false
+	}
+	for _, outcome := range s.searches {
+		if outcome.pending || outcome.hostBusy {
+			return false
+		}
+	}
+	return true
 }

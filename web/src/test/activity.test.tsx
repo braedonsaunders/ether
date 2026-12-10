@@ -920,6 +920,16 @@ describe("Play timeline drawer", () => {
               },
               {
                 seq: 6,
+                atMs: startedSec * 1000 + 2000,
+                offsetMs: 2000,
+                type: "event",
+                kind: "media_request",
+                level: "info",
+                message: "Media request",
+                detail: "GET /Videos/{id}/stream?Static · Range · Static=true",
+              },
+              {
+                seq: 7,
                 atMs: startedSec * 1000 + 2400,
                 offsetMs: 2400,
                 type: "event",
@@ -956,6 +966,10 @@ describe("Play timeline drawer", () => {
     expect(within(list).getByText("+0.8 s")).toBeInTheDocument();
     expect(within(list).getByText("+2.4 s")).toBeInTheDocument();
     expect(within(list).getByText("Playback requested")).toBeInTheDocument();
+    expect(within(list).getByText("Media request")).toBeInTheDocument();
+    expect(
+      within(list).getByText("GET /Videos/{id}/stream?Static · Range · Static=true"),
+    ).toBeInTheDocument();
     expect(within(list).getByText("source read failed")).toBeInTheDocument();
     expect(within(list).queryByText("probing candidate header")).toBeNull();
     expect(within(list).queryByText("opening nzb segments")).toBeNull();

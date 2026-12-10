@@ -106,6 +106,7 @@ type inputGrant struct {
 	// discontinuity, so one ffmpeg run never crosses a program change
 	// (an owned relay producer; see hlsMedia.programCut).
 	splitPrograms atomic.Bool
+	copyFallback  atomic.Pointer[relayCopyInput]
 	// histChannel/histSrc name the source in its history (the session's
 	// original source entry, not the resolved URL); immutable.
 	histChannel string
@@ -768,6 +769,19 @@ func (s *Service) serveInputRelay(w http.ResponseWriter, r *http.Request) {
 	s.inputRelay.mu.Unlock()
 	if ip == nil || !ip.IsLoopback() || r.Host != want {
 		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+	if token, name, ok := strings.Cut(strings.TrimPrefix(r.URL.EscapedPath(), relayPathPrefix), "/copy-fallback/"); ok && strings.HasPrefix(r.URL.EscapedPath(), relayPathPrefix) {
+		s.inputRelay.mu.Lock()
+		grant := s.inputRelay.grants[tokenKey(token)]
+		s.inputRelay.mu.Unlock()
+		if grant != nil && grant.ctx.Err() == nil {
+			if input := grant.copyFallback.Load(); input != nil {
+				input.serve(w, r, name)
+				return
+			}
+		}
+		http.NotFound(w, r)
 		return
 	}
 	g, raw, root, ok := s.inputRelay.lookup(r.URL.EscapedPath())

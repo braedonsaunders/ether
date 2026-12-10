@@ -11,10 +11,18 @@ export function qualityFallback(reason?: string): string {
     : reason;
 }
 
+export function checksumMismatchSummary(reason: string): string {
+  return /the file matched none of the copies listed by the plugin/i.test(reason)
+    ? t("The file matched none of the copies listed by the plugin")
+    : "";
+}
+
 function classifyDecisionClause(line: string): { text: string; generic?: boolean } {
   const fallback = qualityFallback(line);
   if (fallback !== line) return { text: fallback };
 
+  const mismatch = checksumMismatchSummary(line);
+  if (mismatch) return { text: mismatch };
   if (/needs a video transcode|without a video transcode/i.test(line)) {
     return { text: t("Every matching release needs a video transcode, and transcoding is off") };
   }

@@ -25,6 +25,7 @@ import { t, tn } from "../../i18n";
 import { formatNumber } from "../../lib/format";
 import {
   channelLabel,
+  playbackOriginLabel,
   decisionLabel,
   isPausedSession,
   isPlayingSession,
@@ -256,7 +257,7 @@ function StreamCard({
           ) : null}
         </Fact>
         <Fact label={t("Subtitles")}>{s.subtitle || null}</Fact>
-        <Fact label={t("Source")}>{s.origin || null}</Fact>
+        <Fact label={t("Source")}>{playbackOriginLabel(s.origin) || null}</Fact>
         <Fact label={t("App")}>{s.protocol}</Fact>
       </dl>
       <ClusterDetails s={s} />
@@ -417,7 +418,7 @@ function StreamRow({
             <span className="font-medium tabular-nums text-fg">
               {mbpsOf((s.bitrateKbps ?? 0) * 1000)}
             </span>
-            {s.origin ? ` · ${s.origin}` : ""}
+            {s.origin ? ` · ${playbackOriginLabel(s.origin)}` : ""}
           </p>
           {s.bitrateCapSource === "upload_budget" && s.bitrateCapKbps ? (
             <p className="truncate text-info">{configuredUploadBudgetLabel(s.bitrateCapKbps)}</p>

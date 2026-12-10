@@ -35,6 +35,20 @@ func (s *sharedSource) ReadAt(p []byte, off int64) (int, error) { return s.inner
 func (s *sharedSource) Size() int64                             { return s.inner.Size() }
 func (s *sharedSource) Name() string                            { return s.inner.Name() }
 func (s *sharedSource) ReleaseID() string                       { return s.inner.ReleaseID() }
+func (s *sharedSource) PlaybackFilename() string {
+	if source, ok := s.inner.(interface{ PlaybackFilename() string }); ok {
+		return source.PlaybackFilename()
+	}
+	return s.inner.Name()
+}
+
+func (s *sharedSource) Origin() string {
+	if source, ok := s.inner.(core.OriginSource); ok {
+		return source.Origin()
+	}
+	return ""
+}
+
 func (s *sharedSource) Close() error {
 	s.once.Do(func() { s.err = s.m.releaseShared(s.key, s.hold) })
 	return s.err

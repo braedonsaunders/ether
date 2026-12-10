@@ -12,6 +12,7 @@ import (
 	"math"
 	"net/http"
 	"reflect"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"sync"
@@ -414,7 +415,17 @@ func (s *Service) prepareInBackground(ss *session) error {
 	}
 }
 
-func (s *Service) prepare(ss *session) error {
+func (s *Service) prepare(ss *session) (err error) {
+	defer func() {
+		if value := recover(); value != nil {
+			log := ss.log
+			if log == nil {
+				log = slog.Default()
+			}
+			log.Error("disc preparation panic", "panic", value, "stack", string(debug.Stack()))
+			err = errors.New("The disc menu session ended. Reopen the disc menu to continue.")
+		}
+	}()
 	op, cancel := operation(ss.operation, ss.ctx)
 	defer cancel()
 	op = withPreparationProgress(op, func(hint string, progress *float64) {
@@ -473,17 +484,21 @@ func (s *Service) startMounted(ctx context.Context, ss *session) (DiscState, err
 			return DiscState{}, err
 		}
 	}
+	unavailable := ErrUnsupported
+	if ss.mounted.Format == BDJ {
+		unavailable = ErrNeedsBDJ
+	}
 	factory := s.opts.Factories[ss.mounted.Format]
 	if factory == nil {
-		return DiscState{}, ErrUnsupported
+		return DiscState{}, unavailable
 	}
 	engine := factory()
 	if engine == nil {
-		return DiscState{}, ErrUnsupported
+		return DiscState{}, unavailable
 	}
 	if available, ok := engine.(FeatureAvailability); ok && !available.DiscMenuAvailable() {
 		_ = engine.Close()
-		return DiscState{}, ErrUnsupported
+		return DiscState{}, unavailable
 	}
 	ss.engine = engine
 	return runDiscEngine(func() (DiscState, error) { return engine.Start(ctx, ss.mounted) })

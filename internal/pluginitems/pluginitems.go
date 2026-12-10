@@ -590,7 +590,10 @@ type Service struct {
 	pinCh      chan core.ItemRef
 	pinDone    chan struct{}
 
-	stats *statsRefresher
+	stats                *statsRefresher
+	playlistReverseReady atomic.Bool
+	playlistIndexDone    chan struct{}
+	playlistOrderDone    chan struct{}
 }
 
 // New opens the pluginitems Service over a migrated database.
@@ -662,6 +665,12 @@ func New(ctx context.Context, db *sql.DB, o Options) (*Service, error) {
 	}
 	s.stats = newStatsRefresher(ctx, db, s.log, s.now, s.leader)
 	go s.runPinWorker()
+	if store.DialectOf(db) == store.Postgres {
+		s.playlistIndexDone = make(chan struct{})
+		go s.runPlaylistIndexWorker()
+	}
+	s.playlistOrderDone = make(chan struct{})
+	go s.backfillPlaylistOrder()
 	return s, nil
 }
 

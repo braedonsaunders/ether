@@ -25,6 +25,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/collections"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
 	"github.com/braedonsaunders/ether/internal/identity"
 	"github.com/braedonsaunders/ether/internal/localmedia"
@@ -1239,6 +1240,20 @@ func TestLocalFoldersClientsEndToEnd(t *testing.T) {
 		movies := queryItems("/jellyfin", jfHeaders, "ParentId="+localLibGUID+"&IncludeItemTypes=Movie&Recursive=true")
 		if len(movies) != 2 {
 			t.Fatalf("jellyfin Movie items = %+v, want 2", movies)
+		}
+		// Check that the indexed adapter handles this mixed request, and
+		// that the client's numeric start index crosses the source boundary.
+		mixedFilter := core.Filter{CatalogueSources: []string{core.LocalCatalogueSource(localLib.ID)}}
+		mixed, handled, err := (localPersonalAdapter{app: a}).BrowseMixedTitleRank(
+			core.WithLibraryVisibilityScope(ctx, mixedFilter), owner, localLib,
+			frontend.ItemQuery{Filter: mixedFilter, MediaBrowserTypes: true, Sort: core.SortTitle, Offset: 1, Limit: 2})
+		if err != nil || !handled || !mixed.TotalExact || mixed.Total != 5 || len(mixed.Items) != 2 ||
+			mixed.Items[0].Title != "Family" || mixed.Items[1].Title != "Fight Club" {
+			t.Fatalf("mixed title rank page = %+v, handled = %t, err = %v", mixed, handled, err)
+		}
+		clientMixed := queryItems("/jellyfin", jfHeaders, "ParentId="+localLibGUID+"&SortBy=SortName&StartIndex=1&Limit=2")
+		if len(clientMixed) != 2 || clientMixed[0].Name != "Family" || clientMixed[1].Name != "Fight Club" {
+			t.Fatalf("jellyfin mixed title page = %+v", clientMixed)
 		}
 		shows := queryItems("/jellyfin", jfHeaders, "ParentId="+localLibGUID+"&IncludeItemTypes=Series&Recursive=true")
 		if len(shows) != 1 || shows[0].ID != bbShowGUID {

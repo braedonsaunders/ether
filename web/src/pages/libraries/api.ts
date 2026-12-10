@@ -476,7 +476,7 @@ export function libraryKindLabel(kind: LibraryKind): string {
 export interface CollectionSource {
   id: number;
   name: string;
-  mediaType: "movie" | "show" | "mixed";
+  mediaType: string;
   mediaTypes?: string[];
   itemCount: number;
   builtIn?: boolean;

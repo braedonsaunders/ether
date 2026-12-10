@@ -335,6 +335,8 @@ func TestImportLocalFoldersPlugin(t *testing.T) {
 	a := arrRootsTestApp(t)
 	root := t.TempDir()
 	writeBackdated(t, root, "Film/film.mkv", strings.Repeat("v", 2048))
+	writeBackdated(t, root, "Unmatched (2017)/unmatched.mkv", strings.Repeat("v", 2048))
+	writeBackdated(t, root, "Unmatched (2017)/movie.nfo", `<movie><uniqueid type="tmdb">27205</uniqueid></movie>`)
 	pluginID := "tv.ether.examples.local-folders"
 	if _, err := a.db.ExecContext(ctx, `INSERT INTO plugins_installed(id,name,version,manifest,enabled,installed_at,updated_at) VALUES(?,?,?,?,1,1,1)`,
 		pluginID, "Local folders", "1.4.3", "{}"); err != nil {
@@ -347,6 +349,11 @@ func TestImportLocalFoldersPlugin(t *testing.T) {
 	matchKey := `match:` + mustJSON(t, []string{root, "Film"})
 	if _, err := a.db.ExecContext(ctx, `INSERT INTO plugins_kv(plugin,kkey,value,size) VALUES(?,?,?,?)`,
 		pluginID, matchKey, []byte(`{"tmdbId":603,"type":"movie"}`), 26); err != nil {
+		t.Fatal(err)
+	}
+	unmatched := mustJSON(t, []map[string]string{{"root": root, "name": "Unmatched (2017)"}})
+	if _, err := a.db.ExecContext(ctx, `INSERT INTO plugins_kv(plugin,kkey,value,size) VALUES(?,?,?,?)`,
+		pluginID, "unmatched", []byte(unmatched), len(unmatched)); err != nil {
 		t.Fatal(err)
 	}
 	a.importLocalFoldersPlugin(ctx)
@@ -371,6 +378,10 @@ func TestImportLocalFoldersPlugin(t *testing.T) {
 	rels, err := svc.LocalReleases(ctx, localmedia.IdentityFromIDs(core.IDs{TMDB: 603}, "movie"), -1, 0)
 	if err != nil || len(rels) != 1 {
 		t.Fatalf("imported match did not play: %+v %v", rels, err)
+	}
+	files, err := svc.ListFilesInDir(ctx, roots[0].ID, "Unmatched (2017)")
+	if err != nil || len(files) != 2 || files[1].MatchSource != "nfo" || files[1].TMDB != 27205 {
+		t.Fatalf("legacy unmatched folder did not get a fresh NFO match: %+v, %v", files, err)
 	}
 	// Once only: a second run changes nothing.
 	a.importLocalFoldersPlugin(ctx)
@@ -440,14 +451,29 @@ func TestArrRootsNoNestingAndOfflinePreservation(t *testing.T) {
 	moviesDir := filepath.Join(parent, "movies")
 	body := strings.Repeat("v", 4096)
 	writeBackdated(t, moviesDir, "Film (2001)/film.mkv", body)
+	writeBackdated(t, moviesDir, "Film (2001)/Subs/film.en.srt", "fixture subtitle")
 
 	svc := a.localMediaService()
 	lib, err := a.libraries.CreateLocalFolders(ctx, "All media", core.Presentations{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := svc.CreateRoot(ctx, lib.ID, parent); err != nil {
+	localRoot, err := svc.CreateRoot(ctx, lib.ID, parent)
+	if err != nil {
 		t.Fatal(err)
+	}
+	runner := localmedia.NewRunner(svc, localmedia.RunnerOptions{
+		ArrForRoot: a.localArrForRoot, SettleAge: time.Millisecond,
+	})
+	a.localFilesRunner = runner
+	t.Cleanup(runner.Close)
+	if _, err := runner.ScanRoot(ctx, fmt.Sprint(localRoot.ID)); err != nil {
+		t.Fatal(err)
+	}
+	dir := "movies/Film (2001)"
+	if files, err := svc.ListFilesInDir(ctx, localRoot.ID, dir); err != nil ||
+		len(files) != 1 || files[0].MatchState != localmedia.StateNeedsLook {
+		t.Fatalf("expected a file awaiting match before Arr discovery: %+v, %v", files, err)
 	}
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -460,6 +486,9 @@ func TestArrRootsNoNestingAndOfflinePreservation(t *testing.T) {
 	defer server.Close()
 	row := config.ArrIntegration{ID: "radarr-nest", Kind: "radarr", Name: "Radarr", URL: server.URL, APIKey: "k"}
 	if err := row.Normalize(); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.cfg.Update(func(c *config.Config) error { c.ArrIntegrations = []config.ArrIntegration{row}; return nil }); err != nil {
 		t.Fatal(err)
 	}
 	seedArrSnapshot(t, a, row, collections.ArrItem{
@@ -478,6 +507,16 @@ func TestArrRootsNoNestingAndOfflinePreservation(t *testing.T) {
 	roots, err := svc.ListRoots(ctx, 0)
 	if err != nil || len(roots) != 1 || roots[0].Path != filepath.Clean(parent) {
 		t.Fatalf("nested child root created under covering parent: %+v %v", roots, err)
+	}
+
+	// Wait for discovery's retry and verify it matched the unchanged file.
+	runner.Close()
+	files, err := svc.ListFilesInDir(ctx, localRoot.ID, dir)
+	if err != nil || len(files) != 1 || files[0].MatchSource != "arr" || files[0].TMDB != 603 {
+		t.Fatalf("expected a match from the newly mapped Arr path: %+v, %v", files, err)
+	}
+	if sidecars, err := svc.SidecarsOf(ctx, files[0].ID); err != nil || len(sidecars) != 1 || sidecars[0].Language != "en" {
+		t.Fatalf("retry lost the subtitle in Subs: %+v, %v", sidecars, err)
 	}
 
 	// Conversely, if only the child root exists, ensuring an enclosing parent mapping skips creating an overlapping ancestor.

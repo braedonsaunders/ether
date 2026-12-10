@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/logredact"
@@ -103,11 +104,14 @@ func (p *PlaybackSessionFailedPayload) SetPlaybackFailureReason(err error, title
 }
 
 // PublishPlaybackAttemptFailure reports failures that occur before a session exists.
-func (b *Bus) PublishPlaybackAttemptFailure(ctx context.Context, stage string, user *core.User, key core.RatingKey, title *core.Title, caps core.ClientCaps, err error, detail string) {
+func (b *Bus) PublishPlaybackAttemptFailure(ctx context.Context, stage string, user *core.User, key core.RatingKey, title *core.Title, caps core.ClientCaps, err error, detail string, requested time.Time) {
 	if b == nil || user == nil || !ReportablePlaybackFailure(ctx, caps, err) {
 		return
 	}
 	p := PlaybackSessionFailedPayload{Stage: stage, Error: strings.TrimSpace(logredact.Source(detail))}
+	if !requested.IsZero() {
+		p.RequestedAtMS = requested.UnixMilli()
+	}
 	p.Viewer = PlaybackViewerContext{ID: user.ID, Username: user.Username, DisplayName: user.Title}
 	p.Client = PlaybackClientContext{
 		ID: caps.ClientID, Name: cmp.Or(caps.DeviceName, caps.Device), Product: caps.Product,

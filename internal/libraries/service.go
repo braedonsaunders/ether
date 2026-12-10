@@ -297,8 +297,9 @@ func (s *Service) CreateCollection(ctx context.Context, name string, collectionI
 	if collectionID <= 0 {
 		return core.Library{}, fmt.Errorf("%w: collection library needs a collection", ErrInvalid)
 	}
-	if !SupportsCatalogueKind(mediaType) {
-		return core.Library{}, fmt.Errorf("%w: collection library type must be movie or show", ErrInvalid)
+	pluginID, kindKey, pluginKind := core.ParsePluginMediaType(string(mediaType))
+	if !pluginKind && !SupportsCatalogueKind(mediaType) {
+		return core.Library{}, fmt.Errorf("%w: unknown collection content kind", ErrInvalid)
 	}
 	if err := validatePresentations(p); err != nil {
 		return core.Library{}, err
@@ -318,7 +319,7 @@ func (s *Service) CreateCollection(ctx context.Context, name string, collectionI
 	}
 	lib := core.Library{
 		ID: id, Key: key, Name: name, Source: core.LibraryCollection,
-		MediaType: mediaType, CollectionID: collectionID, Present: p, Sort: int(id),
+		MediaType: mediaType, PluginID: pluginID, KindKey: kindKey, CollectionID: collectionID, Present: p, Sort: int(id),
 	}
 	for _, option := range options {
 		option(&lib)
@@ -614,7 +615,7 @@ func (s *Service) SetRules(ctx context.Context, id core.LibraryID, rules []core.
 		return err
 	}
 	pinnedType := ""
-	if lib.Source == core.LibraryPlugin || lib.Source == core.LibraryLocalFolders {
+	if lib.IsPluginBacked() || lib.Source == core.LibraryLocalFolders {
 		pinnedType = "mixed"
 	}
 	switch {
@@ -634,7 +635,7 @@ func (s *Service) SetRules(ctx context.Context, id core.LibraryID, rules []core.
 		normalized[i] = cp
 	}
 	compile := s.compileCatalogueRules
-	if lib.Source == core.LibraryPlugin {
+	if lib.IsPluginBacked() {
 		compile = func(specs []core.LibraryExclusion, fallback string) (*libraryfilter.Filter, error) {
 			if s.compilePluginPolicy != nil {
 				return s.compilePluginPolicy(ctx, lib.ID, specs, fallback)
@@ -726,11 +727,56 @@ func (s *Service) RestorePluginLibrary(ctx context.Context, plugin, kind string,
 // Purge removes an automatically withdrawn declaration, but retains owner
 // tombstones even across uninstall/reinstall of the same plugin identity.
 func (s *Service) Purge(ctx context.Context, id core.LibraryID) error {
-	_, err := s.db.ExecContext(ctx, "DELETE FROM libraries WHERE id=? AND deleted=0", int64(id))
-	if err == nil {
-		s.changed()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
 	}
-	return err
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `INSERT INTO libraries_retired_identities(id,plugin_id,kind_key)
+		SELECT id,plugin_id,kind_key FROM libraries WHERE id=? AND deleted=0
+		ON CONFLICT(id) DO NOTHING`, id); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM libraries WHERE id=? AND deleted=0`, id); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.changed()
+	return nil
+}
+
+// LegacyPluginSections includes retired kind identities so removing the
+// former owner of a hash slot cannot transfer that slot to another kind.
+func (s *Service) LegacyPluginSections(ctx context.Context) (map[int]core.MediaType, error) {
+	// A pre-upgrade hard deletion leaves a gap in the never-reused ID
+	// sequence. Its old kind is unknowable, so there is no safe replay.
+	var complete bool
+	if err := s.db.QueryRowContext(ctx, `SELECT (SELECT COUNT(*) FROM (
+		SELECT id FROM libraries UNION SELECT id FROM libraries_retired_identities
+	) identities)=(SELECT next-1 FROM libraries_seq WHERE id=1)`).Scan(&complete); err != nil {
+		return nil, err
+	}
+	if !complete {
+		return map[int]core.MediaType{}, nil
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT id,plugin_id,kind_key FROM libraries WHERE source='plugin'
+		UNION ALL SELECT id,plugin_id,kind_key FROM libraries_retired_identities WHERE plugin_id<>'' AND kind_key<>''`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	result := make(map[int]core.MediaType)
+	for rows.Next() {
+		var id int
+		var plugin, kind string
+		if err := rows.Scan(&id, &plugin, &kind); err != nil {
+			return nil, err
+		}
+		result[id] = core.PluginMediaType(plugin, kind)
+	}
+	return result, rows.Err()
 }
 
 // Retained returns declaration identity for plugin cleanup, including tombstones.

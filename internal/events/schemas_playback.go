@@ -172,15 +172,16 @@ type PlaybackSessionCompletedPayload struct {
 
 // PlaybackSessionFailedPayload is emitted when playback fails to start or continue.
 type PlaybackSessionFailedPayload struct {
-	ReasonCode  string `json:"reasonCode,omitempty" event:"label=Reason code;example=unreleased"`
-	Reason      string `json:"reason,omitempty" event:"label=Reason;example=not released until 12 Dec 2026"`
-	ReleaseDate string `json:"releaseDate,omitempty" event:"label=Release date;example=2026-12-12"`
-	SessionID   string `json:"sessionId,omitempty" event:"label=Session ID;example=sess_01"`
-	PlayID      string `json:"playId,omitempty" event:"label=Play ID;example=play_01"`
-	Stage       string `json:"stage,omitempty" event:"label=Failure stage;example=open"`
-	Error       string `json:"error" event:"label=Error message;example=all releases failed verification"`
-	ReleaseID   string `json:"releaseId,omitempty" event:"label=Release ID;example=rel_01"`
-	Indexer     string `json:"indexer,omitempty" event:"label=Indexer;example=NZBGeek"`
+	RequestedAtMS int64  `json:"requestedAtMs,omitempty" event:"label=Playback requested at;unit=ms"`
+	ReasonCode    string `json:"reasonCode,omitempty" event:"label=Reason code;example=unreleased"`
+	Reason        string `json:"reason,omitempty" event:"label=Reason;example=not released until 12 Dec 2026"`
+	ReleaseDate   string `json:"releaseDate,omitempty" event:"label=Release date;example=2026-12-12"`
+	SessionID     string `json:"sessionId,omitempty" event:"label=Session ID;example=sess_01"`
+	PlayID        string `json:"playId,omitempty" event:"label=Play ID;example=play_01"`
+	Stage         string `json:"stage,omitempty" event:"label=Failure stage;example=open"`
+	Error         string `json:"error" event:"label=Error message;example=all releases failed verification"`
+	ReleaseID     string `json:"releaseId,omitempty" event:"label=Release ID;example=rel_01"`
+	Indexer       string `json:"indexer,omitempty" event:"label=Indexer;example=NZBGeek"`
 	PlaybackSessionContext
 }
 

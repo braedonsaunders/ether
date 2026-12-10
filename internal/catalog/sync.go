@@ -237,6 +237,7 @@ func (c *Catalog) RunFeatureWorkers(ctx context.Context) {
 	}
 	var workers sync.WaitGroup
 	c.startFeatureWorkers(ctx, &workers)
+	workers.Go(func() { c.warmCollectionDetailsLoop(ctx) })
 	workers.Wait()
 }
 
@@ -719,19 +720,27 @@ func (c *Catalog) syncNewReleases(ctx context.Context) {
 // WarmDetails enriches up to limit browsable titles whose detailed metadata
 // (credits, crew, keywords, studios, runtime, content rating, seasons and
 // crowd recommendations) has not been fetched yet, plus returning series
-// whose detail TTL has expired. New releases (<120 days old) are warmed first,
-// followed by the most popular and most-voted titles. Settled titles are
-// marked detail=1 and never re-queried.
+// whose detail TTL has expired. Collection-backed libraries get a share of
+// the batch before the regular queues for new releases and popular titles.
+// Settled titles are marked detail=1 and never re-queried.
 func (c *Catalog) WarmDetails(ctx context.Context, limit int) (int, error) {
 	if !c.TMDBConfigured() || limit <= 0 {
 		return 0, nil
 	}
 	demand := c.tmdbDemand()
-	if !demand.any() {
-		return 0, nil
-	}
 	start := debuggate.Start(ctx, c.log)
 	now := c.now()
+	collectionLimit := limit
+	if demand.any() {
+		collectionLimit = max(1, limit/2)
+	}
+	keys, err := c.collectionDetailKeys(ctx, now.Unix(), 0, collectionLimit)
+	if err != nil {
+		return 0, err
+	}
+	if !demand.any() {
+		return c.warmKeys(ctx, keys)
+	}
 	recentCutoff := now.Add(-120 * 24 * time.Hour).Unix()
 	staleCutoff := now.Add(-c.staleAfter).Unix()
 	// Bounded reads, in priority order: undetailed recent releases (the
@@ -756,8 +765,10 @@ func (c *Catalog) WarmDetails(ctx context.Context, limit int) (int, error) {
 		typeTerm = `type='show'`
 	}
 	eligible := ` browsable=1 AND adult=0 AND ` + typeTerm + ` AND release_known=1 AND released_ts<=?`
-	var keys []core.RatingKey
 	seen := map[core.RatingKey]bool{}
+	for _, key := range keys {
+		seen[key] = true
+	}
 	type warmQuery struct {
 		sql  string
 		args []any
@@ -802,6 +813,62 @@ func (c *Catalog) WarmDetails(ctx context.Context, limit int) (int, error) {
 		c.log.DebugContext(ctx, "catalog: warm details batch", "candidates", len(keys), "warmed", warmed, "took", time.Since(start), "outcome", logredact.ErrorKind(err))
 	}
 	return warmed, err
+}
+
+// The app runs feature workers independently of the full catalogue scheduler.
+func (c *Catalog) warmCollectionDetailsLoop(ctx context.Context) {
+	const batch = 25
+	var after core.RatingKey
+	for ctx.Err() == nil {
+		if c.TMDBConfigured() && !c.syncing.Load() {
+			keys, err := c.collectionDetailKeys(ctx, c.now().Unix(), after, batch)
+			if err == nil {
+				// Move past titles whose details could not be fetched, and
+				// retry them on the next pass through the collection.
+				after = 0
+				if len(keys) == batch {
+					after = keys[len(keys)-1]
+				}
+				_, err = c.warmKeys(ctx, keys)
+			}
+			if err != nil && ctx.Err() == nil {
+				c.log.Warn("catalog: warm collection library details", "err", err)
+			}
+		}
+		if !sleepCtx(ctx, 90*time.Second) {
+			return
+		}
+	}
+}
+
+// Collection libraries can publish released summaries from hand-picked lists
+// even when no full TMDB library is enabled. Fetch the facts that restricted
+// viewers need for catalogue and rating checks through the same detail writer.
+func (c *Catalog) collectionDetailKeys(ctx context.Context, now int64, after core.RatingKey, limit int) ([]core.RatingKey, error) {
+	tables, err := existingTables(ctx, c.db, store.DialectOf(c.db))
+	if err != nil || !tables["libraries"] || !tables["collections_members"] {
+		return nil, err
+	}
+	rows, err := c.db.QueryContext(ctx, `SELECT DISTINCT t.key
+		FROM libraries l JOIN collections_members cm ON cm.spec_id=l.collection_id
+		JOIN catalog_titles t ON t.key=cm.key AND t.type=l.media_type
+		WHERE l.source='collection' AND l.hidden=0 AND l.deleted=0 AND cm.shared=1
+		AND t.browsable=1 AND t.detail=0 AND t.adult=0 AND t.tmdb_id>0 AND t.manual_type=''
+		AND t.release_known=1 AND t.released_ts<=? AND t.key>?
+		ORDER BY t.key LIMIT ?`, now, after, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var keys []core.RatingKey
+	for rows.Next() {
+		var key core.RatingKey
+		if err := rows.Scan(&key); err != nil {
+			return nil, err
+		}
+		keys = append(keys, key)
+	}
+	return keys, rows.Err()
 }
 
 // warmQueueSQL is the undetailed-by-popularity read of WarmDetails. The

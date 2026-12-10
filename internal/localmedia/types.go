@@ -321,6 +321,7 @@ type PersonalFolder struct {
 // PersonalDirectoryPage is one paged slice of a personal folder's subfolders
 // followed by its video leaves.
 type PersonalDirectoryPage struct {
+	Order       []core.RatingKey `json:"-"`
 	Folders     []PersonalFolder `json:"folders"`
 	Items       []PersonalItem   `json:"items"`
 	Total       int              `json:"total"`

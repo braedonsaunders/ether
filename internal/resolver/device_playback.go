@@ -245,6 +245,31 @@ func rankDevicePlayback(cands []candidate, mode, preferred string, menu bool, tr
 	return cands
 }
 
+// preferMobileAudioCopy is the foreground Auto tie-break. Preserve the
+// ranked picture quality and the owner's release and language preferences.
+func preferMobileAudioCopy(cands []candidate) {
+	lead := cands[0]
+	if lead.audio != audioConverts || lead.videoPenalty != 0 || lead.rel.Info.Height <= 0 {
+		return
+	}
+	for i := 1; i < len(cands); i++ {
+		c := cands[i]
+		a, b := lead.rel.Info, c.rel.Info
+		if !sameDevicePreferenceBand(lead, c, false) || !samePreferenceTier(lead, c) ||
+			lead.keys.position != c.keys.position || lead.keys.height != c.keys.height ||
+			lead.keys.revision != c.keys.revision || lead.cf != c.cf ||
+			a.Height != b.Height || a.Source != b.Source || a.VideoCodec != b.VideoCodec ||
+			a.HDR10 != b.HDR10 || a.DolbyVision != b.DolbyVision || a.Stereo3D != b.Stereo3D {
+			return
+		}
+		if c.audio == audioCopies {
+			copy(cands[1:i+1], cands[:i])
+			cands[0] = c
+			return
+		}
+	}
+}
+
 func sameDevicePreferenceBand(a, b candidate, only bool) bool {
 	return a.preferredStereo == b.preferredStereo && a.localFirst == b.localFirst && a.identityWeak == b.identityWeak && a.audioUnverified == b.audioUnverified && a.audioEvidence == b.audioEvidence && a.trackPreference == b.trackPreference &&
 		(only || a.policy.Fallback == b.policy.Fallback && a.langOK == b.langOK && a.bandwidth == b.bandwidth)

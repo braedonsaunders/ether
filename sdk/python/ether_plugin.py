@@ -4566,6 +4566,9 @@ class PlayableSource(TypedDict, total=False):
     sha256: str
     sha1: str
     crc32: str
+    sha256s: List[str]
+    sha1s: List[str]
+    crc32s: List[str]
     maxBytes: int
     expiresAt: int
     container: ContainerRef

@@ -301,6 +301,8 @@ func (t *Thumbnails) extractPreviews(ctx context.Context, src core.TrickplaySour
 	defer os.RemoveAll(dir)
 	const prefix = "keyframe-"
 	copyArgs := []string{"-nostdin", "-hide_banner", "-loglevel", "error"}
+	rangeArgs := []string{"-initial_request_size", "262144", "-request_size", "262144", "-multiple_requests", "1"}
+	var rangeArgOffsets []int
 	var start time.Duration
 	if src.Info.FormatStartTime != nil {
 		start = *src.Info.FormatStartTime
@@ -317,6 +319,13 @@ func (t *Thumbnails) extractPreviews(ctx context.Context, src core.TrickplaySour
 			input = scoped
 		}
 		copyArgs = append(copyArgs, inputSafetyArgs(input, false)...)
+		if t.previewInput != nil && isNetworkURL(input) {
+			// Leave the per-seek budget available for the container index
+			// and target packet. An open-ended HTTP read can spend it all
+			// while FFmpeg is still probing the header.
+			rangeArgOffsets = append(rangeArgOffsets, len(copyArgs))
+			copyArgs = append(copyArgs, rangeArgs...)
+		}
 		seek := previewSeek(src.Info.Keyframes, src.Info.KeyframesSource, at, start, reorder)
 		copyArgs = append(copyArgs, "-threads", "1", "-probesize", "1048576", "-analyzeduration", "500000",
 			"-ss", strconv.FormatFloat(seek.Seconds(), 'f', 6, 64), "-noaccurate_seek", "-i", input)
@@ -325,7 +334,17 @@ func (t *Thumbnails) extractPreviews(ctx context.Context, src core.TrickplaySour
 		name := filepath.Join(dir, prefix+strconv.Itoa(index)+".mkv")
 		copyArgs = append(copyArgs, "-map", fmt.Sprintf("%d:v:0", index), "-c:v", "copy", "-frames:v", "1", "-f", "matroska", name)
 	}
-	copyErr := t.runner.Run(ctx, Command{Path: t.ffmpegPath(), Args: copyArgs, PreviewPriority: true})
+	var stderr tailWriter
+	copyCmd := Command{Path: t.ffmpegPath(), Args: copyArgs, Stderr: &stderr, PreviewPriority: true}
+	copyErr := t.runner.Run(ctx, copyCmd)
+	if copyErr != nil && len(rangeArgOffsets) > 0 && unsupportedPreviewRangeOption(stderr.String()) {
+		// Custom builds that predate bounded HTTP requests still get the
+		// original extraction path. The option parser failed before opening input.
+		for _, offset := range slices.Backward(rangeArgOffsets) {
+			copyCmd.Args = slices.Delete(copyCmd.Args, offset, offset+len(rangeArgs))
+		}
+		copyErr = t.runner.Run(ctx, copyCmd)
+	}
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
@@ -351,6 +370,11 @@ func (t *Thumbnails) extractPreviews(ctx context.Context, src core.TrickplaySour
 		jpegs, err = t.decodePreviews(ctx, dir, prefix, len(targets), copied, "")
 	}
 	return jpegs, errors.Join(copyErr, err)
+}
+
+func unsupportedPreviewRangeOption(stderr string) bool {
+	return strings.Contains(stderr, "Unrecognized option 'initial_request_size'") ||
+		strings.Contains(stderr, "Unrecognized option 'request_size'")
 }
 
 func (t *Thumbnails) decodePreviews(ctx context.Context, dir, prefix string, count int, copied []int, hardware string) ([][]byte, error) {

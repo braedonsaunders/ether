@@ -76,7 +76,7 @@ func writeMembersTx(ctx context.Context, tx *sql.Tx, isPG bool, ref core.ItemRef
 		return err
 	}
 	if count == 0 {
-		return nil
+		return syncPlaylistOrderTx(ctx, tx, ref, count)
 	}
 	members := `SELECT ?, CAST(m.key AS INTEGER), m.value FROM json_each(?) m WHERE TRUE`
 	if isPG {
@@ -87,7 +87,10 @@ INSERT INTO plugin_item_members(item_ref, position, member_ref)
 `+members+`
 ON CONFLICT(item_ref, position) DO UPDATE SET member_ref = excluded.member_ref
 WHERE plugin_item_members.member_ref <> excluded.member_ref`, string(ref), membersJSON)
-	return err
+	if err != nil {
+		return err
+	}
+	return syncPlaylistOrderTx(ctx, tx, ref, count)
 }
 
 // CountMembersMany counts the stored members of explicit lists in batches.

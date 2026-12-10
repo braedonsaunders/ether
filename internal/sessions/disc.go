@@ -164,6 +164,8 @@ func (b *Broker) openDiscColdExcluding(ctx, lifetime context.Context, req fronte
 		if m, ok := ps.Source.(interface{ DiscMenus() iso.Menus }); ok {
 			format = m.DiscMenus().Engine(start)
 		}
+		discReleaseID = ps.SourceReleaseID()
+		b.rememberDiscTitle(req.Viewer.ID, req.Item, ps.Source, discReleaseID)
 		if format == disc.BDJ {
 			if err := authorizeBDJ(); err != nil {
 				_ = media.Close()
@@ -178,10 +180,8 @@ func (b *Broker) openDiscColdExcluding(ctx, lifetime context.Context, req fronte
 			_ = media.Close()
 			return fmt.Errorf("disc format %s does not match selected %s offer: %w", format, attempt.expected, disc.ErrUnsupported)
 		}
-		discReleaseID = ps.SourceReleaseID()
 		preparedSource, preparedInfo = ps.Source, core.CloneMediaInfo(ps.Info)
 		media = b.discCache.Wrap(media, discReleaseID)
-		b.rememberDiscTitle(req.Viewer.ID, req.Item, ps.Source, discReleaseID)
 		if format == disc.BDJ && b.bdjImagesMissing(operationCtx, media, discReleaseID) {
 			_ = media.Close()
 			return disc.ErrMenuResourcesMissing
@@ -868,7 +868,14 @@ func (b *Broker) rememberDiscTitle(viewer int64, item core.RatingKey, source cor
 	if b.discTitles == nil || len(b.discTitles) >= 4096 {
 		b.discTitles = make(map[discTitleKey]discTitle)
 	}
-	b.discTitles[key] = discTitle{menus: menus, release: release, until: b.deps.Now().Add(24 * time.Hour)}
+	entry := discTitle{menus: menus, release: release, until: b.deps.Now().Add(24 * time.Hour)}
+	b.discTitles[key] = entry
+	if release != "" {
+		if b.discReleaseFacts == nil || len(b.discReleaseFacts) >= 4096 {
+			b.discReleaseFacts = make(map[discReleaseKey]discTitle)
+		}
+		b.discReleaseFacts[discReleaseKey{viewer: viewer, item: item, release: release}] = entry
+	}
 }
 
 func (b *Broker) markDiscTitleBDJ(viewer int64, item core.RatingKey, release string) {
@@ -892,9 +899,13 @@ func (b *Broker) markDiscTitleBDJ(viewer int64, item core.RatingKey, release str
 func (b *Broker) CachedDisc(viewer int64, item frontend.RatingKey) (string, disc.DiscFormat) {
 	b.mu.Lock()
 	entry := b.discTitles[discTitleKey{viewer, item}]
+	bdjUntil := b.discBDJ[discReleaseKey{viewer: viewer, item: item, release: entry.release}]
 	b.mu.Unlock()
 	if !entry.until.After(b.deps.Now()) {
 		return "", ""
+	}
+	if bdjUntil.After(b.deps.Now()) {
+		return "bluray", disc.BDJ
 	}
 	if entry.menus.TopMenu != "" {
 		return entry.menus.Format, entry.menus.TopMenu
@@ -904,13 +915,14 @@ func (b *Broker) CachedDisc(viewer int64, item frontend.RatingKey) (string, disc
 
 func (b *Broker) CachedDiscRelease(viewer int64, item frontend.RatingKey, release string) (string, disc.DiscFormat) {
 	b.mu.Lock()
-	bdjUntil := b.discBDJ[discReleaseKey{viewer: viewer, item: item, release: release}]
-	entry := b.discTitles[discTitleKey{viewer, item}]
+	key := discReleaseKey{viewer: viewer, item: item, release: release}
+	bdjUntil := b.discBDJ[key]
+	entry := b.discReleaseFacts[key]
 	b.mu.Unlock()
 	if bdjUntil.After(b.deps.Now()) {
 		return "bluray", disc.BDJ
 	}
-	if entry.release != release || !entry.until.After(b.deps.Now()) {
+	if !entry.until.After(b.deps.Now()) {
 		return "", ""
 	}
 	return entry.menus.Format, entry.menus.Engine("topMenu")

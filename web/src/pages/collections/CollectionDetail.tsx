@@ -1,3 +1,4 @@
+import { useCollectionLibraries } from "./ContentScope";
 import {
   collectionPreviewError,
   collectionStatus,
@@ -146,12 +147,18 @@ export function CollectionDetail({
     : spec.rotate.every === "weekly"
       ? tn(spec.rotate.size, "Rotates {count} title weekly", "Rotates {count} titles weekly")
       : tn(spec.rotate.size, "Rotates {count} title daily", "Rotates {count} titles daily");
+  const kindLabel = useCollectionLibraries().find(
+    (library) => library.mediaType === spec.mediaType,
+  )?.label;
+  const selectedKinds = spec.contentScope?.some(
+    (scope) => scope.startsWith("plugin:") || scope === "all",
+  );
   const catalogSource =
     spec.mediaType === "movie"
       ? t("Movies")
       : spec.mediaType === "show"
         ? t("TV shows")
-        : t("Everything in your catalogue");
+        : kindLabel || t("Everything in your catalogue");
   const rules = (
     <details
       open={template ? true : undefined}
@@ -314,8 +321,10 @@ export function CollectionDetail({
                   {spec.mediaType === "show"
                     ? t("TV shows")
                     : spec.mediaType === "mixed"
-                      ? t("Movies & TV shows")
-                      : t("Movies")}
+                      ? selectedKinds
+                        ? t("Mixed content")
+                        : t("Movies & TV shows")
+                      : kindLabel || t("Movies")}
                 </span>
               )}
               {(() => {

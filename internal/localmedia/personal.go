@@ -67,11 +67,21 @@ func (s *Service) ensurePersonalFolderChainTx(ctx context.Context, tx *sql.Tx, l
 		if err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx,
+		result, err := tx.ExecContext(ctx,
 			`INSERT INTO local_personal_folders(id, library_id, path, parent_path, name)
 			VALUES(?, ?, ?, ?, ?) ON CONFLICT(library_id, path) DO NOTHING`,
-			folderID, int64(libraryID), folderPath, folderParent, folderName); err != nil {
+			folderID, int64(libraryID), folderPath, folderParent, folderName)
+		if err != nil {
 			return err
+		}
+		inserted, err := result.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if inserted > 0 {
+			if err := writePersonalSearch(ctx, tx, int64(libraryID), 0, folderID, folderName); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -100,6 +110,9 @@ func (s *Service) upsertPersonalTx(ctx context.Context, tx *sql.Tx, libraryID co
 			folder_chain=excluded.folder_chain,
 			title=excluded.title`,
 		fileID, int64(libraryID), parentPath, mtimeNano, string(chainJSON), title); err != nil {
+		return err
+	}
+	if err := writePersonalSearch(ctx, tx, int64(libraryID), 1, fileID, title); err != nil {
 		return err
 	}
 	if hadOld && oldParent != "" && oldParent != parentPath {

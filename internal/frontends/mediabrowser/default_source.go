@@ -29,7 +29,7 @@ func (i *instance) defaultMediaSource(r *http.Request, viewer *frontend.Viewer, 
 		return source
 	}
 	dev := device(r)
-	capability, err := i.host.Capabilities.Build(i.identityContext(r), frontend.CapabilityRequest{Viewer: viewer, Device: caps.DeviceInfo{Protocol: i.protocol, ClientID: dev.ID, Product: dev.Client, DeviceName: dev.DeviceName, Version: dev.Version}, UserAgent: r.UserAgent()})
+	capability, err := i.host.Capabilities.Build(i.identityContext(r), frontend.CapabilityRequest{Viewer: viewer, Device: caps.DeviceInfo{Protocol: i.protocol, ClientID: dev.ID, Product: dev.Client, Platform: dev.Platform, DeviceName: dev.DeviceName, Version: dev.Version}, UserAgent: r.UserAgent()})
 	if err != nil {
 		return source
 	}
@@ -43,7 +43,12 @@ func (i *instance) defaultMediaSource(r *http.Request, viewer *frontend.Viewer, 
 	source = i.mediaSourceDTO(id, media)
 	source["SupportsDirectPlay"], source["SupportsDirectStream"], source["SupportsTranscoding"] = plan.DirectPlay, plan.DirectStream, plan.Transcoding
 	if i.protocol == "jellyfin" {
-		offerJellyfinStatic(source, planReq.Intent.Options)
+		if !caps.AndroidMobile(capability.Client) {
+			offerJellyfinStatic(source, planReq.Intent.Options)
+		} else {
+			// Findroid builds its /Videos/.../stream URL for File sources.
+			source["Protocol"], source["IsRemote"] = "File", false
+		}
 	}
 	if plan.DirectPlay || plan.DirectStream {
 		if path := i.lazySourceURL(r, credential, planReq); path != "" {
@@ -91,7 +96,7 @@ func (i *instance) warmDetail(r *http.Request, viewer *frontend.Viewer, key fron
 		return
 	}
 	dev := device(r)
-	capability, err := i.host.Capabilities.Build(i.identityContext(r), frontend.CapabilityRequest{Viewer: viewer, Device: caps.DeviceInfo{Protocol: i.protocol, ClientID: dev.ID, Product: dev.Client, DeviceName: dev.DeviceName, Version: dev.Version}, UserAgent: r.UserAgent()})
+	capability, err := i.host.Capabilities.Build(i.identityContext(r), frontend.CapabilityRequest{Viewer: viewer, Device: caps.DeviceInfo{Protocol: i.protocol, ClientID: dev.ID, Product: dev.Client, Platform: dev.Platform, DeviceName: dev.DeviceName, Version: dev.Version}, UserAgent: r.UserAgent()})
 	if err != nil {
 		return
 	}
@@ -110,7 +115,7 @@ func (i *instance) warmVersion(r *http.Request, viewer *frontend.Viewer, key fro
 		return
 	}
 	dev := device(r)
-	capability, err := i.host.Capabilities.Build(i.identityContext(r), frontend.CapabilityRequest{Viewer: viewer, Device: caps.DeviceInfo{Protocol: i.protocol, ClientID: dev.ID, Product: dev.Client, DeviceName: dev.DeviceName, Version: dev.Version}, UserAgent: r.UserAgent()})
+	capability, err := i.host.Capabilities.Build(i.identityContext(r), frontend.CapabilityRequest{Viewer: viewer, Device: caps.DeviceInfo{Protocol: i.protocol, ClientID: dev.ID, Product: dev.Client, Platform: dev.Platform, DeviceName: dev.DeviceName, Version: dev.Version}, UserAgent: r.UserAgent()})
 	if err != nil {
 		return
 	}

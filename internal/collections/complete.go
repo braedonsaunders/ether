@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -36,7 +37,7 @@ func (s *Service) ListOwnedComplete(ctx context.Context, user *core.User, typ co
 		if err != nil {
 			return nil, false, fmt.Errorf("collections: complete list: %w", err)
 		}
-		if len(keys) > 0 && (row.spec.MediaType != MediaMixed || typ == "" || len(sectionKeys(keys, typ)) > 0) {
+		if len(keys) > 0 && (row.spec.MediaType != MediaMixed || typ == "" || len(s.sectionKeysFor(ctx, keys, typ)) > 0) {
 			out = append(out, s.collectionFor(ctx, row.withMembership(ms), user, typ, keys))
 		}
 	}
@@ -72,19 +73,21 @@ func (s *Service) visitOwned(ctx context.Context, user *core.User, typ core.Medi
 		}
 		var cols []core.Collection
 		var err error
-		if sharedOnly {
+		useCardHeaders := sharedOnly && (typ == "" || typ == core.TypeMovie || typ == core.TypeShow) &&
+			!slices.ContainsFunc(batchRows, func(r *specRow) bool { return rowNeedsPluginServing(r.spec) })
+		if useCardHeaders {
 			keys := make([]core.RatingKey, 0, len(batchRows))
 			for _, row := range batchRows {
 				key := row.key()
 				if row.spec.MediaType == MediaMixed {
-					key = core.SectionCollectionKey(key, typ)
+					key = s.sectionCollectionKey(ctx, key, typ)
 				}
 				keys = append(keys, key)
 			}
 			cards, e := s.CollectionReadHeaders(ctx, user, keys, true)
 			err = e
 			for _, key := range keys {
-				if col := cards[key]; col != nil && col.Type == typ {
+				if col := cards[key]; col != nil && (typ == "" || col.Type == typ) {
 					cols = append(cols, *col)
 				}
 			}
@@ -160,7 +163,7 @@ func (s *Service) collectionHeaders(ctx context.Context, rows []*specRow, user *
 	for i, row := range rows {
 		keys := served[i]
 		if row.spec.MediaType == MediaMixed && typ != "" {
-			keys = sectionKeys(keys, typ)
+			keys = s.sectionKeysFor(ctx, keys, typ)
 		}
 		for _, key := range keys[:min(len(keys), 4)] {
 			if !artSeen[key] {
@@ -169,7 +172,7 @@ func (s *Service) collectionHeaders(ctx context.Context, rows []*specRow, user *
 			}
 		}
 	}
-	titles, _ := s.mirror.ArtSummary(ctx, artKeys)
+	titles, _ := s.artSummaryTitles(ctx, artKeys)
 	art := make(map[core.RatingKey]core.Title, len(titles))
 	for _, title := range titles {
 		art[title.Key] = title
@@ -195,8 +198,13 @@ func (s *Service) plainPersistedMembers(row *specRow) bool {
 	return !row.lastBuilt.IsZero() && row.buildHash != "" && plainCollectionSpec(row.spec)
 }
 
+func rowNeedsPluginServing(sp core.CollectionSpec) bool {
+	return isPluginMediaType(sp.MediaType) || specHasNonCatalogScopes(sp) || hasPluginHandPick(sp)
+}
+
 func plainCollectionSpec(sp core.CollectionSpec) bool {
-	if sp.Refresh == RefreshLive || sp.ReleaseMode == "upcoming" || sp.ReleaseMode == "mixed" ||
+	if (sp.MediaType != MediaMovie && sp.MediaType != MediaShow) || rowNeedsPluginServing(sp) ||
+		sp.Refresh == RefreshLive || sp.ReleaseMode == "upcoming" || sp.ReleaseMode == "mixed" ||
 		sp.HasLibraryScope() || sp.MediaType == MediaMixed || sp.Sort == "personal" || sp.Limit > 0 || sp.Rotate != nil {
 		return false
 	}
@@ -327,12 +335,13 @@ func (s *Service) preloadMembers(ctx context.Context, rows []*specRow) error {
 			ids = append(ids, row.id)
 		}
 	}
-	keys, unshared, err := s.loadMembersMany(ctx, ids)
+	keys, refs, unshared, err := s.loadMembersManyWithRefs(ctx, ids)
 	if err != nil {
 		return err
 	}
 	for _, row := range missing {
 		ms := s.newMemberSet(row.spec, keys[row.id], unshared[row.id], row.lastBuilt, row.changedAt, row.buildHash)
+		ms.itemRefs = refs[row.id]
 		if row.spec.Refresh == RefreshLive {
 			ms.loadedAt = row.lastBuilt
 		}
@@ -367,7 +376,7 @@ func (s *Service) listCompleteUntil(ctx context.Context, user *core.User, typ co
 		if err != nil {
 			return nil, fmt.Errorf("collections: complete list: %w", err)
 		}
-		if len(keys) > 0 && (row.spec.MediaType != MediaMixed || typ == "" || len(sectionKeys(keys, typ)) > 0) {
+		if len(keys) > 0 && (row.spec.MediaType != MediaMixed || typ == "" || len(s.sectionKeysFor(ctx, keys, typ)) > 0) {
 			c := s.collectionFor(ctx, row.withMembership(ms), user, typ, keys)
 			if accept != nil {
 				yes, e := accept(c)

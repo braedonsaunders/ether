@@ -1068,8 +1068,8 @@ func (i *instance) detail(w http.ResponseWriter, r *http.Request) {
 				audioOrdinal, chosenAudio := 0, -1
 				chosenLanguage := ""
 				choseDefault := false
-				// An unresolved estimate is not a probed source. Required Silo
-				// numbers stay zero and strings stay empty until playback resolves it.
+				// Track details require a probe. Release facts can still
+				// describe the version before playback.
 				estimated := version.Media.Estimated
 				streams := version.Media.Streams
 				if estimated {
@@ -1250,13 +1250,32 @@ func (i *instance) detail(w http.ResponseWriter, r *http.Request) {
 				container, duration, size, bitrate := version.Media.Container, int64(version.Media.Duration.Seconds()), version.Media.Size, version.Media.BitrateKbps
 				if estimated {
 					container, duration, size, bitrate = "", 0, 0, 0
+					if version.Display.Height > 0 {
+						resolution = strconv.Itoa(version.Display.Height) + "p"
+					}
+					audio, hdr = version.Display.AudioCodec, version.Display.HDR
 				}
+				if version.Display.Size > 0 {
+					size = version.Display.Size
+				}
+				// Silo’s Apple DTO decodes file_size as a required Int64.
+				// Zero remains the compatibility value for an unknown size.
 				item := map[string]any{"file_id": id, "resolution": resolution, "codec_video": video, "codec_audio": audio, "hdr": hdr, "container": container, "duration": duration, "file_size": size, "bitrate": bitrate, "added_at": d.Title.DateAdded(time.Now()).UTC().Format("2006-01-02T15:04:05.000Z")}
 				if d.Title.DateAdded(time.Now()).IsZero() {
 					delete(item, "added_at")
 				}
-				if version.FileName != "" {
-					item["file_name"] = version.FileName
+				if fileName := frontend.ReleaseDisplayName(frontend.Release{Name: version.FileName}); fileName != "" {
+					item["file_name"] = fileName
+				} else if version.Display.ReleaseName != "" {
+					item["file_name"] = version.Display.ReleaseName
+				} else if estimated && resolution == "" && audio == "" && !hdr && version.Display.Label != "" {
+					item["file_name"] = version.Display.Label
+				}
+				if version.Display.Label != "" {
+					item["quality_label"] = version.Display.Label
+				}
+				if version.Display.ReleaseName != "" {
+					item["release_name"] = version.Display.ReleaseName
 				}
 				if playedSource != nil && playedSource.ReleaseDigest != "" {
 					sum := sha256.Sum256([]byte(version.ID))

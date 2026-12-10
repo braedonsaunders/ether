@@ -121,7 +121,7 @@ export function ConfigSection({
   /** Which groups to render; all of them when omitted. Hidden groups keep their edits. */
   show?: (group: FieldGroup, index: number) => boolean;
   /** Disables fields that do not apply for the current draft while preserving their values. */
-  fieldHelp?: (field: FieldDef, response: ConfigResponse) => ReactNode;
+  fieldHelp?: (field: FieldDef, response: ConfigResponse, draft: Obj) => ReactNode;
   fieldDisabled?: (field: FieldDef, draft: Obj) => boolean;
 }) {
   const { refreshDashboard } = useApp();
@@ -189,7 +189,7 @@ export function ConfigSection({
   const renderField = (f: FieldDef, reactKey: string) => (
     <SchemaField
       key={reactKey}
-      def={config.data && fieldHelp ? { ...f, help: fieldHelp(f, config.data) } : f}
+      def={config.data && fieldHelp ? { ...f, help: fieldHelp(f, config.data, draft) } : f}
       value={draft[f.key]}
       path={`${configKey}.${f.key}`}
       error={errors[`${configKey}.${f.key}`]}

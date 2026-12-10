@@ -608,10 +608,14 @@ type PlayableSource struct {
 	KeepHeadersOnRedirect []string          `json:"keepHeadersOnRedirect,omitempty"`
 	BlobRef               string            `json:"blobRef,omitempty"`
 	SHA256                string            `json:"sha256,omitempty"`
-	// SHA1 and CRC32 are hex digests checked against the served bytes,
-	// including a release's selected file or container member; Size too.
-	SHA1      string         `json:"sha1,omitempty"`
-	CRC32     string         `json:"crc32,omitempty"`
+	SHA1                  string            `json:"sha1,omitempty"`
+	CRC32                 string            `json:"crc32,omitempty"`
+	// Digest lists accept up to 64 hex values each (64 digits for SHA-256,
+	// 40 for SHA-1, 8 for IEEE CRC32). Each declared kind must match one of
+	// its values. The scalar digest is also accepted for that kind.
+	SHA256s   []string       `json:"sha256s,omitempty"`
+	SHA1s     []string       `json:"sha1s,omitempty"`
+	CRC32s    []string       `json:"crc32s,omitempty"`
 	MaxBytes  int64          `json:"maxBytes,omitempty"`
 	ExpiresAt int64          `json:"expiresAt,omitempty"`
 	Container *ContainerRef  `json:"container,omitempty"`

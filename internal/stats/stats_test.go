@@ -67,14 +67,25 @@ func TestInfuseActivityRequiresPlaybackReport(t *testing.T) {
 	play.ID, play.Key, play.ViewerState = "infuse-play", core.MovieKey(2), "playing"
 	position := int64(0)
 	play.ViewOffset = &position
+	attempt := *read
+	attempt.ID, attempt.Key, attempt.BytesServed = "infuse-attempt", core.MovieKey(3), 0
+	attempt.PlaybackInfoRead = true
+	attempt.Experience = &core.PlayExperience{Requested: true, RequestedAt: now}
 	if err := s.Record(ctx, read, true, ""); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.Record(ctx, &play, true, ""); err != nil {
 		t.Fatal(err)
 	}
+	if err := s.Record(ctx, &attempt, true, ""); err != nil {
+		t.Fatal(err)
+	}
 	history, err := s.History(ctx, now.Add(-time.Hour), now.Add(time.Hour), 1, 10)
-	if err != nil || len(history) != 1 || history[0].ID != play.ID {
+	got := make(map[string]bool, len(history))
+	for _, row := range history {
+		got[row.ID] = true
+	}
+	if err != nil || len(history) != 2 || !got[play.ID] || !got[attempt.ID] {
 		t.Fatalf("history = %+v, err = %v", history, err)
 	}
 }

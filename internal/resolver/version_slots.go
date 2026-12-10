@@ -1589,8 +1589,8 @@ func (s *Service) DiscVariants(ctx context.Context, req core.ResolveRequest, exa
 	search := s.searchRequest(ctx, req.Title)
 	// The broker validates the selected source during open. Here an eligible
 	// offer is enough to proceed while slower indexers finish discovery.
-	prep := &searchPreparation{ctx: ctx, svc: s, search: search, seen: make(map[string]bool)}
 	discProfile := s.ProfileForTitle(ctx, req.Client, req.User, req.Title)
+	prep := &searchPreparation{ctx: ctx, svc: s, req: req, search: search, profile: discProfile, seen: make(map[string]bool)}
 	hasEligible := func(results []core.Release) bool {
 		offers, err := s.versionSlotsWithResults(ctx, req, core.MaxVariants, true, results, true)
 		if err != nil {

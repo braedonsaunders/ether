@@ -2,6 +2,7 @@ package experience
 
 import (
 	"context"
+	"reflect"
 	"slices"
 	"strings"
 
@@ -239,6 +240,25 @@ func personalPassThroughSort(sort core.SortOrder) bool {
 	return false
 }
 
+func canUsePersonalRankSort(q frontend.ItemQuery) bool {
+	switch q.Sort {
+	case core.SortTitle, core.SortAdded, core.SortReleased, core.SortYear,
+		core.SortRating, core.SortPopularity, core.SortDuration, core.SortIndex:
+	default:
+		return false
+	}
+	if q.Watched != nil && q.Favorite != nil || q.Role != "" || q.Season != nil ||
+		(q.Limit <= 0 && q.AdjacentTo == 0) || q.Limit > 5000 {
+		return false
+	}
+	f := q.Filter
+	// These fields govern catalogue membership, not personal folders.
+	f.CatalogueSources = nil
+	f.ExtraRules = nil
+	f.ExtraFallback = ""
+	return reflect.DeepEqual(f, core.Filter{})
+}
+
 func (s *Service) pageAndFilterPersonal(ctx context.Context, v *core.User, lib core.Library, folderKey core.RatingKey, q frontend.ItemQuery) (core.Page, error) {
 	if s.d.LocalPersonal == nil {
 		return core.Page{Items: []core.Title{}, Total: 0, TotalExact: true}, nil
@@ -249,6 +269,10 @@ func (s *Service) pageAndFilterPersonal(ctx context.Context, v *core.User, lib c
 		(q.Sort == core.SortTitle && q.Desc) ||
 		(q.Sort == core.SortAdded && !q.Desc) ||
 		strings.TrimSpace(q.Filter.Query) != "" || len(q.Filter.TitleFilters) > 0
+	if needsPostFilter && canUsePersonalRankSort(q) {
+		q.PersonalRankSort = true
+		needsPostFilter = false
+	}
 	if !needsPostFilter {
 		anchor := q.StartAt
 		if q.AdjacentTo != 0 {
@@ -275,6 +299,7 @@ func (s *Service) pageAndFilterPersonal(ctx context.Context, v *core.User, lib c
 		}
 	}
 	batch := q
+	batch.PersonalRankSort = false
 	if q.Sort != core.SortAdded || !q.Desc {
 		batch.Sort = ""
 	}
@@ -375,6 +400,13 @@ func (s *Service) localPersonalLibraryItems(ctx context.Context, v *core.User, d
 	}
 	if s.d.LocalPersonal == nil {
 		return core.Page{}, false, nil
+	}
+	if indexed, ok := s.d.LocalPersonal.(interface {
+		BrowseMixedTitleRank(context.Context, *core.User, core.Library, frontend.ItemQuery) (core.Page, bool, error)
+	}); ok {
+		if page, handled, err := indexed.BrowseMixedTitleRank(ctx, v, lib, q); handled || err != nil {
+			return page, handled, err
+		}
 	}
 	catQ := q
 	catQ.UnservedTypes = slices.DeleteFunc(slices.Clone(q.UnservedTypes), func(kind string) bool {

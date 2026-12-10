@@ -515,14 +515,15 @@ type Library struct {
 	Sources []string      `json:"sources"`
 	// Empty selects the first configured provider that supports MediaType.
 	MetadataSource string `json:"metadataSource,omitempty"`
-	// Builtin only: TypeMovie or TypeShow.
+	// Builtin, catalogue, or collection content type ("movie", "show", or
+	// "plugin:<plugin_id>:<kind_key>" when backed by a plugin kind).
 	MediaType MediaType `json:"mediaType,omitempty"`
-	// Plugin only.
+	// Plugin kind ownership (set on LibraryPlugin and on plugin-kind LibraryCollection).
 	PluginID string `json:"pluginId,omitempty"`
 	KindKey  string `json:"kindKey,omitempty"` // MediaKind.Key within that plugin
-	// Collection only: the owner collection whose titles this library
+	// Collection only: the owner collection whose items this library
 	// shows (an MDBList list, a Trakt list, a smart rule, a hand-made
-	// list…). MediaType pins movie|show. A deleted
+	// list…). MediaType/PluginID/KindKey pin one content kind. A deleted
 	// collection leaves the library empty, never an error.
 	CollectionID int64 `json:"collectionId,omitempty"`
 	// Visibility rules for this library. Built-in libraries 1 and 2
@@ -556,6 +557,23 @@ type Library struct {
 	Hidden         bool      `json:"hidden"` // owner hid it from all clients (still in console)
 	CreatedAt      time.Time `json:"createdAt"`
 	UpdatedAt      time.Time `json:"updatedAt"`
+}
+
+// IsPluginBacked reports whether l holds plugin-kind items (either a direct
+// plugin library or a collection library pinned to one plugin content kind).
+func (l Library) IsPluginBacked() bool {
+	return l.Source == LibraryPlugin || (l.Source == LibraryCollection && l.PluginID != "" && l.KindKey != "")
+}
+
+// ContentKind returns the canonical content kind of l ("movie", "show", or
+// "plugin:<plugin_id>:<kind_key>" when backed by a plugin kind).
+func (l Library) ContentKind() MediaType {
+	if l.PluginID != "" && l.KindKey != "" {
+		if mt := PluginMediaType(l.PluginID, l.KindKey); mt != "" {
+			return mt
+		}
+	}
+	return l.MediaType
 }
 
 // Library experiences name how an app presents a library: watch (films and
@@ -601,14 +619,14 @@ func EffectiveLibraryExperience(declared string, class MediaClass) string {
 }
 
 // EffectiveCardShape resolves the library's card shape: the owner's CardShape
-// choice first, then pluginDefault (for plugin libraries), falling back to
-// "poster".
+// choice first, then pluginDefault (for plugin-backed libraries), falling back
+// to "poster".
 func (l Library) EffectiveCardShape(pluginDefault string) string {
 	switch l.CardShape {
 	case CardPoster, CardLandscape, CardSquare:
 		return l.CardShape
 	}
-	if l.Source == LibraryPlugin {
+	if l.IsPluginBacked() {
 		switch pluginDefault {
 		case CardPoster, CardLandscape, CardSquare:
 			return pluginDefault

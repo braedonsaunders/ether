@@ -885,7 +885,7 @@ func (f *remoteFile) adopt(p Payload) {
 		f.pl.Provider, f.pl.Kind, f.pl.TorrentID, f.pl.FileID, f.pl.Link, f.pl.Zip = p.Provider, p.Kind, p.TorrentID, p.FileID, p.Link, p.Zip
 		f.pl.Redirectable, f.pl.PlainAddonStream = p.Redirectable, p.PlainAddonStream
 		f.pl.MediaLink, f.pl.PluginStream, f.pl.StreamProvider = p.MediaLink, p.PluginStream, p.StreamProvider
-		f.pl.Headers, f.pl.Origin = p.Headers, p.Origin
+		f.pl.Headers, f.pl.Origin, f.pl.DisplayOrigin = p.Headers, p.Origin, p.DisplayOrigin
 		f.pl.DirectRedirectUnsafe, f.pl.directUnresolved = p.DirectRedirectUnsafe, p.directUnresolved
 		f.pl.OnReplayEdge = p.OnReplayEdge // a provider link arrives unmarked; a resumed replay stays marked
 		f.routeDegraded = false            // the provider's new route answers for itself; any old hunt is moot
@@ -3279,7 +3279,15 @@ func (f *remoteFile) notifyAddonTargetLocked() {
 	}
 }
 
-func (s *httpSource) Size() int64       { return s.f.size }
+func (s *httpSource) Size() int64 { return s.f.size }
+
+// PlaybackFilename retains the original path until the display filter
+// can reject locators before extracting the basename.
+func (s *httpSource) PlaybackFilename() string {
+	p, _ := s.f.payload()
+	return p.Path
+}
+
 func (s *httpSource) Name() string      { p, _ := s.f.payload(); return p.Name() }
 func (s *httpSource) ReleaseID() string { return s.f.id }
 
@@ -3302,6 +3310,9 @@ func (s *httpSource) BufferedAhead() int64 {
 }
 
 func payloadOrigin(p Payload) string {
+	if p.DisplayOrigin != "" {
+		return p.DisplayOrigin
+	}
 	if p.IsDirect() {
 		return "HTTP"
 	}

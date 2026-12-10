@@ -70,6 +70,7 @@ type Service struct {
 	state    core.State
 	auth     core.Auth
 	chat     Chatter
+	plugins  PluginCatalog
 	// Ephemeral vibe-search collections (vibe_ephemeral.go).
 	describeMu                sync.Mutex
 	describeJobs              map[string]*describeJob
@@ -93,6 +94,7 @@ type Service struct {
 	images              *artwork.Images
 	catCfg              func() config.Catalog
 	scopeMembers        func(context.Context, core.LibraryID, []core.RatingKey) (map[core.RatingKey]bool, error)
+	pluginMemberAccess  func(context.Context, *core.User, []core.RatingKey) (map[core.RatingKey]bool, error)
 	librarySections     func(context.Context) map[int]core.MediaType
 	cardFilter          func(context.Context, *core.User, core.MediaType) (core.Filter, bool, error)
 	kinds               *KindRegistry
@@ -159,9 +161,15 @@ func WithArtwork(r *artwork.Renderer, im *artwork.Images) Option {
 	return func(s *Service) { s.art, s.images = r, im }
 }
 
-// WithLibrarySections supplies the live map of non-plugin video library section
-// IDs to their media types so viewer AllowedLibraries checks recognize custom
-// movie/show libraries beyond the canonical IDs 1 and 2.
+// WithPluginMemberAccess checks exact viewer grants before publishing plugin
+// collection members or selecting them for generated artwork.
+func WithPluginMemberAccess(fn func(context.Context, *core.User, []core.RatingKey) (map[core.RatingKey]bool, error)) Option {
+	return func(s *Service) { s.pluginMemberAccess = fn }
+}
+
+// WithLibrarySections supplies the live map of library section IDs to their
+// content kinds ("movie", "show", or "plugin:<plugin_id>:<kind_key>") so
+// viewer AllowedLibraries checks and scope checks recognize all libraries.
 func WithLibrarySections(fn func(context.Context) map[int]core.MediaType) Option {
 	return func(s *Service) { s.librarySections = fn }
 }
@@ -334,6 +342,7 @@ type memberSet struct {
 	setOnce   sync.Once
 	set       map[core.RatingKey]struct{}
 	keys      []core.RatingKey
+	itemRefs  []string // aligned with keys when the build includes plugin items
 	personal  []*rule
 	personalX []*rule
 	unshared  map[core.RatingKey]bool // see buildResult.unshared
@@ -454,6 +463,14 @@ func (s *Service) recentlyFailed(bk buildKey) bool {
 // membersFor returns a row's members, building when it never was built,
 // was edited, or (live) the cached evaluation expired.
 func (s *Service) membersFor(ctx context.Context, row *specRow, wait bool) (*memberSet, error) {
+	ms, err := s.membersForRaw(ctx, row, wait)
+	if err != nil {
+		return nil, err
+	}
+	return s.resolveMemberSet(ctx, ms)
+}
+
+func (s *Service) membersForRaw(ctx context.Context, row *specRow, wait bool) (*memberSet, error) {
 	if key, ok := localFacetSpec(row.spec); ok {
 		snap := s.idx.ready()
 		if snap == nil {
@@ -480,11 +497,12 @@ func (s *Service) membersFor(ctx context.Context, row *specRow, wait bool) (*mem
 		return ms, nil
 	}
 	if ms == nil && !row.lastBuilt.IsZero() && row.buildHash != "" {
-		keys, unshared, err := s.loadMembers(ctx, row.id)
+		keys, itemRefs, unshared, err := s.loadMembersWithRefs(ctx, row.id)
 		if err != nil {
 			return nil, err
 		}
 		ms = s.newMemberSet(row.spec, keys, unshared, row.lastBuilt, row.changedAt, row.buildHash)
+		ms.itemRefs = itemRefs
 		if row.spec.Refresh == RefreshLive {
 			ms.loadedAt = row.lastBuilt
 		}
@@ -605,7 +623,8 @@ func (s *Service) buildNow(ctx context.Context, row *specRow) (*memberSet, error
 		if err != nil {
 			return nil, err
 		}
-		titles, err := loadCollectionTitles(ctx, s.db, keys)
+		catKeys, _ := splitPluginKeys(keys)
+		titles, err := loadCollectionTitles(ctx, s.db, catKeys)
 		if err != nil {
 			return nil, err
 		}
@@ -654,7 +673,7 @@ func (s *Service) buildNow(ctx context.Context, row *specRow) (*memberSet, error
 	}
 
 	at := s.now().UTC().Truncate(time.Second)
-	changedAt, err := s.saveBuild(ctx, row.id, row.rawSpec, resolved, res.keys, res.unshared, res.itemCount(), res.warnings, res.hash, at)
+	changedAt, itemRefs, err := s.saveBuildWithRefs(ctx, row.id, row.rawSpec, resolved, res.keys, res.unshared, res.itemCount(), res.warnings, res.hash, at)
 	if err != nil {
 		return nil, err
 	}
@@ -662,7 +681,7 @@ func (s *Service) buildNow(ctx context.Context, row *specRow) (*memberSet, error
 	took := time.Since(started)
 	s.log.Debug("collections: built", "id", row.publicID(), "name", row.spec.Name, "items", res.itemCount(),
 		"warnings", len(res.warnings), "took", took.Round(time.Millisecond))
-	ms := &memberSet{keys: res.keys, personal: res.personal, personalX: res.personalX, unshared: res.unshared, spec: row.spec,
+	ms := &memberSet{keys: res.keys, itemRefs: itemRefs, personal: res.personal, personalX: res.personalX, unshared: res.unshared, spec: row.spec,
 		builtAt: at, changedAt: changedAt, hash: res.hash, loadedAt: s.now()}
 	changed := row.buildHash != res.hash
 	if changed {
@@ -796,7 +815,14 @@ func (s *Service) membersBeforeRotation(ctx context.Context, row *specRow, user 
 		filtered := make([]core.RatingKey, 0, len(keys))
 		for _, k := range keys {
 			e := snap.entries[k]
-			if e == nil || e.released == 0 {
+			if e == nil {
+				continue
+			}
+			if k.IsPluginKey() && e.released == 0 && row.spec.ReleaseMode != "upcoming" {
+				filtered = append(filtered, k)
+				continue
+			}
+			if e.released == 0 {
 				continue
 			}
 			future := e.released > now.Unix()
@@ -840,7 +866,7 @@ func (s *Service) personalOrder(ctx context.Context, id int64, hash string, user
 	if len(head) > maxScored {
 		head = keys[:maxScored]
 	}
-	titles, err := loadTitles(ctx, s.db, head)
+	titles, err := s.snapshotMemberTitles(ctx, head, false)
 	if err != nil {
 		return keys
 	}
@@ -882,6 +908,9 @@ func visible(row *specRow, user *core.User) bool {
 }
 
 func typeMatches(sp core.CollectionSpec, t core.MediaType) bool {
+	if canonical, ok := canonicalPluginMediaType(string(t)); ok {
+		return sp.MediaType == canonical || (sp.MediaType == MediaMixed && (len(sp.ContentScope) == 0 || slices.Contains(sp.ContentScope, "all") || slices.Contains(sp.ContentScope, canonical) || sp.HasLibraryScope() || hasPluginHandPick(sp)))
+	}
 	switch t {
 	case "":
 		return true
@@ -912,7 +941,7 @@ func (s *Service) collectionFor(ctx context.Context, row *specRow, user *core.Us
 
 func (s *Service) collectionWithArt(ctx context.Context, row *specRow, t core.MediaType, keys []core.RatingKey, art map[core.RatingKey]core.Title) core.Collection {
 	if row.spec.MediaType == MediaMixed && t != "" {
-		keys = sectionKeys(keys, t)
+		keys = s.sectionKeysFor(ctx, keys, t)
 	}
 	c := core.Collection{PreviewOnFocus: row.spec.PreviewOnFocus, RankedTop10: row.spec.RankedTop10, Key: row.key(), Title: row.spec.Name, Summary: row.spec.Description, Kind: "smart",
 		MemberLimit: row.spec.Limit, Folder: row.spec.Folder, OwnerUserID: row.owner, CreatedAt: row.createdAt, ChildCount: len(keys), Upcoming: row.spec.ReleaseMode == "upcoming" || row.spec.ReleaseMode == "mixed"}
@@ -920,7 +949,7 @@ func (s *Service) collectionWithArt(ctx context.Context, row *specRow, t core.Me
 		c.ChildCount = min(c.ChildCount, 10)
 	}
 	if row.spec.MediaType == MediaMixed && t != "" {
-		c.Key = core.SectionCollectionKey(c.Key, t)
+		c.Key = s.sectionCollectionKey(ctx, c.Key, t)
 	}
 	if row.builtin {
 		c.Kind = "trending"
@@ -932,6 +961,9 @@ func (s *Service) collectionWithArt(ctx context.Context, row *specRow, t core.Me
 		c.Type = core.TypeShow
 	default:
 		c.Type = t
+		if c.Type == "" && isPluginMediaType(row.spec.MediaType) {
+			c.Type = core.MediaType(row.spec.MediaType)
+		}
 	}
 	if row.spec.Artwork.Mode == "custom" && row.spec.Artwork.URL != "" {
 		u := row.spec.Artwork.URL
@@ -945,7 +977,11 @@ func (s *Service) collectionWithArt(ctx context.Context, row *specRow, t core.Me
 				continue
 			}
 			if c.Type == "" {
-				c.Type = e.typ
+				if kind := e.effectiveKind(); kind != "" {
+					c.Type = kind
+				} else {
+					c.Type = e.typ
+				}
 			}
 			if c.PosterPath == "" && e.poster != "" {
 				c.PosterPath = e.poster
@@ -962,7 +998,7 @@ func (s *Service) collectionWithArt(ctx context.Context, row *specRow, t core.Me
 		head := keys[:min(len(keys), 4)]
 		var ts []core.Title
 		if art == nil {
-			ts, _ = s.mirror.ArtSummary(ctx, head)
+			ts, _ = s.artSummaryTitles(ctx, head)
 		} else {
 			for _, key := range head {
 				if title, ok := art[key]; ok {
@@ -972,7 +1008,11 @@ func (s *Service) collectionWithArt(ctx context.Context, row *specRow, t core.Me
 		}
 		for _, mt := range ts {
 			if c.Type == "" {
-				c.Type = mt.Type
+				if mt.ContentKind != "" {
+					c.Type = core.MediaType(mt.ContentKind)
+				} else {
+					c.Type = mt.Type
+				}
 			}
 			if c.PosterPath == "" && mt.PosterPath != "" {
 				c.PosterPath = mt.PosterPath
@@ -1208,7 +1248,7 @@ func (s *Service) listCollection(ctx context.Context, user *core.User, t core.Me
 	if len(keys) == 0 {
 		return core.Collection{}, false
 	}
-	if row.spec.MediaType == MediaMixed && t != "" && len(sectionKeys(keys, t)) == 0 {
+	if row.spec.MediaType == MediaMixed && t != "" && len(s.sectionKeysFor(ctx, keys, t)) == 0 {
 		return core.Collection{}, false
 	}
 	return s.collectionFor(ctx, row.withMembership(ms), user, t, keys), true
@@ -1216,7 +1256,7 @@ func (s *Service) listCollection(ctx context.Context, user *core.User, t core.Me
 
 // Get returns one collection by key.
 func (s *Service) Get(ctx context.Context, user *core.User, key core.RatingKey) (*core.Collection, error) {
-	base, section := key.CollectionSection()
+	base, section := s.collectionSection(ctx, key)
 	if key.IsEphemeral() {
 		return s.getEphemeral(ctx, user, key)
 	}
@@ -1243,7 +1283,7 @@ func (s *Service) Get(ctx context.Context, user *core.User, key core.RatingKey) 
 
 // Items returns a page of a collection's titles as the user sees them.
 func (s *Service) Items(ctx context.Context, user *core.User, key core.RatingKey, offset, limit int) (core.Page, error) {
-	base, section := key.CollectionSection()
+	base, section := s.collectionSection(ctx, key)
 	if limit <= 0 {
 		limit = 50
 	}
@@ -1282,31 +1322,27 @@ func (s *Service) Items(ctx context.Context, user *core.User, key core.RatingKey
 		if err != nil {
 			return core.Page{}, err
 		}
-		keys = sectionKeys(keys, section)
+		keys = s.sectionKeysFor(ctx, keys, section)
 		upcoming := row.spec.ReleaseMode == "upcoming" || row.spec.ReleaseMode == "mixed"
 		total := len(keys)
 		if offset >= total {
 			return core.Page{Items: []core.Title{}, Total: total}, nil
 		}
-		load := s.mirror.Titles
-		if upcoming {
-			load = s.mirror.TitlesIncludingFuture
-		}
 		pageKeys := keys[offset:pageEnd(offset, limit, total)]
-		items, err := load(ctx, pageKeys)
+		items, err := s.memberTitles(ctx, pageKeys, upcoming)
 		if err != nil {
 			return core.Page{}, err
 		}
 		if len(items) < len(pageKeys) {
 			// The mirror changed after the serving snapshot. Reconcile the
 			// offset space before refilling so later pages don't repeat cards.
-			keys, err = s.mirror.ValidKeys(ctx, keys, upcoming)
+			keys, err = s.validMemberKeys(ctx, keys, upcoming)
 			if err != nil {
 				return core.Page{}, err
 			}
 			total = len(keys)
 			start := min(offset, total)
-			items, err = load(ctx, keys[start:pageEnd(start, limit, total)])
+			items, err = s.memberTitles(ctx, keys[start:pageEnd(start, limit, total)], upcoming)
 			if err != nil {
 				return core.Page{}, err
 			}
@@ -1331,8 +1367,8 @@ func (s *Service) CollectionSelectionRows(ctx context.Context, user *core.User, 
 	if err != nil {
 		return nil, true, err
 	}
-	_, section := key.CollectionSection()
-	items, err := s.mirror.ServeTitles(ctx, sectionKeys(keys, section), false)
+	_, section := s.collectionSection(ctx, key)
+	items, err := s.serveMemberTitles(ctx, s.sectionKeysFor(ctx, keys, section), false)
 	return items, true, err
 }
 
@@ -1340,7 +1376,7 @@ func (s *Service) selectionRow(ctx context.Context, key core.RatingKey) (*specRo
 	if key.Kind() != core.KindSmart || key.IsEphemeral() {
 		return nil, nil
 	}
-	base, section := key.CollectionSection()
+	base, section := s.collectionSection(ctx, key)
 	row, err := s.rowByKey(ctx, base)
 	if err != nil {
 		return nil, err
@@ -1365,7 +1401,7 @@ func (s *Service) CollectionSelectionDetails(ctx context.Context, key core.Ratin
 	for i := range page {
 		keys[i] = page[i].Key
 	}
-	return s.mirror.Titles(ctx, keys)
+	return s.memberTitles(ctx, keys, false)
 }
 
 // CheckMembers verifies that key is visible to user and that every key in want
@@ -1383,7 +1419,7 @@ func (s *Service) CheckMembers(ctx context.Context, user *core.User, key core.Ra
 			wantList = append(wantList, k)
 		}
 	}
-	base, section := key.CollectionSection()
+	base, section := s.collectionSection(ctx, key)
 	if key.IsEphemeral() {
 		e, ok := s.vibeReg().get(key, s.now())
 		if !ok || e.owner != vibeOwner(user) {
@@ -1447,7 +1483,7 @@ func (s *Service) CheckMembers(ctx context.Context, user *core.User, key core.Ra
 			return nil, false, err
 		}
 		c := s.collectionFor(ctx, row.withMembership(ms), user, section, keys)
-		keys = sectionKeys(keys, section)
+		keys = s.sectionKeysFor(ctx, keys, section)
 		inServed := make(map[core.RatingKey]bool, len(keys))
 		for _, k := range keys {
 			inServed[k] = true
@@ -1459,13 +1495,13 @@ func (s *Service) CheckMembers(ctx context.Context, user *core.User, key core.Ra
 		}
 		upcoming := row.spec.ReleaseMode == "upcoming" || row.spec.ReleaseMode == "mixed"
 		if len(keys) <= scanLimit {
-			valid, err := s.mirror.ValidKeys(ctx, wantList, upcoming)
+			valid, err := s.validMemberKeys(ctx, wantList, upcoming)
 			if err != nil {
 				return &c, false, err
 			}
 			return &c, len(valid) == len(wantList), nil
 		}
-		valid, err := s.mirror.ValidKeys(ctx, keys, upcoming)
+		valid, err := s.validMemberKeys(ctx, keys, upcoming)
 		if err != nil {
 			return &c, false, err
 		}
@@ -1479,7 +1515,7 @@ func (s *Service) CheckMembers(ctx context.Context, user *core.User, key core.Ra
 
 // CheckMembersBatch evaluates multiple collections for one policy pass in
 // bounded queries: one collections_specs query for all smart collections and
-// at most two mirror.ValidKeys queries across all wanted title keys. When
+// at most two validMemberKeys queries across all wanted title keys. When
 // want[key] is empty, the returned map still carries the visible collection
 // header for visibility checks (matched[key] stays false).
 func (s *Service) CheckMembersBatch(ctx context.Context, user *core.User, keys []core.RatingKey, want map[core.RatingKey][]core.RatingKey, scanLimit int) (map[core.RatingKey]*core.Collection, map[core.RatingKey]bool, error) {
@@ -1509,7 +1545,7 @@ func (s *Service) CheckMembersBatch(ctx context.Context, user *core.User, keys [
 	if len(want) == 0 || scanLimit <= 0 {
 		bySection := make(map[core.MediaType][]*specRow)
 		for _, key := range uniqueKeys {
-			base, section := key.CollectionSection()
+			base, section := s.collectionSection(ctx, key)
 			if key.IsEphemeral() || base.Kind() != core.KindSmart {
 				if c, err := s.Get(ctx, user, key); err == nil && c != nil {
 					cols[key] = c
@@ -1543,7 +1579,7 @@ func (s *Service) CheckMembersBatch(ctx context.Context, user *core.User, keys [
 	seenRegular := map[core.RatingKey]bool{}
 	seenUpcoming := map[core.RatingKey]bool{}
 	for _, key := range uniqueKeys {
-		base, section := key.CollectionSection()
+		base, section := s.collectionSection(ctx, key)
 		w := want[key]
 		if key.IsEphemeral() || base.Kind() != core.KindSmart {
 			if len(w) > 0 && scanLimit > 0 {
@@ -1570,7 +1606,7 @@ func (s *Service) CheckMembersBatch(ctx context.Context, user *core.User, keys [
 		if len(w) == 0 || scanLimit <= 0 {
 			continue
 		}
-		served = sectionKeys(served, section)
+		served = s.sectionKeysFor(ctx, served, section)
 		inServed := make(map[core.RatingKey]bool, len(served))
 		for _, k := range served {
 			inServed[k] = true
@@ -1593,7 +1629,7 @@ func (s *Service) CheckMembersBatch(ctx context.Context, user *core.User, keys [
 		}
 		upcoming := row.spec.ReleaseMode == "upcoming" || row.spec.ReleaseMode == "mixed"
 		if len(served) > scanLimit {
-			valid, err := s.mirror.ValidKeys(ctx, served, upcoming)
+			valid, err := s.validMemberKeys(ctx, served, upcoming)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -1618,7 +1654,7 @@ func (s *Service) CheckMembersBatch(ctx context.Context, user *core.User, keys [
 	}
 	validRegular := map[core.RatingKey]bool{}
 	if len(regularWant) > 0 {
-		valid, err := s.mirror.ValidKeys(ctx, regularWant, false)
+		valid, err := s.validMemberKeys(ctx, regularWant, false)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -1628,7 +1664,7 @@ func (s *Service) CheckMembersBatch(ctx context.Context, user *core.User, keys [
 	}
 	validUpcoming := map[core.RatingKey]bool{}
 	if len(upcomingWant) > 0 {
-		valid, err := s.mirror.ValidKeys(ctx, upcomingWant, true)
+		valid, err := s.validMemberKeys(ctx, upcomingWant, true)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -1663,9 +1699,12 @@ func (s *Service) AllowsPlaceholders(ctx context.Context, user *core.User, colle
 }
 
 func (s *Service) Placeholder(ctx context.Context, user *core.User, collection, key core.RatingKey, device string) (*core.Title, error) {
+	if key.IsPluginKey() {
+		return nil, core.ErrNotFound
+	}
 	var section core.MediaType
-	collection, section = collection.CollectionSection()
-	if section != "" && len(sectionKeys([]core.RatingKey{key}, section)) == 0 {
+	collection, section = s.collectionSection(ctx, collection)
+	if section != "" && len(s.sectionKeysFor(ctx, []core.RatingKey{key}, section)) == 0 {
 		return nil, core.ErrNotFound
 	}
 	if collection.Kind() != core.KindSmart || collection.IsEphemeral() {
@@ -1694,6 +1733,9 @@ func (s *Service) Placeholder(ctx context.Context, user *core.User, collection, 
 }
 
 func (s *Service) FindPlaceholder(ctx context.Context, user *core.User, key core.RatingKey, device string) (*core.Title, core.RatingKey, error) {
+	if key.IsPluginKey() {
+		return nil, 0, core.ErrNotFound
+	}
 	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT m.spec_id FROM collections_members m JOIN collections_specs s ON s.id=m.spec_id WHERE m.key=? AND s.browse_mode<>0 ORDER BY m.spec_id LIMIT 256`, int64(key))
 	if err != nil {
 		return nil, 0, err

@@ -121,6 +121,8 @@ func (s stubArrDownloadSource) Open(_ context.Context, _ core.Release) (core.Med
 }
 
 func TestPrepareLocalFilePlaysSTRMPlainAndArrDownload(t *testing.T) {
+	// The fake CDN is reachable only through the test guard's dialer.
+	t.Setenv("NO_PROXY", "cdn.example")
 	ctx := context.Background()
 	db := store.OpenTest(t)
 

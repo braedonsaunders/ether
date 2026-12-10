@@ -159,7 +159,23 @@ func (m *Manager) recordTimelineByID(sessionID string, ev TimelineEvent) {
 	m.deps.Timeline(ev)
 }
 
-func timelineStartDetail(caps core.ClientCaps, prefer string) string {
+// NotePlaybackMediaRequest captures only the first authorized media route for
+// a source. Subsequent ranges and HLS segments do not fill the timeline.
+func (m *Manager) NotePlaybackMediaRequest(id, trace string) {
+	s := m.lookup(id)
+	if s == nil || !s.timelineEnabled || trace == "" {
+		return
+	}
+	s.mu.Lock()
+	seen := s.firstMediaRequestSeen
+	s.firstMediaRequestSeen = true
+	s.mu.Unlock()
+	if !seen {
+		m.recordTimeline(s, TimelineEvent{Kind: "media_request", Level: "info", Message: "Media request", Detail: trace})
+	}
+}
+
+func timelineStartDetail(ctx context.Context, caps core.ClientCaps, prefer string) string {
 	var parts []string
 	dev := strings.TrimSpace(caps.DeviceName)
 	if dev == "" {
@@ -186,6 +202,9 @@ func timelineStartDetail(caps core.ClientCaps, prefer string) string {
 	}
 	if prefer != "" {
 		parts = append(parts, "picked version")
+	}
+	if trace := core.PlaybackRequestTrace(ctx); trace != "" {
+		parts = append(parts, trace)
 	}
 	return strings.Join(parts, " · ")
 }

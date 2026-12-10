@@ -14,6 +14,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/datafs"
+	"github.com/braedonsaunders/ether/internal/experience"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/httpclient"
 	"github.com/braedonsaunders/ether/internal/llm"
@@ -46,7 +47,7 @@ func (a *App) collectionOptions(cfg config.Config) []collections.Option {
 		Posters:    func() config.Posters { return a.cfg.Read().Posters },
 		Now:        parityClock(),
 	})
-	a.closers = append(a.closers, a.images.Close)
+	a.closers = append(a.closers, a.images.Close, func() { fallbackPluginItemsMap.Delete(a) })
 	memberArt := collectionMemberArtwork{app: a}
 	renderer := artwork.NewRenderer(memberArt, filepath.Join(dataDir, "cache", "posters"), a.log.With("component", "artwork"))
 	chat := llm.NewClient(llm.ClientOptions{Health: &a.llmHealth, Config: cfg.LLM, Logger: a.log.With("component", "llm")})
@@ -54,6 +55,8 @@ func (a *App) collectionOptions(cfg config.Config) []collections.Option {
 	return append([]collections.Option{
 		collections.WithTMDB(a.tmdb),
 		collections.WithArtwork(renderer, a.images),
+		collections.WithPluginCatalog(appPluginCatalog{app: a}),
+		collections.WithPluginMemberAccess(a.collectionPluginMemberAccess),
 		collections.WithPluginMemberPoster(func(ctx context.Context, key core.RatingKey) string {
 			_, _, img, err := memberArt.pluginPoster(ctx, key)
 			if err != nil {
@@ -69,6 +72,24 @@ func (a *App) collectionOptions(cfg config.Config) []collections.Option {
 		collections.WithOnRebuilt(a.onCollectionRebuilt),
 		collections.WithScopeMembers(a.collectionScopeMembers),
 	}, parityCollectionOptions()...)
+}
+
+func (a *App) collectionPluginMemberAccess(ctx context.Context, user *core.User, keys []core.RatingKey) (map[core.RatingKey]bool, error) {
+	if a.pluginsRT == nil || a.pluginsRT.kindCatalog == nil {
+		return nil, nil
+	}
+	ctx = core.WithCatalogViewer(core.WithNoContainerExpand(ctx), user)
+	catalog := a.pluginsRT.kindCatalog
+	views, err := catalog.ItemsMany(ctx, keys)
+	if err != nil {
+		return nil, err
+	}
+	for key, view := range views {
+		if !experience.TitleAllowed(a.safety, user, &view.Title) {
+			delete(views, key)
+		}
+	}
+	return a.pluginLibraryGrants(ctx, catalog, user, views), nil
 }
 
 // collectionMemberArtwork handles image references recorded from authorized
@@ -130,6 +151,9 @@ func (a *App) collectionScopeMembers(ctx context.Context, id core.LibraryID, key
 	}
 	if err != nil {
 		return nil, err
+	}
+	if lib.IsPluginBacked() {
+		return a.pluginTitlesInLibrary(core.WithoutCatalogViewer(ctx), lib, keys, false)
 	}
 	if lib.Source != core.LibraryCatalog && lib.Source != core.LibraryCollection {
 		return nil, nil

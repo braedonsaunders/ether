@@ -345,7 +345,7 @@ func (vs *viewings) observe(p core.PlaySession, now time.Time, ended bool, probl
 		v.problem = true
 	}
 	t := v.totals()
-	if !v.written && !v.problem && !v.watched && t.bytes < viewingMinBytes {
+	if !v.written && !v.problem && !v.watched && t.bytes < viewingMinBytes && !(ended && p.PlaybackInfoRead) {
 		// A probe or an unread preparation: no history yet. The viewing is
 		// kept for the window so the open that plays continues it.
 		return playRecord{}, v.row, false

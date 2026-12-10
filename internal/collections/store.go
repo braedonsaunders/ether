@@ -552,7 +552,7 @@ func (s *Service) deleteRowTx(ctx context.Context, id int64, prunePages bool) er
 	if n, _ := res.RowsAffected(); n == 0 {
 		return core.ErrNotFound
 	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM collections_members WHERE spec_id=?`, id); err != nil {
+	if err := s.clearStoredMembersTx(ctx, tx, id); err != nil {
 		return err
 	}
 	if prunePages {
@@ -570,13 +570,28 @@ func (s *Service) deleteRowTx(ctx context.Context, id int64, prunePages bool) er
 
 // saveBuild persists a build's members and report.
 func (s *Service) saveBuild(ctx context.Context, id int64, expected, resolved string, keys []core.RatingKey, unshared map[core.RatingKey]bool, itemCount int, warnings []string, hash string, at time.Time) (time.Time, error) {
+	changedAt, _, err := s.saveBuildWithRefs(ctx, id, expected, resolved, keys, unshared, itemCount, warnings, hash, at)
+	return changedAt, err
+}
+
+func (s *Service) saveBuildWithRefs(ctx context.Context, id int64, expected, resolved string, keys []core.RatingKey, unshared map[core.RatingKey]bool, itemCount int, warnings []string, hash string, at time.Time) (time.Time, []string, error) {
 	wj, _ := json.Marshal(warnings)
 	if warnings == nil {
 		wj = []byte("[]")
 	}
+	var pluginIDs map[core.RatingKey]PluginItemIdentity
+	if _, plugKeys := splitPluginKeys(keys); len(plugKeys) > 0 {
+		if pc := s.pluginCatalog(); pc != nil {
+			var err error
+			pluginIDs, err = pc.Identities(ctx, plugKeys)
+			if err != nil {
+				return time.Time{}, nil, err
+			}
+		}
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return time.Time{}, err
+		return time.Time{}, nil, err
 	}
 	defer tx.Rollback()
 	q := `UPDATE collections_specs SET build_hash=build_hash`
@@ -587,15 +602,15 @@ func (s *Service) saveBuild(ctx context.Context, id int64, expected, resolved st
 	}
 	result, err := tx.ExecContext(ctx, q+` WHERE id=? AND spec_json=?`, append(args, id, expected)...)
 	if err != nil {
-		return time.Time{}, err
+		return time.Time{}, nil, err
 	}
 	if n, err := result.RowsAffected(); err != nil {
-		return time.Time{}, err
+		return time.Time{}, nil, err
 	} else if n != 1 {
-		return time.Time{}, errBuildSuperseded
+		return time.Time{}, nil, errBuildSuperseded
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM collections_members WHERE spec_id=? AND (pos<0 OR pos>=?)`, id, len(keys)); err != nil {
-		return time.Time{}, err
+		return time.Time{}, nil, err
 	}
 	// Keep identical positions intact. Deleting and reinserting them would
 	// invalidate every policy snapshot on each scheduled refresh.
@@ -603,57 +618,144 @@ func (s *Service) saveBuild(ctx context.Context, id int64, expected, resolved st
 		ON CONFLICT(spec_id,pos) DO UPDATE SET key=excluded.key,shared=excluded.shared
 		WHERE collections_members.key<>excluded.key OR collections_members.shared<>excluded.shared`)
 	if err != nil {
-		return time.Time{}, err
+		return time.Time{}, nil, err
 	}
 	defer stmt.Close()
+	if _, err := tx.ExecContext(ctx, `DELETE FROM collections_plugin_members WHERE spec_id=?`, id); err != nil {
+		return time.Time{}, nil, err
+	}
+	var itemRefs []string
+	var indexed []core.CollectionItemPick
+	partPositions := make(map[core.MediaType]int)
+	if len(pluginIDs) > 0 {
+		itemRefs = make([]string, len(keys))
+	}
 	for i, k := range keys {
-		if _, err := stmt.ExecContext(ctx, id, i, int64(k), store.BoolInt(!unshared[k])); err != nil {
-			return time.Time{}, err
+		shared := store.BoolInt(!unshared[k])
+		if _, err := stmt.ExecContext(ctx, id, i, int64(k), shared); err != nil {
+			return time.Time{}, nil, err
+		}
+		if pid, ok := pluginIDs[k]; ok {
+			ref := string(pid.ItemRef)
+			token := ref
+			partPos := -1
+			if pid.Part {
+				token = k.String()
+				if shared == 1 {
+					kind := core.PluginMediaType(pid.PluginID, pid.KindKey)
+					partPos = partPositions[kind]
+					partPositions[kind]++
+				}
+			}
+			if shared == 1 {
+				pick := core.CollectionItemPick{Ref: pid.ItemRef}
+				if pid.Part {
+					pick.Part, pick.Title, pick.Index = k, pid.PartTitle, pid.PartIndex
+				}
+				indexed = append(indexed, pick)
+			}
+			itemRefs[i] = token
+			if _, err := tx.ExecContext(ctx, `INSERT INTO collections_plugin_members
+				(spec_id,pos,shared,plugin_id,kind_key,item_ref,token,part_pos,part_title) VALUES(?,?,?,?,?,?,?,?,?)`,
+				id, i, shared, pid.PluginID, pid.KindKey, ref, token, partPos, strings.ToLower(pid.PartTitle)); err != nil {
+				return time.Time{}, nil, err
+			}
+		}
+	}
+	if len(partPositions) > 0 {
+		if _, err := tx.ExecContext(ctx, `WITH ranked AS (
+			SELECT pos,ROW_NUMBER() OVER(PARTITION BY plugin_id,kind_key ORDER BY part_title,part_pos)-1 AS ordinal
+			FROM collections_plugin_members WHERE spec_id=? AND part_pos>=0
+		)
+		UPDATE collections_plugin_members AS p SET part_title_pos=r.ordinal FROM ranked r WHERE p.spec_id=? AND p.pos=r.pos`, id, id); err != nil {
+			return time.Time{}, nil, err
+		}
+	}
+	if writer, ok := s.pluginCatalog().(pluginCollectionIndexWriter); ok {
+		if err := writer.ReplaceCollectionPicksTx(ctx, tx, id, indexed); err != nil {
+			return time.Time{}, nil, err
 		}
 	}
 	var changedAt int64
 	if err := tx.QueryRowContext(ctx, `UPDATE collections_specs SET changed_at=CASE WHEN build_hash<>? THEN ? ELSE changed_at END,
 		last_built_at=?, item_count=?, warnings_json=?, build_hash=? WHERE id=? RETURNING changed_at`,
 		hash, at.Unix(), at.Unix(), itemCount, string(wj), hash, id).Scan(&changedAt); err != nil {
-		return time.Time{}, err
+		return time.Time{}, nil, err
 	}
 	if err := tx.Commit(); err != nil {
-		return time.Time{}, err
+		return time.Time{}, nil, err
 	}
 	s.forgetRowMemo(ctx)
-	return unixStamp(changedAt), nil
+	return unixStamp(changedAt), itemRefs, nil
 }
 
 func (s *Service) loadMembers(ctx context.Context, id int64) ([]core.RatingKey, map[core.RatingKey]bool, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT key,shared FROM collections_members WHERE spec_id=? ORDER BY pos`, id)
+	keys, _, unshared, err := s.loadMembersWithRefs(ctx, id)
+	return keys, unshared, err
+}
+
+func (s *Service) loadMembersWithRefs(ctx context.Context, id int64) ([]core.RatingKey, []string, map[core.RatingKey]bool, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT m.key,m.shared,COALESCE(p.token,'') FROM collections_members m LEFT JOIN collections_plugin_members p ON p.spec_id=m.spec_id AND p.pos=m.pos WHERE m.spec_id=? ORDER BY m.pos`, id)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	defer rows.Close()
-	var out []core.RatingKey
-	var unshared map[core.RatingKey]bool
+	var raw []storedMemberRow
 	for rows.Next() {
 		var k int64
 		var shared int
-		if err := rows.Scan(&k, &shared); err != nil {
-			return nil, nil, err
+		var itemRef string
+		if err := rows.Scan(&k, &shared, &itemRef); err != nil {
+			return nil, nil, nil, err
 		}
-		out = append(out, core.RatingKey(k))
-		if shared == 0 {
+		raw = append(raw, storedMemberRow{specID: id, key: core.RatingKey(k), shared: shared, itemRef: itemRef})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, nil, nil, err
+	}
+	resolved, err := s.resolveStoredMemberRows(ctx, raw)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	var out []core.RatingKey
+	var outRefs []string
+	hasPluginRef := false
+	for _, r := range resolved {
+		if r.itemRef != "" {
+			hasPluginRef = true
+			break
+		}
+	}
+	if hasPluginRef {
+		outRefs = make([]string, 0, len(resolved))
+	}
+	var unshared map[core.RatingKey]bool
+	for _, r := range resolved {
+		out = append(out, r.key)
+		if hasPluginRef {
+			outRefs = append(outRefs, r.itemRef)
+		}
+		if r.shared == 0 {
 			if unshared == nil {
 				unshared = map[core.RatingKey]bool{}
 			}
-			unshared[core.RatingKey(k)] = true
+			unshared[r.key] = true
 		}
 	}
-	return out, unshared, rows.Err()
+	return out, outRefs, unshared, nil
 }
 
 func (s *Service) loadMembersMany(ctx context.Context, ids []int64) (map[int64][]core.RatingKey, map[int64]map[core.RatingKey]bool, error) {
+	keysByID, _, unsharedByID, err := s.loadMembersManyWithRefs(ctx, ids)
+	return keysByID, unsharedByID, err
+}
+
+func (s *Service) loadMembersManyWithRefs(ctx context.Context, ids []int64) (map[int64][]core.RatingKey, map[int64][]string, map[int64]map[core.RatingKey]bool, error) {
 	keysByID := make(map[int64][]core.RatingKey, len(ids))
+	refsByID := make(map[int64][]string)
 	unsharedByID := make(map[int64]map[core.RatingKey]bool)
 	if len(ids) == 0 {
-		return keysByID, unsharedByID, nil
+		return keysByID, refsByID, unsharedByID, nil
 	}
 	uniq := make([]int64, 0, len(ids))
 	seen := make(map[int64]struct{}, len(ids))
@@ -664,59 +766,56 @@ func (s *Service) loadMembersMany(ctx context.Context, ids []int64) (map[int64][
 		seen[id] = struct{}{}
 		uniq = append(uniq, id)
 	}
-	values := "json_group_array(json_array(key,shared))"
-	ordered := "SELECT spec_id,key,shared FROM collections_members WHERE spec_id IN (%s) ORDER BY spec_id,pos"
-	if store.DialectOf(s.db) == store.Postgres {
-		values = "CAST(json_agg(json_build_array(key,shared) ORDER BY pos) AS TEXT)"
-		ordered = "SELECT spec_id,key,shared,pos FROM collections_members WHERE spec_id IN (%s)"
-	}
+	var allRows []storedMemberRow
 	for chunk := range store.Chunks(uniq, 500) {
 		args := make([]any, len(chunk))
 		for i, id := range chunk {
 			args[i] = id
 		}
-		query := "SELECT spec_id," + values + " FROM (" +
-			fmt.Sprintf(ordered, store.Placeholders(len(chunk))) + ") AS members GROUP BY spec_id"
+		query := fmt.Sprintf(`SELECT m.spec_id,m.key,m.shared,COALESCE(p.token,'') FROM collections_members m LEFT JOIN collections_plugin_members p ON p.spec_id=m.spec_id AND p.pos=m.pos WHERE m.spec_id IN (%s) ORDER BY m.spec_id,m.pos`, store.Placeholders(len(chunk)))
 		rows, err := s.db.QueryContext(ctx, query, args...)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		for rows.Next() {
-			var specID int64
-			var payload string
-			if err := rows.Scan(&specID, &payload); err != nil {
+			var specID, k int64
+			var shared int
+			var itemRef string
+			if err := rows.Scan(&specID, &k, &shared, &itemRef); err != nil {
 				rows.Close()
-				return nil, nil, err
+				return nil, nil, nil, err
 			}
-			var members [][2]int64
-			if err := json.Unmarshal([]byte(payload), &members); err != nil {
-				rows.Close()
-				return nil, nil, err
-			}
-			keys := make([]core.RatingKey, 0, len(members))
-			var unshared map[core.RatingKey]bool
-			for _, member := range members {
-				key := core.RatingKey(member[0])
-				keys = append(keys, key)
-				if member[1] == 0 {
-					if unshared == nil {
-						unshared = make(map[core.RatingKey]bool)
-					}
-					unshared[key] = true
-				}
-			}
-			keysByID[specID] = keys
-			if unshared != nil {
-				unsharedByID[specID] = unshared
-			}
+			allRows = append(allRows, storedMemberRow{specID: specID, key: core.RatingKey(k), shared: shared, itemRef: itemRef})
 		}
 		if err := rows.Err(); err != nil {
 			rows.Close()
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		rows.Close()
 	}
-	return keysByID, unsharedByID, nil
+	resolved, err := s.resolveStoredMemberRows(ctx, allRows)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	hasPluginRef := make(map[int64]bool)
+	for _, r := range resolved {
+		if r.itemRef != "" {
+			hasPluginRef[r.specID] = true
+		}
+	}
+	for _, r := range resolved {
+		keysByID[r.specID] = append(keysByID[r.specID], r.key)
+		if hasPluginRef[r.specID] {
+			refsByID[r.specID] = append(refsByID[r.specID], r.itemRef)
+		}
+		if r.shared == 0 {
+			if unsharedByID[r.specID] == nil {
+				unsharedByID[r.specID] = make(map[core.RatingKey]bool)
+			}
+			unsharedByID[r.specID][r.key] = true
+		}
+	}
+	return keysByID, refsByID, unsharedByID, nil
 }
 
 func (s *Service) meta(ctx context.Context, k string) string {
@@ -750,6 +849,10 @@ func specFromFilter(c core.Collection) core.CollectionSpec {
 		sp.MediaType = MediaMovie
 	case core.TypeShow:
 		sp.MediaType = MediaShow
+	default:
+		if canonical, ok := canonicalPluginMediaType(string(typ)); ok {
+			sp.MediaType = canonical
+		}
 	}
 	if sp.Sort == "" {
 		sp.Sort = "popularity"
@@ -800,4 +903,23 @@ func specFromFilter(c core.Collection) core.CollectionSpec {
 	}
 	Normalize(&sp)
 	return sp
+}
+
+func clearMembersTx(ctx context.Context, tx *sql.Tx, id int64) error {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM collections_plugin_members WHERE spec_id=?`, id); err != nil {
+		return err
+	}
+	_, err := tx.ExecContext(ctx, `DELETE FROM collections_members WHERE spec_id=?`, id)
+	return err
+}
+
+// clearStoredMembersTx removes both saved picks and the provider's read index.
+func (s *Service) clearStoredMembersTx(ctx context.Context, tx *sql.Tx, id int64) error {
+	if err := clearMembersTx(ctx, tx, id); err != nil {
+		return err
+	}
+	if writer, ok := s.pluginCatalog().(pluginCollectionIndexWriter); ok {
+		return writer.ReplaceCollectionPicksTx(ctx, tx, id, nil)
+	}
+	return nil
 }

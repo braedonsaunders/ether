@@ -1509,9 +1509,14 @@ export interface PlayableSource {
   keepHeadersOnRedirect?: string[];
   blobRef?: string;
   sha256?: string;
-  /** Hex digests checked against the served bytes (including a release file or container member); size is checked too. */
   sha1?: string;
   crc32?: string;
+  /** Up to 64 SHA-256 values of 64 hex digits. The bytes must match one value, including sha256 if set. */
+  sha256s?: string[];
+  /** Up to 64 SHA-1 values of 40 hex digits. The bytes must match one value, including sha1 if set. */
+  sha1s?: string[];
+  /** Up to 64 IEEE CRC32 values of 8 hex digits. The bytes must match one value, including crc32 if set. */
+  crc32s?: string[];
   maxBytes?: number;
   expiresAt?: number;
   container?: {

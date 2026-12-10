@@ -2,6 +2,7 @@ package adapters
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync/atomic"
 	"testing"
@@ -16,6 +17,21 @@ import (
 	"github.com/braedonsaunders/ether/internal/plugins/wasm"
 	"github.com/braedonsaunders/ether/internal/resolver"
 )
+
+func TestTrackResolveFlightDeadlineAfterIncompleteSearch(t *testing.T) {
+	state := &resolveSearchState{searches: map[string]kindSearchOutcome{"query": {timedOut: true}}}
+	if err := state.resolveEndError(context.DeadlineExceeded); !errors.Is(err, core.ErrPreparing) {
+		t.Fatalf("request deadline while flight continues = %v, want preparing", err)
+	}
+	err := state.resolveFlightEndError(context.DeadlineExceeded, true)
+	if !errors.Is(err, core.ErrSourceUnavailable) || errors.Is(err, core.ErrPreparing) {
+		t.Fatalf("flight deadline after failed search = %v, want source unavailable", err)
+	}
+	state.searches["query"] = kindSearchOutcome{pending: true}
+	if err := state.resolveFlightEndError(context.DeadlineExceeded, true); !errors.Is(err, core.ErrPreparing) {
+		t.Fatalf("flight deadline with pending search = %v, want preparing", err)
+	}
+}
 
 type stubBackend struct {
 	search func(ctx context.Context, req core.SearchRequest, reserve func(context.Context, string) error) ([]core.Release, error)

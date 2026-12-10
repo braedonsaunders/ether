@@ -74,11 +74,12 @@ func (i *instance) refillDetailSearch(r *http.Request, title frontend.Title) {
 // mirrors the Plex frontend's own "Auto" entry.
 const autoVersionName = "Auto"
 
-// mediaSourceName builds the picker name for one variant from facts the
-// release already carries: resolution + source + codec/HDR, then audio, then
-// size, e.g. "2160p WEB-DL HEVC DV · TrueHD 7.1 · 18.4 GB". It never names
-// the release group or a file path.
+// mediaSourceName uses the shared menu label when the resolver supplies one.
+// Legacy sources without a label are described by their release facts.
 func mediaSourceName(v frontend.ReleaseVariant) string {
+	if label := quality.VerifiedVariantLabel(v); label != "" {
+		return label
+	}
 	info := v.Release.Info
 	video := []string{}
 	disc := quality.DiscSourceLabel(v.Release, v.DiscFormat)
@@ -557,6 +558,24 @@ func (i *instance) playbackTitle(r *http.Request, v *frontend.Viewer, key fronte
 		return frontend.Title{}, false
 	}
 	return title, true
+}
+
+// selectedVersionSource describes an authorized version opened as its own
+// item. Ranked releases can have a handle even when the base detail has no
+// matching edition. Swiftfin needs a source on the item before PlaybackInfo.
+func (i *instance) selectedVersionSource(r *http.Request, v *frontend.Viewer, title frontend.Title, key frontend.RatingKey, handle, releaseID string) map[string]any {
+	if scope, err := i.versionScope(r, v); err == nil {
+		for _, candidate := range i.releaseVariants(r, scope, title) {
+			if !candidate.Auto && candidate.Release.ID == releaseID {
+				if source, ok := i.releaseVersionSourceWithHandle(r, scope, key, title.Language, candidate, handle, nil); ok {
+					return source
+				}
+			}
+		}
+	}
+	// Keep the selected handle when the browse snapshot lacks media facts.
+	// PlaybackInfo will validate the release and discover its real tracks.
+	return i.mediaSourceDTO(handle, frontend.MediaInfo{Estimated: true})
 }
 
 // detailSources builds the MediaSources list for a single item page. With an

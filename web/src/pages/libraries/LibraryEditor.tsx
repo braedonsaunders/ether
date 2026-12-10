@@ -738,16 +738,13 @@ export function CollectionLibraryEditor({
   const collectionKindKeys = (c: CollectionSource | null) => {
     const allKeys = registeredKinds.map((k) => k.key);
     if (!c) return allKeys;
-    if (c.mediaTypes?.length) return c.mediaTypes;
+    if (c.mediaTypes) return c.mediaTypes;
     if (c.mediaType !== "mixed") return [c.mediaType];
     return allKeys;
   };
   const allowedKeys = collectionKindKeys(selected);
   const [type, setType] = useState<string>(sourceType ?? "");
-  const effectiveType =
-    allowedKeys.length > 0 && !allowedKeys.includes(type)
-      ? allowedKeys[0]!
-      : type || registeredKinds[0]?.key || "";
+  const effectiveType = allowedKeys.includes(type) ? type : (allowedKeys[0] ?? "");
   const kindOptions = registeredKinds
     .filter((kind) => allowedKeys.includes(kind.key))
     .map((kind) => ({ value: kind.key, label: libraryKindLabel(kind) }));
@@ -802,7 +799,7 @@ export function CollectionLibraryEditor({
               {t("Cancel")}
             </Button>
             <Button
-              disabled={saving || collectionId === null || !name.trim()}
+              disabled={saving || collectionId === null || !effectiveType || !name.trim()}
               onClick={() => void save()}
             >
               {t("Create library")}
@@ -853,15 +850,20 @@ export function CollectionLibraryEditor({
             aria-label={t("Library name")}
           />
         </label>
-        <label className="library-field">
-          <span>{t("Details from")}</span>
-          <LibraryMetadataSource
-            mediaType={effectiveType}
-            value={metadataSource}
-            onChange={setMetadataSource}
-            disabled={saving}
-          />
-        </label>
+        {effectiveType && !effectiveType.startsWith("plugin:") ? (
+          <label className="library-field">
+            <span>{t("Details from")}</span>
+            <LibraryMetadataSource
+              mediaType={effectiveType}
+              value={metadataSource}
+              onChange={setMetadataSource}
+              disabled={saving}
+            />
+          </label>
+        ) : null}
+        {selected && !effectiveType ? (
+          <p className="text-sm text-fg-muted">{t("No titles yet")}</p>
+        ) : null}
         {sourceNames?.length ? (
           <p className="text-sm text-fg-muted">
             {t("Titles from: {sources}", { sources: sourceNames.join(", ") })}
@@ -869,19 +871,21 @@ export function CollectionLibraryEditor({
         ) : (
           <>
             {" "}
-            <div className="library-field">
-              <span>{t("What goes in it")}</span>
-              <Segmented
-                ariaLabel={t("What goes in it")}
-                value={effectiveType}
-                onChange={(value) => {
-                  if (sourceType) return;
-                  setType(value);
-                  setMetadataSource("");
-                }}
-                options={kindOptions}
-              />
-            </div>
+            {kindOptions.length > 0 ? (
+              <div className="library-field">
+                <span>{t("What goes in it")}</span>
+                <Segmented
+                  ariaLabel={t("What goes in it")}
+                  value={effectiveType}
+                  onChange={(value) => {
+                    if (sourceType) return;
+                    setType(value);
+                    setMetadataSource("");
+                  }}
+                  options={kindOptions}
+                />
+              </div>
+            ) : null}
           </>
         )}
         <p className="text-sm text-fg-muted">

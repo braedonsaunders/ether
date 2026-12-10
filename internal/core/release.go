@@ -173,6 +173,10 @@ type Release struct {
 	// only: a provider's own answer always wins.
 	DebridCached   []string `json:"debridCached,omitempty"`
 	DebridUncached []string `json:"debridUncached,omitempty"`
+	// PlaybackPluginName is set by the host for sources opened through a
+	// content plugin. It is separate from release discovery and indexer data.
+	PlaybackPluginName string `json:"-"`
+
 	// HTTP stream releases (ProtocolHTTP, additive). StreamURL is the URL
 	// the addon answered with; it and StreamHeaders (request headers the
 	// addon requires) can carry the addon's credentials, so they never

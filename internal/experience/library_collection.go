@@ -174,7 +174,7 @@ func (s *Service) browseLibraryScope(ctx context.Context, v *core.User, viewID s
 		if err != nil || !v.AllowsLibrary(lib.ID) || lib.Hidden {
 			return core.Library{}, "", core.ErrNotFound
 		}
-		if lib.Source == core.LibraryCollection {
+		if lib.Source == core.LibraryCollection && !lib.IsPluginBacked() {
 			return lib, filterMediaType(lib), nil
 		}
 		mt, _, ok := s.publishedLibrary(ctx, lib)

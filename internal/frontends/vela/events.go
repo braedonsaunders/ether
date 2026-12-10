@@ -55,7 +55,7 @@ func (i *instance) watchSession(viewer *frontend.Viewer, device frontend.Device,
 		// An in-session failover swaps the release under the same session;
 		// a cheap live read notices it so the menu names what plays now.
 		var playingC <-chan time.Time
-		if _, ok := i.host.Sessions.(frontend.PlayingReleaseReader); ok && i.versionsAvailable() {
+		if _, ok := i.host.Sessions.(frontend.PlayingReleaseReader); ok {
 			s.mu.Lock()
 			vod := s.item != 0 && s.channelID == ""
 			s.mu.Unlock()

@@ -6,11 +6,13 @@ package blobcache
 
 import (
 	"context"
+	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"io"
 	"io/fs"
 	"log/slog"
@@ -1056,8 +1058,18 @@ func (n *Namespace) Put(ctx context.Context, key string, r io.Reader, size int64
 // MIME metadata. If expectedSHA256 is non-empty and does not match the stream's
 // digest, the temp file is discarded and an error is returned.
 func (n *Namespace) PutWithExpectedSHA256(ctx context.Context, key string, r io.Reader, size int64, expectedSHA256, mimeType string) (Ref, error) {
+	return n.put(ctx, key, r, size, expectedSHA256, mimeType, nil)
+}
+
+// PutVerified checks the streamed bytes before publishing the cache entry.
+// verify receives the size and SHA-256, SHA-1 and CRC32 computed during the write.
+func (n *Namespace) PutVerified(ctx context.Context, key string, r io.Reader, size int64, mimeType string, verify func(Stat) error) (Ref, error) {
+	return n.put(ctx, key, r, size, "", mimeType, verify)
+}
+
+func (n *Namespace) put(ctx context.Context, key string, r io.Reader, size int64, expectedSHA256, mimeType string, verify func(Stat) error) (Ref, error) {
 	if n.cache.options.Unified {
-		return n.putUnified(ctx, key, r, size, expectedSHA256, mimeType, false)
+		return n.putUnified(ctx, key, r, size, expectedSHA256, mimeType, false, verify)
 	}
 	if err := ctx.Err(); err != nil {
 		return "", err
@@ -1096,6 +1108,11 @@ func (n *Namespace) PutWithExpectedSHA256(ctx context.Context, key string, r io.
 	}
 
 	h := sha256.New()
+	writer := io.Writer(h)
+	shaOne, crc := sha1.New(), crc32.NewIEEE()
+	if verify != nil {
+		writer = io.MultiWriter(h, shaOne, crc)
+	}
 	var written int64
 	var head [512]byte
 	headLen := 0
@@ -1120,7 +1137,7 @@ func (n *Namespace) PutWithExpectedSHA256(ctx context.Context, key string, r io.
 				removeTmp()
 				return "", fmt.Errorf("blobcache: write temp: %w", werr)
 			}
-			_, _ = h.Write(buf[:nr])
+			_, _ = writer.Write(buf[:nr])
 		}
 		if rerr != nil {
 			if errors.Is(rerr, io.EOF) {
@@ -1143,6 +1160,14 @@ func (n *Namespace) PutWithExpectedSHA256(ctx context.Context, key string, r io.
 	if expectedSHA256 != "" && !strings.EqualFold(strings.TrimSpace(expectedSHA256), digest) {
 		_ = os.Remove(tmpPath)
 		return "", fmt.Errorf("blobcache: sha256 mismatch: got %s, want %s", digest, expectedSHA256)
+	}
+
+	if verify != nil {
+		stat := Stat{Size: written, SHA256: digest, SHA1: hex.EncodeToString(shaOne.Sum(nil)), CRC32: hex.EncodeToString(crc.Sum(nil))}
+		if err := verify(stat); err != nil {
+			removeTmp()
+			return "", err
+		}
 	}
 
 	finalPath := n.blobPath(digest)

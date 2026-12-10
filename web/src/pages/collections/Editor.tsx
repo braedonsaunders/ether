@@ -1309,7 +1309,11 @@ export default function CollectionEditor() {
       <DescribeDialog
         open={describeOpen}
         nameField={{ value: spec.name, onChange: (name) => update({ name }, "name") }}
-        initialMedia={spec.mediaType}
+        initialMedia={
+          spec.mediaType.startsWith("plugin:")
+            ? "mixed"
+            : (spec.mediaType as "movie" | "show" | "mixed")
+        }
         initialScope={spec.contentScope}
         initialPrompt={describePrompt ?? undefined}
         onClose={() => {

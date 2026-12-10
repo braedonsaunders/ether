@@ -449,6 +449,18 @@ func (s *ImageGrantService) Serve(w http.ResponseWriter, r *http.Request, secret
 	}
 	device := core.Device{Language: claims.Language}
 	img := frontend.Image{Kind: claims.Kind, Path: claims.Path, Tag: claims.Tag, Subject: claims.Subject}
+	if frontend.PlainRowArtwork(r.Context()) {
+		base, rank, _, err := frontend.UnrankArtwork(img)
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		if rank > 0 {
+			// Old tags can outlive the row that issued them. Keep the grant's
+			// authorization and deliver the ordinary poster to this client.
+			img = base
+		}
+	}
 	r = artworkRowsRequest(r, img)
 	if err = s.authorized(r.Context(), viewer, device, core.RatingKey(claims.Item), claims.Channel, img); err != nil {
 		http.NotFound(w, r)

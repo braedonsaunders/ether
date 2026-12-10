@@ -309,6 +309,13 @@ func WithPlaybackProbe(ctx context.Context) context.Context { return core.WithPl
 
 func IsPlaybackProbe(ctx context.Context) bool { return core.IsPlaybackProbe(ctx) }
 
+// WithPlaybackRequestTrace attaches a credential-free request description.
+func WithPlaybackRequestTrace(ctx context.Context, trace string) context.Context {
+	return core.WithPlaybackRequestTrace(ctx, trace)
+}
+
+func PlaybackRequestTrace(ctx context.Context) string { return core.PlaybackRequestTrace(ctx) }
+
 // WithPlaybackDelivery marks a media fetch for attempt accounting.
 func WithPlaybackDelivery(ctx context.Context) context.Context { return core.WithPlaybackDelivery(ctx) }
 

@@ -529,11 +529,14 @@ type ItemQuery struct {
 	// StartAt selects an inclusive starting item after authorization, filtering
 	// and ordering. Offset and Limit apply to the resulting suffix. It cannot
 	// be combined with AdjacentTo; an absent or filtered anchor is not found.
-	StartAt       core.RatingKey
-	Offset, Limit int
-	Sort          core.SortOrder
-	Desc          bool
-	Types         []core.MediaType
+	StartAt core.RatingKey
+	// PersonalRankSort applies the stored personal comparator used by
+	// secondary sorts. The experience chooses it for supported filters.
+	PersonalRankSort bool
+	Offset, Limit    int
+	Sort             core.SortOrder
+	Desc             bool
+	Types            []core.MediaType
 	// MediaBrowserTypes restricts video item types to plugin levels that declare video.
 	MediaBrowserTypes bool
 	// UnservedTypes names the client's requested item kinds (Jellyfin/Emby
@@ -652,6 +655,8 @@ type Version struct {
 	ID string
 	// Name is a viewer-facing description of the version’s media facts.
 	Name string
+	// Display carries picker facts separately from probed file metadata.
+	Display VersionDisplay `json:"-"`
 	// Edition is the release's named cut when the catalogue recorded one.
 	Edition string
 	// AddedAt follows date added. Movies and episodes use their own release
@@ -671,6 +676,17 @@ type Version struct {
 	DateModified *time.Time `json:"dateModified,omitempty"`
 	PublishedAt  *time.Time `json:"publishedAt,omitempty"`
 }
+
+// VersionDisplay describes a named source before or after it is probed.
+type VersionDisplay struct {
+	Label       string
+	ReleaseName string
+	Height      int
+	AudioCodec  string
+	HDR         bool
+	Size        int64
+}
+
 type Marker struct {
 	Type       string
 	Start, End time.Duration
@@ -1285,6 +1301,9 @@ type PlayIntent struct {
 	// plan. Lazy stream fetches, version switches, failover and every other
 	// plan leave it unset.
 	ViewerPlay bool
+	// PlaybackInfoPlay lets a subsequent file read on this binding count
+	// as a startup attempt for Infuse. It does not change source preparation.
+	PlaybackInfoPlay bool
 	// DeclaredCaps marks Caps built from this request's complete device
 	// declaration (a Jellyfin/Emby PlaybackInfo DeviceProfile, a Silo
 	// capability body). The broker keeps the latest such caps per device so
@@ -1467,6 +1486,8 @@ type PlayPlan struct {
 	ReleaseID string
 	// ReleaseName is the viewer-facing display name of the admitted source.
 	ReleaseName string
+	// SourceOrigin is the display name of the service supplying the admitted source.
+	SourceOrigin string
 	// OriginalOverClientCap is the direct-play decision for this source that
 	// only the client's own streaming cap (Vela client.maxBitrate) ruled out;
 	// owner caps still admit it. Frontends offer it as an explicit, unselected
@@ -1820,7 +1841,14 @@ type OriginalPlaybackState struct {
 // any in-session failover. It reads live session state only; it never
 // resolves or searches.
 type PlayingReleaseReader interface {
-	PlayingRelease(context.Context, SessionAccess, string) (core.Release, core.MediaInfo, error)
+	PlayingRelease(context.Context, SessionAccess, string) (PlayingReleaseState, error)
+}
+
+type PlayingReleaseState struct {
+	Release      core.Release
+	Media        core.MediaInfo
+	ReleaseName  string
+	SourceOrigin string
 }
 
 // QualitySessions offers lazy variants of the pinned file using the broker ladder.

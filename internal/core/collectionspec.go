@@ -8,6 +8,39 @@ import (
 	"time"
 )
 
+// PluginMediaTypePrefix prefixes plugin content-kind identifiers used in
+// CollectionSpec.MediaType, CollectionSpec.ContentScope, and collection-backed
+// library creation ("plugin:<plugin_id>:<kind_key>").
+const PluginMediaTypePrefix = "plugin:"
+
+// PluginMediaType formats a plugin content-kind identifier ("plugin:<plugin_id>:<kind_key>"),
+// returning "" when either component is invalid.
+func PluginMediaType(pluginID, kindKey string) MediaType {
+	pluginID = strings.TrimSpace(pluginID)
+	kindKey = strings.TrimSpace(kindKey)
+	if pluginID == "" || kindKey == "" ||
+		strings.ContainsAny(pluginID, ":/ \t\r\n") ||
+		strings.ContainsAny(kindKey, ":/ \t\r\n") {
+		return ""
+	}
+	return MediaType(PluginMediaTypePrefix + pluginID + ":" + kindKey)
+}
+
+// ParsePluginMediaType unpacks a "plugin:<plugin_id>:<kind_key>" identifier.
+func ParsePluginMediaType(raw string) (pluginID, kindKey string, ok bool) {
+	rest, hasPrefix := strings.CutPrefix(strings.TrimSpace(raw), PluginMediaTypePrefix)
+	if !hasPrefix {
+		return "", "", false
+	}
+	pluginID, kindKey, ok = strings.Cut(rest, ":")
+	if !ok || pluginID == "" || kindKey == "" ||
+		strings.ContainsAny(pluginID, ":/ \t\r\n") ||
+		strings.ContainsAny(kindKey, ":/ \t\r\n") {
+		return "", "", false
+	}
+	return pluginID, kindKey, true
+}
+
 // CollectionSpec is an owner-designed collection: candidates gathered from
 // Sources, filtered by Rules, sorted and limited. A collection is content
 // only; any Recommendations page can show it as a row.
@@ -15,8 +48,8 @@ type CollectionSpec struct {
 	ID          string `json:"id,omitempty"` // server-assigned
 	Name        string `json:"name"`
 	Description string `json:"description,omitempty"`
-	MediaType   string `json:"mediaType"` // "movie" | "show" | "mixed"
-	// ContentScope selects a union of catalogue types or exact libraries.
+	MediaType   string `json:"mediaType"` // "movie" | "show" | "mixed" | "plugin:<plugin_id>:<kind_key>"
+	// ContentScope selects a union of catalogue types, plugin kinds, or exact libraries.
 	ContentScope []string           `json:"contentScope,omitempty"`
 	Sources      []CollectionSource `json:"sources"`
 	Match        string             `json:"match"` // "all" | "any"
@@ -91,7 +124,7 @@ type CollectionAddonSync struct {
 //	anilistList                               URL (an AniList anime list; optionally one named list)
 //	stevenlu                                  List: movies (default) or a score-filtered variant
 //	plugin:<id>/<key>  Params, MaxItems       a plugin's or Stremio add-on's list (catalog)
-//	titles          Keys                      hand-picked rating keys
+//	titles          Keys                      hand-picked rating keys or plugin item refs
 //
 // When ID is 0 the Label is resolved to a TMDB id by name.
 type CollectionSource struct {
@@ -183,18 +216,27 @@ func ParseCollectionLibraryScope(scope string) (LibraryID, bool) {
 }
 
 // ContainsLibrary reports whether a collection's declared scope includes a
-// library in a console tab. Type-wide selections include custom libraries
-// of that type. Published tabs also check actual viewer-visible membership.
+// library in a console tab. Type-wide selections include custom and plugin
+// libraries of that kind. Published tabs also check actual viewer-visible
+// membership.
 func (s CollectionSpec) ContainsLibrary(library Library) bool {
-	if library.Source == LibraryPlugin {
-		return false
+	libKind := string(library.ContentKind())
+	exactToken := "library:" + strconv.FormatInt(int64(library.ID), 10)
+	if len(s.ContentScope) == 0 {
+		return s.MediaType == "" || s.MediaType == "mixed" || (libKind != "" && s.MediaType == libKind)
 	}
-	if len(s.ContentScope) == 0 || IsBuiltinLibrary(library.ID) {
+	if slices.Contains(s.ContentScope, "all") ||
+		slices.Contains(s.ContentScope, exactToken) ||
+		(libKind != "" && slices.Contains(s.ContentScope, libKind)) {
+		return true
+	}
+	if IsBuiltinLibrary(library.ID) {
+		if !s.HasLibraryScope() {
+			return false
+		}
 		return s.MediaType == "" || s.MediaType == "mixed" || s.MediaType == string(library.MediaType)
 	}
-	return slices.Contains(s.ContentScope, "all") ||
-		slices.Contains(s.ContentScope, string(library.MediaType)) ||
-		slices.Contains(s.ContentScope, "library:"+strconv.FormatInt(int64(library.ID), 10))
+	return false
 }
 
 // HasLibraryScope reports whether the spec requires exact library membership.

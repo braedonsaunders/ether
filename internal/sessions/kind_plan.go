@@ -152,7 +152,7 @@ func (b *Broker) planKind(ctx context.Context, req frontend.PlanRequest, v *core
 
 	if !b.reservePlan(v.ID) {
 		if play {
-			b.recordPlanLimit(v, in.Title, req.Caps, requested)
+			b.recordPlanLimit(ctx, v, in.Title, req.Caps, requested)
 		}
 		return frontend.PlayPlan{}, core.ErrStreamLimit
 	}
@@ -275,10 +275,9 @@ func (b *Broker) planKind(ctx context.Context, req frontend.PlanRequest, v *core
 	direct, remux, transcoding := b.planAlternatives(ps, req)
 	hls, hlsContainer := b.hlsPlanOutput(ps, req, dec)
 	httpOK, httpContainer := b.httpPlanOutput(ps, req, dec)
-	var relID, releaseName string
+	var relID string
 	if ps.Resolution != nil {
 		relID = ps.Resolution.Release.ID
-		releaseName = frontend.ReleaseDisplayName(ps.Resolution.Release)
 	}
-	return frontend.PlayPlan{ID: id, Media: publicMedia(ps.Info), Decision: dec, SelectedSubtitle: sideSubtitleStream(ps, req, dec), DirectPlay: direct, DirectStream: remux, Transcoding: transcoding, VideoTranscodingOff: req.Channel == "" && b.videoOff(req.Caps), HLS: hls, HLSContainer: hlsContainer, HTTP: httpOK, HTTPContainer: httpContainer, ETag: etag, VersionHandle: versionHandle, ReleaseID: relID, ReleaseName: releaseName, OriginalOverClientCap: originalChoice}, nil
+	return frontend.PlayPlan{ID: id, Media: publicMedia(ps.Info), Decision: dec, SelectedSubtitle: sideSubtitleStream(ps, req, dec), DirectPlay: direct, DirectStream: remux, Transcoding: transcoding, VideoTranscodingOff: req.Channel == "" && b.videoOff(req.Caps), HLS: hls, HLSContainer: hlsContainer, HTTP: httpOK, HTTPContainer: httpContainer, ETag: etag, VersionHandle: versionHandle, ReleaseID: relID, ReleaseName: frontend.PlayingReleaseName(ps), SourceOrigin: frontend.PlayingSourceOrigin(ps), OriginalOverClientCap: originalChoice}, nil
 }

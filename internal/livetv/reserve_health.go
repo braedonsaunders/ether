@@ -63,6 +63,13 @@ type UpstreamHealth struct {
 	// TS picture recovery uses the ring-only threshold because pace-ahead
 	// measures media handed off, even if the decoder cannot turn it into pictures.
 	pictureStallAfter time.Duration
+	// copyCadence is the steady recent video keyframe gap (TS sliding window)
+	// or longest segment in the current provider window (HLS).
+	copyCadence time.Duration
+	// copyTypicalCadence is the median segment duration in the current HLS
+	// provider window, used to distinguish single-GOP segments from multi-GOP
+	// provider segments that copy-relay subdivides at inner keyframes.
+	copyTypicalCadence time.Duration
 	// The first reopen after a clean EOF is pending and all readers have
 	// enough verified runway to defer opening a standby.
 	bufferedEOFReconnect bool

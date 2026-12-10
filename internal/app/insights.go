@@ -93,6 +93,17 @@ func (a *App) buildInsights() {
 		}
 		a.stats.WaitForShutdown()
 	})
+	activityFailures := a.eventBus.SubscribeFunc(context.Background(), events.SubscriptionOptions{
+		Name: "activity playback attempts", Patterns: []string{events.EventPlaybackSessionFailed},
+	}, func(ctx context.Context, ev events.Envelope) {
+		ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		a.stats.ObservePlaybackFailure(ctx, ev)
+	})
+	a.closers = append(a.closers, func() {
+		activityFailures.Unsubscribe()
+		activityFailures.Wait()
+	})
 	failureBridge, err := a.startNotifyEventsBridge(context.Background(), a.eventBus, notify.BridgeOptions{
 		EventTypes: []string{events.EventPlaybackSessionFailed},
 	})

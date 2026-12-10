@@ -676,7 +676,7 @@ func (s *Service) LibraryItems(ctx context.Context, viewer *core.Viewer, device 
 			return core.Page{}, err
 		}
 		stored = &lib
-		if lib.Source == core.LibraryPlugin {
+		if lib.IsPluginBacked() {
 			if q.IndexedOnly && q.CatalogueOnly {
 				return core.Page{Items: []core.Title{}, TotalExact: true}, nil
 			}
@@ -1450,11 +1450,8 @@ func (s *Service) BatchTitles(ctx context.Context, viewer *core.Viewer, keys []c
 		if err != nil {
 			return nil, err
 		}
-		pubCache := make(map[core.LibraryID]bool, 4)
-		for k, piv := range views {
-			if s.pluginItemAllowedCached(ctx, v, piv, pubCache) {
-				allowed[k] = piv.Title
-			}
+		for k := range s.allowedPluginViews(ctx, v, views, nil) {
+			allowed[k] = views[k].Title
 		}
 	}
 	if len(personalKeys) > 0 && s.d.LocalPersonal != nil {
@@ -1800,11 +1797,8 @@ func (s *Service) PageArtworkTitles(ctx context.Context, viewer *core.Viewer, ke
 			return nil, err
 		}
 		pluginTitles = make(map[core.RatingKey]core.Title, len(views))
-		pubCache := make(map[core.LibraryID]bool, 4)
-		for k, piv := range views {
-			if s.pluginItemAllowedCached(ctx, v, piv, pubCache) {
-				pluginTitles[k] = piv.Title
-			}
+		for k := range s.allowedPluginViews(ctx, v, views, nil) {
+			pluginTitles[k] = views[k].Title
 		}
 	}
 	var personalTitles map[core.RatingKey]core.Title
@@ -2665,13 +2659,7 @@ func (s *Service) UserData(ctx context.Context, viewer *core.Viewer, keys []core
 		if err != nil {
 			return nil, err
 		}
-		pluginAllowed = make(map[core.RatingKey]bool, len(views))
-		pubCache := make(map[core.LibraryID]bool, 4)
-		for k, piv := range views {
-			if s.pluginItemAllowedCached(ctx, v, piv, pubCache) {
-				pluginAllowed[k] = true
-			}
-		}
+		pluginAllowed = s.allowedPluginViews(ctx, v, views, nil)
 	}
 	var personalAllowed map[core.RatingKey]bool
 	if len(personalKeys) > 0 && s.d.LocalPersonal != nil {
@@ -3387,7 +3375,7 @@ func (s *Service) Similar(ctx context.Context, viewer *core.Viewer, device core.
 		if err != nil {
 			return frontend.SearchPage{}, err
 		}
-		if lib.Source == core.LibraryPlugin {
+		if lib.IsPluginBacked() {
 			return frontend.SearchPage{TotalExact: true, Continuation: frontend.ContinuationExhausted}, nil
 		}
 		f, err := s.indexedLibraryFilter(ctx, v, lib, mt)

@@ -153,6 +153,7 @@ func (i *instance) newDiscSession(w http.ResponseWriter, r *http.Request) {
 		i.discProblem(w, r, v, err)
 		return
 	}
+	i.projectDiscPreparationError(r, v, &s)
 	send(w, http.StatusOK, s)
 }
 
@@ -189,10 +190,7 @@ func (i *instance) discSessionFormatHint(ctx context.Context, viewer *frontend.V
 								continue
 							}
 							if meta, menu := i.discVersionMeta(viewer.ID, item, variant); menu {
-								if meta.Menus == "stream" {
-									return frontend.DiscBDJ
-								}
-								return discEngineFormat(meta.Format, "")
+								return discEngineFormat(meta.Format, meta.MenuFormat)
 							}
 						}
 					}
@@ -371,9 +369,8 @@ func (i *instance) discState(w http.ResponseWriter, r *http.Request) {
 	send(w, http.StatusOK, s)
 }
 
-// projectDiscPreparationError preserves the exact Vela error envelope that a
-// synchronous create used to return, but nests it in the terminal session
-// state so an existing long-poll can deliver the failure.
+// Vela exits its long poll on an ended session. It retries most HTTP errors,
+// so project terminal preparation failures into the session's error envelope.
 func (i *instance) projectDiscPreparationError(r *http.Request, v *frontend.Viewer, s *frontend.DiscSession) {
 	if s == nil || s.State.PreparationError == nil {
 		return
@@ -387,6 +384,30 @@ func (i *instance) projectDiscPreparationError(r *http.Request, v *frontend.View
 		envelope.Error = map[string]any{
 			"class": "transient", "code": "service_unavailable", "message": "service unavailable",
 			"retry": map[string]any{"allowed": false},
+		}
+	}
+	detail, ok := envelope.Error["detail"].(map[string]any)
+	if !ok {
+		detail = make(map[string]any)
+		if message, ok := envelope.Error["detail"].(string); ok && message != "" {
+			detail["message"] = message
+		}
+		envelope.Error["detail"] = detail
+	}
+	if _, ok := detail["reason"]; !ok {
+		switch {
+		case errors.Is(s.State.PreparationError, context.DeadlineExceeded):
+			detail["reason"] = "preparation_timeout"
+		case errors.Is(s.State.PreparationError, frontend.ErrDiscBackgroundUnavailable):
+			detail["reason"] = "menu_background_unavailable"
+		case errors.Is(s.State.PreparationError, frontend.ErrVideoTranscodingDisabled):
+			detail["reason"] = "video_conversion_disabled"
+		case envelope.Error["reason"] != nil:
+			detail["reason"] = envelope.Error["reason"]
+		case envelope.Error["code"] != "service_unavailable":
+			detail["reason"] = envelope.Error["code"]
+		default:
+			detail["reason"] = "disc_preparation_failed"
 		}
 	}
 	s.State.Error = envelope.Error
@@ -465,9 +486,13 @@ func (i *instance) discProblem(w http.ResponseWriter, r *http.Request, v *fronte
 	case errors.Is(err, frontend.ErrDiscNeedsBDJ):
 		send(w, http.StatusForbidden, object{"error": object{
 			"class": "policy", "code": "feature_unavailable", "message": "this disc needs Blu-ray Java menus",
+			"detail": object{"reason": "bdj_runtime_missing"}, "retry": object{"allowed": false},
 		}})
 	case errors.Is(err, frontend.ErrDiscUnsupported):
-		i.unavailable(w, r)
+		send(w, http.StatusForbidden, object{"error": object{
+			"class": "policy", "code": "feature_unavailable", "message": "feature unavailable",
+			"detail": object{"reason": "disc_source_unsupported"}, "retry": object{"allowed": false},
+		}})
 	case errors.Is(err, frontend.ErrDiscInvalid):
 		problem(w, 400, "request", "invalid_request")
 	case errors.Is(err, frontend.ErrDiscViewerCapacity):
@@ -625,7 +650,7 @@ func (i *instance) projectDisc(result object, viewer int64, item frontend.Rating
 	if format == "" {
 		return
 	}
-	title := frontend.TitleDisc{Format: format, Menus: "none"}
+	title := frontend.TitleDisc{Format: format, Menus: "none", MenuFormat: engine}
 	for _, f := range i.discs.Feature().Formats {
 		if f == engine {
 			title.Menus = "scene"
@@ -663,9 +688,21 @@ func (i *instance) projectDiscVersion(r *http.Request, result object, viewer *fr
 	if err != nil {
 		return
 	}
+	var automatic *frontend.TitleDisc
 	for _, variant := range variants {
+		if variant.Availability == frontend.VersionUnavailable {
+			continue
+		}
 		meta, ok := i.discVersionMeta(viewer.ID, title.Key, variant)
 		if !ok {
+			continue
+		}
+		// A title-level action can try another full backup when the first
+		// candidate fails. Only bind to a version after seeing its menu engine.
+		if i.cachedDiscRelease(viewer.ID, title.Key, variant.Release.ID).MenuFormat == "" {
+			if automatic == nil {
+				automatic = &meta
+			}
 			continue
 		}
 		selector := variantSelectorID(variant)
@@ -677,6 +714,19 @@ func (i *instance) projectDiscVersion(r *http.Request, result object, viewer *fr
 		result["disc"] = meta
 		return
 	}
+	if automatic != nil {
+		result["disc"] = *automatic
+	}
+}
+
+func (i *instance) cachedDiscRelease(viewer int64, item frontend.RatingKey, release string) frontend.TitleDisc {
+	if cache, ok := i.discSources.(interface {
+		CachedDiscRelease(int64, frontend.RatingKey, string) (string, frontend.DiscFormat)
+	}); ok {
+		format, engine := cache.CachedDiscRelease(viewer, item, release)
+		return frontend.TitleDisc{Format: format, MenuFormat: engine}
+	}
+	return frontend.TitleDisc{}
 }
 
 func (i *instance) discVersionMeta(viewer int64, item frontend.RatingKey, variant frontend.ReleaseVariant) (frontend.TitleDisc, bool) {
@@ -687,13 +737,11 @@ func (i *instance) discVersionMeta(viewer int64, item frontend.RatingKey, varian
 	engine := frontend.DiscHDMV
 	if variant.DiscFormat == "dvd" {
 		engine = frontend.DiscDVD
+		meta.MenuFormat = engine
 	}
-	if cache, ok := i.discSources.(interface {
-		CachedDiscRelease(int64, frontend.RatingKey, string) (string, frontend.DiscFormat)
-	}); ok {
-		if format, confirmed := cache.CachedDiscRelease(viewer, item, variant.Release.ID); format != "" {
-			meta.Format, engine = format, confirmed
-		}
+	if cached := i.cachedDiscRelease(viewer, item, variant.Release.ID); cached.Format != "" {
+		meta.Format, meta.MenuFormat = cached.Format, cached.MenuFormat
+		engine = cached.MenuFormat
 	}
 	if engine == frontend.DiscBDJ {
 		meta.Menus = "stream"

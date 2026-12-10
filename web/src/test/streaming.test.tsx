@@ -1076,6 +1076,11 @@ describe("Release traces", () => {
     expect(decisionErrorSummary("indexer daily budget exhausted")).toBe(
       "Daily indexer search limit reached",
     );
+    expect(
+      decisionErrorSummary(
+        'source "rom" (release): The file matched none of the copies listed by the plugin (SHA-1)',
+      ),
+    ).toBe("The file matched none of the copies listed by the plugin");
     expect(decisionErrorSummary("context canceled")).toBe("Cancelled before finishing");
     expect(decisionErrorSummary(`"All Her Fault — S01E05": not available yet`)).toBe(
       "No playable release available yet",

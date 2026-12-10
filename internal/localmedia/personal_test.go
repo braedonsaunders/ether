@@ -119,7 +119,42 @@ func TestPersonalDirectoryTreePruningAnd10kPaging(t *testing.T) {
 		}
 		props[i] = localmedia.Proposal{RelPath: rel, Kind: "personal"}
 	}
-	addPersonal(changes, props)
+	// Keep one old leaf at its split boundary and seed a viewer's state for
+	// an existing item and a file that has yet to join the folder.
+	if err := svc.ApplyChanges(ctx, root.ID, changes); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.ApplyProposals(ctx, root.ID, props[:128]); err != nil {
+		t.Fatal(err)
+	}
+	const splitViewer = 43
+	for _, i := range []int{0, 128} {
+		var id int64
+		if err := db.QueryRowContext(ctx, "SELECT id FROM local_files WHERE root_id=? AND relpath=?", root.ID, props[i].RelPath).Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		key := core.LocalKey(id)
+		if _, err := db.ExecContext(ctx, "INSERT INTO state_watch(user_id,rating_key,view_count) VALUES(?,?,1)", splitViewer, key); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.ExecContext(ctx, "INSERT INTO favorites_items(viewer_id,kind,subject_id,added_at) VALUES(?,'title',?,0)", splitViewer, key.String()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := svc.ApplyProposals(ctx, root.ID, props[128:]); err != nil {
+		t.Fatal(err)
+	}
+	selected := true
+	ordered := localmedia.PersonalBrowse{Scope: "Archive", Videos: true, Limit: 10, ViewerID: splitViewer,
+		Secondary: localmedia.PersonalSecondarySort(core.SortTitle, false)}
+	for _, filter := range []struct{ watched, favorite *bool }{{&selected, nil}, {nil, &selected}} {
+		ordered.Watched, ordered.Favorite = filter.watched, filter.favorite
+		p, err := svc.BrowsePersonal(ctx, libID, ordered)
+		if err != nil || p.Total != 2 || len(p.Items) != 2 ||
+			p.Items[0].Title != "clip 00000" || p.Items[1].Title != "clip 00128" {
+			t.Fatalf("viewer counts after bulk rank split: %+v, %v", p, err)
+		}
+	}
 
 	firstPage, err := svc.ListPersonalDirectory(ctx, libID, "Archive", 50, 0)
 	if err != nil || firstPage.Total != totalBulk || len(firstPage.Items) != 50 || firstPage.Items[0].Title != "clip 00000" || firstPage.Items[49].Title != "clip 00049" {
@@ -133,10 +168,37 @@ func TestPersonalDirectoryTreePruningAnd10kPaging(t *testing.T) {
 	if err != nil || len(tailPage.Items) != 25 || tailPage.Items[24].Title != "clip 09999" {
 		t.Fatalf("10k tail page: len=%d err=%v", len(tailPage.Items), err)
 	}
+	console, err := svc.ListPersonal(ctx, 0, 1, 9999)
+	if err != nil || len(console) != 1 || console[0].Title != "clip 09999" {
+		t.Fatalf("unscoped console rank: %+v, %v", console, err)
+	}
+	restrictedConsole := core.WithCatalogViewer(ctx, &core.User{ID: 7, AllowedLibraries: []core.LibraryID{libID, 99}})
+	console, err = svc.ListPersonal(restrictedConsole, 0, 1, 9999)
+	if err != nil || len(console) != 1 || console[0].Title != "clip 09999" {
+		t.Fatalf("allowed console rank: %+v, %v", console, err)
+	}
+	sorted, err := svc.BrowsePersonal(ctx, libID, localmedia.PersonalBrowse{Scope: "Archive", Videos: true, Limit: 1,
+		Secondary: localmedia.PersonalSecondarySort(core.SortTitle, true)})
+	if err != nil || len(sorted.Items) != 1 || sorted.Items[0].Title != "clip 09999" {
+		t.Fatalf("canonical descending title rank: %+v, %v", sorted, err)
+	}
+
 	anchor := core.LocalKey(tailPage.Items[10].FileID)
 	adjacent, err := svc.BrowsePersonal(ctx, libID, localmedia.PersonalBrowse{Scope: "Archive", Videos: true, AdjacentTo: anchor})
 	if err != nil || adjacent.Total != 3 || len(adjacent.Items) != 3 || adjacent.Items[0].Title != "clip 09984" {
 		t.Fatalf("adjacent page: total=%d items=%+v err=%v", adjacent.Total, adjacent.Items, err)
+	}
+
+	for _, f := range []core.StringFilter{
+		{Op: "=", Value: "09999"},
+		{Op: "==", Value: "CLIP 09999"},
+		{Op: "<=", Value: "clip 09999"},
+		{Op: ">=", Value: "9999"},
+	} {
+		p, err := svc.BrowsePersonal(ctx, libID, localmedia.PersonalBrowse{Scope: "Archive", Videos: true, Limit: 1, TitleFilters: []core.StringFilter{f}})
+		if err != nil || len(p.Items) != 1 || p.Items[0].Title != "clip 09999" {
+			t.Fatalf("personal search %+v: %+v, %v", f, p, err)
+		}
 	}
 
 	// The only watched item is past the old 5,000-candidate window.
@@ -180,6 +242,18 @@ func TestPersonalDirectoryTreePruningAnd10kPaging(t *testing.T) {
 	filtered, err = svc.BrowsePersonal(ctx, libID, q)
 	if err != nil || len(filtered.Items) != 1 || filtered.Items[0].FileID != last.FileID {
 		t.Fatalf("favorite beyond entry 5000: items=%+v err=%v", filtered.Items, err)
+	}
+
+	if _, err := db.ExecContext(ctx, `INSERT INTO favorites_items(viewer_id,kind,subject_id,added_at)
+		SELECT ?,'title',CAST(file_id+? AS TEXT),0 FROM local_personal
+		WHERE library_id=? AND parent_path='Archive' AND title<'clip 00257'`,
+		viewerID, core.LocalKey(0), libID); err != nil {
+		t.Fatal(err)
+	}
+	favorite = false
+	filtered, err = svc.BrowsePersonal(ctx, libID, q)
+	if err != nil || filtered.Total != totalBulk-258 || len(filtered.Items) != 50 || filtered.Items[0].Title != "clip 00257" {
+		t.Fatalf("dense negative favorites: %+v, %v", filtered, err)
 	}
 
 }

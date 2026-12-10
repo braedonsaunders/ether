@@ -29,7 +29,7 @@ func (b *Broker) planPlexAdmission(ctx context.Context, req frontend.PlanRequest
 	if !validPlexTranscodeID(req.Intent.ClientSessionID) || req.Device.ID == "" || req.Item == 0 || req.Viewer == nil {
 		return frontend.PlayPlan{}, core.ErrNotAvailable
 	}
-	defer func() { b.reportPlaybackFailure(ctx, "plan", req, nil, planErr) }()
+	defer func() { b.reportPlaybackFailure(ctx, "plan", req, nil, planErr, requested) }()
 	b.mu.Lock()
 	closed := b.closed
 	b.mu.Unlock()
@@ -48,7 +48,7 @@ func (b *Broker) planPlexAdmission(ctx context.Context, req frontend.PlanRequest
 	req.Viewer = confirmed
 	if !b.reservePlan(req.Viewer.ID) {
 		req.Caps.Protocol = req.Protocol
-		b.recordPlanLimit(req.Viewer, &core.Title{Key: req.Item}, req.Caps, requested)
+		b.recordPlanLimit(ctx, req.Viewer, &core.Title{Key: req.Item}, req.Caps, requested)
 		return frontend.PlayPlan{}, core.ErrStreamLimit
 	}
 	defer b.releasePlanReservation(req.Viewer.ID)

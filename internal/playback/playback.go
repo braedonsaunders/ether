@@ -453,9 +453,10 @@ type flight struct {
 	playAt time.Time
 	// attemptAt and canceledAt track the shared flight's first real play
 	// request and when its last caller left. They are guarded by Manager.mu.
-	attemptAt  time.Time
-	canceledAt time.Time
-	title      *core.Title // set by the prepare worker
+	attemptAt    time.Time
+	attemptTrace string
+	canceledAt   time.Time
+	title        *core.Title // set by the prepare worker
 	// abandoned counts the times the last caller left; a grace timer
 	// acts only if no caller joined since it was armed.
 	abandoned       int
@@ -1255,7 +1256,7 @@ func (m *Manager) prepareOwnedWithin(ctx context.Context, wait time.Duration, us
 				Kind:    "quality",
 				Level:   "info",
 				Message: "Switching playback quality or version",
-				Detail:  timelineStartDetail(caps, prefer),
+				Detail:  timelineStartDetail(ctx, caps, prefer),
 			})
 			m.Stop(old)
 			continue
@@ -1514,6 +1515,7 @@ func (m *Manager) runFlight(ctx context.Context, f *flight, fk flightKey, user *
 		delete(m.channelGroups, fk.id)
 	}
 	playAt, attemptAt, canceledAt, preroll := f.playAt, f.attemptAt, f.canceledAt, f.preroll
+	attemptTrace := f.attemptTrace
 	m.mu.Unlock()
 	if s != nil && (preroll || !playAt.IsZero() || !attemptAt.IsZero()) {
 		s.mu.Lock()
@@ -1535,16 +1537,20 @@ func (m *Manager) runFlight(ctx context.Context, f *flight, fk flightKey, user *
 	f.sess, f.err = s, err
 	if err != nil {
 		f.sources.seal()
+		attemptCtx := ctx
+		if attemptTrace != "" {
+			attemptCtx = core.WithPlaybackRequestTrace(ctx, attemptTrace)
+		}
 		if s == nil && f.failedSess == nil && errors.Is(err, core.ErrStreamLimit) {
 			title := f.title
 			if f.kind != nil {
 				title = f.kind.Title
 			}
-			m.noteStreamRefusal(ctx, user, fk.id.key, title, caps, attemptAt, err)
+			m.noteStreamRefusal(attemptCtx, user, fk.id.key, title, caps, attemptAt, err)
 			return
 		}
 		if s == nil && !canceledAt.IsZero() {
-			m.notePlaybackAttempt(user, fk.id.key, f.title, caps, attemptAt, canceledAt, context.Canceled)
+			m.notePlaybackAttempt(attemptCtx, user, fk.id.key, f.title, caps, attemptAt, canceledAt, context.Canceled)
 			return
 		}
 		errSess := s
@@ -1651,7 +1657,7 @@ func (m *Manager) prepare(ctx context.Context, id identity, user *core.User, cap
 		Kind:    "started",
 		Level:   "info",
 		Message: "Playback requested",
-		Detail:  timelineStartDetail(caps, prefer),
+		Detail:  timelineStartDetail(ctx, caps, prefer),
 	})
 
 	openStart := time.Now()

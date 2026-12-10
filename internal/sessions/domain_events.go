@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/events"
@@ -81,8 +82,8 @@ func (b *Broker) emitAdmissionDenied(v *core.Viewer, key core.RatingKey, titleNa
 	)
 }
 
-func (b *Broker) reportPlaybackFailure(ctx context.Context, stage string, req frontend.PlanRequest, title *core.Title, err error) {
-	if b.deps.DomainEvents == nil || req.Intent.Estimate || req.Intent.Queued || !events.ReportablePlaybackFailure(ctx, req.Caps, err) {
+func (b *Broker) reportPlaybackFailure(ctx context.Context, stage string, req frontend.PlanRequest, title *core.Title, err error, requested time.Time) {
+	if b.deps.DomainEvents == nil || req.Intent.Estimate || req.Intent.Queued || errors.Is(err, frontend.ErrSessionBusy) || !events.ReportablePlaybackFailure(ctx, req.Caps, err) {
 		return
 	}
 	caps := req.Caps
@@ -106,5 +107,5 @@ func (b *Broker) reportPlaybackFailure(ctx context.Context, stage string, req fr
 	if title == nil && (req.Channel != "" || req.DirectLive != nil) {
 		title = liveAttemptTitle(req)
 	}
-	b.deps.DomainEvents.PublishPlaybackAttemptFailure(ctx, stage, req.Viewer, req.Item, title, caps, err, err.Error())
+	b.deps.DomainEvents.PublishPlaybackAttemptFailure(ctx, stage, req.Viewer, req.Item, title, caps, err, err.Error(), requested)
 }

@@ -594,6 +594,9 @@ func (b *addonBackend) convert(ctx context.Context, rec plugins.Record, req core
 		if rec.Manifest.Ether != nil {
 			rel.PluginStream = true
 		}
+		if rel.StreamURL != "" {
+			rel.PlaybackPluginName = rec.Name
+		}
 		rel.TitleIDs = req.IDs
 		rel.TitleIDsEchoed = true
 		byStream[ordinaryAt[src]] = rel

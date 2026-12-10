@@ -41,10 +41,10 @@ func wrapArchiveUnstreamable(err error) error {
 // Encrypted non-stored members and unsupported archive formats/methods fail with
 // ErrMemberUndecodable (wrapping core.ErrArchiveUnstreamable).
 func OpenContainer(ctx context.Context, c core.ContainerRef, declaredMIME string, maxBytes int64, deps Deps) (ByteSource, error) {
-	return openContainer(ctx, c, declaredMIME, maxBytes, deps, nil)
+	return openContainer(ctx, c, declaredMIME, maxBytes, expectedDigests{}, deps)
 }
 
-func openContainer(ctx context.Context, c core.ContainerRef, declaredMIME string, maxBytes int64, deps Deps, memberKey *string) (ByteSource, error) {
+func openContainer(ctx context.Context, c core.ContainerRef, declaredMIME string, maxBytes int64, digests expectedDigests, deps Deps) (ByteSource, error) {
 	if len(c.Volumes) == 0 {
 		return nil, errors.New("kindstream: container has no volumes")
 	}
@@ -100,8 +100,9 @@ func openContainer(ctx context.Context, c core.ContainerRef, declaredMIME string
 		return nil, err
 	}
 
-	if memberKey != nil {
-		*memberKey = containerExtractCacheKey(c, selected.Name, nonDirIdx, deps.ItemIndex)
+	if err := digests.checkSize(selected.Size); err != nil {
+		closeAll()
+		return nil, err
 	}
 	streamErr := selected.Streamable()
 	if streamErr == nil {
@@ -138,18 +139,22 @@ func openContainer(ctx context.Context, c core.ContainerRef, declaredMIME string
 			closeAll()
 			return nil, err
 		}
-		return &containerMemberSource{
+		bs := &containerMemberSource{
 			r:       mr,
 			size:    selected.Size,
 			name:    memberDisplayName(selected.Name),
 			mime:    resolvedMIME,
 			closers: closers,
-		}, nil
+		}
+		key := containerExtractCacheKey(c, selected.Name, nonDirIdx, deps.ItemIndex)
+		keySum := sha256.Sum256([]byte(key))
+		cacheKey := "container-" + hex.EncodeToString(keySum[:12]) + "-" + bs.Name()
+		return applyDigests(ctx, bs, digests, maxBytes, cacheKey, deps)
 	}
 
 	if errors.Is(streamErr, archive.ErrCompressed) || errors.Is(streamErr, archive.ErrSolid) {
 		defer closeAll()
-		return ExtractMember(ctx, c, format, selected, nonDirIdx, declaredMIME, maxBytes, deps)
+		return extractMember(ctx, c, format, selected, nonDirIdx, declaredMIME, maxBytes, digests, deps)
 	}
 
 	closeAll()
@@ -175,6 +180,20 @@ func ExtractMember(
 	maxBytes int64,
 	deps Deps,
 ) (ByteSource, error) {
+	return extractMember(ctx, c, format, selected, nonDirIdx, declaredMIME, maxBytes, expectedDigests{}, deps)
+}
+
+func extractMember(
+	ctx context.Context,
+	c core.ContainerRef,
+	format archive.Format,
+	selected archive.Member,
+	nonDirIdx int,
+	declaredMIME string,
+	maxBytes int64,
+	digests expectedDigests,
+	deps Deps,
+) (ByteSource, error) {
 	if selected.Encrypted {
 		return nil, fmt.Errorf("%w: encrypted %s member %q", ErrMemberUndecodable, format, selected.Name)
 	}
@@ -195,7 +214,7 @@ func ExtractMember(
 	}
 
 	matchFn := makeMemberMatchFn(c.Member, selected.Name, nonDirIdx)
-	extractKey := containerExtractCacheKey(c, selected.Name, nonDirIdx, deps.ItemIndex)
+	extractKey := digests.cacheKey(containerExtractCacheKey(c, selected.Name, nonDirIdx, deps.ItemIndex))
 	ref, err := deps.Cache.SingleFlightPut(ctx, extractKey, func(ctx context.Context) (blobcache.Ref, error) {
 		var closers []io.Closer
 		closeVols := func() {
@@ -251,7 +270,7 @@ func ExtractMember(
 		if limit > 0 {
 			reader = &limitEnforcingReader{r: rc, max: limit}
 		}
-		ref, err := deps.Cache.PutWithExpectedSHA256(ctx, extractKey, reader, m.Size, "", declaredMIME)
+		ref, err := digests.put(ctx, deps.Cache, extractKey, reader, m.Size, declaredMIME)
 		if err != nil {
 			if errors.Is(err, blobcache.ErrTooLarge) {
 				return "", fmt.Errorf("%w: %v", ErrSizeLimitExceeded, err)
@@ -318,7 +337,7 @@ func extractFromOpenVolumes(
 		if limit > 0 {
 			reader = &limitEnforcingReader{r: rc, max: limit}
 		}
-		ref, err := deps.Cache.PutWithExpectedSHA256(ctx, extractKey, newDigestVerifyReader(reader, digests), m.Size, digests.sha256, declaredMIME)
+		ref, err := digests.put(ctx, deps.Cache, extractKey, reader, m.Size, declaredMIME)
 		if err != nil {
 			if errors.Is(err, blobcache.ErrTooLarge) {
 				return "", fmt.Errorf("%w: %v", ErrSizeLimitExceeded, err)
@@ -501,7 +520,7 @@ func ensureVolumeCached(ctx context.Context, v core.VolumeRef, maxBytes int64, d
 		MaxBytes:              maxBytes,
 		MIME:                  "application/octet-stream",
 	}
-	return openDownloadSource(ctx, ps, deps)
+	return openDownloadSource(ctx, ps, expectedDigests{size: ps.Size}, deps)
 }
 
 func detectContainerFormat(vol0 archive.Volume, hint string) (archive.Format, error) {

@@ -76,10 +76,9 @@ func TestDetectBluRayMenusClassifiesReachableJava(t *testing.T) {
 			want:  disc.BDJ,
 		},
 		{
-			name:  "pure HDMV",
+			name:  "HDMV with no graphics found in playlists",
 			index: menuIndex(hdmv0, hdmv1, menuHDMV(1)),
 			mobj:  menuMovieObjects(nil, nil),
-			ig:    true,
 			want:  disc.HDMV,
 		},
 		{

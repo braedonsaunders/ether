@@ -21,6 +21,8 @@ import (
 // first local-files start after upgrade, readable granted folders
 // become Local folders roots and manual matches become folder-level
 // overrides (local_imported_matches), then the plugin is disabled.
+// Old unmatched lists and automatic matches stay in the retired plugin.
+// The first native scan identifies those files from current evidence.
 // Already-imported folders are recorded individually so a later start
 // never recreates a root the owner deleted, while a temporarily
 // offline folder (e.g. an unmounted NAS during upgrade) is retried on

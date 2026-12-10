@@ -105,6 +105,42 @@ func (s *Service) ScanStateDirs(ctx context.Context, rootID int64, parentRel str
 	return out, nil
 }
 
+// scanStateChildren uses the same parent index in batches. Its parents come
+// from the normalized scan paths or from earlier reads of this index.
+func (s *Service) scanStateChildren(ctx context.Context, rootID int64, parents []string, keep func(string) bool) ([]string, error) {
+	const batch = 256
+	var out []string
+	for start := 0; start < len(parents); start += batch {
+		group := parents[start:min(start+batch, len(parents))]
+		args := make([]any, 1, len(group)+1)
+		args[0] = rootID
+		for _, parent := range group {
+			args = append(args, parent)
+		}
+		rows, err := s.db.QueryContext(ctx, `SELECT relpath FROM local_dirs
+			WHERE root_id=? AND relpath<>'' AND parent IN (`+strings.TrimSuffix(strings.Repeat("?,", len(group)), ",")+")", args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var rel string
+			if err := rows.Scan(&rel); err != nil {
+				_ = rows.Close()
+				return nil, err
+			}
+			if keep == nil || keep(rel) {
+				out = append(out, rel)
+			}
+		}
+		err = rows.Err()
+		_ = rows.Close()
+		if err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
 func escapeLike(s string) string {
 	r := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
 	return r.Replace(s)

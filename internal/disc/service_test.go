@@ -95,7 +95,7 @@ func TestDiscFeatureAndAdmissionAgreeOnFormatAvailability(t *testing.T) {
 		t.Fatal(err)
 	}
 	failed, err := s.Poll(t.Context(), owner, first.ID, &first.Revision)
-	if err != nil || !errors.Is(failed.State.PreparationError, ErrUnsupported) {
+	if err != nil || !errors.Is(failed.State.PreparationError, ErrNeedsBDJ) {
 		t.Fatalf("unadvertised BD-J admission = %+v, %v", failed.State, err)
 	}
 	javaAvailable = true

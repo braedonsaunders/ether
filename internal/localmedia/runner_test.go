@@ -2,6 +2,8 @@ package localmedia_test
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -16,6 +18,84 @@ import (
 	"github.com/braedonsaunders/ether/internal/localmedia/identify"
 	"github.com/braedonsaunders/ether/internal/store"
 )
+
+func TestRunnerPublishesPersonalIndexesOnUnchangedRetry(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	const library, clips = 7, 20
+	for i := range clips {
+		writeFile(t, dir, fmt.Sprintf("Family/VID_%03d.mp4", i), "video")
+	}
+	writeFile(t, dir, "The Matrix (1999).mkv", "video")
+	svc, err := localmedia.New(store.OpenTest(t), localmedia.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err := svc.CreateRoot(ctx, library, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ready, promote := false, false
+	runner := localmedia.NewRunner(svc, localmedia.RunnerOptions{
+		SettleAge: time.Millisecond,
+		Searcher: identify.SearcherFunc(func(context.Context, string, int, string) ([]identify.Candidate, error) {
+			if !ready {
+				return nil, errors.New("metadata unavailable")
+			}
+			return nil, nil
+		}),
+		ArrForRoot: func(context.Context, localmedia.Root) (map[string]identify.ArrInfo, error) {
+			if !ready {
+				return nil, nil
+			}
+			mappings := map[string]identify.ArrInfo{
+				"The Matrix (1999).mkv": {IDs: identify.IDs{TMDB: 603}, Kind: "movie"},
+			}
+			if promote {
+				mappings["Family/VID_000.mp4"] = identify.ArrInfo{IDs: identify.IDs{TMDB: 550}, Kind: "movie"}
+			}
+			return mappings, nil
+		},
+	})
+	rootID := strconv.FormatInt(root.ID, 10)
+	if _, err = runner.ScanRoot(ctx, rootID); err != nil {
+		t.Fatal(err)
+	}
+	if total, err := svc.CountPersonalItems(ctx, library); err != nil || total != 0 {
+		t.Fatalf("personal items after unavailable metadata: %d, %v", total, err)
+	}
+	ready = true
+	sum, err := runner.ScanRoot(ctx, rootID)
+	if err != nil || sum.Changes != 0 {
+		t.Fatalf("unchanged retry: %+v, %v", sum, err)
+	}
+	page, err := svc.BrowsePersonal(ctx, library, localmedia.PersonalBrowse{
+		Scope: "Family", Videos: true, Limit: 1, Secondary: localmedia.PersonalSecondarySort(core.SortTitle, true),
+	})
+	if err != nil || page.Total != clips || len(page.Items) != 1 || page.Items[0].Title != "VID 019" {
+		t.Fatalf("ranked retry page: %+v, %v", page, err)
+	}
+	search, err := svc.BrowsePersonal(ctx, library, localmedia.PersonalBrowse{Scope: "Family", Videos: true, Query: "019", Limit: 2})
+	if err != nil || len(search.Items) != 1 || search.Items[0].FileID != page.Items[0].FileID {
+		t.Fatalf("indexed retry search: %+v, %v", search, err)
+	}
+	files, err := svc.ListFilesInDir(ctx, root.ID, "")
+	if err != nil || len(files) != 1 || files[0].MatchSource != "arr" || files[0].TitleKey != core.MovieKey(603) {
+		t.Fatalf("late Arr mapping: %+v, %v", files, err)
+	}
+	promote = true
+	sum, err = runner.ScanRoot(ctx, rootID)
+	if err != nil || sum.Changes != 0 {
+		t.Fatalf("unchanged Arr rematch: %+v, %v", sum, err)
+	}
+	if total, err := svc.CountPersonalItems(ctx, library); err != nil || total != clips-1 {
+		t.Fatalf("personal items after Arr rematch: %d, %v", total, err)
+	}
+	search, err = svc.BrowsePersonal(ctx, library, localmedia.PersonalBrowse{Scope: "Family", Videos: true, Query: "000", Limit: 2})
+	if err != nil || len(search.Items) != 0 {
+		t.Fatalf("personal search retained the Arr match: %+v, %v", search, err)
+	}
+}
 
 // fakeTMDB answers searches from a two-title universe and knows which
 // episodes exist, so the run exercises scoring and tie-breaking, not
@@ -81,7 +161,8 @@ func TestRunnerEndToEnd(t *testing.T) {
 	episodePath := writeFile(t, dir, "Breaking Bad/Season 01/Breaking Bad - S01E01 - Pilot.mkv", video)
 	writeFile(t, dir, "Family/beach day.mp4", video)
 	writeFile(t, dir, "Odd/odd.mkv", video)
-	writeFile(t, dir, "Odd/movie.nfo", `<movie><uniqueid type="tmdb">27205</uniqueid></movie>`)
+	writeFile(t, dir, "Odd/odd.nfo", `<movie><title>Inception</title></movie>`)
+	writeFile(t, dir, "Odd/movie.nfo", `<movie><uniqueid type="imdb">tt1375666</uniqueid></movie>`)
 	writeFile(t, dir, "arr.mkv", video)
 
 	now := time.Unix(1_700_000_000, 0).UTC()
@@ -118,6 +199,12 @@ func TestRunnerEndToEnd(t *testing.T) {
 			return map[string]identify.ArrInfo{
 				"arr.mkv": {IDs: identify.IDs{TMDB: 603}, Kind: "movie"},
 			}, nil
+		},
+		ResolveNFO: func(_ context.Context, ids identify.IDs, kind string) int64 {
+			if ids.IMDB == "tt1375666" && kind == "movie" {
+				return 27205
+			}
+			return 0
 		},
 		Materialize: func(_ context.Context, titles []localmedia.MatchedTitle) {
 			materialized = append(materialized, titles...)
@@ -371,5 +458,34 @@ func TestImportedMatchesUTF8FolderAndEpisodeSeasonMaterialization(t *testing.T) 
 	}
 	if len(scanFinishedRoots) != 1 || scanFinishedRoots[0] != root.ID {
 		t.Fatalf("OnScanFinished roots = %v, want [%d]", scanFinishedRoots, root.ID)
+	}
+}
+
+func TestManualMatchProbeStartsOnPlay(t *testing.T) {
+	ctx := context.Background()
+	_, svc := openSvcDB(t, localmedia.Options{})
+	root, err := svc.CreateRoot(ctx, 7, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	add(t, svc, root.ID, "m/film.mkv", 1)
+	file := onlyFile(t, svc, root.ID, "m")
+	runner := localmedia.NewRunner(svc, localmedia.RunnerOptions{
+		ProbeFile: func(context.Context, string) (localmedia.Probe, error) {
+			return localmedia.NewProbe(core.MediaInfo{Duration: time.Hour}), nil
+		},
+	})
+	match := localmedia.ManualMatch{Kind: "movie", Candidate: &localmedia.Candidate{TMDB: 603}}
+	if err := svc.ResolveNeedsLook(ctx, file.ID, match); err != nil {
+		t.Fatal(err)
+	}
+	saved, err := svc.GetFile(ctx, file.ID)
+	if err != nil || !saved.Manual || saved.TitleKey != core.MovieKey(603) || saved.Probe != "" {
+		t.Fatalf("manual match did not save independently of the probe: %+v, %v", saved, err)
+	}
+	runner.NotifyPlayed(file.ID)
+	runner.Close()
+	if probe, ok, err := svc.FileProbe(ctx, file.ID); err != nil || !ok || probe.Info.Duration != time.Hour {
+		t.Fatalf("played file probe: %+v, %v, %v", probe, ok, err)
 	}
 }

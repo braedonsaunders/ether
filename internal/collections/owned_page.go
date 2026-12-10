@@ -15,7 +15,7 @@ import (
 func (s *Service) IndexedOwnedCollections(ctx context.Context, user *core.User, typ core.MediaType, filter *core.Filter, offset, limit int,
 	evaluate func([]core.Collection) ([]core.Collection, error),
 ) ([]core.Collection, int, bool, error) {
-	if !s.plainMemberViewer(user) {
+	if !s.plainMemberViewer(user) || (typ != "" && typ != core.TypeMovie && typ != core.TypeShow) {
 		return nil, 0, false, nil
 	}
 	var viewerID int64

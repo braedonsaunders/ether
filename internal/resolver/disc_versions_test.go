@@ -2,6 +2,7 @@ package resolver
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"testing"
 	"time"
@@ -75,7 +76,7 @@ func TestDiscVariantsReturnsBeforeSlowIndexer(t *testing.T) {
 	defer cancel()
 	req := core.ResolveRequest{Title: title, Client: appleTVCaps()}
 	started := time.Now()
-	got, err := svc.DiscVariants(ctx, req, disc.ID, nil)
+	got, err := svc.DiscVariants(core.WithExplicitPlay(core.WithDiscNavigation(ctx)), req, disc.ID, nil)
 	if err != nil || !slices.ContainsFunc(got, func(v core.ReleaseVariant) bool {
 		return v.DiscFormat == "bluray" && v.Release.ID == disc.ID
 	}) {
@@ -271,5 +272,13 @@ func TestDiscVariantsReusesCompletedSearchWithoutDisc(t *testing.T) {
 				t.Fatalf("indexer searches = %d, want 1", n)
 			}
 		})
+	}
+}
+
+func TestRankPassRejectsMissingTitle(t *testing.T) {
+	var s Service
+	_, _, _, err := s.rankPass(t.Context(), rankEnv{}, core.ResolveRequest{}, core.SearchRequest{}, core.QualityProfile{}, nil, nil, "")
+	if !errors.Is(err, core.ErrNotFound) {
+		t.Fatalf("rankPass error = %v, want not found", err)
 	}
 }

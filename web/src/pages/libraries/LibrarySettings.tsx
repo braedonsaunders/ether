@@ -147,7 +147,7 @@ function previewPresent(resolved: ResolvedPresentations, switches: AppSwitchPatc
 
 function libraryKindValue(lib: Library): string {
   if (lib.source === "local-folders") return t("Local folders");
-  if (lib.source === "plugin") {
+  if (lib.pluginId && lib.kindKey) {
     const kind = lib.kind?.label?.trim() || lib.kindKey || lib.name;
     const plugin = lib.pluginName?.trim() || lib.pluginId?.trim() || "";
     return plugin && kind.toLocaleLowerCase() !== plugin.toLocaleLowerCase()

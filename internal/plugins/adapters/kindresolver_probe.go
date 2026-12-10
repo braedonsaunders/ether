@@ -82,7 +82,7 @@ func sourceProbeIdentity(pluginID string, src core.PlayableSource, defaultMIME s
 		}
 		keys = append(keys, k)
 	}
-	if h := strings.ToLower(strings.TrimSpace(src.SHA256)); len(h) == 64 {
+	if h := strings.ToLower(strings.TrimSpace(src.SHA256)); len(h) == 64 && len(src.SHA256s) == 0 {
 		add("sha256:" + h)
 	}
 

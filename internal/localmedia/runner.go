@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -22,7 +23,7 @@ import (
 //
 //	scan.Scanner --State--> Service.ScanState* reads (per directory)
 //	scan.Scanner --Sink-->  Service.ApplyChanges / UpsertDirs / ApplyRootStatus
-//	Runner, after each scan: FilesNeedingIdentify (changed dirs only)
+//	Runner, after each scan: filesNeedingIdentify
 //	  -> identify.Identify -> Service.ApplyProposals -> Materialize
 //
 // Scans run when a root is added, on filesystem events (local disks),
@@ -51,6 +52,9 @@ type RunnerOptions struct {
 	// relative to the root, for the files an Arr manages. Best
 	// effort: an error is logged and matching falls back to Ether.
 	ArrForRoot func(ctx context.Context, root Root) (map[string]identify.ArrInfo, error)
+	// ResolveNFO supplies a catalogue ID for a match whose NFO only
+	// supplied external provider IDs.
+	ResolveNFO func(ctx context.Context, ids identify.IDs, kind string) int64
 	// Materialize fetches and stores newly matched titles so browse
 	// can show them. It runs inside the scan job, never on a client
 	// path, and its failures must not fail the scan.
@@ -332,7 +336,7 @@ func (r *Runner) noteChange(id int64, c scan.Change) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	rs, ok := r.runs[id]
-	if !ok {
+	if !ok || rs.changedDirs == nil {
 		return
 	}
 	rs.changedDirs[dirOf(c.Entry.RelPath)] = true
@@ -424,7 +428,9 @@ func (r *Runner) KickDir(rootID, dirRel string) {
 // Kick scans a root in the background, outside any request path. It is
 // the "a root was added" and Rescan-button entry point.
 func (r *Runner) Kick(rootID string) {
+	r.mu.Lock()
 	ctx := r.baseCtx
+	r.mu.Unlock()
 	r.wg.Add(1)
 	go func() {
 		defer r.wg.Done()
@@ -443,7 +449,7 @@ const (
 )
 
 // ScanRoot runs a full (incremental) scan of one root, then matching
-// for whatever changed, then the two-strike confirmation.
+// for changed directories and unresolved files, then confirms removals.
 func (r *Runner) ScanRoot(ctx context.Context, rootID string) (ScanSummary, error) {
 	return r.run(ctx, rootID, "", modeFull)
 }
@@ -503,11 +509,11 @@ func (r *Runner) run(ctx context.Context, rootID, dirRel string, mode scanMode) 
 		return out, nil
 	}
 
-	changed := make([]string, 0, len(rs.changedDirs))
-	for d := range rs.changedDirs {
-		changed = append(changed, d)
-	}
-	if ierr := r.identifyChanged(ctx, root, changed); ierr != nil && ctx.Err() == nil {
+	r.mu.Lock()
+	changedDirs := rs.changedDirs
+	rs.changedDirs = nil
+	r.mu.Unlock()
+	if ierr := r.identifyChanged(ctx, root, changedDirs, mode == modeFull); ierr != nil && ctx.Err() == nil {
 		// Matching failing (TMDB down, say) must not strand the
 		// scan lifecycle: files stay unmatched for the next scan.
 		r.log.Warn("local folders matching failed", "root", rootID, "err", ierr)
@@ -587,41 +593,73 @@ const identifyWindow = 2000
 // handed over and the set starts again.
 const materializeWindow = 8192
 
-// identifyChanged matches new and changed files in the given
-// directories (plus their two nearest ancestors, where the show and
-// movie facts live: tvshow.nfo, the title folder). Unchanged folders
-// cost nothing: no identify work, no search calls. Directories are
-// processed in sorted order in bounded windows (identifyWindow): a
+// identifyChanged matches unresolved files in the given directories
+// and their two nearest ancestors, where title-level NFOs may live.
+// A full scan also rechecks stored unresolved files and applies newly
+// available Arr IDs. Directories are processed in sorted, bounded windows: a
 // window never splits a directory from its descendants (a Subs folder
 // stays with its videos), and NFO entries from an ancestor directory
 // are carried into the next window as context, so results match one
 // whole-tree call without holding the whole tree in memory.
-func (r *Runner) identifyChanged(ctx context.Context, root Root, changedDirs []string) error {
-	if len(changedDirs) == 0 {
+func (r *Runner) identifyChanged(ctx context.Context, root Root, changedDirs map[string]bool, retryStored bool) error {
+	if len(changedDirs) == 0 && !retryStored {
 		return nil
 	}
-	expanded := map[string]bool{}
-	for _, d := range changedDirs {
-		for cur, depth := d, 0; ; depth++ {
-			expanded[cur] = true
-			if cur == "" || depth >= 2 {
-				break
-			}
-			cur = dirOf(cur)
+	base := r.identifyOptions(ctx, root)
+	hasArr := func(rel string) bool {
+		_, ok := base.Arr[rel]
+		return ok
+	}
+	if retryStored {
+		if err := r.svc.dirsNeedingIdentify(ctx, root.ID, base.Arr, changedDirs); err != nil {
+			return err
 		}
 	}
-	dirs := make([]string, 0, len(expanded))
-	for d := range expanded {
+	dirs := make([]string, 0, len(changedDirs))
+	for d := range changedDirs {
+		dirs = append(dirs, d)
+	}
+	// Iterate only the original paths so newly added ancestors don't
+	// themselves expand the two-level matching window.
+	for _, d := range dirs {
+		for depth := 0; d != "" && depth < 2; depth++ {
+			d = dirOf(d)
+			changedDirs[d] = true
+		}
+	}
+	// A retry of a video still needs subtitle entries in its unchanged
+	// Subs directory and any nested per-video directories.
+	parents := dirs[:0]
+	for d := range changedDirs {
+		parents = append(parents, d)
+	}
+	subs, err := r.svc.scanStateChildren(ctx, root.ID, parents, func(rel string) bool {
+		return identify.IsSubtitleFolder(path.Base(rel))
+	})
+	if err != nil {
+		return err
+	}
+	nested, err := r.svc.scanStateChildren(ctx, root.ID, subs, nil)
+	if err != nil {
+		return err
+	}
+	for _, dir := range subs {
+		changedDirs[dir] = true
+	}
+	for _, dir := range nested {
+		changedDirs[dir] = true
+	}
+	dirs = parents[:0]
+	for d := range changedDirs {
 		dirs = append(dirs, d)
 	}
 	sort.Strings(dirs)
 
-	base := r.identifyOptions(ctx, root)
 	searches := &boundedSearchCache{inner: base.Searcher, cache: map[searchCacheKey][]identify.Candidate{}}
 	materializer := &materializeAcc{seen: map[MatchedTitle]bool{}}
 
 	var batch []identify.Entry
-	files := map[string]File{}
+	var files map[string]identifyFile
 	lastDir := ""
 	flush := func(nextDir string) error {
 		if len(batch) == 0 {
@@ -641,6 +679,7 @@ func (r *Runner) identifyChanged(ctx context.Context, root Root, changedDirs []s
 				}
 			}
 		}
+		clear(batch[len(carry):])
 		batch = carry
 		clear(files)
 		return materializer.flush(ctx, r, false)
@@ -651,14 +690,17 @@ func (r *Runner) identifyChanged(ctx context.Context, root Root, changedDirs []s
 				return err
 			}
 		}
-		need, err := r.svc.filesNeedingIdentify(ctx, root.ID, dir)
+		need, err := r.svc.filesNeedingIdentify(ctx, root.ID, dir, hasArr)
 		if err != nil {
 			return err
 		}
 		for _, f := range need {
-			batch = append(batch, identify.Entry{RelPath: f.RelPath, Size: f.Size, Kind: identify.Kind(f.Kind), ModTime: f.ModTime})
-			if f.Kind == KindVideo {
-				files[f.RelPath] = f
+			batch = append(batch, identify.Entry{RelPath: f.relPath, Size: f.size, Kind: identify.Kind(f.kind), ModTime: nanoOrZero(f.mtime)})
+			if f.partContext || (r.opts.ExpectedRuntime != nil && f.kind == KindVideo) {
+				if files == nil {
+					files = make(map[string]identifyFile)
+				}
+				files[f.relPath] = f
 			}
 		}
 		lastDir = dir
@@ -673,7 +715,7 @@ func (r *Runner) identifyChanged(ctx context.Context, root Root, changedDirs []s
 // proposals. The Arr map is cut down to this window's files first:
 // Identify copies and normalises it per call, and a whole-root map
 // would make every window pay for every Arr file.
-func (r *Runner) identifyBatch(ctx context.Context, root Root, base identify.Options, searches *boundedSearchCache, entries []identify.Entry, files map[string]File, materializer *materializeAcc) error {
+func (r *Runner) identifyBatch(ctx context.Context, root Root, base identify.Options, searches *boundedSearchCache, entries []identify.Entry, files map[string]identifyFile, materializer *materializeAcc) error {
 	hasItem := false
 	for _, e := range entries {
 		if e.Kind == identify.KindVideo || e.Kind == identify.KindDisc || e.Kind == identify.KindStrm {
@@ -700,12 +742,20 @@ func (r *Runner) identifyBatch(ctx context.Context, root Root, base identify.Opt
 	if err != nil {
 		return err
 	}
-	local := make([]Proposal, len(props))
-	for i, p := range props {
-		local[i] = identifyProposalToLocal(p)
-		if f, ok := files[p.RelPath]; ok {
-			r.reviewShortMatch(ctx, root, f, &local[i])
+	local := make([]Proposal, 0, len(props))
+	for _, p := range props {
+		f, ok := files[p.RelPath]
+		if f.partContext {
+			continue // secondary parts are context, not independent matches
 		}
+		if p.Source == "nfo" && len(p.Candidates) > 0 && p.Candidates[0].IDs.TMDB == 0 && r.opts.ResolveNFO != nil {
+			p.Candidates[0].IDs.TMDB = r.opts.ResolveNFO(ctx, p.Candidates[0].IDs, string(p.Kind))
+		}
+		proposal := identifyProposalToLocal(p)
+		if ok && !f.partContext {
+			r.reviewShortMatch(ctx, root, File{ID: f.id, Probe: f.probe}, &proposal)
+		}
+		local = append(local, proposal)
 	}
 	for lo := 0; lo < len(local); lo += identifyBatch {
 		hi := min(lo+identifyBatch, len(local))
@@ -727,6 +777,15 @@ func (r *Runner) reviewShortMatch(ctx context.Context, root Root, f File, p *Pro
 	}
 	probe, ok := ParseProbe(f.Probe)
 	if !ok && r.opts.ProbeFile != nil {
+		// Identification carries only review facts. Resolve the complete
+		// file for the probe target and callback when a new probe is needed.
+		if f.RootID == 0 {
+			full, err := r.svc.GetFile(ctx, f.ID)
+			if err != nil {
+				return
+			}
+			f = full
+		}
 		stored, err := r.probeOne(ctx, root, f)
 		if err == nil && stored {
 			probe, ok, _ = r.svc.FileProbe(ctx, f.ID)
@@ -974,7 +1033,8 @@ func (r *Runner) probeChanged(ctx context.Context, root Root) error {
 }
 
 // NotifyPlayed is the lazy-analysis trigger for a played local
-// file (spec item 6): it prepares the next episode (probe only)
+// file (spec item 6): it fills in any missing probe for the played
+// file and prepares the next episode (probe only)
 // while this one plays and runs the app's OnPlayed hook. It is
 // fire-and-forget off the Runner's own lifetime; nothing runs for
 // a title nobody plays, and nothing sweeps the library.
@@ -983,6 +1043,9 @@ func (r *Runner) NotifyPlayed(fileID int64) {
 	r.wg.Add(1)
 	go func() {
 		defer r.wg.Done()
+		if err := r.EnsureProbed(ctx, fileID); err != nil && ctx.Err() == nil {
+			r.log.Debug("played file probe failed", "file", fileID, "err", err)
+		}
 		f, err := r.svc.GetFile(ctx, fileID)
 		if err != nil {
 			return
@@ -999,8 +1062,8 @@ func (r *Runner) NotifyPlayed(fileID int64) {
 }
 
 // EnsureProbed probes one file now if it has no usable probe. It is
-// the lazy next-episode preparation entry point: called when a
-// title is actually played, never in a library sweep.
+// the lazy playback preparation entry point for the played file and
+// the next episode.
 func (r *Runner) EnsureProbed(ctx context.Context, fileID int64) error {
 	if r.opts.ProbeFile == nil {
 		return nil

@@ -200,6 +200,10 @@ func openSource(ctx context.Context, src core.PlayableSource, deps Deps) (ByteSo
 		return nil, err
 	}
 	src = NormalizeNZBSource(src)
+	digests, err := digestsOf(src)
+	if err != nil {
+		return nil, err
+	}
 	pattern := strings.ToLower(strings.TrimSpace(src.Pattern))
 	if pattern == "" {
 		if src.Container != nil {
@@ -221,13 +225,12 @@ func openSource(ctx context.Context, src core.PlayableSource, deps Deps) (ByteSo
 		if err != nil {
 			return nil, err
 		}
-		d := digestsOf(src)
-		if err := d.checkSize(cached.Size()); err != nil {
+		if err := digests.checkSize(cached.Size()); err != nil {
 			_ = cached.Close()
 			return nil, err
 		}
-		if d.hasHash() {
-			if err := d.verifyReaderAt(cached, cached.Size()); err != nil {
+		if digests.hasHash() {
+			if err := digests.verifyReaderAt(cached, cached.Size()); err != nil {
 				_ = cached.Close()
 				return nil, err
 			}
@@ -240,27 +243,29 @@ func openSource(ctx context.Context, src core.PlayableSource, deps Deps) (ByteSo
 		if deps.OpenFile == nil {
 			return nil, core.ErrSourceUnavailable
 		}
-		return deps.OpenFile(ctx, src)
+		bs, err := deps.OpenFile(ctx, src)
+		if err != nil || !digests.hasHash() {
+			return bs, err
+		}
+		return applyDigests(ctx, bs, digests, src.MaxBytes, "file-"+src.Path, deps)
 	case PatternRange:
-		return openRangeSource(ctx, src, deps)
+		return openRangeSource(ctx, src, digests, deps)
 	case PatternDownload:
-		return openDownloadSource(ctx, src, deps)
+		return openDownloadSource(ctx, src, digests, deps)
 	case PatternDirect:
+		// Digest lists require Ether to see the bytes instead of handing
+		// playback directly to the client. Keep legacy scalar redirects.
+		if len(src.SHA256s)+len(src.SHA1s)+len(src.CRC32s) > 0 {
+			return openRangeSource(ctx, src, digests, deps)
+		}
 		return openDirectSource(ctx, src, deps)
 	case PatternContainer:
 		if src.Container == nil {
 			return nil, errors.New("kindstream: container pattern requires core.ContainerRef")
 		}
-		var memberKey string
-		bs, err := openContainer(ctx, *src.Container, src.MIME, src.MaxBytes, deps, &memberKey)
-		if err != nil {
-			return nil, err
-		}
-		keySum := sha256.Sum256([]byte(memberKey))
-		cacheKey := "container-" + hex.EncodeToString(keySum[:12]) + "-" + bs.Name()
-		return applyDigests(ctx, bs, digestsOf(src), src.MaxBytes, cacheKey, deps)
+		return openContainer(ctx, *src.Container, src.MIME, src.MaxBytes, digests, deps)
 	case PatternRelease:
-		return openReleaseSource(ctx, src, deps)
+		return openReleaseSource(ctx, src, digests, deps)
 	default:
 		return nil, fmt.Errorf("kindstream: unknown retrieval pattern %q", src.Pattern)
 	}
@@ -759,7 +764,7 @@ func isPermanentRejection(err error) bool {
 	return false
 }
 
-func openRangeSource(ctx context.Context, src core.PlayableSource, deps Deps) (ByteSource, error) {
+func openRangeSource(ctx context.Context, src core.PlayableSource, digests expectedDigests, deps Deps) (ByteSource, error) {
 	tmpl, err := ParseURLTemplate(src.URL, deps.AllowHost)
 	if err != nil {
 		return nil, err
@@ -807,7 +812,6 @@ func openRangeSource(ctx context.Context, src core.PlayableSource, deps Deps) (B
 		AuthorizeURL:          deps.AuthorizeURL,
 		Backoff:               deps.Backoff,
 	})
-	digests := digestsOf(src)
 	if err == nil {
 		resolvedMIME, merr := verifyAndResolveMIME(hr.SniffBytes(), src.MIME, hr.Name())
 		if merr != nil {
@@ -857,7 +861,7 @@ func downloadFromNoRangeResponse(
 		if noRange.size > 0 {
 			expectedSize = noRange.size
 		}
-		ref, err := deps.Cache.PutWithExpectedSHA256(ctx, cacheKey, newDigestVerifyReader(combined, digests), expectedSize, digests.sha256, resolvedMIME)
+		ref, err := digests.put(ctx, deps.Cache, cacheKey, combined, expectedSize, resolvedMIME)
 		if err != nil {
 			if errors.Is(err, blobcache.ErrTooLarge) {
 				return nil, fmt.Errorf("%w: %v", ErrSizeLimitExceeded, err)
@@ -878,7 +882,7 @@ func downloadFromNoRangeResponse(
 	return readIntoMemoryByteSource(combined, limit, noRange.size, digests, defaultNameFromURL(rawURL), resolvedMIME)
 }
 
-func openDownloadSource(ctx context.Context, src core.PlayableSource, deps Deps) (ByteSource, error) {
+func openDownloadSource(ctx context.Context, src core.PlayableSource, digests expectedDigests, deps Deps) (ByteSource, error) {
 	limit := effectiveDownloadMaxBytes(src.MaxBytes, deps)
 	if limit > 0 && src.Size > limit {
 		return nil, fmt.Errorf("%w: declared size %d exceeds limit %d", ErrSizeLimitExceeded, src.Size, limit)
@@ -902,7 +906,6 @@ func openDownloadSource(ctx context.Context, src core.PlayableSource, deps Deps)
 	}
 	secretKeys := secretHeaderNames(src.Headers)
 
-	digests := digestsOf(src)
 	cacheKey := digests.cacheKey(downloadCacheKey(targetURL, deps.ItemIndex))
 	name := defaultNameFromURL(targetURL)
 
@@ -968,7 +971,7 @@ func openDownloadSource(ctx context.Context, src core.PlayableSource, deps Deps)
 			if limit > 0 {
 				r = &limitEnforcingReader{r: resp.Body, max: limit}
 			}
-			ref, err := deps.Cache.PutWithExpectedSHA256(ctx, cacheKey, newDigestVerifyReader(r, digests), expectedSize, digests.sha256, src.MIME)
+			ref, err := digests.put(ctx, deps.Cache, cacheKey, r, expectedSize, src.MIME)
 			if err != nil {
 				if errors.Is(err, blobcache.ErrTooLarge) {
 					return "", fmt.Errorf("%w: %v", ErrSizeLimitExceeded, err)
@@ -1096,7 +1099,11 @@ func (d *DirectSource) ensureDelegate() (ByteSource, error) {
 	cp.Pattern = PatternRange
 	openCtx, cancel := context.WithTimeout(d.ctx, 30*time.Second)
 	defer cancel()
-	bs, err := openRangeSource(openCtx, cp, d.deps)
+	digests, err := digestsOf(cp)
+	if err != nil {
+		return nil, err
+	}
+	bs, err := openRangeSource(openCtx, cp, digests, d.deps)
 	if err != nil {
 		return nil, err
 	}
@@ -1136,7 +1143,7 @@ func (d *DirectSource) Close() error {
 	return nil
 }
 
-func openReleaseSource(ctx context.Context, src core.PlayableSource, deps Deps) (ByteSource, error) {
+func openReleaseSource(ctx context.Context, src core.PlayableSource, digests expectedDigests, deps Deps) (ByteSource, error) {
 	if src.Release == nil {
 		return nil, errors.New("kindstream: release pattern requires core.ReleaseHint")
 	}
@@ -1195,7 +1202,7 @@ func openReleaseSource(ctx context.Context, src core.PlayableSource, deps Deps) 
 			member = src.Release.FileHint
 		}
 		cacheSeed := ms.ReleaseID() + "|" + ms.Name()
-		return openContainerOverVolumes(ctx, vols, []io.Closer{ms}, cacheSeed, fmtHint, member, memberIdx, src.Release.Track, pwSecret, effMIME, src.MaxBytes, digestsOf(src), deps)
+		return openContainerOverVolumes(ctx, vols, []io.Closer{ms}, cacheSeed, fmtHint, member, memberIdx, src.Release.Track, pwSecret, effMIME, src.MaxBytes, digests, deps)
 	}
 
 	// A deflate-compressed member streamed out of a provider's server-side ZIP
@@ -1269,7 +1276,7 @@ func openReleaseSource(ctx context.Context, src core.PlayableSource, deps Deps) 
 			member = src.Release.FileHint
 		}
 		cacheSeed := ms.ReleaseID() + "|" + wrapped.name
-		return openContainerOverVolumes(ctx, []archive.Volume{{R: ms, Size: ms.Size()}}, []io.Closer{ms}, cacheSeed, fmtHint, member, memberIdx, src.Release.Track, pwSecret, effMIME, src.MaxBytes, digestsOf(src), deps)
+		return openContainerOverVolumes(ctx, []archive.Volume{{R: ms, Size: ms.Size()}}, []io.Closer{ms}, cacheSeed, fmtHint, member, memberIdx, src.Release.Track, pwSecret, effMIME, src.MaxBytes, digests, deps)
 	}
 
 	declaredMIME := effMIME
@@ -1286,7 +1293,7 @@ func openReleaseSource(ctx context.Context, src core.PlayableSource, deps Deps) 
 	wrapped.mime = resolvedMIME
 	keySum := sha256.Sum256([]byte(ms.ReleaseID() + "|" + wrapped.name))
 	cacheKey := "rel-" + hex.EncodeToString(keySum[:12]) + "-" + wrapped.name
-	return applyDigests(ctx, wrapped, digestsOf(src), src.MaxBytes, cacheKey, deps)
+	return applyDigests(ctx, wrapped, digests, src.MaxBytes, cacheKey, deps)
 }
 
 func fileHintMatchesFile(fileHint, fileName string) bool {
@@ -1857,18 +1864,15 @@ func readIntoMemoryByteSource(r io.Reader, limit, expectedSize int64, digests ex
 	if limit > 0 {
 		r = &limitEnforcingReader{r: r, max: limit}
 	}
-	data, err := io.ReadAll(r)
+	if digests.size <= 0 {
+		digests.size = expectedSize
+	}
+	data, err := io.ReadAll(newDigestVerifyReader(r, digests))
 	if err != nil {
 		return nil, err
 	}
 	if expectedSize > 0 && int64(len(data)) != expectedSize {
 		return nil, fmt.Errorf("kindstream: size mismatch: got %d bytes, want %d", len(data), expectedSize)
-	}
-	if digests.size <= 0 {
-		digests.size = expectedSize
-	}
-	if err := digests.verifyBytes(data); err != nil {
-		return nil, err
 	}
 	head := data[:min(len(data), probeHeadBytes)]
 	resolvedMIME, err := verifyAndResolveMIME(head, declaredMIME, name)

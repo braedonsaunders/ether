@@ -390,7 +390,7 @@ func buildMediaVariant(t *frontend.Title, v frontend.ReleaseVariant, stamp, id i
 		m.Part[0].ID = id
 		m.Part[0].Key = mediaPartKey(id, stamp, v.Info)
 	}
-	if label := quality.WithStereoLabel(v.Label, quality.StereoLayout(v.Release, v.Info)); label != "" {
+	if label := quality.VariantLabel(v); label != "" {
 		m.Extra = []model.Attr{model.A("title", label)}
 	}
 	return m

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/kindstream"
 	"github.com/braedonsaunders/ether/internal/logredact"
 	"github.com/braedonsaunders/ether/internal/pluginitems"
 	"github.com/braedonsaunders/ether/internal/resolver"
@@ -167,6 +168,9 @@ func kindFailureReason(err error) string {
 			return reason.Error()
 		}
 	}
+	if strings.Contains(err.Error(), kindstream.NoMatchingDumpMessage) {
+		return kindstream.NoMatchingDumpMessage
+	}
 	if isPermanentReleaseFailure(err) {
 		return core.ErrReleaseRejected.Error()
 	}
@@ -287,7 +291,11 @@ func (r *KindResolver) emptyKindResolve(ctx context.Context, rec pluginitems.Kin
 		} else if err := state.indexerPause(); err != nil {
 			return kindResolveResult{}, err
 		}
-		return kindResolveResult{}, state.searchError(core.PreparingFromPending(2000), reason)
+		cause := core.PreparingFromPending(2000)
+		if state.playbackCtx != nil && isKindTrack(rec, lib, item) && state.settledIncompleteSearch() {
+			return kindResolveResult{}, state.searchError(core.ErrSourceUnavailable, reason)
+		}
+		return kindResolveResult{}, state.searchError(cause, reason)
 	}
 	if key.source == "" && !excluded {
 		if found {

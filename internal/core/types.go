@@ -112,6 +112,9 @@ type Title struct {
 	// (empty for catalogue titles); LibraryID is the owning library, set so
 	// protocols can type and section a plugin item without a re-lookup.
 	KindLevel        string                 `json:"kindLevel,omitempty"`
+	KindLabel        string                 `json:"kindLabel,omitempty"`
+	ContentKind      MediaType              `json:"contentKind,omitempty"`
+	ItemRef          ItemRef                `json:"itemRef,omitempty"`
 	LibraryID        LibraryID              `json:"-"`
 	ItemIndex        int                    `json:"-"`
 	OrderedList      bool                   `json:"-"` // plugin level with explicit ordered membership

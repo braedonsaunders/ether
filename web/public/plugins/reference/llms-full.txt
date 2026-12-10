@@ -1454,12 +1454,17 @@ Patterns:
   Ether unwraps the inner member transparently and checks declared digests
   against the final bytes served.
 
-Any source may declare `sha256`, `sha1` or `crc32` (hex; CRC32 is the IEEE
-polynomial as 8 hex digits) and `size` (plus optional `sizeApproximate: true`
-when `size` is a decoded estimate rather than an exact byte length). Ether
-checks them against the bytes actually served — for a release, the selected
-file; for a container, the member (whose size the archive directory reveals
-before any data is read). Exact sizes (`sizeApproximate` false or omitted)
+A source can declare a single checksum with `sha256`, `sha1`, or `crc32`,
+or offer several known copies with `sha256s`, `sha1s`, or `crc32s`. Each
+list accepts up to 64 hexadecimal values (64 digits for SHA-256, 40 for
+SHA-1, and 8 for IEEE CRC32). For each kind declared, the served bytes must
+match one value from its list or its single-value field. Ether checks the
+selected release file or archive member when the source serves one. When a
+`direct` source declares a digest list, Ether serves the file through its
+range reader so it can verify the bytes.
+
+A source can also declare `size` and set `sizeApproximate: true` when the
+size is a decoded estimate. Exact sizes (`sizeApproximate` false or omitted)
 require exact byte equality; approximate sizes (`sizeApproximate: true`) are
 treated as a hint with a tolerance band. Bytes that fit `maxBytes` are read
 into the library cache and verified
@@ -4955,8 +4960,11 @@ func libraryKeySlug(s string) string {
 | `keepHeadersOnRedirect` | `[]string` | may be omitted (see validation for conditions) | KeepHeadersOnRedirect lists optional host or wildcard (*.example.org) patterns (within permissions.network / granted hosts) that may keep credentials and caller headers across redirects when the target is not already the same origin or a strict same-site subdomain. Never applies across HTTPS -> HTTP downgrades. |
 | `blobRef` | `string` | may be omitted (see validation for conditions) |  |
 | `sha256` | `string` | may be omitted (see validation for conditions) |  |
-| `sha1` | `string` | may be omitted (see validation for conditions) | SHA1 and CRC32 are the digests content catalogues actually publish (hex; CRC32 is the IEEE polynomial as 8 hex digits). Any declared digest — and Size, when set — is checked against the bytes actually served, including a release's selected file or container member. |
+| `sha1` | `string` | may be omitted (see validation for conditions) |  |
 | `crc32` | `string` | may be omitted (see validation for conditions) |  |
+| `sha256s` | `[]string` | may be omitted (see validation for conditions) | Digest lists accept up to 64 hex values each (64 digits for SHA-256, 40 for SHA-1, 8 for IEEE CRC32). Each declared kind must match one of its values. The scalar digest is also accepted for that kind. |
+| `sha1s` | `[]string` | may be omitted (see validation for conditions) |  |
+| `crc32s` | `[]string` | may be omitted (see validation for conditions) |  |
 | `maxBytes` | `int64` | may be omitted (see validation for conditions) |  |
 | `expiresAt` | `int64` | may be omitted (see validation for conditions) |  |
 | `container` | `*ContainerRef` | may be omitted (see validation for conditions) |  |
@@ -5010,12 +5018,14 @@ type PlayableSource struct {
 	KeepHeadersOnRedirect []string `json:"keepHeadersOnRedirect,omitempty"`
 	BlobRef               string   `json:"blobRef,omitempty"`
 	SHA256                string   `json:"sha256,omitempty"`
-	// SHA1 and CRC32 are the digests content catalogues actually publish
-	// (hex; CRC32 is the IEEE polynomial as 8 hex digits). Any declared
-	// digest — and Size, when set — is checked against the bytes actually
-	// served, including a release's selected file or container member.
-	SHA1      string         `json:"sha1,omitempty"`
-	CRC32     string         `json:"crc32,omitempty"`
+	SHA1                  string   `json:"sha1,omitempty"`
+	CRC32                 string   `json:"crc32,omitempty"`
+	// Digest lists accept up to 64 hex values each (64 digits for SHA-256,
+	// 40 for SHA-1, 8 for IEEE CRC32). Each declared kind must match one of
+	// its values. The scalar digest is also accepted for that kind.
+	SHA256s   []string       `json:"sha256s,omitempty"`
+	SHA1s     []string       `json:"sha1s,omitempty"`
+	CRC32s    []string       `json:"crc32s,omitempty"`
 	MaxBytes  int64          `json:"maxBytes,omitempty"`
 	ExpiresAt int64          `json:"expiresAt,omitempty"`
 	Container *ContainerRef  `json:"container,omitempty"`
@@ -63043,8 +63053,11 @@ type KindMatchResponse struct {
 | `keepHeadersOnRedirect` | `[]string` | may be omitted (see validation for conditions) |  |
 | `blobRef` | `string` | may be omitted (see validation for conditions) |  |
 | `sha256` | `string` | may be omitted (see validation for conditions) |  |
-| `sha1` | `string` | may be omitted (see validation for conditions) | SHA1 and CRC32 are hex digests checked against the served bytes, including a release's selected file or container member; Size too. |
+| `sha1` | `string` | may be omitted (see validation for conditions) |  |
 | `crc32` | `string` | may be omitted (see validation for conditions) |  |
+| `sha256s` | `[]string` | may be omitted (see validation for conditions) | Digest lists accept up to 64 hex values each (64 digits for SHA-256, 40 for SHA-1, 8 for IEEE CRC32). Each declared kind must match one of its values. The scalar digest is also accepted for that kind. |
+| `sha1s` | `[]string` | may be omitted (see validation for conditions) |  |
+| `crc32s` | `[]string` | may be omitted (see validation for conditions) |  |
 | `maxBytes` | `int64` | may be omitted (see validation for conditions) |  |
 | `expiresAt` | `int64` | may be omitted (see validation for conditions) |  |
 | `container` | `*ContainerRef` | may be omitted (see validation for conditions) |  |
@@ -63088,10 +63101,14 @@ type PlayableSource struct {
 	KeepHeadersOnRedirect []string          `json:"keepHeadersOnRedirect,omitempty"`
 	BlobRef               string            `json:"blobRef,omitempty"`
 	SHA256                string            `json:"sha256,omitempty"`
-	// SHA1 and CRC32 are hex digests checked against the served bytes,
-	// including a release's selected file or container member; Size too.
-	SHA1      string         `json:"sha1,omitempty"`
-	CRC32     string         `json:"crc32,omitempty"`
+	SHA1                  string            `json:"sha1,omitempty"`
+	CRC32                 string            `json:"crc32,omitempty"`
+	// Digest lists accept up to 64 hex values each (64 digits for SHA-256,
+	// 40 for SHA-1, 8 for IEEE CRC32). Each declared kind must match one of
+	// its values. The scalar digest is also accepted for that kind.
+	SHA256s   []string       `json:"sha256s,omitempty"`
+	SHA1s     []string       `json:"sha1s,omitempty"`
+	CRC32s    []string       `json:"crc32s,omitempty"`
 	MaxBytes  int64          `json:"maxBytes,omitempty"`
 	ExpiresAt int64          `json:"expiresAt,omitempty"`
 	Container *ContainerRef  `json:"container,omitempty"`
@@ -78490,6 +78507,9 @@ class PlayableSource(TypedDict, total=False):
     sha256: str
     sha1: str
     crc32: str
+    sha256s: List[str]
+    sha1s: List[str]
+    crc32s: List[str]
     maxBytes: int
     expiresAt: int
     container: ContainerRef
@@ -86210,9 +86230,14 @@ export interface PlayableSource {
   keepHeadersOnRedirect?: string[];
   blobRef?: string;
   sha256?: string;
-  /** Hex digests checked against the served bytes (including a release file or container member); size is checked too. */
   sha1?: string;
   crc32?: string;
+  /** Up to 64 SHA-256 values of 64 hex digits. The bytes must match one value, including sha256 if set. */
+  sha256s?: string[];
+  /** Up to 64 SHA-1 values of 40 hex digits. The bytes must match one value, including sha1 if set. */
+  sha1s?: string[];
+  /** Up to 64 IEEE CRC32 values of 8 hex digits. The bytes must match one value, including crc32 if set. */
+  crc32s?: string[];
   maxBytes?: number;
   expiresAt?: number;
   container?: {

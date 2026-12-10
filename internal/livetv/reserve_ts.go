@@ -1,6 +1,9 @@
 package livetv
 
-import "time"
+import (
+	"slices"
+	"time"
+)
 
 // The reserve keeps a raw MPEG-TS input as packet-aligned bytes with a media
 // clock beside them, so a reader can be held N seconds behind the live edge
@@ -111,6 +114,9 @@ type tsSplicer struct {
 	damage  int64        // continuity breaks, transport-error packets, lost sync
 	lastKey int64        // clock of the last committed keyframe, -1 none
 	maxGap  time.Duration
+	// Recent gaps for copy cadence, independent of source history reports.
+	copyGaps    [8]time.Duration
+	copyGapNext int
 	// Index.
 	clock     int64 // continuous media clock, 90 kHz
 	lastPCR   int64 // last committed PCR base, -1 none
@@ -126,6 +132,8 @@ func newTSSplicer() *tsSplicer {
 		lastDTS: map[int]int64{}, lastStep: map[int]int64{}, maxPTS: -1, lastPCR: -1, lastPAT: -1, frameDur: 3600,
 		inputCC: map[int]byte{}, lastKey: -1, prevVideo: tsNoPID}
 }
+
+func (s *tsSplicer) cadence() time.Duration { return slices.Max(s.copyGaps[:]) }
 
 // looksTS reports whether b starts (after at most one packet of junk) with
 // three packets' worth of sync bytes.
@@ -186,6 +194,8 @@ func (s *tsSplicer) feed(p []byte, out []byte, at int64) ([]byte, []tsMark) {
 					if s.lastKey >= 0 {
 						if gap := time.Duration(s.clock-s.lastKey) * time.Second / tsClockHz; gap > 0 && gap <= time.Minute {
 							s.maxGap = max(s.maxGap, gap)
+							s.copyGaps[s.copyGapNext] = gap
+							s.copyGapNext = (s.copyGapNext + 1) % len(s.copyGaps)
 						}
 					}
 					s.lastKey = s.clock
@@ -531,6 +541,8 @@ func (s *tsSplicer) parsePMT(b []byte) bool {
 	if sig := string(b[5:6]) + string(b[start:]); sig != s.pmtSig {
 		if s.pmtSig != "" {
 			s.format++
+			clear(s.copyGaps[:])
+			s.lastKey = -1
 		}
 		s.pmtSig = sig
 	}

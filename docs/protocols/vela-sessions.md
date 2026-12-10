@@ -2,15 +2,20 @@
 
 ## Source display names
 
-`GET /vela/v0/titles/{id}/versions` may include a `releaseName` string on
-each `versions[]` item. Playback plans also carry it on the `paths[]`
-entry whose `id` matches `selectedPathId`. Read that entry to display
-the source actually playing, and use the latest plan after a version
-switch or source failover.
+`GET /vela/v0/titles/{id}/versions` may include a `releaseName` on
+each `versions[]` item. Version rows use a formatted quality description,
+such as `DVD · SD · 9.4 GB`.
 
-The string describes the source and its media characteristics, such as
-`DVD · SD · 9.4 GB`. The field is available to signed-in viewers and is
-omitted when a source display name is unavailable.
+For Playback info, read `releaseName?: string` from the `PlaybackPlan.paths[]`
+entry whose `id` matches `selectedPathId`. It contains the filtered release
+name or, for a season pack, the opened episode filename when available.
+`playingLabel` continues to carry the playing quality description.
+
+`PlaybackPlan.sourceOrigin?: string` names the service supplying the active
+source, such as `Real-Debrid`, `Usenet`, `Debrid`, `Local file`, or a plugin's
+display name. Show it alongside the release name when supplied. Missing or
+rejected values are omitted. Use the latest plan after a version switch or
+source failover, including original-file replacement.
 
 ## Version selection
 

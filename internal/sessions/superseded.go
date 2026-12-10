@@ -253,6 +253,9 @@ func (b *Broker) reuseDirectFileSession(v *core.Viewer, req frontend.OpenRequest
 		s.versionAdmission = p.versionAdmission
 		s.opts = p.request.Intent.Options
 		s.decision = p.decision
+		if p.request.Intent.PlaybackInfoPlay {
+			s.playbackInfoAt = b.deps.Now()
+		}
 		s.manualSubtitle = s.manualSubtitle || p.request.Intent.SubtitleSet || (p.request.Intent.Hints != nil && p.request.Intent.Hints.ManualSubtitle)
 		if entry, ok := b.bindings.Get(s.public.ID); ok {
 			entry.Requested, entry.Opts, entry.Decision, entry.UpdatedAt = p.request.Intent, s.opts, s.decision, b.deps.Now()

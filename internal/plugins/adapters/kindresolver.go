@@ -505,6 +505,23 @@ func (r *KindResolver) openSingleSource(ctx context.Context, rec pluginitems.Kin
 	return r.kindMediaForSource(ctx, rec, item, partIdx, targetSrc, bs), nil
 }
 
+func (r *KindResolver) kindPlaybackRelease(ctx context.Context, pluginID string, source core.PlayableSource, title string) core.Release {
+	rel := r.kindDiagnosticRelease(ctx, source, title)
+	if rel.Protocol == core.ProtocolHTTP {
+		rel.PlaybackPluginName = r.playbackPluginName(ctx, pluginID)
+	}
+	return rel
+}
+
+func (r *KindResolver) playbackPluginName(ctx context.Context, id string) string {
+	if r.mgr != nil && id != "" {
+		if rec, err := r.mgr.Get(ctx, id); err == nil {
+			return rec.Name
+		}
+	}
+	return ""
+}
+
 func (r *KindResolver) kindMediaForSource(ctx context.Context, rec pluginitems.KindRecord, item core.KindItem, partIdx *int, targetSrc core.PlayableSource, bs kindstream.ByteSource) *frontend.KindMedia {
 	parts := r.itemParts(ctx, item)
 	var dur time.Duration
@@ -520,7 +537,7 @@ func (r *KindResolver) kindMediaForSource(ctx context.Context, rec pluginitems.K
 	if dur == 0 && targetSrc.DurationSec > 0 {
 		dur = time.Duration(targetSrc.DurationSec * float64(time.Second))
 	}
-	rel := r.kindDiagnosticRelease(ctx, targetSrc, item.Title)
+	rel := r.kindPlaybackRelease(ctx, rec.PluginID, targetSrc, item.Title)
 	if rel.Size <= 0 {
 		rel.Size = bs.Size()
 		targetSrc.Size = rel.Size
@@ -1355,10 +1372,11 @@ func (r *KindResolver) OpenKindExcluding(ctx context.Context, viewer *core.Viewe
 		Duration: totalDur,
 		Name:     item.Title,
 		Release: core.Release{
-			ID:       synID,
-			Name:     item.Title,
-			Protocol: core.ProtocolHTTP,
-			Size:     seq.Size(),
+			ID:                 synID,
+			PlaybackPluginName: r.playbackPluginName(ctx, rec.PluginID),
+			Name:               item.Title,
+			Protocol:           core.ProtocolHTTP,
+			Size:               seq.Size(),
 		},
 	}, nil
 }
@@ -1425,7 +1443,7 @@ func (r *KindResolver) OpenKindPartExcluding(ctx context.Context, viewer *core.V
 		if dur == 0 && len(parts) <= 1 {
 			dur = extractItemDuration(item, rec.Decl)
 		}
-		rel := r.kindDiagnosticRelease(ctx, winning, firstNonEmpty(bs.Name(), item.Title))
+		rel := r.kindPlaybackRelease(ctx, rec.PluginID, winning, firstNonEmpty(bs.Name(), item.Title))
 		if rel.Size <= 0 {
 			rel.Size = bs.Size()
 		}
@@ -1540,7 +1558,7 @@ func (r *KindResolver) tryOpenPartFromParentRelease(ctx context.Context, rec plu
 	if part.Name != "" {
 		partSrc.Label = part.Name
 	}
-	rel := r.kindDiagnosticRelease(ctx, partSrc, firstNonEmpty(part.Name, parent.Title))
+	rel := r.kindPlaybackRelease(ctx, rec.PluginID, partSrc, firstNonEmpty(part.Name, parent.Title))
 	if slices.Contains(exclude, rel.ID) {
 		return nil, !vaultedOnly, core.ErrNotAvailable
 	}
@@ -1646,7 +1664,7 @@ func (r *KindResolver) openPlayableItemByteSourceExcluding(ctx context.Context, 
 		if err != nil {
 			return nil, 0, core.Release{}, err
 		}
-		return bs, extractItemDuration(item, rec.Decl), r.kindDiagnosticRelease(ctx, winning, item.Title), nil
+		return bs, extractItemDuration(item, rec.Decl), r.kindPlaybackRelease(ctx, rec.PluginID, winning, item.Title), nil
 	}
 	if len(parts) == 1 {
 		idx := 0
@@ -1659,7 +1677,7 @@ func (r *KindResolver) openPlayableItemByteSourceExcluding(ctx context.Context, 
 		if dur == 0 && parts[0].DurationSec > 0 {
 			dur = time.Duration(parts[0].DurationSec * float64(time.Second))
 		}
-		return bs, dur, r.kindDiagnosticRelease(ctx, winning, item.Title), nil
+		return bs, dur, r.kindPlaybackRelease(ctx, rec.PluginID, winning, item.Title), nil
 	}
 
 	// Multi-part item (#576): open part 0 up front so any pending/unavailable
@@ -1743,7 +1761,7 @@ func (r *KindResolver) openPlayableItemByteSourceExcluding(ctx context.Context, 
 		dur = sumPartDur
 	}
 	seq := kindstream.NewSequence(seqLeaves)
-	rel := r.kindDiagnosticRelease(ctx, winning0, item.Title)
+	rel := r.kindPlaybackRelease(ctx, rec.PluginID, winning0, item.Title)
 	rel.Size = seq.Size()
 	return &preopenedSequence{
 		ByteSource: seq,
@@ -4051,7 +4069,8 @@ func (r *KindResolver) callPluginResolve(ctx context.Context, rec pluginitems.Ki
 	}
 	req := plugins.Request{Method: "POST", Path: "/ether/v1/kinds/" + rec.KindKey + "/resolve", Body: body}
 	call := r.mgr.Call
-	if cap, _ := ctx.Value(resolveCallCapKey{}).(time.Duration); cap > 0 {
+	callCap, _ := ctx.Value(resolveCallCapKey{}).(time.Duration)
+	if callCap > 0 {
 		searchState.beginSlice()
 		call = r.mgr.CallSingleSlice
 	}
@@ -4074,6 +4093,9 @@ func (r *KindResolver) callPluginResolve(ctx context.Context, rec pluginitems.Ki
 		if errors.As(err, &we) && we.Status == wasm.StatusTimeout {
 			if r.allowTimeoutPreparing(fk, searchState) {
 				return kindResolveResult{}, core.PreparingFromPending(2000)
+			}
+			if callCap == 0 && searchState.playbackCtx != nil && isKindTrack(rec, lib, item) && searchState.settledIncompleteSearch() {
+				return kindResolveResult{}, searchState.searchError(core.ErrSourceUnavailable, "timed out")
 			}
 			return kindResolveResult{}, searchState.searchError(core.PreparingFromPending(2000), "timed out")
 		}

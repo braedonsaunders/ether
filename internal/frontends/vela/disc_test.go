@@ -479,6 +479,22 @@ func TestDiscSessionFormatHintPrefersRequestedVersion(t *testing.T) {
 	if got != disc.HDMV {
 		t.Fatalf("requested Blu-ray hint = %q, want hdmv (cached title offer is DVD)", got)
 	}
+	i.host.Capabilities = frontendtest.Capabilities{}
+	title := frontend.Title{Key: item, Type: frontend.TypeMovie}
+	viewer := &frontend.Viewer{ID: 1}
+	projected := object{}
+	request := httptest.NewRequest(http.MethodGet, "/vela/v0/titles/"+ids.RatingKeyGUID(item), nil)
+	i.projectDiscVersion(request, projected, viewer, title)
+	meta, ok := projected["disc"].(frontend.TitleDisc)
+	if !ok || meta.Format != "bluray" || meta.VersionID != "" || meta.MenuFormat != "" {
+		t.Fatalf("unverified title disc must allow another backup: %+v", projected)
+	}
+	projected = object{}
+	i.projectDisc(projected, viewer.ID, title.Key)
+	meta, ok = projected["disc"].(frontend.TitleDisc)
+	if !ok || meta.MenuFormat != disc.HDMV {
+		t.Fatalf("cached title disc should advertise HDMV: %+v", projected)
+	}
 }
 
 func TestDiscSessionInheritsNegotiatedCapabilitiesAndViewport(t *testing.T) {
@@ -1174,18 +1190,27 @@ func jsonNum(n int) string {
 	return string(b)
 }
 
-func TestDiscPreparationErrorReportsMissingMenuResources(t *testing.T) {
+func TestDiscPreparationErrorReasons(t *testing.T) {
 	i := &instance{}
-	s := frontend.DiscSession{State: disc.DiscState{
-		Mode: disc.Ended, Reason: "error",
-		PreparationError: errors.Join(disc.ErrMenuResourcesMissing, disc.ErrUnsupported),
-	}}
-	i.projectDiscPreparationError(httptest.NewRequest("GET", "/vela/v0/disc-sessions/x/state", nil), nil, &s)
-	detail, _ := s.State.Error["detail"].(map[string]any)
-	if s.State.Error["class"] != "policy" || s.State.Error["code"] != "feature_unavailable" || detail["reason"] != "menu_resources_missing" {
-		t.Fatalf("projected error = %+v", s.State.Error)
-	}
-	if s.State.Message != "this disc's menu graphics are missing" {
-		t.Fatalf("projected message = %q", s.State.Message)
+	for _, tc := range []struct {
+		err    error
+		code   string
+		reason string
+	}{
+		{errors.Join(disc.ErrMenuResourcesMissing, disc.ErrUnsupported), "feature_unavailable", "menu_resources_missing"},
+		{disc.ErrNeedsBDJ, "feature_unavailable", "bdj_runtime_missing"},
+		{disc.ErrUnsupported, "feature_unavailable", "disc_source_unsupported"},
+		{frontend.ErrVideoTranscodingDisabled, "no_compatible_path", "video_conversion_disabled"},
+		{context.DeadlineExceeded, "preparation_pending", "preparation_timeout"},
+		{errors.New("disc read failed"), "service_unavailable", "disc_preparation_failed"},
+	} {
+		t.Run(tc.reason, func(t *testing.T) {
+			s := frontend.DiscSession{State: disc.DiscState{Mode: disc.Ended, Reason: "error", PreparationError: tc.err}}
+			i.projectDiscPreparationError(httptest.NewRequest("GET", "/vela/v0/disc-sessions/x/state", nil), nil, &s)
+			detail, _ := s.State.Error["detail"].(map[string]any)
+			if s.State.Error["code"] != tc.code || detail["reason"] != tc.reason || s.State.Message == "" {
+				t.Fatalf("projected state = %+v", s.State)
+			}
+		})
 	}
 }

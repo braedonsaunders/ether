@@ -944,10 +944,10 @@ func (i *instance) rowsToWire(r *http.Request, v *frontend.Viewer, token string,
 
 // rowWire retains source entry receipts while converting one authorized page.
 func (i *instance) rowWire(r *http.Request, v *frontend.Viewer, token string, row frontend.Row, sourceOffset int, excludedHeroes []string, hasViews bool) (object, error) {
-	row.RankedTop10 = sourceOffset < 10 && (row.RankedTop10 || row.Layout.Present.Numbered)
+	row.RankedTop10 = sourceOffset < frontend.RankedRowSize && (row.RankedTop10 || row.Layout.Present.Numbered)
 	row.Layout.Present.Numbered = row.RankedTop10
 	if row.RankedTop10 && hasViews {
-		remaining := 10 - sourceOffset
+		remaining := frontend.RankedRowSize - sourceOffset
 		row.More = row.More || len(row.Entries) > remaining
 		row.Entries = row.Entries[:min(len(row.Entries), remaining)]
 		row.Items = row.Items[:min(len(row.Items), remaining)]

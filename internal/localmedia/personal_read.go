@@ -17,12 +17,15 @@ type PersonalBrowse struct {
 	Scope                      string
 	Folders, Videos, Recursive bool
 	ByDate, Desc               bool
+	Secondary                  int
 	Limit, Offset              int
 	After                      core.RatingKey
 	StartAt, AdjacentTo        core.RatingKey
 	Watched, Favorite          *bool
 	ViewerID                   int64
 	Pending                    map[core.RatingKey]bool
+	Query                      string
+	TitleFilters               []core.StringFilter
 }
 
 func (s *Service) BrowsePersonal(ctx context.Context, libraryID core.LibraryID, q PersonalBrowse) (PersonalDirectoryPage, error) {
@@ -31,13 +34,17 @@ func (s *Service) BrowsePersonal(ctx context.Context, libraryID core.LibraryID, 
 		return page, nil
 	}
 	limit, offset := normalizePersonalPageBounds(q.Limit, q.Offset)
+	if q.Secondary > 0 {
+		return s.browseSecondary(ctx, libraryID, q, limit, offset)
+	}
+	filter := personalSearchPredicate(q)
 	var read store.Querier = s.db
 	var rankTx *sql.Tx
 	anchor := q.StartAt
 	if q.AdjacentTo != 0 {
 		anchor = q.AdjacentTo
 	}
-	if q.Watched == nil && q.Favorite == nil && q.After == 0 && (offset >= personalRankSpan || anchor != 0) {
+	if q.Watched == nil && q.Favorite == nil && filter.Value == "" && q.After == 0 && (offset >= personalRankSpan || anchor != 0) {
 		var err error
 		rankTx, err = s.personalReadSnapshot(ctx)
 		if err != nil {
@@ -54,7 +61,7 @@ func (s *Service) BrowsePersonal(ctx context.Context, libraryID core.LibraryID, 
 	} else if q.After != 0 {
 		return page, ErrNotFound
 	}
-	if q.Watched != nil {
+	if q.Watched != nil || q.Favorite != nil {
 		return s.browseRankedWatch(ctx, libraryID, q, limit, offset, afterKind, afterID)
 	}
 	totalOverride := -1
@@ -111,15 +118,19 @@ func (s *Service) BrowsePersonal(ctx context.Context, libraryID core.LibraryID, 
 			where += " AND (e." + sortColumn + ",e.entry_id)" + op + "(?,?)"
 			args = append(args, value, afterID)
 		}
-		prefix, from := "", "local_personal_entries e"
-		if q.Favorite != nil {
-			prefix, from, where, args = personalFavoriteListing(store.DialectOf(s.db), q, kind, where, args)
-		}
+
 		if (q.After == 0 || kind != afterKind) && offset >= total {
 			offset -= total
 			continue
 		}
 
+		from, rankPrefix := "local_personal_entries e", ""
+		if candidate, candidateArgs := personalSearchCandidate(store.DialectOf(s.db), int64(libraryID), kind, filter); candidate != "" {
+			rankPrefix = "WITH matches AS MATERIALIZED (" + candidate + ") "
+			from = "matches CROSS JOIN local_personal_entries e"
+			where += " AND e.entry_id=matches.entry_id"
+			args = append(candidateArgs, args...)
+		}
 		// Limit the ordered index walk before fetching description and file rows.
 		pick := "SELECT e.entry_id,e." + sortColumn + " AS sort_value FROM " + from + " WHERE " + where +
 			" ORDER BY e." + sortColumn + dir + ",e.entry_id" + dir + " LIMIT ? OFFSET ?"
@@ -130,7 +141,7 @@ func (s *Service) BrowsePersonal(ctx context.Context, libraryID core.LibraryID, 
 				return page, err
 			}
 		}
-		n, err := appendPersonalRows(ctx, read, libraryID, &page, kind, prefix+pick, dir, args)
+		n, err := appendPersonalRows(ctx, read, libraryID, &page, kind, rankPrefix+pick, dir, args)
 		if err != nil {
 			return page, err
 		}

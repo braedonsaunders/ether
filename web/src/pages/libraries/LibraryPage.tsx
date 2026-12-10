@@ -361,7 +361,7 @@ export function LibraryPage() {
             </div>
           )
         ) : tab === "browse" ? (
-          lib.source === "plugin" ? (
+          lib.pluginId && lib.kindKey ? (
             <PluginBrowse
               key={lib.id}
               library={lib}

@@ -2,6 +2,7 @@ package adapters
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -488,7 +489,7 @@ func (c *KindCatalog) scheduleTime() time.Time {
 // PluginLibraryScheduleOpen applies the manifest's time gate to callers that
 // already check the plugin's other access rules, such as frontend adapters.
 func (c *KindCatalog) PluginLibraryScheduleOpen(ctx context.Context, lib core.Library) bool {
-	if c == nil || c.mgr == nil || lib.Source != core.LibraryPlugin {
+	if c == nil || c.mgr == nil || !lib.IsPluginBacked() {
 		return true
 	}
 	record, err := c.mgr.Get(ctx, lib.PluginID)
@@ -506,10 +507,10 @@ func (c *KindCatalog) PluginLibraryScheduleOpen(ctx context.Context, lib core.Li
 // intentionally does NOT hide the library so synced items remain browsable
 // offline when a plugin fails at runtime.
 func (c *KindCatalog) IsPluginLibraryActive(ctx context.Context, lib core.Library) bool {
-	if c != nil && lib.Source == core.LibraryPlugin && c.lookupHostKind(lib.PluginID, lib.KindKey) != nil {
+	if c != nil && lib.IsPluginBacked() && c.lookupHostKind(lib.PluginID, lib.KindKey) != nil {
 		return true
 	}
-	if c == nil || c.mgr == nil || lib.Source != core.LibraryPlugin || lib.PluginID == "" || lib.KindKey == "" {
+	if c == nil || c.mgr == nil || !lib.IsPluginBacked() || lib.PluginID == "" || lib.KindKey == "" {
 		return false
 	}
 	// A page may check many items from the same plugin library. Remember
@@ -542,12 +543,53 @@ func (c *KindCatalog) IsPluginLibraryActive(ctx context.Context, lib core.Librar
 	return library != nil && (library.When.IsZero() || library.OpenAt(c.scheduleTime()))
 }
 
+// kindForLibrary resolves a collection view to the registered plugin kind.
+func (c *KindCatalog) kindForLibrary(ctx context.Context, lib core.Library) (pluginitems.KindRecord, error) {
+	if lib.Source == core.LibraryCollection {
+		return c.items.GetKind(ctx, lib.PluginID, lib.KindKey)
+	}
+	return c.items.GetKindByLibrary(ctx, lib.ID)
+}
+
+func (c *KindCatalog) collectionSourceLibrary(ctx context.Context, lib core.Library, rec pluginitems.KindRecord) (core.Library, error) {
+	if lib.Source != core.LibraryCollection {
+		return lib, nil
+	}
+	source, err := c.libs.Get(ctx, rec.LibraryID)
+	if err != nil {
+		return core.Library{}, err
+	}
+	if source.Hidden || !c.IsPluginLibraryActive(ctx, source) {
+		return core.Library{}, core.ErrNotFound
+	}
+	return source, nil
+}
+
+// CollectionBrowseRevision binds offset checkpoints to this collection's
+// exact, committed list of picks. The adapter also checks catalogue revision.
+func (c *KindCatalog) CollectionBrowseRevision(ctx context.Context, lib core.Library) (string, error) {
+	revision, err := c.items.CollectionRevision(ctx, lib.CollectionID)
+	if err != nil {
+		return "", err
+	}
+	data, err := json.Marshal(struct {
+		Revision int64
+		Rules    []core.LibraryExclusion
+		Fallback string
+	}{Revision: revision, Rules: lib.Rules, Fallback: lib.VisibilityDefault})
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(data)
+	return fmt.Sprintf("%x", sum[:]), nil
+}
+
 // RootMediaType implements experience.PluginLibraries.
 func (c *KindCatalog) RootMediaType(ctx context.Context, lib core.Library) core.MediaType {
 	if c == nil || c.items == nil {
 		return core.TypeMovie
 	}
-	rec, err := c.items.GetKindByLibrary(ctx, lib.ID)
+	rec, err := c.kindForLibrary(ctx, lib)
 	if err != nil || len(rec.Decl.Levels) == 0 {
 		return core.TypeMovie
 	}
@@ -565,11 +607,11 @@ func (c *KindCatalog) BrowseMediaTypes(ctx context.Context, lib core.Library, q 
 	if c == nil || c.items == nil {
 		return nil, false
 	}
-	rec, err := c.items.GetKindByLibrary(ctx, lib.ID)
+	rec, err := c.kindForLibrary(ctx, lib)
 	if err != nil || len(rec.Decl.Levels) == 0 {
 		return nil, false
 	}
-	level, levels, anyLevel, matched := browseLevelsForQuery(rec.Decl, lib.Present, q)
+	level, levels, anyLevel, matched := browseLevelsForLibrary(rec.Decl, lib, q)
 	if !matched {
 		return nil, false
 	}
@@ -594,6 +636,14 @@ func (c *KindCatalog) HasRatedItems(ctx context.Context, lib core.Library, ratin
 	if c == nil || c.items == nil {
 		return false, nil
 	}
+	if lib.Source == core.LibraryCollection {
+		_, q, ok, err := c.browseQuery(ctx, lib, frontend.ItemQuery{}, "", 1)
+		if err != nil || !ok {
+			return false, err
+		}
+		q.MaxContentRating = rating
+		return c.items.HasRatedItems(ctx, q)
+	}
 	policy, err := c.items.LibraryPolicy(ctx, lib)
 	if err != nil {
 		return false, err
@@ -608,6 +658,14 @@ func (c *KindCatalog) Count(ctx context.Context, lib core.Library) (int, error) 
 	if c == nil || c.items == nil {
 		return 0, nil
 	}
+	if lib.Source == core.LibraryCollection {
+		_, q, ok, err := c.browseQuery(ctx, lib, frontend.ItemQuery{}, "", 1)
+		if err != nil || !ok {
+			return 0, err
+		}
+		page, err := c.items.Browse(ctx, q)
+		return page.Total, err
+	}
 	policy, err := c.items.LibraryPolicy(ctx, lib)
 	if err != nil {
 		return 0, err
@@ -620,7 +678,7 @@ func (c *KindCatalog) Count(ctx context.Context, lib core.Library) (int, error) 
 	if err != nil {
 		return 0, err
 	}
-	rec, err := c.items.GetKindByLibrary(ctx, lib.ID)
+	rec, err := c.kindForLibrary(ctx, lib)
 	if err == nil && len(rec.Decl.Levels) > 0 {
 		return tally[rec.Decl.Levels[0].Key], nil
 	}
@@ -693,7 +751,18 @@ func (c *KindCatalog) BrowseBatch(ctx context.Context, lib core.Library, queries
 	if len(queries) == 0 {
 		return nil, nil
 	}
-	rec, err := c.items.GetKindByLibrary(ctx, lib.ID)
+	if lib.Source == core.LibraryCollection {
+		out := make([]experience.PluginBrowsePage, len(queries))
+		for i, q := range queries {
+			page, err := c.Browse(ctx, lib, q, "", q.Limit)
+			if err != nil {
+				return nil, err
+			}
+			out[i] = page
+		}
+		return out, nil
+	}
+	rec, err := c.kindForLibrary(ctx, lib)
 	if err != nil {
 		return nil, err
 	}
@@ -824,15 +893,13 @@ func (c *KindCatalog) Browse(ctx context.Context, lib core.Library, q frontend.I
 	if err != nil {
 		return experience.PluginBrowsePage{}, err
 	}
-	titles := c.projectItems(ctx, rec, lib, page.Items)
-	if flatAudioQuery(rec.Decl, lib.Present, q) {
-		for i, item := range page.Items {
-			if item.Playable && item.Unavailable == nil {
-				titles[i] = flatAlbumIncarnation(titles[i])
-			}
-		}
-	} else {
-		c.rememberBrowseViews(ctx, rec, lib, page.Items, titles)
+	projection := lib
+	if lib.Source == core.LibraryCollection {
+		projection.ID = rec.LibraryID
+	}
+	titles, err := c.projectIndexedPage(ctx, rec, projection, q, page.Items)
+	if err != nil {
+		return experience.PluginBrowsePage{}, err
 	}
 	return experience.PluginBrowsePage{
 		Items:      titles,
@@ -842,29 +909,107 @@ func (c *KindCatalog) Browse(ctx context.Context, lib core.Library, q frontend.I
 	}, nil
 }
 
+// projectIndexedPage hydrates only the ordered page. Part rows have already
+// passed parent policy in SQL and retain their own playback key.
+func (c *KindCatalog) projectIndexedPage(ctx context.Context, rec pluginitems.KindRecord, lib core.Library, q frontend.ItemQuery, items []core.KindItem) ([]core.Title, error) {
+	var ordinary []core.KindItem
+	var parts []core.RatingKey
+	for _, item := range items {
+		if item.Ref.Valid() {
+			ordinary = append(ordinary, item)
+		} else {
+			parts = append(parts, item.Key)
+		}
+	}
+	titles := c.projectItems(ctx, rec, lib, ordinary)
+	if flatAudioQuery(rec.Decl, lib.Present, q) {
+		for n, item := range ordinary {
+			if item.Playable && item.Unavailable == nil {
+				titles[n] = flatAlbumIncarnation(titles[n])
+			}
+		}
+	} else {
+		c.rememberBrowseViews(ctx, rec, lib, ordinary, titles)
+	}
+	if len(parts) == 0 {
+		return titles, nil
+	}
+	views, err := c.ItemsMany(core.WithNoContainerExpand(ctx), parts)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]core.Title, 0, len(items))
+	at := 0
+	for _, item := range items {
+		if item.Ref.Valid() {
+			out = append(out, titles[at])
+			at++
+			continue
+		}
+		if view, ok := views[item.Key]; ok {
+			out = append(out, view.Title)
+		}
+	}
+	return out, nil
+}
+
+func (c *KindCatalog) SearchCollectionPage(ctx context.Context, lib core.Library, query string, q frontend.ItemQuery, cursor string, limit int) (experience.PluginBrowsePage, error) {
+	rec, browse, matched, err := c.browseQuery(core.WithExplicitSearch(ctx), lib, q, "", limit)
+	if err != nil || !matched {
+		return experience.PluginBrowsePage{}, err
+	}
+	page, err := c.items.Search(ctx, pluginitems.SearchQuery{
+		LibraryID: browse.LibraryID, CollectionID: browse.CollectionID, Policy: browse.Policy.ForSearch(), ScopePolicy: browse.ScopePolicy.ForSearch(),
+		TabPolicy: browse.TabPolicy.ForSearch(), ViewerID: browse.ViewerID, Query: query, Cursor: cursor, NoTotal: true, Level: browse.Level, Levels: browse.Levels,
+		PersonID: browse.PersonID, Facets: browse.Facets, ExcludeFacets: browse.ExcludeFacets, MaxContentRating: browse.MaxContentRating,
+		Watched: browse.Watched, ExcludeKeys: browse.ExcludeKeys, Limit: limit, Sort: browse.Sort,
+	})
+	if err != nil {
+		return experience.PluginBrowsePage{}, err
+	}
+	lib.ID = rec.LibraryID
+	titles, err := c.projectIndexedPage(ctx, rec, lib, q, page.Items)
+	return experience.PluginBrowsePage{Items: titles, Total: page.Total, TotalExact: page.TotalExact, NextCursor: page.NextCursor}, err
+}
+
 // browseQuery builds the store query for one Browse or SkipBrowse call, so
 // both read the same rows. matched is false when no level can answer q.
 func (c *KindCatalog) browseQuery(ctx context.Context, lib core.Library, q frontend.ItemQuery, cursor string, limit int) (rec pluginitems.KindRecord, bq pluginitems.BrowseQuery, matched bool, err error) {
-	rec, err = c.items.GetKindByLibrary(ctx, lib.ID)
+	if lib.Source == core.LibraryCollection && lib.CollectionID <= 0 {
+		return rec, bq, false, nil
+	}
+	rec, err = c.kindForLibrary(ctx, lib)
 	if err != nil {
 		return rec, bq, false, err
 	}
 	var level string
 	var levels []string
 	var anyLevel bool
-	level, levels, anyLevel, matched = browseLevelsForQuery(rec.Decl, lib.Present, q)
+	level, levels, anyLevel, matched = browseLevelsForLibrary(rec.Decl, lib, q)
 	if !matched {
 		return rec, bq, false, nil
 	}
-	policy, err := c.items.LibraryPolicy(ctx, lib)
+	source, err := c.collectionSourceLibrary(ctx, lib, rec)
 	if err != nil {
 		return rec, bq, false, err
 	}
+	policy, err := c.items.LibraryPolicy(ctx, source)
+	if err != nil {
+		return rec, bq, false, err
+	}
+	var scopePolicy *libraryfilter.Filter
+	if lib.Source == core.LibraryCollection {
+		scopePolicy, err = c.items.CompilePolicy(ctx, rec.LibraryID, lib.Rules, lib.VisibilityDefault)
+		if err != nil {
+			return rec, bq, false, err
+		}
+	}
 	bq = pluginitems.BrowseQuery{
-		NoTotal:          q.NoTotal,
-		CheapTotal:       q.CheapTotal,
-		Policy:           policy,
-		LibraryID:        lib.ID,
+		NoTotal:      q.NoTotal,
+		CheapTotal:   q.CheapTotal,
+		Policy:       policy,
+		LibraryID:    rec.LibraryID,
+		CollectionID: lib.CollectionID, ScopePolicy: scopePolicy,
 		ViewerID:         core.CatalogViewerID(ctx),
 		Level:            level,
 		Levels:           levels,
@@ -883,7 +1028,7 @@ func (c *KindCatalog) browseQuery(ctx context.Context, lib core.Library, q front
 		bq.ReleaseFrom = &filters[0].Unix
 	}
 	if len(q.Filter.TabRules) > 0 || q.Filter.TabFallback != "" {
-		tp, tpErr := c.items.CompilePolicy(ctx, lib.ID, q.Filter.TabRules, q.Filter.TabFallback)
+		tp, tpErr := c.items.CompilePolicy(ctx, rec.LibraryID, q.Filter.TabRules, q.Filter.TabFallback)
 		if tpErr != nil {
 			return rec, bq, false, tpErr
 		}
@@ -1550,6 +1695,54 @@ func (c *KindCatalog) expandChildrenPage(ctx context.Context, parent core.Rating
 // ChildrenQuery implements experience.PluginQueryChildrenLibraries, pushing
 // optional child level, role, and media-type filters directly into SQL so
 // filtered and typed child paging stays O(page).
+// GrantedPlaylistChildren pages explicit list membership through collection
+// grants. Non-playlist child queries continue to use the hierarchy reader.
+func (c *KindCatalog) GrantedPlaylistChildren(ctx context.Context, parent core.RatingKey, libraries []core.Library, q frontend.ItemQuery, cursor string, limit int) (experience.PluginBrowsePage, bool, error) {
+	item, libID, err := c.items.GetByKey(ctx, parent)
+	if err != nil {
+		return experience.PluginBrowsePage{}, false, nil
+	}
+	rec, err := c.items.GetKindByLibrary(ctx, libID)
+	if err != nil {
+		return experience.PluginBrowsePage{}, false, err
+	}
+	level, _, _ := rec.Decl.Level(item.Level)
+	if !level.Members {
+		return experience.PluginBrowsePage{}, false, nil
+	}
+	lib, err := c.libs.Get(ctx, libID)
+	if err != nil {
+		return experience.PluginBrowsePage{}, true, err
+	}
+	policy, err := c.items.LibraryPolicy(ctx, lib)
+	if err != nil {
+		return experience.PluginBrowsePage{}, true, err
+	}
+	grants := make([]pluginitems.PlaylistGrant, 0, len(libraries))
+	for _, collection := range libraries {
+		scope, err := c.items.CompilePolicy(ctx, libID, collection.Rules, collection.VisibilityDefault)
+		if err != nil {
+			return experience.PluginBrowsePage{}, true, err
+		}
+		grants = append(grants, pluginitems.PlaylistGrant{CollectionID: collection.CollectionID, Policy: scope})
+	}
+	query := pluginitems.BrowseQuery{LibraryID: libID, AnyLevel: true, Policy: policy, ViewerID: core.CatalogViewerID(ctx),
+		MaxContentRating: q.Filter.MaxContentRating, Watched: q.Watched, ExcludeKeys: q.Filter.ExcludeKeys, ExcludeFacets: mapExcludeGenresToFacets(rec.Decl, q.Filter.ExcludeGenres)}
+	if q.Sort != "" {
+		query.Sort = mapBrowseSort(q.Sort, q.Desc)
+	}
+	page, err := c.items.GrantedPlaylistOrderedPage(ctx, query, item.Ref, grants, cursor, limit)
+	if err != nil {
+		return experience.PluginBrowsePage{}, true, err
+	}
+	titles := c.projectItems(ctx, rec, lib, page.Items)
+	for n := range titles {
+		titles[n].ItemIndex = page.Positions[n] + 1
+		titles[n].Disc = 0
+	}
+	return experience.PluginBrowsePage{Items: titles, NextCursor: page.NextCursor}, true, nil
+}
+
 func (c *KindCatalog) ChildrenQuery(ctx context.Context, parent core.RatingKey, q frontend.ItemQuery, cursor string, limit int) (experience.PluginBrowsePage, error) {
 	if c == nil || c.items == nil || c.libs == nil || !parent.IsPluginKey() {
 		return experience.PluginBrowsePage{}, core.ErrNotFound
@@ -1870,7 +2063,7 @@ func (c *KindCatalog) FacetsAtLevel(ctx context.Context, lib core.Library, level
 	if c == nil || c.items == nil {
 		return nil, nil
 	}
-	rec, err := c.items.GetKindByLibrary(ctx, lib.ID)
+	rec, err := c.kindForLibrary(ctx, lib)
 	if err != nil {
 		return nil, err
 	}
@@ -1992,7 +2185,7 @@ func (c *KindCatalog) FacetsAtLevel(ctx context.Context, lib core.Library, level
 
 // HasNamedFacet probes one exact value in each declared facet field and level.
 func (c *KindCatalog) HasNamedFacet(ctx context.Context, lib core.Library, kind, name string) (bool, error) {
-	rec, err := c.items.GetKindByLibrary(ctx, lib.ID)
+	rec, err := c.kindForLibrary(ctx, lib)
 	if err != nil {
 		return false, err
 	}
@@ -2015,8 +2208,12 @@ func (c *KindCatalog) HasNamedFacet(ctx context.Context, lib core.Library, kind,
 // Search implements experience.PluginLibraries: local FTS5/tsvector search plus
 // optional 2-second bounded live plugin search with background upsert (§15.4).
 func (c *KindCatalog) Search(ctx context.Context, lib core.Library, query string, q frontend.ItemQuery, limit int) ([]core.Title, error) {
-	if c == nil || c.items == nil {
+	if c == nil || c.items == nil || lib.Source == core.LibraryCollection && lib.CollectionID <= 0 {
 		return nil, nil
+	}
+	if lib.Source == core.LibraryCollection {
+		page, err := c.SearchCollectionPage(ctx, lib, query, q, "", limit)
+		return page.Items, err
 	}
 	query = strings.TrimSpace(query)
 	if query == "" {
@@ -2025,7 +2222,7 @@ func (c *KindCatalog) Search(ctx context.Context, lib core.Library, query string
 	if q.Filter.Person != 0 && !core.IsPluginPersonID(q.Filter.Person) {
 		return nil, nil
 	}
-	rec, err := c.items.GetKindByLibrary(ctx, lib.ID)
+	rec, err := c.kindForLibrary(ctx, lib)
 	if err != nil {
 		return nil, err
 	}
@@ -2037,24 +2234,36 @@ func (c *KindCatalog) Search(ctx context.Context, lib core.Library, query string
 		limit = 50
 	}
 	visCtx := core.WithExplicitSearch(ctx)
-	policy, err := c.items.LibraryPolicy(visCtx, lib)
+	source, err := c.collectionSourceLibrary(ctx, lib, rec)
+	if err != nil {
+		return nil, err
+	}
+	policy, err := c.items.LibraryPolicy(visCtx, source)
 	if err != nil {
 		return nil, err
 	}
 	facets := mapFilterToFacets(rec.Decl, q.Filter)
+	var scopePolicy *libraryfilter.Filter
+	if lib.Source == core.LibraryCollection {
+		scopePolicy, err = c.items.CompilePolicy(ctx, rec.LibraryID, lib.Rules, lib.VisibilityDefault)
+		if err != nil {
+			return nil, err
+		}
+	}
 	sq := pluginitems.SearchQuery{
-		NoTotal:   true,
-		Policy:    policy,
-		LibraryID: lib.ID,
-		ViewerID:  core.CatalogViewerID(ctx),
-		Query:     query,
-		Levels:    searchLevels,
-		PersonID:  q.Filter.Person,
-		Facets:    facets,
-		Limit:     limit,
+		NoTotal:      true,
+		Policy:       policy,
+		LibraryID:    rec.LibraryID,
+		CollectionID: lib.CollectionID, ScopePolicy: scopePolicy,
+		ViewerID: core.CatalogViewerID(ctx),
+		Query:    query,
+		Levels:   searchLevels,
+		PersonID: q.Filter.Person,
+		Facets:   facets,
+		Limit:    limit,
 	}
 	if len(q.Filter.TabRules) > 0 || q.Filter.TabFallback != "" {
-		tp, tpErr := c.items.CompilePolicy(visCtx, lib.ID, q.Filter.TabRules, q.Filter.TabFallback)
+		tp, tpErr := c.items.CompilePolicy(visCtx, rec.LibraryID, q.Filter.TabRules, q.Filter.TabFallback)
 		if tpErr != nil {
 			return nil, tpErr
 		}
@@ -2063,6 +2272,10 @@ func (c *KindCatalog) Search(ctx context.Context, lib core.Library, query string
 	localPage, err := c.items.Search(ctx, sq)
 	if err != nil {
 		return nil, err
+	}
+	if lib.Source == core.LibraryCollection {
+		source.Present, source.CardShape = lib.Present, lib.CardShape
+		return c.projectSearchHits(ctx, rec, source, query, q, localPage.Items, 0, nil)
 	}
 	combined := localPage.Items
 	var namedKey core.RatingKey
@@ -2169,7 +2382,7 @@ func (c *KindCatalog) SearchPeople(ctx context.Context, lib core.Library, query 
 	if c == nil || c.items == nil {
 		return nil, nil
 	}
-	rec, err := c.items.GetKindByLibrary(ctx, lib.ID)
+	rec, err := c.kindForLibrary(ctx, lib)
 	if err != nil {
 		return nil, err
 	}
@@ -2221,7 +2434,7 @@ func (c *KindCatalog) PersonByID(ctx context.Context, lib core.Library, personID
 	if c == nil || c.items == nil || !core.IsPluginPersonID(personID) {
 		return experience.PluginPersonMatch{}, false, nil
 	}
-	rec, err := c.items.GetKindByLibrary(ctx, lib.ID)
+	rec, err := c.kindForLibrary(ctx, lib)
 	if err != nil {
 		return experience.PluginPersonMatch{}, false, nil
 	}
@@ -2616,11 +2829,12 @@ func (c *KindCatalog) projectItems(ctx context.Context, rec pluginitems.KindReco
 	}
 
 	flatAlbum := flatPlayableAlbum(rec.Decl, lib.Present)
+	skipListCounts := experience.SkipPluginPlaylistCounts(ctx)
 	refs := make([]core.ItemRef, len(items))
 	var listRefs []core.ItemRef
 	for i, it := range items {
 		refs[i] = it.Ref
-		if level, _, ok := rec.Decl.Level(it.Level); ok && level.Members {
+		if level, _, ok := rec.Decl.Level(it.Level); !skipListCounts && ok && level.Members {
 			listRefs = append(listRefs, it.Ref)
 		}
 	}
@@ -2643,7 +2857,7 @@ func (c *KindCatalog) projectItems(ctx context.Context, rec pluginitems.KindReco
 		t := pluginitems.ProjectWithText(it, rec.Decl, lib.Present, resolveText, lib.CardShape)
 		t.LibraryID = lib.ID
 		scopeTitleMediaParents(&t, lib.ID)
-		if t.OrderedList {
+		if t.OrderedList && !skipListCounts {
 			t.ChildCount = memberCounts[it.Ref]
 		}
 		if len(rec.Decl.Levels) >= 2 && rec.Decl.HasChildLevels(it.Level) {
@@ -2905,33 +3119,36 @@ func buildSyntheticPartTitle(parent core.Title, part core.KindItemPart) (core.Ti
 		dur = time.Duration(part.DurationSec * float64(time.Second))
 	}
 	return core.Title{
-		Key:           partKey,
-		Type:          core.TypeEpisode,
-		LibraryID:     parent.LibraryID,
-		ItemIndex:     part.Index + 1,
-		PluginAddedAt: parent.PluginAddedAt,
-		LandscapeCard: parent.LandscapeCard,
-		DateDisplay:   parent.DateDisplay,
-		MBItemType:    "Audio",
-		ParentKey:     parent.Key,
-		ParentTitle:   parent.Title,
-		ShowKey:       parent.Key,
-		ShowTitle:     parent.Title,
-		ShowYear:      parent.Year,
-		Season:        1,
-		Episode:       part.Index + 1,
-		Title:         title,
-		SortTitle:     fmt.Sprintf("%05d %s", part.Index+1, strings.ToLower(title)),
-		Year:          parent.Year,
-		Released:      parent.Released,
-		Runtime:       dur,
-		Genres:        append([]string(nil), parent.Genres...),
-		PosterPath:    parent.PosterPath,
-		BackdropPath:  parent.BackdropPath,
-		MediaClass:    parent.MediaClass,
-		MediaRole:     core.MediaRolePart,
-		MediaParents:  parents,
-		MediaCredits:  append([]core.MediaCredit(nil), parent.MediaCredits...),
+		Key:               partKey,
+		Type:              core.TypeEpisode,
+		LibraryID:         parent.LibraryID,
+		ItemIndex:         part.Index + 1,
+		PluginAddedAt:     parent.PluginAddedAt,
+		LandscapeCard:     parent.LandscapeCard,
+		DateDisplay:       parent.DateDisplay,
+		MBItemType:        "Audio",
+		ParentKey:         parent.Key,
+		ParentTitle:       parent.Title,
+		ShowKey:           parent.Key,
+		ShowTitle:         parent.Title,
+		ShowYear:          parent.Year,
+		Season:            1,
+		Episode:           part.Index + 1,
+		Title:             title,
+		SortTitle:         fmt.Sprintf("%05d %s", part.Index+1, strings.ToLower(title)),
+		Year:              parent.Year,
+		Released:          parent.Released,
+		Runtime:           dur,
+		ContentRating:     parent.ContentRating,
+		EnforcementRating: parent.EnforcementRating,
+		Adult:             parent.Adult,
+		Genres:            append([]string(nil), parent.Genres...),
+		PosterPath:        parent.PosterPath,
+		BackdropPath:      parent.BackdropPath,
+		MediaClass:        parent.MediaClass,
+		MediaRole:         core.MediaRolePart,
+		MediaParents:      parents,
+		MediaCredits:      append([]core.MediaCredit(nil), parent.MediaCredits...),
 	}, true
 }
 
@@ -3282,6 +3499,16 @@ func levelMatchesQueryTypes(lv plugins.KindLevel, idx int, decl plugins.MediaKin
 		}
 	}
 	return false
+}
+
+// A collection can hold a pick from any level. Give browse and the viewer
+// policy the same level selection, including explicit client type exclusions.
+func browseLevelsForLibrary(decl plugins.MediaKindMeta, lib core.Library, q frontend.ItemQuery) (string, []string, bool, bool) {
+	if lib.Source != core.LibraryCollection {
+		return browseLevelsForQuery(decl, lib.Present, q)
+	}
+	levels, ok := searchLevelsForQuery(decl, lib.Present, q)
+	return "", levels, len(levels) == 0, ok
 }
 
 func browseLevelsForQuery(decl plugins.MediaKindMeta, present core.Presentations, q frontend.ItemQuery) (level string, levels []string, anyLevel bool, ok bool) {
@@ -3666,10 +3893,10 @@ func fillPluginTabDefaults(vt *frontend.ViewTab, sorts []string) {
 
 // Presentation implements experience.PluginPresentationLibraries.
 func (c *KindCatalog) Presentation(ctx context.Context, lib core.Library) (experience.PluginPresentation, bool) {
-	if c == nil || c.items == nil || lib.Source != core.LibraryPlugin {
+	if c == nil || c.items == nil || !lib.IsPluginBacked() {
 		return experience.PluginPresentation{}, false
 	}
-	rec, err := c.items.GetKindByLibrary(ctx, lib.ID)
+	rec, err := c.kindForLibrary(ctx, lib)
 	if err != nil {
 		return experience.PluginPresentation{}, false
 	}
@@ -3745,6 +3972,17 @@ func (c *KindCatalog) Presentation(ctx context.Context, lib core.Library) (exper
 			fillPluginTabDefaults(&vt, sorts)
 			tabs = append(tabs, vt)
 		}
+	}
+
+	if lib.Source == core.LibraryCollection {
+		tabs = slices.DeleteFunc(tabs, func(tab frontend.ViewTab) bool { return tab.Kind != "library" })
+		for i := range tabs {
+			tabs[i].Level = ""
+		}
+		if len(tabs) == 0 {
+			tabs = []frontend.ViewTab{{ID: "library", Label: "Library", Kind: "library"}}
+		}
+
 	}
 
 	fieldsByKey := make(map[string]plugins.KindField, len(decl.Fields))
@@ -3891,6 +4129,9 @@ func (c *KindCatalog) Presentation(ctx context.Context, lib core.Library) (exper
 		}
 	}
 
+	if lib.Source == core.LibraryCollection {
+		facets, hiddenFacets, shelves, tabShelves = nil, nil, nil, nil
+	}
 	return experience.PluginPresentation{
 		Media:        kindMedia,
 		Card:         lib.EffectiveCardShape(decl.Library.EffectiveCard()),
@@ -3960,7 +4201,7 @@ func (c *KindCatalog) FacetBucketsAtLevel(ctx context.Context, lib core.Library,
 	if c == nil || c.items == nil {
 		return []frontend.FacetBucket{}, nil
 	}
-	rec, err := c.items.GetKindByLibrary(ctx, lib.ID)
+	rec, err := c.kindForLibrary(ctx, lib)
 	if err != nil {
 		return nil, err
 	}
@@ -3997,7 +4238,7 @@ func (c *KindCatalog) FacetCollectionsAtLevel(ctx context.Context, lib core.Libr
 	if c == nil || c.items == nil {
 		return frontend.FacetCollectionPage{Items: []frontend.FacetCollection{}}, nil
 	}
-	rec, err := c.items.GetKindByLibrary(ctx, lib.ID)
+	rec, err := c.kindForLibrary(ctx, lib)
 	if err != nil {
 		return frontend.FacetCollectionPage{}, err
 	}
@@ -4061,7 +4302,7 @@ func (c *KindCatalog) FacetPeopleAtLevel(ctx context.Context, lib core.Library, 
 	if c == nil || c.items == nil {
 		return experience.PluginFacetPeoplePage{Items: []experience.PluginFacetPerson{}}, nil
 	}
-	rec, err := c.items.GetKindByLibrary(ctx, lib.ID)
+	rec, err := c.kindForLibrary(ctx, lib)
 	if err != nil {
 		return experience.PluginFacetPeoplePage{}, err
 	}

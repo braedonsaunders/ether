@@ -139,7 +139,7 @@ func (s *Service) runDue(ctx context.Context, maintenance bool, spacing time.Dur
 		}
 		if !row.builtin && row.owner > 0 && len(row.spec.Sources) == 1 && row.spec.Sources[0].Kind == "titles" && len(row.spec.Sources[0].Keys) == 0 {
 			if maintenance {
-				_, _ = s.db.ExecContext(ctx, `DELETE FROM collections_specs WHERE id=? AND builtin=0`, row.id)
+				_ = s.deleteRow(ctx, row.id)
 			}
 			continue
 		}

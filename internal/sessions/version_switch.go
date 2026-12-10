@@ -389,7 +389,7 @@ func (b *Broker) SwitchVersion(ctx context.Context, a frontend.SessionAccess, se
 		return frontend.PlayPlan{
 			DeliveryUnchanged: true,
 			ID:                sessionID, Media: publicMedia(current.Info), Decision: s.decision, ETag: etag,
-			VersionHandle: normHandle, ReleaseID: relID, ReleaseName: frontend.ReleaseDisplayName(current.Resolution.Release),
+			VersionHandle: normHandle, ReleaseID: relID, ReleaseName: frontend.PlayingReleaseName(current), SourceOrigin: frontend.PlayingSourceOrigin(current),
 			AutoSelectionReason: autoReason,
 		}, nil
 	}
@@ -405,11 +405,6 @@ func (b *Broker) SwitchVersion(ctx context.Context, a frontend.SessionAccess, se
 		if pinErr != nil {
 			return frontend.PlayPlan{}, pinErr
 		}
-	}
-
-	var releaseName string
-	if ps.Resolution != nil {
-		releaseName = frontend.ReleaseDisplayName(ps.Resolution.Release)
 	}
 
 	if !sameSource {
@@ -537,7 +532,8 @@ func (b *Broker) SwitchVersion(ctx context.Context, a frontend.SessionAccess, se
 		ETag:                  etag,
 		VersionHandle:         normHandle,
 		ReleaseID:             relID,
-		ReleaseName:           releaseName,
+		ReleaseName:           frontend.PlayingReleaseName(ps),
+		SourceOrigin:          frontend.PlayingSourceOrigin(ps),
 		OriginalOverClientCap: originalChoice,
 	}, nil
 }

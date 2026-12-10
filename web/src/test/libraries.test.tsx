@@ -381,6 +381,18 @@ describe("Libraries workspace", () => {
 
   it("creates a library from a collection through the From a collection step", async () => {
     const { fake } = renderApp("/libraries", { envMetadataKeys: ["tmdb", "tvdb"] });
+    await fake.fetch("/ether/api/collections", {
+      method: "POST",
+      body: JSON.stringify({
+        name: "Family picks",
+        mediaType: "mixed",
+        contentScope: ["all"],
+        sources: [{ kind: "catalog" }],
+        rules: [],
+        exclude: [],
+        limit: 0,
+      }),
+    });
     fireEvent.click(await screen.findByRole("button", { name: "New library" }, { timeout: 15000 }));
     fireEvent.click(
       await screen.findByRole("button", {
@@ -388,14 +400,14 @@ describe("Libraries workspace", () => {
         description: "Choose a collection",
       }),
     );
-    await new Promise((r) => setTimeout(r, 300));
 
     expect(await screen.findByText("New library from a collection")).toBeInTheDocument();
-    const mixed = await screen.findByRole("button", { name: /Recently Added/ });
+    const mixed = await screen.findByRole("button", { name: /Family picks/ });
     fireEvent.click(mixed);
     const kindGroup = screen.getByRole("radiogroup", { name: "What goes in it" });
     expect(within(kindGroup).getByRole("radio", { name: "Movies" })).toBeInTheDocument();
     expect(within(kindGroup).getByRole("radio", { name: "TV shows" })).toBeInTheDocument();
+    expect(within(kindGroup).getByRole("radio", { name: "Books" })).toBeInTheDocument();
 
     // Pick a movie-only collection; "What goes in it" narrows to the kind actually in it.
     const option = await screen.findByRole("button", { name: /Edge of Your Seat/ });

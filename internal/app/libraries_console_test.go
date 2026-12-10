@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontends/plex"
 	"github.com/braedonsaunders/ether/internal/plextv"
@@ -19,6 +20,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/libraries"
 	"github.com/braedonsaunders/ether/internal/pluginitems"
 	"github.com/braedonsaunders/ether/internal/plugins"
+	"github.com/braedonsaunders/ether/internal/plugins/adapters"
 )
 
 func TestLibrariesConsoleCRUDAndFilterBrowse(t *testing.T) {
@@ -171,6 +173,9 @@ func TestLibrariesConsoleCollectionSource(t *testing.T) {
 	if _, err := a.db.ExecContext(ctx, `DELETE FROM collections_members WHERE spec_id=31`); err != nil {
 		t.Fatal(err)
 	}
+	if empty := call("POST", "/", `{"name":"Empty movie library","collectionId":31,"mediaType":"movie"}`); empty.Code != 201 {
+		t.Fatalf("create from empty movie collection: %d %s", empty.Code, empty.Body)
+	}
 	if _, err := a.db.ExecContext(ctx, `DELETE FROM collections_specs WHERE id=31`); err != nil {
 		t.Fatal(err)
 	}
@@ -181,6 +186,184 @@ func TestLibrariesConsoleCollectionSource(t *testing.T) {
 	if w = call("POST", "/"+id, ""); w.Code != 200 {
 		t.Fatalf("deleted collection decorate %d %s", w.Code, w.Body)
 	}
+}
+
+func TestLibrariesConsolePluginCollectionSource(t *testing.T) {
+	a := setupTestApp(t, true)
+	ctx := t.Context()
+	decl := plugins.MediaKindMeta{
+		Key: "book", Label: "Books", Media: "book",
+		Library: plugins.KindLibraryDecl{Name: "Books"},
+		Levels:  []plugins.KindLevel{{Key: "book", Label: "Book", Playable: true}},
+		Fields:  []plugins.KindField{{Key: "contentRating", Type: "string", Label: "Rating", Indexed: true}},
+		Sync:    plugins.KindSyncDecl{Mode: plugins.KindSyncPush},
+	}
+	const plugin = "ether.collection-test"
+	root := t.TempDir()
+	if _, err := a.pluginsRT.kindCatalog.RegisterHostKind(ctx, adapters.HostKind{
+		PluginID: plugin, Kind: decl, Root: func() string { return root },
+		Resolve: func(context.Context, core.KindItem) ([]core.PlayableSource, error) {
+			return nil, core.ErrNotAvailable
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.pluginsRT.pluginitems.UpsertItems(ctx, plugin, decl.Key, []core.KindItem{
+		{ID: "picked", Level: "book", Title: "Listed Book", Playable: true, Fields: map[string]json.RawMessage{"contentRating": json.RawMessage(`"PG"`)}},
+		{ID: "other", Level: "book", Title: "Unlisted Book", Playable: true},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	kind := core.PluginMediaType(plugin, decl.Key)
+	spec, err := a.collections.CreateSpec(ctx, core.CollectionSpec{
+		Name: "Books to read", MediaType: string(kind),
+		Sources: []core.CollectionSource{{Kind: "titles", Keys: []string{
+			string(core.NewItemRef(plugin, decl.Key, "picked")),
+		}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := (&librariesConsole{app: a}).handler()
+	call := func(path, body string) *httptest.ResponseRecorder {
+		t.Helper()
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest(http.MethodPost, path, strings.NewReader(body)))
+		return w
+	}
+	registry := call("/collection-sources", "")
+	if registry.Code != 200 || !strings.Contains(registry.Body.String(), `"mediaTypes":["`+string(kind)+`"]`) {
+		t.Fatalf("collection sources %d %s", registry.Code, registry.Body)
+	}
+	created := call("/", `{"name":"Reading room","collectionId":`+spec.ID+`,"mediaType":"`+string(kind)+`"}`)
+	var lib libraryDTO
+	if created.Code != 201 || json.Unmarshal(created.Body.Bytes(), &lib) != nil || !lib.IsPluginBacked() {
+		t.Fatalf("create %d %s", created.Code, created.Body)
+	}
+	browse := call("/"+strconv.FormatInt(int64(lib.ID), 10)+"/items", "")
+	if browse.Code != 200 || !strings.Contains(browse.Body.String(), "Listed Book") || strings.Contains(browse.Body.String(), "Unlisted Book") {
+		t.Fatalf("collection browse %d %s", browse.Code, browse.Body)
+	}
+	if err := a.libraries.SetRules(ctx, lib.ID, nil, "hide"); err != nil {
+		t.Fatal(err)
+	}
+	hidden, err := a.libraries.Get(ctx, lib.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kc := a.pluginsRT.kindCatalog
+	browsePage, err := kc.Browse(ctx, hidden, frontend.ItemQuery{}, "", 10)
+	if err != nil || len(browsePage.Items) != 0 {
+		t.Fatalf("hidden collection browse = %+v, %v", browsePage, err)
+	}
+	hits, err := kc.Search(ctx, hidden, "Listed Book", frontend.ItemQuery{}, 10)
+	if err != nil || len(hits) != 0 {
+		t.Fatalf("hidden collection search = %+v, %v", hits, err)
+	}
+	parts, err := a.pluginsRT.pluginitems.SaveParts(ctx, core.NewItemRef(plugin, decl.Key, "picked"),
+		[]core.KindItemPart{{Name: "Part one"}, {Name: "Part two"}}, "fixture")
+	if err != nil || len(parts) != 2 {
+		t.Fatalf("part fixture: %+v, %v", parts, err)
+	}
+	pickedParts, err := a.collections.CreateSpec(ctx, core.CollectionSpec{
+		Name: "Picked parts", MediaType: string(kind),
+		Sources: []core.CollectionSource{{Kind: "titles", Keys: []string{parts[0].Key.String(), parts[1].Key.String()}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	built, _, err := a.collections.SavedBuild(ctx, pickedParts.ID)
+	if err != nil || len(built) != 2 || built[0].Key == built[1].Key ||
+		(built[0].Key != parts[0].Key && built[1].Key != parts[0].Key) ||
+		(built[0].Key != parts[1].Key && built[1].Key != parts[1].Key) {
+		t.Fatalf("saved parts = %+v, %v", built, err)
+	}
+
+	createdParts := call("/", `{"name":"Parts room","collectionId":`+pickedParts.ID+`,"mediaType":"`+string(kind)+`"}`)
+	var partsDTO libraryDTO
+	if createdParts.Code != 201 || json.Unmarshal(createdParts.Body.Bytes(), &partsDTO) != nil {
+		t.Fatalf("create parts library %d %s", createdParts.Code, createdParts.Body)
+	}
+	partsLib, err := a.libraries.Get(ctx, partsDTO.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if count, err := kc.Count(ctx, partsLib); err != nil || count != 2 {
+		t.Fatalf("parts-only count = %d, %v", count, err)
+	}
+	if rated, err := kc.HasRatedItems(ctx, partsLib, "PG"); err != nil || !rated {
+		t.Fatalf("parts-only rating presence = %v, %v", rated, err)
+	}
+	partsQuery := frontend.ItemQuery{Filter: core.Filter{TabFallback: "show"}}
+	if visible, err := kc.Browse(ctx, partsLib, partsQuery, "", 2); err != nil || len(visible.Items) != 2 {
+		t.Fatalf("visible tab parts = %+v, %v", visible, err)
+	}
+	descQuery := frontend.ItemQuery{Sort: core.SortTitle, Desc: true}
+	firstPart, err := kc.Browse(ctx, partsLib, descQuery, "", 1)
+	if err != nil || len(firstPart.Items) != 1 || firstPart.Items[0].Key != parts[1].Key || firstPart.NextCursor == "" {
+		t.Fatalf("first descending part = %+v, %v", firstPart, err)
+	}
+	descending, err := kc.Browse(ctx, partsLib, descQuery, firstPart.NextCursor, 1)
+	if err != nil || len(descending.Items) != 1 || descending.Items[0].Key != parts[0].Key {
+		t.Fatalf("part title seek = %+v, %v", descending, err)
+	}
+
+	partsQuery.Filter.TabFallback = "hide"
+	if hidden, err := kc.Browse(ctx, partsLib, partsQuery, "", 2); err != nil || len(hidden.Items) != 0 {
+		t.Fatalf("hidden tab parts = %+v, %v", hidden, err)
+	}
+
+	if _, err := a.pluginsRT.pluginitems.UpsertItems(ctx, plugin, decl.Key, []core.KindItem{
+		{ID: "hidden-parent", Title: "Hidden parent", Level: "book", Rating: 1, Playable: true},
+		{ID: "shown-parent", Title: "Shown parent", Level: "book", Rating: 9, Playable: true},
+		{ID: "ordinary-z", Title: "Zed", Level: "book", Rating: 9, Playable: true},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	keys := []string{string(core.NewItemRef(plugin, decl.Key, "ordinary-z"))}
+	for i, parent := range []string{"hidden-parent", "shown-parent"} {
+		batch := make([]core.KindItemPart, 20)
+		for n := range batch {
+			batch[n].Name = fmt.Sprintf("%s part %02d", []string{"Alpha", "Beta"}[i], n)
+		}
+		saved, err := a.pluginsRT.pluginitems.SaveParts(ctx, core.NewItemRef(plugin, decl.Key, parent), batch, "fixture")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, part := range saved {
+			keys = append(keys, part.Key.String())
+		}
+	}
+	combined, err := a.collections.CreateSpec(ctx, core.CollectionSpec{Name: "Mixed parts", MediaType: string(kind),
+		Sources: []core.CollectionSource{{Kind: "titles", Keys: keys}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var combinedDTO libraryDTO
+	got := call("/", `{"name":"Mixed part room","collectionId":`+combined.ID+`,"mediaType":"`+string(kind)+`"}`)
+	if got.Code != 201 || json.Unmarshal(got.Body.Bytes(), &combinedDTO) != nil {
+		t.Fatalf("create mixed parts %d %s", got.Code, got.Body)
+	}
+	combinedLib, err := a.libraries.Get(ctx, combinedDTO.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unfiltered, err := kc.Browse(ctx, combinedLib, frontend.ItemQuery{Sort: core.SortTitle}, "", 20)
+	if err != nil || len(unfiltered.Items) != 20 || unfiltered.Items[19].Title != "Alpha part 19" {
+		t.Fatalf("unfiltered first 20 parts = %+v, %v", unfiltered, err)
+	}
+	tab := frontend.ItemQuery{Sort: core.SortTitle, Filter: core.Filter{TabFallback: "hide", TabRules: []core.LibraryExclusion{{
+		MediaType: "mixed", Action: "show", Match: "all", Rules: []core.CollectionRule{{Field: "rating", Op: "gte", Value: json.RawMessage("9")}},
+	}}}}
+	visible, err := kc.Browse(ctx, combinedLib, tab, "", 20)
+	if err != nil || len(visible.Items) != 20 || visible.Items[0].Title != "Beta part 00" || visible.NextCursor == "" {
+		t.Fatalf("hidden first 20 parts = %+v, %v", visible, err)
+	}
+	last, err := kc.Browse(ctx, combinedLib, tab, visible.NextCursor, 20)
+	if err != nil || len(last.Items) != 1 || last.Items[0].Title != "Zed" {
+		t.Fatalf("mixed title order tail = %+v, %v", last, err)
+	}
+
 }
 
 func TestLibrariesConsolePluginItemMatchPinClear(t *testing.T) {

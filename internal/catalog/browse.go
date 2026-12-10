@@ -81,7 +81,7 @@ func (c *Catalog) Browse(ctx context.Context, q core.BrowseQuery) (core.Page, er
 		ctx = context.WithValue(ctx, listDisplayFactsKey{}, true)
 		bkey += "|list-display"
 	}
-	cacheable := !filterHasViewerState(q.Filter) && q.Filter.CollectionMembers == 0
+	cacheable := !filterHasViewerState(q.Filter) && q.Filter.CollectionMembers == 0 && !c.hasLiveCollectionLabels(q.Filter)
 	// An export page holds partial titles (ListRows) and is read once per
 	// export: it neither serves from nor fills the page cache.
 	listRows := q.ListRows != nil && q.Sort == core.SortKey
@@ -791,15 +791,27 @@ func (c *Catalog) browseWhereTier(f core.Filter, membershipOnly bool, tier brows
 	arrSource := arrLibrarySource(f)
 	localSource := localLibrarySource(f)
 	owned := arrSource != "" || localSource != ""
+	child := f.Type == core.TypeEpisode || f.Type == core.TypeSeason
 	if arrSource != "" {
 		downloaded := c.arrKeysCondition("t.key", c.arrBrowseKeys(f))
-		if f.IncludeKeys != nil {
+		switch {
+		case child:
+			downloaded = c.arrStoredChildCondition("t", f, f.Type)
+		case f.IncludeKeys != nil:
 			downloaded = "EXISTS (SELECT 1 FROM arr_downloaded_titles d WHERE d.source_id=? AND d.kind=t.type AND d.key=t.key)"
 		}
 		conds = append(conds, downloaded, "t.adult=0")
 		args = append(args, arrSource)
 	} else if localSource != "" {
 		conds = append(conds, "t.adult=0")
+		if child {
+			matched, values, ok := c.localStoredChildCondition("t", f, f.Type)
+			if !ok {
+				matched = "1=0"
+			}
+			conds = append(conds, matched)
+			args = append(args, values...)
+		}
 	} else if !membershipOnly {
 		if tier != browseMirrored && cfg.ShowUpcomingMovies && f.RuleVisibility == "" && (f.Type == "" || f.Type == core.TypeMovie) {
 			upcoming := "t.type='movie' AND t.release_known=1 AND t.released_ts>? AND ((?<=0 AND ?<=0) OR (?>0 AND t.popularity>=?) OR (?>0 AND t.vote_count>=?))"
@@ -948,7 +960,7 @@ func (c *Catalog) browseWhereTier(f core.Filter, membershipOnly bool, tier brows
 		conds = append(conds, "(t.manual_type='' OR t.manual_library=?)")
 		args = append(args, f.ManualLibraryID)
 	}
-	if hasRestrictedCatalogueSources(f.CatalogueSources) && !(owned && (f.Type == core.TypeEpisode || f.Type == core.TypeSeason)) {
+	if hasRestrictedCatalogueSources(f.CatalogueSources) && !(owned && child) {
 		marks := make([]string, len(f.CatalogueSources))
 		for i, id := range f.CatalogueSources {
 			marks[i] = "?"
@@ -1003,11 +1015,11 @@ func (c *Catalog) browseWhereTier(f core.Filter, membershipOnly bool, tier brows
 		conds = append(conds, cond)
 		args = append(args, a...)
 	}
-	switch f.Type {
-	case core.TypeMovie, core.TypeShow:
+	switch {
+	case f.Type == core.TypeMovie || f.Type == core.TypeShow || (membershipOnly && owned && child):
 		conds = append(conds, "t.type=?")
 		args = append(args, string(f.Type))
-	case "":
+	case f.Type == "":
 		conds = append(conds, "t.type IN ('movie','show')")
 	default:
 		return "", nil, fmt.Errorf("catalog: browse: unsupported type %q", f.Type)
@@ -1225,24 +1237,13 @@ func (c *Catalog) browseWhereTier(f core.Filter, membershipOnly bool, tier brows
 			conds = append(conds, "0=1")
 		}
 	}
-	if len(f.IncludeCollectionNames) > 0 {
-		folded := make([]string, len(f.IncludeCollectionNames))
-		for i, v := range f.IncludeCollectionNames {
-			folded[i] = strings.ToLower(strings.TrimSpace(v))
-		}
-		pred, fArgs := store.FoldInSQL(d, "t.collection_name", folded)
-		conds = append(conds, "(t.collection_name='' OR "+pred+")")
-		args = append(args, fArgs...)
+	keySQL := ""
+	if c.ownerCollectionLabels {
+		keySQL = "CASE WHEN t.show_key<>0 THEN t.show_key ELSE t.key END"
 	}
-	if len(f.ExcludeCollectionNames) > 0 {
-		folded := make([]string, len(f.ExcludeCollectionNames))
-		for i, v := range f.ExcludeCollectionNames {
-			folded[i] = strings.ToLower(strings.TrimSpace(v))
-		}
-		pred, fArgs := store.FoldInSQL(d, "t.collection_name", folded)
-		conds = append(conds, "(t.collection_name='' OR NOT ("+pred+"))")
-		args = append(args, fArgs...)
-	}
+	labelConds, labelArgs := c.collectionLabelConds(f, "t.collection_name", keySQL)
+	conds = append(conds, labelConds...)
+	args = append(args, labelArgs...)
 	if f.Collection > 0 && len(f.Collections) == 0 {
 		conds = append(conds, "t.collection_id=?")
 		args = append(args, f.Collection)
@@ -1611,7 +1612,7 @@ func (c *Catalog) FacetFilter(ctx context.Context, f core.Filter, facet string) 
 	minBucket := c.minuteBucket()
 	fkey := c.facetCacheKey(f, facet)
 	// Viewer state can change independently of the catalogue generation.
-	cacheable := !filterHasViewerState(f)
+	cacheable := !filterHasViewerState(f) && !c.hasLiveCollectionLabels(f)
 	var ent cachedFacet
 	var cached bool
 	if cacheable {
@@ -1809,7 +1810,7 @@ func (c *Catalog) countFacet(ctx context.Context, f core.Filter, facet string) (
 	if out == nil {
 		out = []core.FacetValue{}
 	}
-	if filterHasViewerState(f) {
+	if filterHasViewerState(f) || c.hasLiveCollectionLabels(f) {
 		return out, nil
 	}
 	// Stamped with the generation it started at, as countBrowse does: a

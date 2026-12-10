@@ -74,7 +74,9 @@ func restorePersonalIndex(context.Context, *sql.Tx) (func(context.Context, *sql.
 			_, err := tx.ExecContext(ctx, personalEntriesBackfill())
 			return err
 		case version < 6:
-			return rebuildPersonalRankData(ctx, tx, store.RestoreDialect(ctx))
+			return RebuildPersonalRanks(ctx, tx, store.RestoreDialect(ctx))
+		case version < personalFilterSchemaVersion:
+			return backfillPersonalRankFilters(ctx, tx, store.RestoreDialect(ctx))
 		default:
 			// The newer dump already includes both index generations.
 			return nil

@@ -22,7 +22,7 @@ func TestPublishedMatrixMatchesTheUserGuide(t *testing.T) {
 			t.Fatalf("%s: %v", tag, err)
 		}
 	}
-	for _, tag := range []string{"v0.4.0", "v0.10.0", "v1.0.0"} {
+	for _, tag := range []string{"v0.4.0", "v0.4.0-beta.1", "v0.10.0", "v1.0.0"} {
 		err := evaluate(tag, doc, guide)
 		if err == nil || !strings.Contains(err.Error(), "recertified_for") {
 			t.Fatalf("%s: %v", tag, err)

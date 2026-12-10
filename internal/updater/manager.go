@@ -796,6 +796,9 @@ func (m *Manager) advance(ctx context.Context, now time.Time) {
 		m.state = StateApplying
 		staged := m.staged
 		m.mu.Unlock()
+		if pl.early && cfg.Channel == ChannelBeta && m.playbackResumed() {
+			return
+		}
 		m.apply(now, upd, staged)
 		return
 	}
@@ -806,7 +809,7 @@ func (m *Manager) advance(ctx context.Context, now time.Time) {
 type installPlan struct {
 	// open: inside the maintenance window, or the owner asked.
 	open bool
-	// early: a critical release may install outside the window once quiet.
+	// early: the Beta channel and critical releases can install once quiet.
 	early bool
 	// quiet is how long the server must have been idle.
 	quiet time.Duration
@@ -814,18 +817,31 @@ type installPlan struct {
 
 func (m *Manager) planLocked(now time.Time, cfg config.Updates, upd *Update) installPlan {
 	p := installPlan{quiet: m.opts.QuietPeriod}
-	p.open = m.requested || inWindow(now.In(m.opts.Location), cfg)
-	switch {
-	case p.open:
-	case upd.Manifest.Critical:
-		p.early = true
-	}
+	beta := cfg.Channel == ChannelBeta
+	p.open = m.requested || (!beta && inWindow(now.In(m.opts.Location), cfg))
+	p.early = !p.open && (beta || upd.Manifest.Critical)
 	return p
 }
 
 // quietForLocked reports whether nothing has played for d.
 func (m *Manager) quietForLocked(now time.Time, d time.Duration) bool {
 	return m.lastActive == 0 && !m.idleSince.IsZero() && now.Sub(m.idleSince) >= d
+}
+
+// playbackResumed samples playback again after a download or lease acquisition
+// could have outlasted the session count observed at the start of this step.
+func (m *Manager) playbackResumed() bool {
+	if m.opts.ActiveSessions == nil {
+		return false
+	}
+	active := m.opts.ActiveSessions()
+	if active == 0 {
+		return false
+	}
+	m.mu.Lock()
+	m.lastActive, m.idleSince, m.state = active, time.Time{}, StateWaitingIdle
+	m.mu.Unlock()
+	return true
 }
 
 // needsRecheckLocked holds an automatic install until the feed has been
@@ -998,9 +1014,8 @@ func (m *Manager) advanceCoordinated(ctx context.Context, now time.Time, cfg con
 	m.mu.Lock()
 	pl := m.planLocked(now, cfg, upd)
 	inWin := pl.open
-	// Outside the window a critical release installs only once the
-	// node has been quiet. It never
-	// drains or interrupts anyone in the daytime.
+	// Beta and critical updates outside the regular schedule wait until
+	// the node has been quiet before taking the lease.
 	early := !inWin && pl.early
 	quiet := m.quietForLocked(now, pl.quiet)
 	confirmed := m.confirmed
@@ -1070,8 +1085,12 @@ func (m *Manager) advanceCoordinated(ctx context.Context, now time.Time, cfg con
 			"version", upd.Version(), "activeSessions", active, "maxDrain", maxDrain(cfg))
 		c.SetDraining(true)
 	}
+	if early && cfg.Channel == ChannelBeta && m.playbackResumed() {
+		m.stopDrain(ctx)
+		return
+	}
 	if early && active > 0 {
-		// Someone started watching: outside the window wait for quiet again.
+		// Someone started watching: wait for quiet again.
 		m.stopDrain(ctx)
 		m.mu.Lock()
 		m.state = StateWaitingIdle

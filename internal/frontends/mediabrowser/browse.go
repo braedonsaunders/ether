@@ -780,8 +780,14 @@ func (i *instance) browseRoutes() error {
 			dto["EnableMediaSourceDisplay"] = false
 		}
 		if !mbIsBookItem(d.Title) && (len(d.Versions) > 0 || d.Title.Type == "movie" || d.Title.Type == "episode") {
-			if sources := i.detailSources(r, v, token, d, key, releaseID); sources != nil {
-				i.completeDetailSources(r, dto, d, sources)
+			sources := i.detailSources(r, v, token, d, key, releaseID)
+			sourceDetail := d
+			if sources == nil && versionID != "" && i.protocol == "jellyfin" {
+				sources = []any{i.selectedVersionSource(r, v, d.Title, key, versionID, releaseID)}
+				sourceDetail.Tracks = nil
+			}
+			if sources != nil {
+				i.completeDetailSources(r, dto, sourceDetail, sources)
 				dto["MediaSources"] = sources
 				if i.protocol == "jellyfin" {
 					dto["EnableMediaSourceDisplay"] = len(sources) > 1
@@ -1203,7 +1209,6 @@ func (i *instance) pageWithExtra(w http.ResponseWriter, r *http.Request, v *fron
 	}
 	items := make([]any, 0, len(page.Items))
 	r = i.withLibraryCardArtwork(r, v, "")
-	images := i.gridListImages(r, page.Items)
 	i.prefetchParentArtwork(r, page.Items)
 	ratingFacts := i.pageRatingFacts(r, v, page.Items)
 	paths := i.virtualPaths(r, v, keys)
@@ -1215,9 +1220,26 @@ func (i *instance) pageWithExtra(w http.ResponseWriter, r *http.Request, v *fron
 	}
 	i.primeTitleLibraries(r, v, page.Items)
 	i.prefetchGenreItems(r, v, page.Items)
+	var rankedEditions map[frontend.RatingKey][]jellyfinEdition
+	if len(rankedRowRanks(r)) > 0 {
+		rankedEditions = make(map[frontend.RatingKey][]jellyfinEdition, len(page.Items))
+		for _, title := range page.Items {
+			if mbIsBookItem(title) {
+				continue
+			}
+			editions := i.jellyfinEditions(r, v, title)
+			rankedEditions[title.Key] = editions
+			if len(editions) > 1 {
+				// This list expands one title into several cards. Its title
+				// positions can no longer label the rendered cards.
+				r = r.WithContext(context.WithValue(r.Context(), rankedRowKey{}, map[frontend.RatingKey]int(nil)))
+			}
+		}
+	}
+	images := i.gridListImages(r, page.Items)
 	for _, title := range page.Items {
-		var editions []jellyfinEdition
-		if !mbIsBookItem(title) {
+		editions := rankedEditions[title.Key]
+		if rankedEditions == nil && !mbIsBookItem(title) {
 			editions = i.jellyfinEditions(r, v, title)
 		}
 		if len(editions) > 1 {

@@ -330,6 +330,10 @@ func (a *App) discoverArrLocalRoots(ctx context.Context, row config.ArrIntegrati
 		return disc, err
 	}
 	if svc := a.localMediaService(); svc != nil {
+		existing, err := svc.ListRoots(ctx, 0)
+		if err != nil {
+			return disc, err
+		}
 		// Create parent roots before any nested child mappings.
 		ordered := append([]ArrPathMapping(nil), disc.Mappings...)
 		sort.Slice(ordered, func(i, j int) bool {
@@ -342,6 +346,20 @@ func (a *App) discoverArrLocalRoots(ctx context.Context, row config.ArrIntegrati
 		for _, m := range ordered {
 			if err := a.ensureArrLocalRoot(ctx, svc, row, m); err != nil && a.log != nil {
 				a.log.Warn("could not add the Arr folder as a local folder", "connection", row.ID, "folder", m.EtherRoot, "err", err)
+			}
+		}
+		// Existing roots (including those imported from the old plugin)
+		// may have scanned before this Arr snapshot or mapping was ready.
+		// New roots are kicked by ensureArrLocalRoot.
+		if len(disc.Mappings) > 0 && len(existing) > 0 {
+			runner := a.localRunner()
+			for _, root := range existing {
+				for _, m := range disc.Mappings {
+					if folderCovers(root.Path, m.EtherRoot) || folderCovers(m.EtherRoot, root.Path) {
+						runner.Kick(fmt.Sprint(root.ID))
+						break
+					}
+				}
 			}
 		}
 	}

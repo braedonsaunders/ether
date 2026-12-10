@@ -31,6 +31,7 @@ import {
 } from "../../lib/format";
 import {
   channelLabel,
+  playbackOriginLabel,
   decisionLabel as liveDecisionLabel,
   type NowPlaying as Stream,
 } from "../../lib/health";
@@ -107,6 +108,15 @@ function levelTag(level: TimelineLevel): string {
 }
 
 function timelineMessage(entry: TimelineEntry) {
+  if (entry.kind === "request" && entry.message === "Playback requested") {
+    return t("Playback requested");
+  }
+  if (entry.kind === "error" && entry.message === "Playback failed") {
+    return t("Playback failed");
+  }
+  if (entry.kind === "media_request") {
+    return t("Media request");
+  }
   if (entry.kind === "version_copy") {
     return t("Picked copy unavailable; playing another copy of the same version");
   }
@@ -236,7 +246,7 @@ function TimelinePanel({
   }
 
   const hasFailure = Boolean(tl.failed || play?.failed || tl.error || play?.error);
-  const failureCause = tl.error || play?.error || (hasFailure ? failedReason("") : "");
+  const failureCause = hasFailure ? failedReason(tl.error || play?.error || "") : "";
   const entries = tl.entries ?? [];
   const visibleEntries = entries.filter(
     (entry) =>
@@ -431,8 +441,8 @@ export function PlayDrawer({
   const remote = live ? live.remote : Boolean(p?.remote);
   const ip = live?.ip || p?.ip || "";
   const networkReason = networkReasonLabel(live?.networkReason || p?.networkReason);
-  const origin = live?.origin || p?.origin || "";
-  const release = live?.release || p?.release || "";
+  const origin = live?.origin ?? p?.origin ?? "";
+  const release = live?.release ?? p?.release ?? "";
   const fallback = live?.qualityFallback || p?.qualityFallback;
   const bytes = Math.max(live?.bytesServed ?? 0, p?.bytes ?? 0);
   const switches = Math.max(live?.failovers ?? 0, p?.switches ?? p?.failovers ?? 0);
@@ -777,7 +787,7 @@ export function PlayDrawer({
               </Detail>
               <Detail label={t("Source switches")}>{String(switches)}</Detail>
               <Detail label={t("Source")}>
-                {origin || DASH}
+                {playbackOriginLabel(origin) || DASH}
                 {release ? (
                   <span className="block break-all font-mono text-xs text-fg-muted">{release}</span>
                 ) : null}
@@ -820,7 +830,7 @@ export function PlayDrawer({
               ) : null}
               {p?.error && !p.failed ? (
                 <Detail label={t("Error")}>
-                  <span className="text-danger">{p.error}</span>
+                  <span className="text-danger">{failedReason(p.error)}</span>
                 </Detail>
               ) : null}
             </dl>

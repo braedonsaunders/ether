@@ -15,13 +15,16 @@ const personalRankWatch = "local_personal_rank_watch"
 // follow a viewer's rows when they are deleted or moved to another viewer.
 // The purge only clears any zero-total leftovers; a merge needs no work.
 func init() {
-	store.RegisterViewerPurge("localmedia", []string{personalRankWatch}, func(ctx context.Context, tx *sql.Tx, viewerID int64) error {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM `+personalRankWatch+` WHERE user_id=?`, viewerID); err != nil {
-			return fmt.Errorf("purge %s: %w", personalRankWatch, err)
+	store.RegisterViewerPurge("localmedia", []string{personalRankWatch, personalRankFavorite}, func(ctx context.Context, tx *sql.Tx, viewerID int64) error {
+		for _, table := range []string{personalRankWatch, personalRankFavorite} {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE user_id=? AND total=0`, viewerID); err != nil {
+				return fmt.Errorf("purge %s: %w", table, err)
+			}
 		}
+
 		return nil
 	})
-	store.RegisterViewerMerge("localmedia", []string{personalRankWatch}, func(context.Context, *sql.Tx, int64, int64) error { return nil })
+	store.RegisterViewerMerge("localmedia", []string{personalRankWatch, personalRankFavorite}, func(context.Context, *sql.Tx, int64, int64) error { return nil })
 }
 
 var (
@@ -63,17 +66,12 @@ func personalRankWatchPath(row string, delta int) string {
 
 func personalRankWatchState(dialect store.Dialect, row string, delta int) string {
 	key := row + ".rating_key"
-	base := int64(core.LocalKey(0))
-	folder := int64(core.LocalFolderKey(1) - 1)
-	kind := fmt.Sprintf("CASE WHEN %s>%d THEN 0 ELSE 1 END", key, folder)
-	entry := fmt.Sprintf("%s-CASE WHEN %s>%d THEN %d ELSE %d END", key, key, folder, folder, base)
-	const cols = "library_id,scope,kind,coverage,ordering"
+	kind, entry := personalRankEntryFromKey(key)
 	lock := personalRankWatchLocks(dialect, key)
 	if dialect == store.Postgres {
-		lock += fmt.Sprintf(`UPDATE local_personal_rank_counts c SET total=c.total
-			WHERE c.prefix='' AND EXISTS(SELECT 1 FROM local_personal_rank_rows r
-				WHERE %s AND r.kind=(%s) AND r.entry_id=(%s));`, personalRankGroup("c", "r"), kind, entry)
+		lock += personalRankLockEntry(kind, entry)
 	}
+
 	maintain := lock + personalRankWatchDelta(fmt.Sprintf(`
 		SELECT r.library_id,r.scope,r.kind,r.coverage,r.ordering,r.sort_key,%[1]s.user_id
 		FROM local_personal_rank_rows r WHERE r.kind=(%[2]s) AND r.entry_id=(%[3]s) AND r.ordering<>2`, row, kind, entry), delta)
@@ -81,12 +79,28 @@ func personalRankWatchState(dialect store.Dialect, row string, delta int) string
 		return maintain
 	}
 	return maintain + fmt.Sprintf(`DELETE FROM local_personal_rank_watch WHERE user_id=%s.user_id AND total=0
-			AND (%s) IN (SELECT %s FROM local_personal_rank_rows WHERE kind=(%s) AND entry_id=(%s));`, row, cols, cols, kind, entry)
+			AND (%s) IN (SELECT %s FROM local_personal_rank_rows WHERE kind=(%s) AND entry_id=(%s));`, row, rankGroupColumns, rankGroupColumns, kind, entry)
+}
+
+func personalRankEntryFromKey(key string) (kind, entry string) {
+	kind = fmt.Sprintf("CASE WHEN (%s)>%d THEN 0 ELSE 1 END", key, rankFolderBase)
+	entry = fmt.Sprintf("(%s)-CASE WHEN (%s)>%d THEN %d ELSE %d END", key, key, rankFolderBase, rankFolderBase, rankVideoBase)
+	return
+}
+
+func personalRankLockEntry(kind, entry string) string {
+	return fmt.Sprintf(`UPDATE local_personal_rank_counts c SET total=c.total
+		WHERE c.prefix='' AND EXISTS(SELECT 1 FROM local_personal_rank_rows r
+			WHERE %s AND r.kind=(%s) AND r.entry_id=(%s));`, personalRankGroup("c", "r"), kind, entry)
 }
 
 func personalRankWatchDelta(seed string, delta int) string {
+	return personalRankMembershipDelta(personalRankWatch, seed, delta)
+}
+
+func personalRankMembershipDelta(table, seed string, delta int) string {
 	return fmt.Sprintf(`
-	INSERT INTO local_personal_rank_watch(library_id,scope,kind,coverage,ordering,prefix,user_id,total)
+	INSERT INTO %[4]s(library_id,scope,kind,coverage,ordering,prefix,user_id,total)
 	WITH RECURSIVE path(library_id,scope,kind,coverage,ordering,sort_key,user_id,prefix) AS (
 		SELECT t.*,CAST('' AS TEXT) FROM (%[1]s) t
 		UNION ALL
@@ -96,8 +110,8 @@ func personalRankWatchDelta(seed string, delta int) string {
 	)
 	SELECT library_id,scope,kind,coverage,ordering,prefix,user_id,%[3]d FROM path WHERE 1=1
 	ON CONFLICT(library_id,scope,kind,coverage,ordering,prefix,user_id)
-	DO UPDATE SET total=local_personal_rank_watch.total+(%[3]d);
-	`, seed, personalRankGroup("p", "c"), delta)
+	DO UPDATE SET total=%[4]s.total+(%[3]d);
+	`, seed, personalRankGroup("p", "c"), delta, table)
 }
 
 func personalRankWatchTriggers(dialect store.Dialect) string {

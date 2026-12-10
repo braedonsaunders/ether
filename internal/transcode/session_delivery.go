@@ -137,7 +137,7 @@ func (s *Session) serveSegment(w http.ResponseWriter, r *http.Request, t, n int)
 			return
 		}
 		s.mu.Lock()
-		s.endFetchLocked(n)
+		s.endFetchLocked(t, n)
 		s.mu.Unlock()
 	}()
 	for {
@@ -164,7 +164,7 @@ func (s *Session) serveSegment(w http.ResponseWriter, r *http.Request, t, n int)
 		if stale && tracked {
 			// A newer seek owns the encoder. Drop this fetch so it cannot
 			// keep the playhead on the position the player left.
-			s.endFetchLocked(n)
+			s.endFetchLocked(t, n)
 			tracked = false
 		}
 		seekSegment := n
@@ -559,6 +559,13 @@ func (s *Session) beginFetchLocked(t, n int) {
 		s.inflight = map[int]int{}
 	}
 	s.inflight[n]++
+	if s.inflightTracks == nil {
+		s.inflightTracks = map[int]map[int]int{}
+	}
+	if s.inflightTracks[n] == nil {
+		s.inflightTracks[n] = map[int]int{}
+	}
+	s.inflightTracks[n][t]++
 	s.notePlayheadLocked(t, n)
 	if s.log != nil {
 		s.log.Info("segment fetch", "segment", n, "playhead", s.lastReq, "oldest", s.oldestFetchLocked())
@@ -567,7 +574,17 @@ func (s *Session) beginFetchLocked(t, n int) {
 
 // endFetchLocked drops a finished or abandoned GET and lets a waiting seek
 // take the playhead.
-func (s *Session) endFetchLocked(n int) {
+func (s *Session) endFetchLocked(t, n int) {
+	if tracks := s.inflightTracks[n]; tracks != nil {
+		if tracks[t] > 1 {
+			tracks[t]--
+		} else {
+			delete(tracks, t)
+		}
+		if len(tracks) == 0 {
+			delete(s.inflightTracks, n)
+		}
+	}
 	if s.inflight[n] > 1 {
 		s.inflight[n]--
 	} else {
@@ -583,8 +600,8 @@ func (s *Session) endFetchLocked(n int) {
 }
 
 // blockedSeekLocked reports that fetch n is where the player now is,
-// although the encoder-head rule would hold the playhead: no track has
-// published n, no older open fetch waits on the encoder, and n is past the
+// although the encoder-head rule would hold the playhead: a fetch waits
+// on its own track at n, no older open fetch waits on the encoder, and n is past the
 // playhead's restart window. A seek that lands inside a copy's lead is
 // served from disk and leaves the playhead behind; the first segment the
 // paused run has not written is then the one the player waits on. Holding
@@ -592,18 +609,35 @@ func (s *Session) endFetchLocked(n int) {
 // and the fetch never completes. An older fetch of published media is
 // delivery, not a wait: AVPlayer stops reading the body of the newest
 // segment once its forward buffer is full and already asks for the next one
-// (#778). A published head fetch (the client still on an earlier segment)
-// does not qualify, so it still cannot evict the playhead.
+// (#778). A head fetch whose segment is already published on the requested
+// track (the client still on an earlier segment) does not qualify, so it
+// still cannot evict the playhead.
 func (s *Session) blockedSeekLocked(n int) bool {
-	if n <= s.lastReq+s.restartLimit() || s.publishedAnyLocked(n) {
+	if n <= s.lastReq+s.restartLimit() || !s.fetchWaitsLocked(n) {
 		return false
 	}
 	for m, c := range s.inflight {
-		if c > 0 && m < n && !s.publishedAnyLocked(m) {
+		if c > 0 && m < n && s.fetchWaitsLocked(m) {
 			return false
 		}
 	}
 	return true
+}
+
+// fetchWaitsLocked distinguishes a request waiting on its own track from
+// delivery of media already on disk. Another DASH track being published must
+// not hide a missing video/audio segment or an older outstanding wait.
+func (s *Session) fetchWaitsLocked(n int) bool {
+	if tracks, ok := s.inflightTracks[n]; ok {
+		for t, count := range tracks {
+			if count > 0 && !s.segmentPublishedLocked(t, n) {
+				return true
+			}
+		}
+		return false
+	}
+	// Without track information, retain the conservative segment-level check.
+	return !s.publishedAnyLocked(n)
 }
 
 // publishedAnyLocked reports that some track has published segment n.

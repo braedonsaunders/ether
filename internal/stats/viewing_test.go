@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/events"
 	"github.com/braedonsaunders/ether/internal/playback"
 	"github.com/braedonsaunders/ether/internal/store"
 )
@@ -267,7 +268,41 @@ func TestStreamRefusalAppearsInActivityTimeline(t *testing.T) {
 		t.Fatalf("Activity rows=%+v, err=%v", rows, err)
 	}
 	timeline, err := svc.PlayTimeline(ctx, rows[0].ID)
-	if err != nil || !timeline.Failed || len(timeline.Entries) != 1 || timeline.Entries[0].Message != "Refused: "+reason {
+	if err != nil || !timeline.Failed || len(timeline.Entries) != 2 || timeline.Entries[1].Detail != reason {
 		t.Fatalf("Activity timeline=%+v, err=%v", timeline, err)
+	}
+}
+
+func TestAdmissionFailuresAppearInActivityWithoutAPlaybackSession(t *testing.T) {
+	db := store.OpenTest(t)
+	now := time.Date(2026, 12, 9, 22, 0, 0, 0, time.UTC)
+	ctx := t.Context()
+	svc := New(db, Options{Now: func() time.Time { return now }})
+	defer svc.Close(ctx)
+
+	bus := events.NewBus(events.BusOptions{Now: func() time.Time { return now }})
+	defer bus.Close()
+	sub := bus.Subscribe(events.SubscriptionOptions{Patterns: []string{events.EventPlaybackSessionFailed}})
+	title := &core.Title{Key: core.MovieKey(1), Title: "Test film"}
+	for _, protocol := range []core.Protocol{"plex", "vela", "jellyfin", "silo"} {
+		bus.PublishPlaybackAttemptFailure(ctx, "open", &core.User{ID: 7}, title.Key, title,
+			core.ClientCaps{ClientID: "tv", Protocol: protocol}, core.ErrSourceUnavailable, "", now.Add(-800*time.Millisecond))
+		select {
+		case ev := <-sub.C():
+			svc.ObservePlaybackFailure(ctx, ev)
+		default:
+			t.Fatalf("%s failure did not publish", protocol)
+		}
+	}
+	rows, err := svc.History(ctx, now.Add(-time.Minute), now.Add(time.Minute), 7, 10)
+	if err != nil || len(rows) != 4 {
+		t.Fatalf("Activity rows=%+v, err=%v", rows, err)
+	}
+	for _, row := range rows {
+		timeline, err := svc.PlayTimeline(ctx, row.ID)
+		if err != nil || !timeline.Failed || len(timeline.Entries) != 2 || timeline.Entries[1].OffsetMS != 800 ||
+			timeline.Error != "the media source is temporarily unavailable" || row.Key != int64(title.Key) || row.Bytes != 0 {
+			t.Fatalf("row=%+v, timeline=%+v, err=%v", row, timeline, err)
+		}
 	}
 }
