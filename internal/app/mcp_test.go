@@ -56,12 +56,12 @@ func TestMCPBuiltinToolsAndEndToEndWorkflow(t *testing.T) {
 	}
 	t.Cleanup(a.Close)
 
-	// 1. Verify all 56 built-in tools are registered in both the tool catalogue
+	// 1. Verify all 66 built-in tools are registered in both the tool catalogue
 	// and the descriptor registry (extend.KindTool). web_search and web_fetch
 	// are among them but stay invisible to MCP principals.
 	toolDescs := a.extendRT.registry.List(extend.KindTool)
-	if len(toolDescs) != 56 {
-		t.Fatalf("expected 56 extend.KindTool descriptors, got %d", len(toolDescs))
+	if len(toolDescs) != 66 {
+		t.Fatalf("expected 66 extend.KindTool descriptors, got %d", len(toolDescs))
 	}
 
 	owner := tools.Principal{IsOwner: true, Surface: "mcp", Scopes: []string{"full"}}
