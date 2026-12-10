@@ -118,6 +118,16 @@ func TestPrewarmTrailerDuringPlayback(t *testing.T) {
 	if h.m.Prewarm(context.Background(), owner, movie3, caps, core.PrewarmOptions{Reason: core.PrewarmDetail}) {
 		t.Fatal("detail warm ran during playback")
 	}
+	// Another viewer opening a title page still warms it: only the
+	// viewer's own playback holds a detail warm back.
+	if !h.m.Prewarm(context.Background(), friend, movie3, defaultCaps("f2"), core.PrewarmOptions{Reason: core.PrewarmDetail}) {
+		t.Fatal("another viewer's detail warm skipped while the owner plays")
+	}
+	waitWarm(t, h, friend.ID, "f2", movie3)
+	// Other speculative warm-ups still wait for the playback to end.
+	if h.m.Prewarm(context.Background(), friend, movie2, defaultCaps("f3"), core.PrewarmOptions{Reason: core.PrewarmBrowse}) {
+		t.Fatal("browse warm ran during another viewer's playback")
+	}
 	if !h.m.Prewarm(context.Background(), owner, movie2, caps, core.PrewarmOptions{Reason: core.PrewarmTrailer, DuringPlayback: true}) {
 		t.Fatal("trailer warm skipped during playback")
 	}
@@ -136,7 +146,7 @@ func TestPrewarmTrailerDuringPlayback(t *testing.T) {
 		h.engine.mu.Lock()
 		n := len(h.engine.prefetch)
 		h.engine.mu.Unlock()
-		if n >= 2 || time.Now().After(deadline) {
+		if n >= 3 || time.Now().After(deadline) {
 			break
 		}
 		time.Sleep(5 * time.Millisecond)
@@ -146,7 +156,10 @@ func TestPrewarmTrailerDuringPlayback(t *testing.T) {
 	h.engine.mu.Unlock()
 	var lengths []int64
 	for _, p := range prefetch {
-		lengths = append(lengths, p.Length)
+		// The friend's detail warm makes its own opening prefetch.
+		if p.Length == 48<<20 || p.Length == 64<<20 {
+			lengths = append(lengths, p.Length)
+		}
 	}
 	if len(lengths) != 2 || !((lengths[0] == 48<<20 && lengths[1] == 64<<20) || (lengths[0] == 64<<20 && lengths[1] == 48<<20)) {
 		t.Fatalf("prefetch lengths = %v, want 48MiB and 64MiB(clamped) in either order", lengths)

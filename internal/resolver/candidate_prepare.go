@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -427,6 +428,11 @@ func (s *Service) validateOne(ctx context.Context, rel core.Release) validation 
 				if s.releaseHealth != nil && protocolOf(rel) == core.ProtocolUsenet && playbackSearch(ctx) && s.releaseHealth.Observing() {
 					healthCtx, evidence = core.WithReleaseEvidence(healthCtx)
 				}
+				var staged *stagedCheck
+				if s.stagedHealthFor(ctx, rel, pinned) && !s.usenetBackingOff() {
+					staged = s.newStagedCheck(healthCtx, rel, v.nzb, verifyKeys, extraKeys, slices.Concat(healthKeys, searchHealthKeys), evidence)
+					healthCtx = core.WithStagedHealth(healthCtx, staged.request)
+				}
 				if s.usenetBackingOff() && protocolOf(rel) == core.ProtocolUsenet {
 					v.healthy, v.err = core.CheckReleaseHealth(healthCtx, s.health, rel.ID, v.nzb)
 					if v.healthy && v.err == nil && ctx.Value(speculativeHealthKey{}) == nil {
@@ -435,7 +441,9 @@ func (s *Service) validateOne(ctx context.Context, rel core.Release) validation 
 				} else {
 					v.healthy, v.healthCached, v.err = s.checkHealthCachedKeys(healthCtx, rel.ID, verifyKeys, v.nzb)
 				}
-				if evidence != nil && !v.healthCached {
+				// A staged check that passed its first stage reports once its
+				// background stage ends (stagedCheck.done).
+				if evidence != nil && !v.healthCached && !(staged.started() && v.healthy && v.err == nil) {
 					s.releaseHealth.Observe(healthCtx, rel, append(healthKeys, searchHealthKeys...), v.nzb, evidence, v.err, v.healthy, false, true)
 				}
 				cancelHealth()
@@ -468,6 +476,7 @@ type candidateCheck struct {
 	done             chan struct{}
 	cancel           context.CancelFunc
 	result           validation                       // immutable after done closes
+	finished         time.Time                        // when result was set; read only after done closes
 	retrySpeculative func(context.Context) validation // foreground may admit work speculation refused
 	shortLocalProbe  bool
 }
@@ -533,7 +542,13 @@ func (c *candidateChecks) start(ctx context.Context, s *Service, rel core.Releas
 		shortLocalProbe: rel.GrantedLocalFile() && core.IsBackgroundFileProbe(ctx),
 	}
 	c.all = append(c.all, f)
-	go func() { defer close(f.done); defer cancel(); defer stop(); f.result = s.validateOne(ctx, rel) }()
+	go func() {
+		defer close(f.done)
+		defer cancel()
+		defer stop()
+		f.result = s.validateOne(ctx, rel)
+		f.finished = time.Now()
+	}()
 	return f
 }
 

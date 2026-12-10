@@ -53,7 +53,28 @@ type searchPreparation struct {
 	hedge           *time.Timer // pumps again when a held-back grab may start
 	offerReady      func([]core.Release) bool
 	offerCount      int
+	// slotOffer names the release a cold version slot would play from the
+	// rows that have arrived, whatever its availability. Its health check
+	// runs while slower indexers finish; slotResults is the snapshot the
+	// check was started from, so Play fills the slot with the same release.
+	slotOffer   func([]core.Release) (core.Release, bool)
+	slotCheck   *candidateCheck
+	slotResults []core.Release
+	slotGaveUp  bool
+	// slotID is the release slotCheck (or the failed check slotGaveUp
+	// records) is for; offerID the release the slot offer names from the
+	// latest rows. Play starts only on a passed check of the current offer.
+	// When more rows move the offer to another release, that release gets
+	// its own check, at most maxSlotRechecks times per Resolve.
+	slotID       string
+	offerID      string
+	slotRechecks int
+	started      time.Time
 }
+
+// maxSlotRechecks bounds the extra early checks a picked version starts
+// when arriving rows change the release it would play.
+const maxSlotRechecks = 2
 
 // earlyCheckLimit caps speculative checks per Play. Four run at once; a
 // failed check frees its slot for the next arrived candidate, so a fast
@@ -75,26 +96,60 @@ func newSearchPreparation(ctx context.Context, s *Service, req core.ResolveReque
 	// The progressive search detaches from the caller's admission context.
 	// Keep cache-only preparation on that context so it cannot search live.
 	p := &searchPreparation{ctx: ctx, svc: s, req: req, search: search, profile: profile,
-		preferredID:     preferredID,
-		disabled:        core.CachedIndexerSearch(ctx) || pin != "" || req.PreferredOnly || (unboundSlot && !progressiveSlot) || usesPluginRanking(profile) || waitForLocal,
+		preferredID: preferredID,
+		// A viewer's Play of a picked version keeps the early start: only
+		// the picked release is ranked (arrived), so Play starts once an
+		// indexer has returned it and its check passes, instead of waiting
+		// for the slowest indexer. Other preferred-only lookups still want
+		// the complete search.
+		disabled: core.CachedIndexerSearch(ctx) || pin != "" || (req.PreferredOnly && !playbackSearch(ctx)) ||
+			(unboundSlot && !progressiveSlot) || usesPluginRanking(profile) || waitForLocal,
 		shareKey:        s.playShareKey(ctx, req, profile),
 		deferValidation: s.resolverCfg().OptimisticStart,
 		byID:            map[string]*candidateCheck{},
 		byIdentity:      map[string]*candidateCheck{},
 		identities:      map[string]bool{},
 		releases:        map[string]core.Release{},
-		seen:            map[string]bool{}}
+		seen:            map[string]bool{},
+		started:         time.Now()}
 	if progressiveSlot && !p.disabled {
 		minHeight := slot.placeholderHeight(profile)
-		p.offerReady = func(results []core.Release) bool {
+		// offerReady and slotOffer are asked about the same rows in turn
+		// (under p.mu): pick the version once per snapshot.
+		var memoRows []core.Release
+		var memoOffer core.ReleaseVariant
+		memoOK, memoSet := false, false
+		filled := func(results []core.Release) (core.ReleaseVariant, bool) {
+			if memoSet && len(results) == len(memoRows) && (len(results) == 0 || &results[0] == &memoRows[0]) {
+				return memoOffer, memoOK
+			}
 			// A cold placeholder has no release ID yet. Let the normal
 			// version picker fill that exact slot from the arrived rows,
 			// at the displayed resolution. Admission still checks health.
+			memoRows, memoOffer, memoOK, memoSet = results, core.ReleaseVariant{}, false, true
 			offers, err := s.versionSlotsWithResults(ctx, req, core.MaxVariants, true, results, true)
-			return err == nil && slices.ContainsFunc(offers, func(v core.ReleaseVariant) bool {
-				return v.ID == req.Prefer && v.Release.Info.Height >= minHeight &&
-					(v.Availability == core.VersionInstant || v.Availability == core.VersionCached)
+			if err != nil {
+				return core.ReleaseVariant{}, false
+			}
+			i := slices.IndexFunc(offers, func(v core.ReleaseVariant) bool {
+				return v.ID == req.Prefer && v.Release.ID != "" && v.Release.Info.Height >= minHeight
 			})
+			if i < 0 {
+				return core.ReleaseVariant{}, false
+			}
+			memoOffer, memoOK = offers[i], true
+			return offers[i], true
+		}
+		p.offerReady = func(results []core.Release) bool {
+			v, ok := filled(results)
+			return ok && (v.Availability == core.VersionInstant || v.Availability == core.VersionCached)
+		}
+		p.slotOffer = func(results []core.Release) (core.Release, bool) {
+			v, ok := filled(results)
+			if !ok || v.Availability == core.VersionUnavailable {
+				return core.Release{}, false
+			}
+			return v.Release, true
 		}
 	}
 	return p
@@ -404,15 +459,17 @@ func (p *searchPreparation) readyResultsAfter(window time.Duration) []core.Relea
 		return nil
 	}
 	if p.offerReady != nil {
-		if p.offerCount == len(p.all) {
-			return nil
+		// New rows can move the offer to another release: see where it
+		// points before handing Play a check started for an earlier one.
+		if p.offerCount != len(p.all) {
+			p.offerCount = len(p.all)
+			results := append([]core.Release(nil), p.all...)
+			if p.offerReady(results) {
+				return results
+			}
+			p.startSlotCheckLocked(results)
 		}
-		p.offerCount = len(p.all)
-		results := append([]core.Release(nil), p.all...)
-		if p.offerReady(results) {
-			return results
-		}
-		return nil
+		return p.slotCheckedLocked()
 	}
 	if len(p.ranked) > 1 {
 		p.ranked = p.svc.orderCandidates(p.ranked, p.req.Title, nil)
@@ -459,13 +516,26 @@ func (p *searchPreparation) readyResultsAfter(window time.Duration) []core.Relea
 				}
 				continue
 			}
-			if lead >= 0 && !p.svc.immediateCachedHedge(p.ranked[lead], c, margin) && (!equivalentHedge(p.ranked[lead], c, margin) || time.Since(p.first) < rankedSourceGrace) {
-				continue
+			capped := false
+			if lead >= 0 && !p.svc.immediateCachedHedge(p.ranked[lead], c, margin) {
+				over := false
+				if equivalentHedge(p.ranked[lead], c, margin) {
+					over, capped = p.leadGraceOverLocked(p.ranked[lead], c, f)
+				}
+				if !over {
+					continue
+				}
 			}
 			preference := p.svc.resolverCfg().SourcePreference
 			other := preference == PreferDebrid && protocolOf(c.rel) != core.ProtocolTorrent || preference == PreferUsenet && protocolOf(c.rel) != core.ProtocolUsenet
 			if other && time.Since(p.first) < rankedSourceGrace {
 				continue
+			}
+			if capped {
+				p.svc.log.Info("resolver: early hand-off of a healthy equivalent source",
+					"grace_ms", time.Since(p.first).Milliseconds(), "healthy_ms", time.Since(f.finished).Milliseconds(),
+					"cap_ms", p.svc.healthHedgeDelay(p.ranked[lead].rel).Milliseconds(),
+					"grace_full_ms", rankedSourceGrace.Milliseconds(), "score_gap", p.ranked[lead].rel.Score-c.rel.Score)
 			}
 			return append([]core.Release(nil), p.all...)
 		default:
@@ -476,6 +546,125 @@ func (p *searchPreparation) readyResultsAfter(window time.Duration) []core.Relea
 	}
 	return nil
 }
+
+// leadGraceOverLocked reports whether a healthy equivalent candidate c may
+// be handed off ahead of lead: once the grace from the first results has
+// passed, or, on a viewer's Auto Play, once c has been healthy for the
+// lead's hedge delay and is no worse in audio or HDR (earlyEquivalent).
+// capped is set when the hedge delay, not the grace, allowed it.
+func (p *searchPreparation) leadGraceOverLocked(lead, c candidate, check *candidateCheck) (over, capped bool) {
+	if time.Since(p.first) >= rankedSourceGrace {
+		return true, false
+	}
+	if !playbackSearch(p.ctx) || !core.IsAutoVersionSelector(p.req.Prefer) || p.preferredID != "" || p.req.PreferredOnly ||
+		check.finished.IsZero() || !earlyEquivalent(lead, c) {
+		return false, false
+	}
+	over = time.Since(check.finished) >= p.svc.healthHedgeDelay(lead.rel)
+	return over, over
+}
+
+// startSlotCheckLocked checks the release a cold version slot would play
+// from the arrived rows when it is not already known to be ready. A fresh
+// Usenet or torrent release is only "may need to fetch" until checked, so
+// without this a picked version waited for the slowest indexer even when a
+// fast one had already returned a healthy copy. The check is the one Auto's
+// candidates get; Play starts once it passes.
+//
+// A check already started stands while the offer names its release. When
+// arriving rows move the offer to another release, that one is checked
+// too, at most maxSlotRechecks times per Resolve.
+func (p *searchPreparation) startSlotCheckLocked(results []core.Release) {
+	if p.slotOffer == nil || p.closed ||
+		channelAvailabilityCheck(p.ctx) || core.PlaybackAudioSearch(p.ctx) != nil {
+		return
+	}
+	recheck := p.slotCheck != nil || p.slotGaveUp
+	if recheck && p.slotRechecks >= maxSlotRechecks {
+		// No check is left for another release. A check still running
+		// hands off only while the offer names its release.
+		if p.slotCheck == nil {
+			return
+		}
+	}
+	r, ok := p.slotOffer(results)
+	if !ok {
+		p.offerID = ""
+		return
+	}
+	p.offerID = r.ID
+	if recheck && r.ID == p.slotID {
+		// Already checking (or failed) the release the slot would play.
+		return
+	}
+	if recheck && p.slotRechecks >= maxSlotRechecks {
+		return
+	}
+	background := core.SpeculativeIndexerWork(p.ctx) || core.IsBackgroundCheck(p.ctx)
+	if r.OpensOnDemand() || (spendsGrab(r) && background && !core.SpeculativeGrabsAllowed(p.ctx)) {
+		return
+	}
+	if p.deferValidation {
+		// Optimistic start admits without a prior check, as for Auto.
+		p.slotResults = results
+		p.slotCheck = &candidateCheck{done: closedDone, result: validation{rel: r, healthy: true}}
+		p.slotID, p.slotGaveUp = r.ID, false
+		return
+	}
+	check := p.byID[r.ID]
+	if check == nil {
+		check = p.byIdentity[discoveryIdentity(r)]
+	}
+	if check == nil {
+		if recheck {
+			p.slotRechecks++
+			p.svc.logger().Info("slot recheck started",
+				"recheck", p.slotRechecks,
+				"since_resolve_ms", time.Since(p.started).Milliseconds(),
+			)
+		}
+		identity := discoveryIdentity(r)
+		p.identities[identity] = true
+		p.releases[r.ID] = r
+		check = p.checks.start(context.WithValue(p.ctx, speculativeHealthKey{}, true), p.svc, r)
+		if !core.IsBackgroundCheck(p.ctx) {
+			check.retrySpeculative = func(ctx context.Context) validation { return p.svc.validateOne(ctx, r) }
+		}
+		p.byID[r.ID] = check
+		p.byIdentity[identity] = check
+	}
+	p.slotCheck, p.slotResults = check, results
+	p.slotID, p.slotGaveUp = r.ID, false
+}
+
+// slotCheckedLocked hands Play the rows a passed slot check was started from,
+// when the check is for the release the slot offer currently names. A failed
+// check keeps the complete search, which may fill the slot with an
+// equivalent source, unless more rows move the offer to another release.
+func (p *searchPreparation) slotCheckedLocked() []core.Release {
+	if p.slotCheck == nil {
+		return nil
+	}
+	select {
+	case <-p.slotCheck.done:
+	default:
+		return nil
+	}
+	check, results := p.slotCheck, p.slotResults
+	if check.result.err != nil || !check.result.healthy {
+		p.slotCheck, p.slotResults = nil, nil
+		p.slotGaveUp = true
+		return nil
+	}
+	if p.slotID != p.offerID {
+		// The offer moved on and no check of its release could start.
+		return nil
+	}
+	p.slotCheck, p.slotResults = nil, nil
+	return results
+}
+
+var closedDone = func() chan struct{} { c := make(chan struct{}); close(c); return c }()
 
 // Keep the ranking grace for an unconfirmed language or an owner fallback.
 // An unknown torrent still gets time for its provider cache verdict to arrive.
@@ -540,7 +729,8 @@ func (p *searchPreparation) searchLive(ctx context.Context, indexer core.Streami
 	// failover), and so a cancelled leader never aborts a joined follower.
 	// Close still cancels and joins via bgCtx/bgWG.
 	parent := debrid.CarryVerdictWrites(p.svc.bgCtx, ctx)
-	searchCtx, cancel := context.WithCancel(core.CarrySearchGather(core.CarrySearchLog(core.CarrySearchCoverage(core.InheritIndexerPurpose(parent, ctx), ctx), ctx), ctx))
+	searchCtx, cancel := context.WithCancel(core.CarryOwnSourceRequests(core.CarrySearchGather(core.CarrySearchLog(core.CarrySearchCoverage(core.InheritIndexerPurpose(parent, ctx), ctx), ctx), ctx), ctx))
+	searchCtx, round := p.watchSources(searchCtx)
 	coverage := core.SearchCoverageFrom(ctx)
 	type answer struct {
 		releases []core.Release
@@ -573,20 +763,21 @@ func (p *searchPreparation) searchLive(ctx context.Context, indexer core.Streami
 		}
 		publishMu.Lock()
 		if e == nil && searchCtx.Err() == nil && !ls.isCanceled() {
-			incomplete := coverage.Incomplete()
+			incomplete, gapUntil := p.svc.searchCoverage(coverage, norm)
 			scope := ""
 			if incomplete && cutoff {
 				scope = p.shareKey
 			}
 			p.svc.publishSearchAnswer(ctx, ls, searchCacheEntry{
 				req: req, results: norm, private: core.PrivateHashesFrom(searchCtx).Hashes(),
-				incomplete: incomplete, incompleteScope: scope,
+				incomplete: incomplete, incompleteScope: scope, gapUntil: gapUntil,
 			})
 		}
 		finished = true
 		publishMu.Unlock()
 		p.svc.finishLiveSearch(ls, norm)
 		done <- answer{r, e}
+		p.noteSourceAnswers(searchCtx, round, req, norm, cutoff)
 	}()
 	ticker := time.NewTicker(25 * time.Millisecond)
 	defer ticker.Stop()
@@ -606,6 +797,9 @@ func (p *searchPreparation) searchLive(ctx context.Context, indexer core.Streami
 			if len(ready) == 0 {
 				ready = p.overdueResults(ctx)
 				why = "source discovery stopped waiting on slow indexers"
+			}
+			if len(ready) == 0 {
+				ready = p.unwaitedResults(ctx, round)
 			}
 			if len(ready) > 0 {
 				if ctx.Err() != nil {
@@ -644,7 +838,7 @@ func (p *searchPreparation) searchLive(ctx context.Context, indexer core.Streami
 // leader detaches without aborting followers that joined the same liveSearch.
 func (p *searchPreparation) searchShared(ctx context.Context, indexer core.Indexer, req core.SearchRequest, ls *liveSearch) ([]core.Release, error) {
 	parent := debrid.CarryVerdictWrites(p.svc.bgCtx, ctx)
-	searchCtx, cancel := context.WithCancel(core.CarrySearchGather(core.CarrySearchLog(core.CarrySearchCoverage(core.InheritIndexerPurpose(parent, ctx), ctx), ctx), ctx))
+	searchCtx, cancel := context.WithCancel(core.CarryOwnSourceRequests(core.CarrySearchGather(core.CarrySearchLog(core.CarrySearchCoverage(core.InheritIndexerPurpose(parent, ctx), ctx), ctx), ctx), ctx))
 	coverage := core.SearchCoverageFrom(ctx)
 	type answer struct {
 		releases []core.Release
@@ -670,9 +864,10 @@ func (p *searchPreparation) searchShared(ctx context.Context, indexer core.Index
 		var norm []core.Release
 		if e == nil && searchCtx.Err() == nil && !ls.isCanceled() {
 			norm = p.svc.normalizeSearchResults(req, r)
+			incomplete, gapUntil := p.svc.searchCoverage(coverage, norm)
 			p.svc.publishSearchAnswer(ctx, ls, searchCacheEntry{
 				req: req, results: norm, private: core.PrivateHashesFrom(searchCtx).Hashes(),
-				incomplete: coverage.Incomplete(),
+				incomplete: incomplete, gapUntil: gapUntil,
 			})
 		}
 		p.svc.finishLiveSearch(ls, norm)
@@ -787,12 +982,70 @@ func (refill searchRefill) wait(ctx context.Context, req core.SearchRequest, p *
 			} else {
 				ls.mu.Unlock()
 			}
-			if ready := p.readyResults(); len(ready) > 0 {
+			ready := p.readyResults()
+			if len(ready) == 0 {
+				// As in searchLive: past playStartDeadline, Play takes what
+				// the refill has streamed rather than waiting it out and
+				// then searching again.
+				ready = p.overdueResults(ctx)
+			}
+			if len(ready) > 0 {
 				p.live = ls
 				p.partial.Store(true)
 				return ready, false, nil
 			}
 		}
+	}
+}
+
+// feedFrom hands the early checks the rows a running fresh detail search
+// (refill) has found and finds, while Play's own search runs. Play does not
+// wait on it. The returned stop ends the feed and waits for it.
+func (p *searchPreparation) feedFrom(s *Service, refill searchRefill, req core.SearchRequest) (stop func()) {
+	p.mu.Lock()
+	disabled := p.disabled
+	p.mu.Unlock()
+	ls := refill.live
+	if disabled || ls == nil {
+		return func() {}
+	}
+	quit, exited := make(chan struct{}), make(chan struct{})
+	age := int64(0)
+	if started := ls.startedAt(); !started.IsZero() {
+		age = max(0, s.now().Sub(started).Milliseconds())
+	}
+	s.logger().Info("play feeding detail search rows", "detail_age_ms", age)
+	go func() {
+		defer close(exited)
+		var rev uint64
+		for {
+			ls.mu.Lock()
+			serves := (searchCacheEntry{req: ls.req}).serves(req)
+			var batch []core.Release
+			if serves && ls.rev != rev && len(ls.all) > 0 {
+				batch = append([]core.Release(nil), ls.all...)
+			}
+			rev = ls.rev
+			done, changed := ls.done, ls.changed
+			ls.mu.Unlock()
+			if len(batch) > 0 {
+				p.arrived(batch)
+			}
+			if done || !serves {
+				return
+			}
+			select {
+			case <-changed:
+			case <-quit:
+				return
+			case <-p.ctx.Done():
+				return
+			}
+		}
+	}()
+	return func() {
+		close(quit)
+		<-exited
 	}
 }
 
@@ -859,6 +1112,13 @@ func (p *searchPreparation) attach(cs []candidate) {
 			attachOne(&cs[i].fallbacks[j])
 		}
 	}
+}
+
+// firstArrival is when this Play's first search results arrived, or zero.
+func (p *searchPreparation) firstArrival() time.Time {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.first
 }
 
 func (p *searchPreparation) close() {

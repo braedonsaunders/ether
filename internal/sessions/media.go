@@ -546,10 +546,13 @@ func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id s
 			return "", leaseErr
 		}
 		request.InputLease = lease
+		// Local startup timing only; distributed requests keep their wire shape.
+		local := request
+		local.PlaybackStartedAt = ps.StartedAt
 		if owned, ok := b.deps.Transcoder.(core.OwnedTranscoder); ok && req.NoEncoderWait {
-			hs, _, err = owned.StartHLSOwned(ctx, request)
+			hs, _, err = owned.StartHLSOwned(ctx, local)
 		} else {
-			hs, err = b.deps.Transcoder.StartHLS(ctx, request)
+			hs, err = b.deps.Transcoder.StartHLS(ctx, local)
 		}
 	}
 

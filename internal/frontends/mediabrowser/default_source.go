@@ -52,6 +52,22 @@ func (i *instance) defaultMediaSource(r *http.Request, viewer *frontend.Viewer, 
 	return source
 }
 
+// warmCachedDetail repeats warmDetail (or warmVersion) for a detail page
+// served from the browse cache. The handler marked the page only when its
+// own conditions held (a movie or episode, not a book), and the cache key
+// covers the URL, credentials and device, so the same warm-up runs again.
+func (i *instance) warmCachedDetail(r *http.Request, w detailWarm) {
+	v, _, err := i.viewer(r)
+	if err != nil || v == nil {
+		return
+	}
+	if w.version != "" {
+		i.warmVersion(r, v, w.item, w.version, w.release)
+		return
+	}
+	i.warmDetail(r, v, w.item)
+}
+
 // warmDetail starts the broker's detail-page warm-up for a playable item.
 // The broker prefers this device's most recent playback declaration.
 func (i *instance) warmDetail(r *http.Request, viewer *frontend.Viewer, key frontend.RatingKey) {
@@ -67,5 +83,25 @@ func (i *instance) warmDetail(r *http.Request, viewer *frontend.Viewer, key fron
 	warmer.WarmDetail(i.identityContext(r), frontend.PlanRequest{
 		Viewer: viewer, Device: dev, Protocol: i.protocol, Item: key, Caps: capability.Client,
 		Intent: frontend.PlayIntent{ReadTracks: r.Method == http.MethodGet && fieldSet(r)["mediasources"]},
+	})
+}
+
+// warmVersion starts the source check of the version an item read names:
+// Jellyfin Web reads a picked version's item (its handle) right before it
+// plays it. The broker checks the handle again and makes no warm entry.
+func (i *instance) warmVersion(r *http.Request, viewer *frontend.Viewer, key frontend.RatingKey, handle, release string) {
+	warmer, ok := i.host.Sessions.(frontend.DetailWarmer)
+	if !ok || i.host.Capabilities == nil || viewer == nil || handle == "" || frontend.IsAutoVersionSelector(release) {
+		return
+	}
+	dev := device(r)
+	capability, err := i.host.Capabilities.Build(i.identityContext(r), frontend.CapabilityRequest{Viewer: viewer, Device: caps.DeviceInfo{Protocol: i.protocol, ClientID: dev.ID, Product: dev.Client, DeviceName: dev.DeviceName, Version: dev.Version}, UserAgent: r.UserAgent()})
+	if err != nil {
+		return
+	}
+	warmer.WarmDetail(i.identityContext(r), frontend.PlanRequest{
+		Version: handle, ResolvedRelease: release,
+		Viewer: viewer, Device: dev, Protocol: i.protocol, Item: key, Caps: capability.Client,
+		Intent: frontend.PlayIntent{ExactVersion: true, ReadTracks: r.Method == http.MethodGet && fieldSet(r)["mediasources"]},
 	})
 }

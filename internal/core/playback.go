@@ -44,6 +44,10 @@ type HLSRequest struct {
 	WaitForEncoder bool   `json:"-"`
 	EncoderViewer  string `json:"-"`
 
+	// PlaybackStartedAt is when the playback session behind this stream
+	// started, for local startup timing logs only.
+	PlaybackStartedAt time.Time `json:"-"`
+
 	// PMSDASH selects the single-video PMS manifest and five-second grid for Plex TV apps.
 	PMSDASH bool
 

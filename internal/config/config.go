@@ -353,6 +353,17 @@ type Usenet struct {
 	// response and anything cached still wait for the check; if the checked
 	// article differs from what was sent, the response is ended.
 	ServeArticlePrefix bool `json:"serveArticlePrefix,omitempty"`
+	// StagedHealth lets Play start after the first part of a release's
+	// health check (off by default). The opening articles, the BODY probes,
+	// the last article and a share of the spread sample are checked before
+	// Play; the rest of the same sample is checked in the background, and a
+	// release whose background check finds a missing article is marked
+	// damaged exactly as a failed check would be. When the check's trust
+	// (6 h) expired after a full pass, a smaller quick re-check gates Play
+	// and the full sample again runs in the background. Playback waits for
+	// the background verdict before a file can be played directly; a
+	// session Ether transcodes may switch to another release mid-play.
+	StagedHealth bool `json:"stagedHealth,omitempty"`
 }
 
 // Streaming parallelism defaults and bounds (Usenet.ReadAheadParallel,

@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"strconv"
 	"sync"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
@@ -37,6 +38,30 @@ var (
 	// warm-up or viewer detail share while playback budget remains.
 	errSpeculativeShare = errors.New("newznab: discovery share reached")
 )
+
+// searchGapError marks a search Ether refused without a request because
+// the indexer is out of daily quota or paused, for every caller, until a
+// known time. The fleet's answer lacks only what that indexer would have
+// said, and only until then (core.NoteSearchGap).
+type searchGapError struct {
+	until time.Time
+	err   error
+}
+
+func (e *searchGapError) Error() string { return e.err.Error() }
+func (e *searchGapError) Unwrap() error { return e.err }
+
+// noteSearchMiss records on ctx's coverage that an indexer's answer is
+// missing because of err: a gap when Ether refused the search without a
+// request until a known time, otherwise an incomplete search.
+func noteSearchMiss(ctx context.Context, err error) {
+	var gap *searchGapError
+	if errors.As(err, &gap) {
+		core.NoteSearchGap(ctx, gap.until)
+		return
+	}
+	core.NoteSearchIncomplete(ctx)
+}
 
 // reportedLimits reads the account's daily API request and NZB grab
 // limits from a response that carries newznab:apilimits (nZEDb,

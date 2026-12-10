@@ -1082,6 +1082,9 @@ func (s *Session) startRunWithDemandLocked(ctx context.Context, seg int, bigProb
 	// new run publishes its own end.
 	s.endSeg = -1
 	s.deliveredCount = 0
+	if s.firstFFmpegAt.IsZero() {
+		s.firstFFmpegAt = time.Now()
+	}
 	if s.info.Video() != nil {
 		runLog.Info("ffmpeg started", "segment", seg, "at", spec.Start, "track", r.track, "kind", spec.Decision.Kind,
 			"videoCopy", spec.Decision.VideoCopy, "audioCopy", spec.Decision.AudioCopy, "hw", r.hw)

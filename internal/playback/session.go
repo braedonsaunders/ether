@@ -248,8 +248,12 @@ type session struct {
 	mediaDeliveryReason string
 	redirect            redirectAttempt
 	offer               core.VersionOffer // concrete release originally offered for this session's logical slot
-	versionFallback     releasepolicy.VersionFallback
-	offlineOriginal     func(core.MediaInfo) bool
+	// pickedSlot (a string) is the explicit version slot the viewer picked
+	// when this session opened that slot's listed release exactly
+	// (core.WithPickedVersionSlot); "" otherwise.
+	pickedSlot      atomic.Value
+	versionFallback releasepolicy.VersionFallback
+	offlineOriginal func(core.MediaInfo) bool
 	// alias is the identity a promoted preparation also answers for in
 	// byIdent (guarded by Manager.mu); ident itself never changes.
 	alias                 identity
@@ -460,6 +464,30 @@ func (s *session) noVideoTranscodeActive() bool {
 	default:
 		return s.caps.NoVideoTranscode
 	}
+}
+
+// notePickedSlot records the slot a viewer's pick of release prefer came
+// from (see pickedSlot). A later pick of the same release can add it.
+func (s *session) notePickedSlot(ctx context.Context, prefer string) {
+	if slot := core.PickedVersionSlot(ctx, prefer); slot != "" {
+		s.pickedSlot.Store(slot)
+	}
+}
+
+// pickedVersionSlot is the slot noted by notePickedSlot, or "".
+func (s *session) pickedVersionSlot() string {
+	slot, _ := s.pickedSlot.Load().(string)
+	return slot
+}
+
+// recordedSelector is the version selector a viewer's pick records for
+// res: the slot it was picked from when res is the release it opened, else
+// the pick itself.
+func (s *session) recordedSelector(res *core.Resolution) string {
+	if slot := s.pickedVersionSlot(); slot != "" && res != nil && res.Release.ID == s.prefer {
+		return slot
+	}
+	return s.prefer
 }
 
 func (s *session) setNoVideoTranscode(off bool) {

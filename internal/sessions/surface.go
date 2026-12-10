@@ -188,6 +188,15 @@ func (s surface) PreferredSubtitleAtStart(ctx context.Context, a frontend.Sessio
 	return core.StreamInfo{}, false
 }
 
+func (s surface) StartPreferredSubtitle(ctx context.Context, a frontend.SessionAccess, id, revision string, requested time.Time) bool {
+	if a.Protocol == s.protocol {
+		if starter, ok := s.broker.(frontend.StartupSubtitleStarter); ok {
+			return starter.StartPreferredSubtitle(ctx, a, id, revision, requested)
+		}
+	}
+	return false
+}
+
 func (s surface) SubtitleURL(ctx context.Context, a frontend.SessionAccess, id string, index int, format string) (string, error) {
 	if a.Protocol != s.protocol {
 		return "", core.ErrUnauthorized

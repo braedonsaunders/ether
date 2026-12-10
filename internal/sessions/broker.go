@@ -203,6 +203,7 @@ type brokerSession struct {
 	subtitleStartEpoch    uint64
 	startupSubtitle       *startupSubtitle
 	startupSubtitleID     string
+	startupEarly          *earlyStartupSubtitle
 	autoSubtitleCancel    context.CancelFunc
 	distributed, restored bool
 	distributedSaved      time.Time
@@ -675,7 +676,7 @@ func (b *Broker) plan(ctx context.Context, req frontend.PlanRequest, play bool) 
 	viewerCopy := *v
 	req.Viewer = &viewerCopy
 	if req.Intent.DeclaredCaps && req.Item != 0 {
-		b.rememberPlayCaps(v, req.Protocol, req.Device, req.Item, req.Caps)
+		b.rememberPlayCaps(ctx, v, req.Protocol, req.Device, req.Item, req.Caps)
 	}
 	// clientCap tracks Vela's own streaming cap (client.maxBitrate, together
 	// with maxWidth/maxHeight) alongside every owner cap so only the client's
@@ -1056,6 +1057,12 @@ func (b *Broker) plan(ctx context.Context, req frontend.PlanRequest, play bool) 
 			// The listing names the viewer's choice even if the search now
 			// ranks a different release for the same slot.
 			prepareCtx = b.exactVersionContext(ctx, req.Item, release, versionDeliveryFacts(chosen, offered))
+			// A slot's listed release opens exactly, but it is still that
+			// slot's pick: playback records the slot, so the pick stays
+			// behind its own entry and Auto keeps its own choice.
+			if slot := pickedSlotFor(release, chosen, offered); slot != "" {
+				prepareCtx = core.WithPickedVersionSlot(prepareCtx, release, slot)
+			}
 		}
 		ps, err = b.prepareSurface(prepareCtx, playback, v, req.Item, req.Caps, release, prepareExact)
 		if err != nil && !errors.Is(err, core.ErrPrepareSlow) && allowListedLookup && prepareExact && versionHandle != "" && !autoRelease && !core.IsAutoVersionSelector(selector) {
@@ -2183,7 +2190,8 @@ func (b *Broker) keepItemSessionActive(ctx context.Context, viewerID int64, id, 
 	if t.State == "playing" {
 		if ps, ok := b.deps.Playback.Session(s.playID); ok && ps != nil {
 			if revision := core.SourceRevision(ps); revision != "" {
-				b.startSubtitleWork(s, frontend.SessionAccess{Viewer: &core.Viewer{ID: viewerID}, Device: s.public.Device, Protocol: s.public.Protocol}, revision, nil)
+				b.abandonEarlyStartup(s.public.ID)
+				b.startSubtitleWork(s, frontend.SessionAccess{Viewer: &core.Viewer{ID: viewerID}, Device: s.public.Device, Protocol: s.public.Protocol}, revision, nil, nil)
 			}
 		}
 	}

@@ -380,6 +380,8 @@ type Manager struct {
 	versionProbeSem    chan struct{}
 	versionProbeWG     sync.WaitGroup
 
+	versionPrechecks versionPrecheckRuns // picked-version checks run ahead of Play (version_precheck.go)
+
 	srv     *http.Server
 	baseURL string
 
@@ -1168,6 +1170,7 @@ func (m *Manager) prepareOwnedWithin(ctx context.Context, wait time.Duration, us
 		if s != nil {
 			if fits(s, prefer) && matchesOffer(s) {
 				s.setNoVideoTranscode(caps.NoVideoTranscode)
+				s.notePickedSlot(ctx, prefer)
 				now := m.now()
 				if !m.sessionCountsForLimit(s, now) {
 					cfg := m.config()
@@ -1588,6 +1591,7 @@ func (m *Manager) prepare(ctx context.Context, id identity, user *core.User, cap
 	s.checkedLocalFiles = !core.SpeculativeIndexerWork(ctx) && !core.IsBackgroundCheck(ctx) && !core.IsBackgroundAnalysis(ctx)
 	s.prefer = prefer
 	s.offer = core.PlaybackVersionOfferDetails(ctx, prefer)
+	s.notePickedSlot(ctx, prefer)
 	s.exact = exact
 	s.resetSpeed(m.now(), m.opts.SpeedGrace)
 	m.mu.Lock()
@@ -1619,7 +1623,7 @@ func (m *Manager) prepare(ctx context.Context, id identity, user *core.User, cap
 	if kind != nil {
 		g, err = m.openKindInitial(ctx, s, admit)
 	} else {
-		g, err = m.selectInitial(ctx, s, profile, admit)
+		g, err = m.selectInitial(allowStagedHealth(ctx, s), s, profile, admit)
 	}
 	if os.Getenv("ETHER_TRACE_PLAYBACK") != "" {
 		var relID string
@@ -1718,6 +1722,7 @@ func (m *Manager) prepare(ctx context.Context, id identity, user *core.User, cap
 		m.Stop(old)
 	}
 	m.reg.poke()
+	m.watchStagedHealth(s, s.current())
 	m.saveResume(ctx, s, g)
 	if rec, ok := m.deps.Cache.(core.CacheProvenanceRecorder); ok {
 		rec.RecordProvenance(core.CacheProvenance{ReleaseID: g.releaseID(), RatingKey: s.title.Key, File: g.src.Name(), Size: g.src.Size(), Source: releaseLabel(g.res.Release), Indexer: g.res.Release.Indexer, Origin: sourceOrigin(g.src, g.res.Release), Title: cacheTitle(*s.title), Cause: core.CacheCausePlaying, Play: true})

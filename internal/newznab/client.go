@@ -14,6 +14,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -198,11 +199,14 @@ type Client struct {
 	apiLimit        apiLimitState
 
 	queryFlights searchFlights
-	cacheMu      sync.RWMutex
-	memCache     map[string]memCacheEntry
-	torrents     torrentDescriptorCache
-	br           breaker
-	backgroundBR breaker
+	// backendFlights share a built-in site's, add-on's or Stremio source's
+	// title searches the way queryFlights share Newznab wire queries.
+	backendFlights searchFlights
+	cacheMu        sync.RWMutex
+	memCache       map[string]memCacheEntry
+	torrents       torrentDescriptorCache
+	br             breaker
+	backgroundBR   breaker
 	// newznabPath is set once /api answered 404 and {base}/api/newznab
 	// worked: some indexers serve Newznab there, which Radarr and
 	// Sonarr reach through their API Path field.
@@ -247,6 +251,12 @@ type nzbFlight struct {
 	cached     bool
 	keep       bool // a plugin caller needs the grab persisted even if it leaves
 	background bool // started by a background check (smaller grab share)
+	// sent is set once the fetch has a connection to the indexer, that is,
+	// past the pacer and host gates where a background fetch can queue.
+	sent atomic.Bool
+	// superseded marks a background fetch a foreground caller replaced
+	// while it still queued; guarded by nzbFlightMu.
+	superseded bool
 	waiters    int
 	readers    int
 	cancel     context.CancelFunc // stops the fetch once no caller waits
@@ -259,6 +269,10 @@ var _ core.Indexer = (*Client)(nil)
 func New(cfg config.Indexer, db *sql.DB, opts Options) *Client {
 	c := &Client{cfg: cfg, db: db, prowlarrURL: strings.TrimSpace(opts.ProwlarrURL), reqTimeout: opts.RequestTimeout, customHTTP: opts.HTTPClient != nil, onEvent: opts.onEvent, events: opts.Events, vault: opts.Vault, legacyDir: opts.LegacyNZBDir, publicIndexer: opts.PublicIndexer, backends: opts.Backend}
 	c.backgroundBR.threshold = backgroundBreakerThreshold
+	c.queryFlights.followAdmitted = true
+	c.queryFlights.log = c.flightLog("query")
+	c.backendFlights.followAdmitted = true
+	c.backendFlights.log = c.flightLog("source")
 	hc := opts.HTTPClient
 	if hc == nil {
 		hc = egress.Client(egress.CapIndexers, c.requestTimeout())
@@ -1695,6 +1709,15 @@ func recordHTTPStatus(ctx context.Context, status int) {
 	}
 }
 
+// flightLog records, per indexer, how a viewer's Play query was answered:
+// "joined in-flight request", "reused fresh result" or "own request".
+func (c *Client) flightLog(kind string) func(string, ...any) {
+	return func(msg string, attrs ...any) {
+		// A fingerprint tells sources apart without naming them.
+		c.logger().Info("indexer "+kind+" "+msg, append([]any{"indexer", logredact.Fingerprint(c.indexerID())}, attrs...)...)
+	}
+}
+
 func (c *Client) logger() *slog.Logger {
 	if c != nil && c.log != nil {
 		return c.log
@@ -1843,6 +1866,7 @@ func (c *Client) requestSearch(ctx context.Context, params url.Values, id config
 			return nil, err
 		}
 		reserved = true
+		noteSearchAdmitted(ctx)
 		if emit, ok := ctx.Value(searchArrivalKey{}).(func([]core.Release)); ok {
 			wrappedEmit := emit
 			if config.DefaultCategoryForIdentityMedia(media) != 0 {
@@ -2030,14 +2054,14 @@ func (c *Client) Search(ctx context.Context, req core.SearchRequest) ([]core.Rel
 	// A search that reads a season lookup's answer leaves these checks to
 	// the lookup's one real request.
 	seasonRow := c.readsSeason(ctx, req)
-	if !seasonRow && c.searchExhausted(ctx) {
-		if debuggate.Enabled(ctx, c.logger()) {
-			c.logger().Debug("newznab search skipped", append([]any{"purpose", usagePurpose(ctx), "reason", "budget_exhausted"}, safeRequestLogAttrs(req)...)...)
-		}
-		c.emit(Event{Kind: "search", Purpose: usagePurpose(ctx), BudgetExhausted: true})
-		return nil, fmt.Errorf("indexer %q: %w: %w", c.Name(), errLocalBudget, core.ErrBudgetExhausted)
-	}
 	if !seasonRow {
+		if until, exhausted := c.searchExhausted(ctx); exhausted {
+			if debuggate.Enabled(ctx, c.logger()) {
+				c.logger().Debug("newznab search skipped", append([]any{"purpose", usagePurpose(ctx), "reason", "budget_exhausted"}, safeRequestLogAttrs(req)...)...)
+			}
+			c.emit(Event{Kind: "search", Purpose: usagePurpose(ctx), BudgetExhausted: true})
+			return nil, &searchGapError{until: until, err: fmt.Errorf("indexer %q: %w: %w", c.Name(), errLocalBudget, core.ErrBudgetExhausted)}
+		}
 		if err := c.searchPaused(ctx); err != nil {
 			if debuggate.Enabled(ctx, c.logger()) {
 				c.logger().Debug("newznab search skipped", append([]any{"purpose", usagePurpose(ctx), "reason", "rate_limit_or_paused"}, safeRequestLogAttrs(req)...)...)
@@ -2047,7 +2071,7 @@ func (c *Client) Search(ctx context.Context, req core.SearchRequest) ([]core.Rel
 	}
 	if c.Config().UsesBackend() {
 		started := debuggate.Start(ctx, c.logger())
-		results, incomplete, err := c.backendSearch(ctx, req)
+		results, incomplete, err := c.sharedBackendSearch(ctx, req, key, seasonRow)
 		if !started.IsZero() {
 			c.logger().Debug("newznab backend search", append([]any{"purpose", usagePurpose(ctx), "results", len(results), "incomplete", incomplete, "duration_ms", time.Since(started).Milliseconds(), "outcome", logredact.ErrorKind(err)}, safeRequestLogAttrs(req)...)...)
 		}
@@ -2537,14 +2561,14 @@ func (c *Client) SearchRescue(ctx context.Context, req core.SearchRequest) ([]co
 	pack := req
 	pack.Episode = 0
 	seasonRow := c.readsSeason(ctx, pack)
-	if !seasonRow && c.searchExhausted(ctx) {
-		if debuggate.Enabled(ctx, c.logger()) {
-			c.logger().Debug("newznab rescue skipped", append([]any{"purpose", usagePurpose(ctx), "reason", "budget_exhausted"}, safeRequestLogAttrs(req)...)...)
-		}
-		c.emit(Event{Kind: "search", Purpose: usagePurpose(ctx), BudgetExhausted: true})
-		return nil, fmt.Errorf("indexer %q: %w: %w", c.Name(), errLocalBudget, core.ErrBudgetExhausted)
-	}
 	if !seasonRow {
+		if until, exhausted := c.searchExhausted(ctx); exhausted {
+			if debuggate.Enabled(ctx, c.logger()) {
+				c.logger().Debug("newznab rescue skipped", append([]any{"purpose", usagePurpose(ctx), "reason", "budget_exhausted"}, safeRequestLogAttrs(req)...)...)
+			}
+			c.emit(Event{Kind: "search", Purpose: usagePurpose(ctx), BudgetExhausted: true})
+			return nil, &searchGapError{until: until, err: fmt.Errorf("indexer %q: %w: %w", c.Name(), errLocalBudget, core.ErrBudgetExhausted)}
+		}
 		if err := c.searchPaused(ctx); err != nil {
 			if debuggate.Enabled(ctx, c.logger()) {
 				c.logger().Debug("newznab rescue skipped", append([]any{"purpose", usagePurpose(ctx), "reason", "rate_limit_or_paused"}, safeRequestLogAttrs(req)...)...)
@@ -2821,6 +2845,9 @@ func (c *Client) fetchNZBReporting(ctx context.Context, r core.Release) ([]byte,
 			return nil, leader, ctx.Err()
 		}
 		body := c.takeNZB(f)
+		if c.supersededNZB(f) {
+			continue // a foreground caller took this fetch over
+		}
 		// A foreground caller can retry after a background grab loses
 		// admission or runs out of its reduced grab share.
 		if !leader && f.background {
@@ -2839,6 +2866,15 @@ func (c *Client) fetchNZBReporting(ctx context.Context, r core.Release) ([]byte,
 		}
 		return body, leader && !f.cached, nil
 	}
+}
+
+// supersededNZB reports whether f failed after a foreground caller
+// replaced it before it was sent. Its error then comes from the cancel,
+// not the indexer, so its callers fetch again.
+func (c *Client) supersededNZB(f *nzbFlight) bool {
+	c.nzbFlightMu.Lock()
+	defer c.nzbFlightMu.Unlock()
+	return f.superseded && f.err != nil
 }
 
 // takeNZB gives one caller of f, after f.done, its own copy of the
@@ -2885,10 +2921,21 @@ func (c *Client) joinNZBFlight(ctx context.Context, id string, r core.Release) (
 	c.nzbFlightMu.Lock()
 	defer c.nzbFlightMu.Unlock()
 	if f, ok := c.nzbFlights[id]; ok {
-		f.keep = f.keep || isPluginNZB(ctx)
-		f.waiters++
-		f.readers++
-		return f, false
+		if !f.background || backgroundSearch(ctx) || f.sent.Load() {
+			f.keep = f.keep || isPluginNZB(ctx)
+			f.waiters++
+			f.readers++
+			return f, false
+		}
+		// A foreground caller (Play) must not wait behind a background
+		// fetch still queued at background priority: the queue can outlast
+		// the caller's deadline while nothing is logged. Nothing has been
+		// sent yet, so cancel it and fetch at foreground priority; the
+		// background callers rejoin the new fetch.
+		f.superseded = true
+		f.cancel()
+		delete(c.nzbFlights, id)
+		c.logger().Info("indexer NZB fetch moved to foreground", "release", logredact.Fingerprint(r.ID))
 	}
 	if c.nzbFlights == nil {
 		c.nzbFlights = map[string]*nzbFlight{}
@@ -2945,7 +2992,8 @@ func (c *Client) joinNZBFlight(ctx context.Context, id string, r core.Release) (
 		if f.err = c.nzbRefusal(fctx, r); f.err != nil {
 			return
 		}
-		f.body, reserved, f.err = c.fetchNZB(fctx, r)
+		sentCtx := httptrace.WithClientTrace(fctx, &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) { f.sent.Store(true) }})
+		f.body, reserved, f.err = c.fetchNZB(sentCtx, r)
 		c.emitGrab(fctx, started, reserved, f.err, true)
 		now := c.now()
 		refusal := ClassifyGrabRefusal(f.err, now)
@@ -3185,6 +3233,49 @@ func (c *Client) backendSearch(ctx context.Context, req core.SearchRequest) ([]c
 	return rels, incomplete, err
 }
 
+// sharedBackendSearch is backendSearch through backendFlights, so a
+// viewer's Play can share a background search of the same source for the
+// same request (searchFlights.run). A backend whose answer depends on the
+// search's purpose, a season lookup's search and a category listing are
+// never shared.
+func (c *Client) sharedBackendSearch(ctx context.Context, req core.SearchRequest, key string, seasonRow bool) ([]core.Release, bool, error) {
+	if seasonRow || core.SeasonLookupFrom(ctx) != nil || req.Category != "" || c.backendDependsOnPurpose(ctx) {
+		return c.backendSearch(ctx, req)
+	}
+	flight := "source:" + key
+	if req.Fresh {
+		flight += "|fresh"
+	}
+	ctx, coverage := core.WithSearchCoverage(ctx)
+	rels, err := c.backendFlights.run(ctx, flight, nil, func(ctx context.Context) ([]core.Release, error) {
+		rels, _, err := c.backendSearch(ctx, req)
+		return rels, err
+	})
+	if cfg := c.Config(); err == nil && (cfg.IsAddon() || cfg.IsStremio()) {
+		// Stream references carry the request that found them.
+		rels = slices.Clone(rels)
+		setAddonStreamRefs(rels, req)
+	}
+	return rels, coverage.Incomplete(), err
+}
+
+// PurposeAwareBackend is a Backend whose search answer can depend on why
+// Ether searched (core.IndexerPurpose), such as a hosted source plugin
+// that is told the purpose. Play never takes its answer from a search made
+// for another purpose.
+type PurposeAwareBackend interface {
+	SearchDependsOnPurpose(ctx context.Context) bool
+}
+
+func (c *Client) backendDependsOnPurpose(ctx context.Context) bool {
+	b, err := c.backend()
+	if err != nil {
+		return true
+	}
+	aware, ok := b.(PurposeAwareBackend)
+	return ok && aware.SearchDependsOnPurpose(ctx)
+}
+
 func setAddonStreamRefs(rels []core.Release, req core.SearchRequest) {
 	for i := range rels {
 		r := &rels[i]
@@ -3232,6 +3323,7 @@ func (c *Client) stampBackend(ctx context.Context, kind string, seasonRow bool, 
 		}
 		if rkind == "hit" {
 			hits++
+			noteSearchAdmitted(rctx)
 		}
 		return nil
 	}
@@ -3257,7 +3349,7 @@ func (c *Client) stampBackend(ctx context.Context, kind string, seasonRow bool, 
 	if seasonRow {
 		results, err = run(context.WithValue(runCtx, seasonGuardKey{}, func(ctx context.Context, do func(context.Context) (int, error)) error {
 			// The checks Search skipped for this search, in its order.
-			if c.searchExhausted(ctx) {
+			if _, exhausted := c.searchExhausted(ctx); exhausted {
 				c.emit(Event{Kind: "search", Purpose: usagePurpose(ctx), BudgetExhausted: true})
 				return fmt.Errorf("indexer %q: %w: %w", c.Name(), errLocalBudget, core.ErrBudgetExhausted)
 			}

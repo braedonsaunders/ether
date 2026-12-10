@@ -1145,10 +1145,13 @@ func (m *Manager) startHLS(ctx context.Context, req core.HLSRequest, life *encod
 	// Playback already reads SeekHead/Cues through its metadata range reader.
 	// Join that exact input's bounded index task before committing an MKV
 	// copy timeline, even when the admission snapshot preceded its result.
+	var keyframeIndexWait time.Duration
 	if input, ok := req.InputLease.(core.IndexedEncoderInput); ok && d.Container == ContainerMatroska &&
 		d.VideoCopy && !req.LiveInput && !req.ArchiveInput && req.Resume == nil && len(req.Info.Keyframes) == 0 {
-		indexCtx, cancel := context.WithTimeout(ctx, time.Second)
+		indexCtx, cancel := context.WithTimeout(ctx, inputKeyframeWait)
+		waitStarted := time.Now()
 		req.Info.Keyframes = input.AwaitInputKeyframes(indexCtx, req.InputURL)
+		keyframeIndexWait = time.Since(waitStarted)
 		cancel()
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -1362,7 +1365,13 @@ func (m *Manager) startHLS(ctx context.Context, req core.HLSRequest, life *encod
 	var copySample copyPacketSample
 	sampledCopy := req.AdaptiveEncodeTop && req.AdaptiveHLS && req.AdaptiveUnavailable == "" && d.VideoCopy &&
 		copyStart.closed && len(req.Info.Keyframes) == 0 && !req.ArchiveInput && offset <= 100*time.Millisecond
-	if sampledCopy {
+	if sampledCopy && copySampleCannotFinish(req.Info, offset, m.copySampleBudget()) {
+		// Only a complete sample authorizes a copied variant, and a sample
+		// whose bytes cannot arrive within its bound returns nothing: skip
+		// the wait. Adaptive HLS has neither a TS ramp nor a shortened
+		// opening that could use a partial sample.
+		m.log.Debug("copy packet sample skipped: budget exceeds what its bound can read", "session", req.SessionID)
+	} else if sampledCopy {
 		// A bounded sample can prove a short source without container index
 		// metadata. A partial read must never authorize a copied variant.
 		probeStarted := time.Now()
@@ -1392,11 +1401,15 @@ func (m *Manager) startHLS(ctx context.Context, req core.HLSRequest, life *encod
 	base, startSeg, total := offset, 0, 0
 	var opening []time.Duration
 	var shortenOpening bool
+	opened := openingNote{plan: openingSteady}
 	if req.Continuous && proto == core.ProtocolHLS && req.Resume == nil && req.Info.Duration > 0 && !req.LiveInput && v != nil && !enhancementSelected(d) {
 		if !d.VideoCopy {
 			opening = []time.Duration{500 * time.Millisecond, 500 * time.Millisecond, time.Second}
 		} else if copyStart.next > base {
 			opening = []time.Duration{copyStart.next - base}
+		}
+		if len(opening) > 0 {
+			opened.plan = openingContinuous
 		}
 	}
 	if req.Resume != nil {
@@ -1480,6 +1493,7 @@ func (m *Manager) startHLS(ctx context.Context, req core.HLSRequest, life *encod
 		if req.SegmentDuration <= 0 && !req.Continuous {
 			if short := remuxOpenSegment(adapt, d, v); short > 0 {
 				segDur = short
+				opened.plan = openingRemux
 			}
 		}
 		// Recovery reconstructs the original plan; segment numbers are not
@@ -1504,10 +1518,28 @@ func (m *Manager) startHLS(ctx context.Context, req core.HLSRequest, life *encod
 			req.Resume == nil && req.SegmentDuration <= 0 && req.FirstSegmentAt == 0 &&
 			offset == 0 && span > 0 && !req.LiveInput && !req.ArchiveInput &&
 			d.VideoCopy && d.Container == ContainerMPEGTS && !adapt.FastStart && !req.AdaptiveHLS
+		opened.skipped = shortCopyOpeningSkipped(req, d, adapt.FastStart, offset, span)
 		if shortenOpening {
 			opening = shortCopyOpening(req.Info.Keyframes, opening, segDur, req.StartupSegments)
 		}
 		fastStart := !req.LiveInput && adapt.FastStart && v != nil && (!d.VideoCopy || (d.Container == ContainerMPEGTS && len(req.Info.Keyframes) > 0))
+		// An encoded ramp whose encoders take the steady arguments anyway
+		// (VA-API, QSV) keeps its cuts but runs on one encoder clock: the
+		// opening no longer ends in an ffmpeg restart. An authored ramp is
+		// the coordinator's plan and stays as authored.
+		if fastStart && !d.VideoCopy && len(opening) == 0 && req.Ramp.Version == 0 &&
+			(d.Container == ContainerFMP4 || d.Container == ContainerMPEGTS) {
+			encoders := m.rungEncoders(req.Info, d, rungs)
+			if cuts := encodedRampOpening(span, segDur, adapt, encoders); cuts != nil {
+				opening, fastStart = cuts, false
+				opened.plan = openingOneClockRamp
+				m.log.Info("fast-start ramp planned on one encoder run", "session", req.SessionID,
+					"encoders", encoders, "openingCuts", cuts, "reason", "encoder takes the steady arguments for the ramp")
+			}
+		}
+		if fastStart {
+			opened.plan = openingRamp
+		}
 		plan = buildTimeline(span, segDur, timelineOptions{
 			steadyMode:      steadyMode,
 			opening:         opening,
@@ -1538,15 +1570,52 @@ func (m *Manager) startHLS(ctx context.Context, req core.HLSRequest, life *encod
 	if proto == core.ProtocolHLS && req.Resume == nil && req.Ramp.Version == 0 && !ValidCopyTimeline(req) && !req.LiveInput && !req.ArchiveInput &&
 		d.VideoCopy && len(req.Info.Keyframes) == 0 && plan != nil && needCopySample {
 		sample := copySample
+		// A Matroska source's container index can land after the playback
+		// snapshot this request carries. Join that existing index task: a
+		// full-title index snaps the copy timeline like an indexed start.
+		indexInput, _ := req.InputLease.(core.IndexedEncoderInput)
+		if !copySourceIndexable(req.Info) || offset != 0 || sampledCopy {
+			indexInput = nil
+		}
+		var indexPoints []core.KeyframePoint
 		if !sampledCopy {
 			if replayProbe.packetOffset == offset && len(replayProbe.packets.peakPoints) > 0 {
 				sample = replayProbe.packets
+			} else if !(d.Container == ContainerMPEGTS && adapt.FastStart) && !shortenOpening &&
+				copySampleCannotFinish(req.Info, offset, m.copySampleBudget()) {
+				// A high-bitrate source cannot deliver the packet budget
+				// within the sample's bound; the probe would time out with
+				// the same empty sample. Nothing here needs a partial one:
+				// no TS ramp handover and no shortened opening.
+				m.log.Debug("copy packet sample skipped: budget exceeds what its bound can read", "session", req.SessionID)
+				replayProbe.packetOffset, replayProbe.packets = offset, copyPacketSample{}
+				if indexInput != nil {
+					// Nothing to wait alongside: take an index that already
+					// landed, without waiting for one.
+					indexPoints = landedInputKeyframes(ctx, indexInput, req.InputURL)
+					m.log.Info("copy keyframe index check", "session", req.SessionID, "arrived", len(indexPoints) > 0, "waitMs", 0, "sample", "skipped")
+				}
 			} else {
 				probeStarted := time.Now()
-				sample = m.sampleCopyIndex(ctx, req, offset, life)
+				if indexInput != nil {
+					var race copyIndexRace
+					sample, race = m.sampleCopyIndexOrAwait(ctx, req, offset, life, indexInput)
+					indexPoints = race.points
+					m.log.Info("copy keyframe index wait", "session", req.SessionID, "arrived", len(race.points) > 0,
+						"beforeSample", race.beforeSample, "waitMs", race.wait.Milliseconds(), "sampleMs", time.Since(probeStarted).Milliseconds())
+				} else {
+					sample = m.sampleCopyIndex(ctx, req, offset, life)
+				}
 				packetSampleTime = time.Since(probeStarted)
 				replayProbe.packetOffset, replayProbe.packets = offset, sample
 			}
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		fromIndex := len(indexPoints) > 0
+		if fromIndex {
+			sample.points, sample.complete = indexPoints, true
 		}
 		points := sample.points
 		nominal := time.Duration(adapt.RampSegs) * adapt.RampDur
@@ -1560,9 +1629,14 @@ func (m *Manager) startHLS(ctx context.Context, req core.HLSRequest, life *encod
 			opening = shortCopyOpening(points, opening, segDur, req.StartupSegments)
 		}
 		indexed := sample.complete || sampledRamp
+		if indexed && rampBoundary {
+			opened.plan = openingRamp
+		}
 		if indexed {
 			req.Info.Keyframes = points
-			req.Info.KeyframesSource = ""
+			if !fromIndex {
+				req.Info.KeyframesSource = ""
+			}
 			adaptiveCopyAligned = req.AdaptiveHLS && copyStart.closed && sample.complete && adaptiveCopyIndex(req.Info, base, copyStart.next, segDur)
 		}
 		if indexed || len(opening) > oldOpeningCount {
@@ -1590,6 +1664,11 @@ func (m *Manager) startHLS(ctx context.Context, req core.HLSRequest, life *encod
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
+	}
+	if shortenOpening && len(opening) >= req.StartupSegments {
+		opened.plan, opened.shortened = openingShortenedCopy, true
+	} else if shortenOpening {
+		opened.skipped = "opening GOPs cannot be shortened"
 	}
 	if shortenOpening && len(opening) < req.StartupSegments {
 		m.log.Warn("keeping normal HLS cuts because the opening GOPs cannot be shortened", "session", req.SessionID, "required", req.StartupSegments)
@@ -1655,6 +1734,8 @@ func (m *Manager) startHLS(ctx context.Context, req core.HLSRequest, life *encod
 		measuredMKV:             measuredMKV,
 		measuredMKVStartAt:      req.FirstSegmentAt,
 		measuredMKVOpening:      measuredMKVOpening,
+		playbackStartedAt:       req.PlaybackStartedAt,
+		openingNote:             opened,
 		serialRungs:             req.QualityRungs || req.AdaptiveHLS,
 		adaptiveHLS:             req.AdaptiveHLS,
 		adaptiveUnavailable:     req.AdaptiveUnavailable,
@@ -1764,7 +1845,9 @@ func (m *Manager) startHLS(ctx context.Context, req core.HLSRequest, life *encod
 	s.Touch()
 	s.log.Info("transcode session starting", "protocol", proto, "kind", d.Kind, "container", d.Container,
 		"offset", offset, "segment", startSeg, "segments", s.total, "reason", d.Reason,
-		"damageProbe", damageProbeTime, "copyOriginProbe", copyOriginProbeTime, "packetSample", packetSampleTime, "openingCuts", opening)
+		"damageProbe", damageProbeTime, "copyOriginProbe", copyOriginProbeTime, "packetSample", packetSampleTime,
+		"keyframeIndexWait", keyframeIndexWait, "preflightMs", (keyframeIndexWait + damageProbeTime + copyOriginProbeTime + packetSampleTime).Milliseconds(),
+		"openingCuts", opening, "opening", opened.plan)
 
 	if len(warmAt) > 0 {
 		startSeg = warmAt[0]

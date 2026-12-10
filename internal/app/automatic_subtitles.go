@@ -133,6 +133,13 @@ func (a *App) automaticSubtitleWork(ctx context.Context, b *sessions.Broker, sta
 		}
 	}
 	target := subtitles.AutomaticTarget{Current: current, Attach: func(ctx context.Context, expected subtitles.AutomaticPlayback, track core.StreamInfo) error {
+		// A worker begun at Open holds a found track until the stream has
+		// started; every check below then runs as if it had started here.
+		if atStart && start.AwaitPublication != nil {
+			if err := start.AwaitPublication(ctx); err != nil {
+				return err
+			}
+		}
 		cfg := a.cfg.Read()
 		isTranslation := strings.Contains(track.Title, langfeat.TranslatedSubtitleLabel)
 		if (isTranslation && !cfg.Subtitles.TranslateMissing) || (!isTranslation && !cfg.OpenSubtitles.AutomaticPreferred) {

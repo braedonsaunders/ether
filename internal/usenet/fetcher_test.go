@@ -697,13 +697,14 @@ func TestPrefetchStatManyCapsFanoutAndToleratesStalls(t *testing.T) {
 	f := newFetcher(t, []config.UsenetProvider{s.Provider("primary", 10)}, Options{CommandTimeout: 2 * time.Second, PrefetchFraction: 0.8})
 	// Hold the first STAT from each worker's batch until all
 	// workers have acquired a connection. Fast replies can otherwise let
-	// the workers reuse idle sockets and hide the actual fan-out.
+	// the workers reuse idle sockets and hide the actual fan-out. Workers
+	// pull 16-id batches from one shared queue in order.
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	const workers = prefetchStatFanout
 	first := make(map[string]bool, workers)
-	for _, id := range ids[:workers] {
-		first[id] = true
+	for k := range workers {
+		first[ids[k*prefetchStatPipelineLimit]] = true
 	}
 	var seen sync.Map
 	var arrived atomic.Int32

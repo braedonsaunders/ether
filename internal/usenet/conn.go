@@ -92,6 +92,9 @@ type Conn struct {
 	idleSince time.Time
 	uses      int           // requests served (maintained by the pool)
 	lastRTT   time.Duration // command-to-status-line latency of the last command
+	// lastStatFirst is how long the last pipelined STAT batch took to its
+	// first reply (lastRTT is to its last).
+	lastStatFirst time.Duration
 	// firstBody is how long the last unpipelined BODY took to start its
 	// body data; firstBodyMeasured says whether it was measured. A coarse
 	// clock (Windows ticks about once a millisecond) can measure 0.
@@ -582,6 +585,9 @@ func (c *Conn) StatMany(ctx context.Context, messageIDs []string) (map[string]bo
 			return out, fmt.Errorf("nntp: STAT pipeline reply %d/%d: %w", i+1, len(ids), end(replyErr))
 		}
 		out[messageIDs[i]] = present
+		if i == 0 {
+			c.lastStatFirst = time.Since(start)
+		}
 	}
 	c.lastRTT = time.Since(start)
 	if err := end(nil); err != nil {

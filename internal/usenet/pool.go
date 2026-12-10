@@ -106,6 +106,11 @@ type pool struct {
 	statBatches   atomic.Int64
 	statBatchTime atomic.Int64
 	statLimiter   statLimiter
+	// statPipe learns whether this provider answers a pipelined STAT batch
+	// together or one command after another (statDepth).
+	statPipe statPipeGate
+	// retention is this provider's learned article retention (retention.go).
+	retention     retentionModel
 	bgRedials     atomic.Int64 // connections dialled by the floor janitor
 	redialFails   atomic.Int64 // failed background redials
 	limitRefusals atomic.Int64 // dials refused as over the server's connection limit
@@ -338,6 +343,9 @@ func (p *pool) noteBodyTransfer(c *Conn, wireBytes int64, d time.Duration) {
 // sockets too: those sockets are what failed. A credential lockout refuses
 // every socket.
 func (p *pool) get(ctx context.Context, prio core.Priority) (*Conn, error) {
+	if isStatBorrow(ctx) {
+		return p.borrowIdle(prio)
+	}
 	for try := 0; ; try++ {
 		if err := p.brk.idleAllowed(); err != nil {
 			return nil, err
@@ -1144,16 +1152,24 @@ const (
 	// serial provider answers each one in a few round trips and live checks
 	// spread over more connections (see liveStatFanout in fetcher.go).
 	liveStatPipelineLimit = 4
+	// liveStatTogetherLimit is the viewer-facing STAT depth on a provider
+	// shown to answer a pipelined batch together (statPipeGate): a deeper
+	// batch there costs about one round trip, not one per command.
+	liveStatTogetherLimit = 16
 )
 
 // statDepth is the pipeline depth for one STAT batch at prio, given the
 // pool's learned limit (defaultStatPipelineLimit, lowered by mid-batch
-// stalls). A learned limit of 1 stays 1: the sequential path.
-func statDepth(prio core.Priority, learned int) int {
+// stalls) and whether the provider answers pipelined STATs together. A
+// learned limit of 1 stays 1: the sequential path.
+func statDepth(prio core.Priority, learned int, together bool) int {
 	switch prio {
 	case core.PriorityPrefetch:
 		return max(1, min(learned, prefetchStatPipelineLimit))
 	case core.PriorityLive, core.PriorityReadahead:
+		if together {
+			return max(1, min(learned, liveStatTogetherLimit))
+		}
 		return max(1, min(learned, liveStatPipelineLimit))
 	}
 	return max(1, learned)
@@ -1255,7 +1271,7 @@ func (p *pool) statMany(ctx context.Context, ids []string) (map[string]bool, err
 			return nil, err
 		}
 		batch := p.statLimiter.begin(len(remaining))
-		limit := statDepth(prio, batch.limit)
+		limit := statDepth(prio, batch.limit, p.statPipe.together())
 		if limit == 1 {
 			var err error
 			n := len(remaining)
@@ -1303,6 +1319,9 @@ func (p *pool) statMany(ctx context.Context, ids []string) (map[string]bool, err
 				}
 				rtt = c.lastRTT
 				clean = len(sub) > 1
+				if clean {
+					p.statPipe.note(c.lastStatFirst, c.lastRTT)
+				}
 				return nil
 			}
 			if len(sub) <= 1 || ctxErr(ctx) != nil || !isStatPipelineStallOrDrop(e) {

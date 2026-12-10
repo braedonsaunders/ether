@@ -324,7 +324,7 @@ func (m *Manager) SearchRescueWith(ctx context.Context, req core.SearchRequest, 
 	var merged []core.Release
 	for _, s := range slots {
 		if s.err != nil {
-			core.NoteSearchIncomplete(ctx)
+			noteSearchMiss(ctx, s.err)
 		}
 		for _, r := range s.results {
 			key := mergeDedupeKey(r)
@@ -388,7 +388,7 @@ func classifySearchOutcomes(ctx context.Context, outcomes []searchOutcome) ([]co
 		}
 		failures.add(s.err)
 		if s.err != nil {
-			core.NoteSearchIncomplete(ctx)
+			noteSearchMiss(ctx, s.err)
 		}
 		for _, r := range s.results {
 			key := mergeDedupeKey(r)

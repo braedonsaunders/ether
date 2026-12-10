@@ -75,6 +75,11 @@ type source struct {
 	raPumping bool // protected by mu; one source-local scheduling pump
 	raPending bool // coalesced foreground/completion wakeup
 
+	// retentionBase is each plan volume's retention-routing totals when the
+	// source opened (core.ProviderMissHint.RetentionRouting), so Close can
+	// log what this stream's requests saved.
+	retentionBase [][2]int64
+
 	playRate    atomic.Int64  // playback bytes per second; 0 = unknown
 	lastRead    atomic.Int64  // UnixNano of the last demand read
 	playWake    chan struct{} // coalesced wakeups of the playback read-ahead loop
@@ -119,6 +124,14 @@ func newSource(e *Engine, rel *release, p *plan, releaseID string) *source {
 		playWake: make(chan struct{}, 1),
 	}
 	s.fo.repairProgress = s.reportRepair
+	if p != nil {
+		s.retentionBase = make([][2]int64, len(p.vols))
+		for i, pf := range p.vols {
+			if pf != nil {
+				s.retentionBase[i][0], s.retentionBase[i][1] = pf.misses.RetentionRouting()
+			}
+		}
+	}
 	s.meter.owner = s
 	s.fo.meter = &s.meter
 	s.bulk.fo = s.fo
@@ -217,6 +230,7 @@ func (s *source) Close() error {
 			"coalesced", s.e.coalesced.Load(),
 		)
 	}
+	s.logRetentionRouting()
 	s.e.sources.Delete(s)
 	s.e.active.Add(-1)
 	s.e.release(s.rel)
@@ -999,4 +1013,30 @@ func volsOf(pcs []piece) []int {
 		}
 	}
 	return out
+}
+
+// logRetentionRouting writes one line when this stream's article requests
+// were routed by post age (usenet retention.go): how many requests asked a
+// provider past its learned retention last, and how many 430 round trips
+// that saved. Volumes shared with another open source of the same release
+// count that source's requests too.
+func (s *source) logRetentionRouting() {
+	if s.plan == nil {
+		return
+	}
+	var routed, avoided int64
+	for i, pf := range s.plan.vols {
+		if pf == nil || i >= len(s.retentionBase) {
+			continue
+		}
+		r, a := pf.misses.RetentionRouting()
+		routed += r - s.retentionBase[i][0]
+		avoided += a - s.retentionBase[i][1]
+	}
+	if routed <= 0 {
+		return
+	}
+	s.e.log.Info("stream: retention routing applied",
+		"release_ref", logredact.Fingerprint(s.fo.cacheID),
+		"routed_requests", routed, "avoided_430s", avoided)
 }

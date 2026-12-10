@@ -372,12 +372,23 @@ func (c *Client) Exhausted(ctx context.Context) bool {
 	return err == nil && (r.HitsRemaining == 0 || r.GrabsRemaining == 0 || r.RetryAt > c.now().Unix())
 }
 
-func (c *Client) searchExhausted(ctx context.Context) bool {
+// searchExhausted reports whether the daily search quota is spent or a
+// service pause holds the indexer, and when both have cleared: the next
+// UTC day for a spent quota, the pause's end for a pause.
+func (c *Client) searchExhausted(ctx context.Context) (time.Time, bool) {
 	r, err := c.Remaining(ctx)
 	if err != nil {
-		return false
+		return time.Time{}, false
 	}
-	return r.HitsRemaining == 0 || r.RetryAt > c.now().Unix()
+	now := c.now()
+	var until time.Time
+	if r.HitsRemaining == 0 {
+		until = nextBudgetDay(now)
+	}
+	if r.RetryAt > now.Unix() {
+		until = later(until, time.Unix(r.RetryAt, 0))
+	}
+	return until, !until.IsZero()
 }
 
 // --- result cache ---

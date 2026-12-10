@@ -49,7 +49,7 @@ func (b *Broker) DetailPlan(ctx context.Context, req frontend.PlanRequest) (fron
 	// An Auto chapter request precedes the client's next DeviceProfile.
 	// Use its last declaration when it is still on the same network.
 	if req.Intent.ReadChapters && !req.Intent.ExactVersion {
-		if caps, ok := b.rememberedPlayCaps(viewer.ID, req.Protocol, req.Device.ID); ok && caps.Remote == req.Caps.Remote {
+		if caps, ok := b.rememberedPlayCaps(ctx, viewer.ID, req.Protocol, req.Device.ID); ok && caps.Remote == req.Caps.Remote {
 			caps.ClientIP = req.Caps.ClientIP
 			req.Caps = caps
 		}

@@ -224,6 +224,9 @@ var mixedSections = map[string]map[string]Scope{
 		// Whether unchecked article bytes may leave early is the owner's
 		// delivery policy, not a property of the node.
 		"serveArticlePrefix": Shared,
+		// Whether Play may start before the whole health sample is checked
+		// is the owner's playback policy.
+		"stagedHealth": Shared,
 		// How many articles a stream fetches at once follows this node's
 		// network.
 		"readAheadParallel":    Local,

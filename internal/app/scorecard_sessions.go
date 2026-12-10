@@ -111,6 +111,12 @@ func (s scorecardSessionWrapper) PreferredSubtitleAtStart(ctx context.Context, a
 	}
 	return core.StreamInfo{}, false
 }
+func (s scorecardSessionWrapper) StartPreferredSubtitle(ctx context.Context, a frontend.SessionAccess, id, revision string, requested time.Time) bool {
+	if starter, ok := s.embeddedScorecardSessions.(frontend.StartupSubtitleStarter); ok {
+		return starter.StartPreferredSubtitle(ctx, a, id, revision, requested)
+	}
+	return false
+}
 
 func (s scorecardSessionWrapper) TrickplayOffer(ctx context.Context, a frontend.SessionAccess, item core.RatingKey) (frontend.TrickplayOffer, bool) {
 	tiles, ok := s.embeddedScorecardSessions.(frontend.TrickplayTiles)

@@ -281,6 +281,7 @@ export function UsenetProviders({
   const [saving, setSaving] = useState(false);
   const [savingLoad, setSavingLoad] = useState(false);
   const [savingPrefix, setSavingPrefix] = useState(false);
+  const [savingStaged, setSavingStaged] = useState(false);
   const prefixLock = boot.environmentLocks?.["usenet.serveArticlePrefix"];
   const { tests, runTest, reset } = useTests();
 
@@ -354,6 +355,20 @@ export function UsenetProviders({
       toastError(t("Couldn't save"), e);
     } finally {
       setSavingPrefix(false);
+    }
+  }
+
+  async function setStagedHealth(stagedHealth: boolean) {
+    if (!cfg || savingStaged) return;
+    setSavingStaged(true);
+    try {
+      await api.putSection("usenet", { stagedHealth });
+      toast.success(t("Setting saved"));
+      await config.reload();
+    } catch (e) {
+      toastError(t("Couldn't save"), e);
+    } finally {
+      setSavingStaged(false);
     }
   }
 
@@ -735,6 +750,21 @@ export function UsenetProviders({
               checked={cfg?.serveArticlePrefix === true}
               disabled={!cfg || savingPrefix || Boolean(prefixLock)}
               onChange={(e) => void setArticlePrefix(e.currentTarget.checked)}
+            />
+          }
+        />
+        <SettingsRow
+          setting="stagedHealth"
+          title={t("Start playback after a partial health check")}
+          description={t(
+            "Playback starts once the first part of the release check passes, and the rest of the same check runs in the background. If the background check finds missing articles, playback may switch to another file mid-play.",
+          )}
+          control={
+            <Switch
+              aria-label={t("Start playback after a partial health check")}
+              checked={cfg?.stagedHealth === true}
+              disabled={!cfg || savingStaged}
+              onChange={(e) => void setStagedHealth(e.currentTarget.checked)}
             />
           }
         />

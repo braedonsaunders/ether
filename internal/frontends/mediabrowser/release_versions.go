@@ -3,8 +3,10 @@ package mediabrowser
 import (
 	"context"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
@@ -175,10 +177,14 @@ func (i *instance) releaseVariants(r *http.Request, scope frontend.VersionScope,
 // handle machinery (and dialect shaping) the edition versions use. It returns
 // false when this viewer may not be issued the release, so the source is
 // omitted rather than offered with an unusable Id.
-func (i *instance) releaseVersionSourceWithHandle(r *http.Request, scope frontend.VersionScope, key frontend.RatingKey, original string, v frontend.ReleaseVariant, handle string) (map[string]any, bool) {
+//
+// choice, when not nil, is the viewer's track selection for v already read
+// by prefetchReleaseMenu; nil reads it here.
+func (i *instance) releaseVersionSourceWithHandle(r *http.Request, scope frontend.VersionScope, key frontend.RatingKey, original string, v frontend.ReleaseVariant, handle string, choice *viewerStreamChoice) (map[string]any, bool) {
 	if handle == "" {
 		return nil, false
 	}
+	i.listed.remember(scope, handle, key)
 	if offers, ok := i.host.VersionHandles.(frontend.VersionOfferRecorder); ok {
 		offers.RememberVersionOffer(scope, handle, v)
 	}
@@ -191,7 +197,11 @@ func (i *instance) releaseVersionSourceWithHandle(r *http.Request, scope fronten
 	if i.protocol == "jellyfin" {
 		i.jellyfinMediaSourceDTO(source, v.Info, false)
 	}
-	i.viewerStreamDefaults(r, scope.Viewer, key, original, source, v.Info)
+	if choice == nil {
+		i.viewerStreamDefaults(r, scope.Viewer, key, original, source, v.Info)
+	} else if choice.ok {
+		i.applyViewerStreams(source, v.Info, choice.selection)
+	}
 	applyLanguageVersionAudioDefault(source, v.Info, v.ID)
 	return source, true
 }
@@ -201,15 +211,18 @@ func (i *instance) detailVersionHandle(r *http.Request, scope frontend.VersionSc
 		return ""
 	}
 	ctx := i.identityContext(r)
+	var handle string
 	if preview, ok := i.host.VersionHandles.(frontend.VersionHandlePreview); ok && frontend.QuietIdentity(ctx) {
 		handles, _ := preview.PreviewVersionHandles(ctx, scope, item, []string{release})
-		return handles[release]
+		handle = handles[release]
+	} else {
+		handle, _ = i.host.VersionHandles.Issue(ctx, scope, item, release)
 	}
-	handle, _ := i.host.VersionHandles.Issue(ctx, scope, item, release)
+	i.listed.remember(scope, handle, item)
 	return handle
 }
 
-func (i *instance) releaseVersionSource(r *http.Request, scope frontend.VersionScope, key frontend.RatingKey, original string, v frontend.ReleaseVariant) (map[string]any, bool) {
+func (i *instance) releaseVersionSource(r *http.Request, scope frontend.VersionScope, key frontend.RatingKey, original string, v frontend.ReleaseVariant, choice *viewerStreamChoice) (map[string]any, bool) {
 	if i.host.VersionHandles == nil || v.Release.ID == "" {
 		return nil, false
 	}
@@ -217,7 +230,7 @@ func (i *instance) releaseVersionSource(r *http.Request, scope frontend.VersionS
 	if handle == "" {
 		return nil, false
 	}
-	return i.releaseVersionSourceWithHandle(r, scope, key, original, v, handle)
+	return i.releaseVersionSourceWithHandle(r, scope, key, original, v, handle, choice)
 }
 
 // releaseVersionSources appends one Auto source (today's source) followed by
@@ -279,18 +292,39 @@ func hasMediaStreams(source map[string]any) bool {
 // releaseVersionSourcesFor is releaseVersionSources with an already-resolved
 // variant list, so PlaybackInfo does not resolve it twice.
 func (i *instance) releaseVersionSourcesFor(r *http.Request, scope frontend.VersionScope, key frontend.RatingKey, original string, variants []frontend.ReleaseVariant, auto map[string]any) []any {
+	return i.releaseVersionSourcesWith(r, scope, key, original, variants, auto, nil)
+}
+
+// releaseVersionSourcesWith is releaseVersionSourcesFor using what
+// prefetchReleaseMenu already read for the same variants (nil reads it all
+// here). A handle batch that failed ahead of time is issued again here, so
+// the list matches one built without the prefetch.
+func (i *instance) releaseVersionSourcesWith(r *http.Request, scope frontend.VersionScope, key frontend.RatingKey, original string, variants []frontend.ReleaseVariant, auto map[string]any, prefetch *releaseMenuPrefetch) []any {
 	if len(variants) < 2 {
 		return nil
+	}
+	if prefetch != nil && !prefetch.wait(len(variants)) {
+		prefetch = nil
+	}
+	choice := func(n int) *viewerStreamChoice {
+		if prefetch == nil {
+			return nil
+		}
+		return &prefetch.choices[n]
 	}
 	out := make([]any, 0, len(variants))
 	if auto != nil {
 		auto["Name"] = autoVersionName
 		hadProbedStreams := auto["SupportsProbing"] == true
-		for _, v := range variants {
+		for n, v := range variants {
 			if v.Auto {
 				i.applyVersionMediaFacts(auto, ids.RatingKeyGUID(key), v.Info)
 				if !hadProbedStreams && auto["SupportsProbing"] == true {
-					i.viewerStreamDefaults(r, scope.Viewer, key, original, auto, v.Info)
+					if c := choice(n); c == nil {
+						i.viewerStreamDefaults(r, scope.Viewer, key, original, auto, v.Info)
+					} else if c.ok {
+						i.applyViewerStreams(auto, v.Info, c.selection)
+					}
 				}
 				break
 			}
@@ -299,27 +333,21 @@ func (i *instance) releaseVersionSourcesFor(r *http.Request, scope frontend.Vers
 	}
 	var batched map[string]string
 	if batch, ok := i.host.VersionHandles.(frontend.VersionHandleBatch); ok {
-		releases := make([]string, 0, len(variants))
-		seen := make(map[string]bool, len(variants))
-		for _, v := range variants {
-			if v.Auto || v.Release.ID == "" || seen[v.Release.ID] {
-				continue
-			}
-			seen[v.Release.ID] = true
-			releases = append(releases, v.Release.ID)
-		}
-		if len(releases) > 0 {
-			ctx := i.identityContext(r)
-			if preview, ok := i.host.VersionHandles.(frontend.VersionHandlePreview); ok && frontend.QuietIdentity(ctx) {
-				batched, _ = preview.PreviewVersionHandles(ctx, scope, key, releases)
+		if releases := menuReleases(variants); len(releases) > 0 {
+			if prefetch != nil && prefetch.issueErr == nil && prefetch.handles != nil {
+				batched = prefetch.handles
 			} else {
-				batched, _ = batch.IssueBatch(ctx, scope, key, releases)
+				start := time.Now()
+				batched, _ = i.issueMenuHandles(r, scope, key, batch, releases)
+				if prefetch != nil {
+					prefetch.issueTook += time.Since(start)
+				}
 			}
 		}
 	}
 	offered := 0
 	usedLabels := map[string]bool{autoVersionName: true}
-	for _, v := range variants {
+	for n, v := range variants {
 		if v.Auto {
 			continue
 		}
@@ -328,9 +356,9 @@ func (i *instance) releaseVersionSourcesFor(r *http.Request, scope frontend.Vers
 			ok     bool
 		)
 		if batched != nil {
-			source, ok = i.releaseVersionSourceWithHandle(r, scope, key, original, v, batched[v.Release.ID])
+			source, ok = i.releaseVersionSourceWithHandle(r, scope, key, original, v, batched[v.Release.ID], choice(n))
 		} else {
-			source, ok = i.releaseVersionSource(r, scope, key, original, v)
+			source, ok = i.releaseVersionSource(r, scope, key, original, v, choice(n))
 		}
 		if !ok {
 			continue
@@ -343,6 +371,104 @@ func (i *instance) releaseVersionSourcesFor(r *http.Request, scope frontend.Vers
 		return nil
 	}
 	return out
+}
+
+// menuReleases lists the distinct non-Auto releases a version list issues
+// handles for, in variant order.
+func menuReleases(variants []frontend.ReleaseVariant) []string {
+	releases := make([]string, 0, len(variants))
+	seen := make(map[string]bool, len(variants))
+	for _, v := range variants {
+		if v.Auto || v.Release.ID == "" || seen[v.Release.ID] {
+			continue
+		}
+		seen[v.Release.ID] = true
+		releases = append(releases, v.Release.ID)
+	}
+	return releases
+}
+
+// issueMenuHandles issues (or, for a quiet read, previews) the handles of a
+// version list in one batch.
+func (i *instance) issueMenuHandles(r *http.Request, scope frontend.VersionScope, key frontend.RatingKey, batch frontend.VersionHandleBatch, releases []string) (map[string]string, error) {
+	ctx := i.identityContext(r)
+	if preview, ok := i.host.VersionHandles.(frontend.VersionHandlePreview); ok && frontend.QuietIdentity(ctx) {
+		return preview.PreviewVersionHandles(ctx, scope, key, releases)
+	}
+	return batch.IssueBatch(ctx, scope, key, releases)
+}
+
+// releaseMenuPrefetch is the version list's handle batch and per-variant
+// track defaults, started once PlaybackInfo's plan settled that the list is
+// sent, so they run alongside the session open, the stream start and the
+// subtitle wait instead of after them. Fields other than done are written by
+// its goroutines before done closes and read by the handler only after wait.
+type releaseMenuPrefetch struct {
+	done chan struct{}
+	// handles and issueErr are the batch result; handles stays nil when no
+	// batch ran ahead (no batch capability or no release).
+	handles  map[string]string
+	issueErr error
+	// choices holds one track selection per variant, by index.
+	choices      []viewerStreamChoice
+	issueTook    time.Duration
+	defaultsTook time.Duration
+	// waited and consumed are the handler's own bookkeeping.
+	waited   time.Duration
+	consumed bool
+}
+
+// prefetchReleaseMenu starts the reads (and the handle batch's write) that
+// releaseVersionSourcesWith would otherwise do after the stream started.
+// Each goroutine works on its own copy of the variants' facts.
+func (i *instance) prefetchReleaseMenu(r *http.Request, scope frontend.VersionScope, key frontend.RatingKey, original string, variants []frontend.ReleaseVariant) *releaseMenuPrefetch {
+	if len(variants) < 2 {
+		return nil
+	}
+	p := &releaseMenuPrefetch{done: make(chan struct{}), choices: make([]viewerStreamChoice, len(variants))}
+	media := make([]frontend.MediaInfo, len(variants))
+	for n, v := range variants {
+		media[n] = v.Info
+		media[n].Streams = slices.Clone(v.Info.Streams)
+	}
+	releases := menuReleases(variants)
+	var wg sync.WaitGroup
+	if batch, ok := i.host.VersionHandles.(frontend.VersionHandleBatch); ok && len(releases) > 0 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			start := time.Now()
+			p.handles, p.issueErr = i.issueMenuHandles(r, scope, key, batch, releases)
+			p.issueTook = time.Since(start)
+		}()
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		start := time.Now()
+		for n := range media {
+			p.choices[n].selection, p.choices[n].ok = i.selectViewerStreams(r, scope.Viewer, key, original, media[n])
+		}
+		p.defaultsTook = time.Since(start)
+	}()
+	go func() {
+		wg.Wait()
+		close(p.done)
+	}()
+	return p
+}
+
+// wait blocks until the prefetch finished and reports whether it belongs to
+// a list of n variants.
+func (p *releaseMenuPrefetch) wait(n int) bool {
+	if p == nil {
+		return false
+	}
+	start := time.Now()
+	<-p.done
+	p.waited += time.Since(start)
+	p.consumed = true
+	return len(p.choices) == n
 }
 
 // issueReleaseHandle returns the scoped handle for one release, or "" when
@@ -448,7 +574,17 @@ func (i *instance) detailSources(r *http.Request, v *frontend.Viewer, token stri
 			return versionSources
 		}
 	}
+	if releaseID == "" && scopeErr == nil && v != nil && len(d.Versions) > 0 && strings.HasPrefix(d.Versions[0].ID, frontend.VersionSelectorPrefix) {
+		// Configured version slots list without the search, but a picked
+		// slot plays from it: start it now, as the Plex detail page does,
+		// without holding the page. Local editions never search.
+		frontend.RefillDetailSearch(i.host.Editions, v.ID, device(r).ID, d.Title)
+	}
 	needDefault := scopeErr != nil || len(d.Versions) == 0
+	// autoListed is set once the Auto slot is listed: it is the item's
+	// default source, so a version whose handle cannot be issued must not
+	// add that same source a second time.
+	autoListed := false
 	usedLabels := map[string]bool{autoVersionName: true}
 	for n, version := range d.Versions {
 		if releaseID != "" && version.ID != releaseID {
@@ -466,6 +602,7 @@ func (i *instance) detailSources(r *http.Request, v *frontend.Viewer, token stri
 				i.viewerStreamDefaults(r, v, key, d.Title.Language, auto, version.Media)
 			}
 			sources = append(sources, auto)
+			autoListed = true
 			continue
 		}
 		if scopeErr != nil {
@@ -501,7 +638,7 @@ func (i *instance) detailSources(r *http.Request, v *frontend.Viewer, token stri
 		applyLanguageVersionAudioDefault(source, version.Media, version.ID)
 		sources = append(sources, source)
 	}
-	if needDefault && releaseID == "" {
+	if needDefault && releaseID == "" && !autoListed {
 		if defaultSource == nil {
 			defaultSource = i.defaultMediaSource(r, v, token, key)
 		}

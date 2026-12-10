@@ -101,7 +101,19 @@ type addonBackend struct {
 	skipWarned   bool
 }
 
-var _ newznab.Backend = (*addonBackend)(nil)
+var (
+	_ newznab.Backend             = (*addonBackend)(nil)
+	_ newznab.PurposeAwareBackend = (*addonBackend)(nil)
+)
+
+// SearchDependsOnPurpose implements newznab.PurposeAwareBackend: a hosted
+// Ether source plugin is told why Ether searched (hostedSearchPurpose) and
+// may answer a detail page differently from Play. An unknown record counts
+// as one.
+func (b *addonBackend) SearchDependsOnPurpose(ctx context.Context) bool {
+	_, rec, err := b.record(ctx)
+	return err != nil || (rec.Manifest.Ether != nil && rec.Manifest.Ether.Runtime.Kind == "hosted")
+}
 
 func (b *addonBackend) record(ctx context.Context) (*plugins.Manager, plugins.Record, error) {
 	b.s.mu.RLock()

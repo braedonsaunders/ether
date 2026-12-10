@@ -130,7 +130,15 @@ type personalIdentityCache struct {
 	inflight   map[string]chan struct{}
 	pending    []personalCredit
 	issueTimer *time.Timer
+	// saveSeq numbers each viewer's saved list, so a save deferred behind a
+	// play start never overwrites a newer one.
+	saveSeq map[string]uint64
 }
+
+// personalSaveDeferLimit bounds how long a background save of a viewer's
+// library list waits for foreground play preparations to finish. After it
+// the save runs anyway.
+const personalSaveDeferLimit = 10 * time.Second
 
 // rowSnapshotter is the authorized home without minting receipts. Silo uses
 // the same split so a shelf read is not an impression.
@@ -222,12 +230,16 @@ func (i *instance) warmPersonalIdentities(key string, gen int64, cfg personalHom
 	i.personal.inflight[key] = done
 	i.personal.mu.Unlock()
 	if !i.startBackground(func(parent context.Context) {
-		defer func() {
-			i.personal.mu.Lock()
-			delete(i.personal.inflight, key)
-			close(done)
-			i.personal.mu.Unlock()
-		}()
+		var finish sync.Once
+		finished := func() {
+			finish.Do(func() {
+				i.personal.mu.Lock()
+				delete(i.personal.inflight, key)
+				close(done)
+				i.personal.mu.Unlock()
+			})
+		}
+		defer finished()
 		ctx, cancel := context.WithTimeout(parent, 15*time.Second)
 		defer cancel()
 		loaded := i.loadPersonalShelves(ctx, &viewer, dev)
@@ -242,7 +254,12 @@ func (i *instance) warmPersonalIdentities(key string, gen int64, cfg personalHom
 			shelf.row.Handle = ""
 			identities[n] = shelf
 		}
-		i.storePersonalIdentities(key, gen, cfg, &viewer, identities)
+		save := i.cachePersonalIdentities(key, gen, cfg, &viewer, identities)
+		// Waiters need the list, not the disk copy: release them first.
+		finished()
+		if save != nil {
+			i.savePersonalIdentitiesAfterPlays(parent, save)
+		}
 	}) {
 		i.personal.mu.Lock()
 		delete(i.personal.inflight, key)
@@ -331,10 +348,27 @@ func decodeShelves(body []byte) ([]personalShelf, error) {
 }
 
 func (i *instance) storePersonalIdentities(key string, gen int64, cfg personalHomeConfig, v *frontend.Viewer, identities []personalShelf) {
+	if save := i.cachePersonalIdentities(key, gen, cfg, v, identities); save != nil {
+		i.savePersonalIdentities(save)
+	}
+}
+
+// personalHomeSave is one viewer's library list waiting to be written.
+type personalHomeSave struct {
+	cfg        personalHomeConfig
+	viewerID   int64
+	savedKey   string
+	seq        uint64
+	identities []personalShelf
+}
+
+// cachePersonalIdentities updates the in-memory lists and returns the disk
+// save to run, or nil when there is none.
+func (i *instance) cachePersonalIdentities(key string, gen int64, cfg personalHomeConfig, v *frontend.Viewer, identities []personalShelf) *personalHomeSave {
 	i.personal.mu.Lock()
 	if cfg != i.personalConfig() {
 		i.personal.mu.Unlock()
-		return
+		return nil
 	}
 	if i.personal.items == nil {
 		i.personal.items = map[string]personalIdentitySlot{}
@@ -361,17 +395,47 @@ func (i *instance) storePersonalIdentities(key string, gen int64, cfg personalHo
 			delete(i.personal.items, existing)
 		}
 	}
+	if i.personal.saveSeq == nil {
+		i.personal.saveSeq = map[string]uint64{}
+	}
+	i.personal.saveSeq[savedKey]++
+	seq := i.personal.saveSeq[savedKey]
 	i.personal.mu.Unlock()
-	if i.host.PersonalHomes == nil || cfg != i.personalConfig() {
+	if i.host.PersonalHomes == nil {
+		return nil
+	}
+	return &personalHomeSave{cfg: cfg, viewerID: v.ID, savedKey: savedKey, seq: seq, identities: identities}
+}
+
+// savePersonalIdentitiesAfterPlays writes a background save once no
+// foreground play preparation is running, waiting at most
+// personalSaveDeferLimit: the write would otherwise queue for SQLite's
+// single writer ahead of the play's own writes. It is deferred, never dropped;
+// only a newer save of the same list replaces it.
+func (i *instance) savePersonalIdentitiesAfterPlays(ctx context.Context, save *personalHomeSave) {
+	if waited, deferred := i.plays.waitIdle(ctx, personalSaveDeferLimit); deferred && i.host.Log != nil {
+		i.host.Log.Info("personal home save deferred", "frontend", i.protocol, "deferred_ms", waited.Milliseconds())
+	}
+	i.savePersonalIdentities(save)
+}
+
+func (i *instance) savePersonalIdentities(save *personalHomeSave) {
+	if save == nil || i.host.PersonalHomes == nil || save.cfg != i.personalConfig() {
 		return
 	}
-	body, err := encodeShelves(identities)
+	i.personal.mu.Lock()
+	superseded := i.personal.saveSeq[save.savedKey] != save.seq
+	i.personal.mu.Unlock()
+	if superseded {
+		return
+	}
+	body, err := encodeShelves(save.identities)
 	if err != nil {
 		return
 	}
 	ctx, cancel := context.WithTimeout(i.life, 2*time.Second)
 	defer cancel()
-	if err := i.host.PersonalHomes.SavePersonalHome(ctx, string(i.protocol), v.ID, personalConfigKey(cfg), body); err != nil && i.host.Log != nil {
+	if err := i.host.PersonalHomes.SavePersonalHome(ctx, string(i.protocol), save.viewerID, personalConfigKey(save.cfg), body); err != nil && i.host.Log != nil {
 		i.host.Log.Warn("personal home save", "err", err)
 	}
 }

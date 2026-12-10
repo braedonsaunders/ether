@@ -50,7 +50,7 @@ func mount(ctx context.Context, host frontend.Host, machineID string, protocol f
 	r := &route.Router{}
 
 	life, cancel := context.WithCancel(ctx)
-	inst := &instance{host: host, info: info, router: r, protocol: protocol, life: life, cancel: cancel, extraClient: newExtraHTTPClient(host.DirectProxy), anon: newAnonIndex()}
+	inst := &instance{host: host, info: info, router: r, protocol: protocol, life: life, cancel: cancel, extraClient: newExtraHTTPClient(host.DirectProxy), anon: newAnonIndex(), plays: foregroundPlays}
 	if protocol == "jellyfin" && host.ClientsDir != "" {
 		inst.webClient = webclient.New(filepath.Join(host.ClientsDir, "jellyfin-web"), host.MetadataHTTP)
 		inst.webClient.ReadOnly = host.ClientsDirReadOnly
@@ -230,6 +230,7 @@ type instance struct {
 	pages       *browseCache
 	itemJSON    itemJSONCache
 	bookFiles   bookFileCache
+	listed      listedParents
 	credits     playCredits
 	personal    personalIdentityCache
 	views       viewFactCache
@@ -244,6 +245,9 @@ type instance struct {
 	// subtitleLists records whether the last item source sent to a viewer
 	// listed subtitle tracks (see subtitle_lists.go).
 	subtitleLists subtitleListShown
+	// plays counts foreground play preparations; background saves wait for
+	// them (see play_preparation.go). Nil never waits.
+	plays *playPreparations
 }
 
 func (i *instance) Handler() http.Handler {

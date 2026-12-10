@@ -225,6 +225,10 @@ func (s *Session) serveSegment(w http.ResponseWriter, r *http.Request, t, n int)
 		}
 		if availability == segmentReady {
 			s.log.Debug("segment ready to send", "segment", n, "track", t, "ready_after", time.Since(waitStart), "restarts", restarts)
+			var timing *firstSegmentTiming
+			if r.Method == http.MethodGet {
+				timing = s.firstSegmentTimingLocked(t, n, time.Since(waitStart))
+			}
 			// The segment is already on disk. A throttle stop still resumes
 			// here so the encoder continues ahead of this playhead.
 			s.throttleLocked()
@@ -232,6 +236,7 @@ func (s *Session) serveSegment(w http.ResponseWriter, r *http.Request, t, n int)
 			s.mu.Unlock()
 			if s.serveFiles(w, r, paths, t, n) {
 				pw.delivered(paths)
+				s.logFirstSegmentSent(timing)
 				return
 			}
 			s.mu.Lock()

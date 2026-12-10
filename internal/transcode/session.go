@@ -112,6 +112,12 @@ type Session struct {
 	sessionEncoding
 	sessionDelivery
 	sessionAdaptation
+
+	// Startup timing for the one "first segment sent" line. Guarded by mu.
+	playbackStartedAt time.Time // playback session start, when the caller knows it
+	firstFFmpegAt     time.Time // the session's first ffmpeg start
+	firstSentLogged   bool
+	openingNote       openingNote
 }
 
 // IndependentSegments implements core.HLSIndependentSegments. It reports

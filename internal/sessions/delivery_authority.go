@@ -78,7 +78,7 @@ const deliveryTokenKeep = 100_000
 
 // Prune deletes delivery tokens older than the newest deliveryTokenKeep,
 // expired transient session handles/connections/flows, and stale device
-// capability rows, reporting the rows removed.
+// capability and declared play caps rows, reporting the rows removed.
 func (b *Broker) Prune(ctx context.Context) (int64, error) {
 	if b == nil || b.deps.DB == nil {
 		return 0, nil
@@ -105,6 +105,7 @@ func (b *Broker) Prune(ctx context.Context) (int64, error) {
 		{`DELETE FROM plex_decision_arms WHERE (user_id,client_id,session_id,title_key) IN (SELECT user_id,client_id,session_id,title_key FROM plex_decision_arms WHERE expires<=? ORDER BY expires LIMIT ?)`, []any{nowMS}},
 		{`DELETE FROM plex_version_flows WHERE (user_id,client_id,title_key) IN (SELECT user_id,client_id,title_key FROM plex_version_flows WHERE expires<=? ORDER BY expires LIMIT ?)`, []any{nowMS}},
 		{`DELETE FROM sessions_devices WHERE (viewer_id,protocol,device_id) IN (SELECT viewer_id,protocol,device_id FROM sessions_devices WHERE updated_at<? ORDER BY updated_at LIMIT ?)`, []any{deviceCutoff}},
+		{`DELETE FROM sessions_play_caps WHERE (viewer_id,protocol,device_id) IN (SELECT viewer_id,protocol,device_id FROM sessions_play_caps WHERE updated_at<? ORDER BY updated_at LIMIT ?)`, []any{now.Add(-playCapsTTL).UnixMilli()}},
 	}
 	for _, st := range steps {
 		n, err := store.PruneBatched(ctx, db, st.del, st.args...)

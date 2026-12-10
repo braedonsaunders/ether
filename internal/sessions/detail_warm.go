@@ -2,6 +2,7 @@ package sessions
 
 import (
 	"context"
+	"reflect"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -17,8 +18,9 @@ const playCapsTTL = 7 * 24 * time.Hour
 const maxRememberedPlayCaps = 4096
 
 type rememberedPlayCaps struct {
-	caps core.ClientCaps
-	at   time.Time
+	caps   core.ClientCaps
+	at     time.Time
+	stored time.Time // when this declaration was last written to the database
 }
 
 var _ frontend.DetailWarmer = (*Broker)(nil)
@@ -85,28 +87,30 @@ func capsWiden(next, prev core.ClientCaps) bool {
 // rememberPlayCaps keeps the latest declared caps (before owner limits) of
 // one viewer's device on one surface. When the declaration widened since the
 // detail page warmed key, that warm entry is dropped before Prepare.
-func (b *Broker) rememberPlayCaps(viewer *core.Viewer, protocol frontend.Protocol, device core.Device, key core.RatingKey, caps core.ClientCaps) {
+func (b *Broker) rememberPlayCaps(ctx context.Context, viewer *core.Viewer, protocol frontend.Protocol, device core.Device, key core.RatingKey, caps core.ClientCaps) {
 	if viewer == nil || device.ID == "" || len(device.ID) > 1024 {
 		return
 	}
-	if prev, ok := b.rememberedPlayCaps(viewer.ID, protocol, device.ID); ok && capsWiden(caps, prev) {
+	if prev, ok := b.rememberedPlayCaps(ctx, viewer.ID, protocol, device.ID); ok && capsWiden(caps, prev) {
 		if d, ok := b.deps.Playback.(warmDiscarder); ok {
 			d.DiscardWarm(viewer, b.playCaps(viewer, protocol, device, prev), key)
 		}
 	}
-	b.storePlayCaps(viewer.ID, protocol, device.ID, caps)
+	b.storePlayCaps(ctx, viewer.ID, protocol, device.ID, caps)
 }
 
-func (b *Broker) storePlayCaps(viewer int64, protocol frontend.Protocol, device string, caps core.ClientCaps) {
+// storePlayCaps remembers a declaration and writes it to the database when
+// it changed or its stored time is older than playCapsRewrite.
+func (b *Broker) storePlayCaps(ctx context.Context, viewer int64, protocol frontend.Protocol, device string, caps core.ClientCaps) {
 	caps = copyRequest(frontend.PlanRequest{Caps: caps}).Caps
 	now := b.deps.Now()
 	key := deviceKey{viewer: viewer, protocol: protocol, device: device}
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	if b.playCapsByDevice == nil {
 		b.playCapsByDevice = make(map[deviceKey]rememberedPlayCaps)
 	}
-	if _, ok := b.playCapsByDevice[key]; !ok && len(b.playCapsByDevice) >= maxRememberedPlayCaps {
+	prev, had := b.playCapsByDevice[key]
+	if !had && len(b.playCapsByDevice) >= maxRememberedPlayCaps {
 		var oldest deviceKey
 		var at time.Time
 		for k, e := range b.playCapsByDevice {
@@ -116,36 +120,73 @@ func (b *Broker) storePlayCaps(viewer int64, protocol frontend.Protocol, device 
 		}
 		delete(b.playCapsByDevice, oldest)
 	}
-	b.playCapsByDevice[key] = rememberedPlayCaps{caps: caps, at: now}
+	stored := prev.stored
+	write := !had || stored.IsZero() || now.Sub(stored) >= playCapsRewrite || !reflect.DeepEqual(prev.caps, caps)
+	if write {
+		stored = now
+	}
+	b.playCapsByDevice[key] = rememberedPlayCaps{caps: caps, at: now, stored: stored}
+	b.mu.Unlock()
+	if write {
+		b.persistPlayCaps(ctx, key, caps, now)
+	}
 }
 
-func (b *Broker) rememberedPlayCaps(viewer int64, protocol frontend.Protocol, device string) (core.ClientCaps, bool) {
+// rememberedPlayCaps returns a device's declaration from memory, or from the
+// database after a restart, within playCapsTTL of when it was declared.
+func (b *Broker) rememberedPlayCaps(ctx context.Context, viewer int64, protocol frontend.Protocol, device string) (core.ClientCaps, bool) {
 	key := deviceKey{viewer: viewer, protocol: protocol, device: device}
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	e, ok := b.playCapsByDevice[key]
-	if !ok || b.deps.Now().Sub(e.at) > playCapsTTL {
+	b.mu.Unlock()
+	if ok && b.deps.Now().Sub(e.at) <= playCapsTTL {
+		return copyRequest(frontend.PlanRequest{Caps: e.caps}).Caps, true
+	}
+	caps, at, ok := b.loadPlayCaps(ctx, key)
+	if !ok {
 		return core.ClientCaps{}, false
 	}
-	return copyRequest(frontend.PlanRequest{Caps: e.caps}).Caps, true
+	b.mu.Lock()
+	if b.playCapsByDevice == nil {
+		b.playCapsByDevice = make(map[deviceKey]rememberedPlayCaps)
+	}
+	if cur, ok := b.playCapsByDevice[key]; !ok || cur.at.Before(at) {
+		if !ok && len(b.playCapsByDevice) >= maxRememberedPlayCaps {
+			b.mu.Unlock()
+			return copyRequest(frontend.PlanRequest{Caps: caps}).Caps, true
+		}
+		b.playCapsByDevice[key] = rememberedPlayCaps{caps: copyRequest(frontend.PlanRequest{Caps: caps}).Caps, at: at, stored: at}
+	}
+	b.mu.Unlock()
+	return caps, true
 }
 
 // WarmDetail implements frontend.DetailWarmer. Jellyfin can warm from
 // inferred caps when a detail request explicitly asks for media sources.
 // A declaration is preferred when the device's network locality still matches.
+//
+// With Intent.ExactVersion, Version is the scoped handle of a non-Auto version
+// the viewer is about to play (Jellyfin Web reads its item right before
+// Play). That version's source check runs ahead instead (precheckVersion);
+// no warm entry is made, so Auto's warm-up and Auto plays are unchanged.
 func (b *Broker) WarmDetail(ctx context.Context, req frontend.PlanRequest) bool {
-	if req.Protocol == "" || b.policy(req.Protocol).ExternalAdmission || req.Device.ID == "" || req.Viewer == nil || req.Item == 0 || req.Channel != "" || req.Version != "" || req.Intent.Hints != nil {
+	if req.Protocol == "" || b.policy(req.Protocol).ExternalAdmission || req.Device.ID == "" || req.Viewer == nil || req.Item == 0 || req.Channel != "" || req.Intent.Hints != nil {
+		return false
+	}
+	exact := req.Version != ""
+	if exact && (!req.Intent.ExactVersion || req.Intent.AutoVersion || b.deps.DB == nil) {
 		return false
 	}
 	warm, ok := b.deps.Playback.(core.Prewarmer)
-	if !ok {
+	pre, preOK := b.deps.Playback.(core.VersionPrechecker)
+	if (!exact && !ok) || (exact && !preOK) {
 		return false
 	}
 	v, err := b.viewer(ctx, req.Viewer)
 	if err != nil {
 		return false
 	}
-	declared, ok := b.rememberedPlayCaps(v.ID, req.Protocol, req.Device.ID)
+	declared, ok := b.rememberedPlayCaps(ctx, v.ID, req.Protocol, req.Device.ID)
 	if req.Intent.DeclaredCaps || (!ok && req.Protocol == "jellyfin" && req.Intent.ReadTracks) {
 		declared, ok = req.Caps, true
 	}
@@ -167,9 +208,45 @@ func (b *Broker) WarmDetail(ctx context.Context, req frontend.PlanRequest) bool 
 		return false
 	}
 	if req.Intent.DeclaredCaps {
-		b.rememberPlayCaps(v, req.Protocol, req.Device, req.Item, declared)
+		b.rememberPlayCaps(ctx, v, req.Protocol, req.Device, req.Item, declared)
 	}
-	return warm.Prewarm(context.WithoutCancel(ctx), v, req.Item, b.playCaps(v, req.Protocol, req.Device, declared), core.PrewarmOptions{
+	caps := b.playCaps(v, req.Protocol, req.Device, declared)
+	if exact {
+		return b.precheckVersion(ctx, pre, v, title, req, caps)
+	}
+	return warm.Prewarm(context.WithoutCancel(ctx), v, req.Item, caps, core.PrewarmOptions{
 		Reason: core.PrewarmDetail, PlayIntent: true, MetadataOnly: true,
 	})
+}
+
+// precheckVersion runs a picked version's source check ahead of its Play.
+// The handle must still name req.Item (and req.ResolvedRelease, when the
+// caller resolved it) on this surface. The release checked is the one Plan
+// opens for that handle: the release the viewer's menu showed for it, or
+// for a slot shown before any release filled it, the slot's current local
+// pick, recovered exactly as Plan recovers it.
+func (b *Broker) precheckVersion(ctx context.Context, pre core.VersionPrechecker, v *core.Viewer, title *core.Title, req frontend.PlanRequest, caps core.ClientCaps) bool {
+	h := &versionHandles{db: b.deps.DB, broker: b, protocol: req.Protocol}
+	scope := frontend.VersionScope{Viewer: v, Device: req.Device, Protocol: req.Protocol, Caps: req.Caps}
+	item, release, err := h.lookupRow(frontend.WithQuietIdentity(ctx), scope, req.Version)
+	if err != nil || item != req.Item || release == "" || (req.ResolvedRelease != "" && release != req.ResolvedRelease) || core.IsAutoVersionSelector(release) {
+		return false
+	}
+	shown := b.shownVersionOffer(req.Protocol, v.ID, req.Device.ID, normalizeVersionHandle(req.Version))
+	if core.IsExplicitVersionSlotSelector(release) && shown.Release.ID == "" && b.deps.ProjectVersionSlots != nil {
+		local := core.WithLocalResponse(core.WithColdDetail(ctx, title.Key))
+		slots, _ := b.deps.ProjectVersionSlots(local, core.ResolveRequest{Title: title, Client: caps, User: v}, core.MaxVariants, true)
+		for _, slot := range slots {
+			if slot.ID == release {
+				shown = slot
+				break
+			}
+		}
+	}
+	offer := shown.Release
+	if offer.ID != "" && (core.IsExplicitVersionSlotSelector(offer.ID) || core.IsAutoVersionSelector(offer.ID) ||
+		(!core.IsExplicitVersionSlotSelector(release) && offer.ID != release)) {
+		offer = core.Release{} // a placeholder, or another release than the handle names
+	}
+	return pre.PrecheckVersion(context.WithoutCancel(ctx), v, req.Item, caps, release, offer)
 }

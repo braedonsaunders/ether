@@ -643,6 +643,9 @@ func (m *Manager) prewarm(requestCtx context.Context, user *core.User, key core.
 		m.mu.Unlock()
 		if reason == core.PrewarmDetail && !opts.DuringPlayback {
 			m.scheduleVersionProbes(user, key, caps)
+			if !playProbe && !cachedMetadata {
+				m.scheduleVersionPrechecks(user, key, caps, "", core.Release{}, detailVersionPrechecks)
+			}
 		}
 		return accepted
 	}
@@ -700,8 +703,16 @@ func (m *Manager) prewarm(requestCtx context.Context, user *core.User, key core.
 	}
 	// Active playback takes priority over speculation, unless the caller
 	// is warming the next thing while the viewer watches (a trailer or
-	// the end of a film).
-	if !metadata && !opts.DuringPlayback && m.hasActivePlaybackLocked() {
+	// the end of a film). A detail warm (a viewer opened a title page) is
+	// small and the clearest sign of the next play, so only that viewer's
+	// own playback holds it back; other viewers watching do not.
+	busy := !metadata && !opts.DuringPlayback
+	if busy && reason == core.PrewarmDetail {
+		busy = m.userPlaybackActiveLocked(user.ID)
+	} else if busy {
+		busy = m.hasActivePlaybackLocked()
+	}
+	if busy {
 		m.mu.Unlock()
 		return false
 	}
@@ -822,6 +833,11 @@ func (m *Manager) prewarm(requestCtx context.Context, user *core.User, key core.
 		}
 		if reason == core.PrewarmDetail && !opts.DuringPlayback {
 			defer m.scheduleVersionProbes(&u, key, caps)
+			if !playProbe && !cachedMetadata {
+				// The page's filled version slots get their source check
+				// now, beside Auto's warm-up; a picked slot's Play reuses it.
+				m.scheduleVersionPrechecks(&u, key, caps, "", core.Release{}, detailVersionPrechecks)
+			}
 		}
 		// Warming must not override the source that actually survived the
 		// previous playback with the original, slower top-ranked release.
@@ -1628,7 +1644,7 @@ func waitWarmChan(ctx context.Context, ch <-chan struct{}, deadline time.Time) b
 // takeWarmResolution consumes the warm entry for id when its release is
 // acceptable for the Play-time profile and caps (and, for a variant,
 // is the picked release); an unacceptable entry is discarded.
-func (m *Manager) takeWarmResolution(ctx context.Context, id identity, profile core.QualityProfile, caps core.ClientCaps, prefer, originalLanguage string) *warmEntry {
+func (m *Manager) takeWarmResolution(ctx context.Context, id identity, profile core.QualityProfile, caps core.ClientCaps, prefer, originalLanguage string) (taken *warmEntry) {
 	// Warm facts are keyed by viewer/device/title, then checked against the
 	// selected release below; a plan's variant identity is not a warm key.
 	id.variant, id.exact = "", false
@@ -1668,13 +1684,26 @@ func (m *Manager) takeWarmResolution(ctx context.Context, id identity, profile c
 		e.caps.HDR10 == caps.HDR10 && e.caps.DolbyVision == caps.DolbyVision
 	m.mu.Unlock()
 	if caps.Protocol == "jellyfin" && core.IsPlaybackDelivery(ctx) && !e.playProbe && !e.isPromoted() {
-		select {
-		case <-e.done:
-		default:
+		// A Jellyfin detail page can warm from inferred caps (ReadTracks),
+		// so only a warm-up made with Play's own selection inputs stands in
+		// for it. Queue prefetches never get here: mediabrowser drops their
+		// playback delivery mark (deferQueuedPlayback). A running warm-up
+		// with the same selection is joined like on the other frontends:
+		// promoted to Play's foreground work, waited for up to takeWarmBudget.
+		if !sameSelection {
 			return nil
 		}
-		if !sameSelection || !e.openingProven() {
-			return nil
+		select {
+		case <-e.done:
+			if !e.openingProven() {
+				return nil
+			}
+		default:
+			joined := time.Now()
+			defer func() {
+				m.log.Info("jellyfin play joined a running warm-up", "key", id.key, "waited_ms", time.Since(joined).Milliseconds(),
+					"promoted", e.foreground != nil, "taken", taken != nil)
+			}()
 		}
 	}
 	// Once Play is waiting, this is foreground preparation. Keep its
@@ -1822,6 +1851,26 @@ func (m *Manager) hasActivePlaybackLocked() bool {
 		return true
 	}
 	for _, s := range m.sessions {
+		s.mu.Lock()
+		active := s.stopAt.IsZero() && s.viewerState != "paused"
+		s.mu.Unlock()
+		if active {
+			return true
+		}
+	}
+	return false
+}
+
+// userPlaybackActiveLocked reports a playback of userID that is starting
+// or playing (not paused or stopped).
+func (m *Manager) userPlaybackActiveLocked(userID int64) bool {
+	if m.pending[userID] > 0 {
+		return true
+	}
+	for _, s := range m.sessions {
+		if s.ident.userID != userID {
+			continue
+		}
 		s.mu.Lock()
 		active := s.stopAt.IsZero() && s.viewerState != "paused"
 		s.mu.Unlock()

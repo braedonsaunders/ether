@@ -842,6 +842,17 @@ file under these names:
   CRC is checked. The rest of the response and the cache wait for the check;
   if the checked article differs from what was sent, the response ends.
   `ETHER_USENET_SERVE_ARTICLE_PREFIX` sets and locks it.
+- `usenet.stagedHealth` (off by default; **Start playback after a partial
+  health check** on the Usenet page): a Play's release check answers once
+  its first part passes (the opening articles, the BODY probes, the last
+  article and a third of the spread sample); the rest of the same sample is
+  checked in the background, so every release is still checked as fully as
+  before. A release the background check finds damaged is treated exactly as
+  a failed check. A session Ether transcodes starts at once and, if damage
+  is found, switches to another release mid-play; any other session waits
+  for the background verdict after its file is opened, so it never needs a
+  switch. After the 6-hour trust of a passed check expires, a smaller quick
+  re-check gates Play and the full sample again runs in the background.
 
 Preview thumbnails appear while a title plays and fill in as playback
 progresses.

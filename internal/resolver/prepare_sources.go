@@ -83,6 +83,26 @@ func (s *Service) prepareSources(ctx context.Context, cands []candidate, title *
 		defer scope.close()
 	}
 	discoveryStart := time.Now()
+	// On a viewer's Auto Play (equivalentGraceKey) a healthy backup that is
+	// equivalent and no worse in audio or HDR (earlyEquivalent) waits less:
+	// the grace counts from when this Play's source discovery began, and
+	// once the backup is healthy at most the lead's hedge delay remains.
+	origin, shortGrace := equivalentGraceFrom(ctx)
+	graceFrom := discoveryStart
+	if shortGrace && !origin.IsZero() && origin.Before(graceFrom) {
+		graceFrom = origin
+	}
+	holdOutcome, holdCapped, adopted := "cancelled", false, false
+	defer func() {
+		s.log.Info("resolver: source preparation hold",
+			"hold_ms", time.Since(discoveryStart).Milliseconds(),
+			"outcome", holdOutcome,
+			"torrents", len(releases),
+			"short_grace", shortGrace,
+			"grace_from_discovery_ms", discoveryStart.Sub(graceFrom).Milliseconds(),
+			"capped", holdCapped,
+			"adopted_check", adopted)
+	}()
 	// This is the same independent Usenet hedge that ranked validation
 	// would run next. Start its grab/health check while torrent hashes
 	// and cache status are discovered, and reuse its exact result later.
@@ -108,12 +128,35 @@ func (s *Service) prepareSources(ctx context.Context, cands []candidate, title *
 			}
 		}
 	}
-	startHedge(0)
+	// An early check from discovery that already passed is a healthy backup
+	// in hand: on an Auto Play it is used as is, with no new check or grab.
+	if shortGrace && core.PlaybackAudioSearch(ctx) == nil && !s.usenetBackingOff() {
+		for i := 1; i < len(cands) && i < maxHealthAttempts-2; i++ {
+			c := cands[i]
+			if c.rel.Protocol != core.ProtocolUsenet || c.prepared == nil || !eligible(c) {
+				continue
+			}
+			select {
+			case <-c.prepared.done:
+				if c.prepared.result.healthy && c.prepared.result.err == nil {
+					hedge, hedgeIdx, adopted = c.prepared, i, true
+				}
+			default:
+			}
+			if adopted {
+				break
+			}
+		}
+	}
+	if !adopted {
+		startHedge(0)
+	}
 	pctx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
 	prep := &pendingPrep{cancel: cancel, done: make(chan []core.Release, 1)}
 	scope.preps = append(scope.preps, prep)
 	go func() { prep.done <- p.PrepareSources(pctx, releases) }()
 	apply := func(prepared []core.Release) []candidate {
+		holdOutcome = "prepared"
 		prep.consumed = true
 		cancel()
 		byID := make(map[string]core.Release, len(prepared))
@@ -147,6 +190,19 @@ func (s *Service) prepareSources(ctx context.Context, cands []candidate, title *
 		}
 		return true
 	}
+	// earlyFor: the ready backup is no worse in audio or HDR than the lead
+	// and every torrent preparation could still promote.
+	earlyFor := func(ready int) bool {
+		if !earlyEquivalent(cands[0], cands[ready]) {
+			return false
+		}
+		for _, ti := range torrents {
+			if ti != ready && !earlyEquivalent(cands[ti], cands[ready]) {
+				return false
+			}
+		}
+		return true
+	}
 	// abandon stops waiting for preparation: ranked validation proceeds
 	// with the ready source, its grace counted from discovery start.
 	// The scope still cancels and joins the preparation goroutine.
@@ -157,6 +213,7 @@ func (s *Service) prepareSources(ctx context.Context, cands []candidate, title *
 		default:
 		}
 		cancel()
+		holdOutcome = "healthy backup"
 		cands[0].graceStart = discoveryStart
 		return cands
 	}
@@ -176,7 +233,7 @@ func (s *Service) prepareSources(ctx context.Context, cands []candidate, title *
 		case prepared := <-prep.done:
 			return apply(prepared)
 		case <-hedgeDone:
-			v, ready := hedge.result, hedgeIdx
+			v, ready, hedgeCheck := hedge.result, hedgeIdx, hedge
 			hedge = nil
 			if ctx.Err() != nil {
 				cancel()
@@ -194,7 +251,19 @@ func (s *Service) prepareSources(ctx context.Context, cands []candidate, title *
 				// checks. It may proceed once preparation has had the
 				// same grace ranked validation gives a preferred source.
 				if canProceed(ready) {
-					if wait := time.Until(discoveryStart.Add(rankedSourceGrace)); wait <= 0 {
+					wait := time.Until(discoveryStart.Add(rankedSourceGrace))
+					if shortGrace && earlyFor(ready) {
+						wait = time.Until(graceFrom.Add(rankedSourceGrace))
+						// Count the cap from when the backup was healthy.
+						healthyAt := time.Now()
+						if !hedgeCheck.finished.IsZero() {
+							healthyAt = hedgeCheck.finished
+						}
+						if left := time.Until(healthyAt.Add(s.healthHedgeDelay(cands[0].rel))); left < wait {
+							wait, holdCapped = left, true
+						}
+					}
+					if wait <= 0 {
 						return abandon()
 					} else if timer == nil {
 						timer = time.NewTimer(wait)

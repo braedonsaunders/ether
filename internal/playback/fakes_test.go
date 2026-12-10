@@ -654,6 +654,7 @@ type harness struct {
 	nativeTrailer func(context.Context, core.MediaSource, *core.MediaInfo) bool
 	testEngine    core.Engine
 	testTranscode core.Transcoder
+	testResolver  core.Resolver // replaces resolver as the Manager's dependency when set
 }
 
 var (
@@ -732,8 +733,12 @@ func newHarness(t *testing.T, rels []*fakeRelease, ids []string, opts ...harness
 	if h.testTranscode != nil {
 		transcoder = h.testTranscode
 	}
+	var resolver core.Resolver = h.resolver
+	if h.testResolver != nil {
+		resolver = h.testResolver
+	}
 	m, err := New(Deps{
-		Resolver:   h.resolver,
+		Resolver:   resolver,
 		Engine:     engine,
 		Transcoder: transcoder,
 		Catalog:    h.catalog,

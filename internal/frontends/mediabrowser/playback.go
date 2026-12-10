@@ -238,6 +238,7 @@ func queryBool(r *http.Request, key string, def bool) bool {
 	return v
 }
 func (i *instance) playbackInfo(w http.ResponseWriter, r *http.Request) {
+	requested := time.Now()
 	v, credential, err := i.viewer(r)
 	if err != nil || v == nil {
 		http.Error(w, "Unauthorized", 401)
@@ -286,10 +287,20 @@ func (i *instance) playbackInfo(w http.ResponseWriter, r *http.Request) {
 	adaptiveHLS := queryBool(r, "EnableAdaptiveBitrateStreaming", false)
 	capability.Client.AwaitAdmissionIndex = capability.Client.AwaitAdmissionIndex || adaptiveHLS
 	scope := frontend.VersionScope{Viewer: v, Device: dev, Protocol: i.protocol, Caps: capability.Client}
+	timings := newPlaybackInfoTimings(r)
+	defer i.logPlaybackInfoTimings(r, timings)
 	versionFromItem := ""
+	// itemSource is the version an item id that is itself a version handle
+	// resolved to; the version check below reuses it rather than resolving
+	// the same handle for the same item again.
+	var itemSource *resolvedPlaybackSource
 	if itemIDError != nil {
-		if target, _, _, e := i.resolvePlaybackSource(r, scope, 0, wireID); e == nil && target != 0 {
+		started := time.Now()
+		target, kind, tag, e := i.resolvePlaybackSource(r, scope, 0, wireID)
+		timings.handle += time.Since(started)
+		if e == nil && target != 0 {
 			key, versionFromItem = target, wireID
+			itemSource = &resolvedPlaybackSource{target: target, kind: kind, tag: tag}
 		} else if staleItem, staleVersion := i.resolveStaleSource(r, scope, wireID); staleItem != 0 {
 			key = staleItem
 			if staleVersion {
@@ -321,9 +332,22 @@ func (i *instance) playbackInfo(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	var playbackItem frontend.Title
+	// A version the client picked is looked up in its stored row (one quiet
+	// read, no write) while the item is authorized; the result is used only
+	// after authorization passed, exactly as if it had been read then.
+	var storedLookup <-chan storedSourceLookup
+	storedHandle := ""
+	if channel == "" && key != 0 && key.Kind() != frontend.KindExtra && versionFromItem == "" {
+		if storedHandle = requestedPlaybackVersion(r, body.MediaSourceId, wireID, key); storedHandle != "" {
+			storedLookup = i.startStoredSourceLookup(r, scope, storedHandle)
+			timings.handleOverlap = storedLookup != nil
+		}
+	}
 	if channel == "" && key != 0 && key.Kind() != frontend.KindExtra {
 		var ok bool
+		started := time.Now()
 		playbackItem, ok = i.authorizePlaybackItem(r, v, key)
+		timings.authorize = time.Since(started)
 		if !ok {
 			err := i.host.UnreleasedPlaybackError(r.Context(), frontend.ItemRequest{Viewer: v, Device: dev, Key: key}, time.Now(), frontend.ErrNotFound)
 			if errors.Is(err, frontend.ErrUnreleased) {
@@ -360,6 +384,11 @@ func (i *instance) playbackInfo(w http.ResponseWriter, r *http.Request) {
 	queued := false
 	if playback && channel == "" && i.deferQueuedPlayback(r, v, dev, key) {
 		playback, queued = false, true
+	}
+	timings.playback = playback
+	if playback {
+		// Background writes (a viewer's saved library list) wait for this.
+		defer i.plays.begin()()
 	}
 	opts := frontend.DecideOptions{DirectPlay: queryBool(r, "EnableDirectPlay", boolValue(body.EnableDirectPlay, true)), DirectStream: queryBool(r, "EnableDirectStream", boolValue(body.EnableDirectStream, true)), AudioStream: -1, SubtitleStream: -1}
 	if body.AudioStreamIndex != nil && *body.AudioStreamIndex >= 0 {
@@ -453,7 +482,21 @@ func (i *instance) playbackInfo(w http.ResponseWriter, r *http.Request) {
 			http.NotFound(w, r)
 			return
 		}
-		target, kind, tag, e := i.resolvePlaybackSource(r, scope, key, version)
+		started := time.Now()
+		var (
+			target    frontend.RatingKey
+			kind, tag string
+			e         error
+		)
+		switch {
+		case storedLookup != nil && version == storedHandle:
+			target, kind, tag, e = i.finishPlaybackSource(r, scope, key, version, <-storedLookup)
+		case itemSource != nil && version == versionFromItem && itemSource.target == key:
+			target, kind, tag = itemSource.target, itemSource.kind, itemSource.tag
+		default:
+			target, kind, tag, e = i.resolvePlaybackSource(r, scope, key, version)
+		}
+		timings.handle += time.Since(started)
 		if e != nil || target != key {
 			if versionFromItem == "" {
 				if staleItem, staleVersion := i.resolveStaleSource(r, scope, version); staleItem == key {
@@ -512,6 +555,7 @@ func (i *instance) playbackInfo(w http.ResponseWriter, r *http.Request) {
 		menu = result
 		go func() { result <- i.releaseVariants(r, scope, playbackItem) }()
 	}
+	planStarted := time.Now()
 	plan, err := i.host.Sessions.Plan(planCtx, planBase)
 	var variants []frontend.ReleaseVariant
 	if menu != nil {
@@ -533,6 +577,7 @@ func (i *instance) playbackInfo(w http.ResponseWriter, r *http.Request) {
 			err = nil
 		}
 	}
+	timings.plan = time.Since(planStarted)
 	if err != nil {
 		err = i.host.UnreleasedPlaybackError(r.Context(), frontend.ItemRequest{Viewer: v, Device: dev, Key: key}, time.Now(), err)
 		if errors.Is(err, frontend.ErrVersionUnavailable) && !intent.AllowVersionFallback {
@@ -557,6 +602,13 @@ func (i *instance) playbackInfo(w http.ResponseWriter, r *http.Request) {
 	if !allowed && plan.Decision.Kind == "transcode" {
 		i.playbackInfoFailure(w, r, v, "transcoding disabled", frontend.ErrNotAvailable)
 		return
+	}
+	// The version list's handle batch and track defaults depend only on the
+	// variants, and the plan now settled that the list is sent: read them
+	// while the session opens, the stream starts and subtitles arrive.
+	var menuPrefetch *releaseMenuPrefetch
+	if listVersions && !versionRequested && autoSwitchedRelease == "" {
+		menuPrefetch = i.prefetchReleaseMenu(r, scope, key, titleLanguage, variants)
 	}
 
 	sourceID = ids.RatingKeyGUID(key)
@@ -653,6 +705,11 @@ func (i *instance) playbackInfo(w http.ResponseWriter, r *http.Request) {
 			}
 		} else {
 			i.rememberAnonymousSession(r, v, session.ID, key, channel, dev, version, detailSource, sourceID, planBase)
+			if channel == "" {
+				// The preferred subtitle lookup runs beside the stream start;
+				// AddStartupSubtitle below claims it once the stream is up.
+				frontend.BeginStartupSubtitle(r.Context(), i.host.Sessions, frontend.SessionAccess{Viewer: v, Device: dev, Protocol: i.protocol}, session.ID, &plan, requested)
+			}
 			format := frontend.StreamDirect
 			audioOnly := channel == "" && plan.Media.Video() == nil && plan.Media.HasPlayableMedia()
 			if channel != "" || (plan.Decision.Kind != "directplay" && ((i.protocol == "jellyfin" && intent.DeclaredCaps) || plan.Decision.Kind != "copy" || !plan.Decision.AudioCopy)) {
@@ -873,9 +930,10 @@ func (i *instance) playbackInfo(w http.ResponseWriter, r *http.Request) {
 	}
 	sources := []any{source}
 	if listVersions && !versionRequested && autoSwitchedRelease == "" {
-		if alternatives := i.releaseVersionSourcesFor(r, scope, key, titleLanguage, variants, source); alternatives != nil {
+		if alternatives := i.releaseVersionSourcesWith(r, scope, key, titleLanguage, variants, source, menuPrefetch); alternatives != nil {
 			sources = alternatives
 		}
+		timings.addMenu(menuPrefetch)
 	}
 	if channel == "" {
 		playbackItem.Key = key

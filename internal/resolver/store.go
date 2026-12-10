@@ -68,6 +68,7 @@ func (s *Service) loadPersisted(ctx context.Context) {
 	s.loadPins(ctx)
 	s.loadViewerChoices(ctx)
 	s.loadReleaseTitles(ctx)
+	s.loadSourceWait(ctx)
 	rrows, err := s.db.QueryContext(ctx, `SELECT indexer, successes, failures FROM resolver_reputation`)
 	if err == nil {
 		defer rrows.Close()

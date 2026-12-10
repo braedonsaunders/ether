@@ -3,11 +3,13 @@ package mediabrowser
 import (
 	"context"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/lru"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/quality"
 )
 
@@ -90,6 +92,7 @@ func (i *instance) listedVersionSources(r *http.Request, viewer *frontend.Viewer
 		if handle == "" {
 			continue
 		}
+		i.listed.remember(scope, handle, title.Key)
 		if offers, ok := i.host.VersionHandles.(frontend.VersionOfferRecorder); ok {
 			offers.RememberVersionOffer(scope, handle, v)
 		}
@@ -119,7 +122,11 @@ func (i *instance) listedVersionSources(r *http.Request, viewer *frontend.Viewer
 // configured version a list row named resolves here the first time it is
 // played; the offer check runs for that one item.
 func (i *instance) resolveSourceFor(r *http.Request, scope frontend.VersionScope, key frontend.RatingKey, handle string) (frontend.RatingKey, string, string, error) {
-	target, kind, tag, err := i.resolveSource(r, scope, handle)
+	return i.resolveSourceForStored(r, scope, key, handle, false)
+}
+
+func (i *instance) resolveSourceForStored(r *http.Request, scope frontend.VersionScope, key frontend.RatingKey, handle string, notStored bool) (frontend.RatingKey, string, string, error) {
+	target, kind, tag, err := i.resolveSourceStored(r, scope, handle, notStored)
 	if err == nil || key == 0 {
 		return target, kind, tag, err
 	}
@@ -129,4 +136,69 @@ func (i *instance) resolveSourceFor(r *http.Request, scope frontend.VersionScope
 		}
 	}
 	return target, kind, tag, err
+}
+
+// listedParents remembers which title a version id was shown for. Jellyfin
+// Web opens a picked version as /Items/{mediaSourceId} before it plays. Ids a
+// list row or a GET item page shows are derived or previewed, not stored (a
+// GET writes nothing), so that lookup alone cannot name the title. The entry only says where to check: ResolveListed still
+// authorizes the id for that title.
+type listedParents struct {
+	mu      sync.Mutex
+	parents *lru.Cache[listedParentKey, frontend.RatingKey]
+}
+
+type listedParentKey struct {
+	viewer int64
+	device string
+	handle string
+}
+
+func listedParentFor(scope frontend.VersionScope, handle string) (listedParentKey, bool) {
+	if scope.Viewer == nil || scope.Device.ID == "" || handle == "" {
+		return listedParentKey{}, false
+	}
+	return listedParentKey{scope.Viewer.ID, scope.Device.ID, strings.ToLower(handle)}, true
+}
+
+func (p *listedParents) remember(scope frontend.VersionScope, handle string, key frontend.RatingKey) {
+	k, ok := listedParentFor(scope, handle)
+	if !ok || key == 0 {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.parents == nil {
+		p.parents = lru.New(lru.Options[listedParentKey, frontend.RatingKey]{MaxEntries: 4096})
+	}
+	p.parents.Add(k, key)
+}
+
+func (p *listedParents) parent(scope frontend.VersionScope, handle string) frontend.RatingKey {
+	k, ok := listedParentFor(scope, handle)
+	if !ok {
+		return 0
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.parents == nil {
+		return 0
+	}
+	key, _ := p.parents.Get(k)
+	return key
+}
+
+// resolveListedItem resolves a listed version id opened as an item for the
+// title this viewer's device was shown it on.
+func (i *instance) resolveListedItem(r *http.Request, scope frontend.VersionScope, handle string) (frontend.VersionTarget, bool) {
+	listed, ok := i.host.VersionHandles.(frontend.ListedVersionHandles)
+	if !ok {
+		return frontend.VersionTarget{}, false
+	}
+	key := i.listed.parent(scope, handle)
+	if key == 0 {
+		return frontend.VersionTarget{}, false
+	}
+	target, err := listed.ResolveListed(i.identityContext(r), scope, key, handle)
+	return target, err == nil && target.Item == key
 }

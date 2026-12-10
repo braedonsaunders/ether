@@ -347,13 +347,32 @@ func (s *Session) runPlanLocked(seg int) runPlan {
 	// mid-playlist (the switch would need a discontinuity the player does
 	// not have); they ramp when Plex restarts the session at the seek
 	// offset, which is the usual seek path.
-	if s.seekRampSeg == seg && s.adapt.FastStart && rp.mode == ModeTranscode && !rp.fastStart {
+	//
+	// An encoder without a fast-start setting (VA-API, QSV) would encode the
+	// ramp with the steady arguments and then restart at its end: one more
+	// device init, input open and seek a few seconds after every seek.
+	if s.seekRampSeg == seg && s.adapt.FastStart && rp.mode == ModeTranscode && !rp.fastStart && s.fastStartChangesLocked(rp.decision) {
 		rp.fastStart = true
 		if end := seg + s.adapt.RampSegs; rp.planEnd < 0 || end < rp.planEnd {
 			rp.planEnd = end
 		}
 	}
 	return rp
+}
+
+// fastStartChangesLocked reports whether a run of decision d would encode
+// with different arguments under FastStart, on this session's current
+// accelerator (CPU after a hardware fallback).
+func (s *Session) fastStartChangesLocked(d core.Decision) bool {
+	if s.m == nil {
+		return true
+	}
+	accel := s.m.hw
+	if s.forceCPU {
+		accel = core.HWAccel{Name: AccelNone}
+	}
+	encoder, _ := (runSpec{Info: s.info, Decision: d, Accel: accel, Features: s.featuresLocked()}).videoEncoder()
+	return fastStartChangesEncoder(encoder)
 }
 
 // trackDecisionLocked is the steady decision of track t: an HLS rung's

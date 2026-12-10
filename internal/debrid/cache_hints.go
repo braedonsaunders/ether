@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -124,7 +125,20 @@ func (x *Indexer) askCacheHints(ctx context.Context, out []core.Release) {
 	if len(all) == 0 {
 		return
 	}
-	x.svc.askHints(ctx, cacheHintDeadline, lead, all, h.CacheHints)
+	started := time.Now()
+	var answers atomic.Int64
+	var asked atomic.Bool
+	x.svc.askHints(ctx, cacheHintDeadline, lead, all, func(ctx context.Context, cands []CacheHintCandidate, found func(map[string][]string)) {
+		asked.Store(true)
+		h.CacheHints(ctx, cands, func(answer map[string][]string) {
+			answers.Add(int64(len(answer)))
+			found(answer)
+		})
+	})
+	// asked is false when every account already had an answer or the
+	// lead is known cached: the reads alone decided.
+	x.svc.log.Info("debrid: play cache hints", "torrents", len(all), "asked", asked.Load(), "answers", answers.Load(),
+		"elapsed_ms", time.Since(started).Milliseconds())
 }
 
 // AskSearchCacheHints asks the search-time cache-hint sources about a

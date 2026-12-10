@@ -164,6 +164,10 @@ func (m *Manager) openInitial(ctx context.Context, s *session, profile core.Qual
 
 func (m *Manager) selectInitial(ctx context.Context, s *session, profile core.QualityProfile, admit func(*generation) error) (selected *generation, err error) {
 	ctx = core.WithOnDemandPlay(releasehealth.WithPlayback(ctx), s.addonPlay)
+	// Health checks of this selection warm the open and probe of a release
+	// whose plan is ready while its sample still runs (early_warm.go).
+	ctx, warms := m.withEarlyWarms(ctx)
+	defer warms.close()
 	original := m.titleOriginalLanguage(s.title)
 	isSlot := core.IsExplicitVersionSlotSelector(s.prefer)
 	auto := !s.exact && isAutoVersionSelector(s.prefer)
@@ -399,6 +403,13 @@ func (m *Manager) selectInitial(ctx context.Context, s *session, profile core.Qu
 		}
 	}()
 	adoptInitial := func(g *generation, extraTried ...string) (*generation, error) {
+		// Every adopted release passes the staged health gate; the open
+		// loop and the alternate race already waited, so this only holds a
+		// fallback that skipped them.
+		if err := m.stagedHealthGate(ctx, s, g); err != nil {
+			m.dropGeneration(g)
+			return nil, err
+		}
 		admitted := false
 		if s.offlineOriginal == nil && len(audioRejected) == 0 {
 			if alt := m.preferVideoCopy(ctx, s, profile, g, tried); alt != nil {
@@ -550,6 +561,16 @@ func (m *Manager) selectInitial(ctx context.Context, s *session, profile core.Qu
 			}
 			audioRejected = append(audioRejected, out.audioRejected...)
 			if out.g != nil {
+				if herr := m.stagedHealthGate(openCtx, s, out.g); herr != nil && ctx.Err() == nil {
+					// Damage found by the background health stage: like a
+					// release that failed to open, try the next one.
+					m.dropGeneration(out.g)
+					tried = append(tried, out.g.releaseID())
+					lastErr = herr
+					attempt += out.attempted
+					alternates = out.remaining
+					continue
+				}
 				g, err := adoptInitial(out.g)
 				if !errors.Is(err, core.ErrStreamLimit) || ctx.Err() != nil {
 					return g, err
@@ -762,6 +783,13 @@ func (m *Manager) selectInitial(ctx context.Context, s *session, profile core.Qu
 		g, err := m.openGeneration(openCtx, s, res, fallback, cached)
 		if err == nil {
 			res = g.res
+			// A staged health check may still be checking this release in
+			// the background: wait for its verdict unless the session can
+			// switch releases mid-play.
+			if herr := m.stagedHealthGate(openCtx, s, g); herr != nil {
+				m.dropGeneration(g)
+				err = herr
+			}
 		}
 		if err == nil && fallbackLanguage != "" && g.infoSnapshot().Estimated {
 			m.dropGeneration(g)
@@ -1416,6 +1444,7 @@ func (m *Manager) openGeneration(ctx context.Context, s *session, res *core.Reso
 	}
 	src, finish, err := m.openSource(openCtx, s.sources, res)
 	m.log.Debug("playback candidate open", "session", s.id, "release", res.Release.ID, "duration", time.Since(openStarted), "ok", err == nil)
+	m.noteLiveOpen(ctx, s.id, res, time.Since(openStarted), err)
 	if err != nil {
 		m.rememberOpenFailure(s, res.Release, err)
 		if !pinned && permanentSourceFailure(err) {
@@ -1582,6 +1611,7 @@ func (m *Manager) probeGenerationFile(ctx context.Context, s *session, res *core
 	}
 	cancel()
 	probeDuration := time.Since(probeStarted)
+	m.noteLiveProbe(ctx, s.id, res, prober, perr == nil && info != nil, probeStarted, probeDuration)
 	var mi core.MediaInfo
 	switch {
 	case g.sourceFailure() != nil || g.articleMissing.Load():
@@ -3502,7 +3532,8 @@ func (m *Manager) saveResume(ctx context.Context, s *session, g *generation) {
 		if g.res.VersionSelector != "" && !isAutoVersionSelector(g.res.VersionSelector) {
 			selector = g.res.VersionSelector
 		} else {
-			selector = s.prefer
+			// A slot's listed release opened exactly records the slot.
+			selector = s.recordedSelector(g.res)
 		}
 		if selector == core.VersionCopySelector {
 			selector = g.releaseID()

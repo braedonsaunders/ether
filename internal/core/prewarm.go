@@ -66,6 +66,16 @@ type Prewarmer interface {
 	Prewarm(ctx context.Context, user *User, key RatingKey, caps ClientCaps, opts PrewarmOptions) bool
 }
 
+// VersionPrechecker is optionally implemented by playback managers that can
+// run, ahead of Play, the source check a picked non-Auto version (selector)
+// will need: its Usenet grab and health check. offer is the release the
+// viewer's menu showed for that pick, when known. It makes no warm entry, so
+// Auto's warm-up and every Auto Play are unchanged, and it never changes
+// which release a Play picks. It reports whether a run was scheduled.
+type VersionPrechecker interface {
+	PrecheckVersion(ctx context.Context, user *User, key RatingKey, caps ClientCaps, selector string, offer Release) bool
+}
+
 // WarmProber is optionally implemented by playback managers that complete a
 // speculative probe (Prewarm/PreResolve) before Play. WarmProbeInfo returns
 // the probed media info a warm-up already produced for this user/client/key,

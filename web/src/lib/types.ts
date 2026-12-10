@@ -530,6 +530,8 @@ export interface EtherConfig {
     prefetchSharePercent?: number;
     /** First read of a direct-play range may send an article's start before its CRC is checked (default off). */
     serveArticlePrefix?: boolean;
+    /** Play may start after the first stage of a Usenet health check; the rest runs in the background (default off). */
+    stagedHealth?: boolean;
     repair?: {
       enabled: boolean;
       wholeSlices?: boolean;

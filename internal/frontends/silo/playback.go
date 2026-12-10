@@ -94,6 +94,7 @@ type startRequest struct {
 }
 
 func (i *instance) playbackStart(w http.ResponseWriter, r *http.Request) {
+	requested := time.Now()
 	v, _, err := i.deviceViewer(r)
 	if err != nil || v == nil {
 		http.Error(w, "Unauthorized", 401)
@@ -298,6 +299,11 @@ func (i *instance) playbackStart(w http.ResponseWriter, r *http.Request) {
 		i.stopFailedAdmission(r.Context(), access, session.ID)
 		i.versionUnavailable(w, err, "match offer")
 		return
+	}
+	if !liveFile {
+		// The preferred subtitle lookup runs beside the stream start;
+		// AddStartupSubtitle below claims it once the stream is up.
+		frontend.BeginStartupSubtitle(r.Context(), i.host.Sessions, access, session.ID, &plan, requested)
 	}
 
 	format := frontend.StreamDirect

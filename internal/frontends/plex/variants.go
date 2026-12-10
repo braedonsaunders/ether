@@ -748,7 +748,22 @@ func (s *Server) prepareIssuedVersion(ctx context.Context, pr *Request, key fron
 		}
 	}
 	if frontend.IsAutoVersionSelector(selector) {
-		return s.prepareForRelease(ctx, pr.User, key, caps, "", false)
+		// Auto's stream start is the viewer's Play, as a picked version's
+		// is below: mark it so source preparation asks the debrid cache
+		// hints (debrid/cache_hints.go), as Vela's and Silo's Auto starts
+		// do. A download (no slot discovery) and the fallback after a
+		// track-change restart failed (pinned, above) stay unmarked.
+		explicit := allowSlotDiscovery && !pinned
+		if explicit {
+			ctx = frontend.WithExplicitPlay(ctx)
+		}
+		started := s.now()
+		ps, err := s.prepareForRelease(ctx, pr.User, key, caps, "", false)
+		if s.log != nil {
+			s.log.Info("plex: auto play prepared", "key", key, "explicit_play", explicit,
+				"cache_hints_eligible", explicit, "prepare_ms", s.now().Sub(started).Milliseconds(), "ok", err == nil)
+		}
+		return ps, err
 	}
 	if release == "" {
 		if !slot || !issued || !allowSlotDiscovery {
