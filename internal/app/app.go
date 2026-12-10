@@ -74,6 +74,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/ratings"
 	"github.com/braedonsaunders/ether/internal/recommend"
 	"github.com/braedonsaunders/ether/internal/releasehealth"
+	"github.com/braedonsaunders/ether/internal/releasereports"
 	"github.com/braedonsaunders/ether/internal/remote"
 	"github.com/braedonsaunders/ether/internal/resolver"
 	"github.com/braedonsaunders/ether/internal/safefetch"
@@ -405,6 +406,13 @@ type App struct {
 	adminRoles         *admins.Store
 	auditlogOnce       sync.Once
 	auditlog           *auditlog.Store
+
+	// Viewer "Report a problem" notes, and blocked releases whose cached
+	// bytes wait for their last stream to end (bad_release.go).
+	releaseReportsOnce  sync.Once
+	releaseReportsStore *releasereports.Store
+	badReleaseClears    sync.Map
+
 	systemEvents       *systemEventHooks
 	flowsRT            *flowsRuntime
 	liveEvents         *liveevents.Hub

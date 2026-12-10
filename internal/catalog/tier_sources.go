@@ -108,6 +108,7 @@ var tierTouchSources = []touchSource{
 	{table: "personalize_serve_items", column: "item_key"},
 	{table: "personalize_serve_items", column: "taste_key"},
 	{table: "stats_plays", column: "rating_key"},
+	{table: "release_reports", column: "rating_key"},
 	{table: "notify_playback_failure", column: "title_key", form: touchKeyText},
 	{table: "prerolls_plays", column: "rating_key"},
 	{table: "resolver_history", column: "rating_key"},

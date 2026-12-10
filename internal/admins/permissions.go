@@ -21,7 +21,7 @@ type Group struct {
 // listed here are open only to the owner and administrators with full access.
 var Catalog = []Group{
 	{Key: "activity", Permissions: []string{"activity.view", "activity.control"},
-		Segments: []string{"activity", "stats", "experience", "quality", "insights", "timeline", "devices"},
+		Segments: []string{"activity", "stats", "experience", "quality", "insights", "timeline", "devices", "bad-releases"},
 		Routes:   []string{"/activity"}},
 	{Key: "viewers", Permissions: []string{"viewers.view", "viewers.manage"},
 		Segments: []string{"viewers", "users", "invite", "quickconnect", "safety", "viewer-plex-defaults", "access", "groups", "newsletter"},

@@ -71,6 +71,11 @@ const PAGES = localized<PageDef[]>(() => [
         title: t("Stats"),
         keywords: searchTerms(msg("statistics devices hours viewers titles")),
       },
+      {
+        key: "reports",
+        title: t("Reports"),
+        keywords: searchTerms(msg("bad release version problem report fake")),
+      },
     ],
   },
   {

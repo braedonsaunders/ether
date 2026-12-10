@@ -2281,6 +2281,10 @@ type failoverOpts struct {
 	// a container tail/index read or predate a seek; resume at the
 	// player's latest segment request when the HLS session reports it.
 	followPlayer bool
+	// ownerBlocked: the owner blocked the current release as bad. The
+	// stream moves off it even when the viewer picked or resumed it, and
+	// the session's failover limit does not apply.
+	ownerBlocked bool
 }
 
 func (m *Manager) failover(ctx context.Context, s *session, observed *generation, at time.Duration, reason string) (*generation, error) {
@@ -2353,7 +2357,8 @@ func (m *Manager) failoverWith(ctx context.Context, s *session, observed *genera
 	// picture. For clients without timeline telemetry, use server output
 	// as the available indication that playback has started.
 	beforePicture := s.exp.pictureAt.IsZero() && (!s.caps.NoPlaybackTelemetry || !s.startupReady)
-	replaceable := s.replaceableLocked(unreadable || fo.repeatedStalls || fo.startup || (fo.sourceStarved && beforePicture))
+	replaceable := s.replaceableLocked(unreadable || fo.repeatedStalls || fo.startup || (fo.sourceStarved && beforePicture)) ||
+		(fo.ownerBlocked && s.sourcePins == 0 && s.originalRevision == "" && !s.isKind())
 	picked := s.binding == core.SourceBindingExplicit
 	canSwapPick := picked && s.sourcePins == 0 && s.originalRevision == "" && !s.isKind()
 	direct := fo.strictDirect || (s.decision == core.DecisionDirectPlay && !spliceable(s.container, s.name))
@@ -2449,7 +2454,7 @@ func (m *Manager) failoverWith(ctx context.Context, s *session, observed *genera
 		}
 		return nil, fmt.Errorf("%w: selected release cannot be replaced", core.ErrNotAvailable)
 	}
-	if failovers >= m.opts.MaxFailovers {
+	if failovers >= m.opts.MaxFailovers && !fo.ownerBlocked {
 		if fo.stopOnFailure && !fo.startup && m.trySkipDamagedSegment(ctx, s, cur, at) {
 			return cur, nil
 		}

@@ -61,6 +61,7 @@ func (a *App) buildAdmin() http.Handler {
 		ConsoleListener:  a.consoleListenerStatus,
 		ViewerPortalURL:  a.frontends.viewerPortalURL,
 		StremioPortalURL: a.frontends.viewerPortalSecureURL,
+		ReleaseReports:   releaseReporter{a},
 		CreateDLNAGuest:  a.createDLNAGuest,
 		Invites:          invites,
 		Lifecycle:        a.users,
@@ -300,6 +301,9 @@ func (a *App) buildAdmin() http.Handler {
 			"storage":       a.storageStatus,
 			"clients":       a.clientsStatus,
 			"artwork":       a.artworkStatus,
+
+			// Open viewer reports, for the count badge on Activity.
+			"release-reports": a.releaseReportsStatus,
 		},
 		ResolverTraces:  func(context.Context) (any, error) { return a.resolver.Traces(), nil },
 		Users:           a.users,

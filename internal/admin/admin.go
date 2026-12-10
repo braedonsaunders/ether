@@ -168,6 +168,7 @@ type Deps struct {
 	LocalIdentity      *identity.Local
 	IdentityGrants     *identity.Grants
 	IdentityLimiter    *identity.LoginLimiter
+	ReleaseReports     ReleaseReporter
 	// OwnerCredentialChanged runs after an owner local sign-in, setup and
 	// any local password change (the app refreshes the owner's recovery
 	// sign-in from it). Nil does nothing.
@@ -591,6 +592,8 @@ func (h *Handler) routes() *route.Mux {
 	mux.HandleFunc("GET /api/me/favorites-mirror", h.portalFavoritesMirror)
 	mux.HandleFunc("POST /api/me/favorites-mirror", h.portalFavoritesMirror)
 	mux.HandleFunc("GET /api/me/apps", h.portalConnectApps)
+	mux.HandleFunc("GET /api/me/reports", h.handleMeReports)
+	mux.HandleFunc("POST /api/me/reports", h.handleMeReports)
 	mux.HandleFunc("POST /api/me/apps/{surface}", h.portalConnectApps)
 	mux.HandleFunc("POST /api/me/trakt", h.portalTraktStatus)
 	mux.HandleFunc("POST /api/me/trakt/device", h.portalTraktStart)

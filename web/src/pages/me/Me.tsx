@@ -8,6 +8,7 @@ import type { Bootstrap } from "../../lib/types";
 import { useVelaSkinTheme } from "../../lib/vela-skin-theme";
 import { ConnectApps } from "./ConnectApps";
 import { PortalTrakt } from "./PortalTrakt";
+import { ReportProblem } from "./ReportProblem";
 import SignInMethods, { MIN_LOCAL_PASSWORD } from "./SignInMethods";
 
 const SESSION_KEY = "ether.viewerPortal";
@@ -591,6 +592,7 @@ export default function Me() {
         {signedIn ? (
           <>
             <ConnectApps base="/me" token={token} />
+            <ReportProblem token={token} />
             <PortalTrakt token={token} />
             <SignInMethods base="/me" token={token} />
           </>
