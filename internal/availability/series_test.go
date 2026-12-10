@@ -89,13 +89,15 @@ func TestPremiereSeriesRequiresVisibleEpisode(t *testing.T) {
 	x.cat.titles[ep.Key] = ep
 	check(show, true)
 
-	// A second premiere series with no evidence unlocks after the 24h assumption.
+	// A second premiere series with no evidence unlocks after the 48h assumption.
 	show2 := core.Title{Key: core.ShowKey(8), Type: core.TypeShow, Title: "Other", Language: "en", Released: x.now.Add(-2 * time.Hour)}
 	ep2 := core.Title{Key: core.EpisodeKey(8, 1, 1), ShowKey: show2.Key, Type: core.TypeEpisode, Season: 1, Episode: 1, Released: show2.Released}
 	x.cat.titles[show2.Key] = show2
 	x.cat.titles[ep2.Key] = ep2
 	check(show2, false)
 	x.now = x.now.Add(23 * time.Hour)
+	check(show2, false) // Still inside the window a day after the premiere.
+	x.now = x.now.Add(24 * time.Hour)
 	check(show2, true)
 	if x.f.calls != 0 || x.v.calls != 0 {
 		t.Fatal("browsing spent provider quota")
