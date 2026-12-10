@@ -129,7 +129,7 @@ const PERSONAS: Persona[] = [
     transcode: 0.15,
     reason: { kind: "hdr", detail: "", device: "Chrome" },
     failRate: 0.22,
-    failReason: "Every release failed: article not found on any provider",
+    failReason: "every release failed (3 tried): article missing on all providers",
     switchRate: 0.6,
     kbps: 22_000,
     uhd: 0.3,

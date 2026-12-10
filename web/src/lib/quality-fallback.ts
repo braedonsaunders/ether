@@ -1,4 +1,4 @@
-import { t } from "../i18n";
+import { t, tn } from "../i18n";
 
 export function qualityFallback(reason?: string): string {
   if (!reason) return "";
@@ -11,15 +11,36 @@ export function qualityFallback(reason?: string): string {
     : reason;
 }
 
-function classifyDecisionClause(line: string): { text: string; generic?: boolean } {
+type DecisionClause = { text: string; generic?: boolean; unknown?: boolean };
+
+function classifyDecisionClause(line: string): DecisionClause {
   const fallback = qualityFallback(line);
   if (fallback !== line) return { text: fallback };
+
+  // Playback timeline summary: "every release failed (3 tried): <last error>".
+  const everyFailed = /^every release failed \((\d+) tried\)(?::\s*(.*))?$/i.exec(line.trim());
+  if (everyFailed) {
+    const count = Number(everyFailed[1]);
+    const head = tn(
+      count,
+      "The one release Ether tried failed to play",
+      "All {count} releases Ether tried failed to play",
+    );
+    const detail = everyFailed[2] ? classifyDecisionClause(everyFailed[2]) : null;
+    return { text: detail && !detail.unknown && detail.text ? `${head}: ${detail.text}` : head };
+  }
+  if (/blocked by content rating/i.test(line)) {
+    return { text: t("Blocked by the viewer's rating limit") };
+  }
+  if (/blocked by content policy/i.test(line)) {
+    return { text: t("Blocked by the viewer's content settings") };
+  }
 
   if (/needs a video transcode|without a video transcode/i.test(line)) {
     return { text: t("Every matching release needs a video transcode, and transcoding is off") };
   }
   if (/no acceptable candidates/i.test(line)) {
-    return { text: t("No releases matched this profile") };
+    return { text: t("No releases matched this quality profile") };
   }
   if (/no healthy candidates/i.test(line)) {
     return { text: t("Every matching release failed its health check") };
@@ -29,23 +50,23 @@ function classifyDecisionClause(line: string): { text: string; generic?: boolean
       line,
     )
   ) {
-    return { text: t("Skipped — recently checked and unavailable") };
+    return { text: t("Skipped: nothing was found on a recent check") };
   }
   if (/provider busy|stream limit reached/i.test(line)) {
-    return { text: t("Source stream limit reached") };
+    return { text: t("A source reached its limit of simultaneous streams") };
   }
   if (/title has not been released/i.test(line)) {
-    return { text: t("Title has not been released yet") };
+    return { text: t("Not released yet") };
   }
   if (/background check cannot decide this source|add-on streams open only for play/i.test(line)) {
-    return { text: t("Background check skipped live-only sources") };
+    return { text: t("Background check skipped sources that only open at play time") };
   }
   if (
     /discovery share reached|held back by local budget|speculative search paused after a budget refusal/i.test(
       line,
     )
   ) {
-    return { text: t("Search budget saved for playback") };
+    return { text: t("Skipped to save indexer searches for playback") };
   }
   if (/indexer host busy/i.test(line)) {
     return { text: t("Indexer host is busy") };
@@ -91,7 +112,7 @@ function classifyDecisionClause(line: string): { text: string; generic?: boolean
     return { text: t("Source rejected the API key") };
   }
   if (/no active premium subscription|account suspended|account not verified/i.test(line)) {
-    return { text: t("Source account needs attention") };
+    return { text: t("A source account needs attention (subscription or verification)") };
   }
   if (/no indexers? configured|no enabled indexer/i.test(line)) {
     return { text: t("No indexers configured") };
@@ -100,19 +121,42 @@ function classifyDecisionClause(line: string): { text: string; generic?: boolean
     return { text: t("Indexer paused after repeated failures") };
   }
   if (/article missing on all providers/i.test(line)) {
-    return { text: t("Missing articles on all Usenet providers") };
+    return { text: t("This release is incomplete on every Usenet provider") };
   }
   if (/corrupt article or media data/i.test(line)) {
     return { text: t("Release data is corrupt or incomplete") };
   }
   if (/media source temporarily unavailable/i.test(line)) {
-    return { text: t("Source temporarily unavailable") };
+    return { text: t("Sources were temporarily unavailable") };
+  }
+  if (/this archive format or compression method cannot be streamed/i.test(line)) {
+    return { text: t("This release is packed in an archive Ether can't stream") };
   }
   if (/release cannot be streamed/i.test(line)) {
-    return { text: t("Release cannot be streamed") };
+    return { text: t("This release can't be streamed (unsupported format)") };
+  }
+  if (/release has no usable file for this request/i.test(line)) {
+    return { text: t("This release has no playable file for this title") };
+  }
+  if (/item is still being prepared/i.test(line)) {
+    return { text: t("Still being prepared, try again in a moment") };
+  }
+  if (/playback preparation jobs are all busy/i.test(line)) {
+    return { text: t("Ether was busy preparing other plays") };
+  }
+  if (/transcode capacity exhausted/i.test(line)) {
+    return { text: t("No transcoding capacity was free") };
+  }
+  if (/version unavailable/i.test(line)) {
+    return { text: t("The picked version isn't available") };
   }
   if (/not available yet/i.test(line)) {
-    return { text: t("No playable release available yet"), generic: true };
+    return {
+      text: t(
+        "No playable release found yet: nothing on your sources matched, or every match was rejected",
+      ),
+      generic: true,
+    };
   }
 
   let cleaned = line.trim();
@@ -121,7 +165,7 @@ function classifyDecisionClause(line: string): { text: string; generic?: boolean
   }
   cleaned = cleaned.replace(/\s+/g, " ").trim();
   if (!cleaned) return { text: "" };
-  return { text: cleaned.charAt(0).toUpperCase() + cleaned.slice(1) };
+  return { text: cleaned.charAt(0).toUpperCase() + cleaned.slice(1), unknown: true };
 }
 
 /**
@@ -136,7 +180,7 @@ export function decisionErrorSummary(raw?: string): string {
   const fallback = qualityFallback(trimmed);
   if (fallback !== trimmed) return fallback;
 
-  const items: { text: string; generic?: boolean }[] = [];
+  const items: DecisionClause[] = [];
   const seen = new Set<string>();
   for (const rawLine of trimmed.split(/\r?\n/)) {
     const line = rawLine.trim();

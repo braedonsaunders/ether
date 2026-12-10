@@ -1025,8 +1025,16 @@ export interface LogEntry {
   id: number;
   time: string;
   level: string;
+  /** Server-derived bucket: server, playback, sources, apps, library, livetv, plugins, accounts, notifications or other. */
+  category?: string;
   message: string;
   attrs?: Record<string, string>;
+}
+/** How many retained log entries fall in one category or component. */
+export interface LogFacet {
+  category?: string;
+  component?: string;
+  count: number;
 }
 export interface AuditLogEntry {
   id: number;

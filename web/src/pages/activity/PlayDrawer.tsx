@@ -236,7 +236,8 @@ function TimelinePanel({
   }
 
   const hasFailure = Boolean(tl.failed || play?.failed || tl.error || play?.error);
-  const failureCause = tl.error || play?.error || (hasFailure ? failedReason("") : "");
+  const failureRaw = tl.error || play?.error || "";
+  const failureCause = hasFailure ? failedReason(failureRaw) : "";
   const entries = tl.entries ?? [];
   const visibleEntries = entries.filter(
     (entry) =>
@@ -254,7 +255,9 @@ function TimelinePanel({
           <AlertCircle size={16} className="mt-0.5 shrink-0 text-danger" aria-hidden="true" />
           <div className="min-w-0 space-y-0.5">
             <p className="font-medium text-danger">{t("Playback failed")}</p>
-            <p className="break-words text-fg">{failureCause}</p>
+            <p className="break-words text-fg" title={failureRaw || undefined}>
+              {failureCause}
+            </p>
           </div>
         </div>
       ) : null}
@@ -293,7 +296,7 @@ function TimelinePanel({
                 <span>{t("Show all")}</span>
               </label>
               <CopyButton
-                value={formatTimelineCopy(displayTitle, startedAt, failureCause, tl)}
+                value={formatTimelineCopy(displayTitle, startedAt, failureRaw || failureCause, tl)}
                 label={t("Copy timeline")}
               />
             </div>
@@ -686,7 +689,11 @@ export function PlayDrawer({
                     DASH
                   )
                 }
-                detail={p.failed ? failedReason(p.error) : undefined}
+                detail={
+                  p.failed ? (
+                    <span title={p.error || undefined}>{failedReason(p.error)}</span>
+                  ) : undefined
+                }
               />
             </div>
           ) : null}

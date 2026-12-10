@@ -1064,11 +1064,13 @@ func (h *Handler) handleLogs(w http.ResponseWriter, r *http.Request) {
 			limit = n
 		}
 	}
-	entries := h.logs.Entries(limit, r.URL.Query().Get("level"), r.URL.Query().Get("q"))
+	filter := LogFilterFromQuery(r.URL.Query())
+	entries := h.logs.Query(limit, filter)
 	if entries == nil {
 		entries = []LogEntry{}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"entries": entries, "total": h.logs.Len()})
+	categories, components := h.logs.Facets(filter)
+	writeJSON(w, http.StatusOK, map[string]any{"entries": entries, "total": h.logs.Len(), "categories": categories, "components": components})
 }
 
 func (h *Handler) handleClearLogs(w http.ResponseWriter, r *http.Request) {

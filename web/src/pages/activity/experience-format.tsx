@@ -2,6 +2,7 @@ import type { ReactNode } from "react";
 import { Link } from "react-router-dom";
 import { getLocale, t, tn, tx } from "../../i18n";
 import { formatBitrate, fixed, formatPercent } from "../../lib/format";
+import { decisionErrorSummary } from "../../lib/quality-fallback";
 import type { ExperienceCause, ExperienceMetrics, ReasonKind } from "./types";
 
 /** Targets the owner approved: start ≤5 s good, ≤10 s fair; buffering <1/h good. */
@@ -157,9 +158,33 @@ export function decisionLabel(decision: string): string {
   }
 }
 
-/** The failed-start reason as recorded, or plain words when the viewer left. */
+/**
+ * The failed-start reason in plain words (raw Go error chains are summarised),
+ * or "left before the picture appeared" when nothing was recorded.
+ */
 export function failedReason(reason: string): string {
-  return reason || t("Left before the picture appeared");
+  if (!reason.trim()) return t("Left before the picture appeared");
+  return decisionErrorSummary(reason) || reason;
+}
+
+/**
+ * Failed-start reasons merged by their plain-language summary, so per-title
+ * errors such as `"Title": not available yet` count as one line. Most common first.
+ */
+export function groupFailedReasons(
+  reasons: { reason: string; count: number }[],
+): { text: string; count: number; raw: string }[] {
+  const byText = new Map<string, { text: string; count: number; raw: string[] }>();
+  for (const r of reasons) {
+    const text = failedReason(r.reason);
+    const cur = byText.get(text) ?? { text, count: 0, raw: [] };
+    cur.count += r.count;
+    if (r.reason.trim()) cur.raw.push(r.reason);
+    byText.set(text, cur);
+  }
+  return [...byText.values()]
+    .sort((a, b) => b.count - a.count)
+    .map((g) => ({ text: g.text, count: g.count, raw: g.raw.join("\n") }));
 }
 
 /** Viewing time in hours. */
@@ -185,7 +210,7 @@ export function causeSentence(cause: ExperienceCause, viewerId: number): ReactNo
             cause.count,
             "{count} play never reached a picture. The most common reason: {reason}",
             "{count} plays never reached a picture. The most common reason: {reason}",
-            { reason: cause.reason },
+            { reason: failedReason(cause.reason) },
           )
         : tn(
             cause.count,

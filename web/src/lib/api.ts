@@ -69,6 +69,7 @@ import type {
   LLMModel,
   LLMProvider,
   LogEntry,
+  LogFacet,
   AuditLogPage,
   QualityAnswer,
   QualityDevices,
@@ -622,8 +623,21 @@ export const api = {
     (await apiFetch<{ value: { startup: SourceStartup[] } | null }>("/status/sources")).value
       ?.startup ?? [],
   disk: (path: string) => apiFetch<DiskInfo>(`/disk${qs({ path })}`),
-  logs: (params: { limit?: number; level?: string; q?: string }) =>
-    apiFetch<{ entries: LogEntry[]; total: number }>(`/logs${qs(params)}`),
+  logs: (params: {
+    limit?: number;
+    level?: string;
+    q?: string;
+    /** Comma-separated categories; any of them matches. */
+    category?: string;
+    /** Comma-separated component attribute values; any of them matches. */
+    component?: string;
+  }) =>
+    apiFetch<{
+      entries: LogEntry[];
+      total: number;
+      categories?: LogFacet[];
+      components?: LogFacet[];
+    }>(`/logs${qs(params)}`),
   clearLogs: () => apiFetch<{ ok: boolean }>("/logs", { method: "DELETE" }),
   admins: () => apiFetch<AdminsState>("/admins"),
   saveAdminsRole: (role: Partial<AdminsRole>) =>

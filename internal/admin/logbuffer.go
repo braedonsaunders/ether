@@ -4,18 +4,23 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/logcategory"
 )
 
-// LogEntry is one captured log record.
+// LogEntry is one captured log record. Category is the logcategory bucket
+// the Logs page sorts it into, derived when the record is added.
 type LogEntry struct {
-	ID      uint64            `json:"id"`
-	Time    time.Time         `json:"time"`
-	Level   string            `json:"level"`
-	Message string            `json:"message"`
-	Attrs   map[string]string `json:"attrs,omitempty"`
+	ID       uint64            `json:"id"`
+	Time     time.Time         `json:"time"`
+	Level    string            `json:"level"`
+	Category string            `json:"category"`
+	Message  string            `json:"message"`
+	Attrs    map[string]string `json:"attrs,omitempty"`
 }
 
 // LogBuffer is a concurrency-safe ring of recent log records. It backs the
@@ -40,8 +45,12 @@ func NewLogBuffer(capacity int) *LogBuffer {
 	return &LogBuffer{entries: make([]LogEntry, capacity), cap: capacity}
 }
 
-// Add appends an entry, evicting the oldest when full.
+// Add appends an entry, evicting the oldest when full. An entry without a
+// category gets one from its message and attributes.
 func (b *LogBuffer) Add(e LogEntry) {
+	if e.Category == "" {
+		e.Category = string(logcategory.Of(e.Message, e.Attrs))
+	}
 	b.mu.Lock()
 	b.sequence++
 	e.ID = b.sequence
@@ -94,7 +103,75 @@ func (b *LogBuffer) Clear() {
 // level or more severe ("info" includes warn+error); q is a
 // case-insensitive substring over message and attrs. Empty filters match all.
 func (b *LogBuffer) Entries(limit int, level, q string) []LogEntry {
+	return b.Query(limit, LogFilter{Level: level, Query: q})
+}
+
+// LogFilter narrows the Logs page. Every set field must match: Level is the
+// minimum level, Query a case-insensitive substring over message and attrs,
+// Categories the logcategory buckets and Components the exact component
+// attribute values (any of each list).
+type LogFilter struct {
+	Level      string
+	Query      string
+	Categories []string
+	Components []string
+}
+
+// LogFacet counts the retained entries in one category or component.
+type LogFacet struct {
+	Category  string `json:"category,omitempty"`
+	Component string `json:"component,omitempty"`
+	Count     int    `json:"count"`
+}
+
+// logMatcher is a LogFilter prepared for matching many entries.
+type logMatcher struct {
+	minLevel   *int
+	query      string
+	categories map[string]bool
+	components map[string]bool
+}
+
+func (f LogFilter) matcher() logMatcher {
+	m := logMatcher{minLevel: parseLevel(f.Level), query: strings.ToLower(strings.TrimSpace(f.Query))}
+	for _, c := range f.Categories {
+		if known, ok := logcategory.Parse(c); ok {
+			if m.categories == nil {
+				m.categories = map[string]bool{}
+			}
+			m.categories[string(known)] = true
+		}
+	}
+	for _, c := range f.Components {
+		if c = strings.TrimSpace(c); c != "" {
+			if m.components == nil {
+				m.components = map[string]bool{}
+			}
+			m.components[c] = true
+		}
+	}
+	return m
+}
+
+// match reports whether e passes the filter. skipCategory and skipComponent
+// ignore that part, for counting a facet under the other filters.
+func (m logMatcher) match(e LogEntry, skipCategory, skipComponent bool) bool {
+	if m.minLevel != nil && levelRank(e.Level) < *m.minLevel {
+		return false
+	}
+	if !skipCategory && m.categories != nil && !m.categories[e.Category] {
+		return false
+	}
+	if !skipComponent && m.components != nil && !m.components[e.Attrs["component"]] {
+		return false
+	}
+	return m.query == "" || entryMatches(e, m.query)
+}
+
+// ordered copies the retained entries, oldest first.
+func (b *LogBuffer) ordered() []LogEntry {
 	b.mu.Lock()
+	defer b.mu.Unlock()
 	ordered := make([]LogEntry, 0, b.cap)
 	if b.full {
 		ordered = append(ordered, b.entries[b.next:]...)
@@ -102,22 +179,84 @@ func (b *LogBuffer) Entries(limit int, level, q string) []LogEntry {
 	} else {
 		ordered = append(ordered, b.entries[:b.next]...)
 	}
-	b.mu.Unlock()
+	return ordered
+}
 
-	minLevel := parseLevel(level)
-	q = strings.ToLower(strings.TrimSpace(q))
+// Query returns up to limit entries matching f, oldest first (the newest
+// when more match).
+func (b *LogBuffer) Query(limit int, f LogFilter) []LogEntry {
+	ordered := b.ordered()
+	m := f.matcher()
 	out := ordered[:0:0]
 	for _, e := range ordered {
-		if minLevel != nil && levelRank(e.Level) < *minLevel {
-			continue
+		if m.match(e, false, false) {
+			out = append(out, e)
 		}
-		if q != "" && !entryMatches(e, q) {
-			continue
-		}
-		out = append(out, e)
 	}
 	if limit > 0 && len(out) > limit {
 		out = out[len(out)-limit:]
+	}
+	return out
+}
+
+// Facets counts retained entries per category (every category, in display
+// order, zeros included) and per component attribute (present ones only,
+// busiest first). Each count applies f except its own list, so picking a
+// category still shows what the others hold.
+func (b *LogBuffer) Facets(f LogFilter) (categories, components []LogFacet) {
+	m := f.matcher()
+	byCategory := map[string]int{}
+	byComponent := map[string]int{}
+	for _, e := range b.ordered() {
+		if m.match(e, true, false) {
+			byCategory[e.Category]++
+		}
+		if c := e.Attrs["component"]; c != "" && m.match(e, false, true) {
+			byComponent[c]++
+		}
+	}
+	categories = make([]LogFacet, 0, len(logcategory.All))
+	for _, c := range logcategory.All {
+		categories = append(categories, LogFacet{Category: string(c), Count: byCategory[string(c)]})
+	}
+	components = make([]LogFacet, 0, len(byComponent))
+	for c, n := range byComponent {
+		components = append(components, LogFacet{Component: c, Count: n})
+	}
+	slices.SortFunc(components, func(x, y LogFacet) int {
+		if x.Count != y.Count {
+			return y.Count - x.Count
+		}
+		return strings.Compare(x.Component, y.Component)
+	})
+	return categories, components
+}
+
+// LogFilterFromQuery reads the Logs page filter from URL parameters: level,
+// q, and category / component, each repeatable or comma-separated.
+func LogFilterFromQuery(values map[string][]string) LogFilter {
+	first := func(key string) string {
+		if v := values[key]; len(v) > 0 {
+			return v[0]
+		}
+		return ""
+	}
+	return LogFilter{
+		Level:      first("level"),
+		Query:      first("q"),
+		Categories: splitList(values["category"]),
+		Components: splitList(values["component"]),
+	}
+}
+
+func splitList(values []string) []string {
+	var out []string
+	for _, v := range values {
+		for part := range strings.SplitSeq(v, ",") {
+			if part = strings.TrimSpace(part); part != "" {
+				out = append(out, part)
+			}
+		}
 	}
 	return out
 }

@@ -1051,6 +1051,58 @@ describe("Release traces", () => {
     expect(screen.queryByText(/Profile ≤|Profile Any/)).not.toBeInTheDocument();
   });
 
+  it("words core playback errors for new owners and collapses title-prefixed chains", () => {
+    const notFound =
+      "No playable release found yet: nothing on your sources matched, or every match was rejected";
+    expect(decisionErrorSummary(`"Stardom in Kobe 2026 Dec.": not available yet`)).toBe(notFound);
+    expect(
+      decisionErrorSummary(
+        [
+          `"Stardom in Kobe 2026 Dec.": newznab: not available yet`,
+          `"Stardom in Kobe 2026 Dec.": torznab: not available yet`,
+          `"Stardom in Kobe 2026 Dec.": TorBox: debrid: not available yet`,
+        ].join("\n"),
+      ),
+    ).toBe(notFound);
+    expect(
+      decisionErrorSummary(
+        [`"Stardom in Kobe 2026 Dec.": not available yet`, "indexer host busy"].join("\n"),
+      ),
+    ).toBe("Indexer host is busy");
+    const cases: [string, string][] = [
+      [`"Movie": title has not been released`, "Not released yet"],
+      [
+        "resolver: release cannot be streamed",
+        "This release can't be streamed (unsupported format)",
+      ],
+      ["article missing on all providers", "This release is incomplete on every Usenet provider"],
+      ["media source temporarily unavailable", "Sources were temporarily unavailable"],
+      ["item is still being prepared", "Still being prepared, try again in a moment"],
+      ["playback preparation jobs are all busy", "Ether was busy preparing other plays"],
+      [
+        "release has no usable file for this request",
+        "This release has no playable file for this title",
+      ],
+      [
+        "this archive format or compression method cannot be streamed",
+        "This release is packed in an archive Ether can't stream",
+      ],
+      ["version unavailable", "The picked version isn't available"],
+      ["blocked by content rating: not found", "Blocked by the viewer's rating limit"],
+      ["blocked by content policy: not found", "Blocked by the viewer's content settings"],
+      ["transcode capacity exhausted", "No transcoding capacity was free"],
+      [
+        "every release failed (3 tried): article missing on all providers",
+        "All 3 releases Ether tried failed to play: This release is incomplete on every Usenet provider",
+      ],
+      [
+        "every release failed (1 tried): open X: news.primary: 430 no such article",
+        "The one release Ether tried failed to play",
+      ],
+    ];
+    for (const [raw, want] of cases) expect(decisionErrorSummary(raw)).toBe(want);
+  });
+
   it("opens the release history tab", async () => {
     renderApp("/releases/history");
     expect(await screen.findByRole("heading", { name: "Releases" }, WAIT)).toBeInTheDocument();
@@ -1065,20 +1117,20 @@ describe("Release traces", () => {
       "newznab: held back by local budget: newznab: discovery share reached: indexer daily budget exhausted",
     ].join("\n");
     expect(decisionErrorSummary(joined)).toBe(
-      "Background check skipped live-only sources · Search budget saved for playback",
+      "Background check skipped sources that only open at play time · Skipped to save indexer searches for playback",
     );
     expect(decisionErrorSummary("speculative search skipped after a recent empty answer")).toBe(
-      "Skipped — recently checked and unavailable",
+      "Skipped: nothing was found on a recent check",
     );
     expect(decisionErrorSummary("speculative search paused after a budget refusal")).toBe(
-      "Search budget saved for playback",
+      "Skipped to save indexer searches for playback",
     );
     expect(decisionErrorSummary("indexer daily budget exhausted")).toBe(
       "Daily indexer search limit reached",
     );
     expect(decisionErrorSummary("context canceled")).toBe("Cancelled before finishing");
     expect(decisionErrorSummary(`"All Her Fault — S01E05": not available yet`)).toBe(
-      "No playable release available yet",
+      "No playable release found yet: nothing on your sources matched, or every match was rejected",
     );
     expect(
       decisionErrorSummary(

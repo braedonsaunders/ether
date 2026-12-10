@@ -3,6 +3,7 @@ import {
   Button,
   EmptyState,
   Input,
+  MultiSelect,
   Switch,
   confirmDialog,
   toast,
@@ -33,9 +34,10 @@ import {
   SESSION_HEADER,
 } from "../lib/api";
 import { useDebouncedValue } from "../lib/hooks";
-import type { LogEntry } from "../lib/types";
+import type { LogEntry, LogFacet } from "../lib/types";
 import { createStreamParser } from "../lib/stream";
 import { RecordProblem } from "./RecordProblem";
+import { filterChipClass } from "../lib/filter-chip";
 
 const LEVELS = localized(() => [
   { value: "", label: t("All") },
@@ -44,6 +46,62 @@ const LEVELS = localized(() => [
   { value: "warn", label: t("Warnings+") },
   { value: "error", label: t("Errors") },
 ]);
+
+/** Log categories in the order the server lists them. */
+export const LOG_CATEGORIES = [
+  "server",
+  "playback",
+  "sources",
+  "apps",
+  "library",
+  "livetv",
+  "plugins",
+  "accounts",
+  "notifications",
+  "other",
+] as const;
+
+/** The name a log category goes by; unknown ones show as sent. */
+export function logCategoryLabel(category: string): string {
+  switch (category) {
+    case "server":
+      return t("Server");
+    case "playback":
+      return t("Playback");
+    case "sources":
+      return t("Sources");
+    case "apps":
+      return t("Apps");
+    case "library":
+      return t("Library");
+    case "livetv":
+      return t("Live TV");
+    case "plugins":
+      return t("Plugins");
+    case "accounts":
+      return t("Accounts");
+    case "notifications":
+      return t("Notifications & flows");
+    case "other":
+      return t("Other");
+    default:
+      return category;
+  }
+}
+
+const LEVEL_VALUES = new Set(["debug", "info", "warn", "error"]);
+
+/** Comma-separated URL parameter as a list without blanks or repeats. */
+function listParam(value: string | null): string[] {
+  return [
+    ...new Set(
+      (value ?? "")
+        .split(",")
+        .map((v) => v.trim())
+        .filter(Boolean),
+    ),
+  ];
+}
 
 function levelVariant(l: string): "destructive" | "warning" | "info" | "secondary" {
   const v = l.toLowerCase();
@@ -59,26 +117,65 @@ function levelVariant(l: string): "destructive" | "warning" | "info" | "secondar
 export default function Logs() {
   const [entries, setEntries] = useState<LogEntry[] | null>(null);
   const [total, setTotal] = useState(0);
-  const [level, setLevel] = useState("");
+  const [facets, setFacets] = useState<{ categories: LogFacet[]; components: LogFacet[] }>({
+    categories: [],
+    components: [],
+  });
   const [q, setQ] = useState("");
   const query = useDebouncedValue(q, 250);
   const [follow, setFollow] = useState(false);
   const [error, setError] = useState<unknown>(null);
-  const [params] = useSearchParams();
+  const [params, setParams] = useSearchParams();
   const [record, setRecord] = useState(params.get("record") === "1");
+  // Level, categories and components live in the URL so a filtered view
+  // ("Errors in Playback") survives a reload and can be shared.
+  const levelParam = params.get("level") ?? "";
+  const level = LEVEL_VALUES.has(levelParam) ? levelParam : "";
+  const categoryParam = listParam(params.get("category")).join(",");
+  const componentParam = listParam(params.get("component")).join(",");
+  const categories = useMemo(() => listParam(categoryParam), [categoryParam]);
+  const components = useMemo(() => listParam(componentParam), [componentParam]);
+  const setParam = useCallback(
+    (key: string, value: string) =>
+      setParams(
+        (old) => {
+          const next = new URLSearchParams(old);
+          if (value) next.set(key, value);
+          else next.delete(key);
+          return next;
+        },
+        { replace: true },
+      ),
+    [setParams],
+  );
+  const setLevel = (value: string) => setParam("level", value);
+  const toggleCategory = (category: string) =>
+    setParam(
+      "category",
+      LOG_CATEGORIES.filter((c) =>
+        c === category ? !categories.includes(c) : categories.includes(c),
+      ).join(","),
+    );
 
   const load = useCallback(async () => {
     try {
-      const r = await api.logs({ limit: 1000, level, q: query });
+      const r = await api.logs({
+        limit: 1000,
+        level,
+        q: query,
+        category: categoryParam,
+        component: componentParam,
+      });
       setEntries(
         [...(r.entries ?? [])].reverse().sort((a, b) => Date.parse(b.time) - Date.parse(a.time)),
       );
       setTotal(r.total);
+      setFacets(facetsOf(r));
       setError(null);
     } catch (e) {
       setError(e);
     }
-  }, [level, query]);
+  }, [level, query, categoryParam, componentParam]);
 
   useEffect(() => {
     void load();
@@ -89,18 +186,18 @@ export default function Logs() {
     let timer: ReturnType<typeof setTimeout> | undefined;
     const connect = async () => {
       try {
-        const response = await fetch(
-          API_BASE + "/logs/stream?" + new URLSearchParams({ level, q: query }),
-          {
-            headers: {
-              ...API_CALL_HEADERS,
-              Accept: "text/event-stream, application/json",
-              [SESSION_HEADER]: getToken() ?? "",
-            },
-            redirect: "manual",
-            signal: ctl.signal,
+        const filter = new URLSearchParams({ level, q: query });
+        if (categoryParam) filter.set("category", categoryParam);
+        if (componentParam) filter.set("component", componentParam);
+        const response = await fetch(API_BASE + "/logs/stream?" + filter.toString(), {
+          headers: {
+            ...API_CALL_HEADERS,
+            Accept: "text/event-stream, application/json",
+            [SESSION_HEADER]: getToken() ?? "",
           },
-        );
+          redirect: "manual",
+          signal: ctl.signal,
+        });
         if (
           response.status === 401 ||
           response.status === 403 ||
@@ -114,13 +211,19 @@ export default function Logs() {
         const parser = createStreamParser((event) => {
           if (ctl.signal.aborted) return;
           if (event.type === "snapshot") {
-            const snapshot = JSON.parse(event.data) as {
+            const snapshot = JSON.parse(event.data) as LogFacets & {
               entries: LogEntry[] | null;
               total: number;
             };
             lastID = Math.max(0, ...(snapshot.entries ?? []).map((e) => e.id));
             setEntries([...(snapshot.entries ?? [])].reverse());
             setTotal(snapshot.total);
+            setFacets(facetsOf(snapshot));
+          } else if (event.type === "facets") {
+            // Counts refresh every few seconds while records arrive.
+            const update = JSON.parse(event.data) as LogFacets & { total: number };
+            setTotal(update.total);
+            setFacets(facetsOf(update));
           } else if (event.type === "entry") {
             const update = JSON.parse(event.data) as { entry: LogEntry; total: number };
             const entry = update.entry;
@@ -153,7 +256,7 @@ export default function Logs() {
       ctl.abort();
       clearTimeout(timer);
     };
-  }, [follow, level, query]);
+  }, [follow, level, query, categoryParam, componentParam]);
 
   const visible = useMemo(() => {
     const ranks: Record<string, number> = { debug: 0, info: 1, warn: 2, error: 3 };
@@ -162,6 +265,8 @@ export default function Logs() {
       entries?.filter(
         (entry) =>
           (!level || (ranks[entry.level.toLowerCase()] ?? 1) >= (ranks[level] ?? 1)) &&
+          (!categories.length || categories.includes(entry.category ?? "other")) &&
+          (!components.length || components.includes(entry.attrs?.component ?? "")) &&
           (!needle ||
             entry.message.toLowerCase().includes(needle) ||
             Object.entries(entry.attrs ?? {}).some(([k, v]) =>
@@ -169,7 +274,26 @@ export default function Logs() {
             )),
       ) ?? []
     );
-  }, [entries, level, query]);
+  }, [entries, level, query, categories, components]);
+
+  const categoryCounts = new Map(facets.categories.map((f) => [f.category ?? "", f.count]));
+  const categoryTotal = facets.categories.reduce((sum, f) => sum + f.count, 0);
+  const categoryChips = LOG_CATEGORIES.filter(
+    (c) => (categoryCounts.get(c) ?? 0) > 0 || categories.includes(c),
+  );
+  const componentOptions = [
+    ...facets.components.map((f) => ({ name: f.component ?? "", count: f.count })),
+    ...components
+      .filter((c) => !facets.components.some((f) => f.component === c))
+      .map((name) => ({ name, count: 0 })),
+  ]
+    .filter((c) => c.name)
+    .map((c) => ({
+      value: c.name,
+      label: c.name,
+      description: c.count.toLocaleString(getLocale()),
+    }));
+  const filtered = Boolean(q || level || categories.length || components.length);
 
   const clear = async () => {
     if (
@@ -290,6 +414,53 @@ export default function Logs() {
           {t("Live updates")}
         </label>
       </div>
+      <div className="flex flex-wrap items-center gap-1.5">
+        <div className="flex flex-wrap gap-1.5" role="group" aria-label={t("Log categories")}>
+          <Button
+            size="sm"
+            variant="ghost"
+            className={filterChipClass(categories.length === 0)}
+            aria-pressed={categories.length === 0}
+            onClick={() => setParam("category", "")}
+          >
+            {t("All")}
+            <span className="ml-1 tabular-nums text-fg-subtle">
+              {categoryTotal.toLocaleString(getLocale())}
+            </span>
+          </Button>
+          {categoryChips.map((c) => (
+            <Button
+              key={c}
+              size="sm"
+              variant="ghost"
+              className={filterChipClass(categories.includes(c))}
+              aria-pressed={categories.includes(c)}
+              onClick={() => toggleCategory(c)}
+            >
+              {logCategoryLabel(c)}
+              <span className="ml-1 tabular-nums text-fg-subtle">
+                {(categoryCounts.get(c) ?? 0).toLocaleString(getLocale())}
+              </span>
+            </Button>
+          ))}
+        </div>
+        {componentOptions.length ? (
+          <MultiSelect
+            className="w-full sm:ml-auto sm:w-64"
+            value={components}
+            onChange={(next) => setParam("component", next.join(","))}
+            options={componentOptions}
+            ariaLabel={t("Component")}
+            placeholder={t("All components")}
+            searchPlaceholder={t("Search…")}
+            noMatchesLabel={t("No matches")}
+            clearLabel={t("Clear")}
+            selectAllLabel={t("Select all")}
+            clearable
+            maxVisibleValues={2}
+          />
+        ) : null}
+      </div>
 
       {error ? (
         <ErrorPanel error={error} onRetry={() => void load()} />
@@ -300,7 +471,7 @@ export default function Logs() {
           icon={<ScrollText />}
           title={t("No log entries match")}
           description={
-            q || level
+            filtered
               ? t("Try a broader filter.")
               : t("The server hasn't logged anything since it started or was last cleared.")
           }
@@ -337,6 +508,12 @@ export default function Logs() {
                   </Badge>
                 </div>
                 <span className="min-w-0 basis-full break-words text-fg sm:flex-1 sm:basis-auto">
+                  {e.category ? (
+                    <span data-log-category={e.category} className="font-medium text-fg-muted">
+                      {logCategoryLabel(e.category)}
+                      <span aria-hidden> · </span>
+                    </span>
+                  ) : null}
                   {e.message}
                 </span>
                 {e.attrs && Object.keys(e.attrs).length ? (
@@ -357,6 +534,12 @@ export default function Logs() {
       <RecordProblem open={record} onClose={() => setRecord(false)} />
     </section>
   );
+}
+
+type LogFacets = { categories?: LogFacet[] | null; components?: LogFacet[] | null };
+
+function facetsOf(r: LogFacets): { categories: LogFacet[]; components: LogFacet[] } {
+  return { categories: r.categories ?? [], components: r.components ?? [] };
 }
 
 // Same viewport windowing approach as the guide/catalogue; measured heights

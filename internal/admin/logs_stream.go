@@ -4,20 +4,21 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"strings"
 	"time"
 )
 
 // Subscribe before taking the snapshot: IDs let the console discard overlap.
 // Queues are bounded and a slow reader reconnects for a fresh snapshot.
+// Entries are filtered like GET /api/logs (level, q, category, component);
+// a "facets" event refreshes the category and component counts at most
+// every two seconds while records arrive.
 func (h *Handler) handleLogsStream(w http.ResponseWriter, r *http.Request) {
 	fl, ok := w.(http.Flusher)
 	if !ok {
 		return
 	}
-	level, query := r.URL.Query().Get("level"), r.URL.Query().Get("q")
-	minLevel := parseLevel(level)
-	query = strings.ToLower(strings.TrimSpace(query))
+	filter := LogFilterFromQuery(r.URL.Query())
+	match := filter.matcher()
 	ch := make(chan LogEntry, 128)
 	h.logs.mu.Lock()
 	if h.logs.subs == nil {
@@ -42,11 +43,18 @@ func (h *Handler) handleLogsStream(w http.ResponseWriter, r *http.Request) {
 		fl.Flush()
 		return err == nil
 	}
-	if !send("snapshot", map[string]any{"entries": h.logs.Entries(1000, level, query), "total": h.logs.Len()}) {
+	snapshot := func() bool {
+		categories, components := h.logs.Facets(filter)
+		return send("snapshot", map[string]any{"entries": h.logs.Query(1000, filter), "total": h.logs.Len(), "categories": categories, "components": components})
+	}
+	if !snapshot() {
 		return
 	}
 	beat := time.NewTicker(25 * time.Second)
 	defer beat.Stop()
+	facets := time.NewTicker(2 * time.Second)
+	defer facets.Stop()
+	dirty := false
 	for {
 		select {
 		case <-r.Context().Done():
@@ -56,15 +64,26 @@ func (h *Handler) handleLogsStream(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			if e.ID == 0 {
-				if !send("snapshot", map[string]any{"entries": h.logs.Entries(1000, level, query), "total": h.logs.Len()}) {
+				dirty = false
+				if !snapshot() {
 					return
 				}
 				continue
 			}
-			if (minLevel != nil && levelRank(e.Level) < *minLevel) || (query != "" && !entryMatches(e, query)) {
+			dirty = true
+			if !match.match(e, false, false) {
 				continue
 			}
 			if !send("entry", map[string]any{"entry": e, "total": h.logs.Len()}) {
+				return
+			}
+		case <-facets.C:
+			if !dirty {
+				continue
+			}
+			dirty = false
+			categories, components := h.logs.Facets(filter)
+			if !send("facets", map[string]any{"categories": categories, "components": components, "total": h.logs.Len()}) {
 				return
 			}
 		case <-beat.C:

@@ -6,6 +6,7 @@ import { getLocale, t, tn } from "../i18n";
 import { api } from "../lib/api";
 import { useDebouncedValue } from "../lib/hooks";
 import type { AuditLogEntry, AuditLogPage } from "../lib/types";
+import { filterChipClass } from "../lib/filter-chip";
 
 const PAGE = 50;
 
@@ -125,7 +126,8 @@ export default function AuditLog() {
           <Button
             key={c.category || "all"}
             size="sm"
-            variant={category === c.category ? "secondary" : "ghost"}
+            variant="ghost"
+            className={filterChipClass(category === c.category)}
             aria-pressed={category === c.category}
             onClick={() => setCategory(c.category)}
           >

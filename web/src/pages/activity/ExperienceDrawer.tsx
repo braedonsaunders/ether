@@ -26,6 +26,7 @@ import {
   formatMbps,
   formatPerHour,
   formatSeconds,
+  groupFailedReasons,
   pct,
   reasonPhrase,
   startTone,
@@ -374,7 +375,11 @@ function PlayRow({ p }: { p: ExperiencePlay }) {
         ) : null}
         {p.switches ? <span>{tn(p.switches, "{count} switch", "{count} switches")}</span> : null}
       </div>
-      {p.failed && p.error ? <p className="text-xs text-danger">{failedReason(p.error)}</p> : null}
+      {p.failed && p.error ? (
+        <p className="text-xs text-danger" title={p.error}>
+          {failedReason(p.error)}
+        </p>
+      ) : null}
       {why ? (
         <p className="text-xs text-fg-subtle">
           {t("Converted because of {reason}", { reason: why })}
@@ -459,9 +464,11 @@ export function ExperienceDrawer({
               <div className="mt-4">
                 <p className="text-xs font-medium text-fg-muted">{t("Why starts failed")}</p>
                 <ul className="mt-1 space-y-0.5 text-sm">
-                  {d.metrics.failedReasons.map((r) => (
-                    <li key={r.reason} className="flex justify-between gap-3">
-                      <span className="min-w-0 truncate text-fg">{failedReason(r.reason)}</span>
+                  {groupFailedReasons(d.metrics.failedReasons).map((r) => (
+                    <li key={r.text} className="flex justify-between gap-3">
+                      <span className="min-w-0 truncate text-fg" title={r.raw || undefined}>
+                        {r.text}
+                      </span>
                       <span className="tabular-nums text-fg-muted">{r.count}</span>
                     </li>
                   ))}

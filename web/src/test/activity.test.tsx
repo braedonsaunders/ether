@@ -936,7 +936,11 @@ describe("Play timeline drawer", () => {
 
     renderAt("/activity/history");
     const rowTitle = await screen.findByText("Blade Runner 2049", {}, WAIT);
-    expect(screen.getByText(cause)).toBeInTheDocument();
+    // The row shows plain words; the raw Go error stays in the tooltip.
+    const friendly = "All 3 releases Ether tried failed to play";
+    const statusLine = screen.getByText(friendly);
+    expect(statusLine).toHaveAttribute("title", cause);
+    expect(screen.queryByText(cause)).toBeNull();
 
     fireEvent.click(rowTitle);
     const drawer = await screen.findByRole("dialog", { name: "Blade Runner 2049" }, WAIT);
@@ -944,11 +948,14 @@ describe("Play timeline drawer", () => {
       "aria-selected",
       "true",
     );
+    // The Overview's start-time line is plain words with the raw error as its tooltip.
+    expect(await within(drawer).findByTitle(cause, {}, WAIT)).toHaveTextContent(friendly);
 
     fireEvent.click(within(drawer).getByRole("tab", { name: "Timeline" }));
     const alert = await within(drawer).findByRole("alert", {}, WAIT);
     expect(alert).toHaveTextContent("Playback failed");
-    expect(alert).toHaveTextContent(cause);
+    expect(alert).toHaveTextContent(friendly);
+    expect(within(alert).getByTitle(cause)).toBeInTheDocument();
 
     // Offsets, events, and warn/error logs show by default; routine info + debug logs are hidden.
     const list = within(drawer).getByRole("list", { name: "Playback timeline" });

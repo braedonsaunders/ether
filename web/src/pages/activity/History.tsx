@@ -6,7 +6,7 @@ import { LiveChannelArtwork } from "../../components/SessionArtwork";
 import { fixed, formatNumber, formatPercent } from "../../lib/format";
 import { LiveProvider } from "./LiveProvider";
 import { channelLabel } from "../../lib/health";
-import { DASH, formatViewingTime } from "./experience-format";
+import { DASH, failedReason, formatViewingTime } from "./experience-format";
 import { getLocale, t, tn } from "../../i18n";
 import { pagedTableLabels } from "../../i18n/appkit-labels";
 import type { EtherUser } from "../../lib/types";
@@ -89,7 +89,11 @@ function statusCell(p: Play) {
           </Badge>
         ) : null}
       </div>
-      {p.error ? <p className="text-xs text-danger">{p.error}</p> : null}
+      {p.error ? (
+        <p className="text-xs text-danger" title={p.error}>
+          {failedReason(p.error)}
+        </p>
+      ) : null}
     </div>
   );
 }
