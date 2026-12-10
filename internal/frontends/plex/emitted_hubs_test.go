@@ -14,6 +14,8 @@ func TestEveryEmittedHubResolves(t *testing.T) {
 		section: map[core.MediaType][]core.Hub{core.TypeMovie: {
 			{ID: "movie.trending", Title: "Trending", Type: core.TypeMovie, Items: []core.Title{fightClub, alien}},
 			{ID: "movie.cluster.adventure.action", Title: "Adventure", Type: core.TypeMovie, Items: []core.Title{alien, fightClub}},
+			// A Stremio addon catalog row: its id carries a slash, sent as %2F.
+			{ID: "plugin:addon.303a9dc15f90d2e9/catalog-a8537329e542d506", Title: "Addon catalog", Type: core.TypeMovie, Items: []core.Title{fightClub, alien}},
 		}},
 		related: []core.Hub{{ID: "movie.person.934", Title: "Actor", Type: core.TypeMovie, Items: []core.Title{fightClub, alien}}},
 	}}

@@ -1244,6 +1244,11 @@ func (s *Server) handleHubItems(w http.ResponseWriter, r *http.Request) {
 	pr := FromContext(ctx)
 	q := r.URL.Query()
 	id := chi.URLParam(r, "identifier")
+	// chi routes on the escaped path, so an emitted key such as a plugin row
+	// "plugin:addon.x%2Fcatalog-y" arrives still escaped.
+	if unescaped, err := url.PathUnescape(id); err == nil {
+		id = unescaped
+	}
 	if id == "" {
 		id = q.Get("identifier")
 		if strings.HasPrefix(r.URL.Path, "/library/metadata/") {
