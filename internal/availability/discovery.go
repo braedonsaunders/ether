@@ -43,8 +43,13 @@ func evidenceWindow(t core.Title, now time.Time, cfg config.Availability) bool {
 }
 
 // episodeEvidence is how long after release an episode or show needs
-// release evidence to be discovered.
-const episodeEvidence = 24 * time.Hour
+// release evidence to be discovered. Released is the air date at 00:00 UTC
+// (TMDB gives no broadcast time), which is the previous evening in the
+// Americas, so a 24h window closed before most prime-time broadcasts had
+// aired and an episode with no release yet was shown anyway. Two days cover
+// a late broadcast on the air date plus the hours an upload usually takes;
+// a matching release still unlocks the episode at once.
+const episodeEvidence = 48 * time.Hour
 
 // EpisodesSettledBefore is the release time at or before which
 // FilterDiscovery keeps an episode without looking for evidence, at the
@@ -270,7 +275,7 @@ func (s *Service) recent(ctx context.Context, kind string, input discoverySnapsh
 		if !ok {
 			return nil, false, nil
 		}
-		ts, err := c.RecentEvidenceEpisodes(ctx, input.now.Add(-24*time.Hour))
+		ts, err := c.RecentEvidenceEpisodes(ctx, input.now.Add(-episodeEvidence))
 		return ts, true, err
 	default:
 		c, ok := s.d.Catalog.(interface {
@@ -279,7 +284,7 @@ func (s *Service) recent(ctx context.Context, kind string, input discoverySnapsh
 		if !ok {
 			return nil, false, nil
 		}
-		ts, err := c.RecentShows(ctx, input.now.Add(-24*time.Hour))
+		ts, err := c.RecentShows(ctx, input.now.Add(-episodeEvidence))
 		return ts, true, err
 	}
 }

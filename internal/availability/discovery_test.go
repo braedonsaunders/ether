@@ -82,10 +82,10 @@ func TestRecentEvidenceWindow(t *testing.T) {
 	}
 }
 
-func TestEpisodeEvidenceExpiresAtOneDayNotSeries(t *testing.T) {
+func TestEpisodeEvidenceExpiresAtTwoDaysNotSeries(t *testing.T) {
 	x := setup(t)
-	ep := core.Title{Key: core.EpisodeKey(7, 1, 2), Type: core.TypeEpisode, Released: x.now.Add(-23 * time.Hour)}
-	epNoEvidence := core.Title{Key: core.EpisodeKey(7, 1, 3), Type: core.TypeEpisode, Released: x.now.Add(-23 * time.Hour)}
+	ep := core.Title{Key: core.EpisodeKey(7, 1, 2), Type: core.TypeEpisode, Released: x.now.Add(-47 * time.Hour)}
+	epNoEvidence := core.Title{Key: core.EpisodeKey(7, 1, 3), Type: core.TypeEpisode, Released: x.now.Add(-47 * time.Hour)}
 	show := core.Title{Key: core.ShowKey(7), Type: core.TypeShow, Released: x.now.AddDate(-20, 0, 0)}
 	got := x.s.FilterDiscovery(t.Context(), []core.Title{show, ep, epNoEvidence})
 	if len(got) != 1 || got[0].Key != show.Key {
@@ -103,7 +103,31 @@ func TestEpisodeEvidenceExpiresAtOneDayNotSeries(t *testing.T) {
 	}
 	x.now = x.now.Add(time.Hour)
 	if got := x.s.FilterDiscovery(t.Context(), []core.Title{epNoEvidence}); len(got) != 1 {
-		t.Fatal("24h assumption did not take effect")
+		t.Fatal("48h assumption did not take effect")
+	}
+}
+
+// TMDB air dates carry no broadcast time, so Released is 00:00 UTC on the
+// air date: the evening before in the Americas. An episode broadcast that
+// evening with no release found yet must stay hidden, as must one whose
+// upload arrives the next morning.
+func TestEpisodeWithoutEvidenceStaysHiddenThroughEveningBroadcast(t *testing.T) {
+	x := setup(t)
+	airDate := time.Date(2026, 12, 9, 0, 0, 0, 0, time.UTC)
+	ep := core.Title{Key: core.EpisodeKey(8, 2, 6), Type: core.TypeEpisode, Released: airDate}
+	for _, at := range []time.Time{
+		time.Date(2026, 12, 10, 1, 0, 0, 0, time.UTC),  // 8 pm Eastern on the air date
+		time.Date(2026, 12, 10, 5, 0, 0, 0, time.UTC),  // 9 pm Pacific on the air date
+		time.Date(2026, 12, 10, 14, 0, 0, 0, time.UTC), // the next morning
+	} {
+		x.now = at
+		if got := x.s.FilterDiscovery(t.Context(), []core.Title{ep}); len(got) != 0 {
+			t.Fatalf("episode with no release shown at %s", at)
+		}
+	}
+	x.now = airDate.Add(episodeEvidence)
+	if got := x.s.FilterDiscovery(t.Context(), []core.Title{ep}); len(got) != 1 {
+		t.Fatal("episode must be shown once the evidence window ends")
 	}
 }
 
