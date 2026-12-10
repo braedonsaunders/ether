@@ -16,6 +16,7 @@ type usenetRouting struct {
 	only, fallback, cooloff, preferLocal bool
 	failedPreference, pinStatus          string
 	first                                Trace
+	completedAnimePool                   *[]core.Release
 }
 
 func usenetFirstConfigured(cfg config.Resolver) bool {
@@ -67,13 +68,9 @@ func (s *Service) resolve(ctx context.Context, req core.ResolveRequest, profile 
 	if res != nil || !route.retry(ctx, err) {
 		return res, err
 	}
-	return s.resolvePass(ctx, req, profile, q, dec, &usenetRouting{
-		fallback:         true,
-		preferLocal:      route.preferLocal,
-		failedPreference: route.failedPreference,
-		pinStatus:        route.pinStatus,
-		first:            route.first,
-	})
+	fallback := *route
+	fallback.fallback = true
+	return s.resolvePass(ctx, req, profile, q, dec, &fallback)
 }
 
 func routedReleases(ctx context.Context, releases []core.Release) []core.Release {

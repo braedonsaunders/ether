@@ -12,10 +12,12 @@ import (
 	"slices"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/animemap"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/vault"
 )
 
 type entryFixture struct {
@@ -127,14 +129,18 @@ func TestAnimeStemlessScope(t *testing.T) {
 		{"S01E01-Jobless Reincarnation [1080p].mp4", true, true},
 		{"S01E01-The Brokenhearted Mage [911C3607]", true, false},
 		{"S02E01-Jobless Reincarnation [911C3607]", true, false},
-		{"S01E01", true, false},
+		{"S01E01", true, true},
+		{"S01E01", false, false},
+		{"S01E02", true, false},
+		{"S01E01E02", true, false},
 	} {
 		r := withParsed(core.Release{Name: tc.name, TitleIDs: req.IDs, TitleIDsEchoed: true})
 		if tc.scope {
 			r.StremioEpisodeIMDb = req.IDs.IMDB
 		}
-		if reason := rejectIdentity(r, &title, req, "en-US"); (reason == "") != tc.want {
-			t.Errorf("%s scope=%v: %q", tc.name, tc.scope, reason)
+		var idOnly bool
+		if reason := checkIdentityMetadata(r, &title, req, "en-US", nil, false, &idOnly); (reason == "") != tc.want || idOnly != (tc.scope && tc.name == "S01E01") {
+			t.Errorf("%s scope=%v idOnly=%v: %q", tc.name, tc.scope, idOnly, reason)
 		}
 	}
 }
@@ -567,6 +573,492 @@ func TestAnimeFlatAliasCannotRescueSibling(t *testing.T) {
 			if got := rejectIdentityMetadata(r, &title, candidate, "en-US", nil, path == "cached"); got != "anime title names sibling: "+tc.alias {
 				t.Errorf("%s via %s: %q", tc.alias, path, got)
 			}
+		}
+	}
+}
+
+func animeLastResortFixture(t *testing.T) (*core.Title, *animemap.Service, core.Release, core.Release, core.Release) {
+	t.Helper()
+	title := metadataEpisode()
+	title.Key, title.Season, title.Episode = core.EpisodeKey(456, 1, 1), 1, 1
+	title.Keywords = []string{"anime"}
+	dir := t.TempDir()
+	snapshot := `{"version":1,"savedAt":1,"shows":{"456":[{"season":1,"kind":"TV","names":["Mapped Alias"]},{"season":2,"kind":"TV","names":["Distinctive Sequel"]}]}}`
+	if err := os.WriteFile(filepath.Join(dir, "animemap-v1.json"), []byte(snapshot), 0600); err != nil {
+		t.Fatal(err)
+	}
+	mapper := animemap.New(animemap.Options{CacheDir: dir, Client: &http.Client{Transport: new(countingFetch)}})
+	bare := withParsed(rel("bare", "S01E01", 1500))
+	bare.StremioEpisodeIMDb = title.ShowIDs.IMDB
+	obfuscated := withParsed(rel("obfuscated", "a78b71c9f356e2a1", 1500))
+	obfuscated.Info.Seasons, obfuscated.Info.Episodes = []int{1}, []int{1}
+	obfuscated.Protocol, obfuscated.TitleIDs = core.ProtocolUsenet, title.ShowIDs
+	named := withParsed(rel("named", "Mapped Alias S01E01 720p WEB-DL", 1200))
+	return title, mapper, bare, obfuscated, named
+}
+
+func TestAnimeNamelessLastResort(t *testing.T) {
+	title, mapper, bare, obfuscated, named := animeLastResortFixture(t)
+	req := (&Service{animeIDs: mapper}).withAnimeNames(searchRequestFor(title), title)
+	bad := "Distinctive Sequel S01E01"
+	for _, fields := range [][3]string{{bad, "", bare.Name}, {bare.Name, bad, ""}, {bare.Name, "", bad}} {
+		r := bare
+		r.Name, r.TorrentName, r.FileName = fields[0], fields[1], fields[2]
+		if reason := rejectIdentity(r, title, req, "en-US"); reason != "anime title names sibling: Distinctive Sequel" {
+			t.Errorf("%v: %q", fields, reason)
+		}
+	}
+	for _, profile := range corpusProfiles {
+		cfg := corpusConfig(t, profile)
+		for _, fallback := range []core.Release{bare, obfuscated} {
+			fallback.Info.Height = 720
+			for _, pool := range [][]core.Release{{fallback}, {fallback, named}, {named, fallback}} {
+				svc := New(&fakeIndexer{releases: pool}, fakeHealth{}, nil, cfg, Options{AnimeIDs: mapper, SeaDexClient: &http.Client{Transport: new(countingFetch)}})
+				req := svc.searchRequest(t.Context(), title)
+				svc.seaDexKeys[seaDexLookupKey(req)] = seaDexKeyCache{updatedAt: svc.now()}
+				got, err := svc.Resolve(t.Context(), core.ResolveRequest{Title: title, Client: webCaps()})
+				want := fallback.ID
+				if len(pool) > 1 {
+					want = named.ID
+				}
+				if err != nil || got.Release.ID != want {
+					t.Errorf("%s %s pool=%d want %s, resolution=%v err=%v", profile, fallback.ID, len(pool), want, got, err)
+				}
+				if svc.RememberedReleaseAllowed(t.Context(), title, fallback) {
+					t.Error("ID-only release bypassed ranking")
+				}
+				svc.Close()
+			}
+		}
+	}
+}
+
+func TestAnimePartialDiscovery(t *testing.T) {
+	title, mapper, _, fast, named := animeLastResortFixture(t)
+	fast.Info.Height = 1080
+	s := New(&fakeIndexer{}, fakeHealth{}, nil, testCfg(), Options{AnimeIDs: mapper})
+	defer s.Close()
+	ctx := core.WithExplicitPlay(t.Context())
+	req := core.ResolveRequest{Title: title, Client: webCaps()}
+	search := s.searchRequest(ctx, title)
+	s.seaDexKeys[seaDexLookupKey(search)] = seaDexKeyCache{updatedAt: s.now()}
+	profile := SelectProfile(testCfg().Quality, req.Client, nil)
+	p := newSearchPreparation(ctx, s, req, search, profile, "", false)
+	defer p.close()
+	p.arrived([]core.Release{fast})
+	if len(p.ranked) != 0 {
+		t.Fatal("ID-only batch reached partial ranking")
+	}
+	p.first = time.Now().Add(-playStartDeadline)
+	p.deferValidation = true
+	if len(p.readyResults()) > 0 {
+		t.Error("foreground lead handed off")
+	}
+	p.deferValidation = false
+	p.byID[fast.ID] = &candidateCheck{done: closedDone, result: validation{healthy: true}}
+	if len(p.readyResults()) > 0 {
+		t.Error("healthy partial pool handed off")
+	}
+	if p.playableArrivedLocked(&sourceRound{}) {
+		t.Error("slow source skipped")
+	}
+	if len(p.overdueResults(ctx)) > 0 {
+		t.Error("startup deadline handed off")
+	}
+	p.arrived([]core.Release{named})
+	if len(p.ranked) != 1 || p.ranked[0].rel.ID != named.ID {
+		t.Errorf("merged pool still contains the ID-only copy")
+	}
+}
+
+func TestAnimePartialPoolShortcuts(t *testing.T) {
+	title, mapper, _, fallback, named := animeLastResortFixture(t)
+	fallback.Info.Height = 1080
+	for _, path := range []string{"saved", "feed", "ready-auto", "warm"} {
+		t.Run(path, func(t *testing.T) {
+			idx := &fakeIndexer{releases: []core.Release{named}}
+			cfg := testCfg()
+			cfg.Resolver.OptimisticStart = false
+			s := New(idx, fakeHealth{}, nil, cfg, Options{AnimeIDs: mapper,
+				ProbedMedia: func(core.Release) (core.MediaInfo, bool) {
+					return core.MediaInfo{Streams: []core.StreamInfo{{Type: "video", Codec: "h264", Height: 1080, Width: 1920}}}, true
+				},
+				Discovered: func(context.Context, *core.Title) []core.Release { return []core.Release{fallback} },
+			})
+			defer s.Close()
+			ctx := core.WithExplicitPlay(t.Context())
+			req := core.ResolveRequest{Title: title, Client: webCaps(), User: &core.User{ID: 7}}
+			search := s.searchRequest(ctx, title)
+			s.seaDexKeys[seaDexLookupKey(search)] = seaDexKeyCache{updatedAt: s.now()}
+			profile := SelectProfile(cfg.Quality, req.Client, req.User)
+			prepared := &core.Resolution{Title: title.Key, Release: fallback, NZB: []byte("nzb:" + fallback.ID), HealthVerified: true, ProfileIdentity: profile.SelectionIdentity(), ResolvedAt: s.now()}
+			switch path {
+			case "saved", "feed":
+				if path == "saved" {
+					if err := s.RecordViewerChoice(ctx, 7, title, "", fallback, nil); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					ctx = t.Context()
+				}
+				got, err := s.Resolve(ctx, req)
+				if err != nil || got.Release.ID != named.ID {
+					t.Fatalf("expected live named release, got %v, %v", got, err)
+				}
+			case "ready-auto":
+				if s.resolveReadyAuto(ctx, req, search, profile, prepared, nil, nil, &Trace{}) != nil {
+					t.Error("ready-auto admitted partial result")
+				}
+			case "warm":
+				s.rememberSearchResults(search, []core.Release{fallback})
+				s.markVerifiedKeys(ctx, s.allVerificationKeys(fallback))
+				if s.reuseVerifiedPlay(ctx, req, search, profile, prepared, recentWarmPick{}, nil, nil, &Trace{}) != nil {
+					t.Error("warm pick admitted partial result")
+				}
+			}
+		})
+	}
+}
+
+type animeBatchIndexer struct {
+	fakeIndexer
+	first core.Release
+}
+
+func (idx *animeBatchIndexer) SearchWith(ctx context.Context, _ core.SearchRequest, arrived func([]core.Release)) ([]core.Release, error) {
+	rows := []core.Release{idx.first}
+	arrived(rows)
+	select {
+	case <-time.After(playStartDeadline + time.Second):
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	arrived(idx.releases)
+	return append(rows, idx.releases...), nil
+}
+
+func TestAnimeWaitForCompletedSearch(t *testing.T) {
+	for _, tc := range []struct {
+		mode  string
+		later bool
+	}{{"mapped", true}, {"mapped", false}, {"unmapped", true}, {"ordinary", true}} {
+		t.Run(tc.mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				title, mapper, _, fast, named := animeLastResortFixture(t)
+				fast.Info.Height = 1080
+				idx := &animeBatchIndexer{first: fast}
+				want := fast.ID
+				if tc.later {
+					idx.releases = []core.Release{named}
+					want = named.ID
+				}
+				opts := Options{}
+				if tc.mode == "mapped" {
+					opts.AnimeIDs = mapper
+				} else {
+					want = fast.ID
+				}
+				if tc.mode == "ordinary" {
+					title.Keywords = nil
+				}
+				s := New(idx, fakeHealth{}, nil, testCfg(), opts)
+				defer s.Close()
+				ctx := core.WithExplicitPlay(t.Context())
+				search := s.searchRequest(ctx, title)
+				s.seaDexKeys[seaDexLookupKey(search)] = seaDexKeyCache{updatedAt: s.now()}
+				start := time.Now()
+				got, err := s.Resolve(ctx, core.ResolveRequest{Title: title, Client: webCaps()})
+				if err != nil || got == nil {
+					t.Fatal(err)
+				}
+				waited := time.Since(start) >= playStartDeadline+time.Second
+				if got.Release.ID != want || waited != (tc.mode == "mapped") {
+					t.Fatalf("later=%v: got %s after %v, want %s after source completion", tc.later, got.Release.ID, time.Since(start), want)
+				}
+			})
+		})
+	}
+}
+
+func TestAnimeUsenetFirstFallback(t *testing.T) {
+	title, mapper, _, fallback, named := animeLastResortFixture(t)
+	fallback.Info.Height = 1080
+	named.Protocol, named.InfoHash, named.DebridCached = core.ProtocolTorrent, hashA, []string{"cached"}
+	for _, tc := range []struct {
+		name                  string
+		only, torrent, rescue bool
+		want                  string
+	}{{"named torrent", false, true, false, named.ID}, {"ID-only rescue", false, true, true, named.ID}, {"singleton", false, false, false, fallback.ID}, {"Usenet only", true, true, false, fallback.ID}} {
+		t.Run(tc.name, func(t *testing.T) {
+			rows := []core.Release{fallback}
+			if tc.torrent {
+				rows = append(rows, named)
+			}
+			cfg := testCfg()
+			cfg.Resolver.SourcePreference, cfg.Resolver.SourceAlwaysFirst = PreferUsenet, tc.only
+			idx := &rescueFakeIndexer{fakeIndexer: &fakeIndexer{releases: rows}}
+			if tc.rescue {
+				idx.releases, idx.rescued = []core.Release{named}, []core.Release{fallback}
+			}
+			s := New(idx, fakeHealth{}, nil, cfg, Options{AnimeIDs: mapper})
+			defer s.Close()
+			s.SetSourceSignals(cachedSet{hashA: true})
+			ctx := core.WithExplicitPlay(t.Context())
+			search := s.searchRequest(ctx, title)
+			s.seaDexKeys[seaDexLookupKey(search)] = seaDexKeyCache{updatedAt: s.now()}
+			got, err := s.Resolve(ctx, core.ResolveRequest{Title: title, Client: webCaps()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.Release.ID != tc.want {
+				t.Errorf("picked %s, want %s", got.Release.ID, tc.want)
+			}
+		})
+	}
+}
+
+func TestAnimeChannelPartialPool(t *testing.T) {
+	title, mapper, _, fallback, named := animeLastResortFixture(t)
+	title.Runtime = 24 * time.Minute
+	fallback.Size, named.Size = 200<<20, 200<<20
+	fallback.Info.Height = 1080
+	for _, mode := range []string{"verified", "saved", "local", "remembered"} {
+		t.Run(mode, func(t *testing.T) {
+			r := fallback
+			if mode == "local" {
+				r.Protocol, r.GUID, r.NZBURL = "direct", "local-file:1", ""
+			}
+			s := New(&fakeIndexer{}, fakeHealth{}, nil, testCfg(), Options{AnimeIDs: mapper})
+			defer s.Close()
+			req := core.ResolveRequest{Title: title, Client: webCaps(), User: &core.User{ID: 7}}
+			req.Client.BroadcastBitrateKbps = 6000
+			ctx := t.Context()
+			search := s.searchRequest(ctx, title)
+			s.seaDexKeys[seaDexLookupKey(search)] = seaDexKeyCache{updatedAt: s.now()}
+			s.markVerified(ctx, r.ID)
+			if mode == "saved" {
+				if err := s.RecordViewerChoice(ctx, 7, title, "", r, nil); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var got core.Release
+			var ok bool
+			if mode == "remembered" {
+				got, ok = s.ReadyRememberedChannelRelease(ctx, req, r)
+			} else {
+				s.rememberSearchResults(search, []core.Release{r, named})
+				got, ok = s.ReadyChannelRelease(ctx, req)
+			}
+			if ok {
+				t.Errorf("partial channel pool picked %s", got.ID)
+			}
+			s.markVerified(ctx, named.ID)
+			if got, ok := s.ReadyRememberedChannelRelease(ctx, req, named); !ok || got.ID != named.ID {
+				t.Fatal("verified named positive control failed")
+			}
+		})
+	}
+}
+
+func TestAnimeRescueAfterNamedTiers(t *testing.T) {
+	title, mapper, _, fallback, _ := animeLastResortFixture(t)
+	fallback.Info.Height = 1080
+	hd := withParsed(rel("dead-hd", "Mapped Alias S01E01 1080p WEB-DL", 1800))
+	slot := versionSlot{Kind: "tier", Height: 1080}.id()
+	for _, tc := range []struct{ name, lower, prefer, want string }{
+		{"downgrade", "480p", "", "lower"}, {"step down", "720p", slot, "lower"},
+		{"only dead named", "", "", fallback.ID}, {"auto slot dead named", "", core.KindAutoVersionID, fallback.ID},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rows := []core.Release{hd}
+			if tc.lower != "" {
+				rows = append(rows, withParsed(rel("lower", "Mapped Alias S01E01 "+tc.lower+" WEB-DL", 700)))
+			}
+			idx := &rescueFakeIndexer{fakeIndexer: &fakeIndexer{releases: rows}, rescued: []core.Release{fallback}}
+			cfg := testCfg()
+			cfg.Resolver.AlternativesPerResolution = true
+			cfg.Resolver.OptimisticStart = false
+			s := New(idx, fakeHealth{unhealthy: map[string]bool{hd.ID: true}}, nil, cfg, Options{AnimeIDs: mapper})
+			defer s.Close()
+			ctx := core.WithExplicitPlay(t.Context())
+			search := s.searchRequest(ctx, title)
+			s.seaDexKeys[seaDexLookupKey(search)] = seaDexKeyCache{updatedAt: s.now()}
+			got, err := s.Resolve(ctx, core.ResolveRequest{Title: title, Client: webCaps(), Prefer: tc.prefer})
+			if err != nil || got == nil || got.Release.ID != tc.want {
+				t.Fatalf("resolve failed or selected the wrong source: %v; want %s", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestAnimePartialRankAndIncompleteSlot(t *testing.T) {
+	title, mapper, _, fallback, named := animeLastResortFixture(t)
+	fallback.Info.Height = 1080
+	cfg := testCfg()
+	cfg.Resolver.AlternativesPerResolution = true
+	cfg.Resolver.OfferHigherVersions = true
+	s := New(&fakeIndexer{}, fakeHealth{}, nil, cfg, Options{AnimeIDs: mapper})
+	defer s.Close()
+	ctx := core.WithCachedIndexerSearch(core.WithUnattendedSearch(t.Context()))
+	search := s.searchRequest(ctx, title)
+	s.seaDexKeys[seaDexLookupKey(search)] = seaDexKeyCache{updatedAt: s.now()}
+	req := core.ResolveRequest{Title: title, Client: webCaps()}
+	profile := SelectProfile(cfg.Quality, req.Client, nil)
+	for _, r := range []core.Release{fallback, named} {
+		rows, _, err := s.rankCandidatesLocal(ctx, req, search, profile, []core.Release{r}, nil, "", false)
+		if err != nil || (len(rows) > 0) != (r.ID == named.ID) {
+			t.Errorf("partial rank %s returned %d rows, %v", r.ID, len(rows), err)
+		}
+	}
+	for i := range cfg.Quality.Profiles {
+		cfg.Quality.Profiles[i].MaxHeight = 720
+	}
+	s.UpdateConfig(cfg)
+	s.storeSearchCacheEntry(searchCacheEntry{req: search, results: []core.Release{fallback}, incomplete: true}, nil)
+	req.PreferredOnly = true
+	req.Prefer = versionSlot{Kind: "tier", Height: 1080}.id()
+	got, err := s.Resolve(ctx, req)
+	if traces := s.Traces(); len(traces) == 0 || !slices.ContainsFunc(traces[0].Discovery, func(d DiscoveryTrace) bool { return d.Path == "cache" && d.Count == 1 }) {
+		t.Fatal("slot did not rank the incomplete one-row cache")
+	}
+	if err == nil || got != nil {
+		t.Errorf("incomplete relaxed slot admitted the ID-only row: err=%v", err)
+	}
+}
+
+type incompleteAnimeRescue struct{ *rescueFakeIndexer }
+
+func (i incompleteAnimeRescue) SearchRescue(ctx context.Context, req core.SearchRequest) ([]core.Release, error) {
+	core.NoteSearchIncomplete(ctx)
+	return i.rescueFakeIndexer.SearchRescue(ctx, req)
+}
+
+func TestAnimeFallbackRequiresCompletedDiscovery(t *testing.T) {
+	title, mapper, _, fallback, _ := animeLastResortFixture(t)
+	for _, tc := range []struct {
+		name string
+		idx  core.Indexer
+	}{
+		{"primary", &coverageIndexer{fakeIndexer: fakeIndexer{releases: []core.Release{fallback}}, note: core.NoteSearchIncomplete}},
+		{"rescue", incompleteAnimeRescue{&rescueFakeIndexer{fakeIndexer: &fakeIndexer{}, rescued: []core.Release{fallback}}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := New(tc.idx, fakeHealth{}, nil, testCfg(), Options{AnimeIDs: mapper})
+			defer s.Close()
+			ctx := core.WithExplicitPlay(t.Context())
+			search := s.searchRequest(ctx, title)
+			s.seaDexKeys[seaDexLookupKey(search)] = seaDexKeyCache{updatedAt: s.now()}
+			if got, err := s.Resolve(ctx, core.ResolveRequest{Title: title, Client: webCaps()}); err == nil || got != nil {
+				t.Fatal("ID-only candidate played before discovery completed")
+			}
+		})
+	}
+}
+
+func TestAnimeRetryWithSkippedFeedCannotAdmitIDOnly(t *testing.T) {
+	title, mapper, _, fallback, named := animeLastResortFixture(t)
+	s := New(&fakeIndexer{releases: []core.Release{fallback}}, fakeHealth{}, nil, testCfg(), Options{
+		AnimeIDs:   mapper,
+		Discovered: func(context.Context, *core.Title) []core.Release { return []core.Release{named} },
+	})
+	defer s.Close()
+	ctx := core.WithExplicitPlay(t.Context())
+	search := s.searchRequest(ctx, title)
+	s.seaDexKeys[seaDexLookupKey(search)] = seaDexKeyCache{updatedAt: s.now()}
+	if got, err := s.Resolve(ctx, core.ResolveRequest{Title: title, Client: webCaps(), Exclude: []string{"previous"}}); err == nil && got.Release.ID == fallback.ID {
+		t.Fatal("exclusion retry skipped a named feed release and selected ID-only")
+	}
+}
+
+type animeIDRule struct{ dubHooks }
+
+func (r *animeIDRule) NewResolve(context.Context, core.ClientCaps) RankingSession { return r }
+func (*animeIDRule) Match(rel core.Release, _ core.ReleaseCondition, _ bool) (bool, bool) {
+	return rel.ID == "allowed", true
+}
+
+func TestAnimeFinalSelectionKeepsPluginRules(t *testing.T) {
+	title, mapper, _, fallback, _ := animeLastResortFixture(t)
+	allowed := fallback
+	allowed.ID, allowed.GUID = "allowed", "allowed"
+	cfg := testCfg()
+	for i := range cfg.Quality.Profiles {
+		cfg.Quality.Profiles[i].ReleaseRules = []core.ReleaseRule{{ID: "access", Name: "Access", Action: "require", Conditions: []core.ReleaseCondition{{Field: "plugin:test/access", Operator: "equals", Value: "yes"}}}}
+	}
+	s := New(&fakeIndexer{releases: []core.Release{fallback, allowed}}, fakeHealth{}, nil, cfg, Options{AnimeIDs: mapper})
+	defer s.Close()
+	s.SetRankingHooks(&animeIDRule{})
+	search := s.searchRequest(t.Context(), title)
+	s.seaDexKeys[seaDexLookupKey(search)] = seaDexKeyCache{updatedAt: s.now()}
+	got, err := s.Resolve(t.Context(), core.ResolveRequest{Title: title, Client: webCaps()})
+	if err != nil || got == nil || got.Release.ID != allowed.ID {
+		t.Fatalf("plugin did not admit its one eligible ID-only release: %v", err)
+	}
+}
+
+func TestAnimeNamesakeCorroboration(t *testing.T) {
+	title, mapper, _, fallback, _ := animeLastResortFixture(t)
+	named := withParsed(rel("named", "Mapped Alias S01E01 1080p", 1800))
+	for _, pool := range [][]core.Release{{named}, {fallback, named}} {
+		s := New(&fakeIndexer{releases: pool}, fakeHealth{}, nil, testCfg(), Options{
+			AnimeIDs:       mapper,
+			SeriesNamesake: func(context.Context, core.RatingKey, string, int) (bool, error) { return true, nil },
+		})
+		defer s.Close()
+		ctx := core.WithExplicitPlay(t.Context())
+		search := s.searchRequest(ctx, title)
+		s.seaDexKeys[seaDexLookupKey(search)] = seaDexKeyCache{updatedAt: s.now()}
+		got, err := s.Resolve(ctx, core.ResolveRequest{Title: title, Client: webCaps()})
+		if err != nil || got == nil || got.Release.ID != named.ID {
+			t.Errorf("namesake pool of %d: want healthy named release, got %v (err %v)", len(pool), got, err)
+		}
+	}
+}
+
+func TestAnimeFinalDiscoveredFeed(t *testing.T) {
+	title, mapper, _, fallback, named := animeLastResortFixture(t)
+	title.ShowKey = core.ShowKey(456)
+	for _, mode := range []string{"auto slot", "show choice", "forgotten"} {
+		for _, tc := range []struct {
+			name string
+			feed []core.Release
+		}{{"empty", nil}, {"named", []core.Release{named}}} {
+			t.Run(mode+"/"+tc.name, func(t *testing.T) {
+				var reads atomic.Int32
+				s := New(&fakeIndexer{releases: []core.Release{fallback}}, fakeHealth{}, nil, testCfg(), Options{
+					AnimeIDs: mapper, Vault: &putNoopVault{replayVault{entry: vault.Entry{Health: vault.HealthDead}}},
+					Discovered: func(context.Context, *core.Title) []core.Release { reads.Add(1); return tc.feed },
+				})
+				defer s.Close()
+				ctx := core.WithExplicitPlay(t.Context())
+				req := core.ResolveRequest{Title: title, Client: webCaps(), User: &core.User{ID: 7}}
+				switch mode {
+				case "auto slot":
+					req.Prefer = core.KindAutoVersionID
+				case "show choice":
+					other := *title
+					other.Key, other.Episode = core.EpisodeKey(456, 1, 2), 2
+					if err := s.RecordViewerChoice(ctx, req.User.ID, &other, "", named, nil); err != nil || s.viewerShowChoiceForResolve(req) == nil {
+						t.Fatalf("show choice fixture: %v", err)
+					}
+				case "forgotten":
+					if err := s.Forget(ctx, title); err != nil {
+						t.Fatal(err)
+					}
+				}
+				search := s.searchRequest(ctx, title)
+				s.seaDexKeys[seaDexLookupKey(search)] = seaDexKeyCache{updatedAt: s.now()}
+				got, err := s.Resolve(ctx, req)
+				if reads.Load() == 0 {
+					t.Error("skipped discovered feed")
+				}
+				if len(tc.feed) == 0 && (err != nil || got == nil || got.Release.ID != fallback.ID) {
+					t.Errorf("singleton did not play: %v", err)
+				}
+				if len(tc.feed) > 0 && got != nil && got.Release.ID == fallback.ID {
+					t.Error("played ID-only over named feed row")
+				}
+			})
 		}
 	}
 }

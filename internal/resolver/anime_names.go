@@ -1,6 +1,8 @@
 package resolver
 
 import (
+	"context"
+	"errors"
 	"maps"
 	"regexp"
 	"slices"
@@ -275,6 +277,15 @@ func animeReleaseNames(rel core.Release, req core.SearchRequest) (bool, string) 
 	return allowed, sibling
 }
 
+// Exact single-episode coordinates can come from the indexer for an obfuscated NZB.
+func animeNamelessEpisode(rel core.Release, req core.SearchRequest) bool {
+	i := rel.Info
+	return !i.FullSeason && slices.Equal(i.Seasons, []int{req.Season}) && slices.Equal(i.Episodes, []int{req.Episode}) &&
+		releaseparse.SeriesTitleUnknown(i.Title) && !slices.ContainsFunc([]string{rel.Name, rel.TorrentName, rel.FileName}, func(raw string) bool {
+		return raw != "" && !releaseparse.SeriesTitleUnknown(releaseparse.Parse(raw).Title)
+	})
+}
+
 func animeStemlessMatch(rel core.Release, req core.SearchRequest) bool {
 	parts := stemlessEpisode().FindStringSubmatch(rel.Name)
 	if len(parts) == 0 || !releaseparse.ExactNumberedEpisode(rel.Name, releaseparse.Parse(rel.Name), req.Season, req.Episode) {
@@ -287,3 +298,47 @@ func animeStemlessMatch(rel core.Release, req core.SearchRequest) bool {
 var stemlessEpisode = sync.OnceValue(func() *regexp.Regexp {
 	return regexp.MustCompile(`(?i)^s[0-9]+e[0-9]+[ ._-]+(.+?)(?: +\[(?:[0-9a-f]{8}|[0-9]{3,4}p)\])*(?:\.(?:mkv|mp4|avi|webm|m4v))?$`)
 })
+
+const deferredAnimeEpisode = "episode identified only by ID; awaiting completed search"
+
+// finalAnimeEpisode runs after the named slate and rescue have been exhausted.
+// Recheck the full pool because health limits can leave named candidates untried.
+func (s *Service) finalAnimeEpisode(ctx context.Context, req core.ResolveRequest, search core.SearchRequest, profile core.QualityProfile, results []core.Release, route *usenetRouting, trace *Trace, searchedFeed bool) (*core.Resolution, error) {
+	traces := trace.Candidates
+	if route != nil && !route.only {
+		if !route.fallback {
+			route.completedAnimePool = &results
+			return nil, nil
+		}
+		if route.completedAnimePool == nil {
+			return nil, nil
+		}
+		results = append(slices.Clone(results), novelReleases(results, *route.completedAnimePool)...)
+		traces = slices.Concat(route.first.Candidates, traces)
+		ctx = context.WithValue(ctx, usenetRoutingKey{}, (*usenetRouting)(nil))
+	}
+	if !slices.ContainsFunc(traces, func(c CandidateTrace) bool { return c.Reason == deferredAnimeEpisode }) {
+		return nil, nil
+	}
+	if !searchedFeed && s.discovered != nil {
+		feed := filterOutPlaceholders(s.discovered(ctx, req.Title))
+		core.NotePrivate(ctx, feed)
+		results = append(slices.Clone(results), novelReleases(results, feed)...)
+	}
+	req.Prefer = ""
+	req.Exclude = slices.Clone(req.Exclude)
+	for _, c := range traces {
+		if c.Attempted && c.Rejected && (c.err == nil || permanentGrabFailure(c.err) || errors.Is(c.err, core.ErrNotCached)) {
+			req.Exclude = append(req.Exclude, c.ReleaseID)
+		}
+	}
+	cands, _, err := s.rankCandidatesWith(ctx, req, search, profile, expandReleaseFallbacks(results), trace, "", rankEnv{animeIDOnly: new(bool)})
+	if err != nil || len(cands) == 0 {
+		return nil, err
+	}
+	idx, payload, err := s.validateCandidates(ctx, cands, trace, s.resolverCfg().HealthRace)
+	if err != nil || idx < 0 {
+		return nil, err
+	}
+	return s.acceptResolution(ctx, req.Title.Key, cands, idx, payload, trace), nil
+}
