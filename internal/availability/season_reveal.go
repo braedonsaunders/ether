@@ -369,7 +369,9 @@ func (s *Service) runRevealSeason(ctx context.Context, seasonKey core.RatingKey)
 				return acceptedList[i].accepted.Score > acceptedList[j].accepted.Score
 			})
 			top := acceptedList[0].accepted
-			checksUsed++
+			if top.Protocol != core.ProtocolHTTP {
+				checksUsed++
+			}
 			hctx, stop := context.WithTimeout(rctx, 20*time.Second)
 			verr := s.d.Validator.VerifyFeedCandidate(hctx, &ep, top)
 			stop()
@@ -378,11 +380,15 @@ func (s *Service) runRevealSeason(ctx context.Context, seasonKey core.RatingKey)
 			}
 			if verr == nil {
 				src := revealFeedFor(feeds, top)
+				reason := "Source health checked for in-progress season"
+				if top.Protocol == core.ProtocolHTTP {
+					reason = "On-demand HTTP stream accepted for in-progress season"
+				}
 				chosen = &verifiedEpisode{
 					ep:     ep,
 					rel:    top,
 					src:    src,
-					reason: "Source health checked for in-progress season",
+					reason: reason,
 				}
 			}
 		}

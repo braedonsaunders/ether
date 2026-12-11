@@ -312,6 +312,9 @@ func (s *Service) usable(protocol string) bool {
 }
 
 func settingsUsable(c config.Config, protocol string) bool {
+	if protocol == core.ProtocolHTTP {
+		return true
+	}
 	if protocol == core.ProtocolTorrent {
 		if !c.Availability.Debrid {
 			return false
@@ -465,11 +468,12 @@ type queued struct {
 
 func (s *Service) verify(parent context.Context) error {
 	policy, cfg := s.discoverySnap()
+	gp := s.currentGatePolicy()
 	now := s.now().Unix()
 	if s.lastVerifyPolicy == policy {
 		var hasDue bool
 		if err := s.db.QueryRowContext(parent, `SELECT EXISTS(SELECT 1 FROM availability_releases AS release WHERE next_check<=?
- AND NOT EXISTS (SELECT 1 FROM availability_gate WHERE rating_key=release.rating_key))`, now).Scan(&hasDue); err == nil && !hasDue {
+ AND NOT EXISTS (SELECT 1 FROM availability_gate WHERE policy=? AND rating_key=release.rating_key))`, now, gp).Scan(&hasDue); err == nil && !hasDue {
 			return nil
 		}
 	}
@@ -484,7 +488,7 @@ func (s *Service) verify(parent context.Context) error {
 	}
 	for _, f := range s.d.Feeds.FeedSources() {
 		sources[f.ID] = f
-		if selected(cfg.IndexerIDs, f.ID) && s.usable(f.Protocol) {
+		if selected(cfg.IndexerIDs, f.ID) {
 			allowed = append(allowed, "(source_id=? AND generation=?)")
 			args = append(args, f.ID, f.Generation)
 		}
@@ -492,12 +496,13 @@ func (s *Service) verify(parent context.Context) error {
 	if len(allowed) == 0 {
 		return nil
 	}
+	args = append(args, gp)
 	// A config change reconsiders retained releases without querying an indexer.
 	rows, err := s.db.QueryContext(parent, `SELECT id,rating_key,source_id,generation,payload,policy,attempts,revision FROM (
  SELECT id,rating_key,source_id,generation,payload,policy,attempts,revision,priority,first_seen,
  ROW_NUMBER() OVER (PARTITION BY rating_key ORDER BY CASE WHEN verified_at=0 THEN 0 ELSE 1 END,last_seen DESC,id) AS position
  FROM availability_releases AS release WHERE `+where+` AND (`+strings.Join(allowed, " OR ")+`)
- AND NOT EXISTS (SELECT 1 FROM availability_gate WHERE rating_key=release.rating_key)
+ AND NOT EXISTS (SELECT 1 FROM availability_gate WHERE policy=? AND rating_key=release.rating_key)
  ) AS candidates WHERE position=1 ORDER BY priority DESC,first_seen DESC LIMIT 256`, args...)
 	if err != nil {
 		return err
@@ -537,7 +542,7 @@ func (s *Service) verify(parent context.Context) error {
 			}
 			continue
 		}
-		if s.gateKeys(parent, "", nil, []core.RatingKey{q.key})[q.key] {
+		if s.openGateKeys(parent, gp, []core.RatingKey{q.key})[q.key] {
 			continue
 		}
 		f, ok := sources[q.source]
@@ -583,13 +588,21 @@ func (s *Service) verify(parent context.Context) error {
 		}
 		return nil
 	}
+	needsBudget := len(hashes) > 0
+	if !needsBudget {
+		for _, q := range work {
+			if r, e := s.decode(q.raw); e == nil && r.Protocol != core.ProtocolHTTP {
+				needsBudget = true
+				break
+			}
+		}
+	}
 	// Do not issue cache lookups once the daily validation allowance is spent.
 	var used int64
 	_ = s.db.QueryRowContext(parent, `SELECT used FROM availability_budget WHERE day=? AND resource='checks'`, s.now().UTC().Format("2006-01-02")).Scan(&used)
-	if cfg.Checks <= 0 || used >= int64(cfg.Checks) {
+	if needsBudget && (cfg.Checks <= 0 || used >= int64(cfg.Checks)) {
 		return core.ErrBudgetExhausted
 	}
-	gp := s.currentGatePolicy()
 	if len(hashes) > 0 && s.d.CacheCheck != nil {
 		bctx, cancel := context.WithTimeout(s.budgetContext(parent, verifyCheck), 15*time.Second)
 		cached, definitive := s.d.CacheCheck(bctx, hashes)
@@ -662,8 +675,12 @@ func (s *Service) verify(parent context.Context) error {
 			state = "policy"
 			retry = s.now().Add(24 * time.Hour).Unix()
 		} else {
-			if e = s.spend(parent, "checks", 1, int64(c.Checks)); e != nil {
-				return e
+			spentCheck := false
+			if r.Protocol != core.ProtocolHTTP {
+				if e = s.spend(parent, "checks", 1, int64(c.Checks)); e != nil {
+					return e
+				}
+				spentCheck = true
 			}
 			ctx, stop := context.WithTimeout(s.budgetContext(parent, verifyCheck), 20*time.Second)
 			e = s.d.Validator.VerifyFeedCandidate(ctx, t, r)
@@ -675,11 +692,17 @@ func (s *Service) verify(parent context.Context) error {
 			case e == nil:
 				state = "verified"
 				verified = s.now().Unix()
-				reason = "Source health checked for this title and quality policy"
+				if r.Protocol == core.ProtocolHTTP {
+					reason = "On-demand HTTP stream accepted by quality policy"
+				} else {
+					reason = "Source health checked for this title and quality policy"
+				}
 			case errors.Is(e, core.ErrBudgetExhausted):
 				// Refused by another allowance: no candidate was decided, so
 				// the check unit goes back for the retry.
-				s.refund(parent, "checks", 1)
+				if spentCheck {
+					s.refund(parent, "checks", 1)
+				}
 				state, reason = "unknown", safeReason(e)
 				retry = s.now().Add(time.Hour).Unix()
 			default:

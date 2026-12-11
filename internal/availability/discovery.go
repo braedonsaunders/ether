@@ -184,11 +184,17 @@ func (s *Service) filterLegacyReleaseEvidence(ctx context.Context, items []core.
 				continue
 			}
 			f, ok := feeds[src]
-			if !ok || f.Generation != gen || !input.usable(f.Protocol) {
+			if !ok || f.Generation != gen {
 				continue
 			}
 			r, err := s.decode(payload)
 			if err != nil {
+				continue
+			}
+			if r.Protocol == "" {
+				r.Protocol = f.Protocol
+			}
+			if !input.usable(r.Protocol) {
 				continue
 			}
 			r.Info = releaseparse.Parse(r.Name)

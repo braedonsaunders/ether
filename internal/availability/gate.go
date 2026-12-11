@@ -61,7 +61,7 @@ const firstLookPriorityBoost = 1_000_000.0
 // read time so changing them never invalidates existing gate rows.
 func computeGatePolicy(policy string, usenet, torrent bool, feeds []core.ReleaseFeed) string {
 	h := sha256.New()
-	h.Write([]byte("gate-v1:"))
+	h.Write([]byte("gate-v2:"))
 	h.Write([]byte(policy))
 	if usenet {
 		h.Write([]byte(":u1"))
@@ -436,7 +436,7 @@ func (s *Service) reopenRetainedGates(ctx context.Context, titles map[core.Ratin
 				continue
 			}
 			feed := feeds[source]
-			if source != "probe" && (feed.ID == "" || feed.Generation != generation || !input.usable(feed.Protocol)) {
+			if source != "probe" && (feed.ID == "" || feed.Generation != generation) {
 				continue
 			}
 			r, err := s.decode(payload)
@@ -645,11 +645,17 @@ func (s *Service) matchRetainedAndOpenGate(ctx context.Context, titles map[core.
 	var pairs []feedPair
 	for _, p := range work {
 		f, ok := feeds[p.source]
-		if !ok || f.Generation != p.gen || !input.usable(f.Protocol) {
+		if !ok || f.Generation != p.gen {
 			continue
 		}
 		r, err := s.decode(p.raw)
 		if err != nil {
+			continue
+		}
+		if r.Protocol == "" {
+			r.Protocol = f.Protocol
+		}
+		if !input.usable(r.Protocol) {
 			continue
 		}
 		r.Info = releaseparse.Parse(r.Name)
