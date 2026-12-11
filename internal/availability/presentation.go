@@ -13,6 +13,7 @@ import (
 	"sort"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
 	"github.com/braedonsaunders/ether/internal/reqmemo"
@@ -58,6 +59,15 @@ type Status struct {
 	OverAllowance         bool             `json:"overAllowance"`
 }
 
+func hasHTTPPlaybackSource(c config.Config) bool {
+	for _, ix := range c.Indexers {
+		if ix.Enabled && (ix.IsStremio() || ix.IsAddon() || ix.Protocol == core.ProtocolHTTP) {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Service) Status(ctx context.Context) (Status, error) {
 	c := s.cfg().Availability
 	live := s.budgets()
@@ -70,7 +80,7 @@ func (s *Service) Status(ctx context.Context) (Status, error) {
 		out.Mode = "checking"
 		out.Message = "Checking discovered releases within the background allowance."
 	}
-	if !s.usable("") && !s.usable(core.ProtocolTorrent) {
+	if !s.usable("") && !s.usable(core.ProtocolTorrent) && !hasHTTPPlaybackSource(s.cfg()) {
 		out.Message = "No playback provider is enabled."
 	}
 	if s.d.Active != nil && s.d.Active() && c.Verify {

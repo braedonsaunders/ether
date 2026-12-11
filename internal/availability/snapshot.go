@@ -49,6 +49,9 @@ func (s *Service) discoverySnapshot() discoverySnapshot {
 }
 
 func (input discoverySnapshot) usable(protocol string) bool {
+	if protocol == core.ProtocolHTTP {
+		return true
+	}
 	if protocol == core.ProtocolTorrent {
 		return input.torrent
 	}

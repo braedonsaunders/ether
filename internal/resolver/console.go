@@ -915,6 +915,33 @@ func (s *Service) CheckRelease(ctx context.Context, releaseID string, titleKey c
 	if !ok {
 		return HealthResult{}, ErrUnknownRelease
 	}
+	start := time.Now()
+	res := HealthResult{ReleaseID: releaseID, Source: "check"}
+	if rel.Protocol == core.ProtocolHTTP {
+		switch {
+		case rel.StreamURL == "":
+			res.Reason = "HTTP stream has no URL"
+		case len(rel.DebridUncached) > 0 && !core.OnDemandCached(rel):
+			res.Reason = "on-demand stream is not cached"
+		default:
+			res.Healthy = true
+			res.Reason = "on-demand HTTP stream (verified on play)"
+		}
+		res.CheckedAt, res.Duration = s.now(), time.Since(start)
+		s.con.mu.Lock()
+		if len(s.con.checks) >= maxHealthResults {
+			oldest := ""
+			for k, v := range s.con.checks {
+				if oldest == "" || v.CheckedAt.Before(s.con.checks[oldest].CheckedAt) {
+					oldest = k
+				}
+			}
+			delete(s.con.checks, oldest)
+		}
+		s.con.checks[releaseID] = res
+		s.con.mu.Unlock()
+		return res, nil
+	}
 	if rel.Protocol == core.ProtocolTorrent {
 		ctx = core.WithReleaseHealthCheck(ctx)
 	}
@@ -922,8 +949,6 @@ func (s *Service) CheckRelease(ctx context.Context, releaseID string, titleKey c
 	if s.indexer == nil && (vkey == "" || s.vault == nil || rel.Protocol == core.ProtocolTorrent) {
 		return HealthResult{}, fmt.Errorf("resolver: no indexer configured")
 	}
-	start := time.Now()
-	res := HealthResult{ReleaseID: releaseID, Source: "check"}
 	definitive := false
 	var nzb []byte
 	var vaultRec *vault.Record
