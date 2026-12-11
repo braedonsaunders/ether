@@ -397,3 +397,11 @@ func TestVelaLibraryJumpScopeSharedWithFrom(t *testing.T) {
 		t.Fatalf("counted library from = %d %v after %d reads", status, out, reads["1"])
 	}
 }
+
+func TestVelaLibraryJumpCapability(t *testing.T) {
+	i := &instance{host: frontend.Host{Identity: identityFake{}, Experience: frontendtest.Experience{}}}
+	feature, _ := i.capabilitiesForLive(false)["features"].(object)["libraryJump"].(object)
+	if feature["available"] != true {
+		t.Fatalf("features.libraryJump = %v, want available", feature)
+	}
+}
