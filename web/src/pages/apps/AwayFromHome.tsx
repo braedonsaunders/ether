@@ -54,10 +54,10 @@ export function PublicUrlEnvironmentNote({ env }: { env: PublicUrlEnvironment })
             "The {name} environment variable is set but is not a valid address, so Ether publishes no address. Fix or unset it to change these settings here.",
             { name: env.variable },
           )
-        : t(
-            "Set by the {name} environment variable: {url}. Ether publishes only this address. Unset the variable to change these settings here.",
-            { name: env.variable, url: env.url },
-          )}
+        : t("{name} is set, so Ether publishes only {url}.", {
+            name: env.variable,
+            url: env.url,
+          })}
     </p>
   );
 }
@@ -248,13 +248,6 @@ export function AwayFromHome() {
         {fields(address.more, "plex")}
       </MoreOptions>
       {fields(address.fields, "plex")}
-      {publicUrl ? (
-        <p className="px-5 pb-4 text-sm text-fg-muted">
-          {t(
-            "You can save custom addresses here. Plex will use them when ETHER_PUBLIC_URL is removed.",
-          )}
-        </p>
-      ) : null}
       {untrusted.map((p) => {
         const entry = p.name || p.address;
         return (

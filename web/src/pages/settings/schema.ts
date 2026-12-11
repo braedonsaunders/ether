@@ -307,9 +307,7 @@ export const AWAY: FieldGroup[] = localized(() => [
         label: t("Custom server URLs"),
         kind: "list",
         placeholder: "http://192.168.1.50:3400/",
-        help: t(
-          "Separate addresses with commas. Plex may skip addresses with a path, Tailscale addresses, or addresses that do not match your secure connection settings.",
-        ),
+        help: t("Separate addresses with commas."),
       },
     ],
     more: [
@@ -340,9 +338,7 @@ export const AWAY: FieldGroup[] = localized(() => [
         label: t("Home networks"),
         kind: "list",
         placeholder: "203.0.113.10, 2001:db8:1::/56, home.example.com",
-        help: t(
-          "Home networks affect playback limits. Private home addresses already count as home. Ether keeps just the host when you paste a URL. Put the full address your apps connect to in Custom server URLs.",
-        ),
+        help: t("Your public IP, subnet or host name. Private addresses already count as home."),
       },
     ],
     more: [

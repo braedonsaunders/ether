@@ -21,7 +21,7 @@ it("keeps saved custom addresses editable under ETHER_PUBLIC_URL", async () => {
   );
   expect(
     await screen.findByText(
-      "Set by the ETHER_PUBLIC_URL environment variable: https://alice.example.com:443. Ether publishes only this address. Unset the variable to change these settings here.",
+      "ETHER_PUBLIC_URL is set, so Ether publishes only https://alice.example.com:443.",
       {},
       WAIT,
     ),
@@ -39,9 +39,7 @@ it("keeps saved custom addresses editable under ETHER_PUBLIC_URL", async () => {
 
 it("shows the public URL lock on the Plex remote access tab", async () => {
   renderApp("/apps/plex/remote", { envPublicUrl: "https://alice.example.com:443" });
-  expect(
-    await screen.findByText(/Set by the ETHER_PUBLIC_URL environment variable/, {}, WAIT),
-  ).toBeVisible();
+  expect(await screen.findByText(/ETHER_PUBLIC_URL is set/, {}, WAIT)).toBeVisible();
   expect(screen.queryByLabelText("Allow remote access")).toBeNull();
 });
 
