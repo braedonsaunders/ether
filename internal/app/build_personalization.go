@@ -178,6 +178,12 @@ func (a *App) buildPersonalization(ctx context.Context, cfg config.Config) error
 			}
 			return titles, err
 		},
+		WatchlistHubs: func(ctx context.Context, u *core.User, rows []core.Row, limit int) ([]core.Hub, error) {
+			if a.watchlist == nil {
+				return nil, nil
+			}
+			return a.watchlist.ScopedHubs(ctx, u, limit, "", rows, nil)
+		},
 		PersonalCollections: func(ctx context.Context, u *core.User, key core.RatingKey) ([]core.Title, error) {
 			if a.collections == nil {
 				return nil, nil

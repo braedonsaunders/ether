@@ -2675,7 +2675,12 @@ function PageEditor({
             unavailable
               ? scopedMode === "hide" && shownName
                 ? t("Hidden for {viewer}", { viewer: shownName })
-                : row.hiddenReason && row.emptyReason !== "no-titles"
+                : row.hiddenReason &&
+                    (row.emptyReason !== "no-titles" ||
+                      (row.hiddenCode &&
+                        row.hiddenCode !== "empty" &&
+                        row.hiddenCode !== "no_matching_titles" &&
+                        row.hiddenCode !== "collection_empty"))
                   ? t(row.hiddenReason)
                   : shownName
                     ? t("No titles for {viewer} right now", { viewer: shownName })

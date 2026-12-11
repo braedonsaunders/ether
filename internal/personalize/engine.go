@@ -75,6 +75,9 @@ type Options struct {
 	CatalogRegion       func() string
 	PersonalCollections func(context.Context, *core.User, core.RatingKey) ([]core.Title, error)
 	PersonalWatchlist   func(context.Context, *core.User) ([]core.Title, error)
+	// WatchlistHubs builds watchlist rows directly for ether-row:watchlist collections
+	// without invoking a full Home preview.
+	WatchlistHubs func(context.Context, *core.User, []core.Row, int) ([]core.Hub, error)
 	// Favorites is optional; nil or empty leaves existing ranking unchanged.
 	Favorites func(context.Context, *core.User) ([]FavoriteSignal, error)
 	// FavoriteShowsFor checks only the bounded set of Up Next candidates.
