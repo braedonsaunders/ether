@@ -137,6 +137,10 @@ var tallyFacets = map[string]struct {
 	"firstCharacter": {"catalog_facet_tally", "first", "value", "", jumpBucketSQL("t."), "ORDER BY 1 ASC"},
 }
 
+// tallyOnlyBudget bounds the pending deltas and re-checked titles a
+// tally-only facet read (core.WithTallyOnlyFacetReads) will sum.
+const tallyOnlyBudget = 2048
+
 // facetFromTally answers a facet's value counts from the tallies when
 // tallyShape admits f without a genre or country; where and args are
 // browseWhere(f). ok is false otherwise. Per value,
@@ -216,6 +220,19 @@ func (c *Catalog) facetFromTallyMatching(ctx context.Context, f core.Filter, fac
 		where = "(" + where + ") AND t.year>0"
 	}
 	unsettled, unsettledArgs := c.tallyUnsettled(s, baseFilter)
+	if core.TallyOnlyFacetReads(ctx) {
+		// The pending deltas and the re-checked titles grow with recent
+		// writes; past a small budget a tally-only read answers nothing.
+		var pending, rechecked int
+		probeArgs := append(append(append(append([]any{}, dimArgs...), tallyOnlyBudget+1), unsettledArgs...), tallyOnlyBudget+1)
+		if err := c.db.QueryRowContext(ctx, `SELECT (SELECT COUNT(*) FROM (SELECT 1 FROM `+tf.table+`_delta WHERE `+dims+` LIMIT ?) p),
+ (SELECT COUNT(*) FROM (SELECT 1 FROM (`+unsettled+`) u LIMIT ?) r)`, probeArgs...).Scan(&pending, &rechecked); err != nil {
+			return nil, false, err
+		}
+		if pending > tallyOnlyBudget || rechecked > tallyOnlyBudget {
+			return nil, false, nil
+		}
+	}
 	order := tf.order
 	if facet == "firstCharacter" && store.DialectOf(c.db) == store.Postgres {
 		order = `ORDER BY value COLLATE "C" ASC`

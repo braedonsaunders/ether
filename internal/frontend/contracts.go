@@ -226,6 +226,18 @@ type LibraryFacetBuckets interface {
 	LibraryFacetBuckets(ctx context.Context, viewer *core.Viewer, device core.Device, viewID, field string) ([]FacetBucket, error)
 }
 
+// LibraryJumpCounter is an optional Experience capability counting a
+// library's titles per first-character bucket of the title order ('#',
+// 'A' to 'Z', '~') from maintained indexes alone. ok is false when the
+// counts cannot come from them without reading the library.
+// LibraryJumpScope reports, without reading the library, whether the
+// viewer's view of it is one the counts can cover; a listing starting at a
+// bucket is served for exactly those views.
+type LibraryJumpCounter interface {
+	LibraryJumpCounts(ctx context.Context, viewer *core.Viewer, viewID string) (counts []core.FacetValue, ok bool, err error)
+	LibraryJumpScope(ctx context.Context, viewer *core.Viewer, viewID string) (ok bool, err error)
+}
+
 // LibraryFacetBucketsAtLevel is an optional Experience capability returning
 // discrete filter buckets scoped to a specific plugin hierarchy level.
 type LibraryFacetBucketsAtLevel interface {

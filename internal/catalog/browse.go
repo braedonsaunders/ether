@@ -1631,7 +1631,7 @@ func (c *Catalog) FacetFilter(ctx context.Context, f core.Filter, facet string) 
 		if values, ok, err := c.facetFromTally(ctx, f, facet, base, args); err != nil || ok {
 			return values, err
 		}
-		if cacheable {
+		if cacheable && !core.TallyOnlyFacetReads(ctx) {
 			_ = c.hydrate(ctx, "facet:"+fkey, 0, func(ctx context.Context) error {
 				ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 				defer cancel()
