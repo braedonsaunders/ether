@@ -269,3 +269,96 @@ func TestRankedClientDisplayImageInvariant(t *testing.T) {
 		t.Fatalf("Plex for iOS ranked coverArt dimensions = %v, want wide", iosRaster.Bounds())
 	}
 }
+
+func TestNumberedOffClearsRankedArtworkOnShelfAndSeeAll(t *testing.T) {
+	f := newFixture()
+	defer f.srv.Close()
+	var layoutVer uint64 = 1
+	f.srv.bindHost(frontend.Host{
+		PageFreshness: func() frontend.PageFreshness {
+			return frontend.PageFreshness{Layout: layoutVer}
+		},
+	})
+	rec := &fakeRecommender{
+		home: []core.Hub{{
+			ID: "home.top10", Title: "Top 10 for You", Type: core.TypeMovie,
+			Promoted: true, RankedTop10: true, Items: []core.Title{fightClub, alien},
+		}},
+		section: map[core.MediaType][]core.Hub{
+			core.TypeMovie: {{
+				ID: "movie.top10", Title: "Top 10 for You", Type: core.TypeMovie,
+				Promoted: true, RankedTop10: true, Items: []core.Title{fightClub, alien},
+			}},
+		},
+	}
+	layout := presentLayout{
+		fakeRecommender: rec,
+		order:           []string{"home.top10", "movie.top10"},
+		present: map[string]core.RowPresentation{
+			"home.top10":  {Numbered: false},
+			"movie.top10": {Numbered: false},
+		},
+		stamp: "v1",
+	}
+	f.srv.setRecommender(layout)
+
+	readFirstThumb := func(path, product, platform string) string {
+		t.Helper()
+		res := f.get(t, path, "Accept", "application/json", "X-Plex-Product", product, "X-Plex-Platform", platform)
+		if res.Code != http.StatusOK {
+			t.Fatalf("GET %s: %d %s", path, res.Code, res.Body.String())
+		}
+		var resp struct {
+			MediaContainer struct {
+				Hub      []model.Hub      `json:"Hub"`
+				Metadata []model.Metadata `json:"Metadata"`
+			} `json:"MediaContainer"`
+		}
+		if err := json.Unmarshal(res.Body.Bytes(), &resp); err != nil {
+			t.Fatal(err)
+		}
+		if len(resp.MediaContainer.Metadata) > 0 {
+			return resp.MediaContainer.Metadata[0].Thumb
+		}
+		for _, h := range resp.MediaContainer.Hub {
+			if len(h.Metadata) > 0 {
+				return h.Metadata[0].Thumb
+			}
+		}
+		t.Fatalf("GET %s returned no metadata: %s", path, res.Body.String())
+		return ""
+	}
+
+	checks := []struct {
+		path, product, platform string
+	}{
+		{"/hubs/sections/1", "Plex for iOS", "iOS"},
+		{"/hubs/items/movie.top10?contentDirectoryID=1", "Plex for iOS", "iOS"},
+		{"/hubs", "Plex for iOS", "iOS"},
+		{"/hubs/items/home.top10", "Plex for iOS", "iOS"},
+		{"/hubs/promoted?contentDirectoryID=1&pinnedContentDirectoryID=1", "Plex for Mac", "macOS"},
+		{"/hubs/items/movie.top10@1?contentDirectoryID=1", "Plex for Mac", "macOS"},
+		{"/hubs/promoted?contentDirectoryID=1&pinnedContentDirectoryID=1", "Plex for Apple TV", "tvOS"},
+		{"/hubs/items/movie.top10@1?contentDirectoryID=1", "Plex for Apple TV", "tvOS"},
+	}
+
+	// Numbered: Off must remove ranked= artwork from both the shelf and See All.
+	for _, tc := range checks {
+		if thumb := readFirstThumb(tc.path, tc.product, tc.platform); strings.Contains(thumb, "ranked=") {
+			t.Fatalf("Numbered=false on %s (%s) still returned ranked thumb %q", tc.path, tc.product, thumb)
+		}
+	}
+
+	// Switching Numbered back On + bumping layout freshness must restore ranked= artwork on both.
+	layoutVer = 2
+	layout.stamp = "v2"
+	layout.present["home.top10"] = core.RowPresentation{Numbered: true}
+	layout.present["movie.top10"] = core.RowPresentation{Numbered: true}
+	f.srv.setRecommender(layout)
+
+	for _, tc := range checks {
+		if thumb := readFirstThumb(tc.path, tc.product, tc.platform); !strings.Contains(thumb, "ranked=1") {
+			t.Fatalf("Numbered=true on %s (%s) returned thumb %q, want ranked=1", tc.path, tc.product, thumb)
+		}
+	}
+}

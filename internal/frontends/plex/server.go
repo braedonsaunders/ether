@@ -141,6 +141,7 @@ type Server struct {
 	emittedHubMu     sync.Mutex
 	emittedHubs      map[string]emittedHub
 	emittedHubBytes  int
+	hubRanked        map[string]presentedHubRank
 	shelfMu          sync.Mutex
 	shelfCuts        map[string]shelfCut
 	shelfGenerations map[string]shelfGeneration

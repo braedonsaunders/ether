@@ -203,7 +203,9 @@ func (s *Server) arrangeHomeRows(ctx context.Context, pr *Request, hc frontend.H
 					}
 					painted = kept
 				}
-				out = append(out, presentHub(painted, row))
+				presented := presentHub(painted, row)
+				s.recordPresentedHubRanked(ctx, pr, hc.SectionID, presented.HubIdentifier, presented.RankedTop10)
+				out = append(out, presented)
 			}
 		}
 		return out
