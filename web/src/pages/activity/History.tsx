@@ -11,6 +11,7 @@ import { getLocale, t, tn } from "../../i18n";
 import { pagedTableLabels } from "../../i18n/appkit-labels";
 import type { EtherUser } from "../../lib/types";
 import { PlayDrawer, usePlayParam } from "./PlayDrawer";
+import { BadReleaseButton, useBadRelease } from "./BadRelease";
 import { viewerLabel, type Play, type Summary, type ViewingFilter } from "./types";
 
 /** Period, viewer and year-in-review filters on History's and Stats' tab row. */
@@ -107,6 +108,7 @@ export function PlayHistory({
   onRetry: () => void;
 }) {
   const [playId, openPlay] = usePlayParam();
+  const bad = useBadRelease();
   const drawer = <PlayDrawer id={playId} onClose={() => openPlay(null)} />;
   if (error && !history)
     return (
@@ -241,6 +243,25 @@ export function PlayHistory({
               cell: (p) => formatViewingTime(p.watchedMs),
             },
             { key: "status", header: t("Status"), cell: statusCell },
+            {
+              key: "release",
+              header: <span className="sr-only">{t("Release")}</span>,
+              align: "right",
+              cell: (p) =>
+                p.releaseId && !isLivePlay(p) ? (
+                  <BadReleaseButton
+                    className="whitespace-nowrap"
+                    onClick={() =>
+                      bad.open({
+                        releaseId: p.releaseId!,
+                        releaseName: p.releaseName,
+                        title: p.title,
+                        ratingKey: p.ratingKey,
+                      })
+                    }
+                  />
+                ) : null,
+            },
           ]}
         />
       ) : (
@@ -253,6 +274,7 @@ export function PlayHistory({
         />
       )}
       {drawer}
+      {bad.dialog}
     </>
   );
 }

@@ -70,10 +70,12 @@ import (
 	"github.com/braedonsaunders/ether/internal/plexwatch"
 	"github.com/braedonsaunders/ether/internal/prefetch"
 	"github.com/braedonsaunders/ether/internal/prerolls"
+	"github.com/braedonsaunders/ether/internal/problems"
 	"github.com/braedonsaunders/ether/internal/ramcache"
 	"github.com/braedonsaunders/ether/internal/ratings"
 	"github.com/braedonsaunders/ether/internal/recommend"
 	"github.com/braedonsaunders/ether/internal/releasehealth"
+	"github.com/braedonsaunders/ether/internal/releasereports"
 	"github.com/braedonsaunders/ether/internal/remote"
 	"github.com/braedonsaunders/ether/internal/resolver"
 	"github.com/braedonsaunders/ether/internal/safefetch"
@@ -392,19 +394,31 @@ type App struct {
 	// Extensibility (docs/extend/SPEC.md). Each runtime type lives in its own
 	// file and is owned by one workstream: extend.go, console_stream.go,
 	// plugins.go and agent.go.
-	extendRT           *extendRuntime
-	streamRT           *consoleStreamRuntime
-	pluginsRT          *pluginRuntime
-	loudness           *loudness.Service
-	screenPublish      *screens.PublishStore
-	agentRT            *agentRuntime
-	eventBus           *events.Bus
-	plexWebhooks       *plextv.WebhookDelivery
-	eventRegistry      *events.Registry
-	adminRolesOnce     sync.Once
-	adminRoles         *admins.Store
-	auditlogOnce       sync.Once
-	auditlog           *auditlog.Store
+	extendRT       *extendRuntime
+	streamRT       *consoleStreamRuntime
+	pluginsRT      *pluginRuntime
+	loudness       *loudness.Service
+	screenPublish  *screens.PublishStore
+	agentRT        *agentRuntime
+	eventBus       *events.Bus
+	plexWebhooks   *plextv.WebhookDelivery
+	eventRegistry  *events.Registry
+	adminRolesOnce sync.Once
+	adminRoles     *admins.Store
+	auditlogOnce   sync.Once
+	auditlog       *auditlog.Store
+
+	// Viewer "Report a problem" notes, and blocked releases whose cached
+	// bytes wait for their last stream to end (bad_release.go).
+	releaseReportsOnce  sync.Once
+	releaseReportsStore *releasereports.Store
+	badReleaseClears    sync.Map
+
+	// Problems: what went wrong, grouped (problems.go). The tap reads the
+	// log stream for error records and timeline lines.
+	problemsEng *problems.Engine
+	problemsTap *problems.LogTap
+
 	systemEvents       *systemEventHooks
 	flowsRT            *flowsRuntime
 	liveEvents         *liveevents.Hub
@@ -423,10 +437,15 @@ func (a *App) fixtureClock() func() time.Time {
 }
 
 // newLogStack builds the app logger: base's sink, the in-memory buffer and the
-// per-play sink, all behind one redaction layer.
-func newLogStack(base *slog.Logger, logs *admin.LogBuffer, playLogs *stats.SessionLogSink) *slog.Logger {
+// per-play sink, all behind one redaction layer. Taps read the redacted
+// stream without changing it.
+func newLogStack(base *slog.Logger, logs *admin.LogBuffer, playLogs *stats.SessionLogSink, taps ...*problems.LogTap) *slog.Logger {
 	return slog.New(logredact.Around(base.Handler(), func(sink slog.Handler) slog.Handler {
-		return playLogs.Wrap(admin.TeeHandler(sink, logs))
+		h := playLogs.Wrap(admin.TeeHandler(sink, logs))
+		for _, tap := range taps {
+			h = tap.Wrap(h)
+		}
+		return h
 	}))
 }
 
@@ -438,7 +457,7 @@ func New(ctx context.Context, opts Options) (_ *App, err error) {
 	if opts.Version == "" {
 		opts.Version = updater.Version
 	}
-	a := &App{opts: opts, logs: admin.NewLogBuffer(4000), playLogs: stats.NewSessionLogSink()}
+	a := &App{opts: opts, logs: admin.NewLogBuffer(4000), playLogs: stats.NewSessionLogSink(), problemsTap: problems.NewLogTap()}
 	base := opts.Logger
 	if base == nil {
 		if a.opts.LogLevel == nil {
@@ -448,7 +467,7 @@ func New(ctx context.Context, opts Options) (_ *App, err error) {
 	}
 	// The in-memory buffer behind Logs and the per-play session sink get the same scrubbing as the file.
 	// Unwrap any outer redaction handler on base so we scrub once before teeing.
-	a.log = newLogStack(base, a.logs, a.playLogs)
+	a.log = newLogStack(base, a.logs, a.playLogs, a.problemsTap)
 	a.baseLog = base
 	slog.SetDefault(a.log)
 	// The log buffer always enables Debug, so the default logger can't tell

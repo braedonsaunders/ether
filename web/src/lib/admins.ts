@@ -101,7 +101,11 @@ export function adminsCanOpen(
 
 /** Console routes per group, mirrored from internal/admins for the sidebar. */
 export const ADMIN_ROUTES: AdminsGroup[] = [
-  { key: "activity", permissions: ["activity.view", "activity.control"], routes: ["/activity"] },
+  {
+    key: "activity",
+    permissions: ["activity.view", "activity.control"],
+    routes: ["/activity", "/problems"],
+  },
   { key: "viewers", permissions: ["viewers.view", "viewers.manage"], routes: ["/viewers"] },
   {
     key: "library",

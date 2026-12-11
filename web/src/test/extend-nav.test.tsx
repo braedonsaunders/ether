@@ -41,8 +41,18 @@ describe("registry navigation", () => {
       "Automate",
       "System",
     ]);
-    expect(groups[0]!.items.map((i) => i.href)).toEqual(["/", "/activity", "/viewers"]);
-    expect(groups[0]!.items.map((i) => i.label)).toEqual(["Overview", "Activity", "Viewers"]);
+    expect(groups[0]!.items.map((i) => i.href)).toEqual([
+      "/",
+      "/activity",
+      "/problems",
+      "/viewers",
+    ]);
+    expect(groups[0]!.items.map((i) => i.label)).toEqual([
+      "Overview",
+      "Activity",
+      "Problems",
+      "Viewers",
+    ]);
     expect(groups[1]!.items.map((i) => i.href)).toEqual([
       "/libraries",
       "/collections",

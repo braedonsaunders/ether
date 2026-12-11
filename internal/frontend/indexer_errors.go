@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
-	"unicode"
+	"sync/atomic"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"golang.org/x/text/language"
@@ -23,75 +23,74 @@ var playbackErrorLocaleMatcher = language.NewMatcher([]language.Tag{
 	language.Danish, language.Finnish, language.Czech,
 })
 
-var indexersPausedText = [...]struct{ noSearch, paused, unnamed string }{
-	{"no indexer could be searched: %s", "%s paused (timing out)", "indexer"},
-	{"kein Indexer konnte durchsucht werden: %s", "%s pausiert (Zeitüberschreitungen)", "Indexer"},
-	{"no se pudo consultar ningún indexador: %s", "%s en pausa (tiempo de espera agotado)", "indexador"},
-	{"aucun indexeur n’a pu être interrogé : %s", "%s en pause (délais d’attente dépassés)", "indexeur"},
-	{"impossibile interrogare gli indicizzatori: %s", "%s in pausa (timeout)", "indicizzatore"},
-	{"インデクサーを検索できませんでした：%s", "%s は一時停止中（タイムアウト）", "インデクサー"},
-	{"인덱서를 검색할 수 없습니다: %s", "%s 일시 중지됨 (시간 초과)", "인덱서"},
-	{"geen indexer kon worden doorzocht: %s", "%s gepauzeerd (time-outs)", "indexer"},
-	{"ingen indekserere kunne søkes i: %s", "%s satt på pause (tidsavbrudd)", "indekserer"},
-	{"nie udało się przeszukać żadnego indeksatora: %s", "%s wstrzymany (przekroczono czas oczekiwania)", "indeksator"},
-	{"nenhum indexador pôde ser consultado: %s", "%s pausado (tempo limite excedido)", "indexador"},
-	{"не удалось выполнить поиск ни в одном индексаторе: %s", "%s приостановлен (превышено время ожидания)", "индексатор"},
-	{"ingen indexerare kunde sökas igenom: %s", "%s pausad (tidsgränsen överskrids)", "indexerare"},
-	{"hiçbir indeksleyicide arama yapılamadı: %s", "%s duraklatıldı (zaman aşımı)", "indeksleyici"},
-	{"не вдалося виконати пошук у жодному індексаторі: %s", "%s призупинено (перевищено час очікування)", "індексатор"},
-	{"无法搜索任何索引器：%s", "%s 已暂停（请求超时）", "索引器"},
-	{"無法搜尋任何索引器：%s", "%s 已暫停（要求逾時）", "索引器"},
-	{"ingen indekser blev søgt: %s", "%s sat på pause (tidsgrænsen overskrides)", "indekser"},
-	{"haku ei onnistunut yhdestäkään indeksoijasta: %s", "%s tauolla (aikakatkaisuja)", "indeksoija"},
-	{"v žádném indexeru se nepodařilo vyhledat: %s", "%s pozastaven (vypršel časový limit)", "indexer"},
+// genericProblemText is what a viewer sees when a source failed: the
+// owner sees the cause on the Problems page under the reference. In
+// playbackErrorLocaleMatcher order.
+var genericProblemText = [...]struct{ message, ref string }{
+	{"Couldn't play this right now. The server owner can see what went wrong.", "Ref %s"},
+	{"Das kann gerade nicht abgespielt werden. Der Serverbetreiber kann sehen, was schiefgelaufen ist.", "Ref. %s"},
+	{"No se puede reproducir ahora mismo. El propietario del servidor puede ver qué salió mal.", "Ref. %s"},
+	{"Impossible de lire ce contenu pour le moment. Le propriétaire du serveur peut voir ce qui s’est passé.", "Réf. %s"},
+	{"Impossibile riprodurre questo contenuto adesso. Il proprietario del server può vedere cosa è andato storto.", "Rif. %s"},
+	{"現在これを再生できません。サーバーの管理者が原因を確認できます。", "参照 %s"},
+	{"지금은 재생할 수 없습니다. 서버 소유자가 무엇이 잘못되었는지 확인할 수 있습니다.", "참조 %s"},
+	{"Dit kan nu niet worden afgespeeld. De servereigenaar kan zien wat er misging.", "Ref. %s"},
+	{"Dette kan ikke spilles av akkurat nå. Servereieren kan se hva som gikk galt.", "Ref. %s"},
+	{"Nie można teraz tego odtworzyć. Właściciel serwera widzi, co poszło nie tak.", "Ref. %s"},
+	{"Não foi possível reproduzir isto agora. O dono do servidor pode ver o que deu errado.", "Ref. %s"},
+	{"Сейчас это не удаётся воспроизвести. Владелец сервера может посмотреть, что пошло не так.", "Код %s"},
+	{"Det går inte att spela upp just nu. Serverägaren kan se vad som gick fel.", "Ref. %s"},
+	{"Bu şu anda oynatılamıyor. Sunucu sahibi neyin yanlış gittiğini görebilir.", "Ref. %s"},
+	{"Зараз це не вдається відтворити. Власник сервера може побачити, що пішло не так.", "Код %s"},
+	{"暂时无法播放。服务器所有者可以查看出了什么问题。", "参考编号 %s"},
+	{"目前無法播放。伺服器擁有者可以查看發生了什麼問題。", "參考編號 %s"},
+	{"Det kan ikke afspilles lige nu. Serverejeren kan se, hvad der gik galt.", "Ref. %s"},
+	{"Tätä ei voi toistaa juuri nyt. Palvelimen omistaja näkee, mikä meni vikaan.", "Viite %s"},
+	{"Teď to nelze přehrát. Vlastník serveru vidí, co se pokazilo.", "Ref. %s"},
 }
 
-// IndexersPausedMessage renders only the structured pause diagnostic. It
-// deliberately ignores all transport error text and connection details.
-func IndexersPausedMessage(err error, languages ...string) string {
-	var paused *core.IndexersPausedError
-	if !errors.As(err, &paused) {
-		return ""
-	}
-	_, locale := language.MatchStrings(playbackErrorLocaleMatcher, languages...)
-	t := indexersPausedText[locale]
-	reasons := make([]string, 0, len(paused.Names))
-	for _, name := range paused.Names {
-		name = strings.TrimSpace(strings.Map(func(r rune) rune {
-			if unicode.IsControl(r) {
-				return -1
-			}
-			return r
-		}, name))
-		if name == "" {
-			name = t.unnamed
-		}
-		reasons = append(reasons, fmt.Sprintf(t.paused, name))
-	}
-	return fmt.Sprintf(t.noSearch, strings.Join(reasons, ", "))
+// genericProblemCodes are the source failures a viewer cannot act on. They
+// keep their machine code; the text is genericProblemText.
+var genericProblemCodes = map[string]bool{
+	IndexersPausedCode:         true,
+	"debrid_throttled":         true,
+	"indexer_budget_exhausted": true,
+	"releases_rejected":        true,
+	"pinned_release_failed":    true,
 }
 
-var sourceProblemText = [...]struct{ budget, rejected string }{
-	{"Indexer daily limit reached", "No release matched this title"},
-	{"Tageslimit des Indexers erreicht", "Kein Release passte zu diesem Titel"},
-	{"Se alcanzó el límite diario del indexador", "Ninguna versión coincidió con este título"},
-	{"Limite quotidienne de l’indexeur atteinte", "Aucune version ne correspondait à ce titre"},
-	{"Limite giornaliero dell’indicizzatore raggiunto", "Nessuna versione corrispondeva a questo titolo"},
-	{"インデクサーの1日の上限に達しました", "このタイトルに一致するリリースはありません"},
-	{"인덱서의 일일 한도에 도달했습니다", "이 제목과 일치하는 릴리스가 없습니다"},
-	{"Daglimiet van indexer bereikt", "Geen enkele release kwam overeen met deze titel"},
-	{"Dagsgrensen for indeksereren er nådd", "Ingen utgivelse samsvarte med denne tittelen"},
-	{"Osiągnięto dzienny limit indeksatora", "Żadne wydanie nie pasowało do tego tytułu"},
-	{"Limite diário do indexador atingido", "Nenhum lançamento correspondeu a este título"},
-	{"Достигнут дневной лимит индексатора", "Ни один релиз не соответствовал этому названию"},
-	{"Indexeraren har nått sin dagsgräns", "Ingen utgåva matchade den här titeln"},
-	{"Dizinleyicinin günlük sınırına ulaşıldı", "Bu başlıkla eşleşen bir sürüm bulunamadı"},
-	{"Досягнуто денного ліміту індексатора", "Жоден реліз не відповідав цій назві"},
-	{"已达到索引器的每日限额", "没有发行版本与此标题匹配"},
-	{"已達索引器的每日限額", "沒有發行版本與此標題相符"},
-	{"Indekserens daglige grænse er nået", "Ingen udgivelse matchede denne titel"},
-	{"Indeksoijan päivittäinen raja on saavutettu", "Yksikään julkaisu ei vastannut tätä nimikettä"},
-	{"Byl dosažen denní limit indexeru", "Žádné vydání neodpovídalo tomuto titulu"},
+// IsGenericPlaybackProblem reports whether code's viewer text is the
+// generic one, which carries no detail.
+func IsGenericPlaybackProblem(code string) bool { return genericProblemCodes[code] }
+
+var problemReferencer atomic.Pointer[func(error) string]
+
+// SetProblemReferencer installs the lookup that records a source failure
+// on the owner's Problems page and returns its reference ("P-12"). The
+// lookup must be quick; nil removes any. The returned func removes this
+// lookup unless another has replaced it since.
+func SetProblemReferencer(fn func(error) string) (remove func()) {
+	if fn == nil {
+		problemReferencer.Store(nil)
+		return func() {}
+	}
+	p := &fn
+	problemReferencer.Store(p)
+	return func() { problemReferencer.CompareAndSwap(p, nil) }
+}
+
+// genericProblemMessage is the viewer's text for a source failure, with
+// the owner's reference when the Problems page recorded it.
+func genericProblemMessage(err error, locale int) string {
+	t := genericProblemText[locale]
+	ref := ""
+	if fn := problemReferencer.Load(); fn != nil {
+		ref = strings.TrimSpace((*fn)(err))
+	}
+	if ref == "" {
+		return t.message
+	}
+	return t.message + " " + fmt.Sprintf(t.ref, ref)
 }
 
 type playbackProblemReasoner interface {
@@ -114,60 +113,14 @@ func PlaybackProblemDetail(err error) string {
 // PlaybackSourceProblemText adds safe structured detail for protocols whose
 // error field has room for more than the single localized summary line.
 func PlaybackSourceProblemText(err error, languages ...string) string {
-	_, _, message := PlaybackSourceProblem(err, languages...)
-	if message == "" {
-		return ""
+	code, _, message := PlaybackSourceProblem(err, languages...)
+	if message == "" || IsGenericPlaybackProblem(code) {
+		return message
 	}
 	if detail := PlaybackProblemDetail(err); detail != "" {
 		return message + ": " + detail
 	}
 	return message
-}
-
-var debridThrottledText = [...]string{
-	"%s asked Ether to slow down",
-	"%s hat Ether gebeten, weniger Anfragen zu senden",
-	"%s pidió a Ether que redujera el ritmo de solicitudes",
-	"%s a demandé à Ether de ralentir ses requêtes",
-	"%s ha chiesto a Ether di rallentare le richieste",
-	"%s が Ether にリクエストの頻度を下げるよう求めました",
-	"%s에서 Ether에 요청 빈도를 낮추라고 요청했습니다",
-	"%s heeft Ether gevraagd minder verzoeken te sturen",
-	"%s ba Ether om å sende færre forespørsler",
-	"%s prosi Ether o zmniejszenie częstotliwości żądań",
-	"%s pediu ao Ether para reduzir a frequência das requisições",
-	"%s попросил Ether снизить частоту запросов",
-	"%s bad Ether att skicka färre förfrågningar",
-	"%s, Ether’dan istek sıklığını azaltmasını istedi",
-	"%s попросив Ether зменшити частоту запитів",
-	"%s 要求 Ether 降低请求频率",
-	"%s 要求 Ether 降低請求頻率",
-	"%s bad Ether om at sende færre anmodninger",
-	"%s pyysi Etheriä vähentämään pyyntöjen määrää",
-	"%s požádal Ether o snížení počtu požadavků",
-}
-
-var pinnedReleaseErrorText = [...]string{
-	"The pinned release %q couldn't be opened: %s",
-	"Die angeheftete Version %q konnte nicht geöffnet werden: %s",
-	"No se pudo abrir la versión fijada %q: %s",
-	"Impossible d’ouvrir la version épinglée %q : %s",
-	"Impossibile aprire la versione fissata %q: %s",
-	"固定したリリース %q を開けませんでした：%s",
-	"고정한 릴리스 %q을(를) 열 수 없습니다: %s",
-	"De vastgezette versie %q kon niet worden geopend: %s",
-	"Kunne ikke åpne den festede utgivelsen %q: %s",
-	"Nie udało się otworzyć przypiętego wydania %q: %s",
-	"Não foi possível abrir a versão fixada %q: %s",
-	"Не удалось открыть закреплённую версию %q: %s",
-	"Det gick inte att öppna den fästa utgåvan %q: %s",
-	"Sabitlenen %q sürümü açılamadı: %s",
-	"Не вдалося відкрити закріплену версію %q: %s",
-	"无法打开固定的版本 %q：%s",
-	"無法開啟固定的版本 %q：%s",
-	"Den fastgjorte udgivelse %q kunne ikke åbnes: %s",
-	"Kiinnitettyä versiota %q ei voitu avata: %s",
-	"Připnutou verzi %q se nepodařilo otevřít: %s",
 }
 
 // The order matches playbackErrorLocaleMatcher. English uses the core wording.
@@ -219,6 +172,9 @@ var pickedVersionUncachedText = [...]string{
 }
 
 // PlaybackSourceProblem exposes only localised, credential-free diagnostics.
+// What the viewer can act on (an unreleased title, a busy Usenet account, a
+// version to swap) is said plainly; a source failure only the owner can fix
+// reads the generic text with its Problems reference.
 func PlaybackSourceProblem(err error, languages ...string) (code string, status int, message string) {
 	_, locale := language.MatchStrings(playbackErrorLocaleMatcher, languages...)
 	if errors.Is(err, core.ErrUnreleased) {
@@ -226,10 +182,11 @@ func PlaybackSourceProblem(err error, languages ...string) (code string, status 
 	}
 	var pin *core.PinnedReleaseError
 	if errors.As(err, &pin) {
-		return "pinned_release_failed", http.StatusUnprocessableEntity, fmt.Sprintf(pinnedReleaseErrorText[locale], pin.Release, pin.Reason)
+		return "pinned_release_failed", http.StatusUnprocessableEntity, genericProblemMessage(err, locale)
 	}
-	if msg := IndexersPausedMessage(err, languages...); msg != "" {
-		return IndexersPausedCode, http.StatusServiceUnavailable, msg
+	var paused *core.IndexersPausedError
+	if errors.As(err, &paused) {
+		return IndexersPausedCode, http.StatusServiceUnavailable, genericProblemMessage(err, locale)
 	}
 	var throttled *core.DebridThrottleError
 	var picked *core.PickedVersionError
@@ -247,11 +204,11 @@ func PlaybackSourceProblem(err error, languages ...string) (code string, status 
 		}
 		return "version_unavailable", http.StatusConflict, picked.Error()
 	case errors.As(err, &throttled):
-		return "debrid_throttled", http.StatusTooManyRequests, fmt.Sprintf(debridThrottledText[locale], throttled.Provider)
+		return "debrid_throttled", http.StatusTooManyRequests, genericProblemMessage(err, locale)
 	case errors.Is(err, core.ErrBudgetExhausted):
-		return "indexer_budget_exhausted", http.StatusTooManyRequests, sourceProblemText[locale].budget
+		return "indexer_budget_exhausted", http.StatusTooManyRequests, genericProblemMessage(err, locale)
 	case errors.Is(err, core.ErrKindCandidatesRejected):
-		return "releases_rejected", http.StatusUnprocessableEntity, sourceProblemText[locale].rejected
+		return "releases_rejected", http.StatusUnprocessableEntity, genericProblemMessage(err, locale)
 	}
 	return "", 0, ""
 }

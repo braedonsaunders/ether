@@ -1,5 +1,6 @@
 import { configFieldMessage, configFieldTarget } from "./config-fields";
 import { settingsIndex } from "./settings-index";
+import type { ProblemCounts } from "./problems";
 import type { FieldError } from "./types";
 import { t, tn } from "../i18n";
 import {
@@ -29,7 +30,8 @@ export interface HealthItem {
     | "storage"
     | "clients"
     | "artwork"
-    | "transcode";
+    | "transcode"
+    | "problems";
   label: string;
   level: HealthLevel;
   summary: string;
@@ -49,6 +51,8 @@ export interface HealthItem {
   countsOverall?: boolean;
   /** Expected on a new server: something to set up, not a failure. */
   setupGap?: boolean;
+  /** A count the row shows in place of its status word (open problems). */
+  count?: number;
 }
 
 const RANK: Record<HealthLevel, number> = { error: 4, warn: 3, unknown: 2, ok: 1, off: 0 };
@@ -1091,6 +1095,43 @@ export function clientsHealth(v: unknown): HealthItem | null {
   };
 }
 
+/**
+ * Open problems as one health row: red with the count when any is an error,
+ * amber when only warnings are open, green "None" when nothing is.
+ * Informational ones (a viewer gave up waiting) never raise it.
+ */
+export function problemsHealth(v: unknown): HealthItem | null {
+  if (!isPlainObject(v) || typeof v.open !== "number") return null;
+  const c = v as unknown as ProblemCounts;
+  const base = { id: "problems" as const, label: t("Problems"), href: "/problems", details: [] };
+  const errors = num(c.critical) + num(c.error);
+  const warnings = num(c.warning);
+  if (errors > 0)
+    return {
+      ...base,
+      level: "error",
+      count: num(c.open),
+      summary: tn(errors, "{count} open problem needs a look", "{count} open problems need a look"),
+    };
+  if (warnings > 0)
+    return {
+      ...base,
+      level: "warn",
+      count: num(c.open),
+      summary: tn(warnings, "{count} open warning", "{count} open warnings"),
+    };
+  return {
+    ...base,
+    level: "ok",
+    statusLabel: num(c.open) > 0 ? undefined : t("None"),
+    count: num(c.open) > 0 ? num(c.open) : undefined,
+    summary:
+      num(c.open) > 0
+        ? tn(num(c.open), "{count} open note, nothing urgent", "{count} open notes, nothing urgent")
+        : t("Nothing open"),
+  };
+}
+
 export function computeHealth(
   sections: Record<string, unknown> | undefined,
   now = new Date(),
@@ -1111,9 +1152,11 @@ export function computeHealth(
   ].filter((item): item is HealthItem => item !== null);
   const transcode = transcodeHealth(s.hwaccel);
   if (transcode) items.push(transcode);
+  const problems = problemsHealth(s.problems);
+  if (problems) items.push(problems);
   if (opts?.configWarnings?.length) {
     const index = settingsIndex();
-    const problems = opts.configWarnings.map((problem) => ({
+    const fields = opts.configWarnings.map((problem) => ({
       ...configFieldTarget(problem.field, index, problem.item),
       message: configFieldMessage(problem),
     }));
@@ -1122,8 +1165,8 @@ export function computeHealth(
       label: t("Settings"),
       level: "warn",
       summary: t("Saved settings need attention"),
-      details: problems.map(({ label, message }) => `${label} — ${message}`),
-      href: problems.find(({ href }) => href)?.href ?? "/server",
+      details: fields.map(({ label, message }) => `${label} — ${message}`),
+      href: fields.find(({ href }) => href)?.href ?? "/server",
     });
   }
   return items;
@@ -1173,6 +1216,8 @@ export interface NowPlaying {
   /** 0..1 when the server reports a playback position, else null. */
   progress: number | null;
   release: string;
+  /** The exact release id, for the owner's Bad release action; "" when unknown. */
+  releaseId?: string;
   /** Where the release streams from: "Usenet" or a debrid service such as "Real-Debrid". */
   origin: string;
   failovers: number;
@@ -1327,6 +1372,7 @@ export function normalizeSessions(v: unknown): NowPlaying[] {
       durationMs,
       progress,
       release: str(pick(release, "name", "Name")) || str(pick(s, "release", "Release")),
+      ...(str(pick(release, "id", "ID")) ? { releaseId: str(pick(release, "id", "ID")) } : {}),
       origin: str(pick(s, "origin", "Origin")),
       failovers: num(pick(s, "Failovers", "failovers")),
       ip:

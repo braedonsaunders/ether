@@ -35,6 +35,7 @@ import {
   MonitorPlay,
   Network,
   Tags,
+  TriangleAlert,
   Tv,
   Users,
   Workflow,
@@ -65,7 +66,7 @@ import {
 } from "react-router-dom";
 import { AppProvider, useApp } from "./app-context";
 import { useMediaQuery } from "./lib/hooks";
-import { t } from "./i18n";
+import { t, tn } from "./i18n";
 import { I18nProvider, LanguagePicker } from "./i18n/react";
 import { Brand, BrandSplash, EtherMark } from "./components/brand";
 import { CommandSearch } from "./components/CommandSearch";
@@ -97,6 +98,7 @@ import {
   type RouteDocumentTitle,
 } from "./lib/document-title";
 import { ADMIN_ROUTES, adminsCanOpen } from "./lib/admins";
+import { problemsBadgeCount, problemsSummaryOf } from "./lib/problems";
 import type { Bootstrap } from "./lib/types";
 import { theme } from "./theme";
 import Home from "./pages/Home";
@@ -121,6 +123,7 @@ const MaintenancePage = settingsPage("MaintenancePage");
 const ClusterPage = settingsPage("ClusterPage");
 const Setup = lazy(() => import("./pages/Setup"));
 const Activity = lazy(() => import("./pages/activity/Activity"));
+const Problems = lazy(() => import("./pages/problems/Problems"));
 const Notifications = lazy(() => import("./pages/notifications/Notifications"));
 const Flows = lazy(() => import("./pages/flows/Flows"));
 const LiveTV = lazy(() => import("./pages/livetv/LiveTV"));
@@ -163,6 +166,7 @@ const linkRender: LinkRender = ({ href, children, className, title, ariaCurrent,
 const NAV_ICONS = {
   Gauge,
   Activity: ActivityIcon,
+  TriangleAlert,
   Users,
   Library,
   Layers,
@@ -271,6 +275,41 @@ export function buildNavigation(
   const stray = items.filter((i) => !known.has(i.group)).map((i) => i.item);
   if (stray.length) groups[groups.length - 1]!.items.push(...stray);
   return groups.filter((g) => g.items.length > 0);
+}
+
+/**
+ * Count badges on sidebar icons (the sidebar has no badge slot of its own):
+ * open situations on Problems.
+ */
+export function withNavBadges(
+  groups: SidebarNavGroup[],
+  counts: Record<string, number>,
+): SidebarNavGroup[] {
+  if (!Object.values(counts).some((n) => n > 0)) return groups;
+  return groups.map((g) => ({
+    ...g,
+    items: g.items.map((item) => {
+      const count = counts[item.href] ?? 0;
+      if (count <= 0) return item;
+      const label = tn(count, "{count} open problem", "{count} open problems");
+      return {
+        ...item,
+        icon: (
+          <span className="relative inline-flex">
+            {item.icon}
+            <span
+              role="status"
+              aria-label={label}
+              title={label}
+              className="absolute -right-2 -top-1.5 min-w-4 rounded-full bg-danger px-1 text-center text-[10px] font-semibold leading-4 text-white"
+            >
+              {count > 99 ? "99+" : count}
+            </span>
+          </span>
+        ),
+      };
+    }),
+  }));
 }
 
 /** AppShell owns the mobile menu state internally; its header close button dismisses it. */
@@ -448,7 +487,13 @@ const BUILTIN_PAGES: Record<
   }
 > = {
   overview: { element: <Home /> },
-  activity: { element: <Activity />, suffix: "/:tab?" },
+  activity: {
+    element: <Activity />,
+    suffix: "/:tab?",
+    // Viewer reports moved to Problems; old links land on them there.
+    extra: [{ suffix: "/reports", element: <Navigate to="/problems?category=reports" replace /> }],
+  },
+  problems: { element: <Problems />, suffix: "/:ref?" },
   viewers: {
     element: <ViewersList />,
     extra: [
@@ -497,7 +542,8 @@ function CatalogRedirect() {
 }
 
 function Shell() {
-  const { boot } = useApp();
+  const { boot, dashboard } = useApp();
+  const openProblems = problemsBadgeCount(problemsSummaryOf(dashboard?.sections));
   const ownerPath = useOwnerViewerPath();
   const location = useLocation();
   const isDesktop = useMediaQuery("(min-width: 1024px)");
@@ -561,8 +607,11 @@ function Shell() {
         groups={
           hideSetupNav
             ? []
-            : buildNavigation(navDescriptors, (href) =>
-                adminsCanOpen(boot.admins, ADMIN_ROUTES, href),
+            : withNavBadges(
+                buildNavigation(navDescriptors, (href) =>
+                  adminsCanOpen(boot.admins, ADMIN_ROUTES, href),
+                ),
+                { "/problems": openProblems },
               )
         }
         pathname={location.pathname}

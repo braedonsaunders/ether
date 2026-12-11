@@ -48,6 +48,8 @@ func (a *App) extensionHandlers() map[string]http.Handler {
 	if a.cache != nil {
 		m["cache"] = a.cacheHandler()
 	}
+	m["bad-releases"] = a.badReleaseHandler()
+	m["problems"] = a.problemsHandler()
 	if a.availability != nil {
 		m["availability"] = a.availability.Handler()
 	}

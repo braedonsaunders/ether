@@ -192,7 +192,10 @@ function HealthDetail({ h, fix, onFollow }: { h: HealthItem; fix: boolean; onFol
         <span className="min-w-0 flex-1">
           <span className="flex items-center justify-between gap-2 text-sm font-medium text-fg">
             {h.label}
-            <LevelBadge level={h.level} label={h.statusLabel} />
+            <LevelBadge
+              level={h.level}
+              label={h.count !== undefined ? String(h.count) : h.statusLabel}
+            />
           </span>
           <span className="block text-pretty text-sm text-fg-muted">{h.summary}</span>
           {h.fill !== undefined ? (

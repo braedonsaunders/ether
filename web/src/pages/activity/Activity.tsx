@@ -48,7 +48,8 @@ function useInstallableDashboard() {
 
 export default function Activity() {
   const tab = useRouteTab(TABS);
-  const dashboard = useAppOptional()?.dashboard;
+  const app = useAppOptional();
+  const dashboard = app?.dashboard;
   const uploadBudget = dashboard?.sections["upload-budget"] as UploadBudgetStatus | undefined;
   const uploadUsage = uploadBudget?.budgetCappedStreams ? uploadBudgetUsage(uploadBudget) : "";
   useInstallableDashboard();

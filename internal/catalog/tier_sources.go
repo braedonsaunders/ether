@@ -108,6 +108,8 @@ var tierTouchSources = []touchSource{
 	{table: "personalize_serve_items", column: "item_key"},
 	{table: "personalize_serve_items", column: "taste_key"},
 	{table: "stats_plays", column: "rating_key"},
+	{table: "release_reports", column: "rating_key"},
+	{table: "problems_occurrences", column: "rating_key"},
 	{table: "notify_playback_failure", column: "title_key", form: touchKeyText},
 	{table: "prerolls_plays", column: "rating_key"},
 	{table: "resolver_history", column: "rating_key"},
@@ -205,6 +207,8 @@ var tierUntouchedTables = []string{
 	"flows_", "events_outbox",
 	// The audit log records what happened; it never keeps a title.
 	"audit_log",
+	// A problem names its titles in its occurrences (a touch source above).
+	"problems_situations",
 	// Admins roles name people and permissions, never titles.
 	"admin_roles", "admin_members",
 	// A viewer's remembered version choice is re-made if the title returns.

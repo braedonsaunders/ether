@@ -25,6 +25,7 @@ import {
   PlayCircle,
   Table2,
   TrendingUp,
+  TriangleAlert,
   X,
 } from "lucide-react";
 import { useMemo, useState, type ReactNode } from "react";
@@ -56,6 +57,12 @@ import {
   type NowPlaying,
 } from "../lib/health";
 import { useAsync, useInterval } from "../lib/hooks";
+import {
+  categoryLabel,
+  problemsSummaryOf,
+  severityLevel,
+  type ProblemsSummary,
+} from "../lib/problems";
 import {
   fetchLiveSessions,
   useLiveSessionProgress,
@@ -206,6 +213,7 @@ export default function Home() {
   const [playId, openPlay] = usePlayParam();
   const sessions = useLiveSessionProgress(live.data ?? []);
   const activeSession = playId ? (sessions.find((s) => (s.id || s.key) === playId) ?? null) : null;
+  const problems = problemsSummaryOf(dashboard?.sections);
   const hw = dashboard?.sections.hwaccel as
     { hwaccel?: { name?: string }; ffmpeg?: string; error?: string } | undefined;
 
@@ -235,6 +243,7 @@ export default function Home() {
             <ServerPanel hwaccel={hw?.hwaccel?.name} className="@5xl:col-span-4" />
             <div className="flex min-h-0 min-w-0 flex-col gap-4 @5xl:col-span-3">
               <HealthPanel loading={!dashboard} items={health} verdict={verdict} />
+              {problems ? <ProblemsPanel summary={problems} /> : null}
               <RowsPanel state={rows} className="@5xl:min-h-56 @5xl:flex-1 @5xl:basis-0" />
             </div>
           </div>
@@ -512,7 +521,14 @@ function HealthRow({ h, fix = false }: { h: HealthItem; fix?: boolean }) {
             />
           ) : null}
         </span>
-        {fix ? (
+        {h.count !== undefined ? (
+          <span
+            className={cn("shrink-0 text-xs font-semibold tabular-nums", LEVEL_TONE[h.level])}
+            aria-label={tn(h.count, "{count} open", "{count} open")}
+          >
+            {formatNumber(h.count, 0)}
+          </span>
+        ) : fix ? (
           <Link
             to={h.href}
             className="relative z-10 shrink-0 text-xs font-medium text-primary hover:underline"
@@ -540,6 +556,51 @@ function HealthRow({ h, fix = false }: { h: HealthItem; fix?: boolean }) {
           </span>
         ))}
     </li>
+  );
+}
+
+/** Problems at a glance: how many are open and the latest few. */
+export function ProblemsPanel({ summary }: { summary: ProblemsSummary }) {
+  const recent = (summary.recent ?? []).slice(0, 3);
+  return (
+    <DashboardPanel
+      title={t("Problems")}
+      icon={<TriangleAlert size={16} />}
+      bodyClassName="px-2 py-2"
+      actions={
+        <Link to="/problems" className="text-xs font-medium text-primary hover:underline">
+          {summary.open ? tn(summary.open, "{count} open", "{count} open") : t("Open Problems")}
+        </Link>
+      }
+    >
+      {recent.length === 0 ? (
+        <p className="flex items-center gap-2.5 px-2 py-1 text-sm text-fg-muted">
+          <StatusDot level="ok" />
+          {t("No open problems")}
+        </p>
+      ) : (
+        <ul>
+          {recent.map((p) => (
+            <li key={p.ref} className="relative rounded-md px-2 py-1 hover:bg-surface-hover">
+              <span className="flex items-center gap-2.5">
+                <StatusDot level={severityLevel(p.severity)} />
+                <Link
+                  to={`/problems/${encodeURIComponent(p.ref)}`}
+                  className="min-w-0 flex-1 truncate text-sm text-fg after:absolute after:inset-0 focus-visible:outline-none focus-visible:after:rounded-md focus-visible:after:ring-2 focus-visible:after:ring-ring/50"
+                >
+                  {p.title}
+                </Link>
+                <span className="shrink-0 text-xs text-fg-subtle">
+                  {p.count > 1 ? `×${formatNumber(p.count, 0)} · ` : ""}
+                  {relativeTime(p.lastSeen)}
+                </span>
+              </span>
+              <span className="block pl-5 text-xs text-fg-subtle">{categoryLabel(p.category)}</span>
+            </li>
+          ))}
+        </ul>
+      )}
+    </DashboardPanel>
   );
 }
 

@@ -1,6 +1,8 @@
 import { ADMIN_ROUTES, type AdminsMember, type AdminsRole } from "../lib/admins";
 import { t } from "../i18n";
 import collectionSourceDescriptors from "./extend/descriptors/collections.json";
+import { createMockProblems } from "./problems";
+import type { Problem } from "../lib/problems";
 import type { TraktProgress, TraktStatus } from "../pages/viewers/sections/ViewerTrakt";
 import {
   recommendationPerformance,
@@ -122,6 +124,8 @@ export interface FakeOptions {
   capabilityOverrides?: Array<Record<string, unknown>>;
   /** Override /status/hwaccel and dashboard.sections.hwaccel for OS/GPU tests. */
   hwaccel?: Record<string, unknown>;
+  /** Replace the seeded Problems situations. */
+  problems?: Problem[];
   bootstrap?: Partial<Bootstrap>;
   collectionBulkDemo?: boolean;
   collectionRowsDemo?: boolean;
@@ -1102,6 +1106,7 @@ export function createFakeServer(opts: FakeOptions = {}) {
     },
     { id: 3, name: "Server manager", fullAccess: true, permissions: [], members: 0 },
   ];
+  const mockProblems = createMockProblems(opts.problems);
   const administratorMembers: AdminsMember[] = [
     { userId: 2, roleId: 1, name: "Sam Rivera", addedAt: "2026-12-07T10:00:00Z" },
   ];
@@ -2101,6 +2106,7 @@ export function createFakeServer(opts: FakeOptions = {}) {
         "debrid",
         "hwaccel",
         "indexers",
+        "problems",
         "providers",
         "remote",
         "sessions",
@@ -2113,6 +2119,7 @@ export function createFakeServer(opts: FakeOptions = {}) {
         clients: clientsStatus(),
         updates: updateStatus(),
         "upload-budget": uploadBudget,
+        problems: mockProblems.summary(),
         cache: { used: 87 * 1024 ** 3, budget: state.config.cache.budgetBytes },
         database: state.clustered
           ? { clustered: true, state: "ok", reachable: true, held: 0 }
@@ -4045,6 +4052,8 @@ export function createFakeServer(opts: FakeOptions = {}) {
   let uploadedPosters = 24;
   async function handle(method: string, url: URL, body: unknown): Promise<Response> {
     const p = url.pathname.replace(/^\/ether\/api/, "");
+    const problemsResponse = mockProblems.handle(method, p, url, body, json, err);
+    if (problemsResponse) return problemsResponse;
     if (method === "POST" && p === "/metadata/manual-titles/link-preview") {
       const link = (body as { url?: string }).url ?? "";
       if (!/^https?:\/\//i.test(link)) return err(400, "invalid_title_link", "Invalid URL");

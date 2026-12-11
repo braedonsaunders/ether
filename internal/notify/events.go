@@ -41,6 +41,8 @@ func builtinEventKinds() []eventKind {
 		{ID: "update.rolledback", Label: extend.T("Update rolled back"), Description: extend.T("An update did not run properly, so Ether went back to the previous version and will skip it."), Order: 162, Automatic: true, Critical: true},
 		{ID: "backup.failed", Label: extend.T("Backup failed"), Description: extend.T("A scheduled backup fails; one alert until a backup succeeds again."), Order: 170, Automatic: true, Critical: true},
 		{ID: "user.joined", Label: extend.T("Viewer joined"), Description: apiOnly, Order: 180},
+		{ID: "viewer.reported", Label: extend.T("Viewer reported a problem"), Description: extend.T("A viewer reports a bad version of something they played. Review it on the Problems page."), Order: 185, Automatic: true},
+		{ID: "problem.opened", Label: extend.T("New problem"), Description: extend.T("Something went wrong that needs a look, or a resolved problem came back. Muted problems stay quiet."), Order: 187, Automatic: true},
 		{ID: "title.available", Label: extend.T("Watchlist title available"), Description: extend.T("A monitored watchlist title becomes available."), Order: 190, Automatic: true},
 		{ID: "newsletter.weekly", Label: extend.T("Weekly newsletter"), Description: extend.T("Scheduled viewing summary; email channels only."), Order: 200, Automatic: true, ChannelKinds: []string{"smtp"}},
 	}

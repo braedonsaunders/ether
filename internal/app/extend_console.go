@@ -69,6 +69,10 @@ func consolePages() []consolePage {
 				section("stats", T("Stats"), T("statistics devices hours viewers titles")),
 			},
 		}},
+		{id: "problems", label: T("Problems"), icon: "TriangleAlert", order: 25, meta: extend.PageMeta{
+			Route: "/problems", InNav: true,
+			Keywords: T("errors failures incidents issues alerts reports broken failed plays indexer limits"),
+		}},
 		{id: "viewers", label: T("Viewers"), icon: "Users", order: 30, meta: extend.PageMeta{
 			Route: "/viewers", InNav: true, Mobile: true,
 			Keywords: T("users friends accounts people"),

@@ -80,13 +80,31 @@ func (e *detailedPluginRejection) PlaybackProblemReason() core.PlaybackRejection
 	return e.reason
 }
 
-func TestJellyfinStreamErrorIncludesSafePluginRejectionDetail(t *testing.T) {
-	err := &detailedPluginRejection{reason: core.PlaybackRejectionSceneDateMismatch}
-	w := httptest.NewRecorder()
-	streamError("jellyfin", w, err)
-	if w.Code != http.StatusUnprocessableEntity ||
-		!strings.Contains(w.Body.String(), "No release matched this title: No indexed release matched this scene's date.") {
-		t.Fatalf("Jellyfin rejection = %d %q", w.Code, w.Body.String())
+func TestStreamErrorShowsTheProblemReferenceForSourceFailures(t *testing.T) {
+	frontend.SetProblemReferencer(func(error) string { return "P-12" })
+	t.Cleanup(func() { frontend.SetProblemReferencer(nil) })
+	want := "Couldn't play this right now. The server owner can see what went wrong. Ref P-12"
+	for _, proto := range []frontend.Protocol{"jellyfin", "emby"} {
+		w := httptest.NewRecorder()
+		streamError(proto, w, &detailedPluginRejection{reason: core.PlaybackRejectionSceneDateMismatch})
+		if w.Code != http.StatusUnprocessableEntity || strings.TrimSpace(w.Body.String()) != want || w.Header().Get("X-Ether-Media-Error") != "releases_rejected" {
+			t.Fatalf("%s rejection = %d %q", proto, w.Code, w.Body.String())
+		}
+		w = httptest.NewRecorder()
+		streamError(proto, w, &core.IndexersPausedError{Names: []string{"NZBGeek"}})
+		if strings.TrimSpace(w.Body.String()) != want || w.Header().Get("X-Ether-Media-Error") != "indexer_paused" {
+			t.Fatalf("%s paused = %d %q", proto, w.Code, w.Body.String())
+		}
+		w = httptest.NewRecorder()
+		streamError(proto, w, &frontend.UnreleasedError{Title: "Dune", Date: time.Date(2026, 12, 25, 0, 0, 0, 0, time.UTC)})
+		if !strings.Contains(w.Body.String(), "Dune") || strings.Contains(w.Body.String(), "server owner") {
+			t.Fatalf("%s unreleased = %q, want the specific text", proto, w.Body.String())
+		}
+		w = httptest.NewRecorder()
+		streamError(proto, w, &core.ServerStreamLimitError{Limit: 2, UsenetConnectionsPerStream: 10})
+		if !strings.Contains(w.Body.String(), "Usenet") {
+			t.Fatalf("%s usenet limit = %q, want the specific text", proto, w.Body.String())
+		}
 	}
 }
 

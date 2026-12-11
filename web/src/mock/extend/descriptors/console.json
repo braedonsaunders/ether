@@ -561,6 +561,21 @@
   },
   {
     "kind": "navItem",
+    "id": "problems",
+    "owner": "builtin",
+    "label": {
+      "source": "Problems"
+    },
+    "hint": {},
+    "icon": "TriangleAlert",
+    "order": 25,
+    "meta": {
+      "route": "/problems",
+      "page": "problems"
+    }
+  },
+  {
+    "kind": "navItem",
     "id": "viewers",
     "owner": "builtin",
     "label": {
@@ -928,6 +943,24 @@
           }
         }
       ]
+    }
+  },
+  {
+    "kind": "page",
+    "id": "problems",
+    "owner": "builtin",
+    "label": {
+      "source": "Problems"
+    },
+    "hint": {},
+    "icon": "TriangleAlert",
+    "order": 25,
+    "meta": {
+      "route": "/problems",
+      "inNav": true,
+      "keywords": {
+        "source": "errors failures incidents issues alerts reports broken failed plays indexer limits"
+      }
     }
   },
   {

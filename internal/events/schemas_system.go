@@ -12,6 +12,7 @@ const (
 	EventSystemBackupCompleted     = "system.backup.completed"
 	EventSystemBackupFailed        = "system.backup.failed"
 	EventSystemDiskLow             = "system.disk.low"
+	EventSystemProblemOpened       = "system.problem.opened"
 )
 
 type SystemServerStartedPayload struct {
@@ -82,6 +83,20 @@ type SystemBackupFailedPayload struct {
 	Kind                string `json:"kind" event:"label=Kind;desc=Whether the backup was scheduled or manually triggered;enum=scheduled|manual;example=scheduled"`
 	Error               string `json:"error" event:"label=Error;desc=Reason the backup failed;example=no space left on device"`
 	ConsecutiveFailures int    `json:"consecutiveFailures" event:"label=Consecutive Failures;desc=Number of consecutive failed backups;example=2"`
+}
+
+// SystemProblemOpenedPayload is a new situation on the Problems page, or
+// one that came back after it was resolved.
+type SystemProblemOpenedPayload struct {
+	Ref      string `json:"ref" event:"label=Reference;desc=Reference viewers see and the Problems page opens;example=P-12"`
+	Title    string `json:"title" event:"label=Title;desc=What went wrong, in plain words;example=Indexer NZBGeek hit its limit"`
+	Category string `json:"category" event:"label=Category;desc=Problems page category;enum=playback|sources|server|reports;example=sources"`
+	Cause    string `json:"cause" event:"label=Cause;desc=Stable cause identifier;example=indexer-limit"`
+	Severity string `json:"severity" event:"label=Severity;desc=How urgent it is;enum=info|warning|error|critical;example=warning"`
+	Count    int    `json:"count" event:"label=Times;desc=How many times it has happened;example=3"`
+	Reopened bool   `json:"reopened" event:"label=Came back;desc=Whether it happened again after being resolved;example=false"`
+	Summary  string `json:"summary,omitempty" event:"label=Latest;desc=The latest occurrence in one line;example=Searches were refused because of a daily or rate limit"`
+	LinkURL  string `json:"linkUrl,omitempty" event:"label=Link;desc=Problems page address;example=https://ether.example/ether/problems/P-12"`
 }
 
 type SystemDiskLowPayload struct {
@@ -240,6 +255,23 @@ func RegisterSystemSchemas(r *Registry) {
 			FreeBytes:   536870912,
 			TotalBytes:  107374182400,
 			PercentUsed: 99.5,
+		},
+	})
+
+	mustRegisterBuiltin[SystemProblemOpenedPayload](r, EventSchema{
+		Type:        EventSystemProblemOpened,
+		Label:       "Problem Opened",
+		Description: "Something went wrong that the owner should look at: a new situation on the Problems page, or one that came back after it was resolved. Muted situations never raise it.",
+		LegacyNames: []string{"problem.opened"},
+		Sample: SystemProblemOpenedPayload{
+			Ref:      "P-12",
+			Title:    "Indexer NZBGeek hit its limit",
+			Category: "sources",
+			Cause:    "indexer-limit",
+			Severity: "warning",
+			Count:    3,
+			Summary:  "Searches were refused because of a daily or rate limit",
+			LinkURL:  "https://ether.example/ether/problems/P-12",
 		},
 	})
 }

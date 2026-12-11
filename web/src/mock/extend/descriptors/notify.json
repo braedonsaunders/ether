@@ -877,6 +877,36 @@
   },
   {
     "kind": "eventKind",
+    "id": "viewer.reported",
+    "owner": "builtin",
+    "label": {
+      "source": "Viewer reported a problem"
+    },
+    "hint": {
+      "source": "A viewer reports a bad version of something they played. Review it on the Problems page."
+    },
+    "order": 185,
+    "meta": {
+      "automatic": true
+    }
+  },
+  {
+    "kind": "eventKind",
+    "id": "problem.opened",
+    "owner": "builtin",
+    "label": {
+      "source": "New problem"
+    },
+    "hint": {
+      "source": "Something went wrong that needs a look, or a resolved problem came back. Muted problems stay quiet."
+    },
+    "order": 187,
+    "meta": {
+      "automatic": true
+    }
+  },
+  {
+    "kind": "eventKind",
     "id": "title.available",
     "owner": "builtin",
     "label": {

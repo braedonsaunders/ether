@@ -38,6 +38,7 @@ import { useTitle } from "../../lib/titles";
 import { networkReasonLabel } from "./types";
 import { LiveProvider } from "./LiveProvider";
 import { clockOf, Flow, PlayDrawer, progressLabel, usePlayParam } from "./PlayDrawer";
+import { BadReleaseButton, useBadRelease } from "./BadRelease";
 
 /** Mbps, the unit Activity uses everywhere. */
 export const mbpsOf = formatBitrate;
@@ -89,11 +90,14 @@ function StreamCard({
   stopping,
   onOpen,
   onStop,
+  onBadRelease,
 }: {
   s: Stream;
   stopping: boolean;
   onOpen: () => void;
   onStop: () => void;
+  /** Absent when the stream's release is unknown or it is Live TV. */
+  onBadRelease?: () => void;
 }) {
   const title = useTitle(s.ratingKey ? String(s.ratingKey) : s.key || undefined);
   const converting = isTranscoding(s);
@@ -188,7 +192,13 @@ function StreamCard({
               <p className="text-xs text-on-scrim/75">{t("Waiting for playback position")}</p>
             )}
           </div>
-          <div className="col-span-full flex justify-end border-t border-white/15 pt-2.5 sm:col-span-1 sm:self-start sm:border-t-0 sm:pt-0">
+          <div className="col-span-full flex justify-end gap-2 border-t border-white/15 pt-2.5 sm:col-span-1 sm:self-start sm:border-t-0 sm:pt-0">
+            {onBadRelease ? (
+              <BadReleaseButton
+                className="shrink-0 border-white/25 bg-black/30 text-on-scrim hover:bg-black/50"
+                onClick={onBadRelease}
+              />
+            ) : null}
             <Button
               variant="outline"
               size="sm"
@@ -285,11 +295,14 @@ function StreamRow({
   stopping,
   onOpen,
   onStop,
+  onBadRelease,
 }: {
   s: Stream;
   stopping: boolean;
   onOpen: () => void;
   onStop: () => void;
+  /** Absent when the stream's release is unknown or it is Live TV. */
+  onBadRelease?: () => void;
 }) {
   const title = useTitle(s.ratingKey ? String(s.ratingKey) : s.key || undefined);
   const converting = isTranscoding(s);
@@ -444,7 +457,8 @@ function StreamRow({
             <p className="text-xs text-fg-muted">{t("Waiting for playback position")}</p>
           )}
         </div>
-        <div className="col-span-full flex justify-end border-t border-border/60 pt-3 sm:col-span-1 sm:col-start-3 sm:row-start-1 sm:border-t-0 sm:pt-0 lg:col-auto lg:row-auto">
+        <div className="col-span-full flex justify-end gap-2 border-t border-border/60 pt-3 sm:col-span-1 sm:col-start-3 sm:row-start-1 sm:border-t-0 sm:pt-0 lg:col-auto lg:row-auto">
+          {onBadRelease ? <BadReleaseButton className="shrink-0" onClick={onBadRelease} /> : null}
           <Button
             variant="outline"
             size="sm"
@@ -553,6 +567,18 @@ export function NowPlaying({
   view?: NowView;
 }) {
   const [stopping, setStopping] = useState<string | null>(null);
+  const bad = useBadRelease(() => void state.reload());
+  const badRelease = (s: Stream) => {
+    const releaseId = s.releaseId;
+    if (!releaseId || s.isLive) return undefined;
+    return () =>
+      bad.open({
+        releaseId,
+        releaseName: s.release,
+        title: s.title,
+        ratingKey: s.ratingKey || Number(s.key) || undefined,
+      });
+  };
   const [playId, openPlay] = usePlayParam();
   const streams = useLiveSessionProgress(state.data ?? []);
   const filtered = protocol ? streams.filter((stream) => stream.protocol === protocol) : streams;
@@ -629,6 +655,7 @@ export function NowPlaying({
                 stopping={stopping === s.id}
                 onOpen={() => openPlay(streamIdOf(s))}
                 onStop={() => void stop(s.id)}
+                onBadRelease={badRelease(s)}
               />
             ))}
           </ul>
@@ -641,6 +668,7 @@ export function NowPlaying({
                 stopping={stopping === s.id}
                 onOpen={() => openPlay(streamIdOf(s))}
                 onStop={() => void stop(s.id)}
+                onBadRelease={badRelease(s)}
               />
             ))}
           </div>
@@ -655,6 +683,7 @@ export function NowPlaying({
         />
       )}
       {drawer}
+      {bad.dialog}
     </>
   );
 }

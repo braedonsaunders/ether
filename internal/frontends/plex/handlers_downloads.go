@@ -989,7 +989,7 @@ func (s *Server) processDownloadItem(ctx context.Context, it *downloadItem, run 
 			var reqLang *frontend.RequiredAudioLanguageError
 			if errors.As(err, &reqLang) {
 				fail(reqLang.Error())
-			} else if msg := frontend.IndexersPausedMessage(err); msg != "" {
+			} else if code, _, msg := frontend.PlaybackSourceProblem(err); code == frontend.IndexersPausedCode {
 				fail(msg)
 			} else if noRelease(err) {
 				fail("No release available for download at this quality.")

@@ -453,7 +453,7 @@ func failWithPolicy(w http.ResponseWriter, policy any, viewer *frontend.Viewer, 
 			problem["retry"] = object{"allowed": true, "afterSeconds": 5}
 			w.Header().Set("Retry-After", "5")
 		}
-		if detail := frontend.PlaybackProblemDetail(err); detail != "" {
+		if detail := frontend.PlaybackProblemDetail(err); detail != "" && !frontend.IsGenericPlaybackProblem(code) {
 			problem["detail"] = detail
 		}
 		send(w, status, object{"error": problem})

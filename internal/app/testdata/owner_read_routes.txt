@@ -35,6 +35,7 @@ admin/admin.go routes GET /api/me/devices | read
 admin/admin.go routes GET /api/me/favorite-episode-alert | read
 admin/admin.go routes GET /api/me/favorites-mirror | read
 admin/admin.go routes GET /api/me/identities | read
+admin/admin.go routes GET /api/me/reports | read
 admin/admin.go routes GET /api/metadata/sources | read
 admin/admin.go routes GET /api/outbound/connection | read
 admin/admin.go routes GET /api/plex/status | read
@@ -153,6 +154,7 @@ app/adoption.go adoptionHandlers mount "adoption/migration" | mount
 app/agent.go agentHandlers mount "agent" | mount
 app/arr_integrations.go arrIntegrationsHandler GET /{$} | read
 app/artwork_vault.go registerArtworkStorage GET /artwork | read
+app/bad_release.go badReleaseHandler GET /reports | read
 app/build_integrations.go buildIntegrations * / | shell
 app/build_integrations.go buildIntegrations * /.well-known/oauth-authorization-server | protocol
 app/build_integrations.go buildIntegrations * /.well-known/oauth-protected-resource | protocol
@@ -182,6 +184,7 @@ app/discovery.go discoveryHandlers mount "discovery/ratings" | mount
 app/extend.go extensibilityHandlers mount "extend/registry" | mount
 app/extensions.go extensionHandlers mount "activity" | mount
 app/extensions.go extensionHandlers mount "availability" | mount
+app/extensions.go extensionHandlers mount "bad-releases" | mount
 app/extensions.go extensionHandlers mount "cache" | mount
 app/extensions.go extensionHandlers mount "calendar" | mount
 app/extensions.go extensionHandlers mount "cluster" | mount
@@ -196,6 +199,7 @@ app/extensions.go extensionHandlers mount "metadata" | mount
 app/extensions.go extensionHandlers mount "notifications" | mount
 app/extensions.go extensionHandlers mount "onair" | mount
 app/extensions.go extensionHandlers mount "playback" | mount
+app/extensions.go extensionHandlers mount "problems" | mount
 app/extensions.go extensionHandlers mount "quality" | mount
 app/extensions.go extensionHandlers mount "releases" | mount
 app/extensions.go extensionHandlers mount "safety/diagnostics" | mount
@@ -253,6 +257,9 @@ app/private_runtime.go prepareDeployment GET /admissionz | protocol
 app/private_runtime.go prepareDeployment GET /livez | protocol
 app/private_runtime.go prepareDeployment GET /readyz | protocol
 app/private_runtime.go prepareDeployment GET /startupz | protocol
+app/problems.go problemsHandler GET /{$} | read
+app/problems.go problemsHandler GET /{ref} | read
+app/problems.go problemsHandler GET /{ref}/bundle | read
 app/quality_explain.go qualityHandler GET /clients | read
 app/quality_explain.go qualityHandler GET /devices | read
 app/quality_explain.go qualityHandler GET /summary | read

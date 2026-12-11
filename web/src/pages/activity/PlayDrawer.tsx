@@ -50,6 +50,7 @@ import {
   startTone,
 } from "./experience-format";
 import { LiveProvider } from "./LiveProvider";
+import { BadReleaseButton, useBadRelease } from "./BadRelease";
 import type { PlayDetail, PlayTimeline, TimelineEntry, TimelineLevel } from "./types";
 
 type PlayDrawerTab = "overview" | "timeline";
@@ -433,6 +434,8 @@ export function PlayDrawer({
   const networkReason = networkReasonLabel(live?.networkReason || p?.networkReason);
   const origin = live?.origin || p?.origin || "";
   const release = live?.release || p?.release || "";
+  const releaseId = live?.releaseId || p?.releaseId || "";
+  const bad = useBadRelease(() => void play.reload());
   const fallback = live?.qualityFallback || p?.qualityFallback;
   const bytes = Math.max(live?.bytesServed ?? 0, p?.bytes ?? 0);
   const switches = Math.max(live?.failovers ?? 0, p?.switches ?? p?.failovers ?? 0);
@@ -781,6 +784,19 @@ export function PlayDrawer({
                 {release ? (
                   <span className="block break-all font-mono text-xs text-fg-muted">{release}</span>
                 ) : null}
+                {releaseId && !isLivePlay ? (
+                  <BadReleaseButton
+                    className="mt-2"
+                    onClick={() =>
+                      bad.open({
+                        releaseId,
+                        releaseName: release || p?.releaseName,
+                        title: displayTitle,
+                        ratingKey: ratingKey || undefined,
+                      })
+                    }
+                  />
+                ) : null}
               </Detail>
             </dl>
           </section>
@@ -832,6 +848,7 @@ export function PlayDrawer({
           ) : null}
         </div>
       )}
+      {bad.dialog}
     </Drawer>
   );
 }

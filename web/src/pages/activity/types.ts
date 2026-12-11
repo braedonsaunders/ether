@@ -60,6 +60,9 @@ export type Play = {
   completed: boolean;
   failovers: number;
   error: string;
+  /** The release the play used, when known. */
+  releaseId?: string;
+  releaseName?: string;
 };
 
 /** Period, viewer and year filters shared by History and Stats. */

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend"
 )
 
 // hideFromDiscovery makes the availability-discovery filter drop key, as it
@@ -192,11 +193,36 @@ func (e *detailedPluginRejection) PlaybackProblemReason() core.PlaybackRejection
 	return e.reason
 }
 
-func TestPlaybackMessageIncludesSafePluginRejectionDetail(t *testing.T) {
-	err := &detailedPluginRejection{reason: core.PlaybackRejectionSceneDateMismatch}
-	want := "No release matched this title: No indexed release matched this scene's date."
-	if got := playbackMessage(err); got != want {
-		t.Fatalf("playbackMessage(plugin rejection) = %q, want %q", got, want)
+func TestPlaybackMessageShowsTheProblemReferenceForSourceFailures(t *testing.T) {
+	frontend.SetProblemReferencer(func(error) string { return "P-3" })
+	t.Cleanup(func() { frontend.SetProblemReferencer(nil) })
+	want := "Couldn't play this right now. The server owner can see what went wrong. Ref P-3"
+	for name, err := range map[string]error{
+		"rejected":  &detailedPluginRejection{reason: core.PlaybackRejectionSceneDateMismatch},
+		"paused":    &core.IndexersPausedError{Names: []string{"NZBGeek"}},
+		"budget":    fmt.Errorf("indexer %q hits budget: %w", "NZBGeek", core.ErrBudgetExhausted),
+		"throttled": &core.DebridThrottleError{Provider: "Real-Debrid"},
+		"pinned":    &core.PinnedReleaseError{Release: "Dune.2021.2160p", Reason: "missing articles"},
+	} {
+		if got := playbackMessage(err); got != want {
+			t.Errorf("playbackMessage(%s) = %q, want %q", name, got, want)
+		}
+	}
+	unreleased := &frontend.UnreleasedError{Title: "Dune", Date: time.Date(2026, 12, 25, 0, 0, 0, 0, time.UTC)}
+	if got := playbackMessage(unreleased); !strings.Contains(got, "Dune") || strings.Contains(got, "server owner") {
+		t.Fatalf("unreleased = %q, want the specific text", got)
+	}
+	picked := &core.PickedVersionError{Uncached: true}
+	if got := playbackMessage(picked); !strings.Contains(got, "Pick another version") {
+		t.Fatalf("picked version = %q, want the specific text", got)
+	}
+	usenet := &core.ServerStreamLimitError{Limit: 2, UsenetConnectionsPerStream: 10}
+	if got := playbackMessage(usenet); !strings.Contains(got, "Usenet") {
+		t.Fatalf("usenet limit = %q, want the specific text", got)
+	}
+	bedtime := &frontend.ErrBedtime{}
+	if got := playbackMessage(bedtime); got != bedtime.Error() {
+		t.Fatalf("bedtime = %q, want %q", got, bedtime.Error())
 	}
 }
 

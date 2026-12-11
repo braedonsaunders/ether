@@ -1253,6 +1253,8 @@ export const LEGACY_NOTIFY_TO_CANONICAL: Record<string, string> = {
   "update.rolledback": "system.update.rolled_back",
   "backup.failed": "system.backup.failed",
   "user.joined": "viewer.account.joined",
+  "viewer.reported": "viewer.release.reported",
+  "problem.opened": "system.problem.opened",
   "title.available": "library.title.available",
   "newsletter.weekly": "flows.digest.scheduled",
 };
