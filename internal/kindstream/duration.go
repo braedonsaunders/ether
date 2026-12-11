@@ -25,6 +25,13 @@ import (
 // candidate and KindResolver reports the bad answer (#641).
 var ErrDurationMismatch = errors.New("kindstream: container duration does not match declared duration")
 
+// ErrDurationProbeTimeout is returned when the open-time container probe ran
+// out its own deadline. The copy is neither verified nor shown wrong, so it is
+// refused (wrapping ErrPluginAnswer): the next candidate is tried in the same
+// request and the copy is excluded, instead of a bare context deadline
+// failing the open and every retry reopening the same slow copy.
+var ErrDurationProbeTimeout = errors.New("kindstream: container probe timed out")
+
 const (
 	// DefaultDurationProbeTimeout bounds one container probe (verify-on-open
 	// and media.probe).
@@ -375,6 +382,9 @@ func verifySourceDuration(ctx context.Context, src core.PlayableSource, bs ByteS
 	if err != nil {
 		if errors.Is(err, transcode.ErrProbeIncomplete) {
 			return nil
+		}
+		if pctx.Err() != nil {
+			return fmt.Errorf("%w after %s: %w", ErrDurationProbeTimeout, DefaultDurationProbeTimeout, ErrPluginAnswer)
 		}
 		return err
 	}
