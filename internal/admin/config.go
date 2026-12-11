@@ -234,12 +234,9 @@ func (h *Handler) validateEnvironmentLocks(next, prev config.Config) []FieldErro
 		errs = append(errs, FieldError{Field: "server.trustedProxyCIDRs", Message: "set by environment (" + config.TrustedProxiesEnv + ")"})
 	}
 	if config.EnvPublicURLSet() {
-		// ETHER_PUBLIC_URL replaces the saved Plex address settings, so
-		// none of them may change while it is set.
+		// Keep the active remote access controls locked. The saved custom
+		// list is editable for use when the override is removed.
 		lock := "set by environment (" + config.PublicURLEnv + ")"
-		if !slices.Equal(next.Plex.CustomURLs, prev.Plex.CustomURLs) {
-			errs = append(errs, FieldError{Field: "plex.customUrls", Message: lock})
-		}
 		if next.Plex.RemoteAccess != prev.Plex.RemoteAccess {
 			errs = append(errs, FieldError{Field: "plex.remoteAccess", Message: lock})
 		}

@@ -441,7 +441,7 @@ func (v *validator) checkPlex(cfg config.Config) {
 		if strings.TrimSpace(raw) == "" {
 			continue
 		}
-		if _, err := remote.ParseCustomURL(raw); err != nil {
+		if err := remote.ValidateSavedCustomURL(raw); err != nil {
 			v.add("plex.customUrls", "Enter full http:// or https:// server URLs, separated by commas.")
 			break
 		}
