@@ -194,7 +194,7 @@ func (s *Server) decorateDiscoveryMetadata(ctx context.Context, pr *Request, t, 
 			}
 		}
 	}
-	if (t.Type == frontend.TypeEpisode || t.Type == frontend.TypeSeason) && !selected.Enabled && d.Overlays != nil && d.Overlays.CustomPostersEnabled() {
+	if (t.Type == frontend.TypeEpisode || t.Type == frontend.TypeSeason) && d.Overlays != nil && d.Overlays.CustomPostersEnabled() {
 		showKey := t.ShowKey
 		if showKey == 0 {
 			showKey = t.Key.Parent()
