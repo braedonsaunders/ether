@@ -66,6 +66,7 @@ import {
 import { useTitle } from "../lib/titles";
 import type { EtherConfig } from "../lib/types";
 import { useLocale } from "../i18n/react";
+import { streamNodeName } from "./activity/cluster";
 import { PlayDrawer, usePlayParam } from "./activity/PlayDrawer";
 import { hoursOf } from "./activity/types";
 import { connectDevicePath } from "./setup/connect-path";
@@ -198,9 +199,12 @@ export default function Home() {
   // Now playing reads the same live list as Activity, under the same rule.
   const live = useAsync((signal) => fetchLiveSessions(signal), [locale]);
   useLiveSessionsRefresh(live.reload);
+  // Cluster membership names the node each stream plays from; null when standalone.
+  const cluster = useAsync((signal) => api.clusterStatus(signal).catch(() => null), []);
   const reloadSlow = () => {
     void activity.reload();
     void rows.reload();
+    void cluster.reload();
   };
   useSessionsChanged(reloadSlow);
   useInterval(reloadSlow, OVERVIEW_POLL_MS);
@@ -229,6 +233,7 @@ export default function Home() {
                   error={live.data ? null : live.error}
                   onRetry={() => void live.reload()}
                   sessions={sessions}
+                  nodeName={(s) => streamNodeName(s, cluster.data)}
                   onSelect={openPlay}
                 />
                 <ActivityPanel
@@ -259,6 +264,7 @@ function NowPlayingPanel({
   error,
   onRetry,
   sessions,
+  nodeName,
   onSelect,
   className,
 }: {
@@ -266,6 +272,8 @@ function NowPlayingPanel({
   error: unknown;
   onRetry: () => void;
   sessions: NowPlaying[];
+  /** The cluster node a stream plays from; undefined on a standalone server. */
+  nodeName?: (s: NowPlaying) => string | undefined;
   onSelect: (id: string) => void;
   className?: string;
 }) {
@@ -304,7 +312,12 @@ function NowPlayingPanel({
       ) : (
         <ul className="space-y-3">
           {sessions.map((s) => (
-            <SessionCard key={s.id || s.key} s={s} onOpen={() => onSelect(s.id || s.key)} />
+            <SessionCard
+              key={s.id || s.key}
+              s={s}
+              node={nodeName?.(s)}
+              onOpen={() => onSelect(s.id || s.key)}
+            />
           ))}
         </ul>
       )}
@@ -312,7 +325,7 @@ function NowPlayingPanel({
   );
 }
 
-function SessionCard({ s, onOpen }: { s: NowPlaying; onOpen: () => void }) {
+function SessionCard({ s, node, onOpen }: { s: NowPlaying; node?: string; onOpen: () => void }) {
   const title = useTitle(s.key);
   const displayTitle = title?.title ?? s.title;
   return (
@@ -367,6 +380,11 @@ function SessionCard({ s, onOpen }: { s: NowPlaying; onOpen: () => void }) {
             </Badge>
             {s.origin ? <Badge variant="secondary">{s.origin}</Badge> : null}
             {s.remote ? <Badge variant="info">{t("Remote")}</Badge> : null}
+            {node ? (
+              <Badge variant="secondary" title={t("Node")}>
+                {node}
+              </Badge>
+            ) : null}
             {s.failovers ? (
               <Badge variant="warning">
                 {tn(s.failovers, "{count} failover", "{count} failovers")}
