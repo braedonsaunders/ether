@@ -256,8 +256,18 @@ func (s *Server) handleMetadata(w http.ResponseWriter, r *http.Request) {
 			// A plugin item is authorized by the Experience lookup itself; the
 			// built-in visibility policy maps a projected type onto a built-in
 			// section and would wrongly hide a music/photo item.
+			var watchlistFuture *frontend.Title
 			if err == nil && !s.isExpKindKey(k) && !s.visibleTitle(ctx, pr.User, t) {
-				err = frontend.ErrNotFound
+				if s.watchlistAllowedTitle(ctx, pr, t) {
+					if s.admittedTitle(t) {
+						ctx = withShelfMembers(ctx, []frontend.Title{*t})
+					} else {
+						watchlistFuture = t
+						err = frontend.ErrNotFound
+					}
+				} else {
+					err = frontend.ErrNotFound
+				}
 			}
 			// Policy/storage reads can fail closed on cancellation. Do not turn
 			// that interrupted lookup into a claim that the title disappeared.
@@ -280,6 +290,12 @@ func (s *Server) handleMetadata(w http.ResponseWriter, r *http.Request) {
 					mc.Metadata = append(mc.Metadata, md)
 					continue
 				}
+			}
+			if err != nil && watchlistFuture != nil && q.Get("collection") == "" {
+				md = s.watchlistPlaceholderMetadata(ctx, pr, watchlistFuture)
+				mc = s.titleContainer(ctx, watchlistFuture)
+				mc.Metadata = append(mc.Metadata, md)
+				continue
 			}
 			if err != nil {
 				s.writeErr(w, r, err)
@@ -510,6 +526,7 @@ func (s *Server) handleMetadataBatch(ctx context.Context, r *http.Request, pr *R
 	hasShowOrSeason := false
 	var firstTitle *frontend.Title
 	kept := slots[:0]
+	var watchlistAllowed []frontend.Title
 	for _, slot := range slots {
 		if !slot.isTitle {
 			kept = append(kept, slot)
@@ -519,7 +536,11 @@ func (s *Server) handleMetadataBatch(ctx context.Context, r *http.Request, pr *R
 			if ctx.Err() != nil {
 				return nil, false
 			}
-			continue
+			if s.admittedTitle(slot.title) && s.watchlistAllowedTitle(ctx, pr, slot.title) {
+				watchlistAllowed = append(watchlistAllowed, *slot.title)
+			} else {
+				continue
+			}
 		}
 		if ctx.Err() != nil {
 			return nil, false
@@ -536,6 +557,9 @@ func (s *Server) handleMetadataBatch(ctx context.Context, r *http.Request, pr *R
 			uniqueTitles = append(uniqueTitles, *slot.title)
 		}
 		kept = append(kept, slot)
+	}
+	if len(watchlistAllowed) > 0 {
+		ctx = withShelfMembers(ctx, uniqueTitles)
 	}
 	slots = kept
 	if mc == nil && firstTitle != nil {
@@ -966,8 +990,13 @@ func (s *Server) handleChildren(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx = frontend.WithColdDetail(ctx, k)
 	parent, err := s.metadataTitle(ctx, pr, k)
+	watchlistParent := false
 	if err == nil && !s.isExpKindKey(k) && !s.visibleTitle(ctx, pr.User, parent) {
-		err = frontend.ErrNotFound
+		if s.admittedTitle(parent) && s.watchlistAllowedTitle(ctx, pr, parent) {
+			watchlistParent = true
+		} else {
+			err = frontend.ErrNotFound
+		}
 	}
 	if err != nil {
 		s.writeErr(w, r, err)
@@ -1048,7 +1077,11 @@ func (s *Server) handleChildren(w http.ResponseWriter, r *http.Request) {
 	default:
 		mc.ViewMode = viewModeList
 	}
-	kids = s.visibleTitles(ctx, pr.User, kids)
+	var usedWatchlistKids bool
+	kids, usedWatchlistKids = s.visibleOrWatchlistTitles(ctx, pr, kids)
+	if watchlistParent || usedWatchlistKids {
+		ctx = withShelfMembers(ctx, kids)
+	}
 	if parent.Type == frontend.TypeShow && r.URL.Query().Has("unwatched") {
 		if r.URL.Query().Get("unwatched") != "1" {
 			kids = nil
@@ -1192,8 +1225,13 @@ func (s *Server) handleAllLeaves(w http.ResponseWriter, r *http.Request) {
 		ctx = frontend.WithCompleteEpisodeList(ctx, k)
 	}
 	parent, err := s.metadataTitle(frontend.WithNoContainerExpand(ctx), pr, k)
+	watchlistParent := false
 	if err == nil && !s.isExpKindKey(k) && !s.visibleTitle(ctx, pr.User, parent) {
-		err = frontend.ErrNotFound
+		if s.admittedTitle(parent) && s.watchlistAllowedTitle(ctx, pr, parent) {
+			watchlistParent = true
+		} else {
+			err = frontend.ErrNotFound
+		}
 	}
 	if err != nil {
 		s.writeErr(w, r, err)
@@ -1236,7 +1274,11 @@ func (s *Server) handleAllLeaves(w http.ResponseWriter, r *http.Request) {
 	mc.Mixed = model.Ptr(true)
 	// Filter before paging, as handleChildren does, so the window and
 	// totalSize count only episodes the viewer may see.
-	eps = s.visibleTitles(ctx, pr.User, eps)
+	var usedWatchlistEps bool
+	eps, usedWatchlistEps = s.visibleOrWatchlistTitles(ctx, pr, eps)
+	if watchlistParent || usedWatchlistEps {
+		ctx = withShelfMembers(ctx, eps)
+	}
 	if r.URL.Query().Has("unwatched") {
 		n, err := strconv.ParseInt(r.URL.Query().Get("unwatched"), 10, 32)
 		if err != nil || n < 0 || n > 1 || strings.HasPrefix(r.URL.Query().Get("unwatched"), "-") {
@@ -1286,7 +1328,7 @@ func (s *Server) handleParent(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, pr := r.Context(), FromContext(r.Context())
 	title, err := s.metadataTitle(ctx, pr, k)
-	if err != nil || title == nil || !s.visibleTitle(ctx, pr.User, title) {
+	if err != nil || title == nil || !s.visibleOrWatchlistTitle(ctx, pr, title) {
 		writeHTTPError(w, http.StatusNotFound)
 		return
 	}
@@ -1319,12 +1361,15 @@ func (s *Server) handleSubscriptionModes(w http.ResponseWriter, r *http.Request)
 	ctx := r.Context()
 	pr := FromContext(ctx)
 	t, err := s.metadataTitle(ctx, pr, k)
-	if err == nil && !s.visibleTitle(ctx, pr.User, t) {
+	if err == nil && !s.visibleOrWatchlistTitle(ctx, pr, t) {
 		err = frontend.ErrNotFound
 	}
 	if err != nil {
 		s.writeErr(w, r, err)
 		return
+	}
+	if !s.visibleTitle(ctx, pr.User, t) {
+		ctx = withShelfMembers(ctx, []frontend.Title{*t})
 	}
 	md := s.metadata(ctx, pr, t, renderOpts{})
 	dir := model.Directory{Extra: []model.Attr{
@@ -1356,12 +1401,15 @@ func (s *Server) renderSingle(w http.ResponseWriter, r *http.Request, k frontend
 	ctx := r.Context()
 	pr := FromContext(ctx)
 	t, err := s.metadataTitle(ctx, pr, k)
-	if err == nil && !s.visibleTitle(ctx, pr.User, t) {
+	if err == nil && !s.visibleOrWatchlistTitle(ctx, pr, t) {
 		err = frontend.ErrNotFound
 	}
 	if err != nil {
 		s.writeErr(w, r, err)
 		return
+	}
+	if !s.visibleTitle(ctx, pr.User, t) {
+		ctx = withShelfMembers(ctx, []frontend.Title{*t})
 	}
 	mc := s.titleContainer(ctx, t)
 	mc.Metadata = []model.Metadata{s.detail(ctx, pr, t, false, false, false, false, "")}
@@ -1410,12 +1458,15 @@ func (s *Server) handleItemOnDeck(w http.ResponseWriter, r *http.Request) {
 	if k.Kind() == frontend.KindShow {
 		ctx = frontend.WithColdDetail(s.exp().NoProviderWait(ctx), k)
 		show, err := s.metadataTitle(ctx, pr, k)
-		if err == nil && !s.visibleTitle(ctx, pr.User, show) {
+		if err == nil && !s.visibleOrWatchlistTitle(ctx, pr, show) {
 			err = frontend.ErrNotFound
 		}
 		if err != nil {
 			s.writeErr(w, r, err)
 			return
+		}
+		if !s.visibleTitle(ctx, pr.User, show) {
+			ctx = withShelfMembers(ctx, []frontend.Title{*show})
 		}
 		if ep, st := s.showOnDeck(ctx, pr, k, nil); ep != nil {
 			s.scheduleDetailWarm(ctx, pr, ep)
@@ -1974,6 +2025,15 @@ func (s *Server) collectionItemsContainer(c *frontend.Collection, k frontend.Rat
 	mc.ViewGroup = string(c.Type)
 	mc.ViewMode = viewModeList
 	return mc
+}
+
+func (s *Server) watchlistPlaceholderMetadata(ctx context.Context, pr *Request, t *frontend.Title) model.Metadata {
+	md := s.metadata(ctx, pr, t, renderOpts{})
+	md.Key = "/library/metadata/" + t.Key.String()
+	md.Thumb = s.thumbURL(t)
+	md.Art = s.artURL(t)
+	md.Image = nil
+	return md
 }
 
 func (s *Server) placeholderMetadata(ctx context.Context, pr *Request, t *frontend.Title, collection frontend.RatingKey) model.Metadata {

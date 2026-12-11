@@ -115,7 +115,7 @@ func (s *Server) handleTimeline(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			title, err := s.catalog().Get(ctx, e.ParentKey)
-			if err != nil || !s.visibleTitle(ctx, pr.User, title) {
+			if err != nil || !s.visibleOrWatchlistTitle(ctx, pr, title) {
 				writeHTTPError(w, http.StatusNotFound)
 				return
 			}
@@ -616,7 +616,7 @@ func (s *Server) handleRemoveFromContinueWatching(w http.ResponseWriter, r *http
 		writeHTTPError(w, http.StatusBadRequest)
 		return
 	}
-	if title, err := s.metadataTitle(ctx, pr, key); err != nil || !s.visibleTitle(ctx, pr.User, title) {
+	if title, err := s.metadataTitle(ctx, pr, key); err != nil || !s.visibleOrWatchlistTitle(ctx, pr, title) {
 		writeHTTPError(w, http.StatusNotFound)
 		return
 	}

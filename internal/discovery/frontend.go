@@ -47,6 +47,10 @@ func (w discoveryWatchlist) Hubs(ctx context.Context, viewer *core.User, limit i
 	return w.s.Hubs(ctx, viewer, limit, language)
 }
 
+func (w discoveryWatchlist) Contains(ctx context.Context, userID int64, key core.RatingKey) (bool, error) {
+	return w.s.Contains(ctx, userID, key)
+}
+
 func (w discoveryWatchlist) RecapsEnabled(ctx context.Context) bool {
 	cfg, _ := w.s.FeatureSettings(ctx)
 	return cfg.Recaps

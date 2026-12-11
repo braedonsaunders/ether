@@ -133,7 +133,7 @@ func (s *Server) serveGeneratedPoster(w http.ResponseWriter, r *http.Request, ke
 	}
 	ctx := r.Context()
 	t, err := catalog.StoredTitle(ctx, key)
-	if err != nil || t == nil || t.Key != key || t.Adult || s.futurePlaybackTitle(t) || !s.visibleTitle(ctx, FromContext(ctx).User, t) {
+	if err != nil || t == nil || t.Key != key || t.Adult || s.futurePlaybackTitle(t) || !s.visibleOrWatchlistTitle(ctx, FromContext(ctx), t) {
 		return false
 	}
 	if width == 0 {
@@ -278,6 +278,11 @@ func (s *Server) serveItemImage(w http.ResponseWriter, r *http.Request, key fron
 		if e != nil && raw == "" {
 			t, e = s.scheduledEpisode(r.Context(), FromContext(r.Context()), key)
 		}
+		if e != nil && raw == "" && key.IsTitleKey() {
+			if wt, werr := catalog.StoredTitle(r.Context(), key); werr == nil && s.watchlistAllowedTitle(r.Context(), FromContext(r.Context()), wt) {
+				t, e = wt, nil
+			}
+		}
 		if e != nil {
 			if s.servePlexOverlayImage(w, r, key, element, catalog.StoredTitle) || (raw == "" && s.serveGeneratedPoster(w, r, key, element, width, catalog)) {
 				return
@@ -361,7 +366,7 @@ func (s *Server) servePlexOverlayImage(w http.ResponseWriter, r *http.Request, k
 	// This runs when the catalogue art path refused or had nothing, which
 	// includes titles this viewer may not see: check before serving.
 	t, err := loadTitle(r.Context(), key)
-	if err != nil || t == nil || t.Adult || !t.IsReleased(s.now()) || !s.visibleTitle(r.Context(), FromContext(r.Context()).User, t) {
+	if err != nil || t == nil || t.Adult || !t.IsReleased(s.now()) || !s.visibleOrWatchlistTitle(r.Context(), FromContext(r.Context()), t) {
 		return false
 	}
 	if err := s.writeRemoteImage(w, r, remote); err != nil {
@@ -494,7 +499,7 @@ func (s *Server) servePersonImage(w http.ResponseWriter, r *http.Request, key fr
 			writeHTTPError(w, http.StatusNotFound)
 			return
 		}
-	} else if !t.IsReleased(s.now()) || !s.visibleTitle(r.Context(), FromContext(r.Context()).User, t) {
+	} else if !t.IsReleased(s.now()) || !s.visibleOrWatchlistTitle(r.Context(), FromContext(r.Context()), t) {
 		writeHTTPError(w, http.StatusNotFound)
 		return
 	}

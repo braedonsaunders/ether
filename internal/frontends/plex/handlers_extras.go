@@ -282,7 +282,7 @@ func (s *Server) extraMetadataByKey(ctx context.Context, pr *Request, key fronte
 		return model.Metadata{}, false
 	}
 	parent, err := s.metadataTitle(ctx, pr, e.ParentKey)
-	if err != nil || !s.visibleTitle(ctx, pr.User, parent) {
+	if err != nil || !s.visibleOrWatchlistTitle(ctx, pr, parent) {
 		return model.Metadata{}, false
 	}
 	return s.extraMetadata(ctx, e, parent, true), true
@@ -298,7 +298,7 @@ func (s *Server) handleExtras(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	parent, err := s.metadataTitle(ctx, pr, k)
-	if err == nil && !k.IsPluginKey() && !s.visibleTitle(ctx, pr.User, parent) {
+	if err == nil && !k.IsPluginKey() && !s.visibleOrWatchlistTitle(ctx, pr, parent) {
 		err = frontend.ErrNotFound
 	}
 	if err != nil {
@@ -396,7 +396,7 @@ func (s *Server) handleExtraPlayback(w http.ResponseWriter, r *http.Request) boo
 		return true
 	}
 	parent, err := s.catalog().Get(ctx, e.ParentKey)
-	if err != nil || !s.visibleTitle(ctx, pr.User, parent) {
+	if err != nil || !s.visibleOrWatchlistTitle(ctx, pr, parent) {
 		writeHTTPError(w, http.StatusNotFound)
 		return true
 	}
@@ -778,7 +778,7 @@ func (s *Server) handleExtraPart(w http.ResponseWriter, r *http.Request) bool {
 		return true
 	}
 	parent, err := s.catalog().Get(ctx, e.ParentKey)
-	if err != nil || !s.visibleTitle(ctx, pr.User, parent) {
+	if err != nil || !s.visibleOrWatchlistTitle(ctx, pr, parent) {
 		writeHTTPError(w, http.StatusNotFound)
 		return true
 	}
