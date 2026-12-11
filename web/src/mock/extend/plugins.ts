@@ -12,6 +12,7 @@ import type {
   PluginLiveEventsOverview,
 } from "../../pages/plugins/types";
 import type { ExtendHandler } from "./index";
+import { bookSetupSteps } from "../plugin-setup";
 import { createStudioMock } from "./studio";
 
 interface PluginSummary {
@@ -103,6 +104,14 @@ export interface MockSourcePlugin {
   rolesOff: string[];
   source?: { class?: string; abilities?: string[]; limits?: Record<string, number> };
   version: string;
+}
+
+export interface MockMetadataSourcePlugin {
+  id: string;
+  name: string;
+  enabled: boolean;
+  mediaTypes: string[];
+  episodeOrders?: string[];
 }
 
 interface Fixture {
@@ -223,25 +232,6 @@ function catalogueFixtures(): CatalogueFixture[] {
           connect: "fields",
           test: true,
         },
-      },
-    }),
-    makeCatalogueFixture({
-      id: "community.local.folders",
-      name: "Local folders",
-      version: "1.0.2",
-      kind: "source",
-      category: "sources",
-      summary: "Plays media files from folders you pick on this server",
-      description: "Scans folders you choose and matches files to titles in your catalogue.",
-      author: "Ether Community",
-      repo: "https://github.com/ether-plugins/local-folders",
-      capabilities: ["stream_source", "ui"],
-      permissions: { folders: "read", catalog: "read" },
-      permissionLines: ["Reads folders you choose", "Reads your catalogue"],
-      sha256: "3333333333333333333333333333333333333333333333333333333333333333",
-      contributes: {
-        source: { class: "direct", abilities: ["movies", "tv"] },
-        pages: [{ key: "unmatched", label: "Unmatched files", route: "/ether/view/unmatched" }],
       },
     }),
     makeCatalogueFixture({
@@ -1277,11 +1267,14 @@ export function createPluginsMock(): {
   descriptors: () => Descriptor[];
   pluginEnabled: (id: string) => boolean | undefined;
   sourcePlugins: () => MockSourcePlugin[];
+  metadataSourcePlugins: () => MockMetadataSourcePlugin[];
   version: () => number;
 } {
   let version = 1;
   const fixtures = fixturePlugins();
   const books = addonDetail("demo", "Open Library", "books.example", []);
+  books.permissions.needsFolders = true;
+  books.permissions.declared.folders = "read";
   books.manifest = {
     id: "demo",
     name: "Open Library",
@@ -1290,6 +1283,7 @@ export function createPluginsMock(): {
       protocol: 1,
       kind: "integration",
       contributes: {
+        setup: { steps: bookSetupSteps },
         mediaKinds: [
           {
             key: "book",
@@ -1707,7 +1701,7 @@ export function createPluginsMock(): {
           404,
         );
       }
-      return json(prev);
+      return json({ ...prev, reviewFingerprint: "0".repeat(64) });
     }
     if (method === "POST" && seg[1] === "install" && seg.length === 2) {
       const options =
@@ -2115,6 +2109,37 @@ export function createPluginsMock(): {
             source: ether?.contributes?.source as MockSourcePlugin["source"],
             version: f.detail.version,
           };
+        })
+        .sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id)),
+    metadataSourcePlugins: () =>
+      fixtures
+        .flatMap((f) => {
+          const meta = (
+            f.detail.manifest as {
+              ether?: {
+                contributes?: {
+                  metadata?: {
+                    source?: boolean;
+                    types?: string[];
+                    episodeOrders?: string[];
+                  };
+                };
+              };
+            }
+          ).ether?.contributes?.metadata;
+          if (!meta?.source || !Array.isArray(meta.types) || meta.types.length === 0) {
+            return [];
+          }
+          const role = f.detail.roles?.find((r) => r.role === "metadata");
+          return [
+            {
+              id: f.detail.id,
+              name: f.detail.name,
+              enabled: f.detail.enabled && (role ? role.on : true),
+              mediaTypes: meta.types,
+              episodeOrders: meta.episodeOrders,
+            },
+          ];
         })
         .sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id)),
     descriptors: () =>

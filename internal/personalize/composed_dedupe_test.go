@@ -24,6 +24,9 @@ func TestComposedHomeDedupe(t *testing.T) {
 			row("home.continue", KindContinue, episode),
 			availability, discovery,
 		}
+		rows[0].Look.SkipRepeats = true
+		rows[2].Look.SkipRepeats = true
+		rows[3].Look.SkipRepeats = true
 		if !availabilityFirst {
 			rows[2], rows[3] = rows[3], rows[2]
 		}
@@ -40,7 +43,6 @@ func TestComposedHomeDedupe(t *testing.T) {
 	hidden := row("home.continue", KindContinue, episode)
 	hidden.Hidden = true
 	whole := row("movie.new", KindNewReleases, movie)
-	whole.Look.KeepWhole = true
 	got := dedupeComposedRows([]core.HomeRow{hidden, row("home.ondeck", KindUpNext, next),
 		row("availability.movies", KindNewlyAvailMovies, movie), whole}, nil, true)
 	if len(got[1].Items) != 1 || len(got[3].Items) != 1 {
@@ -55,9 +57,9 @@ func TestListDedupeBackfillsFromItsOwnSource(t *testing.T) {
 	}
 	rows := []core.HomeRow{
 		{Slot: 1, HubID: "first", Items: movies[:3]},
-		{Slot: 2, HubID: "trending", Kind: KindTrending, Items: movies[:6],
+		{Slot: 2, HubID: "trending", Look: core.RowLook{SkipRepeats: true}, Kind: KindTrending, Items: movies[:6],
 			Hub: core.Hub{Items: movies[:6], Backfill: movies[6:9], ItemCount: 6}},
-		{Slot: 3, HubID: "stock", Kind: KindNewReleases, Items: movies[4:9],
+		{Slot: 3, HubID: "stock", Look: core.RowLook{SkipRepeats: true}, Kind: KindNewReleases, Items: movies[4:9],
 			Hub: core.Hub{Items: movies[4:9], Backfill: movies[9:], ItemCount: 5}},
 	}
 	got := dedupeListTitles(rows, nil)

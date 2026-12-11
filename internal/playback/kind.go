@@ -226,7 +226,11 @@ func (m *Manager) openKindCandidate(ctx context.Context, s *session, exclude []s
 		_ = src.Close()
 		return nil, res, core.ErrReleaseRejected
 	}
-	g, err := m.probeGeneration(ctx, s, res, src, finish, fallback)
+	var cached *probeCache
+	if rel.GrantedLocalFile() {
+		cached = m.externalProbeCache(s.title, rel, src.Size(), "")
+	}
+	g, err := m.probeGeneration(ctx, s, res, src, finish, fallback, cached)
 	if err != nil {
 		return nil, res, err
 	}

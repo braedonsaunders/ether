@@ -59,6 +59,17 @@ const libraryField = (): FieldMeta => ({
   hint: "",
 });
 
+/** Library rules only: the owner's own tags on a title (an episode reads its show's). */
+const tagField = (): FieldMeta => ({
+  field: "tag",
+  label: t("Tag"),
+  group: t("Content"),
+  kind: "facet",
+  ops: ["in", "notIn", "known", "unknown"],
+  defaultOp: "in",
+  hint: "",
+});
+
 export const FIELDS = localized<FieldMeta[]>(() => [
   {
     field: "genre",
@@ -307,7 +318,9 @@ export const FIELD_BY_NAME: Record<RuleField, FieldMeta> = localized(
 export function fieldMeta(field: string): FieldMeta | undefined {
   return field === "library"
     ? libraryField()
-    : (FIELD_BY_NAME as Record<string, FieldMeta | undefined>)[field];
+    : field === "tag"
+      ? tagField()
+      : (FIELD_BY_NAME as Record<string, FieldMeta | undefined>)[field];
 }
 
 const OP_LABELS = localized<Record<RuleOp, string>>(() => ({
@@ -966,7 +979,8 @@ export function specProblems(spec: CollectionSpec): string[] {
   if (!spec.name.trim()) out.push(t("Give the collection a name."));
   if (spec.sources.length === 0) out.push(t("Add at least one source."));
   const badSources = spec.sources.filter((s) => !isSourceComplete(s));
-  if (badSources.length)
+  if (badSources.length && spec.watchOrder) out.push(t("Add at least one title."));
+  else if (badSources.length)
     out.push(
       tn(
         badSources.length,

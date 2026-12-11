@@ -190,6 +190,7 @@ func (m *Manager) syncDescriptors(ctx context.Context, r Record) {
 	m.mu.Unlock()
 	m.syncPosterBadgeSets(ctx, r)
 	m.syncLiveFeeds(ctx, r)
+	m.syncSeasons(ctx, r)
 	m.syncFlowsPlugin(ctx, r)
 	if m.deps.Registry != nil {
 		var ds []extend.Descriptor

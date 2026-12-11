@@ -531,7 +531,7 @@ func (c *KindCatalog) expandContainer(ctx context.Context, rec pluginitems.KindR
 		<-ready
 		c.markExpansionRunning(jobCtx, rec, lib.ID, containerExpandFacet, container.ID)
 		return c.runContainerExpansion(jobCtx, run, rec, lib.ID, routePath, container, signal)
-	}, c.kickDeferredExpansions)
+	}, func() { c.background.Start(c.kickDeferredExpansions) })
 	if startErr == nil && !started {
 		var ws *expandWaitState
 		if v, ok := expandReady.Load(dedupKey); ok {
@@ -932,6 +932,15 @@ func (c *KindCatalog) maybeHydrateContainer(ctx context.Context, rec pluginitems
 		return
 	}
 
+	parent := c.syncCtx
+	if parent == nil {
+		parent = context.Background()
+	}
+	parent, done, admitted := c.background.Enter(parent)
+	if !admitted {
+		c.hydrateMu.Unlock()
+		return
+	}
 	call := &containerHydrateCall{firstPage: make(chan struct{}), startedAt: time.Now()}
 	if c.hydrateInflight == nil {
 		c.hydrateInflight = make(map[string]*containerHydrateCall)
@@ -947,7 +956,10 @@ func (c *KindCatalog) maybeHydrateContainer(ctx context.Context, rec pluginitems
 	}
 	c.hydrateMu.Unlock()
 
-	go c.runContainerHydration(sfKey, sem, rec, lib.ID, parentItem, levelIdx, call)
+	go func() {
+		defer done()
+		c.runContainerHydration(parent, sfKey, sem, rec, lib.ID, parentItem, levelIdx, call)
+	}()
 	waitContainerHydrate(ctx, call.firstPage, call.startedAt)
 }
 
@@ -979,6 +991,7 @@ func waitContainerHydrate(ctx context.Context, firstPage <-chan struct{}, starte
 }
 
 func (c *KindCatalog) runContainerHydration(
+	parentCtx context.Context,
 	sfKey string,
 	sem chan struct{},
 	rec pluginitems.KindRecord,
@@ -996,10 +1009,6 @@ func (c *KindCatalog) runContainerHydration(
 		c.hydrateMu.Unlock()
 	}()
 
-	parentCtx := c.syncCtx
-	if parentCtx == nil {
-		parentCtx = context.Background()
-	}
 	bgCtx, cancel := context.WithTimeout(parentCtx, containerHydrateBGTimeout)
 	defer cancel()
 

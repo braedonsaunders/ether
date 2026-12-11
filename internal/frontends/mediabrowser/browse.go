@@ -98,7 +98,7 @@ func mbIsBookItem(t frontend.Title) bool {
 // a Video MediaType) must not be stamped on it.
 func mbDeclaredNonVideo(t frontend.Title) bool {
 	switch t.MBItemType {
-	case "", "Movie", "Series", "Season", "Episode", "Video":
+	case "", "Movie", "Series", "Season", "Episode", "Video", "MusicVideo":
 		return false
 	}
 	return true
@@ -109,9 +109,9 @@ func mbDeclaredNonVideo(t frontend.Title) bool {
 // do not. Undeclared titles keep the projected show/season rule.
 func mbIsFolder(t frontend.Title) bool {
 	switch t.MBItemType {
-	case "Series", "Season", "MusicArtist", "MusicAlbum", "PhotoAlbum":
+	case "Series", "Season", "Folder", "MusicArtist", "MusicAlbum", "PhotoAlbum":
 		return true
-	case "Movie", "Episode", "Video", "Audio", "AudioBook", "Book", "Photo":
+	case "Movie", "Episode", "Video", "MusicVideo", "Audio", "AudioBook", "Book", "Photo":
 		return false
 	}
 	return t.Type == "show" || t.Type == "season" || t.Type == "boxset"
@@ -122,7 +122,7 @@ func mbIsFolder(t frontend.Title) bool {
 // movie/episode/video leaves that carry video playback. Containers carry none.
 func mbMediaType(t frontend.Title) (string, bool) {
 	switch t.MBItemType {
-	case "Video":
+	case "Video", "MusicVideo":
 		return "Video", true
 	case "Audio", "AudioBook":
 		return "Audio", true
@@ -130,7 +130,7 @@ func mbMediaType(t frontend.Title) (string, bool) {
 		return "Book", true
 	case "Photo":
 		return "Photo", true
-	case "Series", "Season", "MusicArtist", "MusicAlbum", "PhotoAlbum":
+	case "Series", "Season", "Folder", "MusicArtist", "MusicAlbum", "PhotoAlbum":
 		return "", false
 	}
 	if t.Type == "movie" || t.Type == "episode" {
@@ -215,10 +215,10 @@ func (i *instance) itemDTO(r *http.Request, t frontend.Title, state frontend.Wat
 		m["MediaType"] = mediaType
 	}
 	attachParentIdentity(m, t)
-	if kind == "MusicAlbum" || kind == "Audio" {
+	if kind == "MusicAlbum" || kind == "Audio" || kind == "MusicVideo" {
 		attachMusicArtistCredits(m, t)
 	}
-	if t.Key.IsPluginKey() && t.ParentKey == 0 && t.LibraryID > 0 {
+	if (t.Key.IsPluginKey() || t.Key.IsLocalPersonalKey()) && t.ParentKey == 0 && t.LibraryID > 0 {
 		if id, err := ids.GUID(ids.View, int64(t.LibraryID)); err == nil {
 			m["ParentId"] = id
 		}
@@ -477,12 +477,16 @@ func (i *instance) browseRoutes() error {
 			}
 			spans := []rowSpan{}
 			titles := []frontend.Title{}
+			rowCounts := map[int]frontend.RowPresentation{}
 			var series frontend.RatingKey
-			var scoped bool
+			var scoped, ordered bool
 			if purpose == frontend.RowNextUp {
 				series, scoped = i.nextUpSeries(r, v)
+				titles, ordered = i.watchOrderNextUp(r, v)
 			}
-			if series == 0 && scoped {
+			if ordered {
+				scoped = true
+			} else if series == 0 && scoped {
 				// A missing or unsupported series has no episode row.
 				titles = nil
 			} else if series != 0 {
@@ -536,6 +540,11 @@ func (i *instance) browseRoutes() error {
 					} else {
 						titles = append(titles, row.Items...)
 					}
+					if row.Layout.Present.HideEpisodeCount {
+						for index := start; index < len(titles); index++ {
+							rowCounts[index] = row.Layout.Present
+						}
+					}
 					if row.Handle != "" && len(titles) > start {
 						spans = append(spans, rowSpan{start, len(titles), row.Handle})
 					}
@@ -543,7 +552,7 @@ func (i *instance) browseRoutes() error {
 				// Jellyfin Next Up is the next episode after something the viewer
 				// watched. That episode is carried on the continue row when no
 				// home row is labeled next-up.
-				if purpose == frontend.RowNextUp && len(titles) == 0 {
+				if purpose == frontend.RowNextUp && len(titles) == 0 && !ordered {
 					for _, row := range rows {
 						if row.Purpose != frontend.RowContinue {
 							continue
@@ -571,6 +580,7 @@ func (i *instance) browseRoutes() error {
 			if viewID := facetView(r); purpose == frontend.RowNextUp && viewID != "" && (viewID != "invalid" || !scoped) {
 				titles = i.libraryTitleFilter(r, v, viewID, titles)
 				spans = nil
+				rowCounts = nil
 			}
 			offset := queryInt(r, "StartIndex", 0)
 			limit := queryInt(r, "Limit", 50)
@@ -585,13 +595,14 @@ func (i *instance) browseRoutes() error {
 				state = map[frontend.RatingKey]frontend.WatchStatus{}
 			}
 			items := make([]any, 0, len(page))
+			r = i.withLibraryCardArtwork(r, v, "")
 			images := i.gridListImages(r, page)
 			ratingFacts := i.pageRatingFacts(r, v, page)
 			paths := i.virtualPaths(r, v, keys)
 			if fieldSet(r)["mediasources"] {
 				r = i.withPageEditions(r, v, keys)
 			}
-			if purpose == frontend.RowNextUp && i.host.Experience != nil {
+			if purpose == frontend.RowNextUp && i.host.Experience != nil && !ordered {
 				for n, title := range page {
 					if title.Type != "episode" {
 						continue
@@ -617,7 +628,7 @@ func (i *instance) browseRoutes() error {
 			i.fillSeriesTitles(r, v, page)
 			i.prefetchParentArtwork(r, page)
 			i.primeTitleLibraries(r, v, page)
-			for _, title := range page {
+			for index, title := range page {
 				item := i.itemDTO(r, title, state[title.Key])
 				if p := paths[title.Key]; p != "" {
 					item["Path"] = p
@@ -633,11 +644,12 @@ func (i *instance) browseRoutes() error {
 				for key, value := range images[title.Key] {
 					item[key] = value
 				}
-				previewRowArtwork(r, item)
+				applyCardArtwork(r, item)
 				i.shapeJellyfinItem(r, v, item, title)
 				i.jellyfinSeasonListFields(r, item, title)
 				i.stripPlaceholderMedia(item, title)
 				i.applyListedRatings(item, ratingFacts, title.Key)
+				projectRowCounts(rowCounts[offset+index], item, title)
 				items = append(items, item)
 			}
 			if reporter, ok := i.host.Experience.(frontend.RowInteractionReporter); ok && len(page) > 0 {
@@ -688,6 +700,8 @@ func (i *instance) browseRoutes() error {
 				if scope, e := i.versionScope(r, v); e == nil {
 					if target, e := i.host.VersionHandles.Resolve(i.identityContext(r), scope, wireID); e == nil && target.Item != 0 {
 						key, versionID, releaseID, err = target.Item, wireID, target.Release, nil
+					} else if target, ok := i.resolveListedItem(r, scope, wireID); ok {
+						key, versionID, releaseID, err = target.Item, wireID, target.Release, nil
 					}
 				}
 			}
@@ -698,6 +712,9 @@ func (i *instance) browseRoutes() error {
 				http.NotFound(w, r)
 				return
 			}
+		}
+		if i.writeThemeDetail(w, r, v, wireID) {
+			return
 		}
 		if i.writeExtraDetail(w, r, v, key) {
 			return
@@ -712,8 +729,16 @@ func (i *instance) browseRoutes() error {
 			return
 		}
 		rokuChapters := i.protocol == "jellyfin" && isJellyfinRoku(device(r)) && fieldSet(r)["chapters"]
-		if !rokuChapters && d.Collection == nil && d.Playlist == nil && versionID == "" && !mbIsBookItem(d.Title) && (d.Title.Type == "movie" || d.Title.Type == "episode") {
-			i.warmDetail(r, v, key)
+		if !rokuChapters && d.Collection == nil && d.Playlist == nil && !mbIsBookItem(d.Title) && (d.Title.Type == "movie" || d.Title.Type == "episode") {
+			if versionID == "" {
+				i.warmDetail(r, v, key)
+				noteDetailWarm(r, key)
+			} else {
+				// A picked version's item is read right before its Play:
+				// check its source now, without holding this response.
+				i.startDetailWarm(r, v, detailWarm{item: key, version: versionID, release: releaseID})
+				noteVersionWarm(r, key, versionID, releaseID)
+			}
 		}
 		if d.Collection != nil || d.Playlist != nil {
 			dto, ok := i.containerDTO(d, key)
@@ -766,8 +791,14 @@ func (i *instance) browseRoutes() error {
 			dto["EnableMediaSourceDisplay"] = false
 		}
 		if !mbIsBookItem(d.Title) && (len(d.Versions) > 0 || d.Title.Type == "movie" || d.Title.Type == "episode") {
-			if sources := i.detailSources(r, v, token, d, key, releaseID); sources != nil {
-				i.completeDetailSources(r, dto, d, sources)
+			sources := i.detailSources(r, v, token, d, key, releaseID)
+			sourceDetail := d
+			if sources == nil && versionID != "" && i.protocol == "jellyfin" {
+				sources = []any{i.selectedVersionSource(r, v, d.Title, key, versionID, releaseID)}
+				sourceDetail.Tracks = nil
+			}
+			if sources != nil {
+				i.completeDetailSources(r, dto, sourceDetail, sources)
 				dto["MediaSources"] = sources
 				if i.protocol == "jellyfin" {
 					dto["EnableMediaSourceDisplay"] = len(sources) > 1
@@ -803,10 +834,21 @@ func (i *instance) browseRoutes() error {
 		}
 		i.addNamedFacets(r, v, d, dto)
 		if i.protocol == "jellyfin" {
+			var markerWarmer frontend.RemoteMarkerWarmer
+			var media frontend.MediaInfo
+			var markerVersion string
 			if rokuChapters && (d.Title.Type == "movie" || d.Title.Type == "episode") && !mbDeclaredNonVideo(d.Title) {
-				i.probeRokuChapters(r, v, d, key, versionID, dto)
+				if rokuSegmentDetail(r) && dto["IsPlaceHolder"] != true && (d.CanPlay == nil || *d.CanPlay) {
+					if warmer, ok := i.host.SkipMarkers.(frontend.RemoteMarkerWarmer); ok && warmer.CanWarmMarkers(d.Title) {
+						markerWarmer = warmer
+					}
+				}
+				media, markerVersion = i.probeRokuChapters(r, v, d, key, versionID, dto)
 			}
 			i.jellyfinItemDetailDTO(d, dto)
+			if markerWarmer != nil {
+				i.stageRokuSegments(r, v, wireID, dto, media, markerVersion, d.Title, markerWarmer)
+			}
 			if sources, ok := dto["MediaSources"].([]any); ok {
 				for _, raw := range sources {
 					delete(raw.(map[string]any), "Chapters")
@@ -1188,7 +1230,7 @@ func (i *instance) pageWithExtra(w http.ResponseWriter, r *http.Request, v *fron
 		state = map[frontend.RatingKey]frontend.WatchStatus{}
 	}
 	items := make([]any, 0, len(page.Items))
-	images := i.gridListImages(r, page.Items)
+	r = i.withLibraryCardArtwork(r, v, "")
 	i.prefetchParentArtwork(r, page.Items)
 	ratingFacts := i.pageRatingFacts(r, v, page.Items)
 	paths := i.virtualPaths(r, v, keys)
@@ -1200,9 +1242,26 @@ func (i *instance) pageWithExtra(w http.ResponseWriter, r *http.Request, v *fron
 	}
 	i.primeTitleLibraries(r, v, page.Items)
 	i.prefetchGenreItems(r, v, page.Items)
+	var rankedEditions map[frontend.RatingKey][]jellyfinEdition
+	if len(rankedRowRanks(r)) > 0 {
+		rankedEditions = make(map[frontend.RatingKey][]jellyfinEdition, len(page.Items))
+		for _, title := range page.Items {
+			if mbIsBookItem(title) {
+				continue
+			}
+			editions := i.jellyfinEditions(r, v, title)
+			rankedEditions[title.Key] = editions
+			if len(editions) > 1 {
+				// This list expands one title into several cards. Its title
+				// positions can no longer label the rendered cards.
+				r = r.WithContext(context.WithValue(r.Context(), rankedRowKey{}, map[frontend.RatingKey]int(nil)))
+			}
+		}
+	}
+	images := i.gridListImages(r, page.Items)
 	for _, title := range page.Items {
-		var editions []jellyfinEdition
-		if !mbIsBookItem(title) {
+		editions := rankedEditions[title.Key]
+		if rankedEditions == nil && !mbIsBookItem(title) {
 			editions = i.jellyfinEditions(r, v, title)
 		}
 		if len(editions) > 1 {
@@ -1217,13 +1276,14 @@ func (i *instance) pageWithExtra(w http.ResponseWriter, r *http.Request, v *fron
 				for key, value := range images[title.Key] {
 					item[key] = value
 				}
-				previewRowArtwork(r, item)
+				applyCardArtwork(r, item)
 				i.shapeJellyfinItem(r, v, item, title)
 				i.jellyfinListFacts(r, item, title)
 				i.jellyfinListFields(r, item, title)
 				i.embyListFields(r, item)
 				i.stripPlaceholderMedia(item, title)
 				i.applyListedRatings(item, ratingFacts, title.Key)
+				applyRowCounts(r, item, title)
 				items = append(items, item)
 			}
 			continue
@@ -1245,13 +1305,14 @@ func (i *instance) pageWithExtra(w http.ResponseWriter, r *http.Request, v *fron
 		for key, value := range images[title.Key] {
 			item[key] = value
 		}
-		previewRowArtwork(r, item)
+		applyCardArtwork(r, item)
 		i.shapeJellyfinItem(r, v, item, title)
 		i.jellyfinListFacts(r, item, title)
 		i.jellyfinListFields(r, item, title)
 		i.embyListFields(r, item)
 		i.stripPlaceholderMedia(item, title)
 		i.applyListedRatings(item, ratingFacts, title.Key)
+		applyRowCounts(r, item, title)
 		items = append(items, item)
 	}
 	items = append(extra, items...)
@@ -1513,6 +1574,9 @@ func (i *instance) items(w http.ResponseWriter, r *http.Request) {
 		i.writeLiveChannelItems(w, r, v)
 		return
 	}
+	if i.writeThemeItemsByID(w, r, v) {
+		return
+	}
 	if unscopedLibraryRequest(r) && i.writeLiveItemsByID(w, r, v) {
 		return
 	}
@@ -1616,6 +1680,7 @@ func (i *instance) items(w http.ResponseWriter, r *http.Request) {
 		catalogQuery := q
 		catalogQuery.Offset = max(0, q.Offset-len(live))
 		catalogQuery.Limit = max(1, q.Limit-len(extra))
+		r = withBrowseMemo(r)
 		result, e := i.searchPage(r, v, search, catalogQuery)
 		if e != nil {
 			http.Error(w, "Unavailable", 503)
@@ -1626,6 +1691,10 @@ func (i *instance) items(w http.ResponseWriter, r *http.Request) {
 			result.Page.Items = result.Page.Items[:room]
 		}
 		result.Page.Total += len(live) - len(extra)
+		// Render the search page from the same local budget as its matches.
+		// In particular, artwork admission must batch mirrored parents
+		// instead of opening each stale parent through the metadata source.
+		r = r.WithContext(i.host.Experience.NoProviderWait(r.Context()))
 		i.pageWithExtra(w, r, v, result.Page, q.Offset, 0, "", nil, extra)
 		return
 	}
@@ -1665,6 +1734,10 @@ func (i *instance) items(w http.ResponseWriter, r *http.Request) {
 		// the request stays O(1) independent of library size. The reply still
 		// reports the offset the app asked for.
 		pq := q
+		if q.Filter.Query != "" && !countOnly {
+			pq.NoTotal = !queryBool(r, "EnableTotalRecordCount", true)
+			r = withBrowseMemo(r.WithContext(i.host.Experience.NoProviderWait(r.Context())))
+		}
 		random := sortByRandom(r) && q.Limit > 0 && q.Offset == 0
 		if random {
 			probe := q
@@ -1775,7 +1848,7 @@ func (i *instance) writeItemsByID(w http.ResponseWriter, r *http.Request, v *fro
 	}
 	page.Items = i.libraryTitleFilter(r, v, facetView(r), page.Items)
 	page.Items = slices.DeleteFunc(page.Items, func(title frontend.Title) bool {
-		return title.Key.IsPluginKey() && !q.MatchesItemTypes(title)
+		return (title.Key.IsPluginKey() || title.Key.IsLocalPersonalKey()) && !q.MatchesItemTypes(title)
 	})
 	page.Total = len(page.Items)
 	i.page(w, r, v, page, 0)
@@ -1880,7 +1953,7 @@ func (i *instance) ancestors(w http.ResponseWriter, r *http.Request) {
 		i.applyListedRatings(item, ratingFacts, t.Key)
 		items = append(items, item)
 	}
-	if key.IsPluginKey() {
+	if key.IsPluginKey() || key.IsLocalPersonalKey() {
 		// Experience exposes the hierarchy root first. A root item has no
 		// title ancestors, so read its own library ID without expanding it.
 		var libraryID frontend.LibraryID
@@ -2069,6 +2142,10 @@ func (i *instance) episodes(w http.ResponseWriter, r *http.Request) {
 		requested = season.Key
 		q.Season = &season.Season
 		key = parentShowKey(*season)
+	}
+	if page, ok := i.watchOrderEpisodePage(r, v, key, q); ok {
+		i.pageWithVersion(w, r, v, page, q.Offset, q.StartAt, version)
+		return
 	}
 	page, err := i.host.Experience.Children(frontend.WithColdDetail(r.Context(), requested), v, device(r), key, q)
 	if err != nil {

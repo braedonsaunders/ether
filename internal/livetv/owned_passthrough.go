@@ -586,7 +586,11 @@ func (p *passthroughProducer) run(ctx context.Context) {
 		if !isSegErr {
 			p.noteLoginFailure(p.login, err)
 		}
-		hard := !isSegErr && isHardProviderError(err) || errors.Is(err, errOriginEnded) || errors.Is(err, errMasterSource)
+		terminal := !isSegErr && isHardProviderError(err) || errors.Is(err, errOriginEnded)
+		if terminal {
+			p.tl.noteInputFailure()
+		}
+		hard := terminal || errors.Is(err, errMasterSource)
 		if err != nil || stale >= td/2 {
 			select {
 			case choice := <-p.suggest:

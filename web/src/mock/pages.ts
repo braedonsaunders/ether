@@ -313,6 +313,24 @@ function builtinSources(): Omit<PageSource, "available" | "used" | "libraries">[
       look: { numbered: true },
     },
     {
+      kind: "something-different",
+      title: t("Something Different"),
+      description: t("Well-rated titles outside the viewer’s usual genres."),
+      group: "foryou",
+      personal: true,
+      needs: ["taste"],
+      look: {},
+    },
+    {
+      kind: "fans-also-loved",
+      title: t("Fans of What You Watch Also Loved"),
+      description: t("Titles popular with people who enjoyed the same titles as this viewer."),
+      group: "foryou",
+      personal: true,
+      needs: ["taste"],
+      look: {},
+    },
+    {
       kind: "hidden-gems",
       title: "Hidden gems",
       description: "Little-known titles that fit their taste",
@@ -889,6 +907,10 @@ export function createPagesMock(deps: Deps) {
         );
       return {
         ...s,
+        split:
+          !["continue", "up-next", "picked-by-ether", "collection-cards", "live-now"].includes(
+            s.kind,
+          ) && !s.kind.startsWith("surface:"),
         description: scopedDescriptions[s.kind]?.[lib?.mediaType ?? ""] ?? s.description,
         collectionId: builtIn?.id,
         available,
@@ -1179,7 +1201,7 @@ export function createPagesMock(deps: Deps) {
           mode: pl.mode as never,
           why: "",
           note:
-            !info?.personal && !r.look.keepWhole && ghosts.length > 1
+            !info?.personal && r.look.skipRepeats && ghosts.length > 1
               ? "2 skipped (shown above)"
               : undefined,
           look: r.look,
@@ -1198,7 +1220,10 @@ export function createPagesMock(deps: Deps) {
             numbered: r.look.numbered ?? info?.look.numbered ?? undefined,
             surface: surface ? { plugin: "Sports", surface: "sports.tonight" } : undefined,
           },
-          title: seasonalTitle ?? titleFor(r, libName, key),
+          title:
+            seasonalTitle && !r.name
+              ? [seasonalTitle, libName].filter(Boolean).join(" ")
+              : titleFor(r, libName, key),
           kind: r.source.kind,
           items: surface
             ? []
@@ -1265,7 +1290,7 @@ export function createPagesMock(deps: Deps) {
       if (!collection) continue;
       const key = JSON.stringify([collection, row.library]);
       const duplicateOf = seenCollections.get(key);
-      if (duplicateOf && !row.look.keepWhole) {
+      if (duplicateOf && row.look.skipRepeats) {
         row.skippedTitles = duplicateOf.items?.map((item) => ({
           ratingKey: item.key,
           title: item.title,

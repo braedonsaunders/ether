@@ -29,6 +29,7 @@ func (s *Session) servePlaylist(w http.ResponseWriter, r *http.Request, growing 
 		s.ServeManifest(w, r)
 		return
 	}
+	started := time.Now()
 	s.TouchPlaylist()
 	if err := s.awaitLiveTarget(r.Context(), 0); err != nil {
 		message := "live playlist unavailable"
@@ -65,6 +66,9 @@ func (s *Session) servePlaylist(w http.ResponseWriter, r *http.Request, growing 
 		body = bytes.ReplaceAll(body, []byte("#EXT-X-PLAYLIST-TYPE:VOD\n"), nil)
 		body = bytes.ReplaceAll(body, []byte("#EXT-X-INDEPENDENT-SEGMENTS\n"), nil)
 		body = bytes.Replace(body, []byte("#EXT-X-MEDIA-SEQUENCE:"), []byte("#EXT-X-ALLOW-CACHE:NO\n#EXT-X-MEDIA-SEQUENCE:"), 1)
+	}
+	if r.Method == http.MethodGet {
+		s.noteStartupManifestLocked("hls", started, len(body))
 	}
 	s.mu.Unlock()
 	w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
@@ -347,13 +351,33 @@ func (s *Session) runPlanLocked(seg int) runPlan {
 	// mid-playlist (the switch would need a discontinuity the player does
 	// not have); they ramp when Plex restarts the session at the seek
 	// offset, which is the usual seek path.
-	if s.seekRampSeg == seg && s.adapt.FastStart && rp.mode == ModeTranscode && !rp.fastStart {
+	//
+	// An encoder without a fast-start setting (VA-API, QSV) would encode the
+	// ramp with the steady arguments and then restart at its end: one more
+	// device init, input open and seek a few seconds after every seek.
+	if s.seekRampSeg == seg && s.adapt.FastStart && rp.mode == ModeTranscode && !rp.fastStart && s.fastStartChangesLocked(rp.decision) {
 		rp.fastStart = true
 		if end := seg + s.adapt.RampSegs; rp.planEnd < 0 || end < rp.planEnd {
 			rp.planEnd = end
 		}
 	}
 	return rp
+}
+
+// fastStartChangesLocked reports whether a run of decision d would encode
+// with different arguments under FastStart, on this session's current
+// accelerator (CPU after a hardware fallback).
+func (s *Session) fastStartChangesLocked(d core.Decision) bool {
+	if s.m == nil {
+		return true
+	}
+	hw := s.hardware()
+	accel := hw.hw
+	if s.forceCPU {
+		accel = core.HWAccel{Name: AccelNone}
+	}
+	encoder, _ := (runSpec{Info: s.info, Decision: d, Accel: accel, Features: s.featuresForLocked(hw)}).videoEncoder()
+	return fastStartChangesEncoder(encoder)
 }
 
 // trackDecisionLocked is the steady decision of track t: an HLS rung's

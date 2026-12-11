@@ -3,17 +3,130 @@ package transcode
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 )
+
+func TestPreviewDecoderUsesDetectedDevice(t *testing.T) {
+	feat := features{
+		hwaccels: map[string]bool{"vaapi": true, "qsv": true, "d3d11va": true, "cuda": true},
+		filters:  map[string]bool{"hwdownload": true},
+	}
+	video := &core.StreamInfo{PixelFormat: "yuv420p10le"}
+	for _, tc := range []struct {
+		name, os, route, download string
+		hardware                  core.HWAccel
+		want                      string
+	}{
+		{name: "VAAPI render node", os: "linux", hardware: core.HWAccel{Name: AccelVAAPI, Device: "/dev/dri/renderD129"}, want: "/dev/dri/renderD129"},
+		{name: "Linux Quick Sync", os: "linux", hardware: core.HWAccel{Name: AccelQSV, Device: "/dev/dri/renderD129"}, want: "qsv=preview:hw,child_device_type=vaapi,child_device=/dev/dri/renderD129", download: "hwdownload,format=p010le"},
+		{name: "Windows Intel", os: "windows", hardware: core.HWAccel{Name: AccelQSV}, want: intelD3D11Device},
+		{name: "Windows proven QSV", os: "windows", route: "qsv", hardware: core.HWAccel{Name: AccelQSV}, want: "-hwaccel_output_format", download: "hwdownload,format=p010le"},
+		{name: "NVDEC", os: "linux", hardware: core.HWAccel{Name: AccelNVENC}, want: "cuda"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			decoder := previewDecoderFor(tc.hardware, feat, tc.route, video, tc.os)
+			if !slices.Contains(decoder.init, tc.want) && !slices.Contains(decoder.input, tc.want) || decoder.download != tc.download {
+				t.Fatalf("preview was configured with %+v", decoder)
+			}
+		})
+	}
+}
+
+func TestSeekPreviewUsesBoundedHTTPRanges(t *testing.T) {
+	e := newRealEnv(t)
+	help, err := exec.Command(e.ffmpeg, "-hide_banner", "-h", "protocol=http").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(help), "-initial_request_size") || !strings.Contains(string(help), "-request_size") {
+		t.Skip("ffmpeg has no bounded HTTP request options")
+	}
+	e.genAt(t, "320x240", "preview.mp4", 10, "-c:v", "libx264", "-g", "24", "-c:a", "aac")
+	files := http.FileServer(http.Dir(e.dir))
+	var requested atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var start, end int64
+		if n, _ := fmt.Sscanf(r.Header.Get("Range"), "bytes=%d-%d", &start, &end); n != 2 || end < start || end-start >= 256<<10 {
+			http.Error(w, "preview requires a bounded range", http.StatusRequestedRangeNotSatisfiable)
+			return
+		}
+		requested.Add(end - start + 1)
+		files.ServeHTTP(w, r)
+	}))
+	defer server.Close()
+
+	thumbs := NewThumbnails(ThumbOptions{
+		FFmpeg: e.ffmpeg, OnDemand: true, Logger: testLogger(t),
+		PreviewInput: func(_ context.Context, input string) (string, func(), error) {
+			return input, func() {}, nil
+		},
+	})
+	defer func() { _ = thumbs.Close() }()
+	src := core.TrickplaySource{InputURL: server.URL + "/preview.mp4", Info: core.MediaInfo{Duration: 10 * time.Second}}
+	for _, at := range []time.Duration{0, 7 * time.Second} {
+		jpegs, err := thumbs.extractPreviews(t.Context(), src, []time.Duration{at})
+		if err != nil || len(jpegs) != 1 || !IsJPEG(jpegs[0]) {
+			t.Fatalf("preview at %v produced no JPEG: %v", at, err)
+		}
+	}
+	path := filepath.Join(e.dir, "preview.mp4")
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	stat, err := f.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := ProbeSource(t.Context(), f, stat.Size())
+	if err != nil {
+		t.Fatal(err)
+	}
+	packets, err := probeVideoPackets(e.ffprobe, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var targets []time.Duration
+	var want int64
+	for _, packet := range packets {
+		if packet.key && len(targets) < 3 {
+			info.Keyframes = append(info.Keyframes, core.KeyframePoint{Offset: packet.pos, Time: packet.pts, SampleSize: packet.size})
+			targets = append(targets, packet.pts)
+			want += int64(packet.size)
+		}
+	}
+	targets = append(targets, targets[0]) // Two slots sharing a keyframe read it only once.
+	info.KeyframesSource = core.KeyframeIndexMP4STSS
+	src.Info = *info
+	requested.Store(0)
+	jpegs, err := thumbs.extractPreviews(t.Context(), src, targets)
+	if err != nil || len(jpegs) != len(targets) {
+		t.Fatalf("indexed packet previews: %d JPEGs: %v", len(jpegs), err)
+	}
+	if got := requested.Load(); got != want {
+		t.Fatalf("indexed previews fetched %d bytes, want just the %d sync sample bytes", got, want)
+	}
+	for i, frame := range jpegs {
+		if !IsJPEG(frame) {
+			t.Fatalf("indexed preview %d is missing", i)
+		}
+	}
+}
 
 // previewCopyRunner runs commands for real and, after the keyframe copy,
 // hashes the first video packet of each copied clip before extractPreviews
@@ -50,11 +163,13 @@ type probedPacket struct {
 	pts  time.Duration
 	key  bool
 	hash string
+	pos  int64
+	size uint32
 }
 
 func probeVideoPackets(ffprobe, path string) ([]probedPacket, error) {
 	out, err := exec.Command(ffprobe, "-v", "error", "-select_streams", "v:0", "-show_data_hash", "MD5",
-		"-show_entries", "packet=pts_time,flags,data_hash", "-of", "json", path).Output()
+		"-show_entries", "packet=pts_time,flags,data_hash,pos,size", "-of", "json", path).Output()
 	if err != nil {
 		return nil, err
 	}
@@ -63,6 +178,8 @@ func probeVideoPackets(ffprobe, path string) ([]probedPacket, error) {
 			PTS   string `json:"pts_time"`
 			Flags string `json:"flags"`
 			Hash  string `json:"data_hash"`
+			Pos   string `json:"pos"`
+			Size  string `json:"size"`
 		} `json:"packets"`
 	}
 	if err := json.Unmarshal(out, &doc); err != nil {
@@ -71,7 +188,9 @@ func probeVideoPackets(ffprobe, path string) ([]probedPacket, error) {
 	var packets []probedPacket
 	for _, p := range doc.Packets {
 		seconds, _ := strconv.ParseFloat(p.PTS, 64)
-		packets = append(packets, probedPacket{pts: time.Duration(seconds * float64(time.Second)), key: strings.HasPrefix(p.Flags, "K"), hash: p.Hash})
+		pos, _ := strconv.ParseInt(p.Pos, 10, 64)
+		size, _ := strconv.ParseUint(p.Size, 10, 32)
+		packets = append(packets, probedPacket{pts: time.Duration(seconds * float64(time.Second)), key: strings.HasPrefix(p.Flags, "K"), hash: p.Hash, pos: pos, size: uint32(size)})
 	}
 	return packets, nil
 }

@@ -279,6 +279,9 @@ func (i *instance) shapeJellyfinItem(r *http.Request, viewer *frontend.Viewer, i
 				i.completeFileSource(r, raw.(map[string]any), title, path)
 			}
 		}
+		if i.protocol == "emby" {
+			i.embyInfuseListFile(r, item, title)
+		}
 		return
 	}
 	setMissing(item, "ChannelId", nil)
@@ -572,7 +575,7 @@ func (i *instance) writeBoxSets(w http.ResponseWriter, r *http.Request, viewer *
 		jsonReply(w, i.queryResult([]any{}, 0, q.Offset))
 		return
 	}
-	page, err := i.host.Experience.Collections(r.Context(), viewer, device(r), frontend.CollectionQuery{ViewID: collectionView(r), IndexedOnly: collectionView(r) != "", Query: q.Filter.Query, Offset: q.Offset, Limit: q.Limit})
+	page, err := i.host.Experience.Collections(r.Context(), viewer, device(r), frontend.CollectionQuery{ViewID: collectionView(r), IndexedOnly: collectionView(r) != "", Query: q.Filter.Query, Offset: q.Offset, Limit: q.Limit, Order: boxSetOrder(r)})
 	if errors.Is(err, frontend.ErrNotAvailable) || errors.Is(err, frontend.ErrNotFound) {
 		jsonReply(w, i.queryResult([]any{}, 0, q.Offset))
 		return
@@ -603,7 +606,7 @@ func (i *instance) boxSetDTO(collection frontend.Collection) map[string]any {
 	name := collection.Title
 	item := map[string]any{
 		"Id": id, "Name": name, "Type": "BoxSet", "IsFolder": true, "ChildCount": collection.ChildCount,
-		"Overview": collection.Summary, "ServerId": i.info.ID, "SortName": name, "CanDelete": false, "CanDownload": false,
+		"Overview": collection.Summary, "ServerId": i.info.ID, "SortName": collection.EffectiveSortTitle(), "CanDelete": false, "CanDownload": false,
 		"LocationType": "FileSystem", "ProviderIds": map[string]string{},
 	}
 	if i.protocol == "jellyfin" {
@@ -816,7 +819,7 @@ func attachParentIdentity(m map[string]any, t frontend.Title) {
 	if seasonKey == 0 && t.Type == frontend.TypeEpisode {
 		seasonKey = t.Key.Parent()
 	}
-	if show == 0 && t.MBItemType == "Video" && t.ParentKey != 0 {
+	if show == 0 && (t.MBItemType == "Video" || t.MBItemType == "MusicVideo") && t.ParentKey != 0 {
 		m["ParentId"] = ids.RatingKeyGUID(t.ParentKey)
 		if t.ItemIndex > 0 {
 			m["IndexNumber"] = t.ItemIndex

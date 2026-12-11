@@ -146,10 +146,26 @@ func StereoLayout(r core.Release, filename string, media core.MediaInfo) string 
 	return layout
 }
 
+// EffectiveThreeDMode resolves a profile's 3D mode for a client. An unset mode
+// behaves as ThreeDPrefer on Meta Quest headsets and ThreeDOff elsewhere; an
+// explicit ThreeDOff disables automatic 3D everywhere, including Meta Quest.
+func EffectiveThreeDMode(mode string, caps core.ClientCaps) string {
+	switch mode {
+	case core.ThreeDOff, core.ThreeDPrefer, core.ThreeDRequire:
+		return mode
+	default:
+		if clientreg.MetaQuest(caps) {
+			return core.ThreeDPrefer
+		}
+		return core.ThreeDOff
+	}
+}
+
 // AutoStereo determines which 3D layouts a profile can pick automatically.
 func AutoStereo(layout string, mode string, caps core.ClientCaps) bool {
+	effective := EffectiveThreeDMode(mode, caps)
 	if !IsStereo(layout) || caps.BroadcastBitrateKbps > 0 || caps.Download ||
-		(mode != core.ThreeDPrefer && mode != core.ThreeDRequire) {
+		(effective != core.ThreeDPrefer && effective != core.ThreeDRequire) {
 		return false
 	}
 	if clientreg.MetaQuest(caps) {

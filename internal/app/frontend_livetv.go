@@ -143,6 +143,11 @@ func (s surfaceLiveTV) channels(ctx context.Context, viewer *core.Viewer, ids []
 		}
 		out = append(out, row)
 	}
+	if ids == nil && (s.surface == "m3u" || s.surface == "xtream") {
+		if err := s.app.livetv.OrderIPTVChannels(ctx, out, channels); err != nil {
+			return nil, err
+		}
+	}
 	return out, nil
 }
 
@@ -297,44 +302,49 @@ func (s surfaceLiveTV) guidePage(ctx context.Context, v *core.Viewer, pageQuery 
 	out := make([]frontend.LiveProgramme, 0, len(selectedPage))
 	imageCache := make(map[core.RatingKey][]frontend.Image)
 	for _, p := range selectedPage {
-		item := frontend.LiveProgramme{ArchiveDays: allowed[p.ChannelID], ID: p.ID, ChannelID: p.ChannelID, Start: p.Start, End: p.End, Item: p.Item.Key, Title: p.Item.Title, Summary: p.Item.Summary, Rating: p.Item.Rating, ShowTitle: p.Item.ShowTitle, EpisodeTitle: p.Item.EpisodeTitle, Season: p.Item.Season, Episode: p.Item.Episode, Genres: p.Item.Genres}
-		if s.programmeArtwork != nil {
-			item.Images = s.programmeArtwork(viewer, p)
-		}
-		if p.Item.Key != 0 && s.app.catalog != nil {
-			if title, e := s.app.catalog.Get(ctx, p.Item.Key); e == nil {
-				if item.ShowTitle == "" {
-					item.ShowTitle = title.ShowTitle
-				}
-				if item.EpisodeTitle == "" && title.Type == core.TypeEpisode {
-					item.EpisodeTitle = title.Title
-				}
-				if item.Season == 0 {
-					item.Season = title.Season
-				}
-				if item.Episode == 0 {
-					item.Episode = title.Episode
-				}
-				if len(item.Genres) == 0 {
-					item.Genres = title.Genres
-				}
-			}
-			if s.artwork != nil && len(item.Images) == 0 {
-				images, found := imageCache[p.Item.Key]
-				if !found {
-					var complete bool
-					images, complete, _ = s.artwork.List(ctx, frontend.ArtworkRequest{Viewer: viewer, Device: q.Device, Item: p.Item.Key})
-					if !complete {
-						images = nil
-					}
-					imageCache[p.Item.Key] = images
-				}
-				item.Images = images
-			}
-		}
+		item := s.liveProgramme(ctx, viewer, q.Device, p, allowed[p.ChannelID], imageCache)
 		out = append(out, item)
 	}
 	return frontend.LiveGuidePage{Items: out, Snapshot: snapshot, More: more}, nil
+}
+
+func (s surfaceLiveTV) liveProgramme(ctx context.Context, viewer *core.Viewer, device frontend.Device, p livetv.Programme, archiveDays int, imageCache map[core.RatingKey][]frontend.Image) frontend.LiveProgramme {
+	item := frontend.LiveProgramme{ArchiveDays: archiveDays, ID: p.ID, ChannelID: p.ChannelID, Start: p.Start, End: p.End, Item: p.Item.Key, MediaType: p.Item.MediaType, Title: p.Item.Title, Summary: p.Item.Summary, Rating: p.Item.Rating, ShowTitle: p.Item.ShowTitle, EpisodeTitle: p.Item.EpisodeTitle, Season: p.Item.Season, Episode: p.Item.Episode, Genres: p.Item.Genres}
+	if s.programmeArtwork != nil {
+		item.Images = s.programmeArtwork(viewer, p)
+	}
+	if p.Item.Key != 0 && s.app.catalog != nil {
+		if title, e := s.app.catalog.Get(ctx, p.Item.Key); e == nil {
+			if item.ShowTitle == "" {
+				item.ShowTitle = title.ShowTitle
+			}
+			if item.EpisodeTitle == "" && title.Type == core.TypeEpisode {
+				item.EpisodeTitle = title.Title
+			}
+			if item.Season == 0 {
+				item.Season = title.Season
+			}
+			if item.Episode == 0 {
+				item.Episode = title.Episode
+			}
+			if len(item.Genres) == 0 {
+				item.Genres = title.Genres
+			}
+		}
+		if s.artwork != nil && len(item.Images) == 0 {
+			images, found := imageCache[p.Item.Key]
+			if !found {
+				var complete bool
+				images, complete, _ = s.artwork.List(ctx, frontend.ArtworkRequest{Viewer: viewer, Device: device, Item: p.Item.Key})
+				if !complete {
+					images = nil
+				}
+				imageCache[p.Item.Key] = images
+			}
+			item.Images = images
+		}
+	}
+	return item
 }
 
 func (s surfaceLiveTV) GuideWindowBatch(ctx context.Context, v *core.Viewer, q frontend.LiveGuideWindowQuery) (frontend.LiveGuideWindow, error) {
@@ -570,25 +580,24 @@ func (s surfaceLiveTV) ResolveProgrammeGUID(ctx context.Context, v *core.Viewer,
 	if err != nil {
 		return frontend.LiveProgramme{}, err
 	}
-	rows, err := s.Guide(ctx, v, q)
+	ctx = s.withApp(ctx)
+	viewer, err := s.viewer(ctx, v)
 	if err != nil {
 		return frontend.LiveProgramme{}, err
 	}
-	var found *frontend.LiveProgramme
-	for _, row := range rows {
-		id, _ := ids.StringGUID(ids.Programme, row.ID)
-		if strings.EqualFold(id, normalized) {
-			if found != nil {
-				return frontend.LiveProgramme{}, core.ErrUnauthorized
-			}
-			copy := row
-			found = &copy
-		}
+	if !q.Until.After(q.From) {
+		return frontend.LiveProgramme{}, errLiveQuery
 	}
-	if found == nil {
-		return frontend.LiveProgramme{}, core.ErrNotFound
+	s.app.livetv.NoteClientActivity()
+	p, err := s.app.livetv.ProgrammeByGUID(ctx, viewer, normalized, q.From, q.Until, q.Channels)
+	if err != nil {
+		return frontend.LiveProgramme{}, err
 	}
-	return *found, nil
+	channel, err := s.app.livetv.Channel(ctx, p.ChannelID)
+	if err != nil {
+		return frontend.LiveProgramme{}, err
+	}
+	return s.liveProgramme(ctx, viewer, q.Device, p, channel.ArchiveDays(), make(map[core.RatingKey][]frontend.Image)), nil
 }
 
 func (s surfaceLiveTV) VisibleTo(ctx context.Context, u *frontend.User) bool {

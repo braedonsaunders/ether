@@ -17,7 +17,7 @@ import (
 // (docs/quality-ranking.md):
 //
 //	gates       Only-play fallback tier, accepted audio language, fits the connection
-//	standard    quality position, viewer subtitle priority, revision, custom format score, preferred
+//	standard    quality position, revision, custom format score, preferred
 //	            protocol, soft source-delivery hint, indexer priority, seeders
 //	            and peers (torrents) or age (Usenet), size
 //	tie-breaks  played fine recently, indexer reliability, a single episode
@@ -49,10 +49,19 @@ type rankKeys struct {
 	hasAge      bool
 	size        float64 // size in 200 MB steps
 	reliability float64 // learned indexer grab success
+	chapters    int
 }
 
 // compareCandidates reports whether a ranks before b.
 func compareCandidates(a, b candidate) bool {
+	return compareCandidateRanks(a, b, false)
+}
+
+func compareCandidatesWithChapters(a, b candidate) bool {
+	return compareCandidateRanks(a, b, true)
+}
+
+func compareCandidateRanks(a, b candidate, chapterTiebreak bool) bool {
 	// Shared names never outrank evidence identifying the requested show.
 	if a.identityWeak != b.identityWeak {
 		return !a.identityWeak
@@ -113,6 +122,11 @@ func compareCandidates(a, b candidate) bool {
 	if a.seasonEvidence != b.seasonEvidence {
 		return a.seasonEvidence
 	}
+	// Stereoscopic 3D leads when the profile and client prefer or require it;
+	// non-preferred stereo still yields to 2D in the same quality tier.
+	if a.preferredStereo != b.preferredStereo {
+		return a.preferredStereo
+	}
 	// Radarr/Sonarr.
 	if x.position != y.position {
 		return x.position > y.position
@@ -120,9 +134,6 @@ func compareCandidates(a, b candidate) bool {
 	aStereo, bStereo := releaseparse.IsStereo(a.rel.Info.Stereo3D), releaseparse.IsStereo(b.rel.Info.Stereo3D)
 	if aStereo != bStereo {
 		return !aStereo
-	}
-	if a.subtitlePriority != b.subtitlePriority {
-		return a.subtitlePriority
 	}
 	if x.revision != y.revision {
 		return x.revision > y.revision
@@ -170,7 +181,10 @@ func compareCandidates(a, b candidate) bool {
 	}
 	// With nothing else to tell them apart, the single-episode release
 	// goes first: it is the episode's own file, not a season to open.
-	return !x.pack && y.pack
+	if x.pack != y.pack {
+		return !x.pack
+	}
+	return chapterTiebreak && x.chapters > y.chapters
 }
 
 // rankContext is what the keys read besides the release.
@@ -272,6 +286,10 @@ func keysFor(rel core.Release, starved bool, rc rankContext) rankKeys {
 	}
 	if rc.addonOrder[rel.IndexerID] {
 		k.addonOrder = rel.SourceOrder
+	}
+	if score := rc.profile.CustomFormatScores[core.FormatChapters]; score != 0 &&
+		k.addonOrder == 0 && info.Source == core.SourceWEBDL && releaseparse.HasStreamingServiceTag(rel.Name, info.Group) {
+		k.chapters = score
 	}
 	k.position = core.QualityPosition(rc.profile.QualityOrder, info, k.height)
 	if rc.preferRevision {
@@ -396,24 +414,22 @@ func prioritizeOwnerTracks(cands []candidate) {
 	})
 }
 
-func samePreferenceTier(a, b candidate) bool {
-	return sameProfilePreferenceTier(a, b) && a.subtitlePriority == b.subtitlePriority
-}
-
 // weakerPlaybackPreference reports when playback history would undo a local
-// file or track preference. Subtitle priority applies within the same quality group.
+// file or audio track preference.
 func weakerPlaybackPreference(played, lead candidate) bool {
 	if lead.localFirst && !played.localFirst {
+		return true
+	}
+	if lead.preferredStereo && !played.preferredStereo {
 		return true
 	}
 	if played.trackPreference != lead.trackPreference {
 		return played.trackPreference < lead.trackPreference
 	}
-	return played.keys.position == lead.keys.position && sameProfilePreferenceTier(played, lead) &&
-		lead.subtitlePriority && !played.subtitlePriority
+	return cachedUsenetPrecedes(lead, played)
 }
 
-func sameProfilePreferenceTier(a, b candidate) bool {
-	return a.audioEvidence == b.audioEvidence && a.seasonEvidence == b.seasonEvidence && a.rangeFit == b.rangeFit && a.videoPenalty == b.videoPenalty && a.audioPenalty == b.audioPenalty && a.trackPreference == b.trackPreference && a.audioUnverified == b.audioUnverified && a.localFirst == b.localFirst && a.belowScore == b.belowScore && a.fallback == b.fallback &&
+func samePreferenceTier(a, b candidate) bool {
+	return a.preferredStereo == b.preferredStereo && a.audioEvidence == b.audioEvidence && a.seasonEvidence == b.seasonEvidence && a.rangeFit == b.rangeFit && a.videoPenalty == b.videoPenalty && a.audioPenalty == b.audioPenalty && a.trackPreference == b.trackPreference && a.audioUnverified == b.audioUnverified && a.localFirst == b.localFirst && a.belowScore == b.belowScore && a.fallback == b.fallback &&
 		(!a.belowScore || a.counted == b.counted) && (!a.fallback || a.keys.height == b.keys.height)
 }

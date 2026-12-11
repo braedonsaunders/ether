@@ -43,6 +43,7 @@ Full contract: [llms-full.txt](/ether/plugins/reference/llms-full.txt)
 - [Source discovery](/ether/plugins/reference/host-sources)
 - [Library blob cache](/ether/plugins/reference/host-cache)
 - [Frontend stream tickets & visibility](/ether/plugins/reference/host-frontend)
+- [Frontend pairing sign-in](/ether/plugins/reference/host-frontend-pairing)
 - [Storage & folders](/ether/plugins/reference/host-folders)
 - [Language model (AI)](/ether/plugins/reference/host-ai)
 - [Media container probing](/ether/plugins/reference/host-media)
@@ -72,6 +73,11 @@ explicitly configured job; page results and bound work so playback comes first.
 The schema and generated reference are authoritative. Do not invent APIs from
 method names. Open `/ether/plugins/reference/getting-started` in your server,
 then search for the exact symbol. [Reference maintenance](../docs/plugin-developer-reference.md).
+
+For a service declared in `ether.contributes.integrations`, choose
+`catalog` for a catalogue, `enrichment` for metadata, or `source` for
+playable media. Playback source cards appear under Integrations → Library
+sources. Use the plugin's normal playback handlers to provide the media.
 
 ## Files
 
@@ -169,6 +175,16 @@ store it with `ether.secret.set(name, value, ttlSec?)` (or `SecretWriteHost` /
 playable source headers and `http.hash`. Owner-configured settings secrets can never
 be overwritten or deleted by a plugin.
 
+For a signed-in HTTPS share, return a `range` source with
+`httpBasicAuth: {addressSetting, usernameSetting, passwordSecret}`. These are
+setting names. Declare the password as a secret and request the share's network
+permission. Ether opens files and follows redirects within the configured
+HTTPS origin and folder. Pair a setting named `<prefix>Address` with an integer setting
+named `<prefix>Connections` (1–6, default 2) so metadata, probes and playback
+share one allowance from the first request. For other setting names, put
+`shareConnectionsSetting` on the address field with the connection setting's
+key. See [playable sources](../docs/plugin-kinds.md).
+
 ## Capability → routes → host services
 
 | Capability | Plugin surface | Host services commonly needed |
@@ -180,7 +196,7 @@ be overwritten or deleted by a plugin.
 | stream_source / debrid_provider | Stremio stream; lazy open (`GET /ether/open/{id}`) / debrid routes; opt-in category search (`source.search` → `GET /ether/search`, `GET /ether/files/{id}`) | HTTPFetch, SecretGet |
 | debrid_cache_hints | `POST /ether/debrid/hints` on a viewer's Play: which listed torrents a debrid service holds ([plugin-debrid.md](../docs/plugin-debrid.md)) | HTTPFetch, SecretGet, KV |
 | debrid_cache_hints_search | the same route when a title's search results are gathered (up to 100 public torrents, deadline in `X-Ether-Deadline`); valid on its own, never asked at Play, also beside debrid_cache_hints | HTTPFetch, SecretGet, KV |
-| metadata | `/meta/{type}/{id}.json`, contributes.metadata | HTTPFetch, CatalogGet |
+| metadata | `contributes.metadata`: `POST /ether/metadata/resolve` (or Stremio `/meta/{type}/{id}.json`); opt-in full library "Details from" source (`source: true`) answering `POST /ether/metadata/{lookup,find,search,seasons,episodes,episode-orders,images,person,lists}` | HTTPFetch, SecretGet, KV, CatalogGet |
 | notify / events | notify send/test; event subscribe (`POST /ether/event`) + custom `events.publish` | HTTPFetch, SecretGet, KV, PublishEvent (`ether.events.publish`) |
 | flow_actions | `contributes.flowActions` + `POST /ether/v1/flow-actions/{key}` (with `X-Ether-Idempotency-Key`) | KV (idempotency deduplication), HTTPFetch, PublishEvent |
 | ui / tools | ViewSpec page/action or declared tool | Settings, KV; grant only data the action needs |
@@ -394,6 +410,40 @@ With `kind_resolver` and `permissions.sources: "search"` (or `"acquire"`, plus
   budgets); once spent, Ether returns `rate_limited` (HTTP 429) with
   `retryAfterSec`, `retryAt`, and `Retry-After`.
 
+## Metadata sources (`Details from`)
+
+A `metadata` plugin without `source: true` resolves individual foreign items for list/collection hydration via `POST /ether/metadata/resolve` (`{id, type, ids?, title?, year?}` → `{title}`).
+
+To let owners pick your plugin in a catalogue or collection library's **Details from** selector alongside TMDB and TheTVDB, opt in on `ether.contributes.metadata` (native plugins only, not `ether.stremio` add-ons):
+
+```json
+{
+  "metadata": {
+    "types": ["movie", "show"],
+    "source": true,
+    "episodeOrders": ["aired", "dvd", "absolute", "group:*"],
+    "people": true,
+    "images": true,
+    "search": true,
+    "lists": true
+  }
+}
+```
+
+Ether registers enabled source plugins in `core.MetadataSources` as `plugin:<pluginId>` and lists them in `GET /api/metadata/sources` using the plugin's display name and declared `types`. Every route is a `POST` under `/ether/metadata/*` (10 s / 100,000-unit viewer-path budget; `ai.complete` and `media.probe` stay refused on viewer metadata paths):
+
+- `POST /ether/metadata/lookup` (`metadataLookup` / `Routes.MetadataLookup`): `{id, type, source, refresh?}` → `{title}` (`MetadataTitle`, supporting ISO `"YYYY-MM-DD"` dates and `runtimeMinutes`) or HTTP `404`.
+- `POST /ether/metadata/find` (`metadataFind` / `Routes.MetadataFind`): `{ids: {tmdb?, imdb?, tvdb?}, type}` → `{refs: [{id, type, source?}]}` mapping external IDs into your provider IDs.
+- `POST /ether/metadata/search` (`search: true`): `{title, year?, type, language?}` → `{hits: [{ref, ids?, title, year?, released?, summary?, posterPath?}]}`.
+- `POST /ether/metadata/seasons` (`"show"` in `types`): `{ref, order: {source, kind}, refresh?}` → `{seasons: [{ref, season, title?, summary?, posterPath?, airDate?, episodeCount}]}`.
+- `POST /ether/metadata/episodes` (`"show"` in `types`): `{ref, order: {source, kind}, season, refresh?}` → `{episodes: [{ref, ids?, aired?, season, episode, absolute?, airDate?, title?, summary?, stillPath?, runtimeMinutes?}]}`.
+- `POST /ether/metadata/episode-orders` (optional when `"group:*"` is in `episodeOrders`): `{ref}` → `{orders: [{kind: "group:<id>", label}]}`.
+- `POST /ether/metadata/images` (`images: true`): `{id, type?, source}` → `{artwork: {posters?, backdrops?, logos?, stills?}}`.
+- `POST /ether/metadata/person` (`people: true`): `{id, type?, source}` → `{person}` or HTTP `404`.
+- `POST /ether/metadata/lists` (`lists: true`): `{kind: "trending" | "popular" | "new", type, page}` → `{hits}`.
+
+When a plugin metadata source is disabled, rate-limited, or fails, Ether falls back gracefully to cached title details or the next configured compatible metadata source.
+
 ## Poster badges
 
 A plugin with capability `poster_badges` declares up to 4 badge sets in
@@ -445,7 +495,7 @@ than billed as guest wall time):
 
 | Route group | Effective deadline | Effective unit budget |
 |---|---|---|
-| `/stream/*`, `/ether/open*` | 3 s (20 s for Stremio add-ons) | 30,000 units (200,000 for Stremio) |
+| `/stream/*`, `/ether/open*` | 3 s (60 s for Stremio add-on `/stream/*`) | 30,000 units (600,000 for Stremio `/stream/*`) |
 | `/ether/search`, `/ether/files/*` (source category search) | 10 s | 100,000 units |
 | `/subtitles/*`, `/ether/subtitles/*` | 5 s (10 s for Stremio add-ons) | 50,000 units (100,000 for Stremio) |
 | `/ether/v1/kinds/*/resolve` | 12 s | 120,000 units |
@@ -626,6 +676,26 @@ Edit `settings.schema.json`, `contributes.setup.steps`, and `/ether/v1/setup/…
 together. Required setup gates library sync until passed or owner-skipped. Use
 field-keyed validation errors, never secrets in test responses. The generated
 integration template also demonstrates `$ref` settings with translated labels.
+
+Use `title` and one short `body` paragraph (with optional inline links), rather
+than a wizard introduction or closing message. `fieldHelp` adds help for named
+fields. `testLabel`, `continueLabel`, `skipLabel`, `actionLabel`, and `linkLabel`
+can replace the console defaults. Use `$t:key` for translated copy. Older
+`label` and `hint` still work. Set `optional: true` for a step that must not gate
+the plugin.
+
+- `grant: "folders"` shows the folder picker; declare `permissions.folders: "read"`.
+- `action: "/ether/action/<key>"` runs on a button press. Return `detail` or `toast`
+  for feedback, or `job` to start work and show its progress. A step with only an
+  action completes when the action succeeds, including when a job starts.
+- `appToken: "<adapter key>"` creates credentials for the chosen viewer using the
+  plugin's declared frontend adapter. Ether shows the credentials and address in
+  the step; it never writes the credentials into plugin settings.
+- `waitFor: true` needs a `test`. While the step is open and its inputs are saved,
+  Ether calls the test every few seconds and offers **Check again**. Keep tests
+  cheap and safe to repeat. A test's `detail` is shown on success and failure.
+- `link: "/sources"` (or another console route) needs a `test`. The wizard returns
+  to the same step on browser Back and checks whether the owner completed it.
 
 ### 8. Folder reader
 
@@ -943,6 +1013,18 @@ views, actions, unauthenticated requests) receives a permission error. The
 viewer identity always comes from Ether's authenticated request context (and the
 host-minted, request-scoped `X-Ether-Viewer-Token` header on remote plugin
 callbacks) — never from guest-supplied parameters.
+
+**Pairing sign-in:** On an `ether_token` or `basic` adapter, declare exact
+POST subpaths in `frontendAdapters[].pairingPaths`. Without Authorization,
+Ether forwards only those paths, as `/.pairing/<original path>` inside that
+adapter's handler. There is no viewer, and the only permitted Ether host
+action is one of `frontend.quickConnect.initiate(device)`,
+`frontend.quickConnect.poll(secret)`, or `frontend.exchangeCode(code)` per
+request. Use the existing Quick Connect form to approve the code shown by
+the client, or create a one-time code in Connect apps for the client to
+exchange. Both issue the same adapter-scoped credential as Connect apps.
+See [the example](examples/frontend-pairing/README.md) and
+[pairing sign-in](../docs/plugin-kinds.md#pairing-sign-in).
 
 Hosted QuickJS (`plugin.js`):
 

@@ -15,11 +15,15 @@ func (s *Service) indexedRecursivePage(ctx context.Context, v *core.User, librar
 	plainFilter := q.Filter
 	plainFilter.KnownAddedDate = false
 	plainFilter.SaferPlexRating = false
+	if s.d.StoredEpisodes.Searchable != nil && s.d.StoredEpisodes.Searchable() {
+		// Match the stored episode's title in SQL before loading the page.
+		plainFilter.Query = ""
+	}
 	// Premiere-date filters apply to the stored episode, not its parent.
 	if len(q.Types) == 1 && q.Types[0] == core.TypeEpisode {
 		plainFilter.ReleasedFilters = nil
 	}
-	if library == nil || library.Type != core.TypeShow || !q.Recursive || q.Limit <= 0 || q.Season != nil || q.StartAt != 0 || q.AdjacentTo != 0 ||
+	if library == nil || (library.Type != core.TypeShow && library.Type != "") || !q.Recursive || q.Limit <= 0 || q.Season != nil || q.StartAt != 0 || q.AdjacentTo != 0 ||
 		!plainRecursiveFilter(plainFilter, library.Type) || s.d.Browse == nil || s.d.PageExclusions == nil || s.d.ParentTitles == nil || !s.d.StoredEpisodes.complete() || (q.Favorite != nil && *q.Favorite) {
 		return core.Page{}, false, nil
 	}
@@ -29,7 +33,11 @@ func (s *Service) indexedRecursivePage(ctx context.Context, v *core.User, librar
 	}
 	types := q.Types
 	if len(types) == 0 {
-		types = []core.MediaType{core.TypeShow, core.TypeSeason, core.TypeEpisode}
+		if library.Type == "" {
+			types = []core.MediaType{core.TypeMovie, core.TypeShow, core.TypeSeason, core.TypeEpisode}
+		} else {
+			types = []core.MediaType{core.TypeShow, core.TypeSeason, core.TypeEpisode}
+		}
 	}
 	// Each type needs at most the requested window, never a library-size slice.
 	window := max(q.Offset, 0) + q.Limit
@@ -44,7 +52,8 @@ func (s *Service) indexedRecursivePage(ctx context.Context, v *core.User, librar
 	total := 0
 	seen := map[core.MediaType]bool{}
 	for _, typ := range types {
-		if seen[typ] || containsMediaType(q.ExcludedTypes, typ) || (typ != core.TypeShow && typ != core.TypeSeason && typ != core.TypeEpisode) {
+		allowedType := typ == core.TypeShow || typ == core.TypeSeason || typ == core.TypeEpisode || (library.Type == "" && typ == core.TypeMovie)
+		if seen[typ] || containsMediaType(q.ExcludedTypes, typ) || !allowedType {
 			continue
 		}
 		seen[typ] = true
@@ -82,7 +91,7 @@ func (s *Service) indexedRecursivePage(ctx context.Context, v *core.User, librar
 		}
 		page, err := s.d.Browse(ctx, core.BrowseQuery{
 			Filter: filter, Sort: q.Sort, Desc: q.Desc, Offset: offset, Limit: window, NoTotal: q.NoTotal,
-			ListDisplayFacts: typ == core.TypeEpisode && ex.AvailabilityInSQL && (s.d.Protocol == "jellyfin" || s.d.Protocol == "emby"),
+			ListDisplayFacts: filter.Query == "" && typ == core.TypeEpisode && ex.AvailabilityInSQL && (s.d.Protocol == "jellyfin" || s.d.Protocol == "emby"),
 		})
 		if err != nil {
 			return core.Page{}, true, err

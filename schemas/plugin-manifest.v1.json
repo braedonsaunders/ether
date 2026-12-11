@@ -468,6 +468,15 @@
                     },
                     "type": "array"
                   },
+                  "pairingPaths": {
+                    "description": "Exact adapter subpaths accepting credential-less POSTs for pairing on token or Basic adapters.",
+                    "items": {
+                      "type": "string"
+                    },
+                    "maxItems": 16,
+                    "uniqueItems": true,
+                    "type": "array"
+                  },
                   "pathPrefix": {
                     "type": "string"
                   },
@@ -585,7 +594,8 @@
                   "role": {
                     "enum": [
                       "catalog",
-                      "enrichment"
+                      "enrichment",
+                      "source"
                     ]
                   },
                   "settings": {
@@ -1780,6 +1790,42 @@
                 "type": "object"
               },
               "type": "array"
+            },
+            "metadata": {
+              "properties": {
+                "episodeOrders": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "images": {
+                  "type": "boolean"
+                },
+                "lists": {
+                  "type": "boolean"
+                },
+                "people": {
+                  "type": "boolean"
+                },
+                "search": {
+                  "type": "boolean"
+                },
+                "source": {
+                  "type": "boolean"
+                },
+                "types": {
+                  "items": {
+                    "enum": [
+                      "movie",
+                      "show"
+                    ]
+                  },
+                  "minItems": 1,
+                  "type": "array"
+                }
+              },
+              "type": "object"
             },
             "notification": {
               "properties": {

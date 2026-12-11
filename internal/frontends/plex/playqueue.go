@@ -3,6 +3,7 @@ package plex
 import (
 	"context"
 	"errors"
+	"math/rand/v2"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -186,6 +187,9 @@ func (s *Server) handlePlayQueueCreate(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if plKey == 0 && !shuffle && q.Get("continuous") == "1" && startIdx < len(keys) {
+		keys = s.watchOrderQueue(ctx, pr, keys, startIdx)
+	}
 	keys, baseOffset, tailCount := windowKeys(keys, startIdx)
 	selectedIdx := startIdx - baseOffset
 
@@ -193,8 +197,9 @@ func (s *Server) handlePlayQueueCreate(w http.ResponseWriter, r *http.Request) {
 	tailCount += playlistAfter
 
 	// Cinema Trailers and the owner's pre-roll: prepend them before the
-	// feature and warm the feature while they play. A pre-roll needs no
-	// extrasPrefixCount; it never precedes a resume.
+	// feature and prepare its source if there are clips to play first.
+	// The owner's pre-roll can play without extrasPrefixCount and is
+	// skipped when resuming without Cinema Trailers.
 	prefixAt := -1
 	if !shuffle && len(keys) > 0 {
 		n, err := strconv.Atoi(q.Get("extrasPrefixCount"))
@@ -205,6 +210,12 @@ func (s *Server) handlePlayQueueCreate(w http.ResponseWriter, r *http.Request) {
 		if cinema && feature.Kind() == frontend.KindMovie {
 			prefix = s.cinemaTrailerKeys(ctx, pr, feature, n)
 		}
+		var allowPreroll func() bool
+		_, stagesSource := s.playback().(frontend.PlaybackPrepareWithin)
+		if len(prefix) > 0 && stagesSource && !s.isExpKindKey(feature) && (feature.Kind() == frontend.KindMovie || feature.Kind() == frontend.KindEpisode) &&
+			(cinema && s.extrasEnabled() || s.prerollsActive(ctx)) && !libraryToolClient(pr) {
+			allowPreroll = s.prepareQueueFeature(r, pr, feature, uri)
+		}
 		if preroll, order := s.prerollKey(ctx, pr, feature, cinema); preroll != 0 {
 			if order == frontend.PrerollAfterTrailers {
 				prefix = append(prefix, preroll)
@@ -212,12 +223,15 @@ func (s *Server) handlePlayQueueCreate(w http.ResponseWriter, r *http.Request) {
 				prefix = append([]frontend.RatingKey{preroll}, prefix...)
 			}
 		}
-		if len(prefix) > 0 {
+		pr.queueSourceFailed = len(prefix) > 0 && allowPreroll != nil && !allowPreroll()
+		if len(prefix) > 0 && !pr.queueSourceFailed {
 			merged := append([]frontend.RatingKey(nil), keys[:featureIdx]...)
 			merged = append(append(merged, prefix...), keys[featureIdx:]...)
 			keys = merged
 			prefixAt = featureIdx
-			s.prewarmFeature(ctx, pr, feature, s.clientCaps(pr))
+			if allowPreroll == nil {
+				s.prewarmFeature(ctx, pr, feature, s.clientCaps(pr))
+			}
 		}
 	}
 	snap, err := s.queues.CreateWith(pr.User.ID, pr.ClientID, keys, s.now(), func(p *playQueue) {
@@ -233,7 +247,7 @@ func (s *Server) handlePlayQueueCreate(w http.ResponseWriter, r *http.Request) {
 				cleanPath, _, _ := strings.Cut(path, "?")
 				if strings.Contains(cleanPath, ",") || strings.Contains(cleanPath, "/sections/") || strings.HasSuffix(cleanPath, "/children") || strings.HasSuffix(cleanPath, "/allLeaves") || strings.HasSuffix(cleanPath, "/grandchildren") || sourceKey.Kind() == frontend.KindShow || sourceKey.Kind() == frontend.KindSeason || sourceKey.Kind() == frontend.KindCollection {
 					kind = "directory"
-				} else if sourceKey.IsPluginKey() {
+				} else if s.isExpKindKey(sourceKey) {
 					if t, err := s.metadataTitle(frontend.WithNoContainerExpand(ctx), pr, sourceKey); err == nil && t != nil && (t.Type == frontend.TypeShow || t.Type == frontend.TypeSeason) {
 						kind = "directory"
 					}
@@ -249,7 +263,10 @@ func (s *Server) handlePlayQueueCreate(w http.ResponseWriter, r *http.Request) {
 		if prefixAt >= 0 {
 			p.Selected = prefixAt // playback starts with the first trailer
 		}
-		if shuffle {
+		if shuffle && len(p.Items) > 0 {
+			// Creation chooses a new starting item. The shared shuffle keeps
+			// the selection fixed for shuffling an already playing queue.
+			p.Selected = rand.IntN(len(p.Items))
 			frontend.ShuffleQueue(p)
 		}
 	})
@@ -258,6 +275,54 @@ func (s *Server) handlePlayQueueCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.writePlayQueue(w, r, snap, true)
+}
+
+// The queue can carry a stable Part/Media ID or the position from the
+// viewer's issued version list. With no selection the feature prepares as Auto.
+func (s *Server) prepareQueueFeature(r *http.Request, pr *Request, feature frontend.RatingKey, uri string) func() bool {
+	q := r.URL.Query()
+	path, _ := uriPath(uri)
+	if target, err := url.Parse(path); err == nil && (keyFromPath(target.Path) == feature || strings.HasPrefix(target.Path, "/library/parts/")) {
+		for _, name := range []string{"mediaID", "mediaIndex"} {
+			if !q.Has(name) {
+				q.Set(name, target.Query().Get(name))
+			}
+		}
+		if _, ok := partIDFromPath(target.Path); ok && !q.Has("path") {
+			q.Set("path", target.Path)
+		}
+	}
+	if _, ok := partIDFromPath(q.Get("key")); ok && !q.Has("path") {
+		q.Set("path", q.Get("key"))
+	}
+	q.Set("key", "/library/metadata/"+feature.String())
+	if !q.Has("directPlay") {
+		q.Set("directPlay", "1")
+	}
+	request := *pr
+	return frontend.PreparePreroll(r.Context(), func(ctx context.Context) error {
+		play := r.Clone(withRequest(ctx, &request))
+		play.URL.RawQuery = q.Encode()
+		p, err := s.parsePlayRequest(play)
+		if err != nil || p.key != feature {
+			return err
+		}
+		selector := s.resolveVariantSelection(ctx, &request, &p)
+		if p.mediaIndex > 0 && p.requestedPart == 0 && selector == "" {
+			return frontend.ErrVersionUnavailable
+		}
+		if isRokuClient(request.Platform, request.Product) && frontend.IsAutoVersionSelector(selector) {
+			// Roku declares its HLS limits on /decision.
+			return nil
+		}
+		caps := p.sourceSelectionCaps()
+		if isReleaseChoice(selector) {
+			caps = s.releaseChoiceCaps(&request, feature)
+		}
+		ctx = frontend.WithExplicitPlay(p.sourceDecisionContext(withRequest(ctx, &request)))
+		_, err = s.prepareIssuedVersion(ctx, &request, feature, caps, selector, true)
+		return err
+	})
 }
 
 func (s *Server) queuePlaylist(ctx context.Context, pr *Request, key frontend.RatingKey) (*frontend.Playlist, error) {
@@ -315,7 +380,8 @@ func (s *Server) queueStartPlayable(ctx context.Context, pr *Request, key fronte
 	if err != nil || t == nil || !s.pluginAwarePlayable(ctx, pr.User, t) {
 		return false
 	}
-	return len(s.visibleTitles(ctx, pr.User, []frontend.Title{*t})) > 0
+	kept, _ := s.visibleOrWatchlistTitles(ctx, pr, []frontend.Title{*t})
+	return len(kept) != 0
 }
 
 func (s *Server) queueUnreleasedError(ctx context.Context, pr *Request, uri string) error {
@@ -337,8 +403,10 @@ func (s *Server) queueUnreleasedError(ctx context.Context, pr *Request, uri stri
 		return nil
 	}
 	collection, _ := url.ParseQuery(raw)
+	started, caps := s.now(), pr.ClientCaps(0)
 	title, err = s.unreleasedPlayback(ctx, pr, key, collection.Get("collection"), title)
-	s.reportPlaybackFailure(ctx, pr, &playRequest{key: key, caps: pr.ClientCaps(0)}, title, err)
+	s.noteWatchlistUnreleasedAttempt(ctx, pr, title, caps, started, err)
+	s.reportPlaybackFailure(ctx, pr, &playRequest{key: key, caps: caps}, title, err)
 	return err
 }
 
@@ -393,7 +461,8 @@ func (s *Server) expandQueueURI(ctx context.Context, pr *Request, uri string, co
 				}
 				candidates = append(candidates, candidate)
 			}
-			candidates = s.availableForViewer(ctx, pr.User, s.visibleTitles(ctx, pr.User, candidates))
+			visible := s.availableForViewer(ctx, pr.User, s.visibleTitles(ctx, pr.User, candidates))
+			candidates, _ = s.addWatchlistTitles(ctx, pr, candidates, visible)
 			return append([]frontend.RatingKey{ep}, titleKeys(candidates)...), nil
 		}
 	}
@@ -442,6 +511,23 @@ func (s *Server) pqParam(w http.ResponseWriter, r *http.Request) (int64, *fronte
 		return 0, nil, false
 	}
 	return id, u, true
+}
+
+// Replace the queue tail at the first curated item. The queue remains
+// bounded and a cycle across overlapping collections cannot repeat a title.
+func (s *Server) watchOrderQueue(ctx context.Context, pr *Request, keys []frontend.RatingKey, start int) []frontend.RatingKey {
+	next, handled := frontend.WatchOrderNext(ctx, s.exp(), pr.User, keys[start], pr.MixedNextUp)
+	if !handled {
+		return keys
+	}
+	keys = keys[:start+1]
+	seen := map[frontend.RatingKey]bool{keys[start]: true}
+	for next != nil && len(keys)-start < maxWatchOrderQueueItems && !seen[next.Key] {
+		seen[next.Key] = true
+		keys = append(keys, next.Key)
+		next, _ = frontend.WatchOrderNext(ctx, s.exp(), pr.User, next.Key, pr.MixedNextUp)
+	}
+	return keys
 }
 
 func (s *Server) handlePlayQueue(w http.ResponseWriter, r *http.Request) {
@@ -675,7 +761,10 @@ func (s *Server) writePlayQueue(w http.ResponseWriter, r *http.Request, pq playQ
 	if pq.Selected >= 0 && pq.Selected < len(pq.Items) && !pq.SuppressMetadata {
 		keys = append(keys, pq.Items[pq.Selected].Key)
 	}
-	titles := s.visibleTitlesWithCtx(ctx, s.visibilityCtx(ctx), pr.User, s.getTitles(withStoredPolicy(ctx), dedupeKeys(keys)))
+	titles, usedWatchlist := s.visibleOrWatchlistTitles(ctx, pr, s.getTitles(withStoredPolicy(ctx), dedupeKeys(keys)))
+	if usedWatchlist {
+		ctx = withShelfMembers(ctx, titles)
+	}
 	ctx = s.withSeriesRows(ctx, pr.User, titles)
 	byKey := make(map[frontend.RatingKey]*frontend.Title, len(titles))
 	for i := range titles {
@@ -704,7 +793,7 @@ func (s *Server) writePlayQueue(w http.ResponseWriter, r *http.Request, pq playQ
 	}
 	// A plugin item is prepared by its own resolver when the client asks for
 	// the playback decision; the catalogue warm-up below does not apply to it.
-	if targetTitle, ok := byKey[targetItem.Key]; ok && !targetItem.Key.IsPluginKey() {
+	if targetTitle, ok := byKey[targetItem.Key]; ok && !s.isExpKindKey(targetItem.Key) && !pr.queueSourceFailed {
 		if !(playIntent && s.probePlayIntent(ctx, pr, targetTitle, targetItem.ID)) {
 			if pr != nil && pr.detailWaitUntil.IsZero() {
 				startDetailPageWait(pr)
@@ -807,7 +896,7 @@ func (s *Server) writePlayQueue(w http.ResponseWriter, r *http.Request, pq playQ
 			*md = *row.extra
 		} else {
 			rowCtx := catalogCtx
-			if row.t.Key.IsPluginKey() {
+			if s.isExpKindKey(row.t.Key) {
 				rowCtx = ctx
 			}
 			s.metadataInto(rowCtx, pr, row.t, renderOpts{detail: true, media: true, playbackResponse: true, listRender: len(rows) > 1 && row.it.ID != selItem.ID, state: state, slotPage: slotPage}, md)
@@ -858,3 +947,5 @@ type pqItem = frontend.QueueItem
 type playQueue = frontend.PlayQueue
 
 const maxQueues = frontend.MaxPlayQueues
+
+const maxWatchOrderQueueItems = 8

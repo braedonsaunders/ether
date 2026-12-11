@@ -67,6 +67,9 @@ func (a *App) newSharedArtwork(ctx context.Context) (*artworkservice.Source, fun
 		source.Collections = a.spikeLibrary.Collections()
 		source.Playlists = a.spikeLibrary.Playlists()
 		source.Visibility = experienceVisibility(a.safety, nil, nil, a.spikeLibrary.Playback().Sessions, serverLibraries(a.cfg.Read()))
+	} else {
+		source.PersonalItem = a.sharedPersonalArtworkItem
+		source.PersonalPoster = a.readPersonalPoster
 	}
 	if a.episodeorder != nil {
 		source.VirtualSeason = a.episodeorder.CachedVirtualSeason
@@ -108,7 +111,7 @@ func (a *App) newSharedArtwork(ctx context.Context) (*artworkservice.Source, fun
 	source.Collages = &artworkservice.LibraryCollageCache{Dir: filepath.Join(a.opts.DataDir, "cache", "library-collages")}
 	// source.Read binds a copy of source: everything Read uses is set above.
 	metadata := artworkservice.NewMetadataQueue(ctx, a.db, a.users.ActiveUser, func(ctx context.Context, req frontend.ArtworkRequest, img frontend.Image, transform frontend.ArtworkTransform) ([]byte, string, error) {
-		if a.fixtureClock() == nil {
+		if a.fixtureClock() == nil || a.isPersonalLocalKey(req.Item) {
 			ctx = artwork.CachedArtworkOnly(ctx)
 		}
 		return source.Read(ctx, req, img, transform)
@@ -120,7 +123,7 @@ func (a *App) newSharedArtwork(ctx context.Context) (*artworkservice.Source, fun
 		// Search and list hits with no row keep their artwork facts in
 		// memory: a search page writes nothing.
 		persists := func(ctx context.Context, key core.RatingKey) bool {
-			if key.IsPluginKey() {
+			if key.IsPluginKey() || a.isPersonalLocalKey(key) {
 				return false
 			}
 			return a.catalog.PersistsArtwork(ctx, key)
@@ -130,7 +133,7 @@ func (a *App) newSharedArtwork(ctx context.Context) (*artworkservice.Source, fun
 			out := make(map[core.RatingKey]bool, len(keys))
 			nonPlugin := make([]core.RatingKey, 0, len(keys))
 			for _, k := range keys {
-				if k.IsPluginKey() {
+				if k.IsPluginKey() || a.isPersonalLocalKey(k) {
 					out[k] = false
 				} else {
 					nonPlugin = append(nonPlugin, k)
@@ -167,15 +170,7 @@ func (a *App) sharedPluginArtworkItem(ctx context.Context, viewer *core.User, _ 
 	if err != nil {
 		return nil, nil, err
 	}
-	if piv.Library.Hidden || !a.pluginsRT.kindCatalog.IsPluginLibraryActive(ctx, piv.Library) {
-		return nil, nil, core.ErrNotFound
-	}
-	if app := core.LiveApp(ctx); app != "" {
-		if _, _, ok := presentLibraryForProtocol(piv.Library.Present, core.Protocol(app), a.pluginsRT.kindCatalog.RootMediaType(ctx, piv.Library)); !ok {
-			return nil, nil, core.ErrNotFound
-		}
-	}
-	if !experience.SectionAllowed(active, int(piv.Library.ID)) || !experience.TitleAllowed(a.safety, active, &piv.Title) {
+	if !a.pluginLibraryGrantsItem(ctx, a.pluginsRT.kindCatalog, active, piv) || !experience.TitleAllowed(a.safety, active, &piv.Title) {
 		return nil, nil, core.ErrNotFound
 	}
 	t := piv.Title
@@ -225,6 +220,9 @@ func (p pluginArtworkTitles) StoredTitle(ctx context.Context, key core.RatingKey
 		}
 		t := piv.Title
 		return &t, nil
+	}
+	if p.app != nil && p.app.isPersonalLocalKey(key) {
+		return p.app.personalStoredTitle(ctx, key)
 	}
 	return p.catalog.StoredTitle(ctx, key)
 }

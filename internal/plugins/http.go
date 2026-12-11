@@ -512,6 +512,7 @@ func (m *Manager) handleGet(w http.ResponseWriter, r *http.Request) {
 }
 
 type installRequest struct {
+	ReviewFingerprint      string                     `json:"reviewFingerprint,omitempty"`
 	ID                     string                     `json:"id,omitempty"`
 	Version                string                     `json:"version,omitempty"`
 	SHA256                 string                     `json:"sha256,omitempty"`
@@ -582,6 +583,8 @@ func (m *Manager) handlePreview(w http.ResponseWriter, r *http.Request) {
 func (m *Manager) handleInstall(w http.ResponseWriter, r *http.Request) {
 	var src Source
 	var opts InstallOptions
+	var req installRequest
+	requireReview := true
 	if strings.HasPrefix(r.Header.Get("Content-Type"), "multipart/form-data") {
 		r.Body = http.MaxBytesReader(w, r.Body, 64<<20)
 		if err := r.ParseMultipartForm(1 << 20); err != nil {
@@ -600,7 +603,6 @@ func (m *Manager) handleInstall(w http.ResponseWriter, r *http.Request) {
 			m.fail(w, err)
 			return
 		}
-		var req installRequest
 		if err := json.Unmarshal([]byte(r.FormValue("options")), &req); err != nil {
 			writeErr(w, http.StatusBadRequest, "invalid", "The request was not understood.", nil)
 			return
@@ -614,9 +616,10 @@ func (m *Manager) handleInstall(w http.ResponseWriter, r *http.Request) {
 			m.fail(w, err)
 			return
 		}
+		// Command-line clients submit the exact package bytes without a preview.
 		src = Source{Kind: "pkg", Pkg: b}
+		requireReview = false
 	} else {
-		var req installRequest
 		if err := decode(r, &req); err != nil {
 			writeErr(w, http.StatusBadRequest, "invalid", "The request was not understood.", nil)
 			return
@@ -624,9 +627,20 @@ func (m *Manager) handleInstall(w http.ResponseWriter, r *http.Request) {
 		src = req.source()
 		opts = InstallOptions{Grants: req.Grants, Settings: req.Settings, AutoUpdate: req.AutoUpdate, Shadow: req.Shadow, AcceptAddedPermissions: req.AcceptAddedPermissions, ReplaceLibraries: req.ReplaceLibraries, requireRebuildConfirmation: true, rebuildConfirmation: req.RebuildConfirmation}
 	}
+	if src.Kind == "catalogue" && !m.deps.OperatorPolicy.AdmitHTTP(w, operatorpolicy.Marketplace) {
+		return
+	}
+	if requireReview && len(req.ReviewFingerprint) != 64 {
+		writeErr(w, http.StatusConflict, "plugin_review_changed", InstallReviewMessage, nil)
+		return
+	}
 	p, err := m.PreviewInstall(r.Context(), src)
 	if err != nil {
 		m.fail(w, err)
+		return
+	}
+	if requireReview && req.ReviewFingerprint != p.ReviewFingerprint {
+		writeErr(w, http.StatusConflict, "plugin_review_changed", InstallReviewMessage, nil)
 		return
 	}
 	rec, err := m.Install(r.Context(), p, opts)

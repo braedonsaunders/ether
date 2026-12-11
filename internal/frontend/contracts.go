@@ -226,6 +226,23 @@ type LibraryFacetBuckets interface {
 	LibraryFacetBuckets(ctx context.Context, viewer *core.Viewer, device core.Device, viewID, field string) ([]FacetBucket, error)
 }
 
+// LibraryJumpCounter is an optional Experience capability counting a
+// library's titles per first-character bucket of the title order ('#',
+// 'A' to 'Z', '~') from maintained indexes alone. ok is false when the
+// counts cannot come from them without reading the library.
+// LibraryJumpScope reports, without reading the library, whether the
+// viewer's view of it is one the counts can cover; a listing starting at a
+// bucket is served for exactly those views.
+type LibraryJumpCounter interface {
+	LibraryJumpCounts(ctx context.Context, viewer *core.Viewer, viewID string) (counts []core.FacetValue, ok bool, err error)
+	LibraryJumpScope(ctx context.Context, viewer *core.Viewer, viewID string) (ok bool, err error)
+}
+
+// WithLibraryJumpRead keeps a jump count or listing on bounded local indexes.
+func WithLibraryJumpRead(ctx context.Context) context.Context {
+	return core.WithSearchLocalOnly(core.WithTallyOnlyFacetReads(ctx))
+}
+
 // LibraryFacetBucketsAtLevel is an optional Experience capability returning
 // discrete filter buckets scoped to a specific plugin hierarchy level.
 type LibraryFacetBucketsAtLevel interface {
@@ -337,7 +354,7 @@ type RowLayout struct {
 	// Present is the page row's presentation (Recommendations): layout,
 	// card, role, personal, library, experience, surface. Wire adapters
 	// copy it; unknown values draw as a standard shelf.
-	Present core.RowPresentation
+	Present RowPresentation
 }
 
 // RowPaint carries optional presentation colors and artwork references.
@@ -465,14 +482,40 @@ func (q ItemQuery) AllowsPluginTypeName(name string, class core.MediaClass) bool
 
 // MatchesItemTypes evaluates the include and exclude predicates on a title.
 func (q ItemQuery) MatchesItemTypes(t Title) bool {
+	if q.MediaBrowserTypes && t.Key.IsLocalPersonalKey() && t.MBItemType != "" {
+		for _, excluded := range q.ExcludedTypes {
+			if strings.EqualFold(string(excluded), t.MBItemType) {
+				return false
+			}
+		}
+		if len(q.Types) == 0 && len(q.UnservedTypes) == 0 {
+			return true
+		}
+		for _, want := range q.Types {
+			if strings.EqualFold(string(want), t.MBItemType) {
+				return true
+			}
+		}
+		for _, kind := range q.UnservedTypes {
+			if strings.EqualFold(kind, t.MBItemType) {
+				return true
+			}
+		}
+		return false
+	}
 	allows := func(name string) bool {
 		return !t.Key.IsPluginKey() || q.AllowsPluginTypeName(name, t.MediaClass)
+	}
+	matchesClip := func(name string) bool {
+		return !q.MediaBrowserTypes && name == "clip" && t.Key.IsPluginKey() &&
+			t.Type == core.TypeMovie && t.MediaClass == core.MediaClassVideo
 	}
 	if slices.Contains(q.ExcludedTypes, t.Type) && allows(string(t.Type)) {
 		return false
 	}
 	for _, excluded := range q.ExcludedTypes {
-		if t.MBItemType != "" && strings.EqualFold(string(excluded), t.MBItemType) && allows(string(excluded)) {
+		if matchesClip(string(excluded)) ||
+			t.MBItemType != "" && MatchesPluginMBType(string(excluded), t.MBItemType) && allows(string(excluded)) {
 			return false
 		}
 	}
@@ -485,17 +528,24 @@ func (q ItemQuery) MatchesItemTypes(t Title) bool {
 	// Plugin levels can also match Plex role names and declared MediaBrowser types.
 	for _, want := range q.Types {
 		name := string(want)
-		if allows(name) && (t.MediaRole != "" && strings.EqualFold(name, string(t.MediaRole)) ||
-			t.MBItemType != "" && strings.EqualFold(name, t.MBItemType)) {
+		if allows(name) && (matchesClip(name) || t.MediaRole != "" && strings.EqualFold(name, string(t.MediaRole)) ||
+			t.MBItemType != "" && MatchesPluginMBType(name, t.MBItemType)) {
 			return true
 		}
 	}
 	for _, kind := range q.UnservedTypes {
-		if allows(kind) && (strings.EqualFold(kind, string(t.Type)) || strings.EqualFold(kind, t.MBItemType)) {
+		if allows(kind) && (strings.EqualFold(kind, string(t.Type)) || MatchesPluginMBType(kind, t.MBItemType)) {
 			return true
 		}
 	}
 	return false
+}
+
+// MatchesPluginMBType keeps existing Video filters working for plugin levels
+// now published as MusicVideo.
+func MatchesPluginMBType(requested, projected string) bool {
+	return strings.EqualFold(requested, projected) ||
+		projected == "MusicVideo" && strings.EqualFold(requested, "Video")
 }
 
 type ItemQuery struct {
@@ -508,11 +558,14 @@ type ItemQuery struct {
 	// StartAt selects an inclusive starting item after authorization, filtering
 	// and ordering. Offset and Limit apply to the resulting suffix. It cannot
 	// be combined with AdjacentTo; an absent or filtered anchor is not found.
-	StartAt       core.RatingKey
-	Offset, Limit int
-	Sort          core.SortOrder
-	Desc          bool
-	Types         []core.MediaType
+	StartAt core.RatingKey
+	// PersonalRankSort applies the stored personal comparator used by
+	// secondary sorts. The experience chooses it for supported filters.
+	PersonalRankSort bool
+	Offset, Limit    int
+	Sort             core.SortOrder
+	Desc             bool
+	Types            []core.MediaType
 	// MediaBrowserTypes restricts video item types to plugin levels that declare video.
 	MediaBrowserTypes bool
 	// UnservedTypes names the client's requested item kinds (Jellyfin/Emby
@@ -629,15 +682,21 @@ const (
 
 type Version struct {
 	ID string
+	// ReleaseID is the concrete release described by this row, even when ID
+	// names a version slot.
+	ReleaseID string `json:"-"`
 	// Name is a viewer-facing description of the version’s media facts.
 	Name string
+	// Display carries picker facts separately from probed file metadata.
+	Display VersionDisplay `json:"-"`
 	// Edition is the release's named cut when the catalogue recorded one.
 	Edition string
 	// AddedAt follows date added. Movies and episodes use their own release
 	// or air date. Series and seasons use the latest aired episode, then
 	// the premiere. It is not a catalogue insertion, observation, or refresh.
-	AddedAt time.Time
-	Media   core.MediaInfo
+	AddedAt              time.Time
+	Media                core.MediaInfo
+	PreferredAudioStream *int `json:"-"`
 	// Markers are ranges for this version's probed timeline. Nil means the
 	// version has no separate timeline yet; a detail-level marker set is not
 	// a substitute when several files are present.
@@ -650,6 +709,17 @@ type Version struct {
 	DateModified *time.Time `json:"dateModified,omitempty"`
 	PublishedAt  *time.Time `json:"publishedAt,omitempty"`
 }
+
+// VersionDisplay describes a named source before or after it is probed.
+type VersionDisplay struct {
+	Label       string
+	ReleaseName string
+	Height      int
+	AudioCodec  string
+	HDR         bool
+	Size        int64
+}
+
 type Marker struct {
 	Type       string
 	Start, End time.Duration
@@ -908,6 +978,9 @@ type ExternalRequest struct {
 // CollectionQuery requests viewer-scoped collection pagination. A nonpositive
 // Limit defaults to 50; larger requests are capped at 500.
 type CollectionQuery struct {
+	Order core.CollectionOrderRequest
+	// AuthoredOnly omits catalogue franchises from this listing.
+	AuthoredOnly bool
 	// ServerOnly omits profile-owned collections before constructing a page.
 	ServerOnly bool
 	// IndexedOnly refuses fallback walks over all collection members.
@@ -1228,6 +1301,9 @@ type PlayIntent struct {
 	// version handle even after it leaves the current list, and try another
 	// copy of the same version when the selected copy cannot open.
 	AllowVersionFallback bool
+	// KeepVersion disallows a substitute copy while still permitting lookup
+	// of a previously issued handle.
+	KeepVersion bool
 	// AutoVersion marks an ExactVersion handle that Auto chose rather than
 	// the viewer: it opens that release, then fails over like Auto.
 	AutoVersion bool
@@ -1264,6 +1340,12 @@ type PlayIntent struct {
 	// plan. Lazy stream fetches, version switches, failover and every other
 	// plan leave it unset.
 	ViewerPlay bool
+	// AdaptiveHLS allows Vela to open a slow client link on a temporary
+	// encoded rendition while retaining the existing copied output.
+	AdaptiveHLS bool
+	// PlaybackInfoPlay lets a subsequent file read on this binding count
+	// as a startup attempt for Infuse. It does not change source preparation.
+	PlaybackInfoPlay bool
 	// DeclaredCaps marks Caps built from this request's complete device
 	// declaration (a Jellyfin/Emby PlaybackInfo DeviceProfile, a Silo
 	// capability body). The broker keeps the latest such caps per device so
@@ -1333,6 +1415,9 @@ type StreamRequest struct {
 	// ReencodeVideo replaces a copied video stream with an encoded one: the
 	// client could not play the copy (a transcode rung of a replan ladder).
 	ReencodeVideo bool
+	// RestoreVideoCopy selects the copied HLS output kept beside a temporary
+	// Vela opening. The broker rechecks normal codec and policy constraints.
+	RestoreVideoCopy bool
 	// MaxHeight is a viewer's quality pick for a segmented stream: the video
 	// is encoded no taller than it. A pick of 0 lifts an earlier cap. Nil
 	// leaves the session's quality as it is.
@@ -1365,6 +1450,9 @@ type PlanRequest struct {
 	// that release and does not list offers again. Callers that did not resolve
 	// leave it empty, and Plan validates the offer itself.
 	ResolvedRelease string
+	// ListedRelease binds an authorized source offer to the concrete release
+	// it advertised for Version, independently of subsequent slot rankings.
+	ListedRelease string
 	// ExpectedSourceETag binds playback to a previously offered resolved source.
 	// It is not an authorization credential. A missing or changed source fails
 	// closed instead of resolving a different release.
@@ -1446,6 +1534,8 @@ type PlayPlan struct {
 	ReleaseID string
 	// ReleaseName is the viewer-facing display name of the admitted source.
 	ReleaseName string
+	// SourceOrigin is the display name of the service supplying the admitted source.
+	SourceOrigin string
 	// OriginalOverClientCap is the direct-play decision for this source that
 	// only the client's own streaming cap (Vela client.maxBitrate) ruled out;
 	// owner caps still admit it. Frontends offer it as an explicit, unselected
@@ -1799,7 +1889,14 @@ type OriginalPlaybackState struct {
 // any in-session failover. It reads live session state only; it never
 // resolves or searches.
 type PlayingReleaseReader interface {
-	PlayingRelease(context.Context, SessionAccess, string) (core.Release, core.MediaInfo, error)
+	PlayingRelease(context.Context, SessionAccess, string) (PlayingReleaseState, error)
+}
+
+type PlayingReleaseState struct {
+	Release      core.Release
+	Media        core.MediaInfo
+	ReleaseName  string
+	SourceOrigin string
 }
 
 // QualitySessions offers lazy variants of the pinned file using the broker ladder.
@@ -1854,6 +1951,14 @@ func DescribeTrickplay(duration, interval time.Duration, width int) (TrickplayOf
 		Columns: TrickplayColumns, Rows: TrickplayRows,
 		Count: int((duration + interval - 1) / interval), Interval: interval,
 	}, true
+}
+
+// FindroidSheetOffer keeps the full timestamp grid but packs more cells per
+// response. Findroid 1.2 fetches and crops every sheet before showing any image.
+func FindroidSheetOffer(offer TrickplayOffer) TrickplayOffer {
+	offer.Columns, offer.Rows = 10, 10
+	offer.Height = core.TrickplayPreviewHeight
+	return offer
 }
 
 // SourceTrickplay uses a part's already authorized playback source.

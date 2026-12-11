@@ -296,7 +296,7 @@ func (s *Server) subtitleTitle(r *http.Request) (*frontend.Title, bool) {
 		return nil, false
 	}
 	t, err := s.catalog().Get(r.Context(), keys[0])
-	if err != nil || t == nil || !s.visibleTitle(r.Context(), FromContext(r.Context()).User, t) {
+	if err != nil || t == nil || !s.visibleOrWatchlistTitle(r.Context(), FromContext(r.Context()), t) {
 		return nil, false
 	}
 	return t, true
@@ -874,7 +874,7 @@ func (s *Server) handleTranscodeSubtitles(w http.ResponseWriter, r *http.Request
 		return
 	}
 	title, err := s.catalog().Get(r.Context(), entry.key)
-	if err != nil || !s.visibleTitle(r.Context(), pr.User, title) {
+	if err != nil || !s.visibleOrWatchlistTitle(r.Context(), pr, title) {
 		writeHTTPError(w, http.StatusNotFound)
 		return
 	}

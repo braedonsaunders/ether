@@ -29,6 +29,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/nzb"
 	"github.com/braedonsaunders/ether/internal/resolver"
 	"github.com/braedonsaunders/ether/internal/safefetch"
+	"github.com/braedonsaunders/ether/internal/stream"
 )
 
 // Retrieval pattern constants (spec §4.1, §4.3).
@@ -81,7 +82,38 @@ type SourceFailure struct {
 
 // PluginAnswer reports whether the failure points at the plugin's own
 // answer (see ErrPluginAnswer) rather than at an unavailable host.
-func (f SourceFailure) PluginAnswer() bool { return errors.Is(f.Err, ErrPluginAnswer) }
+func (f SourceFailure) PluginAnswer() bool { return IsPluginRefusal(f.Err) }
+
+// IsPluginRefusal reports whether err means the plugin's release can never be
+// opened, so the host refuses it like a plugin-answer failure: it is
+// remembered, excluded, and the plugin is asked for another. That is
+// ErrPluginAnswer, plus a Usenet release rejected from the release itself:
+// the NZB lacks segments or volumes (stream.ErrIncomplete), no playable file,
+// an archive that cannot be streamed, a missing archive volume, or an
+// archive that is compressed, encrypted, solid or unsupported. Timeouts,
+// cancellations, provider errors, missing or corrupt articles and a corrupt
+// archive body are not refusals: a retry or another provider can succeed.
+func IsPluginRefusal(err error) bool {
+	if err == nil || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return false
+	}
+	for _, target := range []error{
+		ErrPluginAnswer,
+		stream.ErrIncomplete,
+		core.ErrArchiveUnstreamable,
+		core.ErrNoUsableFile,
+		archive.ErrMissingVolume,
+		archive.ErrCompressed,
+		archive.ErrEncrypted,
+		archive.ErrSolid,
+		archive.ErrUnsupported,
+	} {
+		if errors.Is(err, target) {
+			return true
+		}
+	}
+	return false
+}
 
 // DefaultMaxNonVideoReleaseGrabs bounds how many non-video Usenet release
 // candidates OpenSources will fetch in a single play attempt before stopping,
@@ -93,10 +125,12 @@ const DefaultMaxNonVideoReleaseGrabs = 3
 type Deps struct {
 	// LimitRangeTransport applies the plugin manager’s shared per-origin connection limit.
 	LimitRangeTransport func(http.RoundTripper) http.RoundTripper
-	OpenFile            func(context.Context, core.PlayableSource) (ByteSource, error)
-	HTTP                *http.Client
-	Cache               *blobcache.Namespace
-	OpenRelease         func(ctx context.Context, r core.ReleaseHint) (core.MediaSource, error)
+	// RangeBasicAuth resolves settings and supplies the transport for a signed-in share.
+	RangeBasicAuth func(context.Context, string, core.HTTPBasicAuth, int) (func(http.RoundTripper) http.RoundTripper, int, error)
+	OpenFile       func(context.Context, core.PlayableSource) (ByteSource, error)
+	HTTP           *http.Client
+	Cache          *blobcache.Namespace
+	OpenRelease    func(ctx context.Context, r core.ReleaseHint) (core.MediaSource, error)
 	// OpenReleaseSource, when set, is preferred over OpenRelease so release
 	// opening receives the full PlayableSource (MIME, Container, Release).
 	OpenReleaseSource func(ctx context.Context, src core.PlayableSource) (core.MediaSource, error)
@@ -112,7 +146,9 @@ type Deps struct {
 	CandidateOpenTimeout time.Duration
 	Secret               func(ctx context.Context, name string) (string, error)
 	AllowHost            func(host string) bool
-	MaxDownloadBytes     int64
+	// AuthorizeURL checks the exact destination and supplies its request context.
+	AuthorizeURL     func(context.Context, *url.URL) (context.Context, error)
+	MaxDownloadBytes int64
 	// CacheWriteLimits obtains plugin download and member grants only when caching bytes.
 	CacheWriteLimits func() (download, member int64)
 	ItemIndex        int
@@ -198,6 +234,10 @@ func openSource(ctx context.Context, src core.PlayableSource, deps Deps) (ByteSo
 		return nil, err
 	}
 	src = NormalizeNZBSource(src)
+	digests, err := digestsOf(src)
+	if err != nil {
+		return nil, err
+	}
 	pattern := strings.ToLower(strings.TrimSpace(src.Pattern))
 	if pattern == "" {
 		if src.Container != nil {
@@ -207,6 +247,10 @@ func openSource(ctx context.Context, src core.PlayableSource, deps Deps) (ByteSo
 		} else {
 			pattern = PatternRange
 		}
+	}
+
+	if src.HTTPBasicAuth != nil && (pattern != PatternRange || strings.TrimSpace(src.BlobRef) != "") {
+		return nil, fmt.Errorf("%w: share sign-in requires a range URL", ErrPluginAnswer)
 	}
 
 	// Fast path: if BlobRef is already populated on a non-container source, open
@@ -219,13 +263,12 @@ func openSource(ctx context.Context, src core.PlayableSource, deps Deps) (ByteSo
 		if err != nil {
 			return nil, err
 		}
-		d := digestsOf(src)
-		if err := d.checkSize(cached.Size()); err != nil {
+		if err := digests.checkSize(cached.Size()); err != nil {
 			_ = cached.Close()
 			return nil, err
 		}
-		if d.hasHash() {
-			if err := d.verifyReaderAt(cached, cached.Size()); err != nil {
+		if digests.hasHash() {
+			if err := digests.verifyReaderAt(cached, cached.Size()); err != nil {
 				_ = cached.Close()
 				return nil, err
 			}
@@ -238,27 +281,29 @@ func openSource(ctx context.Context, src core.PlayableSource, deps Deps) (ByteSo
 		if deps.OpenFile == nil {
 			return nil, core.ErrSourceUnavailable
 		}
-		return deps.OpenFile(ctx, src)
+		bs, err := deps.OpenFile(ctx, src)
+		if err != nil || !digests.hasHash() {
+			return bs, err
+		}
+		return applyDigests(ctx, bs, digests, src.MaxBytes, "file-"+src.Path, deps)
 	case PatternRange:
-		return openRangeSource(ctx, src, deps)
+		return openRangeSource(ctx, src, digests, deps)
 	case PatternDownload:
-		return openDownloadSource(ctx, src, deps)
+		return openDownloadSource(ctx, src, digests, deps)
 	case PatternDirect:
+		// Digest lists require Ether to see the bytes instead of handing
+		// playback directly to the client. Keep legacy scalar redirects.
+		if len(src.SHA256s)+len(src.SHA1s)+len(src.CRC32s) > 0 {
+			return openRangeSource(ctx, src, digests, deps)
+		}
 		return openDirectSource(ctx, src, deps)
 	case PatternContainer:
 		if src.Container == nil {
 			return nil, errors.New("kindstream: container pattern requires core.ContainerRef")
 		}
-		var memberKey string
-		bs, err := openContainer(ctx, *src.Container, src.MIME, src.MaxBytes, deps, &memberKey)
-		if err != nil {
-			return nil, err
-		}
-		keySum := sha256.Sum256([]byte(memberKey))
-		cacheKey := "container-" + hex.EncodeToString(keySum[:12]) + "-" + bs.Name()
-		return applyDigests(ctx, bs, digestsOf(src), src.MaxBytes, cacheKey, deps)
+		return openContainer(ctx, *src.Container, src.MIME, src.MaxBytes, digests, deps)
 	case PatternRelease:
-		return openReleaseSource(ctx, src, deps)
+		return openReleaseSource(ctx, src, digests, deps)
 	default:
 		return nil, fmt.Errorf("kindstream: unknown retrieval pattern %q", src.Pattern)
 	}
@@ -431,6 +476,65 @@ func sourcesEquivalent(a, b core.PlayableSource) bool {
 	return a.Tier == nil && b.Tier == nil
 }
 
+// LosslessLeadGrace is how long a lossless lead may stay in flight before a
+// ready lossy copy of the same track overtakes it. A verified FLAC lead is
+// slower to open than a cached MP3 (an Easynews open alone takes 2-3 s), so
+// the ordinary 2 s grace let the lossy copy win every time; a lead that
+// fails, or hangs past this, still yields.
+const LosslessLeadGrace = 8 * time.Second
+
+func isLosslessSource(s core.PlayableSource) bool {
+	mime := strings.ToLower(strings.TrimSpace(strings.SplitN(s.MIME, ";", 2)[0]))
+	if strings.HasPrefix(mime, "video/") {
+		return false
+	}
+	switch mime {
+	case "audio/flac", "audio/x-flac", "audio/wav", "audio/x-wav", "audio/wave", "audio/aiff", "audio/x-aiff":
+		return true
+	}
+	for _, n := range []string{s.Label, s.Path, s.URL} {
+		if i := strings.IndexAny(n, "?#"); i >= 0 {
+			n = n[:i]
+		}
+		switch strings.ToLower(path.Ext(n)) {
+		case ".flac", ".wav", ".aiff", ".aif", ".ape", ".wv", ".alac":
+			return true
+		}
+	}
+	return false
+}
+
+func isLossyAudioSource(s core.PlayableSource) bool {
+	mime := strings.ToLower(strings.TrimSpace(strings.SplitN(s.MIME, ";", 2)[0]))
+	switch mime {
+	case "audio/mpeg", "audio/mp3", "audio/aac", "audio/opus", "audio/vorbis":
+		return true
+	case "", "audio/*", "application/octet-stream", "audio/mp4", "audio/ogg", "application/ogg":
+		// Ambiguous audio containers may also carry lossless codecs.
+	default:
+		return false
+	}
+	for _, name := range []string{s.Label, s.Path, s.URL} {
+		name, _, _ = strings.Cut(name, "?")
+		name, _, _ = strings.Cut(name, "#")
+		switch strings.ToLower(path.Ext(name)) {
+		case ".mp3", ".aac", ".opus", ".mpc", ".mp2":
+			return true
+		}
+	}
+	return false
+}
+
+// sourceGraceFor is the grace for other to overtake lead, or 0 for the
+// default: a lossless lead is not overtaken by a lossy copy within
+// LosslessLeadGrace.
+func sourceGraceFor(lead, other core.PlayableSource) time.Duration {
+	if isLosslessSource(lead) && !isLosslessSource(other) && isLossyAudioSource(other) {
+		return LosslessLeadGrace
+	}
+	return 0
+}
+
 // routeTieredSources reorders contiguous runs of sources sharing a non-nil
 // Tier using Ether's resolver routing (auto/usenet/debrid, measured startup,
 // and stall demotion). Untiered sources (Tier == nil) keep exact plugin order,
@@ -564,6 +668,12 @@ func OpenSources(ctx context.Context, sources []core.PlayableSource, deps Deps) 
 		Width:     2,
 		WideWidth: 4,
 		Grace:     resolver.RankedSourceGrace,
+		GraceFor: func(lead, other int) time.Duration {
+			if !strings.HasPrefix(deps.DefaultReleaseMIME, "audio/") {
+				return 0
+			}
+			return sourceGraceFor(ordered[lead], ordered[other])
+		},
 		Run: func(workCtx context.Context, i int, _ bool) sourceAttempt {
 			candCtx := workCtx
 			var candCancel context.CancelFunc
@@ -615,7 +725,7 @@ func OpenSources(ctx context.Context, sources []core.PlayableSource, deps Deps) 
 		},
 		OnResult: func(i int, a sourceAttempt) {
 			var refusal *newznab.GrabRefusal
-			if nonVideoUsenet[i] && errors.As(a.err, &refusal) {
+			if nonVideoUsenet[i] && (errors.As(a.err, &refusal) || errors.Is(a.err, core.ErrBudgetExhausted)) {
 				usenetNonVideoGrabs--
 			}
 			attempts[i] = &a
@@ -701,7 +811,7 @@ func OpenSources(ctx context.Context, sources []core.PlayableSource, deps Deps) 
 	if errors.Is(joined, core.ErrBudgetExhausted) {
 		// Individual attempts already report diagnostic details. Keep the
 		// typed quota failure when all alternatives have failed.
-		return nil, core.PlayableSource{}, core.ErrBudgetExhausted
+		return nil, core.PlayableSource{}, core.PublicIndexerBudget(joined)
 	}
 	if allUnstreamable && joined != nil {
 		return nil, core.PlayableSource{}, joined
@@ -726,7 +836,7 @@ func isConfirmedSourceFailure(err error) bool {
 		return false
 	}
 	var refusal *newznab.GrabRefusal
-	return errors.As(err, &refusal) || isPermanentRejection(err) ||
+	return errors.As(err, &refusal) || errors.Is(err, core.ErrBudgetExhausted) || isPermanentRejection(err) ||
 		errors.Is(err, core.ErrWrongContent) ||
 		errors.Is(err, ErrPluginAnswer) ||
 		errors.Is(err, ErrDigestMismatch) ||
@@ -757,7 +867,7 @@ func isPermanentRejection(err error) bool {
 	return false
 }
 
-func openRangeSource(ctx context.Context, src core.PlayableSource, deps Deps) (ByteSource, error) {
+func openRangeSource(ctx context.Context, src core.PlayableSource, digests expectedDigests, deps Deps) (ByteSource, error) {
 	tmpl, err := ParseURLTemplate(src.URL, deps.AllowHost)
 	if err != nil {
 		return nil, err
@@ -781,17 +891,34 @@ func openRangeSource(ctx context.Context, src core.PlayableSource, deps Deps) (B
 	if client == nil {
 		client = defaultStreamingHTTPClient()
 	}
-	var closeIdleConnections func()
-	if src.Connections > 1 {
-		client, closeIdleConnections = safefetch.CloneRangeHTTPClient(client, src.Connections)
+	connections := src.Connections
+	var wrapTransport func(http.RoundTripper) http.RoundTripper
+	if src.HTTPBasicAuth != nil {
+		if deps.RangeBasicAuth == nil {
+			return nil, fmt.Errorf("%w: share sign-in is unavailable", ErrHostNotAllowed)
+		}
+		rawURL, err := tmpl.Expand(TemplateVars{ItemIndex: deps.ItemIndex, HasRange: true}, deps.AllowHost)
+		if err != nil {
+			return nil, err
+		}
+		wrapTransport, connections, err = deps.RangeBasicAuth(ctx, rawURL, *src.HTTPBasicAuth, connections)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrHostNotAllowed, err)
+		}
+	} else if connections > 1 {
+		wrapTransport = deps.LimitRangeTransport
 	}
-	if src.Connections > 1 && deps.LimitRangeTransport != nil {
+	var closeIdleConnections func()
+	if connections > 1 {
+		client, closeIdleConnections = safefetch.CloneRangeHTTPClient(client, connections)
+	}
+	if wrapTransport != nil {
 		limited := *client
-		limited.Transport = deps.LimitRangeTransport(client.Transport)
+		limited.Transport = wrapTransport(client.Transport)
 		client = &limited
 	}
 	hr, err := newHTTPReaderAt(ctx, httpReaderConfig{
-		Connections:           src.Connections,
+		Connections:           connections,
 		Template:              tmpl,
 		Headers:               hdrs,
 		SecretHeaderKeys:      secretHeaderNames(src.Headers),
@@ -802,9 +929,9 @@ func openRangeSource(ctx context.Context, src core.PlayableSource, deps Deps) (B
 		Client:                client,
 		CloseIdleConnections:  closeIdleConnections,
 		AllowHost:             deps.AllowHost,
+		AuthorizeURL:          deps.AuthorizeURL,
 		Backoff:               deps.Backoff,
 	})
-	digests := digestsOf(src)
 	if err == nil {
 		resolvedMIME, merr := verifyAndResolveMIME(hr.SniffBytes(), src.MIME, hr.Name())
 		if merr != nil {
@@ -854,7 +981,7 @@ func downloadFromNoRangeResponse(
 		if noRange.size > 0 {
 			expectedSize = noRange.size
 		}
-		ref, err := deps.Cache.PutWithExpectedSHA256(ctx, cacheKey, newDigestVerifyReader(combined, digests), expectedSize, digests.sha256, resolvedMIME)
+		ref, err := digests.put(ctx, deps.Cache, cacheKey, combined, expectedSize, resolvedMIME)
 		if err != nil {
 			if errors.Is(err, blobcache.ErrTooLarge) {
 				return nil, fmt.Errorf("%w: %v", ErrSizeLimitExceeded, err)
@@ -875,7 +1002,7 @@ func downloadFromNoRangeResponse(
 	return readIntoMemoryByteSource(combined, limit, noRange.size, digests, defaultNameFromURL(rawURL), resolvedMIME)
 }
 
-func openDownloadSource(ctx context.Context, src core.PlayableSource, deps Deps) (ByteSource, error) {
+func openDownloadSource(ctx context.Context, src core.PlayableSource, digests expectedDigests, deps Deps) (ByteSource, error) {
 	limit := effectiveDownloadMaxBytes(src.MaxBytes, deps)
 	if limit > 0 && src.Size > limit {
 		return nil, fmt.Errorf("%w: declared size %d exceeds limit %d", ErrSizeLimitExceeded, src.Size, limit)
@@ -899,7 +1026,6 @@ func openDownloadSource(ctx context.Context, src core.PlayableSource, deps Deps)
 	}
 	secretKeys := secretHeaderNames(src.Headers)
 
-	digests := digestsOf(src)
 	cacheKey := digests.cacheKey(downloadCacheKey(targetURL, deps.ItemIndex))
 	name := defaultNameFromURL(targetURL)
 
@@ -922,7 +1048,10 @@ func openDownloadSource(ctx context.Context, src core.PlayableSource, deps Deps)
 		for k, v := range hdrs {
 			req.Header.Set(k, v)
 		}
-		client := wrapRedirectClient(baseClient, req.URL, req.Header, secretKeys, redirectPatterns, deps.AllowHost)
+		client := wrapRedirectClient(baseClient, req.URL, req.Header, secretKeys, redirectPatterns, deps.AllowHost, deps.AuthorizeURL)
+		if err := authorizeRequest(req, deps.AuthorizeURL); err != nil {
+			return nil, err
+		}
 		resp, err := client.Do(req)
 		if err != nil {
 			return nil, err
@@ -962,7 +1091,7 @@ func openDownloadSource(ctx context.Context, src core.PlayableSource, deps Deps)
 			if limit > 0 {
 				r = &limitEnforcingReader{r: resp.Body, max: limit}
 			}
-			ref, err := deps.Cache.PutWithExpectedSHA256(ctx, cacheKey, newDigestVerifyReader(r, digests), expectedSize, digests.sha256, src.MIME)
+			ref, err := digests.put(ctx, deps.Cache, cacheKey, r, expectedSize, src.MIME)
 			if err != nil {
 				if errors.Is(err, blobcache.ErrTooLarge) {
 					return "", fmt.Errorf("%w: %v", ErrSizeLimitExceeded, err)
@@ -1042,6 +1171,15 @@ func openDirectSource(ctx context.Context, src core.PlayableSource, deps Deps) (
 	if err != nil {
 		return nil, err
 	}
+	if deps.AuthorizeURL != nil {
+		u, err := url.Parse(expandedURL)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := deps.AuthorizeURL(ctx, u); err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrHostNotAllowed, err)
+		}
+	}
 	hdrs, err := ExpandHeaders(ctx, src.Headers, deps.Secret)
 	if err != nil {
 		return nil, err
@@ -1081,7 +1219,11 @@ func (d *DirectSource) ensureDelegate() (ByteSource, error) {
 	cp.Pattern = PatternRange
 	openCtx, cancel := context.WithTimeout(d.ctx, 30*time.Second)
 	defer cancel()
-	bs, err := openRangeSource(openCtx, cp, d.deps)
+	digests, err := digestsOf(cp)
+	if err != nil {
+		return nil, err
+	}
+	bs, err := openRangeSource(openCtx, cp, digests, d.deps)
 	if err != nil {
 		return nil, err
 	}
@@ -1121,7 +1263,7 @@ func (d *DirectSource) Close() error {
 	return nil
 }
 
-func openReleaseSource(ctx context.Context, src core.PlayableSource, deps Deps) (ByteSource, error) {
+func openReleaseSource(ctx context.Context, src core.PlayableSource, digests expectedDigests, deps Deps) (ByteSource, error) {
 	if src.Release == nil {
 		return nil, errors.New("kindstream: release pattern requires core.ReleaseHint")
 	}
@@ -1180,7 +1322,7 @@ func openReleaseSource(ctx context.Context, src core.PlayableSource, deps Deps) 
 			member = src.Release.FileHint
 		}
 		cacheSeed := ms.ReleaseID() + "|" + ms.Name()
-		return openContainerOverVolumes(ctx, vols, []io.Closer{ms}, cacheSeed, fmtHint, member, memberIdx, src.Release.Track, pwSecret, effMIME, src.MaxBytes, digestsOf(src), deps)
+		return openContainerOverVolumes(ctx, vols, []io.Closer{ms}, cacheSeed, fmtHint, member, memberIdx, src.Release.Track, pwSecret, effMIME, src.MaxBytes, digests, deps)
 	}
 
 	// A deflate-compressed member streamed out of a provider's server-side ZIP
@@ -1254,7 +1396,7 @@ func openReleaseSource(ctx context.Context, src core.PlayableSource, deps Deps) 
 			member = src.Release.FileHint
 		}
 		cacheSeed := ms.ReleaseID() + "|" + wrapped.name
-		return openContainerOverVolumes(ctx, []archive.Volume{{R: ms, Size: ms.Size()}}, []io.Closer{ms}, cacheSeed, fmtHint, member, memberIdx, src.Release.Track, pwSecret, effMIME, src.MaxBytes, digestsOf(src), deps)
+		return openContainerOverVolumes(ctx, []archive.Volume{{R: ms, Size: ms.Size()}}, []io.Closer{ms}, cacheSeed, fmtHint, member, memberIdx, src.Release.Track, pwSecret, effMIME, src.MaxBytes, digests, deps)
 	}
 
 	declaredMIME := effMIME
@@ -1271,7 +1413,7 @@ func openReleaseSource(ctx context.Context, src core.PlayableSource, deps Deps) 
 	wrapped.mime = resolvedMIME
 	keySum := sha256.Sum256([]byte(ms.ReleaseID() + "|" + wrapped.name))
 	cacheKey := "rel-" + hex.EncodeToString(keySum[:12]) + "-" + wrapped.name
-	return applyDigests(ctx, wrapped, digestsOf(src), src.MaxBytes, cacheKey, deps)
+	return applyDigests(ctx, wrapped, digests, src.MaxBytes, cacheKey, deps)
 }
 
 func fileHintMatchesFile(fileHint, fileName string) bool {
@@ -1842,18 +1984,15 @@ func readIntoMemoryByteSource(r io.Reader, limit, expectedSize int64, digests ex
 	if limit > 0 {
 		r = &limitEnforcingReader{r: r, max: limit}
 	}
-	data, err := io.ReadAll(r)
+	if digests.size <= 0 {
+		digests.size = expectedSize
+	}
+	data, err := io.ReadAll(newDigestVerifyReader(r, digests))
 	if err != nil {
 		return nil, err
 	}
 	if expectedSize > 0 && int64(len(data)) != expectedSize {
 		return nil, fmt.Errorf("kindstream: size mismatch: got %d bytes, want %d", len(data), expectedSize)
-	}
-	if digests.size <= 0 {
-		digests.size = expectedSize
-	}
-	if err := digests.verifyBytes(data); err != nil {
-		return nil, err
 	}
 	head := data[:min(len(data), probeHeadBytes)]
 	resolvedMIME, err := verifyAndResolveMIME(head, declaredMIME, name)

@@ -174,6 +174,17 @@ func (s *Service) preferSteadyAtTune(c Channel, key broadcastKey) bool {
 		return true
 	}
 	for _, src := range s.orderedSourceCandidates(c) {
+		if history, ok := s.sourceHistory(c.ID, src); ok {
+			if facts := history.TuneFacts; facts != nil && s.o.Now().Sub(facts.At) < tuneFactsLifetime {
+				code, _ := steadyRefusal(&facts.Info)
+				if code == steadyRefusedUHD || code == steadyRefusedHDR {
+					// The Direct tune verifies the current stream. Avoid a
+					// separate Steady admission probe for a feed that Steady
+					// could not serve when last measured.
+					return false
+				}
+			}
+		}
 		return s.steadyClass(c, src) == steadyClassFlaky
 	}
 	return false
@@ -405,18 +416,22 @@ func (s *Service) screenPlan(c Channel, runner transcode.ContinuousRunner, forma
 	return s.signalPlan(c, "reconnecting", "", format)
 }
 func (s *Service) startBroadcast(ctx context.Context, ss *session) error {
+	return s.startBroadcastWithRelaySeed(ctx, ss, nil)
+}
+
+func (s *Service) startBroadcastWithRelaySeed(ctx context.Context, ss *session, relaySeed **steadyLink) error {
 	if err := ss.live(ctx); err != nil {
 		return err
 	}
-	failed, err := s.startBroadcastAttempt(ctx, ss, nil)
+	failed, err := s.startBroadcastAttempt(ctx, ss, nil, relaySeed)
 	if failed != nil && ss.live(ctx) == nil {
 		s.sessionLog(ss).Info("live broadcast retrying cold", "reason", err)
-		_, err = s.startBroadcastAttempt(ctx, ss, failed)
+		_, err = s.startBroadcastAttempt(ctx, ss, failed, relaySeed)
 	}
 	return err
 }
 
-func (s *Service) startBroadcastAttempt(ctx context.Context, ss *session, failed *broadcast) (*broadcast, error) {
+func (s *Service) startBroadcastAttempt(ctx context.Context, ss *session, failed *broadcast, relaySeed **steadyLink) (*broadcast, error) {
 	ss.mu.Lock()
 	c, user, caps, refused := ss.info.Channel, ss.user, ss.caps, ss.steadyRefused
 	ss.mu.Unlock()
@@ -469,7 +484,7 @@ func (s *Service) startBroadcastAttempt(ctx context.Context, ss *session, failed
 			direct := ss.direct
 			inputURL := ss.inputURL
 			ss.mu.Unlock()
-			admitted, code, detail, admissionErr = s.admitSteadySeed(ctx, c, direct, ss.cachedMasterFor(inputURL))
+			admitted, code, detail, admissionErr = s.admitSteadySeed(ctx, c, direct, ss.cachedMasterFor(inputURL), relaySeed)
 			if admissionErr != nil {
 				return nil, admissionErr
 			}
@@ -687,9 +702,12 @@ func (s *Service) launchBroadcast(ctx context.Context, ss *session, l broadcastL
 				cm = admitted.link.ss.cachedMasterFor(adURL)
 			}
 			provider := &providerBroadcastPlanner{s: s, channel: c, format: format, runner: runner, ladder: newSteadyLadder(), direct: direct, manifest: cm}
-			if admitted != nil && admitted.link != nil {
-				provider.primed = admitted.link
-				provider.ladder.next = admitted.link.src.ID
+			if admitted != nil {
+				provider.startupOutage = admitted.outage
+				if admitted.link != nil {
+					provider.primed = admitted.link
+					provider.ladder.next = admitted.link.src.ID
+				}
 			}
 			planner = provider
 		}

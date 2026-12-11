@@ -13,36 +13,34 @@ Start here: [libraries and the catalogue](#libraries-catalogue-and-home),
 
 ## Jellyfin and Emby apps
 
-Jellyfin, Emby and Silo support ships in 0.3.0 without per-app certification.
-The 0.3.0 certification waivers cover partial or pending device checks. Swiftfin,
-Infuse and Silo passed Apple TV checks for browsing, direct play, resume and
-sign-in. The reason for each waiver is in
+These tables record the 0.4 Jellyfin, Emby and Silo device review.
+The reason for each waiver is in
 `docs/certification/matrix.json`. Direct, remux, and transcode are separate
 results. A release tag does not publish until this matrix is reviewed for that
 minor (`scripts/certification-gate`). `unsupported` means the review is finished
-and the app cannot work with Ether.
+and the app cannot use that feature with Ether.
 
 Downloads: not supported.
 
 <!-- certification-matrix:jellyfin -->
 | Client | Version | Browse | Direct | Remux | Transcode | Resume | Watched | Skip intro | Subtitles | Live TV | Quick Connect |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Jellyfin for Android TV | Not tested | waived | waived | waived | waived | waived | waived | waived | waived | waived | waived |
-| Swiftfin | tvOS, Nov 2026 | waived | waived | waived | waived | waived | waived | waived | waived | waived | waived |
-| Findroid | Not tested | waived | waived | waived | waived | waived | waived | waived | waived | waived | waived |
-| Streamyfin | Not tested | waived | waived | waived | waived | waived | waived | waived | waived | waived | waived |
-| Infuse | 8.5.9 | waived | waived | waived | waived | waived | waived | waived | waived | waived | waived |
+| Jellyfin for Android TV | 0.20.1 | pass | pass | pass | pass | pass | pass | pass | pass | pass | pass |
+| Swiftfin | 1.7.1 | pass | pass | pass | pass | pass | pass | pass | pass | pass | pass |
+| Findroid | 1.2.0 | pass | pass | pass | unsupported | pass | pass | pass | pass | unsupported | pass |
+| Streamyfin | 0.55.1 | pass | pass | pass | pass | pass | pass | pass | pass | pass | pass |
+| Infuse | 8.5.12 | pass | pass | waived | pass | pass | pass | pass | pass | unsupported | unsupported |
 | JellyCon | Not tested | waived | waived | waived | waived | waived | waived | waived | waived | waived | waived |
-| Jellyfin for Roku | Not tested | waived | waived | waived | waived | waived | waived | waived | waived | waived | waived |
+| Jellyfin for Roku | 3.2.5 | pass | pass | pass | pass | pass | pass | pass | pass | pass | pass |
 <!-- /certification-matrix:jellyfin -->
 
 <!-- certification-matrix:emby -->
 | Client | Version | Browse | Direct | Remux | Transcode | Resume | Watched | Skip intro | Subtitles | Live TV | Quick Connect |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | Emby Web (externally hosted) | Not tested | waived | waived | waived | waived | waived | waived | waived | waived | waived | waived |
-| Emby for iOS (web-shell) | Version unknown | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported |
-| Emby for Android phones (web-shell) | Version unknown | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported |
-| Emby for Android TV | Version unknown | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported |
+| Emby for iOS (web-shell) | 2.2.59 | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported |
+| Emby for Android phones (web-shell) | 3.5.79 | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported |
+| Emby for Android TV | 2.5.03a | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported |
 | Emby for Windows (Microsoft Store web-shell) | Version unknown | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported |
 | Emby TV app (reported web-shell) | Model and version unknown | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported |
 | Emby for TV (Apple TV, 2.x web-shell) | 2.0.9 | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported |
@@ -155,7 +153,7 @@ seek; this has not yet been verified on the physical devices.
 | Client | Version | Browse | Direct | Remux | Transcode | Resume | Watched | Subtitles | Device pairing |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | Silo for Apple TV, iOS and macOS | tvOS, Nov 2026 | waived | waived | waived | waived | waived | waived | waived | waived |
-| Silo for Android and Android TV | Not tested | waived | waived | waived | waived | waived | waived | waived | waived |
+| Silo for Android and Android TV | Android 1.2.0 / Android TV 1.0.0 | pass | pass | pass | pass | pass | pass | pass | pass |
 <!-- /certification-matrix:silo -->
 
 ## Apps and client support
@@ -694,6 +692,12 @@ Sharing a server with a friend does not grant access to that friend's Plex
 Watchlist. Trakt watchlist monitoring is a separate option and requires that
 viewer's linked account.
 
+When **Watchlist monitoring** is on, Ether also syncs MDBList watchlists for
+linked viewers. Turn on MDBList in **Integrations**, then link each viewer's
+key under their **Connected accounts**. If the owner hasn't linked a
+personal MDBList key, Ether uses the MDBList key from **Ratings** for the
+owner's watchlist only.
+
 For a hand-picked list, create a collection and add it to Home from
 **Where it shows** in the collection editor.
 
@@ -813,6 +817,15 @@ fallback. Version lookup itself remains cache-only.
 
 Search also accepts descriptions such as "90s thrillers under 100 mins" and offers a
 matching collection; rate it to keep it as a personal collection.
+
+Plex can Direct Play a compatible Usenet file after its source passes the
+health check. For a source that has not passed a complete check, Ether can use
+Direct Stream when it can keep the original picture and sound. This lets Ether
+switch to another copy if the source fails during playback. Direct Stream can
+also be needed after Ether switches sources and the original file's byte ranges
+are no longer available. On an unverified source, Plex for Android can also
+convert a surround track that its streaming player cannot use. Activity shows
+the reason for these sessions.
 
 These settings have no dedicated pages yet. The owner UI lists them alongside
 the server's general settings; they are stored in the server's configuration
@@ -1558,8 +1571,9 @@ stops applying that subscription immediately.
 
 A `dead` row without scopes applies to every provider. A scoped row applies
 only if it covers all enabled providers, including backfill. A scope can be a
-host name, domain suffix, or the configured Backbone name. Other verdicts
-describe the release itself. Search digests are matched before grabbing the
+host name, domain suffix, or backbone name. If you leave Backbone blank,
+Ether can match a backbone scope using a recognised provider domain. Other
+verdicts describe the release itself. Search digests are matched before grabbing the
 NZB. The content digest is matched as soon as the NZB is available.
 
 Set **Release health hub URL** to the base address of a trusted service. The

@@ -84,13 +84,22 @@ func TestTrailerPreviewPurposeIsolation(t *testing.T) {
 		}
 		return w.Code
 	}
+	if rows := b.ShortMediaSessions(); len(rows) != 0 {
+		t.Fatalf("unused preview grant counted as activity: %+v", rows)
+	}
 	if code := serve(grant, &access); code != 200 {
 		t.Fatal("preview not playable", code)
+	}
+	if rows := b.ShortMediaSessions(); len(rows) != 1 || rows[0].ID != grant.SessionID {
+		t.Fatalf("recent preview delivery missing: %+v", rows)
 	}
 	// A resume before the idle deadline renews the grant beyond the original
 	// two-minute cutoff, even if the broker prunes between requests.
 	for range 2 {
 		now = now.Add(90 * time.Second)
+		if rows := b.ShortMediaSessions(); len(rows) != 0 {
+			t.Fatalf("idle preview still counts as activity: %+v", rows)
+		}
 		b.mu.Lock()
 		b.prunePreviewsLocked()
 		b.mu.Unlock()

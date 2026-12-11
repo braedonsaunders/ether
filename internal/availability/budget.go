@@ -40,7 +40,7 @@ func (s *Service) budgetContext(ctx context.Context, kind requestKind) context.C
 	feed := kind != verifyCheck
 	// Feed polls are re-tagged as feed by the indexer manager.
 	ctx = core.WithIndexerPurpose(ctx, core.IndexerPurposeAvailability)
-	if (kind == verifyCheck || kind == channelSearch) && cfg.Verify {
+	if (kind == verifyCheck && s.checksEnabled(cfg)) || (kind == channelSearch && cfg.Verify) {
 		ctx = core.WithSpeculativeGrabs(ctx)
 	}
 	ctx = core.WithForegroundReserve(ctx, cfg.ReservePercent)
@@ -53,7 +53,7 @@ func (s *Service) budgetContext(ctx context.Context, kind requestKind) context.C
 		if s.d.Active != nil && s.d.Active() && !feed {
 			return context.Canceled
 		}
-		if (feed && kind != channelSearch && !live.Monitor) || (!feed && !live.Verify) {
+		if (feed && kind != channelSearch && !live.Monitor) || (!feed && !s.checksEnabled(live)) {
 			return context.Canceled
 		}
 		switch resource {

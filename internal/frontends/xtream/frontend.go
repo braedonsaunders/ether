@@ -23,6 +23,8 @@ import (
 
 type Frontend struct{}
 
+const MountPath = "/xtream"
+
 func (Frontend) Describe() frontend.Descriptor {
 	return frontend.Descriptor{ID: "xtream", Name: "IPTV apps (Xtream)", Version: "1.0", SettingsSchema: frontend.AccountSchema("xtream")}
 }
@@ -98,13 +100,13 @@ func (i *instance) Handler() http.Handler {
 		}
 		r = r.Clone(ctx)
 		u := *r.URL
-		u.Path = strings.TrimPrefix(u.Path, "/xtream")
+		u.Path = strings.TrimPrefix(u.Path, MountPath)
 		r.URL = &u
 		i.router.ServeHTTP(w, r)
 	})
 }
 func (*instance) Listeners() []frontend.ListenerSpec {
-	return []frontend.ListenerSpec{{Shared: true, PathPrefix: "/xtream"}}
+	return []frontend.ListenerSpec{{Shared: true, PathPrefix: MountPath}}
 }
 func (*instance) Discovery() []frontend.Announcer { return nil }
 func (*instance) Status(context.Context) frontend.Status {

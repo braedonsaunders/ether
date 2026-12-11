@@ -265,6 +265,38 @@
       "note": "sdk",
       "certification": "pending"
     },
+    {"protocol": "jellyfin", "name": "VidHub", "identity": {"product": "VidHub", "platform": "iOS"}, "devices": ["iOS", "Apple TV"], "directPlay": "reported", "certification": "pending", "products": ["VidHub", "VidHub/"]},
+    {"protocol": "emby", "name": "VidHub", "identity": {"product": "VidHub", "platform": "iOS"}, "devices": ["iOS", "Apple TV"], "directPlay": "reported", "certification": "pending", "products": ["VidHub", "VidHub/"]},
+    {"protocol": "plex", "name": "VidHub", "identity": {"product": "VidHub", "platform": "iOS"}, "devices": ["iOS", "Apple TV"], "directPlay": "reported", "certification": "pending", "products": ["VidHub", "VidHub/"]},
+    {"protocol": "jellyfin", "name": "Cedar", "identity": {"product": "Cedar", "platform": "iOS"}, "devices": ["iOS", "Apple TV"], "directPlay": "reported", "certification": "pending"},
+    {"protocol": "emby", "name": "Cedar", "identity": {"product": "Cedar", "platform": "iOS"}, "devices": ["iOS", "Apple TV"], "directPlay": "reported", "certification": "pending"},
+    {"protocol": "plex", "name": "Cedar", "identity": {"product": "Cedar", "platform": "iOS"}, "devices": ["iOS", "Apple TV"], "directPlay": "reported", "certification": "pending"},
+    {"protocol": "jellyfin", "name": "Zaply", "identity": {"product": "Zaply", "platform": "iOS"}, "devices": ["iOS", "Apple TV"], "directPlay": "reported", "certification": "pending"},
+    {"protocol": "emby", "name": "Zaply", "identity": {"product": "Zaply", "platform": "iOS"}, "devices": ["iOS", "Apple TV"], "directPlay": "reported", "certification": "pending"},
+    {"protocol": "plex", "name": "Zaply", "identity": {"product": "Zaply", "platform": "iOS"}, "devices": ["iOS", "Apple TV"], "directPlay": "reported", "certification": "pending"},
+    {"protocol": "jellyfin", "name": "Rex", "identity": {"product": "Rex", "platform": "iOS"}, "devices": ["iOS", "Apple TV"], "directPlay": "reported", "certification": "pending"},
+    {"protocol": "emby", "name": "Rex", "identity": {"product": "Rex", "platform": "iOS"}, "devices": ["iOS", "Apple TV"], "directPlay": "reported", "certification": "pending"},
+    {"protocol": "plex", "name": "Rex", "identity": {"product": "Rex", "platform": "iOS"}, "devices": ["iOS", "Apple TV"], "directPlay": "reported", "certification": "pending"},
+    {"protocol": "jellyfin", "name": "Odin", "identity": {"product": "Odin", "platform": "iOS"}, "devices": ["iOS", "Apple TV"], "directPlay": "reported", "certification": "pending"},
+    {"protocol": "jellyfin", "name": "SenPlayer", "identity": {"product": "SenPlayer", "platform": "iOS"}, "devices": ["iOS", "Apple TV"], "directPlay": "reported", "certification": "pending"},
+    {"protocol": "emby", "name": "SenPlayer", "identity": {"product": "SenPlayer", "platform": "iOS"}, "devices": ["iOS", "Apple TV"], "directPlay": "reported", "certification": "pending"},
+    {"protocol": "emby", "name": "Reflix", "identity": {"product": "Reflix", "platform": "iOS"}, "devices": ["iOS", "Apple TV"], "directPlay": "reported", "certification": "pending"},
+    {"protocol": "plex", "name": "Dusk", "identity": {"product": "Dusk", "platform": "iOS"}, "devices": ["iOS", "Apple TV"], "directPlay": "reported", "certification": "pending"},
+    {"protocol": "jellyfin", "name": "Dusk", "identity": {"product": "Dusk", "platform": "iOS"}, "devices": ["iOS", "Apple TV"], "directPlay": "reported", "certification": "pending"},
+    {"protocol": "jellyfin", "name": "Vivid", "identity": {"product": "Vivid", "platform": "iOS"}, "devices": ["iOS", "Apple TV"], "directPlay": "reported", "certification": "pending", "products": ["Vivid", "Vivid iPhone"]},
+    {"protocol": "emby", "name": "Vivid", "identity": {"product": "Vivid", "platform": "iOS"}, "devices": ["iOS", "Apple TV"], "directPlay": "reported", "certification": "pending", "products": ["Vivid", "Vivid iPhone"]},
+    {"protocol": "silo", "name": "Vivid", "identity": {"product": "Vivid", "platform": "iOS"}, "devices": ["iOS", "Apple TV"], "directPlay": "reported", "certification": "pending", "products": ["Vivid", "Vivid iPhone"]},
+    {"protocol": "plex", "name": "Coax", "identity": {"product": "Coax", "platform": "iOS"}, "devices": ["iOS", "Apple TV"], "directPlay": "reported", "certification": "pending", "products": ["Coax", "Coax: Relax with Coax"]},
+    {"protocol": "jellyfin", "name": "JellyTV", "identity": {"product": "JellyTV", "platform": "iOS"}, "devices": ["iOS", "Apple TV"], "directPlay": "reported", "certification": "pending"},
+    {"protocol": "jellyfin", "name": "Zuno", "identity": {"product": "Zuno", "platform": "iOS"}, "devices": ["iOS", "Apple TV"], "directPlay": "reported", "certification": "pending"},
+    {"protocol": "plex", "name": "Zuno", "identity": {"product": "Zuno", "platform": "iOS"}, "devices": ["iOS", "Apple TV"], "directPlay": "reported", "certification": "pending"},
+    {"protocol": "jellyfin", "name": "LiquidFin", "identity": {"product": "LiquidFin", "platform": "iOS"}, "devices": ["iOS", "Apple TV"], "directPlay": "reported", "certification": "pending"},
+    {"protocol": "jellyfin", "name": "Moonfin", "identity": {"product": "Moonfin", "platform": "iOS"}, "devices": ["iOS", "Apple TV"], "directPlay": "reported", "certification": "pending", "products": ["Moonfin", "Moonfin for iOS"]},
+    {"protocol": "emby", "name": "Moonfin", "identity": {"product": "Moonfin", "platform": "iOS"}, "devices": ["iOS", "Apple TV"], "directPlay": "reported", "certification": "pending", "products": ["Moonfin", "Moonfin for iOS"]},
+    {"protocol": "jellyfin", "name": "NowSeen", "identity": {"product": "NowSeen", "platform": "iOS"}, "devices": ["iOS", "Apple TV"], "directPlay": "reported", "certification": "pending"},
+    {"protocol": "emby", "name": "NowSeen", "identity": {"product": "NowSeen", "platform": "iOS"}, "devices": ["iOS", "Apple TV"], "directPlay": "reported", "certification": "pending"},
+    {"protocol": "plex", "name": "NowSeen", "identity": {"product": "NowSeen", "platform": "iOS"}, "devices": ["iOS", "Apple TV"], "directPlay": "reported", "certification": "pending"},
+    {"protocol": "silo", "name": "NowSeen", "identity": {"product": "NowSeen", "platform": "iOS"}, "devices": ["iOS", "Apple TV"], "directPlay": "reported", "certification": "pending"},
     {
       "protocol": "silo",
       "name": "Silo for Apple TV",
@@ -468,6 +500,94 @@
     }
   },
   "definitions": [
+    {
+      "id": "infuse-ipad",
+      "role": "policy",
+      "class": "mobile",
+      "family": "Infuse",
+      "dolbyVisionProfiles": [5, 8],
+      "match": {"all": [
+        {"field": "product", "op": "equals", "value": "Infuse-Direct"},
+        {"field": "platform", "op": "equals", "value": "iPadOS"},
+        {"field": "version", "op": "equals", "value": "8.5.12"}
+      ]}
+    },
+    {
+      "id": "infuse-ipad",
+      "role": "playback",
+      "class": "mobile",
+      "family": "Infuse",
+      "video": ["h264", "hevc"],
+      "audio": ["aac", "ac3"],
+      "containers": ["mp4", "mkv"],
+      "maxHeight": 2160,
+      "hdr10": true,
+      "dolbyVision": true,
+      "match": {"all": [
+        {"field": "product", "op": "equals", "value": "Infuse-Direct"},
+        {"field": "platform", "op": "equals", "value": "iPadOS"},
+        {"field": "version", "op": "equals", "value": "8.5.12"}
+      ]}
+    },
+    {
+      "id": "macos",
+      "role": "override-alias",
+      "match": {"all": [
+        {"field": "platform", "op": "equals", "value": "macos"}
+      ], "none": [{"field": "product", "op": "equals", "value": "vela"}]}
+    },
+    {
+      "id": "apple-third-party",
+      "role": "override-alias",
+      "match": {"any": [
+        {"field": "product", "op": "equals", "value": "reflix"},
+        {"field": "product", "op": "equals", "value": "rex"},
+        {"field": "product", "op": "equals", "value": "dusk"},
+        {"field": "product", "op": "equals", "value": "vivid iphone"},
+        {"field": "product", "op": "prefix", "value": "coax:"},
+        {"field": "product", "op": "equals", "value": "jellytv"},
+        {"field": "product", "op": "equals", "value": "zuno"},
+        {"field": "product", "op": "equals", "value": "liquidfin"},
+        {"field": "product", "op": "equals", "value": "moonfin for ios"},
+        {"field": "product", "op": "equals", "value": "nowseen"},
+        {"field": "product", "op": "equals", "value": "zaply"}
+      ]}
+    },
+    {
+      "id": "apple-software-player",
+      "role": "override-alias",
+      "match": {"any": [
+        {"field": "product", "op": "equals", "value": "senplayer"},
+        {"field": "product", "op": "equals", "value": "odin"},
+        {"all": [{"field": "product", "op": "equals", "value": "cedar"},{"any": [{"field": "platform", "op": "equals", "value": "tvos"},{"field": "platform", "op": "equals", "value": "ios"},{"field": "platform", "op": "equals", "value": "ipados"},{"field": "platform", "op": "equals", "value": "macos"}]}]}
+      ]}
+    },
+    {
+      "id": "vidhub",
+      "role": "override-alias",
+      "match": {"any": [
+        {"field": "product", "op": "equals", "value": "vidhub"},
+        {"field": "product", "op": "prefix", "value": "vidhub/"}
+      ]}
+    },
+    {
+      "id": "infuse",
+      "role": "override-alias",
+      "match": {"all": [
+        {"field": "product", "op": "equals", "value": "Infuse-Direct"},
+        {"field": "platform", "op": "equals", "value": "iPadOS"},
+        {"field": "version", "op": "equals", "value": "8.5.12"}
+      ]}
+    },
+    {
+      "id": "ios",
+      "role": "override-alias",
+      "match": {"all": [
+        {"field": "product", "op": "equals", "value": "Infuse-Direct"},
+        {"field": "platform", "op": "equals", "value": "iPadOS"},
+        {"field": "version", "op": "equals", "value": "8.5.12"}
+      ]}
+    },
     {
       "id": "meta-quest",
       "role": "policy",
@@ -1714,8 +1834,7 @@
             {"field": "platform", "op": "equals", "value": "android"},
             {"field": "platform", "op": "equals", "value": "ios"}
           ]}
-        ]},
-        {"field": "product", "op": "contains", "value": "infuse"}
+        ]}
       ]}
     }
   ]

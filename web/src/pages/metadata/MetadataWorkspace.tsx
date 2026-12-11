@@ -1,7 +1,7 @@
-import { Button, SubtabNav } from "@braedonsaunders/appkit-ui";
+import { Button } from "@braedonsaunders/appkit-ui";
 import type { ReactNode } from "react";
 import { useNavigate } from "react-router-dom";
-import { useRouteTab } from "../../components/layout";
+import { PageTabBar, useRouteTab } from "../../components/layout";
 import { Workspace } from "../../components/workspace";
 import { localized, t } from "../../i18n";
 import "./metadata.css";
@@ -31,31 +31,28 @@ export function MetadataWorkspace({
   return (
     <Workspace
       title={t("Metadata")}
-      actions={
-        <>
-          {/* Page actions sit left of the subtabs so the subtabs keep the
-              same place on every Metadata subtab. */}
-          {actions}
-          <SubtabNav
-            ariaLabel={t("Metadata sections")}
-            active={active}
-            onSelect={(next) => navigate(`/metadata/${next}`)}
-            tabs={sections}
-            className="[&_button]:py-1.5"
-          />
-          {!fullWidth ? (
-            <Button
-              size="sm"
-              variant="ghost"
-              className="lg:hidden"
-              onClick={() =>
-                document.querySelector(".metadata-canvas")?.scrollIntoView({ block: "start" })
-              }
-            >
-              {t("Preview ↓")}
-            </Button>
-          ) : null}
-        </>
+      actions={actions}
+      tabs={
+        <PageTabBar
+          ariaLabel={t("Metadata sections")}
+          active={active}
+          onSelect={(next) => navigate(`/metadata/${next}`)}
+          tabs={sections}
+          actions={
+            !fullWidth ? (
+              <Button
+                size="sm"
+                variant="ghost"
+                className="lg:hidden"
+                onClick={() =>
+                  document.querySelector(".metadata-canvas")?.scrollIntoView({ block: "start" })
+                }
+              >
+                {t("Preview ↓")}
+              </Button>
+            ) : null
+          }
+        />
       }
       asideLabel={t("Metadata controls")}
       mainLabel={t("Metadata preview")}

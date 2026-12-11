@@ -248,7 +248,8 @@ type Server struct {
 	ClusterWeight int `json:"clusterWeight,omitempty"`
 	// WebFrameOrigins permits embedding the owner UI in these exact HTTP(S)
 	// origins (for example a dashboard). Empty denies framing everywhere.
-	WebFrameOrigins []string `json:"webFrameOrigins,omitempty"`
+	WebFrameOrigins []string     `json:"webFrameOrigins,omitempty"`
+	Contact         OwnerContact `json:"contact,omitzero"`
 }
 
 // PausedStreamRetention returns the configured paused-stream retention, or 0
@@ -755,10 +756,14 @@ type Resolver struct {
 	// sources have measurements; "usenet" or "debrid" always prefer one.
 	// Quality is never traded for speed (see resolver/routing.go).
 	SourcePreference string `json:"sourcePreference,omitempty"`
-	// SourceAlwaysFirst puts the preferred source first even when the
-	// other source has a better or better-fitting release: every Usenet
-	// release, or every known-cached debrid release, before the rest. The
-	// other source is still the fallback. Needs "usenet" or "debrid".
+	// SourceAlwaysFirst makes the preferred source an override rather than
+	// a tie-break. Needs "usenet" or "debrid".
+	//   - "usenet" (Always Usenet): only Usenet releases, and local files
+	//     on Auto, are used. Other sources are never tried, and owner pins
+	//     and saved version choices on them are skipped.
+	//   - "debrid" (Always cached debrid): every known-cached debrid
+	//     release goes before the rest, even when another release is
+	//     better or fits better. The other releases stay as fallbacks.
 	SourceAlwaysFirst bool `json:"sourceAlwaysFirst,omitempty"`
 	// SourceScoreMargin is how far below the leader's score a release of
 	// the same quality tier may be and still be moved first for its
@@ -794,7 +799,8 @@ type Quality struct {
 	// MigratedRules marks the one-time move of the v0.3.20 mapping
 	// (per-media defaults, library profiles, remote and viewer caps) into
 	// rules as done, so cluster peers do not repeat it.
-	MigratedRules int `json:"migratedRules,omitempty"`
+	MigratedRules  int `json:"migratedRules,omitempty"`
+	FormatDefaults int `json:"formatDefaults,omitempty"`
 	// RulesMigration is the v0.3.20 mapping config load could not finish
 	// alone (it needs the libraries and viewers); the app applies it once
 	// at startup and clears it. Delete with the migration.

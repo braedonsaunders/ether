@@ -11,6 +11,10 @@ export interface TitleCard {
   manualType?: "movie" | "other" | "show" | "episode" | "season";
   key: string;
   type: MediaKind;
+  contentKind?: PluginCollectionKind;
+  mediaClass?: string;
+  kindLabel?: string;
+  itemRef?: string;
   tmdbId?: number;
   title: string;
   year?: number;
@@ -103,7 +107,7 @@ const RULE_FIELDS = [
   "addedAt",
 ] as const;
 export type RuleField =
-  (typeof RULE_FIELDS)[number] | `browse:${string}` | "group" | "viewer" | "library";
+  (typeof RULE_FIELDS)[number] | `browse:${string}` | "group" | "viewer" | "library" | "tag";
 
 const RULE_OPS = [
   "is",
@@ -183,7 +187,15 @@ export type Refresh = "live" | "hourly" | "daily" | "weekly";
 export type ArtworkMode = "auto" | "collage" | "backdrop" | "tmdb" | "custom";
 export type DeviceClass = "tv" | "mobile" | "web" | "desktop";
 
+export type PluginCollectionKind = `plugin:${string}:${string}`;
+
+export type CollectionOrder =
+  "existing" | "alphabetical" | "newest" | "updated" | "size" | "custom";
+
 export interface CollectionSpec {
+  watchOrder?: boolean;
+  sortTitle?: string;
+  favorite?: boolean;
   updates?: "viewer" | "live";
   rowPluginId?: string;
   rowPluginName?: string;
@@ -195,7 +207,7 @@ export interface CollectionSpec {
   id?: string;
   name: string;
   description?: string;
-  mediaType: "movie" | "show" | "mixed";
+  mediaType: "movie" | "show" | "mixed" | PluginCollectionKind;
   contentScope?: string[];
   sources: Source[];
   match: "all" | "any";

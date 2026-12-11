@@ -1,3 +1,4 @@
+import { PinUpkeepSetting, useAvailabilityDraft } from "../libraries/browser/NewReleasesSettings";
 import {
   Badge,
   Button,
@@ -20,9 +21,10 @@ import {
   hasReleaseQuality,
   qualityLabel,
   releaseConsole,
+  releaseReasonLabel,
   type Pin,
 } from "../../lib/releases";
-import { ReleaseSearch } from "./Search";
+import { releaseTitleHref } from "../libraries/browser/releaseTitleHref";
 import { pagedTableLabels } from "../../i18n/appkit-labels";
 import { pinModeLabel } from "./pinMode";
 
@@ -55,12 +57,6 @@ export function PinUpkeepStatus({ pin }: { pin: Pin }) {
   );
 }
 
-/** The Pinned page with a title's releases already searched. */
-export function searchLink(key: string, title: string) {
-  return `/releases/pinned?key=${encodeURIComponent(key)}&title=${encodeURIComponent(title)}`;
-}
-
-/** Find a release to pin, then the releases already pinned, newest first. */
 export function PinnedTab() {
   const state = useAsync((signal) => releaseConsole.pins(signal), []);
   const [busy, setBusy] = useState<string | null>(null);
@@ -98,18 +94,11 @@ export function PinnedTab() {
     }
   };
 
+  const availability = useAvailabilityDraft();
+
   return (
     <>
-      <ReleaseSearch onPinsChanged={() => void state.reload()} />
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <p className="max-w-2xl text-sm text-fg-muted">
-          {t(
-            "A pinned release plays first in Auto, even before the release date or when your release rules would skip it.",
-          )}{" "}
-          {t(
-            "If the pinned file can't play, Ether keeps the pin. Turning on fallback lets Ether try another release.",
-          )}
-        </p>
+      <div className="flex flex-wrap items-center justify-end gap-3">
         <Button variant="outline" size="sm" onClick={() => void state.reload()}>
           <RefreshCw size={14} /> {t("Refresh")}
         </Button>
@@ -129,18 +118,7 @@ export function PinnedTab() {
             searchPlaceholder: t("Filter by title or release…"),
           })}
           defaultSort={{ key: "pinned", dir: "desc" }}
-          empty={
-            <EmptyState
-              icon={<PinIcon />}
-              title={t("No pinned releases")}
-              description={t("Search a title and pin the release you want it to play.")}
-              action={
-                <Link to="/releases/pinned" className="text-sm text-primary underline">
-                  {t("Search releases")}
-                </Link>
-              }
-            />
-          }
+          empty={<EmptyState icon={<PinIcon />} title={t("No pinned releases")} />}
           columns={[
             {
               key: "title",
@@ -150,7 +128,7 @@ export function PinnedTab() {
               cell: (p) => (
                 <span className="block">
                   <Link
-                    to={searchLink(p.titleKey, p.titleName)}
+                    to={releaseTitleHref(p.titleKey)}
                     className="font-medium text-fg hover:underline"
                   >
                     {p.titleName || p.titleKey}
@@ -204,7 +182,9 @@ export function PinnedTab() {
                 <span className="block">
                   <PinStatusBadge pin={p} />
                   {p.lastReason ? (
-                    <span className="mt-1 block text-xs text-fg-muted">{p.lastReason}</span>
+                    <span className="mt-1 block text-xs text-fg-muted">
+                      {releaseReasonLabel(p.lastReason)}
+                    </span>
                   ) : null}
                   {p.lastStatus ? (
                     <span className="block text-[11px] text-fg-subtle">
@@ -245,6 +225,12 @@ export function PinnedTab() {
           ]}
         />
       )}
+      {availability.draft ? (
+        <>
+          <PinUpkeepSetting availability={availability.draft} onChange={availability.setDraft} />
+          {availability.saveBar}
+        </>
+      ) : null}
     </>
   );
 }

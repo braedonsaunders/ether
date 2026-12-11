@@ -168,8 +168,10 @@ func (i *instance) Handler() http.Handler {
 		next.ServeHTTP(w, r)
 	})
 }
+func (Frontend) ReservedPaths() []string { return []string{MountPath} }
+
 func (*instance) Listeners() []frontend.ListenerSpec {
-	return []frontend.ListenerSpec{{Shared: true, PathPrefix: MountPath}}
+	return frontend.SharedListenerSpecs(Frontend{}.ReservedPaths())
 }
 func (*instance) Discovery() []frontend.Announcer { return nil }
 func (*instance) Status(context.Context) frontend.Status {
@@ -219,7 +221,8 @@ func (i *instance) manifest(w http.ResponseWriter, r *http.Request) {
 	// One catalog per published library whose presentation is a valid
 	// Stremio type (spec §6.4). The library's catalog id is ether-lib-<id>;
 	// plugin items are addressed as pk: ItemRefs.
-	catalogs = append(catalogs, i.libraryCatalogs(r, viewer)...)
+	catalogs = append(catalogs, libraryCatalogs(views)...)
+	catalogs = append(catalogs, i.collectionCatalogs(r, viewer, deviceFor(credential))...)
 	writeJSON(w, map[string]any{
 		"id": "org.ether.viewer", "version": "1.0.0", "name": "Ether",
 		"types": []string{"movie", "series", "channel", "tv"}, "resources": []string{"catalog", "meta", "stream"},
@@ -231,14 +234,7 @@ func (i *instance) manifest(w http.ResponseWriter, r *http.Request) {
 // libraryCatalogs lists one ether-lib-<id> catalog for every library the
 // viewer may open whose Stremio presentation type is one Stremio accepts,
 // built-in and plugin alike.
-func (i *instance) libraryCatalogs(r *http.Request, viewer *frontend.Viewer) []any {
-	if i.host.Experience == nil {
-		return nil
-	}
-	views, err := i.host.Experience.Views(r.Context(), viewer)
-	if err != nil {
-		return nil
-	}
+func libraryCatalogs(views []frontend.View) []any {
 	out := make([]any, 0, len(views))
 	for _, view := range views {
 		typ := stremioLibraryType(view)

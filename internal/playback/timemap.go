@@ -18,7 +18,7 @@ func keyframesOf(points []IndexPoint) []core.KeyframePoint {
 	}
 	out := make([]core.KeyframePoint, len(points))
 	for i, p := range points {
-		out[i] = core.KeyframePoint{Offset: p.Offset, Time: p.Time}
+		out[i] = core.KeyframePoint{Offset: p.Offset, Time: p.Time, SampleSize: p.SampleSize}
 	}
 	return out
 }
@@ -30,7 +30,7 @@ func indexPointsOf(kf []core.KeyframePoint) []IndexPoint {
 	}
 	out := make([]IndexPoint, len(kf))
 	for i, p := range kf {
-		out[i] = IndexPoint{Offset: p.Offset, Time: p.Time}
+		out[i] = IndexPoint{Offset: p.Offset, Time: p.Time, SampleSize: p.SampleSize}
 	}
 	return out
 }
@@ -39,8 +39,9 @@ func indexPointsOf(kf []core.KeyframePoint) []IndexPoint {
 // e.g. a Matroska cue point or an MP4 sync sample. Points let TimeMap follow
 // variable bitrate content instead of assuming a constant bitrate.
 type IndexPoint struct {
-	Offset int64
-	Time   time.Duration
+	Offset     int64
+	Time       time.Duration
+	SampleSize uint32
 }
 
 // TimeMap converts between byte offsets and timestamps inside one media file.
@@ -82,7 +83,7 @@ func (m TimeMap) KeyframeOffsetAt(t time.Duration) int64 {
 // dropping entries that are out of range or not monotonic.
 func (m TimeMap) anchors() []IndexPoint {
 	pts := make([]IndexPoint, 0, len(m.Points)+2)
-	pts = append(pts, IndexPoint{0, 0})
+	pts = append(pts, IndexPoint{})
 	for _, p := range m.Points {
 		last := pts[len(pts)-1]
 		if p.Offset <= last.Offset || p.Time < last.Time || p.Offset >= m.Size || p.Time >= m.Duration {
@@ -90,7 +91,7 @@ func (m TimeMap) anchors() []IndexPoint {
 		}
 		pts = append(pts, p)
 	}
-	return append(pts, IndexPoint{m.Size, m.Duration})
+	return append(pts, IndexPoint{Offset: m.Size, Time: m.Duration})
 }
 
 // TimeAt maps a byte offset to a timestamp, clamped to [0, Duration].

@@ -484,6 +484,7 @@ func (c *RemoteHostClient) callJSONWithHeaders(
 		return false, err
 	}
 	req.Header.Set("X-Ether-Plugin-Credential", c.credential)
+	setPairingHeader(ctx, req)
 	req.Header.Set("Accept", "application/json")
 	if in != nil {
 		req.Header.Set("Content-Type", "application/json")
@@ -1154,6 +1155,7 @@ func (c *RemoteHostClient) CachePut(ctx context.Context, libraryKey, name string
 	if c.credential != "" {
 		req.Header.Set("X-Ether-Plugin-Credential", c.credential)
 	}
+	setPairingHeader(ctx, req)
 	resp, err := c.client.Do(req)
 	if err != nil {
 		return "", err
@@ -1185,6 +1187,7 @@ func (c *RemoteHostClient) CacheOpen(ctx context.Context, blobRef string) ([]byt
 	if c.credential != "" {
 		req.Header.Set("X-Ether-Plugin-Credential", c.credential)
 	}
+	setPairingHeader(ctx, req)
 	resp, err := c.client.Do(req)
 	if err != nil {
 		return nil, err

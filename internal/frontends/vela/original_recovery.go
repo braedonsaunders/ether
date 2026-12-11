@@ -64,7 +64,7 @@ func (i *instance) pollOriginalRecovery(ctx context.Context, v *frontend.Viewer,
 		active.autoReason = frontend.AutoSourceSelection
 	}
 	active.release, active.media = frontend.Release{ID: state.ReleaseID}, state.Media
-	active.releaseName = state.ReleaseName
+	active.releaseName, active.sourceOrigin = state.ReleaseName, state.Origin
 	versionPlan := object{}
 	cold, sources := i.attachPlaybackVersions(ctx, v, device, item, caps, active, versionPlan)
 
@@ -75,7 +75,7 @@ func (i *instance) pollOriginalRecovery(ctx context.Context, v *frontend.Viewer,
 	}
 	s.media, s.active, s.position = state.Media, active, state.Position
 	s.canBurn, s.qualityRungs = false, nil
-	s.adaptiveOffered, s.adaptiveUnavailable = false, ""
+	s.adaptiveOffered, s.adaptiveOfferOmitted, s.adaptiveUnavailable = false, false, ""
 	s.versionsCold, s.versionSources = cold, sources
 	applyVersionPlan(s.plan, versionPlan)
 	delete(s.plan, "serverHandoff")
@@ -90,7 +90,6 @@ func (i *instance) pollOriginalRecovery(ctx context.Context, v *frontend.Viewer,
 	s.plan["fallback"] = object{"state": "unsupported"}
 	delete(s.plan, "qualityLimitations")
 	delete(s.plan, "sourceFailure")
-	s.plan["sourceOrigin"] = state.Origin
 	s.plan["replacementSourceId"] = state.Revision
 	setSkipMarkers(s.plan, markers)
 	s.retainDiagnostics()

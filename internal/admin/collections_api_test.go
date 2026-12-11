@@ -30,9 +30,10 @@ func (e flagErr) Upstream() bool      { return e.upstr }
 
 // fakeStudio is an in-memory CollectionStudio.
 type fakeStudio struct {
-	specs    map[string]core.CollectionSpec
-	lastPrev core.CollectionSpec
-	rebuild  func(context.Context, string) (*core.CollectionSpec, error)
+	specs     map[string]core.CollectionSpec
+	favorites map[string]bool
+	lastPrev  core.CollectionSpec
+	rebuild   func(context.Context, string) (*core.CollectionSpec, error)
 }
 
 func newFakeStudio() *fakeStudio {
@@ -45,6 +46,21 @@ func newFakeStudio() *fakeStudio {
 
 func (f *fakeStudio) ListSpecs(ctx context.Context) ([]core.CollectionSpec, error) {
 	return []core.CollectionSpec{f.specs["top-rated-movie"], f.specs["1"]}, nil
+}
+
+func (f *fakeStudio) CollectionFavorites(context.Context, int64) (map[string]bool, error) {
+	return f.favorites, nil
+}
+
+func (f *fakeStudio) SetCollectionFavorite(ctx context.Context, _ int64, id string, favorite bool) error {
+	if _, err := f.GetSpec(ctx, id); err != nil {
+		return err
+	}
+	if f.favorites == nil {
+		f.favorites = make(map[string]bool)
+	}
+	f.favorites[id] = favorite
+	return nil
 }
 
 func (f *fakeStudio) GetSpec(ctx context.Context, id string) (*core.CollectionSpec, error) {
@@ -165,6 +181,25 @@ func (f *fakeImages) Get(ctx context.Context, path string, w int) ([]byte, strin
 	return []byte("IMG" + path), "image/jpeg", nil
 }
 
+func (f *fakeImages) GetUntrustedURL(_ context.Context, imageURL string) ([]byte, string, error) {
+	f.calls++
+	return []byte("IMG" + imageURL), "image/jpeg", nil
+}
+
+func TestConsoleRemoteArtwork(t *testing.T) {
+	h, _, im := studioHandler(t)
+	const path = "/ether/api/image/remote"
+	const body = `{"url":"https://art.example.org/poster.jpg"}`
+	if rec := serve(h, req(http.MethodPost, path, body)); rec.Code != http.StatusUnauthorized || im.calls != 0 {
+		t.Fatalf("anonymous artwork request: status=%d, fetches=%d", rec.Code, im.calls)
+	}
+	rec := serve(h, authed(req(http.MethodPost, path, body)))
+	if rec.Code != http.StatusOK || rec.Body.String() != "IMGhttps://art.example.org/poster.jpg" ||
+		rec.Header().Get("Content-Type") != "image/jpeg" || !strings.Contains(rec.Header().Get("Content-Security-Policy"), "sandbox") {
+		t.Fatalf("console artwork: status=%d headers=%v body=%q", rec.Code, rec.Header(), rec.Body)
+	}
+}
+
 func studioHandler(t *testing.T) (http.Handler, *fakeStudio, *fakeImages) {
 	t.Helper()
 	store := newStore(t, func(c *config.Config) { seededConfig(c); c.SetupComplete = true })
@@ -176,6 +211,37 @@ func studioHandler(t *testing.T) (http.Handler, *fakeStudio, *fakeImages) {
 func authed(r *http.Request) *http.Request {
 	r.Header.Set("X-Plex-Token", ownerToken)
 	return r
+}
+
+func TestCollectionFavoriteAPI(t *testing.T) {
+	h, _, _ := studioHandler(t)
+	const path = "/ether/api/collections/top-rated-movie/favorite"
+	if rec := serve(h, req(http.MethodPut, path, `{"favorite":true}`)); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("anonymous favorite: %d %s", rec.Code, rec.Body)
+	}
+	if rec := serve(h, authed(req(http.MethodPut, path, `{}`))); rec.Code != http.StatusBadRequest {
+		t.Fatalf("missing favorite: %d %s", rec.Code, rec.Body)
+	}
+	for _, tc := range []struct {
+		body string
+		want bool
+	}{{`{"favorite":true}`, true}, {`{"favorite":false}`, false}} {
+		if rec := serve(h, authed(req(http.MethodPut, path, tc.body))); rec.Code != http.StatusNoContent {
+			t.Fatalf("favorite: %d %s", rec.Code, rec.Body)
+		}
+		rec := serve(h, authed(req(http.MethodPost, "/ether/api/collections/list", "")))
+		var list struct {
+			Collections []struct {
+				ID       string `json:"id"`
+				Favorite bool   `json:"favorite"`
+			} `json:"collections"`
+		}
+		decode(t, rec, &list)
+		if len(list.Collections) != 2 || list.Collections[0].Favorite ||
+			list.Collections[1].ID != "top-rated-movie" || list.Collections[1].Favorite != tc.want {
+			t.Fatalf("favorite list: %s", rec.Body)
+		}
+	}
 }
 
 func TestCollectionsAPI(t *testing.T) {

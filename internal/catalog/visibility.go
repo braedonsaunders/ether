@@ -343,7 +343,7 @@ func (c *Catalog) PreviewVisibilityPolicy(ctx context.Context, specs []core.Libr
 }
 
 func libraryBrowsePolicy(f core.Filter, policy *libraryfilter.Filter) *libraryfilter.Filter {
-	if arrLibrarySource(f) != "" {
+	if ownedLibrarySource(f) {
 		policy, _ = policy.ForArrLibrary()
 	}
 	return policy
@@ -360,7 +360,7 @@ func (c *Catalog) PreviewVisibilityScoped(ctx context.Context, specs []core.Libr
 	if err != nil {
 		return nil, err
 	}
-	if scopeFilter != nil && arrLibrarySource(*scopeFilter) != "" {
+	if scopeFilter != nil && ownedLibrarySource(*scopeFilter) {
 		var indices []int
 		f, indices = f.ForArrLibrary()
 		if indices != nil {
@@ -458,6 +458,10 @@ func (c *Catalog) bindLibraryRules(f *libraryfilter.Filter) (*libraryfilter.Filt
 
 func (c *Catalog) bindLibraryRulesModeForViewer(f *libraryfilter.Filter, membershipOnly bool, viewerID int64) (*libraryfilter.Filter, error) {
 	return f.BindCatalogue(func(p core.Filter) (string, []any, error) {
+		if p.AnyOwnerTag || len(p.RequireAnyTags) > 0 {
+			predicate, args := ownerTagPredicate(p.RequireAnyTags)
+			return predicate, args, nil
+		}
 		p.LocalOnly = true
 		p.CatalogCandidates = true
 		if p.Group != nil && p.Group.UserID == 0 && viewerID > 0 {

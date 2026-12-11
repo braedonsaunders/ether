@@ -20,6 +20,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/contentrating"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
+	"github.com/braedonsaunders/ether/internal/sharefilter"
 	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/viewerpolicy"
 )
@@ -64,11 +65,12 @@ type Policy struct {
 }
 
 type Service struct {
-	catalogBrowseAllowed func(*core.User, *core.Title) bool
-	catalogAllowed       func(*core.User, *core.Title) bool // installed once before request serving
-	db                   *sql.DB
-	mu                   sync.RWMutex
-	policies             map[int64]Policy
+	ownerCollectionLabels bool
+	catalogBrowseAllowed  func(*core.User, *core.Title) bool
+	catalogAllowed        func(*core.User, *core.Title) bool // installed once before request serving
+	db                    *sql.DB
+	mu                    sync.RWMutex
+	policies              map[int64]Policy
 
 	invalMu sync.Mutex
 	inval   *clusterbus.Invalidator // nil on a standalone server
@@ -117,7 +119,11 @@ type playbackConfirm struct {
 }
 
 func New(ctx context.Context, db *sql.DB) (*Service, error) {
-	s := &Service{db: db, policies: map[int64]Policy{}}
+	ownerCollectionLabels, err := sharefilter.OwnerCollectionsAvailable(ctx, db)
+	if err != nil {
+		return nil, err
+	}
+	s := &Service{db: db, policies: map[int64]Policy{}, ownerCollectionLabels: ownerCollectionLabels}
 	if err := s.reload(ctx); err != nil {
 		return nil, err
 	}
@@ -395,7 +401,7 @@ func (s *Service) PolicyAllowed(u *core.User, t *core.Title) bool {
 		compiled.maxRating = ""
 		compiled.minRating = ""
 	}
-	return sharePassesCompiled(t, compiled)
+	return s.sharePassesCompiled(t, compiled)
 }
 
 // AllowedWithPolicy evaluates caller-owned policy facts. The caller must

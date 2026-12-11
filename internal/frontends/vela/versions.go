@@ -100,7 +100,7 @@ func (i *instance) versionItem(ctx context.Context, viewer *frontend.Viewer, dev
 	req := frontend.ItemRequest{Viewer: viewer, Device: dev, Key: key}
 	if stored, ok := i.host.Experience.(interface {
 		StoredItem(context.Context, frontend.ItemRequest) (frontend.ItemDetail, error)
-	}); ok && !key.IsPluginKey() {
+	}); ok && !key.IsPluginKey() && !key.IsLocalPersonalKey() {
 		if detail, err := stored.StoredItem(ctx, req); err == nil {
 			return detail, nil
 		}
@@ -214,13 +214,15 @@ type versionsProjection struct {
 // with ("" for Auto) and the release it reads now, which moves on a failover.
 // Release carries at least its ID; Media is the session's media when known.
 type activeVersion struct {
-	caps        *frontend.ClientCaps
-	intent      *frontend.PlayIntent
-	autoReason  frontend.AutoSelectionReason
-	handle      string
-	release     frontend.Release
-	releaseName string
-	media       frontend.MediaInfo
+	caps         *frontend.ClientCaps
+	intent       *frontend.PlayIntent
+	autoReason   frontend.AutoSelectionReason
+	handle       string
+	release      frontend.Release
+	releaseName  string
+	sourceOrigin string
+	media        frontend.MediaInfo
+	audio        *int
 }
 
 // versionFactFields describe a version's release; an Auto row that is
@@ -383,6 +385,9 @@ func (i *instance) titleVersionsProjection(ctx context.Context, v *frontend.View
 			if !active.media.Estimated && active.media.HasPlayableMedia() {
 				variant.Release.Info.Stereo3D = quality.StereoLayout(variant.Release, variant.Info)
 				variant.Info = active.media
+				if active.audio != nil && *active.audio >= 0 {
+					variant.PreferredAudioStream = active.audio
+				}
 			}
 		}
 		item := formatVersionItem(handle, variant, dev.Language)
@@ -405,6 +410,7 @@ func (i *instance) titleVersionsProjection(ctx context.Context, v *frontend.View
 			item["label"] = quality.DistinctVersionLabel(item["label"].(string), usedLabels)
 		}
 		if meta, ok := i.discVersionMeta(v.ID, title.Key, variant); ok {
+			meta.VersionID = handles[variant.Release.ID]
 			item["disc"] = meta
 		}
 		if variant.Auto && autoID == "" {
@@ -649,6 +655,14 @@ func (i *instance) refreshVersionHealthLocked(s *playSession) {
 }
 
 func variantSelectorID(v frontend.ReleaseVariant) string {
+	// A populated slot can change release between menu projections. Its
+	// handle must name the release the viewer saw. Cold slots keep their
+	// discovery handle until there is a release to list.
+	if !v.Auto && frontend.IsExplicitVersionSlotSelector(v.ID) {
+		if release := frontend.ExactVersionRelease(v.ID, v); release != "" {
+			return release
+		}
+	}
 	if v.ID != "" {
 		return v.ID
 	}
@@ -765,6 +779,13 @@ func formatVersionItem(handle string, v frontend.ReleaseVariant, languages strin
 	}
 
 	label := versionHumanLabel(v, placeholder, res, dr, source, edition, audio, sizeBytes)
+	sharedLabel := ""
+	if !placeholder {
+		sharedLabel = quality.VerifiedVariantLabel(v)
+		if sharedLabel != "" {
+			label = strings.TrimPrefix(sharedLabel, "Auto · ")
+		}
+	}
 	item := object{
 		"id":           handle,
 		"label":        label,
@@ -775,8 +796,10 @@ func formatVersionItem(handle string, v frontend.ReleaseVariant, languages strin
 		layout := quality.StereoLayout(v.Release, v.Info)
 		if stereo := versionStereo(layout); stereo != nil {
 			item["stereo3d"] = stereo
-			label = stereoVersionLabel(label, stereo, languages)
-			item["label"] = label
+			if sharedLabel == "" {
+				label = stereoVersionLabel(label, stereo, languages)
+				item["label"] = label
+			}
 		}
 		if frontend.ReleaseDisplayName(v.Release) != "" {
 			item["releaseName"] = label
@@ -953,11 +976,12 @@ func versionAudio(v frontend.ReleaseVariant, placeholder, probed bool) object {
 			if st.Type != "audio" || st.Codec == "" {
 				continue
 			}
-			if st.Default || primary == nil {
+			if v.PreferredAudioStream != nil && st.Index == *v.PreferredAudioStream {
 				primary = st
-				if st.Default {
-					break
-				}
+				break
+			}
+			if primary == nil || (st.Default && !primary.Default) {
+				primary = st
 			}
 		}
 		if primary != nil {
@@ -1083,7 +1107,7 @@ func versionSource(v frontend.ReleaseVariant, placeholder bool) string {
 	if label := frontend.SourceLabel(v.Release.Info.Source); label != "" {
 		return label
 	}
-	if v.Release.Protocol == "local" || strings.HasPrefix(v.Release.ID, "local:") || strings.HasPrefix(v.Release.ID, "lab:") {
+	if v.Release.Protocol == "local" || strings.HasPrefix(v.Release.ID, "local:") || strings.HasPrefix(v.Release.ID, "local-file:") || strings.HasPrefix(v.Release.ID, "lab:") {
 		return "Local"
 	}
 	return ""
@@ -1230,7 +1254,7 @@ func pickListed(listed []frontend.ReleaseVariant, autoIdx int) bool {
 func planActiveVersion(plan frontend.PlayPlan, c client, allowTranscoding *bool) activeVersion {
 	intent := versionDeliveryIntent(c, true)
 	intent.AllowTranscoding = allowTranscoding
-	return activeVersion{caps: plan.VersionCaps, intent: intent, autoReason: plan.AutoSelectionReason, handle: plan.VersionHandle, release: frontend.Release{ID: plan.ReleaseID}, releaseName: plan.ReleaseName, media: plan.Media}
+	return activeVersion{caps: plan.VersionCaps, intent: intent, autoReason: plan.AutoSelectionReason, handle: plan.VersionHandle, release: frontend.Release{ID: plan.ReleaseID}, releaseName: plan.ReleaseName, sourceOrigin: plan.SourceOrigin, media: plan.Media, audio: &plan.Decision.AudioStream}
 }
 
 func (active activeVersion) variant() frontend.ReleaseVariant {
@@ -1239,7 +1263,7 @@ func (active activeVersion) variant() frontend.ReleaseVariant {
 		release.Name = active.releaseName
 		release.Info = quality.VersionReleaseInfo(active.releaseName)
 	}
-	return frontend.ReleaseVariant{Release: release, Info: active.media}
+	return frontend.ReleaseVariant{Release: release, Info: active.media, PreferredAudioStream: active.audio}
 }
 
 // pollPlayingRelease refreshes the version menu after a failover or when a
@@ -1247,7 +1271,7 @@ func (active activeVersion) variant() frontend.ReleaseVariant {
 // state only and the menu is rebuilt only on a change.
 func (i *instance) pollPlayingRelease(ctx context.Context, viewer *frontend.Viewer, device frontend.Device, id string, s *playSession) bool {
 	reader, ok := i.host.Sessions.(frontend.PlayingReleaseReader)
-	if !ok || !i.versionsAvailable() {
+	if !ok {
 		return false
 	}
 	s.mu.Lock()
@@ -1257,20 +1281,24 @@ func (i *instance) pollPlayingRelease(ctx context.Context, viewer *frontend.View
 	if skip {
 		return false
 	}
-	rel, media, err := reader.PlayingRelease(ctx, frontend.SessionAccess{Viewer: viewer, Device: device, Protocol: "vela"}, id)
-	if err != nil || rel.ID == "" {
+	playing, err := reader.PlayingRelease(ctx, frontend.SessionAccess{Viewer: viewer, Device: device, Protocol: "vela"}, id)
+	if err != nil || playing.Release.ID == "" {
 		return false
 	}
+	rel, media := playing.Release, playing.Media
 	previous := before.variant()
 	sameRelease := rel.ID == before.release.ID
-	if sameRelease {
+	if sameRelease && playing.ReleaseName == before.releaseName && playing.SourceOrigin == before.sourceOrigin {
 		video := media.Video()
 		if media.Estimated || video == nil || video.Stereo3D == "" ||
 			video.Stereo3D == quality.StereoLayout(previous.Release, previous.Info) {
 			return false
 		}
 	}
-	next := activeVersion{caps: before.caps, intent: before.intent, handle: before.handle, release: rel, releaseName: frontend.ReleaseDisplayName(rel), media: media}
+	next := activeVersion{caps: before.caps, intent: before.intent, handle: before.handle, release: rel, releaseName: playing.ReleaseName, sourceOrigin: playing.SourceOrigin, media: media}
+	if sameRelease {
+		next.audio = before.audio
+	}
 	if sameRelease || before.autoReason == frontend.AutoVersionUnavailable {
 		next.autoReason = before.autoReason
 	} else if before.autoReason != "" {
@@ -1281,6 +1309,7 @@ func (i *instance) pollPlayingRelease(ctx context.Context, viewer *frontend.View
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !s.ended.IsZero() || s.commandActive || s.source != source || s.active.release.ID != before.release.ID || s.active.handle != before.handle ||
+		s.active.releaseName != before.releaseName || s.active.sourceOrigin != before.sourceOrigin ||
 		quality.StereoLayout(s.active.variant().Release, s.active.media) != quality.StereoLayout(previous.Release, previous.Info) {
 		return false // a command or another refresh moved the session meanwhile
 	}

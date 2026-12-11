@@ -1,7 +1,6 @@
 package service
 
 import (
-	"bytes"
 	"context"
 	"database/sql"
 	"errors"
@@ -19,6 +18,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/artwork"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	kitimages "github.com/braedonsaunders/ether/internal/frontend/kit/images"
 	"github.com/braedonsaunders/ether/internal/lru"
 
 	"github.com/braedonsaunders/ether/internal/store"
@@ -249,10 +249,10 @@ type CollectionArt = frontend.ArtworkCollectionArt
 // ComputeItemPalette derives UltraBlur colours for one catalogue item.
 // A smart collection uses its generated art (custom collection art) when the
 // lookup returns bytes; every other item uses the backdrop path.
-func ComputeItemPalette(ctx context.Context, cache *RemoteCache, imageURL core.ImageURLFunc, key core.RatingKey, path string, now time.Time, art CollectionArt) (Palette, error) {
+func ComputeItemPalette(ctx context.Context, cache frontend.ArtworkImageCache, imageURL core.ImageURLFunc, key core.RatingKey, path string, now time.Time, art CollectionArt) (Palette, error) {
 	if key.Kind() == core.KindSmart && art != nil {
 		if data, _, ok, err := art.CollectionArtwork(ctx, &core.User{ID: 1, IsOwner: true}, key, "art", 300); err == nil && ok && len(data) > 0 {
-			decoded, _, decErr := image.Decode(bytes.NewReader(data))
+			decoded, decErr := kitimages.DecodeRaster(data)
 			if decErr != nil {
 				return Palette{}, fmt.Errorf("decode collection art %d: %w", key, decErr)
 			}
@@ -264,7 +264,11 @@ func ComputeItemPalette(ctx context.Context, cache *RemoteCache, imageURL core.I
 
 // ComputePalette fetches a backdrop's small variant through the artwork
 // cache and derives its corner colours.
-func ComputePalette(ctx context.Context, cache *RemoteCache, imageURL core.ImageURLFunc, path string, now time.Time) (Palette, error) {
+func ComputePalette(ctx context.Context, cache frontend.ArtworkImageCache, imageURL core.ImageURLFunc, path string, now time.Time) (Palette, error) {
+	remote, backed := cache.(*RemoteCache)
+	if cache == nil || backed && remote == nil {
+		return Palette{}, core.ErrNotAvailable
+	}
 	// The artwork cache finishes a fetch even if its first caller goes
 	// away (others may be waiting on it), so wait here with ctx: shutdown
 	// must not block on a slow CDN.
@@ -275,11 +279,11 @@ func ComputePalette(ctx context.Context, cache *RemoteCache, imageURL core.Image
 	ch := make(chan result, 1)
 	go func() {
 		if strings.HasPrefix(path, "https://") || strings.HasPrefix(path, "http://") {
-			if cache.store == nil {
+			if remote == nil || remote.store == nil {
 				ch <- result{err: core.ErrNotAvailable}
 				return
 			}
-			data, _, err := cache.store.GetUntrustedURL(ctx, path)
+			data, _, err := remote.store.GetUntrustedURL(ctx, path)
 			ch <- result{img: &RemoteImage{Data: data}, err: err}
 			return
 		}
@@ -296,13 +300,13 @@ func ComputePalette(ctx context.Context, cache *RemoteCache, imageURL core.Image
 	case <-ctx.Done():
 		return Palette{}, ctx.Err()
 	}
-	decoded, _, err := image.Decode(bytes.NewReader(img.Data))
+	decoded, err := kitimages.DecodeRaster(img.Data)
 	if err != nil {
 		return Palette{}, fmt.Errorf("decode %s: %w", path, err)
 	}
 	palette, err := PaletteFromImage(decoded)
-	if err == nil && cache.store != nil {
-		cache.store.RememberPalette(ctx, img.Data, palette)
+	if err == nil && remote != nil && remote.store != nil {
+		remote.store.RememberPalette(ctx, img.Data, palette)
 	}
 	return palette, err
 }

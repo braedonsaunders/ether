@@ -154,9 +154,6 @@ export function FlowsOverview({
       <OverviewEmpty
         icon={<Workflow />}
         title={t("No flows yet")}
-        description={t(
-          "Describe what should happen, or start from a template — the first flow takes a minute.",
-        )}
         action={
           <div className="flex gap-2">
             <Button size="sm" onClick={() => setDescribeOpen(true)}>
@@ -182,9 +179,6 @@ export function FlowsOverview({
       <OverviewEmpty
         icon={<BarChart3 />}
         title={t("No runs {period}", { period: periodPhrase(range) })}
-        description={t(
-          "Charts fill in as your flows fire. Test one from the editor to see a run and its trace right away.",
-        )}
         action={
           <Button size="sm" variant="outline" onClick={() => navigate("/flows/list")}>
             {t("Open flows")}
@@ -244,12 +238,7 @@ export function FlowsOverview({
   );
 }
 
-function OverviewEmpty(props: {
-  icon: ReactNode;
-  title: string;
-  description: string;
-  action?: ReactNode;
-}) {
+function OverviewEmpty(props: { icon: ReactNode; title: string; action?: ReactNode }) {
   return (
     <div className="grid place-items-center rounded-xl border border-border bg-surface py-10 lg:min-h-[260px] lg:flex-1">
       <EmptyState {...props} />

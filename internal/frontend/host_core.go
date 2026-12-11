@@ -100,28 +100,30 @@ const (
 
 // Domain errors, shared by identity for errors.Is checks.
 var (
-	ErrArchiveUnstreamable = core.ErrArchiveUnstreamable
-	ErrArticleCorrupt      = core.ErrArticleCorrupt
-	ErrArticleMissing      = core.ErrArticleMissing
-	ErrBudgetExhausted     = core.ErrBudgetExhausted
-	ErrDebridAuth          = core.ErrDebridAuth
-	ErrDownloadLimit       = core.ErrDownloadLimit
-	ErrDownloadPaused      = core.ErrDownloadPaused
-	ErrDownloadQueued      = core.ErrDownloadQueued
-	ErrDownloadRefused     = core.ErrDownloadRefused
-	ErrNoSources           = core.ErrNoSources
-	ErrNoTorrentSources    = core.ErrNoTorrentSources
-	ErrNotCached           = core.ErrNotCached
-	ErrPolicyUnconfirmed   = core.ErrPolicyUnconfirmed
-	ErrPrepareSlow         = core.ErrPrepareSlow
-	ErrPreparing           = core.ErrPreparing
-	ErrVersionUnavailable  = core.ErrVersionUnavailable
-	ErrJobsBusy            = core.ErrJobsBusy
-	ErrReleaseRejected     = core.ErrReleaseRejected
-	ErrSourceUnavailable   = core.ErrSourceUnavailable
-	ErrSourceChanged       = core.ErrSourceChanged
-	ErrSeekUnavailable     = core.ErrSeekUnavailable
-	ErrUnreleased          = core.ErrUnreleased
+	ErrArchiveUnstreamable    = core.ErrArchiveUnstreamable
+	ErrArticleCorrupt         = core.ErrArticleCorrupt
+	ErrArticleMissing         = core.ErrArticleMissing
+	ErrBudgetExhausted        = core.ErrBudgetExhausted
+	ErrDebridAuth             = core.ErrDebridAuth
+	ErrDownloadLimit          = core.ErrDownloadLimit
+	ErrDownloadPaused         = core.ErrDownloadPaused
+	ErrDownloadQueued         = core.ErrDownloadQueued
+	ErrDownloadRefused        = core.ErrDownloadRefused
+	ErrNoSources              = core.ErrNoSources
+	ErrNoTorrentSources       = core.ErrNoTorrentSources
+	ErrNotCached              = core.ErrNotCached
+	ErrPolicyUnconfirmed      = core.ErrPolicyUnconfirmed
+	ErrPrepareSlow            = core.ErrPrepareSlow
+	ErrPreparing              = core.ErrPreparing
+	ErrVersionUnavailable     = core.ErrVersionUnavailable
+	ErrJobsBusy               = core.ErrJobsBusy
+	ErrReleaseIdentity        = core.ErrReleaseIdentity
+	ErrKindCandidatesRejected = core.ErrKindCandidatesRejected
+	ErrReleaseRejected        = core.ErrReleaseRejected
+	ErrSourceUnavailable      = core.ErrSourceUnavailable
+	ErrSourceChanged          = core.ErrSourceChanged
+	ErrSeekUnavailable        = core.ErrSeekUnavailable
+	ErrUnreleased             = core.ErrUnreleased
 )
 
 // DownloadQueuedError wraps ErrDownloadQueued with optional provider queue context.
@@ -154,6 +156,10 @@ func FilterOutSurroundAudio(codecs []string) []string {
 	return core.FilterOutSurroundAudio(codecs)
 }
 
+func IsEAC3(codec string) bool {
+	return core.IsEAC3(codec)
+}
+
 // NewHubContext derives the request context for a hubs call.
 func NewHubContext(now time.Time, product, platform, device string) HubContext {
 	return core.NewHubContext(now, product, platform, device)
@@ -170,6 +176,11 @@ func WithLibraryVisibilityScope(ctx context.Context, f Filter) context.Context {
 // IsArrCatalogueSource reports whether id names a synced Arr library source.
 func IsArrCatalogueSource(id string) bool {
 	return core.IsArrCatalogueSource(id)
+}
+
+// IsLocalCatalogueSource reports whether id names a Local folders library source.
+func IsLocalCatalogueSource(id string) bool {
+	return core.IsLocalCatalogueSource(id)
 }
 
 // WithBrowseScope identifies a tokenless client's browse scope.
@@ -303,6 +314,13 @@ func WithPlaybackProbe(ctx context.Context) context.Context { return core.WithPl
 
 func IsPlaybackProbe(ctx context.Context) bool { return core.IsPlaybackProbe(ctx) }
 
+// WithPlaybackRequestTrace attaches a credential-free request description.
+func WithPlaybackRequestTrace(ctx context.Context, trace string) context.Context {
+	return core.WithPlaybackRequestTrace(ctx, trace)
+}
+
+func PlaybackRequestTrace(ctx context.Context) string { return core.PlaybackRequestTrace(ctx) }
+
 // WithPlaybackDelivery marks a media fetch for attempt accounting.
 func WithPlaybackDelivery(ctx context.Context) context.Context { return core.WithPlaybackDelivery(ctx) }
 
@@ -358,3 +376,6 @@ func WithCompleteEpisodeList(ctx context.Context, show RatingKey) context.Contex
 func CompleteEpisodeList(ctx context.Context, show RatingKey) bool {
 	return core.CompleteEpisodeList(ctx, show)
 }
+
+// IsFireTV reports whether a product or device identifies Amazon Fire TV.
+func IsFireTV(product, device string) bool { return core.IsFireTV(product, device) }

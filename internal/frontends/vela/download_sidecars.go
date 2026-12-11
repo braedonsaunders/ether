@@ -36,9 +36,8 @@ func (i *instance) downloadSidecars(ctx context.Context, viewer *frontend.Viewer
 }
 
 func (i *instance) downloadSubtitle(w http.ResponseWriter, r *http.Request) {
-	ticket := i.downloads.acquire(r.PathValue("ticket"), i.serverNow())
+	ticket := i.acquireDownload(w, r)
 	if ticket == nil {
-		http.NotFound(w, r)
 		return
 	}
 	defer i.downloads.release(ticket)

@@ -330,7 +330,7 @@ func (s *Session) ReduceOutputBitrate(ctx context.Context, input string, limitKb
 	}
 	contract := *picture
 	contract.copied = false
-	if err := contract.check(s.info, s.m.feat); err != nil {
+	if err := contract.check(s.info, s.hardware().feat); err != nil {
 		return core.Decision{}, err
 	}
 	d := sourceLimitedDecision(s.decision, s.info, &contract)
@@ -702,7 +702,25 @@ func (s *Session) CheckSwap(info core.MediaInfo) error {
 	if s.contract == nil {
 		return nil
 	}
-	return s.contract.check(info, s.m.feat)
+	return s.contract.check(info, s.hardware().feat)
+}
+
+// CanSwapToVideoCopy reports whether any replacement input could switch the
+// currently delivered HLS stream to a video copy without re-opening playback.
+func (s *Session) CanSwapToVideoCopy() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.canSwapToVideoCopyLocked()
+}
+
+func (s *Session) canSwapToVideoCopyLocked() bool {
+	if s.closed || s.copyFallback || s.wantTrack != 0 {
+		return false
+	}
+	if s.contract != nil {
+		return s.contract.copied
+	}
+	return s.decision.VideoCopy
 }
 
 // SwapWouldCopyVideo is a preference only; CheckSwap remains the admission
@@ -710,7 +728,7 @@ func (s *Session) CheckSwap(info core.MediaInfo) error {
 func (s *Session) SwapWouldCopyVideo(info core.MediaInfo) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if info.Estimated || info.Video() == nil || s.closed {
+	if info.Estimated || info.Video() == nil || !s.canSwapToVideoCopyLocked() {
 		return false
 	}
 	d := adaptToContract(s.audioMatchBaseDecision(), s.info, info, s.container, s.contract)

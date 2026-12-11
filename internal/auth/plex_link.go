@@ -77,7 +77,7 @@ func (s *Service) LinkPlex(ctx context.Context, viewerID int64, token string) er
 	if account == nil || account.ID <= 0 {
 		return core.ErrUnauthorized
 	}
-	allowed, err := s.o.Validator.HasServer(ctx, token)
+	allowed, err := s.o.Validator.HasServer(ctx, token, account.ID, s.OwnerPlexID())
 	if err != nil {
 		return err
 	}

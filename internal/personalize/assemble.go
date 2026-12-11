@@ -27,7 +27,7 @@ type assembly struct {
 	cw          []candItem // live Continue Watching items (Home only)
 	user        core.User  // the requesting viewer
 	hc          core.HubContext
-	section     core.MediaType // "" = Home
+	section     core.MediaType // "" = Home or mixed library (when hc.SectionID > 0)
 	limit       int            // items per row during the draft
 	outputLimit int            // library card window requested by the caller
 	plan        *pagePlan      // the page, resolved for this viewer
@@ -60,6 +60,10 @@ type assembly struct {
 	homeDeduped int
 	rk          *rankPass // learned ranker (ranker.go); nil = hand-tuned only
 	minRow      int       // fewest titles an engine row may show (Options.MinRowItems)
+}
+
+func (a *assembly) inLibrary() bool {
+	return a.section != "" || a.hc.SectionID > 0
 }
 
 // rankedRow is a candidate row during assembly.
@@ -109,11 +113,11 @@ func (a *assembly) run() []core.HomeRow {
 		if c.coldOnly && !newViewer && !a.ownerPlaced(c, hubID) && !a.ownerAlways(c, hubID) {
 			continue
 		}
-		if !a.dedupeExempt(c) && !smallPersonalRow(c.kind) && a.section != "" && a.lead != nil && a.lead.rows[c.id] && infoFor(c.kind).dynamic && !a.ownerPlaced(c, hubID) && !a.ownerAlways(c, hubID) {
+		if !a.dedupeExempt(c) && !smallPersonalRow(c.kind) && a.inLibrary() && a.lead != nil && a.lead.rows[c.id] && infoFor(c.kind).dynamic && !a.ownerPlaced(c, hubID) && !a.ownerAlways(c, hubID) {
 			continue // the Home already shows this very row (same seed)
 		}
 		w, ok := a.admit(c, hubID, newViewer)
-		coldSlot := slot && a.section == "" && newViewer &&
+		coldSlot := slot && !a.inLibrary() && newViewer &&
 			(!isPersonalKind(c.kind) || hasColdStartFill(c.kind))
 		// A new viewer can use catalog rows normally offered on another
 		// tab when the usual Home suggestions run out.
@@ -125,7 +129,7 @@ func (a *assembly) run() []core.HomeRow {
 		}
 		a.weights[c] = w
 		if c.kind == KindContinue {
-			if a.section != "" {
+			if a.inLibrary() {
 				continue
 			}
 			live := *c
@@ -148,12 +152,13 @@ func (a *assembly) run() []core.HomeRow {
 		if len(items) == 0 && c.kind != KindContinue {
 			continue
 		}
-		rr := &rankedRow{c: c, items: items, hubID: hubID, coldSlot: coldSlot}
-		rr.slotFallback = coldSlot && (!ok || len(items) < a.minItemsFor(rr))
+		rr := &rankedRow{c: c, items: items, hubID: hubID, coldSlot: coldSlot, d: decision{repeats: true}}
+		// Retaining a sparse shelf must not promote it ahead of full shelves.
+		rr.slotFallback = coldSlot && (!ok || len(items) < a.editorialMinimum(rr))
 		if p := a.plan.match(core.HomeRow{HubID: rr.hubID, Kind: c.kind}); p != nil {
 			rr.d.hidden = !p.active(a.user.ID, a.hc)
 			rr.d.pinned = !rr.d.hidden && p.Status == "always"
-			rr.d.repeats = p.Look.KeepWhole
+			rr.d.repeats = !p.Look.SkipRepeats
 			if p.Slot > 0 {
 				rr.d.position = p.Slot - 1
 			}
@@ -338,7 +343,7 @@ func smallPersonalRow(kind string) bool {
 	}
 }
 
-func (a *assembly) minItemsFor(r *rankedRow) int {
+func (a *assembly) editorialMinimum(r *rankedRow) int {
 	minimum := r.c.minItems
 	if smallPersonalRow(r.c.kind) {
 		minimum = 1
@@ -359,6 +364,11 @@ func (a *assembly) minItemsFor(r *rankedRow) int {
 	if cap := a.rowCap(r.c); minimum > cap {
 		minimum = cap
 	}
+	return minimum
+}
+
+func (a *assembly) minItemsFor(r *rankedRow) int {
+	minimum := a.editorialMinimum(r)
 	// A shelf already shown in the active browsing presentation
 	// with a smaller card window (e.g. /hubs/promoted followed by
 	// /hubs/items with count=50) must not be dropped when higher
@@ -385,7 +395,7 @@ func draftsFirst(c *candRow) bool {
 
 // Keep the same cards during a browsing visit even when session intent
 // changes the personalized ranking. Exempt rows may retain overlapping cards.
-func (a *assembly) retainExemptOrder(r *rankedRow) []candItem {
+func (a *assembly) retainCardOrder(r *rankedRow) []candItem {
 	for _, previous := range a.previous {
 		if previous.id != r.hubID {
 			continue
@@ -415,8 +425,9 @@ func (a *assembly) dedupeExempt(c *candRow) bool {
 	return c.hub != nil && c.hub.RankedTop10
 }
 
-// fill picks each row's items with cross-row dedupe, so a title appears
-// once per screen:
+// fill picks each row's items. Rows that allow repeats keep their
+// titles and can claim them ahead of later rows that opt into deduplication.
+// Rows that skip repeats draft in these stages:
 //
 //  1. The front end's own rows keep their items.
 //  2. Anchored rows keep their titles (the first anchored row wins a
@@ -485,7 +496,7 @@ func (a *assembly) fill(visible, pinned []*rankedRow) []core.HomeRow {
 			}
 			items := r.items
 			if !r.c.keepOrder {
-				items = a.retainExemptOrder(r)
+				items = a.retainCardOrder(r)
 			}
 			for _, it := range items {
 				if len(picked[r]) >= a.rowCap(r.c) {
@@ -495,13 +506,16 @@ func (a *assembly) fill(visible, pinned []*rankedRow) []core.HomeRow {
 				claimed[it.t.Key] = true
 			}
 		}
-		// Keep-whole rows can repeat titles. Later generic rows still give
-		// way to what these rows show.
+		// Rows that allow repeats claim their titles ahead of later rows
+		// that skip repeats.
 		for _, r := range sel {
 			if !r.d.repeats || a.dedupeExempt(r.c) || behaviorForRowSource(r.c.source).claimsFirst {
 				continue
 			}
 			items := r.items
+			if r.c.source == core.RowSourceEngine && !r.c.keepOrder {
+				items = a.retainCardOrder(r)
+			}
 			if n := a.rowCap(r.c); len(items) > n {
 				items = items[:n]
 			}
@@ -913,7 +927,7 @@ func (a *assembly) survivors(sel []*rankedRow) map[*rankedRow]int {
 		return nil
 	}
 	rows := make([]core.HomeRow, 0, len(sel)+2)
-	if a.section != "" {
+	if a.inLibrary() && !a.hc.HomeScoped {
 		prefix := sectionPrefix(a.section)
 		sid := fmt.Sprint(a.hc.SectionID)
 		rows = append(rows,

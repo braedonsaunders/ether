@@ -69,3 +69,12 @@ type OwnerArtworkReader interface {
 type OwnerArtworkVersioner interface {
 	OwnerArtworkVersion(*Title, string) string
 }
+
+// PlaylistPosterArtwork lists and selects durable poster candidates scoped
+// to the requesting playlist owner. An empty read tag uses the selection,
+// while an empty selection tag restores the generated playlist artwork.
+type PlaylistPosterArtwork interface {
+	PlaylistPosterTags(context.Context, ArtworkRequest) ([]string, error)
+	SelectPlaylistPoster(context.Context, ArtworkRequest, string) error
+	ReadPlaylistPoster(context.Context, ArtworkRequest, string) ([]byte, string, error)
+}

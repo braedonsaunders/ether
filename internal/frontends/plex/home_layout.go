@@ -79,6 +79,78 @@ func capHubCards(row model.Hub, count int) model.Hub {
 	return row
 }
 
+// plexSplitContinueTV identifies the official TV apps observed assembling
+// Home from the dedicated Continue Watching deck and the promoted directories.
+func plexSplitContinueTV(pr *Request) bool {
+	switch strings.ToLower(strings.TrimSpace(pr.Product)) {
+	case "plex for android (tv)", "plex for amazon firetv", "plex for fire tv":
+		return true
+	default:
+		return false
+	}
+}
+
+// splitContinueHomeScope recognizes a TV Home directory request. Library
+// requests can name a directory too, but omit the Home projection and pins.
+func splitContinueHomeScope(pr *Request, q url.Values) bool {
+	if !plexSplitContinueTV(pr) {
+		return false
+	}
+	if q.Has("pinnedContentDirectoryID") {
+		return true
+	}
+	if !q.Has("contentDirectoryID") {
+		return false
+	}
+	fields := strings.Split(q.Get("excludeFields"), ",")
+	return metadataOptionOn(q.Get("excludeContinueWatching")) ||
+		q.Get("excludeElements") != "" && slices.Contains(fields, "file") && slices.Contains(fields, "tagline")
+}
+
+func (s *Server) movedHomeContinue(ctx context.Context, pr *Request) bool {
+	if !plexSplitContinueTV(pr) {
+		return false
+	}
+	layout, ok := s.recommender().(frontend.HomeRowPositionReader)
+	return ok && layout.HomeRowPinnedPosition(ctx, pr.User, s.hubContext(pr, 0), "home.continue") > 1
+}
+
+const (
+	movedContinueHubID   = "home.ether.started"
+	movedContinueItemURL = "/hubs/items/" + movedContinueHubID
+)
+
+// Project the reordered row as an ordinary shelf so the TV app can use
+// its position in the Home response. Keep the painted items and watch state.
+func projectMovedContinue(row model.Hub) model.Hub {
+	row.HubIdentifier = movedContinueHubID
+	row.Context = "hub." + movedContinueHubID
+	row.Key = movedContinueItemURL
+	row.Type = "mixed"
+	row.Style = "shelf"
+	return row
+}
+
+// projectMovedHomeRows changes the wire identity after the Designer has
+// placed the original row and before identifier filters run.
+func projectMovedHomeRows(rows []model.Hub, served map[string]frontend.Hub) {
+	for i, row := range rows {
+		if row.HubIdentifier == "home.continue" {
+			rows[i] = projectMovedContinue(row)
+			if hub, ok := served[row.HubIdentifier]; ok {
+				delete(served, row.HubIdentifier)
+				served[movedContinueHubID] = hub
+			}
+			return
+		}
+	}
+}
+
+// A TV can refresh by the previous identifier after the owner moves the row.
+func homeHubSelected(selected map[string]bool, id string) bool {
+	return selected[id] || id == movedContinueHubID && selected["home.continue"]
+}
+
 // homeProgressSpecs selects the two progress rows before the screen batches
 // its metadata reads. The rendered identities decide if On Deck is redundant.
 func (s *Server) homeProgressSpecs(ctx context.Context, pr *Request, selected map[string]bool, includeContinue bool, count int) []hubSpec {
@@ -203,7 +275,9 @@ func (s *Server) arrangeHomeRows(ctx context.Context, pr *Request, hc frontend.H
 					}
 					painted = kept
 				}
-				out = append(out, presentHub(painted, row))
+				presented := presentHub(painted, row)
+				s.recordPresentedHub(ctx, pr, hc.SectionID, presented)
+				out = append(out, presented)
 			}
 		}
 		return out
@@ -242,7 +316,20 @@ func presentHub(h model.Hub, row frontend.NeutralHomeRow) model.Hub {
 	if p.HideWatched {
 		h = hideWatched(h)
 	}
+	if p.HideEpisodeCount {
+		h.HideEpisodeCount = true
+		h.Metadata = withoutRowEpisodeCounts(h.Metadata)
+		listing := h.Key
+		h.Key = shelfPresentationURL(h.Key, episodeCountShelfParam)
+		if h.HubKey == listing || strings.Contains(h.HubKey, "etherHub=") {
+			h.HubKey = shelfPresentationURL(h.HubKey, episodeCountShelfParam)
+		}
+	}
 	h.PreviewOnFocus = p.Trailer
+	if h.RankedTop10 && !p.Numbered {
+		h.Key = shelfPresentationValue(h.Key, rankedShelfParam, "0")
+		h.HubKey = shelfPresentationValue(h.HubKey, rankedShelfParam, "0")
+	}
 	h.RankedTop10 = p.Numbered
 	h.Library = int64(p.Library)
 	h.Layout = p.Layout
@@ -308,7 +395,7 @@ func stableHomeHubs(pr *Request, rows []model.Hub) []model.Hub {
 			}
 			seen[h.HubIdentifier] = true
 		}
-		if h.Layout == frontend.RowStyleHero {
+		if h.Layout == frontend.RowStyleHero && !h.RankedTop10 {
 			if painted, ok := paintHeroItems(h); ok {
 				h = painted
 			} else if len(h.Directory) == 0 || slices.ContainsFunc(h.Directory, func(card model.Directory) bool {
@@ -317,24 +404,28 @@ func stableHomeHubs(pr *Request, rows []model.Hub) []model.Hub {
 				h.Style = "shelf"
 			}
 		}
-		if h.PreviewOnFocus || h.Layout == frontend.RowStyleWide {
+		if !h.RankedTop10 && (h.PreviewOnFocus || h.Layout == frontend.RowStyleWide) {
 			h.Metadata = append([]model.Metadata(nil), h.Metadata...)
 			landscapeMetadata(h.Metadata, h.Layout == frontend.RowStyleWide)
 		}
 		if h.RankedTop10 {
-			h = capHubCards(h, 10)
+			h = capHubCards(h, frontend.RankedRowSize)
 			h.Metadata = slices.Clone(h.Metadata)
-			rankedMetadata(h.Metadata)
+			wide := h.Layout == frontend.RowStyleWide || h.Layout == frontend.RowStyleHero || strings.EqualFold(h.Style, "hero")
+			if plainRankedArtwork(pr) {
+				h.Style = "shelf"
+			} else if rankedMetadataOffset(pr, h.Metadata, 0, wide) {
+				h.Meta = rankedDisplayImageMeta(pr, h.Metadata)
+				markRankedShelf(&h, wide && rankedLandscapeCards(pr))
+			}
 			h.Size = len(h.Metadata)
 			if !h.More {
 				h.TotalSize = model.Ptr(h.Size)
 			}
-			h.Meta = rankedDisplayImageMeta(pr, h.Type)
 		} else if h.Layout == frontend.RowStyleWide {
 			h.Meta = wideDisplayImageMeta(pr, h)
 			if len(h.Metadata) > 0 {
-				h.Key = wideShelfURL(h.Key)
-				h.HubKey = wideShelfURL(h.HubKey)
+				markWideShelf(&h)
 			}
 		}
 		out = append(out, h)
@@ -446,13 +537,13 @@ func scopedHomeStyle(row model.Hub) model.Hub {
 
 // heroReadyHomeHubs applies Home's default spotlight to rows without an
 // owner-selected layout. Explicit looks have already been painted.
-func heroReadyHomeHubs(rows []model.Hub) []model.Hub {
+func heroReadyHomeHubs(pr *Request, rows []model.Hub) []model.Hub {
 	out := make([]model.Hub, 0, len(rows))
 	lead := true
 	for _, h := range rows {
 		if h.Type == "collection" && len(h.Directory) > 0 && h.Layout != frontend.RowStyleHero {
 			h.Style = "shelf"
-		} else if h.Layout != "" {
+		} else if h.Layout != "" || h.RankedTop10 && (plainRankedArtwork(pr) || !rankedLandscapeCards(pr)) {
 			lead = false
 		} else if lead || strings.EqualFold(h.Style, "hero") {
 			lead = false
@@ -464,6 +555,15 @@ func heroReadyHomeHubs(rows []model.Hub) []model.Hub {
 				h.Style = "shelf"
 			} else {
 				h.Style = "hero"
+				if h.RankedTop10 {
+					for i := range h.Metadata {
+						m := &h.Metadata[i]
+						if landscape := imageURL(*m, "coverArt"); landscape != "" {
+							paintRankedLandscape(m, landscape)
+						}
+					}
+					markRankedShelf(&h, true)
+				}
 			}
 		}
 		out = append(out, h)
@@ -539,13 +639,26 @@ func wideDisplayImageMeta(pr *Request, h model.Hub) *model.Meta {
 // items, whose metadata container has no Hub or Layout field.
 const wideShelfParam = "etherWide"
 
+func markWideShelf(h *model.Hub) {
+	h.Key = wideShelfURL(h.Key)
+	h.HubKey = wideShelfURL(h.HubKey)
+}
+
 func wideShelfURL(raw string) string {
+	return shelfPresentationURL(raw, wideShelfParam)
+}
+
+func shelfPresentationURL(raw, param string) string {
+	return shelfPresentationValue(raw, param, "1")
+}
+
+func shelfPresentationValue(raw, param, value string) string {
 	u, err := url.Parse(raw)
 	if err != nil || raw == "" {
 		return raw
 	}
 	q := u.Query()
-	q.Set(wideShelfParam, "1")
+	q.Set(param, value)
 	u.RawQuery = q.Encode()
 	return u.String()
 }

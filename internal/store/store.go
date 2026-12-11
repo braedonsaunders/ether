@@ -356,7 +356,11 @@ func openSQLiteWithLog(ctx context.Context, path string, log *slog.Logger, files
 		return nil, err
 	}
 	if path != ":memory:" {
-		if st, err := os.Stat(path); errors.Is(err, os.ErrNotExist) || (err == nil && st.Size() == 0) {
+		newDB, err := checkSQLiteStartupFile(path)
+		if err != nil {
+			return nil, err
+		}
+		if newDB {
 			// A new database is written whole from the migrated image, so a
 			// crash leaves either no database or a complete one.
 			image, err := migratedImage(ctx, progress)
@@ -403,7 +407,10 @@ func openSQLiteWithLog(ctx context.Context, path string, log *slog.Logger, files
 		return nil, err
 	}
 	if path != ":memory:" {
-		finishPreMigrate(path)
+		if err := verifyPreMigrate(ctx, db, path); err != nil {
+			db.Close()
+			return nil, err
+		}
 		warnSchemaAhead(ctx, db, log, path+PreMigrateSuffix)
 		// Finish the transition from the old numbered snapshot format.
 		// Retiring the current recovery snapshot by age is scheduled upkeep.
@@ -430,19 +437,14 @@ func openSQLiteWithLog(ctx context.Context, path string, log *slog.Logger, files
 
 // protectDBFiles keeps a database file and its SQLite sidecars owner-only,
 // since ether.db holds tokens and credentials. SQLite creates -wal, -shm
-// and -journal with the database file's mode, so creating the file 0600
-// first covers new sidecars; existing files lose group and other access.
+// and -journal with the database file's mode. The initial image is written
+// with mode 0600; existing files lose group and other access.
 // Files owned by another user are left alone. On Windows the data
 // directory's ACL protects them instead.
 func protectDBFiles(path string) error {
 	if runtime.GOOS == "windows" {
 		return nil
 	}
-	f, err := os.OpenFile(path, os.O_RDONLY|os.O_CREATE, 0o600)
-	if err != nil {
-		return err
-	}
-	f.Close()
 	for _, p := range []string{path, path + "-wal", path + "-shm", path + "-journal"} {
 		fi, err := os.Stat(p)
 		if errors.Is(err, fs.ErrNotExist) {

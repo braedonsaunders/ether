@@ -160,6 +160,10 @@ func curateFeed(row core.HomeRow, ts *Taste) core.HomeRow {
 	kept := row.Items[:0:0]
 	for i := range row.Items {
 		t := &row.Items[i]
+		if t.Key.Kind() == core.KindLocal {
+			kept = append(kept, *t)
+			continue
+		}
 		if !ts.watchesLanguage(t.Language) {
 			continue
 		}

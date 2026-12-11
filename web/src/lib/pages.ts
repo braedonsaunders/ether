@@ -60,7 +60,8 @@ export interface RowLook {
   hideWatched?: boolean;
   numbered?: boolean | null;
   trailer?: boolean | null;
-  keepWhole?: boolean;
+  episodeCount?: boolean | null;
+  skipRepeats?: boolean;
   bannerSource?: "visible-rows" | "first-row";
 }
 export interface DateRange {
@@ -248,6 +249,7 @@ export interface RowPresentation {
   trailer?: boolean;
   hideWatched?: boolean;
   surface?: { plugin: string; pluginName?: string; surface: string };
+  hideEpisodeCount?: boolean;
 }
 
 /** A served row in a preview. */
@@ -443,7 +445,7 @@ function draftKey(key: PageKey, revision: number): string {
   return `${DRAFT_PREFIX}${key}@${revision}`;
 }
 
-/** The kept draft of a page at this revision, if any. Older revisions are stale and dropped. */
+/** The kept draft of a page at this revision, if any. */
 export function loadDraft(key: PageKey, revision: number): RowPage | null {
   try {
     const mine = draftKey(key, revision);
@@ -457,21 +459,21 @@ export function loadDraft(key: PageKey, revision: number): RowPage | null {
 }
 
 /** Any kept draft of a page (whatever its revision), for the page picker's counts. */
-export function peekDraft(key: PageKey): RowPage | null {
+export function peekDraft(key: PageKey, beforeRevision = Infinity): RowPage | null {
   try {
     let found: RowPage | null = null;
+    let foundRevision = -Infinity;
     const prefix = `${DRAFT_PREFIX}${key}@`;
     for (let i = 0; i < localStorage.length; i++) {
       const k = localStorage.key(i);
       if (!k || !k.startsWith(prefix)) continue;
+      const revision = Number(k.slice(prefix.length));
+      if (!(revision < beforeRevision && revision > foundRevision)) continue;
       const page = JSON.parse(localStorage.getItem(k) ?? "null") as RowPage | null;
-      if (
-        page &&
-        page.key === key &&
-        Array.isArray(page.rows) &&
-        (!found || page.revision > found.revision)
-      )
+      if (page && page.key === key && Array.isArray(page.rows)) {
         found = page;
+        foundRevision = revision;
+      }
     }
     return found;
   } catch {
@@ -954,8 +956,20 @@ export const SOURCE_GROUP_ORDER = [
 ];
 
 /** "Trending {library}" → "Trending Movies". */
-export function fillLibrary(name: string, library: string): string {
-  return name.replaceAll("{library}", library);
+export function fillLibrary(name: string, library = ""): string {
+  return (library ? name : name.replaceAll(" {library}", ""))
+    .replaceAll("{library}", library)
+    .trim();
+}
+
+/** Libraries eligible for a row, in the order picked in the drawer. */
+export function rowScopeLibraries(scope: RowScope, libraries: PageLibrary[], source?: PageSource) {
+  const supported = libraries.filter(
+    (library) => !source?.libraries || source.libraries.includes(library.id),
+  );
+  return scope.libraries?.length
+    ? scope.libraries.flatMap((id) => supported.filter((library) => library.id === id))
+    : supported;
 }
 
 /** "Fri 28 Nov · 9 PM" for the preview's date and time. */

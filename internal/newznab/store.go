@@ -31,7 +31,9 @@ CREATE TABLE newznab_nzb_refusals (
 CREATE INDEX newznab_nzb_refusals_expiry ON newznab_nzb_refusals(retry_at);
 `)
 	store.Register("newznab", 5, `CREATE TABLE newznab_search_modes (indexer_id TEXT PRIMARY KEY, identity TEXT NOT NULL, mode INTEGER NOT NULL DEFAULT 0, verified INTEGER NOT NULL DEFAULT 0, checked_at INTEGER NOT NULL);`)
-	store.Register("newznab", 4, `CREATE TABLE newznab_feed_modes (indexer_id TEXT PRIMARY KEY, identity TEXT NOT NULL, unfiltered INTEGER NOT NULL DEFAULT 0, checked_at INTEGER NOT NULL);`)
+	// Version 4 formerly created newznab_feed_modes.
+	store.Register("newznab", 4, "SELECT 1;")
+	store.Register("newznab", 10, `DROP TABLE IF EXISTS newznab_feed_modes;`)
 	// endpoint fingerprints the URL and API key the caps were fetched
 	// from: an indexer edited to point elsewhere must not reuse them.
 	store.Register("newznab", 3, `ALTER TABLE newznab_caps ADD COLUMN endpoint TEXT NOT NULL DEFAULT '';`)
@@ -191,7 +193,8 @@ func (c *Client) backgroundBudgetRefusal(ctx context.Context, kind string) error
 		return nil
 	}
 	if until, err := c.rateLimitUntil(ctx); err == nil && c.now().Before(until) {
-		return fmt.Errorf("indexer %q paused until %s: %w: %w", c.Name(), until.UTC().Format(time.RFC3339), errLocalBudget, core.ErrBudgetExhausted)
+		return &core.IndexerBudgetError{Names: []string{c.Config().Name}, Waiting: true,
+			Cause: fmt.Errorf("indexer %q paused until %s: %w: %w", c.Name(), until.UTC().Format(time.RFC3339), errLocalBudget, core.ErrBudgetExhausted)}
 	}
 	limit, totalLimit, _, err := c.budgetLimits(ctx, kind)
 	if err != nil {
@@ -219,7 +222,8 @@ func (c *Client) reserve(ctx context.Context, kind string) error {
 	if until, err := c.rateLimitUntil(ctx); err != nil {
 		return err
 	} else if c.now().Before(until) {
-		return fmt.Errorf("indexer %q paused until %s: %w: %w", c.Name(), until.UTC().Format(time.RFC3339), errLocalBudget, core.ErrBudgetExhausted)
+		return &core.IndexerBudgetError{Names: []string{c.Config().Name}, Waiting: true,
+			Cause: fmt.Errorf("indexer %q paused until %s: %w: %w", c.Name(), until.UTC().Format(time.RFC3339), errLocalBudget, core.ErrBudgetExhausted)}
 	}
 	cfg := c.Config()
 	limit, totalLimit, background, err := c.budgetLimits(ctx, kind)
@@ -372,12 +376,23 @@ func (c *Client) Exhausted(ctx context.Context) bool {
 	return err == nil && (r.HitsRemaining == 0 || r.GrabsRemaining == 0 || r.RetryAt > c.now().Unix())
 }
 
-func (c *Client) searchExhausted(ctx context.Context) bool {
+// searchExhausted reports whether the daily search quota is spent or a
+// service pause holds the indexer, and when both have cleared: the next
+// UTC day for a spent quota, the pause's end for a pause.
+func (c *Client) searchExhausted(ctx context.Context) (time.Time, bool) {
 	r, err := c.Remaining(ctx)
 	if err != nil {
-		return false
+		return time.Time{}, false
 	}
-	return r.HitsRemaining == 0 || r.RetryAt > c.now().Unix()
+	now := c.now()
+	var until time.Time
+	if r.HitsRemaining == 0 {
+		until = nextBudgetDay(now)
+	}
+	if r.RetryAt > now.Unix() {
+		until = later(until, time.Unix(r.RetryAt, 0))
+	}
+	return until, !until.IsZero()
 }
 
 // --- result cache ---

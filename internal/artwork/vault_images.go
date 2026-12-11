@@ -1,12 +1,14 @@
 package artwork
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"image"
 	"strconv"
 	"strings"
 	"time"
@@ -23,6 +25,12 @@ type cachedArtworkKey struct{}
 // CachedArtworkOnly allows metadata work to use artwork a client has loaded.
 func CachedArtworkOnly(ctx context.Context) context.Context {
 	return context.WithValue(ctx, cachedArtworkKey{}, true)
+}
+
+// IsCachedArtworkOnly reports whether ctx restricts reads to already-cached
+// artwork (for example background blurhash/palette computation during listing).
+func IsCachedArtworkOnly(ctx context.Context) bool {
+	return ctx != nil && ctx.Value(cachedArtworkKey{}) == true
 }
 
 func (im *Images) cachedArtworkOnly(ctx context.Context) bool {
@@ -65,12 +73,79 @@ func (im *Images) master(ctx context.Context, path, size string) ([]byte, string
 			masterSize = "w1280"
 		}
 	}
-	key := tmdbMasterPrefix + path
-	data, ct, err := im.getImmutableURL(ctx, key, im.o.HTTPClient, im.o.ImageURL(path, masterSize))
-	if err != nil || im.cachedArtworkOnly(ctx) || size == "original" || len(size) < 2 || size == masterSize {
-		return data, ct, err
+	n, _ := strconv.Atoi(strings.TrimPrefix(strings.TrimPrefix(size, "w"), "h"))
+	// A working master cached before this change may contain any CDN
+	// rendition. Only the size-specific cache keys guarantee provenance.
+	masterWidth, _ := strconv.Atoi(masterSize[1:])
+	sourceSize := masterSize
+	switch {
+	case strings.HasPrefix(size, "h"):
+		sourceSize = "original"
+	case size == "original" || n > masterWidth:
+		sourceSize = size
 	}
-	n, _ := strconv.Atoi(size[1:])
+	legacyKey := tmdbMasterPrefix + path
+	readSource := func(ctx context.Context, size string) ([]byte, string, error) {
+		return im.getImmutableURL(ctx, size+path, im.o.HTTPClient, im.o.ImageURL(path, size))
+	}
+	cacheOnly := CachedArtworkOnly(ctx)
+	if data, ct, err := readSource(cacheOnly, sourceSize); err == nil {
+		return fitTMDBSource(ctx, im, data, ct, size, n)
+	}
+	var legacy []byte
+	var legacyType string
+	if sourceSize == masterSize || im.cachedArtworkOnly(ctx) {
+		legacy, legacyType, _ = im.getImmutableURL(cacheOnly, legacyKey, im.o.HTTPClient, im.o.ImageURL(path, masterSize))
+	}
+	if len(legacy) > 0 && sourceSize == masterSize {
+		cfg, _, err := image.DecodeConfig(bytes.NewReader(legacy))
+		if err == nil && cfg.Width >= n {
+			return fitTMDBSource(ctx, im, legacy, legacyType, size, n)
+		}
+	}
+	if im.cachedArtworkOnly(ctx) {
+		return cachedTMDBFallback(legacy, legacyType, readSource, cacheOnly)
+	}
+	data, ct, err := readSource(ctx, sourceSize)
+	if err != nil && ctx.Err() == nil {
+		// Keep working artwork available offline and revalidate the response
+		// so a temporary provider failure cannot pin a small rendition.
+		if len(legacy) == 0 && sourceSize != masterSize {
+			legacy, legacyType, _ = im.getImmutableURL(cacheOnly, legacyKey, im.o.HTTPClient, im.o.ImageURL(path, masterSize))
+		}
+		legacy, legacyType, _ = cachedTMDBFallback(legacy, legacyType, readSource, cacheOnly)
+		if len(legacy) == 0 && sourceSize != masterSize {
+			legacy, legacyType, _ = readSource(ctx, masterSize)
+		}
+		if len(legacy) > 0 {
+			kitimages.MarkNoStore(ctx)
+			data, ct, err = legacy, legacyType, nil
+		}
+	}
+	if err != nil {
+		return nil, "", err
+	}
+	return fitTMDBSource(ctx, im, data, ct, size, n)
+}
+
+// Imported artwork has provenance under its CDN key. Probe these entries
+// only for an offline read or a failed upgrade, without rewriting their keys.
+func cachedTMDBFallback(data []byte, ct string, read func(context.Context, string) ([]byte, string, error), ctx context.Context) ([]byte, string, error) {
+	if len(data) > 0 {
+		return data, ct, nil
+	}
+	for _, size := range [...]string{"original", "w1280", "w780", "w500", "h632", "w342", "w300", "w185", "w154", "w92"} {
+		if data, ct, err := read(ctx, size); err == nil {
+			return data, ct, nil
+		}
+	}
+	return nil, "", ErrNotFound
+}
+
+func fitTMDBSource(ctx context.Context, im *Images, data []byte, ct, size string, n int) ([]byte, string, error) {
+	if im.cachedArtworkOnly(ctx) || kitimages.HasRasterFit(ctx) || n <= 0 {
+		return data, ct, nil
+	}
 	t := kitimages.RasterTransform{Fit: true}
 	if size[0] == 'h' {
 		t.Height = n
@@ -105,27 +180,7 @@ func (im *Images) BucketForRole(ctx context.Context, width int) int {
 func (im *Images) vaultRead(key string) ([]byte, string, time.Time, bool) {
 	ctx, cancel := context.WithTimeout(im.bgCtx, 5*time.Second)
 	defer cancel()
-	data, ct, used, ok := im.vault.read(ctx, artworkKey(key))
-	if ok || !strings.HasPrefix(key, tmdbMasterPrefix) {
-		return data, ct, used, ok
-	}
-	// Legacy paths were irreversibly hashed with their CDN size. Probe the
-	// imported index largest first when the canonical source is first used.
-	// This reads the vault only, even while the importer is still running.
-	path := strings.TrimPrefix(key, tmdbMasterPrefix)
-	for _, size := range [...]string{"original", "w1280", "w780", "w500", "h632", "w342", "w300", "w185", "w154", "w92"} {
-		hash := artworkKey(size + path)
-		data, ct, used, ok = im.vault.read(ctx, hash)
-		if ok {
-			_, err := im.vault.db.ExecContext(ctx, `UPDATE artwork_entries SET key=? WHERE node=? AND key=?
-AND NOT EXISTS (SELECT 1 FROM artwork_entries WHERE node=? AND key=?)`, artworkKey(key), im.vault.node, hash, im.vault.node, artworkKey(key))
-			if err != nil {
-				im.log.Debug("could not adopt imported artwork", "error", err)
-			}
-			return data, ct, used, true
-		}
-	}
-	return nil, "", time.Time{}, false
+	return im.vault.read(ctx, artworkKey(key))
 }
 
 func (im *Images) recordVaultUse(ctx context.Context, key string) {

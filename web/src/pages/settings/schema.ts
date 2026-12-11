@@ -136,9 +136,6 @@ export const STREAM_LIMITS: FieldGroup[] = localized(() => [
   {
     id: "streams",
     title: t("Who can watch at once"),
-    description: t(
-      "Leave these at the defaults unless too many people are watching at the same time.",
-    ),
     fields: [],
     more: [
       {
@@ -196,23 +193,27 @@ export function clusterServerGroups(): FieldGroup[] {
         "These apply only to this computer. Every other setting is shared by the cluster.",
       ),
       fields: localFields,
-      more: [
-        ...localMore,
-        {
-          key: "clusterWeight",
-          label: t("Node weight"),
-          kind: "number",
-          min: 0,
-          max: 100,
-          step: 1,
-          help: t(
-            "This computer's share of each provider's connections and request limits, relative to the others. 2 gets twice the share of a computer at 1; 0 means 1.",
-          ),
-        },
-      ],
+      more: localMore,
     },
   ];
 }
+
+export const CLUSTER_WEIGHT: FieldGroup[] = localized(() => [
+  {
+    title: "",
+    fields: [
+      {
+        key: "clusterWeight",
+        label: t("Node weight"),
+        kind: "number",
+        min: 0,
+        max: 100,
+        step: 1,
+        help: t("Share of provider connections, relative to other nodes."),
+      },
+    ],
+  },
+]);
 
 export const PLEX: FieldGroup[] = localized(() => [
   {
@@ -301,7 +302,15 @@ export const AWAY: FieldGroup[] = localized(() => [
     id: "address",
     title: t("Away from home"),
     description: t("How apps outside your home reach this server."),
-    fields: [],
+    fields: [
+      {
+        key: "customUrls",
+        label: t("Custom server URLs"),
+        kind: "list",
+        placeholder: "http://192.168.1.50:3400/",
+        help: t("Separate addresses with commas."),
+      },
+    ],
     more: [
       {
         key: "publicHost",
@@ -320,13 +329,6 @@ export const AWAY: FieldGroup[] = localized(() => [
         step: 1,
         help: t("The port forwarded on your router. 0 uses the server port."),
       },
-      {
-        key: "customUrls",
-        label: t("Custom server URLs"),
-        kind: "list",
-        placeholder: "https://ether.example.com:443",
-        help: t("Extra addresses apps should try, comma-separated."),
-      },
     ],
   },
   {
@@ -337,9 +339,7 @@ export const AWAY: FieldGroup[] = localized(() => [
         label: t("Home networks"),
         kind: "list",
         placeholder: "203.0.113.10, 2001:db8:1::/56, home.example.com",
-        help: t(
-          "Enter your home’s public IP address, exact subnet, or dynamic DNS name. After an address change, playback may count as away until DNS updates.",
-        ),
+        help: t("Your public IP, subnet or host name. Private addresses already count as home."),
       },
     ],
     more: [
@@ -490,7 +490,6 @@ export const PLAY_VERSIONS: FieldGroup[] = localized(() => [
 export const RELEASE_SEARCH: FieldGroup[] = localized(() => [
   {
     title: t("How Ether searches"),
-    description: t("The defaults are enough for a household."),
     fields: [
       {
         key: "maxCandidates",
@@ -518,9 +517,6 @@ export const RELEASE_SEARCH: FieldGroup[] = localized(() => [
 export const RELEASE_BLOCKS: FieldGroup[] = localized(() => [
   {
     title: t("Words and groups"),
-    description: t(
-      "Blocked terms match whole tokens. sub matches SUB, not Subtitles or SUBPACK. Subtitle language tags alone do not prove burned-in subtitles.",
-    ),
     fields: [
       {
         key: "hardSubtitles",
@@ -546,6 +542,9 @@ export const RELEASE_BLOCKS: FieldGroup[] = localized(() => [
         label: t("Blocked terms"),
         kind: "list",
         placeholder: "hardcoded, korsub",
+        help: t(
+          "Blocked terms match whole tokens. sub matches SUB, not Subtitles or SUBPACK. Subtitle language tags alone do not prove burned-in subtitles.",
+        ),
       },
     ],
   },
@@ -663,9 +662,6 @@ export const TRANSCODE: FieldGroup[] = localized(() => {
     {
       id: "convert",
       title: t("Converting for the app"),
-      description: t(
-        "Ether plays the file directly when the app can. It converts the video on this computer only when it has to.",
-      ),
       fields: [SEEK_PREVIEWS, VIDEO_TRANSCODING, HW_ACCEL],
       more: [
         {
@@ -725,9 +721,6 @@ export const TRANSCODE: FieldGroup[] = localized(() => {
     {
       id: "enhance",
       title: t("Sharper picture"),
-      description: t(
-        "On a supported NVIDIA graphics card, Ether can clean up a soft video before sending it. This uses extra graphics power, and Ether installs what it needs on a supported Windows computer.",
-      ),
       fields: [
         {
           key: "rtxVideo",
@@ -748,9 +741,6 @@ export const TRANSCODE: FieldGroup[] = localized(() => {
     {
       id: "programs",
       title: t("Converter programs"),
-      description: t(
-        "Ether includes the programs it needs. Change a path only if you installed your own copy.",
-      ),
       fields: [],
       more: [
         {
@@ -917,12 +907,20 @@ export const UPDATES: FieldGroup[] = localized(() => [
         wide: true,
         help: t("Leave empty for the official feed."),
       },
+    ],
+  },
+]);
+
+export const CLUSTER_UPDATES: FieldGroup[] = localized(() => [
+  {
+    title: t("Cluster updates"),
+    fields: [
       {
         key: "maxDrain",
         label: t("Wait for playback to finish"),
         kind: "duration",
         help: t(
-          "How long a clustered node waits for current playback to end before installing. Leave empty to wait 30 minutes. A server on its own waits until nobody is watching.",
+          "Leave this blank to let each node wait up to 30 minutes for playback to finish before updating.",
         ),
       },
     ],
@@ -1015,7 +1013,6 @@ export const DEBRID: FieldGroup[] = localized(() => [
   },
   {
     title: t("Advanced"),
-    description: t("Leave at 0 for the built-in behaviour."),
     fields: [
       {
         key: "chunkBytes",

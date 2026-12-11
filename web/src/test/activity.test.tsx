@@ -151,7 +151,10 @@ function backend(
               ID: "live",
               TitleName: "Example film",
               Username: "Sam",
-              Decision: "directplay",
+              Decision: "copy",
+              decisionVideoCopy: true,
+              decisionAudioCopy: true,
+              decisionReason: "remux for failover safety: health unverified",
               SpeedBps: 125000,
               ip: "192.168.3.10",
               networkReason: "Home network (source 192.168.3.10)",
@@ -382,13 +385,7 @@ describe("Activity", () => {
     );
     expect(screen.queryByRole("dialog")).toBeNull();
     fireEvent.click(screen.getByRole("tab", { name: "History" }));
-    expect(
-      await screen.findByText(
-        "History starts when Ether observes playback. There are no recorded plays in this period.",
-        {},
-        WAIT,
-      ),
-    ).toBeInTheDocument();
+    expect(await screen.findByText("No plays yet", {}, WAIT)).toBeInTheDocument();
   });
 
   it("shows the serving Live TV login, local usage and previous provider in both layouts", async () => {
@@ -447,6 +444,10 @@ describe("Activity", () => {
     // Card view shows computed locality reason for LAN sessions.
     const liveCard = screen.getByText("Example film").closest("article")!;
     expect(within(liveCard).getByText("Home network (source 192.168.3.10)")).toBeInTheDocument();
+
+    expect(
+      within(liveCard).getByText(/Direct Stream lets Ether switch files if it fails/),
+    ).toBeVisible();
 
     fireEvent.click(screen.getByRole("radio", { name: "List" }));
     const otherRow = screen.getByText("Other film").closest("li")!;
@@ -516,7 +517,7 @@ describe("Activity", () => {
   it("filters by a named viewer while sending the existing account ID", async () => {
     const calls = backend();
     renderAt("/activity/history");
-    await screen.findByText(/History starts when Ether observes playback/, {}, WAIT);
+    await screen.findByText("No plays yet", {}, WAIT);
     fireEvent.click(screen.getByRole("button", { name: "Viewer" }));
     expect(await screen.findByRole("option", { name: "Sam (owner)" })).toBeInTheDocument();
     fireEvent.click(screen.getByRole("option", { name: "Alex" }));
@@ -920,6 +921,16 @@ describe("Play timeline drawer", () => {
               },
               {
                 seq: 6,
+                atMs: startedSec * 1000 + 2000,
+                offsetMs: 2000,
+                type: "event",
+                kind: "media_request",
+                level: "info",
+                message: "Media request",
+                detail: "GET /Videos/{id}/stream?Static · Range · Static=true",
+              },
+              {
+                seq: 7,
                 atMs: startedSec * 1000 + 2400,
                 offsetMs: 2400,
                 type: "event",
@@ -936,7 +947,11 @@ describe("Play timeline drawer", () => {
 
     renderAt("/activity/history");
     const rowTitle = await screen.findByText("Blade Runner 2049", {}, WAIT);
-    expect(screen.getByText(cause)).toBeInTheDocument();
+    // The row shows plain words; the raw Go error stays in the tooltip.
+    const friendly = "All 3 releases Ether tried failed to play";
+    const statusLine = screen.getByText(friendly);
+    expect(statusLine).toHaveAttribute("title", cause);
+    expect(screen.queryByText(cause)).toBeNull();
 
     fireEvent.click(rowTitle);
     const drawer = await screen.findByRole("dialog", { name: "Blade Runner 2049" }, WAIT);
@@ -944,11 +959,14 @@ describe("Play timeline drawer", () => {
       "aria-selected",
       "true",
     );
+    // The Overview's start-time line is plain words with the raw error as its tooltip.
+    expect(await within(drawer).findByTitle(cause, {}, WAIT)).toHaveTextContent(friendly);
 
     fireEvent.click(within(drawer).getByRole("tab", { name: "Timeline" }));
     const alert = await within(drawer).findByRole("alert", {}, WAIT);
     expect(alert).toHaveTextContent("Playback failed");
-    expect(alert).toHaveTextContent(cause);
+    expect(alert).toHaveTextContent(friendly);
+    expect(within(alert).getByTitle(cause)).toBeInTheDocument();
 
     // Offsets, events, and warn/error logs show by default; routine info + debug logs are hidden.
     const list = within(drawer).getByRole("list", { name: "Playback timeline" });
@@ -956,6 +974,10 @@ describe("Play timeline drawer", () => {
     expect(within(list).getByText("+0.8 s")).toBeInTheDocument();
     expect(within(list).getByText("+2.4 s")).toBeInTheDocument();
     expect(within(list).getByText("Playback requested")).toBeInTheDocument();
+    expect(within(list).getByText("Media request")).toBeInTheDocument();
+    expect(
+      within(list).getByText("GET /Videos/{id}/stream?Static · Range · Static=true"),
+    ).toBeInTheDocument();
     expect(within(list).getByText("source read failed")).toBeInTheDocument();
     expect(within(list).queryByText("probing candidate header")).toBeNull();
     expect(within(list).queryByText("opening nzb segments")).toBeNull();
@@ -1193,8 +1215,10 @@ describe("Play timeline drawer", () => {
   });
 
   it("renders plugin item artwork on Activity Viewing and omits clipped text in w-8 fallback thumbnails", async () => {
+    vi.stubGlobal("IntersectionObserver", undefined);
     setToken("owner-tok");
     const calls: string[] = [];
+    const artworkRequests: unknown[] = [];
     const pluginSummary = {
       plays: 2,
       watchedMs: 3_600_000,
@@ -1223,9 +1247,13 @@ describe("Play timeline drawer", () => {
     };
     vi.stubGlobal(
       "fetch",
-      vi.fn(async (input: RequestInfo | URL) => {
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
         const url = String(input);
         calls.push(url);
+        if (url.endsWith("/image/remote")) {
+          artworkRequests.push(JSON.parse(String(init?.body)));
+          return new Response("artwork", { headers: { "Content-Type": "image/jpeg" } });
+        }
         if (url.endsWith("/catalog/title/9005000000092613")) {
           return new Response(
             JSON.stringify({
@@ -1267,8 +1295,10 @@ describe("Play timeline drawer", () => {
     expect(screen.getByText("Unknown Plugin Track")).toBeInTheDocument();
 
     await waitFor(() => {
-      const img = view.container.querySelector('img[src="https://art.example/dsotm-cover.jpg"]');
-      expect(img).not.toBeNull();
+      expect(artworkRequests).toContainEqual({ url: "https://art.example/dsotm-cover.jpg" });
+      expect(
+        view.container.querySelector('img[src="https://art.example/dsotm-cover.jpg"]'),
+      ).toBeNull();
     });
     expect(calls.some((u) => u.endsWith("/catalog/title/9005000000092613"))).toBe(true);
     // The fallback w-8 thumbnail for Unknown Plugin Track must not duplicate/clip the label text inside the thumb box.

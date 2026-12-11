@@ -162,7 +162,7 @@ func (c *Catalog) consoleDomainEmpty(ctx context.Context, f core.Filter) (bool, 
 }
 
 func consoleHasSparseCandidates(f core.Filter) bool {
-	if arrLibrarySource(f) != "" {
+	if ownedLibrarySource(f) {
 		return true
 	}
 	for _, v := range mandatoryConsoleFilters(f) {

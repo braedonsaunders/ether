@@ -1,3 +1,4 @@
+import { ConsoleImage } from "../../../../components/ConsoleImage";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Play, Pause, RotateCcw, Volume2, VolumeX, X } from "lucide-react";
 import { Button } from "@braedonsaunders/appkit-ui";
@@ -216,7 +217,7 @@ export function SequencePreview({
             ) : (
               <div className="relative flex h-full w-full items-end bg-neutral-950 p-6 sm:p-12">
                 {programmeSource ? (
-                  <img
+                  <ConsoleImage
                     alt=""
                     src={programmeSource}
                     className="absolute inset-0 h-full w-full object-cover"

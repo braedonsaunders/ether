@@ -43,6 +43,8 @@ func TestFrontendImports(t *testing.T) {
 			prefix + "logredact": true,
 			// UTF-8-safe text clipping: stdlib only, no services.
 			prefix + "textclip": true,
+			// Request trace labels carried on the context: stdlib only, no services.
+			prefix + "perftrace": true,
 			// Plex wire XML/JSON DTOs and encoders owned by the Plex frontend subpackage.
 			prefix + "frontends/plex/model": true,
 			// Downloaded third-party client builds (the official Jellyfin Web

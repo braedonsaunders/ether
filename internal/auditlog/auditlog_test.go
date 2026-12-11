@@ -43,9 +43,13 @@ func TestStoreSearchFilterAndPages(t *testing.T) {
 		t.Fatalf("counts: %+v", page.Categories)
 	}
 
-	page, _ = s.List(ctx, Query{Category: CategoryConsole})
+	page, _ = s.List(ctx, Query{Categories: []string{CategoryConsole}})
 	if len(page.Entries) != 2 {
 		t.Fatalf("category filter: %+v", page.Entries)
+	}
+	page, _ = s.List(ctx, Query{Categories: []string{CategoryConsole, "auth", CategoryConsole}})
+	if len(page.Entries) != 3 {
+		t.Fatalf("several categories: %+v", page.Entries)
 	}
 	page, _ = s.List(ctx, Query{Q: "SEASONAL"})
 	if len(page.Entries) != 1 || page.Entries[0].Target != "Seasonal Themes" {

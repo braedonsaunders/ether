@@ -133,7 +133,7 @@ func (s *Server) serveGeneratedPoster(w http.ResponseWriter, r *http.Request, ke
 	}
 	ctx := r.Context()
 	t, err := catalog.StoredTitle(ctx, key)
-	if err != nil || t == nil || t.Key != key || t.Adult || s.futurePlaybackTitle(t) || !s.visibleTitle(ctx, FromContext(ctx).User, t) {
+	if err != nil || t == nil || t.Key != key || t.Adult || s.futurePlaybackTitle(t) || !s.visibleOrWatchlistTitle(ctx, FromContext(ctx), t) {
 		return false
 	}
 	if width == 0 {
@@ -197,8 +197,19 @@ func (s *Server) serveItemImage(w http.ResponseWriter, r *http.Request, key fron
 		return
 	}
 	if r.URL.Query().Has("ranked") {
-		s.serveRankedArtwork(w, r, key, width)
-		return
+		if !plainRankedArtwork(FromContext(r.Context())) {
+			s.serveRankedArtwork(w, r, key)
+			return
+		}
+		w.Header().Add("Vary", "X-Plex-Product")
+		element, stamp = "thumb", ""
+		width = photoSourceWidth(r, false)
+		if original, err := url.Parse(r.URL.Query().Get("rv")); err == nil && original.Query().Has("collection") {
+			r = r.Clone(r.Context())
+			q := r.URL.Query()
+			q.Set("collection", original.Query().Get("collection"))
+			r.URL.RawQuery = q.Encode()
+		}
 	}
 	if r.URL.Path == "/photo/:/transcode" && (element == "thumb" || element == "poster") {
 		switch key.Kind() {
@@ -208,7 +219,7 @@ func (s *Server) serveItemImage(w http.ResponseWriter, r *http.Request, key fron
 	}
 	catalog := &refreshingArtworkCatalog{Catalog: s.catalog(), key: key, element: element}
 	var pluginTitle *frontend.Title
-	if key.IsPluginKey() {
+	if s.isExpKindKey(key) {
 		pr := FromContext(r.Context())
 		title, err := s.kindItem(r.Context(), pr, key)
 		if err != nil || !s.canSeePluginTitle(r.Context(), pr.User, title) {
@@ -217,7 +228,16 @@ func (s *Server) serveItemImage(w http.ResponseWriter, r *http.Request, key fron
 		}
 		pluginTitle = title
 	}
-	if reader, ok := s.getHost().Artwork.(frontend.OwnerArtworkReader); ok {
+	if tag, ok := strings.CutPrefix(stamp, artworkChoicePrefix); ok && (element == "thumb" || element == "art") {
+		s.serveArtworkChoice(w, r, key, element, tag)
+		return
+	}
+	if key.Kind() == frontend.KindPlaylist && (element == "thumb" || element == "poster" || element == "composite" || element == "squareArt") && stamp != playlistDefaultPosterStamp {
+		if s.servePlaylistPoster(w, r, key, stamp) {
+			return
+		}
+	}
+	if reader, ok := s.getHost().Artwork.(frontend.OwnerArtworkReader); ok && key.Kind() != frontend.KindPlaylist {
 		kind := ""
 		switch element {
 		case "poster", "thumb":
@@ -267,6 +287,11 @@ func (s *Server) serveItemImage(w http.ResponseWriter, r *http.Request, key fron
 		if e != nil && raw == "" {
 			t, e = s.scheduledEpisode(r.Context(), FromContext(r.Context()), key)
 		}
+		if e != nil && raw == "" && key.IsTitleKey() {
+			if wt, werr := catalog.StoredTitle(r.Context(), key); werr == nil && wt != nil && wt.Key == key && s.watchlistArtworkAllowed(r.Context(), FromContext(r.Context()), wt) {
+				t, e = wt, nil
+			}
+		}
 		if e != nil {
 			if s.servePlexOverlayImage(w, r, key, element, catalog.StoredTitle) || (raw == "" && s.serveGeneratedPoster(w, r, key, element, width, catalog)) {
 				return
@@ -292,7 +317,7 @@ func (s *Server) serveItemImage(w http.ResponseWriter, r *http.Request, key fron
 			return
 		}
 		if width <= 0 && height == 0 {
-			width = unsizedImageWidth(r, element, 500)
+			r, width = unsizedRemoteImage(r, element, 500)
 		}
 		s.serveRemoteImage(w, r, s.svc().imageURL(path, tmdbSize(width)))
 		return
@@ -301,9 +326,22 @@ func (s *Server) serveItemImage(w http.ResponseWriter, r *http.Request, key fron
 		r = r.WithContext(s.withArtworkStamp(r.Context(), t, element, stamp))
 	}
 	if width <= 0 && height == 0 {
-		width = unsizedImageWidth(r, element, defWidth)
+		r, width = unsizedRemoteImage(r, element, defWidth)
 	}
 	s.serveRemoteImage(w, r, s.svc().imageURL(path, tmdbSize(width)))
+}
+
+// Direct backdrop URLs have no fit parameters. Serve a TV-sized variant
+// through the same cache as explicitly sized photo requests.
+func unsizedRemoteImage(r *http.Request, element string, def int) (*http.Request, int) {
+	if element != "art" && element != "background" {
+		return r, unsizedImageWidth(r, element, def)
+	}
+	r = r.Clone(r.Context())
+	q := r.URL.Query()
+	q.Set("width", "1920")
+	r.URL.RawQuery = q.Encode()
+	return r, 1920
 }
 
 // unsizedImageWidth is the source width for an image request that names no
@@ -337,7 +375,7 @@ func (s *Server) servePlexOverlayImage(w http.ResponseWriter, r *http.Request, k
 	// This runs when the catalogue art path refused or had nothing, which
 	// includes titles this viewer may not see: check before serving.
 	t, err := loadTitle(r.Context(), key)
-	if err != nil || t == nil || t.Adult || !t.IsReleased(s.now()) || !s.visibleTitle(r.Context(), FromContext(r.Context()).User, t) {
+	if err != nil || t == nil || t.Adult || !t.IsReleased(s.now()) || !s.visibleOrWatchlistTitle(r.Context(), FromContext(r.Context()), t) {
 		return false
 	}
 	if err := s.writeRemoteImage(w, r, remote); err != nil {
@@ -361,6 +399,10 @@ func (s *Server) serveRemoteImage(w http.ResponseWriter, r *http.Request, u stri
 
 func (s *Server) writeRemoteImage(w http.ResponseWriter, r *http.Request, u string) error {
 	r = r.WithContext(kitimages.TrackCachePolicy(r.Context()))
+	width, height := photoDimensions(r)
+	if width > 0 || height > 0 {
+		r = r.WithContext(kitimages.WithRasterFit(r.Context()))
+	}
 	img, err := s.svc().images.Get(r.Context(), u, s.now())
 	if err != nil {
 		return err
@@ -430,6 +472,30 @@ func (s *Server) withArtworkStamp(ctx context.Context, t *frontend.Title, elemen
 	return context.WithValue(ctx, stampedArtworkKey{}, true)
 }
 
+func (s *Server) servePlaylistPoster(w http.ResponseWriter, r *http.Request, key frontend.RatingKey, stamp string) bool {
+	tag, candidate := strings.CutPrefix(stamp, playlistPosterPreviewPrefix)
+	if !candidate {
+		tag = ""
+	}
+	if store, ok := s.getHost().Artwork.(frontend.PlaylistPosterArtwork); ok {
+		req := frontend.ArtworkRequest{Viewer: FromContext(r.Context()).User, Item: key}
+		if data, ct, err := store.ReadPlaylistPoster(r.Context(), req, tag); err == nil {
+			data, ct, err = s.transformPhoto(r, data, ct)
+			if err != nil {
+				writeHTTPError(w, http.StatusBadGateway)
+				return true
+			}
+			w.Header().Add("Vary", "X-Plex-Token")
+			writeArtworkBytes(w, r, data, ct, kitimages.Revalidate)
+			return true
+		}
+	}
+	if candidate {
+		writeHTTPError(w, http.StatusNotFound)
+	}
+	return candidate
+}
+
 func writeArtworkBytes(w http.ResponseWriter, r *http.Request, data []byte, contentType, cacheControl string) {
 	h := w.Header()
 	setArtworkHeaders(h, contentType)
@@ -461,12 +527,12 @@ func (s *Server) servePersonImage(w http.ResponseWriter, r *http.Request, key fr
 		writeHTTPError(w, http.StatusNotFound)
 		return
 	}
-	if key.IsPluginKey() {
+	if s.isExpKindKey(key) {
 		if !s.canSeePluginTitle(r.Context(), FromContext(r.Context()).User, t) {
 			writeHTTPError(w, http.StatusNotFound)
 			return
 		}
-	} else if !t.IsReleased(s.now()) || !s.visibleTitle(r.Context(), FromContext(r.Context()).User, t) {
+	} else if !t.IsReleased(s.now()) || !s.visibleOrWatchlistTitle(r.Context(), FromContext(r.Context()), t) {
 		writeHTTPError(w, http.StatusNotFound)
 		return
 	}
@@ -598,6 +664,10 @@ func (s *Server) handlePhotoTranscode(w http.ResponseWriter, r *http.Request) {
 		s.serveSignedLiveLogo(w, r, m[1], m[2])
 		return
 	}
+	if m := accountAvatarPath.FindStringSubmatch(u.Path); m != nil && (u.Scheme == "" || u.Scheme == "http" || u.Scheme == "https") {
+		s.serveAccountAvatar(w, r, m[1], m[2])
+		return
+	}
 	// Android can reuse a nested URL from a different server address.
 	// Resolve the route under the outer viewer without dialing that address.
 	httpURL := u.Scheme == "http" || u.Scheme == "https"
@@ -707,7 +777,7 @@ func (s *Server) handlePhotoTranscode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !s.allowedImageHost(u.Host) {
-		if s.servePublishedLiveLogo(w, r, raw) {
+		if (httpURL && s.serveKnownAccountAvatar(w, r, raw)) || s.servePlexCloudAvatar(w, r, u) || s.servePublishedLiveLogo(w, r, raw) {
 			return
 		}
 		writeHTTPError(w, http.StatusForbidden)

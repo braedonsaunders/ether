@@ -25,7 +25,7 @@ func (s *Service) Explain(ctx context.Context, key core.RatingKey) (TitleEvidenc
 		return TitleEvidence{Code: "unknown"}, err
 	}
 	input := s.snapshotFor(ctx)
-	if !evidenceWindow(*t, input.now, input.availability) {
+	if !input.needsEvidence(*t) {
 		return TitleEvidence{Code: "outside"}, nil
 	}
 	visible := len(s.FilterDiscovery(ctx, []core.Title{*t})) == 1
@@ -57,9 +57,9 @@ func (s *Service) Explain(ctx context.Context, key core.RatingKey) (TitleEvidenc
 }
 
 func (s *Service) hasPlayableObservation(ctx context.Context, key core.RatingKey) bool {
-	var n int
-	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM availability_releases WHERE rating_key=? AND state<>'unavailable' AND state<>'policy'`, int64(key)).Scan(&n)
-	return err == nil && n > 0
+	var ok bool
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM availability_releases WHERE rating_key=? AND state='verified')`, int64(key)).Scan(&ok)
+	return err == nil && ok
 }
 
 func (s *Service) theatricalOnlyMovies(ctx context.Context, keys []core.RatingKey) map[core.RatingKey]bool {

@@ -22,6 +22,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/braedonsaunders/ether/internal/catalog"
+	"github.com/braedonsaunders/ether/internal/perftrace"
 	"github.com/braedonsaunders/ether/internal/reqmemo"
 	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/telemetry"
@@ -108,25 +109,27 @@ func (p *perfObserver) close() {
 type PerfTraceRecord struct {
 	// Tag echoes the X-Ether-Perf-Tag request header, so the harness can
 	// join a trace line to the step that sent it.
-	Work       string                `json:"work,omitempty"`
-	ParentTag  string                `json:"parentTag,omitempty"`
-	MaxRows    int64                 `json:"maxRows,omitempty"`
-	Tag        string                `json:"tag,omitempty"`
-	Surface    string                `json:"surface"`
-	Method     string                `json:"method"`
-	Path       string                `json:"path"`
-	Status     int                   `json:"status"`
-	Bytes      int                   `json:"bytes"`
-	Start      time.Time             `json:"start"`
-	Duration   time.Duration         `json:"duration"`
-	Queries    int64                 `json:"queries"`
-	Writes     int64                 `json:"writes"`
-	Rows       int64                 `json:"rows"`
-	DBTime     time.Duration         `json:"dbTime"`
-	LockWait   time.Duration         `json:"lockWait"`
-	AllocBytes uint64                `json:"allocBytes,omitempty"`
-	Allocs     uint64                `json:"allocs,omitempty"`
-	Statements []store.StatementStat `json:"statements,omitempty"`
+	Work        string                `json:"work,omitempty"`
+	ParentTag   string                `json:"parentTag,omitempty"`
+	MaxRows     int64                 `json:"maxRows,omitempty"`
+	Tag         string                `json:"tag,omitempty"`
+	Surface     string                `json:"surface"`
+	Method      string                `json:"method"`
+	Path        string                `json:"path"`
+	Route       string                `json:"route,omitempty"`
+	RenditionID string                `json:"renditionId,omitempty"`
+	Status      int                   `json:"status"`
+	Bytes       int                   `json:"bytes"`
+	Start       time.Time             `json:"start"`
+	Duration    time.Duration         `json:"duration"`
+	Queries     int64                 `json:"queries"`
+	Writes      int64                 `json:"writes"`
+	Rows        int64                 `json:"rows"`
+	DBTime      time.Duration         `json:"dbTime"`
+	LockWait    time.Duration         `json:"lockWait"`
+	AllocBytes  uint64                `json:"allocBytes,omitempty"`
+	Allocs      uint64                `json:"allocs,omitempty"`
+	Statements  []store.StatementStat `json:"statements,omitempty"`
 }
 
 // perfTestRequest, set only by the performance gate's own test, runs inside
@@ -173,6 +176,10 @@ func (p *perfObserver) wrap(surface string, next http.Handler) http.Handler {
 		settleTrace := p.settleTrace
 		asyncTrace := p.asyncTrace
 		p.mu.Unlock()
+		var details perftrace.Request
+		if tracing {
+			ctx = perftrace.WithRequest(ctx, &details)
+		}
 		if tracing || observed {
 			recorder = middleware.NewWrapResponseWriter(w, r.ProtoMajor)
 			w = recorder
@@ -208,8 +215,13 @@ func (p *perfObserver) wrap(surface string, next http.Handler) http.Handler {
 				if p.alloc && r.Header.Get(PerfTagHeader) != "" {
 					runtime.ReadMemStats(&after)
 				}
+				path := traceRoute(surface, r.URL.Path)
+				if _, pattern, ok := strings.Cut(details.Route, " "); ok {
+					path = pattern
+				}
 				p.writeTrace(PerfTraceRecord{
-					Tag: r.Header.Get(PerfTagHeader), Surface: surface, Method: r.Method, Path: r.URL.Path, Status: responseStatus(recorder), Bytes: recorder.BytesWritten(),
+					Route: details.Route, RenditionID: details.RenditionID,
+					Tag: r.Header.Get(PerfTagHeader), Surface: surface, Method: r.Method, Path: path, Status: responseStatus(recorder), Bytes: recorder.BytesWritten(),
 					Start: start, Duration: elapsed, Queries: stats.Queries(), Writes: stats.Writes(), Rows: stats.Rows(), MaxRows: stats.MaxRows(), DBTime: stats.DBTime(), LockWait: stats.LockWait(),
 					Statements: stats.Statements(),
 					AllocBytes: after.TotalAlloc - before.TotalAlloc, Allocs: after.Mallocs - before.Mallocs,

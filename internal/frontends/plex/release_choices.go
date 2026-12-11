@@ -167,7 +167,7 @@ func (s *Server) choiceTitle(ctx context.Context, pr *Request, key frontend.Rati
 	if !s.canChooseRelease(pr.User) {
 		return nil, frontend.ErrUnauthorized
 	}
-	if key.IsPluginKey() || (key.Kind() != frontend.KindMovie && key.Kind() != frontend.KindEpisode) {
+	if s.isExpKindKey(key) || (key.Kind() != frontend.KindMovie && key.Kind() != frontend.KindEpisode) {
 		return nil, frontend.ErrNotFound
 	}
 	t, err := s.metadataTitle(ctx, pr, key)
@@ -317,11 +317,14 @@ func (s *Server) prepareReleaseChoice(ctx context.Context, pr *Request, key fron
 			return nil, frontend.ErrVersionUnavailable
 		}
 	} else {
-		h, err := s.releaseChoices.handle(selector, pr.User.ID, key, s.now(), true)
+		admit := !frontend.PrerollPreparation(ctx)
+		h, err := s.releaseChoices.handle(selector, pr.User.ID, key, s.now(), admit)
 		if err != nil {
 			return nil, err
 		}
-		defer func() { s.releaseChoices.finish(selector, playID, s.now()) }()
+		if admit {
+			defer func() { s.releaseChoices.finish(selector, playID, s.now()) }()
+		}
 		release = h.release
 	}
 	req := frontend.ResolveRequest{Title: t, Client: caps, User: pr.User}

@@ -13,8 +13,15 @@ import (
 type QualitySupport struct{ HEVC, ToneMap, DolbyVision5 bool }
 
 func (m *Manager) QualitySupport() QualitySupport {
-	_, hw := videoEncoder("hevc", m.hw, m.feat)
-	return QualitySupport{HEVC: hw, ToneMap: len(toneMapPaths(m.feat, m.hw)) > 0 || m.feat.vaapiToneMap != nil, DolbyVision5: m.ToneMapsDolbyVisionProfile5()}
+	return qualitySupportFor(m.hardware())
+}
+
+func qualitySupportFor(st *hardwareState) QualitySupport {
+	if st == nil {
+		return QualitySupport{}
+	}
+	_, hw := videoEncoder("hevc", st.hw, st.feat)
+	return QualitySupport{HEVC: hw, ToneMap: len(toneMapPaths(st.feat, st.hw)) > 0 || st.feat.vaapiToneMap != nil, DolbyVision5: st.feat.hasFilter("tonemapx")}
 }
 
 // VelaQualityVariants is an explicit menu, independent of the throughput-drop
@@ -26,9 +33,10 @@ func VelaQualityVariants(info core.MediaInfo, base core.Decision, caps core.Clie
 
 // AdaptiveQualitySupport includes software HEVC for the lower-resolution ladder.
 func (m *Manager) AdaptiveQualitySupport(info core.MediaInfo, base core.Decision) QualitySupport {
-	support := m.QualitySupport()
+	st := m.hardware()
+	support := qualitySupportFor(st)
 	base.VideoCodec = "hevc"
-	encoder, _ := (runSpec{Info: info, Decision: base, Accel: m.hw, Features: m.feat}).videoEncoder()
+	encoder, _ := (runSpec{Info: info, Decision: base, Accel: st.hw, Features: st.feat}).videoEncoder()
 	support.HEVC = encoder != "libx264"
 	return support
 }
@@ -203,7 +211,7 @@ func qualityVariants(info core.MediaInfo, base core.Decision, caps core.ClientCa
 			}
 			d.Reason = "explicit Vela quality " + id
 			d.ReasonCode = ""
-			out = append(out, core.QualityVariant{Decision: d, Rung: core.HLSRung{ID: id, Width: w, Height: h, VideoBitrate: videoKbps * 1000, PeakVideoBitrate: qualityPeakVideoKbps(peak, audio) * 1000, Codec: stepCodec, DynamicRange: dr, AverageBandwidth: d.BitrateKbps * 1000, Bandwidth: peak * 1000}})
+			out = append(out, core.QualityVariant{StepHeight: step.height, Decision: d, Rung: core.HLSRung{ID: id, Width: w, Height: h, VideoBitrate: videoKbps * 1000, PeakVideoBitrate: qualityPeakVideoKbps(peak, audio) * 1000, Codec: stepCodec, DynamicRange: dr, AverageBandwidth: d.BitrateKbps * 1000, Bandwidth: peak * 1000}})
 		}
 	}
 	if !adaptive && sourceRange != rangeSDR && !keepHDR {

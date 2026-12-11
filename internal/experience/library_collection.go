@@ -16,6 +16,9 @@ var _ frontend.LibraryScopeReader = (*Service)(nil)
 func (s *Service) libraryBrowseFilter(ctx context.Context, v *core.User, lib core.Library, req core.Filter) core.Filter {
 	f := req
 	f.CatalogueSources = lib.Sources
+	if lib.Source == core.LibraryLocalFolders {
+		f.CatalogueSources = []string{core.LocalCatalogueSource(lib.ID)}
+	}
 	if lib.Source == core.LibraryCatalog && !lib.ArrBacked() {
 		f.ManualLibraryID = lib.ID
 	}
@@ -28,7 +31,9 @@ func (s *Service) libraryBrowseFilter(ctx context.Context, v *core.User, lib cor
 	// Unrestricted built-ins impose their type at each browse boundary.
 	// Keeping it out of the request filter preserves recursive indexed paging.
 	if (!core.IsBuiltinLibrary(lib.ID) || len(f.CatalogueSources) > 0) && req.Type != core.TypeSeason && req.Type != core.TypeEpisode {
-		f.Type = filterMediaType(lib)
+		if mt := filterMediaType(lib); mt != "" || req.Type == "" {
+			f.Type = mt
+		}
 	}
 	if lib.Source == core.LibraryCollection {
 		f.CollectionMembers = lib.CollectionID
@@ -61,7 +66,7 @@ func (s *Service) LibraryBrowseFilter(ctx context.Context, viewer *core.Viewer, 
 	if err != nil {
 		return req, false, nil
 	}
-	if stored.Source != core.LibraryBuiltin && stored.Source != core.LibraryCatalog && stored.Source != core.LibraryCollection {
+	if stored.Source != core.LibraryBuiltin && stored.Source != core.LibraryCatalog && stored.Source != core.LibraryCollection && stored.Source != core.LibraryLocalFolders {
 		return req, false, nil
 	}
 	if stored.Source == core.LibraryCollection && stored.CollectionID <= 0 {
@@ -169,7 +174,7 @@ func (s *Service) browseLibraryScope(ctx context.Context, v *core.User, viewID s
 		if err != nil || !v.AllowsLibrary(lib.ID) || lib.Hidden {
 			return core.Library{}, "", core.ErrNotFound
 		}
-		if lib.Source == core.LibraryCollection {
+		if lib.Source == core.LibraryCollection && !lib.IsPluginBacked() {
 			return lib, filterMediaType(lib), nil
 		}
 		mt, _, ok := s.publishedLibrary(ctx, lib)
@@ -209,9 +214,9 @@ func (s *Service) indexedLibraryFilter(ctx context.Context, v *core.User, lib co
 	return f, nil
 }
 
-// Parent-only routes cannot tell which library the viewer opened. Use Arr
-// membership when the request carries that scope or the show is reachable
-// only through Arr libraries.
+// Parent-only routes cannot tell which library the viewer opened. Use Arr or
+// local-file membership when the request carries that scope or the show is
+// reachable only through Arr/local-file libraries.
 func (s *Service) arrChildSources(ctx context.Context, v *core.User, parent *core.Title, scoped []string) []string {
 	if s.d.ArrChildren == nil || s.d.PluginLibraries == nil || (parent.Type != core.TypeShow && parent.Type != core.TypeSeason) {
 		return nil
@@ -229,20 +234,26 @@ func (s *Service) arrChildSources(ctx context.Context, v *core.User, parent *cor
 	}
 	var sources []string
 	for _, lib := range s.allowedFilterLibraries(ctx, v) {
-		if filterMediaType(lib) != core.TypeShow {
+		if mt := filterMediaType(lib); mt != core.TypeShow && mt != "" {
 			continue
 		}
-		if len(scoped) > 0 && (!lib.ArrBacked() || !slices.Contains(scoped, lib.Sources[0])) {
+		libSource := ""
+		if lib.ArrBacked() {
+			libSource = lib.Sources[0]
+		} else if lib.Source == core.LibraryLocalFolders {
+			libSource = core.LocalCatalogueSource(lib.ID)
+		}
+		if len(scoped) > 0 && (libSource == "" || !slices.Contains(scoped, libSource)) {
 			continue
 		}
 		member, err := s.d.PluginLibraries.MemberOf(ctx, lib, show)
 		if err != nil || !member {
 			continue
 		}
-		if !lib.ArrBacked() {
+		if libSource == "" {
 			return nil
 		}
-		sources = append(sources, lib.Sources[0])
+		sources = append(sources, libSource)
 	}
 	return slices.Compact(sources)
 }

@@ -1,3 +1,4 @@
+import { ConsoleImage } from "../components/ConsoleImage";
 /**
  * A full plugin page at /p/:plugin/:page. The chrome is Ether's DomainPage
  * with the title and icon the plugin's loader sent and a small plugin badge;
@@ -39,7 +40,7 @@ export default function PluginPage() {
       actions={
         <Badge variant="secondary">
           {doc?.icon ? (
-            <img src={doc.icon} alt="" className="size-3.5 rounded-sm" />
+            <ConsoleImage src={doc.icon} alt="" className="size-3.5 rounded-sm" />
           ) : (
             <Puzzle size={12} aria-hidden />
           )}

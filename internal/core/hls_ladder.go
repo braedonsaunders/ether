@@ -81,8 +81,9 @@ type HLSIndependentSegments interface {
 // QualityVariant pins a policy-checked explicit rendition to its encode decision.
 // It is trusted host composition, never a client-supplied encode plan.
 type QualityVariant struct {
-	Rung     HLSRung
-	Decision Decision
+	Rung       HLSRung
+	Decision   Decision
+	StepHeight int
 }
 
 type QualityLimitation struct {

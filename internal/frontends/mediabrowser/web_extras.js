@@ -15,7 +15,7 @@
     recordings: "/livetv?settings=1",
     plugins: "/plugins",
     backups: "/maintenance/backups",
-    logs: "/maintenance/logs",
+    logs: "/problems/logs",
     tasks: "/maintenance/schedule",
     devices: "/activity",
     activity: "/activity",

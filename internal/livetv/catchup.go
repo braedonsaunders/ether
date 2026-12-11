@@ -113,7 +113,7 @@ func (s *Service) catchUpSelection(ctx context.Context, u *core.User, c Channel,
 
 // StartCatchUp opens a provider archive through the IPTV input relay and
 // returns a session ID for ServePlaylist, ServeRelaySegment, SeekCatchUp and Stop.
-func (s *Service) StartCatchUp(ctx context.Context, u *core.User, req CatchUpRequest, caps core.ClientCaps, clientSessionID string) (CatchUpInfo, error) {
+func (s *Service) StartCatchUp(ctx context.Context, u *core.User, req CatchUpRequest, caps core.ClientCaps, clientSessionID string) (_ CatchUpInfo, resultErr error) {
 	if !s.Enabled() {
 		return CatchUpInfo{}, core.ErrNotAvailable
 	}
@@ -153,12 +153,25 @@ func (s *Service) StartCatchUp(ctx context.Context, u *core.User, req CatchUpReq
 	}
 	c.Transcode = c.Transcode || policy.Transcode
 	info.ID = liveSessionID()
+	view := core.PlaySession{
+		ID: info.ID, PlaybackGroup: info.ID, UserID: u.ID, Username: u.Username,
+		ClientID: caps.ClientID, Client: caps, TitleName: info.Title, StartedAt: now, Origin: "Catch-up",
+	}
+	defer func() {
+		if resultErr == nil || caps.NoPlaybackTelemetry || core.IsBackgroundAnalysis(ctx) || core.IsPlaybackProbe(ctx) {
+			return
+		}
+		reason := frontend.DiagnoseLiveTV("tune", resultErr).Message
+		view.Experience = &core.PlayExperience{Requested: true, RequestedAt: now, StartFailure: reason}
+		s.observeSession(&view, true, "")
+	}()
 	if caps.Remote && s.o.RemoteUploadCap != nil {
 		if limit, fromBudget := s.o.RemoteUploadCap(ctx, info.ID, caps, true, caps.MaxBitrateKbps, 0); fromBudget && limit > 0 && (caps.MaxBitrateKbps == 0 || limit < caps.MaxBitrateKbps) {
 			caps.MaxBitrateKbps = limit
 			caps.UploadBudgetCapKbps = limit
 		}
 	}
+	view.Client = caps
 	if clientSessionID == "" {
 		clientSessionID = caps.ClientID
 	}
@@ -182,8 +195,7 @@ func (s *Service) StartCatchUp(ctx context.Context, u *core.User, req CatchUpReq
 		tuneStartedAt: now, archiveInput: true, ephemeral: true, streamGrant: newMediaGrant(ctx), user: *u, caps: caps, last: now,
 		info: SessionInfo{ID: info.ID, SubscriptionID: s.nextSubscription, ActivityID: liveSessionID(),
 			ClientSessionID: clientSessionID, UserID: u.ID, Channel: c, StartedAt: now},
-		view: core.PlaySession{ID: info.ID, PlaybackGroup: info.ID, UserID: u.ID, Username: u.Username,
-			ClientID: caps.ClientID, Client: caps, TitleName: info.Title, StartedAt: now, Origin: "Catch-up"},
+		view: view,
 	}
 	ss.allowCheck = func(ctx context.Context, viewer *core.User) error {
 		ch, err := s.Channel(ctx, c.ID)

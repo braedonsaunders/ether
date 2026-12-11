@@ -203,7 +203,7 @@ func serveSingleRangeBody(w http.ResponseWriter, r *http.Request, status int, st
 		h.Del("Content-Range")
 		h.Del("Content-Length")
 		h.Set("Cache-Control", "no-store")
-		if code, status, message := frontend.PlaybackSourceProblem(err, r.Header.Get("Accept-Language")); code == "usenet_stream_limit" {
+		if code, status, message := frontend.PlaybackSourceProblem(err, r.Header.Get("Accept-Language")); code == frontend.PlaybackCapacityCode {
 			h.Set("X-Ether-Media-Error", code)
 			h.Set("Retry-After", "5")
 			http.Error(w, message, status)

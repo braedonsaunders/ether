@@ -6,6 +6,7 @@ import (
 	"context"
 	"database/sql"
 	"log/slog"
+	"reflect"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -15,6 +16,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/flight"
 	"github.com/braedonsaunders/ether/internal/libraryfilter"
 	"github.com/braedonsaunders/ether/internal/lru"
+	"github.com/braedonsaunders/ether/internal/sharefilter"
 	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/tmdb"
 )
@@ -237,6 +239,7 @@ type tmdbRef struct{ client TMDB }
 
 // Catalog implements core.Catalog.
 type Catalog struct {
+	ownerCollectionLabels bool
 	libraryMembership     libraryMembershipCache
 	playbackPins          atomic.Pointer[func(core.RatingKey) bool]
 	pinVisibility         atomic.Pointer[pinVisibility]
@@ -654,6 +657,11 @@ func New(db *sql.DB, client TMDB, cfg config.Catalog, log *slog.Logger, opts ...
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	ownerCollectionLabels, err := sharefilter.OwnerCollectionsAvailable(ctx, db)
+	if err != nil {
+		return nil, err
+	}
+	c.ownerCollectionLabels = ownerCollectionLabels
 	c.loadRankReady(ctx)
 	c.loadTitleIndexState(ctx)
 	c.ftsFold = ftsFoldAvailable(ctx, db)
@@ -674,10 +682,16 @@ func (c *Catalog) UpdateConfig(cfg config.Catalog) {
 	c.configUpdateMu.Lock()
 	defer c.configUpdateMu.Unlock()
 	c.cfgMu.Lock()
+	unchanged := reflect.DeepEqual(c.cfg, cfg)
 	c.cfg = cfg
-	c.cfgVersion = &configVersion{}
-	c.writeGen.Add(1)
+	if !unchanged {
+		c.cfgVersion = &configVersion{}
+		c.writeGen.Add(1)
+	}
 	c.cfgMu.Unlock()
+	if unchanged {
+		return
+	}
 	c.listMu.Lock()
 	c.listCache = map[string]listEntry{}
 	c.similarCache = nil

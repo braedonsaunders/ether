@@ -40,7 +40,7 @@ func TestMP4SyncSampleIndexSkipsPayload(t *testing.T) {
 		b := indexedMP4(wide)
 		r := &recordIndexReader{Reader: bytes.NewReader(b)}
 		p := containerIndex(context.Background(), r, int64(len(b)))
-		want := []IndexPoint{{24, 0}, {54, 2100 * time.Millisecond}, {124, 4 * time.Second}}
+		want := []IndexPoint{{24, 0, 10}, {54, 2100 * time.Millisecond, 30}, {124, 4 * time.Second, 50}}
 		if len(p) != len(want) {
 			t.Fatalf("wide=%v: %+v", wide, p)
 		}
@@ -103,7 +103,7 @@ func indexedMKV() ([]byte, []IndexPoint) {
 	header := elementBytes(0x1a45dfa3)
 	b := append(header, elementBytes(0x18538067, payload)...)
 	base := len(b) - len(payload)
-	return b, []IndexPoint{{int64(base) + int64(p1), 0}, {int64(base) + int64(p2), 3 * time.Second}}
+	return b, []IndexPoint{{int64(base) + int64(p1), 0, 0}, {int64(base) + int64(p2), 3 * time.Second, 0}}
 }
 func TestMatroskaTailCuesSelectVideoTrack(t *testing.T) {
 	b, want := indexedMKV()
@@ -171,7 +171,7 @@ func indexedMKVNoSeekHead() ([]byte, []IndexPoint) {
 	header := elementBytes(0x1a45dfa3)
 	b := append(header, elementBytes(0x18538067, payload)...)
 	base := len(b) - len(payload)
-	return b, []IndexPoint{{int64(base) + int64(p1), 0}, {int64(base) + int64(p2), 3 * time.Second}}
+	return b, []IndexPoint{{int64(base) + int64(p1), 0, 0}, {int64(base) + int64(p2), 3 * time.Second, 0}}
 }
 
 func TestMatroskaTailCuesWithoutSeekHead(t *testing.T) {
@@ -209,7 +209,7 @@ func TestFragmentedMP4SidxIndex(t *testing.T) {
 	b := bytes.Join([][]byte{ftyp, moov, sidx, media}, nil)
 	base := int64(len(ftyp) + len(moov) + len(sidx))
 	p := containerIndex(context.Background(), bytes.NewReader(b), int64(len(b)))
-	want := []IndexPoint{{base, 0}, {base + 100, 2 * time.Second}, {base + 200, 4 * time.Second}}
+	want := []IndexPoint{{base, 0, 0}, {base + 100, 2 * time.Second, 0}, {base + 200, 4 * time.Second, 0}}
 	if len(p) != len(want) {
 		t.Fatalf("sidx points: %+v want %+v", p, want)
 	}
@@ -262,6 +262,16 @@ func TestMatroskaSeekHeadJumpsPastManyClustersWithoutScanningPayload(t *testing.
 	if len(r.reads) > 12 {
 		t.Fatalf("expected SeekHead jump to Cues in <=12 reads, got %d reads", len(r.reads))
 	}
+	cueOffset := int64(len(ebml)+len(segHdr)) + int64(cuesOffset)
+	var tailReads [][2]int64
+	for _, read := range r.reads {
+		if read[0] >= cueOffset {
+			tailReads = append(tailReads, read)
+		}
+	}
+	if len(tailReads) != 1 || tailReads[0] != [2]int64{cueOffset, int64(len(cues))} {
+		t.Fatalf("expected one Cues read containing the header and body, got %v", tailReads)
+	}
 }
 
 func TestMP4LargeMoovSkipsAudioTracks(t *testing.T) {
@@ -299,7 +309,7 @@ func TestMP4LargeMoovSkipsAudioTracks(t *testing.T) {
 	if source != core.KeyframeIndexMP4STSS {
 		t.Fatalf("source = %q, want %q", source, core.KeyframeIndexMP4STSS)
 	}
-	want := []IndexPoint{{24, 0}, {54, 2100 * time.Millisecond}, {124, 4 * time.Second}}
+	want := []IndexPoint{{24, 0, 10}, {54, 2100 * time.Millisecond, 30}, {124, 4 * time.Second, 50}}
 	if len(p) != len(want) {
 		t.Fatalf("points = %+v, want %+v", p, want)
 	}

@@ -18,6 +18,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/textclip"
 	"github.com/go-chi/chi/v5/middleware"
 
+	"github.com/braedonsaunders/ether/internal/builtinfrontends"
 	"github.com/braedonsaunders/ether/internal/catalog"
 	"github.com/braedonsaunders/ether/internal/debrid"
 	"github.com/braedonsaunders/ether/internal/faillog"
@@ -84,6 +85,11 @@ func (m *frontendListeners) start(ctx context.Context, id frontend.Protocol) err
 		_ = m.registry.Unmount(context.Background(), id)
 	}
 	for _, spec := range inst.Listeners() {
+		if strings.HasPrefix(string(id), "plugin:") {
+			if err = builtinfrontends.ValidateAdapterPrefix(spec.PathPrefix); err != nil {
+				break
+			}
+		}
 		if spec.Shared {
 			if inst.Handler() == nil {
 				err = errors.New("frontend returned nil handler")
@@ -91,7 +97,7 @@ func (m *frontendListeners) start(ctx context.Context, id frontend.Protocol) err
 			}
 			if id != "plex" {
 				prefix := strings.TrimSuffix(spec.PathPrefix, "/")
-				if prefix == "" || !strings.HasPrefix(prefix, "/") || prefix == "/ether" || strings.HasPrefix(prefix, "/ether/") {
+				if prefix == "" || !strings.HasPrefix(prefix, "/") || prefix == builtinfrontends.ConsolePath || strings.HasPrefix(prefix, builtinfrontends.ConsolePath+"/") {
 					err = errors.New("invalid shared listener path")
 					break
 				}

@@ -51,11 +51,17 @@ func (s *Service) historyStart(channelID string, src StreamSource) string {
 
 // historyDecision turns a copy decision into a re-encode when the source's
 // history says copy would fail; evidence is "" when it stays as it was.
-func (s *Service) historyDecision(ss *session, info core.MediaInfo, dec core.Decision) (core.Decision, string) {
+func (s *Service) historyDecision(ss *session, info core.MediaInfo, dec core.Decision, cut time.Duration) (core.Decision, string) {
 	if !dec.VideoCopy || !s.o.OperatorPolicy.Allows(operatorpolicy.VideoEncode) {
 		return dec, ""
 	}
 	ev := s.historyStart(ss.info.Channel.ID, ss.inputSource)
+	if ev == "" && ss.caps.Protocol == "vela" && dec.Container == transcode.ContainerFMP4 && info.Container == "mpegts" {
+		gop := s.relayCopyGOP(ss, info)
+		if gop >= historyKeyframeGap && segmentHLSTarget(gop) > relayTargetFloor(cut) {
+			ev = "keyframe"
+		}
+	}
 	if ev == "" {
 		return dec, ""
 	}
@@ -63,10 +69,18 @@ func (s *Service) historyDecision(ss *session, info core.MediaInfo, dec core.Dec
 	if next.VideoCopy {
 		return dec, ""
 	}
-	if next.Container != transcode.ContainerFMP4 && next.Container != transcode.ContainerMPEGTS {
-		next.Container = dec.Container
-	}
+	next.Container = dec.Container
 	return next, ev
+}
+
+// relayCopyGOP combines the current tap's cadence with the most recent
+// matching probe, before the muxer has a full segment to measure.
+func (s *Service) relayCopyGOP(ss *session, info core.MediaInfo) time.Duration {
+	gop := s.tuneSourceGOP(ss)
+	if facts := s.lastTuneFacts(ss); facts != nil && sameTuneStreams(&facts.Info, &info) {
+		gop = max(gop, facts.GOP)
+	}
+	return gop
 }
 
 // LearnedSourceHealth is the owner-facing summary of a source's history: the

@@ -5,6 +5,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+
 	"flag"
 	"fmt"
 	"io"
@@ -355,7 +357,9 @@ func compare(p pmsconform.Protocol, variables map[string]string, dir, base, toke
 	ctx, cancel := context.WithTimeout(context.Background(), 24*time.Hour)
 	defer cancel()
 	out := pmsconform.Report{}
+	requestOnlyProfiles, _ := p.(interface{ RequestOnly(string) bool })
 	for _, profile := range profiles(p, sel) {
+		requestOnly := requestOnlyProfiles != nil && requestOnlyProfiles.RequestOnly(profile)
 		requests := corpus(p, profile, only)
 		if len(requests) == 0 {
 			return out, fmt.Errorf("no requests match client %q and filter %q", profile, only)
@@ -401,7 +405,8 @@ func compare(p pmsconform.Protocol, variables map[string]string, dir, base, toke
 				for j := range jobs {
 					name := p.FixtureName(profile, j.req, j.json)
 					a, e := pmsconform.LoadFixture(filepath.Join(dir, profile, name+".json"))
-					if e != nil {
+					statusOnly := requestOnly && j.req.ExpectedStatus > 0 && errors.Is(e, os.ErrNotExist)
+					if e != nil && !statusOnly {
 						d := errorDifference(profile, j.req, fmt.Errorf("load fixture: %w", e))
 						d.Format = formatName(j.json)
 						fmt.Fprintf(os.Stderr, "ERROR %s: %v\n", d.Path, d.Reference)
@@ -418,6 +423,16 @@ func compare(p pmsconform.Protocol, variables map[string]string, dir, base, toke
 					}
 					if observer, ok := p.(pmsconform.ResponseObserver); ok {
 						observer.Observe(j.req, b, targetIDs.Values)
+					}
+					if statusOnly {
+						if b.Status == j.req.ExpectedStatus {
+							results <- result{}
+						} else {
+							d := errorDifference(profile, j.req, fmt.Errorf("expected status %d, got %d", j.req.ExpectedStatus, b.Status))
+							d.Format = formatName(j.json)
+							results <- result{pmsconform.Report{Differences: []pmsconform.Difference{d}}}
+						}
+						continue
 					}
 					r := compareRedacted(p, j.req, a, b, targetIDs.Values, token).WithRequest(profile, formatName(j.json), j.req.Path)
 					applyNotApplicable(&r, j.req.Path, notApplicable)

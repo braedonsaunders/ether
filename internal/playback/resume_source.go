@@ -6,6 +6,17 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
+func (m *Manager) alwaysUsenet() bool {
+	cfg := m.config().Resolver
+	return cfg.SourceAlwaysFirst && strings.EqualFold(strings.TrimSpace(cfg.SourcePreference), "usenet")
+}
+
+// Cached resolutions and backups can outlive a routing change. Native local
+// files remain eligible through the resolver's local-file path.
+func (m *Manager) sourceAllowedByAlwaysUsenet(release core.Release) bool {
+	return release.Protocol == core.ProtocolUsenet || release.GrantedLocalFile() || !m.alwaysUsenet()
+}
+
 // A remembered release must not bypass an owner's explicit source choice.
 // Resolve again when it belongs to the other source: the resolver still applies
 // quality policy, pins and availability, and can fall back when needed.

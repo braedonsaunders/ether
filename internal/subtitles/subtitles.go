@@ -131,6 +131,7 @@ type Service struct {
 
 	correctFlights flightGroup
 	speechSem      chan struct{}
+	ffmpegMu       sync.RWMutex
 	ffmpeg         string
 
 	addonSubtitleSealer config.FieldSealer
@@ -1424,6 +1425,9 @@ func (s *Service) openFormatFrom(id, format, source string, wait time.Duration) 
 	}
 	if id == "" || strings.ContainsAny(id, "/\\") || strings.Contains(id, "..") {
 		return nil, "", core.ErrNotFound
+	}
+	if IsLocalSidecarID(id) {
+		return openLocalSidecar(id, format)
 	}
 	if s.dir == "" {
 		return nil, "", core.ErrNotFound

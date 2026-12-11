@@ -40,7 +40,7 @@ func TestRerouteReplaysPinnedLinkOnAnotherEdge(t *testing.T) {
 	deadToken := pl.URL[strings.LastIndex(pl.URL, "/")+1:]
 	live.issue(deadToken) // the live edge will serve this link's token
 
-	e := NewEngine(h.svc, EngineOptions{BlockSize: testBlock, HedgeDelay: -1, Logger: h.svc.log})
+	e := newFixtureEngine(h.svc, EngineOptions{BlockSize: testBlock, HedgeDelay: -1, Logger: h.svc.log})
 	defer e.Close()
 
 	// The engine learns the live edge from any file it serves: a witness
@@ -122,7 +122,7 @@ func TestRerouteNeverHandsTheTokenToAnotherProvidersEdge(t *testing.T) {
 	deadToken := pl.URL[strings.LastIndex(pl.URL, "/")+1:]
 	live.issue(deadToken) // the live edge will serve this link's token
 
-	e := NewEngine(h.svc, EngineOptions{BlockSize: testBlock, HedgeDelay: -1, Logger: h.svc.log})
+	e := newFixtureEngine(h.svc, EngineOptions{BlockSize: testBlock, HedgeDelay: -1, Logger: h.svc.log})
 	defer e.Close()
 
 	// A witness title is already streaming on the live edge: a TorBox edge.
@@ -199,7 +199,7 @@ func TestRerouteNeverHandsTheTokenToAnotherProvidersEdge(t *testing.T) {
 // asked offset of the expected file size proves an edge carries the link.
 func TestProbeLinkRejectsFalsePositiveAnswers(t *testing.T) {
 	h := newHarness(t, 4<<20, "torbox")
-	e := NewEngine(h.svc, EngineOptions{BlockSize: testBlock, HedgeDelay: -1, Logger: h.svc.log})
+	e := newFixtureEngine(h.svc, EngineOptions{BlockSize: testBlock, HedgeDelay: -1, Logger: h.svc.log})
 	defer e.Close()
 	const off, size = int64(1 << 20), int64(4 << 20)
 	exact := fmt.Sprintf("bytes %d-%d/%d", off, off+probeSample-1, size)
@@ -259,7 +259,7 @@ func TestProbeLinkRejectsFalsePositiveAnswers(t *testing.T) {
 // probeSample/edgeProbeBudget is evidence to route away from.
 func TestProbeLinkRejectsDribblingEdge(t *testing.T) {
 	h := newHarness(t, 4<<20, "torbox")
-	e := NewEngine(h.svc, EngineOptions{BlockSize: testBlock, HedgeDelay: -1, Logger: h.svc.log})
+	e := newFixtureEngine(h.svc, EngineOptions{BlockSize: testBlock, HedgeDelay: -1, Logger: h.svc.log})
 	defer e.Close()
 	const off, size = int64(1 << 20), int64(4 << 20)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -315,7 +315,7 @@ func TestProbeLinkFlowGate(t *testing.T) {
 		{name: "tiny tail dribbles and is accepted", off: size - 4096, chunk: 64, pause: 10 * time.Millisecond, want: true}, // ~6 KB/s over 4 KiB
 	}
 	h := newHarness(t, size, "torbox")
-	e := NewEngine(h.svc, EngineOptions{BlockSize: testBlock, HedgeDelay: -1, Logger: h.svc.log})
+	e := newFixtureEngine(h.svc, EngineOptions{BlockSize: testBlock, HedgeDelay: -1, Logger: h.svc.log})
 	defer e.Close()
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -447,7 +447,7 @@ func TestResumeOnAnotherEdgeDiscardsProbeStaledByRefresh(t *testing.T) {
 	}
 	tok1 := pl.URL[strings.LastIndex(pl.URL, "/")+1:]
 	live.issue(tok1) // the live edge carries the pinned link's token
-	e := NewEngine(h.svc, EngineOptions{BlockSize: testBlock, HedgeDelay: -1, Logger: h.svc.log})
+	e := newFixtureEngine(h.svc, EngineOptions{BlockSize: testBlock, HedgeDelay: -1, Logger: h.svc.log})
 	defer e.Close()
 
 	// A witness title streams on the live edge: it is the remembered edge
@@ -568,7 +568,7 @@ func TestResumeOnAnotherEdgeRebuildsApprovalAfterAccountSwitch(t *testing.T) {
 		t.Fatal(err)
 	}
 	tok1 := pl.URL[strings.LastIndex(pl.URL, "/")+1:]
-	e := NewEngine(h.svc, EngineOptions{BlockSize: testBlock, HedgeDelay: -1, Logger: h.svc.log})
+	e := newFixtureEngine(h.svc, EngineOptions{BlockSize: testBlock, HedgeDelay: -1, Logger: h.svc.log})
 	defer e.Close()
 
 	// Two TorBox edges are seeded straight into the ledger at distinct
@@ -670,7 +670,7 @@ func TestRerouteRedirectedReplayReadKeepsTheTokenHome(t *testing.T) {
 	}))
 	defer hop.Close()
 
-	e := NewEngine(h.svc, EngineOptions{BlockSize: testBlock, HedgeDelay: -1, Logger: h.svc.log})
+	e := newFixtureEngine(h.svc, EngineOptions{BlockSize: testBlock, HedgeDelay: -1, Logger: h.svc.log})
 	defer e.Close()
 
 	witness := pl
@@ -795,7 +795,7 @@ func TestOrdinaryRedirectedReadKeepsItsLinkAndClass(t *testing.T) {
 	defer api.Close()
 	h.svc.entryByID("torbox-0").p = fixtureTorBox(api.URL)
 
-	e := NewEngine(h.svc, EngineOptions{BlockSize: testBlock, HedgeDelay: -1, Logger: h.svc.log})
+	e := newFixtureEngine(h.svc, EngineOptions{BlockSize: testBlock, HedgeDelay: -1, Logger: h.svc.log})
 	defer e.Close()
 	source, err := e.Open(context.Background(), "ordinary-redirect", raw)
 	if err != nil {
@@ -850,7 +850,7 @@ func TestResumeOnAnotherEdgeSwitchDuringFailedProbe(t *testing.T) {
 		t.Fatal(err)
 	}
 	tok1 := pl.URL[strings.LastIndex(pl.URL, "/")+1:]
-	e := NewEngine(h.svc, EngineOptions{BlockSize: testBlock, HedgeDelay: -1, Logger: h.svc.log})
+	e := newFixtureEngine(h.svc, EngineOptions{BlockSize: testBlock, HedgeDelay: -1, Logger: h.svc.log})
 	defer e.Close()
 
 	e.recent.record("torbox-0", urlHost(edgeA.URL), e.now())
@@ -950,7 +950,7 @@ func TestRecentEdgesAttributeToTheRequestSnapshot(t *testing.T) {
 	torHost, rdHost := urlHost(torEdge.URL), urlHost(rdEdge.URL)
 	entered, release := make(chan struct{}), make(chan struct{})
 	var held atomic.Bool
-	e := NewEngine(h.svc, EngineOptions{
+	e := newFixtureEngine(h.svc, EngineOptions{
 		BlockSize: flipBlock, HedgeDelay: -1, Logger: h.svc.log,
 		WrapMediaTransport: func(next http.RoundTripper) http.RoundTripper {
 			return roundTripFunc(func(req *http.Request) (*http.Response, error) {
@@ -1047,7 +1047,7 @@ func TestRangeGetUnmarkedRedirectAnswerKeepsTransientClass(t *testing.T) {
 	h.svc.entryByID("torbox-0").p = fixtureTorBox(api.URL)
 	asked := pl
 	asked.URL = stubborn.URL + "/m/token"
-	e := NewEngine(h.svc, EngineOptions{BlockSize: testBlock, HedgeDelay: -1, Logger: h.svc.log})
+	e := newFixtureEngine(h.svc, EngineOptions{BlockSize: testBlock, HedgeDelay: -1, Logger: h.svc.log})
 	defer e.Close()
 	source, err := e.Open(context.Background(), "ordinary-3xx", asked.Encode())
 	if err != nil {
@@ -1087,7 +1087,7 @@ func TestResumeOnAnotherEdgeFailedProbeYieldsToAccountSwitch(t *testing.T) {
 		t.Fatal(err)
 	}
 	tok1 := pl.URL[strings.LastIndex(pl.URL, "/")+1:]
-	e := NewEngine(h.svc, EngineOptions{BlockSize: testBlock, HedgeDelay: -1, Logger: h.svc.log})
+	e := newFixtureEngine(h.svc, EngineOptions{BlockSize: testBlock, HedgeDelay: -1, Logger: h.svc.log})
 	defer e.Close()
 
 	e.recent.record("torbox-0", urlHost(edgeA.URL), e.now())

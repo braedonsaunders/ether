@@ -764,7 +764,7 @@ func (m *Manager) fill(ctx context.Context, owner *core.User, title *core.Title,
 		}
 		n := min(chunkBytes, size-off)
 		started := time.Now()
-		if err := m.deps.Engine.DurablePrefetch(ctx, res.Release.ID, res.NZB, off, n); err != nil {
+		if err := m.deps.Engine.DurablePrefetch(core.WithUnattendedSearch(ctx), res.Release.ID, res.NZB, off, n); err != nil {
 			return err
 		}
 		off += n

@@ -445,9 +445,7 @@ export function DebridSources({
       <Section
         id="sources-debrid"
         title={t("Debrid providers")}
-        description={t(
-          "Ether asks these accounts in order when a torrent needs a debrid service. The first one that can stream it is used.",
-        )}
+
         actions={
           newKind && (
             <Button
@@ -466,13 +464,7 @@ export function DebridSources({
         bodyClassName="space-y-3 p-4"
       >
         {providers.length === 0 ? (
-          <EmptyState
-            icon={<Cloud />}
-            title={t("No debrid services yet")}
-            description={t(
-              "Add Real-Debrid, TorBox, AllDebrid, Premiumize, Debrid-Link or Offcloud to stream torrent releases.",
-            )}
-          />
+          <EmptyState icon={<Cloud />} title={t("No debrid services yet")} />
         ) : (
           <SortableList
             items={providers}
@@ -565,13 +557,7 @@ export function DebridSources({
         ) : null}
       </Section>
 
-      <PluginSourceCards
-        classes={["debrid"]}
-        sectionTitle={t("Debrid plugins")}
-        sectionDescription={t(
-          "Debrid stream sources contributed by enabled plugins. Results rank alongside built-in debrid accounts.",
-        )}
-      />
+      <PluginSourceCards classes={["debrid"]} sectionTitle={t("Debrid plugins")} />
 
       <DebridSettings debrid={debrid} onSaved={reloadAll} />
 

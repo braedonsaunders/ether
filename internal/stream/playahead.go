@@ -74,6 +74,7 @@ const (
 	// playCacheShare: all playing sources together hold at most
 	// 1/playCacheShare of the cache limit ahead of their readers.
 	playCacheShare = 4
+	playMaxBytes   = 512 << 20
 	// playBackoff pauses a loop after a fetch error other than a missing
 	// article, so a broken provider is not hammered.
 	playBackoff = 10 * time.Second
@@ -206,7 +207,7 @@ func (s *source) playAheadBatch() (again bool, err error) {
 			}
 		}
 	}()
-	err = s.e.prefetchRangeN(batchCtx, s.rel, s.plan, s.fo.cacheID, from, to-from, rangeOpts{parallel: parallel, meter: &s.meter, drain: true})
+	err = s.e.prefetchRangeN(batchCtx, s.rel, s.plan, s.fo.cacheID, from, to-from, rangeOpts{parallel: parallel, meter: &s.meter, drain: true, failFast: true})
 	cancel()
 	<-watched
 	if s.ctx.Err() != nil {
@@ -393,7 +394,7 @@ func (s *source) playAheadBytes() int64 {
 	if d <= 0 || rate <= 0 || s.e.cache == nil {
 		return 0
 	}
-	want := int64(d.Seconds() * float64(rate))
+	want := int64(min(d.Seconds()*float64(rate), playMaxBytes))
 	if l, ok := s.e.cache.(core.SegmentCacheLimit); ok {
 		switch limit := l.UsageLimit(); {
 		case limit == 0:

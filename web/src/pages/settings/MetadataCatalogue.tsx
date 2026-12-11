@@ -233,9 +233,6 @@ export function MetadataCatalogue({
         <Drawer
           open
           title={actionLabel}
-          description={
-            !enabled ? t("Save and enable turns this on. Cancel leaves it off.") : undefined
-          }
           onClose={() => {
             if (!busy) setKey(null);
           }}

@@ -194,7 +194,6 @@ function SyncSection({ quality, onSaved }: { quality: Quality; onSaved: () => Pr
   return (
     <Section
       title={title}
-      description={t("Only profiles imported from TRaSH Guides or Profilarr are updated.")}
       actions={
         <Switch
           aria-label={title}
@@ -489,9 +488,7 @@ function ProfileList({
     <>
       <Section
         title={t("Profiles")}
-        description={t(
-          "A profile says which releases to prefer: resolution, HDR, release type and language. Rules decide who gets which profile.",
-        )}
+
         actions={
           <Button size="sm" onClick={() => setImporting(true)}>
             <Plus size={14} /> {t("Add profile")}
@@ -500,11 +497,7 @@ function ProfileList({
         bodyClassName=""
       >
         {profiles.length === 0 ? (
-          <EmptyState
-            icon={<SlidersHorizontal />}
-            title={t("No profiles")}
-            description={t("Add a profile so Ether knows which releases to prefer.")}
-          />
+          <EmptyState icon={<SlidersHorizontal />} title={t("No profiles")} />
         ) : (
           <ul className="divide-y divide-border">
             {profiles.map((p, i) => {
@@ -556,7 +549,7 @@ function ProfileList({
         open={editing !== null}
         onClose={() => !saving && setEditing(null)}
         title={isNew ? t("New profile") : draft?.name || t("Profile")}
-        description={t("How releases are filtered and ranked for plays that use this profile.")}
+
         subtabs={
           draft ? (
             <div className="[&>div]:mb-0">
@@ -684,19 +677,28 @@ function ProfileList({
               <LanguageSection draft={draft} patch={patch} />
 
               <SettingsSection title={t("3D video")}>
-                <SettingsRow title={t("Choose which versions play automatically")}>
+                <SettingsRow
+                  title={t("Choose which versions play automatically")}
+                  description={t(
+                    "Meta Quest headsets prefer 3D automatically unless turned off here.",
+                  )}
+                >
                   <div className="w-64 max-w-full">
                     <SearchSelect
                       {...searchSelectLabels()}
                       ariaLabel={t("3D video")}
-                      value={draft.threeDMode ?? "manual"}
+                      value={draft.threeDMode ?? "auto"}
                       onChange={(value) =>
                         patch({
-                          threeDMode: value === "prefer" || value === "require" ? value : undefined,
+                          threeDMode:
+                            value === "off" || value === "prefer" || value === "require"
+                              ? value
+                              : undefined,
                         })
                       }
                       options={[
-                        { value: "manual", label: t("Play 3D only when picked") },
+                        { value: "auto", label: t("Prefer 3D on Meta Quest") },
+                        { value: "off", label: t("Play 3D only when picked") },
                         { value: "prefer", label: t("Prefer 3D, otherwise play 2D") },
                         { value: "require", label: t("Only play 3D") },
                       ]}

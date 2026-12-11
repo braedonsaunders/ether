@@ -117,7 +117,7 @@ func (m *Manager) observeViewerVersionChoice(s *session, position time.Duration,
 	}
 	s.choiceRecorded = true
 	rel := g.res.Release
-	selector := s.prefer
+	selector := s.recordedSelector(g.res)
 	userID := s.ident.userID
 	title := *s.title
 	s.mu.Unlock()

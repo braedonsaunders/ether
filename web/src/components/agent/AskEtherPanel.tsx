@@ -8,7 +8,7 @@ import {
   type AgentPanelLabels,
   type AgentSecretRequestLabels,
 } from "@braedonsaunders/appkit-ai/react";
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Button } from "@braedonsaunders/appkit-ui";
 import { t } from "../../i18n";
 import { useLocale } from "../../i18n/react";
@@ -55,6 +55,19 @@ function defaultSuggestion(route: string): string {
   return t("What needs my attention?");
 }
 
+/** Types text into the panel's composer and presses Enter, as the owner would. */
+function submitComposer(root: HTMLElement | null, text: string): boolean {
+  const box = root?.querySelector("textarea");
+  if (!box) return false;
+  Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set?.call(box, text);
+  box.dispatchEvent(new Event("input", { bubbles: true }));
+  box.focus();
+  requestAnimationFrame(() =>
+    box.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })),
+  );
+  return true;
+}
+
 /**
  * The panel plus its registry-driven suggestions and tool titles. It only
  * mounts while the drawer is open (AppKit's Drawer unmounts its body on
@@ -72,6 +85,8 @@ export default function AskEtherPanel({
   onSubmitSecretRequest,
   hasOlderMessages,
   onLoadOlderMessages,
+  prefill,
+  onPrefilled,
 }: {
   route: string;
   messages: AgentMessage[];
@@ -87,8 +102,22 @@ export default function AskEtherPanel({
   onSubmitSecretRequest: (requestId: string, value: string) => Promise<void>;
   hasOlderMessages: boolean;
   onLoadOlderMessages: () => Promise<void>;
+  /** A question to send as soon as the composer is ready. */
+  prefill?: string;
+  onPrefilled?: () => void;
 }) {
   const panel = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!prefill) return;
+    let tries = 0;
+    let timer = 0;
+    const attempt = () => {
+      if (submitComposer(panel.current, prefill) || ++tries > 40) onPrefilled?.();
+      else timer = window.setTimeout(attempt, 50);
+    };
+    attempt();
+    return () => window.clearTimeout(timer);
+  }, [prefill, onPrefilled]);
   const [retryPrompt, setRetryPrompt] = useState("");
   const sendWithRetry = async (prompt: string, signal: AbortSignal) => {
     setRetryPrompt("");
@@ -172,19 +201,7 @@ export default function AskEtherPanel({
             <Button
               variant="outline"
               size="sm"
-              onClick={() => {
-                const box = panel.current?.querySelector("textarea");
-                if (!box) return;
-                Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set?.call(
-                  box,
-                  retryPrompt,
-                );
-                box.dispatchEvent(new Event("input", { bubbles: true }));
-                box.focus();
-                requestAnimationFrame(() =>
-                  box.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })),
-                );
-              }}
+              onClick={() => void submitComposer(panel.current, retryPrompt)}
             >
               {t("Try again")}
             </Button>

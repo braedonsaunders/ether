@@ -16,15 +16,16 @@ import (
 
 // velaCORSHeaders are the request headers Vela sends, besides X-Vela-*.
 var velaCORSHeaders = map[string]bool{
-	"accept":          true,
-	"accept-language": true,
-	"authorization":   true,
-	"content-type":    true,
-	"idempotency-key": true,
-	"if-none-match":   true,
-	"if-range":        true,
-	"last-event-id":   true,
-	"range":           true,
+	"accept":           true,
+	"accept-language":  true,
+	"authorization":    true,
+	"content-type":     true,
+	"idempotency-key":  true,
+	"if-none-match":    true,
+	"if-range":         true,
+	"last-event-id":    true,
+	"range":            true,
+	"x-ether-perf-tag": true,
 }
 
 // velaCORSExpose lists the non-safelisted response headers Vela reads.

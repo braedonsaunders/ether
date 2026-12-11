@@ -186,7 +186,9 @@ func TestTorBoxZipOnlyCheckBlindStreamsStoredMemberAndProtectsPrivate(t *testing
 	}))
 	defer tbSrv.Close()
 
-	tb := newTorBox(testKey, fastOpts(tbSrv.URL))
+	opts := fastOpts(tbSrv.URL)
+	opts.MediaHTTPClient = tbSrv.Client()
+	tb := newTorBox(testKey, opts)
 	cfg := config.Debrid{
 		CachedOnly:     true,
 		RemoveUncached: true,
@@ -195,7 +197,7 @@ func TestTorBoxZipOnlyCheckBlindStreamsStoredMemberAndProtectsPrivate(t *testing
 	svc := NewService(cfg, Options{
 		NewProvider: func(config.DebridProvider, ProviderOptions) (Provider, error) { return tb, nil },
 	})
-	eng := NewEngine(svc, EngineOptions{})
+	eng := newFixtureEngine(svc, EngineOptions{})
 	t.Cleanup(func() { _ = eng.Close() })
 
 	ctx := context.Background()
@@ -338,7 +340,9 @@ func TestTorBoxZipUnstreamableMemberDoesNotPoisonAndFailsOver(t *testing.T) {
 	}))
 	defer tbSrv.Close()
 
-	tb := newTorBox(testKey, fastOpts(tbSrv.URL))
+	opts := fastOpts(tbSrv.URL)
+	opts.MediaHTTPClient = tbSrv.Client()
+	tb := newTorBox(testKey, opts)
 	svc := NewService(config.Debrid{
 		CachedOnly:     true,
 		RemoveUncached: true,

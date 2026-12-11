@@ -129,7 +129,7 @@ func (c *Catalog) consoleCursorPage(ctx context.Context, q core.BrowseQuery) (co
 			}
 		}
 		for _, seek := range consoleSeekRanges(columns, specs, after, q.AfterKey) {
-			if !useRank && arrLibrarySource(typed) == "" && store.DialectOf(c.db) != store.Postgres && consolePositiveEvidence(typed) && len(specs) == 1 && specs[0].Sort == core.SortPopularity && specs[0].Desc && !c.config().ShowUpcomingMovies && c.indexHint("catalog_titles_console_pop_page") != "" {
+			if !useRank && !ownedLibrarySource(typed) && store.DialectOf(c.db) != store.Postgres && consolePositiveEvidence(typed) && len(specs) == 1 && specs[0].Sort == core.SortPopularity && specs[0].Desc && !c.config().ShowUpcomingMovies && c.indexHint("catalog_titles_console_pop_page") != "" {
 				matches, complete, err := c.consoleEvidencePilot(ctx, typ, where, args, seek, limit)
 				if err != nil {
 					return core.Page{}, err

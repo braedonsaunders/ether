@@ -94,11 +94,11 @@ func (s *Service) publishHiddenMeasured(ctx context.Context, kind, policy string
 	sort.Slice(sorted, func(i, j int) bool { return sorted[i] < sorted[j] })
 	sorted = slices.Compact(sorted)
 	started := time.Now()
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, finish, err := store.BeginJoinedTx(ctx, s.db)
 	if err != nil {
 		return HiddenPublish{}, err
 	}
-	defer tx.Rollback()
+	defer finish()
 	if err = store.LockKey(ctx, store.DialectOf(s.db), tx, "availability-hidden-"+kind); err != nil {
 		return HiddenPublish{}, err
 	}
@@ -205,7 +205,7 @@ func (s *Service) publishHiddenMeasured(ctx context.Context, kind, policy string
 // gates. Release observation, direct discovery and due checks admit evidence
 // for the titles they use.
 func (s *Service) PagingFilter(ctx context.Context, f core.Filter) (core.Filter, error) {
-	if f.IncludeKeys != nil || (len(f.CatalogueSources) == 1 && core.IsArrCatalogueSource(f.CatalogueSources[0])) {
+	if f.IncludeKeys != nil || (len(f.CatalogueSources) == 1 && (core.IsArrCatalogueSource(f.CatalogueSources[0]) || core.IsLocalCatalogueSource(f.CatalogueSources[0]))) {
 		return f, nil
 	}
 	input := s.snapshotFor(ctx)
@@ -231,8 +231,8 @@ func (s *Service) PagingFilter(ctx context.Context, f core.Filter) (core.Filter,
 			f.MovieGateCutoff = input.now.Add(-time.Duration(input.availability.EffectiveMovieEvidenceDays()) * 24 * time.Hour).Unix()
 		}
 		if showMode == config.ModePlayable {
-			f.EpisodeGateCutoff = input.now.Add(-episodeEvidence).Unix()
-			f.ShowGateCutoff = f.EpisodeGateCutoff
+			f.EpisodeGateCutoff = input.episodeGateCutoff.Unix()
+			f.ShowGateCutoff = input.now.Add(-showEvidence).Unix()
 		}
 		return f, nil
 	}

@@ -91,6 +91,9 @@ func (m *Manager) WarmInput(inputURL string, from, to time.Duration) {
 			}(off, n)
 		}
 		wg.Wait()
+		m.log.Debug("encoder input prefetch finished", "session", s.id, "release", g.releaseID(),
+			"from", from, "to", to, "offset", lo, "bytes", hi-lo, "warmed", warmed,
+			"prefetch_ms", time.Since(started).Milliseconds(), "cancelled", ctx.Err() != nil)
 		if m.opts.TracePlayback {
 			m.log.Info("seek warm", "session", s.id, "from", from, "offset", lo, "bytes", hi-lo, "warmed", warmed, "took", time.Since(started), "cancelled", ctx.Err() != nil)
 		}

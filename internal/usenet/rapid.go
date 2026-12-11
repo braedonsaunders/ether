@@ -192,7 +192,7 @@ func (g *guardedBody) Read(dst []byte) (int, error) {
 			}
 			// A nonmultipart header can trigger upstream allocation even if the
 			// next line is the terminator. Reject its hint before forwarding it.
-			if !bytes.Contains(content, []byte(" part=")) && g.part.Header.PartSize() > g.maxSize {
+			if g.part.Header.Part == 0 && g.part.Header.PartSize() > g.maxSize && !nextLineIsYencPart(g.body.c) {
 				g.err = yenc.ErrTooLarge
 				continue
 			}
@@ -269,6 +269,9 @@ func wireIntMatches(line []byte, key string, want int64, optional bool) bool {
 	}
 	if end := bytes.IndexAny(value, "\x00 \r\n"); end >= 0 {
 		value = value[:end]
+	}
+	if len(value) == 0 {
+		return optional && want == 0
 	}
 	got, err := strconv.ParseInt(string(value), 10, 64)
 	return err == nil && got == want

@@ -101,7 +101,7 @@ func TestChannelReadyUsenetSourceOrder(t *testing.T) {
 	makeLocal := func(id string) core.Release {
 		r := rel(id, "The.Signal.1999.720p.WEB-DL.H.264-LOCAL", 2400)
 		r.Protocol = "direct"
-		r.GUID = "arr-file:1"
+		r.GUID = "local-file:1"
 		r.NZBURL = ""
 		return r
 	}

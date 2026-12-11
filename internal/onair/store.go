@@ -16,6 +16,7 @@ import (
 )
 
 func init() {
+	store.Register("onair", 6, `DROP TABLE IF EXISTS onair_copy;`)
 	// Media facts live with the asset so every node sees them. duration_ms is
 	// NULL until probed; 0 means the asset has no duration (or could not be read).
 	store.Register("onair", 4, `ALTER TABLE onair_assets ADD COLUMN duration_ms INTEGER;
@@ -32,7 +33,6 @@ CREATE TABLE onair_look_assets(look_id TEXT NOT NULL REFERENCES onair_looks(id) 
 CREATE TABLE onair_reels(id TEXT PRIMARY KEY,data TEXT NOT NULL,pack_id TEXT NOT NULL DEFAULT '',updated_at INTEGER NOT NULL);
 CREATE TABLE onair_reel_clips(id TEXT PRIMARY KEY,reel_id TEXT NOT NULL REFERENCES onair_reels(id) ON DELETE CASCADE,name TEXT NOT NULL,duration_ms INTEGER NOT NULL,source_digest TEXT NOT NULL REFERENCES onair_assets(digest),status TEXT NOT NULL,error TEXT NOT NULL DEFAULT '',created_at INTEGER NOT NULL,data TEXT NOT NULL);
 CREATE INDEX onair_reel_clips_reel ON onair_reel_clips(reel_id);
-CREATE TABLE onair_copy(title_key INTEGER NOT NULL,language TEXT NOT NULL,kind TEXT NOT NULL,text TEXT NOT NULL,created_at INTEGER NOT NULL,PRIMARY KEY(title_key,language,kind));
 CREATE TABLE onair_settings(k TEXT PRIMARY KEY,v TEXT NOT NULL);
 `)
 }

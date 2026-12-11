@@ -353,11 +353,7 @@ export function SeasonPinDrawer({
 
         <PinModeField id={`${id}-mode`} fallback={fallback} onChange={setFallback} />
 
-        <Field
-          label={t("Note")}
-          htmlFor={`${id}-note`}
-          hint={t("Optional: why you pinned these releases.")}
-        >
+        <Field label={t("Note")} htmlFor={`${id}-note`}>
           <Input
             id={`${id}-note`}
             value={note}

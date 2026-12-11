@@ -1,8 +1,8 @@
 import { SubtabNav } from "../../../components/layout";
-import { Button, EmptyState, toast } from "@braedonsaunders/appkit-ui";
+import { Button, EmptyState, Popover, toast } from "@braedonsaunders/appkit-ui";
 import {
   ArrowRight,
-  Bookmark,
+  ChevronDown,
   LayoutGrid,
   Plus,
   List,
@@ -11,23 +11,155 @@ import {
   LoaderCircle,
 } from "lucide-react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { Link } from "react-router-dom";
+import { Link, useNavigate } from "react-router-dom";
 import { useApp } from "../../../app-context";
 import { Drawer } from "../../../components/Drawer";
 import { TitleSearch } from "../../../components/pickers";
 import { ErrorPanel, PosterSkeletons } from "../../../components/feedback";
 import { ToolbarPicker } from "../../../components/ToolbarPicker";
 import { localized, t, tn, tx } from "../../../i18n";
-import { api, apiFetch } from "../../../lib/api";
+import { api, apiFetch, errorMessage } from "../../../lib/api";
 import { useAsync, useDebouncedValue } from "../../../lib/hooks";
 import type { CollectionSpec } from "../../../lib/contract";
+import { normalizeSpec } from "../../../lib/rules";
+import { newCollectionHref } from "../../collections/links";
 import { CreateTitleDrawer, type ManualTitleSeed } from "./CreateTitleDrawer";
 import { UnmatchedFiles } from "./UnmatchedFiles";
+import { useCatalogWatchlist } from "./useCatalogWatchlist";
 import { TitleInspector } from "./TitleInspector";
-import { CatalogueResults } from "./CatalogueResults";
+import { CatalogueResults, type CatalogueCard } from "./CatalogueResults";
+import { BulkTitleTags } from "./BulkTitleTags";
+import {
+  appendHandPickedTitles,
+  canTakeHandPickedTitles,
+  newHandPickedCollectionSpec,
+} from "./collectionFromBrowse";
 import "./catalog.css";
 import { useCatalogAISearch } from "./useCatalogAISearch";
 import { CatalogFilterBar, compileQuery, readQuery } from "./CatalogFilterBar";
+
+function AddToCollectionPicker({
+  selected,
+  libraryScope,
+  disabled,
+  onAdded,
+}: {
+  selected: CatalogueCard[];
+  libraryScope?: { id?: number; type: string };
+  disabled?: boolean;
+  onAdded: () => void;
+}) {
+  const navigate = useNavigate();
+  const [open, setOpen] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const collections = useAsync(
+    () => (open ? api.collections() : Promise.resolve<CollectionSpec[] | null>(null)),
+    [open],
+  );
+  const selectedTypes = useMemo(() => {
+    const types = new Set<string>();
+    for (const item of selected) {
+      if (item.type) types.add(item.type);
+    }
+    if (types.size === 0 && (libraryScope?.type === "movie" || libraryScope?.type === "show")) {
+      types.add(libraryScope.type);
+    }
+    return types;
+  }, [selected, libraryScope?.type]); // i18n: memo holds no copy
+  const eligible = useMemo(
+    () =>
+      (collections.data ?? [])
+        .map((c) => normalizeSpec(c))
+        .filter((c) => canTakeHandPickedTitles(c, selectedTypes)),
+    [collections.data, selectedTypes], // i18n: memo holds no copy
+  );
+
+  const pickCollection = async (choice: CollectionSpec) => {
+    if (!choice.id) return;
+    setSaving(true);
+    try {
+      const latest = normalizeSpec(await api.collection(choice.id));
+      const updated = appendHandPickedTitles(
+        latest,
+        selected.map((item) => item.key),
+      );
+      const saved = await api.updateCollection(choice.id, updated);
+      setOpen(false);
+      onAdded();
+      toast.success(t("Added to {name}", { name: saved.name || choice.name }));
+    } catch (err) {
+      toast.error(errorMessage(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const createNew = () => {
+    setOpen(false);
+    const spec = newHandPickedCollectionSpec(selected, libraryScope?.type);
+    navigate(newCollectionHref(libraryScope?.id ? { fromLibrary: String(libraryScope.id) } : {}), {
+      state: { spec },
+    });
+  };
+
+  return (
+    <Popover
+      open={open}
+      onOpenChange={(next) => {
+        if ((disabled || saving) && next) return;
+        setOpen(next);
+      }}
+      align="start"
+      side="bottom"
+      className="w-64 max-w-[calc(100vw-1rem)] p-1"
+      trigger={
+        <Button
+          size="sm"
+          variant="outline"
+          disabled={disabled || saving}
+          aria-haspopup="menu"
+          aria-expanded={open}
+          onClick={() => setOpen((prev) => !prev)}
+        >
+          {t("Add to collection")}
+          <ChevronDown size={13} className="shrink-0 text-fg-subtle" aria-hidden />
+        </Button>
+      }
+    >
+      <div role="menu" aria-label={t("Add to collection")} className="max-h-72 overflow-y-auto">
+        {collections.loading && !collections.data ? (
+          <p className="px-2.5 py-2 text-xs text-fg-muted">{t("Loading…")}</p>
+        ) : collections.error ? (
+          <p className="px-2.5 py-2 text-xs text-danger">{errorMessage(collections.error)}</p>
+        ) : (
+          eligible.map((choice) => (
+            <button
+              key={choice.id}
+              type="button"
+              role="menuitem"
+              disabled={saving}
+              onClick={() => void pickCollection(choice)}
+              className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-sm text-fg transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 disabled:opacity-50"
+            >
+              <span className="min-w-0 flex-1 truncate font-medium">{choice.name}</span>
+            </button>
+          ))
+        )}
+        {eligible.length > 0 ? <div className="my-1 border-t border-border" /> : null}
+        <button
+          type="button"
+          role="menuitem"
+          disabled={saving}
+          onClick={createNew}
+          className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-sm font-medium text-fg transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 disabled:opacity-50"
+        >
+          <Plus size={14} className="shrink-0 text-fg-muted" aria-hidden />
+          <span className="min-w-0 flex-1 truncate">{t("New collection")}</span>
+        </button>
+      </div>
+    </Popover>
+  );
+}
 
 const PAGE_SIZE = 48;
 /** The most titles a collection browse shows (the preview's own cap). */
@@ -49,9 +181,12 @@ export function CatalogBrowser({
   ruleFilter,
   collection,
   heading,
+  embedded = false,
   headerActions,
   libraryScope,
+  onAISpec,
 }: {
+  embedded?: boolean;
   heading?: string;
   headerActions?: ReactNode;
   ruleFilter?: { ruleVisibility: string; rules: string; ruleFallback: string };
@@ -64,6 +199,7 @@ export function CatalogBrowser({
   };
   /** Browse one collection's titles, in its own order, instead of the catalogue. */
   collection?: CollectionSpec;
+  onAISpec?: (spec: CollectionSpec | null) => void;
   params: URLSearchParams;
   setParams: (p: URLSearchParams, options?: { replace?: boolean }) => void;
   refreshHealth: () => Promise<void>;
@@ -294,6 +430,9 @@ export function CatalogBrowser({
   const aiResult = !collection ? ai.result : null;
   const aiActive = !!aiResult;
   useEffect(() => {
+    onAISpec?.(aiResult?.spec ?? null);
+  }, [aiResult?.spec, onAISpec]);
+  useEffect(() => {
     if (
       !collection &&
       ai.enabled &&
@@ -341,139 +480,19 @@ export function CatalogBrowser({
   const totalExact =
     aiActive || collection || currentCount?.totalExact || browsed.data?.totalExact !== false;
   const items = results.data?.items ?? [];
-  const viewers = useAsync(() => api.viewers(), []);
-  const [chosen, setChosen] = useState<number[] | null>(null);
-  const targets =
-    chosen ??
-    viewers.data
-      ?.filter((v) => v.isOwner)
-      .map((v) => v.id)
-      .slice(0, 1) ??
-    [];
   const [visibleKeys, setVisibleKeys] = useState<string[]>([]);
   const keys = Array.from(new Set([...visibleKeys, ...(selected ? [selected] : [])]));
-  const membership = useAsync(
-    async (signal) => {
-      const pairs = await Promise.all(
-        targets.map(
-          async (id) =>
-            [
-              id,
-              await apiFetch<Record<string, boolean>>(`/discovery/users/${id}/membership`, {
-                method: "POST",
-                body: JSON.stringify({ keys }),
-                signal,
-              }),
-            ] as const,
-        ),
-      );
-      return Object.fromEntries(pairs);
-    },
-    [targets.join(","), keys.join(",")],
-  );
-  const [writing, setWriting] = useState(false);
-  const allSaved = (key: string) =>
-    targets.length > 0 && targets.every((id) => membership.data?.[id]?.[key]);
-  const toggleWatchlist = async (key: string) => {
-    const add = !allSaved(key);
-    setWriting(true);
-    try {
-      const responses = await Promise.allSettled(
-        targets.map((id) =>
-          apiFetch<{ traktFailed: boolean }>(`/discovery/users/${id}/catalog/${key}`, {
-            method: add ? "PUT" : "DELETE",
-          }),
-        ),
-      );
-      if (responses.some((r) => r.status === "rejected"))
-        toast.error(t("Some watchlists could not be updated. Try again."));
-      if (responses.some((r) => r.status === "fulfilled" && r.value.traktFailed))
-        toast.error(
-          t("Changed in Ether, but Trakt could not be updated. Update Trakt separately."),
-        );
-      await membership.reload();
-    } finally {
-      setWriting(false);
-    }
-  };
-  const watchlistPicker = () => (
-    <details className="catalog-watchlist-picker">
-      <summary>{t("Watchlist viewers")}</summary>
-      <div className="catalog-watchlist-menu">
-        {(viewers.data ?? [])
-          .filter((v) => v.accessStatus !== "inactive")
-          .map((v) => (
-            <label key={v.id}>
-              <input
-                type="checkbox"
-                checked={targets.includes(v.id)}
-                disabled={!targets.includes(v.id) && targets.length >= 10}
-                onChange={(e) =>
-                  setChosen(
-                    e.target.checked ? [...targets, v.id] : targets.filter((id) => id !== v.id),
-                  )
-                }
-              />{" "}
-              {v.title || v.username}
-            </label>
-          ))}
-        <p>{t("Plex watchlist changes stay in Ether. Plex sync may restore removed titles.")}</p>
-      </div>
-    </details>
-  );
-  const watchButton = (key: string) => (
-    <div className="catalog-watchlist-action">
-      <Button
-        size="sm"
-        variant="outline"
-        disabled={!targets.length || membership.loading || !!membership.error || writing}
-        aria-pressed={allSaved(key)}
-        onClick={() => void toggleWatchlist(key)}
-      >
-        <Bookmark size={14} fill={allSaved(key) ? "currentColor" : "none"} />
-        {allSaved(key) ? t("Remove from Watchlist") : t("Add to Watchlist")}
-      </Button>
-      {targets.length > 1 && !membership.loading && !membership.error ? (
-        <span>
-          {t("Watchlist")} {targets.filter((id) => membership.data?.[id]?.[key]).length}/
-          {targets.length}
-        </span>
-      ) : null}
-    </div>
-  );
+  const {
+    viewers,
+    error: watchlistError,
+    watchButton,
+    watchlistPicker,
+    addBulkWatchlist,
+  } = useCatalogWatchlist(keys);
   const queryParams = new URLSearchParams(params);
   ["page", "view", "title"].forEach((key) => queryParams.delete(key));
   queryParams.sort();
   const resultQueryKey = `${queryParams}|${specKey}|${JSON.stringify(ruleFilter)}`;
-  const addBulkWatchlist = async (titleKeys: string[]) => {
-    setWriting(true);
-    let failed = false;
-    let traktFailed = false;
-    try {
-      // Bound write concurrency to the selected viewer count (at most ten).
-      for (const key of titleKeys) {
-        const responses = await Promise.allSettled(
-          targets.map((id) =>
-            apiFetch<{ traktFailed: boolean }>(`/discovery/users/${id}/catalog/${key}`, {
-              method: "PUT",
-            }),
-          ),
-        );
-        failed ||= responses.some((response) => response.status === "rejected");
-        traktFailed ||= responses.some(
-          (response) => response.status === "fulfilled" && response.value.traktFailed,
-        );
-      }
-      await membership.reload();
-      if (traktFailed)
-        toast.error(
-          t("Changed in Ether, but Trakt could not be updated. Update Trakt separately."),
-        );
-      if (failed) throw new Error("Watchlist update failed");
-    } finally {
-      setWriting(false);
-    }
-  };
   const hasFilters = Boolean(query || genre || decade || waiting || advancedRaw);
   const catalogStep = dashboard?.setupSteps?.find((s) => s.id === "catalog");
   const metadataMissing = catalogStep?.complete === false;
@@ -484,7 +503,7 @@ export function CatalogBrowser({
     setParams(next);
   };
   return (
-    <div className="catalog-scroll app-scroll">
+    <div className={embedded ? "library-catalog" : "catalog-scroll app-scroll"}>
       <CatalogFilterBar
         leading={heading ? <h1 className="catalog-page-title">{heading}</h1> : undefined}
         actions={
@@ -518,7 +537,7 @@ export function CatalogBrowser({
           </>
         }
         params={params}
-        viewers={viewers.data || []}
+        viewers={viewers ?? []}
         collection={!!collection}
         aiEnabled={!collection && ai.enabled}
         aiBusy={aiResult?.busy}
@@ -539,7 +558,13 @@ export function CatalogBrowser({
                 libraryType: libraryScope?.type === "show" ? "show" : "movie",
               })
             }
-            onMatch={(key) => update("title", key)}
+            onMatch={(key) => {
+              const next = new URLSearchParams(latestParams.current);
+              next.set("title", key);
+              next.delete("episode");
+              latestParams.current = next;
+              setParams(next);
+            }}
           />
         </div>
       ) : null}
@@ -600,9 +625,7 @@ export function CatalogBrowser({
       </div>
       <div className="catalog-content" style={unmatched ? { display: "none" } : undefined}>
         <section className="catalog-results" aria-label={t("Catalog titles")} aria-busy={busy}>
-          {viewers.error || membership.error ? (
-            <p role="alert">{t("Watchlist status could not be loaded.")}</p>
-          ) : null}
+          {watchlistError ? <p role="alert">{t("Watchlist status could not be loaded.")}</p> : null}
           <div className="catalog-results-head">
             <div>
               {(!libraryScope || waiting || query) && (
@@ -716,13 +739,6 @@ export function CatalogBrowser({
                     ? t("No titles on this page")
                     : t("Your catalog is getting started")
               }
-              description={
-                hasFilters
-                  ? t("Try another title or broaden your filters.")
-                  : page > 1
-                    ? t("The catalog may have changed since your last visit.")
-                    : t("Titles appear here when they are added to the catalogue.")
-              }
               action={
                 hasFilters ? (
                   <Button variant="outline" onClick={reset}>
@@ -770,7 +786,30 @@ export function CatalogBrowser({
               onInspect={(key) => update("title", key)}
               renderAction={watchButton}
               onVisibleKeys={setVisibleKeys}
-              onBulkWatchlist={targets.length ? addBulkWatchlist : undefined}
+              onBulkWatchlist={addBulkWatchlist}
+              renderSelectionAction={
+                !collection
+                  ? (selectedItems, clear, isBusy) => (
+                      <>
+                        <AddToCollectionPicker
+                          selected={selectedItems}
+                          libraryScope={libraryScope}
+                          disabled={isBusy}
+                          onAdded={clear}
+                        />
+                        <BulkTitleTags
+                          keys={selectedItems.map((item) => item.key)}
+                          disabled={isBusy || selectedItems.length > 5000}
+                          onChanged={() => {
+                            clear();
+                            void browsed.reload();
+                            void count.reload();
+                          }}
+                        />
+                      </>
+                    )
+                  : undefined
+              }
             />
           )}
         </section>
@@ -814,10 +853,23 @@ export function CatalogBrowser({
         <TitleInspector
           key={selected}
           titleKey={selected}
+          openAvailability={params.get("inspector") === "availability"}
+          initialEpisodeKey={params.get("episode")}
           arrSource={libraryScope?.arrSource}
           manualSeed={{ libraryId: type === "movie" ? libraryScope?.id : undefined }}
-          onMatch={(key) => update("title", key)}
-          onClose={() => update("title", "")}
+          onMatch={(key) => {
+            const next = new URLSearchParams(latestParams.current);
+            next.set("title", key);
+            next.delete("episode");
+            latestParams.current = next;
+            setParams(next);
+          }}
+          onClose={() => {
+            const next = new URLSearchParams(latestParams.current);
+            for (const key of ["title", "inspector", "episode"]) next.delete(key);
+            latestParams.current = next;
+            setParams(next);
+          }}
           onLibraryChange={() => {
             void browsed.reload();
             void count.reload();

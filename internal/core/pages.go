@@ -186,11 +186,12 @@ type RowLook struct {
 	// Card is "" (follows the library), poster, landscape, square or round.
 	Card        string `json:"card,omitempty"`
 	HideWatched bool   `json:"hideWatched,omitempty"`
-	// Numbered and Trailer: nil follows the source.
-	Numbered *bool `json:"numbered,omitempty"`
-	Trailer  *bool `json:"trailer,omitempty"`
-	// KeepWhole keeps titles other rows on the page already show.
-	KeepWhole bool `json:"keepWhole,omitempty"`
+	// Numbered, Trailer and EpisodeCount: nil follows the source.
+	Numbered     *bool `json:"numbered,omitempty"`
+	Trailer      *bool `json:"trailer,omitempty"`
+	EpisodeCount *bool `json:"episodeCount,omitempty"`
+	// SkipRepeats leaves out titles other rows on the page already show.
+	SkipRepeats bool `json:"skipRepeats,omitempty"`
 	// BannerSource applies to the featured banner. Empty follows the default.
 	BannerSource string `json:"bannerSource,omitempty"`
 }
@@ -596,4 +597,14 @@ func RowPlacementHub(id string) string {
 		}
 	}
 	return id
+}
+
+// FillRowLibraryName fills an owner's row name for one library: "{library}"
+// becomes the library's name. A row over several libraries (or none) drops
+// the placeholder and the space before it, as the designer shows it.
+func FillRowLibraryName(name, library string) string {
+	if library == "" {
+		name = strings.ReplaceAll(name, " {library}", "")
+	}
+	return strings.TrimSpace(strings.ReplaceAll(name, "{library}", library))
 }

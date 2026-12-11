@@ -143,7 +143,13 @@ func firstHop(t *testing.T, f *fixture, query string) string {
 
 func TestPartDeliveryRedirectsURLAuthenticatedRead(t *testing.T) {
 	f, _, logs := deliveryFixture(t, config.DeliveryRedirect)
-	location := firstHop(t, f, "?X-Plex-Token="+ownerToken)
+	const ua = "Mozilla/5.0 (Linux; Android 14; Google TV Streamer; wv)PlexTV/2026.24.0"
+	first := nativeGet(t, f, deliveryPartPath+"?X-Plex-Token="+ownerToken,
+		"User-Agent", ua, "Accept-Encoding", "gzip", "Connection", "Keep-Alive", "Icy-Metadata", "1")
+	if first.Code != http.StatusTemporaryRedirect {
+		t.Fatalf("Android TV part read status = %d, want 307", first.Code)
+	}
+	location := first.Header().Get("Location")
 	if !strings.HasPrefix(location, deliveryPartPath+"?") {
 		t.Fatalf("the first hop must stay on the part route, got %q", location)
 	}
@@ -157,7 +163,7 @@ func TestPartDeliveryRedirectsURLAuthenticatedRead(t *testing.T) {
 		t.Fatalf("the first hop must not name the provider yet: %q", location)
 	}
 
-	second := nativeGet(t, f, location, "Range", "bytes=0-9")
+	second := nativeGet(t, f, location, "User-Agent", ua, "Range", "bytes=0-9")
 	if second.Code != http.StatusTemporaryRedirect {
 		t.Fatalf("grant hop status = %d, want 307 (body %q)", second.Code, second.Body.String())
 	}

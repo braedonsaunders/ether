@@ -92,7 +92,7 @@ func (s surfaceEditions) Variants(ctx context.Context, req core.ResolveRequest, 
 	if s.app == nil {
 		return nil, nil
 	}
-	if req.Title != nil && req.Title.Key != 0 && req.Title.Key.IsPluginKey() {
+	if req.Title != nil && req.Title.Key != 0 && s.app.isKindPlaybackKey(req.Title.Key) {
 		vctx := ctx
 		if s.surface != "" {
 			vctx = core.WithLiveApp(vctx, s.surface)
@@ -117,29 +117,42 @@ func (s surfaceEditions) Variants(ctx context.Context, req core.ResolveRequest, 
 	}
 	req.User = s.app.withEffectiveLanguages(ctx, req.User)
 	if req.PlayedRelease == "" && s.app.playback != nil && req.User != nil && req.User.ID > 0 && req.Title != nil {
-		if _, played, sel, ok := s.app.playback.ResumedVersion(ctx, req.User, req.Title.Key, req.Client); ok {
+		if _, played, sel, ok := s.app.playback.ResumedVersionForTitle(ctx, req.User, req.Title, req.Client); ok {
 			req.PlayedRelease = played.ID
 			req.PlayedSelector = sel
 			relCopy := played
 			req.PlayedReleaseRecord = &relCopy
+			req.ResumePlayback = s.app.playback.ResumeInProgress(ctx, req.User.ID, req.Title.Key)
 		}
 	}
 	variants, err := s.app.resolver.Variants(ctx, req, max)
 	if err == nil && s.app.playback != nil {
 		variants = s.app.playback.WithCachedVariantInfo(ctx, req.User, req.Title, variants)
 	}
+	s.app.projectVersionAudio(ctx, req, variants)
 	return variants, err
 }
 
 func (s surfaceEditions) RefillSearchCache(t *core.Title) <-chan struct{} {
-	if s.app == nil || s.app.resolver == nil || t == nil || t.Key.IsPluginKey() {
+	if s.app == nil || s.app.resolver == nil || t == nil || s.app.isKindPlaybackKey(t.Key) {
 		return nil
 	}
 	return s.app.resolver.RefillSearchCache(t)
 }
 
 func (s surfaceEditions) Available(ctx context.Context, key core.RatingKey) (bool, bool) {
-	if s.app == nil || s.app.resolver == nil {
+	if s.app == nil {
+		return false, false
+	}
+	if fileID, ok := key.LocalFileID(); ok && s.app.spikeLibrary == nil {
+		if svc := s.app.localMediaService(); svc != nil {
+			if _, _, err := svc.GetPersonalItem(ctx, fileID); err == nil {
+				return true, true
+			}
+		}
+		return false, true
+	}
+	if s.app.resolver == nil {
 		return false, false
 	}
 	return s.app.resolver.Available(ctx, key)
@@ -156,9 +169,10 @@ func (s surfaceEditions) VersionSlots(ctx context.Context, req core.ResolveReque
 	// A plugin kind item's version menu is its /resolve sources (Auto +
 	// remaining releases), listed through the KindResolver cache. Never call
 	// plugin /resolve on list renders (labels == false); only on detail or
-	// play intent (labels == true).
-	if req.Title != nil && req.Title.Key != 0 && req.Title.Key.IsPluginKey() {
-		if !labels {
+	// play intent (labels == true). Personal local-file items are local SQLite
+	// reads and return their instant local source directly.
+	if req.Title != nil && req.Title.Key != 0 && s.app.isKindPlaybackKey(req.Title.Key) {
+		if !labels && req.Title.Key.IsPluginKey() {
 			return nil, nil
 		}
 		vctx := ctx
@@ -195,17 +209,21 @@ func (s surfaceEditions) VersionSlots(ctx context.Context, req core.ResolveReque
 	if labels {
 		req.User = s.app.withEffectiveLanguages(ctx, req.User)
 		if req.PlayedRelease == "" && s.app.playback != nil && req.User != nil && req.User.ID > 0 && req.Title != nil {
-			if _, played, sel, ok := s.app.playback.ResumedVersion(ctx, req.User, req.Title.Key, req.Client); ok {
+			if _, played, sel, ok := s.app.playback.ResumedVersionForTitle(ctx, req.User, req.Title, req.Client); ok {
 				req.PlayedRelease = played.ID
 				req.PlayedSelector = sel
 				relCopy := played
 				req.PlayedReleaseRecord = &relCopy
+				req.ResumePlayback = s.app.playback.ResumeInProgress(ctx, req.User.ID, req.Title.Key)
 			}
 		}
 	}
 	versions, err := s.app.resolver.VersionSlots(ctx, req, max, labels)
 	if err == nil && labels && s.app.playback != nil {
 		versions = s.app.playback.WithCachedVariantInfo(ctx, req.User, req.Title, versions)
+	}
+	if labels {
+		s.app.projectVersionAudio(ctx, req, versions)
 	}
 	return versions, err
 }
@@ -228,7 +246,17 @@ var _ frontend.ReleaseChoiceSource = surfaceEditions{}
 
 // ReleaseChoices is used by Plex's detail version menu and release endpoint.
 func (s surfaceEditions) ReleaseChoices(ctx context.Context, req core.ResolveRequest, live bool) ([]core.ReleaseVariant, error) {
-	if s.app == nil || s.app.resolver == nil {
+	if s.app == nil {
+		return nil, nil
+	}
+	if req.Title != nil && req.Title.Key != 0 && !req.Title.Key.IsPluginKey() && s.app.isKindPlaybackKey(req.Title.Key) {
+		vctx := ctx
+		if s.surface != "" {
+			vctx = core.WithLiveApp(vctx, s.surface)
+		}
+		return s.app.pluginKindVersions(vctx, req.User, req.Title.Key)
+	}
+	if s.app.resolver == nil {
 		return nil, nil
 	}
 	req.User = s.app.withEffectiveLanguages(ctx, req.User)

@@ -322,7 +322,7 @@ func (e *Engine) legacyRow(page core.PageKey, pol legacyPolicy) (core.Row, bool)
 		look.Style = pol.Style
 	}
 	look.HideWatched = pol.HideWatched != nil && *pol.HideWatched
-	look.KeepWhole = pol.ShowRepeats != nil && *pol.ShowRepeats
+	look.SkipRepeats = pol.ShowRepeats != nil && !*pol.ShowRepeats
 	row.Look = look
 	place := core.RowPlacement{Audience: core.Audience{Mode: core.AudienceEveryone}, DaysPerWeek: min(pol.MaxDaysPerWeek, 6),
 		NotAbove: pol.MinSlot, NotBelow: pol.MaxSlot}

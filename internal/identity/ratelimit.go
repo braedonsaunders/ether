@@ -166,6 +166,15 @@ func rateKey(kind string, parts ...string) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
+// rateAddress groups IPv6 privacy addresses on the same network.
+func rateAddress(ip netip.Addr) string {
+	ip = ip.Unmap()
+	if ip.Is6() {
+		return netip.PrefixFrom(ip.WithZone(""), 64).Masked().String()
+	}
+	return ip.String()
+}
+
 // Allow records an attempt before verification. It fails closed on database
 // errors; callers must not skip this step for valid passwords or PINs.
 func (l *LoginLimiter) Allow(ctx context.Context, identity string, ip netip.Addr) (bool, error) {
@@ -179,7 +188,7 @@ func (l *LoginLimiter) IPExceeded(ctx context.Context, ip netip.Addr) (bool, err
 	if !ip.IsValid() {
 		return false, errors.New("identity: invalid limiter key")
 	}
-	addr := ip.Unmap().String()
+	addr := rateAddress(ip)
 	cutoff := l.now().UnixMilli() - l.window.Milliseconds()
 	var attempts int
 	err := l.db.QueryRowContext(ctx, `SELECT attempts FROM identity_rate_buckets WHERE bucket_key=? AND namespace=? AND window_start>?`, rateKey(l.namespace, "ip", addr), l.namespace, cutoff).Scan(&attempts)
@@ -195,10 +204,26 @@ func (l *LoginLimiter) IPExceeded(ctx context.Context, ip netip.Addr) (bool, err
 // AllowWithRetry records the same attempt as Allow and reports the remaining
 // fixed-window delay when either bucket is exhausted. It never resets a bucket.
 func (l *LoginLimiter) AllowWithRetry(ctx context.Context, identity string, ip netip.Addr) (bool, time.Duration, error) {
+	return l.allowWithRetry(ctx, identity, ip, false)
+}
+
+// AllowPasswordWithRetry also slows repeated attempts against the same
+// sign-in name across networks. Other actions retain their existing budgets.
+func (l *LoginLimiter) AllowPasswordWithRetry(ctx context.Context, identity string, ip netip.Addr) (bool, time.Duration, error) {
+	return l.allowWithRetry(ctx, identity, ip, true)
+}
+
+const (
+	passwordIdentityBurst = 32
+	passwordIdentityStep  = 250 * time.Millisecond
+	passwordIdentityMax   = 2 * time.Second
+)
+
+func (l *LoginLimiter) allowWithRetry(ctx context.Context, identity string, ip netip.Addr, password bool) (bool, time.Duration, error) {
 	if !ip.IsValid() || len(identity) > 1024 {
 		return false, 0, errors.New("identity: invalid limiter key")
 	}
-	addr := ip.Unmap().String()
+	addr := rateAddress(ip)
 	app := rateLimitApp(ctx)
 	idLabel := safeIdentityLabel(l.namespace, identity)
 	tx, err := l.db.BeginTx(ctx, nil)
@@ -208,7 +233,7 @@ func (l *LoginLimiter) AllowWithRetry(ctx context.Context, identity string, ip n
 	defer tx.Rollback()
 	now := l.now().UnixMilli()
 	cutoff := now - l.window.Milliseconds()
-	update := func(key, kind, label string) (int, int64, string, error) {
+	update := func(key, kind, remote, label string) (int, int64, string, error) {
 		var n int
 		var start int64
 		var storedApp string
@@ -220,16 +245,26 @@ ON CONFLICT(bucket_key) DO UPDATE SET
  remote_ip=excluded.remote_ip,
  identity_label=excluded.identity_label,
  app_name=CASE WHEN identity_rate_buckets.window_start<=? THEN excluded.app_name WHEN excluded.app_name<>'' THEN excluded.app_name ELSE identity_rate_buckets.app_name END
-RETURNING attempts,window_start,app_name`, key, now, l.namespace, kind, addr, label, app, cutoff, cutoff, now, cutoff).Scan(&n, &start, &storedApp)
+RETURNING attempts,window_start,app_name`, key, now, l.namespace, kind, remote, label, app, cutoff, cutoff, now, cutoff).Scan(&n, &start, &storedApp)
 		return n, start, storedApp, err
 	}
-	ipCount, ipStart, ipApp, err := update(rateKey(l.namespace, "ip", addr), "ip", "")
+	ipCount, ipStart, ipApp, err := update(rateKey(l.namespace, "ip", addr), "ip", addr, "")
 	if err != nil {
 		return false, 0, err
 	}
-	pairCount, pairStart, pairApp, err := update(rateKey(l.namespace, "identity-ip", identity, addr), "identity-ip", idLabel)
+	pairCount, pairStart, pairApp, err := update(rateKey(l.namespace, "identity-ip", identity, addr), "identity-ip", addr, idLabel)
 	if err != nil {
 		return false, 0, err
+	}
+	allowed := ipCount <= l.perIP && pairCount <= l.perIdentityIP
+	var delay time.Duration
+	if allowed && password && identity != "" && l.namespace == "login" {
+		count, _, _, err := update(rateKey(l.namespace, "identity", identity), "identity", "", idLabel)
+		if err != nil {
+			return false, 0, err
+		}
+		excess := min(max(0, count-passwordIdentityBurst), int(passwordIdentityMax/passwordIdentityStep))
+		delay = time.Duration(excess) * passwordIdentityStep
 	}
 	if err = tx.Commit(); err != nil {
 		return false, 0, err
@@ -246,7 +281,6 @@ RETURNING attempts,window_start,app_name`, key, now, l.namespace, kind, addr, la
 	if pairCount > l.perIdentityIP {
 		retry = max(retry, time.Duration(pairStart+l.window.Milliseconds()-now)*time.Millisecond)
 	}
-	allowed := ipCount <= l.perIP && pairCount <= l.perIdentityIP
 	if !allowed {
 		if fn := l.onLimited.Load(); fn != nil && *fn != nil {
 			attempts := ipCount
@@ -285,6 +319,15 @@ RETURNING attempts,window_start,app_name`, key, now, l.namespace, kind, addr, la
 			})
 		}
 	}
+	if delay > 0 {
+		timer := time.NewTimer(delay)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return false, 0, ctx.Err()
+		case <-timer.C:
+		}
+	}
 	return allowed, retry, nil
 }
 
@@ -295,7 +338,7 @@ func (l *LoginLimiter) ResetIdentity(ctx context.Context, identity string, ip ne
 	if l == nil || !ip.IsValid() || len(identity) > 1024 {
 		return nil
 	}
-	addr := ip.Unmap().String()
+	addr := rateAddress(ip)
 	_, err := l.db.ExecContext(ctx, `DELETE FROM identity_rate_buckets WHERE bucket_key=? AND namespace=?`, rateKey(l.namespace, "identity-ip", identity, addr), l.namespace)
 	return err
 }

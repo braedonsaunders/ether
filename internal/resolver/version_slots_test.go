@@ -648,6 +648,34 @@ func TestVersionSlotHonorsIssuedReleaseAfterRerank(t *testing.T) {
 	}
 }
 
+func TestVersionCopyRetryUsesOriginalLanguageForUntaggedRelease(t *testing.T) {
+	cfg := testCfg()
+	cfg.Quality.Rules = nil
+	cfg.Quality.Default, cfg.Quality.DefaultAway = "4K", "4K"
+	shown := rel("missing", "The.Signal.1999.2160p.BDRemux.HDR10.HEVC.TrueHD-GRP", 42000)
+	backup := rel("backup", "The.Signal.1999.2160p.WEB-DL.HDR10.HEVC.DDP-PEER", 17000)
+	idx := &fakeIndexer{releases: []core.Release{
+		shown,
+		rel("lower", "The.Signal.1999.1080p.BDRemux.HDR10.HEVC.Eng-GRP", 27000),
+		rel("wrong-hdr", "The.Signal.1999.2160p.BDRemux.DV.HEVC.Eng-GRP", 41000),
+		rel("wrong-language", "The.Signal.1999.2160p.BDRemux.HDR10.HEVC.French-GRP", 40000),
+		backup,
+	}}
+	svc := New(idx, fakeHealth{}, nil, cfg, Options{})
+	defer svc.Close()
+	title := matrixTitle()
+	title.Language = "en"
+	req := core.ResolveRequest{Title: title, Client: appleTVCaps(), Prefer: core.VersionCopySelector,
+		PreferredOnly: true, Exclude: []string{shown.ID}}
+	ctx := core.WithPlaybackVersionOffer(t.Context(), req.Prefer, core.VersionOffer{
+		Release: shown, SameTier: true, AudioLanguage: "en",
+	})
+	result, err := svc.Resolve(ctx, req)
+	if err != nil || result == nil || result.Release.ID != backup.ID || !result.MatchesVersion(req.Prefer) {
+		t.Fatalf("copy retry = %+v, %v, want %s in the original version", result, err, backup.ID)
+	}
+}
+
 func TestCachedVersionSlotRefreshesUnknownAudio(t *testing.T) {
 	idx := &fakeIndexer{}
 	svc := New(idx, fakeHealth{}, nil, testCfg(), Options{})
@@ -673,5 +701,31 @@ func TestCachedVersionSlotRefreshesUnknownAudio(t *testing.T) {
 	}
 	if old.Info.Streams[0].Language != "und" || idx.searches.Load() != 0 {
 		t.Fatal("serving an estimate mutated the cache input or searched for a release")
+	}
+}
+
+func TestDetailAutoKeepsAnOfferedCopyUntilReplacementIsPlayable(t *testing.T) {
+	svc := New(&fakeIndexer{}, fakeHealth{}, nil, testCfg(), Options{})
+	defer svc.Close()
+	req := core.ResolveRequest{Title: matrixTitle()}
+	played := core.Release{ID: "played", Name: "Played.1080p.WEB-DL"}
+	later := core.Release{ID: "later", Name: "Later.2160p.WEB-DL"}
+	probed := core.MediaInfo{Streams: []core.StreamInfo{{Type: "video", Codec: "h264"}}}
+	previous := []core.ReleaseVariant{{Auto: true, Release: played, Info: probed}}
+	svc.cacheDetailVariants(req, core.MaxVariants, false, previous)
+	candidate := core.ReleaseVariant{Auto: true, Release: later, Availability: core.VersionCached, Info: core.MediaInfo{Estimated: true}}
+	if got := svc.cacheDetailVariants(req, core.MaxVariants, false, []core.ReleaseVariant{candidate}); got[0].Release.ID != played.ID {
+		t.Fatalf("an estimated replacement displaced %s: %s", played.ID, got[0].Release.ID)
+	}
+	candidate.Info = probed
+	if got := svc.cacheDetailVariants(req, core.MaxVariants, false, []core.ReleaseVariant{candidate}); got[0].Release.ID != later.ID {
+		t.Fatalf("a playable replacement was hidden behind %s", got[0].Release.ID)
+	}
+	req.PlayedRelease, req.PlayedReleaseRecord = played.ID, &played
+	req.ResumePlayback = true
+	resumeMenu := []core.ReleaseVariant{candidate}
+	svc.presentResumeAuto(req, resumeMenu)
+	if resumeMenu[0].Release.ID != played.ID || resumeMenu[0].AutoSelectionReason != core.AutoResumeSource {
+		t.Fatalf("an in-progress viewer was shown a different release: %+v", resumeMenu[0])
 	}
 }

@@ -47,6 +47,16 @@ DROP TABLE personalize_home_layout;`)
 	store.RegisterApply("personalize", 13, migrateFeaturedBanner)
 	store.Register("personalize", 14, `SELECT 1;`)
 	store.RegisterApply("personalize", 14, migratePageSlots)
+	store.Register("personalize", 15, `SELECT 1;`)
+	store.RegisterApply("personalize", 15, migratePageRepeats)
+}
+
+// Both old keepWhole values now allow repeats. Rewriting the page drops the
+// retired field from shared rows and viewer overrides in the same transaction.
+func migratePageRepeats(ctx context.Context, tx *sql.Tx) error {
+	return migratePageDocuments(ctx, tx, func(_ context.Context, _ *sql.Tx, _ *core.RowPage, document string) (bool, error) {
+		return strings.Contains(document, `"keepWhole"`), nil
+	})
 }
 
 // MigrationState reads a one-time migration's state ("" not run).

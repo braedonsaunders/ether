@@ -176,6 +176,9 @@ func (c *librariesConsole) defaultTabsForLibrary(ctx context.Context, lib core.L
 			return out
 		}
 	}
+	if lib.Source == core.LibraryLocalFolders {
+		return core.DefaultLocalFoldersTabs()
+	}
 	return core.DefaultCatalogueTabs()
 }
 

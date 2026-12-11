@@ -1,3 +1,4 @@
+import { PageTabBar } from "../../components/layout";
 import { ChannelDescribeDialog } from "./ChannelDescribeDialog";
 import Library, { LibraryAside } from "./library/Library";
 import { styleCopy, stylesName } from "./onair/naming";
@@ -7,7 +8,6 @@ import {
   Button,
   Input,
   Popover,
-  SubtabNav,
   cn,
   confirmDialog,
   toast,
@@ -379,6 +379,7 @@ export default function LiveTV() {
     () => (allChannels ? allChannels.filter((c) => c.enabled).length : null),
     [allChannels],
   );
+  const showHeaderStatus = useMediaQuery("(min-width: 640px)");
   const missingCount = useMemo(() => {
     if (!allChannels) return null;
     return allChannels.filter((c) => {
@@ -868,25 +869,6 @@ export default function LiveTV() {
 
   const actions = (
     <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2">
-      <SubtabNav
-        ariaLabel={t("Live TV")}
-        active={activeTab}
-        onSelect={(next) => {
-          if (next === "library") navigate("/livetv/library");
-          else if (next === "looks") navigate("/livetv/looks");
-          else if (next === "guide") navigate("/livetv/guide");
-          else if (next === "recordings") navigate("/livetv/recordings");
-          else navigate("/livetv");
-        }}
-        tabs={[
-          { key: "channels", label: t("Channels") },
-          { key: "guide", label: t("Guide") },
-          { key: "looks", label: stylesName() },
-          { key: "library", label: t("Library") },
-          { key: "recordings", label: t("Recordings") },
-        ]}
-        className="max-w-full flex-wrap gap-x-0 sm:flex-nowrap sm:gap-x-1 [&_button]:px-2 [&_button]:py-1.5 sm:[&_button]:px-3"
-      />
       <div className="relative w-[min(15rem,calc(100vw-8rem))] shrink-0">
         <Search
           size={13}
@@ -1029,16 +1011,11 @@ export default function LiveTV() {
     selection.kind === "guide";
 
   const emptyState = (
-    <div className="mx-auto flex w-full max-w-3xl flex-col items-center px-6 py-12 text-center sm:py-20">
+    <div className="reveal mx-auto flex w-full max-w-3xl flex-col items-center px-6 py-12 text-center sm:py-20">
       <div className="mb-6 rounded-2xl bg-primary/10 p-5">
         <Tv size={40} className="text-primary" aria-hidden />
       </div>
-      <h1 className="text-3xl font-semibold tracking-tight">{t("No channels yet")}</h1>
-      <p className="mt-4 max-w-xl text-fg-muted">
-        {t(
-          "Start with four channels from the 1980s, 1990s, 2000s and 2010s, add IPTV, or create your own.",
-        )}
-      </p>
+      <h2 className="text-3xl font-semibold tracking-tight">{t("No channels yet")}</h2>
       <div className="mt-8 flex flex-wrap items-center justify-center gap-3">
         <Button
           disabled={addingDecades}
@@ -1066,22 +1043,19 @@ export default function LiveTV() {
         </Button>
         {settingsButton}
       </div>
-      <p className="mt-8 text-sm text-fg-muted">
-        {t("A familiar channel guide for your library and IPTV, ready to watch in your apps.")}
-      </p>
     </div>
   );
 
   return (
     <>
       {empty ? (
-        emptyState
+        <Workspace title={t("Live TV")}>{emptyState}</Workspace>
       ) : (
         <Workspace
           title={t("Live TV")}
-          subtitle={
-            liveCount !== null ? (
-              <>
+          actions={
+            showHeaderStatus && liveCount !== null ? (
+              <p className="text-sm text-fg-muted">
                 {tn(liveCount, "{count} channel on air", "{count} channels on air")}
                 {missingCount && missingCount > 0 ? (
                   <>
@@ -1095,10 +1069,30 @@ export default function LiveTV() {
                     </Link>
                   </>
                 ) : null}
-              </>
+              </p>
             ) : undefined
           }
-          actions={actions}
+          tabs={
+            <PageTabBar
+              ariaLabel={t("Live TV")}
+              active={activeTab}
+              onSelect={(next) => {
+                if (next === "library") navigate("/livetv/library");
+                else if (next === "looks") navigate("/livetv/looks");
+                else if (next === "guide") navigate("/livetv/guide");
+                else if (next === "recordings") navigate("/livetv/recordings");
+                else navigate("/livetv");
+              }}
+              tabs={[
+                { key: "channels", label: t("Channels") },
+                { key: "guide", label: t("Guide") },
+                { key: "looks", label: stylesName() },
+                { key: "library", label: t("Library") },
+                { key: "recordings", label: t("Recordings") },
+              ]}
+              actions={actions}
+            />
+          }
           asideLabel={t("Lineup")}
           asideClassName={cn(
             "[scrollbar-gutter:auto] lg:overflow-hidden",

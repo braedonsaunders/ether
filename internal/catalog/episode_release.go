@@ -169,6 +169,16 @@ func (c *Catalog) releaseTitlesForCoordinates(ctx context.Context, layout Episod
 	for _, t := range rows {
 		index[t.Key] = t
 	}
+	layoutRegular, layoutMaxAbs := 0, 0
+	for _, ep := range layout.Episodes {
+		if ep.Season > 0 {
+			layoutRegular++
+			if ep.Absolute > layoutMaxAbs {
+				layoutMaxAbs = ep.Absolute
+			}
+		}
+	}
+	layoutTotal := max(layoutRegular, layoutMaxAbs)
 	var out []core.Title
 	for _, ep := range coords {
 		t, ok := index[ep.Key]
@@ -179,6 +189,9 @@ func (c *Catalog) releaseTitlesForCoordinates(ctx context.Context, layout Episod
 		t.ParentKey, t.Season, t.Episode = ep.ParentKey, ep.Season, ep.Episode
 		if ep.Absolute > 0 {
 			t.AbsoluteEpisode = ep.Absolute
+		}
+		if layoutTotal > t.ShowEpisodeCount {
+			t.ShowEpisodeCount = layoutTotal
 		}
 		if !ep.AirDate.IsZero() {
 			t.Released = ep.AirDate

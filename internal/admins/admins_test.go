@@ -23,6 +23,8 @@ func TestRoleAllows(t *testing.T) {
 		{mod, "GET", "/api/viewers", true},
 		{mod, "GET", "/api/status", true},
 		{mod, "GET", "/api/libraries", true},
+		{Role{Permissions: []string{"library.view"}}, "PUT", "/api/collections/{id}/favorite", true},
+		{Role{Permissions: []string{"activity.view"}}, "PUT", "/api/collections/{id}/favorite", false},
 		{mod, "DELETE", "/api/viewers/7", false},
 		{mod, "POST", "/api/activity/sessions/abc/stop", true},
 		{mod, "GET", "/api/config/server", false},

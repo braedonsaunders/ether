@@ -380,6 +380,9 @@ func (v *validator) checkSharedCache(cfg config.Config) {
 }
 
 func (v *validator) checkServer(cfg config.Config) {
+	for _, problem := range config.ValidateOwner(cfg.Server.Contact) {
+		v.add("server.contact."+problem.Field, "%s", problem.Message)
+	}
 	v.port("server.port", cfg.Server.Port, false)
 	v.port("server.consolePort", cfg.Server.ConsolePort, true)
 	if cfg.Server.ConsolePort > 0 && cfg.Server.ConsolePort == cfg.Server.Port {
@@ -441,7 +444,7 @@ func (v *validator) checkPlex(cfg config.Config) {
 		if strings.TrimSpace(raw) == "" {
 			continue
 		}
-		if _, err := remote.ParseCustomURL(raw); err != nil {
+		if err := remote.ValidateSavedCustomURL(raw); err != nil {
 			v.add("plex.customUrls", "Enter full http:// or https:// server URLs, separated by commas.")
 			break
 		}
@@ -683,6 +686,9 @@ func (v *validator) checkQuality(cfg config.Config) {
 		}
 		if p.AudioLanguageMode != "" {
 			v.oneOf(f+".audioLanguageMode", p.AudioLanguageMode, core.AudioLanguageModeRequired, core.AudioLanguageModePreferred)
+		}
+		if p.ThreeDMode != "" {
+			v.oneOf(f+".threeDMode", p.ThreeDMode, core.ThreeDOff, core.ThreeDPrefer, core.ThreeDRequire)
 		}
 		if p.EpisodeMinSizeMBPerMin < 0 || p.EpisodeMaxSizeMBPerMin < 0 ||
 			(p.EpisodeMaxSizeMBPerMin > 0 && p.EpisodeMinSizeMBPerMin > p.EpisodeMaxSizeMBPerMin) {

@@ -21,7 +21,8 @@ type StreamEventType =
   | "sessions.changed"
   | "livetv.changed"
   | "flows.changed"
-  | "flows.run";
+  | "flows.run"
+  | "problems.changed";
 
 export interface StreamEvent<T = unknown> {
   id: string;

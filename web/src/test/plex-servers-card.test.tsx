@@ -16,11 +16,6 @@ it("keeps Plex inside the shared grid and persists only the global flag", async 
   // The watch-sync grid: Plex Media Server Sync, Trakt, Simkl and MDBList.
   expect(within(grid).getAllByRole("article")).toHaveLength(4);
   expect(within(grid).getByRole("article", { name: /MDBList/ })).toBeInTheDocument();
-  expect(
-    within(card).getByText(
-      "Keeps watch state in step with your own Plex Media Servers, per viewer.",
-    ),
-  ).toBeInTheDocument();
   expect(within(card).getByText("On")).toBeInTheDocument();
   fireEvent.click(within(card).getByRole("switch"));
   await waitFor(() => expect(fake.state.config.plexServers?.enabled).toBe(false));

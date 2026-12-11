@@ -116,6 +116,13 @@ func (m *Manager) StartDecoder(ctx context.Context, r DecoderRequest) (Decoder, 
 }
 
 func (m *Manager) startRawDecoder(ctx context.Context, r DecoderRequest, u *url.URL, hardware liveDecodeGraph) (*continuousDecoder, error) {
+	return m.startRawDecoderFor(m.hardware(), ctx, r, u, hardware)
+}
+
+func (m *Manager) startRawDecoderFor(st *hardwareState, ctx context.Context, r DecoderRequest, u *url.URL, hardware liveDecodeGraph) (*continuousDecoder, error) {
+	if st == nil {
+		st = m.hardware()
+	}
 	sockets := make([]*rawSocket, 0, 2)
 	for range 2 {
 		s, e := newRawSocket()
@@ -136,7 +143,7 @@ func (m *Manager) startRawDecoder(ctx context.Context, r DecoderRequest, u *url.
 		}
 	}()
 	f := r.Format
-	args := m.continuousDecoderArgs(r, u, hardware, sockets[0].url(), sockets[1].url())
+	args := m.continuousDecoderArgsFor(st, r, u, hardware, sockets[0].url(), sockets[1].url())
 	// One stamp per picture, parsed from showinfo. ffmpeg's filter thread runs
 	// ahead of the sockets by its own queues, so stamps may lead pictures by
 	// dozens; the queue holds far more than that.
@@ -147,7 +154,9 @@ func (m *Manager) startRawDecoder(ctx context.Context, r DecoderRequest, u *url.
 		d.hardwareFault = make(chan struct{})
 	}
 	d.audioStart.Store(-1)
-	p, e := m.startContinuous(ctx, args, "", true, sockets, nil, nil, func(line string) {
+	cmd := Command{Path: st.ffmpeg, Args: args, hardwareDevice: st.hw.Device}
+	cmd.hardwareLoad.amdUHDDecode = len(hardware.input) != 0 && amdVAAPIUHDHEVC(st.hw, r.InputVideo)
+	p, e := m.startContinuousCommand(ctx, cmd, true, sockets, nil, func(line string) {
 		if !r.Live {
 			return
 		}
@@ -324,6 +333,13 @@ func (m *Manager) startRawDecoder(ctx context.Context, r DecoderRequest, u *url.
 }
 
 func (m *Manager) continuousDecoderArgs(r DecoderRequest, u *url.URL, hardware liveDecodeGraph, videoURL, audioURL string) []string {
+	return m.continuousDecoderArgsFor(m.hardware(), r, u, hardware, videoURL, audioURL)
+}
+
+func (m *Manager) continuousDecoderArgsFor(st *hardwareState, r DecoderRequest, u *url.URL, hardware liveDecodeGraph, videoURL, audioURL string) []string {
+	if st == nil {
+		st = m.hardware()
+	}
 	f := r.Format
 	args := []string{"-hide_banner", "-loglevel", "warning", "-nostdin", "-threads", "2", "-filter_threads", "1"}
 	args = append(args, inputSafetyArgs(r.InputURL, r.Live)...)
@@ -331,7 +347,7 @@ func (m *Manager) continuousDecoderArgs(r DecoderRequest, u *url.URL, hardware l
 	// memory for the compositor; unsupported source codecs retain software decode.
 	if r.Live {
 		args = append(args, hardware.input...)
-	} else if m.hw.Name == AccelVideoToolbox {
+	} else if st.hw.Name == AccelVideoToolbox {
 		args = append(args, "-hwaccel", "videotoolbox")
 	}
 	if r.Live {

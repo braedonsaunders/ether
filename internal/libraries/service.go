@@ -16,16 +16,15 @@ import (
 )
 
 var allowedSiloTypes = map[string]bool{
-	"movies": true, "tvshows": true, "music": true, "audiobooks": true, "books": true, "photos": true, "homevideos": true,
+	"movies": true, "tvshows": true, "music": true, "audiobooks": true, "books": true, "photos": true, "homevideos": true, "mixed": true,
 	"movie": true, "series": true, "show": true,
-	"Movie": true, "Series": true, "Season": true, "Episode": true, "Video": true, "MusicArtist": true, "MusicAlbum": true, "Audio": true, "AudioBook": true, "Book": true, "PhotoAlbum": true, "Photo": true,
+	"Movie": true, "Series": true, "Season": true, "Episode": true, "Video": true, "Folder": true, "MusicArtist": true, "MusicAlbum": true, "Audio": true, "AudioBook": true, "Book": true, "PhotoAlbum": true, "Photo": true,
 }
 
 // allowedMediaBrowserItemTypes is the closed set a presentation's per-level
-// MediaBrowser itemTypes may name; mirrors the manifest rule so a console
-// edit cannot store a type no client knows.
+// MediaBrowser itemTypes may store, including types inferred from a manifest.
 var allowedMediaBrowserItemTypes = map[string]bool{
-	"Movie": true, "Series": true, "Season": true, "Episode": true, "Video": true,
+	"Movie": true, "Series": true, "Season": true, "Episode": true, "Video": true, "MusicVideo": true, "Folder": true,
 	"MusicArtist": true, "MusicAlbum": true, "Audio": true, "AudioBook": true,
 	"Book": true, "PhotoAlbum": true, "Photo": true,
 }
@@ -36,9 +35,9 @@ func ValidatePresentations(p core.Presentations) error { return validatePresenta
 func validatePresentations(p core.Presentations) error {
 	if p.Vela != nil {
 		switch p.Vela.Type {
-		case "movies", "shows":
+		case "movies", "shows", "mixed":
 		default:
-			return fmt.Errorf("%w: vela type must be movies or shows", ErrInvalid)
+			return fmt.Errorf("%w: vela type must be movies, shows or mixed", ErrInvalid)
 		}
 	}
 	if p.Plex != nil {
@@ -50,13 +49,13 @@ func validatePresentations(p core.Presentations) error {
 	}
 	if p.MediaBrowser != nil {
 		switch p.MediaBrowser.CollectionType {
-		case "movies", "tvshows", "music", "audiobooks", "books", "photos", "homevideos":
+		case "movies", "tvshows", "music", "audiobooks", "books", "photos", "homevideos", "mixed":
 		default:
-			return fmt.Errorf("%w: mediaBrowser collectionType must be movies, tvshows, music, audiobooks, books, photos or homevideos", ErrInvalid)
+			return fmt.Errorf("%w: mediaBrowser collectionType must be movies, tvshows, music, audiobooks, books, photos, homevideos or mixed", ErrInvalid)
 		}
 		for level, itemType := range p.MediaBrowser.ItemTypes {
 			if !allowedMediaBrowserItemTypes[itemType] {
-				return fmt.Errorf("%w: mediaBrowser itemTypes[%s] must be Movie, Series, Season, Episode, Video, MusicArtist, MusicAlbum, Audio, AudioBook, Book, PhotoAlbum or Photo", ErrInvalid, level)
+				return fmt.Errorf("%w: mediaBrowser itemTypes[%s] must be Movie, Series, Season, Episode, Video, MusicVideo, Folder, MusicArtist, MusicAlbum, Audio, AudioBook, Book, PhotoAlbum or Photo", ErrInvalid, level)
 			}
 		}
 	}
@@ -78,6 +77,11 @@ func validatePresentations(p core.Presentations) error {
 		return fmt.Errorf("%w: invalid silo type", ErrInvalid)
 	}
 	return nil
+}
+
+func isEmptyPresentations(p core.Presentations) bool {
+	return !p.AdapterOnly && p.Vela == nil && p.Plex == nil && p.MediaBrowser == nil &&
+		p.Stremio == nil && p.Xtream == nil && p.Silo == nil
 }
 
 // List returns every library in owner order: sort, then id (§1.3).
@@ -232,7 +236,7 @@ func (s *Service) Create(ctx context.Context, name string, mediaType core.MediaT
 	if name == "" || slug == "" {
 		return core.Library{}, fmt.Errorf("%w: library needs a name with letters or digits", ErrInvalid)
 	}
-	if mediaType != core.TypeMovie && mediaType != core.TypeShow {
+	if !SupportsCatalogueKind(mediaType) {
 		return core.Library{}, fmt.Errorf("%w: library type must be movie or show", ErrInvalid)
 	}
 	if err := validatePresentations(p); err != nil {
@@ -292,8 +296,9 @@ func (s *Service) CreateCollection(ctx context.Context, name string, collectionI
 	if collectionID <= 0 {
 		return core.Library{}, fmt.Errorf("%w: collection library needs a collection", ErrInvalid)
 	}
-	if mediaType != core.TypeMovie && mediaType != core.TypeShow {
-		return core.Library{}, fmt.Errorf("%w: collection library type must be movie or show", ErrInvalid)
+	pluginID, kindKey, pluginKind := core.ParsePluginMediaType(string(mediaType))
+	if !pluginKind && !SupportsCatalogueKind(mediaType) {
+		return core.Library{}, fmt.Errorf("%w: unknown collection content kind", ErrInvalid)
 	}
 	if err := validatePresentations(p); err != nil {
 		return core.Library{}, err
@@ -313,7 +318,61 @@ func (s *Service) CreateCollection(ctx context.Context, name string, collectionI
 	}
 	lib := core.Library{
 		ID: id, Key: key, Name: name, Source: core.LibraryCollection,
-		MediaType: mediaType, CollectionID: collectionID, Present: p, Sort: int(id),
+		MediaType: mediaType, PluginID: pluginID, KindKey: kindKey, CollectionID: collectionID, Present: p, Sort: int(id),
+	}
+	for _, option := range options {
+		option(&lib)
+	}
+	lib, err = s.insert(ctx, tx, lib)
+	if err != nil {
+		return core.Library{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return core.Library{}, err
+	}
+	s.changed()
+	return lib, nil
+}
+
+// WithoutClientPresentations keeps a local folders library as a source for
+// existing catalogue libraries until the owner chooses to publish it.
+func WithoutClientPresentations() CreateOption {
+	return func(lib *core.Library) { lib.Present = core.Presentations{} }
+}
+
+// CreateLocalFolders saves a native local-files library (0.4). It has no
+// media type: movies, shows and personal video are worked out per file by
+// internal/localmedia. Its catalogue membership source is "local:<id>",
+// maintained by localmedia in libraries_catalogue_members. When p is zero,
+// DefaultLocalFoldersPresentations publishes it to Vela, Plex and Jellyfin/Emby.
+func (s *Service) CreateLocalFolders(ctx context.Context, name string, p core.Presentations, options ...CreateOption) (core.Library, error) {
+	name = strings.TrimSpace(name)
+	slug := slugify(name)
+	if name == "" || slug == "" {
+		return core.Library{}, fmt.Errorf("%w: local folders library needs a name with letters or digits", ErrInvalid)
+	}
+	if isEmptyPresentations(p) {
+		p = DefaultLocalFoldersPresentations()
+	}
+	if err := validatePresentations(p); err != nil {
+		return core.Library{}, err
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return core.Library{}, err
+	}
+	defer tx.Rollback()
+	id, err := nextID(ctx, tx)
+	if err != nil {
+		return core.Library{}, err
+	}
+	key, err := freeKey(ctx, tx, slug)
+	if err != nil {
+		return core.Library{}, err
+	}
+	lib := core.Library{
+		ID: id, Key: key, Name: name, Source: core.LibraryLocalFolders,
+		Present: p, Sort: int(id),
 	}
 	for _, option := range options {
 		option(&lib)
@@ -555,7 +614,7 @@ func (s *Service) SetRules(ctx context.Context, id core.LibraryID, rules []core.
 		return err
 	}
 	pinnedType := ""
-	if lib.Source == core.LibraryPlugin {
+	if lib.IsPluginBacked() || lib.Source == core.LibraryLocalFolders {
 		pinnedType = "mixed"
 	}
 	switch {
@@ -575,7 +634,7 @@ func (s *Service) SetRules(ctx context.Context, id core.LibraryID, rules []core.
 		normalized[i] = cp
 	}
 	compile := s.compileCatalogueRules
-	if lib.Source == core.LibraryPlugin {
+	if lib.IsPluginBacked() {
 		compile = func(specs []core.LibraryExclusion, fallback string) (*libraryfilter.Filter, error) {
 			if s.compilePluginPolicy != nil {
 				return s.compilePluginPolicy(ctx, lib.ID, specs, fallback)
@@ -667,11 +726,56 @@ func (s *Service) RestorePluginLibrary(ctx context.Context, plugin, kind string,
 // Purge removes an automatically withdrawn declaration, but retains owner
 // tombstones even across uninstall/reinstall of the same plugin identity.
 func (s *Service) Purge(ctx context.Context, id core.LibraryID) error {
-	_, err := s.db.ExecContext(ctx, "DELETE FROM libraries WHERE id=? AND deleted=0", int64(id))
-	if err == nil {
-		s.changed()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
 	}
-	return err
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `INSERT INTO libraries_retired_identities(id,plugin_id,kind_key)
+		SELECT id,plugin_id,kind_key FROM libraries WHERE id=? AND deleted=0
+		ON CONFLICT(id) DO NOTHING`, id); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM libraries WHERE id=? AND deleted=0`, id); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.changed()
+	return nil
+}
+
+// LegacyPluginSections includes retired kind identities so removing the
+// former owner of a hash slot cannot transfer that slot to another kind.
+func (s *Service) LegacyPluginSections(ctx context.Context) (map[int]core.MediaType, error) {
+	// A pre-upgrade hard deletion leaves a gap in the never-reused ID
+	// sequence. Its old kind is unknowable, so there is no safe replay.
+	var complete bool
+	if err := s.db.QueryRowContext(ctx, `SELECT (SELECT COUNT(*) FROM (
+		SELECT id FROM libraries UNION SELECT id FROM libraries_retired_identities
+	) identities)=(SELECT next-1 FROM libraries_seq WHERE id=1)`).Scan(&complete); err != nil {
+		return nil, err
+	}
+	if !complete {
+		return map[int]core.MediaType{}, nil
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT id,plugin_id,kind_key FROM libraries WHERE source='plugin'
+		UNION ALL SELECT id,plugin_id,kind_key FROM libraries_retired_identities WHERE plugin_id<>'' AND kind_key<>''`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	result := make(map[int]core.MediaType)
+	for rows.Next() {
+		var id int
+		var plugin, kind string
+		if err := rows.Scan(&id, &plugin, &kind); err != nil {
+			return nil, err
+		}
+		result[id] = core.PluginMediaType(plugin, kind)
+	}
+	return result, rows.Err()
 }
 
 // Retained returns declaration identity for plugin cleanup, including tombstones.

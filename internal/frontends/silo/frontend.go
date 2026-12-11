@@ -155,6 +155,8 @@ func (i *instance) Handler() http.Handler {
 		next.ServeHTTP(w, r)
 	})
 }
+func (Frontend) ReservedPaths() []string { return []string{"/silo", "/api/v2", "/api/v1"} }
+
 func (i *instance) Listeners() []frontend.ListenerSpec {
 	port := 8090
 	if i.host.Config != nil {
@@ -169,7 +171,7 @@ func (i *instance) Listeners() []frontend.ListenerSpec {
 	// console lives under /ether, and the other apps sit under their own
 	// prefixes. Root requests carry no sharedPrefix marker, so the URLs
 	// Silo returns stay root-relative and correct.
-	return []frontend.ListenerSpec{{Address: fmt.Sprintf(":%d", port)}, {Shared: true, PathPrefix: "/silo"}, {Shared: true, PathPrefix: "/api/v2"}, {Shared: true, PathPrefix: "/api/v1"}}
+	return append([]frontend.ListenerSpec{{Address: fmt.Sprintf(":%d", port)}}, frontend.SharedListenerSpecs(Frontend{}.ReservedPaths())...)
 }
 func (*instance) Discovery() []frontend.Announcer { return nil }
 func (*instance) Status(context.Context) frontend.Status {

@@ -7,6 +7,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/clientreg"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/releasepolicy"
 )
 
 // HLS segment containers reported in core.Decision.Container.
@@ -193,7 +194,7 @@ func segmentContainer(videoCodec, audioCodec string) string {
 }
 
 // pickAudio returns the selected audio stream: the requested index when it
-// is an audio stream, else the default-flagged one, else the first.
+// is an audio stream, else the profile language, file default, or first track.
 func pickAudio(info core.MediaInfo, idx int) *core.StreamInfo {
 	var first, def *core.StreamInfo
 	for i := range info.Streams {
@@ -210,6 +211,9 @@ func pickAudio(info core.MediaInfo, idx int) *core.StreamInfo {
 		if s.Default && def == nil {
 			def = s
 		}
+	}
+	if pos := releasepolicy.AudioPositionForLanguage(info, info.PreferredAudioLanguage); pos >= 0 {
+		return &info.Streams[pos]
 	}
 	if def != nil {
 		return def
@@ -403,6 +407,18 @@ func ProfileVideoKbps(height int) int { return bitrateCeiling(height, "h264") }
 
 const clientToneMapLimitReason = "tone-map output limited by client processing budget"
 
+// PreferH264LiveRelay keeps A/53 captions when converting a UHD broadcast to
+// SDR and avoids HEVC VAAPI's caption SEI bottleneck on UHD60 broadcasts.
+// An invalid initial HEVC header can conceal the caption flag in a short probe.
+func PreferH264LiveRelay(hw core.HWAccel, info core.MediaInfo, toneMap bool) bool {
+	v := info.Video()
+	if hw.Name != AccelVAAPI || !slices.Contains(hw.Encoders, "h264_vaapi") ||
+		info.Container != "mpegts" || v == nil || v.Codec != "hevc" || (v.Width < 3840 && v.Height < 2160) {
+		return false
+	}
+	return toneMap && v.A53Captions || (v.A53Captions || v.MalformedHEVC) && v.FrameRate >= 59 && encodedRange(v) == rangeSDR
+}
+
 func bitrateCeiling(height int, codec string) int {
 	var k int
 	switch {
@@ -477,7 +493,8 @@ func collectIssues(info core.MediaInfo, v, a, sub *core.StreamInfo, ctx issueCon
 		if len(caps.VideoCodecs) > 0 && !caps.SupportsVideo(v.Codec) {
 			videoIssues = append(videoIssues, fmt.Sprintf("video codec %s not supported", v.Codec))
 		}
-		if profiles := caps.VideoProfiles[v.Codec]; len(profiles) > 0 {
+		ownerDecoder := original && caps.OwnerPlayback.Video && caps.SupportsVideo(v.Codec)
+		if profiles := caps.VideoProfiles[v.Codec]; len(profiles) > 0 && !ownerDecoder {
 			supported := false
 			for _, p := range profiles {
 				if strings.EqualFold(p, v.Profile) {
@@ -488,7 +505,7 @@ func collectIssues(info core.MediaInfo, v, a, sub *core.StreamInfo, ctx issueCon
 				videoIssues = append(videoIssues, fmt.Sprintf("video profile %s not supported", v.Profile))
 			}
 		}
-		if level := caps.VideoLevels[v.Codec]; level > 0 && v.Level > level {
+		if level := caps.VideoLevels[v.Codec]; level > 0 && v.Level > level && !ownerDecoder {
 			videoIssues = append(videoIssues, fmt.Sprintf("video level %d exceeds %d", v.Level, level))
 		}
 		if ctx.heightCap > 0 && v.Height > ctx.heightCap {

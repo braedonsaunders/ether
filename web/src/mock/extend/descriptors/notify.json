@@ -846,6 +846,36 @@
   },
   {
     "kind": "eventKind",
+    "id": "problem.opened",
+    "owner": "builtin",
+    "label": {
+      "source": "Problem found"
+    },
+    "hint": {
+      "source": "Ether noticed something going wrong and opened a problem; one alert per problem."
+    },
+    "order": 165,
+    "meta": {
+      "automatic": true
+    }
+  },
+  {
+    "kind": "eventKind",
+    "id": "problem.resolved",
+    "owner": "builtin",
+    "label": {
+      "source": "Problem fixed"
+    },
+    "hint": {
+      "source": "A problem cleared up by itself or was marked fixed."
+    },
+    "order": 166,
+    "meta": {
+      "automatic": true
+    }
+  },
+  {
+    "kind": "eventKind",
     "id": "backup.failed",
     "owner": "builtin",
     "label": {

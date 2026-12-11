@@ -27,9 +27,11 @@ func TestStatManyLiveFanOutShallowPipelines(t *testing.T) {
 	unblock := func() { releaseOnce.Do(func() { close(release) }) }
 	defer unblock()
 	ready := make(chan struct{})
+	// Workers pull four-id batches from one shared queue in order: hold the
+	// first STAT of each of the first fifteen batches.
 	first := make(map[string]bool, conns-1)
-	for _, id := range ids[:conns-1] {
-		first[id] = true
+	for k := range conns - 1 {
+		first[ids[4*k]] = true
 	}
 	var arrived atomic.Int32
 	s.SetFault(func(cmd, arg string) nntptest.Fault {
@@ -77,9 +79,10 @@ func TestStatManyLiveFanOutShallowPipelines(t *testing.T) {
 	if active := s.Stats().MaxActive; active != conns {
 		t.Fatalf("peak connections = %d, want %d", active, conns)
 	}
-	// Fifteen workers get four IDs each, with three workers getting one extra.
-	if batches := f.pools[0].statBatches.Load(); batches != 18 {
-		t.Fatalf("live STAT batches = %d, want 18 at depth four", batches)
+	// Fifteen workers take a four-id batch each; one of them then takes the
+	// last three ids.
+	if batches := f.pools[0].statBatches.Load(); batches != 16 {
+		t.Fatalf("live STAT batches = %d, want 16 at depth four", batches)
 	}
 }
 
@@ -88,12 +91,12 @@ func TestStatManyLiveFanOutShallowPipelines(t *testing.T) {
 func TestPrefetchStatDepthCappedAt16(t *testing.T) {
 	for _, learned := range []int{1, 16, 64} {
 		for _, prio := range []core.Priority{core.PriorityPrefetch} {
-			if d := statDepth(prio, learned); d > prefetchStatPipelineLimit || d < 1 {
+			if d := statDepth(prio, learned, false); d > prefetchStatPipelineLimit || d < 1 {
 				t.Fatalf("statDepth(prefetch, %d) = %d, want 1..%d", learned, d, prefetchStatPipelineLimit)
 			}
 		}
 	}
-	if d := statDepth(core.PriorityLive, 64); d > liveStatPipelineLimit {
+	if d := statDepth(core.PriorityLive, 64, false); d > liveStatPipelineLimit {
 		t.Fatalf("statDepth(live, 64) = %d, want <= %d", d, liveStatPipelineLimit)
 	}
 

@@ -784,11 +784,6 @@ export function FlowEditorDrawer({
                   </PaletteGroup>
                 ))}
               </div>
-              <p className="border-t border-border px-3 py-2 text-[11px] leading-snug text-fg-subtle">
-                {t(
-                  "Click or drag a step onto the canvas. Drag from a step's right-hand dot to connect it.",
-                )}
-              </p>
             </aside>
 
             {/* Canvas */}
@@ -1051,11 +1046,6 @@ export function FlowEditorDrawer({
                   <div className="max-w-sm text-center">
                     <p className="text-base font-semibold text-fg">
                       {t("Start with what should happen")}
-                    </p>
-                    <p className="mt-1 text-sm text-fg-muted">
-                      {t(
-                        "Describe it in your own words, start from a template, or add a trigger from the palette.",
-                      )}
                     </p>
                     <div className="mt-4 flex flex-wrap justify-center gap-2">
                       <Button size="sm" onClick={() => setDescribeOpen(true)}>

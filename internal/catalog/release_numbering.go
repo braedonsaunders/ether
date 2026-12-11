@@ -128,10 +128,11 @@ func (c *Catalog) LocalReleaseSeasonSplit(ctx context.Context, req core.SearchRe
 		return core.SeasonSplit{}, err
 	}
 	effective, err := c.effectiveEpisodeOrder(ctx, show)
-	if err != nil || effective.Order.Source != req.EpisodeSource {
+	effectiveOrder := effective.Order.Normalized()
+	if err != nil || effectiveOrder != req.EffectiveEpisodeOrder() {
 		return core.SeasonSplit{}, err
 	}
-	current, _, err := c.readEpisodeLayout(ctx, show, effective.Order)
+	current, _, err := c.readEpisodeLayout(ctx, show, effectiveOrder)
 	if err != nil {
 		return core.SeasonSplit{}, err
 	}
@@ -141,7 +142,7 @@ func (c *Catalog) LocalReleaseSeasonSplit(ctx context.Context, req core.SearchRe
 	}
 	var known core.SeasonSplit
 	for _, order := range []core.EpisodeOrder{tmdbAired, {Source: core.MetadataTVDB, Kind: core.OrderDVD}, {Source: core.MetadataTVDB, Kind: core.OrderAired}} {
-		if order == effective.Order {
+		if order == effectiveOrder {
 			continue
 		}
 		layout, _, err := c.readEpisodeLayout(ctx, show, order)

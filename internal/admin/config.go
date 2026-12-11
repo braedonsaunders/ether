@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/config"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/clientnet"
 	"github.com/braedonsaunders/ether/internal/playback"
 	"github.com/braedonsaunders/ether/internal/tmdb"
 	"github.com/braedonsaunders/ether/internal/tvdb"
@@ -103,6 +104,21 @@ func (h *Handler) saveConfig(prepare func(config.Config) (config.Config, []Field
 		}
 		if len(errs) > 0 {
 			return errConfigValidation
+		}
+		// Preserve unrelated stored settings. Normalize a submitted URL only
+		// after validation has accepted the Home networks edit.
+		if !slices.Equal(next.Server.HomeNetworks, prev.Server.HomeNetworks) {
+			next.Server.HomeNetworks = slices.Clone(next.Server.HomeNetworks)
+			for i, raw := range next.Server.HomeNetworks {
+				if strings.Contains(raw, "://") {
+					host, err := clientnet.NormalizeHomeEntry(raw)
+					if err != nil {
+						errs = []FieldError{{Field: "server.homeNetworks", Message: err.Error()}}
+						return errConfigValidation
+					}
+					next.Server.HomeNetworks[i] = host
+				}
+			}
 		}
 		rollPosters := bumpPosters(next, prev)
 		keepMachine, keepClient := c.Server.MachineIdentifier, c.Plex.ClientIdentifier
@@ -234,12 +250,9 @@ func (h *Handler) validateEnvironmentLocks(next, prev config.Config) []FieldErro
 		errs = append(errs, FieldError{Field: "server.trustedProxyCIDRs", Message: "set by environment (" + config.TrustedProxiesEnv + ")"})
 	}
 	if config.EnvPublicURLSet() {
-		// ETHER_PUBLIC_URL replaces the saved Plex address settings, so
-		// none of them may change while it is set.
+		// Keep the active remote access controls locked. The saved custom
+		// list is editable for use when the override is removed.
 		lock := "set by environment (" + config.PublicURLEnv + ")"
-		if !slices.Equal(next.Plex.CustomURLs, prev.Plex.CustomURLs) {
-			errs = append(errs, FieldError{Field: "plex.customUrls", Message: lock})
-		}
 		if next.Plex.RemoteAccess != prev.Plex.RemoteAccess {
 			errs = append(errs, FieldError{Field: "plex.remoteAccess", Message: lock})
 		}
@@ -295,6 +308,7 @@ func (h *Handler) persistConfig(edit func(*config.Config) error) error {
 // Provenance and the notice timestamp belong to the migration. Only the
 // dismissal can be changed by a config write.
 func preserveQualityMigration(next *config.Quality, current config.Quality) {
+	next.FormatDefaults = current.FormatDefaults
 	origins := make(map[string]*config.QualityRuleOrigin)
 	for _, rule := range current.Rules {
 		if rule.From != nil {

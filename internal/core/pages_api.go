@@ -37,10 +37,15 @@ type RowPresentation struct {
 	Trailer    bool   `json:"trailer,omitempty"`
 	// HideWatched is applied by the server; apps that rebuild a row's items
 	// themselves apply it too.
-	HideWatched bool `json:"hideWatched,omitempty"`
+	HideWatched      bool `json:"hideWatched,omitempty"`
+	HideEpisodeCount bool `json:"hideEpisodeCount,omitempty"`
 	// Surface marks a plugin surface row: a stub the app draws from the
 	// plugin's document (Vela only). Ether never sees its titles.
 	Surface *RowSurface `json:"surface,omitempty"`
+}
+
+func (p RowPresentation) HidesEpisodeCount(kind MediaType) bool {
+	return p.HideEpisodeCount && (kind == TypeShow || kind == TypeSeason)
 }
 
 // RowSurface identifies a plugin surface row (plugin screens §3b).

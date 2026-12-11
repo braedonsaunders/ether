@@ -32,8 +32,8 @@ type databaseHealth struct {
 	Outboxes []store.OutboxStatus `json:"outboxes,omitempty"`
 	// Message is a one-line summary for the owner.
 	Message string `json:"message,omitempty"`
-	// Integrity is the last check of a SQLite database for damage (at
-	// start and in daily maintenance); absent until the first one ran.
+	// Integrity is the last SQLite check for damage in this process.
+	// Checks run during maintenance, on demand, or after a restore.
 	Integrity *store.Integrity    `json:"integrity,omitempty"`
 	SQLite    *store.SQLiteHealth `json:"sqlite,omitempty"`
 }

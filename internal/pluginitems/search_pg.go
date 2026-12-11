@@ -47,13 +47,25 @@ func (s *Service) searchPostgres(ctx context.Context, q SearchQuery, tokens []st
 	if err := s.appendVisibilityForViewer(ctx, &where, &args, q.LibraryID, q.Policy, q.Hidden, viewerID); err != nil {
 		return BrowsePage{}, err
 	}
+	if err := s.appendVisibilityForViewer(ctx, &where, &args, q.LibraryID, q.ScopePolicy, false, viewerID); err != nil {
+		return BrowsePage{}, err
+	}
 	if err := s.appendVisibilityForViewer(ctx, &where, &args, q.LibraryID, q.TabPolicy, false, viewerID); err != nil {
 		return BrowsePage{}, err
 	}
 
+	from := "plugin_items i"
+	matchArg := 1
+	if q.MemberRefs != nil {
+		refs, raw := memberRefSource(true, q.MemberRefs)
+		from = "(" + refs + ") r CROSS JOIN LATERAL (SELECT * FROM plugin_items WHERE item_ref=r.item_ref LIMIT 1) i"
+		args = append([]any{raw}, args...)
+		matchArg++
+	}
+
 	exactTitle, exactSort, prefixTitle, prefixSort := searchTitleTierArgs(q.Query)
 	querySQL := `SELECT ` + prefixedItemCols("i.") + `
-FROM plugin_items i
+FROM ` + from + `
 WHERE ` + where.String() + `
 ORDER BY
 	CASE
@@ -75,7 +87,7 @@ LIMIT ?`
 	if len(tokens) > 1 {
 		titleMatch = buildPostgresTitleTSQuery(tokens)
 	}
-	items, err := s.searchItemWindow(ctx, querySQL, qArgs, 1, titleMatch, limit)
+	items, err := s.searchItemWindow(ctx, querySQL, qArgs, matchArg, titleMatch, limit)
 	if err != nil {
 		return BrowsePage{}, err
 	}
@@ -85,10 +97,10 @@ LIMIT ?`
 	}
 
 	total, totalExact, err := s.resolveSearchTotal(ctx, q,
-		`SELECT COUNT(*) FROM plugin_items i WHERE `+where.String(),
+		`SELECT COUNT(*) FROM `+from+` WHERE `+where.String(),
 		where.String(), args, hasMore, len(items))
 	if err != nil {
 		return BrowsePage{}, err
 	}
-	return BrowsePage{Items: items, Total: total, TotalExact: totalExact}, nil
+	return BrowsePage{Items: items, Total: total, TotalExact: totalExact && q.CollectionID == 0}, nil
 }

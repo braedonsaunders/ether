@@ -1,7 +1,8 @@
+import { ConsoleAvatar } from "../../components/ConsoleImage";
 import { SubtabNav } from "../../components/layout";
 import { Drawer } from "../../components/Drawer";
 import { DashboardPanel } from "@braedonsaunders/appkit-dashboard/primitives";
-import { Avatar, Badge, Button, EmptyState, Slider, toast, cn } from "@braedonsaunders/appkit-ui";
+import { Badge, Button, EmptyState, Slider, toast, cn } from "@braedonsaunders/appkit-ui";
 import {
   Brain,
   CalendarRange,
@@ -711,7 +712,7 @@ export function TasteView({
                     .slice(0, 8)
                     .map((p) => (
                       <li key={p.id} className="flex items-center gap-3">
-                        <Avatar src={p.image} name={p.name} size={30} />
+                        <ConsoleAvatar src={p.image} name={p.name} size={30} />
                         <span className="min-w-0 flex-1">
                           <span className="block truncate text-sm text-fg">{p.name}</span>
                           <span className="block text-xs text-fg-muted">{p.role}</span>
@@ -798,11 +799,7 @@ export function TasteView({
             {t("“Not into it” hides it from recommendations. “Loves it” pushes it higher.")}
           </p>
           {overrides.length === 0 ? (
-            <EmptyState
-              title={t("No corrections")}
-              description={t("Add one below, or use a genre tag.")}
-              className="mb-4 py-6"
-            />
+            <EmptyState title={t("No corrections")} className="mb-4 py-6" />
           ) : (
             <ul className="mb-4 space-y-2">
               {overrides.map((o) => (

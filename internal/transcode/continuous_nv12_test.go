@@ -133,9 +133,10 @@ func TestContinuousNV12DecoderAndEncoderArgs(t *testing.T) {
 	}
 
 	// Decoder emits -pix_fmt nv12 when format is nv12, and -pix_fmt yuv420p otherwise.
-	mQSV := Manager{hw: core.HWAccel{Name: AccelQSV, Device: DefaultVAAPIDevice, Encoders: []string{"h264_qsv"}}, feat: feat}
+	qsvHW := core.HWAccel{Name: AccelQSV, Device: DefaultVAAPIDevice, Encoders: []string{"h264_qsv"}}
+	mQSV := (&Manager{}).setTestState(hardwareState{hw: qsvHW, feat: feat})
 	req := DecoderRequest{Live: true, InputURL: u.String(), InputFormat: "mpegts", Format: nv12Fmt, InputVideo: &core.StreamInfo{Codec: "h264", Width: 1920, Height: 1080}}
-	graph := liveHardwareGraph(mQSV.hw, feat, req, AccelQSV)
+	graph := liveHardwareGraph(qsvHW, feat, req, AccelQSV)
 	decArgs := strings.Join(mQSV.continuousDecoderArgs(req, u, graph, "tcp://127.0.0.1:19001", "tcp://127.0.0.1:19002"), " ")
 	if !strings.Contains(decArgs, "hwdownload,format=nv12") || !strings.Contains(decArgs, "-pix_fmt nv12 -c:v rawvideo") {
 		t.Fatalf("NV12 live QSV decoder args wrong: %s", decArgs)
@@ -239,7 +240,7 @@ func TestContinuousNV12DecoderAndEncoderArgs(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			m := &Manager{hw: tc.accel, feat: feat}
+			m := (&Manager{}).setTestState(hardwareState{hw: tc.accel, feat: feat})
 			args := m.continuousEncodeArgsAt(EncoderRequest{
 				Source:          tc.source,
 				Decision:        core.Decision{VideoCodec: "h264", AudioCodec: "aac", MaxHeight: tc.maxHeight, BitrateKbps: 6000},

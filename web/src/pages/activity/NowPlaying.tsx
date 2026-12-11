@@ -25,6 +25,7 @@ import { t, tn } from "../../i18n";
 import { formatNumber } from "../../lib/format";
 import {
   channelLabel,
+  playbackOriginLabel,
   decisionLabel,
   isPausedSession,
   isPlayingSession,
@@ -35,7 +36,7 @@ import type { AsyncState } from "../../lib/hooks";
 import { qualityFallback } from "../../lib/quality-fallback";
 import { useLiveSessionProgress } from "../../lib/sessions";
 import { useTitle } from "../../lib/titles";
-import { networkReasonLabel } from "./types";
+import { decisionReasonLabel, networkReasonLabel } from "./types";
 import { LiveProvider } from "./LiveProvider";
 import { clockOf, Flow, PlayDrawer, progressLabel, usePlayParam } from "./PlayDrawer";
 
@@ -98,6 +99,7 @@ function StreamCard({
   const title = useTitle(s.ratingKey ? String(s.ratingKey) : s.key || undefined);
   const converting = isTranscoding(s);
   const networkReason = networkReasonLabel(s.networkReason);
+  const decisionReason = s.decision === "directplay" ? "" : decisionReasonLabel(s.decisionReason);
   const elapsed = s.progress !== null && s.durationMs ? s.progress * s.durationMs : null;
   const displayTitle = title?.title || s.title;
   const subtitle =
@@ -256,14 +258,14 @@ function StreamCard({
           ) : null}
         </Fact>
         <Fact label={t("Subtitles")}>{s.subtitle || null}</Fact>
-        <Fact label={t("Source")}>{s.origin || null}</Fact>
+        <Fact label={t("Source")}>{playbackOriginLabel(s.origin) || null}</Fact>
         <Fact label={t("App")}>{s.protocol}</Fact>
       </dl>
       <ClusterDetails s={s} />
-      {converting && s.decisionReason ? (
+      {decisionReason ? (
         <p className="border-t border-border px-4 py-2.5 text-xs text-fg-muted">
           <Cpu size={12} className="mr-1.5 inline text-warning" aria-hidden />
-          {s.decisionReason}
+          {decisionReason}
         </p>
       ) : null}
       {s.release ? (
@@ -294,6 +296,7 @@ function StreamRow({
   const title = useTitle(s.ratingKey ? String(s.ratingKey) : s.key || undefined);
   const converting = isTranscoding(s);
   const networkReason = networkReasonLabel(s.networkReason);
+  const decisionReason = s.decision === "directplay" ? "" : decisionReasonLabel(s.decisionReason);
   const elapsed = s.progress !== null && s.durationMs ? s.progress * s.durationMs : null;
   const displayTitle = title?.title || s.title;
   const subtitle =
@@ -369,6 +372,7 @@ function StreamRow({
           {s.qualityFallback ? (
             <p className="truncate text-xs text-fg-muted">{qualityFallback(s.qualityFallback)}</p>
           ) : null}
+          {decisionReason ? <p className="text-xs text-fg-muted">{decisionReason}</p> : null}
           {s.release ? (
             <p className="truncate font-mono text-[11px] text-fg-subtle" title={s.release}>
               {s.release}
@@ -417,7 +421,7 @@ function StreamRow({
             <span className="font-medium tabular-nums text-fg">
               {mbpsOf((s.bitrateKbps ?? 0) * 1000)}
             </span>
-            {s.origin ? ` · ${s.origin}` : ""}
+            {s.origin ? ` · ${playbackOriginLabel(s.origin)}` : ""}
           </p>
           {s.bitrateCapSource === "upload_budget" && s.bitrateCapKbps ? (
             <p className="truncate text-info">{configuredUploadBudgetLabel(s.bitrateCapKbps)}</p>
@@ -648,11 +652,7 @@ export function NowPlaying({
       ) : streams.length ? (
         <p>{t("No streams match this protocol.")}</p>
       ) : (
-        <EmptyState
-          icon={<Radio />}
-          title={t("Nothing is playing")}
-          description={t("Streams appear here as soon as a viewer presses play.")}
-        />
+        <EmptyState icon={<Radio />} title={t("Nothing is playing")} />
       )}
       {drawer}
     </>

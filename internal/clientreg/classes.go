@@ -192,6 +192,17 @@ func DeviceTypeMatches(have, want string) bool {
 // "<protocol>:<name>".
 func AppID(a App) string { return a.Protocol + ":" + a.Name }
 
+// InfuseJellyfin identifies the products Firecore documents for Jellyfin,
+// including the recorded conformance client.
+func InfuseJellyfin(product string) bool {
+	switch strings.ToLower(strings.TrimSpace(product)) {
+	case "infuse", "infuse-direct", "infuse-library", "infuse-download", "infuse-jellyfin":
+		return true
+	default:
+		return false
+	}
+}
+
 // AppFor is the registry app a client is, by protocol and product, or ""
 // when the registry does not list it.
 func AppFor(protocol string, id Identity) string {

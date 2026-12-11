@@ -4,16 +4,21 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/base64"
+	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"github.com/braedonsaunders/ether/internal/plugins/pkgdigest"
 	"github.com/braedonsaunders/ether/internal/stremio"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -58,6 +63,7 @@ type Preview struct {
 	// Icon is a browser-loadable URL or rasterized PNG data URI for preview.
 	Icon                 string   `json:"icon,omitempty"`
 	PermissionLines      []string `json:"permissions"`
+	ReviewFingerprint    string   `json:"reviewFingerprint"`
 	NeedsViewers         bool     `json:"needsViewers"`
 	NeedsFolders         bool     `json:"needsFolders"`
 	NeedsOperatorHosts   bool     `json:"needsOperatorHosts,omitempty"`
@@ -73,6 +79,26 @@ type Preview struct {
 	manifestRaw          json.RawMessage
 	resolvedSettings     json.RawMessage
 	resolvedStrings      map[string]map[string]string
+}
+
+// InstallReviewMessage tells an owner how to recover from a changed preview.
+const InstallReviewMessage = "Review this plugin again before installing it."
+
+// PackageDigest covers the loaded manifest and files used by Install.
+func (p *Preview) PackageDigest() string {
+	h := sha256.New()
+	write := func(data []byte) {
+		var size [8]byte
+		binary.BigEndian.PutUint64(size[:], uint64(len(data)))
+		h.Write(size[:])
+		h.Write(data)
+	}
+	write(p.manifestRaw)
+	for _, name := range slices.Sorted(maps.Keys(p.files)) {
+		write([]byte(name))
+		write(p.files[name])
+	}
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 // IsGitHubURL classifies a github.com repo URL.
@@ -666,6 +692,17 @@ func (m *Manager) PreviewInstall(ctx context.Context, src Source) (*Preview, err
 		p.InstalledVersion = cur.Version
 		p.AddedPermissions = m.permissionDiff(cur.Manifest, man)
 	}
+	review, err := json.Marshal(struct {
+		Package, Kind, URL                    string
+		Permissions, LocalHosts, PendingHosts []string
+		AddedPermissions                      []string
+		LAN, Verified                         bool
+	}{p.PackageDigest(), src.Kind, src.URL, p.PermissionLines, p.LocalHosts, p.PendingOperatorHosts,
+		p.AddedPermissions, src.LAN, p.Verified})
+	if err != nil {
+		return nil, err
+	}
+	p.ReviewFingerprint = digestOf(review)
 	return p, nil
 }
 
@@ -1452,10 +1489,10 @@ func (s *storage) applySettings(rec Record, row *settingsRow, incoming map[strin
 // (secrets sealed per plugin; a "Saved" value keeps the stored secret),
 // then calls the plugin's /ether/configure and surfaces its field errors.
 func (m *Manager) Configure(ctx context.Context, id string, incoming map[string]any) (map[string]string, error) {
-	return m.configure(ctx, id, incoming, false)
+	return m.configure(ctx, id, incoming, false, "")
 }
 
-func (m *Manager) configure(ctx context.Context, id string, incoming map[string]any, integrationPatch bool) (map[string]string, error) {
+func (m *Manager) configure(ctx context.Context, id string, incoming map[string]any, integrationPatch bool, setupStep string) (map[string]string, error) {
 	lock := m.notificationLock(id)
 	lock.Lock()
 	defer lock.Unlock()
@@ -1467,6 +1504,14 @@ func (m *Manager) configure(ctx context.Context, id string, incoming map[string]
 	if err != nil {
 		return nil, err
 	}
+	var setupFields []string
+	if setupStep != "" {
+		step, ok := setupStepOf(r, setupStep)
+		if !ok {
+			return nil, ErrNotFound
+		}
+		setupFields = step.Fields
+	}
 	owned := integrationFields(r.Manifest)
 	if integrationPatch {
 		for key, value := range row.Settings {
@@ -1476,6 +1521,11 @@ func (m *Manager) configure(ctx context.Context, id string, incoming map[string]
 		}
 	} else {
 		for key := range owned {
+			if _, supplied := incoming[key]; supplied && slices.Contains(setupFields, key) {
+				if _, env := contentEnvironment(r.Manifest, key); env == "" {
+					continue
+				}
+			}
 			delete(incoming, key)
 			if value, exists := row.Settings[key]; exists {
 				incoming[key] = value
@@ -1503,6 +1553,7 @@ func (m *Manager) configure(ctx context.Context, id string, incoming map[string]
 	if err := m.store.putSettings(ctx, id, row); err != nil {
 		return nil, err
 	}
+	m.forgetSeasons(id)
 	for k := range row.Secrets {
 		_ = m.store.deleteDerivedSecret(ctx, id, k)
 	}
@@ -1543,6 +1594,10 @@ func (m *Manager) configure(ctx context.Context, id string, incoming map[string]
 	if len(resolved) == 0 && r.Manifest.HasCapability(CapDebridProvider) {
 		m.syncDescriptors(ctx, r)
 	}
+	if len(resolved) == 0 && r.Manifest.Ether != nil && r.Manifest.Ether.Contributes.Seasons != nil {
+		m.forgetSeasons(id)
+		m.broadcast(ctx)
+	}
 	return resolved, nil
 }
 
@@ -1562,8 +1617,20 @@ func validateSettingsValues(schema json.RawMessage, values map[string]any) error
 						f = append(f, FieldError{"/" + name, "is required"})
 					}
 				}
+				if v, ok := values[name]; ok && v != nil {
+					if kind == "rows" {
+						f = append(f, validateRowsSetting("/"+name, t["columns"], v)...)
+					} else if msg := settingValueProblem(kind, v); msg != "" {
+						f = append(f, FieldError{"/" + name, msg})
+					}
+				}
 			}
-			for _, v := range t {
+			for k, v := range t {
+				// A rows field's columns describe each row, not top-level
+				// settings.
+				if k == "columns" {
+					continue
+				}
 				walk(v)
 			}
 		case []any:
@@ -1580,6 +1647,120 @@ func validateSettingsValues(schema json.RawMessage, values map[string]any) error
 		return &ValidationError{f}
 	}
 	return nil
+}
+
+// maxTextareaBytes bounds one textarea value; maxRows bounds a rows field.
+const (
+	maxTextareaBytes = 64 << 10
+	maxRows          = 200
+)
+
+// settingValueProblem checks the shape of the value kinds whose structure
+// the console does not already enforce.
+func settingValueProblem(kind string, v any) string {
+	switch kind {
+	case "textarea":
+		s, ok := v.(string)
+		if !ok {
+			return "must be text"
+		}
+		if len(s) > maxTextareaBytes {
+			return "is longer than 64 KB"
+		}
+	case "color":
+		s, ok := v.(string)
+		if !ok || (s != "" && !validHexColor(s)) {
+			return "must be a colour like #e3424f"
+		}
+	case "bool":
+		if _, ok := v.(bool); !ok {
+			return "must be true or false"
+		}
+	case "number":
+		switch v.(type) {
+		case float64, int, int64, json.Number:
+		default:
+			return "must be a number"
+		}
+	case "url":
+		s, ok := v.(string)
+		if !ok || (s != "" && !strings.HasPrefix(s, "http://") && !strings.HasPrefix(s, "https://")) {
+			return "must be an http or https URL"
+		}
+	case "text", "language":
+		s, ok := v.(string)
+		if !ok {
+			return "must be text"
+		}
+		if len(s) > maxTextareaBytes {
+			return "is longer than 64 KB"
+		}
+	case "rows":
+		rows, ok := v.([]any)
+		if !ok {
+			return "must be a list of rows"
+		}
+		if len(rows) > maxRows {
+			return "has too many rows"
+		}
+		for _, r := range rows {
+			if _, ok := r.(map[string]any); !ok {
+				return "must be a list of rows"
+			}
+		}
+	}
+	return ""
+}
+
+func validateRowsSetting(ptr string, rawCols, v any) []FieldError {
+	if msg := settingValueProblem("rows", v); msg != "" {
+		return []FieldError{{ptr, msg}}
+	}
+	rows, _ := v.([]any)
+	cols, _ := rawCols.([]any)
+	if len(cols) == 0 {
+		return nil
+	}
+	var errs []FieldError
+	for i, rawRow := range rows {
+		row, _ := rawRow.(map[string]any)
+		for _, rawCol := range cols {
+			col, ok := rawCol.(map[string]any)
+			if !ok {
+				continue
+			}
+			colName, hasName := firstString(col, "key", "name", "id", "field")
+			colKind, _ := col["kind"].(string)
+			if !hasName || colKind == "" {
+				continue
+			}
+			colPtr := fmt.Sprintf("%s/%d/%s", ptr, i, colName)
+			val, exists := row[colName]
+			if req, _ := col["required"].(bool); req && (!exists || val == nil || val == "") {
+				errs = append(errs, FieldError{colPtr, "is required"})
+				continue
+			}
+			if !exists || val == nil {
+				continue
+			}
+			if msg := settingValueProblem(colKind, val); msg != "" {
+				errs = append(errs, FieldError{colPtr, msg})
+			}
+		}
+	}
+	return errs
+}
+
+func validHexColor(s string) bool {
+	if len(s) != 7 || s[0] != '#' {
+		return false
+	}
+	for _, c := range s[1:] {
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F') {
+			return false
+		}
+	}
+	return true
 }
 
 // TestResult is the plugin's /ether/test answer.

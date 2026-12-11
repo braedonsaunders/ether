@@ -7,7 +7,7 @@ import type { Descriptor } from "../lib/extend";
 
 const destinations = () =>
   destinationsFrom(consoleDescriptors.filter((d) => d.kind === "page") as Descriptor<PageMeta>[]);
-import type { ClusterStatus } from "../lib/types";
+import type { ClusterControl, ClusterStatus } from "../lib/types";
 import {
   CLUSTER_POLL_MS,
   clusterWarnings,
@@ -123,21 +123,45 @@ describe("Server › Cluster", () => {
   });
 
   it("submits remote weight with boot/version and never calls pending applied", async () => {
-    const { fake } = renderApp("/cluster", { cluster: true });
-    fireEvent.click(await screen.findByRole("tab", { name: "Nodes" }, WAIT));
-    fireEvent.click(await screen.findByRole("button", { name: "Manage this node" }, WAIT));
-    const drawer = await screen.findByRole("dialog", { name: "Manage" });
-    await waitFor(() => expect(within(drawer).getByLabelText("Node weight")).toBeEnabled());
-    fireEvent.change(within(drawer).getByLabelText("Node weight"), { target: { value: "3" } });
-    fireEvent.click(within(drawer).getByRole("button", { name: "Save weight" }));
-    await within(drawer).findByText("Pending");
-    expect(calls(fake, "POST", "/cluster/nodes/n-den/control")[0]!.body).toMatchObject({
-      boot: "boot-n-den",
-      expectedVersion: 0,
-      patch: { weight: 3 },
+    const controlPath = "/cluster/nodes/n-attic/control";
+    const { fake } = renderApp("/cluster", { cluster: true }, (fake) => {
+      const fetch = fake.fetch;
+      let pending: ClusterControl | undefined;
+      fake.fetch = async (input, init) => {
+        if (new URL(String(input), "http://localhost").pathname.endsWith(controlPath)) {
+          if (init?.method === "POST") {
+            const response = await fetch(input, init);
+            if (response.ok) pending = (await response.clone().json()) as ClusterControl;
+            return response;
+          }
+          // Keep the remote node's reply pending until the assertions complete.
+          if (pending) return Response.json({ ...pending, updatedAt: new Date().toISOString() });
+        }
+        return fetch(input, init);
+      };
     });
-    expect(within(drawer).getByRole("button", { name: "Save weight" })).toBeDisabled();
-    expect(within(drawer).getByRole("button", { name: "Pause new streams" })).toBeDisabled();
+    fireEvent.click(await screen.findByRole("tab", { name: "Nodes" }, WAIT));
+    const attic = await screen.findByRole("row", { name: /attic/ }, WAIT);
+    fireEvent.click(within(attic).getByRole("button", { name: "Manage" }));
+    const drawer = within(await screen.findByRole("dialog", { name: "Manage" }, WAIT));
+    const weight = await drawer.findByLabelText("Node weight", {}, WAIT);
+    await waitFor(() => expect(weight).toBeEnabled(), WAIT);
+    fireEvent.change(weight, { target: { value: "3" } });
+    const save = await drawer.findByRole("button", { name: "Save" }, WAIT);
+    await waitFor(() => expect(save).toBeEnabled(), WAIT);
+    fireEvent.click(save);
+    expect(await drawer.findByRole("button", { name: "Done" }, WAIT)).toBeEnabled();
+    expect(await drawer.findByText("Pending", {}, WAIT)).toBeVisible();
+    expect(calls(fake, "POST", controlPath)).toMatchObject([
+      {
+        body: {
+          boot: "boot-n-attic",
+          expectedVersion: 0,
+          patch: { weight: 3 },
+        },
+      },
+    ]);
+    expect(drawer.getByRole("button", { name: "Resume new streams" })).toBeDisabled();
   });
 
   it("lists every node with its role, health, load and capabilities", async () => {
@@ -538,14 +562,13 @@ describe("cluster helpers", () => {
 });
 
 describe("Cluster details elsewhere", () => {
-  it("edits node weight on General only on a cluster node", async () => {
-    const { fake } = renderApp("/server", { cluster: true });
-    fireEvent.click(
-      await screen.findByRole("button", { name: "More options: This computer" }, WAIT),
-    );
-    const weight = await screen.findByLabelText("Node weight", {}, WAIT);
+  it("edits the local weight from the cluster node drawer", async () => {
+    const { fake } = renderApp("/cluster?tab=nodes", { cluster: true });
+    fireEvent.click(await screen.findByRole("button", { name: "Manage this node" }, WAIT));
+    const drawer = await screen.findByRole("dialog", { name: "Manage" });
+    const weight = await within(drawer).findByLabelText("Node weight", {}, WAIT);
     fireEvent.change(weight, { target: { value: "3" } });
-    fireEvent.click(screen.getByRole("button", { name: /Save changes/ }));
+    fireEvent.click(within(drawer).getByRole("button", { name: "Save" }));
     await waitFor(() => expect(calls(fake, "PUT", "/config/server")).toHaveLength(1), WAIT);
     expect(calls(fake, "PUT", "/config/server")[0]!.body).toMatchObject({ clusterWeight: 3 });
   });

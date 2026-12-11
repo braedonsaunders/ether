@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -254,6 +255,23 @@ var accelCandidates = []accelCandidate{
 	{name: AccelAMF, h264: "h264_amf", hevc: "hevc_amf", av1: "av1_amf", platform: []string{"windows"}},
 }
 
+func accelDisplayName(mode string) string {
+	switch mode {
+	case AccelVideoToolbox:
+		return "Apple VideoToolbox"
+	case AccelNVENC:
+		return "NVIDIA NVENC"
+	case AccelQSV:
+		return "Intel Quick Sync"
+	case AccelVAAPI:
+		return "VA-API"
+	case AccelAMF:
+		return "AMD AMF"
+	default:
+		return mode
+	}
+}
+
 // testEncodeArgs is a 1-frame lavfi encode that proves an encoder works on
 // this machine (drivers present, device usable).
 func testEncodeArgs(accel, encoder string) []string {
@@ -322,10 +340,14 @@ func (d hwDetector) testEncode(ctx context.Context, accel, encoder string) error
 }
 
 func (d hwDetector) testRun(ctx context.Context, args []string) error {
+	return d.testRunWithOutput(ctx, args, nil)
+}
+
+func (d hwDetector) testRunWithOutput(ctx context.Context, args []string, stdout io.Writer) error {
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	var stderr bytes.Buffer
-	err := d.runner.Run(ctx, Command{Path: d.ffmpeg, Args: args, Stderr: d.vaapiVulkan.watch(args, &stderr), Background: d.background, hardwareProbe: true})
+	err := d.runner.Run(ctx, Command{Path: d.ffmpeg, Args: args, Stdout: stdout, Stderr: d.vaapiVulkan.watch(args, &stderr), Background: d.background, hardwareProbe: true})
 	if err != nil {
 		msg := strings.TrimSpace(stderr.String())
 		if len(msg) > 300 {
@@ -365,6 +387,11 @@ func (d hwDetector) probeVAAPIRCModes(ctx context.Context, encoder, device strin
 // "none", or an explicit name). It always succeeds; the CPU fallback is
 // AccelNone.
 func (d hwDetector) detect(ctx context.Context, mode, vaapiDevice string, f features) core.HWAccel {
+	hw, _ := d.detectWithReason(ctx, mode, vaapiDevice, f)
+	return hw
+}
+
+func (d hwDetector) detectWithReason(ctx context.Context, mode, vaapiDevice string, f features) (core.HWAccel, string) {
 	cpu := core.HWAccel{Name: AccelNone}
 	for _, e := range []string{"libx264", "libx265"} {
 		if f.hasEncoder(e) {
@@ -377,7 +404,7 @@ func (d hwDetector) detect(ctx context.Context, mode, vaapiDevice string, f feat
 	}
 	if mode == AccelNone || mode == "cpu" || mode == "software" {
 		d.log.Info("hardware acceleration disabled by config")
-		return cpu
+		return cpu, "Hardware acceleration is turned off in settings."
 	}
 	devices := []string{vaapiDevice}
 	if vaapiDevice == "" {
@@ -394,6 +421,17 @@ func (d hwDetector) detect(ctx context.Context, mode, vaapiDevice string, f feat
 	if vendor == nil {
 		vendor = GPUVendor
 	}
+	var (
+		qsvUnsupportedErr    error
+		qsvUnsupportedDevice string
+		vaapiProbed          bool
+		failedQSVDevices     []string
+		missingEncoder       string
+		missingDevice        string
+		missingIntelDevice   bool
+		probedCandidate      string
+		matchedCandidate     bool
+	)
 	for _, c := range accelCandidates {
 		if mode == "auto" && !contains(c.platform, d.goos) {
 			continue
@@ -401,50 +439,124 @@ func (d hwDetector) detect(ctx context.Context, mode, vaapiDevice string, f feat
 		if mode != "auto" && mode != c.name {
 			continue
 		}
+		matchedCandidate = true
 		if !f.hasEncoder(c.h264) {
 			if mode != "auto" {
 				d.log.Warn("configured hardware encoder not in this ffmpeg build; using CPU", "hwaccel", c.name, "encoder", c.h264)
+				missingEncoder = c.name
 			}
 			continue
 		}
 		if c.name == AccelQSV {
 			if d.goos != "linux" {
-				if hw := d.detectQSV(ctx, "", f); len(hw.Encoders) > 0 {
-					return hw
+				probedCandidate = c.name
+				hw, unsupportedErr := d.detectQSVDevice(ctx, "", f)
+				if len(hw.Encoders) > 0 {
+					return hw, ""
+				}
+				if unsupportedErr != nil && qsvUnsupportedErr == nil {
+					qsvUnsupportedErr = unsupportedErr
 				}
 				continue
 			}
+			if len(devices) == 0 {
+				if mode == AccelQSV {
+					missingDevice = "/dev/dri"
+				}
+				continue
+			}
+			sawExisting := false
+			sawIntel := false
 			for _, node := range devices {
-				if vendor(node) != "intel" {
+				exists := d.statDevice == nil || d.statDevice(node)
+				v := vendor(node)
+				if v != "intel" && !(mode == AccelQSV && v == "" && exists) {
+					if exists {
+						sawExisting = true
+					} else if mode == AccelQSV && vaapiDevice != "" {
+						missingDevice = node
+					}
 					continue
 				}
-				if hw := d.detectQSV(ctx, node, f); len(hw.Encoders) > 0 {
-					return hw
+				sawIntel = true
+				probedCandidate = c.name
+				hw, unsupportedErr := d.detectQSVDevice(ctx, node, f)
+				if len(hw.Encoders) > 0 {
+					return hw, ""
+				}
+				if exists {
+					sawExisting = true
+				} else if mode == AccelQSV && vaapiDevice != "" {
+					missingDevice = node
+				}
+				if !contains(failedQSVDevices, node) {
+					failedQSVDevices = append(failedQSVDevices, node)
+				}
+				if unsupportedErr != nil && qsvUnsupportedErr == nil {
+					qsvUnsupportedErr, qsvUnsupportedDevice = unsupportedErr, node
+				}
+			}
+			if mode == AccelQSV {
+				if !sawExisting && missingDevice == "" {
+					missingDevice = "/dev/dri"
+				} else if sawExisting && !sawIntel {
+					missingIntelDevice = true
 				}
 			}
 			continue
 		}
 		if c.name == AccelVAAPI {
-			for _, node := range devices {
+			if d.goos == "linux" && len(devices) == 0 {
+				if mode == AccelVAAPI {
+					missingDevice = "/dev/dri"
+				}
+				continue
+			}
+			vaapiNodes := devices
+			if len(failedQSVDevices) > 0 {
+				vaapiNodes = make([]string, 0, len(devices))
+				vaapiNodes = append(vaapiNodes, failedQSVDevices...)
+				for _, node := range devices {
+					if !contains(vaapiNodes, node) {
+						vaapiNodes = append(vaapiNodes, node)
+					}
+				}
+			}
+			sawExisting := false
+			for _, node := range vaapiNodes {
 				if d.statDevice != nil && !d.statDevice(node) {
+					if mode == AccelVAAPI && vaapiDevice != "" {
+						missingDevice = node
+					}
 					continue
 				}
+				sawExisting = true
+				probedCandidate = c.name
+				vaapiProbed = true
 				if hw := d.detectVAAPI(ctx, node, c, f); len(hw.Encoders) > 0 {
+					if qsvUnsupportedErr != nil {
+						d.log.Warn(qsvSessionUnsupportedReason, "device", qsvUnsupportedDevice, "err", qsvUnsupportedErr)
+					}
 					d.log.Info("hardware encoder detected", "hwaccel", hw.Name, "encoders", hw.Encoders, "device", hw.Device, "gpuScale", !hw.NoGPUScale)
-					return hw
+					return hw, ""
 				}
+			}
+			if mode == AccelVAAPI && !sawExisting && missingDevice == "" {
+				missingDevice = "/dev/dri"
 			}
 			continue
 		}
 		if c.name == AccelAMF {
+			probedCandidate = c.name
 			if hw := d.detectAMF(ctx, c, f); len(hw.Encoders) > 0 {
 				d.log.Info("hardware encoder detected", "hwaccel", hw.Name, "encoders", hw.Encoders,
 					"gpuScale", hw.AMFScale != "", "gpuDeinterlace", hw.AMFDeinterlace != "",
 					"gpuToneMap", hw.AMFToneMap != "", "gpuOverlay", hw.AMFOverlay != "")
-				return hw
+				return hw, ""
 			}
 			continue
 		}
+		probedCandidate = c.name
 		if err := d.testEncode(ctx, c.name, c.h264); err != nil {
 			d.log.Info("hardware encoder test failed", "hwaccel", c.name, "encoder", c.h264, "err", err)
 			continue
@@ -463,14 +575,40 @@ func (d hwDetector) detect(ctx context.Context, mode, vaapiDevice string, f feat
 			}
 		}
 		d.log.Info("hardware encoder detected", "hwaccel", hw.Name, "encoders", hw.Encoders, "device", hw.Device, "gpuScale", !hw.NoGPUScale)
-		return hw
+		return hw, ""
+	}
+	if qsvUnsupportedErr != nil {
+		d.log.Warn(qsvSessionUnsupportedReason, "device", qsvUnsupportedDevice, "err", qsvUnsupportedErr)
 	}
 	if mode != "auto" {
 		d.log.Warn("configured hardware acceleration unavailable; using CPU", "hwaccel", mode)
 	} else {
 		d.log.Info("no hardware encoder found; using CPU", "encoders", cpu.Encoders)
 	}
-	return cpu
+	var reason string
+	switch {
+	case qsvUnsupportedErr != nil && mode == "auto" && vaapiProbed:
+		reason = qsvSessionUnsupportedAutoReason
+	case qsvUnsupportedErr != nil:
+		reason = qsvSessionUnsupportedReason
+	case mode != "auto" && !matchedCandidate:
+		reason = fmt.Sprintf("Unknown hardware acceleration setting %q; video conversion uses the CPU.", mode)
+	case missingEncoder != "":
+		reason = fmt.Sprintf("%s is not included in this FFmpeg build, so video conversion uses the CPU.", accelDisplayName(missingEncoder))
+	case missingDevice == "/dev/dri":
+		reason = "No graphics device was found under /dev/dri, so video conversion uses the CPU."
+	case missingDevice != "":
+		reason = fmt.Sprintf("Graphics device %s was not found, so video conversion uses the CPU.", missingDevice)
+	case missingIntelDevice:
+		reason = "No Intel graphics device was found for Quick Sync, so video conversion uses the CPU."
+	case mode != "auto" && probedCandidate != "":
+		reason = fmt.Sprintf("%s could not start on this machine, so video conversion uses the CPU.", accelDisplayName(probedCandidate))
+	case mode != "auto":
+		reason = fmt.Sprintf("%s is unavailable on this machine, so video conversion uses the CPU.", accelDisplayName(mode))
+	default:
+		reason = "No compatible graphics hardware was detected, so video conversion uses the CPU."
+	}
+	return cpu, reason
 }
 
 const vaapiMain10 = "hevc_vaapi/main10"
@@ -504,7 +642,9 @@ func (d hwDetector) detectVAAPI(ctx context.Context, device string, c accelCandi
 			if quality != "QVBR" || bitrate != "VBR" {
 				recordRC(c.hevc, quality, bitrate)
 			}
-			if quality, bitrate := d.probeVAAPIRCModes(ctx, c.hevc, device, true); quality != "" {
+			if amdVAAPIMain10Unsafe(device) {
+				d.log.Info("Using software for 10-bit HEVC encoding on this AMD graphics processor", "device", device)
+			} else if quality, bitrate := d.probeVAAPIRCModes(ctx, c.hevc, device, true); quality != "" {
 				recordRC(vaapiMain10, quality, bitrate)
 				if !hw.NoGPUScale {
 					hw.VAAPIMain10Scale = d.testRun(ctx, vaapiRCProbeArgs(c.hevc, device, bitrate, true, true)) == nil

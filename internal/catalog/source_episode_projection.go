@@ -233,26 +233,42 @@ func (c *Catalog) ProjectEpisodeTitles(ctx context.Context, titles []core.Title)
 			values += "(CAST(? AS BIGINT),CAST(? AS TEXT),CAST(? AS TEXT))"
 			args = append(args, k, t.EpisodeOrder.Source, t.EpisodeOrder.Kind)
 		}
-		rows, err := c.db.QueryContext(ctx, `WITH chosen(key,provider,order_kind) AS (VALUES `+values+`)
+		rows, err := c.db.QueryContext(ctx, `WITH chosen(key,provider,order_kind) AS (VALUES `+values+`),
+ order_shows AS (
+  SELECT DISTINCT e.show_key,x.provider,x.order_kind FROM chosen x JOIN catalog_order_episodes e ON e.episode_key=x.key AND e.provider=x.provider AND e.order_kind=x.order_kind
+  UNION
+  SELECT DISTINCT e.show_key,o.provider,o.order_kind FROM chosen o JOIN catalog_titles e ON e.key=o.key WHERE o.provider<>'tmdb' AND e.type='episode' AND e.show_key<>0
+ ),
+ order_totals AS (
+  SELECT o.show_key,o.provider,o.order_kind,
+  CASE WHEN EXISTS (SELECT 1 FROM catalog_order_seasons os WHERE os.show_key=o.show_key AND os.provider=o.provider AND os.order_kind=o.order_kind AND os.season>0)
+       AND NOT EXISTS (SELECT 1 FROM catalog_order_seasons os WHERE os.show_key=o.show_key AND os.provider=o.provider AND os.order_kind=o.order_kind AND os.season>0 AND os.episode_count<=0)
+       THEN COALESCE((SELECT SUM(os.episode_count) FROM catalog_order_seasons os WHERE os.show_key=o.show_key AND os.provider=o.provider AND os.order_kind=o.order_kind AND os.season>0),0)
+       ELSE 0 END AS complete_sum,
+  COALESCE((SELECT MAX(oe.absolute) FROM catalog_order_episodes oe WHERE oe.show_key=o.show_key AND oe.provider=o.provider AND oe.order_kind=o.order_kind AND oe.season>0),0) AS max_abs
+  FROM order_shows o
+ )
  SELECT e.episode_key,e.season,e.episode,e.absolute,CASE WHEN d.key IS NOT NULL THEN '' ELSE e.air_date END,s.season_key,s.title,s.summary,s.poster,s.episode_count,0 AS is_season,
  CASE WHEN n.key IS NOT NULL THEN t.title ELSE e.title END,
  CASE WHEN v.key IS NOT NULL THEN t.summary ELSE e.summary END,e.still,
  CASE WHEN r.key IS NOT NULL THEN t.runtime_sec/60 ELSE e.runtime_min END,s.provider_id,
- COALESCE(d.key,0), COALESCE(r.key,0)
+ COALESCE(d.key,0), COALESCE(r.key,0), COALESCE(ot.complete_sum,0), COALESCE(ot.max_abs,0)
  FROM chosen x JOIN catalog_order_episodes e ON e.episode_key=x.key AND e.provider=x.provider AND e.order_kind=x.order_kind
  JOIN catalog_order_seasons s ON s.show_key=e.show_key AND s.provider=e.provider AND s.order_kind=e.order_kind AND s.season=e.season
  JOIN catalog_titles t ON t.key=e.episode_key
+ LEFT JOIN order_totals ot ON ot.show_key=e.show_key AND ot.provider=e.provider AND ot.order_kind=e.order_kind
  LEFT JOIN catalog_title_overrides d ON d.key=t.key AND d.field='releaseDate'
  LEFT JOIN catalog_title_overrides n ON n.key=t.key AND n.field='title'
  LEFT JOIN catalog_title_overrides v ON v.key=t.key AND v.field='summary'
  LEFT JOIN catalog_title_overrides r ON r.key=t.key AND r.field='runtimeMinutes'
  UNION ALL
- SELECT s.season_key,s.season,0,0,s.air_date,s.season_key,s.title,s.summary,s.poster,s.episode_count,1,'','','',0,s.provider_id,0,0
+ SELECT s.season_key,s.season,0,0,s.air_date,s.season_key,s.title,s.summary,s.poster,s.episode_count,1,'','','',0,s.provider_id,0,0,0,0
  FROM chosen x JOIN catalog_order_seasons s ON s.season_key=x.key AND s.provider=x.provider AND s.order_kind=x.order_kind
  UNION ALL
  SELECT e.key,0,`+canonicalSpecialNumber+`,0,'',
- COALESCE(s.season_key,3000000000000000+e.show_tmdb*10000),COALESCE(s.title,e.season_title),'','',0,2,'','','',0,'',0,0
+ COALESCE(s.season_key,3000000000000000+e.show_tmdb*10000),COALESCE(s.title,e.season_title),'','',0,2,'','','',0,'',0,0,COALESCE(ot.complete_sum,0),COALESCE(ot.max_abs,0)
  FROM chosen o JOIN catalog_titles e ON e.key=o.key
+ LEFT JOIN order_totals ot ON ot.show_key=e.show_key AND ot.provider=o.provider AND ot.order_kind=o.order_kind
  LEFT JOIN catalog_order_seasons s ON s.show_key=e.show_key AND s.provider=o.provider AND s.order_kind=o.order_kind AND s.season=0
  WHERE o.provider<>'tmdb' AND e.type='episode' AND e.season=0 AND e.key<5000000000000000 AND e.show_tmdb>0
  AND NOT EXISTS (SELECT 1 FROM catalog_order_episodes m WHERE m.show_key=e.show_key AND m.provider=o.provider AND m.order_kind=o.order_kind AND m.episode_key=e.key)`, args...)
@@ -262,9 +278,9 @@ func (c *Catalog) ProjectEpisodeTitles(ctx context.Context, titles []core.Title)
 		for rows.Next() {
 			var e EpisodeCoordinate
 			var date, name, summary, poster, epTitle, epSummary, still, seasonID string
-			var count, isSeason, runtime int
+			var count, isSeason, runtime, completeSum, maxAbs int
 			var dateLock, runtimeLock core.RatingKey
-			if err := rows.Scan(&e.Key, &e.Season, &e.Episode, &e.Absolute, &date, &e.ParentKey, &name, &summary, &poster, &count, &isSeason, &epTitle, &epSummary, &still, &runtime, &seasonID, &dateLock, &runtimeLock); err != nil {
+			if err := rows.Scan(&e.Key, &e.Season, &e.Episode, &e.Absolute, &date, &e.ParentKey, &name, &summary, &poster, &count, &isSeason, &epTitle, &epSummary, &still, &runtime, &seasonID, &dateLock, &runtimeLock, &completeSum, &maxAbs); err != nil {
 				rows.Close()
 				return err
 			}
@@ -301,6 +317,16 @@ func (c *Catalog) ProjectEpisodeTitles(ctx context.Context, titles []core.Title)
 					t.Summary, t.StillPath = epSummary, still
 					if runtime > 0 || runtimeLock != 0 {
 						t.Runtime = time.Duration(runtime) * time.Minute
+					}
+				}
+				if isSeason != 1 {
+					switch {
+					case completeSum > 0:
+						t.ShowEpisodeCount = max(t.ShowEpisodeCount, completeSum, maxAbs, t.AbsoluteEpisode)
+					case t.ShowEpisodeCount > 0:
+						t.ShowEpisodeCount = max(t.ShowEpisodeCount, maxAbs, t.AbsoluteEpisode)
+					case maxAbs >= 100:
+						t.ShowEpisodeCount = maxAbs
 					}
 				}
 			}

@@ -28,28 +28,29 @@ import (
 // dialled by a slot holder when no idle one is left. After the target
 // shrinks, connections above it close as they are returned.
 type pool struct {
-	bodyMu        sync.Mutex
-	bodyWG        sync.WaitGroup
-	bodyQueue     [numPriorities][]*bodyFlight
-	bodyWorkers   [numPriorities]int
-	bodyClaimed   [numPriorities]int // workers holding a dequeued flight
-	bodyFlights   map[bodyKey]*bodyFlight
-	bodyAdmission *prioSem
-	raisedBodies  int           // registered raised flights, guarded by bodyMu
-	raisedChanged chan struct{} // closed on completion or capacity changes
-	bodyBatches   atomic.Int64
-	bodyPipelined atomic.Int64
-	key           string // unique per pool instance (provider id + generation)
-	cfg           config.UsenetProvider
-	sockets       *socketBudget
-	socketOwner   socketOwner
-	dialGen       uint64 // fetcher dial generation; a bump drops warm connections
-	o             *Options
-	addrs         *addrPlan
-	log           *slog.Logger
-	sem           *prioSem
-	brk           *breaker
-	statTrust     *statTrust
+	bodyMu               sync.Mutex
+	bodyWG               sync.WaitGroup
+	bodyQueue            [numPriorities][]*bodyFlight
+	bodyWorkers          [numPriorities]int
+	bodyClaimed          [numPriorities]int // workers holding a dequeued flight
+	bodyFlights          map[bodyKey]*bodyFlight
+	bodyAdmission        *prioSem
+	raisedBodies         int           // registered raised flights, guarded by bodyMu
+	raisedChanged        chan struct{} // closed on completion or capacity changes
+	bodyBatches          atomic.Int64
+	bodyPipelined        atomic.Int64
+	speculativeBodyUntil atomic.Int64
+	key                  string // unique per pool instance (provider id + generation)
+	cfg                  config.UsenetProvider
+	sockets              *socketBudget
+	socketOwner          socketOwner
+	dialGen              uint64 // fetcher dial generation; a bump drops warm connections
+	o                    *Options
+	addrs                *addrPlan
+	log                  *slog.Logger
+	sem                  *prioSem
+	brk                  *breaker
+	statTrust            *statTrust
 	// backboneName is the live backbone name (backbone.go). cfg.Backbone
 	// can be stale: a backbone-only edit reuses the pool.
 	backboneName atomic.Pointer[string]
@@ -106,6 +107,11 @@ type pool struct {
 	statBatches   atomic.Int64
 	statBatchTime atomic.Int64
 	statLimiter   statLimiter
+	// statPipe learns whether this provider answers a pipelined STAT batch
+	// together or one command after another (statDepth).
+	statPipe statPipeGate
+	// retention is this provider's learned article retention (retention.go).
+	retention     retentionModel
 	bgRedials     atomic.Int64 // connections dialled by the floor janitor
 	redialFails   atomic.Int64 // failed background redials
 	limitRefusals atomic.Int64 // dials refused as over the server's connection limit
@@ -338,6 +344,13 @@ func (p *pool) noteBodyTransfer(c *Conn, wireBytes int64, d time.Duration) {
 // sockets too: those sockets are what failed. A credential lockout refuses
 // every socket.
 func (p *pool) get(ctx context.Context, prio core.Priority) (*Conn, error) {
+	return p.getFor(ctx, prio, false, nil)
+}
+
+func (p *pool) getFor(ctx context.Context, prio core.Priority, body bool, yield *context.CancelCauseFunc) (*Conn, error) {
+	if isStatBorrow(ctx) {
+		return p.borrowIdle(prio)
+	}
 	for try := 0; ; try++ {
 		if err := p.brk.idleAllowed(); err != nil {
 			return nil, err
@@ -352,9 +365,22 @@ func (p *pool) get(ctx context.Context, prio core.Priority) (*Conn, error) {
 		if err != nil {
 			return nil, err
 		}
-		c, _, err := p.checkout(ctx)
+		if yield != nil {
+			p.sem.addPrefetchBody(yield)
+		}
+		var c *Conn
+		if err = ctx.Err(); err == nil && body {
+			err = p.bodyBackoff(prio)
+		}
 		if err == nil {
+			c, _, err = p.checkout(ctx)
+		}
+		if err == nil {
+			c.prefetchYield = yield
 			return c, nil
+		}
+		if yield != nil {
+			p.sem.donePrefetchBody(yield)
 		}
 		p.sem.Release(prio)
 		if !errors.Is(err, errAtLimit) || try >= 3 {
@@ -656,6 +682,10 @@ func (p *pool) establishedCount() int {
 
 // put returns a connection and its slot. Broken connections are closed.
 func (p *pool) put(c *Conn, prio core.Priority) {
+	if c.prefetchYield != nil {
+		p.sem.donePrefetchBody(c.prefetchYield)
+		c.prefetchYield = nil
+	}
 	probe := c.recoveryProbe
 	c.recoveryProbe = 0
 	widened := false
@@ -1144,16 +1174,24 @@ const (
 	// serial provider answers each one in a few round trips and live checks
 	// spread over more connections (see liveStatFanout in fetcher.go).
 	liveStatPipelineLimit = 4
+	// liveStatTogetherLimit is the viewer-facing STAT depth on a provider
+	// shown to answer a pipelined batch together (statPipeGate): a deeper
+	// batch there costs about one round trip, not one per command.
+	liveStatTogetherLimit = 16
 )
 
 // statDepth is the pipeline depth for one STAT batch at prio, given the
 // pool's learned limit (defaultStatPipelineLimit, lowered by mid-batch
-// stalls). A learned limit of 1 stays 1: the sequential path.
-func statDepth(prio core.Priority, learned int) int {
+// stalls) and whether the provider answers pipelined STATs together. A
+// learned limit of 1 stays 1: the sequential path.
+func statDepth(prio core.Priority, learned int, together bool) int {
 	switch prio {
 	case core.PriorityPrefetch:
 		return max(1, min(learned, prefetchStatPipelineLimit))
 	case core.PriorityLive, core.PriorityReadahead:
+		if together {
+			return max(1, min(learned, liveStatTogetherLimit))
+		}
 		return max(1, min(learned, liveStatPipelineLimit))
 	}
 	return max(1, learned)
@@ -1255,7 +1293,7 @@ func (p *pool) statMany(ctx context.Context, ids []string) (map[string]bool, err
 			return nil, err
 		}
 		batch := p.statLimiter.begin(len(remaining))
-		limit := statDepth(prio, batch.limit)
+		limit := statDepth(prio, batch.limit, p.statPipe.together())
 		if limit == 1 {
 			var err error
 			n := len(remaining)
@@ -1303,6 +1341,9 @@ func (p *pool) statMany(ctx context.Context, ids []string) (map[string]bool, err
 				}
 				rtt = c.lastRTT
 				clean = len(sub) > 1
+				if clean {
+					p.statPipe.note(c.lastStatFirst, c.lastRTT)
+				}
 				return nil
 			}
 			if len(sub) <= 1 || ctxErr(ctx) != nil || !isStatPipelineStallOrDrop(e) {

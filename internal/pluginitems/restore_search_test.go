@@ -100,7 +100,7 @@ func dropColumnFromLogicalDump(t *testing.T, dump []byte, table, col string) []b
 // and people (C) weighting plus orphan rows.
 func TestLogicalRestoreRebuildsPluginSearch(t *testing.T) {
 	ctx := context.Background()
-	src, srcDB := openTestService(t, Options{})
+	src, srcDB := openTestService(t, Options{DisableWriteChunkBudget: true})
 	defer src.Close()
 
 	decl := restoreTestDecl()
@@ -277,7 +277,7 @@ INSERT INTO plugin_items(
 // when punctuation-only or whitespace-only titles are present.
 func TestStartupSelfHealRebuildsEmptySearchIndex(t *testing.T) {
 	ctx := context.Background()
-	svc, db := openTestService(t, Options{})
+	svc, db := openTestService(t, Options{DisableWriteChunkBudget: true})
 
 	decl := restoreTestDecl()
 	const (
@@ -354,7 +354,7 @@ func TestStartupSelfHealRebuildsEmptySearchIndex(t *testing.T) {
 // startup finishes the remaining keyset chunks cleanly.
 func TestSearchIndexRebuildIsResumableAcrossChunks(t *testing.T) {
 	ctx := context.Background()
-	svc, db := openTestService(t, Options{})
+	svc, db := openTestService(t, Options{DisableWriteChunkBudget: true})
 
 	decl := restoreTestDecl()
 	const (

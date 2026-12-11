@@ -24,6 +24,10 @@ func photoDimensions(r *http.Request) (int, int) {
 type posterPhotoKey struct{}
 
 func (s *Server) transformPhoto(r *http.Request, data []byte, contentType string) ([]byte, string, error) {
+	return s.transformPhotoWith(r, data, contentType, androidPhotoOutputFormat(r), kitimages.RasterFilters{})
+}
+
+func (s *Server) transformPhotoWith(r *http.Request, data []byte, contentType, format string, filters kitimages.RasterFilters) ([]byte, string, error) {
 	width, height := photoDimensions(r)
 	q := r.URL.Query()
 	cover, upscale := photoQueryValue(q, "minSize") == "1", photoQueryValue(q, "upscale") == "1"
@@ -41,13 +45,12 @@ func (s *Server) transformPhoto(r *http.Request, data []byte, contentType string
 	if quality < 1 || quality > 100 {
 		quality = 0
 	}
-	format := androidPhotoOutputFormat(r)
 	cache, _ := s.svc().images.(kitimages.VariantCache)
 	if buckets, ok := cache.(frontend.ArtworkSizeBuckets); ok && !cover && !upscale {
 		width, height = buckets.Bucket(width), buckets.Bucket(height)
 	}
 	out, ct, err := kitimages.RasterVariant(r.Context(), cache, data, contentType, kitimages.RasterTransform{
-		Width: width, Height: height, Format: format, Fit: true, Cover: cover, Upscale: upscale, Quality: quality,
+		Width: width, Height: height, Format: format, Fit: true, Cover: cover, Upscale: upscale, Quality: quality, Filters: filters,
 	})
 	// Opaque provider responses can be proxied as-is when no conversion was requested.
 	if format == "" && errors.Is(err, image.ErrFormat) {

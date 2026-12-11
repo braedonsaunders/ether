@@ -84,6 +84,7 @@ var mixedSections = map[string]map[string]Scope{
 		"resumeAfterSeconds":       Shared,
 		"pausedStreamMinutes":      Shared,
 		"webFrameOrigins":          Shared,
+		"contact":                  Shared,
 		"allowRemoteConsole":       Shared,
 		"startupAnimation":         Shared, // console preference, the same on every node
 		"machineIdentifier":        Shared, // one server identity for the cluster

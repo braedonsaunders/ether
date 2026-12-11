@@ -166,12 +166,7 @@ export function OutboundInternet({ hidden = false }: { hidden?: boolean }) {
   };
 
   return (
-    <SettingsSection
-      title={t("How Ether reaches the internet")}
-      description={t(
-        "Choose a proxy for source traffic and Plex account services, or set a connection for an individual host.",
-      )}
-    >
+    <SettingsSection title={t("How Ether reaches the internet")}>
       {Array.from(sources, (variable) => (
         <p key={variable} className="border-b border-border px-4 py-2 text-xs text-fg-muted">
           {variable === "ETHER_OUTBOUND_PROXY_FILE"

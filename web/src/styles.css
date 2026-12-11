@@ -124,6 +124,19 @@ body {
   position: relative;
 }
 
+/* Short windows need to scroll the band as well so wrapped controls can't
+ * leave the content with no usable viewport. */
+@media (max-height: 32rem) {
+  .domain-page {
+    overflow-y: auto;
+  }
+
+  .domain-page-scroll {
+    flex: 1 0 auto;
+    overflow: visible;
+  }
+}
+
 /* Limits controls and the viewer header share a scroller so the header
  * leaves the screen as the owner moves down the form. */
 div:has(> .app-scroll > .viewer-limits-content) {
@@ -589,6 +602,10 @@ nav[role="tablist"]::-webkit-scrollbar-thumb:horizontal {
   padding-bottom: 0.28rem;
 }
 
+.before\:left-0.before\:bg-primary::before {
+  content: none;
+}
+
 /* A ⌘K jump points at one setting row for a moment. */
 .setting-focus {
   border-radius: 0.5rem;
@@ -639,4 +656,21 @@ nav[role="tablist"]::-webkit-scrollbar-thumb:horizontal {
   --color-viz-3: var(--viz-3);
   --color-viz-4: var(--viz-4);
   --color-viz-5: var(--viz-5);
+}
+
+/* A route change replaces the tab content immediately. Its indicator must
+ * land on the matching tab at the same time. */
+.page-tabs [role="tab"][aria-selected="true"]::after {
+  position: absolute;
+  right: 0.5rem;
+  bottom: 0;
+  left: 0.5rem;
+  height: 2px;
+  border-radius: 1px;
+  background: var(--color-primary);
+  content: "";
+}
+
+.page-tabs [role="tab"] > [aria-hidden="true"] {
+  display: none;
 }

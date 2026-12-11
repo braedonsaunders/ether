@@ -193,6 +193,10 @@ func (h *host) SecretGet(ctx context.Context, name string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	return h.secretFromSettings(ctx, name, row)
+}
+
+func (h *host) secretFromSettings(ctx context.Context, name string, row settingsRow) (string, error) {
 	if stored, ok := row.Secrets[name]; ok && stored != "" {
 		return h.m.store.openSecret(h.plugin, name, stored)
 	}
@@ -295,7 +299,9 @@ func (m *Manager) AllowNetworkHost(ctx context.Context, pluginID, hostName strin
 		h.noteDenied("network")
 		return false
 	}
-	if hostAllowed(r.Manifest.Ether.Permissions.Network, hostName) ||
+	network := r.Manifest.Ether.Permissions.Network
+	local := IsLocalNetworkHost(hostName)
+	if (!local && (hostAllowed(network, hostName) || localListCoversHost(network, hostName))) ||
 		g.allowsLocalHostName(hostName) ||
 		(DeclaresOperatorHosts(r.Manifest) && g.allowsOperatorHostName(hostName)) {
 		return true
@@ -304,7 +310,7 @@ func (m *Manager) AllowNetworkHost(ctx context.Context, pluginID, hostName strin
 		m.noteBlockedOperatorHost(ctx, pluginID, hostName)
 		return false
 	}
-	if IsLocalNetworkHost(hostName) {
+	if local {
 		m.noteBlockedLocalHost(ctx, pluginID, hostName)
 		return false
 	}
@@ -342,6 +348,7 @@ func (m *Manager) AuthorizeLivePlaybackURL(ctx context.Context, pluginID string,
 		h.noteDenied("network")
 		return ctx, false, blocked
 	}
+	ctx = safefetch.WithoutMediaURLPolicy(ctx)
 	ctx = safefetch.WithTrustedOriginFor(ctx, "", u.String())
 	if r.Manifest.IsStremioOnly() {
 		if r.SourceKind != "url" || r.SourceURL == "" {
@@ -566,6 +573,14 @@ func (h *host) openFetchWithOptions(ctx context.Context, req FetchRequest, opts 
 		base = h.m.client
 	}
 	client := *base
+	row, err := h.m.store.requestSettings(ctx, h.plugin)
+	if err != nil {
+		return nil, err
+	}
+	shareLimits := configuredShareLimits(row, runtimeContentSettings(r, row))
+	if len(shareLimits) > 0 {
+		client.Transport = shareHTTPTransport{base: client.Transport, limiter: &h.m.shareRequests, plugin: h.plugin, limits: shareLimits}
+	}
 	if _, ok := ctx.Deadline(); ok {
 		client.Timeout = 0
 	}
@@ -588,7 +603,8 @@ func (h *host) openFetchWithOptions(ctx context.Context, req FetchRequest, opts 
 	previousRedirect := client.CheckRedirect
 	release := func() {}
 	acquire := func(ctx context.Context, target *url.URL) error {
-		if !opts.applyHostLimit || h.m.fetchHosts == nil {
+		release = func() {}
+		if !opts.applyHostLimit || h.m.fetchHosts == nil || shareLimits[fetchHostKey(target.String())] > 0 {
 			return nil
 		}
 		var err error
@@ -601,6 +617,12 @@ func (h *host) openFetchWithOptions(ctx context.Context, req FetchRequest, opts 
 	}
 	client.CheckRedirect = func(next *http.Request, via []*http.Request) error {
 		lastURL = next.URL
+		initial := via[0]
+		if shareLimits[fetchHostKey(initial.URL.String())] > 0 &&
+			strings.HasPrefix(strings.ToLower(initial.Header.Get("Authorization")), "basic ") &&
+			!safefetch.SameOrigin(initial.URL.String(), next.URL.String()) {
+			return fmt.Errorf("%w: the file address changed to another share", safefetch.ErrBlocked)
+		}
 		if err := h.m.CheckIndexerNetwork(next.URL.Hostname()); err != nil {
 			return err
 		}

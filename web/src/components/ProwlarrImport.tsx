@@ -430,7 +430,7 @@ export function ProwlarrImportDrawer({
         if (!s.busy) onClose();
       }}
       title={t("Import from Prowlarr")}
-      description={t("Sync indexers from Prowlarr.")}
+
       size="lg"
       footer={
         <div className="flex flex-wrap items-center justify-end gap-2">

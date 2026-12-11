@@ -894,7 +894,7 @@ export function transcodeHealth(v: unknown): HealthItem | null {
 
 /**
  * The database from the "database" status section: a SQLite file's
- * integrity (checked after start and daily) or, on a cluster, the shared
+ * integrity (checked during maintenance, on demand, or after a restore) or, on a cluster, the shared
  * database's reachability. Damage links to Backups to restore. Null until
  * there is something to report.
  */
@@ -930,8 +930,7 @@ export function databaseHealth(v: unknown, now = new Date()): HealthItem | null 
       details: [],
     };
   }
-  // The first check runs a couple of minutes after start; until then there
-  // is nothing to report (and nothing to hold the overall status back).
+  // Wait for an integrity observation before adding a health item.
   const integrity = isPlainObject(v.integrity) ? v.integrity : null;
   if (!integrity) return null;
   const checked = parseTime(integrity.checked);
@@ -1223,6 +1222,19 @@ function pick(o: Record<string, unknown>, ...keys: string[]): unknown {
   return undefined;
 }
 
+export function playbackOriginLabel(origin: string): string {
+  switch (origin) {
+    case "Local file":
+      return t("Local file");
+    case "Usenet":
+      return t("Usenet");
+    case "Debrid":
+      return t("Debrid");
+    default:
+      return origin;
+  }
+}
+
 /** Sessions come from playback.Sessions() (Go field names, no JSON tags); accept camelCase too. */
 export function normalizeSessions(v: unknown): NowPlaying[] {
   if (!Array.isArray(v)) return [];
@@ -1234,6 +1246,7 @@ export function normalizeSessions(v: unknown): NowPlaying[] {
     const resolution = (pick(s, "Resolution", "resolution") ?? {}) as Record<string, unknown>;
     const releaseObj = pick(resolution, "release", "Release");
     const release = isPlainObject(releaseObj) ? releaseObj : {};
+    const source = isPlainObject(s.playbackSource) ? s.playbackSource : null;
     const expObj = pick(s, "experience", "Experience");
     const exp =
       isPlainObject(expObj) && pick(expObj, "requested", "Requested") === true ? expObj : null;
@@ -1328,8 +1341,10 @@ export function normalizeSessions(v: unknown): NowPlaying[] {
       startedAt: parseTime(pick(s, "StartedAt", "startedAt")),
       durationMs,
       progress,
-      release: str(pick(release, "name", "Name")) || str(pick(s, "release", "Release")),
-      origin: str(pick(s, "origin", "Origin")),
+      release: source
+        ? str(source.releaseName)
+        : str(pick(release, "name", "Name")) || str(pick(s, "release", "Release")),
+      origin: source ? str(source.sourceOrigin) : str(pick(s, "origin", "Origin")),
       failovers: num(pick(s, "Failovers", "failovers")),
       ip:
         str(pick(s, "ip", "IP", "Ip")) ||

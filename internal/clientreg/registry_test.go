@@ -38,6 +38,11 @@ func TestAppOverridesAreScoped(t *testing.T) {
 	if !Playback(kodi, []core.ClientCapabilityOverride{{Product: "PM4K", MaxHeight: 720}}).HeightLocked || Playback(htpc, []core.ClientCapabilityOverride{{Product: "PM4K", MaxHeight: 720}}).HeightLocked {
 		t.Fatal("PM4K edit crossed into HTPC")
 	}
+	vidhub := Identity{Product: "VidHub", Platform: "iPadOS"}
+	legacy := []core.ClientCapabilityOverride{{ID: "vidhub", MaxHeight: 720}}
+	if Playback(vidhub, nil).ID == "vidhub" || !Playback(vidhub, legacy).HeightLocked || Playback(phone, legacy).HeightLocked {
+		t.Fatal("VidHub selector did not remain available independently of playback defaults")
+	}
 }
 
 func TestPolicyMatchesHistoricalFamilies(t *testing.T) {

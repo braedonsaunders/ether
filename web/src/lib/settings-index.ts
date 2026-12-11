@@ -109,6 +109,16 @@ export function settingsIndex(): SettingHit[] {
       href: "/services/overview",
       keywords: "poster API key",
     })),
+    ...[
+      ["jellyfin", t("Jellyfin")],
+      ["emby", t("Emby")],
+    ].map(([id, name]) => ({
+      key: `${id}-api-keys`,
+      title: t("API keys"),
+      where: `${apps} › ${name}`,
+      href: `/apps/${id}`,
+      keywords: `${name} Wizarr Jellyseerr`,
+    })),
     // Cache › Preloading
     ...rows("/cache/preloading", cachePreloading, [
       ["allow-opening-and-resume-warming", t("Allow opening and resume warming")],
@@ -240,18 +250,23 @@ export function settingsIndex(): SettingHit[] {
       ],
       "daily-budgets",
     ),
-    ...rows("/sources/indexers", t("Indexers"), [
+    ...rows("/releases/pinned", `${releases} › ${t("Pinned")}`, [
       ["check-preferred-pins", t("Check preferred pins")],
     ]),
-    ...rows(
-      "/sources/indexers",
-      t("Site definitions"),
-      [
-        ["definitions-source", t("Definitions source")],
-        ["flaresolverr", "FlareSolverr"],
-      ],
-      "site-definitions",
-    ),
+    ...rows("/sources/indexers?section=definitions", t("Site definitions"), [
+      ["definitionsUrl", t("Definitions source")],
+      ["flareSolverrUrl", "FlareSolverr"],
+    ]),
+    ...rows("/services/skipdb", t("SkipDB"), [
+      ["skipDb", t("Look up SkipDB")],
+      ["skipDbApiKey", t("Optional SkipDB key")],
+    ]),
+    ...rows("/sources/usenet?section=release-health", t("Usenet release health"), [
+      ["release-health", t("Usenet release health")],
+    ]),
+    ...rows("/releases/blocklist", t("Blocklist"), [
+      ["release-blocklist-urls", t("Release blocklist URLs")],
+    ]),
     // Releases
     ...rows("/releases/profiles", releases, [["source-order", t("Source order")]]),
     ...rows("/releases/check", releases, [["check-quality", t("Who gets what")]]),
@@ -307,8 +322,11 @@ export function settingsIndex(): SettingHit[] {
       ["skip-credits", t("Skip credits")],
     ]),
     ...groupHits(S.UP_NEXT, "/playback/extras", playback),
-    // Home
-    ...groupHits(S.PERSONAL_TOUCHES, "/viewers/watchlists", `${viewers} › ${t("Watchlists")}`),
+    ...groupHits(
+      S.PERSONAL_TOUCHES,
+      "/viewers/personal-touches",
+      `${viewers} › ${t("Personal touches")}`,
+    ),
     // Notifications
     ...rows("/notifications/report", t("Weekly report"), [
       ["email-the-weekly-report", t("Email the weekly report")],
@@ -319,12 +337,14 @@ export function settingsIndex(): SettingHit[] {
     // Maintenance
     ...groupHits(S.MAINTENANCE_WINDOW, "/maintenance/schedule", t("Schedule")),
     ...groupHits(S.UPDATES, "/maintenance/updates", t("Updates")),
-    ...rows("/maintenance/health", t("Health"), [
+    ...groupHits(S.CLUSTER_UPDATES, "/cluster?tab=nodes", t("Cluster")),
+    // Problems
+    ...rows("/problems?checks=1", `${t("Problems")} › ${t("Server checks")}`, [
       ["send-uptime-heartbeat", t("Send uptime heartbeat")],
       ["secret-heartbeat-url", t("Secret heartbeat URL")],
     ]),
-    ...groupHits(S.SPIKE, "/maintenance/health", t("Health")),
-    ...groupHits(S.LOG_LEVEL, "/maintenance/logs", t("Logs")),
-    ...groupHits(S.TELEMETRY, "/maintenance/logs", t("Logs")),
+    ...groupHits(S.SPIKE, "/problems?checks=1", `${t("Problems")} › ${t("Server checks")}`),
+    ...groupHits(S.LOG_LEVEL, "/problems/logs", `${t("Problems")} › ${t("Logs")}`),
+    ...groupHits(S.TELEMETRY, "/problems/logs", `${t("Problems")} › ${t("Logs")}`),
   ];
 }

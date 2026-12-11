@@ -52,6 +52,33 @@ func WithExactReleaseChoice(ctx context.Context, release Release) context.Contex
 	return WithPlaybackVersionOffer(ctx, release.ID, VersionOffer{Release: release, ExactChoice: true})
 }
 
+type pickedVersionSlotKey struct{}
+
+type pickedVersionSlot struct {
+	release, slot string
+}
+
+// WithPickedVersionSlot records that release is opened because the viewer
+// picked the explicit version slot it was listed under. Jellyfin, Emby and
+// Vela open such a pick as the exact release their menu showed; playback
+// records the slot, as for a slot opened by its selector, so the pick stays
+// behind its own entry instead of becoming Auto's.
+func WithPickedVersionSlot(ctx context.Context, release, slot string) context.Context {
+	if release == "" || IsAutoVersionSelector(release) || IsExplicitVersionSlotSelector(release) || !IsExplicitVersionSlotSelector(slot) || slot == VersionCopySelector {
+		return ctx
+	}
+	return context.WithValue(ctx, pickedVersionSlotKey{}, pickedVersionSlot{release: release, slot: slot})
+}
+
+// PickedVersionSlot is the slot WithPickedVersionSlot recorded for release,
+// or "".
+func PickedVersionSlot(ctx context.Context, release string) string {
+	if picked, ok := ctx.Value(pickedVersionSlotKey{}).(pickedVersionSlot); ok && release != "" && picked.release == release {
+		return picked.slot
+	}
+	return ""
+}
+
 func PlaybackVersionOffer(ctx context.Context, selector string) Release {
 	return PlaybackVersionOfferDetails(ctx, selector).Release
 }
@@ -73,7 +100,8 @@ func RetryVersionCopy(ctx context.Context, variant ReleaseVariant, audio string,
 	if IsAutoVersionSelector(variant.Release.ID) || IsExplicitVersionSlotSelector(variant.Release.ID) ||
 		(variant.Release.Info.Height <= 0 && variant.Release.Name == "" && variant.Info.Video() == nil) ||
 		failure == nil || ctx.Err() != nil ||
-		errors.Is(failure, ErrPreparing) || errors.Is(failure, ErrPrepareSlow) || errors.Is(failure, ErrDownloadQueued) {
+		errors.Is(failure, ErrPreparing) || errors.Is(failure, ErrPrepareSlow) || errors.Is(failure, ErrDownloadQueued) ||
+		errors.Is(failure, ErrReleaseIdentity) {
 		return nil, failure
 	}
 	var pinned *PinnedReleaseError

@@ -776,7 +776,7 @@ func (n *Namespace) AddAliases(ref Ref, keys []string, displayName ...string) er
 	return n.saveIndex()
 }
 
-func (n *Namespace) putUnified(ctx context.Context, key string, r io.Reader, size int64, expected, mime string, retained bool) (Ref, error) {
+func (n *Namespace) putUnified(ctx context.Context, key string, r io.Reader, size int64, expected, mime string, retained bool, verify func(Stat) error) (Ref, error) {
 	var id [16]byte
 	rand.Read(id[:])
 	p, err := n.OpenPartial(ctx, fmt.Sprintf("put-%x", id))
@@ -807,6 +807,11 @@ func (n *Namespace) putUnified(ctx context.Context, key string, r io.Reader, siz
 	}
 	if expected != "" && !strings.EqualFold(strings.TrimSpace(expected), stat.SHA256) {
 		return "", errors.New("blobcache: sha256 mismatch")
+	}
+	if verify != nil {
+		if err := verify(stat); err != nil {
+			return "", err
+		}
 	}
 	result, err := p.commit(ctx, key, mime, &stat, retained)
 	if err == nil && n.cache.debugOn(ctx) {

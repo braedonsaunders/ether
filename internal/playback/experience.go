@@ -200,6 +200,15 @@ func (m *Manager) NotePlayRequest(id string, at time.Time) {
 	}
 }
 
+// NotePlaybackInfoRead credits a broker file read to its PlaybackInfo request.
+func (m *Manager) NotePlaybackInfoRead(id string) {
+	if s := m.lookup(id); s != nil {
+		s.mu.Lock()
+		s.playbackInfoRead = true
+		s.mu.Unlock()
+	}
+}
+
 // NoteFailedStart marks a play whose client never showed a picture although
 // it reported playing (a stalled start the server ended).
 func (m *Manager) NoteFailedStart(id, reason string) {

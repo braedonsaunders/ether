@@ -159,7 +159,10 @@ func (r *release) fetchPar2(ctx context.Context, prio core.Priority, fo fetchOpt
 		}
 		data = append(data, s.data...)
 	}
-	set, err := par2.Parse(data)
+	set, err := par2.ParseContext(ctx, data)
+	if ctx.Err() != nil {
+		return nil, false
+	}
 	if err != nil {
 		if final {
 			r.e.par2Failed.Add(1)

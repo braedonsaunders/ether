@@ -335,11 +335,56 @@ func (e *Engine) rawEtherTitles(ctx context.Context, viewer *core.User, src core
 		ID: stableRowID(key, src.Kind), Source: src,
 		Placement: core.RowPlacement{Mode: core.PlacementPinned, Position: 1},
 	}
+	if src.Kind == KindWatchlist && e.opts.WatchlistHubs != nil {
+		if viewer.ID <= 0 {
+			return nil, nil
+		}
+		if e.opts.UserPolicy != nil {
+			viewer = e.opts.UserPolicy(viewer)
+		}
+		hubs, err := e.opts.WatchlistHubs(ctx, viewer, []core.Row{row}, 200)
+		if err != nil {
+			return nil, err
+		}
+		now := e.now().In(e.loc)
+		var out [][]core.Title
+		for _, hub := range hubs {
+			items := hub.Items
+			if e.opts.Allowed != nil {
+				filtered := make([]core.Title, 0, len(items))
+				for _, title := range items {
+					if e.opts.Allowed(viewer, &title) {
+						filtered = append(filtered, title)
+					}
+				}
+				items = filtered
+			}
+			if len(items) == 0 {
+				continue
+			}
+			if cs, ok := e.opts.Collections.(etherCollections); ok {
+				items, err = cs.FilterEtherRow(ctx, spec, viewer, now, items)
+				if err != nil {
+					return nil, err
+				}
+			}
+			if len(items) > 0 {
+				out = append(out, items)
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return out, nil
+	}
 	draft := core.RowPage{Key: key, Rows: []core.Row{row}}
 	hc := core.HubContext{Device: core.DeviceWeb, Now: e.now().In(e.loc)}
 	hc.Daypart, hc.Weekend = core.DaypartAt(hc.Now), core.IsWeekend(hc.Now)
 	rows, err := e.previewRows(withDraftPage(ctx, draft), viewer, hc, key, 200)
 	if err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	var out [][]core.Title

@@ -98,15 +98,16 @@ func (g *deliveryGrantStore) mint(userID int64, r *http.Request) string {
 // take consumes a grant, reporting the viewer it was minted for when it was a
 // live grant for this exact file. A spent, expired or misplaced token is not a
 // credential: the request that repeats a spent hop has to come back with its
-// own, and mints a fresh grant.
-func (g *deliveryGrantStore) take(token, target string) (int64, bool) {
+// own, and mints a fresh grant. A nonzero viewerID binds redemption to the
+// already authenticated viewer when the same-origin hop retains its header.
+func (g *deliveryGrantStore) take(token, target string, viewerID int64) (int64, bool) {
 	if g == nil || token == "" {
 		return 0, false
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	grant, ok := g.byToken[token]
-	if !ok {
+	if !ok || (viewerID != 0 && viewerID != grant.userID) {
 		return 0, false
 	}
 	delete(g.byToken, token)
@@ -135,7 +136,7 @@ func (s *Server) authenticateDeliveryGrant(r *http.Request, pr *Request) bool {
 	if pr.Token != "" || clientcaps.RequestHeaderCredential(r) {
 		return false
 	}
-	userID, ok := s.deliveryGrants.take(token, r.URL.RequestURI())
+	userID, ok := s.deliveryGrants.take(token, r.URL.RequestURI(), 0)
 	if !ok {
 		return false
 	}

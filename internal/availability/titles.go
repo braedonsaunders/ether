@@ -134,7 +134,7 @@ func (s *Service) evidenceSources(ctx context.Context, movies []core.Title) map[
 				rows.Close()
 			}
 		}
-		rows, err := s.db.QueryContext(ctx, `SELECT rating_key,source_id FROM availability_releases WHERE state NOT IN ('unavailable','policy') AND rating_key IN (`+strings.Join(marks, ",")+`)`, args...)
+		rows, err := s.db.QueryContext(ctx, `SELECT rating_key,source_id FROM availability_releases WHERE state='verified' AND rating_key IN (`+strings.Join(marks, ",")+`)`, args...)
 		if err != nil {
 			continue
 		}

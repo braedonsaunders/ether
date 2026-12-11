@@ -1,3 +1,4 @@
+import { ConsoleImage } from "../../components/ConsoleImage";
 import { DashboardPanel } from "@braedonsaunders/appkit-dashboard/primitives";
 import { CheckCircle2, Clock, PlayCircle, Users2 } from "lucide-react";
 import {
@@ -46,7 +47,7 @@ function TitleThumb({
 
 function ViewerAvatar({ user, label }: { user?: EtherUser; label: string }) {
   return user?.thumb ? (
-    <img src={user.thumb} alt="" className="size-8 shrink-0 rounded-full object-cover" />
+    <ConsoleImage src={user.thumb} alt="" className="size-8 shrink-0 rounded-full object-cover" />
   ) : (
     <span className="grid size-8 shrink-0 place-items-center rounded-full bg-viz-5/20 text-xs font-semibold uppercase text-fg">
       {label.slice(0, 1)}

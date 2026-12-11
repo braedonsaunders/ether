@@ -243,6 +243,10 @@ type TitleCard struct {
 	ManualType    string  `json:"manualType,omitempty"`
 	Key           string  `json:"key"`
 	Type          string  `json:"type"`
+	ContentKind   string  `json:"contentKind,omitempty"`
+	MediaClass    string  `json:"mediaClass,omitempty"`
+	KindLabel     string  `json:"kindLabel,omitempty"`
+	ItemRef       string  `json:"itemRef,omitempty"`
 	Title         string  `json:"title"`
 	Year          int     `json:"year,omitempty"`
 	Summary       string  `json:"summary,omitempty"`
@@ -284,7 +288,8 @@ func pluginImageURL(path string) string {
 // CardFor converts a catalogue title to a TitleCard.
 func CardFor(t core.Title) TitleCard {
 	c := TitleCard{
-		Key: t.Key.String(), Type: string(t.Type), TMDBID: t.IDs.TMDB, ManualType: t.ManualType, Title: t.Title, Year: t.Year, Summary: t.Summary,
+		Key: t.Key.String(), Type: string(t.Type), ContentKind: string(t.ContentKind), MediaClass: string(t.MediaClass), KindLabel: t.KindLabel, ItemRef: string(t.ItemRef),
+		TMDBID: t.IDs.TMDB, ManualType: t.ManualType, Title: t.Title, Year: t.Year, Summary: t.Summary,
 		Rating: roundRating(t.Rating), VoteCount: t.VoteCount, Popularity: t.Popularity, ContentRating: t.ContentRating, ContentRatingSource: t.ContentRatingSource, RuntimeMinutes: int(t.Runtime / time.Minute),
 		Genres: t.Genres, ShowTitle: t.ShowTitle, Season: t.Season, Episode: t.Episode,
 	}
@@ -373,6 +378,10 @@ func cardsFor(ts []core.Title) []TitleCard {
 func roundRating(r float64) float64 { return float64(int(r*10+0.5)) / 10 }
 
 func mediaTypeParam(v string) core.MediaType {
+	v = strings.TrimSpace(v)
+	if pluginID, kindKey, ok := core.ParsePluginMediaType(v); ok {
+		return core.MediaType(core.PluginMediaType(pluginID, kindKey))
+	}
 	switch strings.ToLower(v) {
 	case "movie", "movies":
 		return core.TypeMovie
@@ -543,6 +552,16 @@ func people(ps []core.Person, max int) []personCard {
 func (h *Handler) handleCatalogTitle(w http.ResponseWriter, r *http.Request) {
 	key, err := core.ParseRatingKey(r.PathValue("key"))
 	if err != nil {
+		if ref, refErr := core.ParseItemRef(r.PathValue("key")); refErr == nil {
+			if resolver, ok := h.deps.CatalogHelper.(interface {
+				ResolvePluginTitle(context.Context, core.ItemRef) (core.RatingKey, error)
+			}); ok {
+				key, err = resolver.ResolvePluginTitle(r.Context(), ref)
+			}
+		}
+	}
+
+	if err != nil {
 		writeError(w, http.StatusNotFound, "not_found", "no such title")
 		return
 	}
@@ -641,6 +660,51 @@ func (h *Handler) handleImage(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodHead {
 		_, _ = w.Write(data)
 	}
+}
+
+// handleRemoteImage reuses the guarded artwork cache for console images from
+// services and feeds. The JSON request goes through the console auth and CSRF checks.
+func (h *Handler) handleRemoteImage(w http.ResponseWriter, r *http.Request) {
+	access, _ := RequestAccess(r.Context())
+	if !access.Owner && !access.Admins {
+		writeError(w, http.StatusUnauthorized, "unauthorized", "sign in with an owner account")
+		return
+	}
+	var request struct {
+		URL string `json:"url"`
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
+	if err := decodeJSON(r, &request); err != nil || len(request.URL) > 8192 {
+		writeError(w, http.StatusBadRequest, "bad_image", errBadImagePath.Error())
+		return
+	}
+	h.serveRemoteImage(w, r, request.URL)
+}
+
+func (h *Handler) serveRemoteImage(w http.ResponseWriter, r *http.Request, rawURL string) {
+	u, err := url.Parse(rawURL)
+	if err != nil || len(rawURL) > 8192 || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil {
+		writeError(w, http.StatusBadRequest, "bad_image", errBadImagePath.Error())
+		return
+	}
+	images, ok := h.deps.Images.(interface {
+		GetUntrustedURL(context.Context, string) ([]byte, string, error)
+	})
+	if !ok {
+		writeError(w, http.StatusServiceUnavailable, "unavailable", "could not fetch the image")
+		return
+	}
+	u.Fragment = ""
+	data, contentType, err := images.GetUntrustedURL(r.Context(), u.String())
+	if err != nil {
+		writeError(w, http.StatusBadGateway, "upstream", "could not fetch the image")
+		return
+	}
+	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("Content-Security-Policy", imageCSP)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Cache-Control", "private, no-store")
+	_, _ = w.Write(data)
 }
 
 // imageCSP sandboxes proxied images: an SVG opened directly cannot run

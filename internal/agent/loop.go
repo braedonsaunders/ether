@@ -77,6 +77,7 @@ func (s *Service) loop(ctx context.Context, p tools.Principal, threadID, turnID,
 	defer func() {
 		s.log.Debug("agent loop timings", "route", tc.Route, "iterations", iterations, "duration", time.Since(started))
 	}()
+	p.Route = tc.Route
 	visible := s.catalogue.Visible(ctx, p)
 	defs := make([]llm.ToolDef, 0, len(visible))
 	byName := map[string]tools.Tool{}
@@ -683,7 +684,7 @@ func (s *Service) applyApproval(ctx context.Context, p tools.Principal, appr *Ap
 		return tools.Userf("The stored change no longer validates: %v", err)
 	}
 	start := time.Now()
-	result, err := tool.Execute(ctx, p, input)
+	result, err := tool.Execute(tools.WithApprovalReplay(ctx), p, input)
 	if err != nil {
 		_ = s.store.Audit(ctx, appr.ThreadID, appr.ToolName, principalLabel(p), "error", tools.SafeMessage(err), time.Since(start))
 		return err

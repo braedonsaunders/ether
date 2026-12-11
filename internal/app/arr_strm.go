@@ -2,7 +2,6 @@ package app
 
 import (
 	"context"
-	"errors"
 	"io"
 	"net/url"
 	"path"
@@ -10,7 +9,6 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
-	"github.com/braedonsaunders/ether/internal/plugins/adapters"
 )
 
 const maxArrSTRMBytes = 8 << 10
@@ -54,53 +52,6 @@ func resolveArrSTRM(ctx context.Context, resolver any, id string, link *url.URL)
 	return release, true, err
 }
 
-func (a *App) prepareArrFile(ctx context.Context, release core.Release) ([]byte, error) {
-	row, raw, err := a.arrFileByGUID(ctx, release.GUID)
-	if err != nil {
-		return nil, err
-	}
-	var link *url.URL
-	var linkErr error
-	opened, err := a.checkArrFileContext(ctx, row, raw, false, func(opened openedArrFile) error {
-		if opened.strm {
-			link, linkErr = readArrSTRM(opened.file)
-		}
-		return nil
-	})
-	if err != nil {
-		switch {
-		case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled), errors.Is(err, core.ErrForegroundOnly):
-			return nil, err
-		default:
-			return nil, core.ErrSourceUnavailable
-		}
-	}
-	f := opened.file
-	_ = f.Close()
-	if !opened.strm {
-		return (adapters.LocalPayload{ArrRef: release.GUID, ReleaseID: release.ID}).Encode(), nil
-	}
-	var data []byte
-	err = linkErr
-	if err == nil {
-		data, err = a.prepareArrSTRM(ctx, row.ID, link, release)
-	}
-	failure := unreachableArrFile{}
-	if err != nil {
-		failure.path = f.Name()
-		if a.log != nil {
-			a.log.Debug("Arr STRM could not open a playable source", "connection", row.ID, "path", f.Name())
-		}
-	}
-	if ctx.Err() == nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
-		a.arrFileChecks.record(row, raw, failure)
-	}
-	if err != nil {
-		return nil, core.ErrSourceUnavailable
-	}
-	return data, nil
-}
-
 func (a *App) prepareArrSTRM(ctx context.Context, connection string, link *url.URL, candidate core.Release) ([]byte, error) {
 	resolved, owned, err := resolveArrSTRM(ctx, a, connection, link)
 	if err != nil {
@@ -121,4 +72,19 @@ func (a *App) prepareArrSTRM(ctx context.Context, connection string, link *url.U
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	return a.debrid.MediaLinkPayload(ctx, candidate)
+}
+
+// strmConnectionID returns the Arr connection a link Ether wrote as a
+// download client names ("…/arr-download/<connection>/stream/…"), or ""
+// for any other link. ResolveSTRM still checks host, path and token.
+func strmConnectionID(link *url.URL) string {
+	if link == nil {
+		return ""
+	}
+	_, rest, ok := strings.Cut(path.Clean(link.Path), "/arr-download/")
+	if !ok {
+		return ""
+	}
+	id, _, _ := strings.Cut(rest, "/")
+	return id
 }

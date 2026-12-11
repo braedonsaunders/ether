@@ -11,6 +11,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -368,7 +369,7 @@ func TestCatalogueInstallRevokeAndAutoUpdate(t *testing.T) {
 	}
 
 	// 3. Install from catalogue via HTTP API sets Verified: true and AutoUpdate: true.
-	installBody := `{"kind":"catalogue","id":"community.plutotv.ether","autoUpdate":true}`
+	installBody := fmt.Sprintf(`{"kind":"catalogue","id":"community.plutotv.ether","autoUpdate":true,"reviewFingerprint":%q}`, preview.ReviewFingerprint)
 	instResp, err := http.Post(apiSrv.URL+"/install", "application/json", strings.NewReader(installBody))
 	if err != nil {
 		t.Fatalf("POST /install: %v", err)

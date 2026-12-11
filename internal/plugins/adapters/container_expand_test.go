@@ -222,11 +222,12 @@ func newContainerExpandHarnessWithEnv(t *testing.T, env *containerExpandEnv, plu
 	mgr.RegisterRuntime("hosted", func(_ plugins.Installed) (plugins.Runtime, error) { return rt, nil })
 
 	items, err := pluginitems.New(ctx, env.db, pluginitems.Options{
-		Caller:   mgr,
-		Health:   mgr,
-		Logger:   log,
-		IsLeader: func() bool { return true },
-		Now:      now,
+		DisableWriteChunkBudget: true,
+		Caller:                  mgr,
+		Health:                  mgr,
+		Logger:                  log,
+		IsLeader:                func() bool { return true },
+		Now:                     now,
 	})
 	if err != nil {
 		cancel()

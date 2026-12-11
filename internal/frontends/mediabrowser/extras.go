@@ -123,6 +123,25 @@ func (i *instance) extraItem(r *http.Request, parent frontend.ItemDetail, clip f
 }
 
 func (i *instance) intros(w http.ResponseWriter, r *http.Request) {
+	if id := r.PathValue("id"); i.protocol == "jellyfin" && frontend.IsCatchUpGUID(id) {
+		viewer, _, err := i.viewer(r)
+		if err != nil || viewer == nil {
+			http.Error(w, "Unauthorized", http.StatusUnauthorized)
+			return
+		}
+		lib, ok := i.host.LiveTV.(frontend.CatchUpLibrary)
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		item, err := lib.CatchUpItem(r.Context(), viewer, id)
+		if err != nil || item.Type != frontend.TypeEpisode {
+			http.NotFound(w, r)
+			return
+		}
+		jsonReply(w, i.queryResult([]any{}, 0, 0))
+		return
+	}
 	detail, ok := i.authorizedItem(w, r)
 	if !ok {
 		return
@@ -135,6 +154,21 @@ func (i *instance) intros(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		limit = n
+	}
+	if i.protocol == "jellyfin" && isJellyfinRoku(device(r)) && limit > 0 {
+		i.noteRokuPreroll(r, detail)
+	}
+	// Android TV asks for its intros at the start of a Play and may close
+	// the player before requesting the feature's PlaybackInfo.
+	viewerPlay := i.protocol == "jellyfin" && strings.EqualFold(device(r).Client, "Jellyfin for Android TV")
+	var featureReady func() bool
+	if !viewerPlay && limit > 0 && i.host.Sessions != nil && i.host.Capabilities != nil && !detail.Title.Key.IsPluginKey() && !detail.Title.Key.IsLocalPersonalKey() &&
+		(detail.Title.Type == frontend.TypeMovie && i.host.Cinema != nil ||
+			i.host.Prerolls != nil && (detail.Title.Type == frontend.TypeMovie || detail.Title.Type == frontend.TypeEpisode)) {
+		viewer := detailViewer(r, i)
+		featureReady = frontend.PreparePreroll(r.Context(), func(ctx context.Context) error {
+			return i.prepareIntroFeature(r.WithContext(ctx), viewer, detail.Title.Key, false)
+		})
 	}
 	var clips []frontend.Extra
 	var preroll frontend.Extra
@@ -175,12 +209,66 @@ func (i *instance) intros(w http.ResponseWriter, r *http.Request) {
 	}
 	items := make([]any, 0, len(clips))
 	for _, clip := range clips {
-		if clip.Key == 0 {
+		if clip.Key == 0 || (isTrailerExtra(clip) && clip.ParentKey == detail.Title.Key) {
 			continue
 		}
 		items = append(items, i.extraItem(r, detail, clip))
 	}
+	if viewerPlay && len(items) > 0 && i.host.Sessions != nil && i.host.Capabilities != nil &&
+		!detail.Title.Key.IsPluginKey() && !detail.Title.Key.IsLocalPersonalKey() {
+		viewer := detailViewer(r, i)
+		featureReady = frontend.PreparePreroll(r.Context(), func(ctx context.Context) error {
+			return i.prepareIntroFeature(r.WithContext(ctx), viewer, detail.Title.Key, viewerPlay)
+		})
+	}
+	if len(items) > 0 && featureReady != nil && !featureReady() {
+		items = []any{}
+	}
 	jsonReply(w, i.queryResult(items, len(items), 0))
+}
+
+func (i *instance) prepareIntroFeature(r *http.Request, viewer *frontend.Viewer, key frontend.RatingKey, viewerPlay bool) error {
+	scope, err := i.versionScope(r, viewer)
+	if err != nil {
+		return err
+	}
+	req := frontend.PlanRequest{
+		Viewer: viewer, Device: scope.Device, Protocol: i.protocol, Item: key, Caps: scope.Caps,
+		Intent: frontend.PlayIntent{ViewerPlay: viewerPlay, Options: frontend.DecideOptions{
+			DirectPlay: true, DirectStream: true, AudioStream: -1, SubtitleStream: -1,
+		}},
+	}
+	handle := r.PathValue("id")
+	if _, err := ids.ParseRatingKeyGUID(handle); err == nil {
+		handle = ""
+	}
+	if sources := route.Query(r.URL.Query(), "MediaSourceId"); len(sources) == 1 && sources[0] != "" {
+		if sourceKey, err := ids.ParseRatingKeyGUID(sources[0]); err != nil || sourceKey != key {
+			handle = sources[0]
+		}
+	}
+	if handle != "" {
+		item, kind, tag, err := i.resolvePlaybackSource(r, scope, key, handle)
+		if err != nil {
+			if parent, version := i.resolveStaleSource(r, scope, handle); parent == key && version {
+				return frontend.ErrVersionUnavailable
+			}
+			// An unrecognized or foreign selection cannot establish that
+			// the authorized feature is unavailable.
+			return nil
+		}
+		if item != key {
+			return nil
+		}
+		if kind == "detail" {
+			req.DetailSource, req.ExpectedSourceETag = handle, tag
+		} else {
+			req.Version, req.ResolvedRelease = handle, tag
+			req.Intent.ExactVersion, req.Intent.AllowVersionFallback = true, true
+		}
+	}
+	_, err = i.host.Sessions.Plan(i.identityContext(r), req)
+	return err
 }
 
 func detailViewer(r *http.Request, i *instance) *frontend.Viewer {
@@ -259,6 +347,13 @@ func (i *instance) extraPlayback(w http.ResponseWriter, r *http.Request, viewer 
 	return true
 }
 
+// Let net/http close a cancelled media request without writing a failure.
+func abortCanceledStream(r *http.Request) {
+	if errors.Is(r.Context().Err(), context.Canceled) {
+		panic(http.ErrAbortHandler)
+	}
+}
+
 func (i *instance) serveExtra(w http.ResponseWriter, r *http.Request, viewer *frontend.Viewer, key frontend.RatingKey) {
 	if key.IsPreroll() && i.host.Prerolls != nil {
 		i.servePreroll(w, r, viewer, key)
@@ -278,11 +373,19 @@ func (i *instance) serveExtra(w http.ResponseWriter, r *http.Request, viewer *fr
 		return
 	}
 
+	dev := device(r)
+	w, r, finish := frontend.TrackExtraResponse(i.host.ExtraStreams, w, r, frontend.PlaySession{
+		UserID: viewer.ID, Username: viewer.Username, ClientID: dev.ID, Key: key, TitleName: clip.Title,
+		Client: frontend.ClientCaps{Protocol: i.protocol, ClientID: dev.ID, Product: dev.Product, DeviceName: dev.DeviceName},
+	})
+	defer finish()
+
 	if streams, ok := i.host.ExtraStreams.(frontend.ProgressiveExtraStreams); ok {
 		err := rangefile.ServeExtra(w, r, streams, key, "extra:"+key.String()+":")
 		if err == nil {
 			return
 		}
+		abortCanceledStream(r)
 		if !errors.Is(err, frontend.ErrNotAvailable) {
 			http.Error(w, "Playback unavailable", http.StatusServiceUnavailable)
 			return
@@ -299,6 +402,7 @@ func (i *instance) serveExtra(w http.ResponseWriter, r *http.Request, viewer *fr
 			}
 			return
 		}
+		abortCanceledStream(r)
 		if !errors.Is(err, frontend.ErrNotAvailable) {
 			http.Error(w, "Playback unavailable", http.StatusServiceUnavailable)
 			return
@@ -306,6 +410,7 @@ func (i *instance) serveExtra(w http.ResponseWriter, r *http.Request, viewer *fr
 	}
 	_, rawURL, headers, err := i.host.ExtraStreams.Open(r.Context(), key)
 	if err != nil || !publicExtraURL(rawURL) {
+		abortCanceledStream(r)
 		http.Error(w, "Playback unavailable", http.StatusServiceUnavailable)
 		return
 	}
@@ -328,6 +433,7 @@ func (i *instance) serveExtra(w http.ResponseWriter, r *http.Request, viewer *fr
 	}
 	response, err := i.extraClient.Do(upstream)
 	if err != nil {
+		abortCanceledStream(r)
 		http.Error(w, "Playback unavailable", http.StatusBadGateway)
 		return
 	}

@@ -173,7 +173,7 @@ func TestAllDebridEvictsStaleMagnetFromListCache(t *testing.T) {
 func TestFetchMetadataFailsOverOn429AcrossProviders(t *testing.T) {
 	h := newHarness(t, 1<<20, "torbox", "realdebrid")
 	h.cacheEverywhere(testHash)
-	e := NewEngine(h.svc, EngineOptions{Inner: &fakeInner{}, Cache: newMemCache(), HedgeDelay: -1, BlockSize: testBlock})
+	e := newFixtureEngine(h.svc, EngineOptions{Inner: &fakeInner{}, Cache: newMemCache(), HedgeDelay: -1, BlockSize: testBlock})
 	defer e.Close()
 
 	var limitedCalls atomic.Int64

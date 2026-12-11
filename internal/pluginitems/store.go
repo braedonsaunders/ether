@@ -108,7 +108,11 @@ func scanItemRowExtra(sc rowScanner, extra ...any) (core.KindItem, core.LibraryI
 		return core.KindItem{}, 0, 0, err
 	}
 	it.Ref = core.ItemRef(refStr)
-	it.Key = core.PluginKey(seq)
+	if seq < 0 {
+		it.Key = core.RatingKey(-seq)
+	} else {
+		it.Key = core.PluginKey(seq)
+	}
 	if parentRef != "" {
 		it.ParentID = core.ItemRef(parentRef).External()
 	}
@@ -3810,8 +3814,12 @@ WHERE plugin_resolutions.negative != 1 OR plugin_resolutions.expires_at <= ?`,
 // SavePartCandidates caches the full ordered list of PlayableSources returned
 // by a plugin's /resolve for ref and optional partIdx until
 // min(min(src.ExpiresAt), now+15m). An existing winning source in the row is
-// preserved while still positive.
-func (s *Service) SavePartCandidates(ctx context.Context, ref core.ItemRef, partIdx *int, sources []core.PlayableSource) error {
+// preserved while still positive, unless the new list omits it: a plugin's
+// fresh answer is authoritative, so a winner it no longer offers is cleared
+// (otherwise a stale pick, e.g. a last-resort copy, is renewed on every
+// resolve). Two sources are the same when their non-empty ids match or when
+// same (optional, supplied by the caller for release-id matching) says so.
+func (s *Service) SavePartCandidates(ctx context.Context, ref core.ItemRef, partIdx *int, sources []core.PlayableSource, same func(saved, cand core.PlayableSource) bool) error {
 	if len(sources) == 0 {
 		return nil
 	}
@@ -3826,17 +3834,51 @@ func (s *Service) SavePartCandidates(ctx context.Context, ref core.ItemRef, part
 	if err != nil {
 		return err
 	}
+	key := resolutionStorageKey(ref, partIdx)
+	dropSrc := "" // saved source JSON to clear; cleared only if the row still holds it
+	var savedPattern, savedJSON string
+	var savedNeg int
+	qerr := s.db.QueryRowContext(ctx,
+		`SELECT pattern, source, negative FROM plugin_resolutions WHERE item_ref = ?`, key,
+	).Scan(&savedPattern, &savedJSON, &savedNeg)
+	if qerr != nil && !errors.Is(qerr, sql.ErrNoRows) {
+		return qerr
+	}
+	if qerr == nil && savedNeg == 0 && savedPattern != "" && savedJSON != "" && savedJSON != "{}" {
+		var saved core.PlayableSource
+		if json.Unmarshal([]byte(savedJSON), &saved) == nil && !candidatesHoldSource(saved, sources, same) {
+			dropSrc = savedJSON
+		}
+	}
 	_, err = s.db.ExecContext(ctx, `
 INSERT INTO plugin_resolutions(item_ref, pattern, source, candidates, negative, expires_at)
 VALUES(?, '', '{}', ?, 0, ?)
 ON CONFLICT(item_ref) DO UPDATE SET
-	pattern    = CASE WHEN plugin_resolutions.negative != 0 THEN '' ELSE plugin_resolutions.pattern END,
-	source     = CASE WHEN plugin_resolutions.negative != 0 THEN '{}' ELSE plugin_resolutions.source END,
+	pattern    = CASE WHEN plugin_resolutions.negative != 0 OR (? != '' AND plugin_resolutions.source = ?) THEN '' ELSE plugin_resolutions.pattern END,
+	source     = CASE WHEN plugin_resolutions.negative != 0 OR (? != '' AND plugin_resolutions.source = ?) THEN '{}' ELSE plugin_resolutions.source END,
 	candidates = excluded.candidates,
 	negative   = 0,
 	expires_at = excluded.expires_at`,
-		resolutionStorageKey(ref, partIdx), string(raw), exp)
+		key, string(raw), exp, dropSrc, dropSrc, dropSrc, dropSrc)
 	return err
+}
+
+// candidatesHoldSource reports whether the saved winner is still offered by
+// cands. A saved source with no id and no matcher cannot be compared, so it is
+// kept.
+func candidatesHoldSource(saved core.PlayableSource, cands []core.PlayableSource, same func(saved, cand core.PlayableSource) bool) bool {
+	if saved.ID == "" && same == nil {
+		return true
+	}
+	for _, c := range cands {
+		if saved.ID != "" && c.ID == saved.ID {
+			return true
+		}
+		if same != nil && same(saved, c) {
+			return true
+		}
+	}
+	return false
 }
 
 // GetPartCandidates looks up a non-expired cached /resolve candidate list for

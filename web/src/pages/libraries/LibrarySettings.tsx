@@ -146,7 +146,8 @@ function previewPresent(resolved: ResolvedPresentations, switches: AppSwitchPatc
 }
 
 function libraryKindValue(lib: Library): string {
-  if (lib.source === "plugin") {
+  if (lib.source === "local-folders") return t("Local folders");
+  if (lib.pluginId && lib.kindKey) {
     const kind = lib.kind?.label?.trim() || lib.kindKey || lib.name;
     const plugin = lib.pluginName?.trim() || lib.pluginId?.trim() || "";
     return plugin && kind.toLocaleLowerCase() !== plugin.toLocaleLowerCase()
@@ -201,7 +202,7 @@ function CardShapeRow({
   return (
     <SettingsRow
       title={t("Card shape")}
-      description={t("How thumbnails are shaped when viewers browse this library.")}
+
       control={
         <div className="w-56">
           <SearchSelect
@@ -220,14 +221,12 @@ function CardShapeRow({
 /** "Show in apps", per protocol (spec §6.2, §15.3). Builtins are synthesised. */
 function PresentationsEditor({
   library,
-  name,
   resolved,
   switches,
   setupBlocked,
   onChange,
 }: {
   library: Library;
-  name: string;
   resolved: ResolvedPresentations;
   switches: AppSwitchPatch;
   setupBlocked: boolean;
@@ -256,9 +255,7 @@ function PresentationsEditor({
           ? t("This library stays hidden in apps until you finish plugin setup.")
           : adapterOnly
             ? t("This library is served only through the plugin’s own app.")
-            : t("Each app shows {name} as its own library. Pick which apps show it.", {
-                name: name.trim() || library.name,
-              })
+            : undefined
       }
     >
       {setupBlocked && library.pluginId ? (
@@ -276,7 +273,6 @@ function PresentationsEditor({
       ) : null}
       <SettingsRow
         title={t("Kind")}
-        description={t("What this library holds.")}
         control={<span className="text-sm font-medium text-fg">{libraryKindValue(library)}</span>}
       />
       {!adapterOnly &&
@@ -399,7 +395,7 @@ function LibraryReleasesSection({ library }: { library: Library }) {
 
   return (
     <section data-testid="library-releases" className="rounded-xl border border-border bg-surface">
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border px-5 py-3.5">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border px-5 py-4">
         <h2 className="text-sm font-semibold text-fg">{t("Releases")}</h2>
         <div className="flex flex-wrap items-center gap-3">
           <Link to="/releases/rules" className="text-xs font-medium text-primary hover:underline">
@@ -715,46 +711,47 @@ export function LibrarySettings({ library, onSaved }: { library: Library; onSave
   });
   return (
     <>
-      <div className="grid items-start gap-5 xl:grid-cols-[minmax(0,1fr)_300px]">
-        <div className="min-w-0 space-y-5">
-          <TitlesComeFrom
-            library={library}
-            sources={draft.sources}
-            onChange={(sources) => setDraft({ ...draft, sources })}
-          >
-            {library.source === "collection" ? (
-              <SettingsRow
-                title={t("Collection")}
-                description={
-                  collectionSources.data?.find((c) => c.id === draft.collectionId)?.name ??
-                  t("Collection")
-                }
-                control={
-                  <Button size="sm" variant="outline" onClick={() => setEditing(true)}>
-                    {t("Change")}
-                  </Button>
-                }
-              />
-            ) : null}
-            {library.source !== "plugin" ? (
-              <SettingsRow
-                title={t("Details from")}
-                description={t("Sets the source for artwork, credits and episode lists.")}
-                control={
-                  <LibraryMetadataSource
-                    mediaType={library.mediaType}
-                    value={draft.metadataSource}
-                    onChange={(metadataSource) => setDraft({ ...draft, metadataSource })}
-                    disabled={saving}
-                  />
-                }
-              />
-            ) : null}
-          </TitlesComeFrom>
+      <div className="grid items-start gap-6 xl:grid-cols-[minmax(0,1fr)_300px]">
+        <div className="min-w-0 space-y-6">
+          {library.source !== "local-folders" ? (
+            <TitlesComeFrom
+              library={library}
+              sources={draft.sources}
+              onChange={(sources) => setDraft({ ...draft, sources })}
+            >
+              {library.source === "collection" ? (
+                <SettingsRow
+                  title={t("Collection")}
+                  description={
+                    collectionSources.data?.find((c) => c.id === draft.collectionId)?.name ??
+                    t("Collection")
+                  }
+                  control={
+                    <Button size="sm" variant="outline" onClick={() => setEditing(true)}>
+                      {t("Change")}
+                    </Button>
+                  }
+                />
+              ) : null}
+              {library.source !== "plugin" ? (
+                <SettingsRow
+                  title={t("Details from")}
+
+                  control={
+                    <LibraryMetadataSource
+                      mediaType={library.mediaType}
+                      value={draft.metadataSource}
+                      onChange={(metadataSource) => setDraft({ ...draft, metadataSource })}
+                      disabled={saving}
+                    />
+                  }
+                />
+              ) : null}
+            </TitlesComeFrom>
+          ) : null}
           <SettingsSection title={t("Basics")}>
             <SettingsRow
               title={t("Name")}
-              description={t("The name viewers see in their apps.")}
               control={
                 <Input
                   aria-label={t("Library name")}
@@ -783,7 +780,6 @@ export function LibrarySettings({ library, onSaved }: { library: Library; onSave
             />
             <SettingsRow
               title={t("Sharing")}
-              description={t("Choose who can open each library on the Viewers page.")}
               control={
                 <Link className={buttonVariants({ variant: "outline", size: "sm" })} to="/viewers">
                   {t("Open Viewers")}
@@ -791,31 +787,18 @@ export function LibrarySettings({ library, onSaved }: { library: Library; onSave
               }
             />
           </SettingsSection>
-          {library.source === "builtin" ? (
-            <SettingsSection title={t("Show in apps")}>
-              <SettingsRow
-                title={t("Show in apps")}
-                description={t(
-                  "Movies and TV Shows appear in every app. Use “Hide from apps” above to hide one.",
-                )}
-                control={
-                  <Link className={buttonVariants({ variant: "outline", size: "sm" })} to="/apps">
-                    {t("Apps")}
-                  </Link>
-                }
-              />
-            </SettingsSection>
-          ) : (
+          {library.source !== "builtin" ? (
             <PresentationsEditor
               library={library}
-              name={draft.name}
               resolved={resolvedPresentations}
               switches={draft.presentApps}
               setupBlocked={setupBlocked}
               onChange={(presentApps) => setDraft({ ...draft, presentApps })}
             />
-          )}
-          {!resolvedPresentations.adapterOnly && library.hasVideo ? (
+          ) : null}
+          {!resolvedPresentations.adapterOnly &&
+          library.hasVideo &&
+          library.source !== "local-folders" ? (
             <LibraryReleasesSection library={library} />
           ) : null}
           {library.source === "plugin" && library.kind?.sync?.mode !== "push" ? (
@@ -839,7 +822,8 @@ export function LibrarySettings({ library, onSaved }: { library: Library; onSave
           {library.source === "builtin" ||
           library.source === "catalogue" ||
           library.source === "collection" ||
-          library.source === "plugin" ? (
+          library.source === "plugin" ||
+          library.source === "local-folders" ? (
             <SettingsSection title={t("Remove")}>
               <SettingsRow
                 title={t("Delete this library")}
@@ -873,7 +857,7 @@ export function LibrarySettings({ library, onSaved }: { library: Library; onSave
         <aside className="rounded-xl border border-border bg-surface p-5 xl:sticky xl:top-5">
           <div className="flex items-center gap-3">
             <LibrarySourceIcon library={library} size={24} />
-            <h2 className="font-semibold">{draft.name}</h2>
+            <h2 className="text-sm font-semibold text-fg">{draft.name}</h2>
           </div>
           {library.itemCount !== undefined ? (
             <p className="mt-4 text-2xl font-semibold">
@@ -909,7 +893,10 @@ export function LibrarySettings({ library, onSaved }: { library: Library; onSave
             </div>
           ) : null}
           <p className="mt-4 text-sm text-fg-muted">
-            {t("Titles from: {sources}", { sources: sourceNames.join(", ") })}
+            {t("Titles from: {sources}", {
+              sources:
+                library.source === "local-folders" ? t("Local folders") : sourceNames.join(", "),
+            })}
           </p>
           <p className="mt-3 text-sm text-fg-muted">
             {draft.hidden

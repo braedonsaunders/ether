@@ -313,6 +313,9 @@ func (m *Manager) SearchRescueWith(ctx context.Context, req core.SearchRequest, 
 				return
 			}
 			res, err := cl.SearchRescue(ctx, req)
+			if !cl.Config().Enabled {
+				return
+			}
 			slots[i].results, slots[i].err = res, err
 			if arrived != nil && err == nil && len(res) > 0 {
 				arrived(res)
@@ -322,9 +325,12 @@ func (m *Manager) SearchRescueWith(ctx context.Context, req core.SearchRequest, 
 	wg.Wait()
 	seen := map[string]int{}
 	var merged []core.Release
-	for _, s := range slots {
+	for i, s := range slots {
+		if !clients[i].Config().Enabled {
+			continue
+		}
 		if s.err != nil {
-			core.NoteSearchIncomplete(ctx)
+			noteSearchMiss(ctx, s.err)
 		}
 		for _, r := range s.results {
 			key := mergeDedupeKey(r)
@@ -343,15 +349,17 @@ type searchOutcome struct {
 	results []core.Release
 	err     error
 	skipped bool
+	name    string
 }
 
 // fleetSearchFailures classifies empty results from a completed fan-out.
 type fleetSearchFailures struct {
 	eligible, budgetErrors int
 	firstNonBudgetErr      error
+	budgetCauses           []error
 }
 
-func (f *fleetSearchFailures) add(err error) {
+func (f *fleetSearchFailures) add(err error, name string) {
 	// Category capability skips are ineligible for the fleet's budget and
 	// error totals. The raw outcome still feeds coverage tracking.
 	if errors.Is(err, ErrCategoryUnsupported) {
@@ -360,6 +368,7 @@ func (f *fleetSearchFailures) add(err error) {
 	f.eligible++
 	if errors.Is(err, core.ErrBudgetExhausted) {
 		f.budgetErrors++
+		f.budgetCauses = append(f.budgetCauses, namedBudgetError(err, name))
 	} else if err != nil && f.firstNonBudgetErr == nil {
 		f.firstNonBudgetErr = err
 	}
@@ -368,7 +377,7 @@ func (f *fleetSearchFailures) add(err error) {
 func (f fleetSearchFailures) err() error {
 	switch {
 	case f.eligible > 0 && f.budgetErrors == f.eligible:
-		return fmt.Errorf("all indexers: %w", core.ErrBudgetExhausted)
+		return core.PublicIndexerBudget(errors.Join(f.budgetCauses...))
 	case f.firstNonBudgetErr != nil:
 		return f.firstNonBudgetErr
 	case f.budgetErrors > 0:
@@ -386,9 +395,9 @@ func classifySearchOutcomes(ctx context.Context, outcomes []searchOutcome) ([]co
 		if s.skipped {
 			continue
 		}
-		failures.add(s.err)
+		failures.add(s.err, s.name)
 		if s.err != nil {
-			core.NoteSearchIncomplete(ctx)
+			noteSearchMiss(ctx, s.err)
 		}
 		for _, r := range s.results {
 			key := mergeDedupeKey(r)
@@ -468,13 +477,22 @@ func (m *Manager) SearchWith(ctx context.Context, req core.SearchRequest, arrive
 			var res []core.Release
 			var err error
 			ctx, partial := core.WithSourcePartial(ctx)
-			slotArrived, flush := arrived, func() {}
+			var slotArrived func([]core.Release)
+			flush := func() {}
+			if arrived != nil {
+				slotArrived = func(batch []core.Release) {
+					if cl.Config().Enabled {
+						arrived(batch)
+					}
+				}
+			}
 			if arrived != nil && cfg.IsAddon() && core.HasIndexerStatusObserver(ctx) {
 				// An add-on answers in one piece. Its rows follow its status,
 				// so a caller that stops on the first rows already knows
 				// whether the source called its answer partial.
 				var held [][]core.Release
 				var heldMu sync.Mutex
+				publish := slotArrived
 				slotArrived = func(batch []core.Release) {
 					heldMu.Lock()
 					held = append(held, batch)
@@ -484,7 +502,7 @@ func (m *Manager) SearchWith(ctx context.Context, req core.SearchRequest, arrive
 					heldMu.Lock()
 					defer heldMu.Unlock()
 					for _, batch := range held {
-						arrived(batch)
+						publish(batch)
 					}
 				}
 			}
@@ -498,6 +516,10 @@ func (m *Manager) SearchWith(ctx context.Context, req core.SearchRequest, arrive
 				}
 			} else {
 				res, err = m.searchClientCoalescedWith(ctx, cl, req, slotArrived)
+			}
+			if !cl.Config().Enabled {
+				slots[i].skipped = true
+				return
 			}
 			if fallbacks.stop != nil && err == nil {
 				fallbacks.answered(res)
@@ -515,7 +537,7 @@ func (m *Manager) SearchWith(ctx context.Context, req core.SearchRequest, arrive
 	wg.Wait()
 	timings := make([]SearchTiming, 0, len(clients))
 	for i, s := range slots {
-		if !s.skipped {
+		if !s.skipped && clients[i].Config().Enabled {
 			label := clients[i].Name()
 			e := ""
 			if s.err != nil {
@@ -532,7 +554,7 @@ func (m *Manager) SearchWith(ctx context.Context, req core.SearchRequest, arrive
 	day := time.Now().UTC().Format("2006-01-02")
 	for i, s := range slots {
 		shareKey := clients[i].Name() + "|" + purpose
-		outcomes[i] = searchOutcome{results: s.results, err: s.err, skipped: s.skipped}
+		outcomes[i] = searchOutcome{results: s.results, err: s.err, skipped: s.skipped || !clients[i].Config().Enabled, name: clients[i].Config().Name}
 		if s.err != nil {
 			if !errors.Is(s.err, errSpeculativeShare) || m.shouldLogSpeculativeShare(shareKey, day) {
 				m.logSearchFailure(ctx, clients[i], req, s.err)
@@ -650,5 +672,19 @@ func (m *Manager) FetchNZB(ctx context.Context, r core.Release) ([]byte, error) 
 		}
 	}
 	b, _, err := cl.fetchNZBReporting(ctx, r)
-	return b, err
+	return b, namedBudgetError(err, cl.Config().Name)
+}
+
+func namedBudgetError(err error, name string) error {
+	var existing *core.IndexerBudgetError
+	if errors.Is(err, core.ErrBudgetExhausted) && !errors.As(err, &existing) {
+		var api *APIError
+		var rateLimit *RateLimitError
+		waiting := errors.As(err, &rateLimit)
+		if errors.As(err, &api) {
+			waiting = !quotaDescription(api.Description) && api.Code != 500 && api.Code != 501
+		}
+		return &core.IndexerBudgetError{Names: []string{name}, Waiting: waiting, Cause: err}
+	}
+	return err
 }

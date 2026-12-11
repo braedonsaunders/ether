@@ -57,8 +57,8 @@ func TestTemplatesAllValidAndRunnable(t *testing.T) {
 	ctx := context.Background()
 
 	tpls := Templates()
-	if len(tpls) != 7 {
-		t.Fatalf("expected 7 templates, got %d", len(tpls))
+	if len(tpls) != 6 {
+		t.Fatalf("expected 6 templates, got %d", len(tpls))
 	}
 
 	for _, tpl := range tpls {
@@ -270,7 +270,7 @@ func TestSlotPrewiringAndHTTPRoutes(t *testing.T) {
 }
 
 func TestActionSlotScaffold(t *testing.T) {
-	for _, tc := range []struct{ template, action string }{{"page", "createHighlight"}, {"list", "syncShelf"}, {"local_files", "matchFolder"}} {
+	for _, tc := range []struct{ template, action string }{{"page", "createHighlight"}, {"list", "syncShelf"}} {
 		t.Run(tc.template, func(t *testing.T) {
 			tpl, ok := LookupTemplate(tc.template)
 			if !ok {

@@ -734,29 +734,34 @@ func (c *Catalog) hydrateShows(ctx context.Context, items []core.Title) error {
 		// when an earlier season is missing or has no known count.
 		seasons := show.seasonCounts
 		t := &items[i]
-		if t.Type != core.TypeEpisode || t.Season <= 1 || t.Episode <= 0 || seasons == nil {
+		if t.Type != core.TypeEpisode {
 			continue
 		}
-		total := 0
-		for s := 1; s < t.Season; s++ {
-			if seasons[s] <= 0 {
-				total = -1
-				break
+		if t.Season > 1 && t.Episode > 0 && seasons != nil {
+			total := 0
+			for s := 1; s < t.Season; s++ {
+				if seasons[s] <= 0 {
+					total = -1
+					break
+				}
+				total += seasons[s]
 			}
-			total += seasons[s]
+			// TMDB splits some anime into story-arc seasons that keep absolute
+			// episode numbers ("One Piece" season 18 = episodes 749-803). There
+			// the in-season number is already counted from the series start: it
+			// exceeds the season's own episode count, so adding the prior
+			// seasons' total again double-counts it (749 -> 1497). A normal
+			// per-season index never exceeds its season's count, and requiring
+			// it to pass the prior seasons' total too keeps an airing season
+			// whose count lags (E9 of 8 listed) on the per-season path.
+			if own := seasons[t.Season]; own > 0 && t.Episode > own && t.Episode > total {
+				t.AbsoluteEpisode = t.Episode
+			} else if total >= 0 {
+				t.AbsoluteEpisode = total + t.Episode
+			}
 		}
-		// TMDB splits some anime into story-arc seasons that keep absolute
-		// episode numbers ("One Piece" season 18 = episodes 749-803). There
-		// the in-season number is already counted from the series start: it
-		// exceeds the season's own episode count, so adding the prior
-		// seasons' total again double-counts it (749 -> 1497). A normal
-		// per-season index never exceeds its season's count, and requiring
-		// it to pass the prior seasons' total too keeps an airing season
-		// whose count lags (E9 of 8 listed) on the per-season path.
-		if own := seasons[t.Season]; own > 0 && t.Episode > own && t.Episode > total {
-			t.AbsoluteEpisode = t.Episode
-		} else if total >= 0 {
-			t.AbsoluteEpisode = total + t.Episode
+		if t.ShowEpisodeCount > 0 && t.AbsoluteEpisode > t.ShowEpisodeCount {
+			t.ShowEpisodeCount = t.AbsoluteEpisode
 		}
 	}
 	return nil
@@ -825,13 +830,21 @@ func (c *Catalog) querySeriesIdentities(ctx context.Context, showArgs []any, nee
 	if len(countArgs) != 0 {
 		countKeys, countBound := c.hydrationKeys(countArgs)
 		seasonCounts = "CASE WHEN wanted.key IN (" + countKeys + ") THEN " +
-			snapshot(tuple+"(s.season,s.child_count) ORDER BY s.key", "catalog_titles s WHERE s.type='season' AND s.season>0 AND s.show_key=wanted.key") +
+			snapshot(tuple+"(s.season,s.child_count) ORDER BY s.key", "catalog_titles s WHERE s.type='season' AND s.season>0 AND s.show_key=wanted.key AND (wanted.key>=5000000000000000 OR s.key<5000000000000000)") +
 			" ELSE '[]' END"
 		bound = countBound
 	}
+	// Recover a show's total episodes from its canonical season rows when
+	// leaf_count is 0 (e.g. wiped by an earlier non-TMDB provider refresh),
+	// ignoring allocated alternate-order seasons and zero-count TVDB manifest
+	// stubs while still treating incomplete/gapped season sets as unknown (0).
+	canonicalSeason := "s.type='season' AND s.season>0 AND s.show_key=wanted.key AND (wanted.key>=5000000000000000 OR (s.key<5000000000000000 AND NOT (s.tmdb_id=0 AND s.tvdb>0 AND s.child_count<=0)))"
+	leafTotal := "CASE WHEN COALESCE(t.leaf_count,0)>0 THEN t.leaf_count " +
+		"WHEN NOT EXISTS (SELECT 1 FROM catalog_titles s WHERE " + canonicalSeason + " AND s.child_count<=0) " +
+		"THEN COALESCE((SELECT SUM(s.child_count) FROM catalog_titles s WHERE " + canonicalSeason + "),0) ELSE 0 END"
 	q := `WITH wanted(key) AS (` + showKeys + `)
 SELECT wanted.key,COALESCE(t.imdb,''),COALESCE(t.tvdb,0),COALESCE(t.year,0),COALESCE(t.original_title,''),
-	COALESCE(t.title,''),COALESCE(t.content_rating,''),COALESCE(t.english_title,''),COALESCE(t.enforcement_rating,''),COALESCE(t.certifications,''),COALESCE(t.leaf_count,0),
+	COALESCE(t.title,''),COALESCE(t.content_rating,''),COALESCE(t.english_title,''),COALESCE(t.enforcement_rating,''),COALESCE(t.certifications,''),` + leafTotal + `,
 	` + snapshot("keyword", "catalog_keywords WHERE key=wanted.key") + ", " +
 		snapshot("title", "catalog_alt_titles WHERE key=wanted.key") + ", " + seasonCounts +
 		" FROM wanted LEFT JOIN catalog_titles t ON t.key=wanted.key"
@@ -945,6 +958,10 @@ type upsertOpts struct {
 	airDates        bool
 	releaseDates    *tmdb.ReleaseDates
 	replaceMetadata bool
+	// preserveCounts keeps stored non-zero child_count/leaf_count when a
+	// provider detail payload (such as TVDB series extended) carries no
+	// series-wide season/episode totals.
+	preserveCounts bool
 	// ratingCuts, set by upsertMany, limits rating, vote and popularity
 	// wobbles to the writes rating_drift.go keeps.
 	ratingCuts *ratingCuts
@@ -1384,12 +1401,21 @@ func upsertTitleRow(ctx context.Context, tx *sql.Tx, t core.Title, o upsertOpts,
 	}
 	if o.replaceMetadata {
 		// Ordinary summary writes preserve blank fields. An explicit provider
-		// refresh can also withdraw an overview or an image.
+		// refresh can also withdraw an overview or an image. Providers without
+		// series-level counts (TVDB) preserve existing non-zero counts.
+		preserveCounts := 0
+		if o.preserveCounts {
+			preserveCounts = 1
+		}
 		_, err = tx.ExecContext(ctx, `UPDATE catalog_titles SET tagline=?, summary=?, poster=?, backdrop=?, still=?, logo=?,
-		 child_count=?, leaf_count=?, collection_id=?, collection_name=?, fetched_at=?,
+		 child_count=CASE WHEN ?=0 OR ?<>0 THEN ? ELSE child_count END,
+		 leaf_count=CASE WHEN ?=0 OR ?<>0 THEN ? ELSE leaf_count END,
+		 collection_id=?, collection_name=?, fetched_at=?,
 		 detail_at=CASE WHEN ?=1 THEN ? ELSE detail_at END WHERE key=?`,
 			t.Tagline, t.Summary, t.PosterPath, t.BackdropPath, t.StillPath, t.LogoPath,
-			t.ChildCount, t.LeafCount, t.CollectionID, t.CollectionName, now, detailInt, now, int64(t.Key))
+			preserveCounts, t.ChildCount, t.ChildCount,
+			preserveCounts, t.LeafCount, t.LeafCount,
+			t.CollectionID, t.CollectionName, now, detailInt, now, int64(t.Key))
 		if err != nil {
 			return err
 		}

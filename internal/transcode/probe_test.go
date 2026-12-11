@@ -365,3 +365,24 @@ func TestProbeFailure(t *testing.T) {
 		t.Errorf("cancelled probe err = %v", err)
 	}
 }
+
+func TestProbeRetriesMissingRemuxTracks(t *testing.T) {
+	partial := `{"streams":[
+		{"index":0,"codec_type":"video","codec_name":"hevc","width":3840,"height":2160},
+		{"index":1,"codec_type":"audio","codec_name":"dts","channels":6,"sample_rate":"48000","tags":{"language":"ger"}}
+	],"format":{"format_name":"matroska,webm","duration":"100","nb_streams":4}}`
+	for _, full := range []bool{false, true} {
+		fr := newFakeRunner()
+		fr.probeJSON = []string{partial}
+		if full {
+			fr.probeJSON = append(fr.probeJSON, string(loadGolden(t, "mkv_truehd_atmos.json")))
+		}
+		info, err := probe(t.Context(), fr, "ffprobe", "remux.mkv")
+		if err != nil || len(fr.probeCalls) != 2 || info.StreamListIncomplete == full {
+			t.Fatalf("full=%t: info=%+v calls=%d err=%v", full, info, len(fr.probeCalls), err)
+		}
+		if full && len(info.Streams) != 4 {
+			t.Fatalf("stream list = %+v", info.Streams)
+		}
+	}
+}

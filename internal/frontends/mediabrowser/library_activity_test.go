@@ -306,3 +306,31 @@ func TestJellyfinResumeStaysOnPlayableItems(t *testing.T) {
 		}
 	}
 }
+
+func TestJellyfinLatestUnavailableParent(t *testing.T) {
+	viewer := &frontend.Viewer{ID: 1}
+	identity := frontendtest.Identity{ResolveFunc: func(context.Context, string) (*frontend.Viewer, error) { return viewer, nil }}
+	inst, err := (Jellyfin{MachineID: "test"}).Mount(t.Context(), frontend.Host{Identity: identity, Experience: &activityFake{viewer: viewer}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	userID, _ := ids.GUID(ids.User, viewer.ID)
+	otherUser, _ := ids.GUID(ids.User, viewer.ID+1)
+	goneView, _ := ids.GUID(ids.View, 99)
+	for _, tc := range []struct {
+		path   string
+		status int
+	}{
+		{"/Items/Latest?userId=" + userID, 200},
+		{"/Users/" + userID + "/Items/Latest?", 200},
+		{"/Items/Latest?userId=" + otherUser, 401},
+	} {
+		r := httptest.NewRequest("GET", tc.path+"&parentId="+goneView, nil)
+		r.Header.Set("Authorization", `MediaBrowser Token="grant", DeviceId="tv"`)
+		w := httptest.NewRecorder()
+		inst.Handler().ServeHTTP(w, r)
+		if w.Code != tc.status || (w.Code == 200 && strings.TrimSpace(w.Body.String()) != "[]") {
+			t.Fatalf("%s returned %d: %s", tc.path, w.Code, w.Body.String())
+		}
+	}
+}

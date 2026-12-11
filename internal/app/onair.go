@@ -1,7 +1,6 @@
 package app
 
 import (
-	"bytes"
 	"context"
 	"github.com/braedonsaunders/ether/internal/admin"
 	"github.com/braedonsaunders/ether/internal/artwork"
@@ -10,6 +9,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/extras"
+	kitimages "github.com/braedonsaunders/ether/internal/frontend/kit/images"
 	"github.com/braedonsaunders/ether/internal/livetv"
 	"github.com/braedonsaunders/ether/internal/llm"
 	"github.com/braedonsaunders/ether/internal/onair"
@@ -60,8 +60,7 @@ func (a *App) buildOnAir() error {
 			if e != nil {
 				return nil, e
 			}
-			im, _, e := image.Decode(bytes.NewReader(b))
-			return im, e
+			return kitimages.DecodeRaster(b)
 		}
 	}
 	if a.transcoder != nil {

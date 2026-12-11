@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"slices"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
@@ -62,6 +63,9 @@ func migrateContentScope(ctx context.Context, tx *sql.Tx) error {
 }
 
 func scopeForType(mediaType string) []string {
+	if canonical, ok := canonicalPluginMediaType(mediaType); ok {
+		return []string{canonical}
+	}
 	switch mediaType {
 	case MediaMixed:
 		return []string{MediaMovie, MediaShow}
@@ -80,23 +84,25 @@ func (s *Service) normalizeScope(ctx context.Context, sp *core.CollectionSpec) {
 		return
 	}
 	libraries := s.librarySections(ctx)
-	var movie, show bool
+	var kinds []core.MediaType
 	for _, scope := range sp.ContentScope {
+		if scope == "all" {
+			sp.MediaType = MediaMixed
+			return
+		}
 		typ := core.MediaType(scope)
 		if id, exact := core.ParseCollectionLibraryScope(scope); exact {
 			typ = libraries[int(id)]
 		}
-		movie = movie || typ == core.TypeMovie
-		show = show || typ == core.TypeShow
+		if typ != "" && !slices.Contains(kinds, typ) {
+			kinds = append(kinds, typ)
+		}
 	}
-	switch {
-	case movie && !show:
-		sp.MediaType = MediaMovie
-	case show && !movie:
-		sp.MediaType = MediaShow
-	default:
-		sp.MediaType = MediaMixed
+	if len(kinds) == 1 {
+		sp.MediaType = string(kinds[0])
+		return
 	}
+	sp.MediaType = MediaMixed
 }
 
 // WithScopeMembers supplies membership for an exact catalogue library.
@@ -109,17 +115,64 @@ func (s *Service) scopedMembers(ctx context.Context, sp core.CollectionSpec, key
 		return nil, nil
 	}
 	members := make(map[core.RatingKey]bool)
+	var pluginIDs map[core.RatingKey]PluginItemIdentity
+	ensurePluginIDs := func() (map[core.RatingKey]PluginItemIdentity, error) {
+		if pluginIDs != nil {
+			return pluginIDs, nil
+		}
+		pluginIDs = make(map[core.RatingKey]PluginItemIdentity)
+		pc := s.pluginCatalog()
+		if pc == nil {
+			return pluginIDs, nil
+		}
+		var plugKeys []core.RatingKey
+		for _, k := range keys {
+			if k.IsPluginKey() {
+				plugKeys = append(plugKeys, k)
+			}
+		}
+		if len(plugKeys) == 0 {
+			return pluginIDs, nil
+		}
+		ids, err := pc.Identities(ctx, plugKeys)
+		if err != nil {
+			return nil, err
+		}
+		pluginIDs = ids
+		return pluginIDs, nil
+	}
 	for _, scope := range sp.ContentScope {
-		switch scope {
-		case MediaMovie, MediaShow:
+		switch {
+		case scope == "all":
 			for _, key := range keys {
+				members[key] = true
+			}
+		case scope == MediaMovie, scope == MediaShow:
+			for _, key := range keys {
+				if key.IsPluginKey() {
+					continue
+				}
 				if scope == MediaMovie && key.Kind() == core.KindMovie ||
 					scope == MediaShow && (key.Kind() == core.KindShow || key.Kind() == core.KindSeason || key.Kind() == core.KindEpisode) {
 					members[key] = true
 				}
 			}
+		case isPluginMediaType(scope):
+			canonical, _ := canonicalPluginMediaType(scope)
+			ids, err := ensurePluginIDs()
+			if err != nil {
+				return nil, err
+			}
+			for _, key := range keys {
+				if id, ok := ids[key]; ok && string(core.PluginMediaType(id.PluginID, id.KindKey)) == canonical {
+					members[key] = true
+				}
+			}
 		default:
-			id, _ := core.ParseCollectionLibraryScope(scope)
+			id, ok := core.ParseCollectionLibraryScope(scope)
+			if !ok {
+				continue
+			}
 			if s.scopeMembers == nil {
 				return nil, core.ErrNotAvailable
 			}

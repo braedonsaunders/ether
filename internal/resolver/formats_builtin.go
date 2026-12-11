@@ -20,6 +20,7 @@ var builtinFormatNames = map[string]string{
 	core.FormatHDR10:                   "HDR10",
 	core.FormatAtmos:                   "Atmos",
 	core.FormatRepackProper:            "Repack/Proper",
+	core.FormatChapters:                "Likely has chapters",
 	core.FormatLowBitrate:              "Low bitrate",
 	core.FormatPreferredLanguage:       "Preferred language",
 	core.FormatPreferredLanguageRegion: "Preferred language (other region)",

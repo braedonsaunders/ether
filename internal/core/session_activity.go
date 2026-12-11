@@ -31,6 +31,9 @@ const (
 	// PlayingEvidenceWindowLive is how recently a Live TV viewer must have
 	// consumed live media bytes/segments to count as playing.
 	PlayingEvidenceWindowLive = 30 * time.Second
+
+	// PlayingEvidenceWindowShort covers brief gaps between reads of clips.
+	PlayingEvidenceWindowShort = 5 * time.Second
 )
 
 // SessionActivity is an optional output-session extension. Only authenticated,

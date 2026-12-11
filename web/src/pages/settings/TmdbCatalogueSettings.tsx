@@ -75,7 +75,6 @@ function ObscureTitles({
               "Hidden titles are still found by search. Lowering the bar fills in the library over time.",
             )}
           </p>
-          {preset === "custom" && <p>{t("Custom limits are set under More options.")}</p>}
           {progress?.running ? (
             <p role="status">
               {progress.planned
@@ -213,7 +212,6 @@ export function TmdbCatalogueSettings({
           title={t("Full re-sync")}
           description={
             <div className="space-y-1">
-              <p>{t("Refresh the entire TMDB catalogue.")}</p>
               {sync?.running ? (
                 <p role="status">
                   {t("Syncing… {titles} titles checked", {

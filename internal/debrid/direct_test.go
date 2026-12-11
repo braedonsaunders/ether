@@ -65,6 +65,8 @@ type directRig struct {
 	cdnFail                  atomic.Int64 // answer this many CDN requests with 403
 	cdnThrottled             atomic.Bool
 	cdnStub                  atomic.Bool
+	rotateTarget             atomic.Bool
+	oldTargetHits            atomic.Int64
 	svc                      *Service
 }
 
@@ -80,6 +82,13 @@ func newDirectRig(t *testing.T, cfg config.Debrid) *directRig {
 		r.mu.Lock()
 		r.cdnHeaders = append(r.cdnHeaders, req.Header.Get("X-Addon-Key"))
 		r.mu.Unlock()
+		if req.URL.Path == "/old/Movie.2014.1080p.mkv" {
+			r.oldTargetHits.Add(1)
+			if r.rotateTarget.Load() {
+				http.NotFound(w, req)
+				return
+			}
+		}
 		if r.cdnThrottled.Load() {
 			w.Header().Set("Retry-After", "300")
 			w.WriteHeader(http.StatusTooManyRequests)
@@ -108,6 +117,13 @@ func newDirectRig(t *testing.T, cfg config.Debrid) *directRig {
 		case "/" + addonKey + "/resolve":
 			r.resolves.Add(1)
 			http.Redirect(w, req, "http://cdn.test/dl/Movie.2014.1080p.mkv", http.StatusFound)
+		case "/" + addonKey + "/rotate":
+			r.resolves.Add(1)
+			target := "http://cdn.test/old/Movie.2014.1080p.mkv"
+			if r.rotateTarget.Load() {
+				target = "http://cdn.test/new/Movie.2014.1080p.mkv"
+			}
+			http.Redirect(w, req, target, http.StatusFound)
 		case "/" + addonKey + "/same-origin.mkv":
 			serve(w, req, directSize, "same-origin.mkv")
 		case "/" + addonKey + "/placeholder":
@@ -351,6 +367,66 @@ func TestEngineReadsDirectStreamsAndRefreshesThroughTheLink(t *testing.T) {
 		if h != "" {
 			t.Fatal("addon header sent to the CDN")
 		}
+	}
+}
+
+func TestEngineRenewsSavedAddonTargetOnResume(t *testing.T) {
+	r := newDirectRig(t, config.Debrid{CachedOnly: true, ReadAheadChunks: -1})
+	eng := NewEngine(r.svc, EngineOptions{BlockSize: testBlock, HedgeDelay: -1, Logger: r.svc.log})
+	defer eng.Close()
+	play := core.WithOnDemandPlay(context.Background(), &core.OnDemandPlay{})
+	rel := r.release("rotate")
+	rel.StreamOnDemand = true
+	rel.AddonStream = &core.AddonStreamRef{IndexerID: "addon"}
+	r.svc.opts.RefreshAddonStream = func(context.Context, core.AddonStreamRef) (core.Release, error) {
+		return core.Release{}, errors.New("the saved add-on link should resolve without a new search")
+	}
+	raw, err := r.svc.DirectPayload(context.Background(), rel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.rotateTarget.Store(true)
+	src, err := eng.Open(play, rel.ID, raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+	stream := src.(*httpSource)
+	_, changed := stream.AddonResumePayload()
+	const offset = 17 << 20
+	buf := make([]byte, 4096)
+	if n, err := stream.ReadAtContext(play, buf, offset); err != nil || n != len(buf) {
+		t.Fatalf("resumed read: got %d bytes, error %v", n, err)
+	}
+	for i, b := range buf {
+		if b != byte((offset+i)%251) {
+			t.Fatalf("wrong byte at offset %d", offset+i)
+		}
+	}
+	if got := r.oldTargetHits.Load(); got != 2 {
+		t.Fatalf("old target requests = %d, want one initial probe and one failed range", got)
+	}
+	if got := r.resolves.Load(); got != 2 {
+		t.Fatalf("add-on requests = %d, want one initial probe and one renewal", got)
+	}
+	saved, err := DecodePayload(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const newTarget = "http://cdn.test/new/Movie.2014.1080p.mkv"
+	select {
+	case <-changed:
+	default:
+		t.Fatal("the resume payload did not report the new target")
+	}
+	current, _ := stream.AddonResumePayload()
+	if current.URL != newTarget || current.Link != saved.Link {
+		t.Fatal("renewal did not keep both the new target and the original link")
+	}
+	failover := core.WithOnDemandPlay(context.Background(), &core.OnDemandPlay{})
+	refreshed, err := r.svc.Refresh(failover, saved, true)
+	if err != nil || refreshed.URL != newTarget {
+		t.Fatalf("forced refresh did not renew the saved target: %v", err)
 	}
 }
 

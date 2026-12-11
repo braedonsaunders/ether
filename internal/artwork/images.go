@@ -108,7 +108,8 @@ type ImagesOptions struct {
 	// MemoryBytes bounds the in-memory LRU (default 64 MiB).
 	MemoryBytes int64
 	// DiskBytes bounds the disk cache (default 512 MiB). Trimming runs in the
-	// background, so the cache may briefly exceed it.
+	// background. Writes reserve space for their temporary files and stop
+	// admitting files when the eviction headroom is full.
 	DiskBytes int64
 	// HTTPClient fetches images (default: 20 s timeout).
 	HTTPClient *http.Client
@@ -139,6 +140,7 @@ type Images struct {
 	o             ImagesOptions
 	log           *slog.Logger
 	guardedClient *http.Client
+	urlRaster     *SVGRasterizer
 
 	mu           sync.Mutex
 	items        *lru.Cache[string, *memImage]
@@ -161,10 +163,11 @@ type Images struct {
 	// diskMu guards the in-memory index of the disk cache (diskIdx, diskLRU,
 	// diskUsed) and every file replace or removal under o.Dir, so eviction
 	// and accounting never disagree with a concurrent write.
-	diskMu   sync.Mutex
-	diskIdx  map[string]*diskEntry
-	diskLRU  *list.List // *diskEntry, most recently used first
-	diskUsed int64
+	diskMu       sync.Mutex
+	diskIdx      map[string]*diskEntry
+	diskLRU      *list.List // *diskEntry, most recently used first
+	diskUsed     int64
+	diskReserved int64
 
 	// bg tracks admitted immutable fetches and the disk trimmer so Close can
 	// wait for them. trimRunning/trimAgain are guarded by mu.
@@ -251,6 +254,7 @@ func NewImages(o ImagesOptions) *Images {
 		o:              o,
 		log:            o.Logger,
 		guardedClient:  guard.Client(o.HTTPClient),
+		urlRaster:      NewSVGRasterizer(),
 		items: lru.New(lru.Options[string, *memImage]{MaxCost: o.MemoryBytes, Cost: func(_ string, img *memImage) int64 {
 			return int64(len(img.data))
 		}}),
@@ -361,7 +365,7 @@ func (im *Images) InvalidateTMDB(paths []string) {
 	}
 }
 
-// GetCachedURL serves an already-authorized remote image URL through the disk
+// GetCachedURL serves a remote image URL through the disk
 // store. Immutable TMDB image URLs share the same key as Get and are never
 // revalidated; other HTTP(S) URLs follow third-party freshness and background
 // conditional revalidation.
@@ -376,7 +380,7 @@ func (im *Images) GetCachedURL(ctx context.Context, rawURL string) ([]byte, stri
 		}
 		return im.getImmutableURL(ctx, key, im.o.HTTPClient, rawURL)
 	}
-	return im.GetURL(ctx, rawURL)
+	return im.GetUntrustedURL(ctx, rawURL)
 }
 
 // GetURL fetches an owner-supplied image URL (custom collection art). Only
@@ -393,9 +397,17 @@ func (im *Images) GetURL(ctx context.Context, rawURL string) ([]byte, string, er
 }
 
 // GetUntrustedURL fetches a URL supplied by a remote feed, preventing it from
-// reaching private addresses or rebinding across redirects. Owner-configured
-// collection URLs continue to use GetURL and retain their existing behavior.
+// reaching private addresses or rebinding across redirects. SVGs are returned
+// as PNG after validation and rendering, including on cache hits.
 func (im *Images) GetUntrustedURL(ctx context.Context, rawURL string) ([]byte, string, error) {
+	data, ct, err := im.getUntrustedURL(ctx, rawURL)
+	if err != nil || !strings.HasPrefix(ct, "image/svg+xml") {
+		return data, ct, err
+	}
+	return im.urlRaster.Rasterize(ctx, "", data, RasterOptions{Format: "png"})
+}
+
+func (im *Images) getUntrustedURL(ctx context.Context, rawURL string) ([]byte, string, error) {
 	if !strings.HasPrefix(rawURL, "https://") && !strings.HasPrefix(rawURL, "http://") {
 		return nil, "", ErrInvalidPath
 	}
@@ -1229,6 +1241,27 @@ func (im *Images) writeDisk(key string, data []byte) {
 	if im.o.Dir == "" {
 		return
 	}
+	size := int64(len(data))
+	budget := im.o.DiskBytes
+	// Reserve staging space as well as published cache bytes. Allow one
+	// image worth of headroom so eviction can stay off the request path.
+	headroom := min(budget, int64(maxImageBytes)+64<<10)
+	im.diskMu.Lock()
+	over := im.diskUsed > budget
+	if size > budget || size > budget+headroom-im.diskUsed-im.diskReserved {
+		im.diskMu.Unlock()
+		if over {
+			im.scheduleTrim()
+		}
+		return
+	}
+	im.diskReserved += size
+	im.diskMu.Unlock()
+	defer func() {
+		im.diskMu.Lock()
+		im.diskReserved -= size
+		im.diskMu.Unlock()
+	}()
 	p := im.diskPath(key)
 	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 		return
@@ -1253,8 +1286,8 @@ func (im *Images) writeDisk(key string, data []byte) {
 		_ = os.Remove(tmp)
 		return
 	}
-	im.diskPutLocked(p, int64(len(data)))
-	over := im.o.DiskBytes > 0 && im.diskUsed > im.o.DiskBytes
+	im.diskPutLocked(p, size)
+	over = im.diskUsed > budget
 	im.diskMu.Unlock()
 	if over {
 		im.scheduleTrim() // eviction never runs on the request path

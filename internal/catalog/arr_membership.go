@@ -16,9 +16,9 @@ func arrLibrarySource(f core.Filter) string {
 }
 
 // SQLite can satisfy an ORDER BY by walking a catalogue-wide sort index.
-// Keep Arr listings on their bounded candidate keys and sort that set.
+// Keep Arr and local-folder listings on their bounded candidate keys and sort that set.
 func (c *Catalog) arrIndexHint(f core.Filter) string {
-	if arrLibrarySource(f) != "" && store.DialectOf(c.db) == store.SQLite {
+	if ownedLibrarySource(f) && store.DialectOf(c.db) == store.SQLite {
 		return " NOT INDEXED"
 	}
 	return ""
@@ -104,8 +104,8 @@ func (c *Catalog) arrStoredChildCondition(alias string, f core.Filter, kind core
 }
 
 // ArrLibraryDownloaded permits direct detail and playback for media in an
-// Arr library, even when the caller only has a title key. Browse and search
-// still evaluate their own library scope before returning results.
+// Arr or Local folders library, even when the caller only has a title key.
+// Browse and search still evaluate their own library scope before returning results.
 func (c *Catalog) ArrLibraryDownloaded(ctx context.Context, key core.RatingKey) bool {
 	return c.arrLibraryDownloaded(ctx, key, "", nil)
 }
@@ -128,13 +128,16 @@ func (c *Catalog) arrLibraryDownloaded(ctx context.Context, key core.RatingKey, 
 		" AND d.key=t.key AND d.kind=t.type) OR (t.type='season' AND " + arrChildDownloaded("t", source, core.TypeSeason) +
 		") OR (t.type='episode' AND " + arrChildDownloaded("t", source, core.TypeEpisode) + "))"
 	var one int
-	return c.db.QueryRowContext(ctx, "SELECT 1 FROM catalog_titles t WHERE t.key=? AND t.adult=0 AND EXISTS "+
-		"(SELECT 1 FROM libraries l WHERE "+library+libraryScope+" AND "+downloaded+")", append([]any{key}, args...)...).Scan(&one) == nil
+	if c.db.QueryRowContext(ctx, "SELECT 1 FROM catalog_titles t WHERE t.key=? AND t.adult=0 AND EXISTS "+
+		"(SELECT 1 FROM libraries l WHERE "+library+libraryScope+" AND "+downloaded+")", append([]any{key}, args...)...).Scan(&one) == nil {
+		return true
+	}
+	return c.localLibraryMatched(ctx, key, libraryScope, args)
 }
 
 // ArrChildren lists the mirrored children reported downloaded by the supplied
 // sources. Parent metadata may use the normal read path, but file state is
-// always taken from the synced snapshot.
+// always taken from the synced snapshot or local-files index.
 func (c *Catalog) ArrChildren(ctx context.Context, parent core.Title, recursive bool, sources []string) ([]core.Title, error) {
 	kind := core.TypeSeason
 	show := parent.Key
@@ -152,8 +155,16 @@ func (c *Catalog) ArrChildren(ctx context.Context, parent core.Title, recursive 
 	}
 	downloaded := make([]string, 0, len(sources))
 	for _, source := range sources {
+		if libID, ok := parseLocalLibrarySource(source); ok {
+			downloaded = append(downloaded, c.arrKeysCondition("t.key", c.localChildKeys(kind, true)))
+			args = append(args, libID, show)
+			continue
+		}
 		downloaded = append(downloaded, c.arrKeysCondition("t.key", c.arrChildKeys(kind, true)))
 		args = append(args, source, show)
+	}
+	if len(downloaded) == 0 {
+		return []core.Title{}, nil
 	}
 	return c.queryPagedTitles(ctx, "SELECT "+prefixedCols("t")+" FROM catalog_titles t WHERE "+where+
 		" AND ("+strings.Join(downloaded, " OR ")+") ORDER BY t.season,t.episode,t.key", args...)

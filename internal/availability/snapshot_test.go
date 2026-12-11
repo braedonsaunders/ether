@@ -118,9 +118,11 @@ func TestDiscoverySnapshotConcurrentUpdateAndInvalidation(t *testing.T) {
 	title := x.cat.titles[core.MovieKey(1)]
 	title.HomeReleased = x.now.Add(-time.Hour)
 	x.cat.titles[title.Key] = title
-	if err := x.s.retainFeed(t.Context(), x.f.sources[0], []core.Release{{ID: "good", Name: "Film.2020.1080p.WEB-DL", Indexer: "Fake"}}); err != nil {
+	x.s.Observe(t.Context(), &title, core.Release{ID: "good", Name: "Film.2020.1080p.WEB-DL", Indexer: "Fake"})
+	if _, err := x.s.db.ExecContext(t.Context(), `DELETE FROM availability_gate`); err != nil {
 		t.Fatal(err)
 	}
+	x.s.clearVisibility()
 	v := &blockingCandidate{fakeValidator: x.v, entered: make(chan struct{}), resume: make(chan struct{})}
 	x.s.d.Validator = v
 	copies.Store(0)
@@ -222,17 +224,18 @@ func TestDiscoverySnapshotRecentOperations(t *testing.T) {
 	title := x.cat.titles[core.MovieKey(1)]
 	title.HomeReleased = x.now.Add(-time.Hour)
 	x.cat.titles[title.Key] = title
-	if err := x.s.retainFeed(t.Context(), x.f.sources[0], []core.Release{{ID: "retained", Name: "Film.2020.1080p.WEB-DL", Indexer: "Fake"}}); err != nil {
+	x.s.Observe(t.Context(), &title, x.release("retained"))
+	if _, err := x.s.db.ExecContext(t.Context(), `DELETE FROM availability_gate`); err != nil {
 		t.Fatal(err)
 	}
+	x.s.clearVisibility()
 	copies = 0
 	if got := x.s.FilterDiscovery(t.Context(), []core.Title{title}); len(got) != 1 {
-		t.Fatal("retained evidence did not unlock recent title")
+		t.Fatal("retained verified evidence did not unlock recent title")
 	}
 	if copies != 1 {
 		t.Fatalf("retained path copies=%d", copies)
 	}
-	x.s.Observe(t.Context(), &title, x.release("retained"))
 	copies = 0
 	if got := x.s.Prioritize(t.Context(), []core.Title{title}); len(got) != 1 {
 		t.Fatal("recent verified title missing")

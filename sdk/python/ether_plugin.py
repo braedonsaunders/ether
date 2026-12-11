@@ -39,6 +39,7 @@ TUNNEL_PROTOCOL = "ether-tunnel-v1"
 DEFAULT_MAX_CHUNK_BYTES = 64 * 1024
 MAX_KIND_VISIBLE_IDS = 500
 HEADER_VIEWER_TOKEN = "X-Ether-Viewer-Token"
+HEADER_PAIRING_TOKEN = "X-Ether-Pairing-Token"
 HEADER_RESOLVE_TOKEN = "X-Ether-Resolve-Token"
 HEADER_ORIGIN = "X-Ether-Origin"
 HEADER_IDEMPOTENCY_KEY = "X-Ether-Idempotency-Key"
@@ -69,6 +70,27 @@ ALLOWED_SETTING_KINDS = frozenset(
 
 _BANNED_COPY_RE = re.compile(r"\b(simply|easily|just)\b", re.IGNORECASE)
 _INTERP_RE = re.compile(r"\{([A-Za-z0-9_]+)\}")
+
+
+ContentIntegrationRole = Literal["catalog", "enrichment", "source"]
+
+
+class _ContentIntegrationRequired(TypedDict):
+    key: str
+    role: ContentIntegrationRole
+    label: str
+    description: str
+    mediaKinds: List[str]
+
+
+class ContentIntegrationMeta(_ContentIntegrationRequired, total=False):
+    logo: str
+    requiredFields: List[str]
+    settings: List[str]
+    testRoute: str
+    job: str
+    defaultEnabled: bool
+    local: bool
 
 
 # Wire types for hosted folder results. Python sidecars cannot invoke these
@@ -1212,6 +1234,28 @@ def _check_stream_source(source: Optional[str]) -> Optional[str]:
     return source
 
 
+class FrontendPairingDevice(TypedDict, total=False):
+    deviceId: str
+    deviceName: str
+    client: str
+    version: str
+
+
+class FrontendPairingStart(TypedDict):
+    code: str
+    secret: str
+    expiresAt: str
+
+
+class FrontendPairingPoll(TypedDict, total=False):
+    status: Literal["pending", "approved", "expired"]
+    token: str
+
+
+class FrontendPairingGrant(TypedDict):
+    token: str
+
+
 class _FrontendClient:
     def __init__(
         self,
@@ -1220,6 +1264,15 @@ class _FrontendClient:
     ) -> None:
         self._call = call_json
         self._default_viewer_token = default_viewer_token
+
+    def quick_connect_initiate(self, device: FrontendPairingDevice) -> FrontendPairingStart:
+        return self._call("POST", "/ether/plugin-host/frontend/pairing/frontend.quickConnect.initiate", device)
+
+    def quick_connect_poll(self, secret: str) -> FrontendPairingPoll:
+        return self._call("POST", "/ether/plugin-host/frontend/pairing/frontend.quickConnect.poll", secret)
+
+    def exchange_code(self, code: str) -> FrontendPairingGrant:
+        return self._call("POST", "/ether/plugin-host/frontend/pairing/frontend.exchangeCode", code)
 
     def stream_url(
         self,
@@ -1276,6 +1329,7 @@ class RemoteHostClient:
         credential: Optional[str] = None,
         viewer_token: Optional[str] = None,
         resolve_token: Optional[str] = None,
+        pairing_token: Optional[str] = None,
     ) -> None:
         raw_base = base_url or os.environ.get("ETHER_HOST_URL") or "http://127.0.0.1:32450"
         self.base_url = raw_base.rstrip("/")
@@ -1283,6 +1337,7 @@ class RemoteHostClient:
             credential if credential is not None else os.environ.get("ETHER_PLUGIN_CREDENTIAL", "")
         )
         self.viewer_token = (viewer_token or "").strip()
+        self._pairing_headers = {HEADER_PAIRING_TOKEN: pairing_token} if pairing_token else {}
         self.kv = _KVClient(self._call_json)
         self.badges = _BadgesClient(self._call_json)
         self.secret = _SecretClient(self._call_json)
@@ -1308,7 +1363,7 @@ class RemoteHostClient:
         def _request(self, method: str, path: str, data: Optional[bytes] = None) -> bytes:
             req = urllib.request.Request(
                 f"{self._p.base_url}{path}", data=data, method=method,
-                headers={"X-Ether-Plugin-Credential": self._p.credential},
+                headers={"X-Ether-Plugin-Credential": self._p.credential, **self._p._pairing_headers},
             )
             with urllib.request.urlopen(req, timeout=30) as resp:
                 return resp.read()
@@ -1372,6 +1427,7 @@ class RemoteHostClient:
         headers: Dict[str, str] = {
             "X-Ether-Plugin-Credential": self.credential,
             "Accept": "application/json",
+            **self._pairing_headers,
         }
         if extra_headers:
             for k, v in extra_headers.items():
@@ -1445,8 +1501,9 @@ def create_remote_host_client(
     credential: Optional[str] = None,
     viewer_token: Optional[str] = None,
     resolve_token: Optional[str] = None,
+    pairing_token: Optional[str] = None,
 ) -> RemoteHostClient:
-    return RemoteHostClient(base_url=base_url, credential=credential, viewer_token=viewer_token, resolve_token=resolve_token)
+    return RemoteHostClient(base_url=base_url, credential=credential, viewer_token=viewer_token, resolve_token=resolve_token, pairing_token=pairing_token)
 
 
 # ---------------------------------------------------------------------------
@@ -1771,17 +1828,19 @@ class PluginInstance:
         pick_token = _get_header(headers, "X-Ether-Pick")
         request_id = _get_header(headers, "X-Ether-Request-ID")
         viewer_token = _get_header(headers, HEADER_VIEWER_TOKEN)
+        pairing_token = _get_header(headers, HEADER_PAIRING_TOKEN)
         host_client = (
             self._host
             if self._host is not None
             else create_remote_host_client(
                 viewer_token=viewer_token,
+                pairing_token=pairing_token,
                 resolve_token=_get_header(headers, HEADER_RESOLVE_TOKEN),
             )
         )
-        settings = dict(self._current_settings)
+        settings = {} if pairing_token else dict(self._current_settings)
         getter = getattr(host_client, "settings_get", None)
-        if callable(getter) and str(req.get("path", "")) != "/ether/configure" and (not isinstance(host_client, RemoteHostClient) or host_client.credential):
+        if not pairing_token and callable(getter) and str(req.get("path", "")) != "/ether/configure" and (not isinstance(host_client, RemoteHostClient) or host_client.credential):
             try:
                 fresh = getter()
                 for field in collect_setting_fields(self._settings_schema):
@@ -4539,6 +4598,14 @@ class ReleaseHint(TypedDict, total=False):
     fileCount: int
 
 
+class HTTPBasicAuth(TypedDict):
+    """Setting keys for an HTTPS range source, resolved when Ether opens it."""
+
+    addressSetting: str
+    usernameSetting: str
+    passwordSecret: str
+
+
 class PlayableSource(TypedDict, total=False):
     """One candidate way to acquire bytes for a content-kind item.
 
@@ -4548,6 +4615,7 @@ class PlayableSource(TypedDict, total=False):
     the plugin's order across tiers. Omit ``tier`` to keep exact plugin order.
     """
 
+    httpBasicAuth: HTTPBasicAuth
     connections: int
     path: str
     id: str
@@ -4566,6 +4634,9 @@ class PlayableSource(TypedDict, total=False):
     sha256: str
     sha1: str
     crc32: str
+    sha256s: List[str]
+    sha1s: List[str]
+    crc32s: List[str]
     maxBytes: int
     expiresAt: int
     container: ContainerRef
@@ -4684,6 +4755,7 @@ class FrontendAdapterMeta(TypedDict, total=False):
     auth: Literal["ether_token", "basic", "none_lan", "query_credentials"]
     libraries: List[str]
     searchPaths: List[str]
+    pairingPaths: List[str]
     uploadPaths: List[FrontendUploadPath]
     # Path to an SVG or PNG inside the package, shown as the adapter's mark
     # on the Apps page. Without one the plugin's icon stands in.

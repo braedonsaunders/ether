@@ -55,6 +55,15 @@ func SelectNextEpisode(eps []Title, st map[RatingKey]WatchStatus, resumable bool
 // LoadSeriesNextUp loads one series' episodes through exp.Children and selects
 // the next episode. Children is invoked only with that series key.
 func LoadSeriesNextUp(ctx context.Context, exp Experience, viewer *Viewer, device Device, series RatingKey, resumable bool) (*Title, error) {
+	return loadSeriesNextUp(ctx, exp, viewer, device, series, resumable, false, false)
+}
+
+// LoadSeriesNextUpWithOrder allows a film after the latest completed episode.
+func LoadSeriesNextUpWithOrder(ctx context.Context, exp Experience, viewer *Viewer, device Device, series RatingKey, resumable, mixed bool) (*Title, error) {
+	return loadSeriesNextUp(ctx, exp, viewer, device, series, resumable, true, mixed)
+}
+
+func loadSeriesNextUp(ctx context.Context, exp Experience, viewer *Viewer, device Device, series RatingKey, resumable, curated, mixed bool) (*Title, error) {
 	if exp == nil || series == 0 || (series.Kind() != KindShow && !series.IsPluginItemKey()) {
 		return nil, nil
 	}
@@ -75,7 +84,40 @@ func LoadSeriesNextUp(ctx context.Context, exp Experience, viewer *Viewer, devic
 	if err != nil {
 		return nil, err
 	}
-	return SeriesNextUp(page.Items, state, series, resumable, nil), nil
+	if !curated {
+		return SeriesNextUp(page.Items, state, series, resumable, nil), nil
+	}
+	episodes := regularSeriesEpisodes(page.Items, series)
+	next := SelectNextEpisode(episodes, state, resumable, nil)
+	if next != nil && resumable && state[next.Key].ViewOffset > 0 {
+		return next, nil
+	}
+	var last RatingKey
+	for _, ep := range episodes {
+		if state[ep.Key].ContinueFinished() && (last == 0 || !state[ep.Key].LastViewedAt.Before(state[last].LastViewedAt)) {
+			last = ep.Key
+		}
+	}
+	if last == 0 {
+		return next, nil
+	}
+	successor, handled := WatchOrderNext(ctx, exp, viewer, last, mixed)
+	if !handled {
+		return next, nil
+	}
+	if successor == nil || successor.Type != TypeMovie {
+		return successor, nil
+	}
+	filmState, err := exp.UserData(ctx, viewer, []RatingKey{successor.Key})
+	if err != nil {
+		return nil, err
+	}
+	film := filmState[successor.Key]
+	if film.ContinueFinished() && !film.LastViewedAt.Before(state[last].LastViewedAt) {
+		following, _ := WatchOrderNext(ctx, exp, viewer, successor.Key, mixed)
+		return following, nil
+	}
+	return successor, nil
 }
 
 func regularSeriesEpisodes(eps []Title, series RatingKey) []Title {

@@ -40,6 +40,8 @@ export type Summary = {
 
 export type Play = {
   id: string;
+  releaseId?: string;
+  releaseName?: string;
   userId: number;
   ratingKey?: number;
   username: string;
@@ -58,6 +60,7 @@ export type Play = {
   bytes: number;
   watchedMs: number;
   completed: boolean;
+  failedStart?: boolean;
   failovers: number;
   error: string;
 };
@@ -237,4 +240,19 @@ export function networkReasonLabel(reason?: string): string {
   return match
     ? t("Home network (source {ip}, listed in Home networks)", { ip: match[1] ?? "" })
     : (reason ?? "");
+}
+
+export function decisionReasonLabel(reason: string): string {
+  switch (reason) {
+    case "remux for failover safety: health unverified":
+      return t(
+        "The source has not been fully checked. Direct Stream lets Ether switch files if it fails.",
+      );
+    case "source changed: original byte ranges unavailable":
+      return t(
+        "The original file stopped working. Direct Stream lets playback continue with another copy.",
+      );
+    default:
+      return reason;
+  }
 }

@@ -219,13 +219,20 @@ func buildContinuousRTXArgs(r EncoderRequest, plan continuousRTXPlan, videoURL, 
 	return args
 }
 
-func (m *Manager) continuousRTXMuxArgs(r EncoderRequest, plan continuousRTXPlan, h264Sock, audioSock *rawSocket, base string, startSeq, tsOffsetTick int64) []string {
+func (e *continuousEncoder) rtxMuxArgsFor(st *hardwareState, plan continuousRTXPlan, h264Sock, audioSock *rawSocket, base string, startSeq, tsOffsetTick int64) []string {
+	if st == nil {
+		st = e.hardware()
+	}
+	return e.m.continuousRTXMuxArgsFor(st, e.req, plan, h264Sock, audioSock, base, startSeq, tsOffsetTick)
+}
+
+func (m *Manager) continuousRTXMuxArgsFor(st *hardwareState, r EncoderRequest, plan continuousRTXPlan, h264Sock, audioSock *rawSocket, base string, startSeq, tsOffsetTick int64) []string {
 	// Open raw PCM first (32-byte probe) so audioSock is accepted immediately
 	// without waiting for NVEncC's first H.264 IDR packet.
 	args := []string{"-hide_banner", "-loglevel", "warning", "-stats_period", "1", "-progress", "pipe:2", "-nostdin", "-y"}
-	args = m.appendContinuousInputQueue(args, "32")
+	args = appendContinuousInputQueueFor(st, args, "32")
 	args = append(args, "-probesize", "32", "-analyzeduration", "0", "-f", "s16le", "-ar", "48000", "-ac", "2", "-i", audioSock.url())
-	args = m.appendContinuousInputQueue(args, "32")
+	args = appendContinuousInputQueueFor(st, args, "32")
 	args = append(args,
 		"-probesize", "8192", "-analyzeduration", "0", "-f", "mpegts", "-i", h264Sock.url(),
 		"-map", "1:v:0", "-map", "0:a:0",
@@ -540,14 +547,15 @@ func (e *continuousEncoder) startOrdinaryChild(startSeq, startTick, tsOffsetTick
 		}
 		sockets = append(sockets, s)
 	}
-	accel := e.m.hw
+	hw := e.hardware()
+	accel := hw.hw
 	if e.forceCPU {
 		accel = core.HWAccel{Name: AccelNone}
 	}
-	enc, hardware := videoEncoder(e.req.Decision.VideoCodec, accel, e.m.feat)
-	args := e.m.continuousEncodeArgsAt(e.req, sockets, e.store.url(), startSeq, tsOffsetTick, accel)
+	enc, hardware := videoEncoder(e.req.Decision.VideoCodec, accel, hw.feat)
+	args := e.m.continuousEncodeArgsAtFor(hw, e.req, sockets, e.store.url(), startSeq, tsOffsetTick, accel)
 	w, h := outputSize(e.req.Source.Width, e.req.Source.Height, e.req.Decision.MaxHeight)
-	cmd := Command{Args: args, Dir: e.dir, Stdout: e.stream, hardwareLoad: hardwareLoad{width: w, height: h}, hardwareDevice: accel.Device}
+	cmd := Command{Path: hw.ffmpeg, Args: args, Dir: e.dir, Stdout: e.stream, hardwareLoad: hardwareLoad{width: w, height: h}, hardwareDevice: accel.Device}
 	p, err := e.m.startContinuousCommand(e.ctx, cmd, false, sockets, nil, e.speedObserver)
 	if err != nil {
 		for _, s := range sockets {
@@ -740,8 +748,9 @@ func (e *continuousEncoder) startRTXChild(startSeq, startTick, tsOffsetTick int6
 		return nil, err
 	}
 
-	muxArgs := e.m.continuousRTXMuxArgs(e.req, plan, h264Sock, audioSock, e.store.url(), startSeq, tsOffsetTick)
-	muxProc, muxErr := e.m.startContinuous(e.ctx, muxArgs, e.dir, false, []*rawSocket{h264Sock, audioSock}, e.stream, nil, e.speedObserver)
+	st := e.hardware()
+	muxArgs := e.rtxMuxArgsFor(st, plan, h264Sock, audioSock, e.store.url(), startSeq, tsOffsetTick)
+	muxProc, muxErr := e.m.startContinuousCommand(e.ctx, Command{Path: st.ffmpeg, Args: muxArgs, Dir: e.dir, Stdout: e.stream}, false, []*rawSocket{h264Sock, audioSock}, nil, e.speedObserver)
 	if muxErr != nil {
 		rtxCancel()
 		for _, s := range sockets {

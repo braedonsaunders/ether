@@ -27,7 +27,7 @@ var Catalog = []Group{
 		Segments: []string{"viewers", "users", "invite", "quickconnect", "safety", "viewer-plex-defaults", "access", "groups", "newsletter"},
 		Routes:   []string{"/viewers"}},
 	{Key: "library", Permissions: []string{"library.view", "library.manage"},
-		Segments: []string{"libraries", "library", "catalog", "metadata", "admin", "collections", "pages", "posters", "poster-folders", "row-sources",
+		Segments: []string{"libraries", "local-folders", "library", "catalog", "metadata", "admin", "collections", "pages", "posters", "poster-folders", "row-sources",
 			"discovery", "recommendations", "calendar", "onair", "markers", "availability", "views", "provider-import", "image",
 			"subtitle-sync", "adoption", "overlays"},
 		Routes: []string{"/libraries", "/collections", "/metadata", "/recommendations", "/calendar"}},
@@ -46,11 +46,11 @@ var Catalog = []Group{
 		Routes:   []string{"/plugins", "/flows"}},
 	{Key: "server", Permissions: []string{"server.view", "server.manage"},
 		Segments: []string{"config", "server", "notifications", "outbound", "maintenance", "updates", "backups", "restore", "cluster",
-			"system", "hardware", "migration", "test", "disk", "health"},
-		Routes: []string{"/server", "/notifications", "/maintenance", "/cluster"}},
+			"system", "hardware", "migration", "test", "disk", "health", "problems"},
+		Routes: []string{"/server", "/notifications", "/maintenance", "/problems", "/cluster"}},
 	{Key: "logs", Permissions: []string{"logs.view"},
 		Segments: []string{"logs", "audit-log", "support", "traces"},
-		Routes:   []string{"/maintenance/logs", "/maintenance/audit-log"}},
+		Routes:   []string{"/problems/logs", "/maintenance/audit-log"}},
 	{Key: "admins", Permissions: []string{"admins.manage"},
 		Segments: []string{"admins"},
 		Routes:   []string{"/viewers/admins"}},
@@ -128,6 +128,28 @@ func Permission(method, pattern string) string {
 		return OwnerOnly
 	}
 	switch area {
+	case "playback":
+		if tail == "prowlarr" || strings.HasPrefix(tail, "prowlarr/") {
+			return OwnerOnly
+		}
+	case "onair":
+		if tail == "downloader/install" || tail == "assets/import" ||
+			strings.HasPrefix(tail, "reels/") && strings.HasSuffix(tail, "/clips/import") {
+			return OwnerOnly
+		}
+	case "cache":
+		if tail == "vault/import" || strings.HasPrefix(tail, "vault/import/") {
+			return OwnerOnly
+		}
+	case "image":
+		if method == http.MethodPost && tail == "remote" {
+			return ConsoleRead
+		}
+	case "collections":
+		// Saving a personal favorite requires access to the list.
+		if method == http.MethodPut && tail == "{id}/favorite" {
+			return "library.view"
+		}
 	case "admin":
 		if tail == "prerolls" || strings.HasPrefix(tail, "prerolls/") {
 			return OwnerOnly
@@ -145,7 +167,7 @@ func Permission(method, pattern string) string {
 			return ConsoleRead
 		}
 		return OwnerOnly
-	case "bootstrap", "health", "startup-status", "dashboard":
+	case "bootstrap", "health", "startup-status", "dashboard", "season":
 		if read && tail == "" {
 			return ConsoleRead
 		}

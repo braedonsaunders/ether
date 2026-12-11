@@ -1,10 +1,24 @@
-import { Badge, Button, EmptyState, Input, cn } from "@braedonsaunders/appkit-ui";
-import { ChevronDown, ChevronRight, RefreshCw, Search, ShieldCheck } from "lucide-react";
+import {
+  Badge,
+  Button,
+  EmptyState,
+  ListNavProvider,
+  SearchInput,
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@braedonsaunders/appkit-ui";
+import { RefreshCw, ShieldCheck } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { useLocation, useNavigate, useSearchParams } from "react-router-dom";
+import { Drawer } from "../components/Drawer";
+import { ToolbarMultiPicker } from "../components/ToolbarPicker";
 import { ErrorPanel, LoadingRows } from "../components/feedback";
 import { getLocale, t, tn } from "../i18n";
 import { api } from "../lib/api";
-import { useDebouncedValue } from "../lib/hooks";
 import type { AuditLogEntry, AuditLogPage } from "../lib/types";
 
 const PAGE = 50;
@@ -46,13 +60,16 @@ function methodVariant(action: string): "destructive" | "warning" | "info" | "se
  * stored, and event payloads have their secret fields masked.
  */
 export default function AuditLog() {
-  const [q, setQ] = useState("");
-  const query = useDebouncedValue(q.trim(), 250);
-  const [category, setCategory] = useState("");
+  const { pathname, search } = useLocation();
+  const navigate = useNavigate();
+  const [params] = useSearchParams();
+  const query = params.get("q")?.trim() ?? "";
+  const [categories, setCategories] = useState<string[]>([]);
+  const category = categories.join(",");
   const [page, setPage] = useState<AuditLogPage | null>(null);
   const [error, setError] = useState<unknown>(null);
   const [loadingMore, setLoadingMore] = useState(false);
-  const [open, setOpen] = useState<Set<number>>(() => new Set());
+  const [open, setOpen] = useState<AuditLogEntry | null>(null);
   const request = useRef(0);
 
   const load = useCallback(async () => {
@@ -86,55 +103,50 @@ export default function AuditLog() {
     }
   };
 
-  const toggle = (id: number) =>
-    setOpen((prev) => {
-      const next = new Set(prev);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
-    });
-
-  const total = page?.categories.reduce((sum, c) => sum + c.count, 0) ?? 0;
-  const filters = [{ category: "", count: total }, ...(page?.categories ?? [])];
-
   return (
     <section aria-label={t("Audit log")} className="space-y-4">
       <div className="flex items-center gap-2">
-        <div className="relative min-w-0 flex-1">
-          <Search
-            size={14}
-            className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-fg-subtle"
-            aria-hidden
-          />
-          <Input
-            type="search"
-            className="h-9 pl-8"
+        <ListNavProvider
+          value={{
+            pathname,
+            search: search.slice(1),
+            replace: (href) => navigate(href, { replace: true, preventScrollReset: true }),
+            push: (href) => navigate(href, { preventScrollReset: true }),
+          }}
+        >
+          <SearchInput
+            className="relative min-w-0 flex-1 sm:max-w-sm"
             placeholder={t("Search the audit log…")}
-            value={q}
-            onChange={(e) => setQ(e.currentTarget.value)}
-            aria-label={t("Search the audit log")}
+            searchLabel={t("Search the audit log")}
+            clearLabel={t("Clear search")}
           />
-        </div>
-        <Button variant="outline" size="sm" onClick={() => void load()}>
-          <RefreshCw size={14} /> {t("Reload")}
-        </Button>
-      </div>
-
-      <div className="flex flex-wrap gap-1.5" role="group" aria-label={t("Categories")}>
-        {filters.map((c) => (
+        </ListNavProvider>
+        <div className="ms-auto flex shrink-0 items-center gap-2">
+          <ToolbarMultiPicker
+            label={t("Category")}
+            value={categories}
+            onChange={setCategories}
+            options={(page?.categories ?? []).map((c) => ({
+              value: c.category,
+              label: categoryLabel(c.category),
+              meta: (
+                <span className="tabular-nums text-xs text-fg-subtle">
+                  {c.count.toLocaleString(getLocale())}
+                </span>
+              ),
+            }))}
+          />
           <Button
-            key={c.category || "all"}
-            size="sm"
-            variant={category === c.category ? "secondary" : "ghost"}
-            aria-pressed={category === c.category}
-            onClick={() => setCategory(c.category)}
+            variant="outline"
+            size="icon"
+            className="size-8"
+            aria-label={t("Reload")}
+            title={t("Reload")}
+            onClick={() => void load()}
           >
-            {c.category ? categoryLabel(c.category) : t("All")}
-            <span className="ml-1 tabular-nums text-fg-subtle">
-              {c.count.toLocaleString(getLocale())}
-            </span>
+            <RefreshCw size={14} />
           </Button>
-        ))}
+        </div>
       </div>
 
       {error ? (
@@ -142,21 +154,23 @@ export default function AuditLog() {
       ) : !page ? (
         <LoadingRows rows={6} />
       ) : page.entries.length === 0 ? (
-        <EmptyState
-          icon={<ShieldCheck />}
-          title={t("Nothing in the audit log matches")}
-          description={
-            query || category
-              ? t("Try a broader filter.")
-              : t("Changes and events will show here as they happen.")
-          }
-        />
+        <EmptyState icon={<ShieldCheck />} title={t("Nothing in the audit log matches")} />
       ) : (
-        <ul className="overflow-hidden rounded-xl border border-border bg-surface">
-          {page.entries.map((e) => (
-            <Row key={e.id} entry={e} open={open.has(e.id)} onToggle={() => toggle(e.id)} />
-          ))}
-        </ul>
+        <Table>
+          <TableHeader>
+            <TableRow>
+              <TableHead>{t("Time")}</TableHead>
+              <TableHead>{t("Category")}</TableHead>
+              <TableHead>{t("Event")}</TableHead>
+              <TableHead>{t("Actor")}</TableHead>
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {page.entries.map((entry) => (
+              <AuditRow key={entry.id} entry={entry} onOpen={() => setOpen(entry)} />
+            ))}
+          </TableBody>
+        </Table>
       )}
 
       {page?.next ? (
@@ -170,81 +184,91 @@ export default function AuditLog() {
           {tn(page.entries.length, "{count} entry shown.", "{count} entries shown.")}
         </p>
       ) : null}
+      <Drawer
+        open={open !== null}
+        onClose={() => setOpen(null)}
+        title={open?.label}
+        description={open ? categoryLabel(open.category) : undefined}
+        documentTitle={open?.label}
+      >
+        {open ? (
+          <div className="space-y-4">
+            <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-2 text-sm">
+              <dt className="text-fg-muted">{t("Time")}</dt>
+              <dd>
+                <EntryTime entry={open} full />
+              </dd>
+              {open.actor ? (
+                <>
+                  <dt className="text-fg-muted">{t("Actor")}</dt>
+                  <dd className="break-words">{open.actor}</dd>
+                </>
+              ) : null}
+              {open.target ? (
+                <>
+                  <dt className="text-fg-muted">{t("Item")}</dt>
+                  <dd className="break-words">{open.target}</dd>
+                </>
+              ) : null}
+              <dt className="text-fg-muted">{t("Action")}</dt>
+              <dd className="break-words font-mono">{open.action}</dd>
+              {open.status ? (
+                <>
+                  <dt className="text-fg-muted">{t("Status")}</dt>
+                  <dd className="tabular-nums">{open.status}</dd>
+                </>
+              ) : null}
+            </dl>
+            {open.details ? (
+              <section className="space-y-2">
+                <h3 className="text-sm font-medium">{t("Details")}</h3>
+                <pre className="overflow-auto rounded-md bg-bg-subtle p-3 font-mono text-xs text-fg">
+                  {JSON.stringify(open.details, null, 2)}
+                </pre>
+              </section>
+            ) : null}
+          </div>
+        ) : null}
+      </Drawer>
     </section>
   );
 }
 
-function Row({
-  entry,
-  open,
-  onToggle,
-}: {
-  entry: AuditLogEntry;
-  open: boolean;
-  onToggle: () => void;
-}) {
+function EntryTime({ entry, full }: { entry: AuditLogEntry; full?: boolean }) {
   const at = new Date(entry.at);
-  const isConsole = entry.category === "console";
-  const method = isConsole ? entry.action.split(" ")[0] : "";
-  const change = method === "DELETE" ? t("Removed") : t("Changed");
-  const expandable = Boolean(entry.details) || isConsole || entry.action !== entry.label;
+  const date = at.toLocaleString(getLocale());
   return (
-    <li className="border-b border-border-subtle last:border-b-0" data-auditlog-entry="">
-      <button
-        type="button"
-        className={cn(
-          "flex w-full flex-wrap items-baseline gap-x-3 gap-y-1 px-3 py-2 text-left text-sm",
-          expandable && "hover:bg-surface-hover",
-        )}
-        aria-expanded={expandable ? open : undefined}
-        disabled={!expandable}
-        onClick={onToggle}
-      >
-        <span className="flex shrink-0 items-center gap-2">
-          {expandable ? (
-            open ? (
-              <ChevronDown size={14} className="text-fg-subtle" aria-hidden />
-            ) : (
-              <ChevronRight size={14} className="text-fg-subtle" aria-hidden />
-            )
-          ) : (
-            <span className="w-3.5" aria-hidden />
-          )}
-          <time
-            className="tabular-nums text-fg-subtle"
-            dateTime={entry.at}
-            title={at.toLocaleString(getLocale())}
-          >
-            {at.toLocaleString(getLocale(), { dateStyle: "short", timeStyle: "short" })}
-          </time>
-          <Badge variant="secondary" className="text-[10px]">
-            {categoryLabel(entry.category)}
-          </Badge>
-          {method ? (
-            <Badge variant={methodVariant(entry.action)} className="text-[10px]">
-              {change}
-            </Badge>
-          ) : null}
-        </span>
-        <span className="min-w-0 flex-1 break-words text-fg">
+    <time className="whitespace-nowrap tabular-nums" dateTime={entry.at} title={date}>
+      {full ? date : at.toLocaleString(getLocale(), { dateStyle: "short", timeStyle: "short" })}
+    </time>
+  );
+}
+
+function AuditRow({ entry, onOpen }: { entry: AuditLogEntry; onOpen: () => void }) {
+  return (
+    <TableRow className="cursor-pointer" onClick={onOpen}>
+      <TableCell className="w-36 text-fg-muted">
+        <EntryTime entry={entry} />
+      </TableCell>
+      <TableCell className="w-44">
+        <Badge variant="secondary">{categoryLabel(entry.category)}</Badge>
+      </TableCell>
+      <TableCell>
+        <button
+          type="button"
+          aria-haspopup="dialog"
+          className="text-left font-medium text-fg hover:underline"
+        >
           {entry.label}
-          {entry.target ? <span className="text-fg-muted"> · {entry.target}</span> : null}
-        </span>
-        {entry.actor ? <span className="text-xs text-fg-muted">{entry.actor}</span> : null}
-      </button>
-      {open ? (
-        <div className="space-y-1 px-9 pb-3 text-xs text-fg-muted">
-          <div className="font-mono">
-            {entry.action}
-            {entry.status ? ` → ${entry.status}` : ""}
-          </div>
-          {entry.details ? (
-            <pre className="max-h-64 overflow-auto rounded-md bg-bg-subtle p-2 font-mono text-[11px] text-fg">
-              {JSON.stringify(entry.details, null, 2)}
-            </pre>
-          ) : null}
-        </div>
-      ) : null}
-    </li>
+        </button>
+        {entry.target ? <span className="break-words text-fg-muted"> · {entry.target}</span> : null}
+        {entry.category === "console" ? (
+          <Badge variant={methodVariant(entry.action)} className="ml-2 align-middle">
+            {entry.action.startsWith("DELETE ") ? t("Removed") : t("Changed")}
+          </Badge>
+        ) : null}
+      </TableCell>
+      <TableCell className="w-40 break-words text-fg-muted">{entry.actor ?? "—"}</TableCell>
+    </TableRow>
   );
 }

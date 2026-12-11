@@ -65,6 +65,8 @@ func (b Badge) PlexImage() string {
 	switch b.Source {
 	case "imdb":
 		return "imdb://image.rating"
+	case "tmdb":
+		return "themoviedb://image.rating"
 	case "tomatoes":
 		if b.Value/b.Scale >= .6 {
 			return "rottentomatoes://image.rating.ripe"

@@ -146,7 +146,7 @@ function SortableItem({
   const position =
     showDropPosition && active?.id !== id && hit?.id === id ? hit.data?.position : undefined;
   const style: CSSProperties = {
-    transform: CSS.Transform.toString(!showDropPosition || isDragging ? transform : null),
+    transform: CSS.Translate.toString(!showDropPosition || isDragging ? transform : null),
     transition,
     zIndex: isDragging ? 20 : undefined,
     position: "relative",
@@ -190,7 +190,7 @@ export function DragHandle({
       {...(handle.listeners as HTMLAttributes<HTMLButtonElement>)}
       aria-label={label}
       className={cn(
-        "grid size-8 shrink-0 cursor-grab touch-none place-items-center rounded-md text-fg-subtle hover:bg-surface-hover hover:text-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 active:cursor-grabbing",
+        "grid size-8 shrink-0 select-none cursor-grab touch-none place-items-center rounded-md text-fg-subtle hover:bg-surface-hover hover:text-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 active:cursor-grabbing",
         className,
       )}
     >

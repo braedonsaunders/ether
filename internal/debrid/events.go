@@ -1,6 +1,9 @@
 package debrid
 
 import (
+	"cmp"
+	"context"
+	"errors"
 	"fmt"
 	"sync/atomic"
 	"time"
@@ -117,23 +120,56 @@ func (s *Service) emitDebridCached(e *entry, rel core.Release, hash string, size
 	}, events.WithCorrelation(events.Correlation{SourceID: e.config().ID, TitleID: titleKey}))
 }
 
-func (s *Service) emitDebridFailed(e *entry, rel core.Release, hash string, err error) {
-	if s == nil || s.opts.Events == nil || err == nil {
+func (s *Service) emitDebridFailed(e *entry, rel core.Release, hash string, err error, accountFault bool) {
+	if s == nil || s.opts.Events == nil || e == nil || err == nil {
 		return
 	}
-	provID, provName := "", ""
-	if e != nil {
-		provID = e.config().ID
-		provName = displayName(e.config())
-	}
+	provID, provName := e.config().ID, displayName(e.config())
 	titleKey := releaseTitleKey(rel)
+	titleName := rel.Name
+	if target := rel.Target; target != nil {
+		if len(target.MovieTitles) > 0 {
+			titleName = cmp.Or(target.MovieTitles[0], titleName)
+		} else if len(target.ShowTitles) > 0 && target.Episode > 0 {
+			season, episode := target.Season, target.Episode
+			if target.CanonicalEpisode > 0 {
+				season, episode = target.CanonicalSeason, target.CanonicalEpisode
+			}
+			suffix := fmt.Sprintf(":S%02dE%02d", season, episode)
+			titleName = fmt.Sprintf("%s S%02dE%02d", target.ShowTitles[0], season, episode)
+			if titleKey != "" {
+				titleKey += suffix
+			}
+		}
+	}
 	s.publishEvent(events.EventProviderDebridFailed, events.ProviderDebridFailedPayload{
 		ProviderID:   provID,
 		ProviderName: provName,
 		InfoHash:     hash,
 		TitleKey:     titleKey,
+		TitleName:    titleName,
+		AccountFault: accountFault,
 		Error:        err.Error(),
 	}, events.WithCorrelation(events.Correlation{SourceID: provID, TitleID: titleKey}))
+}
+
+type acquisitionFailure struct {
+	account *entry
+	err     error
+}
+
+func (s *Service) emitAcquisitionFailures(ctx context.Context, rel core.Release, hash string, failures []acquisitionFailure) {
+	if ctx.Err() != nil || lowPriority(ctx) || core.IsPlaybackProbe(ctx) {
+		return
+	}
+	for _, failed := range failures {
+		if errors.Is(failed.err, ErrUnsupported) || errors.Is(failed.err, core.ErrNotCached) ||
+			errors.Is(failed.err, core.ErrDownloadLimit) || errors.Is(failed.err, core.ErrDebridThrottled) ||
+			errors.Is(failed.err, core.ErrDebridAuth) || errors.Is(failed.err, errAddNameSkipped) {
+			continue
+		}
+		s.emitDebridFailed(failed.account, rel, hash, failed.err, true)
+	}
 }
 
 func (s *Service) emitQuotaExhausted(cfg config.DebridProvider, metric string, used, limit int64) {

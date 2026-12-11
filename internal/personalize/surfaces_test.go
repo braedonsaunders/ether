@@ -314,7 +314,11 @@ func TestDedupeBeforeTruncation(t *testing.T) {
 	page := func(pageLen int) []core.HomeRow {
 		return run(m, func(a *assembly) {
 			a.pageLen = pageLen
-			a.plan = compilePage(rpage(core.PageHome, starterRows(core.PageHome, []templateRow{{kind: KindTop10}, {kind: KindNewThisWeek}, {kind: KindComfort}})...), true, 1, nil)
+			rows := starterRows(core.PageHome, []templateRow{{kind: KindTop10}, {kind: KindNewThisWeek}, {kind: KindComfort}})
+			for i := range rows {
+				rows[i].Look.SkipRepeats = true
+			}
+			a.plan = compilePage(rpage(core.PageHome, rows...), true, 1, nil)
 			for _, c := range m.rows {
 				c.scale = scores[c.id]
 			}

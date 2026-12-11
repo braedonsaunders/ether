@@ -374,7 +374,7 @@ export function OwnerGroupDrawer({
       onClose={onClose}
       size="lg"
       title={group ? group.name || t("Edit group") : t("New group")}
-      description={t("Group channels by rules, provider groups, or hand-picked channels.")}
+
       footer={
         <div className="flex w-full flex-wrap items-center gap-2">
           {group && onDelete ? (

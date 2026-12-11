@@ -4,6 +4,18 @@ import "context"
 
 type usenetReadKey struct{}
 type usenetReadAheadKey struct{}
+type interruptiblePrefetchKey struct{}
+
+// WithInterruptiblePrefetch allows playback to reclaim a socket held by this
+// prefetch. The fetcher requeues interrupted work behind waiting playback.
+func WithInterruptiblePrefetch(ctx context.Context) context.Context {
+	return context.WithValue(ctx, interruptiblePrefetchKey{}, true)
+}
+
+// InterruptiblePrefetch reports whether the caller opted into yielding.
+func InterruptiblePrefetch(ctx context.Context) bool {
+	return ctx.Value(interruptiblePrefetchKey{}) == true
+}
 
 // WithUsenetRead installs a playback admission callback for a foreground
 // article fetch. Cached reads never call it.

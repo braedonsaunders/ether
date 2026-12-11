@@ -3,7 +3,6 @@ package plex
 import (
 	"context"
 	"errors"
-	artworkservice "github.com/braedonsaunders/ether/internal/artwork/service"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -97,7 +96,7 @@ func TestFrontendRetainsActiveRequestSessionAndImmutableHostOnRemount(t *testing
 	var releaseOnce sync.Once
 	releaseRequest := func() { releaseOnce.Do(func() { close(release) }) }
 	defer releaseRequest()
-	f.srv.setImages(artworkservice.NewRemoteCache(1024, &http.Client{Transport: heldArtworkTransport{started, release}}))
+	f.srv.setImages(newFixtureArtworkCache(1024, &http.Client{Transport: heldArtworkTransport{started, release}}))
 	adapter := Frontend{Server: f.srv}
 	first, err := adapter.Mount(ctx, frontend.Host{Sessions: firstHost})
 	if err != nil {

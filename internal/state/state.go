@@ -29,6 +29,8 @@ import (
 )
 
 func init() {
+	store.Register("state_watch_completed_key", 1, `CREATE INDEX state_watch_completed_key ON state_watch(user_id, rating_key) WHERE view_count>0;`)
+	store.RegisterAfter("state_watch_completed_key", "state")
 	store.Register("state", 1, `
 CREATE TABLE state_watch (
   user_id INTEGER NOT NULL,

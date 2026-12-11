@@ -336,6 +336,14 @@ func scanPin(row interface{ Scan(...any) error }) (Pin, error) {
 	return p, nil
 }
 
+// ReloadStoredChoices re-reads pins and viewer choices from the
+// database after an out-of-band rewrite (the 0.4 arr-file to
+// local-file release migration).
+func (s *Service) ReloadStoredChoices(ctx context.Context) {
+	s.loadPins(ctx)
+	s.loadViewerChoices(ctx)
+}
+
 // loadPins replaces the in-memory pins with the stored ones.
 func (s *Service) loadPins(ctx context.Context) {
 	rows, err := s.db.QueryContext(ctx, `SELECT `+pinColumns+` FROM resolver_pins`)
@@ -506,6 +514,8 @@ func (s *Service) pinForResolve(req core.ResolveRequest) (*Pin, string) {
 		return nil, ""
 	}
 	switch {
+	case s.titleReleaseBlocked(req.Title.Key, p.Release.ID):
+		return nil, ""
 	case req.Prefer != "" && req.Prefer != p.Release.ID && !autoVersion(req.Prefer):
 		return nil, "skipped: viewer picked another version"
 	case p.Fallback && req.Prefer != "" && !autoVersion(req.Prefer):
@@ -514,8 +524,26 @@ func (s *Service) pinForResolve(req core.ResolveRequest) (*Pin, string) {
 		return nil, "skipped: viewer picked a version"
 	case req.Client.Download:
 		return nil, "skipped: downloads use their own profile"
+	case pinExcludedByRouting(s.resolverCfg(), p.Release):
+		// Routing drops this release from every pass, so the resolver would
+		// never pick it. Playback reads the pin here too and must not refuse
+		// the release the resolver chose instead.
+		return nil, pinSkippedByRoutingNote
 	}
 	return &p, ""
+}
+
+// notePinSkippedByRouting shows in the Pinned list why a pin is not being
+// used. It writes only when the shown status would change.
+func (s *Service) notePinSkippedByRouting(ctx context.Context, req core.ResolveRequest, reason string) {
+	if req.Title == nil {
+		return
+	}
+	p, ok := s.PinFor(req.Title.Key)
+	if !ok || !pinExcludedByRouting(s.resolverCfg(), p.Release) || (p.LastStatus == PinRejected && p.LastReason == reason) {
+		return
+	}
+	s.notePinForClient(ctx, req.Title.Key, p.Release.ID, PinRejected, reason, clientDisplayName(req.Client))
 }
 
 // PinnedReleaseID returns the authoritative playback source, if this request
@@ -532,8 +560,8 @@ func (s *Service) PinnedReleaseID(req core.ResolveRequest) string {
 // HasPlaybackPin reports whether a title has an owner pin. Callers apply
 // viewer access rules independently.
 func (s *Service) HasPlaybackPin(key core.RatingKey) bool {
-	_, ok := s.PinFor(key)
-	return ok
+	pin, ok := s.PinFor(key)
+	return ok && !s.titleReleaseBlocked(key, pin.Release.ID)
 }
 
 // PreferredRelease returns the applicable pin with fallback.
@@ -545,29 +573,13 @@ func (s *Service) PreferredRelease(req core.ResolveRequest) (string, bool) {
 	return pin.Release.ID, true
 }
 
-// MappedArrGrab returns the locally imported Ether download for a new Auto
-// start. The broker uses it before binding an echoed or remembered release.
-func (s *Service) MappedArrGrab(ctx context.Context, req core.ResolveRequest) string {
-	if req.Title == nil || req.Client.Download || usenetOnlyConfigured(s.resolverCfg()) {
-		return ""
-	}
-	for _, rel := range s.arrFilesFor(ctx, s.searchRequest(ctx, req.Title)) {
-		if s.usableArrGrab(req.Title.Key, rel) {
-			return rel.ID
-		}
-	}
-	return ""
-}
-
-func (s *Service) arrFilesFor(ctx context.Context, req core.SearchRequest) []core.Release {
-	if provider, ok := s.indexer.(core.ArrFileIndexer); ok {
-		return provider.ArrFileReleases(ctx, req)
+func (s *Service) localFilesFor(ctx context.Context, req core.SearchRequest) []core.Release {
+	// Native local files ride the "local files first" path, so the
+	// owner's preference follows the data (0.4).
+	if provider, ok := s.indexer.(core.NativeLocalFileIndexer); ok {
+		return provider.NativeLocalFileReleases(ctx, req)
 	}
 	return nil
-}
-
-func (s *Service) usableArrGrab(key core.RatingKey, rel core.Release) bool {
-	return rel.ArrGrabID != "" && !s.isBadRelease(rel) && !s.rejectedFor(key, rel)
 }
 
 func pinCandidateTrace(rel core.Release) CandidateTrace {

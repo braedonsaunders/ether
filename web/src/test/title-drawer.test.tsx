@@ -76,13 +76,17 @@ describe("Catalog title drawer", () => {
     expect(within(drawer).queryByText("A secret future synopsis")).not.toBeInTheDocument();
 
     fireEvent.click(within(drawer).getByText("S2 · E3 · Part 3"));
-    expect(await within(drawer).findByText("A secret future synopsis")).toBeInTheDocument();
+    const episodeDrawer = await screen.findByRole("dialog", { name: "Part 3" });
+    expect(within(episodeDrawer).getByText("A secret future synopsis")).toBeInTheDocument();
     expect(within(drawer).getByRole("tab", { name: /Season 2/ })).toHaveAttribute(
       "aria-selected",
       "true",
     );
     expect(within(drawer).getByText("Date not announced")).toBeInTheDocument();
     expect(calls(fake, "POST", `/catalog/title/${show.key}/season/2`)).toHaveLength(1);
+
+    fireEvent.click(within(episodeDrawer).getByRole("button", { name: "Close" }));
+    await waitFor(() => expect(episodeDrawer).not.toBeInTheDocument());
 
     fireEvent.click(within(tabs).getByRole("tab", { name: "Calendar" }));
     expect(
@@ -91,6 +95,9 @@ describe("Catalog title drawer", () => {
     expect(within(drawer).getByText("Nothing airs today")).toBeInTheDocument();
     expect(within(drawer).getByText("Announced, date to follow")).toBeInTheDocument();
     expect(within(drawer).getByText("Recently aired")).toBeInTheDocument();
+    fireEvent.click(within(tabs).getByRole("tab", { name: "Episodes" }));
+    expect(await within(drawer).findByRole("button", { name: /Part 3/ })).toBeVisible();
+    expect(screen.queryByRole("dialog", { name: "Part 3" })).not.toBeInTheDocument();
     // One schedule read serves every tab.
     expect(calls(fake, "POST", `/catalog/title/${show.key}/schedule`)).toHaveLength(1);
   });
@@ -168,10 +175,12 @@ describe("Catalog title drawer", () => {
     const epRow = await within(drawer).findByRole("button", { name: /Part 2/ });
     fireEvent.click(epRow);
 
-    fireEvent.click(within(drawer).getByRole("button", { name: "More actions" }));
+    const episodeDrawer = await screen.findByRole("dialog", { name: "Part 2" });
+    fireEvent.click(within(episodeDrawer).getByRole("button", { name: "More actions" }));
     fireEvent.click(await screen.findByRole("button", { name: "Add NZB" }));
 
     const addDrawer = await screen.findByRole("dialog", { name: "Add NZB" });
+    expect(episodeDrawer).not.toBeInTheDocument();
     expect(within(addDrawer).getByText("Harbor Lights S2 · E2 · Part 2")).toBeInTheDocument();
 
     const epNzb =

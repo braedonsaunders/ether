@@ -74,6 +74,8 @@ type Bus struct {
 	nextID uint64
 	subs   map[uint64]*Subscription
 
+	playbackAttempts playbackAttempts
+
 	published atomic.Uint64
 	dropped   atomic.Uint64
 }
@@ -218,6 +220,7 @@ func (b *Bus) Publish(ev Envelope) {
 		b.mu.RUnlock()
 		return
 	}
+	b.markPlaybackAttempt(&ev)
 	b.published.Add(1)
 	targets := make([]*Subscription, 0, len(b.subs))
 	for _, sub := range b.subs {

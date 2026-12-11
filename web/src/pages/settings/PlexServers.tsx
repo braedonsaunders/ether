@@ -199,6 +199,7 @@ export function PlexServersCard({
       identity={{ id: "plexservers", name: t("Plex Media Server Sync") }}
       logo={<PlexMark />}
       description={t("Keeps watch state in step with your own Plex Media Servers, per viewer.")}
+
       enabled={enabled}
       busy={busy || servers.loading}
       disabled={disabled || !!servers.error}
@@ -660,16 +661,13 @@ export function PlexServersManager({
     : "";
   return render(
     <div className="space-y-5">
-      <SettingsSection
-        description={t(
-          "Add a Plex Media Server you run, then choose which of its people match which viewers. Watched and unwatched marks, and resume points sent to Plex, follow each person's direction. Nothing syncs for people you don't match.",
-        )}
-        footer={layout ? undefined : addServer}
-      >
-        {list.length === 0 ? (
-          <p className="px-5 py-4 text-sm text-fg-muted">{t("No Plex Media Servers yet.")}</p>
-        ) : null}
-      </SettingsSection>
+      {(!list.length || !layout) && (
+        <SettingsSection footer={layout ? undefined : addServer}>
+          {!list.length && (
+            <p className="px-5 py-4 text-sm text-fg-muted">{t("No Plex Media Servers yet.")}</p>
+          )}
+        </SettingsSection>
+      )}
       {list.map((srv) => {
         const accts = accounts[srv.id];
         return (

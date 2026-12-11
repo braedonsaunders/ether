@@ -262,7 +262,7 @@ func (r *Runner) fallbackAttempts(req core.SearchRequest, movieCats, tvCats []in
 	primarySanitized := strings.ToLower(sanitizeTitle(req.Title))
 	seenTitle := map[string]bool{primarySanitized: true}
 	var altTitles []string
-	addTitle := func(raw string) {
+	addOne := func(raw string) {
 		s := sanitizeTitle(raw)
 		k := strings.ToLower(s)
 		if s == "" || seenTitle[k] {
@@ -270,6 +270,15 @@ func (r *Runner) fallbackAttempts(req core.SearchRequest, movieCats, tvCats []in
 		}
 		seenTitle[k] = true
 		altTitles = append(altTitles, s)
+	}
+	addTitle := func(raw string) {
+		addOne(raw)
+		if folded := newznab.FoldSearchTitle(raw); folded != raw {
+			addOne(folded)
+		}
+	}
+	if folded := newznab.FoldSearchTitle(req.Title); folded != req.Title {
+		addOne(folded)
 	}
 	if req.OriginalTitle != "" {
 		addTitle(req.OriginalTitle)
@@ -314,17 +323,20 @@ func (r *Runner) fallbackAttempts(req core.SearchRequest, movieCats, tvCats []in
 		out = append(out, kq)
 	}
 	// Anime releases are numbered from the series start ("Show - 1071").
-	if token := releaseparse.AnimeSearchEpisodeToken(req); token != "" && isTV {
-		allTitles := []string{}
+	if tokens := releaseparse.AnimeSearchEpisodeTokens(req); len(tokens) > 0 && isTV {
+		var allTitles []string
 		if primary := sanitizeTitle(req.Title); primary != "" {
 			allTitles = append(allTitles, primary)
 		}
-		for _, t := range append(allTitles, altTitles...) {
-			aq := base
-			aq.season, aq.ep = 0, 0
-			aq.q = t
-			aq.keywords = t + " " + token
-			out = append(out, aq)
+		allTitles = append(allTitles, altTitles...)
+		for _, token := range tokens {
+			for _, t := range allTitles {
+				aq := base
+				aq.season, aq.ep = 0, 0
+				aq.q = t
+				aq.keywords = t + " " + token
+				out = append(out, aq)
+			}
 		}
 	}
 	// Season-pack rescue when an episode search returned 0 single-episode rows.

@@ -112,6 +112,16 @@ func add(dst []string, value string) []string {
 	return dst
 }
 
+func addAudio(dst []string, value string) []string {
+	for _, codec := range strings.Split(value, ",") {
+		if core.IsEAC3(codec) {
+			codec = "eac3"
+		}
+		dst = add(dst, codec)
+	}
+	return dst
+}
+
 func conditions(input []ProfileCondition) []core.ClientProfileCondition {
 	if input == nil {
 		return nil
@@ -144,13 +154,13 @@ func preserveProfiles(p DeviceProfile) *core.ClientCapabilityProfiles {
 		out.DirectPlay = make([]core.ClientDirectPlayProfile, 0, len(p.DirectPlayProfiles))
 	}
 	for _, v := range p.DirectPlayProfiles {
-		out.DirectPlay = append(out.DirectPlay, core.ClientDirectPlayProfile{MediaType: strings.ToLower(v.Type), Containers: add(nil, v.Container), VideoCodecs: add(nil, v.VideoCodec), AudioCodecs: add(nil, v.AudioCodec)})
+		out.DirectPlay = append(out.DirectPlay, core.ClientDirectPlayProfile{MediaType: strings.ToLower(v.Type), Containers: add(nil, v.Container), VideoCodecs: add(nil, v.VideoCodec), AudioCodecs: addAudio(nil, v.AudioCodec)})
 	}
 	if p.TranscodingProfiles != nil {
 		out.Transcoding = make([]core.ClientTranscodeProfile, 0, len(p.TranscodingProfiles))
 	}
 	for _, v := range p.TranscodingProfiles {
-		out.Transcoding = append(out.Transcoding, core.ClientTranscodeProfile{MediaType: strings.ToLower(v.Type), Delivery: strings.ToLower(v.Protocol), Context: strings.ToLower(v.Context), Containers: add(nil, v.Container), VideoCodecs: add(nil, v.VideoCodec), AudioCodecs: add(nil, v.AudioCodec), EstimateContentLength: v.EstimateContentLength, MPEGTSM2TS: v.EnableMpegtsM2TsMode, CopyTimestamps: v.CopyTimestamps, SubtitlesInManifest: v.EnableSubtitlesInManifest, SeekInfo: v.TranscodeSeekInfo, MaxAudioChannels: v.MaxAudioChannels, MinSegments: v.MinSegments, SegmentLength: v.SegmentLength, BreakOnNonKeyFrames: v.BreakOnNonKeyFrames, AudioVBR: v.EnableAudioVbrEncoding, Conditions: conditions(v.Conditions)})
+		out.Transcoding = append(out.Transcoding, core.ClientTranscodeProfile{MediaType: strings.ToLower(v.Type), Delivery: strings.ToLower(v.Protocol), Context: strings.ToLower(v.Context), Containers: add(nil, v.Container), VideoCodecs: add(nil, v.VideoCodec), AudioCodecs: addAudio(nil, v.AudioCodec), EstimateContentLength: v.EstimateContentLength, MPEGTSM2TS: v.EnableMpegtsM2TsMode, CopyTimestamps: v.CopyTimestamps, SubtitlesInManifest: v.EnableSubtitlesInManifest, SeekInfo: v.TranscodeSeekInfo, MaxAudioChannels: v.MaxAudioChannels, MinSegments: v.MinSegments, SegmentLength: v.SegmentLength, BreakOnNonKeyFrames: v.BreakOnNonKeyFrames, AudioVBR: v.EnableAudioVbrEncoding, Conditions: conditions(v.Conditions)})
 	}
 	if p.SubtitleProfiles != nil {
 		out.Subtitles = make([]core.ClientSubtitleProfile, 0, len(p.SubtitleProfiles))
@@ -200,7 +210,7 @@ func (b Builder) Build(ctx context.Context, device DeviceInfo, profile DevicePro
 		c.VideoCodecs = add(c.VideoCodecs, s)
 	}
 	for _, s := range device.AudioCodecs {
-		c.AudioCodecs = add(c.AudioCodecs, s)
+		c.AudioCodecs = addAudio(c.AudioCodecs, s)
 	}
 	for _, s := range device.Containers {
 		c.Containers = add(c.Containers, s)
@@ -208,7 +218,7 @@ func (b Builder) Build(ctx context.Context, device DeviceInfo, profile DevicePro
 	for _, p := range profile.DirectPlayProfiles {
 		c.Containers = add(c.Containers, p.Container)
 		c.VideoCodecs = add(c.VideoCodecs, p.VideoCodec)
-		c.AudioCodecs = add(c.AudioCodecs, p.AudioCodec)
+		c.AudioCodecs = addAudio(c.AudioCodecs, p.AudioCodec)
 	}
 	if profile.MaxStreamingBitrate > 0 {
 		kbps := profile.MaxStreamingBitrate / 1000

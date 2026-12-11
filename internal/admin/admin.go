@@ -186,6 +186,17 @@ type Deps struct {
 	AuthenticatePlex func(context.Context, string) (*core.User, error)
 	LinkPlex         func(context.Context, int64, string) error
 
+	// HasSeasons reports whether any enabled plugin contributes seasonal
+	// occasions. Optional; when false or nil, UI surfaces make no season requests.
+	HasSeasons func(ctx context.Context) bool
+	// Season returns the seasonal occasion a surface shows for a viewer
+	// (plugins.ActiveSeason), or nil. Optional.
+	Season func(ctx context.Context, viewerID int64, surface string) any
+	// SeasonPrefs reads what a viewer switched off for themselves and the
+	// occasions they may choose from; SaveSeasonPrefs stores it. Optional.
+	SeasonPrefs     func(ctx context.Context, viewerID int64) (SeasonPrefs, any, error)
+	SaveSeasonPrefs func(ctx context.Context, viewerID int64, prefs SeasonPrefs) (SeasonPrefs, error)
+
 	// Extensions are owner-authenticated API subtrees keyed by relative path.
 	Extensions map[string]http.Handler
 	// PublicExtensions are API subtrees that authorise each request
@@ -203,6 +214,9 @@ type Deps struct {
 	// AuditLog stores console changes and notable events for the audit log at
 	// /ether/api/audit-log. Nil turns the audit log off.
 	AuditLog *auditlog.Store
+	// Problems serves the /ether/api/problems routes. Nil answers them with
+	// an empty list.
+	Problems http.Handler
 	// Admins holds the console's administrator roles. Nil keeps the console owner-only.
 	Admins *admins.Store
 	// Logs is the in-memory log ring served at /ether/api/logs. A fresh
@@ -215,6 +229,9 @@ type Deps struct {
 	// Support is the in-memory problem-capture recorder. Nil answers the
 	// support routes with the same not-found result as an unknown path.
 	Support *diagnostics.Recorder
+	// RecordedProblem saves a finished recording as a problem and returns
+	// its id. Nil skips it.
+	RecordedProblem func(ctx context.Context, capture diagnostics.CaptureView) (string, error)
 	// Version is reported by /ether/api/bootstrap ("dev" when empty).
 	Version string
 	// UI overrides the embedded console bundle (tests). Nil serves the
@@ -342,7 +359,11 @@ type Deps struct {
 	// AddonCatalogImports backs /api/collections/addon-imports*.
 	AddonCatalogImports AddonCatalogImporter
 	// CatalogHelper backs /api/catalog/*.
-	CatalogHelper   CatalogHelper
+	CatalogHelper CatalogHelper
+	// CatalogTags backs the owner tag routes under /api/catalog (the
+	// catalog, not the collections service behind CatalogHelper). Nil falls
+	// back to CatalogHelper.
+	CatalogTags     any
 	TitleManagement CatalogTitleManagement
 	MetadataSources *core.MetadataSources
 	// PluginTitleDetail resolves plugin-library rating keys for
@@ -528,9 +549,11 @@ func (h *Handler) serveOwnerAPI(w http.ResponseWriter, r *http.Request, next htt
 	path := r.URL.Path
 	if h.deps.AuditLog != nil && auditlogMethod(r.Method) && strings.HasPrefix(path, "/api/") &&
 		r.Context().Value(auditlogKey{}) == nil {
+		note := &auditNote{}
+		rWithAudit := r.WithContext(context.WithValue(r.Context(), auditlogKey{}, note))
 		recorder := middleware.NewWrapResponseWriter(w, r.ProtoMajor)
-		h.serveOwnerAPI(recorder, r.WithContext(context.WithValue(r.Context(), auditlogKey{}, true)), next)
-		h.recordConsoleChange(r, recorder.Status())
+		h.serveOwnerAPI(recorder, rWithAudit, next)
+		h.recordConsoleChange(rWithAudit, recorder.Status(), note)
 		return
 	}
 	if !debuggate.Enabled(r.Context(), h.log) || !strings.HasPrefix(path, "/api/") ||
@@ -586,11 +609,17 @@ func (h *Handler) routes() *route.Mux {
 	mux.HandleFunc("POST /api/setup/local", h.handleLocalSetup)
 	mux.HandleFunc("POST /api/me/login", h.handleLocalViewerLogin)
 	mux.HandleFunc("GET /api/me", h.handleMe)
+	mux.HandleFunc("GET /api/me/owner-contact", h.handleOwnerContact)
+	mux.HandleFunc("GET /api/me/season", h.handleMeSeason)
+	mux.HandleFunc("GET /api/me/season/prefs", h.handleMeSeasonPrefs)
+	mux.HandleFunc("PUT /api/me/season/prefs", h.handleMeSeasonPrefs)
+	api("GET /api/season", h.handleSeason)
 	mux.HandleFunc("GET /api/me/favorite-episode-alert", h.portalFavoriteEpisodeAlert)
 	mux.HandleFunc("POST /api/me/favorite-episode-alert", h.portalFavoriteEpisodeAlert)
 	mux.HandleFunc("GET /api/me/favorites-mirror", h.portalFavoritesMirror)
 	mux.HandleFunc("POST /api/me/favorites-mirror", h.portalFavoritesMirror)
 	mux.HandleFunc("GET /api/me/apps", h.portalConnectApps)
+	mux.HandleFunc("GET /api/me/apps/{surface}/logo", h.portalConnectAppLogo)
 	mux.HandleFunc("POST /api/me/apps/{surface}", h.portalConnectApps)
 	mux.HandleFunc("POST /api/me/trakt", h.portalTraktStatus)
 	mux.HandleFunc("POST /api/me/trakt/device", h.portalTraktStart)
@@ -634,6 +663,7 @@ func (h *Handler) routes() *route.Mux {
 	api("PUT /api/frontends/{id}/settings", h.frontendSettings)
 	api("PUT /api/frontends/{id}/enabled", h.frontendToggle)
 	api("GET /api/frontends/{id}/api-keys", h.frontendAPIKeys)
+	api("POST /api/frontends/{id}/api-keys", h.frontendAPIKeyCreate)
 	api("DELETE /api/frontends/{id}/api-keys/{keyId}", h.frontendAPIKeyRevoke)
 	api("GET /api/poster-folders", h.posterFolders)
 	api("GET /api/posters/status", h.posterStatus)
@@ -720,6 +750,15 @@ func (h *Handler) routes() *route.Mux {
 
 	api("GET /api/logs", h.handleLogs)
 	api("GET /api/audit-log", h.handleAuditLog)
+	api("GET /api/problems", h.problems)
+	api("GET /api/problems/summary", h.problems)
+	api("GET /api/problems/{id}", h.problems)
+	api("GET /api/problems/{id}/bundle", h.problems)
+	api("POST /api/problems/{id}/resolve", h.problems)
+	api("POST /api/problems/{id}/reopen", h.problems)
+	api("POST /api/problems/{id}/mute", h.problems)
+	api("POST /api/problems/{id}/ask", h.problems)
+	api("POST /api/problems/{id}/actions/{action}", h.problems)
 	api("GET /api/admins", h.handleAdmins)
 	api("POST /api/admins/roles", h.handleAdminsRoleSave)
 	api("PUT /api/admins/roles/{id}", h.handleAdminsRoleSave)

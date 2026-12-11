@@ -22,9 +22,10 @@ type DiscMenusFeature struct {
 }
 
 type TitleDisc struct {
-	VersionID string `json:"versionId,omitempty"`
-	Format    string `json:"format"`
-	Menus     string `json:"menus"`
+	VersionID  string     `json:"versionId,omitempty"`
+	Format     string     `json:"format"`
+	Menus      string     `json:"menus"`
+	MenuFormat DiscFormat `json:"menuFormat,omitempty"`
 }
 
 type Viewport struct {

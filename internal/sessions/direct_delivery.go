@@ -115,7 +115,7 @@ func (b *Broker) redirectOriginal(w http.ResponseWriter, r *http.Request, s *bro
 		s.decision.Kind != core.DecisionDirectPlay || s.decision.Reason == "original_runtime" {
 		return false
 	}
-	if ok, reason := caps.DirectRequestRelayReason(r, s.caps, s.public.Protocol != "vela"); !ok {
+	if ok, reason := caps.DirectRequestRelayReason(r, s.public.Protocol, s.caps, s.public.Protocol != "vela"); !ok {
 		if reason != "" {
 			core.NoteMediaRelay(b.deps.Playback, s.playID, reason)
 		}

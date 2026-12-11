@@ -12,11 +12,11 @@ import (
 	kitimages "github.com/braedonsaunders/ether/internal/frontend/kit/images"
 )
 
-// canSeePluginTitle reports whether u may see a projected plugin item in Plex.
-// A plugin item belongs to its own plugin library rather than a built-in TMDB
-// section, so section access is checked against t.LibraryID when present.
+// canSeePluginTitle reports whether u may see a projected plugin or personal
+// item in Plex. Such items belong to their own library rather than a built-in
+// TMDB section, so section access is checked against t.LibraryID when present.
 func (s *Server) canSeePluginTitle(ctx context.Context, u *frontend.User, t *frontend.Title) bool {
-	if t == nil || !t.Key.IsPluginKey() {
+	if t == nil || !s.isExpKindKey(t.Key) {
 		return false
 	}
 	if t.LibraryID != 0 {
@@ -525,7 +525,7 @@ func (s *Server) pluginPersonTitles(ctx context.Context, pr *Request, id int64, 
 }
 
 // servePluginItemImage serves item artwork (/library/metadata/{key}/{element})
-// for a plugin item, routing absolute URLs through Artwork or channelLogos and
+// for a plugin or personal item, routing through Artwork or channelLogos and
 // resizing when dimensions are requested.
 func (s *Server) servePluginItemImage(w http.ResponseWriter, r *http.Request, t *frontend.Title, element string, width int) {
 	pr := FromContext(r.Context())

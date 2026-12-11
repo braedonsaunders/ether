@@ -23,6 +23,10 @@ func (h *Handler) admitAdministrator(r *http.Request, role admins.Role) bool {
 			pattern = pattern + "{id}/" + operation
 		}
 	}
+	switch pattern {
+	case "/api/playback/", "/api/onair/", "/api/cache/":
+		pattern = r.URL.Path
+	}
 	if !mountedAdministratorAllowed(r, pattern) {
 		return false
 	}

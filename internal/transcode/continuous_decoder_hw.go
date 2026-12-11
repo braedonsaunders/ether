@@ -33,7 +33,7 @@ func (s *LiveDecodeState) FallbackReason() string {
 
 func (m *Manager) liveDecodeFallback(r DecoderRequest, reason string) {
 	if r.LiveDecode.fallback.CompareAndSwap(nil, &reason) && m.log != nil {
-		m.log.Warn("Live TV switched video input to the CPU", "session", r.SessionID, "hardware", m.hw.Name, "reason", reason)
+		m.log.Warn("Live TV switched video input to the CPU", "session", r.SessionID, "hardware", m.hardware().hw.Name, "reason", reason)
 	}
 }
 
@@ -166,21 +166,21 @@ func liveFieldFilter(feat features, candidates ...string) string {
 	return ""
 }
 
-func (m *Manager) liveDecodeRoute(v *core.StreamInfo) (route, fallback string) {
-	switch m.hw.Name {
+func (m *Manager) liveDecodeRouteFor(st *hardwareState, v *core.StreamInfo) (route, fallback string) {
+	switch st.hw.Name {
 	case AccelNVENC:
 		route = "cuda"
 	case AccelAMF:
 		route = "d3d11va"
 	default:
-		route = m.hw.Name
+		route = st.hw.Name
 	}
-	if cache, ok := m.feat.decode.(*decodeProbeCache); ok && v != nil {
+	if cache, ok := st.feat.decode.(*decodeProbeCache); ok && v != nil {
 		// Reuse the backend/device/codec/profile test without adding another
 		// provider reader or delaying the tune. The first real decode and
 		// graph configure also verify streams the sample cannot represent.
-		ok, reason := cache.request(sourceDecodeKey(m.hw, v), nil, 0)
-		if passed := cache.route(m.hw, v); ok && passed != "" {
+		ok, reason := cache.request(sourceDecodeKey(st.hw, v), nil, 0)
+		if passed := cache.route(st.hw, v); ok && passed != "" {
 			route = passed
 		} else if strings.HasPrefix(reason, decodeFailurePrefix) {
 			return "", "This video could not be decoded by the graphics hardware"
@@ -190,33 +190,38 @@ func (m *Manager) liveDecodeRoute(v *core.StreamInfo) (route, fallback string) {
 }
 
 func (m *Manager) startLiveDecoder(ctx context.Context, r DecoderRequest, u *url.URL) (Decoder, error) {
-	if m.hw.Name == "" || m.hw.Name == AccelNone {
-		return m.startRawDecoder(ctx, r, u, liveDecodeGraph{})
+	st := m.hardware()
+	if st.hw.Name == "" || st.hw.Name == AccelNone {
+		return m.startRawDecoderFor(st, ctx, r, u, liveDecodeGraph{})
 	}
 	if r.LiveDecode == nil {
 		r.LiveDecode = &LiveDecodeState{}
 	}
 	if r.LiveDecode.FallbackReason() != "" {
-		return m.startRawDecoder(ctx, r, u, liveDecodeGraph{})
+		return m.startRawDecoderFor(st, ctx, r, u, liveDecodeGraph{})
 	}
-	route, reason := m.liveDecodeRoute(r.InputVideo)
-	graph := liveHardwareGraph(m.hw, m.feat, r, route)
+	route, reason := m.liveDecodeRouteFor(st, r.InputVideo)
+	graph := liveHardwareGraph(st.hw, st.feat, r, route)
 	if len(graph.input) == 0 {
 		if reason == "" {
 			reason = "This FFmpeg build does not support the graphics hardware for live video input"
 		}
 		m.liveDecodeFallback(r, reason)
-		return m.startRawDecoder(ctx, r, u, liveDecodeGraph{})
+		return m.startRawDecoderFor(st, ctx, r, u, liveDecodeGraph{})
 	}
-	d, err := m.startRawDecoder(ctx, r, u, graph)
+	d, err := m.startRawDecoderFor(st, ctx, r, u, graph)
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, err
 		}
+		if errors.Is(err, errVAAPIUHDDecodeBusy) {
+			m.log.Info("Using software decode while the UHD decoder is busy")
+			return m.startRawDecoderFor(st, ctx, r, u, liveDecodeGraph{})
+		}
 		m.liveDecodeFallback(r, "The graphics hardware video reader could not start")
-		return m.startRawDecoder(ctx, r, u, liveDecodeGraph{})
+		return m.startRawDecoderFor(st, ctx, r, u, liveDecodeGraph{})
 	}
-	retry := &liveHardwareDecoder{manager: m, life: ctx, request: r, input: u}
+	retry := &liveHardwareDecoder{manager: m, hw: st, life: ctx, request: r, input: u}
 	retry.current.Store(d)
 	return retry, nil
 }
@@ -248,6 +253,7 @@ func liveHardwareFault(line string) string {
 // live-edge reader and source-PTS replay guard.
 type liveHardwareDecoder struct {
 	manager   *Manager
+	hw        *hardwareState
 	life      context.Context
 	request   DecoderRequest
 	input     *url.URL
@@ -299,7 +305,7 @@ func (d *liveHardwareDecoder) startCPUDecoder(old *continuousDecoder) (*continuo
 	if err := old.Close(); err != nil {
 		return nil, err
 	}
-	cpu, err := d.manager.startRawDecoder(d.life, d.request, d.input, liveDecodeGraph{})
+	cpu, err := d.manager.startRawDecoderFor(d.hw, d.life, d.request, d.input, liveDecodeGraph{})
 	if err != nil {
 		return nil, err
 	}

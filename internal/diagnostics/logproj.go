@@ -330,7 +330,9 @@ func projectLogs(records []LogRecord, q LogQuery, flags [3]bool, uses []secretUs
 // attributes, stderr, paths, or dynamically constructed error text.
 func playbackWarningPhrase(message string) string {
 	switch message {
-	case "ffmpeg failed",
+	case "playback decision failed",
+		"playback decision failed before admission",
+		"ffmpeg failed",
 		"unreadable DASH init segment",
 		"assemble DASH segment",
 		"DASH run output unusable",

@@ -16,6 +16,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/clusterbus"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/faillog"
+	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -203,6 +204,9 @@ func pendingID(node string, id identity) string {
 	if id.replacement {
 		base += "/replacement"
 	}
+	if id.versionHandover {
+		base += "/version-handover"
+	}
 	if id.variant != "" || id.exact {
 		hash := sha256.Sum256([]byte(fmt.Sprintf("%t:%s", id.exact, id.variant)))
 		return fmt.Sprintf("%s/%x", base, hash)
@@ -236,6 +240,7 @@ func sharedSnapshot(ps *core.PlaySession) string {
 		return ""
 	}
 	cp := *ps
+	cp.PlaybackSource = frontend.PlayingSourceDisplay(ps)
 	cp.Source = nil
 	if cp.Resolution != nil {
 		res := core.Resolution{Title: cp.Resolution.Title, Release: cp.Resolution.Release, ResolvedAt: cp.Resolution.ResolvedAt, AutoSelectionReason: cp.Resolution.AutoSelectionReason}

@@ -64,9 +64,17 @@ type release struct {
 	rarPasswords archive.RARPasswordCache
 }
 
+// Keep corrected slots outside the legacy listed and grown slot ranges.
+func initialSegmentBase(doc *nzb.NZB) int {
+	if doc.MetaValue(nzb.MetaCorrectedPartCounts) != "" {
+		return 1 << 34
+	}
+	return 0
+}
+
 func newRelease(e *Engine, digest string, doc *nzb.NZB) *release {
 	r := &release{e: e, digest: digest, doc: doc, planGate: make(chan struct{}, 1)}
-	base := 0
+	base := initialSegmentBase(doc)
 	for i, f := range doc.Files {
 		pf := newPostedFile(i, f, base, r.partSize.Load)
 		base += pf.numSlots() + 1
@@ -147,6 +155,9 @@ func (r *release) ensurePlanWithCandidate(ctx context.Context, prio core.Priorit
 			// records retain their fast restore path.
 			if !isRestoredDiscCandidate(p) && !b.undersizedRestoredVideo(p) {
 				r.plan = p
+				if ready != nil {
+					ready(p.vols)
+				}
 				if debuggate.Enabled(ctx, r.e.log) {
 					r.e.log.Debug("stream: restored saved plan", "release_ref", logredact.Fingerprint(cacheID), "kind", p.kind, "size", p.size, "volumes", len(p.vols))
 				}
@@ -236,6 +247,9 @@ func (b *builder) build(ctx context.Context) (*plan, error) {
 			b.e.log.Debug("stream: probing obfuscated release", "release_ref", logredact.Fingerprint(b.fo.cacheID), "files", len(b.rel.files), "candidates", len(cands))
 		}
 		if err := b.identifyObfuscated(ctx); err != nil {
+			if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+				return nil, fmt.Errorf("%w: %w", core.ErrSourceLayoutUnknown, err)
+			}
 			return nil, err
 		}
 		cands = b.candidates(b.rel.files)
@@ -263,13 +277,15 @@ func (b *builder) build(ctx context.Context) (*plan, error) {
 	_, movieHinted := b.rel.doc.MovieHint()
 	hinted = hinted || movieHinted || (nonVideo && !hint.ExplicitFile)
 	hinted = hinted && len(cands) > 1
+	if !hinted {
+		if err := b.archiveGap(cands[0]); err != nil {
+			return nil, err
+		}
+	}
 	if !hinted && !nonVideo {
 		if err := b.checkCachedRAR(ctx, cands[0]); err != nil {
 			return nil, err
 		}
-	}
-	if b.candidateReady != nil {
-		b.candidateReady(cands[0].files)
 	}
 	var firstErr error
 	regrouped := false
@@ -318,6 +334,9 @@ func (b *builder) build(ctx context.Context) (*plan, error) {
 			return p, nil
 		}
 		if ctx.Err() != nil {
+			if IsRejection(err) {
+				return nil, err
+			}
 			return nil, ctx.Err()
 		}
 		if !regrouped && c.kind == nzb.KindRAR && len(c.files) == 1 && errors.Is(err, archive.ErrMissingVolume) {
@@ -605,15 +624,22 @@ func hasMultipleMovieCandidates(cands []candidate) bool {
 	return features > 1 || loose > 1
 }
 
-func (b *builder) planFor(ctx context.Context, c candidate) (*plan, error) {
+func (b *builder) archiveGap(c candidate) error {
 	if c.set != nil && len(c.set.Missing) > 0 {
 		if c.kind == nzb.KindRAR {
 			if b.missingOpaqueHeadSet != "" && c.set.Name == b.missingOpaqueHeadSet {
-				return nil, fmt.Errorf("%w: %s set %q lacks volumes %v; an opaque posted file head was also missing on all providers: %w: %w", ErrIncomplete, c.kind, c.set.Name, c.set.Missing, core.ErrArticleMissing, core.ErrReleaseRejected)
+				return fmt.Errorf("%w: %s set %q lacks volumes %v; an opaque posted file head was also missing on all providers: %w: %w", ErrIncomplete, c.kind, c.set.Name, c.set.Missing, core.ErrArticleMissing, core.ErrReleaseRejected)
 			}
-			return nil, fmt.Errorf("%w: %s set %q lacks volumes %v: %w", ErrIncomplete, c.kind, c.set.Name, c.set.Missing, core.ErrReleaseRejected)
+			return fmt.Errorf("%w: %s set %q lacks volumes %v: %w", ErrIncomplete, c.kind, c.set.Name, c.set.Missing, core.ErrReleaseRejected)
 		}
-		return nil, incompleteError("%s set %q lacks volumes %v", c.kind, c.set.Name, c.set.Missing)
+		return incompleteError("%s set %q lacks volumes %v", c.kind, c.set.Name, c.set.Missing)
+	}
+	return nil
+}
+
+func (b *builder) planFor(ctx context.Context, c candidate) (*plan, error) {
+	if err := b.archiveGap(c); err != nil {
+		return nil, err
 	}
 	if len(c.files) == 0 {
 		return nil, ErrNoPlayableFile
@@ -622,6 +648,9 @@ func (b *builder) planFor(ctx context.Context, c candidate) (*plan, error) {
 		if m := pf.file.Missing(); len(m) > 0 {
 			return nil, incompleteError("%s lacks %d of %d parts (first: %d)", pf.Name(), len(m), pf.file.SegmentCount(), m[0])
 		}
+	}
+	if b.candidateReady != nil {
+		b.candidateReady(c.files)
 	}
 	if c.rawNonVideo {
 		return b.planPlainRaw(ctx, c.files[0])

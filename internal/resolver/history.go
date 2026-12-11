@@ -60,7 +60,8 @@ type HistoryFilter struct {
 }
 
 // compactTrace bounds a trace for storage: the winner, the pinned release
-// and attempted candidates are kept ahead of untried and statically rejected ones.
+// and attempted candidates are kept first, followed by local files so a
+// remote search cannot hide why a local file was skipped.
 func compactTrace(tr Trace) Trace {
 	if len(tr.Candidates) <= maxTraceCandidates {
 		return tr
@@ -73,10 +74,12 @@ func compactTrace(tr Trace) Trace {
 			return 1
 		case c.Attempted || c.HealthChecked || c.FetchDuration > 0 || c.HealthDuration > 0:
 			return 2
-		case !c.Rejected:
+		case c.localFile:
 			return 3
+		case !c.Rejected:
+			return 4
 		}
-		return 4
+		return 5
 	}
 	cands := append([]CandidateTrace(nil), tr.Candidates...)
 	sort.SliceStable(cands, func(i, j int) bool { return rank(cands[i]) < rank(cands[j]) })

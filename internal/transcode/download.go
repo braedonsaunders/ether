@@ -267,9 +267,8 @@ func downloadProfile(caps core.ClientCaps) core.ClientCaps {
 	return out
 }
 
-func downloadConvertArgs(input string, info core.MediaInfo, dec core.Decision, accel core.HWAccel, feat features, out string) []string {
-	dec.Container = ContainerFMP4
-	spec := runSpec{Input: input, Info: info, Decision: dec, Accel: accel, Features: feat}
+func downloadConvertArgs(spec runSpec, out string) []string {
+	dec, info := spec.Decision, spec.Info
 	args := buildCodecArgs(spec)
 	codec := dec.VideoCodec
 	if dec.VideoCopy {
@@ -378,9 +377,10 @@ func (d *DownloadRemuxer) RemuxDownload(ctx context.Context, req core.DownloadRe
 	qualityConversion := video != nil && ((req.Options.MaxHeight > 0 && video.Height > req.Options.MaxHeight) ||
 		(req.Options.MaxBitrateKbps > 0 && req.Info.BitrateKbps > req.Options.MaxBitrateKbps))
 	if ok && !downloadBurnsImage(req) && !qualityConversion {
+		hw := d.m.hardware()
 		remux := func(video *core.StreamInfo) (string, int64, error) {
-			return d.runDownload(ctx, req, progress, estimateBytes(req.Info), "remux", hardwareLoad{},
-				func(part string) []string {
+			return d.runDownload(ctx, hw, req, progress, estimateBytes(req.Info), "remux", hardwareLoad{},
+				func(part string, _ bool) []string {
 					return downloadTextArgs(downloadArgs(req.InputURL, video, audio, part), req.Info, req.Options.SubtitleStream, part)
 				})
 		}
@@ -398,8 +398,8 @@ func (d *DownloadRemuxer) RemuxDownload(ctx context.Context, req core.DownloadRe
 	path, size, err := d.convertDownload(ctx, req, progress)
 	if err != nil && ctx.Err() == nil && !errors.Is(err, core.ErrDownloadBudget) && !errors.Is(err, ErrVideoTranscodingDisabled) && ok && qualityConversion && !downloadBurnsImage(req) {
 		d.m.log.Warn("download quality conversion failed; trying source quality", "err", err)
-		return d.runDownload(ctx, req, progress, estimateBytes(req.Info), "remux", hardwareLoad{},
-			func(part string) []string {
+		return d.runDownload(ctx, d.m.hardware(), req, progress, estimateBytes(req.Info), "remux", hardwareLoad{},
+			func(part string, _ bool) []string {
 				return downloadTextArgs(downloadArgs(req.InputURL, video, audio, part), req.Info, req.Options.SubtitleStream, part)
 			})
 	}
@@ -453,11 +453,12 @@ func (d *DownloadRemuxer) convertDownload(ctx context.Context, req core.Download
 	} else if opts.SubtitleStream == 0 {
 		opts.SubtitleStream = -1
 	}
+	hw := d.m.hardware()
 	dlCaps := downloadProfile(req.Caps)
-	if d.m.VideoTranscodingOff() {
+	if d.m.videoTranscodingOffFor(hw) {
 		dlCaps.NoVideoTranscode = true
 	}
-	dec := d.m.Decide(req.Info, dlCaps, opts)
+	dec := d.m.decideFor(hw, req.Info, dlCaps, opts)
 	if dlCaps.NoVideoTranscode && dec.EncodesVideo(req.Info) {
 		return "", 0, ErrVideoTranscodingDisabled
 	}
@@ -466,10 +467,12 @@ func (d *DownloadRemuxer) convertDownload(ctx context.Context, req core.Download
 		dec.VideoCopy, dec.AudioCopy = req.Info.Video() != nil, true
 	}
 	dec.Container = ContainerFMP4
-	load := (runSpec{Info: req.Info, Decision: dec, Accel: d.m.hw, Features: d.m.feat}).hardwareLoad()
-	return d.runDownload(ctx, req, progress, estimateConvertBytes(req.Info, dec), "convert", load,
-		func(part string) []string {
-			args := downloadConvertArgs(req.InputURL, req.Info, dec, d.m.hw, d.m.feat, part)
+	spec := runSpec{Input: req.InputURL, Info: req.Info, Decision: dec, Accel: hw.hw, Features: hw.feat}
+	return d.runDownload(ctx, hw, req, progress, estimateConvertBytes(req.Info, dec), "convert", spec.hardwareLoad(),
+		func(part string, softwareDecode bool) []string {
+			request := spec
+			request.SoftwareDecode = softwareDecode
+			args := downloadConvertArgs(request, part)
 			if !dec.BurnSubtitles {
 				args = downloadTextArgs(args, req.Info, opts.SubtitleStream, part)
 			}
@@ -477,7 +480,7 @@ func (d *DownloadRemuxer) convertDownload(ctx context.Context, req core.Download
 		})
 }
 
-func (d *DownloadRemuxer) runDownload(ctx context.Context, req core.DownloadRemuxRequest, progress func(float64), est int64, kind string, load hardwareLoad, argsFn func(part string) []string) (string, int64, error) {
+func (d *DownloadRemuxer) runDownload(ctx context.Context, hw *hardwareState, req core.DownloadRemuxRequest, progress func(float64), est int64, kind string, load hardwareLoad, argsFn func(part string, softwareDecode bool) []string) (string, int64, error) {
 	// Reclaim adopted orphans that crossed staleDownloadAge before
 	// handing out more budget (runtime expiry; see expireStaleAdopted).
 	d.expireStaleAdopted(time.Now())
@@ -513,9 +516,9 @@ func (d *DownloadRemuxer) runDownload(ctx context.Context, req core.DownloadRemu
 	part := final + ".part"
 	var stderr bytes.Buffer
 	cmd := Command{
-		Path:         d.m.ffmpeg,
-		hardwareLoad: load, hardwareDevice: d.m.hw.Device,
-		Args:   argsFn(part),
+		Path:         hw.ffmpeg,
+		hardwareLoad: load, hardwareDevice: hw.hw.Device,
+		Args:   argsFn(part, false),
 		Stderr: &stderr,
 	}
 	if progress != nil && req.Info.Duration > 0 {
@@ -524,6 +527,10 @@ func (d *DownloadRemuxer) runDownload(ctx context.Context, req core.DownloadRemu
 	d.m.log.Info("download "+kind+" starting", "input", req.InputURL, "estimateBytes", est)
 	for attempt := 0; ; attempt++ {
 		err := d.runDownloadWatched(ctx, cmd)
+		if errors.Is(err, errVAAPIUHDDecodeBusy) {
+			cmd.Args = argsFn(part, true)
+			err = d.runDownloadWatched(ctx, cmd)
+		}
 		if err == nil {
 			break
 		}

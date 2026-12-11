@@ -198,9 +198,6 @@ function FlowsHome({ tab }: { tab: TabKey }) {
       >
         <DomainPage
           title={t("Flows")}
-          description={t(
-            "Automations for your whole server — when something happens, check a few things, then act. Flows react off to the side; they never sit in the way of playback.",
-          )}
           base="/flows"
           tabs={TABS}
           active={tab}
@@ -351,13 +348,6 @@ function FlowListTab({ flowsState }: { flowsState: ReturnType<typeof useFlowsLis
           <EmptyState
             icon={<Workflow />}
             title={flows.length ? t("No flows match") : t("No flows yet")}
-            description={
-              flows.length
-                ? t("Try a different search or filter.")
-                : t(
-                    "Describe what should happen, or start from a template — the first flow takes a minute.",
-                  )
-            }
             action={
               flows.length ? undefined : (
                 <div className="flex gap-2">
@@ -965,13 +955,7 @@ function RunsTab() {
             <LoadingRows rows={5} />
           </div>
         ) : runs.length === 0 ? (
-          <EmptyState
-            icon={<Activity />}
-            title={t("No runs yet")}
-            description={t(
-              "Runs appear here the moment a flow fires — test one from the editor to see a trace right away.",
-            )}
-          />
+          <EmptyState icon={<Activity />} title={t("No runs yet")} />
         ) : (
           runs.map((run) => (
             <button

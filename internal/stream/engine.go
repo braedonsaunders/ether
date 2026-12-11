@@ -282,6 +282,18 @@ type HealthTrace struct {
 	// says which probe decided it.
 	FailFast   bool   `json:"failFast"`
 	FailReason string `json:"failReason,omitempty"`
+	// How the STAT sample ran (usenet StatStream): its wall time, the most
+	// connections a pass used, the deepest pipeline, straggler ids re-sent
+	// on an idle connection (and how many of those the re-send answered
+	// first), the longest a straggler had waited on its provider, and how
+	// many providers were asked last as past their learned retention.
+	StatWall         time.Duration `json:"statWall,omitempty"`
+	StatConns        int           `json:"statConns,omitempty"`
+	StatDepth        int           `json:"statDepth,omitempty"`
+	StatResent       int           `json:"statResent,omitempty"`
+	StatResentWon    int           `json:"statResentWon,omitempty"`
+	StatResentWait   time.Duration `json:"statResentWait,omitempty"`
+	RetentionDemoted int           `json:"retentionDemoted,omitempty"`
 }
 
 // HealthTimings returns timing for the most recent Check call.

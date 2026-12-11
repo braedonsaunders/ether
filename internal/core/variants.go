@@ -69,6 +69,8 @@ type ReleaseVariant struct {
 	// Info is the expected media info, estimated from the release name until
 	// the release has been probed.
 	Info MediaInfo `json:"info"`
+	// PreferredAudioStream is the viewer's selected stream index for these facts.
+	PreferredAudioStream *int `json:"-"`
 }
 
 // MaxVariants caps both version-menu modes, including Auto. The resolver

@@ -221,7 +221,7 @@ export function PluginCatalogueSettings({
       {owned.length ? (
         <SettingsRow
           title={t("Setup")}
-          description={t("Re-run the guided setup or check a step any time.")}
+
           control={
             <Button size="sm" variant="outline" onClick={onSetup}>
               {t("Open setup")}

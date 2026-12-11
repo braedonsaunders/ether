@@ -18,7 +18,10 @@ func TestRegisteredConsolePermissions(t *testing.T) {
 		if p != admins.OwnerOnly && p != admins.ConsoleRead && !admins.Known(p) {
 			t.Errorf("classify %s %s", route.Method, route.Pattern)
 		}
-		if route.Method != http.MethodGet && route.Method != http.MethodHead && p == admins.ConsoleRead {
+		// Remote image reads submit their URL in a JSON body so it stays out
+		// of the request path. They still use the console's auth and CSRF checks.
+		remoteImageRead := route.Method == http.MethodPost && route.Pattern == "/api/image/remote"
+		if route.Method != http.MethodGet && route.Method != http.MethodHead && !remoteImageRead && p == admins.ConsoleRead {
 			t.Errorf("unrestricted write %s %s", route.Method, route.Pattern)
 		}
 	}

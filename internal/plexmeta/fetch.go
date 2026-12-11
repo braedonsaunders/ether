@@ -107,6 +107,11 @@ func overlayFrom(item providerItem, base string) Overlay {
 		RatingImage:         strings.TrimSpace(item.RatingImage),
 		AudienceRatingImage: strings.TrimSpace(item.AudienceRatingImage),
 	}
+	// Keep scalar metadata usable even if the provider sends a malformed array.
+	var scores []Rating
+	if json.Unmarshal(item.Ratings, &scores) == nil {
+		o.Ratings = scores
+	}
 	if t, err := time.Parse("2006-01-02", item.OriginallyAvailableAt); err == nil {
 		o.AvailableAt = t
 		if o.Year == 0 {

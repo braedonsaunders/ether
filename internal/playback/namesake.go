@@ -171,9 +171,10 @@ func (m *Manager) releaseNamesakeRejected(ctx context.Context, s *session, r cor
 
 // releaseRuntimeMismatch checks actual container facts independently of catalogue
 // namesake coverage. Only explicit multi-episode filenames scale the runtime;
-// a season pack's selected file is normally a single episode.
+// a season pack's selected file is normally a single episode. Owned local files
+// on disk are never rejected for differing from upstream catalogue runtime.
 func releaseRuntimeMismatch(t *core.Title, r core.Release, filename string, probed time.Duration) bool {
-	if t == nil || t.KindLevel != "" || t.Runtime <= 0 || probed <= 0 {
+	if t == nil || t.KindLevel != "" || t.Runtime <= 0 || probed <= 0 || r.GrantedLocalFile() {
 		return false
 	}
 	expected := t.Runtime

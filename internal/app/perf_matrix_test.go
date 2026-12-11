@@ -316,7 +316,11 @@ func runPerfMatrixCase(t *testing.T, ctx context.Context, fixture string, c perf
 
 	trace := filepath.Join(dir, "trace.jsonl")
 	t.Setenv(PerfTraceEnv, trace)
-	options := Options{DataDir: dir, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	options := Options{
+		DataDir:                              dir,
+		Logger:                               slog.New(slog.NewTextHandler(io.Discard, nil)),
+		fixtureDisablePluginWriteChunkBudget: true,
+	}
 	if c.live {
 		options.plextvHTTP = &http.Client{Transport: perfMatrixPlexTV{}}
 	}

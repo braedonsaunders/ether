@@ -476,6 +476,7 @@ func (m *Manager) emitSessionFailed(s *session, snap *core.PlaySession, stage st
 	}
 	ctx := m.buildSessionContext(s, snap)
 	failure := events.PlaybackSessionFailedPayload{
+		Pictured:               (snap.Experience != nil && snap.Experience.Pictured) || snap.Watched > 0,
 		SessionID:              snap.ID,
 		PlayID:                 snap.ID,
 		Stage:                  stage,

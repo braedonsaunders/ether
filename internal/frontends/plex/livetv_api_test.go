@@ -977,3 +977,14 @@ func TestLiveTVDisabledSourceHidesAndRefusesChannels(t *testing.T) {
 		t.Fatalf("re-enabled source not restored: listed=%v tune=%d", ok, code)
 	}
 }
+
+func TestMatchedChannelLogoUsesArtworkProxy(t *testing.T) {
+	c := livetv.ToFrontendChannel(livetv.Channel{ID: "channel", Logo: "https://example.test/logo.png", LogoMatched: true})
+	if got := liveLogo(c); got != "/livetv/channels/channel/logo.png" {
+		t.Fatalf("matched logo path = %q", got)
+	}
+	c.LogoMatched = false
+	if got := liveLogo(c); got != "/livetv/channels/channel/logo.png" {
+		t.Fatalf("original logo path changed: %q", got)
+	}
+}

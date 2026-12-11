@@ -154,6 +154,12 @@ adds the number the plugin returns for a release to its score.
 The minimum score counts only the owner's and imported formats, not
 built-ins, Prefer rules or plugin points.
 
+**Likely has chapters** is a separate tiebreak score, set to 3 by default.
+It matches a WEB-DL with a streaming service tag in its release name. It
+does not add to the total format score, change eligibility, or outrank
+any other release preference. Ether does not inspect the file to make
+this guess. Set the score to 0 or remove the format to turn it off.
+
 ## Default profiles
 
 The shipped 4K, 1080p and 720p profiles are standard profiles: a quality

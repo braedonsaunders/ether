@@ -106,6 +106,9 @@ func TestPendingHashContracts(t *testing.T) {
 		if err := env.m.store.upsert(context.Background(), rec); err != nil {
 			t.Fatal(err)
 		}
+		if err := env.m.SetGrants(t.Context(), rec.ID, Grants{LocalHosts: []string{u.Hostname()}}); err != nil {
+			t.Fatal(err)
+		}
 		env.m.client = srv.Client()
 		h := env.m.HostFor(rec.ID).(*host)
 		defer func() {

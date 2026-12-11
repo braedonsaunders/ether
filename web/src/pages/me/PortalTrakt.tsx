@@ -151,10 +151,7 @@ function PortalTraktSession({ token }: { token: string }) {
   const activateUrl = safeActivateUrl(device?.verificationUrl);
 
   return (
-    <SettingsSection
-      title="Trakt"
-      description={t("Sync your watch history, ratings and watchlist with Trakt.")}
-    >
+    <SettingsSection title="Trakt">
       <SettingsRow
         title="Trakt"
         description={

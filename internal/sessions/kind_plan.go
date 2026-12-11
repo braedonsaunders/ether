@@ -34,15 +34,23 @@ func (b *Broker) planKind(ctx context.Context, req frontend.PlanRequest, v *core
 		return frontend.PlayPlan{}, frontend.ErrTrackSourceUnavailable
 	}
 	if req.Intent.Estimate {
-		// Detail/browse estimate for a plugin item must never invoke plugin
-		// /resolve or ffprobe on the read path.
-		info := b.deps.Playback.Estimate(ctx, in.Title, req.Caps)
+		// Detail/browse estimate for a plugin or personal item must never invoke
+		// plugin /resolve or ffprobe on the read path.
+		var info core.MediaInfo
+		estimated := true
+		if in.StoredMedia != nil && in.StoredMedia.HasPlayableMedia() {
+			info = *in.StoredMedia
+			info.Estimated = false
+			estimated = false
+		} else {
+			info = b.deps.Playback.Estimate(ctx, in.Title, req.Caps)
+		}
 		dec := core.Decision{Kind: core.DecisionDirectPlay, VideoCopy: !info.AudioOnly(), AudioCopy: true, Container: info.Container}
 		if b.deps.Transcoder != nil {
 			dec = b.deps.Transcoder.Decide(info, req.Caps, req.Intent.Options)
 		}
 		return frontend.PlayPlan{
-			Estimated:    true,
+			Estimated:    estimated,
 			Media:        publicMedia(info),
 			Decision:     dec,
 			DirectPlay:   req.Intent.Options.DirectPlay && dec.Kind == core.DecisionDirectPlay,
@@ -144,7 +152,7 @@ func (b *Broker) planKind(ctx context.Context, req frontend.PlanRequest, v *core
 
 	if !b.reservePlan(v.ID) {
 		if play {
-			b.recordPlanLimit(v, in.Title, req.Caps, requested)
+			b.recordPlanLimit(ctx, v, in.Title, req.Caps, requested)
 		}
 		return frontend.PlayPlan{}, core.ErrStreamLimit
 	}
@@ -267,10 +275,9 @@ func (b *Broker) planKind(ctx context.Context, req frontend.PlanRequest, v *core
 	direct, remux, transcoding := b.planAlternatives(ps, req)
 	hls, hlsContainer := b.hlsPlanOutput(ps, req, dec)
 	httpOK, httpContainer := b.httpPlanOutput(ps, req, dec)
-	var relID, releaseName string
+	var relID string
 	if ps.Resolution != nil {
 		relID = ps.Resolution.Release.ID
-		releaseName = frontend.ReleaseDisplayName(ps.Resolution.Release)
 	}
-	return frontend.PlayPlan{ID: id, Media: publicMedia(ps.Info), Decision: dec, SelectedSubtitle: sideSubtitleStream(ps, req, dec), DirectPlay: direct, DirectStream: remux, Transcoding: transcoding, VideoTranscodingOff: req.Channel == "" && b.videoOff(req.Caps), HLS: hls, HLSContainer: hlsContainer, HTTP: httpOK, HTTPContainer: httpContainer, ETag: etag, VersionHandle: versionHandle, ReleaseID: relID, ReleaseName: releaseName, OriginalOverClientCap: originalChoice}, nil
+	return frontend.PlayPlan{ID: id, Media: publicMedia(ps.Info), Decision: dec, SelectedSubtitle: sideSubtitleStream(ps, req, dec), DirectPlay: direct, DirectStream: remux, Transcoding: transcoding, VideoTranscodingOff: req.Channel == "" && b.videoOff(req.Caps), HLS: hls, HLSContainer: hlsContainer, HTTP: httpOK, HTTPContainer: httpContainer, ETag: etag, VersionHandle: versionHandle, ReleaseID: relID, ReleaseName: frontend.PlayingReleaseName(ps), SourceOrigin: frontend.PlayingSourceOrigin(ps), OriginalOverClientCap: originalChoice}, nil
 }

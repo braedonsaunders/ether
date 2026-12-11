@@ -21,9 +21,9 @@ func rowPageKeys(keys []core.RatingKey, mediaType string) ([]core.RatingKey, boo
 		}
 		return keys[:rowItems], true
 	}
-	var movies, shows int
+	var movies, shows, other int
 	var dropped bool
-	out := make([]core.RatingKey, 0, min(len(keys), rowItems*2))
+	out := make([]core.RatingKey, 0, min(len(keys), rowItems*3))
 	for _, k := range keys {
 		switch k.Kind() {
 		case core.KindMovie:
@@ -39,10 +39,11 @@ func rowPageKeys(keys []core.RatingKey, mediaType string) ([]core.RatingKey, boo
 			}
 			shows++
 		default:
-			if len(out) >= rowItems*2 {
+			if other >= rowItems {
 				dropped = true
 				continue
 			}
+			other++
 		}
 		out = append(out, k)
 	}
@@ -91,7 +92,7 @@ func (s *Service) LayoutRow(ctx context.Context, user *core.User, hc core.HubCon
 	}
 	count := len(keys)
 	page, dropped := rowPageKeys(keys, row.spec.MediaType)
-	items, err := s.mirror.Titles(ctx, page)
+	items, err := s.memberTitles(ctx, page, false)
 	if err != nil {
 		return nil, err
 	}
@@ -101,6 +102,10 @@ func (s *Service) LayoutRow(ctx context.Context, user *core.User, hc core.HubCon
 		hub.Type = core.TypeMovie
 	case MediaShow:
 		hub.Type = core.TypeShow
+	default:
+		if isPluginMediaType(row.spec.MediaType) {
+			hub.Type = core.MediaType(row.spec.MediaType)
+		}
 	}
 	return &core.CollectionRow{Hub: hub, CollectionID: row.publicID()}, nil
 }

@@ -1,5 +1,5 @@
 import { crispStatic } from "./crisp-static";
-import { getToken, SESSION_HEADER } from "../../../lib/api";
+import { consoleImage, getToken, SESSION_HEADER } from "../../../lib/api";
 import type { Bindings, Look } from "./model";
 
 let resourceToken = "";
@@ -1027,8 +1027,7 @@ export async function loadSceneAssets(doc: Scene, bindings: SceneBindings): Prom
         pending = (async () => {
           try {
             const url = /^[a-f0-9]{64}$/.test(src) ? `/ether/api/onair/assets/${src}` : src;
-            const response = await fetch(url, { headers: resourceHeaders(url) });
-            if (!response.ok) return;
+            const response = await consoleImage(url, undefined, resourceToken || getToken());
             return await createImageBitmap(await response.blob());
           } catch {
             return;

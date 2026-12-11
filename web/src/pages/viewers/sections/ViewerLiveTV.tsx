@@ -71,7 +71,7 @@ export function ViewerLiveTVAccess({ viewerId }: { viewerId: number }) {
           title={
             <label htmlFor={`livetv-off-${viewerId}`}>{t("Disable Live TV for this viewer")}</label>
           }
-          description={t("Hides Live TV and the guide in their apps.")}
+
           control={
             <Switch
               id={`livetv-off-${viewerId}`}
@@ -152,7 +152,7 @@ export function ViewerLiveTVAccess({ viewerId }: { viewerId: number }) {
                 {t("Different limit for Live TV")}
               </label>
             }
-            description={t("A stricter rating limit for Live TV only.")}
+
             control={
               <Select
                 id={`livetv-rating-${viewerId}`}

@@ -139,7 +139,7 @@ func TestAdminsSignInAndPermissions(t *testing.T) {
 
 	auditLog.Close()
 	// Administrator changes land in the audit log.
-	page, err := auditLog.List(ctx, auditlog.Query{Category: auditlog.CategoryConsole})
+	page, err := auditLog.List(ctx, auditlog.Query{Categories: []string{auditlog.CategoryConsole}})
 	if err != nil || len(page.Entries) < 3 {
 		t.Fatalf("audit log: %+v %v", page.Entries, err)
 	}

@@ -784,7 +784,7 @@ func (e *Engine) PreviewRevision(ctx context.Context, viewer *core.User, at time
 	if e.opts.CatalogRulesRevision != nil && viewer != nil {
 		policy = e.opts.CatalogRulesRevision(viewer)
 	}
-	return fmt.Sprintf("%d/%s/%d/%d/%d", e.LayoutVersion(), e.PageListingRevision(userID(viewer), at), policy, watch, pending), nil
+	return fmt.Sprintf("%d/%d/%s/%d/%d/%d", e.LayoutVersion(), e.ownerVersion(), e.PageListingRevision(userID(viewer), at), policy, watch, pending), nil
 }
 
 type previewCardWindowKey struct{}

@@ -82,7 +82,7 @@ func (i *instance) primeTitleLibraries(r *http.Request, viewer *frontend.Viewer,
 // attachTitleLibrary sets a movie's or show's ParentId to the library that
 // lists it. A title no candidate lists keeps what the item already carries.
 func (i *instance) attachTitleLibrary(r *http.Request, viewer *frontend.Viewer, item map[string]any, title frontend.Title) {
-	if item == nil || (title.Type != frontend.TypeMovie && title.Type != frontend.TypeShow) || title.Key.IsPluginKey() || mbDeclaredNonVideo(title) {
+	if item == nil || (title.Type != frontend.TypeMovie && title.Type != frontend.TypeShow) || title.Key.IsPluginKey() || title.Key.IsLocalPersonalKey() || mbDeclaredNonVideo(title) {
 		return
 	}
 	res, ok := i.titleLibraries(r, viewer)

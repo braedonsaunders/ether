@@ -31,6 +31,8 @@ type Principal struct {
 	IsOwner  bool
 	// Surface is "console" for Ask Ether, "mcp" for paired MCP clients.
 	Surface string
+	// Route is set by the console turn before the catalogue is read.
+	Route string
 	// Scopes holds grant scopes ("read", "full") for MCP; empty for console.
 	Scopes []string
 	// Plugin is set when a plugin acts through the catalogue.
@@ -100,6 +102,18 @@ type SecretRequest struct {
 	// Store seals the value into its destination. It runs once, after the
 	// owner submits, and must never log or echo the value.
 	Store func(ctx context.Context, value string) error `json:"-"`
+}
+
+type approvalReplayKey struct{}
+
+// WithApprovalReplay marks execution using input from the stored approval.
+func WithApprovalReplay(ctx context.Context) context.Context {
+	return context.WithValue(ctx, approvalReplayKey{}, true)
+}
+
+func IsApprovalReplay(ctx context.Context) bool {
+	replay, _ := ctx.Value(approvalReplayKey{}).(bool)
+	return replay
 }
 
 // Tool is one catalogue entry.

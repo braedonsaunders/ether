@@ -27,17 +27,15 @@ type deferredExpansion struct {
 }
 
 type deferredExpansions struct {
-	mu      sync.Mutex
-	pending map[string]deferredExpansion
-	timer   *time.Timer
+	mu        sync.Mutex
+	pending   map[string]deferredExpansion
+	scheduled bool
 }
-
-var expansionQueue deferredExpansions
 
 // deferExpansion queues a container expansion the job pool could not take,
 // to run as soon as a slot frees.
 func (c *KindCatalog) deferExpansion(key string, rec pluginitems.KindRecord, lib core.Library, container core.KindItem) {
-	q := &expansionQueue
+	q := &c.expansionQueue
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if q.pending == nil {
@@ -53,17 +51,27 @@ func (c *KindCatalog) deferExpansion(key string, rec pluginitems.KindRecord, lib
 		delete(q.pending, oldest)
 	}
 	q.pending[key] = deferredExpansion{rec: rec, lib: lib, container: container, at: time.Now()}
-	if q.timer == nil {
-		q.timer = time.AfterFunc(deferredRetry, c.kickDeferredExpansions)
+	if !q.scheduled {
+		q.scheduled = c.background.Start(func(ctx context.Context) {
+			timer := time.NewTimer(deferredRetry)
+			defer timer.Stop()
+			select {
+			case <-timer.C:
+				q.mu.Lock()
+				q.scheduled = false
+				q.mu.Unlock()
+				c.kickDeferredExpansions(ctx)
+			case <-ctx.Done():
+			}
+		})
 	}
 }
 
 // kickDeferredExpansions starts queued expansions, oldest first, while the
 // pool takes them; the rest stay queued for the next kick.
-func (c *KindCatalog) kickDeferredExpansions() {
-	q := &expansionQueue
+func (c *KindCatalog) kickDeferredExpansions(parent context.Context) {
+	q := &c.expansionQueue
 	q.mu.Lock()
-	q.timer = nil
 	batch := make([]struct {
 		key string
 		d   deferredExpansion
@@ -90,7 +98,7 @@ func (c *KindCatalog) kickDeferredExpansions() {
 		}
 		delete(q.pending, b.key)
 		q.mu.Unlock()
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(parent, 30*time.Second)
 		// Still busy (expandContainer queues it again) or fresh now.
 		_, _ = c.expandContainer(ctx, b.d.rec, b.d.lib, b.d.container, false)
 		cancel()

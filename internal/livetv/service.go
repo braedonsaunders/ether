@@ -353,6 +353,9 @@ func (s *Service) ReconcileEnabled() {
 	s.broadcasts.closed = false
 	s.broadcasts.mu.Unlock()
 	s.running = true
+	if tc, ok := s.o.Transcoder.(interface{ PrepareLiveSDR(context.Context) }); ok {
+		tc.PrepareLiveSDR(s.serviceContext())
+	}
 	if s.o.Picker != nil && s.o.Users != nil {
 		s.wg.Add(1)
 		go s.personalLoop()
@@ -1655,7 +1658,19 @@ func (s *Service) filterLineup(ctx context.Context, u *core.User, pol Policy, cs
 			positions = append(positions, i)
 		}
 	}
-	current, err := s.programmesAt(ctx, guided, now)
+	// Jellyfin channel listings are paged by clients such as Roku. Return
+	// available channels while cold virtual schedules prepare in the background.
+	var ready map[string]bool
+	var current map[int]Programme
+	var err error
+	if logos == nil && core.LiveApp(ctx) == "jellyfin" {
+		ctx, ready, err = s.withOnNowVirtual(ctx, guided)
+		if err == nil {
+			current, err = s.readProgrammesAt(ctx, guided, now, ready)
+		}
+	} else {
+		current, err = s.programmesAt(ctx, guided, now)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -1669,7 +1684,7 @@ func (s *Service) filterLineup(ctx context.Context, u *core.User, pol Policy, cs
 	}
 	out := []Channel{}
 	for i, c := range cs {
-		if !audience[i] {
+		if !audience[i] || (ready != nil && c.Kind == "virtual" && !ready[c.ID]) {
 			continue
 		}
 		var programme *Programme
@@ -1952,7 +1967,6 @@ func (s *Service) LiveProgrammes(ctx context.Context, c Channel, at time.Time) (
 // programmesAt reads the same latest airing as programmeAt for each channel
 // in one statement, with an indexed seek per distinct guide key.
 func (s *Service) programmesAt(ctx context.Context, cs []Channel, at time.Time) (map[int]Programme, error) {
-	out := make(map[int]Programme, len(cs))
 	if len(cs) > 0 {
 		var err error
 		ctx, err = s.withVirtualGuide(ctx, cs)
@@ -1960,11 +1974,21 @@ func (s *Service) programmesAt(ctx context.Context, cs []Channel, at time.Time) 
 			return nil, err
 		}
 	}
+	return s.readProgrammesAt(ctx, cs, at, nil)
+}
+
+// readProgrammesAt reads existing snapshots and indexed guide rows. A non-nil
+// ready set limits virtual reads to snapshots validated by the caller.
+func (s *Service) readProgrammesAt(ctx context.Context, cs []Channel, at time.Time, ready map[string]bool) (map[int]Programme, error) {
+	out := make(map[int]Programme, len(cs))
 	type pair struct{ source, channel string }
 	want := map[pair][]int{}
 	var order []pair
 	for i, c := range cs {
 		if c.Kind == "virtual" {
+			if ready != nil && !ready[c.ID] {
+				continue
+			}
 			if c.Personal != nil && c.personalViewer == nil {
 				if v, ok := ctx.Value(loadedPolicyKey{}).(loadedPolicy); ok {
 					c = s.personalChannel(ctx, c, v.user)

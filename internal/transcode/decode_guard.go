@@ -24,11 +24,21 @@ func (m *Manager) guardDecode(spec *runSpec, release string) {
 			spec.SoftwareDecode = true
 		}
 	}
-	if spec.Start <= 0 || spec.Decision.VideoCopy {
+	if spec.Decision.VideoCopy {
 		return
 	}
 	v := spec.Info.Video()
-	if v == nil || (NormalizeCodec(v.Codec) != "hevc" && v.Codec != "h264") {
+	if v == nil {
+		return
+	}
+	// On a keyframe-aligned TS tune, FFmpeg's VAAPI path parses the
+	// headers and skips bad SEI before submitting pictures. The strict
+	// SPS check used for client copy is more conservative. Let VAAPI
+	// start here and retain the decode watchdog for real picture errors.
+	if spec.LiveInput && v.MalformedHEVC && !spec.vaapiLiveOpening() {
+		spec.SoftwareDecode = true
+	}
+	if spec.Start <= 0 || (NormalizeCodec(v.Codec) != "hevc" && v.Codec != "h264") {
 		return
 	}
 	// A VAAPI restart inside a transport-stream GOP hands VCN frames with
@@ -43,6 +53,11 @@ func (m *Manager) guardDecode(spec *runSpec, release string) {
 	case "mpegts", "m2ts", "ts", "mpeg", "hevc", "h264", "hls":
 		spec.SoftwareDecode = true
 	}
+}
+
+func (s runSpec) vaapiLiveOpening() bool {
+	return s.LiveInput && s.LiveKeyframeOpening && s.Accel.Name == AccelVAAPI &&
+		s.Start == 0 && s.Info.Container == "mpegts"
 }
 
 func (m *Manager) recordDecodeFallback(log *slog.Logger, spec runSpec, session, release, reason, line string) {

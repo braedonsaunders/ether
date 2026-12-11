@@ -1,4 +1,3 @@
-import { ArrReleasePolicy } from "../libraries/ArrReleasePolicy";
 import { Plug, Plus } from "lucide-react";
 import { librariesApi } from "../libraries/api";
 import { AddStremioCatalogue, SourceIcon, catalogueGroups } from "../libraries/CatalogueSources";
@@ -57,11 +56,12 @@ import {
   ContentIntegrationCards,
   ContentIntegrationPanel,
   contentServiceTab,
+  groupContentIntegrations,
   type ContentService,
 } from "./ContentIntegrations";
 import { LanguageFeatures } from "./LanguageFeatures";
 import { LanguageModelHealth, languageModelStatus } from "./LanguageModelHealth";
-import { LanguageModelSettings } from "./LanguageModel";
+import { languageModelReady, LanguageModelSettings } from "./LanguageModel";
 import {
   asObj,
   CollapsibleGroup,
@@ -390,17 +390,6 @@ function textField(section: Obj, key: string, fallback: string): string {
   return typeof value === "string" ? value : fallback;
 }
 
-/** A saved language model can translate and answer search. */
-function languageModelReady(section: Obj | undefined): boolean {
-  if (!section || section.enabled !== true) return false;
-  if (section.builtIn === true) return true;
-  const model = textField(section, "model", "").trim();
-  if (!model) return false;
-  const provider = textField(section, "provider", "");
-  const base = textField(section, "baseUrl", "").trim();
-  return base !== "" || (provider !== "" && provider !== "custom");
-}
-
 /** Speech-to-text is a separate endpoint from the chat model. */
 function speechToTextReady(section: Obj | undefined): boolean {
   if (!section) return false;
@@ -671,19 +660,10 @@ export function ConnectedServices({
     () => void catalogue.reload(),
     contentServices.some((source) => source.enabled && source.health === "loading") ? 5000 : null,
   );
-  const enrichmentByProvider = new Map<string, ContentService>();
-  for (const source of contentServices) {
-    if (source.service.role !== "enrichment") continue;
-    const key = `${source.pluginId}:${source.service.key}`;
-    if (!enrichmentByProvider.has(key)) enrichmentByProvider.set(key, source);
-  }
-  const displayedContentServices = [
-    ...contentServices.filter((source) => source.service.role === "catalog"),
-    ...enrichmentByProvider.values(),
-  ];
-  const cataloguePlugins = catalogueGroups(
-    (catalogue.data ?? []).filter((source) => source.pluginId && !source.service),
+  const { displayedContentServices, plainPluginSources } = groupContentIntegrations(
+    catalogue.data ?? [],
   );
+  const cataloguePlugins = catalogueGroups(plainPluginSources);
   const descriptors = registry.descriptors.filter(isPluginDescriptor);
   const subtitlePlugins = (installed.data?.plugins ?? []).flatMap((plugin) => {
     const descriptor = descriptors.find((provider) => provider.owner === plugin.id);
@@ -1172,7 +1152,6 @@ export function ConnectedServices({
         open={ratingsSetup}
         onClose={() => setRatingsSetup(false)}
         title={t("Set up {app}", { app: t("OMDb and MDBList") })}
-        description={t("Save and enable turns this on. Cancel leaves it off.")}
         footer={
           <IntegrationSetupFooter
             disabled={locked}
@@ -1202,7 +1181,6 @@ export function ConnectedServices({
           setSectionSetup(null);
         }}
         title={t("Set up {app}", { app: setupService?.label ?? "" })}
-        description={t("Save and enable turns this on. Cancel leaves it off.")}
         footer={
           <IntegrationSetupFooter
             disabled={busyId !== null || locked}
@@ -1268,7 +1246,6 @@ export function ConnectedServices({
                 }
                 mediaType="movie"
               />
-              {arr.enabled.radarr && <ArrReleasePolicy kind="radarr" />}
             </div>
             <div className="space-y-3">
               <h3 className="font-semibold">{t("TV shows")}</h3>
@@ -1279,7 +1256,6 @@ export function ConnectedServices({
                 }
                 mediaType="show"
               />
-              {arr.enabled.sonarr && <ArrReleasePolicy kind="sonarr" />}
             </div>
           </IntegrationTab>
         </div>
@@ -1298,7 +1274,18 @@ export function ConnectedServices({
                   builtinSubtitles={builtinSubtitles}
                   pluginBusy={pluginBusy}
                   togglePlugin={togglePlugin}
-                  arrCards={<ArrIntegrations tab="overview" {...arr} />}
+                  arrCards={
+                    <ArrIntegrations
+                      tab="overview"
+                      {...arr}
+                      playbackSources={{
+                        services: displayedContentServices.filter(
+                          (source) => source.service.role === "source",
+                        ),
+                        reload: () => void catalogue.reload(),
+                      }}
+                    />
+                  }
                   ownerPosters={ownerPosters}
                   posterCards={posterCards}
                   posterSavedNote={posterSavedNote}
@@ -1909,15 +1896,7 @@ function ServiceOverview({
           />
         </ContentIntegrationCards>
       </>
-      <IntegrationGroup
-        title={t("Subtitle providers")}
-        setting="subtitle-providers"
-        footer={
-          <p className="text-sm text-fg-muted">
-            {t("Every provider that is on is searched, and the best match for the file is used.")}
-          </p>
-        }
-      >
+      <IntegrationGroup title={t("Subtitle providers")} setting="subtitle-providers">
         {builtinSubtitles.includes("opensubtitles") ? (
           <IntegrationAppCard
             identity={{ id: "opensubtitles", name: "OpenSubtitles" }}

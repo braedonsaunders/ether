@@ -18,6 +18,7 @@ type MockPlay = ExperiencePlay & {
   userId: number;
   username: string;
   ended: number;
+  attemptMs?: number;
   bytes: number;
   completed: boolean;
   failovers: number;
@@ -129,7 +130,7 @@ const PERSONAS: Persona[] = [
     transcode: 0.15,
     reason: { kind: "hdr", detail: "", device: "Chrome" },
     failRate: 0.22,
-    failReason: "Every release failed: article not found on any provider",
+    failReason: "every release failed (3 tried): article missing on all providers",
     switchRate: 0.6,
     kbps: 22_000,
     uhd: 0.3,
@@ -212,6 +213,7 @@ function quantile(sorted: number[], q: number): number | null {
 
 function metrics(plays: MockPlay[]): ExperienceMetrics {
   const measured = plays.filter((p) => p.measured);
+  const preSessionFailures = plays.filter((p) => p.failed && p.attemptMs != null).length;
   const starts = measured
     .filter((p) => p.startMs != null)
     .map((p) => p.startMs!)
@@ -235,7 +237,7 @@ function metrics(plays: MockPlay[]): ExperienceMetrics {
   const weighted = (f: (p: MockPlay) => number) =>
     watched ? Math.round(plays.reduce((n, p) => n + f(p) * p.watchedMs, 0) / watched) : null;
   return {
-    plays: plays.length,
+    plays: plays.length - preSessionFailures,
     measuredPlays: measured.length,
     startMedianMs: quantile(starts, 0.5),
     startP90Ms: quantile(starts, 0.9),
@@ -243,7 +245,7 @@ function metrics(plays: MockPlay[]): ExperienceMetrics {
     bufferMs: measured.reduce((n, p) => n + (p.bufferMs ?? 0), 0),
     measuredWatchedMs,
     failedStarts: failed.length,
-    preSessionFailures: 0,
+    preSessionFailures,
     failedReasons: [...reasons]
       .map(([reason, count]) => ({ reason, count }))
       .sort((a, b) => b.count - a.count)
@@ -327,10 +329,14 @@ function publicPlay(p: MockPlay): ExperiencePlay {
   return rest;
 }
 
-export function createExperienceMock(nowMs = Date.now()) {
+export function createExperienceMock(
+  nowMs = Date.now(),
+  sample?: { title: string; ratingKey: number; releaseId: string; releaseName: string },
+) {
   const now = Math.floor(nowMs / 1000);
   const measuredSince = now - 9 * DAY - 3 * 3600;
   const plays = buildPlays(now, measuredSince);
+  const samplePlay = plays.find((play) => !play.failed && play.bytes > 0);
   const window = (days: number) => plays.filter((p) => p.started >= now - days * DAY);
   const windowDays = (q: URLSearchParams) => (q.get("days") === "30" ? 30 : 7);
 
@@ -389,9 +395,41 @@ export function createExperienceMock(nowMs = Date.now()) {
       ended: p.ended,
       bytes: p.bytes,
       completed: p.completed,
+      failedStart: p.failed,
       failovers: p.failovers,
+      ...(sample && p === samplePlay ? { ...sample, release: sample.releaseName } : {}),
     };
   }
+
+  const failedAttempt: MockPlay & { attemptMs: number } = {
+    ...plays[0]!,
+    id: "failed-start",
+    username: "Alex Rivera",
+    userId: 1,
+    title: "The Long Night (2024)",
+    platform: "Windows",
+    device: "Plex for Windows",
+    started: now - 60,
+    ended: now - 59,
+    bytes: 0,
+    watchedMs: 0,
+    durationMs: 0,
+    decision: "",
+    startMs: null,
+    attemptMs: 840,
+    completed: false,
+    failed: true,
+    measured: false,
+    origin: "",
+    release: "",
+    reasonKind: "",
+    reasonDetail: "",
+    switches: 0,
+    failovers: 0,
+    error: "No release matched this viewer's quality profile (HD)",
+  };
+
+  plays.unshift(failedAttempt);
 
   function handle(method: string, seg: string[], q: URLSearchParams): Result | null {
     if (method !== "GET") return null;
@@ -404,6 +442,39 @@ export function createExperienceMock(nowMs = Date.now()) {
         : { status: 404, body: { error: { code: "not_found", message: "no such viewer" } } };
     }
     if (seg[0] === "activity" && seg[1] === "plays" && seg[3] === "timeline") {
+      if (seg[2] === failedAttempt.id) {
+        const startedMs = failedAttempt.started * 1000;
+        return {
+          status: 200,
+          body: {
+            playId: failedAttempt.id,
+            startedMs,
+            failed: true,
+            error: failedAttempt.error,
+            entries: [
+              {
+                seq: 1,
+                atMs: startedMs,
+                offsetMs: 0,
+                type: "event",
+                kind: "request",
+                level: "info",
+                message: "Playback requested",
+              },
+              {
+                seq: 2,
+                atMs: startedMs + failedAttempt.attemptMs,
+                offsetMs: failedAttempt.attemptMs,
+                type: "event",
+                kind: "error",
+                level: "error",
+                message: "Playback failed",
+                detail: failedAttempt.error,
+              },
+            ],
+          },
+        };
+      }
       const p = plays.find((x) => x.id === decodeURIComponent(seg[2]!));
       if (!p || p.id !== "play-1-0-0") return null;
       const startedMs = p.started * 1000;
@@ -418,6 +489,26 @@ export function createExperienceMock(nowMs = Date.now()) {
           entries: [
             {
               seq: 1,
+              atMs: startedMs + 800,
+              offsetMs: 800,
+              type: "event",
+              kind: "started",
+              level: "info",
+              message: "Playback requested",
+              detail: "POST /Items/{id}/PlaybackInfo?IsPlayback · IsPlayback=true",
+            },
+            {
+              seq: 2,
+              atMs: startedMs + 7500,
+              offsetMs: 7500,
+              type: "event",
+              kind: "media_request",
+              level: "info",
+              message: "Media request",
+              detail: "GET /Videos/{id}/stream?Static · Range · Static=true",
+            },
+            {
+              seq: 3,
               atMs: startedMs + offsetMs,
               offsetMs,
               type: "event",
@@ -431,6 +522,7 @@ export function createExperienceMock(nowMs = Date.now()) {
       };
     }
     if (seg[0] === "stats" && seg[1] === "plays" && seg[2] && seg.length === 3) {
+      if (seg[2] === failedAttempt.id) return { status: 200, body: historyPlay(failedAttempt) };
       const p = plays.find((x) => x.id === decodeURIComponent(seg[2]!));
       return p
         ? { status: 200, body: { ...historyPlay(p), chapterCount: p.uhd ? 12 : 0 } }
@@ -440,7 +532,9 @@ export function createExperienceMock(nowMs = Date.now()) {
       const days = Number(q.get("days")) || 30;
       const user = Number(q.get("user")) || 0;
       const rows = window(days).filter((p) => !user || p.userId === user);
-      if (seg[1] === "history") return { status: 200, body: rows.slice(0, 500).map(historyPlay) };
+      if (seg[1] === "history") {
+        return { status: 200, body: rows.slice(0, 500).map(historyPlay) };
+      }
       const group = (key: (p: MockPlay) => string) => {
         const m = new Map<
           string,

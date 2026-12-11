@@ -148,21 +148,21 @@ func (b *Broker) NewDownloadQueuePersistence(queue frontend.DownloadQueueStore, 
 }
 
 func (b *Broker) AwaitKindSource(ctx context.Context, viewer *core.Viewer, key core.RatingKey) (context.Context, error) {
-	return (PartSources{KindSource: b.deps.KindSource}).AwaitKindSource(ctx, viewer, key)
+	return (PartSources{KindSource: b.deps.KindSource, IsKindKey: b.isKindKey}).AwaitKindSource(ctx, viewer, key)
 }
 
 func (b *Broker) PrepareSource(ctx context.Context, viewer *core.User, key core.RatingKey, caps core.ClientCaps, release string, exact bool, wait time.Duration) (*core.PlaySession, error) {
 	if b == nil {
 		return nil, core.ErrNotAvailable
 	}
-	return (PartSources{Playback: b.Playback(), Log: b.deps.Logger, KindSource: b.deps.KindSource}).Prepare(ctx, viewer, key, caps, release, exact, wait)
+	return (PartSources{Playback: b.Playback(), Log: b.deps.Logger, KindSource: b.deps.KindSource, IsKindKey: b.isKindKey}).Prepare(ctx, viewer, key, caps, release, exact, wait)
 }
 
 func (b *Broker) PartSource(viewer int64, client string, key core.RatingKey, release string) frontend.PartSource {
 	if b == nil {
 		return frontend.PartSource{}
 	}
-	return (PartSources{Playback: b.Playback(), Log: b.deps.Logger, KindSource: b.deps.KindSource}).Part(viewer, client, key, release)
+	return (PartSources{Playback: b.Playback(), Log: b.deps.Logger, KindSource: b.deps.KindSource, IsKindKey: b.isKindKey}).Part(viewer, client, key, release)
 }
 
 func (b *Broker) ServePartSource(w http.ResponseWriter, r *http.Request, sourceID string) {
@@ -195,6 +195,7 @@ type LocalRuntimeDeps struct {
 	// KindSource supplies plugin kind items so a plugin key published through
 	// the standalone runtime opens via KindPlayback (spec §15.1).
 	KindSource       func(context.Context, *core.Viewer, core.RatingKey) (*core.KindInput, error)
+	IsKindKey        func(core.RatingKey) bool
 	Transcoder       core.Transcoder
 	TranscoderFunc   func() core.Transcoder
 	Downloads        core.DownloadRemuxer
@@ -240,6 +241,9 @@ func (r *LocalRuntime) FillDefaults(d LocalRuntimeDeps) {
 	}
 	if r.deps.KindSource == nil {
 		r.deps.KindSource = d.KindSource
+	}
+	if r.deps.IsKindKey == nil {
+		r.deps.IsKindKey = d.IsKindKey
 	}
 	if r.deps.Transcoder == nil {
 		r.deps.Transcoder = d.Transcoder
@@ -395,21 +399,21 @@ func (r *LocalRuntime) NewDownloadQueuePersistence(queue frontend.DownloadQueueS
 }
 
 func (r *LocalRuntime) AwaitKindSource(ctx context.Context, viewer *core.Viewer, key core.RatingKey) (context.Context, error) {
-	return (PartSources{KindSource: r.deps.KindSource}).AwaitKindSource(ctx, viewer, key)
+	return (PartSources{KindSource: r.deps.KindSource, IsKindKey: r.deps.IsKindKey}).AwaitKindSource(ctx, viewer, key)
 }
 
 func (r *LocalRuntime) PrepareSource(ctx context.Context, viewer *core.User, key core.RatingKey, caps core.ClientCaps, release string, exact bool, wait time.Duration) (*core.PlaySession, error) {
 	if r == nil {
 		return nil, core.ErrNotAvailable
 	}
-	return (PartSources{Playback: r.playback(), Log: r.deps.Logger, KindSource: r.deps.KindSource}).Prepare(ctx, viewer, key, caps, release, exact, wait)
+	return (PartSources{Playback: r.playback(), Log: r.deps.Logger, KindSource: r.deps.KindSource, IsKindKey: r.deps.IsKindKey}).Prepare(ctx, viewer, key, caps, release, exact, wait)
 }
 
 func (r *LocalRuntime) PartSource(viewer int64, client string, key core.RatingKey, release string) frontend.PartSource {
 	if r == nil {
 		return frontend.PartSource{}
 	}
-	return (PartSources{Playback: r.playback(), Log: r.deps.Logger, KindSource: r.deps.KindSource}).Part(viewer, client, key, release)
+	return (PartSources{Playback: r.playback(), Log: r.deps.Logger, KindSource: r.deps.KindSource, IsKindKey: r.deps.IsKindKey}).Part(viewer, client, key, release)
 }
 
 func (r *LocalRuntime) ServePartSource(w http.ResponseWriter, req *http.Request, sourceID string) {

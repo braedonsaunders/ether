@@ -350,7 +350,7 @@ export function AddSourceGallery({
         onClose();
       }}
       title={t("Add a source")}
-      description={t("An account to stream from, or a place that searches for releases.")}
+
       size="lg"
     >
       <div className="space-y-6">

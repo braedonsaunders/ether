@@ -250,7 +250,7 @@ func TestVelaBookDetailCanPlayFalseRefusesPlaybackAndReadsViaGrant(t *testing.T)
 		t.Fatalf("unexpected ReadingGrant: %+v", grant)
 	}
 
-	// 4. GET /vela/v0/read/{ticket} works WITHOUT Bearer/Device headers, supports Range/206, and sets security headers!
+	// 4. The ticket carries its device grant and supports ranged reads.
 	rangeReq := httptest.NewRequest(http.MethodGet, grant.URL, nil)
 	rangeReq.Header.Set("Range", "bytes=0-9")
 	rangeRec := httptest.NewRecorder()

@@ -219,6 +219,14 @@ func consolePages() []consolePage {
 			Route: "/cluster", NavGroup: extend.NavGroupSystem, InNav: true,
 			Keywords: T("high availability ha nodes failover postgres postgresql join token weight leader"),
 		}},
+		{id: "problems", label: T("Problems"), icon: "CircleAlert", order: 15, meta: extend.PageMeta{
+			Route: "/problems", NavGroup: extend.NavGroupSystem, InNav: true,
+			Keywords: T("problems errors failures alerts health issues broken not working"),
+			Sections: []extend.PageSection{
+				section("open", T("Open"), T("current problems needs attention")),
+				section("resolved", T("Resolved"), T("fixed recovered past problems history")),
+			},
+		}},
 		{id: "maintenance", label: T("Maintenance"), icon: "LifeBuoy", order: 30, meta: extend.PageMeta{
 			Route: "/maintenance", NavGroup: extend.NavGroupSystem, InNav: true,
 			Keywords: T("server maintenance"),
@@ -234,12 +242,12 @@ func consolePages() []consolePage {
 			Route:    "/maintenance/updates",
 			Keywords: T("version channel beta maintenance window update now install"),
 		}},
-		{id: "troubleshooting", label: T("Troubleshooting"), order: 73, meta: extend.PageMeta{
-			Route:    "/maintenance/troubleshooting",
-			Keywords: T("local file test playback"),
+		{id: "troubleshooting", label: T("Server checks"), order: 73, meta: extend.PageMeta{
+			Route:    "/problems?checks=1",
+			Keywords: T("crash watcher uptime heartbeat outage local file test playback"),
 		}},
 		{id: "logs", label: T("Logs"), order: 74, meta: extend.PageMeta{
-			Route:    "/maintenance/logs",
+			Route:    "/problems/logs",
 			Keywords: T("errors debug support zip record a problem"),
 		}},
 	}
@@ -255,7 +263,7 @@ func consoleCommands() []extend.Descriptor {
 	}
 	cmds := []cmd{
 		{id: "record-problem", label: T("Record a problem"), order: 10, meta: extend.CommandMeta{
-			Route: "/maintenance/logs?record=1", Keywords: T("support zip diagnostic capture")}},
+			Route: "/problems/open?record=1", Keywords: T("support zip diagnostic capture")}},
 		{id: "add-indexer", label: T("Add an indexer"), order: 20, meta: extend.CommandMeta{
 			Route: "/sources/indexers", Keywords: T("newznab prowlarr")}},
 		{id: "add-usenet-provider", label: T("Add a Usenet provider"), order: 30, meta: extend.CommandMeta{

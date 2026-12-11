@@ -265,7 +265,7 @@ func probeVAAPIToneMap(ctx context.Context, d hwDetector, hw core.HWAccel, ffpro
 	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 	sample, out := filepath.Join(tmp, "hdr.mkv"), filepath.Join(tmp, "sdr.mkv")
-	src := vaapiHDRSample(key, 320, 240, 1)
+	src := vaapiHDRSample(key, 320, 240, 1, 30)
 	prefix := []string{"-hide_banner", "-nostdin", "-loglevel", "error", "-xerror", "-abort_on", "empty_output"}
 	args := append(append([]string{}, prefix...), "-f", "lavfi", "-i", src, "-c:v", "libx265", "-preset", "ultrafast",
 		"-x265-params", "pools=none:frame-threads=1:log-level=error"+vaapiHDRMetadata(key.source), sample)
@@ -305,7 +305,7 @@ func probeVAAPIToneMap(ctx context.Context, d hwDetector, hw core.HWAccel, ffpro
 	return ""
 }
 
-func vaapiHDRSample(key vaapiToneKey, w, h, seconds int) string {
+func vaapiHDRSample(key vaapiToneKey, w, h, seconds int, fps float64) string {
 	transfer, rng := "smpte2084", "tv"
 	if key.source == rangeHLG {
 		transfer = "arib-std-b67"
@@ -313,7 +313,7 @@ func vaapiHDRSample(key vaapiToneKey, w, h, seconds int) string {
 	if key.full {
 		rng = "pc"
 	}
-	return fmt.Sprintf("testsrc2=size=%dx%d:rate=30:duration=%d,format=yuv420p10le,setparams=range=%s:color_primaries=bt2020:colorspace=bt2020nc:color_trc=%s", w, h, seconds, rng, transfer)
+	return fmt.Sprintf("testsrc2=size=%dx%d:rate=%g:duration=%d,format=yuv420p10le,setparams=range=%s:color_primaries=bt2020:colorspace=bt2020nc:color_trc=%s", w, h, fps, seconds, rng, transfer)
 }
 
 func vaapiHDRMetadata(source string) string {

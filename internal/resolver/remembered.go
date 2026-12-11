@@ -29,8 +29,15 @@ func (s *Service) RememberedReleaseAllowed(ctx context.Context, t *core.Title, r
 	}
 	if req.Type == core.TypeEpisode {
 		season, episode := releaseNumbers(rel.Info, req)
-		if rel.Target != nil && !seasonSplitTarget(rel, req) && (rel.Target.Season != season || rel.Target.Episode != episode) {
-			return false
+		if rel.Target != nil {
+			if rel.Target.SeasonSplit {
+				if !seasonSplitTarget(rel, req) {
+					return false
+				}
+			} else if rel.Target.Season != season || rel.Target.Episode != episode ||
+				(rel.Target.CanonicalEpisode > 0 && (rel.Target.CanonicalSeason != req.Season || rel.Target.CanonicalEpisode != req.Episode)) {
+				return false
+			}
 		}
 		// Cached torrent descriptors must carry today's file-selection target.
 		if rel.Protocol == core.ProtocolTorrent && t.ShowYear > 0 && (rel.Target == nil || rel.Target.ShowYear != t.ShowYear || rel.Target.EpisodeTitle != t.Title) {

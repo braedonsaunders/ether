@@ -248,6 +248,7 @@ func (s *Service) UpdateSpecFromAddonSync(ctx context.Context, id string, mutate
 // existing built members.
 func membershipSpecEqual(a, b core.CollectionSpec) bool {
 	type key struct {
+		WatchOrder    bool
 		ContentScope  []string
 		MediaType     string                  `json:"mediaType"`
 		Sources       []core.CollectionSource `json:"sources"`
@@ -264,6 +265,7 @@ func membershipSpecEqual(a, b core.CollectionSpec) bool {
 	}
 	makeKey := func(sp core.CollectionSpec) key {
 		k := key{
+			WatchOrder:    sp.WatchOrder,
 			ContentScope:  sp.ContentScope,
 			MediaType:     sp.MediaType,
 			Sources:       sp.Sources,
@@ -302,13 +304,17 @@ func (s *Service) afterSave(ctx context.Context, row *specRow) (*core.Collection
 	}
 	if hasRemoteListSource(row.spec) {
 		gate := s.remoteBuildGate()
-		go func() {
-			gate <- struct{}{}
+		s.background.Start(func(parent context.Context) {
+			select {
+			case gate <- struct{}{}:
+			case <-parent.Done():
+				return
+			}
 			defer func() { <-gate }()
-			bctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+			bctx, cancel := context.WithTimeout(parent, 2*time.Minute)
 			defer cancel()
 			_, _ = s.build(bctx, row)
-		}()
+		})
 		v := row.view()
 		return &v, nil
 	}
@@ -378,9 +384,10 @@ func (s *Service) SavedBuild(ctx context.Context, id string) ([]core.Title, time
 	if err != nil {
 		return nil, time.Time{}, err
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT s.last_built_at, s.item_count, m.key
+	rows, err := s.db.QueryContext(ctx, `SELECT s.last_built_at, s.item_count, m.key, COALESCE(p.token, '')
 		FROM collections_specs s
 		LEFT JOIN collections_members m ON m.spec_id=s.id AND m.shared=1
+		LEFT JOIN collections_plugin_members p ON p.spec_id=m.spec_id AND p.pos=m.pos
 		WHERE s.id=? ORDER BY m.pos`, row.id)
 	if err != nil {
 		return nil, time.Time{}, err
@@ -388,20 +395,29 @@ func (s *Service) SavedBuild(ctx context.Context, id string) ([]core.Title, time
 	defer rows.Close()
 	var builtAt int64
 	var count int
-	var keys []core.RatingKey
+	var rawRows []storedMemberRow
 	for rows.Next() {
 		var key sql.NullInt64
-		if err := rows.Scan(&builtAt, &count, &key); err != nil {
+		var itemRef string
+		if err := rows.Scan(&builtAt, &count, &key, &itemRef); err != nil {
 			return nil, time.Time{}, err
 		}
-		if key.Valid && len(keys) < count {
-			keys = append(keys, core.RatingKey(key.Int64))
+		if key.Valid && len(rawRows) < count {
+			rawRows = append(rawRows, storedMemberRow{specID: row.id, key: core.RatingKey(key.Int64), shared: 1, itemRef: itemRef})
 		}
 	}
 	if err := rows.Err(); err != nil {
 		return nil, time.Time{}, err
 	}
-	items, err := s.mirror.ServeTitles(ctx, keys, true)
+	resolved, err := s.resolveStoredMemberRows(ctx, rawRows)
+	if err != nil {
+		return nil, time.Time{}, err
+	}
+	keys := make([]core.RatingKey, 0, len(resolved))
+	for _, r := range resolved {
+		keys = append(keys, r.key)
+	}
+	items, err := s.serveMemberTitles(ctx, keys, true)
 	return items, unixStamp(builtAt), err
 }
 
@@ -566,7 +582,7 @@ func (s *Service) CollectionArtwork(ctx context.Context, user *core.User, key co
 	if key.Kind() != core.KindSmart || s.art == nil {
 		return nil, "", false, nil
 	}
-	base, section := key.CollectionSection()
+	base, section := s.collectionSection(ctx, key)
 	row, err := s.rowByKey(ctx, base)
 	if err != nil || !visible(row, user) || section != "" && row.spec.MediaType != MediaMixed {
 		return nil, "", false, nil
@@ -584,7 +600,7 @@ func (s *Service) CollectionArtwork(ctx context.Context, user *core.User, key co
 	if err != nil {
 		return nil, "", false, nil
 	}
-	keys = sectionKeys(keys, section)
+	keys = s.sectionKeysFor(ctx, keys, section)
 	data, ct, _, err := s.artworkFor(ctx, row, keys, w)
 	if err != nil {
 		return nil, "", false, nil
@@ -662,21 +678,26 @@ func (s *Service) artworkFor(ctx context.Context, row *specRow, keys []core.Rati
 	if req.Mode == "tmdb" || req.Mode == "custom" {
 		req.Mode = "auto"
 	}
-	if snap := s.idx.current(); snap != nil {
-		for _, k := range keys {
-			e := snap.entries[k]
-			if e == nil {
-				continue
+	snap := s.idx.current()
+	for _, k := range keys {
+		var poster, backdrop string
+		if snap != nil {
+			if e := snap.entries[k]; e != nil {
+				poster = e.poster
+				backdrop = e.backdrop
 			}
-			if e.poster != "" && len(req.Posters) < 6 {
-				req.Posters = append(req.Posters, e.poster)
-			}
-			if e.backdrop != "" && len(req.Backdrops) < 3 {
-				req.Backdrops = append(req.Backdrops, e.backdrop)
-			}
-			if len(req.Posters) >= 6 && len(req.Backdrops) >= 3 {
-				break
-			}
+		}
+		if k.IsPluginKey() && !artwork.ValidPath(poster) && s.pluginMemberPoster != nil {
+			poster = s.pluginMemberPoster(ctx, k)
+		}
+		if poster != "" && len(req.Posters) < 6 {
+			req.Posters = append(req.Posters, poster)
+		}
+		if artwork.ValidPath(backdrop) && len(req.Backdrops) < 3 {
+			req.Backdrops = append(req.Backdrops, backdrop)
+		}
+		if len(req.Posters) >= 6 && len(req.Backdrops) >= 3 {
+			break
 		}
 	}
 	req.Subtitle = subtitleFor(row.spec, len(keys))

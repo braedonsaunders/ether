@@ -30,7 +30,7 @@ type rule struct {
 	op    string
 	label string
 
-	tags []string  // lower-cased (classTags)
+	tags []string  // lower-cased (classTags) or canonical keys (classTitle)
 	refs []ref     // classRefs
 	nums []float64 // classNumber: one value, a [lo,hi] pair, or a list
 	// classDate: absolute bounds or a relative window resolved at
@@ -166,6 +166,18 @@ func compileRule(cr core.CollectionRule) (*rule, error) {
 		return nil, fmt.Errorf("%s needs a value", cr.Field)
 	}
 	switch class {
+	case classTitle:
+		vals, err := stringList(raw)
+		if err != nil || len(vals) == 0 || len(vals) > 500 {
+			return nil, fmt.Errorf("choose between 1 and 500 titles")
+		}
+		for _, val := range vals {
+			val = strings.TrimSpace(val)
+			if !isValidHandPickToken(val) {
+				return nil, fmt.Errorf("invalid title reference %q", val)
+			}
+			r.tags = append(r.tags, val)
+		}
 	case classTags:
 		vals, err := stringList(raw)
 		if err != nil {
@@ -529,6 +541,10 @@ func (r *rule) match(e *entry, ec *evalCtx) bool {
 		return !slices.ContainsFunc(r.children, func(child *rule) bool { return !child.match(e, ec) })
 	}
 	switch r.class {
+	case classTitle:
+		return setOp(r.op, len(r.tags), func(i int) bool {
+			return r.tags[i] == e.key.String() || r.tags[i] == string(e.itemRef)
+		})
 	case classTags:
 		return r.matchTags(e)
 	case classRefs:

@@ -178,6 +178,8 @@ type Filter struct {
 	// counting and pagination. Matching is case-insensitive.
 	ExcludeGenres          []string        `json:"-"`
 	ExcludeKeywords        []string        `json:"-"`
+	RequireAnyTags         []string        `json:"-"`
+	AnyOwnerTag            bool            `json:"-"`
 	AddedAfter             int64           `json:"-"`              // inclusive Unix timestamp bound on added/release time
 	AddedBefore            int64           `json:"-"`              // inclusive Unix timestamp bound on added/release time
 	UpdatedAfter           int64           `json:"-"`              // inclusive Unix timestamp bound on metadata update time
@@ -458,6 +460,7 @@ type Collection struct {
 	PreviewOnFocus bool      `json:"previewOnFocus,omitempty"`
 	Key            RatingKey `json:"key"`
 	Title          string    `json:"title"`
+	SortTitle      string    `json:"sortTitle,omitempty"`
 	Summary        string    `json:"summary,omitempty"`
 	Kind           string    `json:"kind"` // "franchise", "trending", "smart", "user"
 	Type           MediaType `json:"type"`
@@ -628,16 +631,18 @@ type State interface {
 
 // Playlists are user-created lists.
 type Playlist struct {
-	Key      RatingKey `json:"key"`
-	UserID   int64     `json:"userId"`
-	Title    string    `json:"title"`
-	Smart    bool      `json:"smart"`
-	SmartURI string    `json:"-"`
-	Audio    bool      `json:"-"` // derived from viewer-visible members
-	GUID     string    `json:"-"`
-	Summary  string    `json:"summary,omitempty"`
-	AddedAt  time.Time `json:"addedAt"`
-	ItemIDs  []int64   `json:"-"`
+	Key       RatingKey `json:"key"`
+	UserID    int64     `json:"userId"`
+	Title     string    `json:"title"`
+	TitleSort string    `json:"-"`
+	PosterTag string    `json:"-"`
+	Smart     bool      `json:"smart"`
+	SmartURI  string    `json:"-"`
+	Audio     bool      `json:"-"` // derived from viewer-visible members
+	GUID      string    `json:"-"`
+	Summary   string    `json:"summary,omitempty"`
+	AddedAt   time.Time `json:"addedAt"`
+	ItemIDs   []int64   `json:"-"`
 	// ItemAddedAt is when each item was added (zero for entries older than the record).
 	ItemAddedAt []time.Time `json:"-"`
 	Items       []RatingKey `json:"items"`
@@ -646,9 +651,10 @@ type Playlist struct {
 
 // PlaylistEdit updates only explicitly supplied fields.
 type PlaylistEdit struct {
-	Title    *string
-	Summary  *string
-	SmartURI *string
+	Title     *string
+	TitleSort *string
+	Summary   *string
+	SmartURI  *string
 }
 type PlaylistEditor interface {
 	EditPlaylist(context.Context, int64, RatingKey, PlaylistEdit) (*Playlist, error)
@@ -716,6 +722,7 @@ type SearchRequest struct {
 	Type          MediaType        // movie or episode
 	IDs           IDs              // movie ids, or the show's ids for episodes
 	EpisodeSource MetadataSourceID // provider whose coordinates this episode search uses
+	EpisodeOrder  EpisodeOrder     `json:"-"` // episode order whose coordinates this search uses
 	Title         string
 	// ManualQuery is the owner's literal indexer query. Title and the
 	// numbering fields hold the parsed release identity.
@@ -763,15 +770,26 @@ type SearchRequest struct {
 	Released time.Time `json:"-"`
 }
 
+// EffectiveEpisodeOrder returns the episode order whose coordinates this
+// search uses, defaulting to EpisodeSource (or TMDB) aired order.
+func (r SearchRequest) EffectiveEpisodeOrder() EpisodeOrder {
+	order := r.EpisodeOrder
+	if order.Source == "" {
+		order.Source = r.EpisodeSource
+	}
+	return order.Normalized()
+}
+
 type Indexer interface {
 	Name() string
 	Search(ctx context.Context, req SearchRequest) ([]Release, error)
 	FetchNZB(ctx context.Context, r Release) ([]byte, error)
 }
 
-// ArrFileIndexer lists matching configured Arr files without querying remote indexers.
-type ArrFileIndexer interface {
-	ArrFileReleases(context.Context, SearchRequest) []Release
+// NativeLocalFileIndexer lists matching native local files (internal/localmedia)
+// without querying remote indexers. Releases carry GUID "local-file:<id>".
+type NativeLocalFileIndexer interface {
+	NativeLocalFileReleases(context.Context, SearchRequest) []Release
 }
 
 type ResolveRequest struct {
@@ -788,6 +806,8 @@ type ResolveRequest struct {
 	// PlayedRelease is the release this viewer last played of the title
 	// (the one a resume opens); Variants names Auto after it (additive).
 	PlayedRelease string
+	// ResumePlayback keeps an eligible played release as Auto while the viewer has a saved position.
+	ResumePlayback bool
 	// PlayedSelector is the version slot selector PlayedRelease fulfilled
 	// (empty or Auto when played via Auto). When set to a non-Auto slot,
 	// PlayedRelease stays behind that slot instead of replacing Auto.
@@ -1059,6 +1079,8 @@ type StreamInfo struct {
 	Stereo3D string `json:"stereo3d,omitempty"` // explicit probe layout, including "2D"; empty when unknown
 	// MalformedHEVC marks an invalid SPS header found in the probe data.
 	MalformedHEVC bool `json:"malformedHEVC,omitempty"`
+	// A53Captions marks in-band broadcast closed captions seen in the probe.
+	A53Captions bool `json:"a53Captions,omitempty"`
 	// Probe hints for enhancement backends that require progressive, steady-rate input.
 	Interlaced        bool `json:"interlaced,omitempty"`
 	VariableFrameRate bool `json:"variableFrameRate,omitempty"`
@@ -1101,9 +1123,12 @@ type StreamInfo struct {
 	ChromaLocation     string   `json:"chromaLocation,omitempty"`
 	CodedHeight        int      `json:"codedHeight,omitempty"`
 	CodecTag           string   `json:"codecTag,omitempty"`
-	TimeBase           string   `json:"timeBase,omitempty"`
-	NALLengthSize      *int     `json:"nalLengthSize,omitempty"`
-	ReferenceFrames    *int     `json:"referenceFrames,omitempty"`
+	// PreviewDecoderConfig is the native MP4 avcC or hvcC record, kept
+	// in memory for decoding exact sync samples without reopening the moov.
+	PreviewDecoderConfig string `json:"-"`
+	TimeBase             string `json:"timeBase,omitempty"`
+	NALLengthSize        *int   `json:"nalLengthSize,omitempty"`
+	ReferenceFrames      *int   `json:"referenceFrames,omitempty"`
 	// VideoDelay is ffprobe's has_b_frames: the decoder's frame reorder
 	// delay. Nil when the probe did not report it.
 	VideoDelay       *int   `json:"videoDelay,omitempty"`
@@ -1183,23 +1208,26 @@ type Chapter struct {
 // including reference frames, descriptive audio handler titles, HEVC decoder-
 // configuration completeness, in-band-only parameter sets, AAC channels,
 // scan and rotation facts, duration provenance, and format start_time.
-// Persisted probes from an older generation are cache misses.
-const ProbeFactsVersion = 13
+// Persisted probes from an older generation are cache misses. Version 14
+// excludes best-effort probes whose stream list may be incomplete.
+const ProbeFactsVersion = 14
 
 type MediaInfo struct {
-	Has64bitOffsets       *bool          `json:"has64bitOffsets,omitempty"`
-	OptimizedForStreaming *bool          `json:"optimizedForStreaming,omitempty"`
-	Chapters              []Chapter      `json:"chapters,omitempty"`
-	ChaptersProbed        bool           `json:"chaptersProbed,omitempty"`
-	Container             string         `json:"container"` // mkv, mp4, avi, mpegts
-	Duration              time.Duration  `json:"duration"`
-	FormatStartTime       *time.Duration `json:"formatStartTime,omitempty"`   // libavformat format.start_time when proved
-	DurationEstimated     bool           `json:"durationEstimated,omitempty"` // duration inferred from bitrate
-	Size                  int64          `json:"size"`
-	FileSize              int64          `json:"fileSize,omitempty"` // measured or known file bytes, even when stream facts are estimated
-	BitrateKbps           int            `json:"bitrateKbps"`
-	Streams               []StreamInfo   `json:"streams"`
-	Estimated             bool           `json:"estimated"` // derived from release name, not probed
+	PreferredAudioLanguage string         `json:"-"` // playback profile preference, not a container fact
+	Has64bitOffsets        *bool          `json:"has64bitOffsets,omitempty"`
+	OptimizedForStreaming  *bool          `json:"optimizedForStreaming,omitempty"`
+	Chapters               []Chapter      `json:"chapters,omitempty"`
+	ChaptersProbed         bool           `json:"chaptersProbed,omitempty"`
+	Container              string         `json:"container"` // mkv, mp4, avi, mpegts
+	Duration               time.Duration  `json:"duration"`
+	FormatStartTime        *time.Duration `json:"formatStartTime,omitempty"`   // libavformat format.start_time when proved
+	DurationEstimated      bool           `json:"durationEstimated,omitempty"` // duration inferred from bitrate
+	Size                   int64          `json:"size"`
+	FileSize               int64          `json:"fileSize,omitempty"` // measured or known file bytes, even when stream facts are estimated
+	BitrateKbps            int            `json:"bitrateKbps"`
+	Streams                []StreamInfo   `json:"streams"`
+	Estimated              bool           `json:"estimated"`                      // derived from release name, not probed
+	StreamListIncomplete   bool           `json:"streamListIncomplete,omitempty"` // best-effort probe, unsafe for rejecting missing tracks
 
 	// Keyframes is the container's keyframe/cue index, sorted, when it was
 	// read on open or probe; empty when unknown. Not serialized: it can hold
@@ -1256,6 +1284,15 @@ const (
 )
 
 type Decision struct {
+	// ColdSourceOpening identifies an encoded opening selected before a source
+	// delivery rate was known. It is local to the planner and encoder.
+	ColdSourceOpening bool `json:"-"`
+
+	// ClientOpeningCapKbps limits the temporary opening on a measured link.
+	// ClientOpeningCopyKbps is the peak of the separately selectable copy.
+	ClientOpeningCapKbps  int `json:"-"`
+	ClientOpeningCopyKbps int `json:"-"`
+
 	// AndroidMatroskaHLS selects the measured Plex Android HLS transport.
 	AndroidMatroskaHLS bool `json:"androidMatroskaHLS,omitempty"`
 

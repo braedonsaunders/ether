@@ -28,6 +28,8 @@ type PublicInfo struct {
 	BrandingCSS func() string
 }
 
+const webPath = "/web"
+
 func (p PublicInfo) brandingCSS() string {
 	if p.BrandingCSS == nil {
 		return ""
@@ -106,7 +108,7 @@ func publicRoutes(r *route.Router, getInfo func() PublicInfo, picker http.Handle
 			writeBrandingCSS(w, getInfo().brandingCSS())
 		}},
 		{"POST", "/System/Ping", func(w http.ResponseWriter, _ *http.Request) { jsonReply(w, getInfo().ProductName) }},
-		{"GET", "/web/{path...}", func(w http.ResponseWriter, r *http.Request) {
+		{"GET", webPath + "/{path...}", func(w http.ResponseWriter, r *http.Request) {
 			if r.PathValue("path") == "ether-signin" && getInfo().ProductName != "Emby Server" {
 				webSigninPage(w, r)
 				return
@@ -130,7 +132,7 @@ func publicRoutes(r *route.Router, getInfo func() PublicInfo, picker http.Handle
 		}{"GET", "/", func(w http.ResponseWriter, r *http.Request) {
 			if webClient != nil {
 				if st, _ := webClient.State(); st == webclient.StatusReady {
-					target := clientnet.RedirectPath(requestRedirectPrefix(r, originFn), "", "/web/")
+					target := clientnet.RedirectPath(requestRedirectPrefix(r, originFn), "", webPath+"/")
 					http.Redirect(w, r, target, http.StatusFound)
 					return
 				}

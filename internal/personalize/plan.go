@@ -207,9 +207,6 @@ func compilePage(p core.RowPage, saved bool, viewer int64, libs map[core.Library
 		r := &rule{Row: row.ID, RowID: row.ID, Source: row.Source.Kind, Mode: place.Mode, Slot: place.Position,
 			MinSlot: place.NotAbove, MaxSlot: place.NotBelow, MaxDaysPerWeek: place.DaysPerWeek, When: place.When,
 			Look: look, Layer: layer, Order: i, Name: row.Name, row: &p.Rows[i], audience: place.Audience}
-		if r.Source == core.RowSourceSeasonal {
-			r.Name = "" // the active collection names the slot
-		}
 		switch place.Mode {
 		case core.PlacementPinned:
 			r.Status = "always"
@@ -248,7 +245,7 @@ func compilePage(p core.RowPage, saved bool, viewer int64, libs map[core.Library
 		if row.Source.Kind == KindPickedByEther {
 			continue
 		}
-		if row.PickedHub != "" {
+		if row.PickedHub != "" && len(row.Scope.Libraries) == 0 && !row.Scope.PerLibrary {
 			pl.picked[core.RowPlacementHub(row.PickedHub)] = r
 			continue
 		}
@@ -269,7 +266,7 @@ func compilePage(p core.RowPage, saved bool, viewer int64, libs map[core.Library
 			pl.derived = append(pl.derived, r)
 		} else if plain && pl.bySrc[skey] == nil {
 			pl.bySrc[skey] = r
-		} else if !isAvailabilityKind(row.Source.Kind) {
+		} else if !isPreparedHomeTitleSource(row.Source.Kind) {
 			r.Derived = true
 			pl.derived = append(pl.derived, r)
 		}
@@ -298,9 +295,13 @@ func fmtAtoi(s string) (int, error) {
 // for, from its hub id ("home.rabcdefgh@2" → "rabcdefgh", 2).
 func pageRowID(hubID string) (string, core.LibraryID, bool) {
 	stem := hubStem(hubID)
-	if isAvailabilityHub(hubID) {
+	if kind, _ := sourceOf(hubID, ""); isPreparedHomeTitleSource(kind) {
 		stem = hubID[strings.LastIndexByte(hubID, '.')+1:]
 	}
+	return splitPageRowID(stem)
+}
+
+func splitPageRowID(stem string) (string, core.LibraryID, bool) {
 	id, lib, _ := strings.Cut(stem, "@")
 	if !core.ValidRowID(id) {
 		return "", 0, false
@@ -341,38 +342,24 @@ func (pl *pagePlan) matchBase(row core.HomeRow) *rule {
 		return pl.byRow[row.Present.RowID]
 	}
 	if stem, ok := strings.CutPrefix(row.HubID, "watchlist."); ok {
-		id, _, _ := strings.Cut(stem, ".")
-		if base := pl.byRow[id]; base != nil && base.Source == KindWatchlist {
+		stem, _, _ = strings.Cut(stem, ".")
+		id, lib, ok := splitPageRowID(stem)
+		if base := pl.byRow[id]; ok && base != nil && base.Source == KindWatchlist {
+			rule := pl.libraryRule(base, lib)
 			// Give the second half an independent placement within the same rule.
 			if core.WatchlistHubComing(row.HubID) && base.row.Source.Param(core.WatchlistSplitParam, "false") == "true" {
-				r := *base
+				r := *rule
 				r.Row = row.HubID
 				return &r
 			}
-			return base
+			return rule
 		}
 	}
 	if id, lib, ok := pageRowID(row.HubID); ok {
-		base := pl.byRow[id]
-		if base == nil {
-			return nil
+		if base := pl.byRow[id]; base != nil {
+			return pl.libraryRule(base, lib)
 		}
-		if lib == 0 {
-			return base
-		}
-		key := id + "@" + fmt.Sprint(int64(lib))
-		if r := pl.byRow[key]; r != nil {
-			return r
-		}
-		r := *base
-		r.Row, r.Library = key, lib
-		r.libraryName = pl.libraries[lib].Name
-		if r.Slot > 0 {
-			// The libraries of a pinned fan-out sit together from its slot.
-			r.Slot += pl.libraryIndex(base.row, lib)
-		}
-		pl.byRow[key] = &r
-		return &r
+		return nil
 	}
 	if r := pl.picked[core.RowPlacementHub(row.HubID)]; r != nil && r.Source == row.Kind {
 		return r
@@ -392,6 +379,24 @@ func (pl *pagePlan) matchBase(row core.HomeRow) *rule {
 		}
 	}
 	return nil
+}
+
+func (pl *pagePlan) libraryRule(base *rule, lib core.LibraryID) *rule {
+	if lib == 0 {
+		return base
+	}
+	key := base.RowID + "@" + fmt.Sprint(int64(lib))
+	if r := pl.byRow[key]; r != nil {
+		return r
+	}
+	r := *base
+	r.Row, r.Library = key, lib
+	r.libraryName = pl.libraries[lib].Name
+	if r.Slot > 0 {
+		r.Slot += pl.libraryIndex(base.row, lib)
+	}
+	pl.byRow[key] = &r
+	return &r
 }
 
 // libraryIndex is a library's position in a one-row-per-library row.

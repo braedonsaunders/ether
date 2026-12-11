@@ -878,12 +878,23 @@ func (c *Catalog) Children(ctx context.Context, key core.RatingKey) ([]core.Titl
 	if err != nil {
 		return nil, err
 	}
+	canFallbackCanonical := show != nil && !show.Key.Allocated() && !key.Allocated() && show.IDs.TMDB > 0 && c.TMDBConfigured()
+	orderSourceUnavailable := func() bool {
+		src := c.metadataSources.Get(order.Source)
+		return src == nil || !src.Configured()
+	}
 	if show != nil && providerLayout(show, order) {
 		switch key.Kind() {
 		case core.KindShow:
 			seasons, err := c.ensureOrderManifest(ctx, show, order)
 			if err != nil {
+				if canFallbackCanonical && ctx.Err() == nil {
+					break
+				}
 				return nil, err
+			}
+			if len(seasons) == 0 && canFallbackCanonical && orderSourceUnavailable() {
+				break
 			}
 			out := make([]core.Title, 0, len(seasons))
 			for _, season := range seasons {
@@ -911,11 +922,22 @@ func (c *Catalog) Children(ctx context.Context, key core.RatingKey) ([]core.Titl
 		case core.KindSeason:
 			seasons, err := c.ensureOrderManifest(ctx, show, order)
 			if err != nil {
+				if canFallbackCanonical && ctx.Err() == nil {
+					break
+				}
 				return nil, err
 			}
+			if len(seasons) == 0 && canFallbackCanonical && orderSourceUnavailable() {
+				break
+			}
+			fallbackSeason := false
 			for _, selected := range seasons {
 				if selected.key == key {
 					if err := c.ensureOrderSeason(ctx, show, order, selected); err != nil {
+						if canFallbackCanonical && ctx.Err() == nil {
+							fallbackSeason = true
+							break
+						}
 						return nil, err
 					}
 					page, err := c.orderedEpisodePage(ctx, show, order, selected.Season, 0, max(selected.EpisodeCount+256, 1024), false)
@@ -925,6 +947,9 @@ func (c *Catalog) Children(ctx context.Context, key core.RatingKey) ([]core.Titl
 			if parent != nil && parent.Season == 0 && order.Source != core.MetadataTMDB && !key.Allocated() {
 				page, err := c.orderedEpisodePage(ctx, show, order, 0, 0, math.MaxInt32, false)
 				return page.Items, err
+			}
+			if fallbackSeason {
+				break
 			}
 			return []core.Title{}, nil
 		}
@@ -977,20 +1002,33 @@ func (c *Catalog) Grandchildren(ctx context.Context, key core.RatingKey) ([]core
 		return nil, err
 	}
 	if show != nil && providerLayout(show, order) {
+		canFallback := !show.Key.Allocated() && show.IDs.TMDB > 0 && c.TMDBConfigured()
+		src := c.metadataSources.Get(order.Source)
+		srcUnavailable := src == nil || !src.Configured()
 		seasons, err := c.ensureOrderManifest(ctx, show, order)
 		if err != nil {
-			return nil, err
-		}
-		for _, season := range seasons {
-			if d := metadataDate(season.AirDate); !d.IsZero() && d.After(c.now()) {
-				continue
-			}
-			if err := c.ensureOrderSeason(ctx, show, order, season); err != nil {
+			if !canFallback || ctx.Err() != nil {
 				return nil, err
 			}
+		} else if len(seasons) > 0 || !canFallback || !srcUnavailable {
+			seasonFailed := false
+			for _, season := range seasons {
+				if d := metadataDate(season.AirDate); !d.IsZero() && d.After(c.now()) {
+					continue
+				}
+				if err := c.ensureOrderSeason(ctx, show, order, season); err != nil {
+					if canFallback && ctx.Err() == nil {
+						seasonFailed = true
+						break
+					}
+					return nil, err
+				}
+			}
+			if !seasonFailed {
+				page, err := c.orderedEpisodePage(ctx, show, order, -1, 0, math.MaxInt32, false)
+				return page.Items, err
+			}
 		}
-		page, err := c.orderedEpisodePage(ctx, show, order, -1, 0, math.MaxInt32, false)
-		return page.Items, err
 	}
 
 	complete := core.CompleteEpisodeList(ctx, key)

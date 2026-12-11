@@ -12,10 +12,6 @@ import (
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
-func init() {
-	store.Register("collections", 5, `CREATE TABLE collections_defaults (name TEXT PRIMARY KEY, spec_id INTEGER NOT NULL);`)
-}
-
 // Ether no longer creates genre and network collections on install; they are
 // templates (templates_library.go). Collections earlier versions created stay
 // exactly as the owner left them, and are re-pointed once at their template so

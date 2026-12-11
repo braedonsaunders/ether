@@ -13,6 +13,7 @@ import (
 	"io"
 	"strings"
 
+	"github.com/braedonsaunders/ether/internal/builtinfrontends"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/plugins"
@@ -81,9 +82,10 @@ func New(decl Declaration, mgr Manager) (*Frontend, error) {
 	if mgr == nil {
 		return nil, errors.New("frontendadapter: nil manager")
 	}
-	if !strings.HasPrefix(decl.Meta.PathPrefix, "/") || decl.Meta.PathPrefix == "/" {
-		return nil, fmt.Errorf("frontendadapter: adapter %q has no usable path prefix", decl.Meta.Key)
+	if err := builtinfrontends.ValidateAdapterPrefix(decl.Meta.PathPrefix); err != nil {
+		return nil, fmt.Errorf("frontendadapter: adapter %q: %w", decl.Meta.Key, err)
 	}
+	decl.Meta.PathPrefix = strings.TrimSuffix(decl.Meta.PathPrefix, "/")
 	return &Frontend{decl: decl, mgr: mgr}, nil
 }
 
@@ -108,6 +110,7 @@ func (f *Frontend) Describe() frontend.Descriptor {
 		Name:           name,
 		Logo:           f.decl.Icon,
 		ProtocolHint:   f.decl.Meta.ProtocolHint,
+		Pairing:        f.decl.Meta.SupportsPairing(),
 		Version:        f.decl.Version,
 		DocsURL:        f.decl.DocsURL,
 		DefaultPort:    port,

@@ -114,6 +114,7 @@ func (a *App) wireSystemEvents() {
 	a.ensureSystemEvents()
 	a.wirePlexWebhooks()
 	a.wireAuditLog()
+	a.wireProblems()
 
 	if a.users != nil {
 		a.users.SetOnViewerEvent(a.onAuthViewerEvent)
@@ -505,7 +506,13 @@ func (a *App) onWatchlistUnavailable(ctx context.Context, userID int64, title co
 }
 
 func (a *App) onWatchlistSynced(ev watchlist.SyncEvent) {
-	if a == nil || a.eventBus == nil {
+	if a == nil {
+		return
+	}
+	if (ev.Added > 0 || ev.Removed > 0) && a.personalize != nil {
+		a.personalize.InvalidateViewerOwnerRows(ev.ViewerID)
+	}
+	if a.eventBus == nil {
 		return
 	}
 	provider := ev.Provider
@@ -1058,7 +1065,7 @@ func (a *App) triggerClusterMembershipObserve() {
 	if !h.clusterRunning.CompareAndSwap(false, true) {
 		return
 	}
-	if !a.background.start(func(ctx context.Context) {
+	if !a.background.Start(func(ctx context.Context) {
 		for {
 			h.clusterKick.Store(false)
 			if ctx.Err() == nil {

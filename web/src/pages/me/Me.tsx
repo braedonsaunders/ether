@@ -1,19 +1,29 @@
 import { pollPlexLink } from "./plex-link";
 import { t } from "../../i18n";
+import { SeasonLayer } from "../../components/SeasonLayer";
+import { SkinPortalArt } from "../../components/SkinPortalArt";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Alert, AlertDescription, Button, Card, Input, Label } from "@braedonsaunders/appkit-ui";
 import { PasswordInput, Segmented } from "../../components/fields";
 import { EtherLogo } from "../../components/brand";
+import { ContactOwnerHint, ServerOwnerCard, useOwnerContact } from "../../components/ContactLinks";
 import type { Bootstrap } from "../../lib/types";
 import { useVelaSkinTheme } from "../../lib/vela-skin-theme";
 import { ConnectApps } from "./ConnectApps";
 import { PortalTrakt } from "./PortalTrakt";
+import { SeasonalThemes } from "./SeasonalThemes";
 import SignInMethods, { MIN_LOCAL_PASSWORD } from "./SignInMethods";
 
 const SESSION_KEY = "ether.viewerPortal";
 const CODE_LENGTH = 6;
 type Method = "plex" | "local";
-type Viewer = { id: number; username?: string; title?: string; needsSignInSetup: boolean };
+type Viewer = {
+  id: number;
+  username?: string;
+  title?: string;
+  needsSignInSetup: boolean;
+  hasSeasons?: boolean;
+};
 type Approval = { ok: boolean; device?: string; app?: string };
 
 const APP_NAMES: Record<string, string> = {
@@ -135,7 +145,8 @@ export default function Me() {
   const codeRef = useRef<HTMLInputElement>(null);
   const submitted = useRef("");
   // The portal wears the viewer's Vela skin, so the two look the same.
-  useVelaSkinTheme(viewer?.id);
+  const skinArtBase = useVelaSkinTheme(viewer?.id);
+  const ownerContact = useOwnerContact();
 
   useEffect(() => {
     cancelled.current = false;
@@ -345,7 +356,9 @@ export default function Me() {
 
   return (
     <main className="grid min-h-screen place-items-center bg-bg-subtle p-4">
-      <div className="w-full max-w-2xl space-y-6">
+      {skinArtBase ? <SkinPortalArt key={skinArtBase} base={skinArtBase} /> : null}
+      {signedIn && viewer?.hasSeasons ? <SeasonLayer portalToken={token} /> : null}
+      <div className="relative z-10 w-full max-w-2xl space-y-6">
         <Card className="mx-auto w-full max-w-md space-y-6 p-7 shadow-lg">
           <EtherLogo className="mx-auto w-40" />
           <div className="space-y-1 text-center">
@@ -362,6 +375,7 @@ export default function Me() {
               {message}
             </p>
           ) : null}
+          {inviting && inviteUnavailable ? <ServerOwnerCard contact={ownerContact} /> : null}
           {inviting ? (
             <div className="space-y-4">
               {!inviteUnavailable ? (
@@ -392,9 +406,10 @@ export default function Me() {
             methods === null ? (
               <p role="status">{t("Loading…")}</p>
             ) : !localOn && !plexOn ? (
-              <p className="text-sm text-fg-muted">
-                {t("No sign-in method is available. Contact the server owner.")}
-              </p>
+              <ContactOwnerHint
+                text={t("No sign-in method is available. Contact the server owner.")}
+                contact={ownerContact}
+              />
             ) : (
               <FirstPassword
                 token={token}
@@ -413,9 +428,10 @@ export default function Me() {
                 {t("Loading…")}
               </p>
             ) : !localOn && !plexOn ? (
-              <p className="text-sm text-fg-muted">
-                {t("No sign-in method is available. Contact the server owner.")}
-              </p>
+              <ContactOwnerHint
+                text={t("No sign-in method is available. Contact the server owner.")}
+                contact={ownerContact}
+              />
             ) : (
               <div className="space-y-5">
                 {localOn && plexOn ? (
@@ -587,11 +603,16 @@ export default function Me() {
               {t("Sign out")}
             </Button>
           ) : null}
+          {!inviting && !signedIn && (localOn || plexOn) ? (
+            <ServerOwnerCard contact={ownerContact} />
+          ) : null}
         </Card>
         {signedIn ? (
           <>
+            <ServerOwnerCard contact={ownerContact} />
             <ConnectApps base="/me" token={token} />
             <PortalTrakt token={token} />
+            {viewer?.hasSeasons ? <SeasonalThemes token={token} /> : null}
             <SignInMethods base="/me" token={token} />
           </>
         ) : null}

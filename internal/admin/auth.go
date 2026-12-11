@@ -278,7 +278,7 @@ func (h *Handler) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 	if !plex && h.deps.SignIn != nil && h.deps.PlexOwnerConfigured != nil && h.deps.PlexOwnerConfigured() {
 		signInMethods = append(signInMethods, "plex")
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	payload := map[string]any{
 		"ok":                  true,
 		"version":             h.version,
 		"setupComplete":       cfg.SetupComplete,
@@ -301,7 +301,11 @@ func (h *Handler) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 		"debridKinds":         h.deps.Config.OperatorPolicy().DebridKinds(),
 		"debridDefaultUrls":   debridDefaultURLs,
 		"admins":              adminsInfo,
-	})
+	}
+	if (authed || !authRequired) && h.deps.HasSeasons != nil && h.deps.HasSeasons(r.Context()) {
+		payload["hasSeasons"] = true
+	}
+	writeJSON(w, http.StatusOK, payload)
 }
 
 func (h *Handler) proxyPrefixes() []netip.Prefix {

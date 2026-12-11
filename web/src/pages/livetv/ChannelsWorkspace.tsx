@@ -1623,16 +1623,19 @@ export function ChannelsWorkspace({
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-bg">
       {/* Showing-for app chips + contextual note */}
-      <div className="shrink-0 space-y-2 border-b border-border bg-surface/60 px-3 py-3 sm:px-5">
+      <div className="shrink-0 space-y-2 border-b border-border bg-surface px-3 py-3 sm:px-5">
         <div
           role="toolbar"
           aria-label={t("Showing for")}
-          className="flex flex-wrap items-center gap-1.5"
+          className="app-scroll flex min-w-0 items-center gap-1 overflow-x-auto whitespace-nowrap"
         >
-          <span className="mr-1 text-xs font-medium text-fg-muted">{t("Showing for")}</span>
+          <span className="mr-1 shrink-0 text-xs font-medium text-fg-muted">
+            {t("Showing for")}
+          </span>
           <button
             type="button"
             aria-pressed={selectedApp === "all"}
+            title={`${t("All apps")} · ${formatNumber(totalChannels)}`}
             onClick={() => {
               setSelectedApp("all");
               if (statusFilter === "shown" || statusFilter === "hidden") {
@@ -1641,64 +1644,49 @@ export function ChannelsWorkspace({
               clearSelection();
             }}
             className={cn(
-              "inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium transition-colors",
+              "inline-flex min-w-max xl:min-w-0 items-center gap-1 rounded-full border px-2 py-1 text-xs font-medium transition-colors",
               selectedApp === "all"
                 ? "border-primary/50 bg-primary-subtle text-primary"
                 : "border-border bg-surface text-fg-muted hover:border-border-strong hover:text-fg",
             )}
           >
-            <span>{t("All apps")}</span>
-            <span className="tabular-nums text-[11px] opacity-80">
+            <span className="shrink-0">{t("All apps")}</span>
+            <span className="min-w-[3ch] truncate tabular-nums text-[11px] opacity-80">
               {formatNumber(totalChannels)}
             </span>
           </button>
           {LIVE_APPS.map((app) => {
             const active = selectedApp === app;
-            const shown = index.appTotals[app];
+            const label = liveAppChipLabel(app);
+            const count = `${formatNumber(index.appTotals[app])} / ${formatNumber(totalChannels)}`;
             return (
               <button
                 key={app}
                 type="button"
                 aria-pressed={active}
+                title={`${label} · ${count}`}
                 onClick={() => {
                   setSelectedApp(app);
                   clearSelection();
                 }}
                 className={cn(
-                  "inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium transition-colors",
+                  "inline-flex min-w-max xl:min-w-0 items-center gap-1 rounded-full border px-2 py-1 text-xs font-medium transition-colors",
                   active
                     ? "border-primary/50 bg-primary-subtle text-primary"
                     : "border-border bg-surface text-fg-muted hover:border-border-strong hover:text-fg",
                 )}
               >
-                <span>{liveAppChipLabel(app)}</span>
-                <span className="tabular-nums text-[11px] opacity-80">
-                  {formatNumber(shown)} / {formatNumber(totalChannels)}
+                <span className="shrink-0">{label}</span>
+                <span className="min-w-[3ch] truncate tabular-nums text-[11px] opacity-80">
+                  {count}
                 </span>
               </button>
             );
           })}
         </div>
-        <p className="text-xs text-fg-muted">
-          {selectedApp === "all" ? (
-            <>
-              <strong className="font-semibold text-fg">{t("All apps")}</strong>:{" "}
-              {t(
-                "every channel, tagged with the apps it appears in. Pick an app to see and edit exactly what it shows.",
-              )}
-            </>
-          ) : (
-            <>
-              <strong className="font-semibold text-fg">{liveAppChipLabel(selectedApp)}</strong>{" "}
-              {t("shows {shown} of {total} channels.", {
-                shown: formatNumber(index.appTotals[selectedApp]),
-                total: formatNumber(totalChannels),
-              })}{" "}
-              {liveAppNote(selectedApp)}{" "}
-              {t("Switches and group checkboxes here change only this app.")}
-            </>
-          )}
-        </p>
+        {selectedApp !== "all" ? (
+          <p className="text-xs text-fg-muted">{liveAppNote(selectedApp)}</p>
+        ) : null}
       </div>
 
       {/* Main workspace split: Left group tree + Right virtualised channel list */}
@@ -1716,10 +1704,10 @@ export function ChannelsWorkspace({
         {/* Right virtualised channel list */}
         <section
           aria-label={t("Channels")}
-          className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-surface"
+          className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-bg"
         >
           {/* List header */}
-          <div className="flex shrink-0 flex-wrap items-center gap-2.5 border-b border-border px-3 py-2.5">
+          <div className="flex shrink-0 flex-wrap items-center gap-2.5 border-b border-border bg-surface px-3 py-2.5">
             <Checkbox
               aria-label={t("Select all matches")}
               checked={rows.length > 0 && checked.size === rows.length}

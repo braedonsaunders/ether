@@ -516,6 +516,9 @@ type Options struct {
 	OnAttention func(ctx context.Context, pluginID, reason string)
 	// OnSyncEvent is an optional non-blocking observer for plugin library sync lifecycle.
 	OnSyncEvent func(SyncEvent)
+	// DisableWriteChunkBudget lets fixtures use the caller's context for
+	// SQLite writes when they are exercising behavior outside the write budget.
+	DisableWriteChunkBudget bool
 }
 
 // SyncEvent describes a plugin library sync lifecycle transition.
@@ -549,6 +552,8 @@ type Service struct {
 	onSyncEvent       func(SyncEvent)
 	maxPluginItems    int
 	maxPluginItemsFor func(pluginID string) int
+
+	disableWriteChunkBudget bool
 
 	syncGen  atomic.Uint64
 	writeGen atomic.Uint64
@@ -590,7 +595,10 @@ type Service struct {
 	pinCh      chan core.ItemRef
 	pinDone    chan struct{}
 
-	stats *statsRefresher
+	stats                *statsRefresher
+	playlistReverseReady atomic.Bool
+	playlistIndexDone    chan struct{}
+	playlistOrderDone    chan struct{}
 }
 
 // New opens the pluginitems Service over a migrated database.
@@ -639,6 +647,8 @@ func New(ctx context.Context, db *sql.DB, o Options) (*Service, error) {
 		pinPending:        map[core.ItemRef]struct{}{},
 		pinCh:             make(chan core.ItemRef, 256),
 		pinDone:           make(chan struct{}),
+
+		disableWriteChunkBudget: o.DisableWriteChunkBudget,
 	}
 	// Seed the sequence row if a test opened the table without data, and
 	// load the highest stored sync generation so PageFreshness never rewinds.
@@ -662,6 +672,12 @@ func New(ctx context.Context, db *sql.DB, o Options) (*Service, error) {
 	}
 	s.stats = newStatsRefresher(ctx, db, s.log, s.now, s.leader)
 	go s.runPinWorker()
+	if store.DialectOf(db) == store.Postgres {
+		s.playlistIndexDone = make(chan struct{})
+		go s.runPlaylistIndexWorker()
+	}
+	s.playlistOrderDone = make(chan struct{})
+	go s.backfillPlaylistOrder()
 	return s, nil
 }
 

@@ -31,7 +31,7 @@ func (s *Service) ExportLibraryPage(ctx context.Context, viewer *core.Viewer, de
 	if scope.none {
 		return frontend.LibraryExportPage{Done: true}, nil
 	}
-	if len(filter.CatalogueSources) == 1 && core.IsArrCatalogueSource(filter.CatalogueSources[0]) {
+	if len(filter.CatalogueSources) == 1 && (core.IsArrCatalogueSource(filter.CatalogueSources[0]) || core.IsLocalCatalogueSource(filter.CatalogueSources[0])) {
 		ctx = core.WithLibraryVisibilityScope(ctx, filter)
 	}
 	limit = min(max(limit, 1), 250)

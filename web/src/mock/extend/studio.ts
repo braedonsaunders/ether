@@ -18,36 +18,6 @@ function json(body: unknown, status = 200): Response {
 
 const TEMPLATES: StudioTemplate[] = [
   {
-    id: "local_files",
-    label: "Local files",
-    summary: "Attach files from owner-picked folders to catalogue titles as direct releases.",
-    kind: "source",
-    capabilities: ["stream_source", "ui"],
-    defaultPluginId: "community.studio.localfiles",
-    defaultName: "Local folders",
-    defaultRoute: "/stream/movie/tt0133093.json",
-    defaultPage: "folders",
-    files: {
-      "manifest.json": JSON.stringify(
-        {
-          id: "community.studio.localfiles",
-          version: "0.1.0",
-          name: "Local folders",
-          ether: {
-            protocol: 1,
-            kind: "source",
-            capabilities: ["stream_source", "ui"],
-            summary: "Attaches files in folders you choose as direct releases on catalogue titles.",
-            runtime: { kind: "hosted", entry: "src/plugin.ts" },
-          },
-        },
-        null,
-        2,
-      ),
-      "src/plugin.ts": `export function handle(req: { path: string }) {\n  return { status: 200, body: { streams: [] } };\n}\n`,
-    },
-  },
-  {
     id: "list",
     label: "List",
     summary: "Feed a list of IMDb or TMDB titles into Collection Studio and Home rows.",

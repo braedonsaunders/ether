@@ -749,7 +749,7 @@ function Sources({
                 filter={s.filter}
                 onChange={(filter) => set(i, { filter: { ...s.filter, ...filter } })}
               />
-              <Field label={t("Movies in the pool")} hint={t("The most popular matches.")}>
+              <Field label={t("Movies in the pool")}>
                 <Input
                   aria-label={t("Movies in the pool")}
                   type="number"
@@ -1268,7 +1268,7 @@ function SmartFilter({
           ))}
         </Select>
       </Field>
-      <Field label={t("Age level")} hint={t("Nothing more mature than this rating.")}>
+      <Field label={t("Age level")}>
         <Select
           aria-label={t("Age level")}
           value={String(filter?.maxContentRating ?? "")}

@@ -113,6 +113,10 @@ func escAttr(s string) string { return escText(s) }
 // subset gives that name without the original probing.
 func subjectFor(f *File) string {
 	if f.Name == "" || f.Name == NameFromSubject(f.Subject) {
+		if loc := reSegCounter.FindStringSubmatchIndex(f.Subject); loc != nil &&
+			f.ExpectedSegments > 0 && f.ExpectedSegments < subjectSegmentCount(f.Subject) {
+			return f.Subject[:loc[4]] + strconv.Itoa(f.ExpectedSegments) + f.Subject[loc[5]:]
+		}
 		return f.Subject
 	}
 	return `"` + f.Name + `" yEnc (1/` + strconv.Itoa(f.SegmentCount()) + `)`

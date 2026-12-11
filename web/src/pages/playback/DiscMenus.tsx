@@ -11,7 +11,8 @@ export type BDJStatus = {
   state: "off" | "downloading" | "installed" | "failed" | "unavailable";
   enabled: boolean;
   locked: boolean;
-  lockReason?: "host" | "operator-policy" | "platform";
+  lockReason?: "operator-policy" | "platform";
+  hostProvided?: boolean;
   version?: string;
   size?: number;
   downloaded?: number;
@@ -31,7 +32,8 @@ const globalEndpoint = "/playback/disc-menus";
 const endpoint = "/playback/disc-menus/java";
 
 function statusText(status: BDJStatus): string {
-  if (status.lockReason === "host") return t("Provided by the host");
+  if (status.hostProvided)
+    return t("Some Blu-ray menus need Java. This install already includes it.");
   if (status.state === "unavailable") return t("Not available on this platform");
   if (status.state === "downloading")
     return t("Downloading {downloaded} of {size}", {
@@ -110,11 +112,13 @@ export function DiscMenus({
     : 0;
   const details = status ? (
     <span className="block">
-      <span>
-        {t(
-          "Runs Java menus on some Blu-ray discs. Downloads about 41 MB when turned on. DVD and standard Blu-ray menus already work without it.",
-        )}
-      </span>
+      {!status.hostProvided ? (
+        <span>
+          {t(
+            "Runs Java menus on some Blu-ray discs. Downloads about 41 MB when turned on. DVD and standard Blu-ray menus already work without it.",
+          )}
+        </span>
+      ) : null}
       <span className="mt-2 block space-y-2 text-sm text-fg-muted">
         <span role="status" className="block">
           {statusText(status)}
@@ -125,14 +129,16 @@ export function DiscMenus({
         {status.state === "failed" ? (
           <span className="flex flex-wrap items-center gap-2">
             <span className="text-danger">{status.error}</span>
-            <Button
-              size="sm"
-              variant="outline"
-              disabled={busy}
-              onClick={() => void act(`${endpoint}/retry`, { method: "POST" })}
-            >
-              {t("Retry")}
-            </Button>
+            {!status.hostProvided ? (
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={busy}
+                onClick={() => void act(`${endpoint}/retry`, { method: "POST" })}
+              >
+                {t("Retry")}
+              </Button>
+            ) : null}
           </span>
         ) : null}
         {!status.enabled && status.canRemove ? (

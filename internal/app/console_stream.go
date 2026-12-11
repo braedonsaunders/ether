@@ -16,6 +16,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/clusterbus"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
 )
 
@@ -329,14 +330,14 @@ func consoleSessionsSignature(sessions []*core.PlaySession) string {
 				liveChannel += fmt.Sprintf("\t%s\t%s\t%s\t%d\t%d\t%d\t%d", p.SourceName, p.LoginID, p.LoginLabel, p.LoginNumber, p.LoginSlot, p.LoginLimit, used)
 			}
 		}
-		var rel string
-		if s.Resolution != nil {
-			rel = s.Resolution.Release.Name
+		rel, origin := "", s.Origin
+		if display := frontend.PlayingSourceDisplay(s); display != nil {
+			rel, origin = display.ReleaseName, display.SourceOrigin
 		}
 		rows = append(rows, fmt.Sprintf("%s\t%d\t%s\t%s\t%s\t%t\t%t\t%s\t%t\t%d\t%s\t%s\t%s\t%s",
 			s.ID, s.Key, s.TitleName, s.Decision, s.DecisionReason,
 			s.DecisionVideoCopy, s.DecisionAudioCopy, s.ViewerState,
-			s.ViewOffset != nil, s.Failovers, s.Origin, s.QualityFallback,
+			s.ViewOffset != nil, s.Failovers, origin, s.QualityFallback,
 			rel, liveChannel))
 	}
 	sort.Strings(rows)

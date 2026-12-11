@@ -102,7 +102,7 @@ var sourceGroups = map[string]string{
 	KindShowcase: groupBrowse, KindPerson: groupBrowse, KindStudio: groupBrowse, KindNetwork: groupBrowse, KindEra: groupBrowse, KindWorld: groupBrowse, KindCountry: groupBrowse,
 }
 
-// chartKinds draw on TMDB charts and can be one row per library.
+// chartKinds draw on TMDB charts and require chart support.
 var chartKinds = map[string]bool{KindTrending: true, KindPopular: true, KindTopRated: true, KindNewReleases: true, KindUpcoming: true}
 
 func builtinSources() []core.RowSourceInfo {
@@ -122,16 +122,16 @@ func builtinSources() []core.RowSourceInfo {
 		{Kind: KindLive, Title: "Live Now", Description: "What's on your Live TV channels right now.", Keywords: []string{"live tv", "on air", "broadcast"},
 			Group: groupLive, HomeOnly: true, Needs: []string{core.CapLive}, Purpose: core.PurposeLive},
 		{Kind: KindWatchlist, Title: "Watchlist", Description: "Titles on the viewer’s watchlist.", Keywords: []string{"watch later", "saved titles"},
-			Group: groupKeep, Personal: true,
+			Group: groupKeep, Personal: true, Split: true,
 			Params: []core.RowParam{{Key: core.WatchlistSplitParam, Label: "Split by availability", Type: core.ParamBool, Default: "false"}}},
 		{Kind: KindNewlyAvailMovies, Title: extend.T("Newly available movies").Source, Description: extend.T("Movies that became playable on this server in the time you choose, newest first, if any are still available.").Source, Keywords: []string{"recent arrivals", "new to stream", "newly playable"},
-			Group: groupNew, HomeOnly: true, Params: []core.RowParam{paramAvailability}},
+			Group: groupNew, HomeOnly: true, Split: true, Params: []core.RowParam{paramAvailability}},
 		{Kind: KindNewlyAvailEpisodes, Title: extend.T("Newly available episodes").Source, Description: extend.T("Episodes that became playable on this server in the time you choose, newest first, if any are still available.").Source, Keywords: []string{extend.T("Episode").Source, extend.T("New episodes").Source, extend.T("Follow").Source, "new to stream"},
-			Group: groupNew, Params: []core.RowParam{paramAvailability}},
+			Group: groupNew, Split: true, Params: []core.RowParam{paramAvailability}},
 		{Kind: KindRediscover, Title: "Rediscover", Description: "Favourites the viewer hasn't returned to in a long while.", Keywords: []string{"rewatch", "old favorites", "watch again"},
-			Group: groupForYou, Personal: true, HomeOnly: true},
+			Group: groupForYou, Personal: true, HomeOnly: true, Split: true},
 		{Kind: KindYearReview, Title: "Year in Review", Description: "The viewer's year in titles.", Keywords: []string{"recap", "yearly highlights"},
-			Group: groupForYou, Personal: true, HomeOnly: true},
+			Group: groupForYou, Personal: true, HomeOnly: true, Split: true},
 		{Kind: SourceCollection, Title: "Collection", Description: extend.T("A collection on this server.").Source, Keywords: []string{"curated list", "custom collection"},
 			Group: groupYourCollections, Needs: []string{core.CapCatalogue}, Split: true,
 			Params: []core.RowParam{{Key: "collection", Label: "Collection", Type: core.ParamRef, Required: true}}},
@@ -146,14 +146,14 @@ func builtinSources() []core.RowSourceInfo {
 			Group: groupPlugins, HomeOnly: true, Apps: []string{"vela"},
 			Params: []core.RowParam{{Key: "surface", Label: "Row", Type: core.ParamRef, Required: true}}},
 		{Kind: SourceShelf, Title: "Plugin Shelf", Description: "A shelf this library's plugin declares.", Keywords: []string{"plugin", "add-on", "catalog"},
-			Group: groupPlugins, Needs: []string{core.CapShelves},
+			Group: groupPlugins, Needs: []string{core.CapShelves}, Split: true,
 			Params: []core.RowParam{{Key: "shelf", Label: "Shelf", Type: core.ParamRef, Required: true}}},
 		{Kind: KindLibraryPlaylists, Title: "Playlists", Description: "The library's playlists.", Keywords: []string{"queues", "saved lists"},
 			Group: groupKeep, Needs: []string{core.CapRole(core.RolePlaylist)}, Split: true,
 			Look: core.RowLook{Card: "square"}},
 		{Kind: core.RowSourceSeasonal, Title: extend.T("Seasonal").Source,
 			Description: extend.T("Movies and shows for the current holiday.").Source,
-			Keywords:    []string{"holiday", "season"}, Group: groupYourCollections, HomeOnly: true},
+			Keywords:    []string{"holiday", "season"}, Group: groupYourCollections, HomeOnly: true, Split: true},
 	}
 	for i := range extra {
 		if slices.ContainsFunc(extra[i].Params, func(p core.RowParam) bool { return p.Facet == "genre" }) {
@@ -174,12 +174,12 @@ func sourceForKind(k kindInfo) core.RowSourceInfo {
 	}
 	info := core.RowSourceInfo{
 		Kind: k.kind, Title: title, Description: plainDescription(k.description), Keywords: k.keywords, Group: group,
-		Personal: personalBadge(k.kind), Needs: kindNeeds(k), Split: chartKinds[k.kind] || k.kind == KindPopularServer,
+		Personal: personalBadge(k.kind), Needs: kindNeeds(k), Split: true,
 	}
 	switch k.kind {
 	case KindCountry:
 		info.Params = []core.RowParam{countryRowParam()}
-		info.Needs, info.Split = []string{core.CapCatalogue}, true
+		info.Needs = []string{core.CapCatalogue}
 	case KindWorld:
 		info.Params = []core.RowParam{languageRowParam()}
 	case KindTrending:
@@ -188,9 +188,13 @@ func sourceForKind(k kindInfo) core.RowSourceInfo {
 		info.Params = []core.RowParam{paramGenre}
 	case KindAiringToday:
 		info.Params = []core.RowParam{paramAiring}
+	case KindPlaylists:
+		info.Split = false
 	case KindContinue:
+		info.Split = false
 		info.Purpose = core.PurposeContinue
 	case KindUpNext:
+		info.Split = false
 		info.Purpose = core.PurposeNextUp
 	case KindTop10, KindTop10Today:
 		on := true
@@ -315,7 +319,7 @@ func sourceOf(hubID, kind string) (source, param string) {
 		return KindNewlyAvailMovies, ""
 	case hubID == "availability.episodes" || strings.HasPrefix(hubID, "availability.episodes."):
 		return KindNewlyAvailEpisodes, ""
-	case hubID == "discovery.rediscover":
+	case hubID == "discovery.rediscover" || strings.HasPrefix(hubID, "discovery.rediscover."):
 		return KindRediscover, ""
 	case strings.HasPrefix(hubID, "discovery.review."):
 		return KindYearReview, ""
@@ -344,4 +348,9 @@ func isAvailabilityHub(id string) bool {
 // tvLibrarySource names discovery rows shared by Home and catalogue TV pages.
 func tvLibrarySource(kind string) bool {
 	return kind == KindWatchlist || kind == KindNewlyAvailEpisodes
+}
+
+// These rows already come from a producer outside the recommendation model.
+func isPreparedHomeTitleSource(kind string) bool {
+	return isAvailabilityKind(kind) || kind == KindRediscover || kind == KindYearReview
 }

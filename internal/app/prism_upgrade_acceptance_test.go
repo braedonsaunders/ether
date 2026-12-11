@@ -516,7 +516,7 @@ func (v *upgradeValidator) Account(context.Context, string) (*plextv.Account, er
 	return nil, core.ErrUnauthorized
 }
 
-func (v *upgradeValidator) HasServer(context.Context, string) (bool, error) {
+func (v *upgradeValidator) HasServer(context.Context, string, int64, int64) (bool, error) {
 	v.calls++
 	return false, nil
 }
@@ -585,10 +585,19 @@ func buildDeliveredDB(t *testing.T, dir string, sabotage func(sqlQuery)) {
 	if _, err := db.Exec(`PRAGMA synchronous=OFF`); err != nil {
 		t.Fatal(err)
 	}
+	populateDeliveredSQLite(t, db, sabotage)
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func populateDeliveredSQLite(t *testing.T, db *sql.DB, sabotage func(sqlQuery)) {
+	t.Helper()
 	tx, err := db.Begin()
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer tx.Rollback()
 	applyDelivered9503(t, tx, store.SQLite)
 	if got := maxMigration(t, tx, "auth"); got != 3 {
 		t.Fatalf("fixture auth version %d, want 9503's 3 (not this binary's schema)", got)
@@ -605,9 +614,6 @@ func buildDeliveredDB(t *testing.T, dir string, sabotage func(sqlQuery)) {
 		sabotage(tx)
 	}
 	if err := tx.Commit(); err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
 }

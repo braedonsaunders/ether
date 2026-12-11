@@ -44,8 +44,17 @@ type HLSRequest struct {
 	WaitForEncoder bool   `json:"-"`
 	EncoderViewer  string `json:"-"`
 
+	// ShortMedia marks an extra such as a trailer for restart activity.
+	ShortMedia bool `json:"-"`
+
+	// PlaybackStartedAt is when the playback session behind this stream
+	// started, for local startup timing logs only.
+	PlaybackStartedAt time.Time `json:"-"`
+
 	// PMSDASH selects the single-video PMS manifest and five-second grid for Plex TV apps.
 	PMSDASH bool
+	// DASHOriginalQuality keeps an original-quality copy on its negotiated video track.
+	DASHOriginalQuality bool
 
 	// MediaGeneration is a trusted presentation namespace retained across encoder
 	// recovery. A new playback start must use a fresh value; empty mints one.
@@ -70,6 +79,9 @@ type HLSRequest struct {
 	// StartupSegments delays the first media response until this many leading
 	// segments are ready. Zero and one preserve immediate first-segment delivery.
 	StartupSegments int
+	// IndexedCopyOpening requests shorter leading segments in native Matroska
+	// HLS. The encoder still serves each segment as soon as it is ready.
+	IndexedCopyOpening int
 	// LadderVideoCodecs restricts optional encoded rungs when non-nil.
 	// An empty list permits only the primary decision.
 	LadderVideoCodecs []string
@@ -263,14 +275,24 @@ type DecideOptions struct {
 // release. The indices are absolute stream indices, with -1 for no match.
 type AudioFallbackTracks struct{ Audio, Subtitle int }
 
+// PlaybackSourceDisplay carries safe labels when the open source cannot travel
+// with a session snapshot, such as across cluster nodes.
+type PlaybackSourceDisplay struct {
+	ReleaseName  string `json:"releaseName,omitempty"`
+	SourceOrigin string `json:"sourceOrigin,omitempty"`
+}
+
 type PlaySession struct {
-	AudioFallback *AudioFallbackTracks `json:"-"`
+	PlaybackSource *PlaybackSourceDisplay `json:"playbackSource,omitempty"`
+	AudioFallback  *AudioFallbackTracks   `json:"-"`
 
 	// OriginalRevision is the revision a replanned native file URL must name.
 	OriginalRevision string `json:"-"`
 
 	Encoder       *EncoderStatus `json:"encoder,omitempty"`
 	PlaybackGroup string         `json:"playbackGroup,omitempty"`
+	// DeliveryEncoderIDs associate local Live TV encoders with their viewer.
+	DeliveryEncoderIDs []string `json:"-"`
 	// PreparedOnly marks a source reserved for planning but not opened by a
 	// frontend. Cluster snapshots carry it for owner Activity.
 	PreparedOnly bool `json:"preparedOnly,omitempty"`
@@ -317,6 +339,9 @@ type PlaySession struct {
 	// ViewOffset is the client's last reported playhead in milliseconds.
 	// Nil means no timeline has arrived; source bytes do not imply progress.
 	ViewOffset *int64 `json:"viewOffset,omitempty"`
+	// PlaybackInfoRead is a file GET tied to a recent explicit PlaybackInfo
+	// request on the same binding. It is evidence of an attempt, not progress.
+	PlaybackInfoRead bool `json:"-"`
 	// Watched is how long the viewer watched this session, from its own
 	// timeline reports: the playhead's advance between reports while
 	// playing. PlayedTo is the furthest position it reported while playing
@@ -428,6 +453,9 @@ func WithPlaybackDelivery(ctx context.Context) context.Context {
 func IsPlaybackDelivery(ctx context.Context) bool {
 	return ctx.Value(playbackDeliveryKey{}) == true
 }
+
+// AppStoppedWaiting describes a Play that ended before the app got a picture.
+const AppStoppedWaiting = "The app stopped waiting"
 
 // PlayExperience measures what the viewer saw (additive).
 type PlayExperience struct {

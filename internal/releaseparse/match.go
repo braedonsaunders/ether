@@ -918,6 +918,32 @@ func AnimeSearchEpisodeToken(req core.SearchRequest) string {
 	return fmt.Sprintf("%0*d", width, absolute)
 }
 
+// AnimeSearchEpisodeTokens returns the zero-padded absolute episode token(s) to
+// query for an anime episode. When the series total is known, its digit width
+// determines the single token ("05", "091", "1071"). When the series total is
+// unknown (ShowEpisodeCount <= 0) on a multi-season or multi-cour series
+// (Season > 1 or absolute > 26) and the absolute number is under 100, release
+// groups may pad to 3 digits if the series spans 100+ episodes ("091") or 2
+// digits if it stays under 100 ("91"), so both forms are returned (3-digit
+// first).
+func AnimeSearchEpisodeTokens(req core.SearchRequest) []string {
+	primary := AnimeSearchEpisodeToken(req)
+	if primary == "" {
+		return nil
+	}
+	if req.ShowEpisodeCount > 0 {
+		return []string{primary}
+	}
+	absolute := AnimeSearchEpisode(req)
+	if absolute > 0 && absolute < 100 && (req.Season > 1 || absolute > 26) {
+		three := fmt.Sprintf("%03d", absolute)
+		if three != primary {
+			return []string{three, primary}
+		}
+	}
+	return []string{primary}
+}
+
 // SeriesRegionConflicts reports whether a release's trailing regional tag
 // ("The.Office.UK") conflicts with the catalogue title's known origin countries.
 func SeriesRegionConflicts(releaseTitle, wantTitle string, countries []string) bool {

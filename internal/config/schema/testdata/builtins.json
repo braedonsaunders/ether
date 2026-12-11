@@ -1397,16 +1397,6 @@
                 "source": "Update feed"
               },
               "wide": true
-            },
-            {
-              "help": {
-                "source": "How long a clustered node waits for current playback to end before installing. Leave empty to wait 30 minutes. A server on its own waits until nobody is watching."
-              },
-              "key": "maxDrain",
-              "kind": "duration",
-              "label": {
-                "source": "Wait for playback to finish"
-              }
             }
           ],
           "title": {
@@ -2094,6 +2084,34 @@
           ],
           "title": {
             "source": "This computer"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "clusterUpdates",
+    "configKey": "updates",
+    "label": {
+      "source": "Cluster updates"
+    },
+    "schema": {
+      "groups": [
+        {
+          "fields": [
+            {
+              "help": {
+                "source": "Leave this blank to let each node wait up to 30 minutes for playback to finish before updating."
+              },
+              "key": "maxDrain",
+              "kind": "duration",
+              "label": {
+                "source": "Wait for playback to finish"
+              }
+            }
+          ],
+          "title": {
+            "source": "Cluster updates"
           }
         }
       ]

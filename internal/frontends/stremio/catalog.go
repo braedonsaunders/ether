@@ -6,6 +6,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+
 	"net/http"
 	"net/url"
 	"slices"
@@ -109,7 +111,8 @@ func (i *instance) catalog(w http.ResponseWriter, r *http.Request) {
 	catalogID := strings.TrimSuffix(id, ".json")
 	purpose := map[string]frontend.RowPurpose{"ether-continue": frontend.RowContinue, "ether-recent": frontend.RowRecentlyReleased, "ether-recommendations": frontend.RowRecommendation}[catalogID]
 	libID := libraryIDFromCatalog(catalogID)
-	if (typ != "movie" && typ != "series") || (purpose == "" && libID == "" && !((typ == "movie" && catalogID == "ether-movies") || (typ == "series" && catalogID == "ether-series"))) {
+	collectionKey := collectionKeyFromCatalog(catalogID)
+	if (typ != "movie" && typ != "series") || (purpose == "" && libID == "" && collectionKey == 0 && !((typ == "movie" && catalogID == "ether-movies") || (typ == "series" && catalogID == "ether-series"))) {
 		http.NotFound(w, r)
 		return
 	}
@@ -123,7 +126,7 @@ func (i *instance) catalog(w http.ResponseWriter, r *http.Request) {
 		if stremioLibraryType(view) != typ {
 			continue
 		}
-		if purpose != "" || libID != "" && view.ID == libID || catalogID == "ether-movies" || catalogID == "ether-series" {
+		if purpose != "" || collectionKey != 0 || libID != "" && view.ID == libID || catalogID == "ether-movies" || catalogID == "ether-series" {
 			allowed = true
 			break
 		}
@@ -161,7 +164,7 @@ func (i *instance) catalog(w http.ResponseWriter, r *http.Request) {
 	device := deviceFor(credential)
 	fresh, cacheKey := i.catalogCacheKey(viewer, typ, catalogID, extra, q)
 	recorder, reportsRows := i.host.Experience.(frontend.DeliveredRowRecorder)
-	if page, ok := i.cachedCatalog(cacheKey, fresh); ok {
+	if page, ok := i.cachedCatalog(cacheKey, fresh); ok && collectionKey == 0 {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write(page.body)
 		if reportsRows {
@@ -273,6 +276,14 @@ func (i *instance) catalog(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
+	} else if collectionKey != 0 {
+		q.Types = []frontend.MediaType{collectionMediaType(typ)}
+		page, e := i.host.Experience.Children(r.Context(), viewer, device, collectionKey, q)
+		if errors.Is(e, frontend.ErrNotFound) || errors.Is(e, frontend.ErrUnauthorized) {
+			http.NotFound(w, r)
+			return
+		}
+		err, titles = e, page.Items
 	} else if query := extra.Get("search"); query != "" {
 		scopedLib := false
 		if libID != "" {
@@ -287,7 +298,7 @@ func (i *instance) catalog(w http.ResponseWriter, r *http.Request) {
 			page, e := i.host.Experience.LibraryItems(r.Context(), viewer, device, libID, q)
 			err, titles = e, page.Items
 		} else {
-			q.Types = []frontend.MediaType{frontend.MediaType(map[string]string{"movie": "movie", "series": "show"}[typ])}
+			q.Types = []frontend.MediaType{collectionMediaType(typ)}
 			page, e := i.host.Experience.Search(r.Context(), viewer, device, query, q)
 			err, titles = e, page.Page.Items
 		}
@@ -338,7 +349,9 @@ func (i *instance) catalog(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	impressions = slices.DeleteFunc(impressions, func(imp frontend.NeutralImpression) bool { return len(imp.Items) == 0 })
-	i.storeCatalog(cacheKey, fresh, body.Bytes(), impressions)
+	if collectionKey == 0 {
+		i.storeCatalog(cacheKey, fresh, body.Bytes(), impressions)
+	}
 	w.Header().Set("Content-Type", "application/json")
 	_, _ = w.Write(body.Bytes())
 	if reportsRows {

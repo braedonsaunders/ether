@@ -510,27 +510,25 @@ func firstMetadataAt(stem, spaced string) int {
 			consider(tokenIndex(spaced, kw))
 		}
 	}
-	if strings.IndexByte(stem, '[') >= 0 {
-		for _, m := range reBracket.FindAllStringSubmatchIndex(stem, -1) {
-			if m[0] == 0 {
-				continue
-			}
-			// Require at least one non-bracket title word before this bracket
-			// so leading "[Group] Title [WEB]" skips "[Group]" and stops at "[WEB]".
-			beforeNoBrackets := spacify(reBracket.ReplaceAllString(stem[:m[0]], " "))
-			if beforeNoBrackets == "" {
-				continue
-			}
-			innerRaw := stem[m[2]:m[3]]
-			innerSpaced := spacify(innerRaw)
-			if innerSpaced == "" || !isMetadataBracket(innerRaw, innerSpaced) {
-				continue
-			}
-			prefix := spacify(stem[:m[0]])
-			if prefix != "" && len(prefix)+1 < len(spaced) {
-				consider(len(prefix) + 1)
-			}
+	// Accumulate whether the bracket-stripped prefix contains a title word.
+	// Only the gap since the previous bracket needs to be examined.
+	hasTitle, previousEnd := false, 0
+	for _, m := range reBracket.FindAllStringSubmatchIndex(stem, -1) {
+		hasTitle = hasTitle || spacify(stem[previousEnd:m[0]]) != ""
+		previousEnd = m[1]
+		if !hasTitle {
+			continue
 		}
+		innerRaw := stem[m[2]:m[3]]
+		innerSpaced := spacify(innerRaw)
+		if innerSpaced == "" || !isMetadataBracket(innerRaw, innerSpaced) {
+			continue
+		}
+		prefix := spacify(stem[:m[0]])
+		if len(prefix)+1 < len(spaced) {
+			consider(len(prefix) + 1)
+		}
+		break
 	}
 	return contextualMetadataAt(spaced, cut)
 }

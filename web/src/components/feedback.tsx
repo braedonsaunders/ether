@@ -127,8 +127,8 @@ export function SectionHeading({
   id?: string;
 }) {
   return (
-    <div className="mb-3 flex flex-wrap items-end justify-between gap-2">
-      <div className="min-w-0">
+    <div className="mb-3 flex items-end justify-between gap-3">
+      <div className="min-w-0 flex-1">
         <h2 id={id} className="text-sm font-semibold text-fg">
           {title}
         </h2>

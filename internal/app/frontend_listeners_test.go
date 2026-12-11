@@ -242,6 +242,42 @@ func (i sharedInstance) Listeners() []frontend.ListenerSpec {
 func (i sharedInstance) Discovery() []frontend.Announcer        { return nil }
 func (i sharedInstance) Status(context.Context) frontend.Status { return frontend.Status{} }
 func (i sharedInstance) Close(context.Context) error            { return nil }
+func TestAdapterListenerPathRegistration(t *testing.T) {
+	ctx := context.Background()
+	reg := frontend.NewRegistry(func(frontend.Protocol) frontend.Host { return frontend.Host{} })
+	m := newFrontendListeners(reg)
+	for _, test := range []struct {
+		path      string
+		wantError bool
+	}{
+		{"/identity/detail", true},
+		{"/api", true},
+		{"/api/reader", false},
+	} {
+		t.Run(test.path, func(t *testing.T) {
+			const id frontend.Protocol = "plugin:reader:catalog"
+			if err := reg.Register(sharedFrontend{id, test.path}); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if err := reg.Unregister(id); err != nil {
+					t.Error(err)
+				}
+			})
+			if err := m.start(ctx, id); (err != nil) != test.wantError {
+				t.Fatalf("start returned %v", err)
+			}
+			if test.wantError {
+				if _, ok := reg.Instance(id); ok {
+					t.Fatal("listener rejection left an instance mounted")
+				}
+			} else if err := m.stop(ctx, id); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 func TestSharedFrontendPaths(t *testing.T) {
 	ctx := context.Background()
 	reg := frontend.NewRegistry(func(frontend.Protocol) frontend.Host { return frontend.Host{} })

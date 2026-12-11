@@ -281,11 +281,11 @@ func (s *Service) writeVerdicts(ctx context.Context, rows []verdictRow) {
 		dedup = append(dedup, r)
 	}
 
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, finish, err := store.BeginJoinedTx(ctx, s.db)
 	if err != nil {
 		return
 	}
-	defer tx.Rollback()
+	defer finish()
 	const batch = 500
 	for chunk := range store.Chunks(dedup, batch) {
 		var sb strings.Builder

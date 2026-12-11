@@ -14,7 +14,7 @@ func (s *Server) metadataTitle(ctx context.Context, pr *Request, k frontend.Rati
 	if t, ok := shelfMember(ctx, k); ok {
 		return &t, nil
 	}
-	if k.IsPluginKey() {
+	if s.isExpKindKey(k) {
 		return s.kindItem(ctx, pr, k)
 	}
 	if s.episodeOrder() != nil {
@@ -23,7 +23,7 @@ func (s *Server) metadataTitle(ctx context.Context, pr *Request, k frontend.Rati
 	return s.catalog().Get(ctx, k)
 }
 func (s *Server) metadataChildren(ctx context.Context, pr *Request, k frontend.RatingKey) ([]frontend.Title, error) {
-	if k.IsPluginKey() {
+	if s.isExpKindKey(k) {
 		return s.kindChildren(ctx, pr, k)
 	}
 	load := func() ([]frontend.Title, error) {
@@ -57,7 +57,7 @@ const (
 )
 
 func (s *Server) metadataGrandchildren(ctx context.Context, pr *Request, k frontend.RatingKey) ([]frontend.Title, error) {
-	if k.IsPluginKey() {
+	if s.isExpKindKey(k) {
 		parent, err := s.metadataTitle(frontend.WithNoContainerExpand(ctx), pr, k)
 		if err != nil {
 			return nil, err
@@ -96,7 +96,7 @@ func (s *Server) metadataGrandchildrenOf(ctx context.Context, pr *Request, paren
 	if parent == nil {
 		return nil, frontend.ErrNotFound
 	}
-	if !parent.Key.IsPluginKey() {
+	if !s.isExpKindKey(parent.Key) {
 		return s.metadataGrandchildren(ctx, pr, parent.Key)
 	}
 	base, _ := s.kindSectionBaseForTitle(ctx, parent)
@@ -288,7 +288,7 @@ func (s *Server) episodeOrderList(ctx context.Context, pr *Request, ts []fronten
 
 // Viewer-specific TMDB groups only supplement an aired catalogue order.
 func viewerEpisodeOrder(t *frontend.Title) bool {
-	return !t.Key.IsPluginKey() && (t.EpisodeOrder.Source == "" ||
+	return !t.Key.IsPluginKey() && !t.Key.IsLocalPersonalKey() && (t.EpisodeOrder.Source == "" ||
 		t.EpisodeOrder.Source == frontend.MetadataTMDB && t.EpisodeOrder.Kind == frontend.OrderAired)
 }
 

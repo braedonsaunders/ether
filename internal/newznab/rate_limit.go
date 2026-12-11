@@ -120,7 +120,8 @@ ON CONFLICT(indexer_id) DO UPDATE SET retry_at=CASE WHEN excluded.retry_at > new
 			c.log.Warn("could not persist indexer pause", "outcome", logredact.ErrorKind(err))
 		}
 	}
-	c.log.Info("indexer paused by service; will retry automatically", "retryAt", until.UTC())
+	c.log.Info("indexer paused by service; will retry automatically",
+		"indexer", c.Config().Name, "indexer_id", c.indexerID(), "retryAt", until.UTC())
 	c.emitRateLimited(until, cause)
 	return cause
 }

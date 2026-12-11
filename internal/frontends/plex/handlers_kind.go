@@ -84,6 +84,7 @@ func (s *Server) sectionKindList(w http.ResponseWriter, r *http.Request, sec Sec
 	isPlugin := sec.PluginID != ""
 	t := sec.Type
 	var pluginRequestedType frontend.MediaType
+	var mixedExplicitType bool
 	if isPlugin {
 		if tp := pluginSectionRequestedType(sec, sub, q.Get("type")); tp != "" {
 			if tp == "collection" {
@@ -100,6 +101,8 @@ func (s *Server) sectionKindList(w http.ResponseWriter, r *http.Request, sec Sec
 				mc.Title2 = "All Albums"
 			case plexBaseTrack:
 				mc.Title2 = "All Tracks"
+			case "clip":
+				mc.Title2 = musicVideoTitle(pr)
 			case plexBasePhoto:
 				mc.Title2 = "All Photos"
 			case string(frontend.TypeSeason):
@@ -107,6 +110,77 @@ func (s *Server) sectionKindList(w http.ResponseWriter, r *http.Request, sec Sec
 			case string(frontend.TypeEpisode):
 				mc.Title2 = "All Episodes"
 			}
+		}
+	} else if sec.Mixed {
+		if sub == "unwatched" && q.Has("type") {
+			if _, err := strconv.ParseInt(q.Get("type"), 10, 32); err != nil {
+				writeHTTPError(w, http.StatusInternalServerError)
+				return
+			}
+		}
+		if tp := typeFromParam(q.Get("type")); tp != "" {
+			t = tp
+			mixedExplicitType = true
+		} else if sub == "allLeaves" {
+			t = frontend.TypeMovie
+		}
+		if t == "collection" {
+			s.sectionCollections(w, r, sec, "collections")
+			return
+		}
+		switch t {
+		case frontend.TypeMovie:
+			if mixedExplicitType {
+				mc.Title2 = "All Movies"
+			}
+			mc.ViewGroup = string(frontend.TypeMovie)
+		case frontend.TypeShow:
+			mc.Title2 = "All Shows"
+			mc.ViewGroup = string(frontend.TypeShow)
+		case frontend.TypeSeason:
+			mc.Title2 = "All Seasons"
+			mc.ViewGroup = string(frontend.TypeSeason)
+		case frontend.TypeEpisode:
+			mc.Title2 = "All Episodes"
+			mc.ViewGroup = string(frontend.TypeEpisode)
+		default:
+			if sub == "unwatched" && q.Has("type") {
+				mc.Title2 = "Unplayed"
+				mc.ViewGroup = string(frontend.TypeMovie)
+			}
+			mc.SetPage(0, 0)
+			s.write(w, r, mc)
+			return
+		}
+		if !mixedExplicitType {
+			mc.Mixed = model.Ptr(true)
+		}
+		if activity, ok := s.exp().(frontend.LibraryActivity); sub == "recentlyAdded" && !mixedExplicitType && ok {
+			offset, size := pr.pageOf(0)
+			fetchLimit := max(offset+max(size, 1)+1, 50)
+			latest, err := activity.LatestAdded(ctx, pr.User, plexDevice(pr), sec.IDString(), fetchLimit)
+			if err != nil {
+				s.writeErr(w, r, err)
+				return
+			}
+			allItems := make([]frontend.Title, 0, len(latest))
+			for _, li := range latest {
+				allItems = append(allItems, li.Title)
+			}
+			total := len(allItems)
+			start := min(max(offset, 0), total)
+			end := total
+			if size == 0 {
+				end = start
+			} else if size > 0 {
+				end = min(start+size, total)
+			}
+			mc.Title2 = "Recently Added"
+			mc.Metadata = s.renderKindSectionItems(ctx, pr, sec, sec.Type, sub, q, allItems[start:end])
+			mc.Size = len(mc.Metadata)
+			mc.SetPage(offset, total)
+			s.write(w, r, mc)
+			return
 		}
 	} else {
 		if sub == "unwatched" && q.Has("type") {
@@ -199,6 +273,16 @@ func (s *Server) sectionKindList(w http.ResponseWriter, r *http.Request, sec Sec
 			query.Types = []frontend.MediaType{pluginRequestedType}
 		}
 		query = sanitizePluginSectionQuery(sec, q, query)
+	} else if sec.Mixed {
+		if mixedExplicitType {
+			query.Types = []frontend.MediaType{t}
+			if t == frontend.TypeSeason || t == frontend.TypeEpisode {
+				query.Recursive = true
+			}
+		} else if sub == "allLeaves" {
+			query.Recursive = true
+			query.Types = []frontend.MediaType{frontend.TypeMovie, frontend.TypeEpisode}
+		}
 	} else if sec.Type == frontend.TypeShow && (t == frontend.TypeSeason || t == frontend.TypeEpisode) {
 		query.Recursive = true
 		query.Types = []frontend.MediaType{t}
@@ -282,6 +366,9 @@ func (s *Server) browseItemQuery(pr *Request, br browseRequest) (iq frontend.Ite
 
 // pluginSectionRequestedType defaults leaf routes to the section's playable type.
 func pluginSectionRequestedType(sec Section, sub, rawType string) frontend.MediaType {
+	if sec.Type == plexBaseArtist && (rawType == "12" || strings.EqualFold(rawType, "clip")) {
+		return "clip"
+	}
 	t := typeFromParam(rawType)
 	if t == "" && sub == "allLeaves" {
 		switch sec.Type {
@@ -406,12 +493,15 @@ func (s *Server) renderKindSectionItems(ctx context.Context, pr *Request, sec Se
 	}
 	storedOnly := sub != "search" && sub != "autocomplete" || t == frontend.TypeSeason || t == frontend.TypeEpisode
 	sqlAvailability, _ := s.catalog().(frontend.SQLAvailabilityCatalog)
+	vis := s.sectionVisibility(ctx, sec)
 	rendered := s.renderTitles(ctx, pr, items, renderOpts{
 		media:             true,
 		inSection:         true,
 		guids:             q.Get("includeGuids") == "1",
 		storedOnly:        storedOnly,
 		availabilityInSQL: sqlAvailability != nil && sqlAvailability.BrowseAvailabilityInSQL(),
+		vis:               &vis,
+		section:           &sec,
 	})
 	if sub == "unwatched" {
 		for i := range rendered {
@@ -667,47 +757,6 @@ func (s *Server) writeKindChildren(w http.ResponseWriter, r *http.Request, pr *R
 		mc.SetPage(lo, len(kids))
 	}
 	s.write(w, r, mc)
-}
-
-// pluginVideoExtras returns video-media children of a non-video plugin
-// container (e.g. concerts under a music artist) rendered as Plex clip Extras.
-func (s *Server) pluginVideoExtras(ctx context.Context, pr *Request, parent *frontend.Title) []model.Metadata {
-	if parent == nil || !parent.Key.IsPluginKey() {
-		return nil
-	}
-	base, ok := s.kindSectionBaseForTitle(ctx, parent)
-	if !ok || base != plexBaseArtist || parent.Type != frontend.TypeShow {
-		return nil
-	}
-	page, err := s.exp().Children(ctx, pr.User, plexDevice(pr), parent.Key, frontend.ItemQuery{Limit: 200})
-	if err != nil || len(page.Items) == 0 {
-		return nil
-	}
-	var videoKids []frontend.Title
-	for _, k := range page.Items {
-		if k.MediaClass == frontend.MediaClassVideo {
-			videoKids = append(videoKids, k)
-		}
-	}
-	if len(videoKids) == 0 {
-		return nil
-	}
-	rendered := s.renderTitles(ctx, pr, videoKids, renderOpts{media: true, inSection: true, storedOnly: true})
-	parentKeyStr := parent.Key.String()
-	for i := range rendered {
-		child := &videoKids[i]
-		rendered[i].Type = "clip"
-		subtype := strings.TrimSpace(string(child.MediaRole))
-		if subtype == "" {
-			subtype = "live"
-		}
-		rendered[i].Subtype = subtype
-		rendered[i].ParentRatingKey = parentKeyStr
-		rendered[i].ParentKey = "/library/metadata/" + parentKeyStr
-		rendered[i].ParentTitle = parent.Title
-		rendered[i].Extra = append(rendered[i].Extra, model.A("extraType", 12))
-	}
-	return rendered
 }
 
 // kindViewGroupForBase is the Plex viewGroup for a plugin section's child

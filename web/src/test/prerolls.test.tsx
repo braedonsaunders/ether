@@ -128,8 +128,8 @@ describe("pre-rolls console", () => {
 
   it("starts empty, requires a name, and reports a failed upload in plain words", async () => {
     const { fake } = await openPrerolls(false);
-    const empty = await screen.findByText("No pre-rolls yet", {}, WAIT);
-    fireEvent.click(within(empty.parentElement!).getByRole("button", { name: "Add pre-roll" }));
+    await screen.findByText("No pre-rolls yet", {}, WAIT);
+    fireEvent.click(screen.getByRole("button", { name: "Add pre-roll" }));
     const dialog = await screen.findByRole("dialog", {}, WAIT);
     const save = () =>
       fireEvent.click(within(dialog).getAllByRole("button", { name: "Add pre-roll" }).at(-1)!);

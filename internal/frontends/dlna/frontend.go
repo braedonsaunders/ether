@@ -129,8 +129,10 @@ func (i *instance) Handler() http.Handler {
 		i.router.ServeHTTP(w, r)
 	})
 }
+func (Frontend) ReservedPaths() []string { return []string{"/dlna"} }
+
 func (*instance) Listeners() []frontend.ListenerSpec {
-	return []frontend.ListenerSpec{{Shared: true, PathPrefix: "/dlna"}}
+	return frontend.SharedListenerSpecs(Frontend{}.ReservedPaths())
 }
 func (i *instance) Discovery() []frontend.Announcer { return []frontend.Announcer{i.ssdp} }
 func (i *instance) Status(context.Context) frontend.Status {

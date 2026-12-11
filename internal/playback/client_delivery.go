@@ -50,6 +50,25 @@ func (m *Manager) clientDeliveryBudget(s *session) int {
 	return 0
 }
 
+// ClientOpeningBudgetKbps uses the same viewer, device and address that
+// produced the accepted playback observations.
+func (m *Manager) ClientOpeningBudgetKbps(ps *core.PlaySession) int {
+	observer, ok := m.deps.Resolver.(interface {
+		ClientOpeningBudgetKbps(int64, core.ClientCaps) int
+	})
+	if !ok || ps == nil {
+		return 0
+	}
+	s := m.lookup(ps.ID)
+	if s == nil {
+		return 0
+	}
+	s.mu.Lock()
+	caps := s.caps
+	s.mu.Unlock()
+	return observer.ClientOpeningBudgetKbps(s.ident.userID, caps)
+}
+
 // AutomaticSourceMatchesPin checks a client-echoed Auto release before the
 // broker turns it into an exact source binding.
 func (m *Manager) AutomaticSourceMatchesPin(ctx context.Context, title *core.Title, user *core.User, caps core.ClientCaps, releaseID string) bool {
@@ -61,6 +80,18 @@ func (m *Manager) AutomaticSourceMatchesPin(ctx context.Context, title *core.Tit
 	if !m.ownerPinAllowsRequest(req, "") {
 		return true
 	}
+	if m.alwaysUsenet() {
+		reader, ok := m.deps.Resolver.(interface {
+			LookupRelease(string) (core.Release, bool)
+		})
+		if !ok {
+			return false
+		}
+		release, found := reader.LookupRelease(releaseID)
+		if !found || !m.sourceAllowedByAlwaysUsenet(release) {
+			return false
+		}
+	}
 	if id != "" {
 		if eligible {
 			return id == releaseID
@@ -71,13 +102,6 @@ func (m *Manager) AutomaticSourceMatchesPin(ctx context.Context, title *core.Tit
 	}
 	if !core.DiscNavigation(ctx) && m.mayHaveLocalFile(ctx, req) {
 		return false
-	}
-	if grabs, ok := m.deps.Resolver.(interface {
-		MappedArrGrab(context.Context, core.ResolveRequest) string
-	}); ok {
-		if id := grabs.MappedArrGrab(ctx, req); id != "" {
-			return id == releaseID
-		}
 	}
 	return true
 }

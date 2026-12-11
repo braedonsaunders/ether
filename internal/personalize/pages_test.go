@@ -366,6 +366,33 @@ func TestPageRowsBuiltForThePageAndScope(t *testing.T) {
 	if len(got) != 1 || got[0].id != row.ID+"@1" {
 		t.Fatalf("library limits = %+v", got)
 	}
+
+	for _, kind := range []string{KindTop10, KindDifferent, KindCrowd} {
+		t.Run(kind, func(t *testing.T) {
+			src, ok := h.e.sourceInfo(kind)
+			if !ok || !src.Split {
+				t.Fatalf("%s does not allow rows per library", kind)
+			}
+			modelRow := *trending
+			modelRow.kind = kind
+			row := prow(kind, core.PlacementAuto, 0)
+			row.Name = "Picks {library}"
+			row.Scope.PerLibrary = true
+			pl := h.e.compilePlan(t.Context(), rpage(core.PageHome, row), true, 1)
+			built := h.e.pageRows(t.Context(), pl, emptyModel(&modelRow), nil, &core.User{ID: 1}, "")
+			if len(built) != 2 || built[0].title != "Picks Movies" || built[1].title != "Picks TV Shows" {
+				t.Fatalf("split %s: %+v", kind, built)
+			}
+			for i, want := range []core.MediaType{core.TypeMovie, core.TypeShow} {
+				for _, item := range built[i].items {
+					if item.t.Type != want {
+						t.Fatalf("%s row contains %s, want %s", kind, item.t.Type, want)
+					}
+				}
+			}
+		})
+	}
+
 }
 
 func TestSuppressedEngineRowWhenThePageBuildsItsOwn(t *testing.T) {

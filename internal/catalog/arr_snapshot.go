@@ -24,6 +24,23 @@ CREATE INDEX arr_titles_key ON arr_titles(key);
 	store.RegisterDialect("arr_sync", 1, store.Postgres, migration)
 
 	registerArrDownloads()
+	registerArrLocalRoots()
+}
+
+// registerArrLocalRoots stores the Arr root folder -> Ether folder
+// mappings discovery worked out (0.4 native local files). An empty
+// ether_root means Ether could not see that Arr folder.
+func registerArrLocalRoots() {
+	const schema = `
+CREATE TABLE arr_local_roots (
+ connection_id TEXT NOT NULL, arr_root TEXT NOT NULL, ether_root TEXT NOT NULL DEFAULT '',
+ manual BIGINT NOT NULL DEFAULT 0, updated_at BIGINT NOT NULL DEFAULT 0,
+ PRIMARY KEY(connection_id,arr_root)
+);
+`
+	store.Register("arr_sync", 3, schema)
+	store.RegisterDialect("arr_sync", 3, store.Postgres, schema)
+	store.RegisterLocalTable("arr_local_roots")
 }
 
 // The raw snapshot remains the playback source. These projections are rebuilt

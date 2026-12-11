@@ -42,7 +42,7 @@ func (m *Manager) ReplaceLostOriginal(ctx context.Context, id, revision string, 
 		return nil, position, core.ErrVersionUnreadable
 	}
 
-	if !replaceable || m.deps.FetchNZB == nil {
+	if !replaceable || m.deps.FetchNZB == nil || m.alwaysUsenet() {
 		return nil, position, core.ErrVersionUnreadable
 	}
 	ctx, cancel := context.WithCancel(ctx)

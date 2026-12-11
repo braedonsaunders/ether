@@ -160,11 +160,9 @@ export async function testPluginSource(
 export function PluginSourceCards({
   classes,
   sectionTitle,
-  sectionDescription,
 }: {
   classes: SourceClass[];
   sectionTitle?: string;
-  sectionDescription?: string;
 }) {
   const { descriptors } = useRegistry<SourceKindMeta>("sourceKind");
   const pluginsQuery = useAsync(
@@ -236,16 +234,7 @@ export function PluginSourceCards({
 
   return (
     <>
-      <Section
-        title={sectionTitle ?? t("Plugin sources")}
-        description={
-          sectionDescription ??
-          t(
-            "Stream sources contributed by installed plugins. Results rank by your quality preferences alongside built-in sources.",
-          )
-        }
-        bodyClassName="space-y-3 p-4"
-      >
+      <Section title={sectionTitle ?? t("Plugin sources")} bodyClassName="space-y-3 p-4">
         <SortableList
           items={ordered}
           getId={(d) => d.id}

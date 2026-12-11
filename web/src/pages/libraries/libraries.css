@@ -237,43 +237,21 @@
   font-size: 0.8rem;
   overflow-wrap: anywhere;
 }
-.setup-steps {
-  display: flex;
-  flex-direction: column;
-  gap: 0.3rem;
-  list-style: none;
-  padding: 0;
-}
-.setup-step {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.5rem;
-  padding: 0.45rem 0.7rem;
-  border-radius: 0.5rem;
-  border: 1px solid transparent;
-  text-align: left;
-}
-.setup-step.is-active {
-  border-color: var(--color-border);
-  background: var(--color-surface-hover);
-}
-.setup-step small {
-  color: var(--color-fg-muted);
+/* Inside the library page, the shared page scroller owns the width and gutters. */
+.library-catalog > .catalog-query {
+  padding: 0.75rem 1.25rem;
+  border: 1px solid var(--color-border);
+  border-radius: 0.75rem;
 }
 
-/* A route change replaces the tab content immediately. Its indicator must
- * land on the matching tab at the same time. */
-.library-section-tabs [role="tab"][aria-selected="true"]::after {
-  position: absolute;
-  right: 0.5rem;
-  bottom: 0;
-  left: 0.5rem;
-  height: 2px;
-  border-radius: 1px;
-  background: var(--color-primary);
-  content: "";
+.library-catalog .catalog-toolbar {
+  margin-top: 0.75rem;
+  padding-inline: 0;
+  border: 0;
+  background: transparent;
 }
 
-.library-section-tabs [role="tab"] > [aria-hidden="true"] {
-  display: none;
+.library-catalog > .catalog-results,
+.library-catalog > .catalog-content > .catalog-results {
+  padding: 1rem 0 0;
 }

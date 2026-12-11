@@ -94,6 +94,13 @@ func (a *App) syncArrCatalogue(ctx context.Context, id string, row config.ArrInt
 			return nil, fmt.Errorf("%w: %w", errArrCatalogueSave, err)
 		}
 		if !current || complete {
+			if current && complete {
+				// The fresh snapshot is the evidence folder
+				// discovery checks known files against.
+				if _, derr := a.discoverArrLocalRoots(ctx, row); derr != nil && a.log != nil {
+					a.log.Warn("could not check the Arr folders yet", "connection", row.ID, "err", derr)
+				}
+			}
 			return nil, nil
 		}
 		if timedOut {

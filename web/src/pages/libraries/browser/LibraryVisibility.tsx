@@ -10,7 +10,7 @@ import { PluginBrowse } from "../PluginBrowse";
 import { librariesApi, type Library as PluginLibrary, type MediaKind } from "../api";
 import { Link } from "react-router-dom";
 import { CatalogBrowser } from "./Catalog";
-import { Button, Input, Select } from "@braedonsaunders/appkit-ui";
+import { Button, Input, Select, cn } from "@braedonsaunders/appkit-ui";
 import {
   CheckCircle2,
   Library,
@@ -114,12 +114,14 @@ const FIELDS: RuleField[] = [
   "votes",
   "popularity",
   "runtime",
+  "tag",
 ];
 
 function metaFor(field: RuleField): FieldMeta | undefined {
   const base = fieldMeta(field);
   if (!base) return undefined;
   if (field === "title") return { ...base, label: t("Specific titles") };
+  if (field === "tag") return base;
   const extra = [...base.ops, "unknown" as const, "known" as const];
   if (field === "keyword")
     return { ...base, kind: "facet", facet: "keyword", ops: extra, defaultOp: "in" };
@@ -466,8 +468,13 @@ export function RulesPanel({
               </p>
             </section>
           ) : null}
-          <div className="flex items-center gap-3 rounded-xl border border-border bg-surface p-5 text-lg font-semibold">
-            <Library className="shrink-0 text-primary" size={24} aria-hidden />
+          <div
+            className={cn(
+              "flex items-center rounded-xl border border-border bg-surface px-5 font-semibold",
+              libraryId ? "gap-2 py-4 text-sm text-fg" : "gap-3 py-5 text-lg",
+            )}
+          >
+            <Library className="shrink-0 text-primary" size={libraryId ? 18 : 24} aria-hidden />
             {preview.loading && !preview.data
               ? t("Loading titles…")
               : libraryId
@@ -614,7 +621,12 @@ export function RulesPanel({
               <Plus size={14} />
               {t("Add rule")}
             </Button>
-            <div className="space-y-1.5 rounded-xl border border-border bg-surface-alt px-3.5 py-3">
+            <div
+              className={cn(
+                "space-y-1.5 rounded-xl border border-border px-3.5 py-3",
+                libraryId ? "bg-surface" : "bg-surface-alt",
+              )}
+            >
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <span className="text-sm font-medium">{t("Titles not matched above")}</span>
                 <Segmented

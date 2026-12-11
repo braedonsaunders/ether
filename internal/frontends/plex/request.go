@@ -30,6 +30,7 @@ type Request struct {
 	Vendor          string // X-Plex-Device-Vendor
 	Language        string // X-Plex-Language
 
+	MixedNextUp  bool
 	Features     string // X-Plex-Features
 	ProfileName  string // X-Plex-Client-Profile-Name
 	ProfileExtra string // X-Plex-Client-Profile-Extra
@@ -65,6 +66,7 @@ type Request struct {
 	// VersionSlots for that title reads concrete search/probe state instead of
 	// falling back to cold placeholders.
 	playIntentVersionKey frontend.RatingKey
+	queueSourceFailed    bool // pre-roll preparation already found a source failure
 
 	// Capability is set when authentication used a stream grant or other
 	// session-scoped credential, not a user token. Only transcode
@@ -179,6 +181,7 @@ func parseRequest(r *http.Request, trusted []netip.Prefix, home []string) *Reque
 		Language:        requestLanguage(r),
 		RowLocale:       rowtext.Locale(plexParam(r, "X-Plex-Language"), plexParam(r, "X-Plex-Accept-Language"), r.Header.Get("Accept-Language")),
 
+		MixedNextUp:  frontend.MixedNextUp(r),
 		Features:     plexParam(r, "X-Plex-Features"),
 		ProfileExtra: plexParam(r, "X-Plex-Client-Profile-Extra"),
 		ProfileName:  profileParam(r, "X-Plex-Client-Profile-Name"),
@@ -209,6 +212,12 @@ func parseRequest(r *http.Request, trusted []netip.Prefix, home []string) *Reque
 		}
 	}
 	pr.Platform = profileParam(r, "X-Plex-Platform")
+	if pr.Platform == "" && !strings.HasPrefix(strings.ToLower(r.UserAgent()), "mozilla/") {
+		switch platform := nativePlatform(r.UserAgent()); platform {
+		case "iOS", "iPadOS", "tvOS", "macOS":
+			pr.Platform = platform
+		}
+	}
 	pr.Device = profileParam(r, "X-Plex-Device")
 	pr.excludeMedia = excludesListMedia(r)
 	pr.Format = model.XML

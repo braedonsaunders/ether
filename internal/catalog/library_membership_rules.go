@@ -100,38 +100,78 @@ func (c *Catalog) SetLibraryMembershipBus(bus clusterbus.Bus) {
 func (c *Catalog) reloadLibraryMembership(ctx context.Context, changedSource string) error {
 	c.libraryMembership.mu.Lock()
 	defer c.libraryMembership.mu.Unlock()
-	source, library := c.arrLibrarySQL()
 	sets := make(map[core.LibraryID]libraryMembers)
-	var args []any
-	if changedSource != "" {
-		library += " AND " + source + "=?"
-		args = append(args, changedSource)
-	}
-	rows, err := c.db.QueryContext(ctx, "SELECT l.id,"+source+",COALESCE(d.key,0),COALESCE(d.kind,'') FROM libraries l "+
-		"LEFT JOIN arr_downloaded_titles d ON d.source_id="+source+" AND (l.media_type='' OR l.media_type=d.kind) WHERE "+library, args...)
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var id core.LibraryID
-		var sourceID string
-		var key core.RatingKey
-		var kind core.MediaType
-		if err := rows.Scan(&id, &sourceID, &key, &kind); err != nil {
+	if changedSource == "" || !core.IsLocalCatalogueSource(changedSource) {
+		source, library := c.arrLibrarySQL()
+		var args []any
+		if changedSource != "" {
+			library += " AND " + source + "=?"
+			args = append(args, changedSource)
+		}
+		rows, err := c.db.QueryContext(ctx, "SELECT l.id,"+source+",COALESCE(d.key,0),COALESCE(d.kind,'') FROM libraries l "+
+			"LEFT JOIN arr_downloaded_titles d ON d.source_id="+source+" AND (l.media_type='' OR l.media_type=d.kind) WHERE "+library, args...)
+		if err != nil {
 			return err
 		}
-		set, ok := sets[id]
-		if !ok {
-			set = libraryMembers{source: sourceID, keys: make(map[core.RatingKey]core.MediaType)}
-			sets[id] = set
+		defer rows.Close()
+		for rows.Next() {
+			var id core.LibraryID
+			var sourceID string
+			var key core.RatingKey
+			var kind core.MediaType
+			if err := rows.Scan(&id, &sourceID, &key, &kind); err != nil {
+				return err
+			}
+			set, ok := sets[id]
+			if !ok {
+				set = libraryMembers{source: sourceID, keys: make(map[core.RatingKey]core.MediaType)}
+				sets[id] = set
+			}
+			if key != 0 {
+				set.keys[key] = kind
+			}
 		}
-		if key != 0 {
-			set.keys[key] = kind
+		if err := rows.Err(); err != nil {
+			return err
 		}
 	}
-	if err := rows.Err(); err != nil {
-		return err
+	if changedSource == "" || core.IsLocalCatalogueSource(changedSource) {
+		localWhere := "l.deleted=0 AND l.source='local-folders'"
+		var localArgs []any
+		if libID, ok := parseLocalLibrarySource(changedSource); ok {
+			localWhere += " AND l.id=?"
+			localArgs = append(localArgs, libID)
+			changedSource = core.LocalCatalogueSource(core.LibraryID(libID))
+		}
+		localRows, err := c.db.QueryContext(ctx,
+			"SELECT l.id, COALESCE(lcm.key,0) FROM libraries l LEFT JOIN libraries_catalogue_members lcm ON lcm.source_id=('local:' || CAST(l.id AS TEXT)) WHERE "+localWhere,
+			localArgs...)
+		if err != nil {
+			return err
+		}
+		defer localRows.Close()
+		for localRows.Next() {
+			var id core.LibraryID
+			var key core.RatingKey
+			if err := localRows.Scan(&id, &key); err != nil {
+				return err
+			}
+			sourceID := core.LocalCatalogueSource(id)
+			set, ok := sets[id]
+			if !ok {
+				set = libraryMembers{source: sourceID, keys: make(map[core.RatingKey]core.MediaType)}
+				sets[id] = set
+			}
+			switch key.Kind() {
+			case core.KindMovie:
+				set.keys[key] = core.TypeMovie
+			case core.KindShow:
+				set.keys[key] = core.TypeShow
+			}
+		}
+		if err := localRows.Err(); err != nil {
+			return err
+		}
 	}
 	if old := c.libraryMembership.snapshot.Load(); changedSource != "" && old != nil {
 		for id, set := range *old {
@@ -149,12 +189,16 @@ func (c *Catalog) bindLibraryMembership(id core.LibraryID, op string) (string, [
 	source, library := c.arrLibrarySQL()
 	// The download table is the SQL membership cache, updated in the same
 	// transaction as the Arr snapshot. Its covering index bounds each probe.
-	member := "EXISTS (SELECT 1 FROM arr_downloaded_titles d WHERE d.source_id=" + source +
+	arrMember := "EXISTS (SELECT 1 FROM arr_downloaded_titles d WHERE d.source_id=" + source +
 		" AND d.kind=t.type AND d.key=t.key AND (l.media_type='' OR l.media_type=d.kind) LIMIT 1 OFFSET 0)"
+	localSourceKey := core.CatalogueSourceStorageKey(core.LocalCatalogueSource(id))
+	localMember := "EXISTS (SELECT 1 FROM libraries_catalogue_members lcm WHERE lcm.source_id=? AND lcm.key=t.key AND (l.media_type='' OR l.media_type=t.type) LIMIT 1 OFFSET 0)"
 	if op == "isNot" {
-		member = "NOT " + member
+		arrMember = "NOT " + arrMember
+		localMember = "NOT " + localMember
 	}
-	return "EXISTS (SELECT 1 FROM libraries l WHERE l.id=? AND " + library + " AND " + member + ")", []any{id}, func(t *core.Title) bool {
+	sqlCond := "EXISTS (SELECT 1 FROM libraries l WHERE l.id=? AND ((" + library + " AND " + arrMember + ") OR (l.deleted=0 AND l.source='local-folders' AND " + localMember + ")))"
+	return sqlCond, []any{id, localSourceKey}, func(t *core.Title) bool {
 		sets := c.libraryMembership.snapshot.Load()
 		if sets == nil || t == nil {
 			return false

@@ -46,6 +46,22 @@ func TestContinueAdvancesAndPreservesRecency(t *testing.T) {
 	}
 }
 
+func TestContinueIncludesPausedRewatch(t *testing.T) {
+	key := core.MovieKey(42)
+	status := core.WatchStatus{Key: key, ViewCount: 1, ViewOffset: 20 * time.Minute, Duration: time.Hour}
+	c := Continue{
+		State: continueState{statuses: []core.WatchStatus{status}},
+		GetTitles: func(context.Context, []core.RatingKey) []core.Title {
+			return []core.Title{{Key: key, Type: core.TypeMovie}}
+		},
+		Visible: func(context.Context, *core.User, *core.Title) bool { return true },
+	}
+	titles, watch := c.InProgress(context.Background(), &core.User{ID: 1}, core.TypeMovie, 1)
+	if len(titles) != 1 || titles[0].Key != key || watch[key] != status {
+		t.Fatalf("rewatch did not resume: %+v %+v", titles, watch)
+	}
+}
+
 func TestContinueFiltersBeforeDedupeAndLimit(t *testing.T) {
 	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	hidden := core.EpisodeKey(42, 1, 1)

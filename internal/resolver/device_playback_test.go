@@ -219,10 +219,12 @@ func TestDevicePlaybackPreferenceSeparatesDeviceLimitsFromQualityRules(t *testin
 
 func TestAutoDevicePlaybackPrefersCompatibleAudio(t *testing.T) {
 	for _, tc := range []struct {
-		name, mode, want                string
-		probed, noVideoEncoder, badCopy bool
+		name, mode, want                                        string
+		probed, noVideoEncoder, badCopy, mobilePlay, equalVideo bool
 	}{
 		{name: "default", want: "copy"},
+		{name: "mobile foreground ties on video quality", mode: "prefer", want: "copy", mobilePlay: true, equalVideo: true},
+		{name: "mobile foreground keeps higher quality", mode: "prefer", want: "convert", mobilePlay: true},
 		{name: "off", mode: "off", want: "convert"},
 		{name: "strong uses probed tracks", mode: "strong", want: "copy", probed: true},
 		{name: "only", mode: "only", want: "copy"},
@@ -240,6 +242,10 @@ func TestAutoDevicePlaybackPrefersCompatibleAudio(t *testing.T) {
 			releases := []core.Release{
 				rel("convert", "The.Signal.1999.1080p.BluRay.H264.DTS.5.1-GRP", 8000),
 				rel("copy", "The.Signal.1999.1080p.WEB-DL.H264.AAC.5.1-GRP", 4000),
+			}
+			if tc.equalVideo {
+				releases[1].Name = "The.Signal.1999.1080p.BluRay.H264.AAC.5.1-GRP"
+				releases[1].Size = releases[0].Size - 200<<20
 			}
 			health := fakeHealth{}
 			if tc.badCopy {
@@ -263,7 +269,12 @@ func TestAutoDevicePlaybackPrefersCompatibleAudio(t *testing.T) {
 			}
 			caps := core.ClientCaps{MaxHeight: 1080, VideoCodecs: []string{"h264"}, AudioCodecs: []string{"aac"}}
 			req := core.ResolveRequest{Title: matrixTitle(), Client: caps, User: &core.User{AudioLanguages: []string{"en"}}}
-			res, err := s.Resolve(t.Context(), req)
+			ctx := t.Context()
+			if tc.mobilePlay {
+				req.Client.Protocol, req.Client.Product, req.Client.Platform = "jellyfin", "Findroid", "Android"
+				ctx = core.WithExplicitPlay(ctx)
+			}
+			res, err := s.Resolve(ctx, req)
 			if err != nil || res.Release.ID != tc.want {
 				t.Fatalf("Resolve = %+v, %v; want %s", res, err, tc.want)
 			}

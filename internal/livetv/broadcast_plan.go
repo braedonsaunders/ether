@@ -3,6 +3,7 @@ package livetv
 import (
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"log/slog"
 	"sync"
@@ -13,9 +14,10 @@ import (
 )
 
 type programmeSourceState struct {
-	excluded map[core.RatingKey][]string
-	key      core.RatingKey
-	release  string
+	excluded      map[core.RatingKey][]string
+	recoveryTried map[core.RatingKey]bool
+	key           core.RatingKey
+	release       string
 }
 
 // scheduleBroadcastPlanner snapshots the channel recipe and owns bounded
@@ -220,13 +222,20 @@ func (p *scheduleBroadcastPlanner) programme(programme Programme, plannedAt ...t
 	}
 	plan := broadcastPlan{blockID: programme.BlockID, mediaKey: programme.Item.Key, sourceOffset: programme.sourceOffset, interstitial: isInterstitial, liveMoment: liveMoment, fallback: programme.graphicsFallback, element: element, policy: programme.policyTag, programme: programme.Item.Key != 0, id: broadcastProgrammeID(programme), start: programme.Start, end: programme.End}
 	if plan.programme {
-		plan.failed = func(error) time.Time {
+		plan.failed = func(err error) time.Time {
 			retry := p.s.o.Now().Add(15 * time.Second)
 			p.sourceMu.Lock()
-			if state := p.sources[plan.id]; state != nil && state.release != "" {
-				state.excluded[state.key] = append(state.excluded[state.key], state.release)
-				state.release = ""
-				retry = p.s.o.Now().Add(100 * time.Millisecond)
+			if state := p.sources[plan.id]; state != nil {
+				if state.release != "" {
+					state.excluded[state.key] = append(state.excluded[state.key], state.release)
+					state.release = ""
+					retry = p.s.o.Now().Add(100 * time.Millisecond)
+				} else if !errors.Is(err, core.ErrStreamLimit) && !errors.Is(err, context.Canceled) {
+					if state.recoveryTried == nil {
+						state.recoveryTried = make(map[core.RatingKey]bool)
+					}
+					retry = p.s.o.Now().Add(time.Second)
+				}
 			}
 			p.sourceMu.Unlock()
 			return retry

@@ -1688,6 +1688,19 @@ func (b *broadcast) step(now time.Time) bool {
 		}
 		b.burstReady = true
 	}
+	if frame.Video == nil && !introActive && current.programme {
+		if provider, ok := b.planner.(interface{ canShowReconnect(time.Duration) bool }); ok && !provider.canShowReconnect(b.segment) {
+			if b.tick == 0 && b.lastFrame.Video == nil {
+				return false
+			}
+			frame.SetVideoFrom(b.lastFrame)
+			frame.PolicyTags = b.lastFrame.PolicyTags
+			if frame.Video == nil {
+				frame.Video = b.black
+			}
+			mode = "hold"
+		}
+	}
 	if frame.Video == nil {
 		// Give an already cached welcome a bounded chance to decode its first
 		// picture. If it misses the hold window, fall through to the signal

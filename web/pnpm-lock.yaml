@@ -14,8 +14,8 @@ importers:
   .:
     dependencies:
       '@braedonsaunders/appkit-ai':
-        specifier: ^3.0.0
-        version: 3.0.0(@braedonsaunders/appkit-ui@0.4.2(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(tailwindcss@4.3.5))(lucide-react@1.81.0(@types/react@19.3.3)(react@19.3.1))(react-dom@19.3.1(react@19.3.1))(react-markdown@10.1.0(@types/react@19.3.3)(react@19.3.1))(react@19.3.1)(remark-gfm@4.0.1)
+        specifier: ^3.0.1
+        version: 3.0.1(@braedonsaunders/appkit-ui@0.4.2(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(tailwindcss@4.3.5))(lucide-react@1.81.0(@types/react@19.3.3)(react@19.3.1))(react-dom@19.3.1(react@19.3.1))(react-markdown@10.1.0(@types/react@19.3.3)(react@19.3.1))(react@19.3.1)(remark-gfm@4.0.1)
       '@braedonsaunders/appkit-dashboard':
         specifier: ^4.0.0
         version: 4.0.0(@braedonsaunders/appkit-ui@0.4.2(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(tailwindcss@4.3.5))(lucide-react@1.81.0(@types/react@19.3.3)(react@19.3.1))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
@@ -131,6 +131,9 @@ importers:
       prettier:
         specifier: 3.10.1
         version: 3.10.1
+      qrcode-generator:
+        specifier: 1.4.4
+        version: 1.4.4
       tailwindcss:
         specifier: ^4.3.5
         version: 4.3.5
@@ -226,11 +229,11 @@ packages:
     resolution: {integrity: sha512-NpugTzbKgGrNe45Ui32cN8vCFFMxVtP/9rtfwv0nP5FRDAjvYBxJcLVpYA9mr1jxP6cnIT7x9LUzuDTbWYYNRA==}
     engines: {node: '>=6.9.0'}
 
-  '@braedonsaunders/appkit-ai@3.0.0':
-    resolution: {integrity: sha512-1YqBHrJgbXD8aKH/yb5n0+W7YydZFDsRTn2DTeniQdPq735hWY20mHLu82zoyhC+RP9Fe5jvLc4EjOyWEocw4Q==}
+  '@braedonsaunders/appkit-ai@3.0.1':
+    resolution: {integrity: sha512-bCaucC0A1JOPBGv63yFC2uhal2+FUATq0m0QGZmbnhE7k8u5mF7CnLQJO6fNSql8ZQW8SEgEqQXxwexOEZ17qg==}
     engines: {node: '>=22'}
     peerDependencies:
-      '@braedonsaunders/appkit-ui': ^0.4.0
+      '@braedonsaunders/appkit-ui': ^0.4.2
       lucide-react: ^1.24.0
       react: ^19.0.0
       react-dom: ^19.0.0
@@ -1427,6 +1430,9 @@ packages:
     resolution: {integrity: sha512-vYt7UD1U9Wg6138shLtLOvdAu+8DsC/ilFtEVHcH+wydcSpNE20AfSOduf6MkRFahL5FY7X1oU7nKVZFtfq8Fg==}
     engines: {node: '>=6'}
 
+  qrcode-generator@1.4.4:
+    resolution: {integrity: sha512-HM7yY8O2ilqhmULxGMpcHSF1EhJJ9yBj8gvDEuZ6M+KGJ0YY2hKpnXvRD+hZPLrDVck3ExIGhmPtSdcjC+guuw==}
+
   react-dom@19.3.1:
     resolution: {integrity: sha512-Y0bARz53lhEC1NMCASs0/j+faB/zqt3R8hpvg1e8+61ZVJ4UL0UdC4cBbXfZMcIuhrfgeILTLe+ZeBCavQPtKQ==}
     peerDependencies:
@@ -1815,7 +1821,7 @@ snapshots:
 
   '@babel/runtime@7.29.10': {}
 
-  '@braedonsaunders/appkit-ai@3.0.0(@braedonsaunders/appkit-ui@0.4.2(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(tailwindcss@4.3.5))(lucide-react@1.81.0(@types/react@19.3.3)(react@19.3.1))(react-dom@19.3.1(react@19.3.1))(react-markdown@10.1.0(@types/react@19.3.3)(react@19.3.1))(react@19.3.1)(remark-gfm@4.0.1)':
+  '@braedonsaunders/appkit-ai@3.0.1(@braedonsaunders/appkit-ui@0.4.2(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(tailwindcss@4.3.5))(lucide-react@1.81.0(@types/react@19.3.3)(react@19.3.1))(react-dom@19.3.1(react@19.3.1))(react-markdown@10.1.0(@types/react@19.3.3)(react@19.3.1))(react@19.3.1)(remark-gfm@4.0.1)':
     dependencies:
       '@ai-sdk/anthropic': 3.0.138(zod@4.6.7)
       '@ai-sdk/google': 3.0.141(zod@4.6.7)
@@ -3053,6 +3059,8 @@ snapshots:
   property-information@7.2.0: {}
 
   punycode@2.3.1: {}
+
+  qrcode-generator@1.4.4: {}
 
   react-dom@19.3.1(react@19.3.1):
     dependencies:

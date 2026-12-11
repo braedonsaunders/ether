@@ -20,4 +20,6 @@ const (
 type KeyframePoint struct {
 	Offset int64         `json:"offset"`
 	Time   time.Duration `json:"time"`
+	// SampleSize is available for exact MP4 sync samples, in bytes.
+	SampleSize uint32 `json:"sampleSize,omitempty"`
 }

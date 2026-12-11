@@ -37,10 +37,10 @@ func (b *Broker) SwitchVersion(ctx context.Context, a frontend.SessionAccess, se
 	if err != nil {
 		return frontend.PlayPlan{}, err
 	}
-	if s.live || s.restored || s.public.Item == 0 || (s.public.Item.IsPluginKey() && b.deps.KindSource == nil) {
+	if s.live || s.restored || s.public.Item == 0 || (b.isKindKey(s.public.Item) && b.deps.KindSource == nil) {
 		return frontend.PlayPlan{}, core.ErrNotAvailable
 	}
-	isPlugin := s.public.Item.IsPluginKey()
+	isPlugin := b.isKindKey(s.public.Item)
 	unlock, err := b.gates.Acquire(ctx, ownerGateKey(s.public.ViewerID, s.clientID))
 	if err != nil {
 		return frontend.PlayPlan{}, err
@@ -124,7 +124,11 @@ func (b *Broker) SwitchVersion(ctx context.Context, a frontend.SessionAccess, se
 	}
 	selector := targetSelector
 	offered := b.shownVersionOffer(s.public.Protocol, viewer.ID, s.public.Device.ID, normalizeVersionHandle(versionHandle))
-	offered = versionDeliveryFacts(chosen, offered)
+	// A recorded cold slot names discovery. Keep its flight keyed to the
+	// slot even if a subsequent menu now has a concrete release for it.
+	if offered.ID == "" || offered.Release.ID != "" || !core.IsExplicitVersionSlotSelector(selector) {
+		offered = versionDeliveryFacts(chosen, offered)
+	}
 	isAuto := core.IsAutoVersionSelector(selector)
 	exact := !isAuto
 	targetSelector = core.ExactVersionRelease(selector, offered)
@@ -154,7 +158,7 @@ func (b *Broker) SwitchVersion(ctx context.Context, a frontend.SessionAccess, se
 		},
 	}
 	if !core.IsAutoVersionSelector(targetSelector) {
-		if _, err := b.checkVersionDelivery(planReq, offered, s.clientCap); err != nil {
+		if _, err := b.checkReplacementVersionDelivery(planReq, offered, s.clientCap, sessionID); err != nil {
 			return frontend.PlayPlan{}, err
 		}
 	}
@@ -220,21 +224,15 @@ func (b *Broker) SwitchVersion(ctx context.Context, a frontend.SessionAccess, se
 		if exact {
 			ctx = core.WithExplicitPlay(ctx)
 			openCtx = b.exactVersionContext(ctx, s.public.Item, targetSelector, offered)
+			if slot := pickedSlotFor(targetSelector, chosen, offered); slot != "" {
+				openCtx = core.WithPickedVersionSlot(openCtx, targetSelector, slot)
+			}
 		}
 		if exact && chosen != nil && chosen.Availability == core.VersionUnavailable && chosen.Release.Protocol != core.ProtocolTorrent &&
 			(chosen.Release.ID == targetSelector || chosen.ID == targetSelector) {
 			err = &core.PickedVersionError{}
 		} else {
 			ps, err = open(openCtx, targetSelector)
-		}
-		// A copy still preparing is not a failed copy; its flight continues
-		// for the retry.
-		if exact && err != nil && !errors.Is(err, core.ErrPrepareSlow) {
-			offered = b.listedVersionOffer(s.public.Item, targetSelector, offered)
-			ps, err = core.RetryVersionCopy(ctx, offered, "", err, open)
-			if err == nil && ps != nil {
-				targetSelector = ps.Resolution.Release.ID
-			}
 		}
 	}
 	if err != nil {
@@ -257,19 +255,19 @@ func (b *Broker) SwitchVersion(ctx context.Context, a frontend.SessionAccess, se
 	if ps == nil {
 		return frontend.PlayPlan{}, core.ErrVersionUnavailable
 	}
-	if exact && (ps.Resolution == nil || !ps.Resolution.MatchesVersion(targetSelector)) {
+	if exact && !ps.Resolution.MatchesVersion(targetSelector) {
 		if !existed || previous == nil || previous.ID != ps.ID {
 			if ps.ID != s.playID {
 				b.deps.Playback.Stop(ps.ID)
 			}
 		}
-		return frontend.PlayPlan{}, core.ErrVersionUnavailable
+		return frontend.PlayPlan{}, &core.PickedVersionError{}
 	}
 
 	sameSource := ps.ID == s.playID
 	existed = existed && previous != nil && previous.ID == ps.ID
 	if !sameSource {
-		b.acquirePlanSource(ps.ID, !existed)
+		b.acquirePlanSource(ps.ID, !existed || ps.PreparedOnly)
 	}
 	committed := false
 	pinned := false
@@ -389,7 +387,7 @@ func (b *Broker) SwitchVersion(ctx context.Context, a frontend.SessionAccess, se
 		return frontend.PlayPlan{
 			DeliveryUnchanged: true,
 			ID:                sessionID, Media: publicMedia(current.Info), Decision: s.decision, ETag: etag,
-			VersionHandle: normHandle, ReleaseID: relID, ReleaseName: frontend.ReleaseDisplayName(current.Resolution.Release),
+			VersionHandle: normHandle, ReleaseID: relID, ReleaseName: frontend.PlayingReleaseName(current), SourceOrigin: frontend.PlayingSourceOrigin(current),
 			AutoSelectionReason: autoReason,
 		}, nil
 	}
@@ -407,21 +405,24 @@ func (b *Broker) SwitchVersion(ctx context.Context, a frontend.SessionAccess, se
 		}
 	}
 
-	var releaseName string
-	if ps.Resolution != nil {
-		releaseName = frontend.ReleaseDisplayName(ps.Resolution.Release)
-	}
-
 	if !sameSource {
-		if scoped, ok := b.deps.Playback.(core.SurfaceScopedPlayback); !ok || !scoped.MarkSurfaceOpened(ps.ID) {
-			return frontend.PlayPlan{}, core.ErrNotAvailable
+		if capacity, ok := b.deps.Playback.(interface {
+			ReserveVersionSwitch(context.Context, string, string) (func(), error)
+		}); ok {
+			release, err := capacity.ReserveVersionSwitch(ctx, ps.ID, s.playID)
+			if err != nil {
+				return frontend.PlayPlan{}, err
+			}
+			defer release()
 		}
 	}
-
 	if err := b.retireVersionDelivery(ctx, s); err != nil {
 		return frontend.PlayPlan{}, err
 	}
 	if !sameSource {
+		if scoped, ok := b.deps.Playback.(core.SurfaceScopedPlayback); !ok || !scoped.MarkSurfaceOpened(ps.ID) {
+			return frontend.PlayPlan{}, core.ErrNotAvailable
+		}
 		if binding, ok := b.deps.Playback.(interface {
 			BindClientSession(context.Context, string, string) error
 		}); ok {
@@ -537,7 +538,8 @@ func (b *Broker) SwitchVersion(ctx context.Context, a frontend.SessionAccess, se
 		ETag:                  etag,
 		VersionHandle:         normHandle,
 		ReleaseID:             relID,
-		ReleaseName:           releaseName,
+		ReleaseName:           frontend.PlayingReleaseName(ps),
+		SourceOrigin:          frontend.PlayingSourceOrigin(ps),
 		OriginalOverClientCap: originalChoice,
 	}, nil
 }
@@ -674,7 +676,8 @@ func admittedAutoReason(res *core.Resolution) core.AutoSelectionReason {
 func exactVersionOpenError(err error) error {
 	switch {
 	case errors.Is(err, core.ErrVersionUnavailable), errors.Is(err, core.ErrPreparing), errors.Is(err, core.ErrPrepareSlow),
-		errors.Is(err, core.ErrDownloadQueued), errors.Is(err, core.ErrDownloadRefused), errors.Is(err, core.ErrDownloadLimit):
+		errors.Is(err, core.ErrDownloadQueued), errors.Is(err, core.ErrDownloadRefused), errors.Is(err, core.ErrDownloadLimit),
+		errors.Is(err, core.ErrReleaseIdentity):
 		return err
 	case errors.Is(err, core.ErrNotCached):
 		return &core.PickedVersionError{Uncached: true}

@@ -34,7 +34,7 @@ func addMatrixConsoleCoverage(c *Client, availabilityMonitor bool) {
 			}
 		},
 	}
-	for _, path := range []string{"/me", "/me/apps", "/me/devices", "/me/favorite-episode-alert", "/me/favorites-mirror", "/me/identities", "/me/trakt"} {
+	for _, path := range []string{"/me", "/me/apps", "/me/devices", "/me/favorite-episode-alert", "/me/favorites-mirror", "/me/identities", "/me/owner-contact", "/me/trakt"} {
 		c.Steps = append(c.Steps, Step{Name: "GET " + path, Class: classConsole, Path: path, Headers: func(h http.Header, vars map[string]string) {
 			h.Del("X-Ether-Admin-Token")
 			h.Set("Authorization", "Bearer "+vars["token"])

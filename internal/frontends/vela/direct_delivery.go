@@ -10,6 +10,7 @@ import (
 
 const (
 	directBufferingWindow = 15 * time.Second
+	directStartupWindow   = 4 * time.Second
 	directDeliveryGap     = 5 * time.Second
 	directStallWindow     = 2 * time.Minute
 )
@@ -76,6 +77,22 @@ func (d *directDeliveryWindow) add(start, end time.Time, bytes int64) {
 
 func (d *directDeliveryWindow) repeatedlyStalled(now time.Time) bool {
 	return !d.buffering.IsZero() && !d.stalls[0].IsZero() && now.Sub(d.stalls[0]) <= directStallWindow
+}
+
+// An initial file can be decodable but arrive too slowly to keep the player
+// fed. Require both buffering and measured throughput before handing it off
+// ahead of the normal stall window.
+func (d *directDeliveryWindow) startupRate(now time.Time) float64 {
+	if d.buffering.IsZero() || (now.Sub(d.buffering) < directStartupWindow && now.Sub(d.stalls[1]) > directStallWindow) {
+		return 0
+	}
+	if d.clientBps > 0 && now.Sub(d.clientAt) <= directDeliveryGap {
+		return d.clientBps
+	}
+	if span := d.last.Sub(d.first); d.samples >= 3 && now.Sub(d.last) <= directDeliveryGap && span >= directStartupWindow {
+		return float64(d.bytes) * 8 / span.Seconds()
+	}
+	return 0
 }
 
 func (d *directDeliveryWindow) starved(now time.Time, mediaBps float64) bool {
@@ -159,11 +176,16 @@ func (i *instance) adaptDirectPlayback(w http.ResponseWriter, r *http.Request, v
 	if d.clientBps > 0 && now.Sub(d.clientAt) <= directBufferingWindow {
 		budget = min(budget, d.clientBps*0.8)
 	}
+	startupRate := d.startupRate(now)
+	early := s.source == 1 && s.seek == 1 && startupRate > 0 && startupRate < 0.65*mediaBps
+	if early {
+		budget = min(budget, startupRate*0.8)
+	}
 	if s.client.Features.AdaptiveHLS {
-		if !playerFailed && !d.starved(now, mediaBps) {
+		if !playerFailed && !early && !d.starved(now, mediaBps) {
 			return false, true
 		}
-	} else if !d.repeatedlyStalled(now) {
+	} else if !playerFailed && !early && !d.repeatedlyStalled(now) {
 		return false, true
 	}
 	path := s.handoffPath(budget)

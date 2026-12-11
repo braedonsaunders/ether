@@ -77,7 +77,7 @@ func (m *Manager) noteStreamRefusal(ctx context.Context, user *core.User, key co
 		}
 	}
 	m.ReportPlaybackFailure(ctx, user, key, title, caps, err)
-	m.publishPlaybackAttempt(user, key, title, caps, started, m.now(), OwnerError(err), "refusal")
+	m.publishPlaybackAttempt(ctx, user, key, title, caps, started, m.now(), OwnerError(err), "refusal")
 }
 
 // ReportPlaybackFailure publishes a terminal failure that has no source session.
@@ -90,30 +90,30 @@ func (m *Manager) ReportPlaybackFailure(ctx context.Context, user *core.User, ke
 			title, _ = lookup.StoredTitle(ctx, key)
 		}
 	}
-	m.deps.Events.PublishPlaybackAttemptFailure(ctx, "admission", user, key, title, caps, err, OwnerError(err))
+	m.deps.Events.PublishPlaybackAttemptFailure(ctx, "admission", user, key, title, caps, err, OwnerError(err), time.Time{})
 }
 
 // NotePlaybackAttempt records a frontend refusal before a source session exists.
 func (m *Manager) NotePlaybackAttempt(user *core.User, title *core.Title, caps core.ClientCaps, started time.Time, err error) {
 	if title != nil {
-		m.notePlaybackAttempt(user, title.Key, title, caps, started, m.now(), err)
+		m.notePlaybackAttempt(context.Background(), user, title.Key, title, caps, started, m.now(), err)
 	}
 }
 
 // NoteRefusedAttempt records an admission refusal before a session exists.
-func (m *Manager) NoteRefusedAttempt(user *core.User, title *core.Title, caps core.ClientCaps, started time.Time, reason string) {
+func (m *Manager) NoteRefusedAttempt(ctx context.Context, user *core.User, title *core.Title, caps core.ClientCaps, started time.Time, reason string) {
 	if title != nil && reason != "" {
-		m.publishPlaybackAttempt(user, title.Key, title, caps, started, m.now(), OwnerError(errors.New(reason)), "refusal")
+		m.publishPlaybackAttempt(ctx, user, title.Key, title, caps, started, m.now(), OwnerError(errors.New(reason)), "refusal")
 	}
 }
 
-func (m *Manager) notePlaybackAttempt(user *core.User, key core.RatingKey, title *core.Title, caps core.ClientCaps, started, ended time.Time, err error) {
+func (m *Manager) notePlaybackAttempt(ctx context.Context, user *core.User, key core.RatingKey, title *core.Title, caps core.ClientCaps, started, ended time.Time, err error) {
 	if err != nil {
-		m.publishPlaybackAttempt(user, key, title, caps, started, ended, OwnerError(err), "attempt")
+		m.publishPlaybackAttempt(ctx, user, key, title, caps, started, ended, OwnerError(err), "attempt")
 	}
 }
 
-func (m *Manager) publishPlaybackAttempt(user *core.User, key core.RatingKey, title *core.Title, caps core.ClientCaps, started, ended time.Time, reason, kind string) {
+func (m *Manager) publishPlaybackAttempt(ctx context.Context, user *core.User, key core.RatingKey, title *core.Title, caps core.ClientCaps, started, ended time.Time, reason, kind string) {
 	if user == nil || caps.NoPlaybackTelemetry || started.IsZero() {
 		return
 	}
@@ -126,6 +126,11 @@ func (m *Manager) publishPlaybackAttempt(user *core.User, key core.RatingKey, ti
 	if title != nil {
 		p.TitleName = displayTitle(title)
 	}
+	if trace := core.PlaybackRequestTrace(ctx); trace != "" {
+		m.recordTimelineByID(p.ID, TimelineEvent{
+			At: started, Kind: "started", Level: "info", Message: "Playback requested", Detail: trace,
+		})
+	}
 	m.publishEvent(Event{Kind: kind, At: ended, Session: p, Error: reason})
 }
 
@@ -133,6 +138,7 @@ func (f *flight) noteAttempt(ctx context.Context, caps core.ClientCaps, play boo
 	f.canceledAt = time.Time{}
 	if play && !caps.NoPlaybackTelemetry && !core.IsBackgroundAnalysis(ctx) && !core.IsPlaybackProbe(ctx) && f.attemptAt.IsZero() {
 		f.attemptAt = at
+		f.attemptTrace = core.PlaybackRequestTrace(ctx)
 	}
 }
 

@@ -1504,6 +1504,7 @@ func (s *Service) Acquire(ctx context.Context, rel core.Release) ([]byte, error)
 		return queuedPayload, queuedErr
 	}
 	var checks cacheCheckErrors
+	var failedAccounts []acquisitionFailure
 	addDeferred := false
 	phase = time.Now()
 	ordered, held := s.markedFirst(ctx, entries, rel)
@@ -1553,10 +1554,11 @@ func (s *Service) Acquire(ctx context.Context, rel core.Release) ([]byte, error)
 			s.emitQuotaExhausted(e.config(), "active_downloads", 1, 1)
 			checks.add(fmt.Errorf("%s: %w", displayName(e.config()), err))
 		case errors.Is(err, core.ErrWrongContent), errors.Is(err, core.ErrReleaseRejected):
-			s.emitDebridFailed(e, rel, hash, err)
+			s.emitDebridFailed(e, rel, hash, err, false)
 			return nil, err // release-level outcome; another account cannot fix it
 		default:
 			checks.add(fmt.Errorf("%s: %w", displayName(e.config()), err))
+			failedAccounts = append(failedAccounts, acquisitionFailure{e, err})
 		}
 	}
 	if addDeferred && len(checks.unanswered) == 0 {
@@ -1574,7 +1576,7 @@ func (s *Service) Acquire(ctx context.Context, rel core.Release) ([]byte, error)
 			return nil, err
 		}
 	}
-	s.emitDebridFailed(nil, rel, hash, joined)
+	s.emitAcquisitionFailures(ctx, rel, hash, failedAccounts)
 	return nil, joined
 }
 
@@ -2202,6 +2204,7 @@ func (s *Service) QueueDownload(ctx context.Context, rel core.Release) ([]byte, 
 	var errs []error
 	addDeferred := false
 	var lookupDeferred error
+	var failedAccounts []acquisitionFailure
 	held := s.accountTorrents(ctx, entries, hash)
 	for _, e := range holdingFirst(entries, held) {
 		if !canCheckAccount(ctx, e, held) {
@@ -2269,7 +2272,7 @@ func (s *Service) QueueDownload(ctx context.Context, rel core.Release) ([]byte, 
 		}
 		if errors.Is(err, core.ErrReleaseRejected) {
 			s.forgetQueued(rel, hash)
-			s.emitDebridFailed(e, rel, hash, err)
+			s.emitDebridFailed(e, rel, hash, err, false)
 			return nil, err
 		}
 		if errors.Is(err, errAddNameSkipped) {
@@ -2277,6 +2280,7 @@ func (s *Service) QueueDownload(ctx context.Context, rel core.Release) ([]byte, 
 			continue
 		}
 		errs = append(errs, fmt.Errorf("%s: %w", displayName(e.config()), err))
+		failedAccounts = append(failedAccounts, acquisitionFailure{e, err})
 	}
 	s.forgetQueued(rel, hash)
 	if len(errs) == 0 && lookupDeferred != nil {
@@ -2287,7 +2291,7 @@ func (s *Service) QueueDownload(ctx context.Context, rel core.Release) ([]byte, 
 	}
 	joined := errors.Join(errs...)
 	s.log.Info("uncached torrent not sent to download", "release", rel.Name, "err", joined)
-	s.emitDebridFailed(nil, rel, hash, joined)
+	s.emitAcquisitionFailures(ctx, rel, hash, failedAccounts)
 	for _, err := range errs {
 		if errors.Is(err, core.ErrDebridThrottled) {
 			return nil, err
@@ -2405,9 +2409,6 @@ func (s *Service) acquireOn(ctx context.Context, e *entry, base Payload, choose 
 			e.api.mu.Unlock()
 		}
 	}
-	if trialAdd && torrentID == "" && !mayTrialAdd(ctx) {
-		return Payload{}, errBackgroundUndecided
-	}
 	// Background validation never creates torrents or starts downloads. An
 	// existing account item can be inspected; unknown remains unknown. The
 	// one exception is a provider that serves cached content without
@@ -2415,7 +2416,7 @@ func (s *Service) acquireOn(ctx context.Context, e *entry, base Payload, choose 
 	// read-only GET — stands in for the account lookup it does not have,
 	// and its cached-only Acquire can then only read, never add.
 	cacheOnlyBackground := false
-	if core.IsBackgroundCheck(ctx) && torrentID == "" {
+	if torrentID == "" && !mayTrialAdd(ctx) {
 		fast, ok := e.p.(backgroundCacheOnlyProvider)
 		if !ok || !fast.supportsBackgroundCacheOnly() {
 			return Payload{}, errBackgroundUndecided
@@ -2520,7 +2521,7 @@ func (s *Service) acquireOn(ctx context.Context, e *entry, base Payload, choose 
 	}
 	acq, err := acquire()
 	_, isQueuedPending := pendingQueue(err)
-	if err != nil && !skipReadd && !core.IsBackgroundCheck(ctx) && torrentID != "" && pendingTorrent(err) == "" && !isQueuedPending &&
+	if err != nil && !skipReadd && torrentID != "" && pendingTorrent(err) == "" && !isQueuedPending && mayTrialAdd(ctx) &&
 		(errors.Is(err, ErrGone) || e.api == nil && errors.Is(err, core.ErrNotCached)) && !refusal(err) {
 		// The remembered torrent is gone or lacks the wanted file: add anew.
 		// One still downloading (pending) stays as it is.
@@ -2581,7 +2582,11 @@ func (s *Service) acquireOn(ctx context.Context, e *entry, base Payload, choose 
 		}
 	}
 	p := base
-	p.Provider, p.Kind = e.config().ID, e.config().Kind
+	providerConfig := e.config()
+	p.Provider, p.Kind = providerConfig.ID, providerConfig.Kind
+	if p.IsPluginProvider() {
+		p.DisplayOrigin = providerConfig.Name
+	}
 	p.TorrentID, p.FileID, p.Path, p.Size, p.Link, p.Zip = acq.TorrentID, acq.File.ID, acq.File.Path, acq.File.Size, acq.File.Link, acq.File.Zip
 	tracked := acq.Added && !download && !lowPriority(ctx) && s.trackPlayTrial(ctx, e, p)
 	if !s.reusePlayTrial(ctx, p, acq.Added) {
@@ -2708,6 +2713,9 @@ func (s *Service) Refresh(ctx context.Context, p Payload, force bool) (Payload, 
 		// redirect target is replaced by asking the link again.
 		if force {
 			if p.OnDemand {
+				if p.hasAddonLink() {
+					return s.refreshAddonStream(ctx, p, true)
+				}
 				return Payload{}, core.ErrSourceUnavailable
 			}
 			p.URL = p.Link

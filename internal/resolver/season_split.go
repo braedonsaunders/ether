@@ -242,11 +242,12 @@ func provesSplitEpisode(rel core.Release, req core.SearchRequest, split core.Sea
 }
 
 // seasonSplitTarget reports a release already proven to be the requested
-// episode under a later season's number.
+// episode under a later season's number in the same episode order.
 func seasonSplitTarget(rel core.Release, req core.SearchRequest) bool {
 	t := rel.Target
 	if t == nil || !t.SeasonSplit || req.Type != core.TypeEpisode || req.Season != 1 || req.Episode <= 1 ||
 		req.DisableSeasonSplits ||
+		t.EpisodeOrder.Normalized() != req.EffectiveEpisodeOrder() ||
 		t.CanonicalSeason != req.Season || t.CanonicalEpisode != req.Episode ||
 		t.Season <= req.Season || t.Episode <= 0 {
 		return false
@@ -260,7 +261,7 @@ func seasonSplitTarget(rel core.Release, req core.SearchRequest) bool {
 }
 
 // targetSeasonSplit aims a proven release at its own number, keeping the
-// catalogue identity for playback's file checks.
+// catalogue identity and episode order for playback's file checks.
 func targetSeasonSplit(rel core.Release, req core.SearchRequest) core.Release {
 	aliased := req
 	aliased.AltSeason, aliased.AltEpisode = 0, 0
@@ -269,6 +270,7 @@ func targetSeasonSplit(rel core.Release, req core.SearchRequest) core.Release {
 	aliased.Cour, aliased.CourEpisode, aliased.CourTVDBSeason, aliased.CourTVDBEpisode = 0, 0, 0, 0
 	rel = withTarget(rel, aliased)
 	rel.Target.SeasonSplit = true
+	rel.Target.EpisodeOrder = req.EffectiveEpisodeOrder()
 	return rel
 }
 
@@ -348,13 +350,14 @@ func (s *Service) addSeasonSplit(ctx context.Context, req core.SearchRequest, re
 	}
 	write := s.beginSearchWrite(req)
 	defer s.endSearchWrite(write)
+	order := req.EffectiveEpisodeOrder()
 	var split core.SeasonSplit
 	var alreadyServes bool
-	if req.EpisodeSource == core.MetadataTVDB {
+	if order.Source == core.MetadataTVDB {
 		if s.localSeasonSplit != nil {
 			split, _ = s.localSeasonSplit(ctx, req)
 		}
-	} else if s.seasonSplits != nil {
+	} else if order == (core.EpisodeOrder{Source: core.MetadataTMDB, Kind: core.OrderAired}) && s.seasonSplits != nil {
 		// A previous season-wide search already looked for both readings.
 		if slices.ContainsFunc(results, func(rel core.Release) bool {
 			return seasonSplitTarget(rel, req) && s.servesViewer([]core.Release{rel}, req, audio)
@@ -367,7 +370,7 @@ func (s *Service) addSeasonSplit(ctx context.Context, req core.SearchRequest, re
 	if split.Season <= 1 {
 		return results
 	}
-	if req.EpisodeSource == core.MetadataTVDB || alreadyServes {
+	if order.Source == core.MetadataTVDB || alreadyServes {
 		return s.searchSplitLabels(ctx, req, split, results, write)
 	}
 	if core.SearchCoverageFrom(ctx).Incomplete() {

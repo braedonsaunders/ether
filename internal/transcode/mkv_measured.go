@@ -77,6 +77,19 @@ func (s *Session) collectMeasuredMatroska(r *run, exited, eof bool) {
 	for ; cr.next < len(p.entries); cr.next++ {
 		entry := p.entries[cr.next]
 		path := filepath.Join(cr.dir, entry.name)
+		n, ok := ParseSegmentName(entry.name)
+		if !ok {
+			s.failChunkRun(r, cr, path, fmt.Errorf("transcode: invalid Matroska chunk name %q", entry.name))
+			return
+		}
+		nextPath := filepath.Join(cr.dir, fmt.Sprintf("%05d.mkv", n+1))
+		if !exited {
+			// ssegment lists the chunk before it closes the file. Opening
+			// the next chunk proves this one is safe to read and move.
+			if _, err := os.Stat(nextPath); err != nil {
+				return
+			}
+		}
 		start, err := matroskaVideoStart(path, cr.mkvVideo)
 		if err != nil {
 			if !exited && cr.retryParseErr(s.m.now(), s.chunkParseRetryWindow()) {
@@ -87,18 +100,17 @@ func (s *Session) collectMeasuredMatroska(r *run, exited, eof bool) {
 		}
 		var end time.Duration
 		switch {
-		case cr.next+1 < len(p.entries):
-			end, err = matroskaVideoStart(filepath.Join(cr.dir, p.entries[cr.next+1].name), cr.mkvVideo)
-		case !exited:
-			// Opening the following chunk proves this one is closed. Its
-			// first complete video block establishes the actual boundary.
-			n, ok := ParseSegmentName(entry.name)
-			if !ok {
-				s.failChunkRun(r, cr, path, fmt.Errorf("transcode: invalid Matroska chunk name %q", entry.name))
-				return
+		case cr.next+1 < len(p.entries) || !exited:
+			// A readable keyframe in the open chunk is enough to measure
+			// the boundary. A missing keyframe is only an error once
+			// that file has closed, even if it is already in the list.
+			closed := exited
+			if !closed {
+				_, statErr := os.Stat(filepath.Join(cr.dir, fmt.Sprintf("%05d.mkv", n+2)))
+				closed = statErr == nil
 			}
-			end, err = matroskaVideoStart(filepath.Join(cr.dir, fmt.Sprintf("%05d.mkv", n+1)), cr.mkvVideo)
-			if err != nil {
+			end, err = matroskaVideoStart(nextPath, cr.mkvVideo)
+			if err != nil && !closed {
 				return
 			}
 		case eof:
@@ -117,7 +129,7 @@ func (s *Session) collectMeasuredMatroska(r *run, exited, eof bool) {
 			if !exited && cr.retryParseErr(s.m.now(), s.chunkParseRetryWindow()) {
 				return
 			}
-			s.failChunkRun(r, cr, path, err)
+			s.failChunkRun(r, cr, nextPath, err)
 			return
 		}
 		cr.parseErrs = 0
@@ -229,6 +241,7 @@ func (s *Session) publishMeasuredMatroska(r *run, path string, cut matroskaCut) 
 		}
 		s.mkvSources[dst] = mkvSource(r)
 		s.noteSegSizeLocked(n, dst)
+		s.noteFirstFragmentLocked(r, 0, n, dst)
 	} else {
 		s.removals.remove(path)
 	}

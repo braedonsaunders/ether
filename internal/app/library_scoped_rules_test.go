@@ -17,6 +17,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/catalog"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/experience"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
 	"github.com/braedonsaunders/ether/internal/identity"
@@ -689,5 +690,74 @@ func checkLibraryScopedHideRules(t *testing.T, membership bool) {
 	}
 	if a.catalog.VisibleForViewerContext(ctx, owner, narutoTitle) {
 		t.Error("hidden Arr library still exempted hidden-everywhere Naruto")
+	}
+}
+
+func TestFilteredLibraryFillsRecentAndRatedRows(t *testing.T) {
+	a := setupTestApp(t, true)
+	ctx := t.Context()
+	now := time.Now()
+	for i := range 432 {
+		title := core.Title{
+			Key: core.ShowKey(int64(90000 + i)), Type: core.TypeShow, Title: fmt.Sprintf("Show %d", i),
+			Released: now.AddDate(0, 0, -100-i), Rating: 8.5, VoteCount: 2000,
+			Popularity: float64(500 - i), Language: "ja", Genres: []string{"Drama"},
+		}
+		if i >= 420 {
+			if i%2 == 0 {
+				title.Language, title.Keywords = "en", []string{"anime"}
+			} else {
+				title.Genres = []string{"Animation"}
+			}
+		}
+		if err := a.catalog.UpsertTitle(ctx, title, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	lib, err := a.libraries.Create(ctx, "Anime shelves", core.TypeShow, []core.LibraryExclusion{
+		{Name: "Anime keyword", Action: "show", Match: "all", MediaType: "show", Rules: []core.CollectionRule{
+			{Field: "keyword", Op: "in", Value: json.RawMessage(`["anime"]`)},
+		}},
+		{Name: "Japanese animation", Action: "show", Match: "all", MediaType: "show", Rules: []core.CollectionRule{
+			{Field: "language", Op: "in", Value: json.RawMessage(`["ja"]`)},
+			{Field: "genre", Op: "in", Value: json.RawMessage(`["Animation"]`)},
+		}},
+	}, "hide", core.Presentations{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tab := a.libraryRowsTab(ctx, lib.ID)
+	skipHome := false // isolate candidate fill from the separately tested Home dedupe policy
+	if _, err := a.personalize.SavePage(ctx, core.RowPage{
+		Key: core.LibraryPage(lib.ID, tab), ListOrder: true, SkipHome: &skipHome, Rows: []core.Row{
+			{Source: core.RowSource{Kind: "top-rated"}, Placement: core.RowPlacement{Mode: core.PlacementAuto}},
+			{Source: core.RowSource{Kind: "recently-added"}, Placement: core.RowPlacement{Mode: core.PlacementAuto}},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	viewer := &core.User{ID: 42, IsOwner: true}
+	if err := a.personalize.Rebuild(ctx, viewer); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := (appCandidateRanker{app: a}).Library(ctx, viewer, core.TypeShow, core.HomeSituation{
+		Now: now, LibraryID: int(lib.ID), Tab: tab,
+	}, 12, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"Recently Added", "Top Rated"} {
+		i := slices.IndexFunc(rows, func(row experience.RankedCandidate) bool { return row.Title == name })
+		if i < 0 {
+			t.Fatalf("missing %s row in %v", name, rows)
+		}
+		if len(rows[i].Items) != 12 {
+			t.Fatalf("%s returned %d cards, want 12", name, len(rows[i].Items))
+		}
+		for _, title := range rows[i].Items {
+			if !title.IsAnime() {
+				t.Errorf("%s contains non-anime title %s", name, title.Title)
+			}
+		}
 	}
 }

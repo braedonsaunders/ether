@@ -74,6 +74,9 @@ func (s *Session) serveSegment(w http.ResponseWriter, r *http.Request, t, n int)
 		http.NotFound(w, r)
 		return
 	}
+	if r.Method == http.MethodGet && t >= 0 && t < len(s.done) && n >= 0 {
+		s.noteStartupRequestLocked("segment", t, n, &s.firstMediaRequested)
+	}
 	if s.adaptiveHLS && r.Method == http.MethodGet && s.cur != nil && s.cur.track == t {
 		s.adaptiveLastRequest = s.m.now()
 	}
@@ -137,7 +140,7 @@ func (s *Session) serveSegment(w http.ResponseWriter, r *http.Request, t, n int)
 			return
 		}
 		s.mu.Lock()
-		s.endFetchLocked(n)
+		s.endFetchLocked(t, n)
 		s.mu.Unlock()
 	}()
 	for {
@@ -164,7 +167,7 @@ func (s *Session) serveSegment(w http.ResponseWriter, r *http.Request, t, n int)
 		if stale && tracked {
 			// A newer seek owns the encoder. Drop this fetch so it cannot
 			// keep the playhead on the position the player left.
-			s.endFetchLocked(n)
+			s.endFetchLocked(t, n)
 			tracked = false
 		}
 		seekSegment := n
@@ -224,7 +227,12 @@ func (s *Session) serveSegment(w http.ResponseWriter, r *http.Request, t, n int)
 			}
 		}
 		if availability == segmentReady {
-			s.log.Debug("segment ready to send", "segment", n, "track", t, "ready_after", time.Since(waitStart), "restarts", restarts)
+			s.log.Debug("segment ready to send", "segment", n, "track", t,
+				"planned_duration", s.liveDurationLocked(t, n), "ready_after", time.Since(waitStart), "restarts", restarts)
+			var timing *firstSegmentTiming
+			if r.Method == http.MethodGet {
+				timing = s.firstSegmentTimingLocked(t, n, time.Since(waitStart))
+			}
 			// The segment is already on disk. A throttle stop still resumes
 			// here so the encoder continues ahead of this playhead.
 			s.throttleLocked()
@@ -232,6 +240,7 @@ func (s *Session) serveSegment(w http.ResponseWriter, r *http.Request, t, n int)
 			s.mu.Unlock()
 			if s.serveFiles(w, r, paths, t, n) {
 				pw.delivered(paths)
+				s.logFirstSegmentSent(timing)
 				return
 			}
 			s.mu.Lock()
@@ -320,6 +329,9 @@ func (s *Session) serveSegment(w http.ResponseWriter, r *http.Request, t, n int)
 				why := "fetch ahead"
 				if s.cur != nil && (seekSegment < s.cur.startSeg || seekSegment < s.cur.next()) {
 					why = "fetch behind"
+				} else if s.indexedMKVSeekAheadLocked(seekSegment) {
+					s.log.Debug("restarting indexed Matroska copy for seek", "segment", seekSegment,
+						"producer_next", s.cur.next(), "request_ms", time.Since(waitStart).Milliseconds())
 				}
 				if err := s.tryStartRunWithDemandLocked(r.Context(), seekSegment, s.failures > 0, why); err != nil {
 					s.mu.Unlock()
@@ -554,6 +566,13 @@ func (s *Session) beginFetchLocked(t, n int) {
 		s.inflight = map[int]int{}
 	}
 	s.inflight[n]++
+	if s.inflightTracks == nil {
+		s.inflightTracks = map[int]map[int]int{}
+	}
+	if s.inflightTracks[n] == nil {
+		s.inflightTracks[n] = map[int]int{}
+	}
+	s.inflightTracks[n][t]++
 	s.notePlayheadLocked(t, n)
 	if s.log != nil {
 		s.log.Info("segment fetch", "segment", n, "playhead", s.lastReq, "oldest", s.oldestFetchLocked())
@@ -562,7 +581,17 @@ func (s *Session) beginFetchLocked(t, n int) {
 
 // endFetchLocked drops a finished or abandoned GET and lets a waiting seek
 // take the playhead.
-func (s *Session) endFetchLocked(n int) {
+func (s *Session) endFetchLocked(t, n int) {
+	if tracks := s.inflightTracks[n]; tracks != nil {
+		if tracks[t] > 1 {
+			tracks[t]--
+		} else {
+			delete(tracks, t)
+		}
+		if len(tracks) == 0 {
+			delete(s.inflightTracks, n)
+		}
+	}
 	if s.inflight[n] > 1 {
 		s.inflight[n]--
 	} else {
@@ -578,8 +607,8 @@ func (s *Session) endFetchLocked(n int) {
 }
 
 // blockedSeekLocked reports that fetch n is where the player now is,
-// although the encoder-head rule would hold the playhead: no track has
-// published n, no older open fetch waits on the encoder, and n is past the
+// although the encoder-head rule would hold the playhead: a fetch waits
+// on its own track at n, no older open fetch waits on the encoder, and n is past the
 // playhead's restart window. A seek that lands inside a copy's lead is
 // served from disk and leaves the playhead behind; the first segment the
 // paused run has not written is then the one the player waits on. Holding
@@ -587,18 +616,35 @@ func (s *Session) endFetchLocked(n int) {
 // and the fetch never completes. An older fetch of published media is
 // delivery, not a wait: AVPlayer stops reading the body of the newest
 // segment once its forward buffer is full and already asks for the next one
-// (#778). A published head fetch (the client still on an earlier segment)
-// does not qualify, so it still cannot evict the playhead.
+// (#778). A head fetch whose segment is already published on the requested
+// track (the client still on an earlier segment) does not qualify, so it
+// still cannot evict the playhead.
 func (s *Session) blockedSeekLocked(n int) bool {
-	if n <= s.lastReq+s.restartLimit() || s.publishedAnyLocked(n) {
+	if n <= s.lastReq+s.restartLimit() || !s.fetchWaitsLocked(n) {
 		return false
 	}
 	for m, c := range s.inflight {
-		if c > 0 && m < n && !s.publishedAnyLocked(m) {
+		if c > 0 && m < n && s.fetchWaitsLocked(m) {
 			return false
 		}
 	}
 	return true
+}
+
+// fetchWaitsLocked distinguishes a request waiting on its own track from
+// delivery of media already on disk. Another DASH track being published must
+// not hide a missing video/audio segment or an older outstanding wait.
+func (s *Session) fetchWaitsLocked(n int) bool {
+	if tracks, ok := s.inflightTracks[n]; ok {
+		for t, count := range tracks {
+			if count > 0 && !s.segmentPublishedLocked(t, n) {
+				return true
+			}
+		}
+		return false
+	}
+	// Without track information, retain the conservative segment-level check.
+	return !s.publishedAnyLocked(n)
 }
 
 // publishedAnyLocked reports that some track has published segment n.
@@ -670,7 +716,7 @@ func (s *Session) encoderHeadLocked(n int) bool {
 	if next := r.next(); next-1 > tip {
 		tip = next - 1
 	}
-	return n <= tip+s.restartLimit()
+	return n <= tip+s.restartLimit() && !s.indexedMKVSeekAheadLocked(n)
 }
 
 func (s *Session) segmentPublishedLocked(t, n int) bool {
@@ -751,7 +797,28 @@ func (s *Session) needsRestartLocked(n int) bool {
 		// Behind the run's start, or already passed by it (pruned).
 		return true
 	}
-	return n > r.next()+s.restartLimit()
+	return n > r.next()+s.restartLimit() || s.indexedMKVSeekAheadLocked(n)
+}
+
+// An indexed Plex Android Matroska copy can start at the requested GOP.
+// Waiting through the usual 24 seconds of media makes a short skip buffer
+// while the old producer reads GOPs the client has already skipped.
+func (s *Session) indexedMKVSeekAheadLocked(n int) bool {
+	r := s.cur
+	if !s.androidMatroskaHLS || s.container != ContainerMatroska || s.archiveInput ||
+		!s.plan.Keyframed() || r == nil || !r.spec.Decision.VideoCopy {
+		return false
+	}
+	next := r.next()
+	if n <= next+1 || s.segStart(n)-s.segStart(next) <= 4*time.Second || s.inflight[n] == 0 || !s.fetchWaitsLocked(n) {
+		return false
+	}
+	for older := range s.inflight {
+		if older < n && s.fetchWaitsLocked(older) {
+			return false
+		}
+	}
+	return true
 }
 
 // A displaced fetch can follow a matching run within its normal delivery
@@ -824,6 +891,9 @@ func (s *Session) serveInit(w http.ResponseWriter, r *http.Request, t int) {
 		s.mu.Unlock()
 		http.NotFound(w, r)
 		return
+	}
+	if r.Method == http.MethodGet && t >= 0 && t < len(s.done) {
+		s.noteStartupRequestLocked("init", t, InitSegment, &s.firstInitRequested)
 	}
 	if s.adaptiveHLS && r.Method == http.MethodGet {
 		if s.cur != nil && s.cur.track == t {

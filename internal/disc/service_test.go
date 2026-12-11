@@ -84,7 +84,7 @@ func TestDiscFeatureAndAdmissionAgreeOnFormatAvailability(t *testing.T) {
 		BDJ: func() Engine { return &featureTestEngine{available: javaAvailable} },
 	}})
 	t.Cleanup(s.Close)
-	req := DiscSessionRequest{TitleID: "movie", Start: "firstPlay", Viewport: Viewport{Width: 1920, Height: 1080}}
+	req := DiscSessionRequest{TitleID: "movie", Start: "firstPlay", FormatHint: DVD, Viewport: Viewport{Width: 1920, Height: 1080}}
 	bind := func(context.Context, context.Context) (Binding, error) { return Binding{Format: BDJ}, nil }
 	if feature := s.Feature(); !slices.Equal(feature.Formats, []DiscFormat{DVD}) {
 		t.Fatalf("feature = %+v", feature)
@@ -95,8 +95,8 @@ func TestDiscFeatureAndAdmissionAgreeOnFormatAvailability(t *testing.T) {
 		t.Fatal(err)
 	}
 	failed, err := s.Poll(t.Context(), owner, first.ID, &first.Revision)
-	if err != nil || !errors.Is(failed.State.PreparationError, ErrUnsupported) {
-		t.Fatalf("unadvertised BD-J admission = %+v, %v", failed.State, err)
+	if err != nil || failed.Format != BDJ || !errors.Is(failed.State.PreparationError, ErrNeedsBDJ) {
+		t.Fatalf("unadvertised BD-J admission = %+v, %v", failed, err)
 	}
 	javaAvailable = true
 	if feature := s.Feature(); !slices.Equal(feature.Formats, []DiscFormat{BDJ, DVD}) {

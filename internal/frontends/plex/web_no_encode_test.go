@@ -84,8 +84,8 @@ func TestPlexWebAutoWithVideoEncodeDisabled(t *testing.T) {
 				}
 				return
 			}
-			if d.Code != http.StatusOK || !strings.Contains(d.Body.String(), `decision="copy"`) || !strings.Contains(d.Body.String(), `videoCodec="h264"`) {
-				t.Fatalf("expected 1080p H.264 video copy: %d %s", d.Code, d.Body.String())
+			if d.Code != http.StatusOK || !strings.Contains(d.Body.String(), `decision="directplay"`) || !strings.Contains(d.Body.String(), `videoCodec="h264"`) {
+				t.Fatalf("expected 1080p H.264 Direct Play: %d %s", d.Code, d.Body.String())
 			}
 			ps, ok := mgr.SessionFor(ownerUser.ID, "web-no-encode", fightClub.Key)
 			if !ok || ps.Resolution.Release.ID != "hd" {
@@ -93,7 +93,7 @@ func TestPlexWebAutoWithVideoEncodeDisabled(t *testing.T) {
 			}
 			start := f.get(t, base+"start.m3u8?"+q.Encode(), headers...)
 			if start.Code != http.StatusOK || !strings.Contains(start.Body.String(), "#EXTM3U") {
-				t.Fatalf("video-copy decision did not start: %d %s", start.Code, start.Body.String())
+				t.Fatalf("HLS fallback did not start: %d %s", start.Code, start.Body.String())
 			}
 			versions := f.get(t, path+"?includeMarkers=1&includeChapters=1&includeStreams=1", headers...)
 			body := versions.Body.String()

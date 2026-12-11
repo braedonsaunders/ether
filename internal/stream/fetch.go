@@ -240,6 +240,9 @@ func (e *Engine) segmentOnce(ctx context.Context, rel *release, pf *postedFile, 
 		// The owner's stream key lets the fetcher tell this stream's stalls
 		// from other viewers' variance.
 		parent := core.WithStreamKey(core.InheritBackground(e.ctx, ctx), core.StreamKey(ctx))
+		if prio == core.PriorityPrefetch && core.InterruptiblePrefetch(ctx) {
+			parent = core.WithInterruptiblePrefetch(parent)
+		}
 		if admit := core.UsenetRead(ctx); admit != nil && prio == core.PriorityLive {
 			parent = core.WithUsenetRead(parent, admit)
 		}

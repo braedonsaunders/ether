@@ -154,6 +154,7 @@ func SourceLabel(s Source) string { return core.SourceLabel(s) }
 // queries and read results through these aliases.
 type BrowseQuery = core.BrowseQuery
 type CreditFilter = core.CreditFilter
+type RowPresentation = core.RowPresentation
 type Filter = core.Filter
 type FilterGroup = core.FilterGroup
 type StringFilter = core.StringFilter

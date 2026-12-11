@@ -20,7 +20,7 @@ import (
 
 func TestBrowseIndexedFieldSort(t *testing.T) {
 	ctx := context.Background()
-	s, _ := openTestService(t, Options{})
+	s, _ := openTestService(t, Options{DisableWriteChunkBudget: true})
 	const pluginID, libID = "test.numeric-sort", 83
 	decl := sampleBookDecl()
 	decl.Levels[1].Parent = "series"

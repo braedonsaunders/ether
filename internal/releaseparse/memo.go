@@ -106,6 +106,10 @@ var parsedNames = &memo[core.ReleaseInfo]{seed: maphash.MakeSeed(), keep: func(i
 
 // Parse extracts structured info from a release name.
 func Parse(name string) core.ReleaseInfo {
+	const maxNameBytes = 1024
+	if len(name) > maxNameBytes {
+		name = name[:maxNameBytes]
+	}
 	return cloneReleaseInfo(memoized(parsedNames, name, parseName))
 }
 

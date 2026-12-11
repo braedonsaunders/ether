@@ -545,12 +545,7 @@ function Activity({ project, epoch }: { project: StudioProject; epoch: number })
     };
   }, [project.id, epoch]);
   if (!calls) return <p className="text-xs text-fg-muted">{t("Loading…")}</p>;
-  if (!calls.length)
-    return (
-      <p className="text-xs text-fg-muted">
-        {t("Every call Ether makes to the draft shows up here.")}
-      </p>
-    );
+  if (!calls.length) return null;
   return (
     <ul className="divide-y divide-border rounded-lg border border-border">
       {calls.slice(0, 50).map((c) => (

@@ -190,6 +190,9 @@ func (h *consoleAPI) enrichEpisodeFromShow(ctx context.Context, t *core.Title) *
 	if cp.ShowIDs == (core.IDs{}) {
 		cp.ShowIDs = showTitle.IDs
 	}
+	if cp.ShowEpisodeCount == 0 && showTitle.LeafCount > 0 {
+		cp.ShowEpisodeCount = showTitle.LeafCount
+	}
 	return &cp
 }
 

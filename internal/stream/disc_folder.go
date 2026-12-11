@@ -275,7 +275,7 @@ func (b *builder) inspectPostedBluRay(ctx context.Context, folder *discFolder) i
 	detect := func(ig bool) iso.Menus {
 		return iso.DetectBluRayMenusWithNavigation(ctx, indexReader.ReadAt, movieRead, ig)
 	}
-	menus := detect(false)
+	menus := detect(slices.ContainsFunc(folder.names, iso.IsBluRayJavaFile))
 	if menus.TopMenu == discapi.BDJ && menus.FirstPlay == discapi.BDJ {
 		return menus
 	}

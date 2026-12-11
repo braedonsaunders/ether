@@ -103,6 +103,7 @@ export function InstallDrawer({
         form.append(
           "options",
           JSON.stringify({
+            reviewFingerprint: preview.reviewFingerprint,
             grants: {
               viewers,
               folders,
@@ -122,6 +123,7 @@ export function InstallDrawer({
         installed = await apiFetch<PluginSummary>("/plugins/install", {
           method: "POST",
           body: JSON.stringify({
+            reviewFingerprint: preview.reviewFingerprint,
             url: url.trim(),
             lan: lan || undefined,
             grants: {
@@ -170,7 +172,6 @@ export function InstallDrawer({
       open={open}
       onClose={handleClose}
       title={mode === "file" ? t("Upload a plugin") : t("Install from a link")}
-      description={t("Paste a manifest link, a GitHub repository, or upload a package file.")}
       size="lg"
       footer={
         <div className="flex w-full items-center justify-between gap-2">

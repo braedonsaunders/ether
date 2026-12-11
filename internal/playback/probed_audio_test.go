@@ -9,6 +9,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend"
 )
 
 // A per-language version slot leads the session's audio preference
@@ -211,5 +212,32 @@ func TestAudioRejectedReleaseNotRetriedViaReposts(t *testing.T) {
 	}
 	if probedByID["idx1-good"] != 1 {
 		t.Fatalf("idx1-good probe count = %d, want 1", probedByID["idx1-good"])
+	}
+}
+
+func TestOriginalAudioOnFirstPlayOfDualLanguageRemux(t *testing.T) {
+	rel := mkv("remux", 8<<20, time.Minute)
+	rel.Name = "Game.of.Thrones.S01E01.Der.Winter.naht.BluRay.2160p.HEVC.DTSMA.DL.Remux-TvR.mkv"
+	rel.AudioLanguages = []string{"ger", "eng", "English"}
+	h := newHarness(t, []*fakeRelease{rel}, []string{rel.ID})
+	profile := core.QualityProfile{Language: core.ProfileLanguageOriginal}
+	h.m.deps.SelectTitleProfile = func(core.ClientCaps, *core.User, core.RatingKey) core.QualityProfile {
+		return profile
+	}
+	title := h.catalog.titles[epKey]
+	title.ShowTitle, title.Language = "Game of Thrones", "en"
+	viewer := &core.User{ID: 2, AudioLanguages: []string{"de"}}
+	partial := core.MediaInfo{StreamListIncomplete: true, Streams: []core.StreamInfo{{Type: "audio", Language: "ger"}}}
+	if !h.m.probedAudioAcceptable(&session{title: title, user: *viewer}, profile, partial) {
+		t.Fatal("incomplete probe rejected the release on language")
+	}
+
+	ps := h.prepare(viewer, epKey, "remux-client")
+	if ps.Info.Estimated || ps.Info.StreamListIncomplete || len(ps.Info.Streams) != 4 {
+		t.Fatalf("first play tracks = %+v", ps.Info)
+	}
+	ps.Info.Streams[1].Default = true
+	if pos := frontend.PickAudio(ps.Info, viewer.AudioLanguages); pos != 2 {
+		t.Fatalf("audio position = %d, want the first English track", pos)
 	}
 }

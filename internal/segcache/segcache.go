@@ -691,6 +691,25 @@ func (c *Cache) ReleaseBytes(releaseID string) int64 {
 	return 0
 }
 
+// ReleaseCacheStates reads only the requested release records from the index.
+func (c *Cache) ReleaseCacheStates(ctx context.Context, ids []string) map[string]core.ReleaseCacheState {
+	if len(ids) == 0 {
+		return nil
+	}
+	if c.shared != nil {
+		return c.shared.releaseCacheStates(ctx, ids)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := make(map[string]core.ReleaseCacheState, len(ids))
+	for _, id := range ids {
+		if r := c.rels[id]; r != nil && r.bytes > 0 {
+			out[id] = core.ReleaseCacheState{Bytes: r.bytes, Size: r.experience.Size, LastPlayed: r.experience.LastPlayed}
+		}
+	}
+	return out
+}
+
 // SetBudget changes the budget (<=0 = unlimited) and evicts immediately if
 // the cache is now over it.
 func (c *Cache) SetBudget(budget int64) {

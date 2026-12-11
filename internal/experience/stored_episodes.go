@@ -24,6 +24,8 @@ type StoredEpisodeDeps struct {
 	// Customized reports that the viewer, or the owner's defaults, change
 	// some series' episode set (an episode group or hidden specials).
 	Customized func(context.Context, *core.User) (bool, error)
+	// Searchable reports that the stored episode names match the visible layout.
+	Searchable func() bool
 }
 
 func (d StoredEpisodeDeps) complete() bool {

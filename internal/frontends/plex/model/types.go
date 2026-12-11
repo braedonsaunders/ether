@@ -298,19 +298,20 @@ type Metadata struct {
 	UltraBlurList []UltraBlurColors `plex:"UltraBlurColors"`
 	// GuidLead is Guid as list items (related hubs) carry it: before the
 	// tags, where detail pages put it after Country.
-	GuidLead   []GUID      `plex:"Guid"`
-	Genre      []Tag       `plex:"Genre"`
-	Country    []Tag       `plex:"Country"`
-	Guid       []GUID      `plex:"Guid"`
-	Rating_    []RatingTag `plex:"Rating"`
-	Collection []Tag       `plex:"Collection"`
-	Director   []Tag       `plex:"Director"`
-	Writer     []Tag       `plex:"Writer"`
-	Role       []Tag       `plex:"Role"`
-	Producer   []Tag       `plex:"Producer"`
-	Label      []Tag       `plex:"Label"`
-	Similar    []Tag       `plex:"Similar"`
-	Studio_    []Tag       `plex:"Studio"`
+	GuidLead   []GUID          `plex:"Guid"`
+	Genre      []Tag           `plex:"Genre"`
+	Country    []Tag           `plex:"Country"`
+	Guid       []GUID          `plex:"Guid"`
+	Rating_    []RatingTag     `plex:"Rating"`
+	Collection []Tag           `plex:"Collection"`
+	Director   []Tag           `plex:"Director"`
+	Writer     []Tag           `plex:"Writer"`
+	Role       []Tag           `plex:"Role"`
+	Producer   []Tag           `plex:"Producer"`
+	Label      []Tag           `plex:"Label"`
+	Similar    []Tag           `plex:"Similar"`
+	Studio_    []Tag           `plex:"Studio"`
+	Fields     []MetadataField `plex:"Field"`
 
 	TopUsers         []HistoryUser  `plex:"User"`
 	User             *SessionUser   `plex:"User,object"`
@@ -541,9 +542,10 @@ type Stream struct {
 
 // Hub is a row of items.
 type Hub struct {
-	Meta           *Meta `plex:"Meta,object"`
-	RankedTop10    bool  `plex:"-"`
-	PreviewOnFocus bool  `plex:"-"`
+	Meta             *Meta `plex:"Meta,object"`
+	RankedTop10      bool  `plex:"-"`
+	HideEpisodeCount bool  `plex:"-"`
+	PreviewOnFocus   bool  `plex:"-"`
 	// Layout is the page row's look (core RowLook style: standard, hero,
 	// wide, tiles, tracks; "" = the app's default).
 	Layout string `plex:"-"`
@@ -629,6 +631,11 @@ type Field struct {
 	Title   string `plex:"title"`
 	Type    string `plex:"type"`
 	SubType string `plex:"subType,omitempty"`
+}
+
+type MetadataField struct {
+	Name   string `plex:"name"`
+	Locked bool   `plex:"locked"`
 }
 
 type FieldType struct {

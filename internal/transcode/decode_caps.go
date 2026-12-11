@@ -81,6 +81,7 @@ type decodeProbeCache struct {
 	pendingLogged        map[decodeKey]bool
 	db                   *sql.DB
 	log                  *slog.Logger
+	onChange             func()
 	build                string
 	buildOnce            sync.Once
 	node, etherVersion   string
@@ -93,6 +94,8 @@ type decodeProbeCache struct {
 	lastConfirmation     map[decodeKey]time.Time
 	toneRevision         uint64
 	force                map[decodeKey]bool
+	retestAll            bool
+	skipStored           map[decodeKey]bool
 	queue                []decodeKey
 	running              bool
 	ctx                  context.Context
@@ -201,12 +204,61 @@ func (c *decodeProbeCache) retryExpired() {
 	}
 }
 
-func (c *decodeProbeCache) retest() {
+func (c *decodeProbeCache) knownDecodeKeys(hw core.HWAccel) []decodeKey {
+	if c == nil {
+		return nil
+	}
+	device := hw.Device
+	if hw.Name == AccelVAAPI && device == "" {
+		device = DefaultVAAPIDevice
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	var keys []decodeKey
+	seen := make(map[decodeKey]bool)
+	add := func(k decodeKey) {
+		if k.operation == "" && k.accel == hw.Name && k.device == device && !seen[k] {
+			seen[k] = true
+			keys = append(keys, k)
+		}
+	}
 	for k := range c.results {
+		add(k)
+	}
+	for k := range c.pending {
+		add(k)
+	}
+	return keys
+}
+
+func (c *decodeProbeCache) enqueueForce(keys ...decodeKey) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, k := range keys {
 		c.enqueueLocked(k, true)
 	}
+}
+
+func (c *decodeProbeCache) useStoredResult(k decodeKey, force bool) bool {
+	if force {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.retestAll {
+		return true
+	}
+	if c.skipStored == nil {
+		c.skipStored = make(map[decodeKey]bool)
+	}
+	if c.skipStored[k] {
+		return true
+	}
+	c.skipStored[k] = true
+	return false
 }
 
 func (c *decodeProbeCache) route(hw core.HWAccel, v *core.StreamInfo) string {
@@ -255,7 +307,7 @@ func (c *decodeProbeCache) work() {
 		var ok, known bool
 		var reason string
 		var retry capabilityRetry
-		if !force {
+		if c.useStoredResult(k, force) {
 			ok, reason, retry, known = c.loadResult(k)
 		}
 		if !known {
@@ -284,7 +336,8 @@ func (c *decodeProbeCache) work() {
 			}
 		}
 		c.mu.Lock()
-		if c.ctx.Err() == nil {
+		published := c.ctx.Err() == nil
+		if published {
 			if k.operation != "" && (c.results[k] != ok || (ok && capabilityMethod(c.reasons[k]) != capabilityMethod(reason))) {
 				c.toneRevision++
 			}
@@ -299,7 +352,11 @@ func (c *decodeProbeCache) work() {
 		close(c.pending[k])
 		delete(c.pending, k)
 		delete(c.force, k)
+		onChange := c.onChange
 		c.mu.Unlock()
+		if published && onChange != nil {
+			onChange()
+		}
 	}
 }
 

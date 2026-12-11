@@ -235,13 +235,17 @@ func buildRungs(info core.MediaInfo, primary core.Decision, adapt adaptiveSettin
 }
 
 func (m *Manager) useSDRHEVCLadder(req core.HLSRequest, proto string, d core.Decision) bool {
+	return m.useSDRHEVCLadderFor(m.hardware(), req, proto, d)
+}
+
+func (m *Manager) useSDRHEVCLadderFor(st *hardwareState, req core.HLSRequest, proto string, d core.Decision) bool {
 	// A copied HEVC base does not establish that this worker can encode
 	// HEVC or that the client accepts HEVC in the transcode target.
-	if proto != core.ProtocolHLS || d.VideoCopy || d.ToneMap || d.VideoCodec != "hevc" ||
+	if st == nil || proto != core.ProtocolHLS || d.VideoCopy || d.ToneMap || d.VideoCodec != "hevc" ||
 		!slices.Contains(req.LadderVideoCodecs, "hevc") {
 		return false
 	}
-	_, hardware := (runSpec{Info: req.Info, Decision: d, Accel: m.hw, Features: m.feat}).videoEncoder()
+	_, hardware := (runSpec{Info: req.Info, Decision: d, Accel: st.hw, Features: st.feat}).videoEncoder()
 	return hardware
 }
 
@@ -460,6 +464,34 @@ func (s *Session) adaptiveRungsLocked() ([]core.HLSRung, string) {
 	}
 }
 
+// AdaptiveOpeningRungs puts the variant to prime first in the capped ladder.
+// Media3 chose the higher-bitrate 720p when both 720p variants were available.
+func AdaptiveOpeningRungs(rungs []core.HLSRung) []core.HLSRung {
+	lowest, opening := -1, -1
+	for i, r := range rungs {
+		if r.Bandwidth <= 0 {
+			continue
+		}
+		if lowest < 0 || r.Bandwidth < rungs[lowest].Bandwidth {
+			lowest = i
+		}
+		if r.Height > 0 && r.Height <= 720 && (opening < 0 || r.Height > rungs[opening].Height ||
+			r.Height == rungs[opening].Height && r.Bandwidth > rungs[opening].Bandwidth) {
+			opening = i
+		}
+	}
+	if opening < 0 {
+		opening = lowest
+	}
+	if opening <= 0 {
+		return rungs
+	}
+	ordered := slices.Clone(rungs)
+	copy(ordered[1:opening+1], rungs[:opening])
+	ordered[0] = rungs[opening]
+	return ordered
+}
+
 func adaptiveTracksMatch(d, base core.Decision) bool {
 	return d.Container == base.Container && d.AudioCodec == base.AudioCodec &&
 		d.AudioStream == base.AudioStream && d.AudioCopy == base.AudioCopy &&
@@ -632,6 +664,7 @@ func (s *Session) rungPeakKbpsLocked(t int) int {
 
 // ServeRungPlaylist implements core.HLSLadderSession.
 func (s *Session) ServeRungPlaylist(w http.ResponseWriter, r *http.Request, rungID string) {
+	started := time.Now()
 	if s.isDASH() {
 		s.ServeManifest(w, r)
 		return
@@ -657,6 +690,9 @@ func (s *Session) ServeRungPlaylist(w http.ResponseWriter, r *http.Request, rung
 	}
 	body := s.renderPlaylistLocked(t)
 	s.notePlaylistLocked(t, body)
+	if r.Method == http.MethodGet {
+		s.noteStartupManifestLocked("hls", started, len(body))
+	}
 	s.mu.Unlock()
 	w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
 	w.Header().Set("Cache-Control", "no-cache")

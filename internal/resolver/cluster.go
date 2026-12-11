@@ -86,6 +86,9 @@ func (s *Service) applyRemote(ctx context.Context, hints []string, all bool) {
 			} else {
 				s.loadRejections(ctx)
 			}
+		case "title-blocks":
+			s.loadTitleBlocks(ctx)
+			s.InvalidateDetailVariants()
 		case "bad":
 			s.reloadBad(ctx, arg)
 		case "grabfail":

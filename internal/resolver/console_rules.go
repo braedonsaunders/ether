@@ -56,10 +56,14 @@ func (h *consoleAPI) previewRules(w http.ResponseWriter, r *http.Request) {
 			consoleError(w, 503, "unavailable", "no indexer configured")
 			return
 		}
-		results, _, err = h.s.searchCached(ctx, searchRequestFor(title), false)
+		sreq := searchRequestFor(title)
+		results, _, err = h.s.searchCached(ctx, sreq, false)
 		if err != nil {
 			h.fail(w, err)
 			return
+		}
+		for _, rel := range h.s.localFilesFor(ctx, sreq) {
+			results = withRelease(results, rel)
 		}
 	} else {
 		for i, n := range in.Names {

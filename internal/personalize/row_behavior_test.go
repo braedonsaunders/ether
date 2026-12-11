@@ -32,7 +32,10 @@ func TestPrecomposedRowsMatchLegacyAssemblyAndLead(t *testing.T) {
 		utility := testRow(KindContinue, "continue", items(cat, movieKey(0, 1), movieKey(0, 2)))
 		utility.source, utility.keepOrder, utility.minItems = source, true, 0
 		picks := testRow(KindTrending, "trending", items(cat, movieKey(0, 1), movieKey(1, 1), movieKey(1, 2), movieKey(1, 3), movieKey(1, 4), movieKey(1, 5), movieKey(1, 6)))
+		row := prow(KindTrending, core.PlacementAuto, 0)
+		row.Look.SkipRepeats = true
 		return run(emptyModel(utility, picks), func(a *assembly) {
+			a.plan = compilePage(rpage(core.PageHome, row), true, 1, nil)
 			a.limit = 6
 			a.maxRows = 1
 			a.cw = items(cat, movieKey(0, 1), movieKey(0, 2))

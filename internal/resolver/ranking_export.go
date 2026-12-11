@@ -113,7 +113,7 @@ func SortRankingCandidates(candidates []RankingCandidate, profile core.QualityPr
 		indices[i] = i
 	}
 	sort.SliceStable(indices, func(i, j int) bool {
-		return compareCandidates(converted[indices[i]], converted[indices[j]])
+		return compareCandidatesWithChapters(converted[indices[i]], converted[indices[j]])
 	})
 	sorted := make([]RankingCandidate, len(candidates))
 	for i, idx := range indices {

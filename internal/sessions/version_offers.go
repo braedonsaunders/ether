@@ -109,3 +109,14 @@ func (b *Broker) exactVersionContext(ctx context.Context, item core.RatingKey, r
 	}
 	return ctx
 }
+
+// pickedSlotFor is the explicit version slot whose listed release a handle
+// play opens as release, or "" when the menu did not list release under one.
+func pickedSlotFor(release string, chosen *core.ReleaseVariant, offered core.ReleaseVariant) string {
+	for _, v := range []*core.ReleaseVariant{chosen, &offered} {
+		if v != nil && v.Release.ID == release && core.IsExplicitVersionSlotSelector(v.ID) && v.ID != core.VersionCopySelector {
+			return v.ID
+		}
+	}
+	return ""
+}

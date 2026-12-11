@@ -40,6 +40,9 @@ type ReleaseTarget struct {
 	// SeasonSplit marks Season/Episode as proven to be the canonical episode
 	// under the number of a season TMDB does not divide off (additive).
 	SeasonSplit bool `json:"seasonSplit,omitempty"`
+	// EpisodeOrder records the catalogue episode order under which a
+	// SeasonSplit target was proven; empty denotes legacy TMDB aired order.
+	EpisodeOrder EpisodeOrder `json:"episodeOrder,omitzero"`
 	// MovieTitles and MovieYear constrain file selection inside movie collections.
 	MovieTitles []string `json:"movieTitles,omitempty"`
 	MovieYear   int      `json:"movieYear,omitempty"`
@@ -105,6 +108,24 @@ type ReleaseTarget struct {
 // ErrWrongContent is a request-specific release mismatch, never an account
 // failure or proof that the torrent is unusable for another title.
 var ErrWrongContent = fmt.Errorf("release contains different content: %w", ErrNotAvailable)
+
+const TrackNotInReleaseMessage = "This release doesn't contain the track"
+
+// ErrTrackNotInRelease preserves the request-specific rejection and identifies
+// a missing audio track separately from other wrong-content failures.
+var ErrTrackNotInRelease = fmt.Errorf("%s: %w", TrackNotInReleaseMessage, ErrWrongContent)
+
+type releaseIdentityError struct{}
+
+func (releaseIdentityError) Error() string { return "selected version does not match this title" }
+func (releaseIdentityError) Unwrap() error { return ErrWrongContent }
+
+// ErrReleaseIdentity reports that Ether's open-boundary identity check
+// rejected a release or payload for the requested title. It wraps
+// ErrWrongContent so automatic failover skips it without burning an open
+// attempt, while remaining distinguishable from broken or missing copies so
+// manual picks neither disguise it as unavailable nor poison retries.
+var ErrReleaseIdentity error = releaseIdentityError{}
 
 // ErrNotCached reports that no debrid provider can serve a torrent release
 // instantly. It is a per-release skip, never proof the release is broken,
@@ -334,4 +355,15 @@ func DebridPlaybackDeadline(ctx context.Context) (time.Time, bool) {
 		return target, true
 	}
 	return deadline, ok
+}
+
+type debridFailoverKey struct{}
+
+// WithDebridFailover lets recovery skip paused accounts and try another source.
+func WithDebridFailover(ctx context.Context) context.Context {
+	return context.WithValue(ctx, debridFailoverKey{}, true)
+}
+
+func IsDebridFailover(ctx context.Context) bool {
+	return ctx.Value(debridFailoverKey{}) == true
 }

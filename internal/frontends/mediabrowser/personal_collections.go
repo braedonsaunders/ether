@@ -32,12 +32,14 @@ func (i *instance) writePersonalCollections(w http.ResponseWriter, r *http.Reque
 	}
 	artRequest := r.WithContext(frontend.WithCollectionCardArtwork(r.Context()))
 	images := i.gridListImages(withJellyfinListFiles(withBrowseMemo(artRequest)), titles)
+	cardRequest := withRowCardArtwork(r, shelf.row)
 	items := make([]any, 0, len(page))
 	for _, c := range page {
 		dto := i.boxSetDTO(c)
 		for k, value := range images[c.Key] {
 			dto[k] = value
 		}
+		applyCardArtwork(cardRequest, dto)
 		items = append(items, dto)
 	}
 	if latest {

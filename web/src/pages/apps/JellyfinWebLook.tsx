@@ -65,7 +65,7 @@ export function JellyfinWebLook({
     <SettingsSection title={t("Jellyfin Web look")}>
       <SettingsRow
         title={t("Theme")}
-        description={themeLock ?? t("Choose the colours people see in Jellyfin Web.")}
+        description={themeLock}
         control={
           <SearchSelect
             ariaLabel={t("Theme")}

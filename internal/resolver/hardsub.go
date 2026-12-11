@@ -266,6 +266,9 @@ func nearRelease(a, b core.Release) bool {
 func (s *Service) rejectedFor(key core.RatingKey, r core.Release) bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	if _, ok := s.titleBlocks[key][r.ID]; ok {
+		return true
+	}
 	for _, old := range s.rejections[key] {
 		if nearRelease(old, r) {
 			return true

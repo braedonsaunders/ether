@@ -30,6 +30,11 @@ RequestExecutionLevel admin
 !ifndef VERSION
   !define VERSION "0.0.0"
 !endif
+!ifndef FILEVERSION
+  ; Windows version resources take exactly four numbers (X.X.X.X), so a
+  ; prerelease such as 0.4.0-beta.1 passes its numeric core separately.
+  !define FILEVERSION "${VERSION}.0"
+!endif
 !ifndef STAGING
   !define STAGING "..\..\dist\windows\staging"
 !endif
@@ -51,7 +56,7 @@ OutFile "${OUTFILE}"
 InstallDir "$PROGRAMFILES64\Ether"
 InstallDirRegKey HKLM "Software\Ether" "InstallDir"
 
-VIProductVersion "${VERSION}.0"
+VIProductVersion "${FILEVERSION}"
 VIAddVersionKey "ProductName" "Ether"
 VIAddVersionKey "FileDescription" "Ether media server installer"
 VIAddVersionKey "LegalCopyright" "Ether contributors (GPLv3)"

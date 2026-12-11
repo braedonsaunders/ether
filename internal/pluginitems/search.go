@@ -2,6 +2,7 @@ package pluginitems
 
 import (
 	"context"
+	"encoding/json"
 	"slices"
 	"strings"
 	"unicode"
@@ -17,34 +18,43 @@ type SearchQuery struct {
 	NoTotal bool
 	// CheapTotal, paired with NoTotal, still populates TotalExact when the
 	// result fits on one page or is already cached for the current generation.
-	CheapTotal bool
-	Policy     *libraryfilter.Filter
-	TabPolicy  *libraryfilter.Filter
-	ViewerID   int64
-	Hidden     bool
-	LibraryID  core.LibraryID
-	Query      string
-	Level      string
-	Levels     []string
-	PersonID   int64
-	Facets     map[string][]string
+	CheapTotal   bool
+	Policy       *libraryfilter.Filter
+	TabPolicy    *libraryfilter.Filter
+	ViewerID     int64
+	Hidden       bool
+	LibraryID    core.LibraryID
+	CollectionID int64
+	MemberRefs   []core.ItemRef // nil reads the library; a non-nil slice supplies the complete scope
+	ScopePolicy  *libraryfilter.Filter
+	Query        string
+	Level        string
+	Levels       []string
+	PersonID     int64
+	Facets       map[string][]string
 	// AllFacets requires every listed value per field; ExcludeFacets
 	// drops items having any listed value; AnyGroups adds one OR-group
 	// per entry (single field or cross-field {any: [...]}); Empty tests
 	// field presence/absence; ExcludeQuery drops items matching the text
 	// query (see BrowseQuery, #767, #807).
-	AllFacets     map[string][]string
-	ExcludeFacets map[string][]string
-	AnyGroups     []core.KindBrowseFacetGroup
-	Empty         map[string]bool
-	ExcludeQuery  string
-	Limit         int
+	AllFacets        map[string][]string
+	ExcludeFacets    map[string][]string
+	AnyGroups        []core.KindBrowseFacetGroup
+	Empty            map[string]bool
+	ExcludeQuery     string
+	Limit            int
+	Cursor           string
+	Offset           int
+	Sort             string
+	MaxContentRating string
+	Watched          *bool
+	ExcludeKeys      []core.RatingKey
 }
 
 // Search executes a library-scoped full-text search over plugin items
 // (SQLite FTS5 or PostgreSQL tsvector, spec §2.3, §3.4, §10).
 func (s *Service) Search(ctx context.Context, q SearchQuery) (BrowsePage, error) {
-	if q.LibraryID <= 0 {
+	if q.LibraryID <= 0 || (q.MemberRefs != nil && len(q.MemberRefs) == 0) {
 		return BrowsePage{}, nil
 	}
 	if len(q.Empty) > 0 {
@@ -66,6 +76,9 @@ func (s *Service) Search(ctx context.Context, q SearchQuery) (BrowsePage, error)
 	}
 	if limit > MaxBrowseLimit {
 		limit = MaxBrowseLimit
+	}
+	if q.CollectionID > 0 {
+		return s.searchCollection(ctx, q, tokens, limit)
 	}
 	if store.DialectOf(s.db) == store.Postgres {
 		return s.searchPostgres(ctx, q, tokens, limit)
@@ -207,4 +220,14 @@ func (s *Service) resolveSearchTotal(
 		s.countCachePut(ckey, total, gen, minute)
 	}
 	return total, true, nil
+}
+
+// memberRefSource transfers the indexed collection member list from its owner
+// without making the plugin item store depend on the collection schema.
+func memberRefSource(isPG bool, refs []core.ItemRef) (string, string) {
+	data, _ := json.Marshal(refs)
+	if isPG {
+		return "SELECT DISTINCT value AS item_ref FROM jsonb_array_elements_text(CAST(? AS jsonb))", string(data)
+	}
+	return "SELECT DISTINCT value AS item_ref FROM json_each(?)", string(data)
 }

@@ -31,6 +31,7 @@ import {
 } from "../../lib/format";
 import {
   channelLabel,
+  playbackOriginLabel,
   decisionLabel as liveDecisionLabel,
   type NowPlaying as Stream,
 } from "../../lib/health";
@@ -39,7 +40,7 @@ import { qualityFallback } from "../../lib/quality-fallback";
 import { useTitle } from "../../lib/titles";
 import { trackLanguageName } from "../viewers/shared";
 import { ToneValue } from "./ExperienceDrawer";
-import { networkReasonLabel } from "./types";
+import { decisionReasonLabel, networkReasonLabel } from "./types";
 import {
   DASH,
   decisionLabel as historyDecisionLabel,
@@ -50,6 +51,7 @@ import {
   startTone,
 } from "./experience-format";
 import { LiveProvider } from "./LiveProvider";
+import { BadRelease } from "./BadRelease";
 import type { PlayDetail, PlayTimeline, TimelineEntry, TimelineLevel } from "./types";
 
 type PlayDrawerTab = "overview" | "timeline";
@@ -107,6 +109,15 @@ function levelTag(level: TimelineLevel): string {
 }
 
 function timelineMessage(entry: TimelineEntry) {
+  if (entry.kind === "request" && entry.message === "Playback requested") {
+    return t("Playback requested");
+  }
+  if (entry.kind === "error" && entry.message === "Playback failed") {
+    return t("Playback failed");
+  }
+  if (entry.kind === "media_request") {
+    return t("Media request");
+  }
   if (entry.kind === "version_copy") {
     return t("Picked copy unavailable; playing another copy of the same version");
   }
@@ -236,7 +247,12 @@ function TimelinePanel({
   }
 
   const hasFailure = Boolean(tl.failed || play?.failed || tl.error || play?.error);
-  const failureCause = tl.error || play?.error || (hasFailure ? failedReason("") : "");
+  const failureRaw = tl.error || play?.error || "";
+  const reason =
+    play?.error && /^(?:context canceled|the app stopped waiting)$/i.test(failureRaw)
+      ? play.error
+      : failureRaw;
+  const failureCause = hasFailure ? failedReason(reason) : "";
   const entries = tl.entries ?? [];
   const visibleEntries = entries.filter(
     (entry) =>
@@ -254,7 +270,9 @@ function TimelinePanel({
           <AlertCircle size={16} className="mt-0.5 shrink-0 text-danger" aria-hidden="true" />
           <div className="min-w-0 space-y-0.5">
             <p className="font-medium text-danger">{t("Playback failed")}</p>
-            <p className="break-words text-fg">{failureCause}</p>
+            <p className="break-words text-fg" title={failureRaw || undefined}>
+              {failureCause}
+            </p>
           </div>
         </div>
       ) : null}
@@ -293,7 +311,7 @@ function TimelinePanel({
                 <span>{t("Show all")}</span>
               </label>
               <CopyButton
-                value={formatTimelineCopy(displayTitle, startedAt, failureCause, tl)}
+                value={formatTimelineCopy(displayTitle, startedAt, failureRaw || failureCause, tl)}
                 label={t("Copy timeline")}
               />
             </div>
@@ -431,8 +449,8 @@ export function PlayDrawer({
   const remote = live ? live.remote : Boolean(p?.remote);
   const ip = live?.ip || p?.ip || "";
   const networkReason = networkReasonLabel(live?.networkReason || p?.networkReason);
-  const origin = live?.origin || p?.origin || "";
-  const release = live?.release || p?.release || "";
+  const origin = live?.origin ?? p?.origin ?? "";
+  const release = live?.release ?? p?.release ?? "";
   const fallback = live?.qualityFallback || p?.qualityFallback;
   const bytes = Math.max(live?.bytesServed ?? 0, p?.bytes ?? 0);
   const switches = Math.max(live?.failovers ?? 0, p?.switches ?? p?.failovers ?? 0);
@@ -489,6 +507,15 @@ export function PlayDrawer({
                 { key: "timeline", label: t("Timeline") },
               ]}
             />
+            {titleKey && p?.releaseId ? (
+              <div className="mt-2">
+                <BadRelease
+                  titleKey={titleKey}
+                  releaseId={p.releaseId}
+                  releaseName={p.releaseName}
+                />
+              </div>
+            ) : null}
           </div>
         ) : undefined
       }
@@ -686,7 +713,11 @@ export function PlayDrawer({
                     DASH
                   )
                 }
-                detail={p.failed ? failedReason(p.error) : undefined}
+                detail={
+                  p.failed ? (
+                    <span title={p.error || undefined}>{failedReason(p.error)}</span>
+                  ) : undefined
+                }
               />
             </div>
           ) : null}
@@ -738,7 +769,9 @@ export function PlayDrawer({
                   </span>
                 ) : null}
                 {live && live.decision !== "directplay" && live.decisionReason ? (
-                  <span className="block text-xs text-fg-muted">{live.decisionReason}</span>
+                  <span className="block text-xs text-fg-muted">
+                    {decisionReasonLabel(live.decisionReason)}
+                  </span>
                 ) : null}
               </Detail>
               {live?.bitrateCapSource === "upload_budget" && live.bitrateCapKbps ? (
@@ -777,7 +810,7 @@ export function PlayDrawer({
               </Detail>
               <Detail label={t("Source switches")}>{String(switches)}</Detail>
               <Detail label={t("Source")}>
-                {origin || DASH}
+                {playbackOriginLabel(origin) || DASH}
                 {release ? (
                   <span className="block break-all font-mono text-xs text-fg-muted">{release}</span>
                 ) : null}
@@ -820,7 +853,9 @@ export function PlayDrawer({
               ) : null}
               {p?.error && !p.failed ? (
                 <Detail label={t("Error")}>
-                  <span className="text-danger">{p.error}</span>
+                  <span className="text-danger" title={p.error}>
+                    {failedReason(p.error)}
+                  </span>
                 </Detail>
               ) : null}
             </dl>

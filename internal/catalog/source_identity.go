@@ -393,7 +393,8 @@ func (c *Catalog) storeSourceDetails(ctx context.Context, t *core.Title, source 
 		return err
 	}
 	defer tx.Rollback()
-	if err := upsertOne(ctx, tx, *t, upsertOpts{browsable: t.IsReleased(c.now()), detail: true, replaceMetadata: replace, postgres: store.DialectOf(c.db) == store.Postgres}, now); err != nil {
+	preserveCounts := replace && source != core.MetadataTMDB && t.ChildCount == 0 && t.LeafCount == 0
+	if err := upsertOne(ctx, tx, *t, upsertOpts{browsable: t.IsReleased(c.now()), detail: true, replaceMetadata: replace, preserveCounts: preserveCounts, postgres: store.DialectOf(c.db) == store.Postgres}, now); err != nil {
 		return err
 	}
 	if t.Key.Allocated() && t.IDs.TMDB > 0 {

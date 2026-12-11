@@ -11,8 +11,9 @@ import (
 )
 
 const (
-	multiviewGroupTTL  = 30 * time.Minute
-	maxMultiviewGroups = 4096
+	multiviewGroupTTL           = 30 * time.Minute
+	maxMultiviewGroups          = 4096
+	maxMultiviewGroupsPerViewer = 64
 )
 
 type multiviewGroup struct {
@@ -58,6 +59,15 @@ func (b *Broker) CreateMultiviewGroup(ctx context.Context, a frontend.SessionAcc
 	b.pruneExpiredMultiviewLocked(now)
 	if len(b.multiviewGroups) >= maxMultiviewGroups {
 		return frontend.MultiviewGroup{}, core.ErrStreamLimit
+	}
+	owned := 0
+	for _, group := range b.multiviewGroups {
+		if group.viewerID == v.ID {
+			owned++
+			if owned >= maxMultiviewGroupsPerViewer {
+				return frontend.MultiviewGroup{}, core.ErrStreamLimit
+			}
+		}
 	}
 	if b.multiviewGroups == nil {
 		b.multiviewGroups = make(map[string]*multiviewGroup)

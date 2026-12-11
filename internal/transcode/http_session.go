@@ -50,6 +50,7 @@ func (sp *audioSpool) stop() {
 // video or audio in the negotiated container to stdout.
 type httpSession struct {
 	m    *Manager
+	hw   *hardwareState
 	id   string
 	dir  string
 	req  core.HLSRequest
@@ -76,7 +77,17 @@ var _ core.HTTPSession = (*httpSession)(nil)
 var _ core.OwnedEncoderSession = (*httpSession)(nil)
 var _ core.MediaAccessTracker = (*httpSession)(nil)
 
-func (m *Manager) startHTTP(ctx context.Context, req core.HLSRequest, life *encoderLifetime) (core.HLSSession, error) {
+func (s *httpSession) hardware() *hardwareState {
+	if s != nil && s.hw != nil {
+		return s.hw
+	}
+	if s != nil && s.m != nil {
+		return s.m.hardware()
+	}
+	return emptyHardwareState
+}
+
+func (m *Manager) startHTTPWithHW(ctx context.Context, req core.HLSRequest, life *encoderLifetime, hw *hardwareState) (core.HLSSession, error) {
 	id := req.SessionID
 	if id == "" {
 		id = randomHex(12)
@@ -97,6 +108,7 @@ func (m *Manager) startHTTP(ctx context.Context, req core.HLSRequest, life *enco
 	// Attach uses dir for cleanup and any staged external sidecars.
 	dir := filepath.Join(m.tempDir, "http-"+unsafeID.ReplaceAllString(id, "_")+"-"+randomHex(4))
 	stub := &Session{
+		hw:              hw,
 		id:              id,
 		proto:           core.ProtocolHTTP,
 		m:               m,
@@ -113,6 +125,7 @@ func (m *Manager) startHTTP(ctx context.Context, req core.HLSRequest, life *enco
 	req.Info = m.stageExternalSubtitle(dir, req.Info, req.ReleaseID, req.Decision)
 	h := &httpSession{
 		m:    m,
+		hw:   hw,
 		id:   id,
 		dir:  dir,
 		req:  req,
@@ -388,14 +401,14 @@ func (s *httpSession) ensureAudioSpoolLocked() (*audioSpool, error) {
 		Decision:          s.req.Decision,
 		Start:             s.req.StartOffset,
 		Accel:             core.HWAccel{Name: AccelNone},
-		Features:          s.m.feat,
+		Features:          s.hardware().feat,
 		Protocol:          core.ProtocolHTTP,
 		InputTimeout:      s.m.opts.stallTimeout,
 	}
 	pr, pw := io.Pipe()
 	stderr := newTailBuffer(40)
 	cmd := Command{
-		Path:       s.m.ffmpeg,
+		Path:       s.hardware().ffmpeg,
 		Args:       buildArgs(spec),
 		Stdout:     pw,
 		Stderr:     &lineWriter{fn: stderr.add},
@@ -550,8 +563,10 @@ func (s *httpSession) serveAudioSpool(w http.ResponseWriter, r *http.Request) bo
 		w.Header().Set("Content-Type", contentType)
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("Accept-Ranges", "bytes")
-		s.delivered.Store(true)
-		s.touchMediaAccess()
+		if r.Method == http.MethodGet {
+			s.delivered.Store(true)
+			s.touchMediaAccess()
+		}
 		http.ServeContent(w, r, "", time.Time{}, f)
 		return true
 	}
@@ -633,10 +648,11 @@ func (s *httpSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	probe := runSpec{LiveInput: s.req.LiveInput, CopyTimestamps: s.req.CopyTimestamps, InputHeaders: s.req.InputHeaders, Input: s.req.InputURL, Info: s.req.Info, Decision: s.req.Decision, Start: s.req.StartOffset, Protocol: core.ProtocolHTTP}
 	lease := s.req.InputLease
 	s.mu.Unlock()
+	hw := s.hardware()
 	if needsCopyKeyframe(probe) {
 		if scope, err := encoderScopeHeaders(lease, probe.Input); err == nil {
 			probe.InputScopeHeaders = scope
-			probe.SeekFrom, probe.HasSeekFrom = s.m.copyKeyframeBefore(r.Context(), probe)
+			probe.SeekFrom, probe.HasSeekFrom = s.m.copyKeyframeBeforeFor(r.Context(), hw.ffprobe, probe)
 		}
 	}
 	silenceAudio := false
@@ -646,11 +662,11 @@ func (s *httpSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			s.mu.Unlock()
 			return
 		}
-		accel := s.m.hw
+		accel := hw.hw
 		if s.forceCPU || time.Now().UnixNano() < s.m.httpHWFailedUntil.Load() {
 			accel = core.HWAccel{Name: AccelNone}
 		}
-		spec := runSpec{SoftwareDecode: s.softwareDecode, SilenceAudio: silenceAudio, LiveInput: s.req.LiveInput, CopyTimestamps: s.req.CopyTimestamps, InputHeaders: s.req.InputHeaders, Input: s.req.InputURL, Info: s.req.Info, Decision: s.req.Decision, Start: s.req.StartOffset, Accel: accel, Features: s.m.feat, Protocol: core.ProtocolHTTP, InputTimeout: s.m.opts.stallTimeout}
+		spec := runSpec{SoftwareDecode: s.softwareDecode, SilenceAudio: silenceAudio, LiveInput: s.req.LiveInput, CopyTimestamps: s.req.CopyTimestamps, InputHeaders: s.req.InputHeaders, Input: s.req.InputURL, Info: s.req.Info, Decision: s.req.Decision, Start: s.req.StartOffset, Accel: accel, Features: hw.feat, Protocol: core.ProtocolHTTP, InputTimeout: s.m.opts.stallTimeout}
 		scopeHeaders, err := encoderScopeHeaders(s.req.InputLease, s.req.InputURL)
 		if err != nil {
 			s.mu.Unlock()
@@ -662,24 +678,33 @@ func (s *httpSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			spec.SeekFrom, spec.HasSeekFrom = probe.SeekFrom, true
 		}
 		s.m.guardDecode(&spec, s.req.ReleaseID)
-		finishTone := s.m.admitVAAPITone(&spec, s.id)
+		finishTone := s.m.admitVAAPIToneFor(hw, &spec, s.id)
 		if spec.vaapiToneDecision != nil && spec.vaapiToneDecision.Route == "unavailable" {
 			s.mu.Unlock()
-			s.m.recordVAAPITone(spec.vaapiToneDecision, s.log, &s.vaapiToneLogged)
+			s.m.recordVAAPIToneFor(hw, spec.vaapiToneDecision, s.log, &s.vaapiToneLogged)
 			http.Error(w, "transcode failed", http.StatusServiceUnavailable)
 			return
 		}
 		pr, pw := io.Pipe()
 		stderr := newTailBuffer(40)
-		args := buildArgs(spec)
 		corruption := newDecodeCorruption()
-		hwDecode := hasHardwareDecode(args)
-		cmd := Command{Path: s.m.ffmpeg, Args: args, Stdout: pw, Stderr: spec.Features.vaapiVulkan.watch(args, &lineWriter{fn: func(line string) {
-			stderr.add(line)
-			if hwDecode {
-				corruption.observe(redactRTXLine(line, spec.Input, spec.commandHeaders()))
-			}
-		}})}
+		var hwDecode bool
+		start := func(spec runSpec) (Process, error) {
+			args := buildArgs(spec)
+			hwDecode = hasHardwareDecode(args)
+			cmd := Command{Path: hw.ffmpeg, Args: args, Stdout: pw, Stderr: spec.Features.vaapiVulkan.watch(args, &lineWriter{fn: func(line string) {
+				stderr.add(line)
+				if hwDecode {
+					corruption.observe(redactRTXLine(line, spec.Input, spec.commandHeaders()))
+				}
+			}})}
+			// Progressive encodes use normal priority. The output pipe
+			// backpressures them when the client has enough media.
+			cmd.hardwareLoad, cmd.hardwareDevice = spec.hardwareLoad(), spec.Accel.Device
+			cmd.hardwareRejectedParameters = func() bool { return safeHardwareParameterRetry(spec, stderr.String()) }
+			cmd.Background = !spec.LiveInput && !spec.Decision.EncodesVideo(spec.Info)
+			return startHardwareCommand(r.Context(), s.m.runner, cmd)
+		}
 		encoding := s.req.Info.Video() != nil && !s.req.Decision.VideoCopy
 		work, err := s.life.runWork(encoding)
 		if err != nil {
@@ -692,12 +717,12 @@ func (s *httpSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "transcode failed", http.StatusServiceUnavailable)
 			return
 		}
-		// Progressive encodes run at normal priority; the output pipe
-		// naturally backpressures them when the client has enough media.
-		cmd.hardwareLoad, cmd.hardwareDevice = spec.hardwareLoad(), spec.Accel.Device
-		cmd.hardwareRejectedParameters = func() bool { return safeHardwareParameterRetry(spec, stderr.String()) }
-		cmd.Background = !s.req.LiveInput && !s.req.Decision.EncodesVideo(s.req.Info)
-		proc, err := startHardwareCommand(r.Context(), s.m.runner, cmd)
+		proc, err := start(spec)
+		if errors.Is(err, errVAAPIUHDDecodeBusy) {
+			s.log.Info("Using software decode while the UHD decoder is busy")
+			spec.SoftwareDecode = true
+			proc, err = start(spec)
+		}
 		if finishTone != nil {
 			finishTone(proc)
 		}
@@ -712,7 +737,7 @@ func (s *httpSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "transcode failed", http.StatusInternalServerError)
 			return
 		}
-		s.m.recordVAAPITone(spec.vaapiToneDecision, s.log, &s.vaapiToneLogged)
+		s.m.recordVAAPIToneFor(hw, spec.vaapiToneDecision, s.log, &s.vaapiToneLogged)
 		s.life.fenceProcess(proc, work[2])
 		s.proc = proc
 		s.pipe = pr
@@ -898,6 +923,7 @@ func (s *httpSession) Close() error {
 			delete(s.m.httpSessions, s.id)
 		}
 		s.m.mu.Unlock()
+		s.m.closeRetiredHardwareIfIdle()
 	}
 	return nil
 }
@@ -1007,6 +1033,7 @@ func (s *httpSession) detachOwnedHTTP() {
 		delete(s.m.httpSessions, s.id)
 	}
 	s.m.mu.Unlock()
+	s.m.closeRetiredHardwareIfIdle()
 }
 
 // PlaybackDelivered reports output bytes, not source reads by ffmpeg.

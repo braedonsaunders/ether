@@ -241,6 +241,11 @@ func TestFirstLibraryVisitMatchesPreviewAcrossModelPublication(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
+		// Publish the seeded rank windows before building the preview model.
+		// Startup may have built its first rank from a partially seeded catalogue.
+		if _, err := a.catalog.RebuildRank(ctx); err != nil {
+			t.Fatal(err)
+		}
 	}
 	seed(1, 5000)
 	if err := a.personalize.Rebuild(ctx, viewer); err != nil {
@@ -250,7 +255,7 @@ func TestFirstLibraryVisitMatchesPreviewAcrossModelPublication(t *testing.T) {
 	skipHome := false
 	library := core.RowPage{Key: key, ListOrder: true, SkipHome: &skipHome, Rows: []core.Row{
 		{ID: "rbbbbbbbb", Name: "Quick movies", Source: core.RowSource{Kind: "short-on-time"}, Placement: core.RowPlacement{Mode: core.PlacementAuto}},
-		{ID: "raaaaaaaa", Name: "Top rated movies", Source: core.RowSource{Kind: "top-rated"}, Look: core.RowLook{KeepWhole: true}, Placement: core.RowPlacement{Mode: core.PlacementAuto}},
+		{ID: "raaaaaaaa", Name: "Top rated movies", Source: core.RowSource{Kind: "top-rated"}, Placement: core.RowPlacement{Mode: core.PlacementAuto}},
 	}}
 	for range 15 {
 		library.Rows = append(library.Rows, core.Row{Source: core.RowSource{Kind: "picked-by-ether"}, Placement: core.RowPlacement{Mode: core.PlacementAuto}})
@@ -462,7 +467,7 @@ func TestHomePreviewUsesVelaActivityAndLiveRows(t *testing.T) {
 		t.Fatalf("expected three populated preview rows: %+v", shown)
 	}
 	for i, title := range shown[1].Items {
-		if want := client[1].Entries[i+1].Title.Key; title.Key != want {
+		if want := client[1].Entries[i].Title.Key; title.Key != want {
 			t.Errorf("Up Next item %d = %s, want %s", i, title.Key, want)
 		}
 	}

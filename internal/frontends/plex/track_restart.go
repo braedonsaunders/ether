@@ -197,7 +197,7 @@ func (s *Server) liveRelease(userID int64, clientID string, key frontend.RatingK
 // restartRelease is the release a play of selection must open: the pinned
 // release (exact) after a track change, else selection itself.
 func (s *Server) restartRelease(ik playIdentityKey, selection string) (string, bool) {
-	if ik.key.IsPluginKey() {
+	if s.isExpKindKey(ik.key) {
 		return selection, false
 	}
 	if rel, ok := s.trackRestarts.release(ik, selection, s.liveRelease(ik.userID, ik.clientID, ik.key), s.now()); ok {

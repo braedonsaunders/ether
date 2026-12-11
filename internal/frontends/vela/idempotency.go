@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"strconv"
 	"time"
 
@@ -31,6 +32,55 @@ func encryption(key []byte) (cipher.AEAD, error) {
 		return nil, e
 	}
 	return cipher.NewGCM(c)
+}
+
+// Keep public auth retries local and bound the number and size of receipts.
+const (
+	publicReplayLimit     = 1024
+	publicReplayMaxBytes  = 16 << 10
+	publicReplayRetention = 5 * time.Minute
+)
+
+func (i *instance) prunePublicReplays(now time.Time) {
+	for key, entry := range i.publicReplays {
+		if !entry.expires.IsZero() && !entry.expires.After(now) {
+			delete(i.publicReplays, key)
+		}
+	}
+}
+
+// Evict the oldest completed receipt under pressure. In-flight keys stay
+// reserved so concurrent retries cannot run the same auth mutation twice.
+func (i *instance) makePublicReplayRoom() bool {
+	if len(i.publicReplays) < publicReplayLimit {
+		return true
+	}
+	var oldestKey string
+	var oldestExpiry time.Time
+	for key, entry := range i.publicReplays {
+		if !entry.expires.IsZero() && (oldestExpiry.IsZero() || entry.expires.Before(oldestExpiry)) {
+			oldestKey, oldestExpiry = key, entry.expires
+		}
+	}
+	if oldestExpiry.IsZero() {
+		return false
+	}
+	delete(i.publicReplays, oldestKey)
+	return true
+}
+
+func cachePublicReplay(out *httptest.ResponseRecorder) bool {
+	if out.Code < 200 || out.Code >= 300 {
+		return false
+	}
+	size := out.Body.Len()
+	for key, values := range out.Header() {
+		size += len(key)
+		for _, value := range values {
+			size += len(value)
+		}
+	}
+	return size <= publicReplayMaxBytes
 }
 
 // A cached refresh result must still belong to a live session when replayed.
@@ -60,8 +110,7 @@ func (i *instance) writeMutationReplay(w http.ResponseWriter, r *http.Request, d
 //   - auth mutations (sign-in, refresh, pairing) finish even if the caller
 //     disconnects, so a retried refresh with the same key gets the same
 //     rotated tokens while that access grant and family remain live;
-//   - an outcome that did not commit (cancelled, 5xx on auth, any refusal
-//     with Retry-After) frees the key for the retry;
+//   - an outcome that did not commit (cancelled, 5xx on auth, or a refusal) frees the key for the retry;
 //   - while another attempt still holds the key the answer is 409
 //     mutation_outcome_unknown with retry.allowed and Retry-After, at most
 //     replayLease.
@@ -155,7 +204,16 @@ func (i *instance) sweepReplays(now int64) {
 		defer cancel()
 		// ORDER BY expires pins the sweep to vela_replays_expiry; without it
 		// the planner scanned every stored response to find nothing.
-		_, _ = db.ExecContext(ctx, `DELETE FROM vela_replays WHERE key IN (SELECT key FROM vela_replays WHERE expires<=? ORDER BY expires LIMIT 100)`, now)
+		for {
+			res, err := db.ExecContext(ctx, `DELETE FROM vela_replays WHERE key IN (SELECT key FROM vela_replays WHERE expires<=? ORDER BY expires LIMIT 100)`, now)
+			if err != nil {
+				return
+			}
+			n, err := res.RowsAffected()
+			if err != nil || n < 100 {
+				return
+			}
+		}
 	}()
 }
 

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
+	clientcaps "github.com/braedonsaunders/ether/internal/frontend/kit/caps"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/language"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/reqmemo"
 	"github.com/braedonsaunders/ether/internal/frontends/plex/model"
@@ -317,6 +318,7 @@ func (s *Server) metadataInto(ctx context.Context, pr *Request, t *frontend.Titl
 			creditsPtr = &credits
 		}
 	}
+	catalogueTitle := t
 	tmdbRating := t.Rating
 	if hasPlex {
 		t = applyPlexMetaTitle(t, ov.Overlay)
@@ -338,6 +340,11 @@ func (s *Server) metadataInto(ctx context.Context, pr *Request, t *frontend.Titl
 		Art:           s.stampedArtURL(t, artStamp),
 		AddedAt:       unixOrZero(added),
 		UpdatedAt:     unixOrZero(t.UpdatedAt),
+	}
+	if t.Key.IsPluginKey() && t.MediaClass == frontend.MediaClassVideo && m.Type == "clip" {
+		if base, ok := s.kindSectionBaseForTitle(ctx, t); ok && base == plexBaseArtist {
+			stampMusicVideo(m, t)
+		}
 	}
 	if t.SortTitle != "" && t.SortTitle != t.Title {
 		m.TitleSort = t.SortTitle
@@ -607,11 +614,7 @@ func (s *Server) metadataInto(ctx context.Context, pr *Request, t *frontend.Titl
 	} else if o.guids {
 		m.GuidLead = externalGuids(t)
 	}
-	if detail {
-		if m.AudienceRating > 0 && m.AudienceRatingImage != "" {
-			m.Rating_ = []model.RatingTag{{Image: m.AudienceRatingImage, Value: m.AudienceRating, Type: "audience"}}
-		}
-	}
+	s.projectRatings(ctx, pr, catalogueTitle, m, ov.Ratings, detail)
 	// PMS sends Image (and, for movies and shows, UltraBlurColors) on
 	// every item, in listings and hubs as well as detail pages.
 	m.Image = s.imageTags(t, show, thumbStamp, artStamp)
@@ -635,7 +638,7 @@ func (s *Server) metadataInto(ctx context.Context, pr *Request, t *frontend.Titl
 		var info frontend.MediaInfo
 		var selectedChapterMedia frontend.MediaInfo
 		withVariants := o.detail && !o.batchDetail
-		if t.Key.IsPluginKey() && (o.listRender || o.batchDetail || o.detailEpisodes || libraryToolClient(pr)) {
+		if s.isExpKindKey(t.Key) && (o.listRender || o.batchDetail || o.detailEpisodes || libraryToolClient(pr)) {
 			// Plugin /resolve must only run on single-item detail or play
 			// intent, never per row in a list, hub, On Deck, or batch lookup.
 			withVariants = false
@@ -870,6 +873,10 @@ type resumedVersionSource interface {
 	ResumedVersion(context.Context, *frontend.User, frontend.RatingKey, frontend.ClientCaps) (frontend.MediaInfo, frontend.Release, string, bool)
 }
 
+type resumedTitleVersionSource interface {
+	ResumedVersionForTitle(context.Context, *frontend.User, *frontend.Title, frontend.ClientCaps) (frontend.MediaInfo, frontend.Release, string, bool)
+}
+
 func (s *Server) resumedTracks(ctx context.Context, pr *Request, t *frontend.Title) (frontend.MediaInfo, string, bool) {
 	info, rel, _, ok := s.resumedVersion(ctx, pr, t)
 	if !ok {
@@ -883,6 +890,13 @@ func (s *Server) resumedVersion(ctx context.Context, pr *Request, t *frontend.Ti
 		return frontend.MediaInfo{}, frontend.Release{}, "", false
 	}
 	caps := s.clientCapsForKey(pr, t.Key)
+	if src, ok := s.playback().(resumedTitleVersionSource); ok {
+		info, rel, sel, ok := src.ResumedVersionForTitle(ctx, pr.User, t, caps)
+		if !ok || rel.ID == "" || info.Estimated || !info.HasPlayableMedia() {
+			return frontend.MediaInfo{}, frontend.Release{}, "", false
+		}
+		return info, rel, sel, true
+	}
 	if src, ok := s.playback().(resumedVersionSource); ok {
 		info, rel, sel, ok := src.ResumedVersion(ctx, pr.User, t.Key, caps)
 		if !ok || rel.ID == "" || info.Estimated || !info.HasPlayableMedia() {
@@ -945,6 +959,10 @@ func (s *Server) mediaForWithInfo(ctx context.Context, pr *Request, t *frontend.
 			req.PlayedSelector = resumed.selector
 			relCopy := resumed.rel
 			req.PlayedReleaseRecord = &relCopy
+			if withStreams && s.state() != nil {
+				status, err := s.state().Get(ctx, pr.User.ID, t.Key)
+				req.ResumePlayback = err == nil && status.ViewOffset > 0
+			}
 		}
 		if !frontend.IsExplicitVersionSlotSelector(req.PlayedSelector) {
 			req.PresentedAudioLanguages = language.ProbedAudioLanguages(info)
@@ -959,7 +977,9 @@ func (s *Server) mediaForWithInfo(ctx context.Context, pr *Request, t *frontend.
 		// Queue and batch requests can follow a detail picker. Preserve
 		// the issued order when those requests refer to the same item.
 		keepMenu := pin.frozen || pr.versionFlowKey == t.Key || batchDetail
-		if withStreams && keepMenu && pin.configured && len(pin.variants) > 0 {
+		// A new file-check request after Stop must see the resume source.
+		// A still-frozen Play flow continues to use its admitted menu.
+		if withStreams && keepMenu && (!req.ResumePlayback || pin.frozen) && pin.configured && len(pin.variants) > 0 {
 			versions = pin.variants
 			// Release choices follow the configured slots. Trim only their
 			// suffix if the owner revoked access during a pinned menu flow.
@@ -1002,7 +1022,7 @@ func (s *Server) mediaForWithInfo(ctx context.Context, pr *Request, t *frontend.
 	// For a kind item, VersionSlots is the complete version menu. When it
 	// offers no versions (for example, a recording), render the item's own
 	// Media/Part without consulting the legacy release flow.
-	if withVariants && withStreams && !sessionMedia && !(hasSlots && t.Key.IsPluginKey()) {
+	if withVariants && withStreams && !sessionMedia && !(hasSlots && s.isExpKindKey(t.Key)) {
 		probed, probedRelease, playedSelector := frontend.MediaInfo{Estimated: true}, "", ""
 		var playedRec *frontend.Release
 		if ps != nil {
@@ -1037,13 +1057,17 @@ func (s *Server) mediaForWithInfo(ctx context.Context, pr *Request, t *frontend.
 			info, probedSource = cachedAuto, true
 		}
 	}
+	htmlTV := !sessionMedia && plexSmartTVClient(pr)
+	if htmlTV {
+		info = s.tvVersionInfo(ctx, t, s.clientCapsForKey(pr, t.Key), info)
+	}
 	m := buildMedia(t, info, stamp)
 	if !withStreams && !sessionMedia && info.Estimated {
 		var claim *frontend.Release
 		if ps != nil && ps.Resolution != nil && ps.Resolution.Release.ID != "" && !strings.HasPrefix(ps.Resolution.Release.ID, frontend.VersionSelectorPrefix) {
 			claim = &ps.Resolution.Release
 		}
-		unprobedListMedia(&m, t, claim)
+		unprobedListMedia(&m, t, claim, htmlTV)
 	}
 	// Detail pages and live sessions render with the ids this client was
 	// issued (play_identity.go); /status/sessions names the Media the
@@ -1081,8 +1105,42 @@ func (s *Server) mediaForWithInfo(ctx context.Context, pr *Request, t *frontend.
 		info, stored = subtitleInfoForPart(info, stored, m.Part[0].ID)
 		sel := s.mediaTrackSelection(ctx, pr, t, ps, info, stored)
 		m.Part[0].Stream = s.issuedStreams(t.Key, ik, m.ID, info, sel, pr.User, pr)
+		if !sessionMedia {
+			projectSelectedAudio(&m, info, sel, s.audioLanguages(pr.User), pr)
+		}
 	}
 	return []model.Media{m}, "", info
+}
+
+// projectSelectedAudio keeps the summary and Part in sync with the selected
+// stream, even when the file's default or largest track is another language.
+func projectSelectedAudio(m *model.Media, info frontend.MediaInfo, sel selection, languages []string, pr *Request) {
+	if info.Estimated {
+		return
+	}
+	pos := sel.audio
+	if !sel.audioSet || pos < 0 {
+		pos = pickAudio(info, languages)
+	}
+	if pos < 0 || pos >= len(info.Streams) || info.Streams[pos].Type != "audio" {
+		return
+	}
+	audio := &info.Streams[pos]
+	m.AudioChannels, m.AudioCodec, m.AudioProfile = audio.Channels, plexCodec(audio.Codec), audioProfile(audio)
+	if m.AudioCodec == "dca" && m.AudioProfile == "ma" {
+		m.AudioCodec = "dca-ma"
+	}
+	m.Part[0].AudioProfile = m.AudioProfile
+	if clientcaps.AndroidMobile(frontend.ClientCaps{Product: pr.Product, Platform: pr.Platform, Device: pr.Device, Model: pr.Model, Version: pr.Version}) {
+		// Android also reads the default disposition on the details page.
+		// Keep it consistent with the track selected for this viewer.
+		for n := range m.Part[0].Stream {
+			stream := &m.Part[0].Stream[n]
+			if stream.StreamType == 2 {
+				stream.Default = boolPtrIf(stream.Selected != nil && *stream.Selected)
+			}
+		}
+	}
 }
 
 // partFileName is the virtual file name shown in "Get Info".
@@ -1215,7 +1273,7 @@ func buildMedia(t *frontend.Title, info frontend.MediaInfo, stamp int64) model.M
 // its name or size. claim is nil for a title without a picked release (a
 // cold configured slot or the plain estimate). Detail pages, play queues and
 // decisions are not list rows and keep their estimate until the probe lands.
-func unprobedListMedia(m *model.Media, t *frontend.Title, claim *frontend.Release) {
+func unprobedListMedia(m *model.Media, t *frontend.Title, claim *frontend.Release, htmlTV bool) {
 	var info frontend.ReleaseInfo
 	var size int64
 	if claim != nil {
@@ -1227,17 +1285,16 @@ func unprobedListMedia(m *model.Media, t *frontend.Title, claim *frontend.Releas
 	if size > 0 && t.Runtime > 0 {
 		m.Bitrate = int(float64(size) * 8 / t.Runtime.Seconds() / 1000)
 	}
-	// Width and aspect ratio are never in a release name; height is.
-	m.Width, m.AspectRatio = 0, 0
-	m.Height, m.VideoResolution = 0, ""
-	if info.Height > 0 {
-		m.Height = info.Height
-		m.VideoResolution = videoResolution(0, info.Height)
-	}
-	if info.VideoCodec != "" {
+	// The HTML TV apps can see the list row before the detail or queue.
+	// Keep the same video dimensions and codec on those surfaces.
+	if !htmlTV || m.Height == 0 {
+		m.Width, m.AspectRatio = 0, 0
+		m.Height, m.VideoResolution = 0, ""
+		if info.Height > 0 {
+			m.Height = info.Height
+			m.VideoResolution = videoResolution(0, info.Height)
+		}
 		m.VideoCodec = plexCodec(info.VideoCodec)
-	} else {
-		m.VideoCodec = ""
 	}
 	m.VideoFrameRate, m.VideoProfile = "", ""
 	if info.AudioCodec != "" {
@@ -2115,7 +2172,7 @@ func (s *Server) applyListLeafCountsOpts(ctx context.Context, pr *Request, items
 			continue
 		}
 		if t.Key.Allocated() || !viewerEpisodeOrder(&t) {
-			if !t.Key.IsPluginKey() {
+			if !s.isExpKindKey(t.Key) {
 				projected = append(projected, t)
 			}
 		} else {
@@ -2363,7 +2420,7 @@ func (s *Server) applyLeafCountsWith(ctx context.Context, pr *Request, items []m
 		var all []frontend.Title
 		complete := true
 		for _, title := range ts {
-			if title.Key.IsPluginKey() || (title.Type != frontend.TypeShow && title.Type != frontend.TypeSeason) {
+			if s.isExpKindKey(title.Key) || (title.Type != frontend.TypeShow && title.Type != frontend.TypeSeason) {
 				continue
 			}
 			show := titleShow(&title)
@@ -2399,7 +2456,7 @@ func (s *Server) applyLeafCountsWith(ctx context.Context, pr *Request, items []m
 	// show's episodes, loaded once, rather than by loading every season.
 	together := map[frontend.RatingKey]int{}
 	for i := range ts {
-		if !ts[i].Key.IsPluginKey() && ts[i].Type == frontend.TypeSeason {
+		if !s.isExpKindKey(ts[i].Key) && ts[i].Type == frontend.TypeSeason {
 			together[titleShow(&ts[i])]++
 		}
 	}
@@ -2410,7 +2467,7 @@ func (s *Server) applyLeafCountsWith(ctx context.Context, pr *Request, items []m
 			continue
 		}
 		title := ts[sourceIndex]
-		if title.Key.IsPluginKey() {
+		if s.isExpKindKey(title.Key) {
 			continue
 		}
 		var eps []frontend.Title

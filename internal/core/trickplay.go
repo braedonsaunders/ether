@@ -78,10 +78,11 @@ type TrickplayState struct {
 // TrickplaySheetSnapshot captures one sheet's addressable cell JPEGs and
 // metadata atomically from the provider.
 type TrickplaySheetSnapshot struct {
-	State    TrickplayState
-	Cells    [][]byte
-	Fallback bool
-	Drawn    bool
+	State       TrickplayState
+	NearestJPEG []byte // closest published frame when this sheet has no frames
+	Cells       [][]byte
+	Fallback    bool
+	Drawn       bool
 }
 
 // TrickplayInspector is an optional read-only capability on TrickplayProvider
@@ -101,9 +102,10 @@ const (
 // TrickplayRequest selects either the whole-title coarse index or a bounded
 // set of fine slots in a requested sheet or around a scrub position.
 type TrickplayRequest struct {
-	Coarse bool
-	Start  time.Duration
-	Slots  int
+	Coarse     bool
+	Start      time.Duration
+	Slots      int
+	EarlyFrame bool // seek directly to missing cells for an interactive sheet
 }
 
 // TrickplayDemand distinguishes live capability advertisement from readiness.

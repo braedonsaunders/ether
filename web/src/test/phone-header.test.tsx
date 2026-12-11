@@ -48,7 +48,7 @@ describe("phone and tablet header", () => {
 
     // Inline search box and secondary actions are not crowded into the phone header.
     expect(within(header).queryByPlaceholderText("Search or jump to…")).toBeNull();
-    expect(within(header).queryByRole("button", { name: /Server health/ })).toBeNull();
+    expect(within(header).queryByRole("link", { name: /Server health/ })).toBeNull();
     expect(within(header).queryByRole("button", { name: "Open the web player" })).toBeNull();
     expect(within(header).queryByRole("button", { name: /Theme:/ })).toBeNull();
     expect(within(header).queryByRole("link", { name: "Your account" })).toBeNull();
@@ -70,7 +70,7 @@ describe("phone and tablet header", () => {
     fireEvent.click(within(bottomNav).getByRole("button", { name: "Menu" }));
     const menuSheet = await screen.findByRole("dialog");
     expect(
-      await within(menuSheet).findByRole("button", { name: /Server health:/ }),
+      await within(menuSheet).findByRole("link", { name: /Server health:/ }),
     ).toBeInTheDocument();
     expect(
       await within(menuSheet).findByRole("button", { name: "Open the web player" }),
@@ -124,7 +124,7 @@ describe("phone and tablet header", () => {
       expect(within(header).getByText("Ether On Air Lab")).toBeInTheDocument();
       expect(within(header).getByRole("button", { name: "Ask Ether" })).toBeInTheDocument();
     });
-    expect(within(header).queryByRole("button", { name: /Server health/ })).toBeNull();
+    expect(within(header).queryByRole("link", { name: /Server health/ })).toBeNull();
     expect(within(header).queryByRole("link", { name: "Your account" })).toBeNull();
     expect(within(header).queryByRole("button", { name: /Sign out/ })).toBeNull();
   });
@@ -140,7 +140,7 @@ describe("phone and tablet header", () => {
     await settleUi(() => {
       expect(within(header).getByPlaceholderText("Search or jump to…")).toBeInTheDocument();
       expect(within(header).getByText("Ether On Air Lab")).toBeInTheDocument();
-      expect(within(header).getByRole("button", { name: /Server health:/ })).toBeInTheDocument();
+      expect(within(header).getByRole("link", { name: /Server health:/ })).toBeInTheDocument();
       expect(
         within(header).getByRole("button", { name: "Open the web player" }),
       ).toBeInTheDocument();

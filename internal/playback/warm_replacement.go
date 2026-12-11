@@ -18,6 +18,7 @@ func (m *Manager) ReplaceWarmSource(ctx context.Context, user *core.User, key co
 	if user == nil {
 		return core.ErrUnauthorized
 	}
+	ctx = core.WithUnattendedSearch(ctx)
 	id := identity{userID: user.ID, key: key, clientID: caps.ClientID}
 	m.rememberOpenFailure(&session{ident: id}, old, failure)
 	if err := m.deps.Resolver.MarkBad(ctx, old.ID, failure.Error()); err != nil {
@@ -35,7 +36,7 @@ func (m *Manager) ReplaceWarmSource(ctx context.Context, user *core.User, key co
 	s.threeDMode = profile.ThreeDMode
 	s.originalLanguage = title.Language
 	defer s.sources.seal()
-	res, err := m.deps.Resolver.Resolve(core.WithIndexerPurpose(core.WithUnattendedSearch(ctx), core.IndexerPurposeWarmup), core.ResolveRequest{Title: title, User: user, Client: caps, Exclude: []string{old.ID}, PreferVideoCodec: old.Info.VideoCodec})
+	res, err := m.deps.Resolver.Resolve(core.WithIndexerPurpose(ctx, core.IndexerPurposeWarmup), core.ResolveRequest{Title: title, User: user, Client: caps, Exclude: []string{old.ID}, PreferVideoCodec: old.Info.VideoCodec})
 	if err != nil {
 		return err
 	}

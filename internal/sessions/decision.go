@@ -4,6 +4,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/braedonsaunders/ether/internal/clientreg"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/transcode"
@@ -50,9 +51,9 @@ func Decide(playback core.Playback, transcoder core.Transcoder, r DecisionReques
 			return core.Decision{}, &frontend.NoCompatiblePathError{RejectedPaths: []frontend.RejectedPlaybackPath{{Path: "conversion", Reasons: []string{"media conversion requires FFmpeg"}}}}
 		}
 	}
-	// Usenet sources can change during failover. Copy-only remux gives MDE
-	// clients fresh container headers; RequiresRemux applies to all clients.
-	// Debrid's stable HTTP file does not need an optional remux.
+	// Copy-only remux lets playback switch files if an unverified source
+	// fails mid-stream. Verified sources can serve byte ranges directly.
+	// RequiresRemux covers a source switch that already happened.
 	onDemand := ps.Resolution != nil && !strings.HasPrefix(ps.Resolution.Release.ID, "local:")
 	requiresRemux := ps.RequiresRemux
 	if rr, ok := playback.(core.RemuxRequirer); ok && rr.RequiresRemux(ps.ID) {
@@ -85,6 +86,13 @@ func Decide(playback core.Playback, transcoder core.Transcoder, r DecisionReques
 		len(r.Caps.TranscodeVideoCodecs) > 0 && !slices.Contains(r.Caps.TranscodeVideoCodecs, v.Codec) {
 		preferRemux = false
 	}
+	// These apps handle original-file playback themselves. Once the
+	// source passed negotiation, an optional remux only changes its delivery.
+	if healthSafety && !r.PreferRemux && dec.Kind == core.DecisionDirectPlay &&
+		(clientreg.InfuseJellyfin(r.Caps.Product) || (strings.EqualFold(r.Caps.Product, "VidHub") || strings.HasPrefix(strings.ToLower(r.Caps.Product), "vidhub/")) ||
+			strings.Contains(strings.ToLower(r.Caps.Product), "swiftfin")) {
+		preferRemux = false
+	}
 	if healthSafety && !r.PreferRemux && r.Caps.Profiles != nil && len(r.Caps.Profiles.DirectPlay) > 0 && len(r.Caps.Profiles.Transcoding) == 0 {
 		preferRemux = false
 	}
@@ -115,7 +123,9 @@ func Decide(playback core.Playback, transcoder core.Transcoder, r DecisionReques
 			dec.Container = transcode.HLSContainer(r.Caps, videoCodec, audioCodec)
 		}
 		dec.Reason = "Direct stream preserves playback across source changes."
-		if healthSafety {
+		if requiresRemux {
+			dec.Reason = "source changed: original byte ranges unavailable"
+		} else if healthSafety {
 			dec.Reason = "remux for failover safety: health unverified"
 		}
 		videoCopyOK := !(ps.Info.Video() != nil && r.Caps.EffectiveAlwaysEncodeVideo()) && (videoCodec == "" || transcode.SegmentedVideoCopyOK(r.Caps, videoCodec))

@@ -417,6 +417,10 @@ func (s *Server) serveShelfGeneration(w http.ResponseWriter, r *http.Request) bo
 	mc.Metadata = s.renderTitles(withShelfMembers(r.Context(), titles), pr, titles, renderOpts{media: true, availabilityInSQL: true})
 	mc.Size = len(mc.Metadata)
 	mc.SetPage(start, total)
+	q := r.URL.Query()
+	if q.Get(rankedShelfParam) == "1" {
+		paintRankedCollection(pr, mc, start, q.Get(wideShelfParam) == "1")
+	}
 	s.write(w, r, mc)
 	return true
 }

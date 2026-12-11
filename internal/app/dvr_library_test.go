@@ -8,7 +8,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -26,33 +25,31 @@ func TestDVRLibraryRegisterOnceDoesNotHoldLockAcrossRegister(t *testing.T) {
 	l := &dvrLibrary{}
 	l.register = func(context.Context) error {
 		calls.Add(1)
-		if !l.mu.TryLock() {
-			t.Error("dvrLibrary.mu was held across register()")
-		} else {
-			l.mu.Unlock()
-		}
 		close(started)
 		<-release
 		return nil
 	}
 
-	var wg sync.WaitGroup
-	errs := make([]error, 2)
-	for i := range errs {
-		wg.Add(1)
-		go func(i int) {
-			defer wg.Done()
-			errs[i] = l.registerOnce(t.Context())
-		}(i)
-	}
+	first := make(chan error, 1)
+	go func() { first <- l.registerOnce(t.Context()) }()
 	<-started
+	// Probe while the registration is blocked and before another caller can
+	// briefly acquire the mutex to check the in-flight registration.
+	if l.mu.TryLock() {
+		l.mu.Unlock()
+	} else {
+		t.Error("dvrLibrary.mu was held across register()")
+	}
+
+	second := make(chan error, 1)
+	go func() { second <- l.registerOnce(t.Context()) }()
 	close(release)
-	wg.Wait()
-	for i, err := range errs {
-		if err != nil {
+	for i, result := range []chan error{first, second} {
+		if err := <-result; err != nil {
 			t.Fatalf("caller %d: %v", i, err)
 		}
 	}
+
 	if calls.Load() != 1 {
 		t.Fatalf("register calls = %d, want 1", calls.Load())
 	}
@@ -111,7 +108,7 @@ func TestDVRLibraryItems(t *testing.T) {
 }
 
 func TestPlexPlayQueueForDVRRecording(t *testing.T) {
-	a := setupTestAppOwner(t)
+	a := setupTestAppOwnerWith(t, Options{fixtureDisablePluginWriteChunkBudget: true})
 	ctx := t.Context()
 	root := t.TempDir()
 	path := filepath.Join(root, "recording.ts")

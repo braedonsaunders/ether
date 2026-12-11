@@ -208,7 +208,7 @@ func (l *dvrLibrary) changed() {
 	}
 	l.running = true
 	l.mu.Unlock()
-	accepted := l.a.background.start(func(parent context.Context) {
+	accepted := l.a.background.Start(func(parent context.Context) {
 		for {
 			ctx, cancel := context.WithTimeout(parent, 2*time.Minute)
 			more, err := l.sync(ctx)

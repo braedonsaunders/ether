@@ -56,6 +56,40 @@ func TestHistoryTimelineAggregation(t *testing.T) {
 		t.Fatalf("newsletter escaping: %d %s", w.Code, w.Body.String())
 	}
 }
+func TestInfuseActivityRequiresPlaybackReport(t *testing.T) {
+	ctx := context.Background()
+	db := store.OpenTest(t)
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	s := New(db, Options{Now: func() time.Time { return now }})
+	read := &core.PlaySession{ID: "infuse-read", UserID: 1, Key: core.MovieKey(1), StartedAt: now,
+		BytesServed: 8 << 20, Client: core.ClientCaps{Protocol: "jellyfin", Product: "Infuse-Direct"}}
+	play := *read
+	play.ID, play.Key, play.ViewerState = "infuse-play", core.MovieKey(2), "playing"
+	position := int64(0)
+	play.ViewOffset = &position
+	attempt := *read
+	attempt.ID, attempt.Key, attempt.BytesServed = "infuse-attempt", core.MovieKey(3), 0
+	attempt.PlaybackInfoRead = true
+	attempt.Experience = &core.PlayExperience{Requested: true, RequestedAt: now}
+	if err := s.Record(ctx, read, true, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Record(ctx, &play, true, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Record(ctx, &attempt, true, ""); err != nil {
+		t.Fatal(err)
+	}
+	history, err := s.History(ctx, now.Add(-time.Hour), now.Add(time.Hour), 1, 10)
+	got := make(map[string]bool, len(history))
+	for _, row := range history {
+		got[row.ID] = true
+	}
+	if err != nil || len(history) != 2 || !got[play.ID] || !got[attempt.ID] {
+		t.Fatalf("history = %+v, err = %v", history, err)
+	}
+}
+
 func TestAmbiguousTimelineNotAttributed(t *testing.T) {
 	ctx := context.Background()
 	db, err := store.OpenMemory(ctx)

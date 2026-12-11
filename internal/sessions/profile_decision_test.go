@@ -1031,3 +1031,42 @@ func TestDeclaredEmbeddedPGSDirectPlaysWithoutBurn(t *testing.T) {
 		t.Fatalf("declared embedded PGS: decision %+v err=%v", d, err)
 	}
 }
+
+func TestMediaBrowserMissingVideoTargetCopiesAVCAndConvertsDTS(t *testing.T) {
+	source := &core.PlaySession{Info: core.MediaInfo{Container: "mkv", BitrateKbps: 9000, Streams: []core.StreamInfo{
+		{Index: 0, Type: "video", Codec: "h264", Width: 1920, Height: 1080},
+		{Index: 1, Type: "audio", Codec: "dts", Channels: 6},
+	}}}
+	b := &Broker{deps: BrokerDeps{SurfacePolicy: testSessionPolicy, Transcoder: profileTranscoder{}}}
+	tests := []struct {
+		name, protocol, product string
+		profiles                *core.ClientCapabilityProfiles
+		hls                     bool
+	}{
+		{"Findroid explicit empty arrays", "jellyfin", "Findroid", &core.ClientCapabilityProfiles{}, true},
+		{"Emby direct-play only", "emby", "Emby for Android", &core.ClientCapabilityProfiles{DirectPlay: []core.ClientDirectPlayProfile{{AudioCodecs: []string{"aac"}}}}, true},
+		{"Jellyfin sparse HTTP", "jellyfin", "Jellyfin for Android", &core.ClientCapabilityProfiles{Transcoding: []core.ClientTranscodeProfile{{Delivery: "http", MediaType: "video"}}}, false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			c := core.ClientCaps{Protocol: core.Protocol(tc.protocol), Product: tc.product, Platform: "Android", MaxHeight: 1080, NoVideoTranscode: true,
+				VideoCodecs: []string{"h264"}, AudioCodecs: []string{"aac", "eac3"}, Profiles: tc.profiles}
+			opts := core.DecideOptions{DirectPlay: true, DirectStream: true, AudioStream: 1, SubtitleStream: -1}
+			r := frontend.PlanRequest{Protocol: c.Protocol, Caps: c, Intent: frontend.PlayIntent{Options: opts}}
+			d, err := b.decideProfile(source, r)
+			if err != nil || !d.VideoCopy || d.AudioCopy || d.AudioCodec != "aac" || encodedAudioChannels(d, source.Info) != 2 {
+				t.Fatalf("expected video copy with stereo AAC, got %+v, %v", d, err)
+			}
+			if hls, ok := b.hlsOutputDecision(source, c, opts, nil, d); ok != tc.hls || ok && (!hls.VideoCopy || hls.AudioCodec != "aac") {
+				t.Fatalf("HLS = %+v, %v (expected availability %v)", hls, ok, tc.hls)
+			}
+			if http, ok := b.httpOutputDecision(source, c, opts, nil, d); !ok || http.Container != transcode.ContainerFMP4 || !http.VideoCopy || http.AudioCodec != "aac" {
+				t.Fatalf("expected progressive AVC + AAC in MP4, got %+v, %v", http, ok)
+			}
+			off := false
+			if _, ok := b.httpOutputDecision(source, c, opts, &off, d); ok {
+				t.Fatal("progressive audio conversion bypassed EnableTranscoding=false")
+			}
+		})
+	}
+}

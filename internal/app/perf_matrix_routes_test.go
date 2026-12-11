@@ -49,6 +49,12 @@ func matrixRouteExceptions() map[perfharness.MatrixRouteKey]string {
 	add("console", http.MethodPost, "requires an active Plex account-link PIN issued by plex.tv",
 		"/ether/api/auth/pin/{handle}", "/ether/api/me/link/plex/{handle}", "/ether/api/me/pin/{handle}", "/ether/api/plex/pin/{id}")
 	add("console", http.MethodGet, "requires an external metadata provider configured for matching", "/ether/api/catalog/title/{key}/matches")
+	add("console", http.MethodGet, "requires a problem Ether detected from a failure during the run",
+		"/ether/api/problems/{id}", "/ether/api/problems/{id}/bundle")
+	add("console", http.MethodPost, "requires a problem Ether detected from a failure during the run",
+		"/ether/api/problems/{id}/resolve", "/ether/api/problems/{id}/reopen", "/ether/api/problems/{id}/mute",
+		"/ether/api/problems/{id}/actions/{action}")
+	add("console", http.MethodPost, "requires a problem Ether detected from a failure during the run", "/ether/api/problems/{id}/ask")
 	add("console", http.MethodGet, "requires a linked Plex Media Server with imported accounts",
 		"/ether/api/plex-servers/{id}/accounts/{account}/backfill",
 		"/ether/api/plex-servers/{id}/unmatched")
@@ -301,6 +307,8 @@ func matrixRouteExceptions() map[perfharness.MatrixRouteKey]string {
 	add("plugin-host", http.MethodPost, "requires a configured AI completion provider", "/ether/plugin-host/ai/complete")
 	add("plugin-host", http.MethodPost, "requires a viewer-bound request made by a mounted frontend adapter",
 		"/ether/plugin-host/kinds/{kind}/browse", "/ether/plugin-host/kinds/{kind}/visible", "/ether/plugin-host/frontend/stream-url")
+	add("plugin-host", http.MethodPost, "requires an active credential-less pairing request to a mounted adapter",
+		"/ether/plugin-host/frontend/pairing/{operation}")
 	add("plugin-host", http.MethodPost, "requires a resolvable media source",
 		"/ether/plugin-host/media/probe", "/ether/plugin-host/sources/resolve")
 	add("plugin-host", http.MethodPost, "requires a plugin with a declared screen provider",

@@ -761,7 +761,7 @@ func (c *Catalog) PeopleTitles(ctx context.Context, viewer *core.User, query str
 	}
 
 	if cand != nil {
-		if err := c.finishCandidates(ctx, cand, items, partial, windowFacts); err != nil {
+		if err := c.finishCandidates(ctx, cand, items, partial, windowFacts, false); err != nil {
 			return nil, err
 		}
 	} else {

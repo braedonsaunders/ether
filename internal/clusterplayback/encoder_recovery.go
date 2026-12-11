@@ -355,7 +355,7 @@ func (r *Runtime) startReplacement(ctx context.Context, x *execution) error {
 			return ErrDenied
 		}
 		next.epoch = coordinator.Epoch
-		adapter, err := remotetranscode.NewAdapter(remotetranscode.AdapterOptions{RequestHeaders: r.coordinatorHeaders(route.Fence.Session, coordinator.Epoch), Capabilities: next.recoveryCaps, Endpoint: endpoint, Client: &http.Client{Transport: &http.Transport{TLSClientConfig: tc}}, RecheckServer: check, Decide: r.o.Decide, Hardware: r.o.Hardware, Capacity: 1,
+		adapter, err := remotetranscode.NewAdapter(remotetranscode.AdapterOptions{RequestHeaders: r.coordinatorHeaders(route.Fence.Session, coordinator.Epoch), Capabilities: next.recoveryCaps, Endpoint: endpoint, Client: &http.Client{Transport: &http.Transport{TLSClientConfig: tc}}, RecheckServer: check, Decide: r.o.Decide, Hardware: r.hardware(), HardwareFunc: r.hardware, Capacity: 1,
 			Assign: func(context.Context, core.HLSRequest) (remotetranscode.Assignment, error) {
 				return remotetranscode.Assignment{Identity: remoteIdentity(route), Grant: bound.Stable, Expires: rec.Deadline.Add(-2 * r.o.ClockSkew).UTC()}, nil
 			},

@@ -49,6 +49,18 @@ func (s *resumeStore) writeBundle(ctx context.Context, rec resumeRecord, lease *
 	if owner != 1 {
 		return core.ErrNotAvailable
 	}
+	if rec.previousHash != "" {
+		var currentHash string
+		err := tx.QueryRowContext(ctx, `SELECT nzb_hash FROM playback_resume
+WHERE user_id=? AND rating_key=? AND release_id=? AND updated_at<=?`,
+			rec.userID, int64(rec.key), rec.release.ID, rec.updatedAt.UnixMilli()).Scan(&currentHash)
+		if errors.Is(err, sql.ErrNoRows) || err == nil && currentHash != rec.previousHash {
+			return nil // another selection superseded this source
+		}
+		if err != nil {
+			return err
+		}
+	}
 	oldHash, err := saveResumeRowTx(ctx, tx, rec, lease.hash)
 	if err != nil {
 		return err

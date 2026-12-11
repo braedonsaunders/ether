@@ -238,6 +238,10 @@ func (s *Server) servePublishedLiveLogo(w http.ResponseWriter, r *http.Request, 
 // liveLogoSignature authorizes signedLogoPrefix for one channel. The key is
 // derived per node and survives restarts, so cached guide URLs stay valid.
 func (s *Server) liveLogoSignature(id string) string {
+	return s.artworkSignature("ether-live-logo-v1", id)
+}
+
+func (s *Server) artworkSignature(scope, reference string) string {
 	var key []byte
 	if s.svc().liveTV != nil {
 		key = s.svc().liveTV.LogoKey()
@@ -250,7 +254,7 @@ func (s *Server) liveLogoSignature(id string) string {
 		key = s.liveLogoKey
 	}
 	m := hmac.New(sha256.New, key)
-	m.Write([]byte("ether-live-logo-v1\x00" + id))
+	m.Write([]byte(scope + "\x00" + reference))
 	return base64.RawURLEncoding.EncodeToString(m.Sum(nil)[:18])
 }
 

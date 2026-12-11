@@ -303,7 +303,7 @@ func scoreSourceRelease(s *Service, scorer *FormatScorer, rel core.Release, prof
 
 func isRejectedSourceRelease(s *Service, rel core.Release, profile core.QualityProfile, rcfg config.Resolver, policyResult releasepolicy.Result, hardSubbed bool) bool {
 	stereo := releaseparse.IsStereo(rel.Info.Stereo3D)
-	if stereo && profile.ThreeDMode == "" ||
+	if stereo && (profile.ThreeDMode == "" || profile.ThreeDMode == core.ThreeDOff) ||
 		!stereo && profile.ThreeDMode == core.ThreeDRequire ||
 		rcfg.HardSubtitles == "exclude" && hardSubbed {
 		return true
@@ -361,7 +361,11 @@ func combineSourceCandidateScore(info core.ReleaseInfo, profile core.QualityProf
 		tier := min(max(policyFallback, 0), 8)
 		return -500_000 - tier*50_000 + fallbackHeight(info)*10 + clampCandidatePoints(cf, -10_000, 10_000)
 	}
-	return pos*100_000 + rev*50_000 + clampCandidatePoints(cf, -20_000, 20_000)
+	stereoBonus := 0
+	if releaseparse.IsStereo(info.Stereo3D) && (profile.ThreeDMode == core.ThreeDPrefer || profile.ThreeDMode == core.ThreeDRequire) {
+		stereoBonus = 1_000_000
+	}
+	return stereoBonus + pos*100_000 + rev*50_000 + clampCandidatePoints(cf, -20_000, 20_000)
 }
 
 func clampCandidatePoints(v, lo, hi int) int {

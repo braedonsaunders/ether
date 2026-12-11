@@ -22,7 +22,7 @@ func (s *Service) filterDiscovery(ctx context.Context, items []core.Title, input
 			allowed[t.Key] = true
 			continue
 		}
-		if t.Type == core.TypeShow && evidenceWindow(t, input.now, input.availability) {
+		if t.Type == core.TypeShow && input.needsEvidence(t) {
 			shows = append(shows, t)
 			keys = append(keys, t.Key)
 		} else {
@@ -64,6 +64,9 @@ func (s *Service) filterDiscovery(ctx context.Context, items []core.Title, input
 				}
 				ep.ShowKey, ep.ShowIDs = show.Key, show.IDs
 				ep.ShowTitle, ep.ShowOriginalTitle, ep.ShowYear = show.Title, show.OriginalTitle, show.Year
+				if ep.ShowEpisodeCount == 0 && show.LeafCount > 0 {
+					ep.ShowEpisodeCount = show.LeafCount
+				}
 				if ep.Language == "" {
 					ep.Language = show.Language
 				}

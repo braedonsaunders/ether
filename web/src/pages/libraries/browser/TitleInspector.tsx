@@ -38,10 +38,11 @@ import "./catalog.css";
 
 type InspectorTab = "overview" | "episodes" | "calendar" | "releases" | "availability";
 
-/** Where another tab asked the drawer to go: a season, and optionally one episode. */
+/** The selected season and episode, with a separate flag for showing its details. */
 export interface EpisodeFocus {
   season: number;
   key?: string;
+  showDetails?: boolean;
 }
 
 export function TitleInspector({
@@ -54,6 +55,8 @@ export function TitleInspector({
   onMatch,
   manualSeed,
   openEpisodeOrder = false,
+  openAvailability = false,
+  initialEpisodeKey = null,
   onEpisodeOrderSaved,
 }: {
   titleKey: string;
@@ -65,6 +68,8 @@ export function TitleInspector({
   onLibraryChange?: () => void;
   onMatch?: (key: string) => void;
   openEpisodeOrder?: boolean;
+  openAvailability?: boolean;
+  initialEpisodeKey?: string | null;
   onEpisodeOrderSaved?: () => void;
 }) {
   const state = useAsync(() => api.title(titleKey), [titleKey]);
@@ -89,6 +94,7 @@ export function TitleInspector({
     (signal) => (isMovie ? titleScheduleApi.releases(titleKey, signal) : Promise.resolve(null)),
     [titleKey, isMovie],
   );
+  const [editFooter, setEditFooter] = useState<HTMLDivElement | null>(null);
   const [editing, setEditing] = useState<{ key: string; title: string }>();
   const [addingNzb, setAddingNzb] = useState<{ target?: AddNzbTarget } | null>(null);
   const [episodeMenuOpen, setEpisodeMenuOpen] = useState(false);
@@ -96,9 +102,9 @@ export function TitleInspector({
   const [artworkRevision, setArtworkRevision] = useState(0);
   const [availabilityRevision, setAvailabilityRevision] = useState(0);
   const [orderOpen, setOrderOpen] = useState(openEpisodeOrder);
-  const [tab, setTab] = useState<InspectorTab>("overview");
+  const [tab, setTab] = useState<InspectorTab>(openAvailability ? "availability" : "overview");
   const [focus, setFocus] = useState<EpisodeFocus | null>(null);
-  const [availabilityKey, setAvailabilityKey] = useState<string | null>(null);
+  const [availabilityKey, setAvailabilityKey] = useState(initialEpisodeKey);
 
   const tabs: { key: InspectorTab; label: string }[] = !title
     ? []
@@ -117,7 +123,7 @@ export function TitleInspector({
   const active = tabs.some((x) => x.key === tab) ? tab : "overview";
 
   const openEpisode = (e: Pick<ScheduleEpisode, "season" | "key">) => {
-    setFocus({ season: e.season, key: e.key });
+    setFocus({ season: e.season, key: e.key, showDetails: true });
     setTab("episodes");
   };
   const checkEpisode = (e: Pick<ScheduleEpisode, "key">) => {
@@ -133,6 +139,7 @@ export function TitleInspector({
       documentTitle={(title?.key === titleKey ? title.title : null) ?? t("Title details")}
       size="lg"
       bodyClassName="overflow-y-auto p-0"
+      footer={editing ? <div ref={setEditFooter} className="w-full" /> : undefined}
       headerActions={
         title && !editing && (isShow || isMovie) ? (
           <TitleMetadataActions
@@ -273,6 +280,7 @@ export function TitleInspector({
         <EditTitleDetails
           key={editing.key}
           titleKey={editing.key}
+          footer={editFooter}
           onClose={() => setEditing(undefined)}
           onSaved={() => {
             void state.reload();
@@ -290,6 +298,7 @@ export function TitleInspector({
           title={title}
           schedule={schedule}
           focus={focus}
+          onFocusChange={setFocus}
           onCheck={checkEpisode}
           onAddNzb={(e) =>
             setAddingNzb({

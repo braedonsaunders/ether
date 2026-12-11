@@ -65,6 +65,10 @@ func missingRoutes() []string {
 // unprobedRoutes are GET routes the offline parity world cannot compare
 // byte for byte, each with the reason. They are not counted as covered.
 var unprobedRoutes = map[string]string{
+	"/hubs/items/home.ether.started": "Ether shelf for reordered Plex TV Continue Watching; no PMS equivalent",
+	// The signed Plex Web thumbnail is exercised by
+	// internal/app.TestPlexViewerAvatarEndToEndSharedCache.
+	"/accounts/avatars/{viewer}/{signature}": "Ether account artwork URL signed with a server key; no PMS equivalent",
 	// New in 0.3.34 (record from the Plex apps' guide, #812). The offline
 	// parity world has no PMS DVR to compare against; internal/frontends/plex
 	// DVR tests cover these.

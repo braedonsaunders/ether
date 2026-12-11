@@ -322,10 +322,10 @@ func (c *Catalog) undecided(f *libraryfilter.Filter, t *core.Title) bool {
 	if f.Passive() || f.Decidable(t) {
 		return false
 	}
-	// Plugin titles (music artists, books) carry no catalogue facts such as
-	// country, so catalogue hide rules can never decide them; failing closed
-	// here hid every plugin artist from library-restricted viewers.
-	if t != nil && t.Key.IsPluginKey() {
+	// Plugin titles (music artists, books) and personal local items carry no
+	// catalogue facts such as country, so catalogue hide rules can never decide
+	// them; failing closed here hid them from library-restricted viewers.
+	if t != nil && (t.Key.IsPluginKey() || t.Key.Kind() == core.KindLocal) {
 		return false
 	}
 	var detail int
@@ -339,6 +339,16 @@ func (c *Catalog) strictVisible(f *libraryfilter.Filter, strict bool, t *core.Ti
 		return false
 	}
 	return c.visibleWith(f, t)
+}
+
+func (c *Catalog) strictOwnedVisible(f *libraryfilter.Filter, strict bool, t *core.Title) bool {
+	if t == nil || t.Adult {
+		return false
+	}
+	if strict && c.undecided(f, t) {
+		return false
+	}
+	return !f.Hidden(t)
 }
 
 func (c *Catalog) VisibleForViewer(u *core.User, t *core.Title) bool {
@@ -363,9 +373,10 @@ func (c *Catalog) VisibleForViewerContext(ctx context.Context, u *core.User, t *
 		return true
 	}
 	// Detail and playback requests can arrive with just a title key.
-	// Recover titles that can be opened from the viewer's Arr libraries.
+	// Recover titles that can be opened from the viewer's Arr or Local libraries.
 	arrPolicy, _ := policy.ForArrLibrary()
-	return t != nil && arrPolicy != policy && c.strictVisible(arrPolicy, strict, t) &&
+	return t != nil && (arrPolicy != policy || c.config().ReleaseMode == config.ModeDigital) &&
+		c.strictOwnedVisible(arrPolicy, strict, t) &&
 		c.arrLibraryDownloadedForViewer(ctx, t.Key, u)
 }
 
@@ -380,7 +391,12 @@ func (c *Catalog) VisibleForLibrary(f core.Filter, u *core.User, t *core.Title) 
 	if t != nil && !c.hasCustomViewerRules(id) && c.isTitleOrShowOwnerIncluded(t) {
 		return c.visibleWith(nil, t)
 	}
-	return c.strictVisible(libraryBrowsePolicy(f, c.viewerFilter(id, true)), c.strictViewer(id, userRestricted(u)), t)
+	p := libraryBrowsePolicy(f, c.viewerFilter(id, true))
+	strict := c.strictViewer(id, userRestricted(u))
+	if ownedLibrarySource(f) {
+		return c.strictOwnedVisible(p, strict, t)
+	}
+	return c.strictVisible(p, strict, t)
 }
 func (c *Catalog) viewerPaging(ctx context.Context, f core.Filter) core.Filter {
 	f.CatalogCandidates = core.CatalogCandidates(ctx)
@@ -432,7 +448,12 @@ func (c *Catalog) DiscoveryVisibleForLibrary(f core.Filter, u *core.User, t *cor
 	if t != nil && !c.hasCustomViewerRules(id) && c.isTitleOrShowOwnerIncluded(t) {
 		return c.visibleWith(nil, t)
 	}
-	return c.strictVisible(libraryBrowsePolicy(f, c.viewerFilter(id, false)), c.strictViewer(id, userRestricted(u)), t)
+	p := libraryBrowsePolicy(f, c.viewerFilter(id, false))
+	strict := c.strictViewer(id, userRestricted(u))
+	if ownedLibrarySource(f) {
+		return c.strictOwnedVisible(p, strict, t)
+	}
+	return c.strictVisible(p, strict, t)
 }
 
 // RefreshViewerRules follows viewer removal or merge after the lifecycle transaction.

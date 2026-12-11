@@ -60,6 +60,8 @@ type AddonCatalogImporter interface {
 // with <img> tags, which cannot send the owner token.
 func (h *Handler) collectionRoutes(mux *route.Mux, api func(string, http.HandlerFunc)) {
 	api("POST /api/collections/list", h.handleListCollections)
+	api("GET /api/collections/order", h.handleCollectionOrder)
+	api("PUT /api/collections/order", h.handleCollectionOrder)
 	api("POST /api/collections", h.handleCreateCollection)
 	api("POST /api/collections/bulk", h.handleBulkCollections)
 	api("POST /api/collections/preview", h.handlePreviewCollection)
@@ -76,6 +78,7 @@ func (h *Handler) collectionRoutes(mux *route.Mux, api func(string, http.Handler
 	api("GET /api/collections/{id}/saved-build", h.handleSavedCollectionBuild)
 	api("PUT /api/collections/{id}", h.handleUpdateCollection)
 	api("DELETE /api/collections/{id}", h.handleDeleteCollection)
+	api("PUT /api/collections/{id}/favorite", h.handleSetCollectionFavorite)
 	api("POST /api/collections/{id}/reset", h.handleResetEtherCollection)
 	api("POST /api/collections/{id}/rebuild", h.handleRebuildCollection)
 	api("GET /api/collections/{id}/rebuild", h.handleCollectionRebuildStatus)
@@ -100,6 +103,8 @@ func (h *Handler) collectionRoutes(mux *route.Mux, api func(string, http.Handler
 	api("PUT /api/catalog/title/{key}/episode-order", h.handleTitleEpisodeOrder)
 	api("GET /api/catalog/title/{key}/tags", h.handleCatalogTags)
 	api("PUT /api/catalog/title/{key}/tags", h.handleCatalogTags)
+	api("GET /api/catalog/tags", h.handleCatalogTagList)
+	api("POST /api/catalog/tags/bulk", h.handleCatalogBulkTags)
 	api("GET /api/catalog/title/{key}/library", h.handleCatalogTitleLibrary)
 	api("PUT /api/catalog/title/{key}/library", h.handleCatalogTitleLibrary)
 	api("DELETE /api/catalog/title/{key}/library", h.handleCatalogTitleLibrary)
@@ -108,11 +113,13 @@ func (h *Handler) collectionRoutes(mux *route.Mux, api func(string, http.Handler
 	api("GET /api/catalog/title/{key}/releases", h.handleCatalogTitleReleases)
 	mux.HandleFunc("GET /api/image", h.handleImage)
 	mux.HandleFunc("GET /api/image/generated", h.handleGeneratedImage)
+	api("POST /api/image/remote", h.handleRemoteImage)
 }
 
 // collectionView is a spec plus browser-loadable artwork.
 type collectionView struct {
 	core.CollectionSpec
+	Favorite     bool                    `json:"favorite,omitempty"`
 	ArtworkURL   string                  `json:"artworkUrl,omitempty"`
 	VisibleCount *collectionVisibleCount `json:"visibleCount,omitempty"`
 }
@@ -191,24 +198,109 @@ func decodeSpec(r *http.Request) (core.CollectionSpec, error) {
 	return s, nil
 }
 
+type collectionFavorites interface {
+	CollectionFavorites(context.Context, int64) (map[string]bool, error)
+	SetCollectionFavorite(context.Context, int64, string, bool) error
+}
+
+func collectionFavoriteAccount(ctx context.Context) (int64, bool) {
+	access, _ := RequestAccess(ctx)
+	if access.Admins {
+		return access.AdministratorID, true
+	}
+	return access.OwnerID, access.Owner
+}
+
+func (h *Handler) handleSetCollectionFavorite(w http.ResponseWriter, r *http.Request) {
+	userID, signedIn := collectionFavoriteAccount(r.Context())
+	if !signedIn {
+		writeError(w, http.StatusForbidden, "collection_favorite_sign_in", "Sign in to save favorites.")
+		return
+	}
+	favorites, ok := h.deps.Collections.(collectionFavorites)
+	if !ok {
+		h.writeServiceError(w, core.ErrNotFound)
+		return
+	}
+	var req struct {
+		Favorite *bool `json:"favorite"`
+	}
+	if err := decodeJSON(r, &req); err != nil || req.Favorite == nil {
+		writeError(w, http.StatusBadRequest, "invalid_favorite", "Choose whether to save this collection as a favorite.")
+		return
+	}
+	if err := favorites.SetCollectionFavorite(r.Context(), userID, r.PathValue("id"), *req.Favorite); err != nil {
+		h.writeServiceError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+type collectionOrderStore interface {
+	CollectionTabOrder(context.Context) (core.CollectionTabOrder, error)
+	SetCollectionTabOrder(context.Context, core.CollectionTabOrder, []string) error
+	OrderCollectionSpecs(context.Context, []core.CollectionSpec) error
+}
+
+func (h *Handler) handleCollectionOrder(w http.ResponseWriter, r *http.Request) {
+	prefs, ok := h.deps.Collections.(collectionOrderStore)
+	if !ok {
+		h.writeServiceError(w, core.ErrNotAvailable)
+		return
+	}
+	if r.Method == http.MethodPut {
+		var request struct {
+			Mode core.CollectionTabOrder `json:"mode"`
+			IDs  []string                `json:"ids"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, maxBodyBytes+1)).Decode(&request); err != nil {
+			h.writeServiceError(w, errBadJSON)
+			return
+		}
+		if err := prefs.SetCollectionTabOrder(r.Context(), request.Mode, request.IDs); err != nil {
+			h.writeServiceError(w, err)
+			return
+		}
+	}
+	mode, err := prefs.CollectionTabOrder(r.Context())
+	if err != nil {
+		h.writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"mode": mode})
+}
+
 func (h *Handler) handleListCollections(w http.ResponseWriter, r *http.Request) {
 	specs, err := h.deps.Collections.ListSpecs(r.Context())
 	if err != nil {
 		h.writeServiceError(w, err)
 		return
 	}
-	// Owner collections first (newest edits first), then built-ins.
-	sort.SliceStable(specs, func(i, j int) bool {
-		if specs[i].BuiltIn != specs[j].BuiltIn {
-			return !specs[i].BuiltIn
+	if prefs, ok := h.deps.Collections.(collectionOrderStore); ok {
+		if err := prefs.OrderCollectionSpecs(r.Context(), specs); err != nil {
+			h.writeServiceError(w, err)
+			return
 		}
-		return false
-	})
+	} else {
+		sort.SliceStable(specs, func(i, j int) bool { return !specs[i].BuiltIn && specs[j].BuiltIn })
+	}
+	var favorites map[string]bool
+	if userID, signedIn := collectionFavoriteAccount(r.Context()); signedIn {
+		if prefs, ok := h.deps.Collections.(collectionFavorites); ok {
+			favorites, err = prefs.CollectionFavorites(r.Context(), userID)
+			if err != nil {
+				h.writeServiceError(w, err)
+				return
+			}
+		}
+	}
 	// Each collection is encoded on its own, so one that cannot be encoded
 	// is left out with a logged warning instead of failing the whole list.
 	out := make([]json.RawMessage, 0, len(specs))
 	for _, s := range specs {
-		b, err := json.Marshal(viewOf(s))
+		view := viewOf(s)
+		view.Favorite = favorites[s.ID]
+		b, err := json.Marshal(view)
 		if err != nil {
 			h.log.Warn("admin: collection left out of the list; it could not be encoded", "id", s.ID, "name", s.Name, "err", err)
 			continue

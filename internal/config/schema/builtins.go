@@ -176,7 +176,6 @@ func Builtins() []Builtin {
 				{Key: "maintenanceStart", Label: extend.T("Maintenance window starts"), Kind: KindText, Help: extend.T("24-hour local time."), Placeholder: "03:00"},
 				{Key: "maintenanceEnd", Label: extend.T("Maintenance window ends"), Kind: KindText, Help: extend.T("May wrap past midnight."), Placeholder: "06:00"},
 				{Key: "feedUrl", Label: extend.T("Update feed"), Kind: KindText, Help: extend.T("Leave empty for the official feed."), Wide: true},
-				{Key: "maxDrain", Label: extend.T("Wait for playback to finish"), Kind: KindDuration, Help: extend.T("How long a clustered node waits for current playback to end before installing. Leave empty to wait 30 minutes. A server on its own waits until nobody is watching.")},
 			}},
 		}}},
 		// SPIKE
@@ -265,6 +264,11 @@ func Builtins() []Builtin {
 				{Key: "trustedProxyCIDRs", Label: extend.T("Trusted reverse proxies"), Kind: KindList, Help: extend.T("IP addresses, CIDR ranges or host names of reverse proxies on other machines (such as Caddy or Nginx) whose forwarded client IP headers Ether should trust. A Docker container name such as nginx-proxy-manager also works and keeps working when the container gets a new address. Proxies on this computer are already trusted."), Placeholder: "192.168.1.5, 10.0.0.0/8"},
 				{Key: "logLevel", Label: extend.T("Log level"), Kind: KindSelect, Options: []Option{{Value: "debug", Label: extend.T("Debug")}, {Value: "info", Label: extend.T("Info")}, {Value: "warn", Label: extend.T("Warnings")}, {Value: "error", Label: extend.T("Errors only")}}},
 				{Key: "clusterWeight", Label: extend.T("Node weight"), Kind: KindNumber, Help: extend.T("This computer's share of each provider's connections and request limits, relative to the others. 2 gets twice the share of a computer at 1; 0 means 1."), Min: F(0), Max: F(100), Step: F(1)},
+			}},
+		}}},
+		{ID: "clusterUpdates", ConfigKey: "updates", Label: extend.T("Cluster updates"), Schema: Schema{Groups: []Group{
+			{Title: extend.T("Cluster updates"), Fields: []Field{
+				{Key: "maxDrain", Label: extend.T("Wait for playback to finish"), Kind: KindDuration, Help: extend.T("Leave this blank to let each node wait up to 30 minutes for playback to finish before updating.")},
 			}},
 		}}},
 		// QUALITY_*

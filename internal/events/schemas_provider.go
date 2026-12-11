@@ -76,6 +76,8 @@ type ProviderDebridFailedPayload struct {
 	ProviderName string `json:"providerName,omitempty" event:"label=Provider name;example=Real-Debrid"`
 	InfoHash     string `json:"infoHash" event:"label=Torrent info hash;example=0123456789abcdef0123456789abcdef01234567"`
 	TitleKey     string `json:"titleKey,omitempty" event:"label=Title key;example=movie:603"`
+	TitleName    string `json:"titleName,omitempty" event:"label=Title or release name"`
+	AccountFault bool   `json:"accountFault,omitempty" event:"label=Provider account failure"`
 	Error        string `json:"error" event:"label=Error message;example=provider refused torrent"`
 }
 
@@ -86,6 +88,10 @@ type ProviderConnectionsSaturatedPayload struct {
 	ActiveConnections int    `json:"activeConnections" event:"label=Active connections;example=20"`
 	MaxConnections    int    `json:"maxConnections" event:"label=Max connections;example=20"`
 	WaitingReaders    int    `json:"waitingReaders" event:"label=Waiting readers;example=4"`
+	PlaybackWaitMS    int64  `json:"playbackWaitMs,omitempty" event:"label=Play wait;duration_ms;unit=ms"`
+	TitleName         string `json:"titleName,omitempty" event:"label=Title name"`
+	ViewerName        string `json:"viewerName,omitempty" event:"label=Viewer name"`
+	DeviceName        string `json:"deviceName,omitempty" event:"label=Device name"`
 }
 
 // RegisterProviderSchemas registers all built-in provider event schemas.

@@ -98,6 +98,22 @@ func (g *Grants) IssueRefresh(ctx context.Context, surface, access string, devic
 	return token, nil
 }
 
+// VerifyRefreshDevice identifies tokens from an active device family. A
+// consumed token can still identify the device for a retry of its rotation.
+func (g *Grants) VerifyRefreshDevice(ctx context.Context, surface, token string, device core.Device) (bool, error) {
+	hash, ok := refreshHash(token)
+	if !ok || surface == "" || surface == SurfaceOwnerAPI {
+		return false, nil
+	}
+	now := g.now().UnixMilli()
+	var found int
+	err := g.db.QueryRowContext(ctx, `SELECT 1 FROM identity_refresh_tokens t JOIN identity_refresh_families f ON f.id=t.family_id JOIN auth_users u ON u.id=f.viewer_id JOIN identity_grants g ON g.hash=f.access_hash WHERE t.hash=? AND f.surface=? AND f.device_id=? AND f.revoked=0 AND g.revoked=0 AND f.absolute_expiry>? AND f.idle_expiry>? AND u.active=1 AND (u.origin<>'dlna_guest' OR f.surface='dlna')`, hash, surface, device.ID, now, now).Scan(&found)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
 // Refresh rotates a family atomically. Replaying a consumed token revokes the
 // family and its current access grant. Clients must serialize refreshes and
 // must not retry an already successful rotation with the previous token.

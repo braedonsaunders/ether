@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
+	"net/http"
 	"slices"
 	"time"
 
@@ -313,6 +314,20 @@ type steadyAdmission struct {
 	info        *core.MediaInfo
 	class       string        // allocation class of its source
 	startBudget time.Duration // post-probe output startup window
+	outage      bool          // every candidate returned a confirmed source failure
+}
+
+func confirmedSteadyOutage(candidates int, failures []TuneInputFailure) bool {
+	if candidates == 0 || len(failures) != candidates {
+		return false
+	}
+	for _, failure := range failures {
+		if !(failure.UpstreamStatus >= 400 && failure.UpstreamStatus != http.StatusTooManyRequests ||
+			failure.Code == "network" || failure.Code == "dns") {
+			return false
+		}
+	}
+	return true
 }
 
 // admitSteady probes the best input of channel c through a relay grant that
@@ -320,10 +335,10 @@ type steadyAdmission struct {
 // bytes the probe already read on the same provider connection. It returns
 // a refusal reason when the tune must take a direct path.
 func (s *Service) admitSteady(ctx context.Context, c Channel) (*steadyAdmission, string, string, error) {
-	return s.admitSteadySeed(ctx, c, nil, nil)
+	return s.admitSteadySeed(ctx, c, nil, nil, nil)
 }
 
-func (s *Service) admitSteadySeed(ctx context.Context, c Channel, direct *directStreamState, manifest *cachedManifest) (*steadyAdmission, string, string, error) {
+func (s *Service) admitSteadySeed(ctx context.Context, c Channel, direct *directStreamState, manifest *cachedManifest, relaySeed **steadyLink) (*steadyAdmission, string, string, error) {
 	if _, ok := s.transcoder().(continuousBudget); !ok {
 		return nil, steadyRefusedNoTranscoder, "transcoder runs no continuous outputs", nil
 	}
@@ -348,7 +363,7 @@ func (s *Service) admitSteadySeed(ctx context.Context, c Channel, direct *direct
 	if probed == nil && !errors.Is(last, ErrProviderBusy) && !errors.Is(last, ErrProviderAccountInactive) && s.coldFallbackAllowed(c) && ctx.Err() == nil {
 		// Start the selected slate on the continuous output. Its planner
 		// keeps retrying the provider without interrupting the viewer.
-		probed = &steadyAdmission{shape: s.steadyShapeFor(nil)}
+		probed = &steadyAdmission{shape: s.steadyShapeFor(nil), outage: confirmedSteadyOutage(len(candidates), failures)}
 	}
 	if probed == nil {
 		if ctx.Err() != nil && len(failures) == 0 {
@@ -359,6 +374,13 @@ func (s *Service) admitSteadySeed(ctx context.Context, c Channel, direct *direct
 		return nil, "", "", &detail
 	}
 	if code, detail := steadyRefusal(probed.info); code != "" {
+		if relaySeed != nil && probed.link != nil && probed.info.Container == "mpegts" &&
+			(code == steadyRefusedUHD || code == steadyRefusedHDR) {
+			// Keep the already-probed TS tap open for the initial relay tune.
+			// Its own grant still performs the normal source and header checks.
+			*relaySeed = probed.link
+			return nil, code, detail, nil
+		}
 		probed.link.close(s)
 		return nil, code, detail, nil
 	}
@@ -455,7 +477,11 @@ func (s *Service) probeSteadyLink(ctx context.Context, sniffBudget time.Duration
 	// revokeInput runs, so revoking the probe does not close the provider
 	// connection right before the decoder opens it.
 	s.retainProbedTap(probe, link.ss)
-	return s.probeSessionInput(ctx, probe)
+	info, err := s.probeSessionInput(ctx, probe)
+	if err != nil {
+		return nil, Diagnose("probe", err)
+	}
+	return info, nil
 }
 
 func (s *Service) retainProbedTap(from, into *session) {

@@ -183,7 +183,11 @@ func (a *App) buildSources(ctx context.Context, cfg config.Config) error {
 		return a.livetv.AcquireProvider(ctx, id)
 	}, DB: a.db, Logger: log.With("component", "debrid"), OnChange: a.publishDashboard, Events: a.eventBus})
 	a.debrid.SetVault(a.vault)
-	ss := a.initStreamSources(a.indexers)
+	innerIndexer := core.Indexer(a.indexers)
+	if a.opts.FixtureMedia != nil {
+		innerIndexer = a.opts.FixtureMedia
+	}
+	ss := a.initStreamSources(innerIndexer)
 	ss.SetAnimeIDs(a.addons.AnimeIDs())
 	ss.SetSpecialEpisodes(specials)
 	usenetReady := func() bool {
@@ -197,15 +201,20 @@ func (a *App) buildSources(ctx context.Context, cfg config.Config) error {
 		}
 		return false
 	}
-	ss.SetUsenetReady(usenetReady)
+	if a.opts.FixtureMedia == nil {
+		ss.SetUsenetReady(usenetReady)
+	}
 	eng := ss.WrapEngine(a.engine)
 	a.media = debrid.NewEngine(a.debrid, debrid.EngineOptions{Inner: eng, Health: eng, Cache: a.cache, MemoryCache: a.memoryCache, Logger: log.With("component", "debrid")})
 	a.closers = append(a.closers, func() { a.media.Close() })
 	a.sources = debrid.NewIndexer(&livetv.VODIndexer{Inner: ss, Service: func() *livetv.Service { return a.livetv }}, a.debrid)
 	a.sources.SetPackNamer(a.engine)
-	a.sources.SetUsenetReady(func() bool {
-		return usenetReady() || a.hasEnabledPluginSources()
-	})
+	// Only a Usenet provider makes a Usenet release playable. A plugin
+	// source only means the setup is not missing sources; counting it as
+	// Usenet readiness kept every Usenet release in Play with no provider,
+	// so each failed before any other source was tried.
+	a.sources.SetUsenetReady(usenetReady)
+	a.sources.SetPluginSources(a.hasEnabledPluginSources)
 	indexer := core.Indexer(parityIndexer(a.sources, dataDir))
 	health := core.HealthChecker(parityHealth(a.media, dataDir))
 	animeCour := resolver.AnimeCour(a.addons)
@@ -216,7 +225,7 @@ func (a *App) buildSources(ctx context.Context, cfg config.Config) error {
 		return a.fetcher == nil || a.fetcher.HasServingProvider()
 	}
 	if a.opts.FixtureMedia != nil {
-		indexer, health = a.opts.FixtureMedia, a.opts.FixtureMedia
+		indexer, health = ss, ss.WrapEngine(a.opts.FixtureMedia)
 		animeCour = nil
 		animeIDs = nil
 		releaseTitleIDs = nil

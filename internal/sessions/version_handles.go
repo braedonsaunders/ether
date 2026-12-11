@@ -120,9 +120,9 @@ func (v *versionHandles) versionOffers(ctx context.Context, scope frontend.Versi
 	if limit := v.broker.deps.BitrateLimit(viewer); limit > 0 && (caps.MaxBitrateKbps == 0 || limit < caps.MaxBitrateKbps) {
 		caps.MaxBitrateKbps = limit
 	}
-	// A plugin kind item's version menu comes from its own /resolve sources,
-	// not the catalogue release pipeline.
-	if item.IsPluginKey() {
+	// A plugin or personal local kind item's version menu comes from its own
+	// sources, not the catalogue release pipeline.
+	if v.broker.isKindKey(item) {
 		if v.broker.deps.KindVersions == nil {
 			return nil, nil, core.ErrNotFound
 		}
@@ -315,13 +315,16 @@ func (v *versionHandles) ResolveListed(ctx context.Context, scope frontend.Versi
 	if handle == "" {
 		return frontend.VersionTarget{}, core.ErrNotFound
 	}
-	if scope.Viewer != nil && !item.IsPluginKey() {
+	if scope.Viewer != nil && !v.broker.isKindKey(item) {
 		shown := v.broker.shownVersionOffer(v.protocol, scope.Viewer.ID, scope.Device.ID, handle)
-		if shown.ID != "" && versionID(v.key, v.protocol, item, shown.ID) == handle {
+		for _, selector := range []string{core.ExactVersionRelease(shown.ID, shown), shown.ID} {
+			if selector == "" || versionID(v.key, v.protocol, item, selector) != handle {
+				continue
+			}
 			if _, _, err := v.authorizeVersionParent(ctx, scope, item); err != nil {
 				return frontend.VersionTarget{}, err
 			}
-			return v.admitListedVersion(ctx, item, handle, shown.ID)
+			return v.admitListedVersion(ctx, item, handle, selector)
 		}
 		// A different node can reconstruct the same configured menu without
 		// relying on another node's memories or a live release listing.
@@ -334,9 +337,14 @@ func (v *versionHandles) ResolveListed(ctx context.Context, scope frontend.Versi
 			caps.MaxBitrateKbps, caps.DefaultRemoteBitrate = 0, false
 			if versions, err := project(ctx, core.ResolveRequest{Title: title, Client: caps, User: viewer}, core.MaxVariants, false); err == nil {
 				for _, slot := range versions {
-					if !slot.Auto && slot.ID != "" && len(slot.ID) <= 512 && versionID(v.key, v.protocol, item, slot.ID) == handle {
-						v.RememberVersionOffer(scope, handle, slot)
-						return v.admitListedVersion(ctx, item, handle, slot.ID)
+					if slot.Auto {
+						continue
+					}
+					for _, selector := range []string{core.ExactVersionRelease(slot.ID, slot), slot.ID} {
+						if selector != "" && len(selector) <= 512 && versionID(v.key, v.protocol, item, selector) == handle {
+							v.RememberVersionOffer(scope, handle, slot)
+							return v.admitListedVersion(ctx, item, handle, selector)
+						}
 					}
 				}
 			}
@@ -362,13 +370,48 @@ func (v *versionHandles) admitListedVersion(ctx context.Context, item core.Ratin
 	return frontend.VersionTarget{Item: item, Release: release}, nil
 }
 
+func (v *versionHandles) ResolveListedPrefix(ctx context.Context, scope frontend.VersionScope, item core.RatingKey, prefix string) (string, frontend.VersionTarget, error) {
+	if len(prefix) != 8 || scope.Protocol != "jellyfin" || !item.IsLocalFileKey() || !frontend.InfuseJellyfin(scope.Device.Client) {
+		return "", frontend.VersionTarget{}, core.ErrNotFound
+	}
+	if _, err := hex.DecodeString(prefix); err != nil {
+		return "", frontend.VersionTarget{}, core.ErrNotFound
+	}
+	_, offered, err := v.allowedOffers(ctx, scope, item)
+	if err != nil {
+		return "", frontend.VersionTarget{}, err
+	}
+	var match, selected string
+	for release := range offered {
+		handle := v.ListedHandle(scope, item, release)
+		if len(handle) < len(prefix) || !strings.EqualFold(handle[:len(prefix)], prefix) {
+			continue
+		}
+		if match != "" {
+			return "", frontend.VersionTarget{}, core.ErrNotFound
+		}
+		match, selected = handle, release
+	}
+	if match == "" {
+		return "", frontend.VersionTarget{}, core.ErrNotFound
+	}
+	target, err := v.admitListedVersion(ctx, item, match, selected)
+	return match, target, err
+}
+
 func (v *versionHandles) Resolve(ctx context.Context, scope frontend.VersionScope, handle string) (frontend.VersionTarget, error) {
 	item, release, err := v.resolveRecord(ctx, scope, handle)
 	return frontend.VersionTarget{Item: item, Release: release}, err
 }
 
+// LookupStoredVersion reports a handle with no stored row as
+// frontend.ErrVersionNotStored, so a caller can skip Resolve, which reads
+// the same row first and fails the same way.
 func (v *versionHandles) LookupStoredVersion(ctx context.Context, scope frontend.VersionScope, handle string) (frontend.VersionTarget, error) {
-	item, release, err := v.lookupRow(frontend.WithQuietIdentity(ctx), scope, handle)
+	item, release, missing, err := v.lookupStoredRow(frontend.WithQuietIdentity(ctx), scope, handle)
+	if missing {
+		err = frontend.ErrVersionNotStored
+	}
 	return frontend.VersionTarget{Item: item, Release: release}, err
 }
 
@@ -450,12 +493,19 @@ func (v *versionHandles) resolveRecord(ctx context.Context, scope frontend.Versi
 // lookupRow reads the version an id names. It does not check that the
 // viewer is offered the release; resolveRecord does that.
 func (v *versionHandles) lookupRow(ctx context.Context, scope frontend.VersionScope, handle string) (core.RatingKey, string, error) {
+	item, release, _, err := v.lookupStoredRow(ctx, scope, handle)
+	return item, release, err
+}
+
+// lookupStoredRow is lookupRow that also reports whether the SELECT ran and
+// found no row for the handle (missing), as opposed to any other failure.
+func (v *versionHandles) lookupStoredRow(ctx context.Context, scope frontend.VersionScope, handle string) (core.RatingKey, string, bool, error) {
 	handle = normalizeVersionHandle(handle)
 	if scope.Protocol != v.protocol || scope.Device.ID == "" || scope.Viewer == nil || handle == "" {
-		return 0, "", core.ErrNotFound
+		return 0, "", false, core.ErrNotFound
 	}
 	if _, err := v.broker.viewer(ctx, scope.Viewer); err != nil {
-		return 0, "", err
+		return 0, "", false, err
 	}
 	var item, seen int64
 	var release string
@@ -465,12 +515,12 @@ func (v *versionHandles) lookupRow(ctx context.Context, scope frontend.VersionSc
 		_, _ = v.db.ExecContext(ctx, `UPDATE sessions_version_ids SET seen_at=? WHERE handle=? AND seen_at<?`, v.broker.deps.Now().Unix(), handle, v.broker.deps.Now().Add(-versionIDSeen).Unix())
 	}
 	if errors.Is(err, sql.ErrNoRows) {
-		return 0, "", core.ErrNotFound
+		return 0, "", true, core.ErrNotFound
 	}
 	if err != nil {
-		return 0, "", err
+		return 0, "", false, err
 	}
-	return core.RatingKey(item), release, nil
+	return core.RatingKey(item), release, false, nil
 }
 
 func (v *versionHandles) MatchSession(ctx context.Context, scope frontend.VersionScope, handle, sessionID string) error {
@@ -479,7 +529,7 @@ func (v *versionHandles) MatchSession(ctx context.Context, scope frontend.Versio
 	if err != nil {
 		return err
 	}
-	if item.IsPluginKey() {
+	if v.broker.isKindKey(item) {
 		if _, _, err := v.resolveRecord(ctx, scope, handle); err != nil {
 			return err
 		}

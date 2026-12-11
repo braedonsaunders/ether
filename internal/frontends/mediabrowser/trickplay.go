@@ -2,18 +2,32 @@ package mediabrowser
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
+	"image"
+	"image/color"
+	"image/draw"
+	"image/jpeg"
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
 	kitimages "github.com/braedonsaunders/ether/internal/frontend/kit/images"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/lru"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
 )
+
+const trickplaySheetRoute = "/Videos/{id}/Trickplay/{width}/{name}"
+
+func trickplaySheetIndex(name string) (int, bool) {
+	index, err := strconv.Atoi(strings.TrimSuffix(strings.ToLower(name), ".jpg"))
+	return index, err == nil && index >= 0
+}
 
 func (i *instance) trickplayImage(w http.ResponseWriter, r *http.Request) {
 	tiles, ok := i.host.Sessions.(frontend.TrickplayTiles)
@@ -36,23 +50,66 @@ func (i *instance) trickplayImage(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	name := strings.TrimSuffix(strings.ToLower(r.PathValue("name")), ".jpg")
-	index, err := strconv.Atoi(name)
-	if err != nil || index < 0 {
+	index, ok := trickplaySheetIndex(r.PathValue("name"))
+	if !ok {
 		http.NotFound(w, r)
 		return
 	}
-	if _, ok := i.authorizePlaybackItem(r, viewer, key); !ok {
+	title, ok := i.authorizePlaybackItem(r, viewer, key)
+	if !ok {
 		http.NotFound(w, r)
 		return
 	}
 	access := frontend.SessionAccess{Viewer: viewer, Device: device(r), Protocol: i.protocol}
-	offer, ok := tiles.TrickplayOffer(r.Context(), access, key)
-	if !ok || offer.Width != width {
+	findroid := findroidTrickplay(access)
+	ctx := i.identityContext(r)
+	current, ready := tiles.TrickplayOffer(ctx, access, key)
+	offer, ok := current, ready
+	if findroid {
+		if advertised, found := i.findroidOffers.get(access, key, width); found {
+			offer, ok = advertised, true
+		} else if !mbDeclaredNonVideo(title) {
+			catalog, available := i.catalogTrickplayOffer(ctx, title.Runtime)
+			catalog = frontend.FindroidSheetOffer(catalog)
+			if !ready && !current.Failed {
+				offer, ok = catalog, available
+			} else if available && sameTrickplayGrid(current, catalog) {
+				offer.Count = max(current.Count, catalog.Count)
+			}
+		}
+		ok = ok || offer.Failed
+	}
+	if !ok || offer.Width != width || offer.Columns <= 0 || offer.Rows <= 0 || offer.Count <= 0 {
 		http.NotFound(w, r)
 		return
 	}
-	body, err := tiles.TrickplaySheet(r.Context(), access, key, index)
+	last := lastTrickplaySheet(offer)
+	// Findroid includes one request past the end of its advertised grid.
+	if findroid && index == last+1 {
+		index = last
+	} else if index > last {
+		http.NotFound(w, r)
+		return
+	}
+	var body []byte
+	if !findroid {
+		body, err = tiles.TrickplaySheet(ctx, access, key, index)
+	} else {
+		// The catalog can be longer than the selected release. Reuse the
+		// release's last frame window for the advertised tail.
+		if current.Count > 0 && sameTrickplayGrid(current, offer) {
+			body, err = tiles.TrickplaySheet(ctx, access, key, min(index, lastTrickplaySheet(current)))
+		} else if !ready && current.Count == 0 {
+			body, err = tiles.TrickplaySheet(ctx, access, key, index)
+		}
+		if err != nil || len(body) == 0 {
+			if current.Failed {
+				body, err = i.findroidFallbackSheet(r, access, key, title, offer)
+			} else {
+				err = frontend.ErrNotAvailable
+			}
+		}
+	}
 	if errors.Is(err, frontend.ErrNotAvailable) {
 		w.Header().Set("Retry-After", "1")
 		w.Header().Set("Cache-Control", "no-store")
@@ -65,8 +122,12 @@ func (i *instance) trickplayImage(w http.ResponseWriter, r *http.Request) {
 	}
 	// Sheets are re-validated, not cached blind: one can still be a partial
 	// render. The ETag keeps a scrub from re-downloading unchanged tiles.
-	w.Header().Set("Cache-Control", kitimages.Revalidate)
-	if kitimages.NotModified(w, r, kitimages.ETag(body, "image/jpeg")) {
+	if findroid {
+		w.Header().Set("Cache-Control", "no-store")
+	} else {
+		w.Header().Set("Cache-Control", kitimages.Revalidate)
+	}
+	if !findroid && kitimages.NotModified(w, r, kitimages.ETag(body, "image/jpeg")) {
 		return
 	}
 	w.Header().Set("Content-Type", "image/jpeg")
@@ -75,6 +136,117 @@ func (i *instance) trickplayImage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_, _ = w.Write(body)
+}
+
+// Permanently failed preview sources can still display title artwork.
+func (i *instance) findroidFallbackSheet(r *http.Request, access frontend.SessionAccess, key frontend.RatingKey, title frontend.Title, offer frontend.TrickplayOffer) ([]byte, error) {
+	cell := image.Rect(0, 0, offer.Width, offer.Height)
+	canvas := image.NewRGBA(image.Rect(0, 0, cell.Dx()*offer.Columns, cell.Dy()*offer.Rows))
+	draw.Draw(canvas, canvas.Bounds(), image.NewUniform(color.RGBA{R: 68, G: 78, B: 94, A: 255}), image.Point{}, draw.Src)
+	if img := i.findroidFallbackStill(r, access, key, title, offer); img != nil {
+		for row := range offer.Rows {
+			for col := range offer.Columns {
+				point := image.Pt(col*cell.Dx(), row*cell.Dy()).Add(cell.Max.Sub(img.Bounds().Size()).Div(2))
+				draw.Draw(canvas, image.Rectangle{Min: point, Max: point.Add(img.Bounds().Size())}, img, img.Bounds().Min, draw.Over)
+			}
+		}
+	}
+	var buf bytes.Buffer
+	err := jpeg.Encode(&buf, canvas, &jpeg.Options{Quality: 80})
+	return buf.Bytes(), err
+}
+
+func (i *instance) findroidFallbackStill(r *http.Request, access frontend.SessionAccess, key frontend.RatingKey, title frontend.Title, offer frontend.TrickplayOffer) image.Image {
+	art := i.host.Artwork
+	if art == nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(frontend.WithoutArtworkMetadata(i.identityContext(r)), 100*time.Millisecond)
+	defer cancel()
+	req := frontend.ArtworkRequest{Viewer: access.Viewer, Device: access.Device, Item: key}
+	transform := frontend.ArtworkTransform{Width: offer.Width, Height: offer.Height, Fit: true, Format: "jpeg"}
+	images, _, err := art.List(ctx, req)
+	if err == nil {
+		for _, kind := range []string{frontend.ImageStill, frontend.ImageBackdrop, frontend.ImageThumb, frontend.ImagePoster} {
+			for _, img := range images {
+				if img.Kind != kind || ctx.Err() != nil {
+					continue
+				}
+				data, _, err := art.Read(ctx, req, img, transform)
+				if err == nil {
+					if still, err := kitimages.DecodeRaster(data); err == nil && still.Bounds().Dx() <= offer.Width && still.Bounds().Dy() <= offer.Height {
+						return still
+					}
+				}
+			}
+		}
+	}
+	if renderer := art.PosterRenderer(); renderer != nil {
+		data, _, err := renderer.Title(r.Context(), frontend.TitlePoster{
+			Key: r.PathValue("id"), Title: title.Title, Year: title.Year, Width: max(1, offer.Height*2/3),
+		})
+		if err == nil {
+			if still, err := kitimages.DecodeRaster(data); err == nil && still.Bounds().Dx() <= offer.Width && still.Bounds().Dy() <= offer.Height {
+				return still
+			}
+		}
+	}
+	return nil
+}
+
+// Findroid requests sheets using the geometry it saw on item detail. Keep
+// that offer across source open, probe and failover; the URL has no source ID.
+type findroidOfferKey struct {
+	viewer int64
+	device string
+	item   frontend.RatingKey
+	width  int
+}
+
+type findroidOffers struct {
+	mu    sync.Mutex
+	cache *lru.Cache[findroidOfferKey, frontend.TrickplayOffer]
+}
+
+func (o *findroidOffers) get(access frontend.SessionAccess, item frontend.RatingKey, width int) (frontend.TrickplayOffer, bool) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.cache == nil {
+		return frontend.TrickplayOffer{}, false
+	}
+	return o.cache.Get(findroidOfferKey{access.Viewer.ID, access.Device.ID, item, width})
+}
+
+func (o *findroidOffers) note(access frontend.SessionAccess, item frontend.RatingKey, offer frontend.TrickplayOffer) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.cache == nil {
+		o.cache = lru.New(lru.Options[findroidOfferKey, frontend.TrickplayOffer]{MaxEntries: 4096})
+	}
+	key := findroidOfferKey{access.Viewer.ID, access.Device.ID, item, offer.Width}
+	if previous, ok := o.cache.Peek(key); ok && sameTrickplayGrid(previous, offer) {
+		offer.Count = max(offer.Count, previous.Count)
+	}
+	o.cache.Add(key, offer)
+}
+
+func findroidTrickplay(access frontend.SessionAccess) bool {
+	return access.Protocol == "jellyfin" && strings.EqualFold(access.Device.Client, "Findroid")
+}
+
+func sameTrickplayGrid(a, b frontend.TrickplayOffer) bool {
+	return a.Width == b.Width && a.Height == b.Height && a.Columns == b.Columns && a.Rows == b.Rows && a.Interval == b.Interval
+}
+
+func lastTrickplaySheet(offer frontend.TrickplayOffer) int {
+	return (offer.Count - 1) / (offer.Columns * offer.Rows)
+}
+
+func (i *instance) catalogTrickplayOffer(ctx context.Context, runtime time.Duration) (frontend.TrickplayOffer, bool) {
+	if source, ok := i.host.Sessions.(frontend.SourceTrickplay); ok && source.SourceTrickplay(ctx, nil, false, nil) {
+		return frontend.DescribeTrickplay(runtime, 10*time.Second, 320)
+	}
+	return frontend.TrickplayOffer{}, false
 }
 
 func (i *instance) attachTrickplay(r *http.Request, viewer *frontend.Viewer, key frontend.RatingKey, dto map[string]any) {
@@ -90,18 +262,22 @@ func (i *instance) attachTrickplay(r *http.Request, viewer *frontend.Viewer, key
 		return
 	}
 	ctx := i.identityContext(r)
-	offer, ok := tiles.TrickplayOffer(ctx, frontend.SessionAccess{Viewer: viewer, Device: device(r), Protocol: i.protocol}, key)
+	access := frontend.SessionAccess{Viewer: viewer, Device: device(r), Protocol: i.protocol}
+	offer, ok := tiles.TrickplayOffer(ctx, access, key)
 	if !ok && !offer.Failed {
 		// Some apps fetch item detail only before playing. Advertise the
 		// shape from the already-loaded runtime without resolving a release.
 		duration, _ := dto["RunTimeTicks"].(int64)
-		if source, configured := i.host.Sessions.(frontend.SourceTrickplay); configured &&
-			duration <= frontend.TrickplayMaxDuration.Nanoseconds()/100 && source.SourceTrickplay(ctx, nil, false, nil) {
-			offer, ok = frontend.DescribeTrickplay(time.Duration(duration)*100, 10*time.Second, 320)
+		if duration > 0 && duration <= frontend.TrickplayMaxDuration.Nanoseconds()/100 {
+			offer, ok = i.catalogTrickplayOffer(ctx, time.Duration(duration)*100)
 		}
 	}
-	if !ok || offer.Width <= 0 || offer.Count <= 0 || offer.Interval <= 0 {
+	if !ok || offer.Width <= 0 || offer.Height <= 0 || offer.Columns <= 0 || offer.Rows <= 0 || offer.Count <= 0 || offer.Interval <= 0 {
 		return
+	}
+	if findroidTrickplay(access) {
+		offer = frontend.FindroidSheetOffer(offer)
+		i.findroidOffers.note(access, key, offer)
 	}
 	sourceID := ids.RatingKeyGUID(key)
 	if sources, ok := dto["MediaSources"].([]any); ok && len(sources) > 0 {

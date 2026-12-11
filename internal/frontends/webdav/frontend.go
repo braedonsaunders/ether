@@ -79,8 +79,10 @@ func (i *instance) Handler() http.Handler {
 		i.router.ServeHTTP(w, r)
 	})
 }
+func (Frontend) ReservedPaths() []string { return []string{"/webdav"} }
+
 func (*instance) Listeners() []frontend.ListenerSpec {
-	return []frontend.ListenerSpec{{Shared: true, PathPrefix: "/webdav"}}
+	return frontend.SharedListenerSpecs(Frontend{}.ReservedPaths())
 }
 func (*instance) Discovery() []frontend.Announcer { return nil }
 func (*instance) Status(context.Context) frontend.Status {

@@ -1,10 +1,12 @@
 package playback
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"strings"
 	"sync/atomic"
@@ -437,7 +439,11 @@ func (m *Manager) streamClientRange(ctx context.Context, w io.Writer, s *session
 		return failure
 	}
 	var rangeStarted time.Time
-	if m.opts.TracePlayback {
+	var openingRange uint32
+	if !core.IsPlaybackProbe(ctx) && s.startupRanges.Load() < 8 {
+		openingRange = s.startupRanges.Add(1)
+	}
+	if m.opts.TracePlayback || (openingRange > 0 && openingRange <= 8) {
 		rangeStarted = time.Now()
 	}
 	count := func(n int) {
@@ -445,8 +451,14 @@ func (m *Manager) streamClientRange(ctx context.Context, w io.Writer, s *session
 		s.bytes.Add(int64(n))
 		if n > 0 {
 			if !rangeStarted.IsZero() {
-				m.log.Info("direct range first write", "session", s.id, "client_id", s.ident.clientID, "offset", vstart, "length", length,
-					"first_write_ms", time.Since(rangeStarted).Milliseconds())
+				level := slog.LevelDebug
+				if m.opts.TracePlayback {
+					level = slog.LevelInfo
+				}
+				m.log.LogAttrs(ctx, level, "direct range first write",
+					slog.String("session", s.id), slog.String("client_id", s.ident.clientID),
+					slog.Int64("offset", vstart), slog.Int64("length", length),
+					slog.Int64("first_write_ms", time.Since(rangeStarted).Milliseconds()))
 				rangeStarted = time.Time{}
 			}
 			g.mu.Lock()
@@ -863,6 +875,17 @@ func (m *Manager) copyRange(ctx context.Context, w io.Writer, g *generation, off
 	encoderRange, _ := ctx.Value(encoderRangeKey{}).(bool)
 	copyOnlyViews, _ := ctx.Value(copyOnlyViewsKey{}).(bool)
 	meter := !background && !core.IsPlaybackProbe(ctx)
+	if meter && !g.sess.caps.NoPlaybackTelemetry {
+		titleName := ""
+		if g.sess.title != nil {
+			titleName = g.sess.title.Title
+		}
+		ctx = core.WithPlaybackRead(ctx, core.PlaybackRead{
+			PlayID: g.sess.id, TitleKey: g.sess.ident.key.String(), TitleName: titleName,
+			ViewerID: g.sess.user.ID, ViewerName: cmp.Or(g.sess.user.Title, g.sess.user.Username),
+			DeviceID: g.sess.caps.ClientID, DeviceName: cmp.Or(g.sess.caps.DeviceName, g.sess.caps.Device),
+		})
+	}
 	ctx = core.WithReadOrigin(ctx, "playback.loopback", "client Range")
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -879,6 +902,10 @@ func (m *Manager) copyRange(ctx context.Context, w io.Writer, g *generation, off
 	}
 	pool := &m.bufs
 	depth := m.opts.ReadAhead
+	indexedPreview, _ := ctx.Value(indexedPreviewReadKey{}).(bool)
+	if indexedPreview {
+		depth = 0
+	}
 	if analysis {
 		pool = &m.analysisBufs
 		depth = min(max(depth, 1), 2)
@@ -913,7 +940,7 @@ func (m *Manager) copyRange(ctx context.Context, w io.Writer, g *generation, off
 			}
 			bp := pool.Get().(*[]byte)
 			want := int64(len(*bp))
-			if first {
+			if first || indexedPreview {
 				// The client is waiting for its first byte: read only up
 				// to the next firstReadAlign boundary (one debrid block)
 				// and write that at once instead of waiting for a whole
@@ -1098,7 +1125,7 @@ func (m *Manager) serveLoopback(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "gone", http.StatusGone)
 		return
 	}
-	if cluster := r.URL.Query().Get("cluster"); cluster != "" {
+	if cluster := r.URL.Query().Get("cluster"); cluster != "" && preview == nil {
 		m.serveIndexedLoopback(w, r, g, cluster)
 		return
 	}
@@ -1108,6 +1135,9 @@ func (m *Manager) serveLoopback(w http.ResponseWriter, r *http.Request) {
 		size:        g.src.Size(),
 		etag:        `"` + g.releaseID() + "-" + g.token[:8] + `"`,
 		contentType: contentTypeForInfo(g.infoSnapshot(), g.src.Name(), sourceMIME(g.src)),
+	}
+	if preview != nil && len(preview.header) != 0 {
+		rep.size = min(previewReadBudget, rep.size+int64(len(preview.header))-preview.cluster)
 	}
 	readCtx := context.WithValue(withViewPolicy(r.Context(), r), encoderRangeKey{}, true)
 	if r.URL.Query().Get("probe") == "1" {
@@ -1137,9 +1167,32 @@ func (m *Manager) serveLoopback(w http.ResponseWriter, r *http.Request) {
 			defer cancel()
 			stop := context.AfterFunc(preview.ctx, cancel)
 			defer stop()
+			if headerSize := int64(len(preview.header)); headerSize != 0 {
+				if start < headerSize {
+					n, err := w.Write(preview.header[start:min(start+length, headerSize)])
+					preview.remaining.Add(-int64(n))
+					if err != nil {
+						return err
+					}
+					if n != int(min(length, headerSize-start)) {
+						return io.ErrShortWrite
+					}
+					if int64(n) == length {
+						return nil
+					}
+					start += int64(n)
+					length -= int64(n)
+				}
+				start += preview.cluster - headerSize
+				ctx = context.WithValue(ctx, indexedPreviewReadKey{}, true)
+			}
 			// Quantities reserved for this read are refunded for bytes not sent.
+			started := time.Now()
 			n, rerr, werr := m.copyFrom(ctx, w, g, start, length, count, true)
 			preview.remaining.Add(-n)
+			if len(preview.header) != 0 {
+				m.log.Debug("indexed seek preview range", "session", g.sess.id, "offset", start, "bytes", n, "elapsed", time.Since(started), "err", errors.Join(rerr, werr))
+			}
 			return errors.Join(rerr, werr)
 		}
 		began, first := time.Now(), true

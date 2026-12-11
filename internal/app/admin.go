@@ -51,7 +51,12 @@ func (a *App) buildAdmin() http.Handler {
 		SQLiteHealth:     a.sqliteHealth,
 		EventBus:         a.eventBus,
 		AuditLog:         a.auditLog(),
+		Problems:         a.problemsHandler(),
 		Admins:           a.adminRoles,
+		HasSeasons:       a.hasSeasons,
+		Season:           a.seasonFor,
+		SeasonPrefs:      a.seasonPrefs,
+		SaveSeasonPrefs:  a.saveSeasonPrefs,
 		Flows:            a.flowsAdminDeps(),
 		FavoritesMirror:  a.favorites,
 		NotInterested:    notInterestedPortal{a},
@@ -93,6 +98,7 @@ func (a *App) buildAdmin() http.Handler {
 		Logger:           a.log.With("component", "admin"),
 		Logs:             a.logs,
 		Support:          a.support,
+		RecordedProblem:  a.recordedProblem,
 		LogDir:           filepath.Join(a.opts.DataDir, "logs"),
 		Version:          a.opts.Version,
 		PlexAuth:         &plexAuth{app: a, pins: map[string]*plextv.PIN{}},
@@ -248,6 +254,9 @@ func (a *App) buildAdmin() http.Handler {
 		SystemLoad:   func(context.Context) any { return a.load.Snapshot() },
 		RetestHardware: func() {
 			a.transcoder.RetestHardware()
+			if a.deployment != nil && a.deployment.encoder != nil {
+				a.deployment.encoder.RetestHardware()
+			}
 		},
 		HWAccelStatus: func(context.Context) any {
 			if a.transcoder == nil {
@@ -259,6 +268,12 @@ func (a *App) buildAdmin() http.Handler {
 				hw["vendor"] = vendor
 			}
 			cap := a.transcoder.Capability()
+			if cap.Reason != "" {
+				hw["reason"] = cap.Reason
+			}
+			if cap.Testing {
+				hw["testing"] = true
+			}
 			if cap.Notice != "" {
 				hw["notice"] = cap.Notice
 				hw["noticeInformational"] = cap.NoticeInformational
@@ -319,6 +334,7 @@ func (a *App) buildAdmin() http.Handler {
 			return a.pluginsRT.catalogImports
 		}(),
 		CatalogHelper:      a.collections,
+		CatalogTags:        a.catalog,
 		TitleManagement:    a,
 		MetadataSources:    a.metadataSources,
 		PluginTitleDetail:  a.pluginTitleDetail,

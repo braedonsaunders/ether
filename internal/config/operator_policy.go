@@ -129,6 +129,24 @@ func loadOperatorPolicy(dataDir string) (operatorpolicy.Policy, []settingLock, e
 
 func compileSettingLock(path string, raw json.RawMessage) (settingLock, error) {
 	lock := settingLock{path: path}
+	if path == "server.contact" {
+		var contact *OwnerContact
+		decoder := json.NewDecoder(bytes.NewReader(raw))
+		decoder.DisallowUnknownFields()
+		if !json.Valid(raw) || decoder.Decode(&contact) != nil || contact == nil {
+			return lock, fmt.Errorf("expected an object with owner contact details")
+		}
+		if problems := ValidateOwner(*contact); len(problems) > 0 {
+			return lock, fmt.Errorf("%s: %s", problems[0].Field, problems[0].Message)
+		}
+		lock.value = NormalizeOwner(*contact)
+		lock.get = func(c Config) any { return c.Server.Contact }
+		lock.set = func(c *Config, value any) { c.Server.Contact = value.(OwnerContact) }
+		return lock, nil
+	}
+	if strings.HasPrefix(path, "server.contact.") {
+		return lock, fmt.Errorf("lock server.contact as a whole")
+	}
 	if host, ok := strings.CutPrefix(path, OutboundRuleLockPrefix); ok {
 		var proxy string
 		rule := OutboundRule{Host: host}

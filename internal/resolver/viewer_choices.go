@@ -478,6 +478,10 @@ func (s *Service) viewerShowChoiceForResolve(req core.ResolveRequest) *ViewerCho
 // stale warm/resume entries do not shadow a newer remembered choice.
 func (s *Service) ActiveViewerChoiceRelease(req core.ResolveRequest) string {
 	if vc := s.viewerTitleChoiceForResolve(req, nil); vc != nil {
+		profile := s.ProfileForTitle(context.Background(), req.Client, req.User, req.Title)
+		if releaseparse.EffectiveThreeDMode(profile.ThreeDMode, req.Client) != core.ThreeDOff {
+			return ""
+		}
 		return vc.Release.ID
 	}
 	return ""
@@ -614,6 +618,9 @@ func (s *Service) SetLocalCacheLookup(fn func(releaseID string) bool) {
 
 // VersionSourceUnavailable checks only recorded failures and rejections.
 func (s *Service) VersionSourceUnavailable(titleKey core.RatingKey, rel core.Release) bool {
+	if s.titleReleaseBlocked(titleKey, rel.ID) {
+		return true
+	}
 	if pin, ok := s.PinFor(titleKey); ok && pin.Release.ID == rel.ID {
 		return false
 	}
@@ -653,6 +660,9 @@ func (s *Service) classifyVariantAvailability(ctx context.Context, titleKey core
 	}
 	if s.VersionSourceUnavailable(titleKey, rel) {
 		return core.VersionUnavailable, "Release is unavailable"
+	}
+	if rel.GrantedLocalFile() {
+		return core.VersionInstant, ""
 	}
 	confirmFile := releaseparse.TorrentNeedsFileCacheConfirmation(rel)
 	if confirmFile {

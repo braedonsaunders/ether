@@ -639,6 +639,25 @@ func (r *previewBatchRunner) Run(_ context.Context, cmd Command) error {
 	return nil
 }
 
+func TestSequentialFindroidPrefetchRetainsFarWindow(t *testing.T) {
+	const interval = 10 * time.Second
+	source := core.TrickplaySource{InputURL: "fixture"}
+	request := func(index int) core.TrickplaySource {
+		src := source
+		src.Request = &core.TrickplayRequest{EarlyFrame: true, Start: time.Duration(index*10) * interval, Slots: 10}
+		return src
+	}
+	job := thumbJob{source: request(0)}
+	for index := 1; index <= 61; index++ {
+		job.enqueuePreview(request(index), interval)
+	}
+	job.enqueuePreview(request(42), interval)
+	last := job.pending[len(job.pending)-1].Request
+	if len(job.pending) != 7 || last.Start != 6100*time.Second || last.Slots != 10 {
+		t.Fatalf("prefetch queue has %d windows and ends at %+v", len(job.pending), last)
+	}
+}
+
 func TestPreviewDemandPersistsOnlyRequestedWindow(t *testing.T) {
 	ctx := context.Background()
 	runner := &previewBatchRunner{}
@@ -664,6 +683,8 @@ func TestPreviewDemandPersistsOnlyRequestedWindow(t *testing.T) {
 	if _, ok := store.TrickplayFrame(source.ReleaseID, 0); ok {
 		t.Fatal("unrequested minute has a JPEG")
 	}
+	store.SetTrickplayFallback(source.ReleaseID, fakeJPEG(10, 10))
+	store.persistPreview(source.ReleaseID, false)
 	if err := store.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -674,6 +695,9 @@ func TestPreviewDemandPersistsOnlyRequestedWindow(t *testing.T) {
 	reopened.wg.Wait()
 	if _, ok := reopened.TrickplayFrame(source.ReleaseID, time.Minute); !ok || len(runner.commands) != 2 {
 		t.Fatal("preview replay did not reuse the durable JPEG")
+	}
+	if _, ok := reopened.TrickplayFrame(source.ReleaseID, 0); ok {
+		t.Fatal("fallback still was restored as a generated preview")
 	}
 	reopened.SetPreviewEnabled(false)
 	reopened.RequestTrickplay(ctx, source)
@@ -730,7 +754,7 @@ func TestPreviewDemandRebuildsPreviewsFromBeforeSeekFix(t *testing.T) {
 	}
 	// Give the stored file the name it had before.
 	key := source.ReleaseID
-	if store.previewFile(key) != stored[0] {
+	if store.previewFile(key, false) != stored[0] {
 		t.Fatal("stored preview not named after the release")
 	}
 	old := filepath.Join(dir, fmt.Sprintf("%x.bif", sha256.Sum256([]byte(key))))

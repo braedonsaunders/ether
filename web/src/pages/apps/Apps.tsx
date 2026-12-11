@@ -1,3 +1,4 @@
+import { ConsoleImage } from "../../components/ConsoleImage";
 import { JellyfinWebClient } from "./JellyfinWebClient";
 import { JellyfinWebLook, customCssTooLong } from "./JellyfinWebLook";
 import { VelaDistribution } from "./VelaDistribution";
@@ -5,7 +6,7 @@ import { VelaSkins } from "./VelaSkins";
 import { Button, Input, SettingsSection, SearchSelect, Switch } from "@braedonsaunders/appkit-ui";
 import { AlertTriangle, FileUp, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Link, useNavigate, useParams } from "react-router-dom";
+import { Link, useParams } from "react-router-dom";
 import { useApp } from "../../app-context";
 import { ErrorPanel, LoadingRows } from "../../components/feedback";
 import { MoreOptions } from "../../components/ConfigSection";
@@ -19,7 +20,6 @@ import { usePageTitle } from "../../lib/document-title";
 import { isPlainObject } from "../../lib/format";
 import { useAsync, useInterval } from "../../lib/hooks";
 import { LANViewer } from "./LANViewer";
-import { XtreamLogins } from "./XtreamLogins";
 import { APIKeysSection } from "./APIKeysSection";
 import { AwayFromHome } from "./AwayFromHome";
 import { PlexApp } from "./PlexApp";
@@ -150,7 +150,9 @@ function WordmarkImage({
   }, [needsFetch, src]);
   const resolved = needsFetch ? blobUrl : src;
   if (!resolved) return null;
-  return <img src={resolved} alt={alt} width={width} height={height} className={className} />;
+  return (
+    <ConsoleImage src={resolved} alt={alt} width={width} height={height} className={className} />
+  );
 }
 
 function VelaSurfacePreview({
@@ -594,7 +596,7 @@ function VelaBranding({
       <SettingsRow
         stacked
         title={t("Live preview")}
-        description={t("How your name and wordmark appear on light and dark Vela surfaces.")}
+
         control={
           <div data-testid="vela-branding-preview" className="grid gap-3 pt-1 sm:grid-cols-2">
             <VelaSurfacePreview
@@ -636,12 +638,7 @@ function VelaSignIn({
   const allOff = !passwordSignIn && !plexSignIn && !quickConnect;
 
   return (
-    <SettingsSection
-      title={t("Sign in")}
-      description={t(
-        "Choose how viewers can sign in to Vela. Your Ether console sign-in is always available.",
-      )}
-    >
+    <SettingsSection title={t("Sign in")}>
       {allOff ? (
         <div
           role="alert"
@@ -657,7 +654,7 @@ function VelaSignIn({
       ) : null}
       <SettingsRow
         title={t("Password")}
-        description={t("Sign in with an Ether username and password.")}
+
         control={
           <Switch
             checked={passwordSignIn}
@@ -668,7 +665,7 @@ function VelaSignIn({
       />
       <SettingsRow
         title={t("Plex")}
-        description={t("Sign in with a shared Plex account when Plex is connected.")}
+
         control={
           <Switch
             checked={plexSignIn}
@@ -856,6 +853,7 @@ function ProtocolSettings({
           }
           serverName={serverName}
         />
+        {(id === "jellyfin" || id === "emby") && <APIKeysSection id={id} />}
         {id === "vela" ? (
           <VelaPortDrawer
             open={velaPortDrawerOpen}
@@ -1112,19 +1110,6 @@ function ProtocolSettings({
           />
         ) : null}
         {id === "jellyfin" && !hidden ? <JellyfinWebClient /> : null}
-        {(id === "jellyfin" || id === "emby") && !hidden ? <APIKeysSection id={id} /> : null}
-        {id === "xtream" && info?.enabled ? <XtreamLogins /> : null}
-        {id.startsWith("plugin:") &&
-        info?.enabled &&
-        info.descriptor.auth === "query_credentials" ? (
-          <XtreamLogins
-            surface={id}
-            title={t("App logins")}
-            description={t("Each viewer signs in to {app} apps with their own app login.", {
-              app: info.descriptor.name || id,
-            })}
-          />
-        ) : null}
         {lanViewer && id !== "dlna" ? (
           <SettingsSection title={t("Browse as")}>
             <LANViewer
@@ -1210,7 +1195,7 @@ function SignInSection({
     <SettingsSection title={t("How people sign in")}>
       <SettingsRow
         title={t("Viewer accounts")}
-        description={t("People sign in with their Ether viewer account.")}
+
         control={
           <Button asChild variant="outline" size="sm">
             <Link to="/viewers">{t("Viewers")}</Link>
@@ -1262,7 +1247,6 @@ export default function Apps() {
   const state = useAsync((signal) => apiFetch<FrontendInfo[]>("/frontends", { signal }), []);
   const configState = useAsync(() => fetchEtherConfig(), []);
   const { tab: routeTab, section: routeSection } = useParams();
-  const navigate = useNavigate();
   const apps = [...(state.data ?? [])].sort(
     (a, b) => appRank(a.descriptor.id) - appRank(b.descriptor.id),
   );
@@ -1288,7 +1272,9 @@ export default function Apps() {
     ...apps
       .filter(
         (info) =>
-          info.enabled || info.descriptor.id === "vela" || pathFor(info.descriptor.id) === routeTab,
+          info.enabled ||
+          ["vela", "jellyfin", "emby"].includes(info.descriptor.id) ||
+          info === matchedApp,
       )
       .map((info) => ({ key: pathFor(info.descriptor.id), label: nameFor(info) })),
   ];
@@ -1298,11 +1284,6 @@ export default function Apps() {
   useEffect(() => {
     setVisited((old) => (old.has(tab) ? old : new Set([...old, tab])));
   }, [tab]);
-  useEffect(() => {
-    if (!state.data || !routeTab || routeTab === "overview") return;
-    const known = state.data.some((info) => pathFor(info.descriptor.id) === routeTab);
-    if (!known) navigate("/apps/overview", { replace: true });
-  }, [state.data, routeTab, navigate]);
   useInterval(() => void state.reload(), 10_000);
   const [error, setError] = useState<unknown>();
   const [busy, setBusy] = useState<string>();
@@ -1325,19 +1306,24 @@ export default function Apps() {
 
   const serverPort = configState.data?.server?.port ?? 32400;
   const serverName = configState.data?.server?.friendlyName || boot?.serverName || "Ether";
+  const unknownTab = Boolean(state.data && routeTab && routeTab !== "overview" && !matchedApp);
 
   return (
     <DomainPage
       title={t("Apps")}
       base="/apps"
       tabs={tabs}
-      active={tab}
+      active={unknownTab ? (routeTab ?? tab) : tab}
       actions={
-        tab === "overview" && state.data ? <OverviewPortConflictChip apps={apps} /> : undefined
+        tab === "overview" && state.data && !unknownTab ? (
+          <OverviewPortConflictChip apps={apps} />
+        ) : undefined
       }
     >
       {tab === "overview" &&
-        (state.error ? (
+        (unknownTab ? (
+          <ErrorPanel error={new Error(t("Not found"))} />
+        ) : state.error ? (
           <ErrorPanel error={state.error} onRetry={() => void state.reload()} />
         ) : !state.data ? (
           <LoadingRows />
@@ -1352,12 +1338,7 @@ export default function Apps() {
                 </Link>
               </p>
             ) : null}
-            <SettingsSection
-              title={t("Apps")}
-              description={t(
-                "Turn apps on or off, copy their address, or open an app to set up devices and ports.",
-              )}
-            >
+            <SettingsSection>
               <div className="divide-y divide-border">
                 {apps.map((info) => (
                   <AppOverviewRow

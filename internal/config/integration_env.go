@@ -14,6 +14,7 @@ import (
 const PublishedAddressesEnv = "ETHER_PUBLISHED_ADDRESSES"
 const PlexLANViewerEnv = "ETHER_PLEX_LAN_VIEWER_ID"
 const PlexClaimEnv = "ETHER_PLEX_CLAIM"
+const OwnerContactEnv = "ETHER_OWNER_CONTACT"
 
 // UsenetServeArticlePrefixEnv fixes usenet.serveArticlePrefix (true or false).
 const UsenetServeArticlePrefixEnv = "ETHER_USENET_SERVE_ARTICLE_PREFIX"
@@ -47,6 +48,14 @@ func IntegrationEnvironmentSet(path string) bool {
 
 func integrationEnvironmentLocks() (map[string]settingLock, error) {
 	locks := make(map[string]settingLock)
+	if raw := strings.TrimSpace(os.Getenv(OwnerContactEnv)); raw != "" {
+		lock, err := compileSettingLock("server.contact", json.RawMessage(raw))
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", OwnerContactEnv, err)
+		}
+		lock.environment = OwnerContactEnv
+		locks[lock.path] = lock
+	}
 	add := func(path, variable string, value any) error {
 		raw, _ := json.Marshal(value)
 		lock, err := compileSettingLock(path, raw)

@@ -83,24 +83,13 @@ func (c *Catalog) childVisibilityCondsOn(p *core.Filter, e childCols) ([]string,
 		args = append(args, vals...)
 	}
 	d := store.DialectOf(c.db)
-	for _, part := range []struct {
-		values []string
-		negate bool
-	}{{p.IncludeCollectionNames, false}, {p.ExcludeCollectionNames, true}} {
-		if len(part.values) == 0 {
-			continue
-		}
-		folded := make([]string, len(part.values))
-		for i, v := range part.values {
-			folded[i] = strings.ToLower(strings.TrimSpace(v))
-		}
-		pred, fArgs := store.FoldInSQL(d, "TRIM("+e.collection+")", folded)
-		if part.negate {
-			pred = "NOT (" + pred + ")"
-		}
-		conds = append(conds, "(TRIM("+e.collection+")='' OR "+pred+")")
-		args = append(args, fArgs...)
+	keySQL := ""
+	if c.ownerCollectionLabels {
+		keySQL = "t.key"
 	}
+	labelConds, labelArgs := c.collectionLabelConds(*p, e.collection, keySQL)
+	conds = append(conds, labelConds...)
+	args = append(args, labelArgs...)
 	for _, part := range []struct {
 		table, column string
 		values        []string

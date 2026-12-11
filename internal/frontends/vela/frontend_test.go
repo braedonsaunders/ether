@@ -92,12 +92,12 @@ func TestVelaProtocolInvariants(t *testing.T) {
 			class, code string
 		}{
 			{&frontend.NoCompatiblePathError{RejectedPaths: []frontend.RejectedPlaybackPath{{Path: "hls", Reasons: []string{"transcode not allowed"}}}}, 422, "playback", "no_compatible_path"},
-			{frontend.ErrArchiveUnstreamable, 422, "source", "archive_unstreamable"},
+			{frontend.ErrArchiveUnstreamable, 422, "source", "playback_unavailable"},
 			{frontend.ErrNotAvailable, 409, "source", "not_available"},
 			{frontend.ErrNotFound, 404, "not-found", "not_found"},
 			{frontend.ErrPolicyUnconfirmed, 403, "policy", "policy_unconfirmed"},
 			{frontend.ErrSourceChanged, 409, "conflict", "source_changed"},
-			{frontend.ErrSourceUnavailable, 502, "source", "source_unavailable"},
+			{frontend.ErrSourceUnavailable, 502, "source", "playback_unavailable"},
 		} {
 			w := httptest.NewRecorder()
 			fail(w, tc.err)
@@ -117,7 +117,7 @@ func TestVelaProtocolInvariants(t *testing.T) {
 			if tc.code == "no_compatible_path" && (len(wire.Error.RejectedPaths) != 1 || wire.Error.RejectedPaths[0].Reasons[0] != "transcode not allowed") {
 				t.Fatal("rejected paths lost", w.Body)
 			}
-			if tc.code == "archive_unstreamable" && wire.Error.Message != "this archive format or compression method cannot be streamed" {
+			if tc.code == "playback_unavailable" && wire.Error.Message != frontend.PlaybackUnavailableMessage() {
 				t.Fatalf("archive_unstreamable message = %q", wire.Error.Message)
 			}
 		}

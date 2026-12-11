@@ -4,14 +4,11 @@ import {
   SearchSelect,
   SettingsSection,
   Spinner,
-  Switch,
   toast,
 } from "@braedonsaunders/appkit-ui";
 import { RefreshCw, X } from "lucide-react";
 import { useCallback, useMemo, useRef, useState, type ReactNode } from "react";
-import { Link } from "react-router-dom";
 import { Artwork } from "../../components/Artwork";
-import { secretConfigured } from "../../components/IntegrationAccount";
 import { ErrorPanel, MutationError } from "../../components/feedback";
 import { NumberInput, PasswordInput } from "../../components/fields";
 import { Section } from "../../components/layout";
@@ -19,7 +16,7 @@ import { TitleSearch } from "../../components/pickers";
 import { titleSubtitle } from "../../components/Poster";
 import { SaveBar, useDraft } from "../../components/SaveBar";
 import { SettingsRow } from "../../components/SettingsRow";
-import { localized, t, tn, tx } from "../../i18n";
+import { localized, t, tn } from "../../i18n";
 import { searchSelectLabels } from "../../i18n/appkit-labels";
 import { apiFetch, errorMessage } from "../../lib/api";
 import type { TitleCard } from "../../lib/contract";
@@ -155,10 +152,25 @@ export function RatingSources({
     const write = async () => {
       const body = draftRef.current;
       if (!body) return;
-      const payload = setup ? { ...body, enabled: true } : body;
       setSaving(true);
       setError(null);
       try {
+        // The integration owns the provider, keys and on/off switch. Keep the
+        // saved connection when changing how scores are shown in Metadata.
+        const latest = accountOnIntegrations
+          ? await apiFetch<RatingSettings>("/discovery/ratings/settings")
+          : body;
+        const payload = setup
+          ? { ...body, enabled: true }
+          : accountOnIntegrations
+            ? {
+                ...latest,
+                critic: body.critic,
+                audience: body.audience,
+                missing: body.missing,
+                cacheHours: body.cacheHours,
+              }
+            : body;
         const next = await apiFetch<RatingSettings>("/discovery/ratings/settings", {
           method: "PUT",
           body: JSON.stringify(payload),
@@ -273,14 +285,7 @@ export function RatingSources({
     return (
       <>
         {setup && error ? <MutationError error={error} /> : null}
-        <SettingsSection
-          title={undefined}
-          footer={
-            <Link to="/metadata/ratings" className="text-sm text-primary underline">
-              {t("Choose which scores apps show")}
-            </Link>
-          }
-        >
+        <SettingsSection>
           {mdblistEndpoint ? (
             <p className="[overflow-wrap:anywhere] px-5 pt-3 text-xs text-fg-muted">
               {t("MDBList uses a custom endpoint ({variable}): {url}", {
@@ -359,47 +364,6 @@ export function RatingSources({
                 "Show IMDb and Rotten Tomatoes scores. Missing scores stay blank. The provider's US content rating (such as TV-G) also rates titles TMDB leaves unrated.",
               )}
             >
-              <SettingsRow
-                title={<label htmlFor="ratings-enabled">{t("External ratings")}</label>}
-                description={
-                  draft.enabled
-                    ? t("On: apps show the scores chosen below.")
-                    : t("Off: apps show the catalogue rating.")
-                }
-                control={
-                  <Switch
-                    id="ratings-enabled"
-                    aria-label={t("External ratings")}
-                    checked={draft.enabled}
-                    onChange={(e) => set({ enabled: e.currentTarget.checked })}
-                  />
-                }
-              />
-              {accountOnIntegrations ? null : providerRow}
-              {accountOnIntegrations ? (
-                <SettingsRow
-                  title={t("Account")}
-                  description={
-                    secretConfigured(draft.apiKey) ? (
-                      <Link to="/services/ratings" className="text-primary underline">
-                        {draft.provider === "mdblist"
-                          ? t("MDBList connected")
-                          : t("OMDb connected")}
-                      </Link>
-                    ) : (
-                      tx("Connect OMDb or MDBList in {link}.", {
-                        link: (
-                          <Link to="/services/ratings" className="text-primary underline">
-                            {t("Integrations")}
-                          </Link>
-                        ),
-                      })
-                    )
-                  }
-                />
-              ) : (
-                keyRow
-              )}
               {(
                 [
                   ["critic", t("Plex rating"), t("The main score on a title's page.")],
@@ -469,12 +433,7 @@ export function RatingSources({
               enabled={Boolean((controlled ? saved : doc.data)?.enabled)}
               dirty={dirty}
             />
-            <Section
-              title={t("Available scores")}
-              description={t(
-                "Availability varies by title and provider. Missing scores stay blank.",
-              )}
-            >
+            <Section title={t("Available scores")}>
               <table className="metadata-table">
                 <thead>
                   <tr>

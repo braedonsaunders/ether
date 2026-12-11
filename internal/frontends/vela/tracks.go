@@ -103,9 +103,28 @@ func (i *instance) playbackTracks(ctx context.Context, access frontend.SessionAc
 }
 
 func supportsEmbeddedSubtitle(codec string, formats []string) bool {
+	codec = strings.ToLower(codec)
+	if codec == "subrip" {
+		codec = "srt"
+	}
 	for _, format := range formats {
-		if strings.EqualFold(format, codec) {
+		format = strings.ToLower(format)
+		if format == "subrip" {
+			format = "srt"
+		}
+		if format == codec {
 			return true
+		}
+	}
+	return false
+}
+
+func embeddedSubtitleTrack(plan object, id string) bool {
+	tracks, _ := plan["subtitleTracks"].([]object)
+	for _, track := range tracks {
+		if track["id"] == id {
+			delivery, _ := track["delivery"].(object)
+			return delivery["kind"] == "embedded"
 		}
 	}
 	return false

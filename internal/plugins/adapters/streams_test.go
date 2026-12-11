@@ -907,7 +907,7 @@ func (s *stubControlledIndexer) SearchWithOptions(ctx context.Context, req core.
 	return core.IndexerSearchResult{}, nil
 }
 
-func TestLocalFileReleasesSkipsDuplicateArrPreservesCacheAndBoundsSlowPlugin(t *testing.T) {
+func TestLocalFileReleasesSkipsDuplicateLocalPreservesCacheAndBoundsSlowPlugin(t *testing.T) {
 	env := newStreamTestEnv(t)
 	ctx := context.Background()
 	stub := &stubControlledIndexer{}
@@ -915,22 +915,22 @@ func TestLocalFileReleasesSkipsDuplicateArrPreservesCacheAndBoundsSlowPlugin(t *
 	sources.Bind(env.mgr, nil)
 
 	var arrCalls atomic.Int32
-	sources.SetArrFiles(func(context.Context, core.SearchRequest) []core.Release {
+	sources.SetLocalFiles(func(context.Context, core.SearchRequest) []core.Release {
 		arrCalls.Add(1)
 		return nil
 	}, nil, nil)
-	sources.SetArrFilePresence(func(context.Context, core.SearchRequest) bool { return false })
+	sources.SetLocalFilePresence(func(context.Context, core.SearchRequest) bool { return false })
 
 	req := core.SearchRequest{Type: core.TypeMovie, Title: "The Signal", ArrTitleKey: core.MovieKey(603)}
 	if sources.MayHaveLocalFile(ctx, req) {
-		t.Fatal("MayHaveLocalFile = true with no Arr file, no attached source, and no folder plugin")
+		t.Fatal("MayHaveLocalFile = true with no local file, no attached source, and no folder plugin")
 	}
 	rels, complete := sources.LocalFileReleases(ctx, req)
 	if len(rels) != 0 || !complete {
 		t.Fatalf("LocalFileReleases = (%d, %t), want (0, true)", len(rels), complete)
 	}
 	if arrCalls.Load() != 0 {
-		t.Fatalf("LocalFileReleases re-queried ArrFileReleases %d times, want 0", arrCalls.Load())
+		t.Fatalf("LocalFileReleases re-queried NativeLocalFileReleases %d times, want 0", arrCalls.Load())
 	}
 
 	grantedDir := t.TempDir()

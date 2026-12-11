@@ -98,3 +98,44 @@ func TestHardwareEncodeWeight(t *testing.T) {
 		t.Errorf("copy with hardware decode charged %d units", weight)
 	}
 }
+
+func TestAMDVAAPIUHDDecodeReservationFollowsInputAndProcess(t *testing.T) {
+	runner := hardwareRunner{gate: &hardwareCapacity{}, log: slog.New(slog.DiscardHandler)}
+	args := []string{"-hwaccel", "vaapi", "-c:v", "hevc_vaapi"}
+	cmd := Command{Args: args, hardwareDevice: "/dev/dri/renderD128",
+		hardwareLoad: hardwareLoad{width: 852, height: 480, tenBit: true, amdUHDDecode: true}}
+	ctx := t.Context()
+	child := &fakeProc{done: make(chan struct{}), kill: make(chan struct{})}
+	active, err := runner.startUsing(ctx, cmd, func(Command) (Process, error) { return child, nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	go active.Stop()
+	<-child.kill
+	if _, err := runner.gate.acquire(ctx, cmd, runner.log); !errors.Is(err, errVAAPIUHDDecodeBusy) {
+		t.Errorf("second UHD decoder while the first is stopping: %v", err)
+	}
+	raw := cmd
+	raw.Args = args[:2]
+	if _, err := runner.gate.acquire(ctx, raw, runner.log); !errors.Is(err, errVAAPIUHDDecodeBusy) {
+		t.Errorf("decode-only UHD worker bypassed the occupied slot: %v", err)
+	}
+
+	for _, other := range []Command{
+		{Args: args, hardwareDevice: "/dev/dri/renderD129", hardwareLoad: cmd.hardwareLoad},
+		{Args: args[2:], hardwareDevice: cmd.hardwareDevice, hardwareLoad: cmd.hardwareLoad},
+	} {
+		res, err := runner.gate.acquire(ctx, other, runner.log)
+		if err != nil {
+			t.Error(err)
+		}
+		res.release()
+	}
+	close(child.done)
+	<-active.Done()
+	res, err := runner.gate.acquire(ctx, raw, runner.log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.release()
+}

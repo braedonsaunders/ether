@@ -34,7 +34,7 @@ async function pick(scope: HTMLElement, label: string, ...options: string[]) {
 
 describe("Sources", () => {
   it("shows operator release-health defaults and saves only the switch the owner changes", async () => {
-    const { fake } = renderApp("/sources/usenet", { hostedHealth: true });
+    const { fake } = renderApp("/sources/usenet?section=release-health", { hostedHealth: true });
     const lookup = await screen.findByRole(
       "switch",
       { name: "Look up releases before playback" },
@@ -53,7 +53,7 @@ describe("Sources", () => {
       expect(calls(fake, "PUT", "/config/usenet")[0]?.body).toEqual({
         releaseHealth: { lookup: false },
       });
-      expect(screen.getByRole("button", { name: "Save changes" })).toBeDisabled();
+      expect(screen.queryByRole("region", { name: "Unsaved changes" })).not.toBeInTheDocument();
     }, WAIT);
     expect(lookup).not.toBeChecked();
     expect(report).toBeChecked();
@@ -1051,6 +1051,58 @@ describe("Release traces", () => {
     expect(screen.queryByText(/Profile ≤|Profile Any/)).not.toBeInTheDocument();
   });
 
+  it("words core playback errors for new owners and collapses title-prefixed chains", () => {
+    const notFound =
+      "No playable release found yet: nothing on your sources matched, or every match was rejected";
+    expect(decisionErrorSummary(`"Stardom in Kobe 2026 Dec.": not available yet`)).toBe(notFound);
+    expect(
+      decisionErrorSummary(
+        [
+          `"Stardom in Kobe 2026 Dec.": newznab: not available yet`,
+          `"Stardom in Kobe 2026 Dec.": torznab: not available yet`,
+          `"Stardom in Kobe 2026 Dec.": TorBox: debrid: not available yet`,
+        ].join("\n"),
+      ),
+    ).toBe(notFound);
+    expect(
+      decisionErrorSummary(
+        [`"Stardom in Kobe 2026 Dec.": not available yet`, "indexer host busy"].join("\n"),
+      ),
+    ).toBe("Indexer host is busy");
+    const cases: [string, string][] = [
+      [`"Movie": title has not been released`, "Not released yet"],
+      [
+        "resolver: release cannot be streamed",
+        "This release can't be streamed (unsupported format)",
+      ],
+      ["article missing on all providers", "This release is incomplete on every Usenet provider"],
+      ["media source temporarily unavailable", "Sources were temporarily unavailable"],
+      ["item is still being prepared", "Still being prepared, try again in a moment"],
+      ["playback preparation jobs are all busy", "Ether was busy preparing other plays"],
+      [
+        "release has no usable file for this request",
+        "This release has no playable file for this title",
+      ],
+      [
+        "this archive format or compression method cannot be streamed",
+        "This release is packed in an archive Ether can't stream",
+      ],
+      ["version unavailable", "The picked version isn't available"],
+      ["blocked by content rating: not found", "Blocked by the viewer's rating limit"],
+      ["blocked by content policy: not found", "Blocked by the viewer's content settings"],
+      ["transcode capacity exhausted", "No transcoding capacity was free"],
+      [
+        "every release failed (3 tried): article missing on all providers",
+        "All 3 releases Ether tried failed to play: This release is incomplete on every Usenet provider",
+      ],
+      [
+        "every release failed (1 tried): open X: news.primary: 430 no such article",
+        "The one release Ether tried failed to play",
+      ],
+    ];
+    for (const [raw, want] of cases) expect(decisionErrorSummary(raw)).toBe(want);
+  });
+
   it("opens the release history tab", async () => {
     renderApp("/releases/history");
     expect(await screen.findByRole("heading", { name: "Releases" }, WAIT)).toBeInTheDocument();
@@ -1065,20 +1117,30 @@ describe("Release traces", () => {
       "newznab: held back by local budget: newznab: discovery share reached: indexer daily budget exhausted",
     ].join("\n");
     expect(decisionErrorSummary(joined)).toBe(
-      "Background check skipped live-only sources · Search budget saved for playback",
+      "Background check skipped sources that only open at play time · Skipped to save indexer searches for playback",
     );
     expect(decisionErrorSummary("speculative search skipped after a recent empty answer")).toBe(
-      "Skipped — recently checked and unavailable",
+      "Skipped: nothing was found on a recent check",
     );
     expect(decisionErrorSummary("speculative search paused after a budget refusal")).toBe(
-      "Search budget saved for playback",
+      "Skipped to save indexer searches for playback",
     );
     expect(decisionErrorSummary("indexer daily budget exhausted")).toBe(
       "Daily indexer search limit reached",
     );
-    expect(decisionErrorSummary("context canceled")).toBe("Cancelled before finishing");
+    expect(
+      decisionErrorSummary(
+        'source "rom" (release): The file matched none of the copies listed by the plugin (SHA-1)',
+      ),
+    ).toBe("The file matched none of the copies listed by the plugin");
+    expect(decisionErrorSummary("context canceled")).toBe("The app stopped waiting");
+    const profileMiss = "No release matched this viewer's quality profile (4K)";
+    expect(
+      decisionErrorSummary(`context canceled
+${profileMiss}`),
+    ).toBe(profileMiss);
     expect(decisionErrorSummary(`"All Her Fault — S01E05": not available yet`)).toBe(
-      "No playable release available yet",
+      "No playable release found yet: nothing on your sources matched, or every match was rejected",
     );
     expect(
       decisionErrorSummary(
@@ -1167,7 +1229,7 @@ describe("Playback", () => {
     ["downloading", true],
     ["installed", true],
     ["failed", true],
-    ["host", true],
+    ["host", false],
     ["unavailable", false],
   ] as const)("shows the Blu-ray Java %s state", async (bdjState, checked) => {
     renderApp("/playback/transcoding", { bdjState });
@@ -1183,7 +1245,16 @@ describe("Playback", () => {
       expect(screen.getByRole("button", { name: "Retry" })).toBeInTheDocument();
     if (bdjState === "installed")
       expect(screen.getByRole("status")).toHaveTextContent("1.3.4-ether.1");
-    if (bdjState === "host" || bdjState === "unavailable") expect(toggle).toBeDisabled();
+    if (bdjState === "unavailable") expect(toggle).toBeDisabled();
+    if (bdjState === "host") {
+      expect(toggle).toBeEnabled();
+      expect(screen.getByRole("status")).toHaveTextContent(
+        "Some Blu-ray menus need Java. This install already includes it.",
+      );
+      expect(screen.queryByText(/Downloads about 41 MB/)).not.toBeInTheDocument();
+      fireEvent.click(toggle);
+      await waitFor(() => expect(toggle).toBeChecked(), WAIT);
+    }
   });
 
   it("hides Blu-ray Java menus when operator policy disables them", async () => {
@@ -1363,28 +1434,21 @@ describe("Playback", () => {
     expect(screen.getByLabelText("Offset (milliseconds)")).toBeInTheDocument();
   });
 
-  it("turns the intro skip button off and names IntroDB", async () => {
+  it("turns the intro skip button off without changing its provider", async () => {
     const { fake } = renderApp("/playback/extras");
-    expect(
-      await screen.findByText("Intro and credit times from IntroDB.", {}, WAIT),
-    ).toBeInTheDocument();
-    expect(
-      screen
-        .getAllByRole("link", { name: "Integrations" })
-        .some((link) => link.getAttribute("href")?.endsWith("/services/introdb")),
-    ).toBe(true);
+    const intro = await screen.findByRole("switch", { name: "Skip intro" }, WAIT);
+    expect(screen.queryByRole("switch", { name: "Look up IntroDB" })).not.toBeInTheDocument();
     expect(screen.getByText("Chapter titles")).toBeInTheDocument();
     expect(screen.getByText("Subtitle dialogue")).toBeInTheDocument();
-    const intro = screen.getByRole("switch", { name: "Skip intro" });
     expect(intro).toBeChecked();
     fireEvent.click(intro);
     fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
     await waitFor(() => expect(calls(fake, "PUT", "/config/markers")).toHaveLength(1), WAIT);
     expect(calls(fake, "PUT", "/config/markers")[0]!.body).toMatchObject({
-      theIntroDb: true,
       skipIntro: false,
       skipCredits: true,
     });
+    expect(fake.state.config.markers?.theIntroDb).toBe(true);
   });
 
   it("saves nested server enhancement settings without losing transcoding preferences", async () => {

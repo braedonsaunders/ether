@@ -27,6 +27,8 @@ const (
 	ticketTTL   = 30 * time.Second
 	socketMax   = 300
 	driftSeek   = 5 * time.Second
+	roomIdleTTL = time.Hour
+	reapEvery   = time.Minute
 )
 
 // Options configures access checks and the clock. Tests pass a fake clock.
@@ -56,11 +58,14 @@ type Engine struct {
 	tickets map[string]*ticket
 	subs    map[string]*sub
 	nextSub int64
+	reaper  *time.Timer
 }
 
 type room struct {
 	id, code, invite, name string
 	mode, policy           string
+	syncPlay               bool
+	activity               time.Time
 	phase, play            string
 	revision, generation   int64
 	item                   core.RatingKey
@@ -156,6 +161,45 @@ func actorKey(a frontend.PartyActor) string {
 	return string(a.Protocol) + "\x00" + strconv.FormatInt(a.Viewer.ID, 10) + "\x00" + id
 }
 
+func (e *Engine) reapIdle() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.reaper = nil
+	now := e.now()
+	for value, ticket := range e.tickets {
+		if !ticket.exp.After(now) || e.rooms[ticket.room] == nil {
+			delete(e.tickets, value)
+		}
+	}
+	for _, r := range e.rooms {
+		if now.Sub(r.activity) < roomIdleTTL || now.Sub(r.updated) < roomIdleTTL {
+			continue
+		}
+		active := false
+		for _, m := range r.members {
+			key := actorKey(frontend.PartyActor{Viewer: m.viewer, Protocol: m.protocol, Device: m.device})
+			if e.subs[key] != nil {
+				active = true
+				break
+			}
+		}
+		if !active {
+			e.closeLocked(r, "idle")
+		}
+	}
+	e.scheduleReapLocked()
+}
+
+func (e *Engine) scheduleReapLocked() {
+	if e.reaper == nil && (len(e.rooms) > 0 || len(e.tickets) > 0) {
+		e.reaper = time.AfterFunc(reapEvery, e.reapIdle)
+	}
+}
+
+func isSyncPlay(protocol frontend.Protocol) bool {
+	return protocol == "jellyfin" || protocol == "emby"
+}
+
 func (e *Engine) Create(ctx context.Context, actor frontend.PartyActor, req frontend.PartyCreate) (frontend.PartyView, error) {
 	if actor.Viewer == nil {
 		return frontend.PartyView{}, frontend.ErrPartyForbidden
@@ -192,11 +236,13 @@ func (e *Engine) Create(ctx context.Context, actor frontend.PartyActor, req fron
 	}
 	code := e.freshCodeLocked()
 	invite := secret()
+	now := e.now()
 	r := &room{
 		id: canon, code: code, invite: invite, name: name,
 		mode: mode, policy: "guest_play_pause",
 		phase: "lobby", play: "idle", paused: true, rate: 1,
-		repeat: "RepeatNone", shuffle: "Sorted", updated: e.now(),
+		repeat: "RepeatNone", shuffle: "Sorted", updated: now, activity: now,
+		syncPlay: isSyncPlay(actor.Protocol),
 	}
 	m := e.newMember(actor, true)
 	r.members = []*member{m}
@@ -204,6 +250,7 @@ func (e *Engine) Create(ctx context.Context, actor frontend.PartyActor, req fron
 	e.rooms[canon] = r
 	e.codes[code] = canon
 	e.invites[invite] = canon
+	e.scheduleReapLocked()
 	e.announceLocked(r, m, true)
 	return e.viewLocked(r, m), nil
 }
@@ -226,6 +273,9 @@ func (e *Engine) Join(ctx context.Context, actor frontend.PartyActor, req fronte
 			return frontend.PartyView{}, frontend.ErrPartyNotFound
 		}
 		r = e.rooms[id]
+		if r != nil && memberOf(r, actor) == nil && !(r.syncPlay && isSyncPlay(actor.Protocol)) {
+			r = nil
+		}
 	default:
 		e.mu.Unlock()
 		return frontend.PartyView{}, frontend.ErrPartyForbidden
@@ -236,6 +286,7 @@ func (e *Engine) Join(ctx context.Context, actor frontend.PartyActor, req fronte
 		return frontend.PartyView{}, frontend.ErrPartyNotFound
 	}
 	if existing := memberOf(r, actor); existing != nil {
+		r.activity = e.now()
 		existing.connected = e.subs[actorKey(actor)] != nil || existing.connected
 		view := e.viewLocked(r, existing)
 		e.mu.Unlock()
@@ -251,8 +302,7 @@ func (e *Engine) Join(ctx context.Context, actor frontend.PartyActor, req fronte
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	r = e.rooms[r.id]
-	if r == nil || r.item != item {
+	if e.rooms[r.id] != r || r.item != item {
 		return frontend.PartyView{}, frontend.ErrPartyConflict
 	}
 	if memberOf(r, actor) != nil {
@@ -269,6 +319,7 @@ func (e *Engine) Join(ctx context.Context, actor frontend.PartyActor, req fronte
 	r.members = append(r.members, m)
 	r.generation++
 	r.updated = e.now()
+	r.activity = r.updated
 	e.announceLocked(r, m, true)
 	return e.viewLocked(r, m), nil
 }
@@ -426,8 +477,8 @@ func (e *Engine) List(_ context.Context, actor frontend.PartyActor) []frontend.P
 			continue
 		}
 		m := memberOf(r, actor)
-		if m == nil {
-			m = &member{viewer: actor.Viewer, protocol: actor.Protocol, caps: actor.Capabilities, device: actor.Device}
+		if m == nil && (actor.Viewer == nil || !r.syncPlay || !isSyncPlay(actor.Protocol)) {
+			continue
 		}
 		out = append(out, e.viewLocked(r, m))
 	}
@@ -482,6 +533,7 @@ func (e *Engine) Report(ctx context.Context, actor frontend.PartyActor, msg fron
 	if r == nil || m == nil {
 		return frontend.ErrPartyNotFound
 	}
+	r.activity = e.now()
 	if msg.Kind != "ping" {
 		m.connected = true
 	}
@@ -653,6 +705,7 @@ func (e *Engine) OpenSocket(_ context.Context, roomID, raw string) (frontend.Par
 	}
 	ch := e.bindLocked(tk.key, m.caps.SocketSnapshots)
 	m.connected = true
+	r.activity = e.now()
 	e.catchupLocked(r, m)
 	subID := e.subs[tk.key].id
 	key := tk.key
@@ -699,6 +752,7 @@ func (e *Engine) unbind(key string, id int64) {
 		for _, m := range r.members {
 			if actorKey(frontend.PartyActor{Viewer: m.viewer, Device: m.device, Protocol: m.protocol, Capabilities: m.caps}) == key {
 				m.connected = false
+				r.activity = e.now()
 				m.ready = false
 				e.snapshotsLocked(r)
 			}
@@ -762,6 +816,7 @@ func (e *Engine) authLocked(actor frontend.PartyActor, roomID, token string) (*r
 	if token != "" && token != m.token {
 		return nil, nil, frontend.ErrPartyForbidden
 	}
+	r.activity = e.now()
 	return r, m, nil
 }
 
@@ -1276,7 +1331,7 @@ func (e *Engine) viewLocked(r *room, self *member) frontend.PartyView {
 	role := "guest"
 	canT, canM, ignore := false, false, false
 	session := ""
-	token := ""
+	var token, code, invite, invitePath string
 	if self != nil {
 		if self.host {
 			role = "host"
@@ -1286,10 +1341,12 @@ func (e *Engine) viewLocked(r *room, self *member) frontend.PartyView {
 		ignore = self.ignore
 		session = self.session
 		token = self.token
+		code, invite = r.code, r.invite
+		invitePath = "/rooms/join?token=" + url.QueryEscape(invite)
 	}
 	return frontend.PartyView{
-		RoomID: r.id, Code: r.code, JoinToken: r.invite, RoomToken: token,
-		InvitePath: "/rooms/join?token=" + url.QueryEscape(r.invite), Name: r.name,
+		RoomID: r.id, Code: code, JoinToken: invite, RoomToken: token,
+		InvitePath: invitePath, Name: r.name,
 		Phase: r.phase, Playback: r.play, SelectionMode: r.mode, GuestPolicy: r.policy, Role: role,
 		SelectionRevision: r.revision, Generation: r.generation, Item: r.item, ContentID: e.itemID(r.item),
 		FileID: r.fileID, LibraryID: r.libraryID, Paused: r.paused, Position: r.positionAt(now), AnchorPosition: r.anchor,

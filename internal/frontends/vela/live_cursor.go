@@ -12,6 +12,7 @@ import (
 type liveCursor struct {
 	Scope, Query, Snapshot string
 	Offset                 int
+	PersonalAfter          frontend.RatingKey `json:",omitempty"`
 	CollectionAfter        frontend.RatingKey `json:",omitempty"`
 	MemberAfter            int64              `json:",omitempty"`
 	Expires                int64

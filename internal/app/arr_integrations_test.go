@@ -82,7 +82,7 @@ func TestArrLibrarySync(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
 		wantQuery := ""
-		if r.URL.Path == "/sonarr/api/v3/episode" {
+		if r.URL.Path == "/sonarr/api/v3/episode" || r.URL.Path == "/sonarr/api/v3/episodefile" {
 			wantQuery = "seriesId=21"
 		}
 		if !strings.HasPrefix(r.UserAgent(), "Ether/") || r.URL.RawQuery != wantQuery {
@@ -103,6 +103,9 @@ func TestArrLibrarySync(t *testing.T) {
 			_, _ = fmt.Fprint(w, `[{"id":21,"tvdbId":810,"statistics":{"episodeFileCount":1}},{"imdbId":" tt0000202 "},{"tmdbId":203}]`)
 		case "/sonarr/api/v3/episode":
 			_, _ = fmt.Fprint(w, `[{"tvdbId":811,"seasonNumber":1,"episodeNumber":2,"episodeFileId":17},{"tvdbId":812,"seasonNumber":1,"episodeNumber":3,"episodeFileId":0}]`)
+		case "/sonarr/api/v3/episodefile", "/radarr/api/v3/rootfolder", "/sonarr/api/v3/rootfolder":
+			// File paths and root folders feed local folder discovery.
+			_, _ = fmt.Fprint(w, `[]`)
 		default:
 			t.Errorf("unexpected Arr path %s", r.URL.Path)
 			http.NotFound(w, r)
@@ -184,13 +187,14 @@ func TestArrLibrarySync(t *testing.T) {
 		t.Fatalf("Sonarr episode membership without a path mapping: got %+v, want %+v", show.EpisodePaths, wantEpisode)
 	}
 	a.refreshDueCatalogueSources(ctx)
-	if got := calls.Load(); got != 3 {
+	// 3 catalogue reads, 1 Sonarr file list and 2 root-folder reads.
+	if got := calls.Load(); got != 6 {
 		t.Fatalf("fresh sources triggered another Arr request: %d total requests", got)
 	}
 	phase.Store(1)
 	path := "/" + strconv.FormatInt(int64(radarr.ID), 10) + "/sync"
 	call(libAPI, "POST", path, nil, 202)
-	if calls.Load() != 3 {
+	if calls.Load() != 6 {
 		t.Fatal("manual sync waited for remote I/O")
 	}
 	select {
@@ -228,7 +232,7 @@ func TestArrLibrarySync(t *testing.T) {
 	a.refreshDueCatalogueSources(ctx)
 	checkMembers(radarr, core.MovieKey(102), core.MovieKey(103))
 	w = call(libAPI, "GET", "/catalogue-sources", nil, 200)
-	if !strings.Contains(w.Body.String(), "Radarr didn't accept that API key") || calls.Load() != 5 {
+	if !strings.Contains(w.Body.String(), "Radarr didn't accept that API key") || calls.Load() != 9 { // the completed sync above re-read Radarr's root folders
 		t.Fatalf("failed sync did not preserve membership/status: %d calls, %s", calls.Load(), w.Body)
 	}
 }

@@ -31,14 +31,7 @@ export function ClusterSetup({
       <div className="grid gap-4 md:grid-cols-2">
         <div className="space-y-4 rounded-xl border border-border bg-surface p-6">
           <Database size={24} className="text-primary" />
-          <div>
-            <h2 className="text-base font-semibold text-fg">{t("Create a cluster")}</h2>
-            <p className="mt-1 text-sm text-fg-muted">
-              {t(
-                "Make this server the first node. Ether backs up your data and moves your settings, viewers and history to PostgreSQL.",
-              )}
-            </p>
-          </div>
+          <h2 className="text-base font-semibold text-fg">{t("Create a cluster")}</h2>
           <Button disabled={!available || !configured} onClick={() => setMode("create")}>
             {t("Create cluster")}
           </Button>
@@ -56,14 +49,7 @@ export function ClusterSetup({
         </div>
         <div className="space-y-4 rounded-xl border border-border bg-surface p-6">
           <Network size={24} className="text-primary" />
-          <div>
-            <h2 className="text-base font-semibold text-fg">{t("Join an existing cluster")}</h2>
-            <p className="mt-1 text-sm text-fg-muted">
-              {t(
-                "Add this machine using a one-time token from another node. It adopts the cluster’s server identity and shared settings.",
-              )}
-            </p>
-          </div>
+          <h2 className="text-base font-semibold text-fg">{t("Join an existing cluster")}</h2>
           <Button variant="outline" disabled={!available} onClick={() => setMode("join")}>
             {t("Join cluster")}
           </Button>
@@ -78,11 +64,6 @@ export function ClusterSetup({
           </AlertDescription>
         </Alert>
       ) : null}
-      <p className="text-sm text-fg-muted">
-        {t(
-          "You supply a PostgreSQL 14+ database reachable by every node. Ether handles the backup, migration and restart automatically. Database hosting and availability are managed separately.",
-        )}
-      </p>
       {mode ? (
         <SetupWizard
           mode={mode}
@@ -221,7 +202,7 @@ function SetupWizard({
         if (!busy && !waiting) onClose();
       }}
       title={create ? t("Create cluster") : t("Join cluster")}
-      description={t("Set up this node without leaving Server Manager.")}
+
       size="lg"
       footer={
         waiting ? (
@@ -282,7 +263,7 @@ function SetupWizard({
                 <h3 className="font-medium text-fg">{t("Connect your database")}</h3>
                 <p className="mt-1 text-sm text-fg-muted">
                   {t(
-                    "Use an empty PostgreSQL database. The connection is tested from this Ether server.",
+                    "Use an empty PostgreSQL 14 or newer database that every server in the cluster can reach.",
                   )}
                 </p>
               </div>

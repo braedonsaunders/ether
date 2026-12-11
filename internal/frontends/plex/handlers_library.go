@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -265,6 +266,17 @@ func (s *Server) handleSection(w http.ResponseWriter, r *http.Request) {
 		{"recentlyAdded", "Recently Added", false},
 		{"recentlyViewed", "Recently Viewed", false},
 		{"onDeck", "Continue Watching", false},
+	}
+	if slices.Contains(sec.ListLevels, "folder") {
+		sub = append(sub, struct {
+			key, title string
+			secondary  bool
+		}{"folder", "By Folder", false})
+	}
+	sub = append(sub, []struct {
+		key, title string
+		secondary  bool
+	}{
 		{"collection", "By Collection", true},
 		{"genre", "By Genre", true},
 		{"year", "By Year", true},
@@ -272,7 +284,7 @@ func (s *Server) handleSection(w http.ResponseWriter, r *http.Request) {
 		{"country", "By Country", true},
 		{"contentRating", "By Content Rating", true},
 		{"firstCharacter", "By First Letter", true},
-	}
+	}...)
 	if sec.TabKinds != nil {
 		for _, pivot := range sectionPivots(sec) {
 			switch pivot.ID {
@@ -1323,6 +1335,12 @@ func (s *Server) handleSectionSub(w http.ResponseWriter, r *http.Request) {
 		s.sectionOnDeck(w, r, sec)
 	case "recentlyViewed":
 		s.sectionRecentlyViewed(w, r, sec)
+	case "folder":
+		if slices.Contains(sec.ListLevels, "folder") {
+			s.sectionFolder(w, r, sec)
+		} else {
+			s.handleUnknown(w, r)
+		}
 	case "collections", "collection":
 		s.sectionCollections(w, r, sec, sub)
 	case "genre", "year", "decade", "contentRating", "country", "studio", "firstCharacter", "categories", "label":
@@ -1346,6 +1364,96 @@ func (s *Server) handleSectionSub(w http.ResponseWriter, r *http.Request) {
 	default:
 		s.handleUnknown(w, r)
 	}
+}
+
+func (s *Server) sectionFolder(w http.ResponseWriter, r *http.Request, sec Section) {
+	ctx := r.Context()
+	pr := FromContext(ctx)
+	if s.exp() == nil {
+		mc := s.sectionContainer(sec)
+		mc.ViewGroup = "folder"
+		mc.ViewMode = viewModeList
+		mc.Title2 = "By Folder"
+		mc.SetPage(0, 0)
+		s.write(w, r, mc)
+		return
+	}
+	offset, size := pr.pageOf(0)
+	limit := max(size, 1)
+	parent := strings.TrimSpace(r.URL.Query().Get("parent"))
+	title2 := "By Folder"
+	var (
+		page frontend.Page
+		err  error
+	)
+	if parent == "" {
+		page, err = s.exp().LibraryItems(ctx, pr.User, plexDevice(pr), sec.IDString(), frontend.ItemQuery{
+			Level:  "folder",
+			Offset: offset,
+			Limit:  limit,
+		})
+	} else {
+		parentKey, perr := frontend.ParseRatingKey(parent)
+		if perr != nil || !parentKey.IsLocalFolderKey() {
+			writeHTTPError(w, http.StatusNotFound)
+			return
+		}
+		parentTitle, terr := s.kindItem(frontend.WithNoContainerExpand(ctx), pr, parentKey)
+		if terr != nil || parentTitle == nil || (sec.LibraryID != 0 && parentTitle.LibraryID != sec.LibraryID) {
+			writeHTTPError(w, http.StatusNotFound)
+			return
+		}
+		if parentTitle.Title != "" {
+			title2 = parentTitle.Title
+		}
+		page, err = s.exp().Children(ctx, pr.User, plexDevice(pr), parentKey, frontend.ItemQuery{
+			Offset: offset,
+			Limit:  limit,
+		})
+	}
+	if err != nil {
+		s.writeErr(w, r, err)
+		return
+	}
+	items := page.Items
+	if size == 0 {
+		items = nil
+	}
+	byKey := make(map[string]frontend.Title, len(items))
+	for _, it := range items {
+		byKey[it.Key.String()] = it
+	}
+	vis := s.sectionVisibility(ctx, sec)
+	rendered := s.renderTitles(ctx, pr, items, renderOpts{
+		media:          true,
+		inSection:      true,
+		storedOnly:     true,
+		skipLeafCounts: true,
+		vis:            &vis,
+		section:        &sec,
+	})
+	for i := range rendered {
+		it, ok := byKey[rendered[i].RatingKey]
+		if !ok || !it.Key.IsLocalFolderKey() {
+			continue
+		}
+		folderURL := fmt.Sprintf("/library/sections/%d/folder?parent=%s", sec.ID, it.Key.String())
+		rendered[i].Key = folderURL
+		rendered[i].Type = ""
+		rendered[i].GUID = ""
+		rendered[i].LeafCount = nil
+		rendered[i].ViewedLeafCount = nil
+		rendered[i].ChildCount = nil
+		rendered[i].Extra = append(rendered[i].Extra, model.A("fastKey", folderURL))
+	}
+	mc := s.sectionContainer(sec)
+	mc.ViewGroup = "folder"
+	mc.ViewMode = viewModeList
+	mc.Title2 = title2
+	mc.Metadata = rendered
+	mc.Size = len(rendered)
+	mc.SetPage(offset, page.Total)
+	s.write(w, r, mc)
 }
 
 // handleSectionSubKey dispatches /library/sections/{id}/{sub}/{key} when a
@@ -1549,7 +1657,7 @@ func (s *Server) sectionHasLibraryScope(ctx context.Context, sec Section, u *fro
 
 func (s *Server) withSectionVisibilityScope(ctx context.Context, sec Section, u *frontend.User) context.Context {
 	scope, scoped := s.sectionBrowseScope(ctx, sec, u, frontend.Filter{Type: sec.Type})
-	if scoped && len(scope.CatalogueSources) == 1 && frontend.IsArrCatalogueSource(scope.CatalogueSources[0]) {
+	if scoped && len(scope.CatalogueSources) == 1 && (frontend.IsArrCatalogueSource(scope.CatalogueSources[0]) || frontend.IsLocalCatalogueSource(scope.CatalogueSources[0])) {
 		return frontend.WithLibraryVisibilityScope(ctx, scope)
 	}
 	return ctx
@@ -1802,7 +1910,7 @@ func (s *Server) getTitles(ctx context.Context, keys []frontend.RatingKey) []fro
 	}
 	var catalogKeys, pluginKeys []frontend.RatingKey
 	for _, k := range keys {
-		if k.IsPluginKey() {
+		if s.isExpKindKey(k) {
 			pluginKeys = append(pluginKeys, k)
 		} else {
 			catalogKeys = append(catalogKeys, k)
@@ -1832,7 +1940,7 @@ func (s *Server) getTitles(ctx context.Context, keys []frontend.RatingKey) []fro
 					continue
 				}
 				seen[k] = true
-				if k.IsPluginKey() {
+				if s.isExpKindKey(k) {
 					if t, ok := pluginGot[k]; ok {
 						out = append(out, t)
 					}
@@ -1868,7 +1976,7 @@ func (s *Server) getTitles(ctx context.Context, keys []frontend.RatingKey) []fro
 	sem := make(chan struct{}, 8)
 	var wg sync.WaitGroup
 	for i, k := range keys {
-		if k.IsPluginKey() {
+		if s.isExpKindKey(k) {
 			if t, ok := pluginGot[k]; ok {
 				cp := t
 				res[i] = &cp
@@ -2055,7 +2163,6 @@ func (s *Server) onDeckItems(ctx context.Context, pr *Request, items []frontend.
 	for i := range md {
 		md[i].Guid = nil
 		md[i].GuidLead = nil
-		md[i].Rating_ = nil
 		md[i].Producer = nil
 		md[i].SetOnDeckOrder()
 		md[i].AllowSync = model.Ptr(s.downloadsAllowed(pr.User) && isPlayable(frontend.MediaType(md[i].Type)))

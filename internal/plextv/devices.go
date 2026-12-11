@@ -435,7 +435,7 @@ func (c *Client) FindServer(ctx context.Context, token, machineID string) (*Reso
 		return nil, err
 	}
 	for i := range rs {
-		if strings.EqualFold(rs[i].ClientIdentifier, machineID) {
+		if machineID != "" && strings.EqualFold(rs[i].ClientIdentifier, machineID) && rs[i].ProvidesServer() {
 			return &rs[i], nil
 		}
 	}

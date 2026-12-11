@@ -3,15 +3,48 @@ package resolver
 import (
 	"context"
 	"slices"
+	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
+const localFilePreferred = "local file preferred"
+
+func isNativeLocalFile(r core.Release) bool {
+	return strings.HasPrefix(r.GUID, "local-file:")
+}
+
+// stripNativeLocalFiles removes native local-file: releases from shared
+// search batches and cache entries when the indexer supports viewer-scoped
+// NativeLocalFileReleases, so detached/shared searches cannot leak
+// restricted local files across viewers.
+func (s *Service) stripNativeLocalFiles(in []core.Release) []core.Release {
+	if s == nil || s.indexer == nil {
+		return in
+	}
+	if _, ok := s.indexer.(core.NativeLocalFileIndexer); !ok {
+		return in
+	}
+	if !slices.ContainsFunc(in, isNativeLocalFile) {
+		return in
+	}
+	out := make([]core.Release, 0, len(in))
+	for _, r := range in {
+		if !isNativeLocalFile(r) {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
 // MayHaveLocalFile reports without running plugin searches or filesystem I/O
-// whether req.Title may have a reachable local or Arr file.
+// whether req.Title may have a reachable local file.
 func (s *Service) MayHaveLocalFile(ctx context.Context, req core.ResolveRequest) bool {
 	if req.Title == nil || s.indexer == nil {
 		return false
+	}
+	if req.User != nil {
+		ctx = core.WithCatalogViewer(ctx, req.User)
 	}
 	return s.mayHaveLocalFileFor(ctx, s.searchRequest(ctx, req.Title))
 }
@@ -24,8 +57,55 @@ func (s *Service) mayHaveLocalFileFor(ctx context.Context, search core.SearchReq
 		return presence.MayHaveLocalFile(ctx, search)
 	}
 	_, hasFolders := s.indexer.(core.LocalFileIndexer)
-	_, hasArrFiles := s.indexer.(core.ArrFileIndexer)
-	return hasFolders || hasArrFiles
+	_, hasNativeFiles := s.indexer.(core.NativeLocalFileIndexer)
+	return hasFolders || hasNativeFiles
+}
+
+// nativeLocalFilesFor reads viewer-scoped native local-file releases from the
+// database without running indexers or filesystem I/O, and records them in the
+// title release lookup table for subsequent explicit play/choice lookups.
+func (s *Service) nativeLocalFilesFor(ctx context.Context, req core.ResolveRequest) []core.Release {
+	if req.Title == nil || s.indexer == nil {
+		return nil
+	}
+	if req.User != nil {
+		ctx = core.WithCatalogViewer(ctx, req.User)
+	}
+	sreq := s.cachedSearchRequest(req.Title)
+	if !s.mayHaveLocalFileFor(ctx, sreq) {
+		return nil
+	}
+	rels := s.localFilesFor(ctx, sreq)
+	if len(rels) == 0 {
+		return nil
+	}
+	s.rememberReleases(req.Title, rels)
+	return rels
+}
+
+// menuLocalFiles replaces remembered or pinned native releases with the
+// currently authorized versions of those same files, plus any new ones.
+func (s *Service) menuLocalFiles(ctx context.Context, req core.ResolveRequest, results []core.Release) []core.Release {
+	results = s.stripNativeLocalFiles(results)
+	for _, r := range s.nativeLocalFilesFor(ctx, req) {
+		results = withRelease(results, r)
+	}
+	return results
+}
+
+func (s *Service) filterCachedLocalVariants(ctx context.Context, req core.ResolveRequest, versions []core.ReleaseVariant) []core.ReleaseVariant {
+	if _, ok := s.indexer.(core.NativeLocalFileIndexer); !ok {
+		return versions
+	}
+	if !slices.ContainsFunc(versions, func(v core.ReleaseVariant) bool { return isNativeLocalFile(v.Release) }) {
+		return versions
+	}
+	allowed := s.nativeLocalFilesFor(ctx, req)
+	return slices.DeleteFunc(versions, func(v core.ReleaseVariant) bool {
+		return isNativeLocalFile(v.Release) && !slices.ContainsFunc(allowed, func(r core.Release) bool {
+			return r.GUID == v.Release.GUID
+		})
+	})
 }
 
 // resolveLocalFileFirst checks local sources before Auto can reuse a fetched
@@ -39,6 +119,9 @@ func (s *Service) resolveLocalFileFirst(ctx context.Context, req core.ResolveReq
 	cached, _ := s.peekSearchCacheFor(search)
 	for _, r := range expandReleaseFallbacks(cached) {
 		if r.GrantedLocalFile() {
+			if strings.HasPrefix(r.GUID, "local-file:") {
+				continue // native local files come fresh from localFilesFor (viewer-scoped)
+			}
 			files = withRelease(files, r)
 		}
 	}

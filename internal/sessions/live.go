@@ -149,7 +149,7 @@ func (b *Broker) planLive(ctx context.Context, req frontend.PlanRequest, viewer 
 		return frontend.PlayPlan{Estimated: true, Media: info, Decision: decision, Transcoding: true, HLS: true, HLSContainer: container}, nil
 	}
 	if !b.reservePlan(viewer.ID) {
-		b.recordPlanLimit(viewer, liveAttemptTitle(req), req.Caps, b.deps.Now())
+		b.recordPlanLimit(ctx, viewer, liveAttemptTitle(req), req.Caps, b.deps.Now())
 		return frontend.PlayPlan{}, core.ErrStreamLimit
 	}
 	defer b.releasePlanReservation(viewer.ID)
@@ -207,7 +207,7 @@ func (b *Broker) openLive(ctx context.Context, req frontend.OpenRequest, p broke
 		}
 		liveID, tunedMedia, err = db.TuneDirect(ctx, viewer, p.request.DirectLive, p.request.Caps, p.request.Intent.ClientSessionID)
 		if err != nil {
-			b.recordAdmissionAttempt(viewer, liveAttemptTitle(p.request), p.request.Caps, started, err)
+			b.recordAdmissionAttempt(ctx, viewer, liveAttemptTitle(p.request), p.request.Caps, started, err)
 			return frontend.Session{}, capacityError(err)
 		}
 		// Retain only non-secret identity fields for ongoing policy re-checks.
@@ -227,7 +227,7 @@ func (b *Broker) openLive(ctx context.Context, req frontend.OpenRequest, p broke
 			liveID, err = b.deps.Live.Tune(ctx, viewer, p.request.Channel, p.request.Caps, p.request.Intent.ClientSessionID)
 		}
 		if err != nil {
-			b.recordAdmissionAttempt(viewer, liveAttemptTitle(p.request), p.request.Caps, started, err)
+			b.recordAdmissionAttempt(ctx, viewer, liveAttemptTitle(p.request), p.request.Caps, started, err)
 			return frontend.Session{}, capacityError(err)
 		}
 	}

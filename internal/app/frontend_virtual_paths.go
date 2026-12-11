@@ -75,7 +75,7 @@ func (s surfaceVirtualPaths) scheduleIndex(viewer *core.Viewer, device core.Devi
 	}
 	s.index.filling = stamp
 	copied := *viewer
-	if !s.background.start(func(ctx context.Context) { s.fillIndex(ctx, &copied, device, stamp) }) {
+	if !s.background.Start(func(ctx context.Context) { s.fillIndex(ctx, &copied, device, stamp) }) {
 		s.index.filling = ""
 	}
 	s.index.mu.Unlock()

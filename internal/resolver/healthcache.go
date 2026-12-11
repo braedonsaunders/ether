@@ -2,8 +2,10 @@ package resolver
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"time"
@@ -185,11 +187,80 @@ func (s *Service) checkHealthCachedKeys(ctx context.Context, releaseID string, v
 	if s.recentlyVerifiedKeys(ctx, verifyKeys) {
 		return true, true, nil
 	}
-	ok, err = core.CheckReleaseHealth(ctx, s.health, releaseID, nzb)
+	ok, err = s.runHealthCheck(ctx, releaseID, nzb)
 	if ok && err == nil && ctx.Value(speculativeHealthKey{}) == nil {
 		s.markVerifiedKeys(ctx, verifyKeys)
+		if key := exactPlaybackHealthKey(releaseID, nzb); !slices.Contains(verifyKeys, key) {
+			s.markVerified(ctx, key)
+		}
 	}
 	return ok, false, err
+}
+
+func exactPlaybackHealthKey(releaseID string, payload []byte) string {
+	return fmt.Sprintf("playback-payload:%s:%x", releaseID, sha256.Sum256(payload))
+}
+
+type playbackHealthKey struct {
+	releaseID string
+	payload   [sha256.Size]byte
+	pinned    bool
+}
+
+// runHealthCheck shares overlapping foreground checks of the exact payload.
+// A canceled leading check hands ownership back to a caller still waiting.
+func (s *Service) runHealthCheck(ctx context.Context, releaseID string, payload []byte) (bool, error) {
+	check := func(ctx context.Context) (bool, error) {
+		return core.CheckReleaseHealth(ctx, s.health, releaseID, payload)
+	}
+	if !playbackSearch(ctx) || releaseID == "" {
+		return check(ctx)
+	}
+	key := playbackHealthKey{releaseID, sha256.Sum256(payload), core.IsOwnerPinnedRelease(ctx, releaseID)}
+	return s.healthFlights.Do(ctx, key, check)
+}
+
+// VerifyPlaybackResolution admits payloads acquired outside normal ranked
+// validation, including optimistic starts and direct failover alternates.
+func (s *Service) VerifyPlaybackResolution(ctx context.Context, res *core.Resolution) error {
+	if res.HealthVerified || s.health == nil {
+		return nil
+	}
+	id := res.Release.ID
+	bad := s.isBadRelease(res.Release) || s.recentlyFailedRelease(res.Release)
+	if !core.IsOwnerPinnedRelease(ctx, id) {
+		if bad {
+			return core.ErrArticleMissing
+		}
+		if err := s.checkReleaseChoice(ctx, res.Release, res.NZB); err != nil {
+			return err
+		}
+	}
+	if bad {
+		// A manual retry after a known failure needs a fresh verdict.
+		ok, err := s.runHealthCheck(ctx, id, res.NZB)
+		if !ok && err == nil {
+			err = core.ErrArticleMissing
+		}
+		return err
+	}
+	keys := []string{exactPlaybackHealthKey(id, res.NZB)}
+	ok, _, err := s.checkHealthCachedKeys(ctx, id, keys, res.NZB)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return core.ErrArticleMissing
+	}
+	return nil
+}
+
+// CheckDeferredPlaybackHealth queues a full verdict after a successful
+// opening read, using the existing post-start budget and provider priority.
+func (s *Service) CheckDeferredPlaybackHealth(res *core.Resolution) {
+	if res != nil && res.DeferredPlaybackHealth && !res.HealthVerified {
+		s.optimisticCheck(res.Release, res.NZB)
+	}
 }
 
 // markVerified records a passed health check for the verified cache.

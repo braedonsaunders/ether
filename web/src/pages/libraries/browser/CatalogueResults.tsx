@@ -17,7 +17,7 @@ import "./CatalogueResults.css";
 export type CatalogueCard = Pick<
   TitleCard,
   "key" | "title" | "poster" | "year" | "rating" | "runtimeMinutes" | "genres" | "summary"
-> & { caption?: string };
+> & { type?: TitleCard["type"]; caption?: string };
 
 export interface CatalogueResultsProps {
   items: CatalogueCard[];
@@ -31,6 +31,11 @@ export interface CatalogueResultsProps {
   renderAction?: (key: string) => ReactNode;
   onVisibleKeys?: (keys: string[]) => void;
   onBulkWatchlist?: (keys: string[]) => Promise<void>;
+  renderSelectionAction?: (
+    selected: CatalogueCard[],
+    clear: () => void,
+    busy: boolean,
+  ) => ReactNode;
 }
 
 const LIST_COLUMNS = ["year", "rating", "runtime", "genres"] as const;
@@ -48,6 +53,7 @@ export function CatalogueResults({
   renderAction,
   onVisibleKeys,
   onBulkWatchlist,
+  renderSelectionAction,
 }: CatalogueResultsProps) {
   const [pages, setPages] = useState<{ key: string; pages: Record<number, CatalogueCard[]> }>({
     key: queryKey,
@@ -62,7 +68,6 @@ export function CatalogueResults({
   const [columns, setColumns] = useState<string[]>([...LIST_COLUMNS]);
   const [writing, setWriting] = useState(false);
   const [bulkError, setBulkError] = useState(false);
-  const [peek, setPeek] = useState<string | null>(null);
   const requested = useRef(0);
   useEffect(() => {
     if (loading) return;
@@ -74,7 +79,6 @@ export function CatalogueResults({
   useEffect(() => {
     setSelected(new Set());
     setFocused(0);
-    setPeek(null);
     requested.current = 0;
     if (scrollParent.current) scrollParent.current.scrollTop = 0;
     else window.scrollTo(0, 0);
@@ -204,11 +208,18 @@ export function CatalogueResults({
       .filter(Boolean)
       .join(" "),
   } as CSSProperties;
+  const selectable = Boolean(onBulkWatchlist || renderSelectionAction);
   const hasSelection = selected.size > 0;
+  const selectedTitles = useMemo(() => {
+    if (!selected.size) return [];
+    const byKey = new Map(titles.map((title) => [title.key, title]));
+    return [...selected].map((key) => byKey.get(key) ?? ({ key, title: key } as CatalogueCard));
+  }, [selected, titles]); // i18n: memo holds no copy
+  const clearSelection = () => setSelected(new Set());
   return (
     <div className="catalogue-result-browser" style={list ? listColsStyle : undefined}>
       <div className="catalogue-result-options">
-        {onBulkWatchlist ? (
+        {selectable ? (
           <>
             {!!selected.size && (
               <span role="status">{tn(selected.size, "{count} selected", "{count} selected")}</span>
@@ -223,26 +234,29 @@ export function CatalogueResults({
             </Button>
             {!!selected.size && (
               <>
-                <Button
-                  size="sm"
-                  variant="outline"
-                  disabled={writing}
-                  onClick={async () => {
-                    setWriting(true);
-                    setBulkError(false);
-                    try {
-                      await onBulkWatchlist([...selected]);
-                      setSelected(new Set());
-                    } catch {
-                      setBulkError(true);
-                    } finally {
-                      setWriting(false);
-                    }
-                  }}
-                >
-                  {t("Add to Watchlist")}
-                </Button>
-                <Button size="sm" variant="ghost" onClick={() => setSelected(new Set())}>
+                {onBulkWatchlist ? (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={writing}
+                    onClick={async () => {
+                      setWriting(true);
+                      setBulkError(false);
+                      try {
+                        await onBulkWatchlist([...selected]);
+                        setSelected(new Set());
+                      } catch {
+                        setBulkError(true);
+                      } finally {
+                        setWriting(false);
+                      }
+                    }}
+                  >
+                    {t("Add to Watchlist")}
+                  </Button>
+                ) : null}
+                {renderSelectionAction?.(selectedTitles, clearSelection, writing)}
+                <Button size="sm" variant="ghost" onClick={clearSelection}>
                   {t("Clear selection")}
                 </Button>
               </>
@@ -281,7 +295,7 @@ export function CatalogueResults({
       {bulkError && <p role="alert">{t("Some watchlists could not be updated. Try again.")}</p>}
       {list && titles.length > 0 && (
         <div className="catalogue-list-header" role="row">
-          {onBulkWatchlist && <span className="catalogue-list-select-spacer" aria-hidden />}
+          {selectable && <span className="catalogue-list-select-spacer" aria-hidden />}
           <div className="catalogue-list-header-open">
             <span aria-hidden />
             <div className="catalogue-list-header-cols">
@@ -343,10 +357,8 @@ export function CatalogueResults({
                   width: `${100 / lanes}%`,
                   height: rowHeight,
                 }}
-                onMouseEnter={() => setPeek(title.key)}
-                onMouseLeave={() => setPeek(null)}
               >
-                {onBulkWatchlist && (
+                {selectable && (
                   <label className="catalogue-result-select">
                     <Checkbox
                       checked={isSelected}
@@ -359,11 +371,7 @@ export function CatalogueResults({
                   className="catalogue-result-open"
                   data-catalog-index={index}
                   tabIndex={index === tabTarget ? 0 : -1}
-                  onFocus={() => {
-                    setFocused(index);
-                    setPeek(title.key);
-                  }}
-                  onBlur={() => setPeek(null)}
+                  onFocus={() => setFocused(index)}
                   onClick={() => onInspect(title.key)}
                   aria-label={t("Inspect {title}", { title: title.title })}
                 >
@@ -403,13 +411,6 @@ export function CatalogueResults({
                 </button>
                 {renderAction && (
                   <div className="catalogue-result-action">{renderAction(title.key)}</div>
-                )}
-                {peek === title.key && title.summary && (
-                  <div className="catalogue-result-peek">
-                    <strong>{title.title}</strong>
-                    <p>{title.summary}</p>
-                    <span>{title.genres?.join(" · ")}</span>
-                  </div>
                 )}
               </article>
             );

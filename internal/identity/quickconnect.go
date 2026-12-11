@@ -395,15 +395,19 @@ func (q *QuickConnect) poll(ctx context.Context, requestedSurface, secret string
 	if err != nil {
 		return "", err
 	}
-	grantHashValue, _ := grantHash(token)
-	_, err = tx.ExecContext(ctx, `INSERT INTO identity_grants(hash,viewer_id,surface,device_id,client,product,version,created,last_used,expires) VALUES(?,?,?,?,?,?,?,?,?,?)`, grantHashValue, viewer, surface, device, client, product, version, now, now, now+q.grantTTL.Milliseconds())
-	if err != nil {
+	if err = q.insertGrant(ctx, tx, token, viewer, surface, device, client, product, version, now); err != nil {
 		return "", err
 	}
 	if err = tx.Commit(); err != nil {
 		return "", err
 	}
 	return token, nil
+}
+
+func (q *QuickConnect) insertGrant(ctx context.Context, tx *sql.Tx, token string, viewer int64, surface, device, client, product, version string, now int64) error {
+	hash, _ := grantHash(token)
+	_, err := tx.ExecContext(ctx, `INSERT INTO identity_grants(hash,viewer_id,surface,device_id,client,product,version,created,last_used,expires) VALUES(?,?,?,?,?,?,?,?,?,?)`, hash, viewer, surface, device, client, product, version, now, now, now+q.grantTTL.Milliseconds())
+	return err
 }
 
 func (q *QuickConnect) replay(ctx context.Context, tx *sql.Tx, requestedSurface, hash string, device core.Device, now int64, receiptCipher cipher.AEAD) (string, error) {

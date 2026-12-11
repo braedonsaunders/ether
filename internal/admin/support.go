@@ -91,7 +91,17 @@ func (h *Handler) handleSupportFinish(w http.ResponseWriter, r *http.Request) {
 		writeSupportErr(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, view)
+	out := struct {
+		diagnostics.CaptureView
+		// ProblemID is the problem this recording became.
+		ProblemID string `json:"problemId,omitempty"`
+	}{CaptureView: view}
+	if view.State == "finished" && h.deps.RecordedProblem != nil {
+		if out.ProblemID, err = h.deps.RecordedProblem(r.Context(), view); err != nil {
+			h.log.WarnContext(r.Context(), "support: recording not saved as a problem", "err", err)
+		}
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 func (h *Handler) handleSupportDiscard(w http.ResponseWriter, r *http.Request) {

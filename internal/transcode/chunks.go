@@ -1604,6 +1604,9 @@ func (s *Session) collectChunks(r *run, exited bool) {
 				s.mkvSources[dst] = mkvSource(r)
 			}
 		}
+		if sg.alias < 0 && !done[n] {
+			s.noteFirstFragmentLocked(r, t, n, dst)
+		}
 		done[n] = true
 		r.produced++
 		if n > r.maxDone {

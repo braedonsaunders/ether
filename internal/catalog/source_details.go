@@ -47,6 +47,15 @@ func (c *Catalog) titleDetailsSource(ctx context.Context, t *core.Title) (core.M
 	return "", nil
 }
 
+// TitleSourceRef resolves title's reference in source's namespace, consulting
+// stored identities before falling back to FindByExternal.
+func (c *Catalog) TitleSourceRef(ctx context.Context, title *core.Title, source core.MetadataSource) (core.ProviderRef, error) {
+	if title == nil || source == nil {
+		return core.ProviderRef{}, core.ErrNotFound
+	}
+	return c.titleSourceRef(ctx, title, source)
+}
+
 func (c *Catalog) titleSourceRef(ctx context.Context, title *core.Title, source core.MetadataSource) (core.ProviderRef, error) {
 	if title.Type == core.TypeShow {
 		return c.providerShow(ctx, title, source)
@@ -103,7 +112,7 @@ func (c *Catalog) sourceTitleDetails(ctx context.Context, t *core.Title, source 
 	}
 	ref, err := c.titleSourceRef(ctx, t, src)
 	if err != nil {
-		if !force && (errors.Is(err, core.ErrUnsupported) || errors.Is(err, core.ErrNotFound)) {
+		if !force && ctx.Err() == nil {
 			return t, nil
 		}
 		return nil, err
@@ -139,6 +148,9 @@ func (c *Catalog) fetchSourceTitleDetails(ctx context.Context, t *core.Title, sr
 		return nil, err
 	}
 	if fresh == nil || fresh.Adult || fresh.Type != t.Type {
+		if !force {
+			return t, nil
+		}
 		return nil, core.ErrNotFound
 	}
 	fresh.Key, fresh.IDs = t.Key, mergeSourceIDs(fresh.IDs, t.IDs)

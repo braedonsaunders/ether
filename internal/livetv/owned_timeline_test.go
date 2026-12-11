@@ -119,9 +119,8 @@ func TestOwnedTimelineSplicesKeepNumberingConsistent(t *testing.T) {
 	if segs := check(); len(segs) != 3 {
 		t.Fatalf("first playlist has %d segments", len(segs))
 	}
-	// The source stalls: nothing until the deadline (target plus half a
-	// second), then slate keeps the playlist moving at real time.
-	advance(4*time.Second + 400*time.Millisecond)
+	// The source stalls: wait for two target durations without new media.
+	advance(8*time.Second - 100*time.Millisecond)
 	if tl.slateSegments != 0 {
 		t.Fatal("slate before the deadline")
 	}
@@ -198,8 +197,8 @@ func TestOwnedTimelineReserveAbsorbsAStall(t *testing.T) {
 }
 
 // A long segment (a copy cut late across a timestamp jump) must not hold
-// the playlist still for its whole length: the next publication, media or
-// slate, comes within a target.
+// the playlist still for its whole length when the next cut is ready. A
+// missing cut only becomes slate after two target durations without media.
 func TestOwnedTimelineAdvancesWithinTargetAfterLongSegment(t *testing.T) {
 	for _, next := range []bool{true, false} {
 		clock := time.Unix(1_000_000, 0)
@@ -221,7 +220,11 @@ func TestOwnedTimelineAdvancesWithinTargetAfterLongSegment(t *testing.T) {
 			tl.tickLocked(clock)
 			tl.mu.Unlock()
 		}
-		if gap := clock.Sub(start); gap > 2900*time.Millisecond {
+		deadline := 4 * time.Second
+		if next {
+			deadline = 2 * time.Second
+		}
+		if gap := clock.Sub(start); tl.nextSeq == published || gap > deadline {
 			t.Fatalf("next segment waiting=%v: playlist unchanged for %v after a 4.1 s segment", next, gap)
 		}
 	}

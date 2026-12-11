@@ -114,6 +114,7 @@ func (a *App) extensionHandlers() map[string]http.Handler {
 	}
 
 	a.libraryHandlers(m)
+	m["local-folders"] = a.localFoldersHandler()
 	a.discoveryHandlers(m)
 	adoptionHandlers(a, m)
 	a.extensibilityHandlers(m)

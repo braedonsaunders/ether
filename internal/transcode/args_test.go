@@ -308,6 +308,13 @@ func TestBuildArgsVAAPI(t *testing.T) {
 	args := buildArgs(s)
 	mustContain(t, args, "-init_hw_device vaapi=va:/dev/dri/renderD129 -filter_hw_device va -hwaccel vaapi -hwaccel_device va -hwaccel_output_format vaapi",
 		"scale_vaapi=w=1920:h=1080:format=p010le,tonemap_vaapi=format=nv12:t=bt709:m=bt709:p=bt709", "-c:v h264_vaapi", "-rc_mode VBR")
+	s.Features.filters["tonemapx"] = true
+	s.vaapiToneDecision = &VAAPIToneDecision{Route: "cpu", cpuScale: true}
+	args = buildArgs(s)
+	mustContain(t, args, "-hwaccel_output_format vaapi",
+		"scale_vaapi=w=1920:h=1080:format=p010le,hwdownload,format=p010le,format=yuv420p10le,tonemapx=",
+		"format=nv12,hwupload", "-c:v h264_vaapi")
+	mustNotContain(t, args, "scale=1920:1080", "tonemap_vaapi=")
 	// Bitmap burn scales on the GPU, overlays in software and uploads again.
 	pgs := mustParse(t, "mkv_pgs.json")
 	o := allow()
@@ -907,11 +914,27 @@ func TestChunkedMPEGTSToneMapSeeksBeforeTheKeyframe(t *testing.T) {
 	if g := filterGraph(args); !strings.HasPrefix(g, "[0:0]trim=start=3225.958333333,scale_vaapi=") || !strings.Contains(g, "libplacebo=") {
 		t.Errorf("graph does not trim at Start ahead of the tone map: %s", g)
 	}
-	mustContain(t, args, "atrim=start=3225.958333333", "-force_key_frames 3226.458,3226.958,3227.958,3231.958 ", "-hls_time 0.500")
+	mustContain(t, args, "atrim=start=3225.958333333", "-force_key_frames 3226.458,3226.958,3227.958,3231.958 ", "-hls_time 0.250")
 
 	// A run that restarts inside a GOP (a rung switch at segment 4) too.
 	s.Start, s.StartSeg, s.KeyTimes = 3231958333333*time.Nanosecond, 4, []time.Duration{3235958333333 * time.Nanosecond}
 	args = buildArgs(s)
 	mustContain(t, args[:inputIndex(args)+1], "-noaccurate_seek -ss 3229.958 -i")
 	mustContain(t, args, "[0:0]trim=start=3231.958333333,", "atrim=start=3231.958333333", "-force_key_frames 3235.958 ")
+}
+
+func TestColdSourceLowResolutionX265KeepsHDRWithNoLookahead(t *testing.T) {
+	info := mustParse(t, "mkv_truehd_atmos.json")
+	info.Streams[0].ColorTransfer = "smpte2084"
+	info.Streams[0].BitDepth = 10
+	d := Decide(info, appleTV, allow(), Policy{})
+	d.Kind, d.VideoCodec, d.VideoCopy, d.MaxHeight, d.ToneMap = core.DecisionTranscode, "hevc", false, 360, false
+	s := baseSpec(info, d)
+	s.AdaptiveHLS, s.LowLatencyHEVC = true, true
+	args := buildArgs(s)
+	mustContain(t, args, "-c:v libx265", "-preset ultrafast", "-tune zerolatency",
+		"open-gop=0:high-tier=0:bframes=0:rc-lookahead=0", "hdr10-opt=1")
+	mustNotContain(t, args, "bframes=4")
+	s.LowLatencyHEVC = false
+	mustContain(t, buildArgs(s), "-preset veryfast", "bframes=4:b-pyramid=1")
 }

@@ -108,7 +108,7 @@ func (s *Server) handleStartHTTP(w http.ResponseWriter, r *http.Request) {
 	if ok && entry.key == p.key && entry.userID == pr.User.ID {
 		ps, ok = s.playback().Session(entry.playID)
 		if ok && ps != nil {
-			if !entry.matchesSource(ps) || (entry.info.Estimated && !ps.Info.Estimated) {
+			if !entry.matchesSource(ps) || olderStreamList(entry.info, ps.Info) {
 				ok = false
 			} else {
 				ps = sessionWithInfo(ps, entry.info)

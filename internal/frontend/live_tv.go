@@ -281,13 +281,19 @@ func RegisterLiveTVHelpers(
 
 // DiagnoseLiveTV classifies a Live TV tune or guide error.
 func DiagnoseLiveTV(stage string, err error, languages ...string) LiveTVTuneDiagnosis {
-	if code, _, message := PlaybackSourceProblem(err, languages...); code == "usenet_stream_limit" {
+	var archive *CatchUpError
+	if errors.As(err, &archive) {
+		return LiveTVTuneDiagnosis{Code: archive.Code, Stage: stage, Message: archive.Error()}
+	}
+	if code, _, message := PlaybackSourceProblem(err, languages...); code == PlaybackCapacityCode {
 		return LiveTVTuneDiagnosis{Code: code, Stage: stage, Message: message}
 	}
 	if diagnoseLiveTVFunc != nil {
 		detail := diagnoseLiveTVFunc(stage, err)
 		if detail.Code == "plugin_network_denied" {
 			detail.Message = LiveTVNetworkDeniedMessage(detail.BlockedHost, languages...)
+		} else if message := LiveTVPlaybackMessage(detail.Code, detail.Stage, languages...); message != "" {
+			detail.Message = message
 		}
 		return detail
 	}

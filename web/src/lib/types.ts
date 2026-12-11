@@ -2,6 +2,7 @@
 
 import type { ViewerLifecycle } from "./contract";
 import type { AdminsSession } from "./admins";
+import type { ContactFields } from "./contact";
 
 export interface UsenetProvider {
   id: string;
@@ -476,6 +477,7 @@ export interface EtherConfig {
     disableConsoleOnMainPort?: boolean;
     bindAddress: string;
     friendlyName: string;
+    contact?: ContactFields;
     resumeAfterSeconds?: number;
     pausedStreamMinutes?: number;
     machineIdentifier: string;
@@ -867,7 +869,7 @@ export interface QualityProfile {
    * "required" (or unset on existing profiles) strictly rejects other audio.
    */
   audioLanguageMode?: "required" | "preferred" | null;
-  threeDMode?: "prefer" | "require";
+  threeDMode?: "off" | "prefer" | "require";
   allowCam: boolean;
   /** Imported profiles: the only source-resolution pairs allowed, e.g. "webdl-1080". */
   allowedQualities?: string[] | null;
@@ -999,6 +1001,8 @@ export interface Bootstrap {
   startupAnimation?: boolean;
   /** False when the Plex app is off. Omitted means Plex is on. */
   plexEnabled?: boolean;
+  /** True when at least one enabled plugin contributes seasonal themes. */
+  hasSeasons?: boolean;
 }
 export interface ProviderSpeedResult {
   status: string;
@@ -1022,6 +1026,7 @@ export interface TestResult {
   durationMs: number;
 }
 export interface LogEntry {
+  category?: string;
   id: number;
   time: string;
   level: string;

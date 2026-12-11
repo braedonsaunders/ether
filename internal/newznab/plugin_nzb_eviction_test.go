@@ -90,3 +90,38 @@ func TestRequestPluginNZBInFlightProtectedFromConcurrentEviction(t *testing.T) {
 		t.Fatalf("unexpected RequestPluginNZB result: ref=%q len=%d", storeRef, len(body))
 	}
 }
+
+func TestPluginNZBUsesNextIndexerAfterGrabBudgetRefusal(t *testing.T) {
+	ctx := t.Context()
+	primary, alternate := newFakeIndexer(t, ""), newFakeIndexer(t, "")
+	first, second := testConfig(primary.server.URL), testConfig(alternate.server.URL)
+	first.ID, first.Name, first.DailyGrabs, first.Priority = "atlas", "Atlas", 1, 1
+	second.ID, second.Name, second.Priority = "beacon", "Beacon", 2
+	db := store.OpenTest(t)
+	lib, err := vault.Open(ctx, vault.Options{DB: db, Dir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sealer, err := config.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := NewManager(db, []config.Indexer{second, first}, Options{Vault: lib, PluginReferences: sealer})
+	t.Cleanup(m.Close)
+	results, err := m.Search(ctx, core.SearchRequest{Type: core.TypeMovie, Title: "The Signal", Year: 1999})
+	if err != nil || len(results) == 0 || results[0].IndexerID != first.ID || len(results[0].Fallbacks) == 0 {
+		t.Fatalf("expected the priority-ordered copies, got %v, %v", results, err)
+	}
+	if err := m.Clients()[0].reserve(ctx, "grab"); err != nil {
+		t.Fatal(err)
+	}
+	refs, _ := m.PluginReleaseReferences(ctx, results[:1])
+	nzb, ref, err := m.RequestPluginNZB(ctx, refs[0], core.Release{})
+	if err != nil || ref == "" || string(nzb) != fakeNZB {
+		t.Fatalf("alternate copy: ref=%q bytes=%d err=%v", ref, len(nzb), err)
+	}
+	id, _ := m.PluginReleaseIndexer(ctx, core.Release{Protocol: core.ProtocolUsenet, NZBRef: ref})
+	if id != second.ID {
+		t.Fatalf("grab came from %q, want %q", id, second.ID)
+	}
+}

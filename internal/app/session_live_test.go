@@ -8,9 +8,9 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"net/url"
 	"os"
-	"path"
 	"strings"
 	"sync"
 	"testing"
@@ -325,6 +325,9 @@ func TestSwiftfinLiveTVSequenceIPTVAndVirtual(t *testing.T) {
 	}}
 	capBuilder := frontendtest.Capabilities{BuildFunc: func(ctx context.Context, req frontend.CapabilityRequest) (frontend.CapabilityResult, error) {
 		c, e := (caps.Builder{}).Build(ctx, req.Device, req.Profile, req.ProtocolInfo, req.UserAgent)
+		if ip, ok := frontend.ClientIP(ctx); ok {
+			c.ClientIP = ip.String()
+		}
 		return frontend.CapabilityResult{Client: c}, e
 	}}
 
@@ -333,20 +336,6 @@ func TestSwiftfinLiveTVSequenceIPTVAndVirtual(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	resolveRelative := func(basePath, rel string) string {
-		u, err := url.Parse(rel)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if path.IsAbs(u.Path) {
-			return rel
-		}
-		joined := path.Join(path.Dir(basePath), u.Path)
-		if u.RawQuery != "" {
-			return joined + "?" + u.RawQuery
-		}
-		return joined
-	}
 	firstMediaURI := func(playlist string) string {
 		for _, line := range strings.Split(playlist, "\n") {
 			line = strings.TrimSpace(line)
@@ -365,19 +354,27 @@ func TestSwiftfinLiveTVSequenceIPTVAndVirtual(t *testing.T) {
 			LiveTV:       liveFacade,
 			Sessions:     sessions.BindSurface(broker, proto),
 			Capabilities: capBuilder,
+			ClientIP: func(r *http.Request) (netip.Addr, bool) {
+				peer, err := netip.ParseAddrPort(r.RemoteAddr)
+				return peer.Addr(), err == nil
+			},
 		})
 		if err != nil {
 			t.Fatal(err)
 		}
-		request := func(method, target, body string, withHeader bool) *httptest.ResponseRecorder {
+		mount := "/" + string(proto)
+		requestPath := func(method, target, body string, withHeader bool) *httptest.ResponseRecorder {
 			w := httptest.NewRecorder()
-			r := httptest.NewRequest(method, "/"+string(proto)+target, strings.NewReader(body))
+			r := httptest.NewRequest(method, target, strings.NewReader(body))
 			if withHeader {
 				r.Header.Set("X-Emby-Token", "grant")
 				r.Header.Set("Authorization", `MediaBrowser Client="Swiftfin", Device="Apple TV", DeviceId="swiftfin-appletv", Version="1.4.1"`)
 			}
 			inst.Handler().ServeHTTP(w, r)
 			return w
+		}
+		request := func(method, target, body string, withHeader bool) *httptest.ResponseRecorder {
+			return requestPath(method, mount+target, body, withHeader)
 		}
 
 		for _, tcChan := range []struct {
@@ -448,7 +445,7 @@ func TestSwiftfinLiveTVSequenceIPTVAndVirtual(t *testing.T) {
 			}
 			if ms["SupportsDirectPlay"] != false || ms["SupportsDirectStream"] != false || ms["SupportsTranscoding"] != true ||
 				ms["IsInfiniteStream"] != true || ms["ReadAtNativeFramerate"] != true || ms["RequiresOpening"] != true || ms["RequiresClosing"] != true ||
-				ms["Container"] != "ts" || ms["TranscodingContainer"] != "ts" || ms["TranscodingSubProtocol"] != "hls" || !strings.HasPrefix(transcodingURL, "/sessions/media/") {
+				ms["Container"] != "ts" || ms["TranscodingContainer"] != "ts" || ms["TranscodingSubProtocol"] != "hls" || !strings.HasPrefix(transcodingURL, "/Videos/"+channelGUID+"/master.m3u8?") {
 				t.Fatalf("%s %s live flags/container mismatch: %+v", proto, tcChan.ch.Kind, ms)
 			}
 			streams, _ := ms["MediaStreams"].([]any)
@@ -461,19 +458,45 @@ func TestSwiftfinLiveTVSequenceIPTVAndVirtual(t *testing.T) {
 				t.Fatalf("%s %s probed streams mismatch: video=%+v audio=%+v", proto, tcChan.ch.Kind, vStream, aStream)
 			}
 
-			// Step 3: Swiftfin opens the HLS URL under its server base, with query-only auth.
-			// Moonfin also appends TranscodingUrl to its configured server base (#1147).
-			swiftfinHLSURL := transcodingURL + "?token=grant&api_key=grant"
-			plW := request("GET", swiftfinHLSURL, "", false)
-			if plW.Code != 200 || !strings.Contains(plW.Body.String(), "#EXTM3U") || strings.Contains(plW.Body.String(), "upstream-token") {
-				t.Fatalf("%s %s playlist fetch (%s): %d %s", proto, tcChan.ch.Kind, swiftfinHLSURL, plW.Code, plW.Body.String())
-			}
+			for _, prefix := range []string{mount, ""} {
+				// Step 3: Swiftfin opens the HLS URL under its server base, with query-only auth.
+				// Moonfin also appends TranscodingUrl to its configured server base (#1147).
+				playlistURL, err := url.Parse(prefix + transcodingURL + "&token=grant&api_key=grant")
+				if err != nil {
+					t.Fatal(err)
+				}
+				plW := requestPath("GET", playlistURL.RequestURI(), "", false)
+				if plW.Code != 200 || !strings.Contains(plW.Body.String(), "#EXTM3U") || strings.Contains(plW.Body.String(), "upstream-token") {
+					t.Fatalf("%s %s playlist fetch (%s): %d %s", proto, tcChan.ch.Kind, playlistURL.Path, plW.Code, plW.Body.String())
+				}
 
-			// Step 4: fetch the first .ts segment (IPTV is Ether's owned media playlist)
-			nextURI := resolveRelative(transcodingURL, firstMediaURI(plW.Body.String()))
-			segW := request("GET", nextURI, "", false)
-			if segW.Code != 200 || !strings.HasPrefix(segW.Body.String(), tcChan.wantSeg) {
-				t.Fatalf("%s %s segment fetch (%s): %d %q", proto, tcChan.ch.Kind, nextURI, segW.Code, segW.Body.String())
+				// Step 4: follow the segment URI as emitted, including its scoped token.
+				segmentURL, err := playlistURL.Parse(firstMediaURI(plW.Body.String()))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !strings.HasPrefix(segmentURL.Path, prefix+"/Videos/"+channelGUID+"/hls1/") {
+					t.Fatalf("%s %s segment path %q is outside playlist mount %q", proto, tcChan.ch.Kind, segmentURL.Path, prefix)
+				}
+				if naive := prefix + "/Videos/" + channelGUID + "/" + firstMediaURI(plW.Body.String()); naive != segmentURL.RequestURI() {
+					t.Fatalf("Infuse resolves to %q, RFC resolution gives %q", naive, segmentURL.RequestURI())
+				}
+				wrongItem := strings.Replace(segmentURL.RequestURI(), "/Videos/"+channelGUID+"/", "/Videos/unknown/", 1)
+				if w := requestPath("GET", wrongItem, "", false); w.Code != http.StatusNotFound {
+					t.Fatalf("wrong item accepted: %d", w.Code)
+				}
+				otherPeer := httptest.NewRequest("GET", segmentURL.RequestURI(), nil)
+				otherPeer.RemoteAddr = "198.51.100.40:1234"
+				otherPeer.Header.Set("X-Forwarded-For", "192.0.2.1")
+				peerW := httptest.NewRecorder()
+				inst.Handler().ServeHTTP(peerW, otherPeer)
+				if peerW.Code != http.StatusNotFound {
+					t.Fatalf("wrong peer accepted: %d", peerW.Code)
+				}
+				segW := requestPath("GET", segmentURL.RequestURI(), "", false)
+				if segW.Code != 200 || !strings.HasPrefix(segW.Body.String(), tcChan.wantSeg) {
+					t.Fatalf("%s %s segment fetch (%s): %d %q", proto, tcChan.ch.Kind, segmentURL.Path, segW.Code, segW.Body.String())
+				}
 			}
 
 			// Step 5: Swiftfin reports Playing / Progress, then closes LiveStream and reports Stopped

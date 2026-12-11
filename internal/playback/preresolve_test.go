@@ -399,3 +399,36 @@ func TestPlayDoesNotWaitOnAWarmUpWhoseOpeningFailed(t *testing.T) {
 		t.Fatalf("resolution = %+v", ps.Resolution)
 	}
 }
+
+func TestWarmResyncCancelsUnclaimedWork(t *testing.T) {
+	unclaimed, claimed := &warmEntry{}, &warmEntry{}
+	if !claimed.claimOpening() {
+		t.Fatal("Play could not claim the opening")
+	}
+	defer claimed.releaseOpeningClaim()
+	opening, cancelOpening := context.WithCancel(context.Background())
+	defer cancelOpening()
+	claimed.setCancel(cancelOpening)
+
+	m := &Manager{warm: map[identity]*warmEntry{
+		{key: movieKey}: unclaimed,
+		{key: movie2}:   claimed,
+	}}
+	m.applyTitleInvalidation(context.Background(), nil, true)
+
+	lateOpening, cancelLateOpening := context.WithCancel(context.Background())
+	defer cancelLateOpening()
+	unclaimed.setCancel(cancelLateOpening)
+	fills, cancelFills := context.WithCancel(context.Background())
+	defer cancelFills()
+	claimed.setFillCancel(cancelFills)
+	if lateOpening.Err() == nil || fills.Err() == nil {
+		t.Fatal("resync allowed unclaimed work to start after removal")
+	}
+	if opening.Err() != nil {
+		t.Fatal("resync cancelled the opening Play had claimed")
+	}
+	if len(m.warm) != 0 {
+		t.Fatal("resync retained warm entries")
+	}
+}

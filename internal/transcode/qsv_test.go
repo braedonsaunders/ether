@@ -139,13 +139,17 @@ func TestSessionQSVRuntimeRetry(t *testing.T) {
 			m := newTestManager(t, fr, config.Transcode{HWAccel: AccelQSV})
 			// Force the initial choice for both rate plans so this regression covers
 			// the process retry regardless of the request's buffering policy.
-			m.hw.QSVQualityModes["h264_qsv"] = []string{tc.first, tc.next}
-			m.hw.QSVBitrateModes["h264_qsv"] = []string{tc.first, tc.next}
-			if tc.name == "only cached lookahead" {
-				m.hw.QSVQualityModes["h264_qsv"] = []string{qsvLA}
-				m.hw.QSVBitrateModes["h264_qsv"] = []string{qsvLA}
-			}
+			m.editTestState(func(st *hardwareState) {
+				st.hw.QSVQualityModes["h264_qsv"] = []string{tc.first, tc.next}
+				st.hw.QSVBitrateModes["h264_qsv"] = []string{tc.first, tc.next}
+				if tc.name == "only cached lookahead" {
+					st.hw.QSVQualityModes["h264_qsv"] = []string{qsvLA}
+					st.hw.QSVBitrateModes["h264_qsv"] = []string{qsvLA}
+				}
+			})
 			req := transcodeRequest(t, "qsv-retry")
+			// Uncalibrated 4K HDR tone-mapping on QSV admits up to 720p.
+			req.Decision.MaxHeight = 720
 			req.LiveInput = strings.HasPrefix(tc.name, "live")
 			s := startSession(t, m, req)
 			if r := get(t, s, 0); r.Code != 200 {
@@ -166,7 +170,7 @@ func TestSessionQSVRuntimeRetry(t *testing.T) {
 			if tc.failAll && argValue(starts[2], "-c:v") != "libx264" {
 				t.Fatal(starts[2])
 			}
-			if m.hw.QSVQualityModes["h264_qsv"][0] != tc.first {
+			if m.HWAccel().QSVQualityModes["h264_qsv"][0] != tc.first {
 				t.Fatal("retry mutated device capabilities")
 			}
 			if s.HWAccelerated() == tc.failAll {
@@ -347,8 +351,11 @@ func TestQSVCalibrationCPURouteDownloadsFrames(t *testing.T) {
 			cache.goos = tc.goos
 			cache.supports(hw, &main10DecodeSample)
 			waitDecodeProbe(cache, sourceDecodeKey(hw, &main10DecodeSample))
-			m := &Manager{hw: hw, runner: fr, ffmpeg: "ffmpeg", tempDir: t.TempDir(),
-				feat: features{filters: map[string]bool{"tonemapx": true}, decode: cache}}
+			m := (&Manager{runner: fr, tempDir: t.TempDir()}).setTestState(hardwareState{
+				hw:     hw,
+				ffmpeg: "ffmpeg",
+				feat:   features{filters: map[string]bool{"tonemapx": true}, decode: cache},
+			})
 			key := vaapiSpeedKey{vaapiToneKey: vaapiToneKey{source: rangeHDR10, encoder: "h264_qsv"}, input: 2160, output: 480, fps: 24}
 			if _, err := newVAAPISpeedCache(m).benchmark(context.Background(), key, "", 1); err != nil {
 				t.Fatal(err)

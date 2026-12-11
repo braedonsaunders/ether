@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"reflect"
 	"strconv"
 
 	"github.com/braedonsaunders/ether/internal/contentrating"
@@ -33,12 +34,17 @@ func (s *Service) indexedLibraryPage(ctx context.Context, v *core.User, library 
 		return core.Page{}, false, nil
 	}
 	filter := q.Filter
-	filter.Type = library.Type
-	ex := s.d.PageExclusions(ctx, v, library.Type)
+	if library.Type != "" {
+		filter.Type = library.Type
+	} else if len(q.Types) == 1 {
+		filter.Type = q.Types[0]
+	}
+	effType := filter.Type
+	ex := s.d.PageExclusions(ctx, v, effType)
 	if ex.Err != nil {
 		return core.Page{}, false, ex.Err
 	}
-	filter, fits, none := viewerBrowseFilter(filter, v, ex, library.Type)
+	filter, fits, none := viewerBrowseFilter(filter, v, ex, effType)
 	if !fits {
 		return core.Page{}, false, nil
 	}
@@ -66,7 +72,9 @@ func (s *Service) indexedLibraryPage(ctx context.Context, v *core.User, library 
 		bq.CheapTotal = false
 	}
 	var page core.Page
-	if q.After != 0 && core.BrowseSeekable(bq) {
+	if core.TallyOnlyFacetReads(ctx) {
+		page, err = s.d.Browse(ctx, bq)
+	} else if q.After != 0 && core.BrowseSeekable(bq) {
 		bq.AfterKey, bq.Offset = q.After, 0
 		page, err = s.d.Browse(ctx, bq)
 		if !page.TotalExact {
@@ -233,6 +241,9 @@ func viewerBrowseFilter(filter core.Filter, v *core.User, ex LibraryPageExclusio
 	if len(ex.Keys) > maxIndexedExclusionSet || len(ex.ExcludeGenres) > 64 || len(ex.ExcludeKeywords) > 64 {
 		return filter, false, false
 	}
+	if typ == "" && !reflect.DeepEqual(ex.Movie, ex.Television) {
+		return filter, false, false
+	}
 	filter.ExcludeKeys = append(append([]core.RatingKey{}, filter.ExcludeKeys...), ex.Keys...)
 	filter.StepAsideProtocol = ex.Availability.StepAsideProtocol
 	filter.StepAsideRevision = ex.Availability.StepAsideRevision
@@ -375,20 +386,28 @@ func (s *Service) pageStateHolds(ctx context.Context, v *core.User, items []core
 }
 
 // indexedBrowseQuery is a single catalogue page. A recursive movie library is
-// still that page: movies have no children. A recursive show library is not,
-// once the request can include seasons or episodes.
+// still that page: movies have no children. A recursive show or mixed library
+// is not, once the request can include seasons or episodes.
 func indexedBrowseQuery(library *Library, q frontend.ItemQuery) bool {
 	if library == nil || q.Season != nil || q.AdjacentTo != 0 || q.StartAt != 0 || q.Limit <= 0 {
 		return false
 	}
-	// A Movie+Series ask within one library still names only its root rows.
-	mixedRoots := containsMediaType(q.Types, library.Type) && (library.Type == core.TypeMovie || library.Type == core.TypeShow)
-	for _, typ := range q.Types {
-		if typ != library.Type && !(mixedRoots && (typ == core.TypeMovie || typ == core.TypeShow)) {
-			return false
+	if library.Type == "" {
+		for _, typ := range q.Types {
+			if typ != core.TypeMovie && typ != core.TypeShow {
+				return false
+			}
+		}
+	} else {
+		// A Movie+Series ask within one library still names only its root rows.
+		mixedRoots := containsMediaType(q.Types, library.Type) && (library.Type == core.TypeMovie || library.Type == core.TypeShow)
+		for _, typ := range q.Types {
+			if typ != library.Type && !(mixedRoots && (typ == core.TypeMovie || typ == core.TypeShow)) {
+				return false
+			}
 		}
 	}
-	if library.Type == core.TypeShow && q.Recursive && (len(q.Types) == 0 || containsMediaType(q.Types, core.TypeSeason) || containsMediaType(q.Types, core.TypeEpisode)) {
+	if (library.Type == core.TypeShow || library.Type == "") && q.Recursive && (len(q.Types) == 0 || containsMediaType(q.Types, core.TypeSeason) || containsMediaType(q.Types, core.TypeEpisode)) {
 		return false
 	}
 	return true
@@ -425,6 +444,23 @@ func (s *Service) IndexedLibraryCount(ctx context.Context, viewer *core.Viewer, 
 		switch lib.Source {
 		case core.LibraryPlugin:
 			return s.d.PluginLibraries.Count(ctx, lib)
+		case core.LibraryLocalFolders:
+			total := 0
+			q := frontend.ItemQuery{Filter: s.libraryBrowseFilter(ctx, v, lib, core.Filter{}), Limit: 1}
+			catCtx := core.WithLibraryVisibilityScope(ctx, q.Filter)
+			if page, ok, err := s.indexedLibraryPage(catCtx, v, target, q); err != nil {
+				return 0, err
+			} else if ok {
+				total += page.Total
+			}
+			if s.d.LocalPersonal != nil {
+				personalTotal, err := s.d.LocalPersonal.Count(ctx, v, lib)
+				if err != nil {
+					return 0, err
+				}
+				total += personalTotal
+			}
+			return total, nil
 		case core.LibraryBuiltin, core.LibraryCatalog:
 			q := frontend.ItemQuery{Filter: s.libraryBrowseFilter(ctx, v, lib, core.Filter{}), Limit: 1}
 			if page, ok, err := s.indexedLibraryPage(ctx, v, target, q); err != nil {

@@ -401,6 +401,34 @@ func TestSessionSeekRestarts(t *testing.T) {
 	}
 }
 
+func TestIndexedAndroidMatroskaRestartsForShortForwardSeek(t *testing.T) {
+	m := newTestManager(t, newFakeRunner(), config.Transcode{})
+	s := &Session{
+		m: m, container: ContainerMatroska, androidMatroskaHLS: true,
+		segDur: 2 * time.Second, plan: &Timeline{steady: 2 * time.Second, keyframed: true},
+		cur:      &run{produced: 15, maxDone: 14, spec: runSpec{Decision: core.Decision{VideoCopy: true}}},
+		inflight: map[int]int{16: 1, 23: 1},
+		done:     []map[int]bool{{14: true}},
+		lastReq:  14,
+	}
+	if s.needsRestartLocked(23) {
+		t.Fatal("a forward request displaced an older GET that was still waiting")
+	}
+	delete(s.inflight, 16)
+	s.inflight[14] = 1 // The client may still be reading a published segment.
+	if !s.needsRestartLocked(23) || !s.mayMoveEncoderLocked(0, 23, true) {
+		t.Fatal("the 16-second hop should restart at the indexed GOP")
+	}
+	s.inflight[16] = 1
+	if s.needsRestartLocked(16) {
+		t.Fatal("a contiguous buffer fill should keep the producer")
+	}
+	s.androidMatroskaHLS = false
+	if s.needsRestartLocked(23) {
+		t.Fatal("other transports should retain the regular restart window")
+	}
+}
+
 func TestSessionStartOffset(t *testing.T) {
 	fr := newFakeRunner()
 	m := newTestManager(t, fr, config.Transcode{})
@@ -526,13 +554,15 @@ func TestSessionMissingToneMapFilterDoesNotRetrySameGraph(t *testing.T) {
 		failures <- err
 	}))
 	// Strip every tone-map alternative so the retry has no second graph.
-	m.feat.filters = map[string]bool{}
-	for name := range testFeatures().filters {
-		m.feat.filters[name] = true
-	}
-	for _, name := range []string{"libplacebo", "tonemap_opencl", "scale_vt", "tonemap_vaapi", "tonemap_cuda", "tonemap_videotoolbox", "colorspace"} {
-		delete(m.feat.filters, name)
-	}
+	m.editTestState(func(st *hardwareState) {
+		st.feat.filters = map[string]bool{}
+		for name := range testFeatures().filters {
+			st.feat.filters[name] = true
+		}
+		for _, name := range []string{"libplacebo", "tonemap_opencl", "scale_vt", "tonemap_vaapi", "tonemap_cuda", "tonemap_videotoolbox", "colorspace"} {
+			delete(st.feat.filters, name)
+		}
+	})
 	s := startSession(t, m, transcodeRequest(t, "hdr-noz"))
 	r := get(t, s, 0)
 	if r.Code != http.StatusBadGateway && r.Code != http.StatusInternalServerError {
@@ -1195,12 +1225,14 @@ func TestSessionHEVCEncoderFallbackWarnsOncePerSession(t *testing.T) {
 	// No HW HEVC and no libx265: HEVC encodes fall back to libx264.
 	// Filters stay probed so the HDR tone map is a real graph; an unread
 	// filter list is not treated as zscale.
-	m.hw = core.HWAccel{Name: AccelNone}
-	m.feat = features{
-		encoders:      map[string]bool{"libx264": true},
-		filters:       map[string]bool{"zscale": true, "tonemap": true, "scale": true},
-		filtersProbed: true,
-	}
+	m.editTestState(func(st *hardwareState) {
+		st.hw = core.HWAccel{Name: AccelNone}
+		st.feat = features{
+			encoders:      map[string]bool{"libx264": true},
+			filters:       map[string]bool{"zscale": true, "tonemap": true, "scale": true},
+			filtersProbed: true,
+		}
+	})
 
 	req := transcodeRequest(t, "hevc-fallback-once")
 	req.Decision.VideoCodec = "hevc"

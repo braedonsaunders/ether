@@ -32,6 +32,7 @@ type providerBroadcastPlanner struct {
 	mu                    sync.Mutex
 	lastAired             map[string]time.Duration
 	firstAired            bool
+	startupOutage         bool
 	startupFailures       []TuneInputFailure
 
 	ladder         *steadyLadder
@@ -232,6 +233,31 @@ func (p *providerBroadcastPlanner) setInputPlayRate(rate float64) {
 }
 
 const steadySegment = 2 * time.Second
+
+func (p *providerBroadcastPlanner) canShowReconnect(target time.Duration) bool {
+	p.mu.Lock()
+	link := p.link
+	if p.attempt != nil {
+		link = p.attempt.link
+	} else if p.stalledAttempt != nil {
+		link = p.stalledAttempt.link
+	}
+	startupOutage := p.startupOutage
+	p.mu.Unlock()
+	if startupOutage {
+		// Admission already observed the outage. An allocated retry link
+		// can still be waiting for headers and cannot clear that evidence.
+		return true
+	}
+	if link == nil {
+		return false
+	}
+	if link.closed.Load() {
+		return true
+	}
+	h, known := p.s.inputHealth(link.ss)
+	return known && liveInputOutage(h, target)
+}
 
 func (p *providerBroadcastPlanner) bindRetry(retry func()) {
 	p.mu.Lock()
@@ -982,6 +1008,7 @@ func (d *providerBroadcastDecoder) next(ctx context.Context) (transcode.RawFrame
 func (d *providerBroadcastDecoder) Aired(frame transcode.RawFrame) {
 	d.planner.mu.Lock()
 	d.planner.firstAired = true
+	d.planner.startupOutage = false
 	d.planner.startupFailures = nil
 	if !frame.SourcePTSValid {
 		d.planner.mu.Unlock()

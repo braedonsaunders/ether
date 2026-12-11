@@ -1,8 +1,7 @@
-import { SubtabNav } from "../../components/layout";
 import { Button, Input, SettingsSection, buttonVariants, toast } from "@braedonsaunders/appkit-ui";
 import { Search } from "lucide-react";
 import { useCallback, useState } from "react";
-import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
+import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { useApp } from "../../app-context";
 import { ConfigSection } from "../../components/ConfigSection";
 import { DomainPage, useRouteTab } from "../../components/layout";
@@ -13,29 +12,17 @@ import { api, apiFetch } from "../../lib/api";
 import { useAsync } from "../../lib/hooks";
 import { ServerAddressPanel, type HubFrontendInfo } from "../apps/ConnectionHub";
 import type { UpdateStatus } from "../../lib/types";
-import Logs from "../Logs";
 import AuditLog from "../AuditLog";
 import { MaintenanceSchedule } from "./MaintenanceSchedule";
-import { BackupsAndImport } from "./Backups";
+import { Backups } from "./Backups";
 import { ClusterOverview, useClustered } from "./Cluster";
 import { ConsolePortSection } from "./ConsolePortDrawer";
+import { OwnerContactSection } from "./OwnerContactDrawer";
 import { OutboundInternet } from "./OutboundInternet";
-import { ServerProtection } from "./ServerProtection";
 import { ConnectedServices, integrationTabs } from "./ConnectedServices";
 import * as S from "./schema";
+import type { FieldGroup } from "./SchemaForm";
 import { buildCannotCheckUpdates, UpdatesStatus } from "./sections";
-
-function ServerStatus() {
-  const { boot } = useApp();
-  const name = boot.serverName || "Ether";
-  return (
-    <p className="text-sm text-fg-muted">
-      {boot.setupComplete
-        ? t("{name} is ready for viewers.", { name })
-        : t("{name} still needs setup.", { name })}
-    </p>
-  );
-}
 
 /** Names, how Ether reaches the internet, and setup. */
 export function GeneralPage() {
@@ -48,16 +35,12 @@ export function GeneralPage() {
         endpoint="server"
         groups={(clustered ? S.clusterServerGroups() : S.SERVER)
           .filter((group) => group.id !== "connect")
-          .map((group) =>
-            group.id === "node"
-              ? { ...group, more: group.more?.filter((field) => field.key === "clusterWeight") }
-              : group,
-          )}
+          .map((group) => (group.id === "node" ? { ...group, more: undefined } : group))}
         label={t("General")}
-        before={() => <ServerStatus />}
         afterGroup={(group) => (group.id === "identity" ? <GeneralServerAddress /> : null)}
         onSaved={() => void reloadBoot()}
       />
+      <OwnerContactSection />
       <ConsolePortSection />
       <OutboundInternet />
       <RunSetupWizard />
@@ -117,8 +100,21 @@ function RunSetupWizard() {
   );
 }
 
+const STREAMING_INTEGRATIONS = localized(() => [{ key: "skipdb", label: t("SkipDB") }]);
+
+const SKIP_DB: FieldGroup[] = localized(() => [
+  {
+    title: t("SkipDB"),
+    fields: [
+      { key: "skipDb", label: t("Look up SkipDB"), kind: "bool" },
+      { key: "skipDbApiKey", label: t("Optional SkipDB key"), kind: "secret" },
+    ],
+  },
+]);
+
 export function ServicesPage() {
-  const [tabs, setTabs] = useState(() => integrationTabs({}));
+  const [enabledTabs, setTabs] = useState(() => integrationTabs({}));
+  const tabs = [...enabledTabs, ...STREAMING_INTEGRATIONS];
   const [query, setQuery] = useState("");
   const tab = useRouteTab(tabs);
   return (
@@ -147,33 +143,27 @@ export function ServicesPage() {
         ) : undefined
       }
     >
+      {tab === "skipdb" ? (
+        <ConfigSection configKey="markers" groups={SKIP_DB} label={t("SkipDB")} />
+      ) : null}
       <ConnectedServices tab={tab} onEnabled={setTabs} query={query} />
     </DomainPage>
   );
 }
 
-const BACKUP_TABS = localized(
-  () =>
-    [
-      { key: "backups", label: t("Backups") },
-      { key: "import", label: t("Import & export") },
-    ] as const,
-);
-
 const MAINTENANCE_TABS = localized(
   () =>
     [
       { key: "schedule", label: t("Schedule") },
-      { key: "backups", label: t("Backups & import") },
+      { key: "backups", label: t("Backups") },
       { key: "updates", label: t("Updates") },
-      { key: "health", label: t("Health") },
-      { key: "logs", label: t("Logs") },
       { key: "audit-log", label: t("Audit log") },
     ] as const,
 );
 
 function UpdatesTab() {
   const [status, setStatus] = useState<UpdateStatus | null>(null);
+  const [savedRevision, setSavedRevision] = useState(0);
   const [params, setParams] = useSearchParams();
   const openAvailableNotes = params.get("notes") === "available";
   const closeAvailableNotes = useCallback(() => {
@@ -209,8 +199,17 @@ function UpdatesTab() {
       endpoint="updates"
       groups={groups}
       label={t("Updates")}
+      onSaved={() => setSavedRevision((revision) => revision + 1)}
+      fieldHelp={(field, _response, draft) =>
+        field.key === "autoUpdate" && draft.channel === "beta"
+          ? t("Beta updates can install at any time, once nobody is watching.")
+          : "help" in field
+            ? field.help
+            : undefined
+      }
       before={() => (
         <UpdatesStatus
+          savedRevision={savedRevision}
           onStatus={setStatus}
           openAvailableNotes={openAvailableNotes}
           onCloseAvailableNotes={closeAvailableNotes}
@@ -227,7 +226,7 @@ export function MaintenancePage() {
   const tabs = MAINTENANCE_TABS.filter(
     (item) =>
       (item.key !== "updates" || boot.capabilities?.updates !== false) &&
-      (!admins || (canReadLogs && (item.key === "logs" || item.key === "audit-log"))),
+      (!admins || (canReadLogs && item.key === "audit-log")),
   );
   const tab = useRouteTab(tabs);
   return (
@@ -239,50 +238,10 @@ export function MaintenancePage() {
       active={tab}
     >
       {tab === "schedule" ? <MaintenanceSchedule /> : null}
-      {tab === "backups" ? <BackupsSettings /> : null}
+      {tab === "backups" ? <Backups /> : null}
       {tab === "updates" ? <UpdatesTab /> : null}
-      {tab === "health" ? (
-        <>
-          <ServerProtection />
-          <ConfigSection configKey="spike" endpoint="spike" groups={S.SPIKE} label={t("Health")} />
-        </>
-      ) : null}
-      {tab === "logs" ? (
-        <>
-          <ConfigSection
-            configKey="server"
-            endpoint="server"
-            groups={S.LOG_LEVEL}
-            label={t("Logs")}
-          />
-          <ConfigSection
-            configKey="telemetry"
-            endpoint="telemetry"
-            groups={S.TELEMETRY}
-            label={t("Diagnostics export")}
-          />
-          <Logs />
-        </>
-      ) : null}
       {tab === "audit-log" ? <AuditLog /> : null}
     </DomainPage>
-  );
-}
-
-function BackupsSettings() {
-  const { backupTab } = useParams();
-  const navigate = useNavigate();
-  const tab = backupTab === "import" ? "import" : "backups";
-  return (
-    <>
-      <SubtabNav
-        ariaLabel={t("Backups & import sections")}
-        tabs={[...BACKUP_TABS]}
-        active={tab}
-        onSelect={(key) => navigate(`/maintenance/backups/${key}`)}
-      />
-      <BackupsAndImport tab={tab} />
-    </>
   );
 }
 

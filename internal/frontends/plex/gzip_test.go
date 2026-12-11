@@ -193,9 +193,7 @@ func TestWriteGzipBurstDoesNotPoolOverflow(t *testing.T) {
 	body := gzipTestBodies(t)[1]
 	want := freshGzip(body)
 
-	for gzipWriters.Get() != nil {
-	}
-
+	var pool gzipWriterPool
 	limit := int(maxPooledGzipWriters())
 	release := make(chan struct{})
 	var releaseOnce sync.Once
@@ -213,7 +211,7 @@ func TestWriteGzipBurstDoesNotPoolOverflow(t *testing.T) {
 		bw := &blockingGzipWriter{started: started.Done, release: release}
 		writers[i] = bw
 		done.Go(func() {
-			if err := writeGzip(bw, body); err != nil {
+			if _, err := pool.write(bw, body); err != nil {
 				t.Errorf("blocked writer %d: %v", i, err)
 			}
 		})
@@ -221,13 +219,14 @@ func TestWriteGzipBurstDoesNotPoolOverflow(t *testing.T) {
 	started.Wait()
 
 	var overflow bytes.Buffer
-	if err := writeGzip(&overflow, body); err != nil {
+	recycled, err := pool.write(&overflow, body)
+	if err != nil {
 		t.Fatal(err)
 	}
 	if !bytes.Equal(overflow.Bytes(), want) {
 		t.Fatal("overflow stream differs from a new writer's")
 	}
-	if gzipWriters.Get() != nil {
+	if recycled {
 		t.Fatal("overflow writer above burst limit was returned to pool")
 	}
 
@@ -238,8 +237,8 @@ func TestWriteGzipBurstDoesNotPoolOverflow(t *testing.T) {
 			t.Fatalf("blocked writer %d stream differs from a new writer's", i)
 		}
 	}
-	if got := gzipInFlight.Load(); got != 0 {
-		t.Fatalf("gzipInFlight = %d after burst completed, want 0", got)
+	if got := pool.inFlight.Load(); got != 0 {
+		t.Fatalf("%d gzip writers in flight after burst completed, want 0", got)
 	}
 }
 

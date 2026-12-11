@@ -59,6 +59,7 @@ func (a *App) buildClusterPlayback(ctx context.Context, _ config.Config) error {
 		if local := a.activeTranscoder(); local != nil {
 			o.Decide = local.Decide
 			o.Hardware = local.HWAccel()
+			o.HardwareFunc = local.HWAccel
 		} else {
 			o.Decide = directOnly{}.Decide
 		}
@@ -83,6 +84,7 @@ func (a *App) buildClusterPlayback(ctx context.Context, _ config.Config) error {
 			o.Encoder = tc
 			o.Decide = tc.Decide
 			o.Hardware = tc.HWAccel()
+			o.HardwareFunc = tc.HWAccel
 		}
 		if o.Encoder == nil {
 			return errors.New("transcode role requires owned encoder lifecycle")

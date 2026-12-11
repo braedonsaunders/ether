@@ -103,6 +103,7 @@ type runSpec struct {
 	KeyTimes               []time.Duration
 	AdaptiveHLS            bool
 	AdaptiveHEVCLevel      int
+	LowLatencyHEVC         bool
 	AdaptiveCopyDecodeLead time.Duration
 	// Target, when set, is the static-header session's video contract
 	// every encode must deliver (contract.go).
@@ -551,21 +552,21 @@ func buildCodecArgs(s runSpec) []string {
 		// scanning for a subtitle packet at every seek.
 		args = append(args, fmt.Sprintf("-canvas_size:%d", sub.Index), fmt.Sprintf("%dx%d", sub.Width, sub.Height))
 	}
-	var liveCopyKbps int
-	if s.LiveInput && s.Info.Container == "mpegts" && d.VideoCopy && v != nil {
-		liveCopyKbps = max(s.Info.BitrateKbps, v.BitrateKbps)
+	var liveProbeKbps int
+	if s.LiveInput && s.Info.Container == "mpegts" && v != nil && (d.VideoCopy || v.MalformedHEVC) {
+		liveProbeKbps = max(s.Info.BitrateKbps, v.BitrateKbps)
 		if v.Width >= 3840 || v.Height >= 2160 {
-			liveCopyKbps = max(liveCopyKbps, 40_000)
+			liveProbeKbps = max(liveProbeKbps, 40_000)
 		}
 	}
 	if s.BigProbe || (bitmap && (sub.Width <= 0 || sub.Height <= 0)) {
 		args = append(args, "-probesize", "50000000", "-analyzeduration", "10000000")
-	} else if liveCopyKbps >= 20_000 {
+	} else if liveProbeKbps >= 20_000 {
 		// A large video keyframe can exhaust the short probe before FFmpeg
-		// sees enough AAC data to write the output header. Allow two seconds
+		// sees enough copied audio to write the output header. Allow two seconds
 		// at the input bitrate, capped at 50 MB. Live probes may omit bitrate,
 		// so UHD uses a budget for at least 40 Mbps.
-		probeBytes := min(liveCopyKbps, 200_000) * 250 // 2 s × 1000 / 8
+		probeBytes := min(liveProbeKbps, 200_000) * 250 // 2 s × 1000 / 8
 		args = append(args, "-probesize", strconv.Itoa(probeBytes), "-analyzeduration", "2000000")
 	} else if s.LiveKeyframeOpening && s.Info.Container == "mpegts" {
 		// Match the successful live probe's initial budget. Further runs
@@ -1354,6 +1355,20 @@ func hlsMuxArgs(s runSpec) []string {
 	start, segDir := s.StartSeg, s.Dir
 	if s.ChunkDir != "" {
 		segDur, start, segDir = s.chunkCut(), 0, s.ChunkDir
+		if container == ContainerFMP4 && len(s.KeyTimes) > 0 {
+			// FFmpeg measures from the first encoded frame, while the
+			// planned cuts are on the title clock. At resume, rounding to
+			// frames can put a forced keyframe just short of hls_time.
+			// Leave room for that rounding so the private muxer can cut
+			// there and the collector can fill every public segment.
+			first := s.KeyTimes[0]
+			if len(inputTimestampArgs(s)) != 0 {
+				first -= s.Start
+			}
+			if first > 0 {
+				segDur = min(segDur, max(time.Millisecond, first/2))
+			}
+		}
 	}
 	args := []string{
 		"-avoid_negative_ts", "disabled",
@@ -1768,10 +1783,11 @@ func planFilterChain(s runSpec, v *core.StreamInfo, pic picturePlan, accel strin
 	// tone-mapped contract. Tone mappers produce limited-range BT.709.
 	p010CUDA := accel == AccelNVENC && s.Features.cudaP010ToneMap && !pictureOf(v).full && (s.Target == nil || (s.Target.pic.prim == "bt709" && s.Target.pic.matrix == "bt709" && !s.Target.pic.full))
 	decodeOK := s.canGPUDecode()
-	// A cold asynchronous capability result previously disabled decoding for
-	// the entire first HDR run, even when the hardware supports Main10. Give
-	// this run a small demand-only budget before selecting the GPU graph.
-	if s.waitDecode && !decodeOK && pic.tonemap && !s.SoftwareDecode && (accel == AccelVideoToolbox || accel == AccelNVENC || accel == AccelQSV || accel == AccelVAAPI || accel == AccelAMF) {
+	// Give startup a bounded chance to load or confirm the decode route
+	// before committing to software for the entire run.
+	waitForToneMap := pic.tonemap && (accel == AccelVideoToolbox || accel == AccelNVENC || accel == AccelQSV || accel == AccelVAAPI || accel == AccelAMF)
+	waitForLiveHEVC := v.Codec == "hevc" && s.vaapiLiveOpening()
+	if s.waitDecode && !decodeOK && !s.SoftwareDecode && (waitForToneMap || waitForLiveHEVC) {
 		if cache, ok := s.Features.decode.(*decodeProbeCache); ok {
 			decodeOK = cache.supportsWithin(s.Accel, v, 300*time.Millisecond)
 		}
@@ -1781,6 +1797,7 @@ func planFilterChain(s runSpec, v *core.StreamInfo, pic picturePlan, accel strin
 		(accel == AccelQSV && s.Accel.QSVDeinterlace)
 	gpuOff := (v.Interlaced && !hardwareDeinterlace) || s.PictureCrop != nil || pic.pad || pic.convert != "" || (pic.tonemap && pic.tenBit && !p010CUDA)
 	dv5 := pic.tonemap && v.DolbyVision && v.DolbyVisionProfile == 5
+	preScaled := false
 	gpuInput, gpuFilters, gpuOK := gpuPipeline(s, accel, pic.w, pic.h, pic.tonemap, pic.tenBit, burn)
 	if accel == AccelVAAPI && pic.tonemap && !dv5 && pic.convert == "" && pic.w > 0 && pic.h > 0 {
 		method := s.vaapiToneMethod(v, pic)
@@ -1878,6 +1895,16 @@ func planFilterChain(s runSpec, v *core.StreamInfo, pic picturePlan, accel strin
 		}
 		if decodeOK {
 			inputArgs = append(inputArgs, "-hwaccel", "vaapi", "-hwaccel_device", decodeDevice)
+			if choice := s.vaapiToneDecision; choice != nil && choice.Route == "cpu" && choice.cpuScale &&
+				!gpuOff && !dv5 && !burn && !s.Accel.NoGPUScale && pic.scaling &&
+				pic.w > 0 && pic.h > 0 && pic.w <= v.Width && pic.h <= v.Height {
+				inputArgs = append(inputArgs, "-hwaccel_output_format", "vaapi")
+				chain = append(chain, vaapiToneScaleDownload(pic.w, pic.h)...)
+				if pic.setSAR != "" {
+					chain = append(chain, pic.setSAR)
+				}
+				preScaled = true
+			}
 		}
 	}
 
@@ -1888,7 +1915,6 @@ func planFilterChain(s runSpec, v *core.StreamInfo, pic picturePlan, accel strin
 		if v.Interlaced {
 			chain = append(chain, "yadif=mode=send_frame:parity=auto:deint=all")
 		}
-		preScaled := false
 		switch {
 		case pic.convert != "":
 			chain = append(chain, pic.convert)
@@ -1901,7 +1927,7 @@ func planFilterChain(s runSpec, v *core.StreamInfo, pic picturePlan, accel strin
 				// Jellyfin's SIMD 10-bit YUV tone-mapper avoids single-threaded
 				// float32 RGB conversion on CPU filter paths (such as Windows QSV
 				// HDR->SDR, #408). Scaling 10-bit YUV first cuts pixel work 4x+.
-				if !burn && s.PictureCrop == nil && pic.scaling && (v.Width <= 0 || (pic.w <= v.Width && pic.h <= v.Height)) {
+				if !preScaled && !burn && s.PictureCrop == nil && pic.scaling && (v.Width <= 0 || (pic.w <= v.Width && pic.h <= v.Height)) {
 					chain = size(chain)
 					preScaled = true
 				}
@@ -1982,8 +2008,27 @@ func planEncodeArgs(s runSpec, pic picturePlan, enc, codec string, hwFrames bool
 		}
 	case "libx265":
 		params := "log-level=error"
+		if s.Decision.Container == ContainerFMP4 && s.ChunkDir != "" && len(s.KeyTimes) > 0 {
+			// An ordinary forced I-frame near a scene cut need not be an
+			// IDR. The HLS muxer needs a marked keyframe at each planned cut.
+			e = append(e, "-forced-idr", "1")
+		}
 		if s.AdaptiveHLS {
-			params += ":open-gop=0:high-tier=0:bframes=4:b-pyramid=1"
+			params += ":open-gop=0:high-tier=0"
+			if s.LowLatencyHEVC {
+				// Small opening renditions keep the same HDR format and
+				// use the same encoder settings on subsequent starts.
+				xPreset = "ultrafast"
+				e = append(e, "-tune", "zerolatency")
+				params += ":bframes=0:rc-lookahead=0"
+			} else {
+				params += ":bframes=4:b-pyramid=1"
+			}
+		}
+		if s.LiveInput && !s.AdaptiveHLS {
+			// Publish independent cuts without waiting for the VOD lookahead.
+			params += ":open-gop=0"
+			e = append(e, "-tune", "zerolatency")
 		}
 		if pic.outRange == rangeHDR10 || pic.outRange == rangeHLG {
 			params += hdrX265Params(pic.outRange)
@@ -2121,7 +2166,10 @@ func planEncodeArgs(s runSpec, pic picturePlan, enc, codec string, hwFrames bool
 	if codec == "hevc" {
 		e = append(e, "-tag:v", "hvc1")
 	}
-	if s.AdaptiveHLS && enc != "libx264" && enc != "libx265" {
+	liveToneMap := s.LiveInput && strings.HasSuffix(enc, "_vaapi") && pic.tonemap && s.Info.Video() != nil && s.Info.Video().FrameRate > 30
+	if liveToneMap || s.LiveInput && enc == "h264_vaapi" && PreferH264LiveRelay(s.Accel, s.Info, pic.tonemap) {
+		e = append(e, "-bf", "0")
+	} else if s.AdaptiveHLS && enc != "libx264" && enc != "libx265" {
 		// Hardware presets can choose different reordering between rungs.
 		e = append(e, "-bf", "0")
 	}

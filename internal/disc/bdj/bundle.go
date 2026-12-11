@@ -74,6 +74,7 @@ type Status struct {
 	State        string `json:"state"`
 	Enabled      bool   `json:"enabled"`
 	Locked       bool   `json:"locked"`
+	HostProvided bool   `json:"hostProvided,omitempty"`
 	LockReason   string `json:"lockReason,omitempty"`
 	Version      string `json:"version,omitempty"`
 	Size         int64  `json:"size,omitempty"`
@@ -133,7 +134,7 @@ func NewBundleManager(opts BundleOptions) (*BundleManager, error) {
 	}
 	b := &BundleManager{opts: opts, manifest: m, active: make(map[*managedEngine]struct{})}
 	b.refreshLocked()
-	if b.status.Enabled && !b.status.Locked && b.status.State != "installed" && b.status.State != "unavailable" {
+	if b.status.Enabled && !b.status.Locked && !b.status.HostProvided && b.status.State != "installed" && b.status.State != "unavailable" {
 		b.startLocked()
 	}
 	return b, nil
@@ -202,7 +203,7 @@ func (b *BundleManager) refreshLocked() {
 		return
 	}
 	if path, ok := b.opts.Environment("ETHER_BDJ_BUNDLE"); ok {
-		b.status.Locked, b.status.LockReason, b.status.Enabled = true, "host", true
+		b.status.HostProvided = true
 		if validBundle(path) {
 			b.hostBundle = path
 			b.status.State, b.status.Size = "installed", dirSize(path)
@@ -215,7 +216,7 @@ func (b *BundleManager) refreshLocked() {
 		path := filepath.Join(filepath.Dir(executable), "bdj")
 		if validBundle(path) {
 			b.hostBundle = path
-			b.status.Locked, b.status.LockReason, b.status.Enabled = true, "host", true
+			b.status.HostProvided = true
 			b.status.State, b.status.Size = "installed", dirSize(path)
 			return
 		}
@@ -280,6 +281,12 @@ func (b *BundleManager) SetEnabled(on bool) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.status.Enabled = on
+	if b.status.HostProvided {
+		if !on {
+			b.stopSessionsLocked()
+		}
+		return nil
+	}
 	if !on {
 		b.generation++
 		if b.cancel != nil {
@@ -306,7 +313,7 @@ func (b *BundleManager) Retry() error {
 	defer b.opMu.Unlock()
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.status.Locked || !b.status.Enabled {
+	if b.status.Locked || b.status.HostProvided || !b.status.Enabled {
 		return errors.New("BD-J download is unavailable")
 	}
 	b.startLocked()
@@ -519,7 +526,7 @@ func (b *BundleManager) Remove() error {
 	b.opMu.Lock()
 	defer b.opMu.Unlock()
 	b.mu.Lock()
-	if b.status.Locked {
+	if b.status.Locked || b.status.HostProvided {
 		b.mu.Unlock()
 		return errors.New("BD-J files are managed by the host")
 	}

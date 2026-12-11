@@ -74,6 +74,28 @@ type candRow struct {
 	filtered *rowFilterStats
 }
 
+// candidateTitles includes language-relaxed alternatives that an explicitly
+// placed row may choose at ranking time.
+func (r *candRow) candidateTitles(pool []core.Title) []core.Title {
+	for _, item := range r.items {
+		pool = append(pool, item.t)
+	}
+	for _, group := range r.typed {
+		for _, item := range group {
+			pool = append(pool, item.t)
+		}
+	}
+	for _, item := range r.relaxed {
+		pool = append(pool, item.t)
+	}
+	for _, group := range r.relaxedTyped {
+		for _, item := range group {
+			pool = append(pool, item.t)
+		}
+	}
+	return pool
+}
+
 // userModel is everything precomputed for one viewer: the taste model and
 // the candidate rows. Assembly for a request context is pure CPU over it.
 type userModel struct {
@@ -93,6 +115,7 @@ type userModel struct {
 	version             uint64
 	preferenceRevision  uint64
 	preferenceSignature string
+	degraded            bool
 }
 
 // builder builds one userModel.
@@ -104,6 +127,10 @@ type builder struct {
 	taste   *Taste
 	touched map[core.RatingKey]bool // taste keys with any history, status or play
 	now     time.Time
+
+	library        core.LibraryID // optional scope for request-local catalogue sources
+	media          core.MediaType
+	libraryWindows *libraryWindows
 
 	statuses map[core.RatingKey]core.WatchStatus
 	memo     map[string][]core.Title
@@ -121,7 +148,8 @@ type builder struct {
 	epoch              int64
 	// tally counts the current generator's filtered candidates
 	// (row_filters.go).
-	tally *rowFilterStats
+	tally        *rowFilterStats
+	sourceFailed bool
 }
 
 type fitMemo struct {
@@ -154,6 +182,7 @@ func (b *builder) memoized(key string, fetch func() ([]core.Title, error)) []cor
 	}
 	items, err := fetch()
 	if err != nil {
+		b.sourceFailed = true
 		b.e.log.Debug("personalize: candidate source failed", "source", key, "err", err)
 		items = nil
 	}
@@ -162,6 +191,9 @@ func (b *builder) memoized(key string, fetch func() ([]core.Title, error)) []cor
 }
 
 func (b *builder) similar(k core.RatingKey, n int) []core.Title {
+	if b.libraryWindows != nil {
+		return nil
+	}
 	return b.memoized(fmt.Sprintf("similar:%d:%d", k, n), func() ([]core.Title, error) {
 		if source, ok := b.e.catalog.(interface {
 			BuildSimilar(context.Context, core.RatingKey, int) ([]core.Title, error)
@@ -173,9 +205,48 @@ func (b *builder) similar(k core.RatingKey, n int) []core.Title {
 }
 
 func (b *builder) list(name string, t core.MediaType, n int) []core.Title {
+	if w := b.libraryWindows; w != nil {
+		if t != b.media {
+			return nil
+		}
+		pool := w.trends[name]
+		switch name {
+		case "top_rated":
+			pool = w.rated
+		case "popular":
+			pool = w.popular
+		}
+		// Existing generators append to the sources they receive.
+		return pool[:min(len(pool), n):min(len(pool), n)]
+	}
 	return b.memoized(fmt.Sprintf("list:%s:%s:%d", name, t, n), func() ([]core.Title, error) {
 		return b.e.catalog.List(b.ctx, name, t, n)
 	})
+}
+
+// scopeStoredTitles keeps the order of a bounded stored chart or related
+// list while applying the library predicate before a generator's cap.
+func (b *builder) scopeStoredTitles(pool []core.Title) ([]core.Title, error) {
+	keys := make([]core.RatingKey, 0, len(pool))
+	for _, title := range pool {
+		if title.Type == b.media {
+			keys = append(keys, title.Key)
+		}
+	}
+	if len(keys) == 0 {
+		return nil, nil
+	}
+	members, _, _, err := b.e.opts.LibraryMembers(b.ctx, b.library, keys)
+	if err != nil {
+		return nil, err
+	}
+	items := make([]core.Title, 0, len(members))
+	for _, title := range pool {
+		if members[title.Key] {
+			items = append(items, title)
+		}
+	}
+	return items, nil
 }
 
 func (b *builder) browse(q core.BrowseQuery) []core.Title {
@@ -185,6 +256,29 @@ func (b *builder) browse(q core.BrowseQuery) []core.Title {
 	// Rows use the items only; counting each filter's matches read the
 	// whole catalogue once per row.
 	q.NoTotal = true
+	if w := b.libraryWindows; w != nil {
+		if q.Filter.Type != "" && q.Filter.Type != b.media {
+			return nil
+		}
+		pool := w.popular
+		switch {
+		case q.Sort == core.SortReleased:
+			pool = w.released
+		case q.Filter.MinRating >= 7:
+			pool = w.rated
+		}
+		if len(q.Filter.Genres) != 0 {
+			var inGenre []core.Title
+			for _, title := range pool {
+				if genreMatches(&title, q.Filter.Genres[0]) {
+					inGenre = append(inGenre, title)
+				}
+			}
+			pool = inGenre
+		}
+		n := min(len(pool), q.Limit)
+		return pool[:n:n]
+	}
 	return b.memoized(fmt.Sprintf("browse:%+v", q), func() ([]core.Title, error) {
 		key := b.sharedBrowseKey(q)
 		epoch, ok := b.policyEpoch()

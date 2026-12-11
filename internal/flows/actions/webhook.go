@@ -148,7 +148,7 @@ func NewHTTPWebhook(deps Deps) flows.ActionHandler {
 					"body":       "",
 					"durationMs": int64(0),
 					"method":     method,
-					"url":        rawURL,
+					"url":        events.RedactedValue,
 					"bodyBytes":  len(bodyBytes),
 				},
 			}, nil

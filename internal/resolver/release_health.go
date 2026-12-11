@@ -2,9 +2,12 @@ package resolver
 
 import (
 	"context"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/debrid"
+	"github.com/braedonsaunders/ether/internal/debuggate"
+	"github.com/braedonsaunders/ether/internal/logredact"
 	"github.com/braedonsaunders/ether/internal/releasehealth"
 )
 
@@ -29,7 +32,13 @@ func (s *Service) FetchPlaybackNZB(ctx context.Context, rel core.Release, fetch 
 		}
 		ctx = debrid.WithOriginalUsenetCheck(ctx, s.releaseHealth.CheckNZB)
 	}
+	started := time.Now()
 	data, err := fetch(ctx, rel)
+	if debuggate.Enabled(ctx, s.logger()) {
+		s.logger().DebugContext(ctx, "playback release payload fetched", "release_ref", logredact.Fingerprint(rel.ID),
+			"protocol", protocolOf(rel), "fetch_ms", time.Since(started).Milliseconds(), "bytes", len(data),
+			"outcome", logredact.ErrorKind(err))
+	}
 	if err == nil && enabled {
 		err = s.releaseHealth.CheckNZB(ctx, rel, data)
 		if err != nil {

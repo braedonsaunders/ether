@@ -116,6 +116,61 @@ func writeTools(d Deps) []tools.Tool {
 			},
 		}),
 		tool(tools.Tool{
+			Name: "collection_favorite_set", Title: "Collection actions",
+			Description: "Propose adding a collection to your favorites or removing it. The change is saved for your account after approval.",
+			InputSchema: schema(map[string]any{
+				"collectionKey": pString("A collection key from collection_list", 32),
+				"favorite":      pBool("Whether to add the collection to your favorites"),
+			}, "collectionKey", "favorite"),
+			Execute: func(ctx context.Context, p tools.Principal, in map[string]any) (tools.Result, error) {
+				svc, ok := d.Collections.(interface {
+					GetSpec(context.Context, string) (*core.CollectionSpec, error)
+					SetCollectionFavorite(context.Context, int64, string, bool) error
+				})
+				if !ok {
+					return tools.Result{}, tools.Userf("Collection favorites are unavailable.")
+				}
+				key, err := keyArg(in, "collectionKey")
+				if err != nil || key.Kind() != core.KindSmart {
+					return tools.Result{}, tools.Userf("Choose a collection from the collection list.")
+				}
+				favorite, ok := in["favorite"].(bool)
+				if !ok {
+					return tools.Result{}, tools.Userf("Choose whether to save this collection as a favorite.")
+				}
+				spec, err := svc.GetSpec(ctx, fmt.Sprint(key.TMDB()))
+				if errors.Is(err, core.ErrNotFound) {
+					return tools.Result{}, tools.Userf("No collection with that key.")
+				}
+				if err != nil {
+					return tools.Result{}, err
+				}
+				description := "Remove from favorites"
+				if favorite {
+					description = "Add to favorites"
+				}
+				details := []tools.ProposalDetail{{Label: "Collection", Value: spec.Name}}
+				return propose("Collection actions", description, details, in, func(ctx context.Context) (tools.Result, error) {
+					userID := p.ViewerID
+					// The console approval handler uses an owner principal without an ID.
+					if userID == 0 {
+						owner, err := d.OwnerUser(ctx)
+						if err != nil {
+							return tools.Result{}, err
+						}
+						if owner == nil {
+							return tools.Result{}, core.ErrUnauthorized
+						}
+						userID = owner.ID
+					}
+					if err := svc.SetCollectionFavorite(ctx, userID, spec.ID, favorite); err != nil {
+						return tools.Result{}, err
+					}
+					return tools.Result{Data: map[string]any{"collectionKey": in["collectionKey"], "favorite": favorite}}, nil
+				}), nil
+			},
+		}),
+		tool(tools.Tool{
 			Name: "collection_create_from_prompt", Title: "Create a collection", OpenWorld: true,
 			Description: "Draft a smart collection from a plain-language request and propose creating it. The draft is generated for the approval card; nothing is saved until the owner approves. Needs a language model configured in Ether.",
 			InputSchema: schema(map[string]any{

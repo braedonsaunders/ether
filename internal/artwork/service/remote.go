@@ -12,9 +12,11 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/artwork"
+	"github.com/braedonsaunders/ether/internal/egress"
 	"github.com/braedonsaunders/ether/internal/flight"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/lru"
+	"github.com/braedonsaunders/ether/internal/safefetch"
 )
 
 const MaxImageBytes = 15 << 20
@@ -32,8 +34,11 @@ type RemoteCache struct {
 }
 
 func NewRemoteCache(budget int64, client *http.Client) *RemoteCache {
+	if client == nil {
+		client = egress.Client(egress.CapMetadata, 20*time.Second)
+	}
 	return &RemoteCache{
-		client: client,
+		client: (&safefetch.Guard{}).Client(client),
 		budget: budget,
 		items: lru.New(lru.Options[string, *RemoteImage]{MaxCost: budget, Cost: func(_ string, img *RemoteImage) int64 {
 			return int64(len(img.Data))
@@ -48,6 +53,13 @@ func NewBackedRemoteCache(store *artwork.Images) *RemoteCache {
 
 func (c *RemoteCache) IsImmutableURL(rawURL string) bool {
 	return c != nil && c.store != nil && c.store.IsImmutableURL(rawURL)
+}
+
+func (c *RemoteCache) BucketForRole(ctx context.Context, width int) int {
+	if c == nil || c.store == nil {
+		return width
+	}
+	return c.store.BucketForRole(ctx, width)
 }
 
 var ErrRemoteImageNotFound = errors.New("image not found")
@@ -99,6 +111,9 @@ func (c *RemoteCache) Get(ctx context.Context, u string, now time.Time) (*Remote
 }
 
 func (c *RemoteCache) fetch(ctx context.Context, u string, now time.Time) (*RemoteImage, error) {
+	// This shared cache is keyed by URL and cannot carry request-specific grants.
+	ctx = safefetch.WithTrustedOriginFor(ctx, "", u)
+	ctx = safefetch.WithTrustedHosts(ctx, nil)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return nil, err

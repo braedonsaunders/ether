@@ -60,7 +60,7 @@ func TestDirectRequestRelayReason(t *testing.T) {
 		for _, h := range []string{"Authorization", "Cookie", "X-Emby-Authorization", "X-Emby-Token", "X-MediaBrowser-Token", "X-Plex-Token"} {
 			r := httptest.NewRequest(http.MethodGet, "/file", nil)
 			r.Header.Set(h, "secret")
-			ok, reason := DirectRequestRelayReason(r, core.ClientCaps{}, true)
+			ok, reason := DirectRequestRelayReason(r, "", core.ClientCaps{}, true)
 			if ok || reason != "this request uses account headers" {
 				t.Fatalf("%s: got (%v, %q)", h, ok, reason)
 			}
@@ -82,7 +82,7 @@ func TestDirectRequestRelayReason(t *testing.T) {
 		} {
 			r := httptest.NewRequest(http.MethodGet, "/file", nil)
 			r.Header.Set(tc.header, tc.value)
-			ok, reason := DirectRequestRelayReason(r, core.ClientCaps{}, true)
+			ok, reason := DirectRequestRelayReason(r, "", core.ClientCaps{}, true)
 			if ok || reason != "" {
 				t.Fatalf("%s=%s: got (%v, %q), want (false, empty)", tc.header, tc.value, ok, reason)
 			}
@@ -93,11 +93,11 @@ func TestDirectRequestRelayReason(t *testing.T) {
 		r := httptest.NewRequest(http.MethodGet, "/file", nil)
 		r.Header.Set("Range", "bytes=0-1023")
 		r.Header.Set("Sec-Fetch-Mode", "cors")
-		ok, reason := DirectRequestRelayReason(r, core.ClientCaps{}, true)
+		ok, reason := DirectRequestRelayReason(r, "", core.ClientCaps{}, true)
 		if ok || reason != "this app requires media from Ether" {
 			t.Fatalf("checkSameOrigin=true: got (%v, %q)", ok, reason)
 		}
-		ok, reason = DirectRequestRelayReason(r, core.ClientCaps{}, false)
+		ok, reason = DirectRequestRelayReason(r, "", core.ClientCaps{}, false)
 		if !ok || reason != "" {
 			t.Fatalf("checkSameOrigin=false: got (%v, %q), want (true, empty)", ok, reason)
 		}
@@ -109,7 +109,7 @@ func TestDirectRequestRelayReason(t *testing.T) {
 			if rng != "" {
 				r.Header.Set("Range", rng)
 			}
-			ok, reason := DirectRequestRelayReason(r, core.ClientCaps{Product: "Infuse", Platform: "tvOS"}, true)
+			ok, reason := DirectRequestRelayReason(r, "", core.ClientCaps{Product: "Infuse", Platform: "tvOS"}, true)
 			if !ok || reason != "" {
 				t.Fatalf("Range=%q: got (%v, %q), want (true, empty)", rng, ok, reason)
 			}
@@ -153,5 +153,41 @@ func TestRequestQueryCredential(t *testing.T) {
 		if RequestQueryCredential(u) {
 			t.Errorf("RequestQueryCredential(%q) = true, want false", raw)
 		}
+	}
+}
+
+func TestMeasuredDeliveryClientsMatchWireIdentityAndCredentials(t *testing.T) {
+	previous := measuredDeliveryClients
+	measuredDeliveryClients = []measuredDeliveryClient{
+		{protocol: "plex", userAgentProduct: "TestPlex/1.2.3", credentialHeaders: []string{"X-Plex-Token"}, plexProduct: "Test Plex", plexPlatform: "Test OS"},
+		{protocol: "jellyfin", userAgentProduct: "TestPlayer/1.2.3", credentialHeaders: []string{"Authorization"}, mediaBrowserClient: "Test Player", mediaBrowserVersion: "1.2.3"},
+	}
+	t.Cleanup(func() { measuredDeliveryClients = previous })
+
+	plex := httptest.NewRequest(http.MethodGet, "/file", nil)
+	plex.Header.Set("User-Agent", "Mozilla/5.0 (Test OS)TestPlex/1.2.3")
+	plex.Header.Set("X-Plex-Token", "secret")
+	plex.Header.Set("X-Plex-Product", "Test Plex")
+	plex.Header.Set("X-Plex-Platform", "Test OS")
+	if !DirectRequestHeadersSafe(plex, "plex") || DirectRequestHeadersSafe(plex, "jellyfin") {
+		t.Fatal("Plex row must apply only on the Plex frontend")
+	}
+	for header, value := range map[string]string{"User-Agent": "TestPlex/1.2.30", "X-Plex-Platform": "Other OS", "Cookie": "session=another-secret"} {
+		r := plex.Clone(plex.Context())
+		r.Header.Set(header, value)
+		if DirectRequestHeadersSafe(r, "plex") {
+			t.Errorf("unmeasured %s matched Plex row", header)
+		}
+	}
+
+	jellyfin := httptest.NewRequest(http.MethodGet, "/file", nil)
+	jellyfin.Header.Set("User-Agent", "TestPlayer/1.2.3")
+	jellyfin.Header.Set("Authorization", `MediaBrowser Client="Test Player", Version="1.2.3", Token="secret"`)
+	if !DirectRequestHeadersSafe(jellyfin, "jellyfin") || DirectRequestHeadersSafe(jellyfin, "emby") {
+		t.Fatal("Jellyfin measurement must not carry over to Emby")
+	}
+	jellyfin.Header.Set("If-Range", `"validator"`)
+	if allowed, _ := DirectRequestRelayReason(jellyfin, "jellyfin", core.ClientCaps{}, true); allowed {
+		t.Fatal("matching a measurement must preserve Range checks")
 	}
 }

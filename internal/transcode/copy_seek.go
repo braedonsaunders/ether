@@ -133,10 +133,8 @@ func needsCopyKeyframe(s runSpec) bool {
 	return false
 }
 
-// copyKeyframeBefore is the title time of the last video keyframe at or
-// before s.Start, when one can be found quickly.
-func (m *Manager) copyKeyframeBefore(ctx context.Context, s runSpec) (time.Duration, bool) {
-	if !needsCopyKeyframe(s) || m.ffprobe == "" {
+func (m *Manager) copyKeyframeBeforeFor(ctx context.Context, ffprobe string, s runSpec) (time.Duration, bool) {
+	if !needsCopyKeyframe(s) || ffprobe == "" {
 		return 0, false
 	}
 	ctx, cancel := context.WithTimeout(ctx, copyKeyframeProbeTimeout)
@@ -154,7 +152,7 @@ func (m *Manager) copyKeyframeBefore(ctx context.Context, s runSpec) (time.Durat
 			"-read_intervals", "+"+secs(from)+"%+"+secs(s.Start-from+time.Millisecond),
 			"-show_entries", "packet=pts_time,dts_time,flags:format=start_time", "-of", "csv", "-i", s.Input)
 		var out cappedProbeBuffer
-		if m.runner.Run(ctx, Command{Path: m.ffprobe, Args: args, Stdout: &out}) != nil {
+		if m.runner.Run(ctx, Command{Path: ffprobe, Args: args, Stdout: &out}) != nil {
 			return 0, false
 		}
 		if at, ok := lastKeyframeAtOrBefore(out.buf.Bytes(), s.Start); ok {
@@ -273,6 +271,10 @@ func stopContext(stop <-chan struct{}) (context.Context, context.CancelFunc) {
 // requested seek. Bounded packet headers are enough; no frame decoding or
 // whole-title index is needed. A failed proof must not publish a false origin.
 func (m *Manager) continuousCopyOrigin(ctx context.Context, s runSpec, life *encoderLifetime) (copyOpening, error) {
+	return m.continuousCopyOriginFor(ctx, m.hardware().ffprobe, s, life)
+}
+
+func (m *Manager) continuousCopyOriginFor(ctx context.Context, ffprobe string, s runSpec, life *encoderLifetime) (copyOpening, error) {
 	ctx, cancel := context.WithTimeout(ctx, copyKeyframeProbeTimeout)
 	defer cancel()
 	var sample copyOpening
@@ -317,7 +319,7 @@ func (m *Manager) continuousCopyOrigin(ctx context.Context, s runSpec, life *enc
 			"-read_intervals", "+"+secs(from)+"%+"+secs(span),
 			"-show_entries", entries, "-of", "csv", "-i", s.Input)
 		var out cappedProbeBuffer
-		if err := m.runEncoderPreflight(ctx, life, Command{Path: m.ffprobe, Args: args, Stdout: &out}); err != nil {
+		if err := m.runEncoderPreflight(ctx, life, Command{Path: ffprobe, Args: args, Stdout: &out}); err != nil {
 			if haveMeasured {
 				return sample, nil
 			}

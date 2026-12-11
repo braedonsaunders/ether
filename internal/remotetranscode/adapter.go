@@ -43,6 +43,7 @@ type AdapterOptions struct {
 	Assign        func(context.Context, core.HLSRequest) (Assignment, error)
 	Decide        func(core.MediaInfo, core.ClientCaps, core.DecideOptions) core.Decision
 	Hardware      core.HWAccel
+	HardwareFunc  func() core.HWAccel
 	Capacity      int
 }
 type Adapter struct {
@@ -89,7 +90,12 @@ func (a *Adapter) Probe(context.Context, string) (*core.MediaInfo, error) { retu
 func (a *Adapter) Decide(i core.MediaInfo, c core.ClientCaps, o core.DecideOptions) core.Decision {
 	return a.opts.Decide(i, c, o)
 }
-func (a *Adapter) HWAccel() core.HWAccel { return a.opts.Hardware }
+func (a *Adapter) HWAccel() core.HWAccel {
+	if a.opts.HardwareFunc != nil {
+		return a.opts.HardwareFunc()
+	}
+	return a.opts.Hardware
+}
 func (a *Adapter) StartHLS(ctx context.Context, r core.HLSRequest) (core.HLSSession, error) {
 	s, _, e := a.StartHLSOwned(ctx, r)
 	return s, e

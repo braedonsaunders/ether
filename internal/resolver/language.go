@@ -546,22 +546,14 @@ func matchesAlternativeTitle(info core.ReleaseInfo, alts []string) bool {
 	return false
 }
 
-// wantedSubtitles is the canonical language names (releaseparse.LanguageName)
-// a release is credited for listing: the viewer's own, else the server
-// language. Normalized once per resolve so per-candidate checks stay
-// allocation-free.
-func wantedSubtitles(user *core.User, serverLang string) []string {
-	var raw []string
-	if user != nil && len(user.SubtitleLanguages) > 0 {
-		raw = user.SubtitleLanguages
-	} else if base, _, _ := strings.Cut(strings.TrimSpace(serverLang), "-"); base != "" {
-		raw = []string{base}
-	}
-	if len(raw) == 0 {
+// wantedSubtitles normalizes the viewer's configured subtitle languages for
+// release scoring.
+func wantedSubtitles(user *core.User) []string {
+	if user == nil || len(user.SubtitleLanguages) == 0 {
 		return nil
 	}
-	out := make([]string, 0, len(raw))
-	for _, lang := range raw {
+	out := make([]string, 0, len(user.SubtitleLanguages))
+	for _, lang := range user.SubtitleLanguages {
 		if name := releaseparse.LanguageName(lang); name != "" && !slices.Contains(out, name) {
 			out = append(out, name)
 		}
@@ -632,12 +624,6 @@ func candidateTrackPreference(
 		}
 	}
 	return 0
-}
-
-// prefersViewerSubtitles enables source priority only for a positively scored
-// format and an explicit subtitle language list.
-func prefersViewerSubtitles(profile core.QualityProfile, user *core.User) bool {
-	return user != nil && len(user.SubtitleLanguages) > 0 && profile.CustomFormatScores[core.FormatViewerSubtitles] > 0
 }
 
 // releaseHasWantedSubtitles uses container evidence before listing hints.

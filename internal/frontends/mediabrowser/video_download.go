@@ -126,7 +126,7 @@ func (i *instance) serveVideoDownload(w http.ResponseWriter, r *http.Request, ct
 	client := frontend.ClientCaps{Protocol: i.protocol, Remote: true}
 	if i.host.Capabilities != nil {
 		capability, err := i.host.Capabilities.Build(ctx, frontend.CapabilityRequest{
-			Viewer: viewer, Device: caps.DeviceInfo{Protocol: i.protocol, ClientID: dev.ID, Product: dev.Client, DeviceName: dev.DeviceName, Version: dev.Version},
+			Viewer: viewer, Device: caps.DeviceInfo{Protocol: i.protocol, ClientID: dev.ID, Product: dev.Client, Platform: dev.Platform, DeviceName: dev.DeviceName, Version: dev.Version},
 			UserAgent: r.UserAgent(),
 		})
 		if err != nil {

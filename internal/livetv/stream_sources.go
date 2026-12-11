@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"reflect"
 	"slices"
 	"sort"
 	"strings"
@@ -673,7 +674,7 @@ func liveInputHasAudio(info *core.MediaInfo) bool {
 // answers its probe, post-probe stream startup receives its own bounded
 // budget. It never substitutes another provider's bytes, keys or media
 // sequence into the active HLS resource map.
-func (s *Service) startIPTV(ctx context.Context, ss *session) error {
+func (s *Service) startIPTV(ctx context.Context, ss *session, relaySeed *steadyLink) error {
 	c := ss.info.Channel
 	if !ss.ephemeral {
 		if err := normalizeStreamSources(&c); err != nil {
@@ -719,6 +720,11 @@ func (s *Service) startIPTV(ctx context.Context, ss *session) error {
 	primaryCount := len(candidates)
 	for index := 0; index < len(candidates); index++ {
 		src := candidates[index]
+		if relaySeed != nil && (index > 0 || src.ID != relaySeed.src.ID) {
+			// Give different candidates the full provider capacity.
+			relaySeed.close(s)
+			relaySeed = nil
+		}
 		started := time.Now()
 		log := s.sessionLog(ss).With("input", src.ID, "attempt", index+1, "candidates", len(candidates))
 		log.Debug("live source attempt started")
@@ -754,6 +760,10 @@ func (s *Service) startIPTV(ctx context.Context, ss *session) error {
 		grantSrc := src
 		grantSrc.URL = resolvedURL
 		grantSrc.Headers = resolvedRawHdrs
+		if relaySeed != nil && (relaySeed.ss.inputURL != resolvedURL || !reflect.DeepEqual(relaySeed.ss.inputHeaders, headers)) {
+			relaySeed.close(s)
+			relaySeed = nil
+		}
 		ss.inputURL, ss.inputSource = resolvedURL, grantSrc
 		ss.inputHeaders = headers.Clone()
 		ss.setSniffedManifest(nil)
@@ -781,6 +791,8 @@ func (s *Service) startIPTV(ctx context.Context, ss *session) error {
 				openingWait = time.Since(openingStarted)
 			}
 		}
+		relaySeed.close(s)
+		relaySeed = nil
 		remaining = max(remaining-min(resolveElapsed+spent, connectBudget), 0)
 		if err == nil {
 			if ss.owned != nil && ss.owned.relay == nil {

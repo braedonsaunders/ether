@@ -46,7 +46,7 @@ func (a *App) buildLiveTV() error {
 			return
 		}
 		broker := a.frontends.broker
-		a.background.start(func(parent context.Context) {
+		a.background.Start(func(parent context.Context) {
 			ctx, cancel := context.WithTimeout(parent, 5*time.Second)
 			defer cancel()
 			broker.CleanupStoppedLive(ctx, playID)

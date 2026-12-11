@@ -38,7 +38,7 @@ func newEngineRigWithProvider(t testing.TB, size int, hedge time.Duration, provi
 	h := newHarness(t, size, provider)
 	h.cacheEverywhere(testHash)
 	r := &engineRig{harness: h, cache: newMemCache(), inner: &fakeInner{}, rel: torrentRelease("rel-e")}
-	r.eng = NewEngine(h.svc, EngineOptions{Inner: r.inner, Cache: r.cache, HedgeDelay: hedge, BlockSize: testBlock, Logger: h.svc.log})
+	r.eng = newFixtureEngine(h.svc, EngineOptions{Inner: r.inner, Cache: r.cache, HedgeDelay: hedge, BlockSize: testBlock, Logger: h.svc.log})
 	t.Cleanup(func() { r.eng.Close() })
 	var err error
 	if r.pl, err = h.svc.Acquire(context.Background(), r.rel); err != nil {
@@ -339,7 +339,7 @@ func TestEngineHedgesSlowFirstByte(t *testing.T) {
 				Request:    req,
 			}, nil
 		})}
-		e := NewEngine(nil, EngineOptions{HTTPClient: primary, HedgeClient: hedge, HedgeDelay: time.Second})
+		e := newFixtureEngine(nil, EngineOptions{HTTPClient: primary, HedgeClient: hedge, HedgeDelay: time.Second})
 		defer e.Close()
 		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 		defer cancel()

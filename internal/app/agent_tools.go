@@ -121,6 +121,8 @@ func builtinToolLabel(name, fallback string) extend.Text {
 		return extend.T("Approval status")
 	case "navigate":
 		return extend.T("Open a page")
+	case "collection_favorite_set":
+		return extend.T("Collection actions")
 	case "collection_create_from_prompt":
 		return extend.T("Create a collection")
 	case "release_blocklist":

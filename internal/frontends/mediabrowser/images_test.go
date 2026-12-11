@@ -324,3 +324,20 @@ func TestItemImagesRouteShape(t *testing.T) {
 		})
 	}
 }
+
+func TestRankedArtworkFollowsFinalRowAndSkipsInfuse(t *testing.T) {
+	movie, show := frontend.MovieKey(1), frontend.ShowKey(2)
+	titles := []frontend.Title{{Key: show, Type: frontend.TypeShow}, {Key: movie, Type: frontend.TypeMovie}}
+	req := httptest.NewRequest(http.MethodGet, "/Items/Latest", nil)
+	ranks := rankedRowRanks(withRankedRow(req, true, titles, 0))
+	if ranks[show] != 1 || ranks[movie] != 2 || rankedRowRanks(req) != nil {
+		t.Fatalf("expected combined order and request-local ranks, got %v", ranks)
+	}
+	if ranks := rankedRowRanks(withRankedRow(req, true, titles, 9)); len(ranks) != 0 {
+		t.Fatalf("page partly outside Top 10 should be plain, got %v", ranks)
+	}
+	req.Header.Set("X-Emby-Client", "Infuse-Direct")
+	if ranks := rankedRowRanks(withRankedRow(req, true, titles, 0)); len(ranks) != 0 {
+		t.Fatalf("Infuse needs plain artwork across the row, got %v", ranks)
+	}
+}

@@ -73,6 +73,8 @@ export default function SignInMethods({
   const [devices, setDevices] = useState<Device[]>([]);
   const [loaded, setLoaded] = useState(false);
   const [username, setUsername] = useState("");
+  const [hasPassword, setHasPassword] = useState(false);
+  const [currentPassword, setCurrentPassword] = useState("");
   const [password, setPassword] = useState("");
   const [invite, setInvite] = useState("");
   const [error, setError] = useState("");
@@ -105,10 +107,11 @@ export default function SignInMethods({
   );
   const load = useCallback(async () => {
     const [a, b] = await Promise.all([
-      call<{ identities: Method[] }>("/identities"),
+      call<{ identities: Method[]; hasPassword?: boolean }>("/identities"),
       call<{ devices: Device[] }>("/devices"),
     ]);
     setMethods(a.identities ?? []);
+    setHasPassword(a.hasPassword ?? false);
     setDevices(b.devices ?? []);
   }, [call]);
   useEffect(() => {
@@ -135,7 +138,12 @@ export default function SignInMethods({
     setError("");
     setMessage("");
     try {
-      await call("/password", { username: localName || username.trim(), password });
+      await call("/password", {
+        username: localName || username.trim(),
+        password,
+        ...(hasPassword ? { currentPassword } : {}),
+      });
+      setCurrentPassword("");
       setPassword("");
       setMessage(t("Password saved."));
       await load();
@@ -273,11 +281,7 @@ export default function SignInMethods({
           )
         ) : (
           <div className="px-5 py-6">
-            <EmptyState
-              icon={<KeyRound />}
-              title={t("No sign-in method yet")}
-              description={t("Add a username and password, or link Plex.")}
-            />
+            <EmptyState icon={<KeyRound />} title={t("No sign-in method yet")} />
           </div>
         )}
       </SettingsSection>
@@ -296,8 +300,11 @@ export default function SignInMethods({
                   )
             }
             footer={
-              <Button type="submit" disabled={busy || passwordTooShort}>
-                {t("Set or reset password")}
+              <Button
+                type="submit"
+                disabled={!loaded || busy || passwordTooShort || (hasPassword && !currentPassword)}
+              >
+                {hasPassword ? t("Change password") : t("Set password")}
               </Button>
             }
           >
@@ -312,6 +319,18 @@ export default function SignInMethods({
                 required
               />
             </SettingsRow>
+            {hasPassword ? (
+              <SettingsRow stacked title={t("Current password")}>
+                <PasswordInput
+                  id={`${base}-current-password`}
+                  aria-label={t("Current password")}
+                  value={currentPassword}
+                  onChange={(e) => setCurrentPassword(e.currentTarget.value)}
+                  autoComplete="current-password"
+                  required
+                />
+              </SettingsRow>
+            ) : null}
             <SettingsRow
               stacked
               title={t("New password")}
@@ -339,7 +358,7 @@ export default function SignInMethods({
       {showInvite ? (
         <SettingsSection
           title={t("Invite")}
-          description={t("Send a link so someone can create their own viewer account.")}
+
           footer={
             <Button
               variant="outline"
@@ -361,10 +380,7 @@ export default function SignInMethods({
         </SettingsSection>
       ) : null}
       {beforeDevices}
-      <SettingsSection
-        title={t("Devices")}
-        description={t("Phones, TVs and browsers that stay signed in.")}
-      >
+      <SettingsSection title={t("Devices")}>
         {!loaded ? (
           <div className="px-5 py-4">
             <LoadingRows rows={2} />

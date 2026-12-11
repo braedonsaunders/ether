@@ -10,7 +10,6 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/rowtext"
-	"github.com/braedonsaunders/ether/internal/state"
 )
 
 // generator proposes candidate rows of one kind.
@@ -142,14 +141,14 @@ func (e *Engine) continueItems(ctx context.Context, user *core.User, limit int) 
 func (e *Engine) continueFrom(ctx context.Context, sts []core.WatchStatus) []candItem {
 	keys := make([]core.RatingKey, 0, len(sts))
 	for _, ws := range sts {
-		if !state.ContinueFinished(ws) {
+		if !core.ReachedWatchedThreshold(ws.ViewOffset, ws.Duration) {
 			keys = append(keys, ws.Key)
 		}
 	}
 	preloadTitles(ctx, e.catalog, keys)
 	var out []candItem
 	for i, ws := range sts {
-		if state.ContinueFinished(ws) {
+		if core.ReachedWatchedThreshold(ws.ViewOffset, ws.Duration) {
 			continue
 		}
 		t, err := e.catalog.Get(ctx, ws.Key)
@@ -1437,7 +1436,7 @@ func (b *builder) genAiringToday() []*candRow {
 // limited to titles with a trustworthy rating. It leads a new viewer's
 // Home and is a reliable row for everyone.
 func (b *builder) genTop10Today() []*candRow {
-	if !b.generic {
+	if !b.generic && b.library == 0 {
 		if b.e.hasSharedChart() {
 			return nil // all viewers use the chart in the shared model
 		}
@@ -1445,7 +1444,12 @@ func (b *builder) genTop10Today() []*candRow {
 		// server-wide chart as a fallback so early viewer builds never serve
 		// a Home missing Top 10 Today. withSharedChart replaces this row with
 		// the shared snapshot as soon as genericID finishes.
-		return b.genericChart().genTop10Today()
+		chart := b.genericChart()
+		rows := chart.genTop10Today()
+		if chart.sourceFailed {
+			b.sourceFailed = true
+		}
+		return rows
 	}
 	trendRank := map[core.RatingKey]float64{}
 	var src []core.Title
@@ -1466,7 +1470,12 @@ func (b *builder) genTop10Today() []*candRow {
 	src = append(src, b.both(func(t core.MediaType) []core.Title {
 		return b.browse(core.BrowseQuery{Filter: core.Filter{Type: t}, Sort: core.SortPopularity, Desc: true, Limit: 60})
 	})...)
-	here := b.serverPlays(7)
+	var here map[core.RatingKey]int
+	var bz *buzzMap
+	if b.library == 0 {
+		here = b.serverPlays(7)
+		bz = b.buzz()
+	}
 	maxHere := 0
 	for _, n := range here {
 		maxHere = max(maxHere, n)
@@ -1477,7 +1486,6 @@ func (b *builder) genTop10Today() []*candRow {
 			eligible = append(eligible, t)
 		}
 	}
-	bz := b.buzz() // trending lists plus Trakt's public lists when set up
 	score := func(t *core.Title, _, _ int, _ float64, _ string) (float64, string) {
 		h := 0.0
 		if maxHere > 0 {
@@ -1575,6 +1583,9 @@ func (b *builder) genShowcase() []*candRow {
 }
 
 func (b *builder) showcaseWindows() (map[string][]core.Title, bool) {
+	if b.library != 0 {
+		return nil, false // the batched global genre source has no library scope
+	}
 	catalog, ok := b.e.catalog.(interface {
 		PopularGenreCandidates(context.Context, []string, string, int, func(core.Title) bool) (map[string][]core.Title, bool, error)
 	})

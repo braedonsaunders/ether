@@ -11,9 +11,8 @@ package plex
 // which is signed, never reaches the log.
 //
 // A URL-authenticated read takes two hops, because a redirected request names the
-// URL that redirected it (delivery_grant.go); a read with its Plex credential in
-// a header relays, because only the client knows which of its headers survive the
-// trip to a foreign host.
+// URL that redirected it (delivery_grant.go). A request with a credential
+// header must also match a client measured to drop that header off-origin.
 
 import (
 	"net/http"
@@ -35,9 +34,12 @@ func (s *Server) partDirectDelivery(w http.ResponseWriter, r *http.Request, sess
 	if pr == nil {
 		return false // handlePart has already answered without a request context
 	}
-	// Shared request-level delivery checks: header credentials, conditional or
-	// nonstandard ranges, and browser/CORS clients stay on Ether's relay.
-	if ok, reason := clientcaps.DirectRequestRelayReason(r, frontend.ClientCaps{Product: pr.Product, Platform: pr.Platform}, true); !ok {
+	headerCredential := clientcaps.RequestHeaderCredential(r)
+	if headerCredential && pr.Capability {
+		frontend.NoteMediaRelay(s.playback(), sessionID, "this request uses account headers")
+		return false
+	}
+	if ok, reason := clientcaps.DirectRequestRelayReason(r, "plex", frontend.ClientCaps{Product: pr.Product, Platform: pr.Platform}, true); !ok {
 		if reason != "" {
 			frontend.NoteMediaRelay(s.playback(), sessionID, reason)
 		}
@@ -46,7 +48,18 @@ func (s *Server) partDirectDelivery(w http.ResponseWriter, r *http.Request, sess
 	if pr.deliveryGrantHop {
 		return s.redirectToProvider(w, r, sessionID)
 	}
-	if !requestQueryCredential(r.URL.Query()) {
+	query := r.URL.Query()
+	queryCredential := requestQueryCredential(query)
+	if headerCredential && !queryCredential && query.Has(deliveryGrantParam) {
+		// The Plex token can survive the same-origin hop. Authentication has
+		// already checked it; only a live grant for that viewer may leave Ether.
+		// An invalid or replayed grant falls back to the authorized relay.
+		if _, ok := s.deliveryGrants.take(query.Get(deliveryGrantParam), r.URL.RequestURI(), pr.User.ID); !ok {
+			return false
+		}
+		return s.redirectToProvider(w, r, sessionID)
+	}
+	if !queryCredential && !headerCredential {
 		// No URL credential of ours to hide: a read authenticated by a stream
 		// grant or a read capability keeps relaying in this version.
 		return false

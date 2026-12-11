@@ -166,7 +166,7 @@ func csrfOK(r *http.Request) bool {
 				return true
 			}
 			// Plugin install and owner media, Vela skin, wordmark, and app icon uploads post files as multipart from the console.
-			if (prerollVideoUpload(r.URL.Path) || onairUpload(r.URL.Path) || r.URL.Path == "/api/plugins/install" || r.URL.Path == "/api/vela/skins" || r.URL.Path == "/api/frontends/vela/wordmark" || r.URL.Path == "/api/frontends/vela/icon") && strings.EqualFold(ct, "multipart/form-data") {
+			if (prerollVideoUpload(r.URL.Path) || onairUpload(r.URL.Path) || r.URL.Path == "/api/cache/vault/import" || r.URL.Path == "/api/plugins/install" || r.URL.Path == "/api/vela/skins" || r.URL.Path == "/api/frontends/vela/wordmark" || r.URL.Path == "/api/frontends/vela/icon") && strings.EqualFold(ct, "multipart/form-data") {
 				return true
 			}
 		}

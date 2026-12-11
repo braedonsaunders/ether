@@ -401,21 +401,23 @@ func TestLibraryContinueWatchingKeepsNewestUnfinishedEpisode(t *testing.T) {
 	full := core.EpisodeKey(show.TMDB(), 1, 4)
 	h.start(viewer.ID, older, 0.5, testNow.Add(-2*time.Hour))
 	h.start(viewer.ID, newer, 0.5, testNow.Add(-time.Hour))
-	for _, record := range []struct {
-		key    core.RatingKey
-		offset time.Duration
-		views  int
-	}{{watched, 20 * time.Minute, 1}, {full, 40 * time.Minute, 0}} {
-		if _, err := h.e.store.db.ExecContext(ctx, `INSERT INTO state_watch
-			(user_id,rating_key,view_offset_ns,duration_ns,view_count,last_viewed_at) VALUES(?,?,?,?,?,?)`,
-			viewer.ID, record.key, int64(record.offset), int64(40*time.Minute), record.views, testNow.UnixNano()); err != nil {
-			t.Fatal(err)
+	h.finish(viewer.ID, watched, testNow.Add(-75*time.Minute))
+	// An imported position already at the end still cannot displace a resume point.
+	if _, err := h.e.store.db.ExecContext(ctx, `INSERT INTO state_watch
+		(user_id,rating_key,view_offset_ns,duration_ns,view_count,last_viewed_at) VALUES(?,?,?,?,?,?)`,
+		viewer.ID, full, int64(40*time.Minute), int64(40*time.Minute), 0, testNow.UnixNano()); err != nil {
+		t.Fatal(err)
+	}
+	check := func(want core.RatingKey) {
+		t.Helper()
+		rows := h.e.libraryUtilityRows(ctx, viewer, core.TypeShow, core.HubContext{SectionID: 2}, 12, nil)
+		if len(rows) == 0 || rows[0].Kind != KindContinue || len(rows[0].Items) != 1 || rows[0].Items[0].Key != want {
+			t.Fatalf("library rows = %+v, want Continue Watching episode %v", rows, want)
 		}
 	}
-	rows := h.e.libraryUtilityRows(ctx, viewer, core.TypeShow, core.HubContext{SectionID: 2}, 12, nil)
-	if len(rows) == 0 || rows[0].Kind != KindContinue || len(rows[0].Items) != 1 || rows[0].Items[0].Key != newer {
-		t.Fatalf("library rows = %+v, want Continue Watching episode %v", rows, newer)
-	}
+	check(newer)
+	h.start(viewer.ID, watched, 0.5, testNow.Add(-time.Minute))
+	check(watched)
 }
 
 func TestRecentlyAddedBackfillsHomeOverlap(t *testing.T) {

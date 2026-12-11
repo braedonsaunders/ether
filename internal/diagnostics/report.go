@@ -57,13 +57,14 @@ func analyzeJournal(body string) ([]reportRow, []Finding) {
 		if e.Kind == KindClientCapabilities && e.Client != nil && e.Client.Registry == "generic" && !e.Client.ExplicitMaxHeight && e.Client.MaxHeight == e.Client.RegistryMaxHeight {
 			genericAdmissions = append(genericAdmissions, row.line)
 		}
-		if e.Kind == KindRequest && e.Status >= 400 && (strings.Contains(strings.ToLower(e.Route), "/decision") || strings.Contains(strings.ToLower(e.Route), "playback")) {
+		httpError := e.Status >= 400 && !(e.Status == 499 && e.Cancelled)
+		if e.Kind == KindRequest && httpError && (strings.Contains(strings.ToLower(e.Route), "/decision") || strings.Contains(strings.ToLower(e.Route), "playback")) {
 			addFailure(row.line)
 		}
 		if e.Kind != KindRequest {
 			continue
 		}
-		if e.Status >= 400 {
+		if httpError {
 			errors = append(errors, row.line)
 		}
 		if e.DurationMS > 2000 || e.DBTimeMS > 500 || e.DBQueries > 300 {

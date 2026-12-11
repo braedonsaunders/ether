@@ -6,6 +6,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/experience"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/quality"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
 )
 
@@ -15,7 +16,7 @@ import (
 // candidate id; broker issuance replaces it before a client-facing handle.
 func frontendVersion(title *core.Title, version core.ReleaseVariant) frontend.Version {
 	offer := experience.VersionOfferFrom(title, version)
-	out := frontend.Version{ID: offer.ID, Name: offer.Name, Edition: offer.Edition, Media: offer.Media, AddedAt: offer.AddedAt, PublishedAt: offer.Publication}
+	out := frontend.Version{ID: offer.ID, ReleaseID: version.Release.ID, Name: offer.Name, Edition: offer.Edition, Media: offer.Media, PreferredAudioStream: version.PreferredAudioStream, AddedAt: offer.AddedAt, PublishedAt: offer.Publication}
 	if strings.HasPrefix(version.Release.ID, "lab-") {
 		out.Name = releaseparse.VersionLabelFromMedia(version.Release, version.Info)
 	}
@@ -28,5 +29,8 @@ func frontendVersion(title *core.Title, version core.ReleaseVariant) frontend.Ve
 			out.PartCount = &one
 		}
 	}
+	version.Label = out.Name
+	out.Display = quality.VariantDisplay(version, title.Type == "movie")
+	out.Name = quality.VariantLabel(version)
 	return out
 }

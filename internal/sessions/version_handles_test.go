@@ -26,6 +26,10 @@ func TestVersionHandlesBindParentViewerDeviceAndSurface(t *testing.T) {
 	events := NewEventBus(nil, active)
 	defer events.Close()
 	offered := true
+	local := core.LocalKey(1)
+	// These release IDs have the same eight-hex handle prefix for this item
+	// and test key. Admission must reject the prefix when both are offered.
+	localOffers := []core.ReleaseVariant{{ID: "collision-80568"}}
 	playback := &fakePlayback{sessions: map[string]*core.PlaySession{}, limit: 2}
 	b, err := NewBroker(BrokerDeps{SurfacePolicy: testSessionPolicy, Events: events, Playback: playback, Progress: &fakeProgress{}, ActiveViewer: active, CanPlay: func(*core.Viewer, bool, time.Time) bool { return true }, BitrateLimit: func(*core.Viewer) int { return 0 }, OnTimeline: func(*core.Viewer, core.RatingKey, time.Duration, time.Duration, string) {}, Lookup: func(_ context.Context, _ *core.Viewer, _ core.Device, k core.RatingKey) (*core.Title, error) {
 		return &core.Title{Key: k}, nil
@@ -34,6 +38,11 @@ func TestVersionHandlesBindParentViewerDeviceAndSurface(t *testing.T) {
 			return nil, nil
 		}
 		return []core.ReleaseVariant{{ID: "release-secret"}}, nil
+	}, IsKindKey: func(k core.RatingKey) bool { return k.IsLocalFileKey() }, KindVersions: func(_ context.Context, _ *core.Viewer, item core.RatingKey) ([]core.ReleaseVariant, error) {
+		if item != local {
+			return nil, core.ErrNotFound
+		}
+		return localOffers, nil
 	}})
 	if err != nil {
 		t.Fatal(err)
@@ -146,7 +155,21 @@ func TestVersionHandlesBindParentViewerDeviceAndSurface(t *testing.T) {
 	if got, err := listed.ResolveListed(ctx, scope, item, projected); err != nil || got.Release != slot {
 		t.Fatalf("projected slot did not resolve after leaving offers: %+v %v", got, err)
 	}
-
+	infuse := scope
+	infuse.Device.Client = "Infuse-Direct"
+	resolver := jelly.(frontend.ListedVersionPrefixResolver)
+	full := listed.ListedHandle(infuse, local, localOffers[0].ID)
+	prefix := full[:8]
+	if got, target, err := resolver.ResolveListedPrefix(ctx, infuse, local, prefix); err != nil || got != full || target.Item != local || target.Release != localOffers[0].ID {
+		t.Fatalf("unique prefix: got %q, target %+v, error %v", got, target, err)
+	}
+	if _, _, err := resolver.ResolveListedPrefix(ctx, infuse, core.LocalKey(2), prefix); !errors.Is(err, core.ErrNotFound) {
+		t.Fatalf("prefix crossed items: %v", err)
+	}
+	localOffers = append(localOffers, core.ReleaseVariant{ID: "collision-114937"})
+	if _, _, err := resolver.ResolveListedPrefix(ctx, infuse, local, prefix); !errors.Is(err, core.ErrNotFound) {
+		t.Fatalf("ambiguous prefix resolved: %v", err)
+	}
 }
 
 type exactVersionPlayback struct {
@@ -462,3 +485,11 @@ func TestExplicitReplayRefusesWhenReleaseRevisionChanges(t *testing.T) {
 }
 
 var testVersionKey = []byte("test-version-id-key-0123456789ab")
+
+func TestExactVersionOpenErrorPreservesReleaseIdentity(t *testing.T) {
+	err := core.ErrReleaseIdentity
+	got := exactVersionOpenError(err)
+	if !errors.Is(got, core.ErrReleaseIdentity) || errors.Is(got, core.ErrVersionUnavailable) {
+		t.Fatalf("exactVersionOpenError(%v) = %v, want ErrReleaseIdentity without ErrVersionUnavailable", err, got)
+	}
+}

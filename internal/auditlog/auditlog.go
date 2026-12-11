@@ -12,6 +12,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -78,8 +79,8 @@ type Entry struct {
 type Query struct {
 	// Q matches label, action, actor, target and details, ignoring case.
 	Q string
-	// Category keeps one category; empty keeps all.
-	Category string
+	// Categories keeps entries in any of these categories; empty keeps all.
+	Categories []string
 	// Before returns entries older than this id (the previous page's Next).
 	Before int64
 	Limit  int
@@ -267,9 +268,17 @@ func (s *Store) List(ctx context.Context, q Query) (Page, error) {
 	}
 	where := []string{"at_ms >= ?"}
 	args := []any{s.now().Add(-s.retention).UnixMilli()}
-	if c := strings.TrimSpace(q.Category); c != "" {
-		where = append(where, "category = ?")
-		args = append(args, c)
+	var cats []string
+	for _, c := range q.Categories {
+		if c = strings.TrimSpace(c); c != "" && !slices.Contains(cats, c) && len(cats) < 50 {
+			cats = append(cats, c)
+		}
+	}
+	if len(cats) > 0 {
+		where = append(where, "category IN ("+strings.TrimSuffix(strings.Repeat("?,", len(cats)), ",")+")")
+		for _, c := range cats {
+			args = append(args, c)
+		}
 	}
 	if q.Before > 0 {
 		where = append(where, "id < ?")

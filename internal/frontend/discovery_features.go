@@ -30,6 +30,8 @@ type DiscoveryRatingsSettings struct {
 
 type DiscoveryWatchlist interface {
 	Hubs(ctx context.Context, viewer *core.User, limit int, language string) ([]core.Hub, error)
+	Contains(ctx context.Context, userID int64, key core.RatingKey) (bool, error)
+	ContainsMany(ctx context.Context, userID int64, keys []core.RatingKey) (map[core.RatingKey]bool, error)
 	RecapsEnabled(ctx context.Context) bool
 	NaturalSearchEnabled(ctx context.Context) bool
 }

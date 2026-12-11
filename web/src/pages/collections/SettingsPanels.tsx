@@ -275,9 +275,6 @@ export function ArtworkPanel({
       >
         <div>
           <h3 className="text-sm font-semibold text-fg">{t("Use a title’s poster")}</h3>
-          <p className="mt-1 text-xs text-fg-muted">
-            {t("Choose an existing poster without changing the collection’s members.")}
-          </p>
         </div>
         <TitleSearch
           placeholder={t("Find a film or show for its poster…")}

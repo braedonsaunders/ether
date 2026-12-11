@@ -865,3 +865,107 @@ func TestPreparedAutoReuseLatencyHarness(t *testing.T) {
 		synctest.Wait()
 	})
 }
+
+func TestPreparedAutoChecksCurrentViewerProfileBeforeReusingPlay(t *testing.T) {
+	title := matrixTitle()
+	web := rel("old-web", "The.Signal.1999.2160p.WEB-DL.HEVC.AAC-WEB", 4000)
+	remux := rel("top-remux", "The.Signal.1999.2160p.BluRay.REMUX.HEVC.AAC-DISC", 12000)
+	web.Protocol, remux.Protocol = core.ProtocolUsenet, core.ProtocolUsenet
+	ix := &fakeIndexer{releases: []core.Release{web}}
+	health := &readyCountingHealth{ok: true}
+	cfg := testCfg()
+	cfg.Resolver.OptimisticStart = false
+	cfg.Quality.Default = "Web"
+	cfg.Quality.Rules = nil
+	cfg.Quality.Profiles = []core.QualityProfile{
+		{Name: "Web", MaxHeight: 2160, QualityOrder: []core.QualityItem{{Qualities: []string{"webdl-2160"}}}},
+		{Name: "Remux", MaxHeight: 2160, QualityOrder: []core.QualityItem{
+			{Qualities: []string{"remux-2160"}}, {Qualities: []string{"webdl-2160"}},
+		}},
+	}
+	s := New(ix, health, nil, cfg, Options{
+		ProbedMedia: func(r core.Release) (core.MediaInfo, bool) {
+			if r.ID != web.ID {
+				return core.MediaInfo{}, false
+			}
+			return core.MediaInfo{Streams: []core.StreamInfo{
+				{Type: "video", Codec: "hevc", Width: 3840, Height: 2160},
+				{Type: "audio", Codec: "aac"},
+			}}, true
+		},
+	})
+	defer s.Close()
+
+	req := core.ResolveRequest{Title: title, User: &core.User{ID: 1}, Client: appleTVCaps()}
+	req.Client.Protocol = "plex"
+	ctx := core.WithIndexerPurpose(t.Context(), core.IndexerPurposePlayback)
+	old, err := s.Resolve(ctx, req)
+	if err != nil || old.Release.ID != web.ID || !old.HealthVerified {
+		t.Fatalf("initial play = %+v, %v; want verified WEB-DL", old, err)
+	}
+	checks := health.calls.Load()
+	reused, err := s.RecheckPreparedAuto(ctx, req, old)
+	if err != nil || reused.Release.ID != web.ID || health.calls.Load() != checks ||
+		s.Traces()[0].PlaybackReason != "Ether reused this release because it passed an earlier playback check." {
+		t.Fatalf("same profile: got %+v, %v; want earlier WEB-DL without another health check", reused, err)
+	}
+
+	cfg.Quality.Rules = []config.QualityRule{{ID: "viewer-remux", Viewers: []int64{req.User.ID}, Profile: "Remux"}}
+	s.UpdateConfig(cfg)
+	ix.mu.Lock()
+	ix.releases = []core.Release{web, remux}
+	ix.mu.Unlock()
+	s.mu.Lock()
+	clear(s.searchCache)
+	s.mu.Unlock()
+	got, err := s.RecheckPreparedAuto(ctx, req, old)
+	if err != nil || got.Release.ID != remux.ID || !got.HealthVerified || health.calls.Load() <= checks {
+		t.Fatalf("new viewer profile: got %+v, %v; want Remux checked and selected first", got, err)
+	}
+}
+
+func TestQuickAutoSlateIncludesColdRepostsAndInitialAudioSelection(t *testing.T) {
+	ctx, audio := core.WithAudioSearch(withEquivalentGrace(t.Context(), time.Time{}), nil)
+	lead := candidate{rel: core.Release{Protocol: core.ProtocolTorrent}}
+	if quickAutoSlate(ctx, []candidate{lead}) {
+		t.Fatal("a sole descriptor should keep its normal budget")
+	}
+	lead.fallbacks = []candidate{{rel: core.Release{Protocol: core.ProtocolTorrent, InfoHash: "known"}}}
+	if !quickAutoSlate(ctx, []candidate{lead}) {
+		t.Fatal("a known repost should get a chance during initial Auto selection")
+	}
+	audio.Start()
+	if quickAutoSlate(ctx, []candidate{lead}) {
+		t.Fatal("an active audio recovery search should keep its normal budget")
+	}
+}
+
+func TestPlaybackHealthJoinsCheckUntilVerdict(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var calls atomic.Int32
+		allow := make(chan struct{})
+		health := preparedHealthFunc(func(context.Context, []byte) (bool, error) {
+			calls.Add(1)
+			<-allow
+			return false, nil
+		})
+		s := New(nil, health, nil, testCfg(), Options{})
+		defer s.Close()
+		ctx := core.WithIndexerPurpose(t.Context(), core.IndexerPurposePlayback)
+		res := &core.Resolution{Release: core.Release{ID: "cold", Protocol: core.ProtocolUsenet}, NZB: []byte("payload")}
+		errs := make(chan error, 2)
+		for range 2 {
+			go func() { errs <- s.VerifyPlaybackResolution(ctx, res) }()
+		}
+		synctest.Wait()
+		if calls.Load() != 1 || len(errs) != 0 {
+			t.Errorf("calls = %d, completed = %d before verdict", calls.Load(), len(errs))
+		}
+		close(allow)
+		for range 2 {
+			if err := <-errs; !errors.Is(err, core.ErrArticleMissing) {
+				t.Errorf("admission = %v, want ErrArticleMissing", err)
+			}
+		}
+	})
+}

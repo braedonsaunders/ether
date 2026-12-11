@@ -543,12 +543,17 @@ Patterns:
   Ether unwraps the inner member transparently and checks declared digests
   against the final bytes served.
 
-Any source may declare `sha256`, `sha1` or `crc32` (hex; CRC32 is the IEEE
-polynomial as 8 hex digits) and `size` (plus optional `sizeApproximate: true`
-when `size` is a decoded estimate rather than an exact byte length). Ether
-checks them against the bytes actually served — for a release, the selected
-file; for a container, the member (whose size the archive directory reveals
-before any data is read). Exact sizes (`sizeApproximate` false or omitted)
+A source can declare a single checksum with `sha256`, `sha1`, or `crc32`,
+or offer several known copies with `sha256s`, `sha1s`, or `crc32s`. Each
+list accepts up to 64 hexadecimal values (64 digits for SHA-256, 40 for
+SHA-1, and 8 for IEEE CRC32). For each kind declared, the served bytes must
+match one value from its list or its single-value field. Ether checks the
+selected release file or archive member when the source serves one. When a
+`direct` source declares a digest list, Ether serves the file through its
+range reader so it can verify the bytes.
+
+A source can also declare `size` and set `sizeApproximate: true` when the
+size is a decoded estimate. Exact sizes (`sizeApproximate` false or omitted)
 require exact byte equality; approximate sizes (`sizeApproximate: true`) are
 treated as a hint with a tolerance band. Bytes that fit `maxBytes` are read
 into the library cache and verified
@@ -748,6 +753,42 @@ optional `keepHeadersOnRedirect` (still within granted network hosts and
 never across HTTPS→HTTP downgrades). Returning zero
 sources means "not available right now" and is cached briefly.
 
+For an HTTPS share that requires HTTP Basic auth, return a `range` source
+with setting names in `httpBasicAuth`:
+
+```json
+{
+  "id": "share",
+  "pattern": "range",
+  "mime": "audio/flac",
+  "url": "https://files.example.org/album/track.flac",
+  "httpBasicAuth": {
+    "addressSetting": "shareAddress",
+    "usernameSetting": "shareUsername",
+    "passwordSecret": "sharePassword"
+  },
+  "connections": 2
+}
+```
+
+Declare the password in `permissions.secrets` and as a secret settings field.
+Ether reads the current settings when it opens the source, then signs its probe
+and each byte-range request. The file must stay under the configured HTTPS address, including its folder
+path. The plugin must have permission to reach that address. Redirects must
+stay inside the same share, even if
+`keepHeadersOnRedirect` lists another host. Keep credentials out of source URLs
+and source headers.
+
+To share an allowance with metadata from the first request, declare an integer
+connection setting between 1 and 6 alongside the share address. Pair
+`<prefix>Address` with `<prefix>Connections`, or set
+`"shareConnectionsSetting": "<setting key>"` on the address field to use other
+names. The current setting controls the limit for each plugin and origin,
+including metadata requests, probes and playback reads. The default is two.
+Waiting playback requests get a slot before waiting metadata requests or
+background probes. If there is no paired setting, `connections` configures the
+authenticated range requests for that origin and defaults to two.
+
 With `permissions.sources: "search"` (or `"acquire"` to open debrid
 content) your resolver can ask Ether to find bytes through the
 owner's indexers and debrid via the `ResolveSources` host service,
@@ -942,7 +983,7 @@ A plugin with `ether.stremio: true` can declare it too (unlike
 `source.search`, which is not a Stremio route). The route names the season's
 first episode. Return the whole season when `season` is present and `episode`
 is absent. Forwarding the path alone to an episode-only add-on returns only
-that episode. A Stremio-style season request gets up to 20 seconds of
+that episode. A Stremio-style season request gets up to 60 seconds of
 execution, plus any hosted pool wait.
 
 An episode row takes the answer's single-episode releases whose names number
@@ -1378,6 +1419,44 @@ viewer headers or token, so you can answer in your protocol's own error
 shape (Subsonic error 40) or serve a document the protocol defines as
 public (OpenSubsonic's `getOpenSubsonicExtensions`). Anything you do not
 handle there (404) falls back to 401.
+
+### Pairing sign-in
+
+Clients that cannot accept a pasted token can sign in through their own
+device-code or one-time-code screen. On an `ether_token` (the default) or
+`basic` adapter, declare up to 16 exact `pairingPaths`, for example
+`["/api/auth/device", "/api/auth/token", "/api/auth/exchange"]`. Ether relays
+credential-less POSTs to those paths under
+`/ether/v1/frontend/{key}/.pairing/<original path>`. SDK adapter handlers see
+the subpath starting with `/.pairing/`. Other paths and requests with an
+invalid Authorization header keep their normal authentication behavior.
+
+These requests share the adapter's anonymous rate limit and have no viewer,
+library access, staged uploads, or host-served media. They allow at most one
+pairing host call per request and no other host service:
+
+- `frontend.quickConnect.initiate({deviceId, deviceName?, client?, version?})`
+  returns `{code, secret, expiresAt}`. The client displays `code` and keeps
+  `secret` for polling. The owner or viewer enters the displayed code in the
+  existing Quick Connect approval form. Connect apps lists pending devices
+  without revealing their approval codes.
+- `frontend.quickConnect.poll(secret)` returns `{status: "pending" | "expired"}`
+  or `{status: "approved", token}`. Map these results to the client's protocol.
+- `frontend.exchangeCode(code)` accepts a one-time code created in Connect
+  apps, returns `{token}`, and consumes the code. Codes expire in five minutes
+  or sooner and cannot be used for another adapter.
+
+Both flows return a normal revocable credential for the selected viewer and
+this adapter only. Use it as the bearer token on subsequent requests, or as
+the password for Basic authentication. Don't log or cache polling secrets,
+one-time codes, or access tokens. Remote SDKs automatically send the
+request-scoped `X-Ether-Pairing-Token` on their Ether host callbacks. Custom
+remote integrations must send it with their normal plugin credential when
+posting a JSON argument to `/ether/plugin-host/frontend/pairing/{operation}`
+where `{operation}` is the full host-call name above. The token carries no
+viewer identity and is not the client credential.
+
+See the [frontend pairing example](../sdk/examples/frontend-pairing/README.md).
 
 ### Host-served media and artwork
 
@@ -2254,9 +2333,11 @@ first import. Keep resumable cursors in plugin storage. Scheduled refreshes
 continue to yield during playback.
 
 A content plugin can use `ether.contributes.integrations` to declare
-catalogues and enrichment providers alongside built-in metadata integrations.
-Each service has a unique `key`, a `role` of `catalog` or `enrichment`, a
-`label`, a one-line `description`, and the plugin's declared `mediaKinds`.
+catalogues, enrichment providers, and playback sources. Each service has a
+unique `key`, a `role`, a `label`, a one-line `description`, and the plugin's
+declared `mediaKinds`. The role controls where its card appears in Integrations.
+Use `catalog` for Catalogues, `enrichment` for Metadata, and `source` for
+Library sources. Use the plugin's playback handlers to serve playable media.
 A `logo` may name a package-relative image. Use `requiredFields` and
 `settings` to reference keys in the plugin's settings schema. Set a field's
 kind to `secret` and declare it under `permissions.secrets` for credentials.
@@ -2269,7 +2350,7 @@ values. The host publishes effective state as the boolean setting
 `integration.<key>.enabled`. The normal plugin settings and secret APIs
 continue to supply the values to the plugin. A local source, such as a
 granted folder, can use `local: true` to appear only in the library source
-picker. Enrichment providers do not appear in that picker.
+picker. The picker only lists catalogue integrations.
 
 An operator may set an environment override using
 `ETHER_PLUGIN_<PLUGIN_ID>_<SETTING_KEY>`. Ether uppercases both segments

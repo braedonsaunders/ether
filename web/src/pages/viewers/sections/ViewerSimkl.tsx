@@ -99,10 +99,7 @@ function SimklAccount({ viewerId }: { viewerId: number }) {
   const connected = st.connected && !st.needsReconnect;
   const verification = approvalUrl(device);
   return (
-    <SettingsSection
-      title="Simkl"
-      description={t("Imports this viewer's watched history and sends what they finish.")}
-    >
+    <SettingsSection title="Simkl">
       <SettingsRow
         title={t("Connection")}
         description={

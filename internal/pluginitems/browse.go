@@ -29,20 +29,23 @@ type BrowseQuery struct {
 	// BrowsePage.TotalExact) when the exact count is available cheaply from
 	// plugin_item_tally or a single-parent child count, without scanning the
 	// whole library.
-	CheapTotal bool
-	Policy     *libraryfilter.Filter
-	TabPolicy  *libraryfilter.Filter
-	ViewerID   int64
-	Hidden     bool
-	LibraryID  core.LibraryID
-	ParentRef  core.ItemRef
-	Level      string
-	Levels     []string
-	AnyLevel   bool
-	PersonID   int64
-	Sort       string              // title (default), added, released, year, rating, index, lastViewed
-	Desc       bool                // false = default direction for Sort; true = reverse
-	Facets     map[string][]string // field key -> values, any of (OR within key, AND across keys)
+	CheapTotal   bool
+	Policy       *libraryfilter.Filter
+	TabPolicy    *libraryfilter.Filter
+	ViewerID     int64
+	Hidden       bool
+	LibraryID    core.LibraryID
+	CollectionID int64
+	MemberRefs   []core.ItemRef // nil reads the library; a non-nil slice supplies the complete scope
+	ScopePolicy  *libraryfilter.Filter
+	ParentRef    core.ItemRef
+	Level        string
+	Levels       []string
+	AnyLevel     bool
+	PersonID     int64
+	Sort         string              // title (default), added, released, year, rating, index, lastViewed
+	Desc         bool                // false = default direction for Sort; true = reverse
+	Facets       map[string][]string // field key -> values, any of (OR within key, AND across keys)
 	// AllFacets requires every listed value per field; ExcludeFacets
 	// drops items having any listed value; AnyGroups adds one OR-group
 	// per entry (a single {field, values} list or {any: [...]} across
@@ -176,18 +179,96 @@ type browseDriver struct {
 	existsSQL  string // correlated EXISTS predicate on alias `i`, for last_viewed Phase 0 and legacy callers
 	existsArgs []any
 	estCount   int
+	memberRefs bool
 }
 
 type browseQueryPlan struct {
-	driver    *browseDriver
-	matchSort string
-	baseWhere string
-	baseArgs  []any
-	viewerID  int64
-	empty     bool
+	driver           *browseDriver
+	collectionDriver *browseDriver
+	collectionID     int64
+	ratingCap        int
+	scoreFloor       int
+	libraryID        core.LibraryID
+	matchSort        string
+	baseWhere        string
+	baseArgs         []any
+	viewerID         int64
+	empty            bool
 }
 
-func (p browseQueryPlan) pageSQLAndArgs(isPG bool, cols, pageWhere string, pageArgs []any, orderBy string, limitPlusOne int) (string, []any) {
+func (p browseQueryPlan) pageSQLAndArgs(isPG bool, cols, pageWhere string, pageArgs []any, orderBy string, limitPlusOne int, offsets ...int) (string, []any) {
+	if p.collectionID > 0 {
+		from := collectionIndexSource(isPG, orderBy)
+		where, args := collectionPredicate(p.collectionID, p.libraryID)
+		if p.collectionDriver != nil {
+			offset := 0
+			if len(offsets) > 0 {
+				offset = offsets[0]
+			}
+			from = collectionFacetEntries(isPG, p.collectionDriver.cteSQL)
+			order := strings.ReplaceAll(orderBy, "i.", "r.")
+			if strings.Contains(order, " DESC,") {
+				order = strings.Replace(order, "r.item_ref ASC", "r.item_ref DESC", 1)
+			}
+			if strings.HasPrefix(cols, "i.") {
+				cols = collectionProjectedCols(cols)
+			}
+			scopeArgs := append(append([]any(nil), p.collectionDriver.cteArgs...), p.collectionID)
+			scopeArgs = append(scopeArgs, args...)
+			scopeArgs = append(scopeArgs, pageArgs...)
+			return "SELECT " + cols + " FROM " + from + " WHERE " + where + " AND " + pageWhere + " ORDER BY " + order + " LIMIT ? OFFSET ?",
+				append(scopeArgs, limitPlusOne, offset)
+		}
+		// Move the keyset to the same index that supplies the ordering.
+		baseLen := len(p.baseWhere)
+		keyset := pageWhere[baseLen:]
+		order := strings.ReplaceAll(orderBy, "i.", "r.")
+		if strings.Contains(order, ",") && strings.Contains(order, " DESC,") {
+			order = strings.Replace(order, "r.item_ref ASC", "r.item_ref DESC", 1)
+		}
+		offset := 0
+		if len(offsets) > 0 {
+			offset = offsets[0]
+		}
+		if (p.ratingCap > 0 || (p.scoreFloor > 0 && p.scoreFloor <= 10)) && strings.Contains(orderBy, ",") {
+			field := strings.TrimPrefix(strings.Fields(orderBy)[0], "i.")
+			bandColumn, index, first, last := "rating_level", "plugin_collection_rating_"+field, 1, p.ratingCap
+			if p.scoreFloor > 0 && p.scoreFloor <= 10 {
+				bandColumn, index, first, last = "score_band", "plugin_collection_score_"+field, p.scoreFloor, 10
+			}
+			driver := "plugin_collection_items r"
+			if !isPG {
+				driver += " INDEXED BY " + index
+			}
+			ranked := collectionEntryJoin(isPG, driver)
+			var arms []string
+			var mergedArgs []any
+			for band := first; band <= last; band++ {
+				arms = append(arms, "SELECT * FROM (SELECT r.item_ref,r."+field+" AS order_value FROM "+ranked+
+					" WHERE "+where+" AND r."+bandColumn+"=? AND "+p.baseWhere+keyset+" ORDER BY "+order+" LIMIT ?) band")
+				mergedArgs = append(mergedArgs, args...)
+				mergedArgs = append(mergedArgs, band)
+				mergedArgs = append(mergedArgs, pageArgs...)
+				mergedArgs = append(mergedArgs, offset+limitPlusOne)
+			}
+			direction := "ASC"
+			if strings.Contains(order, " DESC,") {
+				direction = "DESC"
+			}
+			merged := "WITH keys AS (" + strings.Join(arms, " UNION ALL ") + "), chosen AS (SELECT * FROM keys ORDER BY order_value " + direction + ",item_ref " + direction + " LIMIT ? OFFSET ?)"
+			picked := collectionEntryJoin(isPG, "chosen k JOIN plugin_collection_items r ON r.collection_id=? AND r.item_ref=k.item_ref")
+			return merged + " SELECT " + collectionProjectedCols(cols) + " FROM " + picked + " ORDER BY " + order,
+				append(mergedArgs, limitPlusOne, offset, p.collectionID)
+		}
+
+		query := "SELECT " + collectionProjectedCols(cols) + " FROM " + from + " WHERE " + where + " AND " + p.baseWhere + keyset + " ORDER BY " + order + " LIMIT ?"
+		params := append(append(args, pageArgs...), limitPlusOne)
+		if offset > 0 {
+			query += " OFFSET ?"
+			params = append(params, offset)
+		}
+		return query, params
+	}
 	if p.driver == nil {
 		args := make([]any, 0, len(pageArgs)+1)
 		args = append(args, pageArgs...)
@@ -228,7 +309,7 @@ LIMIT ?`, args
 )
 SELECT ` + cols + `
 FROM _drv _d
-CROSS JOIN plugin_items i
+CROSS JOIN ` + p.sqliteItemSource() + `
 WHERE i.item_ref = _d.item_ref AND ` + pageWhere + `
 ORDER BY ` + orderBy + `
 LIMIT ?`, args
@@ -250,6 +331,10 @@ ORDER BY ` + orderBy
 }
 
 func (p browseQueryPlan) countSQLAndArgs(isPG bool) (string, []any) {
+	if p.collectionID > 0 {
+		where, args := collectionPredicate(p.collectionID, p.libraryID)
+		return "SELECT COUNT(*) FROM " + collectionIndexSource(isPG, "") + " WHERE " + where + " AND " + p.baseWhere, append(args, p.baseArgs...)
+	}
 	if p.driver == nil {
 		return `SELECT COUNT(*) FROM plugin_items i WHERE ` + p.baseWhere, p.baseArgs
 	}
@@ -274,11 +359,22 @@ CROSS JOIN LATERAL (
 )
 SELECT COUNT(*)
 FROM _drv _d
-CROSS JOIN plugin_items i
+CROSS JOIN ` + p.sqliteItemSource() + `
 WHERE i.item_ref = _d.item_ref AND ` + p.baseWhere, args
 }
 
+func (p browseQueryPlan) sqliteItemSource() string {
+	if p.driver != nil && p.driver.memberRefs {
+		return "plugin_items i INDEXED BY sqlite_autoindex_plugin_items_1"
+	}
+	return "plugin_items i"
+}
+
 func (p browseQueryPlan) fullWhereAndArgs() (string, []any) {
+	if p.collectionID > 0 {
+		return p.baseWhere + " AND EXISTS (SELECT 1 FROM plugin_collection_items r WHERE r.collection_id=? AND r.item_ref=i.item_ref AND r.live=1)",
+			append(append([]any(nil), p.baseArgs...), p.collectionID)
+	}
 	if p.driver == nil || p.driver.existsSQL == "" {
 		return p.baseWhere, p.baseArgs
 	}
@@ -315,10 +411,12 @@ func (s *Service) buildBrowsePlan(
 	driveFacetFromSort := shouldDriveFacetFromSortIndex(tally, col, kind, desc, defaultDesc, level, q.Levels, q.AnyLevel, limit)
 
 	var (
-		filterWhere     strings.Builder
-		filterArgs      []any
-		driver          *browseDriver
-		driveFromFields bool
+		filterWhere       strings.Builder
+		filterArgs        []any
+		driver            *browseDriver
+		collectionDriver  *browseDriver
+		driveFromFields   bool
+		collectionClauses []browseFacetClause
 	)
 
 	if err := s.appendBrowseEmptyPlan(ctx, q.LibraryID, &filterWhere, &filterArgs, q.Empty, tally.emptyMatchFirst); err != nil {
@@ -355,6 +453,7 @@ func (s *Service) buildBrowsePlan(
 			if impossible {
 				return browseQueryPlan{empty: true}, nil
 			}
+			collectionClauses = clauses
 
 			driverIdx := -1
 			if parentRef == "" {
@@ -400,7 +499,9 @@ func (s *Service) buildBrowsePlan(
 	if seqSQL == "" && !q.Hidden {
 		seqSQL, seqArgs = q.Policy.PluginRatingCandidateSeqs(viewerID)
 	}
-	if seqSQL != "" && q.seek {
+	if seqSQL != "" && (q.MemberRefs != nil || q.CollectionID > 0) {
+		// The complete policy predicate below evaluates each picked item.
+	} else if seqSQL != "" && q.seek {
 		if driver != nil {
 			filterWhere.WriteString(driver.existsSQL)
 			filterArgs = append(filterArgs, driver.existsArgs...)
@@ -420,10 +521,28 @@ func (s *Service) buildBrowsePlan(
 		}
 	}
 
+	if q.MemberRefs != nil {
+		if len(q.MemberRefs) == 0 {
+			return browseQueryPlan{empty: true}, nil
+		}
+		if driver != nil && driver.existsSQL != "" {
+			filterWhere.WriteString(driver.existsSQL)
+			filterArgs = append(filterArgs, driver.existsArgs...)
+		}
+		query, refs := memberRefSource(isPG, q.MemberRefs)
+		driver = &browseDriver{cteSQL: query, cteArgs: []any{refs}, estCount: len(q.MemberRefs), memberRefs: true}
+	}
+
+	if q.CollectionID > 0 && driver != nil {
+		filterWhere.WriteString(driver.existsSQL)
+		filterArgs = append(filterArgs, driver.existsArgs...)
+		driver = nil
+	}
+
 	// Base filter predicate.
 	var bw strings.Builder
 	baseArgs := []any{int64(q.LibraryID)}
-	if driveFromFields && parentRef == "" && !isPG && kind != "field" && !q.seek {
+	if !isPG && (q.MemberRefs != nil || driveFromFields && parentRef == "" && kind != "field" && !q.seek) {
 		bw.WriteString(`i.library_id + 0 = ?`)
 	} else {
 		bw.WriteString(`i.library_id = ?`)
@@ -490,7 +609,11 @@ func (s *Service) buildBrowsePlan(
 		if lvl := contentrating.EnforceLevelOf(q.MaxContentRating); lvl == contentrating.Unrated {
 			bw.WriteString(` AND 0=1`)
 		} else {
-			bw.WriteString(` AND i.rating_level > 0 AND i.rating_level <= ?`)
+			if q.CollectionID > 0 && kind != "field" && kind != "last_viewed" {
+				bw.WriteString(` AND r.rating_level > 0 AND r.rating_level <= ?`)
+			} else {
+				bw.WriteString(` AND i.rating_level > 0 AND i.rating_level <= ?`)
+			}
 			baseArgs = append(baseArgs, int(lvl))
 		}
 	}
@@ -509,14 +632,18 @@ func (s *Service) buildBrowsePlan(
 		}
 	}
 	if q.Watched != nil {
+		key := fmt.Sprintf("%d + i.seq", core.PluginKeyOffset)
+		if q.CollectionID > 0 {
+			key = "CASE WHEN r.part_key>0 THEN r.part_key ELSE " + key + " END"
+		}
 		switch {
 		case viewerID <= 0 && *q.Watched:
 			bw.WriteString(` AND 0=1`)
 		case viewerID > 0 && *q.Watched:
-			bw.WriteString(fmt.Sprintf(` AND EXISTS (SELECT 1 FROM state_watch w WHERE w.user_id = ? AND w.rating_key = %d + i.seq AND w.view_count > 0)`, core.PluginKeyOffset))
+			bw.WriteString(fmt.Sprintf(` AND EXISTS (SELECT 1 FROM state_watch w WHERE w.user_id = ? AND w.rating_key = %s AND w.view_count > 0)`, key))
 			baseArgs = append(baseArgs, viewerID)
 		case viewerID > 0:
-			bw.WriteString(fmt.Sprintf(` AND NOT EXISTS (SELECT 1 FROM state_watch w WHERE w.user_id = ? AND w.rating_key = %d + i.seq AND w.view_count > 0)`, core.PluginKeyOffset))
+			bw.WriteString(fmt.Sprintf(` AND NOT EXISTS (SELECT 1 FROM state_watch w WHERE w.user_id = ? AND w.rating_key = %s AND w.view_count > 0)`, key))
 			baseArgs = append(baseArgs, viewerID)
 		}
 	}
@@ -524,8 +651,26 @@ func (s *Service) buildBrowsePlan(
 	if err := s.appendVisibilityForViewer(ctx, &bw, &baseArgs, q.LibraryID, q.Policy, q.Hidden, viewerID); err != nil {
 		return browseQueryPlan{}, err
 	}
+	if err := s.appendVisibilityForViewer(ctx, &bw, &baseArgs, q.LibraryID, q.ScopePolicy, false, viewerID); err != nil {
+		return browseQueryPlan{}, err
+	}
 	if err := s.appendVisibilityForViewer(ctx, &bw, &baseArgs, q.LibraryID, q.TabPolicy, false, viewerID); err != nil {
 		return browseQueryPlan{}, err
+	}
+	if q.CollectionID > 0 {
+		required := q.ScopePolicy.PluginRequiredTextFacets()
+		required = append(required, q.TabPolicy.PluginRequiredTextFacets()...)
+		if !q.Hidden {
+			required = append(required, q.Policy.PluginRequiredTextFacets()...)
+		}
+		for _, facet := range required {
+			collectionClauses = append(collectionClauses, browseFacetClause{kind: clauseText, key: facet.Field, vals: facet.Values})
+		}
+		var err error
+		collectionDriver, err = s.collectionFacetDriver(ctx, q, collectionClauses, limit)
+		if err != nil {
+			return browseQueryPlan{}, err
+		}
 	}
 	var matchSort string
 	if len(tally.emptyMatchFirst) > 0 && driver == nil {
@@ -535,11 +680,13 @@ func (s *Service) buildBrowsePlan(
 		}
 	}
 	return browseQueryPlan{
-		matchSort: matchSort,
-		driver:    driver,
-		baseWhere: bw.String(),
-		baseArgs:  baseArgs,
-		viewerID:  viewerID,
+		collectionID: q.CollectionID, libraryID: q.LibraryID, ratingCap: int(contentrating.EnforceLevelOf(q.MaxContentRating)), scoreFloor: int(max(q.TabPolicy.PluginScoreFloor(), q.ScopePolicy.PluginScoreFloor(), q.Policy.PluginScoreFloor())),
+		matchSort:        matchSort,
+		driver:           driver,
+		collectionDriver: collectionDriver,
+		baseWhere:        bw.String(),
+		baseArgs:         baseArgs,
+		viewerID:         viewerID,
 	}, nil
 }
 
@@ -636,7 +783,7 @@ func (s *Service) Browse(ctx context.Context, q BrowseQuery) (BrowsePage, error)
 	pageArgs := append([]any(nil), plan.baseArgs...)
 
 	if hasCursor {
-		where, args := browseKeysetWhere(col, kind, desc, parsedCursor)
+		where, args := q.browseKeyset(col, kind, desc, parsedCursor)
 		pageWhere += where
 		pageArgs = append(pageArgs, args...)
 	}
@@ -711,7 +858,7 @@ func newBrowseCursor(col string, desc bool, ref string, v browseSortValue) brows
 	switch col {
 	case "sort_title":
 		cur.StrVal = v.Str
-	case "added_at", "released", "year", "idx":
+	case "added_at", "released", "year", "idx", "position":
 		cur.IntVal = v.Int
 	case "rating":
 		cur.FloatVal = v.Float
@@ -741,6 +888,19 @@ func browseKeysetWhere(col, kind string, desc bool, cur browseCursor) (string, [
 	}
 	return fmt.Sprintf(` AND (i.%s %s= ? AND (i.%s %s ? OR i.item_ref > ?))`, col, op, col, op),
 		[]any{curVal, curVal, cur.ItemRef}
+}
+
+// browseKeyset applies the cursor to the relation that owns the order.
+func (q BrowseQuery) browseKeyset(col, kind string, desc bool, cursor browseCursor) (string, []any) {
+	where, args := browseKeysetWhere(col, kind, desc, cursor)
+	if q.CollectionID <= 0 {
+		return where, args
+	}
+	op := ">"
+	if desc {
+		op = "<"
+	}
+	return " AND (r." + col + ", r.item_ref) " + op + " (?, ?)", []any{args[0], args[2]}
 }
 
 // browseOrderBy is the ORDER BY of a keyset browse over col: the sort column
@@ -1034,6 +1194,12 @@ func (s *Service) queryPersonTallyCounts(ctx context.Context, libraryID core.Lib
 }
 
 func (s *Service) browseTallyProbe(ctx context.Context, q BrowseQuery, parentRef, level string) (browseTallyInfo, error) {
+	if q.CollectionID > 0 {
+		return s.collectionBrowseTally(ctx, q, parentRef, level)
+	}
+	if q.MemberRefs != nil {
+		return browseTallyInfo{}, nil
+	}
 	if len(q.Empty) > 0 {
 		return s.probeBrowsePresence(ctx, q, parentRef, level)
 	}
@@ -1335,6 +1501,9 @@ func (s *Service) resolveBrowseTotal(
 	if tally.totalExact {
 		return tally.total, true, nil
 	}
+	if q.CollectionID > 0 {
+		return itemCount, false, nil
+	}
 	if singlePage {
 		return itemCount, true, nil
 	}
@@ -1342,7 +1511,7 @@ func (s *Service) resolveBrowseTotal(
 	isPG := store.DialectOf(s.db) == store.Postgres
 	countSQL, countArgs := plan.countSQLAndArgs(isPG)
 
-	cacheable := q.Watched == nil && !strings.Contains(plan.baseWhere, "state_watch")
+	cacheable := q.MemberRefs == nil && q.Watched == nil && !strings.Contains(plan.baseWhere, "state_watch")
 	var (
 		ckey   string
 		gen    uint64

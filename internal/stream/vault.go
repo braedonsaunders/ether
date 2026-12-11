@@ -136,6 +136,7 @@ func (r *release) useTargetSlots(view *release) error {
 	if _, ok := r.doc.EpisodeHint(); ok {
 		r.targetFiles = selected
 	}
+	base = max(base, initialSegmentBase(r.doc))
 	for _, pf := range r.files {
 		if !selected[pf] {
 			pf.segBase = base

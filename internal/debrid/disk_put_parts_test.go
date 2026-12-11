@@ -64,7 +64,7 @@ func TestDiskPutUsesPutParts(t *testing.T) {
 	}
 	blocks := int64(len(h.media.data) / testBlock)
 	read := func() []byte {
-		eng := NewEngine(h.svc, EngineOptions{Inner: &fakeInner{}, Cache: cache, HedgeDelay: -1, BlockSize: testBlock, Logger: h.svc.log})
+		eng := newFixtureEngine(h.svc, EngineOptions{Inner: &fakeInner{}, Cache: cache, HedgeDelay: -1, BlockSize: testBlock, Logger: h.svc.log})
 		defer eng.Close()
 		src, err := eng.Open(context.Background(), rel.ID, pl)
 		if err != nil {
@@ -293,7 +293,7 @@ func TestDiskPutPartsErrorLeavesBlockUnstored(t *testing.T) {
 		t.Fatal(err)
 	}
 	blocks := int64(len(h.media.data) / testBlock)
-	eng := NewEngine(h.svc, EngineOptions{Inner: &fakeInner{}, Cache: cache, HedgeDelay: -1, BlockSize: testBlock, Logger: h.svc.log})
+	eng := newFixtureEngine(h.svc, EngineOptions{Inner: &fakeInner{}, Cache: cache, HedgeDelay: -1, BlockSize: testBlock, Logger: h.svc.log})
 	defer eng.Close()
 	src, err := eng.Open(context.Background(), rel.ID, pl)
 	if err != nil {

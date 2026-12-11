@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/nodewire"
 	"github.com/braedonsaunders/ether/internal/remotetranscode"
 	"sync"
@@ -29,6 +30,7 @@ type PreparedSource struct {
 	Info                        core.MediaInfo
 	HealthVerified              bool
 	ReleaseProtocol             string
+	PlaybackSource              *core.PlaybackSourceDisplay `json:",omitempty"`
 	RequiresRemux               bool
 	WebDAVSize                  int64  `json:",omitempty"`
 	WebDAVETag                  string `json:",omitempty"`
@@ -375,6 +377,7 @@ func (r *Runtime) preparationStatus(ctx context.Context, peer nodewire.Identity,
 // Preserve the source facts used by the shared playback decision policy.
 func (p *PreparedSource) captureDecisionInputs(ps *core.PlaySession) {
 	p.RequiresRemux = ps.RequiresRemux
+	p.PlaybackSource = frontend.PlayingSourceDisplay(ps)
 	if ps.Resolution != nil {
 		p.HealthVerified = ps.Resolution.HealthVerified
 		p.ReleaseProtocol = ps.Resolution.Release.Protocol

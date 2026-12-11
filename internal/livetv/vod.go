@@ -569,8 +569,8 @@ func (v *VODIndexer) MayHaveLocalFile(ctx context.Context, req core.SearchReques
 		return p.MayHaveLocalFile(ctx, req)
 	}
 	_, hasFolders := v.Inner.(core.LocalFileIndexer)
-	_, hasArr := v.Inner.(core.ArrFileIndexer)
-	return hasFolders || hasArr
+	_, hasNative := v.Inner.(core.NativeLocalFileIndexer)
+	return hasFolders || hasNative
 }
 
 func (v *VODIndexer) Search(ctx context.Context, r core.SearchRequest) ([]core.Release, error) {
@@ -715,9 +715,9 @@ func (v *VODIndexer) hasVOD() bool {
 	sources, err := s.xtreamVODSources(s.serviceContext())
 	return err == nil && len(sources) > 0
 }
-func (v *VODIndexer) ArrFileReleases(ctx context.Context, req core.SearchRequest) []core.Release {
-	if inner, ok := v.Inner.(core.ArrFileIndexer); ok {
-		return inner.ArrFileReleases(ctx, req)
+func (v *VODIndexer) NativeLocalFileReleases(ctx context.Context, req core.SearchRequest) []core.Release {
+	if inner, ok := v.Inner.(core.NativeLocalFileIndexer); ok {
+		return inner.NativeLocalFileReleases(ctx, req)
 	}
 	return nil
 }

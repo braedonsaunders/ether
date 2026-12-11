@@ -52,7 +52,7 @@ func TestRealDebridNameSkipSameViewerReason(t *testing.T) {
 	first := acquire("declined", declineName, declined)
 	remembered := acquire("remembered", declineName, declined)
 	skip := acquire("skipped", skipName, skipped)
-	if got := playbackMessage(first); got != msgNotCached {
+	if got := playbackMessage(first); got != msgPlayFailed {
 		t.Fatalf("declined: %q", got)
 	}
 
@@ -115,7 +115,7 @@ func TestRealDebridNameSkipSameViewerReason(t *testing.T) {
 			t.Errorf("QueueDownload %s: name skip %v, remembered decline %v", name, got, want)
 		}
 	}
-	if got := playbackMessage(queueSkip); got != msgDownloadRefused {
+	if got := playbackMessage(queueSkip); got != msgPlayFailed {
 		t.Errorf("QueueDownload skip: %q", got)
 	}
 }

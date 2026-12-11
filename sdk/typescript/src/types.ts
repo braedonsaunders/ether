@@ -31,7 +31,8 @@ export type Capability =
   | "frontend_adapter"
   | "matcher"
   | "poster_badges"
-  | "live_events";
+  | "live_events"
+  | "metadata";
 
 export type LegacyEtherEventName =
   | "playback.started"
@@ -248,7 +249,10 @@ export type SettingFieldKind =
   | "collection"
   | "folder"
   | "url"
-  | "title";
+  | "title"
+  | "textarea"
+  | "color"
+  | "rows";
 
 export interface FieldOption {
   value: string;
@@ -270,6 +274,14 @@ export interface SettingField {
   placeholder?: string;
   /** Search /ether/options/{key}?q=...; selected value persists verbatim. */
   search?: boolean;
+  /** textarea: visible lines (default 6). */
+  lines?: number;
+  /** textarea: monospaced, no spell check (CSS, code). */
+  code?: boolean;
+  /** rows: the fields of each row; the value is an array of objects keyed by column. */
+  columns?: SettingField[];
+  /** rows: the add button's label. */
+  addLabel?: string;
 }
 
 export interface SettingsSchema {
@@ -327,6 +339,18 @@ export type MarkerKind = "intro" | "credits" | "recap" | "preview";
 
 export interface MarkersMeta {
   kinds: MarkerKind[];
+}
+
+export interface MetadataMeta {
+  types: string[];
+  /** Registers this plugin as a full library "Details from" metadata source (`plugin:<pluginId>`). */
+  source?: boolean;
+  /** Supported show episode orders (e.g. `"aired"`, `"dvd"`, `"absolute"`, `"group:*"`). Requires `"show"` in `types`. */
+  episodeOrders?: string[];
+  people?: boolean;
+  images?: boolean;
+  search?: boolean;
+  lists?: boolean;
 }
 
 export interface NotificationMeta {
@@ -441,7 +465,7 @@ export interface CommandMeta {
 export interface Contributes {
   integrations?: {
     key: string;
-    role: "catalog" | "enrichment";
+    role: "catalog" | "enrichment" | "source";
     label: string;
     description: string;
     logo?: string;
@@ -456,6 +480,7 @@ export interface Contributes {
   channels?: ChannelsMeta;
   subtitles?: SubtitlesMeta;
   markers?: MarkersMeta;
+  metadata?: MetadataMeta;
   notification?: NotificationMeta;
   events?: EventsMeta;
   flowActions?: FlowActionMeta[];
@@ -464,6 +489,8 @@ export interface Contributes {
   rankingSteps?: RankingStepMeta[];
   ruleConditions?: RuleConditionMeta[];
   posterBadges?: PosterBadgeSetMeta[];
+  /** Route Ether reads seasonal occasions from (GET, `installedAt` query). */
+  seasons?: { route: string };
   tools?: ToolMeta[];
   pages?: PageMeta[];
   slots?: SlotMeta[];
@@ -1054,6 +1081,8 @@ export interface KindLyrics {
 }
 
 export interface FrontendAdapterMeta {
+  /** Exact credential-less POST subpaths for token or Basic sign-in. */
+  pairingPaths?: string[];
   key: string;
   label: string;
   protocolHint: "opds" | "subsonic" | "custom";
@@ -1069,13 +1098,48 @@ export interface FrontendAdapterMeta {
   icon?: string;
 }
 
+export interface FrontendPairingDevice {
+  deviceId: string;
+  deviceName?: string;
+  client?: string;
+  version?: string;
+}
+
+export interface FrontendPairingStart {
+  code: string;
+  secret: string;
+  expiresAt: string;
+}
+
+export type FrontendPairingPoll =
+  | { status: "pending" | "expired" }
+  | { status: "approved"; token: string };
+
+export interface FrontendPairingGrant {
+  token: string;
+}
+
 export interface SetupStep {
   key: string;
-  label: string;
+  label?: string;
   hint?: string;
   fields: string[];
   test: string;
   required: boolean;
+  title?: string;
+  body?: string;
+  fieldHelp?: Record<string, string>;
+  testLabel?: string;
+  continueLabel?: string;
+  skipLabel?: string;
+  action?: string;
+  actionLabel?: string;
+  waitFor?: boolean;
+  optional?: boolean;
+  grant?: "folders";
+  appToken?: string;
+  link?: string;
+  linkLabel?: string;
 }
 
 export interface SetupMeta {
@@ -1448,8 +1512,16 @@ export interface KindMatchScore {
   reasons?: string[];
 }
 
+/** Setting keys for an HTTPS range source. Ether reads them when opening the source. */
+export interface HTTPBasicAuth {
+  addressSetting: string;
+  usernameSetting: string;
+  passwordSecret: string;
+}
+
 export interface PlayableSource {
-  /** Parallel range reads (1–6, default 1). */
+  httpBasicAuth?: HTTPBasicAuth;
+  /** Parallel range reads (1–6). Defaults to one, or two for authenticated shares. */
   connections?: number;
   path?: string;
   id: string;
@@ -1482,9 +1554,14 @@ export interface PlayableSource {
   keepHeadersOnRedirect?: string[];
   blobRef?: string;
   sha256?: string;
-  /** Hex digests checked against the served bytes (including a release file or container member); size is checked too. */
   sha1?: string;
   crc32?: string;
+  /** Up to 64 SHA-256 values of 64 hex digits. The bytes must match one value, including sha256 if set. */
+  sha256s?: string[];
+  /** Up to 64 SHA-1 values of 40 hex digits. The bytes must match one value, including sha1 if set. */
+  sha1s?: string[];
+  /** Up to 64 IEEE CRC32 values of 8 hex digits. The bytes must match one value, including crc32 if set. */
+  crc32s?: string[];
   maxBytes?: number;
   expiresAt?: number;
   container?: {
@@ -2279,4 +2356,245 @@ export class PluginHttpError extends Error {
     this.code = code;
     this.retryAfterSeconds = retryAfterSeconds;
   }
+}
+
+// --- Metadata provider and library "Details from" source payloads ---
+
+export interface MetadataIDs {
+  tmdb?: number;
+  imdb?: string;
+  tvdb?: number;
+}
+
+export interface MetadataProviderRef {
+  source?: string;
+  id: string;
+  type?: string;
+}
+
+export interface MetadataEpisodeNumber {
+  season: number;
+  episode: number;
+}
+
+export interface MetadataEpisodeOrder {
+  source?: string;
+  kind: string;
+}
+
+export interface MetadataEpisodeOrderOption {
+  kind: string;
+  label?: string;
+}
+
+export interface MetadataPerson {
+  id?: string;
+  tmdb?: number;
+  imdb?: string;
+  name: string;
+  role?: string;
+  thumbPath?: string;
+}
+
+export interface MetadataTitle {
+  id?: string;
+  type: string;
+  ids?: MetadataIDs;
+  title: string;
+  originalTitle?: string;
+  sortTitle?: string;
+  tagline?: string;
+  summary?: string;
+  year?: number;
+  /** ISO date (`"YYYY-MM-DD"`) or RFC 3339 timestamp. */
+  released?: string;
+  lastAirDate?: string;
+  homeReleased?: string;
+  homeReleaseChecked?: boolean;
+  runtimeMinutes?: number;
+  status?: string;
+  genres?: string[];
+  keywords?: string[];
+  alternativeTitles?: string[];
+  remoteTrailerName?: string;
+  remoteTrailerURL?: string;
+  studios?: string[];
+  countries?: string[];
+  language?: string;
+  contentRating?: string;
+  contentRatingSource?: string;
+  contentRatings?: Record<string, string>;
+  adult?: boolean;
+  rating?: number;
+  voteCount?: number;
+  popularity?: number;
+  posterPath?: string;
+  backdropPath?: string;
+  stillPath?: string;
+  logoPath?: string;
+  cast?: MetadataPerson[];
+  directors?: MetadataPerson[];
+  writers?: MetadataPerson[];
+  crew?: MetadataPerson[];
+  collectionId?: number;
+  collectionName?: string;
+  childCount?: number;
+  leafCount?: number;
+}
+
+export interface MetadataHit {
+  ref: MetadataProviderRef;
+  ids?: MetadataIDs;
+  title: string;
+  year?: number;
+  summary?: string;
+  posterPath?: string;
+  released?: string;
+  adult?: boolean;
+}
+
+export interface MetadataSeasonSummary {
+  ref?: MetadataProviderRef;
+  season: number;
+  title?: string;
+  summary?: string;
+  posterPath?: string;
+  airDate?: string;
+  episodeCount: number;
+}
+
+export interface MetadataEpisodeDetail {
+  ref: MetadataProviderRef;
+  ids?: MetadataIDs;
+  aired?: MetadataEpisodeNumber;
+  season: number;
+  episode: number;
+  absolute?: number;
+  airDate?: string;
+  title?: string;
+  summary?: string;
+  stillPath?: string;
+  runtimeMinutes?: number;
+}
+
+export interface MetadataArtworkFile {
+  filePath?: string;
+  file_path?: string;
+  width?: number;
+  height?: number;
+  language?: string;
+  iso_639_1?: string;
+  voteAverage?: number;
+  vote_average?: number;
+}
+
+export interface MetadataArtwork {
+  posters?: MetadataArtworkFile[];
+  backdrops?: MetadataArtworkFile[];
+  logos?: MetadataArtworkFile[];
+  stills?: MetadataArtworkFile[];
+}
+
+export interface MetadataResolveRequest {
+  id: string;
+  type: string;
+  ids?: MetadataIDs;
+  title?: string;
+  year?: number;
+}
+
+export interface MetadataResolveResponse {
+  title: MetadataTitle | null;
+}
+
+export interface MetadataLookupRequest {
+  id: string;
+  type: string;
+  source?: string;
+  refresh?: boolean;
+}
+
+export interface MetadataLookupResponse {
+  title: MetadataTitle | null;
+}
+
+export interface MetadataFindRequest {
+  ids: MetadataIDs;
+  type: string;
+}
+
+export interface MetadataFindResponse {
+  refs: MetadataProviderRef[];
+}
+
+export interface MetadataSearchRequest {
+  title: string;
+  year?: number;
+  type: string;
+  language?: string;
+}
+
+export interface MetadataSearchResponse {
+  hits: MetadataHit[];
+}
+
+export interface MetadataSeasonsRequest {
+  ref: MetadataProviderRef;
+  order: MetadataEpisodeOrder;
+  refresh?: boolean;
+}
+
+export interface MetadataSeasonsResponse {
+  seasons: MetadataSeasonSummary[];
+}
+
+export interface MetadataEpisodesRequest {
+  ref: MetadataProviderRef;
+  order: MetadataEpisodeOrder;
+  season: number;
+  refresh?: boolean;
+}
+
+export interface MetadataEpisodesResponse {
+  episodes: MetadataEpisodeDetail[];
+}
+
+export interface MetadataEpisodeOrdersRequest {
+  ref: MetadataProviderRef;
+}
+
+export interface MetadataEpisodeOrdersResponse {
+  orders: MetadataEpisodeOrderOption[];
+}
+
+export interface MetadataImagesRequest {
+  id: string;
+  type?: string;
+  source?: string;
+}
+
+export interface MetadataImagesResponse {
+  artwork: MetadataArtwork;
+}
+
+export interface MetadataPersonRequest {
+  id: string;
+  type?: string;
+  source?: string;
+}
+
+export interface MetadataPersonResponse {
+  person: MetadataPerson | null;
+}
+
+export type MetadataListKind = "trending" | "popular" | "new";
+
+export interface MetadataListsRequest {
+  kind: MetadataListKind;
+  type: string;
+  page: number;
+}
+
+export interface MetadataListsResponse {
+  hits: MetadataHit[];
 }

@@ -283,10 +283,7 @@ function TraktAccount({ viewerId }: { viewerId: number }) {
 
   return (
     <>
-      <SettingsSection
-        title="Trakt"
-        description={t("Syncs this viewer's watch history, ratings and watchlist with Trakt.")}
-      >
+      <SettingsSection title="Trakt">
         <SettingsRow
           title={t("Connection")}
           description={
@@ -386,12 +383,7 @@ function TraktAccount({ viewerId }: { viewerId: number }) {
         )}
       </SettingsSection>
 
-      <Drawer
-        open={open}
-        onClose={() => setOpen(false)}
-        title={t("Connect Trakt")}
-        description={t("Link this viewer's Trakt account.")}
-      >
+      <Drawer open={open} onClose={() => setOpen(false)} title={t("Connect Trakt")}>
         <div className="space-y-5">
           {starting && !device ? (
             <div className="py-8 text-center">

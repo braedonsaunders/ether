@@ -42,7 +42,23 @@ func TestAssemblyDedupesAcrossRows(t *testing.T) {
 	top := testRow(KindTop10, "top10", items(cat, append(shared, movieKey(0, 4), movieKey(0, 5), movieKey(0, 6))...))
 	because := testRow(KindBecause, "because.1", items(cat, append(shared, movieKey(1, 1), movieKey(1, 2), movieKey(1, 3), movieKey(1, 4), movieKey(1, 5))...))
 	trend := testRow(KindTrending, "trending", items(cat, append(shared, movieKey(2, 1), movieKey(2, 2), movieKey(2, 3), movieKey(2, 4))...))
-	rows := run(emptyModel(top, because, trend), nil)
+	defaultRows := run(emptyModel(top, because, trend), nil)
+	if len(defaultRows) == 0 || defaultRows[0].Kind != KindTrending {
+		t.Fatalf("Trending should lead discovery: %v", kindsOf(defaultRows))
+	}
+	if !slices.ContainsFunc(defaultRows[0].Items, func(item core.Title) bool { return item.Key == shared[0] }) {
+		t.Fatal("Trending lost a shared title with the default repeat setting")
+	}
+
+	page := rpage(core.PageHome)
+	for _, kind := range []string{KindTop10, KindBecause, KindTrending, KindHiddenGems} {
+		row := prow(kind, core.PlacementAuto, 0)
+		row.Look.SkipRepeats = true
+		page.Rows = append(page.Rows, row)
+	}
+	plan := compilePage(page, true, 1, nil)
+	withoutRepeats := func(a *assembly) { a.plan = plan }
+	rows := run(emptyModel(top, because, trend), withoutRepeats)
 	seen := map[core.RatingKey]string{}
 	for _, r := range rows {
 		for _, it := range r.Items {
@@ -55,20 +71,17 @@ func TestAssemblyDedupesAcrossRows(t *testing.T) {
 	if len(rows) != 3 {
 		t.Fatalf("rows = %v", kindsOf(rows))
 	}
-	// The shared titles stay in the highest row.
-	if rows[0].Kind != KindTrending {
-		t.Fatalf("Trending should lead discovery: %v", kindsOf(rows))
-	}
+	// The top chart claims the shared titles before opt-in rows draft.
 	for _, k := range shared {
-		if seen[k] != rows[1].HubID {
-			t.Fatalf("shared title %d in %s, want the top row", k, seen[k])
+		if seen[k] != "home.top10" {
+			t.Fatalf("shared title %d in %s, want home.top10", k, seen[k])
 		}
 	}
 	// A row that dedupe leaves too thin is dropped.
 	thin := testRow(KindHiddenGems, "hiddengems", items(cat, append(shared, movieKey(3, 1))...))
 	thin.minItems = 4
-	rows = run(emptyModel(top, thin), nil)
-	if rowByKind(rows, KindHiddenGems) != nil {
+	rows = run(emptyModel(top, thin), withoutRepeats)
+	if row := rowByKind(rows, KindHiddenGems); row != nil && !row.Hidden {
 		t.Fatalf("thin row kept: %v", kindsOf(rows))
 	}
 }
@@ -408,7 +421,9 @@ func TestLibraryPageFillsWhenPreferredShelfLosesItsTitles(t *testing.T) {
 
 	page := rpage(libPage(1))
 	for _, kind := range append(kinds, KindShowcase) {
-		page.Rows = append(page.Rows, prow(kind, core.PlacementAuto, 0))
+		row := prow(kind, core.PlacementAuto, 0)
+		row.Look.SkipRepeats = true
+		page.Rows = append(page.Rows, row)
 	}
 	plan := compilePage(page, true, 1, nil)
 	hc := hubContext(testNow, core.DeviceWeb)
@@ -423,15 +438,15 @@ func TestLibraryPageFillsWhenPreferredShelfLosesItsTitles(t *testing.T) {
 	}
 }
 
-func TestKeepWholeStillClaimsTitlesForLaterRows(t *testing.T) {
+func TestAllowRepeatsStillClaimsTitlesForLaterRows(t *testing.T) {
 	cat := newFakeCatalog(testNow)
 	shared, extra := movieKey(0, 1), movieKey(0, 2)
 	first := testRow(KindTopRated, "toprated", items(cat, shared))
 	later := testRow(KindTrending, "trending", items(cat, shared, extra))
 	later.minItems = 1
 	fixed := prow(KindTopRated, core.PlacementPinned, 1)
-	fixed.Look.KeepWhole = true
 	page := rpage(core.PageHome, fixed, prow(KindTrending, core.PlacementAuto, 0))
+	page.Rows[1].Look.SkipRepeats = true
 	rows := run(emptyModel(first, later), func(a *assembly) {
 		a.plan = compilePage(page, true, 1, nil)
 	})
@@ -460,6 +475,8 @@ func TestPinnedCollectionsKeepTheirMinimumAfterDeduplication(t *testing.T) {
 	}
 	first, second := makeCollection(firstKind, keys), makeCollection(secondKind, append(slices.Clone(keys), movieKey(0, 4)))
 	page := rpage(core.PageHome, prow(firstKind, core.PlacementPinned, 1), prow(secondKind, core.PlacementPinned, 2))
+	page.Rows[0].Look.SkipRepeats = true
+	page.Rows[1].Look.SkipRepeats = true
 	rows := run(emptyModel(first, second), func(a *assembly) {
 		a.plan = compilePage(page, true, 1, nil)
 	})

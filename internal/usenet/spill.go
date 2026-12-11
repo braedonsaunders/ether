@@ -104,6 +104,9 @@ func (f *Fetcher) route(ctx context.Context, req routeReq, known []string) (pool
 
 func routePools(ctx context.Context, req routeReq, known []string, pools []*pool, balanced bool) ([]*pool, *pool) {
 	prio := req.prio
+	// Providers past their learned retention for this post go behind the
+	// others first; the STAT-trust and miss-hint orderings below are stable.
+	pools, _ = demoteBeyondRetention(postAge(core.PostedAtFrom(ctx)), pools)
 	if req.health {
 		pools = demoteUntrustedStatPools(pools)
 	}

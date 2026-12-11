@@ -652,6 +652,9 @@ func (s *Service) selectRules(ctx context.Context, user int64, key core.RatingKe
 	}
 	server := s.serverLanguage()
 	want := AudioOrder(r.AudioLanguages, server, original, r.PreferOriginal)
+	if info.PreferredAudioLanguage != "" {
+		want = append([]string{info.PreferredAudioLanguage}, want...)
+	}
 	var am *Choice
 	if hasA {
 		am = &a

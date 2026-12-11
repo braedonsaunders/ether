@@ -21,6 +21,10 @@ import (
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
+func isNonCatalogArtworkKey(k core.RatingKey) bool {
+	return k.IsPluginKey() || k.IsLocalPersonalKey()
+}
+
 func init() {
 	store.Register("artwork_metadata", 1, `CREATE TABLE artwork_image_metadata (image_key TEXT PRIMARY KEY, width INTEGER NOT NULL, height INTEGER NOT NULL, blurhash TEXT NOT NULL);
 CREATE TABLE artwork_image_metadata_claims (image_key TEXT PRIMARY KEY, token TEXT NOT NULL, expires_at INTEGER NOT NULL);`)
@@ -177,7 +181,7 @@ func (q *MetadataQueue) Preload(ctx context.Context, items []artworkMetadataLook
 
 	var pluginKeys []core.RatingKey
 	for _, m := range misses {
-		if m.req.Item.IsPluginKey() {
+		if isNonCatalogArtworkKey(m.req.Item) {
 			pluginKeys = append(pluginKeys, m.req.Item)
 		}
 	}
@@ -191,7 +195,7 @@ func (q *MetadataQueue) Preload(ctx context.Context, items []artworkMetadataLook
 
 	var dbMisses []missEntry
 	for _, m := range misses {
-		if m.req.Item.IsPluginKey() {
+		if isNonCatalogArtworkKey(m.req.Item) {
 			if p, known := persistMap[m.req.Item]; known && !p {
 				checkedMisses[m.key] = true
 				continue
@@ -451,7 +455,7 @@ func (q *MetadataQueue) stored(ctx context.Context, req frontend.ArtworkRequest,
 			return m, true
 		}
 	}
-	if req.Item.IsPluginKey() && !q.persistable(ctx, req) {
+	if isNonCatalogArtworkKey(req.Item) && !q.persistable(ctx, req) {
 		return artworkMetadata{}, false
 	}
 	// A free lookup is a cheap join. A locked database must not hold the page.

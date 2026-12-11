@@ -41,7 +41,7 @@ export function FavoritesMirror({ load, save }: Props) {
     <SettingsSection title={t("Favorites in Plex")}>
       <SettingsRow
         title={t("Show my favourites as a playlist in Plex.")}
-        description={t("Your favourites are kept when this is off.")}
+
         control={
           <Switch
             aria-label={t("Show my favourites as a playlist in Plex.")}

@@ -40,7 +40,15 @@ func claimHealthAttempt(ctx context.Context) bool {
 	if core.IsSpeculative(ctx) && int64(speculativeHealthAttempts) < limit {
 		limit = int64(speculativeHealthAttempts)
 	}
-	return budget.Add(1) <= limit
+	for {
+		used := budget.Load()
+		if used >= limit {
+			return false
+		}
+		if budget.CompareAndSwap(used, used+1) {
+			return true
+		}
+	}
 }
 
 // launchValidation runs one candidate check in its own goroutine: a
@@ -50,6 +58,10 @@ func claimHealthAttempt(ctx context.Context) bool {
 // The caller owns workCtx cancellation and joining wg; results buffering is
 // the caller's choice and is unchanged by this extraction.
 func (s *Service) launchValidation(wg *sync.WaitGroup, workCtx context.Context, cand candidate, i int, finalWave bool, results chan<- validation) {
+	if !claimHealthAttempt(workCtx) {
+		results <- validation{index: i, err: errHealthBudget, budgetExhausted: true}
+		return
+	}
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
@@ -57,10 +69,8 @@ func (s *Service) launchValidation(wg *sync.WaitGroup, workCtx context.Context, 
 	}()
 }
 
+// runValidation starts after the caller has reserved a health check for the lead.
 func (s *Service) runValidation(workCtx context.Context, cand candidate, i int, finalWave bool) validation {
-	if !claimHealthAttempt(workCtx) {
-		return validation{index: i, err: errHealthBudget, budgetExhausted: true}
-	}
 	runMemberCtx := func(parent context.Context, m candidate, final bool) validation {
 		budget := checkBudgetFor(parent, m.rel, final)
 		if end, ok := parent.Deadline(); ok && m.rel.OpensOnDemand() && m.keys.addonOrder > 0 && playbackSearch(parent) {
@@ -77,6 +87,13 @@ func (s *Service) runValidation(workCtx context.Context, cand candidate, i int, 
 		// Retire the losing open before publishing its result: a timeout must
 		// not let the next on-demand candidate start beside it.
 		cancel()
+		// A quota refusal did not check the media. Leave the health check slot
+		// available for the next copy or the next release.
+		if errors.Is(mv.err, core.ErrBudgetExhausted) && !mv.healthChecked {
+			if attempts, ok := parent.Value(healthAttemptsKey{}).(*atomic.Int64); ok {
+				attempts.Add(-1)
+			}
+		}
 		return mv
 	}
 
@@ -93,7 +110,7 @@ func (s *Service) runValidation(workCtx context.Context, cand candidate, i int, 
 			if fb.rel.OpensOnDemand() || s.isBadRelease(fb.rel) || s.recentlyFailedRelease(fb.rel) {
 				continue
 			}
-			if leadCID != "" && fb.rel.EffectiveContentID() == leadCID {
+			if sameIndexedNZB(cand.rel, fb.rel) || leadCID != "" && fb.rel.EffectiveContentID() == leadCID {
 				continue
 			}
 			hedgeCandidateIdx = idx
@@ -295,7 +312,8 @@ func (s *Service) fetchPlaybackCandidate(ctx context.Context, rel core.Release) 
 	return s.FetchPlaybackNZB(ctx, rel, fetch)
 }
 
-func (s *Service) validateOne(ctx context.Context, rel core.Release) validation {
+func (s *Service) validateOne(ctx context.Context, rel core.Release) (result validation) {
+	defer func() { rememberVerifiedAlternate(ctx, result) }()
 	defer vault.HoldRelease(s.vault, rel)()
 	pinned := core.IsOwnerPinnedRelease(ctx, rel.ID)
 	if !reserveSpeculativeCheck(ctx) {
@@ -385,21 +403,22 @@ func (s *Service) validateOne(ctx context.Context, rel core.Release) validation 
 		}
 		v.healthy = true
 		if reusedPrepared {
-			if !pinned && protocolOf(rel) == core.ProtocolUsenet && s.usenetVerdicts != nil {
-				urlKey, nzbHash, contentID := s.usenetVerdictKeys(rel, v.nzb)
-				if verdict, ok := s.usenetVerdicts.Lookup(s.now(), urlKey, nzbHash, contentID); ok && !verdict.Available {
-					v.healthy = false
-					v.err = core.ErrArticleMissing
-					return v
-				}
+			if s.usenetVerdictRejected(rel, v.nzb) {
+				v.healthy = false
+				v.err = core.ErrArticleMissing
+				return v
 			}
 			verified := prepared.HealthVerified || s.recentlyVerifiedKeys(ctx, verifyKeys)
-			v.healthChecked = verified
-			v.healthCached = verified
-			if !verified && s.health != nil && protocolOf(rel) == core.ProtocolUsenet && core.PlaybackAudioSearch(ctx) == nil {
-				s.optimisticCheck(rel, v.nzb)
+			// The quicker automatic slate can bypass slow sources only
+			// on a successful health check or an existing verified payload.
+			if verified || ctx.Value(verifyPreparedAutoKey{}) == nil || protocolOf(rel) != core.ProtocolUsenet {
+				v.healthChecked = verified
+				v.healthCached = verified
+				if !verified && s.health != nil && protocolOf(rel) == core.ProtocolUsenet && core.PlaybackAudioSearch(ctx) == nil {
+					s.optimisticCheck(rel, v.nzb)
+				}
+				return v
 			}
-			return v
 		}
 		if s.health != nil {
 			v.healthChecked = true
@@ -468,11 +487,17 @@ type candidateCheck struct {
 	done             chan struct{}
 	cancel           context.CancelFunc
 	result           validation                       // immutable after done closes
+	finished         time.Time                        // when result was set; read only after done closes
 	retrySpeculative func(context.Context) validation // foreground may admit work speculation refused
 	shortLocalProbe  bool
+	startNow         chan struct{} // normal validation can advance a delayed hedge
 }
 
 func (c *candidateCheck) wait(ctx context.Context) validation {
+	select {
+	case c.startNow <- struct{}{}:
+	default:
+	}
 	select {
 	case <-c.done:
 		localProbeExpired := c.shortLocalProbe && ctx.Err() == nil &&
@@ -496,7 +521,7 @@ func (c *candidateCheck) wait(ctx context.Context) validation {
 		// Preserve any already-fetched NZB and healthChecked state so
 		// lastResort can play an inconclusive Usenet check after a timeout,
 		// while reporting ctx.Err() when c.cancel() stopped the check.
-		if res.err == nil || errors.Is(res.err, context.Canceled) {
+		if res.err == nil || errors.Is(res.err, context.Canceled) && !errors.Is(res.err, core.ErrSourceLayoutUnknown) {
 			res.err = ctx.Err()
 		}
 		return res
@@ -520,20 +545,45 @@ type candidateChecks struct {
 }
 
 func (c *candidateChecks) start(ctx context.Context, s *Service, rel core.Release) *candidateCheck {
+	return c.startAfter(ctx, s, rel, 0)
+}
+
+func (c *candidateChecks) startAfter(ctx context.Context, s *Service, rel core.Release, delay time.Duration) *candidateCheck {
 	budget := candidateBudget
 	if rel.GrantedLocalFile() {
 		budget = core.LocalFileProbeTimeout(ctx)
 	} else if !core.IsSpeculative(ctx) && !core.IsBackgroundCheck(ctx) {
 		budget = finalCandidateBudget
 	}
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), budget)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), budget+delay)
 	stop := context.AfterFunc(s.bgCtx, cancel)
 	f := &candidateCheck{
 		started: time.Now(), done: make(chan struct{}), cancel: cancel,
 		shortLocalProbe: rel.GrantedLocalFile() && core.IsBackgroundFileProbe(ctx),
 	}
+	if delay > 0 {
+		f.startNow = make(chan struct{}, 1)
+	}
 	c.all = append(c.all, f)
-	go func() { defer close(f.done); defer cancel(); defer stop(); f.result = s.validateOne(ctx, rel) }()
+	go func() {
+		defer close(f.done)
+		defer cancel()
+		defer stop()
+		if delay > 0 {
+			timer := time.NewTimer(delay)
+			defer timer.Stop()
+			select {
+			case <-ctx.Done():
+				f.result = validation{err: ctx.Err()}
+				f.finished = time.Now()
+				return
+			case <-timer.C:
+			case <-f.startNow:
+			}
+		}
+		f.result = s.validateOne(ctx, rel)
+		f.finished = time.Now()
+	}()
 	return f
 }
 

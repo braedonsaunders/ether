@@ -155,7 +155,7 @@ func (m *Manager) preferVideoCopy(ctx context.Context, s *session, profile core.
 			return errors.New("alternate has hardcoded subtitles")
 		case probedRequiredAudioRejection(profile, s.title, g.res.Release, info, false) != "":
 			return errors.New("alternate lacks profile-required audio")
-		case keepPreferredAudio && !preferredAudio(info):
+		case keepPreferredAudio && !info.StreamListIncomplete && !preferredAudio(info):
 			return errors.New("alternate lacks the primary's preferred audio language")
 		case !m.probedAudioAcceptable(s, profile, info):
 			return errors.New("alternate lacks viewer audio language")

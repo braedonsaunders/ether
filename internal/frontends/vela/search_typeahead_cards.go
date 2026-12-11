@@ -31,7 +31,7 @@ func (i *instance) typeAheadArtwork(r *http.Request, v *frontend.Viewer, token s
 	// signer can reuse their policy facts and still checks artwork policy.
 	ctx := frontend.WithArtworkRows(frontend.WithoutArtworkMetadata(r.Context()))
 	for _, title := range titles {
-		if !title.Key.IsPluginKey() {
+		if !title.Key.IsPluginKey() && !title.Key.IsLocalPersonalKey() {
 			frontend.ArtworkRowsFrom(ctx).Put(title)
 		}
 	}

@@ -151,7 +151,7 @@ func (i *instance) detailChildren(r *http.Request, v *frontend.Viewer, token str
 		return err
 	}
 	items := page.Items
-	if isShow && d.Title.PrimaryChildLevel == "" {
+	if isShow && !key.IsLocalFolderKey() && d.Title.PrimaryChildLevel == "" {
 		items = filterPrimaryBranchItems(d.Title, items)
 	}
 	converted, err := i.titles(r, v, token, items)

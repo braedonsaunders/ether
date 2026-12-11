@@ -156,7 +156,7 @@ func TestCDNRateLimitSkipsProviderForReplacement(t *testing.T) {
 			h := newHarness(t, 1<<20, "torbox", "realdebrid")
 			h.cacheEverywhere(testHash)
 			clock := &testClock{t: time.Now().UTC().Truncate(time.Second)}
-			e := NewEngine(h.svc, EngineOptions{Inner: &fakeInner{}, Cache: newMemCache(), HedgeDelay: -1, BlockSize: testBlock})
+			e := newFixtureEngine(h.svc, EngineOptions{Inner: &fakeInner{}, Cache: newMemCache(), HedgeDelay: -1, BlockSize: testBlock})
 			defer e.Close()
 			e.now = clock.now
 			var calls atomic.Int64

@@ -327,7 +327,9 @@ export function ViewerAccess({ viewer }: { viewer: Viewer }) {
         const next = saved ?? { ...user, ...changes };
         users.setData((list) => (list ?? []).map((u) => (u.id === id ? next : u)));
       }
-      if (rules.dirty && rules.draft) {
+      // `dirty` stays true while an edit is settling, so compare content here:
+      // only a real policy change is written.
+      if (rules.draft && JSON.stringify(rules.draft) !== JSON.stringify(policy.data ?? null)) {
         await apiFetch(`/safety/policies/${id}`, {
           method: "PUT",
           body: JSON.stringify(rules.draft),
@@ -542,7 +544,7 @@ export function ViewerAccess({ viewer }: { viewer: Viewer }) {
             ) : null}
             <SettingsRow
               title={t("Local network only")}
-              description={t("Block playback from outside your home network.")}
+
               control={
                 <Switch
                   aria-label={t("Local network only")}

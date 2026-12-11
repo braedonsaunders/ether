@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/extend"
 	"github.com/braedonsaunders/ether/internal/plugins"
 	"github.com/braedonsaunders/ether/internal/plugins/kit"
 	"github.com/braedonsaunders/ether/internal/plugins/wasm"
@@ -700,7 +701,8 @@ func (s *Studio) RunProject(ctx context.Context, id string, req RunRequest) (Run
 		return RunResponse{}, fmt.Errorf("studio: %s", msg)
 	}
 
-	host := &devHost{s: s, projectID: projID}
+	offline, _ := ctx.Value(offlinePreviewKey{}).(bool)
+	host := &devHost{s: s, projectID: projID, offline: offline}
 	plug, err := s.eng.LoadJS(pluginID, "0.1.0-dev", string(comp.compiledJS), host, wasm.Limits{})
 	if err != nil {
 		return RunResponse{}, err
@@ -1175,12 +1177,21 @@ func (s *Studio) Calls(_ context.Context, id string) ([]plugins.CallRecord, []Va
 }
 
 // devHost implements wasm.Host for a Studio sandboxed dev instance.
+type offlinePreviewKey struct{}
+
 type devHost struct {
+	offline   bool
 	s         *Studio
 	projectID string
 }
 
 func (h *devHost) CallHost(ctx context.Context, name string, raw json.RawMessage) (json.RawMessage, error) {
+	if h.offline {
+		switch name {
+		case "http.fetch", "http.fetchMany", "addon.get", "ai.complete":
+			return nil, wasm.Forbidden(extend.T("Network access is off in this preview.").Source)
+		}
+	}
 	var args []json.RawMessage
 	if len(raw) > 0 && string(raw) != "null" {
 		if err := json.Unmarshal(raw, &args); err != nil {
@@ -1481,6 +1492,14 @@ func (h *devHost) CallHost(ctx context.Context, name string, raw json.RawMessage
 		h.s.mu.Unlock()
 		return json.RawMessage("null"), nil
 
+	case "calendar.active":
+		h.s.mu.Unlock()
+		ok, err := plugins.CalendarActive(raw, time.Now())
+		if err != nil {
+			return nil, &wasm.Fault{Code: "bad_arguments", Message: err.Error()}
+		}
+		return json.Marshal(ok)
+
 	case "notify.owner":
 		text := str(0)
 		recordJournal("notify.owner", text, map[string]any{"text": text})
@@ -1632,8 +1651,10 @@ func (h *devHost) CallHost(ctx context.Context, name string, raw json.RawMessage
 		return plugins.AddonResult(resp)
 
 	case "catalog.search":
+		// Agent previews use the sample catalogue, since live lookups can
+		// refresh data through metadata providers.
 		h.s.mu.Unlock()
-		if h.s.mgr != nil {
+		if !h.offline && h.s.mgr != nil {
 			if out, ok, err := h.s.mgr.PreviewCatalogSearch(ctx, str(0), int(num(1)), int(num(2))); ok {
 				if err != nil {
 					return nil, &wasm.Fault{Code: "unavailable", Message: err.Error()}
@@ -1645,7 +1666,7 @@ func (h *devHost) CallHost(ctx context.Context, name string, raw json.RawMessage
 
 	case "catalog.get":
 		h.s.mu.Unlock()
-		if h.s.mgr != nil {
+		if !h.offline && h.s.mgr != nil {
 			if out, ok, err := h.s.mgr.PreviewCatalogGet(ctx, str(0)); ok {
 				if err != nil {
 					return nil, &wasm.Fault{Code: "unavailable", Message: err.Error()}

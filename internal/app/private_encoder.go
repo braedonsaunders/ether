@@ -22,6 +22,13 @@ func (a *App) buildPrivateEncoder(cfg config.Config) error {
 		return errors.New("private transcode role requires a working encoder")
 	}
 	p.encoder = manager
+	if a.cfg != nil {
+		capacity := p.settings.Capacity
+		a.cfg.Subscribe(func(c config.Config) {
+			manager.UpdateConfig(privateEncoderConfig(c, capacity))
+			manager.SetPauseRetention(c.Server.PausedStreamRetention())
+		})
+	}
 	a.closers = append(a.closers, func() { _ = manager.Close() })
 	return nil
 }

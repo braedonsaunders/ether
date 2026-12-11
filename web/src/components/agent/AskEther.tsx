@@ -38,6 +38,7 @@ import {
   type AgentStatus,
   type AgentThreadSummary,
 } from "./agentApi";
+import { ASK_ETHER_EVENT, type AskEtherDetail } from "./ask";
 import { McpPairingDrawer } from "./McpPairing";
 
 // The panel pulls in the AI SDK stream parser and the markdown renderer, so
@@ -60,6 +61,8 @@ export function AskEther() {
   const [pairingOpen, setPairingOpen] = useState(false);
   const [threads, setThreads] = useState<AgentThreadSummary[] | null>(null);
   const [threadsError, setThreadsError] = useState<unknown>(null);
+  // A question another page asked through askEther(), sent once the panel is up.
+  const [prefill, setPrefill] = useState<string | undefined>(undefined);
 
   const threadIdRef = useRef<string | undefined>(undefined);
   const navigateArmedRef = useRef(false);
@@ -265,6 +268,8 @@ export function AskEther() {
     [refetchMessages],
   );
 
+  const clearPrefill = useCallback(() => setPrefill(undefined), []);
+
   const resetConversation = useCallback(() => {
     navigateArmedRef.current = false;
     setCurrentThread(undefined);
@@ -272,6 +277,18 @@ export function AskEther() {
     setHasOlder(false);
     setPanelEpoch((epoch) => epoch + 1);
   }, [setCurrentThread]);
+
+  useEffect(() => {
+    const onAsk = (event: Event) => {
+      const prompt = (event as CustomEvent<AskEtherDetail>).detail?.prompt?.trim();
+      if (!prompt) return;
+      resetConversation();
+      setPrefill(prompt);
+      setOpen(true);
+    };
+    window.addEventListener(ASK_ETHER_EVENT, onAsk);
+    return () => window.removeEventListener(ASK_ETHER_EVENT, onAsk);
+  }, [resetConversation]);
 
   const clearConversation = useCallback(async () => {
     const id = threadIdRef.current;
@@ -364,7 +381,10 @@ export function AskEther() {
 
       <Drawer
         open={open}
-        onClose={() => setOpen(false)}
+        onClose={() => {
+          setOpen(false);
+          setPrefill(undefined);
+        }}
         size="sm"
         title={
           <span className="inline-flex items-center gap-2">
@@ -432,6 +452,8 @@ export function AskEther() {
                 onSubmitSecretRequest={submitSecret}
                 hasOlderMessages={hasOlder}
                 onLoadOlderMessages={onLoadOlderMessages}
+                prefill={prefill}
+                onPrefilled={clearPrefill}
               />
             </Suspense>
           </div>

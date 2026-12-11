@@ -91,7 +91,10 @@ func (a *App) buildIntegrations(ctx context.Context, cfg config.Config) error {
 			OnDemand: true, Disabled: !cfg.Transcode.SeekPreviews,
 			WaitForPlayback: a.waitForPreviewCapacity,
 			PreviewInput:    a.previewInput,
-			Hardware:        a.transcoder.PreviewHardware,
+			IndexedPreviewInput: func(ctx context.Context, input string, at time.Duration) (string, func(), error) {
+				return a.playback.IndexedPreviewInput(ctx, input, at)
+			},
+			Hardware: a.transcoder.PreviewHardware,
 		})
 		a.transcoder.SetSeekPreviewTap(previews)
 		a.cfg.Subscribe(func(c config.Config) { previews.SetPreviewEnabled(c.Transcode.SeekPreviews) })

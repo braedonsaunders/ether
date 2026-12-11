@@ -85,8 +85,10 @@ func (i *instance) Handler() http.Handler {
 		i.router.ServeHTTP(w, r)
 	})
 }
+func (Frontend) ReservedPaths() []string { return []string{"/m3u"} }
+
 func (*instance) Listeners() []frontend.ListenerSpec {
-	return []frontend.ListenerSpec{{Shared: true, PathPrefix: "/m3u"}}
+	return frontend.SharedListenerSpecs(Frontend{}.ReservedPaths())
 }
 func (*instance) Discovery() []frontend.Announcer { return nil }
 func (*instance) Status(context.Context) frontend.Status {

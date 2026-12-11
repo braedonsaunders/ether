@@ -492,6 +492,14 @@ var settingKinds = map[string]bool{
 	"list": true, "bytes": true, "hidden": true, "multiSelect": true,
 	"orderedList": true, "language": true, "viewer": true,
 	"collection": true, "folder": true, "url": true, "title": true,
+	"textarea": true, "color": true, "rows": true,
+}
+
+// rowColumnKinds are the kinds a rows field's columns may use: one value
+// each, nothing nested and nothing secret (rows are stored as plain JSON).
+var rowColumnKinds = map[string]bool{
+	"text": true, "textarea": true, "number": true, "bool": true,
+	"select": true, "color": true, "url": true, "viewer": true, "language": true,
 }
 
 // LintSettingsSchema validates a resolved settings schema document
@@ -513,6 +521,26 @@ func lintSettingsNode(node any, path string, add func(string, string)) {
 				add(path+".kind", "the json field kind is not allowed in plugin settings")
 			} else if !settingKinds[k] {
 				add(path+".kind", "unknown field kind "+strconv.Quote(k))
+			}
+			if k == "rows" {
+				cols, _ := n["columns"].([]any)
+				if len(cols) == 0 {
+					add(path+".columns", "a rows field needs at least one column")
+				}
+				for i, c := range cols {
+					col, ok := c.(map[string]any)
+					if !ok {
+						add(fmt.Sprintf("%s.columns[%d]", path, i), "must be a field object")
+						continue
+					}
+					if _, hasKey := firstString(col, "key", "name", "id", "field"); !hasKey {
+						add(fmt.Sprintf("%s.columns[%d].key", path, i), "is required")
+					}
+					ck, _ := col["kind"].(string)
+					if !rowColumnKinds[ck] {
+						add(fmt.Sprintf("%s.columns[%d].kind", path, i), "a rows column cannot use the "+strconv.Quote(ck)+" kind")
+					}
+				}
 			}
 		}
 		if label, ok := n["label"].(string); ok && !strings.HasPrefix(label, "$t:") {
@@ -704,9 +732,35 @@ func validateContributes(m Manifest, add func(string, string)) {
 		if c.Metadata == nil || len(c.Metadata.Types) == 0 {
 			add("ether.contributes.metadata.types", "is required for metadata")
 		} else {
+			hasShow := false
 			for _, typ := range c.Metadata.Types {
 				if typ != "movie" && typ != "show" {
 					add("ether.contributes.metadata.types", "must contain movie or show")
+				}
+				if typ == "show" {
+					hasShow = true
+				}
+			}
+			if !c.Metadata.Source {
+				if len(c.Metadata.EpisodeOrders) > 0 || c.Metadata.People || c.Metadata.Images || c.Metadata.Search || c.Metadata.Lists {
+					add("ether.contributes.metadata.source", "must be true when metadata source options are declared")
+				}
+			} else {
+				if e.Stremio {
+					add("ether.contributes.metadata.source", "Stremio add-ons cannot declare a full metadata source")
+				}
+				if len(c.Metadata.EpisodeOrders) > 0 && !hasShow {
+					add("ether.contributes.metadata.episodeOrders", "requires show in metadata.types")
+				}
+				seenOrder := map[string]bool{}
+				for i, ord := range c.Metadata.EpisodeOrders {
+					field := fmt.Sprintf("ether.contributes.metadata.episodeOrders[%d]", i)
+					if ord != "group:*" && !keyRe.MatchString(ord) {
+						add(field, "must be a simple key such as aired, dvd, absolute or group:*")
+					} else if seenOrder[ord] {
+						add(field, "is listed twice")
+					}
+					seenOrder[ord] = true
 				}
 			}
 		}
@@ -924,6 +978,14 @@ func validateContributes(m Manifest, add func(string, string)) {
 			add(base+".key", "must be a simple key")
 		}
 		label(base+".label", rc.Label, 40)
+	}
+	if c.Seasons != nil {
+		if !m.HasCapability(CapUI) {
+			add("ether.capabilities", "ui is required for seasons")
+		}
+		if !strings.HasPrefix(c.Seasons.Route, "/") || len(c.Seasons.Route) > 200 || strings.ContainsAny(c.Seasons.Route, "?# ") {
+			add("ether.contributes.seasons.route", "must be a plugin path starting with /")
+		}
 	}
 	if m.HasCapability(CapPosterBadges) && len(c.PosterBadges) == 0 {
 		add("ether.contributes.posterBadges", "is required for poster_badges")

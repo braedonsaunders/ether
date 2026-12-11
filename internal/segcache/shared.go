@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -484,6 +485,35 @@ func (s *sharedCache) releaseBytes(id string) int64 {
 	var n int64
 	s.log(s.db.QueryRowContext(ctx, `SELECT COALESCE((SELECT bytes FROM segcache_releases WHERE release_id=?),0)`, id).Scan(&n))
 	return n
+}
+
+func (s *sharedCache) releaseCacheStates(ctx context.Context, ids []string) map[string]core.ReleaseCacheState {
+	args := make([]any, len(ids))
+	for i, id := range ids {
+		args[i] = id
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT release_id,bytes,size,played FROM segcache_releases WHERE release_id IN (`+strings.Repeat("?,", len(ids)-1)+"?)", args...)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	out := make(map[string]core.ReleaseCacheState, len(ids))
+	for rows.Next() {
+		var id string
+		var played int64
+		var state core.ReleaseCacheState
+		if err := rows.Scan(&id, &state.Bytes, &state.Size, &played); err != nil {
+			return nil
+		}
+		if played > 0 {
+			state.LastPlayed = time.Unix(played, 0)
+		}
+		out[id] = state
+	}
+	if rows.Err() != nil {
+		return nil
+	}
+	return out
 }
 
 type sharedProvenance struct {

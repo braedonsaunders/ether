@@ -54,13 +54,7 @@ export function LanguageModelSettings({
   return (
     <>
       <div id="language-model">
-        <SettingsSection
-          title={undefined}
-          description={t(
-            "Powers “Describe it” in Collection Studio, themed Home rows, and the language features below.",
-          )}
-          footer={footer}
-        >
+        <SettingsSection title={undefined} footer={footer}>
           <SettingsRow
             title={t("Provider")}
             description={
@@ -182,9 +176,6 @@ export function LanguageModelSettings({
             <SettingsRow
               stacked
               title={<label htmlFor="speech-base-url">{t("Speech-to-text endpoint")}</label>}
-              description={t(
-                "The server Ether calls only after a viewer picks this kind of subtitle.",
-              )}
             >
               <Input
                 id="speech-base-url"
@@ -226,5 +217,18 @@ export function LanguageModelSettings({
         </SettingsSection>
       </div>
     </>
+  );
+}
+
+/** A saved language model can translate and answer search. */
+export function languageModelReady(section: Record<string, unknown> | undefined): boolean {
+  if (section?.enabled !== true) return false;
+  if (section.builtIn === true) return true;
+  if (typeof section.model !== "string" || !section.model.trim()) return false;
+  return (
+    (typeof section.baseUrl === "string" && Boolean(section.baseUrl.trim())) ||
+    (typeof section.provider === "string" &&
+      section.provider !== "" &&
+      section.provider !== "custom")
   );
 }

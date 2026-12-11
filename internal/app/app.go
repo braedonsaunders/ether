@@ -50,6 +50,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/liveevents"
 	"github.com/braedonsaunders/ether/internal/livetv"
 	"github.com/braedonsaunders/ether/internal/llm"
+	"github.com/braedonsaunders/ether/internal/localmedia"
 	"github.com/braedonsaunders/ether/internal/logredact"
 	"github.com/braedonsaunders/ether/internal/loudness"
 	"github.com/braedonsaunders/ether/internal/markers"
@@ -153,6 +154,9 @@ type Options struct {
 	fixtureNow func() time.Time
 	// fixtureDisablePluginScheduler keeps periodic plugin work out of response fixtures.
 	fixtureDisablePluginScheduler bool
+	// fixtureDisablePluginWriteChunkBudget lets catalogue fixture writes use
+	// the test context without the bulk writer's per-transaction timer.
+	fixtureDisablePluginWriteChunkBudget bool
 	// fixtureStartupSubtitleWait overrides the broker's foreground wait in tests.
 	fixtureStartupSubtitleWait time.Duration
 	// FlowActions optionally injects a Flows action registry; nil creates an
@@ -206,7 +210,6 @@ type App struct {
 	arrDownloads   *arrdownload.Service
 	arrSweeps      map[string]*arrCataloguePass // guarded by arrMu
 	arrEvents      chan queuedArrEvent
-	arrFileChecks  arrFileChecks
 	catalogueWake  chan struct{}
 	prowlarrMu     sync.Mutex
 	apiKeysMu      sync.Mutex
@@ -249,14 +252,18 @@ type App struct {
 	// (heartbeated; see rolling.go).
 	draining atomic.Bool
 
-	tmdb              *tmdb.Client
-	tvmaze            tvmazeVerification
-	libraries         *libraries.Service
-	manualFileBrowser manualFileBrowser
-	libProfiles       *libraryProfiles
-	catalog           *catalog.Catalog
-	catalogJobs       context.Context
-	metadataSources   *core.MetadataSources
+	tmdb                 *tmdb.Client
+	tvmaze               tvmazeVerification
+	libraries            *libraries.Service
+	localMedia           *localmedia.Service
+	localFilesRunner     *localmedia.Runner
+	localRootMu          sync.Mutex
+	arrFileMigrationDone atomic.Bool
+	manualFileBrowser    manualFileBrowser
+	libProfiles          *libraryProfiles
+	catalog              *catalog.Catalog
+	catalogJobs          context.Context
+	metadataSources      *core.MetadataSources
 
 	catalogStatusSnapshot atomic.Pointer[catalog.Stats]
 	// titleRefresh serves app "Refresh metadata" requests (title_refresh.go).
@@ -405,6 +412,7 @@ type App struct {
 	adminRoles         *admins.Store
 	auditlogOnce       sync.Once
 	auditlog           *auditlog.Store
+	problemsRT         problemsRuntime
 	systemEvents       *systemEventHooks
 	flowsRT            *flowsRuntime
 	liveEvents         *liveevents.Hub
@@ -682,6 +690,17 @@ func New(ctx context.Context, opts Options) (_ *App, err error) {
 		if a.pluginsRT == nil || a.pluginsRT.pluginitems == nil {
 			return nil, fmt.Errorf("plugin items unavailable")
 		}
+		lib, err := a.libraries.Get(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		if lib.Source == core.LibraryCollection && lib.IsPluginBacked() {
+			kind, err := a.pluginsRT.pluginitems.GetKind(ctx, lib.PluginID, lib.KindKey)
+			if err != nil {
+				return nil, err
+			}
+			id = kind.LibraryID
+		}
 		return a.pluginsRT.pluginitems.CompilePolicy(ctx, id, specs, fallback)
 	}}); err != nil {
 		a.Close()
@@ -925,6 +944,11 @@ func (a *App) Config() *config.Store { return a.cfg }
 
 // Run serves until ctx is cancelled.
 func (a *App) Run(ctx context.Context) error {
+	ctx, done, admitted := a.background.Enter(ctx)
+	if !admitted {
+		return context.Canceled
+	}
+	defer done()
 	runStart := time.Now()
 	ctx = store.WithWorkProgress(ctx, a.upgradeProgress)
 	if a.deployment != nil && !a.cfg.Get().Server.NodeRoles.FullServer() {
@@ -1033,6 +1057,7 @@ func (a *App) Run(ctx context.Context) error {
 	background.start(func() { a.catalog.FinishStartup(ctx) })
 	background.start(func() { a.playback.FinishStartup(ctx) })
 	background.start(func() { a.importLegacyMediaFiles(ctx) })
+	background.start(func() { a.startLocalFiles(ctx) })
 
 	background.start(func() { a.runNodeControl(ctx) })
 	background.start(func() { a.refreshHomeNetworks(ctx) })
@@ -1154,8 +1179,12 @@ func (a *App) Run(ctx context.Context) error {
 			if err := probe(ctx); err != nil {
 				return err
 			}
-			if err := a.notifications.Heartbeat(ctx); err != nil && ctx.Err() == nil {
+			err := a.notifications.Heartbeat(ctx)
+			if err != nil && ctx.Err() == nil {
 				a.log.Warn("external uptime heartbeat failed")
+			}
+			if ctx.Err() == nil {
+				a.observeHeartbeat(ctx, err)
 			}
 			return nil
 		}
@@ -1308,7 +1337,7 @@ func (a *App) housekeeping(ctx context.Context) {
 // Close releases every component in reverse order of construction.
 func (a *App) Close() {
 	a.closeOnce.Do(func() {
-		a.background.close()
+		a.background.Close()
 		if a.streamRT != nil {
 			a.streamRT.closeDashboard()
 		}

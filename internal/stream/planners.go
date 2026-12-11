@@ -165,7 +165,7 @@ func chooseNonVideoMember(members []archive.Member, hint nzb.NonVideoHint) (*arc
 			return nil, fmt.Errorf("%w: track hint (disc=%d number=%d title=%q) matched multiple archive members: %w", ErrNoPlayableFile, hint.Track.Disc, hint.Track.Number, hint.Track.Title, core.ErrWrongContent)
 		}
 		if !ok {
-			return nil, fmt.Errorf("%w: archive holds no track matching (disc=%d number=%d title=%q): %w", ErrNoPlayableFile, hint.Track.Disc, hint.Track.Number, hint.Track.Title, core.ErrWrongContent)
+			return nil, fmt.Errorf("%w: archive holds no track matching (disc=%d number=%d title=%q): %w", ErrNoPlayableFile, hint.Track.Disc, hint.Track.Number, hint.Track.Title, core.ErrTrackNotInRelease)
 		}
 		if nonDirs[idx].Size <= 0 {
 			return nil, fmt.Errorf("%w: archive member %q is empty", ErrNoPlayableFile, nonDirs[idx].Name)

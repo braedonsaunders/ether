@@ -570,7 +570,7 @@ export function RuleEditor({
                 {positionOptions.length ? (
                   <SettingsRow
                     title={t("Position")}
-                    description={t("Rules are checked from the top.")}
+
                     control={
                       <div className="w-72 max-w-full">
                         <SearchSelect

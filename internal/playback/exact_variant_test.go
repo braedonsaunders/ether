@@ -138,9 +138,9 @@ func TestExplicitVelaVersionWinsOverStoredRelease(t *testing.T) {
 		plan.SelectedVersionID != issued["picked"] || plan.PlayingVersionID != issued["picked"] {
 		t.Fatalf("Vela playback = %d %s", out.Code, out.Body.String())
 	}
-	playing, _, err := broker.PlayingRelease(ctx, frontend.SessionAccess{Viewer: owner, Device: scope.Device, Protocol: "vela"}, plan.SessionID)
-	if err != nil || playing.ID != "picked" {
-		t.Fatalf("active source = %q, err=%v", playing.ID, err)
+	playing, err := broker.PlayingRelease(ctx, frontend.SessionAccess{Viewer: owner, Device: scope.Device, Protocol: "vela"}, plan.SessionID)
+	if err != nil || playing.Release.ID != "picked" {
+		t.Fatalf("active source = %q, err=%v", playing.Release.ID, err)
 	}
 }
 

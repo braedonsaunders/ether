@@ -28,10 +28,18 @@ type Overlay struct {
 	AudienceRating      float64   `json:"audienceRating,omitempty"`
 	RatingImage         string    `json:"ratingImage,omitempty"`
 	AudienceRatingImage string    `json:"audienceRatingImage,omitempty"`
+	Ratings             []Rating  `json:"ratings,omitempty"`
 	Genres              []string  `json:"genres,omitempty"`
 	Cast                []Person  `json:"cast,omitempty"`
 	Directors           []Person  `json:"directors,omitempty"`
 	Writers             []Person  `json:"writers,omitempty"`
+}
+
+// Rating is a provider score on Plex's 0–10 scale.
+type Rating struct {
+	Image string  `json:"image"`
+	Type  string  `json:"type"`
+	Value float64 `json:"value"`
 }
 
 // Person is a Plex Role/Director/Writer tag.
@@ -54,7 +62,7 @@ func (o Overlay) Empty() bool {
 		o.Summary == "" && o.Tagline == "" && o.Studio == "" &&
 		o.ThumbURL == "" && o.ArtURL == "" && o.Rating == 0 && o.AudienceRating == 0 &&
 		o.RatingImage == "" && o.AudienceRatingImage == "" &&
-		len(o.Genres) == 0 && len(o.Cast) == 0 && len(o.Directors) == 0 && len(o.Writers) == 0
+		len(o.Ratings) == 0 && len(o.Genres) == 0 && len(o.Cast) == 0 && len(o.Directors) == 0 && len(o.Writers) == 0
 }
 
 // Stale reports that the row should be refreshed in the background.

@@ -39,7 +39,11 @@ type Indexer struct {
 	flights flight.Group[string, []byte]
 	// usenetReady reports whether a Usenet provider is enabled; nil means
 	// unknown (no debrid-only source check).
-	usenetReady           func() bool
+	usenetReady func() bool
+	// pluginSources reports whether an enabled plugin source can answer
+	// searches. It only keeps MissingSources from calling such a setup
+	// empty: plugin sources do not make a Usenet release playable.
+	pluginSources         func() bool
 	packNamer             PackNamer
 	checkUsenetDescriptor func(core.Release, []byte) error
 }
@@ -64,6 +68,11 @@ func (x *Indexer) SetUsenetDescriptorCheck(check func(core.Release, []byte) erro
 
 func (x *Indexer) SetUsenetReady(fn func() bool) { x.usenetReady = fn }
 
+// SetPluginSources wires the "is a plugin source enabled" check used by
+// MissingSources. It does not count as a Usenet provider: a Usenet release
+// still needs one to play.
+func (x *Indexer) SetPluginSources(fn func() bool) { x.pluginSources = fn }
+
 // sourceInventory is what MissingSources needs from the inner indexer
 // (implemented by *newznab.Manager).
 type sourceInventory interface {
@@ -74,9 +83,9 @@ type sourceInventory interface {
 // MissingSources reports core.ErrNoSources when no indexer is enabled, and
 // core.ErrNoTorrentSources when debrid is the only way to play (no Usenet
 // provider) but no enabled indexer returns torrents.
-func (x *Indexer) ArrFileReleases(ctx context.Context, req core.SearchRequest) []core.Release {
-	if inner, ok := x.inner.(core.ArrFileIndexer); ok {
-		return inner.ArrFileReleases(ctx, req)
+func (x *Indexer) NativeLocalFileReleases(ctx context.Context, req core.SearchRequest) []core.Release {
+	if inner, ok := x.inner.(core.NativeLocalFileIndexer); ok {
+		return inner.NativeLocalFileReleases(ctx, req)
 	}
 	return nil
 }
@@ -92,6 +101,9 @@ func (x *Indexer) MissingSources() error {
 	direct := false
 	if sources, ok := x.inner.(interface{ HasDirectSources() bool }); ok {
 		direct = sources.HasDirectSources()
+	}
+	if !direct && x.pluginSources != nil {
+		direct = x.pluginSources()
 	}
 	if !direct && x.usenetReady != nil && !x.usenetReady() && x.svc != nil && x.svc.Enabled() && !inv.HasTorrentIndexer() {
 		return core.ErrNoTorrentSources
@@ -143,8 +155,8 @@ func (x *Indexer) MayHaveLocalFile(ctx context.Context, req core.SearchRequest) 
 		return p.MayHaveLocalFile(ctx, req)
 	}
 	_, hasFolders := x.inner.(core.LocalFileIndexer)
-	_, hasArr := x.inner.(core.ArrFileIndexer)
-	return hasFolders || hasArr
+	_, hasNative := x.inner.(core.NativeLocalFileIndexer)
+	return hasFolders || hasNative
 }
 
 func (x *Indexer) Search(ctx context.Context, req core.SearchRequest) ([]core.Release, error) {
@@ -295,6 +307,7 @@ func (x *Indexer) warmAccountLists(ctx context.Context, req core.SearchRequest) 
 func (x *Indexer) SearchWith(ctx context.Context, req core.SearchRequest, arrived func([]core.Release)) ([]core.Release, error) {
 	started := time.Now()
 	ctx, gather, owner := core.WithSearchGather(ctx)
+	ctx, requests := core.WithSourceRequests(ctx)
 	purpose, cacheOnly := core.IndexerPurpose(ctx), core.IndexerSearchCacheOnly(ctx, req.Fresh)
 	x.warmAccountLists(ctx, req)
 	var early *earlyChecks
@@ -340,7 +353,7 @@ func (x *Indexer) SearchWith(ctx context.Context, req core.SearchRequest, arrive
 	defer func() {
 		x.svc.log.Info("source search completed", "purpose", purpose, "cacheOnly", cacheOnly, "indexers", searchDuration,
 			"cacheDiscovery", cacheDuration, "torrentHashes", hashCount,
-			"results", len(results), "took", time.Since(started), "success", err == nil)
+			"results", len(results), "source_joined", requests.Joined(), "source_reused", requests.Reused(), "source_own", requests.Own(), "took", time.Since(started), "success", err == nil)
 	}()
 	if err != nil {
 		return results, err
@@ -827,8 +840,19 @@ func (x *Indexer) fetchTorrentOnce(ctx context.Context, r core.Release) (data []
 			return nil, fmt.Errorf("debrid: torrent %q has no info hash: %w", r.Name, core.ErrReleaseRejected)
 		}
 		phase := time.Now()
-		resolved, err := tr.ResolveTorrent(ctx, r)
+		descriptorCtx := ctx
+		cancel := func() {}
+		quick := quickTorrentDescriptors(ctx)
+		if quick {
+			descriptorCtx, cancel = context.WithTimeout(ctx, quickTorrentDescriptorBudget)
+		}
+		resolved, err := tr.ResolveTorrent(descriptorCtx, r)
+		deferred := quick && err != nil && ctx.Err() == nil && descriptorCtx.Err() == context.DeadlineExceeded
+		cancel()
 		descriptor = time.Since(phase)
+		if deferred {
+			return nil, errors.Join(ErrTorrentDescriptorDeferred, err)
+		}
 		if err != nil {
 			return nil, err
 		}

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/logredact"
@@ -29,6 +30,10 @@ func (p *PlaybackSessionFailedPayload) SetPlaybackFailureReason(err error, title
 	var providerLimit *core.ProviderConnectionCapError
 	var audio *core.RequiredAudioLanguageError
 	var indexers *core.IndexersPausedError
+	var throttled *core.DebridThrottleError
+	var profile *core.NoProfileReleaseError
+	var ownerReason interface{ PlaybackOwnerReason() string }
+	indexerBudget := core.IndexerBudgetDetail(err)
 	p.ReasonCode, p.Reason = "playback_failed", cmp.Or(p.Error, "playback stopped unexpectedly")
 	switch {
 	case errors.As(err, &pin):
@@ -76,8 +81,34 @@ func (p *PlaybackSessionFailedPayload) SetPlaybackFailureReason(err error, title
 		p.ReasonCode, p.Reason = "video_conversion_off", "this device needs video conversion, which is turned off"
 	case errors.As(err, &audio):
 		p.ReasonCode, p.Reason = "required_audio_missing", logredact.Source(audio.Error())
+	case errors.Is(err, core.ErrTrackNotInRelease):
+		p.ReasonCode, p.Reason = "track_not_in_release", core.TrackNotInReleaseMessage
+	case errors.Is(err, core.ErrKindCandidatesRejected):
+		p.ReasonCode, p.Reason = "no_matching_version", "None of the versions matched this title"
+		if errors.As(err, &ownerReason) {
+			p.Reason = cmp.Or(ownerReason.PlaybackOwnerReason(), p.Reason)
+		}
+	case errors.As(err, &throttled):
+		p.ReasonCode, p.Reason = "download_service_busy", "Download service asked Ether to slow down"
+		if name := core.IndexerDisplayLabel(throttled.Provider); name != "" {
+			p.Reason = name + " asked Ether to slow down"
+		}
+	case indexerBudget != "":
+		p.ReasonCode = "indexer_budget_exhausted"
+		p.Reason = indexerBudget
+	case errors.Is(err, core.ErrBudgetExhausted):
+		p.ReasonCode, p.Reason = "source_budget_exhausted", "A source reached its limit"
 	case errors.As(err, &indexers):
-		p.ReasonCode, p.Reason = "search_paused", "release search is paused"
+		p.ReasonCode, p.Reason = "search_paused", "Indexer searches paused after repeated timeouts"
+		var names []string
+		for _, name := range indexers.Names {
+			if name = core.IndexerDisplayLabel(name); name != "" {
+				names = append(names, name)
+			}
+		}
+		if len(names) > 0 {
+			p.Reason = strings.Join(names, ", ") + " paused after repeated timeouts"
+		}
 	case errors.Is(err, core.ErrArchiveUnstreamable):
 		p.ReasonCode, p.Reason = "unsupported_archive", "the release uses an archive format Ether can't play"
 	case errors.Is(err, core.ErrArticleMissing):
@@ -88,8 +119,26 @@ func (p *PlaybackSessionFailedPayload) SetPlaybackFailureReason(err error, title
 		p.ReasonCode, p.Reason = "provider_sign_in_failed", "the download provider rejected the server's sign-in"
 	case errors.Is(err, context.DeadlineExceeded):
 		p.ReasonCode, p.Reason = "timeout", "the source took too long to respond"
+	case errors.Is(err, core.ErrNoSources), errors.Is(err, core.ErrNoTorrentSources):
+		p.ReasonCode, p.Reason = "no_sources", "No sources are set up to search for this title"
+	case errors.Is(err, core.ErrDownloadPaused):
+		p.ReasonCode, p.Reason = "downloads_paused", "Downloads paused after the download service refused requests"
+	case errors.Is(err, core.ErrDownloadLimit):
+		p.ReasonCode, p.Reason = "download_limit", "The download service has no room for another download"
+	case errors.Is(err, core.ErrDownloadRefused):
+		p.ReasonCode, p.Reason = "download_refused", "The download service refused to start the download"
+	case errors.Is(err, core.ErrNotCached):
+		p.ReasonCode, p.Reason = "copy_not_ready", "The download service has no copy ready to play"
 	case errors.Is(err, core.ErrSourceUnavailable):
 		p.ReasonCode, p.Reason = "source_unavailable", "the media source is temporarily unavailable"
+		if errors.As(err, &ownerReason) {
+			p.Reason = cmp.Or(ownerReason.PlaybackOwnerReason(), p.Reason)
+		}
+	case errors.Is(err, core.ErrReleaseIdentity):
+		p.ReasonCode, p.Reason = "release_identity_rejected", "the selected version does not match this title"
+	case errors.As(err, &profile):
+		p.QualityProfile = profile.Profile
+		p.ReasonCode, p.Reason = "release_unavailable", logredact.Source(profile.Error())
 	case errors.Is(err, core.ErrNotAvailable):
 		p.ReasonCode, p.Reason = "no_release", "no release found yet"
 		if p.Error != "" && p.Error != core.ErrNotAvailable.Error() {
@@ -101,11 +150,14 @@ func (p *PlaybackSessionFailedPayload) SetPlaybackFailureReason(err error, title
 }
 
 // PublishPlaybackAttemptFailure reports failures that occur before a session exists.
-func (b *Bus) PublishPlaybackAttemptFailure(ctx context.Context, stage string, user *core.User, key core.RatingKey, title *core.Title, caps core.ClientCaps, err error, detail string) {
+func (b *Bus) PublishPlaybackAttemptFailure(ctx context.Context, stage string, user *core.User, key core.RatingKey, title *core.Title, caps core.ClientCaps, err error, detail string, requested time.Time) {
 	if b == nil || user == nil || !ReportablePlaybackFailure(ctx, caps, err) {
 		return
 	}
 	p := PlaybackSessionFailedPayload{Stage: stage, Error: strings.TrimSpace(logredact.Source(detail))}
+	if !requested.IsZero() {
+		p.RequestedAtMS = requested.UnixMilli()
+	}
 	p.Viewer = PlaybackViewerContext{ID: user.ID, Username: user.Username, DisplayName: user.Title}
 	p.Client = PlaybackClientContext{
 		ID: caps.ClientID, Name: cmp.Or(caps.DeviceName, caps.Device), Product: caps.Product,

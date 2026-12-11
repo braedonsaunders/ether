@@ -4,7 +4,6 @@ import {
   Bot,
   FileCode2,
   FileJson,
-  FolderOpen,
   LayoutTemplate,
   ListOrdered,
   PanelLeftClose,
@@ -35,12 +34,6 @@ const STARTERS: { id: string; icon: LucideIcon; title: () => string; about: () =
     icon: LayoutTemplate,
     title: () => t("Home rows"),
     about: () => t("A list of titles for Collections and Home rows."),
-  },
-  {
-    id: "local_files",
-    icon: FolderOpen,
-    title: () => t("Local files"),
-    about: () => t("Files from folders you pick, attached to catalogue titles."),
   },
   {
     id: "notification",

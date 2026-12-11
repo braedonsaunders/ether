@@ -100,7 +100,14 @@ func schemaType(typ reflect.Type) map[string]any {
 			props["path"] = map[string]any{"type": "string", "pattern": "^/", "maxLength": 256}
 			props["maxBytes"] = map[string]any{"type": "integer", "minimum": 1, "maximum": 536870912}
 			return map[string]any{"type": "object", "properties": props, "required": []string{"path", "maxBytes"}, "additionalProperties": false}
+		case reflect.TypeFor[plugins.MetadataMeta]():
+			props["types"] = map[string]any{"type": "array", "minItems": 1, "items": map[string]any{"enum": []string{"movie", "show"}}}
 		case reflect.TypeFor[plugins.FrontendAdapterMeta]():
+			if paths, ok := props["pairingPaths"].(map[string]any); ok {
+				paths["description"] = "Exact adapter subpaths accepting credential-less POSTs for pairing on token or Basic adapters."
+				paths["maxItems"] = 16
+				paths["uniqueItems"] = true
+			}
 			if up, ok := props["uploadPaths"].(map[string]any); ok {
 				up["description"] = "Adapter subpath globs that accept uploads streamed to disk. The smallest matching maxBytes applies to the entire wire body."
 				up["maxItems"] = 16
@@ -182,12 +189,13 @@ func TestPublishedManifestSchema(t *testing.T) {
 	adapter := schemaType(reflect.TypeFor[plugins.FrontendAdapterMeta]())
 	liveFeed := schemaType(reflect.TypeFor[plugins.LiveFeedMeta]())
 	screen := schemaType(reflect.TypeFor[plugins.ScreenMeta]())
+	wantMetadata := schemaType(reflect.TypeFor[plugins.MetadataMeta]())
 	wantKinds := map[string]any{"type": "array", "items": kind}
 	wantAdapters := map[string]any{"type": "array", "items": adapter}
 	wantLiveFeeds := map[string]any{"type": "array", "items": liveFeed}
 	wantScreens := map[string]any{"type": "array", "items": screen}
 	equal := func(a, b any) bool { x, _ := json.Marshal(a); y, _ := json.Marshal(b); return string(x) == string(y) }
-	changed := !equal(ether["kind"], expected["kind"]) || !equal(ether["capabilities"], expected["capabilities"]) || !equal(perms["ai"], wantAI) || !equal(perms["media"], wantMedia) || !equal(perms["sources"], wantSources) || !equal(contrib["mediaKinds"], wantKinds) || !equal(contrib["frontendAdapters"], wantAdapters) || !equal(contrib["liveFeeds"], wantLiveFeeds) || !equal(contrib["screens"], wantScreens)
+	changed := !equal(ether["kind"], expected["kind"]) || !equal(ether["capabilities"], expected["capabilities"]) || !equal(perms["ai"], wantAI) || !equal(perms["media"], wantMedia) || !equal(perms["sources"], wantSources) || !equal(contrib["metadata"], wantMetadata) || !equal(contrib["mediaKinds"], wantKinds) || !equal(contrib["frontendAdapters"], wantAdapters) || !equal(contrib["liveFeeds"], wantLiveFeeds) || !equal(contrib["screens"], wantScreens)
 	if changed {
 		if os.Getenv("UPDATE_MANIFEST_SCHEMA") != "1" {
 			t.Fatal("manifest schema drift: run UPDATE_MANIFEST_SCHEMA=1 go test ./internal/plugins/studio -run TestPublishedManifestSchema")
@@ -197,6 +205,7 @@ func TestPublishedManifestSchema(t *testing.T) {
 		perms["ai"] = wantAI
 		perms["media"] = wantMedia
 		perms["sources"] = wantSources
+		contrib["metadata"] = wantMetadata
 		contrib["mediaKinds"] = wantKinds
 		contrib["frontendAdapters"] = wantAdapters
 		contrib["liveFeeds"] = wantLiveFeeds

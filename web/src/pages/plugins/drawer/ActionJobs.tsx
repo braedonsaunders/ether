@@ -25,7 +25,7 @@ export interface ActionJob {
   finished?: string;
 }
 
-export function ActionJobs({ id }: { id: string }) {
+export function ActionJobs({ id, path }: { id: string; path?: string }) {
   const { locale } = useLocale();
   const [jobs, setJobs] = useState<ActionJob[]>([]);
   const [error, setError] = useState("");
@@ -39,7 +39,7 @@ export function ActionJobs({ id }: { id: string }) {
           `/plugins/${encodeURIComponent(id)}/jobs?locale=${encodeURIComponent(locale)}`,
         );
         if (live) {
-          setJobs(next);
+          setJobs(path ? next.filter((job) => job.path === path) : next);
           setError("");
         }
       } catch (e) {
@@ -52,7 +52,7 @@ export function ActionJobs({ id }: { id: string }) {
       live = false;
       clearTimeout(timer);
     };
-  }, [id, locale]);
+  }, [id, locale, path]);
   if (!jobs.length && !error) return null;
   return (
     <div className="space-y-3 rounded-xl border border-border bg-surface p-4">
@@ -76,7 +76,9 @@ export function ActionJobs({ id }: { id: string }) {
             >
               <div className="min-w-0 flex-1 space-y-1">
                 <div className="flex flex-wrap items-center gap-2">
-                  <span className="font-medium text-fg">{job.label || job.path}</span>
+                  <span className="font-medium text-fg">
+                    {job.label || (path ? t("Action") : job.path)}
+                  </span>
                   {isRunning ? (
                     <Badge variant="secondary" className="gap-1">
                       <RefreshCw size={11} className="animate-spin" aria-hidden />
@@ -98,7 +100,7 @@ export function ActionJobs({ id }: { id: string }) {
                     <span className="text-xs text-fg-muted">{relativeTime(timestamp)}</span>
                   ) : null}
                 </div>
-                {!job.failure && job.label && job.path && job.label !== job.path ? (
+                {!path && !job.failure && job.label && job.path && job.label !== job.path ? (
                   <p className="break-all font-mono text-[11px] text-fg-subtle">{job.path}</p>
                 ) : null}
                 {job.progress ? (

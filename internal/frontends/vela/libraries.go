@@ -86,6 +86,8 @@ func libraryWire(view frontend.View) object {
 	defaultDirection := "asc"
 	if root != "" {
 		filters["kind"] = []string{root}
+	} else if !isPlugin {
+		filters["kind"] = []string{"movie", "show"}
 	}
 	if !isPlugin {
 		defaultSort = "title"
@@ -93,7 +95,7 @@ func libraryWire(view frontend.View) object {
 			sorts = append(sorts, object{"id": sort, "directions": []string{"asc", "desc"}})
 		}
 		filters["genre"], filters["year"], filters["favorite"], filters["collectionId"] = true, true, true, true
-		if root == "movie" {
+		if root == "movie" || root == "" {
 			filters["played"] = true
 		}
 	} else {
@@ -347,7 +349,7 @@ func libraryQuery(r *http.Request, view frontend.View, library object) (frontend
 			continue
 		}
 		switch name {
-		case "cursor", "limit", "sort", "direction", "kind", "genre", "year", "played", "favorite", "collectionId", "query", "tab", "level":
+		case "cursor", "limit", "sort", "direction", "kind", "genre", "year", "played", "favorite", "collectionId", "query", "tab", "level", "from":
 		default:
 			return q, "", "", 400
 		}
@@ -388,7 +390,7 @@ func libraryQuery(r *http.Request, view frontend.View, library object) (frontend
 	}
 
 	if reqLevel := strings.TrimSpace(values.Get("level")); reqLevel != "" {
-		if !isPlugin || len(reqLevel) > 64 {
+		if (!isPlugin && len(view.KindLevels) == 0) || len(reqLevel) > 64 {
 			return q, "", "", 400
 		}
 		if activeTab != nil && activeTab.Level != "" && activeTab.Level != reqLevel {
@@ -545,7 +547,50 @@ func libraryQuery(r *http.Request, view frontend.View, library object) (frontend
 			}
 		}
 	}
+	if values.Has("from") {
+		// Only a whole title-ascending listing starts at a bucket, and only
+		// from indexes: a filter could leave the read walking the library.
+		bound, ok := jumpBucketStart(values.Get("from"))
+		if !ok || isPlugin || q.Sort != frontend.SortTitle || q.Desc || q.Level != "" || q.CollectionKey != 0 || !unfilteredListing(values, q) {
+			return q, sort, direction, 400
+		}
+		q.Filter.NameStartsWithOrGreater = bound
+		q.IndexedOnly = true
+	}
 	return q, sort, direction, 0
+}
+
+// jumpBuckets are the library jump index's bucket keys in title-ascending
+// order: '#' sorts before "a", '~' from "{" (past "z"), the catalogue's
+// firstCharacter buckets.
+const jumpBuckets = "#ABCDEFGHIJKLMNOPQRSTUVWXYZ~"
+
+// unfilteredListing reports whether a listing request carries no search,
+// filter or tab filter.
+func unfilteredListing(values url.Values, q frontend.ItemQuery) bool {
+	for name := range values {
+		switch name {
+		case "cursor", "limit", "sort", "direction", "tab", "from":
+		default:
+			return false
+		}
+	}
+	return q.Filter.TabRules == nil && q.Filter.TabFallback == ""
+}
+
+// jumpBucketStart is the sort-title bound a listing starts at for a jump
+// bucket key: '#' is the start of the list, a letter its lower case and
+// '~' the first sort title past "z".
+func jumpBucketStart(key string) (string, bool) {
+	switch {
+	case key == "#":
+		return "", true
+	case key == "~":
+		return "{", true
+	case len(key) == 1 && key[0] >= 'A' && key[0] <= 'Z':
+		return strings.ToLower(key), true
+	}
+	return "", false
 }
 
 func markLandscapeTitles(ts []frontend.Title, view frontend.View) {
@@ -607,6 +652,15 @@ func (i *instance) libraryItems(w http.ResponseWriter, r *http.Request) {
 		fail(w, err, r)
 		return
 	}
+	from, startsAtBucket := r.URL.Query()["from"]
+	if startsAtBucket && v.MaxContentRating != "" {
+		if _, err := i.livePageScope(r, v, token); err != nil {
+			fail(w, err, r)
+			return
+		}
+		problem(w, 400, "request", "unsupported_library_query")
+		return
+	}
 	views, err := i.host.Experience.Views(r.Context(), v)
 	if err != nil {
 		fail(w, err, r)
@@ -642,18 +696,48 @@ func (i *instance) libraryItems(w http.ResponseWriter, r *http.Request) {
 		fail(w, err, r)
 		return
 	}
-	c, err := i.readLiveCursor(r, scope, hashJSON([]any{"library-items", id, r.URL.Query().Get("tab"), q, q.Filter.TabRules, q.Filter.TabFallback}))
+	cursorQuery := []any{"library-items", id, r.URL.Query().Get("tab"), q, q.Filter.TabRules, q.Filter.TabFallback}
+	if startsAtBucket {
+		// A listing starts at a bucket exactly where the jump index counts:
+		// elsewhere its total would count the library's members.
+		counter, ok := i.host.Experience.(frontend.LibraryJumpCounter)
+		if ok {
+			ok, err = counter.LibraryJumpScope(r.Context(), v, id)
+			if err != nil {
+				fail(w, err, r)
+				return
+			}
+		}
+		if !ok {
+			problem(w, 400, "request", "unsupported_library_query")
+			return
+		}
+		// '#' sets no bound, so the key itself binds the cursor.
+		cursorQuery = append(cursorQuery, from)
+	}
+	c, err := i.readLiveCursor(r, scope, hashJSON(cursorQuery))
 	if err != nil {
 		fail(w, err, r)
 		return
 	}
 	snapshot := hashJSON(views)
-	if c.Offset > 10000 || (c.Snapshot != "" && c.Snapshot != snapshot) {
+	if (c.PersonalAfter == 0 && c.Offset > 10000) || (c.Snapshot != "" && c.Snapshot != snapshot) {
 		fail(w, frontend.ErrLiveGuideStale)
 		return
 	}
 	q.Offset = c.Offset
+	if c.PersonalAfter != 0 {
+		q.After, q.Offset = c.PersonalAfter, 0
+	}
+	if startsAtBucket {
+		r = r.WithContext(frontend.WithLibraryJumpRead(r.Context()))
+	}
 	page, err := i.host.Experience.LibraryItems(r.Context(), v, requestDevice(r), id, q)
+	if startsAtBucket && errors.Is(err, frontend.ErrNotAvailable) {
+		// A bucket start is read from indexes or not at all.
+		problem(w, 400, "request", "unsupported_library_query")
+		return
+	}
 	if err != nil {
 		fail(w, err, r)
 		return
@@ -676,7 +760,11 @@ func (i *instance) libraryItems(w http.ResponseWriter, r *http.Request) {
 		out["total"] = page.Total
 	}
 	expanding := page.Expanding
-	if len(page.Items) == q.Limit {
+	if len(page.Items) == q.Limit && (!startsAtBucket || c.Offset+len(page.Items) <= 10000) {
+		lastKey := page.Items[len(page.Items)-1].Key
+		indexedSort := q.Sort == "" || (q.Sort == frontend.SortTitle && !q.Desc) || (q.Sort == frontend.SortAdded && q.Desc)
+		personal := lastKey.IsLocalPersonalKey() && (q.Level == "video" || q.Level == "folder") &&
+			indexedSort && q.Favorite == nil && q.Watched == nil && q.Filter.Query == "" && len(q.Filter.TitleFilters) == 0
 		hasMore := false
 		if page.TotalExact && page.Total >= 0 {
 			hasMore = c.Offset+len(page.Items) < page.Total
@@ -685,9 +773,16 @@ func (i *instance) libraryItems(w http.ResponseWriter, r *http.Request) {
 			// This preserves neutral paging caches and avoids counts or hydration walks.
 			nextQuery := q
 			nextQuery.Offset += len(page.Items)
+			if personal {
+				nextQuery.After, nextQuery.Offset = lastKey, 0
+			}
 			nextQuery.Limit = 1
 			nextQuery.CheapTotal = false
 			more, e := i.host.Experience.LibraryItems(r.Context(), v, requestDevice(r), id, nextQuery)
+			if startsAtBucket && errors.Is(e, frontend.ErrNotAvailable) {
+				problem(w, 400, "request", "unsupported_library_query")
+				return
+			}
 			if e != nil {
 				fail(w, e, r)
 				return
@@ -697,6 +792,9 @@ func (i *instance) libraryItems(w http.ResponseWriter, r *http.Request) {
 			hasMore = len(more.Items) > 0
 		}
 		if hasMore {
+			if personal {
+				c.PersonalAfter = lastKey
+			}
 			next, e := i.nextLiveCursor(c, c.Offset+len(page.Items), snapshot)
 			if e != nil {
 				fail(w, e, r)
@@ -710,6 +808,101 @@ func (i *instance) libraryItems(w http.ResponseWriter, r *http.Request) {
 	}
 	varyLanguage(w)
 	cache(w, r, out)
+}
+
+// libraryJump is a title-ascending listing's jump index: how many titles
+// each first-character bucket holds, in listing order. The counts come from
+// one read of the catalogue's maintained tally, so a request costs the same
+// however large the library is. Libraries the tally cannot count (plugin,
+// owned, collection or rule-restricted libraries, restricted viewers, tab
+// filters) and a tally that cannot answer within its budget answer no
+// buckets.
+func (i *instance) libraryJump(w http.ResponseWriter, r *http.Request) {
+	v, token, err := i.viewer(r)
+	if err != nil {
+		fail(w, err, r)
+		return
+	}
+	for name, entries := range r.URL.Query() {
+		if (name != "tab" && name != "sort" && name != "direction") || len(entries) != 1 {
+			problem(w, 400, "request", "unsupported_library_query")
+			return
+		}
+	}
+	// The same grant checks as the listing.
+	if _, err := i.livePageScope(r, v, token); err != nil {
+		fail(w, err, r)
+		return
+	}
+	empty := object{"buckets": []object{}, "total": 0}
+	if v.MaxContentRating != "" {
+		// A rating-limited viewer's library list probes each library;
+		// the tally does not count for that viewer anyway, so every
+		// library answers no buckets once the order is title ascending.
+		values := r.URL.Query()
+		if (values.Has("sort") && values.Get("sort") != string(frontend.SortTitle)) || (values.Has("direction") && values.Get("direction") != "asc") {
+			problem(w, 400, "request", "unsupported_library_query")
+			return
+		}
+		cache(w, r, empty)
+		return
+	}
+	views, err := i.host.Experience.Views(r.Context(), v)
+	if err != nil {
+		fail(w, err, r)
+		return
+	}
+	id := r.PathValue("id")
+	idx := slices.IndexFunc(views, func(view frontend.View) bool { return view.ID == id })
+	if idx < 0 {
+		problem(w, 404, "not-found", "not_found")
+		return
+	}
+	view := views[idx]
+	q, _, _, errCode := libraryQuery(r, view, i.offeredLibraryWire(view))
+	if errCode == 404 {
+		problem(w, 404, "not-found", "not_found")
+		return
+	}
+	if errCode != 0 || q.Sort != frontend.SortTitle || q.Desc {
+		problem(w, 400, "request", "unsupported_library_query")
+		return
+	}
+	counter, ok := i.host.Experience.(frontend.LibraryJumpCounter)
+	if !ok || view.PluginID != "" || view.KindKey != "" || q.Level != "" || q.Filter.TabRules != nil || q.Filter.TabFallback != "" {
+		cache(w, r, empty)
+		return
+	}
+	counts, ok, err := counter.LibraryJumpCounts(r.Context(), v, id)
+	if err != nil {
+		fail(w, err, r)
+		return
+	}
+	byKey := make(map[string]int, len(counts))
+	for _, c := range counts {
+		if !strings.Contains(jumpBuckets, c.Key) || len(c.Key) != 1 || c.Count < 0 {
+			ok = false
+		}
+		byKey[c.Key] += c.Count
+	}
+	if !ok {
+		cache(w, r, empty)
+		return
+	}
+	buckets, total := []object{}, 0
+	for _, key := range jumpBuckets {
+		count := byKey[string(key)]
+		if count == 0 {
+			continue
+		}
+		label := string(key)
+		if key == '~' {
+			label = "…"
+		}
+		buckets = append(buckets, object{"key": string(key), "label": label, "count": count})
+		total += count
+	}
+	cache(w, r, object{"buckets": buckets, "total": total})
 }
 
 func (i *instance) libraryFacets(w http.ResponseWriter, r *http.Request) {
@@ -1084,14 +1277,18 @@ func (i *instance) collectionsWire(r *http.Request, v *frontend.Viewer, token st
 		if images == nil {
 			images = []object{}
 		}
-		out = append(out, object{
+		entry := object{
 			"id":          colID,
 			"name":        col.Title,
 			"summary":     col.Summary,
 			"itemCount":   col.ChildCount,
 			"defaultSort": "server",
 			"artwork":     images,
-		})
+		}
+		if col.SortTitle != "" {
+			entry["sortTitle"] = col.SortTitle
+		}
+		out = append(out, entry)
 	}
 	return out, nil
 }
@@ -1329,12 +1526,16 @@ func (i *instance) libraryCollections(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	var colTypes []frontend.MediaType
+	if view.Type != "" {
+		colTypes = []frontend.MediaType{view.Type}
+	}
 	colPage, err := i.host.Experience.Collections(r.Context(), v, requestDevice(r), frontend.CollectionQuery{
 		NoTotal: true,
 		After:   c.CollectionAfter,
 		ViewID:  id,
 		Query:   query,
-		Types:   []frontend.MediaType{view.Type},
+		Types:   colTypes,
 		Offset:  c.Offset,
 		Limit:   pageLimit + 1,
 	})

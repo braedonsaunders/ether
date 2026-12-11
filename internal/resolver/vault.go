@@ -13,6 +13,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/debrid"
+	"github.com/braedonsaunders/ether/internal/releaseparse"
 	"github.com/braedonsaunders/ether/internal/releasepolicy"
 	"github.com/braedonsaunders/ether/internal/vault"
 )
@@ -36,7 +37,9 @@ func reachesVaultCutoff(c candidate, p core.QualityProfile) bool {
 }
 
 func (s *Service) libraryCandidates(ctx context.Context, req core.ResolveRequest, search core.SearchRequest, p core.QualityProfile, fp string, tr *Trace, bypass bool) ([]core.Release, *core.Resolution, bool, error) {
-	if s.vault == nil || channelAvailabilityCheck(ctx) || core.SpeculativeIndexerWork(ctx) || core.IsSpeculative(ctx) || len(req.Exclude) > 0 || len(req.ExcludeReleases) > 0 {
+	copyRetry := core.PlaybackVersionOfferDetails(ctx, req.Prefer).SameTier
+	if s.vault == nil || channelAvailabilityCheck(ctx) || core.SpeculativeIndexerWork(ctx) || core.IsSpeculative(ctx) ||
+		(!copyRetry && len(req.Exclude)+len(req.ExcludeReleases) > 0) {
 		return nil, nil, false, nil
 	}
 	entries, err := s.vault.Search(ctx, search)
@@ -67,11 +70,12 @@ func (s *Service) libraryCandidates(ctx context.Context, req core.ResolveRequest
 		return releases, nil, false, nil
 	}
 	preferOriginal := titleOriginalLanguage(req.Title) != "" && releasepolicy.PrefersOriginalAudio(p, req.User)
-	preferSubtitles := prefersViewerSubtitles(p, req.User)
+	// Search live if a vault entry is missing a subtitle score it could earn.
+	preferSubtitles := p.CustomFormatScores[core.FormatViewerSubtitles] > 0 && len(wantedSubtitles(req.User)) > 0
 	cutoff := func(c candidate) bool {
 		return reachesVaultCutoff(c, p) &&
 			(!preferOriginal || c.trackPreference >= confirmedOriginalPreference) &&
-			(!preferSubtitles || c.preferredSubtitles)
+			(!preferSubtitles || c.hasViewerSubtitles)
 	}
 	pickIdx := 0
 	if req.Prefer != "" {
@@ -89,7 +93,8 @@ func (s *Service) libraryCandidates(ctx context.Context, req core.ResolveRequest
 		return releases, nil, false, nil
 	} else {
 		best := ranked[0]
-		if best.videoPenalty != 0 || best.audio == audioConverts || !cutoff(best) || fingerprints[vault.KeyOf(best.rel)] != fp {
+		preferStereo := releaseparse.EffectiveThreeDMode(p.ThreeDMode, req.Client) == core.ThreeDPrefer
+		if best.videoPenalty != 0 || best.audio == audioConverts || (preferStereo && !best.preferredStereo) || !cutoff(best) || fingerprints[vault.KeyOf(best.rel)] != fp {
 			return releases, nil, false, nil
 		}
 	}

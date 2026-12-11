@@ -1478,17 +1478,6 @@ export const descriptors: Descriptor<SettingsSchemaMeta>[] = [
                 kind: "text",
                 wide: true,
               },
-              {
-                key: "maxDrain",
-                label: {
-                  source: "Wait for playback to finish",
-                },
-                help: {
-                  source:
-                    "How long a clustered node waits for current playback to end before installing. Leave empty to wait 30 minutes. A server on its own waits until nobody is watching.",
-                },
-                kind: "duration",
-              },
             ],
           },
         ],
@@ -2223,6 +2212,34 @@ export const descriptors: Descriptor<SettingsSchemaMeta>[] = [
                 min: 0,
                 max: 100,
                 step: 1,
+              },
+            ],
+          },
+        ],
+      },
+    },
+  },
+  {
+    kind: "settingsSchema",
+    id: "clusterUpdates",
+    owner: "builtin",
+    label: { source: "Cluster updates" },
+    order: 19,
+    meta: {
+      configKey: "updates",
+      schema: {
+        groups: [
+          {
+            title: { source: "Cluster updates" },
+            fields: [
+              {
+                key: "maxDrain",
+                label: { source: "Wait for playback to finish" },
+                help: {
+                  source:
+                    "Leave this blank to let each node wait up to 30 minutes for playback to finish before updating.",
+                },
+                kind: "duration",
               },
             ],
           },

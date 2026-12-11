@@ -27,7 +27,7 @@ func (c *Catalog) HasBrowsable(ctx context.Context, f core.Filter) (bool, error)
 	}
 	// Browse totals use the same cache. Collection membership and watch state
 	// can change without bumping the catalogue generation.
-	if f.CollectionMembers != 0 || filterHasViewerState(f) || strings.Contains(where, "state_watch") {
+	if f.CollectionMembers != 0 || c.hasLiveCollectionLabels(f) || filterHasViewerState(f) || strings.Contains(where, "state_watch") {
 		return query(ctx)
 	}
 	read := browseCountRead{

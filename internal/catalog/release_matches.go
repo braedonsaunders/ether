@@ -182,6 +182,9 @@ func (c *Catalog) ReleaseMatches(ctx context.Context, releases []core.Release) (
 				t.ShowTitle = show.Title
 			}
 			t.ShowOriginalTitle, t.ShowEnglishTitle, t.ShowYear = show.OriginalTitle, show.EnglishTitle, show.Year
+			if t.ShowEpisodeCount == 0 && show.LeafCount > 0 {
+				t.ShowEpisodeCount = show.LeafCount
+			}
 			if t.Language == "" {
 				t.Language = show.Language
 			}

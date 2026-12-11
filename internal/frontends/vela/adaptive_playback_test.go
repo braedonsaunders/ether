@@ -216,9 +216,7 @@ func TestVelaAdaptivePlaybackPaths(t *testing.T) {
 				}
 			}
 			if route == "original_no_hls" {
-				why, _ := paths[len(paths)-1]["adaptiveUnavailable"].(object)
-				if len(requests) != 1 || len(paths) != 2 || paths[1]["id"] != adaptivePathID || paths[1]["readiness"] != "unavailable" ||
-					paths[1]["url"] != nil || why["reason"] != "hls_unavailable" || s.plan["serverHandoff"] != nil {
+				if len(requests) != 1 || len(paths) != 1 || paths[0]["original"] != true || s.plan["serverHandoff"] != nil {
 					t.Fatalf("original without HLS: %+v, %+v", requests, paths)
 				}
 				return
@@ -234,27 +232,20 @@ func TestVelaAdaptivePlaybackPaths(t *testing.T) {
 				}
 				call(i.command, payload)
 			}
-			if gateReason != "" || gateErr != nil {
-				adaptive := paths[1]
-				why, _ := adaptive["adaptiveUnavailable"].(object)
-				want, readiness := gateReason, "on-demand"
-				if gateErr != nil {
-					want, readiness = "hls_unavailable", "unavailable"
-				}
-				if hlsStarts() != 0 || gateCalls != 1 || adaptive["id"] != adaptivePathID || adaptive["readiness"] != readiness || adaptive["url"] != nil ||
-					adaptive["adaptive"] != nil || why["reason"] != want || why["message"] == "" {
-					t.Fatalf("known unavailable adaptive offer: %d starts, %+v", hlsStarts(), adaptive)
+			if gateErr != nil {
+				if hlsStarts() != 0 || gateCalls != 1 || len(paths) != 1 || paths[0]["original"] != true {
+					t.Fatalf("unavailable adaptive offer: %d starts, %+v", hlsStarts(), paths)
 				}
 				if route == "original_gate_recovers" {
 					// A passing failure keeps the last answer; the next answer restores the offer and the handoff.
 					gateErr = errors.New("temporary")
 					command(object{"kind": "switch", "pathId": "primary"})
-					if adaptive = assertPaths()[1]; gateCalls != 2 || adaptive["readiness"] != "unavailable" {
-						t.Fatalf("passing failure: %d calls, %+v", gateCalls, adaptive)
+					if paths := assertPaths(); gateCalls != 2 || len(paths) != 1 {
+						t.Fatalf("passing failure: %d calls, %+v", gateCalls, paths)
 					}
 					gateErr = nil
 					command(object{"kind": "switch", "pathId": "primary"})
-					if adaptive = assertPaths()[1]; gateCalls != 3 || adaptive["readiness"] != "on-demand" || adaptive["adaptive"] != true || adaptive["adaptiveUnavailable"] != nil {
+					if adaptive := assertPaths()[1]; gateCalls != 3 || adaptive["readiness"] != "on-demand" || adaptive["adaptive"] != true || adaptive["adaptiveUnavailable"] != nil {
 						t.Fatalf("recovered check did not restore the offer: %d calls, %+v", gateCalls, adaptive)
 					}
 					observation := generations()
@@ -266,9 +257,19 @@ func TestVelaAdaptivePlaybackPaths(t *testing.T) {
 					}
 					gateErr = context.Canceled
 					command(object{"kind": "switch", "pathId": "primary"})
-					if adaptive = assertPaths()[1]; gateCalls != 4 || adaptive["readiness"] != "on-demand" || adaptive["adaptive"] != true {
+					if adaptive := assertPaths()[1]; gateCalls != 4 || adaptive["readiness"] != "on-demand" || adaptive["adaptive"] != true {
 						t.Fatalf("passing failure withdrew the offer: %d calls, %+v", gateCalls, adaptive)
 					}
+				}
+				return
+			}
+			if gateReason != "" {
+				adaptive := paths[1]
+				why, _ := adaptive["adaptiveUnavailable"].(object)
+				want := gateReason
+				if hlsStarts() != 0 || gateCalls != 1 || adaptive["id"] != adaptivePathID || adaptive["readiness"] != "on-demand" || adaptive["url"] != nil ||
+					adaptive["adaptive"] != nil || why["reason"] != want || why["message"] == "" {
+					t.Fatalf("known unavailable adaptive offer: %d starts, %+v", hlsStarts(), adaptive)
 				}
 				if route != "original_hdr" {
 					return

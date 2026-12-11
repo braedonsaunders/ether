@@ -26,6 +26,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/events"
 	"github.com/braedonsaunders/ether/internal/extend"
 	"github.com/braedonsaunders/ether/internal/flows"
+	"github.com/braedonsaunders/ether/internal/lifecycle"
 	"github.com/braedonsaunders/ether/internal/logredact"
 	"github.com/braedonsaunders/ether/internal/notify"
 	"github.com/braedonsaunders/ether/internal/onair"
@@ -103,6 +104,7 @@ type Backends struct {
 
 // Deps are the plugin host's explicit dependencies.
 type Deps struct {
+	Background *lifecycle.Group
 	// OnRecordsChanged runs after local and remote plugin changes are applied.
 	OnRecordsChanged func()
 
@@ -145,6 +147,8 @@ type Deps struct {
 
 // Manager is the plugin host. It is safe for concurrent use.
 type Manager struct {
+	shareRequests shareRequestLimiter
+
 	globalSearch        sync.Map     // plugin ID to globalSearchDecision
 	storageMu           sync.RWMutex // coordinates durable writes with uninstall
 	remoteClientMu      sync.Mutex
@@ -269,6 +273,8 @@ type Manager struct {
 	// liveFeeds caches active live event feeds per plugin (guarded by mu).
 	liveFeedsLoaded bool
 	liveFeeds       map[string][]ActiveLiveFeed
+	// seasons caches each plugin's seasonal occasions (seasons.go).
+	seasons seasonsState
 }
 
 func (m *Manager) notificationLock(id string) *sync.Mutex {
@@ -438,16 +444,19 @@ func (m *Manager) SubscribeInvalidations() func() {
 	unsubscribeSettings := m.deps.Bus.Subscribe(pluginSettingsInvalidation, func(origin []byte) {
 		if string(origin) != m.busOrigin {
 			m.store.invalidateSettings()
+			m.forgetAllSeasons()
 		}
 	})
 	unsubscribeResync := m.deps.Bus.Subscribe(clusterbus.TopicResync, func([]byte) {
 		m.store.invalidateSettings()
+		m.forgetAllSeasons()
 	})
 	unsubscribePlugins := m.deps.Bus.Subscribe("invalidate:plugins", func(origin []byte) {
 		if m.busOrigin != "" && string(origin) == m.busOrigin {
 			return
 		}
 		m.store.invalidateSettings()
+		m.forgetAllSeasons()
 		if m.deps.OnRecordsChanged != nil {
 			defer m.deps.OnRecordsChanged()
 		}
@@ -588,6 +597,7 @@ func (m *Manager) SetGrants(ctx context.Context, id string, g Grants) error {
 	m.pruneBlockedOperatorHosts(id, g.OperatorHosts)
 	m.syncPosterBadgeSets(ctx, r)
 	m.syncLiveFeeds(ctx, r)
+	m.syncSeasons(ctx, r)
 	m.syncFlowsPlugin(ctx, r)
 	m.clearAISearchCache(id)
 	m.closeRuntime(id)
@@ -953,7 +963,8 @@ func (m *Manager) callOnce(ctx context.Context, pluginID string, req Request) (R
 	}
 	// Kind resolvers and Play cache hints may have a smaller caller budget
 	// than their route's normal slice. Keep scheduled route grants intact.
-	boundToCaller := isPendingResolverRoute(req.Path) || wasm.OptionalCallPath(req.Path)
+	boundToCaller := isPendingResolverRoute(req.Path) || wasm.OptionalCallPath(req.Path) ||
+		strings.HasPrefix(req.Path, "/ether/metadata/") || isSourceCallerBoundRoute(req.Path)
 	if cd, ok := ctx.Deadline(); ok && boundToCaller && !req.CacheHintSearch {
 		if left := cd.Sub(start); left > 0 {
 			deadline = min(deadline, left)
@@ -1722,6 +1733,7 @@ func (m *Manager) SetShadow(ctx context.Context, id string, shadow bool) error {
 	m.mu.Unlock()
 	m.syncPosterBadgeSets(ctx, r)
 	m.syncLiveFeeds(ctx, r)
+	m.syncSeasons(ctx, r)
 	m.broadcast(ctx)
 	return nil
 }

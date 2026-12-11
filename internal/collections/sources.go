@@ -41,6 +41,9 @@ type sourceResult struct {
 
 // kindsFor maps a media type to TMDB endpoint kinds.
 func kindsFor(mediaType string) []string {
+	if isPluginMediaType(mediaType) {
+		return nil
+	}
 	switch mediaType {
 	case MediaMovie:
 		return []string{"movie"}
@@ -734,20 +737,36 @@ func (s *Service) titlesForBounded(ctx context.Context, keys []core.RatingKey, a
 	if len(keys) == 0 {
 		return nil, nil
 	}
-	loaded, err := loadTitles(ctx, s.db, keys)
-	if err != nil {
-		s.log.Debug("collections: load titles", "err", err)
+	catKeys, plugKeys := splitPluginKeys(keys)
+	var loaded []core.Title
+	if len(catKeys) > 0 {
+		var err error
+		loaded, err = loadTitles(ctx, s.db, catKeys)
+		if err != nil {
+			s.log.Debug("collections: load titles", "err", err)
+		}
 	}
-	have := make(map[core.RatingKey]core.Title, len(loaded))
+	have := make(map[core.RatingKey]core.Title, len(loaded)+len(plugKeys))
 	for _, t := range loaded {
 		have[t.Key] = t
+	}
+	if len(plugKeys) > 0 {
+		if pc := s.pluginCatalog(); pc != nil {
+			plugTitles, err := pc.Titles(ctx, plugKeys)
+			if err != nil {
+				s.log.Debug("collections: load plugin titles", "err", err)
+			}
+			for _, t := range plugTitles {
+				have[t.Key] = t
+			}
+		}
 	}
 	digitalGate := s.catCfg != nil && s.catCfg().ReleaseMode == config.ModeDigital
 	now := s.now()
 	deferred := map[core.RatingKey]bool{}
 	var toFetch []core.RatingKey
 	var reloadDBKeys []core.RatingKey
-	for _, k := range keys {
+	for _, k := range catKeys {
 		t, ok := have[k]
 		if !ok {
 			if allowRemote != nil && !allowRemote() {
@@ -803,7 +822,7 @@ func (s *Service) titlesForBounded(ctx context.Context, keys []core.RatingKey, a
 	out := make([]core.Title, 0, len(keys))
 	seen := map[core.RatingKey]bool{}
 	for _, k := range keys {
-		if t, ok := have[k]; ok && !seen[k] && (t.Type == core.TypeMovie || t.Type == core.TypeShow) {
+		if t, ok := have[k]; ok && !seen[k] && (k.IsPluginKey() || t.Type == core.TypeMovie || t.Type == core.TypeShow) {
 			seen[k] = true
 			out = append(out, t)
 		}

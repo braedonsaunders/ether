@@ -1,7 +1,6 @@
 package onair
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"database/sql"
@@ -14,6 +13,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/extras"
 	"github.com/braedonsaunders/ether/internal/faillog"
+	kitimages "github.com/braedonsaunders/ether/internal/frontend/kit/images"
 	"github.com/braedonsaunders/ether/internal/onair/encode"
 	"github.com/braedonsaunders/ether/internal/onair/families"
 	"github.com/braedonsaunders/ether/internal/onair/fonts"
@@ -1553,7 +1553,7 @@ func (s *Service) loadAssets(ctx context.Context, j *renderJob) error {
 				}
 				b = v
 			}
-			im, _, e := image.Decode(bytes.NewReader(b))
+			im, e := kitimages.DecodeRaster(b)
 			if e != nil {
 				return e
 			}

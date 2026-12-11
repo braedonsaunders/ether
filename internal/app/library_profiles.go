@@ -118,11 +118,15 @@ func (l *libraryProfiles) InLibrary(ctx context.Context, t *core.Title, id core.
 	}
 	// Plugin titles carry their owning library directly on the projection,
 	// avoiding both a libraries read and a kindCatalog.Item lookup.
-	if t.Key.IsPluginKey() && t.LibraryID > 0 {
+	if (t.Key.IsPluginKey() || l.app.isPersonalLocalKey(t.Key)) && t.LibraryID > 0 {
 		return t.LibraryID == id
 	}
 	key := libraryProfileKey(t)
-	gen, catalogGen, configGen, pos, lib, haveLib, hit, member := l.lookup(key, id)
+	cacheKey := t.Key
+	if cacheKey == 0 {
+		cacheKey = key
+	}
+	gen, catalogGen, configGen, pos, lib, haveLib, hit, member := l.lookup(cacheKey, id)
 	if hit {
 		return member
 	}
@@ -135,7 +139,7 @@ func (l *libraryProfiles) InLibrary(ctx context.Context, t *core.Title, id core.
 	}
 	in, known := l.checkMembership(ctx, lib, t, key)
 	if known && pos >= 0 {
-		l.store(gen, catalogGen, configGen, key, id, pos, lib, in)
+		l.store(gen, catalogGen, configGen, cacheKey, id, pos, lib, in)
 	}
 	return in
 }
@@ -237,7 +241,7 @@ func (l *libraryProfiles) checkMembership(ctx context.Context, lib core.Library,
 		}
 		return piv.Library.ID == lib.ID || (piv.Library.PluginID == lib.PluginID && piv.Library.KindKey == lib.KindKey), true
 	}
-	if t.Key.IsPluginKey() {
+	if t.Key.IsPluginKey() || l.app.isPersonalLocalKey(t.Key) {
 		return false, true
 	}
 	media := titleMedia(t)
@@ -260,7 +264,7 @@ func (l *libraryProfiles) checkMembership(ctx context.Context, lib core.Library,
 		}
 		return ok, true
 	}
-	if lib.Source != core.LibraryCatalog && lib.Source != core.LibraryCollection {
+	if lib.Source != core.LibraryCatalog && lib.Source != core.LibraryCollection && lib.Source != core.LibraryLocalFolders {
 		return false, true
 	}
 	if lib.Source == core.LibraryCollection && lib.CollectionID <= 0 {
@@ -269,7 +273,13 @@ func (l *libraryProfiles) checkMembership(ctx context.Context, lib core.Library,
 	if l.app.catalog == nil {
 		return false, false
 	}
-	ok, err := l.app.catalog.TitleInFilter(ctx, libraryScopeFilter(lib, core.Filter{}), key)
+	memberKey := key
+	filter := libraryScopeFilter(lib, core.Filter{})
+	if (lib.ArrBacked() || lib.Source == core.LibraryLocalFolders) && t.Key != 0 {
+		memberKey = t.Key
+		filter = libraryTitleAccessFilter(lib, memberKey)
+	}
+	ok, err := l.app.catalog.TitleInFilter(ctx, filter, memberKey)
 	if err != nil {
 		return false, false
 	}
@@ -352,7 +362,7 @@ func (l *libraryProfiles) PolicyKey(ctx context.Context) string {
 func (a *App) playbackProfile(caps core.ClientCaps, user *core.User, key core.RatingKey) core.QualityProfile {
 	ctx := context.Background()
 	// Plugin items open their own ByteSource; video release filters have no meaning.
-	if key.IsPluginKey() {
+	if key.IsPluginKey() || a.isPersonalLocalKey(key) {
 		return core.QualityProfile{}
 	}
 	// Encoded keys identify movie/show and the parent show without hydrating

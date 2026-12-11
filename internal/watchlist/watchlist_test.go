@@ -190,6 +190,25 @@ func TestAvailabilityIsHealthyReleasedViewerScopedAndOnce(t *testing.T) {
 		t.Fatalf("split watchlist %#v %v", h, e)
 	}
 
+	row.Name = "Saved {library}"
+	row.Scope.PerLibrary = true
+	s.o.HomeScopes = func(context.Context, *core.User, core.Row) []RowScope {
+		return []RowScope{{Library: 7, Name: "Classics", Filter: func(items []core.Title) []core.Title {
+			var out []core.Title
+			for _, item := range items {
+				if item.Key != future.Key {
+					out = append(out, item)
+				}
+			}
+			return out
+		}}}
+	}
+	h, e = s.Hubs(ctx, u, 1, "en")
+	if e != nil || len(h) != 2 || h[0].ID != "watchlist.rwatchlist@7.available" ||
+		h[1].Title != "Saved Classics: Waiting for a stream" || h[1].Items[0].Key == future.Key {
+		t.Fatalf("scoped split watchlist %#v %v", h, e)
+	}
+
 	other, e := s.Items(ctx, &core.User{ID: 2})
 	if e != nil || len(other) != 0 {
 		t.Fatalf("viewer leak %v %v", other, e)

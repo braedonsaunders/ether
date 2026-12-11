@@ -31,7 +31,7 @@ type deviceProfileResult struct {
 
 func profileContains(list, value string) bool {
 	for _, v := range strings.Split(list, ",") {
-		if v == "*" || strings.EqualFold(v, value) {
+		if v == "*" || strings.EqualFold(v, value) || (frontend.IsEAC3(value) && frontend.IsEAC3(v)) {
 			return true
 		}
 	}

@@ -134,7 +134,7 @@ func TestLivePlaybackUsesAuthorizedChannelTarget(t *testing.T) {
 	if w := call(`{"IsPlayback":false}`); w.Code != 200 || !estimate || opened {
 		t.Fatal(w.Code, estimate, opened)
 	}
-	if w := call(`{"IsPlayback":true}`); w.Code != 200 || estimate || !opened || !strings.Contains(w.Body.String(), "/sessions/media/") {
+	if w := call(`{"IsPlayback":true}`); w.Code != 200 || estimate || !opened || !strings.Contains(w.Body.String(), "/Videos/") {
 		t.Fatal(w.Code, w.Body.String())
 	}
 }
@@ -244,7 +244,7 @@ func TestSwiftfinLiveTVChannelsProgramsAndTune(t *testing.T) {
 			return frontend.LiveChannel{ID: "abc", Name: "ABC10", Number: "10", Kind: "iptv"}, nil
 		},
 		ResolveProgrammeFunc: func(_ context.Context, _ *frontend.Viewer, id string, q frontend.LiveGuideQuery) (frontend.LiveProgramme, error) {
-			if id != progID || !q.Until.After(q.From) || q.Until.Sub(q.From) > 48*time.Hour {
+			if id != progID || !q.Until.After(q.From) || q.Until.Sub(q.From) != 15*24*time.Hour {
 				t.Fatal(id, q.From, q.Until)
 			}
 			return frontend.LiveProgramme{ID: "abc-news", ChannelID: "abc", Title: "ABC10 News", Start: start, End: end}, nil
@@ -363,12 +363,16 @@ func TestSwiftfinLiveTVChannelsProgramsAndTune(t *testing.T) {
 			ms["Container"] != "ts" || ms["Protocol"] != "Http" || ms["IsRemote"] != false || ms["IsInfiniteStream"] != true ||
 			ms["ReadAtNativeFramerate"] != true || ms["SupportsDirectPlay"] != false || ms["SupportsDirectStream"] != false ||
 			ms["SupportsTranscoding"] != true || ms["SupportsProbing"] != true || ms["RequiresOpening"] != true || ms["RequiresClosing"] != true ||
-			ms["TranscodingUrl"] != "/sessions/media/session/grant/live/index.m3u8" || ms["TranscodingSubProtocol"] != "hls" || ms["TranscodingContainer"] != "ts" ||
+			ms["TranscodingUrl"] != videoHLSURL(channelID, "/sessions/media/session/grant/live/index.m3u8") || ms["TranscodingSubProtocol"] != "hls" || ms["TranscodingContainer"] != "ts" ||
 			len(streams) != 2 || ms["DefaultAudioStreamIndex"] != float64(1) {
 			t.Fatalf("%s live MediaSource mismatch: %+v", proto, ms)
 		}
 		openResp := call("POST", "/LiveStreams/Open?OpenToken="+channelID, string(reqBytes))
-		if openResp.Code != 200 || !strings.Contains(openResp.Body.String(), `"/sessions/media/session/grant/live/index.m3u8"`) {
+		var opened struct {
+			MediaSource struct{ TranscodingURL string }
+		}
+		if err := json.Unmarshal(openResp.Body.Bytes(), &opened); err != nil || openResp.Code != 200 ||
+			opened.MediaSource.TranscodingURL != ms["TranscodingUrl"] {
 			t.Fatal(proto, openResp.Code, openResp.Body.String())
 		}
 		closeResp := call("POST", "/LiveStreams/Close?liveStreamId=session", `{}`)
@@ -384,7 +388,7 @@ func TestSwiftfinLiveTVChannelsProgramsAndTune(t *testing.T) {
 			t.Fatal(proto, stopped.Code, stopped.Body.String())
 		}
 		playProg := call("POST", "/Items/"+progID+"/PlaybackInfo", `{"IsPlayback":true}`)
-		if playProg.Code != 200 || tuned != "abc" || !strings.Contains(playProg.Body.String(), "/sessions/media/") {
+		if playProg.Code != 200 || tuned != "abc" || !strings.Contains(playProg.Body.String(), "/Videos/"+channelID+"/master.m3u8?") {
 			t.Fatal(proto, playProg.Code, tuned, playProg.Body.String())
 		}
 		if libraryCalls != 1 {

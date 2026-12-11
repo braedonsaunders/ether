@@ -73,7 +73,7 @@ type File struct {
 	// subject, 0 when absent. Useful to order obfuscated volumes.
 	SubjectIndex int
 	SubjectCount int
-	// ExpectedSegments is the "(1/N)" segment count in the subject, or 0.
+	// ExpectedSegments is the part count after checking the subject against the NZB.
 	ExpectedSegments int
 	// Duplicates counts repeated segment numbers folded into an earlier
 	// segment (as Alternates when the message-ID differs).
@@ -279,13 +279,23 @@ func ParseReader(r io.Reader) (*NZB, error) {
 		out.Meta[t] = append(out.Meta[t], strings.TrimSpace(m.Value))
 	}
 	for _, xf := range doc.Files {
-		f := buildFile(xf)
-		if f == nil {
+		if f := buildFile(xf); f != nil {
+			out.Files = append(out.Files, f)
+		}
+	}
+	out.NormalizeSubjectCounts()
+	kept := out.Files[:0]
+	for _, f := range out.Files {
+		// Reject a subject claiming far more parts than the file lists, before any consumer
+		// sizes a per-part table from it (checked once the counts above are settled).
+		if f.ExpectedSegments > len(f.Segments)*2+10 {
 			continue
 		}
-		f.Index = len(out.Files)
-		out.Files = append(out.Files, f)
+		f.Index = len(kept)
+		kept = append(kept, f)
 	}
+	clear(out.Files[len(kept):])
+	out.Files = kept
 	if len(out.Files) == 0 {
 		return nil, fmt.Errorf("%w: no files with segments", ErrInvalid)
 	}
@@ -377,12 +387,121 @@ func buildFile(xf xmlFile) *File {
 	f.SubjectName = f.Name
 	f.SubjectIndex, f.SubjectCount = subjectFileCounter(f.Subject)
 	f.ExpectedSegments = subjectSegmentCount(f.Subject)
-	if f.ExpectedSegments > len(dedup)*2+10 {
-		return nil
-	}
 	f.Info = Classify(f.Name)
 	f.Obfuscated = IsObfuscated(f.Name)
 	return f
+}
+
+// MetaCorrectedPartCounts marks an NZB whose slot numbering can differ from
+// that of the original subject counts. Subsets preserve it for cache readers.
+const MetaCorrectedPartCounts = "ether-corrected-part-counts"
+
+// NormalizeSubjectCounts discounts inconsistent subject totals. It also
+// accepts the parsed files from older vault records, preserving their indexes.
+func (n *NZB) NormalizeSubjectCounts() {
+	if !slices.ContainsFunc(n.Files, func(f *File) bool { return f.ExpectedSegments > len(f.Segments) }) {
+		return
+	}
+	correct := func(f *File) {
+		f.ExpectedSegments = len(f.Segments)
+		if n.Meta == nil {
+			n.Meta = make(map[string][]string)
+		}
+		n.Meta[MetaCorrectedPartCounts] = []string{"1"}
+	}
+
+	type volumeShape struct {
+		set    setKey
+		poster string
+		parts  int
+		unit   int64
+	}
+	groups := make(map[volumeShape]map[int]*File)
+	for _, f := range n.Files {
+		if !f.Info.Kind.IsArchive() || f.Info.SetName == "" || len(f.Segments) < 2 ||
+			f.ExpectedSegments <= len(f.Segments) {
+			continue
+		}
+		unit, last := listedPartSizes(f)
+		if unit <= 0 || last != unit {
+			continue
+		}
+		key := volumeShape{setKey{f.Info.Kind, f.Info.SetName, f.Info.NewStyle}, f.Poster, len(f.Segments), unit}
+		volumes := groups[key]
+		if volumes == nil {
+			volumes = make(map[int]*File)
+			groups[key] = volumes
+		}
+		if _, seen := volumes[f.Info.Volume]; seen {
+			volumes[f.Info.Volume] = nil // a repost cannot corroborate this volume
+		} else {
+			volumes[f.Info.Volume] = f
+		}
+	}
+
+	// A single PAR2 article has no preceding part for comparison. Use a
+	// full part size only from a corroborated archive posted by the same
+	// uploader, and only when those sizes agree.
+	posterUnits := make(map[string]int64)
+	for shape, volumes := range groups {
+		for i, first := range volumes {
+			if first == nil || volumes[i-1] != nil {
+				continue
+			}
+			// Compare consecutive distinct volumes with the same listed shape.
+			end := i + 1
+			disagree := false
+			for next := volumes[end]; next != nil; next = volumes[end] {
+				disagree = disagree || next.ExpectedSegments != first.ExpectedSegments
+				end++
+			}
+			if !disagree {
+				continue
+			}
+			for volume := i; volume < end; volume++ {
+				correct(volumes[volume])
+			}
+			unit, seen := posterUnits[shape.poster]
+			if !seen {
+				posterUnits[shape.poster] = shape.unit
+			} else if unit != shape.unit {
+				posterUnits[shape.poster] = 0
+			}
+		}
+	}
+
+	for _, f := range n.Files {
+		if f.ExpectedSegments <= len(f.Segments) {
+			continue
+		}
+		unit, last := listedPartSizes(f)
+		if len(f.Segments) == 1 && f.Info.Kind == KindPar2 && f.Poster != "" {
+			unit = posterUnits[f.Poster]
+		}
+		// Article sizes are estimates. Require a material difference, and
+		// compare with this file's uniform prefix whenever one is available.
+		if last > 0 && last < unit-unit/10 {
+			correct(f)
+		}
+	}
+}
+
+// listedPartSizes returns a uniform, positive prefix size and the last size
+// for a gap-free listing. A single part has no prefix size.
+func listedPartSizes(f *File) (unit, last int64) {
+	if len(f.Segments) == 0 {
+		return 0, 0
+	}
+	if len(f.Segments) == 1 && f.Segments[0].Number == 1 {
+		return 0, f.Segments[0].Bytes
+	}
+	unit = f.Segments[0].Bytes
+	for i, s := range f.Segments {
+		if s.Number != i+1 || (i < len(f.Segments)-1 && s.Bytes != unit) {
+			return 0, 0
+		}
+	}
+	return unit, f.Segments[len(f.Segments)-1].Bytes
 }
 
 // addAlternate keeps id as a fallback for s unless it is already known.

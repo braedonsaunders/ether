@@ -1,10 +1,13 @@
 package mediabrowser
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"net/http"
+	"regexp"
 	"strings"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/frontend/kit/jellyfinweb"
 )
@@ -144,7 +147,37 @@ func (i *instance) brandingCSS() string {
 	if css, _ := cfg["customCss"].(string); len(css) <= jellyfinweb.MaxCustomCSS && strings.TrimSpace(css) != "" {
 		parts = append(parts, css)
 	}
+	if i.host.Season != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+		season := i.host.Season(ctx, 0, "jellyfin")
+		cancel()
+		if season != nil {
+			if css := jellyfinSeasonCSS(season.CSS); css != "" {
+				// Before the owner's CSS so it can still adjust the decoration.
+				parts = append([]string{css}, parts...)
+			}
+		}
+	}
 	return strings.Join(parts, "\n")
+}
+
+var seasonPseudoSelector = regexp.MustCompile(`\.ether-season(:{1,2}(?:before|after))\b`)
+
+// jellyfinSeasonCSS maps a season's .ether-season pseudo-elements onto
+// Jellyfin Web's body pseudo-elements: never clickable, hidden while a video
+// plays, still when the viewer asks for reduced motion, hung below the header.
+// Bare .ether-season selectors are never mapped onto body itself, and safety
+// overrides come last so plugin rules cannot supersede them.
+func jellyfinSeasonCSS(css string) string {
+	if strings.TrimSpace(css) == "" {
+		return ""
+	}
+	return "/* Ether season */\n" +
+		"body{--season-top:3.25em}\n" +
+		seasonPseudoSelector.ReplaceAllString(css, "body$1") + "\n" +
+		"body::before,body::after{pointer-events:none!important;z-index:5!important}\n" +
+		"body:has(.videoPlayerContainer)::before,body:has(.videoPlayerContainer)::after{display:none!important}\n" +
+		"@media (prefers-reduced-motion:reduce){body::before,body::after{animation:none!important}}\n"
 }
 
 func writeBrandingCSS(w http.ResponseWriter, css string) {

@@ -344,6 +344,9 @@ type Contributes struct {
 	// Surfaces are documents drawn in host slots: player overlays, toasts,
 	// Home rows and title panels (docs/plugin-screens.md, Surfaces).
 	Surfaces []SurfaceMeta `json:"surfaces,omitempty"`
+	// Seasons names the plugin route Ether reads seasonal occasions from
+	// (decoration CSS, accent and greeting; see seasons.go).
+	Seasons *SeasonsMeta `json:"seasons,omitempty"`
 }
 
 // MinLiveFeedIntervalSec is the lowest polling interval (in seconds) a plugin
@@ -1309,12 +1312,17 @@ type FrontendAdapterMeta struct {
 	// and may call ai.complete when permissions.ai is "complete+search" (#702).
 	// When omitted, conventional search subpaths (ending in /search, /search2,
 	// or /search3, with optional .json/.xml/.view suffix) are recognized.
-	SearchPaths []string `json:"searchPaths,omitempty"`
+	SearchPaths  []string `json:"searchPaths,omitempty"`
+	PairingPaths []string `json:"pairingPaths,omitempty"`
 	// UploadPaths opt in to disk staging for selected adapter subpaths.
 	UploadPaths []FrontendUploadPath `json:"uploadPaths,omitempty"`
 	// Icon is the adapter's own mark on the Apps page: a path to an SVG or
 	// PNG inside the package. Without one the plugin's icon stands in.
 	Icon string `json:"icon,omitempty"`
+}
+
+func (a FrontendAdapterMeta) SupportsPairing() bool {
+	return len(a.PairingPaths) > 0 && (a.Auth == "" || a.Auth == "ether_token" || a.Auth == "basic")
 }
 
 // FrontendUploadPath declares a glob and the maximum wire body size in bytes.
@@ -1338,12 +1346,26 @@ type SetupMeta struct {
 // fields is the whole step; otherwise Ether posts the step's saved
 // field values to Test, conventionally /ether/v1/setup/<key>/test.
 type SetupStep struct {
-	Key      string   `json:"key"`
-	Label    string   `json:"label"`
-	Hint     string   `json:"hint,omitempty"`
-	Fields   []string `json:"fields"` // settings field keys this step collects
-	Test     string   `json:"test"`   // plugin route, or "" for no test
-	Required bool     `json:"required"`
+	Key           string            `json:"key"`
+	Label         string            `json:"label,omitempty"`
+	Hint          string            `json:"hint,omitempty"`
+	Fields        []string          `json:"fields"` // settings field keys this step collects
+	Test          string            `json:"test"`   // plugin route, or "" for no test
+	Required      bool              `json:"required"`
+	Title         string            `json:"title,omitempty"`
+	Body          string            `json:"body,omitempty"`
+	FieldHelp     map[string]string `json:"fieldHelp,omitempty"`
+	TestLabel     string            `json:"testLabel,omitempty"`
+	ContinueLabel string            `json:"continueLabel,omitempty"`
+	SkipLabel     string            `json:"skipLabel,omitempty"`
+	Action        string            `json:"action,omitempty"`
+	ActionLabel   string            `json:"actionLabel,omitempty"`
+	WaitFor       bool              `json:"waitFor,omitempty"`
+	Optional      bool              `json:"optional,omitempty"`
+	Grant         string            `json:"grant,omitempty"`
+	AppToken      string            `json:"appToken,omitempty"`
+	Link          string            `json:"link,omitempty"`
+	LinkLabel     string            `json:"linkLabel,omitempty"`
 }
 
 // Request is one HTTP-shaped call from Ether to a plugin (SPEC §5.1.2).
@@ -2014,12 +2036,20 @@ func (e *ValidationError) Error() string {
 	return fmt.Sprintf("plugins: invalid: %s: %s", e.Fields[0].Field, e.Fields[0].Message)
 }
 
-// MetadataMeta declares a provider of canonical catalogue records. Resolution
-// happens during explicit materialization, never as part of ordinary browsing.
-// Ether-native providers implement POST /ether/metadata/resolve using
-// core.MetadataRequest and a {"title": core.Title} response.
+// MetadataMeta declares a metadata provider. By default (Source == false) it
+// resolves external list items during explicit materialization via
+// POST /ether/metadata/resolve using core.MetadataRequest and {"title": core.Title}.
+// When Source is true, the plugin also registers as a full core.MetadataSource
+// selectable as a library's "Details from" source alongside TMDB and TheTVDB,
+// serving /ether/metadata/{lookup,find,seasons,episodes,episode-orders,images,person,search,lists}.
 type MetadataMeta struct {
-	Types []string `json:"types"`
+	Types         []string `json:"types"`
+	Source        bool     `json:"source,omitempty"`
+	EpisodeOrders []string `json:"episodeOrders,omitempty"`
+	People        bool     `json:"people,omitempty"`
+	Images        bool     `json:"images,omitempty"`
+	Search        bool     `json:"search,omitempty"`
+	Lists         bool     `json:"lists,omitempty"`
 }
 
 // DirectoryMeta declares a protocol-neutral plugin discovery source.

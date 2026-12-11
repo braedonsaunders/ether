@@ -1,22 +1,16 @@
+import { ConsoleAvatar } from "../../components/ConsoleImage";
 import { useSlots, PluginActionMenu } from "../../viewspec/slots/Slots";
 import { PluginView } from "../../viewspec/PluginView";
 import { SlotAnchor } from "../../components/SlotXray";
 import { textOf } from "../../lib/extend";
 import { usePageTitle } from "../../lib/document-title";
-import { SubtabNav } from "../../components/layout";
-import {
-  Avatar,
-  Badge,
-  DetailPageLayout,
-  EmptyState,
-  Spinner,
-  toast,
-} from "@braedonsaunders/appkit-ui";
+import { PageSubtabs, PageTabBar } from "../../components/layout";
+import { Badge, EmptyState, Spinner, toast } from "@braedonsaunders/appkit-ui";
 import { ArrowLeft, CheckCircle2, Gauge, History } from "lucide-react";
 import { useCallback, useState } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { useAppOptional } from "../../app-context";
-import { PageSubtabs } from "../../components/layout";
+import { Workspace } from "../../components/workspace";
 import { Artwork } from "../../components/Artwork";
 import { Meter } from "../../components/charts";
 import { ErrorPanel, LoadingRows } from "../../components/feedback";
@@ -36,8 +30,9 @@ import { useAsync } from "../../lib/hooks";
 import { titlePosterURL } from "../../lib/titles";
 import { PAGE_HOME } from "../../lib/pages";
 import { RowBody } from "../recommendations/RowVisuals";
+import type { HubFrontendInfo } from "../apps/ConnectionHub";
+import { XtreamLogins } from "../apps/XtreamLogins";
 import { ViewerWatchlist } from "./sections/ViewerWatchlist";
-import { ViewerRecommendationLanguages } from "./ViewerRecommendationLanguages";
 import { TasteView } from "./TasteView";
 import { ViewerDashboard } from "./ViewerDashboard";
 import { ViewerAccess, ViewerAccountSync } from "./ViewerAccess";
@@ -45,11 +40,14 @@ import { ViewerActions, TvCodeForm } from "./ViewerActions";
 import { ViewerPlayback } from "./ViewerPlayback";
 import { ViewerStatus, viewerLifecycle, viewerStatus } from "./ViewerStatus";
 
+import { ViewerImports } from "./ViewerImports";
+
 const TABS = [
   "overview",
   "home",
   "taste",
   "activity",
+  "import",
   "playback",
   "limits",
   "sign-in",
@@ -71,7 +69,28 @@ export default function ViewerProfile() {
   const listTab = ["alerts", "hidden"].includes(search.get("list") ?? "")
     ? search.get("list")!
     : "watchlist";
-  const signInTab = search.get("signin") === "sync" ? "sync" : "access";
+  const signIn = search.get("signin");
+  const signInOpen = tab === "sign-in";
+  const loginApps = useAsync(
+    (signal) =>
+      signInOpen ? apiFetch<HubFrontendInfo[]>("/frontends", { signal }) : Promise.resolve([]),
+    [signInOpen],
+  );
+  const loginTabs = (loginApps.data ?? [])
+    .filter(
+      ({ descriptor, enabled }) =>
+        enabled &&
+        (descriptor.id === "xtream" ||
+          (descriptor.id.startsWith("plugin:") && descriptor.auth === "query_credentials")),
+    )
+    .map(({ descriptor }) => ({
+      key: descriptor.id,
+      label: t("{app} logins", {
+        app: descriptor.id === "xtream" ? t("IPTV") : descriptor.name || descriptor.id,
+      }),
+    }));
+  const activeLogin = loginTabs.find(({ key }) => key === signIn);
+  const signInTab = activeLogin?.key ?? (signIn === "sync" ? "sync" : "access");
 
   const viewer = useAsync<ViewerDetail | null>(() => api.viewer(id), [id]);
   const taste = useAsync(() => api.taste(id), [id]);
@@ -127,24 +146,26 @@ export default function ViewerProfile() {
   const activeViewer = v && v.id === id ? v : null;
   const tabTitle = pluginTab
     ? textOf(pluginTab.label) || pluginTab.meta?.key || null
-    : tab === "home"
-      ? t("Home")
-      : tab === "taste"
-        ? t("Taste")
-        : tab === "activity"
-          ? t("Recent activity")
-          : tab === "playback"
-            ? t("Audio & subtitles")
-            : tab === "limits"
-              ? t("Limits")
-              : tab === "sign-in"
-                ? t("Sign-in & devices")
-                : tab === "lists"
-                  ? t("Lists & alerts")
-                  : null;
+    : tab === "import"
+      ? t("Import & export")
+      : tab === "home"
+        ? t("Home")
+        : tab === "taste"
+          ? t("Taste")
+          : tab === "activity"
+            ? t("Recent activity")
+            : tab === "playback"
+              ? t("Audio & subtitles")
+              : tab === "limits"
+                ? t("Limits")
+                : tab === "sign-in"
+                  ? t("Sign-in & devices")
+                  : tab === "lists"
+                    ? t("Lists & alerts")
+                    : null;
   const subTitle =
-    tab === "sign-in" && signInTab === "sync"
-      ? t("Connected accounts")
+    tab === "sign-in"
+      ? (activeLogin?.label ?? (signInTab === "sync" ? t("Connected accounts") : null))
       : tab === "lists" && listTab === "alerts"
         ? t("Alerts")
         : tab === "lists" && listTab === "hidden"
@@ -191,60 +212,59 @@ export default function ViewerProfile() {
       viewerStatus(v) === "active");
 
   return (
-    <DetailPageLayout
-      className={tab === "limits" ? "viewer-limits-content" : undefined}
-      header={
-        <div>
-          <BackLink />
-          <div className="mt-2 flex flex-wrap items-center gap-4">
-            <Avatar src={v.thumb} name={name} size={56} />
-            <div className="min-w-0 flex-1">
-              <h1 className="flex flex-wrap items-center gap-2 text-xl font-semibold text-fg">
-                {name}
-                {life.managedBy === "plex" && plexConnected ? (
-                  <>
-                    {life.paused ? <Badge variant="warning">{t("Paused by owner")}</Badge> : null}
-                    {life.plexShared === false ? (
-                      <Badge variant="outline">{t("Not shared on plex.tv")}</Badge>
-                    ) : (
-                      <>
-                        {!life.paused ? <ViewerStatus viewer={v} /> : null}
-                        <Badge variant="secondary">{t("Managed on plex.tv")}</Badge>
-                      </>
-                    )}
-                  </>
-                ) : life.paused ? (
-                  <Badge variant="warning">{t("Paused")}</Badge>
-                ) : (
-                  <ViewerStatus viewer={v} />
-                )}
-              </h1>
-              <p className="text-sm text-fg-muted">
-                {v.username} · {t("Active {time}", { time: relativeTime(v.lastActive) })}
-              </p>
-              <ExperienceLink viewer={v} />
-            </div>
-            <PluginActionMenu
-              slot="actionMenu.viewer"
-              recordId={String(id)}
-              onRefresh={() => void viewer.reload()}
-            />
-            <ViewerActions
-              viewer={v}
-              onChange={() => {
-                void viewer.reload();
-                setSettingsRev((n) => n + 1);
-              }}
-              onRebuild={() => void refresh()}
-              rebuilding={refreshing}
-              onPreviewHome={() => setTab("home")}
-            />
-          </div>
-        </div>
+    <Workspace
+      title={name}
+      leading={<BackLink />}
+      titleIcon={<ConsoleAvatar src={v.thumb} name={name} size={40} />}
+      subtitle={
+        <>
+          {v.username} · {t("Active {time}", { time: relativeTime(v.lastActive) })}
+        </>
       }
-      subtabs={
+      titleBadges={
+        <>
+          {life.managedBy === "plex" && plexConnected ? (
+            <>
+              {life.paused ? <Badge variant="warning">{t("Paused by owner")}</Badge> : null}
+              {life.plexShared === false ? (
+                <Badge variant="outline">{t("Not shared on plex.tv")}</Badge>
+              ) : (
+                <>
+                  {!life.paused ? <ViewerStatus viewer={v} /> : null}
+                  <Badge variant="secondary">{t("Managed on plex.tv")}</Badge>
+                </>
+              )}
+            </>
+          ) : life.paused ? (
+            <Badge variant="warning">{t("Paused")}</Badge>
+          ) : (
+            <ViewerStatus viewer={v} />
+          )}
+        </>
+      }
+      status={<ExperienceLink viewer={v} />}
+      actions={
+        <>
+          <PluginActionMenu
+            slot="actionMenu.viewer"
+            recordId={String(id)}
+            onRefresh={() => void viewer.reload()}
+          />
+          <ViewerActions
+            viewer={v}
+            onChange={() => {
+              void viewer.reload();
+              setSettingsRev((n) => n + 1);
+            }}
+            onRebuild={() => void refresh()}
+            rebuilding={refreshing}
+            onPreviewHome={() => setTab("home")}
+          />
+        </>
+      }
+      tabs={
         <SlotAnchor>
-          <SubtabNav
+          <PageTabBar
             ariaLabel={t("Viewer sections")}
             active={tab}
             onSelect={setTab}
@@ -253,6 +273,7 @@ export default function ViewerProfile() {
               { key: "home", label: t("Home") },
               { key: "taste", label: t("Taste") },
               { key: "activity", label: t("Recent activity") },
+              { key: "import", label: t("Import & export") },
               { key: "playback", label: t("Audio & subtitles") },
               { key: "limits", label: t("Limits") },
               { key: "sign-in", label: t("Sign-in & devices") },
@@ -266,6 +287,7 @@ export default function ViewerProfile() {
           />
         </SlotAnchor>
       }
+      contentClassName={tab === "limits" ? "viewer-limits-content" : ""}
     >
       {pluginTab ? (
         <PluginView
@@ -297,10 +319,21 @@ export default function ViewerProfile() {
             tabs={[
               { key: "access", label: t("Access & devices") },
               { key: "sync", label: t("Connected accounts") },
+              ...loginTabs,
             ]}
           />
+          {loginApps.error ? (
+            <ErrorPanel error={loginApps.error} onRetry={() => void loginApps.reload()} />
+          ) : null}
           {signInTab === "sync" ? (
             <ViewerAccountSync key={id} viewer={v} />
+          ) : activeLogin ? (
+            <XtreamLogins
+              key={`${id}:${activeLogin.key}`}
+              viewer={id}
+              surface={activeLogin.key}
+              title={activeLogin.label}
+            />
           ) : (
             <SignInMethods
               base={`/users/${id}`}
@@ -314,18 +347,21 @@ export default function ViewerProfile() {
                 </section>
               }
               beforeDevices={
-                serverAccess ? <ConnectApps base={`/viewers/${id}`} token={getToken()} /> : null
+                serverAccess ? (
+                  <ConnectApps base={`/viewers/${id}`} token={getToken()} manageLogins />
+                ) : null
               }
             />
           )}
         </div>
       ) : tab === "home" ? (
         <TheirHome key={v.id} viewer={v} />
+      ) : tab === "import" ? (
+        <ViewerImports viewer={id} username={v.username} />
       ) : tab === "activity" ? (
         <Activity viewer={v} />
       ) : tab === "taste" ? (
         <div className="space-y-8">
-          <ViewerRecommendationLanguages key={v.id} id={v.id} />
           {taste.error ? (
             <ErrorPanel error={taste.error} onRetry={() => void taste.reload()} />
           ) : !taste.data ? (
@@ -370,7 +406,7 @@ export default function ViewerProfile() {
           ) : null}
         </div>
       )}
-    </DetailPageLayout>
+    </Workspace>
   );
 }
 
@@ -400,13 +436,7 @@ function ExperienceLink({ viewer }: { viewer: ViewerDetail }) {
 function Activity({ viewer }: { viewer: ViewerDetail }) {
   const recent = viewer.recent ?? [];
   if (recent.length === 0)
-    return (
-      <EmptyState
-        icon={<History />}
-        title={t("Nothing watched recently")}
-        description={t("Plays, finishes and abandons appear here as they happen.")}
-      />
-    );
+    return <EmptyState icon={<History />} title={t("Nothing watched recently")} />;
   return (
     <div className="overflow-auto rounded-xl border border-border bg-surface">
       <table className="w-full text-left">

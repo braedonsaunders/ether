@@ -83,10 +83,7 @@ function MDBListAccount({ viewerId }: { viewerId: number }) {
   const st = status.data;
   const connected = st.connected && !st.needsReconnect;
   return (
-    <SettingsSection
-      title="MDBList"
-      description={t("Imports this viewer's watched history and sends what they finish.")}
-    >
+    <SettingsSection title="MDBList">
       <SettingsRow
         title={t("Connection")}
         description={

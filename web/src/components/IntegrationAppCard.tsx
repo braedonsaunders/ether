@@ -153,10 +153,7 @@ export function IntegrationAppCard({
           />
         ) : null}
       </div>
-      <div className="mt-3 flex-1 space-y-1 text-sm text-fg-muted">
-        <p className="sm:truncate" title={description}>
-          {description}
-        </p>
+      <div className={cn("flex-1", details && "mt-3 space-y-1 text-sm text-fg-muted")}>
         {details}
       </div>
       {configureContent || action ? (

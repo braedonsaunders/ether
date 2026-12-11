@@ -7,16 +7,15 @@ import (
 	"github.com/braedonsaunders/ether/internal/releaseparse"
 )
 
-// RecordSearch retains descriptors from an actual requested search. It does not
-// initiate searches, grab media or claim health. Post-date accepted matches
-// open availability_gate immediately. Requested playable-mode movie searches
-// can also open it before a home date when a source passes the quality checks.
+// RecordSearch retains descriptors from an actual search so background checks
+// and local candidate lookups can reuse them. It does not initiate searches,
+// grab media, claim health, or open availability_gate without verification.
 func (s *Service) RecordSearch(ctx context.Context, t *core.Title, rs []core.Release) {
-	s.recordSearch(ctx, t, rs, !core.IsUnattendedSearch(ctx))
+	s.recordSearch(ctx, t, rs)
 }
 
-func (s *Service) recordSearch(ctx context.Context, t *core.Title, rs []core.Release, requested bool) {
-	if t == nil || !evidenceWindow(*t, s.now(), s.cfg().Availability) || !t.IsReleased(s.now()) {
+func (s *Service) recordSearch(ctx context.Context, t *core.Title, rs []core.Release) {
+	if t == nil || !s.discoverySnapshot().needsEvidence(*t) || !t.IsReleased(s.now()) {
 		return
 	}
 	feeds := map[string]core.ReleaseFeed{}
@@ -27,6 +26,7 @@ func (s *Service) recordSearch(ctx context.Context, t *core.Title, rs []core.Rel
 		}
 	}
 	policy := s.policy()
+	recorded := false
 	for _, r := range rs {
 		if ctx.Err() != nil {
 			return
@@ -41,8 +41,15 @@ func (s *Service) recordSearch(ctx context.Context, t *core.Title, rs []core.Rel
 			}
 			f = core.ReleaseFeed{ID: "probe", Name: r.Indexer, Generation: "probe", Protocol: r.Protocol, Supported: true}
 		}
-		if err := s.rememberRelease(ctx, f, *t, r, policy, requested); err != nil {
+		if err := s.remember(ctx, f, *t, r, policy); err != nil {
 			return
+		}
+		recorded = true
+	}
+	if recorded {
+		select {
+		case s.wake <- struct{}{}:
+		default:
 		}
 	}
 }
@@ -86,7 +93,7 @@ func (s *Service) seedCached(ctx context.Context) error {
 	// One local catalogue match pass, no search for the old library or missing items.
 	for _, r := range rs {
 		for _, t := range matches[r.ID] {
-			s.recordSearch(ctx, &t, []core.Release{r}, false)
+			s.recordSearch(ctx, &t, []core.Release{r})
 		}
 	}
 	return ctx.Err()
@@ -101,7 +108,10 @@ func (s *Service) retainFeed(ctx context.Context, f core.ReleaseFeed, rs []core.
 		if r.ID == "" {
 			continue
 		}
-		name := releaseparse.NormalizeTitle(releaseparse.Parse(r.Name).Title)
+		if r.Info.Title == "" && r.Name != "" {
+			r.Info = releaseparse.Parse(r.Name)
+		}
+		name := releaseparse.NormalizeTitle(r.Info.Title)
 		if name == "" {
 			continue
 		}

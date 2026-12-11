@@ -252,6 +252,12 @@ func WithMediaURLPolicy(ctx context.Context) context.Context {
 	return context.WithValue(ctx, mediaURLPolicyKey{}, true)
 }
 
+// WithoutMediaURLPolicy removes inherited media access so an explicit
+// destination grant controls which hosts may resolve to private addresses.
+func WithoutMediaURLPolicy(ctx context.Context) context.Context {
+	return context.WithValue(ctx, mediaURLPolicyKey{}, false)
+}
+
 func hasMediaURLPolicy(ctx context.Context) bool {
 	enabled, _ := ctx.Value(mediaURLPolicyKey{}).(bool)
 	return enabled
@@ -347,6 +353,16 @@ func decisionFromContext(ctx context.Context) (*routeDecision, bool) {
 	return dec, ok && dec != nil
 }
 
+// OriginalDialAddress returns the hostname and port for a direct guarded
+// dial. Connection accounting can use this key while dialing the pinned IP.
+func OriginalDialAddress(ctx context.Context, addr string) string {
+	if dec, ok := decisionFromContext(ctx); ok && dec.proxy == nil {
+		_, port, _ := net.SplitHostPort(dec.targetAddr)
+		return net.JoinHostPort(dec.host, port)
+	}
+	return addr
+}
+
 // proxyFromDecision is the Proxy func of the inner proxied transports.
 // It returns the proxy decided once for this request (stored in its
 // context) and never calls the owner's selector again — a stateful
@@ -374,7 +390,7 @@ func cloneTLSConfig(cfg *tls.Config) *tls.Config {
 // in TLS whose ServerName is the ORIGINAL hostname from the request's
 // route decision — never the shared transport's mutable config, which
 // is only cloned here, per connection.
-func (g *Guard) dialTLSContext(dial func(ctx context.Context, network, addr string) (net.Conn, error), base *tls.Config) func(ctx context.Context, network, addr string) (net.Conn, error) {
+func (g *Guard) dialTLSContext(dial func(ctx context.Context, network, addr string) (net.Conn, error), base *tls.Config, timeout time.Duration) func(ctx context.Context, network, addr string) (net.Conn, error) {
 	return func(ctx context.Context, network, addr string) (net.Conn, error) {
 		plain, err := dial(ctx, network, addr)
 		if err != nil {
@@ -391,8 +407,17 @@ func (g *Guard) dialTLSContext(dial func(ctx context.Context, network, addr stri
 			}
 			cfg.ServerName = name
 		}
-		// The transport handshakes a returned *tls.Conn itself.
-		return tls.Client(plain, cfg), nil
+		conn := tls.Client(plain, cfg)
+		if timeout > 0 {
+			// net/http's handshake timeout is bypassed by a custom TLS dialer.
+			handshakeCtx, cancel := context.WithTimeout(ctx, timeout)
+			defer cancel()
+			if err := conn.HandshakeContext(handshakeCtx); err != nil {
+				_ = plain.Close()
+				return nil, err
+			}
+		}
+		return conn, nil
 	}
 }
 
@@ -871,7 +896,7 @@ func (g *Guard) policyTransport(base http.RoundTripper, trusted bool) http.Round
 	}
 	direct.DialContext = dial
 	direct.Dial = nil //nolint:staticcheck // clear a caller's legacy hook so nothing bypasses the guarded dialer
-	direct.DialTLSContext = g.dialTLSContext(dial, ht.TLSClientConfig)
+	direct.DialTLSContext = g.dialTLSContext(dial, ht.TLSClientConfig, ht.TLSHandshakeTimeout)
 	direct.DialTLS = nil //nolint:staticcheck // clear a caller's legacy hook so nothing bypasses the guarded dialer
 	direct.OnProxyConnectResponse = nil
 	proxied := ht.Clone()

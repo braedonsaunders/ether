@@ -76,6 +76,29 @@ func TestEmbyListFieldsEmitsRequestedCollections(t *testing.T) {
 	}
 }
 
+func TestEmbyInfuseListFileIncludesUncachedMovie(t *testing.T) {
+	i := &instance{protocol: "emby"}
+	r := withJellyfinListFiles(httptest.NewRequest("GET", "/Users/1/Items?Fields=Etag,MediaSources,Path", nil))
+	r.Header.Set("X-Emby-Client", "Infuse-Direct")
+	title := frontend.Title{Key: 5, Type: "movie", Title: "Sintel", Year: 2010, Runtime: 15 * time.Minute}
+	item := i.itemDTO(r, title, frontend.WatchStatus{})
+	i.shapeJellyfinItem(r, &frontend.Viewer{ID: 1}, item, title)
+	i.embyListFields(r, item)
+	sources, ok := item["MediaSources"].([]any)
+	if !ok || len(sources) != 1 || item["Etag"] == nil || item["Path"] != "/Movies/Sintel (2010)/Sintel (2010).mkv" {
+		t.Fatalf("uncached browse row: %#v", item)
+	}
+	source := sources[0].(map[string]any)
+	if source["ItemId"] != item["Id"] || source["Path"] != item["Path"] || source["SupportsDirectPlay"] != false {
+		t.Fatalf("uncached browse source: %#v", source)
+	}
+	placeholder := map[string]any{"Id": item["Id"], "IsPlaceHolder": true}
+	i.embyInfuseListFile(r, placeholder, title)
+	if placeholder["Path"] != nil || placeholder["MediaSources"] != nil {
+		t.Fatalf("placeholder offered playback metadata: %#v", placeholder)
+	}
+}
+
 // TestEmbySeriesDetailFacts checks the series-only detail keys Emby clients
 // read: an empty AirDays array, the default Aired display order and the
 // season child count.

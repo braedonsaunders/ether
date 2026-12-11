@@ -46,7 +46,15 @@ func dvrTestClock() (func() time.Time, func(context.Context, time.Duration)) {
 		func(_ context.Context, delay time.Duration) { elapsed.Add(int64(delay)) }
 }
 
+func mockDVRFreeSpace(t *testing.T) {
+	t.Helper()
+	old := dvrDiskUsage
+	dvrDiskUsage = func(string) (int64, int64, error) { return 1 << 40, 1 << 40, nil }
+	t.Cleanup(func() { dvrDiskUsage = old })
+}
+
 func TestDVRRecorderWritesSessionSegments(t *testing.T) {
+	mockDVRFreeSpace(t)
 	nowFn, wait := dvrTestClock()
 	dir := t.TempDir()
 	owner := &core.User{ID: 1, IsOwner: true}
@@ -263,6 +271,7 @@ func TestDVRCancelBeforeOpenMarksCancelledNotFailed(t *testing.T) {
 }
 
 func TestDVRRecorderFailsWithoutMedia(t *testing.T) {
+	mockDVRFreeSpace(t)
 	nowFn, wait := dvrTestClock()
 	dir := t.TempDir()
 	owner := &core.User{ID: 1, IsOwner: true}

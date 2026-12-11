@@ -252,6 +252,10 @@ func ArtworkRowsFrom(ctx context.Context) *ArtworkRows {
 // ImmutableArtworkPrefix marks grants whose descriptor pins a TMDB image path.
 const ImmutableArtworkPrefix = "immutable-artwork/"
 
+// PersonalPosterPrefix marks a lazily extracted video frame poster for a
+// personal local file (`personal-poster/<fileID>/<mtimeNano>`).
+const PersonalPosterPrefix = "personal-poster/"
+
 // LibraryCollagePrefix marks a generated library-view collage. The remainder
 // is the hex identity of the view and the child posters it was built from.
 const LibraryCollagePrefix = "library-collage/"

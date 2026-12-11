@@ -118,10 +118,14 @@ func (l sessionLive) Serve(w http.ResponseWriter, r *http.Request, viewer *core.
 	clean := r.Clone(r.Context())
 	clean.Header = r.Header.Clone()
 	clean.Header.Del("X-Plex-Token")
-	clean.URL.RawQuery = ""
+	query := url.Values{}
 	if offset := r.URL.Query().Get("offset"); offset != "" {
-		clean.URL.RawQuery = url.Values{"offset": []string{offset}}.Encode()
+		query.Set("offset", offset)
 	}
+	if r.URL.Query().Get(livetv.LiveCaptionMediaParam) == "1" {
+		query.Set(livetv.LiveCaptionMediaParam, "1")
+	}
+	clean.URL.RawQuery = query.Encode()
 	if normalizeLiveTail(tail) == "stream.ts" {
 		// Continuous MPEG-TS for IPTV apps that ask for ".ts". Timelines that
 		// are not MPEG-TS fall back to the HLS playlist beside it without

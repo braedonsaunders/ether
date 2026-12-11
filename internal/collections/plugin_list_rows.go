@@ -2,6 +2,7 @@ package collections
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -98,9 +99,8 @@ func (s *Service) pluginListRow(ctx context.Context, user *core.User, id string)
 	e.usedAt = now
 	stale := e.builtAt.IsZero() || now.Sub(e.builtAt) >= ttl
 	if stale && !e.building && now.Sub(e.failedAt) >= listRowRetry {
-		e.building = true
 		sp := s.pluginListSpec(kind, kindID, params)
-		go s.readPluginList(sig, sp)
+		e.building = s.background.Start(func(ctx context.Context) { s.readPluginList(ctx, sig, sp) })
 	}
 	keys, media := e.keys, e.media
 	c.mu.Unlock()
@@ -142,29 +142,42 @@ func (s *Service) pluginListRow(ctx context.Context, user *core.User, id string)
 }
 
 // readPluginList reads one list in the background and keeps its titles.
-func (s *Service) readPluginList(sig string, sp core.CollectionSpec) {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+func (s *Service) readPluginList(parent context.Context, sig string, sp core.CollectionSpec) {
+	ctx, cancel := context.WithTimeout(parent, 2*time.Minute)
 	defer cancel()
 	res, err := s.evaluate(ctx, sp, evalOptions{seed: sig, persist: true})
-	c := s.listRowCache()
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	e := c.entries[sig]
-	if e == nil {
-		return
-	}
-	e.building = false
-	if err != nil {
-		e.failedAt = s.now()
-		s.log.Warn("collections: plugin list row", "source", sig, "err", err)
-		return
-	}
 	keys := res.keys
 	if len(keys) > listRowLimit {
 		keys = keys[:listRowLimit]
 	}
+	if err == nil && len(keys) > 0 {
+		s.promoteMembers(ctx, keys)
+	}
+	c := s.listRowCache()
+	c.mu.Lock()
+	e := c.entries[sig]
+	if e == nil {
+		c.mu.Unlock()
+		return
+	}
+	e.building = false
+	kept := len(e.keys)
+	if err != nil || (len(keys) == 0 && (res.incomplete || kept > 0)) {
+		e.failedAt = s.now()
+		c.mu.Unlock()
+		if err != nil {
+			s.log.Warn("collections: plugin list row", "source", sig, "err", err)
+		} else {
+			s.log.Warn("collections: plugin list row returned no items; keeping previous titles", "source", sig, "incomplete", res.incomplete, "kept", kept)
+		}
+		return
+	}
+	changed := !slices.Equal(e.keys, keys) || (len(keys) > 0 && e.media != sp.MediaType)
 	e.keys, e.media, e.builtAt = keys, sp.MediaType, s.now()
-	go s.notifyBuilt()
+	c.mu.Unlock()
+	if changed {
+		s.notifyBuilt()
+	}
 }
 
 func (c *listRows) evictOldestLocked() {
@@ -206,7 +219,7 @@ func (s *Service) purgeSpecs(ctx context.Context, where string, args ...any) err
 	}
 	defer tx.Rollback()
 	for _, id := range ids {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM collections_members WHERE spec_id=?`, id); err != nil {
+		if err := s.clearStoredMembersTx(ctx, tx, id); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM collections_specs WHERE id=?`, id); err != nil {

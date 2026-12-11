@@ -155,6 +155,9 @@ func (v Visibility) titleScope(ctx context.Context, viewer *core.User, title *co
 	if v.SectionFor == nil {
 		return ctx, true
 	}
+	if title.Key.IsLocalPersonalKey() && title.LibraryID > 0 {
+		return ctx, SectionAllowed(viewer, int(title.LibraryID))
+	}
 	id, ok := v.SectionFor(title.Type)
 	if !ok {
 		switch title.Type {
@@ -1983,6 +1986,9 @@ func AudioPositionForLanguage(info core.MediaInfo, lang string) int {
 
 // PickAudio selects an audio stream position, or -1 when none exists.
 func PickAudio(info core.MediaInfo, langs []string) int {
+	if info.PreferredAudioLanguage != "" {
+		langs = append([]string{info.PreferredAudioLanguage}, langs...)
+	}
 	// A wanted language heard only as commentary/AD is kept as a last
 	// resort: any main track (default-flagged first) plays before it.
 	wantedNonMain := -1
@@ -1997,6 +2003,11 @@ func PickAudio(info core.MediaInfo, langs []string) int {
 				continue
 			}
 			tier := langtag.MatchTier(lang, st.Language)
+			if lang == info.PreferredAudioLanguage {
+				for _, tag := range langtag.EffectiveLanguages(st.Language, st.Title) {
+					tier = max(tier, langtag.MatchTier(lang, tag))
+				}
+			}
 			if tier == 0 {
 				continue
 			}

@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/artwork"
+	kitimages "github.com/braedonsaunders/ether/internal/frontend/kit/images"
 	"github.com/braedonsaunders/ether/internal/operatorpolicy"
 	"github.com/go-chi/chi/v5"
 	"golang.org/x/image/draw"
@@ -352,7 +353,7 @@ func (s *Service) fetchLinkPoster(ctx context.Context, raw string) ([]byte, erro
 	if err != nil || len(data) == 0 {
 		return nil, ErrNotFound
 	}
-	src, _, err := image.Decode(bytes.NewReader(data))
+	src, err := kitimages.DecodeRaster(data)
 	if err != nil {
 		return nil, ErrNotFound
 	}
@@ -399,8 +400,7 @@ func (s *Service) libraryDerived(ctx context.Context, a LibraryAsset, wave bool)
 			}
 		}
 		if a.Kind == "image" {
-			var e error
-			src, _, e = image.Decode(bytes.NewReader(data))
+			src, e = kitimages.DecodeRaster(data)
 			if e != nil {
 				return nil, e
 			}

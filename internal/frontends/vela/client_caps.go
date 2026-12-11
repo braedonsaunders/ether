@@ -21,6 +21,10 @@ func clientBitrateKbps(bps int) int {
 
 // Detail and Play build the same declaration with current network and owner rules.
 func (i *instance) clientCapabilities(r *http.Request, v *frontend.Viewer, c client) (frontend.CapabilityResult, error) {
+	if c.AudioOutput != nil && len(c.AudioCodecs) > 0 && !slices.ContainsFunc(c.AudioCodecs, frontend.IsEAC3) &&
+		(slices.ContainsFunc(c.AudioOutput.Passthrough, frontend.IsEAC3) || slices.ContainsFunc(c.AudioOutput.Immersive, frontend.IsEAC3)) {
+		c.AudioCodecs = append(slices.Clone(c.AudioCodecs), "eac3")
+	}
 	audioCodecs := strings.Join(c.AudioCodecs, ",")
 	maxBitrate := max(c.MaxBitrate, 0)
 	maxHeight := max(c.MaxHeight, 0)

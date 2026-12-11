@@ -21,6 +21,8 @@ var ErrUnauthorized = core.ErrUnauthorized
 // It shares identity with the domain error for errors.Is checks.
 var ErrNotAvailable = core.ErrNotAvailable
 
+var ErrUnsupported = core.ErrUnsupported
+
 // ErrPlexNotShared identifies a valid plex.tv account without access to this server.
 var ErrPlexNotShared = auth.ErrPlexNotShared
 

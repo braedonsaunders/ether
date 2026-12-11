@@ -961,13 +961,14 @@ func (s *Service) PlayTimeline(ctx context.Context, id string) (*PlayTimeline, e
 	var (
 		startedSec, endedSec                    int64
 		errText                                 string
+		attemptMS                               sql.NullInt64
 		measured, played, pictured, startFailed int
 		foundRow                                bool
 	)
 	err := s.db.QueryRowContext(ctx,
-		`SELECT started,ended,error,measured,played,pictured,start_failed FROM stats_plays WHERE id=?`,
+		`SELECT started,ended,error,measured,played,pictured,start_failed,attempt_ms FROM stats_plays WHERE id=?`,
 		rowID,
-	).Scan(&startedSec, &endedSec, &errText, &measured, &played, &pictured, &startFailed)
+	).Scan(&startedSec, &endedSec, &errText, &measured, &played, &pictured, &startFailed, &attemptMS)
 	switch {
 	case err == nil:
 		foundRow = true
@@ -997,6 +998,14 @@ func (s *Service) PlayTimeline(ctx context.Context, id string) (*PlayTimeline, e
 			start = now
 		}
 		out.StartedMS = start.UnixMilli()
+	}
+
+	if attemptMS.Valid && out.Failed && strings.HasPrefix(rowID, refusalRowPrefix) {
+		out.Entries = []TimelineEntry{
+			{Seq: 1, AtMS: out.StartedMS, Type: "event", Kind: "request", Level: "info", Message: "Playback requested"},
+			{Seq: 2, AtMS: out.StartedMS + attemptMS.Int64, OffsetMS: attemptMS.Int64, Type: "event", Kind: "error", Level: "error", Message: "Playback failed", Detail: out.Error},
+		}
+		return out, nil
 	}
 
 	rows, err := s.db.QueryContext(ctx,

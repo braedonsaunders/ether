@@ -66,7 +66,7 @@ func (s *Server) admitStart(w http.ResponseWriter, r *http.Request) *http.Reques
 		}
 	}
 	if s.decisionArmed(pr, p.key) {
-		if !p.key.IsPluginKey() {
+		if !s.isExpKindKey(p.key) {
 			return r
 		}
 		if e, ok := s.transcodes.get(p.sessionID); ok && e.playID != "" {

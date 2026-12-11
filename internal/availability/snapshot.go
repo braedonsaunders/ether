@@ -15,6 +15,7 @@ import (
 type discoverySnapshot struct {
 	showUpcomingMovies bool
 	now                time.Time
+	episodeGateCutoff  time.Time
 	availability       config.Availability
 	policy             string
 	gatePolicy         string
@@ -39,6 +40,7 @@ func (s *Service) discoverySnapshot() discoverySnapshot {
 	return discoverySnapshot{
 		showUpcomingMovies: c.Catalog.ShowUpcomingMovies,
 		now:                s.now(),
+		episodeGateCutoff:  s.episodeGateCutoff,
 		availability:       a,
 		policy:             policy,
 		gatePolicy:         computeGatePolicy(policy, usenet, torrent, feeds),
@@ -49,10 +51,16 @@ func (s *Service) discoverySnapshot() discoverySnapshot {
 }
 
 func (input discoverySnapshot) usable(protocol string) bool {
-	if protocol == core.ProtocolTorrent {
+	switch protocol {
+	case core.ProtocolTorrent:
 		return input.torrent
+	case core.ProtocolHTTP, "direct":
+		return true
+	case "", "usenet":
+		return input.usenet
+	default:
+		return false
 	}
-	return input.usenet
 }
 
 func (input discoverySnapshot) retentionCutoff() time.Time {

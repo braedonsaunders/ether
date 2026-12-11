@@ -87,7 +87,7 @@ func TestAdapterStreamURLRefusesForeignAndUnknown(t *testing.T) {
 }
 
 func TestAdapterStreamURLOptionsSourceAndBoundedPartIndex(t *testing.T) {
-	a := setupTestApp(t, true)
+	a := setupTestAppWith(t, true, Options{fixtureDisablePluginWriteChunkBudget: true})
 	ctx := context.Background()
 	if a.libraries == nil || a.pluginsRT == nil || a.pluginsRT.pluginitems == nil {
 		t.Skip("no libraries or plugin runtime in this build")
@@ -407,9 +407,12 @@ func TestAdapterHostedBlobAuthorization(t *testing.T) {
 func TestAdapterKindVisibleAndBrowseRules(t *testing.T) {
 	var hour atomic.Int64
 	hour.Store(12)
-	a := setupTestAppWith(t, true, Options{fixtureNow: func() time.Time {
-		return time.Date(2026, time.December, 8, int(hour.Load()), 0, 0, 0, time.UTC)
-	}})
+	a := setupTestAppWith(t, true, Options{
+		fixtureDisablePluginWriteChunkBudget: true,
+		fixtureNow: func() time.Time {
+			return time.Date(2026, time.December, 8, int(hour.Load()), 0, 0, 0, time.UTC)
+		},
+	})
 	ctx := context.Background()
 	if a.libraries == nil || a.pluginsRT == nil || a.pluginsRT.pluginitems == nil {
 		t.Skip("no libraries or plugin runtime in this build")
@@ -746,7 +749,7 @@ func TestAdapterKindVisibleAndBrowseRules(t *testing.T) {
 // prepends that origin or falls back to the adapter's first path-prefixed
 // published address while keeping the default root-relative.
 func TestAdapterOriginHeaderAndAbsoluteStreamURL(t *testing.T) {
-	a := setupTestApp(t, true)
+	a := setupTestAppWith(t, true, Options{fixtureDisablePluginWriteChunkBudget: true})
 	ctx := context.Background()
 	if a.libraries == nil || a.pluginsRT == nil || a.pluginsRT.pluginitems == nil {
 		t.Skip("no libraries or plugin runtime in this build")

@@ -26,6 +26,17 @@ func usenetOnlyConfigured(cfg config.Resolver) bool {
 	return cfg.SourceAlwaysFirst && usenetFirstConfigured(cfg)
 }
 
+// pinSkippedByRoutingNote is the pin status shown when "Always Usenet" skips a
+// pin that is not a Usenet release.
+const pinSkippedByRoutingNote = "skipped: Always Usenet only uses Usenet"
+
+// pinExcludedByRouting reports whether "Always Usenet" excludes rel, so an
+// owner pin on it cannot apply. It matches allowsExplicit when only is set.
+// Resolver and playback both read pins through pinForResolve, so they agree.
+func pinExcludedByRouting(cfg config.Resolver, rel core.Release) bool {
+	return usenetOnlyConfigured(cfg) && rel.Protocol != core.ProtocolUsenet
+}
+
 func (r *usenetRouting) allows(rel core.Release) bool {
 	if r == nil {
 		return true

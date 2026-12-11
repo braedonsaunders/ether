@@ -14,7 +14,7 @@ func (s *Service) stereoRelease(r core.Release) bool {
 }
 
 func preferredStereo(c candidate, profile core.QualityProfile, caps core.ClientCaps) bool {
-	return c.videoPenalty == 0 && releaseparse.AutoStereo(c.rel.Info.Stereo3D, profile.ThreeDMode, caps)
+	return c.preferredStereo || (c.videoPenalty == 0 && releaseparse.AutoStereo(c.rel.Info.Stereo3D, profile.ThreeDMode, caps))
 }
 
 func splitStereoCandidates(candidates []candidate) (stereo, regular []candidate) {

@@ -112,6 +112,9 @@ type Title struct {
 	// (empty for catalogue titles); LibraryID is the owning library, set so
 	// protocols can type and section a plugin item without a re-lookup.
 	KindLevel        string                 `json:"kindLevel,omitempty"`
+	KindLabel        string                 `json:"kindLabel,omitempty"`
+	ContentKind      MediaType              `json:"contentKind,omitempty"`
+	ItemRef          ItemRef                `json:"itemRef,omitempty"`
 	LibraryID        LibraryID              `json:"-"`
 	ItemIndex        int                    `json:"-"`
 	OrderedList      bool                   `json:"-"` // plugin level with explicit ordered membership
@@ -382,6 +385,9 @@ func (videoTranscodingDisabledError) Error() string {
 
 func (videoTranscodingDisabledError) Unwrap() error { return ErrNotAvailable }
 
+// ErrSourceLayoutUnknown means structural validation ended before the media files could be identified.
+var ErrSourceLayoutUnknown = errors.New("media files could not be identified")
+
 // ErrKindCandidatesRejected means the plugin received releases but returned
 // no playable candidate.
 var ErrKindCandidatesRejected = fmt.Errorf("releases found but rejected: %w", ErrReleaseRejected)
@@ -390,6 +396,17 @@ var ErrKindCandidatesRejected = fmt.Errorf("releases found but rejected: %w", Er
 type PlaybackRejectionReason uint8
 
 const PlaybackRejectionSceneDateMismatch PlaybackRejectionReason = 1
+
+// NoProfileReleaseError carries the quality profile used for a search with no match.
+type NoProfileReleaseError struct {
+	Profile string
+}
+
+func (e *NoProfileReleaseError) Error() string {
+	return fmt.Sprintf("No release matched this viewer's quality profile (%s)", e.Profile)
+}
+
+func (e *NoProfileReleaseError) Unwrap() error { return ErrNotAvailable }
 
 // RequiredAudioLanguageError reports that no release matched the quality
 // profile's required Audio language. It unwraps to ErrNotAvailable so existing
@@ -686,6 +703,8 @@ type ClientCaps struct {
 	Containers     []string `json:"containers"`              // mp4, mkv, mpegts
 	HLSContainers  []string `json:"hlsContainers,omitempty"` // explicit segmented output targets; distinct from direct-play containers
 	MaxBitrateKbps int      `json:"maxBitrateKbps"`          // 0 = unlimited
+	// ExplicitMaxBitrate distinguishes a per-play limit from a standing device profile.
+	ExplicitMaxBitrate bool `json:"explicitMaxBitrate,omitempty"`
 	// NoVideoTranscode is the owner's per-viewer switch: this viewer's video is
 	// played or remuxed as it is, never re-encoded. Audio may still convert.
 	NoVideoTranscode     bool                `json:"noVideoTranscode,omitempty"`
@@ -768,8 +787,11 @@ type AudioLimit struct {
 // IsSurroundAudioCodec reports the Dolby and DTS formats (AC-3, E-AC-3,
 // TrueHD, DTS) that the surround conversion rule replaces with AAC.
 func IsSurroundAudioCodec(c string) bool {
+	if IsEAC3(c) {
+		return true
+	}
 	switch strings.ToLower(strings.TrimSpace(c)) {
-	case "eac3", "ec3", "e-ac3", "ac3", "dts", "dtshd", "dts-hd", "dtshd_ma", "dca", "dca-ma", "truehd", "mlp":
+	case "ac3", "dts", "dtshd", "dts-hd", "dtshd_ma", "dca", "dca-ma", "truehd", "mlp":
 		return true
 	}
 	return false
@@ -849,6 +871,10 @@ func canonicalContainer(ct string) string {
 	return s
 }
 
+func IsEAC3(codec string) bool {
+	return canonicalAudioCodec(codec) == "eac3"
+}
+
 func canonicalAudioCodec(codec string) string {
 	s := strings.ToLower(strings.TrimSpace(codec))
 	if strings.HasPrefix(s, "pcm_") {
@@ -857,7 +883,7 @@ func canonicalAudioCodec(codec string) string {
 	switch s {
 	case "mp4a":
 		return "aac"
-	case "ec3", "e-ac3":
+	case "eac3", "ec3", "ec-3", "e-ac3", "e-ac-3", "eac3-joc":
 		return "eac3"
 	case "ac-3":
 		return "ac3"

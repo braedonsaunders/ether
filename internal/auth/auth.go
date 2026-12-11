@@ -288,15 +288,16 @@ type Validator interface {
 	// core.ErrUnauthorized means the token is invalid; other errors mean
 	// plex.tv could not answer.
 	Account(ctx context.Context, token string) (*plextv.Account, error)
-	// HasServer reports whether token's resources list includes this
-	// server (i.e. the account was granted access).
-	HasServer(ctx context.Context, token string) (bool, error)
+	// HasServer checks whether the account owns or has shared access to the
+	// claimed server.
+	HasServer(ctx context.Context, token string, accountID, ownerID int64) (bool, error)
 }
 
 // PlexTVValidator is the production Validator.
 type PlexTVValidator struct {
-	Client    *plextv.Client
-	MachineID string
+	Client       *plextv.Client
+	MachineID    string
+	ClaimedOwner func() int64
 }
 
 // Account implements Validator.
@@ -305,12 +306,30 @@ func (v PlexTVValidator) Account(ctx context.Context, token string) (*plextv.Acc
 }
 
 // HasServer implements Validator.
-func (v PlexTVValidator) HasServer(ctx context.Context, token string) (bool, error) {
-	_, err := v.Client.FindServer(ctx, token, v.MachineID)
-	if errors.Is(err, core.ErrNotFound) {
-		return false, nil
+func (v PlexTVValidator) HasServer(ctx context.Context, token string, accountID, ownerID int64) (bool, error) {
+	if accountID <= 0 || ownerID <= 0 || v.MachineID == "" || v.ClaimedOwner == nil || v.ClaimedOwner() != ownerID {
+		return false, core.ErrUnauthorized
 	}
-	return err == nil, err
+	resources, err := v.Client.Resources(ctx, token)
+	if err != nil {
+		return false, err
+	}
+	if v.ClaimedOwner() != ownerID {
+		return false, core.ErrUnauthorized
+	}
+	for _, resource := range resources {
+		if !strings.EqualFold(resource.ClientIdentifier, v.MachineID) || !resource.ProvidesServer() {
+			continue
+		}
+		if resource.Owned {
+			if accountID == ownerID {
+				return true, nil
+			}
+		} else if resource.OwnerID != nil && *resource.OwnerID == ownerID {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // Options configures the Service.
@@ -998,6 +1017,8 @@ func (s *Service) validate(ctx context.Context, token, h string) (*core.User, Ac
 }
 
 func (s *Service) validateOnce(ctx context.Context, token, h string) (validation, error) {
+	// Prefer the owner-side share sync so newly learned friends retain the
+	// library limits and profile supplied by the server's share list.
 	if refresh := s.unknownTokenRefresher(); refresh != nil {
 		_ = refresh(ctx)
 		if u, acc, matched, err := s.acceptDurable(h, s.o.Now()); matched {
@@ -1059,10 +1080,27 @@ func (s *Service) validateOnce(ctx context.Context, token, h string) (validation
 		// The owner signed in on another device.
 	case knownFriend:
 		// A friend from the last sync, using a personal token.
+	case owner == 0:
+		s.rejectNotShared(h, acct.ID)
+		return validation{plexID: acct.ID, notShared: true}, core.ErrUnauthorized
 	default:
 		s.membershipMu.Unlock()
-		ok, err := s.o.Validator.HasServer(ctx, token)
+		ok, err := s.o.Validator.HasServer(ctx, token, acct.ID, owner)
 		s.membershipMu.Lock()
+		if s.OwnerPlexID() != owner {
+			return validation{plexID: acct.ID, notShared: true}, core.ErrUnauthorized
+		}
+		// A friend may have been synced while the resource request was in
+		// flight. Use that membership and its restrictions when available.
+		s.mu.RLock()
+		currentID := s.byPlex[acct.ID]
+		current := s.users[currentID]
+		synced := current != nil && current.Active && current.Origin == originFriend
+		s.mu.RUnlock()
+		if synced {
+			localID = currentID
+			break
+		}
 		if err != nil {
 			if errors.Is(err, core.ErrUnauthorized) {
 				s.reject(h)
@@ -1077,7 +1115,7 @@ func (s *Service) validateOnce(ctx context.Context, token, h string) (validation
 		}
 		if !ok {
 			if known {
-				if _, err := s.db.ExecContext(ctx, `UPDATE auth_users SET active=0, plex_shared=0 WHERE id=? AND is_owner=0`, localID); err != nil {
+				if _, err := s.db.ExecContext(ctx, `UPDATE auth_users SET active=0, plex_shared=0 WHERE id=? AND origin=? AND is_owner=0`, localID, originValidated); err != nil {
 					return validation{}, err
 				}
 				s.gen.Add(1)
@@ -1092,7 +1130,7 @@ func (s *Service) validateOnce(ctx context.Context, token, h string) (validation
 		}
 		// A sync may have revoked this account during HasServer. The upsert
 		// preserves active=0 on existing rows; activeUser below then refuses it.
-		id, err := s.upsertValidated(ctx, acct)
+		id, err := s.upsertValidated(ctx, acct, owner)
 		if err != nil {
 			return validation{}, err
 		}
@@ -1261,21 +1299,27 @@ func (s *Service) FlushSeen(ctx context.Context) error {
 	return nil
 }
 
-func (s *Service) upsertValidated(ctx context.Context, a *plextv.Account) (int64, error) {
+func (s *Service) upsertValidated(ctx context.Context, a *plextv.Account, owner int64) (int64, error) {
 	now := s.o.Now().Unix()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, err
 	}
 	defer tx.Rollback()
-	_, err = tx.ExecContext(ctx, `
+	result, err := tx.ExecContext(ctx, `
 INSERT INTO auth_users (plex_id, uuid, username, title, email, thumb, is_home, restricted, active, origin, created_at, updated_at)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
+SELECT CAST(? AS BIGINT), ?, ?, ?, ?, ?, CAST(? AS INTEGER), CAST(? AS INTEGER), 1, ?, CAST(? AS BIGINT), CAST(? AS BIGINT)
+WHERE EXISTS (SELECT 1 FROM auth_users WHERE is_owner=1 AND plex_id=?)
 ON CONFLICT(plex_id) DO UPDATE SET uuid=excluded.uuid, username=excluded.username, title=excluded.title,
 	email=excluded.email, thumb=excluded.thumb, updated_at=excluded.updated_at`,
-		a.ID, a.UUID, a.Username, a.DisplayName(), a.Email, a.Thumb, store.BoolInt(a.Home), store.BoolInt(a.Restricted), originValidated, now, now)
+		a.ID, a.UUID, a.Username, a.DisplayName(), a.Email, a.Thumb, store.BoolInt(a.Home), store.BoolInt(a.Restricted), originValidated, now, now, owner)
 	if err != nil {
 		return 0, fmt.Errorf("auth: save user: %w", err)
+	}
+	if n, err := result.RowsAffected(); err != nil {
+		return 0, err
+	} else if n == 0 {
+		return 0, core.ErrUnauthorized
 	}
 	if err := upsertPlexLink(ctx, tx, a.ID, a.DisplayName(), now); err != nil {
 		return 0, err

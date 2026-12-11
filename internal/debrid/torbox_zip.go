@@ -127,7 +127,7 @@ func (p *torBox) acquireFromZip(
 		return nil, zipErr("could not link zip", err)
 	}
 
-	zr, err := newHTTPZipReaderAt(inspectCtx, p.opts.HTTPClient, dl.URL, outer.Size)
+	zr, err := newHTTPZipReaderAt(withMediaOrigin(inspectCtx, p.mediaOrigin, dl.URL), p.opts.MediaHTTPClient, dl.URL, outer.Size)
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()

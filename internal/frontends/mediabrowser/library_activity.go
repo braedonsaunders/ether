@@ -7,6 +7,8 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/google/uuid"
+
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/paging"
@@ -79,13 +81,28 @@ func (i *instance) libraryActivity(w http.ResponseWriter, r *http.Request, lates
 		return
 	}
 	view, isView, err := activityView(r)
+	jellyfinLatest := latest && i.protocol == "jellyfin"
+	if err != nil && jellyfinLatest {
+		parents := libraryParents(r)
+		if len(parents) == 1 {
+			if parent, parseErr := uuid.Parse(strings.TrimSpace(parents[0])); parseErr == nil {
+				// Jellyfin uses the zero GUID for an unscoped request.
+				// An unfamiliar ID identifies a shelf we cannot serve.
+				view, isView, err = "", parent == uuid.Nil, nil
+			}
+		}
+	}
 	if err != nil {
 		http.NotFound(w, r)
 		return
 	}
 	if !isView {
-		// A parentId naming an item scopes a resume row to that series or
-		// season. Latest has no item-parent form here, so it stays a 404.
+		// Resume can scope to a series or season. Jellyfin Home can
+		// render a shelf whose parent has no Latest feed as an empty list.
+		if jellyfinLatest {
+			i.replyItems(w, r, []any{})
+			return
+		}
 		if latest {
 			http.NotFound(w, r)
 			return
@@ -244,10 +261,10 @@ func (i *instance) libraryActivity(w http.ResponseWriter, r *http.Request, lates
 		}
 	}
 	if err != nil {
-		if latest && errors.Is(err, frontend.ErrNotFound) && view != "" && i.viewerHasView(r, viewer, view) {
-			// A library the viewer sees but that has no latest feed (a
-			// plugin library) has nothing recently added; Jellyfin Web asks
-			// for every view on its home screen.
+		if latest && errors.Is(err, frontend.ErrNotFound) && view != "" && (jellyfinLatest || i.viewerHasView(r, viewer, view)) {
+			// Jellyfin Home can request a view that disappeared since it
+			// fetched the library list. Keep the empty result scoped to
+			// that view, including views the viewer cannot access.
 			i.replyItems(w, r, []any{})
 			return
 		}
@@ -354,6 +371,7 @@ func (i *instance) writeListedTitles(w http.ResponseWriter, r *http.Request, vie
 		http.Error(w, "Unavailable", http.StatusServiceUnavailable)
 		return
 	}
+	r = i.withLibraryCardArtwork(r, viewer, "")
 	images, paths := i.gridImagesFor(r, titles), i.virtualPaths(r, viewer, keys)
 	i.prefetchParentArtwork(r, titles)
 	ratingFacts := i.pageRatingFacts(r, viewer, titles)
@@ -381,7 +399,7 @@ func (i *instance) writeListedTitles(w http.ResponseWriter, r *http.Request, vie
 		for key, value := range images[title.Key] {
 			item[key] = value
 		}
-		previewRowArtwork(r, item)
+		applyCardArtwork(r, item)
 		i.shapeJellyfinItem(r, viewer, item, title)
 		i.jellyfinListFacts(r, item, title)
 		i.jellyfinSeasonListFields(r, item, title)
@@ -389,6 +407,7 @@ func (i *instance) writeListedTitles(w http.ResponseWriter, r *http.Request, vie
 			i.jellyfinResumeFields(r, item, title)
 		}
 		i.applyListedRatings(item, ratingFacts, title.Key)
+		applyRowCounts(r, item, title)
 		items = append(items, item)
 	}
 	if latest {

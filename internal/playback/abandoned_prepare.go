@@ -62,6 +62,7 @@ func (m *Manager) claimAbandonedPrepare(ctx context.Context, f *flight, id ident
 	s := f.sess
 	g := s.current()
 	if ctx.Err() != nil || g == nil || permanentSourceFailure(g.sourceFailure()) || m.titleReleaseRejected(ctx, id.key, g.res.Release) ||
+		!m.sourceAllowedByAlwaysUsenet(g.res.Release) ||
 		!m.ownerPinAllowsRequest(core.ResolveRequest{Title: s.title, Client: caps, User: user, Prefer: prefer}, g.releaseID()) {
 		return false
 	}

@@ -300,8 +300,14 @@ func payloadLock(ctx context.Context, db *sql.DB, tx *sql.Tx, domain, hash strin
 // reserve commits protection before any file creation/backend Open. A failed
 // commit is uncertain: its witness stays held until process death/reconciliation.
 func (p *payloadStore) reserve(ctx context.Context, user int64, surface, device, lifetime, hash, purpose string) (payloadOwner, error) {
-	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
-	defer cancel()
+	// A bounded source open already has a budget for acquiring ownership
+	// and opening the backend. Give it that budget so a busy SQLite writer
+	// at startup does not time out the selected release before it is opened.
+	if _, bounded := ctx.Deadline(); purpose != "source-open" || !bounded {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+	}
 	if user <= 0 || !validPayloadID(hash) || lifetime == "" || purpose == "" {
 		return payloadOwner{}, core.ErrNotAvailable
 	}

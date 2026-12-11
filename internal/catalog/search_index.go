@@ -157,7 +157,7 @@ func titleMatchForDialect(d store.Dialect, alias, query string) (string, []any) 
 		alias = "catalog_titles."
 	}
 	like := "%" + escapeLike(query) + "%"
-	if d == store.SQLite && utf8.RuneCountInString(query) >= 3 && !strings.ContainsAny(query, `%_\`) {
+	if d == store.SQLite && sqliteTrigramMatch(query) {
 		return alias + `key IN (SELECT rowid FROM catalog_titles_fts WHERE title LIKE ? UNION SELECT rowid FROM catalog_titles_fts WHERE original_title LIKE ?
 			UNION SELECT a.key FROM catalog_alt_titles a WHERE a.rowid IN (SELECT rowid FROM catalog_alt_titles_fts WHERE title LIKE ?))`, []any{like, like, like}
 	}
@@ -167,6 +167,11 @@ func titleMatchForDialect(d store.Dialect, alias, query string) (string, []any) 
 	}
 	op := store.Like(d)
 	return "(" + alias + "title " + op + ` ? ESCAPE '\' OR ` + alias + "original_title " + op + ` ? ESCAPE '\' OR EXISTS (SELECT 1 FROM catalog_alt_titles a WHERE a.key=` + alias + "key AND a.title " + op + ` ? ESCAPE '\'))`, []any{like, like, like}
+}
+
+// sqliteTrigramMatch reports whether titleMatch uses the SQLite FTS key set.
+func sqliteTrigramMatch(query string) bool {
+	return utf8.RuneCountInString(query) >= 3 && !strings.ContainsAny(query, `%_\`)
 }
 
 // PersonMatch is a credited person a people search may return.

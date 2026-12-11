@@ -40,6 +40,7 @@ func (s *Service) ReleaseChoices(ctx context.Context, req core.ResolveRequest, l
 	if played, ok := s.playedReleaseForSlots(req); ok {
 		results = withRelease(results, played)
 	}
+	results = s.menuLocalFiles(ctx, req, results)
 	if len(results) == 0 {
 		return nil, searchErr
 	}
@@ -106,7 +107,11 @@ func (s *Service) CheckReleaseChoice(ctx context.Context, req core.ResolveReques
 	}
 	sreq := s.cachedSearchRequest(req.Title)
 	results, _ := s.peekSearchCacheFor(sreq)
-	choices, err := s.rankReleaseChoices(ctx, req, sreq, withRelease(results, release))
+	results = withRelease(results, release)
+	if isNativeLocalFile(release) {
+		results = s.menuLocalFiles(ctx, req, results)
+	}
+	choices, err := s.rankReleaseChoices(ctx, req, sreq, results)
 	if err != nil {
 		return err
 	}

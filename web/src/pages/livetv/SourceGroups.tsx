@@ -255,9 +255,7 @@ export function ChannelGroups({
             {t("Select none")}
           </Button>
         </div>
-        <p className="text-xs text-fg-muted">
-          {t("Select all and Select none apply to matching groups. Shift-click to select a range.")}
-        </p>
+
         <ul
           aria-label={t("Channel groups")}
           className="app-scroll max-h-[22rem] divide-y divide-border/60 overflow-y-auto rounded-xl border border-border bg-surface"
@@ -290,7 +288,7 @@ export function ChannelGroups({
         />
         <SwitchRow
           label={t("Hide adult channels")}
-          hint={t("Leaves out every group your provider marks as adult, now and later.")}
+
           checked={hideAdult}
           onChange={(on) => update(() => ({ hideAdult: on }))}
         />
@@ -421,7 +419,7 @@ function SwitchRow({
   onChange,
 }: {
   label: string;
-  hint: string;
+  hint?: string;
   checked: boolean;
   onChange: (on: boolean) => void;
 }) {
@@ -429,7 +427,7 @@ function SwitchRow({
     <label className="flex cursor-pointer items-center gap-3 rounded-xl border border-border bg-surface p-3">
       <span className="min-w-0 flex-1">
         <span className="block text-sm font-medium text-fg">{label}</span>
-        <span className="block text-xs text-fg-muted">{hint}</span>
+        {hint && <span className="block text-xs text-fg-muted">{hint}</span>}
       </span>
       <Switch
         aria-label={label}
@@ -512,7 +510,7 @@ export function GuideTabsDrawer({
       open
       size="lg"
       title={t("Add as guide tabs")}
-      description={t("Each selected provider group becomes a tab in the Plex guide.")}
+
       onClose={onClose}
       footer={
         <div className="ml-auto flex items-center gap-2">

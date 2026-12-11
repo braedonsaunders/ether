@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/braedonsaunders/ether/internal/clientreg"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/transcode"
@@ -86,6 +87,15 @@ func applySubtitleProfiles(caps *core.ClientCaps) {
 	if caps.OwnerPlayback.Subtitles || caps.Profiles == nil || caps.Profiles.Subtitles == nil {
 		return
 	}
+	// Infuse's captured sparse profile describes subtitles delivered by
+	// the server. Its original-file player also decodes embedded images.
+	if clientreg.InfuseJellyfin(caps.Product) && caps.Profiles.DirectPlay == nil {
+		caps.SubtitleCodecs = slices.Clone(caps.SubtitleCodecs)
+		for _, group := range imageSubtitleProfileNames {
+			caps.SubtitleCodecs = append(caps.SubtitleCodecs, group...)
+		}
+		return
+	}
 	caps.SubtitleCodecs = make([]string, 0)
 	for _, p := range caps.Profiles.Subtitles {
 		if !strings.EqualFold(p.Method, "embed") {
@@ -134,6 +144,9 @@ func profileEqualsAny(value, want string) bool {
 }
 
 func profileName(s string) string {
+	if core.IsEAC3(s) {
+		return "eac3"
+	}
 	s = strings.ToLower(strings.TrimSpace(s))
 	if strings.HasPrefix(s, "pcm_") {
 		return "pcm"
@@ -155,8 +168,6 @@ func profileName(s string) string {
 		return "aac"
 	case "ac-3":
 		return "ac3"
-	case "ec3", "e-ac3":
-		return "eac3"
 	case "dca":
 		return "dts"
 	case "mlp":
@@ -853,6 +864,8 @@ func directProfileConditions(cs []core.ClientProfileCondition, caps core.ClientC
 			return owner.Height
 		case "videobitrate", "containerbitrate":
 			return owner.Bitrate
+		case "videoprofile", "videolevel", "level":
+			return owner.Video && stream != nil && stream.Type == "video" && caps.SupportsVideo(stream.Codec)
 		case "videorangetype", "videobitdepth":
 			if stream != nil && stream.DolbyVision {
 				return (owner.DV || owner.DVProfiles) && transcode.SupportsDVProfile(caps, stream.DolbyVisionProfile)
@@ -1264,6 +1277,17 @@ func sideSubtitleStream(ps *core.PlaySession, req frontend.PlanRequest, dec core
 	return nil
 }
 
+func directFileDecision(info core.MediaInfo, opts core.DecideOptions) core.Decision {
+	d := core.Decision{Kind: core.DecisionDirectPlay, Container: info.Container, VideoCopy: !info.AudioOnly(), AudioCopy: true, AudioStream: opts.AudioStream, SubtitleStream: opts.SubtitleStream}
+	if video := info.Video(); video != nil {
+		d.VideoCodec = video.Codec
+	}
+	if audio := profileStream(info, "audio", d.AudioStream); audio != nil {
+		d.AudioStream, d.AudioCodec = audio.Index, audio.Codec
+	}
+	return d
+}
+
 func (b *Broker) decideProfile(ps *core.PlaySession, req frontend.PlanRequest) (core.Decision, error) {
 	if ps == nil {
 		return core.Decision{}, core.ErrNotFound
@@ -1275,20 +1299,15 @@ func (b *Broker) decideProfile(ps *core.PlaySession, req frontend.PlanRequest) (
 	if rr, ok := b.deps.Playback.(core.RemuxRequirer); ok && rr.RequiresRemux(ps.ID) {
 		requiresRemux = true
 	}
+	// A static read already negotiated original-file delivery on the wire.
+	// Keep Android clients' existing progressive compatibility fallback.
+	if !requiresRemux && req.Caps.StaticRead && !androidMediaBrowser(req.Caps) &&
+		req.Channel == "" && req.Intent.Options.DirectPlay {
+		return directFileDecision(ps.Info, req.Intent.Options), nil
+	}
 	if !requiresRemux && req.Protocol == "vela" && req.Channel == "" && req.Intent.Options.DirectPlay && !selectedImageSubtitle(ps.Info, req.Intent.Options.SubtitleStream) && len(b.originalBudgetRejection(ps.Info, req)) == 0 && (req.Intent.OriginalPlayback.Supports(ps.Info, req.Intent.Options.AudioStream) || (b.AudioFallbackAvailable() && req.Intent.OriginalPlayback.SupportsAudio("aac") && (req.Intent.AllowTranscoding == nil || *req.Intent.AllowTranscoding) && req.Intent.OriginalPlayback.SupportsVideo(ps.Info))) {
-		d := core.Decision{Kind: core.DecisionDirectPlay, Reason: "original_runtime", Container: ps.Info.Container, VideoCopy: !ps.Info.AudioOnly(), AudioCopy: true, AudioStream: req.Intent.Options.AudioStream, SubtitleStream: req.Intent.Options.SubtitleStream}
-		if audio := profileStream(ps.Info, "audio", d.AudioStream); audio != nil {
-			d.AudioStream = audio.Index
-		}
-		for _, s := range ps.Info.Streams {
-			if s.Type == "video" {
-				d.VideoCodec = s.Codec
-			}
-			if s.Type == "audio" && (s.Index == d.AudioStream || d.AudioStream < 0) {
-				d.AudioStream = s.Index
-				d.AudioCodec = s.Codec
-			}
-		}
+		d := directFileDecision(ps.Info, req.Intent.Options)
+		d.Reason = "original_runtime"
 		return d, nil
 	}
 
@@ -1340,6 +1359,13 @@ func (b *Broker) decideProfile(ps *core.PlaySession, req frontend.PlanRequest) (
 	d, err := Decide(b.deps.Playback, b.deps.Transcoder, r)
 	if err == nil && d.Reason == "remux for failover safety: health unverified" && b.deps.Logger != nil {
 		b.deps.Logger.Debug(d.Reason, "session", ps.ID)
+	}
+	if err == nil && d.Kind != core.DecisionDirectPlay && !d.AudioCopy && androidMediaBrowser(req.Caps) {
+		for _, delivery := range []string{"hls", "http"} {
+			if fallback, ok := b.mediaBrowserFallback(ps, req.Caps, req.Intent.Options, req.Intent.AllowTranscoding, delivery); ok {
+				return fallback, nil
+			}
+		}
 	}
 	// A profile that lists no direct-play and no transcoding formats declares
 	// nothing about playback (Findroid's "Direct play all"); the ordinary
@@ -1409,9 +1435,10 @@ func (b *Broker) decideProfile(ps *core.PlaySession, req frontend.PlanRequest) (
 	}
 	var encodeFallback *core.Decision
 	for _, candidate := range req.Caps.Profiles.Transcoding {
+		progressive := (req.Protocol == "jellyfin" || req.Protocol == "emby") && candidate.Delivery == "http"
 		reject(candidate.Delivery, "no output matches declared containers ["+strings.Join(candidate.Containers, ",")+"] video ["+strings.Join(candidate.VideoCodecs, ",")+"] audio ["+strings.Join(candidate.AudioCodecs, ",")+"] and profile constraints")
 		if (candidate.MediaType != "" && !strings.EqualFold(candidate.MediaType, "video")) ||
-			(!strings.EqualFold(candidate.Delivery, "hls") && !strings.EqualFold(candidate.Delivery, "dash")) {
+			(!progressive && !strings.EqualFold(candidate.Delivery, "hls") && !strings.EqualFold(candidate.Delivery, "dash")) {
 			continue
 		}
 		tryOutput := func(videoCodecs, audioCodecs []string) (core.Decision, bool) {
@@ -1433,6 +1460,17 @@ func (b *Broker) decideProfile(ps *core.PlaySession, req frontend.PlanRequest) (
 			}
 			opts := req.Intent.Options
 			opts.DirectPlay = false
+			if progressive {
+				opts.Protocol = core.ProtocolHTTP
+				switch {
+				case profileContains(candidate.Containers, transcode.ContainerFMP4):
+					opts.HTTPContainer = transcode.ContainerFMP4
+				case profileContains(candidate.Containers, transcode.ContainerMPEGTS):
+					opts.HTTPContainer = transcode.ContainerMPEGTS
+				default:
+					opts.HTTPContainer = transcode.ContainerMatroska
+				}
+			}
 			for _, condition := range candidate.Conditions {
 				limit, err := strconv.Atoi(condition.Value)
 				if err != nil || limit <= 0 || !strings.EqualFold(condition.Operator, "LessThanEqual") {
@@ -1601,6 +1639,14 @@ func (b *Broker) decideProfile(ps *core.PlaySession, req frontend.PlanRequest) (
 			b.profileDiagnostic(ProfileFallbackRemux)
 		}
 		return *encodeFallback, nil
+	}
+	for _, delivery := range []string{"hls", "http"} {
+		if fallback, ok := b.mediaBrowserFallback(ps, req.Caps, req.Intent.Options, req.Intent.AllowTranscoding, delivery); ok {
+			b.profileDiagnostic(ProfileFallbackTranscode)
+			return fallback, nil
+		} else if videoOff && decisionEncodesVideo(fallback, ps.Info) {
+			rejectedForVideoOff = true
+		}
 	}
 	b.profileDiagnostic(ProfileNoDelivery)
 	outErr := &frontend.NoCompatiblePathError{RejectedPaths: rejected}

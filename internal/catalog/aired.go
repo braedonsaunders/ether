@@ -199,7 +199,7 @@ func queryAiredCounts(ctx context.Context, db *sql.DB, now time.Time, showKeys [
 		// an integer.
 		rows, err := db.QueryContext(ctx, `SELECT show_key,season,COUNT(*),COUNT(CASE WHEN release_known=1 AND released_ts<=? AND adult=0 THEN 1 END),
 			COALESCE(MIN(CASE WHEN release_known=1 AND released_ts<=? AND adult=0 THEN released_ts END),0)
-			FROM catalog_titles WHERE type='episode' AND adult IS NOT NULL AND show_key IN (`+placeholders(len(part))+`) GROUP BY show_key,season`, append([]any{nowTS, nowTS}, part...)...)
+			FROM catalog_titles WHERE `+airedTypeColumn(db)+`='episode' AND adult IS NOT NULL AND show_key IN (`+placeholders(len(part))+`) GROUP BY show_key,season`, append([]any{nowTS, nowTS}, part...)...)
 		if err != nil {
 			return airedResult{}, err
 		}

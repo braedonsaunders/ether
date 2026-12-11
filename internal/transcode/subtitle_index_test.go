@@ -185,7 +185,7 @@ func TestExtractIndexedSubtitleCachesAndSkipsFFmpegWhenUnindexed(t *testing.T) {
 	}, nil)
 
 	r := &countingSubtitleRunner{}
-	m := &Manager{runner: r, ffmpeg: "ffmpeg"}
+	m := (&Manager{runner: r}).setTestState(hardwareState{ffmpeg: "ffmpeg"})
 
 	ctx := WithSubtitleSource(context.Background(), "src-indexed")
 	ctx = WithSubtitleReader(ctx, func() (io.ReaderAt, int64, func(), bool) {

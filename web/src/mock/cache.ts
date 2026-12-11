@@ -213,6 +213,22 @@ export function createCacheMock(
     },
   };
 
+  const vaultImports = new Map<
+    string,
+    { id: string; state: string; imported: number; failed: number }
+  >();
+  const vaultRelease = {
+    key: "mock-vault-arrival",
+    name: "Arrival",
+    kind: "usenet",
+    size: 8 * GiB,
+    added: new Date().toISOString(),
+    lastUsed: "",
+    uses: 0,
+    health: "unknown",
+    source: "",
+  };
+
   return (
     method: string,
     seg: string[],
@@ -222,6 +238,26 @@ export function createCacheMock(
     includeFiles = false,
   ) => {
     if (seg[0] !== "cache") return undefined;
+    if (seg[1] === "vault") {
+      if (method === "GET" && seg[2] === "releases") {
+        return { status: 200, body: { rows: vaultImports.size ? [vaultRelease] : [] } };
+      }
+      if (method === "POST" && seg[2] === "import" && seg.length === 3) {
+        const path = (body as { path?: unknown } | null)?.path;
+        const upload = body instanceof FormData && body.get("file") instanceof File;
+        if (!upload && !(typeof path === "string" && path.trim())) {
+          return { status: 400, body: null };
+        }
+        const id = `mock-vault-import-${vaultImports.size + 1}`;
+        vaultImports.set(id, { id, state: "done", imported: vaultImports.size ? 0 : 1, failed: 0 });
+        return { status: 202, body: { id } };
+      }
+      if (method === "GET" && seg[2] === "import" && seg.length === 4) {
+        const job = vaultImports.get(seg[3] ?? "");
+        return job ? { status: 200, body: job } : { status: 404, body: null };
+      }
+      return { status: 404, body: null };
+    }
     if (seg[1] === "artwork") {
       if (method === "PUT") {
         artwork.fixedBytes = (body as { fixedBytes: number }).fixedBytes;

@@ -746,5 +746,5 @@ func (m *Manager) ResolveTorrent(ctx context.Context, r core.Release) (core.Rele
 		return r, err
 	}
 	out, _, err := cl.resolveTorrentCached(ctx, r)
-	return out, err
+	return out, namedBudgetError(err, cl.Config().Name)
 }

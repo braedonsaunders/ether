@@ -430,8 +430,12 @@ func TestPlayableMovieRequestedSourcesOpenGateWithoutHomeDate(t *testing.T) {
 	}
 	r := x.release("requested")
 	x.s.RecordSearch(ctx, &title, []core.Release{r})
+	if got := x.s.FilterDiscovery(ctx, []core.Title{title}); len(got) != 0 {
+		t.Fatal("unverified search listing opened the playable gate")
+	}
+	x.s.Observe(ctx, &title, r)
 	if got := x.s.FilterDiscovery(ctx, []core.Title{title}); len(got) != 1 {
-		t.Fatal("movie hidden after a source passed the playable gate")
+		t.Fatal("movie hidden after a verified source passed the playable gate")
 	}
 	if ex, err := x.s.Explain(ctx, title.Key); err != nil || ex.Code != "playable" {
 		t.Fatalf("explain = %+v, %v", ex, err)

@@ -23,7 +23,7 @@ func TestPassThroughDirectSeek(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	e := NewEngine(h.svc, EngineOptions{
+	e := newFixtureEngine(h.svc, EngineOptions{
 		Cache: segcache.OpenPassThrough(t.TempDir(), h.svc.log), BlockSize: testBlock, HedgeDelay: -1,
 	})
 	defer e.Close()

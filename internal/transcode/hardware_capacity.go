@@ -24,10 +24,12 @@ const (
 
 // Keep the existing playback capacity classification across protocol adapters.
 var errHardwareCapacity = fmt.Errorf("graphics processor busy: %w", ErrTooManyTranscodes)
+var errVAAPIUHDDecodeBusy = fmt.Errorf("UHD VA-API decoder busy: %w", errHardwareCapacity)
 
 type hardwareLoad struct {
 	width, height int
 	tenBit        bool
+	amdUHDDecode  bool
 	// Speed is an isolated, measured real-time multiple for this route. It
 	// can tighten the ceiling but cannot prove higher concurrent throughput.
 	speed float64
@@ -44,6 +46,7 @@ func (s runSpec) hardwareLoad() hardwareLoad {
 		w, h = s.Target.width, s.Target.height
 	}
 	load := hardwareLoad{width: w, height: h, tenBit: pic.tenBit}
+	load.amdUHDDecode = !s.SoftwareDecode && s.Decision.EncodesVideo(s.Info) && amdVAAPIUHDHEVC(s.Accel, v)
 	if tone := s.vaapiToneDecision; tone != nil {
 		if tone.Route == "gpu" {
 			load.speed = tone.GPU
@@ -71,6 +74,7 @@ func (l hardwareLoad) weight(budget int) int {
 
 // hardwareCommand recognizes the final encoder arguments, including probes.
 // Pure copies and decode-only workers have no video encoder to charge.
+// A managed UHD VA-API decoder can still reserve the device decode slot.
 func hardwareCommand(c Command) (device string, budget, weight int) {
 	var backend, renderNode, adapter string
 	streams := 0
@@ -100,6 +104,10 @@ func hardwareCommand(c Command) (device string, budget, weight int) {
 			adapter = value
 		}
 	}
+	if streams == 0 && c.hardwareLoad.amdUHDDecode && hasHardwareDecode(c.Args) {
+		backend = AccelVAAPI
+	}
+
 	switch backend {
 	case AccelVAAPI, AccelQSV, AccelAMF:
 		budget = integratedEncodeBudget
@@ -135,8 +143,9 @@ func hardwareCommand(c Command) (device string, budget, weight int) {
 }
 
 type hardwareDeviceState struct {
-	used  int
-	until time.Time
+	used      int
+	uhdDecode bool
+	until     time.Time
 }
 
 type hardwareCapacity struct {
@@ -148,11 +157,12 @@ type hardwareCapacity struct {
 var hostHardwareCapacity hardwareCapacity
 
 type hardwareReservation struct {
-	gate   *hardwareCapacity
-	state  *hardwareDeviceState
-	device string
-	weight int
-	log    *slog.Logger
+	gate      *hardwareCapacity
+	state     *hardwareDeviceState
+	device    string
+	weight    int
+	uhdDecode bool
+	log       *slog.Logger
 }
 
 func (g *hardwareCapacity) acquire(ctx context.Context, c Command, log *slog.Logger) (*hardwareReservation, error) {
@@ -160,6 +170,7 @@ func (g *hardwareCapacity) acquire(ctx context.Context, c Command, log *slog.Log
 	if budget == 0 {
 		return nil, nil
 	}
+	uhdDecode := c.hardwareLoad.amdUHDDecode && hasHardwareDecode(c.Args)
 	queueLimit := hardwareQueueWait
 	if c.hardwareProbe {
 		// A busy device must not be mistaken for a missing encoder when
@@ -189,10 +200,17 @@ func (g *hardwareCapacity) acquire(ctx context.Context, c Command, log *slog.Log
 		}
 		cooling := time.Until(state.until)
 		used := state.used
+		// The Radeon VCN hung with concurrent UHD Main10 input even when
+		// downscaled outputs fit the encode budget. Count input separately.
+		if uhdDecode && state.uhdDecode {
+			g.mu.Unlock()
+			return nil, errVAAPIUHDDecodeBusy
+		}
 		if cooling <= 0 && used+weight <= budget {
 			state.used += weight
+			state.uhdDecode = state.uhdDecode || uhdDecode
 			g.mu.Unlock()
-			return &hardwareReservation{g, state, device, weight, log}, nil
+			return &hardwareReservation{g, state, device, weight, uhdDecode, log}, nil
 		}
 		if g.changed == nil {
 			g.changed = make(chan struct{})
@@ -239,6 +257,9 @@ func (r *hardwareReservation) release() {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	r.state.used -= r.weight
+	if r.uhdDecode {
+		r.state.uhdDecode = false
+	}
 	if g.changed != nil {
 		close(g.changed)
 		g.changed = nil
@@ -268,7 +289,11 @@ func (r hardwareRunner) StartRTX(c Command) (Process, error) {
 }
 
 func (r hardwareRunner) startUsing(ctx context.Context, c Command, start func(Command) (Process, error)) (Process, error) {
+	started := time.Now()
 	res, err := r.gate.acquire(ctx, c, r.log)
+	if c.hardwareWait != nil {
+		*c.hardwareWait = time.Since(started)
+	}
 	if err != nil {
 		return nil, err
 	}

@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/clientnet"
 )
 
@@ -96,6 +97,11 @@ func ownerSessionDetails(p *core.PlaySession) ownerSessionStatus {
 		IP:            p.Client.ClientIP,
 		NetworkReason: clientnet.LocalityReason(p.Client.ClientIP, p.Client.Remote),
 		RatingKey:     p.Key,
+	}
+	if display := frontend.PlayingSourceDisplay(p); display != nil {
+		view := *p
+		view.PlaybackSource = display
+		out.PlaySession = &view
 	}
 	// Direct play and copies carry the source's own bitrate. Delivery speed
 	// (SpeedBps) is bursty — zero while the player's buffer is full, hundreds

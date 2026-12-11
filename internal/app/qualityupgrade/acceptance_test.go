@@ -542,6 +542,7 @@ func seedV0320Fixture(t *testing.T, dir string) fixtureIDs {
 		"availability": map[string]any{
 			"monitor": false,
 		},
+		"markers": map[string]any{"theIntroDb": false},
 		"frontends": map[string]any{
 			"plex":     map[string]any{"enabled": true},
 			"vela":     map[string]any{"enabled": true},
@@ -981,7 +982,16 @@ func verifyAllEndpoints(t *testing.T, label string, a *app.App, tc *fixtureTrans
 				"directPlay":   {"1"},
 				"directStream": {"1"},
 			}
+			if pc.client == appleTV {
+				// A current Apple TV 4K runs its own media decision engine.
+				// Without hasMDE this request exercises the legacy H.264-only
+				// tvOS conversion profile, whose output ceiling is 1080p.
+				q.Set("hasMDE", "1")
+			}
 			req := httptest.NewRequest(http.MethodGet, "http://localhost/video/:/transcode/universal/decision?"+q.Encode(), nil)
+			if pc.client == appleTV {
+				req.Header.Set("X-Plex-Model", "AppleTV14,1")
+			}
 			req.RemoteAddr = pc.remoteAddr
 			req.Header.Set("X-Plex-Token", pc.token)
 			req.Header.Set("X-Plex-Client-Identifier", "cid-"+pc.name)

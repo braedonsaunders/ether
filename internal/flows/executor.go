@@ -147,12 +147,31 @@ func redactActionParams(spec ActionSpec, params map[string]any) map[string]any {
 	}
 	out := make(map[string]any, len(params))
 	for k, v := range params {
-		if p, ok := spec.Param(k); ok && p.Secret {
+		if actionParamSecret(spec, k) {
 			if v == nil || v == "" {
 				continue
 			}
 			out[k] = events.RedactedValue
 			continue
+		}
+		if spec.Type == "http.webhook" && k == "headers" {
+			switch headers := v.(type) {
+			case map[string]any:
+				masked := make(map[string]any, len(headers))
+				for name := range headers {
+					masked[name] = events.RedactedValue
+				}
+				v = masked
+			case map[string]string:
+				masked := make(map[string]string, len(headers))
+				for name := range headers {
+					masked[name] = events.RedactedValue
+				}
+				v = masked
+			case nil:
+			default:
+				v = events.RedactedValue
+			}
 		}
 		out[k] = v
 	}

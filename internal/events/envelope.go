@@ -130,6 +130,8 @@ func (c Correlation) ToMap() map[string]any {
 
 // EnvelopeMeta carries runtime delivery hints and loop-protection metadata.
 type EnvelopeMeta struct {
+	// PlaybackAttemptID groups terminal startup retries for owner diagnostics.
+	PlaybackAttemptID string `json:"playbackAttemptId,omitempty"`
 	// Durable hints that the event should be written to events_outbox even if
 	// no live local subscriber is attached.
 	Durable bool `json:"durable,omitempty"`

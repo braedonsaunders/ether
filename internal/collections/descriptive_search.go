@@ -181,7 +181,12 @@ func (s *Service) DescribeSearch(ctx context.Context, user *core.User, query str
 				}
 			}
 		}
-		jobCtx, jobCancel := context.WithCancel(context.WithoutCancel(ctx))
+		parent, done, admitted := s.background.Enter(context.WithoutCancel(ctx))
+		if !admitted {
+			s.describeMu.Unlock()
+			return core.DescriptiveResult{}, context.Canceled
+		}
+		jobCtx, jobCancel := context.WithCancel(parent)
 		job = &describeJob{done: make(chan struct{}), partial: make(chan struct{}), cancel: jobCancel, at: s.now()}
 		s.describeJobs[key] = job
 		s.describeActive++
@@ -190,7 +195,10 @@ func (s *Service) DescribeSearch(ctx context.Context, user *core.User, query str
 			copy := *user
 			viewer = &copy
 		}
-		go s.runDescribe(jobCtx, viewer, normalized, query, job)
+		go func() {
+			defer done()
+			s.runDescribe(jobCtx, viewer, normalized, query, job)
+		}()
 	}
 	if wait {
 		job.waiters++
@@ -276,13 +284,21 @@ func (s *Service) describeSpec(ctx context.Context, key, query string, publish f
 				}
 			}
 		}
-		draftCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), describeJobTimeout)
+		parent, done, admitted := s.background.Enter(context.WithoutCancel(ctx))
+		if !admitted {
+			s.describeMu.Unlock()
+			return nil, context.Canceled
+		}
+		draftCtx, cancel := context.WithTimeout(parent, describeJobTimeout)
 		draft = &describeDraft{
 			done: make(chan struct{}), cancel: cancel,
 			listeners: make(map[int]func(*core.CollectionSpec, []core.Title)),
 		}
 		s.describeDrafts[key] = draft
-		go s.runDescribeDraft(draftCtx, key, query, draft)
+		go func() {
+			defer done()
+			s.runDescribeDraft(draftCtx, key, query, draft)
+		}()
 	}
 	id := draft.nextListener
 	draft.nextListener++

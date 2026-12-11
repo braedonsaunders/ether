@@ -87,8 +87,8 @@ func emptyStoredChildPage(q core.BrowseQuery) core.Page {
 	return page
 }
 
-func storedBrowseUncacheable(f core.Filter) bool {
-	return filterHasViewerState(f) || hasCollectionMembers(f)
+func (c *Catalog) storedBrowseUncacheable(f core.Filter) bool {
+	return filterHasViewerState(f) || hasCollectionMembers(f) || c.hasLiveCollectionLabels(f)
 }
 
 func hasCollectionMembers(f core.Filter) bool {
@@ -189,13 +189,13 @@ func (c *Catalog) childFilterConds(alias string, f core.Filter, childExclude []c
 		conds = append(conds, cond)
 		args = append(args, keys...)
 	}
-	if alias == "e" && arrLibrarySource(f) == "" {
+	if alias == "e" && !ownedLibrarySource(f) {
 		if ec, ea := episodeGateSQL(alias, f, c.now().Unix()); ec != "" {
 			conds = append(conds, c.orPlaybackPin(alias, ec))
 			args = append(args, ea...)
 		}
 	}
-	if alias == "e" && arrLibrarySource(f) == "" && f.HiddenEpisodeSeq != 0 {
+	if alias == "e" && !ownedLibrarySource(f) && f.HiddenEpisodeSeq != 0 {
 		clause := "NOT EXISTS (SELECT 1 FROM availability_hidden ah WHERE ah.kind='episode' AND ah.from_seq<=? AND ah.to_seq>? AND ah.rating_key=" + alias + ".key)"
 		args = append(args, f.HiddenEpisodeSeq, f.HiddenEpisodeSeq)
 		if len(f.AvailabilityKeepKeys) > 0 {
@@ -375,6 +375,9 @@ func (c *Catalog) storedEpisodesWhere(f core.Filter) (string, []any, error) {
 	if source := arrLibrarySource(f); source != "" {
 		conds = append(conds, c.arrStoredChildCondition("e", f, core.TypeEpisode))
 		outArgs = append(outArgs, source)
+	} else if cond, localArgs, ok := c.localStoredChildCondition("e", f, core.TypeEpisode); ok {
+		conds = append(conds, cond)
+		outArgs = append(outArgs, localArgs...)
 	} else {
 		conds = append(conds, c.orPlaybackPin("e", "(e.release_known=1 AND e.released_ts<=?)"))
 		outArgs = append(outArgs, c.now().Unix())
@@ -413,6 +416,9 @@ func (c *Catalog) storedEpisodesProbeWhere(f core.Filter) (string, []any, error)
 	if source := arrLibrarySource(f); source != "" {
 		conds = append(conds, c.arrStoredChildCondition("e", f, core.TypeEpisode))
 		outArgs = append(outArgs, source)
+	} else if cond, localArgs, ok := c.localStoredChildCondition("e", f, core.TypeEpisode); ok {
+		conds = append(conds, cond)
+		outArgs = append(outArgs, localArgs...)
 	} else {
 		conds = append(conds, c.orPlaybackPin("e", "(e.release_known=1 AND e.released_ts<=?)"))
 		outArgs = append(outArgs, c.now().Unix())
@@ -517,7 +523,7 @@ func (c *Catalog) CountStoredEpisodes(ctx context.Context, show core.Filter) (in
 	if err != nil {
 		return 0, err
 	}
-	uncacheable := storedBrowseUncacheable(show)
+	uncacheable := c.storedBrowseUncacheable(show)
 	ckey := "stored-episodes:" + browseFilterKey(c.policyKeyFilter(show)) + c.consoleGateKey(show)
 	gen, minute := c.writeGen.Load(), c.minuteBucket()
 	c.cacheMu.RLock()
@@ -593,6 +599,12 @@ func (c *Catalog) EpisodesUnranked(ctx context.Context) (bool, error) {
 	return !ranked, err
 }
 
+// CanSearchStoredChildren reports whether stored child names are the names
+// the viewer can see. An alternate layout can supply its own episode titles.
+func (c *Catalog) CanSearchStoredChildren() bool {
+	return !c.canProjectAlternateOrders()
+}
+
 // BrowseStoredEpisodes pages stored, aired episodes in the library without
 // refreshing shows or seasons from TMDB. Sequential key-ordered pages advance
 // via a cached key cursor so deep offsets stay O(limit).
@@ -613,7 +625,7 @@ func (c *Catalog) BrowseStoredEpisodes(ctx context.Context, q core.BrowseQuery) 
 	}
 	offset := max(q.Offset, 0)
 	gen, minBucket := c.writeGen.Load(), c.minuteBucket()
-	uncacheable := storedBrowseUncacheable(q.Filter)
+	uncacheable := c.storedBrowseUncacheable(q.Filter)
 	ckey := "ep:" + browseFilterKey(c.policyKeyFilter(q.Filter)) + c.consoleGateKey(q.Filter)
 	bkey := fmt.Sprintf("%s|%s|%v|%v|%d|%d|%v", ckey, q.Sort, q.Desc, q.SecondarySorts, offset, limit, q.NoTotal)
 	if q.ListDisplayFacts {
@@ -842,6 +854,9 @@ func (c *Catalog) storedSeasonsWhere(f core.Filter, requireKnownRelease bool) (s
 	if source := arrLibrarySource(f); source != "" {
 		conds = []string{"s.type='season'", "s.adult=0", c.arrStoredChildCondition("s", f, core.TypeSeason)}
 		outArgs = []any{source}
+	} else if cond, localArgs, ok := c.localStoredChildCondition("s", f, core.TypeSeason); ok {
+		conds = []string{"s.type='season'", "s.adult=0", cond}
+		outArgs = localArgs
 	} else if requireKnownRelease {
 		conds = []string{
 			"s.type='season'",
@@ -917,7 +932,7 @@ func (c *Catalog) StoredSeasonsByKey(ctx context.Context, show core.Filter, afte
 			break
 		}
 		for i := range batch {
-			if arrLibrarySource(show) != "" || listableSeason(&batch[i], now) {
+			if ownedLibrarySource(show) || listableSeason(&batch[i], now) {
 				out = append(out, batch[i])
 			}
 		}
@@ -969,7 +984,7 @@ func (c *Catalog) CountStoredSeasons(ctx context.Context, show core.Filter) (int
 		return 0, err
 	}
 	scoped := storedShowScoped(show)
-	uncacheable := show.Group != nil || storedBrowseUncacheable(show)
+	uncacheable := show.Group != nil || c.storedBrowseUncacheable(show)
 	ckey := "stored-seasons:" + browseFilterKey(c.policyKeyFilter(show)) + c.consoleGateKey(show)
 	gen, minute := c.writeGen.Load(), c.minuteBucket()
 	c.cacheMu.RLock()
@@ -1035,7 +1050,7 @@ func (c *Catalog) countPlayedSeasons(ctx context.Context, show core.Filter, user
 	if err := c.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM catalog_titles s JOIN catalog_titles t ON t.key=s.show_key WHERE s.key IN (`+wSQL+`) AND `+where, a...).Scan(&total); err != nil {
 		return 0, err
 	}
-	if total > 0 && total <= 500 && arrLibrarySource(show) == "" {
+	if total > 0 && total <= 500 && !ownedLibrarySource(show) {
 		rows, err := c.queryTitles(ctx, `SELECT `+prefixedCols("s")+` FROM catalog_titles s JOIN catalog_titles t ON t.key=s.show_key WHERE s.key IN (`+wSQL+`) AND `+where+` ORDER BY s.key ASC`, a...)
 		if err == nil {
 			now := c.now()
@@ -1070,7 +1085,7 @@ func (c *Catalog) BrowseStoredSeasons(ctx context.Context, q core.BrowseQuery) (
 	}
 	offset := max(q.Offset, 0)
 	gen, minBucket := c.writeGen.Load(), c.minuteBucket()
-	cacheable := q.Filter.Group == nil && !storedBrowseUncacheable(q.Filter)
+	cacheable := q.Filter.Group == nil && !c.storedBrowseUncacheable(q.Filter)
 	ckey := "sn:" + browseFilterKey(c.policyKeyFilter(q.Filter)) + c.consoleGateKey(q.Filter)
 	bkey := fmt.Sprintf("%s|%s|%v|%v|%d|%d|%v", ckey, q.Sort, q.Desc, q.SecondarySorts, offset, limit, q.NoTotal)
 	cursorPrefix := fmt.Sprintf("cursor:%s|%s|%v|%v|", ckey, q.Sort, q.Desc, q.SecondarySorts)
@@ -1114,7 +1129,7 @@ func (c *Catalog) BrowseStoredSeasons(ctx context.Context, q core.BrowseQuery) (
 		// Mirror listableSeason: a known released season with aired children,
 		// or an undated specials season with an aired special. If no child
 		// records exist, retain the released season's stored child count.
-		if arrLibrarySource(q.Filter) == "" {
+		if !ownedLibrarySource(q.Filter) {
 			where += ` AND ((s.release_known=1 AND s.released_ts<=?) OR (s.season=0 AND s.released_ts=0 AND EXISTS (SELECT 1 FROM catalog_titles x WHERE x.type='episode' AND x.show_key=s.show_key AND x.season=s.season AND x.adult=0 AND x.release_known=1 AND x.released_ts<=?))) AND (EXISTS (SELECT 1 FROM catalog_titles x WHERE x.type='episode' AND x.show_key=s.show_key AND x.season=s.season AND x.adult=0 AND x.release_known=1 AND x.released_ts<=?) OR (s.child_count>0 AND NOT EXISTS (SELECT 1 FROM catalog_titles x WHERE x.type='episode' AND x.show_key=s.show_key AND x.season=s.season)))`
 			now := c.now().Unix()
 			args = append(args, now, now, now)
@@ -1163,7 +1178,7 @@ func (c *Catalog) BrowseStoredSeasons(ctx context.Context, q core.BrowseQuery) (
 			return core.Page{}, qerr
 		}
 		for i := range raw {
-			if arrLibrarySource(q.Filter) != "" || listableSeason(&raw[i], now) {
+			if ownedLibrarySource(q.Filter) || listableSeason(&raw[i], now) {
 				items = append(items, raw[i])
 			}
 		}
@@ -1188,7 +1203,7 @@ func (c *Catalog) BrowseStoredSeasons(ctx context.Context, q core.BrowseQuery) (
 			return core.Page{}, qerr
 		}
 		for i := range raw {
-			if arrLibrarySource(q.Filter) != "" || listableSeason(&raw[i], now) {
+			if ownedLibrarySource(q.Filter) || listableSeason(&raw[i], now) {
 				items = append(items, raw[i])
 			}
 		}
@@ -1203,7 +1218,7 @@ func (c *Catalog) BrowseStoredSeasons(ctx context.Context, q core.BrowseQuery) (
 			return core.Page{}, qerr
 		}
 		for i := range raw {
-			if arrLibrarySource(q.Filter) != "" || listableSeason(&raw[i], now) {
+			if ownedLibrarySource(q.Filter) || listableSeason(&raw[i], now) {
 				items = append(items, raw[i])
 			}
 		}
@@ -1224,7 +1239,7 @@ func (c *Catalog) BrowseStoredSeasons(ctx context.Context, q core.BrowseQuery) (
 			return core.Page{}, qerr
 		}
 		for i := range raw {
-			if arrLibrarySource(q.Filter) != "" || listableSeason(&raw[i], now) {
+			if ownedLibrarySource(q.Filter) || listableSeason(&raw[i], now) {
 				items = append(items, raw[i])
 			}
 		}
@@ -1262,7 +1277,7 @@ func (c *Catalog) BrowseStoredSeasons(ctx context.Context, q core.BrowseQuery) (
 }
 
 func (c *Catalog) querySeasonRows(ctx context.Context, f core.Filter, q string, args ...any) ([]core.Title, error) {
-	if arrLibrarySource(f) != "" {
+	if ownedLibrarySource(f) {
 		return c.queryPagedTitles(ctx, q, args...)
 	}
 	return c.queryTitles(ctx, q, args...)

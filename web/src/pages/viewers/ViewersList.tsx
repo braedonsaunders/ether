@@ -1,14 +1,8 @@
+import { ConsoleAvatar } from "../../components/ConsoleImage";
 import { ConfigSection } from "../../components/ConfigSection";
 import { PERSONAL_TOUCHES } from "../settings/schema";
-import {
-  Avatar,
-  Button,
-  EmptyState,
-  PagedTable,
-  Skeleton,
-  toast,
-} from "@braedonsaunders/appkit-ui";
-import { useState } from "react";
+import { Button, EmptyState, PagedTable, Skeleton, toast } from "@braedonsaunders/appkit-ui";
+import { useState, type ReactNode } from "react";
 import { MonitorSmartphone, Plus, RefreshCw, Users } from "lucide-react";
 import { useNavigate } from "react-router-dom";
 import { useAppOptional } from "../../app-context";
@@ -35,7 +29,8 @@ import { ImportPlexViewersDrawer } from "./ImportPlexViewersDrawer";
 import { SignInLockouts } from "./sections/SignInLockouts";
 import Admins from "./Administrators";
 import { WatchlistAlerts } from "./sections/WatchlistDefaults";
-import { PlexAccessNote } from "./ViewerStatus";
+import "../../components/paged-table-toolbar.css";
+import "./people.css";
 
 type PeopleFilter = "all" | "active" | "paused" | "plex";
 
@@ -44,6 +39,7 @@ const TABS = localized(
     [
       { key: "people", label: t("People") },
       { key: "watchlists", label: t("Watchlists") },
+      { key: "personal-touches", label: t("Personal touches") },
       { key: "security", label: t("Security") },
       { key: "admins", label: t("Administrators") },
     ] as const,
@@ -90,32 +86,32 @@ export default function ViewersList({ tab = "people" }: { tab?: ViewersTab }) {
       tabs={tabs}
       active={tab}
       tabHref={(key) => (key === "people" ? "/viewers" : `/viewers/${key}`)}
-      tabActions={
-        tab === "people" && (
-          <div className="flex flex-wrap items-center gap-2">
-            {canSyncPlex ? (
-              <Button
-                variant="outline"
-                size="sm"
-                disabled={syncing}
-                onClick={() => void syncPlex()}
-              >
-                <RefreshCw size={14} /> {syncing ? t("Syncing…") : t("Sync shared users")}
-              </Button>
-            ) : null}
-            <Button size="sm" variant="outline" onClick={() => setImporting(true)}>
-              <MonitorSmartphone size={14} /> {t("Import from Plex")}
-            </Button>
-            <Button size="sm" onClick={() => setAdding(true)}>
-              <Plus size={14} /> {t("Add viewer")}
-            </Button>
-          </div>
-        )
-      }
     >
       {tab === "people" && (
         <>
-          <People key={version} />
+          <People
+            key={version}
+            actions={
+              <div className="flex flex-wrap items-center gap-2">
+                {canSyncPlex ? (
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    disabled={syncing}
+                    onClick={() => void syncPlex()}
+                  >
+                    <RefreshCw size={14} /> {syncing ? t("Syncing…") : t("Sync shared users")}
+                  </Button>
+                ) : null}
+                <Button size="sm" variant="outline" onClick={() => setImporting(true)}>
+                  <MonitorSmartphone size={14} /> {t("Import from Plex")}
+                </Button>
+                <Button size="sm" onClick={() => setAdding(true)}>
+                  <Plus size={14} /> {t("Add viewer")}
+                </Button>
+              </div>
+            }
+          />
           <AddViewerDrawer
             open={adding}
             onClose={() => setAdding(false)}
@@ -132,15 +128,13 @@ export default function ViewersList({ tab = "people" }: { tab?: ViewersTab }) {
           />
         </>
       )}
-      {tab === "watchlists" && (
-        <>
-          <WatchlistAlerts />
-          <ConfigSection
-            configKey="personalize"
-            groups={PERSONAL_TOUCHES}
-            label={t("Personal touches")}
-          />
-        </>
+      {tab === "watchlists" && <WatchlistAlerts />}
+      {tab === "personal-touches" && (
+        <ConfigSection
+          configKey="personalize"
+          groups={PERSONAL_TOUCHES}
+          label={t("Personal touches")}
+        />
       )}
       {tab === "security" && <SignInLockouts />}
       {tab === "admins" && <Admins />}
@@ -163,7 +157,7 @@ function limitsSummary(u: EtherUser | undefined): string {
   return parts.length ? parts.join(" · ") : "—";
 }
 
-function People() {
+function People({ actions }: { actions: ReactNode }) {
   const navigate = useNavigate();
   const plexConnected = useAppOptional()?.boot.plexEnabled !== false;
   const [status, setStatus] = useState<PeopleFilter>("active");
@@ -199,19 +193,9 @@ function People() {
         ]
       : []),
   ];
-  if (state.error) return <ErrorPanel error={state.error} onRetry={() => void state.reload()} />;
-  if (!state.data)
-    return (
-      <div className="space-y-2" role="status" aria-label={t("Loading viewers")}>
-        {Array.from({ length: 4 }, (_, i) => (
-          <Skeleton key={i} className="h-14 w-full rounded-lg" />
-        ))}
-      </div>
-    );
   return (
-    <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <PlexAccessNote />
+    <div className="people-table grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 gap-y-3">
+      <div className="people-actions flex flex-wrap items-center justify-end gap-x-3 gap-y-2">
         <div role="group" aria-label={t("Viewer status")} className="flex flex-wrap gap-1.5">
           {filters.map((f) => (
             <button
@@ -229,85 +213,95 @@ function People() {
             </button>
           ))}
         </div>
+        {actions}
       </div>
-      <PagedTable<Viewer>
-        rows={filtered}
-        rowKey={(v) => String(v.id)}
-        searchable
-        pageSize={15}
-        onRowClick={(v) => navigate(`/viewers/${v.id}`)}
-        defaultSort={{ key: "name", dir: "asc" }}
-        empty={
-          <EmptyState
-            icon={<Users />}
-            title={viewers.length ? t("No viewers match this filter") : t("No viewers yet")}
-            description={
-              viewers.length
-                ? t("Choose another status or search to see more people.")
-                : plexConnected
-                  ? t("Share this server from Plex.tv, or import viewing history.")
-                  : t("Add a viewer to get them watching.")
+      {state.error ? (
+        <div className="col-span-full">
+          <ErrorPanel error={state.error} onRetry={() => void state.reload()} />
+        </div>
+      ) : !state.data ? (
+        <div className="col-span-full space-y-2" role="status" aria-label={t("Loading viewers")}>
+          {Array.from({ length: 4 }, (_, i) => (
+            <Skeleton key={i} className="h-14 w-full rounded-lg" />
+          ))}
+        </div>
+      ) : (
+        <div className="paged-table-results">
+          <PagedTable<Viewer>
+            rows={filtered}
+            rowKey={(v) => String(v.id)}
+            searchable
+            pageSize={15}
+            onRowClick={(v) => navigate(`/viewers/${v.id}`)}
+            defaultSort={{ key: "name", dir: "asc" }}
+            empty={
+              <EmptyState
+                icon={<Users />}
+                title={viewers.length ? t("No viewers match this filter") : t("No viewers yet")}
+              />
             }
+            labels={pagedTableLabels({ searchPlaceholder: t("Search viewers…") })}
+            columns={[
+              {
+                key: "name",
+                header: t("Viewer"),
+                search: (v) => `${v.title} ${v.username}`,
+                // The owner ("You") always leads the default name sort.
+                sortValue: (v) => `${v.isOwner ? "0" : "1"}${viewerName(v).toLowerCase()}`,
+                cell: (v) => (
+                  <span className="flex items-center gap-3">
+                    <ConsoleAvatar src={v.thumb} name={viewerName(v)} size={34} />
+                    <span className="min-w-0">
+                      <span className="flex flex-wrap items-center gap-1.5 font-medium text-fg">
+                        {v.isOwner ? t("You") : viewerName(v)}{" "}
+                        <LifecycleBadges viewer={v} plexConnected={plexConnected} />
+                      </span>
+                      <span className="block text-xs text-fg-muted">
+                        {v.isOwner ? `${viewerName(v)} · ${v.username}` : v.username}
+                      </span>
+                    </span>
+                  </span>
+                ),
+              },
+              {
+                key: "active",
+                header: t("Last active"),
+                sortValue: (v) => parseTime(v.lastActive) ?? null,
+                cell: (v) => (
+                  <span title={formatDateTime(v.lastActive)} className="text-fg-muted">
+                    {relativeTime(v.lastActive)}
+                  </span>
+                ),
+              },
+              {
+                key: "plays",
+                header: t("Plays · 30d"),
+                align: "right",
+                sortValue: (v) => v.plays30d,
+                cell: (v) => <span className="tabular-nums">{formatNumber(v.plays30d, 0)}</span>,
+              },
+              {
+                key: "hours",
+                header: t("Hours · 30d"),
+                align: "right",
+                sortValue: (v) => v.hoursWatched30d,
+                cell: (v) => (
+                  <span className="tabular-nums">{formatNumber(v.hoursWatched30d, 1)}</span>
+                ),
+              },
+              {
+                key: "limits",
+                header: t("Viewing limits"),
+                cell: (v) => (
+                  <span className="text-fg-muted">
+                    {users.data ? limitsSummary(byId.get(v.id)) : ""}
+                  </span>
+                ),
+              },
+            ]}
           />
-        }
-        labels={pagedTableLabels({ searchPlaceholder: t("Search viewers…") })}
-        columns={[
-          {
-            key: "name",
-            header: t("Viewer"),
-            search: (v) => `${v.title} ${v.username}`,
-            // The owner ("You") always leads the default name sort.
-            sortValue: (v) => `${v.isOwner ? "0" : "1"}${viewerName(v).toLowerCase()}`,
-            cell: (v) => (
-              <span className="flex items-center gap-3">
-                <Avatar src={v.thumb} name={viewerName(v)} size={34} />
-                <span className="min-w-0">
-                  <span className="flex flex-wrap items-center gap-1.5 font-medium text-fg">
-                    {v.isOwner ? t("You") : viewerName(v)}{" "}
-                    <LifecycleBadges viewer={v} plexConnected={plexConnected} />
-                  </span>
-                  <span className="block text-xs text-fg-muted">
-                    {v.isOwner ? `${viewerName(v)} · ${v.username}` : v.username}
-                  </span>
-                </span>
-              </span>
-            ),
-          },
-          {
-            key: "active",
-            header: t("Last active"),
-            sortValue: (v) => parseTime(v.lastActive) ?? null,
-            cell: (v) => (
-              <span title={formatDateTime(v.lastActive)} className="text-fg-muted">
-                {relativeTime(v.lastActive)}
-              </span>
-            ),
-          },
-          {
-            key: "plays",
-            header: t("Plays · 30d"),
-            align: "right",
-            sortValue: (v) => v.plays30d,
-            cell: (v) => <span className="tabular-nums">{formatNumber(v.plays30d, 0)}</span>,
-          },
-          {
-            key: "hours",
-            header: t("Hours · 30d"),
-            align: "right",
-            sortValue: (v) => v.hoursWatched30d,
-            cell: (v) => <span className="tabular-nums">{formatNumber(v.hoursWatched30d, 1)}</span>,
-          },
-          {
-            key: "limits",
-            header: t("Viewing limits"),
-            cell: (v) => (
-              <span className="text-fg-muted">
-                {users.data ? limitsSummary(byId.get(v.id)) : ""}
-              </span>
-            ),
-          },
-        ]}
-      />
+        </div>
+      )}
     </div>
   );
 }

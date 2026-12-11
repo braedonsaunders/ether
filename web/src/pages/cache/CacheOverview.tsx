@@ -374,11 +374,6 @@ export function CacheOverview({
           )}
         </DashboardPanel>
       </div>
-      <p className="shrink-0 text-[10px] text-fg-subtle">
-        {t(
-          "Live data · refreshes every 5 seconds · hit rate, served and reclaimed counters are since restart.",
-        )}
-      </p>
     </div>
   );
 }

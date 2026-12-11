@@ -71,6 +71,12 @@ var (
 	trackerPathAfter  = regexp.MustCompile(`(?i)(/(?:announce|scrape)(?:\.php)?/)[0-9a-z]{32,}\b`)
 	trackerPathBefore = regexp.MustCompile(`(?i)(/)[0-9a-z]{32,}(/(?:announce|scrape)(?:\.php)?(?:$|[/?#&"'\s;,)\]}]))`)
 
+	// Add-on settings and debrid download credentials can sit in the path.
+	addonSetting     = regexp.MustCompile(`(?i)(/(?:realdebrid|alldebrid|premiumize|torbox)(?:=|%3d)|/resolve/(?:realdebrid|alldebrid|premiumize|torbox)/)[^/\s?#"'<>\\]+`)
+	addonConfig      = regexp.MustCompile(`(?i)(/)(?:[a-z0-9_+%-]{16,}={0,2})(/(?:manifest\.json|catalog|meta|stream|subtitles|playback)\b)`)
+	debridDownload   = regexp.MustCompile(`(?i)(https?://(?:[a-z0-9-]+\.)*(?:real-debrid\.com|realdebrid\.com|alldebrid\.com|premiumize\.me|torbox\.app|debrid-link\.com)/(?:d|dl|download)/)[^/\s?#"'<>\\]+`)
+	easynewsDownload = regexp.MustCompile(`(?i)(https?://(?:[a-z0-9-]+\.)*easynews\.com/dl/)[^/:\s?#"'<>\\]+:[^/@\s?#"'<>\\]+@`)
+
 	// Magnet tracker/source parameters (tr, xs, as, ws, optionally numbered)
 	// and percent-encoded URLs whose inner query or path may carry passkeys.
 	magnetParam = regexp.MustCompile(`(?i)(^|[?&#;\s,(\[{])((?:tr|xs|as|ws)(?:\.[0-9]+)?)=((?:[^&#\s"'<>;,)\[\]{}]|\[redacted\])+)`)
@@ -118,6 +124,10 @@ func stringDepth(s string, depth int) string {
 	s = replaceIf(trackerPathAfter, s, "${1}"+Mask)
 	s = replaceIf(trackerPathBefore, s, "${1}"+Mask+"${2}")
 	s = replaceIf(pathCapability, s, "${1}"+Mask)
+	s = replaceIf(addonSetting, s, "${1}"+Mask)
+	s = replaceIf(addonConfig, s, "${1}"+Mask+"${2}")
+	s = replaceIf(debridDownload, s, "${1}"+Mask)
+	s = replaceIf(easynewsDownload, s, "${1}"+Mask+"@")
 	s = replaceFuncIf(appPath, s, func(m string) string {
 		sub := appPath.FindStringSubmatch(m)
 		switch strings.ToLower(sub[2]) {
@@ -152,7 +162,7 @@ func stringDepth(s string, depth int) string {
 	}
 	s = replaceFuncIf(param, s, func(m string) string {
 		sub := param.FindStringSubmatch(m)
-		if !Sensitive(sub[2]) || sub[3] == "" || masked(sub[3]) {
+		if (!Sensitive(sub[2]) && !sensitiveQuery(sub[1], sub[2])) || sub[3] == "" || masked(sub[3]) {
 			return m
 		}
 		return sub[1] + sub[2] + "=" + Mask
@@ -165,6 +175,19 @@ func stringDepth(s string, depth int) string {
 		return sub[1] + `"` + Mask + `"`
 	})
 	return s
+}
+
+// These short names also label ordinary log fields. Scrub them in queries.
+func sensitiveQuery(boundary, name string) bool {
+	if boundary != "?" && boundary != "&" {
+		return false
+	}
+	decoded, _ := url.QueryUnescape(name)
+	switch strings.ToLower(decoded) {
+	case "key", "auth", "r", "pin":
+		return true
+	}
+	return false
 }
 
 func scrubPercentURL(raw string, depth int) (string, bool) {

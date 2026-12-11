@@ -5,6 +5,8 @@ import (
 	"context"
 	"database/sql"
 	"encoding/base64"
+	"image"
+	"image/jpeg"
 	"io"
 	"log/slog"
 	"net/http"
@@ -173,6 +175,43 @@ func TestArtworkVaultCoalescesSourcesAndVariantsAcrossRestarts(t *testing.T) {
 	use(reopened)
 	if fetches.Load() != 1 || renders.Load() != 1 {
 		t.Fatalf("fetches %d, renders %d", fetches.Load(), renders.Load())
+	}
+}
+
+func TestArtworkVaultUpgradesLegacyMaster(t *testing.T) {
+	ctx := WithArtworkRole(t.Context(), "backdrop")
+	var originalHits atomic.Int32
+	im := NewImages(ImagesOptions{Database: artworkTestDB(t), Node: "test", PackDir: t.TempDir(),
+		HTTPClient: &http.Client{Transport: artworkRoundTripper(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Path != "/t/p/original/art.jpg" {
+				t.Errorf("unexpected CDN request %s", r.URL.Path)
+			}
+			originalHits.Add(1)
+			var original bytes.Buffer
+			if err := jpeg.Encode(&original, image.NewGray(image.Rect(0, 0, 1920, 1080)), nil); err != nil {
+				return nil, err
+			}
+			return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"image/jpeg"}}, Body: io.NopCloser(&original)}, nil
+		})},
+	})
+	defer im.Close()
+	<-im.vault.initialized
+	var old bytes.Buffer
+	if err := jpeg.Encode(&old, image.NewGray(image.Rect(0, 0, 780, 439)), nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := im.vault.put(ctx, artworkKey(tmdbMasterPrefix+"/art.jpg"), old.Bytes(), "image/jpeg", false, time.Now(), false); err != nil {
+		t.Fatal(err)
+	}
+	for _, req := range []struct{ width, want int }{{500, 500}, {1920, 1920}, {3840, 1920}, {500, 500}} {
+		data, _, err := im.Get(ctx, "/art.jpg", req.width)
+		cfg, decodeErr := jpeg.DecodeConfig(bytes.NewReader(data))
+		if err != nil || decodeErr != nil || cfg.Width != req.want {
+			t.Fatalf("request %d: got width %d, want %d, fetch %v, decode %v", req.width, cfg.Width, req.want, err, decodeErr)
+		}
+	}
+	if got := originalHits.Load(); got != 1 {
+		t.Fatalf("fetched original %d times, want once", got)
 	}
 }
 

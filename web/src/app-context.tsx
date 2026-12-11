@@ -14,6 +14,7 @@ import type { Bootstrap, DashboardData } from "./lib/types";
 import { useLocale } from "./i18n/react";
 import { useStreamEvent } from "./lib/stream";
 import { invalidateRegistry } from "./lib/extend";
+import { SEASON_REFRESH } from "./components/SeasonLayer";
 
 interface AppState {
   boot: Bootstrap;
@@ -82,6 +83,10 @@ export function AppProvider({
     }
   });
   useStreamEvent("extend.changed", () => invalidateRegistry());
+  useStreamEvent("plugins.changed", () => {
+    void reloadBoot();
+    window.dispatchEvent(new Event(SEASON_REFRESH));
+  });
 
   useEffect(() => {
     const ms = live > 0 ? LIVE_MS : SAFETY_MS;

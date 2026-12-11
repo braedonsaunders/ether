@@ -222,9 +222,11 @@ func (i *instance) channels(w http.ResponseWriter, r *http.Request) {
 }
 
 // programmeLookupQuery is the guide window a single program id is resolved
-// against. On Now and the surrounding guide fit; the facade rejects a longer span.
-func programmeLookupQuery(now time.Time) frontend.LiveGuideQuery {
-	return frontend.LiveGuideQuery{From: now.Add(-12 * time.Hour), Until: now.Add(12 * time.Hour)}
+// against. Include the advertised guide horizon, the entire search horizon,
+// and recently ended airings that a client may still have on screen.
+func programmeLookupQuery(r *http.Request) frontend.LiveGuideQuery {
+	now := time.Now().UTC()
+	return frontend.LiveGuideQuery{From: now.Add(-24 * time.Hour), Until: now.AddDate(0, 0, 14), Device: device(r)}
 }
 
 // liveChannelTypesOnly is Swiftfin's Channels library: IncludeItemTypes is
@@ -291,7 +293,7 @@ func (i *instance) writeLiveItemsByID(w http.ResponseWriter, r *http.Request, vi
 			}
 			continue
 		}
-		p, err := i.host.LiveTV.ResolveProgrammeGUID(r.Context(), viewer, wireID, programmeLookupQuery(time.Now().UTC()))
+		p, err := i.host.LiveTV.ResolveProgrammeGUID(r.Context(), viewer, wireID, programmeLookupQuery(r))
 		if err != nil || p.ID == "" || p.ChannelID == "" {
 			continue
 		}
@@ -438,20 +440,13 @@ func (i *instance) writeLiveGuideItem(w http.ResponseWriter, r *http.Request, vi
 		http.NotFound(w, r)
 		return true
 	}
-	p, err := i.host.LiveTV.ResolveProgrammeGUID(r.Context(), viewer, wireID, programmeLookupQuery(time.Now().UTC()))
+	p, err := i.host.LiveTV.ResolveProgrammeGUID(r.Context(), viewer, wireID, programmeLookupQuery(r))
 	if err != nil || p.ID == "" || p.ChannelID == "" {
 		http.NotFound(w, r)
 		return true
 	}
-	var channel frontend.LiveChannel
-	if channels, e := i.host.LiveTV.Channels(r.Context(), viewer); e == nil {
-		for _, ch := range channels {
-			if ch.ID == p.ChannelID {
-				channel = ch
-				break
-			}
-		}
-	}
+	channelID, _ := ids.StringGUID(ids.Channel, p.ChannelID)
+	channel, _ := i.host.LiveTV.ResolveChannelGUID(r.Context(), viewer, channelID)
 	item, ok := i.programmeDTO(r, token, p, channel)
 	if !ok {
 		http.NotFound(w, r)

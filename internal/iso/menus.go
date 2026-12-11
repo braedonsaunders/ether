@@ -25,18 +25,21 @@ func (m Menus) Engine(start string) disc.DiscFormat {
 }
 
 func detectMenus(ctx context.Context, r io.ReaderAt, files []File, ig bool) Menus {
-	var dvd bool
+	var dvd, javaFiles bool
 	var index *File
 	var movieObjects *File
 	for i := range files {
 		f := &files[i]
-		switch strings.ToUpper(f.Path) {
+		name := strings.ToUpper(f.Path)
+		switch name {
 		case "VIDEO_TS/VIDEO_TS.IFO":
 			dvd = true
 		case "BDMV/INDEX.BDMV":
 			index = f
 		case "BDMV/MOVIEOBJECT.BDMV":
 			movieObjects = f
+		default:
+			javaFiles = javaFiles || IsBluRayJavaFile(name)
 		}
 	}
 	if index != nil {
@@ -49,12 +52,18 @@ func detectMenus(ctx context.Context, r io.ReaderAt, files []File, ig bool) Menu
 				return movieObjects.ReadAt(r, buf, off)
 			}
 		}
-		return DetectBluRayMenusWithNavigation(ctx, indexRead, movieRead, ig)
+		return DetectBluRayMenusWithNavigation(ctx, indexRead, movieRead, ig || javaFiles)
 	}
 	if dvd {
 		return Menus{Format: "dvd", FirstPlay: disc.DVD, TopMenu: disc.DVD}
 	}
 	return Menus{}
+}
+
+// IsBluRayJavaFile checks a normalized member path from a disc file table.
+func IsBluRayJavaFile(name string) bool {
+	return (strings.HasPrefix(name, "BDMV/BDJO/") && strings.HasSuffix(name, ".BDJO")) ||
+		(strings.HasPrefix(name, "BDMV/JAR/") && strings.HasSuffix(name, ".JAR"))
 }
 
 // DetectBluRayMenus reads only the index header and its two entry points.
@@ -66,7 +75,7 @@ func DetectBluRayMenus(read func([]byte, int64) (int, error), ig bool) Menus {
 // DetectBluRayMenusWithNavigation classifies every title reachable from the
 // insertion and top-menu HDMV movie objects. A reachable BD-J object makes the
 // whole menu offer BD-J: an HDMV session cannot safely stop at that boundary.
-func DetectBluRayMenusWithNavigation(ctx context.Context, indexRead, movieRead func([]byte, int64) (int, error), ig bool) Menus {
+func DetectBluRayMenusWithNavigation(ctx context.Context, indexRead, movieRead func([]byte, int64) (int, error), mayReachJavaTitle bool) Menus {
 	m := Menus{Format: "bluray"}
 	var header [12]byte
 	if ctx.Err() != nil {
@@ -104,14 +113,16 @@ func DetectBluRayMenusWithNavigation(ctx context.Context, indexRead, movieRead f
 		raw := objects[at : at+12]
 		entries[n] = bluRayIndexEntry{kind: raw[0] >> 6, object: binary.BigEndian.Uint16(raw[6:8])}
 	}
-	if bluRayNeedsJava(ctx, entries, movieRead, ig) {
+	if bluRayNeedsJava(ctx, entries, movieRead, mayReachJavaTitle) {
 		m.FirstPlay, m.TopMenu = disc.BDJ, disc.BDJ
 		return m
 	}
 	engine := func(entry []byte) disc.DiscFormat {
 		switch entry[0] >> 6 {
 		case 1:
-			if ig && binary.BigEndian.Uint16(entry[6:8]) != 0xffff {
+			// The index declares the engine even when a playlist scan misses
+			// interactive graphics, which can also be declared in CLPI.
+			if binary.BigEndian.Uint16(entry[6:8]) != 0xffff {
 				return disc.HDMV
 			}
 		case 2:
@@ -131,7 +142,7 @@ type bluRayIndexEntry struct {
 	object uint16
 }
 
-func bluRayNeedsJava(ctx context.Context, entries []bluRayIndexEntry, read func([]byte, int64) (int, error), interactiveGraphics bool) bool {
+func bluRayNeedsJava(ctx context.Context, entries []bluRayIndexEntry, read func([]byte, int64) (int, error), mayReachJavaTitle bool) bool {
 	if len(entries) < 2 {
 		return false
 	}
@@ -141,10 +152,9 @@ func bluRayNeedsJava(ctx context.Context, entries []bluRayIndexEntry, read func(
 		}
 	}
 	// Button commands live in the interactive-graphics streams rather than
-	// MovieObject.bdmv. At analysis time the playlist scan deliberately keeps
-	// only their presence, so conservatively include numbered BD-J titles when
-	// an HDMV menu can expose authored buttons.
-	if interactiveGraphics {
+	// MovieObject.bdmv. Graphics or Java files are evidence to conservatively
+	// include numbered BD-J titles reachable outside the MovieObject commands.
+	if mayReachJavaTitle {
 		for _, entry := range entries[2:] {
 			if entry.kind == 2 {
 				return true

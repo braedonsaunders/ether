@@ -265,6 +265,20 @@ func (s *Service) VerifyFeedCandidate(ctx context.Context, t *core.Title, r core
 	if reason != "" {
 		return fmt.Errorf("%w: %s", core.ErrReleaseRejected, reason)
 	}
+	if r.Protocol == core.ProtocolHTTP {
+		// On-demand HTTP streams (e.g. Stremio/AIOStreams) have no NZB to fetch
+		// and must not be opened speculatively during background checks.
+		if r.StreamURL == "" {
+			return core.ErrSourceUnavailable
+		}
+		if len(r.DebridUncached) > 0 && !core.OnDemandCached(r) {
+			return core.ErrNotCached
+		}
+		if r.StreamOnDemand {
+			return core.ErrSourceUnavailable
+		}
+		return nil
+	}
 	if s.health == nil {
 		return core.ErrSourceUnavailable
 	}

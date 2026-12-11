@@ -105,7 +105,7 @@ func TestHeroReadyHomeHubsKeepsArtlessRowsAndCards(t *testing.T) {
 	because := model.Hub{HubIdentifier: "home.because", Title: "Because You Watched", Style: "shelf", Size: 1, HubKey: "/library/metadata/2", Metadata: []model.Metadata{ready}}
 	short := model.Hub{HubIdentifier: "home.shortontime", Title: "Short on Time", Style: "shelf", Size: 1, Metadata: []model.Metadata{ready}}
 
-	cold := heroReadyHomeHubs(stableHomeHubs(nil, []model.Hub{
+	cold := heroReadyHomeHubs(nil, stableHomeHubs(nil, []model.Hub{
 		{HubIdentifier: "home.continue", Title: "Continue Watching", Style: "hero", Size: 0},
 		{HubIdentifier: "home.trending", Title: "Trending Now", Style: "shelf", Size: 1, Metadata: []model.Metadata{artless}},
 		because,
@@ -118,7 +118,7 @@ func TestHeroReadyHomeHubsKeepsArtlessRowsAndCards(t *testing.T) {
 		t.Fatalf("cold shelves = %+v", cold)
 	}
 
-	mixed := heroReadyHomeHubs([]model.Hub{{
+	mixed := heroReadyHomeHubs(nil, []model.Hub{{
 		HubIdentifier: "home.trending", Title: "Trending Now", Style: "shelf", Size: 2,
 		HubKey: "/library/metadata/1,2", Metadata: []model.Metadata{artless, ready},
 	}})
@@ -128,12 +128,12 @@ func TestHeroReadyHomeHubsKeepsArtlessRowsAndCards(t *testing.T) {
 
 	readyHero := model.Hub{HubIdentifier: "home.continue", Title: "Continue Watching", Style: "hero", Size: 1, Metadata: []model.Metadata{ready}}
 	readyTrend := model.Hub{HubIdentifier: "home.trending", Title: "Trending Now", Style: "shelf", Size: 1, Metadata: []model.Metadata{ready}}
-	got := heroReadyHomeHubs([]model.Hub{readyHero, readyTrend})
+	got := heroReadyHomeHubs(nil, []model.Hub{readyHero, readyTrend})
 	if !reflect.DeepEqual(got, []model.Hub{readyHero, readyTrend}) {
 		t.Fatalf("ready state changed: %+v", got)
 	}
 
-	if rows := heroReadyHomeHubs(stableHomeHubs(nil, nil)); len(rows) != 0 {
+	if rows := heroReadyHomeHubs(nil, stableHomeHubs(nil, nil)); len(rows) != 0 {
 		t.Fatalf("empty home = %+v", rows)
 	}
 }

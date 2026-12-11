@@ -58,24 +58,17 @@ func gateNowTS(f core.Filter, fallback int64) int64 {
 	return fallback
 }
 
-// gateEvidenceSQL uses the indexed published gate, or provisional retained
+// gateEvidenceSQL uses the indexed published gate, or provisional verified
 // evidence until the seed's completion marker commits. key is catalogue SQL.
-func gateEvidenceSQL(key string, movie bool, f core.Filter, nowTS int64) (string, []any) {
+func gateEvidenceSQL(key string, f core.Filter) (string, []any) {
 	published := "EXISTS (SELECT 1 FROM availability_gate ag WHERE ag.policy=? AND ag.rating_key=" + key + " LIMIT 1 OFFSET 0)"
 	args := []any{f.GatePolicy}
 	if f.GateSeedCutoff == 0 {
 		return published, args
 	}
-	retained := "ap.state IN ('verified','observed')"
-	if movie {
-		retained = "(ap.state='verified' OR (ap.state='observed' AND EXISTS (SELECT 1 FROM catalog_home_release ah WHERE ah.key=" + key + " AND ah.checked=1 AND ah.earliest_ts>0 AND ah.earliest_ts<=?)))"
-	}
 	provisional := "NOT EXISTS (SELECT 1 FROM availability_gate_policy apc WHERE apc.policy=?) AND EXISTS (SELECT 1 FROM availability_releases ap WHERE ap.rating_key=" +
-		key + " AND ap.last_seen>=? AND " + retained + " LIMIT 1 OFFSET 0)"
+		key + " AND ap.last_seen>=? AND ap.state='verified' LIMIT 1 OFFSET 0)"
 	args = append(args, f.GatePolicy, f.GateSeedCutoff)
-	if movie {
-		args = append(args, nowTS)
-	}
 	return "(" + published + " OR (" + provisional + "))", args
 }
 
@@ -111,7 +104,7 @@ func movieGateSQL(alias string, f core.Filter, nowTS int64) (string, []any) {
 	sb.WriteString(".key>=? AND +")
 	sb.WriteString(alias)
 	sb.WriteString(".key<?) OR ")
-	evidence, evidenceArgs := gateEvidenceSQL(alias+".key", true, f, gNow)
+	evidence, evidenceArgs := gateEvidenceSQL(alias+".key", f)
 	sb.WriteString(evidence)
 	args = append(args, localStart, localEnd)
 	args = append(args, evidenceArgs...)
@@ -150,8 +143,8 @@ func showGateSQL(alias string, f core.Filter, nowTS int64) (string, []any) {
 		epCutoff = f.ShowGateCutoff
 	}
 	synthKey := fmt.Sprintf("(%d+(%s.key-%d)*10000000)", int64(core.EpisodeKey(0, 1, 1)), alias, int64(core.ShowKey(0)))
-	episodeEvidence, episodeArgs := gateEvidenceSQL("ce.key", false, f, gNow)
-	synthEvidence, synthArgs := gateEvidenceSQL(synthKey, false, f, gNow)
+	episodeEvidence, episodeArgs := gateEvidenceSQL("ce.key", f)
+	synthEvidence, synthArgs := gateEvidenceSQL(synthKey, f)
 	clause := "(+" + alias + ".released_ts<=? OR +" + alias + ".released_ts>? OR " +
 		"EXISTS (SELECT 1 FROM catalog_titles ce WHERE ce.show_key=" + alias + ".key AND ce.type='episode' AND ce.season>0 AND ce.release_known=1 AND ce.adult=0 AND ce.released_ts<=? AND (+ce.released_ts<=? OR " + episodeEvidence + ") LIMIT 1 OFFSET 0) OR " +
 		"(NOT EXISTS (SELECT 1 FROM catalog_titles ce WHERE ce.show_key=" + alias + ".key AND ce.type='episode' AND ce.season>0 LIMIT 1 OFFSET 0) AND " + synthEvidence + "))"
@@ -166,7 +159,7 @@ func episodeGateSQL(alias string, f core.Filter, nowTS int64) (string, []any) {
 		return "", nil
 	}
 	gNow := gateNowTS(f, nowTS)
-	evidence, evidenceArgs := gateEvidenceSQL(alias+".key", false, f, gNow)
+	evidence, evidenceArgs := gateEvidenceSQL(alias+".key", f)
 	clause := "(+" + alias + ".released_ts<=? OR +" + alias + ".released_ts>? OR " + evidence
 	args := append([]any{f.EpisodeGateCutoff, gNow}, evidenceArgs...)
 	if len(f.AvailabilityKeepKeys) > 0 {
@@ -213,8 +206,11 @@ func browseGateConds(f core.Filter, nowTS int64) ([]string, []any) {
 			args = append(args, sa...)
 		}
 	}
-	if f.Type == core.TypeEpisode && f.EpisodeGateCutoff != 0 {
+	if (f.Type == "" || f.Type == core.TypeEpisode) && f.EpisodeGateCutoff != 0 {
 		if ec, ea := episodeGateSQL("t", f, nowTS); ec != "" {
+			if f.Type == "" {
+				ec = "(t.type<>'episode' OR " + ec + ")"
+			}
 			conds = append(conds, ec)
 			args = append(args, ea...)
 		}

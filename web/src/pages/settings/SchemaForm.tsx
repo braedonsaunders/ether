@@ -112,6 +112,27 @@ export type FieldDef = { environmentLock?: string } & (
       wide?: boolean;
     }
   | { key: string; label: string; help?: ReactNode; kind: "title" }
+  /** Multiline text; code is monospaced without spell check (CSS). */
+  | {
+      key: string;
+      label: string;
+      help?: ReactNode;
+      kind: "textarea";
+      placeholder?: string;
+      lines?: number;
+      code?: boolean;
+    }
+  /** A #rrggbb colour. */
+  | { key: string; label: string; help?: ReactNode; kind: "color" }
+  /** A list of rows, each an object with one value per column. */
+  | {
+      key: string;
+      label: string;
+      help?: ReactNode;
+      kind: "rows";
+      columns: FieldDef[];
+      addLabel?: string;
+    }
 );
 
 export interface FieldGroup {
@@ -359,6 +380,10 @@ export function hasFieldError(
   if (f.kind === "group") {
     return f.fields.some((child) => hasFieldError(child, errors, path));
   }
+  if (f.kind === "rows") {
+    const ptrPrefix = "/" + path.split(".").map(pointerKey).join("/") + "/";
+    return Object.keys(errors).some((k) => k.startsWith(`${path}.`) || k.startsWith(ptrPrefix));
+  }
   return false;
 }
 
@@ -485,6 +510,59 @@ function SchemaFieldBody({
     }
     case "hidden":
       return null;
+    case "textarea":
+      return (
+        <SettingsRow
+          stacked
+          title={<label htmlFor={id}>{def.label}</label>}
+          description={description}
+        >
+          <Textarea
+            id={id}
+            className={def.code ? "w-full font-mono text-xs" : "w-full"}
+            rows={def.lines ?? 6}
+            spellCheck={def.code ? false : undefined}
+            aria-label={def.label}
+            aria-invalid={resolvedError ? true : undefined}
+            disabled={isDisabled}
+            placeholder={def.placeholder}
+            value={String(value ?? "")}
+            onChange={(e) => onChange(e.currentTarget.value)}
+          />
+        </SettingsRow>
+      );
+    case "color":
+      return (
+        <SettingsRow
+          className={rowClassName}
+          title={<label htmlFor={id}>{def.label}</label>}
+          description={description}
+          control={
+            <ColorControl
+              id={id}
+              label={def.label}
+              value={value}
+              onChange={onChange}
+              disabled={isDisabled}
+            />
+          }
+        />
+      );
+    case "rows":
+      return (
+        <SettingsRow stacked title={def.label} description={description}>
+          <RowsControl
+            def={def}
+            value={value}
+            onChange={onChange}
+            path={path}
+            errors={errors}
+            loadOptions={loadOptions}
+            searchOptions={searchOptions}
+            disabled={isDisabled}
+          />
+        </SettingsRow>
+      );
     case "json":
       return <JsonRow label={def.label} value={value} onChange={onChange} error={resolvedError} />;
     case "bool":
@@ -1645,7 +1723,7 @@ export function SchemaGroups({
       {extra.length && (active === "advanced" || primaryGroups.length === 0) ? (
         <SettingsSection
           title={t("Advanced")}
-          description={t("Additional options this server supports.")}
+
           footer={sectionFooter}
         >
           <GenericFields
@@ -1793,6 +1871,182 @@ function JsonRow({
         }}
       />
     </SettingsRow>
+  );
+}
+
+const HEX_COLOR = /^#[0-9a-f]{6}$/i;
+
+function ColorControl({
+  id,
+  label,
+  value,
+  onChange,
+  disabled,
+}: {
+  id: string;
+  label: string;
+  value: unknown;
+  onChange: (v: unknown) => void;
+  disabled?: boolean;
+}) {
+  const text = typeof value === "string" ? value : "";
+  const [draft, setDraft] = useState(text);
+  useEffect(() => setDraft(text), [text]);
+  return (
+    <span className="flex items-center gap-2">
+      <input
+        type="color"
+        aria-label={label}
+        disabled={disabled}
+        className="h-8 w-10 cursor-pointer rounded border border-border bg-transparent p-0.5 disabled:cursor-not-allowed disabled:opacity-50"
+        value={HEX_COLOR.test(text) ? text : "#000000"}
+        onChange={(e) => onChange(e.currentTarget.value)}
+      />
+      <Input
+        id={id}
+        className="w-28 font-mono"
+        aria-label={t("{label} hex code", { label })}
+        disabled={disabled}
+        placeholder="#e3424f"
+        value={draft}
+        onChange={(e) => {
+          const next = e.currentTarget.value.trim();
+          setDraft(next);
+          if (next === "" || HEX_COLOR.test(next)) onChange(next);
+        }}
+      />
+    </span>
+  );
+}
+
+function RowsControl({
+  def,
+  value,
+  onChange,
+  path,
+  errors,
+  loadOptions,
+  searchOptions,
+  disabled,
+}: {
+  def: Extract<FieldDef, { kind: "rows" }>;
+  value: unknown;
+  onChange: (v: unknown) => void;
+  path: string;
+  errors?: Record<string, string>;
+  loadOptions?: LoadOptions;
+  searchOptions?: SearchOptions;
+  disabled?: boolean;
+}) {
+  const rows = Array.isArray(value) ? value.map(asObj) : [];
+  const set = (next: Obj[]) => onChange(next);
+  // Rows open while new or when one has no name yet; saved ones fold to
+  // their name so long lists (and CSS boxes) stay easy to scan.
+  const [open, setOpen] = useState<Set<number>>(() => new Set());
+  // A row is titled by its first text or select column (a select shows its
+  // option's label, such as the occasion a row customizes).
+  const nameCol = def.columns.find((c) => c.kind === "text" || c.kind === "select");
+  const nameOf = (row: Obj): string => {
+    const v = nameCol ? row[nameCol.key] : undefined;
+    if (v === undefined || v === null || String(v).trim() === "") return "";
+    if (nameCol?.kind === "select") {
+      return nameCol.options.find((o) => String(o.value) === String(v))?.label ?? String(v);
+    }
+    return typeof v === "string" ? v.trim() : "";
+  };
+  const titleOf = (row: Obj, i: number) =>
+    nameOf(row) || t("{label} {number}", { label: def.label, number: i + 1 });
+  const hasError = (i: number) =>
+    def.columns.some((col) => Boolean(errorForPath(errors, `${path}.${i}.${col.key}`)));
+  return (
+    <div className="space-y-2">
+      {rows.map((row, i) => {
+        const named = nameOf(row) !== "";
+        const expanded = open.has(i) || !named || hasError(i);
+        const toggle = () =>
+          setOpen((prev) => {
+            const next = new Set(prev);
+            if (next.has(i)) next.delete(i);
+            else next.add(i);
+            return next;
+          });
+        return (
+          <div
+            key={i}
+            role="group"
+            aria-label={titleOf(row, i)}
+            className="rounded-lg border border-border bg-bg-subtle/40"
+          >
+            <div className="flex items-center justify-between gap-2 px-3 py-1.5">
+              <button
+                type="button"
+                className="flex min-w-0 flex-1 items-center gap-2 text-left text-sm font-medium text-fg"
+                aria-expanded={expanded}
+                disabled={!named}
+                onClick={toggle}
+              >
+                <ChevronDown
+                  className={`h-4 w-4 shrink-0 text-fg-muted transition-transform ${expanded ? "" : "-rotate-90"}`}
+                  aria-hidden
+                />
+                <span className="truncate">{titleOf(row, i)}</span>
+              </button>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                disabled={disabled}
+                aria-label={t("Remove {label}", { label: titleOf(row, i) })}
+                onClick={() => {
+                  setOpen(
+                    (prev) =>
+                      new Set(
+                        [...prev]
+                          .filter((j) => j < i)
+                          .concat([...prev].filter((j) => j > i).map((j) => j - 1)),
+                      ),
+                  );
+                  set(rows.filter((_, j) => j !== i));
+                }}
+              >
+                <X className="h-4 w-4" aria-hidden />
+              </Button>
+            </div>
+            {expanded
+              ? def.columns.map((col) => (
+                  <SchemaField
+                    key={col.key}
+                    def={col}
+                    value={row[col.key]}
+                    path={`${path}.${i}.${col.key}`}
+                    errors={errors}
+                    error={errorForPath(errors, `${path}.${i}.${col.key}`)}
+                    loadOptions={loadOptions}
+                    searchOptions={searchOptions}
+                    disabled={disabled}
+                    onChange={(v) =>
+                      set(rows.map((r, j) => (j === i ? { ...r, [col.key]: v } : r)))
+                    }
+                  />
+                ))
+              : null}
+          </div>
+        );
+      })}
+      <Button
+        type="button"
+        variant="outline"
+        size="sm"
+        disabled={disabled}
+        onClick={() => {
+          setOpen((prev) => new Set(prev).add(rows.length));
+          set([...rows, {}]);
+        }}
+      >
+        <Plus className="h-4 w-4" aria-hidden />
+        {def.addLabel ?? t("Add")}
+      </Button>
+    </div>
   );
 }
 

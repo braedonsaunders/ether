@@ -12,7 +12,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { Drawer } from "../../components/Drawer";
 import { ErrorPanel, LoadingRows } from "../../components/feedback";
 import { Field, Segmented } from "../../components/fields";
-import { Section } from "../../components/layout";
+import "../../components/paged-table-toolbar.css";
 import { useViewers, viewerName } from "../../components/pickers";
 import { t, tn } from "../../i18n";
 import { pagedTableLabels } from "../../i18n/appkit-labels";
@@ -202,13 +202,21 @@ export function Prerolls() {
 
   return (
     <div className="space-y-6">
-      <Section
-        title={t("Pre-rolls")}
-        description={t(
-          "Your own short videos, played before the feature: a welcome, a seasonal sting, a cinema intro.",
-        )}
-        actions={
-          videoEncode && (
+      <div className="paged-table-toolbar grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 gap-y-3">
+        <div className="paged-table-actions flex flex-wrap items-center justify-end gap-2">
+          {items?.length ? (
+            <Segmented<Selection>
+              ariaLabel={t("When several match")}
+              size="sm"
+              value={selection}
+              onChange={(v) => void choose(v)}
+              options={[
+                { value: "priority", label: t("Highest priority plays") },
+                { value: "shuffle", label: t("Shuffle") },
+              ]}
+            />
+          ) : null}
+          {videoEncode ? (
             <>
               <Button type="button" variant="outline" size="sm" onClick={() => setImporting(true)}>
                 <Download size={14} aria-hidden /> {t("Import pre-roll paths")}
@@ -217,64 +225,35 @@ export function Prerolls() {
                 <Plus size={14} aria-hidden /> {t("Add pre-roll")}
               </Button>
             </>
-          )
-        }
-      >
+          ) : null}
+        </div>
         {loadError && !items ? (
-          <ErrorPanel error={loadError} onRetry={() => void reload()} />
+          <div className="col-span-full">
+            <ErrorPanel error={loadError} onRetry={() => void reload()} />
+          </div>
         ) : !items ? (
-          <LoadingRows rows={3} />
+          <div className="col-span-full">
+            <LoadingRows rows={3} />
+          </div>
         ) : items.length === 0 ? (
-          <EmptyState
-            icon={<Clapperboard />}
-            title={t("No pre-rolls yet")}
-            description={
-              videoEncode
-                ? t("Add a short video and Ether plays it before movies or episodes you choose.")
-                : undefined
-            }
-            action={
-              videoEncode && (
-                <Button type="button" onClick={() => open()}>
-                  <Plus size={14} aria-hidden /> {t("Add pre-roll")}
-                </Button>
-              )
-            }
-            className="py-10"
-          />
+          <div className="col-span-full">
+            <EmptyState icon={<Clapperboard />} title={t("No pre-rolls yet")} className="py-10" />
+          </div>
         ) : (
-          <>
-            <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
-              <span className="text-sm font-medium text-fg">{t("When several match")}</span>
-              <Segmented<Selection>
-                ariaLabel={t("When several match")}
-                size="sm"
-                value={selection}
-                onChange={(v) => void choose(v)}
-                options={[
-                  { value: "priority", label: t("Highest priority plays") },
-                  { value: "shuffle", label: t("Shuffle") },
-                ]}
-              />
-              <span className="text-xs text-fg-muted">
-                {selection === "priority"
-                  ? t("One pre-roll plays per title. Ties are picked at random.")
-                  : t("One pre-roll plays per title, picked at random from those that match.")}
-              </span>
-            </div>
+          <div className="paged-table-results">
             <PagedTable<Preroll>
               rows={items}
               rowKey={(p) => p.id}
-              searchable={items.length > 8}
+              searchable
               pageSize={10}
               onRowClick={(p) => open(p.id)}
               labels={pagedTableLabels({ searchPlaceholder: t("Search pre-rolls…") })}
               empty={<EmptyState title={t("No pre-rolls yet")} className="py-6" />}
               columns={columns}
             />
-          </>
+          </div>
         )}
-      </Section>
+      </div>
       {items && items.length > 0 ? <PrerollSimulation prerolls={items} /> : null}
       {drawer.n > 0 ? (
         <PrerollDrawer

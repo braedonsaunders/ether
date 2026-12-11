@@ -20,7 +20,7 @@ func xtreamOwnerGroupRef(id string) string {
 }
 
 func (i *instance) channels(r *http.Request, l login) ([]frontend.LiveChannel, error) {
-	cs, err := i.host.LiveTV.Channels(r.Context(), l.viewer)
+	cs, err := i.host.LiveTV.Channels(frontend.WithLiveApp(r.Context(), "xtream"), l.viewer)
 	if err != nil {
 		return nil, err
 	}
@@ -198,10 +198,9 @@ func (i *instance) live(w http.ResponseWriter, r *http.Request, l login, action 
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	_, _ = w.Write([]byte("["))
 	first := true
-	num := 0
 	catFilter := r.URL.Query().Get("category_id")
 	r = i.channelArtwork(r, l, channels, catFilter)
-	for _, c := range channels {
+	for pos, c := range channels {
 		if !liveChannelInCategory(l, c, catFilter) {
 			continue
 		}
@@ -209,12 +208,11 @@ func (i *instance) live(w http.ResponseWriter, r *http.Request, l login, action 
 			_, _ = w.Write([]byte(","))
 		}
 		first = false
-		num++
 		archive := 0
 		if c.ArchiveDays > 0 {
 			archive = 1
 		}
-		_ = jsonEncoder(w, map[string]any{"num": num, "name": c.Name, "stream_type": "live", "stream_id": l.channels[c.ID], "stream_icon": i.image(r, l, 0, c.ID, c.Images), "epg_channel_id": c.ID, "added": "0", "category_id": liveCategory(l, c), "category_ids": liveCategoryIDs(l, c), "custom_sid": "", "tv_archive": archive, "tv_archive_duration": c.ArchiveDays, "direct_source": ""})
+		_ = jsonEncoder(w, map[string]any{"num": pos + 1, "name": c.Name, "stream_type": "live", "stream_id": l.channels[c.ID], "stream_icon": i.image(r, l, 0, c.ID, c.Images), "epg_channel_id": c.ID, "added": "0", "category_id": liveCategory(l, c), "category_ids": liveCategoryIDs(l, c), "custom_sid": "", "tv_archive": archive, "tv_archive_duration": c.ArchiveDays, "direct_source": ""})
 	}
 	_, _ = w.Write([]byte("]"))
 }

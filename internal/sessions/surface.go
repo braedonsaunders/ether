@@ -169,14 +169,14 @@ func (s surface) OriginalPlaybackState(ctx context.Context, a frontend.SessionAc
 	return frontend.OriginalPlaybackState{}, core.ErrNotAvailable
 }
 
-func (s surface) PlayingRelease(ctx context.Context, a frontend.SessionAccess, id string) (core.Release, core.MediaInfo, error) {
+func (s surface) PlayingRelease(ctx context.Context, a frontend.SessionAccess, id string) (frontend.PlayingReleaseState, error) {
 	if a.Protocol != s.protocol {
-		return core.Release{}, core.MediaInfo{}, core.ErrUnauthorized
+		return frontend.PlayingReleaseState{}, core.ErrUnauthorized
 	}
 	if reader, ok := s.broker.(frontend.PlayingReleaseReader); ok {
 		return reader.PlayingRelease(ctx, a, id)
 	}
-	return core.Release{}, core.MediaInfo{}, core.ErrNotAvailable
+	return frontend.PlayingReleaseState{}, core.ErrNotAvailable
 }
 
 func (s surface) PreferredSubtitleAtStart(ctx context.Context, a frontend.SessionAccess, id, revision string) (core.StreamInfo, bool) {
@@ -186,6 +186,15 @@ func (s surface) PreferredSubtitleAtStart(ctx context.Context, a frontend.Sessio
 		}
 	}
 	return core.StreamInfo{}, false
+}
+
+func (s surface) StartPreferredSubtitle(ctx context.Context, a frontend.SessionAccess, id, revision string, requested time.Time) bool {
+	if a.Protocol == s.protocol {
+		if starter, ok := s.broker.(frontend.StartupSubtitleStarter); ok {
+			return starter.StartPreferredSubtitle(ctx, a, id, revision, requested)
+		}
+	}
+	return false
 }
 
 func (s surface) SubtitleURL(ctx context.Context, a frontend.SessionAccess, id string, index int, format string) (string, error) {

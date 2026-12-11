@@ -105,7 +105,7 @@ func TestProviderArraysBesideScalarsDecode(t *testing.T) {
 	s.Schedule(core.MovieKey(550))
 	s.Wait()
 	got, ok := s.Cached(context.Background(), core.MovieKey(550))
-	if !ok || got.Summary != "Plex summary" || got.Studio != "Plex Studio" || got.Rating != 7.2 || got.Slug != "fight-club" {
+	if !ok || got.Summary != "Plex summary" || got.Studio != "Plex Studio" || got.Rating != 7.2 || got.Slug != "fight-club" || len(got.Ratings) != 1 || got.Ratings[0] != (Rating{Image: "imdb://image.rating", Type: "audience", Value: 8.8}) {
 		t.Fatalf("cached %+v ok=%v", got, ok)
 	}
 }

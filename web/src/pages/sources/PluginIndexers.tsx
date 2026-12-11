@@ -264,7 +264,7 @@ export function PluginIndexerDrawer({
             ) : null}
             <SettingsRow
               title={t("Limits")}
-              description={t("Ether follows the limits the plugin declares and the service's own.")}
+
               control={
                 <span className="text-xs text-fg-muted">
                   {limits.length > 0 ? limits.join(" · ") : t("Automatic limits")}
@@ -301,7 +301,7 @@ export function PluginIndexerDrawer({
             ) : null}
             <SettingsRow
               title={t("Settings")}
-              description={t("Accounts, addresses and other settings belong to the plugin.")}
+
               control={
                 <Button asChild variant="outline" size="sm">
                   <Link to={`/plugins/installed?plugin=${encodeURIComponent(source.plugin)}`}>

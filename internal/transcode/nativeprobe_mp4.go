@@ -457,9 +457,17 @@ func mp4Video(b []byte, e mp4Box, si *core.StreamInfo) error {
 	}
 	switch e.typ {
 	case "avc1", "avc3", "dva1", "dvav":
-		err = videoConfig(si, "h264", find("avcC"), transfer, dovi)
+		config := find("avcC")
+		err = videoConfig(si, "h264", config, transfer, dovi)
+		if e.typ == "avc1" && len(config) <= 16<<10 && !si.InBandParameterSets {
+			si.PreviewDecoderConfig = string(config)
+		}
 	case "hvc1", "hev1", "dvh1", "dvhe":
-		err = videoConfig(si, "hevc", find("hvcC"), transfer, dovi)
+		config := find("hvcC")
+		err = videoConfig(si, "hevc", config, transfer, dovi)
+		if e.typ == "hvc1" && len(config) <= 16<<10 && si.HEVCParameterSets {
+			si.PreviewDecoderConfig = string(config)
+		}
 	case "av01", "dav1":
 		err = videoConfig(si, "av1", find("av1C"), transfer, dovi)
 	default:

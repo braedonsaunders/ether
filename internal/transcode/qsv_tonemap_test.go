@@ -201,10 +201,11 @@ func TestQSVToneMapLazyValidationFallbackAndPersistence(t *testing.T) {
 			t.Error("unexpected subprocess after SQLite cache hit")
 			return errors.New("unexpected run")
 		}}
-		reloaded := newQSVToneMapCache(failRunner, ffBin, fpBin, t.TempDir(), m.feat.encoders)
+		st := m.hardware()
+		reloaded := newQSVToneMapCache(failRunner, ffBin, fpBin, t.TempDir(), st.feat.encoders)
 		reloaded.db = db
 		defer reloaded.close()
-		if got := reloaded.method(m.hw, m.feat, true); got != qsvToneMapVPP {
+		if got := reloaded.method(st.hw, st.feat, true); got != qsvToneMapVPP {
 			t.Fatalf("reloaded method = %q, want %q", got, qsvToneMapVPP)
 		}
 	})

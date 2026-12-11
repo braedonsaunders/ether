@@ -64,7 +64,7 @@ func TestLiveHardwareDecoderArgs(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				m := Manager{hw: hw, feat: feat}
+				m := (&Manager{}).setTestState(hardwareState{hw: hw, feat: feat})
 				graph := liveHardwareGraph(hw, feat, r, tc.route)
 				args := m.continuousDecoderArgs(r, u, graph, "tcp://127.0.0.1:19001", "tcp://127.0.0.1:19002")
 				joined := strings.Join(args, " ")

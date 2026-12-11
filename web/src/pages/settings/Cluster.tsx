@@ -1,7 +1,11 @@
+import { DomainPage, PageTabBar, Section, pageGutters } from "../../components/layout";
+import { Workspace } from "../../components/workspace";
+import { SaveBar, SaveBarHost } from "../../components/SaveBar";
+import { ConfigSection } from "../../components/ConfigSection";
+import { CLUSTER_WEIGHT } from "./schema";
 import { DashboardPanel } from "@braedonsaunders/appkit-dashboard/primitives";
 import { HealthPanel } from "../Home";
 import type { HealthItem } from "../../lib/health";
-import { SubtabNav } from "../../components/layout";
 import { copyText } from "../../components/CopyButton";
 import {
   Alert,
@@ -9,6 +13,7 @@ import {
   AlertTitle,
   Badge,
   Button,
+  cn,
   confirmDialog,
   EmptyState,
   Input,
@@ -25,7 +30,6 @@ import { ErrorPanel, LoadingRows } from "../../components/feedback";
 import { Field, Segmented } from "../../components/fields";
 import { ClusterRecovery } from "./ClusterRecovery";
 import { ClusterSetup } from "./ClusterSetup";
-import { Section } from "../../components/layout";
 import { SettingsRow } from "../../components/SettingsRow";
 import { pagedTableLabels } from "../../i18n/appkit-labels";
 import { localized, t, tn } from "../../i18n";
@@ -142,33 +146,35 @@ function RuntimeObservation({
     !fresh || typeof v !== "boolean" ? t("Unknown") : v ? t("Yes") : t("No");
   const sampled = runtime && parseTime(runtime.runtimeSampledAt);
   return (
-    <dl className="min-w-0 max-w-64 space-y-1 whitespace-normal text-xs">
-      <div>
-        <dt className="text-fg-muted">{t("Serving existing work")}</dt>
-        <dd>{value(runtime?.readyExisting)}</dd>
-      </div>
-      <div>
-        <dt className="text-fg-muted">{t("Accepting new work")}</dt>
-        <dd>{value(runtime?.acceptingNew)}</dd>
-      </div>
-      <div>
-        <dt className="text-fg-muted">{t("Draining")}</dt>
-        <dd>{value(runtime?.draining)}</dd>
-      </div>
-      <div>
-        <dt className="text-fg-muted">{t("Runtime observed at")}</dt>
-        <dd>
-          {sampled ? (
-            <time dateTime={runtime!.runtimeSampledAt} title={formatDateTime(sampled)}>
-              {relativeTime(sampled, new Date(now))}
-            </time>
-          ) : (
-            t("Unknown")
-          )}
-        </dd>
-      </div>
+    <div className="space-y-2">
+      <dl className="grid min-w-0 grid-cols-2 gap-x-4 gap-y-2 whitespace-normal text-xs">
+        <div>
+          <dt className="text-fg-muted">{t("Serving existing work")}</dt>
+          <dd>{value(runtime?.readyExisting)}</dd>
+        </div>
+        <div>
+          <dt className="text-fg-muted">{t("Accepting new work")}</dt>
+          <dd>{value(runtime?.acceptingNew)}</dd>
+        </div>
+        <div>
+          <dt className="text-fg-muted">{t("Draining")}</dt>
+          <dd>{value(runtime?.draining)}</dd>
+        </div>
+        <div>
+          <dt className="text-fg-muted">{t("Runtime observed at")}</dt>
+          <dd>
+            {sampled ? (
+              <time dateTime={runtime!.runtimeSampledAt} title={formatDateTime(sampled)}>
+                {relativeTime(sampled, new Date(now))}
+              </time>
+            ) : (
+              t("Unknown")
+            )}
+          </dd>
+        </div>
+      </dl>
       {runtime && !fresh ? <Badge variant="warning">{t("Stale status")}</Badge> : null}
-    </dl>
+    </div>
   );
 }
 
@@ -273,8 +279,7 @@ export function ClusterOverview() {
   if (!s) return <LoadingRows rows={3} />;
   if (!clustered)
     return (
-      <div className="min-h-0 flex-1 space-y-5 overflow-auto p-4 sm:p-6">
-        <h1 className="text-xl font-semibold">{t("Cluster")}</h1>
+      <DomainPage title={t("Cluster")} base="/cluster">
         <Standalone
           status={s}
           available={setup.data?.available ?? false}
@@ -284,53 +289,66 @@ export function ClusterOverview() {
             void setup.reload();
           }}
         />
-      </div>
+      </DomainPage>
     );
 
   const cached = !!status.error || !!s.error;
   return (
-    <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-hidden p-4 sm:p-6">
-      <header>
-        <h1 className="text-xl font-semibold">{t("Cluster")}</h1>
-        <p className="text-sm text-fg-muted">{t("Servers that share one database.")}</p>
-      </header>
-      <SubtabNav
-        className="max-sm:flex-wrap max-sm:overflow-visible"
-        ariaLabel={t("Cluster")}
-        active={tab}
-        onSelect={setTab}
-        tabs={[
-          { key: "overview", label: t("Overview") },
-          { key: "nodes", label: t("Nodes") },
-          { key: "recovery", label: t("Recovery history") },
-          { key: "tokens", label: t("Join tokens") },
-        ]}
-      />
-      {tab === "overview" ? (
-        <FleetOverview status={s} cached={cached} />
-      ) : tab === "recovery" ? (
-        <ClusterRecovery status={s} />
-      ) : (
-        <div className="min-h-0 flex-1 space-y-4 overflow-auto">
-          {tab === "nodes" ? (
-            <Nodes
-              status={s}
-              cached={cached}
-              onChanged={() => void status.reload()}
-              onAdd={() => setAddingNode(true)}
-            />
-          ) : (
-            <JoinTokens settings={settings} />
-          )}
-        </div>
-      )}
-      {addingNode ? (
-        <JoinTokenDrawer
-          onClose={() => setAddingNode(false)}
-          onCreated={() => void settings.reload()}
+    <Workspace
+      title={t("Cluster")}
+      tabs={
+        <PageTabBar
+          ariaLabel={t("Cluster")}
+          active={tab}
+          onSelect={(key) => setTab(key as typeof tab)}
+          tabs={[
+            { key: "overview", label: t("Overview") },
+            { key: "nodes", label: t("Nodes") },
+            { key: "recovery", label: t("Recovery history") },
+            { key: "tokens", label: t("Join tokens") },
+          ]}
         />
-      ) : null}
-    </div>
+      }
+    >
+      <div
+        className={cn(
+          pageGutters,
+          "flex min-h-0 flex-1 flex-col gap-4 overflow-hidden py-4 sm:py-6",
+        )}
+      >
+        {tab === "overview" ? (
+          <FleetOverview status={s} cached={cached} />
+        ) : tab === "recovery" ? (
+          <ClusterRecovery status={s} />
+        ) : (
+          <div className="min-h-0 flex-1 space-y-4 overflow-auto">
+            {tab === "nodes" ? (
+              <>
+                <Nodes
+                  status={s}
+                  cached={cached}
+                  onChanged={() => void status.reload()}
+                  onAdd={() => setAddingNode(true)}
+                />
+                <ConfigSection
+                  configKey="updates"
+                  schemaId="clusterUpdates"
+                  label={t("Cluster updates")}
+                />
+              </>
+            ) : (
+              <JoinTokens settings={settings} />
+            )}
+          </div>
+        )}
+        {addingNode ? (
+          <JoinTokenDrawer
+            onClose={() => setAddingNode(false)}
+            onCreated={() => void settings.reload()}
+          />
+        ) : null}
+      </div>
+    </Workspace>
   );
 }
 
@@ -655,7 +673,6 @@ function Standalone({
       <SettingsSection title={t("This server")}>
         <SettingsRow
           title={t("Role")}
-          description={t("Your data currently lives in this server’s SQLite database.")}
           control={<Badge variant="secondary">{t("Standalone (SQLite)")}</Badge>}
         />
         {status.self?.version ? (
@@ -713,9 +730,6 @@ function Nodes({
   return (
     <Section
       title={t("Nodes")}
-      description={t(
-        "Manage nodes here. Remote weight changes require node support; other controls may be unavailable.",
-      )}
       actions={
         <div className="flex flex-wrap gap-2">
           <Button size="sm" onClick={onAdd}>
@@ -868,6 +882,7 @@ function NodeDrawer({
   onClose: () => void;
   onChanged: () => void;
 }) {
+  const [footer, setFooter] = useState<HTMLDivElement | null>(null);
   const scrolled = useRef(false);
   useEffect(() => {
     if (!area || scrolled.current) return;
@@ -885,46 +900,44 @@ function NodeDrawer({
       onClose={onClose}
       title={t("Manage")}
       description={nodeName(node)}
-      footer={
-        <Button variant="outline" onClick={onClose}>
-          {t("Done")}
-        </Button>
-      }
+      footer={<div ref={setFooter} className="w-full" />}
     >
-      <div className="space-y-5">
-        <div id="cluster-node-status" className="scroll-mt-4 space-y-3">
-          <NodePlainStatus status={status} node={node} cached={cached} />
-          <NodeCapacity node={node} cached={cached} />
-        </div>
-        <div id="cluster-node-roles" className="scroll-mt-4">
-          <SettingsSection title={t("Configured roles")}>
-            <SettingsRow
-              title={nodeRoles(node).join(", ")}
-              description={t(
-                "Roles come from this node’s startup settings. Change them in its deployment or settings file.",
-              )}
+      <SaveBarHost drawerFooter={{ target: footer, onClose }}>
+        <div className="space-y-5">
+          <div id="cluster-node-status" className="scroll-mt-4 space-y-3">
+            <NodePlainStatus status={status} node={node} cached={cached} />
+            <NodeCapacity node={node} cached={cached} />
+          </div>
+          <div id="cluster-node-roles" className="scroll-mt-4">
+            <SettingsSection title={t("Configured roles")}>
+              <SettingsRow title={nodeRoles(node).join(", ")} />
+            </SettingsSection>
+          </div>
+          <p className="text-xs text-fg-muted">
+            {t("Last seen {when}", { when: formatDateTime(node.lastSeen) })}
+          </p>
+          <RuntimeObservation status={status} node={node} cached={cached} />
+          <div id="cluster-node-settings" className="scroll-mt-4">
+            <NodeControls
+              node={node}
+              local={status.self?.id === node.id}
+              cached={cached}
+              onChanged={onChanged}
             />
-          </SettingsSection>
+          </div>
+          <RolePlan status={status} node={node} />
+          {managerURL(node) ? (
+            <a
+              className="text-sm underline"
+              href={managerURL(node)!}
+              target="_blank"
+              rel="noreferrer"
+            >
+              {t("Open manager")}
+            </a>
+          ) : null}
         </div>
-        <p className="text-xs text-fg-muted">
-          {t("Last seen {when}", { when: formatDateTime(node.lastSeen) })}
-        </p>
-        <RuntimeObservation status={status} node={node} cached={cached} />
-        <div id="cluster-node-settings" className="scroll-mt-4">
-          <NodeControls node={node} cached={cached} onChanged={onChanged} />
-        </div>
-        <RolePlan status={status} node={node} />
-        {managerURL(node) ? (
-          <a
-            className="text-sm underline"
-            href={managerURL(node)!}
-            target="_blank"
-            rel="noreferrer"
-          >
-            {t("Open manager")}
-          </a>
-        ) : null}
-      </div>
+      </SaveBarHost>
     </Drawer>
   );
 }
@@ -948,10 +961,12 @@ export function controlFresh(
 
 function NodeControls({
   node,
+  local,
   cached,
   onChanged,
 }: {
   node: ClusterNode;
+  local: boolean;
   cached: boolean;
   onChanged: () => void;
 }) {
@@ -977,7 +992,8 @@ function NodeControls({
         control.data.requestId !== submitted.requestId))
       ? submitted
       : control.data;
-  const draftWeight = weight ?? c?.observed.weight ?? node.caps.weight ?? 1;
+  const currentWeight = c?.observed.weight ?? node.caps.weight ?? 1;
+  const draftWeight = weight ?? currentWeight;
   const fresh = !cached && !control.error && controlFresh(c, node);
   const pending =
     c?.state === "pending" ||
@@ -999,6 +1015,7 @@ function NodeControls({
         patch,
       });
       setSubmitted(result);
+      if (patch.weight !== undefined) setWeight(null);
       void control.reload();
       onChanged();
     } catch (e) {
@@ -1010,69 +1027,65 @@ function NodeControls({
   return (
     <SettingsSection title={t("Settings")}>
       <div className="space-y-4 p-4">
-        {c ? (
-          <div className="flex flex-wrap gap-2">
-            <Badge
-              variant={
-                !fresh
-                  ? "warning"
-                  : pending
-                    ? "info"
-                    : c.state === "failed"
-                      ? "destructive"
-                      : "secondary"
-              }
-            >
-              {!fresh
-                ? t("Stale status")
-                : pending
-                  ? t("Pending")
-                  : c.state === "failed"
-                    ? t("Failed")
-                    : t("Applied")}
-            </Badge>
-            <span className="text-xs text-fg-muted">
-              {t("Settings version")}: {c.appliedVersion} / {c.requestedVersion}
-            </span>
-          </div>
-        ) : (
+        {!c ? (
           <p className="text-sm text-fg-muted">
             {t("Remote controls are not available from this server.")}
           </p>
-        )}
+        ) : !fresh || pending || c.state === "failed" ? (
+          <Badge variant={!fresh ? "warning" : pending ? "info" : "destructive"}>
+            {!fresh ? t("Stale status") : pending ? t("Pending") : t("Failed")}
+          </Badge>
+        ) : null}
         {error ? <ErrorPanel error={error} /> : null}
         {c?.errorCode ? (
           <p className="text-sm text-danger">
             {t("Failed")} · <code>{c.errorCode}</code>
           </p>
         ) : null}
-        <Field label={t("Node weight")} htmlFor="cluster-weight">
-          <Input
-            id="cluster-weight"
-            type="number"
-            min={1}
-            max={100}
-            value={draftWeight}
-            disabled={!can("weight")}
-            onChange={(e) => setWeight(e.target.valueAsNumber)}
+        {local ? (
+          <ConfigSection
+            configKey="server"
+            endpoint="server"
+            groups={CLUSTER_WEIGHT}
+            label={t("Node weight")}
+            onSaved={onChanged}
           />
-        </Field>
-        <p className="text-xs text-fg-muted">
-          {t("Applied")}: {fresh ? c?.observed.weight : t("Unknown")}
-        </p>
-        <Button
-          disabled={
-            !can("weight") || !Number.isInteger(draftWeight) || draftWeight < 1 || draftWeight > 100
-          }
-          onClick={() => void save({ weight: draftWeight })}
-        >
-          {t("Save weight")}
-        </Button>
+        ) : (
+          <>
+            <Field label={t("Node weight")} htmlFor="cluster-weight">
+              <Input
+                id="cluster-weight"
+                type="number"
+                min={1}
+                max={100}
+                value={Number.isNaN(draftWeight) ? "" : draftWeight}
+                disabled={!can("weight")}
+                onChange={(e) => setWeight(e.target.valueAsNumber)}
+              />
+            </Field>
+            <p className="text-xs text-fg-muted">
+              {t("Share of provider connections, relative to other nodes.")}
+            </p>
+            <SaveBar
+              dirty={weight !== null && draftWeight !== currentWeight}
+              saving={busy}
+              disabled={
+                !can("weight") ||
+                !Number.isInteger(draftWeight) ||
+                draftWeight < 1 ||
+                draftWeight > 100
+              }
+              onSave={() => save({ weight: draftWeight })}
+              onDiscard={() => {
+                setWeight(null);
+                setError("");
+              }}
+            />
+          </>
+        )}
         <SettingsRow
           title={t("New streams")}
-          description={t(
-            "Pausing keeps current streams playing, hands scheduled work to another node and removes this node from published connections. It resumes automatically after a server restart.",
-          )}
+
           control={
             <Badge variant="outline">
               {fresh ? (c?.observed.draining ? t("Paused") : t("Not reported")) : t("Unknown")}
@@ -1095,21 +1108,24 @@ function NodeControls({
             ["hwAccel", t("Hardware acceleration")],
           ].map(([key, label]) => {
             const cap = c?.capabilities.find((x) => x.key === key);
+            const shared = cap?.scope === "fleet";
             return (
               <div key={key} className="py-2 text-sm">
                 <div className="flex justify-between gap-2">
                   <span>{label}</span>
                   <Badge variant="outline">
-                    {cap?.scope === "fleet" ? t("Shared settings") : t("Unavailable")}
+                    {shared ? t("Shared settings") : t("Unavailable")}
                   </Badge>
                 </div>
-                <p className="mt-1 break-words text-xs text-fg-muted">
-                  {cap?.reason === "restart_required"
-                    ? t("Restart required")
-                    : cap?.reason === "fleet_setting"
-                      ? t("Shared settings")
-                      : t("Remote controls are not available from this server.")}
-                </p>
+                {cap?.reason !== "fleet_setting" || !shared ? (
+                  <p className="mt-1 break-words text-xs text-fg-muted">
+                    {cap?.reason === "restart_required"
+                      ? t("Restart required")
+                      : cap?.reason === "fleet_setting"
+                        ? t("Shared settings")
+                        : t("Remote controls are not available from this server.")}
+                  </p>
+                ) : null}
               </div>
             );
           })}
@@ -1332,13 +1348,7 @@ function JoinTokens({ settings }: { settings: SettingsState }) {
             pageSize={10}
             searchable={false}
             labels={pagedTableLabels()}
-            empty={
-              <EmptyState
-                icon={<KeyRound />}
-                title={t("No join tokens")}
-                description={t("Create one when you're ready to add a node.")}
-              />
-            }
+            empty={<EmptyState icon={<KeyRound />} title={t("No join tokens")} />}
             columns={[
               {
                 key: "id",
@@ -1451,7 +1461,7 @@ function JoinTokenDrawer({ onClose, onCreated }: { onClose: () => void; onCreate
       open
       onClose={onClose}
       title={t("Create join token")}
-      description={t("Lets one new machine join this cluster.")}
+
       size="lg"
       footer={
         created ? (

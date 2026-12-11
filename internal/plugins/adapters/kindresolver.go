@@ -40,6 +40,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/releasehealth"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
 	"github.com/braedonsaunders/ether/internal/resolver"
+	"github.com/braedonsaunders/ether/internal/safefetch"
 )
 
 // maxRecentSourceCandidates bounds category-only recent-release searches
@@ -249,12 +250,36 @@ var (
 )
 
 func defaultKindHTTPClient() *http.Client {
+	client := &http.Client{}
 	if dt, ok := http.DefaultTransport.(*http.Transport); ok && dt != nil {
 		tr := dt.Clone()
 		tr.ResponseHeaderTimeout = 30 * time.Second
-		return &http.Client{Transport: tr}
+		client.Transport = tr
 	}
-	return &http.Client{}
+	return (&safefetch.Guard{}).Client(client)
+}
+
+func (r *KindResolver) rangeBasicAuth(pluginID string, playback bool) func(context.Context, string, core.HTTPBasicAuth, int) (func(http.RoundTripper) http.RoundTripper, int, error) {
+	if r.mgr == nil {
+		return nil
+	}
+	return func(ctx context.Context, rawURL string, auth core.HTTPBasicAuth, connections int) (func(http.RoundTripper) http.RoundTripper, int, error) {
+		return r.mgr.RangeBasicAuth(ctx, pluginID, rawURL, auth, connections, playback)
+	}
+}
+
+func (r *KindResolver) sourceURLAuthorizer(pluginID string) func(context.Context, *url.URL) (context.Context, error) {
+	if r.mgr == nil {
+		return nil
+	}
+	return func(ctx context.Context, u *url.URL) (context.Context, error) {
+		// The destination grant covers the host and port. Leave any URL
+		// credentials on the outgoing request for the upstream source.
+		target := *u
+		target.User = nil
+		ctx, _, err := r.mgr.AuthorizeLiveStreamURL(ctx, pluginID, &target)
+		return ctx, err
+	}
 }
 
 // NewKindResolver constructs a KindResolver.
@@ -489,6 +514,23 @@ func (r *KindResolver) openSingleSource(ctx context.Context, rec pluginitems.Kin
 	return r.kindMediaForSource(ctx, rec, item, partIdx, targetSrc, bs), nil
 }
 
+func (r *KindResolver) kindPlaybackRelease(ctx context.Context, pluginID string, source core.PlayableSource, title string) core.Release {
+	rel := r.kindDiagnosticRelease(ctx, source, title)
+	if rel.Protocol == core.ProtocolHTTP {
+		rel.PlaybackPluginName = r.playbackPluginName(ctx, pluginID)
+	}
+	return rel
+}
+
+func (r *KindResolver) playbackPluginName(ctx context.Context, id string) string {
+	if r.mgr != nil && id != "" {
+		if rec, err := r.mgr.Get(ctx, id); err == nil {
+			return rec.Name
+		}
+	}
+	return ""
+}
+
 func (r *KindResolver) kindMediaForSource(ctx context.Context, rec pluginitems.KindRecord, item core.KindItem, partIdx *int, targetSrc core.PlayableSource, bs kindstream.ByteSource) *frontend.KindMedia {
 	parts := r.itemParts(ctx, item)
 	var dur time.Duration
@@ -504,7 +546,7 @@ func (r *KindResolver) kindMediaForSource(ctx context.Context, rec pluginitems.K
 	if dur == 0 && targetSrc.DurationSec > 0 {
 		dur = time.Duration(targetSrc.DurationSec * float64(time.Second))
 	}
-	rel := r.kindDiagnosticRelease(ctx, targetSrc, item.Title)
+	rel := r.kindPlaybackRelease(ctx, rec.PluginID, targetSrc, item.Title)
 	if rel.Size <= 0 {
 		rel.Size = bs.Size()
 		targetSrc.Size = rel.Size
@@ -1339,10 +1381,11 @@ func (r *KindResolver) OpenKindExcluding(ctx context.Context, viewer *core.Viewe
 		Duration: totalDur,
 		Name:     item.Title,
 		Release: core.Release{
-			ID:       synID,
-			Name:     item.Title,
-			Protocol: core.ProtocolHTTP,
-			Size:     seq.Size(),
+			ID:                 synID,
+			PlaybackPluginName: r.playbackPluginName(ctx, rec.PluginID),
+			Name:               item.Title,
+			Protocol:           core.ProtocolHTTP,
+			Size:               seq.Size(),
 		},
 	}, nil
 }
@@ -1409,7 +1452,7 @@ func (r *KindResolver) OpenKindPartExcluding(ctx context.Context, viewer *core.V
 		if dur == 0 && len(parts) <= 1 {
 			dur = extractItemDuration(item, rec.Decl)
 		}
-		rel := r.kindDiagnosticRelease(ctx, winning, firstNonEmpty(bs.Name(), item.Title))
+		rel := r.kindPlaybackRelease(ctx, rec.PluginID, winning, firstNonEmpty(bs.Name(), item.Title))
 		if rel.Size <= 0 {
 			rel.Size = bs.Size()
 		}
@@ -1524,7 +1567,7 @@ func (r *KindResolver) tryOpenPartFromParentRelease(ctx context.Context, rec plu
 	if part.Name != "" {
 		partSrc.Label = part.Name
 	}
-	rel := r.kindDiagnosticRelease(ctx, partSrc, firstNonEmpty(part.Name, parent.Title))
+	rel := r.kindPlaybackRelease(ctx, rec.PluginID, partSrc, firstNonEmpty(part.Name, parent.Title))
 	if slices.Contains(exclude, rel.ID) {
 		return nil, !vaultedOnly, core.ErrNotAvailable
 	}
@@ -1538,7 +1581,7 @@ func (r *KindResolver) tryOpenPartFromParentRelease(ctx context.Context, rec plu
 	}
 	media, err := r.openSingleSource(openCtx, rec, lib, parent, &idx, partSrc, !vaultedOnly, nil, nil)
 	if err != nil {
-		if ctx.Err() == nil && (errors.Is(err, kindstream.ErrPluginAnswer) || (vaultedOnly && errors.Is(err, core.ErrSourceUnavailable))) {
+		if ctx.Err() == nil && (kindstream.IsPluginRefusal(err) || (vaultedOnly && errors.Is(err, core.ErrSourceUnavailable))) {
 			return nil, false, nil
 		}
 		return nil, true, err
@@ -1630,7 +1673,7 @@ func (r *KindResolver) openPlayableItemByteSourceExcluding(ctx context.Context, 
 		if err != nil {
 			return nil, 0, core.Release{}, err
 		}
-		return bs, extractItemDuration(item, rec.Decl), r.kindDiagnosticRelease(ctx, winning, item.Title), nil
+		return bs, extractItemDuration(item, rec.Decl), r.kindPlaybackRelease(ctx, rec.PluginID, winning, item.Title), nil
 	}
 	if len(parts) == 1 {
 		idx := 0
@@ -1643,7 +1686,7 @@ func (r *KindResolver) openPlayableItemByteSourceExcluding(ctx context.Context, 
 		if dur == 0 && parts[0].DurationSec > 0 {
 			dur = time.Duration(parts[0].DurationSec * float64(time.Second))
 		}
-		return bs, dur, r.kindDiagnosticRelease(ctx, winning, item.Title), nil
+		return bs, dur, r.kindPlaybackRelease(ctx, rec.PluginID, winning, item.Title), nil
 	}
 
 	// Multi-part item (#576): open part 0 up front so any pending/unavailable
@@ -1727,7 +1770,7 @@ func (r *KindResolver) openPlayableItemByteSourceExcluding(ctx context.Context, 
 		dur = sumPartDur
 	}
 	seq := kindstream.NewSequence(seqLeaves)
-	rel := r.kindDiagnosticRelease(ctx, winning0, item.Title)
+	rel := r.kindPlaybackRelease(ctx, rec.PluginID, winning0, item.Title)
 	rel.Size = seq.Size()
 	return &preopenedSequence{
 		ByteSource: seq,
@@ -1962,7 +2005,10 @@ type resolveSearchState struct {
 	mu               sync.Mutex
 	searches         map[string]kindSearchOutcome
 	budgetSkipped    bool
+	budgetNames      map[string]struct{}
+	budgetCause      error
 	candidatesFound  bool
+	searchCandidates map[string]core.SourceCandidate
 	indexerAnswered  bool
 	sourcePartial    bool // a source said its answer is partial
 	pausedIndexers   map[string]string
@@ -2081,6 +2127,17 @@ func noteResolveSearchResult(ctx context.Context, key string, res core.SourceRes
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	st.candidatesFound = st.candidatesFound || len(res.Candidates) > 0
+	for _, candidate := range res.Candidates {
+		// Search APIs may return the same row in multiple snapshots.
+		key := firstNonEmpty(candidate.NZBRef, candidate.TorrentRef, candidate.InfoHash, candidate.Title)
+		if key == "" || len(st.searchCandidates) >= 512 {
+			continue
+		}
+		if st.searchCandidates == nil {
+			st.searchCandidates = make(map[string]core.SourceCandidate)
+		}
+		st.searchCandidates[key] = candidate
+	}
 	for _, status := range res.Indexers {
 		switch {
 		case status.Status == core.IndexerStatusAnswered:
@@ -2096,6 +2153,7 @@ func noteResolveSearchResult(ctx context.Context, key string, res core.SourceRes
 			outcome.hostBusy = true
 		case status.Error == "budget_exhausted":
 			st.budgetSkipped = true
+			st.addBudgetNames(status.ConfiguredName)
 		case status.Status == core.IndexerStatusSkipped && status.Reason == core.IndexerSkipReasonPaused:
 			if st.pausedIndexers == nil {
 				st.pausedIndexers = make(map[string]string)
@@ -2148,14 +2206,36 @@ func (s *resolveSearchState) indexerPause() error {
 	return &core.IndexersPausedError{Names: slices.Compact(names)}
 }
 
-func noteResolveBudgetSkip(ctx context.Context) {
+func noteResolveBudgetSkip(ctx context.Context, err error) {
 	st := resolveSearchStateFrom(ctx)
 	if st == nil {
 		return
 	}
 	st.mu.Lock()
 	st.budgetSkipped = true
+	if err != nil {
+		st.budgetCause = errors.Join(st.budgetCause, core.PublicIndexerBudget(err))
+	}
 	st.mu.Unlock()
+}
+
+// addBudgetNames is called with the state lock held.
+func (s *resolveSearchState) addBudgetNames(names ...string) {
+	for _, name := range names {
+		if name == "" {
+			continue
+		}
+		if s.budgetNames == nil {
+			s.budgetNames = make(map[string]struct{})
+		}
+		s.budgetNames[name] = struct{}{}
+	}
+}
+
+func (s *resolveSearchState) budgetError() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return core.PublicIndexerBudget(errors.Join(s.budgetCause, &core.IndexerBudgetError{Names: slices.Collect(maps.Keys(s.budgetNames)), Cause: core.ErrBudgetExhausted}))
 }
 
 func (s *resolveSearchState) hasPending() bool {
@@ -2182,7 +2262,7 @@ func (s *resolveSearchState) shouldReportBudgetSkip() bool {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.budgetSkipped {
+	if !s.budgetSkipped || s.candidatesFound || s.indexerAnswered {
 		return false
 	}
 	for _, outcome := range s.searches {
@@ -2212,7 +2292,7 @@ func (r *KindResolver) resolveIndexerSearch(ctx context.Context, pluginID string
 		return core.SourceResolveResult{Candidates: []core.SourceCandidate{}}, nil
 	}
 	if r.speculativeSourceBudgetPaused(ctx) {
-		noteResolveBudgetSkip(ctx)
+		noteResolveBudgetSkip(ctx, nil)
 		var statuses []core.IndexerSearchStatus
 		if dir, ok := r.indexer.(core.IndexerDirectory); ok {
 			statuses = dir.EnabledIndexerStatuses(core.IndexerStatusSkipped)
@@ -2275,7 +2355,7 @@ func (r *KindResolver) resolveIndexerSearch(ctx context.Context, pluginID string
 				return core.SourceResolveResult{Indexers: statuses, Pending: pending}, searchCtx.Err()
 			}
 			if errors.Is(err, core.ErrBudgetExhausted) {
-				noteResolveBudgetSkip(ctx)
+				noteResolveBudgetSkip(ctx, err)
 				r.noteSpeculativeSourceBudgetExhausted(ctx)
 			}
 			// One broken indexer (a missing site definition, an outage)
@@ -2323,7 +2403,7 @@ func (r *KindResolver) resolveIndexerSearch(ctx context.Context, pluginID string
 				}, nil
 			}
 			if errors.Is(err, core.ErrBudgetExhausted) {
-				noteResolveBudgetSkip(ctx)
+				noteResolveBudgetSkip(ctx, err)
 				r.noteSpeculativeSourceBudgetExhausted(ctx)
 			}
 			r.log.Debug("plugin indexer search found nothing; some indexers failed")
@@ -3017,6 +3097,7 @@ func (r *KindResolver) kindstreamDeps(ctx context.Context, rec pluginitems.KindR
 	}
 	return kindstream.Deps{
 		LimitRangeTransport: r.mgr.LimitRangeTransport,
+		RangeBasicAuth:      r.rangeBasicAuth(rec.PluginID, true),
 		OpenFile: func(ctx context.Context, src core.PlayableSource) (kindstream.ByteSource, error) {
 			if hk := r.catalog.lookupHostKind(rec.PluginID, rec.KindKey); hk != nil {
 				return openHostFile(hk, src)
@@ -3056,6 +3137,7 @@ func (r *KindResolver) kindstreamDeps(ctx context.Context, rec pluginitems.KindR
 		CandidateOpenTimeout: r.candidateOpenTimeout,
 		Secret:               secretFn,
 		AllowHost:            allowHost,
+		AuthorizeURL:         r.sourceURLAuthorizer(rec.PluginID),
 		CacheWriteLimits:     writeLimits,
 		ItemIndex:            effectiveItemIndex(item.Index, partIdx),
 		Backoff:              r.backoff,
@@ -3071,7 +3153,7 @@ func (r *KindResolver) kindstreamDeps(ctx context.Context, rec pluginitems.KindR
 			r.noteRefused(item, partIdx, src, err)
 			if skipped != nil {
 				skipped.attempts = append(skipped.attempts, kindstream.SourceFailure{Source: src, Err: err})
-				if errors.Is(err, kindstream.ErrPluginAnswer) {
+				if kindstream.IsPluginRefusal(err) {
 					skipped.anyPluginAnswer = true
 				}
 			}
@@ -3233,7 +3315,7 @@ func (r *KindResolver) openItemByteSourceExcluding(ctx context.Context, rec plug
 	// opens reuse a fresh source, or a previously opened NZB that the vault
 	// still has. Respect explicit exclusions and provider backoff.
 	var backingOffCached *core.PlayableSource
-	var cachedBudgetExhausted bool
+	var cachedBudgetErr error
 	var resolveAfterSavedFailure bool
 	cachedSrc, ok, expired, err := r.savedWinnerForOpen(ctx, item, partIdx)
 	if err != nil {
@@ -3282,7 +3364,9 @@ func (r *KindResolver) openItemByteSourceExcluding(ctx context.Context, rec plug
 					"err", oerr,
 				)
 			}
-			cachedBudgetExhausted = errors.Is(oerr, core.ErrBudgetExhausted)
+			if errors.Is(oerr, core.ErrBudgetExhausted) {
+				cachedBudgetErr = oerr
+			}
 			var grabRefusal *newznab.GrabRefusal
 			// A vault miss invalidates the saved row. Keep expired rows on
 			// transient open failures so a later play can still try the vault.
@@ -3309,7 +3393,9 @@ func (r *KindResolver) openItemByteSourceExcluding(ctx context.Context, rec plug
 				if oerr == nil {
 					return saveAndReturn(bs, winning)
 				}
-				cachedBudgetExhausted = cachedBudgetExhausted || errors.Is(oerr, core.ErrBudgetExhausted)
+				if errors.Is(oerr, core.ErrBudgetExhausted) {
+					cachedBudgetErr = errors.Join(cachedBudgetErr, oerr)
+				}
 			}
 		}
 	}
@@ -3338,11 +3424,13 @@ func (r *KindResolver) openItemByteSourceExcluding(ctx context.Context, rec plug
 			if oerr == nil {
 				return saveAndReturn(bs, *backingOffCached)
 			}
-			cachedBudgetExhausted = cachedBudgetExhausted || errors.Is(oerr, core.ErrBudgetExhausted)
+			if errors.Is(oerr, core.ErrBudgetExhausted) {
+				cachedBudgetErr = errors.Join(cachedBudgetErr, oerr)
+			}
 		}
-		if cachedBudgetExhausted && errors.Is(err, core.ErrNotAvailable) {
+		if cachedBudgetErr != nil && errors.Is(err, core.ErrNotAvailable) {
 			_ = r.items.InvalidatePartResolution(ctx, item.Ref, partIdx)
-			return nil, core.PlayableSource{}, core.ErrBudgetExhausted
+			return nil, core.PlayableSource{}, cachedBudgetErr
 		}
 		return nil, core.PlayableSource{}, err
 	}
@@ -3355,10 +3443,12 @@ func (r *KindResolver) openItemByteSourceExcluding(ctx context.Context, rec plug
 			if oerr == nil {
 				return saveAndReturn(bs, *backingOffCached)
 			}
-			cachedBudgetExhausted = cachedBudgetExhausted || errors.Is(oerr, core.ErrBudgetExhausted)
+			if errors.Is(oerr, core.ErrBudgetExhausted) {
+				cachedBudgetErr = errors.Join(cachedBudgetErr, oerr)
+			}
 		}
-		if cachedBudgetExhausted {
-			return nil, core.PlayableSource{}, core.ErrBudgetExhausted
+		if cachedBudgetErr != nil {
+			return nil, core.PlayableSource{}, cachedBudgetErr
 		}
 		return nil, core.PlayableSource{}, core.ErrNotAvailable
 	}
@@ -3377,7 +3467,7 @@ func (r *KindResolver) openItemByteSourceExcluding(ctx context.Context, rec plug
 		}
 		if refusedIDs := refusedAttemptIDs(skipped.attempts, item.Title); len(refusedIDs) > 0 {
 			// A user failover already asked for a different version: no re-ask.
-			if !userFailover && !errors.Is(err, core.ErrPreparing) && !errors.Is(err, core.ErrBudgetExhausted) {
+			if !userFailover && !errors.Is(err, core.ErrPreparing) {
 				rExclude := mergeExclude(exclude, refusedIDs)
 				rcands, took, rerr := r.reaskAfterRefusal(ctx, rec, lib, item, partIdx, accept, rExclude, mergeExclude(remembered, refusedIDs), openStarted)
 				if len(rcands) > 0 {
@@ -3396,6 +3486,9 @@ func (r *KindResolver) openItemByteSourceExcluding(ctx context.Context, rec plug
 						return saveAndReturn(rbs, rwin)
 					}
 					skipped.anyPluginAnswer = true
+					if errors.Is(roerr, core.ErrBudgetExhausted) {
+						err = errors.Join(err, roerr)
+					}
 				} else if took > 0 {
 					outcome := "no new candidates"
 					if rerr != nil {
@@ -3440,6 +3533,9 @@ func (r *KindResolver) openItemByteSourceExcluding(ctx context.Context, rec plug
 					"err", err,
 				)
 			}
+		}
+		if errors.Is(err, core.ErrBudgetExhausted) && cachedBudgetErr != nil {
+			err = errors.Join(err, cachedBudgetErr)
 		}
 		return nil, core.PlayableSource{}, err
 	}
@@ -4034,7 +4130,8 @@ func (r *KindResolver) callPluginResolve(ctx context.Context, rec pluginitems.Ki
 	}
 	req := plugins.Request{Method: "POST", Path: "/ether/v1/kinds/" + rec.KindKey + "/resolve", Body: body}
 	call := r.mgr.Call
-	if cap, _ := ctx.Value(resolveCallCapKey{}).(time.Duration); cap > 0 {
+	callCap, _ := ctx.Value(resolveCallCapKey{}).(time.Duration)
+	if callCap > 0 {
 		searchState.beginSlice()
 		call = r.mgr.CallSingleSlice
 	}
@@ -4058,6 +4155,9 @@ func (r *KindResolver) callPluginResolve(ctx context.Context, rec pluginitems.Ki
 			if r.allowTimeoutPreparing(fk, searchState) {
 				return kindResolveResult{}, core.PreparingFromPending(2000)
 			}
+			if callCap == 0 && searchState.playbackCtx != nil && isKindTrack(rec, lib, item) && searchState.settledIncompleteSearch() {
+				return kindResolveResult{}, searchState.searchError(core.ErrSourceUnavailable, "timed out")
+			}
 			return kindResolveResult{}, searchState.searchError(core.PreparingFromPending(2000), "timed out")
 		}
 		return kindResolveResult{}, fmt.Errorf("%w: %v", core.ErrSourceUnavailable, err)
@@ -4069,7 +4169,7 @@ func (r *KindResolver) callPluginResolve(ctx context.Context, rec pluginitems.Ki
 		}
 		if searchState.shouldReportBudgetSkip() && !searchState.hasPending() {
 			r.clearResolveProgress(fk)
-			return kindResolveResult{}, core.ErrBudgetExhausted
+			return kindResolveResult{}, searchState.budgetError()
 		}
 		return kindResolveResult{}, parsePreparingReply(resp.Body)
 	}

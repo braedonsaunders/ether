@@ -82,7 +82,9 @@ foreach ($Required in @("ether.exe", "ether-tray.exe", "ffmpeg.exe", "ffprobe.ex
 New-Item -ItemType Directory -Force (Join-Path $Root "dist") | Out-Null
 Write-Host "==> makensis"
 $Out = Join-Path $Root "dist\EtherSetup-$Version.exe"
-makensis "/DVERSION=$Version" "/DSTAGING=$Staging" "/DOUTFILE=$Out" `
+# Version resources need four numbers; drop any prerelease suffix.
+$FileVersion = (($Version -split '[-+]')[0]) + ".0"
+makensis "/DVERSION=$Version" "/DFILEVERSION=$FileVersion" "/DSTAGING=$Staging" "/DOUTFILE=$Out" `
   (Join-Path $PSScriptRoot "ether.nsi")
 if ($LASTEXITCODE -ne 0) { throw "Installer build failed" }
 Write-Host "==> done: $Out"

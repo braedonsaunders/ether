@@ -450,7 +450,7 @@ func (c *Catalog) storeOrderSeason(ctx context.Context, show *core.Title, order 
 			if row.Aired != nil {
 				sn, en = row.Aired.Season, row.Aired.Episode
 			}
-			t := core.Title{Key: key, Type: core.TypeEpisode, IDs: row.IDs, ShowKey: show.Key, ShowIDs: show.IDs, ShowTitle: show.Title, SeasonTitle: season.Title,
+			t := core.Title{Key: key, Type: core.TypeEpisode, IDs: row.IDs, ShowKey: show.Key, ShowIDs: show.IDs, ShowTitle: show.Title, ShowEpisodeCount: show.LeafCount, SeasonTitle: season.Title,
 				Season: sn, Episode: en, Title: row.Title, Summary: row.Summary, StillPath: row.StillPath, Released: metadataDate(row.AirDate), Runtime: time.Duration(row.RuntimeMinutes) * time.Minute}
 			if err := upsertOne(ctx, tx, t, upsertOpts{detail: true, postgres: store.DialectOf(c.db) == store.Postgres}, now); err != nil {
 				return err

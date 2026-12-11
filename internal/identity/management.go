@@ -38,14 +38,30 @@ func (l *Local) Links(ctx context.Context, viewerID int64) ([]LinkedIdentity, er
 // for the viewer. Lock the viewer while checking for an existing link so
 // concurrent resets cannot create extra sign-in names on different nodes.
 func (l *Local) UpsertPassword(ctx context.Context, viewerID int64, username, password string) error {
-	return l.upsertPassword(ctx, viewerID, username, password, false)
+	return l.upsertPassword(ctx, viewerID, username, password, false, nil)
 }
 
-func (l *Local) upsertPassword(ctx context.Context, viewerID int64, username, password string, ownerOnly bool) error {
+// ChangePassword sets a viewer's password after proving the current password
+// when one is configured.
+func (l *Local) ChangePassword(ctx context.Context, viewerID int64, username, current, password string) error {
+	return l.upsertPassword(ctx, viewerID, username, password, false, &current)
+}
+
+func (l *Local) upsertPassword(ctx context.Context, viewerID int64, username, password string, ownerOnly bool, current *string) error {
 	if viewerID <= 0 || !validUsername(username) {
 		return errors.New("identity: invalid local identity")
 	}
-	hash, err := hashPassword(password)
+	var hash, oldHash string
+	var err error
+	if current == nil {
+		hash, err = hashPassword(password)
+	} else {
+		oldHash, err = currentPasswordHash(ctx, l.db, viewerID, username)
+		if err != nil {
+			return err
+		}
+		hash, err = passwordHashForChange(ctx, oldHash, *current, password)
+	}
 	if err != nil {
 		return err
 	}
@@ -57,7 +73,8 @@ func (l *Local) upsertPassword(ctx context.Context, viewerID int64, username, pa
 	// Take the viewer row's write lock before reading its local links. On
 	// PostgreSQL the next statement then sees the previous reset's commit.
 	locked, err := tx.ExecContext(ctx, `UPDATE auth_users SET updated_at=updated_at WHERE id=? AND origin<>'dlna_guest'
-		AND (?=0 OR (is_owner=1 AND active=1))`, viewerID, store.BoolInt(ownerOnly))
+		AND (?=0 OR (is_owner=1 AND active=1)) AND (?=0 OR active=1)`,
+		viewerID, store.BoolInt(ownerOnly), store.BoolInt(current != nil))
 	if err != nil {
 		return err
 	}
@@ -65,6 +82,15 @@ func (l *Local) upsertPassword(ctx context.Context, viewerID int64, username, pa
 		return err
 	} else if n != 1 {
 		return core.ErrUnauthorized
+	}
+	if current != nil {
+		latest, err := currentPasswordHash(ctx, tx, viewerID, username)
+		if err != nil {
+			return err
+		}
+		if latest != oldHash {
+			return ErrCurrentPassword
+		}
 	}
 	result, err := tx.ExecContext(ctx, `INSERT INTO identity_links
 		(viewer_id, provider, subject, display, verified_at, password_hash)
@@ -86,6 +112,19 @@ func (l *Local) upsertPassword(ctx context.Context, viewerID int64, username, pa
 		return core.ErrUnauthorized
 	}
 	return tx.Commit()
+}
+
+func currentPasswordHash(ctx context.Context, q interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}, viewerID int64, username string) (string, error) {
+	var hash string
+	err := q.QueryRowContext(ctx, `SELECT password_hash FROM identity_links
+		WHERE viewer_id=? AND provider='local' AND password_hash<>''
+		ORDER BY CASE WHEN subject=? THEN 0 ELSE 1 END,id LIMIT 1`, viewerID, username).Scan(&hash)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return hash, err
 }
 
 // ClearPassword removes a viewer's local password hash without removing the

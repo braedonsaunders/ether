@@ -110,13 +110,15 @@ func (c CandidateComposer) Rows(ctx context.Context, req frontend.RowRequest, si
 			return nil, core.ErrNotFound
 		}
 		var kind core.MediaType
+		found := false
 		for _, library := range c.Libraries {
 			if library.ID == id {
 				kind = library.Type
+				found = true
 				break
 			}
 		}
-		if kind == "" || !SectionAllowed(req.Viewer, id) {
+		if !found || !SectionAllowed(req.Viewer, id) {
 			return nil, core.ErrNotFound
 		}
 		sit.LibraryID = id

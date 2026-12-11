@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -787,6 +788,51 @@ func TestMixedProtocolOperability(t *testing.T) {
 		for _, id := range listed {
 			if strings.Contains(string(body), id) {
 				t.Fatalf("session %s remains %s", id, body)
+			}
+		}
+	})
+
+	t.Run("vela-restart-activity", func(t *testing.T) {
+		for _, format := range []frontend.StreamFormat{frontend.StreamDirect, frontend.StreamHLS} {
+			device := core.Device{ID: "vela-" + string(format), Product: "Vela"}
+			access := frontend.SessionAccess{Viewer: owner, Device: device, Protocol: "vela"}
+			broker := a.frontends.broker
+			opts := core.DecideOptions{DirectPlay: format == frontend.StreamDirect}
+			plan, err := broker.Plan(core.WithPlaybackDelivery(ctx), frontend.PlanRequest{
+				Viewer: owner, Device: device, Protocol: "vela", Item: title.Key,
+				Caps: core.ClientCaps{Product: device.Product}, Intent: frontend.PlayIntent{Options: opts},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			session, err := broker.Open(ctx, frontend.OpenRequest{Viewer: owner, Device: device, Protocol: "vela", PlanID: plan.ID})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer broker.Stop(ctx, access, session.ID)
+			path, err := broker.StartStream(ctx, access, session.ID, frontend.StreamRequest{Format: format})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if format == frontend.StreamHLS {
+				path = strings.TrimSuffix(path, "master.m3u8") + "0.ts"
+			}
+			w := httptest.NewRecorder()
+			broker.ServeMediaFor("vela", w, httptest.NewRequest(http.MethodGet, path, nil))
+			if w.Code != http.StatusOK || w.Body.Len() == 0 {
+				t.Fatalf("%s media returned %d with %d bytes", format, w.Code, w.Body.Len())
+			}
+			id := broker.PlayIDFor(session.ID)
+			status := a.restartStatus()
+			rows := status.Sessions.([]*core.PlaySession)
+			if status.Active != len(rows) || !slices.ContainsFunc(rows, func(row *core.PlaySession) bool {
+				return row.ID == id && row.Client.Protocol == "vela"
+			}) {
+				t.Fatalf("%s missing from restart activity (count %d): %+v", format, status.Active, rows)
+			}
+			activity := ownerPlayback{Playback: a.playback, app: a}
+			if row, ok := activity.Session(id); !ok || !core.SessionActiveStream(row) {
+				t.Fatalf("%s missing from owner Activity: %+v", format, row)
 			}
 		}
 	})

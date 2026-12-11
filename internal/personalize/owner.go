@@ -48,6 +48,7 @@ func (e *Engine) PreviewHome(ctx context.Context, user *core.User, hc core.HubCo
 	}
 	hc.Now = hc.Now.In(e.loc)
 	hc.Daypart, hc.Weekend, hc.SectionID = core.DaypartAt(hc.Now), core.IsWeekend(hc.Now), sid
+	inLibrary := section != "" || hc.SectionID > 0
 	wctx, cancel := context.WithTimeout(ctx, previewWait)
 	defer cancel()
 	_, pagePreview := previewKey(ctx)
@@ -58,7 +59,7 @@ func (e *Engine) PreviewHome(ctx context.Context, user *core.User, hc core.HubCo
 	if limit <= 0 {
 		limit = 12
 	}
-	if section == "" {
+	if !inLibrary {
 		for _, hub := range e.CollectionCardHubs(wctx, user, hc, limit) {
 			p.Rows = append(p.Rows, core.HomeRow{HubID: hub.ID, Title: hub.Title, Kind: SourceCollectionCards, Source: core.RowSourceOwner, Hub: hub})
 		}
@@ -111,7 +112,7 @@ func (e *Engine) PreviewHome(ctx context.Context, user *core.User, hc core.HubCo
 				return !e.opts.Allowed(user, &title)
 			})
 			row.ItemReasons = reasons
-			if before > 0 && len(items) == 0 && (section != "" || row.Kind != KindContinue) && row.Kind != KindPlaylists {
+			if before > 0 && len(items) == 0 && (inLibrary || row.Kind != KindContinue) && row.Kind != KindPlaylists {
 				if row.Kind != "" {
 					emptiedByRestrictions[row.Kind] = true
 				}
@@ -127,7 +128,7 @@ func (e *Engine) PreviewHome(ctx context.Context, user *core.User, hc core.HubCo
 		p.Rows = kept
 	}
 	def := legacyHomePicks
-	if section != "" {
+	if inLibrary {
 		def = legacyLibraryPicks
 	}
 	pl := e.planFor(ctx, user.ID, e.sectionFor(section, hc))
@@ -182,7 +183,7 @@ func (e *Engine) pageRowIdentity(r *rule, user *core.User, hc core.HubContext, s
 	if r.Derived || r.Gate == "audience" {
 		hubID = sectionPrefix(section) + "." + r.Row
 		kind = planRowKind(r.row.Source)
-		title = fillLibraryName(r.Name, r.libraryName)
+		title = core.FillRowLibraryName(r.Name, r.libraryName)
 		if title == "" {
 			title = e.pickedSourceTitle(r, user, hc, pl, spec)
 		}
@@ -221,7 +222,7 @@ func (e *Engine) pageRowIdentity(r *rule, user *core.User, hc core.HubContext, s
 	switch {
 	case kind == KindPlaylists:
 		hubID = "home.playlists"
-	case kind == KindContinue && section == "":
+	case kind == KindContinue && section == "" && hc.SectionID <= 0:
 		hubID = "home.continue"
 	default:
 		hubID = sectionPrefix(section) + "." + info.slug
@@ -355,7 +356,7 @@ func (e *Engine) absentReason(ctx context.Context, pol *rule, hubID, kind string
 					}
 				}
 				libScoped := typed
-				if section != "" && hc.SectionID > 0 && e.opts.LibraryMembers != nil {
+				if hc.SectionID > 0 && e.opts.LibraryMembers != nil {
 					keys := make([]core.RatingKey, len(typed))
 					for i, it := range typed {
 						keys[i] = it.Key
@@ -505,7 +506,7 @@ func (e *Engine) absentReason(ctx context.Context, pol *rule, hubID, kind string
 
 func hasRemoteCollectionSource(sources []core.CollectionSource) bool {
 	for _, src := range sources {
-		if src.Kind != "" && src.Kind != "catalog" && src.Kind != "titles" {
+		if src.Kind != "" && src.Kind != "catalog" && src.Kind != "titles" && !strings.HasPrefix(src.Kind, etherSourcePrefix) {
 			return true
 		}
 	}
@@ -544,7 +545,10 @@ func (e *Engine) filterLibraryCandItems(ctx context.Context, sectionID int, item
 		keys[i] = it.t.Key
 	}
 	members, _, scoped, err := e.opts.LibraryMembers(ctx, core.LibraryID(sectionID), keys)
-	if err != nil || !scoped {
+	if err != nil {
+		return nil
+	}
+	if !scoped {
 		return items
 	}
 	out := make([]candItem, 0, len(items))
@@ -565,7 +569,7 @@ func (e *Engine) libraryUtilityRows(ctx context.Context, user *core.User, sectio
 	suffix := fmt.Sprint(id)
 	var progress []candItem
 	for _, it := range e.continueItems(ctx, user, max(50, limit)) {
-		if (section == core.TypeMovie) == (it.t.Type == core.TypeMovie) && (allow == nil || allow(ctx, user, &it.t)) {
+		if (section == "" || (section == core.TypeMovie) == (it.t.Type == core.TypeMovie)) && (allow == nil || allow(ctx, user, &it.t)) {
 			progress = append(progress, it)
 		}
 	}
@@ -635,15 +639,55 @@ func (e *Engine) recentlyAddedForSection(ctx context.Context, user *core.User, t
 		fetchLimit = max(fetchLimit*4, 50)
 	}
 	q := core.BrowseQuery{Filter: core.Filter{Type: t, KnownAddedDate: true, MaxContentRating: user.MaxContentRating}, Sort: core.SortAdded, Desc: true, Limit: fetchLimit, NoTotal: true}
-	page, err := e.catalog.Browse(ctx, q)
-	if err != nil {
-		return nil
+	pool, scoped := e.scopedLibraryPool(ctx, core.LibraryID(sectionID), t)
+	var titles []core.Title
+	if scoped {
+		if pool == nil {
+			return nil
+		}
+		titles = pool.recent
+	} else {
+		var page core.Page
+		var err error
+		if sectionID > 0 && e.opts.BrowsePageLibrary != nil {
+			// Mixed libraries have no per-media pool. Page their stored
+			// membership directly so older local titles still reach this row.
+			page, err = e.opts.BrowsePageLibrary(ctx, core.LibraryID(sectionID), q)
+		} else {
+			page, err = e.catalog.Browse(ctx, q)
+		}
+		if err != nil {
+			return nil
+		}
+		titles = page.Items
 	}
-	out := make([]candItem, 0, len(page.Items))
-	for _, it := range page.Items {
-		out = append(out, candItem{t: it})
+	out := make([]candItem, 0, len(titles))
+	for _, it := range titles {
+		if !scoped || titleAllowedByRating(&it, user.MaxContentRating) && (e.opts.Allowed == nil || e.opts.Allowed(user, &it)) {
+			out = append(out, candItem{t: it})
+		}
 	}
-	out = e.filterLibraryCandItems(ctx, sectionID, out)
+	if scoped {
+		keys := make([]core.RatingKey, 0, len(out))
+		for _, item := range out {
+			keys = append(keys, item.t.Key)
+		}
+		members, _, stillScoped, err := e.opts.LibraryMembers(ctx, core.LibraryID(sectionID), keys)
+		if err != nil || !stillScoped {
+			return nil
+		}
+		out = slices.DeleteFunc(out, func(item candItem) bool { return !members[item.t.Key] })
+	} else {
+		out = e.filterLibraryCandItems(ctx, sectionID, out)
+	}
+	if sectionID > 0 && e.opts.PersonalRecent != nil {
+		if personal, perr := e.opts.PersonalRecent(ctx, user, core.LibraryID(sectionID), fetchLimit); perr == nil && len(personal) > 0 {
+			for _, it := range personal {
+				out = append(out, candItem{t: it})
+			}
+			slices.SortStableFunc(out, func(a, b candItem) int { return b.t.AddedAt.Compare(a.t.AddedAt) })
+		}
+	}
 	removedOverlap := false
 	out = slices.DeleteFunc(out, func(item candItem) bool {
 		if allow != nil && !allow(ctx, user, &item.t) {

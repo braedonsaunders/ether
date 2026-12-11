@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/rowtext"
 	"github.com/braedonsaunders/ether/internal/homefilter"
 )
 
@@ -74,13 +75,13 @@ func dedupeComposedRowsWithWindow(rows []core.HomeRow, observe core.RowPreviewOb
 		// Ranked charts and personal progress retain their own item order.
 		ordinary := !row.Hub.RankedTop10 && !smallPersonalRow(row.Kind)
 		kept := withoutEarlierTitles(row, observe, func(title core.Title) string {
-			if row.Kind == KindUpNext {
+			if row.Kind == KindUpNext && row.Look.SkipRepeats {
 				if duplicate := resumeTitles[title.Key]; duplicate != "" {
 					return duplicate
 				}
 				return resumeShows[title.EpisodeShowKey()]
 			}
-			if first, ok := earlier[title.Key]; ordinary && !row.Look.KeepWhole && ok && (availability || first.availability) {
+			if first, ok := earlier[title.Key]; ordinary && row.Look.SkipRepeats && ok && (availability || first.availability) {
 				return first.hub
 			}
 			return ""
@@ -627,14 +628,21 @@ func applyRule(row *core.HomeRow, p *rule) {
 	if p.Look.Numbered != nil {
 		row.Hub.RankedTop10 = *p.Look.Numbered
 	}
-	if p.Name != "" {
+	if p.Name != "" && !(p.Source == KindWatchlist && row.Hub.TitleMessage != nil &&
+		(core.WatchlistHubAvailable(row.HubID) || core.WatchlistHubComing(row.HubID))) {
 		// A fan-out rule carries the name's template on each derived row;
 		// ordinary rows use the same owner-supplied name without expansion.
-		if name := fillLibraryName(p.Name, p.libraryName); name != "" {
+		if name := core.FillRowLibraryName(p.Name, p.libraryName); name != "" {
 			row.Title = name
 			row.Hub.Title = name
 			row.Hub.TitleMessage = nil
+			return
 		}
+	}
+	if p.libraryName != "" && isPreparedHomeTitleSource(p.Source) {
+		row.Title += " " + p.libraryName
+		row.Hub.Title = row.Title
+		row.Hub.TitleMessage = rowtext.Template("{row} {library}", "row", strings.TrimSuffix(row.Title, " "+p.libraryName), "library", p.libraryName)
 	}
 }
 
@@ -898,6 +906,25 @@ func (e *Engine) HomeRowEnabled(ctx context.Context, user *core.User, hc core.Hu
 	return e.PageRowEnabled(ctx, user, hc, id)
 }
 
+// HomeRowPinnedPosition returns a saved, active slot for the requesting viewer.
+func (e *Engine) HomeRowPinnedPosition(ctx context.Context, user *core.User, hc core.HubContext, id string) int {
+	ctx = core.WithCatalogViewer(ctx, user)
+	if hc.Now.IsZero() {
+		hc.Now = e.now()
+	}
+	hc.Now = hc.Now.In(e.loc)
+	viewer := userID(user)
+	plan := e.planFor(ctx, viewer, surfHome)
+	if !plan.saved {
+		return 0
+	}
+	row := plan.match(core.HomeRow{HubID: id, Kind: hubKind(id)})
+	if row == nil || row.Status != "always" || !row.active(viewer, hc) {
+		return 0
+	}
+	return row.Slot
+}
+
 // PageRowEnabled checks the configured visibility of a native activity row
 // without building the page or applying its row count.
 func (e *Engine) PageRowEnabled(ctx context.Context, user *core.User, hc core.HubContext, id string) bool {
@@ -1104,7 +1131,8 @@ func presentationFor(row core.HomeRow, libs map[core.LibraryID]core.PageLibrary,
 		return row.Present
 	}
 	p := core.RowPresentation{RowID: row.RowID, Layout: row.Look.Style, Card: row.Look.Card, Personal: row.Personal,
-		Library: row.Library, Numbered: row.Hub.RankedTop10, Trailer: row.Hub.PreviewOnFocus, HideWatched: row.Look.HideWatched}
+		Library: row.Library, Numbered: row.Hub.RankedTop10, Trailer: row.Hub.PreviewOnFocus, HideWatched: row.Look.HideWatched,
+		HideEpisodeCount: row.Look.EpisodeCount != nil && !*row.Look.EpisodeCount}
 	if p.Card == "" && (row.Kind == KindContinue || row.Kind == KindUpNext) &&
 		slices.ContainsFunc(row.Items, func(item core.Title) bool { return item.Type == core.TypeEpisode }) {
 		p.Card = "landscape"
@@ -1209,6 +1237,8 @@ func (e *Engine) HubItemsFor(ctx context.Context, u *core.User, hc core.HubConte
 		section = core.TypeMovie
 	case strings.HasPrefix(id, "tv."):
 		section = core.TypeShow
+	case hc.SectionID > 0:
+		section, _ = e.sectionMediaType(ctx, hc.SectionID)
 	}
 	if section != "" && hc.SectionID == 0 {
 		hc.SectionID = e.firstSectionID(ctx, section)
@@ -1233,6 +1263,7 @@ func (e *Engine) HubItemsFor(ctx context.Context, u *core.User, hc core.HubConte
 			continue
 		}
 		mod, _ = withSharedChart(mod, shared)
+		mod, _, _ = e.libraryCandidates(ctx, &user, section, hc, mod)
 		a := &assembly{visit: int64(day), plan: pl, model: mod, user: user, hc: hc, section: section, limit: limit,
 			owner:   append(append([]*candRow{}, owner...), e.pageRows(ctx, pl, mod, owner, &user, section, scopedLibrary)...),
 			allowed: allowed, excluded: excluded, day: day, intent: intent, tune: &tune,
@@ -1246,12 +1277,20 @@ func (e *Engine) HubItemsFor(ctx context.Context, u *core.User, hc core.HubConte
 			if rule == nil && !pl.canFillSuggestion(core.HomeRow{HubID: id, Kind: c.kind}, user.ID, hc) || rule != nil && !rule.active(user.ID, hc) {
 				continue
 			}
-			a.hidden = e.hubHiddenTitles(ctx, &user, c)
+			var library core.LibraryID
+			if section != "" {
+				library = core.LibraryID(hc.SectionID)
+			}
+			hidden, err := e.hubHiddenTitles(ctx, &user, c, library)
+			if err != nil {
+				return core.Hub{}, false
+			}
+			a.hidden = hidden
 			items := a.contextItems(c)
 			if len(items) == 0 {
 				continue
 			}
-			if section != "" && hc.SectionID > 0 && e.opts.LibraryMembers != nil {
+			if hc.SectionID > 0 && e.opts.LibraryMembers != nil {
 				keys := make([]core.RatingKey, len(items))
 				for i, it := range items {
 					keys[i] = it.t.Key
@@ -1322,33 +1361,39 @@ func (e *Engine) WatchlistRows(ctx context.Context, viewer *core.User) []core.Ro
 	return rows
 }
 
-// hubHiddenTitles applies availability and the viewer policy to the full
-// fallback row before contextItems ranks and limits it.
-func (e *Engine) hubHiddenTitles(ctx context.Context, viewer *core.User, row *candRow) map[core.RatingKey]bool {
-	if e.opts.FilterAvailable == nil && e.opts.Allowed == nil {
-		return nil
+// hubHiddenTitles applies library membership, availability and viewer policy
+// to the fallback row before contextItems ranks and limits it.
+func (e *Engine) hubHiddenTitles(ctx context.Context, viewer *core.User, row *candRow, library core.LibraryID) (map[core.RatingKey]bool, error) {
+	checkLibrary := library > 0 && e.opts.LibraryMembers != nil
+	if e.opts.FilterAvailable == nil && e.opts.Allowed == nil && !checkLibrary {
+		return nil, nil
 	}
-	var pool []core.Title
-	for _, item := range row.items {
-		pool = append(pool, item.t)
-	}
-	for _, items := range row.typed {
-		for _, item := range items {
-			pool = append(pool, item.t)
-		}
-	}
+	pool := row.candidateTitles(nil)
 	var available map[core.RatingKey]bool
 	if e.opts.FilterAvailable != nil {
 		available = homefilter.Allowed(ctx, pool, e.opts.FilterAvailable)
 	}
+	var members map[core.RatingKey]bool
+	var scoped bool
+	if checkLibrary {
+		keys := make([]core.RatingKey, 0, len(pool))
+		for _, title := range pool {
+			keys = append(keys, title.Key)
+		}
+		var err error
+		members, _, scoped, err = e.opts.LibraryMembers(ctx, library, keys)
+		if err != nil {
+			return nil, err
+		}
+	}
 	hidden := make(map[core.RatingKey]bool)
 	for i := range pool {
 		t := &pool[i]
-		if (e.opts.FilterAvailable != nil && !available[t.Key]) || (e.opts.Allowed != nil && !e.opts.Allowed(viewer, t)) {
+		if scoped && !members[t.Key] || (e.opts.FilterAvailable != nil && !available[t.Key]) || (e.opts.Allowed != nil && !e.opts.Allowed(viewer, t)) {
 			hidden[t.Key] = true
 		}
 	}
-	return hidden
+	return hidden, nil
 }
 
 // tvDiscoveryHubs loads only the rows configured on this exact TV library tab.

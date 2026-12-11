@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"strings"
 	"time"
 )
 
@@ -15,9 +14,7 @@ func (h *Handler) handleLogsStream(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	level, query := r.URL.Query().Get("level"), r.URL.Query().Get("q")
-	minLevel := parseLevel(level)
-	query = strings.ToLower(strings.TrimSpace(query))
+	filter := logFilterFromQuery(r.URL.Query())
 	ch := make(chan LogEntry, 128)
 	h.logs.mu.Lock()
 	if h.logs.subs == nil {
@@ -42,7 +39,10 @@ func (h *Handler) handleLogsStream(w http.ResponseWriter, r *http.Request) {
 		fl.Flush()
 		return err == nil
 	}
-	if !send("snapshot", map[string]any{"entries": h.logs.Entries(1000, level, query), "total": h.logs.Len()}) {
+	snapshot := func() bool {
+		return send("snapshot", map[string]any{"entries": h.logs.query(1000, filter), "total": h.logs.Len(), "components": h.logs.componentNames()})
+	}
+	if !snapshot() {
 		return
 	}
 	beat := time.NewTicker(25 * time.Second)
@@ -56,12 +56,12 @@ func (h *Handler) handleLogsStream(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			if e.ID == 0 {
-				if !send("snapshot", map[string]any{"entries": h.logs.Entries(1000, level, query), "total": h.logs.Len()}) {
+				if !snapshot() {
 					return
 				}
 				continue
 			}
-			if (minLevel != nil && levelRank(e.Level) < *minLevel) || (query != "" && !entryMatches(e, query)) {
+			if !filter.matches(e) {
 				continue
 			}
 			if !send("entry", map[string]any{"entry": e, "total": h.logs.Len()}) {

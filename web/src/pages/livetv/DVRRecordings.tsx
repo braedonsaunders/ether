@@ -337,11 +337,6 @@ function RecordingLists({
                   : query
                     ? t("No matches found")
                     : t("No recording rules yet.")}
-                {!rules.loading && !query && (
-                  <span className="mt-1 block">
-                    {t("Record from the Guide, or add a rule for a series, movie or keyword.")}
-                  </span>
-                )}
               </Empty>
             )}
             <ul className="divide-y divide-border">

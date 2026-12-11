@@ -30,6 +30,7 @@ type identity struct {
 	discNavigation   bool
 	automaticVersion bool
 	replacement      bool // staged Auto source while the current delivery is still open
+	versionHandover  bool // capacity reservation for a switch ready to commit
 }
 
 // generation is one opened source of a session. A failover creates a new
@@ -77,21 +78,24 @@ type generation struct {
 	cancel     context.CancelFunc
 
 	downloadFailure sync.Once // marks the release unhealthy once per generation
+	deferredHealth  sync.Once
 	// articleMissing records that a read hit core.ErrArticleMissing.
-	articleMissing     atomic.Bool
-	backgroundFailover atomic.Bool // at most one recovery worker for this source
-	badReadMarked      atomic.Bool // record permanent read failure once per source
-	originalRejected   bool        // guarded by the failover semaphore
-	readFailure        error       // protected by mu; distinguishes transient failover from bad data
-	retryEpoch         uint64
-	retryPending       bool
+	articleMissing         atomic.Bool
+	backgroundFailover     atomic.Bool // at most one recovery worker for this source
+	badReadMarked          atomic.Bool // record permanent read failure once per source
+	originalRejected       bool        // guarded by the failover semaphore
+	admissionIndexDeadline time.Time   // guarded by mu; shared by repeated admissions
+	readFailure            error       // protected by mu; distinguishes transient failover from bad data
+	retryEpoch             uint64
+	retryPending           bool
 
-	mu          sync.Mutex
-	needIndex   bool
-	needTrailer bool
-	refs        int
-	retired     bool
-	closed      bool
+	mu             sync.Mutex
+	needIndex      bool
+	needTrailer    bool
+	needTrackProbe bool
+	refs           int
+	retired        bool
+	closed         bool
 }
 
 // acquire takes a read reference; false once the generation is retired.
@@ -244,12 +248,17 @@ func (g *generation) releaseID() string {
 
 // session is the internal, mutable form of a core.PlaySession.
 type session struct {
-	threeDMode          string // selected release profile at admission
-	mediaDeliveryReason string
-	redirect            redirectAttempt
-	offer               core.VersionOffer // concrete release originally offered for this session's logical slot
-	versionFallback     releasepolicy.VersionFallback
-	offlineOriginal     func(core.MediaInfo) bool
+	profileAudioLanguage string
+	threeDMode           string // selected release profile at admission
+	mediaDeliveryReason  string
+	redirect             redirectAttempt
+	offer                core.VersionOffer // concrete release originally offered for this session's logical slot
+	// pickedSlot (a string) is the explicit version slot the viewer picked
+	// when this session opened that slot's listed release exactly
+	// (core.WithPickedVersionSlot); "" otherwise.
+	pickedSlot      atomic.Value
+	versionFallback releasepolicy.VersionFallback
+	offlineOriginal func(core.MediaInfo) bool
 	// alias is the identity a promoted preparation also answers for in
 	// byIdent (guarded by Manager.mu); ident itself never changes.
 	alias                 identity
@@ -265,8 +274,10 @@ type session struct {
 	choicePlayed          time.Duration   // guarded by mu
 	choiceRecorded        bool            // guarded by mu
 	exp                   experienceState // guarded by mu
+	playbackInfoRead      bool            // guarded by mu
 	stallObserved         int             // guarded by mu; timeline stalls evaluated against delivery
 	timelineEnabled       bool
+	firstMediaRequestSeen bool
 	timelineStalls        int
 	timelineDecided       bool
 	timelineDecision      core.DecisionKind
@@ -320,19 +331,22 @@ type session struct {
 	mediaBytes     atomic.Int64 // client-facing media bytes delivered (excludes ffmpeg loopback / background probes)
 	directRangeEnd atomic.Int64 // highest delivered byte offset on direct-play media ranges (-1 = none yet)
 	activeReads    atomic.Int32
+	startupRanges  atomic.Uint32
 	rate           rateMeter
 
 	// claimed (guarded by Manager.mu): a caller took the session over
 	// after its flight completed (see abandonFlightLocked).
 	claimed bool
 
-	mu                sync.Mutex
-	preparedOnly      bool
-	checkedLocalFiles bool
-	backgroundHold    *backgroundSourceHold
-	analysisSource    bool
-	stoppedBySurface  bool
-	sourcePins        int
+	mu                 sync.Mutex
+	preparedOnly       bool
+	switchFrom         string // staged source, awaiting the active session handover
+	preparedForPreroll bool
+	checkedLocalFiles  bool
+	backgroundHold     *backgroundSourceHold
+	analysisSource     bool
+	stoppedBySurface   bool
+	sourcePins         int
 
 	originalRecoveryTried bool
 	originalRevision      string
@@ -460,6 +474,30 @@ func (s *session) noVideoTranscodeActive() bool {
 	default:
 		return s.caps.NoVideoTranscode
 	}
+}
+
+// notePickedSlot records the slot a viewer's pick of release prefer came
+// from (see pickedSlot). A later pick of the same release can add it.
+func (s *session) notePickedSlot(ctx context.Context, prefer string) {
+	if slot := core.PickedVersionSlot(ctx, prefer); slot != "" {
+		s.pickedSlot.Store(slot)
+	}
+}
+
+// pickedVersionSlot is the slot noted by notePickedSlot, or "".
+func (s *session) pickedVersionSlot() string {
+	slot, _ := s.pickedSlot.Load().(string)
+	return slot
+}
+
+// recordedSelector is the version selector a viewer's pick records for
+// res: the slot it was picked from when res is the release it opened, else
+// the pick itself.
+func (s *session) recordedSelector(res *core.Resolution) string {
+	if slot := s.pickedVersionSlot(); slot != "" && res != nil && res.Release.ID == s.prefer {
+		return slot
+	}
+	return s.prefer
 }
 
 func (s *session) setNoVideoTranscode(off bool) {
@@ -654,6 +692,7 @@ func (s *session) snapshot(now time.Time) *core.PlaySession {
 		ps.ViewOffset = &offset
 	}
 	ps.Watched, ps.PlayedTo = s.viewing.watched, s.viewing.reached
+	ps.PlaybackInfoRead = s.playbackInfoRead
 	if !s.caps.NoPlaybackTelemetry {
 		ps.Experience = s.exp.snapshot(now)
 	}

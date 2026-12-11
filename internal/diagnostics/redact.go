@@ -20,6 +20,20 @@ var supportDomainText = regexp.MustCompile(`(?i)\b(?:[a-z0-9-]+\.)+[a-z]{2,}\b`)
 
 func redactNetworkText(s string) string { return supportNetworkText.ReplaceAllString(s, redactMask) }
 
+// TextRedactor returns the free-text redaction a support report applies:
+// credentials and known secret values, source URLs, IP and e-mail
+// addresses and host names are masked. Problems uses it for what "Ask
+// Ether to analyze" sends and for its download.
+func TextRedactor(secrets []string) func(string) string {
+	uses, _ := prepareSecrets(secrets)
+	return func(s string) string {
+		if s == "" {
+			return s
+		}
+		return redactNetworkText(redactString(logredact.Source(networkInput(s)), uses))
+	}
+}
+
 func networkInput(s string) string {
 	if len(s) > maxFieldScan {
 		return textclip.Bytes(s, maxFieldScan)

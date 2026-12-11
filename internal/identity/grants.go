@@ -475,6 +475,21 @@ func (g *Grants) revoke(ctx context.Context, viewerID int64, kind, reason, grant
 	if err = lockRefreshViewer(ctx, tx, viewerID); err != nil {
 		return 0, err
 	}
+	total, err := revokeGrants(ctx, tx, viewerID, grantFilter, familyFilter, filterArgs...)
+	if err != nil {
+		return 0, err
+	}
+	if err = tx.Commit(); err != nil {
+		return 0, err
+	}
+	if total > 0 {
+		g.gen.Add(1)
+		g.emitRevoked(viewerID, kind, reason)
+	}
+	return total, nil
+}
+
+func revokeGrants(ctx context.Context, tx *sql.Tx, viewerID int64, grantFilter, familyFilter string, filterArgs ...any) (int, error) {
 	args := append([]any{viewerID}, filterArgs...)
 	families, err := tx.ExecContext(ctx, `UPDATE identity_refresh_families SET revoked=1 WHERE viewer_id=? AND revoked=0 AND surface<>'`+SurfaceOwnerAPI+`' AND (`+familyFilter+`)`, args...)
 	if err != nil {
@@ -493,13 +508,5 @@ func (g *Grants) revoke(ctx context.Context, viewerID int64, kind, reason, grant
 	if err != nil {
 		return 0, err
 	}
-	if err = tx.Commit(); err != nil {
-		return 0, err
-	}
-	total := int(familyCount + grantCount)
-	if total > 0 {
-		g.gen.Add(1)
-		g.emitRevoked(viewerID, kind, reason)
-	}
-	return total, nil
+	return int(familyCount + grantCount), nil
 }

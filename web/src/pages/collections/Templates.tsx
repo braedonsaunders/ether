@@ -63,15 +63,19 @@ export default function CollectionTemplates({ active = true }: { active?: boolea
     draftKey?: string;
     returnTo?: string;
     fromLibrary?: string;
+    page?: string;
+    editing?: string;
     mediaType?: string;
     addedCollection?: CollectionSpec;
   } | null;
   const templateContext: Record<string, string> = {};
   if (start?.returnTo) templateContext.returnTo = start.returnTo;
   if (start?.fromLibrary) templateContext.fromLibrary = start.fromLibrary;
+  if (start?.page) templateContext.page = start.page;
+  if (start?.editing) templateContext.editing = start.editing;
   const origin = new URLSearchParams(start?.returnTo?.split("?")[1]);
-  const originPage = origin.get("page");
-  const viewer = origin.get("editing");
+  const originPage = origin.get("page") ?? start?.page ?? null;
+  const viewer = origin.get("editing") ?? start?.editing ?? null;
   const viewerContext = Boolean(viewer && viewer !== "everyone");
   const placement = viewer ? { viewer } : undefined;
   const pages = useAsync(
@@ -82,6 +86,8 @@ export default function CollectionTemplates({ active = true }: { active?: boolea
     originPage ? page.key === originPage : String(page.library) === start?.fromLibrary,
   )?.mediaType;
   const galleryParams = new URLSearchParams(origin);
+  if (start?.page && !galleryParams.has("page")) galleryParams.set("page", start.page);
+  if (start?.editing && !galleryParams.has("editing")) galleryParams.set("editing", start.editing);
   if (start?.fromLibrary) galleryParams.set("fromLibrary", start.fromLibrary);
   const [describePrompt, setDescribePrompt] = useState<string | null>(null);
   const abandonStart = () => {

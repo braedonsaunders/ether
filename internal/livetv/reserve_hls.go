@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -1331,10 +1332,22 @@ func (h *hlsInput) healthLocked(now time.Time) (UpstreamHealth, time.Time) {
 		}
 		late := l.lateness(now)
 		var depth time.Duration
+		var durs []time.Duration
+		if len(l.last) > 0 {
+			durs = make([]time.Duration, 0, len(l.last))
+		}
 		for _, sg := range l.last {
+			if sg.dur > 0 {
+				out.copyCadence = max(out.copyCadence, sg.dur)
+				durs = append(durs, sg.dur)
+			}
 			if sg.seq > l.served {
 				depth += sg.dur
 			}
+		}
+		if len(durs) > 0 {
+			slices.Sort(durs)
+			out.copyTypicalCadence = max(out.copyTypicalCadence, durs[(len(durs)-1)/2])
 		}
 		if first || late > out.DataAge {
 			out.DataAge = late

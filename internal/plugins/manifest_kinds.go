@@ -14,6 +14,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/braedonsaunders/ether/internal/builtinfrontends"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/libraryfilter"
 )
@@ -863,8 +864,8 @@ func validateFrontendAdapters(m Manifest, add func(string, string), label func(s
 		if !map[string]bool{"opds": true, "subsonic": true, "custom": true}[a.ProtocolHint] {
 			add(base+".protocolHint", "must be opds, subsonic or custom")
 		}
-		if !strings.HasPrefix(a.PathPrefix, "/") || a.PathPrefix == "/" {
-			add(base+".pathPrefix", "must be a path below the shared listener root, such as /opds")
+		if err := builtinfrontends.ValidateAdapterPrefix(a.PathPrefix); err != nil {
+			add(base+".pathPrefix", err.Error())
 		}
 		if a.DefaultPort < 0 || a.DefaultPort > 65535 {
 			add(base+".defaultPort", "must be a port number")
@@ -897,6 +898,17 @@ func validateFrontendAdapters(m Manifest, add func(string, string), label func(s
 				continue
 			}
 			seenSearch[norm] = true
+		}
+		if len(a.PairingPaths) > 0 && (!a.SupportsPairing() || len(a.PairingPaths) > 16) {
+			add(base+".pairingPaths", "declare up to 16 pairing paths on a token or Basic adapter")
+		}
+		seenPairing := map[string]bool{}
+		for index, pairing := range a.PairingPaths {
+			norm, ok := normalizeAdapterSearchPath(pairing)
+			if !ok || norm != pairing || path.Clean(pairing) != pairing || pairing == "/" || strings.ContainsAny(pairing, "%*[]{}") || strings.HasPrefix(pairing, "/.") || seenPairing[pairing] {
+				add(fmt.Sprintf("%s.pairingPaths[%d]", base, index), "must be a unique exact subpath, such as /api/pair")
+			}
+			seenPairing[pairing] = true
 		}
 		if len(a.UploadPaths) > maxAdapterUploadPaths {
 			add(base+".uploadPaths", fmt.Sprintf("must declare at most %d upload paths", maxAdapterUploadPaths))

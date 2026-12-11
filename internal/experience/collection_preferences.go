@@ -60,12 +60,24 @@ func sliceBounds(total, offset, limit int) (int, int) {
 // Collections filters member visibility before calculating totals and paging.
 func (s *Service) Collections(ctx context.Context, viewer *core.Viewer, _ core.Device, q frontend.CollectionQuery) (frontend.CollectionPage, error) {
 	ctx = core.WithCatalogViewer(ctx, viewer)
+	if q.Order.Mode.Valid() {
+		ctx = core.WithCollectionOrder(ctx, q.Order)
+	}
 	v, err := s.viewer(ctx, viewer)
 	if err != nil {
 		return frontend.CollectionPage{}, err
 	}
 	if s.d.Collections == nil {
 		return frontend.CollectionPage{}, core.ErrNotAvailable
+	}
+	if !q.Order.Mode.Valid() {
+		if source, ok := s.d.Collections.(core.CollectionTabOrderSource); ok {
+			mode, err := source.CollectionTabOrder(ctx)
+			if err != nil {
+				return frontend.CollectionPage{}, err
+			}
+			ctx = core.WithCollectionOrder(ctx, core.CollectionOrderRequest{Mode: mode})
+		}
 	}
 	if q.ViewID != "" {
 		return s.viewCollections(ctx, v, q)
@@ -142,6 +154,9 @@ func (s *Service) Collections(ctx context.Context, viewer *core.Viewer, _ core.D
 			return frontend.CollectionPage{}, e
 		}
 		for _, c := range collections {
+			if q.AuthoredOnly && c.Key.Kind() != core.KindSmart || q.ServerOnly && c.OwnerUserID != 0 {
+				continue
+			}
 			if (q.Query != "" && !strings.Contains(strings.ToLower(c.Title), strings.ToLower(q.Query))) || c.Type != typ || seenKeys[c.Key] || !s.d.Visibility.CollectionAllowed(v, &c) || (c.OwnerUserID != 0 && c.OwnerUserID != v.ID) {
 				continue
 			}
@@ -157,6 +172,7 @@ func (s *Service) Collections(ctx context.Context, viewer *core.Viewer, _ core.D
 			visible = append(visible, c)
 		}
 	}
+	core.SortCollectionHeaders(visible, q.Order)
 	start, end := sliceBounds(len(visible), q.Offset, q.Limit)
 	return frontend.CollectionPage{Items: visible[start:end], Total: len(visible)}, nil
 }
@@ -292,6 +308,9 @@ func (s *Service) viewCollections(ctx context.Context, v *core.User, q frontend.
 	seenMemberKey := map[core.RatingKey]bool{}
 	seenColKey := map[core.RatingKey]bool{}
 	for _, c := range collections {
+		if q.AuthoredOnly && c.Key.Kind() != core.KindSmart || q.ServerOnly && c.OwnerUserID != 0 {
+			continue
+		}
 		if (q.Query != "" && !strings.Contains(strings.ToLower(c.Title), strings.ToLower(q.Query))) || c.Type != typ || seenColKey[c.Key] || !s.d.Visibility.CollectionAllowed(v, &c) || (c.OwnerUserID != 0 && c.OwnerUserID != v.ID) {
 			continue
 		}
@@ -348,6 +367,7 @@ func (s *Service) viewCollections(ctx context.Context, v *core.User, q frontend.
 	if q.ExistsOnly {
 		return frontend.CollectionPage{Total: 0}, nil
 	}
+	core.SortCollectionHeaders(visible, q.Order)
 	start, end := sliceBounds(len(visible), q.Offset, q.Limit)
 	return frontend.CollectionPage{Items: visible[start:end], Total: len(visible)}, nil
 }
@@ -359,17 +379,24 @@ func (s *Service) collectionsPageFirst(ctx context.Context, v *core.User, allowe
 	if s.d.Franchises == nil {
 		return frontend.CollectionPage{}, false, nil
 	}
-	if !q.NoTotal && !q.ExistsOnly && strings.TrimSpace(q.Query) == "" {
+	mode := core.RequestedCollectionOrder(ctx).Mode
+	mergeTypes := len(allowedTypes) > 1 && mode.Valid() && mode != core.CollectionOrderExisting
+	if !mergeTypes && !q.Order.Mode.Valid() && !q.NoTotal && !q.ExistsOnly && strings.TrimSpace(q.Query) == "" {
 		page, handled, err := s.indexedOwnedCollections(ctx, v, allowedTypes, q)
 		if handled || err != nil {
 			return page, handled, err
 		}
 	}
+	visitQuery := q
+	if mergeTypes || q.Order.Mode.Valid() {
+		visitQuery.NoTotal = false
+		visitQuery.After = 0
+	}
 	seen := make(map[core.RatingKey]bool)
 	var ownedVisible []core.Collection
 	includeFranchises := false
 	for _, typ := range allowedTypes {
-		hasFr, err := s.visitVisibleOwned(ctx, v, typ, nil, q, seen, &ownedVisible)
+		hasFr, err := s.visitVisibleOwned(ctx, v, typ, nil, visitQuery, seen, &ownedVisible)
 		if errors.Is(err, core.ErrNotAvailable) {
 			return frontend.CollectionPage{}, false, nil
 		}
@@ -379,16 +406,26 @@ func (s *Service) collectionsPageFirst(ctx context.Context, v *core.User, allowe
 		if q.ExistsOnly && len(ownedVisible) > 0 {
 			return frontend.CollectionPage{Total: 1}, true, nil
 		}
-		if q.NoTotal && len(ownedVisible)-max(q.Offset, 0) >= normalizeListLimit(q.Limit) {
+		if !mergeTypes && !q.Order.Mode.Valid() && q.NoTotal && len(ownedVisible)-max(q.Offset, 0) >= normalizeListLimit(q.Limit) {
 			start, end := sliceBounds(len(ownedVisible), q.Offset, q.Limit)
 			return frontend.CollectionPage{Items: ownedVisible[start:end], Total: len(ownedVisible)}, true, nil
 		}
 		includeFranchises = includeFranchises || hasFr && typ == core.TypeMovie
 	}
-	if !includeFranchises {
+	if mergeTypes && !q.ExistsOnly {
+		if source, ok := s.d.Collections.(interface {
+			OrderCollectionHeaders(context.Context, []core.Collection) error
+		}); ok {
+			if err := source.OrderCollectionHeaders(ctx, ownedVisible); err != nil {
+				return frontend.CollectionPage{}, true, err
+			}
+		}
+	}
+	if !includeFranchises || q.AuthoredOnly {
 		if q.ExistsOnly {
 			return frontend.CollectionPage{Total: 0}, true, nil
 		}
+		core.SortCollectionHeaders(ownedVisible, q.Order)
 		start, end := sliceBounds(len(ownedVisible), q.Offset, q.Limit)
 		return frontend.CollectionPage{Items: ownedVisible[start:end], Total: len(ownedVisible)}, true, nil
 	}
@@ -436,7 +473,7 @@ func (s *Service) indexedOwnedCollections(ctx context.Context, v *core.User, all
 		ownedTotal += total
 		includeFranchises = includeFranchises || typ == core.TypeMovie && franchises.IncludesFranchises(typ)
 	}
-	if !includeFranchises {
+	if !includeFranchises || q.AuthoredOnly {
 		return frontend.CollectionPage{Items: owned, Total: ownedTotal}, true, nil
 	}
 	return s.combineOwnedPageWithFranchises(ctx, v, nil, owned, ownedTotal, q)
@@ -450,7 +487,7 @@ func (s *Service) viewCollectionsPageFirst(ctx context.Context, v *core.User, ty
 		return frontend.CollectionPage{}, false, nil
 	}
 	franchises, canSeekFranchises := s.d.Collections.(interface{ IncludesFranchises(core.MediaType) bool })
-	if q.NoTotal && !q.ExistsOnly && typ == core.TypeMovie && q.After.Kind() == core.KindCollection &&
+	if !q.AuthoredOnly && !q.Order.Mode.Valid() && q.NoTotal && !q.ExistsOnly && typ == core.TypeMovie && q.After.Kind() == core.KindCollection &&
 		canSeekFranchises && franchises.IncludesFranchises(typ) {
 		items, total, fits, err := s.pageFranchises(ctx, v, stored, q.Query, 0, normalizeListLimit(q.Limit), false, true, q.After)
 		if err == nil && fits {
@@ -461,7 +498,7 @@ func (s *Service) viewCollectionsPageFirst(ctx context.Context, v *core.User, ty
 		}
 	}
 	var ownedVisible []core.Collection
-	if q.NoTotal && !q.ExistsOnly && q.After.Kind() == core.KindSmart && !q.After.IsEphemeral() {
+	if !q.AuthoredOnly && !q.Order.Mode.Valid() && q.NoTotal && !q.ExistsOnly && q.After.Kind() == core.KindSmart && !q.After.IsEphemeral() {
 		seek := q
 		seek.Offset = 0
 		found, err := s.visitVisibleOwned(ctx, v, typ, stored, seek, make(map[core.RatingKey]bool), &ownedVisible)
@@ -479,7 +516,11 @@ func (s *Service) viewCollectionsPageFirst(ctx context.Context, v *core.User, ty
 		ownedVisible = nil
 	}
 	q.After = 0
-	includeFranchises, err := s.visitVisibleOwned(ctx, v, typ, stored, q, make(map[core.RatingKey]bool), &ownedVisible)
+	visitQuery := q
+	if q.Order.Mode.Valid() {
+		visitQuery.NoTotal = false
+	}
+	includeFranchises, err := s.visitVisibleOwned(ctx, v, typ, stored, visitQuery, make(map[core.RatingKey]bool), &ownedVisible)
 	if errors.Is(err, core.ErrNotAvailable) {
 		return frontend.CollectionPage{}, false, nil
 	}
@@ -489,10 +530,11 @@ func (s *Service) viewCollectionsPageFirst(ctx context.Context, v *core.User, ty
 	if q.ExistsOnly && len(ownedVisible) > 0 {
 		return frontend.CollectionPage{Total: 1}, true, nil
 	}
-	if !includeFranchises || typ != core.TypeMovie {
+	if !includeFranchises || q.AuthoredOnly || typ != core.TypeMovie {
 		if q.ExistsOnly {
 			return frontend.CollectionPage{}, true, nil
 		}
+		core.SortCollectionHeaders(ownedVisible, q.Order)
 		start, end := sliceBounds(len(ownedVisible), q.Offset, q.Limit)
 		return frontend.CollectionPage{Items: ownedVisible[start:end], Total: len(ownedVisible)}, true, nil
 	}
@@ -596,7 +638,7 @@ func (s *Service) visitPublishedCollections(ctx context.Context, v *core.User, t
 				*out = append(*out, c)
 			}
 		}
-		return len(*out) >= q.Offset+limit, nil
+		return (q.NoTotal || q.ExistsOnly) && len(*out) >= q.Offset+limit, nil
 	})
 }
 
@@ -835,6 +877,22 @@ func (s *Service) countOwnedMembers(ctx context.Context, f core.Filter, id int64
 }
 
 func (s *Service) combineOwnedAndFranchises(ctx context.Context, v *core.User, stored *core.Library, ownedVisible []core.Collection, q frontend.CollectionQuery) (frontend.CollectionPage, bool, error) {
+	if q.Order.Mode.Valid() && !q.ExistsOnly {
+		// The franchise count bounds the scan and lets the indexed reader
+		// collect all authorized candidates in a single pass.
+		count, err := s.d.Franchises.FranchiseTotal(ctx)
+		if err != nil {
+			return frontend.CollectionPage{}, true, err
+		}
+		derived, _, fits, err := s.pageFranchises(ctx, v, stored, q.Query, 0, count, false, false, 0)
+		if err != nil || !fits {
+			return frontend.CollectionPage{}, fits, err
+		}
+		all := append(ownedVisible, derived...)
+		core.SortCollectionHeaders(all, q.Order)
+		start, end := sliceBounds(len(all), q.Offset, q.Limit)
+		return frontend.CollectionPage{Items: all[start:end], Total: len(all)}, true, nil
+	}
 	offset := max(q.Offset, 0)
 	limit := normalizeListLimit(q.Limit)
 	ownedN := len(ownedVisible)

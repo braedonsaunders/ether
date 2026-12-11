@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -64,6 +65,18 @@ func (i *instance) addQualityPaths(ctx context.Context, a frontend.SessionAccess
 }
 
 const adaptivePathID = "adaptive-hls"
+const openingCopyPathID = "original-copy"
+
+// The copy runs on its own timeline. Offer it on demand so a faster
+// connection does not interrupt the adaptive stream the viewer is watching.
+func openingCopyPath(plan frontend.PlayPlan) object {
+	return object{
+		"id": openingCopyPathID, "kind": "remux", "transport": "hls", "original": true,
+		"mimeType": "application/vnd.apple.mpegurl", "readiness": "on-demand",
+		"sourceId": plan.ETag, "timelineId": plan.ETag, "bitrate": plan.Decision.ClientOpeningCopyKbps * 1000,
+		"qualities": []object{}, "boundaries": []object{},
+	}
+}
 
 func adaptivePath(plan object, id string) object {
 	paths := plan["paths"].([]object)
@@ -72,10 +85,22 @@ func adaptivePath(plan object, id string) object {
 			return path
 		}
 	}
-	path := object{"id": id, "kind": "remux", "transport": "hls", "mimeType": "application/vnd.apple.mpegurl",
-		"readiness": "on-demand", "sourceId": paths[0]["sourceId"], "timelineId": paths[0]["timelineId"], "qualities": []object{}, "boundaries": []object{}}
+	path := newAdaptivePath(paths[0], id)
 	plan["paths"] = append(paths, path)
 	return path
+}
+
+func newAdaptivePath(primary object, id string) object {
+	return object{"id": id, "kind": "remux", "transport": "hls", "mimeType": "application/vnd.apple.mpegurl",
+		"readiness": "on-demand", "sourceId": primary["sourceId"], "timelineId": primary["timelineId"], "qualities": []object{}, "boundaries": []object{}}
+}
+
+func (s *playSession) omitAdaptiveOffer() {
+	paths := s.plan["paths"].([]object)
+	s.plan["paths"] = slices.DeleteFunc(paths, func(path object) bool { return path["id"] == adaptivePathID })
+	if fallback, _ := s.plan["fallback"].(object); fallback["pathId"] == adaptivePathID {
+		s.plan["fallback"] = object{"state": "unavailable"}
+	}
 }
 
 // offerAdaptive offers the adaptive master beside a playing original file on
@@ -83,19 +108,18 @@ func adaptivePath(plan object, id string) object {
 // starts it at the position it is needed, so the plan waits for no HLS start.
 // A reason known from the decisions alone is published at once.
 func (i *instance) offerAdaptive(ctx context.Context, a frontend.SessionAccess, s *playSession, direct, hls bool) {
-	s.adaptiveOffered, s.adaptiveUnavailable = false, ""
+	s.adaptiveOffered, s.adaptiveOfferOmitted, s.adaptiveUnavailable = false, false, ""
 	if !direct || !s.client.Features.AdaptiveHLS || !(s.client.HLS || s.client.MSE) || s.media.Video() == nil || s.channelID != "" {
 		return
 	}
-	path := adaptivePath(s.plan, adaptivePathID)
 	if !hls {
-		s.setAdaptiveOffer(path, "", frontend.ErrNotAvailable)
+		s.setAdaptiveOffer("", frontend.ErrNotAvailable)
 		return
 	}
 	// The plan permits the offer; each answer only decides how it is published.
 	s.adaptiveOffered = true
 	reason, err := i.adaptiveHLSUnavailable(ctx, a, s.id)
-	s.setAdaptiveOffer(path, reason, err)
+	s.setAdaptiveOffer(reason, err)
 }
 
 // adaptiveHLSUnavailable asks the broker why an adaptive start would carry a
@@ -110,7 +134,14 @@ func (i *instance) adaptiveHLSUnavailable(ctx context.Context, a frontend.Sessio
 	return service.AdaptiveHLSUnavailable(ctx, a, id)
 }
 
-func (s *playSession) setAdaptiveOffer(path object, reason string, err error) {
+func (s *playSession) setAdaptiveOffer(reason string, err error) {
+	s.adaptiveOfferOmitted = err != nil
+	if err != nil && s.plan["selectedPathId"] != adaptivePathID {
+		s.adaptiveUnavailable = ""
+		s.omitAdaptiveOffer()
+		return
+	}
+	path := adaptivePath(s.plan, adaptivePathID)
 	delete(path, "url")
 	delete(path, "adaptive")
 	if err != nil {
@@ -138,7 +169,7 @@ func (i *instance) recheckAdaptiveOffer(w http.ResponseWriter, r *http.Request, 
 	if err != nil && !errors.Is(err, frontend.ErrNotAvailable) {
 		return true // a passing failure keeps the last answer
 	}
-	s.setAdaptiveOffer(adaptivePath(s.plan, adaptivePathID), reason, err)
+	s.setAdaptiveOffer(reason, err)
 	return true
 }
 
@@ -322,6 +353,9 @@ func (s *playSession) invalidatePrepared(selected object) {
 			continue
 		}
 		resetPreparedPath(path)
+	}
+	if s.adaptiveOfferOmitted && selected["id"] != adaptivePathID {
+		s.omitAdaptiveOffer()
 	}
 	s.plan["fallback"] = object{"state": "idle"}
 }

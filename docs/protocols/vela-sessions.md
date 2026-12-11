@@ -2,15 +2,20 @@
 
 ## Source display names
 
-`GET /vela/v0/titles/{id}/versions` may include a `releaseName` string on
-each `versions[]` item. Playback plans also carry it on the `paths[]`
-entry whose `id` matches `selectedPathId`. Read that entry to display
-the source actually playing, and use the latest plan after a version
-switch or source failover.
+`GET /vela/v0/titles/{id}/versions` may include a `releaseName` on
+each `versions[]` item. Version rows use a formatted quality description,
+such as `DVD · SD · 9.4 GB`.
 
-The string describes the source and its media characteristics, such as
-`DVD · SD · 9.4 GB`. The field is available to signed-in viewers and is
-omitted when a source display name is unavailable.
+For Playback info, read `releaseName?: string` from the `PlaybackPlan.paths[]`
+entry whose `id` matches `selectedPathId`. It contains the filtered release
+name or, for a season pack, the opened episode filename when available.
+`playingLabel` continues to carry the playing quality description.
+
+`PlaybackPlan.sourceOrigin?: string` names the service supplying the active
+source, such as `Real-Debrid`, `Usenet`, `Debrid`, `Local file`, or a plugin's
+display name. Show it alongside the release name when supplied. Missing or
+rejected values are omitted. Use the latest plan after a version switch or
+source failover, including original-file replacement.
 
 ## Version selection
 
@@ -126,17 +131,22 @@ timeline origin.
 A Vela client can set `client.features.adaptiveHLS: true` when starting a
 session. Check `features.adaptiveHLS.available` in the server capabilities
 to discover support. When the selected HLS path has `adaptive: true`, give
-its `url` directly to Media3's HLS media source or to AVPlayer. Leave native
-adaptive track selection enabled and do not pin an initial rendition or send
-a `switch` command in response to bandwidth changes. Explicit path switches
-remain available for manual quality choices. Eligible original files keep
-their direct-play primary. For an opted-in client, Ether also offers an
+its `url` directly to Media3's HLS media source or to AVPlayer. When Ether
+primes an encode, the path includes `initialRenditionId`, the matching entry's
+`id` in `qualities` after the path's quality limits apply. Use it as an
+opening hint and leave native adaptive track selection enabled. The field
+is optional and is omitted when the path has no matching primed encode.
+Explicit path switches remain available for manual quality choices. Let the
+player handle bandwidth changes within the master. Eligible original files
+keep their direct-play primary. For an opted-in client, Ether also offers an
 `adaptive-hls` path with `readiness: "on-demand"` and no URL until started by
 `switch`, `prepare-fallback`, `tracks`, or server handoff. An offered adaptive
 path keeps `adaptive: true` with `readiness: "on-demand"` and no URL while
 another path is selected, or carries `adaptiveUnavailable: {reason, message}`
-when decisions already prevent a switching set. Use `switch` with its `pathId`
-to switch to Automatic.
+when decisions already prevent a switching set. When the adaptive path itself
+is unavailable, Ether omits it from `paths` while another path is selected.
+A later availability check can restore it as an on-demand option. Use
+`switch` with the offered `pathId` to switch to Automatic.
 
 `features.adaptiveHLS.serverHandoff` advertises Ether's automatic handoff.
 The playback plan, including plans in SSE events, carries

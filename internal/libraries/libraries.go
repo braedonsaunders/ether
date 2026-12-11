@@ -23,6 +23,13 @@ import (
 func init() {
 	const metadataSource = `ALTER TABLE libraries ADD COLUMN metadata_source TEXT NOT NULL DEFAULT '';`
 	store.Register("libraries", 16, metadataSource)
+	store.Register("libraries", 17, `
+CREATE TABLE libraries_retired_identities (
+	id BIGINT PRIMARY KEY,
+	plugin_id TEXT NOT NULL,
+	kind_key TEXT NOT NULL
+);
+`)
 	store.RegisterDialect("libraries", 16, store.Postgres, metadataSource)
 	const mig13 = `
 ALTER TABLE libraries ADD COLUMN present_overrides TEXT NOT NULL DEFAULT '{}';

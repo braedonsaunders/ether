@@ -191,11 +191,7 @@ export default function Admins() {
       {tab === "roles" ? (
         <section className="space-y-3" aria-label={t("Roles")}>
           {state.roles.length === 0 ? (
-            <EmptyState
-              icon={<ShieldCheck />}
-              title={t("No roles yet")}
-              description={t("Make a role, then give it to the people who help run this server.")}
-            />
+            <EmptyState icon={<ShieldCheck />} title={t("No roles yet")} />
           ) : (
             <ul className="divide-y divide-border-subtle rounded-xl border border-border bg-surface">
               {state.roles.map((role) => (

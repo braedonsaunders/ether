@@ -30,6 +30,7 @@ type Command struct {
 	hardwareProbe              bool
 	hardwareBackend            string
 	hardwareRejectedParameters func() bool
+	hardwareWait               *time.Duration
 }
 
 // Process is a started long-running command (an ffmpeg HLS run).

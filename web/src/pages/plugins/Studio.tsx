@@ -558,7 +558,7 @@ function LiveWorkspace({
       setInstalling(null);
       invalidateRegistry();
       toast.success(t("{name} is installed", { name: r.plugin.Name }));
-      navigate(`/plugins/installed?plugin=${encodeURIComponent(r.plugin.ID)}`);
+      navigate(`/plugins/installed?plugin=${encodeURIComponent(r.plugin.ID)}&setupOffer=1`);
     } catch (e) {
       setInstallError(errorMessage(e));
     } finally {

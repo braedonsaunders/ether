@@ -574,10 +574,7 @@ export function ServerAddressPanel({
   );
 
   return (
-    <SettingsSection
-      title={t("Server address")}
-      description={t("Ether's main address for this console and shared-port apps.")}
-    >
+    <SettingsSection title={t("Server address")}>
       {resolvedError ? (
         <ErrorPanel error={resolvedError} onRetry={() => void reloadConfig()} />
       ) : !resolvedConfig ? (

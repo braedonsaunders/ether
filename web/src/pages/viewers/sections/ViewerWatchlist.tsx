@@ -113,9 +113,6 @@ export function ViewerWatchlist({ viewerId }: { viewerId: number }) {
   return (
     <Section
       title={t("Watchlist")}
-      description={t(
-        "Titles watched for this viewer. Each one shows on their Home once it can be streamed.",
-      )}
       actions={
         <>
           <Button
@@ -177,12 +174,7 @@ export function ViewerWatchlist({ viewerId }: { viewerId: number }) {
           <Spinner size={18} label={t("Loading watchlist")} />
         </div>
       ) : list.length === 0 ? (
-        <EmptyState
-          title={t("Nothing on the watchlist")}
-          description={t(
-            "Titles appear here after a sync of this viewer's Plex or Trakt watchlist.",
-          )}
-        />
+        <EmptyState title={t("Nothing on the watchlist")} />
       ) : (
         <ul className="divide-y divide-border" aria-label={t("Watched-for titles")}>
           {list.map((item) => {

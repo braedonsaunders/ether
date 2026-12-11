@@ -35,6 +35,9 @@ func (m *Manager) InvalidateTitleEverywhere(key core.RatingKey) int {
 func (m *Manager) applyTitleInvalidation(_ context.Context, hints []string, all bool) {
 	if all {
 		m.mu.Lock()
+		for _, entry := range m.warm {
+			entry.abort()
+		}
 		clear(m.warm)
 		m.mu.Unlock()
 		return

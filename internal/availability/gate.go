@@ -45,6 +45,7 @@ func init() {
 
 	store.RegisterAfter("availability_gate", "availability", "availability_hidden_intervals", "availability_coverage", "availability_checks_retention")
 	store.Register("availability_gate", 1, gateMigration)
+	store.Register("availability_episode_gate", 1, `CREATE TABLE availability_episode_gate (id INTEGER PRIMARY KEY, cutoff_ts BIGINT NOT NULL);`)
 	store.Register("availability_gate", 3, `
 CREATE INDEX availability_gate_title ON availability_gate(rating_key);
 UPDATE availability_title_checks
@@ -140,6 +141,29 @@ func (s *Service) openGate(ctx context.Context, policy string, key core.RatingKe
 		s.gateChanged()
 	}
 	return nil
+}
+
+// recordVerifiedRelease marks a remembered release observation verified and
+// opens availability_gate through the single shared rule for movies and episodes.
+func (s *Service) recordVerifiedRelease(ctx context.Context, f core.ReleaseFeed, t core.Title, r core.Release, policy, reason string, consoleVerified int, gatePolicy string) {
+	now := s.now()
+	if t.Adult || (!t.IsReleased(now) && t.Type != core.TypeEpisode) {
+		return
+	}
+	nowTS := now.Unix()
+	retry := now.Add(6 * time.Hour).Unix()
+	res, err := s.db.ExecContext(ctx, `UPDATE availability_releases SET state='verified',reason=?,verified_at=?,checked_id=?,
+ first_verified=CASE WHEN first_verified=0 THEN ? ELSE first_verified END,
+ policy=?,next_check=? WHERE id=? AND rating_key=? AND source_id=? AND generation=? AND NOT (state='unknown' AND revision>0)`,
+		reason, nowTS, r.ID, nowTS, policy, retry, r.ID, t.Key, f.ID, f.Generation)
+	if err != nil {
+		s.log.Debug("availability verified observation could not be saved", "error", err)
+		return
+	}
+	if n, _ := res.RowsAffected(); n > 0 {
+		_ = s.openGate(ctx, gatePolicy, t.Key, f.ID, nowTS)
+	}
+	s.publishConsoleEvidence(ctx, t.Key, r, f.ID, policy, consoleVerified)
 }
 
 func (s *Service) gateChanged() {
@@ -264,132 +288,8 @@ func (s *Service) gateKeys(ctx context.Context, filter string, filterArgs []any,
 	return out
 }
 
-// officialDatePassed reports whether t's official release date has passed at
-// now: digital/physical home release date for movies, air date for episodes.
-func (s *Service) officialDatePassed(ctx context.Context, t core.Title, now time.Time) bool {
-	if t.Adult || !t.IsReleased(now) {
-		return false
-	}
-	switch t.Type {
-	case core.TypeEpisode:
-		return !t.Released.IsZero() && !t.Released.After(now)
-	case core.TypeMovie:
-		if !t.HomeReleased.IsZero() {
-			return !t.HomeReleased.After(now)
-		}
-		if t.HomeReleaseChecked {
-			return false
-		}
-		if h, ok := s.d.Catalog.(interface {
-			HomeReleases(context.Context, []core.RatingKey) (map[core.RatingKey]time.Time, error)
-		}); ok {
-			if got, err := h.HomeReleases(ctx, []core.RatingKey{t.Key}); err == nil {
-				at := got[t.Key]
-				return !at.IsZero() && !at.After(now)
-			}
-		}
-		return false
-	default:
-		return false
-	}
-}
-
-func (s *Service) officialDatesPassed(ctx context.Context, titles map[core.RatingKey]*core.Title, now time.Time) map[core.RatingKey]bool {
-	out := map[core.RatingKey]bool{}
-	var lookup []core.RatingKey
-	for k, t := range titles {
-		if t == nil || t.Adult || !t.IsReleased(now) {
-			continue
-		}
-		switch t.Type {
-		case core.TypeEpisode:
-			if !t.Released.IsZero() && !t.Released.After(now) {
-				out[k] = true
-			}
-		case core.TypeMovie:
-			if !t.HomeReleased.IsZero() {
-				if !t.HomeReleased.After(now) {
-					out[k] = true
-				}
-			} else if !t.HomeReleaseChecked {
-				lookup = append(lookup, k)
-			}
-		}
-	}
-	if len(lookup) > 0 {
-		if h, ok := s.d.Catalog.(interface {
-			HomeReleases(context.Context, []core.RatingKey) (map[core.RatingKey]time.Time, error)
-		}); ok {
-			if got, err := h.HomeReleases(ctx, lookup); err == nil {
-				for _, k := range lookup {
-					if at := got[k]; !at.IsZero() && !at.After(now) {
-						out[k] = true
-					}
-				}
-			}
-		}
-	}
-	return out
-}
-
-// maybeOpenGateFromRelease evaluates a newly recorded release and opens
-// availability_gate for a requested playable-mode movie search or a match after
-// the official release date, subject to source and quality checks.
-func (s *Service) maybeOpenGateFromRelease(ctx context.Context, f core.ReleaseFeed, t core.Title, r core.Release, now time.Time, requested bool) error {
-	if !s.hasGateTable || t.Adult || !t.IsReleased(now) {
-		return nil
-	}
-	input := s.discoverySnapshot()
-	if f.ID != "probe" {
-		matched := false
-		for _, src := range input.feeds {
-			if src.ID == f.ID && src.Generation == f.Generation {
-				if r.Protocol == "" {
-					r.Protocol = src.Protocol
-				}
-				matched = true
-				break
-			}
-		}
-		if !matched {
-			return nil
-		}
-	}
-	if !input.usable(r.Protocol) {
-		return nil
-	}
-	if s.isGateOpen(ctx, input.gatePolicy, t.Key) {
-		return nil
-	}
-	requestedMovie := requested && t.Type == core.TypeMovie && input.availability.ModeFor(hiddenMovies) == config.ModePlayable
-	if !requestedMovie && !s.officialDatePassed(ctx, t, now) {
-		return nil
-	}
-	var firstSeen, revision int64
-	var state string
-	if err := s.db.QueryRowContext(ctx, `SELECT first_seen,state,revision FROM availability_releases
- WHERE id=? AND rating_key=? AND source_id=? AND generation=?`, r.ID, t.Key, f.ID, f.Generation).Scan(&firstSeen, &state, &revision); err != nil {
-		return err
-	}
-	if state == "unavailable" || (state == "unknown" && revision > 0) {
-		return nil
-	}
-	if since, blocked := s.unavailableSince(ctx, []core.RatingKey{t.Key})[t.Key]; blocked && firstSeen <= since.Unix() {
-		return nil
-	}
-	cand := r
-	if cand.Info.Title == "" && cand.Name != "" {
-		cand.Info = releaseparse.Parse(cand.Name)
-	}
-	verdicts := s.judge(offRequest(ctx), []feedPair{{t: &t, r: cand}}, true)
-	if len(verdicts) == 1 && verdicts[0] {
-		return s.openGate(ctx, input.gatePolicy, t.Key, f.ID, now.Unix())
-	}
-	return nil
-}
-
-// reopenRetainedGates rechecks retained evidence only for titles being used
-// or checked. Listing pages and their counts read the published gates in SQL.
+// reopenRetainedGates rechecks retained verified evidence only for titles
+// being used or checked. Listing pages and their counts read published gates in SQL.
 func (s *Service) reopenRetainedGates(ctx context.Context, titles map[core.RatingKey]*core.Title, feeds map[string]core.ReleaseFeed, input discoverySnapshot, acceptable map[core.RatingKey]bool) error {
 	if len(titles) == 0 {
 		return nil
@@ -402,41 +302,33 @@ func (s *Service) reopenRetainedGates(ctx context.Context, titles map[core.Ratin
 		keys = append(keys, k)
 	}
 	slices.Sort(keys)
-	type observation struct {
-		title     *core.Title
-		release   core.Release
-		source    string
-		firstSeen int64
-		verified  bool
-	}
-	var observations []observation
+	var pairs []feedPair
+	var sources []string
 	for batch := range store.Chunks(keys, 500) {
 		args := make([]any, 0, len(batch)+1)
 		args = append(args, input.retentionCutoff().Unix())
 		for _, k := range batch {
 			args = append(args, int64(k))
 		}
-		rows, err := s.db.QueryContext(ctx, `SELECT rating_key,source_id,generation,payload,state,first_seen
- FROM availability_releases WHERE last_seen>=? AND state<>'unavailable' AND NOT (state='unknown' AND revision>0)
+		rows, err := s.db.QueryContext(ctx, `SELECT rating_key,source_id,generation,payload
+ FROM availability_releases WHERE last_seen>=? AND state='verified'
  AND rating_key IN (`+store.Placeholders(len(batch))+`)`, args...)
 		if err != nil {
 			return err
 		}
 		for rows.Next() {
 			var k core.RatingKey
-			var source, generation, payload, state string
-			var firstSeen int64
-			if err := rows.Scan(&k, &source, &generation, &payload, &state, &firstSeen); err != nil {
+			var source, generation, payload string
+			if err := rows.Scan(&k, &source, &generation, &payload); err != nil {
 				rows.Close()
 				return err
 			}
 			t := titles[k]
-			verified := state == "verified"
-			if t.Adult || (!t.IsReleased(input.now) && !(verified && t.Type == core.TypeEpisode)) {
+			if t == nil || t.Adult || (!t.IsReleased(input.now) && t.Type != core.TypeEpisode) {
 				continue
 			}
 			feed := feeds[source]
-			if source != "probe" && (feed.ID == "" || feed.Generation != generation || !input.usable(feed.Protocol)) {
+			if source != "probe" && (feed.ID == "" || feed.Generation != generation) {
 				continue
 			}
 			r, err := s.decode(payload)
@@ -449,7 +341,11 @@ func (s *Service) reopenRetainedGates(ctx context.Context, titles map[core.Ratin
 			if !input.usable(r.Protocol) {
 				continue
 			}
-			observations = append(observations, observation{t, r, source, firstSeen, verified})
+			if r.Info.Title == "" && r.Name != "" {
+				r.Info = releaseparse.Parse(r.Name)
+			}
+			pairs = append(pairs, feedPair{t: t, r: r})
+			sources = append(sources, source)
 		}
 		err = rows.Err()
 		rows.Close()
@@ -457,34 +353,8 @@ func (s *Service) reopenRetainedGates(ctx context.Context, titles map[core.Ratin
 			return err
 		}
 	}
-	if len(observations) == 0 {
+	if len(pairs) == 0 {
 		return nil
-	}
-
-	unverified := make(map[core.RatingKey]*core.Title)
-	for _, o := range observations {
-		if !o.verified {
-			unverified[o.title.Key] = o.title
-		}
-	}
-	passed := s.officialDatesPassed(ctx, unverified, input.now)
-	unavailable := s.unavailableSince(ctx, slices.Collect(maps.Keys(unverified)))
-	var pairs []feedPair
-	var sources []string
-	for _, o := range observations {
-		key := o.title.Key
-		if !o.verified {
-			since, blocked := unavailable[key]
-			if !passed[key] || (blocked && o.firstSeen <= since.Unix()) {
-				continue
-			}
-		}
-		r := o.release
-		if r.Info.Title == "" && r.Name != "" {
-			r.Info = releaseparse.Parse(r.Name)
-		}
-		pairs = append(pairs, feedPair{t: o.title, r: r})
-		sources = append(sources, o.source)
 	}
 
 	var openings []gateOpening
@@ -504,11 +374,11 @@ func (s *Service) reopenRetainedGates(ctx context.Context, titles map[core.Ratin
 	if err := s.recordPlayableEpisodes(ctx, openKeys, input.now); err != nil {
 		return err
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, finish, err := store.BeginJoinedTx(ctx, s.db)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer finish()
 	added, err := insertGateBatch(ctx, tx, input.gatePolicy, openings, input.now.Unix())
 	if err != nil {
 		return err
@@ -525,30 +395,9 @@ func (s *Service) reopenRetainedGates(ctx context.Context, titles map[core.Ratin
 	return nil
 }
 
-func (s *Service) unavailableSince(ctx context.Context, keys []core.RatingKey) map[core.RatingKey]time.Time {
-	if len(keys) == 0 {
-		return nil
-	}
-	if current, _ := ctx.Value(currentPolicyKey{}).(bool); current {
-		if source, ok := s.d.Validator.(interface {
-			KnownUnavailableSinceCurrent(context.Context, []core.RatingKey) map[core.RatingKey]time.Time
-		}); ok {
-			return source.KnownUnavailableSinceCurrent(ctx, keys)
-		}
-	}
-	if source, ok := s.d.Validator.(interface {
-		KnownUnavailableSince(context.Context, []core.RatingKey) map[core.RatingKey]time.Time
-	}); ok {
-		return source.KnownUnavailableSince(ctx, keys)
-	}
-	return nil
-}
-
 type storedObsState struct {
-	gen       string
-	state     string
-	firstSeen int64
-	revision  int64
+	gen   string
+	state string
 }
 
 func (s *Service) storedObservationStates(ctx context.Context, titles map[core.RatingKey]*core.Title) map[string]storedObsState {
@@ -559,15 +408,15 @@ func (s *Service) storedObservationStates(ctx context.Context, titles map[core.R
 	out := map[string]storedObsState{}
 	for start := 0; start < len(keys); start += 500 {
 		batch := keys[start:min(start+500, len(keys))]
-		rows, err := s.db.QueryContext(ctx, `SELECT id,rating_key,source_id,generation,state,first_seen,revision FROM availability_releases WHERE rating_key IN (`+store.Placeholders(len(batch))+`)`, batch...)
+		rows, err := s.db.QueryContext(ctx, `SELECT id,rating_key,source_id,generation,state FROM availability_releases WHERE rating_key IN (`+store.Placeholders(len(batch))+`)`, batch...)
 		if err != nil {
 			continue
 		}
 		for rows.Next() {
 			var id, src, gen, state string
-			var key, firstSeen, rev int64
-			if rows.Scan(&id, &key, &src, &gen, &state, &firstSeen, &rev) == nil {
-				out[observationKey(id, core.RatingKey(key), src)] = storedObsState{gen: gen, state: state, firstSeen: firstSeen, revision: rev}
+			var key int64
+			if rows.Scan(&id, &key, &src, &gen, &state) == nil {
+				out[observationKey(id, core.RatingKey(key), src)] = storedObsState{gen: gen, state: state}
 			}
 		}
 		rows.Close()
@@ -576,10 +425,9 @@ func (s *Service) storedObservationStates(ctx context.Context, titles map[core.R
 }
 
 // matchRetainedAndOpenGate matches retained availability_feed_items against
-// ungated titles. Post-official-date matches open availability_gate immediately;
-// pre-official-date matches only queue availability_releases for background
-// verification without opening the gate. Repeat reads with unchanged feed
-// generations perform zero database writes.
+// ungated titles and queues newly matched observations in availability_releases
+// for background verification without opening the gate on unverified listings.
+// Repeat reads with unchanged feed generations perform zero database writes.
 func (s *Service) matchRetainedAndOpenGate(ctx context.Context, titles map[core.RatingKey]*core.Title, feeds map[string]core.ReleaseFeed, input discoverySnapshot, acceptable map[core.RatingKey]bool) {
 	if len(titles) == 0 {
 		return
@@ -645,11 +493,14 @@ func (s *Service) matchRetainedAndOpenGate(ctx context.Context, titles map[core.
 	var pairs []feedPair
 	for _, p := range work {
 		f, ok := feeds[p.source]
-		if !ok || f.Generation != p.gen || !input.usable(f.Protocol) {
+		if !ok || f.Generation != p.gen {
 			continue
 		}
 		r, err := s.decode(p.raw)
 		if err != nil {
+			continue
+		}
+		if !input.usable(cmp.Or(r.Protocol, f.Protocol)) {
 			continue
 		}
 		r.Info = releaseparse.Parse(r.Name)
@@ -686,12 +537,6 @@ func (s *Service) matchRetainedAndOpenGate(ctx context.Context, titles map[core.
 	}
 
 	stored := s.storedObservationStates(ctx, titles)
-	passed := s.officialDatesPassed(ctx, titles, input.now)
-	var keyList []core.RatingKey
-	for k := range titles {
-		keyList = append(keyList, k)
-	}
-	unavailable := s.unavailableSince(ctx, keyList)
 
 	var toInsert []observed
 	var toOpen []gateOpening
@@ -702,25 +547,10 @@ func (s *Service) matchRetainedAndOpenGate(ctx context.Context, titles map[core.
 		sameGen := hasStored && st.gen == o.feed.Generation
 		if !sameGen {
 			toInsert = append(toInsert, o)
-		}
-		firstSeen := o.p.seen
-		invalidated := false
-		isVerified := false
-		if sameGen {
-			firstSeen = st.firstSeen
-			invalidated = st.state == "unavailable" || (st.state == "unknown" && st.revision > 0)
-			isVerified = st.state == "verified"
-		}
-		if invalidated {
 			continue
 		}
-		if !isVerified {
-			if !passed[o.t.Key] {
-				continue
-			}
-			if since, has := unavailable[o.t.Key]; has && firstSeen <= since.Unix() {
-				continue
-			}
+		if st.state != "verified" || o.t.Adult || (!o.t.IsReleased(input.now) && o.t.Type != core.TypeEpisode) {
+			continue
 		}
 		acceptable[o.t.Key] = true
 		if s.hasGateTable && input.gatePolicy != "" && !openedSet[o.t.Key] {
@@ -741,11 +571,11 @@ func (s *Service) matchRetainedAndOpenGate(ctx context.Context, titles map[core.
 	if len(toInsert) == 0 && len(toOpen) == 0 {
 		return
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, finish, err := store.BeginJoinedTx(ctx, s.db)
 	if err != nil {
 		return
 	}
-	defer tx.Rollback()
+	defer finish()
 	if len(toInsert) > 0 {
 		dedup := make([]observed, 0, len(toInsert))
 		pos := make(map[string]int, len(toInsert))
@@ -796,6 +626,12 @@ func (s *Service) matchRetainedAndOpenGate(ctx context.Context, titles map[core.
 	if err := tx.Commit(); err != nil {
 		return
 	}
+	if len(toInsert) > 0 {
+		select {
+		case s.wake <- struct{}{}:
+		default:
+		}
+	}
 	if gateAdded > 0 {
 		s.gateRev.Add(1)
 		if c, ok := s.d.Catalog.(interface{ ConsoleGateChanged() }); ok {
@@ -841,13 +677,22 @@ func (s *Service) seedDueChecks(ctx context.Context, cfg config.Availability) er
 	}
 
 	nowTS := now.Unix()
+	searchOnly := len(s.d.Feeds.FeedSources()) == 0
 	movieWindow := time.Duration(cfg.EffectiveMovieEvidenceDays()) * 24 * time.Hour
 	var movieSince, epSince time.Time
 	if moviePlayable {
 		movieSince = now.Add(-movieWindow)
 	}
 	if showPlayable {
-		epSince = now.Add(-episodeEvidence)
+		epSince = s.episodeGateCutoff
+		if !searchOnly {
+			// Feeds supply late uploads. Only seed targeted first looks
+			// for recent and upcoming episodes on these installations.
+			recent := now.Add(-48 * time.Hour)
+			if recent.After(epSince) {
+				epSince = recent
+			}
+		}
 	}
 
 	var candidates []core.Title
@@ -969,10 +814,6 @@ func (s *Service) seedDueChecks(ctx context.Context, cfg config.Availability) er
 			}
 			air := cmp.Or(t.EpisodeAirDate, t.Released)
 			anchorTS = air.Unix()
-			windowEndTS = air.Add(episodeEvidence).Unix()
-			if windowEndTS <= nowTS {
-				continue
-			}
 			if watch[t.Key] || watch[t.ShowKey] {
 				basePrio += 1000
 			}
@@ -984,6 +825,11 @@ func (s *Service) seedDueChecks(ctx context.Context, cfg config.Availability) er
 		}
 
 		ex, seen := existing[t.Key]
+		// Checks from the former first-day gate must get one new first
+		// look on installs that cannot discover late releases from feeds.
+		if t.Type == core.TypeEpisode && ex.state != "found" && ex.windowEnd > 0 && searchOnly {
+			ex.checked, ex.next = 0, 0
+		}
 		if ex.state == "found" || (ex.checked > 0 && ex.state != "retry") {
 			continue
 		}
@@ -991,12 +837,14 @@ func (s *Service) seedDueChecks(ctx context.Context, cfg config.Availability) er
 		wantPrio := basePrio
 		if ex.checked == 0 {
 			wantPrio += firstLookPriorityBoost
+		} else if t.Type == core.TypeEpisode && ex.state == "retry" && ex.windowEnd == 0 {
+			wantPrio = ex.priority
 		}
 		nextAt, state := ex.next, ex.state
 		if !seen || (ex.checked == 0 && (ex.anchor != anchorTS || nextAt == 0)) {
 			nextAt = firstAt
 		}
-		if nextAt >= windowEndTS {
+		if windowEndTS > 0 && nextAt >= windowEndTS {
 			nextAt = 0
 		}
 
@@ -1019,11 +867,11 @@ func (s *Service) seedDueChecks(ctx context.Context, cfg config.Availability) er
 			pos[u.key] = len(dedup)
 			dedup = append(dedup, u)
 		}
-		tx, err := s.db.BeginTx(ctx, nil)
+		tx, finish, err := store.BeginJoinedTx(ctx, s.db)
 		if err != nil {
 			return err
 		}
-		defer tx.Rollback()
+		defer finish()
 		const batch = 500
 		for chunk := range store.Chunks(dedup, batch) {
 			var sb strings.Builder

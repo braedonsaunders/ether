@@ -10,6 +10,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/newznab"
 	"github.com/braedonsaunders/ether/internal/plugins/adapters"
+	"github.com/braedonsaunders/ether/internal/releaseparse"
 )
 
 // surfaceKindStreams stamps the frontend's live-app surface onto every
@@ -57,11 +58,55 @@ func (s surfaceKindStreams) RefsForKeys(ctx context.Context, viewer *core.Viewer
 }
 
 // pluginKindVersions lists the playable version menu of a plugin kind item
-// (Auto slot + remaining /resolve sources). It is the broker's KindVersions
-// dep and the plugin branch of the Vela/Plex version surfaces; it reuses the
-// KindResolver candidate cache so a warm list never re-runs the plugin.
+// or personal local-file item (Auto slot + concrete sources). It is the
+// broker's KindVersions dep and the kind branch of the Vela/Plex version
+// surfaces; for plugin items it reuses the KindResolver candidate cache so a
+// warm list never re-runs the plugin.
 func (a *App) pluginKindVersions(ctx context.Context, viewer *core.Viewer, key core.RatingKey) ([]core.ReleaseVariant, error) {
-	if a.pluginsRT == nil || a.pluginsRT.kindResolver == nil || viewer == nil || !key.IsPluginKey() {
+	if a == nil || viewer == nil {
+		return nil, core.ErrNotFound
+	}
+	if fileID, ok := key.LocalFileID(); ok && a.spikeLibrary == nil {
+		_, item, file, err := a.personalPlayableTitle(ctx, viewer, key, false)
+		if err != nil {
+			return nil, err
+		}
+		svc := a.localMediaService()
+		if svc == nil {
+			return nil, core.ErrNotFound
+		}
+		rel := svc.PersonalRelease(ctx, item, file.Probe)
+		storedMedia, hasProbe, _ := svc.MediaInfoOf(ctx, fileID)
+		if hasProbe {
+			if rel.Size > storedMedia.Size {
+				storedMedia.Size = rel.Size
+				storedMedia.FileSize = rel.Size
+			}
+			a.attachLocalReleaseSidecars(ctx, &core.Resolution{Release: rel}, &storedMedia)
+		}
+		label := releaseparse.VersionLabelFromMedia(rel, storedMedia)
+		if label == "" {
+			label = rel.Name
+		}
+		return []core.ReleaseVariant{
+			{
+				ID:           core.KindAutoVersionID,
+				Auto:         true,
+				Label:        "Automatic",
+				Release:      rel,
+				Info:         storedMedia,
+				Availability: core.VersionInstant,
+			},
+			{
+				ID:           rel.ID,
+				Label:        label,
+				Release:      rel,
+				Info:         storedMedia,
+				Availability: core.VersionInstant,
+			},
+		}, nil
+	}
+	if a.pluginsRT == nil || a.pluginsRT.kindResolver == nil || !key.IsPluginKey() {
 		return nil, core.ErrNotFound
 	}
 	return a.pluginsRT.kindResolver.KindVersions(ctx, viewer, key, kindAccept, true)
@@ -73,19 +118,83 @@ func (a *App) pluginKindVersions(ctx context.Context, viewer *core.Viewer, key c
 var kindAccept = []string{"range", "download", "container", "release"}
 
 // kindSourceFunc is the broker's KindSource dep: it authorizes and projects a
-// plugin kind item and hands back an opener for its bytes (spec §15.1). Both
-// projection and open enforce the viewer's library access, per-app library
-// presentation, rating, and safety policy.
+// plugin kind item or personal local-file item and hands back an opener for its
+// bytes (spec §15.1). Both projection and open enforce the viewer's library
+// access, per-app library presentation, rating, and safety policy.
 func (a *App) kindSourceFunc() func(context.Context, *core.Viewer, core.RatingKey) (*core.KindInput, error) {
-	if a.pluginsRT == nil || a.pluginsRT.kindCatalog == nil || a.pluginsRT.kindResolver == nil {
+	if a == nil {
 		return nil
 	}
-	catalog := a.pluginsRT.kindCatalog
-	resolver := a.pluginsRT.kindResolver
+	hasPlugins := a.pluginsRT != nil && a.pluginsRT.kindCatalog != nil && a.pluginsRT.kindResolver != nil
+	hasPersonal := a.spikeLibrary == nil
+	if !hasPlugins && !hasPersonal {
+		return nil
+	}
 	return func(ctx context.Context, viewer *core.Viewer, key core.RatingKey) (*core.KindInput, error) {
-		if viewer == nil || !key.IsPluginKey() {
+		if viewer == nil {
 			return nil, core.ErrNotFound
 		}
+		if fileID, ok := key.LocalFileID(); ok && hasPersonal {
+			title, item, file, err := a.personalPlayableTitle(ctx, viewer, key, false)
+			if err != nil || title == nil {
+				return nil, core.ErrNotFound
+			}
+			svc := a.localMediaService()
+			if svc == nil {
+				return nil, core.ErrNotFound
+			}
+			rel := svc.PersonalRelease(ctx, item, file.Probe)
+			var storedPtr *core.MediaInfo
+			if storedMedia, hasProbe, merr := svc.MediaInfoOf(ctx, fileID); merr == nil && hasProbe && storedMedia.HasPlayableMedia() {
+				if rel.Size > storedMedia.Size {
+					storedMedia.Size = rel.Size
+					storedMedia.FileSize = rel.Size
+				}
+				a.attachLocalReleaseSidecars(ctx, &core.Resolution{Release: rel}, &storedMedia)
+				storedPtr = &storedMedia
+			}
+			liveApp := core.LiveApp(ctx)
+			titleCopy := *title
+			in := &core.KindInput{
+				Title:       &titleCopy,
+				SourceID:    key.String(),
+				StoredMedia: storedPtr,
+			}
+			in.OpenCandidate = func(octx context.Context, exclude []string) (core.MediaSource, core.Release, error) {
+				if liveApp != "" && core.LiveApp(octx) == "" {
+					octx = core.WithLiveApp(octx, liveApp)
+				}
+				if _, _, _, err := a.personalPlayableTitle(octx, viewer, key, false); err != nil {
+					return nil, core.Release{}, err
+				}
+				if slices.Contains(exclude, rel.ID) {
+					return nil, core.Release{}, core.ErrNotAvailable
+				}
+				if in.PreferSourceID != "" && in.PreferSourceID != core.KindAutoVersionID && in.PreferSourceID != rel.ID {
+					if in.Exact {
+						return nil, core.Release{}, core.ErrVersionUnavailable
+					}
+				}
+				src, err := svc.OpenSource(core.WithCatalogViewer(octx, viewer), fileID, rel.ID)
+				if err != nil {
+					return nil, core.Release{}, err
+				}
+				if runner := a.localRunner(); runner != nil {
+					runner.NotifyPlayed(fileID)
+				}
+				return src, rel, nil
+			}
+			in.Open = func(octx context.Context) (core.MediaSource, error) {
+				ms, _, err := in.OpenCandidate(octx, nil)
+				return ms, err
+			}
+			return in, nil
+		}
+		if !hasPlugins || !key.IsPluginKey() {
+			return nil, core.ErrNotFound
+		}
+		catalog := a.pluginsRT.kindCatalog
+		resolver := a.pluginsRT.kindResolver
 		authorized, err := a.pluginPlayableTitle(ctx, catalog, viewer, key)
 		if err != nil || authorized == nil {
 			return nil, core.ErrNotFound

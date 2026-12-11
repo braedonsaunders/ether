@@ -49,6 +49,8 @@ type MediaDeps struct {
 	PrepareTicket func(ctx context.Context, viewer *core.Viewer, grant StreamGrant, token string, accept []string) (http.Handler, error)
 	// TrackWait adds an active preparation wait to plugin diagnostics.
 	TrackWait func(pluginID string, budget time.Duration, cancel context.CancelFunc) func()
+	// ReportOpenFailure records terminal raw playback failures outside shared sessions.
+	ReportOpenFailure func(context.Context, *core.Viewer, StreamGrant, error)
 	// Log records refusals and stream read failures (optional).
 	Log *slog.Logger
 }
@@ -184,6 +186,12 @@ func (h *MediaHandler) serveGrant(w http.ResponseWriter, r *http.Request, grant 
 		return
 	}
 	if err != nil || media == nil {
+		if r.Method == http.MethodGet && grant.Wait == 0 && h.deps.ReportOpenFailure != nil {
+			if err == nil {
+				err = core.ErrNotAvailable
+			}
+			h.deps.ReportOpenFailure(r.Context(), viewer, grant, err)
+		}
 		h.refuseOpen(w, r, err, grant.ItemID)
 		return
 	}
@@ -200,7 +208,7 @@ func (h *MediaHandler) refuseOpen(w http.ResponseWriter, r *http.Request, err er
 	} else if errors.Is(err, plugins.ErrBusy) {
 		w.Header().Set("Retry-After", "5")
 	}
-	status, code, message := openFailure(err)
+	status, code, message := openFailure(err, r.Header.Get("Accept-Language"))
 	h.refuse(w, status, code, message, err, item)
 }
 
@@ -226,13 +234,13 @@ func (h *MediaHandler) refuse(w http.ResponseWriter, status int, code, message s
 }
 
 // openFailure classifies why an authorized item could not be opened.
-func openFailure(err error) (int, string, string) {
-	if code, status, message := frontend.PlaybackSourceProblem(err); code == "usenet_stream_limit" {
+func openFailure(err error, languages ...string) (int, string, string) {
+	if code, status, message := frontend.PlaybackSourceProblem(err, languages...); message != "" {
 		return status, code, message
 	}
 	switch {
 	case errors.Is(err, core.ErrStreamLimit):
-		return http.StatusTooManyRequests, "stream_limit", "The viewer has reached their simultaneous stream limit."
+		return http.StatusTooManyRequests, "stream_limit", frontend.PlaybackUnavailableMessage(languages...)
 	case errors.Is(err, core.ErrJobsBusy):
 		return http.StatusServiceUnavailable, "jobs_busy", core.JobsBusyMessage(err)
 	case err == nil, errors.Is(err, core.ErrNotAvailable):

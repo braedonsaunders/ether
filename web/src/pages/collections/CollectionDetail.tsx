@@ -1,3 +1,4 @@
+import { useCollectionLibraries } from "./ContentScope";
 import {
   collectionPreviewError,
   collectionStatus,
@@ -23,12 +24,18 @@ import {
   LayoutList,
   SearchX,
 } from "lucide-react";
-import type { ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 import { Artwork } from "../../components/Artwork";
 import { ErrorPanel, PosterSkeletons } from "../../components/feedback";
+import { CollectionItemDrawer } from "./CollectionItemDrawer";
 import { PosterGrid } from "../../components/Poster";
 import { api } from "../../lib/api";
-import type { CollectionSort, CollectionSpec, CollectionTemplate } from "../../lib/contract";
+import type {
+  CollectionSort,
+  CollectionSpec,
+  CollectionTemplate,
+  TitleCard,
+} from "../../lib/contract";
 import { localized, t, tn } from "../../i18n";
 import { relativeTime } from "../../lib/format";
 import { useAsync } from "../../lib/hooks";
@@ -70,6 +77,7 @@ export function CollectionDetail({
   template?: CollectionTemplate;
   actions: ReactNode;
 }) {
+  const [selectedItem, setSelectedItem] = useState<TitleCard | null>(null);
   const sourceKinds = useRegistry("collectionSource");
   const savedId =
     !template &&
@@ -146,12 +154,18 @@ export function CollectionDetail({
     : spec.rotate.every === "weekly"
       ? tn(spec.rotate.size, "Rotates {count} title weekly", "Rotates {count} titles weekly")
       : tn(spec.rotate.size, "Rotates {count} title daily", "Rotates {count} titles daily");
+  const kindLabel = useCollectionLibraries().find(
+    (library) => library.mediaType === spec.mediaType,
+  )?.label;
+  const selectedKinds = spec.contentScope?.some(
+    (scope) => scope.startsWith("plugin:") || scope === "all",
+  );
   const catalogSource =
     spec.mediaType === "movie"
       ? t("Movies")
       : spec.mediaType === "show"
         ? t("TV shows")
-        : t("Everything in your catalogue");
+        : kindLabel || t("Everything in your catalogue");
   const rules = (
     <details
       open={template ? true : undefined}
@@ -314,8 +328,10 @@ export function CollectionDetail({
                   {spec.mediaType === "show"
                     ? t("TV shows")
                     : spec.mediaType === "mixed"
-                      ? t("Movies & TV shows")
-                      : t("Movies")}
+                      ? selectedKinds
+                        ? t("Mixed content")
+                        : t("Movies & TV shows")
+                      : kindLabel || t("Movies")}
                 </span>
               )}
               {(() => {
@@ -377,12 +393,7 @@ export function CollectionDetail({
                 ? usedOnSummary(usage.data, undefined, usage.pickedOn)
                 : automaticUse
             }
-            detail={
-              template
-                ? t("Add it to a page once it's saved")
-                : ((usage.data?.length ? automaticUse : undefined) ??
-                  t("Rows are placed in Home Screens"))
-            }
+            detail={!template && usage.data?.length ? automaticUse : undefined}
           />
           <Readout
             icon={<Layers size={13} />}
@@ -454,6 +465,7 @@ export function CollectionDetail({
             <>
               <PosterGrid
                 items={items}
+                onSelect={template ? undefined : setSelectedItem}
                 itemClassName={({ key }) => (removals.has(key) ? "opacity-60" : undefined)}
                 caption={(item) => {
                   const scores = previewScores(item, spec);
@@ -505,6 +517,14 @@ export function CollectionDetail({
         </section>
         {template ? null : rules}
       </div>
+      {selectedItem ? (
+        <CollectionItemDrawer
+          key={selectedItem.key}
+          item={selectedItem}
+          onClose={() => setSelectedItem(null)}
+          onLibraryChange={reload}
+        />
+      ) : null}
     </div>
   );
 }

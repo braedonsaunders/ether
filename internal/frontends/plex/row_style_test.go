@@ -45,7 +45,7 @@ func TestOwnerRowStyleAndHideWatchedReachPlexHubs(t *testing.T) {
 		}},
 		{HubIdentifier: "row.lead", Style: "shelf", Size: 2, Metadata: []model.Metadata{watched, art("2")}},
 	}
-	got := heroReadyHomeHubs(stableHomeHubs(nil, f.srv.finalizeHomeRows(context.Background(), &Request{User: &ownerUser}, core.HubContext{Now: fixedNow}, "home", rows)))
+	got := heroReadyHomeHubs(nil, stableHomeHubs(nil, f.srv.finalizeHomeRows(context.Background(), &Request{User: &ownerUser}, core.HubContext{Now: fixedNow}, "home", rows)))
 	byID := map[string]model.Hub{}
 	order := []string{}
 	for _, h := range got {

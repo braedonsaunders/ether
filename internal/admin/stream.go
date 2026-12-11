@@ -33,6 +33,9 @@ const (
 	StreamFlowsChanged = "flows.changed"
 	// StreamFlowRun announces flow run lifecycle and step progress updates.
 	StreamFlowRun = "flows.run"
+	// StreamProblemsChanged says a problem opened, changed or resolved. It
+	// carries no data: the console refetches the list and the summary.
+	StreamProblemsChanged = "problems.changed"
 )
 
 // KnownStreamType reports whether typ is a console event type.
@@ -48,7 +51,8 @@ func KnownStreamType(typ string) bool {
 		StreamLiveTVChanged,
 		StreamSessions,
 		StreamFlowsChanged,
-		StreamFlowRun:
+		StreamFlowRun,
+		StreamProblemsChanged:
 		return true
 	}
 	return false

@@ -35,7 +35,7 @@ func SelectCinemaTrailers(feature core.RatingKey, candidates []CinemaCandidate, 
 		}
 		checked++
 		for _, clip := range candidate.Extras {
-			if clip.Key == 0 || (clip.Kind != "trailer" && clip.Kind != "teaser") {
+			if clip.Key == 0 || clip.ParentKey == feature || (clip.Kind != "trailer" && clip.Kind != "teaser") {
 				continue
 			}
 			out = append(out, clip)

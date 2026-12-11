@@ -56,6 +56,7 @@ var messages = [...]extend.Text{
 	extend.T("More from {name}"),
 	extend.T("More with {name}"),
 	extend.T("Music"),
+	extend.T("Music Videos"),
 	extend.T("Mystery"),
 	extend.T("New & Noteworthy"),
 	extend.T("New Seasons of Your Shows"),

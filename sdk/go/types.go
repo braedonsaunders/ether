@@ -40,6 +40,7 @@ const (
 	CapMatcher         Capability = "matcher"
 	CapPosterBadges    Capability = "poster_badges"
 	CapLiveEvents      Capability = "live_events"
+	CapMetadata        Capability = "metadata"
 	// CapDebridCacheHints answers POST /ether/debrid/hints.
 	CapDebridCacheHints Capability = "debrid_cache_hints"
 	// CapDebridCacheHintsSearch answers POST /ether/debrid/hints when a
@@ -216,6 +217,13 @@ type SettingField struct {
 	Min         *float64       `json:"min,omitempty"`
 	Max         *float64       `json:"max,omitempty"`
 	Placeholder string         `json:"placeholder,omitempty"`
+	// Lines is a textarea's visible height; Code makes it monospaced.
+	Lines int  `json:"lines,omitempty"`
+	Code  bool `json:"code,omitempty"`
+	// Columns are the fields of each row of a rows field, whose value is
+	// a list of objects keyed by column.
+	Columns  []SettingField `json:"columns,omitempty"`
+	AddLabel string         `json:"addLabel,omitempty"`
 }
 
 // FieldOption is one selectable option for a select or multiSelect field.
@@ -231,6 +239,7 @@ type Contributes struct {
 	Channels         *ChannelsMeta         `json:"channels,omitempty"`
 	Subtitles        *SubtitlesMeta        `json:"subtitles,omitempty"`
 	Markers          *MarkersMeta          `json:"markers,omitempty"`
+	Metadata         *MetadataMeta         `json:"metadata,omitempty"`
 	Notification     *NotificationMeta     `json:"notification,omitempty"`
 	Events           *EventsMeta           `json:"events,omitempty"`
 	FlowActions      []FlowActionMeta      `json:"flowActions,omitempty"`
@@ -239,6 +248,7 @@ type Contributes struct {
 	RankingSteps     []RankingStepMeta     `json:"rankingSteps,omitempty"`
 	RuleConditions   []RuleConditionMeta   `json:"ruleConditions,omitempty"`
 	PosterBadges     []PosterBadgeSetMeta  `json:"posterBadges,omitempty"`
+	Seasons          *SeasonsMeta          `json:"seasons,omitempty"`
 	Tools            []ToolMeta            `json:"tools,omitempty"`
 	Pages            []PageMeta            `json:"pages,omitempty"`
 	Slots            []SlotMeta            `json:"slots,omitempty"`
@@ -249,6 +259,33 @@ type Contributes struct {
 	Setup            *SetupMeta            `json:"setup,omitempty"`
 	Screens          []ScreenMeta          `json:"screens,omitempty"`
 	Surfaces         []SurfaceMeta         `json:"surfaces,omitempty"`
+
+	Integrations []ContentIntegrationMeta `json:"integrations,omitempty"`
+}
+
+// ContentIntegrationRole controls where the integration appears in the console.
+type ContentIntegrationRole string
+
+const (
+	ContentIntegrationCatalog    ContentIntegrationRole = "catalog"
+	ContentIntegrationEnrichment ContentIntegrationRole = "enrichment"
+	ContentIntegrationSource     ContentIntegrationRole = "source"
+)
+
+// ContentIntegrationMeta declares a service for this plugin's media kinds.
+type ContentIntegrationMeta struct {
+	Key            string                 `json:"key"`
+	Role           ContentIntegrationRole `json:"role"`
+	Label          string                 `json:"label"`
+	Description    string                 `json:"description"`
+	MediaKinds     []string               `json:"mediaKinds"`
+	Logo           string                 `json:"logo,omitempty"`
+	RequiredFields []string               `json:"requiredFields,omitempty"`
+	Settings       []string               `json:"settings,omitempty"`
+	TestRoute      string                 `json:"testRoute,omitempty"`
+	Job            string                 `json:"job,omitempty"`
+	DefaultEnabled bool                   `json:"defaultEnabled,omitempty"`
+	Local          bool                   `json:"local,omitempty"`
 }
 
 // ScreenMeta declares one generic top-level screen contributed by a plugin.
@@ -634,8 +671,9 @@ type FrontendAdapterMeta struct {
 	// SearchPaths optionally lists adapter subpaths (such as "/search",
 	// "/rest/search3", or "/graphql") allowed to call ai.complete when
 	// permissions.ai is "complete+search".
-	SearchPaths []string             `json:"searchPaths,omitempty"`
-	UploadPaths []FrontendUploadPath `json:"uploadPaths,omitempty"`
+	SearchPaths  []string             `json:"searchPaths,omitempty"`
+	PairingPaths []string             `json:"pairingPaths,omitempty"`
+	UploadPaths  []FrontendUploadPath `json:"uploadPaths,omitempty"`
 	// Icon is the adapter's own mark on the Apps page: a path to an SVG or
 	// PNG inside the package. Without one the plugin's icon stands in.
 	Icon string `json:"icon,omitempty"`
@@ -672,12 +710,26 @@ type SetupMeta struct {
 
 // SetupStep is one setup wizard step; an empty Test means saving is the step.
 type SetupStep struct {
-	Key      string   `json:"key"`
-	Label    string   `json:"label"`
-	Hint     string   `json:"hint,omitempty"`
-	Fields   []string `json:"fields"`
-	Test     string   `json:"test"`
-	Required bool     `json:"required"`
+	Key           string            `json:"key"`
+	Label         string            `json:"label,omitempty"`
+	Hint          string            `json:"hint,omitempty"`
+	Fields        []string          `json:"fields"`
+	Test          string            `json:"test"`
+	Required      bool              `json:"required"`
+	Title         string            `json:"title,omitempty"`
+	Body          string            `json:"body,omitempty"`
+	FieldHelp     map[string]string `json:"fieldHelp,omitempty"`
+	TestLabel     string            `json:"testLabel,omitempty"`
+	ContinueLabel string            `json:"continueLabel,omitempty"`
+	SkipLabel     string            `json:"skipLabel,omitempty"`
+	Action        string            `json:"action,omitempty"`
+	ActionLabel   string            `json:"actionLabel,omitempty"`
+	WaitFor       bool              `json:"waitFor,omitempty"`
+	Optional      bool              `json:"optional,omitempty"`
+	Grant         string            `json:"grant,omitempty"`
+	AppToken      string            `json:"appToken,omitempty"`
+	Link          string            `json:"link,omitempty"`
+	LinkLabel     string            `json:"linkLabel,omitempty"`
 }
 
 // SourceMeta describes a stream source contribution.
@@ -1451,4 +1503,269 @@ func (e *RouteError) Error() string {
 // NewRouteError constructs a structured RouteError.
 func NewRouteError(status int, code, message string) *RouteError {
 	return &RouteError{Status: status, Code: code, Message: message}
+}
+
+// SeasonsMeta names the route Ether reads seasonal occasions from. The route
+// answers GET with {"occasions":[...],"surfaces":[...]}; Ether passes the
+// server's install date as the installedAt query value (YYYY-MM-DD).
+type SeasonsMeta struct {
+	Route string `json:"route"`
+}
+
+// MetadataMeta configures the CapMetadata capability in ether.contributes.metadata.
+// Set Source to true to register the plugin as a full library "Details from"
+// metadata source ("plugin:<pluginID>") answering POST /ether/metadata/*.
+type MetadataMeta struct {
+	Types         []string `json:"types"`
+	Source        bool     `json:"source,omitempty"`
+	EpisodeOrders []string `json:"episodeOrders,omitempty"`
+	People        bool     `json:"people,omitempty"`
+	Images        bool     `json:"images,omitempty"`
+	Search        bool     `json:"search,omitempty"`
+	Lists         bool     `json:"lists,omitempty"`
+}
+
+// MetadataIDs holds external title identifiers on /ether/metadata/* routes.
+type MetadataIDs struct {
+	TMDB int64  `json:"tmdb,omitempty"`
+	IMDB string `json:"imdb,omitempty"`
+	TVDB int64  `json:"tvdb,omitempty"`
+}
+
+// MetadataProviderRef identifies an item in one metadata source namespace.
+type MetadataProviderRef struct {
+	Source string `json:"source,omitempty"`
+	ID     string `json:"id"`
+	Type   string `json:"type,omitempty"`
+}
+
+// MetadataEpisodeNumber identifies a season/episode coordinate.
+type MetadataEpisodeNumber struct {
+	Season  int `json:"season"`
+	Episode int `json:"episode"`
+}
+
+// MetadataEpisodeOrder identifies an episode ordering on a metadata source.
+type MetadataEpisodeOrder struct {
+	Source string `json:"source,omitempty"`
+	Kind   string `json:"kind"`
+}
+
+// MetadataEpisodeOrderOption describes one dynamic per-show episode order option.
+type MetadataEpisodeOrderOption struct {
+	Kind  string `json:"kind"`
+	Label string `json:"label,omitempty"`
+}
+
+// MetadataPerson describes a cast/crew credit or person detail record.
+type MetadataPerson struct {
+	ID        string `json:"id,omitempty"`
+	TMDB      int64  `json:"tmdb,omitempty"`
+	IMDB      string `json:"imdb,omitempty"`
+	Name      string `json:"name"`
+	Role      string `json:"role,omitempty"`
+	ThumbPath string `json:"thumbPath,omitempty"`
+}
+
+// MetadataTitle is the title detail payload returned by /ether/metadata/resolve and /ether/metadata/lookup.
+type MetadataTitle struct {
+	ID                  string            `json:"id,omitempty"`
+	Type                string            `json:"type"`
+	IDs                 MetadataIDs       `json:"ids,omitempty"`
+	Title               string            `json:"title"`
+	OriginalTitle       string            `json:"originalTitle,omitempty"`
+	SortTitle           string            `json:"sortTitle,omitempty"`
+	Tagline             string            `json:"tagline,omitempty"`
+	Summary             string            `json:"summary,omitempty"`
+	Year                int               `json:"year,omitempty"`
+	Released            string            `json:"released,omitempty"`
+	LastAirDate         string            `json:"lastAirDate,omitempty"`
+	HomeReleased        string            `json:"homeReleased,omitempty"`
+	HomeReleaseChecked  bool              `json:"homeReleaseChecked,omitempty"`
+	RuntimeMinutes      int               `json:"runtimeMinutes,omitempty"`
+	Status              string            `json:"status,omitempty"`
+	Genres              []string          `json:"genres,omitempty"`
+	Keywords            []string          `json:"keywords,omitempty"`
+	AlternativeTitles   []string          `json:"alternativeTitles,omitempty"`
+	RemoteTrailerName   string            `json:"remoteTrailerName,omitempty"`
+	RemoteTrailerURL    string            `json:"remoteTrailerURL,omitempty"`
+	Studios             []string          `json:"studios,omitempty"`
+	Countries           []string          `json:"countries,omitempty"`
+	Language            string            `json:"language,omitempty"`
+	ContentRating       string            `json:"contentRating,omitempty"`
+	ContentRatingSource string            `json:"contentRatingSource,omitempty"`
+	ContentRatings      map[string]string `json:"contentRatings,omitempty"`
+	Adult               bool              `json:"adult,omitempty"`
+	Rating              float64           `json:"rating,omitempty"`
+	VoteCount           int               `json:"voteCount,omitempty"`
+	Popularity          float64           `json:"popularity,omitempty"`
+	PosterPath          string            `json:"posterPath,omitempty"`
+	BackdropPath        string            `json:"backdropPath,omitempty"`
+	StillPath           string            `json:"stillPath,omitempty"`
+	LogoPath            string            `json:"logoPath,omitempty"`
+	Cast                []MetadataPerson  `json:"cast,omitempty"`
+	Directors           []MetadataPerson  `json:"directors,omitempty"`
+	Writers             []MetadataPerson  `json:"writers,omitempty"`
+	Crew                []MetadataPerson  `json:"crew,omitempty"`
+	CollectionID        int64             `json:"collectionId,omitempty"`
+	CollectionName      string            `json:"collectionName,omitempty"`
+	ChildCount          int               `json:"childCount,omitempty"`
+	LeafCount           int               `json:"leafCount,omitempty"`
+}
+
+// MetadataHit is one search or list candidate returned by /ether/metadata/search or /ether/metadata/lists.
+type MetadataHit struct {
+	Ref        MetadataProviderRef `json:"ref"`
+	IDs        MetadataIDs         `json:"ids,omitempty"`
+	Title      string              `json:"title"`
+	Year       int                 `json:"year,omitempty"`
+	Summary    string              `json:"summary,omitempty"`
+	PosterPath string              `json:"posterPath,omitempty"`
+	Released   string              `json:"released,omitempty"`
+	Adult      bool                `json:"adult,omitempty"`
+}
+
+// MetadataSeasonSummary summarizes one show season under an episode order.
+type MetadataSeasonSummary struct {
+	Ref          MetadataProviderRef `json:"ref"`
+	Season       int                 `json:"season"`
+	Title        string              `json:"title,omitempty"`
+	Summary      string              `json:"summary,omitempty"`
+	PosterPath   string              `json:"posterPath,omitempty"`
+	AirDate      string              `json:"airDate,omitempty"`
+	EpisodeCount int                 `json:"episodeCount"`
+}
+
+// MetadataEpisodeDetail describes one episode under a show season and episode order.
+type MetadataEpisodeDetail struct {
+	Aired          *MetadataEpisodeNumber `json:"aired,omitempty"`
+	Ref            MetadataProviderRef    `json:"ref"`
+	IDs            MetadataIDs            `json:"ids,omitempty"`
+	Season         int                    `json:"season"`
+	Episode        int                    `json:"episode"`
+	Absolute       int                    `json:"absolute,omitempty"`
+	AirDate        string                 `json:"airDate,omitempty"`
+	Title          string                 `json:"title,omitempty"`
+	Summary        string                 `json:"summary,omitempty"`
+	StillPath      string                 `json:"stillPath,omitempty"`
+	RuntimeMinutes int                    `json:"runtimeMinutes,omitempty"`
+}
+
+// MetadataArtworkFile describes one candidate artwork variant.
+type MetadataArtworkFile struct {
+	FilePath    string  `json:"filePath,omitempty"`
+	Width       int     `json:"width,omitempty"`
+	Height      int     `json:"height,omitempty"`
+	Language    string  `json:"language,omitempty"`
+	VoteAverage float64 `json:"voteAverage,omitempty"`
+}
+
+// MetadataArtwork groups candidate artwork variants by role.
+type MetadataArtwork struct {
+	Backdrops []MetadataArtworkFile `json:"backdrops,omitempty"`
+	Posters   []MetadataArtworkFile `json:"posters,omitempty"`
+	Logos     []MetadataArtworkFile `json:"logos,omitempty"`
+	Stills    []MetadataArtworkFile `json:"stills,omitempty"`
+}
+
+type MetadataResolveRequest struct {
+	ID    string      `json:"id"`
+	Type  string      `json:"type"`
+	IDs   MetadataIDs `json:"ids,omitempty"`
+	Title string      `json:"title,omitempty"`
+	Year  int         `json:"year,omitempty"`
+}
+
+type MetadataResolveResponse struct {
+	Title *MetadataTitle `json:"title"`
+}
+
+type MetadataLookupRequest struct {
+	ID      string `json:"id"`
+	Type    string `json:"type"`
+	Source  string `json:"source,omitempty"`
+	Refresh bool   `json:"refresh,omitempty"`
+}
+
+type MetadataLookupResponse struct {
+	Title *MetadataTitle `json:"title"`
+}
+
+type MetadataFindRequest struct {
+	IDs  MetadataIDs `json:"ids"`
+	Type string      `json:"type"`
+}
+
+type MetadataFindResponse struct {
+	Refs []MetadataProviderRef `json:"refs"`
+}
+
+type MetadataSearchRequest struct {
+	Title    string `json:"title"`
+	Year     int    `json:"year,omitempty"`
+	Type     string `json:"type"`
+	Language string `json:"language,omitempty"`
+}
+
+type MetadataSearchResponse struct {
+	Hits []MetadataHit `json:"hits"`
+}
+
+type MetadataSeasonsRequest struct {
+	Ref     MetadataProviderRef  `json:"ref"`
+	Order   MetadataEpisodeOrder `json:"order"`
+	Refresh bool                 `json:"refresh,omitempty"`
+}
+
+type MetadataSeasonsResponse struct {
+	Seasons []MetadataSeasonSummary `json:"seasons"`
+}
+
+type MetadataEpisodesRequest struct {
+	Ref     MetadataProviderRef  `json:"ref"`
+	Order   MetadataEpisodeOrder `json:"order"`
+	Season  int                  `json:"season"`
+	Refresh bool                 `json:"refresh,omitempty"`
+}
+
+type MetadataEpisodesResponse struct {
+	Episodes []MetadataEpisodeDetail `json:"episodes"`
+}
+
+type MetadataEpisodeOrdersRequest struct {
+	Ref MetadataProviderRef `json:"ref"`
+}
+
+type MetadataEpisodeOrdersResponse struct {
+	Orders []MetadataEpisodeOrderOption `json:"orders"`
+}
+
+type MetadataImagesRequest struct {
+	ID     string `json:"id"`
+	Type   string `json:"type,omitempty"`
+	Source string `json:"source,omitempty"`
+}
+
+type MetadataImagesResponse struct {
+	Artwork MetadataArtwork `json:"artwork"`
+}
+
+type MetadataPersonRequest struct {
+	ID     string `json:"id"`
+	Type   string `json:"type,omitempty"`
+	Source string `json:"source,omitempty"`
+}
+
+type MetadataPersonResponse struct {
+	Person *MetadataPerson `json:"person"`
+}
+
+type MetadataListsRequest struct {
+	Kind string `json:"kind"`
+	Type string `json:"type"`
+	Page int    `json:"page"`
+}
+
+type MetadataListsResponse struct {
+	Hits []MetadataHit `json:"hits"`
 }

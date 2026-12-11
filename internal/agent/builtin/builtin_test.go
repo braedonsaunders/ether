@@ -513,8 +513,8 @@ func callTool(t *testing.T, cat *tools.Catalogue, ctx context.Context, p tools.P
 func TestBuiltinCatalogueAndSchemaInvariants(t *testing.T) {
 	_, d := buildDeps()
 	all := builtin.All(d)
-	if len(all) != 50 {
-		t.Fatalf("expected 50 built-in tools, got %d", len(all))
+	if len(all) != 51 {
+		t.Fatalf("expected 51 built-in tools, got %d", len(all))
 	}
 
 	wantRead := []string{
@@ -528,7 +528,7 @@ func TestBuiltinCatalogueAndSchemaInvariants(t *testing.T) {
 	}
 	wantWrite := []string{
 		"livetv_channel_apply", "livetv_guide_match",
-		"collection_create_from_prompt", "release_blocklist", "release_pin",
+		"collection_create_from_prompt", "collection_favorite_set", "release_blocklist", "release_pin",
 		"quality_order_set", "quality_rule_add", "quality_rule_edit", "quality_rule_move", "quality_defaults_set",
 		"format_scores_set", "rule_add", "source_add_stremio", "source_add_m3u",
 		"frontend_enable", "plugin_enable", "server_restart", "livetv_look_save", "livetv_channel_look",

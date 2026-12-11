@@ -223,8 +223,11 @@ add it yourself: `--group-add "$(stat -c %g /dev/dri/renderD128)"`. The image is
 FFmpeg needs in order to load VAAPI. It also ships Mesa (AMD) and, on
 amd64, Intel's iHD and i965 VAAPI drivers plus Debian's oneVPL Quick Sync
 runtime. That oneVPL package is not the legacy Media SDK runtime older
-Intel GPUs use for Quick Sync. **Playback › Streams & transcoding** shows what the startup
-probe found.
+Intel GPUs (around Gen9, such as UHD 630) use for Quick Sync; on those GPUs
+use **VA-API** (`transcode.hwAccel: "vaapi"`, or leave Hardware acceleration
+on **Automatic**). **Playback › Streams & transcoding** shows what the
+hardware probe found, and saving a Hardware acceleration change or pressing
+**Re-test** re-runs detection without restarting Ether.
 NVENC: use the NVIDIA container toolkit flags shown in
 `docker-compose.example.yml`.
 
@@ -274,6 +277,7 @@ from support bundles.
 | `ETHER_INTRODB_API_KEY`, `ETHER_SKIPDB_API_KEY` | Optional API keys for the matching skip-time providers. |
 | `ETHER_PROWLARR_URL`, `ETHER_PROWLARR_API_KEY` | Prowlarr HTTP(S) base URL and API key for discovery and sync. |
 | `ETHER_PORT`, `ETHER_CONSOLE_PORT` | Main server port and dedicated owner-console port. Each takes a port from 1 to 65535. |
+| `ETHER_OWNER_CONTACT` | JSON for General → Contact, for example `{"email":"owner@example.com","note":"Ask me for help signing in."}`. Accepts `email`, `discord`, `whatsapp`, `telegram`, `otherUrl`, `otherLabel`, and `note`. Replaces and locks the whole card; `{}` hides it. These details are public, including before sign-in. |
 | `ETHER_OUTBOUND_PROXY` | HTTP, HTTPS, or SOCKS5 proxy address for Ether's selective outbound routes. May include credentials; use the file variable for mounted secrets. |
 | `ETHER_OUTBOUND_PROXY_FILE` | Path to a file containing one proxy URL, including optional credentials. A direct `ETHER_OUTBOUND_PROXY` value takes precedence. |
 | `ETHER_OUTBOUND_PROXY_ROUTES` | Comma-separated routes controlled by the operator: `indexers`, `stremio`, `livetv`, `debrid`, `usenet`, `metadata`, `extras`, and `plextv`. Unlisted routes stay direct. |
@@ -1061,6 +1065,7 @@ chose.
 | `Login rejected. Check the username and password.` (NNTP `481` / `502`) | The Usenet provider rejected the credentials or account state. Verify the username and password in **Sources › Usenet** and confirm the subscription is active. |
 | `Password must be at least 12 characters.` | Local owner and viewer passwords set in setup, **Sign-in methods**, **Viewers**, or the API must be at least 12 characters long. Existing shorter passwords continue to work until changed. |
 | Plex Web shows an ASS subtitle track as converted, but no subtitle is drawn (Linux) | libass found no font to burn the cues with. Install `fontconfig` and a font package (`fonts-dejavu-core` on Debian/Ubuntu, `dejavu-sans-fonts` on Fedora/RHEL). The Docker image and the .deb/.rpm packages include them. |
+| `Error initializing an internal MFX session: unsupported (-9)` / `Quick Sync is not supported on this Intel graphics generation in this build` | Older Intel graphics (around Gen9, such as UHD 630) require the legacy Media SDK runtime for Quick Sync, whereas the Debian 13 Docker image ships oneVPL. Set **Playback › Streams & transcoding › Hardware acceleration** to **VA-API (Linux)** (`transcode.hwAccel: "vaapi"`) — or **Automatic**, which falls back to VA-API on the same GPU — and save changes (no restart required). |
 | `this FFmpeg cannot tone-map` | The stream is HDR and the client requested SDR, but the installed `ffmpeg` lacks `zscale` (`libzimg`), `libplacebo`, and hardware/OpenCL tone-mapping filters. Use Ether's packaged installer/container image or install an `ffmpeg` build with `libzimg`. |
 | `credential key is missing or does not match` | `.credentials-key` in the data directory was deleted or belongs to a different server, while `config.json` or `ether.db` still contains sealed secrets. Restore the matching `.credentials-key` from backup, or join a cluster node with a fresh join token. |
 | `503 Service Unavailable` / `/ether/` shows the startup recovery page | Ether is still migrating/restoring, or database startup failed. Open `/ether/` directly on the host to view the exact startup error, unlock recovery with the owner password or `recovery-code.txt`, and restore a snapshot. |

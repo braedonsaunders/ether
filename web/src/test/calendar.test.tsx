@@ -17,7 +17,10 @@ import { renderAppWith } from "./routes";
 
 const WAIT = { timeout: 4000 };
 
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+});
 
 const calendarCalls = (calls: { method: string; path: string }[]) =>
   calls.filter((c) => c.method === "GET" && c.path.startsWith("/calendar/"));
@@ -129,6 +132,8 @@ describe("calendar page", () => {
     const user = userEvent.setup();
     const anchor = "2026-11-18";
     const { to: day } = periodRange("month", anchor);
+    const [year, month, date] = addDays(day, -1).split("-").map(Number);
+    vi.setSystemTime(new Date(year!, month! - 1, date!, 12));
     const titleKey = "2000000000000102";
     renderAppWith(`/calendar/month?date=${anchor}`, (method, path) => {
       if (method === "POST" && path === `/catalog/title/${titleKey}`) {
@@ -166,7 +171,7 @@ describe("calendar page", () => {
     await user.click(trigger);
     const drawer = await screen.findByRole("dialog", { name: formatDay.long(day) }, WAIT);
     expect(grid).not.toContainElement(drawer);
-    expect(within(drawer).getByText("1 release")).toBeInTheDocument();
+    expect(within(drawer).getByText("Tomorrow · 1 release")).toBeInTheDocument();
     const entry = within(drawer).getByRole("button", { name: /^Little Engines, S02E01/ });
     expect(entry).toHaveTextContent("First Journey");
     expect(entry.querySelector("time")).toHaveAttribute("datetime", `${day}T20:00:00Z`);

@@ -115,7 +115,7 @@ func (s *Server) handleTimeline(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			title, err := s.catalog().Get(ctx, e.ParentKey)
-			if err != nil || !s.visibleTitle(ctx, pr.User, title) {
+			if err != nil || !s.visibleOrWatchlistTitle(ctx, pr, title) {
 				writeHTTPError(w, http.StatusNotFound)
 				return
 			}
@@ -142,7 +142,7 @@ func (s *Server) handleTimeline(w http.ResponseWriter, r *http.Request) {
 		}
 		ctx = frontend.WithHistoryTitle(ctx, title)
 		visible := s.titleVisible(ctx, pr.User, title)
-		if key.IsPluginKey() {
+		if s.isExpKindKey(key) {
 			visible = s.canSeePluginTitle(ctx, pr.User, title)
 		}
 		if !visible {
@@ -476,7 +476,7 @@ func (s *Server) handleProgress(w http.ResponseWriter, r *http.Request) {
 		_, err = s.collectionRaw(ctx, pr.User, key)
 		known = err == nil
 	default:
-		if key.IsPluginKey() {
+		if s.isExpKindKey(key) {
 			title, e := s.metadataTitle(frontend.WithNoContainerExpand(ctx), pr, key)
 			known = e == nil && title != nil && s.canSeePluginTitle(ctx, pr.User, title)
 		} else if s.catalog() != nil {
@@ -530,7 +530,7 @@ func (s *Server) scrobble(w http.ResponseWriter, r *http.Request, watched bool) 
 	}
 	// Containers mark every episode.
 	keys := []frontend.RatingKey{key}
-	if key.Kind() == frontend.KindShow || key.Kind() == frontend.KindSeason || (key.IsPluginKey() && title != nil && (title.Type == frontend.TypeShow || title.Type == frontend.TypeSeason)) {
+	if key.Kind() == frontend.KindShow || key.Kind() == frontend.KindSeason || (s.isExpKindKey(key) && title != nil && (title.Type == frontend.TypeShow || title.Type == frontend.TypeSeason)) {
 		if ks, err := s.expandKey(noExpandCtx, pr, key); err == nil && len(ks) > 0 {
 			keys = ks
 		}
@@ -616,7 +616,7 @@ func (s *Server) handleRemoveFromContinueWatching(w http.ResponseWriter, r *http
 		writeHTTPError(w, http.StatusBadRequest)
 		return
 	}
-	if title, err := s.metadataTitle(ctx, pr, key); err != nil || !s.visibleTitle(ctx, pr.User, title) {
+	if title, err := s.metadataTitle(ctx, pr, key); err != nil || !s.visibleOrWatchlistTitle(ctx, pr, title) {
 		writeHTTPError(w, http.StatusNotFound)
 		return
 	}
@@ -691,7 +691,7 @@ func (s *Server) handleSessions(w http.ResponseWriter, r *http.Request) {
 		md.SessionKey = strconv.Itoa(e.sessionKey)
 		md.ViewOffset = ms(e.offset)
 		sessionUserID := s.plexAccountIDFor(ctx, &e.user)
-		md.User = &model.SessionUser{ID: strconv.FormatInt(sessionUserID, 10), Thumb: e.user.Thumb, Title: e.user.Title}
+		md.User = &model.SessionUser{ID: strconv.FormatInt(sessionUserID, 10), Thumb: s.accountAvatarURL(r, &e.user), Title: e.user.Title}
 		if md.User.Title == "" {
 			md.User.Title = e.user.Username
 		}

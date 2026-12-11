@@ -109,10 +109,8 @@ type Model struct {
 
 // Models lists the chat models the configured provider offers, sorted by
 // ID. It works whether or not the LLM is enabled, so the owner can pick a
-// model before switching it on. Discovery follows appkit-ai's listModels:
-// OpenAI keeps only GPT/o-series chat models, Gemini only models that
-// support generateContent, and OpenAI-compatible servers drop embedding,
-// speech and image models.
+// model before switching it on. Gemini uses its native generation methods;
+// OpenAI-compatible servers use catalog metadata and fall back to model IDs.
 func (c *Client) Models(ctx context.Context) ([]Model, error) {
 	cfg := c.config()
 	if cfg.BuiltIn {
@@ -170,6 +168,7 @@ func (c *Client) openAIModels(ctx context.Context, base, key string, openAI bool
 	type entry struct {
 		ID   string `json:"id"`
 		Name string `json:"name"`
+		chatModelMetadata
 	}
 	var out struct {
 		Data   []entry `json:"data"`
@@ -188,7 +187,7 @@ func (c *Client) openAIModels(ctx context.Context, base, key string, openAI bool
 		if id == "" {
 			id = d.Name
 		}
-		if openAI && !openAIChatModel(id) || !openAI && !chatModel(id) {
+		if !d.chatModelMetadata.allowsChat(id, openAI) {
 			continue
 		}
 		models = append(models, Model{ID: id, Label: d.Name})
@@ -263,12 +262,65 @@ func (c *Client) anthropicModels(ctx context.Context, base, key string) ([]Model
 	return models, nil
 }
 
+type chatModelMetadata struct {
+	Type             any `json:"type"`
+	Mode             any `json:"mode"`
+	Architecture     any `json:"architecture"`
+	OutputModalities any `json:"output_modalities"`
+}
+
+func (m chatModelMetadata) allowsChat(id string, openAI bool) bool {
+	for _, value := range [...]any{m.Type, m.Mode} {
+		kind, _ := value.(string)
+		kind = strings.ReplaceAll(strings.ToLower(strings.TrimSpace(kind)), "_", "-")
+		kind = strings.TrimRight(kind, "/")
+		switch {
+		case kind == "chat/completions" || strings.HasSuffix(kind, "/chat/completions"):
+			return true
+		case strings.HasSuffix("/"+kind, "/images/generations"), strings.HasSuffix("/"+kind, "/images/edits"),
+			strings.HasSuffix("/"+kind, "/images/variations"), strings.HasSuffix("/"+kind, "/videos/generations"):
+			return false
+		}
+		kind = kind[strings.LastIndexByte(kind, '/')+1:]
+		switch kind {
+		case "chat", "chat-completion", "chat-completions":
+			return true
+		case "embed", "embedding", "embeddings", "image", "images", "image-generation", "image-editing",
+			"video", "videos", "video-generation", "audio", "audio-generation", "speech", "text-to-speech", "text-to-audio",
+			"tts", "stt", "asr", "speech-to-text", "transcription", "transcriptions", "translation", "translations",
+			"moderation", "moderations", "rerank", "reranker", "reranking", "completion", "completions",
+			"response", "responses", "message", "messages", "realtime", "text-to-image", "image-to-image", "text-to-video", "image-to-video":
+			return false
+		}
+	}
+	architecture, _ := m.Architecture.(map[string]any)
+	if nonTextOutputs(m.OutputModalities) || nonTextOutputs(architecture["output_modalities"]) {
+		return false
+	}
+	if openAI {
+		return openAIChatModel(id)
+	}
+	return !nonChatCatalogIDRe.MatchString(id)
+}
+
+func nonTextOutputs(value any) bool {
+	outputs, _ := value.([]any)
+	for _, output := range outputs {
+		modality, _ := output.(string)
+		switch strings.ToLower(strings.TrimSpace(modality)) {
+		case "image", "audio", "speech", "video", "embedding", "embeddings":
+		default:
+			return false
+		}
+	}
+	return len(outputs) > 0
+}
+
 var (
-	// nonChatRe marks model IDs that cannot answer a chat request.
-	nonChatRe = regexp.MustCompile(`(?i)embed|whisper|tts|audio|dall-e|image|moderation|realtime|transcribe|rerank|babbage|davinci`)
-	// openAINonChatRe adds OpenAI's search/similarity/edit families.
-	openAINonChatRe = regexp.MustCompile(`(?i)search|similarity|edit`)
-	openAIChatRe    = regexp.MustCompile(`(?i)^(gpt-|o1|o3|o4|chatgpt)`)
+	nonChatCatalogIDRe = regexp.MustCompile(`(?i)(^|[/:_. -])(embed(dings?|ders?)?|whisper|tts|stt|dall-e|moderation|transcrib(e|er)|rerank(ers?|ing)?|stable-diffusion|babbage|davinci|(image|audio|video)[-_. ](gen|generation|preview)|gpt-image|text[-_]to[-_](image|audio|video|speech))([/:_. -]|$)`)
+	nonChatRe          = regexp.MustCompile(`(?i)embed|whisper|tts|audio|dall-e|image|moderation|realtime|transcribe|rerank|babbage|davinci`)
+	openAINonChatRe    = regexp.MustCompile(`(?i)search|similarity|edit`)
+	openAIChatRe       = regexp.MustCompile(`(?i)^(gpt-|o1|o3|o4|chatgpt)`)
 )
 
 func chatModel(id string) bool { return !nonChatRe.MatchString(id) }

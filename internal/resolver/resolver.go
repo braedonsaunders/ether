@@ -1,6 +1,7 @@
 package resolver
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"database/sql"
@@ -29,11 +30,13 @@ import (
 	"github.com/braedonsaunders/ether/internal/debrid"
 	"github.com/braedonsaunders/ether/internal/debuggate"
 	"github.com/braedonsaunders/ether/internal/events"
+	"github.com/braedonsaunders/ether/internal/flight"
 	"github.com/braedonsaunders/ether/internal/logredact"
 	"github.com/braedonsaunders/ether/internal/nzb"
 	"github.com/braedonsaunders/ether/internal/releasehealth"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
 	"github.com/braedonsaunders/ether/internal/releasepolicy"
+	"github.com/braedonsaunders/ether/internal/reqmemo"
 	"github.com/braedonsaunders/ether/internal/vault"
 )
 
@@ -181,8 +184,10 @@ type CandidateTrace struct {
 	FetchDuration    time.Duration `json:"fetchDuration"`
 	HealthDuration   time.Duration `json:"healthDuration"`
 	// err is the validation error behind Reason (uncached.go).
-	err      error
-	rangeFit int
+	err            error
+	rangeFit       int
+	reusedVerified bool
+	localFile      bool
 }
 
 // Trace is one recorded resolution attempt, for the admin UI.
@@ -285,6 +290,10 @@ type searchCacheEntry struct {
 	// req is the request the results answer, with the enrichment its
 	// writer applied.
 	req core.SearchRequest
+	// gapUntil is set on an answer that lacks only indexers Ether refused
+	// without a request (core.NoteSearchGap): the earliest time one of
+	// them can be asked again, when the entry expires.
+	gapUntil time.Time
 }
 
 // serves reports whether e answers req. Each part of the enrichment a
@@ -292,13 +301,16 @@ type searchCacheEntry struct {
 // results were searched with; a part it lacks takes what the entry has,
 // because the enriched search only adds queries.
 func (e searchCacheEntry) serves(req core.SearchRequest) bool {
+	if e.req.EffectiveEpisodeOrder() != req.EffectiveEpisodeOrder() {
+		return false
+	}
 	if n := numberingEnrichment(req); n != "" && n != numberingEnrichment(e.req) {
 		return false
 	}
 	if c := courEnrichment(req); c != "" && c != courEnrichment(e.req) {
 		return false
 	}
-	if abs := releaseparse.AnimeSearchEpisodeToken(req); abs != "" && abs != releaseparse.AnimeSearchEpisodeToken(e.req) {
+	if tokens := releaseparse.AnimeSearchEpisodeTokens(req); len(tokens) > 0 && !slices.Equal(tokens, releaseparse.AnimeSearchEpisodeTokens(e.req)) {
 		return false
 	}
 	return true
@@ -345,6 +357,7 @@ type Service struct {
 	subMiss              map[string]time.Time
 	subVerdicts          map[string]bool
 	rejections           map[core.RatingKey][]core.Release
+	titleBlocks          map[core.RatingKey]map[string]string
 	searchObserved       func(context.Context, *core.Title, []core.Release)
 	discovered           func(context.Context, *core.Title) []core.Release
 	observed             func(context.Context, *core.Title, core.Release)
@@ -370,6 +383,7 @@ type Service struct {
 	remoteMaxBitrateKbps int
 	probedMedia          func(core.Release) (core.MediaInfo, bool)
 	localCacheHas        func(releaseID string) bool
+	localCacheStates     func(context.Context, []string) map[string]core.ReleaseCacheState
 	scorer               *FormatScorer
 	indexerPriority      map[string]int  // indexer id → Priority (lower ranks first)
 	indexerAddonOrder    map[string]bool // indexer id → keep Stremio add-on's own result order
@@ -400,6 +414,11 @@ type Service struct {
 	seaDexKeys       map[string]seaDexKeyCache
 	seaDexKeyMiss    map[string]time.Time
 	seaDexFail       map[int64]time.Time
+
+	// sourceWait counts, per source ID, recent Play searches a slow source
+	// added nothing playable to (slow_source.go).
+	sourceWaitMu sync.Mutex
+	sourceWait   map[string]sourceWaitState
 
 	tracesMu  sync.Mutex
 	traces    []Trace
@@ -442,8 +461,9 @@ type Service struct {
 	releaseTitleWarmWait     func(context.Context, time.Duration) error // nil = timer wait
 	releaseTitleMaxEntries   int                                        // 0 = maxReleaseTitleEntries
 
-	flightMu sync.Mutex
-	flights  map[string]*inflight
+	flightMu      sync.Mutex
+	flights       map[string]*inflight
+	healthFlights flight.Group[playbackHealthKey, bool]
 
 	delivery       deliveryState
 	clientDelivery clientDeliveryState
@@ -458,6 +478,8 @@ type Service struct {
 	inval   *clusterbus.Invalidator // nil on a standalone server
 
 	usenetVerdicts *UsenetVerdictCache
+
+	versionPrechecks versionPrecheckState // picked-version checks run ahead of Play (version_precheck.go)
 
 	events *events.Bus
 }
@@ -889,7 +911,7 @@ func searchRequestFor(t *core.Title) core.SearchRequest {
 		if showKey == 0 && t.Key.Kind() == core.KindEpisode {
 			showKey = t.Key.Parent().Parent()
 		}
-		req := core.SearchRequest{Type: core.TypeEpisode, ArrTitleKey: showKey, ArrEpisodeTVDB: t.IDs.TVDB, IDs: t.ShowIDs, EpisodeSource: t.EpisodeOrder.Source, Title: title, OriginalTitle: t.ShowOriginalTitle, EnglishTitle: t.ShowEnglishTitle, Year: t.ShowYear, Season: t.Season, Episode: t.Episode, EpisodeTitle: t.Title,
+		req := core.SearchRequest{Type: core.TypeEpisode, ArrTitleKey: showKey, ArrEpisodeTVDB: t.IDs.TVDB, IDs: t.ShowIDs, EpisodeSource: t.EpisodeOrder.Source, EpisodeOrder: t.EpisodeOrder, Title: title, OriginalTitle: t.ShowOriginalTitle, EnglishTitle: t.ShowEnglishTitle, Year: t.ShowYear, Season: t.Season, Episode: t.Episode, EpisodeTitle: t.Title,
 			AbsoluteEpisode: t.AbsoluteEpisode, ShowEpisodeCount: t.ShowEpisodeCount, Anime: t.IsAnime(), AlternativeTitles: t.ShowAlternativeTitles, Released: cmp.Or(t.EpisodeAirDate, t.Released)}
 		// Some MY5 releases of Surgeons omit "or Death" from the series title (#961).
 		if req.Season > 0 && req.Episode > 0 && (req.IDs.TVDB == 437453 || (req.IDs.TVDB == 0 && req.IDs.TMDB == 231082)) {
@@ -987,11 +1009,18 @@ func flightKey(req core.ResolveRequest, profile core.QualityProfile) string {
 	profileJSON, _ := json.Marshal(profile)
 	// Viewers with different audio or subtitle rules can pick different
 	// releases from the same search results.
-	var audio, subtitles []string
+	var audio, subtitles, libs []string
 	if req.User != nil {
 		audio, subtitles = req.User.AudioLanguages, req.User.SubtitleLanguages
+		if !req.User.IsOwner && len(req.User.AllowedLibraries) > 0 {
+			libs = make([]string, len(req.User.AllowedLibraries))
+			for i, id := range req.User.AllowedLibraries {
+				libs[i] = strconv.FormatInt(int64(id), 10)
+			}
+			sort.Strings(libs)
+		}
 	}
-	return fmt.Sprintf("%d|%s|%s|%s|%s|%s|%s|%t|%s|%s|%t", req.Title.Key, profile.Name, strings.Join(ex, ","), strings.Join(exRel, ","), capsJSON, profileJSON, req.Prefer+"|"+req.PreferVideoCodec+"|"+req.PlayedRelease+"|"+req.PlayedSelector, req.PreferredOnly, strings.Join(audio, ","), strings.Join(subtitles, ","), releasepolicy.PrefersOriginalAudio(profile, req.User))
+	return fmt.Sprintf("%d|%s|%s|%s|%s|%s|%s|%t|%s|%s|%t|%s", req.Title.Key, profile.Name, strings.Join(ex, ","), strings.Join(exRel, ","), capsJSON, profileJSON, req.Prefer+"|"+req.PreferVideoCodec+"|"+req.PlayedRelease+"|"+req.PlayedSelector, req.PreferredOnly, strings.Join(audio, ","), strings.Join(subtitles, ","), releasepolicy.PrefersOriginalAudio(profile, req.User), strings.Join(libs, ","))
 }
 
 func playbackSearch(ctx context.Context) bool {
@@ -1023,6 +1052,12 @@ func (s *Service) logger() *slog.Logger {
 // title+profile share one search via a singleflight.
 func (s *Service) Resolve(ctx context.Context, req core.ResolveRequest) (*core.Resolution, error) {
 	ctx = catalog.WithEpisodeTitleReads(ctx)
+	if core.IsAutoVersionSelector(req.Prefer) && !req.PreferredOnly && !core.IsBackgroundCheck(ctx) && !core.IsBackgroundAnalysis(ctx) {
+		ctx = context.WithValue(reqmemo.With(ctx), cacheAutoKey{}, true)
+	}
+	if req.User != nil {
+		ctx = core.WithCatalogViewer(ctx, req.User)
+	}
 	if req.Title == nil {
 		return nil, fmt.Errorf("resolver: nil title")
 	}
@@ -1035,7 +1070,7 @@ func (s *Service) Resolve(ctx context.Context, req core.ResolveRequest) (*core.R
 	req.Client = dec.caps
 	if req.Client.Protocol != "plex" && mobileAuto(req.Client) && clientreg.AndroidMobile(req.Client) {
 		if videoOff, _ := s.transcodeSettingsFor(req.Client); !videoOff {
-			if !req.Client.OwnerPlayback.Bitrate && req.Client.MaxBitrateKbps > 0 {
+			if !req.Client.ExplicitMaxBitrate && !req.Client.OwnerPlayback.Bitrate && req.Client.MaxBitrateKbps > 0 {
 				req.Client.MaxBitrateKbps = req.Client.QualityRuleMaxBitrateKbps
 			}
 			req.Client.PreferredSourceHeight = 0
@@ -1195,9 +1230,12 @@ func (s *Service) resolvePass(ctx context.Context, req core.ResolveRequest, prof
 		s.dropPoolRevision(req.Title.Key)
 	}
 	warmKey, shareWarmPick := recentWarmKey(req)
+	profileIdentity := profile.SelectionIdentity()
 	warming := core.IndexerPurpose(ctx) == core.IndexerPurposeWarmup &&
 		!core.IsBackgroundCheck(ctx) && !core.IsBackgroundAnalysis(ctx)
 	profSource, profRuleID, limitRuleIDs := dec.ruleDecision(q)
+	// A title with a repeated problem gets its decision trace logged.
+	ctx = debuggate.WithScope(ctx, "title:"+t.Key.String())
 	trace := Trace{TitleKey: t.Key, TitleName: consoleTitleName(t), Profile: profile.Name,
 		ProfileSource: profSource, ProfileRuleID: profRuleID, LimitRuleIDs: limitRuleIDs,
 		preferredRelease: req.Prefer, At: s.now(), Failover: hasExclude,
@@ -1256,6 +1294,9 @@ func (s *Service) resolvePass(ctx context.Context, req core.ResolveRequest, prof
 			return
 		}
 		if resolved != nil {
+			copy := *resolved
+			copy.ProfileIdentity = profileIdentity
+			resolved = &copy
 			failedReleases = rejectedAttemptedReleaseIDs(&trace, resolved.Release.ID)
 			// A Plex playQueue probe and its decision request are separate
 			// foreground resolves. Preserve the verified first pick across that
@@ -1293,6 +1334,9 @@ func (s *Service) resolvePass(ctx context.Context, req core.ResolveRequest, prof
 	pin, pinNote := s.pinForResolve(req)
 	if pin != nil && !route.allowsExplicit(pin.Release) {
 		pin, pinNote = nil, ""
+	}
+	if pin == nil && pinNote == pinSkippedByRoutingNote {
+		s.notePinSkippedByRouting(ctx, req, pinNote)
 	}
 	if route != nil && route.fallback && route.pinStatus != "" && pinNote == "" {
 		pinNote = route.pinStatus
@@ -1387,10 +1431,10 @@ func (s *Service) resolvePass(ctx context.Context, req core.ResolveRequest, prof
 	}
 	sreq := s.explicitNumberedRequest(ctx, s.searchRequest(ctx, t))
 	mayHaveLocal := s.mayHaveLocalFileFor(ctx, sreq)
-	needArr := !req.PreferredOnly || req.Prefer == "" || strings.HasPrefix(req.Prefer, "arr:")
+	needArr := !req.PreferredOnly || req.Prefer == "" || strings.HasPrefix(req.Prefer, "arr:") || strings.HasPrefix(req.Prefer, "local:") || strings.HasPrefix(req.Prefer, core.VersionSelectorPrefix)
 	var localFiles []core.Release
 	if needArr && mayHaveLocal {
-		localFiles = s.arrFilesFor(ctx, sreq)
+		localFiles = s.localFilesFor(ctx, sreq)
 	}
 	preferLocal := core.IsAutoVersionSelector(req.Prefer)
 	waitForLocal := false
@@ -1418,43 +1462,12 @@ func (s *Service) resolvePass(ctx context.Context, req core.ResolveRequest, prof
 			localFiles = slices.DeleteFunc(localFiles, func(rel core.Release) bool { return exclude[rel.ID] })
 		}
 	}
-	// Arr can import an Ether download after the grab-time catalogue match
-	// missed. The mapped, authenticated stream file ties that grab to this
-	// title even when the release name alone could not.
-	if pin == nil && playbackSearch(ctx) && !req.PreferredOnly && core.IsAutoVersionSelector(req.Prefer) &&
-		!req.Client.Download && !core.DiscNavigation(ctx) {
-		localFiles = slices.DeleteFunc(localFiles, func(rel core.Release) bool {
-			return rel.ArrGrabID != "" && (exclude[rel.ArrGrabID] || excludedByRelease(req.ExcludeReleases, rel))
-		})
-		for _, rel := range localFiles {
-			if !s.usableArrGrab(t.Key, rel) || exclude[rel.ID] || !route.allowsExplicit(rel) {
-				continue
-			}
-			pick := req
-			pick.Prefer, pick.PreferredOnly = rel.ID, true
-			ct := pinCandidateTrace(rel)
-			ct.Pinned = false
-			trace.Candidates = append(trace.Candidates, ct)
-			cands := []candidate{{rel: rel, trace: len(trace.Candidates) - 1, langOK: true}}
-			if out, err := s.resolvePreferred(ctx, pick, nil, cands, &trace, 1); err == nil && out.resolution != nil {
-				if autoVersion(req.Prefer) {
-					selector, slotRelease = req.Prefer, rel.ID
-				}
-				return out.resolution, nil
-			} else if ctx.Err() != nil || errors.Is(err, core.ErrPreparing) {
-				return nil, err
-			}
-			core.NoteSearchIncomplete(ctx)
-			exclude[rel.ID] = true
-			req.Exclude = append(slices.Clone(req.Exclude), rel.ID)
-			trace.Err = ""
-		}
-	}
+	effectiveThreeD := releaseparse.EffectiveThreeDMode(profile.ThreeDMode, req.Client)
 	titleVC := s.viewerTitleChoiceForResolve(req, exclude)
-	if titleVC != nil && !route.allowsExplicit(titleVC.Release) {
+	if titleVC != nil && (!route.allowsExplicit(titleVC.Release) || effectiveThreeD == core.ThreeDRequire) {
 		titleVC = nil
 	}
-	if titleVC != nil {
+	if titleVC != nil && effectiveThreeD == core.ThreeDOff {
 		sreq := s.numberedRequest(ctx, s.searchRequest(ctx, t), true)
 		if s.rememberedChoiceRejectReason(titleVC.Release, sreq, exclude) == "" {
 			vResults := withRelease(nil, titleVC.Release)
@@ -1466,6 +1479,9 @@ func (s *Service) resolvePass(ctx context.Context, req core.ResolveRequest, prof
 			}
 			if cands, _, rankErr := s.rankCandidatesLocal(vCtx, req, sreq, profile, vResults, &trace, "", false); rankErr == nil && len(cands) > 0 {
 				if out, vErr := s.resolvePreferred(vCtx, vReq, nil, cands, &trace, 1); vErr == nil && out.resolution != nil {
+					if out.optimistic {
+						optimisticPick = true
+					}
 					if autoVersion(req.Prefer) {
 						selector, slotRelease = req.Prefer, titleVC.Release.ID
 					}
@@ -1477,12 +1493,22 @@ func (s *Service) resolvePass(ctx context.Context, req core.ResolveRequest, prof
 	}
 
 	showVC := s.viewerShowChoiceForResolve(req)
+	if effectiveThreeD == core.ThreeDRequire {
+		showVC = nil
+	}
 
 	ctx, inconclusive := withUnverifiedPool(ctx)
 	if preferredOnly && !core.IsAutoVersionSelector(requestedPreference) && !core.AutomaticVersion(ctx) && !core.SpeculativeIndexerWork(ctx) {
 		ctx = context.WithValue(ctx, manualHealthFallbackKey{}, true)
 	}
 	defer func() {
+		if resolved != nil {
+			if payloads := inconclusive.verifiedAlternates(resolved.Alternates); len(payloads) > 0 {
+				copy := *resolved
+				copy.VerifiedAlternates = payloads
+				resolved = &copy
+			}
+		}
 		if errors.Is(resolveErr, errHealthBudget) && ctx.Err() == nil {
 			resolveErr = inconclusive.continuation(resolveErr, &trace)
 		}
@@ -1498,6 +1524,21 @@ func (s *Service) resolvePass(ctx context.Context, req core.ResolveRequest, prof
 		s.mu.Unlock()
 	}
 	prepared := preparedAutoSource(ctx)
+	var playPick recentWarmPick
+	if playbackSearch(ctx) {
+		if key, ok := playPickKey(req); ok {
+			playPick = s.peekWarmPick(key)
+		}
+	}
+	// Preserve a verified play's exact payload as ranking input even when
+	// its profile has changed or another release now ranks ahead of it.
+	if prepared == nil && len(playPick.nzb) > 0 && rememberedVersionEligible(req.Client.Protocol, playPick.release) &&
+		(playPick.verified && playPick.profile != profileIdentity ||
+			playPick.optimistic && s.recentlyVerifiedKeys(ctx, s.allVerificationKeys(playPick.release))) {
+		prepared = &core.Resolution{Title: t.Key, Release: playPick.release, NZB: playPick.nzb,
+			HealthVerified: true, ProfileIdentity: playPick.profile}
+		ctx = context.WithValue(ctx, preparedAutoKey{}, prepared)
+	}
 	var preparedAlternates []core.Release
 	if prepared != nil && !route.allows(prepared.Release) {
 		preparedAlternates = routedReleases(ctx, prepared.Alternates)
@@ -1507,9 +1548,18 @@ func (s *Service) resolvePass(ctx context.Context, req core.ResolveRequest, prof
 	if prepared != nil {
 		core.NotePrivate(ctx, []core.Release{prepared.Release})
 		core.NotePrivate(ctx, prepared.Alternates)
+		defer func() {
+			if resolved != nil && resolved.HealthVerified && preparedMatchesRelease(prepared, resolved.Release) &&
+				bytes.Equal(resolved.NZB, prepared.NZB) {
+				trace.PlaybackReason = verifiedReuseReason
+				copy := *resolved
+				copy.SelectionDetail = verifiedReuseReason
+				resolved = &copy
+			}
+		}()
 	}
 	hdrAuto := velaHDRSourcePreference(req.Client, profile) && core.IsAutoVersionSelector(req.Prefer)
-	library, hit, retry, libErr := s.libraryCandidates(ctx, req, sreq, profile, fp, &trace, forgotten || hdrAuto || preferLocal && (playbackSearch(ctx) || len(localFiles) > 0))
+	library, hit, retry, libErr := s.libraryCandidates(ctx, req, sreq, profile, fp, &trace, forgotten || hdrAuto || prepared != nil || preferLocal && (playbackSearch(ctx) || len(localFiles) > 0))
 	library = append(library, localFiles...)
 	if libErr != nil {
 		trace.Err = libErr.Error()
@@ -1519,6 +1569,12 @@ func (s *Service) resolvePass(ctx context.Context, req core.ResolveRequest, prof
 		return hit, nil
 	}
 	early := newSearchPreparation(ctx, s, req, sreq, profile, pinID, waitForLocal)
+	profileChanged := prepared != nil && prepared.ProfileIdentity != "" && prepared.ProfileIdentity != profileIdentity
+	if profileChanged {
+		// A partial search containing only the remembered release cannot
+		// establish what ranks first for the new profile.
+		early.disabled = true
+	}
 	early.shareSearch = !retry && !forgotten && !hasExclude && !req.PreferredOnly &&
 		playbackSearch(ctx) && core.IsAutoVersionSelector(req.Prefer) && !core.DiscNavigation(ctx) &&
 		!core.PlaybackAudioSearch(ctx).PrefersVerifiedAudio() && !core.PlaybackAudioSearch(ctx).Exhausted()
@@ -1546,12 +1602,8 @@ func (s *Service) resolvePass(ctx context.Context, req core.ResolveRequest, prof
 	if !retry && !forgotten && pin == nil && showVC == nil && titleVC == nil && !waitForLocal &&
 		playbackSearch(ctx) && preferLocal && !req.PreferredOnly &&
 		!req.Client.Download && req.Client.BroadcastBitrateKbps == 0 && !core.DiscNavigation(ctx) && !channelAvailabilityCheck(ctx) {
-		pick := recentWarmPick{}
-		if key, ok := playPickKey(req); ok {
-			pick = s.peekWarmPick(key)
-		}
-		if res := s.reuseVerifiedPlay(ctx, req, sreq, profile, prepared, pick, library, discovered, &trace); res != nil {
-			optimisticPick = pick.optimistic
+		if res := s.reuseVerifiedPlay(ctx, req, sreq, profile, prepared, playPick, library, discovered, &trace); res != nil {
+			optimisticPick = playPick.optimistic
 			if req.Prefer != "" {
 				selector, slotRelease = req.Prefer, res.Release.ID
 			}
@@ -1673,8 +1725,14 @@ func (s *Service) resolvePass(ctx context.Context, req core.ResolveRequest, prof
 	// that release as ranking input instead of waiting for the fleet again.
 	exactChoice := core.PlaybackVersionOfferDetails(ctx, req.Prefer)
 	if req.PreferredOnly && exactChoice.ExactChoice {
-		results, _ = s.peekSearchCacheFor(sreq)
-		results = withRelease(results, exactChoice.Release)
+		if core.DiscNavigation(ctx) {
+			// A different result with the same content ID must not replace
+			// the concrete backup attached to this disc handle.
+			results = []core.Release{exactChoice.Release}
+		} else {
+			results, _ = s.peekSearchCacheFor(sreq)
+			results = withRelease(results, exactChoice.Release)
+		}
 		cached = true
 	} else if core.DiscNavigation(ctx) && req.PreferredOnly && req.Prefer != "" {
 		if rel, key, ok := s.LookupReleaseMeta(req.Prefer); ok && key == t.Key && releaseparse.DiscBackupFormat(rel.Name) != "" {
@@ -1689,8 +1747,18 @@ func (s *Service) resolvePass(ctx context.Context, req core.ResolveRequest, prof
 	cachedIncomplete := false
 	if !cached {
 		searchCtx, hitCoverage := core.WithSearchCoverage(searchCtx)
+		if profileChanged {
+			if entry, ok := s.searchEntryFor(sreq); !ok || entry.incomplete {
+				forceFresh = true
+			}
+		}
+		if retry || forgotten {
+			// Answers another search fetched are not what this one is for.
+			searchCtx = core.WithOwnSourceRequests(searchCtx)
+		}
 		results, cached, searchErr = s.searchWithNumbering(searchCtx, &sreq, forceFresh)
-		cachedIncomplete = cached && hitCoverage.Incomplete()
+		_, gapOnly := hitCoverage.GapOnly()
+		cachedIncomplete = cached && hitCoverage.Incomplete() && !gapOnly
 	}
 	if os.Getenv("ETHER_TRACE_PLAYBACK") != "" {
 		s.log.Info("playback trace: resolver.searchCached",
@@ -1724,7 +1792,7 @@ func (s *Service) resolvePass(ctx context.Context, req core.ResolveRequest, prof
 	offer := core.PlaybackVersionOffer(ctx, req.Prefer)
 	if searchErr != nil {
 		core.NoteSearchIncomplete(ctx) // the search did not finish
-		if prepared == nil && pin == nil && offer.ID == "" && len(discovered) == 0 && len(library) == 0 {
+		if prepared == nil && pin == nil && titleVC == nil && offer.ID == "" && len(discovered) == 0 && len(library) == 0 {
 			trace.Err = searchErr.Error()
 			return nil, searchErr
 		}
@@ -1757,6 +1825,9 @@ func (s *Service) resolvePass(ctx context.Context, req core.ResolveRequest, prof
 		for _, alt := range prepared.Alternates {
 			results = withRelease(results, alt)
 		}
+	}
+	if titleVC != nil && s.rememberedChoiceRejectReason(titleVC.Release, sreq, exclude) == "" {
+		results = withRelease(results, titleVC.Release)
 	}
 	if pin != nil {
 		results = withRelease(results, pin.Release)
@@ -1837,10 +1908,31 @@ func (s *Service) resolvePass(ctx context.Context, req core.ResolveRequest, prof
 		}
 	}
 
+	// A remembered 2D viewer choice from another profile or play yields when a
+	// preferred 3D release is available, and still applies as a 2D fallback.
+	hasPreferredStereo := slices.ContainsFunc(cands, func(c candidate) bool { return c.preferredStereo })
+	if titleVC != nil && !hasPreferredStereo {
+		for i := range cands {
+			if cands[i].rel.ID != titleVC.Release.ID {
+				continue
+			}
+			if idx, payload, verr := s.validateCandidates(ctx, cands[i:i+1], &trace, 0); verr == nil && idx >= 0 {
+				trace.Winner = cands[i].rel.ID
+				s.setAvailability(ctx, int64(t.Key), true, s.searchTTL())
+				if autoVersion(req.Prefer) {
+					selector, slotRelease = req.Prefer, cands[i].rel.ID
+				}
+				choiceReason = "your saved version choice"
+				return s.resolution(t.Key, cands[i:i+1], 0, payload, &trace), nil
+			}
+			break
+		}
+	}
+
 	// Show-level episode preference (e.g. "4K DV" or "1080p Remux") applies in
 	// the Auto slot ahead of owner quality rules. If no matching
 	// healthy release exists, fall back silently.
-	if showVC != nil {
+	if showVC != nil && !hasPreferredStereo {
 		showPool := acceptableVariantAudio(clearIdentityVariants(cands))
 		if matched := s.matchShowChoiceCandidates(showVC, showPool, req.Client.Protocol); len(matched) > 0 {
 			if idx, payload, verr := s.validateCandidates(ctx, matched, &trace, 0); verr == nil && idx >= 0 {
@@ -1962,6 +2054,9 @@ func (s *Service) resolvePass(ctx context.Context, req core.ResolveRequest, prof
 	// is Play's second pass. What speculative work did not find proves
 	// nothing about the title, so it is not remembered unavailable either.
 	if req.PreferredOnly && len(cands) == 0 {
+		if errors.Is(searchErr, core.ErrBudgetExhausted) {
+			return nil, searchErr
+		}
 		return nil, core.ErrNotAvailable
 	}
 	speculative := core.SpeculativeIndexerWork(ctx)
@@ -2051,7 +2146,10 @@ func (s *Service) resolvePass(ctx context.Context, req core.ResolveRequest, prof
 		}
 		exhausted = !rescueSkipped && rescueTried
 		trace.Err = "no acceptable candidates"
-		return nil, failed(fmt.Errorf("%q: %w", t.Title, core.ErrNotAvailable))
+		if ctx.Err() != nil {
+			return nil, failed(ctx.Err())
+		}
+		return nil, failed(&core.NoProfileReleaseError{Profile: profile.Name})
 	}
 
 	if req.Prefer == "" && pin == nil {
@@ -2075,6 +2173,17 @@ func (s *Service) resolvePass(ctx context.Context, req core.ResolveRequest, prof
 		s.preferReadyVelaVideoCopy(ctx, req, cands, &trace)
 	}
 	early.attach(cands)
+	// A viewer's pick of a listed release (Jellyfin and Emby open a picked
+	// version as the exact release the menu showed) reuses a check run
+	// ahead of its Play. Auto, a pin, a remembered choice, an automatic
+	// version and a warm-up never come here: they did not pick this release.
+	var pickedChecks candidateChecks
+	defer pickedChecks.close()
+	if pin == nil && req.Prefer != "" && req.Prefer == requestedPreference && !core.IsAutoVersionSelector(req.Prefer) &&
+		!core.IsExplicitVersionSlotSelector(req.Prefer) && !core.AutomaticVersion(ctx) &&
+		!core.IsSpeculative(ctx) && !core.SpeculativeIndexerWork(ctx) {
+		s.adoptPickedReleasePrecheck(ctx, t.Key, cands, req.Prefer, &pickedChecks)
+	}
 	// resolvePreferred drops the preferred release from cands in place.
 	var preferredCand *candidate
 	if prefer := cmp.Or(req.Prefer, pinID); prefer != "" {
@@ -2118,6 +2227,9 @@ func (s *Service) resolvePass(ctx context.Context, req core.ResolveRequest, prof
 		return nil, err
 	}
 	if preferred.resolution != nil {
+		if preferred.optimistic {
+			optimisticPick = true
+		}
 		return preferred.resolution, nil
 	}
 	// Keep candidates tried before the main slate in playback order so their
@@ -2143,13 +2255,19 @@ func (s *Service) resolvePass(ctx context.Context, req core.ResolveRequest, prof
 		}
 	}
 
+	// A viewer's Auto Play lets an already healthy equivalent source win
+	// without a fresh grace on top of the time discovery already spent.
+	if playbackSearch(ctx) && core.IsAutoVersionSelector(req.Prefer) && !req.PreferredOnly &&
+		pin == nil && titleVC == nil && showVC == nil {
+		ctx = withEquivalentGrace(ctx, early.firstArrival())
+	}
 	prepareStart := time.Now()
 	var checks candidateChecks
 	defer checks.close()
 	cands = s.prepareSources(ctx, cands, req.Title, &trace, &checks)
 	if shareWarmPick && !warming && playbackSearch(ctx) && titleVC == nil && pin == nil && showVC == nil &&
 		!forgotten && !retry && !channelAvailabilityCheck(ctx) && !rcfg.OptimisticStart {
-		if res := s.reuseWarmPick(ctx, warmKey, cands, inconclusive, &trace); res != nil {
+		if res := s.reuseWarmPick(ctx, warmKey, cands, inconclusive, &trace, profileIdentity); res != nil {
 			trace.SourcePreparationDuration = time.Since(prepareStart)
 			return res, nil
 		}
@@ -2176,7 +2294,15 @@ func (s *Service) resolvePass(ctx context.Context, req core.ResolveRequest, prof
 				}
 				return nil, errHealthBudget
 			}
-			nzb, err := s.fetchPlaybackCandidate(ctx, m.rel)
+			var nzb []byte
+			var err error
+			verified := preparedMatchesRelease(prepared, m.rel) && prepared.HealthVerified &&
+				s.preparedReadyValid(ctx, t.Key, m.rel, prepared.NZB)
+			if verified {
+				nzb = bytes.Clone(prepared.NZB)
+			} else {
+				nzb, err = s.fetchPlaybackCandidate(ctx, m.rel)
+			}
 			trace.Candidates[m.trace].Attempted = true
 			trace.Candidates[m.trace].FetchDuration = time.Since(at)
 			if err == nil {
@@ -2184,10 +2310,15 @@ func (s *Service) resolvePass(ctx context.Context, req core.ResolveRequest, prof
 				winner.rel, _ = s.learnReleaseContent(ctx, t.Key, winner.rel, nzb)
 				cands[0] = winner
 				trace.Winner = winner.rel.ID
-				trace.Candidates[winner.trace].Reason = "optimistic start: health check pending"
-				if core.PlaybackAudioSearch(ctx) == nil {
-					optimisticPick = true
-					s.optimisticCheck(winner.rel, nzb)
+				ct := &trace.Candidates[winner.trace]
+				if verified {
+					ct.HealthChecked, ct.Healthy, ct.reusedVerified = true, true, true
+				} else {
+					ct.Reason = "optimistic start: health check pending"
+					if core.PlaybackAudioSearch(ctx) == nil {
+						optimisticPick = true
+						s.optimisticCheck(winner.rel, nzb)
+					}
 				}
 				return s.resolution(t.Key, cands, 0, nzb, &trace), nil
 			}
@@ -2201,7 +2332,11 @@ func (s *Service) resolvePass(ctx context.Context, req core.ResolveRequest, prof
 			if permanentGrabFailure(err) {
 				s.recordFailedValidation(ctx, m.rel, validation{err: err})
 			} else if !permanentFailure(err) {
-				optimisticErr = err
+				if errors.Is(err, core.ErrBudgetExhausted) {
+					optimisticErr = errors.Join(optimisticErr, err)
+				} else if !errors.Is(optimisticErr, core.ErrBudgetExhausted) {
+					optimisticErr = err
+				}
 			}
 		}
 		cands = cands[1:]
@@ -2212,13 +2347,17 @@ func (s *Service) resolvePass(ctx context.Context, req core.ResolveRequest, prof
 	// failed. Then it plays, and the trace says why.
 	reference := s.referenceHeight(cands, req.Exclude)
 	var primary, downgrades []candidate
-	var primaryErr error
+	var primaryErr, budgetErr error
+	if errors.Is(optimisticErr, core.ErrBudgetExhausted) {
+		budgetErr = optimisticErr
+		optimisticErr = nil
+	}
 	primaryUncached := false
 	for batch := cands; ; {
 		check, lower := splitDowngrades(batch, reference)
 		downgrades = append(downgrades, lower...)
 		if len(check) > 0 {
-			index, nzb, verr := s.validateCandidates(ctx, check, &trace, rcfg.HealthRace)
+			index, nzb, verr := s.validateAutoSlate(ctx, check, &trace, rcfg.HealthRace)
 			if verr == nil && index >= 0 {
 				return s.acceptResolution(ctx, t.Key, check, index, nzb, &trace), nil
 			}
@@ -2254,6 +2393,13 @@ func (s *Service) resolvePass(ctx context.Context, req core.ResolveRequest, prof
 		batch = groupRepostCandidates(batch)
 		trace.SourcePreparationDuration += time.Since(at)
 		cands = append(cands, batch...)
+	}
+	if errors.Is(primaryErr, core.ErrBudgetExhausted) && ctx.Err() == nil &&
+		!errors.Is(primaryErr, errOnDemandForeground) && !errors.Is(primaryErr, errHealthBudget) {
+		// A quota refusal is about the indexer. Keep discovery and lower quality
+		// releases eligible, and report the refusal only if nothing plays.
+		budgetErr = errors.Join(budgetErr, primaryErr)
+		primaryErr = nil
 	}
 	if primaryErr != nil {
 		if ctx.Err() == nil && !errors.Is(primaryErr, errOnDemandForeground) && onlyUncachedOrDead(primary, &trace) {
@@ -2301,6 +2447,9 @@ func (s *Service) resolvePass(ctx context.Context, req core.ResolveRequest, prof
 					return s.acceptResolution(ctx, t.Key, rescuePrimary, index, nzb, &trace), nil
 				}
 				if verr != nil {
+					if errors.Is(verr, core.ErrBudgetExhausted) {
+						budgetErr = errors.Join(budgetErr, verr)
+					}
 					core.NoteSearchIncomplete(ctx)
 				}
 			}
@@ -2318,6 +2467,9 @@ func (s *Service) resolvePass(ctx context.Context, req core.ResolveRequest, prof
 			trace.Downgrade = downgradeNote(reference, downgrades[index].rel, len(primary) > 0)
 			s.log.Info("resolver: playing a lower quality", "title", t.Title, "release_ref", logredact.Fingerprint(downgrades[index].rel.ID), "reason", trace.Downgrade)
 			return s.acceptResolution(ctx, t.Key, downgrades, index, nzb, &trace), nil
+		}
+		if errors.Is(verr, core.ErrBudgetExhausted) {
+			budgetErr = errors.Join(budgetErr, verr)
 		}
 	}
 
@@ -2373,6 +2525,10 @@ func (s *Service) resolvePass(ctx context.Context, req core.ResolveRequest, prof
 	if optimisticErr != nil {
 		trace.Err = optimisticErr.Error()
 		return nil, fmt.Errorf("%w: %w", core.ErrDownloadWaiting, optimisticErr)
+	}
+	if budgetErr != nil {
+		trace.Err = budgetErr.Error()
+		return nil, budgetErr
 	}
 	// An unchecked add says nothing about title availability.
 	for _, c := range all {
@@ -2461,8 +2617,11 @@ func searchCacheKey(req core.SearchRequest) string {
 	if req.AttachedKey != 0 {
 		key += fmt.Sprintf("|attached:%s:%t", req.AttachedKey, req.AttachedOnly)
 	}
-	if req.EpisodeSource == core.MetadataTVDB {
-		key += "|tvdb:" + req.Released.UTC().Format(time.DateOnly)
+	order := req.EffectiveEpisodeOrder()
+	if order.Source == core.MetadataTVDB {
+		key += "|tvdb:" + order.Kind + ":" + req.Released.UTC().Format(time.DateOnly)
+	} else if order.Source != core.MetadataTMDB || order.Kind != core.OrderAired {
+		key += "|order:" + string(order.Source) + ":" + order.Kind
 	}
 	return key
 }
@@ -2491,6 +2650,9 @@ func withSearchEnrichment(req, from core.SearchRequest) core.SearchRequest {
 	req.AltSeason, req.AltEpisode = from.AltSeason, from.AltEpisode
 	req.ReleaseAliases, req.ReleasePackTargets, req.ReleaseNumberingKnown = from.ReleaseAliases, from.ReleasePackTargets, from.ReleaseNumberingKnown
 	req.Cour, req.CourEpisode, req.CourTVDBSeason, req.CourTVDBEpisode = from.Cour, from.CourEpisode, from.CourTVDBSeason, from.CourTVDBEpisode
+	if req.ShowEpisodeCount == 0 && from.ShowEpisodeCount > 0 {
+		req.ShowEpisodeCount = from.ShowEpisodeCount
+	}
 	return req
 }
 
@@ -2553,7 +2715,7 @@ func (s *Service) searchRescue(ctx context.Context, req core.SearchRequest) ([]c
 		// neither proves absence nor stands as the fleet's answer.
 		core.NoteSearchIncomplete(ctx)
 	}
-	results = s.normalizeSearchResults(req, results)
+	results = s.normalizeSearchResults(req, s.stripNativeLocalFiles(results))
 	if rctx.Err() != nil {
 		gather.MarkIncomplete()
 	}
@@ -2587,7 +2749,7 @@ func (s *Service) searchRescue(ctx context.Context, req core.SearchRequest) ([]c
 		s.searchCache[primaryKey] = pe
 	}
 	s.mu.Unlock()
-	s.InvalidateDetailVariants()
+	s.RefreshDetailVariants()
 	return results, "live-complete"
 }
 
@@ -2622,7 +2784,7 @@ func (s *Service) searchRescueRows(ctx context.Context, req core.SearchRequest, 
 	if err != nil && len(results) == 0 {
 		return nil
 	}
-	results = slices.Clone(expandReleaseFallbacks(results))
+	results = slices.Clone(expandReleaseFallbacks(s.stripNativeLocalFiles(results)))
 	for i := range results {
 		if results[i].Info.Title == "" && results[i].Info.Height == 0 && results[i].Info.Source == core.SourceUnknown {
 			results[i].Info = releaseparse.Parse(results[i].Name)
@@ -2640,7 +2802,7 @@ func (s *Service) searchRescueRows(ctx context.Context, req core.SearchRequest, 
 		s.searchCache[key] = searchCacheEntry{results: append([]core.Release(nil), results...), private: private.Hashes(), expires: s.now().Add(s.searchTTL()), refreshed: s.now(), req: req}
 		s.mu.Unlock()
 		if cacheSuffix == "|rescue" {
-			s.InvalidateDetailVariants()
+			s.RefreshDetailVariants()
 		}
 	}
 	return results
@@ -2719,6 +2881,8 @@ func (s *Service) searchCached(ctx context.Context, req core.SearchRequest, fres
 		if entry.incomplete {
 			core.NoteSearchIncomplete(ctx)
 			gather.MarkIncomplete()
+		} else if !entry.gapUntil.IsZero() {
+			core.NoteSearchGap(ctx, entry.gapUntil)
 		}
 		if ls != nil {
 			s.finishLiveSearch(ls, cached)
@@ -2786,7 +2950,11 @@ func (s *Service) searchCached(ctx context.Context, req core.SearchRequest, fres
 				bound = t.C
 				prep = early
 			}
+			joined := time.Now()
 			results, complete, err := refill.wait(ctx, req, prep, bound)
+			if playbackSearch(ctx) {
+				s.logJoinedSearch(refill, joined, results, complete, err)
+			}
 			if err != nil || len(results) > 0 {
 				core.NoteSearchIncomplete(ctx)
 				gather.MarkIncomplete()
@@ -2816,6 +2984,17 @@ func (s *Service) searchCached(ctx context.Context, req core.SearchRequest, fres
 		}
 		return nil, false, errSpeculativePaused
 	}
+	// A fresh Play never waits on a detail page's search, but its early
+	// checks take that search's rows as they arrive, while Play's own
+	// requests share the same sources' requests (newznab searchFlights).
+	if fresh && early != nil && playbackSearch(ctx) && ctx.Value(refillSearchContextKey{}) == nil && !core.OwnSourceRequests(ctx) {
+		s.bgMu.Lock()
+		refill := s.refills[key]
+		s.bgMu.Unlock()
+		if refill.done != nil && refill.searchesFresh() {
+			defer early.feedFrom(s, refill, req)()
+		}
+	}
 	// Keep fleet coverage separate from other searches in this Resolve.
 	// An early handoff marks the caller incomplete while the fleet can
 	// still finish and upgrade its cache entry.
@@ -2842,6 +3021,8 @@ func (s *Service) searchCached(ctx context.Context, req core.SearchRequest, fres
 				if answer.incomplete {
 					core.NoteSearchIncomplete(ctx)
 					gather.MarkIncomplete()
+				} else if !answer.gapUntil.IsZero() {
+					core.NoteSearchGap(ctx, answer.gapUntil)
 				}
 				return answer.results, false, nil
 			}
@@ -2875,6 +3056,10 @@ func (s *Service) searchCached(ctx context.Context, req core.SearchRequest, fres
 		var streamedMu sync.Mutex
 		season := core.SeasonLookupFrom(ctx) != nil
 		results, err = streaming.SearchWith(searchCtx, req, func(batch []core.Release) {
+			batch = s.stripNativeLocalFiles(batch)
+			if len(batch) == 0 {
+				return
+			}
 			ls.add(s, batch)
 			if season {
 				streamedMu.Lock()
@@ -2902,15 +3087,16 @@ func (s *Service) searchCached(ctx context.Context, req core.SearchRequest, fres
 		}
 		return nil, false, err
 	}
-	results = s.normalizeSearchResults(req, results)
+	results = s.normalizeSearchResults(req, s.stripNativeLocalFiles(results))
 	if partial {
 		core.NoteSearchIncomplete(ctx)
 		gather.MarkIncomplete()
 	}
 	if !liveOwnedByBg {
+		incomplete, gapUntil := s.searchCoverage(coverage, results)
 		s.publishSearchAnswer(searchCtx, ls, searchCacheEntry{
 			req: req, results: results, private: private.Hashes(),
-			incomplete: partial || coverage.Incomplete() || ctx.Err() != nil,
+			incomplete: partial || incomplete || ctx.Err() != nil, gapUntil: gapUntil,
 		})
 		s.finishLiveSearch(ls, results)
 	}
@@ -2932,7 +3118,7 @@ func unionHashes(a, b []string) []string {
 // rememberSearchResults normalizes a completed fleet answer and writes the
 // search cache. Used when a progressive Play start left discovery running.
 func (s *Service) rememberSearchResults(req core.SearchRequest, results []core.Release) {
-	results = s.normalizeSearchResults(req, results)
+	results = s.normalizeSearchResults(req, s.stripNativeLocalFiles(results))
 	s.storeSearchCache(req, results)
 }
 
@@ -2977,6 +3163,18 @@ func (s *Service) storeSearchCache(req core.SearchRequest, results []core.Releas
 
 const incompleteSearchTTL = 30 * time.Second
 
+// searchCoverage reports whether a fleet answer is incomplete. One that
+// lacks only indexers Ether refused without a request (core.NoteSearchGap)
+// is not: gapUntil is when the first of them can be asked again, and the
+// answer is cached like a complete one until then. One that found nothing
+// stays incomplete, since a refused indexer may hold the title.
+func (s *Service) searchCoverage(coverage *core.SearchCoverage, results []core.Release) (incomplete bool, gapUntil time.Time) {
+	if until, gapOnly := coverage.GapOnly(); gapOnly && len(results) > 0 && until.After(s.now()) {
+		return false, until
+	}
+	return coverage.Incomplete(), time.Time{}
+}
+
 // publishSearchAnswer records the shared fleet answer before waking followers.
 func (s *Service) publishSearchAnswer(ctx context.Context, ls *liveSearch, entry searchCacheEntry) {
 	// A drawer's episode search can include rows derived from a season
@@ -2991,6 +3189,7 @@ func (s *Service) publishSearchAnswer(ctx context.Context, ls *liveSearch, entry
 }
 
 func (s *Service) storeSearchCacheEntry(entry searchCacheEntry, write *searchWrite) {
+	entry.results = s.stripNativeLocalFiles(entry.results)
 	if entry.incomplete && len(entry.results) == 0 {
 		return
 	}
@@ -3013,6 +3212,9 @@ func (s *Service) storeSearchCacheEntry(entry searchCacheEntry, write *searchWri
 	} else if len(entry.results) == 0 {
 		ttl = min(ttl, freshReleaseCooloff)
 	}
+	if !entry.incomplete && !entry.gapUntil.IsZero() {
+		ttl = min(ttl, entry.gapUntil.Sub(now))
+	}
 	entry.results = slices.Clone(entry.results)
 	if entry.incomplete && old.incomplete && len(old.results) > 0 && now.Before(old.expires) &&
 		old.serves(entry.req) && entry.serves(old.req) &&
@@ -3026,7 +3228,7 @@ func (s *Service) storeSearchCacheEntry(entry searchCacheEntry, write *searchWri
 	s.searchCache[key] = entry
 	s.mu.Unlock()
 	s.notifyLiveWaiters(key)
-	s.InvalidateDetailVariants()
+	s.RefreshDetailVariants()
 }
 
 // rankCandidates is scoreCandidates with the owner's pinned release id
@@ -3046,6 +3248,9 @@ func (s *Service) rankCandidatesLocal(ctx context.Context, req core.ResolveReque
 }
 
 func (s *Service) rankCandidatesWith(ctx context.Context, req core.ResolveRequest, sreq core.SearchRequest, profile core.QualityProfile, results []core.Release, trace *Trace, pinID string, allowSync, allowWarm bool) ([]candidate, bool, error) {
+	if req.Title == nil {
+		return nil, false, core.ErrNotFound
+	}
 	policy, err := s.compileRules(profile.ReleaseRules)
 	if err != nil {
 		return nil, true, err
@@ -3094,11 +3299,14 @@ type rankEnv struct {
 func (env *rankEnv) audio(profile core.QualityProfile, req core.ResolveRequest) {
 	env.wanted = wantedAudio(profile, req.User, env.lang)
 	env.accepted = acceptedAudio(profile, req.User, env.lang, req.Title)
-	env.wantedSubs = wantedSubtitles(req.User, env.lang)
+	env.wantedSubs = wantedSubtitles(req.User)
 }
 
 // rankWith is rankCandidates with its environment already prepared.
 func (s *Service) rankWith(ctx context.Context, env rankEnv, req core.ResolveRequest, sreq core.SearchRequest, profile core.QualityProfile, results []core.Release, trace *Trace, pinID string) ([]candidate, bool, error) {
+	if req.Title == nil {
+		return nil, false, core.ErrNotFound
+	}
 	results = routedReleases(ctx, results)
 	if !core.LocalResponse(ctx) {
 		s.prepareSeriesYears(ctx, req.Title, sreq, results)
@@ -3157,7 +3365,7 @@ func onlyUncachedOrDead(cands []candidate, tr *Trace) bool {
 
 func (s *Service) rankRejected(env rankEnv, key core.RatingKey, rel core.Release) bool {
 	if env.feedRejections != nil {
-		return slices.ContainsFunc(env.feedRejections[key], func(old core.Release) bool { return nearRelease(old, rel) })
+		return s.titleReleaseBlocked(key, rel.ID) || slices.ContainsFunc(env.feedRejections[key], func(old core.Release) bool { return nearRelease(old, rel) })
 	}
 	return s.rejectedFor(key, rel)
 }
@@ -3165,11 +3373,15 @@ func (s *Service) rankRejected(env rankEnv, key core.RatingKey, rel core.Release
 func (s *Service) rankPass(ctx context.Context, env rankEnv, req core.ResolveRequest, sreq core.SearchRequest, profile core.QualityProfile, results []core.Release, trace *Trace, pinID string) ([]candidate, bool, releaseTitleRejections, error) {
 	var titleRej releaseTitleRejections
 	t := req.Title
+	if t == nil {
+		return nil, false, titleRej, core.ErrNotFound
+	}
 	videoOff, remoteCap := s.transcodeSettingsFor(req.Client)
 	menu, _ := ctx.Value(versionMenuKey{}).(bool)
+	effectiveThreeD := releaseparse.EffectiveThreeDMode(profile.ThreeDMode, req.Client)
 	var rankKey [32]byte
 	var reuseRanking bool
-	if profile.ThreeDMode == "" && len(results) > 0 && (menu || playbackSearch(ctx) && !channelAvailabilityCheck(ctx) && !core.DiscNavigation(ctx)) {
+	if effectiveThreeD == core.ThreeDOff && len(results) > 0 && (menu || playbackSearch(ctx) && !channelAvailabilityCheck(ctx) && !core.DiscNavigation(ctx)) {
 		rankKey, reuseRanking = s.versionRankingKey(req, sreq, profile, pinID)
 	}
 	if menu && reuseRanking && ctx.Value(usenetRoutingKey{}) == nil {
@@ -3226,7 +3438,6 @@ func (s *Service) rankPass(ctx context.Context, env rankEnv, req core.ResolveReq
 	}
 	original := titleOriginalLanguage(t)
 	preferOriginal := original != "" && releasepolicy.PrefersOriginalAudio(profile, req.User)
-	preferSubs := prefersViewerSubtitles(profile, req.User)
 	var cands []candidate
 	sourceDecision, _ := core.PlaybackSourceDecision(ctx)
 	prepared, _ := ctx.Value(preparedVideoKey{}).(preparedVideo)
@@ -3300,7 +3511,7 @@ func (s *Service) rankPass(ctx context.Context, env rankEnv, req core.ResolveReq
 			rel.Target.WantedLanguages = movieLangs
 			rel.Target.OriginalLanguage = movieOrig
 		}
-		ct := CandidateTrace{IndexerID: rel.IndexerID, ReleaseID: rel.ID, Name: rel.Name, Indexer: rel.Indexer, Size: rel.Size, Height: rel.Info.Height}
+		ct := CandidateTrace{IndexerID: rel.IndexerID, ReleaseID: rel.ID, Name: rel.Name, Indexer: rel.Indexer, Size: rel.Size, Height: rel.Info.Height, localFile: rel.GrantedLocalFile()}
 		if rel.Target != nil {
 			ct.PackID = rel.Target.PackID
 		}
@@ -3356,7 +3567,7 @@ func (s *Service) rankPass(ctx context.Context, env rankEnv, req core.ResolveReq
 		var reason string
 		identityReason := identity.reject(rel, t, candidateReq)
 		identityEv := identity.evidence(rel, t, candidateReq)
-		if profile.ThreeDMode == core.ThreeDRequire && !isStereo && !menu && !explicitVersion {
+		if effectiveThreeD == core.ThreeDRequire && !isStereo && !menu && !explicitVersion {
 			reason = "profile requires 3D"
 		} else if excludedByRelease(env.excludeReleases, rel) || core.PlaybackAudioSearch(ctx).KnownWrong(rel) {
 			reason = "excluded (already tried)"
@@ -3452,10 +3663,6 @@ func (s *Service) rankPass(ctx context.Context, env rankEnv, req core.ResolveReq
 		}
 		hasSubs := releaseHasWantedSubtitles(rel, probe, probed, env.wantedSubs)
 		trackPreference := candidateTrackPreference(langRel, probe, probed, probedLangs, anyProbedAudio, t, original, wanted, prefLang, preferOriginal, langActive, inferAddonOrder, langMatch)
-		preferredSubtitles := langOK && preferSubs && hasSubs
-		// Within a quality group, prefer wanted subtitles even if the audio
-		// needs conversion. Leave video transcodes to the profile's scores.
-		subtitlePriority := preferredSubtitles && !releaseNeedsVideoTranscode(rel, t, req.Client, 0)
 		lowBitrate := bitrateScore(sizedForEpisode(rel), t) < 0
 		starved := lowBitrate || upscales[ri]
 		yearGuessed := seriesYearGuessed(rel, sreq)
@@ -3572,7 +3779,7 @@ func (s *Service) rankPass(ctx context.Context, env rankEnv, req core.ResolveReq
 				note("series year differs but names no other show: ranked after correctly-labelled releases")
 			}
 			if localFirst {
-				note("local file preferred")
+				note(localFilePreferred)
 			} else if prefLang != "" && !addonOrdered {
 				switch {
 				case langMatch.Matched && langMatch.Rank == 0:
@@ -3612,7 +3819,7 @@ func (s *Service) rankPass(ctx context.Context, env rankEnv, req core.ResolveReq
 		if addonOrdered {
 			cf = 0
 		}
-		cands = append(cands, candidate{audioEvidence: core.PlaybackAudioSearch(ctx).Evidence(rel, probe), media: probe, rangeFit: ct.rangeFit, videoPenalty: videoPenalty, videoProbed: probed && probe.Video() != nil, audio: audio, localFirst: localFirst, seasonEvidence: seasonEvidence, identityWeak: identity.ambiguous(rel, t, candidateReq), identityConflict: namesake && identityEv == "" && episodeRegionConflict(rel, t), audioUnverified: audioUnverified, unverifiedLangs: unverifiedLangs, fallback: belowQuality, belowScore: belowScore, counted: sc.counted, policy: policyResult, rel: rel, trace: tr, verified: verified, langOK: langOK, preferredSubtitles: preferredSubtitles, trackPreference: trackPreference, subtitlePriority: subtitlePriority, langRank: langRank, starved: starved, bandwidth: bandwidth, preDeliveryBandwidth: baseBandwidth, deliveryDemotion: deliveryDemotion, delivery: delivery, yearGuessed: yearGuessed, cf: cf, keys: keys})
+		cands = append(cands, candidate{audioEvidence: core.PlaybackAudioSearch(ctx).Evidence(rel, probe), media: probe, rangeFit: ct.rangeFit, preferredStereo: videoPenalty == 0 && autoStereo, videoPenalty: videoPenalty, videoProbed: probed && probe.Video() != nil, audio: audio, localFirst: localFirst, seasonEvidence: seasonEvidence, identityWeak: identity.ambiguous(rel, t, candidateReq), identityConflict: namesake && identityEv == "" && episodeRegionConflict(rel, t), audioUnverified: audioUnverified, unverifiedLangs: unverifiedLangs, fallback: belowQuality, belowScore: belowScore, counted: sc.counted, policy: policyResult, rel: rel, trace: tr, verified: verified, langOK: langOK, hasViewerSubtitles: hasSubs, trackPreference: trackPreference, langRank: langRank, starved: starved, bandwidth: bandwidth, preDeliveryBandwidth: baseBandwidth, deliveryDemotion: deliveryDemotion, delivery: delivery, yearGuessed: yearGuessed, cf: cf, keys: keys})
 	}
 	if env.seaDex != nil && len(cands) > 0 {
 		s.addSeaDexScores(env.seaDex, cands, trace)
@@ -3635,8 +3842,14 @@ func (s *Service) rankPass(ctx context.Context, env rankEnv, req core.ResolveReq
 	}
 	if !inferAddonOrder && len(ordered) > 0 && core.IsAutoVersionSelector(req.Prefer) {
 		mode := rcfg.PreferDirectVersions
+		previous := ordered[0]
 		if !videoOff && !menu && playbackSearch(ctx) {
 			// Encoder capacity is checked against the measured primary at open.
+			// Audio conversion alone can break an otherwise playable tie.
+			if mode != "off" && pinID == "" && mobileAuto(req.Client) &&
+				(req.Client.Protocol == "jellyfin" || req.Client.Protocol == "emby") {
+				preferMobileAudioCopy(ordered)
+			}
 			mode = "off"
 		}
 		if videoOff && menu {
@@ -3645,7 +3858,6 @@ func (s *Service) rankPass(ctx context.Context, env rankEnv, req core.ResolveReq
 			// chosen preference weight to audio.
 			mode = "only"
 		}
-		previous := ordered[0]
 		ordered = rankDevicePlayback(ordered, mode, pinID, menu, trace, !videoOff && mobileAuto(req.Client))
 		if trace != nil && ordered[0].rel.ID != previous.rel.ID {
 			picked := ordered[0]
@@ -3657,18 +3869,6 @@ func (s *Service) rankPass(ctx context.Context, env rankEnv, req core.ResolveReq
 			}
 		}
 	}
-	if profile.ThreeDMode != "" {
-		sort.SliceStable(ordered, func(i, j int) bool {
-			a, b := ordered[i], ordered[j]
-			if (a.rel.ID == pinID) != (b.rel.ID == pinID) {
-				return a.rel.ID == pinID
-			}
-			if a.identityWeak != b.identityWeak {
-				return !a.identityWeak
-			}
-			return preferredStereo(a, profile, req.Client) && !preferredStereo(b, profile, req.Client)
-		})
-	}
 	capCtx := releasepolicy.Context{OriginalLanguage: titleOriginalLanguage(t)}
 	if hot != nil {
 		capCtx.ExternalMatch = func(r core.Release, c core.ReleaseCondition) (bool, bool) {
@@ -3678,6 +3878,9 @@ func (s *Service) rankPass(ctx context.Context, env rankEnv, req core.ResolveReq
 	ordered, capped := capUnverifiedAudioCandidates(ordered, results, sreq, exclude, policy, capCtx, profile, t, trace)
 	if capped {
 		clientRejected = true
+	}
+	if pinID == "" && !inferAddonOrder && !menu {
+		s.preferCachedUsenetPeers(ctx, req, ordered)
 	}
 	return ordered, clientRejected, titleRej, nil
 }
@@ -3727,7 +3930,7 @@ func (s *Service) orderCandidates(cands []candidate, title *core.Title, trace *T
 
 func (s *Service) orderPreferenceCandidates(cands []candidate, title *core.Title, trace *Trace) []candidate {
 	sort.SliceStable(cands, func(i, j int) bool {
-		return compareCandidates(cands[i], cands[j])
+		return compareCandidatesWithChapters(cands[i], cands[j])
 	})
 	cands = s.routeSources(cands, title, trace)
 	// Source preferences may reorder quality peers, but cannot promote an
@@ -4361,7 +4564,7 @@ func rejectPolicy(rel core.Release, t *core.Title, profile core.QualityProfile, 
 		if h := caps.VideoMaxHeights[codec]; h > 0 && rel.Info.Height > h {
 			return ReasonAboveClientMaxResolution
 		}
-		if h := clientreg.DecoderLevelHeight(codec, caps.VideoLevels[codec]); h > 0 && rel.Info.Height > h {
+		if h := clientreg.DecoderLevelHeight(codec, caps.VideoLevels[codec]); !caps.OwnerPlayback.Video && h > 0 && rel.Info.Height > h {
 			return ReasonAboveClientMaxResolution
 		}
 	}
@@ -4389,12 +4592,12 @@ func rejectPolicy(rel core.Release, t *core.Title, profile core.QualityProfile, 
 		}
 	}
 	// Size sanity against runtime. An explicit pick may be smaller than
-	// the profile floor. The maximum is a ceiling: it holds unless the
-	// owner opted in to higher versions. The absolute implausibility
-	// floor always applies. A season pack's size is the whole season's,
-	// so it is not checked.
+	// the profile floor. The maximum is a ceiling unless the owner opted
+	// in to higher versions. Native local files already have a library
+	// match, so a byte count cannot distinguish a sample from a short film.
+	// A season pack's size is the whole season's, so it is not checked.
 	size := sizedForEpisode(rel).Size
-	if size > 0 && size < 5<<20 {
+	if size > 0 && size < 5<<20 && !isNativeLocalFile(rel) {
 		return "implausibly small"
 	}
 	if size > 0 && t.Runtime > 0 {
@@ -4588,7 +4791,7 @@ func withTarget(rel core.Release, sreq core.SearchRequest) core.Release {
 			target.Season, target.Episode = targetSeason, targetEpisode
 			target.CanonicalSeason, target.CanonicalEpisode = 0, 0
 		}
-		target.Aliases, target.SeasonSplit = aliases, false
+		target.Aliases, target.SeasonSplit, target.EpisodeOrder = aliases, false, core.EpisodeOrder{}
 		if alternate || len(aliases) > 0 {
 			target.CanonicalSeason, target.CanonicalEpisode = sreq.Season, sreq.Episode
 		}

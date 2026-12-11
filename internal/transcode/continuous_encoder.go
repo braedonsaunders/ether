@@ -38,7 +38,18 @@ type continuousEncoder struct {
 	stream        *continuousFanout
 	store         *continuousStore
 	m             *Manager
+	hw            *hardwareState
 	slot          *transcodeSlot
+}
+
+func (e *continuousEncoder) hardware() *hardwareState {
+	if e != nil && e.hw != nil {
+		return e.hw
+	}
+	if e != nil && e.m != nil {
+		return e.m.hardware()
+	}
+	return emptyHardwareState
 }
 
 func (e *continuousEncoder) SetSlotGroup(multiviewGroup string) {
@@ -100,11 +111,12 @@ func (e *continuousEncoder) recoverFromEncoderFailure(child **continuousChild, t
 		e.forceCPU = true
 	}
 	if e.m != nil && e.m.log != nil {
-		accel := e.m.hw
+		hw := e.hardware()
+		accel := hw.hw
 		if e.forceCPU && !old.hardware {
 			accel = core.HWAccel{Name: AccelNone}
 		}
-		enc, _ := videoEncoder(e.req.Decision.VideoCodec, accel, e.m.feat)
+		enc, _ := videoEncoder(e.req.Decision.VideoCodec, accel, hw.feat)
 		e.m.log.Warn(message,
 			"session", e.req.SessionID,
 			"hwaccel", accel.Name,
@@ -187,6 +199,7 @@ func (m *Manager) StartEncoder(ctx context.Context, r EncoderRequest) (Continuou
 		writeMu:           make(chan struct{}, 1),
 		stream:            newContinuousFanout(),
 		m:                 m,
+		hw:                m.hardware(),
 		slot:              slot,
 	}
 	enc.index = newContinuousSegmentIndex(enc)
@@ -386,17 +399,29 @@ func (m *Manager) StartEncoder(ctx context.Context, r EncoderRequest) (Continuou
 }
 
 func (m *Manager) appendContinuousInputQueue(args []string, size string) []string {
-	if m.feat.inputThreadQueue {
+	return appendContinuousInputQueueFor(m.hardware(), args, size)
+}
+
+func appendContinuousInputQueueFor(st *hardwareState, args []string, size string) []string {
+	if st != nil && st.feat.inputThreadQueue {
 		return append(args, "-thread_queue_size", size)
 	}
 	return args
 }
 
 func (m *Manager) continuousEncodeArgsAt(r EncoderRequest, s []*rawSocket, base string, startSeq, tsOffsetTick int64, accel core.HWAccel) []string {
+	return m.continuousEncodeArgsAtFor(m.hardware(), r, s, base, startSeq, tsOffsetTick, accel)
+}
+
+func (m *Manager) continuousEncodeArgsAtFor(st *hardwareState, r EncoderRequest, s []*rawSocket, base string, startSeq, tsOffsetTick int64, accel core.HWAccel) []string {
+	var feat features
+	if st != nil {
+		feat = st.feat
+	}
 	f := r.Source
 	rate := fmt.Sprintf("%d/%d", f.FPSNum, f.FPSDen)
 	args := []string{"-hide_banner", "-loglevel", "warning", "-stats_period", "1", "-progress", "pipe:2", "-nostdin", "-y", "-filter_threads", "1"}
-	enc, _ := videoEncoder(r.Decision.VideoCodec, accel, m.feat)
+	enc, _ := videoEncoder(r.Decision.VideoCodec, accel, feat)
 	isVAAPI := strings.HasSuffix(enc, "_vaapi")
 	if strings.HasSuffix(enc, "_qsv") && accel.Device != "" {
 		args = append(args, "-qsv_device", accel.Device)
@@ -409,7 +434,7 @@ func (m *Manager) continuousEncodeArgsAt(r EncoderRequest, s []*rawSocket, base 
 		args = append(args, "-vaapi_device", dev)
 	}
 	for i := range 2 {
-		args = m.appendContinuousInputQueue(args, "8")
+		args = appendContinuousInputQueueFor(st, args, "8")
 		args = append(args, "-probesize", "32", "-analyzeduration", "0")
 		if i == 0 {
 			args = append(args, "-f", "matroska")
@@ -447,7 +472,7 @@ func (m *Manager) continuousEncodeArgsAt(r EncoderRequest, s []*rawSocket, base 
 	}
 	vf := strings.Join(vfParts, ",")
 	args = append(args, "-map", "0:v:0", "-map", "1:a:0", "-vf", vf)
-	spec := runSpec{Decision: r.Decision, Accel: accel, Features: m.feat}
+	spec := runSpec{Decision: r.Decision, Accel: accel, Features: feat}
 	spec.Decision.VideoCodec = codec
 	ceiling := r.Decision.BitrateKbps
 	if ceiling <= 0 {

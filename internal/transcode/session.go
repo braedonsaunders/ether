@@ -27,6 +27,7 @@ import (
 // track per representation (video, audio); ffmpeg's dash muxer writes short
 // chunks that the session regroups into numbered segments by timestamp.
 type Session struct {
+	hw                 *hardwareState
 	countedAsTranscode bool // registration snapshot, guarded by Manager.mu
 	replayKey          [32]byte
 	replayProbe        replayOpeningProbe
@@ -46,6 +47,7 @@ type Session struct {
 	// Explicit quality sessions retire the old run before starting a rung.
 	serialRungs             bool
 	adaptiveHLS             bool
+	coldSourceOpening       bool
 	adaptiveUnavailable     string
 	sdrFallback             string // quality rung an HDR master lists as its SDR alternative
 	adaptiveCopyAligned     bool
@@ -67,6 +69,8 @@ type Session struct {
 	resumeWarmUsed          bool
 	resumePlayhead          bool // the player's latest media GET went to resumeWarm
 	speculative             bool
+	resumeChild             bool // client media demand belongs to the parent session
+	shortMedia              bool
 	androidMatroskaHLS      bool // immutable client HLS contract, retained across source swaps
 	healTimestamps          bool // positively sampled MPEG-TS clock discontinuity
 	qsvCodec                string
@@ -85,6 +89,7 @@ type Session struct {
 	segDur                  time.Duration
 	startupSegments         int
 	startupSegment          int // first media segment at the admitted play position
+	primedOpeningRendition  string
 	startupWaitLogged       bool
 	startupBuffered         map[int]bool // guarded by mu; leading segments became ready together per rendition
 	base                    time.Duration
@@ -112,6 +117,15 @@ type Session struct {
 	sessionEncoding
 	sessionDelivery
 	sessionAdaptation
+
+	// Startup timing for the one "first segment sent" line. Guarded by mu.
+	playbackStartedAt   time.Time // playback session start, when the caller knows it
+	firstFFmpegAt       time.Time // the session's first ffmpeg start
+	firstSentLogged     bool
+	firstManifestLogged bool
+	firstInitRequested  bool
+	firstMediaRequested bool
+	openingNote         openingNote
 }
 
 // IndependentSegments implements core.HLSIndependentSegments. It reports
@@ -191,6 +205,16 @@ type sessionInput struct {
 
 // videoTranscodingOff reports whether video re-encoding is forbidden for this
 // session by the operator policy, or by the user and server playback settings.
+func (s *Session) hardware() *hardwareState {
+	if s != nil && s.hw != nil {
+		return s.hw
+	}
+	if s != nil && s.m != nil {
+		return s.m.hardware()
+	}
+	return emptyHardwareState
+}
+
 func (s *Session) videoTranscodingOff() bool {
 	if s == nil {
 		return false
@@ -198,7 +222,7 @@ func (s *Session) videoTranscodingOff() bool {
 	if s.liveInput {
 		return s.m != nil && s.m.videoEncodeBlocked()
 	}
-	return s.noVideoTranscode || (s.m != nil && s.m.VideoTranscodingOff())
+	return s.noVideoTranscode || (s.m != nil && s.m.videoTranscodingOffFor(s.hardware()))
 }
 
 // sessionEncoding owns one aspect of the session. Fields are guarded by Session.mu.
@@ -247,7 +271,8 @@ type sessionEncoding struct {
 type sessionDelivery struct {
 	completedDeliveries map[int]map[int]bool // bounded by the rolling segment window
 	done                []map[int]bool       // finished segments per track
-	inflight            map[int]int          // video segment -> in-flight GETs
+	inflight            map[int]int          // segment -> in-flight GETs
+	inflightTracks      map[int]map[int]int  // segment -> track -> in-flight GETs
 	lastReq             int                  // playhead: oldest fetch still inside the restart window
 	recoverySeekAt      time.Time
 	mkvDelivery         map[int]mkvDelivery // last response per track, including retries of a seek
@@ -312,6 +337,10 @@ type mkvDelivery struct {
 
 // run is one ffmpeg process producing segments from startSeg on.
 type run struct {
+	firstFragmentAt      time.Time
+	firstFragmentTrack   int
+	firstFragmentSegment int
+
 	decodeCorruption    *decodeCorruption
 	decodeInput         decodeInput
 	decodeFallback      string // guarded by Session.mu

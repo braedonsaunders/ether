@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/transcode"
 )
 
 type tuneFacts struct {
@@ -124,8 +125,11 @@ func (s *Service) startFromTuneFacts(ctx, probeCtx context.Context, ss *session,
 		result <- probeResult{info, err}
 	}()
 
+	// Choose Vela's fMP4 producer after verification so a stale copy
+	// decision cannot start a pipeline with an init section we must replace.
+	verifyFirst := ss.caps.Protocol == "vela" && dec.Container == transcode.ContainerFMP4
 	var startErr error
-	if !deferSilent || liveInputHasAudio(&facts.Info) {
+	if !verifyFirst && (!deferSilent || liveInputHasAudio(&facts.Info)) {
 		ss.info.MediaInfo = &facts.Info
 		startErr = s.startIPTVRelay(ctx, ss, facts.Info)
 	}
@@ -144,6 +148,9 @@ func (s *Service) startFromTuneFacts(ctx, probeCtx context.Context, ss *session,
 	captured := *info
 	captured.Duration = 0
 	ss.info.MediaInfo = &captured
+	if verifyFirst {
+		return true, s.startIPTVRelay(ctx, ss, captured)
+	}
 	if ss.owned != nil && startErr == nil && match {
 		return true, nil
 	}

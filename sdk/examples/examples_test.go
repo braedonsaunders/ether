@@ -100,7 +100,7 @@ func fixture(t *testing.T, p string) []byte {
 	return b
 }
 func TestExamplesPackAndRunHosted(t *testing.T) {
-	for _, name := range []string{"local-folders", "pluto-tv"} {
+	for _, name := range []string{"pluto-tv"} {
 		t.Run(name, func(t *testing.T) {
 			pkg, err := kit.LoadDir(name)
 			if err != nil {
@@ -118,15 +118,9 @@ func TestExamplesPackAndRunHosted(t *testing.T) {
 				t.Fatal("SDK entry was not bundled")
 			}
 			h := &fixtureHost{kv: map[string][]byte{}}
-			if name == "local-folders" {
-				if err = json.Unmarshal(fixture(t, "local-folders/tests/fixtures/folders.json"), &h.folders); err != nil {
-					t.Fatal(err)
-				}
-			} else {
-				h.channel = fixture(t, "pluto-tv/tests/fixtures/channels.json")
-				h.guide = fixture(t, "pluto-tv/tests/fixtures/guide.json")
-				h.boot = fixture(t, "pluto-tv/tests/fixtures/boot.json")
-			}
+			h.channel = fixture(t, "pluto-tv/tests/fixtures/channels.json")
+			h.guide = fixture(t, "pluto-tv/tests/fixtures/guide.json")
+			h.boot = fixture(t, "pluto-tv/tests/fixtures/boot.json")
 			engine := wasm.NewEngine(slog.New(slog.NewTextHandler(io.Discard, nil)))
 			defer engine.Close()
 			rt, err := plugins.HostedRuntimeFactory(engine)(plugins.Installed{ID: packed.Manifest.ID, Manifest: packed.Manifest, Host: h, Files: func(p string) ([]byte, bool) { v, ok := packed.Files[p]; return v, ok }})
@@ -142,25 +136,8 @@ func TestExamplesPackAndRunHosted(t *testing.T) {
 				}
 				return r
 			}
-			if name == "local-folders" {
-				call("POST", "/ether/job/scan", `{}`)
-				r := call("GET", "/stream/movie/tmdb%3A10.json", "")
-				if !strings.Contains(string(r.Body), "/media/Example Movie (2001)/Example.Movie.2001.1080p.mkv") {
-					t.Fatalf("movie stream: %s", r.Body)
-				}
-				r = call("GET", "/stream/series/tmdb%3A20%3A1%3A2.json", "")
-				if !strings.Contains(string(r.Body), "/shows/Example Show/Season 1/Example.Show.S01E02.1080p.mkv") {
-					t.Fatalf("episode stream: %s", r.Body)
-				}
-				h.folders["/media/Unmatched"] = append(h.folders["/media/Unmatched"], plugins.FolderEntry{
-					Name: "movie.nfo", Path: "Unmatched/movie.nfo",
-				})
-				call("POST", "/ether/job/scan", `{}`)
-				r = call("GET", "/stream/movie/tmdb%3A30.json", "")
-				if !strings.Contains(string(r.Body), "/media/Unmatched/unknown.mp4") {
-					t.Fatalf("sidecar-matched stream: %s", r.Body)
-				}
-			} else {
+			{
+
 				r := call("GET", "/ether/channels.json", "")
 				if !strings.Contains(string(r.Body), "Bloomberg TV+") {
 					t.Fatalf("channels: %s", r.Body)

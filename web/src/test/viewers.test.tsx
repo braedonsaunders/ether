@@ -102,9 +102,9 @@ describe("Viewers", () => {
     expect(await screen.findByText("Pick 2", {}, WAIT)).toBeInTheDocument();
   });
 
-  it("saves recommendation languages separately from taste corrections", async () => {
-    const { fake } = renderApp("/viewers/2/taste");
-    fireEvent.click(await screen.findByRole("button", { name: "Languages I'd like more of" }));
+  it("saves preferred original languages from Audio & subtitles", async () => {
+    const { fake } = renderApp("/viewers/2/playback");
+    fireEvent.click(await screen.findByRole("button", { name: "Preferred original languages" }));
     fireEvent.click(await screen.findByRole("option", { name: "Korean" }));
     fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
     await waitFor(() => {
@@ -417,10 +417,10 @@ it("filters imported history without changing Plex access", async () => {
   expect(screen.getByText("Sam Rivera")).toBeInTheDocument();
   expect(screen.getByText("Imported history", { selector: "span" })).toBeInTheDocument();
   expect(screen.getByText("The Kids")).toBeInTheDocument();
-  expect(screen.getByRole("link", { name: "Plex.tv" })).toHaveAttribute(
-    "href",
-    "https://app.plex.tv/desktop/#!/settings/manage-library-access",
-  );
+  expect(screen.queryByText(/Plex sharing is managed on/)).toBeNull();
+  fireEvent.change(screen.getByPlaceholderText("Search viewers…"), { target: { value: "Sam" } });
+  expect(screen.getByText("Sam Rivera")).toBeInTheDocument();
+  expect(screen.queryByText("The Kids")).toBeNull();
   expect(
     fake.state.calls.filter((c) => ["POST", "PUT", "PATCH", "DELETE"].includes(c.method)),
   ).toHaveLength(0);
@@ -656,6 +656,7 @@ it("shows an unbounded responsive dashboard and ordered viewer sections", async 
     "Home",
     "Taste",
     "Recent activity",
+    "Import & export",
     "Audio & subtitles",
     "Limits",
     "Sign-in & devices",

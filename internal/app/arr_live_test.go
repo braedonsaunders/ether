@@ -11,16 +11,14 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
-	"testing/synctest"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/catalog"
 	"github.com/braedonsaunders/ether/internal/collections"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
-	"github.com/braedonsaunders/ether/internal/plugins/adapters"
+	"github.com/braedonsaunders/ether/internal/localmedia"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -110,6 +108,8 @@ func TestArrLiveModeWebhookAndLocalFile(t *testing.T) {
 		case "DELETE /api/v3/notification/7":
 			notification = nil
 			w.WriteHeader(204)
+		case "GET /api/v3/rootfolder":
+			_, _ = fmt.Fprint(w, `[{"id":1,"path":"/movies"}]`)
 		case "GET /api/v3/movie/17":
 			_, _ = fmt.Fprint(w, `{"id":17,"tmdbId":101,"monitored":false,"hasFile":true,"path":"/movies/Sample Movie","movieFile":{"relativePath":"movie.mkv"}}`)
 		default:
@@ -149,7 +149,7 @@ func TestArrLiveModeWebhookAndLocalFile(t *testing.T) {
 		return saved
 	}
 	saved := save("POST", "/", 200)
-	if saved.Mode != "readonly" || saved.Live || len(calls) != 0 {
+	if saved.Mode != "readonly" || saved.Live || fmt.Sprint(calls) != "[]" {
 		t.Fatalf("default is not read only: %+v, %v", saved, calls)
 	}
 	if err := a.applyArrTitleAction(ctx, arrTitleRequest{Connection: saved.ID, TitleKey: title.Key.String()}); err == nil {
@@ -183,50 +183,15 @@ func TestArrLiveModeWebhookAndLocalFile(t *testing.T) {
 	if status := a.arrLiveStatus(ctx, saved.ArrIntegration); status.LastEvent == 0 {
 		t.Fatal("missing last event")
 	}
-	canonical := core.MovieKey(8675309)
-	if _, err := a.db.ExecContext(ctx, `INSERT INTO catalog_identity_alias(old_key, canonical_key) VALUES(?,?)`, title.Key, canonical); err != nil {
-		t.Fatal(err)
-	}
-	rels := a.arrLocalReleases(ctx, core.SearchRequest{Type: core.TypeMovie, ArrTitleKey: canonical, Title: title.Title, IDs: title.IDs})
-	if len(rels) != 1 {
-		t.Fatalf("local releases: %+v", rels)
-	}
-	if info := rels[0].Info; info.Height != 0 || info.Source != core.SourceUnknown {
-		t.Fatalf("plain local filename gained quality metadata: %+v", info)
-	}
-	sources := adapters.NewStreamSources(nil)
-	sources.SetArrFiles(a.arrLocalReleases, a.prepareArrFile, a.openArrFile)
-	payload, err := sources.FetchNZB(ctx, rels[0])
+	// The Arr file now reaches playback as a native local file; the
+	// identity the scanner trusts comes from the stored snapshot.
+	infos, err := a.localArrForRoot(ctx, localmedia.Root{Path: root})
 	if err != nil {
 		t.Fatal(err)
 	}
-	media, err := sources.WrapEngine(nil).Open(ctx, rels[0].ID, payload)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var sample [6]byte
-	if _, err := media.ReadAt(sample[:], 0); err != nil || string(sample[:]) != "sample" {
-		t.Errorf("mapped data: %q, %v", sample, err)
-	}
-	_ = media.Close()
-	// Replace the mapped movie with a library link to an unmounted target.
-	moviePath := filepath.Join(root, "Sample Movie", "movie.mkv")
-	if err := os.Remove(moviePath); err != nil {
-		t.Fatal(err)
-	}
-	missing := filepath.Join(t.TempDir(), "unmounted", "movie.mkv")
-	if err := os.Symlink(missing, moviePath); err != nil {
-		t.Fatal(err)
-	}
-	sources = adapters.NewStreamSources(arrFallbackIndexer{})
-	sources.SetArrFiles(a.arrLocalReleases, a.prepareArrFile, a.openArrFile)
-	found, err := sources.Search(ctx, core.SearchRequest{Type: core.TypeMovie, ArrTitleKey: title.Key, Title: title.Title, IDs: title.IDs})
-	if err != nil || len(found) != 1 || found[0].ID != "remote" {
-		t.Fatalf("broken link blocked remote fallback: %+v, %v", found, err)
-	}
-	files := a.arrFileChecks.status(saved.ArrIntegration)
-	if files == nil || files.Reachable != 0 || files.Unreachable != 1 || files.ExamplePath != missing || !files.SymlinkTarget {
-		t.Fatalf("broken symlink status: %+v", files)
+	info, ok := infos["Sample Movie/movie.mkv"]
+	if !ok || info.IDs.TMDB != 101 || info.Kind != "movie" {
+		t.Fatalf("arr identity for local root: %+v", infos)
 	}
 
 	a.arrEvents = make(chan queuedArrEvent, 1)
@@ -243,8 +208,9 @@ func TestArrLiveModeWebhookAndLocalFile(t *testing.T) {
 			t.Fatal("busy connection did not queue the event")
 		}
 	}()
-	if releases := a.arrLocalReleases(ctx, core.SearchRequest{Type: core.TypeMovie, ArrTitleKey: title.Key}); len(releases) != 0 {
-		t.Fatal("a deleted movie still offers its file")
+	infos, err = a.localArrForRoot(ctx, localmedia.Root{Path: root})
+	if err != nil || len(infos) != 0 {
+		t.Fatalf("a deleted movie still asserts identity: %+v, %v", infos, err)
 	}
 	body.Mode = "readonly"
 	_ = save("PUT", path, 200)
@@ -255,211 +221,5 @@ func TestArrLiveModeWebhookAndLocalFile(t *testing.T) {
 	defer callsMu.Unlock()
 	if fmt.Sprint(calls) != fmt.Sprint(want) {
 		t.Fatalf("got %v, want %v", calls, want)
-	}
-}
-
-func TestArrMappedFileExcludesEscapes(t *testing.T) {
-	root := t.TempDir()
-	row := config.ArrIntegration{ArrSyncSettings: config.ArrSyncSettings{ArrPath: `D:\Movies`, EtherPath: root}}
-	for _, name := range []string{"test.MKV", "test.STRM"} {
-		if err := os.WriteFile(filepath.Join(root, name), []byte("sample"), 0600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	f, err := openMappedArrFile(row, `d:\movies\test.MKV`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = f.Close()
-	for _, raw := range []string{`D:\Movies\..\test.MKV`, `D:\MoviesElsewhere\test.MKV`} {
-		if f, err := openMappedArrFile(row, raw); err == nil {
-			_ = f.Close()
-			t.Errorf("allowed %s", raw)
-		}
-	}
-}
-
-func TestArrSonarrFileUsesTVDBEpisodeIdentity(t *testing.T) {
-	item := collections.ArrItem{EpisodePaths: []collections.ArrEpisodePath{
-		{Season: 1, Episode: 9, TVDB: 45, Path: "/shows/clip.mkv"},
-		{Season: 2, Episode: 1, TVDB: 46, Path: "/shows/other.mkv"},
-	}}
-	req := core.SearchRequest{Season: 2, Episode: 1, ArrEpisodeTVDB: 45}
-	season, episode := arrPlaybackCoordinates(item, req)
-	if p := arrPlaybackPath(item, season, episode); p != "/shows/clip.mkv" {
-		t.Fatalf("wrong file for TVDB episode 45: %q", p)
-	}
-	req.ArrEpisodeTVDB = 47
-	season, episode = arrPlaybackCoordinates(item, req)
-	if p := arrPlaybackPath(item, season, episode); p != "" {
-		t.Fatalf("different TVDB episode claimed the file %q", p)
-	}
-}
-
-type arrFallbackIndexer struct{}
-
-func (arrFallbackIndexer) Name() string { return "remote" }
-func (arrFallbackIndexer) Search(context.Context, core.SearchRequest) ([]core.Release, error) {
-	return []core.Release{{ID: "remote"}}, nil
-}
-func (arrFallbackIndexer) FetchNZB(context.Context, core.Release) ([]byte, error) {
-	return []byte("remote"), nil
-}
-
-func TestArrSymlinkPathMappings(t *testing.T) {
-	library, mount := t.TempDir(), t.TempDir()
-	for _, p := range []string{filepath.Join(library, "inside.mkv"), filepath.Join(mount, "target.mkv"), filepath.Join(mount, "link.strm")} {
-		if err := os.WriteFile(p, []byte("sample"), 0600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	for name, target := range map[string]string{
-		"relative.mkv":       "inside.mkv",
-		"library.mkv":        "/arr/movies/inside.mkv",
-		"mounted.mkv":        "/debrid/target.mkv",
-		"mount-relative.mkv": "../../debrid/target.mkv",
-		"same-path.mkv":      filepath.Join(mount, "target.mkv"),
-		"mount-directory":    "/debrid",
-		"stream-link.mkv":    "/debrid/link.strm",
-		"cycle.mkv":          "cycle.mkv",
-	} {
-		if err := os.Symlink(target, filepath.Join(library, name)); err != nil {
-			t.Fatal(err)
-		}
-	}
-	row := config.ArrIntegration{ID: "movies", Mode: "readonly", ArrSyncSettings: config.ArrSyncSettings{
-		ArrPath: "/arr/movies", EtherPath: library, ArrMountPath: "/debrid", EtherMountPath: mount,
-	}}
-	a := &App{}
-	for _, name := range []string{"relative.mkv", "library.mkv", "mounted.mkv", "mount-relative.mkv", "mount-directory/target.mkv", "same-path.mkv"} {
-		f, err := a.checkArrFile(row, "/arr/movies/"+name)
-		if err != nil {
-			t.Fatalf("%s: %v", name, err)
-		}
-		_ = f.Close()
-	}
-	streamLink, err := a.checkArrFile(row, "/arr/movies/stream-link.mkv")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !arrStreamLink(streamLink.Name()) {
-		t.Fatal("a .strm symlink lost its target type")
-	}
-	_ = streamLink.Close()
-	if f, err := a.checkArrFile(row, "/arr/movies/cycle.mkv"); err == nil {
-		_ = f.Close()
-		t.Fatal("a cyclic link was offered as media")
-	}
-	status := a.arrFileChecks.status(row)
-	if status == nil || status.Reachable != 6 || status.Unreachable != 1 || !status.SymlinkTarget {
-		t.Fatalf("checks: %+v", status)
-	}
-	samePath := row
-	samePath.ArrMountPath, samePath.EtherMountPath = "", ""
-	f, err := openMappedArrFile(samePath, "/arr/movies/same-path.mkv")
-	if err != nil {
-		t.Fatalf("same-path mount: %v", err)
-	}
-	_ = f.Close()
-
-	row.EtherMountPath = t.TempDir()
-	if status := a.arrFileChecks.status(row); status != nil {
-		t.Fatalf("mapping change reused stale checks: %+v", status)
-	}
-}
-
-func TestArrLocalReleasesFiltersKindAndBoundsHungMount(t *testing.T) {
-	ctx := context.Background()
-	db := store.OpenTest(t)
-	cat, err := catalog.New(db, nil, config.Catalog{}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	movie := core.Title{Key: core.MovieKey(101), Type: core.TypeMovie, IDs: core.IDs{TMDB: 101}, Title: "Sample Movie", Released: time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)}
-	if err := cat.UpsertDetailedTitle(ctx, movie); err != nil {
-		t.Fatal(err)
-	}
-	root := t.TempDir()
-	radarr := config.ArrIntegration{ID: "radarr", Name: "Radarr", Kind: "radarr", URL: "http://radarr.test", ArrPath: "/arr/movies", EtherPath: root}
-	sonarr := config.ArrIntegration{ID: "sonarr", Name: "Sonarr", Kind: "sonarr", URL: "http://sonarr.test", ArrPath: "/arr/tv", EtherPath: root}
-	cfgStore, err := config.Open(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := cfgStore.Update(func(c *config.Config) error {
-		c.ArrIntegrations = []config.ArrIntegration{radarr, sonarr}
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	a := &App{cfg: cfgStore, db: db, catalog: cat, log: slog.New(slog.DiscardHandler)}
-
-	// Seed a single movie file in Radarr's arr_titles snapshot.
-	itemJSON := `{"path":"/arr/movies/Sample Movie","hasFile":true,"movieFile":{"relativePath":"movie.mkv"}}`
-	if _, err := db.ExecContext(ctx, `INSERT INTO arr_titles(source_id,arr_id,key,arr_url,data) VALUES(?,?,?,?,?)`,
-		core.CatalogueSourceStorageKey(core.ArrCatalogueSourcePrefix+radarr.ID), 17, int64(movie.Key), radarr.URL, itemJSON); err != nil {
-		t.Fatal(err)
-	}
-
-	movieReq := core.SearchRequest{Type: core.TypeMovie, ArrTitleKey: movie.Key, Title: movie.Title, IDs: movie.IDs}
-	otherMovieReq := core.SearchRequest{Type: core.TypeMovie, ArrTitleKey: core.MovieKey(999), Title: "Other"}
-	episodeReq := core.SearchRequest{Type: core.TypeEpisode, ArrTitleKey: movie.Key, Season: 1, Episode: 1}
-
-	if !a.hasArrFile(ctx, movieReq) {
-		t.Fatal("expected hasArrFile=true for movie in arr_titles")
-	}
-	if a.hasArrFile(ctx, otherMovieReq) {
-		t.Fatal("expected hasArrFile=false for movie absent from arr_titles")
-	}
-	if a.hasArrFile(ctx, episodeReq) {
-		t.Fatal("expected hasArrFile=false for episode against Radarr-only movie key")
-	}
-
-	var openCalls atomic.Int32
-	a.arrFileChecks.mu.Lock()
-	a.arrFileChecks.opener = func(config.ArrIntegration, string, bool) (openedArrFile, error) {
-		openCalls.Add(1)
-		return openedArrFile{}, core.ErrNotAvailable
-	}
-	a.arrFileChecks.mu.Unlock()
-
-	// Titles without an Arr row or of mismatched kind must do zero filesystem opens.
-	if rels := a.arrLocalReleases(ctx, otherMovieReq); len(rels) != 0 {
-		t.Fatalf("unexpected releases for missing movie: %+v", rels)
-	}
-	if rels := a.arrLocalReleases(ctx, episodeReq); len(rels) != 0 {
-		t.Fatalf("unexpected releases for mismatched kind: %+v", rels)
-	}
-	if openCalls.Load() != 0 {
-		t.Fatalf("filesystem opened %d times for titles without matching Arr files", openCalls.Load())
-	}
-
-	// A hung mount on a matching Arr file must fail fast within core.BackgroundFileProbeTimeout.
-	synctest.Test(t, func(t *testing.T) {
-		block := make(chan struct{})
-		a.arrFileChecks.mu.Lock()
-		a.arrFileChecks.opener = func(config.ArrIntegration, string, bool) (openedArrFile, error) {
-			openCalls.Add(1)
-			<-block
-			return openedArrFile{}, core.ErrNotAvailable
-		}
-		a.arrFileChecks.mu.Unlock()
-		start := time.Now()
-		rels := a.arrLocalReleases(core.WithIndexerPurpose(t.Context(), core.IndexerPurposeAvailability), movieReq)
-		elapsed := time.Since(start)
-		close(block)
-		synctest.Wait()
-		if len(rels) != 0 {
-			t.Fatalf("expected empty fallback on hung mount, got %+v", rels)
-		}
-		if elapsed != core.BackgroundFileProbeTimeout {
-			t.Fatalf("hung mount took %v, want %v", elapsed, core.BackgroundFileProbeTimeout)
-		}
-	})
-	if openCalls.Load() != 1 {
-		t.Fatalf("expected 1 bounded open attempt, got %d", openCalls.Load())
-	}
-	if status := a.arrFileChecks.status(radarr); status != nil {
-		t.Fatalf("expected no status for a timed-out file, got %+v", status)
 	}
 }

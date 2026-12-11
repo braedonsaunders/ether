@@ -20,6 +20,9 @@ const ALLOWED_KINDS = new Set([
   "hidden",
   "multiSelect",
   "orderedList",
+  "textarea",
+  "color",
+  "rows",
   "language",
   "viewer",
   "collection",
@@ -69,7 +72,9 @@ export function collectSettingFields(
         max: typeof obj.max === "number" ? obj.max : undefined,
       });
     }
-    for (const v of Object.values(obj)) {
+    for (const [k, v] of Object.entries(obj)) {
+      // A rows field's columns describe each row, not top-level settings.
+      if (k === "columns") continue;
       if (v && typeof v === "object") walk(v);
     }
   };
@@ -112,7 +117,10 @@ export function lintSettingsSchema(
       if (msg) problems.push({ field: `${path}.hint`, message: msg });
       const trimmed = obj.hint.replace(/\.+$/, "");
       if (trimmed.includes(".")) {
-        problems.push({ field: `${path}.hint`, message: "must be one sentence" });
+        problems.push({
+          field: `${path}.hint`,
+          message: "must be one sentence",
+        });
       }
     }
     for (const [k, v] of Object.entries(obj)) {
@@ -133,7 +141,9 @@ export function decodeSettings<S = Record<string, unknown>>(
   defaults?: Partial<S>,
 ): DecodedSettings<S> {
   const fields = collectSettingFields(schema);
-  const result: Record<string, unknown> = { ...(defaults as Record<string, unknown> | undefined) };
+  const result: Record<string, unknown> = {
+    ...(defaults as Record<string, unknown> | undefined),
+  };
   const errors: Record<string, string> = {};
 
   for (const field of fields) {
@@ -191,8 +201,30 @@ export function decodeSettings<S = Record<string, unknown>>(
         break;
       }
       case "url": {
-        if (typeof val !== "string" || (!val.startsWith("http://") && !val.startsWith("https://"))) {
+        if (
+          typeof val !== "string" ||
+          (!val.startsWith("http://") && !val.startsWith("https://"))
+        ) {
           errors[ptr] = "must be an http or https URL";
+        }
+        break;
+      }
+      case "textarea": {
+        if (typeof val !== "string") errors[ptr] = "must be text";
+        break;
+      }
+      case "color": {
+        if (typeof val !== "string" || !/^#[0-9a-fA-F]{6}$/.test(val)) {
+          errors[ptr] = "must be a colour like #e3424f";
+        }
+        break;
+      }
+      case "rows": {
+        if (
+          !Array.isArray(val) ||
+          val.some((r) => !r || typeof r !== "object" || Array.isArray(r))
+        ) {
+          errors[ptr] = "must be a list of rows";
         }
         break;
       }

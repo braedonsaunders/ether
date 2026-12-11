@@ -148,6 +148,11 @@ type HomeRowLayoutGate interface {
 	HomeRowEnabled(context.Context, *User, HubContext, string) bool
 }
 
+// HomeRowPositionReader reports the saved position of an active pinned Home row.
+type HomeRowPositionReader interface {
+	HomeRowPinnedPosition(context.Context, *User, HubContext, string) int
+}
+
 // PlaylistHeaderLister lists playlist headers without loading item membership.
 type PlaylistHeaderLister interface {
 	ListHeaders(context.Context, int64) ([]Playlist, error)

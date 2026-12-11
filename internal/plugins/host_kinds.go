@@ -981,6 +981,9 @@ func (h *host) ResolveSourcesWithResult(ctx context.Context, q core.SourceQuery)
 		return core.SourceResolveResult{}, ErrUnavailable
 	}
 	callCtx := ctx
+	if (q.Kind == "debrid_acquire" || q.Kind == "release_files") && isBackgroundCall(ctx) {
+		callCtx = core.WithBackgroundAnalysis(ctx)
+	}
 	var refundCheck func()
 	var resetAt time.Time
 	if nzbQuery {
@@ -1232,6 +1235,7 @@ type adapterViewerGrant struct {
 	searchQuery string
 	origin      string
 	expires     time.Time
+	pairing     FrontendPairingCall
 }
 
 func isFrontendAdapterPath(path string) bool {
@@ -1258,7 +1262,7 @@ func isViewerScreenPath(path string) bool {
 func (m *Manager) bindAdapterViewer(ctx context.Context, pluginID string, req *Request, deadline time.Duration) (context.Context, func()) {
 	if req != nil && req.Headers != nil {
 		for k := range req.Headers {
-			if strings.EqualFold(k, HeaderAdapterViewerToken) {
+			if strings.EqualFold(k, HeaderAdapterViewerToken) || strings.EqualFold(k, HeaderPairingToken) {
 				delete(req.Headers, k)
 			}
 		}
@@ -1266,18 +1270,22 @@ func (m *Manager) bindAdapterViewer(ctx context.Context, pluginID string, req *R
 	if req == nil || !isFrontendAdapterPath(req.Path) || req.Headers == nil {
 		return ctx, func() {}
 	}
-	raw := req.Headers["X-Ether-Viewer"]
-	if raw == "" {
-		return ctx, func() {}
-	}
-	id, err := strconv.ParseInt(raw, 10, 64)
-	if err != nil || id <= 0 {
-		return ctx, func() {}
-	}
-	ctx = WithViewer(ctx, id)
-	origin := strings.TrimRight(strings.TrimSpace(req.Headers[HeaderAdapterOrigin]), "/")
-	if origin != "" {
-		ctx = WithAdapterOrigin(ctx, origin)
+	pairing := frontendPairingFromContext(ctx)
+	var id int64
+	var origin string
+	if pairing == nil {
+		parsed, err := strconv.ParseInt(req.Headers["X-Ether-Viewer"], 10, 64)
+		if err != nil || parsed <= 0 {
+			return ctx, func() {}
+		}
+		id = parsed
+		ctx = WithViewer(ctx, id)
+		origin = strings.TrimRight(strings.TrimSpace(req.Headers[HeaderAdapterOrigin]), "/")
+		if origin != "" {
+			ctx = WithAdapterOrigin(ctx, origin)
+		}
+	} else {
+		ctx = context.WithValue(ctx, viewerContextKey{}, struct{}{})
 	}
 	var b [32]byte
 	if _, err := rand.Read(b[:]); err != nil {
@@ -1308,9 +1316,14 @@ func (m *Manager) bindAdapterViewer(ctx context.Context, pluginID string, req *R
 		searchQuery: extractCallSearchQuery(*req),
 		origin:      origin,
 		expires:     now.Add(ttl),
+		pairing:     pairing,
 	}
 	m.adapterViewerMu.Unlock()
-	req.Headers[HeaderAdapterViewerToken] = token
+	if pairing != nil {
+		req.Headers[HeaderPairingToken] = token
+	} else {
+		req.Headers[HeaderAdapterViewerToken] = token
+	}
 	return ctx, func() { m.revokeAdapterViewerToken(token) }
 }
 

@@ -688,6 +688,21 @@ describe("health", () => {
     ]);
     expect(sessions.map((s) => s.progress)).toEqual([null, 55 / 60, 1 / 6, 0, 0, 1, null, null]);
   });
+  it("uses the playing episode and its provider when supplied", () => {
+    const legacy = {
+      Resolution: { release: { name: "Season pack" } },
+      origin: "Indexer name",
+    };
+    const [active, hidden] = normalizeSessions([
+      {
+        ...legacy,
+        playbackSource: { releaseName: "Show.S01E03.mkv", sourceOrigin: "Usenet" },
+      },
+      { ...legacy, playbackSource: {} },
+    ]);
+    expect(active).toMatchObject({ release: "Show.S01E03.mkv", origin: "Usenet" });
+    expect(hidden).toMatchObject({ release: "", origin: "" });
+  });
   it("normalizes now-playing sessions from Go field names", () => {
     const [s] = normalizeSessions([
       {

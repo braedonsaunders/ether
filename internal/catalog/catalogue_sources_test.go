@@ -116,5 +116,15 @@ func TestArrCatalogueMembershipUsesDownloadedFiles(t *testing.T) {
 		if err != nil || page.Total != 1 || len(page.Items) != 1 || page.Items[0].Key != tc.key {
 			t.Errorf("%s: page=%+v err=%v", tc.kind, page, err)
 		}
+		member, err := c.TitleInFilter(ctx, f, tc.key)
+		if err != nil || !member {
+			t.Errorf("%s: downloaded title missing from direct membership, err=%v", tc.kind, err)
+		}
+	}
+	// Sonarr's original episode numbers need not match the catalogue's.
+	f := core.Filter{Type: core.TypeEpisode, CatalogueSources: []string{"arr:sonarr"}}
+	member, err := c.TitleInFilter(ctx, f, core.EpisodeKey(3, 1, 2))
+	if err != nil || member {
+		t.Fatalf("episode at the old numbering admitted, err=%v", err)
 	}
 }

@@ -611,7 +611,7 @@ func (s *lazyStreams) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	req.Viewer = viewer
 	reportFailure := func(err error, title *core.Title) {
 		if r.Method == http.MethodGet {
-			s.broker.reportPlaybackFailure(ctx, "delivery", req, title, err)
+			s.broker.reportPlaybackFailure(ctx, "delivery", req, title, err, time.Time{})
 		}
 	}
 

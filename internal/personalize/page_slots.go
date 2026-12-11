@@ -1,6 +1,7 @@
 package personalize
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"maps"
@@ -228,6 +229,14 @@ func arrangeListRows(rows []core.HomeRow, pl *pagePlan, user int64, hc core.HubC
 	slots := 0
 	for _, p := range pl.rules {
 		chosen := byRow[p.RowID]
+		if p.row != nil && p.row.Scope.PerLibrary {
+			slices.SortStableFunc(chosen, func(a, b core.HomeRow) int {
+				if order := cmp.Compare(pl.libraryIndex(p.row, a.Library), pl.libraryIndex(p.row, b.Library)); order != 0 {
+					return order
+				}
+				return cmp.Compare(a.Library, b.Library)
+			})
+		}
 		if p.Source == KindPickedByEther && p.active(user, hc) && !pl.onlyFixed() && len(suggestions) > 0 {
 			for i, group := range suggestions {
 				for _, row := range group {
@@ -307,7 +316,7 @@ func dedupeListTitles(rows []core.HomeRow, observe core.RowPreviewObserver) []co
 	}
 	for index := range rows {
 		row := &rows[index]
-		allowRepeats := row.Look.KeepWhole || activityRow(row.Kind)
+		allowRepeats := !row.Look.SkipRepeats || activityRow(row.Kind)
 		kept := withoutEarlierTitles(row, observe, func(title core.Title) string {
 			if !allowRepeats && claimedElsewhere(row, title) {
 				return claimed[title.Key].hub
@@ -433,7 +442,7 @@ func (pl *pagePlan) canFillSuggestion(row core.HomeRow, user int64, hc core.HubC
 		if p.Gate == "audience" {
 			continue
 		}
-		if p.Source == src && (p.row == nil || p.row.PickedHub == "") {
+		if p.Source == src && (p.row == nil || p.row.PickedHub == "" || core.RowPlacementHub(p.row.PickedHub) == hub) {
 			return false
 		}
 		hasSlot = hasSlot || p.Source == KindPickedByEther && p.active(user, hc)

@@ -5,6 +5,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/events"
 	"github.com/braedonsaunders/ether/internal/telemetry"
 )
@@ -102,5 +103,13 @@ func (p *pool) wireEvents() {
 			MaxConnections:    maxConns,
 			WaitingReaders:    waiting,
 		}, corr)
+	}
+	p.sem.onPlaybackWait = func(read core.PlaybackRead, waited time.Duration, active, maxConns, waiting int) {
+		_ = bus.PublishTyped(events.EventProviderConnectionsSaturated, events.ProviderConnectionsSaturatedPayload{
+			ProviderID: provID, ProviderName: provName, ActiveConnections: active, MaxConnections: maxConns,
+			WaitingReaders: waiting, PlaybackWaitMS: waited.Milliseconds(),
+			TitleName: read.TitleName, ViewerName: read.ViewerName, DeviceName: read.DeviceName,
+		}, events.WithCorrelation(events.Correlation{SourceID: provID, PlayID: read.PlayID, SessionID: read.PlayID,
+			ViewerID: read.ViewerID, DeviceID: read.DeviceID, TitleID: read.TitleKey}))
 	}
 }

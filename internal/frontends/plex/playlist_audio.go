@@ -18,7 +18,7 @@ func (s *Server) playlistPluginTitles(ctx context.Context, keys []frontend.Ratin
 	var pluginKeys []frontend.RatingKey
 	seen := make(map[frontend.RatingKey]bool)
 	for _, key := range keys {
-		if key.IsPluginKey() && !seen[key] {
+		if s.isExpKindKey(key) && !seen[key] {
 			pluginKeys = append(pluginKeys, key)
 			seen[key] = true
 		}

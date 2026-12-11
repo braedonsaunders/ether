@@ -55,10 +55,7 @@ export function SubtitleTiming() {
   const [open, setOpen] = useState<CachedSubtitle | null>(null);
 
   return (
-    <Section
-      title={t("Subtitle timing")}
-      description={t("Create a corrected copy of a downloaded subtitle. Original files are kept.")}
-    >
+    <Section title={t("Subtitle timing")}>
       {cached.error ? (
         <ErrorPanel error={cached.error} onRetry={() => void cached.reload()} />
       ) : !cached.data ? (
@@ -72,12 +69,7 @@ export function SubtitleTiming() {
           onRowClick={setOpen}
           labels={pagedTableLabels({ searchPlaceholder: t("Search subtitles…") })}
           empty={
-            <EmptyState
-              icon={<Captions />}
-              title={t("No downloaded subtitles")}
-              description={t("Subtitles appear here after playback finds a matching sidecar.")}
-              className="py-6"
-            />
+            <EmptyState icon={<Captions />} title={t("No downloaded subtitles")} className="py-6" />
           }
           columns={[
             {
@@ -188,7 +180,10 @@ function TimingDrawer({ subtitle, onClose }: { subtitle: CachedSubtitle; onClose
         <div className="grid gap-4 sm:grid-cols-2">
           <Field
             label={t("Offset (milliseconds)")}
-            hint={t("Positive values show subtitles later.")}
+            hint={[
+              t("Create a corrected copy of a downloaded subtitle. Original files are kept."),
+              t("Positive values show subtitles later."),
+            ].join(" ")}
           >
             <NumberInput
               aria-label={t("Offset (milliseconds)")}

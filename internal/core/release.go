@@ -83,9 +83,6 @@ type ReleaseInfo struct {
 
 // Release is an indexer search result for a title.
 type Release struct {
-	// ArrGrabID identifies an authenticated Ether download behind a mapped Arr file.
-	ArrGrabID string `json:"-"`
-
 	// ScopedQueueKey and ScopedQueueLimit are assigned by the ticket host.
 	ScopedQueueKey   string      `json:"-"`
 	ScopedQueueLimit int64       `json:"-"`
@@ -174,6 +171,10 @@ type Release struct {
 	// only: a provider's own answer always wins.
 	DebridCached   []string `json:"debridCached,omitempty"`
 	DebridUncached []string `json:"debridUncached,omitempty"`
+	// PlaybackPluginName is set by the host for sources opened through a
+	// content plugin. It is separate from release discovery and indexer data.
+	PlaybackPluginName string `json:"-"`
+
 	// HTTP stream releases (ProtocolHTTP, additive). StreamURL is the URL
 	// the addon answered with; it and StreamHeaders (request headers the
 	// addon requires) can carry the addon's credentials, so they never
@@ -200,14 +201,17 @@ type Release struct {
 	IndexerSubtitles []string `json:"indexerSubtitles,omitempty"`
 }
 
-// GrantedLocalFile identifies direct media from an Arr path mapping or a
-// plugin's folder grant. Arr .strm links have no local media size.
+// GrantedLocalFile identifies direct media from a native local file
+// (internal/localmedia, GUID "local-file:<id>") or a plugin's folder
+// grant. Native .strm links have no local media size.
 func (r Release) GrantedLocalFile() bool {
 	if r.Protocol != "direct" {
 		return false
 	}
-	if strings.HasPrefix(r.GUID, "arr-file:") {
-		return r.Size > 0
+	if strings.HasPrefix(r.GUID, "local-file:") {
+		// A .strm link carries no media size; local-file GUIDs are
+		// reserved and stripped from untrusted sources.
+		return r.Size > 0 || strings.HasSuffix(strings.ToLower(r.Name), ".strm")
 	}
 	rest, ok := strings.CutPrefix(r.GUID, "plugin:")
 	_, kind, _ := strings.Cut(rest, ":")
@@ -507,6 +511,7 @@ func (r Release) ProbeContentKeys() []string {
 type Resolution struct {
 	AutoSelectionReason AutoSelectionReason `json:"autoSelectionReason,omitempty"`
 	SelectionDetail     string              `json:"-"`
+	ProfileIdentity     string              `json:"-"`
 	// VersionSelector is the configured slot that this concrete release fulfilled.
 	VersionSelector string `json:"versionSelector,omitempty"`
 	// HealthVerified means the complete volume sample passed, rather than an
@@ -517,8 +522,10 @@ type Resolution struct {
 	Release         Release   `json:"release"`
 	NZB             []byte    `json:"-"`
 	Alternates      []Release `json:"alternates"` // next candidates, best first
-	FailedReleases  []string  `json:"-"`          // concrete release IDs rejected during this resolve
-	ResolvedAt      time.Time `json:"resolvedAt"`
+	// VerifiedAlternates carries the payloads of checked alternates. Treat it as read-only.
+	VerifiedAlternates map[string][]byte `json:"-"`
+	FailedReleases     []string          `json:"-"` // concrete release IDs rejected during this resolve
+	ResolvedAt         time.Time         `json:"resolvedAt"`
 	// PreferenceFailed is the owner's preferred release (a pin with fallback)
 	// that this resolve tried and could not use before ranking took over.
 	PreferenceFailed string `json:"-"`
@@ -527,6 +534,14 @@ type Resolution struct {
 	PreferenceUsed string `json:"-"`
 	// ValidationFallback is the last unverified candidate after bounded validation.
 	ValidationFallback bool `json:"-"`
+	// DeferredPlaybackHealth permits an explicit Play to open and read this
+	// Usenet payload before the full health verdict when selection is settled
+	// or its ranked health check was inconclusive.
+	DeferredPlaybackHealth bool `json:"-"`
+	// CacheTier is the cache tier the decision gave the chosen copy: 2 =
+	// complete in the segment cache, 1 = the last-played copy, partly cached,
+	// 0 = neither.
+	CacheTier int `json:"-"`
 }
 
 // MatchesVersion compares concrete picks and resolver-validated logical slots.
@@ -600,6 +615,7 @@ const (
 )
 
 const (
+	ThreeDOff     = "off"
 	ThreeDPrefer  = "prefer"
 	ThreeDRequire = "require"
 )
@@ -646,7 +662,7 @@ type QualityProfile struct {
 	FallbackBelowMin       bool     `json:"fallbackBelowMin,omitempty"`
 	MinHeight              int      `json:"minHeight"`            // floor, e.g. 720
 	AllowHDR               bool     `json:"allowHdr"`             // only applied when the client also supports it
-	ThreeDMode             string   `json:"threeDMode,omitempty"` // "prefer", "require", or empty for explicit picks only
+	ThreeDMode             string   `json:"threeDMode,omitempty"` // "off", "prefer", "require", or empty (automatic Prefer on Meta Quest, explicit picks elsewhere)
 	AllowDolbyVision       bool     `json:"allowDolbyVision"`
 	MinSizeMBPerMin        float64  `json:"minSizeMbPerMin"` // size sanity, per minute of runtime (movies, and fallback for TV)
 	MaxSizeMBPerMin        float64  `json:"maxSizeMbPerMin"`
@@ -708,6 +724,15 @@ func (p QualityProfile) SizeBoundsFor(t *Title) (minMBPerMin, maxMBPerMin float6
 		return p.SizeBoundsForKey(EpisodeKey(1, 1, 1))
 	}
 	return p.MinSizeMBPerMin, p.MaxSizeMBPerMin
+}
+
+// SelectionIdentity identifies the profile definition before client limits.
+func (p QualityProfile) SelectionIdentity() string {
+	key := p.SelectionKey
+	if key == "" {
+		key = p.ComputeSelectionKey()
+	}
+	return p.Name + "|" + key
 }
 
 // ComputeSelectionKey returns the canonical key of the configured
@@ -807,4 +832,19 @@ func normalizedReleaseIdentity(name string) string {
 		}
 	}
 	return b.String()
+}
+
+// ReleaseCacheState describes the indexed local segments for one release.
+type ReleaseCacheState struct {
+	Bytes, Size int64
+	LastPlayed  time.Time
+}
+
+// CacheComplete reports whether a release's cached bytes cover its played
+// file completely: at least the file's size (segment headers add ~0.02 %) and
+// no more than 1 % over it. More than that means the release's cache also
+// holds other files under the same id (a music album, a pack), so the bytes
+// cannot prove this file is all there; such a copy is treated as partial.
+func CacheComplete(bytes, size int64) bool {
+	return size > 0 && bytes >= size && bytes-size <= size/100
 }

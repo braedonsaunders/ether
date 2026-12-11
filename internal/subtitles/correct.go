@@ -454,7 +454,9 @@ func (s *Service) cuesByCachedID(id string) ([]Cue, error) {
 
 func (s *Service) SetFFmpeg(path string) {
 	if s != nil {
+		s.ffmpegMu.Lock()
 		s.ffmpeg = path
+		s.ffmpegMu.Unlock()
 	}
 }
 
@@ -630,7 +632,9 @@ func unwrapReaderAt(r io.ReaderAt) io.ReaderAt {
 func (s *Service) measureSpeechFit(ctx context.Context, cues []Cue, access ReleaseAccess) (TimingFit, bool) {
 	ff := access.FFmpeg
 	if ff == "" && s != nil {
+		s.ffmpegMu.RLock()
 		ff = s.ffmpeg
+		s.ffmpegMu.RUnlock()
 	}
 	if ff == "" {
 		return TimingFit{}, false

@@ -201,7 +201,7 @@ func TestProbeFeaturesDetectsInputThreadQueue(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		m := Manager{feat: f}
+		m := (&Manager{}).setTestState(hardwareState{feat: f})
 		if got := hasArg(m.appendContinuousInputQueue(nil, "8"), "-thread_queue_size"); got != supported {
 			t.Fatalf("input queue present = %v, want %v", got, supported)
 		}
@@ -264,8 +264,8 @@ func TestOperatorPolicySkipsHardwareProbes(t *testing.T) {
 	fr := newFakeRunner()
 	fr.filters = " ... scale_vt V->V\n ... vpp_qsv V->V"
 	m := newTestManager(t, fr, cfg)
-	if m.hw.Name != AccelNone || !strings.Contains(m.Capability().Notice, "Hardware acceleration probing was skipped") {
-		t.Fatalf("hardware status: %+v, notice %q", m.hw, m.Capability().Notice)
+	if m.HWAccel().Name != AccelNone || !strings.Contains(m.Capability().Notice, "Hardware acceleration probing was skipped") {
+		t.Fatalf("hardware status: %+v, notice %q", m.HWAccel(), m.Capability().Notice)
 	}
 	fr.mu.Lock()
 	defer fr.mu.Unlock()

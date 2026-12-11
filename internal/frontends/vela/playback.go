@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"reflect"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -94,8 +95,9 @@ type playSession struct {
 	clientErrors      []object
 	// adaptiveUnavailable: why an adaptive start from the original would
 	// carry one variant, known from the decisions when it was offered.
-	adaptiveUnavailable string
-	adaptiveOffered     bool
+	adaptiveUnavailable  string
+	adaptiveOffered      bool
+	adaptiveOfferOmitted bool // the last availability answer withdrew the on-demand offer
 	// observedState and observedAt are the client's last reported player
 	// state, logged on change so a rebuffer shows beside the server's log.
 	observedState  string
@@ -171,6 +173,7 @@ type playbackRequest struct {
 }
 
 func (i *instance) playback(w http.ResponseWriter, r *http.Request) {
+	handlerAt := i.serverNow()
 	v, token, e := i.viewer(r)
 	if e != nil {
 		fail(w, e, r)
@@ -327,7 +330,16 @@ func (i *instance) playback(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	// POST /playback is Vela's start request: the viewer pressed Play.
-	plan, e := i.host.Sessions.Plan(r.Context(), frontend.PlanRequest{Protocol: "vela", Viewer: v, Device: requestDevice(r), Item: item, Channel: b.ChannelID, Multiview: mvTarget, Version: b.VersionID, Caps: declared.Client, Intent: frontend.PlayIntent{Options: options, AudioSet: audioSet, SubtitleSet: subtitleSet, Position: pos, ExactVersion: b.VersionID != "", AllowVersionFallback: true, AllowTranscoding: b.AllowTranscode, DeclaredCaps: true, OriginalPlayback: b.Client.OriginalPlayback, Queued: b.Queued && b.TitleID != "", ViewerPlay: true}})
+	if item != 0 && !b.Queued {
+		received, _ := r.Context().Value(requestReceivedKey{}).(time.Time)
+		if !received.IsZero() {
+			now := i.serverNow()
+			slog.DebugContext(r.Context(), "Vela Play request ready for admission", "title_key", item,
+				"request_to_handler_ms", handlerAt.Sub(received).Milliseconds(),
+				"handler_to_admission_ms", now.Sub(handlerAt).Milliseconds())
+		}
+	}
+	plan, e := i.host.Sessions.Plan(r.Context(), frontend.PlanRequest{Protocol: "vela", Viewer: v, Device: requestDevice(r), Item: item, Channel: b.ChannelID, Multiview: mvTarget, Version: b.VersionID, Caps: declared.Client, Intent: frontend.PlayIntent{Options: options, AudioSet: audioSet, SubtitleSet: subtitleSet, Position: pos, ExactVersion: b.VersionID != "", AllowVersionFallback: true, KeepVersion: b.VersionID != "", AllowTranscoding: b.AllowTranscode, DeclaredCaps: true, OriginalPlayback: b.Client.OriginalPlayback, Queued: b.Queued && b.TitleID != "", ViewerPlay: true, AdaptiveHLS: b.Client.Features.AdaptiveHLS}})
 	if e != nil {
 		e = i.host.UnreleasedPlaybackError(r.Context(), frontend.ItemRequest{Viewer: v, Device: requestDevice(r), Key: item}, i.serverNow(), e)
 		if b.VersionID != "" && errors.Is(e, frontend.ErrNotFound) {
@@ -352,7 +364,7 @@ func (i *instance) finishPlayback(w http.ResponseWriter, r *http.Request, v *fro
 	if e != nil {
 		var capErr *frontend.ProviderConnectionCapError
 		if errors.As(e, &capErr) {
-			sendProviderConnectionCap(w, capErr)
+			sendProviderConnectionCap(w, requestDevice(r).Language)
 			return
 		}
 		if b.ChannelID != "" {
@@ -499,6 +511,9 @@ func (i *instance) finishPlayback(w http.ResponseWriter, r *http.Request, v *fro
 		if choice := originalChoicePath(plan, audioOnly, b.Client); choice != nil {
 			p["paths"] = append(p["paths"].([]object), choice)
 		}
+		if plan.Decision.ClientOpeningCopyKbps > 0 && transport == "hls" {
+			p["paths"] = append(p["paths"].([]object), openingCopyPath(plan))
+		}
 	}
 	dev := requestDevice(r)
 	mvGroup := ""
@@ -558,7 +573,7 @@ func (i *instance) finishPlayback(w http.ResponseWriter, r *http.Request, v *fro
 	}
 	versionReady := time.Now()
 	i.refreshInitialTrickplay(r.Context(), i.access(r, v), s.ID, ps)
-	ps.updatePlaybackReleaseName()
+	ps.updatePlaybackSource()
 	i.registerPlaySession(ps)
 	send(w, 200, p)
 	projectedAt := time.Now()
@@ -657,7 +672,7 @@ func (s *playSession) snapshot() object {
 }
 func (s *playSession) revisePlan() {
 	s.updateServerHandoff()
-	s.updatePlaybackReleaseName()
+	s.updatePlaybackSource()
 	s.revision++
 	s.plan["revision"] = s.revision
 	s.plan["sourceGeneration"] = s.source
@@ -666,15 +681,16 @@ func (s *playSession) revisePlan() {
 	s.updateBehindLive()
 }
 
-func (s *playSession) updatePlaybackReleaseName() {
+func (s *playSession) updatePlaybackSource() {
+	if s.active.sourceOrigin != "" {
+		s.plan["sourceOrigin"] = s.active.sourceOrigin
+	} else {
+		delete(s.plan, "sourceOrigin")
+	}
 	paths, _ := s.plan["paths"].([]object)
 	for _, path := range paths {
 		if path["id"] == s.plan["selectedPathId"] && s.active.releaseName != "" {
-			label, _ := s.plan["playingLabel"].(string)
-			if label == "" {
-				label, _ = formatVersionItem("", s.active.variant(), s.accessDevice.Language)["label"].(string)
-			}
-			path["releaseName"] = label
+			path["releaseName"] = s.active.releaseName
 		} else {
 			delete(path, "releaseName")
 		}
@@ -914,7 +930,6 @@ func (i *instance) command(w http.ResponseWriter, r *http.Request) {
 			preparedCopyFallback := fallback["state"] == "ready" && s.playsLocalVideoCopy()
 			if s.client.Features.AdaptiveHLS && s.channelID == "" && s.media.Video() != nil && !preparedCopyFallback {
 				adaptiveCap = *b.MaxBitrate
-				adaptivePath(s.plan, adaptivePathID)
 				pathID = adaptivePathID
 			} else {
 				rung, ok := i.selectQualityRung(w, r, v, s, id, *b.MaxBitrate)
@@ -925,18 +940,21 @@ func (i *instance) command(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		paths := s.plan["paths"].([]object)
-		selected := -1
-		for n, path := range paths {
-			if path["id"] == pathID {
-				selected = n
+		var path object
+		for _, candidate := range paths {
+			if candidate["id"] == pathID {
+				path = candidate
 				break
 			}
 		}
-		if selected < 0 {
-			problem(w, 400, "request", "invalid_path")
-			return
+		if path == nil {
+			if pathID != adaptivePathID || (adaptiveCap == 0 && !s.adaptiveOfferOmitted) {
+				problem(w, 400, "request", "invalid_path")
+				return
+			}
+			// Add the path to the plan only after the stream starts.
+			path = newAdaptivePath(paths[0], adaptivePathID)
 		}
-		path := paths[selected]
 		if b.MaxBitrate == nil {
 			adaptiveCap = s.restartAdaptiveCap(path)
 		}
@@ -1024,7 +1042,8 @@ func (i *instance) command(w http.ResponseWriter, r *http.Request) {
 			var e error
 			cap := s.restartAdaptiveCap(path)
 			if !s.port(w, func() {
-				url, e = i.host.Sessions.StartStream(r.Context(), i.access(r, v), id, frontend.StreamRequest{Format: frontend.StreamHLS, Position: pos, LazyStart: true, Continuous: true, AdaptiveHLS: s.client.Features.AdaptiveHLS && s.rungFor(path) == "", AdaptiveMaxBitrate: cap})
+				copyVideo := path["id"] == openingCopyPathID
+				url, e = i.host.Sessions.StartStream(r.Context(), i.access(r, v), id, frontend.StreamRequest{Format: frontend.StreamHLS, Position: pos, LazyStart: true, Continuous: true, AdaptiveHLS: !copyVideo && s.client.Features.AdaptiveHLS && s.rungFor(path) == "", AdaptiveMaxBitrate: cap, RestoreVideoCopy: copyVideo})
 			}) {
 				return
 			}
@@ -1065,6 +1084,7 @@ func (i *instance) command(w http.ResponseWriter, r *http.Request) {
 			audio = &n
 		}
 		var subID any = s.plan["selectedSubtitleTrackId"]
+		localSubtitle := false
 		if len(b.SubtitleTrackID) > 0 {
 			n := -1
 			if string(b.SubtitleTrackID) != "null" {
@@ -1080,8 +1100,10 @@ func (i *instance) command(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 				subID = track
+				localSubtitle = embeddedSubtitleTrack(s.plan, track)
 			} else {
 				subID = nil
+				localSubtitle = true
 			}
 			sub = &n
 		}
@@ -1089,8 +1111,17 @@ func (i *instance) command(w http.ResponseWriter, r *http.Request) {
 			problem(w, 400, "request", "invalid_request")
 			return
 		}
-		position := s.position
 		currentPath := selectedPlaybackPath(s.plan, s.plan["paths"].([]object))
+		if audio == nil && localSubtitle && currentPath["original"] == true && currentPath["transport"] == "file" {
+			if s.plan["selectedSubtitleTrackId"] != subID {
+				s.plan["selectedSubtitleTrackId"] = subID
+				// Fence observations from before the track change without
+				// replacing the original file or restarting its delivery.
+				s.seek++
+			}
+			break
+		}
+		position := s.position
 		var url string
 		var err error
 		cap := s.restartAdaptiveCap(currentPath)
@@ -1106,8 +1137,12 @@ func (i *instance) command(w http.ResponseWriter, r *http.Request) {
 		paths := s.plan["paths"].([]object)
 		path := selectedPlaybackPath(s.plan, paths)
 		if path["original"] == true || path["id"] == "original" {
-			// Track changes are HLS: leave the original (a fallback or the
-			// client-cap choice) intact and move to its converted path.
+			// This change needs server processing. Keep the original as
+			// a fallback and move playback to its HLS path.
+			if s.adaptiveOfferOmitted {
+				adaptivePath(s.plan, adaptivePathID)
+				paths = s.plan["paths"].([]object)
+			}
 			for _, candidate := range paths {
 				if candidate["id"] == "fallback-hls" || candidate["id"] == adaptivePathID || (candidate["id"] == "primary" && candidate["transport"] == "hls") {
 					delete(path, "url")
@@ -1225,6 +1260,7 @@ func (i *instance) command(w http.ResponseWriter, r *http.Request) {
 		}
 		if plan.DeliveryUnchanged {
 			s.active.handle, s.active.autoReason = plan.VersionHandle, plan.AutoSelectionReason
+			s.active.releaseName, s.active.sourceOrigin = plan.ReleaseName, plan.SourceOrigin
 			if i.refreshSwitchVersions(w, r, v, s) {
 				s.publish("plan")
 				send(w, 200, s.plan)
@@ -1316,7 +1352,6 @@ func (i *instance) command(w http.ResponseWriter, r *http.Request) {
 		s.active = active
 		delete(s.plan, "sourceFailure")
 		delete(s.plan, "replacementSourceId")
-		delete(s.plan, "sourceOrigin")
 		s.plan["paths"] = paths
 		delete(s.plan, "serverHandoff")
 		s.plan["selectedPathId"] = "primary"
@@ -1363,7 +1398,7 @@ func (i *instance) command(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.qualityRungs = qSnap.qualityRungs
-		s.adaptiveUnavailable, s.adaptiveOffered = qSnap.adaptiveUnavailable, qSnap.adaptiveOffered
+		s.adaptiveUnavailable, s.adaptiveOffered, s.adaptiveOfferOmitted = qSnap.adaptiveUnavailable, qSnap.adaptiveOffered, qSnap.adaptiveOfferOmitted
 		s.canHandoff = plan.Transcoding && !plan.VideoTranscodingOff
 		s.plan["paths"] = qSnap.plan["paths"]
 		if fb, ok := qSnap.plan["fallback"]; ok {
@@ -1464,7 +1499,8 @@ func (i *instance) switchPlaybackPath(w http.ResponseWriter, r *http.Request, v 
 		format = frontend.StreamHTTP
 	}
 	origin := pos
-	useAdaptive := s.client.Features.AdaptiveHLS && s.rungFor(path) == ""
+	copyVideo := pathID == openingCopyPathID
+	useAdaptive := !copyVideo && s.client.Features.AdaptiveHLS && s.rungFor(path) == ""
 	if fallback, ok := s.plan["fallback"].(object); ok && fallback["state"] == "ready" && fallback["pathId"] == pathID && pathBitrate(path) == adaptiveCap {
 		if at, ok := path["timelineOriginSeconds"].(float64); ok {
 			if prepared, valid := seconds(at); valid && prepared <= pos {
@@ -1477,7 +1513,7 @@ func (i *instance) switchPlaybackPath(w http.ResponseWriter, r *http.Request, v 
 	var url string
 	var err error
 	if !s.port(w, func() {
-		url, err = i.host.Sessions.StartStream(r.Context(), i.access(r, v), id, frontend.StreamRequest{Format: format, Position: origin, LazyStart: true, Continuous: true, AdaptiveHLS: useAdaptive, AdaptiveMaxBitrate: adaptiveCap, ReencodeVideo: handoff})
+		url, err = i.host.Sessions.StartStream(r.Context(), i.access(r, v), id, frontend.StreamRequest{Format: format, Position: origin, LazyStart: true, Continuous: true, AdaptiveHLS: useAdaptive, AdaptiveMaxBitrate: adaptiveCap, ReencodeVideo: handoff, RestoreVideoCopy: copyVideo})
 	}) {
 		return false, nil
 	}
@@ -1485,7 +1521,7 @@ func (i *instance) switchPlaybackPath(w http.ResponseWriter, r *http.Request, v 
 		return false, err
 	}
 	for _, previous := range paths {
-		if previous["id"] != pathID && previous["original"] != true {
+		if previous["id"] != pathID && (previous["original"] != true || previous["transport"] != "file") {
 			resetPreparedPath(previous)
 		}
 	}
@@ -1493,6 +1529,9 @@ func (i *instance) switchPlaybackPath(w http.ResponseWriter, r *http.Request, v 
 		url = strings.TrimSuffix(url, "master.m3u8") + rung + "/index.m3u8"
 	}
 	path["url"], path["readiness"] = url, "ready"
+	if pathID == adaptivePathID && !slices.ContainsFunc(paths, func(candidate object) bool { return candidate["id"] == pathID }) {
+		s.plan["paths"] = append(paths, path)
+	}
 	delete(path, "maxBitrate")
 	if adaptiveCap > 0 {
 		path["maxBitrate"] = adaptiveCap
@@ -1506,6 +1545,9 @@ func (i *instance) switchPlaybackPath(w http.ResponseWriter, r *http.Request, v 
 		path["timelineOriginSeconds"] = origin.Seconds()
 	}
 	s.plan["selectedPathId"] = pathID
+	if s.adaptiveOfferOmitted && pathID != adaptivePathID {
+		s.omitAdaptiveOffer()
+	}
 	s.position = pos
 	s.retainDiagnostics()
 	s.source++

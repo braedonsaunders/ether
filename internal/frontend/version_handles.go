@@ -2,6 +2,7 @@ package frontend
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -38,6 +39,11 @@ type VersionHandles interface {
 type StoredVersionLookup interface {
 	LookupStoredVersion(context.Context, VersionScope, string) (VersionTarget, error)
 }
+
+// ErrVersionNotStored is a StoredVersionLookup result: the lookup read the
+// handle's row and there is none, so Resolve (which reads the same row
+// first) cannot map it either. It matches ErrNotFound with errors.Is.
+var ErrVersionNotStored = fmt.Errorf("%w: version id not stored", core.ErrNotFound)
 
 // StaleVersionResolver identifies a previously issued version handle on this
 // surface whose release is no longer offered, while still verifying the viewer
@@ -124,6 +130,12 @@ type VersionSwitcher interface {
 type ListedVersionHandles interface {
 	ListedHandle(VersionScope, core.RatingKey, string) string
 	ResolveListed(context.Context, VersionScope, core.RatingKey, string) (VersionTarget, error)
+}
+
+// ListedVersionPrefixResolver maps Infuse's abbreviated PlaybackInfo source ID
+// only when exactly one current source for the authorized local item matches.
+type ListedVersionPrefixResolver interface {
+	ResolveListedPrefix(context.Context, VersionScope, core.RatingKey, string) (string, VersionTarget, error)
 }
 
 // OfflineVersionHandles validates the listed identity without following a

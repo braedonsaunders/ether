@@ -32,6 +32,7 @@ type Descriptor struct {
 	// Auth declares the authentication mode; none_lan requires an owner-selected viewer.
 	Auth       string   `json:"auth,omitempty"`
 	PathPrefix string   `json:"pathPrefix,omitempty"`
+	Pairing    bool     `json:"pairing,omitempty"`
 	ID         Protocol `json:"id"`
 	Name       string   `json:"name"`
 	Logo       string   `json:"logo,omitempty"`
@@ -516,6 +517,7 @@ type Host struct {
 	// Nil answers the request without refreshing.
 	TitleRefresh TitleRefresher
 	TitleMatch   TitleMatcher
+	TitleEditor  OwnerTitleEditor
 	LazyStreams  LazyStreams
 	LANStreams   LANLazyStreams
 	// KindStreams opens byte-addressable media and lists playable leaves for
@@ -601,6 +603,9 @@ type Host struct {
 	LogEnabled func(context.Context, slog.Level) bool
 	// ViewerPortalURL returns a reachable owner-selected viewer portal URL for this client.
 	ViewerPortalURL func(context.Context, *http.Request) (string, error)
+	// Season returns the seasonal occasion a surface shows for a viewer (0
+	// for server-wide output such as Jellyfin Web branding), or nil.
+	Season func(ctx context.Context, viewerID int64, surface string) *Season
 	// SecureOrigins returns trusted published HTTPS base origins, preferred first.
 	// It never probes the network or derives hosts from request headers.
 	SecureOrigins func(context.Context, *http.Request) []string

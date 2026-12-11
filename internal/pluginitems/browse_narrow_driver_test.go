@@ -42,7 +42,7 @@ func narrowDriverTestDecl() plugins.MediaKindMeta {
 
 func TestBrowseNarrowDriverEquivalence(t *testing.T) {
 	ctx := context.Background()
-	s, db := openTestService(t, Options{})
+	s, db := openTestService(t, Options{DisableWriteChunkBudget: true})
 	defer s.Close()
 
 	const (

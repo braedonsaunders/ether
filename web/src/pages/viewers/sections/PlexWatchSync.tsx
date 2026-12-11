@@ -125,12 +125,7 @@ function PlexAccountSync({ viewerId }: { viewerId: number }) {
     void run("", "PUT", { direction, interval });
 
   return (
-    <SettingsSection
-      title={t("Plex account sync")}
-      description={t(
-        "Keeps this viewer's watched and in-progress status in step with their Plex account.",
-      )}
-    >
+    <SettingsSection title={t("Plex account sync")}>
       <SettingsRow
         title={
           <span className="inline-flex items-center gap-2">
@@ -319,7 +314,7 @@ function ViewerPlexServers({ viewerId }: { viewerId: number }) {
   return (
     <SettingsSection
       title={t("Plex Media Server Sync")}
-      description={t("Keeps watch state in step with your own Plex Media Servers, per viewer.")}
+
       footer={list.length > 0 ? manageLink : undefined}
     >
       {list.length === 0 ? (

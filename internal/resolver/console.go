@@ -13,6 +13,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/lru"
 	"github.com/braedonsaunders/ether/internal/newznab"
 	"github.com/braedonsaunders/ether/internal/releasepolicy"
 	"github.com/braedonsaunders/ether/internal/store"
@@ -112,6 +113,7 @@ type consoleState struct {
 	viewerChoices map[viewerChoiceKey]ViewerChoice
 	recent        map[string]rememberedRelease
 	order         []string
+	discOffers    *lru.Cache[core.RatingKey, []core.Release]
 	checks        map[string]HealthResult
 	blocks        map[string]BlockEntry // memory-only mode (no database)
 	history       []HistoryRecord       // memory-only mode (no database)
@@ -298,12 +300,13 @@ type ConsoleRelease struct {
 	Reason   string `json:"reason,omitempty"`
 	// Rank is the 1-based position among accepted releases in the order
 	// Resolve tries them (the pin first); 0 when rejected.
-	Rank        int           `json:"rank,omitempty"`
-	Winner      bool          `json:"winner,omitempty"`
-	Blocked     bool          `json:"blocked,omitempty"`
-	BlockReason string        `json:"blockReason,omitempty"`
-	Pinned      bool          `json:"pinned,omitempty"`
-	Health      *HealthResult `json:"health,omitempty"`
+	Rank         int           `json:"rank,omitempty"`
+	Winner       bool          `json:"winner,omitempty"`
+	Blocked      bool          `json:"blocked,omitempty"`
+	TitleBlocked bool          `json:"titleBlocked,omitempty"`
+	BlockReason  string        `json:"blockReason,omitempty"`
+	Pinned       bool          `json:"pinned,omitempty"`
+	Health       *HealthResult `json:"health,omitempty"`
 	// Route explains a move by source routing (routing.go).
 	Route string `json:"route,omitempty"`
 }
@@ -341,6 +344,7 @@ func (s *Service) SearchReleases(ctx context.Context, t *core.Title, opts Search
 	sreq := s.searchRequest(ctx, t)
 	req := core.ResolveRequest{Title: t, Client: caps}
 	library, _, _, _ := s.libraryCandidates(ctx, req, sreq, profile, "", nil, true)
+	library = append(library, s.localFilesFor(ctx, sreq)...)
 	start := time.Now()
 	var results []core.Release
 	var cached bool
@@ -418,6 +422,7 @@ func (s *Service) SearchReleases(ctx context.Context, t *core.Title, opts Search
 		}
 		out.Releases = append(out.Releases, cr)
 	}
+	out.Releases = s.addTitleBlocks(t.Key, out.Releases)
 	sort.SliceStable(out.Releases, func(i, j int) bool {
 		a, b := out.Releases[i], out.Releases[j]
 		if (a.Rank > 0) != (b.Rank > 0) {
@@ -437,7 +442,7 @@ func (s *Service) searchConsoleTitle(ctx context.Context, req core.ResolveReques
 	}
 	initialReq := *sreq
 	usable := func(rows []core.Release) bool {
-		rows = s.normalizeSearchResults(initialReq, rows)
+		rows = s.normalizeSearchResults(initialReq, s.stripNativeLocalFiles(rows))
 		ranked, _, err := s.rankCandidatesLocal(core.WithLocalResponse(ctx), req, initialReq, profile, rows, nil, "", false)
 		return err == nil && slices.ContainsFunc(ranked, func(c candidate) bool {
 			return !s.isBadRelease(c.rel)
@@ -708,6 +713,9 @@ func (s *Service) SeasonReleases(ctx context.Context, season *core.Title, episod
 	for i := range eps {
 		ep := &eps[i]
 		results := append([]core.Release(nil), fetched[i].results...)
+		for _, r := range s.localFilesFor(ctx, sreqs[i]) {
+			results = withRelease(results, r)
+		}
 		for _, raw := range rawPacks {
 			results = withRelease(results, retargetPack(raw, sreqs[i]))
 		}
@@ -864,12 +872,15 @@ func (s *Service) lastHealthRelease(ctx context.Context, rel core.Release) (Heal
 	s.con.mu.Lock()
 	h, ok := s.con.checks[id]
 	s.con.mu.Unlock()
-	if ok {
+	if ok && rel.Protocol != core.ProtocolHTTP {
 		return h, true
 	}
 	reason, bad := s.badReasonRelease(rel)
 	if bad {
 		return HealthResult{ReleaseID: id, Reason: reason, Source: "blocked"}, true
+	}
+	if ok {
+		return h, true
 	}
 	if at, ok := s.verifiedAtRelease(ctx, rel); ok {
 		return HealthResult{ReleaseID: id, CheckedAt: at, Healthy: true, Source: "verified"}, true
@@ -914,6 +925,27 @@ func (s *Service) CheckRelease(ctx context.Context, releaseID string, titleKey c
 	}
 	if !ok {
 		return HealthResult{}, ErrUnknownRelease
+	}
+	if rel.Protocol == core.ProtocolHTTP {
+		if err := ctx.Err(); err != nil {
+			return HealthResult{}, err
+		}
+		if reason, bad := s.badReasonRelease(rel); bad {
+			return HealthResult{ReleaseID: releaseID, Reason: reason, Source: "blocked"}, nil
+		}
+		// This checks the descriptor only. Playback opens the link and records
+		// actual failures. A manual check cannot block a stream it hasn't opened.
+		result := HealthResult{ReleaseID: releaseID, Source: "check", CheckedAt: s.now()}
+		switch {
+		case rel.StreamURL == "":
+			result.Reason = core.ErrSourceUnavailable.Error()
+		case len(rel.DebridUncached) > 0 && !core.OnDemandCached(rel):
+			result.Reason = core.ErrNotCached.Error()
+		default:
+			result.Healthy = true
+		}
+		s.rememberHealthResult(result)
+		return result, nil
 	}
 	if rel.Protocol == core.ProtocolTorrent {
 		ctx = core.WithReleaseHealthCheck(ctx)
@@ -1004,19 +1036,7 @@ func (s *Service) CheckRelease(ctx context.Context, releaseID string, titleKey c
 		}
 		res.Blocked = true
 	}
-	s.con.mu.Lock()
-	if len(s.con.checks) >= maxHealthResults {
-		oldest := ""
-		var at time.Time
-		for id, h := range s.con.checks {
-			if oldest == "" || h.CheckedAt.Before(at) {
-				oldest, at = id, h.CheckedAt
-			}
-		}
-		delete(s.con.checks, oldest)
-	}
-	s.con.checks[releaseID] = res
-	s.con.mu.Unlock()
+	s.rememberHealthResult(res)
 	status, reason := PinHealthy, ""
 	switch {
 	case definitive:
@@ -1028,6 +1048,22 @@ func (s *Service) CheckRelease(ctx context.Context, releaseID string, titleKey c
 		s.notePin(ctx, titleKey, releaseID, status, reason)
 	}
 	return res, nil
+}
+
+func (s *Service) rememberHealthResult(res HealthResult) {
+	s.con.mu.Lock()
+	if len(s.con.checks) >= maxHealthResults {
+		oldest := ""
+		var at time.Time
+		for id, h := range s.con.checks {
+			if oldest == "" || h.CheckedAt.Before(at) {
+				oldest, at = id, h.CheckedAt
+			}
+		}
+		delete(s.con.checks, oldest)
+	}
+	s.con.checks[res.ReleaseID] = res
+	s.con.mu.Unlock()
 }
 
 // rememberTitleFor attaches a title to a remembered release that has none.

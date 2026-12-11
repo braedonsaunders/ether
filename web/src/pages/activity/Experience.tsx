@@ -156,13 +156,7 @@ export function Experience() {
               searchLabel: t("Search viewers"),
               searchPlaceholder: t("Find a viewer…"),
             })}
-            empty={
-              <EmptyState
-                icon={<Timer />}
-                title={t("No plays yet")}
-                description={t("Viewers appear here once they play something in this period.")}
-              />
-            }
+            empty={<EmptyState icon={<Timer />} title={t("No plays yet")} />}
             columns={[
               {
                 key: "viewer",

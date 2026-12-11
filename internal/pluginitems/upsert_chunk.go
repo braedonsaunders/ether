@@ -380,7 +380,7 @@ var errWriteChunkBudget = fmt.Errorf("%w", context.DeadlineExceeded)
 func (s *Service) runWriteChunk(ctx context.Context, write func(context.Context, *sql.Tx) error) (time.Duration, error) {
 	workCtx := ctx
 	var cancel context.CancelCauseFunc
-	if store.DialectOf(s.db) == store.SQLite {
+	if store.DialectOf(s.db) == store.SQLite && !s.disableWriteChunkBudget {
 		workCtx, cancel = context.WithCancelCause(ctx)
 		defer cancel(nil)
 	}
@@ -552,6 +552,15 @@ func (s *Service) applyUpsertChunk(ctx context.Context, tx *sql.Tx, kind KindRec
 		}
 	}
 
+	var sqliteCollectionRefs map[core.ItemRef]bool
+	if !isPG && plan.result.added+plan.result.updated > 0 {
+		var err error
+		sqliteCollectionRefs, err = sqliteCollectionUpsertRefs(ctx, tx, chunk, changed)
+		if err != nil {
+			return 0, err
+		}
+	}
+
 	pinInt := 0
 	if pin {
 		pinInt = 1
@@ -683,7 +692,7 @@ INSERT INTO plugin_items(
 			}
 			fts := plan.fts[i]
 			if fts.remove {
-				if err := sqliteDeleteFTS(ctx, tx, seq); err != nil {
+				if err := sqliteDeleteFTSDocument(ctx, tx, seq); err != nil {
 					return 0, fmt.Errorf("pluginitems: kind item %q search: %w", it.ID, err)
 				}
 			}
@@ -691,6 +700,34 @@ INSERT INTO plugin_items(
 				if err := sqliteInsertFTS(ctx, tx, seq, it.Ref, kind.LibraryID, doc.title, doc.fields, doc.people); err != nil {
 					return 0, fmt.Errorf("pluginitems: kind item %q search: %w", it.ID, err)
 				}
+			}
+		}
+
+		var changedPicks bool
+		if (isPG || sqliteCollectionRefs[it.Ref]) && (isExisting || len(restored) != 0) {
+			var err error
+			changedPicks, err = refreshRepublishedPicks(ctx, tx, *it)
+			if err != nil {
+				return 0, fmt.Errorf("pluginitems: kind item %q chapters: %w", it.ID, err)
+			}
+		}
+		if isPG && changedPicks {
+			if err := s.refreshPickedPartPostings(ctx, tx, it.Ref); err != nil {
+				return 0, fmt.Errorf("pluginitems: kind item %q chapter postings: %w", it.ID, err)
+			}
+		}
+		if sqliteCollectionRefs[it.Ref] {
+			fts := plan.fts[i]
+			var err error
+			if doc := fts.insert; doc != nil {
+				err = refreshSQLiteCollectionPostings(ctx, tx, it.Ref, doc.title+" "+doc.fields+" "+doc.people, true)
+			} else if changedPicks {
+				err = refreshSQLiteCollectionTerms(ctx, tx, it.Ref)
+			} else if fts.remove {
+				err = deleteSQLiteCollectionTerms(ctx, tx, seq)
+			}
+			if err != nil {
+				return 0, fmt.Errorf("pluginitems: kind item %q collection postings: %w", it.ID, err)
 			}
 		}
 
@@ -745,6 +782,40 @@ INSERT INTO plugin_items(
 		return total, err
 	}
 	return 0, nil
+}
+
+// Read the changed sources once while holding the SQLite writer. Collection
+// edits cannot interleave with this snapshot and its posting updates.
+func sqliteCollectionUpsertRefs(ctx context.Context, tx *sql.Tx, chunk []preparedItem, changed []bool) (map[core.ItemRef]bool, error) {
+	args := make([]any, 0, len(chunk))
+	for i := range chunk {
+		if changed[i] {
+			args = append(args, string(chunk[i].validated.Item.Ref))
+		}
+	}
+	if len(args) == 0 {
+		return nil, nil
+	}
+	rows, err := tx.QueryContext(ctx, `WITH changed(ref) AS (VALUES `+strings.Repeat("(?),", len(args)-1)+`(?))
+		SELECT ref FROM changed WHERE EXISTS (
+			SELECT 1 FROM plugin_collection_items INDEXED BY plugin_collection_source_ref WHERE source_ref=changed.ref
+		)`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var refs map[core.ItemRef]bool
+	for rows.Next() {
+		var ref core.ItemRef
+		if err := rows.Scan(&ref); err != nil {
+			return nil, err
+		}
+		if refs == nil {
+			refs = make(map[core.ItemRef]bool)
+		}
+		refs[ref] = true
+	}
+	return refs, rows.Err()
 }
 
 // queryItemsByRef loads full KindItems (including art) for refs ordered to match refs. It closes the plugin_items cursor before querying

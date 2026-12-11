@@ -23,9 +23,16 @@ func (s *Service) FilterDiscovery(ctx context.Context, items []core.Title) []cor
 	if len(items) == 0 {
 		return items
 	}
+	if scope, scoped := core.LibraryVisibilityScope(ctx); scoped &&
+		len(scope.CatalogueSources) == 1 &&
+		(core.IsArrCatalogueSource(scope.CatalogueSources[0]) || core.IsLocalCatalogueSource(scope.CatalogueSources[0])) {
+		out := make([]core.Title, len(items))
+		copy(out, items)
+		return out
+	}
 	snap := s.snapshotFor(ctx)
 	for _, t := range items {
-		if evidenceWindow(t, snap.now, snap.availability) {
+		if snap.needsEvidence(t) {
 			return s.filterDiscoverySnapshot(ctx, items, snap)
 		}
 	}
@@ -43,7 +50,7 @@ func (s *Service) filterDiscoverySnapshot(ctx context.Context, items []core.Titl
 	s.visibilityMu.Lock()
 	revision := s.visibilityRevision
 	for _, t := range items {
-		if (!t.Adult && s.hasPlaybackPin(t.Key)) || input.upcomingMovie(t) || !evidenceWindow(t, now, input.availability) {
+		if (!t.Adult && s.hasPlaybackPin(t.Key)) || input.upcomingMovie(t) || !input.needsEvidence(t) {
 			allowed[t.Key] = true
 			continue
 		}
@@ -94,12 +101,10 @@ func (s *Service) clearVisibility() {
 // InvalidateTitleMatches drops remembered visibility after bindings move.
 func (s *Service) InvalidateTitleMatches() { s.clearVisibility() }
 
-type currentPolicyKey struct{}
-
 // FilterDiscoveryCurrent bypasses node-local visibility and resolver memos for
 // one bounded policy preflight batch. It performs no provider lookup.
 func (s *Service) FilterDiscoveryCurrent(ctx context.Context, items []core.Title) []core.Title {
-	return s.filterDiscovery(context.WithValue(ctx, currentPolicyKey{}, true), items, s.discoverySnapshot())
+	return s.filterDiscovery(ctx, items, s.discoverySnapshot())
 }
 
 // JudgedOnFacts returns, for one request, whether FilterDiscovery judges a
@@ -115,7 +120,7 @@ func (s *Service) JudgedOnFacts(ctx context.Context) func(core.Title) bool {
 		if s.hasGateTable && t.Type == core.TypeMovie && snap.availability.ModeFor(hiddenMovies) == config.ModeDigital {
 			return false
 		}
-		return !snap.upcomingMovie(t) && evidenceWindow(t, snap.now, snap.availability)
+		return !snap.upcomingMovie(t) && snap.needsEvidence(t)
 	}
 }
 

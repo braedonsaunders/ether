@@ -47,7 +47,7 @@ func (s *Server) visibleTitlesWithCtx(ctx context.Context, vis frontend.Visibili
 	ctx = s.withRatingBatch(ctx, u, ts)
 	hasPlugin := false
 	for i := range ts {
-		if ts[i].Key.IsPluginKey() {
+		if s.isExpKindKey(ts[i].Key) {
 			hasPlugin = true
 			break
 		}
@@ -55,7 +55,7 @@ func (s *Server) visibleTitlesWithCtx(ctx context.Context, vis frontend.Visibili
 	if hasPlugin {
 		catalog := make([]frontend.Title, 0, len(ts))
 		for i := range ts {
-			if !ts[i].Key.IsPluginKey() {
+			if !s.isExpKindKey(ts[i].Key) {
 				catalog = append(catalog, ts[i])
 			}
 		}
@@ -66,7 +66,7 @@ func (s *Server) visibleTitlesWithCtx(ctx context.Context, vis frontend.Visibili
 		}
 		out := make([]frontend.Title, 0, len(ts))
 		for i := range ts {
-			if ts[i].Key.IsPluginKey() {
+			if s.isExpKindKey(ts[i].Key) {
 				if s.canSeePluginTitle(ctx, u, &ts[i]) {
 					out = append(out, ts[i])
 				}
@@ -191,6 +191,9 @@ func (s *Server) sectionVisibility(ctx context.Context, sec Section) frontend.Vi
 		return s.visibilityCtx(ctx)
 	}
 	return s.visibilityWithSectionFor(func(t frontend.MediaType) (int, bool) {
+		if sec.Mixed && (titleInSectionType(t, frontend.TypeMovie) || titleInSectionType(t, frontend.TypeShow)) {
+			return sec.ID, true
+		}
 		if titleInSectionType(t, sec.Type) {
 			return sec.ID, true
 		}
@@ -206,13 +209,13 @@ func (s *Server) openableTitles(ctx context.Context, u *frontend.User, ts []fron
 
 func (s *Server) openableTitlesWith(ctx context.Context, vis frontend.Visibility, u *frontend.User, ts []frontend.Title, pinned bool) []frontend.Title {
 	ctx = s.withRatingBatch(ctx, u, ts)
-	// Plugin items are authorized by the Experience when projected; the
-	// catalogue openability and built-in visibility checks do not know them,
+	// Plugin and personal items are authorized by the Experience when projected;
+	// the catalogue openability and built-in visibility checks do not know them,
 	// so keep them without those filters (spec §6.4).
 	orig := ts
 	var kind, catalog []frontend.Title
 	for i := range ts {
-		if ts[i].Key.IsPluginKey() {
+		if s.isExpKindKey(ts[i].Key) {
 			kind = append(kind, ts[i])
 		} else {
 			catalog = append(catalog, ts[i])
@@ -253,7 +256,7 @@ func (s *Server) openableTitlesWith(ctx context.Context, vis frontend.Visibility
 	}
 	out := make([]frontend.Title, 0, len(orig))
 	for i := range orig {
-		if orig[i].Key.IsPluginKey() {
+		if s.isExpKindKey(orig[i].Key) {
 			if s.canSeePluginTitle(ctx, u, &orig[i]) {
 				out = append(out, orig[i])
 			}
@@ -306,17 +309,17 @@ func (s *Server) playableTitle(ctx context.Context, u *frontend.User, t *fronten
 	return s.visibilityCtx(ctx).Playable(ctx, u, t) && s.plexMetaRatingAllowed(ctx, u, t)
 }
 
-// pluginAwarePlayable is playableTitle for plugin items. A plugin item's
-// canonical library is its own; the visibility policy's SectionFor maps a
-// projected MediaType onto a built-in section, which would wrongly test a
-// music/photo item against Movies or TV Shows. Plugin items are authorized by
+// pluginAwarePlayable is playableTitle for plugin and personal items. A plugin
+// or personal item's canonical library is its own; the visibility policy's
+// SectionFor maps a projected MediaType onto a built-in section, which would
+// wrongly test an item against Movies or TV Shows. Such items are authorized by
 // the Experience when the metadata lookup succeeds (it checks the viewer
 // against the owning library), so no built-in section check applies.
 func (s *Server) pluginAwarePlayable(ctx context.Context, u *frontend.User, t *frontend.Title) bool {
 	if t != nil && (t.MediaClass == frontend.MediaClassBook || t.MBItemType == "Book") {
 		return false
 	}
-	if t != nil && t.Key.IsPluginKey() {
+	if t != nil && s.isExpKindKey(t.Key) {
 		return s.plexMetaRatingAllowed(ctx, u, t)
 	}
 	return s.playableTitle(ctx, u, t)
@@ -324,7 +327,7 @@ func (s *Server) pluginAwarePlayable(ctx context.Context, u *frontend.User, t *f
 func (s *Server) availableForViewer(ctx context.Context, u *frontend.User, ts []frontend.Title) []frontend.Title {
 	hasPlugin := false
 	for i := range ts {
-		if ts[i].Key.IsPluginKey() {
+		if s.isExpKindKey(ts[i].Key) {
 			hasPlugin = true
 			break
 		}
@@ -334,7 +337,7 @@ func (s *Server) availableForViewer(ctx context.Context, u *frontend.User, ts []
 	}
 	catalog := make([]frontend.Title, 0, len(ts))
 	for i := range ts {
-		if !ts[i].Key.IsPluginKey() {
+		if !s.isExpKindKey(ts[i].Key) {
 			catalog = append(catalog, ts[i])
 		}
 	}
@@ -345,7 +348,7 @@ func (s *Server) availableForViewer(ctx context.Context, u *frontend.User, ts []
 	}
 	out := make([]frontend.Title, 0, len(ts))
 	for i := range ts {
-		if ts[i].Key.IsPluginKey() || catOK[ts[i].Key] {
+		if s.isExpKindKey(ts[i].Key) || catOK[ts[i].Key] {
 			out = append(out, ts[i])
 		}
 	}
@@ -374,7 +377,7 @@ func (s *Server) withSeriesRows(ctx context.Context, u *frontend.User, ts []fron
 		if k := ts[i].ShowKey; k != 0 && !seen[k] {
 			seen[k] = true
 			if _, ok := have[k]; !ok {
-				if k.IsPluginKey() {
+				if s.isExpKindKey(k) {
 					pluginShows = append(pluginShows, k)
 				} else {
 					shows = append(shows, k)

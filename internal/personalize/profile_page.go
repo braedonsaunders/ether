@@ -66,7 +66,7 @@ func (e *Engine) ViewerRowTitle(ctx context.Context, viewer *core.User, id strin
 	}
 	if row != nil {
 		kind = row.Source.Kind
-		title = fillLibraryName(row.Name, "")
+		title = core.FillRowLibraryName(row.Name, "")
 		if title == "" && kind == SourceCollection && viewer != nil {
 			spec := e.collectionSpec(ctx, row.Source.Param("collection", ""))
 			if spec != nil && (spec.OwnerUserID == 0 || spec.OwnerUserID == viewer.ID) {

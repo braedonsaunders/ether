@@ -327,7 +327,7 @@ func (c Continue) inProgressBatchMode(ctx context.Context, viewer *core.User, t 
 	keys := make([]core.RatingKey, 0, len(sts))
 	state := make(map[core.RatingKey]core.WatchStatus, len(sts))
 	for _, st := range sts {
-		if watchstate.ContinueFinished(st) {
+		if core.ReachedWatchedThreshold(st.ViewOffset, st.Duration) {
 			continue
 		}
 		keys = append(keys, st.Key)

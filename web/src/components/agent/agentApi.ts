@@ -83,7 +83,18 @@ export interface AgentMessagesPage {
 export function parseMessages(value: unknown): AgentMessagesPage {
   const body = record(value);
   return {
-    messages: listOf<AgentMessage>(value, "messages"),
+    messages: listOf<AgentMessage>(value, "messages").map((message) => ({
+      ...message,
+      parts: Array.isArray(message.parts)
+        ? message.parts.map((part) => {
+            const approval = record(part);
+            return approval.type === "approval-request" &&
+              approval.failureReason === "Review this plugin again before installing it."
+              ? { ...approval, failureReason: t("Review this plugin again before installing it.") }
+              : part;
+          })
+        : message.parts,
+    })),
     hasOlder: body.hasMore === true || body.hasOlder === true || body.hasOlderMessages === true,
     running: body.running === true,
   };

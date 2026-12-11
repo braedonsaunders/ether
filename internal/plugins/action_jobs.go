@@ -394,7 +394,11 @@ func (m *Manager) StartExpandJobPriority(pluginID, routePath, dedupKey string, i
 		started = m.now()
 	}
 	ceilings := m.runtimeCeilings(pluginID)
-	ctx, cancel := context.WithTimeout(context.Background(), ceilings.deadline)
+	parent, done, admitted := m.deps.Background.Enter(context.Background())
+	if !admitted {
+		return false, context.Canceled
+	}
+	ctx, cancel := context.WithTimeout(parent, ceilings.deadline)
 	j := &actionJob{
 		cancel: cancel,
 		done:   make(chan struct{}),
@@ -408,6 +412,7 @@ func (m *Manager) StartExpandJobPriority(pluginID, routePath, dedupKey string, i
 	}
 	m.jobs.Store(key, j)
 	go func() {
+		defer done()
 		runtime.LockOSThread() // Do not unlock: this lowered-priority thread is discarded on return.
 		lowerJobPriority()
 		defer cancel()
@@ -585,12 +590,17 @@ func (m *Manager) startJob(pluginID string, body, initial json.RawMessage, suffi
 		return nil, &core.JobsBusyError{Message: msg}
 	}
 	m.pruneJobHistory(pluginID, key, path)
-	ctx, cancel := context.WithTimeout(context.Background(), m.runtimeCeilings(pluginID).deadline)
+	parent, done, admitted := m.deps.Background.Enter(context.Background())
+	if !admitted {
+		return nil, context.Canceled
+	}
+	ctx, cancel := context.WithTimeout(parent, m.runtimeCeilings(pluginID).deadline)
 	j := &actionJob{cancel: cancel, done: make(chan struct{}), status: ActionJobStatus{Path: path, Label: label, State: "running", Started: time.Now().UTC(), TotalLimitMS: m.runtimeCeilings(pluginID).deadline.Milliseconds(), AttemptLimit: ActionJobAttempts}}
 	j.interactive.Store(interactive || isResolver)
 	j.viewDemand.Store(viewDemand)
 	m.jobs.Store(key, j)
 	go func() {
+		defer done()
 		runtime.LockOSThread() // Do not unlock: this lowered-priority thread is discarded on return.
 		if !isResolver {
 			// A resolver job prepares playback a viewer is waiting on:

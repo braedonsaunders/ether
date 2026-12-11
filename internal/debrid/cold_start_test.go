@@ -49,7 +49,13 @@ func TestColdOpenHandover(t *testing.T) {
 					var once sync.Once
 					body.close = func() { once.Do(func() { oldBodies.Add(-1) }) }
 				default:
-					body.ready = func() { newReady <- struct{}{} }
+					body.ready = func() {
+						// The test stops reading startup notifications once it releases the bodies.
+						select {
+						case newReady <- struct{}{}:
+						case <-allow:
+						}
+					}
 					body.close = func() {}
 					if old := oldBodies.Load(); old != 0 {
 						t.Errorf("startup admitted with %d obsolete bodies", old)

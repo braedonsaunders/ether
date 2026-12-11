@@ -1,34 +1,60 @@
 package admin
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/logcategory"
 )
 
 // LogEntry is one captured log record.
 type LogEntry struct {
-	ID      uint64            `json:"id"`
-	Time    time.Time         `json:"time"`
-	Level   string            `json:"level"`
-	Message string            `json:"message"`
-	Attrs   map[string]string `json:"attrs,omitempty"`
+	ID       uint64            `json:"id"`
+	Time     time.Time         `json:"time"`
+	Level    string            `json:"level"`
+	Category string            `json:"category"`
+	Message  string            `json:"message"`
+	Attrs    map[string]string `json:"attrs,omitempty"`
 }
 
 // LogBuffer is a concurrency-safe ring of recent log records. It backs the
 // Logs page; install its Handler (usually teed with the console handler
 // via TeeHandler) as the server logger.
 type LogBuffer struct {
-	mu       sync.Mutex
-	entries  []LogEntry
-	next     int
-	full     bool
-	cap      int
-	sequence uint64
-	subs     map[chan LogEntry]struct{}
+	mu         sync.Mutex
+	entries    []LogEntry
+	next       int
+	full       bool
+	cap        int
+	sequence   uint64
+	subs       map[chan LogEntry]struct{}
+	categories logIndex
+	components logIndex
+}
+
+type logIndex map[string]map[int]struct{}
+
+func (idx logIndex) add(key string, slot int) {
+	if key == "" {
+		return
+	}
+	if idx[key] == nil {
+		idx[key] = make(map[int]struct{})
+	}
+	idx[key][slot] = struct{}{}
+}
+
+func (idx logIndex) remove(key string, slot int) {
+	delete(idx[key], slot)
+	if len(idx[key]) == 0 {
+		delete(idx, key)
+	}
 }
 
 // NewLogBuffer creates a ring holding at most capacity entries
@@ -37,15 +63,25 @@ func NewLogBuffer(capacity int) *LogBuffer {
 	if capacity <= 0 {
 		capacity = 2000
 	}
-	return &LogBuffer{entries: make([]LogEntry, capacity), cap: capacity}
+	return &LogBuffer{entries: make([]LogEntry, capacity), cap: capacity, categories: make(logIndex), components: make(logIndex)}
 }
 
 // Add appends an entry, evicting the oldest when full.
 func (b *LogBuffer) Add(e LogEntry) {
+	if e.Category == "" {
+		e.Category = string(logcategory.Of(e.Message, e.Attrs))
+	}
 	b.mu.Lock()
+	if b.full {
+		old := b.entries[b.next]
+		b.categories.remove(old.Category, b.next)
+		b.components.remove(old.Attrs["component"], b.next)
+	}
 	b.sequence++
 	e.ID = b.sequence
 	b.entries[b.next] = e
+	b.categories.add(e.Category, b.next)
+	b.components.add(e.Attrs["component"], b.next)
 	for ch := range b.subs {
 		select {
 		case ch <- e:
@@ -76,6 +112,8 @@ func (b *LogBuffer) Len() int {
 func (b *LogBuffer) Clear() {
 	b.mu.Lock()
 	b.next, b.full = 0, false
+	clear(b.categories)
+	clear(b.components)
 	for ch := range b.subs {
 		select {
 		case ch <- LogEntry{}:
@@ -94,7 +132,37 @@ func (b *LogBuffer) Clear() {
 // level or more severe ("info" includes warn+error); q is a
 // case-insensitive substring over message and attrs. Empty filters match all.
 func (b *LogBuffer) Entries(limit int, level, q string) []LogEntry {
+	return b.query(limit, newLogFilter(level, q))
+}
+
+func (b *LogBuffer) componentNames() []string {
 	b.mu.Lock()
+	names := make([]string, 0, len(b.components))
+	for name := range b.components {
+		names = append(names, name)
+	}
+	b.mu.Unlock()
+	slices.Sort(names)
+	return names
+}
+
+func (b *LogBuffer) candidates(filter logFilter) []LogEntry {
+	b.mu.Lock()
+	if len(filter.categories) != 0 || len(filter.components) != 0 {
+		idx, keys := b.categories, filter.categories
+		if len(keys) == 0 || (len(filter.components) != 0 && b.components.count(filter.components) < idx.count(keys)) {
+			idx, keys = b.components, filter.components
+		}
+		entries := make([]LogEntry, 0, idx.count(keys))
+		for key := range keys {
+			for slot := range idx[key] {
+				entries = append(entries, b.entries[slot])
+			}
+		}
+		b.mu.Unlock()
+		slices.SortFunc(entries, func(first, second LogEntry) int { return cmp.Compare(first.ID, second.ID) })
+		return entries
+	}
 	ordered := make([]LogEntry, 0, b.cap)
 	if b.full {
 		ordered = append(ordered, b.entries[b.next:]...)
@@ -103,20 +171,59 @@ func (b *LogBuffer) Entries(limit int, level, q string) []LogEntry {
 		ordered = append(ordered, b.entries[:b.next]...)
 	}
 	b.mu.Unlock()
+	return ordered
+}
 
-	minLevel := parseLevel(level)
-	q = strings.ToLower(strings.TrimSpace(q))
-	out := ordered[:0:0]
-	for _, e := range ordered {
-		if minLevel != nil && levelRank(e.Level) < *minLevel {
-			continue
+func (idx logIndex) count(keys map[string]bool) int {
+	count := 0
+	for key := range keys {
+		count += len(idx[key])
+	}
+	return count
+}
+
+func (b *LogBuffer) query(limit int, filter logFilter) []LogEntry {
+	entries := b.candidates(filter)
+	out := entries[:0]
+	for _, e := range entries {
+		if filter.matches(e) {
+			out = append(out, e)
 		}
-		if q != "" && !entryMatches(e, q) {
-			continue
-		}
-		out = append(out, e)
 	}
 	if limit > 0 && len(out) > limit {
+		out = out[len(out)-limit:]
+	}
+	return out
+}
+
+// Window returns the retained entries logged between from and to (inclusive),
+// oldest first, that keep returns true for, at most limit of them (the most
+// recent win). It copies only the matches and never blocks writers for long.
+func (b *LogBuffer) Window(from, to time.Time, limit int, keep func(LogEntry) bool) []LogEntry {
+	if limit <= 0 {
+		return nil
+	}
+	b.mu.Lock()
+	n := b.next
+	if b.full {
+		n = b.cap
+	}
+	var out []LogEntry
+	for i := 0; i < n; i++ {
+		idx := i
+		if b.full {
+			idx = (b.next + i) % b.cap
+		}
+		e := b.entries[idx]
+		if e.Time.Before(from) || e.Time.After(to) {
+			continue
+		}
+		if keep == nil || keep(e) {
+			out = append(out, e)
+		}
+	}
+	b.mu.Unlock()
+	if len(out) > limit {
 		out = out[len(out)-limit:]
 	}
 	return out

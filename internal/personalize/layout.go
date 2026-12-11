@@ -49,7 +49,7 @@ func (e *ValidationError) orNil() error {
 
 type decision struct {
 	hidden, pinned bool
-	// repeats: the row keeps titles other rows show (RowPolicy.ShowRepeats).
+	// repeats: the row keeps titles other rows show (the default).
 	repeats  bool
 	position int
 }

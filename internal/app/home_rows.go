@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"strconv"
 
 	"github.com/braedonsaunders/ether/internal/availability"
 	"github.com/braedonsaunders/ether/internal/core"
@@ -77,11 +78,18 @@ func (a *App) homeAvailabilityWindows(ctx context.Context, viewer *core.User) []
 			if row.Source.Kind != kind {
 				continue
 			}
-			window := availability.HomeWindow{Media: media, Window: row.Source.Param("window", "2-months")}
-			if !first {
-				window.RowID = row.ID
+			for _, scope := range a.personalize.HomeTitleScopes(ctx, viewer, row) {
+				window := availability.HomeWindow{
+					Media: media, Window: row.Source.Param("window", "2-months"), Filter: scope.Filter,
+				}
+				if !first || scope.Filter != nil {
+					window.RowID = row.ID
+				}
+				if scope.Library != 0 {
+					window.RowID += "@" + strconv.FormatInt(int64(scope.Library), 10)
+				}
+				windows = append(windows, window)
 			}
-			windows = append(windows, window)
 			first = false
 		}
 		if first {

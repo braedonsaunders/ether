@@ -193,7 +193,7 @@ func TestPeopleMigrationAndReindex(t *testing.T) {
 
 func TestPeopleSearchTitleFirstRanking(t *testing.T) {
 	ctx := context.Background()
-	svc, _ := openTestService(t, Options{})
+	svc, _ := openTestService(t, Options{DisableWriteChunkBudget: true})
 
 	decl := sampleStudioClipDecl()
 	if _, err := svc.UpsertKind(ctx, "generic.clips", 77, decl, false); err != nil {
@@ -264,7 +264,7 @@ func TestPeopleSearchTitleFirstRanking(t *testing.T) {
 
 func TestPersonThumbValidationAndProjection(t *testing.T) {
 	ctx := context.Background()
-	svc, _ := openTestService(t, Options{})
+	svc, _ := openTestService(t, Options{DisableWriteChunkBudget: true})
 
 	decl := sampleStudioClipDecl()
 	if _, err := svc.UpsertKind(ctx, "generic.clips", 88, decl, false); err != nil {
@@ -344,7 +344,7 @@ func TestPersonThumbValidationAndProjection(t *testing.T) {
 
 func TestSearchExactTitleRanksHighRatingOverSparseStubs(t *testing.T) {
 	ctx := context.Background()
-	svc, _ := openTestService(t, Options{})
+	svc, _ := openTestService(t, Options{DisableWriteChunkBudget: true})
 
 	decl := sampleStudioClipDecl()
 	if _, err := svc.UpsertKind(ctx, "generic.clips", 99, decl, false); err != nil {

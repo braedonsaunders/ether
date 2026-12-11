@@ -10,6 +10,7 @@ import (
 	"errors"
 	"net/http"
 	"reflect"
+	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/collections"
@@ -114,11 +115,65 @@ func (a *App) removeArrWebhook(ctx context.Context, row config.ArrIntegration) e
 type arrEvent struct {
 	Type  string `json:"eventType"`
 	Movie struct {
-		ID int `json:"id"`
+		ID         int    `json:"id"`
+		FolderPath string `json:"folderPath"`
 	} `json:"movie"`
 	Series struct {
-		ID int `json:"id"`
+		ID   int    `json:"id"`
+		Path string `json:"path"`
 	} `json:"series"`
+	MovieFile     arrEventFile   `json:"movieFile"`
+	EpisodeFile   arrEventFile   `json:"episodeFile"`
+	Renamed       []arrEventFile `json:"renamedEpisodeFiles"`
+	RenamedMovies []arrEventFile `json:"renamedMovieFiles"`
+}
+
+type arrEventFile struct {
+	Path                 string `json:"path"`
+	PreviousPath         string `json:"previousPath"`
+	RelativePath         string `json:"relativePath"`
+	PreviousRelativePath string `json:"previousRelativePath"`
+}
+
+// filePaths lists the Arr paths an event touched, so the local
+// scanner can rescan just those folders. Import and upgrade both
+// arrive as "Download"; rename and the delete events name the same
+// files. A delete only starts the scanner's missing/two-strike
+// path: the webhook alone never removes anything.
+func (e arrEvent) filePaths() []string {
+	var out []string
+	add := func(p string) {
+		if p != "" {
+			out = append(out, p)
+		}
+	}
+	join := func(folder, rel string) string {
+		if folder == "" || rel == "" {
+			return ""
+		}
+		return strings.TrimRight(slashArrPath(folder), "/") + "/" + slashArrPath(rel)
+	}
+	add(e.MovieFile.Path)
+	add(join(e.Movie.FolderPath, e.MovieFile.RelativePath))
+	add(e.EpisodeFile.Path)
+	add(join(e.Series.Path, e.EpisodeFile.RelativePath))
+	for _, f := range e.Renamed {
+		add(f.Path)
+		add(f.PreviousPath)
+		add(join(e.Series.Path, f.RelativePath))
+		add(join(e.Series.Path, f.PreviousRelativePath))
+	}
+	for _, f := range e.RenamedMovies {
+		add(f.Path)
+		add(f.PreviousPath)
+		add(join(e.Movie.FolderPath, f.RelativePath))
+		add(join(e.Movie.FolderPath, f.PreviousRelativePath))
+	}
+	if len(out) == 0 {
+		add(e.Movie.FolderPath)
+		add(e.Series.Path)
+	}
+	return out
 }
 
 func (a *App) receiveArrEvent(w http.ResponseWriter, r *http.Request) {
@@ -162,7 +217,7 @@ func (a *App) receiveArrEvent(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
-	pending := queuedArrEvent{connection: row, itemID: itemID, event: event.Type}
+	pending := queuedArrEvent{connection: row, itemID: itemID, event: event.Type, paths: event.filePaths()}
 	if !a.arrMu.TryLock() {
 		// An Arr can deliver a webhook while serving our Add request. Acknowledge
 		// it without waiting on the lock held by that same request.
@@ -183,6 +238,7 @@ type queuedArrEvent struct {
 	connection config.ArrIntegration
 	itemID     int
 	event      string
+	paths      []string
 }
 
 func (a *App) drainArrEvents(ctx context.Context) {
@@ -229,6 +285,7 @@ func (a *App) applyArrEvent(parent context.Context, pending queuedArrEvent) int 
 		return http.StatusBadGateway
 	}
 	_, _ = a.db.ExecContext(ctx, `UPDATE arr_webhooks SET last_event=?,last_error='' WHERE connection_id=?`, time.Now().Unix(), row.ID)
+	a.rescanArrEventFolders(parent, row, pending.paths)
 	return http.StatusNoContent
 }
 

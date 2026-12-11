@@ -501,7 +501,7 @@ func parseSidx(b []byte, base, fileSize int64) ([]IndexPoint, error) {
 		}
 		seconds := float64(stamp) / float64(timescale)
 		if seconds < float64((time.Duration(1<<63-1))/time.Second) {
-			pts = append(pts, IndexPoint{off, time.Duration(seconds * float64(time.Second))})
+			pts = append(pts, IndexPoint{Offset: off, Time: time.Duration(seconds * float64(time.Second))})
 		}
 		off += int64(size)
 		stamp += uint64(dur)
@@ -782,7 +782,7 @@ func mp4TrackTables(t mp4SampleTables, fileSize int64, movieScale uint32) ([]Ind
 				} else {
 					seconds := stamp / float64(scale)
 					if seconds < float64((time.Duration(1<<63-1))/time.Second) {
-						pts = append(pts, IndexPoint{int64(off), time.Duration(seconds * float64(time.Second))})
+						pts = append(pts, IndexPoint{Offset: int64(off), Time: time.Duration(seconds * float64(time.Second)), SampleSize: sizes[sample]})
 					} else {
 						exactSTSS = false
 					}
@@ -816,6 +816,10 @@ func (r *indexReader) element(off, end int64) (ebmlElement, error) {
 	if e != nil {
 		return ebmlElement{}, e
 	}
+	return parseEBMLElement(b, off, end)
+}
+
+func parseEBMLElement(b []byte, off, end int64) (ebmlElement, error) {
 	id, ni, e := vint(b, true)
 	if e != nil {
 		return ebmlElement{}, e
@@ -998,6 +1002,20 @@ func (r *indexReader) matroska() ([]IndexPoint, error) {
 		if !ok || visited[off] {
 			continue
 		}
+		// A SeekHead usually points within a few MiB of EOF. Read that
+		// small tail in one batch so a Cues header at a block boundary
+		// doesn't make the body wait on a second source request.
+		if id == 0x1c53bb6b && cues == nil && seg.end-off <= min(4<<20, int64(r.left)) {
+			left := r.left
+			if tail, err := r.read(off, int(seg.end-off)); err == nil {
+				if e, err := parseEBMLElement(tail, off, seg.end); err == nil && e.id == id {
+					cues = tail[e.start-off : e.end-off]
+					continue
+				}
+			}
+			// The Cues may be readable when trailing metadata isn't.
+			r.left = left
+		}
 		e, err := r.element(off, seg.end)
 		if err != nil || e.id != id {
 			return nil, errIndex
@@ -1053,7 +1071,7 @@ func (r *indexReader) matroska() ([]IndexPoint, error) {
 				}
 			}
 			if hasPos && (video == 0 || track == video) && pos < uint64(seg.end-seg.start) && stamp <= uint64(1<<63-1)/scale {
-				pts = append(pts, IndexPoint{seg.start + int64(pos), time.Duration(stamp * scale)})
+				pts = append(pts, IndexPoint{Offset: seg.start + int64(pos), Time: time.Duration(stamp * scale)})
 			}
 		}
 	}

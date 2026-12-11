@@ -3,6 +3,7 @@ package livetv
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strconv"
 	"time"
 
@@ -47,8 +48,9 @@ func (p *scheduleBroadcastPlanner) programmeCaps() core.ClientCaps {
 }
 
 // Acquisition starts when the frame clock first opens the airing, alongside
-// its title. Only two verified substitutes may race the scheduled programme;
-// unknown titles never start provider discovery on this recovery path.
+// its title. Only verified substitutes may race the scheduled programme.
+// After an on-air failure, discovery can prepare one new substitute per
+// attempt while the channel keeps publishing.
 func (p *scheduleBroadcastPlanner) openProgrammeSources(parent context.Context, c Channel, programme Programme, plan broadcastPlan, plannedAt []time.Time) (transcode.Decoder, func(), error) {
 	ctx, cancel := context.WithTimeout(parent, programmeSourceDeadline)
 	defer cancel()
@@ -65,7 +67,25 @@ func (p *scheduleBroadcastPlanner) openProgrammeSources(parent context.Context, 
 		p.sources[plan.id] = state
 	}
 	state.release = ""
+	recoveryTried := state.recoveryTried
 	p.sourceMu.Unlock()
+	var candidates []Programme
+	if recoveryTried != nil {
+		candidates = p.s.virtualCandidates(c, programme)
+		// Visit alternatives once per sweep. When exhausted, give the scheduled
+		// item another chance rather than permanently blacklisting the airing.
+		candidates = slices.DeleteFunc(candidates, func(candidate Programme) bool {
+			key := candidate.Item.Key
+			return key == programme.Item.Key || recoveryTried[key] ||
+				p.s.knownUnavailable(ctx, key) || !p.s.allowed(ctx, &p.user, c, &candidate)
+		})
+		if len(candidates) == 0 {
+			p.sourceMu.Lock()
+			state.recoveryTried = nil
+			p.sourceMu.Unlock()
+			recoveryTried = nil
+		}
+	}
 	results := make(chan programmeSourceResult, 3)
 	active, attempts := 0, 0
 	tried := map[core.RatingKey]bool{}
@@ -73,8 +93,12 @@ func (p *scheduleBroadcastPlanner) openProgrammeSources(parent context.Context, 
 	ready, hasReady := p.s.o.Playback.(interface {
 		ChannelReadyRelease(context.Context, *core.User, core.RatingKey, core.ClientCaps) (string, bool)
 	})
+	recovering := recoveryTried != nil
 	start := func(candidate Programme, ready string) {
 		tried[candidate.Item.Key] = true
+		if recoveryTried != nil {
+			recoveryTried[candidate.Item.Key] = true
+		}
 		p.sourceMu.Lock()
 		cc := caps
 		cc.BroadcastExclude = append([]string(nil), state.excluded[candidate.Item.Key]...)
@@ -82,10 +106,12 @@ func (p *scheduleBroadcastPlanner) openProgrammeSources(parent context.Context, 
 		cc.BroadcastReadyRelease = ready
 		active++
 		attempts++
-		go func() { results <- p.openProgrammeCandidate(ctx, parent, c, programme, candidate, plan, plannedAt, cc) }()
+		go func() {
+			results <- p.openProgrammeCandidate(ctx, parent, c, programme, candidate, plan, plannedAt, cc, recovering)
+		}()
 	}
 	pinned := programme.Item.BreakReleaseID != "" && len(programme.Item.BreakPointsMS) > 0
-	if !p.s.knownUnavailable(ctx, programme.Item.Key) && p.s.allowed(ctx, &p.user, c, &programme) {
+	if !recovering && !p.s.knownUnavailable(ctx, programme.Item.Key) && p.s.allowed(ctx, &p.user, c, &programme) {
 		id := ""
 		if hasReady && !pinned {
 			p.sourceMu.Lock()
@@ -96,12 +122,14 @@ func (p *scheduleBroadcastPlanner) openProgrammeSources(parent context.Context, 
 		}
 		start(programme, id)
 	}
-	candidates := p.s.virtualCandidates(c, programme)
+	if !recovering {
+		candidates = p.s.virtualCandidates(c, programme)
+	}
 
 	// Readiness is queried only from bounded local evidence. A concurrently
 	// finishing active-viewer validation may make a substitute eligible here.
 	launchReady := func() bool {
-		if pinned || !hasReady {
+		if (pinned && !recovering) || !hasReady {
 			return false
 		}
 		pending := false
@@ -112,7 +140,7 @@ func (p *scheduleBroadcastPlanner) openProgrammeSources(parent context.Context, 
 			if tried[candidate.Item.Key] || candidate.Item.Key == programme.Item.Key || !p.s.allowed(ctx, &p.user, c, &candidate) {
 				continue
 			}
-			if _, ok := joinStandIn(programme, candidate.Item, p.s.o.Now()); !ok {
+			if _, ok := joinStandIn(programme, candidate.Item, p.s.o.Now()); !ok && !recovering {
 				continue
 			}
 			p.sourceMu.Lock()
@@ -128,6 +156,14 @@ func (p *scheduleBroadcastPlanner) openProgrammeSources(parent context.Context, 
 		return pending && attempts < 3
 	}
 	pending := launchReady()
+	if recovering && attempts < 3 {
+		for _, candidate := range candidates {
+			if !tried[candidate.Item.Key] {
+				start(candidate, "")
+				break
+			}
+		}
+	}
 	poll := time.NewTicker(time.Second)
 	defer poll.Stop()
 	prefer := time.NewTimer(programmeSourcePreference)
@@ -211,7 +247,7 @@ settled:
 	return d, winner.release, nil
 }
 
-func (p *scheduleBroadcastPlanner) openProgrammeCandidate(ctx, parent context.Context, c Channel, programme, candidate Programme, plan broadcastPlan, plannedAt []time.Time, caps core.ClientCaps) (result programmeSourceResult) {
+func (p *scheduleBroadcastPlanner) openProgrammeCandidate(ctx, parent context.Context, c Channel, programme, candidate Programme, plan broadcastPlan, plannedAt []time.Time, caps core.ClientCaps, recovering bool) (result programmeSourceResult) {
 	result.candidate = candidate
 	group := "broadcast-" + c.ID
 	if c.Personal != nil {
@@ -274,8 +310,16 @@ func (p *scheduleBroadcastPlanner) openProgrammeCandidate(ctx, parent context.Co
 	if candidate.Item.Key != programme.Item.Key {
 		sub, ok := joinStandIn(programme, candidate.Item, now)
 		if !ok {
-			result.err = core.ErrNotAvailable
-			return
+			if !recovering {
+				result.err = core.ErrNotAvailable
+				return
+			}
+			// A short substitute can still air from its beginning. The
+			// normal source-end handling fills any remaining slot time.
+			sub = programme
+			sub.Item = candidate.Item
+			sub.policyTag = nil
+			sub.sourceOffset = -max(0, now.Sub(programme.Start))
 		}
 		candidate = sub
 		offset = sub.Offset(now)

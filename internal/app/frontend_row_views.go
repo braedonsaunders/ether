@@ -18,7 +18,7 @@ func (a *App) newRowViews(protocol core.Protocol, rows *experience.RowsService, 
 	if len(live) > 0 {
 		liveFn = live[0]
 	}
-	d := experience.RuntimeRowViews{DB: a.db, PendingWatch: a.state.PendingWatchRevision, Protocol: protocol, Receipts: receipts, Visibility: visibility, Libraries: libraries, LiveLibraries: liveFn, Active: a.users.PolicyUser, CachedGet: a.catalog.CachedGet, CachedGetMany: a.catalog.CachedGetMany, Playlists: a.playlists, Situation: situationFor, ScopeLibrary: a.withArrLibraryScope,
+	d := experience.RuntimeRowViews{DB: a.db, PendingWatch: a.state.PendingWatchRevision, Protocol: protocol, Receipts: receipts, Visibility: visibility, Libraries: libraries, LiveLibraries: liveFn, Active: a.users.PolicyUser, CachedGet: a.cachedOrLocalPersonalGet, CachedGetMany: a.cachedOrLocalPersonalGetMany, Playlists: a.playlists, Situation: situationFor, ScopeLibrary: a.withArrLibraryScope,
 		Snapshot: func(ctx context.Context, request frontend.RowRequest, situation core.HomeSituation) ([]frontend.Row, error) {
 			result, err := snapshotRowCandidates(ctx, rows, request, situation, protocol)
 			if err == nil && request.Placement == frontend.PlacementHome {
@@ -134,8 +134,12 @@ func (a *App) withArrLibraryScope(ctx context.Context, viewer *core.User, viewID
 		return ctx
 	}
 	lib, err := a.libraries.Get(ctx, core.LibraryID(id))
-	if err != nil || lib.Hidden || !lib.ArrBacked() {
+	if err != nil || lib.Hidden || (!lib.ArrBacked() && lib.Source != core.LibraryLocalFolders) {
 		return ctx
 	}
-	return core.WithLibraryVisibilityScope(ctx, core.Filter{Type: lib.MediaType, CatalogueSources: lib.Sources})
+	sources := lib.Sources
+	if lib.Source == core.LibraryLocalFolders {
+		sources = []string{core.LocalCatalogueSource(lib.ID)}
+	}
+	return core.WithLibraryVisibilityScope(ctx, core.Filter{Type: lib.MediaType, CatalogueSources: sources})
 }

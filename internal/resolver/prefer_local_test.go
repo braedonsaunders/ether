@@ -166,7 +166,7 @@ type localFirstIndexer struct {
 	folders []core.Release
 }
 
-func (i *localFirstIndexer) ArrFileReleases(ctx context.Context, _ core.SearchRequest) []core.Release {
+func (i *localFirstIndexer) NativeLocalFileReleases(ctx context.Context, _ core.SearchRequest) []core.Release {
 	if core.SpeculativeIndexerWork(ctx) {
 		return nil
 	}
@@ -179,7 +179,7 @@ func (i *localFirstIndexer) LocalFileReleases(context.Context, core.SearchReques
 
 func TestLocalFirstRechecksPreparedAndRememberedAuto(t *testing.T) {
 	for _, protocol := range []string{"vela", "plex"} {
-		for _, guid := range []string{"arr-file:radarr:key:0:0:hash", "plugin:folders:file:/media/signal.mkv"} {
+		for _, guid := range []string{"local-file:42", "plugin:folders:file:/media/signal.mkv"} {
 			t.Run(protocol+"/"+guid, func(t *testing.T) {
 				ctx := t.Context()
 				cfg := testCfg()
@@ -203,7 +203,7 @@ func TestLocalFirstRechecksPreparedAndRememberedAuto(t *testing.T) {
 				if err != nil || prepared == nil || prepared.Release.ID != remote.ID {
 					t.Fatalf("warm resolution = %+v, %v", prepared, err)
 				}
-				if strings.HasPrefix(guid, "arr-file:") {
+				if strings.HasPrefix(guid, "local-file:") {
 					indexer.arr = []core.Release{local}
 				} else {
 					indexer.folders = []core.Release{local}
@@ -252,7 +252,7 @@ func (i *presenceLocalIndexer) MayHaveLocalFile(context.Context, core.SearchRequ
 	return i.mayHave
 }
 
-func (i *presenceLocalIndexer) ArrFileReleases(context.Context, core.SearchRequest) []core.Release {
+func (i *presenceLocalIndexer) NativeLocalFileReleases(context.Context, core.SearchRequest) []core.Release {
 	i.arrCalls.Add(1)
 	return i.arr
 }
@@ -352,7 +352,7 @@ func TestLocalFirstHungSourceFailsFastAndFallsBack(t *testing.T) {
 	t.Run("hung local health check", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			local := withParsed(rel("local", "The.Signal.1999.720p.WEB-DL.AAC2.0.H264-GRP.mkv", 2000))
-			local.Protocol, local.GUID = "direct", "arr-file:radarr:key:0:0:hash"
+			local.Protocol, local.GUID = "direct", "local-file:42"
 			remote := withParsed(rel("remote", "The.Signal.1999.1080p.WEB-DL.AAC2.0.H264-GRP", 6000))
 			idx := &presenceLocalIndexer{
 				fakeIndexer: fakeIndexer{releases: []core.Release{remote}},

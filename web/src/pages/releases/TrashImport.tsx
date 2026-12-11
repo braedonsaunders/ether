@@ -772,10 +772,7 @@ export function TrashImport({
             </div>
           </SettingsSection>
           {chosenPreset ? (
-            <SettingsSection
-              title={t("New profile")}
-              description={t("Edit it like any other profile once added.")}
-            >
+            <SettingsSection title={t("New profile")}>
               <TextRow
                 label={t("Name")}
                 value={name}
@@ -811,10 +808,7 @@ export function TrashImport({
       {step === "blank" ? (
         <div className="space-y-4">
           {backButton}
-          <SettingsSection
-            title={t("New profile")}
-            description={t("Edit it like any other profile once added.")}
-          >
+          <SettingsSection title={t("New profile")}>
             <TextRow
               label={t("Name")}
               value={name}
@@ -1248,10 +1242,7 @@ function ImportPreview({
           <AlertDescription>{plan.unusable}</AlertDescription>
         </Alert>
       ) : null}
-      <SettingsSection
-        title={t("New profile")}
-        description={t("Edit it like any other profile once added.")}
-      >
+      <SettingsSection title={t("New profile")}>
         <TextRow
           label={t("Name")}
           value={name}

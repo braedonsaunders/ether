@@ -113,6 +113,12 @@ func (p *Protocol) Clients() map[string]conform.Client {
 	}
 	return out
 }
+
+// RequestOnly identifies a replay supplied without a reference response.
+func (p *Protocol) RequestOnly(profile string) bool {
+	return p.profiles[profile].ProfileStatus == "request-only"
+}
+
 func (p *Protocol) Corpus(profile string) []conform.Request {
 	v, ok := p.profiles[profile]
 	if !ok {

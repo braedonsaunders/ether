@@ -37,6 +37,10 @@ func TestSharedCacheCrossNode(t *testing.T) {
 	if !b.Has("film", 0) || b.ReleaseBytes("film") != 10 {
 		t.Fatal("peer index not shared")
 	}
+	states := b.ReleaseCacheStates(t.Context(), []string{"film", "missing"})
+	if states["film"].Bytes != 10 || states["missing"].Bytes != 0 {
+		t.Fatalf("shared cache state = %+v", states)
+	}
 	if err = a.Pin("film", "owner"); err != nil {
 		t.Fatal(err)
 	}

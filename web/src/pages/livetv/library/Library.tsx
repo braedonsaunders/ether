@@ -19,7 +19,13 @@ import { Drawer } from "../../../components/Drawer";
 import { ToolbarPicker } from "../../../components/ToolbarPicker";
 import { Segmented } from "../../../components/fields";
 import { t, tn } from "../../../i18n";
-import { apiBlob, apiFetch, sessionXhrSetup, errorMessage } from "../../../lib/api";
+import {
+  apiFetch,
+  consoleImage,
+  consoleImageNeedsFetch,
+  sessionXhrSetup,
+  errorMessage,
+} from "../../../lib/api";
 import { formatBytes } from "../../../lib/format";
 import { studio, type LibraryAsset, type AssetKind } from "../onair/studio-model";
 import { onair } from "../onair/model";
@@ -44,13 +50,14 @@ function usePosterURL(url: string | undefined, enabled: boolean) {
   useEffect(() => {
     setState({ src: "", failed: false });
     if (!enabled || !url) return;
-    if (!url.startsWith("/ether/api/")) {
+    if (!url.startsWith("/ether/api/") && !consoleImageNeedsFetch(url)) {
       setState({ src: url, failed: false });
       return;
     }
     const abort = new AbortController();
     let objectURL = "";
-    void apiBlob(url, abort.signal)
+    void consoleImage(url, abort.signal)
+      .then((response) => response.blob())
       .then((blob) => {
         if (abort.signal.aborted) return;
         if (!blob.size) {
@@ -292,12 +299,11 @@ function Preview({ asset: a, full = false }: { asset: GridAsset; full?: boolean 
   }, [thumbnail]);
   const wantVideoSource =
     ready &&
-    (a.kind === "image"
-      ? full
-      : a.kind !== "video"
-        ? true
-        : localPlayable && (full || hovered || thumbFailed || posterBroken));
-  const preview = useMediaURL(mediaHref, wantVideoSource);
+    a.kind !== "image" &&
+    (a.kind !== "video" || (localPlayable && (full || hovered || thumbFailed || posterBroken)));
+  const media = useMediaURL(mediaHref, wantVideoSource);
+  const { src: image } = usePosterURL(mediaHref, ready && a.kind === "image" && full);
+  const preview = a.kind === "image" ? image : media;
   useEffect(() => {
     if (a.kind !== "font" || !preview) return;
     const face = new FontFace(`library-${a.digest}`, `url(${preview})`);
@@ -688,9 +694,6 @@ export function LibraryGrid({
       <div className="flex flex-wrap items-center gap-2.5">
         <div className="min-w-0 flex-1">
           <h2 className="text-xl font-semibold">{t("Your station’s creative library")}</h2>
-          <p className="text-sm text-fg-muted">
-            {t("Bumpers, stings, logos and type. Make every moment yours.")}
-          </p>
         </div>
         {!filters ? sortPicker : null}
         <label className="inline-flex h-8 cursor-pointer items-center rounded-md border border-border bg-surface px-3 text-xs font-medium text-fg transition-colors hover:bg-surface-hover focus-within:ring-2 focus-within:ring-primary">
@@ -711,32 +714,31 @@ export function LibraryGrid({
         <LinkImport onImported={reload} />
       </div>
       {filters ? (
-        <div className="flex flex-wrap items-center gap-2">
-          {[
-            ["", t("All")],
-            ["video", t("Video")],
-            ["audio", t("Audio")],
-            ["image", t("Images")],
-            ["font", t("Fonts")],
-          ]
-            .filter(([k]) => !k || allowed.includes(k as AssetKind))
-            .map(([k, label]) => (
-              <Button
-                key={k}
-                size="sm"
-                variant={kind === k ? "default" : "outline"}
-                aria-pressed={kind === k}
-                onClick={() => change("kind", k!)}
-              >
-                {label}
-              </Button>
-            ))}
+        <div className="flex items-center gap-2">
           <Input
             aria-label={t("Search Library")}
             placeholder={t("Search Library")}
             value={query}
             onChange={(e) => change("q", e.target.value)}
-            className="min-w-40 flex-1"
+            className="min-w-40 flex-1 sm:max-w-sm"
+          />
+          <span className="flex-1" />
+          <ToolbarPicker
+            ariaLabel={t("Kind")}
+            value={kind}
+            onChange={(value) => change("kind", value)}
+            options={(
+              [
+                ["", t("All kinds")],
+                ["video", t("Video")],
+                ["audio", t("Audio")],
+                ["image", t("Images")],
+                ["font", t("Fonts")],
+              ] as const
+            )
+              .filter(([k]) => !k || allowed.includes(k as AssetKind))
+              .map(([value, label]) => ({ value, label }))}
+            menuClassName="w-48"
           />
           {sortPicker}
         </div>

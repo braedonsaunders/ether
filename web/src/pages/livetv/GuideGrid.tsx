@@ -1037,11 +1037,6 @@ export function GuideGrid({
             <div className="max-w-sm space-y-2">
               <Tv className="mx-auto text-fg-subtle" size={28} />
               <p className="text-sm font-medium text-fg">{t("No channels match")}</p>
-              <p className="text-xs text-fg-muted">
-                {t(
-                  "Clear the search or filter on the left, create a virtual channel, or add an IPTV source.",
-                )}
-              </p>
             </div>
           </div>
         ) : null}
