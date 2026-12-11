@@ -21,6 +21,7 @@ import { translatePlexFieldError, validateCustomUrls } from "./plex-account";
 
 type Obj = Record<string, unknown>;
 type AwayDraft = { plex: Obj; server: Obj };
+const SECTIONS = ["server", "plex"] as const;
 
 /** A home-network peer forwarding visitor addresses that Ether does not trust yet. */
 interface UntrustedProxy {
@@ -108,7 +109,13 @@ export function AwayFromHome() {
       server: Object.fromEntries(serverKeys.map((key) => [key, server[key] ?? []])),
     };
   }, [config.data, plexKeys, serverKeys]);
-  const { draft, setDraft, dirty, reset } = useDraft(saved);
+  const serverDraft = useDraft(saved?.server);
+  const plexDraft = useDraft(saved?.plex);
+  const draft =
+    serverDraft.draft && plexDraft.draft
+      ? { server: serverDraft.draft, plex: plexDraft.draft }
+      : null;
+  const sectionDraft = { server: serverDraft, plex: plexDraft };
   const hint = useAsync(
     (signal) =>
       config.data
@@ -128,35 +135,56 @@ export function AwayFromHome() {
 
   async function save() {
     if (!draft || !saved) return;
-    if (urlError) {
-      const fields = [{ field: "plex.customUrls", message: urlError }];
-      setErrors({ "plex.customUrls": urlError });
-      setError(new ApiError(400, "validation", t("Please fix the highlighted fields"), fields));
-      return;
-    }
-    const serverDirty = JSON.stringify(draft.server) !== JSON.stringify(saved.server);
-    const plexChanges = Object.fromEntries(
-      plexKeys
-        .filter((key) => JSON.stringify(draft.plex[key]) !== JSON.stringify(saved.plex[key]))
-        .map((key) => [key, draft.plex[key]]),
-    );
     setSaving(true);
     setError(undefined);
     setErrors({});
+    const fields: NonNullable<ApiError["fields"]> = [];
+    let failure: unknown;
+    let savedAny = false;
     try {
-      if (serverDirty) await api.putSection("server", draft.server);
-      if (Object.keys(plexChanges).length) await api.putSection("plex", plexChanges);
-      toast.success(t("Settings saved"), { description: t("Away from home") });
-      await config.reload();
-    } catch (err) {
-      if (err instanceof ApiError && err.fields) {
-        const fields = err.fields.map((f) => ({
-          field: f.field,
-          message: translatePlexFieldError(f),
-        }));
+      for (const section of SECTIONS) {
+        const changes = Object.fromEntries(
+          Object.keys(draft[section])
+            .filter(
+              (key) => JSON.stringify(draft[section][key]) !== JSON.stringify(saved[section][key]),
+            )
+            .map((key) => [key, draft[section][key]]),
+        );
+        if (!Object.keys(changes).length) continue;
+        if (section === "plex" && urlError) {
+          fields.push({ field: "plex.customUrls", message: urlError });
+          continue;
+        }
+        try {
+          await api.putSection(section, changes);
+          savedAny = true;
+        } catch (err) {
+          if (err instanceof ApiError && err.fields?.length) {
+            fields.push(
+              ...err.fields.map((f) => ({
+                ...f,
+                message: translatePlexFieldError(f),
+              })),
+            );
+          } else {
+            failure ??= err;
+          }
+        }
+      }
+      if (savedAny) {
+        await config.reload();
+        if (fields.length || failure) {
+          toast.info(t("Some changes were saved."));
+        } else {
+          toast.success(t("Settings saved"), { description: t("Away from home") });
+        }
+      }
+      if (fields.length) {
         setErrors(Object.fromEntries(fields.map((f) => [f.field, f.message])));
-        setError(new ApiError(err.status, err.code, err.message, fields));
-      } else setError(err);
+        setError(new ApiError(400, "validation", t("Please fix the highlighted fields"), fields));
+      } else if (failure) {
+        setError(failure);
+      }
     } finally {
       setSaving(false);
     }
@@ -192,9 +220,10 @@ export function AwayFromHome() {
           path={`${section}.${field.key}`}
           error={shown[`${section}.${field.key}`]}
           errors={shown}
-          onChange={(next) =>
-            setDraft({ ...draft, [section]: { ...draft[section], [field.key]: next } })
-          }
+          onChange={(next) => {
+            if (saving) return;
+            sectionDraft[section].setDraft({ ...draft[section], [field.key]: next });
+          }}
         />
       ),
     );
@@ -247,11 +276,12 @@ export function AwayFromHome() {
                 <Button
                   type="button"
                   size="sm"
+                  disabled={saving}
                   className="mt-2"
                   onClick={() =>
-                    setDraft({
-                      ...draft,
-                      server: { ...draft.server, trustedProxyCIDRs: [...trustedList, entry] },
+                    serverDraft.setDraft({
+                      ...draft.server,
+                      trustedProxyCIDRs: [...trustedList, entry],
                     })
                   }
                 >
@@ -280,12 +310,13 @@ export function AwayFromHome() {
         {fields(certificate.more, "plex")}
       </MoreOptions>
       <SaveBar
-        dirty={dirty}
+        dirty={serverDraft.dirty || plexDraft.dirty}
         saving={saving}
         error={error}
         onSave={save}
         onDiscard={() => {
-          reset();
+          serverDraft.reset();
+          plexDraft.reset();
           setErrors({});
           setError(undefined);
         }}

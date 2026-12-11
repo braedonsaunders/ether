@@ -330,10 +330,16 @@ export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise
     const fields = errObj?.fields?.map((field) =>
       field.field === "server.trustedProxyCIDRs"
         ? { ...field, message: t("Enter a specific proxy IP address, subnet, or host name.") }
-        : field.field === "server.homeNetworks"
+        : field.field === "server.homeNetworks" &&
+            (field.message ===
+              "enter a specific IP address, subnet, or fully qualified host name" ||
+              field.message ===
+                "Enter a specific address, such as 192.168.7.129, 192.168.7.0/24, or home.example.com.")
           ? {
               ...field,
-              message: t("Enter a specific IP address, subnet, or fully qualified host name."),
+              message: t(
+                "Enter a specific address, such as 192.168.7.129, 192.168.7.0/24, or home.example.com.",
+              ),
             }
           : field,
     );

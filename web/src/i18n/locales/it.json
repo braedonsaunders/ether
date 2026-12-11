@@ -6042,7 +6042,6 @@
     "one": "{count} altra release scartata non memorizzata.",
     "other": "Altre {count} release scartate non memorizzate."
   },
-  "m_0fd9ed3603ef7a": "Inserisci un indirizzo IP specifico, una sottorete o un nome host completo.",
   "m_0fda9ca6f2c707": "Cambia il canale guida",
   "m_0fdbb0cb740e1a": "Ricostruita una volta a settimana",
   "m_0fdc020b18f9d4": "Regola di registrazione salvata",
@@ -6936,6 +6935,7 @@
   "m_120563a111e0e8": "Tutti tranne…",
   "m_120583d331a87b": "Titoli di coda",
   "m_1206ec6da23c52": "Tutti i film di questo studio nel tuo catalogo, prima i più popolari.",
+  "m_1209d99f452998": "Le reti domestiche influiscono sui limiti di riproduzione. Gli indirizzi privati contano già come domestici. Se incolli un URL, Ether conserva solo il nome o l’IP. Inserisci l’indirizzo completo usato dalle app in URL personalizzati del server.",
   "m_120a11183b0fb7": "Aggiungi suffisso personalizzato",
   "m_120a45ba353f52": "Scarta bozza…",
   "m_120a984c132bbd": "Automazione",
@@ -7597,6 +7597,7 @@
   "m_13c039972d5680": "Dimensione del precaricamento",
   "m_13c0f64a982307": "Cosa ha imparato Ether",
   "m_13c2145ac18a40": "{device} include più dispositivi. Scegli un singolo dispositivo o un'app sopra per verificare una riproduzione.",
+  "m_13c2dc0fb088ce": "Inserisci un indirizzo preciso, come 192.168.7.129, 192.168.7.0/24 o home.example.com.",
   "m_13c3d6361c1ba7": "Modifica ({count})",
   "m_13c5f715b49b80": "Dettagli sui gusti",
   "m_13c6b2fa94c8c6": "Ether non è riuscito a convertire questo video. Prova un altro file oppure esportalo di nuovo in MP4.",
@@ -7919,6 +7920,7 @@
     "other": "{count} fonti integre"
   },
   "m_14ab8cefda3cf9": "Sposta giù",
+  "m_14ab9e65b93c46": "Alcune modifiche sono state salvate.",
   "m_14abd406e9d7ef": "{score}/100",
   "m_14abfc77bc19c2": "Impossibile raggiungere il database",
   "m_14acf641714987": "Durata: {length}",

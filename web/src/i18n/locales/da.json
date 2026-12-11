@@ -5909,7 +5909,6 @@
     "one": "{count} yderligere afvist udgivelse er ikke gemt.",
     "other": "{count} yderligere afviste udgivelser er ikke gemt."
   },
-  "m_0fd9ed3603ef7a": "Indtast en specifik IP-adresse, et undernet eller et fuldt kvalificeret værtsnavn.",
   "m_0fda9ca6f2c707": "Skift guidekanal",
   "m_0fdbb0cb740e1a": "Genopbygges én gang om ugen",
   "m_0fdc020b18f9d4": "Optagelsesregel gemt",
@@ -6780,6 +6779,7 @@
   "m_120563a111e0e8": "Alle undtagen…",
   "m_120583d331a87b": "Rulletekster",
   "m_1206ec6da23c52": "Alle film fra dette studie i dit katalog, mest populære først.",
+  "m_1209d99f452998": "Hjemmenetværk påvirker afspilningsgrænserne. Private hjemmeadresser tæller allerede som hjemme. Når du indsætter en URL, gemmer Ether kun værten. Skriv den fulde adresse, dine apps bruger, under Brugerdefinerede serveradresser.",
   "m_120a11183b0fb7": "Tilføj brugerdefineret suffiks",
   "m_120a45ba353f52": "Kassér kladde…",
   "m_120a984c132bbd": "Automatisering",
@@ -7425,6 +7425,7 @@
   "m_13c039972d5680": "Størrelse på forhåndshentning",
   "m_13c0f64a982307": "Hvad Ether har lært",
   "m_13c2145ac18a40": "{device} dækker flere enheder. Vælg én enhed eller app ovenfor for at tjekke en afspilning.",
+  "m_13c2dc0fb088ce": "Indtast en bestemt adresse, f.eks. 192.168.7.129, 192.168.7.0/24 eller home.example.com.",
   "m_13c3d6361c1ba7": "Rediger ({count})",
   "m_13c5f715b49b80": "Smagsdetaljer",
   "m_13c6b2fa94c8c6": "Ether kunne ikke konvertere denne video. Prøv en anden fil, eller eksportér den igen som MP4.",
@@ -7741,6 +7742,7 @@
     "other": "{count} kilder sunde"
   },
   "m_14ab8cefda3cf9": "Flyt ned",
+  "m_14ab9e65b93c46": "Nogle ændringer blev gemt.",
   "m_14abd406e9d7ef": "{score}/100",
   "m_14abfc77bc19c2": "Kan ikke nå databasen",
   "m_14acf641714987": "Længde: {length}",

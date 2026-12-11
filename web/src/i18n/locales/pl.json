@@ -6177,7 +6177,6 @@
     "one": "Kolejne {count} odrzucone wydanie nie zostało zapisane.",
     "other": "Kolejnego {count} odrzuconego wydania nie zostało zapisanych."
   },
-  "m_0fd9ed3603ef7a": "Wpisz konkretny adres IP, podsieć lub pełną nazwę hosta.",
   "m_0fda9ca6f2c707": "Zmień kanał przewodnika",
   "m_0fdbb0cb740e1a": "Odbudowywane raz w tygodniu",
   "m_0fdc020b18f9d4": "Zapisano regułę nagrywania",
@@ -7094,6 +7093,7 @@
   "m_120563a111e0e8": "Wszystkie oprócz…",
   "m_120583d331a87b": "Napisy końcowe",
   "m_1206ec6da23c52": "Wszystkie filmy tego studia w Twoim katalogu, od najpopularniejszych.",
+  "m_1209d99f452998": "Sieci domowe wpływają na limity odtwarzania. Adresy prywatne są już traktowane jako domowe. Gdy wkleisz URL, Ether zapisze tylko nazwę hosta lub adres IP. Pełny adres używany przez aplikacje wpisz w polu Własne adresy URL serwera.",
   "m_120a11183b0fb7": "Dodaj własny sufiks",
   "m_120a45ba353f52": "Odrzuć wersję roboczą…",
   "m_120a984c132bbd": "Automatyzacja",
@@ -7771,6 +7771,7 @@
   "m_13c039972d5680": "Rozmiar wstępnego pobierania",
   "m_13c0f64a982307": "Czego nauczył się Ether",
   "m_13c2145ac18a40": "{device} obejmuje kilka urządzeń. Wybierz powyżej jedno urządzenie lub aplikację, aby sprawdzić odtwarzanie.",
+  "m_13c2dc0fb088ce": "Wpisz konkretny adres, np. 192.168.7.129, 192.168.7.0/24 lub home.example.com.",
   "m_13c3d6361c1ba7": "Edytuj ({count})",
   "m_13c5f715b49b80": "Szczegóły gustu",
   "m_13c6b2fa94c8c6": "Ether nie mógł przekonwertować tego wideo. Spróbuj innego pliku lub wyeksportuj je ponownie jako MP4.",
@@ -8099,6 +8100,7 @@
     "other": "{count} źródła sprawnego"
   },
   "m_14ab8cefda3cf9": "Przenieś niżej",
+  "m_14ab9e65b93c46": "Zapisano część zmian.",
   "m_14abd406e9d7ef": "{score}/100",
   "m_14abfc77bc19c2": "Brak połączenia z bazą danych",
   "m_14acf641714987": "Długość: {length}",

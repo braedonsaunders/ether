@@ -6042,7 +6042,6 @@
     "one": "Mais {count} release rejeitado não armazenado.",
     "other": "Mais {count} releases rejeitados não armazenados."
   },
-  "m_0fd9ed3603ef7a": "Digite um endereço IP específico, uma sub-rede ou um nome de host completo.",
   "m_0fda9ca6f2c707": "Alterar canal de guia",
   "m_0fdbb0cb740e1a": "Recriada uma vez por semana",
   "m_0fdc020b18f9d4": "Regra de gravação salva",
@@ -6936,6 +6935,7 @@
   "m_120563a111e0e8": "Qualquer um exceto…",
   "m_120583d331a87b": "Créditos",
   "m_1206ec6da23c52": "Todos os filmes deste estúdio no seu catálogo, os mais populares primeiro.",
+  "m_1209d99f452998": "As redes domésticas afetam os limites de reprodução. Endereços privados já contam como domésticos. Ao colar uma URL, o Ether guarda apenas o nome ou IP do host. Coloque o endereço completo usado pelos apps em URLs personalizadas do servidor.",
   "m_120a11183b0fb7": "Adicionar sufixo personalizado",
   "m_120a45ba353f52": "Descartar rascunho…",
   "m_120a984c132bbd": "Automação",
@@ -7597,6 +7597,7 @@
   "m_13c039972d5680": "Tamanho da pré-busca",
   "m_13c0f64a982307": "O que o Ether aprendeu",
   "m_13c2145ac18a40": "{device} cobre vários dispositivos. Escolha um dispositivo ou app acima para testar uma reprodução.",
+  "m_13c2dc0fb088ce": "Digite um endereço específico, como 192.168.7.129, 192.168.7.0/24 ou home.example.com.",
   "m_13c3d6361c1ba7": "Editar ({count})",
   "m_13c5f715b49b80": "Detalhes do gosto",
   "m_13c6b2fa94c8c6": "O Ether não conseguiu converter este vídeo. Tente outro arquivo ou exporte de novo em MP4.",
@@ -7919,6 +7920,7 @@
     "other": "{count} fontes saudáveis"
   },
   "m_14ab8cefda3cf9": "Mover para baixo",
+  "m_14ab9e65b93c46": "Algumas alterações foram salvas.",
   "m_14abd406e9d7ef": "{score}/100",
   "m_14abfc77bc19c2": "Não foi possível acessar o banco de dados",
   "m_14acf641714987": "Duração: {length}",

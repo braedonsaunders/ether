@@ -6177,7 +6177,6 @@
     "one": "Dalších {count} zamítnutých vydání se neukládá.",
     "other": "Dalších {count} zamítnutých vydání se neukládá."
   },
-  "m_0fd9ed3603ef7a": "Zadejte konkrétní IP adresu, podsíť nebo úplný název hostitele.",
   "m_0fda9ca6f2c707": "Změnit kanál průvodce",
   "m_0fdbb0cb740e1a": "Sestavuje se jednou týdně",
   "m_0fdc020b18f9d4": "Pravidlo nahrávání uloženo",
@@ -7094,6 +7093,7 @@
   "m_120563a111e0e8": "Vše kromě…",
   "m_120583d331a87b": "Závěrečné titulky",
   "m_1206ec6da23c52": "Všechny filmy tohoto studia z vašeho katalogu, nejoblíbenější jako první.",
+  "m_1209d99f452998": "Domácí sítě ovlivňují limity přehrávání. Soukromé domácí adresy se už počítají jako domácí. Z vložené URL Ether uloží jen adresu hostitele. Úplnou adresu pro aplikace zadejte do pole Vlastní adresy serveru.",
   "m_120a11183b0fb7": "Přidat vlastní příponu",
   "m_120a45ba353f52": "Zahodit koncept…",
   "m_120a984c132bbd": "Automatizace",
@@ -7771,6 +7771,7 @@
   "m_13c039972d5680": "Velikost předběžného načtení",
   "m_13c0f64a982307": "Co se Ether naučil",
   "m_13c2145ac18a40": "{device} zahrnuje více zařízení. Vyberte výše jedno zařízení nebo aplikaci pro ověření přehrávání.",
+  "m_13c2dc0fb088ce": "Zadejte konkrétní adresu, například 192.168.7.129, 192.168.7.0/24 nebo home.example.com.",
   "m_13c3d6361c1ba7": "Upravit ({count})",
   "m_13c5f715b49b80": "Podrobnosti o vkusu",
   "m_13c6b2fa94c8c6": "Ether toto video nedokázal převést. Zkuste jiný soubor nebo ho znovu exportujte jako MP4.",
@@ -8099,6 +8100,7 @@
     "other": "{count} zdrojů v pořádku"
   },
   "m_14ab8cefda3cf9": "Posunout dolů",
+  "m_14ab9e65b93c46": "Některé změny byly uloženy.",
   "m_14abd406e9d7ef": "{score}/100",
   "m_14abfc77bc19c2": "Databáze není dostupná",
   "m_14acf641714987": "Délka: {length}",

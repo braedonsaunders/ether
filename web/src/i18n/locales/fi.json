@@ -5909,7 +5909,6 @@
     "one": "{count} muuta hylättyä julkaisua ei ole tallennettu.",
     "other": "{count} muuta hylättyä julkaisua ei ole tallennettu."
   },
-  "m_0fd9ed3603ef7a": "Anna tietty IP-osoite, aliverkko tai täydellinen verkkotunnus.",
   "m_0fda9ca6f2c707": "Vaihda oppaan kanava",
   "m_0fdbb0cb740e1a": "Rakennetaan uudelleen kerran viikossa",
   "m_0fdc020b18f9d4": "Tallennussääntö tallennettu",
@@ -6780,6 +6779,7 @@
   "m_120563a111e0e8": "Kaikki paitsi…",
   "m_120583d331a87b": "Lopputekstit",
   "m_1206ec6da23c52": "Kaikki tämän studion elokuvat luettelostasi, suosituimmat ensin.",
+  "m_1209d99f452998": "Kotiverkot vaikuttavat toistorajoihin. Yksityiset kotiosoitteet lasketaan jo kotiverkkoon. Kun liität URL-osoitteen, Ether tallentaa vain palvelimen nimen tai IP-osoitteen. Kirjoita sovellusten käyttämä koko osoite Mukautetut palvelinosoitteet -kenttään.",
   "m_120a11183b0fb7": "Lisää oma jälkiliite",
   "m_120a45ba353f52": "Hylkää luonnos…",
   "m_120a984c132bbd": "Automaatio",
@@ -7425,6 +7425,7 @@
   "m_13c039972d5680": "Esilatauksen koko",
   "m_13c0f64a982307": "Mitä Ether on oppinut",
   "m_13c2145ac18a40": "{device} kattaa useita laitteita. Valitse ylhäältä yksi laite tai sovellus tarkistaaksesi toiston.",
+  "m_13c2dc0fb088ce": "Anna tarkka osoite, kuten 192.168.7.129, 192.168.7.0/24 tai home.example.com.",
   "m_13c3d6361c1ba7": "Muokkaa ({count})",
   "m_13c5f715b49b80": "Maun tiedot",
   "m_13c6b2fa94c8c6": "Ether ei voinut muuntaa tätä videota. Kokeile toista tiedostoa tai vie se uudelleen MP4-muodossa.",
@@ -7741,6 +7742,7 @@
     "other": "{count} lähdettä kunnossa"
   },
   "m_14ab8cefda3cf9": "Siirrä alas",
+  "m_14ab9e65b93c46": "Osa muutoksista tallennettiin.",
   "m_14abd406e9d7ef": "{score}/100",
   "m_14abfc77bc19c2": "Tietokantaan ei saada yhteyttä",
   "m_14acf641714987": "Kesto: {length}",

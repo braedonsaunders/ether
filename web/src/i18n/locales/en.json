@@ -5916,7 +5916,6 @@
     "one": "{count} more rejected release not stored.",
     "other": "{count} more rejected releases not stored."
   },
-  "m_0fd9ed3603ef7a": "Enter a specific IP address, subnet, or fully qualified host name.",
   "m_0fda9ca6f2c707": "Change guide channel",
   "m_0fdbb0cb740e1a": "Rebuilt once a week",
   "m_0fdc020b18f9d4": "Recording rule saved",
@@ -6787,6 +6786,7 @@
   "m_120563a111e0e8": "Any except…",
   "m_120583d331a87b": "Credits",
   "m_1206ec6da23c52": "Every film from this studio in your catalogue, most popular first.",
+  "m_1209d99f452998": "Home networks affect playback limits. Private home addresses already count as home. Ether keeps just the host when you paste a URL. Put the full address your apps connect to in Custom server URLs.",
   "m_120a11183b0fb7": "Add custom suffix",
   "m_120a45ba353f52": "Discard draft…",
   "m_120a984c132bbd": "Automation",
@@ -7432,6 +7432,7 @@
   "m_13c039972d5680": "Prefetch size",
   "m_13c0f64a982307": "What Ether has learned",
   "m_13c2145ac18a40": "{device} covers several devices. Choose one device or app above to check a play.",
+  "m_13c2dc0fb088ce": "Enter a specific address, such as 192.168.7.129, 192.168.7.0/24, or home.example.com.",
   "m_13c3d6361c1ba7": "Edit ({count})",
   "m_13c5f715b49b80": "Taste details",
   "m_13c6b2fa94c8c6": "Ether couldn't convert this video. Try another file, or export it again as MP4.",
@@ -7748,6 +7749,7 @@
     "other": "{count} sources healthy"
   },
   "m_14ab8cefda3cf9": "Move down",
+  "m_14ab9e65b93c46": "Some changes were saved.",
   "m_14abd406e9d7ef": "{score}/100",
   "m_14abfc77bc19c2": "Can't reach the database",
   "m_14acf641714987": "Length: {length}",

@@ -341,7 +341,7 @@ export const AWAY: FieldGroup[] = localized(() => [
         kind: "list",
         placeholder: "203.0.113.10, 2001:db8:1::/56, home.example.com",
         help: t(
-          "Enter your home’s public IP address, exact subnet, or dynamic DNS name. After an address change, playback may count as away until DNS updates.",
+          "Home networks affect playback limits. Private home addresses already count as home. Ether keeps just the host when you paste a URL. Put the full address your apps connect to in Custom server URLs.",
         ),
       },
     ],

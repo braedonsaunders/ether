@@ -6042,7 +6042,6 @@
     "one": "{count} autre release rejetée non conservée.",
     "other": "{count} autres releases rejetées non conservées."
   },
-  "m_0fd9ed3603ef7a": "Saisissez une adresse IP précise, un sous-réseau ou un nom d’hôte complet.",
   "m_0fda9ca6f2c707": "Changer de chaîne du guide",
   "m_0fdbb0cb740e1a": "Reconstruit une fois par semaine",
   "m_0fdc020b18f9d4": "Règle d’enregistrement enregistrée",
@@ -6936,6 +6935,7 @@
   "m_120563a111e0e8": "Tous sauf…",
   "m_120583d331a87b": "Génériques de fin",
   "m_1206ec6da23c52": "Tous les films de ce studio dans votre catalogue, les plus populaires en premier.",
+  "m_1209d99f452998": "Les réseaux domestiques influent sur les limites de lecture. Les adresses privées sont déjà considérées comme locales. Si vous collez une URL, Ether garde seulement le nom ou l’adresse IP. Saisissez l’adresse complète utilisée par vos applications dans URL personnalisées du serveur.",
   "m_120a11183b0fb7": "Ajouter un suffixe personnalisé",
   "m_120a45ba353f52": "Abandonner le brouillon…",
   "m_120a984c132bbd": "Automatisation",
@@ -7597,6 +7597,7 @@
   "m_13c039972d5680": "Taille du préchargement",
   "m_13c0f64a982307": "Ce qu’Ether a appris",
   "m_13c2145ac18a40": "{device} couvre plusieurs appareils. Choisissez un seul appareil ou une application ci-dessus pour vérifier une lecture.",
+  "m_13c2dc0fb088ce": "Saisissez une adresse précise, par exemple 192.168.7.129, 192.168.7.0/24 ou home.example.com.",
   "m_13c3d6361c1ba7": "Modifier ({count})",
   "m_13c5f715b49b80": "Détails des goûts",
   "m_13c6b2fa94c8c6": "Ether n’a pas pu convertir cette vidéo. Essayez un autre fichier ou réexportez-la en MP4.",
@@ -7919,6 +7920,7 @@
     "other": "{count} sources en bonne santé"
   },
   "m_14ab8cefda3cf9": "Descendre",
+  "m_14ab9e65b93c46": "Certaines modifications ont été enregistrées.",
   "m_14abd406e9d7ef": "{score}/100",
   "m_14abfc77bc19c2": "Impossible de joindre la base de données",
   "m_14acf641714987": "Durée : {length}",

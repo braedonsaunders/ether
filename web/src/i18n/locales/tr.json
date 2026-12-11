@@ -5900,7 +5900,6 @@
     "one": "{count} reddedilen sürüm daha saklanmadı.",
     "other": "{count} reddedilen sürüm daha saklanmadı."
   },
-  "m_0fd9ed3603ef7a": "Belirli bir IP adresi, alt ağ veya tam nitelikli ana bilgisayar adı girin.",
   "m_0fda9ca6f2c707": "Rehber kanalını değiştir",
   "m_0fdbb0cb740e1a": "Haftada bir yeniden oluşturulur",
   "m_0fdc020b18f9d4": "Kayıt kuralı kaydedildi",
@@ -6771,6 +6770,7 @@
   "m_120563a111e0e8": "Hariç herhangi biri…",
   "m_120583d331a87b": "Jenerikler",
   "m_1206ec6da23c52": "Kataloğunuzdaki bu stüdyonun tüm filmleri, en popülerleri önce.",
+  "m_1209d99f452998": "Ev ağları oynatma sınırlarını etkiler. Özel ağ adresleri zaten ev ağı sayılır. Bir URL yapıştırdığınızda Ether yalnızca ana makine adını veya IP adresini kaydeder. Uygulamaların bağlandığı tam adresi Özel sunucu URL’leri alanına girin.",
   "m_120a11183b0fb7": "Özel son ek ekle",
   "m_120a45ba353f52": "Taslağı at…",
   "m_120a984c132bbd": "Otomasyon",
@@ -7416,6 +7416,7 @@
   "m_13c039972d5680": "Ön getirme boyutu",
   "m_13c0f64a982307": "Ether'in öğrendikleri",
   "m_13c2145ac18a40": "{device} birden fazla cihazı kapsar. Bir oynatmayı kontrol etmek için yukarıdan tek bir cihaz veya uygulama seçin.",
+  "m_13c2dc0fb088ce": "192.168.7.129, 192.168.7.0/24 veya home.example.com gibi belirli bir adres girin.",
   "m_13c3d6361c1ba7": "Düzenle ({count})",
   "m_13c5f715b49b80": "Zevk ayrıntıları",
   "m_13c6b2fa94c8c6": "Ether bu videoyu dönüştüremedi. Başka bir dosya deneyin veya videoyu MP4 olarak yeniden dışa aktarın.",
@@ -7732,6 +7733,7 @@
     "other": "{count} kaynak sağlıklı"
   },
   "m_14ab8cefda3cf9": "Aşağı taşı",
+  "m_14ab9e65b93c46": "Bazı değişiklikler kaydedildi.",
   "m_14abd406e9d7ef": "{score}/100",
   "m_14abfc77bc19c2": "Veritabanına ulaşılamıyor",
   "m_14acf641714987": "Süre: {length}",

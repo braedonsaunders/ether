@@ -5909,7 +5909,6 @@
     "one": "{count} ytterligare avvisad release sparades inte.",
     "other": "{count} ytterligare avvisade releaser sparades inte."
   },
-  "m_0fd9ed3603ef7a": "Ange en specifik IP-adress, ett subnät eller ett fullständigt värdnamn.",
   "m_0fda9ca6f2c707": "Byt guidekanal",
   "m_0fdbb0cb740e1a": "Byggs om en gång i veckan",
   "m_0fdc020b18f9d4": "Inspelningsregeln sparades",
@@ -6780,6 +6779,7 @@
   "m_120563a111e0e8": "Alla utom…",
   "m_120583d331a87b": "Eftertexter",
   "m_1206ec6da23c52": "Alla filmer från den här studion i din katalog, populärast först.",
+  "m_1209d99f452998": "Hemnätverk påverkar uppspelningsgränserna. Privata adresser räknas redan som hemma. Om du klistrar in en URL sparar Ether bara värdnamnet eller IP-adressen. Skriv den fullständiga adressen för dina appar under Anpassade serveradresser.",
   "m_120a11183b0fb7": "Lägg till eget suffix",
   "m_120a45ba353f52": "Förkasta utkast…",
   "m_120a984c132bbd": "Automatisering",
@@ -7425,6 +7425,7 @@
   "m_13c039972d5680": "Förhämtningsstorlek",
   "m_13c0f64a982307": "Vad Ether har lärt sig",
   "m_13c2145ac18a40": "{device} omfattar flera enheter. Välj en enskild enhet eller app ovan för att kontrollera en uppspelning.",
+  "m_13c2dc0fb088ce": "Ange en specifik adress, exempelvis 192.168.7.129, 192.168.7.0/24 eller home.example.com.",
   "m_13c3d6361c1ba7": "Redigera ({count})",
   "m_13c5f715b49b80": "Smakdetaljer",
   "m_13c6b2fa94c8c6": "Ether kunde inte konvertera den här videon. Prova en annan fil eller exportera den igen som MP4.",
@@ -7741,6 +7742,7 @@
     "other": "{count} källor fungerar"
   },
   "m_14ab8cefda3cf9": "Flytta ned",
+  "m_14ab9e65b93c46": "Vissa ändringar sparades.",
   "m_14abd406e9d7ef": "{score}/100",
   "m_14abfc77bc19c2": "Kan inte nå databasen",
   "m_14acf641714987": "Längd: {length}",

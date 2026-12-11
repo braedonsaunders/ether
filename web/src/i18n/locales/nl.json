@@ -5909,7 +5909,6 @@
     "one": "{count} andere afgewezen release niet opgeslagen.",
     "other": "{count} andere afgewezen releases niet opgeslagen."
   },
-  "m_0fd9ed3603ef7a": "Voer een specifiek IP-adres, subnet of een volledig gekwalificeerde hostnaam in.",
   "m_0fda9ca6f2c707": "Gidskanaal wijzigen",
   "m_0fdbb0cb740e1a": "Eén keer per week opnieuw opgebouwd",
   "m_0fdc020b18f9d4": "Opnameregel opgeslagen",
@@ -6780,6 +6779,7 @@
   "m_120563a111e0e8": "Alle behalve…",
   "m_120583d331a87b": "Aftitelingen",
   "m_1206ec6da23c52": "Alle films van deze studio in je catalogus, populairste eerst.",
+  "m_1209d99f452998": "Thuisnetwerken bepalen welke afspeellimieten gelden. Privéadressen tellen al als thuis. Als je een URL plakt, bewaart Ether alleen de hostnaam of het IP-adres. Zet het volledige adres voor je apps bij Aangepaste server-URL’s.",
   "m_120a11183b0fb7": "Aangepast achtervoegsel toevoegen",
   "m_120a45ba353f52": "Concept weggooien…",
   "m_120a984c132bbd": "Automatisering",
@@ -7425,6 +7425,7 @@
   "m_13c039972d5680": "Prefetchgrootte",
   "m_13c0f64a982307": "Wat Ether heeft geleerd",
   "m_13c2145ac18a40": "{device} omvat meerdere apparaten. Kies hierboven één apparaat of app om een weergave te controleren.",
+  "m_13c2dc0fb088ce": "Voer een specifiek adres in, zoals 192.168.7.129, 192.168.7.0/24 of home.example.com.",
   "m_13c3d6361c1ba7": "Bewerken ({count})",
   "m_13c5f715b49b80": "Smaakdetails",
   "m_13c6b2fa94c8c6": "Ether kon deze video niet omzetten. Probeer een ander bestand of exporteer hem opnieuw als MP4.",
@@ -7741,6 +7742,7 @@
     "other": "{count} bronnen in orde"
   },
   "m_14ab8cefda3cf9": "Omlaag",
+  "m_14ab9e65b93c46": "Sommige wijzigingen zijn opgeslagen.",
   "m_14abd406e9d7ef": "{score}/100",
   "m_14abfc77bc19c2": "Kan de database niet bereiken",
   "m_14acf641714987": "Duur: {length}",

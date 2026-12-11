@@ -5909,7 +5909,6 @@
     "one": "{count} weiteres abgelehntes Release nicht gespeichert.",
     "other": "{count} weitere abgelehnte Releases nicht gespeichert."
   },
-  "m_0fd9ed3603ef7a": "Gib eine konkrete IP-Adresse, ein Subnetz oder einen vollständig qualifizierten Hostnamen ein.",
   "m_0fda9ca6f2c707": "Programmkanal ändern",
   "m_0fdbb0cb740e1a": "Wird einmal pro Woche neu erstellt",
   "m_0fdc020b18f9d4": "Aufnahmeregel gespeichert",
@@ -6780,6 +6779,7 @@
   "m_120563a111e0e8": "Alle außer…",
   "m_120583d331a87b": "Abspänne",
   "m_1206ec6da23c52": "Alle Filme dieses Studios aus deinem Katalog, die beliebtesten zuerst.",
+  "m_1209d99f452998": "Heimnetzwerke beeinflussen die Wiedergabelimits. Private Adressen zählen bereits zum Heimnetz. Wenn du eine URL einfügst, speichert Ether nur den Host. Trage die vollständige Adresse für deine Apps unter Benutzerdefinierte Server-URLs ein.",
   "m_120a11183b0fb7": "Eigenes Suffix hinzufügen",
   "m_120a45ba353f52": "Entwurf verwerfen…",
   "m_120a984c132bbd": "Automatisierung",
@@ -7425,6 +7425,7 @@
   "m_13c039972d5680": "Prefetch-Größe",
   "m_13c0f64a982307": "Was Ether gelernt hat",
   "m_13c2145ac18a40": "{device} umfasst mehrere Geräte. Wähle oben ein einzelnes Gerät oder eine App aus, um eine Wiedergabe zu prüfen.",
+  "m_13c2dc0fb088ce": "Gib eine konkrete Adresse ein, etwa 192.168.7.129, 192.168.7.0/24 oder home.example.com.",
   "m_13c3d6361c1ba7": "Bearbeiten ({count})",
   "m_13c5f715b49b80": "Geschmacksdetails",
   "m_13c6b2fa94c8c6": "Ether konnte dieses Video nicht umwandeln. Versuch es mit einer anderen Datei oder exportiere es erneut als MP4.",
@@ -7741,6 +7742,7 @@
     "other": "{count} Quellen gesund"
   },
   "m_14ab8cefda3cf9": "Nach unten",
+  "m_14ab9e65b93c46": "Einige Änderungen wurden gespeichert.",
   "m_14abd406e9d7ef": "{score}/100",
   "m_14abfc77bc19c2": "Datenbank nicht erreichbar",
   "m_14acf641714987": "Länge: {length}",
