@@ -211,6 +211,7 @@ func (s *Service) probeOneDue(ctx context.Context, t core.Title, anchorTS, windo
 	policy := input.policy
 	quality := ""
 	asked, denied, failed := 0, 0, 0
+	remembered := false
 
 	var targets, dedicated []core.ReleaseFeed
 	for _, f := range sources {
@@ -291,14 +292,17 @@ func (s *Service) probeOneDue(ctx context.Context, t core.Title, anchorTS, windo
 			if e = s.remember(ctx, src, t, accepted, policy); e != nil {
 				return e
 			}
+			remembered = true
 			if accepted.InfoHash != "" && verifiedHashes[accepted.InfoHash] {
 				_ = s.openGate(ctx, input.gatePolicy, t.Key, src.ID, s.now().Unix())
 			}
 			if s.isGateOpen(ctx, input.gatePolicy, t.Key) {
 				return s.saveTitleCheckDue(ctx, input.gatePolicy, t.Key, "found", "", 0, basePrio)
 			}
-			return s.saveTitleCheckDue(ctx, input.gatePolicy, t.Key, "none", "", 0, basePrio)
 		}
+	}
+	if remembered {
+		return s.saveTitleCheckDue(ctx, input.gatePolicy, t.Key, "none", "", 0, basePrio)
 	}
 	if asked == 0 && (denied > 0 || failed > 0) {
 		nextAt := int64(0)
