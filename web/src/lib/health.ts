@@ -36,6 +36,8 @@ export interface HealthItem {
   details: string[];
   /** Explain a known limitation without presenting it as a running check. */
   statusLabel?: string;
+  /** Distinguishes rows that share an id, such as one row per cluster node. */
+  key?: string;
   note?: string;
   /** Where the owner fixes this, for "Needs attention" and health links. */
   href: string;

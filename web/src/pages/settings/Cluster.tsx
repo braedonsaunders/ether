@@ -18,7 +18,7 @@ import {
   toast,
 } from "@braedonsaunders/appkit-ui";
 import { Copy, KeyRound, Plus } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { Drawer } from "../../components/Drawer";
 import { ErrorPanel, LoadingRows } from "../../components/feedback";
@@ -361,6 +361,75 @@ export function clusterNodeHealth(
     : "unknown";
 }
 
+/** Where a node's problem is fixed: a section of its Manage drawer. */
+export type NodeArea = "status" | "settings" | "roles";
+
+const NODE_AREAS: NodeArea[] = ["status", "settings", "roles"];
+
+/** Opens the node's Manage drawer on the Nodes tab, scrolled to the area. */
+export function nodeHref(n: ClusterNode, area: NodeArea = "status"): string {
+  return `/cluster?${new URLSearchParams({ tab: "nodes", node: n.id, area })}`;
+}
+
+const IDENTITY_REASONS = [
+  "invalid_roles",
+  "cluster_mismatch",
+  "boot_mismatch",
+  "mounted_identity_changed",
+];
+
+/**
+ * One Health panel row per node. An offline node is a failure, not an
+ * unknown: the database says it stopped checking in.
+ */
+export function nodeHealthItem(
+  n: ClusterNode,
+  cached: boolean,
+  level: ReturnType<typeof clusterNodeHealth>,
+  now = Date.now(),
+): HealthItem {
+  const base = { id: "remote" as const, key: `node:${n.id}`, label: nodeName(n), details: [] };
+  if (cached) return { ...base, level: "unknown", summary: t("Stale status"), href: nodeHref(n) };
+  if (!nodeStatusFresh(n, now)) {
+    const seen = parseTime(n.lastSeen);
+    return {
+      ...base,
+      level: "error",
+      statusLabel: t("Offline"),
+      summary: seen
+        ? `${t("Offline")} · ${t("Last seen {when}", { when: relativeTime(seen, new Date(now)) })}`
+        : t("Offline"),
+      href: nodeHref(n, "status"),
+    };
+  }
+  const reason = n.caps?.diagnostics?.readinessReason;
+  if (n.draining)
+    return {
+      ...base,
+      level: level === "error" ? "error" : "warn",
+      summary: t("Not taking new streams"),
+      href: nodeHref(n, "settings"),
+    };
+  if (reason && (level === "warn" || level === "error"))
+    return {
+      ...base,
+      level,
+      summary: readinessReason(reason),
+      href: nodeHref(n, IDENTITY_REASONS.includes(reason) ? "roles" : "status"),
+    };
+  return {
+    ...base,
+    level,
+    summary:
+      level === "ok"
+        ? t("Healthy")
+        : level === "error"
+          ? t("Runtime unavailable")
+          : t("Playback readiness is not reported."),
+    href: nodeHref(n, "status"),
+  };
+}
+
 function FleetOverview({ status: s, cached }: { status: ClusterStatus; cached: boolean }) {
   const [panel, setPanel] = useState("nodes");
   const nodes = sortNodes(s.nodes ?? []);
@@ -390,6 +459,7 @@ function FleetOverview({ status: s, cached }: { status: ClusterStatus; cached: b
       details: [],
       href: "/cluster",
     },
+    ...nodes.map((n) => nodeHealthItem(n, cached, healthOf(n))),
     ...clusterWarnings(s).map((summary): HealthItem => ({
       id: "storage",
       label: t("Needs attention"),
@@ -629,8 +699,17 @@ function Nodes({
   onChanged: () => void;
   onAdd: () => void;
 }) {
-  const [manage, setManage] = useState<ClusterNode | null>(null);
+  const [params, setParams] = useSearchParams();
   const nodes = sortNodes(status.nodes ?? []);
+  // A Health panel link (?node=…&area=…) opens that node's drawer at the problem.
+  const linked = nodes.find((n) => n.id === params.get("node")) ?? null;
+  const area = NODE_AREAS.find((a) => a === params.get("area"));
+  const [picked, setPicked] = useState<ClusterNode | null>(null);
+  const manage = picked ?? linked;
+  const setManage = (n: ClusterNode | null) => {
+    setPicked(n);
+    if (!n && params.has("node")) setParams({ tab: "nodes" }, { replace: true });
+  };
   return (
     <Section
       title={t("Nodes")}
@@ -765,6 +844,7 @@ function Nodes({
           status={status}
           node={status.nodes?.find((n) => n.id === manage.id) ?? manage}
           cached={cached}
+          area={picked ? undefined : area}
           onClose={() => setManage(null)}
           onChanged={onChanged}
         />
@@ -777,15 +857,28 @@ function NodeDrawer({
   status,
   node,
   cached,
+  area,
   onClose,
   onChanged,
 }: {
   status: ClusterStatus;
   node: ClusterNode;
   cached: boolean;
+  area?: NodeArea;
   onClose: () => void;
   onChanged: () => void;
 }) {
+  const scrolled = useRef(false);
+  useEffect(() => {
+    if (!area || scrolled.current) return;
+    scrolled.current = true;
+    // Wait a frame so the drawer's body is laid out before scrolling.
+    requestAnimationFrame(() =>
+      document
+        .getElementById(`cluster-node-${area}`)
+        ?.scrollIntoView({ block: "start", behavior: "smooth" }),
+    );
+  }, [area]);
   return (
     <Drawer
       open
@@ -799,20 +892,27 @@ function NodeDrawer({
       }
     >
       <div className="space-y-5">
-        <NodeCapacity node={node} cached={cached} />
-        <SettingsSection title={t("Configured roles")}>
-          <SettingsRow
-            title={nodeRoles(node).join(", ")}
-            description={t(
-              "Roles come from this node’s startup settings. Change them in its deployment or settings file.",
-            )}
-          />
-        </SettingsSection>
+        <div id="cluster-node-status" className="scroll-mt-4 space-y-3">
+          <NodePlainStatus status={status} node={node} cached={cached} />
+          <NodeCapacity node={node} cached={cached} />
+        </div>
+        <div id="cluster-node-roles" className="scroll-mt-4">
+          <SettingsSection title={t("Configured roles")}>
+            <SettingsRow
+              title={nodeRoles(node).join(", ")}
+              description={t(
+                "Roles come from this node’s startup settings. Change them in its deployment or settings file.",
+              )}
+            />
+          </SettingsSection>
+        </div>
         <p className="text-xs text-fg-muted">
           {t("Last seen {when}", { when: formatDateTime(node.lastSeen) })}
         </p>
         <RuntimeObservation status={status} node={node} cached={cached} />
-        <NodeControls node={node} cached={cached} onChanged={onChanged} />
+        <div id="cluster-node-settings" className="scroll-mt-4">
+          <NodeControls node={node} cached={cached} onChanged={onChanged} />
+        </div>
         <RolePlan status={status} node={node} />
         {managerURL(node) ? (
           <a

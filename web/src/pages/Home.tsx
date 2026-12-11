@@ -452,14 +452,14 @@ export function HealthPanel({
             >
               <ul className="space-y-0.5">
                 {problems.map((h) => (
-                  <HealthRow key={h.id} h={h} fix />
+                  <HealthRow key={h.key ?? h.id} h={h} fix />
                 ))}
               </ul>
             </section>
           ) : null}
           <ul>
             {rest.map((h) => (
-              <HealthRow key={h.id} h={h} />
+              <HealthRow key={h.key ?? h.id} h={h} />
             ))}
           </ul>
         </>
