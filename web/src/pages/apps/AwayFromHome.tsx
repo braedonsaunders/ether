@@ -91,7 +91,8 @@ export function AwayFromHome() {
   const proxy = group("proxy");
   const certificate = group("certificate");
   const plexKeys = useMemo(
-    () => [...(address.more ?? []), ...(certificate.more ?? [])].map((f) => f.key),
+    () =>
+      [...address.fields, ...(address.more ?? []), ...(certificate.more ?? [])].map((f) => f.key),
     [address, certificate],
   );
   const serverKeys = useMemo(
@@ -122,7 +123,7 @@ export function AwayFromHome() {
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [error, setError] = useState<unknown>();
   const [saving, setSaving] = useState(false);
-  const urlError = hint.data?.publicUrl != null ? null : validateCustomUrls(draft?.plex.customUrls);
+  const urlError = validateCustomUrls(draft?.plex.customUrls);
   const shown = urlError ? { ...errors, "plex.customUrls": urlError } : errors;
 
   async function save() {
@@ -134,13 +135,17 @@ export function AwayFromHome() {
       return;
     }
     const serverDirty = JSON.stringify(draft.server) !== JSON.stringify(saved.server);
-    const plexDirty = JSON.stringify(draft.plex) !== JSON.stringify(saved.plex);
+    const plexChanges = Object.fromEntries(
+      plexKeys
+        .filter((key) => JSON.stringify(draft.plex[key]) !== JSON.stringify(saved.plex[key]))
+        .map((key) => [key, draft.plex[key]]),
+    );
     setSaving(true);
     setError(undefined);
     setErrors({});
     try {
       if (serverDirty) await api.putSection("server", draft.server);
-      if (plexDirty) await api.putSection("plex", draft.plex);
+      if (Object.keys(plexChanges).length) await api.putSection("plex", plexChanges);
       toast.success(t("Settings saved"), { description: t("Away from home") });
       await config.reload();
     } catch (err) {
@@ -170,9 +175,7 @@ export function AwayFromHome() {
     (list ?? []).map((field) =>
       section === "plex" &&
       publicUrl &&
-      (field.key === "publicHost" ||
-        field.key === "publicPort" ||
-        field.key === "customUrls") ? null : section === "server" &&
+      (field.key === "publicHost" || field.key === "publicPort") ? null : section === "server" &&
         field.key === "trustedProxyCIDRs" &&
         proxyEnvironment ? (
         <p key="server.trustedProxyCIDRs" className="text-sm text-fg-muted">
@@ -215,6 +218,14 @@ export function AwayFromHome() {
         {publicUrl ? <PublicUrlEnvironmentNote env={publicUrl} /> : null}
         {fields(address.more, "plex")}
       </MoreOptions>
+      {fields(address.fields, "plex")}
+      {publicUrl ? (
+        <p className="px-5 pb-4 text-sm text-fg-muted">
+          {t(
+            "You can save custom addresses here. Plex will use them when ETHER_PUBLIC_URL is removed.",
+          )}
+        </p>
+      ) : null}
       {untrusted.map((p) => {
         const entry = p.name || p.address;
         return (

@@ -301,7 +301,17 @@ export const AWAY: FieldGroup[] = localized(() => [
     id: "address",
     title: t("Away from home"),
     description: t("How apps outside your home reach this server."),
-    fields: [],
+    fields: [
+      {
+        key: "customUrls",
+        label: t("Custom server URLs"),
+        kind: "list",
+        placeholder: "http://192.168.1.50:3400/",
+        help: t(
+          "Separate addresses with commas. Plex may skip addresses with a path, Tailscale addresses, or addresses that do not match your secure connection settings.",
+        ),
+      },
+    ],
     more: [
       {
         key: "publicHost",
@@ -319,13 +329,6 @@ export const AWAY: FieldGroup[] = localized(() => [
         max: 65535,
         step: 1,
         help: t("The port forwarded on your router. 0 uses the server port."),
-      },
-      {
-        key: "customUrls",
-        label: t("Custom server URLs"),
-        kind: "list",
-        placeholder: "https://ether.example.com:443",
-        help: t("Extra addresses apps should try, comma-separated."),
       },
     ],
   },
