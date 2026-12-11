@@ -431,6 +431,40 @@ func sourcesEquivalent(a, b core.PlayableSource) bool {
 	return a.Tier == nil && b.Tier == nil
 }
 
+// LosslessLeadGrace is how long a lossless lead may stay in flight before a
+// ready lossy copy of the same track overtakes it. A verified FLAC lead is
+// slower to open than a cached MP3 (an Easynews open alone takes 2-3 s), so
+// the ordinary 2 s grace let the lossy copy win every time; a lead that
+// fails, or hangs past this, still yields.
+const LosslessLeadGrace = 8 * time.Second
+
+func isLosslessSource(s core.PlayableSource) bool {
+	switch strings.ToLower(s.MIME) {
+	case "audio/flac", "audio/x-flac", "audio/wav", "audio/x-wav", "audio/wave", "audio/aiff", "audio/x-aiff":
+		return true
+	}
+	for _, n := range []string{s.Label, s.Path, s.URL} {
+		if i := strings.IndexAny(n, "?#"); i >= 0 {
+			n = n[:i]
+		}
+		switch strings.ToLower(path.Ext(n)) {
+		case ".flac", ".wav", ".aiff", ".aif", ".ape", ".wv", ".alac":
+			return true
+		}
+	}
+	return false
+}
+
+// sourceGraceFor is the grace for other to overtake lead, or 0 for the
+// default: a lossless lead is not overtaken by a lossy copy within
+// LosslessLeadGrace.
+func sourceGraceFor(lead, other core.PlayableSource) time.Duration {
+	if isLosslessSource(lead) && !isLosslessSource(other) {
+		return LosslessLeadGrace
+	}
+	return 0
+}
+
 // routeTieredSources reorders contiguous runs of sources sharing a non-nil
 // Tier using Ether's resolver routing (auto/usenet/debrid, measured startup,
 // and stall demotion). Untiered sources (Tier == nil) keep exact plugin order,
@@ -564,6 +598,9 @@ func OpenSources(ctx context.Context, sources []core.PlayableSource, deps Deps) 
 		Width:     2,
 		WideWidth: 4,
 		Grace:     resolver.RankedSourceGrace,
+		GraceFor: func(lead, other int) time.Duration {
+			return sourceGraceFor(ordered[lead], ordered[other])
+		},
 		Run: func(workCtx context.Context, i int, _ bool) sourceAttempt {
 			candCtx := workCtx
 			var candCancel context.CancelFunc

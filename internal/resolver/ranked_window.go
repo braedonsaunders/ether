@@ -53,6 +53,10 @@ type RankedWindowConfig[R any] struct {
 	// backup overtakes it or a stalled lead yields an extra slot (defaults to
 	// RankedSourceGrace).
 	Grace time.Duration
+	// GraceFor, when non-nil and returning a positive duration, replaces Grace
+	// for the pair (lead, other): how long lead may stay in flight before
+	// other overtakes it. Used to hold a better-quality lead longer.
+	GraceFor func(lead, other int) time.Duration
 
 	// Run executes candidate i in its own goroutine. finalWave is true when
 	// i >= Count-Width.
@@ -197,6 +201,14 @@ func RunRankedWindow[R any](ctx context.Context, cfg RankedWindowConfig[R]) Rank
 			defer wg.Done()
 			results <- rankedItem[R]{index: i, res: cfg.Run(workCtx, i, finalWave)}
 		}()
+	}
+	graceOf := func(lead, other int) time.Duration {
+		if cfg.GraceFor != nil {
+			if g := cfg.GraceFor(lead, other); g > 0 {
+				return g
+			}
+		}
+		return grace
 	}
 	// stalled reports whether the lead is still running past its grace, so that
 	// a healthy equivalent backup would already be allowed to win.
@@ -363,11 +375,12 @@ func RunRankedWindow[R any](ctx context.Context, cfg RankedWindowConfig[R]) Rank
 				winner = k
 				return RankedWindowOutcome[R]{Winner: k, Lead: lead, Result: *r}
 			case equiv(lead, k):
-				if age >= grace {
+				g := graceOf(lead, k)
+				if age >= g {
 					winner = k
 					return RankedWindowOutcome[R]{Winner: k, Lead: lead, Result: *r}
 				}
-				if left := grace - age; wait < 0 || left < wait {
+				if left := g - age; wait < 0 || left < wait {
 					wait = left
 				}
 			}
