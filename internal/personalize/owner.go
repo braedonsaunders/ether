@@ -505,7 +505,7 @@ func (e *Engine) absentReason(ctx context.Context, pol *rule, hubID, kind string
 
 func hasRemoteCollectionSource(sources []core.CollectionSource) bool {
 	for _, src := range sources {
-		if src.Kind != "" && src.Kind != "catalog" && src.Kind != "titles" {
+		if src.Kind != "" && src.Kind != "catalog" && src.Kind != "titles" && !strings.HasPrefix(src.Kind, etherSourcePrefix) {
 			return true
 		}
 	}

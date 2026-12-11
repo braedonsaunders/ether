@@ -84,10 +84,16 @@ func (a *App) buildDiscovery() {
 			}
 			a.cachefill.Wake()
 			a.onWatchlistAvailable(ctx, userID, key)
+			if a.personalize != nil {
+				a.personalize.InvalidateOwnerRows()
+			}
 			a.publishWatchlistChange(ctx, userID, key)
 		},
 		OnUnavailable: func(ctx context.Context, userID int64, title core.Title, reason string) {
 			a.onWatchlistUnavailable(ctx, userID, title, reason)
+			if a.personalize != nil {
+				a.personalize.InvalidateOwnerRows()
+			}
 			a.publishWatchlistChange(ctx, userID, title.Key)
 		},
 		OnSynced: a.onWatchlistSynced,

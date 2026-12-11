@@ -971,12 +971,17 @@ func (e *Engine) computeStats(ctx context.Context) (*statsSnapshot, error) {
 type ownerEntry struct {
 	rows    []core.CollectionRow
 	at      time.Time
+	partial bool
 	loading bool
 	done    chan struct{}
 }
 
 // ownerRowsTTL is how long owner collection rows are reused per context.
 const ownerRowsTTL = 5 * time.Minute
+
+// ownerRowsRetryTTL bounds how long a partial owner-row fetch (where at least
+// one placed collection failed transiently) is reused before retrying.
+const ownerRowsRetryTTL = 15 * time.Second
 
 // InvalidateOwnerRows drops cached owner collection rows and assembled-page
 // memos so collection creates, edits, deletes and rebuilds take effect on the
@@ -1092,7 +1097,11 @@ func (e *Engine) ownerRows(ctx context.Context, user *core.User, hc core.HubCont
 		ent = &ownerEntry{}
 		e.owner[key] = ent
 	}
-	fresh := !ent.at.IsZero() && now.Sub(ent.at) < ownerRowsTTL
+	ttl := ownerRowsTTL
+	if ent.partial {
+		ttl = ownerRowsRetryTTL
+	}
+	fresh := !ent.at.IsZero() && now.Sub(ent.at) < ttl
 	if !e.closed && !cachedOnly && !fresh && !ent.loading {
 		ent.loading = true
 		ent.done = make(chan struct{})
@@ -1113,7 +1122,7 @@ func (e *Engine) ownerRows(ctx context.Context, user *core.User, hc core.HubCont
 			delay = e.opts.SourceTimeout
 		}
 		if _, preview := previewKey(ctx); preview {
-			delay = min(delay, 100*time.Millisecond)
+			delay = min(delay, 750*time.Millisecond)
 		}
 		t := time.NewTimer(delay)
 		select {
@@ -1155,18 +1164,23 @@ func (e *Engine) fetchOwnerRows(key string, user *core.User, hc core.HubContext,
 	ctx, cancel := context.WithTimeout(core.WithCatalogViewer(e.ctx, user), e.opts.SourceTimeout)
 	defer cancel()
 	var rows []core.CollectionRow
-	failed := false
+	byID := make(map[string]core.CollectionRow, len(placed))
+	var failedIDs map[string]bool
 	for _, id := range placed {
 		row, err := e.layoutCollectionRow(ctx, user, hc, id)
 		if err != nil {
 			if !errors.Is(err, core.ErrNotFound) {
-				failed = true
+				if failedIDs == nil {
+					failedIDs = map[string]bool{}
+				}
+				failedIDs[id] = true
 				e.log.Debug("personalize: placed collection unavailable", "id", id, "err", err)
 			}
 			continue
 		}
 		if row != nil {
 			rows = append(rows, *row)
+			byID[id] = *row
 		}
 	}
 	e.mu.Lock()
@@ -1174,8 +1188,28 @@ func (e *Engine) fetchOwnerRows(key string, user *core.User, hc core.HubContext,
 		e.mu.Unlock()
 		return
 	}
-	if !failed || len(rows) > 0 || ent.rows == nil {
+	if len(failedIDs) == 0 {
 		ent.rows = rows
+		ent.partial = false
+	} else {
+		// Preserve previously cached rows for any collection that failed
+		// transiently instead of dropping them for the full ownerRowsTTL.
+		prevByID := make(map[string]core.CollectionRow, len(ent.rows))
+		for _, prev := range ent.rows {
+			prevByID[prev.CollectionID] = prev
+		}
+		merged := make([]core.CollectionRow, 0, len(placed))
+		for _, id := range placed {
+			if row, ok := byID[id]; ok {
+				merged = append(merged, row)
+			} else if failedIDs[id] {
+				if prev, ok := prevByID[id]; ok {
+					merged = append(merged, prev)
+				}
+			}
+		}
+		ent.rows = merged
+		ent.partial = true
 	}
 	ent.at = e.now()
 	if len(e.owner) > 5000 {

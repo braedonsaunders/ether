@@ -1517,6 +1517,13 @@ func (s *Service) CheckMembersBatch(ctx context.Context, user *core.User, keys [
 			if row == nil || !visible(row, user) || section != "" && (row.spec.MediaType != MediaMixed || !typeMatches(row.spec, section)) {
 				continue
 			}
+			if _, dynamic := etherSource(row.spec); dynamic {
+				// Header-only policy checks (want == nil) only inspect collection
+				// ownership and media type; avoid re-running the live row generator.
+				c := s.collectionWithArt(ctx, row, section, nil, nil)
+				cols[c.Key] = &c
+				continue
+			}
 			bySection[section] = append(bySection[section], row)
 		}
 		for section, rows := range bySection {
