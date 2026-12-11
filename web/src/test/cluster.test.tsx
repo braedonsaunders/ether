@@ -18,6 +18,8 @@ import {
   runtimeFresh,
   controlFresh,
   clusterNodeHealth,
+  nodeHealthItem,
+  nodeHref,
 } from "../pages/settings/Cluster";
 import { calls, renderApp } from "./harness";
 
@@ -237,6 +239,34 @@ describe("Server › Cluster", () => {
     expect(within(drawer).getByText("Accepting new work").nextElementSibling).toHaveTextContent(
       "No",
     );
+  });
+
+  it("lists every node's status in the overview's health panel and links problems to the node", async () => {
+    renderApp("/cluster", { cluster: true });
+    const attention = await screen.findByRole("region", { name: "Needs attention" }, WAIT);
+    // The offline node is a problem, linked to its status in its Manage drawer.
+    const garage = within(attention).getByRole("link", { name: "garage" });
+    expect(garage.getAttribute("href")).toMatch(/\/cluster\?tab=nodes&node=[^&]+&area=status$/);
+    expect(within(attention).getByText(/^Offline/)).toBeInTheDocument();
+    // A paused node links to the control that resumes it.
+    expect(within(attention).getByRole("link", { name: "attic" })).toHaveAttribute(
+      "href",
+      "/cluster?tab=nodes&node=n-attic&area=settings",
+    );
+    // Every other node is listed too, under the database and event bus.
+    const rest = [...document.querySelectorAll("li")]
+      .filter((li) => !attention.contains(li))
+      .map((li) => li.querySelector("a")?.textContent)
+      .filter(Boolean);
+    expect(rest.slice(0, 2)).toEqual(["Database", "Event bus"]);
+    expect(rest).toEqual(expect.arrayContaining(["den", "edge-01", "source-02"]));
+
+    fireEvent.click(garage);
+    const drawer = await screen.findByRole("dialog", { name: "Manage" }, WAIT);
+    expect(within(drawer).getByText("garage")).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: "Nodes", selected: true })).toBeInTheDocument();
+    fireEvent.click(within(drawer).getByRole("button", { name: "Done" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   });
 
   it("lists join tokens with their state", async () => {
@@ -480,6 +510,54 @@ describe("cluster helpers", () => {
         caps: { transcode: true, hwAccel: "vaapi", videoTranscoding: "off" },
       }),
     ).toBe("Off");
+  });
+
+  it("points each node's health row at the area that needs fixing", () => {
+    const at = now.getTime();
+    const live = { ...base.self, id: "n1", name: "n1", lastSeen: now.toISOString() };
+    const diag = (readinessReason?: string) => ({
+      ...live,
+      caps: {
+        ...live.caps,
+        diagnostics: {
+          sampledAt: now.toISOString(),
+          readyExisting: true,
+          acceptingNew: !readinessReason,
+          draining: false,
+          readinessReason,
+        },
+      },
+    });
+    const item = (n: typeof live, level: Parameters<typeof nodeHealthItem>[2], cached = false) =>
+      nodeHealthItem(n, cached, level, at);
+
+    expect(nodeHref(live)).toBe("/cluster?tab=nodes&node=n1&area=status");
+    expect(item(live, "ok")).toMatchObject({
+      key: "node:n1",
+      label: "n1",
+      level: "ok",
+      href: nodeHref(live, "status"),
+    });
+    expect(item({ ...live, lastSeen: "2026-10-19T11:00:00Z" }, "unknown")).toMatchObject({
+      level: "error",
+      statusLabel: "Offline",
+      href: nodeHref(live, "status"),
+    });
+    expect(item({ ...live, live: false }, "unknown").level).toBe("error");
+    expect(item({ ...live, draining: true }, "ok")).toMatchObject({
+      level: "warn",
+      href: nodeHref(live, "settings"),
+    });
+    expect(item(diag("boot_mismatch"), "warn")).toMatchObject({
+      level: "warn",
+      summary: "Node identity or roles need attention",
+      href: nodeHref(live, "roles"),
+    });
+    expect(item(diag("clock_skew"), "warn")).toMatchObject({
+      summary: "Clock skew",
+      href: nodeHref(live, "status"),
+    });
+    expect(item(live, "ok", true)).toMatchObject({ level: "unknown", summary: "Stale status" });
   });
 });
 
