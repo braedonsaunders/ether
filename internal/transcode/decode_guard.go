@@ -38,6 +38,15 @@ func (m *Manager) guardDecode(spec *runSpec, release string) {
 	if spec.LiveInput && v.MalformedHEVC && !spec.vaapiLiveOpening() {
 		spec.SoftwareDecode = true
 	}
+	if spec.SoftwareDecode || spec.Accel.Name != AccelVAAPI {
+		return
+	}
+	// The VCN 3 decoder can hang on a UHD Main10 VOD opening even at
+	// offset zero. Pick software decode before FFmpeg submits frames.
+	if !spec.LiveInput && isUHDMain10HEVC(v) && amdVAAPIMain10Unsafe(vaapiDevice(spec.Accel)) {
+		spec.SoftwareDecode = true
+		return
+	}
 	if spec.Start <= 0 || (NormalizeCodec(v.Codec) != "hevc" && v.Codec != "h264") {
 		return
 	}
@@ -46,9 +55,6 @@ func (m *Manager) guardDecode(spec *runSpec, release string) {
 	// would discard inter frames for the whole run, so decode these restarts
 	// in software. Indexed containers and other accelerators rely on the
 	// corruption and stall watchdog instead, so resumes keep hardware decode.
-	if spec.Accel.Name != AccelVAAPI {
-		return
-	}
 	switch NormalizeContainer(strings.ToLower(spec.Info.Container)) {
 	case "mpegts", "m2ts", "ts", "mpeg", "hevc", "h264", "hls":
 		spec.SoftwareDecode = true

@@ -56,9 +56,12 @@ func amdVAAPIMain10Unsafe(device string) bool {
 // amdVAAPIUHDHEVC describes the source load on the Radeon VCN decoder.
 // Use source dimensions even if the encoder only produces a small rendition.
 func amdVAAPIUHDHEVC(hw core.HWAccel, v *core.StreamInfo) bool {
-	return hw.Name == AccelVAAPI && v != nil && NormalizeCodec(v.Codec) == "hevc" &&
+	return hw.Name == AccelVAAPI && isUHDMain10HEVC(v) && GPUVendor(vaapiDevice(hw)) == "amd"
+}
+
+func isUHDMain10HEVC(v *core.StreamInfo) bool {
+	return v != nil && NormalizeCodec(v.Codec) == "hevc" &&
 		(v.Width >= 3840 || v.Height >= 2160) &&
 		(v.BitDepth > 8 || strings.EqualFold(v.Profile, "main 10") ||
-			strings.EqualFold(v.PixelFormat, "yuv420p10le") || strings.EqualFold(v.PixelFormat, "p010le")) &&
-		GPUVendor(vaapiDevice(hw)) == "amd"
+			strings.EqualFold(v.PixelFormat, "yuv420p10le") || strings.EqualFold(v.PixelFormat, "p010le"))
 }
