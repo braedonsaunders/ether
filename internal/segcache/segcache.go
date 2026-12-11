@@ -691,6 +691,63 @@ func (c *Cache) ReleaseBytes(releaseID string) int64 {
 	return 0
 }
 
+// ReleaseCacheState reports what the cache holds of a release: its cached
+// bytes, the played file's size recorded by RecordProvenance (0 = unknown) and
+// when the release was last played (zero = never). It is one lock and one map
+// lookup; the resolver derives its cache tiers from it, per decision.
+func (c *Cache) ReleaseCacheState(releaseID string) (bytes, size int64, lastPlayed time.Time) {
+	if c.shared != nil {
+		return c.shared.releaseCacheState(releaseID)
+	}
+	c.mu.Lock()
+	r := c.rels[releaseID]
+	if r != nil {
+		defer c.mu.Unlock()
+		return r.bytes, r.experience.Size, r.experience.LastPlayed
+	}
+	c.mu.Unlock()
+	if !c.indexed.Load() {
+		// The startup index runs in the background after a restart and can
+		// take minutes on a large cache; until it has reached this release,
+		// read its directory directly so a cached copy is not taken for an
+		// uncached one in the meantime.
+		return c.peekReleaseDisk(releaseID)
+	}
+	return 0, 0, time.Time{}
+}
+
+// peekReleaseDisk reports a release's cached bytes, recorded size and last
+// play straight from its directory, the way indexDisk would account them.
+func (c *Cache) peekReleaseDisk(releaseID string) (bytes, size int64, lastPlayed time.Time) {
+	if releaseID == "" || c.dataDir == "" {
+		return 0, 0, time.Time{}
+	}
+	dir := filepath.Join(c.dataDir, releaseDirRel(releaseID))
+	if stored, err := readReleaseMeta(dir); err != nil || stored != releaseID {
+		return 0, 0, time.Time{}
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return 0, 0, time.Time{}
+	}
+	for _, de := range entries {
+		if de.IsDir() {
+			continue
+		}
+		if _, ok := parseSegName(de.Name()); !ok {
+			continue
+		}
+		if info, err := de.Info(); err == nil && info.Mode().IsRegular() && info.Size() >= headerSize {
+			bytes += info.Size() - headerSize
+		}
+	}
+	var exp experience
+	if b, err := os.ReadFile(filepath.Join(dir, "experience.json")); err == nil {
+		_ = json.Unmarshal(b, &exp)
+	}
+	return bytes, exp.Size, exp.LastPlayed
+}
+
 // SetBudget changes the budget (<=0 = unlimited) and evicts immediately if
 // the cache is now over it.
 func (c *Cache) SetBudget(budget int64) {

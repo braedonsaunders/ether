@@ -486,6 +486,24 @@ func (s *sharedCache) releaseBytes(id string) int64 {
 	return n
 }
 
+func (s *sharedCache) releaseCacheState(id string) (int64, int64, time.Time) {
+	ctx, cancel := s.context()
+	defer cancel()
+	var bytes, size, played int64
+	err := s.db.QueryRowContext(ctx, `SELECT bytes,size,played FROM segcache_releases WHERE release_id=?`, id).Scan(&bytes, &size, &played)
+	if err != nil {
+		if !errors.Is(err, sql.ErrNoRows) {
+			s.log(err)
+		}
+		return 0, 0, time.Time{}
+	}
+	var at time.Time
+	if played > 0 {
+		at = time.Unix(played, 0)
+	}
+	return bytes, size, at
+}
+
 type sharedProvenance struct {
 	Source    string            `json:"source,omitempty"`
 	Indexer   string            `json:"indexer,omitempty"`
