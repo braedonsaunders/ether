@@ -974,4 +974,34 @@ describe("default rows that load slowly", () => {
       within(collectionsGroup).getByRole("button", { name: "Edge of Your Seat" }),
     ).toBeInTheDocument();
   });
+
+  it("preserves explicit Off (false) for tri-state Numbered and Trailer on focus look toggles", async () => {
+    await home(1);
+    const slot = screen.getByRole("region", { name: "#3: Hidden gems" });
+    fireEvent.click(within(slot).getByRole("button", { name: "Edit Hidden gems" }));
+    const drawer = await screen.findByRole("dialog", {}, WAIT);
+
+    const numbered = within(drawer).getByRole("radiogroup", { name: "Numbered" });
+    const trailer = within(drawer).getByRole("radiogroup", { name: "Trailer on focus" });
+
+    fireEvent.click(within(numbered).getByRole("radio", { name: "Off" }));
+    fireEvent.click(within(trailer).getByRole("radio", { name: "Off" }));
+
+    await waitFor(() => {
+      expect(within(numbered).getByRole("radio", { name: "Off" })).toBeChecked();
+      expect(within(trailer).getByRole("radio", { name: "Off" })).toBeChecked();
+    }, WAIT);
+
+    const edited = peekDraft("home")?.rows.find((r) => r.source.kind === "picked-by-ether");
+    expect(edited?.look.numbered).toBe(false);
+    expect(edited?.look.trailer).toBe(false);
+
+    // Switching back to source clears both back to undefined.
+    fireEvent.click(within(numbered).getByRole("radio", { name: "Like the source" }));
+    fireEvent.click(within(trailer).getByRole("radio", { name: "Follow the source" }));
+    await waitFor(() => {
+      expect(within(numbered).getByRole("radio", { name: "Like the source" })).toBeChecked();
+      expect(within(trailer).getByRole("radio", { name: "Follow the source" })).toBeChecked();
+    }, WAIT);
+  });
 });

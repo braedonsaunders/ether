@@ -69,6 +69,65 @@ type emittedHub struct {
 	bytes   int
 }
 
+type presentedHubRank struct {
+	ranked    bool
+	layoutVer uint64
+	expires   time.Time
+}
+
+func (s *Server) pageLayoutFreshness() uint64 {
+	if fn := s.getHost().PageFreshness; fn != nil {
+		return fn().Layout
+	}
+	return 0
+}
+
+func (s *Server) recordPresentedHubRanked(ctx context.Context, pr *Request, section int, id string, ranked bool) {
+	if id == "" {
+		return
+	}
+	key := s.emittedHubKey(ctx, pr, id, section)
+	if key == "" {
+		return
+	}
+	layoutVer := s.pageLayoutFreshness()
+	s.emittedHubMu.Lock()
+	defer s.emittedHubMu.Unlock()
+	if ctx.Err() != nil {
+		return
+	}
+	if entry, ok := s.emittedHubs[key]; ok {
+		entry.spec.RankedTop10 = ranked
+		s.emittedHubs[key] = entry
+	}
+	if s.hubRanked == nil || len(s.hubRanked) >= 2048 {
+		s.hubRanked = map[string]presentedHubRank{}
+	}
+	s.hubRanked[key] = presentedHubRank{
+		ranked:    ranked,
+		layoutVer: layoutVer,
+		expires:   s.now().Add(shelfRetention),
+	}
+}
+
+func (s *Server) presentedHubRanked(ctx context.Context, pr *Request, section int, id string) (bool, bool) {
+	if id == "" {
+		return false, false
+	}
+	key := s.emittedHubKey(ctx, pr, id, section)
+	if key == "" {
+		return false, false
+	}
+	layoutVer := s.pageLayoutFreshness()
+	s.emittedHubMu.Lock()
+	entry, ok := s.hubRanked[key]
+	s.emittedHubMu.Unlock()
+	if !ok || entry.layoutVer != layoutVer || !s.now().Before(entry.expires) {
+		return false, false
+	}
+	return entry.ranked, true
+}
+
 func (s *Server) emittedHubKey(ctx context.Context, pr *Request, id string, section int) string {
 	scope, _, ok := s.shelfScope(ctx, pr)
 	if !ok {
@@ -1294,6 +1353,9 @@ func (s *Server) handleHubItems(w http.ResponseWriter, r *http.Request) {
 			total = prepared.total
 			mc.Metadata = mh.Metadata
 			ranked = mh.RankedTop10
+			if override, ok := s.presentedHubRanked(ctx, pr, hc.section, id); ok {
+				ranked = override
+			}
 		}
 	}
 	start, _ := pr.window(total)

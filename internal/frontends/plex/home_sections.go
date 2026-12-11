@@ -421,7 +421,9 @@ func (s *Server) buildSectionHubs(r *http.Request, sec Section, promotedOnly boo
 				served[newID] = h
 				rem := h
 				rem.ID = newID
+				rem.RankedTop10 = mc.Hub[i].RankedTop10
 				s.rememberHub(ctx, pr, hubSpec{Hub: rem}, hc)
+				s.recordPresentedHubRanked(ctx, pr, sec.ID, newID, mc.Hub[i].RankedTop10)
 				if strings.HasPrefix(mc.Hub[i].Key, "/hubs/items/") {
 					_, query, _ := strings.Cut(mc.Hub[i].Key, "?")
 					if shelfToken(query) == "" {
@@ -998,6 +1000,9 @@ func (s *Server) buildScopedHomeHubs(r *http.Request, promotedOnly bool) homeBui
 				if mh.Type != "collection" || composed && len(mh.Directory) == 0 {
 					mh.HubIdentifier = libraryHubID(oldID, sec)
 				}
+				if !composed {
+					s.recordPresentedHubRanked(ctx, pr, sec.ID, mh.HubIdentifier, mh.RankedTop10)
+				}
 				if composed {
 					layoutIDs[mh.HubIdentifier] = oldID
 				}
@@ -1270,6 +1275,9 @@ func (s *Server) arrangeScopedHomeRows(ctx context.Context, pr *Request, rows []
 		}
 		if excludeContinue && (row.HubIdentifier == "home.continue" || row.HubIdentifier == "home.ondeck") {
 			continue
+		}
+		if sec.ID != 0 {
+			s.recordPresentedHubRanked(ctx, pr, sec.ID, row.HubIdentifier, row.RankedTop10)
 		}
 		out = append(out, scopedHomeStyle(row))
 	}
