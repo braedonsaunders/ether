@@ -349,7 +349,7 @@ func libraryQuery(r *http.Request, view frontend.View, library object) (frontend
 			continue
 		}
 		switch name {
-		case "cursor", "limit", "sort", "direction", "kind", "genre", "year", "played", "favorite", "collectionId", "query", "tab", "level":
+		case "cursor", "limit", "sort", "direction", "kind", "genre", "year", "played", "favorite", "collectionId", "query", "tab", "level", "from":
 		default:
 			return q, "", "", 400
 		}
@@ -547,6 +547,16 @@ func libraryQuery(r *http.Request, view frontend.View, library object) (frontend
 			}
 		}
 	}
+	if values.Has("from") {
+		// Only a whole title-ascending listing starts at a bucket, and only
+		// from indexes: a filter could leave the read walking the library.
+		bound, ok := jumpBucketStart(values.Get("from"))
+		if !ok || isPlugin || q.Sort != frontend.SortTitle || q.Desc || q.Level != "" || q.CollectionKey != 0 || !unfilteredListing(values, q) {
+			return q, sort, direction, 400
+		}
+		q.Filter.NameStartsWithOrGreater = bound
+		q.IndexedOnly = true
+	}
 	return q, sort, direction, 0
 }
 
@@ -554,6 +564,34 @@ func libraryQuery(r *http.Request, view frontend.View, library object) (frontend
 // order: '#' sorts before "a", '~' from "{" (past "z"), the catalogue's
 // firstCharacter buckets.
 const jumpBuckets = "#ABCDEFGHIJKLMNOPQRSTUVWXYZ~"
+
+// unfilteredListing reports whether a listing request carries no search,
+// filter or tab filter.
+func unfilteredListing(values url.Values, q frontend.ItemQuery) bool {
+	for name := range values {
+		switch name {
+		case "cursor", "limit", "sort", "direction", "tab", "from":
+		default:
+			return false
+		}
+	}
+	return q.Filter.TabRules == nil && q.Filter.TabFallback == ""
+}
+
+// jumpBucketStart is the sort-title bound a listing starts at for a jump
+// bucket key: '#' is the start of the list, a letter its lower case and
+// '~' the first sort title past "z".
+func jumpBucketStart(key string) (string, bool) {
+	switch {
+	case key == "#":
+		return "", true
+	case key == "~":
+		return "{", true
+	case len(key) == 1 && key[0] >= 'A' && key[0] <= 'Z':
+		return strings.ToLower(key), true
+	}
+	return "", false
+}
 
 func markLandscapeTitles(ts []frontend.Title, view frontend.View) {
 	if view.Card == "" {
@@ -649,7 +687,27 @@ func (i *instance) libraryItems(w http.ResponseWriter, r *http.Request) {
 		fail(w, err, r)
 		return
 	}
-	c, err := i.readLiveCursor(r, scope, hashJSON([]any{"library-items", id, r.URL.Query().Get("tab"), q, q.Filter.TabRules, q.Filter.TabFallback}))
+	cursorQuery := []any{"library-items", id, r.URL.Query().Get("tab"), q, q.Filter.TabRules, q.Filter.TabFallback}
+	from, startsAtBucket := r.URL.Query()["from"]
+	if startsAtBucket {
+		// A listing starts at a bucket exactly where the jump index counts:
+		// elsewhere its total would count the library's members.
+		counter, ok := i.host.Experience.(frontend.LibraryJumpCounter)
+		if ok {
+			ok, err = counter.LibraryJumpScope(r.Context(), v, id)
+			if err != nil {
+				fail(w, err, r)
+				return
+			}
+		}
+		if !ok {
+			problem(w, 400, "request", "unsupported_library_query")
+			return
+		}
+		// '#' sets no bound, so the key itself binds the cursor.
+		cursorQuery = append(cursorQuery, from)
+	}
+	c, err := i.readLiveCursor(r, scope, hashJSON(cursorQuery))
 	if err != nil {
 		fail(w, err, r)
 		return
@@ -664,6 +722,11 @@ func (i *instance) libraryItems(w http.ResponseWriter, r *http.Request) {
 		q.After, q.Offset = c.PersonalAfter, 0
 	}
 	page, err := i.host.Experience.LibraryItems(r.Context(), v, requestDevice(r), id, q)
+	if startsAtBucket && errors.Is(err, frontend.ErrNotAvailable) {
+		// A bucket start is read from indexes or not at all.
+		problem(w, 400, "request", "unsupported_library_query")
+		return
+	}
 	if err != nil {
 		fail(w, err, r)
 		return
@@ -705,6 +768,10 @@ func (i *instance) libraryItems(w http.ResponseWriter, r *http.Request) {
 			nextQuery.Limit = 1
 			nextQuery.CheapTotal = false
 			more, e := i.host.Experience.LibraryItems(r.Context(), v, requestDevice(r), id, nextQuery)
+			if startsAtBucket && errors.Is(e, frontend.ErrNotAvailable) {
+				problem(w, 400, "request", "unsupported_library_query")
+				return
+			}
 			if e != nil {
 				fail(w, e, r)
 				return
@@ -712,6 +779,10 @@ func (i *instance) libraryItems(w http.ResponseWriter, r *http.Request) {
 			// The one-item lookahead never reports a fill: the first page already
 			// waited for it, and a flag here would make the client reload the list.
 			hasMore = len(more.Items) > 0
+		}
+		if startsAtBucket && c.Offset+len(page.Items) > 10000 {
+			// The next page would pass the paging limit.
+			hasMore = false
 		}
 		if hasMore {
 			if personal {

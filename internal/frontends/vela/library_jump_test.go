@@ -281,6 +281,10 @@ func TestVelaLibraryJumpIndexRestricted(t *testing.T) {
 			if status, out := f.get(t, "/vela/v0/libraries/1/items?sort=title"); status != http.StatusOK {
 				t.Fatalf("items = %d %v", status, out)
 			}
+			// The listing starts at a bucket only where the index counts.
+			if status, out := f.get(t, "/vela/v0/libraries/1/items?sort=title&from=B"); status != http.StatusBadRequest || problemCode(out) != "unsupported_library_query" {
+				t.Fatalf("from = %d %v, want 400", status, out)
+			}
 		})
 	}
 	t.Run("rating-limited viewer on any library", func(t *testing.T) {
@@ -336,7 +340,60 @@ func TestVelaLibraryJumpIndexEmptyWhenNotCatalogueOrder(t *testing.T) {
 			t.Fatalf("library %s jump = %d %v, want no buckets", id, status, out)
 		}
 	}
-	if status, out := f.get(t, "/vela/v0/libraries/38/items?sort=title&from=B"); status != http.StatusBadRequest || problemCode(out) != "unsupported_library_query" {
-		t.Fatalf("from on a plugin library = %d %v, want 400", status, out)
+	for _, id := range []string{"38", "1"} {
+		if status, out := f.get(t, "/vela/v0/libraries/"+id+"/items?sort=title&from=B"); status != http.StatusBadRequest || problemCode(out) != "unsupported_library_query" {
+			t.Fatalf("from on library %s = %d %v, want 400", id, status, out)
+		}
+	}
+}
+
+// scopedJumpExperience counts only library "1"; the others stand for
+// collection and owned libraries, which the tally does not count.
+type scopedJumpExperience struct{ frontendtest.Experience }
+
+func (scopedJumpExperience) LibraryJumpCounts(_ context.Context, _ *frontend.Viewer, id string) ([]core.FacetValue, bool, error) {
+	if id != "1" {
+		return nil, false, nil
+	}
+	return []core.FacetValue{{Key: "B", Count: 1}}, true, nil
+}
+
+func (scopedJumpExperience) LibraryJumpScope(_ context.Context, _ *frontend.Viewer, id string) (bool, error) {
+	return id == "1", nil
+}
+
+// The jump index and from agree: where one answers no buckets, the other
+// refuses, before any listing read.
+func TestVelaLibraryJumpScopeSharedWithFrom(t *testing.T) {
+	views := []frontend.View{
+		{ID: "1", Name: "Movies", Type: frontend.TypeMovie},
+		{ID: "26", Name: "Franchise", Type: frontend.TypeMovie},
+		{ID: "23", Name: "Radarr", Type: frontend.TypeMovie},
+	}
+	reads := map[string]int{}
+	exp := scopedJumpExperience{frontendtest.Experience{
+		ViewsFunc: func(context.Context, *frontend.Viewer) ([]frontend.View, error) { return views, nil },
+		LibraryItemsFunc: func(_ context.Context, _ *frontend.Viewer, _ frontend.Device, id string, _ frontend.ItemQuery) (frontend.Page, error) {
+			reads[id]++
+			return frontend.Page{}, nil
+		},
+	}}
+	f := mountJumpFixture(t, jumpIdentity{viewer: core.User{ID: 1, Username: "viewer", IsOwner: true}}, exp)
+	for _, id := range []string{"26", "23"} {
+		if status, out := f.get(t, "/vela/v0/libraries/"+id+"/jump"); status != http.StatusOK || len(out["buckets"].([]any)) != 0 {
+			t.Fatalf("library %s jump = %d %v, want no buckets", id, status, out)
+		}
+		if status, out := f.get(t, "/vela/v0/libraries/"+id+"/items?sort=title&from=B"); status != http.StatusBadRequest || problemCode(out) != "unsupported_library_query" {
+			t.Fatalf("library %s from = %d %v, want 400", id, status, out)
+		}
+		if reads[id] != 0 {
+			t.Fatalf("library %s listing read before from was refused", id)
+		}
+	}
+	if status, out := f.get(t, "/vela/v0/libraries/1/jump"); status != http.StatusOK || len(out["buckets"].([]any)) != 1 {
+		t.Fatalf("counted library jump = %d %v", status, out)
+	}
+	if status, out := f.get(t, "/vela/v0/libraries/1/items?sort=title&from=B"); status != http.StatusOK || reads["1"] == 0 {
+		t.Fatalf("counted library from = %d %v after %d reads", status, out, reads["1"])
 	}
 }
