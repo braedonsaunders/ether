@@ -19,6 +19,7 @@ import {
   controlFresh,
   clusterNodeHealth,
 } from "../pages/settings/Cluster";
+import { streamNodeName } from "../pages/activity/cluster";
 import { calls, renderApp } from "./harness";
 
 const WAIT = { timeout: 4000 };
@@ -331,6 +332,18 @@ describe("cluster helpers", () => {
     nodes: [],
   };
 
+  it("names a stream's node only in a cluster, defaulting to this node", () => {
+    const status: ClusterStatus = {
+      ...base,
+      nodes: [base.self, { ...base.self, id: "b", name: "attic", leader: false }],
+    };
+    expect(streamNodeName({ node: "b" }, status)).toBe("attic");
+    expect(streamNodeName({}, status)).toBe("a");
+    expect(streamNodeName({ node: "gone" }, status)).toBe("Previous node");
+    expect(streamNodeName({ node: "b" }, { ...status, mode: "solo" })).toBeUndefined();
+    expect(streamNodeName({ node: "b" }, null)).toBeUndefined();
+  });
+
   it("binds runtime only to the captured local boot and ages it independently of heartbeat", () => {
     const self = { ...base.self, incarnation: "boot-a" };
     const runtime = {
@@ -484,6 +497,38 @@ describe("cluster helpers", () => {
 });
 
 describe("Cluster details elsewhere", () => {
+  it("names this node on an Overview stream it serves, beside the stream's other badges", async () => {
+    renderApp("/", { cluster: true });
+    const sam = (await screen.findByText(/Sam Rivera · Living Room/, {}, WAIT)).closest("li")!;
+    const node = await within(sam).findByTitle("Node", {}, WAIT);
+    expect(node).toHaveTextContent("den");
+    // In the same badge row as the playback decision and source.
+    expect(node.parentElement).toContainElement(
+      within(sam).getByText(/^(Transcoding|Direct stream|Direct play)$/),
+    );
+  });
+
+  it("names the peer node on an Overview stream another node serves", async () => {
+    renderApp("/", { cluster: true }, (fake) => {
+      const fetch = fake.fetch;
+      fake.fetch = async (...args) => {
+        const response = await fetch(...args);
+        if (!String(args[0]).endsWith("/status/sessions")) return response;
+        const body = (await response.json()) as { value: Record<string, unknown>[] };
+        for (const s of body.value) s.node = "n-attic";
+        return new Response(JSON.stringify(body));
+      };
+    });
+    const sam = (await screen.findByText(/Sam Rivera · Living Room/, {}, WAIT)).closest("li")!;
+    expect(await within(sam).findByTitle("Node", {}, WAIT)).toHaveTextContent("attic");
+  });
+
+  it("shows no node badge on Overview for a standalone server", async () => {
+    renderApp("/");
+    const sam = (await screen.findByText(/Sam Rivera · Living Room/, {}, WAIT)).closest("li")!;
+    expect(within(sam).queryByTitle("Node")).toBeNull();
+  });
+
   it("edits the local weight from the cluster node drawer", async () => {
     const { fake } = renderApp("/cluster?tab=nodes", { cluster: true });
     fireEvent.click(await screen.findByRole("button", { name: "Manage this node" }, WAIT));

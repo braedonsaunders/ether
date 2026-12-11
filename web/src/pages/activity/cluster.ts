@@ -2,6 +2,20 @@ import { t } from "../../i18n";
 import { normalizeSessions, type NowPlaying } from "../../lib/health";
 import type { ClusterConsole, ClusterStatus } from "../../lib/types";
 
+/**
+ * The name of the cluster node a stream plays from, or undefined on a
+ * standalone server. A stream without a node is this server's own.
+ */
+export function streamNodeName(
+  s: Pick<NowPlaying, "node">,
+  status: ClusterStatus | null | undefined,
+): string | undefined {
+  if (status?.mode !== "postgres") return undefined;
+  const id = s.node || status.self?.id;
+  if (!id) return undefined;
+  return status.nodes?.find((n) => n.id === id)?.name || t("Previous node");
+}
+
 /** Join durable assignments to the existing cluster-wide observations by exact ID. */
 export function clusterActivity(
   streams: NowPlaying[],
