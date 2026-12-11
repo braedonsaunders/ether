@@ -407,7 +407,10 @@ func openSQLiteWithLog(ctx context.Context, path string, log *slog.Logger, files
 		return nil, err
 	}
 	if path != ":memory:" {
-		finishPreMigrate(path)
+		if err := verifyPreMigrate(ctx, db, path); err != nil {
+			db.Close()
+			return nil, err
+		}
 		warnSchemaAhead(ctx, db, log, path+PreMigrateSuffix)
 		// Finish the transition from the old numbered snapshot format.
 		// Retiring the current recovery snapshot by age is scheduled upkeep.
