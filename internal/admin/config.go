@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/config"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/clientnet"
 	"github.com/braedonsaunders/ether/internal/playback"
 	"github.com/braedonsaunders/ether/internal/tmdb"
 	"github.com/braedonsaunders/ether/internal/tvdb"
@@ -103,6 +104,21 @@ func (h *Handler) saveConfig(prepare func(config.Config) (config.Config, []Field
 		}
 		if len(errs) > 0 {
 			return errConfigValidation
+		}
+		// Preserve unrelated stored settings. Normalize a submitted URL only
+		// after validation has accepted the Home networks edit.
+		if !slices.Equal(next.Server.HomeNetworks, prev.Server.HomeNetworks) {
+			next.Server.HomeNetworks = slices.Clone(next.Server.HomeNetworks)
+			for i, raw := range next.Server.HomeNetworks {
+				if strings.Contains(raw, "://") {
+					host, err := clientnet.NormalizeHomeEntry(raw)
+					if err != nil {
+						errs = []FieldError{{Field: "server.homeNetworks", Message: err.Error()}}
+						return errConfigValidation
+					}
+					next.Server.HomeNetworks[i] = host
+				}
+			}
 		}
 		rollPosters := bumpPosters(next, prev)
 		keepMachine, keepClient := c.Server.MachineIdentifier, c.Plex.ClientIdentifier
