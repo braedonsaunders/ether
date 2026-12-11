@@ -63,6 +63,7 @@ type Settings struct {
 	PlexFriendsRSSStatus *RSSFeedStatus     `json:"plexFriendsRssStatus,omitempty"`
 	PlexOwnerRSSStatus   *RSSFeedStatus     `json:"plexOwnerRssStatus,omitempty"`
 	Trakt                bool               `json:"trakt"`
+	MDBList              *bool              `json:"mdblist,omitempty"`
 	Notify               bool               `json:"notify"`
 	Prewarm              bool               `json:"prewarm"`
 	CheckHours           int                `json:"checkHours"`
@@ -72,6 +73,10 @@ type Settings struct {
 	SpeechToText         bool               `json:"speechToText"`
 	OverviewTranslate    bool               `json:"overviewTranslate"`
 }
+
+// MDBListEnabled reports whether MDBList watchlists are enabled (default true
+// for existing settings rows that predate the field).
+func (v Settings) MDBListEnabled() bool { return v.MDBList == nil || *v.MDBList }
 
 // RowScope describes one library partition of a configured Watchlist row.
 type RowScope struct {
@@ -96,6 +101,7 @@ type Options struct {
 	Resolver         core.Resolver
 	Engine           core.Engine
 	Trakt            Source
+	MDBList          Source
 	Tokens           func(context.Context, int64) (string, error)
 	Users            func(context.Context) ([]core.User, error)
 	Allowed          func(*core.User, *core.Title) bool
@@ -337,6 +343,10 @@ func (s *Service) Settings(ctx context.Context) (Settings, error) {
 	}
 	if v.PlexOwnerRSSURL != "" {
 		v.PlexOwnerRSSURL = Redacted
+	}
+	if v.MDBList == nil {
+		enabled := true
+		v.MDBList = &enabled
 	}
 	return v, nil
 }
@@ -737,6 +747,16 @@ func (s *Service) syncViewer(ctx context.Context, u *core.User, result *SyncResu
 			e = nil
 		} else if e == nil {
 			e = s.replace(ctx, u, "trakt", ts)
+		}
+		errs = append(errs, e)
+	}
+	if cfg.MDBListEnabled() && s.o.MDBList != nil {
+		ts, e := s.o.MDBList.Watchlist(ctx, u.ID, 1000)
+		var unlinked interface{ NotConnected() bool }
+		if errors.As(e, &unlinked) && unlinked.NotConnected() {
+			e = nil
+		} else if e == nil {
+			e = s.replace(ctx, u, "mdblist", ts)
 		}
 		errs = append(errs, e)
 	}

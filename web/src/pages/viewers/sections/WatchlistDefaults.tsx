@@ -39,6 +39,7 @@ export type DiscoverySettings = {
   plexFriendsRssStatus?: RSSFeedStatus;
   plexOwnerRssStatus?: RSSFeedStatus;
   trakt: boolean;
+  mdblist?: boolean;
   notify: boolean;
   prewarm: boolean;
   checkHours: number;
@@ -96,6 +97,11 @@ const SOURCES = localized(
         key: "trakt",
         label: t("Trakt watchlists"),
         hint: t("Anyone who has connected Trakt, including friends."),
+      },
+      {
+        key: "mdblist",
+        label: t("MDBList watchlists"),
+        hint: t("Anyone who has connected MDBList, or the owner's MDBList API key."),
       },
     ] as const,
 );
@@ -399,7 +405,7 @@ export function WatchlistAlerts() {
               <Switch
                 id={`watchlist-${o.key}`}
                 aria-label={o.label}
-                checked={draft[o.key]}
+                checked={draft[o.key] ?? true}
                 disabled={!draft.enabled}
                 onChange={(e) => s.setDraft({ ...draft, [o.key]: e.currentTarget.checked })}
               />
