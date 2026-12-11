@@ -527,6 +527,10 @@ type Resolution struct {
 	PreferenceUsed string `json:"-"`
 	// ValidationFallback is the last unverified candidate after bounded validation.
 	ValidationFallback bool `json:"-"`
+	// CacheTier is the cache tier the decision gave the chosen copy: 2 =
+	// complete in the segment cache, 1 = the last-played copy, partly cached,
+	// 0 = neither.
+	CacheTier int `json:"-"`
 }
 
 // MatchesVersion compares concrete picks and resolver-validated logical slots.
@@ -807,4 +811,13 @@ func normalizedReleaseIdentity(name string) string {
 		}
 	}
 	return b.String()
+}
+
+// CacheComplete reports whether a release's cached bytes cover its played
+// file completely: at least the file's size (segment headers add ~0.02 %) and
+// no more than 1 % over it. More than that means the release's cache also
+// holds other files under the same id (a music album, a pack), so the bytes
+// cannot prove this file is all there; such a copy is treated as partial.
+func CacheComplete(bytes, size int64) bool {
+	return size > 0 && bytes >= size && bytes-size <= size/100
 }

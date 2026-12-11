@@ -70,7 +70,7 @@ func compareCandidates(a, b candidate) bool {
 	if a.audioEvidence != b.audioEvidence {
 		return a.audioEvidence > b.audioEvidence
 	}
-	if a.trackPreference != b.trackPreference {
+	if a.trackPreference != b.trackPreference && !cacheCrossesTrack(a, b) {
 		return a.trackPreference > b.trackPreference
 	}
 	// Soft profile preferences precede the ordinary quality comparer.
@@ -93,6 +93,11 @@ func compareCandidates(a, b candidate) bool {
 	}
 	if a.langOK != b.langOK {
 		return a.langOK
+	}
+	// Inside those gates a copy more of which is already in the local cache
+	// precedes every other preference (bandwidth, quality, score, source).
+	if a.cacheTier != b.cacheTier {
+		return a.cacheTier > b.cacheTier
 	}
 	if a.bandwidth != b.bandwidth {
 		return a.bandwidth > b.bandwidth
@@ -369,10 +374,12 @@ func preferredSource(mode string) string {
 // delivery promotions, keeping identity and required-audio checks first.
 func prioritizeOwnerTracks(cands []candidate) {
 	if len(cands) < 2 || !slices.ContainsFunc(cands[1:], func(c candidate) bool {
-		return c.localFirst != cands[0].localFirst || c.trackPreference != cands[0].trackPreference
+		return c.localFirst != cands[0].localFirst || c.trackPreference != cands[0].trackPreference || c.cacheTier != cands[0].cacheTier
 	}) {
 		return
 	}
+	// With no cached copy in the list the order is exactly what it was before.
+	tiered := slices.ContainsFunc(cands, func(c candidate) bool { return c.cacheTier > 0 })
 	slices.SortStableFunc(cands, func(a, b candidate) int {
 		if a.identityWeak != b.identityWeak {
 			if a.identityWeak {
@@ -392,8 +399,50 @@ func prioritizeOwnerTracks(cands []candidate) {
 			}
 			return -1
 		}
-		return cmp.Compare(b.trackPreference, a.trackPreference)
+		if a.trackPreference != b.trackPreference && !cacheCrossesTrack(a, b) {
+			return cmp.Compare(b.trackPreference, a.trackPreference)
+		}
+		if !tiered {
+			return 0
+		}
+		// Cache tier only reorders copies the profile accepts equally: the
+		// remaining compareCandidates gates come first, in their order.
+		if a.audioEvidence != b.audioEvidence {
+			return cmp.Compare(b.audioEvidence, a.audioEvidence)
+		}
+		if a.belowScore != b.belowScore {
+			if a.belowScore {
+				return 1
+			}
+			return -1
+		}
+		if a.belowScore && a.counted != b.counted {
+			return cmp.Compare(b.counted, a.counted)
+		}
+		if a.fallback && b.fallback && a.keys.height != b.keys.height {
+			return cmp.Compare(b.keys.height, a.keys.height)
+		}
+		if a.policy.Fallback != b.policy.Fallback {
+			return cmp.Compare(a.policy.Fallback, b.policy.Fallback)
+		}
+		if a.langOK != b.langOK {
+			if a.langOK {
+				return -1
+			}
+			return 1
+		}
+		return cmp.Compare(b.cacheTier, a.cacheTier)
 	})
+}
+
+// cacheCrossesTrack reports when the cache tier, not the track preference,
+// orders two copies: both carry acceptable wanted audio (trackPreference > 0,
+// e.g. original audio confirmed by a probe vs assumed from an untagged name)
+// and their cache tiers differ. A copy known to lack the wanted audio
+// (trackPreference 0) is never lifted over one that has it. With an empty
+// cache every tier is 0 and this is always false.
+func cacheCrossesTrack(a, b candidate) bool {
+	return a.cacheTier != b.cacheTier && a.trackPreference > 0 && b.trackPreference > 0
 }
 
 func samePreferenceTier(a, b candidate) bool {
@@ -406,14 +455,17 @@ func weakerPlaybackPreference(played, lead candidate) bool {
 	if lead.localFirst && !played.localFirst {
 		return true
 	}
-	if played.trackPreference != lead.trackPreference {
+	if played.trackPreference != lead.trackPreference && !cacheCrossesTrack(played, lead) {
 		return played.trackPreference < lead.trackPreference
+	}
+	if played.cacheTier != lead.cacheTier {
+		return played.cacheTier < lead.cacheTier
 	}
 	return played.keys.position == lead.keys.position && sameProfilePreferenceTier(played, lead) &&
 		lead.subtitlePriority && !played.subtitlePriority
 }
 
 func sameProfilePreferenceTier(a, b candidate) bool {
-	return a.audioEvidence == b.audioEvidence && a.seasonEvidence == b.seasonEvidence && a.rangeFit == b.rangeFit && a.videoPenalty == b.videoPenalty && a.audioPenalty == b.audioPenalty && a.trackPreference == b.trackPreference && a.audioUnverified == b.audioUnverified && a.localFirst == b.localFirst && a.belowScore == b.belowScore && a.fallback == b.fallback &&
+	return a.audioEvidence == b.audioEvidence && a.seasonEvidence == b.seasonEvidence && a.rangeFit == b.rangeFit && a.videoPenalty == b.videoPenalty && a.audioPenalty == b.audioPenalty && a.trackPreference == b.trackPreference && a.cacheTier == b.cacheTier && a.audioUnverified == b.audioUnverified && a.localFirst == b.localFirst && a.belowScore == b.belowScore && a.fallback == b.fallback &&
 		(!a.belowScore || a.counted == b.counted) && (!a.fallback || a.keys.height == b.keys.height)
 }

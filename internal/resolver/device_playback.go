@@ -246,7 +246,7 @@ func rankDevicePlayback(cands []candidate, mode, preferred string, menu bool, tr
 }
 
 func sameDevicePreferenceBand(a, b candidate, only bool) bool {
-	return a.localFirst == b.localFirst && a.identityWeak == b.identityWeak && a.audioUnverified == b.audioUnverified && a.audioEvidence == b.audioEvidence && a.trackPreference == b.trackPreference &&
+	return a.localFirst == b.localFirst && a.identityWeak == b.identityWeak && a.audioUnverified == b.audioUnverified && a.audioEvidence == b.audioEvidence && a.trackPreference == b.trackPreference && a.cacheTier == b.cacheTier &&
 		(only || a.policy.Fallback == b.policy.Fallback && a.langOK == b.langOK && a.bandwidth == b.bandwidth)
 }
 
@@ -349,7 +349,7 @@ func (s *Service) preferReadyVelaVideoCopy(ctx context.Context, req core.Resolve
 		if c.knownVideoCopy() && c.rel.Info.Edition == lead.rel.Info.Edition && c.bandwidth >= lead.bandwidth &&
 			(c.rel.Info.Height >= 720 || c.rel.Info.Height == lead.rel.Info.Height) &&
 			(videoOff || c.rel.Info.Height >= lead.rel.Info.Height) &&
-			sameDevicePreferenceBand(c, lead, true) && c.policy.Fallback <= lead.policy.Fallback &&
+			sameDevicePreferenceBand(c, lead, true) && c.cacheTier >= lead.cacheTier && c.policy.Fallback <= lead.policy.Fallback &&
 			(!lead.localFirst || c.localFirst) && (!lead.subtitlePriority || c.subtitlePriority) &&
 			c.keys.sourceBand <= lead.keys.sourceBand &&
 			(!lead.langOK || c.langOK) && !c.identityConflict && !c.belowScore && !c.fallback && !c.starved &&

@@ -612,6 +612,73 @@ func (s *Service) SetLocalCacheLookup(fn func(releaseID string) bool) {
 	s.cfgMu.Unlock()
 }
 
+// SetLocalCacheState attaches the O(1) probe behind the cache tiers: what the
+// local segment cache holds of a release (bytes cached, size of the played
+// file or 0 if unknown, when it was last played or zero).
+func (s *Service) SetLocalCacheState(fn func(releaseID string) (bytes, size int64, lastPlayed time.Time)) {
+	s.cfgMu.Lock()
+	s.localCacheState = fn
+	s.cfgMu.Unlock()
+}
+
+// assignCacheTiers sets candidate.cacheTier in one pass over the built list:
+// 2 = the played file is completely cached (core.CacheComplete); 1 = of the
+// copies with some bytes cached and not complete that pass the gates (not
+// below the floor or score, no policy fallback, language ok, audio verified,
+// identity sure), the single one played most recently (a tie or a zero time
+// gives none); 0 otherwise. A copy gets a tier only if its graded height equals
+// the tallest graded height among the copies that pass those gates, so a
+// cached copy never beats an acceptable taller one; with no such copy the
+// heights are not compared. It is called once per decision over the whole
+// candidate list (orderCandidates), so batches cannot each get a tier 1.
+// Torrent (debrid) releases, season packs and Usenet range packs stay 0: their
+// cache key is the release ID shared by every file in it, so cached bytes
+// cannot prove one file is there.
+func (s *Service) assignCacheTiers(cands []candidate) {
+	s.cfgMu.RLock()
+	fn := s.localCacheState
+	s.cfgMu.RUnlock()
+	if fn == nil {
+		return
+	}
+	top := -1
+	for i := range cands {
+		c := &cands[i]
+		if !c.belowScore && !c.fallback && c.policy.Fallback == 0 && c.langOK && !c.audioUnverified && !c.identityWeak && c.keys.height > top {
+			top = c.keys.height
+		}
+	}
+	newest, ties := -1, false
+	var newestAt time.Time
+	for i := range cands {
+		c := &cands[i]
+		c.cacheTier = 0
+		if c.keys.height < top {
+			continue
+		}
+		// A Usenet episode pack (season pack or a range such as S01E59-E70) is one
+		// release for several episodes: cached bytes of the one file played from
+		// it prove nothing about this episode (core.Release.UsenetEpisodePack).
+		if c.keys.pack || c.rel.UsenetEpisodePack() || c.rel.ID == "" || c.rel.Protocol != core.ProtocolUsenet {
+			continue
+		}
+		bytes, size, played := fn(c.rel.ID)
+		switch {
+		case bytes <= 0:
+		case core.CacheComplete(bytes, size):
+			c.cacheTier = 2
+		case played.IsZero() || c.belowScore || c.fallback || c.policy.Fallback > 0 || !c.langOK || c.audioUnverified || c.identityWeak:
+		case newest < 0 || played.After(newestAt):
+			newest, newestAt, ties = i, played, false
+		case played.Equal(newestAt):
+			ties = true
+		}
+	}
+	if newest >= 0 && !ties {
+		cands[newest].cacheTier = 1
+	}
+}
+
 // VersionSourceUnavailable checks only recorded failures and rejections.
 func (s *Service) VersionSourceUnavailable(titleKey core.RatingKey, rel core.Release) bool {
 	if pin, ok := s.PinFor(titleKey); ok && pin.Release.ID == rel.ID {

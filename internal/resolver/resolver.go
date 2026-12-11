@@ -370,6 +370,7 @@ type Service struct {
 	remoteMaxBitrateKbps int
 	probedMedia          func(core.Release) (core.MediaInfo, bool)
 	localCacheHas        func(releaseID string) bool
+	localCacheState      func(releaseID string) (int64, int64, time.Time) // SetLocalCacheState
 	scorer               *FormatScorer
 	indexerPriority      map[string]int  // indexer id → Priority (lower ranks first)
 	indexerAddonOrder    map[string]bool // indexer id → keep Stremio add-on's own result order
@@ -3683,6 +3684,9 @@ func (s *Service) rankPass(ctx context.Context, env rankEnv, req core.ResolveReq
 }
 
 func (s *Service) orderCandidates(cands []candidate, title *core.Title, trace *Trace) []candidate {
+	// Tier 1 is relative to the whole list, so it is decided here, once, over
+	// every candidate (search_prepare merges batches before it calls this).
+	s.assignCacheTiers(cands)
 	// Rank strict matches separately from closest matches. Keep unverified
 	// audio behind confirmed audio among fetched releases. A preferred local
 	// file can still be checked first when its audio is unknown.

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/logredact"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
 	"github.com/braedonsaunders/ether/internal/releasepolicy"
 )
@@ -23,6 +24,7 @@ type candidate struct {
 	knownCachedHint    bool     // caller already knows this torrent candidate is cached on debrid
 	seasonEvidence     bool     // release names the requested season or episode of a named season
 	identityWeak       bool     // shared title without evidence identifying this show
+	cacheTier          int      // local segment cache: 2 complete, 1 last played and partly cached, 0 otherwise (assignCacheTiers)
 	localFirst         bool     // a granted local file the owner plays before any fetched release
 	audioUnverified    bool     // required audio language is unverified in the release name (probe required)
 	unverifiedLangs    []string // required audio languages awaiting probe verification
@@ -138,6 +140,7 @@ func (s *Service) resolution(key core.RatingKey, cands []candidate, winner int, 
 		chosen = append(chosen, c)
 		return false
 	})
+	s.logCachedCopyChoice(cands, winner)
 	wct := &tr.Candidates[cands[winner].trace]
 	res.HealthVerified = wct.HealthChecked && wct.Healthy && !tr.Unverified
 	if tr.preferredRelease != cands[winner].rel.ID && winner > 0 && !wct.Pinned {
@@ -255,7 +258,7 @@ func preScoreWinnerReason(cands []candidate, winner int, tr *Trace) string {
 // resolutionSkipping is resolution with the caller deciding which
 // candidates cannot serve as failover alternates.
 func (s *Service) resolutionSkipping(key core.RatingKey, cands []candidate, winner int, nzb []byte, preferEdition bool, skip func(candidate) bool) *core.Resolution {
-	res := &core.Resolution{Title: key, Release: cands[winner].rel, NZB: nzb, ResolvedAt: s.now(), AutoSelectionReason: cands[winner].autoReason}
+	res := &core.Resolution{Title: key, Release: cands[winner].rel, NZB: nzb, ResolvedAt: s.now(), AutoSelectionReason: cands[winner].autoReason, CacheTier: cands[winner].cacheTier}
 	if cands[winner].keys.addonOrder > 0 {
 		// Failover for an add-on-ordered source follows the ranked order
 		// directly instead of regrouping by edition or cache status.
@@ -602,4 +605,25 @@ func qualityFallbackReason(rel core.Release, tr *Trace) string {
 		return fmt.Sprintf("Played in %s: no acceptable %dp or better release was found.", label, tr.Limits.ProfileMinHeight)
 	}
 	return fmt.Sprintf("Played in %s: none of this profile's allowed qualities were found.", label)
+}
+
+// logCachedCopyChoice logs the cache tier of the chosen copy and, when the tier
+// is why it won, the copy a score-only ranking would have chosen instead: the
+// best-scoring candidate with a lower tier that outscores the winner.
+func (s *Service) logCachedCopyChoice(cands []candidate, winner int) {
+	w := cands[winner]
+	if w.cacheTier <= 0 {
+		return
+	}
+	over := -1
+	for i, c := range cands {
+		if i != winner && c.cacheTier < w.cacheTier && c.rel.Score > w.rel.Score && (over < 0 || c.rel.Score > cands[over].rel.Score) {
+			over = i
+		}
+	}
+	if over < 0 {
+		s.logger().Debug("resolver: chose cached copy", "ref", logredact.Fingerprint(w.rel.ID), "cache_tier", w.cacheTier)
+		return
+	}
+	s.logger().Info("resolver: cached copy preferred", "ref", logredact.Fingerprint(w.rel.ID), "tier", w.cacheTier, "over", logredact.Fingerprint(cands[over].rel.ID), "cache_tier", w.cacheTier)
 }
