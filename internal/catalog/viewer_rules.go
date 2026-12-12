@@ -275,16 +275,20 @@ func (c *Catalog) PutViewerRules(ctx context.Context, id int64, p ViewerRules) e
 	return nil
 }
 func (c *Catalog) viewerFilter(id int64, search bool) *libraryfilter.Filter {
+	return c.viewerFilterForScope(id, search, false)
+}
+
+func (c *Catalog) viewerFilterForScope(id int64, search, localFolders bool) *libraryfilter.Filter {
 	c.viewerRules.RLock()
 	v, ok := c.viewerRules.entries[id]
 	c.viewerRules.RUnlock()
 	if ok && (v.document.Broken || (v.document.Mode != "inherit" && v.document.Mode != "")) {
-		if search {
+		if search || (localFolders && v.document.Mode == "exempt" && !v.document.Broken) {
 			return v.search
 		}
 		return v.browse
 	}
-	if search {
+	if search || localFolders {
 		return c.searchFilter()
 	}
 	return c.visibilityFilter()
@@ -294,10 +298,7 @@ func (c *Catalog) viewerFilter(id int64, search bool) *libraryfilter.Filter {
 // catalogue. Local folders already have playable files. Everywhere rules,
 // custom viewer rules and the library's own rules still apply.
 func (c *Catalog) libraryViewerPolicy(f core.Filter, id int64, search bool) *libraryfilter.Filter {
-	if localLibrarySource(f) != "" && !c.hasCustomViewerRules(id) {
-		search = true
-	}
-	return libraryBrowsePolicy(f, c.viewerFilter(id, search))
+	return libraryBrowsePolicy(f, c.viewerFilterForScope(id, search, localLibrarySource(f) != ""))
 }
 
 func (c *Catalog) hasCustomViewerRules(id int64) bool {
