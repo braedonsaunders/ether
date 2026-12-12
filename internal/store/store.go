@@ -19,10 +19,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"github.com/braedonsaunders/ether/internal/atomicfile"
-	"github.com/braedonsaunders/ether/internal/datafs"
-	"github.com/braedonsaunders/ether/internal/dburl"
-	"github.com/braedonsaunders/ether/internal/debuggate"
 	"io/fs"
 	"log/slog"
 	"os"
@@ -33,6 +29,11 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/atomicfile"
+	"github.com/braedonsaunders/ether/internal/datafs"
+	"github.com/braedonsaunders/ether/internal/dburl"
+	"github.com/braedonsaunders/ether/internal/debuggate"
 
 	_ "modernc.org/sqlite"
 )

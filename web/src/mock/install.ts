@@ -25,6 +25,7 @@ export function installMockBackend(): void {
     latencyMs: 120,
     arrDemo: params.has("arrDemo"),
     ownerContact: params.has("ownerContact"),
+    sharedDatabaseFolder: params.has("sharedDatabaseFolder"),
     viewerReports: params.has("viewerReports"),
     bootstrap: params.has("ownerSignIn")
       ? {

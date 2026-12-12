@@ -187,6 +187,7 @@ export interface FakeOptions {
   /** Starts with no problems (the "All healthy" state). */
   problemsEmpty?: boolean;
   sourceCooldown?: boolean;
+  sharedDatabaseFolder?: boolean;
   viewerReports?: boolean;
   problemsConsolidated?: boolean;
 }
@@ -1156,6 +1157,7 @@ export function createFakeServer(opts: FakeOptions = {}) {
   });
   const problemsMock = createProblemsMock({
     empty: opts.problemsEmpty,
+    sharedDatabaseFolder: opts.sharedDatabaseFolder,
     viewerReports: opts.viewerReports,
     sourceCooldown: opts.sourceCooldown,
     consolidated: opts.problemsConsolidated,

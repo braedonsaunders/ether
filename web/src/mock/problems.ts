@@ -1079,11 +1079,40 @@ const viewerReportFixture: Fixture = {
   ],
 };
 
+const sharedDatabaseFolderFixture: Fixture = {
+  id: "prb_shared_database_folder",
+  type: "system.database_shared_folder",
+  severity: "warning",
+  status: "open",
+  headline: "Ether's database is on a shared folder",
+  headlineKey: "problems.system.database_shared_folder.headline",
+  subject: { kind: "database", id: "sqlite-data-folder", name: "virtiofs" },
+  occurrences: 1,
+  firstAgo: MIN,
+  lastAgo: MIN,
+  summary:
+    "The shared folder (virtiofs) can interrupt library updates. Move /config to a named Docker volume for reliable storage.",
+  summaryKey: "problems.system.database_shared_folder.summary_docker",
+  summaryParams: { name: "virtiofs" },
+  alreadyDone: [],
+  fixes: [
+    {
+      kind: "link",
+      href: "https://github.com/braedonsaunders/ether/blob/main/docs/install.md#docker",
+      label: "Open the storage setup guide",
+      labelKey: "problems.system.database_shared_folder.fix.guide",
+    },
+  ],
+  affectedDetail: { viewers: [], devices: [], titles: [] },
+  timeline: [{ ago: MIN, kind: "occurrence", text: "Ether's database is on a shared folder" }],
+};
+
 export function createProblemsMock(
   opts: {
     empty?: boolean;
     consolidated?: boolean;
     sourceCooldown?: boolean;
+    sharedDatabaseFolder?: boolean;
     viewerReports?: boolean;
   } = {},
 ) {
@@ -1092,6 +1121,7 @@ export function createProblemsMock(
   // Short references number problems by when they first happened.
   const fixtures = [
     ...FIXTURES,
+    ...(opts.sharedDatabaseFolder ? [sharedDatabaseFolderFixture] : []),
     ...(opts.sourceCooldown ? [sourceCooldownFixture] : []),
     ...(opts.viewerReports ? [viewerReportFixture] : []),
   ];
