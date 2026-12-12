@@ -16,6 +16,13 @@ func WithSpeculative(ctx context.Context) (context.Context, func()) {
 	return context.WithValue(ctx, speculativeKey{}, flag), func() { flag.Store(false) }
 }
 
+// SpeculativePromoted reports whether ctx was speculative work a Play has
+// since taken over, for the lane shadow's census.
+func SpeculativePromoted(ctx context.Context) bool {
+	flag, _ := ctx.Value(speculativeKey{}).(*atomic.Bool)
+	return flag != nil && !flag.Load()
+}
+
 // IsSpeculative reports whether ctx is still speculative work.
 func IsSpeculative(ctx context.Context) bool {
 	flag, _ := ctx.Value(speculativeKey{}).(*atomic.Bool)
