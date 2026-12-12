@@ -116,7 +116,7 @@ func identityRequestType(ctx context.Context) string {
 	if explicit, ok := ctx.Value(identityRequestTypeCtxKey{}).(string); ok && explicit != "" {
 		return sanitizeIdentityRequestType(explicit)
 	}
-	if _, caps := ctx.Value(capsRequestKey{}).(bool); caps {
+	if _, _, caps := capsRequest(ctx); caps {
 		return RequestTypeCaps
 	}
 	switch core.IndexerPurpose(ctx) {
@@ -322,10 +322,12 @@ const PurposeUnattributed = "unattributed"
 
 // capsPurpose attributes a capability fetch. The owner's Test button
 // fetches caps as part of the test, so that stays a test.
-type capsRequestKey struct{}
+// The key carries the caller's background class; the value is the
+// caller's context, so the lane shadow reads the caller's lane from it.
+type capsRequestKey struct{ background bool }
 
 func capsPurpose(ctx context.Context) context.Context {
-	ctx = context.WithValue(ctx, capsRequestKey{}, backgroundSearch(ctx))
+	ctx = context.WithValue(ctx, capsRequestKey{backgroundSearch(ctx)}, ctx)
 	if core.IndexerPurpose(ctx) != core.IndexerPurposeTest {
 		ctx = core.WithIndexerPurpose(ctx, core.IndexerPurposeCaps)
 	}
@@ -352,7 +354,7 @@ func (c *Client) recordUsage(ctx context.Context, kind string) {
 		at: c.now().Unix(), day: c.today(), purpose: usagePurpose(ctx),
 		kind: "search", background: backgroundSearch(ctx), grab: kind == "grab",
 	}
-	if wasBackground, caps := ctx.Value(capsRequestKey{}).(bool); caps {
+	if _, wasBackground, caps := capsRequest(ctx); caps {
 		key.kind, key.background = "caps", wasBackground
 	} else if key.grab {
 		key.kind = "grab"

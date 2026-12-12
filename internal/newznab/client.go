@@ -32,6 +32,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/debuggate"
 	"github.com/braedonsaunders/ether/internal/egress"
 	"github.com/braedonsaunders/ether/internal/events"
+	"github.com/braedonsaunders/ether/internal/lane"
 	"github.com/braedonsaunders/ether/internal/logredact"
 	"github.com/braedonsaunders/ether/internal/nzb"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
@@ -2055,7 +2056,7 @@ func (c *Client) Search(ctx context.Context, req core.SearchRequest) ([]core.Rel
 			}
 		}
 	}
-	if cacheOnlySearch(ctx, c, req) {
+	if liveSearchRefused(ctx, cacheOnlySearch(ctx, c, req)) {
 		if debuggate.Enabled(ctx, c.logger()) {
 			c.logger().Debug("newznab search skipped", append([]any{"purpose", usagePurpose(ctx), "reason", "foreground_only"}, safeRequestLogAttrs(req)...)...)
 		}
@@ -2545,7 +2546,7 @@ func (c *Client) SearchRescue(ctx context.Context, req core.SearchRequest) ([]co
 	if cfg := c.Config(); !cfg.Enabled {
 		return nil, fmt.Errorf("indexer %q is disabled", c.Name())
 	}
-	if core.SpeculativeIndexerWork(ctx) || core.IsBackgroundCheck(ctx) {
+	if !shadowed(ctx, lane.SiteRescueClient, lane.Rescue, !(core.SpeculativeIndexerWork(ctx) || core.IsBackgroundCheck(ctx))) {
 		// Rescue is Play's second pass; speculative work never fans out.
 		return nil, nil
 	}
@@ -3055,7 +3056,7 @@ func (c *Client) joinNZBFlight(ctx context.Context, id string, r core.Release) (
 // fetchNZB downloads r's NZB from the indexer, spending one grab, and
 // stores it in the vault. The bool reports whether a grab slot was reserved.
 func (c *Client) fetchNZB(ctx context.Context, r core.Release) ([]byte, bool, error) {
-	if backgroundSearch(ctx) && !core.SpeculativeGrabsAllowed(ctx) {
+	if !grabPermitted(ctx) {
 		return nil, false, core.ErrForegroundOnly
 	}
 	ctx = withPaceGrab(ctx)

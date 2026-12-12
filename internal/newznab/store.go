@@ -11,6 +11,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/debuggate"
+	"github.com/braedonsaunders/ether/internal/lane"
 	"github.com/braedonsaunders/ether/internal/logredact"
 	"github.com/braedonsaunders/ether/internal/store"
 )
@@ -155,7 +156,7 @@ func (c *Client) budgetLimits(ctx context.Context, kind string) (limit, totalLim
 		totalLimit = 0
 	}
 	background = backgroundSearch(ctx)
-	if wasBackground, caps := ctx.Value(capsRequestKey{}).(bool); caps {
+	if _, wasBackground, caps := capsRequest(ctx); caps {
 		background = wasBackground
 	}
 	if err := c.speculativeRoom(ctx, kind); err != nil {
@@ -225,6 +226,7 @@ func (c *Client) reserve(ctx context.Context, kind string) error {
 	}
 	cfg := c.Config()
 	limit, totalLimit, background, err := c.budgetLimits(ctx, kind)
+	lane.Shadow(lane.SiteCeiling, indexerLane(ctx), lane.Ceiling, lane.Indexer, lane.Bool(background))
 	if err != nil {
 		return err
 	}
