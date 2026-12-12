@@ -578,13 +578,9 @@ func (c *Catalog) ResolveShowParents(ctx context.Context, keys []core.RatingKey)
 		}
 		missing = append(missing, key)
 	}
-	for start := 0; start < len(missing); start += 200 {
-		part := missing[start:min(start+200, len(missing))]
-		args := make([]any, len(part))
-		for i, k := range part {
-			args[i] = int64(k)
-		}
-		rows, err := c.metadataReader(ctx).QueryContext(ctx, `SELECT `+titleCols+`,detail_at FROM catalog_titles WHERE key IN (`+placeholders(len(part))+`)`, args...)
+	for part := range store.Chunks(missing, 500) {
+		filter, args := c.keyMembership("key", false, part)
+		rows, err := c.metadataReader(ctx).QueryContext(ctx, `SELECT `+titleCols+`,detail_at FROM catalog_titles WHERE `+filter, args...)
 		if err != nil {
 			fallback(part)
 			continue

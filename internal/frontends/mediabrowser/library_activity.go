@@ -143,6 +143,11 @@ func (i *instance) libraryActivity(w http.ResponseWriter, r *http.Request, lates
 			played = false
 		}
 		ctx := frontend.WithLatestPlayed(r.Context(), played)
+		if i.host.Experience != nil {
+			// Keep Latest on stored titles. A stale parent can refresh in the
+			// background while the entire page uses its mirrored facts.
+			ctx = i.host.Experience.NoProviderWait(ctx)
+		}
 		query := frontend.ItemQuery{MediaBrowserTypes: true}
 		parseIncludedItemTypes(r, &query)
 		r = r.WithContext(frontend.WithLatestTypes(ctx, query))
