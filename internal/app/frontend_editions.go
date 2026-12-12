@@ -162,6 +162,13 @@ func (s surfaceEditions) VersionSourceUnavailable(item core.RatingKey, release c
 	return s.app != nil && s.app.resolver != nil && s.app.resolver.VersionSourceUnavailable(item, release)
 }
 
+func (s surfaceEditions) WithListedVersionPage(ctx context.Context, titles []core.Title) context.Context {
+	if s.app == nil {
+		return ctx
+	}
+	return s.app.libProfiles.withVideoPage(ctx, titles)
+}
+
 func (s surfaceEditions) VersionSlots(ctx context.Context, req core.ResolveRequest, max int, labels bool) ([]core.ReleaseVariant, error) {
 	if s.app == nil {
 		return nil, nil

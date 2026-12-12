@@ -116,6 +116,11 @@ func (l *libraryProfiles) InLibrary(ctx context.Context, t *core.Title, id core.
 	if l == nil || l.app == nil || l.app.libraries == nil || t == nil || id <= 0 {
 		return false
 	}
+	if page, ok := ctx.Value(libraryProfilePageKey{}).(map[core.LibraryID]map[core.RatingKey]bool); ok {
+		if member, known := page[id][t.Key]; known {
+			return member
+		}
+	}
 	// Plugin titles carry their owning library directly on the projection,
 	// avoiding both a libraries read and a kindCatalog.Item lookup.
 	if (t.Key.IsPluginKey() || l.app.isPersonalLocalKey(t.Key)) && t.LibraryID > 0 {
@@ -244,44 +249,123 @@ func (l *libraryProfiles) checkMembership(ctx context.Context, lib core.Library,
 	if t.Key.IsPluginKey() || l.app.isPersonalLocalKey(t.Key) {
 		return false, true
 	}
-	media := titleMedia(t)
-	if media == core.MediaAny {
-		return false, true
-	}
-	if lib.MediaType != "" && string(lib.MediaType) != media {
-		return false, true
-	}
-	if core.IsBuiltinLibrary(lib.ID) {
-		if len(core.BuiltinLibraryExtraRules(lib.Rules)) == 0 && len(lib.Sources) == 0 {
-			return true, true
-		}
-		if l.app.catalog == nil || key == 0 {
-			return false, false
-		}
-		ok, err := l.app.catalog.TitleInFilter(ctx, libraryScopeFilter(lib, core.Filter{}), key)
-		if err != nil {
-			return false, false
-		}
-		return ok, true
-	}
-	if lib.Source != core.LibraryCatalog && lib.Source != core.LibraryCollection && lib.Source != core.LibraryLocalFolders {
-		return false, true
-	}
-	if lib.Source == core.LibraryCollection && lib.CollectionID <= 0 {
-		return false, true
+	filter, query, member := libraryProfileFilter(lib, t, key)
+	if !query {
+		return member, true
 	}
 	if l.app.catalog == nil || key == 0 {
 		return false, false
 	}
-	filter := libraryScopeFilter(lib, core.Filter{})
-	if (lib.ArrBacked() || lib.Source == core.LibraryLocalFolders) && t.Key != 0 {
-		filter = libraryTitleAccessFilter(lib, key)
-	}
 	ok, err := l.app.catalog.TitleInFilter(ctx, filter, key)
-	if err != nil {
-		return false, false
+	return ok, err == nil
+}
+
+// libraryProfileFilter also describes the immediate answers that require
+// no catalogue lookup.
+func libraryProfileFilter(lib core.Library, t *core.Title, key core.RatingKey) (filter core.Filter, query, member bool) {
+	media := titleMedia(t)
+	if media == core.MediaAny || (lib.MediaType != "" && string(lib.MediaType) != media) {
+		return core.Filter{}, false, false
 	}
-	return ok, true
+	if core.IsBuiltinLibrary(lib.ID) {
+		if len(core.BuiltinLibraryExtraRules(lib.Rules)) == 0 && len(lib.Sources) == 0 {
+			return core.Filter{}, false, true
+		}
+		return libraryScopeFilter(lib, core.Filter{}), true, false
+	}
+	if lib.Source != core.LibraryCatalog && lib.Source != core.LibraryCollection && lib.Source != core.LibraryLocalFolders {
+		return core.Filter{}, false, false
+	}
+	if lib.Source == core.LibraryCollection && lib.CollectionID <= 0 {
+		return core.Filter{}, false, false
+	}
+	if (lib.ArrBacked() || lib.Source == core.LibraryLocalFolders) && t.Key != 0 {
+		return libraryTitleAccessFilter(lib, key), true, false
+	}
+	return libraryScopeFilter(lib, core.Filter{}), true, false
+}
+
+type libraryProfilePageKey struct{}
+
+// withVideoPage preloads the library filters used by listed version slots.
+// Each configured library is read once and source-owned children retain
+// their individual membership.
+func (l *libraryProfiles) withVideoPage(ctx context.Context, titles []core.Title) context.Context {
+	if l == nil || l.app.catalog == nil || l.app.libraries == nil {
+		return ctx
+	}
+	refs := l.buildRefIndex()
+	if len(refs) == 0 {
+		return ctx
+	}
+	var videos []core.Title
+	var needParents []core.RatingKey
+	for _, title := range titles {
+		if (title.Key.Kind() == core.KindMovie || title.Key.Kind() == core.KindEpisode) && !l.app.isPersonalLocalKey(title.Key) {
+			videos = append(videos, title)
+			if title.Key.Allocated() && libraryProfileKey(&title) == 0 {
+				needParents = append(needParents, title.Key)
+			}
+		}
+	}
+	if len(videos) == 0 {
+		return ctx
+	}
+	if len(needParents) > 0 {
+		parents, err := l.app.catalog.ChildAncestry(ctx, needParents)
+		if err != nil {
+			return ctx
+		}
+		for i := range videos {
+			if parent, ok := parents[videos[i].Key]; ok {
+				videos[i].ShowKey = parent.ShowKey
+			}
+		}
+	}
+	page := make(map[core.LibraryID]map[core.RatingKey]bool)
+	for id := range refs {
+		lib, err := l.app.libraries.Get(ctx, id)
+		if err != nil {
+			continue
+		}
+		answers := make(map[core.RatingKey]bool, len(videos))
+		type lookup struct {
+			filter core.Filter
+			keys   []core.RatingKey
+			items  []core.RatingKey
+		}
+		groups := make(map[core.MediaType]*lookup)
+		for i := range videos {
+			title := &videos[i]
+			key := libraryMembershipKey(lib, title.Key, libraryProfileKey(title))
+			filter, query, member := libraryProfileFilter(lib, title, key)
+			if !query {
+				answers[title.Key] = member
+				continue
+			}
+			if key == 0 {
+				continue
+			}
+			group := groups[filter.Type]
+			if group == nil {
+				group = &lookup{filter: filter}
+				groups[filter.Type] = group
+			}
+			group.keys = append(group.keys, key)
+			group.items = append(group.items, title.Key)
+		}
+		for _, group := range groups {
+			members, err := l.app.catalog.TitlesInFilter(ctx, group.filter, group.keys)
+			if err != nil {
+				continue
+			}
+			for i, key := range group.keys {
+				answers[group.items[i]] = members[key]
+			}
+		}
+		page[id] = answers
+	}
+	return context.WithValue(ctx, libraryProfilePageKey{}, page)
 }
 
 // titleMedia classifies a title as a movie or a show for library matching.
