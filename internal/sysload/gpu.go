@@ -13,9 +13,11 @@ import (
 )
 
 // readGPUs reports every GPU this platform can describe: NVIDIA through
-// nvidia-smi (Linux and Windows), Apple GPUs through ioreg, and AMD on
-// Linux through sysfs. Other adapters (Intel, AMD on Windows) have no
-// unprivileged utilisation counter, so they are left out.
+// nvidia-smi (Linux and Windows), Apple GPUs through ioreg, AMD on Linux
+// through sysfs, and Intel on Linux through the i915 perf PMU when the
+// kernel lets this process open it (see readIntelPMU). Other adapters
+// (Intel elsewhere, AMD on Windows) have no unprivileged utilisation
+// counter, so they are left out.
 func readGPUs(ctx context.Context) ([]GPU, error) {
 	var gpus []GPU
 	if smi, err := exec.LookPath("nvidia-smi"); err == nil {
@@ -34,6 +36,7 @@ func readGPUs(ctx context.Context) ([]GPU, error) {
 		}
 	case "linux":
 		gpus = append(gpus, readAMDSysfs("/sys/class/drm")...)
+		gpus = append(gpus, readIntelPMU(ctx, "/sys/bus/event_source/devices", intelWindow)...)
 	}
 	return gpus, nil
 }
