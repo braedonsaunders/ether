@@ -52,11 +52,15 @@ export default function Startup({ onReady }: { onReady: () => void }) {
   const recoverable = failed && Boolean(status?.failure?.recoverable);
   // The owner's sign-in outlives retries, as the server's does.
   const [token, setToken] = useState("");
+  const [granted, setGranted] = useState(false);
   // Why the start failed: only the signed-in owner can read it.
   const [detail, setDetail] = useState("");
   const attempt = status?.attempt;
   useEffect(() => {
-    if (!recoverable) return;
+    if (!recoverable || (!token && !granted)) {
+      setDetail("");
+      return;
+    }
     let live = true;
     recoveryApi.details(token).then(
       (d) => {
@@ -66,13 +70,16 @@ export default function Startup({ onReady }: { onReady: () => void }) {
         if (!live) return;
         setDetail("");
         // An expired sign-in asks for a new one.
-        if (e instanceof ApiError && e.status === 401) setToken("");
+        if (e instanceof ApiError && e.status === 401) {
+          setToken("");
+          setGranted(false);
+        }
       },
     );
     return () => {
       live = false;
     };
-  }, [recoverable, token, attempt]);
+  }, [recoverable, token, granted, attempt]);
   usePageTitle([failed ? t("Couldn't start") : t("Starting")]);
   const headline = !status
     ? t("Connecting to Ether…")
@@ -127,7 +134,7 @@ export default function Startup({ onReady }: { onReady: () => void }) {
             )}
           </Card>
         )}
-        {recoverable ? <Recovery token={token} onToken={setToken} /> : null}
+        {recoverable ? <Recovery token={token} onToken={setToken} onGranted={setGranted} /> : null}
         {status?.version ? (
           <p className="mt-6 text-center text-xs text-fg-subtle">
             {t("Ether {version}", { version: status.version })}
@@ -150,9 +157,11 @@ type Method = "local" | "plex" | "code";
 function Recovery({
   token,
   onToken: setToken,
+  onGranted,
 }: {
   token: string;
   onToken: (token: string) => void;
+  onGranted: (granted: boolean) => void;
 }) {
   const [access, setAccess] = useState<RecoveryAccess | null>(null);
   const [method, setMethod] = useState<Method>("local");
@@ -169,9 +178,10 @@ function Recovery({
   useEffect(() => {
     recoveryApi.access().then((a) => {
       setAccess(a);
+      onGranted(Boolean(a.granted));
       setMethod(a.local ? "local" : a.plex ? "plex" : "code");
     }, setError);
-  }, []);
+  }, [onGranted]);
   const allowed = Boolean(access?.granted || token);
   useEffect(() => {
     if (!allowed) return;
