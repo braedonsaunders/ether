@@ -12,6 +12,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // probeDue executes one indexed due-items query against
@@ -37,7 +38,7 @@ func (s *Service) probeDue(ctx context.Context, seedDiscovery bool) error {
 	gp := input.gatePolicy
 	rows, err := s.db.QueryContext(ctx, `SELECT rating_key,kind,anchor_ts,window_end_ts,priority,state,next_check FROM availability_title_checks AS checks
  WHERE gate_policy=? AND next_check>0 AND next_check<=? AND state<>'found' AND (kind<>'episode' OR ?)
- AND NOT EXISTS (SELECT 1 FROM availability_gate WHERE policy=? AND rating_key=checks.rating_key) ORDER BY priority DESC,next_check ASC LIMIT ?`, gp, nowTS, cfg.ModeFor(hiddenShows) == config.ModePlayable, gp, probeBatch)
+ AND NOT `+store.AvailabilityGateVisibleSQL("checks.rating_key")+` ORDER BY priority DESC,next_check ASC LIMIT ?`, gp, nowTS, cfg.ModeFor(hiddenShows) == config.ModePlayable, gp, probeBatch)
 	if err != nil {
 		return err
 	}
@@ -73,7 +74,7 @@ func (s *Service) probeDue(ctx context.Context, seedDiscovery bool) error {
 			keys = append(keys, item.key)
 		}
 	}
-	open := s.openGateKeys(ctx, input.gatePolicy, keys)
+	open := s.visibleGateKeys(ctx, input.gatePolicy, keys)
 	pending := keys[:0]
 	for _, key := range keys {
 		if !open[key] {
@@ -138,7 +139,7 @@ func (s *Service) probeDue(ctx context.Context, seedDiscovery bool) error {
 		// first look leaves its one retry queued.
 		res, err := s.db.ExecContext(ctx, `UPDATE availability_title_checks AS checks
  SET checked_at=?,next_check=?,state=? WHERE rating_key=? AND next_check=? AND state=? AND gate_policy=?
- AND NOT EXISTS (SELECT 1 FROM availability_gate WHERE policy=? AND rating_key=checks.rating_key)`,
+ AND NOT `+store.AvailabilityGateVisibleSQL("checks.rating_key")+``,
 			nowTS, next, state, int64(item.key), item.next, item.state, gp, gp)
 		if err != nil {
 			return err
@@ -415,7 +416,7 @@ func (s *Service) titleCheck(ctx context.Context, key core.RatingKey) (titleChec
 func (s *Service) saveTitleCheckDue(ctx context.Context, gp string, key core.RatingKey, state, reason string, nextAt int64, priority float64) error {
 	_, err := s.db.ExecContext(ctx, `UPDATE availability_title_checks SET checked_at=?,next_check=?,state=?,reason=?,priority=?
  WHERE rating_key=? AND gate_policy=? AND state<>'found'
- AND NOT EXISTS (SELECT 1 FROM availability_gate WHERE policy=? AND rating_key=?)`,
+ AND NOT EXISTS (SELECT 1 FROM availability_gate WHERE policy=? AND rating_key=? AND closed=0)`,
 		s.now().Unix(), nextAt, state, reason, priority, int64(key), gp, gp, int64(key))
 	return err
 }
@@ -457,7 +458,7 @@ func (s *Service) WatchlistEvidence(ctx context.Context, title *core.Title) (rea
 		return false, false, nil
 	}
 	gp := s.currentGatePolicy()
-	if s.isGateOpen(ctx, gp, title.Key) {
+	if s.visibleGateKeys(ctx, gp, []core.RatingKey{title.Key})[title.Key] {
 		return true, true, nil
 	}
 	now := s.now()
@@ -466,7 +467,7 @@ func (s *Service) WatchlistEvidence(ctx context.Context, title *core.Title) (rea
 	}
 	anchor := cmp.Or(title.EpisodeAirDate, title.Released)
 	res, err := s.db.ExecContext(ctx, `INSERT INTO availability_title_checks(rating_key,kind,next_check,anchor_ts,priority,gate_policy)
- SELECT ?,?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM availability_gate WHERE policy=? AND rating_key=?)
+ SELECT ?,?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM availability_gate WHERE policy=? AND rating_key=? AND closed=0)
  ON CONFLICT(rating_key) DO UPDATE SET kind=excluded.kind,next_check=excluded.next_check,anchor_ts=excluded.anchor_ts,
  priority=excluded.priority,gate_policy=excluded.gate_policy,state='',reason='',checked_at=0,window_end_ts=0
  WHERE availability_title_checks.gate_policy<>excluded.gate_policy`, int64(title.Key), string(title.Type), max(now.Unix(), anchor.Unix()),

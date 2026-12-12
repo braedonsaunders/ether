@@ -119,7 +119,7 @@ func (s *Service) evidenceSources(ctx context.Context, movies []core.Title) map[
 		}
 		if s.hasGateTable && gp != "" {
 			gateArgs := append([]any{gp}, args...)
-			if rows, err := s.db.QueryContext(ctx, `SELECT rating_key,source_id FROM availability_gate WHERE policy=? AND rating_key IN (`+strings.Join(marks, ",")+`)`, gateArgs...); err == nil {
+			if rows, err := s.db.QueryContext(ctx, `SELECT rating_key,source_id FROM availability_gate WHERE policy=? AND closed=0 AND rating_key IN (`+strings.Join(marks, ",")+`)`, gateArgs...); err == nil {
 				for rows.Next() {
 					var key int64
 					var source string

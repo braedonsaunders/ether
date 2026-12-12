@@ -52,6 +52,10 @@ UPDATE availability_title_checks
 SET next_check=0
 WHERE checked_at>0;
 `)
+	store.Register("availability_gate", 4, `
+ALTER TABLE availability_gate ADD COLUMN closed INTEGER NOT NULL DEFAULT 0;
+CREATE INDEX availability_gate_open_title ON availability_gate(rating_key) WHERE closed=0;
+`)
 }
 
 const firstLookPriorityBoost = 1_000_000.0
@@ -62,7 +66,7 @@ const firstLookPriorityBoost = 1_000_000.0
 // read time so changing them never invalidates existing gate rows.
 func computeGatePolicy(policy string, usenet, torrent bool, feeds []core.ReleaseFeed) string {
 	h := sha256.New()
-	h.Write([]byte("gate-v2:"))
+	h.Write([]byte("gate-v3:"))
 	h.Write([]byte(policy))
 	if usenet {
 		h.Write([]byte(":u1"))
@@ -130,7 +134,7 @@ func (s *Service) openGate(ctx context.Context, policy string, key core.RatingKe
 	if err := s.recordPlayableEpisode(ctx, key, time.Unix(at, 0)); err != nil {
 		return err
 	}
-	res, err := s.db.ExecContext(ctx, `INSERT INTO availability_gate(policy,rating_key,first_playable_at,source_id,updated_at) VALUES(?,?,?,?,?) ON CONFLICT(policy,rating_key) DO NOTHING`,
+	res, err := s.db.ExecContext(ctx, `INSERT INTO availability_gate(policy,rating_key,first_playable_at,source_id,updated_at) VALUES(?,?,?,?,?) ON CONFLICT(policy,rating_key) DO UPDATE SET closed=0,first_playable_at=excluded.first_playable_at,source_id=excluded.source_id,updated_at=excluded.updated_at WHERE availability_gate.closed=1`,
 		policy, int64(key), at, sourceID, at)
 	if err != nil {
 		return err
@@ -234,7 +238,7 @@ func insertGateBatch(ctx context.Context, tx *sql.Tx, policy string, openings []
 			sb.WriteString("(?,?,?,?,?)")
 			args = append(args, policy, int64(op.key), nowTS, op.source, nowTS)
 		}
-		sb.WriteString(` ON CONFLICT(policy,rating_key) DO NOTHING`)
+		sb.WriteString(` ON CONFLICT(policy,rating_key) DO UPDATE SET closed=0,first_playable_at=excluded.first_playable_at,source_id=excluded.source_id,updated_at=excluded.updated_at WHERE availability_gate.closed=1`)
 		res, err := tx.ExecContext(ctx, sb.String(), args...)
 		if err != nil {
 			return added, err
@@ -251,7 +255,7 @@ func (s *Service) isGateOpen(ctx context.Context, policy string, key core.Rating
 		return false
 	}
 	var ok bool
-	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM availability_gate WHERE policy=? AND rating_key=?)`, policy, int64(key)).Scan(&ok)
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM availability_gate WHERE policy=? AND rating_key=? AND closed=0)`, policy, int64(key)).Scan(&ok)
 	return err == nil && ok
 }
 
@@ -259,7 +263,16 @@ func (s *Service) openGateKeys(ctx context.Context, policy string, keys []core.R
 	if policy == "" {
 		return nil
 	}
-	return s.gateKeys(ctx, "policy=? AND ", []any{policy}, keys)
+	return s.gateKeys(ctx, "policy=? AND closed=0 AND ", []any{policy}, keys)
+}
+
+// visibleGateKeys includes carried admissions. openGateKeys reports only
+// admissions confirmed under this policy.
+func (s *Service) visibleGateKeys(ctx context.Context, policy string, keys []core.RatingKey) map[core.RatingKey]bool {
+	if policy == "" {
+		return nil
+	}
+	return s.gateKeys(ctx, store.AvailabilityGateNotClosedSQL("g.rating_key")+" AND g.closed=0 AND ", []any{policy}, keys)
 }
 
 func (s *Service) gateKeys(ctx context.Context, filter string, filterArgs []any, keys []core.RatingKey) map[core.RatingKey]bool {
@@ -273,7 +286,7 @@ func (s *Service) gateKeys(ctx context.Context, filter string, filterArgs []any,
 		for _, k := range batch {
 			args = append(args, int64(k))
 		}
-		rows, err := s.db.QueryContext(ctx, `SELECT rating_key FROM availability_gate WHERE `+filter+`rating_key IN (`+store.Placeholders(len(batch))+`)`, args...)
+		rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT rating_key FROM availability_gate AS g WHERE `+filter+`rating_key IN (`+store.Placeholders(len(batch))+`)`, args...)
 		if err != nil {
 			continue
 		}
@@ -338,7 +351,7 @@ func (s *Service) reopenRetainedGates(ctx context.Context, titles map[core.Ratin
 			if r.Protocol == "" {
 				r.Protocol = feed.Protocol
 			}
-			if !input.usable(r.Protocol) {
+			if !input.usable(r.Protocol) || unverifiableHTTPStream(r, r.Protocol) {
 				continue
 			}
 			if r.Info.Title == "" && r.Name != "" {
@@ -743,7 +756,7 @@ func (s *Service) seedDueChecks(ctx context.Context, cfg config.Availability) er
 	for i, t := range candidates {
 		allKeys[i] = t.Key
 	}
-	open := s.openGateKeys(ctx, gp, allKeys)
+	open := s.visibleGateKeys(ctx, gp, allKeys)
 
 	type existingRow struct {
 		checked, next, anchor, windowEnd int64

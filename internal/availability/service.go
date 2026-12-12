@@ -572,7 +572,7 @@ func (s *Service) verifyPass(parent context.Context) (bool, error) {
 	gp := s.currentGatePolicy()
 	gateExclude := ""
 	if s.hasGateTable && gp != "" {
-		gateExclude = " AND NOT EXISTS (SELECT 1 FROM availability_gate WHERE policy=? AND rating_key=release.rating_key)"
+		gateExclude = " AND NOT " + store.AvailabilityGateVisibleSQL("release.rating_key")
 	}
 	if s.lastVerifyPolicy == policy {
 		var hasDue bool
