@@ -835,7 +835,7 @@ func (s *Service) verifyPass(parent context.Context) (bool, error) {
 					budgetBlocked = true
 					continue
 				}
-				if e = s.spend(parent, "checks", 1, int64(c.Checks)); e != nil {
+				if e = s.spendPaced(parent, "checks", 1, int64(c.Checks)); e != nil {
 					if !errors.Is(e, core.ErrBudgetExhausted) {
 						return false, e
 					}

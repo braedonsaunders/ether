@@ -60,7 +60,7 @@ func (s *Service) budgetContext(ctx context.Context, kind requestKind) context.C
 		case "bytes":
 			return s.spend(ctx, "bytes", n, live.CheckBytes)
 		case "grab":
-			return s.spend(ctx, "grabs", n, int64(live.Grabs))
+			return s.spendPaced(ctx, "grabs", n, int64(live.Grabs))
 		case "debrid":
 			if !live.Debrid {
 				return core.ErrBudgetExhausted
@@ -231,6 +231,42 @@ func (s *Service) pageRoom(ctx context.Context, f core.ReleaseFeed, budgets conf
 		return false, err
 	}
 	return s.used(ctx, "feedRequests")+all < int64(budgets.FeedRequests), nil
+}
+
+// spendPaced admits the first operation immediately, then spaces subsequent
+// operations by their share of a day. Unused slots do not accumulate. The
+// shared budget row keeps the spacing across restarts, leaders and midnight.
+func (s *Service) spendPaced(ctx context.Context, resource string, n, limit int64) error {
+	if n <= 0 {
+		return nil
+	}
+	if n > limit {
+		return core.ErrBudgetExhausted
+	}
+	now := s.now().UTC()
+	const secondsPerDay = int64(24 * time.Hour / time.Second)
+	interval := (secondsPerDay-1)/limit + 1
+	cutoff := now.Unix() - interval
+	res, err := s.db.ExecContext(ctx, `INSERT INTO availability_budget(day,resource,used,ceiling,last_spent)
+ SELECT ?,?,?,?,? WHERE NOT EXISTS (
+ SELECT 1 FROM availability_budget WHERE day=? AND resource=? AND last_spent>?)
+ ON CONFLICT(day,resource) DO UPDATE SET used=availability_budget.used+excluded.used,
+ ceiling=CASE WHEN availability_budget.ceiling>=excluded.ceiling THEN availability_budget.ceiling ELSE excluded.ceiling END,
+ last_spent=excluded.last_spent
+ WHERE availability_budget.used<=? AND availability_budget.last_spent<=?`,
+		now.Format("2006-01-02"), resource, n, limit, now.Unix(),
+		now.AddDate(0, 0, -1).Format("2006-01-02"), resource, cutoff, limit-n, cutoff)
+	if err != nil {
+		return err
+	}
+	count, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if count == 0 {
+		return core.ErrBudgetExhausted
+	}
+	return nil
 }
 
 // used is today's count for an allowance.
