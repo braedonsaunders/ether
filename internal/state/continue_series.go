@@ -35,6 +35,39 @@ const continueSeriesQuery = `WITH ranked AS (
  FROM selected JOIN state_history h ON h.id=selected.id
  ORDER BY h.viewed_at DESC,h.id DESC`
 
+// SQLite can group timestamps more cheaply than it can sort and number
+// every episode. Find the oldest timestamp in the requested page first.
+// Keep all series tied there, then use the same covering index to break
+// ties by greatest id within each series at its latest timestamp. Packed
+// episode keys occupy a complete 10,000,000-key range per series.
+// If all views of a series share a timestamp (including a single view),
+// the greatest id already wins. Avoid a lookup per show on tied imports.
+const continueSeriesSQLite = store.SQLiteOnly + `WITH latest AS (
+ SELECT rating_key/10000000 AS series, MAX(viewed_at) AS viewed_at,
+        CASE WHEN MIN(viewed_at)=MAX(viewed_at) THEN MAX(id) END AS single_time_id
+ FROM state_history WHERE user_id=? AND completed=1 AND rating_key>=? AND rating_key<?
+ GROUP BY rating_key/10000000
+), selected AS (
+ SELECT COALESCE(single_time_id, (SELECT MAX(e.id) FROM state_history e INDEXED BY state_history_continue_series
+         WHERE e.user_id=?1 AND e.completed=1
+           AND e.rating_key>=latest.series*10000000 AND e.rating_key<(latest.series+1)*10000000
+           AND e.viewed_at=latest.viewed_at)) AS id
+ FROM latest
+ WHERE viewed_at >= (SELECT MIN(viewed_at) FROM (
+   SELECT viewed_at FROM latest ORDER BY viewed_at DESC LIMIT ?4
+ ))
+ ORDER BY viewed_at DESC,id DESC LIMIT ?4
+) SELECT h.id,h.user_id,h.rating_key,h.viewed_at,h.completed,h.view_type,h.device_id,h.snapshot
+ FROM selected JOIN state_history h ON h.id=selected.id
+ ORDER BY h.viewed_at DESC,h.id DESC`
+
+func (s *State) continueSeriesQuery() string {
+	if store.DialectOf(s.db) == store.SQLite {
+		return continueSeriesSQLite
+	}
+	return continueSeriesQuery
+}
+
 // ContinueSeriesHistory returns the latest completed episode per series,
 // newest first, without an age cutoff. Reduce before limiting so repeated
 // episodes and movies cannot evict another series from the candidate list.
@@ -49,7 +82,7 @@ func (s *State) ContinueSeriesHistory(ctx context.Context, uid int64, limit int)
 		pending = s.pending.snapshot(uid, s.pending.userKeys(uid))
 	}
 	limit = min(max(limit, 1), 200)
-	rows, err := s.db.QueryContext(ctx, continueSeriesQuery, uid,
+	rows, err := s.db.QueryContext(ctx, s.continueSeriesQuery(), uid,
 		int64(core.EpisodeKey(0, 0, 0)), int64(core.EpisodeKey(0, 0, 0))+1000000000000000, limit)
 	if err != nil {
 		return nil, err
