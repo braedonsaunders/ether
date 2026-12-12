@@ -20,10 +20,11 @@ import (
 type PreviewRequest = frontend.TrailerPreviewRequest
 type PreviewResult = frontend.TrailerPreviewResult
 
-// PreviewSource is already cached. Opening it never invokes a resolver.
+// PreviewSource opens cached bytes or relays an explicitly requested trailer.
 type PreviewSource struct {
 	MIMEType, SourceGeneration string
 	Open                       func() (*os.File, error)
+	Serve                      http.HandlerFunc
 	ActivePicture              func() *frontend.ActivePicture
 }
 
@@ -246,7 +247,7 @@ func (b *Broker) trailerSession(ctx context.Context, req PreviewRequest, purpose
 	if errors.Is(err, ErrPreviewPreparing) {
 		return PreviewResult{State: "preparing", RetryAfterSeconds: 1}, nil
 	}
-	if err != nil || job.source.Open == nil || job.source.SourceGeneration == "" {
+	if err != nil || (job.source.Open == nil && job.source.Serve == nil) || job.source.SourceGeneration == "" {
 		if ctx.Err() != nil {
 			return unavailable, ctx.Err()
 		}
@@ -322,6 +323,9 @@ func (b *Broker) previewGrantLocked(viewer int64, req PreviewRequest, purpose st
 		if s.public.ViewerID != viewer || s.public.Device.ID != req.Device.ID || s.public.Protocol != req.Protocol ||
 			s.public.Item != req.Item || s.extra != req.Extra || s.grant.Purpose != purpose || s.key != req.IdempotencyKey {
 			continue
+		}
+		if s.source.Serve != nil {
+			return previewGrantWithPicture(s.grant, s.source)
 		}
 		file, err := s.source.Open()
 		if err == nil {
@@ -474,17 +478,6 @@ func (b *Broker) servePreview(protocol frontend.Protocol, access *frontend.Sessi
 		deny()
 		return true
 	}
-	file, err := s.source.Open()
-	if err != nil {
-		deny()
-		return true
-	}
-	defer file.Close()
-	info, err := file.Stat()
-	if err != nil {
-		deny()
-		return true
-	}
 	b.mu.Lock()
 	current, exists := b.previews[id]
 	now := b.deps.Now()
@@ -522,6 +515,21 @@ func (b *Broker) servePreview(protocol frontend.Protocol, access *frontend.Sessi
 	}
 	w, r, finish := b.trackShortMedia(w, r.WithContext(ctx), row, s.lifetime)
 	defer finish()
+	if s.source.Serve != nil {
+		s.source.Serve(w, r)
+		return true
+	}
+	file, err := s.source.Open()
+	if err != nil {
+		deny()
+		return true
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		deny()
+		return true
+	}
 	rangefile.Serve(w, r, "preview.mp4", cmp.Or(s.source.SourceGeneration, filepath.Base(file.Name())), info.Size(), info.ModTime(), previewReadSeeker{File: file, ctx: r.Context()})
 	return true
 }

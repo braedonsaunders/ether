@@ -49,6 +49,54 @@ func (s *Service) CinemaReady(ctx context.Context, e Extra) bool {
 	return s.probeTrailer(ctx, resolved)
 }
 
+// DirectTrailer prepares a request-scoped source relay for an explicit play.
+func (s *Service) DirectTrailer(ctx context.Context, e Extra) (mime, generation string, serve http.HandlerFunc, err error) {
+	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	source, err := s.Resolve(ctx, e)
+	if err != nil {
+		return "", "", nil, err
+	}
+	if source.AudioURL != "" || source.Container != "mp4" || !s.probeTrailer(ctx, source) {
+		return "", "", nil, core.ErrNotAvailable
+	}
+	return "video/mp4", s.trailerGeneration(e), func(w http.ResponseWriter, r *http.Request) {
+		current := source
+		if !current.Expires.IsZero() && !s.now().Before(current.Expires) {
+			var err error
+			current, err = s.Resolve(r.Context(), e)
+			if err != nil || current.AudioURL != "" || current.Container != "mp4" {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+		}
+		resp, err := s.openTrailerHTTP(r.Context(), current, r.Method, r.Header.Get("Range"))
+		if err != nil {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		defer resp.Body.Close()
+		if v := resp.Header.Get("Content-Range"); v != "" {
+			w.Header().Set("Content-Range", v)
+		}
+		if resp.StatusCode == http.StatusRequestedRangeNotSatisfiable {
+			w.WriteHeader(resp.StatusCode)
+			return
+		}
+		for _, name := range []string{"Content-Length", "Accept-Ranges"} {
+			if v := resp.Header.Get(name); v != "" {
+				w.Header().Set(name, v)
+			}
+		}
+		w.WriteHeader(resp.StatusCode)
+		if r.Method == http.MethodGet {
+			if _, err := io.Copy(w, resp.Body); err != nil {
+				panic(http.ErrAbortHandler)
+			}
+		}
+	}, nil
+}
+
 func (s *Service) probeTrailer(ctx context.Context, source Resolved) bool {
 	resp, err := s.openTrailerHTTP(ctx, source, http.MethodGet, "bytes=0-0")
 	if err != nil {
