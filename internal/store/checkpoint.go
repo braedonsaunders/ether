@@ -78,7 +78,7 @@ var ErrCheckpointBusy = errors.New("store: WAL truncate checkpoint did not finis
 // file after it, so on nil everything committed before the call is in the
 // synced database file, frames that came with a restored WAL included.
 // A checkpoint that cannot finish returns ErrCheckpointBusy or SQLite's
-// error. PostgreSQL returns nil at once.
+// error. Rollback-journal databases and PostgreSQL need no checkpoint.
 func CheckpointFull(ctx context.Context, db *sql.DB) error {
 	if db == nil || DialectOf(db) == Postgres {
 		return nil
@@ -88,6 +88,13 @@ func CheckpointFull(ctx context.Context, db *sql.DB) error {
 		return err
 	}
 	defer conn.Close()
+	var mode string
+	if err := conn.QueryRowContext(ctx, `PRAGMA journal_mode`).Scan(&mode); err != nil {
+		return err
+	}
+	if !strings.EqualFold(mode, "wal") {
+		return nil
+	}
 	busy, _, _, err := walCheckpoint(ctx, conn, "TRUNCATE")
 	if err != nil {
 		return err
