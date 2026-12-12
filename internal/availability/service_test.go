@@ -395,6 +395,13 @@ func TestCheckBudgetCoversDistinctTitlesBeforeAlternateReleases(t *testing.T) {
 	if e := x.s.Cycle(ctx); e != nil {
 		t.Fatal(e)
 	}
+	if len(x.s.verifiedKeys(ctx)) != 1 {
+		t.Fatal("expected one title in the first paced check slot")
+	}
+	x.now = x.now.Add(12 * time.Hour)
+	if e := x.s.Cycle(ctx); e != nil {
+		t.Fatal(e)
+	}
 	if len(x.s.verifiedKeys(ctx)) != 2 {
 		t.Fatal("alternate releases monopolized the allowance")
 	}

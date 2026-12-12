@@ -16,6 +16,31 @@ type gateCarryReview struct {
 	next   time.Time
 }
 
+// discoveryGateKeys trusts current-policy openings and checks carried ones
+// against local evidence before using them for the requested titles.
+func (s *Service) discoveryGateKeys(ctx context.Context, input discoverySnapshot, keys []core.RatingKey, titles map[core.RatingKey]*core.Title) (map[core.RatingKey]bool, map[core.RatingKey]bool) {
+	open := s.visibleGateKeys(ctx, input.gatePolicy, keys)
+	current := s.gateKeys(ctx, "g.policy=? AND g.closed=0 AND ", []any{input.gatePolicy}, keys)
+	var carried []core.RatingKey
+	for key := range open {
+		if !current[key] {
+			carried = append(carried, key)
+		}
+	}
+	rejected := map[core.RatingKey]bool{}
+	for batch := range store.Chunks(carried, 500) {
+		_, closed, err := s.evaluateCarriedGates(ctx, input, batch, titles)
+		if err != nil {
+			continue
+		}
+		for _, key := range closed {
+			delete(open, key)
+			rejected[key] = true
+		}
+	}
+	return open, rejected
+}
+
 // reviewCarriedGates walks a small indexed batch per monitor cycle. Existing
 // admissions stay visible until current local evidence establishes that none
 // of a title's retained candidates qualify. Missing evidence, temporary
@@ -148,16 +173,18 @@ func (s *Service) evaluateCarriedGates(ctx context.Context, input discoverySnaps
 		if t == nil || t.Adult || !input.needsEvidence(*t) {
 			continue
 		}
+		seen[key] = true
 		f := feeds[source]
+		if source != "probe" && (f.ID == "" || f.Generation != generation || !selected(input.availability.IndexerIDs, source)) {
+			continue
+		}
 		r, err := s.decode(payload)
-		if err != nil || (source != "probe" && (f.ID == "" || f.Generation != generation)) {
+		if err != nil {
 			keep[key] = true
 			continue
 		}
-		seen[key] = true
 		r.Protocol = cmp.Or(r.Protocol, f.Protocol)
-		if !input.usable(r.Protocol) ||
-			(source != "probe" && !selected(input.availability.IndexerIDs, source)) {
+		if !input.usable(r.Protocol) {
 			continue
 		}
 		// A successful user-initiated playback is still evidence for
