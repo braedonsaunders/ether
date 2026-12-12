@@ -171,13 +171,19 @@ func (f localIdentity) titleShared(rel core.Release) bool {
 // evidence returns a non-empty reason when rel positively identifies the
 // requested episode's series without contradicting its IDs, year, or episode.
 func (f localIdentity) evidence(rel core.Release, t *core.Title, req core.SearchRequest) string {
+	return f.evidenceAfterCheck(rel, t, req, f.reject(rel, t, req))
+}
+
+// evidenceAfterCheck reuses the rejection already computed for this
+// release and request. Checking sibling titles can scan an entire season.
+func (f localIdentity) evidenceAfterCheck(rel core.Release, t *core.Title, req core.SearchRequest, rejection string) string {
 	if req.Type != core.TypeEpisode {
 		return ""
 	}
 	if rel.OwnerMatch && vault.KeyOf(rel) != "" {
 		return "owner-matched vault release"
 	}
-	if f.reject(rel, t, req) != "" {
+	if rejection != "" {
 		return ""
 	}
 	matched, conflict := releaseparse.CompareTitleIDs(rel.ReportedTitleIDs(), req.IDs)

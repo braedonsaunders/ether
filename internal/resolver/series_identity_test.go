@@ -281,3 +281,31 @@ func TestNamesakeEpisodeTitleWithCrossSeparator(t *testing.T) {
 		t.Fatalf("1999 episode rejected: %q", reason)
 	}
 }
+
+// Ranking passes the rejection it already computed to evidenceAfterCheck.
+// A rejected release gives no evidence, even with a matching series year.
+func TestRejectedReleaseGivesNoIdentityEvidence(t *testing.T) {
+	id := localIdentity{core.EpisodeIdentity{OtherShows: map[string][]core.EpisodeNamesake{
+		"Hunter x Hunter": {{Year: 2011, EpisodeTitle: "A × Brutal × Battlefield", Language: "ja"}},
+	}}}
+	title := &core.Title{
+		Type: core.TypeEpisode, ShowTitle: "Hunter x Hunter", ShowYear: 1999,
+		Title: "Spider × Yorknew × Assemble", Season: 1, Episode: 51,
+	}
+	sreq := searchRequestFor(title)
+	own := parsedRel("own", "Hunter.X.Hunter.1999.S01E51.1080p.BluRay.x264-GRP", 1200)
+	if reason, ev := id.reject(own, title, sreq), id.evidence(own, title, sreq); reason != "" || ev == "" {
+		t.Fatalf("own episode: rejected %q, evidence %q", reason, ev)
+	}
+	other := parsedRel("other", "Hunter.X.Hunter.1999.S01E51.A.x.Brutal.x.Battlefield.1080p.BluRay.x264-GRP", 1200)
+	reason := id.reject(other, title, sreq)
+	if reason == "" {
+		t.Fatal("release naming another show's episode was not rejected")
+	}
+	if ev := id.evidence(other, title, sreq); ev != "" {
+		t.Fatalf("rejected release gave evidence %q", ev)
+	}
+	if ev := id.evidenceAfterCheck(other, title, sreq, reason); ev != "" {
+		t.Fatalf("rejected release gave evidence %q", ev)
+	}
+}

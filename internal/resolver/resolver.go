@@ -3531,7 +3531,7 @@ func (s *Service) rankPass(ctx context.Context, env rankEnv, req core.ResolveReq
 		for _, rel := range results {
 			rel = s.applyVerifiedTitleIDs(rel, t, sreq)
 			candReq, _, _ := identity.seasonRequest(rel, t, sreq)
-			if identity.reject(rel, t, candReq) == "" && identity.evidence(rel, t, candReq) != "" && rejectIdentityYears(rel, t, candReq, env.lang, func(y int) bool { return s.seriesYearAccepted(t.ShowKey, y) }) == "" {
+			if identity.evidence(rel, t, candReq) != "" && rejectIdentityYears(rel, t, candReq, env.lang, func(y int) bool { return s.seriesYearAccepted(t.ShowKey, y) }) == "" {
 				corroborated = true
 				break
 			}
@@ -3656,7 +3656,7 @@ func (s *Service) rankPass(ctx context.Context, env rankEnv, req core.ResolveReq
 		}
 		var reason string
 		identityReason := identity.reject(rel, t, candidateReq)
-		identityEv := identity.evidence(rel, t, candidateReq)
+		identityEv := identity.evidenceAfterCheck(rel, t, candidateReq, identityReason)
 		if effectiveThreeD == core.ThreeDRequire && !isStereo && !menu && !explicitVersion {
 			reason = "profile requires 3D"
 		} else if excludedByRelease(env.excludeReleases, rel) || core.PlaybackAudioSearch(ctx).KnownWrong(rel) {
