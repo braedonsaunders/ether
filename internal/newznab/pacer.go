@@ -413,15 +413,18 @@ func (p *pacer) fire(id uint64) {
 	p.rearmLocked(now)
 }
 
-// paceClassFor returns the pacer class of a request made under ctx.
+// paceClassFor returns the pacer class of a request made under ctx: the
+// lane table's Pace cell for paceLane. For one release the check it
+// replaced, backgroundSearch, is reported to the lane shadow beside it.
 func paceClassFor(ctx context.Context) paceClass {
-	background := backgroundSearch(ctx)
-	today := lane.Waits
-	if background {
-		today = lane.Yields
+	r := paceLane(ctx)
+	cell := lane.Decide(r, lane.Pace, lane.Indexer)
+	replaced := lane.Waits
+	if backgroundSearch(ctx) {
+		replaced = lane.Yields
 	}
-	lane.Shadow(lane.SitePace, paceShadowRead(ctx, paceLane(ctx)), lane.Pace, lane.Indexer, today)
-	if !background {
+	lane.Shadow(lane.SitePace, paceShadowRead(ctx, r), lane.Pace, lane.Indexer, replaced)
+	if cell == lane.Waits {
 		return paceForeground
 	}
 	if grab, _ := ctx.Value(paceGrabKey{}).(bool); grab {

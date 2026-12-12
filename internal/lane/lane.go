@@ -4,9 +4,11 @@
 // already set, and one table (table.go) says what each lane may do at the
 // debrid account gate and the indexer budgets.
 //
-// In this release the table decides nothing. Each gate keeps its own check
-// and reports its answer with Shadow, which counts agreement and logs where
-// the table would have decided differently.
+// In this release the table decides one thing, the indexer pacer class
+// (newznab paceClassFor), which reports the check it replaced with Shadow.
+// Every other gate keeps its own check and reports its answer with Shadow,
+// which counts agreement and logs where the table would have decided
+// differently.
 package lane
 
 import (
