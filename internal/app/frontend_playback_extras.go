@@ -140,7 +140,7 @@ func (s extraSurface) Resolve(ctx context.Context, e frontend.ExtraClip) (fronte
 		}
 	}
 	cached, err := s.extras.CacheExtra(ctx, clip)
-	if errors.Is(err, extras.ErrCacheUnsupported) || errors.Is(err, extras.ErrCacheDisabled) {
+	if extraCacheBypass(err) {
 		r, resolveErr := s.extras.Resolve(ctx, clip)
 		if resolveErr != nil {
 			return frontend.ResolvedExtra{}, resolveErr
@@ -391,6 +391,11 @@ func (s subtitleSurface) DownloadForPlayback(ctx context.Context, access fronten
 	return info.Index, nil
 }
 
+func extraCacheBypass(err error) bool {
+	return errors.Is(err, extras.ErrCacheUnsupported) || errors.Is(err, extras.ErrCacheDisabled) ||
+		errors.Is(err, extras.ErrCacheTooLarge)
+}
+
 func (s extraSurface) OpenCachedExtra(ctx context.Context, key core.RatingKey) (*os.File, string, error) {
 	if s.extras == nil {
 		return nil, "", core.ErrNotAvailable
@@ -400,7 +405,7 @@ func (s extraSurface) OpenCachedExtra(ctx context.Context, key core.RatingKey) (
 		return nil, "", core.ErrNotAvailable
 	}
 	cached, err := s.extras.CacheExtra(ctx, clip)
-	if errors.Is(err, extras.ErrCacheUnsupported) || errors.Is(err, extras.ErrCacheDisabled) {
+	if extraCacheBypass(err) {
 		return nil, "", core.ErrNotAvailable
 	}
 	if err != nil {
@@ -423,7 +428,7 @@ func (s extraSurface) OpenExtraStream(ctx context.Context, key core.RatingKey, p
 		return nil, nil, frontend.ErrNotAvailable
 	}
 	file, live, err := s.extras.OpenExtraStream(ctx, clip, progressive)
-	if errors.Is(err, extras.ErrCacheUnsupported) || errors.Is(err, extras.ErrCacheDisabled) {
+	if extraCacheBypass(err) {
 		return nil, nil, frontend.ErrNotAvailable
 	}
 	return file, live, err

@@ -27,6 +27,9 @@ var ErrCacheUnsupported = errors.New("extra cannot use MP4 cache")
 
 var ErrCacheDisabled = errors.New("trailer cache disabled")
 
+// ErrCacheTooLarge leaves media that exceeds the cache budget on the direct path.
+var ErrCacheTooLarge = errors.New("trailer exceeds cache entry limit")
+
 const (
 	maxTrailerCacheEntries      = 512
 	defaultTrailerCacheMaxBytes = 512 << 20
@@ -402,7 +405,7 @@ func (s *Service) cacheExtra(ctx context.Context, e Extra, resolverTimeout time.
 			return CachedTrailer{}, ErrCacheUnsupported
 		}
 		seenURL := make(map[string]bool, len(variants))
-		var lastErr error
+		var lastErr, sizeErr error
 		for _, v := range variants {
 			if v.container != "mp4" {
 				continue
@@ -425,6 +428,9 @@ func (s *Service) cacheExtra(ctx context.Context, e Extra, resolverTimeout time.
 			err = s.downloadHTTPMP4(transferCtx, resolved, stage, entryLimit, cap, &files, &used)
 			cancelTransfer()
 			if err != nil {
+				if errors.Is(err, ErrCacheTooLarge) {
+					sizeErr = err
+				}
 				if errors.Is(err, egress.ErrNotConfigured) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 					return CachedTrailer{}, err
 				}
@@ -435,6 +441,9 @@ func (s *Service) cacheExtra(ctx context.Context, e Extra, resolverTimeout time.
 				return CachedTrailer{}, err
 			}
 			return cached, nil
+		}
+		if sizeErr != nil {
+			return CachedTrailer{}, sizeErr
 		}
 		if lastErr != nil {
 			return CachedTrailer{}, lastErr
@@ -564,7 +573,7 @@ func (s *Service) downloadHTTPMP4(ctx context.Context, resolved Resolved, stage 
 		return errors.New("trailer is not a bounded MP4 file")
 	}
 	if response.ContentLength > entryLimit {
-		return fmt.Errorf("trailer size %d bytes exceeds cache entry limit %d bytes", response.ContentLength, entryLimit)
+		return fmt.Errorf("%w: %d bytes (limit %d)", ErrCacheTooLarge, response.ContentLength, entryLimit)
 	}
 	reserve := entryLimit
 	if response.ContentLength > 0 {
@@ -596,7 +605,7 @@ func (s *Service) downloadHTTPMP4(ctx context.Context, resolved Resolved, stage 
 	}
 	if extraBytes != 0 || n > reserve {
 		_ = os.Remove(stage)
-		return fmt.Errorf("trailer size exceeds cache entry limit %d bytes", entryLimit)
+		return fmt.Errorf("%w: limit %d bytes", ErrCacheTooLarge, entryLimit)
 	}
 	if n == 0 || (response.ContentLength >= 0 && n != response.ContentLength) || readErr != nil || string(header[4:8]) != "ftyp" {
 		_ = os.Remove(stage)
@@ -829,7 +838,7 @@ func (s *Service) downloadExtra(ctx context.Context, e Extra, stage string, limi
 			if isFormatUnavailableErr(err) {
 				// The initial 1080p selector already considers all lower heights;
 				// on retries no smaller format exists within the size cap.
-				return fmt.Errorf("no trailer format fits cache entry limit (%d bytes): %w", limit, scrubProxyErr(err, proxy))
+				return fmt.Errorf("%w: no format fits within %d bytes: %w", ErrCacheTooLarge, limit, scrubProxyErr(err, proxy))
 			}
 			return scrubProxyErr(err, proxy)
 		}
@@ -842,9 +851,9 @@ func (s *Service) downloadExtra(ctx context.Context, e Extra, stage string, limi
 			// yt-dlp exited 0 without producing media.mp4 (for example, a stream
 			// was skipped due to size). Clean up and fall back to a smaller height.
 			if strings.Contains(strings.ToLower(string(out)), "max-filesize") {
-				sizeErr = fmt.Errorf("trailer exceeds cache entry limit (%d bytes)", limit)
+				sizeErr = fmt.Errorf("%w: limit %d bytes", ErrCacheTooLarge, limit)
 			} else if sizeErr == nil {
-				sizeErr = fmt.Errorf("trailer download skipped or exceeds cache entry limit (%d bytes)", limit)
+				sizeErr = fmt.Errorf("%w: download skipped (limit %d bytes)", ErrCacheTooLarge, limit)
 			}
 			continue
 		}
@@ -855,7 +864,7 @@ func (s *Service) downloadExtra(ctx context.Context, e Extra, stage string, limi
 			continue
 		}
 		if trailerExceedsSoftLimit(info.Size(), limit, softLimit) {
-			sizeErr = fmt.Errorf("trailer size %d bytes exceeds cache entry limit %d bytes", info.Size(), limit)
+			sizeErr = fmt.Errorf("%w: %d bytes (limit %d)", ErrCacheTooLarge, info.Size(), limit)
 			continue
 		}
 		return os.Rename(path, stage)
@@ -863,7 +872,7 @@ func (s *Service) downloadExtra(ctx context.Context, e Extra, stage string, limi
 	if sizeErr != nil {
 		return sizeErr
 	}
-	return fmt.Errorf("trailer exceeds cache entry limit (%d bytes)", limit)
+	return fmt.Errorf("%w: limit %d bytes", ErrCacheTooLarge, limit)
 }
 
 func isFormatUnavailableErr(err error) bool {
