@@ -793,12 +793,17 @@ func (s *Service) slotChoices(slots []versionSlot, ranked []candidate, auto core
 	return s.slotPicks(slots, ranked, auto, core.ResolveRequest{}, nil, false)
 }
 
-// menuSlotPicks gives ordinary choices first pick of releases and adds only
-// language slots backed by a release that contributes a missing language.
-// Removing a slot frees space for an ordinary choice that may cover more.
+// menuSlotPicks keeps wanted language slots before releases are ranked.
+// With ranked releases, ordinary choices get first pick and language slots
+// are kept only when they contribute missing audio.
 func (s *Service) menuSlotPicks(profile core.QualityProfile, req core.ResolveRequest, limit int, langs []string, ranked []candidate, auto core.Release, titleVC *ViewerChoice) ([]versionSlot, []core.Release) {
 	if len(ranked) == 0 {
-		langs = nil
+		original := titleOriginalLanguage(req.Title)
+		langs = slices.DeleteFunc(slices.Clone(langs), func(lang string) bool {
+			return languageCovered([]string{original}, lang)
+		})
+		slots := s.configuredSlots(profile, req.Client, limit, langs)
+		return slots, s.slotPicks(slots, ranked, auto, req, titleVC, len(langs) > 0)
 	}
 	for {
 		slots := s.configuredSlots(profile, req.Client, limit, langs)
