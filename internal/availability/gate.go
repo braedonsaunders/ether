@@ -562,7 +562,7 @@ func (s *Service) matchRetainedAndOpenGate(ctx context.Context, titles map[core.
 			toInsert = append(toInsert, o)
 			continue
 		}
-		if st.state != "verified" || o.t.Adult || (!o.t.IsReleased(input.now) && o.t.Type != core.TypeEpisode) {
+		if st.state != "verified" || unverifiableHTTPStream(o.r, cmp.Or(o.r.Protocol, o.feed.Protocol)) || o.t.Adult || (!o.t.IsReleased(input.now) && o.t.Type != core.TypeEpisode) {
 			continue
 		}
 		acceptable[o.t.Key] = true

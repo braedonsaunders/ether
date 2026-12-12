@@ -1,0 +1,152 @@
+package availability
+
+import (
+	"cmp"
+	"context"
+	"time"
+
+	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/releaseparse"
+	"github.com/braedonsaunders/ether/internal/store"
+)
+
+type gateCarryReview struct {
+	policy string
+	cursor core.RatingKey
+	next   time.Time
+}
+
+// reviewCarriedGates walks a small indexed batch per monitor cycle. Existing
+// admissions stay visible until current local evidence establishes that none
+// of a title's retained candidates qualify. Missing evidence, temporary
+// failures, and accepted but unverified candidates leave the admission carried.
+func (s *Service) reviewCarriedGates(ctx context.Context) (bool, error) {
+	input := s.discoverySnapshot()
+	policy := input.gatePolicy
+	if s.carryReview.policy != policy {
+		s.carryReview = gateCarryReview{policy: policy}
+	}
+	if input.now.Before(s.carryReview.next) {
+		return false, nil
+	}
+
+	const batchSize = 16
+	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT g.rating_key FROM availability_gate g
+ WHERE g.closed=0 AND g.rating_key>? AND NOT EXISTS (
+ SELECT 1 FROM availability_gate current_gate WHERE current_gate.policy=? AND current_gate.rating_key=g.rating_key)
+ ORDER BY g.rating_key LIMIT ?`, int64(s.carryReview.cursor), policy, batchSize)
+	if err != nil {
+		return false, err
+	}
+	var keys []core.RatingKey
+	for rows.Next() {
+		var key core.RatingKey
+		if err := rows.Scan(&key); err != nil {
+			rows.Close()
+			return false, err
+		}
+		keys = append(keys, key)
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return false, err
+	}
+	if len(keys) == 0 {
+		s.carryReview.cursor = 0
+		s.carryReview.next = input.now.Add(time.Hour)
+		return false, nil
+	}
+
+	ctx = offRequest(core.WithLocalResponse(ctx))
+	titles, err := s.gateSeedTitles(ctx, keys, input.now)
+	if err != nil {
+		return false, err
+	}
+	rejected, err := s.rejectedCarriedGates(ctx, input, keys, titles)
+	if err != nil || s.currentGatePolicy() != policy {
+		return false, err
+	}
+	closed := false
+	for _, key := range rejected {
+		res, err := s.db.ExecContext(ctx, `INSERT INTO availability_gate(policy,rating_key,first_playable_at,updated_at,closed)
+ VALUES(?,?,0,?,1) ON CONFLICT(policy,rating_key) DO NOTHING`, policy, int64(key), input.now.Unix())
+		if err != nil {
+			return closed, err
+		}
+		if n, _ := res.RowsAffected(); n > 0 {
+			closed = true
+			s.checksSeeded = false
+			s.gateChanged()
+		}
+	}
+	s.carryReview.cursor = keys[len(keys)-1]
+	return closed, nil
+}
+
+func (s *Service) rejectedCarriedGates(ctx context.Context, input discoverySnapshot, keys []core.RatingKey, titles map[core.RatingKey]*core.Title) ([]core.RatingKey, error) {
+	feeds := make(map[string]core.ReleaseFeed, len(input.feeds))
+	for _, f := range input.feeds {
+		feeds[f.ID] = f
+	}
+	args := make([]any, 0, len(keys)+1)
+	args = append(args, input.retentionCutoff().Unix())
+	for _, key := range keys {
+		args = append(args, int64(key))
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT rating_key,source_id,generation,payload FROM availability_releases
+ WHERE last_seen>=? AND rating_key IN (`+store.Placeholders(len(keys))+`)`, args...)
+	if err != nil {
+		return nil, err
+	}
+	var pairs []feedPair
+	seen := make(map[core.RatingKey]bool)
+	keep := make(map[core.RatingKey]bool)
+	for rows.Next() {
+		var key core.RatingKey
+		var source, generation, payload string
+		if err := rows.Scan(&key, &source, &generation, &payload); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		t := titles[key]
+		if t == nil || t.Adult || !input.needsEvidence(*t) {
+			continue
+		}
+		f := feeds[source]
+		r, err := s.decode(payload)
+		if err != nil || (source != "probe" && (f.ID == "" || f.Generation != generation)) {
+			keep[key] = true
+			continue
+		}
+		seen[key] = true
+		r.Protocol = cmp.Or(r.Protocol, f.Protocol)
+		if !input.usable(r.Protocol) || unverifiableHTTPStream(r, r.Protocol) ||
+			(source != "probe" && !selected(input.availability.IndexerIDs, source)) {
+			continue
+		}
+		if r.Info.Title == "" && r.Name != "" {
+			r.Info = releaseparse.Parse(r.Name)
+		}
+		pairs = append(pairs, feedPair{t: t, r: r})
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return nil, err
+	}
+	rejected := make([]bool, len(pairs))
+	s.judgeWithRejections(ctx, pairs, false, rejected)
+	for i, pair := range pairs {
+		if !rejected[i] {
+			keep[pair.t.Key] = true
+		}
+	}
+	var closed []core.RatingKey
+	for _, key := range keys {
+		if seen[key] && !keep[key] {
+			closed = append(closed, key)
+		}
+	}
+	return closed, ctx.Err()
+}

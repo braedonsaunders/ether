@@ -97,6 +97,7 @@ type Service struct {
 	gateRev              atomic.Uint64
 	gateSeeds            map[string]gateSeedState // guarded by visibilityMu
 	lastVerifyPolicy     string
+	carryReview          gateCarryReview // guarded by runMu
 	checksSeeded         bool
 	checksCatalogGen     uint64
 	checksCatalogPtr     any
@@ -523,6 +524,13 @@ func (s *Service) cycle(ctx context.Context, seedDiscovery bool) error {
 				s.log.Warn("release feed sync failed", "source", w.f.Name, "error", err)
 			}
 		}
+	}
+	if s.hasGateTable && s.checksEnabled(cfg) {
+		closed, err := s.reviewCarriedGates(ctx)
+		if err != nil {
+			return err
+		}
+		seedDiscovery = seedDiscovery || closed
 	}
 	if err := s.probeDue(ctx, seedDiscovery); err != nil && !benign(err) {
 		s.log.Warn("availability title probe failed", "error", err)
