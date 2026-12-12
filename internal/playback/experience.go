@@ -225,6 +225,9 @@ func (m *Manager) NotePlayerFailure(id string) {
 	s.mu.Lock()
 	pictured := !s.exp.pictureAt.IsZero()
 	existing := s.exp.failure
+	if !pictured && existing == "" {
+		s.exp.noteRequest(s.startedAt)
+	}
 	s.mu.Unlock()
 	if existing != "" {
 		return
