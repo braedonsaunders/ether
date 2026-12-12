@@ -66,6 +66,9 @@ func (s *Service) NamedFacetIDs(ctx context.Context, viewer *core.Viewer, _ core
 		return nil, err
 	}
 	title := loaded.title
+	if title == nil {
+		return nil, core.ErrNotFound
+	}
 	values := title.Genres
 	if kind == "studio" {
 		values = title.Studios
@@ -98,7 +101,7 @@ func namedFacetMemoKey(s *Service, viewer int64, key core.RatingKey, kind string
 // visibility and fact checks as NamedFacetIDs. Only this read request retains
 // the partial rows; scalar calls keep their existing full-title fallback.
 func (s *Service) PrefetchNamedFacetIDs(ctx context.Context, viewer *core.Viewer, keys []core.RatingKey, kind string) error {
-	if len(keys) > 256 {
+	if len(keys) > 500 {
 		return errors.New("experience: too many facet titles")
 	}
 	if !reqmemo.Active(ctx) || len(keys) == 0 {
@@ -122,8 +125,15 @@ func (s *Service) PrefetchNamedFacetIDs(ctx context.Context, viewer *core.Viewer
 	if err != nil {
 		return err
 	}
-	if rows == nil {
-		return nil
+	partial := rows != nil
+	if !partial {
+		if s.d.CachedGetMany == nil {
+			return nil
+		}
+		rows, err = s.d.CachedGetMany(ctx, keys)
+		if err != nil {
+			return err
+		}
 	}
 	titles := make([]core.Title, 0, len(rows))
 	for key, row := range rows {
@@ -133,12 +143,23 @@ func (s *Service) PrefetchNamedFacetIDs(ctx context.Context, viewer *core.Viewer
 	}
 	members := s.sectionOrFilterAllowedBatch(ctx, active, titles, s.d.Visibility.SectionFor)
 	visibility := withoutSectionCheck(s.d.Visibility)
-	for _, title := range titles {
-		key := title.Key
-		if !members[key] || !visibility.Visible(ctx, active, &title) {
+	admitted := make(map[core.RatingKey]core.Title, len(titles))
+	for _, title := range visibility.Available(ctx, active, titles) {
+		if members[title.Key] && visibility.Playable(ctx, active, &title) {
+			admitted[title.Key] = title
+		}
+	}
+	for _, key := range keys {
+		title, ok := admitted[key]
+		var result namedFacetTitle
+		if ok {
+			result.title = &title
+		} else if !partial {
+			// A scalar cached lookup can admit extra cases, such as a title
+			// with a pinned child. Leave these misses to that reader.
 			continue
 		}
-		if _, err := reqmemo.Do(ctx, namedFacetMemoKey(s, active.ID, key, kind), func() (namedFacetTitle, error) { return namedFacetTitle{&title}, nil }); err != nil {
+		if _, err := reqmemo.Do(ctx, namedFacetMemoKey(s, active.ID, key, kind), func() (namedFacetTitle, error) { return result, nil }); err != nil {
 			return err
 		}
 	}

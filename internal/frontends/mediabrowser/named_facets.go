@@ -95,7 +95,7 @@ func (i *instance) prefetchGenreItems(r *http.Request, viewer *frontend.Viewer, 
 			keys = append(keys, title.Key)
 		}
 	}
-	for start := 0; start < len(keys); start += 256 {
-		_ = facets.PrefetchNamedFacetIDs(r.Context(), viewer, keys[start:min(start+256, len(keys))], "genre")
+	for start := 0; start < len(keys); start += 500 {
+		_ = facets.PrefetchNamedFacetIDs(r.Context(), viewer, keys[start:min(start+500, len(keys))], "genre")
 	}
 }
