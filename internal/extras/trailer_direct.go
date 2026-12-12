@@ -175,12 +175,13 @@ func (s *Service) openTrailerHTTP(ctx context.Context, source Resolved, method, 
 			return nil, core.ErrNotAvailable
 		}
 		guarded := *client
+		checkRedirect := client.CheckRedirect
 		guarded.CheckRedirect = func(next *http.Request, via []*http.Request) error {
 			if len(via) >= 3 || !allowURL(next.URL.String()) {
 				return core.ErrNotAvailable
 			}
-			if client.CheckRedirect != nil {
-				return client.CheckRedirect(next, via)
+			if checkRedirect != nil {
+				return checkRedirect(next, via)
 			}
 			return nil
 		}
