@@ -674,13 +674,20 @@ func (i *instance) fillSeriesTitles(r *http.Request, viewer *frontend.Viewer, ti
 				continue
 			}
 			show := parentShowKey(title)
-			if _, seen := names[show]; show.IsPluginKey() && !seen {
+			if _, seen := names[show]; show != 0 && !seen {
 				keys = append(keys, show)
 				names[show] = ""
 			}
 		}
 		if len(keys) > 0 {
 			parents, _ := batch.BatchTitles(r.Context(), viewer, keys)
+			// Keep the stored lookup as a fallback for catalogue shows that
+			// the batch reader could not supply.
+			for _, key := range keys {
+				if !key.IsPluginKey() {
+					delete(names, key)
+				}
+			}
 			for _, parent := range parents {
 				if parent.Title != "" && (parent.Type == "" || parent.Type == "show") {
 					names[parent.Key] = parent.Title

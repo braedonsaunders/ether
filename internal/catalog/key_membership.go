@@ -1,6 +1,7 @@
 package catalog
 
 import (
+	"database/sql"
 	"encoding/binary"
 	"encoding/hex"
 	"hash/fnv"
@@ -19,6 +20,10 @@ const inlineKeyLimit = 256
 // array, so the statement, its plan cache entry and the bind cost stay
 // small and the database builds one lookup index for the whole set.
 func (c *Catalog) keyMembership(col string, not bool, keys []core.RatingKey) (string, []any) {
+	return ratingKeyMembership(c.db, col, not, keys)
+}
+
+func ratingKeyMembership(db *sql.DB, col string, not bool, keys []core.RatingKey) (string, []any) {
 	op := " IN "
 	if not {
 		op = " NOT IN "
@@ -39,7 +44,7 @@ func (c *Catalog) keyMembership(col string, not bool, keys []core.RatingKey) (st
 		b = strconv.AppendInt(b, int64(k), 10)
 	}
 	b = append(b, ']')
-	if store.DialectOf(c.db) == store.Postgres {
+	if store.DialectOf(db) == store.Postgres {
 		return col + op + "(SELECT CAST(value AS BIGINT) FROM json_array_elements_text(CAST(? AS JSON)))", []any{string(b)}
 	}
 	return col + op + "(SELECT value FROM json_each(?))", []any{string(b)}

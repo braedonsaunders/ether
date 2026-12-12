@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -142,6 +143,11 @@ func (i *instance) libraryActivity(w http.ResponseWriter, r *http.Request, lates
 			played = false
 		}
 		ctx := frontend.WithLatestPlayed(r.Context(), played)
+		if i.host.Experience != nil {
+			// Keep Latest on stored titles. A stale parent can refresh in the
+			// background while the entire page uses its mirrored facts.
+			ctx = i.host.Experience.NoProviderWait(ctx)
+		}
 		query := frontend.ItemQuery{MediaBrowserTypes: true}
 		parseIncludedItemTypes(r, &query)
 		r = r.WithContext(frontend.WithLatestTypes(ctx, query))
@@ -360,7 +366,10 @@ func resumeUnderParentTypes(r *http.Request) []frontend.MediaType {
 
 func (i *instance) writeListedTitles(w http.ResponseWriter, r *http.Request, viewer *frontend.Viewer, titles []frontend.Title, added map[frontend.RatingKey]any, total int, totalExact bool, offset int, latest bool) {
 	if latest {
-		r = i.noteUnplayedCounts(r, viewer, titles)
+		if i.protocol == "jellyfin" {
+			r = i.noteUnplayedCounts(r, viewer, titles)
+		}
+		r = r.WithContext(i.host.WithReleaseSummaryPage(r.Context(), titles, time.Now()))
 	}
 	keys := make([]frontend.RatingKey, 0, len(titles))
 	for _, title := range titles {
@@ -373,10 +382,23 @@ func (i *instance) writeListedTitles(w http.ResponseWriter, r *http.Request, vie
 	}
 	r = i.withLibraryCardArtwork(r, viewer, "")
 	images, paths := i.gridImagesFor(r, titles), i.virtualPaths(r, viewer, keys)
-	i.prefetchParentArtwork(r, titles)
+	if !latest {
+		i.prefetchParentArtwork(r, titles)
+	}
 	ratingFacts := i.pageRatingFacts(r, viewer, titles)
 	i.fillSeriesTitles(r, viewer, titles)
+	if latest && i.protocol == "jellyfin" {
+		i.prefetchSeriesFacts(r, viewer, titles)
+		i.prefetchGenreItems(r, viewer, titles)
+	}
 	r = i.pageEditions(r, viewer, keys)
+	if latest && i.protocol == "jellyfin" && fieldSet(r)["mediasources"] {
+		if batch, ok := i.host.Editions.(interface {
+			WithListedVersionPage(context.Context, []frontend.Title) context.Context
+		}); ok {
+			r = r.WithContext(batch.WithListedVersionPage(r.Context(), titles))
+		}
+	}
 	i.primeTitleLibraries(r, viewer, titles)
 	items := make([]any, 0, len(titles))
 	for _, title := range titles {

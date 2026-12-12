@@ -167,21 +167,23 @@ func (i *instance) gridImagesWithParents(r *http.Request, titles []frontend.Titl
 	for _, title := range titles {
 		seen[title.Key] = true
 	}
-	var parents []frontend.RatingKey
+	parents := map[frontend.RatingKey]bool{}
 	for _, title := range titles {
 		if title.Type != "episode" && title.Type != "season" {
 			continue
 		}
 		show := parentShowKey(title)
-		if _, ok := cache[show]; show == 0 || ok || seen[show] {
+		if _, ok := cache[show]; show == 0 || ok {
 			continue
 		}
-		seen[show] = true
-		parents = append(parents, show)
-		batch = append(batch, frontend.Title{Key: show})
+		parents[show] = true
+		if !seen[show] {
+			batch = append(batch, frontend.Title{Key: show})
+			seen[show] = true
+		}
 	}
 	rows := i.gridImageRows(r, batch, nil, nil)
-	for _, key := range parents {
+	for key := range parents {
 		cache[key] = rows[key]
 	}
 	return rows
@@ -235,8 +237,10 @@ func (i *instance) gridImageRows(r *http.Request, titles []frontend.Title, keys 
 	token := authhdr.MediaBrowserToken(r)
 	if len(titles) > 0 {
 		if signer, ok := i.host.ImageGrants.(frontend.ImagePageSigner); ok {
-			for start := 0; start < len(titles); start += 50 {
-				end := min(start+50, len(titles))
+			// A full browse page and its distinct parents fit one signing call.
+			const pageBatch = 1000
+			for start := 0; start < len(titles); start += pageBatch {
+				end := min(start+pageBatch, len(titles))
 				rows, err := signer.SignPage(r.Context(), frontend.ImagePageRequest{Ranked: rankedRowRanks(r), Credential: token, Device: device(r), Titles: titles[start:end], Kinds: gridKinds(kinds)})
 				if err != nil {
 					continue

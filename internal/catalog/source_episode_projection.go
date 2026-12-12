@@ -69,64 +69,62 @@ func (c *Catalog) readShowOrders(ctx context.Context, keys []core.RatingKey) (ma
 
 func (c *Catalog) queryShowOrders(ctx context.Context, keys []core.RatingKey) (map[core.RatingKey]showOrder, error) {
 	out := make(map[core.RatingKey]showOrder, len(keys))
-	for part := range store.Chunks(keys, 200) {
-		args := make([]any, len(part))
-		for i, k := range part {
-			args[i] = k
-		}
-		rows, err := c.db.QueryContext(ctx, `SELECT `+prefixedCols("t")+`,COALESCE(o.provider,''),COALESCE(o.order_kind,'')
- FROM catalog_titles t LEFT JOIN catalog_episode_order o ON o.show_key=t.key WHERE t.type='show' AND t.key IN (`+placeholders(len(args))+`)`, args...)
+	if len(keys) == 0 {
+		return out, nil
+	}
+	filter, args := c.keyMembership("t.key", false, keys)
+	rows, err := c.db.QueryContext(ctx, `SELECT `+prefixedCols("t")+`,COALESCE(o.provider,''),COALESCE(o.order_kind,'')
+ FROM catalog_titles t LEFT JOIN catalog_episode_order o ON o.show_key=t.key WHERE t.type='show' AND `+filter, args...)
+	if err != nil {
+		return nil, err
+	}
+	var items []showOrder
+	for rows.Next() {
+		var override core.EpisodeOrder
+		st, err := scanTitle(extraScan{rows, []any{&override.Source, &override.Kind}})
 		if err != nil {
+			rows.Close()
 			return nil, err
 		}
-		var items []showOrder
-		for rows.Next() {
-			var override core.EpisodeOrder
-			st, err := scanTitle(extraScan{rows, []any{&override.Source, &override.Kind}})
+		items = append(items, showOrder{title: st.t, order: override})
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return nil, err
+	}
+	var defaults map[core.RatingKey]EffectiveEpisodeOrder
+	batch := c.episodeOrderBatchDefault.Load()
+	if batch != nil && ctx.Value(resolvingEpisodeDefault{}) == nil {
+		var unresolved []core.Title
+		for _, item := range items {
+			if item.order.Source == "" && item.title.ManualType != "show" {
+				unresolved = append(unresolved, item.title)
+			}
+		}
+		if len(unresolved) > 0 {
+			var err error
+			defaults, err = (*batch)(context.WithValue(ctx, resolvingEpisodeDefault{}, true), unresolved)
 			if err != nil {
-				rows.Close()
 				return nil, err
 			}
-			items = append(items, showOrder{title: st.t, order: override})
 		}
-		err = rows.Err()
-		rows.Close()
-		if err != nil {
-			return nil, err
-		}
-		var defaults map[core.RatingKey]EffectiveEpisodeOrder
-		batch := c.episodeOrderBatchDefault.Load()
-		if batch != nil && ctx.Value(resolvingEpisodeDefault{}) == nil {
-			var unresolved []core.Title
-			for _, item := range items {
-				if item.order.Source == "" && item.title.ManualType != "show" {
-					unresolved = append(unresolved, item.title)
-				}
-			}
-			if len(unresolved) > 0 {
-				var err error
-				defaults, err = (*batch)(context.WithValue(ctx, resolvingEpisodeDefault{}, true), unresolved)
+	}
+	for _, item := range items {
+		if item.title.ManualType == "show" {
+			item.order = manualAired
+		} else if item.order.Source == "" {
+			if batch != nil {
+				item.order = normalizeLibraryEpisodeOrder(&item.title, defaults[item.title.Key]).LibraryDefault
+			} else {
+				cfg, err := c.episodeLibraryDefault(ctx, &item.title)
 				if err != nil {
 					return nil, err
 				}
+				item.order = cfg.LibraryDefault
 			}
 		}
-		for _, item := range items {
-			if item.title.ManualType == "show" {
-				item.order = manualAired
-			} else if item.order.Source == "" {
-				if batch != nil {
-					item.order = normalizeLibraryEpisodeOrder(&item.title, defaults[item.title.Key]).LibraryDefault
-				} else {
-					cfg, err := c.episodeLibraryDefault(ctx, &item.title)
-					if err != nil {
-						return nil, err
-					}
-					item.order = cfg.LibraryDefault
-				}
-			}
-			out[item.title.Key] = item
-		}
+		out[item.title.Key] = item
 	}
 	return out, nil
 }

@@ -153,22 +153,13 @@ func applyAiredCounts(ctx context.Context, db *sql.DB, now time.Time, items []*c
 }
 
 func queryAiredCounts(ctx context.Context, db *sql.DB, now time.Time, showKeys []core.RatingKey) (airedResult, error) {
-	showArgs := make([]any, len(showKeys))
-	for i, k := range showKeys {
-		showArgs[i] = int64(k)
-	}
+	showFilter, showArgs := ratingKeyMembership(db, "show_key", false, showKeys)
 	seasons := map[airedSeasonID]*seasonAired{}
 	hasSeasonRows := map[core.RatingKey]bool{}
 	var order []airedSeasonID
 	nowTS := now.Unix()
-	// Chunk the deduplicated showArgs (same 200 as hydrateSlice): a single
-	// IN (...) over a large slice overflows SQLite's bound-variable limit.
-	// Each show lands in exactly one chunk, so seasons/order and the
-	// per-season GROUP BY aggregates accumulate exactly as unchunked.
-	const batch = 200
-	for chunk := range store.Chunks(showArgs, batch) {
-		part := chunk
-		rows, err := db.QueryContext(ctx, `SELECT show_key,season,released_ts,child_count FROM catalog_titles WHERE `+airedTypeColumn(db)+`='season' AND show_key IN (`+placeholders(len(part))+`)`, part...)
+	{
+		rows, err := db.QueryContext(ctx, `SELECT show_key,season,released_ts,child_count FROM catalog_titles WHERE `+airedTypeColumn(db)+`='season' AND `+showFilter, showArgs...)
 		if err != nil {
 			return airedResult{}, err
 		}
@@ -193,13 +184,12 @@ func queryAiredCounts(ctx context.Context, db *sql.DB, now time.Time, showKeys [
 			return airedResult{}, err
 		}
 	}
-	for chunk := range store.Chunks(showArgs, batch) {
-		part := chunk
+	{
 		// COUNT(CASE ...) rather than SUM so both SQLite and PostgreSQL return
 		// an integer.
 		rows, err := db.QueryContext(ctx, `SELECT show_key,season,COUNT(*),COUNT(CASE WHEN release_known=1 AND released_ts<=? AND adult=0 THEN 1 END),
 			COALESCE(MIN(CASE WHEN release_known=1 AND released_ts<=? AND adult=0 THEN released_ts END),0)
-			FROM catalog_titles WHERE `+airedTypeColumn(db)+`='episode' AND adult IS NOT NULL AND show_key IN (`+placeholders(len(part))+`) GROUP BY show_key,season`, append([]any{nowTS, nowTS}, part...)...)
+			FROM catalog_titles WHERE `+airedTypeColumn(db)+`='episode' AND adult IS NOT NULL AND `+showFilter+` GROUP BY show_key,season`, append([]any{nowTS, nowTS}, showArgs...)...)
 		if err != nil {
 			return airedResult{}, err
 		}

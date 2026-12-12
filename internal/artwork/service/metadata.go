@@ -8,6 +8,7 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"image"
 	"strconv"
 	"sync"
@@ -207,16 +208,18 @@ func (q *MetadataQueue) Preload(ctx context.Context, items []artworkMetadataLook
 	var loaded []staleEntry
 	if len(dbMisses) > 0 {
 		loadCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
-		for part := range store.Chunks(dbMisses, 200) {
-			args := make([]any, len(part))
-			for i, m := range part {
-				args[i] = m.key
-			}
-			rows, err := q.db.QueryContext(loadCtx, `SELECT image_key,width,height,blurhash,thumbhash,used_at FROM artwork_image_metadata WHERE image_key IN (`+placeholders(len(part))+`)`, args...)
-			if err != nil {
-				continue
-			}
-			found := make(map[string]artworkMetadata, len(part))
+		keys := make([]string, len(dbMisses))
+		for i, m := range dbMisses {
+			keys[i] = m.key
+		}
+		payload, _ := json.Marshal(keys)
+		keySource := "SELECT value FROM json_each(?)"
+		if store.DialectOf(q.db) == store.Postgres {
+			keySource = "SELECT value FROM json_array_elements_text(CAST(? AS JSON))"
+		}
+		rows, err := q.db.QueryContext(loadCtx, `SELECT image_key,width,height,blurhash,thumbhash,used_at FROM artwork_image_metadata WHERE image_key IN (`+keySource+`)`, string(payload))
+		if err == nil {
+			found := make(map[string]artworkMetadata, len(dbMisses))
 			for rows.Next() {
 				var k string
 				var md artworkMetadata
@@ -226,14 +229,13 @@ func (q *MetadataQueue) Preload(ctx context.Context, items []artworkMetadataLook
 			}
 			rowsErr := rows.Err()
 			rows.Close()
-			if rowsErr != nil {
-				continue
-			}
-			for _, m := range part {
-				if md, ok := found[m.key]; ok && (md.blurhash != "" || md.thumbhash != "") {
-					loaded = append(loaded, staleEntry{key: m.key, req: m.req, md: md})
-				} else {
-					checkedMisses[m.key] = true
+			if rowsErr == nil {
+				for _, m := range dbMisses {
+					if md, ok := found[m.key]; ok && md.blurhash != "" {
+						loaded = append(loaded, staleEntry{key: m.key, req: m.req, md: md})
+					} else {
+						checkedMisses[m.key] = true
+					}
 				}
 			}
 		}

@@ -123,16 +123,44 @@ func (c *Catalog) arrLibraryDownloadedForViewer(ctx context.Context, key core.Ra
 }
 
 func (c *Catalog) arrLibraryDownloaded(ctx context.Context, key core.RatingKey, libraryScope string, args []any) bool {
+	var one int
+	if c.db.QueryRowContext(ctx, "SELECT 1 FROM catalog_titles t WHERE t.key=? AND t.adult=0 AND EXISTS "+
+		c.arrDownloadMatchSQL(libraryScope), append([]any{key}, args...)...).Scan(&one) == nil {
+		return true
+	}
+	return c.localLibraryMatched(ctx, key, libraryScope, args)
+}
+
+func (c *Catalog) arrDownloadMatchSQL(libraryScope string) string {
 	source, library := c.arrLibrarySQL()
 	downloaded := "(EXISTS (SELECT 1 FROM arr_downloaded_titles d WHERE d.source_id=" + source +
 		" AND d.key=t.key AND d.kind=t.type) OR (t.type='season' AND " + arrChildDownloaded("t", source, core.TypeSeason) +
 		") OR (t.type='episode' AND " + arrChildDownloaded("t", source, core.TypeEpisode) + "))"
-	var one int
-	if c.db.QueryRowContext(ctx, "SELECT 1 FROM catalog_titles t WHERE t.key=? AND t.adult=0 AND EXISTS "+
-		"(SELECT 1 FROM libraries l WHERE "+library+libraryScope+" AND "+downloaded+")", append([]any{key}, args...)...).Scan(&one) == nil {
-		return true
+	return "(SELECT 1 FROM libraries l WHERE " + library + libraryScope + " AND " + downloaded + ")"
+}
+
+// ArrLibraryDownloadedMany reports the same downloaded and matched local
+// titles as ArrLibraryDownloaded for a page of release notices.
+func (c *Catalog) ArrLibraryDownloadedMany(ctx context.Context, keys []core.RatingKey) (map[core.RatingKey]bool, error) {
+	out := make(map[core.RatingKey]bool)
+	if len(keys) == 0 {
+		return out, nil
 	}
-	return c.localLibraryMatched(ctx, key, libraryScope, args)
+	filter, args := c.keyMembership("t.key", false, keys)
+	rows, err := c.db.QueryContext(ctx, "SELECT t.key FROM catalog_titles t WHERE "+filter+" AND t.adult=0 AND (EXISTS "+
+		c.arrDownloadMatchSQL("")+" OR EXISTS "+localLibraryMatchSQL("")+")", args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var key core.RatingKey
+		if err := rows.Scan(&key); err != nil {
+			return nil, err
+		}
+		out[key] = true
+	}
+	return out, rows.Err()
 }
 
 // ArrChildren lists the mirrored children reported downloaded by the supplied
