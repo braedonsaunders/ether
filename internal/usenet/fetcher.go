@@ -660,27 +660,30 @@ func (p *pool) meteredBody(ctx context.Context, id string, groups []string, prio
 	var part *yenc.Part
 	err := p.withConn(ctx, prio, func(c *Conn) error {
 		const chunk = 256 << 10
-		if err := core.SpendBackground(ctx, "bytes", "usenet", chunk); err != nil {
+		settle, err := core.ReserveBackground(ctx, "bytes", "usenet", chunk)
+		if err != nil {
 			return err
 		}
-		reserved := int64(chunk)
+		// A chunk is reserved only once the previous one is used up, so
+		// only the latest charge can have bytes to return: keep its
+		// settlement and the wire position it started at.
 		before := c.wireBytes()
 		var spendErr error
 		c.wireConn.readLimit = func(want int) (int, error) {
-			left := reserved - (c.wireBytes() - before)
+			left := chunk - (c.wireBytes() - before)
 			if left == 0 {
-				spendErr = core.SpendBackground(ctx, "bytes", "usenet", chunk)
+				var next func(int64)
+				next, spendErr = core.ReserveBackground(ctx, "bytes", "usenet", chunk)
 				if spendErr != nil {
 					return 0, spendErr
 				}
-				reserved += chunk
-				left = chunk
+				settle, before, left = next, c.wireBytes(), chunk
 			}
 			return min(want, int(left)), nil
 		}
 		defer func() {
 			c.wireConn.readLimit = nil
-			core.SettleBackground(ctx, "bytes", "usenet", reserved, c.wireBytes()-before)
+			settle(c.wireBytes() - before)
 		}()
 		if p.o.UseGroup && len(groups) > 0 && !slices.Contains(groups, c.CurrentGroup()) {
 			if err := c.Group(ctx, groups[0]); err != nil && !errors.Is(err, ErrNoSuchGroup) {
@@ -691,7 +694,6 @@ func (p *pool) meteredBody(ctx context.Context, id string, groups []string, prio
 				return err
 			}
 		}
-		var err error
 		part, err = c.BodyDecode(ctx, id, &yenc.DecodeOptions{MaxSize: p.o.MaxArticleSize})
 		if spendErr != nil {
 			_ = c.Close()
@@ -1939,11 +1941,7 @@ func (p *pool) reserveBackgroundBody(ctx context.Context) (settle func(used int6
 	if !core.IsBackgroundCheck(ctx) {
 		return func(int64) {}, nil
 	}
-	reserved := maxEncodedBody(p.o.MaxArticleSize)
-	if err := core.SpendBackground(ctx, "bytes", "usenet", reserved); err != nil {
-		return nil, err
-	}
-	return func(used int64) { core.SettleBackground(ctx, "bytes", "usenet", reserved, used) }, nil
+	return core.ReserveBackground(ctx, "bytes", "usenet", maxEncodedBody(p.o.MaxArticleSize))
 }
 
 // readBoundedLine reads one CRLF line straight from the connection buffer,

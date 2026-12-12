@@ -64,7 +64,7 @@ func (s *Service) budgetContext(ctx context.Context, kind requestKind) context.C
 		}
 		switch resource {
 		case "bytes":
-			return s.spend(ctx, "bytes", n, live.CheckBytes)
+			return s.spendBytes(ctx, n, live.CheckBytes)
 		case "grab":
 			if kind != verifyCheck {
 				return s.spend(ctx, "grabs", n, int64(live.Grabs))
@@ -74,7 +74,7 @@ func (s *Service) budgetContext(ctx context.Context, kind requestKind) context.C
 			if grabAdmitted {
 				return s.spend(ctx, "grabs", n, int64(live.Grabs))
 			}
-			err := s.spendPaced(ctx, "grabs", n, int64(live.Grabs))
+			_, err := s.spendPaced(ctx, "grabs", n, int64(live.Grabs))
 			grabAdmitted = err == nil
 			return err
 		case "debrid":
@@ -102,20 +102,22 @@ func (s *Service) budgetContext(ctx context.Context, kind requestKind) context.C
 					return err
 				}
 			}
-			if err := s.spend(ctx, indexerBucket(f.ID), n, max(0, limit-headRoom)); err != nil {
+			indexerDay, err := s.spendDay(ctx, indexerBucket(f.ID), n, max(0, limit-headRoom))
+			if err != nil {
 				return err
 			}
 			isFeedPage := f.DailyFeedLimit > 0 && core.IndexerPurpose(ctx) == core.IndexerPurposeFeed
+			var pagesDay string
 			if isFeedPage {
-				if err := s.spend(ctx, feedPagesBucket(f.ID), n, max(0, int64(f.DailyFeedLimit)-headRoom)); err != nil {
-					s.refund(ctx, indexerBucket(f.ID), n)
+				if pagesDay, err = s.spendDay(ctx, feedPagesBucket(f.ID), n, max(0, int64(f.DailyFeedLimit)-headRoom)); err != nil {
+					s.refundDay(ctx, indexerDay, indexerBucket(f.ID), n)
 					return err
 				}
 			}
 			if err := s.spendTotal(ctx, kind, budgets, sources, n); err != nil {
-				s.refund(ctx, indexerBucket(f.ID), n)
+				s.refundDay(ctx, indexerDay, indexerBucket(f.ID), n)
 				if isFeedPage {
-					s.refund(ctx, feedPagesBucket(f.ID), n)
+					s.refundDay(ctx, pagesDay, feedPagesBucket(f.ID), n)
 				}
 				return err
 			}
@@ -252,12 +254,13 @@ func (s *Service) pageRoom(ctx context.Context, f core.ReleaseFeed, budgets conf
 // spendPaced admits the first operation immediately, then spaces subsequent
 // operations by their share of a day. Unused slots do not accumulate. The
 // shared budget row keeps the spacing across restarts, leaders and midnight.
-func (s *Service) spendPaced(ctx context.Context, resource string, n, limit int64) error {
+// It reports the day row it charged.
+func (s *Service) spendPaced(ctx context.Context, resource string, n, limit int64) (day string, err error) {
 	if n <= 0 {
-		return nil
+		return "", nil
 	}
 	if n > limit {
-		return core.ErrBudgetExhausted
+		return "", core.ErrBudgetExhausted
 	}
 	now := s.now().UTC()
 	const secondsPerDay = int64(24 * time.Hour / time.Second)
@@ -273,16 +276,16 @@ func (s *Service) spendPaced(ctx context.Context, resource string, n, limit int6
 		now.Format("2006-01-02"), resource, n, limit, now.Unix(),
 		now.AddDate(0, 0, -1).Format("2006-01-02"), resource, cutoff, limit-n, cutoff)
 	if err != nil {
-		return err
+		return "", err
 	}
 	count, err := res.RowsAffected()
 	if err != nil {
-		return err
+		return "", err
 	}
 	if count == 0 {
-		return core.ErrBudgetExhausted
+		return "", core.ErrBudgetExhausted
 	}
-	return nil
+	return now.Format("2006-01-02"), nil
 }
 
 // used is today's count for an allowance.
@@ -320,17 +323,42 @@ func (s *Service) pace(ctx context.Context, id string) error {
 	return nil
 }
 
-// settle returns n reserved units a background read did not use. Only the
-// byte allowance is reserved ahead of an unknown cost.
-func (s *Service) settle(ctx context.Context, resource string, n int64) {
-	if resource == "bytes" {
-		s.refund(ctx, "bytes", n)
+// spendBytes charges n bytes and notes the charge on the reservation's
+// receipt (core.ReserveBackground), so settle returns unused bytes to the
+// day they were charged on.
+func (s *Service) spendBytes(ctx context.Context, n, limit int64) error {
+	day, err := s.spendDay(ctx, "bytes", n, limit)
+	if err == nil {
+		core.BackgroundReceiptFrom(ctx).Charged(day, "bytes", n)
 	}
+	return err
+}
+
+// settle returns n reserved units a background read did not use. Only the
+// byte allowance is reserved ahead of an unknown cost. A reservation's
+// receipt bounds the refund to what it charged, on the day it charged;
+// without a noted charge the current day gets the bytes back.
+func (s *Service) settle(ctx context.Context, resource string, n int64) {
+	if resource != "bytes" {
+		return
+	}
+	if day, units, ok := core.BackgroundReceiptFrom(ctx).Refund("bytes", n); ok {
+		s.refundDay(ctx, day, "bytes", units)
+		return
+	}
+	s.refund(ctx, "bytes", n)
 }
 
 // refund returns n admitted requests that were not made after all.
 func (s *Service) refund(ctx context.Context, kind string, n int64) {
-	day := s.now().UTC().Format("2006-01-02")
+	s.refundDay(ctx, s.now().UTC().Format("2006-01-02"), kind, n)
+}
+
+// refundDay returns n units to kind's row for day, never below zero.
+func (s *Service) refundDay(ctx context.Context, day, kind string, n int64) {
+	if n <= 0 {
+		return
+	}
 	if _, err := s.db.ExecContext(ctx, `UPDATE availability_budget SET used=CASE WHEN used>? THEN used-? ELSE 0 END WHERE day=? AND resource=?`, n, n, day, kind); err != nil {
 		s.log.Debug("availability: refund allowance", "resource", kind, "err", err)
 	}
@@ -378,13 +406,14 @@ func (s *Service) AdmitPluginUsenetCheck(ctx context.Context, pluginID string) (
 		return nil, nil, resetAt, core.ErrBudgetExhausted
 	}
 	bucket := PluginUsenetCheckBucket(pluginID)
-	if err := s.spend(ctx, bucket, 1, limit); err != nil {
+	day, err := s.spendDay(ctx, bucket, 1, limit)
+	if err != nil {
 		return nil, nil, resetAt, err
 	}
 	var refunded atomic.Bool
 	refundFn := func() {
 		if refunded.CompareAndSwap(false, true) {
-			s.refund(context.Background(), bucket, 1)
+			s.refundDay(context.Background(), day, bucket, 1)
 		}
 	}
 	// Run plugin background NZB fetches and NNTP article checks at background
@@ -401,7 +430,7 @@ func (s *Service) AdmitPluginUsenetCheck(ctx context.Context, pluginID string) (
 		}
 		live := s.cfg().Availability
 		if resource == "bytes" && live.CheckBytes > 0 {
-			return s.spend(ctx, "bytes", n, live.CheckBytes)
+			return s.spendBytes(ctx, n, live.CheckBytes)
 		}
 		return nil
 	})

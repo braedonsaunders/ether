@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"errors"
+	"sync"
 )
 
 // ErrForegroundOnly reports a speculative check that could not decide a
@@ -27,7 +28,8 @@ func IsReleaseHealthCheck(ctx context.Context) bool {
 // playback has no hook. Implementations must be concurrency safe; denied work
 // returns ErrBudgetExhausted and is never evidence of source absence. A
 // negative amount (from SettleBackground) returns admitted units the work
-// did not use; it is never refused.
+// did not use; it is never refused. A spend or settlement made through
+// ReserveBackground carries that reservation's BackgroundReceipt in ctx.
 type BackgroundBudget func(ctx context.Context, resource, source string, amount int64) error
 
 type backgroundBudgetKey struct{}
@@ -70,6 +72,74 @@ func SettleBackground(ctx context.Context, resource, source string, reserved, us
 	if b, ok := ctx.Value(backgroundBudgetKey{}).(BackgroundBudget); ok {
 		_ = b(context.WithoutCancel(ctx), resource, source, -unused)
 	}
+}
+
+// ReserveBackground is SpendBackground for one reservation settled once its
+// real cost is known (an NNTP BODY read). The spend carries a fresh
+// BackgroundReceipt, so a budget can note the day and allowance it charged
+// and refund that same charge when settle(used) hands back reserved-used.
+// settle runs at most once, and even when ctx is cancelled.
+func ReserveBackground(ctx context.Context, resource, source string, reserved int64) (settle func(used int64), err error) {
+	b, ok := ctx.Value(backgroundBudgetKey{}).(BackgroundBudget)
+	if !ok || b == nil {
+		return func(int64) {}, nil
+	}
+	rctx := context.WithValue(ctx, backgroundReceiptKey{}, &BackgroundReceipt{})
+	if err := b(rctx, resource, source, reserved); err != nil {
+		return nil, err
+	}
+	var once sync.Once
+	return func(used int64) {
+		once.Do(func() { SettleBackground(rctx, resource, source, reserved, used) })
+	}, nil
+}
+
+type backgroundReceiptKey struct{}
+
+// BackgroundReceipt is what one ReserveBackground charged: the allowance
+// (bucket), the day it was charged on, and how much is still refundable.
+type BackgroundReceipt struct {
+	mu     sync.Mutex
+	day    string
+	bucket string
+	left   int64
+}
+
+// BackgroundReceiptFrom returns the receipt of the reservation ctx's spend
+// or settlement belongs to, or nil outside ReserveBackground.
+func BackgroundReceiptFrom(ctx context.Context) *BackgroundReceipt {
+	r, _ := ctx.Value(backgroundReceiptKey{}).(*BackgroundReceipt)
+	return r
+}
+
+// Charged notes that the reservation was charged n units of bucket on day.
+// A reservation is one spend, so only the first charge is kept.
+func (r *BackgroundReceipt) Charged(day, bucket string, n int64) {
+	if r == nil || day == "" || n <= 0 {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.day == "" {
+		r.day, r.bucket, r.left = day, bucket, n
+	}
+}
+
+// Refund takes up to n units back from the charge on bucket and reports
+// the day to return them to. ok is false when no charge on bucket was
+// noted; the caller then settles as it would without a receipt.
+func (r *BackgroundReceipt) Refund(bucket string, n int64) (day string, units int64, ok bool) {
+	if r == nil {
+		return "", 0, false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.day == "" || r.bucket != bucket {
+		return "", 0, false
+	}
+	units = min(max(n, 0), r.left)
+	r.left -= units
+	return r.day, units, true
 }
 
 // ReleaseFeed describes an indexer's recent-release discovery capability.

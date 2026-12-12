@@ -830,12 +830,13 @@ func (s *Service) verifyPass(parent context.Context) (bool, error) {
 			retryWithoutGate = true
 		} else {
 			metered := protocol != core.ProtocolHTTP
+			var checkDay string
 			if metered {
 				if budgetFull {
 					budgetBlocked = true
 					continue
 				}
-				if e = s.spendPaced(parent, "checks", 1, int64(c.Checks)); e != nil {
+				if checkDay, e = s.spendPaced(parent, "checks", 1, int64(c.Checks)); e != nil {
 					if !errors.Is(e, core.ErrBudgetExhausted) {
 						return false, e
 					}
@@ -858,7 +859,7 @@ func (s *Service) verifyPass(parent context.Context) (bool, error) {
 				// Refused by another allowance: no candidate was decided, so
 				// the check unit goes back for the retry.
 				if metered {
-					s.refund(parent, "checks", 1)
+					s.refundDay(parent, checkDay, "checks", 1)
 				}
 				state, reason = "unknown", safeReason(e)
 				retry = s.now().Add(time.Hour).Unix()

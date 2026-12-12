@@ -206,31 +206,38 @@ CREATE TABLE availability_budget(day TEXT NOT NULL, resource TEXT NOT NULL, used
 }
 
 func (s *Service) spend(ctx context.Context, kind string, n, limit int64) error {
+	_, err := s.spendDay(ctx, kind, n, limit)
+	return err
+}
+
+// spendDay is spend reporting the day row it charged, so a later refund of
+// the same charge returns to that day even after midnight.
+func (s *Service) spendDay(ctx context.Context, kind string, n, limit int64) (day string, err error) {
 	if n <= 0 {
-		return nil
+		return "", nil
 	}
 	if limit <= 0 {
-		return core.ErrBudgetExhausted
+		return "", core.ErrBudgetExhausted
 	}
-	day := s.now().UTC().Format("2006-01-02")
+	day = s.now().UTC().Format("2006-01-02")
 	if _, err := s.db.ExecContext(ctx, `INSERT INTO availability_budget(day,resource) VALUES(?,?) ON CONFLICT(day,resource) DO NOTHING`, day, kind); err != nil {
-		return err
+		return "", err
 	}
 	// ceiling remembers the highest allowance that admitted a request today.
 	// Lowering the allowance later leaves used above the new number; it does
 	// not mean the cap was bypassed.
 	result, err := s.db.ExecContext(ctx, `UPDATE availability_budget SET used=used+?, ceiling=CASE WHEN ceiling>=? THEN ceiling ELSE ? END WHERE day=? AND resource=? AND used<=?`, n, limit, limit, day, kind, limit-n)
 	if err != nil {
-		return err
+		return "", err
 	}
 	rows, err := result.RowsAffected()
 	if err != nil {
-		return err
+		return "", err
 	}
 	if rows == 0 {
-		return core.ErrBudgetExhausted
+		return "", core.ErrBudgetExhausted
 	}
-	return nil
+	return day, nil
 }
 
 // remember records an observed release candidate without opening
