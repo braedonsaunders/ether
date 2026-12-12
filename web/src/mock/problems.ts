@@ -1094,7 +1094,12 @@ const sharedDatabaseFolderFixture: Fixture = {
     "The shared folder (virtiofs) can interrupt library updates. Move /config to a named Docker volume for reliable storage.",
   summaryKey: "problems.system.database_shared_folder.summary_docker",
   summaryParams: { name: "virtiofs" },
-  alreadyDone: [],
+  alreadyDone: [
+    {
+      label: "Switched to safer database settings for this folder",
+      labelKey: "problems.system.database_shared_folder.done.safer_settings",
+    },
+  ],
   fixes: [
     {
       kind: "link",

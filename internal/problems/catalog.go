@@ -497,7 +497,8 @@ var catalog = map[string]spec{
 			}
 			return dbFolderSummary.with("name", r.Subject.Name)
 		},
-		fixes: []fixSpec{link(def("system.database_shared_folder.fix.guide", "Open the storage setup guide"), "https://github.com/braedonsaunders/ether/blob/main/docs/install.md#docker")},
+		alreadyDone: []template{def("system.database_shared_folder.done.safer_settings", "Switched to safer database settings for this folder")},
+		fixes:       []fixSpec{link(def("system.database_shared_folder.fix.guide", "Open the storage setup guide"), "https://github.com/braedonsaunders/ether/blob/main/docs/install.md#docker")},
 	},
 	TypeDiskLow: {severity: Critical, quiet: 6 * time.Hour,
 		headline: fixed(def("system.disk_low.headline", "{name} is almost full")),
