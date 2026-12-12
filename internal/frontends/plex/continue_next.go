@@ -62,7 +62,12 @@ func (s *Server) continueExperienceForSection(pr *Request, scope Section) fronte
 				return nil, frontend.ErrNotFound
 			}
 			return s.catalog().NextEpisode(ctx, k)
-		}, Visible: s.visibleTitle, PreloadRatings: s.withRatingBatch,
+		}, Visible: s.visibleTitle,
+		PreloadRatings: func(ctx context.Context, viewer *frontend.User, items []frontend.Title) context.Context {
+			// Keep inherited series policy with the selected candidates for this
+			// request, even when the shared catalog cache changes generation.
+			return s.withRatingBatch(s.withSeriesRows(ctx, viewer, items), viewer, items)
+		},
 		SameDayUnavailable: func(ctx context.Context, t *frontend.Title) bool { return s.sameDayUnavailable(ctx, pr, t) },
 		GetTitles:          s.getTitles,
 		OnError:            func(err error) { s.log.Warn("load in-progress", "err", err) }}
