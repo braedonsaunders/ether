@@ -13,9 +13,8 @@ const (
 )
 
 // guardedStart reports whether stalled-start protection covers a session:
-// Dolby Vision sources on any client, Plex for iOS on any source, and Plex
-// for Android when Dolby/DTS audio was copied into its stream. Other clients
-// and sources keep their behaviour unchanged.
+// Non-AVC video, Dolby Vision sources, Plex for iOS, and Plex for Android
+// when Dolby/DTS audio was copied into its stream.
 func guardedStart(pr *Request, v *frontend.StreamInfo, d frontend.Decision) bool {
 	if v != nil && (v.DolbyVision || startupNonAVC(v, d)) {
 		return true

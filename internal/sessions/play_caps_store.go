@@ -225,8 +225,10 @@ func (b *Broker) persistStartupVideoFailure(ctx context.Context, key deviceKey, 
 		if err != nil {
 			return err
 		}
-		result, err := b.deps.DB.ExecContext(ctx, `UPDATE sessions_play_caps SET failed_video=?
-			WHERE viewer_id=? AND protocol=? AND device_id=? AND failed_video=?`, string(data), key.viewer, string(key.protocol), key.device, previous)
+		at := b.deps.Now().UnixMilli()
+		result, err := b.deps.DB.ExecContext(ctx, `UPDATE sessions_play_caps SET failed_video=?,
+			updated_at=CASE WHEN updated_at<? THEN ? ELSE updated_at END
+			WHERE viewer_id=? AND protocol=? AND device_id=? AND failed_video=?`, string(data), at, at, key.viewer, string(key.protocol), key.device, previous)
 		if err != nil {
 			return err
 		}

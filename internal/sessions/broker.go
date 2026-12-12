@@ -2058,10 +2058,13 @@ func (b *Broker) Report(ctx context.Context, a frontend.SessionAccess, id string
 		return b.stopLocked(ctx, s)
 	}
 	if t.SourceError || t.DecoderError {
-		b.noteStartupVideoFailure(ctx, s, true)
+		terminal := t.State == "stopped" || t.State == "ended"
+		if t.DecoderError || terminal {
+			b.noteStartupVideoFailure(ctx, s, true)
+		}
 		if t.SourceError {
-			b.notePlayerFailure(s, t.State == "stopped" || t.State == "ended")
-		} else if t.State == "stopped" || t.State == "ended" {
+			b.notePlayerFailure(s, terminal)
+		} else if terminal {
 			if playback, ok := b.deps.Playback.(interface{ NotePlayerFailure(string) }); ok {
 				playback.NotePlayerFailure(s.playID)
 			}
@@ -2378,7 +2381,10 @@ func (b *Broker) ReportItemProgress(ctx context.Context, a frontend.SessionAcces
 		b.mu.Unlock()
 		for _, s := range toStop {
 			if t.SourceError {
-				b.noteStartupVideoFailure(ctx, s, true)
+				if (t.PlaybackID == "" || t.PlaybackID == s.public.ID || t.PlaybackID == s.playbackID) &&
+					s.matchesMediaSource(t.MediaSourceHandle, t.DefaultSource) {
+					b.noteStartupVideoFailure(ctx, s, true)
+				}
 				b.notePlayerFailure(s, true)
 			}
 			if err := b.stopLocked(ctx, s); err != nil {

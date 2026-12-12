@@ -2495,10 +2495,9 @@ func (m *Manager) detachSessionLocked(s *session) *generation {
 func (m *Manager) finishSessionStop(s *session, g *generation) {
 	id := s.id
 	s.mu.Lock()
-	inferredStart := s.caps.InferBuffering && s.exp.reported
 	neverDelivered := s.mediaBytes.Load() == 0 && (s.viewerState != "playing" || s.caps.InferBuffering)
 	if !s.exp.requestedAt.IsZero() && s.exp.failure == "" && s.exp.pictureAt.IsZero() &&
-		(inferredStart || neverDelivered) && !s.caps.NoPlaybackTelemetry &&
+		(s.exp.reported || neverDelivered) && !s.caps.NoPlaybackTelemetry &&
 		!s.ident.staticRead && !s.analysisSource && s.backgroundHold == nil {
 		s.exp.failure = AppStoppedWaiting
 	}

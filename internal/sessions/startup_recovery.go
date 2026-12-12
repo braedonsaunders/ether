@@ -33,6 +33,7 @@ func (b *Broker) noteStartupVideoFailure(ctx context.Context, s *brokerSession, 
 
 func (b *Broker) observeStartupVideoFailure(ctx context.Context, s *brokerSession, explicit, stalled bool) {
 	if s.live || s.discAuthored || s.queued || s.outgoing || s.caps.NoPlaybackTelemetry ||
+		(s.public.Protocol == "vela" && s.confirmedPlayback) ||
 		!startupRecoverySurface(s.public.Protocol) {
 		return
 	}
@@ -40,7 +41,7 @@ func (b *Broker) observeStartupVideoFailure(ctx context.Context, s *brokerSessio
 	if !ok || ps == nil || (ps.Experience != nil && ps.Experience.Pictured && (!stalled || ps.Watched > 0)) {
 		return
 	}
-	if !explicit && (ps.Experience == nil || !ps.Experience.Requested || (s.format == "" && ps.BytesServed == 0)) {
+	if !explicit && (ps.Experience == nil || !ps.Experience.Requested || (ps.ViewOffset == nil && ps.BytesServed == 0)) {
 		return
 	}
 	d := s.decision
@@ -92,11 +93,18 @@ func (b *Broker) forceStartupAVC(req *frontend.PlanRequest) bool {
 // decideStartupAVC retains profile constraints and lowers the output height
 // when required by the declared H.264 level or delivery profile.
 func (b *Broker) decideStartupAVC(ps *core.PlaySession, req frontend.PlanRequest) (core.Decision, error) {
+	var rejected core.Decision
+	var decisionErr error
 	for _, height := range []int{0, 2160, 1440, 1080, 720, 576, 480, 360, 240, 144} {
 		attempt := req
 		attempt.Intent.Options.MaxHeight = stricterLimit(req.Intent.Options.MaxHeight, height)
 		d, err := b.decideProfileOutput(ps, attempt)
-		if err != nil || d.Kind != core.DecisionTranscode || d.VideoCopy || d.VideoCodec != "h264" {
+		if err != nil {
+			decisionErr = err
+			continue
+		}
+		rejected = d
+		if d.Kind != core.DecisionTranscode || d.VideoCopy || d.VideoCodec != "h264" {
 			continue
 		}
 		if d, ok := constrainedH264(d, ps.Info, attempt.Caps, true); ok {
@@ -104,8 +112,11 @@ func (b *Broker) decideStartupAVC(ps *core.PlaySession, req frontend.PlanRequest
 			return d, nil
 		}
 	}
+	if decisionErr != nil && rejected.Kind == "" {
+		return core.Decision{}, decisionErr
+	}
 	return core.Decision{}, &frontend.NoCompatiblePathError{RejectedPaths: []frontend.RejectedPlaybackPath{
-		{Path: "video", Reasons: []string{outputRejection(core.Decision{}, ps.Info, req.Intent.AllowTranscoding)}},
+		{Path: "video", Reasons: []string{outputRejection(rejected, ps.Info, req.Intent.AllowTranscoding)}},
 	}}
 }
 
@@ -133,12 +144,13 @@ func (b *Broker) noteClientStartupRetry(ctx context.Context, req frontend.PlanRe
 		return
 	}
 	var previous *brokerSession
+	revision := sourceRevision(ps)
 	b.mu.Lock()
 	for id, s := range b.sessions {
 		if (previousID != "" && id != previousID) || s.public.ViewerID != req.Viewer.ID ||
 			s.public.Protocol != req.Protocol || s.public.Device.ID != req.Device.ID ||
 			s.public.Item != req.Item || s.outgoing || s.queued ||
-			(s.playID != ps.ID && (s.sourceETag == "" || s.sourceETag != sourceRevision(ps))) {
+			(s.playID != ps.ID && (s.sourceETag == "" || s.sourceETag != revision)) {
 			continue
 		}
 		opts := req.Intent.Options

@@ -287,7 +287,7 @@ func (b *Broker) qualityVariants(info core.MediaInfo, dec core.Decision, s *brok
 			limits = append(limits, core.QualityLimitation{Height: limitHeight, Reason: "resolution_limit"})
 			continue
 		}
-		d, ok := constrainedH264(variant.Decision, info, caps, b.h264EncoderVerified())
+		d, ok := constrainedH264(variant.Decision, info, caps, caps.StartupAVC || b.h264EncoderVerified())
 		if !ok || !profileDeliveryAllowed(caps.Profiles, d, info, "hls") {
 			limits = append(limits, core.QualityLimitation{Height: limitHeight, Reason: "decoder_profile_limit"})
 			continue
