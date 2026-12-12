@@ -211,6 +211,14 @@ func IsUnattendedSearch(ctx context.Context) bool {
 	return IsSpeculative(ctx)
 }
 
+// MarkedUnattended reports whether ctx itself was marked
+// WithUnattendedSearch, leaving out the speculative work
+// IsUnattendedSearch also counts.
+func MarkedUnattended(ctx context.Context) bool {
+	v, _ := ctx.Value(unattendedSearchKey{}).(bool)
+	return v
+}
+
 // Background analysis is an internal producer role, never a request identity.
 // Copy only this boolean into detached source-index work; no caller values.
 type backgroundAnalysisKey struct{}
