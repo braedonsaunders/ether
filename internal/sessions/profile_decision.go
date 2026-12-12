@@ -9,7 +9,6 @@ import (
 	"github.com/braedonsaunders/ether/internal/clientreg"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
-	"github.com/braedonsaunders/ether/internal/frontend/kit/caps"
 	"github.com/braedonsaunders/ether/internal/transcode"
 )
 
@@ -1353,15 +1352,6 @@ func (b *Broker) decideProfile(ps *core.PlaySession, req frontend.PlanRequest) (
 	}
 
 	req.Caps = applyProfileRangeCaps(req.Caps)
-	if v := ps.Info.Video(); v != nil && v.Codec == "hevc" && caps.JellyfinTX1(req.Caps) {
-		if limit := req.Caps.VideoMaxHeights["hevc"]; limit > 0 && v.Height > limit && req.Caps.SupportsVideo("h264") {
-			// Retrying this input as lower-resolution HEVC also failed on TX1.
-			// Prefer AVC for the conversion while retaining the declared targets.
-			req.Intent.Options.MaxHeight = stricterLimit(req.Intent.Options.MaxHeight, limit)
-			req.Caps.TranscodeVideoCodecs = append([]string{"h264"}, req.Caps.TranscodeVideoCodecs...)
-			req.Caps.HDR10 = false
-		}
-	}
 	reject := func(path, reason string) {
 		for _, prior := range rejected {
 			if prior.Path == path && slices.Contains(prior.Reasons, reason) {

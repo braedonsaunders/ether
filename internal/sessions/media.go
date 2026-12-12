@@ -67,7 +67,7 @@ func (b *Broker) mintEncoderInput(ctx context.Context, playID string) (core.Enco
 }
 
 func androidMediaBrowser(c core.ClientCaps) bool {
-	return caps.JellyfinTX1(c) || (c.Protocol == "jellyfin" || c.Protocol == "emby") && caps.AndroidMobile(c)
+	return (c.Protocol == "jellyfin" || c.Protocol == "emby") && caps.AndroidMobile(c)
 }
 
 func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id string, req frontend.StreamRequest) (_ string, streamErr error) {
