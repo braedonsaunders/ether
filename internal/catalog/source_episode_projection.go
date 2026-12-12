@@ -327,7 +327,7 @@ func episodeProjectionQuery(values string) string {
  CASE WHEN v.key IS NOT NULL THEN t.summary ELSE e.summary END,e.still,
  CASE WHEN r.key IS NOT NULL THEN t.runtime_sec/60 ELSE e.runtime_min END,s.provider_id,
  COALESCE(d.key,0), COALESCE(r.key,0), COALESCE(ot.complete_sum,0), COALESCE(ot.max_abs,0)
- FROM chosen x JOIN catalog_order_episodes e ON e.episode_key=x.key AND e.provider=x.provider AND e.order_kind=x.order_kind
+ FROM chosen x CROSS JOIN catalog_order_episodes e
  JOIN catalog_order_seasons s ON s.show_key=e.show_key AND s.provider=e.provider AND s.order_kind=e.order_kind AND s.season=e.season
  JOIN catalog_titles t ON t.key=e.episode_key
  LEFT JOIN order_totals ot ON ot.show_key=e.show_key AND ot.provider=e.provider AND ot.order_kind=e.order_kind
@@ -335,6 +335,7 @@ func episodeProjectionQuery(values string) string {
  LEFT JOIN catalog_title_overrides n ON n.key=t.key AND n.field='title'
  LEFT JOIN catalog_title_overrides v ON v.key=t.key AND v.field='summary'
  LEFT JOIN catalog_title_overrides r ON r.key=t.key AND r.field='runtimeMinutes'
+ WHERE e.episode_key=x.key AND e.provider=x.provider AND e.order_kind=x.order_kind
  UNION ALL
  SELECT s.season_key,s.season,0,0,s.air_date,s.season_key,s.title,s.summary,s.poster,s.episode_count,1,'','','',0,s.provider_id,0,0,0,0
  FROM chosen x CROSS JOIN catalog_order_seasons s WHERE s.season_key=x.key AND s.provider=x.provider AND s.order_kind=x.order_kind
