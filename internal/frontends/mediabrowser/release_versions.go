@@ -657,6 +657,11 @@ func (i *instance) detailSources(r *http.Request, v *frontend.Viewer, token stri
 			needDefault = true
 			continue
 		}
+		if selector == version.ID && frontend.VersionSlotLanguage(selector) != "" {
+			if offers, ok := i.host.VersionHandles.(frontend.VersionOfferRecorder); ok {
+				offers.RememberVersionOffer(scope, handle, frontend.ReleaseVariant{ID: selector, Label: version.Name, Info: version.Media})
+			}
+		}
 		source := i.mediaSourceDTO(handle, version.Media)
 		name := version.Name
 		if name == "" {

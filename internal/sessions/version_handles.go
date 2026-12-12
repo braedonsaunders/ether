@@ -482,8 +482,12 @@ func (v *versionHandles) resolveRecord(ctx context.Context, scope frontend.Versi
 	}
 	// A previously issued concrete Vela handle can be reopened on the issuing
 	// device after its session stops. Source admission still checks policy.
-	knownExact := v.protocol == "vela" && v.broker.shownVersionOffer(v.protocol, scope.Viewer.ID, scope.Device.ID, normalizeVersionHandle(handle)).Release.ID == release
-	if release == "" || len(release) > 512 || (!offered[release] && !knownExact) {
+	shown := v.broker.shownVersionOffer(v.protocol, scope.Viewer.ID, scope.Device.ID, normalizeVersionHandle(handle))
+	knownExact := v.protocol == "vela" && shown.Release.ID == release
+	// A language slot issued before discovery can disappear from the new
+	// menu while the client still holds it.
+	knownLanguageSlot := shown.ID == release && shown.Release.ID == "" && core.VersionSlotLanguage(release) != ""
+	if release == "" || len(release) > 512 || (!offered[release] && !knownExact && !knownLanguageSlot) {
 		return 0, "", core.ErrNotFound
 	}
 
