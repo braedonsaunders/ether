@@ -1599,7 +1599,7 @@ func (i *instance) timeline(w http.ResponseWriter, r *http.Request, stopped, sta
 		runtime = 0
 	}
 	access := frontend.SessionAccess{Viewer: v, Device: device(r), Protocol: i.protocol}
-	if posErr != nil || (!started && !stopped && body.PositionTicks == "") {
+	if (posErr != nil && !(stopped && body.Failed)) || (!started && !stopped && body.PositionTicks == "") {
 		if stopped && body.PlaySessionId != "" {
 			if err := i.host.Sessions.Stop(r.Context(), access, body.PlaySessionId); err != nil && !errors.Is(err, frontend.ErrNotFound) {
 				http.Error(w, "Unavailable", 503)

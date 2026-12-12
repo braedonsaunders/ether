@@ -23,6 +23,18 @@ type viewingClock struct {
 	reached time.Duration // furthest position reported while playing
 }
 
+// observeViewing keeps a playhead baseline while a player is trying to
+// start. Once its timeline confirms motion, the interval that showed the
+// first picture can count toward History.
+func (s *session) observeViewing(now time.Time, pos time.Duration, state string, credit bool) {
+	if s.caps.InferBuffering && !s.caps.NoPlaybackTelemetry && s.exp.pictureAt.IsZero() {
+		s.viewing.observe(now, pos, state, false)
+		s.viewing.reached = 0
+		return
+	}
+	s.viewing.observe(now, pos, state, credit)
+}
+
 // observe accounts one viewer report. The interval since the previous
 // report counts only if that report was "playing": the position the player
 // advanced over it, or, after a seek, the wall-clock time between the two

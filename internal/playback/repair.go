@@ -71,7 +71,10 @@ func (m *Manager) applyPlaybackProgress(sessions []*session, watching *session, 
 		prevProgressAt := s.lastProgressAt
 		stateChanged := s.viewerAt.IsZero() || s.viewerState != state
 		newPos := max(0, position)
-		s.viewing.observe(now, newPos, state, s == watching)
+		if !s.caps.NoPlaybackTelemetry {
+			s.exp.observe(now, !s.caps.InferBuffering, newPos, state)
+		}
+		s.observeViewing(now, newPos, state, s == watching)
 		m.confirmRedirect(s, newPos, state, now)
 		s.viewerPosition = newPos
 		s.viewerAt = now
@@ -79,9 +82,6 @@ func (m *Manager) applyPlaybackProgress(sessions []*session, watching *session, 
 		s.setViewerStateLocked(state, now)
 		if state == "paused" || state == "stopped" {
 			s.invalidateDirectRetryLocked()
-		}
-		if !s.caps.NoPlaybackTelemetry {
-			s.exp.observe(now, !s.caps.InferBuffering, newPos, state)
 		}
 		if state == "playing" || state == "paused" {
 			s.lastActive = now

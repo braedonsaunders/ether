@@ -129,19 +129,19 @@ func (e *experienceState) observeStart(now time.Time, explicit bool, pos time.Du
 		}
 		return
 	}
-	if e.baseAt.IsZero() {
-		if state != "paused" {
-			e.baseAt, e.basePos = now, pos
-		}
+	if e.baseAt.IsZero() || state == "paused" || state == "buffering" {
+		e.baseAt, e.basePos = now, pos
 		return
 	}
-	if (state != "playing" && state != "stopped") || pos <= e.basePos {
+	elapsed, advance := now.Sub(e.baseAt), pos-e.basePos
+	e.baseAt, e.basePos = now, pos
+	// Resume seeks and resets during a player retry are not evidence that
+	// the decoder showed a frame. Use the new position as the next baseline.
+	if (state != "playing" && state != "stopped") || elapsed <= 0 ||
+		elapsed > stallMaxInterval || advance <= 0 || advance > elapsed+stallSeekSlack {
 		return
 	}
-	at := now.Add(-(pos - e.basePos))
-	if at.Before(e.baseAt) {
-		at = e.baseAt
-	}
+	at := now.Add(-min(elapsed, advance))
 	e.pictureAt = at
 	if state == "playing" {
 		e.lastAt, e.lastPos = now, pos
@@ -213,6 +213,28 @@ func (m *Manager) NotePlaybackInfoRead(id string) {
 // it reported playing (a stalled start the server ended).
 func (m *Manager) NoteFailedStart(id, reason string) {
 	m.noteFailedStart(id, "Playback failed before first frame", reason, false)
+}
+
+// NotePlayerFailure records an error explicitly reported by the player.
+// A failure after the first picture preserves the time already watched.
+func (m *Manager) NotePlayerFailure(id string) {
+	s := m.lookup(id)
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	pictured := !s.exp.pictureAt.IsZero()
+	existing := s.exp.failure
+	s.mu.Unlock()
+	if existing != "" {
+		return
+	}
+	const reason = "Playback failed"
+	if pictured {
+		m.emitEvent("error", s, errors.New(reason))
+		return
+	}
+	m.NoteFailedStart(id, reason)
 }
 
 // NoteAdmissionRefusal records a capacity refusal on a prepared session.

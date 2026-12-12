@@ -101,15 +101,16 @@ func (b *Broker) observeSubtitleSelection(ctx context.Context, s *brokerSession,
 	}
 	revision := core.SourceRevision(ps)
 	return fence.WithSourceSelection(ctx, s.playID, revision, func(info core.MediaInfo) error {
-		if t.AudioStreamIndex != nil && !validObservedTrack(info, "audio", *t.AudioStreamIndex) {
-			return core.ErrNotAvailable
-		}
-		if t.SubtitleStreamIndex != nil && !validObservedTrack(info, "subtitle", *t.SubtitleStreamIndex) {
-			return core.ErrNotAvailable
+		// Some players echo an unset or previous source's track index.
+		// Apply valid observations independently and accept the heartbeat.
+		audioOK := t.AudioStreamIndex != nil && validObservedTrack(info, "audio", *t.AudioStreamIndex)
+		subtitleOK := t.SubtitleStreamIndex != nil && validObservedTrack(info, "subtitle", *t.SubtitleStreamIndex)
+		if !audioOK && !subtitleOK {
+			return nil
 		}
 		// Explicit subtitle commands already record the
 		// durable veto. Their later telemetry must not repeatedly write it.
-		veto := t.SubtitleStreamIndex != nil && *t.SubtitleStreamIndex != s.opts.SubtitleStream && !s.manualSubtitle
+		veto := subtitleOK && *t.SubtitleStreamIndex != s.opts.SubtitleStream && !s.manualSubtitle
 		if veto {
 			if err := b.RecordAuthorizedSubtitleIntent(ctx, s.public.ViewerID, s.public.Item, true); err != nil {
 				return err
@@ -117,10 +118,10 @@ func (b *Broker) observeSubtitleSelection(ctx context.Context, s *brokerSession,
 			// Neither choices nor observations are advanced on a failed DB write.
 			s.manualSubtitle = true
 		}
-		if t.AudioStreamIndex != nil {
+		if audioOK {
 			s.opts.AudioStream = *t.AudioStreamIndex
 		}
-		if t.SubtitleStreamIndex != nil {
+		if subtitleOK {
 			s.opts.SubtitleStream = *t.SubtitleStreamIndex
 		}
 		s.observedSourceRevision = revision
