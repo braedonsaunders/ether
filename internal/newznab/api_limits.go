@@ -221,6 +221,11 @@ func usagePurpose(ctx context.Context) string {
 // query against newznab_usage's (indexer_id, day, purpose) primary key.
 // Fallbacks and rescues inherit their originating class, so they cannot
 // escape its allowance. Playback and owner actions bypass these shares.
+//
+// The purpose share is an approximate allowance: this read and the later
+// increment are separate statements, so concurrent reservations can each
+// see room and overshoot the share by a slot. That is accepted. The
+// combined daily ceiling is the hard limit, and reserve takes it atomically.
 func (c *Client) speculativeRoom(ctx context.Context, kind string) error {
 	if cfg := c.Config(); cfg.UnlimitedDailyLimit && (kind != "grab" || cfg.DailyGrabs <= 0) {
 		return nil
