@@ -199,6 +199,7 @@ func (m *Manager) selectInitial(ctx context.Context, s *session, profile core.Qu
 	defer warms.close()
 	original := m.titleOriginalLanguage(s.title)
 	isSlot := core.IsExplicitVersionSlotSelector(s.prefer)
+	var slotAudioFallback string
 	auto := !s.exact && isAutoVersionSelector(s.prefer)
 	hdrAuto := s.caps.Protocol == "vela" && (s.caps.DolbyVision && profile.AllowDolbyVision || s.caps.HDR10 && profile.AllowHDR)
 	wanted, _ := m.wantedAudioLanguages(s, profile)
@@ -685,7 +686,19 @@ func (m *Manager) selectInitial(ctx context.Context, s *session, profile core.Qu
 			if capFallbackAttempted {
 				mode = searchKnownAlternates
 			}
+			if slotAudioFallback != "" {
+				mode = searchAutoLanguageFallback
+			}
 			res, err = m.nextResolutionTracking(resolveCtx, s, &tried, audioRejected, alternates, mode)
+			if mode == searchAllAlternates && s.offer.Release.ID == "" && !s.caps.Download &&
+				s.offlineOriginal == nil && ctx.Err() == nil && errors.Is(err, core.ErrVersionLanguageMissing) {
+				if lang := core.VersionSlotLanguage(s.prefer); lang != "" {
+					slotAudioFallback = lang
+					alternates = nil
+					attempt--
+					continue
+				}
+			}
 			if capFallbackAttempted && err != nil {
 				break
 			}
@@ -807,7 +820,7 @@ func (m *Manager) selectInitial(ctx context.Context, s *session, profile core.Qu
 		if s.caps.BroadcastReadyRelease != "" && cached == nil {
 			cached = m.persistedProbe(ctx, s.ident.userID, s.ident.key, res.Release.ID, res.NZB)
 		}
-		if s.exact && !res.MatchesVersion(s.prefer) {
+		if s.exact && slotAudioFallback == "" && !res.MatchesVersion(s.prefer) {
 			return nil, fmt.Errorf("%w: %w", core.ErrNotAvailable, core.ErrSourceChanged)
 		}
 		s.setAlternateMeta(res.VersionSelector, res.QualityFallback)
@@ -920,10 +933,10 @@ func (m *Manager) selectInitial(ctx context.Context, s *session, profile core.Qu
 			res, cached, fromResume = nil, nil, false
 			continue
 		}
-		if err == nil && auto && !pinned {
+		if err == nil && (auto || slotAudioFallback != "") && !pinned {
 			info := g.infoSnapshot()
 			required := probedRequiredAudioLanguage(profile, s.title, res.Release, info, fromResume)
-			audioOK := m.probedAudioAcceptable(s, profile, info)
+			audioOK := slotAudioFallback != "" || m.probedAudioAcceptable(s, profile, info)
 			if !audioOK && res.Release.ID == resumeRelease {
 				audioOK = true
 				if len(wanted) > 0 {
@@ -1006,8 +1019,11 @@ func (m *Manager) selectInitial(ctx context.Context, s *session, profile core.Qu
 			}
 		}
 		if err == nil {
+			if slotAudioFallback != "" && matchingFallbackTrack(g.infoSnapshot(), "audio", []string{slotAudioFallback}) < 0 {
+				m.selectAudioFallback(ctx, s, g, slotAudioFallback)
+			}
 			selected, admitErr := adoptInitial(g)
-			if !errors.Is(admitErr, core.ErrStreamLimit) || s.exact || strictPin || ctx.Err() != nil {
+			if !errors.Is(admitErr, core.ErrStreamLimit) || (s.exact && slotAudioFallback == "") || strictPin || ctx.Err() != nil {
 				return selected, admitErr
 			}
 			usenetLimitErr, searchIncomplete, allUncached = admitErr, true, false
@@ -1058,7 +1074,7 @@ func (m *Manager) selectInitial(ctx context.Context, s *session, profile core.Qu
 			wrongContentSkips++
 			attempt--
 		}
-		if s.exact && !s.offer.SameTier {
+		if s.exact && slotAudioFallback == "" && !s.offer.SameTier {
 			if cooled := cooldown.Failure(); cooled != nil && openFailuresSettled {
 				return nil, cooled
 			}
@@ -1254,6 +1270,7 @@ const (
 	searchKnownAlternates
 	searchStallRecovery
 	searchSlowStartup
+	searchAutoLanguageFallback
 )
 
 // nextResolutionTracking returns the next release to try and appends any
@@ -1271,6 +1288,12 @@ func (m *Manager) nextResolutionWithBudget(ctx context.Context, s *session, trie
 	prefer, offer, exact := s.prefer, s.offer, s.exact
 	if ownerReleaseSwitch(ctx) {
 		prefer, offer, exact = "", core.VersionOffer{}, false
+	}
+	if mode == searchAutoLanguageFallback {
+		// A language slot issued before discovery can fall back to Auto.
+		// Its own alternates were ranked for the selected language.
+		prefer, offer, exact = "", core.VersionOffer{}, false
+		alternates = nil
 	}
 	ctx = core.WithPlaybackDelivery(core.WithPlaybackVersionOffer(ctx, prefer, offer))
 	ctx = releasehealth.WithLookupBudget(core.WithIndexerPurpose(ctx, core.IndexerPurposePlayback))

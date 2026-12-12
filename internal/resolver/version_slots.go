@@ -1303,7 +1303,8 @@ func (s *Service) resolveVersionSlot(ctx context.Context, p slotResolveParams) (
 	}
 	// A named tier can be fulfilled by a matching release that the menu
 	// reserved for Auto. An ordinal still needs its own ranked pick.
-	allowFulfill := slotPick.ID != "" || (p.req.PreferredOnly && p.slot.Kind == "tier" && p.slot.Ordinal == 0)
+	allowFulfill := slotPick.ID != "" || p.slot.Kind == "language" ||
+		(p.req.PreferredOnly && p.slot.Kind == "tier" && p.slot.Ordinal == 0)
 	matcher := s.newSlotMatcher(p.slot, p.selected, picks, auto, titleOriginalLanguage(t))
 	if shown.ID != "" {
 		original := titleOriginalLanguage(t)
@@ -1340,6 +1341,7 @@ func (s *Service) resolveVersionSlot(ctx context.Context, p slotResolveParams) (
 		matcher.stepDown = matcher.sameHeight
 	}
 	slotPrimary, sameHeight, stepDown := partitionSlotCandidates(matcher, p.selected, picks, pool)
+	hadLanguageMatch := len(slotPrimary) > 0
 
 	if p.req.PreferVideoCodec != "" {
 		preferCodec := func(cs []candidate) {
@@ -1561,6 +1563,10 @@ func (s *Service) resolveVersionSlot(ctx context.Context, p slotResolveParams) (
 		if errors.Is(p.searchErr, core.ErrBudgetExhausted) {
 			return nil, p.searchErr
 		}
+		if p.slot.Kind == "language" && !hadLanguageMatch && p.searchErr == nil {
+			p.trace.Err = core.ErrVersionLanguageMissing.Error()
+			return nil, core.ErrVersionLanguageMissing
+		}
 		p.trace.Err = "picked version unavailable"
 		return nil, core.ErrNotAvailable
 	}
@@ -1573,10 +1579,12 @@ func (s *Service) resolveVersionSlot(ctx context.Context, p slotResolveParams) (
 
 	// Retry discovery once when the initial pool produced no working copy for
 	// this slot, filtering rescue results through the exact same slot matcher.
+	var rescueErr error
 	if !rescueTried && p.searchErr == nil && ctx.Err() == nil && !speculative {
 		rescueReq := *p.req
 		rescueReq.Prefer = ""
 		rescueCands, updatedResults, _, rerr := s.rescueCandidates(ctx, rescueReq, p.sreq, slotProfile, results, p.trace, p.pinID, "slot-no-accepted-primary")
+		rescueErr = rerr
 		results = updatedResults
 		if rerr == nil && len(rescueCands) > 0 {
 			rescueCands = slotCandidates(rescueCands)
@@ -1610,6 +1618,10 @@ func (s *Service) resolveVersionSlot(ctx context.Context, p slotResolveParams) (
 		}
 	}
 
+	if p.slot.Kind == "language" && !hadLanguageMatch && len(rescuePrimary) == 0 && p.searchErr == nil && rescueErr == nil {
+		p.trace.Err = core.ErrVersionLanguageMissing.Error()
+		return nil, core.ErrVersionLanguageMissing
+	}
 	triedSlot := len(slotPrimary)+len(rescuePrimary) > 0 || p.hasExclude
 	tryFallback := func(bucket []candidate) (*core.Resolution, error) {
 		if len(bucket) == 0 || ctx.Err() != nil {
