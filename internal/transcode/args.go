@@ -144,6 +144,11 @@ func (s runSpec) usesHW() bool {
 
 func (s runSpec) videoEncoder() (string, bool) {
 	codec := s.Decision.VideoCodec
+	if s.Decision.StartupAVC && s.Decision.H264Level > 0 && s.Accel.Name != AccelNVENC {
+		// The software encoder enforces the negotiated High profile,
+		// reference budget and level when hardware cannot verify them.
+		return videoEncoder(codec, core.HWAccel{}, s.Features)
+	}
 	if s.Accel.Name == AccelVAAPI && codec == "hevc" && s.Accel.VAAPIQualityRC[vaapiMain10] == "" {
 		if v := s.Info.Video(); v != nil && planPicture(s, v, codec).tenBit {
 			return videoEncoder(codec, core.HWAccel{}, s.Features)
@@ -254,7 +259,7 @@ func buildArgs(s runSpec) []string {
 	if s.Decision.Container == ContainerMPEGTS {
 		var segmentOptions []string
 		if s.Decision.EncodesVideo(s.Info) && s.Decision.AudioCopy && !s.LiveInput && !s.LoopInput && !s.RTXTimeline && s.ChunkDir == "" && len(s.KeyTimes) == 0 && (!s.AuthoredTimeline || s.RampClock) {
-			if encoder, _ := videoEncoder(s.Decision.VideoCodec, s.Accel, s.Features); encoder == "h264_nvenc" {
+			if encoder, _ := s.videoEncoder(); encoder == "h264_nvenc" {
 				_, _, reorder := nvencFramePlan(s)
 				if reorder == 0 {
 					// With no video reorder, negative copied-audio priming
@@ -308,7 +313,7 @@ func buildArgs(s runSpec) []string {
 		}
 	} else if s.Decision.Container == ContainerFMP4 && s.Decision.EncodesVideo(s.Info) && s.Decision.AudioCopy {
 		if v := s.Info.Video(); v != nil && v.FrameRate >= 1 && !v.VariableFrameRate {
-			encoder, _ := videoEncoder(s.Decision.VideoCodec, s.Accel, s.Features)
+			encoder, _ := s.videoEncoder()
 			preloadFrames := 2
 			preloadFPS := v.FrameRate
 			if encoder == "h264_nvenc" {
@@ -593,7 +598,7 @@ func buildCodecArgs(s runSpec) []string {
 	if !transcodeVideo && !s.LiveInput {
 		args = append(args, "-fflags", "+genpts")
 	}
-	if _, hw := videoEncoder(s.Decision.VideoCodec, s.Accel, s.Features); hw && s.Accel.Name == AccelQSV && s.Accel.Device != "" && transcodeVideo && !contains(vp.inputArgs, "-init_hw_device") {
+	if _, hw := s.videoEncoder(); hw && s.Accel.Name == AccelQSV && s.Accel.Device != "" && transcodeVideo && !contains(vp.inputArgs, "-init_hw_device") {
 		args = append(args, "-qsv_device", s.Accel.Device)
 	}
 	args = append(args, vp.inputArgs...)
@@ -1006,7 +1011,7 @@ func hlsEncodedClockLead(s runSpec) time.Duration {
 	if priming == 0 {
 		return 0
 	}
-	encoder, _ := videoEncoder(s.Decision.VideoCodec, s.Accel, s.Features)
+	encoder, _ := s.videoEncoder()
 	if encoder != "libx264" && encoder != "h264_nvenc" {
 		return 0
 	}
@@ -1030,7 +1035,7 @@ func hlsAudioPreroll(s runSpec) (float64, bool) {
 	if a := findStream(s.Info, s.Decision.AudioStream, "audio"); a == nil || a.SampleRate <= 0 {
 		return 0, false
 	}
-	enc, _ := videoEncoder(s.Decision.VideoCodec, s.Accel, s.Features)
+	enc, _ := s.videoEncoder()
 	if enc != "libx264" || hlsOutputFPS(s) <= 0 {
 		return 0, false
 	}
@@ -1045,7 +1050,7 @@ func hlsAudioPreroll(s runSpec) (float64, bool) {
 // cutoff and all fresh-start arguments.
 func hlsCopiedAudioPreroll(s runSpec) (float64, bool) {
 	// Hardware plans keep their separately measured input and mux clocks.
-	if enc, _ := videoEncoder(s.Decision.VideoCodec, s.Accel, s.Features); enc != "libx264" {
+	if enc, _ := s.videoEncoder(); enc != "libx264" {
 		return 0, false
 	}
 	if s.Start <= 0 || !s.Decision.AudioCopy || s.SilenceAudio || s.LiveInput || s.LoopInput || s.RTXTimeline || !s.Decision.EncodesVideo(s.Info) || s.ChunkDir != "" || len(s.KeyTimes) > 0 || (s.Protocol != "" && s.Protocol != core.ProtocolHLS) {
@@ -1160,7 +1165,7 @@ func hlsRestartLead(s runSpec) time.Duration {
 	if v == nil || v.FrameRate < 1 {
 		return 0
 	}
-	enc, _ := videoEncoder(s.Decision.VideoCodec, s.Accel, s.Features)
+	enc, _ := s.videoEncoder()
 	if enc != "libx264" && enc != "h264_nvenc" {
 		return 0
 	}
@@ -1186,7 +1191,7 @@ func hlsRestartLead(s runSpec) time.Duration {
 // Seeking exactly to the video keyframe can omit that audio before the BSF
 // sees it. The same planned lead bounds input preroll and the audio cutoff.
 func hlsNVENCPreroll(s runSpec) time.Duration {
-	enc, _ := videoEncoder(s.Decision.VideoCodec, s.Accel, s.Features)
+	enc, _ := s.videoEncoder()
 	if enc != "h264_nvenc" {
 		return 0
 	}
@@ -1205,7 +1210,7 @@ func hlsFMP4AudioCut(s runSpec) (float64, bool) {
 	if v == nil || v.FrameRate < 1 {
 		return 0, false
 	}
-	enc, _ := videoEncoder(s.Decision.VideoCodec, s.Accel, s.Features)
+	enc, _ := s.videoEncoder()
 	if enc != "libx264" && enc != "h264_nvenc" {
 		return 0, false
 	}
@@ -1237,7 +1242,7 @@ func hlsFastStartClock(s runSpec) time.Duration {
 	if !s.RampClock || !s.FastStart || s.LiveInput || s.LoopInput || s.RTXTimeline || s.ChunkDir != "" || len(s.KeyTimes) > 0 || !s.Decision.EncodesVideo(s.Info) || (s.Decision.Container != ContainerMPEGTS && s.Decision.Container != ContainerFMP4) || (s.Protocol != "" && s.Protocol != core.ProtocolHLS) {
 		return 0
 	}
-	enc, _ := videoEncoder(s.Decision.VideoCodec, s.Accel, s.Features)
+	enc, _ := s.videoEncoder()
 	if enc != "libx264" {
 		return 0
 	}
@@ -1323,7 +1328,7 @@ func nvencFramePlan(s runSpec) (preset string, bframes, reorder int) {
 }
 
 func h264ReorderFrames(s runSpec) int {
-	enc, _ := videoEncoder(s.Decision.VideoCodec, s.Accel, s.Features)
+	enc, _ := s.videoEncoder()
 	if enc == "h264_nvenc" {
 		_, _, delay := nvencFramePlan(s)
 		return delay

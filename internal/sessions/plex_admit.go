@@ -142,6 +142,7 @@ func (b *Broker) planPlexAdmission(ctx context.Context, req frontend.PlanRequest
 	}
 	recovery := req
 	recovery.Caps, recovery.Intent.Options = caps, opts
+	b.noteClientStartupRetry(ctx, recovery, ps, req.Intent.ClientSessionID)
 	if b.applyStartupRecovery(ctx, &recovery, media, directFileDecision(media, opts)) ||
 		b.applyStartupRecovery(ctx, &recovery, media, dec) {
 		dec, err = b.decideProfile(ps, recovery)

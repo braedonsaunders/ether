@@ -1549,7 +1549,7 @@ func (s *Server) prepare(ctx context.Context, pr *Request, p *playRequest) (resu
 		(old.playbackID == next.playbackID || next.playbackID == "") {
 		next.started, next.offset, next.playbackID = true, old.offset, old.playbackID
 		next.requested.restartEncoder = old.requested.restartEncoder || old.playID != next.playID ||
-			!next.requested.sameSettings(entryExpectedStart(old)) || !reflect.DeepEqual(next.opts, old.opts)
+			!next.requested.sameSettings(entryExpectedStart(old)) || !reflect.DeepEqual(next.opts, old.opts) || next.decision.StartupAVC != old.decision.StartupAVC
 	}
 	s.transcodes.put(next)
 	return t, ps, dec, nil
@@ -2605,6 +2605,7 @@ func (s *Server) handleStartHLS(w http.ResponseWriter, r *http.Request) {
 			s.writeStartErr(w, r, pr, err)
 			return
 		}
+		entry.requested.restartEncoder = entry.requested.restartEncoder || dec.StartupAVC != entry.decision.StartupAVC
 		entry.decision = dec
 		startPR = mergeSessionProfile(pr, entry)
 	}
@@ -2693,10 +2694,14 @@ func (s *Server) handleStartHLS(w http.ResponseWriter, r *http.Request) {
 		// burst. A short continuous encode keeps that buffer to four seconds.
 		segmentDuration = time.Second
 	}
+	ladderCodecs := entry.caps.DeliveryVideoCodecs()
+	if dec.StartupAVC {
+		ladderCodecs = []string{"h264"}
+	}
 	hs, err := s.startPlexHLS(ctx, pr.User, ps.ID, p.sessionID, frontend.HLSRequest{
 		SoftSubtitleStream:  sessionSoftSubtitle(entry, startPR, dec),
 		TextSubtitleStreams: s.plexTextTracks(startPR, ps.Info, dec),
-		LadderVideoCodecs:   entry.caps.DeliveryVideoCodecs(),
+		LadderVideoCodecs:   ladderCodecs,
 		SessionID:           p.sessionID,
 		ReleaseID:           ps.SourceReleaseID(),
 		InputURL:            s.playback().InputURL(ps.ID),

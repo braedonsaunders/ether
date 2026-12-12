@@ -1309,6 +1309,7 @@ func (b *Broker) plan(ctx context.Context, req frontend.PlanRequest, play bool) 
 	sourceChosenAt := b.deps.Now()
 	admit := b.admitPlanDecision
 	if play && !selectedDisc {
+		b.noteClientStartupRetry(ctx, req, ps, req.Intent.RetrySessionID)
 		admit = b.startupAdmission(ctx)
 	}
 	dec, originalChoice, err := b.admitWithClientCap(ps, &req, planClientCap, admit)
@@ -2049,9 +2050,26 @@ func (b *Broker) Report(ctx context.Context, a frontend.SessionAccess, id string
 			return nil
 		}
 	}
+	if t.StartupStalled && s.public.Protocol == "plex" && t.State == "stopped" {
+		b.observeStartupVideoFailure(ctx, s, true, true)
+		if playback, ok := b.deps.Playback.(interface{ NoteStalledStart(string) }); ok {
+			playback.NoteStalledStart(s.playID)
+		}
+		return b.stopLocked(ctx, s)
+	}
 	if t.SourceError || t.DecoderError {
 		b.noteStartupVideoFailure(ctx, s, true)
-		b.notePlayerFailure(s, t.State == "stopped")
+		if t.SourceError {
+			b.notePlayerFailure(s, t.State == "stopped" || t.State == "ended")
+		} else if t.State == "stopped" || t.State == "ended" {
+			if playback, ok := b.deps.Playback.(interface{ NotePlayerFailure(string) }); ok {
+				playback.NotePlayerFailure(s.playID)
+			}
+		} else {
+			// An error report can still echo "playing" from the attempt
+			// that just failed. Let the next valid sample confirm playback.
+			return nil
+		}
 	}
 	if s.live {
 		if s.public.Protocol == "vela" && (t.State == "playing" || t.State == "paused" || t.State == "buffering") {

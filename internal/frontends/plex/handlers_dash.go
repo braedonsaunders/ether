@@ -138,6 +138,7 @@ func (s *Server) handleStartDASH(w http.ResponseWriter, r *http.Request) {
 			s.writeStartErr(w, r, pr, err)
 			return
 		}
+		entry.requested.restartEncoder = entry.requested.restartEncoder || dec.StartupAVC != entry.decision.StartupAVC
 		entry.decision = dec
 		startPR = mergeSessionProfile(pr, entry)
 	}
@@ -170,7 +171,7 @@ func (s *Server) handleStartDASH(w http.ResponseWriter, r *http.Request) {
 		// The MPD spans the whole title whatever the offset, so a repeated
 		// start for the same decision keeps the session (and its finished
 		// segments); a new decision request starts afresh.
-		if ds, isDASH := existing.(frontend.DASHSession); isDASH && entry.started {
+		if ds, isDASH := existing.(frontend.DASHSession); isDASH && entry.started && !entry.requested.restartEncoder {
 			dec = liveSessionDecision(existing, dec)
 			s.rebindSessionTranscode(entry)
 			s.notePlexEncoder(p.sessionID, frontend.StreamDASH, dec, p.offset)

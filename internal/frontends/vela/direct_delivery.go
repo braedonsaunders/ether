@@ -189,6 +189,15 @@ func (i *instance) adaptDirectPlayback(w http.ResponseWriter, r *http.Request, v
 		return false, true
 	}
 	path := s.handoffPath(budget)
+	if playerFailed && path == nil && s.canHandoff && s.channelID == "" && s.media.Video() != nil {
+		// The first path may already use HLS or have no adaptive renditions.
+		for _, candidate := range s.plan["paths"].([]object) {
+			if candidate["transport"] == "hls" && (candidate["id"] == "primary" || candidate["id"] == "fallback-hls") && candidate["readiness"] != "unavailable" {
+				path = candidate
+				break
+			}
+		}
+	}
 	if path == nil || !s.commandMu.TryLock() {
 		return false, true
 	}
@@ -196,7 +205,7 @@ func (i *instance) adaptDirectPlayback(w http.ResponseWriter, r *http.Request, v
 	s.commandActive = true
 	defer func() { s.commandActive = false }()
 	d.attempted = now
-	ok, err := i.switchPlaybackPath(w, r, v, s, path, s.position, 0, true)
+	ok, err := i.switchPlaybackPath(w, r, v, s, path, s.position, 0, true, playerFailed)
 	if err != nil {
 		d.failed = true
 		return false, true

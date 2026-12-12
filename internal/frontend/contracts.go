@@ -1322,6 +1322,8 @@ type PlayIntent struct {
 	Position        time.Duration
 	ClientSessionID string
 	PlaybackID      string
+	// RetrySessionID is the previous broker binding named by PlaybackInfo.
+	RetrySessionID string
 	// AllowTranscoding is nil for the existing default; false forbids video
 	// or audio transcoding while retaining any allowed direct-stream remux.
 	AllowTranscoding *bool
@@ -1415,6 +1417,8 @@ type StreamRequest struct {
 	// ReencodeVideo replaces a copied video stream with an encoded one: the
 	// client could not play the copy (a transcode rung of a replan ladder).
 	ReencodeVideo bool
+	// StartupRetry replaces a path after the player failed to start it.
+	StartupRetry bool
 	// RestoreVideoCopy selects the copied HLS output kept beside a temporary
 	// Vela opening. The broker rechecks normal codec and policy constraints.
 	RestoreVideoCopy bool
@@ -1631,7 +1635,10 @@ func ValidClientThroughput(bps float64) bool { return core.ValidClientThroughput
 
 type Timeline struct {
 	DecoderError bool `json:"decoderError,omitempty"`
-	SourceError  bool `json:"sourceError,omitempty"`
+	// StartupStalled is set by the Plex start guard after delivery with no
+	// playhead movement. A provisional "playing" report can precede it.
+	StartupStalled bool `json:"startupStalled,omitempty"`
+	SourceError    bool `json:"sourceError,omitempty"`
 	// Started marks an explicit player start, including item-only reports.
 	Started bool `json:"started,omitempty"`
 	// ThroughputBps is optional client download telemetry in bits/s.

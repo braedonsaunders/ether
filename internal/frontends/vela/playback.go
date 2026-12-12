@@ -969,7 +969,7 @@ func (i *instance) command(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		if ok, err := i.switchPlaybackPath(w, r, v, s, path, pos, adaptiveCap, false); !ok {
+		if ok, err := i.switchPlaybackPath(w, r, v, s, path, pos, adaptiveCap, false, false); !ok {
 			if err != nil {
 				i.failFor(w, v, err, r)
 			}
@@ -1505,7 +1505,7 @@ func (i *instance) refreshSwitchVersions(w http.ResponseWriter, r *http.Request,
 }
 
 // switchPlaybackPath runs under the command lock and publishes no event itself.
-func (i *instance) switchPlaybackPath(w http.ResponseWriter, r *http.Request, v *frontend.Viewer, s *playSession, path object, pos time.Duration, adaptiveCap int, handoff bool) (bool, error) {
+func (i *instance) switchPlaybackPath(w http.ResponseWriter, r *http.Request, v *frontend.Viewer, s *playSession, path object, pos time.Duration, adaptiveCap int, handoff, startupRetry bool) (bool, error) {
 	id := r.PathValue("id")
 	pathID := path["id"].(string)
 	paths := s.plan["paths"].([]object)
@@ -1530,7 +1530,7 @@ func (i *instance) switchPlaybackPath(w http.ResponseWriter, r *http.Request, v 
 	var url string
 	var err error
 	if !s.port(w, func() {
-		url, err = i.host.Sessions.StartStream(r.Context(), i.access(r, v), id, frontend.StreamRequest{Format: format, Position: origin, LazyStart: true, Continuous: true, AdaptiveHLS: useAdaptive, AdaptiveMaxBitrate: adaptiveCap, ReencodeVideo: handoff, RestoreVideoCopy: copyVideo})
+		url, err = i.host.Sessions.StartStream(r.Context(), i.access(r, v), id, frontend.StreamRequest{Format: format, Position: origin, LazyStart: true, Continuous: true, AdaptiveHLS: useAdaptive, AdaptiveMaxBitrate: adaptiveCap, ReencodeVideo: handoff, StartupRetry: startupRetry, RestoreVideoCopy: copyVideo})
 	}) {
 		return false, nil
 	}
@@ -1679,6 +1679,7 @@ func (i *instance) observe(w http.ResponseWriter, r *http.Request) {
 		s.lastObservationWarning = now
 		slog.WarnContext(r.Context(), "vela observation discarded invalid optional fields", "session", s.id, "fields", discarded)
 	}
+	playerFailed := clientError != nil && (clientError.Class == "decoder" || strings.HasPrefix(clientError.Message, "Core startup made no "))
 	archive := s.archive != nil
 	saveInfo, save := s.catchUpToSave(b.State, i.catchUpNow())
 	s.mu.Unlock()
@@ -1691,7 +1692,7 @@ func (i *instance) observe(w http.ResponseWriter, r *http.Request) {
 			}
 			return err
 		}
-		return i.host.Sessions.Report(r.Context(), i.access(r, v), r.PathValue("id"), frontend.Timeline{Sequence: b.Sequence, Position: pos, State: b.State, ThroughputBps: throughput, SourceError: clientError != nil && clientError.Class == "source", AudioStreamIndex: audioIndex, SubtitleStreamIndex: subtitleIndex})
+		return i.host.Sessions.Report(r.Context(), i.access(r, v), r.PathValue("id"), frontend.Timeline{Sequence: b.Sequence, Position: pos, State: b.State, ThroughputBps: throughput, SourceError: clientError != nil && clientError.Class == "source", DecoderError: playerFailed, AudioStreamIndex: audioIndex, SubtitleStreamIndex: subtitleIndex})
 	}()
 	if stale(w, s, b.SourceGeneration, b.SeekGeneration) {
 		return
@@ -1717,10 +1718,6 @@ func (i *instance) observe(w http.ResponseWriter, r *http.Request) {
 		slog.DebugContext(r.Context(), "vela client error", "session", s.id, "class", clientError.Class,
 			"sourceGeneration", s.source, "seekGeneration", s.seek, "position", pos, "message", clientErrorLogText(clientError.Message))
 	}
-	// Decoder failures can arrive before delivery has produced enough samples
-	// to diagnose throughput. Use the same handoff, preserving source and seek
-	// fencing, when the player reports a startup stall.
-	playerFailed := clientError != nil && (clientError.Class == "decoder" || strings.HasPrefix(clientError.Message, "Core startup made no "))
 	s.observeDirectDelivery(time.Now(), b.State, pos, throughput)
 	if throughput > 0 && (b.State == "playing" || b.State == "buffering") && !archive {
 		slog.DebugContext(r.Context(), "vela playback throughput", "session", s.id, "sourceGeneration", s.source,

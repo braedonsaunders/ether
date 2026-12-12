@@ -256,8 +256,10 @@ func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id s
 	tracksChanged := req.AudioStream != nil || req.SubtitleStream != nil || qualityChanged
 	reencode := req.ReencodeVideo && (s.opts.DirectStream || s.decision.VideoCopy)
 	recovering := false
-	if !req.PrepareOnly && (req.ReencodeVideo || (s.format != "" && req.Format != s.format)) && !s.caps.StartupAVC {
-		b.noteStartupVideoFailure(ctx, s, req.ReencodeVideo)
+	if !req.PrepareOnly && (req.StartupRetry || req.ReencodeVideo || (s.format != "" && req.Format != s.format)) && !s.caps.StartupAVC {
+		if req.StartupRetry {
+			b.noteStartupVideoFailure(ctx, s, true)
+		}
 		if ps, ok := b.deps.Playback.Session(s.playID); ok && ps != nil {
 			d := s.decision
 			if ps.DeliveryDecision != nil {
@@ -269,6 +271,9 @@ func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id s
 				recovering, reencode = true, true
 			}
 		}
+	}
+	if req.StartupRetry && s.format == req.Format && !recovering {
+		return "", core.ErrNotAvailable
 	}
 	explicitAdaptiveCap := s.decision.ClientOpeningCapKbps > 0 && req.AdaptiveMaxBitrate > 0 && !req.PrepareOnly
 	if req.RestoreVideoCopy && (s.public.Protocol != "vela" || req.Format != frontend.StreamHLS ||
@@ -713,8 +718,7 @@ func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id s
 			live.caps, live.opts = s.caps, s.opts
 		}
 		if tracksChanged || reencode {
-			// A server handoff replaces the active output. Keep the original
-			// file available for an explicit switch back.
+			// Keep explicit original-file selection available after a normal handoff.
 			if tracksChanged || !req.AdaptiveHLS || s.public.Protocol != "vela" || s.format != frontend.StreamDirect {
 				live.opts = s.opts
 			}
@@ -838,7 +842,7 @@ func (b *Broker) httpOutputDecision(ps *core.PlaySession, caps core.ClientCaps, 
 	}
 	if caps.StartupAVC {
 		var ok bool
-		dec, ok = constrainedH264(dec, ps.Info, caps, b.h264EncoderVerified())
+		dec, ok = constrainedH264(dec, ps.Info, caps, true)
 		if !ok || dec.VideoCopy || dec.VideoCodec != "h264" {
 			return dec, false
 		}

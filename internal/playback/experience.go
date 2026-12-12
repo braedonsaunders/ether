@@ -240,6 +240,24 @@ func (m *Manager) NotePlayerFailure(id string) {
 	m.NoteFailedStart(id, reason)
 }
 
+// NoteStalledStart handles a Plex guard that observed delivery but no picture.
+// A provisional "playing" report can precede this diagnosis.
+func (m *Manager) NoteStalledStart(id string) {
+	s := m.lookup(id)
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	if s.closed || s.caps.NoPlaybackTelemetry || s.viewing.watched > 0 {
+		s.mu.Unlock()
+		return
+	}
+	s.exp.pictureAt = time.Time{}
+	s.viewing.reached = 0
+	s.mu.Unlock()
+	m.NotePlayerFailure(id)
+}
+
 // NoteAdmissionRefusal records a capacity refusal on a prepared session.
 func (m *Manager) NoteAdmissionRefusal(id, reason string) {
 	m.noteFailedStart(id, "Refused: "+reason, reason, true)

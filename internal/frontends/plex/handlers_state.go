@@ -283,7 +283,7 @@ func (s *Server) handleTimeline(w http.ResponseWriter, r *http.Request) {
 	}
 	// Foreign media is not playback of this title: no progress, prefetch or
 	// session-intent signal reaches the broker for it.
-	if !foreign && !s.reportBrokerTimeline(ctx, pr, key, offset, duration, state, sanitizeSessionID(q.Get("session"))) {
+	if !foreign && stalled == "" && !s.reportBrokerTimeline(ctx, pr, key, offset, duration, state, sanitizeSessionID(q.Get("session"))) {
 		s.log.Warn("timeline report", "key", key, "state", state)
 	}
 	if nativeClient != "" {
@@ -300,7 +300,7 @@ func (s *Server) handleTimeline(w http.ResponseWriter, r *http.Request) {
 		if failed, ok := s.playback().(frontend.FailedStartRecorder); ok && ps != nil {
 			failed.NoteFailedStart(ps.ID, reason)
 		}
-		s.reportBrokerTimeline(ctx, pr, key, offset, duration, "stopped", sanitizeSessionID(q.Get("session")))
+		s.reportBrokerTimeline(ctx, pr, key, offset, duration, "stopped", sanitizeSessionID(q.Get("session")), true)
 	}
 	for _, id := range tids {
 		if e, ok := s.transcodes.get(id); ok {

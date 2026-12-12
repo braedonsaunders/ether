@@ -17,13 +17,21 @@ const (
 // for Android when Dolby/DTS audio was copied into its stream. Other clients
 // and sources keep their behaviour unchanged.
 func guardedStart(pr *Request, v *frontend.StreamInfo, d frontend.Decision) bool {
-	if v != nil && v.DolbyVision {
+	if v != nil && (v.DolbyVision || startupNonAVC(v, d)) {
 		return true
 	}
 	if surroundCopied(pr, d) {
 		return true
 	}
 	return pr != nil && frontend.HasQuirk(pr.Product, pr.Platform, pr.Device, pr.Model, pr.Version, "plex-ios-hdr10-base")
+}
+
+func startupNonAVC(v *frontend.StreamInfo, d frontend.Decision) bool {
+	codec := d.VideoCodec
+	if d.VideoCopy || d.Kind == frontend.DecisionDirectPlay {
+		codec = v.Codec
+	}
+	return codec != "" && codec != "h264"
 }
 
 // surroundCopied reports a Plex for Android stream carrying copied Dolby or

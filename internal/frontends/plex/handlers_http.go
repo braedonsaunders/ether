@@ -135,6 +135,7 @@ func (s *Server) handleStartHTTP(w http.ResponseWriter, r *http.Request) {
 			s.writeStartErr(w, r, pr, err)
 			return
 		}
+		entry.requested.restartEncoder = entry.requested.restartEncoder || dec.StartupAVC != entry.decision.StartupAVC
 		entry.decision = dec
 	}
 	cancel()
@@ -189,7 +190,7 @@ func (s *Server) handleStartHTTP(w http.ResponseWriter, r *http.Request) {
 		return dec
 	})
 	if existing, ok := s.plexHLSSession(p.sessionID); ok && existing != nil {
-		if entry.started && entry.offset == p.offset {
+		if entry.started && !entry.requested.restartEncoder && entry.offset == p.offset {
 			if hs, ok := existing.(frontend.HTTPSession); ok {
 				if failed, ok := hs.(frontend.ProgressiveFailureSession); ok && failed.ProgressiveFailed() && r.Header.Get("Range") == "" {
 					http.Error(w, "progressive transcode failed; start a new session", http.StatusBadGateway)

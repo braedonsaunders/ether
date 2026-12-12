@@ -28,15 +28,19 @@ func startupVideo(info core.MediaInfo, d core.Decision) (string, int) {
 }
 
 func (b *Broker) noteStartupVideoFailure(ctx context.Context, s *brokerSession, explicit bool) {
+	b.observeStartupVideoFailure(ctx, s, explicit, false)
+}
+
+func (b *Broker) observeStartupVideoFailure(ctx context.Context, s *brokerSession, explicit, stalled bool) {
 	if s.live || s.discAuthored || s.queued || s.outgoing || s.caps.NoPlaybackTelemetry ||
 		!startupRecoverySurface(s.public.Protocol) {
 		return
 	}
 	ps, ok := b.deps.Playback.Session(s.playID)
-	if !ok || ps == nil || (ps.Experience != nil && ps.Experience.Pictured) {
+	if !ok || ps == nil || (ps.Experience != nil && ps.Experience.Pictured && (!stalled || ps.Watched > 0)) {
 		return
 	}
-	if !explicit && (ps.Experience == nil || !ps.Experience.Requested || s.format == "") {
+	if !explicit && (ps.Experience == nil || !ps.Experience.Requested || (s.format == "" && ps.BytesServed == 0)) {
 		return
 	}
 	d := s.decision
@@ -95,13 +99,13 @@ func (b *Broker) decideStartupAVC(ps *core.PlaySession, req frontend.PlanRequest
 		if err != nil || d.Kind != core.DecisionTranscode || d.VideoCopy || d.VideoCodec != "h264" {
 			continue
 		}
-		if d, ok := constrainedH264(d, ps.Info, attempt.Caps, b.h264EncoderVerified()); ok {
+		if d, ok := constrainedH264(d, ps.Info, attempt.Caps, true); ok {
 			d.StartupAVC = true
 			return d, nil
 		}
 	}
 	return core.Decision{}, &frontend.NoCompatiblePathError{RejectedPaths: []frontend.RejectedPlaybackPath{
-		{Path: "video", Reasons: []string{"No compatible H.264 output"}},
+		{Path: "video", Reasons: []string{outputRejection(core.Decision{}, ps.Info, req.Intent.AllowTranscoding)}},
 	}}
 }
 
@@ -117,5 +121,41 @@ func (b *Broker) startupAdmission(ctx context.Context) func(*core.PlaySession, *
 		}
 		*req = candidate
 		return d, err
+	}
+}
+
+// Some clients ask for the next delivery mode before stopping the first
+// binding. Match the old attempt under the owner gate and treat a narrower
+// delivery request as retry evidence even if its failed-stop is still in flight.
+func (b *Broker) noteClientStartupRetry(ctx context.Context, req frontend.PlanRequest, ps *core.PlaySession, previousID string) {
+	if !startupRecoverySurface(req.Protocol) || req.Intent.Estimate || req.Caps.StaticRead ||
+		req.Intent.Queued || req.Viewer == nil || req.Item == 0 || ps.Info.Video() == nil {
+		return
+	}
+	var previous *brokerSession
+	b.mu.Lock()
+	for id, s := range b.sessions {
+		if (previousID != "" && id != previousID) || s.public.ViewerID != req.Viewer.ID ||
+			s.public.Protocol != req.Protocol || s.public.Device.ID != req.Device.ID ||
+			s.public.Item != req.Item || s.outgoing || s.queued ||
+			(s.playID != ps.ID && (s.sourceETag == "" || s.sourceETag != sourceRevision(ps))) {
+			continue
+		}
+		opts := req.Intent.Options
+		if !(s.opts.DirectPlay && !opts.DirectPlay || s.opts.DirectStream && !opts.DirectStream ||
+			opts.MaxHeight > 0 && (s.opts.MaxHeight == 0 || opts.MaxHeight < s.opts.MaxHeight) ||
+			opts.MaxBitrateKbps > 0 && s.opts.MaxBitrateKbps > opts.MaxBitrateKbps) {
+			continue
+		}
+		if previous != nil {
+			previous = nil
+			break
+		}
+		snapshot := *s
+		previous = &snapshot
+	}
+	b.mu.Unlock()
+	if previous != nil {
+		b.noteStartupVideoFailure(ctx, previous, false)
 	}
 }

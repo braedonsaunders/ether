@@ -18,7 +18,7 @@ import (
 // startStallAhead of media past its playhead, the reported position never
 // advanced with the clock. A slow start cannot trigger it: until the media is
 // delivered there is no evidence, and the window only counts afterwards.
-// Pausing re-arms the window. Two seconds of real playback disarm the watch
+// Pausing re-arms the window. Confirmed playhead motion disarms the watch
 // for the rest of that session.
 //
 // Plex cannot be told to restart a player, and a player that has parsed the
@@ -31,7 +31,6 @@ import (
 const (
 	startStallWindow = 20 * time.Second
 	startStallAhead  = 30 * time.Second
-	startPlayedOK    = 2 * time.Second
 	// A client reports at least every ten seconds while playing. An offset
 	// step larger than the wall clock plus this slack is a seek, not play.
 	startStepSlack = 2 * time.Second
@@ -45,9 +44,8 @@ const (
 type startWatch struct {
 	seen        time.Time // last timeline
 	lastOffset  time.Duration
-	played      time.Duration // reported position advanced with the clock
-	deliveredAt time.Time     // first timeline holding startStallAhead of media
-	done        bool          // disarmed after playback, or fired
+	deliveredAt time.Time // first timeline holding startStallAhead of media
+	done        bool      // disarmed after playback, or fired
 }
 
 // StartGuard holds bounded per-session watches and per-title fallbacks.
@@ -92,10 +90,7 @@ func (g *StartGuard) Observe(tid, state string, offset, ahead time.Duration, now
 		w.deliveredAt = time.Time{}
 		return false
 	}
-	if step > 0 && step <= wall+startStepSlack {
-		w.played += step
-	}
-	if w.played >= startPlayedOK {
+	if state == "playing" && step > 0 && wall > 0 && step <= wall+startStepSlack {
 		w.done = true
 		return false
 	}
