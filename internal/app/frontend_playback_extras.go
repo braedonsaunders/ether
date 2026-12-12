@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"strconv"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/experience"
@@ -156,6 +157,14 @@ func (s extraSurface) Resolve(ctx context.Context, e frontend.ExtraClip) (fronte
 	return frontend.ResolvedExtra{LocalPath: cached.Path, Container: "mp4"}, nil
 }
 
+func (s extraSurface) CinemaReady(ctx context.Context, key core.RatingKey) bool {
+	if s.extras == nil {
+		return false
+	}
+	clip, ok := s.extras.Lookup(key)
+	return ok && s.extras.CinemaReady(ctx, clip)
+}
+
 func (s extraSurface) PrewarmBytes() int64 {
 	if s.extras == nil {
 		return 0
@@ -206,10 +215,12 @@ func (s cinemaSurface) Trailers(ctx context.Context, viewer *core.Viewer, device
 			watched[key] = row.ViewCount > 0
 		}
 	}
+	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
 	candidates := make([]experience.CinemaCandidate, 0, len(titles))
 	lookups := 0
 	for _, title := range titles {
-		if lookups >= 12 {
+		if lookups >= 12 || len(candidates) >= limit || ctx.Err() != nil {
 			break
 		}
 		if frontend.SameTrailerTitle(detail.Title, title) || title.Type != core.TypeMovie || watched[title.Key] {
@@ -220,7 +231,15 @@ func (s cinemaSurface) Trailers(ctx context.Context, viewer *core.Viewer, device
 		if err != nil {
 			continue
 		}
-		candidates = append(candidates, experience.CinemaCandidate{Title: item.Title, Extras: item.Extras})
+		for _, clip := range item.Extras {
+			if clip.ClientOnly || clip.ParentKey == feature || (clip.Kind != "trailer" && clip.Kind != "teaser") {
+				continue
+			}
+			if (extraSurface{extras: s.extras}).CinemaReady(ctx, clip.Key) {
+				candidates = append(candidates, experience.CinemaCandidate{Title: item.Title, Extras: []frontend.Extra{clip}})
+				break
+			}
+		}
 	}
 	return experience.SelectCinemaTrailers(feature, candidates, limit), nil
 }

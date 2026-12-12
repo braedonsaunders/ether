@@ -647,7 +647,7 @@ func (s *Server) extraStart(w http.ResponseWriter, r *http.Request, pr *Request,
 	sess, err := s.extraSessionFor(ctx, pr, &p, e)
 	if err != nil {
 		// Shared fill failures are logged by the extras service.
-		s.writeErr(w, r, err)
+		w.WriteHeader(http.StatusNotFound)
 		return
 	}
 	dec := sess.decision
@@ -786,17 +786,17 @@ func (s *Server) handleExtraPart(w http.ResponseWriter, r *http.Request) bool {
 	ctx := r.Context()
 	pr := FromContext(ctx)
 	if !s.extrasEnabled() || pr.User == nil {
-		writeHTTPError(w, http.StatusNotFound)
+		w.WriteHeader(http.StatusNotFound)
 		return true
 	}
 	e, ok := s.extrasLookup(key)
 	if !ok {
-		writeHTTPError(w, http.StatusNotFound)
+		w.WriteHeader(http.StatusNotFound)
 		return true
 	}
 	parent, err := s.catalog().Get(ctx, e.ParentKey)
 	if err != nil || !s.visibleOrWatchlistTitle(ctx, pr, parent) {
-		writeHTTPError(w, http.StatusNotFound)
+		w.WriteHeader(http.StatusNotFound)
 		return true
 	}
 	if policy, ok := s.policy().(frontend.PlaybackAccessPolicy); ok && !policy.CanPlay(pr.User, pr.Remote, s.now()) {
@@ -816,35 +816,36 @@ func (s *Server) handleExtraPart(w http.ResponseWriter, r *http.Request) bool {
 			return true
 		}
 		if !errors.Is(err, frontend.ErrNotAvailable) {
-			writeHTTPError(w, http.StatusNotFound)
+			w.WriteHeader(http.StatusNotFound)
 			return true
 		}
 	}
 	resolved, err := s.extrasResolve(ctx, e)
 	if err != nil {
 		// The extras service logs shared fill failures once per cooldown.
-		writeHTTPError(w, http.StatusNotFound)
+		w.WriteHeader(http.StatusNotFound)
 		return true
 	}
 	if resolved.LocalPath != "" {
 		file, err := os.Open(resolved.LocalPath)
 		if err != nil {
-			writeHTTPError(w, http.StatusBadGateway)
+			w.WriteHeader(http.StatusNotFound)
 			return true
 		}
 		defer file.Close()
 		w.Header().Set("Content-Type", "video/mp4")
 		if err := rangefile.ServeFile(w, r, "extra.mp4", filepath.Base(resolved.LocalPath), time.Time{}, file); err != nil {
-			writeHTTPError(w, http.StatusBadGateway)
+			w.WriteHeader(http.StatusNotFound)
 			return true
 		}
 		return true
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, resolved.URL, nil)
 	if err != nil {
-		writeHTTPError(w, http.StatusBadGateway)
+		w.WriteHeader(http.StatusNotFound)
 		return true
 	}
+	req.Method = r.Method
 	for k, v := range resolved.Headers {
 		req.Header.Set(k, v)
 	}
@@ -857,11 +858,23 @@ func (s *Server) handleExtraPart(w http.ResponseWriter, r *http.Request) bool {
 		if ctx.Err() == nil {
 			proxyURL, _ := s.extraRemoteProxy(resolved.URL)
 			s.log.Info("extra part proxy failed", "key", e.Key, "err", redactProxyError(err, proxyURL))
-			writeHTTPError(w, http.StatusBadGateway)
+			w.WriteHeader(http.StatusNotFound)
 		}
 		return true
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent &&
+		(resp.StatusCode != http.StatusRequestedRangeNotSatisfiable || req.Header.Get("Range") == "") {
+		w.WriteHeader(http.StatusNotFound)
+		return true
+	}
+	if resp.StatusCode == http.StatusRequestedRangeNotSatisfiable {
+		if value := resp.Header.Get("Content-Range"); value != "" {
+			w.Header().Set("Content-Range", value)
+		}
+		w.WriteHeader(resp.StatusCode)
+		return true
+	}
 	for _, h := range []string{"Content-Type", "Content-Length", "Content-Range", "Accept-Ranges", "ETag", "Last-Modified"} {
 		if v := resp.Header.Get(h); v != "" {
 			w.Header().Set(h, v)
@@ -947,11 +960,16 @@ func (s *Server) cinemaTrailerKeys(ctx context.Context, pr *Request, feature fro
 	candidates = s.visibleTitles(ctx, pr.User, candidates)
 	state := s.stateFor(ctx, pr, candidates)
 	lang := s.viewerLanguage(pr)
+	availability, _ := s.extrasSource().(interface {
+		CinemaReady(context.Context, frontend.RatingKey) bool
+	})
+	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
 	var out []frontend.RatingKey
 	checked := 0
 	for i := range candidates {
 		c := candidates[i]
-		if len(out) >= n || checked >= 12 {
+		if len(out) >= n || checked >= 12 || ctx.Err() != nil {
 			break
 		}
 		if frontend.SameTrailerTitle(featureTitle, c) || c.Type != frontend.TypeMovie || state[c.Key].ViewCount > 0 {
@@ -963,7 +981,7 @@ func (s *Server) cinemaTrailerKeys(ctx context.Context, pr *Request, feature fro
 			continue
 		}
 		for _, e := range list {
-			if e.IsTrailer() && e.ParentKey != feature {
+			if e.IsTrailer() && e.ParentKey != feature && (availability == nil || availability.CinemaReady(ctx, e.Key)) {
 				out = append(out, e.Key)
 				break
 			}
