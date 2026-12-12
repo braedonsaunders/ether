@@ -44,7 +44,8 @@ const (
 // results are missing, as the Plex detail page does, and waits up to
 // detailVariantBudget for it so the first open can already list versions.
 // The resolver returns nil (nothing to wait for) when results are cached,
-// a search is cooling off, or both refill slots are busy.
+// a search is cooling off, or both refill slots are busy. The caller can
+// reread the menu from cache if no wait was needed or the refill finished.
 func (i *instance) refillDetailSearch(r *http.Request, title frontend.Title) bool {
 	if i.host.Editions == nil || r == nil || title.Key.IsPluginKey() || title.Key.IsLocalPersonalKey() || (title.Type != "movie" && title.Type != "episode") {
 		return false
@@ -604,7 +605,10 @@ func (i *instance) detailSources(r *http.Request, v *frontend.Viewer, token stri
 	}
 	if releaseID == "" && scopeErr == nil && v != nil && scope.Device.ID != "" &&
 		len(d.Versions) > 0 && strings.HasPrefix(d.Versions[0].ID, frontend.VersionSelectorPrefix) &&
-		!frontend.DetailBurst(v.ID, scope.Device.ID, d.Title.Key) && i.refillDetailSearch(r, d.Title) {
+		!frontend.DetailBurst(v.ID, scope.Device.ID, d.Title.Key) && i.refillDetailSearch(r, d.Title) &&
+		slices.ContainsFunc(d.Versions, func(version frontend.Version) bool {
+			return version.ReleaseID == "" || strings.HasPrefix(version.ReleaseID, frontend.VersionSelectorPrefix)
+		}) {
 		// Read the same cache-only detail projection again so release facts
 		// can fill the slots while unfilled slots keep their selectors.
 		ctx := frontend.WithColdDetail(i.identityContext(r), key)
