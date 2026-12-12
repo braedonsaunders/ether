@@ -33,12 +33,13 @@ func (rc *recorder) run(ctx context.Context, log *slog.Logger, tick <-chan time.
 		case <-tick:
 			last = rc.summarize(ctx, log, last)
 		case <-ctx.Done():
+			drainCtx := context.WithoutCancel(ctx)
 			for {
 				select {
 				case ev := <-rc.events:
-					logEvent(ctx, log, ev)
+					logEvent(drainCtx, log, ev)
 				default:
-					rc.summarize(context.WithoutCancel(ctx), log, last)
+					rc.summarize(drainCtx, log, last)
 					return
 				}
 			}

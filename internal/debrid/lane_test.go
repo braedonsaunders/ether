@@ -191,8 +191,6 @@ type knownDifference struct {
 	applies      func(a lane.Action, c lane.Class, r lane.Read, today lane.Cell, detached bool) bool
 }
 
-const lowPriorityMarks = lane.MarkBackgroundCheck | lane.MarkAnalysis | lane.MarkNextEpisode | lane.MarkUnattended | lane.MarkSpeculative
-
 func actionIn(a lane.Action, in ...lane.Action) bool {
 	for _, x := range in {
 		if a == x {
