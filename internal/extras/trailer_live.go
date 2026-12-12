@@ -19,12 +19,13 @@ import (
 // liveTrailer stores an append-only fragmented MP4 on disk. Every reader has
 // its own offset, so backpressure and late joins never stall the mux.
 type liveTrailer struct {
-	mu      sync.Mutex
-	changed chan struct{}
-	first   chan struct{}
-	file    *os.File
-	size    int64
-	limit   int64
+	mu       sync.Mutex
+	changed  chan struct{}
+	first    chan struct{}
+	file     *os.File
+	size     int64
+	uncached bool // set before closing the fill's done channel
+	tempPath string
 }
 
 func (l *liveTrailer) close() {
@@ -34,14 +35,15 @@ func (l *liveTrailer) close() {
 		_ = l.file.Close()
 		l.file = nil
 	}
+	if l.tempPath != "" {
+		_ = os.Remove(l.tempPath)
+		l.tempPath = ""
+	}
 }
 
 func (l *liveTrailer) Write(p []byte) (int, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if int64(len(p)) > l.limit-l.size {
-		return 0, errors.New("live extra exceeds cache entry limit")
-	}
 	n, err := l.file.Write(p)
 	if l.size == 0 && n > 0 {
 		close(l.first)
@@ -91,7 +93,7 @@ func (r *liveTrailerReader) Read(p []byte) (int, error) {
 		select {
 		case <-r.fill.done:
 			l.mu.Unlock()
-			if r.fill.err != nil {
+			if r.fill.err != nil && !l.uncached {
 				return 0, r.fill.err
 			}
 			return 0, io.EOF
@@ -127,13 +129,7 @@ func (s *Service) OpenExtraStream(ctx context.Context, e Extra, progressive bool
 	if progressive && f.live != nil {
 		select {
 		case <-f.done:
-			progressive = false
-		default:
-		}
-	}
-	if progressive && f.live != nil {
-		select {
-		case <-f.done:
+			// Prefer the finished file when it was published to the cache.
 		case <-ctx.Done():
 			release()
 			return nil, nil, ctx.Err()
@@ -142,8 +138,11 @@ func (s *Service) OpenExtraStream(ctx context.Context, e Extra, progressive bool
 			return nil, &liveTrailerReader{ctx: readCtx, cancel: cancel, fill: f, release: release}, nil
 		}
 	}
-	defer release()
 	cached, err := f.wait(ctx)
+	if f.live != nil && errors.Is(err, ErrCacheTooLarge) && f.live.uncached {
+		return nil, &trailerSpool{SectionReader: io.NewSectionReader(f.live.file, 0, f.live.size), release: release}, nil
+	}
+	defer release()
 	if err != nil {
 		return nil, nil, err
 	}
@@ -151,7 +150,18 @@ func (s *Service) OpenExtraStream(ctx context.Context, e Extra, progressive bool
 	return file, nil, err
 }
 
-func (s *Service) muxLiveExtra(ctx context.Context, r Resolved, live *liveTrailer, stage, target string, limit int64) error {
+type trailerSpool struct {
+	*io.SectionReader
+	release func()
+	close   sync.Once
+}
+
+func (s *trailerSpool) Close() error {
+	s.close.Do(s.release)
+	return nil
+}
+
+func (s *Service) muxLiveExtra(ctx context.Context, r Resolved, live *liveTrailer, target string, limit int64) error {
 	ff := "ffmpeg"
 	if s.themeFFmpeg != nil {
 		ff = s.themeFFmpeg()
@@ -186,12 +196,12 @@ func (s *Service) muxLiveExtra(ctx context.Context, r Resolved, live *liveTraile
 	if err != nil {
 		return err
 	}
-	f, err := os.OpenFile(stage, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0600)
+	f, err := os.CreateTemp(s.cacheDir, "live-*.part")
 	if err != nil {
 		return err
 	}
 	live.mu.Lock()
-	live.file, live.limit = f, limit
+	live.file, live.tempPath = f, f.Name()
 	live.mu.Unlock()
 	published := false
 	defer func() {
@@ -216,8 +226,15 @@ func (s *Service) muxLiveExtra(ctx context.Context, r Resolved, live *liveTraile
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := validateStagedMP4(stage, limit); err != nil {
+	if err := validateStagedMP4(f.Name(), live.size); err != nil {
 		return err
+	}
+	if live.size > limit {
+		// Explicit playback readers can finish from the temporary spool.
+		// Cache waiters still receive a size rejection and no MP4 is published.
+		live.uncached = true
+		published = true
+		return ErrCacheTooLarge
 	}
 	// Close before renaming for Windows. Readers are serialized across the
 	// rename and continue from the same offsets on the immutable file.
@@ -227,9 +244,10 @@ func (s *Service) muxLiveExtra(ctx context.Context, r Resolved, live *liveTraile
 		return err
 	}
 	live.file = nil
-	if err := os.Rename(stage, target); err != nil {
+	if err := os.Rename(f.Name(), target); err != nil {
 		return err
 	}
+	live.tempPath = ""
 	live.file, err = os.Open(target)
 	published = err == nil
 	return err
