@@ -2,10 +2,11 @@ package state
 
 import (
 	"context"
-	"github.com/braedonsaunders/ether/internal/core"
-	"github.com/braedonsaunders/ether/internal/frontend"
 	"strings"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend"
 )
 
 func (s *State) explicitProgressAt(ctx context.Context, user int64, key core.RatingKey, w progressWrite) error {
@@ -40,17 +41,23 @@ func (s *State) explicitProgressAt(ctx context.Context, user int64, key core.Rat
 		}
 		cur.ws.UpdatedAt = now
 		cur.watchAt = now
-		kind := EventProgress
-		if complete {
-			kind = EventCompleted
-		}
-		ev := Event{Kind: kind, UserID: user, Key: key, Offset: w.offset, Duration: cur.ws.Duration, Completed: complete, State: w.timelineState, At: now}
+		ev := Event{Kind: EventProgress, UserID: user, Key: key, Offset: w.offset, Duration: cur.ws.Duration, Completed: complete, State: w.timelineState, At: now}
 		if complete {
 			ev.Fraction = 1
-		} else {
-			ev.ResumeSet, ev.Resume = !skipResume && cur.ws.ViewOffset != before, cur.ws.ViewOffset
+			completion := ev
+			completion.Kind = EventCompleted
+			if ev.State != "" {
+				// Match the shared timeline path: the progress event closes
+				// live playback, and the completion event records the watch.
+				return key.Kind() != core.KindPlaylist, true, []Event{ev, completion}
+			}
+			return key.Kind() != core.KindPlaylist, true, []Event{completion}
 		}
-		return complete && key.Kind() != core.KindPlaylist, complete, []Event{ev}
+		if ev.Duration > 0 {
+			ev.Fraction = min(float64(ev.Offset)/float64(ev.Duration), 1)
+		}
+		ev.ResumeSet, ev.Resume = !skipResume && cur.ws.ViewOffset != before, cur.ws.ViewOffset
+		return false, false, []Event{ev}
 	})
 }
 

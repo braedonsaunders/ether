@@ -146,7 +146,7 @@ func (s Writer) StoreTimeline(ctx context.Context, user int64, key frontend.Rati
 		} else if cur.ViewCount == 0 {
 			return out, nil
 		}
-		err = s.apply(ctx, user, key, offset, duration, mode, status)
+		err = s.apply(ctx, user, key, offset, duration, mode, "")
 		out.Changed = err == nil
 		out.ViewOffset = 0
 		if *offline == 0 {
