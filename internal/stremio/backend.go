@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"path"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -463,7 +464,19 @@ func convertWith(streams []stream, req core.SearchRequest, packs bool, opts conv
 			fileInfo := releaseparse.Parse(file)
 			if file != "" && !releaseparse.EpisodeNumberingUnknown(fileInfo) {
 				labelInfo := releaseparse.Parse(name)
-				if !releaseparse.EpisodeMatchesRequest(fileInfo, req) ||
+				// An HTTP-only stream answering an episode lookup is the one
+				// file the addon chose for that episode, whatever the folder
+				// or file name says (AIOStreams names it after the pack). The
+				// title checks below still apply.
+				httpPack := episodeIMDb != "" && addonPackCoversRequest(fileInfo, req) && httpOnlyStream(s)
+				if httpPack && torrent != "" {
+					// A label that names another episode still drops the row.
+					textInfo := releaseparse.Parse(torrent)
+					if !releaseparse.EpisodeNumberingUnknown(textInfo) && !textInfo.FullSeason && !releaseparse.EpisodeMatchesRequest(textInfo, req) {
+						continue
+					}
+				}
+				if (!httpPack && !releaseparse.EpisodeMatchesRequest(fileInfo, req)) ||
 					releaseparse.SeriesTitleConflicts(fileInfo.Title, req.Title, nil, aliases) ||
 					releaseparse.SeriesTitleConflicts(labelInfo.Title, req.Title, nil, aliases) {
 					continue
@@ -578,6 +591,13 @@ func convertWith(streams []stream, req core.SearchRequest, packs bool, opts conv
 			rel.GUID = "http:" + opts.instance + ":" + linkIdentity(name, size, streamURL, s, req)
 			rel.Protocol = core.ProtocolHTTP
 			rel.StreamURL, rel.StreamHeaders, rel.StreamOrigin = streamURL, s.requestHeaders(), opts.origin
+			if episodeIMDb != "" && addonPackCoversRequest(rel.Info, req) {
+				// The addon answered this episode's lookup, and an HTTP link
+				// is bound to the one file it chose: the episode, not a pack.
+				rel.Info.FullSeason = false
+				rel.Info.Seasons = []int{req.Season}
+				rel.Info.Episodes = []int{req.Episode}
+			}
 			if size > 0 && name != req.Title {
 				// An add-on can move this stream to a new media host when
 				// it reissues the URL. Keep a host-independent match key.
@@ -597,6 +617,23 @@ func convertWith(streams []stream, req core.SearchRequest, packs bool, opts conv
 		}
 	}
 	return out, skippedNoHash, skippedAmbiguous
+}
+
+// addonPackCoversRequest reports whether info is a season pack that includes
+// the requested season and, when it lists episodes, the requested episode.
+func addonPackCoversRequest(info core.ReleaseInfo, req core.SearchRequest) bool {
+	return req.Type == core.TypeEpisode && req.Season > 0 && req.Episode > 0 && info.FullSeason &&
+		(len(info.Seasons) == 0 || slices.Contains(info.Seasons, req.Season)) &&
+		(len(info.Episodes) == 0 || slices.Contains(info.Episodes, req.Episode))
+}
+
+// httpOnlyStream reports whether a stream carries neither a torrent nor an
+// NZB, so conversion can only make it an HTTP release.
+func httpOnlyStream(s *stream) bool {
+	if hash, idx, ambiguous := streamTorrent(s); hash != "" || idx >= 0 || ambiguous {
+		return false
+	}
+	return httpLink(s.NZBURL) == "" && nzbFromURL(s.URL) == ""
 }
 
 func streamSubtitles(subtitles []Subtitle, opts convertOptions) []core.AddonSubtitle {
