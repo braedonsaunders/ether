@@ -38,6 +38,7 @@ type candidate struct {
 	langOK             bool            // declares no audio, or an accepted audio language (acceptedAudio)
 	hasViewerSubtitles bool            // has evidence of subtitles in a configured viewer language
 	trackPreference    int             // evidence for the profile's preferred or original audio
+	audioKnownWrong    bool            // the release declares its audio languages and the wanted one is absent
 	langRank           int             // 1-based viewer-language rank (1 = first choice, 2 = second, ...; 0 = unmatched)
 	starved            bool            // below its resolution's bitrate floor (bitrateScore) or a presumed upscale
 	bandwidth          int             // fits client cap (+1), unknown (0), or exceeds hard cap / stall limit (-1)
