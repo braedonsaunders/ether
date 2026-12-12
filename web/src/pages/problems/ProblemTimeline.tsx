@@ -91,6 +91,10 @@ function TimelineStep({
     message = t("Report dismissed");
   else if (entry.kind === "action" && entry.text === "Release blocked")
     message = t("Release blocked");
+  else if (entry.text === "Ether's database is on a shared folder")
+    message = t("Ether's database is on a shared folder");
+  else if (entry.text === "The shared folder is no longer used for the database")
+    message = t("The shared folder is no longer used for the database");
   const detail = Object.entries(entry.detail ?? {}).filter(([key, value]) =>
     reason
       ? Boolean(value) && (key === "viewer" || key === "note")

@@ -19,9 +19,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"github.com/braedonsaunders/ether/internal/atomicfile"
-	"github.com/braedonsaunders/ether/internal/dburl"
-	"github.com/braedonsaunders/ether/internal/debuggate"
 	"io/fs"
 	"log/slog"
 	"os"
@@ -32,6 +29,11 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/atomicfile"
+	"github.com/braedonsaunders/ether/internal/datafs"
+	"github.com/braedonsaunders/ether/internal/dburl"
+	"github.com/braedonsaunders/ether/internal/debuggate"
 
 	_ "modernc.org/sqlite"
 )
@@ -341,17 +343,27 @@ func openSQLiteWithLog(ctx context.Context, path string, log *slog.Logger, files
 	// WAL + synchronous=NORMAL the checkpoint is the fsync; a request must
 	// not wait on it. RunCheckpointer does that work in the background.
 	cacheKiB, mmapBytes := sqliteCachePragmas(path)
+	journalMode, synchronous := "WAL", "NORMAL"
+	if path != ":memory:" {
+		info, err := sqliteFilesystem(path)
+		if err != nil {
+			return nil, err
+		}
+		if datafs.SQLiteNeedsRollbackJournal(info) {
+			journalMode, synchronous, mmapBytes = "DELETE", "EXTRA", 0
+			log.Warn("store: using a rollback journal and disabling SQLite memory mapping on a shared folder",
+				"path", path, "filesystem", info.Type)
+		}
+	}
 	log.Info("store: sqlite page cache sized from host memory",
 		"cache_kib_per_conn", cacheKiB, "warm_conns", sqliteIdleConns, "mmap_bytes", mmapBytes)
-	dsn := sqliteFileURI(path) + "?mode=rw&_txlock=immediate&_pragma=busy_timeout(10000)&_pragma=foreign_keys(1)&_pragma=synchronous(NORMAL)&_pragma=wal_autocheckpoint(0)&_pragma=temp_store(MEMORY)" +
+	dsn := sqliteFileURI(path) + "?mode=rw&_txlock=immediate&_pragma=busy_timeout(10000)&_pragma=foreign_keys(1)&_pragma=synchronous(" + synchronous + ")&_pragma=wal_autocheckpoint(0)&_pragma=temp_store(MEMORY)" +
 		fmt.Sprintf("&_pragma=cache_size(%d)&_pragma=mmap_size(%d)&_pragma=journal_size_limit(%d)", -cacheKiB, mmapBytes, journalSizeLimit)
 	if path == ":memory:" {
 		// Only migratedImage opens ":memory:" here, to build the image every
 		// new database file starts from; auto_vacuum must be set before its
 		// first table.
 		dsn = memoryDSN + "&_pragma=auto_vacuum(INCREMENTAL)"
-	} else if err := checkSQLiteFilesystem(path); err != nil {
-		return nil, err
 	} else if err := protectDBFiles(path); err != nil {
 		return nil, err
 	}
@@ -379,17 +391,18 @@ func openSQLiteWithLog(ctx context.Context, path string, log *slog.Logger, files
 	if path == ":memory:" {
 		db.SetMaxOpenConns(1)
 	} else {
-		// WAL mode persists in the database. Set it at startup only so
-		// opening another pooled connection for a SELECT does not try to
-		// change journal mode while the database is serving requests.
+		// WAL persists in the database. Switch modes before any readers or
+		// writers start. SQLite checkpoints an existing WAL when leaving
+		// WAL mode, preserving committed writes from the previous run.
+		// DELETE is the default for new connections to a rollback database.
 		var mode string
-		if err := db.QueryRowContext(ctx, `PRAGMA journal_mode=WAL`).Scan(&mode); err != nil {
+		if err := db.QueryRowContext(ctx, "PRAGMA journal_mode="+journalMode).Scan(&mode); err != nil {
 			db.Close()
-			return nil, err
+			return nil, fmt.Errorf("store: set SQLite journal mode to %s: %w", journalMode, err)
 		}
-		if !strings.EqualFold(mode, "wal") {
+		if !strings.EqualFold(mode, journalMode) {
 			db.Close()
-			return nil, fmt.Errorf("store: could not enable WAL mode (got %q)", mode)
+			return nil, fmt.Errorf("store: could not enable %s journal mode (got %q)", journalMode, mode)
 		}
 	}
 	if path != ":memory:" {

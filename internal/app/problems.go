@@ -16,10 +16,12 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/admin"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/datafs"
 	"github.com/braedonsaunders/ether/internal/diagnostics"
 	"github.com/braedonsaunders/ether/internal/notify"
 	"github.com/braedonsaunders/ether/internal/playback"
 	"github.com/braedonsaunders/ether/internal/problems"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 type problemsRuntime struct {
@@ -87,10 +89,33 @@ func (a *App) wireProblems() {
 	// ping that gets through.
 	a.problemsRT.heartbeatFailing.Store(true)
 	svc.Start()
+	a.background.Start(func(ctx context.Context) { a.checkDatabaseFolder(ctx, svc) })
 	a.closers = append(a.closers, svc.Close)
 	if a.playback != nil {
 		a.closers = append(a.closers, a.playback.Subscribe(a.observeProblemStart))
 	}
+}
+
+// checkDatabaseFolder records one warning for the built-in database, and
+// clears it on the next start after its storage is moved.
+func (a *App) checkDatabaseFolder(ctx context.Context, svc *problems.Service) {
+	const subjectID = "sqlite-data-folder"
+	if store.DialectOf(a.db) == store.SQLite {
+		info, err := datafs.Inspect(a.opts.DataDir)
+		if err != nil {
+			return
+		}
+		if datafs.SQLiteNeedsRollbackJournal(info) {
+			svc.Report(ctx, problems.Occurrence{
+				Type:    problems.TypeDBSharedFolder,
+				Subject: problems.Subject{Kind: "database", ID: subjectID, Name: info.Type},
+				Text:    "Ether's database is on a shared folder",
+				Facts:   map[string]string{"docker": strconv.FormatBool(datafs.HintKind(info.Type) == "docker-desktop")},
+			})
+			return
+		}
+	}
+	svc.Recover(ctx, problems.TypeDBSharedFolder, subjectID, "The shared folder is no longer used for the database")
 }
 
 // observeProblemStart reports how long a finished Play took to start, and
