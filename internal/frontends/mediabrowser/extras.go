@@ -194,16 +194,8 @@ func (i *instance) intros(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if i.host.Cinema != nil && limit > 0 && detail.Title.Type == "movie" {
-		var err error
-		clips, err = i.host.Cinema.Trailers(r.Context(), detailViewer(r, i), device(r), detail.Title.Key, limit)
-		if err != nil {
-			if errors.Is(err, frontend.ErrNotFound) {
-				http.NotFound(w, r)
-				return
-			}
-			http.Error(w, "Unavailable", http.StatusServiceUnavailable)
-			return
-		}
+		// Cinema trailers are optional once the feature itself is authorized.
+		clips, _ = i.host.Cinema.Trailers(r.Context(), detailViewer(r, i), device(r), detail.Title.Key, limit)
 	}
 	if preroll.Key != 0 {
 		if prerollOrder == frontend.PrerollAfterTrailers {
@@ -401,7 +393,7 @@ func (i *instance) serveExtra(w http.ResponseWriter, r *http.Request, viewer *fr
 		}
 		abortCanceledStream(r)
 		if !errors.Is(err, frontend.ErrNotAvailable) {
-			http.Error(w, "Playback unavailable", http.StatusServiceUnavailable)
+			w.WriteHeader(http.StatusNotFound)
 			return
 		}
 	}
@@ -418,19 +410,19 @@ func (i *instance) serveExtra(w http.ResponseWriter, r *http.Request, viewer *fr
 		}
 		abortCanceledStream(r)
 		if !errors.Is(err, frontend.ErrNotAvailable) {
-			http.Error(w, "Playback unavailable", http.StatusServiceUnavailable)
+			w.WriteHeader(http.StatusNotFound)
 			return
 		}
 	}
 	_, rawURL, headers, err := i.host.ExtraStreams.Open(r.Context(), key)
 	if err != nil || !publicExtraURL(rawURL) {
 		abortCanceledStream(r)
-		http.Error(w, "Playback unavailable", http.StatusServiceUnavailable)
+		w.WriteHeader(http.StatusNotFound)
 		return
 	}
 	upstream, err := http.NewRequestWithContext(r.Context(), http.MethodGet, rawURL, nil)
 	if err != nil {
-		http.Error(w, "Playback unavailable", http.StatusServiceUnavailable)
+		w.WriteHeader(http.StatusNotFound)
 		return
 	}
 	if r.Method == http.MethodHead {
@@ -448,12 +440,19 @@ func (i *instance) serveExtra(w http.ResponseWriter, r *http.Request, viewer *fr
 	response, err := i.extraClient.Do(upstream)
 	if err != nil {
 		abortCanceledStream(r)
-		http.Error(w, "Playback unavailable", http.StatusBadGateway)
+		w.WriteHeader(http.StatusNotFound)
 		return
 	}
 	defer response.Body.Close()
-	if response.StatusCode != http.StatusOK && response.StatusCode != http.StatusPartialContent {
-		http.Error(w, "Playback unavailable", http.StatusBadGateway)
+	if response.StatusCode == http.StatusRequestedRangeNotSatisfiable && upstream.Header.Get("Range") != "" {
+		if value := response.Header.Get("Content-Range"); value != "" {
+			w.Header().Set("Content-Range", value)
+		}
+		w.WriteHeader(response.StatusCode)
+		return
+	}
+	if (response.StatusCode != http.StatusOK && response.StatusCode != http.StatusPartialContent) || response.ContentLength == 0 {
+		w.WriteHeader(http.StatusNotFound)
 		return
 	}
 	for _, name := range []string{"Content-Type", "Content-Length", "Content-Range", "Accept-Ranges"} {

@@ -27,6 +27,11 @@ func ServeExtra(w http.ResponseWriter, r *http.Request, streams frontend.Progres
 		return ServeFile(w, r, "extra.mp4", identityPrefix+filepath.Base(file.Name()), time.Time{}, file)
 	}
 	defer live.Close()
+	if spool, ok := live.(io.ReadSeeker); ok {
+		w.Header().Set("Cache-Control", "private, no-store, no-transform")
+		ServeSeeker(w, r, "extra.mp4", "", time.Time{}, spool)
+		return nil
+	}
 	w.Header().Set("Accept-Ranges", "none")
 	w.Header().Set("Cache-Control", "private, no-store, no-transform")
 	out := flushingExtra{w: w, rc: http.NewResponseController(w)}
