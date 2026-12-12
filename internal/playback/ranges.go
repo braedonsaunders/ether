@@ -159,6 +159,14 @@ type lazyHeaderWriter struct {
 	wrote  bool
 }
 
+// Flush forwards copyRange's flush after its first write. Before any
+// write it does nothing: a zero-byte failure may still change the status.
+func (l *lazyHeaderWriter) Flush() {
+	if f, ok := l.w.(http.Flusher); ok && l.wrote {
+		f.Flush()
+	}
+}
+
 func (l *lazyHeaderWriter) Write(p []byte) (int, error) {
 	if !l.wrote {
 		l.wrote = true
