@@ -147,7 +147,7 @@ func (s *Service) runRevealSeason(ctx context.Context, seasonKey core.RatingKey)
 	for i, ep := range episodes {
 		episodeKeys[i] = ep.Key
 	}
-	found := s.gateKeys(ctx, "", nil, episodeKeys)
+	found := s.gateKeys(ctx, "closed=0 AND ", nil, episodeKeys)
 	releasedCount := 0
 	var unreleased []core.Title
 	for _, ep := range episodes {

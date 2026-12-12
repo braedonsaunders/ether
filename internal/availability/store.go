@@ -22,6 +22,8 @@ CREATE TABLE availability_hidden_current (
 );`
 
 func init() {
+	store.Register("availability", 8, `ALTER TABLE availability_budget ADD COLUMN last_spent BIGINT NOT NULL DEFAULT 0;`)
+
 	// Ephemeral derived paging sets: never exported in logical backups, and
 	// rebuilt on demand after restore.
 	store.RegisterLocalTable("availability_hidden")

@@ -97,6 +97,7 @@ type Service struct {
 	gateRev              atomic.Uint64
 	gateSeeds            map[string]gateSeedState // guarded by visibilityMu
 	lastVerifyPolicy     string
+	carryReview          gateCarryReview // guarded by runMu
 	checksSeeded         bool
 	checksCatalogGen     uint64
 	checksCatalogPtr     any
@@ -524,6 +525,13 @@ func (s *Service) cycle(ctx context.Context, seedDiscovery bool) error {
 			}
 		}
 	}
+	if s.hasGateTable && s.checksEnabled(cfg) {
+		closed, err := s.reviewCarriedGates(ctx)
+		if err != nil && !benign(err) {
+			s.log.Warn("availability gate review failed", "error", err)
+		}
+		seedDiscovery = seedDiscovery || closed
+	}
 	if err := s.probeDue(ctx, seedDiscovery); err != nil && !benign(err) {
 		s.log.Warn("availability title probe failed", "error", err)
 	}
@@ -572,7 +580,7 @@ func (s *Service) verifyPass(parent context.Context) (bool, error) {
 	gp := s.currentGatePolicy()
 	gateExclude := ""
 	if s.hasGateTable && gp != "" {
-		gateExclude = " AND NOT EXISTS (SELECT 1 FROM availability_gate WHERE policy=? AND rating_key=release.rating_key)"
+		gateExclude = " AND NOT " + store.AvailabilityGateVisibleSQL("release.rating_key")
 	}
 	if s.lastVerifyPolicy == policy {
 		var hasDue bool
@@ -748,7 +756,7 @@ func (s *Service) verifyPass(parent context.Context) (bool, error) {
 					return false, e
 				}
 				if n, _ := res.RowsAffected(); n > 0 {
-					_ = s.openGate(parent, s.currentGatePolicy(), q.key, q.source, verifiedTS)
+					_ = s.openGate(parent, gp, q.key, q.source, verifiedTS)
 				}
 				projectionRelease := r
 				projectionRelease.ID = q.id
@@ -827,7 +835,7 @@ func (s *Service) verifyPass(parent context.Context) (bool, error) {
 					budgetBlocked = true
 					continue
 				}
-				if e = s.spend(parent, "checks", 1, int64(c.Checks)); e != nil {
+				if e = s.spendPaced(parent, "checks", 1, int64(c.Checks)); e != nil {
 					if !errors.Is(e, core.ErrBudgetExhausted) {
 						return false, e
 					}
@@ -874,7 +882,7 @@ func (s *Service) verifyPass(parent context.Context) (bool, error) {
 		}
 		if state == "verified" {
 			if n, _ := res.RowsAffected(); n > 0 {
-				_ = s.openGate(parent, s.currentGatePolicy(), q.key, q.source, verified)
+				_ = s.openGate(parent, gp, q.key, q.source, verified)
 			}
 		}
 		projectionRelease := r
@@ -926,7 +934,7 @@ func (s *Service) Observe(ctx context.Context, t *core.Title, r core.Release) {
 	if err := s.remember(ctx, f, *t, r, policy); err != nil {
 		return
 	}
-	s.recordVerifiedRelease(ctx, f, *t, r, policy, "Health check reused from playback resolution", -1, s.currentGatePolicy())
+	s.recordVerifiedRelease(ctx, f, *t, r, policy, playbackEvidenceReason, -1, s.currentGatePolicy())
 }
 
 // Candidates serves remembered descriptors locally; playback still applies its

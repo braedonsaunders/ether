@@ -169,6 +169,7 @@ func TestStickyGateInvariants(t *testing.T) {
 	assertBoth("successful playback opened prePlay", prePlay, true)
 
 	// 4. Post-date unverified match also stays hidden until verified.
+	x.now = x.now.Add(80 * time.Minute) // The next paced health-check slot is open.
 	checksBefore := x.v.calls
 	if err := x.s.remember(ctx, x.f.sources[0], postDate, core.Release{
 		ID: "rel-post-date", Name: "Delta.Echo.2026.1080p.WEB-DL", Indexer: "Fake", Size: 6 << 30,
@@ -215,12 +216,11 @@ func TestStickyGateInvariants(t *testing.T) {
 		assertBoth("noEv still hidden after "+step.String(), noEv, false)
 	}
 
-	// 7. Only a policy/profile change starts a fresh gate row; restoring the
-	//    previous profile sees its still-open sticky gate row.
+	// 7. A policy/profile change carries the admission pending local review.
 	prevDefault := x.c.Quality.Default
 	x.c.Quality.Default = "strict-new-profile"
 	r.UpdateConfig(x.c)
-	assertBoth("new profile starts fresh gate for invalidated prePlay", prePlay, false)
+	assertBoth("new profile carries the existing admission pending review", prePlay, true)
 	x.c.Quality.Default = prevDefault
 	r.UpdateConfig(x.c)
 	assertBoth("restored profile preserves original sticky gate", prePlay, true)
@@ -435,7 +435,7 @@ func TestPlayableGateRequiresVerifiedEvidenceAcrossMoviesAndEpisodes(t *testing.
 	assertGate("unhealthy Usenet release stays gated", epUsenet, false, "searching")
 
 	x.v.failure = nil
-	x.now = x.now.Add(40 * time.Minute)
+	x.now = x.now.Add(80 * time.Minute)
 	feed.items = append([]core.Release{
 		{ID: "uc-nzb-good", Name: "Usenet.Chronicle.S02E05.1080p.AMZN.WEB-DL", Indexer: "NZB", Protocol: core.ProtocolUsenet, NZBURL: "https://nzb.local/get/2", PubDate: x.now},
 	}, feed.items...)
@@ -767,8 +767,8 @@ SELECT ?+i,'movie',?,CASE WHEN i<=? THEN 0 ELSE ? END,?+(i%86400),?,CAST(i AS RE
 	if !strings.Contains(browsePlan, "SEARCH") || !strings.Contains(browsePlan, "USING INDEX catalog_titles_") {
 		t.Fatalf("browse query did not use catalog_titles_type_browse_pop index:\n%s", browsePlan)
 	}
-	if !strings.Contains(browsePlan, "availability_gate") || !strings.Contains(browsePlan, "USING COVERING INDEX sqlite_autoindex_availability_gate_1") {
-		t.Fatalf("browse query did not use availability_gate covering PK index:\n%s", browsePlan)
+	if !strings.Contains(browsePlan, "availability_gate_open_title") || !strings.Contains(browsePlan, "sqlite_autoindex_availability_gate_1") {
+		t.Fatalf("browse query did not use indexes for historical admissions and current closures:\n%s", browsePlan)
 	}
 
 	// Also verify due-retry query plan uses availability_title_checks_due partial index.

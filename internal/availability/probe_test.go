@@ -79,7 +79,7 @@ func TestProbeRetriesIncompleteFirstLookOnce(t *testing.T) {
 	}
 }
 
-func TestWatchlistProbeAfterGatePolicyChange(t *testing.T) {
+func TestWatchlistCarriesGateAfterFeedGenerationChange(t *testing.T) {
 	x, searches, _ := probeFixture(t, 0)
 	x.c.Availability.MovieMode = config.ModePlayable
 	ctx := t.Context()
@@ -89,13 +89,13 @@ func TestWatchlistProbeAfterGatePolicyChange(t *testing.T) {
 	}
 	x.f.sources[0].Generation = "replacement"
 	ready, handled, err := x.s.WatchlistEvidence(ctx, &title)
-	if err != nil || ready || !handled {
+	if err != nil || !ready || !handled {
 		t.Fatalf("watchlist result ready=%v handled=%v err=%v", ready, handled, err)
 	}
 	if err := x.s.probeDue(ctx, false); err != nil {
 		t.Fatal(err)
 	}
-	if *searches == 0 {
-		t.Fatal("the old gate blocked a fresh probe")
+	if *searches != 0 {
+		t.Fatal("the carried gate triggered a fresh probe")
 	}
 }

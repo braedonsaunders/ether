@@ -158,3 +158,17 @@ func (a *Availability) Subscribe(fn func(reachable bool)) (unsubscribe func()) {
 		a.mu.Unlock()
 	}
 }
+
+// AvailabilityGateNotClosedSQL checks whether a policy has explicitly closed
+// a carried admission. key is an outer rating-key SQL expression, and the
+// parameter is the current gate policy.
+func AvailabilityGateNotClosedSQL(key string) string {
+	return "NOT EXISTS (SELECT 1 FROM availability_gate agc WHERE agc.policy=? AND agc.rating_key=" + key + " AND agc.closed=1 LIMIT 1 OFFSET 0)"
+}
+
+// AvailabilityGateVisibleSQL admits any historical opening unless current
+// evidence has closed the gate. The partial rating-key index formed by the
+// upgrade makes recovery immediate without copying rows on each re-key.
+func AvailabilityGateVisibleSQL(key string) string {
+	return "(EXISTS (SELECT 1 FROM availability_gate ago WHERE ago.rating_key=" + key + " AND ago.closed=0 LIMIT 1 OFFSET 0) AND " + AvailabilityGateNotClosedSQL(key) + ")"
+}

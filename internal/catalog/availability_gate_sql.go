@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 type gateFilterKey struct{}
@@ -61,21 +62,22 @@ func gateNowTS(f core.Filter, fallback int64) int64 {
 // gateEvidenceSQL uses the indexed published gate, or provisional verified
 // evidence until the seed's completion marker commits. key is catalogue SQL.
 func gateEvidenceSQL(key string, f core.Filter) (string, []any) {
-	published := "EXISTS (SELECT 1 FROM availability_gate ag WHERE ag.policy=? AND ag.rating_key=" + key + " LIMIT 1 OFFSET 0)"
+	published := store.AvailabilityGateVisibleSQL(key)
 	args := []any{f.GatePolicy}
 	if f.GateSeedCutoff == 0 {
 		return published, args
 	}
 	provisional := "NOT EXISTS (SELECT 1 FROM availability_gate_policy apc WHERE apc.policy=?) AND EXISTS (SELECT 1 FROM availability_releases ap WHERE ap.rating_key=" +
 		key + " AND ap.last_seen>=? AND ap.state='verified' LIMIT 1 OFFSET 0)"
-	args = append(args, f.GatePolicy, f.GateSeedCutoff)
+	provisional += " AND " + store.AvailabilityGateNotClosedSQL(key)
+	args = append(args, f.GatePolicy, f.GateSeedCutoff, f.GatePolicy)
 	return "(" + published + " OR (" + provisional + "))", args
 }
 
 // movieGateSQL builds the sticky release-gate clause for a movie row aliased as
 // alias. Unary + on released_ts and key prevents SQLite's OR-by-union planner
 // from abandoning the outer sort/rank index scan, while the correlated EXISTS
-// probes availability_gate by its (policy, rating_key) primary key only for
+// probes availability_gate by rating key only for
 // recent movies inside the evidence window.
 func movieGateSQL(alias string, f core.Filter, nowTS int64) (string, []any) {
 	if f.GatePolicy == "" || f.MovieGateCutoff == 0 {

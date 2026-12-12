@@ -45,6 +45,12 @@ type feedEvaluator interface {
 // whether each title has an accepted release: a title's remaining pairs are
 // skipped (reported false) once one is accepted.
 func (s *Service) judge(ctx context.Context, pairs []feedPair, anyPerTitle bool) []bool {
+	return s.judgeWithRejections(ctx, pairs, anyPerTitle, nil)
+}
+
+// judgeWithRejections can also report durable rejections. An error or a
+// transient verdict leaves the rejection unset.
+func (s *Service) judgeWithRejections(ctx context.Context, pairs []feedPair, anyPerTitle bool, rejected []bool) []bool {
 	ok := make([]bool, len(pairs))
 	if len(pairs) == 0 {
 		return ok
@@ -61,6 +67,9 @@ func (s *Service) judge(ctx context.Context, pairs []feedPair, anyPerTitle bool)
 			}
 			_, reason, err := s.d.Validator.FeedCandidate(ctx, p.t, p.r)
 			ok[i] = err == nil && reason == ""
+			if rejected != nil {
+				rejected[i] = err == nil && reason != ""
+			}
 			accepted[p.t.Key] = accepted[p.t.Key] || ok[i]
 		}
 		return ok
@@ -93,6 +102,9 @@ func (s *Service) judge(ctx context.Context, pairs []feedPair, anyPerTitle bool)
 	for i, p := range pairs {
 		if reason, hit := stored[verdictKey(p.t.Key, p.r.ID, digests[i])]; hit {
 			hits[i] = true
+			if rejected != nil {
+				rejected[i] = reason != ""
+			}
 			ok[i] = reason == "" && ev.Transient(p.r.ID) == ""
 			accepted[p.t.Key] = accepted[p.t.Key] || ok[i]
 		}
@@ -143,6 +155,9 @@ func (s *Service) judge(ctx context.Context, pairs []feedPair, anyPerTitle bool)
 			for j, i := range batch {
 				v := verdicts[j]
 				ok[i] = v.Reason == ""
+				if rejected != nil {
+					rejected[i] = !v.Volatile && v.Reason != ""
+				}
 				accepted[k] = accepted[k] || ok[i]
 				vk := verdictKey(k, pairs[i].r.ID, digests[i])
 				if !v.Volatile && !written[vk] {

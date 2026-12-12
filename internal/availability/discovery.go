@@ -113,7 +113,7 @@ func (s *Service) filterReleaseDiscovery(ctx context.Context, items []core.Title
 	}
 
 	if len(playableKeys) > 0 {
-		for k := range s.openGateKeys(ctx, input.gatePolicy, playableKeys) {
+		for k := range s.visibleGateKeys(ctx, input.gatePolicy, playableKeys) {
 			acceptable[k] = true
 		}
 		if input.availability.DigitalDateEvidence {

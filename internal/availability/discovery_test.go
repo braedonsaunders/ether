@@ -176,14 +176,14 @@ func TestRetainedFeedUnlocksLaterCatalogEpisode(t *testing.T) {
 		t.Fatalf("exact episode match: %+v", got)
 	}
 	x.s.Invalidate(t.Context(), rel.ID)
-	// Sticky gate stays open under the current policy, while the invalidated
-	// retained upload cannot seed a fresh policy fingerprint.
+	// Sticky gate stays open under the current policy, and carries forward
+	// across a policy change without re-verifying the invalidated upload.
 	if got := x.s.FilterDiscovery(t.Context(), []core.Title{ep}); len(got) != 1 {
 		t.Fatal("sticky gate closed on Invalidate")
 	}
 	x.c.Quality.Default = "new-policy"
-	if got := x.s.FilterDiscovery(t.Context(), []core.Title{ep}); len(got) != 0 {
-		t.Fatal("retained feed resurrected invalidated source under new policy")
+	if got := x.s.FilterDiscovery(t.Context(), []core.Title{ep}); len(got) != 1 || x.s.isGateOpen(t.Context(), x.s.currentGatePolicy(), ep.Key) {
+		t.Fatal("expected a carried admission without current verification")
 	}
 	if x.f.calls != 0 {
 		t.Fatal("refetched feed")

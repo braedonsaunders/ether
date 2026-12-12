@@ -111,7 +111,7 @@ func (s *Service) seedGatePolicy(ctx context.Context, input discoverySnapshot) (
 		if len(keys) == 0 {
 			break
 		}
-		open := s.openGateKeys(ctx, policy, keys)
+		open := s.visibleGateKeys(ctx, policy, keys)
 		pending := make([]core.RatingKey, 0, len(keys))
 		for _, key := range keys {
 			if !open[key] {
@@ -225,13 +225,13 @@ func (s *Service) provisionalGateKeys(ctx context.Context, titles map[core.Ratin
 		return
 	}
 	for batch := range store.Chunks(keys, 500) {
-		args := []any{input.gatePolicy, input.retentionCutoff().Unix()}
+		args := []any{input.gatePolicy, input.retentionCutoff().Unix(), input.gatePolicy}
 		for _, key := range batch {
 			args = append(args, int64(key))
 		}
 		rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT ap.rating_key FROM availability_releases ap
  WHERE NOT EXISTS (SELECT 1 FROM availability_gate_policy apc WHERE apc.policy=?)
- AND ap.last_seen>=? AND ap.state='verified' AND ap.rating_key IN (`+store.Placeholders(len(batch))+`)`, args...)
+ AND ap.last_seen>=? AND ap.state='verified' AND `+store.AvailabilityGateNotClosedSQL("ap.rating_key")+` AND ap.rating_key IN (`+store.Placeholders(len(batch))+`)`, args...)
 		if err != nil {
 			return
 		}
