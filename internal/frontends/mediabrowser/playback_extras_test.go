@@ -282,7 +282,7 @@ func TestExtraStreamRefusesPrivateTargetsAndHiddenParents(t *testing.T) {
 	r.Header.Set("X-Emby-Token", "valid")
 	w := httptest.NewRecorder()
 	inst.Handler().ServeHTTP(w, r)
-	if w.Code != http.StatusServiceUnavailable || streams.opens != 1 || strings.Contains(w.Body.String(), "127.0.0.1") || strings.Contains(w.Body.String(), "secret") {
+	if w.Code != http.StatusNotFound || streams.opens != 1 || strings.Contains(w.Body.String(), "127.0.0.1") || strings.Contains(w.Body.String(), "secret") {
 		t.Fatalf("private trailer %d opens %d %s", w.Code, streams.opens, w.Body.String())
 	}
 	streams.opens = 0

@@ -159,6 +159,11 @@ func (s *Service) joinTrailerFill(ctx context.Context, e Extra, wait, progressiv
 		if f := s.cacheFlights[generation]; f != nil {
 			select {
 			case <-f.done:
+				if f.live != nil && f.live.uncached && f.readers > 0 {
+					release := s.retainTrailerFill(generation, f)
+					s.cacheFlightsMu.Unlock()
+					return f, release, nil
+				}
 				if s.now().Before(f.retry) && !(progressive && f.live == nil && errors.Is(f.err, ErrCacheTooLarge)) {
 					s.cacheFlightsMu.Unlock()
 					return f, func() {}, nil
@@ -179,7 +184,7 @@ func (s *Service) joinTrailerFill(ctx context.Context, e Extra, wait, progressiv
 						continue
 					}
 				}
-				release := s.retainTrailerFill(f)
+				release := s.retainTrailerFill(generation, f)
 				s.cacheFlightsMu.Unlock()
 				return f, release, nil
 			}
@@ -192,7 +197,9 @@ func (s *Service) joinTrailerFill(ctx context.Context, e Extra, wait, progressiv
 			for key, f := range s.cacheFlights {
 				select {
 				case <-f.done:
-					delete(s.cacheFlights, key)
+					if f.live == nil || f.readers == 0 {
+						delete(s.cacheFlights, key)
+					}
 				default:
 				}
 			}
@@ -203,7 +210,7 @@ func (s *Service) joinTrailerFill(ctx context.Context, e Extra, wait, progressiv
 			f.live = &liveTrailer{changed: make(chan struct{}), first: make(chan struct{})}
 			fillCtx, f.cancel = context.WithCancel(fillCtx)
 		}
-		release := s.retainTrailerFill(f)
+		release := s.retainTrailerFill(generation, f)
 		s.cacheFlights[generation] = f
 		s.cacheFlightsWG.Add(1)
 		s.cacheFlightsMu.Unlock()
@@ -214,7 +221,7 @@ func (s *Service) joinTrailerFill(ctx context.Context, e Extra, wait, progressiv
 
 // retainTrailerFill is called with cacheFlightsMu held. A cache waiter also
 // retains the producer because it is waiting for the completed file.
-func (s *Service) retainTrailerFill(f *trailerFill) func() {
+func (s *Service) retainTrailerFill(generation string, f *trailerFill) func() {
 	if f.live == nil {
 		return func() {}
 	}
@@ -227,6 +234,9 @@ func (s *Service) retainTrailerFill(f *trailerFill) func() {
 			f.cancel()
 			select {
 			case <-f.done:
+				if f.live.uncached && s.cacheFlights[generation] == f {
+					delete(s.cacheFlights, generation)
+				}
 				f.live.close()
 			default:
 			}
@@ -268,7 +278,7 @@ func (s *Service) fillTrailer(parent context.Context, e Extra, generation string
 	if f.err != nil && !uncachedPlayback && !errors.Is(f.err, ErrCachePreparing) && !errors.Is(f.err, ErrCacheUnsupported) && !errors.Is(f.err, context.Canceled) {
 		f.retry = s.now().Add(time.Minute)
 		s.log.Info("extra cache fill failed", "key", e.Key, "source", e.Source, "site", e.Site, "siteKey", e.SiteKey, "error", f.err)
-	} else {
+	} else if !uncachedPlayback || f.readers == 0 {
 		delete(s.cacheFlights, generation)
 	}
 	if f.live != nil {

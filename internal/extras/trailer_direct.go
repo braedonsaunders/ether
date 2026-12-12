@@ -50,12 +50,15 @@ func (s *Service) CinemaReady(ctx context.Context, e Extra) bool {
 }
 
 // DirectTrailer prepares a request-scoped source relay for an explicit play.
-func (s *Service) DirectTrailer(ctx context.Context, e Extra) (mime, generation string, serve http.HandlerFunc, err error) {
+func (s *Service) DirectTrailer(ctx context.Context, e Extra, serveSplit http.HandlerFunc) (mime, generation string, serve http.HandlerFunc, err error) {
 	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
 	source, err := s.Resolve(ctx, e)
 	if err != nil {
 		return "", "", nil, err
+	}
+	if source.AudioURL != "" && serveSplit != nil && s.CanStreamExtra(e) {
+		return "video/mp4", s.trailerGeneration(e), serveSplit, nil
 	}
 	if source.AudioURL != "" || source.Container != "mp4" || !s.probeTrailer(ctx, source) {
 		return "", "", nil, core.ErrNotAvailable

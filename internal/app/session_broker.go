@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"time"
@@ -14,6 +15,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/experience"
 	"github.com/braedonsaunders/ether/internal/extras"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/rangefile"
 	"github.com/braedonsaunders/ether/internal/operatorpolicy"
 	playlimits "github.com/braedonsaunders/ether/internal/playback"
 	"github.com/braedonsaunders/ether/internal/resolver"
@@ -88,7 +90,12 @@ func (a *App) newSessionBroker(events *sessions.EventBus) (*sessions.Broker, err
 			if !errors.Is(err, extras.ErrCacheTooLarge) {
 				return source, err
 			}
-			mime, generation, serve, err := a.extras.DirectTrailer(ctx, clip)
+			mime, generation, serve, err := a.extras.DirectTrailer(ctx, clip, func(w http.ResponseWriter, r *http.Request) {
+				streams := extraSurface{extras: a.extras}
+				if err := rangefile.ServeExtra(w, r, streams, clip.Key, ""); err != nil {
+					w.WriteHeader(http.StatusNotFound)
+				}
+			})
 			if err != nil {
 				return sessions.PreviewSource{}, err
 			}
