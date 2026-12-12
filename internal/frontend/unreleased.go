@@ -12,6 +12,57 @@ import (
 
 type UnreleasedError = core.UnreleasedError
 
+type releaseSummaryPageKey struct{}
+
+type releaseSummaryPage struct {
+	awaiting map[RatingKey]bool
+	bypass   map[RatingKey]bool
+}
+
+// WithReleaseSummaryPage joins current release evidence and source
+// exceptions once before the caller shapes a list of items.
+func (h *Host) WithReleaseSummaryPage(ctx context.Context, titles []Title, now time.Time) context.Context {
+	if h.AwaitingDigitalReleases == nil || len(titles) == 0 {
+		return ctx
+	}
+	awaiting, err := h.AwaitingDigitalReleases(ctx, titles)
+	if err != nil {
+		return ctx
+	}
+	page := releaseSummaryPage{awaiting: awaiting, bypass: make(map[RatingKey]bool)}
+	if h.Experience != nil {
+		catalog := h.Experience.CatalogSource()
+		pins, _ := catalog.(PlaybackPinsCatalog)
+		var keys []RatingKey
+		for _, title := range titles {
+			if title.Key.IsPluginKey() || (!title.IsFutureRelease(now) && !awaiting[title.Key]) {
+				continue
+			}
+			if pins != nil && pins.HasPlaybackPin(title.Key) {
+				page.bypass[title.Key] = true
+			} else {
+				keys = append(keys, title.Key)
+			}
+		}
+		if len(keys) > 0 {
+			batch, ok := catalog.(interface {
+				ArrLibraryDownloadedMany(context.Context, []RatingKey) (map[RatingKey]bool, error)
+			})
+			if !ok {
+				return ctx
+			}
+			downloaded, err := batch.ArrLibraryDownloadedMany(ctx, keys)
+			if err != nil {
+				return ctx
+			}
+			for key := range downloaded {
+				page.bypass[key] = true
+			}
+		}
+	}
+	return context.WithValue(ctx, releaseSummaryPageKey{}, page)
+}
+
 // FutureRelease reports the date used for playback admission, honoring sources
 // that can already be played despite the catalogue premiere date.
 func (h *Host) FutureRelease(ctx context.Context, t Title, now time.Time) time.Time {
@@ -25,6 +76,9 @@ func (h *Host) FutureRelease(ctx context.Context, t Title, now time.Time) time.T
 }
 
 func (h *Host) releaseDateBypass(ctx context.Context, t Title) bool {
+	if page, ok := ctx.Value(releaseSummaryPageKey{}).(releaseSummaryPage); ok {
+		return page.bypass[t.Key]
+	}
 	if !t.Key.IsPluginKey() && h.Experience != nil {
 		source := h.Experience.CatalogSource()
 		if pins, ok := source.(PlaybackPinsCatalog); ok && pins.HasPlaybackPin(t.Key) {
@@ -47,7 +101,7 @@ func (h *Host) ReleaseSummary(ctx context.Context, t Title, now time.Time, langu
 	var line string
 	if !future.IsZero() {
 		line = fmt.Sprintf(unreleasedText[locale].coming, releaseDateText(future, locale))
-	} else if h.AwaitingDigitalRelease != nil && h.AwaitingDigitalRelease(ctx, t) && !h.releaseDateBypass(ctx, t) {
+	} else if h.awaitingDigitalRelease(ctx, t) && !h.releaseDateBypass(ctx, t) {
 		if t.HomeReleased.After(now) {
 			line = fmt.Sprintf(unreleasedText[locale].expected, releaseDateText(t.HomeReleased, locale)) + " · " + unreleasedText[locale].unconfirmed
 		} else {
@@ -61,6 +115,13 @@ func (h *Host) ReleaseSummary(ctx context.Context, t Title, now time.Time, langu
 		line += "\n\n" + t.Summary
 	}
 	return line, future
+}
+
+func (h *Host) awaitingDigitalRelease(ctx context.Context, title Title) bool {
+	if page, ok := ctx.Value(releaseSummaryPageKey{}).(releaseSummaryPage); ok {
+		return page.awaiting[title.Key]
+	}
+	return h.AwaitingDigitalRelease != nil && h.AwaitingDigitalRelease(ctx, title)
 }
 
 func UnreleasedLabel(languages ...string) string {

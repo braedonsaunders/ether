@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -361,6 +362,7 @@ func resumeUnderParentTypes(r *http.Request) []frontend.MediaType {
 func (i *instance) writeListedTitles(w http.ResponseWriter, r *http.Request, viewer *frontend.Viewer, titles []frontend.Title, added map[frontend.RatingKey]any, total int, totalExact bool, offset int, latest bool) {
 	if latest {
 		r = i.noteUnplayedCounts(r, viewer, titles)
+		r = r.WithContext(i.host.WithReleaseSummaryPage(r.Context(), titles, time.Now()))
 	}
 	keys := make([]frontend.RatingKey, 0, len(titles))
 	for _, title := range titles {

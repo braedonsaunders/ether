@@ -106,7 +106,7 @@ func (c *Catalog) localStoredChildCondition(alias string, f core.Filter, kind co
 		[]any{libID, storageKey, showKeyStart, showKeyEnd}, true
 }
 
-func (c *Catalog) localLibraryMatched(ctx context.Context, key core.RatingKey, libraryScope string, args []any) bool {
+func localLibraryMatchSQL(libraryScope string) string {
 	const matched = `(
 		(t.type IN ('movie','show') AND EXISTS (
 			SELECT 1 FROM local_roots lr
@@ -124,8 +124,11 @@ func (c *Catalog) localLibraryMatched(ctx context.Context, key core.RatingKey, l
 			WHERE lr.library_id=l.id AND lf.match_state='matched' AND lf.title_key<>0 AND lf.title_key=t.show_key AND lfe.season=t.season AND lfe.episode=t.episode
 		))
 	)`
+	return "(SELECT 1 FROM libraries l WHERE l.deleted=0 AND l.source='local-folders'" + libraryScope + " AND " + matched + ")"
+}
+
+func (c *Catalog) localLibraryMatched(ctx context.Context, key core.RatingKey, libraryScope string, args []any) bool {
 	var one int
-	q := "SELECT 1 FROM catalog_titles t WHERE t.key=? AND t.adult=0 AND EXISTS " +
-		"(SELECT 1 FROM libraries l WHERE l.deleted=0 AND l.source='local-folders'" + libraryScope + " AND " + matched + ")"
+	q := "SELECT 1 FROM catalog_titles t WHERE t.key=? AND t.adult=0 AND EXISTS " + localLibraryMatchSQL(libraryScope)
 	return c.db.QueryRowContext(ctx, q, append([]any{key}, args...)...).Scan(&one) == nil
 }

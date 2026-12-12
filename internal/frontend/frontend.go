@@ -496,8 +496,9 @@ type ViewerReports interface {
 type Host struct {
 	ViewerReports ViewerReports
 	// AwaitingDigitalRelease reads local evidence for release-date messaging.
-	AwaitingDigitalRelease func(context.Context, Title) bool
-	ClientLaunch           ClientLaunch
+	AwaitingDigitalRelease  func(context.Context, Title) bool
+	AwaitingDigitalReleases func(context.Context, []Title) (map[RatingKey]bool, error)
+	ClientLaunch            ClientLaunch
 	// Support is an owner-initiated, bounded capture; nil disables recording.
 	Support            *diagnostics.Recorder
 	Experience         Experience
