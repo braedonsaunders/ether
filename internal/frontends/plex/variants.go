@@ -686,6 +686,7 @@ func (s *Server) preparePlayback(ctx context.Context, pr *Request, p *playReques
 	p.variantRelease = s.resolveVariantSelection(ctx, pr, p)
 	s.log.Debug("playback version selection", "key", p.key, "session", p.sessionID,
 		"mediaIndex", p.mediaIndex, "partID", p.requestedPart, "auto", frontend.IsAutoVersionSelector(p.variantRelease))
+	s.logVariantChoice(pr, p)
 	mediaID, err := s.admittedMedia(ctx, p)
 	if err != nil {
 		s.endVersionFlow(ctx, s.playIdentityFor(pr, p.key))
@@ -971,4 +972,21 @@ func manualOnlyOffer(v frontend.ReleaseVariant, info frontend.MediaInfo) bool {
 		return info.Estimated || !info.HasPlayableMedia()
 	}
 	return false
+}
+
+// logVariantChoice records, per prepared play, which release the request named
+// and the quality ceiling it declared, so a remembered viewer choice can be
+// traced to what the client echoed (Media index, Part id) under a cap.
+func (s *Server) logVariantChoice(pr *Request, p *playRequest) {
+	if s == nil || s.log == nil || p == nil {
+		return
+	}
+	c := p.declaredQualityCap()
+	client := ""
+	if pr != nil {
+		client = pr.ClientID
+	}
+	s.log.Info("plex version choice", "key", p.key, "client", client,
+		"mediaIndex", p.mediaIndex, "partReleaseID", p.partReleaseID, "requestedPart", p.requestedPart,
+		"variantRelease", p.variantRelease, "capped", c.Set(), "capHeight", c.Height, "capBitrateKbps", c.BitrateKbps)
 }
