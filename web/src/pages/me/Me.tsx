@@ -5,7 +5,15 @@ import { pollPlexLink } from "./plex-link";
 import { t } from "../../i18n";
 import { SeasonLayer } from "../../components/SeasonLayer";
 import { SkinPortalArt } from "../../components/SkinPortalArt";
-import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
+import {
+  useEffect,
+  useRef,
+  useState,
+  type FormEvent,
+  type KeyboardEvent,
+  type ReactNode,
+} from "react";
+import { ChevronDown } from "lucide-react";
 import { useLocation, useNavigate } from "react-router-dom";
 import { PageTabBar } from "../../components/layout";
 import {
@@ -556,7 +564,9 @@ export default function Me() {
               </>
             ) : activeTab.key === "account" ? (
               <>
-                <SignInMethods base="/me" token={token} />
+                <PortalDisclosure title={t("Sign-in methods")}>
+                  <SignInMethods base="/me" token={token} grouped />
+                </PortalDisclosure>
                 {!viewer.isOwner ? <YourContactInfo key={token} token={token} /> : null}
                 <PortalTrakt token={token} />
                 {viewer.hasSeasons ? <SeasonalThemes token={token} /> : null}
@@ -925,6 +935,22 @@ function suggestUsername(viewer: Viewer): string {
     .slice(0, 32);
 }
 
+function PortalDisclosure({ title, children }: { title: string; children: ReactNode }) {
+  return (
+    <details className="group/disclosure rounded-xl border border-border bg-surface">
+      <summary className="flex cursor-pointer list-none items-center justify-between gap-3 rounded-xl px-5 py-4 text-fg hover:bg-bg-subtle focus-visible:outline-2 focus-visible:outline-primary">
+        <h2 className="text-sm font-semibold">{title}</h2>
+        <ChevronDown
+          size={16}
+          aria-hidden="true"
+          className="shrink-0 text-fg-muted group-open/disclosure:rotate-180"
+        />
+      </summary>
+      <div className="border-t border-border">{children}</div>
+    </details>
+  );
+}
+
 function YourContactInfo({ token }: { token: string }) {
   const contact = useAsync(
     async (signal) =>
@@ -932,10 +958,7 @@ function YourContactInfo({ token }: { token: string }) {
     [token],
   );
   return (
-    <SettingsSection
-      title={t("Your contact info")}
-      description={t("Only the server owner sees this.")}
-    >
+    <PortalDisclosure title={t("Your contact info")}>
       <div className="px-5 py-4">
         {contact.loading ? (
           <p role="status" className="text-sm text-fg-muted">
@@ -959,6 +982,6 @@ function YourContactInfo({ token }: { token: string }) {
           />
         )}
       </div>
-    </SettingsSection>
+    </PortalDisclosure>
   );
 }

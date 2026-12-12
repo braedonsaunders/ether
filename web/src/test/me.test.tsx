@@ -107,7 +107,8 @@ it("uses a separate portal credential to approve a device", async () => {
   expect(screen.queryByText("Not interested")).not.toBeInTheDocument();
   expect(screen.queryByText("Browser push")).not.toBeInTheDocument();
   fireEvent.click(screen.getByRole("tab", { name: "Account" }));
-  expect(screen.getByRole("heading", { name: "Sign-in methods" })).toBeInTheDocument();
+  const signIn = screen.getByRole("heading", { name: "Sign-in methods" });
+  fireEvent.click(signIn.closest("summary")!);
   expect(screen.getByRole("heading", { name: "Devices" })).toBeInTheDocument();
 });
 
@@ -148,7 +149,8 @@ it("renders Connect apps and Sign-in methods for a Plex-signed-in viewer and cre
   renderPortal();
   expect(await screen.findByRole("heading", { name: "Connect apps" })).toBeInTheDocument();
   fireEvent.click(screen.getByRole("tab", { name: "Account" }));
-  expect(screen.getByRole("heading", { name: "Sign-in methods" })).toBeInTheDocument();
+  const signIn = screen.getByRole("heading", { name: "Sign-in methods" });
+  fireEvent.click(signIn.closest("summary")!);
   expect(screen.getByRole("heading", { name: "Password" })).toBeInTheDocument();
   expect(screen.getByRole("heading", { name: "Devices" })).toBeInTheDocument();
   fireEvent.click(screen.getByRole("tab", { name: "TV & apps" }));
@@ -171,6 +173,8 @@ it("keeps the portal usable when contact info and recent plays are malformed", a
     }),
   );
   renderPortal("/me/account");
+  const contact = await screen.findByRole("heading", { name: "Your contact info" });
+  fireEvent.click(contact.closest("summary")!);
   expect(
     await screen.findByText("The request could not be completed. Try again."),
   ).toBeInTheDocument();

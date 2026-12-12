@@ -58,6 +58,7 @@ export default function SignInMethods({
   showInvite = false,
   beforeDevices,
   quickConnect,
+  grouped = false,
 }: {
   base: string;
   token: string;
@@ -66,6 +67,7 @@ export default function SignInMethods({
   self?: boolean;
   beforeDevices?: ReactNode;
   quickConnect?: ReactNode;
+  grouped?: boolean;
   /** Invite links mint a new viewer account and stay off individual viewer profiles. */
   showInvite?: boolean;
 }) {
@@ -222,7 +224,7 @@ export default function SignInMethods({
   );
   const plexLinked = methods.some((m) => m.provider === "plex");
   return (
-    <div className="space-y-6">
+    <div className={grouped ? "space-y-3 p-3" : "space-y-6"}>
       {error ? (
         <Alert variant="destructive" role="alert">
           <AlertDescription>{error}</AlertDescription>
@@ -234,18 +236,22 @@ export default function SignInMethods({
         </Alert>
       ) : null}
       <SettingsSection
-        title={t("Sign-in methods")}
+        title={grouped ? undefined : t("Sign-in methods")}
         description={
-          owner && !self
-            ? t("Accounts that can sign in as this viewer.")
-            : t("Accounts that can sign in as you.")
+          grouped
+            ? undefined
+            : owner && !self
+              ? t("Accounts that can sign in as this viewer.")
+              : t("Accounts that can sign in as you.")
         }
         footer={
           !owner && !plexLinked ? (
             <div className="flex flex-wrap items-center gap-3">
-              <span className="mr-auto text-sm text-fg-muted">
-                {t("Link Plex to sign in here with your Plex account next time.")}
-              </span>
+              {!grouped ? (
+                <span className="mr-auto text-sm text-fg-muted">
+                  {t("Link Plex to sign in here with your Plex account next time.")}
+                </span>
+              ) : null}
               {pinURL ? (
                 <a href={pinURL} target="_blank" rel="noreferrer" className="text-sm text-primary">
                   {t("Open Plex sign-in")}
@@ -291,13 +297,15 @@ export default function SignInMethods({
           <SettingsSection
             title={t("Password")}
             description={
-              localName
-                ? t(
-                    "Sign in here and in the Jellyfin and Emby apps with this username and password. Saving replaces your current password.",
-                  )
-                : t(
-                    "Choose a username and password to sign in here and in the Jellyfin and Emby apps.",
-                  )
+              grouped
+                ? undefined
+                : localName
+                  ? t(
+                      "Sign in here and in the Jellyfin and Emby apps with this username and password. Saving replaces your current password.",
+                    )
+                  : t(
+                      "Choose a username and password to sign in here and in the Jellyfin and Emby apps.",
+                    )
             }
             footer={
               <Button

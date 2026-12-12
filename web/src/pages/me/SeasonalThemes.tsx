@@ -102,7 +102,6 @@ export function SeasonalThemes({ token }: { token: string }) {
     <SettingsSection title={t("Seasonal themes")}>
       <SettingsRow
         title={t("Show seasonal themes")}
-        description={t("Holiday and birthday decorations on this page. Only you see this choice.")}
         control={
           <Switch
             aria-label={t("Show seasonal themes")}
