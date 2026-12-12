@@ -197,6 +197,7 @@ export function ChannelStudio({
   const [seedText, setSeedText] = useState(String(c.seed));
   useEffect(() => setSeedText(String(c.seed)), [c.seed]);
   const [preview, setPreview] = useState<Programme[] | null>(null);
+  const [rundown, setRundown] = useState<Programme[] | null>(null);
   const [previewError, setPreviewError] = useState("");
   // Another channel (or a new one becoming saved) starts on its first tab with
   // the player stopped. Adjusted during render, not in an effect: an effect
@@ -209,6 +210,7 @@ export function ChannelStudio({
     if (shown.id !== c.id) {
       setWatching(false);
       setPreview(null);
+      setRundown(null);
     }
   }
 
@@ -248,10 +250,9 @@ export function ChannelStudio({
   }, [previewKey, horizon]);
 
   const [viewer, setViewer] = useState(String(users[0]?.id ?? "1"));
-  const [rundown, setRundown] = useState<Programme[]>([]);
   useEffect(() => {
     if (!c.personal || !c.id) {
-      setRundown([]);
+      setRundown(null);
       return;
     }
     const ctl = new AbortController();
@@ -270,22 +271,14 @@ export function ChannelStudio({
     return () => ctl.abort();
   }, [c.id, Boolean(c.personal), viewer]);
   const schedule = c.personal
-    ? rundownPreview(rundown, c.look)
+    ? rundownPreview(rundown ?? [], c.look)
     : virtual
       ? (preview ?? (isNew ? [] : guide))
       : guide;
-  const live =
-    onNow(
-      schedule.filter((p) => !p.slate),
-      now,
-    ) ??
-    (onNow(schedule, now)?.slate
-      ? schedule.filter((p) => !p.slate && Date.parse(p.end) <= now).at(-1)
-      : undefined);
-  const next = upNext(
-    schedule.filter((p) => !p.slate),
-    now,
-  );
+  const programmes = schedule.filter((p) => !p.slate);
+  const live = onNow(programmes, now);
+  const next = upNext(programmes, now);
+  const scheduleLoaded = c.personal ? rundown !== null : preview !== null;
   const windowFrom = now - 30 * MINUTE;
   const windowUntil = virtual ? now + horizon * 24 * 60 * MINUTE : now + 8 * 60 * MINUTE;
   const hue = hueOf(c.id || c.name || "new");
@@ -393,7 +386,18 @@ export function ChannelStudio({
                     ? t("Create this channel to build each viewer's schedule.")
                     : isNew && !dirty
                       ? composed.error || t("Create this channel to build its schedule.")
-                      : composed.error || previewError || t("Building the schedule…")
+                      : composed.error ||
+                        previewError ||
+                        (scheduleLoaded
+                          ? next
+                            ? t("Up next at {time} · {title}", {
+                                time: clock(next.start),
+                                title: next.item.title,
+                              })
+                            : t(
+                                "No programmes are scheduled. Check this channel’s programming sources.",
+                              )
+                          : t("Building the schedule…"))
                   : coverage && coverage.programmes === 0
                     ? c.guideId
                       ? t("Mapped to a guide channel, but its guide has no upcoming listings.")
@@ -565,7 +569,7 @@ export function ChannelStudio({
               <RecipeTab
                 recipe={c.personal}
                 onChange={(personal) => set({ personal })}
-                rundown={rundown.filter((p) => !p.slate)}
+                rundown={(rundown ?? []).filter((p) => !p.slate)}
                 collections={collections}
               />
             ) : (
