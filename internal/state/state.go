@@ -125,7 +125,7 @@ type EventKind string
 
 const (
 	EventProgress   EventKind = "progress"   // a timeline update (incl. start/stop)
-	EventPlayback   EventKind = "playback"   // a live report without a watch-state change
+	EventPlayback   EventKind = "playback"   // a live report independent of watch-state changes
 	EventCompleted  EventKind = "completed"  // crossed the watched threshold
 	EventScrobble   EventKind = "scrobble"   // explicitly marked watched
 	EventUnscrobble EventKind = "unscrobble" // explicitly marked unwatched

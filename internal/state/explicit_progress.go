@@ -47,8 +47,9 @@ func (s *State) explicitProgressAt(ctx context.Context, user int64, key core.Rat
 			completion := ev
 			completion.Kind = EventCompleted
 			if ev.State != "" {
-				// Match the shared timeline path: the progress event closes
-				// live playback, and the completion event records the watch.
+				// Close live playback while keeping the completed watch as
+				// the sole event that describes the persisted change.
+				ev.Kind = EventPlayback
 				return key.Kind() != core.KindPlaylist, true, []Event{ev, completion}
 			}
 			return key.Kind() != core.KindPlaylist, true, []Event{completion}

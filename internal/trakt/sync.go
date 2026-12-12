@@ -48,7 +48,9 @@ func isSyncableTraktEvent(ev state.Event) bool {
 	switch ev.Kind {
 	case state.EventCompleted:
 		return ev.Offline && isPlayableTraktKey(ev.Key)
-	case state.EventProgress, state.EventPlayback:
+	case state.EventPlayback:
+		return !ev.Offline && !ev.Imported && isPlayableTraktKey(ev.Key)
+	case state.EventProgress:
 		// A new offline observation can advance recency while keeping the
 		// same resume point or preserving a completed viewing.
 		return (!ev.Offline || ev.ResumeSet && !ev.Completed) && isPlayableTraktKey(ev.Key)
@@ -475,10 +477,9 @@ func (c *Client) stampScrobbleLocked(k scrobbleKey, linkID, action string, watch
 // HandleEvent maps one state event to Trakt calls. Safe to call directly;
 // SubscribeTo + Start give the queued, non-blocking version.
 //
-//   - Timeline progress becomes scrobble start/pause/stop (de-duplicated).
-//     A progress event that crosses the watched threshold sends
-//     scrobble/stop at 100%, which Trakt records as a play, so the
-//     EventCompleted that follows it is not pushed again.
+//   - Live timeline reports become scrobble start/pause/stop (de-duplicated).
+//     A report that crosses the watched threshold sends scrobble/stop at 100%.
+//     EventCompleted sends history only for offline playback.
 //   - Explicit scrobble/unscrobble (mark watched/unwatched) go to
 //     /sync/history and /sync/history/remove.
 //   - Ratings go to /sync/ratings (0 removes the rating).
@@ -493,7 +494,7 @@ func (c *Client) handleEvent(ctx context.Context, ev state.Event) error {
 		return nil
 	}
 	progress := min(max(ev.Fraction*100, 0), 100)
-	if ev.Account || ev.Imported && (ev.Kind == state.EventProgress || ev.Kind == state.EventPlayback || ev.At.IsZero()) {
+	if ev.Account || ev.Imported && (ev.Kind == state.EventProgress || ev.At.IsZero()) {
 		return nil
 	}
 	if !isSyncableTraktEvent(ev) {
@@ -514,10 +515,8 @@ func (c *Client) handleEvent(ctx context.Context, ev state.Event) error {
 			action = "stop"
 		case ev.State == "paused":
 			action = "pause"
-		case ev.State == "playing" && ev.Duration > 0:
-			action = "start"
 		case ev.State == "playing" || ev.State == "buffering" || ev.State == "":
-			if ev.Fraction > 0 {
+			if ev.Fraction > 0 || ev.State == "playing" && ev.Duration > 0 {
 				action = "start"
 			}
 		}
@@ -542,7 +541,7 @@ func (c *Client) handleEvent(ctx context.Context, ev state.Event) error {
 			err = c.AddHistory(ctx, ev.UserID, ev.Key, ev.At)
 			c.invalidateUser(ev.UserID)
 		}
-		// Live completions are recorded by the progress event's scrobble/stop.
+		// Live completions are recorded by the timeline report's scrobble/stop.
 	case state.EventScrobble:
 		if !ev.Imported {
 			c.cancelStops(ev.UserID, ev.Key)
