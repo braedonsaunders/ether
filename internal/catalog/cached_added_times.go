@@ -99,32 +99,24 @@ func cachedAirAddedTimes(ctx context.Context, db *sql.DB, keys []core.RatingKey,
 
 func queryAirAddedTimes(ctx context.Context, db *sql.DB, keys []core.RatingKey, now time.Time) (map[core.RatingKey]time.Time, error) {
 	result := make(map[core.RatingKey]time.Time)
-	const chunk = 400
-	for start := 0; start < len(keys); start += chunk {
-		end := min(start+chunk, len(keys))
-		args := airAddedArgs(now)
-		for _, key := range keys[start:end] {
-			args = append(args, int64(key))
-		}
-		rows, err := db.QueryContext(ctx, `SELECT t.key,`+airAddedSQL+` FROM catalog_titles t WHERE t.key IN (`+placeholders(end-start)+`)`, args...)
-		if err != nil {
+	filter, args := ratingKeyMembership(db, "t.key", false, keys)
+	rows, err := db.QueryContext(ctx, `SELECT t.key,`+airAddedSQL+` FROM catalog_titles t WHERE `+filter, append(airAddedArgs(now), args...)...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var key core.RatingKey
+		var added int64
+		if err := rows.Scan(&key, &added); err != nil {
 			return nil, err
 		}
-		for rows.Next() {
-			var key, added int64
-			if err := rows.Scan(&key, &added); err != nil {
-				rows.Close()
-				return nil, err
-			}
-			if added != 0 {
-				result[core.RatingKey(key)] = time.Unix(added, 0).UTC()
-			}
+		if added != 0 {
+			result[key] = time.Unix(added, 0).UTC()
 		}
-		err = rows.Err()
-		rows.Close()
-		if err != nil {
-			return nil, err
-		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
 	}
 	return result, nil
 }

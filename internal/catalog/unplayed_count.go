@@ -7,6 +7,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/contentrating"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // CountUnplayedAired counts aired episodes a viewer has not played, for each
@@ -68,9 +69,8 @@ func (c *Catalog) CountUnplayedAired(ctx context.Context, userID int64, keys []c
 	now := c.now().Unix()
 	showTotals := map[core.RatingKey]int{}
 	seasonTotals := map[core.RatingKey]int{}
-	const chunk = 200
-	for start := 0; start < len(shows); start += chunk {
-		part := shows[start:min(start+chunk, len(shows))]
+	// A complete protocol page fits one scope. Bound VALUES for larger callers.
+	for part := range store.Chunks(shows, 500) {
 		scope, args, err := c.currentEpisodeScope(ctx, part)
 		if err != nil {
 			return nil, err
