@@ -261,15 +261,7 @@ func (s *Service) isGateOpen(ctx context.Context, policy string, key core.Rating
 	return err == nil && ok
 }
 
-func (s *Service) openGateKeys(ctx context.Context, policy string, keys []core.RatingKey) map[core.RatingKey]bool {
-	if policy == "" {
-		return nil
-	}
-	return s.gateKeys(ctx, "policy=? AND closed=0 AND ", []any{policy}, keys)
-}
-
-// visibleGateKeys includes carried admissions. openGateKeys reports only
-// admissions confirmed under this policy.
+// visibleGateKeys includes historical admissions carried under this policy.
 func (s *Service) visibleGateKeys(ctx context.Context, policy string, keys []core.RatingKey) map[core.RatingKey]bool {
 	if policy == "" {
 		return nil

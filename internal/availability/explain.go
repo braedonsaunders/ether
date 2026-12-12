@@ -86,7 +86,7 @@ func (s *Service) AwaitingDigitalRelease(ctx context.Context, t core.Title) bool
 	if !futureHomeDate && !recentDigital {
 		return false
 	}
-	if s.hasGateTable && s.isGateOpen(ctx, s.currentGatePolicy(), t.Key) {
+	if s.hasGateTable && s.visibleGateKeys(ctx, s.currentGatePolicy(), []core.RatingKey{t.Key})[t.Key] {
 		return false
 	}
 	var verified bool

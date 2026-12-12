@@ -527,8 +527,8 @@ func (s *Service) cycle(ctx context.Context, seedDiscovery bool) error {
 	}
 	if s.hasGateTable && s.checksEnabled(cfg) {
 		closed, err := s.reviewCarriedGates(ctx)
-		if err != nil {
-			return err
+		if err != nil && !benign(err) {
+			s.log.Warn("availability gate review failed", "error", err)
 		}
 		seedDiscovery = seedDiscovery || closed
 	}
