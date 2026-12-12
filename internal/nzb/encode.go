@@ -62,7 +62,16 @@ func (n *NZB) SubsetMeta(keep func(*File) bool, extra map[string]string) (data [
 		}
 		keptMetaKeys = append(keptMetaKeys, typ)
 	}
+	// Estimate the segment output with typical article sizes and up
+	// to seven digits for a part number. Escaping may grow it further.
+	var capacity int64
+	for _, f := range files {
+		for _, s := range f.Segments {
+			capacity += int64(len(`<segment bytes="800000" number="1000000"></segment>`) + len(s.MessageID))
+		}
+	}
 	var b bytes.Buffer
+	b.Grow(int(min(capacity, maxDocumentSize)))
 	b.WriteString(`<?xml version="1.0" encoding="UTF-8"?>` + "\n<nzb xmlns=\"http://www.newzbin.com/DTD/2003/nzb\">\n")
 	if len(keptMetaKeys) > 0 || len(metaExtra) > 0 {
 		b.WriteString("<head>\n")
@@ -90,14 +99,38 @@ func (n *NZB) SubsetMeta(keep func(*File) bool, extra map[string]string) (data [
 		}
 		b.WriteString("</groups>\n<segments>")
 		for _, s := range f.Segments {
-			for _, id := range append([]string{s.MessageID}, s.Alternates...) {
-				b.WriteString(`<segment bytes="` + strconv.FormatInt(s.Bytes, 10) + `" number="` + strconv.Itoa(s.Number) + `">` + escText(id) + "</segment>")
+			writeSegment(&b, s.Number, s.Bytes, s.MessageID)
+			for _, id := range s.Alternates {
+				writeSegment(&b, s.Number, s.Bytes, id)
 			}
 		}
 		b.WriteString("</segments>\n</file>\n")
 	}
 	b.WriteString("</nzb>\n")
 	return b.Bytes(), true
+}
+
+func writeSegment(b *bytes.Buffer, number int, size int64, id string) {
+	b.WriteString(`<segment bytes="`)
+	b.Write(strconv.AppendInt(b.AvailableBuffer(), size, 10))
+	b.WriteString(`" number="`)
+	b.Write(strconv.AppendInt(b.AvailableBuffer(), int64(number), 10))
+	b.WriteString(`">`)
+	writeMessageID(b, id)
+	b.WriteString("</segment>")
+}
+
+// Message IDs are usually plain ASCII. Leave XML specials, controls
+// and non-ASCII bytes (including invalid UTF-8) to the standard escaper.
+func writeMessageID(b *bytes.Buffer, id string) {
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		if c < ' ' || c >= 0x80 || c == '"' || c == '\'' || c == '&' || c == '<' || c == '>' {
+			_ = xml.EscapeText(b, []byte(id))
+			return
+		}
+	}
+	b.WriteString(id)
 }
 
 func escText(s string) string {
