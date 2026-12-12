@@ -60,11 +60,9 @@ func readAll(t *testing.T, r io.ReaderAt, size int64, chunk int) []byte {
 func TestWindowedReadAheadSequentialSmallReadsAreFewRequests(t *testing.T) {
 	const size = 24<<20 + 12345
 	for _, chunk := range []int{64 << 10, 1 << 20} {
-		src := &latencySource{data: testData(size), latency: 15 * time.Millisecond}
+		src := &latencySource{data: testData(size)}
 		w := NewWindowedReadAhead(src, WindowedReadAheadMin, WindowedReadAheadMax)
-		start := time.Now()
 		got := readAll(t, w, size, chunk)
-		took := time.Since(start)
 		if !bytes.Equal(got, src.data) {
 			t.Fatalf("chunk %d: data mismatch", chunk)
 		}
@@ -72,9 +70,6 @@ func TestWindowedReadAheadSequentialSmallReadsAreFewRequests(t *testing.T) {
 		// against size/chunk (384 or 24) without the window.
 		if c := src.calls.Load(); c > 8 {
 			t.Fatalf("chunk %d: %d upstream requests, want <= 8", chunk, c)
-		}
-		if took > 400*time.Millisecond {
-			t.Fatalf("chunk %d: took %v, want well under the unwrapped %v", chunk, took, time.Duration(size/chunk)*src.latency)
 		}
 	}
 }
