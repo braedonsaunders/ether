@@ -177,6 +177,12 @@ func extractEpisodeTitleMatcher(name string, requireEvidence bool) (func(string)
 	}, got != "" && got != "the" && got != "a" && got != "an"
 }
 
+// reAudioChannelTag is an audio codec run into its channel count, the first
+// half of a dotted layout once the name is spaced ("AAC2.0" -> "AAC2 0",
+// "DTS5.1" -> "DTS5 1"). The codec alone is listed above; with the count it
+// was read as an episode title word.
+var reAudioChannelTag = regexp.MustCompile(`^(?:AAC|AC3|EAC3|DD|DDP|DTS|DTSHD|TRUEHD|OPUS|FLAC|LPCM|PCM)[0-9]$`)
+
 // splitEpisodeTail divides what follows an episode marker into subtitle words
 // and the release metadata from the first technical word on. boundary reports
 // that such a word was found.
@@ -211,6 +217,9 @@ func splitEpisodeTail(tailWords []string) (words, rest []string, boundary bool) 
 			"BW", "FINAL", "REPACK2", "REPACK3", "PROPER2",
 			"ALL4", "IP", "ITVX", "MY5", "NORDIC", "DSNP", "AMZN", "ATVP", "NF", "HMAX", "MAX",
 			"PCOK", "HULU", "STAN", "CRAV", "APTV", "APTV+", "CR", "PMTP", "PPLUS", "SHO", "RKTN", "VIKI":
+			technical = true
+		}
+		if reAudioChannelTag.MatchString(u) {
 			technical = true
 		}
 		if technical {

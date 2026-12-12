@@ -71,6 +71,12 @@ func TestEpisodeTitleCrossSeparator(t *testing.T) {
 	if !EpisodeTitleMatches(name, "A × Brutal × Battlefield") {
 		t.Errorf("EpisodeTitleMatches(%q) rejected its own × title", name)
 	}
+	for _, audio := range []string{"AAC2.0", "DTS5.1", "Opus2.0", "FLAC2.0"} {
+		n := "Space.Pilot.S02E02.Stone.and.Sky." + audio + ".1080p.WEB.H264-GRP"
+		if !EpisodeTitleEvidence(n, "Stone and Sky") {
+			t.Errorf("EpisodeTitleEvidence(%q) read the audio layout as part of the title", n)
+		}
+	}
 	if EpisodeTitleMatches(name, "Spider × Yorknew × Assemble") {
 		t.Errorf("EpisodeTitleMatches(%q) accepted another × title", name)
 	}
