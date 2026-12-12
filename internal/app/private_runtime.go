@@ -453,6 +453,7 @@ func (a *App) privateServicesReadyObserved(observation *privateReadinessSnapshot
 	return ready
 }
 func (a *App) markPublicReady() {
+	a.serving.Store(true)
 	if p := a.deployment; p != nil {
 		p.publicReady.Store(true)
 		if a.privateServicesReady() {

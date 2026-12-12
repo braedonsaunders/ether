@@ -78,20 +78,16 @@ func (a *App) privateAdmissionReason() string {
 func (a *App) nodeDiagnostics() *cluster.Diagnostics {
 	p := a.deployment
 	if p == nil {
-		return nil
+		if !a.clustered() {
+			return nil
+		}
+		return a.fullServerDiagnostics()
 	}
 	d := &cluster.Diagnostics{SampledAt: time.Now().UTC(), ReadyExisting: p.ready.Load(), AcceptingNew: a.privateAdmissionReady(), Draining: a.nodeDraining()}
 	if loss := p.readinessLoss.Load(); loss != nil {
 		d.ReadinessReason = string(loss.reason)
 	}
-	if clock, ok := a.cluster.(interface{ ClockStatus() cluster.ClockStatus }); ok {
-		sample := clock.ClockStatus()
-		d.Clock = &sample
-		if !sample.Ready {
-			d.AcceptingNew = false
-			d.ReadinessReason = "clock_skew"
-		}
-	}
+	a.addClockDiagnostics(d)
 	if p.settings.Roles.Has("transcode") && !p.settings.Roles.FullServer() {
 		capacity := p.settings.Capacity
 		d.TranscodeCapacity = &capacity
@@ -111,4 +107,34 @@ func (a *App) nodeDiagnostics() *cluster.Diagnostics {
 		d.SourceConnections, d.SourceConnectionCapacity = &used, &capacity
 	}
 	return d
+}
+
+// fullServerDiagnostics is readiness for a cluster node started without a
+// deployment file: the Docker, desktop and binary installs that join with a
+// token. They have no private playback runtime, so readiness is the public
+// listener itself: it serves existing streams once it is open, and takes new
+// ones unless the node drains or its clock is too far off the database's.
+// Without this the console has nothing to show for these nodes and reports
+// "Playback readiness is not reported" for every one of them.
+func (a *App) fullServerDiagnostics() *cluster.Diagnostics {
+	serving := a.serving.Load()
+	draining := a.nodeDraining()
+	d := &cluster.Diagnostics{SampledAt: time.Now().UTC(), ReadyExisting: serving, AcceptingNew: serving && !draining, Draining: draining}
+	a.addClockDiagnostics(d)
+	return d
+}
+
+// addClockDiagnostics attaches this node's clock sample. A clock outside the
+// bound stops new work and names the reason.
+func (a *App) addClockDiagnostics(d *cluster.Diagnostics) {
+	clock, ok := a.cluster.(interface{ ClockStatus() cluster.ClockStatus })
+	if !ok {
+		return
+	}
+	sample := clock.ClockStatus()
+	d.Clock = &sample
+	if !sample.Ready {
+		d.AcceptingNew = false
+		d.ReadinessReason = "clock_skew"
+	}
 }
