@@ -1,8 +1,9 @@
 import { Button, Dialog, toast } from "@braedonsaunders/appkit-ui";
 import { Ban } from "lucide-react";
 import { useState } from "react";
+import { Link } from "react-router-dom";
 import { useAppOptional } from "../../app-context";
-import { t } from "../../i18n";
+import { t, tx } from "../../i18n";
 import { releaseConsole } from "../../lib/releases";
 
 export function BadRelease({
@@ -45,7 +46,7 @@ export function BadRelease({
       <Button
         size="sm"
         variant="outline"
-        className="whitespace-nowrap"
+        className="whitespace-nowrap border-danger/40 bg-danger/10 font-medium text-danger hover:border-danger/60 hover:bg-danger/20"
         onClick={() => setOpen(true)}
       >
         <Ban size={14} aria-hidden /> {t("Bad release")}
@@ -70,9 +71,39 @@ export function BadRelease({
           </div>
         }
       >
-        <p className="text-sm">
-          {t("Ether will try to switch anyone watching this copy before clearing its saved video.")}
-        </p>
+        <div className="space-y-3 text-sm">
+          <p>
+            {t(
+              "Use this when this copy is wrong: the wrong show or episode, broken video or audio, or poor quality. Ether stops using it and picks another copy.",
+            )}
+          </p>
+          <ul className="list-disc space-y-1 pl-5">
+            <li>
+              <strong>{t("Block for this title")}</strong>:{" "}
+              {t("skip this copy only for this title.")}
+            </li>
+            <li>
+              <strong>{t("Block release")}</strong>:{" "}
+              {t("skip it everywhere, switch anyone watching it now, and clear its saved video.")}
+            </li>
+          </ul>
+          <p className="text-fg-muted">
+            {tx(
+              "To unblock it later, open {link}. A block for this title only is undone from the title's Availability tab.",
+              {
+                link: (
+                  <Link
+                    to="/releases/blocklist"
+                    className="font-medium text-primary underline"
+                    onClick={() => setOpen(false)}
+                  >
+                    {t("Releases → Blocklist")}
+                  </Link>
+                ),
+              },
+            )}
+          </p>
+        </div>
       </Dialog>
     </span>
   );

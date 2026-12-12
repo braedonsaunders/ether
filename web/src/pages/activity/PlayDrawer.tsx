@@ -508,15 +508,6 @@ export function PlayDrawer({
                 { key: "timeline", label: t("Timeline") },
               ]}
             />
-            {titleKey && releaseId ? (
-              <div className="mt-2">
-                <BadRelease
-                  titleKey={titleKey}
-                  releaseId={releaseId}
-                  releaseName={live?.release || p?.releaseName}
-                />
-              </div>
-            ) : null}
           </div>
         ) : undefined
       }
@@ -814,6 +805,15 @@ export function PlayDrawer({
                 {playbackOriginLabel(origin) || DASH}
                 {release ? (
                   <span className="block break-all font-mono text-xs text-fg-muted">{release}</span>
+                ) : null}
+                {titleKey && releaseId ? (
+                  <div className="mt-2">
+                    <BadRelease
+                      titleKey={titleKey}
+                      releaseId={releaseId}
+                      releaseName={live?.release || p?.releaseName}
+                    />
+                  </div>
                 ) : null}
               </Detail>
             </dl>
