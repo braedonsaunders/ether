@@ -203,6 +203,16 @@ func (b Builder) Build(ctx context.Context, device DeviceInfo, profile DevicePro
 		c.MaxHeightSource = "device capability declaration"
 	}
 	deriveVideo(&c, profile, android)
+	if JellyfinTX1(c) {
+		// This player advertises HEVC but its selected decoder rejected UHD.
+		// Keep HD HEVC and the other advertised decoders available.
+		if c.VideoMaxHeights == nil {
+			c.VideoMaxHeights = make(map[string]int)
+		}
+		if h := c.VideoMaxHeights["hevc"]; h == 0 || h > 1080 {
+			c.VideoMaxHeights["hevc"] = 1080
+		}
+	}
 	if android && c.MaxHeight == 0 {
 		c.MaxHeight, c.MaxHeightSource = 1080, "Android mobile fallback"
 	}
@@ -267,4 +277,10 @@ func (b Builder) Build(ctx context.Context, device DeviceInfo, profile DevicePro
 		}
 	}
 	return c, nil
+}
+
+// JellyfinTX1 identifies the affected Android TV client by its wire identity.
+func JellyfinTX1(c core.ClientCaps) bool {
+	return c.Protocol == "jellyfin" && strings.EqualFold(c.Product, "Jellyfin for Android TV") &&
+		strings.EqualFold(c.DeviceName, "TX1")
 }
