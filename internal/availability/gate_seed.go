@@ -111,7 +111,7 @@ func (s *Service) seedGatePolicy(ctx context.Context, input discoverySnapshot) (
 		if len(keys) == 0 {
 			break
 		}
-		open := s.openGateKeys(ctx, policy, keys)
+		open := s.visibleGateKeys(ctx, policy, keys)
 		pending := make([]core.RatingKey, 0, len(keys))
 		for _, key := range keys {
 			if !open[key] {

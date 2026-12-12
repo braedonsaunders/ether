@@ -3,6 +3,7 @@ package availability
 import (
 	"context"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -44,6 +45,11 @@ func (s *Service) budgetContext(ctx context.Context, kind requestKind) context.C
 		ctx = core.WithSpeculativeGrabs(ctx)
 	}
 	ctx = core.WithForegroundReserve(ctx, cfg.ReservePercent)
+	// A single verification may need the indexer's alternate download path.
+	// Pace the first grab in that attempt and count every fallback toward
+	// the same daily ceiling.
+	var grabMu sync.Mutex
+	grabAdmitted := false
 	return core.WithQuotaBudget(ctx, func(ctx context.Context, resource, source string, n int64) error {
 		if n < 0 {
 			s.settle(ctx, resource, -n)
@@ -60,7 +66,17 @@ func (s *Service) budgetContext(ctx context.Context, kind requestKind) context.C
 		case "bytes":
 			return s.spend(ctx, "bytes", n, live.CheckBytes)
 		case "grab":
-			return s.spendPaced(ctx, "grabs", n, int64(live.Grabs))
+			if kind != verifyCheck {
+				return s.spend(ctx, "grabs", n, int64(live.Grabs))
+			}
+			grabMu.Lock()
+			defer grabMu.Unlock()
+			if grabAdmitted {
+				return s.spend(ctx, "grabs", n, int64(live.Grabs))
+			}
+			err := s.spendPaced(ctx, "grabs", n, int64(live.Grabs))
+			grabAdmitted = err == nil
+			return err
 		case "debrid":
 			if !live.Debrid {
 				return core.ErrBudgetExhausted

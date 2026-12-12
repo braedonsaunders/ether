@@ -767,8 +767,8 @@ SELECT ?+i,'movie',?,CASE WHEN i<=? THEN 0 ELSE ? END,?+(i%86400),?,CAST(i AS RE
 	if !strings.Contains(browsePlan, "SEARCH") || !strings.Contains(browsePlan, "USING INDEX catalog_titles_") {
 		t.Fatalf("browse query did not use catalog_titles_type_browse_pop index:\n%s", browsePlan)
 	}
-	if !strings.Contains(browsePlan, "availability_gate") || !strings.Contains(browsePlan, "USING COVERING INDEX sqlite_autoindex_availability_gate_1") {
-		t.Fatalf("browse query did not use availability_gate covering PK index:\n%s", browsePlan)
+	if !strings.Contains(browsePlan, "availability_gate_open_title") || !strings.Contains(browsePlan, "sqlite_autoindex_availability_gate_1") {
+		t.Fatalf("browse query did not use indexes for historical admissions and current closures:\n%s", browsePlan)
 	}
 
 	// Also verify due-retry query plan uses availability_title_checks_due partial index.

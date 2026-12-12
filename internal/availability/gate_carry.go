@@ -63,28 +63,62 @@ func (s *Service) reviewCarriedGates(ctx context.Context) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	rejected, err := s.rejectedCarriedGates(ctx, input, keys, titles)
+	openings, rejected, err := s.evaluateCarriedGates(ctx, input, keys, titles)
 	if err != nil || s.currentGatePolicy() != policy {
 		return false, err
 	}
-	closed := false
-	for _, key := range rejected {
-		res, err := s.db.ExecContext(ctx, `INSERT INTO availability_gate(policy,rating_key,first_playable_at,updated_at,closed)
- VALUES(?,?,0,?,1) ON CONFLICT(policy,rating_key) DO NOTHING`, policy, int64(key), input.now.Unix())
+	var closed bool
+	if len(openings) != 0 || len(rejected) != 0 {
+		closed, err = s.publishCarryReview(ctx, input, openings, rejected)
 		if err != nil {
-			return closed, err
-		}
-		if n, _ := res.RowsAffected(); n > 0 {
-			closed = true
-			s.checksSeeded = false
-			s.gateChanged()
+			return false, err
 		}
 	}
 	s.carryReview.cursor = keys[len(keys)-1]
 	return closed, nil
 }
 
-func (s *Service) rejectedCarriedGates(ctx context.Context, input discoverySnapshot, keys []core.RatingKey, titles map[core.RatingKey]*core.Title) ([]core.RatingKey, error) {
+func (s *Service) publishCarryReview(ctx context.Context, input discoverySnapshot, openings []gateOpening, rejected []core.RatingKey) (bool, error) {
+	keys := make([]core.RatingKey, 0, len(openings))
+	for _, opening := range openings {
+		keys = append(keys, opening.key)
+	}
+	if err := s.recordPlayableEpisodes(ctx, keys, input.now); err != nil {
+		return false, err
+	}
+	tx, finish, err := store.BeginJoinedTx(ctx, s.db)
+	if err != nil {
+		return false, err
+	}
+	defer finish()
+	added, err := insertGateBatch(ctx, tx, input.gatePolicy, openings, input.now.Unix())
+	if err != nil {
+		return false, err
+	}
+	closed := false
+	for _, key := range rejected {
+		res, err := tx.ExecContext(ctx, `INSERT INTO availability_gate(policy,rating_key,first_playable_at,updated_at,closed)
+ VALUES(?,?,0,?,1) ON CONFLICT(policy,rating_key) DO NOTHING`, input.gatePolicy, int64(key), input.now.Unix())
+		if err != nil {
+			return false, err
+		}
+		if n, _ := res.RowsAffected(); n > 0 {
+			closed = true
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	if closed {
+		s.checksSeeded = false
+	}
+	if closed || added > 0 {
+		s.gateChanged()
+	}
+	return closed, nil
+}
+
+func (s *Service) evaluateCarriedGates(ctx context.Context, input discoverySnapshot, keys []core.RatingKey, titles map[core.RatingKey]*core.Title) ([]gateOpening, []core.RatingKey, error) {
 	feeds := make(map[string]core.ReleaseFeed, len(input.feeds))
 	for _, f := range input.feeds {
 		feeds[f.ID] = f
@@ -94,20 +128,21 @@ func (s *Service) rejectedCarriedGates(ctx context.Context, input discoverySnaps
 	for _, key := range keys {
 		args = append(args, int64(key))
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT rating_key,source_id,generation,payload FROM availability_releases
+	rows, err := s.db.QueryContext(ctx, `SELECT rating_key,source_id,generation,payload,state,reason FROM availability_releases
  WHERE last_seen>=? AND rating_key IN (`+store.Placeholders(len(keys))+`)`, args...)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	var pairs []feedPair
+	var verifiedSources []string
 	seen := make(map[core.RatingKey]bool)
 	keep := make(map[core.RatingKey]bool)
 	for rows.Next() {
 		var key core.RatingKey
-		var source, generation, payload string
-		if err := rows.Scan(&key, &source, &generation, &payload); err != nil {
+		var source, generation, payload, state, reason string
+		if err := rows.Scan(&key, &source, &generation, &payload, &state, &reason); err != nil {
 			rows.Close()
-			return nil, err
+			return nil, nil, err
 		}
 		t := titles[key]
 		if t == nil || t.Adult || !input.needsEvidence(*t) {
@@ -121,23 +156,38 @@ func (s *Service) rejectedCarriedGates(ctx context.Context, input discoverySnaps
 		}
 		seen[key] = true
 		r.Protocol = cmp.Or(r.Protocol, f.Protocol)
-		if !input.usable(r.Protocol) || unverifiableHTTPStream(r, r.Protocol) ||
+		if !input.usable(r.Protocol) ||
 			(source != "probe" && !selected(input.availability.IndexerIDs, source)) {
+			continue
+		}
+		// A successful user-initiated playback is still evidence for
+		// an on-demand stream. The direct-link rule applies to speculative
+		// admissions and should not undo real playback.
+		if unverifiableHTTPStream(r, r.Protocol) && (state != "verified" || reason != playbackEvidenceReason) {
 			continue
 		}
 		if r.Info.Title == "" && r.Name != "" {
 			r.Info = releaseparse.Parse(r.Name)
 		}
 		pairs = append(pairs, feedPair{t: t, r: r})
+		verifiedSource := ""
+		if state == "verified" {
+			verifiedSource = source
+		}
+		verifiedSources = append(verifiedSources, verifiedSource)
 	}
 	err = rows.Err()
 	rows.Close()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	rejected := make([]bool, len(pairs))
-	s.judgeWithRejections(ctx, pairs, false, rejected)
+	accepted := s.judgeWithRejections(ctx, pairs, false, rejected)
+	var openings []gateOpening
 	for i, pair := range pairs {
+		if accepted[i] && verifiedSources[i] != "" {
+			openings = append(openings, gateOpening{key: pair.t.Key, source: verifiedSources[i]})
+		}
 		if !rejected[i] {
 			keep[pair.t.Key] = true
 		}
@@ -148,5 +198,5 @@ func (s *Service) rejectedCarriedGates(ctx context.Context, input discoverySnaps
 			closed = append(closed, key)
 		}
 	}
-	return closed, ctx.Err()
+	return openings, closed, ctx.Err()
 }

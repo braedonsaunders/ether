@@ -60,6 +60,8 @@ CREATE INDEX availability_gate_open_title ON availability_gate(rating_key) WHERE
 
 const firstLookPriorityBoost = 1_000_000.0
 
+const playbackEvidenceReason = "Health check reused from playback resolution"
+
 // computeGatePolicy hashes the profile, resolver, provider usability, and feed
 // source generations that govern whether an accepted release opens the gate.
 // Window lengths, poll budgets, and upcoming-movie flags are applied in SQL at
@@ -341,7 +343,7 @@ func (s *Service) reopenRetainedGates(ctx context.Context, titles map[core.Ratin
 				continue
 			}
 			feed := feeds[source]
-			if source != "probe" && (feed.ID == "" || feed.Generation != generation) {
+			if source != "probe" && (feed.ID == "" || feed.Generation != generation || !selected(input.availability.IndexerIDs, source)) {
 				continue
 			}
 			r, err := s.decode(payload)
