@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/lane"
 	"github.com/braedonsaunders/ether/internal/nzb"
 	"golang.org/x/text/language"
 	"golang.org/x/text/message"
@@ -408,7 +409,7 @@ func rdTotalCount(header http.Header) (int, bool) {
 func (p *realDebrid) Find(ctx context.Context, hash string) (string, error) {
 	if lowPriority(ctx) {
 		id, err := p.list.known(p.opts.Now(), hash)
-		if err == nil || !mayTrialAdd(ctx) {
+		if err == nil || !listReadAllowed(ctx, lane.SiteRDFind) {
 			return id, err
 		}
 		if id, err = p.list.find(ctx, p.opts.Now, hash, p.loadRecent, p.loadAll); err != nil {
@@ -416,6 +417,7 @@ func (p *realDebrid) Find(ctx context.Context, hash string) (string, error) {
 		}
 		return id, nil
 	}
+	lane.Shadow(lane.SiteRDFind, laneOf(ctx), lane.ListRead, lane.AddOnly, lane.Yes)
 	return p.list.find(ctx, p.opts.Now, hash, p.loadRecent, p.loadAll)
 }
 
@@ -435,7 +437,7 @@ var errRDHashChanged = errors.New("real-debrid: account torrent hash changed")
 // account, as the add it stands in for would. A torrent that now holds
 // another hash does not count as listed.
 func (p *realDebrid) findOther(ctx context.Context, hash, stale string, cause error) (string, error) {
-	if !mayTrialAdd(ctx) {
+	if !addAllowed(ctx, lane.SiteRDFindOther, lane.AddOnly) {
 		return "", errRDListUnknown
 	}
 	id, listed, err := p.list.findOther(ctx, p.opts.Now, hash, stale, p.loadRecent, p.loadAll)
@@ -579,7 +581,7 @@ func (p *realDebrid) reconcileAdd(ctx context.Context, hash string, since time.T
 			break
 		}
 	}
-	if id == "" && !since.IsZero() && rdMore(items, reply) && (!lowPriority(ctx) || mayTrialAdd(ctx)) {
+	if id == "" && !since.IsZero() && rdMore(items, reply) && fullListRead(ctx, lane.SiteRDFindSince) {
 		var err error
 		if id, err = p.list.findSince(ctx, p.opts.Now, hash, since, p.loadAll); err != nil {
 			return "", err

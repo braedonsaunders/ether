@@ -13,6 +13,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/debuggate"
+	"github.com/braedonsaunders/ether/internal/lane"
 	"github.com/braedonsaunders/ether/internal/logredact"
 	"github.com/braedonsaunders/ether/internal/store"
 )
@@ -229,7 +230,13 @@ func (c *Client) speculativeRoom(ctx context.Context, kind string) error {
 	if kind == "grab" {
 		purposes, col = warmupGrabPurposes, "grabs"
 	}
-	switch usagePurpose(ctx) {
+	purpose := usagePurpose(ctx)
+	shareAction := lane.Share
+	if kind == "grab" {
+		shareAction = lane.GrabShare
+	}
+	lane.Shadow(lane.SiteShare, indexerLane(ctx), shareAction, lane.Indexer, shareCell(purpose, kind))
+	switch purpose {
 	case core.IndexerPurposeDetail:
 		purposes, share, label = detailPurposes, detailShare, "detail"
 	case core.IndexerPurposeWarmup:

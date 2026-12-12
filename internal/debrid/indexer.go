@@ -12,6 +12,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/flight"
+	"github.com/braedonsaunders/ether/internal/lane"
 	"github.com/braedonsaunders/ether/internal/nzb"
 )
 
@@ -289,15 +290,20 @@ func (x *Indexer) filterFinishedSearch(ctx context.Context, res core.IndexerSear
 // Start shared, bounded account reads only as a viewer searches. Matching
 // inventory remains advisory and is validated at acquisition.
 func (x *Indexer) warmAccountLists(ctx context.Context, req core.SearchRequest) {
-	if req.UsenetOnly || x.svc == nil || ctx.Err() != nil || core.IsUnattendedSearch(ctx) {
+	if req.UsenetOnly || x.svc == nil || ctx.Err() != nil {
 		return
 	}
-	switch core.IndexerPurpose(ctx) {
-	case core.IndexerPurposeDetail, core.IndexerPurposePlayback:
-		for _, e := range x.svc.active() {
-			if finder, ok := e.p.(backgroundTorrentFinder); ok && e.blocked(x.svc.now()) == nil {
-				finder.findBackground(ctx, "")
-			}
+	warm := !core.IsUnattendedSearch(ctx)
+	if warm {
+		purpose := core.IndexerPurpose(ctx)
+		warm = purpose == core.IndexerPurposeDetail || purpose == core.IndexerPurposePlayback
+	}
+	if !shadowed(ctx, lane.SiteListWarm, lane.ListWarm, lane.CacheChecked, warm) {
+		return
+	}
+	for _, e := range x.svc.active() {
+		if finder, ok := e.p.(backgroundTorrentFinder); ok && e.blocked(x.svc.now()) == nil {
+			finder.findBackground(ctx, "")
 		}
 	}
 }
@@ -437,7 +443,7 @@ func (x *Indexer) SearchWith(ctx context.Context, req core.SearchRequest, arrive
 			break
 		}
 	}
-	if enabled && !anyCached && !hasPack && len(torrents) > 0 && !core.SpeculativeIndexerWork(ctx) && req.Type == core.TypeEpisode && req.Season > 0 && req.Episode > 0 && ctx.Err() == nil {
+	if enabled && !anyCached && !hasPack && len(torrents) > 0 && shadowed(ctx, lane.SiteSeasonPack, lane.SeasonPacks, lane.CacheChecked, !core.SpeculativeIndexerWork(ctx)) && req.Type == core.TypeEpisode && req.Season > 0 && req.Episode > 0 && ctx.Err() == nil {
 		packCached, packs := x.searchSeasonPacks(ctx, req)
 		for h, ok := range packCached {
 			if ok {
@@ -742,7 +748,7 @@ func (x *Indexer) FinishSearch(ctx context.Context, req core.SearchRequest, rels
 	if req.UsenetOnly || x.svc == nil || gather.Incomplete() {
 		return
 	}
-	if ask, _ := core.CacheHintSearchPurpose(ctx); !ask {
+	if ask, charged := core.CacheHintSearchPurpose(ctx); !searchHintsAllowed(ctx, ask, charged) {
 		return
 	}
 	x.svc.AskSearchCacheHints(ctx, rels, searchHintKey(req))

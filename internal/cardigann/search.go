@@ -17,6 +17,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/lane"
 	"github.com/braedonsaunders/ether/internal/newznab"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
 )
@@ -421,7 +422,7 @@ func (r *Runner) Search(ctx context.Context, req core.SearchRequest, movieCats, 
 		fallbacks := r.fallbackAttempts(req, movieCats, tvCats)
 		// Bursts are for a viewer waiting on Play; a search nobody waits on
 		// asks the site one query at a time.
-		if len(fallbacks) > 0 && r.def.RequestDelay <= 0 && !core.IsUnattendedSearch(ctx) && !core.IsBackgroundCheck(ctx) {
+		if len(fallbacks) > 0 && r.def.RequestDelay <= 0 && burstAllowed(ctx) {
 			const burstWidth = 4
 			for base := 0; base < len(fallbacks); base += burstWidth {
 				if err := ctx.Err(); err != nil {
@@ -1180,4 +1181,12 @@ func (r *Runner) toFound(d rowData) (found, error) {
 		rel.GUID = rel.MagnetURL
 	}
 	return found{rel: rel, cats: d.cats, imdb: d.imdb, tmdb: d.tmdb, tvdb: d.tvdb}, nil
+}
+
+// burstAllowed is whether someone waits on the search, reported to the
+// lane shadow.
+func burstAllowed(ctx context.Context) bool {
+	allowed := !core.IsUnattendedSearch(ctx) && !core.IsBackgroundCheck(ctx)
+	lane.Shadow(lane.SiteBurst, lane.Of(ctx), lane.Burst, lane.Indexer, lane.Bool(allowed))
+	return allowed
 }
