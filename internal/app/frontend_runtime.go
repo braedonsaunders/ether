@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/builtinfrontends"
@@ -52,6 +53,9 @@ type frontendRuntime struct {
 	// The Designer reads the same row service without a client’s presentation settings.
 	designerExperience *surfaceExperience
 
+	// parties is the shared watch-together room engine of the running
+	// frontends, for the viewer portal's room list.
+	parties        atomic.Pointer[watchparty.Engine]
 	plex           plex.Frontend
 	control        *frontendControl
 	events         *sessions.EventBus
@@ -205,6 +209,7 @@ func newFrontendRuntime(a *App, cfg config.Config) (*frontendRuntime, error) {
 		},
 		ItemID: ids.RatingKeyGUID,
 	})
+	r.parties.Store(parties)
 	repoFile := repoFileURL(sourceRef(updater.Version, updater.Commit, buildRevision()))
 	metadataHTTP := egress.Client(egress.CapMetadata, 20*time.Second)
 	spikeCfg := cfg.Spike

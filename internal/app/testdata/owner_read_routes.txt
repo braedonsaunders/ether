@@ -41,6 +41,7 @@ admin/admin.go routes GET /api/me/owner-contact | read
 admin/admin.go routes GET /api/me/reports | read
 admin/admin.go routes GET /api/me/season | derived
 admin/admin.go routes GET /api/me/season/prefs | read
+admin/admin.go routes GET /api/me/watch-together | read
 admin/admin.go routes GET /api/metadata/sources | read
 admin/admin.go routes GET /api/outbound/connection | read
 admin/admin.go routes GET /api/plex/status | read

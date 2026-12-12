@@ -24,6 +24,7 @@ import { ConnectApps } from "./ConnectApps";
 import { ReportProblem } from "./ReportProblem";
 import { PortalTrakt } from "./PortalTrakt";
 import { SeasonalThemes } from "./SeasonalThemes";
+import { WatchTogether } from "./WatchTogether";
 import SignInMethods, { MIN_LOCAL_PASSWORD } from "./SignInMethods";
 
 const SESSION_KEY = "ether.viewerPortal";
@@ -638,6 +639,7 @@ export default function Me() {
             {viewer && !viewer.isOwner ? <YourContactInfo key={token} token={token} /> : null}
             <ReportProblem token={token} />
             <ConnectApps base="/me" token={token} />
+            <WatchTogether token={token} />
             <PortalTrakt token={token} />
             {viewer?.hasSeasons ? <SeasonalThemes token={token} /> : null}
             <SignInMethods base="/me" token={token} />
