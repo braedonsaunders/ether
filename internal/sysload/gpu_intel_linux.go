@@ -43,6 +43,9 @@ type intelEngine struct {
 // intel_gpu_top's per-engine bars show. Intel video engines both decode
 // and encode, so they are not split into Encoder and Decoder.
 func readIntelPMU(ctx context.Context, root string, window time.Duration) []GPU {
+	if window <= 0 || ctx.Err() != nil {
+		return nil
+	}
 	devs := findIntelPMUs(root)
 	if len(devs) == 0 {
 		return nil
@@ -56,20 +59,30 @@ func readIntelPMU(ctx context.Context, root string, window time.Duration) []GPU 
 	defer func() {
 		for _, o := range opened {
 			for _, fd := range o.fds {
-				unix.Close(fd)
+				if fd >= 0 {
+					unix.Close(fd)
+				}
 			}
 		}
 	}()
 	for _, d := range devs {
 		o := open{dev: d}
+		anyOpen := false
 		for _, e := range d.engines {
 			fd, err := openPMUCounter(d.typ, e.config, d.cpu)
 			if err != nil {
 				fd = -1
+			} else {
+				anyOpen = true
 			}
 			o.fds = append(o.fds, fd)
 		}
-		opened = append(opened, o)
+		if anyOpen {
+			opened = append(opened, o)
+		}
+	}
+	if len(opened) == 0 {
+		return nil
 	}
 	start := time.Now()
 	for i := range opened {
@@ -102,6 +115,10 @@ func findIntelPMUs(root string) []intelDevice {
 	sort.Strings(dirs)
 	var devs []intelDevice
 	for _, dir := range dirs {
+		base := filepath.Base(dir)
+		if base != "i915" && !strings.HasPrefix(base, "i915_") {
+			continue
+		}
 		typ, err := strconv.ParseUint(readTrim(filepath.Join(dir, "type")), 10, 32)
 		if err != nil {
 			continue
