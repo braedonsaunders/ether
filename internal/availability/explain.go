@@ -111,7 +111,7 @@ func (s *Service) AwaitingDigitalReleases(ctx context.Context, titles []core.Tit
 		return out, nil
 	}
 	if s.hasGateTable {
-		for key := range s.openGateKeys(ctx, s.currentGatePolicy(), keys) {
+		for key := range s.visibleGateKeys(ctx, s.currentGatePolicy(), keys) {
 			delete(out, key)
 		}
 	}
