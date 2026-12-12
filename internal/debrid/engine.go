@@ -23,6 +23,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/egress"
 	"github.com/braedonsaunders/ether/internal/httpclient"
+	"github.com/braedonsaunders/ether/internal/lane"
 	"github.com/braedonsaunders/ether/internal/lru"
 	"github.com/braedonsaunders/ether/internal/nzb"
 	"github.com/braedonsaunders/ether/internal/ramcache"
@@ -377,7 +378,7 @@ func (e *Engine) Open(ctx context.Context, releaseID string, payload []byte) (co
 	s := &httpSource{
 		f: f, last: -2,
 		priority: func() bool { return callerUrgent(ctx) },
-		allowAdd: func() bool { return mayTrialAdd(ctx) },
+		addFrom:  ctx,
 	}
 	p, _ := f.payload()
 	if err := e.checkMediaPause(p.Provider, p.URL); err != nil {
@@ -1048,7 +1049,10 @@ func (f *remoteFile) renewExpiredLink(ctx context.Context, p Payload) (Payload, 
 	if err := ctx.Err(); err != nil {
 		return p, err
 	}
-	if p.OnDemand && !core.OnDemandStreamsAllowed(ctx) {
+	// Under linkGate: a matching shadow is one atomic add; a difference or an
+	// unmarked Play reads the caller's frames at most once per key per hour,
+	// and nothing waits.
+	if p.OnDemand && !shadowed(ctx, lane.SiteOnDemandRenew, lane.OnDemand, lane.PluginProvider, core.OnDemandStreamsAllowed(ctx)) {
 		return p, core.ErrForegroundOnly
 	}
 	now := f.e.now()
@@ -2087,7 +2091,7 @@ func inheritReadPriority(dst, src context.Context) context.Context {
 	}
 	// A detached range worker can refresh or reacquire a stale source.
 	// Keep the caller's add permission, including live Play promotion.
-	dst = context.WithValue(dst, inheritedAddPermissionKey{}, func() bool { return mayTrialAdd(src) })
+	dst = context.WithValue(dst, inheritedAddPermissionKey{}, src)
 	return context.WithValue(dst, readPriorityKey{}, func() bool { return callerUrgent(src) })
 }
 
@@ -3367,9 +3371,9 @@ type httpSource struct {
 	speedSample  sync.Once
 
 	mu       sync.Mutex
-	last     int64       // last block a live read touched
-	priority func() bool // source-open role, including a promotable warm-up
-	allowAdd func() bool // source-open permission for readers without a request context
+	last     int64           // last block a live read touched
+	priority func() bool     // source-open role, including a promotable warm-up
+	addFrom  context.Context // source-open request: add permission for readers without a request context
 	raCtx    context.Context
 	raCancel context.CancelFunc
 	closed   bool
@@ -3510,8 +3514,8 @@ func (s *httpSource) ReadAt(p []byte, off int64) (int, error) {
 	if s.priority != nil {
 		ctx = context.WithValue(ctx, readPriorityKey{}, s.priority)
 	}
-	if s.allowAdd != nil {
-		ctx = context.WithValue(ctx, inheritedAddPermissionKey{}, s.allowAdd)
+	if s.addFrom != nil {
+		ctx = context.WithValue(ctx, inheritedAddPermissionKey{}, s.addFrom)
 	}
 	return s.read(ctx, p, off, fetchUrgent, true)
 }

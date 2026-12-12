@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/lane"
 )
 
 // CacheHintCandidate is one torrent a cache-hint source is asked about: its
@@ -93,7 +94,7 @@ func explicitPlay(ctx context.Context) bool {
 // ApplyHints as it arrives, and nothing is written after the deadline.
 // Misses, errors and late answers write nothing.
 func (x *Indexer) askCacheHints(ctx context.Context, out []core.Release) {
-	if len(out) == 0 || ctx.Err() != nil || !explicitPlay(ctx) {
+	if len(out) == 0 || ctx.Err() != nil || !shadowed(ctx, lane.SiteHintsPlay, lane.PlayHints, lane.PluginProvider, explicitPlay(ctx)) {
 		return
 	}
 	h := x.svc.cacheHinter()

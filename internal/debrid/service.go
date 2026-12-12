@@ -18,6 +18,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/events"
+	"github.com/braedonsaunders/ether/internal/lane"
 	"github.com/braedonsaunders/ether/internal/lru"
 	"github.com/braedonsaunders/ether/internal/nzb"
 	"github.com/braedonsaunders/ether/internal/retryafter"
@@ -511,7 +512,7 @@ func (e *entry) acquire(ctx context.Context) error {
 		}
 	}
 	_, paced := e.p.(pacedProvider)
-	if paced && lowPriority(ctx) {
+	if paced && yields(ctx, lane.SiteEntryAcquire, e.laneClass()) {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -2170,7 +2171,7 @@ func (s *Service) QueueDownload(ctx context.Context, rel core.Release) ([]byte, 
 	if rel.Private {
 		return nil, core.ErrPrivateUncached
 	}
-	if s.Config().CachedOnly || core.IsBackgroundCheck(ctx) {
+	if s.Config().CachedOnly || !shadowed(ctx, lane.SiteQueue, lane.Download, lane.CacheChecked, !core.IsBackgroundCheck(ctx)) {
 		return nil, fmt.Errorf("%q: %w", rel.Name, core.ErrNotCached)
 	}
 	hash := strings.ToLower(rel.InfoHash)
@@ -2418,7 +2419,7 @@ func (s *Service) acquireOn(ctx context.Context, e *entry, base Payload, choose 
 			// foreground creation. Background discovery reads only local
 			// hints or a fresh snapshot, warming a cold list alongside A.
 			torrentID = fast.findKnown(hash)
-			if torrentID == "" && core.IsBackgroundCheck(ctx) {
+			if torrentID == "" && shadowed(ctx, lane.SiteFindBackground, lane.SharedListRead, e.laneClass(), core.IsBackgroundCheck(ctx)) {
 				if finder, ok := e.p.(backgroundTorrentFinder); ok {
 					torrentID = finder.findBackground(ctx, hash)
 				}
@@ -2446,7 +2447,7 @@ func (s *Service) acquireOn(ctx context.Context, e *entry, base Payload, choose 
 	// read-only GET — stands in for the account lookup it does not have,
 	// and its cached-only Acquire can then only read, never add.
 	cacheOnlyBackground := false
-	if torrentID == "" && !mayTrialAdd(ctx) {
+	if torrentID == "" && !addAllowed(ctx, lane.SiteAcquireAdd, e.laneClass()) {
 		fast, ok := e.p.(backgroundCacheOnlyProvider)
 		if !ok || !fast.supportsBackgroundCacheOnly() {
 			return Payload{}, errBackgroundUndecided
@@ -2466,13 +2467,19 @@ func (s *Service) acquireOn(ctx context.Context, e *entry, base Payload, choose 
 			return Payload{}, ErrUnsupported
 		}
 		cacheOnlyBackground = true
+		lane.Shadow(lane.SiteAcquireCached, laneOf(ctx), lane.CachedAcquire, e.laneClass(), lane.Yes)
 	}
 	timedChoose := func(files []File) (File, error) {
 		start := time.Now()
 		defer func() { selectDuration += time.Since(start) }()
 		return choose(files)
 	}
-	req := AcquireRequest{InfoHash: hash, Magnet: base.Magnet, TorrentID: torrentID, Choose: timedChoose, CachedOnly: !download || core.IsBackgroundCheck(ctx),
+	cachedOnly := !download
+	if download {
+		cachedOnly = core.IsBackgroundCheck(ctx)
+		lane.Shadow(lane.SiteAcquireCachedOnly, laneOf(ctx), lane.Download, e.laneClass(), lane.Bool(!cachedOnly))
+	}
+	req := AcquireRequest{InfoHash: hash, Magnet: base.Magnet, TorrentID: torrentID, Choose: timedChoose, CachedOnly: cachedOnly,
 		RemoveUncached: cfg.RemoveUncached, Private: base.Private, AllowCompressedZip: base.Target != nil && base.Target.AllowNonVideo, MayRemove: s.mayRemove(e.config().ID)}
 	if base.Private {
 		var perr error
@@ -2551,7 +2558,7 @@ func (s *Service) acquireOn(ctx context.Context, e *entry, base Payload, choose 
 	}
 	acq, err := acquire()
 	_, isQueuedPending := pendingQueue(err)
-	if err != nil && !skipReadd && torrentID != "" && pendingTorrent(err) == "" && !isQueuedPending && mayTrialAdd(ctx) &&
+	if err != nil && !skipReadd && torrentID != "" && pendingTorrent(err) == "" && !isQueuedPending && addAllowed(ctx, lane.SiteAcquireReadd, e.laneClass()) &&
 		(errors.Is(err, ErrGone) || e.api == nil && errors.Is(err, core.ErrNotCached)) && !refusal(err) {
 		// The remembered torrent is gone or lacks the wanted file: add anew.
 		// One still downloading (pending) stays as it is.

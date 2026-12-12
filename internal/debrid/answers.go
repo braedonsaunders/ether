@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/lane"
 	"github.com/braedonsaunders/ether/internal/lru"
 	"github.com/braedonsaunders/ether/internal/store"
 )
@@ -303,7 +304,7 @@ func (p *accountPacer) lockHash(ctx context.Context, hash string) (func(), error
 			}, nil
 		}
 		p.mu.Unlock()
-		if lowPriority(ctx) {
+		if yields(ctx, lane.SiteRemembered, kindClass(p.kind)) {
 			return nil, errBackgroundUndecided
 		}
 		select {
