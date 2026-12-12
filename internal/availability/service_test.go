@@ -402,7 +402,8 @@ func TestCheckBudgetCoversDistinctTitlesBeforeAlternateReleases(t *testing.T) {
 	if e := x.s.Cycle(ctx); e != nil {
 		t.Fatal(e)
 	}
-	if len(x.s.verifiedKeys(ctx)) != 2 {
+	gp := x.s.currentGatePolicy()
+	if !x.s.isGateOpen(ctx, gp, core.MovieKey(1)) || !x.s.isGateOpen(ctx, gp, second.Key) {
 		t.Fatal("alternate releases monopolized the allowance")
 	}
 }

@@ -43,7 +43,7 @@ func (s *Service) discoverySnapshot() discoverySnapshot {
 		episodeGateCutoff:  s.episodeGateCutoff,
 		availability:       a,
 		policy:             policy,
-		gatePolicy:         computeGatePolicy(policy, usenet, torrent, feeds),
+		gatePolicy:         computeGatePolicy(policy, usenet, torrent, feeds, a.IndexerIDs),
 		feeds:              feeds,
 		usenet:             usenet,
 		torrent:            torrent,

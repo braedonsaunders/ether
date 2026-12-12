@@ -66,7 +66,12 @@ const playbackEvidenceReason = "Health check reused from playback resolution"
 // source generations that govern whether an accepted release opens the gate.
 // Window lengths, poll budgets, and upcoming-movie flags are applied in SQL at
 // read time so changing them never invalidates existing gate rows.
-func computeGatePolicy(policy string, usenet, torrent bool, feeds []core.ReleaseFeed) string {
+func computeGatePolicy(policy string, usenet, torrent bool, feeds []core.ReleaseFeed, indexerIDs []string) string {
+	if len(indexerIDs) != 0 {
+		feeds = slices.DeleteFunc(slices.Clone(feeds), func(f core.ReleaseFeed) bool {
+			return !selected(indexerIDs, f.ID)
+		})
+	}
 	h := sha256.New()
 	h.Write([]byte("gate-v3:"))
 	h.Write([]byte(policy))
@@ -114,12 +119,12 @@ func computeGatePolicy(policy string, usenet, torrent bool, feeds []core.Release
 }
 
 func (s *Service) currentGatePolicy() string {
-	policy, _, usenet, torrent := s.discoverySnapFull()
+	policy, cfg, usenet, torrent := s.discoverySnapFull()
 	var feeds []core.ReleaseFeed
 	if s.d.Feeds != nil {
 		feeds = s.d.Feeds.FeedSources()
 	}
-	return computeGatePolicy(policy, usenet, torrent, feeds)
+	return computeGatePolicy(policy, usenet, torrent, feeds, cfg.IndexerIDs)
 }
 
 type gateOpening struct {
@@ -500,7 +505,7 @@ func (s *Service) matchRetainedAndOpenGate(ctx context.Context, titles map[core.
 	var pairs []feedPair
 	for _, p := range work {
 		f, ok := feeds[p.source]
-		if !ok || f.Generation != p.gen {
+		if !ok || f.Generation != p.gen || !selected(input.availability.IndexerIDs, p.source) {
 			continue
 		}
 		r, err := s.decode(p.raw)
