@@ -1594,11 +1594,12 @@ func (s *Service) resolvePass(ctx context.Context, req core.ResolveRequest, prof
 	early := newSearchPreparation(ctx, s, req, sreq, profile, pinID, waitForLocal)
 	profileChanged := prepared != nil && prepared.ProfileIdentity != "" && prepared.ProfileIdentity != profileIdentity
 	if profileChanged {
-		// A partial search containing only the remembered release cannot
-		// establish what ranks first for the new profile.
-		early.disabled = true
+		// Re-rank a fresh slate for the new profile, giving the fleet the
+		// startup budget to produce a better match.
+		early.refreshingProfile = playbackSearch(ctx) && core.IsAutoVersionSelector(req.Prefer) && !req.PreferredOnly
+		early.disabled = early.disabled || !early.refreshingProfile
 	}
-	early.shareSearch = !retry && !forgotten && !hasExclude && !req.PreferredOnly &&
+	early.shareSearch = !profileChanged && !retry && !forgotten && !hasExclude && !req.PreferredOnly &&
 		playbackSearch(ctx) && core.IsAutoVersionSelector(req.Prefer) && !core.DiscNavigation(ctx) &&
 		!core.PlaybackAudioSearch(ctx).PrefersVerifiedAudio() && !core.PlaybackAudioSearch(ctx).Exhausted()
 	defer early.close()
@@ -1613,7 +1614,7 @@ func (s *Service) resolvePass(ctx context.Context, req core.ResolveRequest, prof
 		}
 	}
 
-	if !retry && !forgotten && pin == nil && showVC == nil && titleVC == nil && (!hasExclude || prepared != nil) && !early.disabled {
+	if !profileChanged && !retry && !forgotten && pin == nil && showVC == nil && titleVC == nil && (!hasExclude || prepared != nil) && !early.disabled {
 		if res := s.resolveReadyAuto(ctx, req, sreq, profile, prepared, library, discovered, &trace); res != nil {
 			if req.Prefer != "" {
 				selector, slotRelease = req.Prefer, res.Release.ID
@@ -1635,7 +1636,7 @@ func (s *Service) resolvePass(ctx context.Context, req core.ResolveRequest, prof
 		}
 	}
 
-	if len(discovered) > 0 {
+	if len(discovered) > 0 && !profileChanged {
 		early.arrived(discovered)
 		early.startFeed()
 		// A locally verified feed answer can avoid a search. A slow feed
@@ -2982,7 +2983,7 @@ func (s *Service) searchCached(ctx context.Context, req core.SearchRequest, fres
 		return fromCache(entry), true, nil
 	}
 	if early != nil &&
-		!early.disabled && !fresh && playbackSearch(ctx) && core.IsAutoVersionSelector(early.req.Prefer) &&
+		!early.disabled && !early.refreshingProfile && !fresh && playbackSearch(ctx) && core.IsAutoVersionSelector(early.req.Prefer) &&
 		(len(early.req.Exclude) > 0 || len(early.req.ExcludeReleases) > 0) {
 		if live := s.activeLiveSearch(key); live != nil {
 			live.mu.Lock()
@@ -3055,7 +3056,7 @@ func (s *Service) searchCached(ctx context.Context, req core.SearchRequest, fres
 	// A fresh Play never waits on a detail page's search, but its early
 	// checks take that search's rows as they arrive, while Play's own
 	// requests share the same sources' requests (newznab searchFlights).
-	if fresh && early != nil && playbackSearch(ctx) && ctx.Value(refillSearchContextKey{}) == nil && !core.OwnSourceRequests(ctx) {
+	if fresh && early != nil && !early.refreshingProfile && playbackSearch(ctx) && ctx.Value(refillSearchContextKey{}) == nil && !core.OwnSourceRequests(ctx) {
 		s.bgMu.Lock()
 		refill := s.refills[key]
 		s.bgMu.Unlock()

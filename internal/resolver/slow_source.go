@@ -289,7 +289,7 @@ func (p *searchPreparation) unwaitedResults(ctx context.Context, round *sourceRo
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.disabled || p.first.IsZero() || len(p.all) == 0 || time.Since(p.first) < discoveryWindow {
+	if p.disabled || p.refreshingProfile || p.first.IsZero() || len(p.all) == 0 || time.Since(p.first) < discoveryWindow {
 		return nil
 	}
 	if p.preferredID != "" && !p.seen[p.preferredID] {

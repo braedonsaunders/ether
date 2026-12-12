@@ -54,6 +54,10 @@ type searchPreparation struct {
 	hedge           *time.Timer // pumps again when a held-back grab may start
 	offerReady      func([]core.Release) bool
 	offerCount      int
+
+	// A prepared source from another profile needs a fresh ranking slate.
+	// Give discovery the full Play startup budget before using partial rows.
+	refreshingProfile bool
 	// slotOffer names the release a cold version slot would play from the
 	// rows that have arrived, whatever its availability. Its health check
 	// runs while slower indexers finish; slotResults is the snapshot the
@@ -458,7 +462,7 @@ func (p *searchPreparation) readyResults() []core.Release {
 func (p *searchPreparation) readyResultsAfter(window time.Duration) []core.Release {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.disabled || p.first.IsZero() || time.Since(p.first) < window {
+	if p.disabled || p.refreshingProfile || p.first.IsZero() || time.Since(p.first) < window {
 		return nil
 	}
 	if p.offerReady != nil {
@@ -693,7 +697,7 @@ func (p *searchPreparation) foregroundLeadEligible(c candidate, audio *core.Audi
 func (p *searchPreparation) searchPlaybackSources(ctx context.Context, indexer core.StreamingIndexer, req core.SearchRequest, arrived func([]core.Release)) ([]core.Release, bool, error) {
 	// Offer discovery applies its own eligibility check as rows arrive.
 	// A normal playable release must not cut off an alternate query for a disc.
-	if p.offerReady != nil || !playbackSearch(p.ctx) || !core.IsAutoVersionSelector(p.req.Prefer) {
+	if p.refreshingProfile || p.offerReady != nil || !playbackSearch(p.ctx) || !core.IsAutoVersionSelector(p.req.Prefer) {
 		r, err := indexer.SearchWith(ctx, req, arrived)
 		return r, false, err
 	}
@@ -1121,7 +1125,14 @@ func (p *searchPreparation) overdueResults(ctx context.Context) []core.Release {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.disabled || p.offerReady != nil || p.first.IsZero() || len(p.all) == 0 || time.Since(p.first) < playStartDeadline {
+	if p.disabled || p.offerReady != nil || len(p.all) == 0 {
+		return nil
+	}
+	start := p.first
+	if p.refreshingProfile {
+		start = p.started
+	}
+	if start.IsZero() || time.Since(start) < playStartDeadline {
 		return nil
 	}
 	if core.IsExplicitVersionSlotSelector(p.req.Prefer) {
