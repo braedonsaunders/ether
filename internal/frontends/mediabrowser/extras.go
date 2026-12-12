@@ -91,6 +91,11 @@ func (i *instance) extraItem(r *http.Request, parent frontend.ItemDetail, clip f
 	source["SupportsDirectStream"] = playable
 	source["SupportsTranscoding"] = false
 	source["IsRemote"] = false
+	if !clip.Key.IsPreroll() {
+		// Jellyfin's Android player treats Http direct-play sources as HLS.
+		// File makes it build the static MP4 URL with the issued source ID.
+		source["Protocol"] = "File"
+	}
 	if i.protocol == "emby" {
 		i.embyMediaSourceDTO(source, id, media)
 		delete(source, "ETag")
@@ -334,14 +339,23 @@ func (i *instance) extraPlayback(w http.ResponseWriter, r *http.Request, viewer 
 	source := sources[0].(map[string]any)
 	if playback {
 		sourceID := i.extraGrants.issue(key, credential, device(r))
+		relative := staticSourcePath(nil, key, sourceID, false)
 		path := staticSourcePath(r, key, sourceID, false)
 		source["Id"] = sourceID
 		source["Path"] = path
 		source["DirectStreamUrl"] = path
-		if i.protocol == "emby" {
-			source["AddApiKeyToDirectStreamUrl"] = false
+		base := i.verifiedMediaBase(r)
+		if base != "" {
+			source["Path"] = base + relative
 		}
-		source["Protocol"] = "Http"
+		if i.protocol == "emby" {
+			// Emby adds its configured server base to this URL.
+			source["DirectStreamUrl"] = relative
+			source["AddApiKeyToDirectStreamUrl"] = false
+			if base != "" {
+				source["Protocol"] = "Http"
+			}
+		}
 	}
 	jsonReply(w, map[string]any{"MediaSources": []any{source}, "PlaySessionId": ""})
 	return true
