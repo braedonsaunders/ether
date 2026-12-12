@@ -10,6 +10,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/admin"
 	"github.com/braedonsaunders/ether/internal/clusterplayback"
 	"github.com/braedonsaunders/ether/internal/config"
+	"github.com/braedonsaunders/ether/internal/lane"
 	"github.com/braedonsaunders/ether/internal/plextv"
 )
 
@@ -32,6 +33,7 @@ func (a *App) runPublicRole(ctx context.Context) error {
 	var background backgroundGroup
 	defer background.Wait()
 	defer cancel()
+	background.start(func() { lane.Run(ctx, a.log.With("component", "lane")) })
 	background.start(func() { a.runNodeControl(ctx) })
 	background.start(func() { a.refreshHomeNetworks(ctx) })
 	if a.certs != nil {

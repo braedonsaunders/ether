@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/lane"
 	"github.com/braedonsaunders/ether/internal/lru"
 )
 
@@ -85,17 +86,35 @@ func lowPriority(ctx context.Context) bool {
 	return previous != 0 || core.IsSpeculative(ctx) || core.SpeculativeIndexerWork(ctx) || core.IsBackgroundCheck(ctx) || isAnalysisRead(ctx)
 }
 
+// inheritedAddPermissionKey holds the context of the request that opened a
+// detached reader's source: its add permission and lane are read from it
+// live, so a warm-up a Play promotes gains both.
 type inheritedAddPermissionKey struct{}
 
 func mayTrialAdd(ctx context.Context) bool {
-	if allow, ok := ctx.Value(inheritedAddPermissionKey{}).(func() bool); ok && !allow() {
-		return false
+	allowed, _, _ := trialAdd(ctx)
+	return allowed
+}
+
+// trialAdd is mayTrialAdd with the next-episode session check it made:
+// live is that check's answer and asked whether it was made, here or for
+// the request a detached reader inherited its permission from. The check
+// runs at most once.
+func trialAdd(ctx context.Context) (allowed, live, asked bool) {
+	if src, ok := ctx.Value(inheritedAddPermissionKey{}).(context.Context); ok {
+		if allowed, live, asked = trialAdd(src); !allowed {
+			return false, live, asked
+		}
 	}
 	if !lowPriority(ctx) {
-		return true
+		return true, live, asked
 	}
 	_, playing := core.NextEpisodePreparation(ctx)
-	return playing != nil && !core.IsBackgroundCheck(ctx) && !isAnalysisRead(ctx) && playing()
+	if playing == nil || core.IsBackgroundCheck(ctx) || isAnalysisRead(ctx) {
+		return false, live, asked
+	}
+	live = playing()
+	return live, live, true
 }
 
 func (p *accountPacer) clock() time.Time {
@@ -106,8 +125,14 @@ func (p *accountPacer) clock() time.Time {
 }
 
 func (p *accountPacer) reserve(ctx context.Context, add bool) (uint64, func(), error) {
+	// The lane is read before p.mu is taken and before lowPriority, and the
+	// shadow reports after p.mu is released: a Play promoting a warm-up while
+	// this call waits for the lock shows as a difference without the
+	// promoted mark.
+	read, background := laneOf(ctx), false
+	defer func() { shadowWait(lane.SiteReserve, read, kindClass(p.kind), background) }()
 	p.mu.Lock()
-	background := lowPriority(ctx)
+	background = lowPriority(ctx)
 	if background {
 		defer p.mu.Unlock()
 		if err := ctx.Err(); err != nil {
@@ -321,7 +346,7 @@ func pacedCall[T any](ctx context.Context, p *accountPacer, r apiRequest, add bo
 		ctx, cancel = context.WithTimeout(ctx, providerOpTimeout)
 		defer cancel()
 	}
-	if add && !mayTrialAdd(ctx) {
+	if add && !addAllowed(ctx, lane.SitePacedAdd, kindClass(p.kind)) {
 		return zero, errBackgroundUndecided
 	}
 	generation, release, err := p.reserve(ctx, add)

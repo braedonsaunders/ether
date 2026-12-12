@@ -15,6 +15,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/debuggate"
+	"github.com/braedonsaunders/ether/internal/lane"
 	"github.com/braedonsaunders/ether/internal/logredact"
 	"github.com/braedonsaunders/ether/internal/vault"
 )
@@ -281,7 +282,7 @@ func (m *Manager) SearchRescue(ctx context.Context, req core.SearchRequest) ([]c
 // Speculative work never fans out into one: under the rescue label it would
 // escape the speculative share, so it sends nothing.
 func (m *Manager) SearchRescueWith(ctx context.Context, req core.SearchRequest, arrived func([]core.Release)) ([]core.Release, error) {
-	if core.SpeculativeIndexerWork(ctx) {
+	if !shadowed(ctx, lane.SiteRescueManager, lane.Rescue, !core.SpeculativeIndexerWork(ctx)) {
 		return nil, nil
 	}
 	ctx = core.WithIndexerPurpose(ctx, core.IndexerPurposeRescue)

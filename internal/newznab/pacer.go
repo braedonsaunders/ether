@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/lane"
 )
 
 const (
@@ -414,7 +415,7 @@ func (p *pacer) fire(id uint64) {
 
 // paceClassFor returns the pacer class of a request made under ctx.
 func paceClassFor(ctx context.Context) paceClass {
-	if !backgroundSearch(ctx) {
+	if !shadowBackground(ctx, lane.SitePace, lane.Pace) {
 		return paceForeground
 	}
 	if grab, _ := ctx.Value(paceGrabKey{}).(bool); grab {

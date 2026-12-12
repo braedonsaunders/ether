@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/braedonsaunders/ether/internal/httpclient"
+	"github.com/braedonsaunders/ether/internal/lane"
 	"github.com/braedonsaunders/ether/internal/textclip"
 	"io"
 	"log/slog"
@@ -529,7 +530,7 @@ func call(ctx context.Context, hc *http.Client, base string, r apiRequest, auth 
 	// start a waiting Real-Debrid download, and Debridge provisions its
 	// upstream stream through the same endpoint used for link refreshes.
 	class := endpointClass(r)
-	if (class == "add" || class == "select" || r.path == "/v1/streams") && !mayTrialAdd(ctx) {
+	if (class == "add" || class == "select" || r.path == "/v1/streams") && !addAllowed(ctx, lane.SiteCallAdd, addClass(r.path)) {
 		return 0, nil, errBackgroundUndecided
 	}
 	if d, ok := ctx.Value(diagnosticKey{}).(providerDiagnostic); ok && d.log != nil && d.log.Enabled(ctx, slog.LevelDebug) {

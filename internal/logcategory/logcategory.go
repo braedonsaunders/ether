@@ -72,7 +72,7 @@ var table = []struct {
 	// Sources: indexers, Usenet, debrid, torrents and choosing a release.
 	{Sources, []string{
 		"arrdownload", "availability", "cardigann", "debrid", "indexer", "indexers",
-		"kind-resolver", "kindresolver", "newznab", "nntp", "nzb", "par2", "prowlarr",
+		"kind-resolver", "kindresolver", "lane", "newznab", "nntp", "nzb", "par2", "prowlarr",
 		"quality", "quality-sync", "release-console", "releasehealth", "releasereports",
 		"remuxdb", "resolver", "torrent", "torrents", "usenet",
 	}},

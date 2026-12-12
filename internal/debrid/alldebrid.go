@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/lane"
 )
 
 // AllDebrid API v4 / v4.1 (https://api.alldebrid.com). Bearer API key plus
@@ -240,7 +241,7 @@ func adMagnetList(data json.RawMessage) ([]adListed, error) {
 }
 
 func (p *allDebrid) Find(ctx context.Context, hash string) (string, error) {
-	if lowPriority(ctx) {
+	if !shadowed(ctx, lane.SiteADFind, lane.ListRead, lane.AddOnly, !lowPriority(ctx)) {
 		return p.list.known(p.opts.Now(), hash), nil
 	}
 	return p.list.find(ctx, p.opts.Now(), hash, p.loadList)
@@ -387,7 +388,7 @@ func (p *allDebrid) acquire(ctx context.Context, req AcquireRequest) (_ *Acquire
 		// An upload of a hash the account already holds can answer with the
 		// existing magnet's id, indistinguishable from a fresh add. Look the
 		// hash up first so another app's live magnet is reused, not removed.
-		if !mayTrialAdd(ctx) {
+		if !addAllowed(ctx, lane.SiteADAcquire, lane.AddOnly) {
 			return nil, errBackgroundUndecided
 		}
 		if id, ready, failed, err = p.findHeld(ctx, req.InfoHash); err != nil {
