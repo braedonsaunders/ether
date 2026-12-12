@@ -1525,6 +1525,12 @@ type ExtrasSource interface {
 	List(context.Context, *core.Title, string) ([]ExtraClip, error)
 }
 
+// CinemaReadiness is an optional ExtrasSource capability: it reports whether
+// a trailer can be served now, so cinema intros only queue playable clips.
+type CinemaReadiness interface {
+	CinemaReady(context.Context, core.RatingKey) bool
+}
+
 // FamiliarSource is a watch-state store that can report a viewer's
 // history with titles (state.State).
 type FamiliarSource interface {

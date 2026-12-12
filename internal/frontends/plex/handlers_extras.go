@@ -962,9 +962,7 @@ func (s *Server) cinemaTrailerKeys(ctx context.Context, pr *Request, feature fro
 	candidates = s.visibleTitles(ctx, pr.User, candidates)
 	state := s.stateFor(ctx, pr, candidates)
 	lang := s.viewerLanguage(pr)
-	availability, _ := s.extrasSource().(interface {
-		CinemaReady(context.Context, frontend.RatingKey) bool
-	})
+	availability, _ := s.extrasSource().(frontend.CinemaReadiness)
 	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
 	var out []frontend.RatingKey
