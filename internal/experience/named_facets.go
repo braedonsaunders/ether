@@ -141,8 +141,32 @@ func (s *Service) PrefetchNamedFacetIDs(ctx context.Context, viewer *core.Viewer
 			titles = append(titles, row)
 		}
 	}
-	members := s.sectionOrFilterAllowedBatch(ctx, active, titles, s.d.Visibility.SectionFor)
 	visibility := withoutSectionCheck(s.d.Visibility)
+	readParents := s.d.ParentTitles
+	if s.d.CachedGetMany != nil {
+		var parentKeys []core.RatingKey
+		for _, title := range titles {
+			if title.ShowKey != 0 {
+				parentKeys = append(parentKeys, title.ShowKey)
+			}
+		}
+		if len(parentKeys) > 0 {
+			parents, err := s.d.CachedGetMany(ctx, parentKeys)
+			if err != nil {
+				return err
+			}
+			readParents = func(context.Context, []core.RatingKey) (map[core.RatingKey]core.Title, error) {
+				return parents, nil
+			}
+			visibility.GetTitle = func(_ context.Context, key core.RatingKey) (*core.Title, error) {
+				if parent, ok := parents[key]; ok && parent.Key == key {
+					return &parent, nil
+				}
+				return nil, core.ErrNotFound
+			}
+		}
+	}
+	members := s.sectionOrFilterAllowedBatchWithParents(ctx, active, titles, s.d.Visibility.SectionFor, readParents)
 	admitted := make(map[core.RatingKey]core.Title, len(titles))
 	for _, title := range visibility.Available(ctx, active, titles) {
 		if members[title.Key] && visibility.Playable(ctx, active, &title) {
