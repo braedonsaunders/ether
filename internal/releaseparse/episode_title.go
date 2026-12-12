@@ -177,6 +177,12 @@ func extractEpisodeTitleMatcher(name string, requireEvidence bool) (func(string)
 	}, got != "" && got != "the" && got != "a" && got != "an"
 }
 
+// reAudioChannelTag is an audio codec run into its channel count, the first
+// half of a dotted layout once the name is spaced ("AAC2.0" -> "AAC2 0",
+// "DTS5.1" -> "DTS5 1"). The codec alone is listed above; with the count it
+// was read as an episode title word.
+var reAudioChannelTag = regexp.MustCompile(`^(?:AAC|AC3|EAC3|DD|DDP|DTS|DTSHD|TRUEHD|OPUS|FLAC|LPCM|PCM)[0-9]$`)
+
 // splitEpisodeTail divides what follows an episode marker into subtitle words
 // and the release metadata from the first technical word on. boundary reports
 // that such a word was found.
@@ -211,6 +217,9 @@ func splitEpisodeTail(tailWords []string) (words, rest []string, boundary bool) 
 			"BW", "FINAL", "REPACK2", "REPACK3", "PROPER2",
 			"ALL4", "IP", "ITVX", "MY5", "NORDIC", "DSNP", "AMZN", "ATVP", "NF", "HMAX", "MAX",
 			"PCOK", "HULU", "STAN", "CRAV", "APTV", "APTV+", "CR", "PMTP", "PPLUS", "SHO", "RKTN", "VIKI":
+			technical = true
+		}
+		if reAudioChannelTag.MatchString(u) {
 			technical = true
 		}
 		if technical {
@@ -366,7 +375,7 @@ func multiEpisodeName(spaced string) bool {
 // Normalize the suffix without dropping its number, so different parts
 // remain different episodes. Ordinary uses of the word "part" are kept.
 func normalizeEpisodeTitle(title string) string {
-	words := collapseEpisodeContractions(canonicalTokens(NormalizeTitle(title)))
+	words := collapseEpisodeContractions(canonicalTokens(NormalizeTitle(DropTitleCrosses(title))))
 	if len(words) == 0 {
 		return ""
 	}
@@ -387,6 +396,27 @@ func normalizeEpisodeTitle(title string) string {
 		}
 	}
 	return strings.Join(words, " ")
+}
+
+// DropTitleCrosses removes the "×" separators some titles put between words
+// ("A × Brutal × Battlefield", "Spy×Family") and the standalone "x" release
+// names write in their place ("A.x.Brutal.x.Battlefield"). Normalizing drops
+// "×" as punctuation but keeps "x" as a word, so the two spellings of one
+// title never matched. Only an "x" between two other words counts: a leading
+// or trailing "X" ("Malcolm X") is part of the title.
+func DropTitleCrosses(title string) string {
+	if !strings.ContainsAny(title, "×xX") {
+		return title
+	}
+	fields := strings.Fields(strings.ReplaceAll(title, "×", " x "))
+	out := make([]string, 0, len(fields))
+	for i, f := range fields {
+		if (f == "x" || f == "X") && i > 0 && i < len(fields)-1 {
+			continue
+		}
+		out = append(out, f)
+	}
+	return strings.Join(out, " ")
 }
 
 // EpisodeSeriesYear reads only the series portion of a TV name. A year in

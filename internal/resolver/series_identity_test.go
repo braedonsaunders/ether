@@ -259,3 +259,25 @@ func TestCombinedSeriesOnDemandTargetAndNamesakeRemembered(t *testing.T) {
 		t.Fatal("remembered standalone-season release rejected under namesake check")
 	}
 }
+
+// Hunter x Hunter (1999) and Hunter x Hunter (2011) share a name and their
+// episode numbers; the episode titles, written with "×" in the catalogue and
+// ".x." in release names, are what tell them apart.
+func TestNamesakeEpisodeTitleWithCrossSeparator(t *testing.T) {
+	id := localIdentity{core.EpisodeIdentity{OtherShows: map[string][]core.EpisodeNamesake{
+		"Hunter x Hunter": {{Year: 2011, EpisodeTitle: "A × Brutal × Battlefield", Language: "ja"}},
+	}}}
+	title := &core.Title{
+		Type: core.TypeEpisode, ShowTitle: "Hunter x Hunter", ShowYear: 1999,
+		Title: "Spider × Yorknew × Assemble", Season: 1, Episode: 51,
+	}
+	sreq := searchRequestFor(title)
+	other := parsedRel("2011", "Hunter.X.Hunter.S01E51.A.x.Brutal.x.Battlefield.AAC2.0.1080p.Bluray.x265-SiQ", 1200)
+	if reason := id.reject(other, title, sreq); reason != "release names another show's episode" {
+		t.Fatalf("2011 episode accepted for the 1999 show: %q", reason)
+	}
+	own := parsedRel("1999", "Hunter.X.Hunter.S01E51.Spider.x.Yorknew.x.Assemble.1080p.BluRay.x264-GRP", 1200)
+	if reason := id.reject(own, title, sreq); reason != "" {
+		t.Fatalf("1999 episode rejected: %q", reason)
+	}
+}
