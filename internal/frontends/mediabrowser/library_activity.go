@@ -376,6 +376,10 @@ func (i *instance) writeListedTitles(w http.ResponseWriter, r *http.Request, vie
 	i.prefetchParentArtwork(r, titles)
 	ratingFacts := i.pageRatingFacts(r, viewer, titles)
 	i.fillSeriesTitles(r, viewer, titles)
+	if latest && i.protocol == "jellyfin" {
+		i.prefetchSeriesFacts(r, viewer, titles)
+		i.prefetchGenreItems(r, viewer, titles)
+	}
 	r = i.pageEditions(r, viewer, keys)
 	i.primeTitleLibraries(r, viewer, titles)
 	items := make([]any, 0, len(titles))
