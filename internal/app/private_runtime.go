@@ -21,6 +21,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/clusterconfig"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/hoststat"
+	"github.com/braedonsaunders/ether/internal/lane"
 	"github.com/braedonsaunders/ether/internal/nodewire"
 	"github.com/braedonsaunders/ether/internal/placement"
 	"github.com/braedonsaunders/ether/internal/transcode"
@@ -400,6 +401,7 @@ func (a *App) runSpecialist(ctx context.Context) error {
 	if err := a.startCluster(ctx); err != nil {
 		return err
 	}
+	background.start(func() { lane.Run(ctx, a.log.With("component", "lane")) })
 	background.start(func() { a.runNodeControl(ctx) })
 	if a.fetcher != nil {
 		background.start(func() { a.runBudgets(ctx) })

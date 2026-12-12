@@ -6,11 +6,13 @@ import (
 	"log/slog"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/lane"
 )
 
 // releaseHealthCounter counts health checks per release (the fake NZB is
@@ -64,13 +66,18 @@ type precheckFixture struct {
 
 func newPrecheckFixture(t *testing.T, mutate func(*config.Config)) precheckFixture {
 	t.Helper()
+	return newPrecheckFixtureWith(t, mutate, &fakeIndexer{releases: variantReleases()})
+}
+
+func newPrecheckFixtureWith(t *testing.T, mutate func(*config.Config), idx core.Indexer) precheckFixture {
+	t.Helper()
 	cfg := testCfg()
 	cfg.Resolver.SameQualityAlternatives = 2
 	if mutate != nil {
 		mutate(&cfg)
 	}
 	f := precheckFixture{health: &releaseHealthCounter{}, log: &lockedLog{}}
-	f.svc = New(&fakeIndexer{releases: variantReleases()}, f.health, nil, cfg, Options{Logger: slog.New(slog.NewTextHandler(f.log, nil))})
+	f.svc = New(idx, f.health, nil, cfg, Options{Logger: slog.New(slog.NewTextHandler(f.log, nil))})
 	t.Cleanup(func() { f.svc.Close() })
 	f.req = core.ResolveRequest{Title: matrixTitle(), Client: appleTVCaps()}
 	res, err := f.svc.Resolve(context.Background(), f.req)
@@ -436,5 +443,44 @@ func TestColdDetailPrecheckWaitsForPageSearch(t *testing.T) {
 	}
 	if got := health.count(checked); got != 1 {
 		t.Fatalf("the picked play checked %s again: %d checks", checked, got)
+	}
+}
+
+// laneSpy records the lane of every NZB grab once armed.
+type laneSpy struct {
+	*fakeIndexer
+	armed atomic.Bool
+	mu    sync.Mutex
+	reads []lane.Read
+}
+
+func (s *laneSpy) FetchNZB(ctx context.Context, r core.Release) ([]byte, error) {
+	if s.armed.Load() {
+		s.mu.Lock()
+		s.reads = append(s.reads, lane.Of(ctx))
+		s.mu.Unlock()
+	}
+	return s.fakeIndexer.FetchNZB(ctx, r)
+}
+
+// A version pre-check grabs with a bare warm-up tag and no speculative
+// marker: the lane census counts it as a Play no marker vouches for.
+func TestVersionPrecheckGrabIsUnmarkedPlay(t *testing.T) {
+	spy := &laneSpy{fakeIndexer: &fakeIndexer{releases: variantReleases()}}
+	f := newPrecheckFixtureWith(t, nil, spy)
+	spy.armed.Store(true)
+	if n := f.svc.PrecheckVersions(context.Background(), f.req, f.slot.ID, core.Release{}, 1); n != 1 {
+		t.Fatalf("pre-checks started = %d", n)
+	}
+	f.waitChecked(t, f.slot.Release.ID)
+	spy.mu.Lock()
+	defer spy.mu.Unlock()
+	if len(spy.reads) == 0 {
+		t.Fatal("the pre-check grabbed no NZB")
+	}
+	for _, r := range spy.reads {
+		if r.Lane != lane.Play || r.Marked || r.Purpose != lane.PurposeWarmup {
+			t.Fatalf("pre-check grab read %+v, want an unmarked Play tagged warm-up", r)
+		}
 	}
 }
