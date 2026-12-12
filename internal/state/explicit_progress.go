@@ -88,3 +88,16 @@ func (s *State) ApplyWatchMutation(ctx context.Context, user int64, key core.Rat
 	}
 	return s.Progress(frontend.WithTimelineStatus(ctx, m.ReportedState), user, key, m.Offset, m.Duration, "explicit-"+m.Kind)
 }
+
+// ObservePlayback publishes a live report without writing resume or history.
+func (s *State) ObservePlayback(ctx context.Context, user int64, key core.RatingKey, offset, duration time.Duration, status string) {
+	if duration <= 0 || (key.Kind() != core.KindMovie && key.Kind() != core.KindEpisode) {
+		return
+	}
+	switch status {
+	case "playing", "buffering", "paused", "stopped":
+		offset = min(max(offset, 0), duration)
+		s.emit(Event{Kind: EventPlayback, UserID: user, Key: key, Offset: offset, Duration: duration,
+			Fraction: float64(offset) / float64(duration), State: status, At: s.now().UTC(), Origin: originFrom(ctx)})
+	}
+}

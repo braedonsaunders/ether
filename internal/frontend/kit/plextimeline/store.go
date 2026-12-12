@@ -54,6 +54,7 @@ type timelinePlay struct {
 	key                          frontend.RatingKey
 	queue                        string
 	position                     time.Duration
+	duration                     time.Duration
 	progressed, complete, closed bool
 	at                           time.Time
 }
@@ -166,6 +167,9 @@ func (s Writer) StoreTimeline(ctx context.Context, user int64, key frontend.Rati
 	previous := play.position
 	now := s.Now()
 	play.at = now
+	if duration > 0 {
+		play.duration = duration
+	}
 	mode := ""
 	eligible := core.ResumeEligible(offset, duration, time.Duration(resumeAfterSeconds.Load())*time.Second, true)
 	if duration > 0 {
@@ -223,6 +227,11 @@ func (s Writer) StoreTimeline(ctx context.Context, user int64, key frontend.Rati
 		delete(s.Store.plays, oldest)
 	}
 	s.Store.mu.Unlock()
+	if mode == "" {
+		if observer, ok := s.State.(frontend.PlaybackObserver); ok {
+			observer.ObservePlayback(ctx, user, key, offset, play.duration, status)
+		}
+	}
 	if mode != "" {
 		err = s.apply(ctx, user, key, offset, duration, mode, status)
 		out.Changed = err == nil

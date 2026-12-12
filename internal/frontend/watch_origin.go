@@ -131,6 +131,11 @@ type WatchMutationWriter interface {
 	ApplyWatchMutation(context.Context, int64, RatingKey, WatchMutation) error
 }
 
+// PlaybackObserver receives live reports that did not change saved watch state.
+type PlaybackObserver interface {
+	ObservePlayback(context.Context, int64, RatingKey, time.Duration, time.Duration, string)
+}
+
 // OfflineProgress is a sessionless playback observation. The caller supplies
 // the request receive time so the device's clock cannot advance server state.
 type OfflineProgress struct {

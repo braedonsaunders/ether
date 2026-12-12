@@ -125,6 +125,7 @@ type EventKind string
 
 const (
 	EventProgress   EventKind = "progress"   // a timeline update (incl. start/stop)
+	EventPlayback   EventKind = "playback"   // a live report without a watch-state change
 	EventCompleted  EventKind = "completed"  // crossed the watched threshold
 	EventScrobble   EventKind = "scrobble"   // explicitly marked watched
 	EventUnscrobble EventKind = "unscrobble" // explicitly marked unwatched
@@ -145,7 +146,7 @@ type Event struct {
 	Duration  time.Duration
 	Fraction  float64
 	Rating    float64 // EventRated only
-	State     string  // raw timeline state for EventProgress: playing, paused, stopped
+	State     string  // raw timeline state for playback reports: playing, paused, stopped
 	Completed bool
 	At        time.Time
 	Imported  bool // reviewed history import; never an active playback timeline
@@ -500,7 +501,7 @@ func newSubscription() *subscription {
 // that may be shed under subscriber backpressure without losing completions,
 // stops, account syncs, imports, or durable state mutations.
 func isDisposableProgress(ev Event) bool {
-	return ev.Kind == EventProgress && !ev.Completed && !ev.Account && !ev.Imported && ev.State != "stopped"
+	return (ev.Kind == EventProgress || ev.Kind == EventPlayback) && !ev.Completed && !ev.Account && !ev.Imported && ev.State != "stopped"
 }
 
 func (sub *subscription) evictOldestDisposableLocked(onlyNoisy bool) bool {
