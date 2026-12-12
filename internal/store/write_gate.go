@@ -162,8 +162,14 @@ const backgroundWriters = 2
 // Foreground writers do not call it. On PostgreSQL and in-memory databases
 // it admits at once.
 func BackgroundWrite(ctx context.Context, db *sql.DB) (release func(), err error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	g := gateOfDB(ctx, db)
 	if g == nil || g.bg == nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		return func() {}, nil
 	}
 	if err := g.admitBackground(ctx); err != nil {
@@ -174,6 +180,9 @@ func BackgroundWrite(ctx context.Context, db *sql.DB) (release func(), err error
 }
 
 func (g *writeGate) admitBackground(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	select {
 	case g.bg <- struct{}{}:
 		return nil
