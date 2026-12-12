@@ -48,19 +48,41 @@ func foldSearchText(text string) string {
 }
 
 func sqliteIndexFTS(ctx context.Context, tx *sql.Tx, seq int64, ref core.ItemRef, libraryID core.LibraryID, title, fieldsText, peopleText string) error {
-	if _, err := tx.ExecContext(ctx, `DELETE FROM plugin_item_fts WHERE rowid = ?`, seq); err != nil {
-		return err
-	}
-	title = strings.TrimSpace(title)
-	fieldsText = strings.TrimSpace(fieldsText)
-	peopleText = strings.TrimSpace(peopleText)
-	if title != "" || fieldsText != "" || peopleText != "" {
-		if err := sqliteInsertFTS(ctx, tx, seq, ref, libraryID, title, fieldsText, peopleText); err != nil {
+	return sqliteIndexDocuments(ctx, tx, []reindexFTSWrite{{
+		seq: seq, itemRef: string(ref), libraryID: libraryID, title: title, fields: fieldsText, people: peopleText,
+	}})
+}
+
+// Collection inserts using json_each open a statement savepoint, making
+// FTS5 flush pending terms. Finish the chunk's search documents first so
+// those inserts flush once per chunk instead of once per item. Both passes
+// stay in the same transaction and each item occurs once in the chunk.
+func sqliteIndexDocuments(ctx context.Context, tx *sql.Tx, docs []reindexFTSWrite) error {
+	for i := range docs {
+		d := &docs[i]
+		if _, err := tx.ExecContext(ctx, `DELETE FROM plugin_item_fts WHERE rowid = ?`, d.seq); err != nil {
 			return err
 		}
-		return refreshSQLiteCollectionPostings(ctx, tx, ref, title+" "+fieldsText+" "+peopleText, true)
+		d.title = strings.TrimSpace(d.title)
+		d.fields = strings.TrimSpace(d.fields)
+		d.people = strings.TrimSpace(d.people)
+		if d.title != "" || d.fields != "" || d.people != "" {
+			if err := sqliteInsertFTS(ctx, tx, d.seq, core.ItemRef(d.itemRef), d.libraryID, d.title, d.fields, d.people); err != nil {
+				return err
+			}
+		}
 	}
-	return refreshSQLiteCollectionTerms(ctx, tx, ref)
+	for _, d := range docs {
+		ref := core.ItemRef(d.itemRef)
+		if d.title != "" || d.fields != "" || d.people != "" {
+			if err := refreshSQLiteCollectionPostings(ctx, tx, ref, d.title+" "+d.fields+" "+d.people, true); err != nil {
+				return err
+			}
+		} else if err := refreshSQLiteCollectionTerms(ctx, tx, ref); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func sqliteInsertFTS(ctx context.Context, tx *sql.Tx, seq int64, ref core.ItemRef, libraryID core.LibraryID, title, fieldsText, peopleText string) error {

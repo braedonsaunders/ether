@@ -436,3 +436,72 @@ func TestSearchIndexRebuildIsResumableAcrossChunks(t *testing.T) {
 		}
 	}
 }
+
+func TestSQLiteReindexCollectionPostings(t *testing.T) {
+	ctx := t.Context()
+	s, db := openTestService(t, Options{IsLeader: func() bool { return false }})
+	if store.DialectOf(db) != store.SQLite {
+		t.Skip("SQLite FTS5")
+	}
+	decl := restoreTestDecl()
+	const plugin = "reindex.books"
+	if _, err := s.UpsertKind(ctx, plugin, 91, decl, false); err != nil {
+		t.Fatal(err)
+	}
+	items := []core.KindItem{
+		{ID: "a", Level: "book", Title: "Obsolete", Playable: true},
+		{ID: "b", Level: "book", Title: "Obsolete", Playable: true},
+		{ID: "c", Level: "book", Title: "Unpicked", Playable: true},
+	}
+	if _, err := s.UpsertItems(ctx, plugin, "book", items); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	a, b := core.NewItemRef(plugin, "book", "a"), core.NewItemRef(plugin, "book", "b")
+	if err := s.ReplaceCollectionItemsTx(ctx, tx, 41, []core.ItemRef{a, b}); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	exec := func(q string) {
+		t.Helper()
+		if _, err := db.ExecContext(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(q string, want int) {
+		t.Helper()
+		var got int
+		if err := db.QueryRowContext(ctx, q).Scan(&got); err != nil || got != want {
+			t.Fatalf("%s: got %d, want %d: %v", q, got, want, err)
+		}
+	}
+
+	// Simulate stale documents, including one that must disappear and a
+	// non-member. A failure writing postings must roll back the entire chunk.
+	exec("UPDATE plugin_items SET title=CASE WHEN external_id='b' THEN ' ' ELSE '  Harbor  ' END")
+	exec(`CREATE TRIGGER fail_posting BEFORE INSERT ON plugin_collection_terms
+		BEGIN SELECT RAISE(ABORT, 'posting failure'); END`)
+	reindex := func() error {
+		_, _, _, _, err := s.reindexKindOneChunkLocked(ctx, false, true, plugin, "book", 91, decl, "")
+		return err
+	}
+	if err := reindex(); err == nil || !strings.Contains(err.Error(), "posting failure") {
+		t.Fatalf("failed posting: %v", err)
+	}
+	check("SELECT count(*) FROM plugin_item_fts WHERE title='Obsolete'", 2)
+	check("SELECT count(*) FROM plugin_collection_terms WHERE term='=obsolete'", 2)
+	exec("DROP TRIGGER fail_posting")
+	if err := reindex(); err != nil {
+		t.Fatal(err)
+	}
+	check("SELECT count(*) FROM plugin_item_fts", 2)
+	check("SELECT count(*) FROM plugin_item_fts WHERE title='Harbor'", 2)
+	check("SELECT count(*) FROM plugin_collection_terms WHERE term='=obsolete'", 0)
+	check("SELECT count(*) FROM plugin_collection_terms WHERE term='=harbor'", 1)
+}

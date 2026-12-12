@@ -1324,21 +1324,8 @@ LIMIT ?`
 	}
 	defer tx.Rollback()
 
-	for _, fw := range ftsWrites {
-		if isPG {
-			if _, err := tx.ExecContext(ctx, `
-UPDATE plugin_items
-SET search_tsv = setweight(to_tsvector('simple', ?), 'A') || setweight(to_tsvector('simple', ?), 'B') || setweight(to_tsvector('simple', ?), 'C')
-WHERE item_ref = ?
-  AND search_tsv IS DISTINCT FROM (setweight(to_tsvector('simple', ?), 'A') || setweight(to_tsvector('simple', ?), 'B') || setweight(to_tsvector('simple', ?), 'C'))`,
-				fw.title, fw.fields, fw.people, fw.itemRef, fw.title, fw.fields, fw.people); err != nil {
-				return cursor, false, false, err
-			}
-		} else {
-			if err := sqliteIndexFTS(ctx, tx, fw.seq, core.ItemRef(fw.itemRef), fw.libraryID, fw.title, fw.fields, fw.people); err != nil {
-				return cursor, false, false, err
-			}
-		}
+	if err := writeReindexFTS(ctx, tx, isPG, ftsWrites); err != nil {
+		return cursor, false, false, err
 	}
 	if err := s.commitCatalogueWrite(ctx, tx); err != nil {
 		return cursor, false, false, err
@@ -1879,6 +1866,23 @@ type reindexFTSWrite struct {
 	people    string
 }
 
+func writeReindexFTS(ctx context.Context, tx *sql.Tx, isPG bool, ftsWrites []reindexFTSWrite) error {
+	if isPG {
+		for _, fw := range ftsWrites {
+			if _, err := tx.ExecContext(ctx, `
+UPDATE plugin_items
+SET search_tsv = setweight(to_tsvector('simple', ?), 'A') || setweight(to_tsvector('simple', ?), 'B') || setweight(to_tsvector('simple', ?), 'C')
+WHERE item_ref = ?
+  AND search_tsv IS DISTINCT FROM (setweight(to_tsvector('simple', ?), 'A') || setweight(to_tsvector('simple', ?), 'B') || setweight(to_tsvector('simple', ?), 'C'))`,
+				fw.title, fw.fields, fw.people, fw.itemRef, fw.title, fw.fields, fw.people); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	return sqliteIndexDocuments(ctx, tx, ftsWrites)
+}
+
 func (s *Service) reindexKindOneChunkLocked(ctx context.Context, isPG, hasFieldTally bool, pluginID, kindKey string, fallbackLibID core.LibraryID, decl plugins.MediaKindMeta, cursor string) (int, string, bool, bool, error) {
 	// Read items, existing indexed fields, and existing FTS rows outside a write
 	// transaction so the SQLite write gate is never held during reads, JSON
@@ -2111,21 +2115,8 @@ LIMIT ?`, pluginID, kindKey, cursor, upsertChunkSize)
 			return 0, cursor, false, false, err
 		}
 	}
-	for _, fw := range ftsWrites {
-		if isPG {
-			if _, err := tx.ExecContext(ctx, `
-UPDATE plugin_items
-SET search_tsv = setweight(to_tsvector('simple', ?), 'A') || setweight(to_tsvector('simple', ?), 'B') || setweight(to_tsvector('simple', ?), 'C')
-WHERE item_ref = ?
-  AND search_tsv IS DISTINCT FROM (setweight(to_tsvector('simple', ?), 'A') || setweight(to_tsvector('simple', ?), 'B') || setweight(to_tsvector('simple', ?), 'C'))`,
-				fw.title, fw.fields, fw.people, fw.itemRef, fw.title, fw.fields, fw.people); err != nil {
-				return 0, cursor, false, false, err
-			}
-		} else {
-			if err := sqliteIndexFTS(ctx, tx, fw.seq, core.ItemRef(fw.itemRef), fw.libraryID, fw.title, fw.fields, fw.people); err != nil {
-				return 0, cursor, false, false, err
-			}
-		}
+	if err := writeReindexFTS(ctx, tx, isPG, ftsWrites); err != nil {
+		return 0, cursor, false, false, err
 	}
 	if err := presence.finish(ctx, tx, presenceRefs); err != nil {
 		return 0, cursor, false, false, err
