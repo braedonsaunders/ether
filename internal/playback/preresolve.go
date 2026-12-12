@@ -64,7 +64,8 @@ type warmEntry struct {
 	profileKey    string // profileKey of profileObj
 	profileObj    core.QualityProfile
 	caps          core.ClientCaps
-	done          chan struct{}
+	done          chan struct{} // probe and resolution are published
+	finished      chan struct{} // the warm worker has exited, including optional I/O
 	ready         sync.Once
 	foreground    chan context.Context
 	started       time.Time
@@ -938,7 +939,7 @@ func (m *Manager) prewarm(requestCtx context.Context, user *core.User, key core.
 		fg = make(chan context.Context, 1)
 		promoted = make(chan struct{})
 	}
-	e := &warmEntry{nextEpisode: previous != 0, offset: opts.StartOffset, profileKey: profileKey(profileObj), profileObj: profileObj, caps: caps, done: make(chan struct{}), opened: make(chan struct{}), sourced: make(chan struct{}), foreground: fg, playProbe: playProbe, promoted: promoted, started: now, expires: now.Add(preResolveTTL)}
+	e := &warmEntry{nextEpisode: previous != 0, offset: opts.StartOffset, profileKey: profileKey(profileObj), profileObj: profileObj, caps: caps, done: make(chan struct{}), finished: make(chan struct{}), opened: make(chan struct{}), sourced: make(chan struct{}), foreground: fg, playProbe: playProbe, promoted: promoted, started: now, expires: now.Add(preResolveTTL)}
 	wallStarted := time.Now()
 	e.extrasOwner, e.extrasCancel = context.WithCancel(core.WithWarmExtras(core.WithUnattendedSearch(m.ctx)))
 	e.extrasUntil = wallStarted.Add(timeout)
@@ -951,6 +952,7 @@ func (m *Manager) prewarm(requestCtx context.Context, user *core.User, key core.
 	m.mu.Unlock()
 	go func() {
 		defer m.wg.Done()
+		defer close(e.finished)
 		defer func() {
 			m.mu.Lock()
 			if e.res == nil && m.warm[id] == e {
