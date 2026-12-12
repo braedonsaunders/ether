@@ -820,7 +820,12 @@ func (m *Manager) selectInitial(ctx context.Context, s *session, profile core.Qu
 		if s.caps.BroadcastReadyRelease != "" && cached == nil {
 			cached = m.persistedProbe(ctx, s.ident.userID, s.ident.key, res.Release.ID, res.NZB)
 		}
-		if s.exact && slotAudioFallback == "" && !res.MatchesVersion(s.prefer) {
+		if slotAudioFallback != "" {
+			copy := *res
+			copy.AudioFallbackVersion = s.prefer
+			res = &copy
+		}
+		if s.exact && !res.AcceptsVersion(s.prefer) {
 			return nil, fmt.Errorf("%w: %w", core.ErrNotAvailable, core.ErrSourceChanged)
 		}
 		s.setAlternateMeta(res.VersionSelector, res.QualityFallback)

@@ -229,6 +229,7 @@ func (b *Broker) SwitchVersion(ctx context.Context, a frontend.SessionAccess, se
 			}
 		}
 		if exact && chosen != nil && chosen.Availability == core.VersionUnavailable && chosen.Release.Protocol != core.ProtocolTorrent &&
+			core.VersionSlotLanguage(targetSelector) == "" &&
 			(chosen.Release.ID == targetSelector || chosen.ID == targetSelector) {
 			err = &core.PickedVersionError{}
 		} else {
@@ -255,7 +256,7 @@ func (b *Broker) SwitchVersion(ctx context.Context, a frontend.SessionAccess, se
 	if ps == nil {
 		return frontend.PlayPlan{}, core.ErrVersionUnavailable
 	}
-	if exact && !ps.Resolution.MatchesVersion(targetSelector) {
+	if exact && !ps.Resolution.AcceptsVersion(targetSelector) {
 		if !existed || previous == nil || previous.ID != ps.ID {
 			if ps.ID != s.playID {
 				b.deps.Playback.Stop(ps.ID)
@@ -312,6 +313,11 @@ func (b *Broker) SwitchVersion(ctx context.Context, a frontend.SessionAccess, se
 		planReq.Intent.AudioSet = false
 		if !applyLanguageSlotAudio(&planReq.Intent, ps.Info, fulfilled, chosenID, selector, targetSelector) {
 			planReq.Intent.AudioSet = carried
+			if fallback := ps.AudioFallback; fallback != nil && fallback.Audio >= 0 && ps.Resolution != nil &&
+				ps.Resolution.AudioFallbackVersion == targetSelector {
+				planReq.Intent.Options.AudioStream = fallback.Audio
+				planReq.Intent.AudioSet = true
+			}
 		}
 	}
 	if b.deps.SelectScopedTracks != nil || b.deps.SelectTracks != nil {

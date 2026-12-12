@@ -1176,7 +1176,7 @@ func (b *Broker) plan(ctx context.Context, req frontend.PlanRequest, play bool) 
 		return frontend.PlayPlan{}, core.ErrNotAvailable
 	}
 	if core.PrerollPreparation(ctx) {
-		if req.Intent.ExactVersion && !ps.Resolution.MatchesVersion(release) {
+		if req.Intent.ExactVersion && !ps.Resolution.AcceptsVersion(release) {
 			return frontend.PlayPlan{}, core.ErrVersionUnavailable
 		}
 		if req.Intent.ViewerPlay {
@@ -1210,7 +1210,7 @@ func (b *Broker) plan(ctx context.Context, req frontend.PlanRequest, play bool) 
 			planErr = fmt.Errorf("release %s: %w", ps.Resolution.Release.ID, planErr)
 		}
 	}()
-	if req.Intent.ExactVersion && !ps.Resolution.MatchesVersion(release) {
+	if req.Intent.ExactVersion && !ps.Resolution.AcceptsVersion(release) {
 		if !existed || previous == nil || previous.ID != ps.ID {
 			b.deps.Playback.Stop(ps.ID)
 		}

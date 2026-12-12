@@ -516,6 +516,8 @@ type Resolution struct {
 	ProfileIdentity     string              `json:"-"`
 	// VersionSelector is the configured slot that this concrete release fulfilled.
 	VersionSelector string `json:"versionSelector,omitempty"`
+	// AudioFallbackVersion is the cold language slot admitted with an Auto release.
+	AudioFallbackVersion string `json:"-"`
 	// HealthVerified means the complete volume sample passed, rather than an
 	// optimistic start or an inconclusive health check.
 	HealthVerified  bool      `json:"healthVerified,omitempty"`
@@ -551,6 +553,11 @@ type Resolution struct {
 // MatchesVersion compares concrete picks and resolver-validated logical slots.
 func (r *Resolution) MatchesVersion(id string) bool {
 	return r != nil && (r.Release.ID == id || id != "" && r.VersionSelector == id)
+}
+
+// AcceptsVersion also recognizes a cold language slot admitted through Auto.
+func (r *Resolution) AcceptsVersion(id string) bool {
+	return r.MatchesVersion(id) || r != nil && id != "" && r.AudioFallbackVersion == id
 }
 
 // Media scopes a client quality rule to the films or the episodes it

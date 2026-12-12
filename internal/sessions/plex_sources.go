@@ -133,7 +133,7 @@ func (s PartSources) Prepare(ctx context.Context, viewer *core.User, key core.Ra
 }
 
 func (s PartSources) bindExactSource(ctx context.Context, ps *core.PlaySession, release string) (*core.PlaySession, error) {
-	if ps == nil || !ps.Resolution.MatchesVersion(release) {
+	if ps == nil || !ps.Resolution.AcceptsVersion(release) {
 		return nil, core.ErrVersionUnavailable
 	}
 	if binder, ok := s.Playback.(core.SourceBinder); ok {
@@ -171,7 +171,7 @@ func (s PartSources) Part(viewer int64, client string, key core.RatingKey, relea
 	result := PartSource{Session: ps, Matches: ok, AnonymousContinuation: anonymous}
 	if ok && ps != nil {
 		result.PreviousID = ps.ID
-		if release != "" && release != core.KindAutoVersionID && (ps.Resolution == nil || !ps.Resolution.MatchesVersion(release)) {
+		if release != "" && release != core.KindAutoVersionID && !ps.Resolution.AcceptsVersion(release) {
 			result.Matches = false
 		}
 	}
