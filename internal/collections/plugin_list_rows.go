@@ -146,12 +146,12 @@ func (s *Service) readPluginList(parent context.Context, sig string, sp core.Col
 	ctx, cancel := context.WithTimeout(parent, 2*time.Minute)
 	defer cancel()
 	res, err := s.evaluate(ctx, sp, evalOptions{seed: sig, persist: true})
-	keys := res.keys
-	if len(keys) > listRowLimit {
-		keys = keys[:listRowLimit]
-	}
-	if err == nil && len(keys) > 0 {
-		s.promoteMembers(ctx, keys)
+	var keys []core.RatingKey
+	if err == nil {
+		keys = res.keys[:min(len(res.keys), listRowLimit)]
+		if len(keys) > 0 {
+			s.promoteMembers(ctx, keys)
+		}
 	}
 	c := s.listRowCache()
 	c.mu.Lock()
