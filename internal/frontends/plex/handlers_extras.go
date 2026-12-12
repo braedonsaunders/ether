@@ -646,8 +646,12 @@ func (s *Server) extraStart(w http.ResponseWriter, r *http.Request, pr *Request,
 	}
 	sess, err := s.extraSessionFor(ctx, pr, &p, e)
 	if err != nil {
-		// Shared fill failures are logged by the extras service.
-		w.WriteHeader(http.StatusNotFound)
+		if e.Source == prerollSource || errors.Is(err, frontend.ErrUnauthorized) {
+			s.writeErr(w, r, err)
+		} else {
+			// Shared fill failures are logged by the extras service.
+			w.WriteHeader(http.StatusNotFound)
+		}
 		return
 	}
 	dec := sess.decision
@@ -786,17 +790,17 @@ func (s *Server) handleExtraPart(w http.ResponseWriter, r *http.Request) bool {
 	ctx := r.Context()
 	pr := FromContext(ctx)
 	if !s.extrasEnabled() || pr.User == nil {
-		w.WriteHeader(http.StatusNotFound)
+		writeHTTPError(w, http.StatusNotFound)
 		return true
 	}
 	e, ok := s.extrasLookup(key)
 	if !ok {
-		w.WriteHeader(http.StatusNotFound)
+		writeHTTPError(w, http.StatusNotFound)
 		return true
 	}
 	parent, err := s.catalog().Get(ctx, e.ParentKey)
 	if err != nil || !s.visibleOrWatchlistTitle(ctx, pr, parent) {
-		w.WriteHeader(http.StatusNotFound)
+		writeHTTPError(w, http.StatusNotFound)
 		return true
 	}
 	if policy, ok := s.policy().(frontend.PlaybackAccessPolicy); ok && !policy.CanPlay(pr.User, pr.Remote, s.now()) {
@@ -840,12 +844,11 @@ func (s *Server) handleExtraPart(w http.ResponseWriter, r *http.Request) bool {
 		}
 		return true
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, resolved.URL, nil)
+	req, err := http.NewRequestWithContext(ctx, r.Method, resolved.URL, nil)
 	if err != nil {
 		w.WriteHeader(http.StatusNotFound)
 		return true
 	}
-	req.Method = r.Method
 	for k, v := range resolved.Headers {
 		req.Header.Set(k, v)
 	}
@@ -863,16 +866,15 @@ func (s *Server) handleExtraPart(w http.ResponseWriter, r *http.Request) bool {
 		return true
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent &&
-		(resp.StatusCode != http.StatusRequestedRangeNotSatisfiable || req.Header.Get("Range") == "") {
-		w.WriteHeader(http.StatusNotFound)
-		return true
-	}
-	if resp.StatusCode == http.StatusRequestedRangeNotSatisfiable {
+	if resp.StatusCode == http.StatusRequestedRangeNotSatisfiable && req.Header.Get("Range") != "" {
 		if value := resp.Header.Get("Content-Range"); value != "" {
 			w.Header().Set("Content-Range", value)
 		}
 		w.WriteHeader(resp.StatusCode)
+		return true
+	}
+	if (resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent) || resp.ContentLength == 0 {
+		w.WriteHeader(http.StatusNotFound)
 		return true
 	}
 	for _, h := range []string{"Content-Type", "Content-Length", "Content-Range", "Accept-Ranges", "ETag", "Last-Modified"} {

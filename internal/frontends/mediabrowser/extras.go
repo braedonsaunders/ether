@@ -444,7 +444,14 @@ func (i *instance) serveExtra(w http.ResponseWriter, r *http.Request, viewer *fr
 		return
 	}
 	defer response.Body.Close()
-	if response.StatusCode != http.StatusOK && response.StatusCode != http.StatusPartialContent {
+	if response.StatusCode == http.StatusRequestedRangeNotSatisfiable && upstream.Header.Get("Range") != "" {
+		if value := response.Header.Get("Content-Range"); value != "" {
+			w.Header().Set("Content-Range", value)
+		}
+		w.WriteHeader(response.StatusCode)
+		return
+	}
+	if (response.StatusCode != http.StatusOK && response.StatusCode != http.StatusPartialContent) || response.ContentLength == 0 {
 		w.WriteHeader(http.StatusNotFound)
 		return
 	}

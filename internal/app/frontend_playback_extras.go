@@ -218,6 +218,7 @@ func (s cinemaSurface) Trailers(ctx context.Context, viewer *core.Viewer, device
 	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
 	candidates := make([]experience.CinemaCandidate, 0, len(titles))
+	streams := extraSurface{extras: s.extras}
 	lookups := 0
 	for _, title := range titles {
 		if lookups >= 12 || len(candidates) >= limit || ctx.Err() != nil {
@@ -235,7 +236,7 @@ func (s cinemaSurface) Trailers(ctx context.Context, viewer *core.Viewer, device
 			if clip.ClientOnly || clip.ParentKey == feature || (clip.Kind != "trailer" && clip.Kind != "teaser") {
 				continue
 			}
-			if (extraSurface{extras: s.extras}).CinemaReady(ctx, clip.Key) {
+			if streams.CinemaReady(ctx, clip.Key) {
 				candidates = append(candidates, experience.CinemaCandidate{Title: item.Title, Extras: []frontend.Extra{clip}})
 				break
 			}
@@ -412,7 +413,7 @@ func (s subtitleSurface) DownloadForPlayback(ctx context.Context, access fronten
 
 func extraCacheBypass(err error) bool {
 	return errors.Is(err, extras.ErrCacheUnsupported) || errors.Is(err, extras.ErrCacheDisabled) ||
-		errors.Is(err, extras.ErrCacheTooLarge)
+		errors.Is(err, extras.ErrCacheTooLarge) || errors.Is(err, extras.ErrCachePreparing)
 }
 
 func (s extraSurface) OpenCachedExtra(ctx context.Context, key core.RatingKey) (*os.File, string, error) {
