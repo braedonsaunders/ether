@@ -1013,6 +1013,7 @@ function MeScreen() {
 
 export default function App() {
   const location = useLocation();
+  const portal = /^\/me(?:\/(?:apps|account|help))?$/.test(location.pathname);
   const [ready, setReady] = useState(false);
   const [bootVersion, setBootVersion] = useState<string | null>(null);
   // Decided at page open from the last known server value, so the splash's
@@ -1048,10 +1049,8 @@ export default function App() {
         <DocumentTitleProvider>
           <ThemeProvider {...theme}>
             <UiLinkProvider link={RouterAnchor}>
-              <Chrome>
-                {location.pathname === "/me" ? <MeScreen /> : <Gate onReady={onReady} />}
-              </Chrome>
-              {location.pathname !== "/me" && animation ? <BrandSplash ready={ready} /> : null}
+              <Chrome>{portal ? <MeScreen /> : <Gate onReady={onReady} />}</Chrome>
+              {!portal && animation ? <BrandSplash ready={ready} /> : null}
               <UpdateReady bootVersion={bootVersion} />
               <Toaster richColors closeButton position="bottom-right" />
             </UiLinkProvider>

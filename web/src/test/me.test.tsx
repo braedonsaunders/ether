@@ -1,8 +1,17 @@
 import { fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
+import { MemoryRouter } from "react-router-dom";
 import Me from "../pages/me/Me";
 
 afterEach(() => sessionStorage.clear());
+
+function renderPortal(path = "/me") {
+  return render(
+    <MemoryRouter initialEntries={[path]}>
+      <Me />
+    </MemoryRouter>,
+  );
+}
 
 function portalFetch(extra?: (url: string, init?: RequestInit) => Response | undefined) {
   return vi.fn(async (url: string, init?: RequestInit) => {
@@ -29,7 +38,7 @@ async function choosePassword() {
 
 it("shows a sign-in toggle and asks for a password only for that method", async () => {
   vi.stubGlobal("fetch", portalFetch());
-  render(<Me />);
+  renderPortal();
   expect(await screen.findByRole("radio", { name: "Sign in with Plex" })).toBeChecked();
   expect(screen.queryByLabelText("Username")).not.toBeInTheDocument();
   await choosePassword();
@@ -49,7 +58,7 @@ it("offers only the sign-in methods this server configured", async () => {
     return new Response(JSON.stringify({}));
   });
   vi.stubGlobal("fetch", fetchMock);
-  render(<Me />);
+  renderPortal();
   expect(await screen.findByRole("button", { name: "Sign in with Plex" })).toBeInTheDocument();
   expect(screen.queryByRole("radio")).not.toBeInTheDocument();
   expect(screen.queryByLabelText("Username")).not.toBeInTheDocument();
@@ -65,7 +74,7 @@ it("keeps owner-only Plex sign-in out of the viewer portal", async () => {
         );
     }),
   );
-  render(<Me />);
+  renderPortal();
   expect(await screen.findByLabelText("Username")).toBeInTheDocument();
   expect(screen.queryByText("Sign in with Plex")).not.toBeInTheDocument();
 });
@@ -79,7 +88,7 @@ it("uses a separate portal credential to approve a device", async () => {
     return undefined;
   });
   vi.stubGlobal("fetch", fetchMock);
-  render(<Me />);
+  renderPortal();
   await choosePassword();
   fireEvent.change(screen.getByLabelText("Username"), { target: { value: "alice" } });
   fireEvent.change(screen.getByLabelText("Password"), { target: { value: "secret" } });
@@ -97,6 +106,7 @@ it("uses a separate portal credential to approve a device", async () => {
   expect(screen.queryByText("Favorites in Plex")).not.toBeInTheDocument();
   expect(screen.queryByText("Not interested")).not.toBeInTheDocument();
   expect(screen.queryByText("Browser push")).not.toBeInTheDocument();
+  fireEvent.click(screen.getByRole("tab", { name: "Account" }));
   expect(screen.getByRole("heading", { name: "Sign-in methods" })).toBeInTheDocument();
   expect(screen.getByRole("heading", { name: "Devices" })).toBeInTheDocument();
 });
@@ -135,11 +145,13 @@ it("renders Connect apps and Sign-in methods for a Plex-signed-in viewer and cre
     return undefined;
   });
   vi.stubGlobal("fetch", fetchMock);
-  render(<Me />);
+  renderPortal();
   expect(await screen.findByRole("heading", { name: "Connect apps" })).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("tab", { name: "Account" }));
   expect(screen.getByRole("heading", { name: "Sign-in methods" })).toBeInTheDocument();
   expect(screen.getByRole("heading", { name: "Password" })).toBeInTheDocument();
   expect(screen.getByRole("heading", { name: "Devices" })).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("tab", { name: "TV & apps" }));
   const buttons = await screen.findAllByRole("button", { name: "Create connection" });
   fireEvent.click(buttons[0]!);
   expect(await screen.findByDisplayValue("https://ether.example/jellyfin")).toBeInTheDocument();
@@ -158,14 +170,16 @@ it("keeps the portal usable when contact info and recent plays are malformed", a
       return undefined;
     }),
   );
-  render(<Me />);
+  renderPortal("/me/account");
   expect(
     await screen.findByText("The request could not be completed. Try again."),
   ).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("tab", { name: "Help" }));
   fireEvent.click(screen.getByRole("button", { name: "Report a problem" }));
   expect(await screen.findByText("Couldn't load your recent plays.")).toBeInTheDocument();
   fireEvent.click(screen.getByRole("button", { name: "Close" }));
-  expect(screen.getByRole("heading", { name: "Connect apps" })).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("tab", { name: "TV & apps" }));
+  expect(await screen.findByRole("heading", { name: "Connect apps" })).toBeInTheDocument();
 });
 
 it("explains a code that was already used", async () => {
@@ -181,7 +195,7 @@ it("explains a code that was already used", async () => {
       return undefined;
     }),
   );
-  render(<Me />);
+  renderPortal();
   fireEvent.change(await screen.findByLabelText("Enter the code shown on your TV"), {
     target: { value: "ABCDEF" },
   });
@@ -208,7 +222,7 @@ it("explains an expired code and lets the viewer approve another device", async 
       return undefined;
     }),
   );
-  render(<Me />);
+  renderPortal();
   fireEvent.change(await screen.findByLabelText("Enter the code shown on your TV"), {
     target: { value: "ABCDEF" },
   });
@@ -241,7 +255,7 @@ it("keeps invite onboarding ahead of TV approval across a reload", async () => {
     );
   });
   vi.stubGlobal("fetch", fetchMock);
-  const first = render(<Me />);
+  const first = renderPortal();
   expect(window.location.hash).toBe("");
   expect(
     await screen.findByText(
@@ -258,7 +272,7 @@ it("keeps invite onboarding ahead of TV approval across a reload", async () => {
   expect(sessionStorage.getItem("ether.viewerPortal")).toBe("viewer-grant");
   expect(screen.queryByLabelText("Enter the code shown on your TV")).not.toBeInTheDocument();
   first.unmount();
-  render(<Me />);
+  renderPortal();
   expect(screen.queryByLabelText("Enter the code shown on your TV")).not.toBeInTheDocument();
   expect(await screen.findByLabelText("Username")).toHaveValue("samrivera");
   fireEvent.change(screen.getByLabelText("New password"), {
