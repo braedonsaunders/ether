@@ -814,6 +814,9 @@ func (s *Server) handleExtraPart(w http.ResponseWriter, r *http.Request) bool {
 	})
 	defer finish()
 	ctx = r.Context()
+	if streams, ok := s.extrasSource().(frontend.TrailerStreams); ok && streams.ServeTrailer(w, r, key, "", nil) {
+		return true
+	}
 	if streams, ok := s.extrasSource().(frontend.ProgressiveExtraStreams); ok && streams.CanStreamExtra(e) {
 		err := rangefile.ServeExtra(w, r, streams, key, "")
 		if err == nil {

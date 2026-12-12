@@ -92,55 +92,44 @@ func (s *Service) tryTrailerSources(ctx context.Context, e Extra, fresh bool, tr
 	return lastErr
 }
 
-// DirectTrailer prepares a request-scoped source relay for an explicit play.
-func (s *Service) DirectTrailer(ctx context.Context, e Extra, serveSplit http.HandlerFunc) (mime, generation string, serve http.HandlerFunc, err error) {
-	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
-	defer cancel()
-	source, err := s.Resolve(ctx, e)
-	if err != nil {
-		return "", "", nil, err
-	}
-	if source.AudioURL != "" && serveSplit != nil && s.CanStreamExtra(e) {
-		return "video/mp4", s.trailerGeneration(e), serveSplit, nil
-	}
-	if source.AudioURL != "" || source.Container != "mp4" || !s.probeTrailer(ctx, source) {
-		return "", "", nil, core.ErrNotAvailable
-	}
-	return "video/mp4", s.trailerGeneration(e), func(w http.ResponseWriter, r *http.Request) {
-		current := source
-		if !current.Expires.IsZero() && !s.now().Before(current.Expires) {
-			var err error
-			current, err = s.Resolve(r.Context(), e)
-			if err != nil || current.AudioURL != "" || current.Container != "mp4" {
-				w.WriteHeader(http.StatusNotFound)
-				return
+// DirectTrailer relays a fresh source on each media request. The returned
+// handler keeps neither signed URLs nor media bytes between requests.
+func (s *Service) DirectTrailer(e Extra, allowURL func(string) bool) (string, func(http.ResponseWriter, *http.Request) error) {
+	return s.trailerGeneration(e), func(w http.ResponseWriter, r *http.Request) error {
+		ctx, cancel := context.WithTimeout(r.Context(), 4*time.Second)
+		defer cancel()
+		return s.tryTrailerSources(ctx, e, true, func(source Resolved) error {
+			if source.AudioURL != "" {
+				return s.serveDirectSplit(w, r, source)
 			}
-		}
-		resp, err := s.openTrailerHTTP(r.Context(), current, r.Method, r.Header.Get("Range"))
-		if err != nil {
-			w.WriteHeader(http.StatusNotFound)
-			return
-		}
-		defer resp.Body.Close()
-		if v := resp.Header.Get("Content-Range"); v != "" {
-			w.Header().Set("Content-Range", v)
-		}
-		if resp.StatusCode == http.StatusRequestedRangeNotSatisfiable {
+			resp, err := s.openTrailerHTTPWithPolicy(r.Context(), source, r.Method, r.Header.Get("Range"), allowURL)
+			if err != nil {
+				return err
+			}
+			defer resp.Body.Close()
+			w.Header().Set("Cache-Control", "private, no-store, no-transform")
+			if v := resp.Header.Get("Content-Range"); v != "" {
+				w.Header().Set("Content-Range", v)
+			}
+			if resp.StatusCode != http.StatusRequestedRangeNotSatisfiable {
+				for _, name := range []string{"Content-Type", "Content-Length", "Accept-Ranges", "ETag", "Last-Modified"} {
+					if v := resp.Header.Get(name); v != "" {
+						w.Header().Set(name, v)
+					}
+				}
+				if w.Header().Get("Content-Type") == "" && source.Container == "mp4" {
+					w.Header().Set("Content-Type", "video/mp4")
+				}
+			}
 			w.WriteHeader(resp.StatusCode)
-			return
-		}
-		for _, name := range []string{"Content-Length", "Accept-Ranges"} {
-			if v := resp.Header.Get(name); v != "" {
-				w.Header().Set(name, v)
+			if r.Method == http.MethodGet && resp.StatusCode != http.StatusRequestedRangeNotSatisfiable {
+				if _, err := io.Copy(w, resp.Body); err != nil {
+					panic(http.ErrAbortHandler)
+				}
 			}
-		}
-		w.WriteHeader(resp.StatusCode)
-		if r.Method == http.MethodGet {
-			if _, err := io.Copy(w, resp.Body); err != nil {
-				panic(http.ErrAbortHandler)
-			}
-		}
-	}, nil
+			return nil
+		})
+	}
 }
 
 func (s *Service) probeTrailer(ctx context.Context, source Resolved) bool {
@@ -149,7 +138,7 @@ func (s *Service) probeTrailer(ctx context.Context, source Resolved) bool {
 		return false
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusRequestedRangeNotSatisfiable {
+	if resp.StatusCode != http.StatusOK {
 		return false
 	}
 	var first [1]byte
@@ -160,6 +149,10 @@ func (s *Service) probeTrailer(ctx context.Context, source Resolved) bool {
 // openTrailerHTTP opens the source through the extras egress policy without
 // filling the cache. Upstream failure bodies are kept away from clients.
 func (s *Service) openTrailerHTTP(ctx context.Context, source Resolved, method, byteRange string) (*http.Response, error) {
+	return s.openTrailerHTTPWithPolicy(ctx, source, method, byteRange, nil)
+}
+
+func (s *Service) openTrailerHTTPWithPolicy(ctx context.Context, source Resolved, method, byteRange string, allowURL func(string) bool) (*http.Response, error) {
 	req, err := http.NewRequestWithContext(ctx, method, source.URL, nil)
 	if err != nil {
 		return nil, err
@@ -175,7 +168,24 @@ func (s *Service) openTrailerHTTP(ctx context.Context, source Resolved, method, 
 	if byteRange != "" {
 		req.Header.Set("Range", byteRange)
 	}
-	resp, err := s.httpClient(trailerTransferTimeout).Do(req)
+	client := s.httpClient(trailerTransferTimeout)
+	if allowURL != nil {
+		if !allowURL(source.URL) {
+			return nil, core.ErrNotAvailable
+		}
+		guarded := *client
+		guarded.CheckRedirect = func(next *http.Request, via []*http.Request) error {
+			if len(via) >= 3 || !allowURL(next.URL.String()) {
+				return core.ErrNotAvailable
+			}
+			if client.CheckRedirect != nil {
+				return client.CheckRedirect(next, via)
+			}
+			return nil
+		}
+		client = &guarded
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}

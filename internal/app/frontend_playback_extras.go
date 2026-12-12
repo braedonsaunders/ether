@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strconv"
 	"time"
 
@@ -13,6 +14,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/experience"
 	"github.com/braedonsaunders/ether/internal/extras"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/rangefile"
 	"github.com/braedonsaunders/ether/internal/playback"
 	"github.com/braedonsaunders/ether/internal/sessions"
 )
@@ -155,6 +157,47 @@ func (s extraSurface) Resolve(ctx context.Context, e frontend.ExtraClip) (fronte
 		return frontend.ResolvedExtra{}, err
 	}
 	return frontend.ResolvedExtra{LocalPath: cached.Path, Container: "mp4"}, nil
+}
+
+// ServeTrailer is called after the frontend has authorized the parent item.
+func (s extraSurface) ServeTrailer(w http.ResponseWriter, r *http.Request, key core.RatingKey, identityPrefix string, allowURL func(string) bool) bool {
+	if s.extras == nil {
+		return false
+	}
+	clip, ok := s.extras.Lookup(key)
+	if !ok || !clip.IsTrailer() {
+		return false
+	}
+	ctx := r.Context()
+	if s.extras.CanStreamExtra(clip) {
+		if err := rangefile.ServeExtra(w, r, s, key, identityPrefix); err == nil {
+			return true
+		}
+	} else {
+		if file, mime, err := s.OpenCachedExtra(ctx, key); err == nil {
+			defer file.Close()
+			w.Header().Set("Content-Type", mime)
+			if err := rangefile.ServeFile(w, r, "trailer.mp4", identityPrefix+filepath.Base(file.Name()), time.Time{}, file); err == nil {
+				return true
+			}
+			w.Header().Del("Content-Type")
+		}
+	}
+	_, serve := s.extras.DirectTrailer(clip, allowURL)
+	serveTrailerRelay(w, r, serve)
+	return true
+}
+
+func serveTrailerRelay(w http.ResponseWriter, r *http.Request, serve func(http.ResponseWriter, *http.Request) error) {
+	if r.Context().Err() != nil {
+		panic(http.ErrAbortHandler)
+	}
+	if err := serve(w, r); err != nil {
+		if r.Context().Err() != nil {
+			panic(http.ErrAbortHandler)
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}
 }
 
 func (s extraSurface) CinemaReady(ctx context.Context, key core.RatingKey) bool {

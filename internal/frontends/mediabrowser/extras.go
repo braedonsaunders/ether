@@ -386,6 +386,10 @@ func (i *instance) serveExtra(w http.ResponseWriter, r *http.Request, viewer *fr
 	})
 	defer finish()
 
+	if streams, ok := i.host.ExtraStreams.(frontend.TrailerStreams); ok &&
+		streams.ServeTrailer(w, r, key, "extra:"+key.String()+":", publicExtraURL) {
+		return
+	}
 	if streams, ok := i.host.ExtraStreams.(frontend.ProgressiveExtraStreams); ok {
 		err := rangefile.ServeExtra(w, r, streams, key, "extra:"+key.String()+":")
 		if err == nil {

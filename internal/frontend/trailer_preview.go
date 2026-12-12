@@ -3,6 +3,7 @@ package frontend
 import (
 	"context"
 	"io"
+	"net/http"
 	"os"
 	"time"
 
@@ -76,6 +77,11 @@ type CachedExtraStreams interface {
 type ProgressiveExtraStreams interface {
 	CanStreamExtra(ExtraClip) bool
 	OpenExtraStream(context.Context, core.RatingKey, bool) (*os.File, io.ReadCloser, error)
+}
+
+// TrailerStreams serves an authorized trailer using the cache or a fresh relay.
+type TrailerStreams interface {
+	ServeTrailer(http.ResponseWriter, *http.Request, core.RatingKey, string, func(string) bool) bool
 }
 
 // ExtraPlaybacks opens an explicitly selected trailer using the same durable

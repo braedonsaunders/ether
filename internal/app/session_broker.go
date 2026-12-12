@@ -15,7 +15,6 @@ import (
 	"github.com/braedonsaunders/ether/internal/experience"
 	"github.com/braedonsaunders/ether/internal/extras"
 	"github.com/braedonsaunders/ether/internal/frontend"
-	"github.com/braedonsaunders/ether/internal/frontend/kit/rangefile"
 	"github.com/braedonsaunders/ether/internal/operatorpolicy"
 	playlimits "github.com/braedonsaunders/ether/internal/playback"
 	"github.com/braedonsaunders/ether/internal/resolver"
@@ -87,19 +86,13 @@ func (a *App) newSessionBroker(events *sessions.EventBus) (*sessions.Broker, err
 				return sessions.PreviewSource{}, core.ErrNotFound
 			}
 			source, err := a.cachedTrailerSource(ctx, clip)
-			if !errors.Is(err, extras.ErrCacheTooLarge) {
+			if err == nil || ctx.Err() != nil {
 				return source, err
 			}
-			mime, generation, serve, err := a.extras.DirectTrailer(ctx, clip, func(w http.ResponseWriter, r *http.Request) {
-				streams := extraSurface{extras: a.extras}
-				if err := rangefile.ServeExtra(w, r, streams, clip.Key, ""); err != nil {
-					w.WriteHeader(http.StatusNotFound)
-				}
-			})
-			if err != nil {
-				return sessions.PreviewSource{}, err
-			}
-			return sessions.PreviewSource{MIMEType: mime, SourceGeneration: generation, Serve: serve}, nil
+			generation, serve := a.extras.DirectTrailer(clip, nil)
+			return sessions.PreviewSource{MIMEType: "video/mp4", SourceGeneration: generation, Serve: func(w http.ResponseWriter, r *http.Request) {
+				serveTrailerRelay(w, r, serve)
+			}}, nil
 		},
 		PreviewAvailable: func() bool {
 			return a.extras != nil && a.extras.Enabled() && a.cfg.Read().Extras.TrailerCacheMaxBytes >= 0
