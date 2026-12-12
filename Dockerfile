@@ -57,7 +57,7 @@ RUN --mount=type=secret,id=ETHER_TMDB_BUNDLED_KEY \
 # The recipe downloads only inputs pinned by tools/bdj-sidecar/build-inputs.sha256
 # and verifies every digest before compiling. Running this stage on
 # TARGETPLATFORM also gives jlink and the native libbluray host the right arch.
-FROM --platform=$TARGETPLATFORM eclipse-temurin:17-jdk-noble@sha256:8d221db369c64062a041ae21724057fcd59ddfecb74acf0d15302521816412cb AS bdj
+FROM --platform=$TARGETPLATFORM eclipse-temurin:25-jdk-noble@sha256:e1a6ad3d4280bd8c0e501c240b51c85534caf2322a2ae9156fc64ed263f3892f AS bdj
 ARG TARGETARCH
 RUN apt-get update \
  && apt-get install -y --no-install-recommends build-essential curl python3 pkg-config xz-utils bzip2 \
