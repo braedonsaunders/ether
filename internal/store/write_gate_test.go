@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 )
@@ -107,5 +108,81 @@ func TestWriteGateMaintenanceQueuesBackgroundWriter(t *testing.T) {
 	}
 	if wait := g.queueWaitLocked(); wait != writeGateWait {
 		t.Fatalf("queue wait after maintenance = %v, want %v", wait, writeGateWait)
+	}
+}
+
+// Many background chunk writers and one foreground write: the foreground
+// write is admitted after at most backgroundWriters background chunks, not
+// after the whole background queue.
+func TestBackgroundWriteLimitsQueueAheadOfForeground(t *testing.T) {
+	g := &writeGate{slot: make(chan struct{}, 1), bg: make(chan struct{}, backgroundWriters)}
+	if err := g.acquire(context.Background()); err != nil { // a running writer
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	var order []string
+	const bgCount = 12
+	var wg sync.WaitGroup
+	for i := 0; i < bgCount; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ctx := context.Background()
+			if err := g.admitBackground(ctx); err != nil {
+				t.Error(err)
+				return
+			}
+			defer g.endBackground()
+			if err := g.acquire(ctx); err != nil {
+				t.Error(err)
+				return
+			}
+			mu.Lock()
+			order = append(order, "bg")
+			mu.Unlock()
+			time.Sleep(5 * time.Millisecond)
+			g.release()
+		}()
+	}
+	time.Sleep(100 * time.Millisecond) // let the background queue form
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		if err := g.acquire(context.Background()); err != nil {
+			t.Error(err)
+			return
+		}
+		mu.Lock()
+		order = append(order, "fg")
+		mu.Unlock()
+		g.release()
+	}()
+	time.Sleep(50 * time.Millisecond)
+	g.release()
+	wg.Wait()
+	ahead := -1
+	for i, o := range order {
+		if o == "fg" {
+			ahead = i
+		}
+	}
+	if len(order) != bgCount+1 || ahead < 0 || ahead > backgroundWriters {
+		t.Fatalf("foreground admitted after %d background chunks (order %v), want at most %d", ahead, order, backgroundWriters)
+	}
+}
+
+func TestBackgroundWriteHonorsContext(t *testing.T) {
+	g := &writeGate{slot: make(chan struct{}, 1), bg: make(chan struct{}, 1)}
+	if err := g.admitBackground(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	if err := g.admitBackground(ctx); err == nil {
+		t.Fatal("want context error while background slots are taken")
+	}
+	g.endBackground()
+	if err := g.admitBackground(context.Background()); err != nil {
+		t.Fatal(err)
 	}
 }

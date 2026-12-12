@@ -3,6 +3,7 @@ package store
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"database/sql/driver"
 	"errors"
 	"log/slog"
@@ -25,6 +26,9 @@ import (
 // SQLite's busy_timeout.
 type writeGate struct {
 	slot chan struct{}
+	// bg is the admission slots for background chunk writers (see
+	// BackgroundWrite). Nil on a gate built without them: no limit.
+	bg chan struct{}
 	// pausedUntil, while a maintenance rewrite holds the gate (pause),
 	// is how long a writer waits for it instead of writeGateWait.
 	pausedUntil time.Time
@@ -139,11 +143,46 @@ func gateFor(dsn string) *writeGate {
 	defer gatesMu.Unlock()
 	g := gates[path]
 	if g == nil {
-		g = &writeGate{slot: make(chan struct{}, 1)}
+		g = &writeGate{slot: make(chan struct{}, 1), bg: make(chan struct{}, backgroundWriters)}
 		gates[path] = g
 	}
 	return g
 }
+
+// backgroundWriters is how many background chunk writers may queue at the
+// write gate at once. The gate is first come, first served, so a foreground
+// write (playback progress, play queue) waits for every writer queued ahead
+// of it; with this limit at most this many background chunks, plus the one
+// running, are ever ahead of it.
+const backgroundWriters = 2
+
+// BackgroundWrite admits a background batch writer (a chunked catalogue or
+// plugin-item transaction) to queue at db's write gate. Call it before
+// BeginTx and call the returned func once the transaction has ended.
+// Foreground writers do not call it. On PostgreSQL and in-memory databases
+// it admits at once.
+func BackgroundWrite(ctx context.Context, db *sql.DB) (release func(), err error) {
+	g := gateOfDB(ctx, db)
+	if g == nil || g.bg == nil {
+		return func() {}, nil
+	}
+	if err := g.admitBackground(ctx); err != nil {
+		return nil, err
+	}
+	var once sync.Once
+	return func() { once.Do(g.endBackground) }, nil
+}
+
+func (g *writeGate) admitBackground(ctx context.Context) error {
+	select {
+	case g.bg <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (g *writeGate) endBackground() { <-g.bg }
 
 func (g *writeGate) acquire(ctx context.Context) error {
 	start := time.Now()
