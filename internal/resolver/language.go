@@ -8,6 +8,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/langtag"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
+	"github.com/braedonsaunders/ether/internal/releasepolicy"
 )
 
 // catalogLanguage is the server's language: the catalogue metadata language.
@@ -40,11 +41,7 @@ func profileLanguageMode(profile core.QualityProfile) (specific string, anyLang 
 // names a specific Audio language in Required mode (the default when
 // AudioLanguageMode is unset on existing profiles).
 func profileRequiredLanguage(profile core.QualityProfile) string {
-	lang, _ := profileLanguageMode(profile)
-	if lang == "" || profile.EffectiveAudioLanguageMode() != core.AudioLanguageModeRequired {
-		return ""
-	}
-	return lang
+	return releasepolicy.RequiredProfileLanguage(profile)
 }
 
 // profilePreferredLanguage returns the canonical language name when the profile
@@ -584,7 +581,7 @@ func originalAudioPreference(rel core.Release, t *core.Title, original string) i
 		return 0
 	}
 	if (len(rel.Info.Languages) > 0 || dualSourceDubForOrig(rel.SourceLanguage, original) == "") &&
-		declaresConcreteLanguage(rel.Info, original, t) {
+		releasepolicy.DeclaresConcreteLanguage(rel.Info, original, t) {
 		return confirmedOriginalPreference
 	}
 	return assumedOriginalPreference

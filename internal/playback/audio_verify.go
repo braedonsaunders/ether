@@ -15,36 +15,7 @@ import (
 const maxUnknownAudioProbes = releasepolicy.MaxUnknownAudioProbes
 
 func normalizedProfileLanguage(profile core.QualityProfile) string {
-	if profile.EffectiveAudioLanguageMode() != core.AudioLanguageModeRequired {
-		return ""
-	}
-	raw := strings.ToLower(strings.TrimSpace(profile.Language))
-	if raw == "" || raw == core.ProfileLanguageOriginal || raw == core.ProfileLanguageAny {
-		return ""
-	}
-	if releaseparse.KnownLanguage(profile.Language) {
-		return releaseparse.LanguageName(profile.Language)
-	}
-	return ""
-}
-
-func playbackDeclaresConcreteLanguage(info core.ReleaseInfo, want string, title *core.Title) bool {
-	if len(info.Languages) == 0 {
-		if title == nil {
-			return false
-		}
-		orig := strings.TrimSpace(title.Language)
-		return orig != "" && releaseparse.LanguageMatch(orig, want) != releaseparse.LanguageNoMatch
-	}
-	for _, l := range info.Languages {
-		if l == releaseparse.LanguageMulti || l == releaseparse.LanguageDual {
-			continue
-		}
-		if releaseparse.LanguageMatch(l, want) != releaseparse.LanguageNoMatch {
-			return true
-		}
-	}
-	return false
+	return releasepolicy.RequiredProfileLanguage(profile)
 }
 
 // candidateNeedsAudioVerification reports whether rel requires a media probe to
@@ -68,7 +39,7 @@ func candidateNeedsAudioVerification(profile core.QualityProfile, title *core.Ti
 		}
 	}
 	if specific := normalizedProfileLanguage(profile); specific != "" {
-		if !playbackDeclaresConcreteLanguage(rel.Info, specific, title) {
+		if !releasepolicy.DeclaresConcreteLanguage(rel.Info, specific, title) {
 			found := false
 			for _, existing := range required {
 				if existing == specific {
