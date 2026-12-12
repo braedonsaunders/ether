@@ -118,9 +118,9 @@ func indexerChecks() []indexerCheck {
 		})},
 		{"newznab.pace", lane.Pace, true, func(ctx context.Context) (lane.Cell, lane.Read) {
 			if backgroundSearch(ctx) {
-				return lane.Yields, indexerLane(ctx)
+				return lane.Yields, paceLane(ctx)
 			}
-			return lane.Waits, indexerLane(ctx)
+			return lane.Waits, paceLane(ctx)
 		}},
 		{"newznab.cacheonly", lane.LiveSearch, false, func(ctx context.Context) (lane.Cell, lane.Read) {
 			cacheOnly := cacheOnlySearch(ctx, nil, core.SearchRequest{})
@@ -161,10 +161,10 @@ var indexerKnownDifferences = []indexerKnownDifference{
 		"lowPriority (debrid/pacing.go) reads the next-episode marker, backgroundSearch (breaker.go), " +
 			"SpeculativeIndexerWork and the burst check do not: the Plex first-play probe for the queue successor " +
 			"(purpose playback, not speculative) is preparation at the account gate and Play at the indexers " +
-			"(no ceiling, foreground pacer, rescue, grabs, bursts). Question 2.",
+			"(no ceiling, rescue, grabs, bursts; the pacer reads paceLane, which leaves the mark out). Question 2.",
 		func(a lane.Action, r lane.Read, today lane.Cell, _ bool) bool {
 			return r.Lane == lane.Prepare && r.Marks&lane.MarkNextEpisode != 0 && r.Marks&(lane.MarkSpeculative|lane.MarkUnattended) == 0 &&
-				(a == lane.Ceiling || a == lane.Pace || a == lane.Grab || a == lane.Rescue || a == lane.Burst)
+				(a == lane.Ceiling || a == lane.Grab || a == lane.Rescue || a == lane.Burst)
 		}},
 	{"(b) rescue and burst gates vs backgroundSearch",
 		"backgroundSearch (breaker.go) counts background analysis, feed and availability work as background; " +
@@ -173,14 +173,6 @@ var indexerKnownDifferences = []indexerKnownDifference{
 			"analysis, feed and availability. Such work can still fan out.",
 		func(a lane.Action, r lane.Read, today lane.Cell, _ bool) bool {
 			return r.Lane == lane.Background && today == lane.Yes && (a == lane.Rescue || a == lane.Burst)
-		}},
-	{"(b) caps fetch pacing: caps background class vs pacer class",
-		"capsPurpose (usage.go) keeps the caller's background class for the ceiling and usage, but paceClassFor " +
-			"(pacer.go) reads backgroundSearch on the caps-tagged context, so a caps fetch (and its fallback GET, " +
-			"in Client.fetchCaps, which can take another pacer turn in acquireHost) for a background or detail caller " +
-			"waits in the foreground pacer.",
-		func(a lane.Action, r lane.Read, today lane.Cell, caps bool) bool {
-			return caps && a == lane.Pace && today == lane.Waits
 		}},
 	{"(c) caps fetch is re-tagged and spends no share",
 		"capsPurpose (usage.go) re-tags a caps fetch caps, so speculativeRoom (api_limits.go) holds it " +

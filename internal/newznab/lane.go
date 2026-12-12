@@ -32,16 +32,24 @@ func shadowed(ctx context.Context, site lane.Site, a lane.Action, today bool) bo
 	return today
 }
 
-// shadowBackground is backgroundSearch at a site, reported as the class it
-// gives: foreground waits, background yields.
-func shadowBackground(ctx context.Context, site lane.Site, a lane.Action) bool {
-	background := backgroundSearch(ctx)
-	today := lane.Waits
-	if background {
-		today = lane.Yields
-	}
-	lane.Shadow(site, indexerLane(ctx), a, lane.Indexer, today)
-	return background
+// paceLane is the lane the pacer class is read from. It reads the
+// request's own context, as the pacer always has: a caps fetch's fallback
+// request is paced as a caps request, not as its caller. It leaves out the
+// next-episode mark, which the pacer has never read: a first-play probe for
+// the next episode is paced as the Play it is tagged as.
+func paceLane(ctx context.Context) lane.Read {
+	r := lane.Of(ctx)
+	return lane.FromMarks(r.Marks&^lane.MarkNextEpisode, r.Purpose)
+}
+
+// paceShadowRead is r as the pace site reports it. Whether a Play is
+// vouched for comes from the caller's lane, as at the other indexer sites,
+// so a caps fallback for a detail, availability or feed caller, which r
+// reads as an untagged Play, is not counted as an unmarked Play.
+func paceShadowRead(ctx context.Context, r lane.Read) lane.Read {
+	carried := indexerLane(ctx)
+	r.Marked = carried.Marked || carried.Lane != lane.Play
+	return r
 }
 
 // liveSearchRefused reports the cached-answers-only decision.

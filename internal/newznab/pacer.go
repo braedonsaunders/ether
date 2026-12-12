@@ -415,7 +415,13 @@ func (p *pacer) fire(id uint64) {
 
 // paceClassFor returns the pacer class of a request made under ctx.
 func paceClassFor(ctx context.Context) paceClass {
-	if !shadowBackground(ctx, lane.SitePace, lane.Pace) {
+	background := backgroundSearch(ctx)
+	today := lane.Waits
+	if background {
+		today = lane.Yields
+	}
+	lane.Shadow(lane.SitePace, paceShadowRead(ctx, paceLane(ctx)), lane.Pace, lane.Indexer, today)
+	if !background {
 		return paceForeground
 	}
 	if grab, _ := ctx.Value(paceGrabKey{}).(bool); grab {
