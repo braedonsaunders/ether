@@ -863,7 +863,7 @@ Ether listens as soon as its data directory is locked, before it opens the
 database. Until it is ready, `/ether/` shows what it is doing (waiting for
 PostgreSQL, updating the database step by step, restoring a backup) and
 `/ether/api/startup-status` reports the same as read-only JSON without
-credentials; every other request, the Plex API included, gets `503` with
+credentials, error text or the database's address; every other request, the Plex API included, gets `503` with
 `Retry-After`, and GDM discovery and plex.tv publishing wait. A start that
 fails (for example a damaged database or a database that refuses the
 connection) stays on that page with what to do and retries by itself; the
@@ -881,8 +881,8 @@ restore. Sign in as the owner first, with:
   the data directory and to its log while it cannot start. It works once,
   and not through a reverse proxy.
 
-Sign-ins are rate limited and only open the restore actions on that page,
-for 15 minutes. Before setup is finished, the local network needs none.
+Sign-ins are rate limited and only open the restore actions and the
+error behind the failure on that page, for 15 minutes. Before setup is finished, the local network needs none.
 The recovery code also reaches whatever collects Ether's log: the system
 journal under systemd, `docker logs` in a container. Treat those as being as
 private as the data directory.

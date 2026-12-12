@@ -14,6 +14,8 @@ type Segment = {
   fresh?: boolean;
   steps?: number;
   failure?: StartupStatus["failure"];
+  /** The failure's error, which only the signed-in owner reads. */
+  detail?: string;
   restoring?: string;
 };
 
@@ -109,15 +111,17 @@ export function createOpsMock(opts: OpsOptions) {
       phase === "failed"
         ? {
             code: (code ?? "unknown") as NonNullable<StartupStatus["failure"]>["code"],
-            detail:
-              code === "database_unreachable"
-                ? "dial tcp 10.0.0.12:5432: connect: connection refused"
-                : code === "database_corrupt"
-                  ? "database: migration catalog/14: database disk image is malformed (11)"
-                  : "migration playback/9: no such column: resume_ms",
             recoverable: code !== "database_unreachable" && code !== "database_rejected",
           }
         : undefined;
+    const detail =
+      phase !== "failed"
+        ? undefined
+        : code === "database_unreachable"
+          ? "dial tcp 10.0.0.12:5432: connect: connection refused"
+          : code === "database_corrupt"
+            ? "database: migration catalog/14: database disk image is malformed (11)"
+            : "migration playback/9: no such column: resume_ms";
     timeline = {
       at: Date.now(),
       segments: [
@@ -127,6 +131,7 @@ export function createOpsMock(opts: OpsOptions) {
           fresh: true,
           steps: phase === "migrating" ? 14 : undefined,
           failure,
+          detail,
           restoring: phase === "restoring" ? "ether-20261030T030000.000000000Z.tar.gz" : undefined,
         },
       ],
@@ -236,20 +241,16 @@ export function createOpsMock(opts: OpsOptions) {
       st.steps = seg.steps;
     }
     if (seg.phase === "waiting_database") {
-      st.database = { kind: "postgres", host: "db.home.lan:5432" };
+      st.database = { kind: "postgres" };
       st.attempt = 4 + Math.floor(offset / 8000);
       st.retryAt = new Date(Date.now() + 8000 - (offset % 8000)).toISOString();
-      st.failure = {
-        code: "database_unreachable",
-        detail: "dial tcp 10.0.0.12:5432: connect: connection refused",
-      };
+      st.failure = { code: "database_unreachable" };
     }
     if (seg.failure) {
       st.failure = seg.failure;
       st.attempt = 2;
       st.retryAt = new Date(Date.now() + 45_000).toISOString();
-      if (seg.failure.code === "database_unreachable")
-        st.database = { kind: "postgres", host: "db.home.lan:5432" };
+      if (seg.failure.code === "database_unreachable") st.database = { kind: "postgres" };
     }
     if (seg.restoring) st.restoring = seg.restoring;
     return st;
@@ -422,6 +423,8 @@ export function createOpsMock(opts: OpsOptions) {
     }
     if (!signedIn && !headers.get("X-Ether-Recovery-Token"))
       return { status: 401, body: { error: { code: "unauthorized", message: "sign in" } } };
+    if (route === "GET /details")
+      return { status: 200, body: { detail: current()?.seg.detail ?? "" } };
     if (route === "GET /backups")
       return {
         status: 200,
