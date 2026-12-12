@@ -16,7 +16,6 @@ import (
 	"github.com/braedonsaunders/ether/internal/events"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/logredact"
-	"github.com/braedonsaunders/ether/internal/plugins/wasm"
 	"github.com/braedonsaunders/ether/internal/textclip"
 )
 
@@ -58,6 +57,7 @@ type actionJob struct {
 	done        chan struct{}
 	interactive atomic.Bool
 	viewDemand  atomic.Bool
+	promoted    chan struct{} // closed on the first foreground promotion
 }
 
 func (j *actionJob) snapshot() ActionJobStatus { j.mu.Lock(); defer j.mu.Unlock(); return j.status }
@@ -530,11 +530,15 @@ func (m *Manager) startJob(pluginID string, body, initial json.RawMessage, suffi
 	defer m.jobsMu.Unlock()
 	if old, ok := m.jobs.Load(key); ok && old.(*actionJob).snapshot().State == "running" {
 		job := old.(*actionJob)
+		foreground := job.interactive.Load() || job.viewDemand.Load()
 		if interactive {
 			job.interactive.Store(true)
 		}
 		if viewDemand {
 			job.viewDemand.Store(true)
+		}
+		if !foreground && (interactive || viewDemand) {
+			close(job.promoted)
 		}
 		return job, nil
 	}
@@ -595,19 +599,12 @@ func (m *Manager) startJob(pluginID string, body, initial json.RawMessage, suffi
 		return nil, context.Canceled
 	}
 	ctx, cancel := context.WithTimeout(parent, m.runtimeCeilings(pluginID).deadline)
-	j := &actionJob{cancel: cancel, done: make(chan struct{}), status: ActionJobStatus{Path: path, Label: label, State: "running", Started: time.Now().UTC(), TotalLimitMS: m.runtimeCeilings(pluginID).deadline.Milliseconds(), AttemptLimit: ActionJobAttempts}}
+	j := &actionJob{cancel: cancel, done: make(chan struct{}), promoted: make(chan struct{}), status: ActionJobStatus{Path: path, Label: label, State: "running", Started: time.Now().UTC(), TotalLimitMS: m.runtimeCeilings(pluginID).deadline.Milliseconds(), AttemptLimit: ActionJobAttempts}}
 	j.interactive.Store(interactive || isResolver)
 	j.viewDemand.Store(viewDemand)
 	m.jobs.Store(key, j)
 	go func() {
 		defer done()
-		runtime.LockOSThread() // Do not unlock: this lowered-priority thread is discarded on return.
-		if !isResolver {
-			// A resolver job prepares playback a viewer is waiting on:
-			// it keeps normal priority and never waits for the server
-			// to go idle (active streams would otherwise stall it).
-			lowerJobPriority()
-		}
 		defer cancel()
 		defer close(j.done)
 		redact := func(s string) string {
@@ -622,7 +619,19 @@ func (m *Manager) startJob(pluginID string, body, initial json.RawMessage, suffi
 			return !j.interactive.Load() && !j.viewDemand.Load() && m.deps.Busy != nil && m.deps.Busy()
 		}
 		err := runActionJobWithHook(ctx, j, ActionJobAttempts, func(ctx context.Context, token json.RawMessage) (Response, error) {
-			if err := wasm.WaitBackground(ctx, busy); err != nil {
+			for busy() {
+				timer := time.NewTimer(time.Second)
+				select {
+				case <-timer.C:
+				case <-j.promoted:
+				case <-ctx.Done():
+				}
+				timer.Stop()
+				if err := ctx.Err(); err != nil {
+					return Response{}, err
+				}
+			}
+			if err := ctx.Err(); err != nil {
 				return Response{}, err
 			}
 			payload := map[string]json.RawMessage{}
@@ -644,7 +653,25 @@ func (m *Manager) startJob(pluginID string, body, initial json.RawMessage, suffi
 			} else if !foreground {
 				callCtx = WithBackgroundCall(callCtx)
 			}
-			return m.Call(callCtx, pluginID, Request{Method: "POST", Path: path, Body: encoded, Foreground: foreground})
+			req := Request{Method: "POST", Path: path, Body: encoded, Foreground: foreground}
+			if foreground {
+				return m.Call(callCtx, pluginID, req)
+			}
+			// Give the background step a disposable, lowered-priority OS
+			// thread. The coordinator and any promoted steps run normally.
+			type result struct {
+				response Response
+				err      error
+			}
+			finished := make(chan result)
+			go func() {
+				runtime.LockOSThread()
+				lowerJobPriority()
+				response, err := m.Call(callCtx, pluginID, req)
+				finished <- result{response, err}
+			}()
+			r := <-finished
+			return r.response, r.err
 		}, nil, redact)
 		if err != nil {
 			state := "error"
