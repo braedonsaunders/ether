@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"sync"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // backgroundWriteHold is how long one catalogue background transaction
@@ -98,6 +100,13 @@ func (c *Catalog) runWriteChunk(ctx context.Context, budget time.Duration, write
 		work, cancel = context.WithCancelCause(ctx)
 		defer cancel(nil)
 	}
+	// Queue at the writer gate only a few at a time, so a foreground write
+	// is never behind the whole background queue.
+	releaseBG, err := store.BackgroundWrite(ctx, c.db)
+	if err != nil {
+		return 0, err
+	}
+	defer releaseBG()
 	tx, err := c.db.BeginTx(work, nil)
 	if err != nil {
 		return 0, err

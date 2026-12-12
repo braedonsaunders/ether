@@ -384,6 +384,12 @@ func (s *Service) runWriteChunk(ctx context.Context, write func(context.Context,
 		workCtx, cancel = context.WithCancelCause(ctx)
 		defer cancel(nil)
 	}
+	// Queue at the writer gate only a few at a time (see store.BackgroundWrite).
+	releaseBG, err := store.BackgroundWrite(ctx, s.db)
+	if err != nil {
+		return 0, err
+	}
+	defer releaseBG()
 	tx, err := s.db.BeginTx(workCtx, nil)
 	if err != nil {
 		return 0, err
