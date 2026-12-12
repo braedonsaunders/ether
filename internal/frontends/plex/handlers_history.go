@@ -3,13 +3,15 @@ package plex
 import (
 	"cmp"
 	"context"
-	"github.com/braedonsaunders/ether/internal/frontend"
-	"github.com/braedonsaunders/ether/internal/frontends/plex/model"
-	"github.com/go-chi/chi/v5"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/frontends/plex/model"
+	"github.com/go-chi/chi/v5"
 )
 
 func historySection(ctx context.Context, s *Server, t *frontend.Title) string {
@@ -122,7 +124,7 @@ func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request) {
 	// including requests whose section or item filter has few matches.
 	var hist []frontend.HistoryEntry
 	var err error
-	pageStart := 0
+	pageStart := int(min(max(ids["offset"], 0)+int64(start), math.MaxInt32))
 	if store, ok := s.state().(frontend.HistoryStore); ok {
 		userID := accountUser
 		if pr.User.IsOwner && !q.Has("accountID") {
@@ -135,7 +137,6 @@ func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request) {
 		if viewTypes[0] && viewTypes[1] {
 			vtype = -1
 		}
-		pageStart = int(max(ids["offset"], 0)) + start
 		query := frontend.HistoryQuery{UserID: userID, ViewType: vtype, Asc: asc, Offset: pageStart, Limit: 500}
 		if section, ok := ids["librarySectionID"]; ok {
 			sec, found := s.sectionByID(int(section))
@@ -168,6 +169,9 @@ func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request) {
 		hist, err = store.QueryHistory(ctx, query)
 	} else {
 		hist, err = s.state().History(ctx, accountUser, since, 500)
+		if err == nil && pageStart > 0 {
+			hist = hist[min(pageStart, len(hist)):]
+		}
 	}
 	if err != nil {
 		s.writeErr(w, r, err)
@@ -277,7 +281,7 @@ func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 	}
-	if unseen == 0 && len(hist) == 500 {
+	if unseen == 0 && len(mc.History) == maxRows && len(hist) == 500 {
 		unseen = 1 // the store returned a full window: more rows may follow
 	}
 	mc.Size = len(mc.History)
