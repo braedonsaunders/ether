@@ -2347,6 +2347,17 @@ shape (Subsonic error 40) or serve a document the protocol defines as
 public (OpenSubsonic's `getOpenSubsonicExtensions`). Anything you do not
 handle there (404) falls back to 401.
 
+### Public adapter routes
+
+On a token or Basic adapter, declare up to 16 exact `publicPaths` for
+clients that check the server before signing in, such as `["/api/heartbeat"]`.
+Ether forwards a GET without an Authorization header under
+`/ether/v1/frontend/{key}/.public/<original path>`. SDK adapter handlers see
+the subpath starting with `/.public/`. These requests share the adapter's
+anonymous rate limit, carry no viewer and have no access to Ether host
+services. A missing plugin response (404) becomes a 401. Authenticated GETs
+reach the usual adapter path.
+
 ### Pairing sign-in
 
 Clients that cannot accept a pasted token can sign in through their own
@@ -2371,7 +2382,9 @@ pairing host call per request and no other host service:
   or `{status: "approved", token}`. Map these results to the client's protocol.
 - `frontend.exchangeCode(code)` accepts a one-time code created in Connect
   apps, returns `{token}`, and consumes the code. Codes expire in five minutes
-  or sooner and cannot be used for another adapter.
+  or sooner and cannot be used for another adapter. Set `pairingCodeLength`
+  to match a client's code field (6 to 10 characters, default 10). Existing
+  codes stay valid until used or expired if the length changes.
 
 Both flows return a normal revocable credential for the selected viewer and
 this adapter only. Use it as the bearer token on subsequent requests, or as
@@ -9884,6 +9897,8 @@ type KindMatchDecl struct {
 | `libraries` | `[]string` | may be omitted (see validation for conditions) | Libraries lists the plugin's media-kind keys this adapter publishes. Ether resolves each key to the library the kind created and admits a viewer only to the libraries they may see; a viewer who sees none of them is answered 404. Empty means the adapter is not library-scoped. |
 | `searchPaths` | `[]string` | may be omitted (see validation for conditions) | SearchPaths optionally lists adapter subpaths (such as "/search", "/rest/search3", or "/graphql") that handle interactive viewer searches and may call ai.complete when permissions.ai is "complete+search" (#702). When omitted, conventional search subpaths (ending in /search, /search2, or /search3, with optional .json/.xml/.view suffix) are recognized. |
 | `pairingPaths` | `[]string` | may be omitted (see validation for conditions) |  |
+| `pairingCodeLength` | `*int` | may be omitted (see validation for conditions) | PairingCodeLength sets the length of codes made in Connect apps. |
+| `publicPaths` | `[]string` | may be omitted (see validation for conditions) | PublicPaths lists exact subpaths that accept GET without Authorization. |
 | `uploadPaths` | `[]FrontendUploadPath` | may be omitted (see validation for conditions) | UploadPaths opt in to disk staging for selected adapter subpaths. |
 | `icon` | `string` | may be omitted (see validation for conditions) | Icon is the adapter's own mark on the Apps page: a path to an SVG or PNG inside the package. Without one the plugin's icon stands in. |
 
@@ -9913,6 +9928,10 @@ type FrontendAdapterMeta struct {
 	// or /search3, with optional .json/.xml/.view suffix) are recognized.
 	SearchPaths  []string `json:"searchPaths,omitempty"`
 	PairingPaths []string `json:"pairingPaths,omitempty"`
+	// PairingCodeLength sets the length of codes made in Connect apps.
+	PairingCodeLength *int `json:"pairingCodeLength,omitempty"`
+	// PublicPaths lists exact subpaths that accept GET without Authorization.
+	PublicPaths []string `json:"publicPaths,omitempty"`
 	// UploadPaths opt in to disk staging for selected adapter subpaths.
 	UploadPaths []FrontendUploadPath `json:"uploadPaths,omitempty"`
 	// Icon is the adapter's own mark on the Apps page: a path to an SVG or
@@ -9925,7 +9944,15 @@ type FrontendAdapterMeta struct {
 
 ``````
 func (a FrontendAdapterMeta) SupportsPairing() bool {
-	return len(a.PairingPaths) > 0 && (a.Auth == "" || a.Auth == "ether_token" || a.Auth == "basic")
+	return len(a.PairingPaths) > 0 && a.SupportsAnonymousPaths()
+}
+``````
+
+## Source: internal/plugins/contract.go#FrontendAdapterMeta.SupportsAnonymousPaths
+
+``````
+func (a FrontendAdapterMeta) SupportsAnonymousPaths() bool {
+	return a.Auth == "" || a.Auth == "ether_token" || a.Auth == "basic"
 }
 ``````
 
@@ -22455,7 +22482,7 @@ func (m *Manager) bindAdapterViewer(ctx context.Context, pluginID string, req *R
 			}
 		}
 	}
-	if req == nil || !isFrontendAdapterPath(req.Path) || req.Headers == nil {
+	if req == nil || !isFrontendAdapterPath(req.Path) || req.Headers == nil || isFrontendPublic(ctx) {
 		return ctx, func() {}
 	}
 	pairing := frontendPairingFromContext(ctx)
@@ -23137,6 +23164,35 @@ type FrontendPairingCall func(context.Context, string, json.RawMessage) (any, er
 
 ``````
 type frontendPairingKey struct{}
+``````
+
+## Source: internal/plugins/host_pairing.go#frontendPublicKey.fields.md
+
+| Field | Go type | Wire presence | Description |
+|---|---|---|---|
+
+
+## Source: internal/plugins/host_pairing.go#frontendPublicKey
+
+``````
+type frontendPublicKey struct{}
+``````
+
+## Source: internal/plugins/host_pairing.go#WithFrontendPublic
+
+``````
+func WithFrontendPublic(ctx context.Context) context.Context {
+	return context.WithValue(ctx, frontendPublicKey{}, true)
+}
+``````
+
+## Source: internal/plugins/host_pairing.go#isFrontendPublic
+
+``````
+func isFrontendPublic(ctx context.Context) bool {
+	public, _ := ctx.Value(frontendPublicKey{}).(bool)
+	return public
+}
 ``````
 
 ## Source: internal/plugins/host_pairing.go#WithFrontendPairing
@@ -24045,6 +24101,9 @@ type hostBridge struct{ h Host }
 
 ``````
 func (b hostBridge) CallHost(ctx context.Context, name string, raw json.RawMessage) (json.RawMessage, error) {
+	if isFrontendPublic(ctx) {
+		return nil, wasm.Forbidden("public adapter paths cannot call host services")
+	}
 	if localLaunchPrefetch(ctx) && (strings.HasPrefix(name, "http.") || name == "sources.resolve") {
 		return nil, &wasm.Fault{Code: "play_required", Message: "Network and indexed sources require playback"}
 	}
@@ -31367,16 +31426,28 @@ func validateFrontendAdapters(m Manifest, add func(string, string), label func(s
 			}
 			seenSearch[norm] = true
 		}
-		if len(a.PairingPaths) > 0 && (!a.SupportsPairing() || len(a.PairingPaths) > 16) {
-			add(base+".pairingPaths", "declare up to 16 pairing paths on a token or Basic adapter")
-		}
-		seenPairing := map[string]bool{}
-		for index, pairing := range a.PairingPaths {
-			norm, ok := normalizeAdapterSearchPath(pairing)
-			if !ok || norm != pairing || path.Clean(pairing) != pairing || pairing == "/" || strings.ContainsAny(pairing, "%*[]{}") || strings.HasPrefix(pairing, "/.") || seenPairing[pairing] {
-				add(fmt.Sprintf("%s.pairingPaths[%d]", base, index), "must be a unique exact subpath, such as /api/pair")
+		for _, routes := range []struct {
+			key   string
+			paths []string
+		}{
+			{"pairingPaths", a.PairingPaths},
+			{"publicPaths", a.PublicPaths},
+		} {
+			field := base + "." + routes.key
+			if len(routes.paths) > 0 && (!a.SupportsAnonymousPaths() || len(routes.paths) > 16) {
+				add(field, "declare up to 16 paths on a token or Basic adapter")
 			}
-			seenPairing[pairing] = true
+			seen := map[string]bool{}
+			for index, route := range routes.paths {
+				norm, ok := normalizeAdapterSearchPath(route)
+				if !ok || norm != route || path.Clean(route) != route || route == "/" || strings.ContainsAny(route, "%*[]{}") || strings.HasPrefix(route, "/.") || seen[route] {
+					add(fmt.Sprintf("%s[%d]", field, index), "must be a unique exact subpath, such as /api/heartbeat")
+				}
+				seen[route] = true
+			}
+		}
+		if n := a.PairingCodeLength; n != nil && (!a.SupportsPairing() || *n < identity.MinAdapterCodeLength || *n > identity.MaxAdapterCodeLength) {
+			add(base+".pairingCodeLength", fmt.Sprintf("use a length from %d to %d with pairing paths", identity.MinAdapterCodeLength, identity.MaxAdapterCodeLength))
 		}
 		if len(a.UploadPaths) > maxAdapterUploadPaths {
 			add(base+".uploadPaths", fmt.Sprintf("must declare at most %d upload paths", maxAdapterUploadPaths))
@@ -41890,9 +41961,11 @@ func (p *Plugin) CallDetailed(ctx context.Context, req Request) (resp Response, 
 | `ether.contributes.frontendAdapters[].key` | `string` | false | {} |
 | `ether.contributes.frontendAdapters[].label` | `string` | false | {} |
 | `ether.contributes.frontendAdapters[].libraries` | `array` | false | {} |
+| `ether.contributes.frontendAdapters[].pairingCodeLength` | `integer` | false | {"default":10,"description":"One-time code length in Connect apps when pairing paths are declared.","maximum":10,"minimum":6} |
 | `ether.contributes.frontendAdapters[].pairingPaths` | `array` | false | {"description":"Exact adapter subpaths accepting credential-less POSTs for pairing on token or Basic adapters.","maxItems":16,"uniqueItems":true} |
 | `ether.contributes.frontendAdapters[].pathPrefix` | `string` | false | {} |
 | `ether.contributes.frontendAdapters[].protocolHint` | `string` | false | {} |
+| `ether.contributes.frontendAdapters[].publicPaths` | `array` | false | {"description":"Exact adapter subpaths accepting GET without Authorization on token or Basic adapters.","maxItems":16,"uniqueItems":true} |
 | `ether.contributes.frontendAdapters[].searchPaths` | `array` | false | {} |
 | `ether.contributes.frontendAdapters[].uploadPaths` | `array` | false | {"description":"Adapter subpath globs that accept uploads streamed to disk. The smallest matching maxBytes applies to the entire wire body.","maxItems":16} |
 | `ether.contributes.frontendAdapters[].uploadPaths[].maxBytes` | `integer` | true | {"maximum":536870912,"minimum":1} |
@@ -42282,6 +42355,7 @@ func (p *Plugin) CallDetailed(ctx context.Context, req Request) (resp Response, 
               "debrid_provider",
               "list_source",
               "metadata",
+              "sign_in",
               "plugin_directory",
               "livetv_channels",
               "subtitles",
@@ -42303,8 +42377,7 @@ func (p *Plugin) CallDetailed(ctx context.Context, req Request) (resp Response, 
               "live_events",
               "screens",
               "debrid_cache_hints",
-              "debrid_cache_hints_search",
-              "sign_in"
+              "debrid_cache_hints_search"
             ]
           },
           "type": "array",
@@ -42698,20 +42771,36 @@ func (p *Plugin) CallDetailed(ctx context.Context, req Request) (resp Response, 
                     },
                     "type": "array"
                   },
+                  "pairingCodeLength": {
+                    "default": 10,
+                    "description": "One-time code length in Connect apps when pairing paths are declared.",
+                    "maximum": 10,
+                    "minimum": 6,
+                    "type": "integer"
+                  },
                   "pairingPaths": {
                     "description": "Exact adapter subpaths accepting credential-less POSTs for pairing on token or Basic adapters.",
                     "items": {
                       "type": "string"
                     },
                     "maxItems": 16,
-                    "uniqueItems": true,
-                    "type": "array"
+                    "type": "array",
+                    "uniqueItems": true
                   },
                   "pathPrefix": {
                     "type": "string"
                   },
                   "protocolHint": {
                     "type": "string"
+                  },
+                  "publicPaths": {
+                    "description": "Exact adapter subpaths accepting GET without Authorization on token or Basic adapters.",
+                    "items": {
+                      "type": "string"
+                    },
+                    "maxItems": 16,
+                    "type": "array",
+                    "uniqueItems": true
                   },
                   "searchPaths": {
                     "items": {
@@ -44355,12 +44444,16 @@ func (p *Plugin) CallDetailed(ctx context.Context, req Request) (resp Response, 
                   "type": "string"
                 },
                 "steps": {
-                  "items": { "type": "object" },
+                  "items": {
+                    "type": "object"
+                  },
                   "minItems": 1,
                   "type": "array"
                 }
               },
-              "required": ["steps"],
+              "required": [
+                "steps"
+              ],
               "type": "object"
             },
             "slots": {
@@ -72139,7 +72232,9 @@ type KindMatchDecl struct {
 | `auth` | `string` | may be omitted (see validation for conditions) | ether_token (default)\|basic\|none_lan\|query_credentials |
 | `libraries` | `[]string` | may be omitted (see validation for conditions) |  |
 | `searchPaths` | `[]string` | may be omitted (see validation for conditions) | SearchPaths optionally lists adapter subpaths (such as "/search", "/rest/search3", or "/graphql") allowed to call ai.complete when permissions.ai is "complete+search". |
+| `publicPaths` | `[]string` | may be omitted (see validation for conditions) | PublicPaths lists exact subpaths that accept GET without Authorization. |
 | `pairingPaths` | `[]string` | may be omitted (see validation for conditions) |  |
+| `pairingCodeLength` | `int` | may be omitted (see validation for conditions) | PairingCodeLength sets the one-time code length (6 to 10, default 10). |
 | `uploadPaths` | `[]FrontendUploadPath` | may be omitted (see validation for conditions) |  |
 | `icon` | `string` | may be omitted (see validation for conditions) | Icon is the adapter's own mark on the Apps page: a path to an SVG or PNG inside the package. Without one the plugin's icon stands in. |
 
@@ -72160,9 +72255,13 @@ type FrontendAdapterMeta struct {
 	// SearchPaths optionally lists adapter subpaths (such as "/search",
 	// "/rest/search3", or "/graphql") allowed to call ai.complete when
 	// permissions.ai is "complete+search".
-	SearchPaths  []string             `json:"searchPaths,omitempty"`
-	PairingPaths []string             `json:"pairingPaths,omitempty"`
-	UploadPaths  []FrontendUploadPath `json:"uploadPaths,omitempty"`
+	SearchPaths []string `json:"searchPaths,omitempty"`
+	// PublicPaths lists exact subpaths that accept GET without Authorization.
+	PublicPaths  []string `json:"publicPaths,omitempty"`
+	PairingPaths []string `json:"pairingPaths,omitempty"`
+	// PairingCodeLength sets the one-time code length (6 to 10, default 10).
+	PairingCodeLength int                  `json:"pairingCodeLength,omitempty"`
+	UploadPaths       []FrontendUploadPath `json:"uploadPaths,omitempty"`
 	// Icon is the adapter's own mark on the Apps page: a path to an SVG or
 	// PNG inside the package. Without one the plugin's icon stands in.
 	Icon string `json:"icon,omitempty"`
@@ -80045,6 +80144,8 @@ class FrontendAdapterMeta(TypedDict, total=False):
     libraries: List[str]
     searchPaths: List[str]
     pairingPaths: List[str]
+    pairingCodeLength: int
+    publicPaths: List[str]
     uploadPaths: List[FrontendUploadPath]
     # Path to an SVG or PNG inside the package, shown as the adapter's mark
     # on the Apps page. Without one the plugin's icon stands in.
@@ -87306,6 +87407,10 @@ export interface KindLyrics {
 export interface FrontendAdapterMeta {
   /** Exact credential-less POST subpaths for token or Basic sign-in. */
   pairingPaths?: string[];
+  /** One-time code length in Connect apps, from 6 to 10 (default 10). */
+  pairingCodeLength?: number;
+  /** Exact subpaths that accept GET without Authorization on token or Basic adapters. */
+  publicPaths?: string[];
   key: string;
   label: string;
   protocolHint: "opds" | "subsonic" | "custom";
