@@ -500,28 +500,53 @@ func (s *Service) latestFromBrowseScan(ctx context.Context, v *core.User, filter
 				return nil, err
 			}
 		}
-		for i := range page.Items {
-			at := page.Items[i].AddedAt
+		candidates := page.Items
+		if skipSectionCheck {
+			// The browse query already applied this library's membership.
+			// Batch the remaining availability and inherited policy checks.
+			if s.d.ParentTitles != nil {
+				keys := make([]core.RatingKey, 0, len(candidates))
+				for _, title := range candidates {
+					if title.ShowKey != 0 {
+						keys = append(keys, title.ShowKey)
+					}
+				}
+				if len(keys) > 0 {
+					parents, err := s.d.ParentTitles(ctx, keys)
+					if err != nil {
+						return nil, err
+					}
+					vis.GetTitle = func(_ context.Context, key core.RatingKey) (*core.Title, error) {
+						if title, ok := parents[key]; ok && title.Key == key {
+							return &title, nil
+						}
+						return nil, core.ErrNotFound
+					}
+				}
+			}
+			candidates = vis.Available(ctx, v, candidates)
+		} else {
+			candidates, err = s.allowTitles(ctx, v, candidates)
+			if err != nil {
+				return nil, err
+			}
+		}
+		for i := range candidates {
+			at := candidates[i].AddedAt
 			if at.IsZero() {
-				at = times[page.Items[i].Key]
+				at = times[candidates[i].Key]
 			}
 			if at.IsZero() {
 				continue
 			}
-			var allowed bool
-			if skipSectionCheck {
-				allowed = vis.Visible(ctx, v, &page.Items[i])
-			} else {
-				allowed = s.visible(ctx, v, &page.Items[i])
-			}
-			if !allowed {
+			if skipSectionCheck && !vis.Playable(ctx, v, &candidates[i]) {
 				continue
 			}
-			if filterPlayed && watched[page.Items[i].Key] != playedOnly {
+			if filterPlayed && watched[candidates[i].Key] != playedOnly {
 				continue
 			}
 			value := at
-			result = append(result, frontend.LatestItem{Title: page.Items[i], AddedAt: &value})
+			result = append(result, frontend.LatestItem{Title: candidates[i], AddedAt: &value})
 			if len(result) == limit {
 				break
 			}
