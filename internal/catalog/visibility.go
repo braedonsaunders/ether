@@ -43,11 +43,10 @@ func (c *Catalog) visibilityFor(ctx context.Context) *libraryfilter.Filter {
 	if core.CatalogCandidates(ctx) {
 		return nil
 	}
-	policy := c.viewerFilter(core.CatalogViewerID(ctx), core.DiscoveryRulesWaived(ctx))
 	if f, ok := core.LibraryVisibilityScope(ctx); ok {
-		return libraryBrowsePolicy(f, policy)
+		return c.libraryViewerPolicy(f, core.CatalogViewerID(ctx), core.DiscoveryRulesWaived(ctx))
 	}
-	return policy
+	return c.viewerFilter(core.CatalogViewerID(ctx), core.DiscoveryRulesWaived(ctx))
 }
 
 func (c *Catalog) searchFilter() *libraryfilter.Filter {

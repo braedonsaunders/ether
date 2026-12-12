@@ -888,7 +888,7 @@ func (c *Catalog) browseWhereTier(f core.Filter, membershipOnly bool, tier brows
 	}
 	if f.RuleVisibility != "" {
 		if f.ApplyCanonicalInPreview {
-			if policy := libraryBrowsePolicy(f, c.viewerFilter(f.CatalogViewerID, false)); policy != nil {
+			if policy := c.libraryViewerPolicy(f, f.CatalogViewerID, false); policy != nil {
 				clause, a := c.policySQLShown(f, policy)
 				conds = append(conds, clause)
 				args = append(args, a...)
@@ -1450,7 +1450,7 @@ func (c *Catalog) browseWhereTier(f core.Filter, membershipOnly bool, tier brows
 }
 
 func (c *Catalog) browseViewerRules(f core.Filter) ([]string, []any) {
-	policy := libraryBrowsePolicy(f, c.viewerFilter(f.CatalogViewerID, false))
+	policy := c.libraryViewerPolicy(f, f.CatalogViewerID, false)
 	if policy == nil {
 		return nil, nil
 	}

@@ -290,6 +290,16 @@ func (c *Catalog) viewerFilter(id int64, search bool) *libraryfilter.Filter {
 	return c.visibilityFilter()
 }
 
+// libraryViewerPolicy keeps inherited discovery rules on the streamed
+// catalogue. Local folders already have playable files. Everywhere rules,
+// custom viewer rules and the library's own rules still apply.
+func (c *Catalog) libraryViewerPolicy(f core.Filter, id int64, search bool) *libraryfilter.Filter {
+	if localLibrarySource(f) != "" && !c.hasCustomViewerRules(id) {
+		search = true
+	}
+	return libraryBrowsePolicy(f, c.viewerFilter(id, search))
+}
+
 func (c *Catalog) hasCustomViewerRules(id int64) bool {
 	if id == 0 {
 		return false
@@ -389,9 +399,12 @@ func (c *Catalog) VisibleForLibrary(f core.Filter, u *core.User, t *core.Title) 
 		id = u.ID
 	}
 	if t != nil && !c.hasCustomViewerRules(id) && c.isTitleOrShowOwnerIncluded(t) {
+		if localLibrarySource(f) != "" {
+			return !t.Adult
+		}
 		return c.visibleWith(nil, t)
 	}
-	p := libraryBrowsePolicy(f, c.viewerFilter(id, true))
+	p := c.libraryViewerPolicy(f, id, true)
 	strict := c.strictViewer(id, userRestricted(u))
 	if ownedLibrarySource(f) {
 		return c.strictOwnedVisible(p, strict, t)
@@ -446,9 +459,12 @@ func (c *Catalog) DiscoveryVisibleForLibrary(f core.Filter, u *core.User, t *cor
 		id = u.ID
 	}
 	if t != nil && !c.hasCustomViewerRules(id) && c.isTitleOrShowOwnerIncluded(t) {
+		if localLibrarySource(f) != "" {
+			return !t.Adult
+		}
 		return c.visibleWith(nil, t)
 	}
-	p := libraryBrowsePolicy(f, c.viewerFilter(id, false))
+	p := c.libraryViewerPolicy(f, id, false)
 	strict := c.strictViewer(id, userRestricted(u))
 	if ownedLibrarySource(f) {
 		return c.strictOwnedVisible(p, strict, t)

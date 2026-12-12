@@ -6,6 +6,6 @@ import "github.com/braedonsaunders/ether/internal/core"
 // admitted local membership ordered by the persisted title key.
 func (c *Catalog) AllowsLocalTitleRanks(f core.Filter, viewer int64) bool {
 	return localLibrarySource(f) != "" &&
-		libraryBrowsePolicy(f, c.viewerFilter(viewer, false)).Passive() &&
-		libraryBrowsePolicy(f, c.viewerFilter(viewer, true)).Passive()
+		c.libraryViewerPolicy(f, viewer, false).Passive() &&
+		c.libraryViewerPolicy(f, viewer, true).Passive()
 }
