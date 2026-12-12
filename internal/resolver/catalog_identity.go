@@ -232,9 +232,20 @@ func identityAmbiguousReason(detail string, req core.SearchRequest, allowAnimeSt
 
 // Phrase matching keeps word boundaries and ignores release punctuation. Short
 // or generic episode names cannot establish a competing show's identity.
+// A standalone "x" between words is the separator release names write for
+// a title's "×" ("A.x.Brutal.x.Battlefield" for "A × Brutal × Battlefield"),
+// which the split already drops, so it is dropped as well.
 func identityWords(s string) string {
 	s = strings.NewReplacer("'", "", "’", "").Replace(strings.ToLower(s))
-	return strings.Join(strings.FieldsFunc(s, func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsDigit(r) }), " ")
+	words := strings.FieldsFunc(s, func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsDigit(r) })
+	out := words[:0]
+	for i, w := range words {
+		if w == "x" && i > 0 && i < len(words)-1 {
+			continue
+		}
+		out = append(out, w)
+	}
+	return strings.Join(out, " ")
 }
 func identityPhrase(name, title string) bool {
 	phrase := identityWords(title)

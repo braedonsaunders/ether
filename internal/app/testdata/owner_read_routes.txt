@@ -276,6 +276,7 @@ app/quality_explain.go qualityHandler GET /devices | read
 app/quality_explain.go qualityHandler GET /summary | read
 app/recovery.go handler pattern "GET " + prefix + "/access" | mount
 app/recovery.go handler pattern "GET " + prefix + "/backups" | mount
+app/recovery.go handler pattern "GET " + prefix + "/details" | mount
 app/restart.go restartHandler GET /{$} | read
 app/specialist_server.go buildServerRole * / | shell
 app/specialist_server.go buildServerRole * /ether | shell

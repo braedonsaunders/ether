@@ -60,3 +60,36 @@ func TestEpisodeSubtitleReleaseTags(t *testing.T) {
 		}
 	}
 }
+
+// Titles that separate words with "×" ("A × Brutal × Battlefield") reach
+// release names as a standalone "x" ("A.x.Brutal.x.Battlefield").
+func TestEpisodeTitleCrossSeparator(t *testing.T) {
+	const name = "Hunter.X.Hunter.S01E51.A.x.Brutal.x.Battlefield.AAC2.0.1080p.Bluray.x265-SiQ"
+	if !EpisodeTitleEvidence(name, "A × Brutal × Battlefield") {
+		t.Errorf("EpisodeTitleEvidence(%q) missed its own × title", name)
+	}
+	if !EpisodeTitleMatches(name, "A × Brutal × Battlefield") {
+		t.Errorf("EpisodeTitleMatches(%q) rejected its own × title", name)
+	}
+	for _, audio := range []string{"AAC2.0", "DTS5.1", "Opus2.0", "FLAC2.0"} {
+		n := "Space.Pilot.S02E02.Stone.and.Sky." + audio + ".1080p.WEB.H264-GRP"
+		if !EpisodeTitleEvidence(n, "Stone and Sky") {
+			t.Errorf("EpisodeTitleEvidence(%q) read the audio layout as part of the title", n)
+		}
+	}
+	if EpisodeTitleMatches(name, "Spider × Yorknew × Assemble") {
+		t.Errorf("EpisodeTitleMatches(%q) accepted another × title", name)
+	}
+	for in, want := range map[string]string{
+		"A × Brutal × Battlefield": "A Brutal Battlefield",
+		"A x Brutal x Battlefield": "A Brutal Battlefield",
+		"Spy×Family":               "Spy Family",
+		"Malcolm X":                "Malcolm X",
+		"X Marks the Spot":         "X Marks the Spot",
+		"Stone and Sky":            "Stone and Sky",
+	} {
+		if got := DropTitleCrosses(in); got != want {
+			t.Errorf("DropTitleCrosses(%q) = %q, want %q", in, got, want)
+		}
+	}
+}

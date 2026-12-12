@@ -579,7 +579,9 @@ func (h *Handler) handleCollectionArtwork(w http.ResponseWriter, r *http.Request
 			writeError(w, http.StatusNotFound, "not_found", "no artwork for this collection")
 			return
 		}
-		h.writeServiceError(w, err)
+		// Public (images load without a token): the error stays in the log.
+		h.log.WarnContext(r.Context(), "admin: collection artwork", "collection", r.PathValue("id"), "err", err)
+		writeError(w, http.StatusBadGateway, "unavailable", "could not load the artwork")
 		return
 	}
 	hdr := w.Header()
