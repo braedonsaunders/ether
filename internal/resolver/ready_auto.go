@@ -101,7 +101,7 @@ func (s *Service) resolveReadyAuto(ctx context.Context, req core.ResolveRequest,
 		return nil
 	}
 	favorRequestedSource(ranked, req.Client)
-	prioritizeOwnerTracks(ranked)
+	prioritizeOwnerTracksAt(ranked, declaredHeight(req.Client))
 	preferReadyCopy := !mobile && s.preferReadyVelaVideoCopy(ctx, req, ranked, &local)
 	var baseline candidate
 	if prepared != nil {

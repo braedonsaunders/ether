@@ -969,7 +969,23 @@ func (s *Server) resumeStartHint(ctx context.Context, pr *Request, p playRequest
 	return 0
 }
 
+// declaredQualityCap is the ceiling the client itself declared on this request
+// (videoResolution or a non-default maxVideoBitrate), read from the untrimmed
+// caps: sourceSelectionCaps zeroes the bitrate for Mobile clients.
+func (p *playRequest) declaredQualityCap() frontend.ClientQualityCap {
+	var c frontend.ClientQualityCap
+	if p.caps.ExplicitMaxHeight && p.caps.MaxHeight > 0 {
+		c.Height = p.caps.MaxHeight
+	}
+	if !p.caps.DefaultRemoteBitrate && p.caps.MaxBitrateKbps > 0 {
+		c.BitrateKbps = p.caps.MaxBitrateKbps
+	}
+	return c
+}
+
+// sourceDecisionContext is also where the declared ceiling joins the context.
 func (p *playRequest) sourceDecisionContext(ctx context.Context) context.Context {
+	ctx = frontend.WithClientQualityCap(ctx, p.declaredQualityCap())
 	if p.audioSel >= 0 || p.audioStream != nil || p.subSel >= 0 || p.subStream != nil {
 		return ctx
 	}
@@ -991,6 +1007,12 @@ func (p *playRequest) sourceSelectionCaps() frontend.ClientCaps {
 	// Mobile quality presets shape delivery from the preferred source within
 	// its device ceiling. Keep owner bitrate policy and copy-only playback.
 	if clientcaps.Mobile(caps) {
+		// Only an explicitly declared height cap prefers a copy at that height;
+		// a bitrate default alone never does.
+		if p.opts.MaxHeight >= 720 && !p.opts.DirectPlay && !p.opts.DirectStream && p.caps.ExplicitMaxHeight {
+			caps.PreferredSourceHeight = p.opts.MaxHeight
+			caps.ExplicitMaxHeight = true
+		}
 		if caps.NoVideoTranscode && p.caps.MaxHeight > 0 && (caps.MaxHeight == 0 || p.caps.MaxHeight < caps.MaxHeight) {
 			caps.MaxHeight = p.caps.MaxHeight
 		}
@@ -1740,9 +1762,26 @@ func (s *Server) awaitSource(ctx context.Context, r *http.Request, pr *Request) 
 		endpoint = "start"
 	}
 	sourceCtx, caps := p.sourceDecisionContext(ctx), p.sourceSelectionCaps()
+	// A mobile client that lowers its cap mid-stream (offset > 0) keeps the
+	// copy it was playing (warm, live or just stopped) and only transcodes it
+	// down; the declared-height preference applies to a new play only. If
+	// that copy can no longer open, the preference applies again.
+	fullCaps := caps
+	mid := false
+	if release == "" {
+		if prev := s.midStreamKeep(pr, &p, caps); prev != "" {
+			release, exact, mid = prev, true, true
+			caps.PreferredSourceHeight = 0
+		}
+	}
 	source, err := pw.PrepareWithin(sourceCtx, decisionSourceWait, pr.User, p.key, caps, release, exact)
-	if exact && ctx.Err() == nil && versionSourceUnavailable(err) {
-		source, err = pw.PrepareWithin(sourceCtx, decisionSourceWait, pr.User, p.key, caps, "", false)
+	// The mid-stream reopen of the previous copy falls back on any error but
+	// the caller's own cancellation or deadline.
+	if exact && ctx.Err() == nil && err != nil && (mid || versionSourceUnavailable(err)) {
+		if mid {
+			s.log.Info("plex mid-stream cap: previous release failed, applying the declared height", "key", p.key, "release", release, "err", err)
+		}
+		source, err = pw.PrepareWithin(sourceCtx, decisionSourceWait, pr.User, p.key, fullCaps, "", false)
 	}
 	if err != nil {
 		s.reportPlaybackFailure(ctx, pr, &p, t, err)
@@ -4000,7 +4039,18 @@ func (s *Server) handlePart(w http.ResponseWriter, r *http.Request) {
 		}
 		s.observeClientAdmission(pr, caps)
 		// A restart after a track change keeps the release being watched.
-		ps, err = s.prepareIssuedVersion(ctx, pr, key, caps, releaseID, !download)
+		partCtx := ctx
+		if caps.ExplicitMaxHeight && caps.MaxHeight > 0 || !caps.DefaultRemoteBitrate && caps.MaxBitrateKbps > 0 {
+			c := frontend.ClientQualityCap{}
+			if caps.ExplicitMaxHeight {
+				c.Height = caps.MaxHeight
+			}
+			if !caps.DefaultRemoteBitrate {
+				c.BitrateKbps = caps.MaxBitrateKbps
+			}
+			partCtx = frontend.WithClientQualityCap(partCtx, c)
+		}
+		ps, err = s.prepareIssuedVersion(partCtx, pr, key, caps, releaseID, !download)
 		if playbackAdmissionInterrupted(w, r, ctx) {
 			return
 		}
