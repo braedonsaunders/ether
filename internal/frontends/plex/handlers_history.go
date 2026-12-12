@@ -3,13 +3,15 @@ package plex
 import (
 	"cmp"
 	"context"
-	"github.com/braedonsaunders/ether/internal/frontend"
-	"github.com/braedonsaunders/ether/internal/frontends/plex/model"
-	"github.com/go-chi/chi/v5"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/frontends/plex/model"
+	"github.com/go-chi/chi/v5"
 )
 
 func historySection(ctx context.Context, s *Server, t *frontend.Title) string {
@@ -95,7 +97,7 @@ func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request) {
 		writeHTTPError(w, 400)
 		return
 	}
-	_, size := pr.pageOf(0)
+	start, size := pr.pageOf(0)
 	maxRows := min(size, 500)
 	if n, ok := ids["limit"]; ok && n < int64(maxRows) {
 		maxRows = int(max(n, 0))
@@ -122,6 +124,7 @@ func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request) {
 	// including requests whose section or item filter has few matches.
 	var hist []frontend.HistoryEntry
 	var err error
+	pageStart := int(min(max(ids["offset"], 0)+int64(start), math.MaxInt32))
 	if store, ok := s.state().(frontend.HistoryStore); ok {
 		userID := accountUser
 		if pr.User.IsOwner && !q.Has("accountID") {
@@ -134,7 +137,7 @@ func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request) {
 		if viewTypes[0] && viewTypes[1] {
 			vtype = -1
 		}
-		query := frontend.HistoryQuery{UserID: userID, ViewType: vtype, Asc: asc, Offset: int(ids["offset"]), Limit: 500}
+		query := frontend.HistoryQuery{UserID: userID, ViewType: vtype, Asc: asc, Offset: pageStart, Limit: 500}
 		if section, ok := ids["librarySectionID"]; ok {
 			sec, found := s.sectionByID(int(section))
 			if !found {
@@ -166,6 +169,9 @@ func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request) {
 		hist, err = store.QueryHistory(ctx, query)
 	} else {
 		hist, err = s.state().History(ctx, accountUser, since, 500)
+		if err == nil && pageStart > 0 {
+			hist = hist[min(pageStart, len(hist)):]
+		}
 	}
 	if err != nil {
 		s.writeErr(w, r, err)
@@ -198,7 +204,10 @@ func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request) {
 	ctx = s.withRatingBatch(ctx, pr.User, attributed)
 	vis := s.visibilityCtx(ctx)
 	visible := map[frontend.RatingKey]bool{}
-	for _, h := range hist {
+	// unseen counts fetched rows after a full page that were not examined, so
+	// the total covers what a client can still page to.
+	unseen := 0
+	for i, h := range hist {
 		if q.Has("accountID") && h.UserID != accountUser {
 			continue
 		}
@@ -268,11 +277,18 @@ func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request) {
 		}
 		mc.History = append(mc.History, md)
 		if len(mc.History) == maxRows {
+			unseen = len(hist) - i - 1
 			break
 		}
 	}
+	if unseen == 0 && len(mc.History) == maxRows && len(hist) == 500 {
+		unseen = 1 // the store returned a full window: more rows may follow
+	}
 	mc.Size = len(mc.History)
-	mc.TotalSize = model.Ptr(mc.Size)
+	mc.TotalSize = model.Ptr(pageStart + mc.Size + unseen)
+	if pr.HasPage || pageStart > 0 {
+		mc.SetPage(pageStart, pageStart+mc.Size+unseen)
+	}
 	s.write(w, r, mc)
 }
 
