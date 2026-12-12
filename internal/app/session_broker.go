@@ -82,7 +82,7 @@ func (a *App) newSessionBroker(events *sessions.EventBus) (*sessions.Broker, err
 				return sessions.PreviewSource{}, core.ErrNotAvailable
 			}
 			clip, ok := a.extras.Lookup(key)
-			if !ok || clip.ParentKey != title.Key || !clip.IsTrailer() {
+			if !ok || clip.ParentKey != title.Key || !clip.IsTrailer() || clip.Source == extras.SourceClientYouTube {
 				return sessions.PreviewSource{}, core.ErrNotFound
 			}
 			source, err := a.cachedTrailerSource(ctx, clip)

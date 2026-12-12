@@ -178,9 +178,6 @@ func (s *Service) muxLiveExtra(ctx context.Context, r Resolved, live *liveTraile
 	if err := s.runTrailerMux(ctx, r, live); err != nil {
 		return err
 	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
 	if err := validateStagedMP4(f.Name(), live.size); err != nil {
 		return err
 	}
@@ -264,7 +261,9 @@ func (s *Service) runTrailerMux(ctx context.Context, r Resolved, output io.Write
 func (s *Service) serveDirectSplit(w http.ResponseWriter, r *http.Request, source Resolved) error {
 	if r.Method == http.MethodGet && (r.Header.Get("Range") == "" || r.Header.Get("Range") == "bytes=0-") &&
 		r.Header.Get("If-Range") == "" {
-		output := &directTrailerOutput{w: w}
+		rc := http.NewResponseController(w)
+		defer func() { _ = rc.SetWriteDeadline(time.Time{}) }()
+		output := &directTrailerOutput{w: w, rc: rc}
 		err := s.runTrailerMux(r.Context(), source, output)
 		if err != nil && output.started {
 			panic(http.ErrAbortHandler)
@@ -290,6 +289,7 @@ func (s *Service) serveDirectSplit(w http.ResponseWriter, r *http.Request, sourc
 
 type directTrailerOutput struct {
 	w       http.ResponseWriter
+	rc      *http.ResponseController
 	started bool
 }
 
@@ -300,9 +300,13 @@ func (o *directTrailerOutput) Write(p []byte) (int, error) {
 		o.w.Header().Set("Accept-Ranges", "none")
 		o.w.Header().Set("Cache-Control", "private, no-store, no-transform")
 	}
+	_ = o.rc.SetWriteDeadline(time.Now().Add(15 * time.Second))
 	n, err := o.w.Write(p)
 	if err == nil {
-		_ = http.NewResponseController(o.w).Flush()
+		err = o.rc.Flush()
+		if errors.Is(err, http.ErrNotSupported) {
+			err = nil
+		}
 	}
 	return n, err
 }

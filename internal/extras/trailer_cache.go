@@ -567,7 +567,7 @@ func (s *Service) resolveDiscoverVariants(ctx context.Context, e Extra) ([]disco
 }
 
 func (s *Service) downloadHTTPMP4(ctx context.Context, resolved Resolved, stage string, entryLimit, cap int64, files *[]os.FileInfo, used *int64) error {
-	response, err := s.openTrailerHTTP(ctx, resolved, http.MethodGet, "")
+	response, err := s.openTrailerHTTP(ctx, resolved, http.MethodGet, "", nil)
 	if err != nil {
 		return scrubProxyErr(err, egress.Current().Proxy)
 	}

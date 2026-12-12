@@ -102,7 +102,12 @@ func (s *Service) DirectTrailer(e Extra, allowURL func(string) bool) (string, fu
 			if source.AudioURL != "" {
 				return s.serveDirectSplit(w, r, source)
 			}
-			resp, err := s.openTrailerHTTPWithPolicy(r.Context(), source, r.Method, r.Header.Get("Range"), allowURL)
+			byteRange := r.Header.Get("Range")
+			resp, err := s.openTrailerHTTP(r.Context(), source, r.Method, byteRange, allowURL)
+			if err != nil && r.Context().Err() == nil && r.Method == http.MethodGet && byteRange == "bytes=0-" {
+				// A full response also satisfies playback from the beginning.
+				resp, err = s.openTrailerHTTP(r.Context(), source, r.Method, "", allowURL)
+			}
 			if err != nil {
 				return err
 			}
@@ -133,7 +138,7 @@ func (s *Service) DirectTrailer(e Extra, allowURL func(string) bool) (string, fu
 }
 
 func (s *Service) probeTrailer(ctx context.Context, source Resolved) bool {
-	resp, err := s.openTrailerHTTP(ctx, source, http.MethodGet, "")
+	resp, err := s.openTrailerHTTP(ctx, source, http.MethodGet, "", nil)
 	if err != nil {
 		return false
 	}
@@ -148,11 +153,7 @@ func (s *Service) probeTrailer(ctx context.Context, source Resolved) bool {
 
 // openTrailerHTTP opens the source through the extras egress policy without
 // filling the cache. Upstream failure bodies are kept away from clients.
-func (s *Service) openTrailerHTTP(ctx context.Context, source Resolved, method, byteRange string) (*http.Response, error) {
-	return s.openTrailerHTTPWithPolicy(ctx, source, method, byteRange, nil)
-}
-
-func (s *Service) openTrailerHTTPWithPolicy(ctx context.Context, source Resolved, method, byteRange string, allowURL func(string) bool) (*http.Response, error) {
+func (s *Service) openTrailerHTTP(ctx context.Context, source Resolved, method, byteRange string, allowURL func(string) bool) (*http.Response, error) {
 	req, err := http.NewRequestWithContext(ctx, method, source.URL, nil)
 	if err != nil {
 		return nil, err
