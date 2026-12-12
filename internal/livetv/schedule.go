@@ -233,8 +233,13 @@ func emitSegment(out *[]Programme, c Channel, seg segment, day time.Time, startM
 	items := seg.items
 	if len(items) == 0 {
 		items = seg.fallback
+		seg.fallback = nil
 	}
 	if len(items) == 0 {
+		if len(seg.filler) > 0 {
+			fillGap(out, c, seg.filler, anchor, end, from, until)
+			return
+		}
 		if seg.offAir || seg.mode != "" || seg.align != "" || seg.repeat > 0 {
 			emitSlate(out, c, anchor, end, from, until)
 		}
@@ -284,15 +289,16 @@ func emitWalk(out *[]Programme, c Channel, items []Item, seg segment, anchor, en
 	seqAt := 0
 	var last core.RatingKey
 	alignStep := alignDuration(seg.align)
+	gapItems := orFiller(seg.filler, seg.fallback)
 	for cursor.Before(end) && len(*out) < 20000 && step < maxWalk {
 		if alignStep > 0 {
 			start := snapForward(cursor, alignStep, loc)
 			if start.After(cursor) {
 				if !start.Before(end) {
-					fillGap(out, c, seg.filler, cursor, end, from, until)
+					fillGap(out, c, gapItems, cursor, end, from, until)
 					return
 				}
-				fillGap(out, c, seg.filler, cursor, start, from, until)
+				fillGap(out, c, gapItems, cursor, start, from, until)
 				cursor = start
 			}
 		}
@@ -311,10 +317,10 @@ func emitWalk(out *[]Programme, c Channel, items []Item, seg segment, anchor, en
 		}
 		if !ok {
 			if !ready.After(cursor) || !ready.Before(end) {
-				fillGap(out, c, seg.filler, cursor, end, from, until)
+				fillGap(out, c, gapItems, cursor, end, from, until)
 				return
 			}
-			fillGap(out, c, seg.filler, cursor, ready, from, until)
+			fillGap(out, c, gapItems, cursor, ready, from, until)
 			cursor = ready
 			continue
 		}
@@ -331,7 +337,7 @@ func emitWalk(out *[]Programme, c Channel, items []Item, seg segment, anchor, en
 		}
 		if finish.After(end) {
 			if seg.fit == "pad" && seg.mode == "sources" {
-				fillGap(out, c, seg.filler, cursor, end, from, until)
+				fillGap(out, c, gapItems, cursor, end, from, until)
 				return
 			}
 			if seg.fit != "shift" {

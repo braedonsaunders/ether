@@ -964,6 +964,58 @@ func refreshSnapshotMetadata(playback, current Channel) Channel {
 	return playback
 }
 
+// virtualGuideTitleFacts reads the facts used by the guide's content policy.
+func (s *Service) virtualGuideTitleFacts(ctx context.Context, schedules ...[]Programme) (map[core.RatingKey]*core.Title, error) {
+	if s.o.Catalog == nil {
+		return nil, nil
+	}
+	var keys []core.RatingKey
+	seen := make(map[core.RatingKey]bool)
+	for _, schedule := range schedules {
+		for _, p := range schedule {
+			key := p.Item.Key
+			if key != 0 && !seen[key] {
+				keys = append(keys, key)
+				seen[key] = true
+			}
+		}
+	}
+	facts := make(map[core.RatingKey]*core.Title, len(keys))
+	lookup := s.o.Catalog.Get
+	if cached, ok := s.o.Catalog.(interface {
+		CachedGet(context.Context, core.RatingKey) (*core.Title, error)
+		CachedGetMany(context.Context, []core.RatingKey) (map[core.RatingKey]core.Title, error)
+	}); ok {
+		// A cold guide must not wait for a network refresh for each stored
+		// programme. Batch the normal case, then check misses individually
+		// because CachedGet also handles aliases and individually pinned titles.
+		lookup = cached.CachedGet
+		const batchSize = 400
+		for start := 0; start < len(keys); start += batchSize {
+			batch, err := cached.CachedGetMany(ctx, keys[start:min(start+batchSize, len(keys))])
+			if err != nil {
+				return nil, err
+			}
+			for key, title := range batch {
+				facts[key] = &title
+			}
+		}
+	}
+	for _, key := range keys {
+		if facts[key] != nil {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if title, err := lookup(ctx, key); err == nil && title != nil {
+			copy := *title
+			facts[key] = &copy
+		}
+	}
+	return facts, ctx.Err()
+}
+
 // buildVirtualGuideSnapshot compiles one channel without publishing it. A pass
 // shares its thread-safe cache across workers, so identical recipes expand once.
 func (s *Service) buildVirtualGuideSnapshot(ctx context.Context, c Channel, now time.Time, revision uint64, compiled *guideCompileCache) (*virtualGuideSnapshot, error) {
@@ -1006,22 +1058,13 @@ func (s *Service) buildVirtualSnapshot(ctx context.Context, c Channel, now time.
 			rating, enforcement, slate string
 		}
 		tags := map[tagIdentity]*broadcastPolicyTag{}
-		facts := map[core.RatingKey]*core.Title{}
-		loaded := map[core.RatingKey]bool{}
+		facts, err := s.virtualGuideTitleFacts(ctx, raw, playback, guide)
+		if err != nil {
+			return nil, err
+		}
 		for _, ps := range [][]Programme{raw, playback, guide} {
 			for i := range ps {
 				p := ps[i]
-				if p.Item.Key != 0 && !loaded[p.Item.Key] && s.o.Catalog != nil {
-					if err := ctx.Err(); err != nil {
-						return nil, err
-					}
-					title, err := s.o.Catalog.Get(ctx, p.Item.Key)
-					if err == nil && title != nil {
-						copy := *title
-						facts[p.Item.Key] = &copy
-					}
-					loaded[p.Item.Key] = true
-				}
 				if p.Item.EnforcementRating == "" && facts[p.Item.Key] != nil {
 					t := facts[p.Item.Key]
 					p.Item.EnforcementRating = contentrating.EffectiveEnforcement(t.EnforcementRating, t.ContentRating, t.Adult, t.Keywords)
