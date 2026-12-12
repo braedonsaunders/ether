@@ -43,8 +43,9 @@ export interface StartupStatus {
   elapsedSeconds: number;
   attempt?: number;
   retryAt?: string;
-  database?: { kind: "sqlite" | "postgres"; host?: string };
-  failure?: { code: StartupFailureCode; detail?: string; recoverable?: boolean };
+  database?: { kind: "sqlite" | "postgres" };
+  /** The error itself is the owner's: recoveryApi.details after signing in. */
+  failure?: { code: StartupFailureCode; recoverable?: boolean };
   restoring?: string;
   version?: string;
 }
@@ -296,6 +297,8 @@ export const recoveryApi = {
     recoveryFetch<{ done: boolean; token?: string }>(`/pin/${encodeURIComponent(handle)}`, "", {
       method: "POST",
     }),
+  /** Why the start failed, for the signed-in owner. */
+  details: (token: string) => recoveryFetch<{ detail: string }>("/details", token),
   backups: (token: string) =>
     recoveryFetch<RecoveryBackups>("/backups", token).then((r) => ({
       snapshots: r.snapshots ?? [],

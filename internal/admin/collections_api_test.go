@@ -140,6 +140,9 @@ func (f *fakeStudio) Templates() []core.CollectionTemplate {
 }
 
 func (f *fakeStudio) Artwork(ctx context.Context, id string, w int) ([]byte, string, time.Time, error) {
+	if id == "broken" {
+		return nil, "", time.Time{}, errors.New("render /var/lib/ether/collections/broken.png: no such file or directory")
+	}
 	if _, ok := f.specs[id]; !ok {
 		return nil, "", time.Time{}, core.ErrNotFound
 	}
@@ -352,6 +355,10 @@ func TestCollectionsAPIAuthAndPublicImages(t *testing.T) {
 	}
 	if rec := serve(h, req(http.MethodGet, "/ether/api/collections/zzz/artwork", "")); rec.Code != 404 {
 		t.Fatalf("missing artwork: %d", rec.Code)
+	}
+	// Anyone can load artwork, so a failure says nothing about the server.
+	if rec := serve(h, req(http.MethodGet, "/ether/api/collections/broken/artwork", "")); rec.Code != http.StatusBadGateway || strings.Contains(rec.Body.String(), "/var/lib") {
+		t.Fatalf("failed artwork: %d %s", rec.Code, rec.Body)
 	}
 	rec = serve(h, req(http.MethodGet, "/ether/api/image?path=/abc_1-x.jpg&w=342", ""))
 	if rec.Code != 200 || rec.Body.String() != "IMG/abc_1-x.jpg" || !strings.Contains(rec.Header().Get("Cache-Control"), "immutable") ||

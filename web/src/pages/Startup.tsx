@@ -49,6 +49,30 @@ export default function Startup({ onReady }: { onReady: () => void }) {
   }, [state.step, onReady]);
 
   const failed = state.step === "failed";
+  const recoverable = failed && Boolean(status?.failure?.recoverable);
+  // The owner's sign-in outlives retries, as the server's does.
+  const [token, setToken] = useState("");
+  // Why the start failed: only the signed-in owner can read it.
+  const [detail, setDetail] = useState("");
+  const attempt = status?.attempt;
+  useEffect(() => {
+    if (!recoverable) return;
+    let live = true;
+    recoveryApi.details(token).then(
+      (d) => {
+        if (live) setDetail(d.detail);
+      },
+      (e) => {
+        if (!live) return;
+        setDetail("");
+        // An expired sign-in asks for a new one.
+        if (e instanceof ApiError && e.status === 401) setToken("");
+      },
+    );
+    return () => {
+      live = false;
+    };
+  }, [recoverable, token, attempt]);
   usePageTitle([failed ? t("Couldn't start") : t("Starting")]);
   const headline = !status
     ? t("Connecting to Ether…")
@@ -88,7 +112,7 @@ export default function Startup({ onReady }: { onReady: () => void }) {
           </p>
         </div>
         {failed && status ? (
-          <StartFailure status={status} />
+          <StartFailure status={status} detail={recoverable ? detail : undefined} />
         ) : (
           <Card className="reveal p-5 shadow-lg sm:p-6">
             {status ? (
@@ -103,7 +127,7 @@ export default function Startup({ onReady }: { onReady: () => void }) {
             )}
           </Card>
         )}
-        {failed && status?.failure?.recoverable ? <Recovery /> : null}
+        {recoverable ? <Recovery token={token} onToken={setToken} /> : null}
         {status?.version ? (
           <p className="mt-6 text-center text-xs text-fg-subtle">
             {t("Ether {version}", { version: status.version })}
@@ -123,10 +147,15 @@ type Method = "local" | "plex" | "code";
  * password, Plex, or the one-time recovery code Ether wrote to its data
  * folder; before setup is finished the local network needs none.
  */
-function Recovery() {
+function Recovery({
+  token,
+  onToken: setToken,
+}: {
+  token: string;
+  onToken: (token: string) => void;
+}) {
   const [access, setAccess] = useState<RecoveryAccess | null>(null);
   const [method, setMethod] = useState<Method>("local");
-  const [token, setToken] = useState("");
   const [data, setData] = useState<{
     snapshots: LocalBackup[];
     undo: RecoveryBackups["undo"];
