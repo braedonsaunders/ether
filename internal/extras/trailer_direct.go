@@ -32,21 +32,64 @@ func (s *Service) CinemaReady(ctx context.Context, e Extra) bool {
 
 	ctx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
 	defer cancel()
-	resolved, err := s.Resolve(ctx, e)
+	return s.tryTrailerSources(ctx, e, false, func(source Resolved) error {
+		if source.AudioURL != "" {
+			if !s.CanStreamExtra(e) || (s.themeFFmpeg != nil && s.themeFFmpeg() == "") {
+				return core.ErrNotAvailable
+			}
+			audio := source
+			audio.URL = source.AudioURL
+			if !s.probeTrailer(ctx, audio) {
+				return core.ErrNotAvailable
+			}
+		}
+		if !s.probeTrailer(ctx, source) {
+			return core.ErrNotAvailable
+		}
+		return nil
+	}) == nil
+}
+
+// tryTrailerSources tries variants of the same Discover extra in cache order.
+// A signed URL resolving successfully does not mean its media GET will work.
+func (s *Service) tryTrailerSources(ctx context.Context, e Extra, fresh bool, try func(Resolved) error) error {
+	if e.Source != SourcePlexDiscover {
+		var source Resolved
+		var err error
+		if fresh && e.Source == SourceCommand {
+			source, err = s.resolveCommandURL(ctx, e, true)
+		} else {
+			source, err = s.Resolve(ctx, e)
+		}
+		if err != nil {
+			return err
+		}
+		return try(source)
+	}
+	variants, err := s.resolveDiscoverVariants(ctx, e)
 	if err != nil {
-		return false
+		return err
 	}
-	if resolved.AudioURL != "" {
-		if !s.CanStreamExtra(e) || (s.themeFFmpeg != nil && s.themeFFmpeg() == "") {
-			return false
+	lastErr := core.ErrNotAvailable
+	seen := make(map[string]bool, len(variants))
+	for _, variant := range variants {
+		source, err := variant.resolve(ctx)
+		if err == nil {
+			if seen[source.URL] {
+				continue
+			}
+			seen[source.URL] = true
+			err = try(source)
 		}
-		audio := resolved
-		audio.URL = resolved.AudioURL
-		if !s.probeTrailer(ctx, audio) {
-			return false
+		if err == nil {
+			return nil
+		}
+		lastErr = err
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
 	}
-	return s.probeTrailer(ctx, resolved)
+	return lastErr
 }
 
 // DirectTrailer prepares a request-scoped source relay for an explicit play.
@@ -101,7 +144,7 @@ func (s *Service) DirectTrailer(ctx context.Context, e Extra, serveSplit http.Ha
 }
 
 func (s *Service) probeTrailer(ctx context.Context, source Resolved) bool {
-	resp, err := s.openTrailerHTTP(ctx, source, http.MethodGet, "bytes=0-0")
+	resp, err := s.openTrailerHTTP(ctx, source, http.MethodGet, "")
 	if err != nil {
 		return false
 	}
@@ -128,6 +171,7 @@ func (s *Service) openTrailerHTTP(ctx context.Context, source Resolved, method, 
 		req.Header.Set(name, value)
 	}
 	req.Header.Set("Accept-Encoding", "identity")
+	req.Header.Del("Range")
 	if byteRange != "" {
 		req.Header.Set("Range", byteRange)
 	}

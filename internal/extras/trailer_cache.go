@@ -567,27 +567,13 @@ func (s *Service) resolveDiscoverVariants(ctx context.Context, e Extra) ([]disco
 }
 
 func (s *Service) downloadHTTPMP4(ctx context.Context, resolved Resolved, stage string, entryLimit, cap int64, files *[]os.FileInfo, used *int64) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, resolved.URL, nil)
-	if err != nil {
-		return err
-	}
-	if req.URL.Scheme != "http" && req.URL.Scheme != "https" {
-		return errors.New("unsupported trailer URL")
-	}
-	for name, value := range resolved.Headers {
-		req.Header.Set(name, value)
-	}
-	client := s.httpClient(90 * time.Second)
-	response, err := client.Do(req)
+	response, err := s.openTrailerHTTP(ctx, resolved, http.MethodGet, "")
 	if err != nil {
 		return scrubProxyErr(err, egress.Current().Proxy)
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
 		return fmt.Errorf("trailer source returned HTTP %d", response.StatusCode)
-	}
-	if response.ContentLength == 0 {
-		return errors.New("trailer is not a bounded MP4 file")
 	}
 	if response.ContentLength > entryLimit {
 		return fmt.Errorf("%w: %d bytes (limit %d bytes)", ErrCacheTooLarge, response.ContentLength, entryLimit)

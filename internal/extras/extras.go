@@ -640,6 +640,10 @@ func (s *Service) resolveDiscover(ctx context.Context, e Extra) (Resolved, error
 }
 
 func (s *Service) resolveCommand(ctx context.Context, e Extra) (Resolved, error) {
+	return s.resolveCommandURL(ctx, e, false)
+}
+
+func (s *Service) resolveCommandURL(ctx context.Context, e Extra, fresh bool) (Resolved, error) {
 	if err := s.policy.Require(operatorpolicy.ExternalCommands); err != nil {
 		return Resolved{}, err
 	}
@@ -652,6 +656,9 @@ func (s *Service) resolveCommand(ctx context.Context, e Extra) (Resolved, error)
 		return Resolved{}, fmt.Errorf("extras: resolver command unavailable")
 	}
 	cfg.ResolverCommand = cmd
+	if fresh {
+		return runResolver(ctx, cfg, e, s.runner, s.now)
+	}
 	// A new command or argument template may choose a different format or
 	// credentials. Do not reuse a URL produced by the previous settings.
 	identity, _ := json.Marshal(struct {
