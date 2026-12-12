@@ -21,6 +21,7 @@ import { PasswordInput, Segmented } from "../../components/fields";
 import { EtherLogo } from "../../components/brand";
 import { ContactOwnerHint, ServerOwnerCard, useOwnerContact } from "../../components/ContactLinks";
 import type { Bootstrap } from "../../lib/types";
+import { useRouteDocumentTitle } from "../../lib/document-title";
 import { useVelaSkinTheme } from "../../lib/vela-skin-theme";
 import { ConnectApps } from "./ConnectApps";
 import { ReportProblem } from "./ReportProblem";
@@ -416,6 +417,11 @@ export default function Me() {
     setCode("");
     submitted.current = "";
   }
+
+  useRouteDocumentTitle({
+    matched: true,
+    parts: signedIn ? [activeTab.label, t("Viewer portal")] : [heading],
+  });
 
   if (signedIn && viewer) {
     return (

@@ -1003,7 +1003,6 @@ function Chrome({ children }: { children: ReactNode }) {
 const Me = lazy(() => import("./pages/me/Me"));
 
 function MeScreen() {
-  useRouteDocumentTitle({ matched: true, parts: [t("Approve a TV")] });
   return (
     <Suspense fallback={<PageFallback />}>
       <Me />

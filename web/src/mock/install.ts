@@ -9,6 +9,7 @@ import { createFakeServer } from "./server";
 export function installMockBackend(): void {
   // `?cluster` previews the owner UI as a node of a cluster.
   const params = new URLSearchParams(window.location.search);
+  const viewerPortal = params.has("viewerPortal");
   const clusterFollower = params.has("clusterFollower");
   const cluster = params.has("cluster") || clusterFollower;
   // `?startup=migrating` (or `failed:database_corrupt`, …) previews the
@@ -24,8 +25,9 @@ export function installMockBackend(): void {
     llmHealth: llmHealth === "healthy" || llmHealth === "failing" ? llmHealth : undefined,
     latencyMs: 120,
     arrDemo: params.has("arrDemo"),
-    ownerContact: params.has("ownerContact"),
-    viewerReports: params.has("viewerReports"),
+    viewerPortal,
+    ownerContact: viewerPortal || params.has("ownerContact"),
+    viewerReports: viewerPortal || params.has("viewerReports"),
     bootstrap: params.has("ownerSignIn")
       ? {
           authenticated: false,

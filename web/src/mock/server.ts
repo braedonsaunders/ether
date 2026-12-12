@@ -118,6 +118,7 @@ const MOCK_EQUIVALENTS: Record<string, string[]> = {
 const NOW = () => new Date();
 
 export interface FakeOptions {
+  viewerPortal?: boolean;
   ownerContact?: boolean;
   arrDemo?: boolean;
   manualTitles?: boolean;
@@ -5133,7 +5134,53 @@ export function createFakeServer(opts: FakeOptions = {}) {
       return json(viewerContacts.get(id) ?? emptyContact);
     }
     if ((opts.ownerContact || opts.viewerReports) && p === "/me" && method === "GET") {
-      return json({ id: 2, username: "sam", title: "Sam Rivera", needsSignInSetup: false });
+      return json({
+        id: 2,
+        username: "sam",
+        title: "Sam Rivera",
+        needsSignInSetup: false,
+        hasSeasons: opts.viewerPortal,
+      });
+    }
+    if (opts.viewerPortal) {
+      switch (`${method} ${p}`) {
+        case "POST /login":
+          return json({ token: "mock-portal-viewer" });
+        case "GET /me/apps":
+          return json({ apps: ["plex", "jellyfin", "emby", "silo", "stremio"] });
+        case "GET /me/identities":
+          return json({
+            identities: [
+              { id: 1, provider: "local", display: "sam" },
+              { id: 2, provider: "plex", display: "samrivera" },
+            ],
+            hasPassword: true,
+          });
+        case "GET /me/devices":
+          return json({
+            devices: [
+              {
+                hash: "mock-tv",
+                surface: "Jellyfin",
+                client: "Living Room TV",
+                lastUsed: new Date(Date.now() - 86400000).toISOString(),
+              },
+            ],
+          });
+        case "POST /me/trakt":
+          return json({ configured: true, connected: true, username: "samrivera" });
+        case "GET /me/season":
+          return json(null);
+        case "GET /me/season/prefs":
+          return json({
+            allOff: false,
+            off: [],
+            choices: [
+              { key: "seasons:birthdays", name: "Birthdays", active: false },
+              { key: "seasons:halloween", name: "Halloween", active: false },
+            ],
+          });
+      }
     }
     if (opts.viewerReports && p === "/me/reports") {
       if (method === "POST") {
