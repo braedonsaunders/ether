@@ -1203,10 +1203,8 @@ func (e *Engine) LibraryUtilityHubs(ctx context.Context, user *core.User, media 
 		return nil
 	}
 	var out []core.Hub
-	for _, row := range e.libraryUtilityRows(ctx, user, media, hc, max(1, limit), allow) {
-		if p := pl.match(row); p != nil && p.active(user.ID, hc) {
-			out = append(out, row.Hub)
-		}
+	for _, row := range e.utilityRowsForPlan(ctx, user, media, hc, max(1, limit), allow, pl) {
+		out = append(out, row.Hub)
 	}
 	return out
 }

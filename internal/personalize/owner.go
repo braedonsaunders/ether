@@ -563,27 +563,49 @@ func (e *Engine) filterLibraryCandItems(ctx context.Context, sectionID int, item
 // libraryUtilityRows supplies the same catalogue feeds to the console and
 // the shared app candidate path.
 func (e *Engine) libraryUtilityRows(ctx context.Context, user *core.User, section core.MediaType, hc core.HubContext, limit int, allow func(context.Context, *core.User, *core.Title) bool) []core.HomeRow {
+	return e.utilityRowsForPlan(ctx, user, section, hc, limit, allow, nil)
+}
+
+// The owner preview includes hidden rows. App requests pass their plan so
+// a row that won't be served needs no history, Home or catalogue reads.
+func (e *Engine) utilityRowsForPlan(ctx context.Context, user *core.User, section core.MediaType, hc core.HubContext, limit int, allow func(context.Context, *core.User, *core.Title) bool, plan *pagePlan) []core.HomeRow {
 	ctx = core.WithCatalogViewer(ctx, user)
 	id := hc.SectionID
 	prefix := sectionPrefix(section)
 	suffix := fmt.Sprint(id)
-	var progress []candItem
-	for _, it := range e.continueItems(ctx, user, max(50, limit)) {
-		if (section == "" || (section == core.TypeMovie) == (it.t.Type == core.TypeMovie)) && (allow == nil || allow(ctx, user, &it.t)) {
-			progress = append(progress, it)
+	active := func(hubID, kind string) bool {
+		if plan == nil {
+			return true
+		}
+		// Checked before the row is built: match reads only HubID and Kind
+		// for these rows (legacyRow leaves Present empty).
+		rule := plan.match(core.HomeRow{HubID: hubID, Kind: kind})
+		return rule != nil && rule.active(user.ID, hc)
+	}
+	var rows []core.HomeRow
+	progressID := prefix + ".inprogress." + suffix
+	if active(progressID, KindContinue) {
+		var progress []candItem
+		for _, it := range e.continueItems(ctx, user, max(50, limit)) {
+			if (section == "" || (section == core.TypeMovie) == (it.t.Type == core.TypeMovie)) && (allow == nil || allow(ctx, user, &it.t)) {
+				progress = append(progress, it)
+			}
+		}
+		progress = oneResumePerShow(e.filterLibraryCandItems(ctx, id, progress))
+		if len(progress) > 0 {
+			rows = append(rows, legacyRow(progressID, "Continue Watching", KindContinue,
+				"Titles you're part-way through in this library.", progress[:min(len(progress), limit)]))
 		}
 	}
-	progress = oneResumePerShow(e.filterLibraryCandItems(ctx, id, progress))
-	var rows []core.HomeRow
-	if len(progress) > 0 {
-		rows = append(rows, legacyRow(prefix+".inprogress."+suffix, "Continue Watching", KindContinue,
-			"Titles you're part-way through in this library.", progress[:min(len(progress), limit)]))
+	recentID := prefix + ".recentlyadded." + suffix
+	if !active(recentID, KindRecentlyAdded) {
+		return rows
 	}
 	pl := e.planFor(ctx, user.ID, e.sectionFor(section, hc))
 	skip := e.recentlyAddedHomeKeys(ctx, user, hc, pl)
 	recent := e.recentlyAddedForSection(ctx, user, section, id, limit, skip, allow)
 	if len(recent) > 0 {
-		rows = append(rows, legacyRow(prefix+".recentlyadded."+suffix, "Recently Added", KindRecentlyAdded,
+		rows = append(rows, legacyRow(recentID, "Recently Added", KindRecentlyAdded,
 			"The newest additions to this library.", recent))
 	}
 	return rows
