@@ -405,5 +405,32 @@ func (r *KindResolver) openPluginRelease(ctx context.Context, ref core.PluginRel
 		}
 		return nil, err
 	}
+	if pluginAudioStream(bs, rel, mime) {
+		// Playback reads this source in 64 KiB to 1 MiB pieces and the plugin's
+		// host answers each Range after a full round trip (Easynews: 1.4 s), so
+		// small reads cap delivery below an audio bitrate. Serve them from
+		// 1 to 4 MiB windows. Video plugin streams are left as they were.
+		bs = kindstream.NewWindowedReadAhead(bs, kindstream.WindowedReadAheadMin, kindstream.WindowedReadAheadMax)
+	}
 	return kindstream.MediaSource(bs, rel.ID), nil
+}
+
+// pluginAudioStream reports whether an opened plugin stream is a bounded
+// audio file: by the release category (Audio, 3000s), a declared audio MIME
+// or an audio file extension, and small enough that two windows are noise.
+func pluginAudioStream(bs kindstream.ByteSource, rel core.Release, mime string) bool {
+	if bs == nil || bs.Size() <= 0 || bs.Size() > 2<<30 {
+		return false
+	}
+	if rel.Category >= 3000 && rel.Category < 4000 {
+		return true
+	}
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(firstNonEmpty(mime, bs.MIME()))), "audio/") {
+		return true
+	}
+	switch strings.ToLower(filepath.Ext(bs.Name())) {
+	case ".flac", ".mp3", ".m4a", ".aac", ".ogg", ".opus", ".wav", ".alac", ".wma", ".ape", ".aiff", ".aif":
+		return true
+	}
+	return false
 }
