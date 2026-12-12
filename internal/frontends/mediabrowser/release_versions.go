@@ -45,17 +45,17 @@ const (
 // detailVariantBudget for it so the first open can already list versions.
 // The resolver returns nil (nothing to wait for) when results are cached,
 // a search is cooling off, or both refill slots are busy.
-func (i *instance) refillDetailSearch(r *http.Request, title frontend.Title) {
+func (i *instance) refillDetailSearch(r *http.Request, title frontend.Title) bool {
 	if i.host.Editions == nil || r == nil || title.Key.IsPluginKey() || title.Key.IsLocalPersonalKey() || (title.Type != "movie" && title.Type != "episode") {
-		return
+		return false
 	}
 	if !title.Released.IsZero() && title.Released.After(time.Now()) {
-		return
+		return false
 	}
 	t := title
 	done := i.host.Editions.RefillSearchCache(&t)
 	if done == nil {
-		return
+		return true
 	}
 	budget := detailVariantBudget
 	if frontend.JellyfinAndroidTVClient(device(r).Client) {
@@ -65,9 +65,11 @@ func (i *instance) refillDetailSearch(r *http.Request, title frontend.Title) {
 	defer timer.Stop()
 	select {
 	case <-done:
+		return true
 	case <-timer.C:
 	case <-r.Context().Done():
 	}
+	return false
 }
 
 // autoVersionName is the label the app shows for the automatic pick; it
@@ -589,7 +591,7 @@ func (i *instance) selectedVersionSource(r *http.Request, v *frontend.Viewer, ti
 // explicit release or existing editions it keeps the historical shape; with
 // neither, and when the ranked release variants are available, it lists Auto
 // followed by the variants. Returns nil when no source applies.
-func (i *instance) detailSources(r *http.Request, v *frontend.Viewer, token string, d frontend.ItemDetail, key frontend.RatingKey, releaseID string) []any {
+func (i *instance) detailSources(r *http.Request, v *frontend.Viewer, token string, d *frontend.ItemDetail, key frontend.RatingKey, releaseID string) []any {
 	sources := make([]any, 0, len(d.Versions))
 	var defaultSource map[string]any
 	scope, scopeErr := i.versionScope(r, v)
@@ -600,11 +602,16 @@ func (i *instance) detailSources(r *http.Request, v *frontend.Viewer, token stri
 			return versionSources
 		}
 	}
-	if releaseID == "" && scopeErr == nil && v != nil && len(d.Versions) > 0 && strings.HasPrefix(d.Versions[0].ID, frontend.VersionSelectorPrefix) {
-		// Configured version slots list without the search, but a picked
-		// slot plays from it: start it now, as the Plex detail page does,
-		// without holding the page. Local editions never search.
-		frontend.RefillDetailSearch(i.host.Editions, v.ID, device(r).ID, d.Title)
+	if releaseID == "" && scopeErr == nil && v != nil && scope.Device.ID != "" &&
+		len(d.Versions) > 0 && strings.HasPrefix(d.Versions[0].ID, frontend.VersionSelectorPrefix) &&
+		!frontend.DetailBurst(v.ID, scope.Device.ID, d.Title.Key) && i.refillDetailSearch(r, d.Title) {
+		// Read the same cache-only detail projection again so release facts
+		// can fill the slots while unfilled slots keep their selectors.
+		ctx := frontend.WithColdDetail(i.identityContext(r), key)
+		refreshed, err := i.host.Experience.Item(ctx, frontend.ItemRequest{Viewer: v, Device: scope.Device, Key: key})
+		if err == nil && len(refreshed.Versions) > 0 {
+			d.Versions = refreshed.Versions
+		}
 	}
 	needDefault := scopeErr != nil || len(d.Versions) == 0
 	// autoListed is set once the Auto slot is listed: it is the item's

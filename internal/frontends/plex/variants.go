@@ -897,8 +897,8 @@ func (s *Server) prepareForRelease(ctx context.Context, user *frontend.User, key
 	return s.plexSources().Prepare(ctx, user, key, caps, releaseID, exact, decisionSourceWait)
 }
 
-// variantWatchSchedule is when a detail page rendered with a single version
-// checks again for more: the release search the page view started usually
+// variantWatchSchedule is when a detail page with an incomplete version menu
+// checks again: the release search the page view started usually
 // finishes within seconds, and Plex apps load a detail page only once.
 var variantWatchSchedule = []time.Duration{3 * time.Second, 3 * time.Second, 4 * time.Second, 5 * time.Second, 10 * time.Second, 15 * time.Second}
 
@@ -912,11 +912,16 @@ type variantWatches struct {
 	pending map[string]bool
 }
 
-// watchVariants follows a detail page that showed one version because the
-// title's search was not cached yet (#214). When a version list appears,
+func placeholderSlot(v frontend.ReleaseVariant) bool {
+	return strings.HasPrefix(v.ID, frontend.VersionSelectorPrefix) &&
+		(v.Release.ID == "" || strings.HasPrefix(v.Release.ID, frontend.VersionSelectorPrefix))
+}
+
+// watchVariants follows a detail page that showed one version or placeholder
+// slots. When the version menu changes,
 // a library timeline entry tells the open page to reload, as PMS does on a
 // metadata change, so Play Version is there without leaving the page.
-func (s *Server) watchVariants(pr *Request, t *frontend.Title) {
+func (s *Server) watchVariants(pr *Request, t *frontend.Title, placeholders ...string) {
 	if s.svc().variants == nil || pr == nil || pr.User == nil || t == nil || s.isExpKindKey(t.Key) {
 		return
 	}
@@ -932,8 +937,9 @@ func (s *Server) watchVariants(pr *Request, t *frontend.Title) {
 	s.variantWatch.pending[key] = true
 	s.variantWatch.mu.Unlock()
 	caps := s.clientCapsForKey(pr, t.Key)
+	slots, _ := s.svc().variants.(frontend.VersionSlots)
 	choices, watchingChoices := s.svc().variants.(frontend.ReleaseChoiceSource)
-	watchingChoices = watchingChoices && s.canChooseRelease(pr.User)
+	watchingChoices = watchingChoices && len(placeholders) == 0 && s.canChooseRelease(pr.User)
 	if watchingChoices {
 		caps = s.releaseChoiceCaps(pr, t.Key)
 	}
@@ -965,7 +971,16 @@ func (s *Server) watchVariants(pr *Request, t *frontend.Title) {
 			vctx, cancel := context.WithTimeout(s.ctx, variantRenderBudget)
 			req := frontend.ResolveRequest{Title: &title, Client: caps, User: &user}
 			var updated bool
-			if watchingChoices {
+			if len(placeholders) > 0 && slots != nil {
+				readCtx := frontend.WithColdDetail(frontend.WithLocalResponse(vctx), title.Key)
+				vs, err := slots.VersionSlots(readCtx, req, frontend.MaxVariants, true)
+				updated = err == nil && len(vs) > 0 && !placeholderSlot(vs[0]) &&
+					slices.ContainsFunc(placeholders, func(id string) bool {
+						return !slices.ContainsFunc(vs, func(v frontend.ReleaseVariant) bool {
+							return v.ID == id && placeholderSlot(v)
+						})
+					})
+			} else if watchingChoices {
 				vs, err := choices.ReleaseChoices(frontend.WithLocalResponse(vctx), req, false)
 				updated = err == nil && slices.ContainsFunc(vs, func(v frontend.ReleaseVariant) bool {
 					return v.Availability != frontend.VersionUnavailable

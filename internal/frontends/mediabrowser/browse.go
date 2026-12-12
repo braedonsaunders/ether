@@ -791,7 +791,7 @@ func (i *instance) browseRoutes() error {
 			dto["EnableMediaSourceDisplay"] = false
 		}
 		if !mbIsBookItem(d.Title) && (len(d.Versions) > 0 || d.Title.Type == "movie" || d.Title.Type == "episode") {
-			sources := i.detailSources(r, v, token, d, key, releaseID)
+			sources := i.detailSources(r, v, token, &d, key, releaseID)
 			sourceDetail := d
 			if sources == nil && versionID != "" && i.protocol == "jellyfin" {
 				sources = []any{i.selectedVersionSource(r, v, d.Title, key, versionID, releaseID)}

@@ -991,6 +991,17 @@ func (s *Server) mediaForWithInfo(ctx context.Context, pr *Request, t *frontend.
 		} else {
 			versions, err = source.VersionSlots(vctx, req, frontend.MaxVariants, withVariants && withStreams)
 			if err == nil && len(versions) > 0 && singleDetail && withVariants {
+				if ps == nil && pr.detailRefillRequested {
+					var placeholders []string
+					for _, v := range versions {
+						if placeholderSlot(v) {
+							placeholders = append(placeholders, v.ID)
+						}
+					}
+					if len(placeholders) > 0 {
+						s.watchVariants(pr, t, placeholders...)
+					}
+				}
 				versions = s.appendReleaseChoices(ctx, pr, t, req, versions)
 			}
 		}
