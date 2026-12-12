@@ -181,7 +181,7 @@ func extractEpisodeTitleMatcher(name string, requireEvidence bool) (func(string)
 // half of a dotted layout once the name is spaced ("AAC2.0" -> "AAC2 0",
 // "DTS5.1" -> "DTS5 1"). The codec alone is listed above; with the count it
 // was read as an episode title word.
-var reAudioChannelTag = regexp.MustCompile(`^(?:AAC|AC3|EAC3|DD|DDP|DTS|DTSHD|TRUEHD|OPUS|FLAC|LPCM|PCM)[0-9]$`)
+var reAudioChannelTag = regexp.MustCompile(`^(?:AAC|AC3|EAC3|DD\+|DDP?|DTS(?:-?HD)?|TRUEHD|OPUS|FLAC|LPCM|PCM)[0-9]$`)
 
 // splitEpisodeTail divides what follows an episode marker into subtitle words
 // and the release metadata from the first technical word on. boundary reports
@@ -408,7 +408,7 @@ func DropTitleCrosses(title string) string {
 	if !strings.ContainsAny(title, "×xX") {
 		return title
 	}
-	fields := strings.Fields(strings.ReplaceAll(title, "×", " x "))
+	fields := strings.Fields(strings.ReplaceAll(title, "×", " "))
 	out := make([]string, 0, len(fields))
 	for i, f := range fields {
 		if (f == "x" || f == "X") && i > 0 && i < len(fields)-1 {
