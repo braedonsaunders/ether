@@ -1630,7 +1630,8 @@ type SessionCapabilities struct {
 func ValidClientThroughput(bps float64) bool { return core.ValidClientThroughput(bps) }
 
 type Timeline struct {
-	SourceError bool `json:"sourceError,omitempty"`
+	DecoderError bool `json:"decoderError,omitempty"`
+	SourceError  bool `json:"sourceError,omitempty"`
 	// Started marks an explicit player start, including item-only reports.
 	Started bool `json:"started,omitempty"`
 	// ThroughputBps is optional client download telemetry in bits/s.

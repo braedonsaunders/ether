@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"maps"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -28,6 +29,7 @@ func init() {
 		PRIMARY KEY (viewer_id, protocol, device_id)
 	);
 	CREATE INDEX sessions_play_caps_updated ON sessions_play_caps(updated_at);`)
+	store.Register("sessions_play_caps", 2, `ALTER TABLE sessions_play_caps ADD COLUMN failed_video TEXT NOT NULL DEFAULT '{}';`)
 	store.RegisterViewerTable("sessions_play_caps", "sessions_play_caps", "viewer_id", store.ViewerMergeMove, "protocol", "device_id")
 }
 
@@ -129,4 +131,107 @@ func (b *Broker) loadPlayCaps(ctx context.Context, key deviceKey) (core.ClientCa
 	b.playCapsLog().Info("play caps loaded from database", "protocol", key.protocol, "age_ms", age.Milliseconds(),
 		"duration_ms", time.Since(started).Milliseconds())
 	return stored.unpack(), at, true
+}
+
+// startupVideoFailures returns the lowest observed failed height per codec
+// on this device. Failed decoder observations live alongside the declaration
+// so a client posting the same optimistic caps cannot overwrite them.
+func (b *Broker) startupVideoFailures(ctx context.Context, key deviceKey) map[string]int {
+	if b.deps.DB == nil {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		return b.playCapsByDevice[key].failedVideo
+	}
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	var data string
+	if err := b.deps.DB.QueryRowContext(ctx, `SELECT failed_video FROM sessions_play_caps WHERE viewer_id=? AND protocol=? AND device_id=?`,
+		key.viewer, string(key.protocol), key.device).Scan(&data); err != nil {
+		return nil
+	}
+	var failed map[string]int
+	if json.Unmarshal([]byte(data), &failed) != nil {
+		return nil
+	}
+	return failed
+}
+
+func addStartupVideoFailure(failed map[string]int, codec string, height int) bool {
+	previous := failed[codec]
+	if previous > 0 {
+		if previous <= height {
+			return false
+		}
+	} else if len(failed) >= 16 {
+		return false
+	}
+	failed[codec] = height
+	return true
+}
+
+func (b *Broker) rememberStartupVideoFailure(ctx context.Context, s *brokerSession, codec string, height int) {
+	if s.public.Device.ID == "" || len(s.public.Device.ID) > 1024 || len(codec) > 32 {
+		return
+	}
+	key := deviceKey{viewer: s.public.ViewerID, protocol: s.public.Protocol, device: s.public.Device.ID}
+	if b.deps.DB == nil {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		entry, exists := b.playCapsByDevice[key]
+		if !exists && len(b.playCapsByDevice) >= maxRememberedPlayCaps {
+			return
+		}
+		entry.failedVideo = maps.Clone(entry.failedVideo)
+		if entry.failedVideo == nil {
+			entry.failedVideo = make(map[string]int)
+		}
+		if addStartupVideoFailure(entry.failedVideo, codec, height) {
+			b.playCapsByDevice[key] = entry
+		}
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	defer cancel()
+	if err := b.persistStartupVideoFailure(ctx, key, s.caps, codec, height); err != nil {
+		b.playCapsLog().Warn("playback decoder observation could not be stored", "protocol", key.protocol, "err", err)
+	}
+}
+
+func (b *Broker) persistStartupVideoFailure(ctx context.Context, key deviceKey, caps core.ClientCaps, codec string, height int) error {
+	data, err := json.Marshal(packPlayCaps(caps))
+	if err != nil || len(data) > maxStoredPlayCaps {
+		return err
+	}
+	_, err = b.deps.DB.ExecContext(ctx, `INSERT INTO sessions_play_caps(viewer_id,protocol,device_id,caps,updated_at)
+		VALUES(?,?,?,?,?) ON CONFLICT(viewer_id,protocol,device_id) DO NOTHING`, key.viewer, string(key.protocol), key.device, string(data), b.deps.Now().UnixMilli())
+	if err != nil {
+		return err
+	}
+	// Compare and swap protects concurrent observations on different nodes.
+	for {
+		var previous string
+		if err := b.deps.DB.QueryRowContext(ctx, `SELECT failed_video FROM sessions_play_caps WHERE viewer_id=? AND protocol=? AND device_id=?`,
+			key.viewer, string(key.protocol), key.device).Scan(&previous); err != nil {
+			return err
+		}
+		failed := make(map[string]int)
+		if err := json.Unmarshal([]byte(previous), &failed); err != nil {
+			return err
+		}
+		if !addStartupVideoFailure(failed, codec, height) {
+			return nil
+		}
+		data, err := json.Marshal(failed)
+		if err != nil {
+			return err
+		}
+		result, err := b.deps.DB.ExecContext(ctx, `UPDATE sessions_play_caps SET failed_video=?
+			WHERE viewer_id=? AND protocol=? AND device_id=? AND failed_video=?`, string(data), key.viewer, string(key.protocol), key.device, previous)
+		if err != nil {
+			return err
+		}
+		if rows, err := result.RowsAffected(); err != nil || rows > 0 {
+			return err
+		}
+	}
 }

@@ -18,9 +18,10 @@ const playCapsTTL = 7 * 24 * time.Hour
 const maxRememberedPlayCaps = 4096
 
 type rememberedPlayCaps struct {
-	caps   core.ClientCaps
-	at     time.Time
-	stored time.Time // when this declaration was last written to the database
+	failedVideo map[string]int
+	caps        core.ClientCaps
+	at          time.Time
+	stored      time.Time // when this declaration was last written to the database
 }
 
 var _ frontend.DetailWarmer = (*Broker)(nil)
@@ -130,7 +131,7 @@ func (b *Broker) storePlayCaps(ctx context.Context, viewer int64, protocol front
 	if write {
 		stored = now
 	}
-	b.playCapsByDevice[key] = rememberedPlayCaps{caps: caps, at: now, stored: stored}
+	b.playCapsByDevice[key] = rememberedPlayCaps{caps: caps, at: now, stored: stored, failedVideo: prev.failedVideo}
 	b.mu.Unlock()
 	if write {
 		b.persistPlayCaps(ctx, key, caps, now)
@@ -144,7 +145,7 @@ func (b *Broker) rememberedPlayCaps(ctx context.Context, viewer int64, protocol 
 	b.mu.Lock()
 	e, ok := b.playCapsByDevice[key]
 	b.mu.Unlock()
-	if ok && b.deps.Now().Sub(e.at) <= playCapsTTL {
+	if ok && !e.at.IsZero() && b.deps.Now().Sub(e.at) <= playCapsTTL {
 		return copyRequest(frontend.PlanRequest{Caps: e.caps}).Caps, true
 	}
 	caps, at, ok := b.loadPlayCaps(ctx, key)

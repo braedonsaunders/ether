@@ -249,7 +249,7 @@ func (m *Manager) noteFailedStart(id, message, reason string, refusal bool) {
 	if s := m.lookup(id); s != nil && reason != "" {
 		clean := OwnerError(errors.New(reason))
 		s.mu.Lock()
-		if refusal && (s.closed || s.caps.NoPlaybackTelemetry || !s.exp.pictureAt.IsZero()) {
+		if s.closed || s.caps.NoPlaybackTelemetry || !s.exp.pictureAt.IsZero() {
 			s.mu.Unlock()
 			return
 		}

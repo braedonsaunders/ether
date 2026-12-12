@@ -1321,6 +1321,9 @@ const (
 )
 
 type Decision struct {
+	// StartupAVC identifies the SDR H.264 retry for delivery adapters.
+	StartupAVC bool `json:"startupAVC,omitempty"`
+
 	// ColdSourceOpening identifies an encoded opening selected before a source
 	// delivery rate was known. It is local to the planner and encoder.
 	ColdSourceOpening bool `json:"-"`

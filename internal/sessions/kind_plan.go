@@ -245,7 +245,7 @@ func (b *Broker) planKind(ctx context.Context, req frontend.PlanRequest, v *core
 		}
 		req.Intent.Options = selected
 	}
-	dec, originalChoice, err := b.admitWithClientCap(ps, &req, clientCap, b.admitPlanDecision)
+	dec, originalChoice, err := b.admitWithClientCap(ps, &req, clientCap, b.startupAdmission(ctx))
 	if err != nil {
 		if req.Protocol == "vela" && req.Intent.ExactVersion {
 			if refusal := versionIneligibility(err); refusal != nil {

@@ -140,6 +140,16 @@ func (b *Broker) planPlexAdmission(ctx context.Context, req frontend.PlanRequest
 	if err != nil {
 		return frontend.PlayPlan{}, err
 	}
+	recovery := req
+	recovery.Caps, recovery.Intent.Options = caps, opts
+	if b.applyStartupRecovery(ctx, &recovery, media, directFileDecision(media, opts)) ||
+		b.applyStartupRecovery(ctx, &recovery, media, dec) {
+		dec, err = b.decideProfile(ps, recovery)
+		if err != nil {
+			return frontend.PlayPlan{}, err
+		}
+		caps, opts = recovery.Caps, recovery.Intent.Options
+	}
 	if videoOff && decisionEncodesVideo(dec, media) {
 		return frontend.PlayPlan{}, &frontend.NoCompatiblePathError{
 			RejectedPaths: []frontend.RejectedPlaybackPath{{Path: "video", Reasons: []string{reasonVideoTranscodingOff}}},

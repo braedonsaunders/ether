@@ -1307,7 +1307,11 @@ func (b *Broker) plan(ctx context.Context, req frontend.PlanRequest, play bool) 
 		req.Intent.AdaptiveHLS = false
 	}
 	sourceChosenAt := b.deps.Now()
-	dec, originalChoice, err := b.admitWithClientCap(ps, &req, planClientCap, b.admitPlanDecision)
+	admit := b.admitPlanDecision
+	if play && !selectedDisc {
+		admit = b.startupAdmission(ctx)
+	}
+	dec, originalChoice, err := b.admitWithClientCap(ps, &req, planClientCap, admit)
 	decisionAt := b.deps.Now()
 	if err != nil {
 		if req.Protocol == "vela" && req.Intent.ExactVersion && !discStart {
@@ -2045,7 +2049,8 @@ func (b *Broker) Report(ctx context.Context, a frontend.SessionAccess, id string
 			return nil
 		}
 	}
-	if t.SourceError {
+	if t.SourceError || t.DecoderError {
+		b.noteStartupVideoFailure(ctx, s, true)
 		b.notePlayerFailure(s, t.State == "stopped")
 	}
 	if s.live {
@@ -2066,6 +2071,9 @@ func (b *Broker) Report(ctx context.Context, a frontend.SessionAccess, id string
 		return nil
 	}
 	if mediaBrowserStopWithoutProgress(s.public.Protocol, t) {
+		if !t.SourceError {
+			b.noteStartupVideoFailure(ctx, s, false)
+		}
 		return b.stopLocked(ctx, s)
 	}
 	if err := b.observeSubtitleSelection(ctx, s, t); err != nil && !errors.Is(err, core.ErrSourceChanged) {
@@ -2163,6 +2171,9 @@ func (b *Broker) Report(ctx context.Context, a frontend.SessionAccess, id string
 		reserved = false
 	}
 	if t.State == "stopped" {
+		if !t.SourceError && !t.DecoderError {
+			b.noteStartupVideoFailure(ctx, s, false)
+		}
 		return b.stopLocked(ctx, s)
 	}
 	if err = b.saveNeutralBinding(ctx, id, true); err != nil {
@@ -2349,6 +2360,7 @@ func (b *Broker) ReportItemProgress(ctx context.Context, a frontend.SessionAcces
 		b.mu.Unlock()
 		for _, s := range toStop {
 			if t.SourceError {
+				b.noteStartupVideoFailure(ctx, s, true)
 				b.notePlayerFailure(s, true)
 			}
 			if err := b.stopLocked(ctx, s); err != nil {

@@ -255,6 +255,21 @@ func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id s
 	qualityChanged := req.MaxHeight != nil && *req.MaxHeight >= 0 && (req.Format == frontend.StreamHLS || req.Format == frontend.StreamDASH)
 	tracksChanged := req.AudioStream != nil || req.SubtitleStream != nil || qualityChanged
 	reencode := req.ReencodeVideo && (s.opts.DirectStream || s.decision.VideoCopy)
+	recovering := false
+	if !req.PrepareOnly && (req.ReencodeVideo || (s.format != "" && req.Format != s.format)) && !s.caps.StartupAVC {
+		b.noteStartupVideoFailure(ctx, s, req.ReencodeVideo)
+		if ps, ok := b.deps.Playback.Session(s.playID); ok && ps != nil {
+			d := s.decision
+			if ps.DeliveryDecision != nil {
+				d = *ps.DeliveryDecision
+			}
+			retry := frontend.PlanRequest{Viewer: viewer, Device: s.public.Device, Protocol: s.public.Protocol, Item: s.public.Item, Caps: s.caps, Intent: frontend.PlayIntent{Options: s.opts, AllowTranscoding: s.allowTranscoding}}
+			if b.applyStartupRecovery(ctx, &retry, ps.Info, d) {
+				s.caps, s.opts = retry.Caps, retry.Intent.Options
+				recovering, reencode = true, true
+			}
+		}
+	}
 	explicitAdaptiveCap := s.decision.ClientOpeningCapKbps > 0 && req.AdaptiveMaxBitrate > 0 && !req.PrepareOnly
 	if req.RestoreVideoCopy && (s.public.Protocol != "vela" || req.Format != frontend.StreamHLS ||
 		s.decision.ClientOpeningCopyKbps <= 0 || !s.opts.DirectStream || reencode) {
@@ -694,6 +709,9 @@ func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id s
 		live.segmentDuration = req.SegmentDuration
 		live.adaptiveHLS = adaptive
 		live.adaptiveMaxBitrate = req.AdaptiveMaxBitrate
+		if recovering {
+			live.caps, live.opts = s.caps, s.opts
+		}
 		if tracksChanged || reencode {
 			// A server handoff replaces the active output. Keep the original
 			// file available for an explicit switch back.
@@ -817,6 +835,15 @@ func (b *Broker) httpOutputDecision(ps *core.PlaySession, caps core.ClientCaps, 
 		if fallback, ok := b.mediaBrowserFallback(ps, caps, opts, allowTranscoding, "http"); ok {
 			return fallback, true
 		}
+	}
+	if caps.StartupAVC {
+		var ok bool
+		dec, ok = constrainedH264(dec, ps.Info, caps, b.h264EncoderVerified())
+		if !ok || dec.VideoCopy || dec.VideoCodec != "h264" {
+			return dec, false
+		}
+		dec.StartupAVC = true
+		matched = profileDeliveryAllowed(caps.Profiles, dec, ps.Info, "http")
 	}
 	if b.videoOff(caps) && decisionEncodesVideo(dec, ps.Info) {
 		return dec, false

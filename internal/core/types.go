@@ -781,6 +781,9 @@ type ClientCaps struct {
 	// instead of stream-copying video. Direct play of the original file is
 	// unaffected (additive).
 	AlwaysEncodeVideo bool `json:"alwaysEncodeVideo,omitempty"`
+
+	// StartupAVC marks a playback retry constrained to SDR H.264.
+	StartupAVC bool `json:"startupAVC,omitempty"`
 }
 
 // SourceCompatibilityCaps keeps device capabilities and removes delivery caps.

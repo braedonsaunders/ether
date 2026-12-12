@@ -1291,6 +1291,14 @@ func directFileDecision(info core.MediaInfo, opts core.DecideOptions) core.Decis
 }
 
 func (b *Broker) decideProfile(ps *core.PlaySession, req frontend.PlanRequest) (core.Decision, error) {
+	if req.Caps.StartupAVC && ps != nil && ps.Info.Video() != nil {
+		b.forceStartupAVC(&req)
+		return b.decideStartupAVC(ps, req)
+	}
+	return b.decideProfileOutput(ps, req)
+}
+
+func (b *Broker) decideProfileOutput(ps *core.PlaySession, req frontend.PlanRequest) (core.Decision, error) {
 	if ps == nil {
 		return core.Decision{}, core.ErrNotFound
 	}
@@ -1351,7 +1359,9 @@ func (b *Broker) decideProfile(ps *core.PlaySession, req frontend.PlanRequest) (
 		}
 	}
 
-	req.Caps = applyProfileRangeCaps(req.Caps)
+	if !req.Caps.StartupAVC {
+		req.Caps = applyProfileRangeCaps(req.Caps)
+	}
 	reject := func(path, reason string) {
 		for _, prior := range rejected {
 			if prior.Path == path && slices.Contains(prior.Reasons, reason) {
@@ -1448,6 +1458,12 @@ func (b *Broker) decideProfile(ps *core.PlaySession, req frontend.PlanRequest) (
 			continue
 		}
 		tryOutput := func(videoCodecs, audioCodecs []string) (core.Decision, bool) {
+			if req.Caps.StartupAVC {
+				if !profileContains(videoCodecs, "h264") {
+					return core.Decision{}, false
+				}
+				videoCodecs = []string{"h264"}
+			}
 			caps := req.Caps
 			caps.VideoCodecs = videoCodecs
 			caps.AudioCodecs = audioCodecs
