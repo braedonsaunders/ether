@@ -2,12 +2,12 @@ import {
   Alert,
   AlertDescription,
   Button,
+  SettingsRow,
   SettingsSection,
   Spinner,
 } from "@braedonsaunders/appkit-ui";
 import { useCallback, useEffect, useState } from "react";
 import { CopyButton } from "../../components/CopyButton";
-import { SettingsRow } from "../../components/SettingsRow";
 import { t, tx } from "../../i18n";
 import {
   safeActivateUrl,
@@ -151,9 +151,9 @@ function PortalTraktSession({ token }: { token: string }) {
   const activateUrl = safeActivateUrl(device?.verificationUrl);
 
   return (
-    <SettingsSection title="Trakt">
+    <SettingsSection>
       <SettingsRow
-        title="Trakt"
+        title={<h2 className="font-semibold">Trakt</h2>}
         description={
           status.connected
             ? status.username
