@@ -97,12 +97,14 @@ func ReserveBackground(ctx context.Context, resource, source string, reserved in
 type backgroundReceiptKey struct{}
 
 // BackgroundReceipt is what one ReserveBackground charged: the allowance
-// (bucket), the day it was charged on, and how much is still refundable.
+// (bucket), the day it was charged on, and how much is still refundable,
+// or for a whole request, how to hand it back.
 type BackgroundReceipt struct {
 	mu     sync.Mutex
 	day    string
 	bucket string
 	left   int64
+	undo   []func()
 }
 
 // BackgroundReceiptFrom returns the receipt of the reservation ctx's spend
@@ -140,6 +142,31 @@ func (r *BackgroundReceipt) Refund(bucket string, n int64) (day string, units in
 	units = min(max(n, 0), r.left)
 	r.left -= units
 	return r.day, units, true
+}
+
+// OnUnused notes how to hand back one charge of a reservation made for a
+// whole request (an indexer hit or grab, which can charge several
+// allowances): settling that reservation with nothing used runs every fn
+// noted, once.
+func (r *BackgroundReceipt) OnUnused(fn func()) {
+	if r == nil || fn == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.undo = append(r.undo, fn)
+}
+
+// TakeUnused returns and forgets the hand-backs OnUnused noted.
+func (r *BackgroundReceipt) TakeUnused() []func() {
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	fns := r.undo
+	r.undo = nil
+	return fns
 }
 
 // ReleaseFeed describes an indexer's recent-release discovery capability.

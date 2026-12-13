@@ -67,12 +67,12 @@ func (s *Service) budgetContext(ctx context.Context, kind requestKind) context.C
 			return s.spendBytes(ctx, n, live.CheckBytes)
 		case "grab":
 			if kind != verifyCheck {
-				return s.spend(ctx, "grabs", n, int64(live.Grabs))
+				return s.spendUnused(ctx, "grabs", n, int64(live.Grabs))
 			}
 			grabMu.Lock()
 			defer grabMu.Unlock()
 			if grabAdmitted {
-				return s.spend(ctx, "grabs", n, int64(live.Grabs))
+				return s.spendUnused(ctx, "grabs", n, int64(live.Grabs))
 			}
 			_, err := s.spendPaced(ctx, "grabs", n, int64(live.Grabs))
 			grabAdmitted = err == nil
@@ -106,6 +106,7 @@ func (s *Service) budgetContext(ctx context.Context, kind requestKind) context.C
 			if err != nil {
 				return err
 			}
+			s.noteUnused(ctx, indexerDay, indexerBucket(f.ID), n)
 			isFeedPage := f.DailyFeedLimit > 0 && core.IndexerPurpose(ctx) == core.IndexerPurposeFeed
 			var pagesDay string
 			if isFeedPage {
@@ -113,6 +114,7 @@ func (s *Service) budgetContext(ctx context.Context, kind requestKind) context.C
 					s.refundDay(ctx, indexerDay, indexerBucket(f.ID), n)
 					return err
 				}
+				s.noteUnused(ctx, pagesDay, feedPagesBucket(f.ID), n)
 			}
 			if err := s.spendTotal(ctx, kind, budgets, sources, n); err != nil {
 				s.refundDay(ctx, indexerDay, indexerBucket(f.ID), n)
@@ -130,7 +132,7 @@ func (s *Service) budgetContext(ctx context.Context, kind requestKind) context.C
 // spendTotal admits n requests against the owner's daily total.
 func (s *Service) spendTotal(ctx context.Context, kind requestKind, budgets config.Availability, sources []core.ReleaseFeed, n int64) error {
 	if kind == verifyCheck {
-		return s.spend(ctx, "checkRequests", n, int64(budgets.CheckRequests))
+		return s.spendUnused(ctx, "checkRequests", n, int64(budgets.CheckRequests))
 	}
 	limit := int64(budgets.FeedRequests)
 	if kind != headPoll {
@@ -146,7 +148,7 @@ func (s *Service) spendTotal(ctx context.Context, kind requestKind, budgets conf
 		}
 		limit -= left
 	}
-	return s.spend(ctx, "feedRequests", n, max(0, limit))
+	return s.spendUnused(ctx, "feedRequests", n, max(0, limit))
 }
 
 // headPollsLeft counts the head polls still scheduled today (UTC) for the
@@ -285,7 +287,11 @@ func (s *Service) spendPaced(ctx context.Context, resource string, n, limit int6
 	if count == 0 {
 		return "", core.ErrBudgetExhausted
 	}
-	return now.Format("2006-01-02"), nil
+	day = now.Format("2006-01-02")
+	// A whole-request reservation never sent gets the unit back; the
+	// spacing stamp stays.
+	s.noteUnused(ctx, day, resource, n)
+	return day, nil
 }
 
 // used is today's count for an allowance.
@@ -337,9 +343,13 @@ func (s *Service) spendBytes(ctx context.Context, n, limit int64) error {
 // settle returns n reserved units a background read did not use. Only the
 // byte allowance is reserved ahead of an unknown cost. A reservation's
 // receipt bounds the refund to what it charged, on the day it charged;
-// without a noted charge the current day gets the bytes back.
+// without a noted charge the current day gets the bytes back. A whole
+// request reserved and never sent hands back what its receipt noted.
 func (s *Service) settle(ctx context.Context, resource string, n int64) {
 	if resource != "bytes" {
+		for _, undo := range core.BackgroundReceiptFrom(ctx).TakeUnused() {
+			undo()
+		}
 		return
 	}
 	if day, units, ok := core.BackgroundReceiptFrom(ctx).Refund("bytes", n); ok {
@@ -347,6 +357,21 @@ func (s *Service) settle(ctx context.Context, resource string, n int64) {
 		return
 	}
 	s.refund(ctx, "bytes", n)
+}
+
+// spendUnused is spend for one charge of a whole-request reservation
+// (core.ReserveBackground): if the request is never sent, the charge goes
+// back to the day it was made on.
+func (s *Service) spendUnused(ctx context.Context, kind string, n, limit int64) error {
+	day, err := s.spendDay(ctx, kind, n, limit)
+	if err == nil {
+		s.noteUnused(ctx, day, kind, n)
+	}
+	return err
+}
+
+func (s *Service) noteUnused(ctx context.Context, day, kind string, n int64) {
+	core.BackgroundReceiptFrom(ctx).OnUnused(func() { s.refundDay(ctx, day, kind, n) })
 }
 
 // refund returns n admitted requests that were not made after all.

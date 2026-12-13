@@ -231,12 +231,21 @@ func (c *Client) reserve(ctx context.Context, kind string) error {
 		return err
 	}
 	feed := kind == "hit" && core.IndexerPurpose(ctx) == core.IndexerPurposeFeed
-	if err := core.SpendBackground(ctx, kind, c.indexerID(), 1); err != nil {
+	settle, err := core.ReserveBackground(ctx, kind, c.indexerID(), 1)
+	if err != nil {
 		if errors.Is(err, core.ErrBudgetExhausted) {
 			return fmt.Errorf("%w: %w: %w", errLocalBudget, errSpeculativeShare, err)
 		}
 		return err
 	}
+	// Until the indexer budget below takes the request, nothing is sent:
+	// a refusal or error hands the background allowance back.
+	reserved := false
+	defer func() {
+		if !reserved {
+			settle(0)
+		}
+	}()
 	budgetError := func() error {
 		if background {
 			return fmt.Errorf("indexer %q %s budget: %w: %w: %w", c.Name(), kind, errLocalBudget, errSpeculativeShare, core.ErrBudgetExhausted)
@@ -274,6 +283,7 @@ func (c *Client) reserve(ctx context.Context, kind string) error {
 		}
 		total := c.mem.hits + c.mem.grabs
 		c.budgetMu.Unlock()
+		reserved = true
 		c.recordUsage(ctx, kind)
 		if !background {
 			c.emitBudgetWarning(day, kind, used, limit)
@@ -323,6 +333,7 @@ func (c *Client) reserve(ctx context.Context, kind string) error {
 	if err != nil {
 		return err
 	}
+	reserved = true
 	c.recordUsage(ctx, kind)
 	if !background && (limit > 0 || totalLimit > 0) && c.events != nil {
 		c.emitBudgetWarning(day, kind, used, limit)

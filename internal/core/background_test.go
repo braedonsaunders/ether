@@ -74,3 +74,45 @@ func TestReserveBackgroundWithoutBudgetOrCharge(t *testing.T) {
 		t.Fatal("a charge on another allowance refunded bytes")
 	}
 }
+
+// A whole-request reservation settled unused runs each noted hand-back
+// once, after cancellation too; a nil receipt ignores both calls.
+func TestReceiptHandsBackUnusedRequestOnce(t *testing.T) {
+	var nilReceipt *BackgroundReceipt
+	nilReceipt.OnUnused(func() { t.Fatal("ran on a nil receipt") })
+	if nilReceipt.TakeUnused() != nil {
+		t.Fatal("nil receipt returned hand-backs")
+	}
+	ran := 0
+	parent, cancel := context.WithCancel(context.Background())
+	ctx := WithBackgroundBudget(parent, func(ctx context.Context, _, _ string, n int64) error {
+		r := BackgroundReceiptFrom(ctx)
+		if n > 0 {
+			r.OnUnused(func() { ran++ })
+			r.OnUnused(func() { ran += 10 })
+			return nil
+		}
+		for _, fn := range r.TakeUnused() {
+			fn()
+		}
+		return nil
+	})
+	settle, err := ReserveBackground(ctx, "grab", "idx", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	settle(0)
+	settle(0)
+	if ran != 11 {
+		t.Fatalf("hand-backs ran %d, want each once (11)", ran)
+	}
+	used, err := ReserveBackground(ctx, "grab", "idx", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	used(1)
+	if ran != 11 {
+		t.Fatalf("a used request handed back: %d", ran)
+	}
+}
