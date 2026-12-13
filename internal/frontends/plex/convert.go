@@ -1412,16 +1412,38 @@ func (s *Server) issuedStreams(key frontend.RatingKey, ik playIdentityKey, media
 }
 
 func (s *Server) issuedStreamsWithSources(key frontend.RatingKey, ik playIdentityKey, mediaID int64, info frontend.MediaInfo, sel selection, u *frontend.User, requests ...*Request) ([]model.Stream, []int) {
-	return s.issuedStreamsWithSourcesMode(key, ik, mediaID, info, sel, u, estimatedAudioHide, requests...)
+	mode := estimatedAudioHide
+	// PM4K reads mediaChoice.audioStream.title whenever Media.audioCodec is
+	// non-empty and crashes with a "deleted or server disconnected" error if
+	// Part has no audio Stream. Keep one anonymous selected audio stream
+	// without guessed language or title metadata.
+	if len(requests) > 0 && requests[0] != nil &&
+		(strings.EqualFold(requests[0].Product, "PM4K") || strings.EqualFold(requests[0].Product, "Plex for Kodi")) {
+		mode = estimatedAudioAnonymous
+	}
+	return s.issuedStreamsWithSourcesMode(key, ik, mediaID, info, sel, u, mode, requests...)
 }
 
 func (s *Server) issuedStreamsWithSourcesMode(key frontend.RatingKey, ik playIdentityKey, mediaID int64, info frontend.MediaInfo, sel selection, u *frontend.User, mode estimatedAudioMode, requests ...*Request) ([]model.Stream, []int) {
 	out, src := s.renderStreamsWithMode(key, mediaID, info, sel, u, mode)
+	streamInfo := info
+	if mode == estimatedAudioAnonymous && frontend.HideEstimatedAudioTracks(info) {
+		streams := slices.Clone(info.Streams)
+		for _, pos := range src {
+			if pos >= 0 && pos < len(streams) && streams[pos].Type == "audio" {
+				streams[pos].Language = ""
+				streams[pos].ImplicitLanguage = ""
+				streams[pos].Title = ""
+				streams[pos].Default = true
+			}
+		}
+		streamInfo.Streams = streams
+	}
 	if ik.valid() && ik.key == key && s.playIDs != nil {
-		s.playIDs.issueStreams(ik, mediaID, out, src, info, s.now())
+		s.playIDs.issueStreams(ik, mediaID, out, src, streamInfo, s.now())
 	}
 	if len(requests) > 0 && requests[0] != nil {
-		projectStreamTitles(out, src, info, requests[0])
+		projectStreamTitles(out, src, streamInfo, requests[0])
 	}
 	return out, src
 }

@@ -57,3 +57,75 @@ func TestPM4KLibrarySlashCompatibility(t *testing.T) {
 		t.Errorf("restricted section: got %d, want 404", rec.Code)
 	}
 }
+
+func TestPM4KEstimatedMetadataKeepsAnonymousAudioStream(t *testing.T) {
+	singleLang := issue624PlaceholderInfo()
+	singleLang.Streams[1].Language = "ko"
+	singleLang.Streams[1].Title = "Guessed Track"
+
+	dualAudio := issue624PlaceholderInfo()
+	dualAudio.Streams[1].Language = "ko"
+	dualAudio.Streams[1].Title = "Guessed Track"
+	dualAudio.Streams = append(dualAudio.Streams, core.StreamInfo{
+		Index: 2, Type: "audio", Codec: "eac3", Language: "en", Channels: 6, ChannelLayout: "5.1(side)", SampleRate: 48000,
+	})
+
+	cases := []struct {
+		name      string
+		info      core.MediaInfo
+		wantCodec string
+	}{
+		{"single-labelled", singleLang, "aac"},
+		{"dual-audio", dualAudio, "eac3"},
+	}
+
+	paths := []string{
+		"/library/metadata/" + fightClub.Key.String() + "?checkFiles=1&includeChapters=1",
+		"/library/metadata/" + fightClub.Key.String() + "," + alien.Key.String() + "?checkFiles=1&includeChapters=1&includeMarkers=1",
+	}
+
+	for _, tc := range cases {
+		for _, product := range []string{"PM4K", "Plex for Kodi", "Plex Web"} {
+			for _, path := range paths {
+				t.Run(tc.name+"/"+product+"/"+path, func(t *testing.T) {
+					f := newFixture()
+					defer f.srv.Close()
+					f.playback.info = tc.info
+
+					rec := f.get(t, path, "X-Plex-Product", product, "X-Plex-Language", "en")
+					if rec.Code != http.StatusOK {
+						t.Fatalf("GET %s (%s): %d %s", path, product, rec.Code, rec.Body.String())
+					}
+					body := rec.Body.String()
+					tracks := audioTags(body)
+					if product == "Plex Web" {
+						if len(tracks) != 0 {
+							t.Fatalf("Plex Web should omit guessed audio tracks, got %d: %s", len(tracks), body)
+						}
+						return
+					}
+					wantCount := 1
+					if strings.Contains(path, ",") {
+						wantCount = 2
+					}
+					if len(tracks) != wantCount {
+						t.Fatalf("%s should keep one anonymous audio track per item (want %d, got %d): %s", product, wantCount, len(tracks), body)
+					}
+					for _, tag := range tracks {
+						if streamAttr(tag, "selected") != "1" || streamAttr(tag, "default") != "1" || streamAttr(tag, "codec") != tc.wantCodec {
+							t.Fatalf("unexpected anonymous audio stream: %s", tag)
+						}
+						if streamAttr(tag, "language") != "" || streamAttr(tag, "languageCode") != "" || streamAttr(tag, "languageTag") != "" || streamAttr(tag, "title") != "" {
+							t.Fatalf("anonymous audio stream leaked guessed identity: %s", tag)
+						}
+						for _, leaked := range []string{"Korean", "English", "Guessed Track"} {
+							if strings.Contains(streamAttr(tag, "displayTitle"), leaked) || strings.Contains(streamAttr(tag, "extendedDisplayTitle"), leaked) {
+								t.Fatalf("anonymous audio display title leaked %q: %s", leaked, tag)
+							}
+						}
+					}
+				})
+			}
+		}
+	}
+}
