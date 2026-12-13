@@ -73,6 +73,20 @@ func (a *App) buildSourceRole(ctx context.Context, cfg config.Config) error {
 		return err
 	}
 	a.resolver.SetBus(bus)
+	// This node adds and removes torrents on the shared debrid accounts, so it
+	// joins their add claims, removal checks and streaming leases.
+	a.debrid.SetCluster(bus)
+	// Streaming leases lapse during a long database outage; renew them the
+	// moment the database answers again.
+	unsubAvail := a.dbAvail.Subscribe(func(up bool) {
+		if up {
+			a.media.RefreshLeases()
+		}
+	})
+	a.closers = append(a.closers, func() {
+		unsubAvail()
+		a.debrid.SetCluster(nil)
+	})
 	a.sourceProber, err = transcode.NewSourceProber(transcode.SourceProbeOptions{FFprobePath: cfg.Transcode.FFprobePath, FFmpegPath: cfg.Transcode.FFmpegPath})
 	if err != nil {
 		return err
