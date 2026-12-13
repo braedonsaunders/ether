@@ -504,8 +504,25 @@ func (c *Catalog) CountBrowsable(ctx context.Context, typ core.MediaType) (int, 
 	return total, nil
 }
 
-// LibraryPosters returns the first poster paths for a library collage. It
-// reads the popularity index and does not hydrate title rows.
+// Collage poster reads. Today's order is current popularity on
+// catalog_titles; after the title index swap no index serves it for movies
+// and shows, so the read sorts every browsable title of the type.
+const postersByPopularity = `SELECT key, poster FROM catalog_titles WHERE type=? AND browsable=1 AND adult=0 AND poster<>'' ORDER BY popularity DESC LIMIT ?`
+
+// postersByRank walks the rank's _pop index (popularity as of the last
+// rebuild, ties in key order) and reads each title by key. CROSS JOIN keeps
+// the rank as SQLite's outer loop. The title row's browsable and adult are
+// checked too, with unary plus so they never pick an index: before the
+// title index swap a plain t.browsable=1 let SQLite probe
+// catalog_titles_browse_warm per rank row (8,000 movies: 0.05 ms to 15 ms).
+const postersByRank = `SELECT t.key, t.poster FROM catalog_rank r CROSS JOIN catalog_titles t ON t.key=r.key WHERE r.type=? AND r.browsable=1 AND r.adult=0 AND +t.browsable=1 AND +t.adult=0 AND t.poster<>'' ORDER BY r.rk ASC, r.key ASC LIMIT ?`
+
+// LibraryPosters returns the first poster paths for a library collage
+// without hydrating title rows. On SQLite, once the rank is built, it reads
+// them in rank order. PostgreSQL keeps today's query: there a writer that
+// began before a rebuild's swap can update the retired copy, reconciled
+// only by the catch-up passes after it, so the rank's flags can briefly
+// differ from the title's.
 func (c *Catalog) LibraryPosters(ctx context.Context, typ core.MediaType, limit int) ([]core.Title, error) {
 	if c == nil || c.db == nil {
 		return nil, fmt.Errorf("catalog: posters unavailable")
@@ -516,7 +533,11 @@ func (c *Catalog) LibraryPosters(ctx context.Context, typ core.MediaType, limit 
 	if limit <= 0 || limit > 16 {
 		limit = 16
 	}
-	rows, err := c.db.QueryContext(ctx, `SELECT key, poster FROM catalog_titles WHERE type=? AND browsable=1 AND adult=0 AND poster<>'' ORDER BY popularity DESC LIMIT ?`, string(typ), limit)
+	q := postersByPopularity
+	if c.rankReady.Load() && store.DialectOf(c.db) != store.Postgres {
+		q = postersByRank
+	}
+	rows, err := c.db.QueryContext(ctx, q, string(typ), limit)
 	if err != nil {
 		return nil, err
 	}

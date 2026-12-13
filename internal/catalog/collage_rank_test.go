@@ -1,0 +1,188 @@
+package catalog
+
+import (
+	"context"
+	"fmt"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
+)
+
+// On SQLite, library collage posters follow the popularity rank once it is
+// built:
+// popularity as of the last rebuild, ties in key order. Everything else
+// (browsable, adult, the poster itself) is current.
+func TestLibraryPostersFollowRank(t *testing.T) {
+	c := newChunkTestCatalog(t)
+	if store.DialectOf(c.db) == store.Postgres {
+		t.Skip("PostgreSQL keeps today's query")
+	}
+	ctx := context.Background()
+	rel := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
+	var titles []core.Title
+	for i := int64(1); i <= 30; i++ {
+		titles = append(titles, core.Title{Key: core.MovieKey(i), Type: core.TypeMovie, Title: fmt.Sprint("M", i), Released: rel, Popularity: float64(i), PosterPath: fmt.Sprintf("/m%d.jpg", i)})
+	}
+	// More popular than every movie: a show, an adult movie, a hidden
+	// movie and a movie without a poster.
+	titles = append(titles,
+		core.Title{Key: core.ShowKey(1), Type: core.TypeShow, Title: "S", Released: rel, Popularity: 500, PosterPath: "/s.jpg"},
+		core.Title{Key: core.MovieKey(101), Type: core.TypeMovie, Title: "Adult", Released: rel, Popularity: 400, PosterPath: "/a.jpg"},
+		core.Title{Key: core.MovieKey(102), Type: core.TypeMovie, Title: "Hidden", Released: rel, Popularity: 300, PosterPath: "/h.jpg"},
+		core.Title{Key: core.MovieKey(103), Type: core.TypeMovie, Title: "Bare", Released: rel, Popularity: 200},
+	)
+	if err := c.upsertMany(ctx, titles, upsertOpts{browsable: true}); err != nil {
+		t.Fatal(err)
+	}
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := c.db.ExecContext(ctx, q, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(`UPDATE catalog_titles SET adult=1 WHERE key=?`, int64(core.MovieKey(101)))
+	exec(`UPDATE catalog_titles SET browsable=0 WHERE key=?`, int64(core.MovieKey(102)))
+	posters := func() []int64 {
+		t.Helper()
+		got, err := c.LibraryPosters(ctx, core.TypeMovie, 16)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := make([]int64, 0, len(got))
+		for _, p := range got {
+			if p.Type != core.TypeMovie || p.PosterPath == "" {
+				t.Fatalf("poster %+v", p)
+			}
+			out = append(out, int64(p.Key))
+		}
+		return out
+	}
+	byPopularity := func() []int64 {
+		t.Helper()
+		rows, err := c.db.QueryContext(ctx, `SELECT key FROM catalog_titles WHERE type='movie' AND browsable=1 AND adult=0 AND poster<>'' ORDER BY popularity DESC, key ASC LIMIT 16`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		var out []int64
+		for rows.Next() {
+			var k int64
+			if err := rows.Scan(&k); err != nil {
+				t.Fatal(err)
+			}
+			out = append(out, k)
+		}
+		return out
+	}
+	movies := func(ids ...int64) []int64 {
+		out := make([]int64, len(ids))
+		for i, id := range ids {
+			out[i] = int64(core.MovieKey(id))
+		}
+		return out
+	}
+	top := movies(30, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17, 16, 15)
+	check := func(label string, want []int64) {
+		t.Helper()
+		if got := posters(); !slices.Equal(got, want) {
+			t.Fatalf("%s:\n got %v\nwant %v", label, got, want)
+		}
+	}
+
+	// Before the rank is built: today's popularity.
+	c.rankReady.Store(false)
+	check("before the rank", byPopularity())
+	rebuild := func() {
+		t.Helper()
+		if _, err := c.RebuildRank(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rebuild()
+	if !c.rankReady.Load() {
+		t.Fatal("rank not ready after a rebuild")
+	}
+	// The state this read is for: popularity has left the title indexes.
+	if err := c.ReplacePopularityIndexes(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// Distinct popularity, fresh rank: the same top 16 as today's order,
+	// without the adult, hidden or posterless titles or the show.
+	check("fresh rank", top)
+	if want := byPopularity(); !slices.Equal(top, want) {
+		t.Fatalf("fixture: popularity order %v", want)
+	}
+	// A popularity change waits for the next rebuild.
+	exec(`UPDATE catalog_titles SET popularity=1000 WHERE key=?`, int64(core.MovieKey(1)))
+	check("popularity changed", top)
+	// A title stored after the build enters at its popularity; a deleted
+	// one leaves at once.
+	if err := c.upsertMany(ctx, []core.Title{{Key: core.MovieKey(200), Type: core.TypeMovie, Title: "New", Released: rel, Popularity: 600, PosterPath: "/n.jpg"}}, upsertOpts{browsable: true}); err != nil {
+		t.Fatal(err)
+	}
+	check("inserted", movies(200, 30, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17, 16))
+	exec(`DELETE FROM catalog_titles WHERE key=?`, int64(core.MovieKey(30)))
+	check("deleted", movies(200, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17, 16, 15))
+	rebuild()
+	check("rebuilt", movies(1, 200, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17, 16))
+
+	// Posters, visibility and adult flags count at once.
+	exec(`UPDATE catalog_titles SET poster='' WHERE key=?`, int64(core.MovieKey(29)))
+	exec(`UPDATE catalog_titles SET poster='/b.jpg' WHERE key=?`, int64(core.MovieKey(103)))
+	exec(`UPDATE catalog_titles SET browsable=0 WHERE key=?`, int64(core.MovieKey(28)))
+	exec(`UPDATE catalog_titles SET adult=1 WHERE key=?`, int64(core.MovieKey(27)))
+	exec(`UPDATE catalog_titles SET browsable=1 WHERE key=?`, int64(core.MovieKey(102)))
+	check("changed at once", movies(1, 200, 102, 103, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17, 16, 15))
+
+	// Equal popularity: key order.
+	exec(`UPDATE catalog_titles SET popularity=50 WHERE key IN (?,?,?)`, int64(core.MovieKey(26)), int64(core.MovieKey(14)), int64(core.MovieKey(20)))
+	rebuild()
+	ties := movies(1, 200, 102, 103, 14, 20, 26, 25, 24, 23, 22, 21, 19, 18, 17, 16)
+	check("ties", ties)
+
+	// While a rebuild fills the idle copy, reads keep the live one, and a
+	// title stored meanwhile shows at once and survives the swap.
+	rankBuildHook = func() {
+		check("during a rebuild", ties)
+		if err := c.upsertMany(ctx, []core.Title{{Key: core.MovieKey(300), Type: core.TypeMovie, Title: "During", Released: rel, Popularity: 5000, PosterPath: "/d.jpg"}}, upsertOpts{browsable: true}); err != nil {
+			t.Fatal(err)
+		}
+		check("stored during a rebuild", append(movies(300), ties[:15]...))
+	}
+	defer func() { rankBuildHook = nil }()
+	rebuild()
+	rankBuildHook = nil
+	check("after that rebuild", append(movies(300), ties[:15]...))
+
+	// The read walks a rank copy's _pop index and sorts nothing.
+	rows, err := c.db.QueryContext(ctx, `EXPLAIN QUERY PLAN `+postersByRank, string(core.TypeMovie), 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var plan []string
+	for rows.Next() {
+		var id, parent, unused int
+		var detail string
+		if err := rows.Scan(&id, &parent, &unused, &detail); err != nil {
+			t.Fatal(err)
+		}
+		plan = append(plan, detail)
+	}
+	rows.Close()
+	rankIndex := false
+	for _, d := range plan {
+		if strings.Contains(d, "TEMP B-TREE") {
+			t.Fatalf("plan sorts: %q", plan)
+		}
+		if strings.Contains(d, "catalog_rank_") && strings.Contains(d, "_pop") {
+			rankIndex = true
+		}
+	}
+	if !rankIndex {
+		t.Fatalf("plan does not walk a rank _pop index: %q", plan)
+	}
+}
