@@ -236,3 +236,59 @@ func TestUnlimitedIndexerBypassesAssumedAvailabilityBudget(t *testing.T) {
 		t.Fatalf("capped companion spend failed: %v", err)
 	}
 }
+
+func TestCancelledPaceWaitRefundsEveryBucket(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		feed    core.ReleaseFeed
+		effort  string
+		buckets []string
+	}{
+		{"capped indexer", core.ReleaseFeed{ID: "f", Name: "Fake", Generation: "one", Supported: true, DailyLimit: 1000, DailyFeedLimit: 1000, PageMax: 100},
+			"", []string{indexerBucket("f"), feedPagesBucket("f"), "feedRequests"}},
+		{"unlimited indexer with custom budgets", core.ReleaseFeed{ID: "f", Name: "Fake", Generation: "one", Supported: true, UnlimitedDailyLimit: true, PageMax: 100},
+			"custom", []string{"feedRequests"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			x := setup(t)
+			x.c.Availability.Effort = tc.effort
+			x.f.sources = []core.ReleaseFeed{tc.feed}
+			x.s.d.Pace = time.Hour
+			ctx := core.WithIndexerPurpose(x.s.budgetContext(context.Background(), feedPage), core.IndexerPurposeFeed)
+			// The first request takes the indexer's pace slot; the next one waits.
+			if _, err := core.ReserveBackground(ctx, "hit", "f", 1); err != nil {
+				t.Fatal(err)
+			}
+			before := map[string]int64{}
+			for _, b := range tc.buckets {
+				before[b] = x.s.used(context.Background(), b)
+				if before[b] != 1 {
+					t.Fatalf("%s used = %d after the first request, want 1", b, before[b])
+				}
+			}
+			waiting, cancel := context.WithCancel(ctx)
+			done := make(chan error, 1)
+			go func() {
+				_, err := core.ReserveBackground(waiting, "hit", "f", 1)
+				done <- err
+			}()
+			deadline := time.Now().Add(10 * time.Second)
+			for x.s.used(context.Background(), "feedRequests") == before["feedRequests"] {
+				if time.Now().After(deadline) {
+					cancel()
+					t.Fatal("second request never reached the pace wait")
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+			cancel()
+			if err := <-done; !errors.Is(err, context.Canceled) {
+				t.Fatalf("err = %v, want context.Canceled", err)
+			}
+			for _, b := range tc.buckets {
+				if got := x.s.used(context.Background(), b); got != before[b] {
+					t.Errorf("%s used = %d after a cancelled wait, want %d", b, got, before[b])
+				}
+			}
+		})
+	}
+}
