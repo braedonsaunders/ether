@@ -67,6 +67,7 @@ type directRig struct {
 	cdnStub                  atomic.Bool
 	rotateTarget             atomic.Bool
 	oldTargetHits            atomic.Int64
+	sameOriginExpired        atomic.Bool
 	svc                      *Service
 }
 
@@ -125,6 +126,12 @@ func newDirectRig(t *testing.T, cfg config.Debrid) *directRig {
 			}
 			http.Redirect(w, req, target, http.StatusFound)
 		case "/" + addonKey + "/same-origin.mkv":
+			serve(w, req, directSize, "same-origin.mkv")
+		case "/" + addonKey + "/same-origin-old.mkv":
+			if r.sameOriginExpired.Load() {
+				http.Error(w, "Failed to parse file info and not found in store.", http.StatusBadRequest)
+				return
+			}
 			serve(w, req, directSize, "same-origin.mkv")
 		case "/" + addonKey + "/placeholder":
 			serve(w, req, 2<<20, "downloading.mp4")
@@ -310,6 +317,50 @@ func TestEngineRelinksAnExpiredAddonStream(t *testing.T) {
 	const offset = 17 << 20
 	if _, err := src.(*httpSource).ReadAtContext(ctx, buf[:], offset); err != nil || buf[0] != byte(offset%251) {
 		t.Fatalf("read at %d: byte %d, err %v", offset, buf[0], err)
+	}
+	if got := queries.Load(); got != 1 {
+		t.Fatalf("add-on lookups = %d, want 1", got)
+	}
+}
+
+func TestEngineRelinksUnredirectedOnDemandAddonOnHTTP400(t *testing.T) {
+	r := newDirectRig(t, config.Debrid{CachedOnly: true, ReadAheadChunks: -1})
+	eng := NewEngine(r.svc, EngineOptions{BlockSize: testBlock, HedgeDelay: -1, Logger: r.svc.log})
+	defer eng.Close()
+	play := core.WithOnDemandPlay(context.Background(), &core.OnDemandPlay{})
+	ref := core.AddonStreamRef{IndexerID: "addon", Identity: "stream-400"}
+	rel := r.release("same-origin-old.mkv")
+	rel.AddonStream, rel.StreamOnDemand = &ref, true
+	var queries atomic.Int64
+	r.svc.opts.RefreshAddonStream = func(_ context.Context, got core.AddonStreamRef) (core.Release, error) {
+		if got.IndexerID != ref.IndexerID || got.Identity != ref.Identity {
+			return core.Release{}, fmt.Errorf("unexpected stream reference: %+v", got)
+		}
+		queries.Add(1)
+		next := r.release("same-origin.mkv")
+		next.AddonStream, next.StreamOnDemand = &ref, true
+		return next, nil
+	}
+	raw, err := r.svc.DirectPayload(play, rel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Saved payload's same-origin link expires before the first range read on resume.
+	r.sameOriginExpired.Store(true)
+	src, err := eng.Open(play, rel.ID, raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+	const offset = 17 << 20
+	buf := make([]byte, 4096)
+	if n, err := src.(*httpSource).ReadAtContext(play, buf, offset); err != nil || n != len(buf) {
+		t.Fatalf("read at %d: got %d bytes, err %v", offset, n, err)
+	}
+	for i, b := range buf {
+		if b != byte((offset+i)%251) {
+			t.Fatalf("wrong byte at offset %d", offset+i)
+		}
 	}
 	if got := queries.Load(); got != 1 {
 		t.Fatalf("add-on lookups = %d, want 1", got)

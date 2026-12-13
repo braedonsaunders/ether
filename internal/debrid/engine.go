@@ -2488,7 +2488,7 @@ func (f *remoteFile) rangeGet(ctx context.Context, start, end int64, urgent bool
 			continue
 		}
 		switch {
-		case (f.hasMedia.Load() || resp.StatusCode/100 == 4 && payload.redirectedFromAddon()) &&
+		case (f.hasMedia.Load() || resp.StatusCode/100 == 4 && payload.canRefreshAddon()) &&
 			expiredRangeResponse(resp, wireStart, wireSize):
 			resp.Body.Close()
 			if core.IsSubtitleRead(ctx) {
@@ -2569,7 +2569,7 @@ func (f *remoteFile) rangeGet(ctx context.Context, start, end int64, urgent bool
 				}
 				return nil, tm, servedBy{}, directMediaError(payload, fmt.Errorf("debrid: link for %s keeps failing (HTTP %d): %w", f.name(), resp.StatusCode, failure))
 			}
-			if payload.IsDirect() && payload.OnDemand && payload.URL == payload.Link {
+			if payload.IsDirect() && payload.OnDemand && !payload.canRefreshAddon() {
 				return nil, tm, servedBy{}, core.ErrSourceUnavailable
 			}
 			if _, _, err := f.link(ctx, true, gen); err != nil {

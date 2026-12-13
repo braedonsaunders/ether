@@ -52,6 +52,12 @@ func (p Payload) redirectedFromAddon() bool {
 	return p.hasAddonLink() && p.Link != p.URL
 }
 
+// canRefreshAddon reports whether an add-on stream can ask its link or
+// originating add-on for a fresh playback target.
+func (p Payload) canRefreshAddon() bool {
+	return p.redirectedFromAddon() || p.hasAddonLink() && p.AddonStream != nil && p.AddonStream.IndexerID != ""
+}
+
 func (p Payload) hasAddonLink() bool {
 	return p.IsDirect() && !p.MediaLink && p.StreamProvider == "" && p.Link != ""
 }
