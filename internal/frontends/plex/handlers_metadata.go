@@ -206,9 +206,19 @@ func (s *Server) handleMetadata(w http.ResponseWriter, r *http.Request) {
 		if mc == nil {
 			mc = libraryContainer()
 		}
+		offset := 0
+		if pr.HasPage {
+			// A row whose "more" key is an id list is paged like any other
+			// listing: answer the requested window and say where it sits.
+			total := len(mc.Metadata)
+			lo, hi := pr.window(total)
+			mc.Metadata = mc.Metadata[lo:hi]
+			mc.SetPage(lo, total)
+			offset = lo
+		}
 		s.projectFileAvailability(r, mc)
 		mc.Size = len(mc.Metadata)
-		if q.Get(rankedShelfParam) == "1" && !plainRankedArtwork(pr) && rankedMetadataOffset(pr, mc.Metadata, 0, q.Get(wideShelfParam) == "1") {
+		if q.Get(rankedShelfParam) == "1" && !plainRankedArtwork(pr) && rankedMetadataOffset(pr, mc.Metadata, offset, q.Get(wideShelfParam) == "1") {
 			mc.Meta = rankedDisplayImageMeta(pr, mc.Metadata)
 		}
 		s.write(w, r, mc)
