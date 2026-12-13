@@ -751,7 +751,8 @@ func (m *Manager) fill(ctx context.Context, owner *core.User, title *core.Title,
 		return errors.New("no release")
 	}
 	// Open determines playable size (release size can include archives/extras).
-	src, err := m.deps.Engine.Open(ctx, res.Release.ID, res.NZB)
+	// Nobody waits on it either: a link refresh it needs stays background work.
+	src, err := m.deps.Engine.Open(core.WithUnattendedSearch(ctx), res.Release.ID, res.NZB)
 	if err != nil {
 		return err
 	}
