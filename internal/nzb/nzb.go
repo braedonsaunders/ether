@@ -255,6 +255,20 @@ type xmlSegment struct {
 	ID     string `xml:",chardata"`
 }
 
+// UnmarshalXML takes the two string attributes directly from the token.
+// Keep the decoder's character data, entity and child-element handling.
+func (s *xmlSegment) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
+	for _, a := range start.Attr {
+		switch a.Name.Local {
+		case "number":
+			s.Number = a.Value
+		case "bytes":
+			s.Bytes = a.Value
+		}
+	}
+	return d.DecodeElement(&s.ID, &start)
+}
+
 // Parse parses an NZB document.
 func Parse(data []byte) (*NZB, error) {
 	return ParseReader(bytes.NewReader(data))
