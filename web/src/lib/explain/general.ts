@@ -31,14 +31,14 @@ export const entries: Record<string, Explain> = {
   },
   pausedStreamMinutes: {
     label: "Close a paused stream after",
-    summary: "How long a stream can stay paused before Ether closes it and frees its place.",
+    summary: "How long Ether keeps a paused stream after the app stops reporting it.",
     tier: "more",
-    aliases: ["idle stream", "stuck stream", "free stream slot", "paused timeout"],
+    aliases: ["idle stream", "stuck stream", "paused session", "paused timeout"],
     config: "server.pausedStreamMinutes",
-    what: "A paused stream is kept this many minutes, then Ether closes it and frees its place. It accepts 2 to 1440 minutes.",
+    what: "Ether closes a paused stream once this many minutes pass after the app's last report. Many apps keep reporting the pause while they stay on the pause screen, so those streams stay open until the viewer leaves. It accepts 2 to 1440 minutes.",
     impact:
-      "Paused streams keep using a stream place and possibly a provider connection, so a long time can block others; a short one makes viewers restart playback.",
-    suggestion: "Keep 30 minutes; shorten it if limits are tight.",
+      "A paused stream does not count toward stream limits. Until it closes it stays in Activity and can resume where it stopped; a short time closes streams whose app went quiet sooner.",
+    suggestion: "Keep 30 minutes.",
     default: "0, which keeps 30 minutes.",
   },
   startupAnimation: {
