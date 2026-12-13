@@ -183,7 +183,7 @@ func (a *App) localArrForRoot(ctx context.Context, root localmedia.Root) (map[st
 	if a.cfg == nil || a.db == nil || strings.TrimSpace(root.Path) == "" {
 		return nil, nil
 	}
-	paths := newLocalArrScanPaths(root.Path)
+	paths := newLocalArrScanPathsWithLinks(root.Path, a.localLinkPaths(ctx, root.Path))
 	out := map[string]identify.ArrInfo{}
 	for _, row := range a.cfg.Read().ArrIntegrations {
 		if row.Disabled {

@@ -1010,3 +1010,61 @@ func mustJSON(t *testing.T, v any) string {
 	}
 	return string(b)
 }
+
+func TestLocalArrForRootApprovedMountSymlink(t *testing.T) {
+	ctx := context.Background()
+	a := arrRootsTestApp(t)
+	etherRoot := t.TempDir()
+	approvedMount := t.TempDir()
+	unapprovedDir := t.TempDir()
+
+	body := strings.Repeat("v", 2048)
+	writeBackdated(t, approvedMount, "complete/Movie (2024)/movie.mkv", body)
+	writeBackdated(t, unapprovedDir, "escape.mkv", body)
+
+	movieDir := filepath.Join(etherRoot, "Movie (2024)")
+	if err := os.MkdirAll(movieDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(approvedMount, "complete/Movie (2024)/movie.mkv"), filepath.Join(movieDir, "movie.mkv")); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	if err := os.Symlink(filepath.Join(unapprovedDir, "escape.mkv"), filepath.Join(movieDir, "escape.mkv")); err != nil {
+		t.Fatal(err)
+	}
+
+	svc := a.localMediaService()
+	lib, err := a.libraries.CreateLocalFolders(ctx, "Movies", core.Presentations{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	localRoot, err := svc.CreateRoot(ctx, lib.ID, etherRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	row := config.ArrIntegration{
+		ID: "radarr-mount-sym", Kind: "radarr", Name: "Radarr", URL: "http://radarr.test", APIKey: "k",
+		ArrSyncSettings: config.ArrSyncSettings{
+			ArrPath: "/movies", EtherPath: etherRoot,
+			ArrMountPath: approvedMount, EtherMountPath: approvedMount,
+		},
+	}
+	if err := row.Normalize(); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.cfg.Update(func(c *config.Config) error { c.ArrIntegrations = []config.ArrIntegration{row}; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	seedArrSnapshot(t, a, row, collections.ArrItem{
+		ID: 10, TMDB: 603, HasFile: true, Path: "/movies/Movie (2024)",
+		MovieFile: collections.ArrFile{RelativePath: "movie.mkv", Size: int64(len(body))},
+	}, core.MovieKey(603))
+
+	infos, err := a.localArrForRoot(ctx, localRoot)
+	if err != nil || infos["Movie (2024)/movie.mkv"].IDs.TMDB != 603 {
+		t.Fatalf("approved mount symlink missed arr identity: %+v %v", infos, err)
+	}
+	if got, ok := newLocalArrScanPathsWithLinks(etherRoot, a.localLinkPaths(ctx, etherRoot)).relative(filepath.Join(movieDir, "escape.mkv")); ok || got != "" {
+		t.Fatalf("escaping symlink should still be rejected, got (%q, %t)", got, ok)
+	}
+}
