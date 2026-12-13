@@ -309,6 +309,7 @@ func TestReportedExactEpisodeSubtitleIdentity(t *testing.T) {
 		{"The Chelsea Detective", "The.Chelsea.Detective.S04E02.The.13th.Earl.1080p.AMZN.WEB-DL.DDP5.1.H.264-playWEB", "Death on the Aether (2)", 4, 2, 3, "The 13th Earl (1)", "subtitle_names_another_episode"},
 		{"The Chelsea Detective", "The.Chelsea.Detective.S04E03.Beauty.Costs...", "The 13th Earl (1)", 4, 3, 5, "Beauty Costs", "subtitle_names_another_episode"},
 		{"Coven Academy", "Coven.Academy.S01E10.Time.Warp.MULTI.1080p.DSNP.US.WEB-DL.DDP5.1.x264-AndreMor", "Bloodlines / After the Ashes", 1, 10, 5, "Time Warp / The Night It Happened", "subtitle_names_another_episode"},
+		{"The Office", "The.Office.Superfan.Episodes.S04E04.Dunder.Mifflin.Infinity.Part.2.Extended.Cut.1080p.PCOK.WEB-DL.DDP5.1.H.264-xblz", "Money", 4, 4, 2, "Dunder Mifflin Infinity", "subtitle_names_another_episode"},
 		{"Coven Academy", "Coven.Academy.S01E10.Bloodlines.MULTI.1080p.DSNP.US.WEB-DL.DDP5.1.x264-AndreMor", "Bloodlines / After the Ashes", 1, 10, 5, "Bloodlines", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

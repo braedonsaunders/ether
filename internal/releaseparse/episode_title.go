@@ -75,6 +75,13 @@ func episodeTitleMatches(name, want string, requireEvidence bool) bool {
 }
 
 func extractEpisodeTitleMatcher(name string, requireEvidence bool) (func(string) bool, bool) {
+	return extractEpisodeTitleMatcherPart(name, requireEvidence, false)
+}
+
+// extractEpisodeTitleMatcherPart with withoutPart matches the subtitle with
+// a trailing explicit part marker ("Part 2", "Pt.2", "Pt02") removed, and
+// reports no subtitle when there is no such marker.
+func extractEpisodeTitleMatcherPart(name string, requireEvidence, withoutPart bool) (func(string) bool, bool) {
 	if absolute, start, end := seasonAbsoluteAnnotation(name); absolute > 0 {
 		name = name[:start] + " " + name[end:]
 	}
@@ -110,6 +117,12 @@ func extractEpisodeTitleMatcher(name string, requireEvidence bool) (func(string)
 		return func(string) bool { return !requireEvidence }, false
 	}
 	words, _, boundary := episodeTail(spaced, loc)
+	if withoutPart {
+		var ok bool
+		if words, ok = trimExplicitPart(words); !ok {
+			return func(string) bool { return !requireEvidence }, false
+		}
+	}
 	if len(words) == 0 || (!boundary && !requireEvidence) {
 		return func(string) bool { return !requireEvidence }, false
 	}
@@ -305,28 +318,74 @@ func matchesCatalogEpisodeTitle(title string, matches func(string) bool) bool {
 	return false
 }
 
+// trimExplicitPart removes a trailing "Part N", "Pt N" or "PtNN" from
+// subtitle words. A bare trailing number ("Catch 22") is not a part marker.
+func trimExplicitPart(words []string) ([]string, bool) {
+	n := len(words)
+	if n >= 3 {
+		if marker := strings.ToLower(words[n-2]); marker == "part" || marker == "pt" {
+			if v, err := strconv.Atoi(words[n-1]); err == nil && v > 0 {
+				return words[:n-2], true
+			}
+		}
+	}
+	if n >= 2 {
+		last := strings.ToLower(words[n-1])
+		for _, prefix := range []string{"part", "pt"} {
+			if digits, ok := strings.CutPrefix(last, prefix); ok {
+				if v, err := strconv.Atoi(digits); err == nil && v > 0 {
+					return words[:n-1], true
+				}
+			}
+		}
+	}
+	return words, false
+}
+
 // EpisodeSubtitleConflict requires a known title of another episode. Titles
 // shared with the requested episode do not distinguish the two.
 func EpisodeSubtitleConflict(name string, title *core.Title, loadTitles func() map[core.RatingKey][]string) bool {
 	if title == nil || title.Key == 0 {
 		return false
 	}
-	matchSubtitle, hasSubtitle := extractEpisodeTitleMatcher(name, true)
-	matches := func(storedTitle string) bool {
-		return matchesCatalogEpisodeTitle(storedTitle, matchSubtitle)
-	}
-	if !hasSubtitle || matches(title.Title) || matches(title.OriginalTitle) || matches(title.EnglishTitle) ||
-		slices.ContainsFunc(title.AlternativeTitles, matches) {
-		return false
-	}
-	stored := loadTitles()
-	if slices.ContainsFunc(stored[title.Key], matches) {
-		return false
-	}
-	for key, titles := range stored {
-		if key != title.Key && slices.ContainsFunc(titles, matches) {
-			return true
+	var stored map[core.RatingKey][]string
+	loaded := false
+	// verdict decides when the subtitle names the requested episode or
+	// another one; it stays undecided when it names neither.
+	verdict := func(matchSubtitle func(string) bool) (conflict, decided bool) {
+		matches := func(storedTitle string) bool {
+			return matchesCatalogEpisodeTitle(storedTitle, matchSubtitle)
 		}
+		if matches(title.Title) || matches(title.OriginalTitle) || matches(title.EnglishTitle) ||
+			slices.ContainsFunc(title.AlternativeTitles, matches) {
+			return false, true
+		}
+		if !loaded {
+			stored, loaded = loadTitles(), true
+		}
+		if slices.ContainsFunc(stored[title.Key], matches) {
+			return false, true
+		}
+		for key, titles := range stored {
+			if key != title.Key && slices.ContainsFunc(titles, matches) {
+				return true, true
+			}
+		}
+		return false, false
+	}
+	matchSubtitle, hasSubtitle := extractEpisodeTitleMatcher(name, true)
+	if !hasSubtitle {
+		return false
+	}
+	if conflict, decided := verdict(matchSubtitle); decided {
+		return conflict
+	}
+	// A release can split an episode the catalogue keeps whole ("Title Part 2"
+	// for catalogue "Title"). Its subtitle without the part marker still names
+	// that episode.
+	if matchBase, ok := extractEpisodeTitleMatcherPart(name, true, true); ok {
+		conflict, _ := verdict(matchBase)
+		return conflict
 	}
 	return false
 }
