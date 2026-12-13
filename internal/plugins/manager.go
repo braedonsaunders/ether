@@ -1253,8 +1253,9 @@ func redactValue(v any) any {
 }
 
 // recordFailure applies the SPEC §5.2 failure policy: exponential backoff
-// from 1s to 5 minutes, and five failures in ten minutes disables the
-// plugin with a console notice.
+// from 1s to 5 minutes, and five failures in a row (within ten minutes, with
+// no successful call in between) disables the plugin with a console notice. A
+// success clears the count, see recordOK.
 func (m *Manager) recordFailure(ctx context.Context, pluginID, reason string, restart bool) {
 	m.recordUnhealthy(ctx, pluginID, reason, restart, 0)
 }
@@ -1585,6 +1586,9 @@ func (m *Manager) recordOK(ctx context.Context, pluginID string) {
 	now := m.now()
 	okUnlessSkipping(&h)
 	h.LastOK = now
+	// A successful call is recovery: failures must be consecutive to count
+	// toward auto-disable, and the backoff restarts from its base.
+	h.Failures = nil
 	_ = m.store.putHealth(ctx, pluginID, h)
 	if m.failing == nil {
 		m.failing = map[string]bool{}

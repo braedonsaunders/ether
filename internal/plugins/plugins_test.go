@@ -298,6 +298,49 @@ func TestFailurePolicyDisables(t *testing.T) {
 	}
 }
 
+func TestSuccessClearsFailureWindow(t *testing.T) {
+	env := newTestEnv(t)
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	env.m.now = func() time.Time { return now }
+	ctx := context.Background()
+	rec := env.installHello(t, "1.0.0")
+	setFail := func(err error) {
+		env.fake.mu.Lock()
+		env.fake.fail = err
+		env.fake.mu.Unlock()
+	}
+	check := func() {
+		_, _ = env.m.CheckHealth(ctx, rec.ID)
+		now = now.Add(10 * time.Second)
+	}
+	setFail(errors.New("boom"))
+	for i := 0; i < 4; i++ {
+		check()
+	}
+	setFail(nil)
+	check()
+	setFail(errors.New("boom"))
+	check()
+	got, err := env.m.Get(ctx, rec.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.Enabled {
+		t.Fatal("plugin disabled by failures separated by a success")
+	}
+	// Four more in a row after that one make five consecutive: disabled.
+	for i := 0; i < 4; i++ {
+		check()
+	}
+	got, err = env.m.Get(ctx, rec.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Enabled {
+		t.Fatal("plugin should be disabled after five failures in a row")
+	}
+}
+
 func TestRetryableFailuresKeepPluginEnabled(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
