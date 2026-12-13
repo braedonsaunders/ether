@@ -140,6 +140,13 @@ func PlayingSourceOrigin(session *core.PlaySession) string {
 	if plugin := strings.TrimSpace(release.PlaybackPluginName); safeSourceOrigin(plugin) {
 		return plugin
 	}
+	// A plain add-on stream reads as "HTTP"; the add-on that resolved the
+	// link is the indexer the owner configured, so name that instead.
+	if release.IsAddonHTTPStream() {
+		if addon := strings.TrimSpace(release.Indexer); safeSourceOrigin(addon) {
+			return addon
+		}
+	}
 	return ""
 }
 

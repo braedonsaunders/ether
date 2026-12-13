@@ -32,6 +32,9 @@ func TestPlayingSourceDisplay(t *testing.T) {
 		{"local", core.Release{Protocol: "direct", GUID: "local-file:1", Name: "A Movie.mkv"}, playingFile{}, "A Movie.mkv", "Local file"},
 		{"plugin", core.Release{Protocol: "direct", GUID: "plugin:example:lazy:1", Indexer: "Indexer"}, playingFile{origin: "Example Plugin"}, "", "Example Plugin"},
 		{"content plugin", core.Release{Protocol: core.ProtocolHTTP, PlaybackPluginName: "Example Plugin"}, playingFile{origin: "HTTP"}, "", "Example Plugin"},
+		{"add-on stream", core.Release{Protocol: core.ProtocolHTTP, Indexer: "AIOStreams", StreamOrigin: "http://addon.example:3010"}, playingFile{origin: "HTTP"}, "", "AIOStreams"},
+		{"add-on host indexer", core.Release{Protocol: core.ProtocolHTTP, Indexer: "addon.example:3010", StreamOrigin: "http://addon.example:3010"}, playingFile{origin: "HTTP"}, "", ""},
+		{"debrid add-on stream", core.Release{Protocol: core.ProtocolHTTP, Indexer: "Torrentio", StreamOrigin: "http://addon.example", StreamProvider: "realdebrid"}, playingFile{origin: "HTTP"}, "", ""},
 		{"plugin indexer only", core.Release{Protocol: "direct", GUID: "plugin:example:lazy:1", Indexer: "Indexer"}, playingFile{}, "", ""},
 	}
 	for _, tc := range tests {
