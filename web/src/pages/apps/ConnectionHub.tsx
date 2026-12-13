@@ -1039,7 +1039,7 @@ export function AppAddressCard({
 
       {editableDedicatedPort ? (
         <SettingsRow
-          setting="port"
+          setting="apps-app-port"
           title={<label htmlFor={`${id}-port`}>{t("Port")}</label>}
           description={t("Default port is {port}. Saving switches the listener right away.", {
             port: String(info.descriptor.defaultPort ?? ""),
@@ -1115,7 +1115,7 @@ export function AppAddressCard({
         </>
       ) : velaPort ? (
         <SettingsRow
-          setting="port"
+          setting="apps-app-port"
           title={t("Port")}
           description={
             velaPort.port && !velaPort.serveOnMainPort

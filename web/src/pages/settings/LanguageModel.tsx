@@ -56,6 +56,7 @@ export function LanguageModelSettings({
       <div id="language-model">
         <SettingsSection title={undefined} footer={footer}>
           <SettingsRow
+            setting="llm-provider"
             title={t("Provider")}
             description={
               <>
@@ -117,6 +118,7 @@ export function LanguageModelSettings({
             <>
               {provider.local ? (
                 <SettingsRow
+                  setting="llm-endpoint-url"
                   stacked
                   title={<label htmlFor="llm-base-url">{t("Endpoint URL")}</label>}
                   description={
@@ -140,6 +142,7 @@ export function LanguageModelSettings({
                 </SettingsRow>
               ) : null}
               <SettingsRow
+                setting="llm-model"
                 stacked
                 title={<label htmlFor="llm-model">{t("Model")}</label>}
                 description={
@@ -174,6 +177,7 @@ export function LanguageModelSettings({
             hasError={Boolean(errors["llm.speechBaseUrl"] || errors["llm.speechModel"])}
           >
             <SettingsRow
+              setting="llm-speech-endpoint"
               stacked
               title={<label htmlFor="speech-base-url">{t("Speech-to-text endpoint")}</label>}
             >
@@ -187,6 +191,7 @@ export function LanguageModelSettings({
               />
             </SettingsRow>
             <SettingsRow
+              setting="llm-speech-model"
               stacked
               title={<label htmlFor="speech-model">{t("Speech-to-text model")}</label>}
               description={t("The transcription model that server offers, such as whisper-1.")}

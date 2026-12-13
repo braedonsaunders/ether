@@ -308,7 +308,7 @@ export default function SignInMethods({
               </Button>
             }
           >
-            <SettingsRow stacked title={t("Username")}>
+            <SettingsRow setting="me-account-username" stacked title={t("Username")}>
               <Input
                 id={`${base}-username`}
                 aria-label={t("Username")}
@@ -320,7 +320,11 @@ export default function SignInMethods({
               />
             </SettingsRow>
             {hasPassword ? (
-              <SettingsRow stacked title={t("Current password")}>
+              <SettingsRow
+                setting="me-account-current-password"
+                stacked
+                title={t("Current password")}
+              >
                 <PasswordInput
                   id={`${base}-current-password`}
                   aria-label={t("Current password")}
@@ -332,6 +336,7 @@ export default function SignInMethods({
               </SettingsRow>
             ) : null}
             <SettingsRow
+              setting="me-account-new-password"
               stacked
               title={t("New password")}
               description={t("Use at least 12 characters.")}

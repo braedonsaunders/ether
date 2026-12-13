@@ -94,6 +94,7 @@ export function TitlesComeFrom({
     <>
       <SettingsSection title={t("Titles come from")}>
         <SettingsRow
+          setting="library-catalogue-sources"
           title={t("Catalogue sources")}
           description={
             library.source === "builtin" ? (

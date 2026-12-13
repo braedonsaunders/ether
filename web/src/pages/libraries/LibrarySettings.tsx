@@ -201,6 +201,7 @@ function CardShapeRow({
 
   return (
     <SettingsRow
+      setting="library-card-shape"
       title={t("Card shape")}
 
       control={
@@ -260,6 +261,7 @@ function PresentationsEditor({
     >
       {setupBlocked && library.pluginId ? (
         <SettingsRow
+          setting="library-plugin-setup"
           title={t("Plugin setup")}
           control={
             <Link
@@ -272,6 +274,7 @@ function PresentationsEditor({
         />
       ) : null}
       <SettingsRow
+        setting="library-kind"
         title={t("Kind")}
         control={<span className="text-sm font-medium text-fg">{libraryKindValue(library)}</span>}
       />
@@ -300,6 +303,7 @@ function PresentationsEditor({
         })}
       {library.source === "plugin" ? (
         <SettingsRow
+          setting="library-own-app-only"
           title={t("Only in its own app")}
           description={
             adapterOnly
@@ -721,6 +725,7 @@ export function LibrarySettings({ library, onSaved }: { library: Library; onSave
             >
               {library.source === "collection" ? (
                 <SettingsRow
+                  setting="library-collection-source"
                   title={t("Collection")}
                   description={
                     collectionSources.data?.find((c) => c.id === draft.collectionId)?.name ??
@@ -735,6 +740,7 @@ export function LibrarySettings({ library, onSaved }: { library: Library; onSave
               ) : null}
               {library.source !== "plugin" ? (
                 <SettingsRow
+                  setting="library-details-from"
                   title={t("Details from")}
 
                   control={
@@ -751,6 +757,7 @@ export function LibrarySettings({ library, onSaved }: { library: Library; onSave
           ) : null}
           <SettingsSection title={t("Basics")}>
             <SettingsRow
+              setting="library-name"
               title={t("Name")}
               control={
                 <Input
@@ -768,6 +775,7 @@ export function LibrarySettings({ library, onSaved }: { library: Library; onSave
               />
             ) : null}
             <SettingsRow
+              setting="library-hide-from-apps"
               title={t("Hide from apps")}
               description={t("The library stays in this console but disappears from every app.")}
               control={
@@ -779,6 +787,7 @@ export function LibrarySettings({ library, onSaved }: { library: Library; onSave
               }
             />
             <SettingsRow
+              setting="library-sharing"
               title={t("Sharing")}
               control={
                 <Link className={buttonVariants({ variant: "outline", size: "sm" })} to="/viewers">
@@ -826,6 +835,7 @@ export function LibrarySettings({ library, onSaved }: { library: Library; onSave
           library.source === "local-folders" ? (
             <SettingsSection title={t("Remove")}>
               <SettingsRow
+                setting="library-delete"
                 title={t("Delete this library")}
                 description={t("Media and watch history are kept.")}
                 control={
@@ -977,6 +987,7 @@ function PluginLibrarySyncSection({
   return (
     <SettingsSection title={t("Library sync")}>
       <SettingsRow
+        setting="library-sync"
         title={library.kind?.label ?? library.name}
         description={
           <div className="space-y-1">

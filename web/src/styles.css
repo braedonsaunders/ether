@@ -4,6 +4,65 @@
 @import "@braedonsaunders/appkit-ui/styles.css";
 @import "@braedonsaunders/appkit-dashboard/primitives.css";
 
+/* Console redesign mockup A "Sharper": same look, readable. Dark theme only.
+ * Text levels fg / fg-muted / fg-subtle all reach 4.5:1 on bg, surface and
+ * elevated; form-control boundaries and the switch OFF track reach 3:1. */
+.dark {
+  --ch-fg-muted: 170 182 199;
+  --ch-fg-subtle: 130 145 166;
+  /* Teal text on primary-subtle chips was 3.81:1; this step is 5.09:1. */
+  --ch-primary: 45 212 191;
+  --ch-primary-hover: 94 234 212;
+  --ch-primary-active: 153 246 228;
+  /* Boundary for form controls (3.75:1 on surface), switch OFF track. */
+  --ch-control-border: 100 116 139;
+  /* Selected segment fill (3.07:1 on the track). */
+  --ch-segment-selected: 88 102 125;
+}
+.dark
+  :is(input, textarea, select):not([type="checkbox"], [type="radio"], [role="switch"]):not(
+    :focus
+  ):not(:focus-visible),
+.dark button[aria-haspopup="listbox"].border-border:not(:focus-visible),
+.dark button.border-border.bg-surface.text-left:not(:focus-visible) {
+  border-color: rgb(var(--ch-control-border));
+}
+.dark input[role="switch"]:not(:checked) + span {
+  background-color: rgb(var(--ch-control-border));
+}
+/* Segmented control: the selected segment is a visible fill. */
+.dark [role="radiogroup"] > [role="radio"][aria-checked="true"] {
+  background-color: rgb(var(--ch-segment-selected));
+  color: rgb(var(--ch-fg));
+  font-weight: 600;
+}
+/* Tabs: selected = fg, semibold, 3 px underline. */
+.dark [role="tablist"] > [role="tab"][aria-selected="true"] {
+  color: rgb(var(--ch-fg));
+  font-weight: 600;
+}
+.dark [role="tablist"] > [role="tab"][aria-selected="true"] > span[aria-hidden="true"] {
+  height: 3px;
+  bottom: -2px;
+}
+/* Sidebar: selected item = 3 px primary bar + brighter, bolder text; labels 12 px. */
+.dark aside nav a[aria-current="page"] {
+  font-weight: 600;
+  color: rgb(255 255 255);
+}
+.dark aside nav a[aria-current="page"]::before {
+  /* The library's bar class ships without `content`, so no bar was drawn at all. */
+  content: "";
+  width: 3px;
+  background-color: rgb(var(--ch-primary));
+}
+.dark aside nav > div > div.uppercase {
+  font-size: 12px;
+  line-height: 16px;
+  letter-spacing: 0.02em;
+  text-transform: none;
+}
+
 @source "./";
 /* AppKit's agent panel (Ask Ether, Studio, Describe a collection) styles with
  * Tailwind classes the console must generate; without them its composer's
@@ -604,6 +663,16 @@ nav[role="tablist"]::-webkit-scrollbar-thumb:horizontal {
 
 .before\:left-0.before\:bg-primary::before {
   content: none;
+}
+
+/* A settings card whose rows are all held back by their tier would show an
+ * empty title. Its body (`divide-y`) then holds only `data-setting-hidden`
+ * markers, so hide the card. Any other child (a row, a banner, a "More
+ * options" disclosure) keeps it. */
+section:has(> .divide-y > [data-setting-hidden]):not(
+    :has(> .divide-y > :not([data-setting-hidden]))
+  ) {
+  display: none;
 }
 
 /* A ⌘K jump points at one setting row for a moment. */

@@ -709,6 +709,7 @@ export function PlexServersManager({
               <p className="px-5 pb-3 text-sm text-warning">{pmsProblemText(srv.problem)}</p>
             ) : null}
             <SettingsRow
+              setting="plex-server-step-aside"
               title={t("Step aside for titles on this server")}
               description={
                 <span className="space-y-0.5">
@@ -764,6 +765,7 @@ export function PlexServersManager({
               }
             />
             <SettingsRow
+              setting="plex-server-shares-uplink"
               title={t("Shares this server's internet connection")}
               description={t(
                 "Count this Plex server’s remote streams against Ether’s configured upload speed.",
@@ -795,6 +797,7 @@ export function PlexServersManager({
                 return (
                   <SettingsRow
                     key={account.id}
+                    setting="plex-server-person"
                     title={
                       <span className="flex items-center gap-2">
                         {account.name || t("Plex account {id}", { id: account.id })}

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -48,6 +49,14 @@ func (h *Handler) handleGetConfig(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, http.StatusOK, response)
+}
+
+// handleGetConfigDefaults returns the built-in defaults in the same shape as
+// GET /api/config, so the console can tell which settings were changed.
+// The data dir is the folder holding the live config file.
+func (h *Handler) handleGetConfigDefaults(w http.ResponseWriter, _ *http.Request) {
+	dataDir := filepath.Dir(h.deps.Config.Path())
+	writeJSON(w, http.StatusOK, map[string]any{"config": effectiveRedacted(config.Defaults(dataDir))})
 }
 
 func (h *Handler) environmentLockedSettings() []string {

@@ -20,7 +20,14 @@ import { SettingsRow } from "../../components/SettingsRow";
 import { ToolbarPicker } from "../../components/ToolbarPicker";
 import { ErrorPanel } from "../../components/feedback";
 import { Field, NumberInput } from "../../components/fields";
-import { PageTabBar, SubtabNav, pageGutters, useRouteTab } from "../../components/layout";
+import {
+  PageTabBar,
+  SettingsViewBar,
+  SettingsViewProvider,
+  SubtabNav,
+  pageGutters,
+  useRouteTab,
+} from "../../components/layout";
 import { Workspace } from "../../components/workspace";
 import { localized, t, tn, tx } from "../../i18n";
 import { api, apiFetch, ApiError } from "../../lib/api";
@@ -213,7 +220,16 @@ function DurationPicker({
   );
 }
 
+/** Cache page: the provider lets Preloading rows report to the essentials bar. */
 export default function Cache() {
+  return (
+    <SettingsViewProvider>
+      <CachePage />
+    </SettingsViewProvider>
+  );
+}
+
+function CachePage() {
   const { boot, health } = useApp();
   const persistent = boot.capabilities?.["cache.persistent"] !== false;
   const policyEditable =
@@ -400,6 +416,24 @@ export default function Cache() {
       : (CACHE_PRESETS.find((p) => p.key === cachePresetKey(snap.policy!))?.name ??
         t("Custom policy"))
     : policyName;
+  // The preset line names a preset only when every value it sets matches the saved policy.
+  const presetLineName = (() => {
+    if (saved.mode === "off" || matched === "pass-through") return t("No disk cache");
+    if (!savedPreset) return t("Custom policy");
+    const exact = (Object.keys(savedPreset.values) as (keyof Policy)[]).every((k) => {
+      const want = savedPreset.values[k];
+      const have =
+        saved[k] ?? (typeof want === "boolean" ? false : typeof want === "number" ? 0 : want);
+      return JSON.stringify(have) === JSON.stringify(want);
+    });
+    return exact ? savedPreset.name : t("Custom policy");
+  })();
+  const presetLineText =
+    presetLineName === t("No disk cache")
+      ? t("Streams without keeping playback data in the disk cache.")
+      : presetLineName === t("Custom policy")
+        ? t("Your saved settings do not match one of the presets.")
+        : (savedPreset?.description ?? "");
   const enabled = draft.mode !== "off",
     speculate = enabled && !draft.disableSpeculation,
     shelfEnabled = enabled && Boolean(draft.preloadEnabled);
@@ -511,6 +545,7 @@ export default function Cache() {
       }
     >
       <div className="@container flex min-h-0 flex-1 flex-col">
+        <SettingsViewBar />
         <main
           aria-label={
             tab === "overview"
@@ -610,6 +645,28 @@ export default function Cache() {
                 ]}
               />
               <div hidden={!showPreloadSettings} className="space-y-5">
+                <div
+                  data-testid="cache-preset-line"
+                  className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-xl border border-border bg-surface px-4 py-3 text-sm"
+                >
+                  <span className="text-xs font-semibold uppercase tracking-[.16em] text-fg-muted">
+                    {t("Cache preset")}
+                  </span>
+                  <span className="font-semibold text-fg">{presetLineName}</span>
+                  <span className="text-fg-muted">{presetLineText}</span>
+                  {policyEditable && (
+                    <button
+                      type="button"
+                      className="ml-auto rounded font-medium text-primary underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+                      onClick={() => {
+                        setProfileChoice(null);
+                        setEditor("profiles");
+                      }}
+                    >
+                      {t("Change preset")}
+                    </button>
+                  )}
+                </div>
                 {!enabled && (
                   <div
                     role="status"
@@ -1525,6 +1582,7 @@ export default function Cache() {
 
             <SettingsSection title={t("Budget & retention")}>
               <SettingsRow
+                setting="media-disk-budget"
                 title={<label htmlFor="cache-budget">{t("Media disk budget")}</label>}
                 description={
                   <>
@@ -1585,6 +1643,7 @@ export default function Cache() {
                 }
               />
               <SettingsRow
+                setting="release-library-limit"
                 title={<label htmlFor="cache-library-budget">{t("Release library limit")}</label>}
                 description={t(
                   "Saved NZBs and torrent records share this limit. Zero means no limit. To make room, releases nobody replayed are removed first. Pinned releases, releases playing now, and NZBs you attached to a title are kept.",
@@ -1605,6 +1664,7 @@ export default function Cache() {
                 }
               />
               <SettingsRow
+                setting="retention-strategy"
                 title={<label htmlFor="cache-mode">{t("Retention strategy")}</label>}
                 description={
                   !enabled
@@ -1641,6 +1701,7 @@ export default function Cache() {
                 }
               />
               <SettingsRow
+                setting="expire-after-inactivity"
                 title={<label htmlFor="cache-retention">{t("Expire after inactivity")}</label>}
                 description={t(
                   "Days since last cache use. Zero keeps bytes until space is needed.",
@@ -1663,6 +1724,7 @@ export default function Cache() {
               />
               <MoreOptions label={t("More options: Budget & retention")}>
                 <SettingsRow
+                  setting="replay-credit"
                   title={<label htmlFor="cache-boost">{t("Replay credit")}</label>}
                   description={t(
                     "Adaptive mode gives up to eight repeat plays a recency credit. It never overrides expiry or pins. Credit fades out after 30 days without a play.",
@@ -1684,6 +1746,7 @@ export default function Cache() {
                   }
                 />
                 <SettingsRow
+                  setting="resume-protection-share"
                   title={<label htmlFor="cache-share">{t("Resume protection share")}</label>}
                   description={t(
                     "Maximum share of the budget assigned to in-progress releases. The most recently watched are considered first.",
@@ -1705,6 +1768,7 @@ export default function Cache() {
                   }
                 />
                 <SettingsRow
+                  setting="resume-protection-age"
                   title={<label htmlFor="cache-age">{t("Resume protection age")}</label>}
                   description={t("Abandoned titles lose their resume pin after this interval.")}
                   control={

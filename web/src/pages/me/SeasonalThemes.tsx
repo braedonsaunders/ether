@@ -101,6 +101,7 @@ export function SeasonalThemes({ token }: { token: string }) {
   return (
     <SettingsSection title={t("Seasonal themes")}>
       <SettingsRow
+        setting="me-seasonal-themes"
         title={t("Show seasonal themes")}
         description={t("Holiday and birthday decorations on this page. Only you see this choice.")}
         control={

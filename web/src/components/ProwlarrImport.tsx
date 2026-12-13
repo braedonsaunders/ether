@@ -265,6 +265,7 @@ function ProwlarrFields({ s }: { s: ProwlarrState }) {
           }}
         />
         <SettingsRow
+          setting="prowlarr-tags"
           title={t("Tags")}
           description={t("Leave empty to use every indexer.")}
           control={

@@ -107,6 +107,7 @@ function FeatureRow({
 }) {
   return (
     <SettingsRow
+      setting={id}
       title={<label htmlFor={id}>{title}</label>}
       description={
         <span className="block space-y-1">

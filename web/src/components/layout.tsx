@@ -1,9 +1,27 @@
 import { SubtabNav as AppKitSubtabNav, cn } from "@braedonsaunders/appkit-ui";
-import { useRef, type ReactNode, type ComponentProps, type RefObject } from "react";
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+  type ComponentProps,
+  type RefObject,
+} from "react";
 import { OverflowTabs } from "./OverflowTabs";
-import { useNavigate, useParams } from "react-router-dom";
-import { t } from "../i18n";
+import { useLocation, useNavigate, useParams } from "react-router-dom";
+import { t, tn } from "../i18n";
 import { useFallbackDocumentTitle } from "../lib/document-title";
+import {
+  PageRowsContext,
+  setPageExpanded,
+  setShowAll,
+  useSettingsView,
+  type PageRowsApi,
+} from "../lib/settings-view";
 import { SavedConfigWarnings } from "./ConfigProblems";
 
 export interface PageTab {
@@ -112,6 +130,140 @@ export function useRouteTab<K extends string>(tabs: readonly { key: K }[], fallb
   return (match?.key ?? fallback ?? tabs[0]!.key) as K;
 }
 
+interface TieredRow {
+  hidden: boolean;
+  el: Element | null;
+}
+
+const PageRowsStateContext = createContext<ReadonlyMap<string, TieredRow>>(new Map());
+
+/**
+ * Collects the tiered setting rows mounted below it (see `SettingAnchor`) for a
+ * `SettingsViewBar`. `DomainPage` includes one; a page with its own layout
+ * wraps itself in this and renders the bar under its tab bar.
+ */
+export function SettingsViewProvider({ children }: { children: ReactNode }) {
+  // Tiered setting rows on the mounted tab report here.
+  const [tieredRows, setTieredRows] = useState<ReadonlyMap<string, TieredRow>>(new Map());
+  const report = useCallback<PageRowsApi["report"]>((id, hidden, el = null) => {
+    setTieredRows((m) => {
+      const cur = m.get(id);
+      return cur && cur.hidden === hidden && cur.el === el ? m : new Map(m).set(id, { hidden, el });
+    });
+    return () =>
+      setTieredRows((m) => {
+        if (!m.has(id)) return m;
+        const next = new Map(m);
+        next.delete(id);
+        return next;
+      });
+  }, []);
+  const rowsApi = useMemo<PageRowsApi>(() => ({ report }), [report]);
+  return (
+    <PageRowsContext.Provider value={rowsApi}>
+      <PageRowsStateContext.Provider value={tieredRows}>{children}</PageRowsStateContext.Provider>
+    </PageRowsContext.Provider>
+  );
+}
+
+/** A row counts only when the owner can see where it is: no hidden ancestor above it. */
+function rowOnScreen(el: Element | null): boolean {
+  if (!el) return true;
+  return !el.parentElement?.closest("[hidden]");
+}
+
+/**
+ * Under the tab bar: says when the page shows only its essentials, and offers
+ * the rest. Rendered only while a row on the current tab is held back by its tier.
+ * Rows inside a mounted but hidden container (an inactive sub-tab) are not counted.
+ * `inline` drops the bar's own border and gutters for use inside a page band.
+ */
+export function SettingsViewBar({ inline = false }: { inline?: boolean }) {
+  const rows = useContext(PageRowsStateContext);
+  const view = useSettingsView();
+  const { pathname } = useLocation();
+  const [counts, setCounts] = useState({ shown: 0, hidden: 0 });
+  const [autoExpanded, setAutoExpanded] = useState<ReadonlySet<string>>(new Set());
+  // Re-measured after every render: a container can turn hidden without any row changing.
+  useEffect(() => {
+    let shown = 0;
+    let hidden = 0;
+    for (const r of rows.values()) {
+      if (!rowOnScreen(r.el)) continue;
+      shown++;
+      if (r.hidden) hidden++;
+    }
+    setCounts((c) => (c.shown === shown && c.hidden === hidden ? c : { shown, hidden }));
+    // A tab with nothing essential on it would look empty: show all of it instead.
+    if (hidden > 0 && !view.showAll && !view.expandedPages.has(pathname)) {
+      const root = document.querySelector("main") ?? document.body;
+      const anyVisible = Array.from(root.querySelectorAll("[data-setting]")).some(
+        (el) => !el.closest("[hidden]"),
+      );
+      if (!anyVisible) {
+        setAutoExpanded((pages) => (pages.has(pathname) ? pages : new Set(pages).add(pathname)));
+        setPageExpanded(pathname, true);
+      }
+    }
+  });
+  if (counts.shown === 0) return null;
+  // Nothing to offer on a tab that was opened in full because it had no essentials.
+  if (autoExpanded.has(pathname) && view.expandedPages.has(pathname) && !view.showAll) return null;
+  const everything = view.showAll || view.expandedPages.has(pathname);
+  const hiddenCount = counts.hidden;
+  if (!everything && hiddenCount === 0) return null;
+  const buttonClass =
+    "rounded font-medium text-primary underline-offset-2 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary";
+  return (
+    <div
+      role="status"
+      className={cn("shrink-0 bg-bg-subtle", inline ? "rounded-md" : "border-b border-border")}
+    >
+      <div
+        className={cn(
+          inline ? "px-3" : pageGutters,
+          "flex flex-wrap items-center gap-x-3 gap-y-1 py-2 text-sm",
+        )}
+      >
+        <span className="text-fg">
+          {everything
+            ? t("Showing every setting on this page.")
+            : tn(
+                hiddenCount,
+                "Showing the essentials. {count} more setting on this page.",
+                "Showing the essentials. {count} more settings on this page.",
+              )}
+        </span>
+        <button
+          type="button"
+          className={buttonClass}
+          onClick={() => {
+            if (everything) {
+              setShowAll(false);
+              setPageExpanded(pathname, false);
+            } else {
+              setPageExpanded(pathname, true);
+            }
+          }}
+        >
+          {everything ? t("Essentials only") : t("Show all")}
+        </button>
+        {everything ? (
+          <label className="flex items-center gap-2 text-fg-muted">
+            <input
+              type="checkbox"
+              className="size-4 accent-primary focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
+              checked={view.showAll}
+              onChange={(e) => setShowAll(e.currentTarget.checked)}
+            />
+            {t("Always show every setting")}
+          </label>
+        ) : null}
+      </div>
+    </div>
+  );
+}
+
 /**
  * One layout for every multi-section page: header, optional live status strip,
  * URL-backed tabs, then the active tab's content edited in place.
@@ -162,47 +314,50 @@ export function DomainPage({
       : undefined;
   useFallbackDocumentTitle([title, activeTabLabel]);
   return (
-    <PageShell className="domain-page">
-      <PageBand
-        title={title}
-        subtitle={description}
-        actions={actions}
-        status={
-          <>
-            <SavedConfigWarnings />
-            {status}
-          </>
-        }
-        tabs={
-          tabs && tabs.length > 1 ? (
-            <PageTabBar
-              overflow
-              scrollRoot={body}
-              ariaLabel={t("{page} sections", { page: title })}
-              active={active ?? tabs[0]!.key}
-              onSelect={(key) => navigate(tabHref?.(key) ?? `${base}/${key}`)}
-              tabs={tabs}
-              actions={tabActions}
-            />
-          ) : null
-        }
-      />
-      <div
-        ref={body}
-        className="domain-page-scroll app-scroll flex min-h-0 flex-1 flex-col overflow-y-auto"
-      >
+    <SettingsViewProvider>
+      <PageShell className="domain-page">
+        <PageBand
+          title={title}
+          subtitle={description}
+          actions={actions}
+          status={
+            <>
+              <SavedConfigWarnings />
+              {status}
+            </>
+          }
+          tabs={
+            tabs && tabs.length > 1 ? (
+              <PageTabBar
+                overflow
+                scrollRoot={body}
+                ariaLabel={t("{page} sections", { page: title })}
+                active={active ?? tabs[0]!.key}
+                onSelect={(key) => navigate(tabHref?.(key) ?? `${base}/${key}`)}
+                tabs={tabs}
+                actions={tabActions}
+              />
+            ) : null
+          }
+        />
+        <SettingsViewBar />
         <div
-          className={cn(
-            pageGutters,
-            "py-4 sm:py-6",
-            fit ? "flex flex-1 flex-col lg:min-h-0" : "space-y-6 pb-8 sm:pb-10",
-            className,
-          )}
+          ref={body}
+          className="domain-page-scroll app-scroll flex min-h-0 flex-1 flex-col overflow-y-auto"
         >
-          {children}
+          <div
+            className={cn(
+              pageGutters,
+              "py-4 sm:py-6",
+              fit ? "flex flex-1 flex-col lg:min-h-0" : "space-y-6 pb-8 sm:pb-10",
+              className,
+            )}
+          >
+            {children}
+          </div>
         </div>
-      </div>
-    </PageShell>
+      </PageShell>
+    </SettingsViewProvider>
   );
 }
 

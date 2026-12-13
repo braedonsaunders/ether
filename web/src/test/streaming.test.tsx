@@ -1298,13 +1298,14 @@ describe("Playback", () => {
     await waitFor(() => expect(calls(fake, "PATCH", "/config/cache")).toHaveLength(1));
   });
 
-  it("keeps stream limits on Streams & transcoding behind More options", async () => {
+  it("shows the essential stream limits on Streams & transcoding without More options", async () => {
     const { fake } = renderApp("/playback/transcoding");
     expect(
       await screen.findByRole("heading", { name: "Who can watch at once" }, WAIT),
     ).toBeVisible();
-    expect(screen.queryByLabelText("Streams per viewer")).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "More options: Who can watch at once" }));
+    expect(
+      screen.queryByRole("button", { name: "More options: Who can watch at once" }),
+    ).toBeNull();
     fireEvent.change(screen.getByLabelText("Streams per viewer"), { target: { value: "3" } });
     fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
     await waitFor(() => expect(calls(fake, "PUT", "/config/server")).toHaveLength(1));

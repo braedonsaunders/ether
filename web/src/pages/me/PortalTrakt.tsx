@@ -153,6 +153,7 @@ function PortalTraktSession({ token }: { token: string }) {
   return (
     <SettingsSection title="Trakt">
       <SettingsRow
+        setting="me-trakt"
         title="Trakt"
         description={
           status.connected

@@ -100,6 +100,7 @@ export function SourceEditor({
         <div className="mt-3">
           <MoreOptions label={t("Catalogue lookup options")} text={t("Catalogue lookup options")}>
             <SettingsRow
+              setting="collection-source-stored-metadata-only"
               title={t("Use stored metadata only")}
               description={
                 <Tooltip

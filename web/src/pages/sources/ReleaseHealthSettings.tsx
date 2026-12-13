@@ -1,10 +1,4 @@
-import {
-  Input,
-  SettingsRow as SwitchRow,
-  Switch,
-  Textarea,
-  toast,
-} from "@braedonsaunders/appkit-ui";
+import { Input, Switch, Textarea, toast } from "@braedonsaunders/appkit-ui";
 import { useRef, useState } from "react";
 import { SaveBar } from "../../components/SaveBar";
 import { SettingsRow } from "../../components/SettingsRow";
@@ -181,6 +175,7 @@ function ReleaseHealthSettings({
                 }
               />
               <HealthSwitch
+                setting="release-health-lookup"
                 label={t("Look up releases before playback")}
                 value={current.lookup}
                 operatorDefault={operatorDefaults?.lookup}
@@ -188,6 +183,7 @@ function ReleaseHealthSettings({
                 onChange={(lookup) => set({ lookup })}
               />
               <HealthSwitch
+                setting="release-health-report"
                 label={t("Report confirmed outcomes to the hub")}
                 value={current.report}
                 operatorDefault={operatorDefaults?.report}
@@ -195,6 +191,7 @@ function ReleaseHealthSettings({
                 onChange={(report) => set({ report })}
               />
               <HealthSwitch
+                setting="release-health-play-events"
                 label={t("Publish release play outcomes to Flows")}
                 help={t(
                   "These events include Usenet message IDs. A Flow can store or forward them.",
@@ -214,6 +211,7 @@ function ReleaseHealthSettings({
 }
 
 function HealthSwitch({
+  setting,
   label,
   value,
   onChange,
@@ -221,6 +219,7 @@ function HealthSwitch({
   operatorDefault,
   followsDefault,
 }: {
+  setting: string;
   label: string;
   value: boolean;
   onChange: (value: boolean) => void;
@@ -236,7 +235,8 @@ function HealthSwitch({
         ? t("Using your host’s default ({value})", { value: valueLabel })
         : t("Your host’s default is {value}", { value: valueLabel });
   return (
-    <SwitchRow
+    <SettingsRow
+      setting={setting}
       className="max-sm:gap-2 max-sm:py-2"
       title={label}
       description={[help, defaultHelp].filter(Boolean).join(" ")}

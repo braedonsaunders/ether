@@ -106,6 +106,7 @@ export function CacheArtwork({ artwork }: { artwork: ReturnType<typeof useArtwor
         }
       >
         <SettingsRow
+          setting="artwork-budget"
           title={t("Artwork budget")}
           description={data.locked ? environmentLockNote("ETHER_ARTWORK_BUDGET_BYTES") : undefined}
           control={
@@ -126,6 +127,7 @@ export function CacheArtwork({ artwork }: { artwork: ReturnType<typeof useArtwor
         />
         {!automatic && (
           <SettingsRow
+            setting="artwork-fixed-budget"
             title={<label htmlFor="artwork-fixed-size">{t("Fixed size")}</label>}
             control={
               <span className="flex items-center gap-2">

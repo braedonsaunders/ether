@@ -41,6 +41,7 @@ import {
   Tv,
   Users,
   Workflow,
+  SlidersHorizontal,
 } from "lucide-react";
 import {
   forwardRef,
@@ -72,6 +73,7 @@ import { t, tn } from "./i18n";
 import { I18nProvider, LanguagePicker } from "./i18n/react";
 import { Brand, BrandSplash, EtherMark } from "./components/brand";
 import { CommandSearch } from "./components/CommandSearch";
+import { ExplainProvider } from "./components/Explain";
 import { WatchButton } from "./components/WatchButton";
 import { AskEther } from "./components/agent/AskEther";
 import { Drawer } from "./components/Drawer";
@@ -189,6 +191,7 @@ const NAV_ICONS = {
   CircleAlert,
   LifeBuoy,
   Workflow,
+  SlidersHorizontal,
 } as const;
 
 function navIcon(icon: string | undefined): ReactNode {
@@ -848,6 +851,7 @@ function Shell() {
                     )),
                   ];
                 })}
+              <Route path="/settings" element={<Navigate to="/" replace />} />
               <Route path="/catalog" element={<CatalogRedirect />} />
               <Route
                 path="*"
@@ -1048,9 +1052,11 @@ export default function App() {
         <DocumentTitleProvider>
           <ThemeProvider {...theme}>
             <UiLinkProvider link={RouterAnchor}>
-              <Chrome>
-                {location.pathname === "/me" ? <MeScreen /> : <Gate onReady={onReady} />}
-              </Chrome>
+              <ExplainProvider>
+                <Chrome>
+                  {location.pathname === "/me" ? <MeScreen /> : <Gate onReady={onReady} />}
+                </Chrome>
+              </ExplainProvider>
               {location.pathname !== "/me" && animation ? <BrandSplash ready={ready} /> : null}
               <UpdateReady bootVersion={bootVersion} />
               <Toaster richColors closeButton position="bottom-right" />

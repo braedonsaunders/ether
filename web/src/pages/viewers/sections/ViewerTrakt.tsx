@@ -73,6 +73,7 @@ function UnconfiguredTrakt() {
   return (
     <SettingsSection title="Trakt">
       <SettingsRow
+        setting="viewer-trakt-connection"
         title={t("Connection")}
         description={tx("Set up Trakt in {link} before connecting an account.", {
           link: (
@@ -285,6 +286,7 @@ function TraktAccount({ viewerId }: { viewerId: number }) {
     <>
       <SettingsSection title="Trakt">
         <SettingsRow
+          setting="viewer-trakt-connection"
           title={t("Connection")}
           description={
             st.connected
@@ -308,6 +310,7 @@ function TraktAccount({ viewerId }: { viewerId: number }) {
         {st.connected && progress && (
           <>
             <SettingsRow
+              setting="viewer-trakt-sync"
               title={t("Sync")}
               description={t("Choose where this viewer's watched status and resume points sync.")}
               control={
@@ -325,6 +328,7 @@ function TraktAccount({ viewerId }: { viewerId: number }) {
             />
             {progress.direction !== "send" && (
               <SettingsRow
+                setting="viewer-trakt-import"
                 title={t("Trakt import")}
                 description={
                   <div className="space-y-1">

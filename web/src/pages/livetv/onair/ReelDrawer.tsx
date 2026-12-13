@@ -507,6 +507,7 @@ export function ReelDrawer({
           </>
         )}
         <SettingsRow
+          setting="livetv-reel-order"
           title={t("Order")}
           control={
             <Segmented
@@ -521,6 +522,7 @@ export function ReelDrawer({
           }
         />
         <SettingsRow
+          setting="livetv-reel-repeat-window"
           title={t("Don't repeat a clip within")}
           control={
             <Select
@@ -539,6 +541,7 @@ export function ReelDrawer({
         <MoreOptions label={t("More options")}>
           <div className="px-4">
             <SettingsRow
+              setting="livetv-reel-loudness-match"
               title={t("Loudness match")}
               control={
                 <Switch
@@ -549,6 +552,7 @@ export function ReelDrawer({
               }
             />
             <SettingsRow
+              setting="livetv-reel-trim-silence"
               title={t("Trim silence")}
               control={
                 <Switch

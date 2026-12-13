@@ -100,6 +100,7 @@ import { createCacheMock } from "./cache";
 import { createCalendarMock } from "./calendar";
 import { createFlowsMock } from "./flows";
 import { createLiveTVMock } from "./livetv";
+import configDefaults from "../test/fixtures/config-defaults.json";
 import { createExtendMock } from "./extend";
 import { bookSetupCopy, bookSetupSteps } from "./plugin-setup";
 import { createLocalFoldersMock } from "./localFolders";
@@ -6155,6 +6156,8 @@ export function createFakeServer(opts: FakeOptions = {}) {
       case "PUT /stats/costs":
         saveCost(body as { kind: string; id: string; monthly: number; currency: string });
         return json({ ok: true });
+      case "GET /config/defaults":
+        return json(configDefaults);
       case "GET /config": {
         if (q.get("include") !== "streamLimit") return json({ config: state.config });
         const usenetConnections = (state.config.usenet.providers ?? [])

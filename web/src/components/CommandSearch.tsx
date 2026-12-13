@@ -19,6 +19,9 @@ import {
 } from "../lib/console-descriptors";
 import { destinationsFrom } from "../lib/sitemap";
 import { settingsIndex } from "../lib/settings-index";
+import { searchSettings, tokenize, truncateAtWord } from "../lib/setting-search";
+import { useChangedSettings } from "../lib/changed-settings";
+import { explainEntry } from "../lib/explain";
 import { settingHref } from "./SettingFocus";
 import { loadViewers, viewerName } from "./pickers";
 
@@ -32,6 +35,7 @@ function matches(q: string, ...fields: (string | undefined)[]): boolean {
 }
 
 const ACTION_PREFIX = "action:";
+const FILL_PREFIX = "fill:";
 const FOCUSABLE =
   'a[href], button:not([disabled]), textarea:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
@@ -56,6 +60,10 @@ export function CommandSearch({ compact = false }: { compact?: boolean } = {}) {
   const { descriptors } = useRegistry("page", "navItem", "command");
   const live = useRef<Descriptor[]>([]);
   live.current = descriptors;
+  const changed = useChangedSettings();
+  const isChangedRef = useRef(changed.isChanged);
+  isChangedRef.current = changed.isChanged;
+  const searchRoot = useRef<HTMLDivElement>(null);
   const [dialogOpen, setDialogOpen] = useState(false);
 
   useEffect(() => {
@@ -134,6 +142,33 @@ export function CommandSearch({ compact = false }: { compact?: boolean } = {}) {
   const search = useCallback(
     async (q: string, signal: AbortSignal): Promise<GlobalSearchResult> => {
       const all = live.current;
+      if (!q.trim()) {
+        return {
+          groups: [
+            {
+              id: "settings-views",
+              label: t("Settings"),
+              hits: [
+                {
+                  id: `${FILL_PREFIX}changed`,
+                  type: "setting-view",
+                  title: t("Changed settings"),
+                  subtitle: t("Settings that differ from the defaults"),
+                  href: `${FILL_PREFIX}changed`,
+                },
+                {
+                  id: `${FILL_PREFIX}essential`,
+                  type: "setting-view",
+                  title: t("Essential settings"),
+                  subtitle: t("The settings most people need"),
+                  href: `${FILL_PREFIX}essential`,
+                },
+              ],
+            },
+          ],
+          total: 2,
+        };
+      }
       const pages = all.filter((d) => d.kind === "page") as Descriptor<PageMeta>[];
       const commands = all.filter((d) => d.kind === "command") as Descriptor<CommandMeta>[];
       const groups: GlobalSearchGroup[] = [];
@@ -148,24 +183,47 @@ export function CommandSearch({ compact = false }: { compact?: boolean } = {}) {
           href: d.href,
         }));
       if (places.length) groups.push({ id: "places", label: t("Go to"), hits: places });
-      const seen = new Set<string>();
-      const settings = settingsIndex()
-        .filter((s) => matches(q, s.title, s.where, s.keywords))
-        .filter((s) => {
-          const key = `${s.href}|${s.title}`;
-          if (seen.has(key)) return false;
-          seen.add(key);
-          return true;
-        })
-        .slice(0, 8)
-        .map((s) => ({
+      const ranked = searchSettings(q, settingsIndex(), {
+        isChanged: (k, sc) => isChangedRef.current(k, sc),
+      }).slice(0, 12);
+      const settings = ranked.map((r) => {
+        const s = r.hit;
+        const summary = explainEntry(s.key, s.scope)?.summary;
+        return {
           id: `${s.href}|${s.title}`,
           type: "setting",
           title: s.title,
-          subtitle: s.where,
+          subtitle: summary ? `${s.where} · ${truncateAtWord(summary)}` : s.where,
+          badge: r.changed
+            ? t("Changed")
+            : r.tier === "essential"
+              ? undefined
+              : r.tier === "more"
+                ? t("More")
+                : t("Expert"),
           href: settingHref(s.href, s.key, s.more),
-        }));
-      if (settings.length) groups.push({ id: "settings", label: t("Settings"), hits: settings });
+        };
+      });
+      // Settings lead when a word of the query names a setting but no page.
+      const pageText = tokenize(
+        destinationsFrom(pages)
+          .map((d) => `${d.title} ${d.page ?? ""}`)
+          .join(" "),
+      );
+      const settingsFirst =
+        settings.length > 0 &&
+        tokenize(q).some(
+          (w) =>
+            w.length >= 2 &&
+            !pageText.some((p) => p.startsWith(w) || (w.length >= 3 && p.includes(w))),
+        );
+      const settingsGroup: GlobalSearchGroup = {
+        id: "settings",
+        label: t("Settings"),
+        hits: settings,
+      };
+      if (settings.length && settingsFirst) groups.unshift(settingsGroup);
+      else if (settings.length) groups.push(settingsGroup);
       const actions = commands
         .filter(
           (c) =>
@@ -245,6 +303,20 @@ export function CommandSearch({ compact = false }: { compact?: boolean } = {}) {
   );
   const runHit = useCallback(
     (href: string) => {
+      if (href.startsWith(FILL_PREFIX)) {
+        const text = href.slice(FILL_PREFIX.length);
+        window.setTimeout(() => {
+          const input = searchRoot.current?.querySelector<HTMLInputElement>("input");
+          if (!input) return;
+          Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(
+            input,
+            text,
+          );
+          input.dispatchEvent(new Event("input", { bubbles: true }));
+          input.focus();
+        }, 0);
+        return;
+      }
       if (!href.startsWith(ACTION_PREFIX)) {
         navigate(href);
         return;
@@ -326,17 +398,21 @@ export function CommandSearch({ compact = false }: { compact?: boolean } = {}) {
                   aria-label={t("Search Ether")}
                   className="relative w-full max-w-md rounded-xl border border-border bg-surface p-1.5 shadow-lg"
                 >
-                  <GlobalSearch
-                    className="w-full [&_[role=listbox]]:-left-1.5 [&_[role=listbox]]:top-[calc(100%+13px)] [&_[role=listbox]]:max-h-[calc(100dvh-7.5rem)] [&_[role=listbox]]:w-[calc(100%+0.75rem)] [&_[role=listbox]]:min-w-0"
-                    search={search}
-                    minimumQueryLength={1}
-                    onNavigate={(hit) => {
-                      navigatedRef.current = true;
-                      setDialogOpen(false);
-                      runHit(hit.href);
-                    }}
-                    labels={labels}
-                  />
+                  <div ref={searchRoot}>
+                    <GlobalSearch
+                      className="w-full [&_[role=listbox]]:-left-1.5 [&_[role=listbox]]:top-[calc(100%+13px)] [&_[role=listbox]]:max-h-[calc(100dvh-7.5rem)] [&_[role=listbox]]:w-[calc(100%+0.75rem)] [&_[role=listbox]]:min-w-0"
+                      search={search}
+                      minimumQueryLength={0}
+                      onNavigate={(hit) => {
+                        if (!hit.href.startsWith(FILL_PREFIX)) {
+                          navigatedRef.current = true;
+                          setDialogOpen(false);
+                        }
+                        runHit(hit.href);
+                      }}
+                      labels={labels}
+                    />
+                  </div>
                 </div>
               </div>,
               document.body,
@@ -348,6 +424,7 @@ export function CommandSearch({ compact = false }: { compact?: boolean } = {}) {
 
   return (
     <div
+      ref={searchRoot}
       className="w-full max-w-md"
       onKeyDown={(event) => {
         if (event.key !== "Escape") return;
@@ -362,10 +439,10 @@ export function CommandSearch({ compact = false }: { compact?: boolean } = {}) {
         key={resetKey}
         className="w-full"
         search={search}
-        minimumQueryLength={1}
+        minimumQueryLength={0}
         onNavigate={(hit) => {
           runHit(hit.href);
-          setResetKey((k) => k + 1);
+          if (!hit.href.startsWith(FILL_PREFIX)) setResetKey((k) => k + 1);
         }}
         labels={labels}
       />

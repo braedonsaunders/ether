@@ -46,6 +46,7 @@ export function ViewerRecommendationLanguages({ id }: { id: number }) {
   return (
     <>
       <SettingsRow
+        setting="viewer-recommendation-languages"
         title={label}
         control={
           <div className="w-72 max-w-full space-y-2">

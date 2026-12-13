@@ -341,6 +341,7 @@ function VelaBranding({
   return (
     <SettingsSection title={t("Branding")}>
       <SettingsRow
+        setting="vela-app-name"
         title={<label htmlFor="vela-app-name">{t("App name")}</label>}
         description={t(
           "Shown instead of Vela in the app, browser tab, and installed web app. Up to 40 characters.",
@@ -359,6 +360,7 @@ function VelaBranding({
         }
       />
       <SettingsRow
+        setting="vela-wordmark"
         stacked
         title={t("Wordmark")}
         description={t(
@@ -517,6 +519,7 @@ function VelaBranding({
         }
       />
       <SettingsRow
+        setting="vela-app-icon"
         stacked
         title={t("App icon")}
         description={t(
@@ -653,6 +656,7 @@ function VelaSignIn({
         </div>
       ) : null}
       <SettingsRow
+        setting="vela-password-sign-in"
         title={t("Password")}
 
         control={
@@ -664,6 +668,7 @@ function VelaSignIn({
         }
       />
       <SettingsRow
+        setting="vela-plex-sign-in"
         title={t("Plex")}
 
         control={
@@ -675,6 +680,7 @@ function VelaSignIn({
         }
       />
       <SettingsRow
+        setting="vela-code-sign-in"
         title={t("Code")}
         description={t(
           "Approve a short code from the viewer portal or another signed-in Vela device.",
@@ -972,6 +978,7 @@ function ProtocolSettings({
             />
             <SettingsSection title={t("Viewer features")}>
               <SettingsRow
+                setting="vela-featured-banner"
                 title={t("Featured banner")}
                 description={t("Show featured titles from the viewer’s Home rows.")}
                 control={
@@ -985,6 +992,7 @@ function ProtocolSettings({
                 }
               />
               <SettingsRow
+                setting="vela-offer-playlists"
                 title={t("Offer Playlists")}
                 description={t(
                   "Turning this off keeps viewers’ saved playlists for when you turn it back on.",
@@ -1000,6 +1008,7 @@ function ProtocolSettings({
                 }
               />
               <SettingsRow
+                setting="vela-offer-favorites"
                 title={t("Offer Favorites")}
                 description={t("Saved favorites still shape recommendations when this is off.")}
                 control={
@@ -1013,6 +1022,7 @@ function ProtocolSettings({
                 }
               />
               <SettingsRow
+                setting="vela-offer-calendar"
                 title={t("Offer Calendar")}
                 description={t("Show the Calendar tab in Vela.")}
                 control={
@@ -1032,6 +1042,7 @@ function ProtocolSettings({
             />
             <SettingsSection title={t("Trailers")}>
               <SettingsRow
+                setting="vela-trailer-playback"
                 title={t("Trailer playback")}
                 description={t(
                   "When enabled, apps can load trailers directly from YouTube (youtube-nocookie.com), so the viewer’s device contacts YouTube. This helps when the server cannot reach YouTube, for example on some cloud hosts.",
@@ -1060,6 +1071,7 @@ function ProtocolSettings({
             </SettingsSection>
             <SettingsSection title={t("Live TV")}>
               <SettingsRow
+                setting="vela-channel-preview"
                 title={t("Channel preview")}
                 description={t(
                   "Choose when Vela starts a live preview stream while browsing Live TV.",
@@ -1203,6 +1215,7 @@ function SignInSection({
         }
       />
       <SettingsRow
+        setting="apps-quick-connect"
         title={t("Quick Connect")}
         description={t("Approve the code in the viewer portal.")}
         control={

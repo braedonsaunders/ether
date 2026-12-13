@@ -343,15 +343,18 @@ export function PluginSourceCards({
           <>
             <SettingsSection title={t("Plugin source")}>
               <SettingsRow
+                setting="plugin-source-plugin-id"
                 title={t("Plugin ID")}
                 control={<span className="font-mono text-xs text-fg-muted">{active.owner}</span>}
               />
               <SettingsRow
+                setting="plugin-source-status"
                 title={t("Status")}
                 control={<PluginStateBadge plugin={activePlugin} />}
               />
               {activeAbilities.length > 0 ? (
                 <SettingsRow
+                  setting="plugin-source-abilities"
                   title={t("Abilities")}
                   control={
                     <div className="flex flex-wrap justify-end gap-1.5">
@@ -366,6 +369,7 @@ export function PluginSourceCards({
               ) : null}
               {activeLimits.length > 0 ? (
                 <SettingsRow
+                  setting="plugin-source-limits"
                   title={t("Declared limits")}
                   control={
                     <span className="text-xs text-fg-muted">{activeLimits.join(" · ")}</span>

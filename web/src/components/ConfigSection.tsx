@@ -4,6 +4,8 @@ import { useApp } from "../app-context";
 import { t } from "../i18n";
 import { api, ApiError } from "../lib/api";
 import { useAsync } from "../lib/hooks";
+import { splitGroup } from "../lib/lifted-fields";
+import { ForceVisibleContext, InsideMoreOptionsContext } from "../lib/settings-view";
 import type { ConfigResponse, EtherConfig } from "../lib/types";
 import {
   asObj,
@@ -56,7 +58,9 @@ export function MoreOptions({
       >
         {open && !text ? t("Fewer options") : (text ?? t("More options"))}
       </button>
-      {open ? children : null}
+      {open ? (
+        <InsideMoreOptionsContext.Provider value>{children}</InsideMoreOptionsContext.Provider>
+      ) : null}
     </div>
   );
 }
@@ -187,43 +191,46 @@ export function ConfigSection({
 
   const change = (next: Obj) => setDraft(next);
   const renderField = (f: FieldDef, reactKey: string) => (
-    <SchemaField
-      key={reactKey}
-      def={config.data && fieldHelp ? { ...f, help: fieldHelp(f, config.data, draft) } : f}
-      value={draft[f.key]}
-      path={`${configKey}.${f.key}`}
-      error={errors[`${configKey}.${f.key}`]}
-      errors={errors}
-      disabled={fieldDisabled?.(f, draft)}
-      onChange={(v) => change({ ...draft, [f.key]: v })}
-    />
+    <ForceVisibleContext.Provider key={reactKey} value={hasFieldError(f, errors, configKey)}>
+      <SchemaField
+        def={config.data && fieldHelp ? { ...f, help: fieldHelp(f, config.data, draft) } : f}
+        value={draft[f.key]}
+        path={`${configKey}.${f.key}`}
+        error={errors[`${configKey}.${f.key}`]}
+        errors={errors}
+        disabled={fieldDisabled?.(f, draft)}
+        onChange={(v) => change({ ...draft, [f.key]: v })}
+      />
+    </ForceVisibleContext.Provider>
   );
   return (
     <>
       {before?.(draft, cfg)}
-      {groups.map((g, i) =>
-        show && !show(g, i) ? null : (
+      {groups.map((g, i) => {
+        if (show && !show(g, i)) return null;
+        const { fields, more } = splitGroup(g, configKey);
+        return (
           <Fragment key={g.id ?? g.title ?? `group-${i}`}>
             <SettingsSection
               title={g.title ?? (i === 0 ? label : undefined)}
               description={g.description}
             >
-              {g.fields.map((f, j) => renderField(f, `${f.key}-${j}`))}
-              {g.more?.length ? (
+              {fields.map((f, j) => renderField(f, `${f.key}-${j}`))}
+              {more.length ? (
                 <MoreOptions
                   label={
                     g.title ? t("More options: {title}", { title: g.title }) : t("More options")
                   }
-                  hasError={g.more.some((f) => hasFieldError(f, errors, configKey))}
+                  hasError={more.some((f) => hasFieldError(f, errors, configKey))}
                 >
-                  {g.more.map((f, j) => renderField(f, `more-${f.key}-${j}`))}
+                  {more.map((f, j) => renderField(f, `more-${f.key}-${j}`))}
                 </MoreOptions>
               ) : null}
             </SettingsSection>
             {afterGroup?.(g, i)}
           </Fragment>
-        ),
-      )}
+        );
+      })}
       {test ? <div className="flex justify-end">{test(draft)}</div> : null}
       {saveBar}
     </>

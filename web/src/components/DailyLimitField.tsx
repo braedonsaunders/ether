@@ -80,6 +80,7 @@ export function DailyLimitField({
 
   const row = (
     <SettingsRow
+      setting="indexer-daily-limit"
       title={t("Daily limit")}
       description={
         error ? (

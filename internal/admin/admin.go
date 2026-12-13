@@ -682,6 +682,7 @@ func (h *Handler) routes() *route.Mux {
 	api("POST /api/provider-import/apply", h.handleProviderImportApply)
 
 	api("GET /api/config", h.handleGetConfig)
+	api("GET /api/config/defaults", h.handleGetConfigDefaults)
 	api("PUT /api/config", h.handlePutConfig)
 	api("GET /api/config/{section}", h.handleGetSection)
 	api("PUT /api/config/{section}", h.handlePutSection)

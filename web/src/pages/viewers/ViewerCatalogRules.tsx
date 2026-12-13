@@ -69,6 +69,7 @@ export function ViewerCatalogRules({ id, region }: { id: number; region: string 
         </p>
       ) : null}
       <SettingsRow
+        setting="viewer-catalogue-rules"
         title={t("Catalogue rules")}
         control={
           <Button variant="outline" onClick={() => setOpen(true)}>
@@ -104,6 +105,7 @@ export function ViewerCatalogRules({ id, region }: { id: number; region: string 
         }
       >
         <SettingsRow
+          setting="viewer-catalogue-rules-mode"
           title={t("Catalogue rules")}
           control={
             <Select

@@ -297,6 +297,7 @@ export function PluginSetup({
             <div className="divide-y divide-border border-t border-border">
               {updatable ? (
                 <SettingsRow
+                  setting="plugin-auto-update"
                   title={<label htmlFor="plugin-auto-update">{t("Auto-update")}</label>}
                   description={t("Install new versions that ask for no new access.")}
                   control={
@@ -314,6 +315,7 @@ export function PluginSetup({
                 return (
                   <SettingsRow
                     key={g.key}
+                    setting="plugin-permission"
                     title={g.label}
                     description={allowed ? undefined : t("Blocked. Calls that need this fail.")}
                     control={

@@ -496,6 +496,7 @@ export function ProgrammingEditor({
             )}
             {editing.kind === "pin" && (
               <SettingsRow
+                setting="livetv-one-off-special"
                 title={t("One-off special")}
                 control={
                   <Switch
@@ -589,6 +590,7 @@ export function ProgrammingEditor({
               </Field>
             )}
             <SettingsRow
+              setting="livetv-customize-breaks-for-block"
               title={t("Customize breaks for this block")}
               control={
                 <Switch
@@ -828,6 +830,7 @@ function Sources({
                 </Field>
               </div>
               <SettingsRow
+                setting="livetv-strip-continue-episodes"
                 title={t("Strip: continue episodes each day")}
                 control={
                   <Switch
@@ -1078,6 +1081,13 @@ function Creative({
     };
   }, []);
   const set = (p: Partial<ChannelLook>) => onChange({ ...lookDefault(), ...value, ...p });
+  const lookSwitch = (key: "ident" | "upNext" | "tonight", label: string) => (
+    <Switch
+      aria-label={label}
+      checked={key === "tonight" ? (value?.tonight ?? !!value?.upNext) : !!value?.[key]}
+      onChange={(e) => set({ [key]: e.currentTarget.checked })}
+    />
+  );
   return (
     <div className="space-y-3">
       <div className="grid gap-3 sm:grid-cols-2">
@@ -1108,26 +1118,23 @@ function Creative({
           </Field>
         ))}
       </div>
-      {(
-        [
-          { key: "ident", label: t("Ident when tuning in") },
-          { key: "upNext", label: t("Up next") },
-          { key: "tonight", label: t("Upcoming shows") },
-        ] as const
-      ).map((x) => (
-        <SettingsRow
-          key={x.key}
-          title={x.label}
-          control={
-            <Switch
-              aria-label={x.label}
-              checked={x.key === "tonight" ? (value?.tonight ?? !!value?.upNext) : !!value?.[x.key]}
-              onChange={(e) => set({ [x.key]: e.currentTarget.checked })}
-            />
-          }
-        />
-      ))}
       <SettingsRow
+        setting="livetv-channel-ident"
+        title={t("Ident when tuning in")}
+        control={lookSwitch("ident", t("Ident when tuning in"))}
+      />
+      <SettingsRow
+        setting="livetv-channel-up-next"
+        title={t("Up next")}
+        control={lookSwitch("upNext", t("Up next"))}
+      />
+      <SettingsRow
+        setting="livetv-channel-upcoming-shows"
+        title={t("Upcoming shows")}
+        control={lookSwitch("tonight", t("Upcoming shows"))}
+      />
+      <SettingsRow
+        setting="livetv-station-ids"
         title={t("Station IDs")}
         control={
           <Switch
@@ -1157,6 +1164,7 @@ function Creative({
         }
       />
       <SettingsRow
+        setting="livetv-break-return-bumpers"
         title={t("Break and return bumpers")}
         control={
           <Switch

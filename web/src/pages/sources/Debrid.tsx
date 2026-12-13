@@ -674,6 +674,7 @@ export function DebridSources({
         {draft ? (
           <SettingsSection title={t("Account")}>
             <TextRow
+              setting="debrid-source-id"
               label={t("Source ID")}
               value={draft.id}
               readOnly={!isNew}
@@ -681,12 +682,14 @@ export function DebridSources({
               error={errors.id}
             />
             <NumRow
+              setting="debrid-priority"
               label={t("Priority")}
               value={draft.priority}
               onChange={(priority) => set({ priority })}
               help={t("Lower numbers are tried first.")}
             />
             <NumRow
+              setting="debrid-capacity"
               label={t("Account capacity")}
               unit="Mbps"
               min={0}
@@ -695,6 +698,7 @@ export function DebridSources({
               help={t("0 measures account capacity automatically.")}
             />
             <TextRow
+              setting="debrid-name"
               label={t("Name")}
               value={draft.name}
               placeholder={debridKindLabel(kinds, draft.kind)}

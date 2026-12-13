@@ -1,7 +1,12 @@
 import { Button } from "@braedonsaunders/appkit-ui";
-import type { ReactNode } from "react";
+import type { ComponentProps, ReactNode } from "react";
 import { useNavigate } from "react-router-dom";
-import { PageTabBar, useRouteTab } from "../../components/layout";
+import {
+  PageTabBar,
+  useRouteTab,
+  SettingsViewBar,
+  SettingsViewProvider,
+} from "../../components/layout";
 import { Workspace } from "../../components/workspace";
 import { localized, t } from "../../i18n";
 import "./metadata.css";
@@ -13,7 +18,15 @@ const sections = localized(() => [
   { key: "manual-titles" as const, label: t("Manual titles") },
 ]);
 
-export function MetadataWorkspace({
+export function MetadataWorkspace(props: ComponentProps<typeof MetadataWorkspaceBody>) {
+  return (
+    <SettingsViewProvider>
+      <MetadataWorkspaceBody {...props} />
+    </SettingsViewProvider>
+  );
+}
+
+function MetadataWorkspaceBody({
   aside,
   main,
   actions,
@@ -33,26 +46,29 @@ export function MetadataWorkspace({
       title={t("Metadata")}
       actions={actions}
       tabs={
-        <PageTabBar
-          ariaLabel={t("Metadata sections")}
-          active={active}
-          onSelect={(next) => navigate(`/metadata/${next}`)}
-          tabs={sections}
-          actions={
-            !fullWidth ? (
-              <Button
-                size="sm"
-                variant="ghost"
-                className="lg:hidden"
-                onClick={() =>
-                  document.querySelector(".metadata-canvas")?.scrollIntoView({ block: "start" })
-                }
-              >
-                {t("Preview ↓")}
-              </Button>
-            ) : null
-          }
-        />
+        <>
+          <PageTabBar
+            ariaLabel={t("Metadata sections")}
+            active={active}
+            onSelect={(next) => navigate(`/metadata/${next}`)}
+            tabs={sections}
+            actions={
+              !fullWidth ? (
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  className="lg:hidden"
+                  onClick={() =>
+                    document.querySelector(".metadata-canvas")?.scrollIntoView({ block: "start" })
+                  }
+                >
+                  {t("Preview ↓")}
+                </Button>
+              ) : null
+            }
+          />
+          <SettingsViewBar inline />
+        </>
       }
       asideLabel={t("Metadata controls")}
       mainLabel={t("Metadata preview")}

@@ -221,6 +221,7 @@ export function MediaServers({
             </span>
           </h2>
           <SettingsRow
+            setting="media-server-step-aside"
             title={t("Step aside for titles on this server")}
             description={
               <span className="space-y-0.5">

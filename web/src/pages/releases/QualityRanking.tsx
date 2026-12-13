@@ -210,6 +210,7 @@ export function QualityOrderSection({ draft, patch }: { draft: QualityProfile; p
       </div>
       {gates.length ? (
         <SettingsRow
+          setting="profile-allowed-qualities"
           stacked
           title={t("Allowed qualities")}
           description={t(
@@ -286,6 +287,7 @@ export function LanguageSection({ draft, patch }: { draft: QualityProfile; patch
   return (
     <SettingsSection title={t("Language")}>
       <SettingsRow
+        setting="profile-audio-language"
         title={t("Audio language")}
         description={
           isSpecific ? (
@@ -487,6 +489,7 @@ export function CustomFormatsSection({
       description={t("Releases of the same quality rank by the total of their format scores.")}
     >
       <SettingsRow
+        setting="profile-minimum-score"
         title={t("Minimum score")}
         description={t(
           "Prefer releases that reach this score. When none do, Ether uses the best available release. Scores of -10000 or lower on a custom format block matching releases.",

@@ -122,6 +122,7 @@ function DefinitionWarnings({ def }: { def: SiteDefinition }) {
 export function SiteDefinitionRow({ def }: { def: SiteDefinition }) {
   return (
     <SettingsRow
+      setting="site-definition"
       title={t("Definition")}
       description={
         <>
@@ -480,7 +481,7 @@ export function UploadDrawer({
     >
       <div className="space-y-4">
         {error ? <MutationError error={error} /> : null}
-        <SettingsRow stacked title={t("Definition file")}>
+        <SettingsRow setting="site-definition-file" stacked title={t("Definition file")}>
           <input
             type="file"
             accept=".yml,.yaml,text/yaml"
@@ -492,7 +493,7 @@ export function UploadDrawer({
             }}
           />
         </SettingsRow>
-        <SettingsRow stacked title={t("Or paste it")}>
+        <SettingsRow setting="site-definition-paste" stacked title={t("Or paste it")}>
           <Textarea
             aria-label={t("Definition YAML")}
             rows={14}
@@ -609,6 +610,7 @@ export function SiteDefinitions({
       />
       <SettingsSection title={t("Site definitions")}>
         <SettingsRow
+          setting="site-definitions-installed"
           title={t("Installed")}
           description={summary}
           control={

@@ -6,6 +6,7 @@
  */
 
 import { t } from "../i18n";
+import { splitGroup } from "./lifted-fields";
 import type { FieldDef, FieldGroup } from "../pages/settings/SchemaForm";
 import * as S from "../pages/settings/schema";
 import { UpcomingEpisodeSettings } from "../pages/libraries/browser/HomeReleaseSettings";
@@ -20,6 +21,11 @@ export interface SettingHit {
   /** Stable id of the "More options" disclosure hiding the row. */
   more?: string;
   keywords?: string;
+  /**
+   * The config section the form edits ("server", "plex", ...), for a key that
+   * several forms reuse. Explain entries for such keys are keyed "scope/key".
+   */
+  scope?: string;
 }
 
 function fieldHits(
@@ -27,10 +33,11 @@ function fieldHits(
   href: string,
   where: string,
   more: string | undefined,
+  scope?: string,
 ): SettingHit[] {
   return defs.flatMap((f) => {
     if (f.kind === "hidden") return [];
-    if (f.kind === "group") return fieldHits(f.fields, href, where, more);
+    if (f.kind === "group") return fieldHits(f.fields, href, where, more, scope);
     return [
       {
         key: f.key,
@@ -39,6 +46,7 @@ function fieldHits(
         href,
         more,
         keywords: typeof f.help === "string" ? f.help : undefined,
+        scope,
       },
     ];
   });
@@ -48,13 +56,16 @@ function groupHits(
   groups: readonly FieldGroup[],
   href: string,
   page: string,
-  moreKey?: (g: FieldGroup) => string | undefined,
+  moreKey: ((g: FieldGroup) => string | undefined) | undefined,
+  scope: string | ((g: FieldGroup) => string),
 ): SettingHit[] {
   return groups.flatMap((g) => {
     const where = g.title ? `${page} › ${g.title}` : page;
+    const sc = typeof scope === "string" ? scope : scope(g);
+    const { fields, more } = splitGroup(g, sc);
     return [
-      ...fieldHits(g.fields, href, where, undefined),
-      ...fieldHits(g.more ?? [], href, where, moreKey ? moreKey(g) : g.id),
+      ...fieldHits(fields, href, where, undefined, sc),
+      ...fieldHits(more, href, where, moreKey ? moreKey(g) : g.id, sc),
     ];
   });
 }
@@ -68,7 +79,38 @@ function rows(
   return titles.map(([key, title]) => ({ key, title, where, href, more }));
 }
 
+const extraModules = import.meta.glob<{ rows: () => SettingHit[] }>("./settings-index-extra/*.ts", {
+  eager: true,
+});
+
+/**
+ * `base` plus the rows of every settings-index-extra file. The same key twice
+ * for the same `href` is a mistake and throws.
+ */
+export function mergeIndexRows(
+  base: SettingHit[],
+  modules: Record<string, { rows: () => SettingHit[] }>,
+): SettingHit[] {
+  const out = [...base];
+  const seen = new Set(out.map((h) => `${h.scope ?? ""}\u0000${h.key}\u0000${h.href}`));
+  for (const [path, mod] of Object.entries(modules)) {
+    for (const hit of mod.rows()) {
+      const id = `${hit.scope ?? ""}\u0000${hit.key}\u0000${hit.href}`;
+      if (seen.has(id)) {
+        throw new Error(`settings index: duplicate key "${hit.key}" for ${hit.href} (in ${path})`);
+      }
+      seen.add(id);
+      out.push(hit);
+    }
+  }
+  return out;
+}
+
 export function settingsIndex(): SettingHit[] {
+  return mergeIndexRows(builtInIndex(), extraModules);
+}
+
+function builtInIndex(): SettingHit[] {
   const general = t("General");
   const apps = t("Apps");
   const serverAddress = `${general} › ${t("Server address")}`;
@@ -164,6 +206,8 @@ export function settingsIndex(): SettingHit[] {
       S.SERVER.filter((g) => g.id !== "connect"),
       "/server",
       general,
+      undefined,
+      "server",
     ),
     ...rows("/server", general, [
       [
@@ -194,14 +238,18 @@ export function settingsIndex(): SettingHit[] {
       "/server",
       serverAddress,
       undefined,
+      "server",
     ),
     ...fieldHits(
       (connectGroup?.more ?? []).filter((f) => f.key !== "allowRemoteConsole"),
       "/server",
       serverAddress,
       "connect",
+      "server",
     ),
-    ...groupHits(S.AWAY, "/apps/overview", apps).map((h) => ({
+    ...groupHits(S.AWAY, "/apps/overview", apps, undefined, (g) =>
+      g.id === "proxy" ? "server" : "plex",
+    ).map((h) => ({
       ...h,
       where: `${apps} › ${away}`,
     })),
@@ -209,6 +257,8 @@ export function settingsIndex(): SettingHit[] {
       S.PLEX.filter((g) => g.id === "compatibility"),
       "/apps/plex/account",
       plex,
+      undefined,
+      "plex",
     ),
     ...rows("/apps/plex/account", plex, [
       ["use-plex-s-metadata-for-plex-apps", t("Use Plex's metadata for Plex apps")],
@@ -217,11 +267,13 @@ export function settingsIndex(): SettingHit[] {
       S.PLEX.filter((g) => g.id !== "compatibility"),
       "/apps/plex/remote",
       plex,
+      undefined,
+      "plex",
     ),
-    ...groupHits(S.DOWNLOADS, "/apps/plex/downloads", plex),
+    ...groupHits(S.DOWNLOADS, "/apps/plex/downloads", plex, undefined, "downloads"),
     // Libraries (TMDB source & per-library new releases)
-    ...groupHits(S.CATALOG, "/services/tmdb", tmdbSettings),
-    ...groupHits([UpcomingEpisodeSettings], "/services/tmdb", tmdbSettings),
+    ...groupHits(S.CATALOG, "/services/tmdb", tmdbSettings, undefined, "catalog"),
+    ...groupHits([UpcomingEpisodeSettings], "/services/tmdb", tmdbSettings, undefined, "catalog"),
     ...rows("/services/tmdb", tmdbSettings, [["hide-obscure-titles", t("Hide obscure titles")]]),
     ...rows("/services/tmdb", `${tmdbSettings} › ${t("New releases")}`, [
       ["when-they-can-play", t("When they can play")],
@@ -240,7 +292,7 @@ export function settingsIndex(): SettingHit[] {
       ["check-every", t("Check every")],
     ]),
     // Sources
-    ...groupHits(S.DEBRID, "/sources/debrid", t("Debrid"), () => "debrid"),
+    ...groupHits(S.DEBRID, "/sources/debrid", t("Debrid"), () => "debrid", "debrid"),
     ...rows(
       "/sources/indexers",
       t("Indexers"),
@@ -270,7 +322,7 @@ export function settingsIndex(): SettingHit[] {
     // Releases
     ...rows("/releases/profiles", releases, [["source-order", t("Source order")]]),
     ...rows("/releases/check", releases, [["check-quality", t("Who gets what")]]),
-    ...groupHits(S.PLAY_VERSIONS, "/releases/profiles", releases),
+    ...groupHits(S.PLAY_VERSIONS, "/releases/profiles", releases, undefined, "resolver"),
     ...rows("/releases/searching", `${releases} › ${t("Start speed")}`, [
       ["start-before-the-health-check-finishes", t("Start before the health check finishes")],
     ]),
@@ -280,8 +332,8 @@ export function settingsIndex(): SettingHit[] {
       [["concurrent-checks", t("Concurrent checks")]],
       "start-speed",
     ),
-    ...groupHits(S.RELEASE_SEARCH, "/releases/searching", releases),
-    ...groupHits(S.RELEASE_BLOCKS, "/releases/blocklist", releases),
+    ...groupHits(S.RELEASE_SEARCH, "/releases/searching", releases, undefined, "resolver"),
+    ...groupHits(S.RELEASE_BLOCKS, "/releases/blocklist", releases, undefined, "resolver"),
     // Playback
     ...rows("/playback/audio", `${playback} › ${t("Audio")}`, [
       ["audio-languages", t("Audio languages")],
@@ -313,19 +365,21 @@ export function settingsIndex(): SettingHit[] {
       ],
       "audio-processing",
     ),
-    ...groupHits(S.STREAM_LIMITS, "/playback/transcoding", playback),
-    ...groupHits(S.TRANSCODE, "/playback/transcoding", playback),
-    ...groupHits(S.DEVICE_PLAYBACK, "/playback/transcoding", playback),
-    ...groupHits(S.EXTRAS, "/playback/prerolls", playback),
+    ...groupHits(S.STREAM_LIMITS, "/playback/transcoding", playback, undefined, "server"),
+    ...groupHits(S.TRANSCODE, "/playback/transcoding", playback, undefined, "transcode"),
+    ...groupHits(S.DEVICE_PLAYBACK, "/playback/transcoding", playback, undefined, "resolver"),
+    ...groupHits(S.EXTRAS, "/playback/prerolls", playback, undefined, "extras"),
     ...rows("/playback/extras", `${playback} › ${t("Skip buttons")}`, [
       ["skip-intro", t("Skip intro")],
       ["skip-credits", t("Skip credits")],
     ]),
-    ...groupHits(S.UP_NEXT, "/playback/extras", playback),
+    ...groupHits(S.UP_NEXT, "/playback/extras", playback, undefined, "personalize"),
     ...groupHits(
       S.PERSONAL_TOUCHES,
       "/viewers/personal-touches",
       `${viewers} › ${t("Personal touches")}`,
+      undefined,
+      "personalize",
     ),
     // Notifications
     ...rows("/notifications/report", t("Weekly report"), [
@@ -335,16 +389,40 @@ export function settingsIndex(): SettingHit[] {
       ["report-viewer", t("Report viewer")],
     ]),
     // Maintenance
-    ...groupHits(S.MAINTENANCE_WINDOW, "/maintenance/schedule", t("Schedule")),
-    ...groupHits(S.UPDATES, "/maintenance/updates", t("Updates")),
-    ...groupHits(S.CLUSTER_UPDATES, "/cluster?tab=nodes", t("Cluster")),
+    ...groupHits(
+      S.MAINTENANCE_WINDOW,
+      "/maintenance/schedule",
+      t("Schedule"),
+      undefined,
+      "updates",
+    ),
+    ...groupHits(S.UPDATES, "/maintenance/updates", t("Updates"), undefined, "updates"),
+    ...groupHits(S.CLUSTER_UPDATES, "/cluster?tab=nodes", t("Cluster"), undefined, "updates"),
     // Problems
     ...rows("/problems?checks=1", `${t("Problems")} › ${t("Server checks")}`, [
       ["send-uptime-heartbeat", t("Send uptime heartbeat")],
       ["secret-heartbeat-url", t("Secret heartbeat URL")],
     ]),
-    ...groupHits(S.SPIKE, "/problems?checks=1", `${t("Problems")} › ${t("Server checks")}`),
-    ...groupHits(S.LOG_LEVEL, "/problems/logs", `${t("Problems")} › ${t("Logs")}`),
-    ...groupHits(S.TELEMETRY, "/problems/logs", `${t("Problems")} › ${t("Logs")}`),
+    ...groupHits(
+      S.SPIKE,
+      "/problems?checks=1",
+      `${t("Problems")} › ${t("Server checks")}`,
+      undefined,
+      "spike",
+    ),
+    ...groupHits(
+      S.LOG_LEVEL,
+      "/problems/logs",
+      `${t("Problems")} › ${t("Logs")}`,
+      undefined,
+      "server",
+    ),
+    ...groupHits(
+      S.TELEMETRY,
+      "/problems/logs",
+      `${t("Problems")} › ${t("Logs")}`,
+      undefined,
+      "telemetry",
+    ),
   ];
 }

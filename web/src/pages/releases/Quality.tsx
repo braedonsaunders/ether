@@ -625,6 +625,7 @@ function ProfileList({
                 />
                 {draft.import ? (
                   <SettingsRow
+                    setting="profile-imported-from"
                     title={t("Imported from")}
                     control={<Badge variant="outline">{importSource(draft)}</Badge>}
                   />
@@ -678,6 +679,7 @@ function ProfileList({
 
               <SettingsSection title={t("3D video")}>
                 <SettingsRow
+                  setting="profile-3d-mode"
                   title={t("Choose which versions play automatically")}
                   description={t(
                     "Meta Quest headsets prefer 3D automatically unless turned off here.",
@@ -715,6 +717,7 @@ function ProfileList({
               )}
             >
               <SettingsRow
+                setting="profile-resolution"
                 title={t("Resolution")}
                 description={
                   errors.minHeight || errors.maxHeight ? (

@@ -181,7 +181,7 @@ it("enables and disables MDBList and Ratings from /services/overview", async () 
   await waitFor(() => expect(ratingsSwitch).toBeEnabled());
   fireEvent.click(ratingsSwitch);
   const ratingsDialog = await screen.findByRole("dialog");
-  fireEvent.change(within(ratingsDialog).getByLabelText(/API key/i), {
+  fireEvent.change(within(ratingsDialog).getByLabelText(/^API key/i), {
     target: { value: "ratings-key" },
   });
   fireEvent.click(within(ratingsDialog).getByRole("button", { name: "Save and enable" }));

@@ -64,6 +64,7 @@ export function JellyfinWebLook({
   return (
     <SettingsSection title={t("Jellyfin Web look")}>
       <SettingsRow
+        setting="jellyfin-web-theme"
         title={t("Theme")}
         description={themeLock}
         control={
@@ -82,6 +83,7 @@ export function JellyfinWebLook({
         }
       />
       <SettingsRow
+        setting="jellyfin-custom-css"
         stacked
         title={t("Custom CSS")}
         description={

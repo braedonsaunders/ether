@@ -101,6 +101,7 @@ function SimklAccount({ viewerId }: { viewerId: number }) {
   return (
     <SettingsSection title="Simkl">
       <SettingsRow
+        setting="viewer-simkl-connection"
         title={t("Connection")}
         description={
           st.connected
@@ -129,6 +130,7 @@ function SimklAccount({ viewerId }: { viewerId: number }) {
       />
       {!connected && !device ? (
         <SettingsRow
+          setting="viewer-simkl-connect"
           title={t("Connect")}
           description={t("Approve a code on Simkl while signed in as this viewer.")}
           control={
@@ -147,6 +149,7 @@ function SimklAccount({ viewerId }: { viewerId: number }) {
       ) : null}
       {device ? (
         <SettingsRow
+          setting="viewer-simkl-approval-code"
           title={t("Approval code")}
           description={
             <>
@@ -194,6 +197,7 @@ function SimklAccount({ viewerId }: { viewerId: number }) {
       ) : null}
       {connected ? (
         <SettingsRow
+          setting="viewer-simkl-sync-history"
           title={t("Sync history")}
           description={t(
             "Sync keeps existing history and does not remove watched items. Anime episodes without a verified mapping are skipped.",

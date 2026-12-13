@@ -260,6 +260,7 @@ function PlexImport({ viewer, username }: { viewer: number; username: string }) 
         }
       >
         <SettingsRow
+          setting="viewer-import-plex-server"
           stacked
           title={<label htmlFor="plex-import-server">{t("Server")}</label>}
           description={
@@ -288,6 +289,7 @@ function PlexImport({ viewer, username }: { viewer: number; username: string }) 
           </Select>
         </SettingsRow>
         <SettingsRow
+          setting="viewer-import-plex-token"
           stacked
           title={<label htmlFor="plex-import-token">{t("Source viewer’s Plex token")}</label>}
           description={t(
@@ -373,6 +375,7 @@ function CsvTools({ viewer }: { viewer: number }) {
         }
       >
         <SettingsRow
+          setting="viewer-import-csv-service"
           title={t("Service")}
           control={
             <div className="w-48">
@@ -387,6 +390,7 @@ function CsvTools({ viewer }: { viewer: number }) {
           }
         />
         <SettingsRow
+          setting="viewer-import-csv-contents"
           title={t("Contents")}
           control={
             <div className="w-48">

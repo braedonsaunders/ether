@@ -127,6 +127,7 @@ function PlexAccountSync({ viewerId }: { viewerId: number }) {
   return (
     <SettingsSection title={t("Plex account sync")}>
       <SettingsRow
+        setting="viewer-plex-sync-account"
         title={
           <span className="inline-flex items-center gap-2">
             {t("Plex account")}
@@ -177,6 +178,7 @@ function PlexAccountSync({ viewerId }: { viewerId: number }) {
       />
       {st.pinCode ? (
         <SettingsRow
+          setting="viewer-plex-sync-approval-code"
           title={t("Approval code")}
           description={t("Sign in to Plex as this viewer to approve Ether.")}
           control={
@@ -201,6 +203,7 @@ function PlexAccountSync({ viewerId }: { viewerId: number }) {
       {st.connected ? (
         <>
           <SettingsRow
+            setting="viewer-plex-sync-direction"
             title={t("Sync")}
             control={
               <Select
@@ -218,6 +221,7 @@ function PlexAccountSync({ viewerId }: { viewerId: number }) {
           />
           {st.direction & READS ? (
             <SettingsRow
+              setting="viewer-plex-sync-interval"
               title={t("Check Plex every")}
               control={
                 <Select

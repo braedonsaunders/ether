@@ -258,6 +258,7 @@ export function VelaSkins({
     <>
       <SettingsSection title={t("Skins")}>
         <SettingsRow
+          setting="vela-default-skin"
           title={t("Default skin")}
           description={t("The look viewers start with. They can choose their own in Vela.")}
           control={
@@ -270,6 +271,7 @@ export function VelaSkins({
           }
         />
         <SettingsRow
+          setting="vela-force-skin"
           title={t("Use this skin for everyone")}
           description={t(
             "Lock Vela to the default skin so viewers cannot switch skins on their own.",
