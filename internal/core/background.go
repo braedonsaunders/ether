@@ -197,13 +197,14 @@ func (r *BackgroundReceipt) TakeUnused() []func() {
 
 // ReleaseFeed describes an indexer's recent-release discovery capability.
 type ReleaseFeed struct {
-	Categories []int  `json:"categories,omitempty"` // local filter when a feed ignores category queries
-	ID         string `json:"id"`
-	Name       string `json:"name"`
-	Generation string `json:"-"`
-	Protocol   string `json:"protocol"`
-	Supported  bool   `json:"supported"`
-	Reason     string `json:"reason,omitempty"`
+	Categories []int       `json:"categories,omitempty"` // local filter when a feed ignores category queries
+	MediaTypes []MediaType `json:"-"`                    // kinds the configured feed categories cover
+	ID         string      `json:"id"`
+	Name       string      `json:"name"`
+	Generation string      `json:"-"`
+	Protocol   string      `json:"protocol"`
+	Supported  bool        `json:"supported"`
+	Reason     string      `json:"reason,omitempty"`
 	// DailyLimit is the indexer's own cap. Zero means unspecified or unlimited.
 	DailyLimit          int  `json:"dailyLimit,omitempty"`
 	UnlimitedDailyLimit bool `json:"unlimitedDailyLimit,omitempty"`

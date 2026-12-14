@@ -212,8 +212,9 @@ func (e *holdPrefetch) Prefetch(ctx context.Context, _ string, _ []byte, _, _ in
 
 func TestPrepareDoesNotWaitForUsenetOpeningPrefetch(t *testing.T) {
 	h := newHarness(t, []*fakeRelease{mkv("r1", 2<<20, time.Minute)}, []string{"r1"})
+	h.resolver.candidates[0].Protocol = core.ProtocolUsenet
 	hold := make(chan struct{})
-	h.m.deps.Engine = &holdPrefetch{Engine: h.engine, hold: hold}
+	h.m.deps.Engine = &holdPrefetch{Engine: &contextEngine{Engine: h.engine}, hold: hold}
 	t.Cleanup(func() { close(hold) })
 	if !h.m.Prewarm(context.Background(), owner, movieKey, defaultCaps("client"), core.PrewarmOptions{Reason: core.PrewarmDetail}) {
 		t.Fatal("warm skipped")
@@ -229,12 +230,17 @@ func TestPrepareDoesNotWaitForUsenetOpeningPrefetch(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("probe did not publish")
 	}
-	ps, err := h.m.Prepare(context.Background(), owner, movieKey, defaultCaps("client"))
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	ps, err := h.m.Prepare(ctx, owner, movieKey, defaultCaps("client"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if ps.Resolution == nil || ps.Resolution.Release.ID != "r1" {
 		t.Fatalf("prepare %+v", ps)
+	}
+	if resolves, probes := counts(h); resolves != 1 || probes != 1 || h.engine.openCount() != 1 {
+		t.Fatalf("Play repeated warm work: resolves=%d probes=%d opens=%d", resolves, probes, h.engine.openCount())
 	}
 }
 

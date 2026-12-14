@@ -175,10 +175,7 @@ func accountChecks() []accountCheck {
 		accountCheck{false, "seasonpack", lane.SeasonPacks, lane.CacheChecked, boolToday(func(ctx context.Context) bool { return !core.SpeculativeIndexerWork(ctx) })},
 		accountCheck{false, "hints.play", lane.PlayHints, lane.PluginProvider, boolToday(explicitPlay)},
 		accountCheck{false, "hints.search", lane.SearchHints, lane.PluginProvider, func(ctx context.Context) (lane.Cell, lane.Read) {
-			ask, charged := core.CacheHintSearchPurpose(ctx)
-			r := laneOf(ctx)
-			r.Granted = ask && charged
-			return lane.Bool(ask), r
+			return lane.Bool(searchHintsAllowed(ctx)), searchHintsRead(ctx)
 		}},
 	)
 }

@@ -102,14 +102,6 @@ func (ls *liveSearch) add(s *Service, batch []core.Release) {
 	ls.mu.Unlock()
 }
 
-// retarget sets the request arriving batches are normalized for, before
-// the search that feeds ls starts.
-func (ls *liveSearch) retarget(req core.SearchRequest) {
-	ls.mu.Lock()
-	ls.req = req
-	ls.mu.Unlock()
-}
-
 func (ls *liveSearch) startedAt() time.Time {
 	ls.mu.Lock()
 	started := ls.started

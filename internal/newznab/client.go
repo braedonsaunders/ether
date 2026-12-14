@@ -2067,7 +2067,8 @@ func (c *Client) Search(ctx context.Context, req core.SearchRequest) ([]core.Rel
 		return c.cachedCategoryListing(ctx, cats)
 	}
 	speculative := core.SpeculativeIndexerWork(ctx) || core.IsBackgroundCheck(ctx)
-	if req.Fresh {
+	cacheOnly := core.CachedIndexerSearch(ctx)
+	if req.Fresh && !cacheOnly {
 		ctx = context.WithValue(ctx, freshSearchKey{}, true)
 	} else {
 		if cached, ok := c.cacheGet(ctx, key); ok {
@@ -2093,7 +2094,7 @@ func (c *Client) Search(ctx context.Context, req core.SearchRequest) ([]core.Rel
 			}
 		}
 	}
-	if liveSearchRefused(ctx, cacheOnlySearch(ctx, c, req)) {
+	if liveSearchRefused(ctx, cacheOnly) {
 		if debuggate.Enabled(ctx, c.logger()) {
 			c.logger().Debug("newznab search skipped", append([]any{"purpose", usagePurpose(ctx), "reason", "foreground_only"}, safeRequestLogAttrs(req)...)...)
 		}
@@ -2598,7 +2599,7 @@ func (c *Client) SearchRescue(ctx context.Context, req core.SearchRequest) ([]co
 	if cfg := c.Config(); !cfg.Enabled {
 		return nil, fmt.Errorf("indexer %q is disabled", c.Name())
 	}
-	if !shadowed(ctx, lane.SiteRescueClient, lane.Rescue, !(core.SpeculativeIndexerWork(ctx) || core.IsBackgroundCheck(ctx))) {
+	if !rescueAllowed(ctx, lane.SiteRescueClient) {
 		// Rescue is Play's second pass; speculative work never fans out.
 		return nil, nil
 	}

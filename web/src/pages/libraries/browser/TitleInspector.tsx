@@ -801,17 +801,26 @@ function MovieDates({
   );
 }
 
-function evidenceLine(code: string) {
+function evidenceLine(code: string, date?: string) {
   if (code === "playable" || code === "digital") return t("Ready to play");
   if (code === "theatrical") return t("In theatres only");
   if (code === "quality") return t("Hidden by your quality profile");
-  if (code === "searching") return t("Watching for new releases");
+  if (code === "release_date")
+    return date
+      ? t(
+          "Shown on its release date ({date}) because your sources don’t list new releases for titles like this.",
+          { date },
+        )
+      : t(
+          "Shown on its release date because your sources don’t list new releases for titles like this.",
+        );
+  if (code === "waiting") return t("Waiting for a playable release");
   return "";
 }
 
-export function useReleaseEvidence(titleKey: string, type?: string) {
+export function useReleaseEvidence(titleKey: string | null, type?: string) {
   return useAsync(async () => {
-    if (type && type !== "movie") return null;
+    if (!titleKey || (type && !["movie", "show", "episode"].includes(type))) return null;
     try {
       return await apiFetch<{ code: string; checkedAt?: number; nextCheck?: number }>(
         `/availability/title/${encodeURIComponent(titleKey)}`,
@@ -824,10 +833,11 @@ export function useReleaseEvidence(titleKey: string, type?: string) {
 
 export { evidenceLine };
 
-/** Why a new movie is shown or still hidden. Missing evidence stays quiet. */
+/** Why a new title is shown or still hidden. */
 function ReleaseEvidence({ titleKey, type }: { titleKey: string; type?: string }) {
   const state = useReleaseEvidence(titleKey, type);
-  const line = evidenceLine(state.data?.code ?? "");
+  const code = state.data?.code ?? "";
+  const line = type === "show" && code !== "release_date" ? "" : evidenceLine(code);
   if (!line) return null;
   return (
     <section>

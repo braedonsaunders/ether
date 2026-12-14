@@ -114,7 +114,10 @@ func historyFromTrace(tr Trace) HistoryRecord {
 
 // RecordKindDecision persists a plugin playback outcome alongside movie and TV
 // resolutions. Optionally redact plugin diagnostic text before persistence.
-func (s *Service) RecordKindDecision(_ context.Context, tr Trace, redact func(context.Context, string) string) {
+func (s *Service) RecordKindDecision(ctx context.Context, tr Trace, redact func(context.Context, string) string) {
+	if tr.Speculative || core.SpeculativeIndexerWork(ctx) || core.UnattendedIndexerSearch(ctx) {
+		return
+	}
 	tr.At = s.now()
 	s.queueHistory(tr, redact)
 }

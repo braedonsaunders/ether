@@ -287,28 +287,6 @@ func (c *Catalog) searchGateConds(ctx context.Context, alias string) (string, []
 	return c.orPlaybackPin(alias, "("+strings.Join(parts, " AND ")+")"), args
 }
 
-// ScheduledGateCandidates returns recent and near-horizon movies and episodes
-// for seeding availability_title_checks so air/release-time retries wake via
-// the due-items index without polling catalog_titles on idle ticks.
-func (c *Catalog) ScheduledGateCandidates(ctx context.Context, movieSince, epSince, movieHorizon, epHorizon time.Time) ([]core.Title, error) {
-	var out []core.Title
-	if !movieSince.IsZero() {
-		movies, err := c.queryTitles(ctx, `SELECT `+titleCols+` FROM catalog_titles WHERE type='movie' AND browsable=1 AND release_known=1 AND released_ts>? AND released_ts<=? ORDER BY key`, movieSince.Unix(), movieHorizon.Unix())
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, movies...)
-	}
-	if !epSince.IsZero() {
-		eps, err := c.queryPagedTitles(ctx, `SELECT `+titleCols+` FROM catalog_titles WHERE type='episode' AND adult=0 AND release_known=1 AND released_ts>? AND released_ts<=? ORDER BY released_ts, key`, epSince.Unix(), epHorizon.Unix())
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, eps...)
-	}
-	return out, nil
-}
-
 // PublishedDiscoveryShows checks availability for the provided series keys
 // with the same evidence predicate as catalogue paging.
 func (c *Catalog) PublishedDiscoveryShows(ctx context.Context, keys []core.RatingKey, f core.Filter) (map[core.RatingKey]bool, error) {

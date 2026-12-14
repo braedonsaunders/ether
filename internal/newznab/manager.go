@@ -285,7 +285,7 @@ func (m *Manager) SearchRescue(ctx context.Context, req core.SearchRequest) ([]c
 // Speculative work never fans out into one: under the rescue label it would
 // escape the speculative share, so it sends nothing.
 func (m *Manager) SearchRescueWith(ctx context.Context, req core.SearchRequest, arrived func([]core.Release)) ([]core.Release, error) {
-	if !shadowed(ctx, lane.SiteRescueManager, lane.Rescue, !core.SpeculativeIndexerWork(ctx)) {
+	if !rescueAllowed(ctx, lane.SiteRescueManager) {
 		return nil, nil
 	}
 	ctx = core.WithIndexerPurpose(ctx, core.IndexerPurposeRescue)
@@ -445,7 +445,7 @@ func skipIndexerForRequest(ctx context.Context, req core.SearchRequest, cfg conf
 // the slowest indexer is done.
 func (m *Manager) SearchWith(ctx context.Context, req core.SearchRequest, arrived func([]core.Release)) ([]core.Release, error) {
 	clients := m.Clients()
-	ctx = m.reuseWarmSearch(ctx, req, clients)
+	m.logSearchAdmission(ctx)
 	type slot struct {
 		results  []core.Release
 		err      error

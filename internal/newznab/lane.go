@@ -60,6 +60,17 @@ func liveSearchRefused(ctx context.Context, cacheOnly bool) bool {
 	return cacheOnly
 }
 
+// rescueAllowed applies the same gate at fleet and client entry points.
+func rescueAllowed(ctx context.Context, site lane.Site) bool {
+	r := indexerLane(ctx)
+	r.CachedOnly = core.CachedIndexerSearch(ctx)
+	// The indexer does not use the next-episode account acquisition lane.
+	r.Lane = paceLane(ctx).Lane
+	allowed := lane.Decide(r, lane.Rescue, lane.Indexer)
+	lane.Shadow(site, r, lane.Rescue, lane.Indexer, allowed)
+	return allowed == lane.Yes
+}
+
 // grabPermitted is !backgroundSearch || SpeculativeGrabsAllowed; the grant
 // is read only for background work, as before. The lane is read before
 // that check, so a promotion between the two shows as a difference without

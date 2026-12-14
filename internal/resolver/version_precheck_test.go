@@ -463,9 +463,8 @@ func (s *laneSpy) FetchNZB(ctx context.Context, r core.Release) ([]byte, error) 
 	return s.fakeIndexer.FetchNZB(ctx, r)
 }
 
-// A version pre-check grabs with a bare warm-up tag and no speculative
-// marker: the lane census counts it as a Play no marker vouches for.
-func TestVersionPrecheckGrabIsUnmarkedPlay(t *testing.T) {
+// A version pre-check uses the background grab allowance.
+func TestVersionPrecheckUsesBackgroundGrabAllowance(t *testing.T) {
 	spy := &laneSpy{fakeIndexer: &fakeIndexer{releases: variantReleases()}}
 	f := newPrecheckFixtureWith(t, nil, spy)
 	spy.armed.Store(true)
@@ -479,8 +478,8 @@ func TestVersionPrecheckGrabIsUnmarkedPlay(t *testing.T) {
 		t.Fatal("the pre-check grabbed no NZB")
 	}
 	for _, r := range spy.reads {
-		if r.Lane != lane.Play || r.Marked || r.Purpose != lane.PurposeWarmup {
-			t.Fatalf("pre-check grab read %+v, want an unmarked Play tagged warm-up", r)
+		if r.Lane != lane.Background || r.Marks&lane.MarkUnattended == 0 || r.Purpose != lane.PurposeWarmup {
+			t.Fatalf("pre-check grab read %+v, want background warm-up", r)
 		}
 	}
 }

@@ -63,7 +63,7 @@ func (m *Manager) ResumeInProgress(ctx context.Context, userID int64, key core.R
 
 // preparedResolution reuses a compatible warm or saved source. During
 // resume the saved source takes precedence over a new detail warm-up.
-func (m *Manager) preparedResolution(ctx context.Context, s *session, profile core.QualityProfile, original, prefer string, continuing bool) (*core.Resolution, *probeCache, bool) {
+func (m *Manager) preparedResolution(ctx context.Context, s *session, profile core.QualityProfile, original, prefer string, continuing bool, holds *[]func()) (*core.Resolution, *probeCache, bool) {
 	if s.caps.BroadcastReadyRelease != "" || s.offer.SameTier {
 		return nil, nil, false
 	}
@@ -71,7 +71,7 @@ func (m *Manager) preparedResolution(ctx context.Context, s *session, profile co
 	var cached *probeCache
 	fromResume := false
 	takeWarm := func() {
-		if warm := m.takeWarmResolution(ctx, s.ident, profile, s.caps, prefer, original); warm != nil {
+		if warm := m.takeWarmResolution(ctx, s.ident, profile, s.caps, prefer, original, holds); warm != nil {
 			res, cached = warm.res, warm.probe
 			if m.titleReleaseRejected(ctx, s.ident.key, res.Release) {
 				res, cached = nil, nil
@@ -249,13 +249,19 @@ func (m *Manager) selectInitial(ctx context.Context, s *session, profile core.Qu
 	}
 	resuming := auto && !s.caps.Download && s.caps.BroadcastBitrateKbps == 0 && !core.DiscNavigation(ctx) &&
 		m.resume != nil && m.ResumeInProgress(ctx, s.ident.userID, s.ident.key)
-	res, cached, fromResume := m.preparedResolution(ctx, s, profile, original, s.prefer, resuming)
+	var warmHolds []func()
+	defer func() {
+		for _, release := range warmHolds {
+			release()
+		}
+	}()
+	res, cached, fromResume := m.preparedResolution(ctx, s, profile, original, s.prefer, resuming, &warmHolds)
 	resumeRelease := ""
 	if resuming && fromResume {
 		resumeRelease = res.Release.ID
 	}
 	if res == nil && !hdrAuto && s.prefer != "" && !s.exact && !isSlot {
-		if auto, facts, remembered := m.preparedResolution(ctx, s, profile, original, "", false); auto != nil && !prefersFreshQualitySource(s, auto, facts) {
+		if auto, facts, remembered := m.preparedResolution(ctx, s, profile, original, "", false, &warmHolds); auto != nil && !prefersFreshQualitySource(s, auto, facts) {
 			// Resolve only the explicit pick. Resolving a fresh automatic
 			// fallback would health-check a source we then discard in favour
 			// of the already checked remembered source below.
@@ -1702,7 +1708,9 @@ func (m *Manager) openGeneration(ctx context.Context, s *session, res *core.Reso
 		defer cancel()
 	}
 	src, finish, err := m.openSource(openCtx, s.sources, res)
-	if err == nil && (deferHealth || res.StagedHealth != nil) && src.Size() > 0 {
+	confirmWarm := len(cached) > 0 && cached[0] != nil && cached[0].confirmOpening &&
+		cached[0].releaseID == res.Release.ID && cached[0].nzbHash == nzbHash(res.NZB)
+	if err == nil && (deferHealth || res.StagedHealth != nil || confirmWarm) && src.Size() > 0 {
 		if readErr := confirmPlaybackOpening(ctx, src); readErr != nil {
 			finish(src.Close())
 			err = fmt.Errorf("read opening: %w", readErr)

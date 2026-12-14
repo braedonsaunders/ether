@@ -218,7 +218,7 @@ func TestUsenetEpisodeSearchFallsBackToSubtitleAliasSeasonPack(t *testing.T) {
 		Enabled:  true,
 	}, nil, Options{})
 
-	// Speculative search must still spend only 1 primary query.
+	// Detail discovery must still spend only 1 primary query.
 	req1 := core.SearchRequest{
 		Type:              core.TypeEpisode,
 		IDs:               core.IDs{TMDB: 85937, TVDB: 348545, IMDB: "tt9335498"},
@@ -231,16 +231,16 @@ func TestUsenetEpisodeSearchFallsBackToSubtitleAliasSeasonPack(t *testing.T) {
 		AbsoluteEpisode:   1,
 		Anime:             true,
 	}
-	warm := core.WithUnattendedSearch(core.WithIndexerPurpose(context.Background(), core.IndexerPurposeWarmup))
-	res, err := cl.Search(warm, req1)
+	detail := core.WithIndexerPurpose(t.Context(), core.IndexerPurposeDetail)
+	res, err := cl.Search(detail, req1)
 	if err != nil {
-		t.Fatalf("speculative Search error: %v", err)
+		t.Fatalf("detail Search error: %v", err)
 	}
 	if len(res) != 0 {
-		t.Fatalf("speculative Search got %d releases, want 0", len(res))
+		t.Fatalf("detail Search got %d releases, want 0", len(res))
 	}
 	if got := hits.Load(); got != 1 {
-		t.Fatalf("speculative Search made %d hits, want 1", got)
+		t.Fatalf("detail Search made %d hits, want 1", got)
 	}
 
 	// Active Play search falls back to validated subtitle alias + S01 season pack

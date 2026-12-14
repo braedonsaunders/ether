@@ -214,7 +214,7 @@ func (m *Manager) recordIndexerTiming(id string, dur time.Duration, err error) {
 
 // Cancellation and skips do not supply latency samples or new errors.
 func omitIndexerTiming(err error) bool {
-	return errors.Is(err, context.Canceled) || errors.Is(err, ErrIndexerPaused) || errors.Is(err, ErrCategoryUnsupported)
+	return errors.Is(err, context.Canceled) || errors.Is(err, core.ErrForegroundOnly) || errors.Is(err, ErrIndexerPaused) || errors.Is(err, ErrCategoryUnsupported)
 }
 
 func (m *Manager) recordIndexerTimingLocked(id string, ms int64, errCode string) {
@@ -335,7 +335,7 @@ func (m *Manager) SearchWithOptions(ctx context.Context, req core.SearchRequest,
 	if len(skipIDs) > 0 {
 		ctx = core.WithIndexerSkip(ctx, skipIDs)
 	}
-	ctx = m.reuseWarmSearch(ctx, req, allClients)
+	m.logSearchAdmission(ctx)
 
 	if active == 0 {
 		statuses := make([]core.IndexerSearchStatus, len(slots))
@@ -689,6 +689,9 @@ func (m *Manager) searchClientCoalesced(ctx context.Context, cl *Client, req cor
 }
 
 func (m *Manager) searchClientCoalescedWith(ctx context.Context, cl *Client, req core.SearchRequest, arrived func([]core.Release)) ([]core.Release, error) {
+	if core.CachedIndexerSearch(ctx) {
+		return cl.SearchWith(ctx, req, arrived)
+	}
 	key := cl.indexerID() + "|" + cacheKey(cl, req)
 	if req.Fresh {
 		key += "|fresh"

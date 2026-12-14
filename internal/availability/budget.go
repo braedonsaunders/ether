@@ -11,15 +11,8 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
-// Background indexer traffic follows Radarr's model. Each indexer's release
-// feed is read once per sync interval (plus the pages a gap needs) and
-// matched locally against every waiting title; a title is searched by id
-// only on events (see probeDue). Every request is admitted against two daily
-// allowances: the owner's total (feedRequests) and the indexer's own
-// (config.Availability.IndexerAllowance: its share of the indexer's API
-// limit, or a conservative default). Scheduled head polls are reserved in
-// both, so gap pages and title searches can never starve the feeds.
-
+// Background release discovery polls feeds and matches them locally. Daily
+// allowances reserve space for scheduled head polls and for playback.
 // requestKind is what a background indexer request is for.
 type requestKind int
 
@@ -422,7 +415,7 @@ func (s *Service) refundDay(ctx context.Context, day, kind string, n int64) {
 }
 
 // ChannelCheckContext admits demand-driven channel checks through the same
-// per-indexer allowances and reserved foreground capacity as title probes.
+// per-indexer allowances and reserved foreground capacity as feed polling.
 func (s *Service) ChannelCheckContext(ctx context.Context) context.Context {
 	return s.budgetContext(ctx, channelSearch)
 }

@@ -32,8 +32,8 @@ type gateSeedState struct {
 // checks the database or waits for a batch.
 func (s *Service) requestGateSeed(input discoverySnapshot) bool {
 	if !s.d.Async || !s.hasGateTable || input.gatePolicy == "" ||
-		(input.availability.ModeFor(hiddenShows) != config.ModePlayable &&
-			(input.availability.ModeFor(hiddenMovies) != config.ModePlayable || input.availability.DisableMovieEvidenceGate)) {
+		(!input.tvFeed || input.availability.ModeFor(hiddenShows) != config.ModePlayable) &&
+			(!input.movieFeed || input.availability.ModeFor(hiddenMovies) != config.ModePlayable || input.availability.DisableMovieEvidenceGate) {
 		return false
 	}
 	policy := input.gatePolicy

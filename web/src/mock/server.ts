@@ -6455,8 +6455,7 @@ export function createFakeServer(opts: FakeOptions = {}) {
             title: "Waiting Movie",
             year: 2026,
             theatrical: 1_761_000_000,
-            code: "searching",
-            nextCheck: Math.floor(Date.now() / 1000) + 7200,
+            code: "waiting",
           },
           {
             key: "3",

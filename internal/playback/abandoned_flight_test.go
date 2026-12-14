@@ -44,6 +44,22 @@ func TestAbandonedPlayPreparationIsJoinedOrReleased(t *testing.T) {
 				original = f
 			}
 			h.m.mu.Unlock()
+			var acquisition context.Context
+			if rejoin {
+				if original == nil {
+					t.Fatal("missing original Play flight")
+				}
+				var finish func(bool)
+				var err error
+				acquisition, finish, err = core.BeginOnDemandOpen(
+					core.WithOnDemandPlay(t.Context(), original.addonPlay),
+					core.Release{ContentID: "test-source"},
+				)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer finish(false)
+			}
 			dropDecision()
 			if err := <-first; !errors.Is(err, context.Canceled) {
 				t.Fatalf("dropped decision: %v", err)
@@ -56,6 +72,9 @@ func TestAbandonedPlayPreparationIsJoinedOrReleased(t *testing.T) {
 					return len(h.m.flights) == 0 && len(h.m.sessions) == 0
 				})
 				return
+			}
+			if err := acquisition.Err(); err != nil {
+				t.Fatalf("the shared acquisition ended before the retry: %v", err)
 			}
 			type result struct {
 				ps  *core.PlaySession

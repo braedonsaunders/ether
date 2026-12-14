@@ -54,5 +54,17 @@ func (s *Service) Summary(ctx context.Context) (Summary, error) {
 		}
 		out.LastChecked = max(out.LastChecked, checked)
 	}
+	if input.availability.Monitor {
+		for _, source := range input.sources.all {
+			if !source.Supported || !selected(input.availability.IndexerIDs, source.ID) {
+				continue
+			}
+			state, err := s.feedState(ctx, source)
+			if err != nil {
+				return Summary{}, err
+			}
+			out.LastChecked = max(out.LastChecked, state.checked)
+		}
+	}
 	return out, nil
 }

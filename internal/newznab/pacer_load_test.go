@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -12,6 +13,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
@@ -76,6 +78,13 @@ func pacedReq(i int) core.SearchRequest {
 	return core.SearchRequest{Title: "Dune", IDs: core.IDs{IMDB: fmt.Sprintf("tt%07d", 1_000_000+i)}, Type: core.MediaMovie, Year: 2021}
 }
 
+// Exercise pacing after admission, without asking a public title search to
+// spend a request from an unattended context.
+func pacedSearchRequest(ctx context.Context, c *Client, i int) ([]core.Release, error) {
+	req := pacedReq(i)
+	return c.requestSearch(ctx, url.Values{"t": {"movie"}, "imdbid": {req.IDs.IMDB}}, c.searchIdentityFor(req), config.IdentityMediaTypeForSearch(req))
+}
+
 // TestPacedBackgroundLoadNeverTripsBreaker runs 24 background searchers
 // against a 60 RPM indexer whose answers slow from 1s to 7s once the
 // breaker has an adaptive latency profile (10s timeout floor). A pacer wait
@@ -99,19 +108,21 @@ func TestPacedBackgroundLoadNeverTripsBreaker(t *testing.T) {
 			go func() {
 				defer wg.Done()
 				for ctx.Err() == nil {
-					_, err := c.Search(ctx, pacedReq(int(next.Add(1))))
+					_, err := pacedSearchRequest(ctx, c, int(next.Add(1)))
 					switch {
 					case err == nil:
 						ok.Add(1)
 					case errors.Is(err, ErrIndexerPaused):
 						paused.Add(1)
+						return
 					case errors.Is(err, core.ErrIndexerHostBusy):
 						busy.Add(1)
 						time.Sleep(time.Second)
 					case ctx.Err() != nil:
 					default:
 						failed.Add(1)
-						t.Logf("search failed: %v", err)
+						t.Errorf("search failed: %v", err)
+						return
 					}
 				}
 			}()
@@ -237,7 +248,7 @@ func TestBackgroundBudgetRefusedBeforePacerWait(t *testing.T) {
 		bg := core.WithBackgroundAnalysis(t.Context())
 		var i int
 		for ; i < 20; i++ {
-			if _, err := c.Search(bg, pacedReq(i)); err != nil {
+			if _, err := pacedSearchRequest(bg, c, i); err != nil {
 				break
 			}
 		}
@@ -246,7 +257,7 @@ func TestBackgroundBudgetRefusedBeforePacerWait(t *testing.T) {
 		}
 		p := c.hosts.pacer(hostKey(c.Config().URL))
 		p.noteHeader(time.Minute, paceQuietPeriod)
-		_, err := c.Search(bg, pacedReq(100))
+		_, err := pacedSearchRequest(bg, c, 100)
 		if !errors.Is(err, errSpeculativeShare) {
 			t.Fatalf("err = %v, want a background share refusal before pacing", err)
 		}
@@ -278,8 +289,16 @@ func TestForegroundBehindBackgroundQueueNeverTripsBreaker(t *testing.T) {
 			go func() {
 				defer wg.Done()
 				for bg.Err() == nil {
-					if _, err := c.Search(bg, pacedReq(int(next.Add(1)))); errors.Is(err, core.ErrIndexerHostBusy) {
+					_, err := pacedSearchRequest(bg, c, int(next.Add(1)))
+					switch {
+					case err == nil:
+					case errors.Is(err, core.ErrIndexerHostBusy):
 						time.Sleep(time.Second)
+					case bg.Err() != nil:
+						return
+					default:
+						t.Errorf("background request failed: %v", err)
+						return
 					}
 				}
 			}()

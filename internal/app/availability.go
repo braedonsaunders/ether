@@ -6,7 +6,6 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/availability"
 	"github.com/braedonsaunders/ether/internal/core"
-	"github.com/braedonsaunders/ether/internal/watchlist"
 )
 
 func (a *App) buildAvailability() error {
@@ -30,31 +29,7 @@ func (a *App) buildAvailability() error {
 			if a.indexers == nil {
 				return nil, nil
 			}
-			return a.indexers.Search(ctx, req)
-		}, Watchlist: func(ctx context.Context) (map[core.RatingKey]bool, error) {
-			out := map[core.RatingKey]bool{}
-			keys, err := watchlist.ListedTitleKeys(ctx, a.db)
-			if err != nil {
-				return nil, err
-			}
-			if a.state != nil {
-				recent, err := a.state.RecentlyViewedKeys(ctx, time.Now().Add(-30*24*time.Hour), 200)
-				if err != nil {
-					return nil, err
-				}
-				keys = append(keys, recent...)
-			}
-			parents, err := a.catalog.ChildAncestry(ctx, keys)
-			if err != nil {
-				return nil, err
-			}
-			for _, key := range keys {
-				out[key] = true
-				if show := parents[key].ShowKey; show != 0 {
-					out[show] = true
-				}
-			}
-			return out, nil
+			return a.indexers.Search(core.WithCachedIndexerSearch(ctx), req)
 		}, Active: func() bool { return len(a.playback.Sessions()) > 0 },
 		Seal: func(raw string) (string, error) { return a.cfg.Seal("availability-release", []byte(raw)) },
 		Open: func(raw string) (string, error) {

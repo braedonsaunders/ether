@@ -343,7 +343,7 @@ func TestPlayableGateRequiresVerifiedEvidenceAcrossMoviesAndEpisodes(t *testing.
 
 	// 1. Uncached torrents (even with addon [TB+] DebridCached hint), unhashed
 	//    private-tracker torrents, and unresolved StreamOnDemand addon HTTP streams
-	//    across feed sync, probe search, and foreground RecordSearch MUST NOT open the gate.
+	//    across feed sync and foreground RecordSearch MUST NOT open the gate.
 	feed.items = []core.Release{
 		{ID: "jk-ep-uncached", Name: "NCIS.Origins.S02E05.1080p.WEB-DL", Indexer: "Jackett", Protocol: core.ProtocolTorrent, InfoHash: "AAAA1111AAAA1111AAAA1111AAAA1111AAAA1111", PubDate: x.now},
 		{ID: "jk-ep-private", Name: "NCIS.Origins.S02E05.720p.WEB-DL", Indexer: "Jackett", Protocol: core.ProtocolTorrent, NZBURL: "https://jackett.local/dl/1.torrent", PubDate: x.now},
@@ -367,8 +367,9 @@ func TestPlayableGateRequiresVerifiedEvidenceAcrossMoviesAndEpisodes(t *testing.
 			{ID: "vh-http", Name: "Velvet.Horizon.2026.1080p.WEB-DL", Indexer: "AIOStreams", Protocol: core.ProtocolHTTP, StreamOnDemand: true, StreamURL: "https://aiostreams.local/resolve/vh"},
 		},
 	}
-	x.s.d.Search = func(_ context.Context, req core.SearchRequest) ([]core.Release, error) {
-		return probeResults[req.Title], nil
+	x.s.d.Search = func(context.Context, core.SearchRequest) ([]core.Release, error) {
+		t.Fatal("release verification searched for a title")
+		return nil, nil
 	}
 
 	if err := x.s.Cycle(ctx); err != nil {
@@ -382,7 +383,7 @@ func TestPlayableGateRequiresVerifiedEvidenceAcrossMoviesAndEpisodes(t *testing.
 	x.s.RecordSearch(ctx, &movTor, probeResults["Crimson Tideway"])
 
 	for _, item := range []core.Title{epTor, movTor, epAddon, movAddon} {
-		assertGate("unplayable releases stay gated", item, false, "searching")
+		assertGate("unplayable releases stay gated", item, false, "waiting")
 	}
 
 	// 2. When a TorBox-cached torrent appears (even behind an unresolved StreamOnDemand
@@ -403,6 +404,8 @@ func TestPlayableGateRequiresVerifiedEvidenceAcrossMoviesAndEpisodes(t *testing.
 		{ID: "pm-http", Name: "Prompt.Movie.2026.1080p.WEB-DL", Indexer: "AIOStreams", Protocol: core.ProtocolHTTP, StreamOnDemand: true, StreamURL: "https://aiostreams.local/resolve/pm"},
 		{ID: "pm-cached", Name: "Prompt.Movie.2026.1080p.AMZN.WEB-DL", Indexer: "Jackett", Protocol: core.ProtocolTorrent, InfoHash: movCachedHash},
 	}
+	x.s.RecordSearch(ctx, &epFresh, probeResults["Prompt Episode"])
+	x.s.RecordSearch(ctx, &movFresh, probeResults["Prompt Movie"])
 	if err := x.s.Cycle(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -428,11 +431,12 @@ func TestPlayableGateRequiresVerifiedEvidenceAcrossMoviesAndEpisodes(t *testing.
 	probeResults["Usenet Chronicle"] = []core.Release{
 		{ID: "uc-nzb", Name: "Usenet.Chronicle.S02E05.1080p.WEB-DL", Indexer: "NZB", Protocol: core.ProtocolUsenet, NZBURL: "https://nzb.local/get/1"},
 	}
+	x.s.RecordSearch(ctx, &epUsenet, probeResults[epUsenet.ShowTitle])
 	x.v.failure = core.ErrArticleMissing
 	if err := x.s.Cycle(ctx); err != nil {
 		t.Fatal(err)
 	}
-	assertGate("unhealthy Usenet release stays gated", epUsenet, false, "searching")
+	assertGate("unhealthy Usenet release stays gated", epUsenet, false, "waiting")
 
 	x.v.failure = nil
 	x.now = x.now.Add(80 * time.Minute)
@@ -773,7 +777,7 @@ SELECT ?+i,'movie',?,CASE WHEN i<=? THEN 0 ELSE ? END,?+(i%86400),?,CAST(i AS RE
 
 	// Also verify due-retry query plan uses availability_title_checks_due partial index.
 	dueSQL := `SELECT rating_key,kind,anchor_ts,window_end_ts,priority FROM availability_title_checks WHERE next_check>0 AND next_check<=? ORDER BY priority DESC,next_check ASC LIMIT ?`
-	duePlan := queryPlanText(t, x, dueSQL, x.now.Unix(), probeBatch)
+	duePlan := queryPlanText(t, x, dueSQL, x.now.Unix(), 10)
 	t.Logf("Due-retry EXPLAIN QUERY PLAN:\n%s", duePlan)
 	if !strings.Contains(duePlan, "SEARCH") || !strings.Contains(duePlan, "availability_title_checks_due") {
 		t.Fatalf("due-retry query did not use availability_title_checks_due index:\n%s", duePlan)

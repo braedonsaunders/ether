@@ -125,11 +125,16 @@ func onDemandOpen(ctx context.Context, rel core.Release) (bool, lane.Read) {
 	return allowed, r
 }
 
-// searchHintsAllowed reports the search-time cache-hint ask; a charged ask
-// is the quota budget's grant.
-func searchHintsAllowed(ctx context.Context, ask, charged bool) bool {
+// searchHintsRead is the search-time cache-hint gate's view of the request.
+func searchHintsRead(ctx context.Context) lane.Read {
 	r := laneOf(ctx)
-	r.Granted = ask && charged
-	lane.Shadow(lane.SiteHintsSearch, r, lane.SearchHints, lane.PluginProvider, lane.Bool(ask))
-	return ask
+	r.CachedOnly = core.CachedIndexerSearch(ctx) || isAnalysisRead(ctx)
+	return r
+}
+
+func searchHintsAllowed(ctx context.Context) bool {
+	r := searchHintsRead(ctx)
+	decision := lane.Decide(r, lane.SearchHints, lane.PluginProvider)
+	lane.Shadow(lane.SiteHintsSearch, r, lane.SearchHints, lane.PluginProvider, decision)
+	return decision == lane.Yes
 }

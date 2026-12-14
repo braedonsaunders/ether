@@ -38,6 +38,14 @@ func (m *Manager) FeedSources() []core.ReleaseFeed {
 		}
 		c.capsMu.Unlock()
 		anime := animeOnly(cfg, caps)
+		movies, tv := recentMovieAndTVCategories(cfg)
+		var mediaTypes []core.MediaType
+		if len(supportedCategories(movies, caps)) > 0 {
+			mediaTypes = append(mediaTypes, core.TypeMovie)
+		}
+		if len(supportedCategories(tv, caps)) > 0 {
+			mediaTypes = append(mediaTypes, core.TypeEpisode)
+		}
 		categories := supportedCategories(recentCategories(cfg), caps)
 		feedLimit := maxDailyFeedHits
 		if cfg.UnlimitedDailyLimit {
@@ -45,7 +53,7 @@ func (m *Manager) FeedSources() []core.ReleaseFeed {
 		}
 		f := core.ReleaseFeed{
 			ID: c.indexerID(), Name: c.Name(), Generation: hex.EncodeToString(sum[:]), Protocol: cfg.Protocol,
-			Categories: categories, Supported: hasRecentFeed(cfg) && caps.allowsMode("search") && !anime && len(categories) > 0,
+			Categories: categories, MediaTypes: mediaTypes, Supported: hasRecentFeed(cfg) && caps.allowsMode("search") && !anime && len(categories) > 0,
 			DailyLimit: c.DailyAPILimit(), UnlimitedDailyLimit: cfg.UnlimitedDailyLimit,
 			PageMax: page, DailyFeedLimit: feedLimit,
 			SinglePage: cfg.UsesBackend(), AnimeOnly: anime,
@@ -89,14 +97,19 @@ func hasRecentFeed(cfg config.Indexer) bool {
 }
 
 func recentCategories(cfg config.Indexer) []int {
-	movies, tv := cfg.MovieCategories, cfg.TVCategories
+	movies, tv := recentMovieAndTVCategories(cfg)
+	return append(append([]int{}, movies...), tv...)
+}
+
+func recentMovieAndTVCategories(cfg config.Indexer) (movies, tv []int) {
+	movies, tv = cfg.MovieCategories, cfg.TVCategories
 	if len(movies) == 0 {
 		movies = []int{2000}
 	}
 	if len(tv) == 0 {
 		tv = []int{5000}
 	}
-	return append(append([]int{}, movies...), tv...)
+	return movies, tv
 }
 
 func (c *Client) recent(ctx context.Context, offset, limit int) ([]core.Release, error) {

@@ -22,6 +22,7 @@ type discoverySnapshot struct {
 	gatePolicy         string
 	sources            sourceSnapshot
 	usenet, torrent    bool
+	movieFeed, tvFeed  bool
 }
 
 func (s *Service) discoverySnapshot() discoverySnapshot {
@@ -31,6 +32,7 @@ func (s *Service) discoverySnapshot() discoverySnapshot {
 		feeds = slices.Clone(s.d.Feeds.FeedSources())
 		for i := range feeds {
 			feeds[i].Categories = slices.Clone(feeds[i].Categories)
+			feeds[i].MediaTypes = slices.Clone(feeds[i].MediaTypes)
 		}
 	}
 	a := c.Availability
@@ -38,6 +40,7 @@ func (s *Service) discoverySnapshot() discoverySnapshot {
 	policy := s.policyForConfig(c)
 	usenet := settingsUsable(c, "")
 	torrent := settingsUsable(c, core.ProtocolTorrent)
+	movieFeed, tvFeed := feedCoverage(feeds)
 	return discoverySnapshot{
 		showUpcomingMovies: c.Catalog.ShowUpcomingMovies,
 		now:                s.now(),
@@ -49,7 +52,43 @@ func (s *Service) discoverySnapshot() discoverySnapshot {
 		sources:            snapshotSources(feeds),
 		usenet:             usenet,
 		torrent:            torrent,
+		movieFeed:          movieFeed,
+		tvFeed:             tvFeed,
 	}
+}
+
+// Base the fallback on capability. An existing feed can be paused or
+// temporarily unable to verify releases while its evidence gate stays active.
+func feedCoverage(feeds []core.ReleaseFeed) (movies, tv bool) {
+	for _, f := range feeds {
+		if !f.Supported {
+			continue
+		}
+		switch {
+		case len(f.MediaTypes) > 0:
+			movies = movies || slices.Contains(f.MediaTypes, core.TypeMovie)
+			tv = tv || slices.Contains(f.MediaTypes, core.TypeEpisode)
+		case len(f.Categories) == 0:
+			return true, true
+		default:
+			for _, category := range f.Categories {
+				movies = movies || category/1000 == 2
+				tv = tv || category/1000 == 5
+			}
+		}
+	}
+	return movies, tv
+}
+
+func (input discoverySnapshot) usesReleaseDate(kind core.MediaType) bool {
+	switch kind {
+	case core.TypeMovie:
+		return input.availability.ModeFor(hiddenMovies) == config.ModePlayable &&
+			!input.availability.DisableMovieEvidenceGate && !input.movieFeed
+	case core.TypeShow, core.TypeEpisode:
+		return input.availability.ModeFor(hiddenShows) == config.ModePlayable && !input.tvFeed
+	}
+	return false
 }
 
 func (input discoverySnapshot) usable(protocol string) bool {
@@ -113,45 +152,4 @@ func (s sourceSnapshot) origin(r core.Release) core.ReleaseFeed {
 func (s sourceSnapshot) canUseProbeOrigin(r core.Release) bool {
 	f, found := s.aliases[r.Indexer]
 	return r.IndexerID == "" && (!found || f.ID != "")
-}
-
-func sourceMatches(f core.ReleaseFeed, kind core.MediaType, anime bool) bool {
-	if f.AnimeOnly {
-		return anime
-	}
-	family := 2000
-	if kind == core.TypeEpisode {
-		family = 5000
-	}
-	return len(f.Categories) == 0 || slices.ContainsFunc(f.Categories, func(cat int) bool { return cat/1000*1000 == family })
-}
-
-func (s sourceSnapshot) searchTargets(ids []string, kind core.MediaType, anime bool) []core.ReleaseFeed {
-	var general, dedicated []core.ReleaseFeed
-	for _, f := range s.all {
-		if !selected(ids, f.ID) || !sourceMatches(f, kind, anime) {
-			continue
-		}
-		if f.AnimeOnly {
-			dedicated = append(dedicated, f)
-		} else {
-			general = append(general, f)
-		}
-	}
-	if len(dedicated) > 0 {
-		return dedicated
-	}
-	if len(s.all) == 0 && len(ids) == 0 {
-		return []core.ReleaseFeed{{ID: "probe", Name: "probe", Generation: "probe", Supported: true}}
-	}
-	return general
-}
-
-func (input discoverySnapshot) hasRecentFeed(kind core.MediaType, anime bool) bool {
-	for _, f := range input.sources.all {
-		if f.Supported && selected(input.availability.IndexerIDs, f.ID) && input.usable(f.Protocol) && sourceMatches(f, kind, anime) {
-			return true
-		}
-	}
-	return false
 }

@@ -134,9 +134,6 @@ func (s *Service) publishCarryReview(ctx context.Context, input discoverySnapsho
 	if err := tx.Commit(); err != nil {
 		return false, err
 	}
-	if closed {
-		s.checksSeeded = false
-	}
 	if closed || added > 0 {
 		s.gateChanged()
 	}

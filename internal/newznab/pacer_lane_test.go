@@ -30,7 +30,7 @@ type paceScenario struct {
 	// ctx builds the request's context; between, when set, runs once the
 	// request and the late waiters are queued.
 	ctx  func(context.Context) (ctx context.Context, between func())
-	call string // "search", "grab" or "caps"
+	call string // "search", "request", "grab" or "caps"
 	// refs are queued before the request under test, late after it.
 	refs, late []paceClass
 	fresh      bool // the search asks for fresh results
@@ -112,6 +112,8 @@ func runPaceScenario(t *testing.T, sc paceScenario) []string {
 		wg.Go(func() {
 			var err error
 			switch sc.call {
+			case "request":
+				_, err = pacedSearchRequest(ctx, c, 1)
 			case "search":
 				req := pacedReq(1)
 				req.Fresh = sc.fresh
@@ -162,7 +164,7 @@ var (
 
 func paceScenarios() []paceScenario {
 	return []paceScenario{
-		{name: "background search", call: "search", refs: contended, ctx: paceCtx(core.WithBackgroundAnalysis)},
+		{name: "background search", call: "request", refs: contended, ctx: paceCtx(core.WithBackgroundAnalysis)},
 		{name: "permitted background grab", call: "grab", refs: contended, ctx: paceCtx(func(ctx context.Context) context.Context {
 			return core.WithSpeculativeGrabs(core.WithBackgroundAnalysis(ctx))
 		})},
@@ -170,7 +172,11 @@ func paceScenarios() []paceScenario {
 		{name: "play grab", call: "grab", refs: contended, ctx: purposeCtx(core.IndexerPurposePlayback)},
 		{name: "explicit play search", call: "search", refs: contended, ctx: paceCtx(core.WithExplicitPlay)},
 		{name: "bare warm-up grab", call: "grab", refs: contended, ctx: purposeCtx(core.IndexerPurposeWarmup)},
-		{name: "speculative warm-up search", call: "search", refs: contended, ctx: func(ctx context.Context) (context.Context, func()) {
+		{name: "cold warm-up", call: "search", refs: contended, ctx: func(ctx context.Context) (context.Context, func()) {
+			ctx, _ = speculativeWarmup(ctx)
+			return ctx, nil
+		}},
+		{name: "speculative warm-up search", call: "request", refs: contended, ctx: func(ctx context.Context) (context.Context, func()) {
 			ctx, _ = speculativeWarmup(ctx)
 			return ctx, nil
 		}},
@@ -180,18 +186,18 @@ func paceScenarios() []paceScenario {
 			return ctx, nil
 		}},
 		// The class is read once, when the request joins the queue.
-		{name: "warm-up search promoted while queued", call: "search", refs: contended, ctx: speculativeWarmup},
+		{name: "warm-up search promoted while queued", call: "request", refs: contended, ctx: speculativeWarmup},
 		{name: "next-episode probe", call: "search", refs: contended, ctx: paceCtx(func(ctx context.Context) context.Context {
 			return core.WithNextEpisodePreparation(core.WithIndexerPurpose(ctx, core.IndexerPurposePlayback), 9, nil)
 		})},
 		{name: "next-episode probe, untagged", call: "search", refs: contended, ctx: paceCtx(func(ctx context.Context) context.Context {
 			return core.WithNextEpisodePreparation(ctx, 9, nil)
 		})},
-		{name: "next-episode speculative", call: "search", refs: contended, ctx: func(ctx context.Context) (context.Context, func()) {
+		{name: "next-episode speculative", call: "request", refs: contended, ctx: func(ctx context.Context) (context.Context, func()) {
 			ctx, _ = speculativeWarmup(ctx)
 			return core.WithNextEpisodePreparation(ctx, 9, nil), nil
 		}},
-		{name: "next-episode unattended", call: "search", refs: contended, ctx: paceCtx(func(ctx context.Context) context.Context {
+		{name: "next-episode unattended", call: "request", refs: contended, ctx: paceCtx(func(ctx context.Context) context.Context {
 			return core.WithNextEpisodePreparation(core.WithUnattendedSearch(ctx), 9, nil)
 		})},
 		{name: "attended detail", call: "search", fresh: true, refs: contended, ctx: purposeCtx(core.IndexerPurposeDetail)},
@@ -200,9 +206,9 @@ func paceScenarios() []paceScenario {
 			return core.WithUnattendedSearch(core.WithIndexerPurpose(ctx, core.IndexerPurposeDetail))
 		})},
 		{name: "console search", call: "search", refs: contended, ctx: purposeCtx(core.IndexerPurposeConsole)},
-		{name: "background search past the wait bound", call: "search", refs: pastBound, ctx: paceCtx(core.WithBackgroundAnalysis)},
+		{name: "background search past the wait bound", call: "request", refs: pastBound, ctx: paceCtx(core.WithBackgroundAnalysis)},
 		{name: "play search past the wait bound", call: "search", refs: pastBound, ctx: purposeCtx(core.IndexerPurposePlayback)},
-		{name: "background search with the quota spent", call: "search", quota: true, ctx: paceCtx(core.WithBackgroundAnalysis)},
+		{name: "background search with the quota spent", call: "request", quota: true, ctx: paceCtx(core.WithBackgroundAnalysis)},
 		{name: "play search with the quota spent", call: "search", quota: true, ctx: purposeCtx(core.IndexerPurposePlayback)},
 		// fetchCaps takes its first turn on the caller's context and the
 		// fallback GET another on the caps-tagged context. The late
@@ -265,6 +271,12 @@ var paceTraces = map[string][]string{
 		"+1s done err=<nil>",
 		"+2s ref1 grab err=<nil>",
 		"+3s ref2 search err=<nil>",
+	},
+	"cold warm-up": {
+		"+0s sent /api t=caps purpose=caps",
+		"+0s done err=" + core.ErrForegroundOnly.Error(),
+		"+1s ref1 grab err=<nil>",
+		"+2s ref2 search err=<nil>",
 	},
 	"speculative warm-up search": {
 		"+0s sent /api t=caps purpose=caps",

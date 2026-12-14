@@ -150,10 +150,7 @@ func TestJellyfinPlayJoinsRunningDetailWarm(t *testing.T) {
 	if err != nil || ps.Resolution.Release.ID != "r1" {
 		t.Fatalf("Play = %+v, %v", ps, err)
 	}
-	h.resolver.mu.Lock()
-	calls := h.resolver.calls
-	h.resolver.mu.Unlock()
-	if calls != 1 {
-		t.Fatalf("Jellyfin Play resolved beside the running warm-up: %d resolves", calls)
+	if resolves, probes := counts(h); resolves != 1 || probes != 1 || h.engine.openCount() != 1 {
+		t.Fatalf("Jellyfin Play repeated warm work: resolves=%d probes=%d opens=%d", resolves, probes, h.engine.openCount())
 	}
 }

@@ -117,6 +117,9 @@ func (c Cell) resolve(r Read) Cell {
 	case WhenPlaybackTag:
 		return Bool(r.Purpose == PurposePlayback)
 	case WhenHintTag:
+		if r.CachedOnly {
+			return No
+		}
 		switch r.Purpose {
 		case PurposePlayback, PurposeDetail, PurposeConsole, PurposeRescue:
 			return Yes
@@ -160,8 +163,8 @@ var table = [numActions]row{
 	GrabShare:      {Play: ShareByTag, Prepare: ShareByTag, Ask: ShareByTag, Background: ShareByTag, BackgroundKept: ShareByTag},
 	Ceiling:        {Play: No, Prepare: Yes, Ask: No, Background: Yes, BackgroundKept: Yes},
 	Pace:           {Play: Waits, Prepare: Yields, Ask: Waits, Background: Yields, BackgroundKept: Yields},
-	LiveSearch:     {Play: Yes, Prepare: UnlessCached, Ask: Yes, Background: UnlessCached, BackgroundKept: UnlessCached},
-	Rescue:         {Play: Yes, Prepare: No, Ask: Yes, Background: No, BackgroundKept: No},
+	LiveSearch:     {Play: UnlessCached, Prepare: UnlessCached, Ask: UnlessCached, Background: UnlessCached, BackgroundKept: UnlessCached},
+	Rescue:         {Play: UnlessCached, Prepare: No, Ask: UnlessCached, Background: No, BackgroundKept: No},
 	Grab:           {Play: Yes, Prepare: WhenGranted, Ask: Yes, Background: WhenGranted, BackgroundKept: WhenGranted},
 	Burst:          {Play: Yes, Prepare: WhenDetail, Ask: Yes, Background: No, BackgroundKept: No},
 }

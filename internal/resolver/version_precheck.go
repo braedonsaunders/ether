@@ -283,7 +283,7 @@ func (s *Service) startVersionPrecheck(title *core.Title, rel core.Release) bool
 	}
 	s.bgWG.Add(1)
 	s.bgMu.Unlock()
-	ctx := core.WithIndexerPurpose(s.bgCtx, core.IndexerPurposeWarmup)
+	ctx := core.WithIndexerPurpose(core.WithSpeculativeGrabs(core.WithUnattendedSearch(s.bgCtx)), core.IndexerPurposeWarmup)
 	ctx = context.WithValue(ctx, observationTitleKey{}, title)
 	ctx = context.WithValue(ctx, speculativeHealthKey{}, true)
 	var owner candidateChecks // the table owns it; cancelled on expiry, eviction or Close
@@ -323,9 +323,8 @@ func precheckOutcome(v validation) string {
 	}
 }
 
-// takeVersionPrecheck hands over a pre-check of rel for title when it is
-// still running or has passed. A failed or expired one is dropped: Play
-// checks for itself. Each pre-check is taken once.
+// takeVersionPrecheck hands over a completed, healthy check. Play checks
+// independently if the background check has not finished.
 func (s *Service) takeVersionPrecheck(title core.RatingKey, rel core.Release) *candidateCheck {
 	st := &s.versionPrechecks
 	st.mu.Lock()
@@ -338,27 +337,21 @@ func (s *Service) takeVersionPrecheck(title core.RatingKey, rel core.Release) *c
 	if time.Since(e.at) >= versionPrecheckTTL || !sameReleaseSource(e.rel, rel) {
 		return nil
 	}
-	ready := false
+	delete(st.entries, key)
 	select {
 	case <-e.check.done:
 		if !e.check.result.healthy || e.check.result.err != nil {
-			delete(st.entries, key)
 			s.logger().Info("picked version warm not reused", "title_key", title, "release_ref", logredact.Fingerprint(rel.ID),
 				"age_ms", time.Since(e.at).Milliseconds(), "outcome", precheckOutcome(e.check.result))
 			return nil
 		}
-		ready = true
 	default:
+		e.check.cancel()
+		return nil
 	}
-	delete(st.entries, key)
-	// saved_ms is the grab and health check Play does not run itself; a
-	// warm still running saves the part already done (age_ms).
-	saved := time.Since(e.at)
-	if ready {
-		saved = e.check.result.fetchDuration + e.check.result.healthDuration
-	}
+	saved := e.check.result.fetchDuration + e.check.result.healthDuration
 	s.logger().Info("picked version warm reused", "title_key", title, "release_ref", logredact.Fingerprint(rel.ID), "warm", "check",
-		"age_ms", time.Since(e.at).Milliseconds(), "finished", ready, "saved_ms", saved.Milliseconds())
+		"age_ms", time.Since(e.at).Milliseconds(), "finished", true, "saved_ms", saved.Milliseconds())
 	return e.check
 }
 
@@ -370,9 +363,9 @@ func sameReleaseSource(a, b core.Release) bool {
 // adoptVersionPrecheck lets a picked slot's leading candidate reuse its
 // pre-check when nothing else is checking it yet. The candidate, its order
 // and every later check are unchanged.
-func (s *Service) adoptVersionPrecheck(ctx context.Context, title core.RatingKey, cands []candidate, checks *candidateChecks) {
+func (s *Service) adoptVersionPrecheck(title core.RatingKey, cands []candidate) {
 	if len(cands) > 0 {
-		s.adoptVersionPrecheckAt(ctx, title, cands, 0, checks)
+		s.adoptVersionPrecheckAt(title, &cands[0])
 	}
 }
 
@@ -380,49 +373,14 @@ func (s *Service) adoptVersionPrecheck(ctx context.Context, title core.RatingKey
 // pick of a listed release: Jellyfin and Emby open a picked version as the
 // exact release its menu showed, so that release is the preferred
 // candidate, not a slot's lead. Only that candidate may reuse the check.
-func (s *Service) adoptPickedReleasePrecheck(ctx context.Context, title core.RatingKey, cands []candidate, release string, checks *candidateChecks) {
+func (s *Service) adoptPickedReleasePrecheck(title core.RatingKey, cands []candidate, release string) {
 	if i := slices.IndexFunc(cands, func(c candidate) bool { return c.rel.ID == release }); i >= 0 {
-		s.adoptVersionPrecheckAt(ctx, title, cands, i, checks)
+		s.adoptVersionPrecheckAt(title, &cands[i])
 	}
 }
 
-func (s *Service) adoptVersionPrecheckAt(ctx context.Context, title core.RatingKey, cands []candidate, i int, checks *candidateChecks) {
-	if cands[i].prepared != nil {
-		return
+func (s *Service) adoptVersionPrecheckAt(title core.RatingKey, c *candidate) {
+	if c.prepared == nil {
+		c.prepared = s.takeVersionPrecheck(title, c.rel)
 	}
-	if warm := s.takeVersionPrecheck(title, cands[i].rel); warm != nil {
-		cands[i].prepared = checks.adopt(ctx, s, cands[i].rel, warm)
-	}
-}
-
-// adopt is start for a release whose check already runs elsewhere: it waits
-// for that check and passes on a healthy answer. Any other answer is not
-// trusted, so the release is checked again under this Play's own rules.
-func (c *candidateChecks) adopt(ctx context.Context, s *Service, rel core.Release, warm *candidateCheck) *candidateCheck {
-	budget := finalCandidateBudget
-	if core.IsSpeculative(ctx) || core.IsBackgroundCheck(ctx) {
-		budget = candidateBudget
-	}
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), budget)
-	stop := context.AfterFunc(s.bgCtx, cancel)
-	f := &candidateCheck{done: make(chan struct{}), cancel: cancel}
-	c.all = append(c.all, f)
-	go func() {
-		defer close(f.done)
-		defer cancel()
-		defer stop()
-		select {
-		case <-warm.done:
-		case <-ctx.Done():
-			warm.cancel() // taken from the table: nobody else waits for it
-			f.result = validation{rel: rel, err: ctx.Err()}
-			return
-		}
-		if warm.result.healthy && warm.result.err == nil {
-			f.result = warm.result
-			return
-		}
-		f.result = s.validateOne(ctx, rel)
-	}()
-	return f
 }

@@ -213,7 +213,8 @@ func (s *Service) PagingFilter(ctx context.Context, f core.Filter) (core.Filter,
 		s.noteDiscoveryDemand()
 	}
 	movieMode := input.availability.ModeFor(hiddenMovies)
-	showMode := input.availability.ModeFor(hiddenShows)
+	movieGate := movieMode == config.ModePlayable && !input.availability.DisableMovieEvidenceGate && input.movieFeed
+	showGate := input.availability.ModeFor(hiddenShows) == config.ModePlayable && input.tvFeed
 	f.DigitalDiscovery = movieMode == config.ModeDigital
 	f.DigitalDateEvidence = input.availability.DigitalDateEvidence
 	if f.DigitalDateEvidence {
@@ -227,10 +228,10 @@ func (s *Service) PagingFilter(ctx context.Context, f core.Filter) (core.Filter,
 		f.GateNow = input.now.Unix()
 		f.GateUpcomingMovies = input.showUpcomingMovies
 		f.GateRev = s.gateRev.Load()
-		if movieMode == config.ModePlayable && !input.availability.DisableMovieEvidenceGate {
+		if movieGate {
 			f.MovieGateCutoff = input.now.Add(-time.Duration(input.availability.EffectiveMovieEvidenceDays()) * 24 * time.Hour).Unix()
 		}
-		if showMode == config.ModePlayable {
+		if showGate {
 			f.EpisodeGateCutoff = input.episodeGateCutoff.Unix()
 			f.ShowGateCutoff = input.now.Add(-showEvidence).Unix()
 		}
@@ -239,10 +240,10 @@ func (s *Service) PagingFilter(ctx context.Context, f core.Filter) (core.Filter,
 
 	// Legacy read-only database fallback.
 	for _, kind := range []string{hiddenMovies, hiddenShows, hiddenEpisodes} {
-		if kind == hiddenMovies && (!f.DigitalDiscovery && (movieMode == config.ModeImmediate || input.availability.DisableMovieEvidenceGate)) {
+		if kind == hiddenMovies && !f.DigitalDiscovery && !movieGate {
 			continue
 		}
-		if kind != hiddenMovies && showMode != config.ModePlayable {
+		if kind != hiddenMovies && !showGate {
 			continue
 		}
 		var seq int64

@@ -49,9 +49,8 @@ type Deps struct {
 	Open       func(string) (string, error)
 	CacheCheck func(context.Context, []string) (map[string]bool, bool)
 	PackFiles  func(context.Context, core.Release) (func(*core.ReleaseTarget) bool, bool)
-	// Search is a budgeted id search across indexers and configured addons.
+	// Search reads cached releases for season detail evidence.
 	Search           func(context.Context, core.SearchRequest) ([]core.Release, error)
-	Watchlist        func(context.Context) (map[core.RatingKey]bool, error)
 	Active           func() bool
 	Now              func() time.Time
 	Logger           *slog.Logger
@@ -59,8 +58,7 @@ type Deps struct {
 	// ReportDiscoveryDemand forwards coalesced viewer demand to the leader.
 	ReportDiscoveryDemand func(context.Context)
 	// Pace is the least time between two background requests to one
-	// indexer (zero: no spacing), so feeds, gap pages and title searches
-	// never burst at an indexer.
+	// indexer (zero: no spacing), keeping feed and verification traffic paced.
 	Pace time.Duration
 	// Async enables resumable admission of retained evidence for a new gate policy.
 	Async     bool
@@ -98,12 +96,6 @@ type Service struct {
 	gateSeeds            map[string]gateSeedState // guarded by visibilityMu
 	lastVerifyPolicy     string
 	carryReview          gateCarryReview // guarded by runMu
-	checksSeeded         bool
-	checksCatalogGen     uint64
-	checksCatalogPtr     any
-	checksPolicy         string
-	checksWatch          map[core.RatingKey]bool
-	checksSeededAt       time.Time
 	snapMu               sync.RWMutex
 	snap                 discoverySnap
 	paceMu               sync.Mutex
@@ -526,14 +518,10 @@ func (s *Service) cycle(ctx context.Context, seedDiscovery bool) error {
 		}
 	}
 	if s.hasGateTable && s.checksEnabled(cfg) {
-		closed, err := s.reviewCarriedGates(ctx)
+		_, err := s.reviewCarriedGates(ctx)
 		if err != nil && !benign(err) {
 			s.log.Warn("availability gate review failed", "error", err)
 		}
-		seedDiscovery = seedDiscovery || closed
-	}
-	if err := s.probeDue(ctx, seedDiscovery); err != nil && !benign(err) {
-		s.log.Warn("availability title probe failed", "error", err)
 	}
 	if s.checksEnabled(cfg) && (s.d.Active == nil || !s.d.Active()) {
 		if err := s.verify(ctx); err != nil && !benign(err) {

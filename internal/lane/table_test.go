@@ -30,8 +30,8 @@ share                 share-by-tag  share-by-tag     share-by-tag share-by-tag s
 grab-share            share-by-tag  share-by-tag     share-by-tag share-by-tag share-by-tag
 ceiling               no            yes              no   yes           yes
 pace                  waits         yields           waits yields       yields
-live-search           yes           unless-cached    yes  unless-cached unless-cached
-rescue                yes           no               yes  no            no
+live-search           unless-cached unless-cached    unless-cached unless-cached unless-cached
+rescue                unless-cached no               unless-cached no            no
 grab                  yes           when-granted     yes  when-granted  when-granted
 burst                 yes           when-detail      yes  no            no
 `
@@ -160,7 +160,10 @@ func TestDecideResolvesConditionalCells(t *testing.T) {
 		{FromMarks(MarkSpeculative, PurposeDetail), ListWarm, No},
 		{FromMarks(MarkExplicitPlay, PurposePlayback), PlayHints, Yes},
 		{FromMarks(0, PurposePlayback), PlayHints, No},
+		{FromMarks(MarkExplicitPlay, PurposePlayback), LiveSearch, Yes},
+		{Read{Lane: Play, CachedOnly: true}, LiveSearch, No},
 		{Read{Lane: Background, CachedOnly: true}, LiveSearch, No},
+		{Read{Lane: Background, Purpose: PurposeDetail, CachedOnly: true}, SearchHints, No},
 		{Read{Lane: Background}, LiveSearch, Yes},
 		{Read{Lane: Background, Granted: true}, Grab, Yes},
 		{Read{Lane: Background}, Grab, No},

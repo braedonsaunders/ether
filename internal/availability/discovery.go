@@ -55,6 +55,10 @@ func initialEpisodeGateCutoff(now time.Time) time.Time {
 }
 
 func (input discoverySnapshot) needsEvidence(t core.Title) bool {
+	return !input.usesReleaseDate(t.Type) && input.evidenceEligible(t)
+}
+
+func (input discoverySnapshot) evidenceEligible(t core.Title) bool {
 	if t.Type == core.TypeEpisode && !input.episodeGateCutoff.IsZero() {
 		return input.availability.ModeFor(hiddenShows) == config.ModePlayable &&
 			t.ManualType == "" && t.Key.Kind() != core.KindLocal && t.Released.After(input.episodeGateCutoff)
@@ -67,7 +71,7 @@ func (input discoverySnapshot) needsEvidence(t core.Title) bool {
 // clock the request's later FilterDiscovery calls use.
 func (s *Service) EpisodesSettledBefore(ctx context.Context) time.Time {
 	snap := s.snapshotFor(ctx)
-	if snap.availability.ModeFor(hiddenShows) != config.ModePlayable {
+	if snap.usesReleaseDate(core.TypeEpisode) || snap.availability.ModeFor(hiddenShows) != config.ModePlayable {
 		return snap.now
 	}
 	return snap.episodeGateCutoff
@@ -236,7 +240,7 @@ func (s *Service) filterLegacyReleaseEvidence(ctx context.Context, items []core.
 // Viewer browse/rows/search evaluate availability_gate directly in SQL.
 func (s *Service) HiddenMovies(ctx context.Context) []core.RatingKey {
 	input := s.snapshotFor(ctx)
-	if input.availability.DisableMovieEvidenceGate || input.availability.ModeFor(hiddenMovies) == config.ModeImmediate {
+	if input.usesReleaseDate(core.TypeMovie) || input.availability.DisableMovieEvidenceGate || input.availability.ModeFor(hiddenMovies) == config.ModeImmediate {
 		return nil
 	}
 	return s.hidden(ctx, hiddenMovies, input)
@@ -311,6 +315,9 @@ func hiddenKey(kind string, input discoverySnapshot) string {
 }
 
 func (s *Service) hidden(ctx context.Context, kind string, input discoverySnapshot) []core.RatingKey {
+	if input.usesReleaseDate(core.MediaType(kind)) {
+		return nil
+	}
 	items, ok, err := s.recent(ctx, kind, input)
 	if err != nil || !ok || len(items) == 0 {
 		return nil

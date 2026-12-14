@@ -1502,7 +1502,7 @@ func (s *Service) resolveVersionSlot(ctx context.Context, p slotResolveParams) (
 		// A check of the pick run ahead of Play (a detail page with this
 		// slot, or the version's item read just before Play) is reused like
 		// discovery's own slot check.
-		s.adoptVersionPrecheck(ctx, t.Key, slotPrimary, &checks)
+		s.adoptVersionPrecheck(t.Key, slotPrimary)
 		prepareStart := time.Now()
 		if offeredFirst {
 			copy(slotPrimary[1:], s.prepareSources(ctx, slotPrimary[1:], t, p.trace, &checks))

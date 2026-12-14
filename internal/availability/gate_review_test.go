@@ -122,7 +122,7 @@ func TestDirectHTTPVerificationWithNoProviderAllowance(t *testing.T) {
 	}
 }
 
-func TestProbeRemembersUncachedTorrentForLaterVerification(t *testing.T) {
+func TestViewerSearchRetainsUncachedTorrentForLaterVerification(t *testing.T) {
 	x := setup(t)
 	ctx := context.Background()
 	x.c.Availability.Verify = false
@@ -157,17 +157,15 @@ func TestProbeRemembersUncachedTorrentForLaterVerification(t *testing.T) {
 		}
 		return out, true
 	}
-	searchCalls := 0
-	x.s.d.Search = func(_ context.Context, _ core.SearchRequest) ([]core.Release, error) {
-		searchCalls++
-		return []core.Release{
-			{ID: "cam-bad", Name: "Late.Cache.Movie.2026.HDCAM", Indexer: "AIOStreams", Protocol: core.ProtocolUsenet, NZBURL: "https://nzb.local/cam"},
-			{ID: "tor-good", Name: "Late.Cache.Movie.2026.1080p.WEB-DL", Indexer: "AIOStreams", Protocol: core.ProtocolTorrent, InfoHash: torHash},
-		}, nil
+	x.s.d.Search = func(context.Context, core.SearchRequest) ([]core.Release, error) {
+		t.Fatal("verification searched for a title")
+		return nil, nil
 	}
-
-	// First cycle: probe discovers uncached torrent; gate stays closed, Explain is "searching" (not "quality"),
-	// and verifyPass does not redundantly re-query CacheCheck in the same cycle.
+	x.s.RecordSearch(ctx, &mov, []core.Release{
+		{ID: "cam-bad", Name: "Late.Cache.Movie.2026.HDCAM", Indexer: "AIOStreams", Protocol: core.ProtocolUsenet, NZBURL: "https://nzb.local/cam"},
+		{ID: "tor-good", Name: "Late.Cache.Movie.2026.1080p.WEB-DL", Indexer: "AIOStreams", Protocol: core.ProtocolTorrent, InfoHash: torHash},
+	})
+	// The first verification retains the torrent without opening the gate.
 	if err := x.s.Cycle(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -175,14 +173,11 @@ func TestProbeRemembersUncachedTorrentForLaterVerification(t *testing.T) {
 	if x.s.isGateOpen(ctx, gp, mov.Key) {
 		t.Fatal("uncached torrent opened gate")
 	}
-	if searchCalls != 1 {
-		t.Fatalf("searchCalls=%d, want 1", searchCalls)
-	}
 	if cacheCalls != 1 {
 		t.Fatalf("cacheCalls=%d on first cycle, want 1 (no redundant verifyPass re-check)", cacheCalls)
 	}
-	if ex, err := x.s.Explain(ctx, mov.Key); err != nil || ex.Code != "searching" {
-		t.Fatalf("Explain=%+v err=%v, want code \"searching\" (not \"quality\")", ex, err)
+	if ex, err := x.s.Explain(ctx, mov.Key); err != nil || ex.Code != "release_date" {
+		t.Fatalf("Explain=%+v err=%v, want display by release date", ex, err)
 	}
 
 	// 61 minutes later, TorBox caches the torrent. verifyPass re-checks the remembered
@@ -191,9 +186,6 @@ func TestProbeRemembersUncachedTorrentForLaterVerification(t *testing.T) {
 	x.now = x.now.Add(61 * time.Minute)
 	if err := x.s.Cycle(ctx); err != nil {
 		t.Fatal(err)
-	}
-	if searchCalls != 1 {
-		t.Fatalf("searchCalls=%d after cache hit, want 1 (no repeat search)", searchCalls)
 	}
 	if !x.s.isGateOpen(ctx, gp, mov.Key) {
 		t.Fatal("remembered probe torrent did not open gate once cached on TorBox")

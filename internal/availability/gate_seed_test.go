@@ -48,7 +48,7 @@ func TestGateSeedPublishesAndResumesWithoutHidingRetainedEvidence(t *testing.T) 
 	}
 	newService := func(check func(context.Context, *core.Title) (string, error)) *Service {
 		t.Helper()
-		s, err := New(Deps{DB: db, Config: func() config.Config { return cfg }, Feeds: &fakeFeeds{},
+		s, err := New(Deps{DB: db, Config: func() config.Config { return cfg }, Feeds: &fakeFeeds{sources: []core.ReleaseFeed{{ID: "feed", Supported: true}}},
 			Catalog: c, Validator: &gateSeedValidator{check: check}, Now: func() time.Time { return now }, Async: true})
 		if err != nil {
 			t.Fatal(err)

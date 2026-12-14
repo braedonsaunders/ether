@@ -494,7 +494,7 @@ func TestCycleSeedsDiscoveryOnlyAfterUse(t *testing.T) {
 	if err := x.s.cycle(ctx, false); err != nil {
 		t.Fatal(err)
 	}
-	if x.s.cacheSeeded || x.s.checksSeeded {
+	if x.s.cacheSeeded {
 		t.Fatal("idle cycle seeded discovery")
 	}
 	if x.f.calls != 1 {
@@ -506,7 +506,7 @@ func TestCycleSeedsDiscoveryOnlyAfterUse(t *testing.T) {
 	if err := x.s.cycle(ctx, false); err != nil {
 		t.Fatal(err)
 	}
-	if !x.s.cacheSeeded || !x.s.checksSeeded || x.s.discoveryDemand.Load() {
+	if !x.s.cacheSeeded || x.s.discoveryDemand.Load() {
 		t.Fatal("viewer demand was not serviced and consumed")
 	}
 }

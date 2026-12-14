@@ -123,15 +123,16 @@ func indexerChecks() []indexerCheck {
 			return lane.Waits, paceLane(ctx)
 		}},
 		{"newznab.cacheonly", lane.LiveSearch, false, func(ctx context.Context) (lane.Cell, lane.Read) {
-			cacheOnly := cacheOnlySearch(ctx, nil, core.SearchRequest{})
+			cacheOnly := core.CachedIndexerSearch(ctx)
 			r := indexerLane(ctx)
 			r.CachedOnly = cacheOnly
 			return lane.Bool(!cacheOnly), r
 		}},
-		{"newznab.rescue.client", lane.Rescue, false, indexerBool(func(ctx context.Context) bool {
-			return !(core.SpeculativeIndexerWork(ctx) || core.IsBackgroundCheck(ctx))
-		})},
-		{"newznab.rescue.manager", lane.Rescue, false, indexerBool(func(ctx context.Context) bool { return !core.SpeculativeIndexerWork(ctx) })},
+		{"newznab.rescue", lane.Rescue, false, func(ctx context.Context) (lane.Cell, lane.Read) {
+			r := paceLane(ctx)
+			r.CachedOnly = core.CachedIndexerSearch(ctx)
+			return lane.Bool(rescueAllowed(ctx, lane.SiteRescueClient)), r
+		}},
 		{"newznab.grab", lane.Grab, false, func(ctx context.Context) (lane.Cell, lane.Read) {
 			r := indexerLane(ctx)
 			allowed := !backgroundSearch(ctx)
@@ -164,15 +165,12 @@ var indexerKnownDifferences = []indexerKnownDifference{
 			"(no ceiling, rescue, grabs, bursts; the pacer reads paceLane, which leaves the mark out). Question 2.",
 		func(a lane.Action, r lane.Read, today lane.Cell, _ bool) bool {
 			return r.Lane == lane.Prepare && r.Marks&lane.MarkNextEpisode != 0 && r.Marks&(lane.MarkSpeculative|lane.MarkUnattended) == 0 &&
-				(a == lane.Ceiling || a == lane.Grab || a == lane.Rescue || a == lane.Burst)
+				(a == lane.Ceiling || a == lane.Grab || a == lane.Burst)
 		}},
-	{"(b) rescue and burst gates vs backgroundSearch",
-		"backgroundSearch (breaker.go) counts background analysis, feed and availability work as background; " +
-			"the client rescue gate (Client.SearchRescue) misses analysis and feed, the manager rescue gate " +
-			"(Manager.SearchRescueWith) also misses background checks, and the cardigann burst (Runner.Search) misses " +
-			"analysis, feed and availability. Such work can still fan out.",
+	{"(b) burst gate vs backgroundSearch",
+		"The fallback burst gate does not read analysis, feed and availability marks.",
 		func(a lane.Action, r lane.Read, today lane.Cell, _ bool) bool {
-			return r.Lane == lane.Background && today == lane.Yes && (a == lane.Rescue || a == lane.Burst)
+			return r.Lane == lane.Background && today == lane.Yes && a == lane.Burst
 		}},
 	{"(c) caps fetch is re-tagged and spends no share",
 		"capsPurpose (usage.go) re-tags a caps fetch caps, so speculativeRoom (api_limits.go) holds it " +
