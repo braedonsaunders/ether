@@ -148,6 +148,8 @@ func normalizeSortField(sortName string) (col string, kind string, defaultDesc b
 	switch strings.ToLower(strings.TrimSpace(sortName)) {
 	case "", "title", "sort_title":
 		return "sort_title", "str", false
+	case "key":
+		return "seq", "int", false
 	case "updated", "updated_at":
 		return "updated_at", "int", true
 	case "added", "added_at", "date_added":
@@ -179,6 +181,9 @@ func parseBrowseSort(q BrowseQuery) (col, kind string, desc, defaultDesc bool) {
 		name = name[:strings.LastIndexByte(name, ':')]
 	}
 	col, kind, defaultDesc = normalizeSortField(name)
+	if col == "seq" && q.CollectionID > 0 {
+		col = "rating_key"
+	}
 	desc = defaultDesc != q.Desc
 	if hasAsc || hasDesc {
 		desc = hasDesc
@@ -207,6 +212,7 @@ type browseQueryPlan struct {
 	scoreFloor       int
 	libraryID        core.LibraryID
 	matchSort        string
+	keyIndex         string
 	baseWhere        string
 	baseArgs         []any
 	viewerID         int64
@@ -215,7 +221,7 @@ type browseQueryPlan struct {
 
 func (p browseQueryPlan) pageSQLAndArgs(isPG bool, cols, pageWhere string, pageArgs []any, orderBy string, limitPlusOne int, offsets ...int) (string, []any) {
 	if p.collectionID > 0 {
-		if strings.HasPrefix(orderBy, "i.updated_at ") {
+		if strings.HasPrefix(orderBy, "i.updated_at ") || strings.HasPrefix(orderBy, "i.rating_key ") {
 			where, args := collectionPredicate(p.collectionID, p.libraryID)
 			from := collectionIndexSource(isPG, orderBy)
 			return "SELECT " + collectionProjectedCols(cols) + " FROM " + from +
@@ -311,11 +317,16 @@ func (p browseQueryPlan) pageSQLAndArgs(isPG bool, cols, pageWhere string, pageA
 		if p.matchSort != "" {
 			return p.matchFirstPageSQL("WITH ", cols, pageWhere, orderBy), args
 		}
-		return `SELECT ` + cols + `
-FROM plugin_items i
+		query := `SELECT ` + cols + `
+FROM ` + p.itemOrderSource(isPG) + `
 WHERE ` + pageWhere + `
 ORDER BY ` + orderBy + `
-LIMIT ?`, args
+LIMIT ?`
+		if len(offsets) > 0 {
+			query += " OFFSET ?"
+			args = append(args, offsets[0])
+		}
+		return query, args
 	}
 	args := make([]any, 0, len(p.driver.cteArgs)+len(pageArgs)+1)
 	args = append(args, p.driver.cteArgs...)
@@ -348,6 +359,13 @@ CROSS JOIN ` + p.sqliteItemSource() + `
 WHERE i.item_ref = _d.item_ref AND ` + pageWhere + `
 ORDER BY ` + orderBy + `
 LIMIT ?`, args
+}
+
+func (p browseQueryPlan) itemOrderSource(isPG bool) string {
+	if !isPG && p.keyIndex != "" {
+		return "plugin_items i INDEXED BY " + p.keyIndex
+	}
+	return "plugin_items i"
 }
 
 // Fence the filters from ORDER BY/LIMIT so PostgreSQL can plan a hash
@@ -568,7 +586,7 @@ func (s *Service) buildBrowsePlan(
 		driver = &browseDriver{cteSQL: query, cteArgs: []any{refs}, estCount: len(q.MemberRefs), memberRefs: true}
 	}
 
-	if q.CollectionID > 0 && driver != nil {
+	if driver != nil && (q.CollectionID > 0 || col == "seq" && !driver.memberRefs) {
 		filterWhere.WriteString(driver.existsSQL)
 		filterArgs = append(filterArgs, driver.existsArgs...)
 		driver = nil
@@ -577,7 +595,7 @@ func (s *Service) buildBrowsePlan(
 	// Base filter predicate.
 	var bw strings.Builder
 	baseArgs := []any{int64(q.LibraryID)}
-	if !isPG && (q.MemberRefs != nil || driveFromFields && parentRef == "" && kind != "field" && !q.seek) {
+	if !isPG && col != "seq" && (q.MemberRefs != nil || driveFromFields && parentRef == "" && kind != "field" && !q.seek) {
 		bw.WriteString(`i.library_id + 0 = ?`)
 	} else {
 		bw.WriteString(`i.library_id = ?`)
@@ -664,7 +682,7 @@ func (s *Service) buildBrowsePlan(
 	if err := s.appendVisibilityForViewer(ctx, &bw, &baseArgs, q.LibraryID, q.TabPolicy, false, viewerID); err != nil {
 		return browseQueryPlan{}, err
 	}
-	if q.CollectionID > 0 {
+	if q.CollectionID > 0 && col != "rating_key" {
 		required := q.ScopePolicy.PluginRequiredTextFacets()
 		required = append(required, q.TabPolicy.PluginRequiredTextFacets()...)
 		if !q.Hidden {
@@ -680,15 +698,26 @@ func (s *Service) buildBrowsePlan(
 		}
 	}
 	var matchSort string
-	if len(tally.emptyMatchFirst) > 0 && driver == nil {
+	if len(tally.emptyMatchFirst) > 0 && driver == nil && col != "seq" {
 		matchSort = col
 		if kind == "last_viewed" {
 			matchSort = "sort_title"
 		}
 	}
+	var keyIndex string
+	if col == "seq" {
+		keyIndex = "plugin_items_library_seq"
+		switch {
+		case parentRef != "" || !omitSingleLevel && len(q.Levels) == 0 && level == "" && !q.AnyLevel && q.PersonID <= 0:
+			keyIndex = "plugin_items_parent_seq"
+		case !omitSingleLevel && len(q.Levels) == 0 && level != "":
+			keyIndex = "plugin_items_level_seq"
+		}
+	}
 	return browseQueryPlan{
 		collectionID: q.CollectionID, libraryID: q.LibraryID, ratingCap: int(contentrating.EnforceLevelOf(q.MaxContentRating)), scoreFloor: int(max(q.TabPolicy.PluginScoreFloor(), q.ScopePolicy.PluginScoreFloor(), q.Policy.PluginScoreFloor())),
 		matchSort:        matchSort,
+		keyIndex:         keyIndex,
 		driver:           driver,
 		collectionDriver: collectionDriver,
 		baseWhere:        bw.String(),
@@ -869,6 +898,10 @@ func browseStringSortValue(col string, item core.KindItem) string {
 // browseIntSortValue returns the integer sort column col of an item.
 func browseIntSortValue(col string, it core.KindItem) int64 {
 	switch col {
+	case "seq":
+		return it.Key.PluginSeq()
+	case "rating_key":
+		return int64(it.Key)
 	case "updated_at":
 		return it.UpdatedAt
 	case "added_at":
@@ -891,7 +924,7 @@ func newBrowseCursor(col string, desc bool, ref string, v browseSortValue) brows
 	switch col {
 	case "sort_title", "track_order":
 		cur.StrVal = v.Str
-	case "updated_at", "added_at", "released", "year", "idx", "position":
+	case "seq", "rating_key", "updated_at", "added_at", "released", "year", "idx", "position":
 		cur.IntVal = v.Int
 	case "rating":
 		cur.FloatVal = v.Float
@@ -919,6 +952,9 @@ func browseKeysetWhere(col, kind string, desc bool, cur browseCursor) (string, [
 	if desc {
 		op = "<"
 	}
+	if col == "seq" || col == "rating_key" {
+		return " AND i." + col + " " + op + " ?", []any{curVal}
+	}
 	if col == "track_order" {
 		return " AND (i.track_order, i.item_ref) " + op + " (?, ?)", []any{curVal, cur.ItemRef}
 	}
@@ -932,7 +968,7 @@ func (q BrowseQuery) browseKeyset(col, kind string, desc bool, cursor browseCurs
 	if q.CollectionID <= 0 {
 		return where, args
 	}
-	if col == "track_order" {
+	if col == "track_order" || col == "rating_key" {
 		return strings.ReplaceAll(where, "i.", "r."), args
 	}
 	if col == "updated_at" {
@@ -956,6 +992,9 @@ func browseOrderBy(col string, desc bool) string {
 	dir := "ASC"
 	if desc {
 		dir = "DESC"
+	}
+	if col == "seq" || col == "rating_key" {
+		return "i." + col + " " + dir
 	}
 	tie := "ASC"
 	if col == "track_order" {
@@ -1552,7 +1591,10 @@ func (s *Service) resolveBrowseTotal(
 		return tally.total, true, nil
 	}
 	if q.CollectionID > 0 {
-		return itemCount, false, nil
+		col, _, _, _ := parseBrowseSort(q)
+		if col != "rating_key" {
+			return itemCount, false, nil
+		}
 	}
 	if singlePage {
 		return itemCount, true, nil

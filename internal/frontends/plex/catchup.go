@@ -29,20 +29,23 @@ var catchUpSortDefs = []sortDef{
 
 // catchUpSortOf maps a Plex sort parameter to a catch-up order. Anything else
 // keeps the default, most recently aired first.
-func catchUpSortOf(raw string) frontend.CatchUpSort {
+func catchUpSortOf(raw string) (frontend.CatchUpSort, bool) {
 	key, dir := parseSortParam(raw)
 	switch key {
 	case "titleSort", "title":
 		if dir == "desc" {
-			return frontend.CatchUpSortTitleDesc
+			return frontend.CatchUpSortTitleDesc, true
 		}
-		return frontend.CatchUpSortTitle
+		return frontend.CatchUpSortTitle, true
 	case "originallyAvailableAt", "addedAt":
 		if dir == "asc" {
-			return frontend.CatchUpSortOldest
+			return frontend.CatchUpSortOldest, true
 		}
+		return frontend.CatchUpSortRecent, true
+	case "":
+		return frontend.CatchUpSortRecent, true
 	}
-	return frontend.CatchUpSortRecent
+	return frontend.CatchUpSortRecent, false
 }
 
 const catchUpMetadataPrefix = "/library/metadata/"
@@ -318,8 +321,12 @@ func (s *Server) catchUpBrowse(w http.ResponseWriter, r *http.Request, parent st
 	sec := s.catchUpSectionInfo(r)
 	offset, limit := pr.pageOf(0)
 	q := r.URL.Query()
+	order, supported := catchUpSortOf(q.Get("sort"))
+	if !supported {
+		s.log.DebugContext(r.Context(), "unsupported Plex catch-up sort, using default", "section", sec.ID)
+	}
 	_, rollup := s.catchUpWatchState()
-	page, err := lib.CatchUpItems(r.Context(), pr.User, frontend.CatchUpQuery{Parent: parent, Offset: offset, Limit: limit, Recursive: recursive, Sort: catchUpSortOf(q.Get("sort")), Rollup: rollup})
+	page, err := lib.CatchUpItems(r.Context(), pr.User, frontend.CatchUpQuery{Parent: parent, Offset: offset, Limit: limit, Recursive: recursive, Sort: order, Rollup: rollup})
 	if err != nil {
 		s.writeErr(w, r, err)
 		return

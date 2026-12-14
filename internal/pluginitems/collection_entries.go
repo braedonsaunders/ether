@@ -53,15 +53,43 @@ UPDATE plugin_collection_tallies SET total=total-(
 ) WHERE collection_id IN (SELECT collection_id FROM plugin_collection_items WHERE source_ref=OLD.item_ref AND live=1);
 `
 
-var updateCollectionEntry = fmt.Sprintf(`UPDATE plugin_collection_items SET
+var updateCollectionEntry = collectionEntryUpdate("")
+
+func collectionEntryUpdate(extraAssignments string) string {
+	return fmt.Sprintf(`UPDATE plugin_collection_items SET
     library_id=NEW.library_id,level=NEW.level,parent_ref=NEW.parent_ref,
     sort_title=CASE WHEN part_key=0 THEN NEW.sort_title ELSE sort_title END,
     added_at=NEW.added_at,released=NEW.released,year=NEW.year,rating=NEW.rating,
     idx=CASE WHEN part_key=0 THEN NEW.idx ELSE idx END,rating_level=NEW.rating_level,
-    live=CASE WHEN part_key>0 AND part_key<%d AND NOT EXISTS(SELECT 1 FROM plugin_item_parts p WHERE p.seq=part_key-%d) THEN 0 ELSE 1 END
-    WHERE source_ref=NEW.item_ref;`, core.PluginKeyOffset+core.PluginKeyMaxSeq, core.PluginKeyOffset)
+    live=CASE WHEN part_key>0 AND part_key<%d AND NOT EXISTS(SELECT 1 FROM plugin_item_parts p WHERE p.seq=part_key-%d) THEN 0 ELSE 1 END%s
+    WHERE source_ref=NEW.item_ref;`, core.PluginKeyOffset+core.PluginKeyMaxSeq, core.PluginKeyOffset, extraAssignments)
+}
 
 const deleteCollectionEntry = `UPDATE plugin_collection_items SET live=0 WHERE source_ref=OLD.item_ref;`
+
+func sqlitePickedCollectionInsert(update string) string {
+	return `
+DROP TRIGGER IF EXISTS plugin_collection_item_insert;
+CREATE TRIGGER plugin_collection_item_insert AFTER INSERT ON plugin_items
+WHEN EXISTS(SELECT 1 FROM plugin_collection_items WHERE source_ref=NEW.item_ref)
+BEGIN ` + update + collectionEntryTallyAdd + ` END;
+`
+}
+
+func postgresCollectionEntrySync(update string) string {
+	return `
+CREATE OR REPLACE FUNCTION plugin_sync_collection_item() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF TG_OP='DELETE' THEN ` + collectionEntryTallySubtract + deleteCollectionEntry + `
+    ELSE
+        IF TG_OP='UPDATE' THEN ` + collectionEntryTallySubtract + ` END IF;
+        ` + update + collectionEntryTallyAdd + `
+    END IF;
+    RETURN NULL;
+END;
+$$;
+`
+}
 
 func init() {
 	ddl := collectionEntriesDDL
@@ -77,17 +105,7 @@ CREATE TRIGGER plugin_collection_item_insert AFTER INSERT ON plugin_items BEGIN 
 CREATE TRIGGER plugin_collection_item_update AFTER UPDATE OF ` + columns + ` ON plugin_items BEGIN ` + collectionEntryTallySubtract + updateCollectionEntry + collectionEntryTallyAdd + ` END;
 CREATE TRIGGER plugin_collection_item_delete AFTER DELETE ON plugin_items BEGIN ` + collectionEntryTallySubtract + deleteCollectionEntry + ` END;
 `
-	pgTriggers := `
-CREATE OR REPLACE FUNCTION plugin_sync_collection_item() RETURNS trigger LANGUAGE plpgsql AS $$
-BEGIN
-    IF TG_OP='DELETE' THEN ` + collectionEntryTallySubtract + deleteCollectionEntry + `
-    ELSE
-        IF TG_OP='UPDATE' THEN ` + collectionEntryTallySubtract + ` END IF;
-        ` + updateCollectionEntry + collectionEntryTallyAdd + `
-    END IF;
-    RETURN NULL;
-END;
-$$;
+	pgTriggers := postgresCollectionEntrySync(updateCollectionEntry) + `
 DROP TRIGGER IF EXISTS plugin_collection_item_sync ON plugin_items;
 CREATE TRIGGER plugin_collection_item_sync AFTER INSERT OR UPDATE OF ` + columns + ` OR DELETE ON plugin_items
     FOR EACH ROW EXECUTE FUNCTION plugin_sync_collection_item();
@@ -97,15 +115,11 @@ CREATE TRIGGER plugin_collection_item_sync AFTER INSERT OR UPDATE OF ` + columns
 	store.RegisterPostgresApply("pluginitems", 39, applyCollectionEntries(store.Postgres, ddl+pgTriggers))
 	// Most catalogue rows are not picked. An indexed probe avoids entering
 	// projection and tally updates for those rows.
-	const hasNewPick = `EXISTS(SELECT 1 FROM plugin_collection_items WHERE source_ref=NEW.item_ref)`
 	const hasOldPick = `EXISTS(SELECT 1 FROM plugin_collection_items WHERE source_ref=OLD.item_ref)`
 	store.Register("pluginitems", 51, "SELECT 1;")
-	store.RegisterDialect("pluginitems", 51, store.SQLite, `
-DROP TRIGGER IF EXISTS plugin_collection_item_insert;
+	store.RegisterDialect("pluginitems", 51, store.SQLite, sqlitePickedCollectionInsert(updateCollectionEntry)+`
 DROP TRIGGER IF EXISTS plugin_collection_item_update;
 DROP TRIGGER IF EXISTS plugin_collection_item_delete;
-CREATE TRIGGER plugin_collection_item_insert AFTER INSERT ON plugin_items
-WHEN `+hasNewPick+` BEGIN `+updateCollectionEntry+collectionEntryTallyAdd+` END;
 CREATE TRIGGER plugin_collection_item_update AFTER UPDATE OF `+columns+` ON plugin_items
 WHEN `+hasOldPick+` BEGIN `+collectionEntryTallySubtract+updateCollectionEntry+collectionEntryTallyAdd+` END;
 CREATE TRIGGER plugin_collection_item_delete AFTER DELETE ON plugin_items

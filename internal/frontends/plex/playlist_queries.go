@@ -699,7 +699,7 @@ func (s *Server) smartPlaylistSQLAvailable(pr *Request) bool {
 }
 
 func (s *Server) smartPlaylistPage(ctx context.Context, pr *Request, source browseRequest, q url.Values, raw string, query playlistQuery) (frontend.Page, int, error) {
-	if source.invalidSort {
+	if source.invalidSort || source.invalidFilter {
 		return frontend.Page{}, 0, frontend.ErrBadPlaylist
 	}
 	source.q.Filter = s.browseSelection(pr, source)
@@ -727,7 +727,7 @@ func (s *Server) smartPlaylistPage(ctx context.Context, pr *Request, source brow
 		filters.Del("sort")
 		filters.Del("limit")
 		outer = s.parseBrowse(ctx, sec, typ, pr.User, filters, raw)
-		if outer.invalidSort {
+		if outer.invalidSort || outer.invalidFilter {
 			return frontend.Page{}, 0, frontend.ErrBadPlaylist
 		}
 	}
@@ -794,7 +794,7 @@ func (s *Server) writeSmartPlaylistItems(w http.ResponseWriter, r *http.Request,
 		s.writeErr(w, r, err)
 		return
 	}
-	if source.invalidSort {
+	if source.invalidSort || source.invalidFilter {
 		writeHTTPError(w, 500)
 		return
 	}

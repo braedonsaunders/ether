@@ -172,6 +172,7 @@ const (
 	SortAdded              = core.SortAdded
 	SortDuration           = core.SortDuration
 	SortPopularity         = core.SortPopularity
+	SortKey                = core.SortKey
 	SortPlayed             = core.SortPlayed
 	SortLastViewed         = core.SortLastViewed
 	SortPlaylistMediaCount = core.SortPlaylistMediaCount

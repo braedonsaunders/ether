@@ -181,11 +181,12 @@ func (s *Service) ReplaceCollectionPicksTx(ctx context.Context, tx *sql.Tx, id i
 		}
 		from := collectionItemJoin(isPG, "("+refs+") r")
 		if _, err := tx.ExecContext(ctx, `INSERT INTO plugin_collection_items
-			(collection_id,item_ref,source_ref,part_key,part_title,library_id,level,parent_ref,sort_title,added_at,released,year,rating,idx,rating_level,live,updated_at,track_order)
+			(collection_id,item_ref,source_ref,part_key,part_title,library_id,level,parent_ref,sort_title,added_at,released,year,rating,idx,rating_level,live,updated_at,track_order,rating_key)
 			SELECT ?,CASE WHEN r.part_key=0 THEN i.item_ref ELSE CAST(r.part_key AS TEXT) END,
 			  i.item_ref,r.part_key,r.part_title,i.library_id,i.level,i.parent_ref,
 			  CASE WHEN r.part_key=0 THEN i.sort_title ELSE r.part_sort END,
-			  i.added_at,i.released,i.year,i.rating,CASE WHEN r.part_key=0 THEN i.idx ELSE r.part_index END,i.rating_level,1,i.updated_at,i.track_order FROM `+from+
+			  i.added_at,i.released,i.year,i.rating,CASE WHEN r.part_key=0 THEN i.idx ELSE r.part_index END,i.rating_level,1,i.updated_at,i.track_order,
+			  `+memberKeySQL(true)+` FROM `+from+
 			` WHERE TRUE ON CONFLICT(collection_id,item_ref) DO NOTHING`, id, string(raw)); err != nil {
 			return err
 		}
@@ -220,11 +221,10 @@ func collectionEntryJoin(isPG bool, from string) string {
 const collectionPartKeySQL = "r.part_key"
 
 func memberKeySQL(collection bool) string {
-	key := fmt.Sprintf("%d + i.seq", core.PluginKeyOffset)
 	if collection {
-		return "CASE WHEN " + collectionPartKeySQL + ">0 THEN " + collectionPartKeySQL + " ELSE " + key + " END"
+		return collectionRatingKeySQL(collectionPartKeySQL, "i.seq")
 	}
-	return key
+	return pluginRatingKeySQL("i.seq")
 }
 
 // memberCursorRef matches the collection index tie-breaker. It is only
@@ -288,7 +288,9 @@ func collectionIndexTable(isPG bool, orderBy string) string {
 	from := "plugin_collection_items r"
 	if !isPG {
 		index := "plugin_collection_ref_order"
-		if strings.Contains(orderBy, ",") {
+		if strings.HasPrefix(orderBy, "i.rating_key ") {
+			index = "plugin_collection_rating_key_page"
+		} else if strings.Contains(orderBy, ",") {
 			fields := strings.Fields(orderBy)
 			column := strings.TrimPrefix(fields[0], "i.")
 			index = "plugin_collection_" + column + "_asc"

@@ -2,6 +2,7 @@ package experience
 
 import (
 	"context"
+	"slices"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
@@ -21,7 +22,7 @@ func indexedEpisodeQuery(q frontend.ItemQuery) bool {
 		}
 	}
 	switch q.Sort {
-	case "", core.SortEpisodeSequence, core.SortPopularity, core.SortAdded, core.SortReleased, core.SortTitle, core.SortPlayed, core.SortLastViewed, core.SortUpdated:
+	case "", core.SortKey, core.SortEpisodeSequence, core.SortPopularity, core.SortAdded, core.SortReleased, core.SortTitle, core.SortPlayed, core.SortLastViewed, core.SortUpdated:
 		return true
 	}
 	return false
@@ -69,6 +70,17 @@ func (s *Service) indexedChildPage(ctx context.Context, v *core.User, library *L
 	// Each type needs at most the requested window, never a library-size slice.
 	window := max(q.Offset, 0) + q.Limit
 	single := len(types) == 1
+	keyRanges := q.Sort == core.SortKey && !single && !q.NoTotal
+	remainingOffset, remainingLimit := max(q.Offset, 0), q.Limit
+	if keyRanges {
+		// Rating-key ranges don't overlap. Allocated episode keys also
+		// follow the movie, show and season ranges.
+		types = []core.MediaType{core.TypeMovie, core.TypeShow, core.TypeSeason, core.TypeEpisode}
+		if q.Desc {
+			slices.Reverse(types)
+		}
+		window = q.Limit
+	}
 	if single {
 		window = q.Limit
 	}
@@ -80,6 +92,9 @@ func (s *Service) indexedChildPage(ctx context.Context, v *core.User, library *L
 	total, exact := 0, true
 	seen := map[core.MediaType]bool{}
 	for _, typ := range types {
+		if keyRanges && len(q.Types) != 0 && !containsMediaType(q.Types, typ) {
+			continue
+		}
 		allowedType := typ == core.TypeShow || typ == core.TypeSeason || typ == core.TypeEpisode || (library.Type == "" && typ == core.TypeMovie)
 		if seen[typ] || containsMediaType(q.ExcludedTypes, typ) || !allowedType {
 			continue
@@ -128,6 +143,12 @@ func (s *Service) indexedChildPage(ctx context.Context, v *core.User, library *L
 		if single {
 			offset = max(q.Offset, 0)
 		}
+		if keyRanges {
+			offset, window = remainingOffset, max(remainingLimit, 1)
+			if remainingLimit == 0 {
+				offset = 0 // Only the total is needed from this type.
+			}
+		}
 		bq := core.BrowseQuery{
 			Filter: filter, Sort: q.Sort, Desc: q.Desc, Offset: offset, Limit: window, NoTotal: q.NoTotal,
 			ListDisplayFacts: filter.Query == "" && typ == core.TypeEpisode && ex.AvailabilityInSQL && (s.d.Protocol == "jellyfin" || s.d.Protocol == "emby"),
@@ -141,7 +162,7 @@ func (s *Service) indexedChildPage(ctx context.Context, v *core.User, library *L
 		}
 		// The catalogue caps one read at 500 root titles or 1,000 children.
 		// Larger merge windows need more pages of just this type.
-		if episodeListing || rootTimeMerge {
+		if episodeListing || rootTimeMerge || keyRanges {
 			batch := 1000
 			if typ == core.TypeMovie || typ == core.TypeShow {
 				batch = 500
@@ -160,6 +181,11 @@ func (s *Service) indexedChildPage(ctx context.Context, v *core.User, library *L
 			if q.NoTotal {
 				page.Total = offset + len(page.Items)
 			}
+		}
+		if keyRanges && remainingLimit == 0 {
+			total += page.Total
+			exact = exact && page.TotalExact
+			continue
 		}
 		kept := page.Items
 		check := q
@@ -183,8 +209,12 @@ func (s *Service) indexedChildPage(ctx context.Context, v *core.User, library *L
 		items = append(items, kept...)
 		total += page.Total
 		exact = exact && page.TotalExact
+		if keyRanges {
+			remainingOffset = max(0, remainingOffset-page.Total)
+			remainingLimit -= len(kept)
+		}
 	}
-	if !single {
+	if !single && !keyRanges {
 		if q.Sort.IsLastViewed() || q.Sort == core.SortUpdated {
 			SortBrowseTimes(items, q)
 		} else if err := s.sortTitles(ctx, items, q); err != nil {
@@ -192,7 +222,7 @@ func (s *Service) indexedChildPage(ctx context.Context, v *core.User, library *L
 		}
 	}
 	offset := max(q.Offset, 0)
-	if single {
+	if single || keyRanges {
 		offset = 0
 	}
 	return core.Page{Items: paging.Slice(items, offset, q.Limit), Total: total, TotalExact: exact}, true, nil

@@ -1074,7 +1074,7 @@ func (s *Service) sanitizePluginLibraryQuery(ctx context.Context, lib core.Libra
 	if !ok {
 		return q
 	}
-	if !musicArtistListing(q) && q.Sort != "" && !q.Sort.IsLastViewed() && q.Sort != core.SortUpdated && !slices.Contains(p.Sorts, string(q.Sort)) {
+	if !musicArtistListing(q) && q.Sort != "" && !q.Sort.IsLastViewed() && q.Sort != core.SortKey && q.Sort != core.SortUpdated && !slices.Contains(p.Sorts, string(q.Sort)) {
 		q.Sort, q.Desc = "", false
 	}
 	declared := make(map[string]bool, len(p.Facets))
@@ -1577,6 +1577,15 @@ func (s *Service) readPluginLibraryIndexedItems(ctx context.Context, v *core.Use
 			page, err := s.d.PluginLibraries.Browse(ctx, lib, q, cursor, limit)
 			if err != nil {
 				return core.Page{}, err
+			}
+			for q.Sort == core.SortKey && len(page.Items) < limit && page.NextCursor != "" && page.NextCursor != cursor {
+				cursor = page.NextCursor
+				next, err := s.d.PluginLibraries.Browse(ctx, lib, q, cursor, limit-len(page.Items))
+				if err != nil {
+					return core.Page{}, err
+				}
+				page.Items = append(page.Items, next.Items...)
+				page.NextCursor = next.NextCursor
 			}
 			checkpoint(offset+len(page.Items), page.NextCursor)
 			if page.Items == nil {

@@ -683,3 +683,65 @@ func TestPickedChapterRepublishUpdatesBrowseAndSearch(t *testing.T) {
 		t.Fatalf("stored chapter was not renamed: %+v, %v", stored, err)
 	}
 }
+
+func TestCollectionRatingKeyFollowsReinsertedSource(t *testing.T) {
+	ctx := t.Context()
+	s, db := openTestService(t, Options{DisableWriteChunkBudget: true})
+	const plugin, libraryID, collectionID = "test.pick-rating-key", 15, 8
+	decl := sampleBookDecl()
+	if _, err := s.UpsertKind(ctx, plugin, libraryID, decl, false); err != nil {
+		t.Fatal(err)
+	}
+	item := core.KindItem{ID: "book", Level: "series", Title: "Book", Hints: json.RawMessage(`{"parts":["Chapter"]}`)}
+	ref := core.NewItemRef(plugin, decl.Key, item.ID)
+	publish := func() core.RatingKey {
+		t.Helper()
+		if _, err := s.UpsertItems(ctx, plugin, decl.Key, []core.KindItem{item}); err != nil {
+			t.Fatal(err)
+		}
+		saved, _, err := s.GetByRef(ctx, ref)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return saved.Key
+	}
+	oldKey := publish()
+	partKey, ok := core.PluginPartKey(oldKey, 0)
+	if !ok {
+		t.Fatal("missing part key")
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if err := s.ReplaceCollectionPicksTx(ctx, tx, collectionID, []core.CollectionItemPick{{Ref: ref}, {Ref: ref, Part: partKey}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	assertPick := func(pickedRef string, key core.RatingKey) {
+		t.Helper()
+		var got core.RatingKey
+		if err := db.QueryRowContext(ctx, `SELECT rating_key FROM plugin_collection_items
+			WHERE collection_id=? AND item_ref=? AND live=1`, collectionID, pickedRef).Scan(&got); err != nil {
+			t.Fatal(err)
+		}
+		if got != key {
+			t.Fatalf("pick %s has rating key %d, want %d", pickedRef, got, key)
+		}
+	}
+	assertPick(string(ref), oldKey)
+	assertPick(partKey.String(), partKey)
+
+	if err := s.DeleteItems(ctx, plugin, decl.Key, []string{item.ID}); err != nil {
+		t.Fatal(err)
+	}
+	newKey := publish()
+	if newKey == oldKey {
+		t.Fatalf("reinserted item reused rating key %d", oldKey)
+	}
+	assertPick(string(ref), newKey)
+	assertPick(partKey.String(), partKey)
+}

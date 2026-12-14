@@ -68,7 +68,7 @@ func (s *Service) skipBrowse(ctx context.Context, q BrowseQuery, n, planLimit in
 	if (tally.totalExact && tally.total == 0) || tally.knownEmpty {
 		return "", 0, true, nil
 	}
-	if q.CollectionID > 0 && col != "released" && col != "updated_at" {
+	if q.CollectionID > 0 && col != "released" && col != "updated_at" && col != "rating_key" {
 		next, skipped, indexed, err := s.skipRankedCollection(ctx, q, col, kind, desc, parsed, n, tally, nil)
 		if indexed || err != nil {
 			return next, skipped, indexed, err
@@ -94,7 +94,7 @@ func (s *Service) skipBrowse(ctx context.Context, q BrowseQuery, n, planLimit in
 	// When there is no stored histogram for these predicates, count
 	// admission within the rank ranges. For a small indexed candidate
 	// set it is cheaper to seek directly in that set.
-	if q.CollectionID > 0 && col != "updated_at" && (plan.collectionDriver == nil || plan.collectionDriver.estCount > 2*planLimit) {
+	if q.CollectionID > 0 && col != "updated_at" && col != "rating_key" && (plan.collectionDriver == nil || plan.collectionDriver.estCount > 2*planLimit) {
 		next, skipped, indexed, err := s.skipRankedCollection(ctx, q, col, kind, desc, parsed, n, tally, &plan)
 		if indexed || err != nil {
 			return next, skipped, indexed, err
@@ -123,11 +123,15 @@ func (s *Service) skipBrowse(ctx context.Context, q BrowseQuery, n, planLimit in
 	}
 	querySQL := browseBoundarySQL(col, desc, pageWhere)
 	queryArgs := append(append([]any(nil), pageArgs...), n-1)
-	if q.CollectionID > 0 {
+	if q.CollectionID > 0 || col == "seq" {
 		// A cold numeric offset is relative to the filtered order. Use the
 		// same indexed scope as Browse and read just its two boundary keys.
 		isPG := store.DialectOf(s.db) == store.Postgres
-		querySQL, queryArgs = plan.pageSQLAndArgs(isPG, "r.item_ref,r."+col, pageWhere, pageArgs, browseOrderBy(col, desc), 2, n-1)
+		cols := "i.item_ref,i." + col
+		if q.CollectionID > 0 {
+			cols = "r.item_ref,r." + col
+		}
+		querySQL, queryArgs = plan.pageSQLAndArgs(isPG, cols, pageWhere, pageArgs, browseOrderBy(col, desc), 2, n-1)
 	}
 	rows, err := s.catalogueReader(ctx).QueryContext(ctx, querySQL, queryArgs...)
 	if err != nil {
@@ -146,10 +150,15 @@ func (s *Service) skipBrowse(ctx context.Context, q BrowseQuery, n, planLimit in
 		}
 		var total int
 		countSQL := "SELECT COUNT(*) FROM plugin_items i WHERE " + pageWhere
-		if q.CollectionID > 0 {
+		if q.CollectionID > 0 && col != "rating_key" {
 			// A policy-filtered EOF has no cheap count. The collection
 			// caller treats the returned position as an unknown total.
 			return "", 0, true, nil
+		}
+		if col == "rating_key" {
+			where, scopeArgs := collectionPredicate(q.CollectionID, q.LibraryID)
+			countSQL = "SELECT COUNT(*) FROM " + collectionIndexSource(store.DialectOf(s.db) == store.Postgres, "") + " WHERE " + where + " AND " + pageWhere
+			pageArgs = append(scopeArgs, pageArgs...)
 		}
 		err := s.catalogueReader(ctx).QueryRowContext(ctx, countSQL, pageArgs...).Scan(&total)
 		return "", total, err == nil, err

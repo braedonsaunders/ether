@@ -37,10 +37,36 @@ func compareBrowseSortRows(a, b browseSortRow, specs []core.SortSpec) int {
 }
 
 func browseKeyOrder(alias string, q core.BrowseQuery) string {
+	if q.Sort == core.SortKey {
+		return ""
+	}
 	if q.Sort == core.SortReleased && !q.Desc {
 		return ", " + alias + ".key DESC"
 	}
 	return ", " + alias + ".key ASC"
+}
+
+// ratingKeyPageHint keeps SQLite on the rowid order for the page read.
+func (c *Catalog) ratingKeyPageHint() string {
+	if store.DialectOf(c.db) == store.SQLite {
+		return " NOT INDEXED"
+	}
+	return ""
+}
+
+// ratingKeyPageSQL visits only keys before OFFSET and hydrates the selected page.
+func (c *Catalog) ratingKeyPageSQL(alias, from, where string, desc bool) string {
+	dir := " ASC"
+	if desc {
+		dir = " DESC"
+	}
+	key := alias + ".key"
+	if store.DialectOf(c.db) == store.Postgres {
+		where += " AND CAST(" + key + " AS NUMERIC)>0"
+	}
+	return "SELECT " + prefixedCols("result") + " FROM (SELECT " + key + " AS page_key FROM " + from +
+		" WHERE " + where + " ORDER BY " + key + dir + " LIMIT ? OFFSET ?) p" +
+		" JOIN catalog_titles result ON result.key=p.page_key ORDER BY p.page_key" + dir
 }
 
 // releasePage reads only a bounded prefix from each media type. Mixed browse

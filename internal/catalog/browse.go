@@ -71,9 +71,11 @@ func (c *Catalog) Browse(ctx context.Context, q core.BrowseQuery) (core.Page, er
 	if limit <= 0 {
 		limit = 50
 	}
-	if limit > 500 {
-		limit = 500
+	maxLimit := 500
+	if q.Sort == core.SortKey && q.ListRows == nil {
+		maxLimit = 10000
 	}
+	limit = min(limit, maxLimit)
 	offset := q.Offset
 	if offset < 0 {
 		offset = 0
@@ -219,7 +221,7 @@ func (c *Catalog) Browse(ctx context.Context, q core.BrowseQuery) (core.Page, er
 		c.kickBrowseMovieYears(ctx, items)
 		return core.Page{Items: items, Total: total, TotalExact: totalExact}, nil
 	}
-	if q.Sort != core.SortReleased && q.Filter.CollectionMembers != 0 {
+	if q.Sort != core.SortReleased && q.Sort != core.SortKey && q.Filter.CollectionMembers != 0 {
 		// A collection library reads its page straight from the semi-join:
 		// the cached page keys cannot promise to follow a rebuild, and the
 		// count always comes from the predicates above.
@@ -268,12 +270,15 @@ func (c *Catalog) Browse(ctx context.Context, q core.BrowseQuery) (core.Page, er
 	// studio-index-driven IN-list form.
 	pageWhere = c.studioProbe(ctx, pageWhere, q.Filter)
 	keysetHint := c.browseIndexHint(q.Filter)
+	ratingKeyOrder := q.Sort == core.SortKey && len(q.SecondarySorts) == 0
 	if q.Sort == core.SortKey && q.AfterKey > 0 {
-		pageWhere += " AND t.key>?"
+		op := ">"
+		if q.Desc {
+			op = "<"
+		}
+		pageWhere += " AND t.key" + op + "?"
 		pageArgs = append(append([]any{}, args...), q.AfterKey)
-		// Pin the seek: planner statistics must never turn a keyset page back
-		// into a sort of the type's whole browse set.
-		if q.Filter.Topic == "" && q.Filter.Type != "" && !ownedLibrarySource(q.Filter) && store.DialectOf(c.db) != store.Postgres {
+		if q.Filter.Topic == "" && q.Filter.Type != "" && !ownedLibrarySource(q.Filter) {
 			keysetHint = c.indexedBy(keysetIndex)
 		}
 	}
@@ -288,8 +293,22 @@ func (c *Catalog) Browse(ctx context.Context, q core.BrowseQuery) (core.Page, er
 	// movies released by now, so browseOrder's t.released_ts gives the same
 	// order from the (type, browsable, released_ts) index instead of a
 	// computed expression sorted over the whole library.
-	query := `SELECT ` + prefixedCols("t") + ` FROM catalog_titles t` + keysetHint + ` WHERE ` + pageWhere + ` ORDER BY ` + order + ", t.key ASC" + ` LIMIT ? OFFSET ?`
-	if !computedAdded && (ownedLibrarySource(q.Filter) || (q.Filter.LocalOnly && q.NoTotal && q.Filter.Type != "")) {
+	query := `SELECT ` + prefixedCols("t") + ` FROM catalog_titles t` + keysetHint + ` WHERE ` + pageWhere + ` ORDER BY ` + order + browseKeyOrder("t", q) + ` LIMIT ? OFFSET ?`
+	if ratingKeyOrder {
+		if keysetHint == "" {
+			keysetHint = c.ratingKeyPageHint()
+		}
+		if q.Filter.Type == "" && store.DialectOf(c.db) == store.Postgres {
+			// Walk the mixed root index in global key order. A correlated
+			// probe keeps browsable and other filters from pulling the page
+			// onto a type-first index that needs a sort across both types.
+			probe := "candidate.adult=0 AND candidate.type IN ('movie','show') AND EXISTS(SELECT 1 FROM catalog_titles t WHERE t.key=candidate.key AND " +
+				pageWhere + " LIMIT 1 OFFSET 0)"
+			query = c.ratingKeyPageSQL("candidate", "catalog_titles candidate", probe, q.Desc)
+		} else {
+			query = c.ratingKeyPageSQL("t", "catalog_titles t"+keysetHint, pageWhere, q.Desc)
+		}
+	} else if !computedAdded && (ownedLibrarySource(q.Filter) || (q.Filter.LocalOnly && q.NoTotal && q.Filter.Type != "")) {
 		hint := keysetHint
 		if store.DialectOf(c.db) != store.Postgres && !consolePositiveEvidence(q.Filter) && !consoleHasSparseCandidates(q.Filter) {
 			if len(q.Filter.Languages) == 1 && q.Filter.MinVotes > 0 {
@@ -352,7 +371,7 @@ func (c *Catalog) Browse(ctx context.Context, q core.BrowseQuery) (core.Page, er
 		if items, err = c.titlesInKeyOrder(ctx, keys); err != nil {
 			return core.Page{}, err
 		}
-	case q.Filter.LocalOnly && q.NoTotal && q.Filter.Type == "" && !q.SortLastViewed && !computedAdded && offset+limit <= mergedPageMax:
+	case q.Filter.LocalOnly && q.NoTotal && q.Filter.Type == "" && !q.SortLastViewed && !computedAdded && !ratingKeyOrder && offset+limit <= mergedPageMax:
 		keys, err := c.consoleMergedKeys(ctx, pageWhere, pageArgs, q, offset, limit)
 		if err != nil {
 			return core.Page{}, err
@@ -361,7 +380,7 @@ func (c *Catalog) Browse(ctx context.Context, q core.BrowseQuery) (core.Page, er
 		if err != nil {
 			return core.Page{}, err
 		}
-	case q.Filter.Type == "" && !q.SortLastViewed && !computedAdded && len(q.SecondarySorts) == 0 && q.Sort != core.SortTitle && offset+limit <= mergedPageMax:
+	case q.Filter.Type == "" && !q.SortLastViewed && !computedAdded && len(q.SecondarySorts) == 0 && q.Sort != core.SortTitle && !ratingKeyOrder && offset+limit <= mergedPageMax:
 		// Movies and series together: no index orders both types, so the
 		// sorted query reads every browsable title. Each type's page comes
 		// from its own index and the two merge.

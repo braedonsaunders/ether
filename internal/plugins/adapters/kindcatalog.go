@@ -3657,6 +3657,8 @@ func mapBrowseSort(sortBy core.SortOrder, desc bool) string {
 	switch sortBy {
 	case "", core.SortTitle:
 		col = "title"
+	case core.SortKey:
+		col = "key"
 	case core.SortUpdated:
 		col = "updated"
 	case core.SortAdded:

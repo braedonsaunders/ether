@@ -3424,7 +3424,7 @@ func (s *Service) sortTitles(ctx context.Context, items []core.Title, q frontend
 		}
 	}
 	switch q.Sort {
-	case core.SortTitle, core.SortAdded, core.SortYear, core.SortRating, core.SortPopularity, core.SortDuration, core.SortIndex, core.SortEpisodeSequence, core.SortReleased:
+	case core.SortKey, core.SortTitle, core.SortAdded, core.SortYear, core.SortRating, core.SortPopularity, core.SortDuration, core.SortIndex, core.SortEpisodeSequence, core.SortReleased:
 		frontend.SortBrowseTitles(items, q)
 	case core.SortPlayed, core.SortLastViewed, core.SortUpdated:
 		// Indexed readers order these listings.

@@ -58,6 +58,8 @@ func SortBrowseTitles(items []core.Title, q ItemQuery) {
 		}
 		cmp := 0
 		switch q.Sort {
+		case core.SortKey:
+			cmp = compare.Compare(a.Key, b.Key)
 		case core.SortTitle:
 			cmp = strings.Compare(core.EffectiveSortTitle(a.Title, a.SortTitle), core.EffectiveSortTitle(b.Title, b.SortTitle))
 		case core.SortAdded:
