@@ -123,7 +123,12 @@ func (c *Catalog) upcomingMovie(t *core.Title) bool {
 }
 
 func (c *Catalog) visibleTitle(t *core.Title) bool {
-	return t != nil && !t.Adult && (c.HasPlaybackPin(t.Key) || c.upcomingMovie(t) || (selectedEpisodeReleased(t, c.now()) && (!(c.config().ReleaseMode == config.ModeDigital) || c.homeVisible(t)))) && (t.Type != core.TypeSeason || listableSeason(t, c.now()))
+	return c.visibleLocalTitle(t) && (c.HasPlaybackPin(t.Key) || c.upcomingMovie(t) ||
+		(selectedEpisodeReleased(t, c.now()) && (c.config().ReleaseMode != config.ModeDigital || c.homeVisible(t))))
+}
+
+func (c *Catalog) visibleLocalTitle(t *core.Title) bool {
+	return t != nil && !t.Adult && (t.Type != core.TypeSeason || listableSeason(t, c.now()))
 }
 
 // CachedGet applies the same catalogue visibility gates as Get without a

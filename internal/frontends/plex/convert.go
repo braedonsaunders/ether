@@ -39,6 +39,7 @@ type renderOpts struct {
 	// searchIdentity gives the leading search results a chance to carry the
 	// canonical Plex GUID in the same response.
 	searchIdentity bool
+	localAdded     map[frontend.RatingKey]int64
 	// state holds the user's watch status for the rendered keys.
 	state        map[frontend.RatingKey]frontend.WatchStatus
 	spokenCounts map[frontend.RatingKey]spokenLeafCounts
@@ -300,6 +301,7 @@ func (s *Server) metadata(ctx context.Context, pr *Request, t *frontend.Title, o
 	if spokenAudioClass(t.MediaClass) {
 		o.spokenCounts = s.spokenAlbumCounts(ctx, pr, []frontend.Title{*t})
 	}
+	o.localAdded = s.localAddedTimes(ctx, []frontend.Title{*t})
 	s.metadataInto(ctx, pr, t, o, &m)
 	return m
 }
@@ -349,6 +351,9 @@ func (s *Server) metadataInto(ctx context.Context, pr *Request, t *frontend.Titl
 		if base, ok := s.kindSectionBaseForTitle(ctx, t); ok && base == plexBaseArtist {
 			stampMusicVideo(m, t)
 		}
+	}
+	if added, ok := o.localAdded[t.Key]; ok {
+		m.AddedAt = added
 	}
 	if t.SortTitle != "" && t.SortTitle != t.Title {
 		m.TitleSort = t.SortTitle
@@ -2093,6 +2098,7 @@ func (s *Server) renderTitles(ctx context.Context, pr *Request, ts []frontend.Ti
 	if len(ts) == 0 {
 		return nil
 	}
+	o.localAdded = s.localAddedTimes(ctx, ts)
 	if (o.media || !o.inSection) && (o.section == nil || o.section.ID == 0) {
 		// One membership read per candidate library for the page; each
 		// row's metadata reads the attribution from the request memo.

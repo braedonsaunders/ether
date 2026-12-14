@@ -381,6 +381,7 @@ export interface Library {
   createdAt: string;
   updatedAt: string;
   itemCount?: number;
+  fileCount?: number;
   containerCount?: number;
   storedItems?: number;
   pluginItems?: number;

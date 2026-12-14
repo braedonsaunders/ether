@@ -732,6 +732,7 @@ func (i *instance) libraryItems(w http.ResponseWriter, r *http.Request) {
 	if startsAtBucket {
 		r = r.WithContext(frontend.WithLibraryJumpRead(r.Context()))
 	}
+	r = r.WithContext(frontend.WithLibraryCardPage(r.Context()))
 	page, err := i.host.Experience.LibraryItems(r.Context(), v, requestDevice(r), id, q)
 	if startsAtBucket && errors.Is(err, frontend.ErrNotAvailable) {
 		// A bucket start is read from indexes or not at all.

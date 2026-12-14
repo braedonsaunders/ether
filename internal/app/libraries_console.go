@@ -171,6 +171,7 @@ type libraryDTO struct {
 	NoVisibleTitles   bool                        `json:"noVisibleTitles,omitempty"`
 	VisibilityPending bool                        `json:"visibilityPending,omitempty"`
 	ItemCount         *int                        `json:"itemCount,omitempty"`
+	FileCount         *int                        `json:"fileCount,omitempty"`
 	ContainerCount    *int                        `json:"containerCount,omitempty"`
 	StoredItems       *int                        `json:"storedItems,omitempty"`
 	PluginItems       *int                        `json:"pluginItems,omitempty"`
@@ -384,6 +385,22 @@ func (c *librariesConsole) decorateLocalized(ctx context.Context, lib core.Libra
 			}
 		}
 	case lib.Source == core.LibraryBuiltin || lib.Source == core.LibraryCatalog || lib.Source == core.LibraryCollection || lib.Source == core.LibraryLocalFolders:
+		scope := libraryScopeFilter(lib, core.Filter{})
+		if lib.Source == core.LibraryLocalFolders {
+			if local := c.app.localMediaService(); local != nil {
+				if count, err := local.LibraryFileCount(ctx, lib.ID); err == nil {
+					dto.FileCount = &count
+				}
+				if !emptyByPolicy && c.app.catalog != nil && len(scope.ExtraRules) == 0 &&
+					(scope.ExtraFallback == "" || scope.ExtraFallback == "show") &&
+					c.app.catalog.AllowsLocalTitleRanks(scope, core.CatalogViewerID(ctx)) {
+					if count, err := local.CountMatchedTitles(ctx, lib.ID, scope.Type); err == nil {
+						dto.setVisibleCount(count, false)
+						break
+					}
+				}
+			}
+		}
 		if emptyByPolicy {
 			dto.setVisibleCount(0, false)
 			break
@@ -394,7 +411,7 @@ func (c *librariesConsole) decorateLocalized(ctx context.Context, lib core.Libra
 		if c.app.catalog == nil {
 			break
 		}
-		if n, pending, err := c.app.catalog.ConsoleCount(ctx, libraryScopeFilter(lib, core.Filter{})); err != nil {
+		if n, pending, err := c.app.catalog.ConsoleCount(ctx, scope); err != nil {
 			if c.app.log != nil {
 				c.app.log.Warn("libraries: library could not be counted", "id", int64(lib.ID), "source", lib.Source, "err", err)
 			}

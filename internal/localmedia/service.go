@@ -637,6 +637,13 @@ func (s *Service) markScanFinished(ctx context.Context, rootID int64, dirRel str
 	return err
 }
 
+// LibraryFileCount adds the stored inventory of each root in the library.
+func (s *Service) LibraryFileCount(ctx context.Context, library core.LibraryID) (int, error) {
+	var count int
+	err := s.db.QueryRowContext(ctx, `SELECT COALESCE(SUM(file_count),0) FROM local_roots WHERE library_id=?`, library).Scan(&count)
+	return count, err
+}
+
 // refreshCounts recomputes a root's health counts from indexed reads. It
 // runs off the client path only (end of a scan, owner actions). Each
 // count walks the root's index entries, so the bulk apply paths must

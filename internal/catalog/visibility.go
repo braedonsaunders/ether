@@ -411,7 +411,11 @@ func (c *Catalog) PreviewVisibilityScoped(ctx context.Context, specs []core.Libr
 	if p.Visible < 0 {
 		p.Visible = 0
 	}
-	p.Items, err = c.queryTitles(ctx, `SELECT `+prefixedCols("t")+` FROM catalog_titles t WHERE `+base+` ORDER BY t.popularity DESC,t.key LIMIT 24`, args...)
+	read := c.queryTitles
+	if scopeFilter != nil && ownedLibrarySource(*scopeFilter) {
+		read = c.queryPagedTitles
+	}
+	p.Items, err = read(ctx, `SELECT `+prefixedCols("t")+` FROM catalog_titles t WHERE `+base+` ORDER BY t.popularity DESC,t.key LIMIT 24`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -420,7 +424,7 @@ func (c *Catalog) PreviewVisibilityScoped(ctx context.Context, specs []core.Libr
 	}
 	shownWhere, shownArgs := f.SQLHidden()
 	shownArgs = append(append([]any(nil), scopeArgs...), shownArgs...)
-	p.Shown, err = c.queryTitles(ctx, `SELECT `+prefixedCols("t")+` FROM catalog_titles t WHERE `+scope+` AND NOT (`+shownWhere+`) ORDER BY t.popularity DESC,t.key LIMIT 24`, shownArgs...)
+	p.Shown, err = read(ctx, `SELECT `+prefixedCols("t")+` FROM catalog_titles t WHERE `+scope+` AND NOT (`+shownWhere+`) ORDER BY t.popularity DESC,t.key LIMIT 24`, shownArgs...)
 	if err != nil {
 		return nil, err
 	}

@@ -874,6 +874,11 @@ export function LibrarySettings({ library, onSaved }: { library: Library; onSave
               {hierarchy ?? tn(library.itemCount, "{count} title", "{count} titles")}
             </p>
           ) : null}
+          {library.source === "local-folders" && library.fileCount !== undefined ? (
+            <p className="mt-1 text-xs text-fg-muted">
+              {tn(library.fileCount, "{count} file", "{count} files")}
+            </p>
+          ) : null}
           {!hierarchy &&
           library.source === "plugin" &&
           typeof (library.storedItems ?? library.itemCount) === "number" &&

@@ -68,6 +68,8 @@ type secondaryRow struct {
 	group int
 }
 
+func compareSecondaryRows(a, b secondaryRow) int { return strings.Compare(a.key, b.key) }
+
 func secondaryGroupRows(ctx context.Context, g secondaryGroup, idx int, prefix string) ([]secondaryRow, error) {
 	pick, args := g.scope.pick(prefix, 0, personalRankSpan)
 	rows, err := g.scope.tx.QueryContext(ctx, pick, args...)
@@ -149,7 +151,7 @@ func secondaryLeaf(ctx context.Context, groups []secondaryGroup, n secondaryNode
 		}
 		out = append(out, rows...)
 	}
-	slices.SortFunc(out, func(a, b secondaryRow) int { return strings.Compare(a.key, b.key) })
+	slices.SortFunc(out, compareSecondaryRows)
 	return out, nil
 }
 
@@ -366,7 +368,6 @@ func (s *Service) BrowseMixedTitleKeys(ctx context.Context, library core.Library
 	defer func() { _ = tx.Rollback() }()
 	q.Secondary = PersonalSecondarySort(core.SortTitle, q.Desc)
 	var groups []secondaryGroup
-	var root secondaryNode
 	for kind, include := range []bool{q.Folders, q.Videos, false, movies, shows} {
 		if !include {
 			continue
@@ -382,16 +383,28 @@ func (s *Service) BrowseMixedTitleKeys(ctx context.Context, library core.Library
 			}
 			scope.group = []any{int64(library), name, kind, 1, 2}
 		}
-		nodes, err := scope.buckets(ctx, "~")
-		if err != nil {
-			return nil, 0, err
-		}
-		if len(nodes) > 0 && nodes[0].size > 0 {
-			groups = append(groups, secondaryGroup{scope: scope, kind: kind})
-			root.groups = append(root.groups, nodes[0])
-		}
+		groups = append(groups, secondaryGroup{scope: scope, kind: kind})
 	}
-	rows, total, err := secondaryWindow(ctx, groups, root, q, limit, offset)
+	var rows []secondaryRow
+	var total int
+	if q.Watched == nil && q.Favorite == nil && q.After == 0 && q.StartAt == 0 && q.AdjacentTo == 0 && offset <= personalRankSpan-limit {
+		rows, total, err = secondaryHead(ctx, groups, offset, limit)
+	} else {
+		var root secondaryNode
+		nonempty := groups[:0]
+		for _, g := range groups {
+			nodes, err := g.scope.buckets(ctx, "~")
+			if err != nil {
+				return nil, 0, err
+			}
+			if len(nodes) > 0 && nodes[0].size > 0 {
+				nonempty = append(nonempty, g)
+				root.groups = append(root.groups, nodes[0])
+			}
+		}
+		groups = nonempty
+		rows, total, err = secondaryWindow(ctx, groups, root, q, limit, offset)
+	}
 	if err != nil {
 		return nil, 0, err
 	}
@@ -400,4 +413,38 @@ func (s *Service) BrowseMixedTitleKeys(ctx context.Context, library core.Library
 		keys = append(keys, ratingFromSecondary(groups[r.group].kind, r.id))
 	}
 	return keys, total, nil
+}
+
+// An entry beyond offset+limit in its own kind cannot be in the merged
+// window. Read just these index heads and the exact root counts in the same
+// transaction, without walking bucket levels or fetching whole leaves.
+func secondaryHead(ctx context.Context, groups []secondaryGroup, offset, limit int) ([]secondaryRow, int, error) {
+	var head []secondaryRow
+	var total int
+	for i, g := range groups {
+		args := append(slices.Clone(g.scope.group), g.scope.group...)
+		rows, err := g.scope.tx.QueryContext(ctx, `SELECT entry_id,sort_key,
+			(SELECT total FROM local_personal_rank_counts WHERE `+personalRankWhere+` AND prefix='')
+			FROM local_personal_rank_rows WHERE `+personalRankWhere+` ORDER BY sort_key LIMIT ?`, append(args, offset+limit)...)
+		if err != nil {
+			return nil, 0, err
+		}
+		var count int
+		for rows.Next() {
+			r := secondaryRow{group: i}
+			if err := rows.Scan(&r.id, &r.key, &count); err != nil {
+				_ = rows.Close()
+				return nil, 0, err
+			}
+			head = append(head, r)
+		}
+		err = rows.Err()
+		_ = rows.Close()
+		if err != nil {
+			return nil, 0, err
+		}
+		total += count
+	}
+	slices.SortFunc(head, compareSecondaryRows)
+	return head[min(offset, len(head)):min(offset+limit, len(head))], total, nil
 }

@@ -208,6 +208,7 @@ func (s *Server) openableTitles(ctx context.Context, u *frontend.User, ts []fron
 }
 
 func (s *Server) openableTitlesWith(ctx context.Context, vis frontend.Visibility, u *frontend.User, ts []frontend.Title, pinned bool) []frontend.Title {
+	_, local := localLibraryScope(ctx)
 	ctx = s.withRatingBatch(ctx, u, ts)
 	// Plugin and personal items are authorized by the Experience when projected;
 	// the catalogue openability and built-in visibility checks do not know them,
@@ -241,7 +242,7 @@ func (s *Server) openableTitlesWith(ctx context.Context, vis frontend.Visibility
 		out := make([]frontend.Title, 0, len(ts))
 		for _, t := range ts {
 			_, admitted := shelfMember(ctx, t.Key)
-			if (admitted || s.admittedTitle(&t)) && vis.Playable(ctx, u, &t) {
+			if (local || admitted || s.admittedTitle(&t)) && vis.Playable(ctx, u, &t) {
 				out = append(out, t)
 			}
 		}
@@ -250,7 +251,7 @@ func (s *Server) openableTitlesWith(ctx context.Context, vis frontend.Visibility
 	catOK := make(map[frontend.RatingKey]bool, len(ts))
 	for _, t := range ts {
 		_, admitted := shelfMember(ctx, t.Key)
-		if (admitted || s.admittedTitle(&t)) && vis.Playable(ctx, u, &t) {
+		if (local || admitted || s.admittedTitle(&t)) && vis.Playable(ctx, u, &t) {
 			catOK[t.Key] = true
 		}
 	}
@@ -277,7 +278,7 @@ func (s *Server) visibleTitleWith(ctx context.Context, vis frontend.Visibility, 
 	if t == nil {
 		return false
 	}
-	if !s.admittedTitle(t) {
+	if _, local := localLibraryScope(ctx); !local && !s.admittedTitle(t) {
 		return false
 	}
 	if _, pinned := shelfMember(ctx, t.Key); pinned {
@@ -404,6 +405,19 @@ func (s *Server) withSeriesRows(ctx context.Context, u *frontend.User, ts []fron
 	}
 	if len(shows) == 0 {
 		return ctx
+	}
+	if _, local := localLibraryScope(ctx); local {
+		if reader, ok := s.catalog().(frontend.ShowParentResolver); ok {
+			parents, _ := reader.ResolveShowParents(ctx, shows)
+			merged := make(map[frontend.RatingKey]frontend.Title, len(have)+len(shows))
+			for k, t := range have {
+				merged[k] = t
+			}
+			for _, k := range shows {
+				merged[k] = parents[k]
+			}
+			return context.WithValue(ctx, seriesRowsKey{}, merged)
+		}
 	}
 	if rows, ok := s.catalog().(frontend.VisibilityRowsCatalog); ok {
 		parents, err := rows.CachedVisibilityRows(ctx, shows, s.visibilityCtx(ctx).TitleFacts(u))

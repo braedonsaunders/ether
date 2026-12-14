@@ -142,6 +142,7 @@ type Filter struct {
 	CatalogCandidates   bool         `json:"-"`
 	ManualLibraryID     LibraryID    `json:"-"`
 	LibraryScopeID      LibraryID    `json:"-"` // requested library for console continuations
+	LocalFileAdded      bool         `json:"-"` // order local roots by the first file added to the library
 	EpisodeShowKey      RatingKey    `json:"-"` // Indexed episode listing scoped to a series
 	EpisodeSeasonKey    RatingKey    `json:"-"` // Canonical season within EpisodeShowKey
 	CatalogViewerID     int64        `json:"-"`
@@ -290,7 +291,7 @@ type Filter struct {
 // q's sort order: one media type and one sort over a stored column (or the
 // key order). Other queries ignore AfterKey.
 func BrowseSeekable(q BrowseQuery) bool {
-	if q.CursorPage || q.SortLastViewed || len(q.SecondarySorts) > 0 || (q.Filter.Type != TypeMovie && q.Filter.Type != TypeShow) {
+	if q.CursorPage || q.SortLastViewed || q.Filter.LocalFileAdded || len(q.SecondarySorts) > 0 || (q.Filter.Type != TypeMovie && q.Filter.Type != TypeShow) {
 		return false
 	}
 	switch q.Sort {

@@ -114,7 +114,7 @@ func (s *Server) sectionMusicVideoHub(ctx context.Context, pr *Request, sec Sect
 		s.log.Debug("section music videos", "section", sec.ID, "err", err)
 		return model.Hub{}
 	}
-	items := musicVideosOnly(s.renderKindSectionItems(ctx, pr, sec, plexTypeClip, "all", nil, page.Items), page.Total)
+	items := musicVideosOnly(s.renderKindSectionItems(ctx, pr, sec, plexTypeClip, "all", nil, page.Items, false), page.Total)
 	if len(items.Items) == 0 {
 		return model.Hub{}
 	}

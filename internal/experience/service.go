@@ -2817,6 +2817,50 @@ func (s *Service) UserData(ctx context.Context, viewer *core.Viewer, keys []core
 	if err != nil {
 		return nil, err
 	}
+	facts, batched := s.d.State.(pageUserData)
+	if batched && frontend.RankedLibraryCards(ctx, v.ID, keys) {
+		return s.rankedLibraryCardUserData(ctx, v, facts, keys)
+	}
+	allowed, err := s.userDataAllowedKeys(ctx, v, keys)
+	if err != nil {
+		return nil, err
+	}
+	if batched {
+		data, err := facts.PageUserData(ctx, v.ID, allowed)
+		if err != nil {
+			return nil, err
+		}
+		for _, key := range allowed {
+			status := data[key]
+			status.Key = key
+			data[key] = status
+		}
+		return data, nil
+	}
+	data, err := s.d.State.GetMany(ctx, v.ID, allowed)
+	if err != nil {
+		return nil, err
+	}
+	filtered := make(map[core.RatingKey]core.WatchStatus, len(allowed))
+	for _, key := range allowed {
+		status := data[key]
+		status.Key = key
+		filtered[key] = status
+	}
+	data = filtered
+	if err := s.fillFavorites(ctx, v, allowed, data); err != nil {
+		return nil, err
+	}
+	if err := s.fillNotInterested(ctx, v, allowed, data); err != nil {
+		return nil, err
+	}
+	if err := s.fillWatchlist(ctx, v, allowed, data); err != nil {
+		return nil, err
+	}
+	return data, nil
+}
+
+func (s *Service) userDataAllowedKeys(ctx context.Context, v *core.User, keys []core.RatingKey) ([]core.RatingKey, error) {
 	allowed := make([]core.RatingKey, 0, len(keys))
 	var pluginKeys, personalKeys, tmdbKeys []core.RatingKey
 	// A list may already have authorized these same keys in this request.
@@ -2916,39 +2960,37 @@ func (s *Service) UserData(ctx context.Context, viewer *core.Viewer, keys []core
 			allowed = append(allowed, key)
 		}
 	}
-	if facts, ok := s.d.State.(pageUserData); ok {
-		data, err := facts.PageUserData(ctx, v.ID, allowed)
-		if err != nil {
-			return nil, err
-		}
-		for _, key := range allowed {
-			status := data[key]
-			status.Key = key
-			data[key] = status
-		}
-		return data, nil
+	return allowed, nil
+}
+
+// The rank already admitted the page to this local library. For card watch
+// fields, only nonempty state needs the usual unscoped decision: an empty
+// state renders identically whether it was absent or filtered out.
+func (s *Service) rankedLibraryCardUserData(ctx context.Context, v *core.User, facts pageUserData, keys []core.RatingKey) (map[core.RatingKey]core.WatchStatus, error) {
+	data, err := facts.PageUserData(ctx, v.ID, keys)
+	if err != nil {
+		return nil, err
 	}
-	data, err := s.d.State.GetMany(ctx, v.ID, allowed)
+	var nonempty []core.RatingKey
+	for _, key := range keys {
+		status := data[key]
+		status.Key = 0
+		if status != (core.WatchStatus{}) {
+			nonempty = append(nonempty, key)
+		}
+	}
+	if len(nonempty) == 0 {
+		return nil, nil
+	}
+	allowed, err := s.userDataAllowedKeys(ctx, v, nonempty)
 	if err != nil {
 		return nil, err
 	}
 	filtered := make(map[core.RatingKey]core.WatchStatus, len(allowed))
 	for _, key := range allowed {
-		status := data[key]
-		status.Key = key
-		filtered[key] = status
+		filtered[key] = data[key]
 	}
-	data = filtered
-	if err := s.fillFavorites(ctx, v, allowed, data); err != nil {
-		return nil, err
-	}
-	if err := s.fillNotInterested(ctx, v, allowed, data); err != nil {
-		return nil, err
-	}
-	if err := s.fillWatchlist(ctx, v, allowed, data); err != nil {
-		return nil, err
-	}
-	return data, nil
+	return filtered, nil
 }
 
 func (s *Service) logPluginEnrichError(field string, key core.RatingKey, err error) {

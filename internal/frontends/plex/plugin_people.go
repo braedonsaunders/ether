@@ -85,7 +85,7 @@ func (s *Server) searchPluginTitles(ctx context.Context, pr *Request, query stri
 				continue
 			}
 			if t.SearchScore <= 0 {
-				t.SearchScore = fallbackPluginSearchScore(t.Title, query)
+				t.SearchScore = fallbackTitleSearchScore(t.Title, query)
 			}
 			if idx, dup := seen[t.Key]; dup {
 				if t.SearchScore > out[idx].SearchScore {
@@ -106,7 +106,7 @@ func (s *Server) searchPluginTitles(ctx context.Context, pr *Request, query stri
 	return out
 }
 
-func fallbackPluginSearchScore(title, query string) float64 {
+func fallbackTitleSearchScore(title, query string) float64 {
 	qFold := searchFoldName(query)
 	tFold := searchFoldName(title)
 	switch {

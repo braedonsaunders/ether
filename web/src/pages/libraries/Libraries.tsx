@@ -266,10 +266,21 @@ function LibrariesList() {
                       typeof (lib.storedItems ?? lib.itemCount) === "number"
                         ? ` · ${formatCatalogueHierarchy(lib) ?? formatItemStorageSummary(lib)}`
                         : typeof lib.itemCount === "number"
-                          ? ` · ${tn(lib.itemCount, "{count} item", "{count} items", {
-                              count: formatNumber(lib.itemCount, 0),
-                            })}`
+                          ? ` · ${
+                              lib.source === "local-folders"
+                                ? tn(lib.itemCount, "{count} title", "{count} titles", {
+                                    count: formatNumber(lib.itemCount, 0),
+                                  })
+                                : tn(lib.itemCount, "{count} item", "{count} items", {
+                                    count: formatNumber(lib.itemCount, 0),
+                                  })
+                            }`
                           : ""}
+                      {lib.source === "local-folders" && typeof lib.fileCount === "number"
+                        ? ` · ${tn(lib.fileCount, "{count} file", "{count} files", {
+                            count: formatNumber(lib.fileCount, 0),
+                          })}`
+                        : ""}
                     </p>
                   </div>
                   {lib.source === "builtin" && catalogHealth ? (

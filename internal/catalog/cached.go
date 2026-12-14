@@ -536,7 +536,11 @@ func (c *Catalog) putSnapshotLocked(key core.RatingKey, gen uint64, minute int64
 // CachedGetMany applies CachedGet's visibility gates to bounded local reads.
 // Missing or hidden titles are omitted. It never refreshes or admits fallbacks.
 func (c *Catalog) CachedGetMany(ctx context.Context, keys []core.RatingKey) (map[core.RatingKey]core.Title, error) {
-	out, err := c.cachedGetMany(ctx, keys, true)
+	return c.cachedProjectedTitles(ctx, keys, c.cachedListVisible)
+}
+
+func (c *Catalog) cachedProjectedTitles(ctx context.Context, keys []core.RatingKey, visible func(*core.Title) bool) (map[core.RatingKey]core.Title, error) {
+	out, err := c.cachedGetMany(ctx, keys, true, visible)
 	if err != nil {
 		return nil, err
 	}
@@ -548,7 +552,7 @@ func (c *Catalog) CachedGetMany(ctx context.Context, keys []core.RatingKey) (map
 		return nil, err
 	}
 	for _, item := range items {
-		if c.cachedListVisible(&item) {
+		if visible(&item) {
 			out[item.Key] = item
 		} else {
 			delete(out, item.Key)
@@ -560,7 +564,7 @@ func (c *Catalog) CachedGetMany(ctx context.Context, keys []core.RatingKey) (map
 // cachedGetMany reads local titles. reuse serves the minute snapshot, which a
 // foreign credit write does not invalidate. People credit proofs pass reuse
 // false so they hydrate the current credit rows and leave that snapshot alone.
-func (c *Catalog) cachedGetMany(ctx context.Context, keys []core.RatingKey, reuse bool) (map[core.RatingKey]core.Title, error) {
+func (c *Catalog) cachedGetMany(ctx context.Context, keys []core.RatingKey, reuse bool, visible func(*core.Title) bool) (map[core.RatingKey]core.Title, error) {
 	out := make(map[core.RatingKey]core.Title, len(keys))
 	projected := reuse && c.canProjectAlternateOrders()
 	gen := c.writeGen.Load()
@@ -569,7 +573,7 @@ func (c *Catalog) cachedGetMany(ctx context.Context, keys []core.RatingKey, reus
 	for _, key := range keys {
 		if reuse {
 			if title, ok := c.snapshotTitle(ctx, key, gen, minute); ok {
-				if c.cachedListVisible(&title) || projected && (title.Type == core.TypeEpisode || title.Type == core.TypeSeason) {
+				if visible(&title) || projected && (title.Type == core.TypeEpisode || title.Type == core.TypeSeason) {
 					out[key] = title
 				}
 				continue
@@ -612,17 +616,17 @@ func (c *Catalog) cachedGetMany(ctx context.Context, keys []core.RatingKey, reus
 		if err := c.hydrateSlice(ctx, items); err != nil {
 			return nil, err
 		}
-		visible := make([]storedTitle, 0, len(items))
+		admitted := make([]storedTitle, 0, len(items))
 		for i := range items {
-			if c.cachedListVisible(&items[i]) || projected && (items[i].Type == core.TypeEpisode || items[i].Type == core.TypeSeason) {
+			if visible(&items[i]) || projected && (items[i].Type == core.TypeEpisode || items[i].Type == core.TypeSeason) {
 				out[items[i].Key] = items[i]
 				st := *stored[i]
 				st.t = items[i]
-				visible = append(visible, st)
+				admitted = append(admitted, st)
 			}
 		}
 		if reuse {
-			c.rememberStoredSnapshot(ctx, gen, minute, visible)
+			c.rememberStoredSnapshot(ctx, gen, minute, admitted)
 		}
 	}
 	return out, nil
@@ -632,6 +636,9 @@ func (c *Catalog) cachedGetMany(ctx context.Context, keys []core.RatingKey, reus
 // stale, missing, or non-show keys. Individual Get failures are omitted, as
 // inherited visibility treats them as inaccessible.
 func (c *Catalog) ResolveShowParents(ctx context.Context, keys []core.RatingKey) (map[core.RatingKey]core.Title, error) {
+	if scope, ok := core.LibraryVisibilityScope(ctx); ok && localLibrarySource(scope) != "" {
+		return c.LocalLibraryTitles(ctx, core.Filter{Type: core.TypeShow, CatalogueSources: scope.CatalogueSources}, keys)
+	}
 	out := make(map[core.RatingKey]core.Title, len(keys))
 	if len(keys) == 0 {
 		return out, nil

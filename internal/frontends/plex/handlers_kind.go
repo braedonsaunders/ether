@@ -19,6 +19,8 @@ import (
 func (s *Server) sectionKindList(w http.ResponseWriter, r *http.Request, sec Section, sub string) {
 	ctx := r.Context()
 	pr := FromContext(ctx)
+	ctx = s.withSectionVisibilityScope(ctx, sec, pr.User)
+	localScope, local := localLibraryScope(ctx)
 	q := r.URL.Query()
 	_, allTitle := sectionTypeTitle(sec)
 	mc := s.sectionContainer(sec)
@@ -62,6 +64,14 @@ func (s *Server) sectionKindList(w http.ResponseWriter, r *http.Request, sec Sec
 			Filter: frontend.Filter{Query: trimmed},
 		}
 		searchType := sec.Type
+		if local {
+			iq.Filter.SaferPlexRating = s.plexMetaOn()
+			if tp := typeFromParam(q.Get("type")); sec.Mixed && (tp == frontend.TypeMovie || tp == frontend.TypeShow) {
+				iq.Types = []frontend.MediaType{tp}
+				searchType = tp
+				mc.ViewGroup = string(tp)
+			}
+		}
 		if sec.PluginID != "" && pluginSectionRequestedType(sec, sub, q.Get("type")) == plexTypeClip {
 			iq.Types = []frontend.MediaType{plexTypeClip}
 			iq.Recursive = true
@@ -81,7 +91,7 @@ func (s *Server) sectionKindList(w http.ResponseWriter, r *http.Request, sec Sec
 		if limit > 0 && total > limit {
 			total = limit
 		}
-		mc.Metadata = s.renderKindSectionItems(ctx, pr, sec, searchType, sub, q, items)
+		mc.Metadata = s.renderKindSectionItems(ctx, pr, sec, searchType, sub, q, items, local)
 		mc.Size = len(mc.Metadata)
 		mc.SetPage(offset, total)
 		s.write(w, r, mc)
@@ -174,6 +184,9 @@ func (s *Server) sectionKindList(w http.ResponseWriter, r *http.Request, sec Sec
 			for _, li := range latest {
 				allItems = append(allItems, li.Title)
 			}
+			if local {
+				allItems = s.openableTitlesWith(ctx, s.sectionVisibility(ctx, sec), pr.User, allItems, true)
+			}
 			total := len(allItems)
 			start := min(max(offset, 0), total)
 			end := total
@@ -183,7 +196,7 @@ func (s *Server) sectionKindList(w http.ResponseWriter, r *http.Request, sec Sec
 				end = min(start+size, total)
 			}
 			mc.Title2 = "Recently Added"
-			mc.Metadata = s.renderKindSectionItems(ctx, pr, sec, sec.Type, sub, q, allItems[start:end])
+			mc.Metadata = s.renderKindSectionItems(ctx, pr, sec, sec.Type, sub, q, allItems[start:end], local)
 			mc.Size = len(mc.Metadata)
 			mc.SetPage(offset, total)
 			s.write(w, r, mc)
@@ -273,6 +286,9 @@ func (s *Server) sectionKindList(w http.ResponseWriter, r *http.Request, sec Sec
 	}
 
 	query, offset, size := s.browseItemQuery(pr, br)
+	if local {
+		query.Filter.Group = scopeResolutionGroup(query.Filter.Group, localScope.CatalogueSources)
+	}
 	if v := strings.TrimSpace(q.Get("query")); v != "" {
 		query.Filter.Query = v
 	}
@@ -303,6 +319,7 @@ func (s *Server) sectionKindList(w http.ResponseWriter, r *http.Request, sec Sec
 		query.Recursive = true
 		query.Types = []frontend.MediaType{t}
 	}
+	query.Filter.LocalFileAdded = local && !query.Recursive && query.Sort == frontend.SortAdded
 
 	page, err := s.exp().LibraryItems(ctx, pr.User, plexDevice(pr), sec.IDString(), query)
 	if err != nil {
@@ -317,8 +334,11 @@ func (s *Server) sectionKindList(w http.ResponseWriter, r *http.Request, sec Sec
 	if br.limit > 0 && total > br.limit {
 		total = br.limit
 	}
-	mc.Metadata = s.renderKindSectionItems(ctx, pr, sec, t, sub, q, items)
-	if !isPlugin && len(mc.Metadata) < len(items) && offset+len(items) >= total {
+	// The local root page has already applied membership, viewer policy and
+	// Step Aside in LibraryItems. Render exactly that slice and its total.
+	checked := local && !query.Recursive
+	mc.Metadata = s.renderKindSectionItems(ctx, pr, sec, t, sub, q, items, checked)
+	if !checked && !isPlugin && len(mc.Metadata) < len(items) && offset+len(items) >= total {
 		total = max(offset+len(mc.Metadata), 0)
 	}
 	mc.Size = len(mc.Metadata)
@@ -495,7 +515,7 @@ func sanitizePluginSectionQuery(sec Section, q url.Values, iq frontend.ItemQuery
 	return out
 }
 
-func (s *Server) renderKindSectionItems(ctx context.Context, pr *Request, sec Section, t frontend.MediaType, sub string, q url.Values, items []frontend.Title) []model.Metadata {
+func (s *Server) renderKindSectionItems(ctx context.Context, pr *Request, sec Section, t frontend.MediaType, sub string, q url.Values, items []frontend.Title, membershipChecked bool) []model.Metadata {
 	if sec.PluginID != "" {
 		rendered := s.renderTitles(ctx, pr, items, renderOpts{media: true, inSection: true, storedOnly: true})
 		byKey := make(map[string]*frontend.Title, len(items))
@@ -511,6 +531,7 @@ func (s *Server) renderKindSectionItems(ctx context.Context, pr *Request, sec Se
 	sqlAvailability, _ := s.catalog().(frontend.SQLAvailabilityCatalog)
 	vis := s.sectionVisibility(ctx, sec)
 	rendered := s.renderTitles(ctx, pr, items, renderOpts{
+		membershipChecked: membershipChecked,
 		media:             true,
 		inSection:         true,
 		guids:             q.Get("includeGuids") == "1",

@@ -373,10 +373,13 @@ func (s *Service) localPersonalLibraryItems(ctx context.Context, v *core.User, d
 	if lib.Source != core.LibraryLocalFolders || shouldSkipLocalPersonalMerge(ctx) || isCrossLibraryBrowse(ctx) {
 		return core.Page{}, false, nil
 	}
-	if q.CollectionKey != 0 || q.CatalogueOnly || wantsCataloguePerson(q.Filter) {
+	if q.CollectionKey != 0 || wantsCataloguePerson(q.Filter) {
 		return core.Page{}, false, nil
 	}
 	if strings.EqualFold(q.Level, "folder") || strings.EqualFold(q.Level, "video") {
+		if q.CatalogueOnly {
+			return core.Page{}, false, nil
+		}
 		page, err := s.pageAndFilterPersonal(ctx, v, lib, 0, q)
 		return page, true, err
 	}
@@ -389,24 +392,26 @@ func (s *Service) localPersonalLibraryItems(ctx context.Context, v *core.User, d
 			}
 			return core.Page{Items: []core.Title{}, Total: 0, TotalExact: true}, true, nil
 		}
-		if wantsPersonal && !wantsCatUnserved {
+		if wantsPersonal && !wantsCatUnserved && !q.CatalogueOnly {
 			page, err := s.pageAndFilterPersonal(ctx, v, lib, 0, q)
 			return page, true, err
 		}
 	}
-	includePersonalInMixed := q.MediaBrowserTypes && ((len(q.Types) == 0 && len(q.UnservedTypes) == 0) || wantsPersonal)
-	if !includePersonalInMixed {
-		return core.Page{}, false, nil
-	}
+	includePersonalInMixed := !q.CatalogueOnly && q.MediaBrowserTypes && ((len(q.Types) == 0 && len(q.UnservedTypes) == 0) || wantsPersonal)
 	if s.d.LocalPersonal == nil {
 		return core.Page{}, false, nil
 	}
 	if indexed, ok := s.d.LocalPersonal.(interface {
 		BrowseMixedTitleRank(context.Context, *core.User, core.Library, frontend.ItemQuery) (core.Page, bool, error)
 	}); ok {
-		if page, handled, err := indexed.BrowseMixedTitleRank(ctx, v, lib, q); handled || err != nil {
+		ranked := q
+		ranked.CatalogueOnly = !includePersonalInMixed
+		if page, handled, err := indexed.BrowseMixedTitleRank(ctx, v, lib, ranked); handled || err != nil {
 			return page, handled, err
 		}
+	}
+	if !includePersonalInMixed {
+		return core.Page{}, false, nil
 	}
 	catQ := q
 	catQ.UnservedTypes = slices.DeleteFunc(slices.Clone(q.UnservedTypes), func(kind string) bool {

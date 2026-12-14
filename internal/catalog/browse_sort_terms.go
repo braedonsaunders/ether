@@ -146,6 +146,10 @@ func (c *Catalog) compileBrowseSort(ctx context.Context, q core.BrowseQuery, ali
 				value = "COALESCE(" + seasonDates(target, now).premiere + ",0)"
 			}
 		case core.SortAdded:
+			if libID, ok := parseLocalLibrarySource(localLibrarySource(q.Filter)); ok && q.Filter.LocalFileAdded && alias == "t" {
+				value = localRootAddedSQL(target, libID)
+				break
+			}
 			switch typ {
 			case core.TypeSeason:
 				value = "COALESCE(" + seasonDates(target, now).added + ",0)"

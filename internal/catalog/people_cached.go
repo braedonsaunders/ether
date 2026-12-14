@@ -39,7 +39,7 @@ func (c *Catalog) CachedCreditTitles(ctx context.Context, keys []core.RatingKey,
 	filter := c.visibilityFilter()
 	// Credit proofs must see a credit written by another process during this
 	// cache minute. The minute snapshot stays in place for ordinary reads.
-	titles, err := c.cachedGetMany(ctx, keys, false)
+	titles, err := c.cachedGetMany(ctx, keys, false, c.cachedListVisible)
 	if err != nil {
 		return nil, err
 	}

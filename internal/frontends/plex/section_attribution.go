@@ -113,9 +113,14 @@ func (s *Server) sectionsForTitles(ctx context.Context, ts []frontend.Title) map
 	}
 	a := s.sectionAttributor(ctx)
 	libs := a.resolver.Resolve(ctx, ts)
+	local := localSearchSections(ctx)
 	for i := range ts {
 		t := &ts[i]
 		if _, done := out[t.Key]; done {
+			continue
+		}
+		if sec, ok := local[t.Key]; ok {
+			out[t.Key] = sec
 			continue
 		}
 		if s.isExpKindKey(t.Key) && t.LibraryID != 0 {

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sync"
 
+	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -17,6 +18,26 @@ const (
 )
 
 var registerMixedPersonalOnce sync.Once
+
+// CountMatchedTitles reads the same root tallies that drive title-sorted
+// browsing. Each tally counts title keys, regardless of how many files match.
+func (s *Service) CountMatchedTitles(ctx context.Context, library core.LibraryID, typ core.MediaType) (int, error) {
+	lo, hi := mixedMovie, mixedShow
+	switch typ {
+	case core.TypeMovie:
+		hi = mixedMovie
+	case core.TypeShow:
+		lo = mixedShow
+	case "":
+	default:
+		return 0, nil
+	}
+	var total int
+	err := s.db.QueryRowContext(ctx, `SELECT COALESCE(SUM(total),0) FROM local_personal_rank_counts
+		WHERE library_id=? AND scope=? AND kind IN (?,?) AND coverage=1 AND ordering=2 AND prefix=''`,
+		library, mixedNameScope, lo, hi).Scan(&total)
+	return total, err
+}
 
 // RegisterMixedPersonalRanks is called by binaries that serve the catalogue
 // and local library together.

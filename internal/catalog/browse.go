@@ -3,6 +3,7 @@ package catalog
 import (
 	"cmp"
 	"context"
+	"database/sql"
 	"fmt"
 	"regexp"
 	"slices"
@@ -53,6 +54,14 @@ func (c *Catalog) Browse(ctx context.Context, q core.BrowseQuery) (core.Page, er
 		return c.BrowseStoredEpisodes(ctx, q)
 	case core.TypeSeason:
 		return c.BrowseStoredSeasons(ctx, q)
+	}
+	if q.Filter.LocalFileAdded && q.Sort == core.SortAdded && len(q.SortTerms) == 0 && !q.SortLastViewed {
+		if _, ok := parseLocalLibrarySource(localLibrarySource(q.Filter)); ok {
+			q.SortTerms = []core.BrowseSortTerm{{Sort: core.SortAdded, Desc: q.Desc}}
+			for _, secondary := range q.SecondarySorts {
+				q.SortTerms = append(q.SortTerms, core.BrowseSortTerm{Sort: secondary.Sort, Desc: secondary.Desc})
+			}
+		}
 	}
 	if !q.Filter.LocalOnly && q.Filter.Person > 0 {
 		c.ensurePersonCredits(ctx, q.Filter.Person)
@@ -168,6 +177,10 @@ func (c *Catalog) Browse(ctx context.Context, q core.BrowseQuery) (core.Page, er
 		}
 		if !totalExact {
 			total = offset + limit
+			if localLibrarySource(q.Filter) != "" {
+				// Let the next read pick up the background total.
+				pageCacheable = false
+			}
 		}
 	default:
 		if !cacheable {
@@ -194,7 +207,16 @@ func (c *Catalog) Browse(ctx context.Context, q core.BrowseQuery) (core.Page, er
 		return page, nil
 	}
 	if len(q.SortTerms) != 0 {
-		items, err := c.browseSortTermPage(ctx, q, "t", "catalog_titles t"+c.browseIndexHint(q.Filter), where, args, offset, limit)
+		var items []core.Title
+		if source := localAddedSortSource(q); source != "" {
+			pageWhere, pageArgs, whereErr := c.browseWhereTierWithMembership(q.Filter, false, browseAllTiers, cfg, nowTS, true)
+			if whereErr != nil {
+				return core.Page{}, whereErr
+			}
+			items, err = c.browseLocalAddedPage(ctx, source, q.SortTerms[0].Desc, pageWhere, pageArgs, offset, limit)
+		} else {
+			items, err = c.browseSortTermPage(ctx, q, "t", "catalog_titles t"+c.browseIndexHint(q.Filter), where, args, offset, limit)
+		}
 		if q.NoTotal && !totalExact {
 			total = offset + len(items)
 		}
@@ -791,6 +813,10 @@ const (
 )
 
 func (c *Catalog) browseWhereTier(f core.Filter, membershipOnly bool, tier browseTier, cfg config.Catalog, nowTS int64) (string, []any, error) {
+	return c.browseWhereTierWithMembership(f, membershipOnly, tier, cfg, nowTS, false)
+}
+
+func (c *Catalog) browseWhereTierWithMembership(f core.Filter, membershipOnly bool, tier browseTier, cfg config.Catalog, nowTS int64, joinedLocalMembership bool) (string, []any, error) {
 	f.MovieFilter, f.EpisodeFilter = nil, nil
 	// Positive metadata flags retain their source meaning; absence is unknown.
 	if f.Anime {
@@ -999,7 +1025,7 @@ func (c *Catalog) browseWhereTier(f core.Filter, membershipOnly bool, tier brows
 		conds = append(conds, "(t.manual_type='' OR t.manual_library=?)")
 		args = append(args, f.ManualLibraryID)
 	}
-	if hasRestrictedCatalogueSources(f.CatalogueSources) && !(owned && child) {
+	if !joinedLocalMembership && hasRestrictedCatalogueSources(f.CatalogueSources) && !(owned && child) {
 		marks := make([]string, len(f.CatalogueSources))
 		for i, id := range f.CatalogueSources {
 			marks[i] = "?"
@@ -1522,6 +1548,15 @@ func (c *Catalog) countBrowseCheap(ctx context.Context, f core.Filter, ckey, whe
 	if err != nil {
 		return 0, false, err
 	}
+	if !ok && localLibrarySource(f) != "" {
+		// A local library can contain any number of files. Reuse the console's
+		// background count for a filter with no maintained tally.
+		if !cacheable {
+			return 0, false, nil
+		}
+		total, pending, err := c.ConsoleCount(ctx, f)
+		return total, !pending, err
+	}
 	if !ok {
 		if !ownedLibrarySource(f) && f.FirstCharacter != "" && (f.Type == core.TypeMovie || f.Type == core.TypeShow) {
 			// A rule-group letter count may not have a maintained tally.
@@ -1613,6 +1648,10 @@ func (c *Catalog) readBrowseCount(ctx context.Context, f core.Filter, read brows
 
 // MatchTitleKeys intersects an explicit title set with indexed browse filters.
 func (c *Catalog) MatchTitleKeys(ctx context.Context, f core.Filter) (map[core.RatingKey]bool, error) {
+	return c.matchTitleKeys(ctx, c.db, f)
+}
+
+func (c *Catalog) matchTitleKeys(ctx context.Context, db *sql.DB, f core.Filter) (map[core.RatingKey]bool, error) {
 	matched := make(map[core.RatingKey]bool)
 	if len(f.IncludeKeys) == 0 {
 		return matched, nil
@@ -1621,7 +1660,7 @@ func (c *Catalog) MatchTitleKeys(ctx context.Context, f core.Filter) (map[core.R
 	if err != nil {
 		return nil, err
 	}
-	rows, err := c.db.QueryContext(ctx, `SELECT t.key FROM catalog_titles t WHERE `+where, args...)
+	rows, err := store.QueryRead(ctx, db, `SELECT t.key FROM catalog_titles t WHERE `+where, args...)
 	if err != nil {
 		return nil, err
 	}

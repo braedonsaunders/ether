@@ -221,7 +221,10 @@ func (s *Service) latestFromLibrary(ctx context.Context, v *core.User, lib core.
 	if s.d.Browse == nil {
 		return nil, core.ErrNotAvailable
 	}
-	baseFilter := s.libraryBrowseFilter(ctx, v, lib, core.Filter{KnownAddedDate: true})
+	baseFilter := s.libraryBrowseFilter(ctx, v, lib, core.Filter{
+		KnownAddedDate:  true,
+		SaferPlexRating: lib.Source == core.LibraryLocalFolders && core.PlexSaferRating(ctx),
+	})
 	if lib.ArrBacked() || lib.Source == core.LibraryLocalFolders {
 		ctx = core.WithLibraryVisibilityScope(ctx, baseFilter)
 	}

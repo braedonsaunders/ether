@@ -402,22 +402,22 @@ func (c *Catalog) libraryFacetTitleColumn(
 	seen := make(map[string]bool)
 	var distinctVals []string
 	skipSQL := `WITH RECURSIVE d(v) AS (
-		SELECT (SELECT ` + col + ` FROM catalog_titles WHERE type = ? AND browsable = 1 AND adult = 0 AND ` + col + ` > '' ORDER BY ` + col + ` ASC LIMIT 1)
+		SELECT (SELECT ` + col + ` FROM catalog_titles WHERE type = ? AND browsable = ? AND adult = 0 AND ` + col + ` > '' ORDER BY ` + col + ` ASC LIMIT 1)
 		UNION ALL
-		SELECT (SELECT ` + col + ` FROM catalog_titles WHERE type = ? AND browsable = 1 AND adult = 0 AND ` + col + ` > d.v ORDER BY ` + col + ` ASC LIMIT 1)
+		SELECT (SELECT ` + col + ` FROM catalog_titles WHERE type = ? AND browsable = ? AND adult = 0 AND ` + col + ` > d.v ORDER BY ` + col + ` ASC LIMIT 1)
 		FROM d WHERE d.v IS NOT NULL
 	)
 	SELECT v FROM d WHERE v IS NOT NULL LIMIT 300`
-	for _, typ := range c.scopedTitleTypes(f) {
-		rows, qErr := c.db.QueryContext(ctx, skipSQL, typ, typ)
+	readValues := func(typ string, browsable int) error {
+		rows, qErr := c.db.QueryContext(ctx, skipSQL, typ, browsable, typ, browsable)
 		if qErr != nil {
-			return nil, false, qErr
+			return qErr
 		}
+		defer rows.Close()
 		for rows.Next() {
 			var v string
 			if sErr := rows.Scan(&v); sErr != nil {
-				rows.Close()
-				return nil, false, sErr
+				return sErr
 			}
 			v = strings.TrimSpace(v)
 			if v == "" || seen[v] {
@@ -429,11 +429,17 @@ func (c *Catalog) libraryFacetTitleColumn(
 				distinctVals = append(distinctVals, v)
 			}
 		}
-		if rErr := rows.Err(); rErr != nil {
-			rows.Close()
-			return nil, false, rErr
+		return rows.Err()
+	}
+	for _, typ := range c.scopedTitleTypes(f) {
+		if err := readValues(typ, 1); err != nil {
+			return nil, false, err
 		}
-		rows.Close()
+		if ownedLibrarySource(f) {
+			if err := readValues(typ, 0); err != nil {
+				return nil, false, err
+			}
+		}
 	}
 	if len(distinctVals) == 0 {
 		return []core.CatalogFacetCollection{}, false, nil
