@@ -99,3 +99,39 @@ func TestWatchlistProbeAfterGatePolicyChange(t *testing.T) {
 		t.Fatal("the old gate blocked a fresh probe")
 	}
 }
+
+// Due episodes are probed only while hidden shows wait for playable
+// releases. Runs on SQLite and (ETHER_TEST_POSTGRES) PostgreSQL, where the
+// episode switch once failed to bind ("unable to encode 1 ... for bool").
+func TestDueTitleChecksIncludeEpisodesOnlyWhenAsked(t *testing.T) {
+	x := setup(t)
+	ctx := t.Context()
+	nowTS := x.now.Unix()
+	for _, row := range []struct {
+		key  core.RatingKey
+		kind string
+	}{{core.MovieKey(7), "movie"}, {core.RatingKey(9_000_000_007), "episode"}} {
+		if _, err := x.s.db.ExecContext(ctx, `INSERT INTO availability_title_checks(rating_key,kind,checked_at,next_check,anchor_ts,window_end_ts,priority,state,gate_policy) VALUES(?,?,?,?,?,?,?,'none',?)`,
+			int64(row.key), row.kind, nowTS, nowTS-60, nowTS, 0, 1.0, "probe-test"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	kinds := func(probeEpisodes bool) map[string]bool {
+		t.Helper()
+		due, err := x.s.dueTitleChecks(ctx, "probe-test", nowTS, probeEpisodes)
+		if err != nil {
+			t.Fatalf("probeEpisodes=%v: %v", probeEpisodes, err)
+		}
+		got := map[string]bool{}
+		for _, d := range due {
+			got[d.kind] = true
+		}
+		return got
+	}
+	if got := kinds(true); !got["movie"] || !got["episode"] {
+		t.Fatalf("with episodes: due kinds %v, want movie and episode", got)
+	}
+	if got := kinds(false); !got["movie"] || got["episode"] {
+		t.Fatalf("without episodes: due kinds %v, want movie only", got)
+	}
+}

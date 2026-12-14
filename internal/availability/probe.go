@@ -35,34 +35,7 @@ func (s *Service) probeDue(ctx context.Context, seedDiscovery bool) error {
 	nowTS := now.Unix()
 	input := s.discoverySnapshot()
 	gp := input.gatePolicy
-	rows, err := s.db.QueryContext(ctx, `SELECT rating_key,kind,anchor_ts,window_end_ts,priority,state,next_check FROM availability_title_checks AS checks
- WHERE gate_policy=? AND next_check>0 AND next_check<=? AND state<>'found' AND (kind<>'episode' OR ?)
- AND NOT EXISTS (SELECT 1 FROM availability_gate WHERE policy=? AND rating_key=checks.rating_key) ORDER BY priority DESC,next_check ASC LIMIT ?`, gp, nowTS, cfg.ModeFor(hiddenShows) == config.ModePlayable, gp, probeBatch)
-	if err != nil {
-		return err
-	}
-	type dueRow struct {
-		key       core.RatingKey
-		kind      string
-		anchor    int64
-		windowEnd int64
-		priority  float64
-		state     string
-		next      int64
-	}
-	var due []dueRow
-	for rows.Next() {
-		var k int64
-		var r dueRow
-		if err := rows.Scan(&k, &r.kind, &r.anchor, &r.windowEnd, &r.priority, &r.state, &r.next); err != nil {
-			rows.Close()
-			return err
-		}
-		r.key = core.RatingKey(k)
-		due = append(due, r)
-	}
-	err = rows.Err()
-	rows.Close()
+	due, err := s.dueTitleChecks(ctx, gp, nowTS, cfg.ModeFor(hiddenShows) == config.ModePlayable)
 	if err != nil || len(due) == 0 {
 		return err
 	}
@@ -481,4 +454,46 @@ func (s *Service) WatchlistEvidence(ctx context.Context, title *core.Title) (rea
 		}
 	}
 	return false, true, nil
+}
+
+// dueTitleCheck is one availability_title_checks row that is due a probe.
+type dueTitleCheck struct {
+	key       core.RatingKey
+	kind      string
+	anchor    int64
+	windowEnd int64
+	priority  float64
+	state     string
+	next      int64
+}
+
+// dueTitleChecks reads at most probeBatch title checks due by nowTS under
+// gate policy gp, highest priority first. Episodes are included only when
+// probeEpisodes is set (hidden shows wait for a playable release).
+func (s *Service) dueTitleChecks(ctx context.Context, gp string, nowTS int64, probeEpisodes bool) ([]dueTitleCheck, error) {
+	// The store binds a Go bool as 0/1 (flags are integer columns), so the
+	// episode switch is compared as an integer: a bare "OR ?" makes
+	// PostgreSQL type the parameter boolean and refuse the 1.
+	episodes := 0
+	if probeEpisodes {
+		episodes = 1
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT rating_key,kind,anchor_ts,window_end_ts,priority,state,next_check FROM availability_title_checks AS checks
+ WHERE gate_policy=? AND next_check>0 AND next_check<=? AND state<>'found' AND (kind<>'episode' OR CAST(? AS BIGINT)<>0)
+ AND NOT EXISTS (SELECT 1 FROM availability_gate WHERE policy=? AND rating_key=checks.rating_key) ORDER BY priority DESC,next_check ASC LIMIT ?`, gp, nowTS, episodes, gp, probeBatch)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var due []dueTitleCheck
+	for rows.Next() {
+		var k int64
+		var r dueTitleCheck
+		if err := rows.Scan(&k, &r.kind, &r.anchor, &r.windowEnd, &r.priority, &r.state, &r.next); err != nil {
+			return nil, err
+		}
+		r.key = core.RatingKey(k)
+		due = append(due, r)
+	}
+	return due, rows.Err()
 }
