@@ -114,7 +114,19 @@ export interface SupportCapture {
   note?: string;
   device?: SupportDevice;
   discovery?: SupportDevice[];
-  observations: { at: string; kind: string; count?: number; status?: number; route?: string }[];
+  observations: {
+    at: string;
+    kind: string;
+    textKey?: string;
+    count?: number;
+    status?: number;
+    route?: string;
+    uncorrelated?: boolean;
+    beforeRecording?: boolean;
+    code?: string;
+    durationMs?: number;
+    outcome?: string;
+  }[];
   hypotheses: { code: string; text: string; at?: string }[];
   coverage: { collector: string; status: string; detail: string }[];
   preview?: {

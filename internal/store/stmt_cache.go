@@ -265,15 +265,15 @@ func (c *stmtConn) Begin() (driver.Tx, error) {
 func (c *stmtConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
 	// BEGIN IMMEDIATE is where a writer waits for SQLite's write lock.
 	rec := recorderFrom(ctx)
-	debug := storeDebugEnabled(ctx)
-	if rec != nil || debug {
+	signal := slowSignalsEnabled(ctx)
+	if rec != nil || signal {
 		start := time.Now()
 		defer func() {
 			d := time.Since(start)
 			if rec != nil {
 				rec.waited(d)
 			}
-			if debug {
+			if signal {
 				logSlowTxBegin(ctx, d)
 			}
 		}()
@@ -381,8 +381,8 @@ func (s stmtHold) ExecContext(ctx context.Context, args []driver.NamedValue) (_ 
 	}
 	defer release()
 	rec := recorderFrom(ctx)
-	debug := storeDebugEnabled(ctx)
-	if rec == nil && !debug {
+	signal := slowSignalsEnabled(ctx)
+	if rec == nil && !signal {
 		return s.exec(ctx, args)
 	}
 	start := time.Now()
@@ -394,7 +394,7 @@ func (s stmtHold) ExecContext(ctx context.Context, args []driver.NamedValue) (_ 
 			rec.wrote()
 		}
 	}
-	if debug {
+	if signal {
 		logSlowQuery(ctx, "exec", s.query, d)
 	}
 	return res, err
@@ -434,14 +434,14 @@ func (s stmtHold) QueryContext(ctx context.Context, args []driver.NamedValue) (d
 
 func (s stmtHold) queryRows(ctx context.Context, args []driver.NamedValue, kind statementKind) (driver.Rows, error) {
 	rec := recorderFrom(ctx)
-	debug := storeDebugEnabled(ctx)
-	if rec == nil && !debug {
+	signal := slowSignalsEnabled(ctx)
+	if rec == nil && !signal {
 		return s.run(ctx, args)
 	}
 	start := time.Now()
 	rows, err := s.run(ctx, args)
 	d := time.Since(start)
-	if debug {
+	if signal {
 		logSlowQuery(ctx, "query", s.query, d)
 	}
 	if rec != nil {

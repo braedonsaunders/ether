@@ -81,6 +81,12 @@ func storeDebugEnabled(ctx context.Context) bool {
 	return debuggate.Enabled(ctx, slog.Default())
 }
 
+// The app's in-memory log sink keeps thresholded timing signals even when
+// detailed debug logs are off. No SQL fingerprint is needed for those rows.
+func slowSignalsEnabled(ctx context.Context) bool {
+	return slog.Default().Enabled(ctx, slog.LevelDebug)
+}
+
 // sqlVerbs is the set of statement verbs sql_op may report. Anything else is
 // "OTHER", so a malformed or hostile statement can't put its own text in a log.
 var sqlVerbs = map[string]bool{
@@ -112,6 +118,8 @@ func logSlowQuery(ctx context.Context, op, query string, d time.Duration) {
 	if log := storeLog(); debuggate.Enabled(ctx, log) {
 		verb, hash := sqlFingerprint(query)
 		log.Debug("store: slow query", "op", op, "duration", d, "sql_op", verb, "sql_hash", hash)
+	} else {
+		log.Debug("store: slow query", "duration", d)
 	}
 }
 
@@ -119,9 +127,7 @@ func logSlowTxBegin(ctx context.Context, d time.Duration) {
 	if d < slowQueryThreshold {
 		return
 	}
-	if log := storeLog(); debuggate.Enabled(ctx, log) {
-		log.Debug("store: slow tx begin", "duration", d)
-	}
+	storeLog().DebugContext(ctx, "store: slow tx begin", "duration", d)
 }
 
 // DetachQueryStats returns ctx without its QueryStats: work a request starts

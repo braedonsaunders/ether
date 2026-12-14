@@ -149,11 +149,13 @@ type LogLine struct {
 
 // TimelineEntry is one step in a problem's history.
 type TimelineEntry struct {
-	At     time.Time         `json:"at"`
-	Kind   string            `json:"kind"`
-	Text   string            `json:"text"`
-	Detail map[string]string `json:"detail,omitempty"`
-	Logs   []LogLine         `json:"logs,omitempty"`
+	At      time.Time         `json:"at"`
+	Kind    string            `json:"kind"`
+	Text    string            `json:"text"`
+	TextKey string            `json:"textKey,omitempty"`
+	Count   int               `json:"count,omitempty"`
+	Detail  map[string]string `json:"detail,omitempty"`
+	Logs    []LogLine         `json:"logs,omitempty"`
 }
 
 // Problem is the full drawer view of one problem.

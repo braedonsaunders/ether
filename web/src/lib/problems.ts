@@ -60,6 +60,8 @@ export interface TimelineEntry {
   at: string;
   kind: "occurrence" | "event" | "action" | "recovery";
   text: string;
+  textKey?: string;
+  count?: number;
   detail?: Record<string, string>;
   logs?: ProblemLogLine[];
 }

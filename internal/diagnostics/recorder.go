@@ -34,6 +34,7 @@ type Recorder struct {
 	sesOrder    []string
 	captures    map[string]*capture
 	samples     int
+	history     requestHistory
 	// testArchiveLimit, when set, replaces the archive byte caps. Production
 	// leaves it zero. Tests use it to force a budget drop.
 	testArchiveLimit int
@@ -81,6 +82,7 @@ type capture struct {
 	frozen             bool
 	sealedFiles        []string
 	sealedIdentity     *IdentityPreview
+	history            []historyEntry
 }
 
 // New records observations in memory. A nil clock uses time.Now.
@@ -105,8 +107,12 @@ func (r *Recorder) now() time.Time { return r.deps.Now().UTC() }
 func (r *Recorder) Recording() bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	return r.recordingLocked(r.now())
+}
+
+func (r *Recorder) recordingLocked(at time.Time) bool {
 	for _, c := range r.captures {
-		if c.state == "recording" && r.now().Before(c.deadline) {
+		if c.state == "recording" && at.Before(c.deadline) {
 			return true
 		}
 	}
@@ -144,12 +150,17 @@ func (r *Recorder) secretUses() []secretUse {
 // Observe retains one bounded event. Ordinary device sightings update the
 // device table and do not take a ring slot.
 func (r *Recorder) Observe(e Event) {
-	e = boundEvent(e, r.secretUses())
 	if e.Time.IsZero() {
 		e.Time = r.now()
 	}
+	h, hasHistory := playbackHistory(e)
+	e = boundEvent(e, r.secretUses())
+	e.hasHistory = hasHistory
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if hasHistory {
+		r.history.append(h)
+	}
 	now := r.now()
 	r.pruneDevicesLocked(now)
 	if e.DeviceKey != "" {
@@ -165,14 +176,49 @@ func (r *Recorder) Observe(e Event) {
 		r.rememberSessionLocked(e.SessionKey, e.DeviceKey, now)
 	}
 	r.noteDiscoveryLocked(e, now)
+	r.fanoutLocked(e)
 	if e.Kind == KindDevice {
 		return
 	}
-	r.fanoutLocked(e)
 	if mergeEvent(r.ring, r.coalesce, e) {
 		return
 	}
 	r.appendLocked(e)
+}
+
+// ObservePlayback keeps lightweight request evidence for playback that was
+// outside a recording when the middleware observed it.
+func (r *Recorder) ObservePlayback(e Event) {
+	if e.Time.IsZero() {
+		e.Time = r.now()
+	}
+	h, ok := playbackHistory(e)
+	if !ok {
+		return
+	}
+	r.mu.Lock()
+	r.history.append(h)
+	key, _ := boundKey(e.DeviceKey)
+	d := r.devices[key]
+	needSighting := key != "" && (d == nil || d.viewerID != e.ViewerID ||
+		!d.info.LastSeen.Add(deviceRecent).After(h.at))
+	// Record may have been pressed since the middleware checked. Deliver
+	// the same request facts to any capture that has already started.
+	if r.recordingLocked(h.at) {
+		fact := h.event()
+		fact.hasHistory = true
+		fact.DeviceKey = key
+		fact.playbackRoute = PlaybackTrafficRoute(fact.Protocol, fact.Route)
+		r.fanoutLocked(fact)
+		r.appendLocked(fact)
+	}
+	r.mu.Unlock()
+	if needSighting {
+		r.Observe(Event{
+			Time: e.Time, Kind: KindDevice, DeviceKey: e.DeviceKey, ViewerID: e.ViewerID,
+			DeviceName: e.DeviceName, Model: e.Model, Product: e.Product, Platform: e.Platform, AppVersion: e.AppVersion,
+		})
+	}
 }
 
 func (r *Recorder) touchDeviceLocked(e Event, now time.Time) {
@@ -403,6 +449,7 @@ func (r *Recorder) Start(token string, in StartIn) (CaptureView, error) {
 		note:     boundNote(in.Note, r.secretUses()),
 		titles:   in.IncludeTitles, users: in.IncludeUsernames, addrs: in.IncludeAddresses,
 		started: now, deadline: now.Add(maxDuration), state: "recording",
+		history: r.history.snapshot(now),
 	}
 	if confirmed {
 		r.rememberDeviceSnap(c)
@@ -450,6 +497,10 @@ func (r *Recorder) SelectDevice(token, id, deviceID string) (CaptureView, error)
 	c.confirmed = true
 	c.discover = nil
 	c.discoveryTruncated = r.ringWritten-uint64(r.n) > c.discoveryRingStart
+	// Rebuild using the device and viewer filters. The provisional buffer
+	// may contain unrelated playback and never carries device identities.
+	c.ev, c.coal = nil, nil
+	c.evHead, c.evN, c.dropped, c.droppedN = 0, 0, 0, 0
 	r.rememberDeviceSnap(c)
 	r.seedLocked(c, r.now())
 	return r.viewLocked(c), nil
@@ -502,6 +553,7 @@ func (r *Recorder) Expire() {
 
 func (r *Recorder) expireLocked() {
 	now := r.now()
+	r.history.expire(now)
 	for _, c := range r.captures {
 		if c.state == "recording" && !now.Before(c.deadline) {
 			r.finishLocked(c, c.deadline)
@@ -589,7 +641,7 @@ func (r *Recorder) viewLocked(c *capture) CaptureView {
 	if c.state == "finished" && !c.finished.IsZero() {
 		end = c.finished
 	}
-	return r.viewWithEventsLocked(c, c.evidenceCopy(c.started.Add(-preRoll), end))
+	return r.viewWithEventsLocked(c, c.evidenceCopy(c.started.Add(-requestHistoryWindow), end))
 }
 
 func (r *Recorder) viewWithEventsLocked(c *capture, events []Event) CaptureView {
@@ -636,7 +688,7 @@ func (r *Recorder) coverageLocked(c *capture) []Gap {
 		{Collector: "compose", Status: "unavailable", Detail: "VPS host Compose mappings are not visible from this process."},
 		{Collector: "dns", Status: "unavailable", Detail: "Remote DNS vantage is not observed."},
 		{Collector: "cluster", Status: "unavailable", Detail: "Other cluster nodes' events are not included."},
-		{Collector: "protocols", Status: "partial", Detail: "Non-Plex requests require an authenticated, device-bound identity; unrecognized response shapes are not summarized."},
+		{Collector: "protocols", Status: "partial", Detail: "Playback details may be limited when Ether cannot identify the device."},
 		{Collector: "artwork", Status: "partial", Detail: "Image requests without device headers are included as unattributed traffic only for the selected viewer. Unauthenticated requests without a device identity cannot be associated. Absence of image requests does not prove the client made none."},
 		{Collector: "playback", Status: "partial", Detail: "Authenticated playback requests without device headers are retained as unattributed traffic for the selected viewer, not proof of a specific device. Request-start observations do not prove a response completed. Raw credentials and arbitrary profile directives are omitted; derived capabilities and header/query presence are recorded. Legacy resolver traces are title-wide, not proof of this request; request-bound admission capabilities are recorded separately."},
 		{Collector: "query", Status: "omitted", Detail: "Unknown query parameter names and values are masked because they may contain credentials or addresses."},
@@ -661,11 +713,37 @@ func (r *Recorder) coverageLocked(c *capture) []Gap {
 
 func (r *Recorder) fanoutLocked(e Event) {
 	for _, c := range r.captures {
-		if c.state != "recording" || c.frozen || !c.confirmed || c.deviceKey == "" {
+		if c.state != "recording" || c.frozen {
 			continue
 		}
-		r.acceptLocked(c, e)
+		if c.confirmed {
+			if e.Kind == KindDevice {
+				if e.DeviceKey == c.deviceKey {
+					r.rememberDeviceSnap(c)
+				}
+				continue
+			}
+			r.acceptLocked(c, e)
+		} else if inWindow(e.Time, c.started, c.deadline) {
+			c.retainUnattributedPlayback(e)
+		}
 	}
+}
+
+// Keep only request facts while the device is unknown. Discard identities,
+// path parameters, queries and response details even when export flags are on.
+func (c *capture) retainUnattributedPlayback(e Event) {
+	if e.Kind != KindRequestStarted && e.Kind != KindRequest {
+		return
+	}
+	if e.playbackRoute == "" {
+		return
+	}
+	c.appendEv(Event{
+		Time: e.Time, Kind: e.Kind, Protocol: e.Protocol, Method: e.Method, Route: e.playbackRoute,
+		Status: e.Status, Bytes: e.Bytes, Duration: e.Duration, Cancelled: e.Cancelled,
+		DBQueries: e.DBQueries, DBTime: e.DBTime, Uncorrelated: true,
+	})
 }
 
 func (r *Recorder) acceptLocked(c *capture, e Event) {
@@ -676,6 +754,9 @@ func (r *Recorder) acceptLocked(c *capture, e Event) {
 			return
 		}
 		c.markUnattributed(&e)
+		if e.Time.Before(c.started) {
+			e.beforeRecording = true
+		}
 		if !e.Time.Before(c.deadline) {
 			if c.extendsOpen(e) {
 				c.boundaryN++
@@ -729,7 +810,7 @@ func (r *Recorder) subjectLocked(c *capture, e Event) bool {
 // capture's viewer. Successes from other clients stay out: only rejections
 // are retained across the viewer's clients, because a failure the capture
 // was started for may be issued by a companion process, not the device.
-// Playback requests are excluded: their completions correlate by attempt
+// Plex playback requests are excluded: their completions correlate by attempt
 // with a start and admission the capture scopes to the confirmed device
 // (or to device-less viewer traffic above), so retaining another device's
 // playback completion alone would export a completion with no matching
@@ -761,6 +842,9 @@ func (r *Recorder) seedLocked(c *capture, end time.Time) {
 		end = c.deadline
 	}
 	r.eachLocked(func(e Event) {
+		if e.Time.Before(c.started) && e.hasHistory {
+			return
+		}
 		until := e.Until
 		if until.IsZero() {
 			until = e.Time
@@ -776,6 +860,7 @@ func (r *Recorder) seedLocked(c *capture, end time.Time) {
 		}
 		if r.subjectLocked(c, e) {
 			c.markUnattributed(&e)
+			e.beforeRecording = e.Time.Before(c.started)
 			c.appendEv(e)
 			return
 		}
@@ -829,13 +914,18 @@ func (c *capture) eachEv(fn func(Event)) {
 }
 
 func (c *capture) evidenceCopy(from, end time.Time) []Event {
-	if c == nil || !c.confirmed {
+	if c == nil {
 		return nil
 	}
-	var out []Event
+	out := c.historyEvidence(nil, from, end)
 	c.eachEv(func(e Event) {
 		if e.Kind == KindRequest && e.Status < 400 && e.Time.Before(c.started) {
 			return
+		}
+		if e.beforeRecording {
+			e.Username = ""
+			e.Peer = ""
+			e.Response = nil
 		}
 		until := e.Until
 		if until.IsZero() {
@@ -885,7 +975,9 @@ func observations(events []Event) []Observation {
 	for _, e := range events {
 		out = append(out, Observation{
 			At: e.Time, Kind: e.Kind, Count: e.Repeat + 1, Status: e.Status,
-			Route: e.Route, Bytes: e.Bytes,
+			Route: e.Route, Bytes: e.Bytes, Uncorrelated: e.Uncorrelated,
+			BeforeRecording: e.beforeRecording, DurationMS: e.Duration.Milliseconds(),
+			Code: e.signal, Phase: e.signalPhase, Outcome: e.signalOutcome,
 		})
 	}
 	return out

@@ -134,3 +134,50 @@ func PlaybackRequestPath(route string) bool {
 		strings.HasPrefix(p, "/audio/:/transcode/universal/") ||
 		strings.HasPrefix(p, "/subtitles/:/transcode/universal/")
 }
+
+// PlaybackTrafficRoute projects playback paths onto fixed shapes safe to keep
+// before the owner has identified a device. It never returns a path parameter.
+func PlaybackTrafficRoute(protocol, route string) string {
+	p := strings.ToLower(stripQuery(route))
+	switch protocol {
+	case "", "plex":
+		if playbackRouteFor(p) != otherRoute && strings.HasPrefix(p, "/library/parts/") {
+			return "/library/parts/*"
+		}
+		if PlaybackRequestPath(p) && !strings.HasPrefix(p, "/library/parts/") {
+			root, _, _ := strings.Cut(p, "/:/transcode/universal/")
+			return root + "/:/transcode/universal/*"
+		}
+	case "silo":
+		if strings.HasPrefix(p, "/api/v2/playback/") {
+			return "/api/v2/playback/*"
+		}
+		if strings.HasPrefix(p, "/api/v2/stream/") {
+			return "/api/v2/stream/*"
+		}
+	case "jellyfin", "emby":
+		if strings.HasPrefix(p, "/items/") && strings.HasSuffix(p, "/playbackinfo") {
+			return "/Items/*/PlaybackInfo"
+		}
+		if p == "/livestreams/open" {
+			return "/LiveStreams/Open"
+		}
+		if strings.HasPrefix(p, "/videos/") {
+			return "/Videos/*"
+		}
+		if strings.HasPrefix(p, "/audio/") {
+			return "/Audio/*"
+		}
+		if p == "/sessions/playing" || strings.HasPrefix(p, "/sessions/playing/") {
+			return "/Sessions/Playing"
+		}
+	case "stremio":
+		if strings.HasPrefix(p, "/sessions/lazy/") {
+			return "/sessions/lazy/*"
+		}
+		if _, rest, ok := strings.Cut(strings.TrimPrefix(p, "/"), "/"); ok && strings.HasPrefix(rest, "stream/") {
+			return "/*/stream/*"
+		}
+	}
+	return ""
+}

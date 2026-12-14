@@ -149,6 +149,9 @@ func (s *Service) loop(ctx context.Context, p tools.Principal, threadID, turnID,
 	}
 
 	system := systemPrompt
+	if tc.Route == "/problems" || strings.HasPrefix(tc.Route, "/problems/") {
+		system += s.problemGuidance()
+	}
 	if tc.Route != "" {
 		system += "\n\nThe owner is currently on console route " + tc.Route + "."
 		if g := routeGuidance[tc.Route]; g != "" {

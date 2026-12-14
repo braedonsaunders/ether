@@ -140,7 +140,7 @@ func analyzeJournal(body string) ([]reportRow, []Finding) {
 	add("other_hero", "A hero row other than Continue Watching was returned.", hero)
 	add("slow_request", "A request exceeded a wall-time or database budget.", slow)
 	add("http_error", "A request returned an HTTP error.", errors)
-	add("unattributed_playback", "Authenticated playback requests omitted a device identity. They belong to the selected viewer, but cannot be attributed to a specific device.", unattributedPlayback)
+	add("unattributed_playback", "Ether saw playback requests it could not link to a device.", unattributedPlayback)
 	add("generic_client_admission", "Playback admission used the generic client profile resolution ceiling. See the recorded identity and capability stages; this does not prove the device cannot play higher resolutions.", genericAdmissions)
 	if len(playbackFailures) >= 2 {
 		add("repeated_playback_failures", "Multiple playback decision requests failed.", playbackFailures)
@@ -223,7 +223,7 @@ func reportMarkdown(rows []reportRow, findings []Finding, extra []archived) []by
 	count := 0
 	for _, row := range rows {
 		e := row.event
-		if e.Kind != KindRequest {
+		if e.Kind != KindRequest && e.Kind != KindRequestStarted {
 			continue
 		}
 		if count >= 200 || b.Len() > 200<<10 {
@@ -234,8 +234,36 @@ func reportMarkdown(rows []reportRow, findings []Finding, extra []archived) []by
 		if q := reportKeyParams(e.Query); q != "" {
 			request += "?" + q
 		}
-		fmt.Fprintf(&b, "| #%d %s | %s | %s | %d | %s | %s |\n", row.line, e.At.UTC().Format("15:04:05.000"), reportCell(reportClient(e)), reportCell(request), e.Status, reportDuration(e.DurationMS), reportCell(reportResponse(e)))
+		status, duration, response := strconv.Itoa(e.Status), reportDuration(e.DurationMS), reportResponse(e)
+		if e.Kind == KindRequestStarted {
+			status, duration, response = "", "", "Request received"
+		}
+		if e.BeforeRecording {
+			response += " (before recording started)"
+		}
+		fmt.Fprintf(&b, "| #%d %s | %s | %s | %s | %s | %s |\n", row.line, e.At.UTC().Format("15:04:05.000"), reportCell(reportClient(e)), reportCell(request), status, duration, reportCell(response))
 		count++
+	}
+	wroteSignals := false
+	for _, row := range rows {
+		e := row.event
+		if e.Kind != KindServerSignal || !e.BeforeRecording {
+			continue
+		}
+		if !wroteSignals {
+			b.WriteString("\n## Server signals before recording started\n\n")
+			wroteSignals = true
+		}
+		fmt.Fprintf(&b, "- %s %s", e.At.UTC().Format("15:04:05.000"), reportCell(e.Signal))
+		for _, detail := range []string{e.Phase, e.Outcome} {
+			if detail != "" {
+				fmt.Fprintf(&b, " · %s", reportCell(detail))
+			}
+		}
+		if e.DurationMS > 0 {
+			fmt.Fprintf(&b, " · %s", reportDuration(e.DurationMS))
+		}
+		b.WriteByte('\n')
 	}
 	b.WriteString("\n## Playback request receipts and capabilities\n\nStarts are recorded before streaming. A start does not prove response completion. Admission rows show the capabilities actually passed to playback; request rows show declarations only.\n\n| Event | Stage | Attribution | Registry | Registry / owner override / declaration / effective max resolution | Video codecs |\n| --- | --- | --- | --- | --- | --- |\n")
 	capCount := 0
@@ -379,11 +407,12 @@ func reportMarkdown(rows []reportRow, findings []Finding, extra []archived) []by
 			printed := 0
 			for i, line := range bytes.Split(file.body, []byte("\n")) {
 				var entry exportLog
-				if json.Unmarshal(line, &entry) != nil || (!strings.EqualFold(entry.Level, "WARN") && !strings.EqualFold(entry.Level, "ERROR")) {
+				if json.Unmarshal(line, &entry) != nil || (!serverLogSignal(entry.Msg) &&
+					!strings.EqualFold(entry.Level, "WARN") && !strings.EqualFold(entry.Level, "ERROR")) {
 					continue
 				}
 				if printed == 0 {
-					b.WriteString("\n## Server warnings and errors\n\n")
+					b.WriteString("\n## Server log highlights\n\n")
 				}
 				if printed == 64 {
 					b.WriteString("Additional log records are in logs/capture.log.\n")
@@ -392,6 +421,12 @@ func reportMarkdown(rows []reportRow, findings []Finding, extra []archived) []by
 				fmt.Fprintf(&b, "- %s: %s", entry.At.UTC().Format("15:04:05.000"), strconv.Quote(entry.Msg))
 				if entry.Route != "" {
 					fmt.Fprintf(&b, " on %s", strconv.Quote(entry.Route))
+				}
+				if entry.Phase != "" {
+					fmt.Fprintf(&b, " — %s", entry.Phase)
+				}
+				if entry.Outcome != "" {
+					fmt.Fprintf(&b, ": %s", entry.Outcome)
 				}
 				if entry.Dur != "" {
 					fmt.Fprintf(&b, " (%s)", strconv.Quote(entry.Dur))

@@ -127,15 +127,15 @@ func (c *pgConn) Begin() (driver.Tx, error) {
 
 func (c *pgConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
 	rec := recorderFrom(ctx)
-	debug := storeDebugEnabled(ctx)
-	if rec != nil || debug {
+	signal := slowSignalsEnabled(ctx)
+	if rec != nil || signal {
 		start := time.Now()
 		defer func() {
 			d := time.Since(start)
 			if rec != nil {
 				rec.waited(d)
 			}
-			if debug {
+			if signal {
 				logSlowTxBegin(ctx, d)
 			}
 		}()
@@ -161,8 +161,8 @@ func (c *pgConn) ExecContext(ctx context.Context, query string, args []driver.Na
 
 func measurePGExec(ctx context.Context, query string, exec func() (driver.Result, error)) (driver.Result, error) {
 	rec := recorderFrom(ctx)
-	debug := storeDebugEnabled(ctx)
-	if rec != nil || debug {
+	signal := slowSignalsEnabled(ctx)
+	if rec != nil || signal {
 		start := time.Now()
 		defer func() {
 			d := time.Since(start)
@@ -172,7 +172,7 @@ func measurePGExec(ctx context.Context, query string, exec func() (driver.Result
 					rec.wrote()
 				}
 			}
-			if debug {
+			if signal {
 				logSlowQuery(ctx, "exec", query, d)
 			}
 		}()
@@ -188,14 +188,14 @@ func (c *pgConn) QueryContext(ctx context.Context, query string, args []driver.N
 
 func measurePGQuery(ctx context.Context, query string, run func() (driver.Rows, error)) (driver.Rows, error) {
 	rec := recorderFrom(ctx)
-	debug := storeDebugEnabled(ctx)
-	if rec == nil && !debug {
+	signal := slowSignalsEnabled(ctx)
+	if rec == nil && !signal {
 		return run()
 	}
 	start := time.Now()
 	rows, err := run()
 	d := time.Since(start)
-	if debug {
+	if signal {
 		logSlowQuery(ctx, "query", query, d)
 	}
 	if rec == nil {

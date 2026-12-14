@@ -460,7 +460,9 @@ function Affected({ problem }: { problem: Problem }) {
         {plays ? (
           <div className="grid grid-cols-[7rem_1fr] gap-3 py-1.5 text-sm">
             <dt className="text-fg-muted">{t("Plays")}</dt>
-            <dd className="text-fg">{tn(plays, "{count} Play", "{count} Plays")}</dd>
+            <dd className="whitespace-nowrap text-fg">
+              {tn(plays, "{count} Play", "{count} Plays")}
+            </dd>
           </div>
         ) : null}
       </dl>

@@ -450,9 +450,13 @@ func (a *App) fixtureClock() func() time.Time {
 
 // newLogStack builds the app logger: base's sink, the in-memory buffer and the
 // per-play sink, all behind one redaction layer.
-func newLogStack(base *slog.Logger, logs *admin.LogBuffer, playLogs *stats.SessionLogSink) *slog.Logger {
+func newLogStack(base *slog.Logger, logs *admin.LogBuffer, playLogs *stats.SessionLogSink, support ...*diagnostics.Recorder) *slog.Logger {
 	return slog.New(logredact.Around(base.Handler(), func(sink slog.Handler) slog.Handler {
-		return playLogs.Wrap(admin.TeeHandler(sink, logs))
+		handler := playLogs.Wrap(admin.TeeHandler(sink, logs))
+		if len(support) > 0 {
+			handler = support[0].WrapServerLogs(handler)
+		}
+		return handler
 	}))
 }
 
@@ -474,7 +478,8 @@ func New(ctx context.Context, opts Options) (_ *App, err error) {
 	}
 	// The in-memory buffer behind Logs and the per-play session sink get the same scrubbing as the file.
 	// Unwrap any outer redaction handler on base so we scrub once before teeing.
-	a.log = newLogStack(base, a.logs, a.playLogs)
+	a.support = diagnostics.New(a.supportDeps())
+	a.log = newLogStack(base, a.logs, a.playLogs, a.support)
 	a.baseLog = base
 	slog.SetDefault(a.log)
 	// The log buffer always enables Debug, so the default logger can't tell
@@ -845,7 +850,6 @@ func (a *App) build(ctx context.Context, cfg config.Config) error {
 	if err := a.buildPrivateCredentials(); err != nil {
 		return err
 	}
-	a.support = diagnostics.New(a.supportDeps())
 	// One guide client serves the import console and the background sync,
 	// so a listing fetched by either is cached for the other.
 	ua := httpclient.FormatUserAgent(a.opts.Version)

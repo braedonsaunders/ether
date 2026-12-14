@@ -7,7 +7,7 @@ import {
   SearchSelect,
 } from "@braedonsaunders/appkit-ui";
 import { CheckCircle2, History, Search } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { ErrorPanel, LoadingRows } from "../../components/feedback";
 import { StatusDot } from "../../components/status";
@@ -34,13 +34,12 @@ import { ProblemDrawer, statusVariant } from "./ProblemDrawer";
 const PAGE = 100;
 const SEVERITY_RANK = { critical: 0, warning: 1, info: 2 } as const;
 
-/** Who and what a problem touched, in one short line. */
-export function affectedLine(p: ProblemSummary): string {
+function affectedCounts(p: ProblemSummary): string[] {
   const parts: string[] = [];
   if (p.affected.viewers) parts.push(tn(p.affected.viewers, "{count} viewer", "{count} viewers"));
   if (p.affected.devices) parts.push(tn(p.affected.devices, "{count} device", "{count} devices"));
   if (p.affected.plays) parts.push(tn(p.affected.plays, "{count} Play", "{count} Plays"));
-  return parts.join(" · ");
+  return parts;
 }
 
 type Filter = "" | `severity:${ProblemSummary["severity"]}` | `area:${ProblemArea}`;
@@ -237,14 +236,24 @@ export function ProblemList({
                 header: t("Affected"),
                 sortValue: (p) => p.subject.name,
                 cell: (p) => {
-                  const line = affectedLine(p);
+                  const counts = affectedCounts(p);
                   return (
                     <span className="block min-w-0">
                       {p.subject.name ? (
                         <span className="block truncate text-fg">{p.subject.name}</span>
                       ) : null}
-                      {line ? (
-                        <span className="block truncate text-xs text-fg-muted">{line}</span>
+                      {counts.length ? (
+                        <span className="block whitespace-normal text-xs text-fg-muted">
+                          {counts.map((count, index) => (
+                            <Fragment key={index}>
+                              {index > 0 && " "}
+                              <span className="whitespace-nowrap">
+                                {count}
+                                {index < counts.length - 1 && " ·"}
+                              </span>
+                            </Fragment>
+                          ))}
+                        </span>
                       ) : null}
                     </span>
                   );

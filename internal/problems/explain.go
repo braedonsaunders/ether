@@ -23,7 +23,7 @@ func (s *Service) AskPrompt(ctx context.Context, id string) (string, error) {
 	}
 	redact := s.redactor()
 	var b strings.Builder
-	b.WriteString("Ether noticed a problem on my server. Explain in plain words what most likely went wrong and what I should do about it, step by step. Refer to console pages by the names given.\n\n")
+	b.WriteString("Ether noticed a problem on my server. Explain in plain words what the evidence suggests. Include steps only when they use confirmed controls in the Ether console. If the evidence points to a server problem I cannot fix in the console, explain what happened and leave out repair steps.\n\n")
 	b.WriteString(redact(explainPrompt(p)))
 	return clip(b.String(), 16000), nil
 }
@@ -152,6 +152,7 @@ func (s *Service) WriteBundle(ctx context.Context, id string, w io.Writer) error
 	exported.Timeline = make([]TimelineEntry, len(p.Timeline))
 	for i, e := range p.Timeline {
 		e.Text = clean(e.Text)
+		e.TextKey, e.Count = "", 0
 		if len(e.Detail) > 0 {
 			e.Detail = exportDetail(e.Detail)
 			for k, v := range e.Detail {

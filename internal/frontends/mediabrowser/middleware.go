@@ -198,26 +198,33 @@ func (i *instance) authenticatedRoute(rt route.Route, next http.Handler) http.Ha
 			cached.ServeHTTP(w, r)
 		})
 	}
+	var grantHLS http.Handler
 	if !sensitive {
-		next = support.Wrap(i.host.Support, string(i.protocol), func(r *http.Request) (*frontend.Viewer, frontend.Device) {
-			if _, ok := i.host.Identity.(frontend.GrantDeviceIdentity); !ok {
-				return nil, frontend.Device{}
-			}
-			v, _, err := i.viewer(r)
-			if err != nil {
-				return nil, frontend.Device{}
-			}
-			return v, device(r)
-		}, func(path string) string { return path }, next)
+		wrapSupport := func(h http.Handler) http.Handler {
+			return support.Wrap(i.host.Support, string(i.protocol), func(r *http.Request) (*frontend.Viewer, frontend.Device) {
+				if _, ok := i.host.Identity.(frontend.GrantDeviceIdentity); !ok {
+					return nil, frontend.Device{}
+				}
+				v, _, err := i.viewer(r)
+				if err != nil {
+					return nil, frontend.Device{}
+				}
+				return v, device(r)
+			}, func(path string) string { return path }, h)
+		}
+		next = wrapSupport(next)
+		if rt.Pattern == "/Videos/{id}/{name}" {
+			grantHLS = wrapSupport(http.HandlerFunc(i.serveVideoHLS))
+		}
 	}
 	if publicRoutesAllowlist[rt] {
 		return next
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if rt.Pattern == "/Videos/{id}/{name}" && len(route.Query(r.URL.Query(), videoHLSGrant)) != 0 {
+		if grantHLS != nil && len(route.Query(r.URL.Query(), videoHLSGrant)) != 0 {
 			switch strings.ToLower(r.PathValue("name")) {
 			case "master.m3u8", "main.m3u8":
-				i.serveVideoHLS(w, r)
+				grantHLS.ServeHTTP(w, r)
 				return
 			}
 		}

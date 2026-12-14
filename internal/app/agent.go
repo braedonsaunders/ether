@@ -6,7 +6,9 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/admin"
 	"github.com/braedonsaunders/ether/internal/agent"
+	"github.com/braedonsaunders/ether/internal/agent/tools"
 	"github.com/braedonsaunders/ether/internal/config"
+	"github.com/braedonsaunders/ether/internal/extend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
 	"github.com/braedonsaunders/ether/internal/httpjson"
 	"github.com/braedonsaunders/ether/internal/llm"
@@ -26,15 +28,30 @@ func (a *App) buildAgent(ctx context.Context, cfg config.Config) (*agentRuntime,
 		client = llm.NewClient(llm.ClientOptions{Health: &a.llmHealth, Config: cfg.LLM, Logger: a.log.With("component", "llm")})
 	}
 	svc := agent.New(agent.Options{
-		Model:     client,
-		Catalogue: a.extendRT.tools,
-		Store:     agent.NewStore(a.db),
-		Logger:    a.log.With("component", "agent"),
+		Model:        client,
+		Catalogue:    a.extendRT.tools,
+		Store:        agent.NewStore(a.db),
+		Logger:       a.log.With("component", "agent"),
+		ConsolePages: a.problemConsolePages,
 	})
 	if a.collections != nil {
 		a.collections.SetDescribeAgent(svc)
 	}
 	return &agentRuntime{svc: svc}, nil
+}
+
+func (a *App) problemConsolePages() []tools.Link {
+	var pages []tools.Link
+	for _, d := range a.extendRT.registry.List(extend.KindPage) {
+		if d.Owner != extend.Builtin {
+			continue
+		}
+		meta, err := extend.MetaOf[extend.PageMeta](d)
+		if err == nil && meta.Route != "" {
+			pages = append(pages, tools.Link{Label: d.Label.Source, Route: meta.Route})
+		}
+	}
+	return pages
 }
 
 // agentHandlers mounts /api/agent (WS4).

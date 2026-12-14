@@ -287,8 +287,12 @@ type execQuerier interface {
 }
 
 // addStep appends a timeline row and returns its sequence number. The
-// oldest rows beyond MaxTimeline are dropped, always keeping the first.
+// oldest rows beyond the timeline budget are dropped, always keeping the first.
 func (s *Service) addStep(ctx context.Context, q execQuerier, problemID string, e TimelineEntry) (int64, error) {
+	limit := MaxTimeline
+	if strings.HasPrefix(problemID, recordedProblemPrefix) {
+		limit += maxRecordedEarlierSteps
+	}
 	var seq int64
 	if err := q.QueryRowContext(ctx, `SELECT COALESCE(MAX(seq),0)+1 FROM problem_timeline WHERE problem_id=?`, problemID).Scan(&seq); err != nil {
 		return 0, err
@@ -307,8 +311,8 @@ func (s *Service) addStep(ctx context.Context, q execQuerier, problemID string, 
 		problemID, seq, e.At.UnixMilli(), e.Kind, clip(e.Text, 500), detail, logs); err != nil {
 		return 0, err
 	}
-	if seq > MaxTimeline {
-		if _, err := q.ExecContext(ctx, `DELETE FROM problem_timeline WHERE problem_id=? AND seq>1 AND seq<=?`, problemID, seq-MaxTimeline+1); err != nil {
+	if seq > int64(limit) {
+		if _, err := q.ExecContext(ctx, `DELETE FROM problem_timeline WHERE problem_id=? AND seq>1 AND seq<=?`, problemID, seq-int64(limit)+1); err != nil {
 			return 0, err
 		}
 	}

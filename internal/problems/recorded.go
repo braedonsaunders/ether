@@ -3,14 +3,50 @@ package problems
 import (
 	"context"
 	"errors"
+	"strconv"
 	"strings"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/diagnostics"
 	"github.com/braedonsaunders/ether/internal/events"
+	"github.com/braedonsaunders/ether/internal/extend"
 )
 
 // TypeRecorded is a problem the owner captured with Record a problem.
-const TypeRecorded = "recorded"
+const (
+	TypeRecorded            = "recorded"
+	recordedProblemPrefix   = "prb_rec_"
+	maxRecordedEarlierSteps = 500
+)
+
+var (
+	recordingStarted  = extend.T("You started recording").Source
+	recordingFinished = extend.T("You finished recording").Source
+)
+
+// Add catalogue keys on read so recordings saved by earlier versions
+// translate too, while the persisted text stays readable in support exports.
+func localizeRecordedTimeline(entries []TimelineEntry) {
+	for i := range entries {
+		e := &entries[i]
+		switch e.Kind {
+		case KindAction:
+			if e.Text == recordingStarted || e.Text == recordingFinished {
+				e.TextKey = e.Text
+			}
+		case KindEvent:
+			if diagnostics.IsRecordingText(e.Text) {
+				e.TextKey = e.Text
+			} else if text, suffix, found := strings.Cut(e.Text, " ("); found && diagnostics.IsRecordingText(text) {
+				if count, ok := strings.CutSuffix(suffix, " times)"); ok {
+					if n, err := strconv.Atoi(count); err == nil && n > 1 {
+						e.TextKey, e.Count = text, n
+					}
+				}
+			}
+		}
+	}
+}
 
 // Recorded is one finished recording.
 type Recorded struct {
@@ -24,7 +60,7 @@ type Recorded struct {
 	Device   *Ref
 	Started  time.Time
 	Finished time.Time
-	// Steps are what the device and Ether did while recording, oldest first.
+	// Steps include recent activity from before and during the recording.
 	Steps []TimelineEntry
 }
 
@@ -40,7 +76,7 @@ func (s *Service) RecordOwner(ctx context.Context, rec Recorded) (string, error)
 	if capture == "" {
 		return "", errors.New("recording has no id")
 	}
-	id := "prb_rec_" + clip(capture, 40)
+	id := recordedProblemPrefix + clip(capture, 40)
 	if rec.Finished.IsZero() {
 		rec.Finished = s.now()
 	}
@@ -58,15 +94,21 @@ func (s *Service) RecordOwner(ctx context.Context, rec Recorded) (string, error)
 	}
 	r.Headline = clip(specFor(TypeRecorded).headline(r).english, 300)
 
-	steps := rec.Steps
-	if room := MaxTimeline - 2; len(steps) > room {
-		steps = steps[len(steps)-room:]
+	var earlier, steps []TimelineEntry
+	for _, step := range rec.Steps {
+		if step.At.Before(rec.Started) {
+			earlier = append(earlier, step)
+		} else {
+			steps = append(steps, step)
+		}
 	}
-	first := TimelineEntry{At: rec.Started, Kind: KindAction, Text: "You started recording"}
+	earlier = earlier[max(0, len(earlier)-maxRecordedEarlierSteps):]
+	steps = steps[max(0, len(steps)-(MaxTimeline-2)):]
+	first := TimelineEntry{At: rec.Started, Kind: KindAction, Text: recordingStarted}
 	if note := strings.TrimSpace(rec.Note); note != "" {
 		first.Detail = map[string]string{"note": clip(Scrub(note), 500)}
 	}
-	last := TimelineEntry{At: rec.Finished, Kind: KindAction, Text: "You finished recording"}
+	last := TimelineEntry{At: rec.Finished, Kind: KindAction, Text: recordingFinished}
 	if s.opts.Logs != nil {
 		last.Logs = s.opts.Logs(rec.Started.Add(-logsBefore), rec.Finished, MaxLogLines, nil)
 		for i := range last.Logs {
@@ -90,7 +132,10 @@ func (s *Service) RecordOwner(ctx context.Context, rec Recorded) (string, error)
 	if err := s.insert(ctx, tx, r); err != nil {
 		return "", err
 	}
-	for _, st := range append(append([]TimelineEntry{first}, steps...), last) {
+	timeline := append([]TimelineEntry{first}, earlier...)
+	timeline = append(timeline, steps...)
+	timeline = append(timeline, last)
+	for _, st := range timeline {
 		st.Detail = scrubDetail(st.Detail)
 		if _, err := s.addStep(ctx, tx, id, st); err != nil {
 			return "", err

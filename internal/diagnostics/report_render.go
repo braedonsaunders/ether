@@ -246,29 +246,35 @@ func reportOverview(rows []reportRow, findings []Finding) []string {
 	if len(sentences) > 5 {
 		sentences = sentences[:5]
 	}
-	count, unattributed := 0, 0
+	count, unattributed, starts := 0, 0, 0
 	for _, row := range rows {
 		if row.event.Kind == KindRequest {
 			count++
 			if row.event.Uncorrelated {
 				unattributed++
 			}
+		} else if row.event.Kind == KindRequestStarted {
+			starts++
 		}
 	}
-	if len(sentences) == 0 {
-		sentences = append(sentences, fmt.Sprintf("The recording retained %d requests.", count))
+	requestSummary := fmt.Sprintf("The recording retained %d requests.", count)
+	if starts > 0 {
+		requestSummary = fmt.Sprintf("The recording kept %d playback request starts and %d requests with a recorded result.", starts, count)
+	}
+	if len(sentences) == 0 || starts > 0 {
+		sentences = append(sentences, requestSummary)
 	}
 	if unattributed > 0 {
-		sentences = append(sentences, fmt.Sprintf("Ether could not attribute %d of %d requests to the selected device.", unattributed, count))
+		sentences = append(sentences, fmt.Sprintf("Ether could not link %d of %d requests to a device.", unattributed, count))
 	}
 	if len(sentences) < 2 {
 		if len(findings) == 0 {
 			sentences = append(sentences, "No automated finding identified a problem.")
-		} else {
-			sentences = append(sentences, fmt.Sprintf("The recording retained %d requests.", count))
+		} else if sentences[0] != requestSummary {
+			sentences = append(sentences, requestSummary)
 		}
 	}
-	if len(sentences) < 3 {
+	if len(sentences) < 3 && starts == 0 {
 		sentences = append(sentences, "The timeline shows what the server returned for each retained request.")
 	}
 	return sentences

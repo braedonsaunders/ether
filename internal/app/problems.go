@@ -316,7 +316,22 @@ func (a *App) recordedProblem(ctx context.Context, v diagnostics.CaptureView) (s
 		if o.Code != "" {
 			detail["code"] = o.Code
 		}
-		text := recordedStep(o.Kind)
+		if o.BeforeRecording {
+			detail["beforeRecording"] = "true"
+		}
+		if o.BeforeRecording && o.DurationMS > 0 {
+			detail["durationMs"] = strconv.FormatInt(o.DurationMS, 10)
+		}
+		if o.Uncorrelated {
+			detail["device"] = "Device not identified."
+		}
+		if o.Kind == diagnostics.KindServerSignal {
+			delete(detail, "code")
+			if o.Outcome != "" {
+				detail["outcome"] = o.Outcome
+			}
+		}
+		text := diagnostics.ObservationText(o)
 		if o.Count > 1 {
 			text = fmt.Sprintf("%s (%d times)", text, o.Count)
 		}
@@ -333,39 +348,4 @@ func (a *App) recordedProblem(ctx context.Context, v diagnostics.CaptureView) (s
 		rec.Steps = append(rec.Steps, problems.TimelineEntry{At: at, Kind: problems.KindEvent, Text: h.Text})
 	}
 	return svc.RecordOwner(ctx, rec)
-}
-
-// recordedStep says in plain words what one recorded observation was.
-func recordedStep(k diagnostics.Kind) string {
-	switch k {
-	case diagnostics.KindDevice:
-		return "The device contacted Ether"
-	case diagnostics.KindPlaybackRequested:
-		return "Play was pressed"
-	case diagnostics.KindSourceChosen:
-		return "Ether picked a copy to play"
-	case diagnostics.KindSourceRejected:
-		return "Ether skipped a copy"
-	case diagnostics.KindStreamRequested:
-		return "The app asked for the video stream"
-	case diagnostics.KindEncoderStarted:
-		return "Video conversion started"
-	case diagnostics.KindEncoderFailed:
-		return "Video conversion failed to start"
-	case diagnostics.KindMediaRequest:
-		return "The app asked for video"
-	case diagnostics.KindMediaBytes:
-		return "Ether sent video"
-	case diagnostics.KindTimelineReceived, diagnostics.KindPlaybackReported:
-		return "The app reported where it was in the video"
-	case diagnostics.KindPoll:
-		return "The app checked in"
-	case diagnostics.KindTranscodeDecision:
-		return "Ether decided how to convert the video"
-	case diagnostics.KindPlaybackDecision:
-		return "Ether decided how to play it"
-	case diagnostics.KindClientCapabilities:
-		return "The app said what it can play"
-	}
-	return "The app made a request"
 }

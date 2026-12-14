@@ -61,6 +61,7 @@ const (
 	KindPlaybackDecision   Kind = "playback.decision"
 	KindRequest            Kind = "request"
 	KindRequestStarted     Kind = "request.started"
+	KindServerSignal       Kind = "server.signal"
 	KindClientCapabilities Kind = "client.capabilities"
 )
 
@@ -78,6 +79,7 @@ type Event struct {
 	AttemptKey       string
 	Method           string
 	Route            string
+	playbackRoute    string // parameter-free route for unattributed evidence
 	Status           int
 	Duration         time.Duration
 	Query            string
@@ -117,6 +119,13 @@ type Event struct {
 	// a username or address.
 	Playback *PlaybackDecision
 	Client   *ClientFacts
+
+	beforeRecording bool
+	hasHistory      bool
+	attemptAlias    string
+	signal          string
+	signalPhase     string
+	signalOutcome   string
 }
 
 type ResponseSummary struct {

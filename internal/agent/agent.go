@@ -43,6 +43,8 @@ type Options struct {
 	Catalogue *tools.Catalogue
 	Store     *Store
 	Logger    *slog.Logger
+	// ConsolePages supplies the registered owner pages for problem explanations.
+	ConsolePages func() []tools.Link
 	// MaxSteps is clamped to 2..32; default 12.
 	MaxSteps int
 	// TurnTimeout bounds one turn; default 5 minutes.
@@ -58,6 +60,7 @@ type Options struct {
 type Service struct {
 	model            Model
 	catalogue        *tools.Catalogue
+	consolePages     func() []tools.Link
 	store            *Store
 	log              *slog.Logger
 	maxSteps         int
@@ -105,7 +108,8 @@ func New(opts Options) *Service {
 	}
 	return &Service{
 		model: opts.Model, catalogue: opts.Catalogue, store: opts.Store, log: log,
-		maxSteps: steps, timeout: timeout, budget: budget, heartbeat: heartbeat,
+		consolePages: opts.ConsolePages,
+		maxSteps:     steps, timeout: timeout, budget: budget, heartbeat: heartbeat,
 		turns: map[string]context.CancelFunc{}, busy: map[string]bool{}, secrets: map[string]func(ctx context.Context, value string) error{}, secretLifetimes: map[string]secretLifetime{},
 	}
 }

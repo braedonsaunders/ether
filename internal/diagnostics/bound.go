@@ -42,6 +42,7 @@ func boundEvent(e Event, uses []secretUse) Event {
 	if devDrop || (e.DeviceKey == "" && sesDrop) {
 		e.Uncorrelated = true
 	}
+	e.playbackRoute = PlaybackTrafficRoute(e.Protocol, e.Route)
 	e.Route = clipFree(stripQuery(e.Route), maxString, uses)
 	if e.Kind == KindRequest || e.Kind == KindRequestStarted {
 		e.Route = redactNetworkText(requestRoute(e.Route))

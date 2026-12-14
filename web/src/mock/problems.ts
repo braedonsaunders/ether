@@ -1,4 +1,4 @@
-import type { SupportFinish } from "../lib/api";
+import type { SupportCapture, SupportFinish } from "../lib/api";
 
 /**
  * Mock Problems endpoints (GET/POST /ether/api/problems…) with fixtures that
@@ -6,21 +6,13 @@ import type { SupportFinish } from "../lib/api";
  * belong to the backend; add more fixture rows to FIXTURES freely.
  */
 
-import { problemArea } from "../lib/problems";
+import { problemArea, type ProblemLogLine as LogLine, type TimelineEntry } from "../lib/problems";
 
 type Result = { status: number; body: unknown; download?: { name: string; text: string } };
 
 export type ProblemStatus = "open" | "resolved" | "muted";
 export type Severity = "critical" | "warning" | "info";
 
-export type LogLine = { at: string; level: string; msg: string; attrs: Record<string, string> };
-export type TimelineEntry = {
-  at: string;
-  kind: "occurrence" | "event" | "action" | "recovery";
-  text: string;
-  detail?: Record<string, string>;
-  logs?: LogLine[];
-};
 export type Params = Record<string, string | number>;
 export type Line = { label: string; labelKey?: string; labelParams?: Params };
 export type Fix = Line & { href: string; kind: "link" | "action"; action?: string };
@@ -1256,7 +1248,7 @@ export function createProblemsMock(
         return {
           status: 200,
           body: {
-            prompt: `Ether noticed a problem on my server. Explain in plain words what most likely went wrong and what I should do about it, step by step.\n\nProblem ${p.ref}: ${p.headline}\nWhat Ether says: ${p.summary}\nAffected: ${p.affected.viewers} viewers, ${p.affected.devices} devices, ${p.affected.plays} Plays.`,
+            prompt: `Ether noticed a problem on my server. Explain in plain words what the evidence suggests. Include steps only when they use confirmed controls in the Ether console. If the evidence points to a server problem I cannot fix in the console, explain what happened and leave out repair steps.\n\nProblem ${p.ref}: ${p.headline}\nWhat Ether says: ${p.summary}\nAffected: ${p.affected.viewers} viewers, ${p.affected.devices} devices, ${p.affected.plays} Plays.`,
           },
         };
       case "actions": {
@@ -1309,7 +1301,7 @@ export function createProblemsMock(
     note?: string;
     device?: (typeof DEVICES)[number];
     discovery: (typeof DEVICES)[number][];
-    observations: { at: string; kind: string; count?: number; status?: number; route?: string }[];
+    observations: SupportCapture["observations"];
     hypotheses: { code: string; text: string; at?: string }[];
     coverage: { collector: string; status: string; detail: string }[];
     preview?: unknown;
@@ -1335,12 +1327,34 @@ export function createProblemsMock(
   const observe = (c: Capture) => {
     const seconds = (Date.now() - Date.parse(c.startedAt)) / 1000;
     const shown = Math.min(STEPS.length, 1 + Math.floor(seconds / 5));
-    c.observations = STEPS.slice(0, shown).map(([kind, , route], i) => ({
+    const recent = STEPS.slice(0, shown).map(([kind, textKey, route], i) => ({
       at: new Date(Date.parse(c.startedAt) + i * 5000).toISOString(),
       kind,
+      textKey,
       ...(route ? { route } : {}),
       ...(kind === "timeline.received" ? { count: 4 } : {}),
     }));
+    c.observations = [
+      {
+        at: new Date(Date.parse(c.startedAt) - 7000).toISOString(),
+        kind: "request.started",
+        textKey: "Ether received a playback request",
+        route: c.deviceConfirmed
+          ? "/video/:/transcode/universal/start.m3u8"
+          : "/video/:/transcode/universal/*",
+        uncorrelated: !c.deviceConfirmed,
+        beforeRecording: true,
+      },
+      {
+        at: new Date(Date.parse(c.startedAt) - 5000).toISOString(),
+        kind: "server.signal",
+        textKey: "Ether waited to write to the database",
+        code: "sqlite writer waited",
+        durationMs: 2100,
+        beforeRecording: true,
+      },
+      ...recent,
+    ];
     const playlist = c.observations.find((o) => o.kind === "stream.requested");
     c.hypotheses =
       playlist && !c.observations.some((o) => o.kind === "media.bytes")
@@ -1407,25 +1421,40 @@ export function createProblemsMock(
       timeline: [
         {
           at: c.startedAt,
-          kind: "event",
+          kind: "action",
           text: "You started recording",
+          textKey: "You started recording",
           ...(c.note ? { detail: { note: c.note } } : {}),
         },
-        ...c.observations.map((o, i) => ({
-          at: o.at,
-          kind: "event" as const,
-          text: `${STEPS[i]?.[1] ?? "The app made a request"}${o.count && o.count > 1 ? ` (${o.count} times)` : ""}`,
-          ...(o.route ? { detail: { route: o.route } } : {}),
-        })),
+        ...c.observations.map((o) => {
+          const detail: Record<string, string> = {};
+          if (o.route) detail.route = o.route;
+          if (o.status) detail.status = String(o.status);
+          if (o.beforeRecording) detail.beforeRecording = "true";
+          if (o.beforeRecording && o.durationMs) detail.durationMs = String(o.durationMs);
+          if (o.uncorrelated) detail.device = "Device not identified.";
+          if (o.outcome) detail.outcome = o.outcome;
+          const textKey = o.textKey ?? "The app made a request";
+          return {
+            at: o.at,
+            kind: "event" as const,
+            text: textKey + (o.count && o.count > 1 ? ` (${o.count} times)` : ""),
+            textKey,
+            count: o.count,
+            detail,
+          };
+        }),
         ...c.hypotheses.map((h) => ({
           at: h.at ?? at,
           kind: "event" as const,
           text: h.text,
+          textKey: h.text,
         })),
         {
           at,
-          kind: "event",
+          kind: "action",
           text: "You finished recording",
+          textKey: "You finished recording",
           logs: [
             {
               at: c.startedAt,
@@ -1448,7 +1477,14 @@ export function createProblemsMock(
   };
 
   function seal(c: Capture) {
-    c.coverage = [{ collector: "server", status: "complete", detail: "Server logs saved" }];
+    c.coverage = [
+      { collector: "server", status: "complete", detail: "Server logs saved" },
+      {
+        collector: "protocols",
+        status: "partial",
+        detail: "Playback details may be limited when Ether cannot identify the device.",
+      },
+    ];
     c.preview = {
       files: ["summary.txt", "server.log", "timeline.json"],
       identity: {

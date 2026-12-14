@@ -13,7 +13,13 @@ import {
   type SupportFinish,
 } from "../../lib/api";
 
-import { supportEvidenceText } from "./supportEvidence";
+import {
+  recordingCoverageText,
+  recordingIdentityText,
+  recordingRedactionText,
+  supportEvidenceText,
+  supportOutcomeText,
+} from "./supportEvidence";
 
 type ProblemCategory = "playback" | "picture" | "subtitles" | "library" | "other";
 
@@ -391,7 +397,6 @@ export function RecordProblem({
                 </p>
                 <p>{t("Recording ends automatically after 60 minutes.")}</p>
                 {elapsed < 30 && <p>{t("Wait at least 30 seconds before finishing.")}</p>}
-                {!reproduced && <p>{t("Tick the box below to enable Finish.")}</p>}
                 <label className="flex items-center gap-2">
                   <input
                     type="checkbox"
@@ -432,8 +437,15 @@ export function RecordProblem({
               <ul className="space-y-1 text-sm">
                 {(capture.observations ?? []).map((o, i) => (
                   <li key={`${o.at}-${o.kind}-${i}`}>
-                    {o.kind}
+                    {o.textKey ? t(o.textKey) : t("The app made a request")}
                     {o.count ? ` ×${o.count}` : ""} {o.route ?? ""}
+                    {o.beforeRecording ? ` · ${t("Before recording started")}` : ""}
+                    {o.beforeRecording && o.status ? ` · ${t("Status")} ${o.status}` : ""}
+                    {o.beforeRecording && o.durationMs
+                      ? ` · ${t("{value} ms", { value: o.durationMs })}`
+                      : ""}
+                    {o.outcome ? ` · ${supportOutcomeText(o.outcome)}` : ""}
+                    {o.uncorrelated ? ` · ${t("Device not identified.")}` : ""}
                   </li>
                 ))}
                 {(capture.observations ?? []).length === 0 && (
@@ -460,11 +472,6 @@ export function RecordProblem({
             )}
             {canSeal && (
               <div className="space-y-2 text-sm">
-                <p>
-                  {t(
-                    "These choices control the ZIP. The summary lists the exact values before download.",
-                  )}
-                </p>
                 <label className="flex items-center gap-2">
                   <input
                     type="checkbox"
@@ -502,7 +509,9 @@ export function RecordProblem({
             )}
             {finished && capture.preview && (
               <div className="space-y-2 text-sm">
-                <p>{capture.preview.identity.explanation}</p>
+                {recordingIdentityText(capture.preview.identity).map((line) => (
+                  <p key={line}>{line}</p>
+                ))}
                 {(capture.preview.identity.usernames ?? []).length > 0 && (
                   <p>
                     {t("Usernames")}: {capture.preview.identity.usernames?.join(", ")}
@@ -513,21 +522,13 @@ export function RecordProblem({
                     {t("Addresses")}: {capture.preview.identity.addresses?.join(", ")}
                   </p>
                 )}
-                <p className="text-fg-muted">{capture.preview.redaction}</p>
+                <p className="text-fg-muted">{recordingRedactionText(capture.preview.redaction)}</p>
                 <ul className="text-fg-muted">
                   {capture.coverage
                     .filter((g) => g.collector !== "device")
-                    .map((g) => (
-                      <li key={`${g.collector}-${g.status}`}>
-                        {g.collector === "events" && g.status === "partial" ? (
-                          t(
-                            "Some earlier activity may be missing because the server received too many events before you chose a device.",
-                          )
-                        ) : (
-                          <>
-                            {g.collector}: {g.detail}
-                          </>
-                        )}
+                    .map((g, index) => (
+                      <li key={`${g.collector}-${g.status}-${index}`}>
+                        {recordingCoverageText(g)}
                       </li>
                     ))}
                 </ul>

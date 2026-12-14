@@ -328,7 +328,7 @@ func TestRecordOwnerSavesTheRecordingAsAProblem(t *testing.T) {
 	ctx := context.Background()
 	rec := Recorded{CaptureID: "abc123", Category: "playback", Note: "freezes at the intro",
 		Device: &Ref{ID: "tv-1", Name: "Den TV"}, Started: c.now().Add(-time.Minute), Finished: c.now(),
-		Steps: []TimelineEntry{{At: c.now().Add(-30 * time.Second), Kind: KindEvent, Text: "Play was pressed"}}}
+		Steps: []TimelineEntry{{At: c.now().Add(-30 * time.Second), Kind: KindEvent, Text: "Play was pressed (4 times)"}}}
 	id, err := s.RecordOwner(ctx, rec)
 	if err != nil {
 		t.Fatal(err)
@@ -343,8 +343,14 @@ func TestRecordOwnerSavesTheRecordingAsAProblem(t *testing.T) {
 	if p.Type != TypeRecorded || p.Status != StatusOpen || p.Headline != "You recorded a problem on Den TV" || p.HeadlineKey == "" {
 		t.Fatalf("problem = %+v", p.Summary)
 	}
-	if len(p.Timeline) != 3 || p.Timeline[0].Detail["note"] != "freezes at the intro" || p.Timeline[1].Text != "Play was pressed" {
+	if len(p.Timeline) != 3 || p.Timeline[0].Detail["note"] != "freezes at the intro" {
 		t.Fatalf("timeline = %+v", p.Timeline)
+	}
+	if p.Timeline[0].TextKey != "You started recording" || p.Timeline[2].TextKey != "You finished recording" {
+		t.Fatalf("recording boundary keys = %q, %q", p.Timeline[0].TextKey, p.Timeline[2].TextKey)
+	}
+	if step := p.Timeline[1]; step.Text != "Play was pressed (4 times)" || step.TextKey != "Play was pressed" || step.Count != 4 {
+		t.Fatalf("recorded step = %+v", step)
 	}
 	last := p.Timeline[2]
 	if len(last.Logs) != 1 || last.Logs[0].Attrs["token"] == "secret" {

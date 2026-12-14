@@ -287,8 +287,12 @@ func (g *writeGate) acquire(ctx context.Context) error {
 			}
 			if wait >= time.Second {
 				storeLog().Warn("sqlite writer waited", args...)
-			} else if wait >= 20*time.Millisecond && debuggate.Enabled(ctx, slog.Default()) {
-				storeLog().Debug("sqlite writer waited", args...)
+			} else if wait >= 20*time.Millisecond {
+				if debuggate.Enabled(ctx, slog.Default()) {
+					storeLog().DebugContext(ctx, "sqlite writer waited", args...)
+				} else {
+					storeLog().DebugContext(ctx, "sqlite writer waited", "wait", wait)
+				}
 			}
 			return nil
 		case <-ctx.Done():

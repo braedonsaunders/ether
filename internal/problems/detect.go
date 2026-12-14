@@ -745,6 +745,9 @@ func (s *Service) Get(ctx context.Context, id string) (*Problem, error) {
 	if err != nil {
 		return nil, err
 	}
+	if r.Type == TypeRecorded {
+		localizeRecordedTimeline(tl)
+	}
 	related, err := s.related(ctx, id)
 	if err != nil {
 		return nil, err
