@@ -159,6 +159,7 @@ type Registrar struct {
 
 	wake               chan struct{}
 	mapWake            chan struct{} // RunPortMapping
+	trustRunMu         sync.Mutex    // one certificate trust check at a time (registrar loop or RunCertTrust)
 	presenceWake       chan struct{}
 	publicationMu      sync.Mutex
 	publicationRunMu   sync.Mutex
@@ -421,6 +422,27 @@ func (r *Registrar) RunPortMapping(ctx context.Context) {
 			return
 		case <-t.C:
 		case <-r.mapWake:
+		}
+	}
+}
+
+// RunCertTrust keeps this node's certificate trust result current until ctx
+// ends. The registrar loop only runs on a cluster leader, but every node
+// serves the shared plex.direct certificate on its own listener, so every
+// node checks its own: without this a follower's console never gets past
+// "Checking certificate". refreshCertTrust's freshness rules decide when a
+// tick actually dials.
+func (r *Registrar) RunCertTrust(ctx context.Context) {
+	t := time.NewTicker(r.o.Tick)
+	defer t.Stop()
+	for {
+		if cfg := r.o.Config.Read(); !cfg.Plex.SkipPlexDirectCert() {
+			r.refreshCertTrust(ctx)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
 		}
 	}
 }
@@ -1509,6 +1531,13 @@ func (r *Registrar) refreshCertTrust(ctx context.Context) {
 	if r.o.Certs == nil || ctx.Err() != nil {
 		return
 	}
+	// On a cluster leader both the registrar loop and RunCertTrust call
+	// this. Two overlapping handshakes would count one failure twice and
+	// confirm a "handshake" warning early, so the second caller skips.
+	if !r.trustRunMu.TryLock() {
+		return
+	}
+	defer r.trustRunMu.Unlock()
 	info := r.o.Certs.Info()
 	if !info.Present || info.SelfSigned || r.certTrustFresh(info) {
 		return

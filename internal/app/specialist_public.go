@@ -83,6 +83,7 @@ func (a *App) runPublicRole(ctx context.Context) error {
 	if a.cfg.Get().Server.NodeRoles.Has(config.RoleServer) {
 		background.start(func() { a.runRegistrarAsLeader(ctx) })
 		background.start(func() { a.registrar.RunPortMapping(ctx) })
+		background.start(func() { a.registrar.RunCertTrust(ctx) })
 		if a.registrar != nil {
 			a.registrar.ListenerReady()
 		}

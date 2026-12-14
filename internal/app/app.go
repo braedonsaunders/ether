@@ -1161,6 +1161,7 @@ func (a *App) Run(ctx context.Context) error {
 		if a.clustered() {
 			background.start(func() { a.runRegistrarAsLeader(ctx) })
 			background.start(func() { a.registrar.RunPortMapping(ctx) })
+			background.start(func() { a.registrar.RunCertTrust(ctx) })
 		} else if err := a.registrar.Start(ctx); err != nil {
 			a.log.Warn("plex.tv registrar", "err", err)
 		}
