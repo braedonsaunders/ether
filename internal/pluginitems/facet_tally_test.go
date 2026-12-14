@@ -502,6 +502,16 @@ func TestMigration17BackfillFromPre17Schema(t *testing.T) {
 	}
 
 	// Restore the pre-17 schema used by this fixture.
+	if store.DialectOf(db) == store.Postgres {
+		if _, err := db.ExecContext(ctx, `
+DROP TRIGGER plugin_item_search_title ON plugin_items;
+ALTER TABLE plugin_items DROP COLUMN title_fold;
+DROP FUNCTION plugin_item_search_title();
+DROP FUNCTION plugin_search_vector(text, tsvector);
+`); err != nil {
+			t.Fatalf("rollback PostgreSQL Unicode search schema: %v", err)
+		}
+	}
 	for _, stmt := range []string{
 		`DROP TABLE IF EXISTS plugin_item_person_tally`,
 		`DROP INDEX IF EXISTS plugin_item_field_tally_count`,

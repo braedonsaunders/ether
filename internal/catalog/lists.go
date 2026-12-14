@@ -10,7 +10,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
@@ -889,8 +888,9 @@ func (c *Catalog) searchLiteral(ctx context.Context, query, types string, year, 
 	if memoRatings {
 		columns += ", " + storedEnforcementSQL("catalog_titles") + " AS _stored_enforcement"
 	}
-	if store.DialectOf(c.db) == store.Postgres && !bounded && utf8.RuneCountInString(query) >= 3 {
-		q, args = searchLiteralPostgresQuery(query, types, adult, pop, gateWhere, gateArgs, year, n, memoRatings)
+	folded := c.pgSearchReady.Load()
+	if store.DialectOf(c.db) == store.Postgres && !bounded && postgresTitleHasTrigrams(query, folded) {
+		q, args = searchLiteralPostgresQuery(query, types, adult, pop, gateWhere, gateArgs, year, n, memoRatings, folded)
 	} else {
 		match, matchArgs := c.titleMatch("", query)
 		if bounded {
@@ -931,19 +931,19 @@ func (c *Catalog) searchLiteral(ctx context.Context, query, types string, year, 
 // matching into a UNION of two bounded top-N legs so PostgreSQL uses its
 // pg_trgm BitmapOr plan on catalog_titles and catalog_alt_titles_title_trgm
 // without scanning catalog_titles or fetching matching heap blocks twice.
-func searchLiteralPostgresQuery(query, types, adult, pop, gateWhere string, gateArgs []any, year, n int, memoRatings bool) (string, []any) {
-	like := "%" + escapeLike(query) + "%"
+func searchLiteralPostgresQuery(query, types, adult, pop, gateWhere string, gateArgs []any, year, n int, memoRatings, folded bool) (string, []any) {
+	primary, alternate, primaryArgs, alternateArgs := postgresTitlePredicates("", query, folded)
 	legs := []struct {
 		cond string
 		args []any
 	}{
 		{
-			cond: `(title ILIKE ? ESCAPE '\' OR original_title ILIKE ? ESCAPE '\')`,
-			args: []any{like, like},
+			cond: primary,
+			args: primaryArgs,
 		},
 		{
-			cond: `catalog_titles.key IN (SELECT a.key FROM catalog_alt_titles a WHERE a.title ILIKE ? ESCAPE '\')`,
-			args: []any{like},
+			cond: `catalog_titles.key IN (SELECT a.key FROM catalog_alt_titles a WHERE ` + alternate + `)`,
+			args: alternateArgs,
 		},
 	}
 	parts := make([]string, 0, len(legs))

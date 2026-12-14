@@ -35,9 +35,10 @@ func CanSaveTitleSearch(query string) bool {
 }
 
 // TitleSearchKeys uses the same title, original title and alternate title
-// predicate as Browse, including the database's own case matching.
+// predicate as Browse.
 func (m *Mirror) TitleSearchKeys(ctx context.Context, query string) (map[core.RatingKey]bool, error) {
-	predicate, args := titleMatchForDialect(store.DialectOf(m.db), "t.", query)
+	d := store.DialectOf(m.db)
+	predicate, args := titleMatchForDialect(d, "t.", query, d == store.Postgres && postgresTitleFoldReady(ctx, m.db))
 	rows, err := m.db.QueryContext(ctx, "SELECT t.key FROM catalog_titles t WHERE "+predicate, args...)
 	if err != nil {
 		return nil, err

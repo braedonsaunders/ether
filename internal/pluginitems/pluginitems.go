@@ -611,6 +611,7 @@ type Service struct {
 	playlistReverseReady atomic.Bool
 	playlistIndexDone    chan struct{}
 	playlistOrderDone    chan struct{}
+	searchUpgradeDone    chan struct{}
 }
 
 // New opens the pluginitems Service over a migrated database.
@@ -687,6 +688,8 @@ func New(ctx context.Context, db *sql.DB, o Options) (*Service, error) {
 	if store.DialectOf(db) == store.Postgres {
 		s.playlistIndexDone = make(chan struct{})
 		go s.runPlaylistIndexWorker()
+		s.searchUpgradeDone = make(chan struct{})
+		go s.runPostgresSearchUpgrade()
 	}
 	s.playlistOrderDone = make(chan struct{})
 	go s.backfillPlaylistOrder()

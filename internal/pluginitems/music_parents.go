@@ -117,7 +117,7 @@ func appendMusicSearch(where string, args []any, search string, isPG bool) (stri
 		return where, args
 	}
 	if isPG {
-		return where + " AND i.search_tsv @@ to_tsquery('simple', ?)", append(args, buildPostgresTSQuery(tokens))
+		return where + " AND i.search_tsv @@ CAST(? AS tsquery)", append(args, buildPostgresTSQuery(tokens))
 	}
 	return where + " AND i.seq IN (SELECT rowid FROM plugin_item_fts WHERE plugin_item_fts MATCH ?)",
 		append(args, buildSQLiteFTSMatch(tokens))

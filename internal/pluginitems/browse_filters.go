@@ -59,7 +59,7 @@ func buildSQLiteFTSMatch(tokens []string) string {
 }
 
 // buildPostgresTSQuery formats tokenized query terms into a PostgreSQL
-// to_tsquery('simple', ...) expression matching searchPostgres's exact rules.
+// tsquery literal without passing Go's case-folded tokens through the native parser.
 func buildPostgresTSQuery(tokens []string) string {
 	return postgresSearchTerms(tokens, "")
 }
@@ -71,12 +71,13 @@ func buildPostgresTitleTSQuery(tokens []string) string {
 func postgresSearchTerms(tokens []string, weight string) string {
 	parts := make([]string, 0, len(tokens))
 	for i, tok := range tokens {
+		term := "'" + tok + "'" // tokenizeSearchQuery admits only letters and digits.
 		if searchTokenPrefix(tok, i, len(tokens)) {
-			tok += ":*" + weight
+			term += ":*" + weight
 		} else if weight != "" {
-			tok += ":" + weight
+			term += ":" + weight
 		}
-		parts = append(parts, tok)
+		parts = append(parts, term)
 	}
 	return strings.Join(parts, " & ")
 }
@@ -277,7 +278,7 @@ func appendBrowseExcludeQuery(where *strings.Builder, args *[]any, excludeQuery 
 		return
 	}
 	if isPG {
-		where.WriteString(` AND NOT (i.search_tsv @@ to_tsquery('simple', ?))`)
+		where.WriteString(` AND NOT (i.search_tsv @@ CAST(? AS tsquery))`)
 		*args = append(*args, buildPostgresTSQuery(tokens))
 		return
 	}

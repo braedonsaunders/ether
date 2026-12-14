@@ -400,7 +400,7 @@ LIMIT 11`, int64(20), "album", "genres", "label", "North", "parentLabel", "North
 	if !strings.Contains(pgSQL, "EXISTS (SELECT 1 FROM plugin_item_fields f WHERE f.item_ref = i.item_ref") ||
 		!strings.Contains(pgSQL, " OR ") ||
 		!strings.Contains(pgSQL, "md5(f.v_text)") ||
-		!strings.Contains(pgSQL, "NOT (i.search_tsv @@ to_tsquery('simple', ?))") {
+		!strings.Contains(pgSQL, "NOT (i.search_tsv @@ CAST(? AS tsquery))") {
 		t.Fatalf("unexpected Postgres filter SQL: %s", pgSQL)
 	}
 }

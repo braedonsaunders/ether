@@ -1554,12 +1554,7 @@ LIMIT ?`
 		}
 		for _, r := range batch {
 			if isPG {
-				if _, err := tx.ExecContext(ctx, `
-UPDATE plugin_items
-SET search_tsv = setweight(to_tsvector('simple', ?), 'A')
-WHERE item_ref = ?
-  AND search_tsv IS DISTINCT FROM setweight(to_tsvector('simple', ?), 'A')`,
-					r.title, r.itemRef, r.title); err != nil {
+				if err := writeReindexFTS(ctx, tx, true, []reindexFTSWrite{{title: r.title, itemRef: r.itemRef}}); err != nil {
 					tx.Rollback()
 					return err
 				}
@@ -1939,12 +1934,16 @@ type reindexFTSWrite struct {
 func writeReindexFTS(ctx context.Context, tx *sql.Tx, isPG bool, ftsWrites []reindexFTSWrite) error {
 	if isPG {
 		for _, fw := range ftsWrites {
+			args := append(postgresSearchDocumentArgs(fw.title, fw.fields, fw.people), fw.itemRef, fw.itemRef)
 			if _, err := tx.ExecContext(ctx, `
-UPDATE plugin_items
-SET search_tsv = setweight(to_tsvector('simple', ?), 'A') || setweight(to_tsvector('simple', ?), 'B') || setweight(to_tsvector('simple', ?), 'C')
-WHERE item_ref = ?
-  AND search_tsv IS DISTINCT FROM (setweight(to_tsvector('simple', ?), 'A') || setweight(to_tsvector('simple', ?), 'B') || setweight(to_tsvector('simple', ?), 'C'))`,
-				fw.title, fw.fields, fw.people, fw.itemRef, fw.title, fw.fields, fw.people); err != nil {
+WITH doc AS MATERIALIZED (SELECT `+postgresSearchDocument+` AS vector), changed AS (
+	UPDATE plugin_items i
+	SET search_tsv=doc.vector, title_fold=ether_search_lower(normalize(i.title,NFC))
+	FROM doc WHERE i.item_ref=? AND i.search_tsv IS DISTINCT FROM doc.vector
+)
+UPDATE plugin_items i
+SET title_fold=ether_search_lower(normalize(i.title,NFC))
+FROM doc WHERE i.item_ref=? AND i.title_fold IS NULL AND i.search_tsv IS NOT DISTINCT FROM doc.vector`, args...); err != nil {
 				return err
 			}
 		}

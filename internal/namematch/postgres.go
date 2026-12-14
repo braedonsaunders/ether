@@ -24,8 +24,9 @@ $$;`
 }
 
 // PostgresFoldFunction exposes Fold as SQL for substring filters over labels.
+// Catalog and stats migrations can install this definition in either order.
 func PostgresFoldFunction() string {
-	return `CREATE FUNCTION namematch_fold(text) RETURNS text
+	return `CREATE OR REPLACE FUNCTION namematch_fold(text) RETURNS text
 LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE AS $$ SELECT ` + postgresFoldExpression() + ` $$;`
 }
 

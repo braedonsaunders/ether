@@ -654,6 +654,10 @@ func (s *Service) applyUpsertChunk(ctx context.Context, tx *sql.Tx, kind KindRec
 		it.Key = core.PluginKey(seq)
 
 		if isPG {
+			args := []any{string(it.Ref), seq, pluginID, kindKey, int64(kind.LibraryID), it.ID, p.parentRef, it.Level, it.Index, trackOrderKey(*it, p.parentRef),
+				it.Title, it.SortTitle, it.Summary, it.Year, it.Released, it.Rating, p.ratingLevel, p.playableInt, it.ChildCount, it.LeafCount,
+				p.unavailableStr, p.hintsStr, p.fieldsStr, it.ETag, addedAt, nowUnix, seenAt, pinInt, p.hash, it.Recording}
+			args = append(args, postgresSearchDocumentArgs(it.Title, v.SearchFields, v.SearchPeople)...)
 			if _, err := tx.ExecContext(ctx, `
 INSERT INTO plugin_items(
 	item_ref, seq, plugin_id, kind_key, library_id, external_id, parent_ref, level, idx, track_order,
@@ -663,7 +667,7 @@ INSERT INTO plugin_items(
 	?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
 	?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
 	?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?,
-	setweight(to_tsvector('simple', ?), 'A') || setweight(to_tsvector('simple', ?), 'B') || setweight(to_tsvector('simple', ?), 'C')
+	`+postgresSearchDocument+`
 ) ON CONFLICT(item_ref) DO UPDATE SET
 	parent_ref   = excluded.parent_ref,
 	level        = excluded.level,
@@ -689,12 +693,7 @@ INSERT INTO plugin_items(
 	pinned       = CASE WHEN plugin_items.pinned <> 0 OR excluded.pinned <> 0 THEN 1 ELSE 0 END,
 	content_hash = excluded.content_hash,
 	recording    = excluded.recording,
-	search_tsv   = excluded.search_tsv`,
-				string(it.Ref), seq, pluginID, kindKey, int64(kind.LibraryID), it.ID, p.parentRef, it.Level, it.Index, trackOrderKey(*it, p.parentRef),
-				it.Title, it.SortTitle, it.Summary, it.Year, it.Released, it.Rating, p.ratingLevel, p.playableInt, it.ChildCount, it.LeafCount,
-				p.unavailableStr, p.hintsStr, p.fieldsStr, it.ETag, addedAt, nowUnix, seenAt, pinInt, p.hash, it.Recording,
-				it.Title, v.SearchFields, v.SearchPeople,
-			); err != nil {
+	search_tsv   = excluded.search_tsv`, args...); err != nil {
 				return 0, fmt.Errorf("pluginitems: kind item %q: %w", it.ID, err)
 			}
 		} else {

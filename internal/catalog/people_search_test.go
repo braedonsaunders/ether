@@ -16,7 +16,10 @@ func TestPeopleSearchMigrationBackfillAndDiacritics(t *testing.T) {
 	ctx := context.Background()
 	// Seed the previous schema, then run the real name index migration
 	// against the existing credits.
-	before := store.WithMigrationCeiling(ctx, map[string]int{"catalog_bulk": 2})
+	before := store.WithMigrationCeiling(ctx, map[string]int{
+		"catalog_bulk":         2,
+		"catalog_unicode_fold": 1, // Version 2 indexes the search_terms column added by catalog_bulk/3.
+	})
 	db, err := store.OpenMemory(before)
 	if err != nil {
 		t.Fatal(err)

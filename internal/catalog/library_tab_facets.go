@@ -309,7 +309,7 @@ func (c *Catalog) libraryFacetCollectionsSQL(
 		having := `HAVING ` + nameExpr + ` <> ''`
 		if rawQuery != "" {
 			if isPG {
-				having += ` AND catalog_fold_person_name(` + nameExpr + `) LIKE ? ESCAPE '\'`
+				having += ` AND namematch_fold(` + nameExpr + `) LIKE ? ESCAPE '\'`
 				qArgs = append(qArgs, foldedLikeArg)
 			} else {
 				matchedIDs := c.foldedMatchingCollectionIDs(ctx, foldedQuery)
@@ -662,7 +662,14 @@ func (c *Catalog) libraryFacetPeopleSearch(
 	if store.DialectOf(c.db) == store.Postgres {
 		var conds []string
 		for _, tok := range terms.Split {
-			if utf8.RuneCountInString(tok) < 3 {
+			if c.pgSearchReady.Load() && utf8.RuneCountInString(tok) >= 3 {
+				conds = append(conds, `(ether_search_key(p.search_terms) LIKE ? AND strpos(namematch_fold(p.name),?)>0)`)
+				nameArgs = append(nameArgs, store.PostgresSearchPattern(tok), tok)
+			} else if c.pgSearchReady.Load() {
+				expr := personPrefixExpression(namematch.Terms{Split: []string{tok}}, "'", ":*", " & ", " | ")
+				conds = append(conds, `(`+postgresPersonLexemes+` @@ CAST(? AS tsquery) AND namematch_fold(p.name) LIKE ? ESCAPE '\')`)
+				nameArgs = append(nameArgs, expr, escapeLike(tok)+"%")
+			} else if utf8.RuneCountInString(tok) < 3 {
 				conds = append(conds, `(catalog_fold_person_name(p.name) COLLATE "C") LIKE ? ESCAPE '\'`)
 				nameArgs = append(nameArgs, escapeLike(tok)+"%")
 			} else {

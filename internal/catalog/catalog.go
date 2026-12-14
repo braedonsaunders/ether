@@ -282,6 +282,7 @@ type Catalog struct {
 	ownerIncludes            ownerIncludeCache
 	visibility               *libraryfilter.Filter // every rule: browsing and discovery
 	searchVis                *libraryfilter.Filter // rules scoped everywhere: explicit search
+	pgSearchReady            atomic.Bool
 	db                       *sql.DB
 	metadataReadDB           *sql.DB
 	remote                   atomic.Pointer[tmdbRef]
@@ -680,6 +681,14 @@ func New(db *sql.DB, client TMDB, cfg config.Catalog, log *slog.Logger, opts ...
 	c.loadTitleIndexState(ctx)
 	c.ftsFold = ftsFoldAvailable(ctx, db)
 	c.personFold = personFoldAvailable(ctx, db)
+	if store.DialectOf(db) == store.Postgres {
+		ready := true
+		for _, index := range postgresSearchIndexes {
+			valid, err := store.PostgresIndexValid(ctx, db, index.name)
+			ready = ready && err == nil && valid
+		}
+		c.pgSearchReady.Store(ready)
+	}
 	c.startupContext = nil
 	return c, nil
 }

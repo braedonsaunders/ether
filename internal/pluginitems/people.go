@@ -178,7 +178,20 @@ LIMIT ?`, args...)
 		var where strings.Builder
 		where.WriteString(`i.library_id = ? AND f.field IN (` + strings.Join(placeholders, ",") + `) AND f.v_int <> 0 AND f.v_int > 0 AND f.v_text <> ''`)
 		d := store.DialectOf(s.db)
+		exact := store.FoldEqSQL(d, "MIN(f.v_text)", exactNorm)
+		if d == store.Postgres {
+			exact = `ether_search_lower(normalize(MIN(f.v_text),NFC))=?`
+		}
 		for _, tok := range tokens {
+			if d == store.Postgres {
+				if folded := FoldFieldText(tok); len(folded) >= 2 {
+					where.WriteString(` AND ether_search_key(f.v_fold) LIKE ?`)
+					args = append(args, store.PostgresSearchPattern(folded))
+				}
+				where.WriteString(` AND strpos(ether_search_lower(normalize(f.v_text,NFC)),?)>0`)
+				args = append(args, tok)
+				continue
+			}
 			pat := "%" + escapeLike(tok) + "%"
 			where.WriteString(` AND ` + store.FoldLikeSQL(d, "f.v_text", pat))
 			args = append(args, pat)
@@ -195,7 +208,7 @@ JOIN plugin_items i ON i.item_ref = f.item_ref
 WHERE `+where.String()+`
 GROUP BY f.v_int
 ORDER BY
-	CASE WHEN `+store.FoldEqSQL(d, "MIN(f.v_text)", exactNorm)+` THEN 0 ELSE 1 END ASC,
+	CASE WHEN `+exact+` THEN 0 ELSE 1 END ASC,
 	cnt DESC,
 	display_name ASC
 LIMIT ?`, qArgs...)

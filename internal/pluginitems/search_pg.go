@@ -12,7 +12,7 @@ func (s *Service) searchPostgres(ctx context.Context, q SearchQuery, tokens []st
 
 	var where strings.Builder
 	args := []any{int64(q.LibraryID), tsQuery}
-	where.WriteString(`i.library_id = ? AND i.search_tsv @@ to_tsquery('simple', ?)`)
+	where.WriteString(`i.library_id = ? AND i.search_tsv @@ CAST(? AS tsquery)`)
 	if len(q.Levels) > 0 {
 		placeholders := make([]string, len(q.Levels))
 		for idx, lv := range q.Levels {
@@ -70,16 +70,19 @@ func (s *Service) searchPostgres(ctx context.Context, q SearchQuery, tokens []st
 		return BrowsePage{}, err
 	}
 	exactTitle, exactSort, prefixTitle, prefixSort := searchTitleTierArgs(q.Query)
+	const titleFold = `COALESCE(i.title_fold,ether_search_lower(normalize(i.title,NFC)))`
+	const exact = `(` + titleFold + ` = ? OR i.sort_title = ?)`
+	const prefix = `(` + titleFold + ` LIKE ? ESCAPE '\' OR i.sort_title LIKE ? ESCAPE '\')`
 	relevanceSQL := `	CASE
-		WHEN LOWER(i.title) = ? OR i.sort_title = ? THEN 0
-		WHEN LOWER(i.title) LIKE ? ESCAPE '\' OR i.sort_title LIKE ? ESCAPE '\' THEN 1
+		WHEN ` + exact + ` THEN 0
+		WHEN ` + prefix + ` THEN 1
 		ELSE 2
 	END ASC,
 	CASE
-		WHEN LOWER(i.title) = ? OR i.sort_title = ? OR LOWER(i.title) LIKE ? ESCAPE '\' OR i.sort_title LIKE ? ESCAPE '\' THEN i.rating
+		WHEN ` + exact + ` OR ` + prefix + ` THEN i.rating
 		ELSE 0
 	END DESC,
-	ts_rank(i.search_tsv, to_tsquery('simple', ?)) DESC,
+	ts_rank(i.search_tsv, CAST(? AS tsquery)) DESC,
 	i.rating DESC,
 	i.sort_title ASC,
 	i.item_ref ASC`

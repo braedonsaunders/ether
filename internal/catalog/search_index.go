@@ -10,12 +10,9 @@ import (
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
-// Title search uses a trigram index, so a substring match costs a lookup of
-// the query's trigrams instead of a LIKE over every catalogue row. On SQLite
-// it is an external-content FTS5 table kept in step by triggers; on
-// PostgreSQL a pg_trgm GIN index, which the planner applies to the same
-// ILIKE predicate, when the server has the extension (otherwise searches
-// fall back to a scan, as before).
+// Title search uses a trigram index. SQLite maintains FTS5 with triggers.
+// PostgreSQL maintains GIN keys on the folded text, with the original indexes
+// available while the replacement keys build after an upgrade.
 func init() {
 	store.Register("catalog", 16, `
 CREATE VIRTUAL TABLE catalog_titles_fts USING fts5(title, original_title, content='catalog_titles', content_rowid='key', tokenize='trigram');
@@ -142,15 +139,14 @@ CREATE INDEX catalog_titles_type_browse_count ON catalog_titles(type, browsable,
 // original name or one of its alternative titles (romanized and regional
 // names, so "Sousou no Frieren" finds Frieren). alias qualifies the
 // catalogue's columns ("t." or "", meaning catalog_titles itself). For queries
-// of three or more characters, SQLite uses its FTS5 trigram tables (when there
-// are no LIKE metacharacters) and PostgreSQL splits the alternatives into a
-// UNION so the planner uses its pg_trgm GIN indexes instead of falling back to
-// a sequential scan under OR EXISTS; anything else keeps the plain LIKE.
+// that provide trigrams, PostgreSQL splits the alternatives into a UNION so
+// each leg can use its GIN index. SQLite uses FTS5 for plain terms of three or
+// more characters.
 func (c *Catalog) titleMatch(alias, query string) (string, []any) {
-	return titleMatchForDialect(store.DialectOf(c.db), alias, query)
+	return titleMatchForDialect(store.DialectOf(c.db), alias, query, c.pgSearchReady.Load())
 }
 
-func titleMatchForDialect(d store.Dialect, alias, query string) (string, []any) {
+func titleMatchForDialect(d store.Dialect, alias, query string, postgresFold bool) (string, []any) {
 	if alias == "" {
 		// Qualified, so the alternative-title subquery's key never binds to
 		// its own table.
@@ -161,12 +157,49 @@ func titleMatchForDialect(d store.Dialect, alias, query string) (string, []any) 
 		return alias + `key IN (SELECT rowid FROM catalog_titles_fts WHERE title LIKE ? UNION SELECT rowid FROM catalog_titles_fts WHERE original_title LIKE ?
 			UNION SELECT a.key FROM catalog_alt_titles a WHERE a.rowid IN (SELECT rowid FROM catalog_alt_titles_fts WHERE title LIKE ?))`, []any{like, like, like}
 	}
-	if d == store.Postgres && utf8.RuneCountInString(query) >= 3 {
-		return alias + `key IN (SELECT key FROM catalog_titles WHERE title ILIKE ? ESCAPE '\' OR original_title ILIKE ? ESCAPE '\'
-			UNION SELECT a.key FROM catalog_alt_titles a WHERE a.title ILIKE ? ESCAPE '\')`, []any{like, like, like}
+	if d == store.Postgres {
+		if postgresTitleHasTrigrams(query, postgresFold) {
+			primary, alternate, primaryArgs, alternateArgs := postgresTitlePredicates("", query, postgresFold)
+			return alias + `key IN (SELECT key FROM catalog_titles WHERE ` + primary + `
+				UNION SELECT a.key FROM catalog_alt_titles a WHERE ` + alternate + `)`, append(primaryArgs, alternateArgs...)
+		}
+		return postgresTitleMatchRow(alias, query, postgresFold)
 	}
 	op := store.Like(d)
 	return "(" + alias + "title " + op + ` ? ESCAPE '\' OR ` + alias + "original_title " + op + ` ? ESCAPE '\' OR EXISTS (SELECT 1 FROM catalog_alt_titles a WHERE a.key=` + alias + "key AND a.title " + op + ` ? ESCAPE '\'))`, []any{like, like, like}
+}
+
+func postgresTitleHasTrigrams(query string, folded bool) bool {
+	if folded {
+		// Two UTF-8 bytes give four hex digits, even for a single non-ASCII rune.
+		return len(strings.ToLower(query)) >= 2
+	}
+	return utf8.RuneCountInString(query) >= 3
+}
+
+func postgresTitlePredicates(alias, query string, folded bool) (primary, alternate string, primaryArgs, alternateArgs []any) {
+	if !folded {
+		like := "%" + escapeLike(query) + "%"
+		return `(` + alias + `title ILIKE ? ESCAPE '\' OR ` + alias + `original_title ILIKE ? ESCAPE '\')`,
+			`a.title ILIKE ? ESCAPE '\'`, []any{like, like}, []any{like}
+	}
+	needle := strings.ToLower(query)
+	match := func(col string) (string, []any) {
+		value := `ether_search_lower(` + col + `)`
+		if len(needle) >= 2 {
+			return `(ether_search_key(` + value + `) LIKE ? AND strpos(` + value + `,?)>0)`, []any{store.PostgresSearchPattern(needle), needle}
+		}
+		return `strpos(` + value + `,?)>0`, []any{needle}
+	}
+	title, titleArgs := match(alias + "title")
+	original, originalArgs := match(alias + "original_title")
+	alternate, alternateArgs = match("a.title")
+	return `(` + title + ` OR ` + original + `)`, alternate, append(titleArgs, originalArgs...), alternateArgs
+}
+
+func postgresTitleMatchRow(alias, query string, folded bool) (string, []any) {
+	primary, alternate, primaryArgs, alternateArgs := postgresTitlePredicates(alias, query, folded)
+	return `(` + primary + ` OR EXISTS (SELECT 1 FROM catalog_alt_titles a WHERE a.key=` + alias + `key AND ` + alternate + `))`, append(primaryArgs, alternateArgs...)
 }
 
 // sqliteTrigramMatch reports whether titleMatch uses the SQLite FTS key set.

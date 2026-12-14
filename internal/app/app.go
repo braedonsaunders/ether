@@ -1141,6 +1141,7 @@ func (a *App) Run(ctx context.Context) error {
 	// caller closes the database) only after they have stopped.
 	// Every node that serves search keeps its own long-tail index.
 	background.start(func() { a.catalog.RunTail(ctx) })
+	background.start(func() { a.catalog.RunPostgresSearchIndexes(ctx) })
 	if parityRunCatalogueWorkers() {
 		background.start(func() { a.cluster.RunAsLeader(ctx, "catalogue sync", a.catalog.RunFeatureWorkers) })
 	}

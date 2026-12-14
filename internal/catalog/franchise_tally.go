@@ -345,7 +345,7 @@ func franchisesCursorDB(ctx context.Context, db *sql.DB, minCount, afterCount, a
 // contains query (case-insensitively), ordered by member_count DESC,
 // collection_id ASC. On SQLite plain ASCII substrings of three or more
 // characters use the trigram FTS index; non-ASCII queries use GLOB-guarded
-// unicode_lower(); on PostgreSQL pg_trgm accelerates LOWER(name) LIKE.
+// unicode_lower(); on PostgreSQL pg_trgm narrows the folded-name matches.
 func (c *Catalog) FranchisesSearch(ctx context.Context, query string, afterCount, afterID, limit int) ([]core.Collection, error) {
 	if limit <= 0 {
 		return nil, nil
@@ -363,8 +363,9 @@ func (c *Catalog) FranchisesSearch(ctx context.Context, query string, afterCount
 		conds = append(conds, "f.collection_id IN (SELECT rowid FROM catalog_franchises_fts WHERE name LIKE ?)")
 		args = append(args, "%"+q+"%")
 	}
-	conds = append(conds, store.FoldLikeSQL(d, "COALESCE(NULLIF(f.name,''), cc.name, '')", like))
-	args = append(args, like)
+	match, matchArgs := c.franchiseNameMatch(q, like)
+	conds = append(conds, match)
+	args = append(args, matchArgs...)
 	if afterID > 0 {
 		conds = append(conds, "f.member_count<=? AND (f.member_count<? OR f.collection_id>?)")
 		args = append(args, afterCount, afterCount, afterID)
@@ -384,6 +385,30 @@ func (c *Catalog) FranchisesSearch(ctx context.Context, query string, afterCount
 	}
 	defer rows.Close()
 	return scanFranchiseRows(rows)
+}
+
+// Both callers join f (the tally) and cc (the metadata fallback). Split the
+// two name sources so a selective term can drive either trigram index.
+func (c *Catalog) franchiseNameMatch(query, like string) (string, []any) {
+	d := store.DialectOf(c.db)
+	const name = "COALESCE(NULLIF(f.name,''), cc.name, '')"
+	if d != store.Postgres || !c.pgSearchReady.Load() {
+		return store.FoldLikeSQL(d, name, like), []any{like}
+	}
+	if len(query) < 2 {
+		return `strpos(ether_search_lower(` + name + `),?)>0`, []any{query}
+	}
+	pattern := store.PostgresSearchPattern(query)
+	return `f.collection_id IN (
+		SELECT matched.collection_id FROM catalog_franchises matched
+		WHERE matched.member_count>=2 AND matched.name<>''
+		  AND ether_search_key(ether_search_lower(matched.name)) LIKE ? AND strpos(ether_search_lower(matched.name),?)>0
+		UNION ALL
+		SELECT fallback.collection_id FROM catalog_collections names
+		JOIN catalog_franchises fallback ON fallback.collection_id=names.tmdb_id
+		WHERE fallback.member_count>=2 AND fallback.name=''
+		  AND ether_search_key(ether_search_lower(names.name)) LIKE ? AND strpos(ether_search_lower(names.name),?)>0
+	)`, []any{pattern, query, pattern, query}
 }
 
 // HasActiveViewerRules reports whether viewerID has an active catalogue
@@ -552,8 +577,9 @@ func (c *Catalog) FranchisesInSmallFilterAfter(ctx context.Context, f core.Filte
 	extra := ""
 	if q != "" {
 		like := "%" + escapeLike(q) + "%"
-		extra = ` AND ` + store.FoldLikeSQL(store.DialectOf(c.db), "COALESCE(NULLIF(f.name,''), cc.name, '')", like)
-		args = append(args, like)
+		match, matchArgs := c.franchiseNameMatch(q, like)
+		extra = ` AND ` + match
+		args = append(args, matchArgs...)
 	}
 	if afterID != 0 {
 		extra += ` AND (f.member_count < ? OR (f.member_count = ? AND f.collection_id > ?))`
