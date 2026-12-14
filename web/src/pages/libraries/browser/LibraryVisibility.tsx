@@ -92,6 +92,8 @@ function previewableVisibilityRules(rules: VisibilityRule[]): {
   const out: VisibilityRule[] = [];
   const indexMap = new Map<number, number>();
   rules.forEach((g, i) => {
+    // Season rules judge seasons, not titles, so they never change the title preview.
+    if (isSeasonRule(g)) return;
     const kept = g.rules.map(pruneIncompleteCondition).filter((c): c is Rule => c !== null);
     if (kept.length > 0) {
       indexMap.set(i, out.length);
@@ -122,6 +124,7 @@ function metaFor(field: RuleField): FieldMeta | undefined {
   if (!base) return undefined;
   if (field === "title") return { ...base, label: t("Specific titles") };
   if (field === "tag") return base;
+  if (field === "seasonNumber" || field === "seasonTitle") return base;
   const extra = [...base.ops, "unknown" as const, "known" as const];
   if (field === "keyword")
     return { ...base, kind: "facet", facet: "keyword", ops: extra, defaultOp: "in" };
@@ -141,16 +144,45 @@ function metaFor(field: RuleField): FieldMeta | undefined {
 
 const blank = (): Rule => ({ field: "genre", op: "in", value: [] });
 
+const SEASON_FIELDS: RuleField[] = ["seasonNumber", "seasonTitle"];
+
+/** Season rules (mediaType "season") hide a show's matching seasons, not titles. */
+export function isSeasonRule(rule: VisibilityRule): boolean {
+  return rule.mediaType === "season";
+}
+
+export const SPECIALS_RULE_NAME = "Hide specials";
+
+/** The rule the Hide specials switch adds: season 0, or a season named Specials. */
+export function hideSpecialsRule(): VisibilityRule {
+  return {
+    name: SPECIALS_RULE_NAME,
+    action: "hide",
+    mediaType: "season",
+    match: "any",
+    rules: [
+      { field: "seasonNumber", op: "is", value: 0 },
+      { field: "seasonTitle", op: "is", value: "Specials" },
+    ],
+  };
+}
+
+/** Whether rule is the one the Hide specials switch manages. */
+export function isHideSpecialsRule(rule: VisibilityRule): boolean {
+  return isSeasonRule(rule) && rule.name === SPECIALS_RULE_NAME;
+}
+
 function actionOf(rule: VisibilityRule) {
   return rule.action === "show" ? "show" : "hide";
 }
 
 export function isShowOnlyRules(rules: VisibilityRule[]): boolean {
-  return rules.length > 0 && rules.every((rule) => actionOf(rule) === "show");
+  const titleRules = rules.filter((rule) => !isSeasonRule(rule));
+  return titleRules.length > 0 && titleRules.every((rule) => actionOf(rule) === "show");
 }
 
 function hideScopeOf(rule: VisibilityRule): "everywhere" | "discovery" | "library" {
-  if (actionOf(rule) !== "hide") return "everywhere";
+  if (actionOf(rule) !== "hide" || isSeasonRule(rule)) return "everywhere";
   if (rule.scope === "discovery") return "discovery";
   if (rule.scope === "library") return "library";
   return "everywhere";
@@ -198,7 +230,9 @@ export function ruleLabel(
         ? t("Movies")
         : rule.mediaType === "show"
           ? t("TV")
-          : "";
+          : rule.mediaType === "season"
+            ? t("Seasons")
+            : "";
   const hideScope = hideScopeOf(rule);
   const scope =
     hideScope === "discovery"
@@ -289,7 +323,11 @@ export function RulesPanel({
       )
     : ([...FIELDS, "library"] satisfies RuleField[]);
   const newCondition = (): Rule =>
-    pluginLibrary ? newBrowseCondition("year", pluginLibrary.kind) : blank();
+    pluginLibrary
+      ? newBrowseCondition("year", pluginLibrary.kind)
+      : editingSeason
+        ? { field: "seasonNumber", op: "is", value: 0 }
+        : blank();
   const [browse, setBrowse] = useState<"hidden" | "shown" | null>(null);
   const [browseParams, setBrowseParams] = useState(new URLSearchParams());
   // i18n: memo holds no copy
@@ -373,6 +411,7 @@ export function RulesPanel({
       openState?.beforeFallback,
     );
   const editing = open != null ? rules[open] : undefined;
+  const editingSeason = editing ? isSeasonRule(editing) : false;
   const closeRuleDrawer = () => {
     if (
       openState?.isNew &&
@@ -424,9 +463,11 @@ export function RulesPanel({
         mediaType={mediaType ?? editing?.mediaType ?? "mixed"}
         region={region}
         allowedFields={
-          hiddenPluginFields.has(pluginFields[rule.field] ?? "")
-            ? [...allowedFields, rule.field]
-            : allowedFields
+          editingSeason
+            ? SEASON_FIELDS
+            : hiddenPluginFields.has(pluginFields[rule.field] ?? "")
+              ? [...allowedFields, rule.field]
+              : allowedFields
         }
         facetLibraryId={pluginLibrary?.id}
         facetFields={pluginFields}
@@ -823,7 +864,7 @@ export function RulesPanel({
                   ]}
                 />
               </div>
-              {actionOf(editing) === "hide" ? (
+              {actionOf(editing) === "hide" && !isSeasonRule(editing) ? (
                 <div className="space-y-1">
                   <Select
                     aria-label={t("Where to hide")}
@@ -876,28 +917,37 @@ export function RulesPanel({
                   () => update(open, { rules: editing.rules.filter((_, k) => k !== j) }),
                 ),
               )}
-              <Select
-                aria-label={t("Add condition")}
-                value=""
-                onChange={(e) => {
-                  if (e.target.value)
-                    update(open, {
-                      rules: putRule(
-                        editing.rules,
-                        editing.rules.length,
-                        newBrowseCondition(e.target.value, pluginLibrary?.kind),
-                        editing.match,
-                      ),
-                    });
-                }}
-              >
-                <option value="">{t("More conditions")}</option>
-                {browseFields(pluginLibrary?.kind).map(([key, label]) => (
-                  <option key={key} value={key}>
-                    {label}
-                  </option>
-                ))}
-              </Select>
+              {isSeasonRule(editing) ? (
+                <p className="text-xs text-fg-muted">
+                  {t(
+                    "Season rules hide matching seasons and their episodes in every show in this library. Shows themselves stay visible.",
+                  )}
+                </p>
+              ) : null}
+              {!isSeasonRule(editing) ? (
+                <Select
+                  aria-label={t("Add condition")}
+                  value=""
+                  onChange={(e) => {
+                    if (e.target.value)
+                      update(open, {
+                        rules: putRule(
+                          editing.rules,
+                          editing.rules.length,
+                          newBrowseCondition(e.target.value, pluginLibrary?.kind),
+                          editing.match,
+                        ),
+                      });
+                  }}
+                >
+                  <option value="">{t("More conditions")}</option>
+                  {browseFields(pluginLibrary?.kind).map(([key, label]) => (
+                    <option key={key} value={key}>
+                      {label}
+                    </option>
+                  ))}
+                </Select>
+              ) : null}
               <Button
                 size="sm"
                 variant="outline"

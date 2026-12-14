@@ -1,4 +1,4 @@
-import { Badge, Button, PageContainer, toast } from "@braedonsaunders/appkit-ui";
+import { Badge, Button, PageContainer, Switch, toast } from "@braedonsaunders/appkit-ui";
 import { ArrowLeft, Plus, RefreshCw } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useNavigate, useParams, useSearchParams } from "react-router-dom";
@@ -22,7 +22,12 @@ import { LibrarySourceIcon } from "./CatalogueSources";
 import { CatalogBrowser } from "./browser/Catalog";
 import { collectionSpecFromBrowse, hasActiveBrowseFilter } from "./browser/collectionFromBrowse";
 import { LibraryVisibilityWarning } from "./LibraryVisibilityWarning";
-import { RulesPanel, type VisibilityRule } from "./browser/LibraryVisibility";
+import {
+  hideSpecialsRule,
+  isHideSpecialsRule,
+  RulesPanel,
+  type VisibilityRule,
+} from "./browser/LibraryVisibility";
 import { LibrarySettings } from "./LibrarySettings";
 import { LibraryTabsSection } from "./LibraryTabsSection";
 import { LocalFoldersTab, LocalHomeVideosTab, LocalNeedsLookTab } from "./LocalFoldersLibrary";
@@ -66,6 +71,18 @@ function LibraryRulesTab({
   const rules = draft?.rules ?? stored.rules;
   const fallback = draft?.visibilityDefault ?? stored.visibilityDefault;
   const rulesReady = rules.every((g) => g.rules.length > 0 && g.rules.every(isRuleComplete));
+  // Libraries that can hold shows get the Hide specials switch. It only adds
+  // or removes an ordinary season rule, which stays editable in the list.
+  const canHideSpecials =
+    library.mediaType !== "movie" &&
+    library.source !== "plugin" &&
+    library.source !== "local-folders";
+  const specialsHidden = rules.some(isHideSpecialsRule);
+  const setSpecialsHidden = (on: boolean) =>
+    setDraft({
+      rules: on ? [...rules, hideSpecialsRule()] : rules.filter((r) => !isHideSpecialsRule(r)),
+      visibilityDefault: fallback,
+    });
 
   const save = useCallback(async () => {
     if (!draft) return;
@@ -113,6 +130,23 @@ function LibraryRulesTab({
         disabled={saving || dirty}
         onShowUnmatched={() => void showUnmatched()}
       />
+      {canHideSpecials ? (
+        <div className="flex items-center justify-between gap-4 rounded-xl border border-border bg-surface px-5 py-4">
+          <div className="min-w-0">
+            <p className="text-sm font-medium text-fg">{t("Hide specials")}</p>
+            <p className="text-xs text-fg-muted">
+              {t(
+                "Adds a rule that hides season 0 and seasons named Specials in every show in this library. Edit it in the list below, or turn this off to remove it.",
+              )}
+            </p>
+          </div>
+          <Switch
+            checked={specialsHidden}
+            aria-label={t("Hide specials")}
+            onChange={(e) => setSpecialsHidden(e.currentTarget.checked)}
+          />
+        </div>
+      ) : null}
       <RulesPanel
         pluginLibrary={library.source === "plugin" ? library : undefined}
         libraryId={library.id}

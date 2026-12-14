@@ -261,6 +261,7 @@ type App struct {
 	arrFileMigrationDone atomic.Bool
 	manualFileBrowser    manualFileBrowser
 	libProfiles          *libraryProfiles
+	seasonRules          seasonRuleCache // library season rules (season_rules.go)
 	catalog              *catalog.Catalog
 	catalogJobs          context.Context
 	metadataSources      *core.MetadataSources
