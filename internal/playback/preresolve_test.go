@@ -431,3 +431,212 @@ func TestWarmResyncCancelsUnclaimedWork(t *testing.T) {
 		t.Fatal("resync retained warm entries")
 	}
 }
+
+func prefetchCalls(h *harness) []prefetchCall {
+	h.engine.mu.Lock()
+	defer h.engine.mu.Unlock()
+	return append([]prefetchCall(nil), h.engine.prefetch...)
+}
+
+func waitPrefetchCalls(t *testing.T, h *harness, n int) []prefetchCall {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if calls := prefetchCalls(h); len(calls) >= n || time.Now().After(deadline) {
+			return calls
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// A detail page warms the probe of the episode but no bytes. The next-episode
+// job must not call that preparation done: the copy that plays would start
+// with a cold head and tail (build 30, 2026-12-07 incident).
+func TestNextEpisodePrewarmWarmsHeadOfMetadataOnlyEntry(t *testing.T) {
+	h := newHarness(t, []*fakeRelease{mkv("r1", 2<<30, 90*time.Minute)}, []string{"r1"})
+	caps := defaultCaps("client")
+	if !h.m.Prewarm(context.Background(), owner, movieKey, caps, core.PrewarmOptions{Reason: core.PrewarmDetail, MetadataOnly: true}) {
+		t.Fatal("metadata warm skipped")
+	}
+	waitWarm(t, h, owner.ID, "client", movieKey)
+	if n := len(prefetchCalls(h)); n != 0 {
+		t.Fatalf("metadata warm prefetched %d times", n)
+	}
+	outcome := make(chan core.PrefetchResult, 1)
+	if got := h.m.PrewarmWithOutcome(context.Background(), owner, movieKey, caps, core.PrewarmOptions{Reason: core.PrewarmNextEpisode, DuringPlayback: true, PrefetchBytes: 48 << 20}, func(r core.PrefetchResult) { outcome <- r }); got != core.PrewarmScheduled {
+		t.Fatal("next-episode preparation treated a bytes-less warm entry as present")
+	}
+	select {
+	case result := <-outcome:
+		if result.Err != nil {
+			t.Fatal(result.Err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("head prefetch did not report its outcome")
+	}
+	calls := prefetchCalls(h)
+	if len(calls) != 1 || calls[0].ReleaseID != "r1" || calls[0].Offset != 0 || calls[0].Length <= 0 {
+		t.Fatalf("prefetch calls = %+v, want one head prefetch of r1 from offset 0", calls)
+	}
+	// The head is now planned: a second request does no double work.
+	if h.m.Prewarm(context.Background(), owner, movieKey, caps, core.PrewarmOptions{Reason: core.PrewarmNextEpisode, DuringPlayback: true, PrefetchBytes: 48 << 20}) {
+		t.Fatal("second next-episode preparation repeated the work")
+	}
+	if n := len(prefetchCalls(h)); n != 1 {
+		t.Fatalf("prefetch calls = %d, want 1", n)
+	}
+	// The warmed entry is the one Play takes.
+	resolves0, probes0 := counts(h)
+	ps, err := h.m.Prepare(context.Background(), owner, movieKey, caps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ps.Resolution.Release.ID != "r1" {
+		t.Fatalf("wrong release %+v", ps)
+	}
+	if resolves, probes := counts(h); resolves != resolves0 || probes != probes0 {
+		t.Fatalf("Prepare after the upgrade called backends: resolves %d->%d probes %d->%d", resolves0, resolves, probes0, probes)
+	}
+}
+
+// The same request while the metadata warm-up is still resolving makes that
+// warm-up pull the opening bytes when it publishes.
+func TestNextEpisodePrewarmUpgradesMetadataEntryStillResolving(t *testing.T) {
+	h := newHarness(t, []*fakeRelease{mkv("r1", 2<<30, 90*time.Minute)}, []string{"r1"})
+	h.resolver.mu.Lock()
+	h.resolver.delay = 150 * time.Millisecond
+	h.resolver.mu.Unlock()
+	caps := defaultCaps("client")
+	if !h.m.Prewarm(context.Background(), owner, movieKey, caps, core.PrewarmOptions{Reason: core.PrewarmDetail, MetadataOnly: true}) {
+		t.Fatal("metadata warm skipped")
+	}
+	if !h.m.Prewarm(context.Background(), owner, movieKey, caps, core.PrewarmOptions{Reason: core.PrewarmNextEpisode, DuringPlayback: true, PrefetchBytes: 48 << 20}) {
+		t.Fatal("next-episode preparation ignored an in-flight bytes-less warm entry")
+	}
+	waitWarm(t, h, owner.ID, "client", movieKey)
+	calls := waitPrefetchCalls(t, h, 1)
+	if len(calls) != 1 || calls[0].ReleaseID != "r1" || calls[0].Offset != 0 || calls[0].Length <= 0 {
+		t.Fatalf("prefetch calls = %+v, want one head prefetch of r1 from offset 0", calls)
+	}
+}
+
+// A warm entry that already prefetched its opening is not warmed twice.
+func TestNextEpisodePrewarmKeepsFullyWarmedEntry(t *testing.T) {
+	h := newHarness(t, []*fakeRelease{mkv("r1", 2<<30, 90*time.Minute)}, []string{"r1"})
+	caps := defaultCaps("client")
+	if !h.m.Prewarm(context.Background(), owner, movieKey, caps, core.PrewarmOptions{Reason: core.PrewarmPostPlay, DuringPlayback: true}) {
+		t.Fatal("warm skipped")
+	}
+	waitWarm(t, h, owner.ID, "client", movieKey)
+	if calls := waitPrefetchCalls(t, h, 1); len(calls) != 1 {
+		t.Fatalf("prefetch calls = %+v, want 1", calls)
+	}
+	if h.m.Prewarm(context.Background(), owner, movieKey, caps, core.PrewarmOptions{Reason: core.PrewarmNextEpisode, DuringPlayback: true, PrefetchBytes: 48 << 20}) {
+		t.Fatal("next-episode preparation repeated a full warm entry")
+	}
+	if n := len(prefetchCalls(h)); n != 1 {
+		t.Fatalf("prefetch calls = %d, want 1", n)
+	}
+}
+
+type ctxPrefetch struct {
+	core.Engine
+	err  error // nil: block until the context ends
+	seen chan context.Context
+}
+
+func (e *ctxPrefetch) Prefetch(ctx context.Context, _ string, _ []byte, _, _ int64) error {
+	e.seen <- ctx
+	if e.err != nil {
+		return e.err
+	}
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func headWarmEntry(t *testing.T, h *harness, engine *ctxPrefetch) (*warmEntry, identity, context.Context) {
+	t.Helper()
+	h.m.deps.Engine = engine
+	caps := defaultCaps("client")
+	if !h.m.Prewarm(context.Background(), owner, movieKey, caps, core.PrewarmOptions{Reason: core.PrewarmDetail, MetadataOnly: true}) {
+		t.Fatal("metadata warm skipped")
+	}
+	waitWarm(t, h, owner.ID, "client", movieKey)
+	id := identity{userID: owner.ID, clientID: "client", key: movieKey}
+	h.m.mu.Lock()
+	e := h.m.warm[id]
+	h.m.mu.Unlock()
+	if e == nil {
+		t.Fatal("no warm entry")
+	}
+	if !h.m.Prewarm(context.Background(), owner, movieKey, caps, core.PrewarmOptions{Reason: core.PrewarmNextEpisode, DuringPlayback: true, PrefetchBytes: 48 << 20}) {
+		t.Fatal("head warm not started")
+	}
+	select {
+	case ctx := <-engine.seen:
+		return e, id, ctx
+	case <-time.After(2 * time.Second):
+		t.Fatal("head prefetch not reached")
+	}
+	return nil, id, nil
+}
+
+// The head warm is an optional warm read: it carries the extras marker and
+// stops when foreground play revokes the entry's extras.
+func TestWarmEntryHeadYieldsToForegroundPlay(t *testing.T) {
+	h := newHarness(t, []*fakeRelease{mkv("r1", 2<<30, 90*time.Minute)}, []string{"r1"})
+	e, id, ctx := headWarmEntry(t, h, &ctxPrefetch{Engine: h.engine, seen: make(chan context.Context, 1)})
+	if !core.IsWarmExtras(ctx) {
+		t.Fatal("head warm lacks the warm-extras marker")
+	}
+	if ctx.Err() != nil {
+		t.Fatal("head warm ended before foreground play")
+	}
+	h.m.mu.Lock()
+	h.m.admitForegroundWarmLocked(id)
+	h.m.mu.Unlock()
+	select {
+	case <-ctx.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("foreground play did not stop the head warm")
+	}
+	if e.extrasOwner.Err() == nil {
+		t.Fatal("extras not revoked")
+	}
+}
+
+// A permanent failure of the head warm removes the entry through the warm
+// removal helper, which cancels its extras.
+func TestWarmEntryHeadPermanentFailureCancelsExtras(t *testing.T) {
+	h := newHarness(t, []*fakeRelease{mkv("r1", 2<<30, 90*time.Minute)}, []string{"r1"})
+	e, id, _ := headWarmEntry(t, h, &ctxPrefetch{Engine: h.engine, err: core.ErrArticleMissing, seen: make(chan context.Context, 1)})
+	deadline := time.Now().Add(2 * time.Second)
+	for e.extrasOwner.Err() == nil && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if e.extrasOwner.Err() == nil {
+		t.Fatal("extras of the rejected entry were not cancelled")
+	}
+	h.m.mu.Lock()
+	_, present := h.m.warm[id]
+	h.m.mu.Unlock()
+	if present {
+		t.Fatal("rejected entry still in the warm map")
+	}
+}
+
+func TestWarmEntryHeadFailureKeepsOwnerPin(t *testing.T) {
+	h := newHarness(t, []*fakeRelease{mkv("r1", 2<<30, 90*time.Minute)}, []string{"r1"})
+	newRealPins(t, h, movieKey, "r1")
+	e, _, _ := headWarmEntry(t, h, &ctxPrefetch{Engine: h.engine, err: core.ErrArticleMissing, seen: make(chan context.Context, 1)})
+	select {
+	case <-e.extrasOwner.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("failed upgrade did not settle")
+	}
+	h.resolver.mu.Lock()
+	defer h.resolver.mu.Unlock()
+	if reason := h.resolver.bad["r1"]; reason != "" {
+		t.Fatalf("warm failure marked the pinned release bad: %s", reason)
+	}
+}
