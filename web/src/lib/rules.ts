@@ -24,7 +24,7 @@ import { textOf } from "./extend";
  * Title-backed rules carry `labels`: display names parallel to `value`.
  */
 
-type ValueKind = "facet" | "lookup" | "title" | "number" | "date" | "bool" | "library";
+type ValueKind = "facet" | "lookup" | "title" | "number" | "date" | "bool" | "library" | "text";
 
 export interface FieldMeta {
   field: RuleField;
@@ -57,6 +57,29 @@ const libraryField = (): FieldMeta => ({
   ops: ["is", "isNot"],
   defaultOp: "is",
   hint: "",
+});
+
+/** Library season rules only: they judge a show's seasons, not titles. */
+const seasonNumberField = (): FieldMeta => ({
+  field: "seasonNumber",
+  label: t("Season number"),
+  group: t("Seasons"),
+  kind: "number",
+  ops: ["is", "isNot", "gte", "lte"],
+  defaultOp: "is",
+  min: 0,
+  step: 1,
+  hint: t("0 is the specials season"),
+});
+
+const seasonTitleField = (): FieldMeta => ({
+  field: "seasonTitle",
+  label: t("Season name"),
+  group: t("Seasons"),
+  kind: "text",
+  ops: ["is", "isNot"],
+  defaultOp: "is",
+  hint: t("Ignores capitals and spaces around the name"),
 });
 
 /** Library rules only: the owner's own tags on a title (an episode reads its show's). */
@@ -320,7 +343,11 @@ export function fieldMeta(field: string): FieldMeta | undefined {
     ? libraryField()
     : field === "tag"
       ? tagField()
-      : (FIELD_BY_NAME as Record<string, FieldMeta | undefined>)[field];
+      : field === "seasonNumber"
+        ? seasonNumberField()
+        : field === "seasonTitle"
+          ? seasonTitleField()
+          : (FIELD_BY_NAME as Record<string, FieldMeta | undefined>)[field];
 }
 
 const OP_LABELS = localized<Record<RuleOp, string>>(() => ({
@@ -427,6 +454,8 @@ export function valueFor(meta: FieldMeta, op: RuleOp, prev?: unknown): unknown {
   switch (meta.kind) {
     case "library":
       return typeof prev === "number" ? prev : null;
+    case "text":
+      return typeof prev === "string" ? prev : typeof list[0] === "string" ? list[0] : "";
     case "bool":
       return typeof prev === "boolean" ? prev : true;
     case "title":

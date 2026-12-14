@@ -626,6 +626,16 @@ func (s *Service) SetRules(ctx context.Context, id core.LibraryID, rules []core.
 	normalized := make([]core.LibraryExclusion, len(rules))
 	for i, r := range core.NormalizeLibraryRules(rules) {
 		cp := cloneRule(r)
+		if core.IsSeasonRule(cp) {
+			// Season rules judge a show's seasons, so a library that can hold
+			// shows may carry them; they keep their own media type.
+			if lib.MediaType == core.TypeMovie || lib.IsPluginBacked() || lib.Source == core.LibraryLocalFolders {
+				return fmt.Errorf("%w: season rules apply to libraries with TV shows only", ErrInvalid)
+			}
+			cp.MediaType = core.RuleMediaSeason
+			normalized[i] = cp
+			continue
+		}
 		if pinnedType != "" {
 			cp.MediaType = pinnedType
 		} else if cp.MediaType == "" {

@@ -394,6 +394,15 @@ function ValueEditor({
     ((meta.kind === "facet" || meta.kind === "lookup") && Array.isArray(rule.value));
   const facetType = mediaType === "show" ? "show" : mediaType === "movie" ? "movie" : "";
   switch (meta.kind) {
+    case "text":
+      return (
+        <Input
+          aria-label={t("{label} value", { label })}
+          value={typeof rule.value === "string" ? rule.value : ""}
+          onChange={(e) => onChange({ ...rule, value: e.currentTarget.value })}
+          className="max-w-60"
+        />
+      );
     case "library":
       return (
         <SearchSelect

@@ -420,15 +420,23 @@ func (a *App) newSurfaceExperience(protocol core.Protocol, artwork ...frontend.A
 		}
 		return a.episodeorder.CachedVirtualSeason(ctx, u, k)
 	}, Children: func(ctx context.Context, u *core.User, k core.RatingKey) ([]core.Title, error) {
+		var items []core.Title
+		var err error
 		if a.episodeorder != nil {
-			return a.episodeorder.Children(ctx, u, k)
+			items, err = a.episodeorder.Children(ctx, u, k)
+		} else {
+			items, err = a.catalog.Children(ctx, k)
 		}
-		return a.catalog.Children(ctx, k)
+		return a.withoutHiddenSeasons(ctx, items), err
 	}, Grandchildren: func(ctx context.Context, u *core.User, k core.RatingKey) ([]core.Title, error) {
+		var items []core.Title
+		var err error
 		if a.episodeorder != nil {
-			return a.episodeorder.Grandchildren(ctx, u, k)
+			items, err = a.episodeorder.Grandchildren(ctx, u, k)
+		} else {
+			items, err = a.catalog.Grandchildren(ctx, k)
 		}
-		return a.catalog.Grandchildren(ctx, k)
+		return a.withoutHiddenSeasons(ctx, items), err
 	}, SeasonEpisodes: func(ctx context.Context, u *core.User, show core.RatingKey, season, offset, limit int) (core.Page, bool, error) {
 		if stepAside != nil && stepAside.HidesShow(core.WithCatalogViewer(ctx, u), show) {
 			return core.Page{}, false, nil
@@ -446,6 +454,17 @@ func (a *App) newSurfaceExperience(protocol core.Protocol, artwork ...frontend.A
 			}
 		}
 		page, err := a.catalog.SeasonEpisodePage(ctx, show, season, offset, limit)
+		if err == nil {
+			if hide := a.seasonHider(ctx, show); hide != nil {
+				name := ""
+				if len(page.Items) > 0 {
+					name = page.Items[0].SeasonTitle
+				}
+				if hide(season, defaultSeasonName(season, name)) {
+					return core.Page{Items: []core.Title{}}, true, nil
+				}
+			}
+		}
 		return page, true, err
 	}, Enrich: func(ctx context.Context, u *core.User, req frontend.ItemRequest, title *core.Title) (frontend.ItemDetail, error) {
 		device := req.Device

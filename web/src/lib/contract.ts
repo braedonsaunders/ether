@@ -107,7 +107,14 @@ const RULE_FIELDS = [
   "addedAt",
 ] as const;
 export type RuleField =
-  (typeof RULE_FIELDS)[number] | `browse:${string}` | "group" | "viewer" | "library" | "tag";
+  | (typeof RULE_FIELDS)[number]
+  | `browse:${string}`
+  | "group"
+  | "viewer"
+  | "library"
+  | "tag"
+  | "seasonNumber"
+  | "seasonTitle";
 
 const RULE_OPS = [
   "is",

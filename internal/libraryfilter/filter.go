@@ -53,8 +53,9 @@ type Filter struct {
 	pluginCataloguePreview bool
 	dialect                store.Dialect
 	rules                  []rule
-	movieFallback          string // show or hide
-	showFallback           string // show or hide
+	seasonRules            []seasonRule // core.RuleMediaSeason groups, judged by SeasonHidden only
+	movieFallback          string       // show or hide
+	showFallback           string       // show or hide
 }
 
 // ForDialect returns a shallow copy of f that emits SQL for d (PostgreSQL uses
@@ -102,6 +103,14 @@ func compilePolicy(specs []core.LibraryExclusion, fallback string, browse Browse
 		if action != "show" && action != "hide" {
 			return nil, fmt.Errorf("group %d: action must be show or hide", i+1)
 		}
+		if s.MediaType == core.RuleMediaSeason {
+			sg, err := compileSeasonGroup(i, s, action, plugin)
+			if err != nil {
+				return nil, err
+			}
+			f.seasonRules = append(f.seasonRules, sg)
+			continue
+		}
 		if s.MediaType != "movie" && s.MediaType != "show" && s.MediaType != "mixed" {
 			return nil, fmt.Errorf("group %d: choose movies, shows or both", i+1)
 		}
@@ -147,7 +156,9 @@ func compilePolicy(specs []core.LibraryExclusion, fallback string, browse Browse
 func CompileLibraryPolicies(movies []core.LibraryExclusion, movieFallback string, shows []core.LibraryExclusion, showFallback string) (*Filter, error) {
 	mSpecs := make([]core.LibraryExclusion, len(movies))
 	for i, r := range movies {
-		r.MediaType = string(core.TypeMovie)
+		if !core.IsSeasonRule(r) {
+			r.MediaType = string(core.TypeMovie)
+		}
 		mSpecs[i] = r
 	}
 	mf, err := CompilePolicy(mSpecs, movieFallback)
@@ -156,7 +167,9 @@ func CompileLibraryPolicies(movies []core.LibraryExclusion, movieFallback string
 	}
 	sSpecs := make([]core.LibraryExclusion, len(shows))
 	for i, r := range shows {
-		r.MediaType = string(core.TypeShow)
+		if !core.IsSeasonRule(r) {
+			r.MediaType = string(core.TypeShow)
+		}
 		sSpecs[i] = r
 	}
 	sf, err := CompilePolicy(sSpecs, showFallback)
@@ -181,6 +194,7 @@ func CompileLibraryPolicies(movies []core.LibraryExclusion, movieFallback string
 		movieFallback: mf.movieFallback,
 		showFallback:  sf.showFallback,
 		rules:         make([]rule, 0, len(mf.rules)+len(sf.rules)),
+		seasonRules:   sf.seasonRules,
 	}
 	f.rules = append(f.rules, keepCanonical(mf.rules, mf.movieFallback)...)
 	f.rules = append(f.rules, keepCanonical(sf.rules, sf.showFallback)...)
