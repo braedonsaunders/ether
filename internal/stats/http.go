@@ -82,8 +82,17 @@ func (s *Service) Handler() http.Handler {
 		reply(w, 200, result)
 	})
 	m.HandleFunc("GET /history", func(w http.ResponseWriter, r *http.Request) {
-		since, until, user := s.period(r)
 		params := r.URL.Query()
+		if params.Get("include") == "year-range" {
+			span, err := s.historyRange(r.Context())
+			if err != nil {
+				fail(w, 500, "History unavailable")
+				return
+			}
+			reply(w, 200, span)
+			return
+		}
+		since, until, user := s.period(r)
 		withTotals := params.Get("include") == "totals"
 		page, err := s.readHistory(r.Context(), since, until, user, params.Get("q"), withTotals)
 		if err != nil {
@@ -162,7 +171,7 @@ func (s *Service) Handler() http.Handler {
 func (s *Service) period(r *http.Request) (time.Time, time.Time, int64) {
 	now := s.opts.Now().UTC()
 	since, until := s.daysWindow(30)
-	if year, err := strconv.Atoi(r.URL.Query().Get("year")); err == nil && year >= 2000 && year <= now.Year() {
+	if year, err := strconv.Atoi(r.URL.Query().Get("year")); err == nil && year >= firstHistoryYear && year <= now.Year() {
 		since = time.Date(year, 1, 1, 0, 0, 0, 0, time.UTC)
 		until = since.AddDate(1, 0, 0)
 	} else if days, err := strconv.Atoi(r.URL.Query().Get("days")); err == nil && days > 0 && days <= 3660 {

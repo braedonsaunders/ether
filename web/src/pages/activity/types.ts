@@ -105,7 +105,8 @@ export const viewerLabel = (viewer: EtherUser) => {
 export function viewingQuery(f: ViewingFilter): string {
   // tz: minutes east of UTC, so day, hour and weekday buckets are local.
   const tz = -new Date().getTimezoneOffset();
-  return `?days=${f.days}&user=${encodeURIComponent(f.user)}${f.year ? `&year=${f.year}` : ""}&tz=${tz}`;
+  const period = f.year ? "year" : "days";
+  return `?${new URLSearchParams({ [period]: f.year || f.days, user: f.user, tz: String(tz) })}`;
 }
 
 /** Hours from milliseconds, one decimal. */

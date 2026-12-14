@@ -1,6 +1,6 @@
 import { Input, cn } from "@braedonsaunders/appkit-ui";
 import { Search, X } from "lucide-react";
-import { useRef } from "react";
+import { useImperativeHandle, useRef, type Ref } from "react";
 import { useSearchParams } from "react-router-dom";
 import { t } from "../../i18n";
 import { useUrlSearchDraft } from "../../lib/useUrlSearchDraft";
@@ -9,10 +9,12 @@ export function ActivitySearch({
   label,
   placeholder,
   className,
+  draftRef,
 }: {
   label: string;
   placeholder: string;
   className?: string;
+  draftRef?: Ref<string>;
 }) {
   const [params, setParams] = useSearchParams();
   const input = useRef<HTMLInputElement>(null);
@@ -26,6 +28,7 @@ export function ActivitySearch({
     },
     250,
   );
+  useImperativeHandle(draftRef, () => draft, [draft]);
 
   return (
     <div className={cn("relative", className)}>
@@ -37,7 +40,7 @@ export function ActivitySearch({
       <Input
         ref={input}
         type="search"
-        className="h-8 ps-9 pe-9 [&::-webkit-search-cancel-button]:hidden"
+        className={cn("h-8 ps-9 [&::-webkit-search-cancel-button]:hidden", draft ? "pe-9" : "pe-3")}
         aria-label={label}
         placeholder={placeholder}
         value={draft}

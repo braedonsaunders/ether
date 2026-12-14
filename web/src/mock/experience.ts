@@ -578,10 +578,24 @@ export function createExperienceMock(
         ? { status: 200, body: { ...historyPlay(p), chapterCount: p.uhd ? 12 : 0 } }
         : { status: 404, body: { error: { code: "stats", message: "Play not found" } } };
     }
+    if (seg[0] === "stats" && seg[1] === "history" && q.get("include") === "year-range") {
+      const oldest = Math.min(...plays.map((p) => p.started));
+      return {
+        status: 200,
+        body: {
+          currentYear: new Date(nowMs).getUTCFullYear(),
+          oldestYear: new Date(oldest * 1000).getUTCFullYear(),
+        },
+      };
+    }
     if (seg[0] === "stats" && (seg[1] === "history" || seg[1] === "summary")) {
       const days = Number(q.get("days")) || 30;
       const user = Number(q.get("user")) || 0;
-      const rows = window(days).filter((p) => !user || p.userId === user);
+      const year = Number(q.get("year"));
+      const period = year
+        ? plays.filter((p) => new Date(p.started * 1000).getUTCFullYear() === year)
+        : window(days);
+      const rows = period.filter((p) => !user || p.userId === user);
       if (seg[1] === "history") {
         const query = q.get("q")?.trim().toLowerCase();
         const history = rows.map(historyPlay);

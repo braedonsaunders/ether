@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { useAppOptional } from "../../app-context";
 import { DomainPage, useRouteTab } from "../../components/layout";
@@ -56,11 +56,15 @@ export default function Activity() {
   const uploadBudget = dashboard?.sections["upload-budget"] as UploadBudgetStatus | undefined;
   const uploadUsage = uploadBudget?.budgetCappedStreams ? uploadBudgetUsage(uploadBudget) : "";
   useInstallableDashboard();
-  const [filter, setFilter] = useState<ViewingFilter>({ days: "30", user: "", year: "" });
+  const [days, setDays] = useState("30");
+  const [user, setUser] = useState("");
   const [protocol, setProtocol] = useState("");
   const [nowView, setNowView] = useNowView();
-  const query = viewingQuery(filter);
+  const [params, setParams] = useSearchParams();
+  const searchDraft = useRef<string>(null);
   const viewingTab = tab === "viewing" || tab === "delivery";
+  const historyTab = tab === "history";
+  const showViewingFilters = historyTab || viewingTab;
 
   const [truncated, setTruncated] = useState(false);
   const sessions = useAsync(async (signal) => {
@@ -80,6 +84,24 @@ export default function Activity() {
     return body.value ?? {};
   }, []);
   const viewers = useAsync(() => api.users(), []);
+  const yearRange = useAsync(
+    async (signal) => {
+      if (!showViewingFilters) return undefined;
+      return apiFetch<{ currentYear: number; oldestYear?: number }>(
+        "/stats/history?include=year-range",
+        { signal },
+      );
+    },
+    [showViewingFilters],
+  );
+  const range = yearRange.data;
+  const yearParam = params.get("year") ?? "";
+  const yearNumber = /^\d{4}$/.test(yearParam) ? Number(yearParam) : 0;
+  const currentYear = range?.currentYear ?? new Date().getUTCFullYear();
+  // Match the calendar-year bounds used by the stats API, even with no plays in that year.
+  const year = yearNumber >= 2000 && yearNumber <= currentYear ? yearParam : "";
+  const filter = { days, user, year };
+  const query = viewingQuery(filter);
   const summary = useAsync(
     async (signal) => {
       if (!viewingTab) return undefined;
@@ -87,8 +109,11 @@ export default function Activity() {
     },
     [query, viewingTab],
   );
-  const historyTab = tab === "history";
-  const [params] = useSearchParams();
+  const years = range?.oldestYear
+    ? Array.from({ length: range.currentYear - range.oldestYear + 1 }, (_, i) =>
+        String(range.currentYear - i),
+      )
+    : [];
   const historySearch = params.get("q")?.trim() ?? "";
   const historyQuery = historySearch
     ? `${query}&${new URLSearchParams({ q: historySearch })}`
@@ -107,6 +132,22 @@ export default function Activity() {
     historyTab || viewingTab ? 30_000 : null,
   );
 
+  function changeFilter({ days, user, year: nextYear }: ViewingFilter) {
+    setDays(days);
+    setUser(user);
+    if (nextYear === year) return;
+
+    const next = new URLSearchParams(params);
+    if (nextYear) next.set("year", nextYear);
+    else next.delete("year");
+    // Include any edit still waiting for the search debounce in this URL update.
+    if (searchDraft.current !== null) {
+      if (searchDraft.current) next.set("q", searchDraft.current);
+      else next.delete("q");
+    }
+    setParams(next, { replace: true, preventScrollReset: true });
+  }
+
   const live = sessions.data?.length;
   return (
     <DomainPage
@@ -114,6 +155,7 @@ export default function Activity() {
       base="/activity"
       tabs={tabs.map((tab) => (tab.key === "now" && live ? { ...tab, count: live } : tab))}
       active={tab}
+      tabHref={(key) => `/activity/${key}${year ? `?year=${year}` : ""}`}
       status={
         tab === "now" ? (
           <div className="space-y-2 empty:hidden">
@@ -153,7 +195,12 @@ export default function Activity() {
         ) : tab === "recommendations" ? (
           <RecommendationPeriod viewers={viewers.data ?? []} />
         ) : tab !== "history" ? (
-          <ViewingFilters value={filter} onChange={setFilter} viewers={viewers.data ?? []} />
+          <ViewingFilters
+            value={filter}
+            onChange={changeFilter}
+            viewers={viewers.data ?? []}
+            years={years}
+          />
         ) : null
       }
     >
@@ -166,28 +213,30 @@ export default function Activity() {
       ) : (
         <>
           {tab === "history" ? (
-            <>
-              <div className="-mx-1 flex items-center gap-2 overflow-x-auto px-1 py-1">
-                <ActivitySearch
-                  className="min-w-40 max-w-72 flex-[1_1_12rem]"
-                  label={t("Search play history")}
-                  placeholder={t("Find a title, viewer or device…")}
-                />
-                <ViewingFilters
-                  compact
-                  value={filter}
-                  onChange={setFilter}
-                  viewers={viewers.data ?? []}
-                />
-              </div>
-              <PlayHistory
-                history={history.data?.rows}
-                query={historySearch}
-                totals={history.data?.totals}
-                error={history.error}
-                onRetry={history.reload}
-              />
-            </>
+            <PlayHistory
+              toolbar={
+                <div className="-mx-1 flex flex-nowrap items-center gap-2 overflow-x-auto px-1 py-1">
+                  <ActivitySearch
+                    className="min-w-40 max-w-72 flex-[1_1_12rem]"
+                    label={t("Search play history")}
+                    placeholder={t("Search plays")}
+                    draftRef={searchDraft}
+                  />
+                  <ViewingFilters
+                    compact
+                    value={filter}
+                    onChange={changeFilter}
+                    viewers={viewers.data ?? []}
+                    years={years}
+                  />
+                </div>
+              }
+              history={history.data?.rows}
+              query={historySearch}
+              totals={history.data?.totals}
+              error={history.error}
+              onRetry={history.reload}
+            />
           ) : tab === "viewing" ? (
             <Viewing
               summary={summary.data}

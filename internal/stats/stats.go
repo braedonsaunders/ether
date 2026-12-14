@@ -784,6 +784,37 @@ func (s *Service) History(ctx context.Context, since, until time.Time, user int6
 // History includes delivered plays, failed starts, and terminal refusals.
 const historyRecorded = `(attempt_ms IS NULL AND (` + confirmedDelivery + ` OR ` + advancedPlayback + ` OR ` + historyFailedStart + ` OR error<>''))`
 const historyRefused = `(attempt_ms IS NOT NULL AND id LIKE '` + refusalRowPrefix + `%')`
+const firstHistoryYear = 2000
+
+type historyYearRange struct {
+	CurrentYear int `json:"currentYear"`
+	OldestYear  int `json:"oldestYear,omitempty"`
+}
+
+func (s *Service) historyRange(ctx context.Context) (historyYearRange, error) {
+	span := historyYearRange{CurrentYear: s.opts.Now().UTC().Year()}
+	since := time.Date(firstHistoryYear, 1, 1, 0, 0, 0, 0, time.UTC)
+	until := time.Date(span.CurrentYear+1, 1, 1, 0, 0, 0, 0, time.UTC)
+	where, args := historyWindow(since, until, 0)
+	recordedTable, refusedTable := "stats_plays", "stats_plays"
+	if store.DialectOf(s.db) == store.SQLite {
+		recordedTable += " INDEXED BY stats_history_totals_by_start"
+		refusedTable += " INDEXED BY stats_history_refused_by_start"
+	}
+	// Seek to the first entry in each partial index. This is independent of the
+	// selected period, search and viewer, and never aggregates the play history.
+	const ordered = ` ORDER BY started ASC LIMIT 1`
+	var oldest sql.NullInt64
+	err := s.db.QueryRowContext(ctx, `SELECT MIN(started) FROM (
+		SELECT started FROM (SELECT started FROM `+recordedTable+` WHERE `+historyRecorded+` AND `+where+ordered+`) AS recorded
+		UNION ALL
+		SELECT started FROM (SELECT started FROM `+refusedTable+` WHERE `+historyRefused+` AND `+where+ordered+`) AS refused
+	) AS first_plays`, append(args, args...)...).Scan(&oldest)
+	if oldest.Valid {
+		span.OldestYear = time.Unix(oldest.Int64, 0).UTC().Year()
+	}
+	return span, err
+}
 
 func historyWindow(since, until time.Time, user int64) (string, []any) {
 	where := `started>=? AND started<?`

@@ -1,6 +1,7 @@
 import { screenLabel } from "../../lib/screen";
-import { Badge, Input, Select, cn } from "@braedonsaunders/appkit-ui";
+import { Badge, Select, cn } from "@braedonsaunders/appkit-ui";
 import { CheckCircle2, Clock, PlayCircle, Users } from "lucide-react";
+import type { ReactNode } from "react";
 import { ErrorPanel, LoadingRows } from "../../components/feedback";
 import { Kpi, KpiRow } from "../../components/Kpi";
 import { LiveChannelArtwork } from "../../components/SessionArtwork";
@@ -28,31 +29,38 @@ export function ViewingFilters({
   value,
   onChange,
   viewers,
+  years,
   compact = false,
 }: {
   value: ViewingFilter;
   onChange: (next: ViewingFilter) => void;
   viewers: EtherUser[];
+  years: string[];
   compact?: boolean;
 }) {
+  // Keep an active year selectable even if its plays have since been removed.
+  const yearOptions =
+    value.year && !years.includes(value.year) ? [...years, value.year].sort().reverse() : years;
   return (
     <div
       className={cn("flex items-center gap-2", compact ? "shrink-0 flex-nowrap" : "flex-wrap")}
       role="group"
       aria-label={t("Filters")}
     >
-      <Select
-        aria-label={t("Period")}
-        className="h-8 w-40 text-sm"
-        value={value.days}
-        onChange={(e) => onChange({ ...value, days: e.target.value, year: "" })}
-      >
-        {[7, 30, 90, 365].map((n) => (
-          <option key={n} value={String(n)}>
-            {tn(n, "Last {count} day", "Last {count} days")}
-          </option>
-        ))}
-      </Select>
+      {!value.year && (
+        <Select
+          aria-label={t("Period")}
+          className="h-8 w-40 text-sm"
+          value={value.days}
+          onChange={(e) => onChange({ ...value, days: e.target.value })}
+        >
+          {[7, 30, 90, 365].map((n) => (
+            <option key={n} value={String(n)}>
+              {tn(n, "Last {count} day", "Last {count} days")}
+            </option>
+          ))}
+        </Select>
+      )}
       <Select
         aria-label={t("Viewer")}
         className="h-8 w-44 text-sm"
@@ -66,18 +74,19 @@ export function ViewingFilters({
           </option>
         ))}
       </Select>
-      <label className="inline-flex items-center gap-2 text-sm text-fg-muted">
-        {t("Year")}
-        <Input
-          aria-label={t("Year in review")}
-          className={cn("h-8 text-sm", compact ? "w-20" : "w-24")}
-          type="number"
-          min={2000}
-          max={new Date().getFullYear()}
-          value={value.year}
-          onChange={(e) => onChange({ ...value, year: e.target.value })}
-        />
-      </label>
+      <Select
+        aria-label={t("Year in review")}
+        className="h-8 w-40 text-sm"
+        value={value.year}
+        onChange={(e) => onChange({ ...value, year: e.target.value })}
+      >
+        <option value="">{t("Any year")}</option>
+        {yearOptions.map((year) => (
+          <option key={year} value={year}>
+            {year}
+          </option>
+        ))}
+      </Select>
     </div>
   );
 }
@@ -137,12 +146,14 @@ function statusCell(p: Play) {
 
 /** Recorded plays for the selected period and viewer. */
 export function PlayHistory({
+  toolbar,
   history,
   query,
   totals,
   error,
   onRetry,
 }: {
+  toolbar: ReactNode;
   history: Play[] | undefined;
   query: string;
   totals: HistoryTotals | undefined;
@@ -154,12 +165,47 @@ export function PlayHistory({
   if (error && !history)
     return (
       <>
+        {toolbar}
         <ErrorPanel error={error} onRetry={onRetry} />
         {drawer}
       </>
     );
   return (
     <>
+      <KpiRow>
+        <Kpi
+          wrap
+          label={t("Plays")}
+          value={totals ? formatNumber(totals.plays, 0) : DASH}
+          icon={<PlayCircle size={18} />}
+        />
+        <Kpi
+          wrap
+          label={t("Viewers")}
+          value={totals ? formatNumber(totals.uniqueViewers, 0) : DASH}
+          icon={<Users size={18} />}
+          tone="info"
+        />
+        <Kpi
+          wrap
+          label={t("Average session")}
+          value={
+            totals?.plays
+              ? t("{minutes} min", { minutes: fixed(totals.watchedMs / totals.plays / 60000, 0) })
+              : DASH
+          }
+          icon={<Clock size={18} />}
+          tone="info"
+        />
+        <Kpi
+          wrap
+          label={t("Completion rate")}
+          value={totals?.plays ? formatPercent(totals.completed / totals.plays) : DASH}
+          icon={<CheckCircle2 size={18} />}
+          tone="success"
+        />
+      </KpiRow>
+      {toolbar}
       {!history ? (
         <LoadingRows rows={4} />
       ) : (
@@ -271,39 +317,6 @@ export function PlayHistory({
           ]}
         />
       )}
-      <KpiRow>
-        <Kpi
-          wrap
-          label={t("Plays")}
-          value={totals ? formatNumber(totals.plays, 0) : DASH}
-          icon={<PlayCircle size={18} />}
-        />
-        <Kpi
-          wrap
-          label={t("Viewers")}
-          value={totals ? formatNumber(totals.uniqueViewers, 0) : DASH}
-          icon={<Users size={18} />}
-          tone="info"
-        />
-        <Kpi
-          wrap
-          label={t("Average session")}
-          value={
-            totals?.plays
-              ? t("{minutes} min", { minutes: fixed(totals.watchedMs / totals.plays / 60000, 0) })
-              : DASH
-          }
-          icon={<Clock size={18} />}
-          tone="info"
-        />
-        <Kpi
-          wrap
-          label={t("Completion rate")}
-          value={totals?.plays ? formatPercent(totals.completed / totals.plays) : DASH}
-          icon={<CheckCircle2 size={18} />}
-          tone="success"
-        />
-      </KpiRow>
       {drawer}
     </>
   );
