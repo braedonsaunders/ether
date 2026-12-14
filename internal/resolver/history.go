@@ -10,12 +10,142 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/events"
 	"github.com/braedonsaunders/ether/internal/logredact"
 	"github.com/braedonsaunders/ether/internal/store"
 )
+
+const (
+	historyTraceLimit   = 64 << 10
+	historyDecodedLimit = 8 << 20
+	historyFieldLimit   = 2 << 10
+)
+
+func init() {
+	store.Register("resolver", 21, "SELECT 1;")
+	store.RegisterApply("resolver", 21, compactStoredHistory)
+}
+
+// DecodeHistoryTrace reads the same persisted trace for history, support
+// captures and ranking replay, including JSON written by older versions.
+func DecodeHistoryTrace(raw string, tr *Trace) error {
+	data, err := store.UnpackJSONText(raw, historyDecodedLimit)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(data, tr)
+}
+
+func historyField(value string) string {
+	if len(value) <= historyFieldLimit {
+		return value
+	}
+	end := historyFieldLimit
+	for end > 0 && !utf8.RuneStart(value[end]) {
+		end--
+	}
+	return value[:end]
+}
+
+func packHistoryTrace(raw []byte, tr Trace) string {
+	if packed := store.PackJSONText(raw, historyTraceLimit, historyDecodedLimit); packed != "" {
+		return packed
+	}
+	// Exceptionally large diagnostics still retain the outcome and winning
+	// release. Keep the original candidate count for the list and trace UI.
+	summary := Trace{
+		At: tr.At, TitleKey: tr.TitleKey, TitleName: historyField(tr.TitleName), Profile: historyField(tr.Profile),
+		Winner: historyField(tr.Winner), Err: historyField(tr.Err), Omitted: len(tr.Candidates) + tr.Omitted,
+		PinStatus: historyField(tr.PinStatus), Pinned: historyField(tr.Pinned), Failover: tr.Failover,
+		Played: tr.Played, PlaybackDevice: historyField(tr.PlaybackDevice), PlaybackReason: historyField(tr.PlaybackReason),
+		Chooser: historyField(tr.Chooser), ChosenVersion: historyField(tr.ChosenVersion), Unverified: tr.Unverified,
+		Limits: tr.Limits, Outcome: tr.Outcome, UserID: tr.UserID, ClientID: historyField(tr.ClientID),
+		PluginKind: tr.PluginKind, Speculative: tr.Speculative, TotalDuration: tr.TotalDuration,
+		QueriesDropped: len(tr.Queries) + tr.QueriesDropped,
+	}
+	summary.Outcome.Detail = historyField(summary.Outcome.Detail)
+	summary.Outcome.Profile = historyField(summary.Outcome.Profile)
+	for _, c := range tr.Candidates {
+		if c.ReleaseID != "" && c.ReleaseID == tr.Winner {
+			summary.Candidates = []CandidateTrace{{
+				ReleaseID: summary.Winner, Name: historyField(c.Name), Indexer: historyField(c.Indexer),
+				IndexerID: historyField(c.IndexerID), PackID: historyField(c.PackID), Size: c.Size,
+				Height: c.Height, Score: c.Score, Pinned: c.Pinned, Attempted: c.Attempted,
+				HealthChecked: c.HealthChecked, Healthy: c.Healthy,
+			}}
+			summary.Omitted--
+			break
+		}
+	}
+	raw, err := json.Marshal(summary)
+	if err != nil {
+		return ""
+	}
+	return store.PackJSONText(raw, historyTraceLimit, historyDecodedLimit)
+}
+
+func compactStoredHistory(ctx context.Context, tx *sql.Tx) error {
+	// Scan only the history table. SQLite can evaluate octet_length from
+	// the record header. Batch the qualifying reads, then release the
+	// cursor before updating the same pages on the transaction's connection.
+	update, err := tx.PrepareContext(ctx, `UPDATE resolver_history SET trace=? WHERE id=?`)
+	if err != nil {
+		return err
+	}
+	defer update.Close()
+
+	var after int64 = -1 << 63
+	for {
+		type traceRow struct {
+			id  int64
+			raw string
+		}
+		var batch []traceRow
+		rows, err := tx.QueryContext(ctx, `SELECT id, trace FROM resolver_history
+			WHERE id>? AND octet_length(trace)>? ORDER BY id LIMIT 16`, after, historyTraceLimit)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var row traceRow
+			if err := rows.Scan(&row.id, &row.raw); err != nil {
+				_ = rows.Close()
+				return err
+			}
+			batch = append(batch, row)
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		if err := rows.Close(); err != nil {
+			return err
+		}
+		if len(batch) == 0 {
+			return nil
+		}
+		after = batch[len(batch)-1].id
+		for _, row := range batch {
+			raw := []byte(row.raw)
+			packed := store.PackJSONText(raw, historyTraceLimit, historyDecodedLimit)
+			if packed == "" {
+				var tr Trace
+				if json.Unmarshal(raw, &tr) == nil {
+					packed = packHistoryTrace(nil, tr)
+				}
+			}
+			if packed == "" {
+				continue
+			}
+			if _, err := update.ExecContext(ctx, packed, row.id); err != nil {
+				return err
+			}
+		}
+	}
+}
 
 // HistoryRecord is one persisted resolution outcome.
 type HistoryRecord struct {
@@ -69,6 +199,7 @@ type HistoryFilter struct {
 // remote search cannot hide why a local file was skipped.
 func compactTrace(tr Trace) Trace {
 	if len(tr.Candidates) <= maxTraceCandidates {
+		tr.Candidates = slices.Clone(tr.Candidates)
 		return tr
 	}
 	rank := func(c CandidateTrace) int {
@@ -88,7 +219,7 @@ func compactTrace(tr Trace) Trace {
 	}
 	cands := append([]CandidateTrace(nil), tr.Candidates...)
 	sort.SliceStable(cands, func(i, j int) bool { return rank(cands[i]) < rank(cands[j]) })
-	tr.Omitted = len(cands) - maxTraceCandidates
+	tr.Omitted += len(cands) - maxTraceCandidates
 	tr.Candidates = slices.Clone(cands[:maxTraceCandidates])
 	return tr
 }
@@ -189,19 +320,26 @@ func (s *Service) writeHistory(ctx context.Context, work []historyWork) {
 			continue
 		}
 		values = append(values, "(?,?,?,?,?,?,?,?,?,?,?,?,?)")
-		args = append(args, h.At.Unix(), int64(h.TitleKey), h.TitleName, h.Profile, h.ReleaseID, h.ReleaseName, h.Indexer, h.Size,
-			h.Error, store.BoolInt(h.Failover), store.BoolInt(h.Pinned), h.Candidates, string(raw))
+		args = append(args, h.At.Unix(), int64(h.TitleKey), historyField(h.TitleName), historyField(h.Profile),
+			historyField(h.ReleaseID), historyField(h.ReleaseName), historyField(h.Indexer), h.Size,
+			historyField(h.Error), store.BoolInt(h.Failover), store.BoolInt(h.Pinned), h.Candidates, packHistoryTrace(raw, tr))
 	}
 	if len(values) == 0 {
 		return
 	}
+	done, err := store.BackgroundWrite(ctx, s.db)
+	if err != nil {
+		return
+	}
+	defer done()
 	id, err := s.insertHistory(ctx, strings.Join(values, ","), args)
 	if err != nil {
 		s.log.Debug("resolver history not saved", "err", err)
 		return
 	}
 	// Both retention bounds use indexes. Prune once per inserted batch.
-	if _, err := s.db.ExecContext(ctx, `DELETE FROM resolver_history WHERE id<=? OR resolved_at<?`,
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM resolver_history WHERE id IN (
+		SELECT id FROM resolver_history WHERE id<=? OR resolved_at<? LIMIT 32)`,
 		id-int64(s.con.historyMax), s.now().Add(-s.con.historyAge).Unix()); err != nil {
 		s.log.Debug("resolver history not pruned", "err", err)
 	}
@@ -264,7 +402,7 @@ func scanHistory(r rowScanner, withTrace bool) (HistoryRecord, error) {
 	h.Failover, h.Pinned = failover == 1, pinned == 1
 	if withTrace && raw != "" {
 		var tr Trace
-		if err := json.Unmarshal([]byte(raw), &tr); err == nil {
+		if err := DecodeHistoryTrace(raw, &tr); err == nil {
 			h.Trace = &tr
 			detail := historyFromTrace(tr)
 			h.indexerID, h.packID = detail.indexerID, detail.packID

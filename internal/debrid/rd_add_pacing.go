@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -56,11 +57,37 @@ func (p *accountPacer) reserveSlot(ctx context.Context, now time.Time, add, back
 	// The caller holds mu for admission bookkeeping. Only the in-memory
 	// fallback needs it while reserving an add; the DB transaction serializes
 	// persisted reservations. The caller rechecks local admission afterward.
+	sqlitePlayback := false
 	if p.hasRDAddDB() {
 		p.mu.Unlock()
 		defer p.mu.Lock()
+		sqlitePlayback = store.DialectOf(p.answers.db) == store.SQLite && p.answers.queuePace != nil && !background &&
+			(core.IsPlaybackDelivery(ctx) || core.ExplicitPlay(ctx) || core.IndexerPurpose(ctx) == core.IndexerPurposePlayback)
+		state, err := p.readAddAdmission(ctx)
+		if err != nil {
+			if store.IsDatabaseWriteContention(err) {
+				return time.Time{}, fmt.Errorf("%w: %w", core.ErrPreparing, err)
+			}
+			return time.Time{}, err
+		}
+		if now.Before(state.Until) {
+			return time.Time{}, errRDAddPaused
+		}
+		// Sleeping until an already known slot is available takes no write
+		// lock. Admission still rechecks the state under the actual lock.
+		if next := state.reserve(now, spacing, background); !next.IsZero() {
+			return next, nil
+		}
 	}
-	err := p.updateRDAdds(ctx, spacing, func(_ context.Context, _ *sql.Tx, state *rdAddState) (bool, error) {
+	writeCtx := ctx
+	if sqlitePlayback {
+		writeCtx = store.WithoutSQLiteWriterWait(ctx)
+	} else if p.hasRDAddDB() && store.DialectOf(p.answers.db) == store.SQLite {
+		var cancel context.CancelFunc
+		writeCtx, cancel = context.WithTimeout(ctx, 250*time.Millisecond)
+		defer cancel()
+	}
+	err := p.updateRDAdds(writeCtx, spacing, func(_ context.Context, _ *sql.Tx, state *rdAddState) (bool, error) {
 		// Recheck the clock after acquiring the shared lock.
 		now := time.Now()
 		if now.Before(state.Until) {
@@ -69,7 +96,74 @@ func (p *accountPacer) reserveSlot(ctx context.Context, now time.Time, add, back
 		next = state.reserve(now, spacing, background)
 		return next.IsZero(), nil
 	})
+	if sqlitePlayback && ctx.Err() == nil && store.IsDatabaseWriteContention(err) {
+		return p.reservePendingAdd(ctx, spacing)
+	}
+	if ctx.Err() == nil && store.IsWriteContention(err) {
+		err = fmt.Errorf("%w: %w", core.ErrPreparing, err)
+	}
 	return next, err
+}
+
+func (p *accountPacer) readAddAdmission(ctx context.Context) (rdAddState, error) {
+	conn, err := p.answers.db.Conn(ctx)
+	if err != nil {
+		return rdAddState{}, err
+	}
+	defer conn.Close()
+	p.rdAdmissionMu.Lock()
+	defer p.rdAdmissionMu.Unlock()
+	state, err := readRDAddState(ctx, conn, p.identity)
+	p.mergePendingAdmissions(&state)
+	return state, err
+}
+
+func (p *accountPacer) reservePendingAdd(ctx context.Context, spacing time.Duration) (time.Time, error) {
+	conn, err := p.answers.db.Conn(ctx)
+	if err != nil {
+		return time.Time{}, err
+	}
+	defer conn.Close()
+	p.rdAdmissionMu.Lock()
+	defer p.rdAdmissionMu.Unlock()
+	state, err := readRDAddState(ctx, conn, p.identity)
+	if err != nil {
+		return time.Time{}, err
+	}
+	now := time.Now()
+	if now.Before(state.Until) {
+		return time.Time{}, errRDAddPaused
+	}
+	p.mergePendingAdmissions(&state)
+	if next := state.reserve(now, spacing, false); !next.IsZero() {
+		return next, nil
+	}
+	p.rdPendingAdmissions = slices.DeleteFunc(p.rdPendingAdmissions, func(at time.Time) bool {
+		return !now.Before(at.Add(max(time.Minute, spacing)))
+	})
+	p.rdPendingAdmissions = append(p.rdPendingAdmissions, now)
+	p.answers.queuePace(p)
+	return time.Time{}, nil
+}
+
+// The caller holds rdAdmissionMu. Keep admission checks consistent until
+// the SQLite transaction commits these local timestamps.
+func (p *accountPacer) mergePendingAdmissions(state *rdAddState) {
+	if len(p.rdPendingAdmissions) != 0 {
+		state.Admissions = append(state.Admissions, p.rdPendingAdmissions...)
+		slices.SortFunc(state.Admissions, time.Time.Compare)
+	}
+}
+
+func (p *accountPacer) flushPendingAdds() error {
+	p.mu.Lock()
+	spacing := p.addSpacing
+	p.mu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return p.updateRDAdds(ctx, spacing, func(context.Context, *sql.Tx, *rdAddState) (bool, error) {
+		return false, nil
+	})
 }
 
 func (s *rdAddState) reserve(now time.Time, spacing time.Duration, background bool) time.Time {
@@ -83,6 +177,22 @@ func (s *rdAddState) reserve(now time.Time, spacing time.Duration, background bo
 
 func (p *accountPacer) hasRDAddDB() bool {
 	return p.answers != nil && p.answers.db != nil
+}
+
+func readRDAddState(ctx context.Context, db store.Querier, account string) (rdAddState, error) {
+	var state rdAddState
+	var data string
+	err := db.QueryRowContext(ctx, `SELECT state FROM debrid_rd_add_pacing WHERE account=?`, account).Scan(&data)
+	if errors.Is(err, sql.ErrNoRows) {
+		return state, nil
+	}
+	if err != nil {
+		return state, fmt.Errorf("real-debrid: read add pacing: %w", err)
+	}
+	if err := json.Unmarshal([]byte(data), &state); err != nil {
+		return state, fmt.Errorf("real-debrid: decode add pacing: %w", err)
+	}
+	return state, nil
 }
 
 // The database is authoritative when present. Otherwise the caller holds mu.
@@ -101,19 +211,15 @@ func (p *accountPacer) updateRDAdds(ctx context.Context, spacing time.Duration, 
 	if err := store.LockKey(ctx, store.DialectOf(db), tx, "debrid-rd-add:"+p.identity); err != nil {
 		return fmt.Errorf("real-debrid: lock add pacing: %w", err)
 	}
-	var state rdAddState
-	var data string
-	err = tx.QueryRowContext(ctx, `SELECT state FROM debrid_rd_add_pacing WHERE account=?`, p.identity).Scan(&data)
-	switch {
-	case err == nil:
-		if err := json.Unmarshal([]byte(data), &state); err != nil {
-			return fmt.Errorf("real-debrid: decode add pacing: %w", err)
-		}
-	case !errors.Is(err, sql.ErrNoRows):
-		return fmt.Errorf("real-debrid: read add pacing: %w", err)
+	p.rdAdmissionMu.Lock()
+	defer p.rdAdmissionMu.Unlock()
+	state, err := readRDAddState(ctx, tx, p.identity)
+	if err != nil {
+		return err
 	}
+	p.mergePendingAdmissions(&state)
 	changed, err := update(ctx, tx, &state)
-	if err != nil || !changed {
+	if err != nil || !changed && len(p.rdPendingAdmissions) == 0 {
 		return err
 	}
 	expiry := state.Until
@@ -136,7 +242,11 @@ VALUES(?,?,?) ON CONFLICT(account) DO UPDATE SET state=excluded.state,expires_at
 		p.identity, string(payload), expiry.Unix()); err != nil {
 		return fmt.Errorf("real-debrid: store add pacing: %w", err)
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	p.rdPendingAdmissions = nil
+	return nil
 }
 
 func (p *accountPacer) noteRDAddSuccess(ctx context.Context) error {
@@ -146,6 +256,15 @@ func (p *accountPacer) noteRDAddSuccess(ctx context.Context) error {
 	spacing := p.addSpacing
 	if p.hasRDAddDB() {
 		p.mu.Unlock()
+		// Most successful adds have no decline streak to reset. Inspect
+		// the row on a reader before considering a write transaction.
+		state, err := readRDAddState(ctx, p.answers.db, p.identity)
+		if err != nil {
+			return err
+		}
+		if state.LastDecline.IsZero() {
+			return nil
+		}
 	} else {
 		defer p.mu.Unlock()
 	}
@@ -226,7 +345,7 @@ func (p *accountPacer) noteRDAddDecline(ctx context.Context, now time.Time, hash
 func (p *accountPacer) recordRDDeclineVerdict(ctx context.Context, tx *sql.Tx, key answerKey, now time.Time) error {
 	answer := learnedAnswer{verdict: answerBlockedHash, expires: now.Add(blockedHashTTL)}
 	if tx != nil {
-		return p.persistAnswer(ctx, tx, key, answer, []byte("null"), now)
+		return p.persistAnswer(ctx, tx, key, answer, "null")
 	}
 	p.cacheAnswerLocked(key, answer, now)
 	return nil

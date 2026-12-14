@@ -170,6 +170,9 @@ func (b budgetSnapshot) withPending() budgetSnapshot {
 
 func (c *Client) budgetSnapshot(ctx context.Context, ep quotaEndpoint, now time.Time) (budgetSnapshot, error) {
 	if c.db != nil {
+		if store.DialectOf(c.db) == store.SQLite {
+			return c.cacheWriter.budget.snapshot(ctx, c.db, ep, now.UTC().Format("2006-01-02"), now)
+		}
 		return readBudgetSnapshot(ctx, c.db, ep, now)
 	}
 	apiMax, grabMax := c.reportedLimit("hit"), c.reportedLimit("grab")
@@ -472,7 +475,16 @@ func reserveBudget(c *Client, ctx context.Context, kind string, timeout time.Dur
 		if c.db == nil {
 			finish, err = c.reserveMemoryBudget(ep, day, kind, feed, timeout > 0, check)
 		} else {
-			finish, err = c.reserveDBBudget(claimCtx, ep, day, kind, feed, timeout, check)
+			sqlitePlayback := playbackAccounting(ctx) && store.DialectOf(c.db) == store.SQLite
+			dbCtx, cancel := claimCtx, func() {}
+			if sqlitePlayback {
+				dbCtx, cancel = context.WithTimeout(store.WithoutSQLiteWriterWait(claimCtx), 250*time.Millisecond)
+			}
+			finish, err = c.reserveDBBudget(dbCtx, ep, day, kind, feed, timeout, check)
+			cancel()
+			if sqlitePlayback && claimCtx.Err() == nil && store.IsWriteContention(err) {
+				finish, err = c.cacheWriter.budget.reserve(claimCtx, c.db, ep, day, kind, feed, at, check)
+			}
 		}
 		if timeout <= 0 || !errors.Is(err, errBudgetLeaseHeld) {
 			break
@@ -513,16 +525,23 @@ func reserveBudget(c *Client, ctx context.Context, kind string, timeout time.Dur
 		}
 		c.recordUsage(ctx, kind, ep.id, day, at)
 		if !background && !manual && c.events != nil {
-			wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), learnedLimitsTimeout)
-			defer cancel()
-			if snap, err := c.budgetSnapshot(wctx, ep, at); err == nil {
-				for _, bound := range ceilings {
-					c.emitBudgetWarning(day, bound.metric, bound.used(snap.local), bound.limit)
+			warn := func() {
+				wctx, cancel := context.WithTimeout(context.Background(), learnedLimitsTimeout)
+				defer cancel()
+				if snap, err := c.budgetSnapshot(wctx, ep, at); err == nil {
+					for _, bound := range ceilings {
+						c.emitBudgetWarning(day, bound.metric, bound.used(snap.local), bound.limit)
+					}
+					if !cfg.UnlimitedDailyLimit {
+						used, cap := snap.serviceBudget(kind)
+						c.emitBudgetWarning(day, ceilings[0].metric, used, cap)
+					}
 				}
-				if !cfg.UnlimitedDailyLimit {
-					used, cap := snap.serviceBudget(kind)
-					c.emitBudgetWarning(day, ceilings[0].metric, used, cap)
-				}
+			}
+			if playbackAccounting(ctx) {
+				c.queueUsageJob(warn)
+			} else {
+				warn()
 			}
 		}
 		return nil
@@ -685,10 +704,15 @@ func (c *Client) cacheGet(ctx context.Context, key string) ([]core.Release, bool
 		core.NotePrivateHashes(ctx, e.private)
 		return c.bindReleases(e.results), true
 	}
+	if job := c.cacheWriter.lookup(key, now); job != nil {
+		if rels, ok := c.readSearchWrite(ctx, job); ok {
+			return rels, true
+		}
+	}
 	var raw string
-	var exp int64
-	err := c.db.QueryRowContext(ctx, `SELECT results, expires_at FROM newznab_cache WHERE cache_key=? AND indexer_id=?`, key, c.indexerID()).Scan(&raw, &exp)
-	if err != nil || now.Unix() > exp {
+	err := c.db.QueryRowContext(ctx, `SELECT `+searchCacheResultsSQL+` FROM newznab_cache WHERE cache_key=? AND indexer_id=? AND expires_at>=?`,
+		key, c.indexerID(), now.Unix()).Scan(&raw)
+	if err != nil {
 		return nil, false
 	}
 	rels, private, ok := c.decodeCachedPrivate(raw)
@@ -696,6 +720,15 @@ func (c *Client) cacheGet(ctx context.Context, key string) ([]core.Release, bool
 		core.NotePrivateHashes(ctx, private)
 	}
 	return rels, ok
+}
+
+func (c *Client) readSearchWrite(ctx context.Context, job *searchCacheWrite) ([]core.Release, bool) {
+	cfg := c.Config()
+	if job.indexer != indexerIDFor(cfg) || job.identity != searchIdentity(cfg) {
+		return nil, false
+	}
+	core.NotePrivateHashes(ctx, job.private)
+	return c.bindReleases(searchCacheSnapshot(job.results)), true
 }
 
 // emptySearchCacheTTL bounds how long a 0-result indexer search is cached, so
@@ -722,18 +755,12 @@ func (c *Client) cachePut(ctx context.Context, key string, results []core.Releas
 		c.memCache[key] = memCacheEntry{results: append([]core.Release(nil), results...), private: private, expires: exp}
 		return
 	}
-	raw, ok := c.encodeCached(results, private)
-	if !ok {
+	if !cacheableSearch(results) {
 		return
 	}
-	if _, err := c.db.ExecContext(ctx,
-		`INSERT INTO newznab_cache(cache_key, indexer_id, results, expires_at) VALUES (?,?,?,?)
-		 ON CONFLICT(cache_key) DO UPDATE SET results=excluded.results, expires_at=excluded.expires_at`,
-		key, c.indexerID(), raw, exp.Unix()); err != nil {
-		if debuggate.Enabled(context.Background(), c.log) {
-			c.log.Debug("newznab cache save failed", "outcome", logredact.ErrorKind(err))
-		}
-	}
+	cfg := c.Config()
+	c.cacheWriter.put(&searchCacheWrite{client: c, cfg: cfg, indexer: indexerIDFor(cfg), identity: searchIdentity(cfg),
+		key: key, results: searchCacheSnapshot(results), private: private, expires: exp})
 }
 
 // --- caps cache ---
@@ -765,12 +792,15 @@ func (c *Client) capsToDB(ctx context.Context, caps *Caps, endpoint string) {
 	if err != nil {
 		return
 	}
-	if _, err := c.db.ExecContext(ctx,
-		`INSERT INTO newznab_caps(indexer_id, caps, fetched_at, endpoint) VALUES (?,?,?,?)
-		 ON CONFLICT(indexer_id) DO UPDATE SET caps=excluded.caps, fetched_at=excluded.fetched_at, endpoint=excluded.endpoint`,
-		c.indexerID(), string(raw), c.now().Unix(), endpoint); err != nil {
-		if debuggate.Enabled(context.Background(), c.log) {
-			c.log.Debug("newznab caps save failed", "outcome", logredact.ErrorKind(err))
+	id, at := c.indexerID(), c.now().Unix()
+	c.saveOptional(ctx, func(ctx context.Context) {
+		if _, err := c.db.ExecContext(ctx,
+			`INSERT INTO newznab_caps(indexer_id, caps, fetched_at, endpoint) VALUES (?,?,?,?)
+			 ON CONFLICT(indexer_id) DO UPDATE SET caps=excluded.caps, fetched_at=excluded.fetched_at, endpoint=excluded.endpoint
+			 WHERE newznab_caps.fetched_at <= excluded.fetched_at`, id, string(raw), at, endpoint); err != nil {
+			if debuggate.Enabled(ctx, c.log) {
+				c.log.Debug("newznab caps save failed", "outcome", logredact.ErrorKind(err))
+			}
 		}
-	}
+	})
 }

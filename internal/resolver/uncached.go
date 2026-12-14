@@ -7,6 +7,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/debrid"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // downloadQueuer is an indexer that can send an uncached torrent release to
@@ -180,6 +181,11 @@ func (s *Service) uncachedOutcome(ctx context.Context, ranked []candidate, resul
 	}
 	tr.Err = uncachedSummary(out, out.Err, false)
 	return -1, nil, out, true
+}
+
+// Preparation delays describe the attempt without ruling out the release.
+func rejectsCandidate(err error) bool {
+	return !errors.Is(err, core.ErrPreparing) && !store.IsDatabaseWriteContention(err)
 }
 
 func candidateErrorReason(err error) string {

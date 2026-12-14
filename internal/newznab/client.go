@@ -38,6 +38,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/nzb"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
 	"github.com/braedonsaunders/ether/internal/safefetch"
+	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/vault"
 	"golang.org/x/text/unicode/norm"
 )
@@ -96,8 +97,9 @@ type Options struct {
 	// use). Production code never sets it.
 	UnguardedTransportForTests http.RoundTripper
 	// testDB shares the configured account's limits with one-off tests.
-	testDB  *sql.DB
-	onEvent func(Event)
+	testDB      *sql.DB
+	onEvent     func(Event)
+	cacheWriter *searchCacheWriter
 	// Events receives non-blocking indexer.* domain events when set.
 	Events *events.Bus
 }
@@ -198,6 +200,7 @@ type Client struct {
 	identityMu      sync.Mutex
 	identityPending map[identityDayKey]int64
 	usagePending    map[requestUsageKey]int64
+	usageJobs       []func()
 	identityDone    chan struct{}
 	rate            rateLimitState
 	apiLimit        apiLimitState
@@ -208,6 +211,7 @@ type Client struct {
 	backendFlights searchFlights
 	cacheMu        sync.RWMutex
 	memCache       map[string]memCacheEntry
+	cacheWriter    *searchCacheWriter
 	torrents       torrentDescriptorCache
 	br             breaker
 	backgroundBR   breaker
@@ -273,6 +277,12 @@ var _ core.Indexer = (*Client)(nil)
 // then live in memory).
 func New(cfg config.Indexer, db *sql.DB, opts Options) *Client {
 	c := &Client{cfg: cfg, db: db, prowlarrURL: strings.TrimSpace(opts.ProwlarrURL), reqTimeout: opts.RequestTimeout, customHTTP: opts.HTTPClient != nil, onEvent: opts.onEvent, events: opts.Events, vault: opts.Vault, legacyDir: opts.LegacyNZBDir, publicIndexer: opts.PublicIndexer, backends: opts.Backend}
+	if db != nil {
+		c.cacheWriter = opts.cacheWriter
+		if c.cacheWriter == nil {
+			c.cacheWriter = &searchCacheWriter{db: db}
+		}
+	}
 	c.backgroundBR.threshold = backgroundBreakerThreshold
 	c.queryFlights.followAdmitted = true
 	c.queryFlights.log = c.flightLog("query")
@@ -832,6 +842,11 @@ func (c *Client) budgetedDo(hc *http.Client, req *http.Request, kind string) (*h
 	resp, err := hc.Do(req.WithContext(httptrace.WithClientTrace(ctx, trace)))
 	sent := resp != nil || wrote.Load()
 	if settleErr := finish(sent); settleErr != nil {
+		if resp != nil && store.IsWriteContention(settleErr) {
+			// The charge was reserved before sending. A late accounting
+			// update cannot invalidate a response the indexer already sent.
+			return resp, sent, err
+		}
 		if err == nil {
 			resp.Body.Close()
 			return nil, sent, settleErr
@@ -3106,7 +3121,7 @@ func (c *Client) fetchNZB(ctx context.Context, r core.Release) ([]byte, bool, er
 			}
 			return nil, reserved, err
 		}
-		if err := c.keepNZB(ctx, r, body); err != nil && isPluginSearchNZB(r) {
+		if err := c.keepPlaybackNZB(ctx, r, body); err != nil && isPluginSearchNZB(r) {
 			return nil, reserved, errPluginNZB
 		}
 		return body, reserved, nil
@@ -3181,7 +3196,7 @@ func (c *Client) fetchNZB(ctx context.Context, r core.Release) ([]byte, bool, er
 		return nil, true, fmt.Errorf("newznab: response for %q is not an NZB: the indexer sent %s", r.Name, kind)
 	}
 	body = nzb
-	c.keepNZB(ctx, r, body)
+	_ = c.keepPlaybackNZB(ctx, r, body)
 	return body, true, nil
 }
 
@@ -3641,6 +3656,11 @@ func (c *Client) keptNZB(ctx context.Context, r core.Release) ([]byte, error) {
 	if c.vault == nil {
 		return nil, nil
 	}
+	if c.cacheWriter != nil && !isPluginSearchNZB(r) {
+		if body := c.cacheWriter.pendingNZB(c.nzbCacheKey(r)); body != nil {
+			return body, nil
+		}
+	}
 	read := func(key vault.Key) ([]byte, error) {
 		record, err := c.vault.Get(ctx, key)
 		if err != nil {
@@ -3649,7 +3669,15 @@ func (c *Client) keptNZB(ctx context.Context, r core.Release) ([]byte, error) {
 		if record == nil || len(record.XML) == 0 {
 			return nil, vault.ErrPayloadMissing
 		}
-		touchVaultForRead(ctx, c.vault, key)
+		if c.cacheWriter != nil && playbackAccounting(ctx) {
+			c.queueUsageJob(func() {
+				tctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				defer cancel()
+				_ = c.vault.Touch(tctx, key, true)
+			})
+		} else {
+			touchVaultForRead(ctx, c.vault, key)
+		}
 		return bytes.Clone(record.XML), nil
 	}
 	lookup := func(source, id string) ([]byte, error) {
@@ -3732,13 +3760,10 @@ func (c *Client) keepNZB(ctx context.Context, r core.Release, body []byte) error
 	if c.vault == nil {
 		return vault.ErrPayloadMissing
 	}
-	r.IndexerID = c.indexerID()
-	private := c.publicIndexer == nil || !c.publicIndexer(ctx, c.Config())
 	ids := c.nzbIdentities(r)
-	aliases := ids[1:]
 	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 	defer cancel()
-	if _, err := c.vault.Put(writeCtx, vault.PutRequest{Release: r, Source: r.IndexerID, Private: private, NZB: body, Aliases: aliases}); err != nil {
+	if err := c.putNZB(writeCtx, r, body, ids[1:]); err != nil {
 		const nzbStoreFailureCap = 4096
 		until := c.now().Add(5 * time.Minute)
 		c.nzbFlightMu.Lock()
@@ -3761,6 +3786,21 @@ func (c *Client) keepNZB(ctx context.Context, r core.Release, body []byte) error
 		return err
 	}
 	return nil
+}
+
+func (c *Client) persistPlaybackNZB(ctx context.Context, r core.Release, body []byte) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if err := c.putNZB(ctx, r, body, c.nzbIdentities(r)[1:]); err != nil && !store.IsWriteContention(err) {
+		c.log.Warn("could not store indexer release in vault", "outcome", logredact.ErrorKind(err))
+	}
+}
+
+func (c *Client) putNZB(ctx context.Context, r core.Release, body []byte, aliases []string) error {
+	r.IndexerID = c.indexerID()
+	private := c.publicIndexer == nil || !c.publicIndexer(ctx, c.Config())
+	_, err := c.vault.Put(ctx, vault.PutRequest{Release: r, Source: r.IndexerID, Private: private, NZB: body, Aliases: aliases})
+	return err
 }
 
 // kindLabel names how the indexer is searched, for diagnostics that must

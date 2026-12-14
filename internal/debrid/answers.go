@@ -2,6 +2,7 @@ package debrid
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
@@ -11,7 +12,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -67,6 +67,7 @@ type learnedAnswer struct {
 	files              []answerFile
 	expires            time.Time
 	retryAfter         int64 // Unix seconds; independent of the answer expiry
+	fileFill           string
 }
 
 func (a learnedAnswer) needsReconciliation() bool {
@@ -86,8 +87,9 @@ func (a learnedAnswer) refusal() error {
 }
 
 type answerStore struct {
-	db *sql.DB
-	mu sync.Mutex // serializes the bounded write/prune transaction on this node
+	db         *sql.DB
+	queueFiles func(answerFileWrite)
+	queuePace  func(*accountPacer)
 }
 
 func (p *accountPacer) answer(ctx context.Context, key answerKey, now time.Time) learnedAnswer {
@@ -105,7 +107,7 @@ WHERE account=? AND info_hash=? AND file_key=? AND expires_at>?`, p.identity, ke
 			Scan(&a.verdict, &a.torrentID, &files, &at, &a.retryAfter)
 		if err == nil {
 			a.expires = time.Unix(at, 0)
-			_ = json.Unmarshal([]byte(files), &a.files)
+			a.files = p.readAnswerFiles(key, files)
 			return a
 		}
 		missing = errors.Is(err, sql.ErrNoRows)
@@ -157,7 +159,7 @@ WHERE account=? AND file_key='' AND expires_at>? AND info_hash IN (`+store.Place
 					continue
 				}
 				a.expires = time.Unix(at, 0)
-				_ = json.Unmarshal([]byte(files), &a.files)
+				a.files = p.readAnswerFiles(answerKey{hash: hash}, files)
 				out[hash] = a
 			}
 			err = rows.Err()
@@ -187,6 +189,24 @@ WHERE account=? AND file_key='' AND expires_at>? AND info_hash IN (`+store.Place
 	return out
 }
 
+const answerFileFillPrefix = "pending:"
+
+func (p *accountPacer) readAnswerFiles(key answerKey, raw string) []answerFile {
+	if strings.HasPrefix(raw, answerFileFillPrefix) {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		if p.learned != nil {
+			if a, ok := p.learned.Peek(key); ok && a.fileFill == raw {
+				return a.files
+			}
+		}
+		return nil
+	}
+	var files []answerFile
+	_ = json.Unmarshal([]byte(raw), &files)
+	return files
+}
+
 func (p *accountPacer) writeAnswer(ctx context.Context, key answerKey, a learnedAnswer, now time.Time) {
 	key.hash = strings.ToLower(key.hash)
 	if key.hash == "" || len(key.hash) > 128 {
@@ -208,23 +228,31 @@ func (p *accountPacer) writeAnswer(ctx context.Context, key answerKey, a learned
 	if len(files) > answerFilesLimit {
 		a.files, files = nil, []byte("null")
 	}
+	stored := string(files)
+	// Commit provider ownership and reconciliation with a small row.
+	// The list is useful for reusing a pack, so keep it in memory while
+	// the background writer fills the same revision on disk.
+	if len(files) > 4<<10 && p.answers != nil && p.answers.queueFiles != nil &&
+		(core.IsPlaybackDelivery(ctx) || core.ExplicitPlay(ctx) || core.IndexerPurpose(ctx) == core.IndexerPurposePlayback) {
+		a.fileFill = answerFileFillPrefix + rand.Text()
+		stored = a.fileFill
+	}
 	p.mu.Lock()
 	p.cacheAnswerLocked(key, a, now)
 	p.mu.Unlock()
 	if p.answers == nil || p.answers.db == nil {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
-	defer cancel()
-	p.answers.mu.Lock()
-	defer p.answers.mu.Unlock()
-	tx, err := p.answers.db.BeginTx(ctx, nil)
-	if err != nil {
-		return
+	timeout := 2 * time.Second
+	if a.verdict == answerCached && store.DialectOf(p.answers.db) == store.SQLite {
+		timeout = 250 * time.Millisecond
 	}
-	defer tx.Rollback()
-	if p.persistAnswer(ctx, tx, key, a, files, now) == nil {
-		_ = tx.Commit()
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
+	defer cancel()
+	if p.persistAnswer(ctx, p.answers.db, key, a, stored) == nil && a.fileFill != "" {
+		p.answers.queueFiles(answerFileWrite{
+			account: p.identity, key: key, expected: a.fileFill, files: string(files),
+		})
 	}
 }
 
@@ -245,32 +273,17 @@ func (p *accountPacer) cacheAnswerLocked(key answerKey, a learnedAnswer, now tim
 	p.learned.Add(key, a)
 }
 
-func (p *accountPacer) persistAnswer(ctx context.Context, tx *sql.Tx, key answerKey, a learnedAnswer, files []byte, now time.Time) error {
-	if store.DialectOf(p.answers.db) == store.Postgres {
-		// Two nodes must not both prune an over-cap snapshot that cannot
-		// see the other's insert. Reads remain concurrent.
-		if _, err := tx.ExecContext(ctx, `LOCK TABLE debrid_answers IN SHARE ROW EXCLUSIVE MODE`); err != nil {
-			return err
-		}
-	}
-	var err error
+func (p *accountPacer) persistAnswer(ctx context.Context, tx interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}, key answerKey, a learnedAnswer, files string) error {
 	if a.verdict == "" {
-		_, err = tx.ExecContext(ctx, `DELETE FROM debrid_answers WHERE account=? AND info_hash=? AND file_key=?`, p.identity, key.hash, key.file)
-	} else {
-		_, err = tx.ExecContext(ctx, `INSERT INTO debrid_answers(account,info_hash,file_key,verdict,torrent_id,files,expires_at,retry_after)
+		_, err := tx.ExecContext(ctx, `DELETE FROM debrid_answers WHERE account=? AND info_hash=? AND file_key=?`, p.identity, key.hash, key.file)
+		return err
+	}
+	_, err := tx.ExecContext(ctx, `INSERT INTO debrid_answers(account,info_hash,file_key,verdict,torrent_id,files,expires_at,retry_after)
 VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(account,info_hash,file_key) DO UPDATE SET
 verdict=excluded.verdict,torrent_id=excluded.torrent_id,files=excluded.files,expires_at=excluded.expires_at,retry_after=excluded.retry_after`,
-			p.identity, key.hash, key.file, a.verdict, a.torrentID, string(files), a.expires.Unix(), a.retryAfter)
-	}
-	if err != nil {
-		return err
-	}
-	if _, err = tx.ExecContext(ctx, `DELETE FROM debrid_answers WHERE expires_at<=?`, now.Unix()); err != nil {
-		return err
-	}
-	// The LIMIT makes this statement portable across SQLite and PostgreSQL.
-	_, err = tx.ExecContext(ctx, `DELETE FROM debrid_answers WHERE (account,info_hash,file_key) IN
-(SELECT account,info_hash,file_key FROM debrid_answers ORDER BY expires_at DESC,account DESC,info_hash DESC,file_key DESC LIMIT ? OFFSET ?)`, answerLimit, answerLimit)
+		p.identity, key.hash, key.file, a.verdict, a.torrentID, files, a.expires.Unix(), a.retryAfter)
 	return err
 }
 

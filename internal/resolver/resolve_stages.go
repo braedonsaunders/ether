@@ -153,7 +153,7 @@ func (s *Service) fetchOptimisticUsenet(ctx context.Context, key core.RatingKey,
 			ct.err = ctx.Err()
 			return cand, nil, ctx.Err()
 		}
-		ct.Rejected = true
+		ct.Rejected = rejectsCandidate(err)
 		ct.Reason = "nzb fetch: " + err.Error()
 		ct.err = err
 		if permanentGrabFailure(err) {

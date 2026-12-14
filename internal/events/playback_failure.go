@@ -10,6 +10,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/logredact"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // ReportablePlaybackFailure excludes background work and intermediate retry responses.
@@ -42,7 +43,7 @@ func (p *PlaybackSessionFailedPayload) SetPlaybackFailureReason(err error, title
 	indexerBudget := core.IndexerBudgetDetail(err)
 	p.ReasonCode, p.Reason = "playback_failed", cmp.Or(p.Error, "playback stopped unexpectedly")
 	switch {
-	case errors.Is(err, core.ErrPreparing), errors.Is(err, core.ErrPrepareSlow), errors.Is(err, core.ErrJobsBusy):
+	case errors.Is(err, core.ErrPreparing), errors.Is(err, core.ErrPrepareSlow), errors.Is(err, core.ErrJobsBusy), store.IsDatabaseWriteContention(err):
 		p.ReasonCode, p.Reason = "preparing", "The source is still getting ready"
 	case errors.Is(err, core.ErrDownloadQueued):
 		p.ReasonCode, p.Reason = "download_queued", "The download is queued"

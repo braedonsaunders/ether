@@ -230,6 +230,7 @@ func (s *Service) runHealthCheck(ctx context.Context, releaseID string, payload 
 // VerifyPlaybackResolution admits payloads acquired outside normal ranked
 // validation, including optimistic starts and direct failover alternates.
 func (s *Service) VerifyPlaybackResolution(ctx context.Context, res *core.Resolution) error {
+	ctx = context.WithValue(ctx, requestBookkeepingKey{}, true)
 	if res.HealthVerified || s.health == nil {
 		return nil
 	}

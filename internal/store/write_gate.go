@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -126,8 +127,15 @@ func IsDatabaseWriteContention(err error) bool {
 	if err == nil {
 		return false
 	}
+	if err == errWriterWait {
+		return true
+	}
 	switch e := err.(type) {
 	case interface{ Unwrap() []error }:
+		// The gate attaches its original deadline as a second cause.
+		if slices.Contains(e.Unwrap(), errWriterWait) {
+			return true
+		}
 		for _, cause := range e.Unwrap() {
 			if !IsDatabaseWriteContention(cause) {
 				return false
@@ -240,6 +248,14 @@ func (g *writeGate) admitBackground(ctx context.Context) error {
 
 func (g *writeGate) endBackground() { <-g.bg }
 
+type noSQLiteWriterWaitKey struct{}
+
+// WithoutSQLiteWriterWait makes this context fail immediately when this
+// process already holds the SQLite writer gate. PostgreSQL is unaffected.
+func WithoutSQLiteWriterWait(ctx context.Context) context.Context {
+	return context.WithValue(ctx, noSQLiteWriterWaitKey{}, true)
+}
+
 func (g *writeGate) acquire(ctx context.Context) error {
 	start := time.Now()
 	select {
@@ -247,6 +263,9 @@ func (g *writeGate) acquire(ctx context.Context) error {
 		g.held()
 		return nil
 	default:
+	}
+	if ctx.Value(noSQLiteWriterWaitKey{}) != nil {
+		return errWriterWait
 	}
 	if finish := trackQueryWait(ctx, writerGate); finish != nil {
 		defer finish()

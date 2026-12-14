@@ -29,6 +29,12 @@ func (c *Client) reserveDBBudget(ctx context.Context, ep quotaEndpoint, day, kin
 		return nil, err
 	}
 	defer tx.Rollback()
+	var local *sqliteBudgetWrites
+	if store.DialectOf(c.db) == store.SQLite {
+		local = &c.cacheWriter.budget
+		local.mu.Lock()
+		defer local.mu.Unlock()
+	}
 	// Lock this account/day before reading or adding leases. A waiter on
 	// another node reads the newly committed leases after taking the lock.
 	if _, err := tx.ExecContext(ctx, `INSERT INTO newznab_budget(indexer_id, day) VALUES (?, ?)
@@ -44,6 +50,9 @@ func (c *Client) reserveDBBudget(ctx context.Context, ep quotaEndpoint, day, kin
 	snap, err := readBudgetSnapshotForDay(ctx, tx, ep, day, now)
 	if err != nil {
 		return nil, err
+	}
+	if local != nil {
+		local.addToSnapshot(ep.id, day, &snap)
 	}
 	if err := check(snap); err != nil {
 		// Keep the cleanup even if the completed usage exhausts the budget.
@@ -71,9 +80,21 @@ func (c *Client) reserveDBBudget(ctx context.Context, ep quotaEndpoint, day, kin
 		return nil, err
 	}
 	return func(sent bool) (bool, error) {
-		wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
-		defer cancel()
-		return c.settleBudgetLease(wctx, lease, ep.id, day, kind, feed, sent)
+		settle := func(parent context.Context, timeout time.Duration) (bool, error) {
+			wctx, cancel := context.WithTimeout(parent, timeout)
+			defer cancel()
+			return c.settleBudgetLease(wctx, lease, ep.id, day, kind, feed, sent)
+		}
+		if !playbackAccounting(ctx) || store.DialectOf(c.db) != store.SQLite {
+			return settle(context.WithoutCancel(ctx), 2*time.Second)
+		}
+		// Use a fresh context. The immediate admission policy must not be
+		// inherited by the background settlement retry.
+		billed, err := settle(context.Background(), 250*time.Millisecond)
+		if store.IsWriteContention(err) {
+			c.queueUsageJob(func() { _, _ = settle(context.Background(), 2*time.Second) })
+		}
+		return billed, err
 	}, nil
 }
 

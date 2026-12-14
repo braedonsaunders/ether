@@ -12,6 +12,7 @@ type requestBookkeepingKey struct{}
 type bookkeepingJob struct {
 	write   func(context.Context)
 	history []historyWork
+	choice  bool
 }
 
 // Client admission must not wait for optional evidence/history writes behind
@@ -21,7 +22,7 @@ func (s *Service) persistBookkeeping(ctx context.Context, write func(context.Con
 	s.enqueueBookkeeping(ctx, write, false)
 }
 
-// A full optional-bookkeeping queue must not discard the selected release.
+// Leave room for the selected release if diagnostic writes are backed up.
 func (s *Service) persistChoice(ctx context.Context, write func(context.Context)) {
 	s.enqueueBookkeeping(ctx, write, true)
 }
@@ -40,39 +41,41 @@ func (s *Service) enqueueBookkeeping(ctx context.Context, write func(context.Con
 		write(wctx)
 	}
 	queued := func(context.Context) { job(store.DetachQueryStats(parent)) }
-	if s.queueBookkeeping(bookkeepingJob{write: queued}) && required {
-		job(parent)
-	}
+	s.queueBookkeeping(bookkeepingJob{write: queued, choice: required})
 }
 
-// queueBookkeeping reports saturation. A closed resolver drops all work.
-func (s *Service) queueBookkeeping(job bookkeepingJob) bool {
+func (s *Service) queueBookkeeping(job bookkeepingJob) {
 	s.bgMu.Lock()
 	if s.bgClosed {
 		s.bgMu.Unlock()
-		return false
+		return
 	}
 	const limit = 64
+	if !job.choice && s.bookkeepingSize >= limit-8 {
+		s.bgMu.Unlock()
+		s.log.Debug("resolver bookkeeping queue full")
+		return
+	}
 	units := max(1, len(job.history))
 	if s.bookkeepingSize+units > limit {
 		s.bgMu.Unlock()
 		s.log.Debug("resolver bookkeeping queue full")
-		return true
+		return
 	}
 	s.bookkeepingSize += units
 	if len(job.history) != 0 && len(s.bookkeeping) != 0 {
 		tail := &s.bookkeeping[len(s.bookkeeping)-1]
-		const historyBatchSize = 32
+		const historyBatchSize = 8
 		if len(tail.history) > 0 && len(tail.history)+len(job.history) <= historyBatchSize {
 			tail.history = append(tail.history, job.history...)
 			s.bgMu.Unlock()
-			return false
+			return
 		}
 	}
 	s.bookkeeping = append(s.bookkeeping, job)
 	if s.bookkeepingRunning {
 		s.bgMu.Unlock()
-		return false
+		return
 	}
 	s.bookkeepingRunning = true
 	s.bookkeepingIdle = make(chan struct{})
@@ -102,7 +105,6 @@ func (s *Service) queueBookkeeping(job bookkeepingJob) bool {
 			}
 		}
 	}()
-	return false
 }
 
 // flushBookkeeping is a deterministic barrier for evidence readers in tests.

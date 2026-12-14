@@ -27,6 +27,11 @@ const (
 
 type diskCache struct {
 	writeMu  sync.Mutex
+	written  map[int]time.Time
+	queueMu  sync.Mutex
+	queued   map[[sha256.Size]byte]cacheEntry
+	idle     chan struct{}
+	closed   bool
 	dir      string
 	slots    int
 	maxEntry int
@@ -57,8 +62,12 @@ func cacheDigest(sanitizedURL string) [sha256.Size]byte {
 }
 
 func (d *diskCache) path(digest [sha256.Size]byte) string {
-	slot := int(binary.BigEndian.Uint32(digest[:4]) % uint32(d.slots))
+	slot := d.slot(digest)
 	return filepath.Join(d.dir, fmt.Sprintf("%02x", slot/256), fmt.Sprintf("%02x.json.gz", slot%256))
+}
+
+func (d *diskCache) slot(digest [sha256.Size]byte) int {
+	return int(binary.BigEndian.Uint32(digest[:4]) % uint32(d.slots))
 }
 
 func (d *diskCache) get(digest [sha256.Size]byte) (cacheEntry, bool) {
@@ -131,8 +140,71 @@ func (d *diskCache) put(digest [sha256.Size]byte, e cacheEntry) {
 	}
 	d.writeMu.Lock()
 	defer d.writeMu.Unlock()
+	slot := d.slot(digest)
+	if e.expires.Before(d.written[slot]) {
+		return // A newer response already filled this slot.
+	}
 	p := d.path(digest)
 	if os.MkdirAll(filepath.Dir(p), 0o700) == nil {
-		_ = atomicfile.Write(p, buf.Bytes(), 0o600)
+		if atomicfile.Write(p, buf.Bytes(), 0o600) == nil {
+			if d.written == nil {
+				d.written = make(map[int]time.Time)
+			}
+			d.written[slot] = e.expires
+		}
+	}
+}
+
+// queuePut shares immutable response bytes with one lazy disk writer. The
+// decoded response and memory cache are available as soon as HTTP returns.
+func (d *diskCache) queuePut(digest [sha256.Size]byte, e cacheEntry) {
+	const maxQueued = 16
+	if len(e.body) > 1<<20 {
+		return
+	}
+	d.queueMu.Lock()
+	defer d.queueMu.Unlock()
+	prior, queued := d.queued[digest]
+	if d.closed || (queued && e.expires.Before(prior.expires)) || (!queued && len(d.queued) >= maxQueued) {
+		return
+	}
+	if d.queued == nil {
+		d.queued = make(map[[sha256.Size]byte]cacheEntry)
+	}
+	d.queued[digest] = e
+	if d.idle == nil {
+		d.idle = make(chan struct{})
+		go d.drain()
+	}
+}
+
+func (d *diskCache) drain() {
+	for {
+		d.queueMu.Lock()
+		if d.closed || len(d.queued) == 0 {
+			d.queued = nil
+			close(d.idle)
+			d.idle = nil
+			d.queueMu.Unlock()
+			return
+		}
+		var digest [sha256.Size]byte
+		var entry cacheEntry
+		for digest, entry = range d.queued {
+			delete(d.queued, digest)
+			break
+		}
+		d.queueMu.Unlock()
+		d.put(digest, entry)
+	}
+}
+
+func (d *diskCache) close() {
+	d.queueMu.Lock()
+	d.closed = true
+	idle := d.idle
+	d.queueMu.Unlock()
+	if idle != nil {
+		<-idle
 	}
 }

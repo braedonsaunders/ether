@@ -37,6 +37,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/releaseparse"
 	"github.com/braedonsaunders/ether/internal/releasepolicy"
 	"github.com/braedonsaunders/ether/internal/reqmemo"
+	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/vault"
 )
 
@@ -2447,7 +2448,7 @@ func (s *Service) resolvePass(ctx context.Context, req core.ResolveRequest, prof
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
-			trace.Candidates[m.trace].Rejected = true
+			trace.Candidates[m.trace].Rejected = rejectsCandidate(err)
 			trace.Candidates[m.trace].Reason = "nzb fetch: " + err.Error()
 			trace.Candidates[m.trace].err = err
 			lead = append(lead, m)
@@ -2684,9 +2685,13 @@ func (s *Service) resolvePass(ctx context.Context, req core.ResolveRequest, prof
 	}
 	// An unchecked add says nothing about title availability.
 	for _, c := range all {
-		if err := trace.Candidates[c.trace].err; errors.Is(err, core.ErrDebridAddPaced) {
+		if err := trace.Candidates[c.trace].err; errors.Is(err, core.ErrDebridAddPaced) || errors.Is(err, core.ErrPreparing) {
 			trace.Err = err.Error()
 			return nil, err
+		}
+		if err := trace.Candidates[c.trace].err; store.IsDatabaseWriteContention(err) {
+			trace.Err = core.ErrPreparing.Error()
+			return nil, fmt.Errorf("%w: %w", core.ErrPreparing, err)
 		}
 	}
 	// An occupied provider is temporary; keep the title available and expose

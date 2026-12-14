@@ -161,8 +161,7 @@ func (r *rateLimiter) waitBackground(ctx context.Context) error {
 	}
 }
 
-// Close releases the client (the rate limiter has no goroutine; Close is
-// kept for callers that own the client).
+// Close releases the client's rate limiter and disk-cache writer.
 func (c *Client) Close() {
 	if c.lim != nil {
 		select {
@@ -171,6 +170,24 @@ func (c *Client) Close() {
 			close(c.lim.stop)
 		}
 	}
+	if c.disk != nil {
+		c.disk.close()
+	}
+}
+
+func playbackLookup(ctx context.Context) bool {
+	return core.IsPlaybackDelivery(ctx) || core.ExplicitPlay(ctx) || core.IndexerPurpose(ctx) == core.IndexerPurposePlayback
+}
+
+func (c *Client) saveDiskResponse(ctx context.Context, digest [32]byte, entry cacheEntry) {
+	if c.disk == nil {
+		return
+	}
+	if playbackLookup(ctx) {
+		c.disk.queuePut(digest, entry)
+		return
+	}
+	c.disk.put(digest, entry)
 }
 
 func (c *Client) buildURLs(path string, q url.Values, cfg clientSettings) (fullURL, sanitizedURL string) {
@@ -291,7 +308,9 @@ func (c *Client) get(ctx context.Context, path string, q url.Values, validate fu
 		if !cached && c.disk != nil {
 			if de, ok := c.disk.get(digest); ok {
 				if !valid(de.body) {
-					c.disk.remove(digest, de.body)
+					if !playbackLookup(ctx) {
+						c.disk.remove(digest, de.body)
+					}
 				} else if now.Before(de.expires) {
 					c.mu.Lock()
 					if c.generation == cfg.generation && c.cacheEpoch == epoch {
@@ -334,8 +353,8 @@ func (c *Client) get(ctx context.Context, path string, q url.Values, validate fu
 			c.cache.put(cacheKey, entry, now)
 		}
 		c.mu.Unlock()
-		if shouldStore && c.disk != nil {
-			c.disk.put(digest, entry)
+		if shouldStore {
+			c.saveDiskResponse(ctx, digest, entry)
 		}
 		return body, nil
 	})
@@ -598,8 +617,8 @@ func (c *Client) getFreshJSON(ctx context.Context, path string, q url.Values, ou
 			c.cache.put(key, entry, now)
 		}
 		c.mu.Unlock()
-		if shouldStore && c.disk != nil {
-			c.disk.put(cacheDigest(sanitized), entry)
+		if shouldStore {
+			c.saveDiskResponse(ctx, cacheDigest(sanitized), entry)
 		}
 		return body, nil
 	})

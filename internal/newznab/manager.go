@@ -67,6 +67,9 @@ func (m *Manager) Close() {
 		cancel()
 	}
 	m.bgWG.Wait()
+	if m.opts.cacheWriter != nil {
+		m.opts.cacheWriter.close()
+	}
 }
 
 // SearchTiming records the most recent aggregate search's per-indexer cost.
@@ -113,6 +116,9 @@ var (
 func NewManager(db *sql.DB, cfgs []config.Indexer, opts Options) *Manager {
 	if opts.HostLimiter == nil {
 		opts.HostLimiter = NewHostLimiter(opts.MaxPerHost)
+	}
+	if db != nil {
+		opts.cacheWriter = &searchCacheWriter{db: db}
 	}
 	m := &Manager{db: db, opts: opts, par: opts.MaxParallel, hosts: opts.HostLimiter}
 	m.log = opts.Logger

@@ -279,6 +279,34 @@ func (c *Client) startUsageWriterLocked() {
 	}
 }
 
+func playbackAccounting(ctx context.Context) bool {
+	return core.IsPlaybackDelivery(ctx) || core.ExplicitPlay(ctx) || core.IndexerPurpose(ctx) == core.IndexerPurposePlayback
+}
+
+func (c *Client) queueUsageJob(job func()) {
+	c.identityMu.Lock()
+	defer c.identityMu.Unlock()
+	if len(c.usageJobs) >= 64 {
+		// Bound deferred retries, cache fills and usage reporting during
+		// a database outage.
+		return
+	}
+	c.usageJobs = append(c.usageJobs, job)
+	c.startUsageWriterLocked()
+}
+
+func (c *Client) saveOptional(ctx context.Context, write func(context.Context)) {
+	if !playbackAccounting(ctx) {
+		write(ctx)
+		return
+	}
+	c.queueUsageJob(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		write(ctx)
+	})
+}
+
 func (c *Client) drainUsage() {
 	for {
 		c.identityMu.Lock()
@@ -286,13 +314,18 @@ func (c *Client) drainUsage() {
 		c.identityPending = nil
 		usage := c.usagePending
 		c.usagePending = nil
-		if len(batch) == 0 && len(usage) == 0 {
+		jobs := c.usageJobs
+		c.usageJobs = nil
+		if len(batch) == 0 && len(usage) == 0 && len(jobs) == 0 {
 			close(c.identityDone)
 			c.identityDone = nil
 			c.identityMu.Unlock()
 			return
 		}
 		c.identityMu.Unlock()
+		for _, job := range jobs {
+			job()
+		}
 		for key, count := range batch {
 			c.writeIdentityUsage(key, count)
 		}
@@ -361,7 +394,7 @@ func (c *Client) recordUsage(ctx context.Context, kind, id, day string, at time.
 	} else if key.grab {
 		key.kind = "grab"
 	}
-	if !core.IsPlaybackDelivery(ctx) {
+	if !playbackAccounting(ctx) {
 		c.writeUsage(context.WithoutCancel(ctx), key, 1)
 		return
 	}

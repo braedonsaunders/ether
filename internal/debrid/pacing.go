@@ -61,6 +61,8 @@ type accountPacer struct {
 	waiting, spacingWaiters, foreground, background int
 	until, lastLimited                              time.Time
 	rdAdds                                          rdAddState
+	rdAdmissionMu                                   sync.Mutex
+	rdPendingAdmissions                             []time.Time
 	addSpacing                                      time.Duration
 	addHoldSteps                                    []time.Duration
 	strikes                                         int

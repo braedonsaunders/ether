@@ -218,10 +218,10 @@ func (s *Service) verifyVault(ctx context.Context, key vault.Key) error {
 		return err
 	}
 	if !healthy {
-		s.vault.MarkHealth(ctx, key, vault.HealthDead)
+		s.persistBookkeeping(ctx, func(ctx context.Context) { _ = s.vault.MarkHealth(ctx, key, vault.HealthDead) })
 		return core.ErrReleaseRejected
 	}
-	s.vault.MarkHealth(ctx, key, vault.HealthOK)
+	s.persistBookkeeping(ctx, func(ctx context.Context) { _ = s.vault.MarkHealth(ctx, key, vault.HealthOK) })
 	return nil
 }
 

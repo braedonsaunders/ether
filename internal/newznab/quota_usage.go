@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/logredact"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // A report replaces the earlier estimate. Between reports, requests made by
@@ -45,6 +46,16 @@ func (c *Client) rememberReportedUsage(ctx context.Context, report quotaObservat
 		return
 	}
 
+	if playbackAccounting(ctx) && store.DialectOf(c.db) == store.SQLite {
+		// Any deferred lease settlement goes first on the same queue
+		// so the observation can include that request in completed usage.
+		c.queueUsageJob(func() { c.persistReportedUsage(context.Background(), report, id, endpoint, day) })
+		return
+	}
+	c.persistReportedUsage(ctx, report, id, endpoint, day)
+}
+
+func (c *Client) persistReportedUsage(ctx context.Context, report quotaObservation, id, endpoint, day string) {
 	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), learnedLimitsTimeout)
 	defer cancel()
 	for _, metric := range []struct {

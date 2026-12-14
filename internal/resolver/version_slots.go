@@ -18,6 +18,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/lru"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
 	"github.com/braedonsaunders/ether/internal/releasepolicy"
+	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/vault"
 )
 
@@ -1275,6 +1276,9 @@ func rejectedAttemptedReleaseIDs(tr *Trace, winnerID string) []string {
 		if !c.Attempted || !c.Rejected || c.ReleaseID == "" || c.ReleaseID == winnerID || seen[c.ReleaseID] {
 			continue
 		}
+		if errors.Is(c.err, core.ErrPreparing) || store.IsDatabaseWriteContention(c.err) {
+			continue
+		}
 		seen[c.ReleaseID] = true
 		out = append(out, c.ReleaseID)
 	}
@@ -1572,7 +1576,7 @@ func (s *Service) resolveVersionSlot(ctx context.Context, p slotResolveParams) (
 				if ctx.Err() != nil {
 					return nil, ctx.Err()
 				}
-				p.trace.Candidates[m.trace].Rejected = true
+				p.trace.Candidates[m.trace].Rejected = rejectsCandidate(err)
 				p.trace.Candidates[m.trace].Reason = "nzb fetch: " + err.Error()
 				p.trace.Candidates[m.trace].err = err
 				if permanentGrabFailure(err) {
@@ -1804,6 +1808,14 @@ func (s *Service) resolveVersionSlot(ctx context.Context, p slotResolveParams) (
 	}
 	for _, c := range all {
 		ct := &p.trace.Candidates[c.trace]
+		if store.IsDatabaseWriteContention(ct.err) {
+			p.trace.Err = core.ErrPreparing.Error()
+			return nil, fmt.Errorf("%w: %w", core.ErrPreparing, ct.err)
+		}
+		if errors.Is(ct.err, core.ErrPreparing) {
+			p.trace.Err = core.ErrPreparing.Error()
+			return nil, ct.err
+		}
 		if c.rel.StreamProvider != "" && errors.Is(ct.err, core.ErrStreamLimit) {
 			p.trace.Err = "provider busy"
 			return nil, fmt.Errorf("provider busy: %w", ct.err)

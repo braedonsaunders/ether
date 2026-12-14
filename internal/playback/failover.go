@@ -1297,6 +1297,10 @@ func settledCooldownCandidate(err error) bool {
 func releasesFailed(n int, lastErr error, allUncached bool) error {
 	var reqLang *core.RequiredAudioLanguageError
 	switch {
+	case errors.Is(lastErr, core.ErrPreparing):
+		return lastErr
+	case store.IsDatabaseWriteContention(lastErr):
+		return fmt.Errorf("%w: %w", core.ErrPreparing, lastErr)
 	case !core.SourceRetryAt(lastErr).IsZero():
 		return fmt.Errorf("%d releases failed: %w", n, lastErr)
 	case errors.Is(lastErr, core.ErrVideoTranscodingDisabled):
@@ -1425,6 +1429,7 @@ func (m *Manager) nextResolutionWithBudget(ctx context.Context, s *session, trie
 		}
 	}
 	var fetchCooldown core.EarliestSourceCooldown
+	var deferredFetch error
 	fetchesSettled := true
 	if fetch != nil {
 		cfg := m.config().Resolver
@@ -1465,6 +1470,13 @@ func (m *Manager) nextResolutionWithBudget(ctx context.Context, s *session, trie
 			if err != nil {
 				if alt.OpensOnDemand() && (errors.Is(err, core.ErrPreparing) || errors.Is(err, context.Canceled)) {
 					return nil, err
+				}
+				if store.IsDatabaseWriteContention(err) || errors.Is(err, core.ErrPreparing) && errors.Is(err, context.DeadlineExceeded) {
+					deferredFetch = fmt.Errorf("%w: %w", core.ErrPreparing, err)
+					fetchErr = deferredFetch
+					fetchesSettled = false
+					noteTransientSearch(ctx)
+					continue
 				}
 				if ctx.Err() != nil {
 					if errors.Is(ctx.Err(), context.DeadlineExceeded) && m.ctx.Err() == nil {
@@ -1526,6 +1538,9 @@ func (m *Manager) nextResolutionWithBudget(ctx context.Context, s *session, trie
 		}
 	}
 	if knownOnly || (!strictPin && pref == "" && core.PlaybackAudioSearch(ctx).Exhausted()) {
+		if deferredFetch != nil {
+			return nil, deferredFetch
+		}
 		return nil, core.ErrNotAvailable
 	}
 	u := m.effectiveResolveUser(ctx, s.user)
@@ -1600,6 +1615,9 @@ func (m *Manager) nextResolutionWithBudget(ctx context.Context, s *session, trie
 		return m.deps.Resolver.Resolve(ctx, req)
 	})
 	if err != nil {
+		if deferredFetch != nil && ctx.Err() == nil && searchExhausted(err) {
+			return nil, deferredFetch
+		}
 		if fetchesSettled && ctx.Err() == nil && (errors.Is(err, core.ErrNotAvailable) || errors.Is(err, core.ErrNoSources)) {
 			if paused := fetchCooldown.Failure(); paused != nil {
 				return nil, paused
@@ -1693,6 +1711,9 @@ func (m *Manager) openGeneration(ctx context.Context, s *session, res *core.Reso
 		VerifyPlaybackResolution(context.Context, *core.Resolution) error
 	}); ok && !deferHealth && res.StagedHealth == nil && !res.HealthVerified && !res.Release.GrantedLocalFile() && !res.Release.OpensOnDemand() {
 		if err := verifier.VerifyPlaybackResolution(core.WithIndexerPurpose(ctx, core.IndexerPurposePlayback), res); err != nil {
+			if store.IsDatabaseWriteContention(err) {
+				return nil, fmt.Errorf("%w: %w", core.ErrPreparing, err)
+			}
 			return nil, fmt.Errorf("check %s before playback: %w", res.Release.Name, err)
 		}
 		verified := *res
@@ -1721,6 +1742,9 @@ func (m *Manager) openGeneration(ctx context.Context, s *session, res *core.Reso
 	m.log.Debug("playback candidate open", "session", s.id, "release", res.Release.ID, "duration", time.Since(openStarted), "ok", err == nil)
 	m.noteLiveOpen(ctx, s.id, res, time.Since(openStarted), err)
 	if err != nil {
+		if store.IsDatabaseWriteContention(err) {
+			return nil, fmt.Errorf("%w: %w", core.ErrPreparing, err)
+		}
 		m.rememberOpenFailure(s, res.Release, err)
 		if !pinned && permanentSourceFailure(err) {
 			m.markBad(res.Release.ID, "invalid source on open")
