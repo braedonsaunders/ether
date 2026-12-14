@@ -33,7 +33,8 @@ type fakePMS struct {
 	nextHist int64
 	writes   []string
 	requests []string
-	limitFor int // answer this many history requests with 429
+	limitFor    int // answer this many history requests with 429
+	inclusiveAt bool
 	// metadataReads counts /library/metadata requests.
 	metadataReads int
 }
@@ -188,7 +189,11 @@ func (f *fakePMS) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		acct, _ := strconv.ParseInt(q.Get("accountID"), 10, 64)
 		var rows []fakeView
 		for _, h := range f.history {
-			if int64(h.md.ViewedAt) > after && int64(h.md.AccountID) == acct {
+			match := int64(h.md.ViewedAt) > after
+			if f.inclusiveAt {
+				match = int64(h.md.ViewedAt) >= after
+			}
+			if match && int64(h.md.AccountID) == acct {
 				rows = append(rows, h)
 			}
 		}
@@ -1023,5 +1028,45 @@ func TestSendOnlyResumeFollowsReplacedPMSItem(t *testing.T) {
 	pms.mu.Unlock()
 	if int64(got) != (20 * time.Minute).Milliseconds() {
 		t.Fatalf("replacement has resume %d ms, want 1200000 ms", got)
+	}
+}
+
+func TestPMSBackfillInclusiveViewedAtDoesNotStall(t *testing.T) {
+	h := newPMSHarness(t)
+	pms, srv := h.server("inclusive", 100, 0)
+	pms.mu.Lock()
+	pms.inclusiveAt = true
+	pms.mu.Unlock()
+
+	// Reproduce a bulk-watched show (>100 rows at one second, followed by rows at
+	// the next second) on a PMS that treats viewedAt>= inclusively.
+	base := h.clock.Now().Add(-30 * 24 * time.Hour).Truncate(time.Second)
+	for i := 0; i < 135; i++ {
+		pms.view(1, 102, base)
+	}
+	for i := 0; i < 78; i++ {
+		pms.view(1, 102, base.Add(time.Second))
+	}
+	pms.view(1, 101, base.Add(2*time.Second))
+
+	if _, err := h.svc.MapAccount(h.ctx, srv.ID, 1, PMSMappingInput{UserID: pmsViewer, Direction: pmsReceive, Interval: 60}); err != nil {
+		t.Fatal(err)
+	}
+	// Seed the exact stuck cursor state: in_cursor = base+1s, in_skip = 13.
+	if _, err := h.svc.db.ExecContext(h.ctx, `UPDATE plexwatch_pms_viewer SET in_cursor=?, in_skip=13, in_backfill=1, in_backfill_read=148, in_backfill_total=214, next_run=0 WHERE server_id=? AND account_id=1`,
+		base.Add(time.Second).Unix(), srv.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	h.svc.RunOnce(h.ctx)
+	got, err := h.svc.Server(h.ctx, srv.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bf := got.Viewers[0].InBackfill; bf.Running || bf.DoneAt == 0 {
+		t.Fatalf("backfill stalled on inclusive viewedAt>=: %+v", bf)
+	}
+	if !h.localWatched(movieA) {
+		t.Fatal("movieA after bulk-watched second was not imported")
 	}
 }

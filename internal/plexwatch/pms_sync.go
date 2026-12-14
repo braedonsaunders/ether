@@ -381,8 +381,12 @@ func (s *Servers) pull(ctx context.Context, p *pmsPair) error {
 			return err
 		}
 	}
-	for page := 0; page < pmsHistoryPages; page++ {
-		items, total, err := p.client.history(ctx, p.serverToken, p.accountID, p.inCursor-1, p.inSkip, pmsHistoryPage)
+	prevCursor := p.inCursor
+	start := p.inSkip
+	sawBefore := false
+	skippedPages := 0
+	for page := 0; page < pmsHistoryPages; {
+		items, total, err := p.client.history(ctx, p.serverToken, p.accountID, p.inCursor-1, start, pmsHistoryPage)
 		if err != nil {
 			return err
 		}
@@ -392,10 +396,12 @@ func (s *Servers) pull(ctx context.Context, p *pmsPair) error {
 				p.inBackfillTotal = est
 			}
 		}
+		beforeCount := 0
 		for _, h := range items {
 			at := int64(h.ViewedAt)
 			if at < p.inCursor {
-				continue // before the cursor: the server ignored the filter
+				beforeCount++
+				continue // before the cursor: server treated viewedAt>= inclusively or ignored the filter
 			}
 			if err := s.applyHistory(ctx, p, h); err != nil {
 				return s.saveInCursor(ctx, p, backfill, err)
@@ -422,6 +428,26 @@ func (s *Servers) pull(ctx context.Context, p *pmsPair) error {
 		}
 		if err := s.saveInCursor(ctx, p, backfill, nil); err != nil {
 			return err
+		}
+		if p.inCursor != prevCursor {
+			prevCursor = p.inCursor
+			sawBefore = false
+			start = p.inSkip
+			page++
+		} else if beforeCount > 0 || sawBefore {
+			sawBefore = true
+			start += len(items)
+			if beforeCount == len(items) {
+				skippedPages++
+				if skippedPages >= 50 {
+					return nil
+				}
+			} else {
+				page++
+			}
+		} else {
+			start = p.inSkip
+			page++
 		}
 	}
 	return nil
