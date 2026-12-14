@@ -29,14 +29,22 @@ func init() {
 	// Version 14 formerly deleted oversized rows. Upgrades from before that
 	// version must leave them available for the compaction below.
 	store.Register("newznab", 14, "SELECT 1;")
-	store.Register("newznab", 15, `
+	// The old v15 callback could finish without creating the parts table.
+	// Run the repair at v16 so databases that recorded v15 also get it.
+	store.Register("newznab", 15, "SELECT 1;")
+	store.Register("newznab", 16, "SELECT 1;")
+	store.RegisterApply("newznab", 16, func(ctx context.Context, tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `
 CREATE TABLE newznab_cache_parts (
 	cache_key TEXT NOT NULL REFERENCES newznab_cache(cache_key) ON DELETE CASCADE,
 	part INTEGER NOT NULL,
 	data TEXT NOT NULL,
 	PRIMARY KEY (cache_key, part)
-);`)
-	store.RegisterApply("newznab", 15, compactStoredSearchCache)
+);`); err != nil {
+			return err
+		}
+		return compactStoredSearchCache(ctx, tx)
+	})
 }
 
 // Omit empty fields that core.Release includes in its public JSON. Keep rank,
