@@ -60,12 +60,17 @@ func init() {
 	store.RegisterLocalTable("plugin_collection_rank_builds")
 	store.RegisterRestore("plugin_collection_rank", func(context.Context, *sql.Tx) (func(context.Context, *sql.Tx) error, error) {
 		return func(ctx context.Context, tx *sql.Tx) error {
-			if _, err := tx.ExecContext(ctx, `DELETE FROM plugin_collection_rank_rows; DELETE FROM plugin_collection_rank_buckets;`); err != nil {
+			d := store.RestoreDialect(ctx)
+			clear := "DELETE FROM plugin_collection_rank_rows; DELETE FROM plugin_collection_rank_buckets;"
+			if d == store.Postgres {
+				clear = "TRUNCATE plugin_collection_rank_rows, plugin_collection_rank_buckets, " + collectionAdmission
+			}
+			if _, err := tx.ExecContext(ctx, clear); err != nil {
 				return err
 			}
-			return seedCollectionRanks(ctx, tx, store.RestoreDialect(ctx), true)
+			return seedCollectionRanks(ctx, tx, d, true)
 		}, nil
-	}, "plugin_collection_rank_rows", "plugin_collection_rank_buckets")
+	}, "plugin_collection_rank_rows", "plugin_collection_rank_buckets", collectionAdmission)
 }
 
 func collectionRankMatch(table, row string) string {

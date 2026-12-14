@@ -123,13 +123,17 @@ CREATE TRIGGER plugin_collection_item_sync AFTER INSERT OR UPDATE OF ` + collect
 	store.RegisterLocalTable("plugin_collection_tallies")
 	store.RegisterRestore("plugin_collection_tallies", func(context.Context, *sql.Tx) (func(context.Context, *sql.Tx) error, error) {
 		return func(ctx context.Context, tx *sql.Tx) error {
-			if _, err := tx.ExecContext(ctx, `DELETE FROM plugin_collection_tallies`); err != nil {
+			clear := "DELETE FROM plugin_collection_tallies"
+			if store.RestoreDialect(ctx) == store.Postgres {
+				clear = "TRUNCATE plugin_collection_tallies"
+			}
+			if _, err := tx.ExecContext(ctx, clear); err != nil {
 				return err
 			}
 			_, err := tx.ExecContext(ctx, collectionTallyRebuildSQL+` WHERE live=1`+collectionTallyGroupSQL)
 			return err
 		}, nil
-	})
+	}, "plugin_collection_tallies")
 }
 
 // ReplaceCollectionItemsTx is the item-only form used by store callers.

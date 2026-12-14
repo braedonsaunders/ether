@@ -46,8 +46,8 @@ func tallyMemberSQL(a string) string {
 
 var tallyBackfill = `
 INSERT INTO catalog_browse_tally(type,genre,rating_rank,n)
- SELECT t.type,'',t.content_rating_rank,COUNT(*) FROM catalog_titles t WHERE ` + tallyMemberSQL("t.") + ` GROUP BY t.type,t.content_rating_rank;
-INSERT INTO catalog_browse_tally(type,genre,rating_rank,n)
+ SELECT t.type,'',t.content_rating_rank,COUNT(*) FROM catalog_titles t WHERE ` + tallyMemberSQL("t.") + ` GROUP BY t.type,t.content_rating_rank
+ UNION ALL
  SELECT t.type,g.genre,t.content_rating_rank,COUNT(*) FROM catalog_genres g JOIN catalog_titles t ON t.key=g.key WHERE g.genre<>'' AND ` + tallyMemberSQL("t.") + ` GROUP BY t.type,g.genre,t.content_rating_rank;`
 
 func init() {
@@ -98,11 +98,17 @@ CREATE TRIGGER catalog_browse_tally_title AFTER INSERT OR DELETE ON catalog_titl
 CREATE TRIGGER catalog_browse_tally_title_update AFTER UPDATE OF key,type,browsable,adult,released_ts,content_rating_rank ON catalog_titles
  FOR EACH ROW WHEN (`+pgChanged+`) EXECUTE FUNCTION catalog_browse_tally_title();
 CREATE TRIGGER catalog_browse_tally_genre AFTER INSERT OR DELETE OR UPDATE ON catalog_genres FOR EACH ROW EXECUTE FUNCTION catalog_browse_tally_genre();`)
-	// A logical restore writes the tally verbatim with triggers suspended,
-	// or not at all from an older dump; either way it is rebuilt from the
-	// restored titles before commit.
+	// A logical restore rebuilds the tally from the restored titles.
+	store.RegisterLocalTable("catalog_browse_tally")
+	store.RegisterLocalTable("catalog_browse_tally_delta")
 	store.RegisterRestore("catalog_browse_tally", func(context.Context, *sql.Tx) (func(context.Context, *sql.Tx) error, error) {
-		return func(ctx context.Context, tx *sql.Tx) error { return rebuildBrowseTally(ctx, tx) }, nil
+		return func(ctx context.Context, tx *sql.Tx) error {
+			if store.RestoreDialect(ctx) == store.Postgres {
+				_, err := tx.ExecContext(ctx, "TRUNCATE catalog_browse_tally, catalog_browse_tally_delta;"+tallyBackfill)
+				return err
+			}
+			return rebuildBrowseTally(ctx, tx)
+		}, nil
 	}, "catalog_browse_tally", "catalog_browse_tally_delta")
 }
 

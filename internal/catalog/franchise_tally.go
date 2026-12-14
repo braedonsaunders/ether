@@ -168,9 +168,19 @@ EXCEPTION WHEN OTHERS THEN
 END
 $$;`)
 
+	tables := []string{"catalog_franchises", "catalog_franchise_counts", "catalog_franchise_counts_delta"}
+	for _, table := range tables {
+		store.RegisterLocalTable(table)
+	}
 	store.RegisterRestore("catalog_franchises", func(context.Context, *sql.Tx) (func(context.Context, *sql.Tx) error, error) {
-		return func(ctx context.Context, tx *sql.Tx) error { return rebuildFranchiseTally(ctx, tx, false) }, nil
-	}, "catalog_franchises", "catalog_franchise_counts", "catalog_franchise_counts_delta")
+		return func(ctx context.Context, tx *sql.Tx) error {
+			if store.RestoreDialect(ctx) == store.Postgres {
+				return store.RebuildPostgresRestoreTables(ctx, tx, tables,
+					"TRUNCATE "+strings.Join(tables, ","), franchiseBackfill, franchiseCountsBackfill)
+			}
+			return rebuildFranchiseTally(ctx, tx, false)
+		}, nil
+	}, tables...)
 }
 
 func rebuildFranchiseTally(ctx context.Context, db execer, rebuildFTS bool) error {

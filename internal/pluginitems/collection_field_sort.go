@@ -38,10 +38,11 @@ const collectionFieldRebuild = collectionFieldRebuildInsert + `
  FROM plugin_collection_items r JOIN plugin_item_fields f ON f.item_ref=r.item_ref
  WHERE r.live=1 AND f.v_text=''`
 
-const pgCollectionFieldRestore = collectionFieldRebuildInsert + `
- FROM plugin_item_fields f CROSS JOIN LATERAL (
-	SELECT collection_id,library_id,live FROM plugin_collection_items WHERE item_ref=f.item_ref OFFSET 0
- ) r WHERE r.live=1 AND f.v_text=''`
+const pgCollectionFieldRestore = `
+ INSERT INTO plugin_collection_fields(collection_id,library_id,item_ref,field,v_int,v_real,rating_level)
+ SELECT r.collection_id,r.library_id,f.item_ref,f.field,f.v_int,f.v_real,r.rating_level
+ FROM plugin_collection_items r JOIN plugin_item_fields f ON f.item_ref=r.item_ref
+ WHERE r.live=1 AND f.v_text=''`
 
 func init() {
 	const sqliteDDL = collectionFieldDDL + `
@@ -73,20 +74,14 @@ CREATE TRIGGER plugin_collection_field_sync AFTER INSERT OR UPDATE OR DELETE ON 
 	store.RegisterLocalTable("plugin_collection_fields")
 	store.RegisterRestore("plugin_collection_fields", func(context.Context, *sql.Tx) (func(context.Context, *sql.Tx) error, error) {
 		return func(ctx context.Context, tx *sql.Tx) error {
-			if _, err := tx.ExecContext(ctx, `DELETE FROM plugin_collection_fields`); err != nil {
-				return err
-			}
-			stmt := collectionFieldRebuild
 			if store.RestoreDialect(ctx) == store.Postgres {
-				if err := analyzePostgresBackfill(ctx, tx, "plugin_collection_items", "plugin_item_fields"); err != nil {
-					return err
-				}
-				stmt = pgCollectionFieldRestore
+				return store.RebuildPostgresRestoreTables(ctx, tx, []string{"plugin_collection_fields"},
+					"TRUNCATE plugin_collection_fields", pgCollectionFieldRestore)
 			}
-			_, err := tx.ExecContext(ctx, stmt)
+			_, err := tx.ExecContext(ctx, "DELETE FROM plugin_collection_fields;"+collectionFieldRebuild)
 			return err
 		}, nil
-	})
+	}, "plugin_collection_fields")
 }
 
 func init() {

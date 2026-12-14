@@ -33,12 +33,12 @@ func jumpBucketSQL(a string) string {
 
 var facetTallyBackfill = `
 INSERT INTO catalog_facet_tally(type,facet,value,rating_rank,n)
- SELECT t.type,'first',` + jumpBucketSQL("t.") + `,t.content_rating_rank,COUNT(*) FROM catalog_titles t WHERE ` + tallyMemberSQL("t.") + ` GROUP BY t.type,3,t.content_rating_rank;
-INSERT INTO catalog_facet_tally(type,facet,value,rating_rank,n)
- SELECT t.type,'year',CAST(t.year AS TEXT),t.content_rating_rank,COUNT(*) FROM catalog_titles t WHERE t.year>0 AND ` + tallyMemberSQL("t.") + ` GROUP BY t.type,t.year,t.content_rating_rank;
-INSERT INTO catalog_facet_tally(type,facet,value,rating_rank,n)
- SELECT t.type,'country',co.country,t.content_rating_rank,COUNT(*) FROM catalog_countries co JOIN catalog_titles t ON t.key=co.key WHERE co.country<>'' AND ` + tallyMemberSQL("t.") + ` GROUP BY t.type,co.country,t.content_rating_rank;
-INSERT INTO catalog_facet_tally(type,facet,value,rating_rank,n)
+ SELECT t.type,'first',` + jumpBucketSQL("t.") + `,t.content_rating_rank,COUNT(*) FROM catalog_titles t WHERE ` + tallyMemberSQL("t.") + ` GROUP BY t.type,3,t.content_rating_rank
+ UNION ALL
+ SELECT t.type,'year',CAST(t.year AS TEXT),t.content_rating_rank,COUNT(*) FROM catalog_titles t WHERE t.year>0 AND ` + tallyMemberSQL("t.") + ` GROUP BY t.type,t.year,t.content_rating_rank
+ UNION ALL
+ SELECT t.type,'country',co.country,t.content_rating_rank,COUNT(*) FROM catalog_countries co JOIN catalog_titles t ON t.key=co.key WHERE co.country<>'' AND ` + tallyMemberSQL("t.") + ` GROUP BY t.type,co.country,t.content_rating_rank
+ UNION ALL
  SELECT t.type,'studio',st.studio,t.content_rating_rank,COUNT(*) FROM catalog_studios st JOIN catalog_titles t ON t.key=st.key WHERE st.studio<>'' AND ` + tallyMemberSQL("t.") + ` GROUP BY t.type,st.studio,t.content_rating_rank;`
 
 func init() {
@@ -95,9 +95,19 @@ CREATE TRIGGER catalog_facet_tally_title_update AFTER UPDATE OF `+columns+` ON c
  FOR EACH ROW WHEN (`+pgDistinct(changed)+`) EXECUTE FUNCTION catalog_facet_tally_title();
 CREATE TRIGGER catalog_facet_tally_country AFTER INSERT OR DELETE OR UPDATE ON catalog_countries FOR EACH ROW EXECUTE FUNCTION catalog_facet_tally_country();
 CREATE TRIGGER catalog_facet_tally_studio AFTER INSERT OR DELETE OR UPDATE ON catalog_studios FOR EACH ROW EXECUTE FUNCTION catalog_facet_tally_studio();`)
+	tables := []string{"catalog_facet_tally", "catalog_facet_tally_delta", "catalog_facet_presence", "catalog_facet_counts"}
+	for _, table := range tables {
+		store.RegisterLocalTable(table)
+	}
 	store.RegisterRestore("catalog_facet_tally", func(context.Context, *sql.Tx) (func(context.Context, *sql.Tx) error, error) {
-		return func(ctx context.Context, tx *sql.Tx) error { return rebuildFacetTally(ctx, tx) }, nil
-	}, "catalog_facet_tally", "catalog_facet_tally_delta", "catalog_facet_presence", "catalog_facet_counts")
+		return func(ctx context.Context, tx *sql.Tx) error {
+			if store.RestoreDialect(ctx) == store.Postgres {
+				return store.RebuildPostgresRestoreTables(ctx, tx, tables,
+					"TRUNCATE "+strings.Join(tables, ","), facetTallyBackfill, presenceRows(), presenceCounts())
+			}
+			return rebuildFacetTally(ctx, tx)
+		}, nil
+	}, tables...)
 }
 
 func rebuildFacetTally(ctx context.Context, db execer) error {

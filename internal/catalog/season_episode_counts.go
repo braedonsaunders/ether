@@ -75,7 +75,7 @@ CREATE TRIGGER catalog_update_season_episode_counts
 }
 
 func rebuildSeasonEpisodeCounts(ctx context.Context, tx *sql.Tx) error {
-	_, err := tx.ExecContext(ctx, "DELETE FROM catalog_season_episode_counts;"+fillSeasonEpisodeCounts)
+	_, err := tx.ExecContext(ctx, "TRUNCATE catalog_season_episode_counts;"+fillSeasonEpisodeCounts)
 	return err
 }
 

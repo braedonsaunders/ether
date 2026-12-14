@@ -621,6 +621,17 @@ func importLogical(ctx context.Context, db *sql.DB, r io.Reader, digest string, 
 			}
 		}
 	}
+	if d == Postgres {
+		// The target was empty when the transaction began. Collect stats
+		// now so trigger replays and restore hooks plan against the load.
+		for _, table := range targetTables {
+			if restored[table] {
+				if _, err := tx.ExecContext(ctx, "ANALYZE "+quoteIdent(table)); err != nil {
+					return fmt.Errorf("analyze restored table %s: %w", table, err)
+				}
+			}
+		}
+	}
 	if err := resumeTriggers(ctx, tx, d, suspended, restored); err != nil {
 		return err
 	}
@@ -628,6 +639,7 @@ func importLogical(ctx context.Context, db *sql.DB, r io.Reader, digest string, 
 		if err := resetIdentities(ctx, tx); err != nil {
 			return err
 		}
+		rctx = context.WithValue(rctx, restoreTriggersKey{}, suspended)
 	}
 	if err := finish(rctx, tx); err != nil {
 		return err

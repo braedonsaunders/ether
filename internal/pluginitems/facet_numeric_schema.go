@@ -121,13 +121,8 @@ func numericFieldSource(pg bool, where string, kinds ...string) string {
 		decls = "decls AS MATERIALIZED (SELECT k.plugin_id,k.kind_key," + key + " AS field," + kind +
 			" AS kind FROM plugin_kinds k " + values + " WHERE " + kind + " IN ('int','float','date','duration')), "
 		kind = "d.kind"
-		if pg {
-			from = pgBackfillItemFieldSource + `
+		from = `plugin_item_fields f JOIN plugin_items i ON i.item_ref=f.item_ref
 	JOIN decls d ON d.plugin_id=i.plugin_id AND d.kind_key=i.kind_key AND d.field=f.field WHERE f.v_text=''`
-		} else {
-			from = `plugin_item_fields f JOIN plugin_items i ON i.item_ref=f.item_ref
-	JOIN decls d ON d.plugin_id=i.plugin_id AND d.kind_key=i.kind_key AND d.field=f.field WHERE f.v_text=''`
-		}
 	}
 	if len(kinds) > 0 {
 		from += " AND " + kind + " IN ('" + strings.Join(kinds, "','") + "')"
@@ -180,6 +175,9 @@ func numericItemBuckets(pg bool) [5]numericItemBucket {
 }
 
 func numericItemSource(pg bool, where string) string {
+	if pg && where == "TRUE" {
+		return numericFacetPostgresItemSource("plugin_items i")
+	}
 	var arms []string
 	for _, facet := range numericItemBuckets(pg) {
 		arms = append(arms, "SELECT library_id,level,'"+facet.kind+"','',"+facet.key+
@@ -256,7 +254,15 @@ func numericFacetMigration(dialect store.Dialect) []numericFacetPhase {
 }
 
 func refillNumericFacets(ctx context.Context, tx *sql.Tx) error {
-	return backfillNumericFacets(ctx, tx, store.RestoreDialect(ctx), "TRUE")
+	if store.RestoreDialect(ctx) != store.Postgres {
+		return backfillNumericFacets(ctx, tx, store.SQLite, "TRUE")
+	}
+	tables := []string{"plugin_facet_number_member", "plugin_facet_number_count", numericFacetBlockTable}
+	statements := []string{"TRUNCATE " + strings.Join(tables, ",")}
+	for _, phase := range numericFacetBackfillPhases(true, "TRUE") {
+		statements = append(statements, phase.sql)
+	}
+	return store.RebuildPostgresRestoreTables(ctx, tx, tables, statements...)
 }
 
 // BackfillFixtureNumericFacets builds the derived rows for a newly loaded
@@ -572,6 +578,10 @@ UPDATE plugin_facet_number_count SET search_label='' WHERE kind IN ('rating','al
 	for _, table := range obsoleteNumericFacetTables {
 		store.RegisterLocalTable(table)
 	}
+	// Memberships, counts and paging blocks are derived from items and field
+	// declarations. Rebuild them together with the target engine's keys.
+	store.RegisterLocalTable("plugin_facet_number_member")
+	store.RegisterLocalTable("plugin_facet_number_count")
 	store.RegisterLocalTable(numericFacetBlockTable)
 	store.RegisterRestore("plugin_facet_numbers", func(context.Context, *sql.Tx) (func(context.Context, *sql.Tx) error, error) {
 		return refillNumericFacets, nil

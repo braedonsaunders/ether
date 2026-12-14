@@ -59,12 +59,21 @@ func statsYearSQL(a string) string {
 	return `CASE WHEN ` + a + `type='movie' AND ` + a + `year_source='' THEN 1 ELSE 0 END`
 }
 
-var statsTallyBackfill = `
+func statsBackfill(d store.Dialect) string {
+	from, home := "catalog_titles t", statsHomeSQL("t.")
+	if d == store.Postgres {
+		from += " LEFT JOIN catalog_home_release h ON h.key=t.key AND (" + statsHomeEligible("t.") + ")"
+		home = "CASE WHEN " + statsHomeEligible("t.") + " THEN COALESCE(h.checked,0) ELSE -1 END"
+	}
+	return `
 INSERT INTO catalog_stats_tally(kind,browsable,home,year_pending,n)
- SELECT kind,browsable,home,year_pending,COUNT(*) FROM (SELECT t.type AS kind,t.browsable AS browsable,` + statsHomeSQL("t.") + ` AS home,` + statsYearSQL("t.") + ` AS year_pending FROM catalog_titles t) m
- GROUP BY kind,browsable,home,year_pending;
-INSERT INTO catalog_stats_tally(kind,browsable,home,year_pending,n)
+ SELECT kind,browsable,home,year_pending,COUNT(*) FROM (SELECT t.type AS kind,t.browsable AS browsable,` + home + ` AS home,` + statsYearSQL("t.") + ` AS year_pending FROM ` + from + `) m
+ GROUP BY kind,browsable,home,year_pending
+ UNION ALL
  SELECT '` + statsCollectionsKind + `',0,-1,0,COUNT(*) FROM catalog_collections HAVING COUNT(*)>0;`
+}
+
+var statsTallyBackfill = statsBackfill(store.SQLite)
 
 // A check row moves its movie between unchecked and checked tally buckets.
 func statsHomeDelta(alias, sign string) string {
@@ -142,8 +151,16 @@ CREATE TRIGGER catalog_stats_tally_home_update AFTER UPDATE OF key,checked ON ca
 CREATE TRIGGER catalog_stats_tally_collection AFTER INSERT OR DELETE ON catalog_collections FOR EACH ROW EXECUTE FUNCTION catalog_stats_tally_collection();`)
 	// A logical restore rebuilds the tally from the restored rows, as it
 	// does catalog_browse_tally.
+	store.RegisterLocalTable("catalog_stats_tally")
+	store.RegisterLocalTable("catalog_stats_tally_delta")
 	store.RegisterRestore("catalog_stats_tally", func(context.Context, *sql.Tx) (func(context.Context, *sql.Tx) error, error) {
-		return func(ctx context.Context, tx *sql.Tx) error { return rebuildStatsTally(ctx, tx) }, nil
+		return func(ctx context.Context, tx *sql.Tx) error {
+			if store.RestoreDialect(ctx) == store.Postgres {
+				_, err := tx.ExecContext(ctx, "TRUNCATE catalog_stats_tally, catalog_stats_tally_delta;"+statsBackfill(store.Postgres))
+				return err
+			}
+			return rebuildStatsTally(ctx, tx)
+		}, nil
 	}, "catalog_stats_tally", "catalog_stats_tally_delta")
 }
 

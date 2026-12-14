@@ -130,7 +130,7 @@ WHEN `+hasOldPick+` BEGIN `+collectionEntryTallySubtract+deleteCollectionEntry+`
 		return func(ctx context.Context, tx *sql.Tx) error {
 			return backfillCollectionTerms(ctx, tx, store.RestoreDialect(ctx))
 		}, nil
-	})
+	}, "plugin_collection_terms")
 }
 
 // Stored part resolution may rename or remove a previously picked chapter.

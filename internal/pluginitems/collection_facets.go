@@ -169,7 +169,7 @@ func init() {
 		return func(ctx context.Context, tx *sql.Tx) error {
 			return seedCollectionFacets(ctx, tx, store.RestoreDialect(ctx), true)
 		}, nil
-	})
+	}, "plugin_collection_facets", "plugin_collection_facet_counts")
 }
 
 func seedCollectionFacets(ctx context.Context, tx *sql.Tx, dialect store.Dialect, typed bool) error {
