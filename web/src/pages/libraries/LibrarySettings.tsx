@@ -12,7 +12,7 @@ import {
   toast,
 } from "@braedonsaunders/appkit-ui";
 import { ArrowRight, Globe, Home, Pencil, Plug, Plus, RefreshCw } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useMemo, useState, type ComponentProps } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { useApp } from "../../app-context";
 import { SettingsRow } from "../../components/SettingsRow";
@@ -573,7 +573,15 @@ function LibraryReleasesSection({ library }: { library: Library }) {
   );
 }
 
-export function LibrarySettings({ library, onSaved }: { library: Library; onSaved: () => void }) {
+export function LibrarySettings({
+  library,
+  localFolderStatus,
+  onSaved,
+}: {
+  library: Library;
+  localFolderStatus?: ComponentProps<typeof LevelBadge>;
+  onSaved: () => void;
+}) {
   const navigate = useNavigate();
   const { health } = useApp();
   const collectionSources = useAsync(
@@ -653,6 +661,14 @@ export function LibrarySettings({ library, onSaved }: { library: Library; onSave
       : library.source === "plugin"
         ? catalogueHealth
         : health.find((item) => item.id === "catalog")?.level;
+  const summaryBadge =
+    library.source === "local-folders"
+      ? localFolderStatus
+      : summaryHealth && summaryHealth !== "unknown"
+        ? { level: summaryHealth, label: guard ? t("Needs review") : undefined }
+        : undefined;
+  const summaryBusy =
+    library.source !== "local-folders" && (library.sync?.running || loadInProgress);
   const save = async () => {
     setSaving(true);
     setError(null);
@@ -891,7 +907,7 @@ export function LibrarySettings({ library, onSaved }: { library: Library; onSave
               )}
             </p>
           ) : null}
-          {library.sync?.running || loadInProgress ? (
+          {summaryBusy ? (
             <div className="mt-3">
               <Badge variant="secondary" className="gap-1">
                 <RefreshCw size={11} className="animate-spin" aria-hidden />
@@ -902,9 +918,9 @@ export function LibrarySettings({ library, onSaved }: { library: Library; onSave
                     : t("Syncing")}
               </Badge>
             </div>
-          ) : summaryHealth && summaryHealth !== "unknown" ? (
+          ) : summaryBadge ? (
             <div className="mt-3">
-              <LevelBadge label={guard ? t("Needs review") : undefined} level={summaryHealth} />
+              <LevelBadge {...summaryBadge} />
             </div>
           ) : null}
           <p className="mt-4 text-sm text-fg-muted">

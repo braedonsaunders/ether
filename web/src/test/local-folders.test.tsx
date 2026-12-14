@@ -297,6 +297,7 @@ describe("Local folders console UI", () => {
       await screen.findByRole("heading", { name: "Local Media", level: 1 }, wait),
     ).toBeVisible();
     expect(await screen.findByRole("button", { name: "Delete" }, wait)).toBeVisible();
+    await settleUi(() => expect(screen.getAllByText("Folder offline")).toHaveLength(2));
     expect(screen.queryByText(/Titles come from/i)).not.toBeInTheDocument();
   });
 });

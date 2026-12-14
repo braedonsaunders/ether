@@ -1,6 +1,6 @@
 import { Badge, Button, PageContainer, toast } from "@braedonsaunders/appkit-ui";
 import { ArrowLeft, BookmarkPlus, Plus, RefreshCw } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState, type ComponentProps } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { useApp } from "../../app-context";
 import { ErrorPanel, LoadingRows } from "../../components/feedback";
@@ -160,11 +160,15 @@ function LibraryPageBody() {
   const { locale } = useLocale();
   const library = useAsync((signal) => librariesApi.get(id, signal, locale), [id, locale]);
   const lib = library.data?.id === id ? library.data : null;
-  const isLocalFolders = lib?.source === "local-folders";
+  const localLibraryId = lib?.source === "local-folders" ? lib.id : undefined;
+  const isLocalFolders = localLibraryId !== undefined;
   const localRoots = useAsync(
     (signal) =>
-      isLocalFolders && lib ? localFoldersApi.listRoots(lib.id, signal) : Promise.resolve([]),
-    [isLocalFolders, lib?.id],
+      localLibraryId === undefined
+        ? Promise.resolve([])
+        : localFoldersApi.listRoots(localLibraryId, signal),
+    [],
+    localLibraryId?.toString(),
   );
   const localSourceIds = (lib?.sources ?? [])
     .filter((source) => /^local:[1-9]\d*$/.test(source))
@@ -185,13 +189,9 @@ function LibraryPageBody() {
     },
     [localSourceKey],
   );
-  const viewingFolders = isLocalFolders && (!rawTab || rawTab === "folders");
-  useInterval(
-    () => {
-      if (!localRoots.loading) void localRoots.reload();
-    },
-    viewingFolders ? 1500 : null,
-  );
+  const viewingFolderStatus =
+    isLocalFolders && (!rawTab || rawTab === "folders" || rawTab === "settings");
+  useInterval(localRoots.reloadIfIdle, viewingFolderStatus ? 1500 : null);
   const activeTabLabel =
     rawTab === "needs-look"
       ? t("Needs a look")
@@ -261,7 +261,20 @@ function LibraryPageBody() {
 
   const roots = localRoots.data ?? [];
   const needsLookTotal = roots.reduce((sum, r) => sum + (r.needsLookCount || 0), 0);
-  const anyRootOffline = roots.some((r) => !r.online);
+  let localFolderStatus: ComponentProps<typeof LevelBadge> | undefined;
+  if (isLocalFolders && localRoots.error) {
+    localFolderStatus = { level: "unknown" };
+  } else if (isLocalFolders && localRoots.data) {
+    if (roots.length === 0) {
+      localFolderStatus = { level: "warn", label: t("No folders yet") };
+    } else if (roots.some((root) => !root.online)) {
+      localFolderStatus = { level: "warn", label: t("Folder offline") };
+    } else if (needsLookTotal > 0 || roots.some((root) => root.unreadableCount > 0)) {
+      localFolderStatus = { level: "warn" };
+    } else {
+      localFolderStatus = { level: "ok" };
+    }
+  }
 
   const tabs = isLocalFolders
     ? [
@@ -302,12 +315,7 @@ function LibraryPageBody() {
           <>
             {isLocalFolders ? (
               <>
-                {roots.length > 0 ? (
-                  <LevelBadge
-                    level={anyRootOffline ? "warn" : "ok"}
-                    label={anyRootOffline ? t("Folder offline") : t("Online")}
-                  />
-                ) : null}
+                {localFolderStatus ? <LevelBadge {...localFolderStatus} /> : null}
                 {tab === "folders" ? (
                   <Button size="sm" onClick={() => setAddingLocalFolder(true)}>
                     <Plus size={14} /> {t("Add folder")}
@@ -372,7 +380,11 @@ function LibraryPageBody() {
           ) : (
             <div className="app-scroll min-h-0 flex-1 overflow-y-auto">
               <div className="space-y-5 px-3 py-4">
-                <LibrarySettings library={lib} onSaved={() => void library.reload()} />
+                <LibrarySettings
+                  library={lib}
+                  localFolderStatus={localFolderStatus}
+                  onSaved={() => void library.reload()}
+                />
               </div>
             </div>
           )
