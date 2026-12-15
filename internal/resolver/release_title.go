@@ -55,12 +55,11 @@ type releaseTitleVerdict struct {
 }
 
 type releaseTitleCache struct {
-	mu          sync.Mutex
-	seen        map[releaseTitleKey]releaseTitleVerdict
-	warmErr     map[releaseTitleKey]time.Time
-	lastWarm    time.Time
-	flights     flight.Group[releaseTitleKey, core.IDs]
-	keepFlights flight.Group[releaseTitleKey, core.IDs]
+	mu       sync.Mutex
+	seen     map[releaseTitleKey]releaseTitleVerdict
+	warmErr  map[releaseTitleKey]time.Time
+	lastWarm time.Time
+	flights  flight.Group[releaseTitleKey, core.IDs]
 }
 
 type releaseTitleWarmJob struct {
@@ -262,11 +261,7 @@ func (s *Service) fetchReleaseTitle(ctx context.Context, key releaseTitleKey, ra
 	if releaseparse.IsObfuscated(rawTitle) || releaseparse.TitleTooGeneric(rawTitle) || releaseparse.TitleTooGeneric(key.title) {
 		return core.IDs{}, nil
 	}
-	flights := &s.releaseTitles.flights
-	if core.KeepWork(ctx) {
-		flights = &s.releaseTitles.keepFlights
-	}
-	ids, err := flights.Do(ctx, key, func(ctx context.Context) (core.IDs, error) {
+	ids, err := s.releaseTitles.flights.Do(ctx, key, func(ctx context.Context) (core.IDs, error) {
 		if ids, ok := s.cachedReleaseTitle(key); ok {
 			return ids, nil
 		}

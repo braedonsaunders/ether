@@ -13,11 +13,11 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/egress"
+	"github.com/braedonsaunders/ether/internal/flight"
 	"github.com/braedonsaunders/ether/internal/httpclient"
 	"github.com/braedonsaunders/ether/internal/lru"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
 	"github.com/braedonsaunders/ether/internal/resolver"
-	"golang.org/x/sync/singleflight"
 )
 
 const (
@@ -62,7 +62,7 @@ type tvmazeVerdict struct {
 type tvmazeVerification struct {
 	mu       sync.Mutex
 	verdicts *lru.Cache[tvmazeKey, tvmazeVerdict]
-	flight   singleflight.Group
+	flight   flight.Group[tvmazeKey, struct{}]
 }
 
 func (v *tvmazeVerification) verdict(key tvmazeKey) (tvmazeVerdict, bool) {
@@ -97,13 +97,13 @@ func (v *tvmazeVerification) verify(ctx context.Context, baseURL string, tvdb, t
 	if !resolver.ClaimAlternateTVDBLookup(ctx) {
 		return errTVmazeLookupBudget
 	}
-	done := v.flight.DoChan(strconv.FormatInt(tvdb, 10)+"/"+imdb+"/"+strconv.FormatInt(key.tmdb, 10), func() (any, error) {
+	_, err := v.flight.DoDetached(ctx, key, func(ctx context.Context) (struct{}, error) {
 		if entry, ok := v.verdict(key); ok && time.Now().Before(entry.expires) {
-			return nil, entry.err
+			return struct{}{}, entry.err
 		}
 		// Each waiter may leave independently. The shared lookup still has
 		// a hard deadline and can populate the cache for the next search.
-		lookupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), tvmazeTimeout)
+		lookupCtx, cancel := context.WithTimeout(ctx, tvmazeTimeout)
 		defer cancel()
 		// TVmaze can only compare IMDb IDs when the expected ID is
 		// available. The official source can also verify a TMDB match.
@@ -121,15 +121,12 @@ func (v *tvmazeVerification) verify(ctx context.Context, baseURL string, tvdb, t
 		if err != nil {
 			ttl = tvmazeUnverifiedTTL
 		}
-		v.store(key, tvmazeVerdict{err: err, expires: time.Now().Add(ttl)})
-		return nil, err
+		if err == nil || !core.KeepWork(ctx) {
+			v.store(key, tvmazeVerdict{err: err, expires: time.Now().Add(ttl)})
+		}
+		return struct{}{}, err
 	})
-	select {
-	case result := <-done:
-		return result.Err
-	case <-ctx.Done():
-		return ctx.Err()
-	}
+	return err
 }
 
 func verifyTVmazeIMDb(ctx context.Context, baseURL string, tvdb int64, imdb string) error {

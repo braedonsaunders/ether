@@ -288,11 +288,7 @@ func (c *Client) get(ctx context.Context, path string, q url.Values, validate fu
 	digest := cacheDigest(sanitized)
 	// The request runs on the leading caller's context; if that caller gives
 	// up, a waiter retries with its own.
-	flightKey := cacheKey
-	if core.KeepWork(ctx) {
-		flightKey = "keep:" + cacheKey
-	}
-	return c.flights.Do(ctx, flightKey, func(ctx context.Context) ([]byte, error) {
+	return c.flights.Do(ctx, cacheKey, func(ctx context.Context) ([]byte, error) {
 		now := time.Now()
 		e, cached, epoch := readCache()
 		if cached && now.Before(e.expires) {
