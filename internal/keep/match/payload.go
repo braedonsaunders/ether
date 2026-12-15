@@ -50,7 +50,13 @@ func choose(t *core.Title, r core.Release, files []debrid.KeepFile) (debrid.File
 	if t.Type == core.TypeEpisode && t.Season > 0 {
 		info := releaseparse.Parse(path.Base(chosen.Path))
 		if len(info.Episodes) > 0 && len(info.Seasons) == 0 && len(releaseparse.FolderSeasons(chosen.Path)) != 1 {
-			return chosen, selection, false
+			seasons := r.Info.Seasons
+			if len(seasons) == 0 {
+				seasons = releaseparse.Parse(r.Name).Seasons
+			}
+			if len(seasons) > 1 {
+				return chosen, selection, false
+			}
 		}
 	}
 	// A second independently resolvable copy is ambiguous. Keep all the

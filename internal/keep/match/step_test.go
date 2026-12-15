@@ -59,7 +59,7 @@ func TestFileFit(t *testing.T) {
 		{"unselected", episode, []debrid.KeepFile{unselected, file("Signal.S01E01.mkv")}, ""},
 		{"ambiguous", episode, []debrid.KeepFile{file("unknown.mkv")}, ""},
 		{"two versions", episode, []debrid.KeepFile{file("A/" + member), file("B/" + member)}, ""},
-		{"no season", episode, []debrid.KeepFile{file("Signal.E02.mkv")}, ""},
+		{"single season", episode, []debrid.KeepFile{file("Signal.E02.mkv")}, "Signal.E02.mkv"},
 		{"duplicate", episode, []debrid.KeepFile{file(member), file(member)}, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -72,6 +72,19 @@ func TestFileFit(t *testing.T) {
 				t.Fatal(f, ok)
 			}
 		})
+	}
+}
+
+func TestMultiSeasonPack(t *testing.T) {
+	r := pack
+	r.Name = "Signal.S01-S02.1080p"
+	for _, season := range []int{1, 2} {
+		title := episode
+		title.Season = season
+		r.Target = &core.ReleaseTarget{Season: season, Episode: 2, PackID: "parent"}
+		if _, _, ok := choose(&title, r, []debrid.KeepFile{file("Signal.E02.mkv")}); ok {
+			t.Errorf("ambiguous E02 matched season %d", season)
+		}
 	}
 }
 
