@@ -40,6 +40,11 @@ type KeepFile struct {
 func (s *Service) KeepInventories(ctx context.Context) []KeepInventory {
 	var out []KeepInventory
 	for _, e := range s.active() {
+		// Premiumize has no read-only proof of member coverage. Neither
+		// identifying it nor probing every hash can produce a binding.
+		if _, ok := e.p.(*premiumize); ok {
+			continue
+		}
 		if len(out) >= 16 || ctx.Err() != nil {
 			return append(out, KeepInventory{Err: ErrListIncomplete})
 		}
@@ -139,15 +144,37 @@ func (inv *KeepInventory) list(ctx context.Context, p Provider) error {
 		get.path = "/torrents/mylist"
 		get.query = url.Values{"bypass_cache": {"true"}, "files": {"false"}}
 		data, err := p.do(ctx, get)
+		if err == nil {
+			var rows []tbTorrent
+			rows, err = decodeTorBoxTorrents(data)
+			for _, r := range rows {
+				add(r.Hash, tbID(r.ID), !r.DownloadPresent && !r.DownloadFinished)
+			}
+		}
+		if err != nil {
+			partial = err
+		}
+		// A queued transfer can exist only in getqueued. Its ID is in a
+		// separate namespace from the promoted torrent ID.
+		get.path = "/queued/getqueued"
+		get.query = url.Values{"type": {"torrent"}, "bypass_cache": {"true"}}
+		data, err = p.do(ctx, get)
 		if err != nil {
 			return err
 		}
-		rows, err := decodeTorBoxTorrents(data)
+		queued, err := decodeTorBoxQueued(data)
 		if err != nil {
 			return err
 		}
-		for _, r := range rows {
-			add(r.Hash, tbID(r.ID), !r.DownloadPresent && !r.DownloadFinished)
+		for _, q := range queued {
+			if q.Type != "" && q.Type != "torrent" {
+				continue
+			}
+			id := tbID(q.ID)
+			if id != "" {
+				id = "queued:" + id
+			}
+			add(q.Hash, id, true)
 		}
 	case *debridLink:
 		get.path = "/seedbox/list"
@@ -205,7 +232,9 @@ func (inv *KeepInventory) list(ctx context.Context, p Provider) error {
 			get.query.Set("before_id", last.ID)
 		}
 		return ErrListIncomplete
-	case *premiumize, *debridge:
+	case *premiumize:
+		return nil
+	case *debridge:
 		inv.CacheOnly = true
 	default:
 		return ErrUnsupported
@@ -270,16 +299,6 @@ func keepFiles(ctx context.Context, p Provider, hash, id string) ([]KeepFile, er
 		if errors.Is(err, core.ErrNotCached) {
 			return nil, nil
 		}
-	case *premiumize:
-		hits, err := p.CheckCached(ctx, []string{hash})
-		if err != nil {
-			return nil, err
-		}
-		if hit, known := hits[hash]; known && !hit {
-			return nil, nil
-		}
-		// A positive has no file evidence. directdl would prepare links.
-		return nil, ErrListIncomplete
 	default:
 		return nil, ErrUnsupported
 	}
@@ -298,4 +317,10 @@ func keepFiles(ctx context.Context, p Provider, hash, id string) ([]KeepFile, er
 		out = append(out, KeepFile{path, f.Size, !selected || f.selected})
 	}
 	return out, nil
+}
+
+// ChooseKeepFile follows ChooseFile's numbering rules. Without a playback
+// check Keep cannot take the final unnumbered single-video fallback.
+func ChooseKeepFile(files []File, target *core.ReleaseTarget) (File, error) {
+	return chooseFile(files, target, false)
 }

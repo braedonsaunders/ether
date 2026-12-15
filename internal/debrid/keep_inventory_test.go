@@ -83,6 +83,11 @@ func TestKeepAdapters(t *testing.T) {
 			body = `{"status":"success","data":{"magnets":[{"id":7,"hash":"HASH","statusCode":4}]}}`
 		case "POST /v4/magnet/files":
 			body = `{"status":"success","data":{"magnets":[{"id":7,"files":[{"n":"Movie.mkv","s":99,"l":"redact"}]}]}}`
+		case "GET /queued/getqueued":
+			if r.URL.Query().Get("type") != "torrent" || r.URL.Query().Get("bypass_cache") != "true" {
+				t.Error("queue parameters")
+			}
+			body = `{"success":true,"data":[{"id":7,"type":"torrent","hash":"0123456789abcdef0123456789abcdef01234567"}]}`
 		case "GET /torrents/mylist":
 			row := `{"id":7,"hash":"HASH","download_finished":true,"files":[{"id":8,"name":"Movie.mkv","size":99}]}`
 			if r.URL.Query().Get("id") == "" {
@@ -114,6 +119,18 @@ func TestKeepAdapters(t *testing.T) {
 			if err := inv.list(ctx, p); err != nil {
 				t.Fatal(err)
 			}
+			if p.Kind() == "premiumize" {
+				if inv.CacheOnly || len(inv.Items) != 0 {
+					t.Fatal("Premiumize still requires detail probes")
+				}
+				return
+			}
+			if p.Kind() == "torbox" {
+				queued := inv.Items["0123456789abcdef0123456789abcdef01234567"]
+				if len(queued) != 1 || !queued[0].Pending {
+					t.Fatal("queue-only item missing", queued)
+				}
+			}
 			id := ""
 			if !inv.CacheOnly {
 				items := inv.Items[testHash]
@@ -123,15 +140,24 @@ func TestKeepAdapters(t *testing.T) {
 				id = items[0].ID
 			}
 			files, err := keepFiles(ctx, p, testHash, id)
-			if p.Kind() == "premiumize" {
-				if err != ErrListIncomplete || len(files) != 0 {
-					t.Fatal("cache alone is insufficient")
-				}
-				return
-			}
 			if err != nil || len(files) != 1 || files[0] != (KeepFile{"Movie.mkv", 99, true}) {
 				t.Fatal(files, err)
 			}
 		})
+	}
+}
+
+func TestKeepSkipsPremiumizeBeforeAccountRead(t *testing.T) {
+	opts := fastOpts("https://provider.invalid")
+	called := false
+	opts.HTTPClient = &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		called = true
+		return nil, ErrListIncomplete
+	})}
+	e := newEntry(config.DebridProvider{Enabled: true, Kind: config.DebridPremiumize, ID: "pm"}, 4)
+	e.p = newPremiumize(testKey, opts)
+	svc := &Service{entries: []*entry{e}, now: time.Now}
+	if accounts := svc.KeepInventories(t.Context()); called || len(accounts) != 0 {
+		t.Fatal("nonbinding account included", called, len(accounts))
 	}
 }

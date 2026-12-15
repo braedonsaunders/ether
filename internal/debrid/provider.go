@@ -1285,6 +1285,10 @@ func chooseNonVideoFile(files []File, target *core.ReleaseTarget) (File, error) 
 // target.AllowNonVideo is set) or picks the main playable video: the target
 // episode or largest video.
 func ChooseFile(files []File, target *core.ReleaseTarget) (File, error) {
+	return chooseFile(files, target, true)
+}
+
+func chooseFile(files []File, target *core.ReleaseTarget, allowUnnumbered bool) (File, error) {
 	if target != nil && target.FileSelector != nil {
 		paths := make([]string, len(files))
 		for i, file := range files {
@@ -1560,7 +1564,7 @@ func ChooseFile(files []File, target *core.ReleaseTarget) (File, error) {
 	// A single-episode torrent whose file name carries no episode number.
 	// A file that names a different episode (a partial pack) never stands
 	// in for the wanted one.
-	if len(videos) == 1 {
+	if allowUnnumbered && len(videos) == 1 {
 		normPath := strings.ReplaceAll(videos[0].Path, "\\", "/")
 		baseInfo := releaseparse.Parse(path.Base(normPath))
 		info := releaseparse.Parse(strings.ReplaceAll(normPath, "/", " "))

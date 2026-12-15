@@ -222,3 +222,17 @@ func TestResumeAfterRematch(t *testing.T) {
 		})
 	}
 }
+
+func TestResumePickedProgress(t *testing.T) {
+	j := keep.Job{Reason: keep.ReasonPicked, ResumeRelease: `{"v":1,"source":"a","release":"pick"}`}
+	for _, resume := range []string{`{"v":1,"source":"a","release":"pick","next":16,"prefix":"x"}`, `{"v":1,"source":"b","release":"pick"}`, `{"v":1,"source":"a","release":"other"}`} {
+		got := resolve(j, event{result: Result{Verdict: Retry, ResumeRelease: resume}})
+		want := j.ResumeRelease
+		if strings.Contains(resume, "next") {
+			want = resume
+		}
+		if got.ResumeRelease != want || got.Reason != keep.ReasonPicked {
+			t.Errorf("got %s, want %s", got.ResumeRelease, want)
+		}
+	}
+}

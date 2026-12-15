@@ -223,14 +223,20 @@ func (p *pass) match(ctx context.Context, t *core.Title, profile string, prior R
 	// A cursor is a performance hint, never authority to reuse a match.
 	// Reject it if the ordered candidates or account items have changed.
 	start := 0
-	if !picked && prior.Version == 1 && prior.Prefix != "" && prior.Offset >= 0 && prior.Offset < len(rows) && prior.Next >= 0 {
+	if prior.Version == 1 && prior.Prefix != "" && prior.Offset >= 0 && prior.Offset < len(rows) && prior.Next >= 0 {
 		start = prior.Offset
 		budget.skip = prior.Next
 		budget.want = prior.Prefix
 		missing = prior.Uncertain
 	}
 	for i, r := range rows {
-		budget.candidate(r)
+		if r.Protocol == core.ProtocolTorrent && !p.loaded {
+			if p.Inventories != nil {
+				p.accounts = p.Inventories(ctx)
+			}
+			p.loaded = true
+		}
+		budget.candidate(r, p.accounts)
 		if i < start {
 			continue
 		}
@@ -314,13 +320,23 @@ type probes struct {
 	want                 string
 }
 
-func (b *probes) candidate(r core.Release) {
+func (b *probes) candidate(r core.Release, accounts []debrid.KeepInventory) {
 	b.position = 0
-	// Only the interrupted candidate needs an item cursor. Previous
-	// candidates contribute their stable, ordered identities.
+	// Bind even a skipped release to all relevant inventory rows. Include
+	// empty lists, pending downloads and partial reads, not just detail hits.
 	b.items = sha256.New()
-	_ = json.NewEncoder(b.prefix).Encode([]string{r.IndexerID, r.ID, r.TorrentInfoHash()})
+	enc := json.NewEncoder(b.prefix)
+	hash := r.TorrentInfoHash()
+	_ = enc.Encode([]string{r.IndexerID, r.ID, r.Protocol, hash, r.ContentID})
+	if r.Protocol == core.ProtocolTorrent {
+		for _, a := range accounts {
+			_ = enc.Encode([]string{a.ProviderID, a.Fingerprint})
+			_ = enc.Encode([2]bool{a.CacheOnly, a.Err != nil})
+			_ = enc.Encode(a.Items[hash])
+		}
+	}
 }
+
 func (b *probes) note(k itemKey) {
 	_ = json.NewEncoder(b.items).Encode([]string{k.provider, k.fp, k.hash, k.id})
 }
@@ -376,12 +392,6 @@ func (p *pass) torrent(ctx context.Context, t *core.Title, r core.Release, b *pr
 	}
 	if _, err := hex.DecodeString(hash); err != nil {
 		return decision{}, "no-hash", nil
-	}
-	if !p.loaded {
-		if p.Inventories != nil {
-			p.accounts = p.Inventories(ctx)
-		}
-		p.loaded = true
 	}
 	var issue error
 	var pending bool

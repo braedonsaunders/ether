@@ -2,7 +2,9 @@ package match
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
+	"fmt"
 	"path"
 	"slices"
 	"strings"
@@ -26,6 +28,7 @@ func choose(t *core.Title, r core.Release, files []debrid.KeepFile) (debrid.File
 	}
 	if t.Type == core.TypeEpisode && target.Episode == 0 {
 		target.Season, target.Episode = t.Season, t.Episode
+		target.AbsoluteEpisode = t.AbsoluteEpisode
 	}
 	seen := map[string]bool{}
 	for _, f := range files {
@@ -38,47 +41,27 @@ func choose(t *core.Title, r core.Release, files []debrid.KeepFile) (debrid.File
 			selection.Paths = append(selection.Paths, f.Path)
 		}
 	}
-	chosen, err := debrid.ChooseFile(list, &target)
+	chosen, err := debrid.ChooseKeepFile(list, &target)
 	if err != nil || chosen.Size <= 0 || !selection.Covers(chosen.Path) {
 		return chosen, selection, false
 	}
-	if t.Type == core.TypeEpisode {
-		if !episodeFile(chosen.Path, t, target) {
+	// Without a ranked target there is no release season to disambiguate
+	// a bare E02. Absolute numbers and all resolved targets use the chooser.
+	if t.Type == core.TypeEpisode && r.Target == nil && t.Season > 0 && t.AbsoluteEpisode == 0 {
+		info := releaseparse.Parse(path.Base(chosen.Path))
+		if len(info.Episodes) > 0 && len(info.Seasons) == 0 && len(releaseparse.FolderSeasons(chosen.Path)) == 0 {
 			return chosen, selection, false
 		}
-		// Do not guess between several playable copies of this episode.
-		if target.ExactFile == "" && target.FileIndex == nil && target.FileSelector == nil {
-			for _, f := range list {
-				if f.Path == chosen.Path || !episodeFile(f.Path, t, target) {
-					continue
-				}
-				if _, err := debrid.ChooseFile([]debrid.File{f}, &target); err == nil {
-					return chosen, selection, false
-				}
-			}
+	}
+	// A second independently resolvable copy is ambiguous. Keep all the
+	// other files together so the chooser retains pack context.
+	if t.Type == core.TypeEpisode && target.ExactFile == "" && target.FileIndex == nil && target.FileSelector == nil {
+		rest := slices.DeleteFunc(list, func(f debrid.File) bool { return f.Path == chosen.Path })
+		if _, err := debrid.ChooseKeepFile(rest, &target); err == nil {
+			return chosen, selection, false
 		}
 	}
 	return chosen, selection, true
-}
-
-func episodeFile(name string, t *core.Title, target core.ReleaseTarget) bool {
-	info := releaseparse.Parse(path.Base(name))
-	matches := func(season, episode int) bool {
-		if episode <= 0 {
-			return false
-		}
-		if len(info.Episodes) == 0 {
-			return releaseparse.ClassicPackEpisodeMatches(name, season, episode)
-		}
-		if len(info.Seasons) == 0 {
-			seasons := releaseparse.FolderSeasons(name)
-			if len(seasons) != 1 || seasons[0] != season {
-				return false
-			}
-		}
-		return releaseparse.EpisodeMatches(info, season, episode)
-	}
-	return matches(target.Season, target.Episode) || matches(t.Season, t.Episode)
 }
 
 func covers(rec *vault.Record, key vault.Key, b keep.Binding) bool {
@@ -163,7 +146,10 @@ func (p *pass) usenet(ctx context.Context, t *core.Title, r core.Release, now ti
 	if errors.Is(err, vault.ErrNotFound) {
 		return decision{}, "not-held", nil
 	}
-	if err != nil || entry.Kind != vault.KindUsenet || entry.Private || entry.Health == vault.HealthDead {
+	if err == nil && (entry.Private || entry.Health == vault.HealthDead) {
+		return decision{}, "not-held", nil
+	}
+	if err != nil || entry.Kind != vault.KindUsenet {
 		return decision{}, "missing", nil
 	}
 	rec, err := p.Vault.Get(ctx, key)
@@ -179,10 +165,9 @@ func (p *pass) usenet(ctx context.Context, t *core.Title, r core.Release, now ti
 		return decision{}, "wrong-file", nil
 	}
 	idx := slices.IndexFunc(rec.Layout.Members, func(m vault.Member) bool { return m.Name == f.Path })
+	// The layout records the first number parsed from the filename. The
+	// chooser has already resolved the catalogue numbering and aliases.
 	member := rec.Layout.Members[idx]
-	if t.Type == core.TypeEpisode && member.Episode != 0 && (member.Season != t.Season || member.Episode != t.Episode) {
-		return decision{}, "wrong-file", nil
-	}
 	if p.MemberHealth == nil || p.UsenetFingerprint == "" {
 		return decision{}, "health-unverified", nil
 	}
@@ -190,9 +175,12 @@ func (p *pass) usenet(ctx context.Context, t *core.Title, r core.Release, now ti
 	if health != vault.HealthOK || at.After(now) || now.Sub(at) >= memberFreshness {
 		return decision{}, "health-unverified", nil
 	}
+	// A served pack has no provider item ID. Use a stable per-member
+	// identity so another episode cannot overwrite this route's coverage.
+	itemID := fmt.Sprintf("member:%x", sha256.Sum256([]byte(member.Name)))
 	return decision{
 		hold:    keep.Hold{ContentKey: string(key), VaultKey: string(key), ReleaseID: r.ID, Name: r.Name, Size: r.Size, VerifiedAt: at},
 		binding: keep.Binding{FilePath: f.Path, FileSize: f.Size, BoundBy: keep.BoundByMatch},
-		routes:  []keep.Route{{ProviderID: "usenet", AccountFP: p.UsenetFingerprint, Origin: keep.OriginServed, Status: keep.RoutePresent, Selection: keep.Selection{Paths: []string{f.Path}}, SeenAt: at}},
+		routes:  []keep.Route{{ProviderID: "usenet", ItemID: itemID, AccountFP: p.UsenetFingerprint, Origin: keep.OriginServed, Status: keep.RoutePresent, Selection: keep.Selection{Paths: []string{f.Path}}, SeenAt: at}},
 	}, "matched", nil
 }

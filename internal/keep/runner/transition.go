@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"encoding/json"
 	"errors"
 	"slices"
 	"time"
@@ -103,6 +104,16 @@ func transition(j keep.Job, e event) (keep.Job, bool) {
 	return j, true
 }
 
+// A retry may move an exact pick's probe cursor, never its identity.
+func samePick(old, next string) bool {
+	type identity struct {
+		Version         int `json:"v"`
+		Source, Release string
+	}
+	var a, b identity
+	return json.Unmarshal([]byte(old), &a) == nil && json.Unmarshal([]byte(next), &b) == nil && a.Version == 1 && a.Source != "" && a.Release != "" && a == b
+}
+
 func resolve(j keep.Job, e event) keep.Job {
 	r := e.result
 	if len(r.Attempts) > 0 {
@@ -119,6 +130,9 @@ func resolve(j keep.Job, e event) keep.Job {
 		j.Attempts = append(slices.Clone(j.Attempts), r.Attempts...)
 	}
 	picked := j.Reason == keep.ReasonPicked
+	if picked && r.ResumeRelease != "" && samePick(j.ResumeRelease, r.ResumeRelease) {
+		j.ResumeRelease = r.ResumeRelease
+	}
 	if !picked {
 		// A definitive search supersedes the previous automatic choice.
 		// A transient wait can resume where the last search stopped.
