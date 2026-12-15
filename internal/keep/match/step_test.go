@@ -262,7 +262,9 @@ func TestUsenetMember(t *testing.T) {
 		age    time.Duration
 		want   runner.Verdict
 	}{
-		{vault.HealthUnknown, time.Minute, runner.Retry}, {vault.HealthOK, time.Hour, runner.Retry}, {vault.HealthDead, time.Minute, runner.Retry}, {vault.HealthOK, time.Minute, runner.Matched},
+		{vault.HealthUnknown, time.Minute, runner.Unverified}, {vault.HealthOK, time.Hour, runner.Unverified}, {vault.HealthDead, time.Minute, runner.Unverified}, {vault.HealthOK, time.Minute, runner.Matched},
+		// The same result must park after an earlier successful binding.
+		{vault.HealthOK, time.Hour, runner.Unverified},
 	} {
 		s.MemberHealth = func(_ context.Context, key vault.Key, m vault.Member) (vault.Health, time.Time) {
 			if key != k || m.Name != member {

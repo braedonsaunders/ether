@@ -34,7 +34,7 @@ func TestTransitionSweep(t *testing.T) {
 	events[len(events)-1].result.Err = core.ErrWaitingForSlot
 	empty := finishEvent(AwaitingAdd)
 	empty.result.ResumeRelease = ""
-	events = append(events, empty)
+	events = append(events, empty, finishEvent(Unverified))
 	for _, status := range []keep.JobStatus{keep.JobQueued, keep.JobParked, keep.JobRunning, keep.JobDone, keep.JobFailed, keep.JobCancelled} {
 		leases, deadlines := []string{"-"}, []string{"-"}
 		switch status {
@@ -156,7 +156,7 @@ func symbol(j keep.Job, ok bool) string {
 		case keep.JobUnreleased:
 			return "U"
 		case keep.JobWaiting:
-			return map[string]string{"": "W", keep.ReasonAwaitingAdd: "A", keep.ReasonPicked: "P", keep.ReasonAccountUnreadable: "I", keep.ReasonWaitingForSlot: "S"}[j.Reason]
+			return map[string]string{"": "W", keep.ReasonUnverified: "V", keep.ReasonAwaitingAdd: "A", keep.ReasonPicked: "P", keep.ReasonAccountUnreadable: "I", keep.ReasonWaitingForSlot: "S"}[j.Reason]
 		}
 	}
 	return "?"
@@ -233,6 +233,34 @@ func TestResumePickedProgress(t *testing.T) {
 		}
 		if got.ResumeRelease != want || got.Reason != keep.ReasonPicked {
 			t.Errorf("got %s, want %s", got.ResumeRelease, want)
+		}
+	}
+}
+
+func TestKeepPassiveWait(t *testing.T) {
+	now := time.Unix(10000, 0)
+	for _, picked := range []bool{false, true} {
+		for _, v := range []Verdict{Retry, Downloading, AccountUnreadable, AwaitingAdd, Unverified} {
+			j := keep.Job{Status: keep.JobRunning}
+			if picked {
+				j.Reason = keep.ReasonPicked
+				j.ResumeRelease = "choice"
+			}
+			a := keep.Attempt{ReleaseID: "id", Outcome: "health-unverified"}
+			b := keep.Attempt{ReleaseID: "id", Outcome: "changed"}
+			e := event{now: now, result: Result{Verdict: v, Attempts: []keep.Attempt{a, a, b, b}}}
+			j = resolve(j, e)
+			e.result.Attempts = []keep.Attempt{b}
+			j = resolve(j, e)
+			if !slices.Equal(j.Attempts, []keep.Attempt{a, b}) || j.Tried != 1 {
+				t.Errorf("verdict %v history %v", v, j.Attempts)
+			}
+			if v == Unverified {
+				_, due := transition(j, event{action: claim, current: true, node: "n", now: now.AddDate(100, 0, 0)})
+				if due || j.Status != keep.JobParked || picked && j.Reason != keep.ReasonPicked {
+					t.Errorf("passive job became due %+v", j)
+				}
+			}
 		}
 	}
 }

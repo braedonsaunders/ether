@@ -25,6 +25,7 @@ const (
 	ReasonAwaitingAdd       = "awaiting-add"
 	ReasonAccountUnreadable = "account-unreadable"
 	ReasonPicked            = "picked"
+	ReasonUnverified        = "health-unverified"
 )
 
 // ReasonWaitingForSlot accompanies JobWaiting on a local capacity refusal.
@@ -149,7 +150,7 @@ func validateJob(j Job, now time.Time, recordedAdds int) error {
 			return fmt.Errorf("keep: invalid attempt")
 		}
 	}
-	known := j.Reason == ReasonAwaitingAdd || j.Reason == ReasonAccountUnreadable || j.Reason == ReasonPicked
+	known := j.Reason == ReasonUnverified || j.Reason == ReasonAwaitingAdd || j.Reason == ReasonAccountUnreadable || j.Reason == ReasonPicked
 	slotWait := j.Reason == ReasonWaitingForSlot && j.Outcome == JobWaiting
 	if !slices.Contains([]JobKind{JobAdd, JobRetry, JobPutBack}, j.Kind) || !slices.Contains(jobOutcomes, j.Outcome) || j.Reason != "" && !known && !slotWait && !slices.Contains(needNames[1:], j.Reason) {
 		return fmt.Errorf("keep: invalid job kind, outcome or reason")

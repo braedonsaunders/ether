@@ -26,6 +26,7 @@ const (
 	AwaitingAdd
 	AccountUnreadable
 	Picked
+	Unverified
 )
 
 // Result carries only new verdicts. ResumeRelease is opaque to the runner.
@@ -117,17 +118,21 @@ func samePick(old, next string) bool {
 func resolve(j keep.Job, e event) keep.Job {
 	r := e.result
 	if len(r.Attempts) > 0 {
-		seen := map[string]bool{}
+		last := map[string]string{}
 		for _, a := range j.Attempts {
-			seen[a.ReleaseID] = true
+			last[a.ReleaseID] = a.Outcome
 		}
+		j.Attempts = slices.Clone(j.Attempts)
 		for _, a := range r.Attempts {
-			if !seen[a.ReleaseID] {
-				j.Tried++
-				seen[a.ReleaseID] = true
+			if last[a.ReleaseID] == a.Outcome {
+				continue
 			}
+			if _, ok := last[a.ReleaseID]; !ok {
+				j.Tried++
+			}
+			last[a.ReleaseID] = a.Outcome
+			j.Attempts = append(j.Attempts, a)
 		}
-		j.Attempts = append(slices.Clone(j.Attempts), r.Attempts...)
 	}
 	picked := j.Reason == keep.ReasonPicked
 	if picked && r.ResumeRelease != "" && samePick(j.ResumeRelease, r.ResumeRelease) {
@@ -158,6 +163,10 @@ func resolve(j keep.Job, e event) keep.Job {
 			delay = 24 * time.Hour
 		}
 		j.WaitUntil = e.now.Add(delay)
+	case Unverified:
+		// Passive wait. A successor or fresh evidence must wake this job.
+		j.Reason = keep.ReasonUnverified
+		j.WaitUntil = time.Date(9999, 12, 31, 0, 0, 0, 0, time.UTC)
 	case AwaitingAdd, Picked:
 		j.Reason = keep.ReasonAwaitingAdd
 		if r.Verdict == Picked {

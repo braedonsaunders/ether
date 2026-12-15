@@ -218,7 +218,7 @@ func (p *pass) match(ctx context.Context, t *core.Title, profile string, prior R
 	}
 	var attempts []keep.Attempt
 	var issue error
-	var pending, missing bool
+	var pending, missing, unverified bool
 	budget := probes{left: maxDetails, prefix: sha256.New()}
 	// A cursor is a performance hint, never authority to reuse a match.
 	// Reject it if the ordered candidates or account items have changed.
@@ -273,7 +273,9 @@ func (p *pass) match(ctx context.Context, t *core.Title, profile string, prior R
 		if outcome == "pending" {
 			pending = true
 		}
-		if outcome == "missing" || outcome == "health-unverified" {
+		if outcome == "health-unverified" || r.Protocol == core.ProtocolUsenet && outcome == "missing" {
+			unverified = true
+		} else if outcome == "missing" {
 			missing = true
 		}
 		if err != nil && issue == nil {
@@ -295,6 +297,9 @@ func (p *pass) match(ctx context.Context, t *core.Title, profile string, prior R
 		result.ResumeRelease = best.encode()
 	}
 	switch {
+	case unverified:
+		result.Verdict = runner.Unverified
+		result.ResumeRelease = best.encode()
 	case errors.Is(issue, core.ErrWaitingForSlot):
 		result.Verdict, result.Err = runner.Retry, issue
 	case issue != nil:

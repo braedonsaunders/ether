@@ -221,7 +221,7 @@ func TestUnverifiedMemberWaits(t *testing.T) {
 		return []core.Release{{ID: "parent", IndexerID: "idx"}}, nil
 	}
 	r := s.NewPass().Run(ctx, j)
-	if r.Verdict != runner.Retry || r.Publish != nil || r.Attempts[0].Outcome != "health-unverified" {
+	if r.Verdict != runner.Unverified || r.Publish != nil || r.Attempts[0].Outcome != "health-unverified" {
 		t.Fatal(r)
 	}
 }
