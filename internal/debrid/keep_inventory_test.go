@@ -63,8 +63,8 @@ func TestKeepHintLane(t *testing.T) {
 	defer r.close()
 	ctx := core.WithIndexerPurpose(core.WithKeptBackground(context.Background()), core.IndexerPurposeKeep)
 	r.enqueue(ctx, "movie", func(c context.Context) {
-		if !core.KeepWork(c) || !searchHintsAllowed(c) {
-			t.Error("lost hint lane")
+		if !core.KeepWork(c) || searchHintsAllowed(c) {
+			t.Error("Keep hints can reserve playback slots")
 		}
 	})
 	r.wait()

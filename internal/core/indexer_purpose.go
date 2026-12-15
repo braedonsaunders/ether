@@ -86,8 +86,11 @@ func UnattendedIndexerSearch(ctx context.Context) bool {
 // and availability dispatches require a quota and charge each plugin.
 // Cache-only title searches do not dispatch hints.
 func CacheHintSearchPurpose(ctx context.Context) (ask, charged bool) {
+	if KeepWork(ctx) {
+		return false, false
+	}
 	switch IndexerPurpose(ctx) {
-	case IndexerPurposePlayback, IndexerPurposeDetail, IndexerPurposeConsole, IndexerPurposeKeep, IndexerPurposeRescue:
+	case IndexerPurposePlayback, IndexerPurposeDetail, IndexerPurposeConsole, IndexerPurposeRescue:
 		return !CachedIndexerSearch(ctx), false
 	case IndexerPurposeWarmup, IndexerPurposeAvailability:
 		return !CachedIndexerSearch(ctx) && HasQuotaBudget(ctx), true

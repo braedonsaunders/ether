@@ -119,11 +119,11 @@ func (c Cell) resolve(r Read) Cell {
 	case WhenPlaybackTag:
 		return Bool(r.Purpose == PurposePlayback)
 	case WhenHintTag:
-		if r.CachedOnly {
+		if r.CachedOnly || r.Purpose == PurposeKeep || r.Marks&(MarkKeepAdd|MarkKeptBackground) != 0 && r.Marks&MarkExplicitPlay == 0 {
 			return No
 		}
 		switch r.Purpose {
-		case PurposePlayback, PurposeDetail, PurposeConsole, PurposeKeep, PurposeRescue:
+		case PurposePlayback, PurposeDetail, PurposeConsole, PurposeRescue:
 			return Yes
 		}
 		return Bool(r.Granted)

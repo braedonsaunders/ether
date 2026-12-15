@@ -25,8 +25,8 @@ func (i *keepIndex) Search(ctx context.Context, q core.SearchRequest) ([]core.Re
 func (i *keepIndex) FetchNZB(context.Context, core.Release) ([]byte, error) { panic("unexpected grab") }
 func (i *keepIndex) FinishSearch(ctx context.Context, _ core.SearchRequest, _ []core.Release, _ *core.SearchGather) {
 	ask, charged := core.CacheHintSearchPurpose(ctx)
-	if !ask || charged || lane.Decide(lane.Of(ctx), lane.SearchHints, lane.PluginProvider) != lane.Yes {
-		i.t.Fatal("no keep hints")
+	if ask || charged || lane.Decide(lane.Of(ctx), lane.SearchHints, lane.PluginProvider) != lane.No {
+		i.t.Fatal("Keep allowed to reserve Play hints")
 	}
 	i.finished = true
 }
