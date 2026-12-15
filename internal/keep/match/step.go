@@ -43,6 +43,7 @@ type request struct {
 type pass struct {
 	Sources
 	loaded                   bool
+	loadedAt                 time.Time
 	accounts                 []debrid.KeepInventory
 	results                  map[request]decision
 	details                  map[itemKey][]debrid.KeepFile
@@ -52,13 +53,14 @@ type pass struct {
 // Resume carries source identity across a wait. Next advances through the
 // ordered detail probes when a large account needs multiple bounded reads.
 type Resume struct {
-	Version   int    `json:"v"`
-	Source    string `json:"source"`
-	Release   string `json:"release"`
-	Next      int    `json:"next,omitempty"`
-	Offset    int    `json:"offset,omitempty"`
-	Prefix    string `json:"prefix,omitempty"`
-	Uncertain bool   `json:"uncertain,omitempty"`
+	Version    int    `json:"v"`
+	Source     string `json:"source"`
+	Release    string `json:"release"`
+	Next       int    `json:"next,omitempty"`
+	Offset     int    `json:"offset,omitempty"`
+	Prefix     string `json:"prefix,omitempty"`
+	Uncertain  bool   `json:"uncertain,omitempty"`
+	CacheSince int64  `json:"cacheSince,omitempty"` // oldest cache-only evidence, database milliseconds
 }
 
 func (r Resume) encode() string {
@@ -160,7 +162,10 @@ func (p *pass) Run(ctx context.Context, j keep.Job) runner.Result {
 			return runner.Result{Verdict: runner.AccountUnreadable}
 		}
 		// Cache decisions, never raw search responses, account links or payloads.
-		if len(p.results) < 512 && d.result.Err == nil {
+		// Do not extend a previous pass's negative cache window by caching
+		// a resumed miss for the lifetime of this pass.
+		resumedMiss := prior.CacheSince != 0 && d.result.Verdict == runner.AwaitingAdd
+		if len(p.results) < 512 && d.result.Err == nil && !resumedMiss {
 			cost := len(key.profile) + len(key.choice) + len(d.result.ResumeRelease) + len(d.hold.Name) + len(d.hold.ReleaseID)
 			for _, r := range d.routes {
 				for _, path := range r.Selection.Paths {
@@ -235,8 +240,12 @@ func (p *pass) match(ctx context.Context, t *core.Title, profile string, prior R
 				p.accounts = p.Inventories(ctx)
 			}
 			p.loaded = true
+			p.loadedAt = now
 		}
 		budget.candidate(r, p.accounts)
+		if i < start || budget.skip > 0 {
+			budget.skippedCache = budget.cacheOnly
+		}
 		if i < start {
 			continue
 		}
@@ -288,6 +297,21 @@ func (p *pass) match(ctx context.Context, t *core.Title, profile string, prior R
 		}
 	}
 	result := runner.Result{Attempts: attempts}
+	// Cache-only accounts have no list to invalidate a skipped miss.
+	// Carry the original observation window across continuations. Finish
+	// scanning for positives, but retry from the top after it expires.
+	if budget.cacheOnly {
+		since := p.loadedAt
+		if budget.skippedCache {
+			since = time.UnixMilli(prior.CacheSince)
+			if prior.CacheSince == 0 || since.After(now) || now.Sub(since) >= 5*time.Minute {
+				missing = true
+			}
+		}
+		if budget.exhausted {
+			best.CacheSince = since.UnixMilli()
+		}
+	}
 	if budget.exhausted {
 		best.Uncertain = missing || pending || issue != nil || searchErr != nil
 	}
@@ -314,10 +338,11 @@ func (p *pass) match(ctx context.Context, t *core.Title, profile string, prior R
 
 type itemKey struct{ provider, fp, hash, id string }
 type probes struct {
-	left, skip, position int
-	exhausted, invalid   bool
-	prefix, items        hash.Hash
-	want                 string
+	left, skip, position    int
+	exhausted, invalid      bool
+	cacheOnly, skippedCache bool
+	prefix, items           hash.Hash
+	want                    string
 }
 
 func (b *probes) candidate(r core.Release, accounts []debrid.KeepInventory) {
@@ -330,6 +355,7 @@ func (b *probes) candidate(r core.Release, accounts []debrid.KeepInventory) {
 	_ = enc.Encode([]string{r.IndexerID, r.ID, r.Protocol, hash, r.ContentID})
 	if r.Protocol == core.ProtocolTorrent {
 		for _, a := range accounts {
+			b.cacheOnly = b.cacheOnly || a.CacheOnly
 			_ = enc.Encode([]string{a.ProviderID, a.Fingerprint})
 			_ = enc.Encode([2]bool{a.CacheOnly, a.Err != nil})
 			_ = enc.Encode(a.Items[hash])
