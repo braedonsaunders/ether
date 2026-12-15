@@ -40,3 +40,30 @@ func TestNarrowsStartedDelivery(t *testing.T) {
 		})
 	}
 }
+
+func TestReachedDecoder(t *testing.T) {
+	offset := int64(1918133)
+	waiting := &core.PlaySession{ViewOffset: &offset}
+	delivered := &core.PlaySession{ViewOffset: &offset, BytesServed: 484288}
+	encoded := core.Decision{Kind: core.DecisionTranscode, VideoCodec: "h264", MaxHeight: 480}
+	tests := []struct {
+		name string
+		d    core.Decision
+		ps   *core.PlaySession
+		want bool
+	}{
+		// The player reported a resume position and stopped while a
+		// subtitle burn was still preparing its first segment.
+		{"encode with nothing delivered", encoded, waiting, false},
+		{"remux with nothing delivered", core.Decision{Kind: core.DecisionRemux, VideoCopy: true}, waiting, false},
+		{"encode delivered", encoded, delivered, true},
+		{"direct play", core.Decision{Kind: core.DecisionDirectPlay}, waiting, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := reachedDecoder(tt.d, tt.ps); got != tt.want {
+				t.Fatalf("reachedDecoder = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}

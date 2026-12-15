@@ -35,6 +35,16 @@ const (
 	startupAVCEncode      = "h264-encode" // separate copied input from the compatibility encode
 )
 
+// reachedDecoder reports whether the client's decoder can have received the
+// video. A remux or encode reaches it only as bytes this server delivered; a
+// stop while the encoder had published nothing says nothing about the device.
+func reachedDecoder(d core.Decision, ps *core.PlaySession) bool {
+	if ps.DeliveryDecision != nil {
+		d = *ps.DeliveryDecision
+	}
+	return d.Kind == core.DecisionDirectPlay || ps.BytesServed > 0
+}
+
 func (b *Broker) noteStartupVideoFailure(ctx context.Context, s *brokerSession, explicit bool) {
 	b.observeStartupVideoFailure(ctx, s, explicit, false)
 }
@@ -50,6 +60,9 @@ func (b *Broker) observeStartupVideoFailure(ctx context.Context, s *brokerSessio
 		return
 	}
 	if !explicit && (ps.Experience == nil || !ps.Experience.Requested || (ps.ViewOffset == nil && ps.BytesServed == 0)) {
+		return
+	}
+	if !explicit && !reachedDecoder(s.decision, ps) {
 		return
 	}
 	codec, height := deliveredStartupVideo(ps, s.decision)
