@@ -36,7 +36,7 @@ func (e PosterElements) hasVisualContent(cfg Settings, hasLogo bool) bool {
 	if cfg.Vignette == VignetteDark || cfg.Vignette == VignetteTinted {
 		return true
 	}
-	if cfg.Status && cfg.RibbonShape != RibbonShapeOff && (len(e.StatusLabels) > 0 || len(e.PluginLabels) > 0) {
+	if cfg.Status && cfg.RibbonShape != RibbonShapeOff && e.ribbonLabel(cfg) != "" {
 		return true
 	}
 	if cfg.Quality && cfg.QualityStyle != QualityStyleOff {
@@ -51,6 +51,16 @@ func (e PosterElements) hasVisualContent(cfg Settings, hasLogo bool) bool {
 		return true
 	}
 	return false
+}
+
+func (e PosterElements) ribbonLabel(cfg Settings) string {
+	if len(e.StatusLabels) > 0 {
+		return sanitizeLabel(e.StatusLabels[0])
+	}
+	if (cfg.RibbonTrigger == "" || cfg.RibbonTrigger == "automatic") && len(e.PluginLabels) > 0 {
+		return sanitizeLabel(e.PluginLabels[0])
+	}
+	return ""
 }
 
 // bottomDetailParts builds the bottom-line metadata parts (year, runtime, and
@@ -202,17 +212,20 @@ func (s *Service) planTopZone(w, h int, elements PosterElements, cfg Settings, s
 		ribbonShape = RibbonShapePill
 	}
 	if cfg.Status && ribbonShape != RibbonShapeOff {
-		ribbonText := ""
-		if len(elements.StatusLabels) > 0 {
-			ribbonText = sanitizeLabel(elements.StatusLabels[0])
-		} else if len(elements.PluginLabels) > 0 {
-			ribbonText = sanitizeLabel(elements.PluginLabels[0])
-		}
+		ribbonText := elements.ribbonLabel(cfg)
 		if ribbonText != "" {
 			plan.ribbonText = ribbonText
 			plan.ribbonShape = ribbonShape
 			switch ribbonShape {
-			case RibbonShapeNotch:
+			case RibbonShapeTop, RibbonShapeBottom:
+				ph := max(24, sc(36))
+				y := 0
+				if ribbonShape == RibbonShapeBottom {
+					y = h - ph
+				}
+				plan.ribbonFontSize = math.Max(10.5, 14*scale)
+				plan.ribbonRect = image.Rect(0, y, w, y+ph)
+			case RibbonShapeNotch, RibbonShapeBanner:
 				fs := math.Max(10.5, 13.5*scale)
 				face, err := s.renderFace(fs)
 				if err != nil {
@@ -225,7 +238,11 @@ func (s *Service) planTopZone(w, h int, elements PosterElements, cfg Settings, s
 				nw := min(w-2*margin, tw+2*padX)
 				x0 := (w - nw) / 2
 				plan.ribbonFontSize = fs
-				plan.ribbonRect = image.Rect(x0, 0, x0+nw, nh)
+				y := 0
+				if ribbonShape == RibbonShapeBanner {
+					y = margin
+				}
+				plan.ribbonRect = image.Rect(x0, y, x0+nw, y+nh)
 			case RibbonShapeSash:
 				fs := math.Max(10, 12*scale)
 				plan.ribbonFontSize = fs
@@ -270,10 +287,14 @@ func (s *Service) planTopZone(w, h int, elements PosterElements, cfg Settings, s
 		return plan, nil
 	}
 
+	ribbonRect := plan.ribbonRect
+	if plan.ribbonShape == RibbonShapeBottom {
+		ribbonRect = image.Rectangle{}
+	}
 	availFullW := w - 2*margin
 	availBesideW := availFullW
-	if !plan.ribbonRect.Empty() {
-		availBesideW = (w - margin) - (plan.ribbonRect.Max.X + gutter)
+	if !ribbonRect.Empty() {
+		availBesideW = (w - margin) - (ribbonRect.Max.X + gutter)
 	}
 
 	// Bookmark hangs flush from y=0 at top-right; check clearance beside ribbon
@@ -302,7 +323,7 @@ func (s *Service) planTopZone(w, h int, elements PosterElements, cfg Settings, s
 			}
 			bh := bookmarkHeight(len(cand.tokens), scale)
 			bmRect := image.Rect(w-margin-bw, 0, w-margin, bh)
-			if plan.ribbonRect.Empty() || !bmRect.Overlaps(plan.ribbonRect.Inset(-gutter)) {
+			if ribbonRect.Empty() || !bmRect.Overlaps(ribbonRect.Inset(-gutter)) {
 				plan.qualityStyle = QualityStyleBookmark
 				plan.qualityTokens = cand.tokens
 				plan.qualityRect = bmRect
@@ -387,7 +408,7 @@ func (s *Service) planTopZone(w, h int, elements PosterElements, cfg Settings, s
 			}
 			if fits {
 				qRect := image.Rect(w-margin-pw, margin, w-margin, margin+ph)
-				if plan.ribbonRect.Empty() || !qRect.Overlaps(plan.ribbonRect) {
+				if ribbonRect.Empty() || !qRect.Overlaps(ribbonRect) {
 					plan.qualityStyle = qStyle
 					plan.qualityTokens = cands[0].tokens
 					plan.qualityAge = cands[0].age
@@ -405,8 +426,8 @@ func (s *Service) planTopZone(w, h int, elements PosterElements, cfg Settings, s
 
 	// Pass B: If top ribbon is a centered notch, move the quality mark cleanly
 	// below the notch band so full facts stay intact with zero overlap.
-	if plan.ribbonShape == RibbonShapeNotch && !plan.ribbonRect.Empty() {
-		yBelow := plan.ribbonRect.Max.Y + gutter
+	if plan.ribbonShape == RibbonShapeNotch && !ribbonRect.Empty() {
+		yBelow := ribbonRect.Max.Y + gutter
 		for _, cand := range cands {
 			for _, fScale := range []float64{1.0, 0.88} {
 				pw, ph, padX, fs, text, chips, fits, err := tryMeasure(qStyle, cand, fScale, availFullW)
@@ -440,7 +461,7 @@ func (s *Service) planTopZone(w, h int, elements PosterElements, cfg Settings, s
 				}
 				if fits {
 					qRect := image.Rect(w-margin-pw, margin, w-margin, margin+ph)
-					if plan.ribbonRect.Empty() || !qRect.Overlaps(plan.ribbonRect) {
+					if ribbonRect.Empty() || !qRect.Overlaps(ribbonRect) {
 						plan.qualityStyle = qStyle
 						plan.qualityTokens = cand.tokens
 						plan.qualityAge = cand.age
@@ -459,8 +480,8 @@ func (s *Service) planTopZone(w, h int, elements PosterElements, cfg Settings, s
 
 	// Final guaranteed non-overlapping fallback below the ribbon band.
 	yBelow := margin
-	if !plan.ribbonRect.Empty() {
-		yBelow = plan.ribbonRect.Max.Y + gutter
+	if !ribbonRect.Empty() {
+		yBelow = ribbonRect.Max.Y + gutter
 	}
 	for _, cand := range cands {
 		pw, ph, padX, fs, text, chips, fits, err := tryMeasure(qStyle, cand, 0.85, availFullW)
@@ -755,6 +776,15 @@ func (s *Service) paintPlannedRibbon(dst *image.RGBA, plan topZonePlan, cfg Sett
 		ink = readableInk(fill)
 	}
 
+	if strings.HasPrefix(cfg.RibbonColor, "#") {
+		fill = parseHexAccent(cfg.RibbonColor)
+		fill.A = 205
+		if cfg.RibbonFinish == RibbonFinishFilled {
+			fill.A = 242
+		}
+		ink = readableInk(fill)
+	}
+
 	face, err := s.renderFace(plan.ribbonFontSize)
 	if err != nil {
 		return err
@@ -762,9 +792,12 @@ func (s *Service) paintPlannedRibbon(dst *image.RGBA, plan topZonePlan, cfg Sett
 	defer face.Close()
 
 	switch plan.ribbonShape {
-	case RibbonShapeNotch:
+	case RibbonShapeTop, RibbonShapeBottom:
+		draw.Draw(dst, plan.ribbonRect, image.NewUniform(fill), image.Point{}, draw.Over)
+		drawCenteredText(dst, face, fitStudioLabel(face, plan.ribbonText, plan.ribbonRect.Dx()-12), plan.ribbonRect, ink)
+	case RibbonShapeNotch, RibbonShapeBanner:
 		drawTopNotch(dst, plan.ribbonRect, max(8, int(math.Round(10*scale))), fill, color.NRGBA{R: 255, G: 255, B: 255, A: 65})
-		drawCenteredText(dst, face, plan.ribbonText, plan.ribbonRect, ink)
+		drawCenteredText(dst, face, fitStudioLabel(face, plan.ribbonText, plan.ribbonRect.Dx()-16), plan.ribbonRect, ink)
 	case RibbonShapeSash:
 		paintDiagonalSash(dst, face, plan.ribbonText, fill, ink, scale)
 	default:
@@ -774,7 +807,7 @@ func (s *Service) paintPlannedRibbon(dst *image.RGBA, plan topZonePlan, cfg Sett
 		}
 		rounded(dst, plan.ribbonRect, max(7, int(math.Round(9*scale))), border)
 		rounded(dst, plan.ribbonRect.Inset(1), max(6, int(math.Round(8*scale))), fill)
-		drawCenteredText(dst, face, plan.ribbonText, plan.ribbonRect, ink)
+		drawCenteredText(dst, face, fitStudioLabel(face, plan.ribbonText, plan.ribbonRect.Dx()-16), plan.ribbonRect, ink)
 	}
 	return nil
 }
@@ -839,7 +872,7 @@ func paintDiagonalSash(dst *image.RGBA, face font.Face, label string, fill, ink 
 	border := color.NRGBA{R: 255, G: 255, B: 255, A: 72}
 	draw.Draw(strip, image.Rect(0, 0, stripW, 1), image.NewUniform(border), image.Point{}, draw.Over)
 	draw.Draw(strip, image.Rect(0, stripH-1, stripW, stripH), image.NewUniform(border), image.Point{}, draw.Over)
-	drawCenteredText(strip, face, label, strip.Bounds(), ink)
+	drawCenteredText(strip, face, fitStudioLabel(face, label, int(float64(max(44, int(math.Round(60*scale))))*1.414)-8), strip.Bounds(), ink)
 
 	cx := float64(max(44, int(math.Round(60*scale))))
 	cy := cx
@@ -864,6 +897,21 @@ func paintDiagonalSash(dst *image.RGBA, face font.Face, label string, fill, ink 
 			blendOver(dst, dx, dy, srcColor)
 		}
 	}
+}
+
+func fitStudioLabel(face font.Face, label string, maxWidth int) string {
+	if font.MeasureString(face, label).Ceil() <= maxWidth {
+		return label
+	}
+	chars := []rune(label)
+	for len(chars) > 0 {
+		chars = chars[:len(chars)-1]
+		candidate := string(chars) + "…"
+		if font.MeasureString(face, candidate).Ceil() <= maxWidth {
+			return candidate
+		}
+	}
+	return ""
 }
 
 func sampleBilinear(src *image.RGBA, x, y float64) color.NRGBA {
@@ -901,15 +949,18 @@ func blendOver(dst *image.RGBA, x, y int, src color.NRGBA) {
 		dst.SetRGBA(x, y, color.RGBA{R: src.R, G: src.G, B: src.B, A: 255})
 		return
 	}
-	bg := dst.RGBAAt(x, y)
-	sa := float64(src.A) / 255.0
-	inv := 1.0 - sa
-	dst.SetRGBA(x, y, color.RGBA{
+	dst.Set(x, y, compositePixel(dst.RGBAAt(x, y), src))
+}
+
+func compositePixel(bg color.RGBA, src color.NRGBA) color.RGBA {
+	sa := float64(src.A) / 255
+	inv := 1 - sa
+	return color.RGBA{
 		R: uint8(math.Round(float64(src.R)*sa + float64(bg.R)*inv)),
 		G: uint8(math.Round(float64(src.G)*sa + float64(bg.G)*inv)),
 		B: uint8(math.Round(float64(src.B)*sa + float64(bg.B)*inv)),
-		A: 255,
-	})
+		A: uint8(math.Round(float64(src.A) + float64(bg.A)*inv)),
+	}
 }
 
 func (s *Service) paintPlannedQuality(dst *image.RGBA, plan topZonePlan, cfg Settings, tint, scoreColor, posterAccent, customAccent color.NRGBA, scale float64) error {
