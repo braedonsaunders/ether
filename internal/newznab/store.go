@@ -737,6 +737,11 @@ const emptySearchCacheTTL = 3 * time.Minute
 // cachePut stores results with the private hashes ctx's record holds
 // (core.PrivateHashes), which a de-duplication may have dropped from them.
 func (c *Client) cachePut(ctx context.Context, key string, results []core.Release) {
+	// A plugin can return a different answer for playback. Even an
+	// empty Keep result must not suppress a later foreground request.
+	if core.KeepWork(ctx) && c.Config().UsesBackend() && c.backendDependsOnPurpose(ctx) {
+		return
+	}
 	results = c.bindReleases(results)
 	private := core.PrivateHashesFrom(ctx).Hashes()
 	// The owner's "Remember searches for" is a hard cap: age may only shorten it.
