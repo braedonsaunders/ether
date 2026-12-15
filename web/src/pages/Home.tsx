@@ -230,7 +230,7 @@ export default function Home() {
                 The setup steps above can change when playback starts or stops. */}
             <div className="grid items-start gap-4 @3xl:grid-cols-2 @3xl:items-stretch @5xl:h-[calc(100cqh-3rem)] @5xl:min-h-[38rem] @5xl:grid-cols-12 @5xl:grid-rows-[minmax(0,max-content)_minmax(18rem,1fr)]">
               <div className="flex min-h-0 min-w-0 flex-col gap-4 @3xl:col-span-2 @5xl:col-span-5 @5xl:row-span-2 @5xl:grid @5xl:grid-rows-subgrid">
-                {/* Health sizes the shared row. Now playing scrolls within it. */}
+                {/* The taller of Now playing and Health sizes the shared row; Now playing scrolls only once Activity reaches its minimum. */}
                 <NowPlayingPanel
                   loading={!live.data && !live.error}
                   error={live.data ? null : live.error}
@@ -285,7 +285,7 @@ function NowPlayingPanel({
     <DashboardPanel
       title={t("Now playing")}
       icon={<PlayCircle size={16} />}
-      className="@5xl:h-full @5xl:[contain:size] [&>header]:flex-wrap [&>header]:gap-y-1 [&>header]:py-2"
+      className="@5xl:h-full [&>header]:flex-wrap [&>header]:gap-y-1 [&>header]:py-2"
       bodyClassName="app-scroll overflow-y-auto [scrollbar-gutter:stable]"
       actions={
         <span className="ml-auto flex flex-wrap items-center justify-end gap-x-2 gap-y-1">
