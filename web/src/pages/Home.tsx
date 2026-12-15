@@ -285,7 +285,7 @@ function NowPlayingPanel({
     <DashboardPanel
       title={t("Now playing")}
       icon={<PlayCircle size={16} />}
-      className="max-h-[min(24rem,65dvh)] @5xl:h-full @5xl:max-h-none @5xl:[contain:size] [&>header]:flex-wrap [&>header]:gap-y-1 [&>header]:py-2"
+      className="@5xl:h-full @5xl:[contain:size] [&>header]:flex-wrap [&>header]:gap-y-1 [&>header]:py-2"
       bodyClassName="app-scroll overflow-y-auto [scrollbar-gutter:stable]"
       actions={
         <span className="ml-auto flex flex-wrap items-center justify-end gap-x-2 gap-y-1">
