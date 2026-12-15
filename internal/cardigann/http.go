@@ -69,9 +69,10 @@ type httpSession struct {
 	publicClient *http.Client
 	origin       *url.URL
 
-	mu   sync.Mutex
-	ua   string
-	last time.Time
+	mu      sync.Mutex
+	ua      string
+	last    time.Time
+	playing int // active Play searches on a delayed site
 }
 
 func newHTTPSession(def *Definition, origin *url.URL, hc *http.Client, flare func() string, log *slog.Logger) *httpSession {
@@ -182,6 +183,18 @@ func (s *httpSession) pace(ctx context.Context) error {
 	}
 	s.mu.Lock()
 	wait := time.Until(s.last.Add(s.delay))
+	if core.KeepWork(ctx) {
+		// Keep never takes a future departure. Recheck Play after host
+		// admission, just before handing the request to the HTTP client.
+		if err := ctx.Err(); err != nil {
+			s.mu.Unlock()
+			return err
+		}
+		if s.playing != 0 || wait > 0 {
+			s.mu.Unlock()
+			return core.ErrIndexerHostBusy
+		}
+	}
 	if wait < 0 {
 		wait = 0
 	}
@@ -280,8 +293,10 @@ func (s *httpSession) roundTrip(ctx context.Context, req request) (*response, er
 	}
 	hopHeaders := req.headers
 	for hop := 0; ; hop++ {
-		if err := s.pace(ctx); err != nil {
-			return nil, err
+		if !core.KeepWork(ctx) {
+			if err := s.pace(ctx); err != nil {
+				return nil, err
+			}
 		}
 		var rd io.Reader
 		if method == http.MethodPost {
@@ -324,6 +339,12 @@ func (s *httpSession) roundTrip(ctx context.Context, req request) (*response, er
 		releaseHost, err := s.hosts.Acquire(ctx, target.String(), s.site)
 		if err != nil {
 			return nil, err
+		}
+		if core.KeepWork(ctx) {
+			if err := s.pace(ctx); err != nil {
+				releaseHost()
+				return nil, err
+			}
 		}
 		hresp, err := client.Do(hreq)
 		if err != nil {

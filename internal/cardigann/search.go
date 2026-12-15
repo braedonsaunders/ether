@@ -391,6 +391,16 @@ func (r *Runner) fallbackAttempts(req core.SearchRequest, movieCats, tvCats []in
 // Search runs a request's attempts in order and returns the first
 // non-empty result set.
 func (r *Runner) Search(ctx context.Context, req core.SearchRequest, movieCats, tvCats []int, reserve Reserver) ([]core.Release, error) {
+	if s := r.http; s != nil && s.delay > 0 && lane.Of(ctx).Lane == lane.Play {
+		s.mu.Lock()
+		s.playing++
+		s.mu.Unlock()
+		defer func() {
+			s.mu.Lock()
+			s.playing--
+			s.mu.Unlock()
+		}()
+	}
 	if _, err := core.SearchCategories(req.Category); err != nil {
 		return nil, err
 	}
@@ -645,6 +655,16 @@ func (r *Runner) searchPath(ctx context.Context, p SearchPath, v vars, reserve R
 		return nil, fmt.Errorf("%s: search method %q is not supported", r.def.Name, m)
 	}
 	req := request{method: method, url: target.String(), form: form, raw: raw, headers: r.headers(r.def.Search.Headers, v), follow: r.def.FollowRedirect || p.FollowRedirect}
+	// Skip before charging a hit. Play may still arrive during host
+	// admission, so pace checks again at departure.
+	if s := r.http; s.delay > 0 && core.KeepWork(ctx) {
+		s.mu.Lock()
+		busy := s.playing > 0 || time.Until(s.last.Add(s.delay)) > 0
+		s.mu.Unlock()
+		if busy {
+			return nil, core.ErrIndexerHostBusy
+		}
+	}
 	if err := reserve(ctx, "hit"); err != nil {
 		return nil, err
 	}

@@ -6,6 +6,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 )
@@ -42,5 +44,55 @@ func TestKeepDefersLogin(t *testing.T) {
 				t.Fatal("warm session", err)
 			}
 		})
+	}
+}
+
+func TestKeepRequestDelay(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := core.WithKeptBackground(t.Context())
+		s := &httpSession{delay: time.Minute}
+		cancelled, cancel := context.WithCancel(ctx)
+		cancel()
+		if err := s.pace(cancelled); !errors.Is(err, context.Canceled) || !s.last.IsZero() {
+			t.Errorf("cancelled Keep took a departure: %v, %v", err, s.last)
+		}
+		s.last = time.Now()
+		last := s.last
+		if err := s.pace(ctx); !errors.Is(err, core.ErrIndexerHostBusy) || !s.last.Equal(last) {
+			t.Errorf("Keep reserved a future departure: %v, %v", err, s.last)
+		}
+		time.Sleep(s.delay)
+		if err := s.pace(ctx); err != nil {
+			t.Fatal(err)
+		}
+		sent := time.Now()
+		if err := s.pace(core.WithExplicitPlay(ctx)); err != nil || time.Since(sent) != s.delay {
+			t.Fatal("departure spacing", err, time.Since(sent))
+		}
+	})
+}
+
+func TestKeepYieldsToActiveSearch(t *testing.T) {
+	def := loadDef(t, "public.yml")
+	def.RequestDelay = 30
+	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(publicPage)) }))
+	defer site.Close()
+	r := testRunner(t, def, site.URL, runnerSetup{})
+	q := core.SearchRequest{Type: core.TypeMovie, Title: "The Signal", Year: 1999}
+	checked := false
+	_, _ = r.Search(core.WithExplicitPlay(t.Context()), q, nil, nil, func(context.Context, string) error {
+		checked = true
+		ctx, coverage := core.WithSearchCoverage(core.WithKeptBackground(t.Context()))
+		_, err := r.Search(ctx, q, nil, nil, func(context.Context, string) error {
+			t.Error("Keep reserved a hit while Play was active")
+			return nil
+		})
+		if !errors.Is(err, core.ErrIndexerHostBusy) || !coverage.Incomplete() || !r.http.last.IsZero() {
+			t.Errorf("Keep during Play: err=%v incomplete=%v last=%v", err, coverage.Incomplete(), r.http.last)
+		}
+		return core.ErrIndexerHostBusy
+	})
+	if !checked {
+		t.Fatal("Play did not reach the site")
 	}
 }
