@@ -491,3 +491,54 @@ func TestProbeIdentityChange(t *testing.T) {
 		t.Fatal("cursor crossed account change")
 	}
 }
+
+func TestKeepUnverifiedOrder(t *testing.T) {
+	s, j := fixture(t)
+	ctx := t.Context()
+	const raw = `<nzb><file subject="Signal.S01E02.mkv" poster="A"><groups><group>test</group></groups><segments><segment bytes="512" number="1">aa@a</segment></segments></file></nzb>`
+	k := must(s.Vault.Put(ctx, vault.PutRequest{Release: core.Release{ID: "parent", IndexerID: "idx"}, NZB: []byte(raw)}))
+	check(t, s.Vault.SetLayout(ctx, k, vault.Layout{Members: []vault.Member{{Name: member, Size: 1 << 30, Season: 1, Episode: 2}}}))
+	nzb := pack
+	nzb.Protocol, nzb.InfoHash, nzb.ID = core.ProtocolUsenet, "", "nzb"
+	for _, tc := range []struct {
+		name string
+		want runner.Verdict
+	}{
+		{"slot", runner.Retry}, {"account", runner.AccountUnreadable}, {"budget", runner.Retry}, {"pending", runner.Downloading}, {"search", runner.Retry}, {"alone", runner.Unverified},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			inv := debrid.KeepInventory{ProviderID: "p", Fingerprint: "f"}
+			rows := []core.Release{nzb, pack}
+			var searchErr error
+			switch tc.name {
+			case "slot":
+				inv.Err = core.ErrWaitingForSlot
+			case "account":
+				inv.Err = debrid.ErrListIncomplete
+			case "pending":
+				inv.Items = map[string][]debrid.KeepItem{fixtureHash: {{ID: "queued", Pending: true}}}
+			case "budget":
+				for i := range maxCandidates {
+					r := pack
+					r.ID = fmt.Sprint(i)
+					rows = append(rows, r)
+				}
+			case "search":
+				searchErr = core.ErrSourceUnavailable
+			}
+			s.Inventories = func(context.Context) []debrid.KeepInventory { return []debrid.KeepInventory{inv} }
+			s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return rows, searchErr }
+			got := s.NewPass().Run(ctx, j)
+			if got.Verdict != tc.want || len(got.Attempts) == 0 || got.Attempts[0].Outcome != "health-unverified" {
+				t.Fatalf("got %v want %v first %v", got.Verdict, tc.want, got.Attempts[:min(1, len(got.Attempts))])
+			}
+			if tc.name == "budget" {
+				next := j
+				next.ResumeRelease = got.ResumeRelease
+				if res := s.NewPass().Run(ctx, next); res.Verdict != runner.Unverified {
+					t.Errorf("forgot earlier unverified member: %v", res.Verdict)
+				}
+			}
+		})
+	}
+}

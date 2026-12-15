@@ -52,13 +52,14 @@ type pass struct {
 // Resume carries source identity across a wait. Next advances through the
 // ordered detail probes when a large account needs multiple bounded reads.
 type Resume struct {
-	Version   int    `json:"v"`
-	Source    string `json:"source"`
-	Release   string `json:"release"`
-	Next      int    `json:"next,omitempty"`
-	Offset    int    `json:"offset,omitempty"`
-	Prefix    string `json:"prefix,omitempty"`
-	Uncertain bool   `json:"uncertain,omitempty"`
+	Version    int    `json:"v"`
+	Source     string `json:"source"`
+	Release    string `json:"release"`
+	Next       int    `json:"next,omitempty"`
+	Offset     int    `json:"offset,omitempty"`
+	Prefix     string `json:"prefix,omitempty"`
+	Uncertain  bool   `json:"uncertain,omitempty"`
+	Unverified bool   `json:"unverified,omitempty"`
 }
 
 func (r Resume) encode() string {
@@ -228,6 +229,7 @@ func (p *pass) match(ctx context.Context, t *core.Title, profile string, prior R
 		budget.skip = prior.Next
 		budget.want = prior.Prefix
 		missing = prior.Uncertain
+		unverified = prior.Unverified
 	}
 	for i, r := range rows {
 		if r.Protocol == core.ProtocolTorrent && !p.loaded {
@@ -291,15 +293,13 @@ func (p *pass) match(ctx context.Context, t *core.Title, profile string, prior R
 	}
 	result := runner.Result{Attempts: attempts}
 	if budget.exhausted {
+		best.Unverified = unverified
 		best.Uncertain = missing || pending || issue != nil || searchErr != nil
 	}
 	if budget.exhausted || prior.Prefix != "" {
 		result.ResumeRelease = best.encode()
 	}
 	switch {
-	case unverified:
-		result.Verdict = runner.Unverified
-		result.ResumeRelease = best.encode()
 	case errors.Is(issue, core.ErrWaitingForSlot):
 		result.Verdict, result.Err = runner.Retry, issue
 	case issue != nil:
@@ -310,6 +310,9 @@ func (p *pass) match(ctx context.Context, t *core.Title, profile string, prior R
 		result.Verdict = runner.Downloading
 	case missing || searchErr != nil:
 		result.Verdict, result.Err = runner.Retry, searchErr
+	case unverified:
+		result.Verdict = runner.Unverified
+		result.ResumeRelease = best.encode()
 	default:
 		result.Verdict = runner.AwaitingAdd
 		result.ResumeRelease = best.encode()

@@ -264,3 +264,22 @@ func TestKeepPassiveWait(t *testing.T) {
 		}
 	}
 }
+
+func TestKeepObservationLimit(t *testing.T) {
+	for _, mode := range []string{"alternating", "new releases"} {
+		t.Run(mode, func(t *testing.T) {
+			receipt := keep.Attempt{ReleaseID: "receipt", Outcome: "added"}
+			j := keep.Job{Attempts: []keep.Attempt{receipt}, Adds: 1, Tried: 1}
+			for i := range 260 {
+				id := "item"
+				if mode == "new releases" {
+					id = fmt.Sprint(i)
+				}
+				j = resolve(j, event{result: Result{Verdict: Retry, Attempts: []keep.Attempt{{ReleaseID: id, Outcome: fmt.Sprint(i % 2)}}}})
+			}
+			if len(j.Attempts) != 256 || j.Attempts[0] != receipt || j.Tried > 256 {
+				t.Fatal(len(j.Attempts), j.Tried)
+			}
+		})
+	}
+}

@@ -123,7 +123,13 @@ func resolve(j keep.Job, e event) keep.Job {
 			last[a.ReleaseID] = a.Outcome
 		}
 		j.Attempts = slices.Clone(j.Attempts)
+		// Keep the immutable prefix, including any add receipts. Saturating
+		// bounds the diagnostic log without pruning evidence of ownership.
+		const historyLimit = 256
 		for _, a := range r.Attempts {
+			if len(j.Attempts) >= historyLimit {
+				break
+			}
 			if last[a.ReleaseID] == a.Outcome {
 				continue
 			}
