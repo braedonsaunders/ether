@@ -147,7 +147,12 @@ func (a *App) buildIntegrations(ctx context.Context, cfg config.Config) error {
 
 	a.arrDownloads = &arrdownload.Service{DB: a.db, Lookup: a.downloadConnection, Source: arrDownloadSource{a}}
 	mux := http.NewServeMux()
-	mux.Handle(arrdownload.Prefix, arrdownload.Handler{Backend: a.arrDownloads})
+	mux.Handle(arrdownload.Prefix, arrdownload.Handler{
+		Backend: a.arrDownloads,
+		ArticlePrefixEnabled: func() bool {
+			return a.cfg.Get().Usenet.ServeArticlePrefix
+		},
+	})
 	a.mountAdapterMedia(mux)
 	gateConsole := func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
