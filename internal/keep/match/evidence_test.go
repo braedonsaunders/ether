@@ -2,7 +2,6 @@ package match
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"testing"
 	"time"
@@ -248,53 +247,20 @@ func TestUsenetSceneAlias(t *testing.T) {
 	r.Release()
 }
 
-func TestCacheOnlyContinuation(t *testing.T) {
-	ctx := t.Context()
-	s, _ := fixture(t)
-	rows := make([]core.Release, maxDetails+1)
-	for i := range rows {
-		rows[i] = pack
-		rows[i].ID = fmt.Sprint(i)
-		rows[i].InfoHash = fmt.Sprintf("%040x", i+1)
-	}
-	s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return rows, nil }
-	var cached bool
-	var reads int
-	s.Inventories = func(context.Context) []debrid.KeepInventory {
-		return []debrid.KeepInventory{{ProviderID: "debridge", Fingerprint: "a", CacheOnly: true, Files: func(_ context.Context, h, _ string) ([]debrid.KeepFile, error) {
-			reads++
-			if cached && h == rows[0].InfoHash {
-				return []debrid.KeepFile{file(member)}, nil
-			}
-			return nil, nil
-		}}}
-	}
-	now := time.Unix(1800000000, 0)
-	run := func(at time.Time, prior Resume) runner.Result {
-		reads = 0
-		r := s.NewPass().(*pass).match(ctx, &episode, "HD", prior, false, at).result
-		if reads > maxDetails {
-			t.Fatalf("read %d details", reads)
+func TestNoListedAccountsWaitsForAdd(t *testing.T) {
+	s, j := fixture(t)
+	s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
+		rows := make([]core.Release, 81)
+		for i := range rows {
+			rows[i] = pack
+			rows[i].ID = fmt.Sprint(i)
+			rows[i].InfoHash = fmt.Sprintf("%040x", i+1)
 		}
-		return r
+		return rows, nil
 	}
-	first := run(now, Resume{})
-	if first.Verdict != runner.Retry {
-		t.Fatal(first)
-	}
-	var cursor Resume
-	check(t, json.Unmarshal([]byte(first.ResumeRelease), &cursor))
-	if fresh := run(now.Add(time.Minute), cursor); fresh.Verdict != runner.AwaitingAdd {
-		t.Fatal("fresh cursor made no progress", fresh)
-	}
-	cached = true
-	next := run(now.Add(5*time.Minute), cursor)
-	if next.Verdict == runner.Retry {
-		var reset Resume
-		check(t, json.Unmarshal([]byte(next.ResumeRelease), &reset))
-		next = run(now.Add(6*time.Minute), reset)
-	}
-	if next.Verdict != runner.Matched {
-		t.Fatal("missed newly cached earlier hash", next.Verdict)
+	r := s.NewPass().Run(t.Context(), j)
+	best := Resume{Version: 1, Source: pack.IndexerID, Release: "0"}
+	if r.Verdict != runner.AwaitingAdd || r.ResumeRelease != best.encode() {
+		t.Fatalf("got %v with resume %q", r.Verdict, r.ResumeRelease)
 	}
 }

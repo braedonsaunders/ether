@@ -3,7 +3,6 @@ package debrid
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"net/http"
 	"net/url"
 	"strings"
@@ -17,7 +16,6 @@ import (
 type KeepInventory struct {
 	ProviderID, Fingerprint string
 	Items                   map[string][]KeepItem
-	CacheOnly               bool
 	Err                     error
 	Current                 func() bool
 	Files                   func(context.Context, string, string) ([]KeepFile, error)
@@ -40,9 +38,11 @@ type KeepFile struct {
 func (s *Service) KeepInventories(ctx context.Context) []KeepInventory {
 	var out []KeepInventory
 	for _, e := range s.active() {
-		// Premiumize has no read-only proof of member coverage. Neither
-		// identifying it nor probing every hash can produce a binding.
-		if _, ok := e.p.(*premiumize); ok {
+		// Only adapters with a library listing can prove account holdings.
+		// Skip the others before spending an account slot or making a read.
+		switch e.p.(type) {
+		case *realDebrid, *allDebrid, *torBox, *debridLink, *offcloud, *torrin:
+		default:
 			continue
 		}
 		if len(out) >= 16 || ctx.Err() != nil {
@@ -232,10 +232,6 @@ func (inv *KeepInventory) list(ctx context.Context, p Provider) error {
 			get.query.Set("before_id", last.ID)
 		}
 		return ErrListIncomplete
-	case *premiumize:
-		return nil
-	case *debridge:
-		inv.CacheOnly = true
 	default:
 		return ErrUnsupported
 	}
@@ -293,11 +289,6 @@ func keepFiles(ctx context.Context, p Provider, hash, id string) ([]KeepFile, er
 		}
 		for _, f := range r.Streams {
 			files = append(files, File{Path: f.Name, Size: f.Size})
-		}
-	case *debridge:
-		files, err = p.cachedFiles(ctx, hash)
-		if errors.Is(err, core.ErrNotCached) {
-			return nil, nil
 		}
 	default:
 		return nil, ErrUnsupported
