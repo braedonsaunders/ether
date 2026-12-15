@@ -52,7 +52,7 @@ func (s *Service) presentation(ctx context.Context, u *core.User, t *core.Title,
 	var f Facts
 	if cfg.Enabled && (cfg.Status || cfg.Quality) {
 		if s.o.FactsFor != nil {
-			f = s.o.FactsFor(ctx, u, t, cfg.Status, cfg.Quality)
+			f = s.o.FactsFor(ctx, u, t, cfg.Status, cfg.Quality || (cfg.Status && cfg.RibbonTrigger == "quality"))
 		} else if s.o.Facts != nil {
 			f = s.o.Facts(ctx, u, t)
 		}
@@ -109,6 +109,7 @@ func posterPlan(t *core.Title, cfg Settings, now time.Time, f Facts, scores []ra
 	}
 	var status []string
 	var studioStatus []string
+	var leavingLabel string
 	if enabled && cfg.Status {
 		switch {
 		case f.NewSeason:
@@ -137,14 +138,15 @@ func posterPlan(t *core.Title, cfg Settings, now time.Time, f Facts, scores []ra
 		// release. Never turn it into a time-sensitive badge.
 		if !f.LastChance.IsZero() && f.LastChance.After(now) {
 			leaving := formatLeavingDate(f.LastChance, lang)
+			leavingLabel = leaving
 			status = append(status, leaving)
 			studioStatus = append(studioStatus, leaving)
 		}
 	}
-	add("status", cfg.Status, status, "Recent releases, unwatched episodes or a scheduled row expiry", "No recent release or unwatched new episode")
+
 	var quality []string
 	var qualityTokens []string
-	if enabled && cfg.Quality {
+	if enabled && (cfg.Quality || (cfg.Status && cfg.RibbonTrigger == "quality")) {
 		var q []string
 		if f.Width > 0 || f.Height > 0 {
 			label := "SD"
@@ -170,7 +172,46 @@ func posterPlan(t *core.Title, cfg Settings, now time.Time, f Facts, scores []ra
 			}
 		}
 	}
-	add("quality", cfg.Quality, quality, "Verified from this viewer's playback within 30 days; the next release may differ", "No verified playback yet; release-name guesses are excluded")
+	if enabled && cfg.Status {
+		switch cfg.RibbonTrigger {
+		case "new":
+			if leavingLabel != "" {
+				studioStatus = studioStatus[:len(studioStatus)-1]
+			}
+		case "leaving":
+			studioStatus = []string{leavingLabel}
+		case "quality":
+			studioStatus = nil
+			for _, token := range qualityTokens {
+				if token == "4K" || token == "HDR" || token == "DV" {
+					studioStatus = append(studioStatus, token)
+				}
+			}
+			studioStatus = []string{strings.Join(studioStatus, " · ")}
+		case "collection":
+			studioStatus = []string{t.CollectionName}
+		case "custom":
+			studioStatus = []string{cfg.RibbonText}
+		}
+		if cfg.RibbonTrigger != "" && cfg.RibbonTrigger != "automatic" {
+			status = nil
+			if len(studioStatus) > 0 && strings.TrimSpace(studioStatus[0]) != "" {
+				status = studioStatus
+			}
+		}
+	}
+	add("status", cfg.Status && cfg.RibbonShape != RibbonShapeOff, status, "Ribbon matches this title", "No match for the selected ribbon")
+	if enabled && cfg.Quality && cfg.ShowAgeRating() && t.ContentRating != "" {
+		switch cfg.QualityStyle {
+		case QualityStyleAgeOnly:
+			quality = []string{t.ContentRating}
+		case QualityStyleQualityAge:
+			if len(quality) == 0 {
+				quality = []string{t.ContentRating}
+			}
+		}
+	}
+	add("quality", cfg.Quality && cfg.QualityStyle != QualityStyleOff, quality, "Verified from this viewer's playback within 30 days; the next release may differ", "No verified playback yet; release-name guesses are excluded")
 	var ratingLabels []string
 	var studioRatings []string
 	var numericScore float64

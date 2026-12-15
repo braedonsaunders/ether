@@ -2,11 +2,13 @@ package overlays
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"math"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/braedonsaunders/ether/internal/ratings"
 )
@@ -33,10 +35,13 @@ const (
 	RatingPalettePoster = "poster"
 	RatingPaletteAccent = "accent"
 
-	RibbonShapePill  = "pill"
-	RibbonShapeNotch = "notch"
-	RibbonShapeSash  = "sash"
-	RibbonShapeOff   = "off"
+	RibbonShapePill   = "pill"
+	RibbonShapeNotch  = "notch"
+	RibbonShapeSash   = "sash"
+	RibbonShapeBanner = "banner"
+	RibbonShapeTop    = "top_strip"
+	RibbonShapeBottom = "bottom_strip"
+	RibbonShapeOff    = "off"
 
 	RibbonFinishFrosted = "frosted"
 	RibbonFinishFilled  = "filled"
@@ -104,6 +109,9 @@ type StyleOverride struct {
 	RatingLayout    string `json:"ratingLayout,omitempty"`
 	RatingPalette   string `json:"ratingPalette,omitempty"`
 	RibbonShape     string `json:"ribbonShape,omitempty"`
+	RibbonTrigger   string `json:"ribbonTrigger,omitempty"`
+	RibbonText      string `json:"ribbonText,omitempty"`
+	RibbonColor     string `json:"ribbonColor,omitempty"`
 	RibbonFinish    string `json:"ribbonFinish,omitempty"`
 	QualityStyle    string `json:"qualityStyle,omitempty"`
 	HideDenominator *bool  `json:"hideDenominator,omitempty"`
@@ -383,6 +391,15 @@ func ApplyOverride(base Settings, ov StyleOverride) Settings {
 	if ov.RibbonShape != "" {
 		out.RibbonShape = ov.RibbonShape
 	}
+	if ov.RibbonTrigger != "" {
+		out.RibbonTrigger = ov.RibbonTrigger
+	}
+	if ov.RibbonText != "" {
+		out.RibbonText = ov.RibbonText
+	}
+	if ov.RibbonColor != "" {
+		out.RibbonColor = ov.RibbonColor
+	}
 	if ov.RibbonFinish != "" {
 		out.RibbonFinish = ov.RibbonFinish
 	}
@@ -463,7 +480,7 @@ func ResolveSettings(base Settings, library, client string) Settings {
 // UsesStudioCompositor reports whether settings enable any clean-room Poster
 // Studio visual feature beyond Ether's legacy unset-studio pill renderer.
 func (v Settings) UsesStudioCompositor() bool {
-	if v.ArtworkMode != "" || v.Vignette != "" || v.RatingLayout != "" || v.RibbonShape != "" || v.QualityStyle != "" {
+	if v.ArtworkMode != "" || v.Vignette != "" || v.RatingLayout != "" || v.RibbonShape != "" || v.RibbonTrigger != "" || v.RibbonText != "" || v.RibbonColor != "" || v.QualityStyle != "" {
 		return true
 	}
 	return false
@@ -537,6 +554,9 @@ func normalizeStudioSettings(v Settings) Settings {
 	v.RatingLayout = strings.ToLower(strings.TrimSpace(v.RatingLayout))
 	v.RatingPalette = strings.ToLower(strings.TrimSpace(v.RatingPalette))
 	v.RibbonShape = strings.ToLower(strings.TrimSpace(v.RibbonShape))
+	v.RibbonTrigger = strings.ToLower(strings.TrimSpace(v.RibbonTrigger))
+	v.RibbonText = sanitizeLabel(v.RibbonText)
+	v.RibbonColor = strings.ToLower(strings.TrimSpace(v.RibbonColor))
 	v.RibbonFinish = strings.ToLower(strings.TrimSpace(v.RibbonFinish))
 	v.QualityStyle = strings.ToLower(strings.TrimSpace(v.QualityStyle))
 	if len(v.Rules) > 0 {
@@ -569,6 +589,9 @@ func normalizeStyleOverride(ov StyleOverride) StyleOverride {
 	ov.RatingLayout = strings.ToLower(strings.TrimSpace(ov.RatingLayout))
 	ov.RatingPalette = strings.ToLower(strings.TrimSpace(ov.RatingPalette))
 	ov.RibbonShape = strings.ToLower(strings.TrimSpace(ov.RibbonShape))
+	ov.RibbonTrigger = strings.ToLower(strings.TrimSpace(ov.RibbonTrigger))
+	ov.RibbonText = sanitizeLabel(ov.RibbonText)
+	ov.RibbonColor = strings.ToLower(strings.TrimSpace(ov.RibbonColor))
 	ov.RibbonFinish = strings.ToLower(strings.TrimSpace(ov.RibbonFinish))
 	ov.QualityStyle = strings.ToLower(strings.TrimSpace(ov.QualityStyle))
 	return ov
@@ -601,9 +624,25 @@ func validateStudioSettings(v Settings) error {
 		return errors.New("ratingPalette must be tiered, poster, or accent")
 	}
 	switch v.RibbonShape {
-	case "", RibbonShapePill, RibbonShapeNotch, RibbonShapeSash, RibbonShapeOff:
+	case "", RibbonShapePill, RibbonShapeNotch, RibbonShapeSash, RibbonShapeBanner, RibbonShapeTop, RibbonShapeBottom, RibbonShapeOff:
 	default:
-		return errors.New("ribbonShape must be pill, notch, sash, or off")
+		return errors.New("unknown ribbon shape")
+	}
+	switch v.RibbonTrigger {
+	case "", "automatic", "new", "leaving", "quality", "collection", "custom":
+	default:
+		return errors.New("unknown ribbon trigger")
+	}
+	if utf8.RuneCountInString(v.RibbonText) > 40 {
+		return errors.New("ribbon text must be 40 characters or fewer")
+	}
+	if v.RibbonColor != "" && v.RibbonColor != "artwork" {
+		if len(v.RibbonColor) != 7 || v.RibbonColor[0] != '#' {
+			return errors.New("ribbon color must be a six-digit hex color")
+		}
+		if _, err := hex.DecodeString(v.RibbonColor[1:]); err != nil {
+			return errors.New("ribbon color must be a six-digit hex color")
+		}
 	}
 	switch v.RibbonFinish {
 	case "", RibbonFinishFrosted, RibbonFinishFilled:

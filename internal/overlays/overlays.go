@@ -61,6 +61,9 @@ type Settings struct {
 	RatingLayout      string      `json:"ratingLayout,omitempty"`
 	RatingPalette     string      `json:"ratingPalette,omitempty"`
 	RibbonShape       string      `json:"ribbonShape,omitempty"`
+	RibbonTrigger     string      `json:"ribbonTrigger,omitempty"`
+	RibbonText        string      `json:"ribbonText,omitempty"`
+	RibbonColor       string      `json:"ribbonColor,omitempty"`
 	RibbonFinish      string      `json:"ribbonFinish,omitempty"`
 	QualityStyle      string      `json:"qualityStyle,omitempty"`
 	Landscape         bool        `json:"landscape,omitempty"`
@@ -515,7 +518,7 @@ func (s *Service) Version(ctx context.Context, u *core.User, t *core.Title, lang
 	// Viewer identity and unrelated catalogue updates do not change pixels.
 	parts := []any{s.posterVersion(), p, b, t.LogoPath, labels, pixelStyle(cfg, len(labels) > 0), "compositor-v5"}
 	if cfg.UsesStudioCompositor() {
-		parts = append(parts, studioPixelStyle(cfg), plan.Elements, "studio-v2")
+		parts = append(parts, studioPixelStyle(cfg), plan.Elements, "studio-v3")
 	}
 	if gen := s.PosterGeneration(); gen > 0 {
 		parts = append(parts, gen)
@@ -633,7 +636,7 @@ func (s *Service) compositeStudioSized(ctx context.Context, data []byte, element
 		logoSum := sha256.Sum256(logoBytes)
 		_, _ = hash.Write(logoSum[:])
 	}
-	_ = json.NewEncoder(hash).Encode([]any{elements, labels, pixelStyle(settings, len(labels) > 0), studioPixelStyle(settings), "compositor-studio-v2", width})
+	_ = json.NewEncoder(hash).Encode([]any{elements, labels, pixelStyle(settings, len(labels) > 0), studioPixelStyle(settings), "compositor-studio-v3", width})
 	key := hex.EncodeToString(hash.Sum(nil))
 	result, err := s.generated.get(ctx, key, func(workCtx context.Context) ([]byte, error) {
 		return s.renderStudioPoster(workCtx, data, elements, labels, logoBytes, settings, width)
@@ -650,8 +653,9 @@ func pixelStyle(v Settings, hasLabels bool) [5]string {
 	return [5]string{v.Style, v.Position, v.Accent, v.Size, fmt.Sprint(v.HideDot)}
 }
 
-func studioPixelStyle(v Settings) [13]string {
-	return [13]string{
+func studioPixelStyle(v Settings) []any {
+	return []any{
+		v.RibbonTrigger, v.RibbonText, v.RibbonColor,
 		v.ArtworkMode,
 		v.LogoSize,
 		v.Vignette,
