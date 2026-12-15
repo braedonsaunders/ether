@@ -82,7 +82,7 @@ func TestKeepSearchEpisode(t *testing.T) {
 	hidden.InfoHash = "bbbc0123456789abcdef0123456789abcdef0123"
 	idx := &keepIndex{fakeIndexer: &fakeIndexer{releases: []core.Release{wrong, hidden, wanted}}, t: t}
 	// No playback service: the search must never enter cache probing or acquisition.
-	s := New(debrid.NewIndexer(idx, nil), nil, nil, testCfg(), Options{})
+	s := New(debrid.NewIndexer(idx, nil), nil, nil, testCfg(), Options{SeriesNamesake: func(context.Context, core.RatingKey, string, int) (bool, error) { return false, nil }})
 	defer s.Close()
 	rows, err := s.SearchForKeep(t.Context(), episodeTitle(), "1080p")
 	if err != nil || len(rows) != 1 || rows[0].Target == nil || rows[0].Target.Episode != 3 || rows[0].Target.PackID != "pack" {

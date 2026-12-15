@@ -113,7 +113,7 @@ func (v *tvmazeVerification) verify(ctx context.Context, baseURL string, tvdb, t
 		}
 		if errors.Is(err, core.ErrNotFound) {
 			err = errTVmazeUnverified
-			if official != nil {
+			if official != nil && !core.KeepWork(ctx) {
 				err = verifyOfficialTVDB(lookupCtx, official, key)
 			}
 		}

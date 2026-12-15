@@ -259,3 +259,19 @@ func TestRankingPassesValidatedStepConfig(t *testing.T) {
 		t.Fatal("invalid config reached plugin")
 	}
 }
+
+func TestKeepRankingParity(t *testing.T) {
+	for _, keep := range []bool{false, true} {
+		m := fixtureRanking(t)
+		ctx := t.Context()
+		if keep {
+			ctx = core.WithKeptBackground(ctx)
+		}
+		session := (Ranking{Manager: m, Registry: m.registry}).NewResolve(ctx, core.ClientCaps{})
+		keys := session.Rank("plugin:test.dub/dub", nil, []core.Release{{ID: "a", Name: "film.1080p"}, {ID: "b", Name: "film.DUB.1080p"}}, nil)
+		session.Close()
+		if len(keys) != 2 || keys[0] != 0 || keys[1] != 10 || keep != (m.report.Ranked == 0) {
+			t.Fatalf("keep=%v keys=%v report=%+v", keep, keys, m.report)
+		}
+	}
+}

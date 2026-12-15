@@ -86,6 +86,7 @@ func (s *Service) subtitleVerdicts(ctx context.Context, ids []string) map[string
 		}
 		rows, err := s.db.QueryContext(ctx, `SELECT release_id,burned FROM resolver_hardsub WHERE release_id IN (`+store.Placeholders(len(batch))+`)`, args...)
 		if err != nil {
+			core.NoteKeepEvidenceGap(ctx)
 			continue
 		}
 		found := map[string]bool{}
@@ -102,6 +103,7 @@ func (s *Service) subtitleVerdicts(ctx context.Context, ids []string) map[string
 		}
 		rows.Close()
 		if err != nil {
+			core.NoteKeepEvidenceGap(ctx)
 			continue
 		}
 		s.mu.Lock()

@@ -474,6 +474,7 @@ FROM wanted
 LEFT JOIN resolver_verification_generation g ON g.scope=wanted.scope
 LEFT JOIN resolver_verified v ON v.release_id=wanted.id AND v.sample_version=1 AND v.generation=COALESCE(g.generation, 0)`, args...)
 		if err != nil {
+			core.NoteKeepEvidenceGap(ctx)
 			continue
 		}
 		type record struct {
@@ -490,10 +491,12 @@ LEFT JOIN resolver_verified v ON v.release_id=wanted.id AND v.sample_version=1 A
 			found = append(found, r)
 		}
 		if closeErr := rows.Close(); err != nil || closeErr != nil || rows.Err() != nil || ctx.Err() != nil {
+			core.NoteKeepEvidenceGap(ctx)
 			continue
 		}
 		s.mu.Lock()
 		if epoch != s.verificationEpoch {
+			core.NoteKeepEvidenceGap(ctx)
 			s.mu.Unlock()
 			return nil
 		}

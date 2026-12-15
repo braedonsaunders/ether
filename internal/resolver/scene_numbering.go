@@ -35,7 +35,9 @@ func (s *Service) numberedRequest(ctx context.Context, req core.SearchRequest, c
 	}
 	numbering, err := s.episodeNumbering(ctx, req, cachedOnly)
 	req.DisableSeasonSplits = req.DisableSeasonSplits || numbering.Explicit || numbering.CanonicalOnly
-	if err == nil && req.EpisodeSource != core.MetadataTVDB {
+	if err != nil {
+		core.NoteKeepEvidenceGap(ctx)
+	} else if req.EpisodeSource != core.MetadataTVDB {
 		req = applyReleaseNumbering(req, numbering)
 	}
 	return req

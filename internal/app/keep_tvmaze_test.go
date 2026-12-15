@@ -49,3 +49,12 @@ func TestKeepTVmaze(t *testing.T) {
 		}
 	})
 }
+
+func TestKeepNoTVDBFallback(t *testing.T) {
+	var v tvmazeVerification
+	src := &officialTVDBFixture{configured: true, ids: core.IDs{TVDB: 335985, TMDB: 93392}}
+	err := v.verify(core.WithKeptBackground(t.Context()), "https://fixture.invalid", 335985, 93392, "", src)
+	if err == nil || src.lookups != 0 {
+		t.Fatal("Keep started official lookup", err)
+	}
+}

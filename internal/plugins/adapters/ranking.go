@@ -53,6 +53,9 @@ func (s *rankingSession) report(id string) *plugins.RankingReport {
 // Close hands each plugin's outcome to its health: a ranking step left out
 // for running past its budget is shown to the owner, not dropped silently.
 func (s *rankingSession) Close() {
+	if core.KeepWork(s.ctx) {
+		return
+	}
 	for id, r := range s.reports {
 		s.manager.RecordRanking(context.WithoutCancel(s.ctx), id, *r)
 	}
@@ -92,10 +95,12 @@ func (s *rankingSession) declared(kind extend.Kind, step, owner string) bool {
 func (s *rankingSession) Rank(step string, config json.RawMessage, releases []core.Release, verified []bool) []int64 {
 	id, _, ok := splitHotID(step)
 	if !ok || !s.declared(extend.KindRankingStep, step, id) {
+		core.NoteKeepEvidenceGap(s.ctx)
 		return nil
 	}
 	desc, _ := s.registry.Get(extend.KindRankingStep, step)
 	if err := resolver.ValidateStepConfig(desc.Meta, config); err != nil {
+		core.NoteKeepEvidenceGap(s.ctx)
 		return nil
 	}
 	if len(config) == 0 {
@@ -103,6 +108,7 @@ func (s *rankingSession) Rank(step string, config json.RawMessage, releases []co
 	}
 	rt := s.runtime(id)
 	if rt == nil || !rt.hot.HasRankKey() {
+		core.NoteKeepEvidenceGap(s.ctx)
 		return nil
 	}
 	facts := make([]plugins.CandidateFacts, len(releases))
@@ -125,6 +131,7 @@ func (s *rankingSession) Rank(step string, config json.RawMessage, releases []co
 		if slow > 0 && (err == nil || out.Timeout()) {
 			r.Skipped++
 		}
+		core.NoteKeepEvidenceGap(s.ctx)
 		return nil
 	}
 	r.Ranked++
@@ -133,10 +140,12 @@ func (s *rankingSession) Rank(step string, config json.RawMessage, releases []co
 func (s *rankingSession) Match(rel core.Release, cond core.ReleaseCondition, verified bool) (bool, bool) {
 	id, key, ok := splitHotID(cond.Field)
 	if !ok || !s.declared(extend.KindRuleField, cond.Field, id) {
+		core.NoteKeepEvidenceGap(s.ctx)
 		return false, false
 	}
 	rt := s.runtime(id)
 	if rt == nil || !rt.hot.HasCondMatch() {
+		core.NoteKeepEvidenceGap(s.ctx)
 		return false, true
 	}
 	value, _ := json.Marshal(cond.Value)
@@ -150,6 +159,7 @@ func (s *rankingSession) Match(rel core.Release, cond core.ReleaseCondition, ver
 	remain := rt.hot.Budgets().PerBatch - rt.conditionTime
 	if remain <= 0 {
 		s.report(id).Slow++
+		core.NoteKeepEvidenceGap(s.ctx)
 		return false, true
 	}
 	ctx, cancel := context.WithTimeout(s.ctx, remain)
@@ -159,6 +169,7 @@ func (s *rankingSession) Match(rel core.Release, cond core.ReleaseCondition, ver
 	rt.conditionTime += time.Since(start)
 	if err != nil || (out.Status != "" && out.Status != "ok") || out.Slow > 0 {
 		s.report(id).Slow += max(1, out.Slow)
+		core.NoteKeepEvidenceGap(s.ctx)
 		return false, true
 	}
 	s.matches[memo] = matched

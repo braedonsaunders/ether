@@ -37,6 +37,13 @@ type seriesYears struct {
 	seen map[string]seriesYearVerdict
 }
 
+func (s *Service) yearCache(keep bool) *seriesYears {
+	if keep {
+		return &s.keepYears
+	}
+	return &s.years
+}
+
 func seriesYearKey(show core.RatingKey, year int) string {
 	return strconv.FormatInt(int64(show), 10) + "/" + strconv.Itoa(year)
 }
@@ -45,9 +52,10 @@ func seriesYearKey(show core.RatingKey, year int) string {
 // year among the results names another show. Lookups run once per show and
 // year (cached), never per release; failures stay unanswered and reject.
 func (s *Service) prepareSeriesYears(ctx context.Context, t *core.Title, sreq core.SearchRequest, results []core.Release) {
-	if s.seriesYearConflict == nil || t == nil || sreq.Type != core.TypeEpisode || sreq.Year == 0 || t.ShowKey == 0 || sreq.ManualQuery != "" {
+	if (s.seriesYearConflict == nil && !core.KeepWork(ctx)) || t == nil || sreq.Type != core.TypeEpisode || sreq.Year == 0 || t.ShowKey == 0 || sreq.ManualQuery != "" {
 		return
 	}
+	cache := s.yearCache(core.KeepWork(ctx))
 	years := map[int]bool{}
 	for _, rel := range results {
 		y := episodeSeriesYearFor(rel, t, sreq)
@@ -59,13 +67,14 @@ func (s *Service) prepareSeriesYears(ctx context.Context, t *core.Title, sreq co
 	lookups := 0
 	for y := range years {
 		key := seriesYearKey(t.ShowKey, y)
-		s.years.mu.Lock()
-		v, ok := s.years.seen[key]
-		s.years.mu.Unlock()
+		cache.mu.Lock()
+		v, ok := cache.seen[key]
+		cache.mu.Unlock()
 		if ok && now.Sub(v.at) < seriesYearTTL {
 			continue
 		}
-		if lookups == maxSeriesYearLookups {
+		if lookups == maxSeriesYearLookups || s.seriesYearConflict == nil {
+			core.NoteKeepEvidenceGap(ctx)
 			break
 		}
 		lookups++
@@ -76,33 +85,39 @@ func (s *Service) prepareSeriesYears(ctx context.Context, t *core.Title, sreq co
 		}
 		cancel()
 		if err != nil {
+			core.NoteKeepEvidenceGap(ctx)
 			if debuggate.Enabled(ctx, s.log) {
 				s.log.Debug("series year lookup failed; keeping the year check", "show", t.ShowKey, "year", y, "outcome", logredact.ErrorKind(err))
 			}
 			continue
 		}
-		s.years.mu.Lock()
-		if s.years.seen == nil {
-			s.years.seen = map[string]seriesYearVerdict{}
+		cache.mu.Lock()
+		if cache.seen == nil {
+			cache.seen = map[string]seriesYearVerdict{}
 		}
-		if len(s.years.seen) > 4096 {
-			for k, old := range s.years.seen {
+		if len(cache.seen) > 4096 {
+			for k, old := range cache.seen {
 				if now.Sub(old.at) >= seriesYearTTL {
-					delete(s.years.seen, k)
+					delete(cache.seen, k)
 				}
 			}
 		}
-		s.years.seen[key] = seriesYearVerdict{conflict: conflict, at: now}
-		s.years.mu.Unlock()
+		cache.seen[key] = seriesYearVerdict{conflict: conflict, at: now}
+		cache.mu.Unlock()
 	}
 }
 
 // seriesYearAccepted reports a differing series year the catalogue showed
 // names no other show. Unknown answers keep the year check.
 func (s *Service) seriesYearAccepted(show core.RatingKey, year int) bool {
-	s.years.mu.Lock()
-	defer s.years.mu.Unlock()
-	v, ok := s.years.seen[seriesYearKey(show, year)]
+	return s.seriesYearAcceptedFor(false, show, year)
+}
+
+func (s *Service) seriesYearAcceptedFor(keep bool, show core.RatingKey, year int) bool {
+	cache := s.yearCache(keep)
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	v, ok := cache.seen[seriesYearKey(show, year)]
 	return ok && !v.conflict && s.now().Sub(v.at) < seriesYearTTL
 }
 
@@ -156,7 +171,8 @@ func episodeSeriesYearFor(rel core.Release, t *core.Title, req core.SearchReques
 // hasSeriesNamesake asks only on use and caches bounded catalogue answers.
 func (s *Service) hasSeriesNamesake(ctx context.Context, t *core.Title, req core.SearchRequest) bool {
 	if s.seriesNamesake == nil || t == nil {
-		return false
+		core.NoteKeepEvidenceGap(ctx)
+		return core.KeepWork(ctx)
 	}
 	if s.hasSeriesNamesakeTitle(ctx, t.ShowKey, req.Title, req.Year) {
 		return true
@@ -171,11 +187,12 @@ func (s *Service) hasSeriesNamesakeTitle(ctx context.Context, showKey core.Ratin
 	if title == "" {
 		return false
 	}
+	cache := s.yearCache(core.KeepWork(ctx))
 	key := "namesake/" + seriesYearKey(showKey, year) + "/" + title
 	now := s.now()
-	s.years.mu.Lock()
-	v, ok := s.years.seen[key]
-	s.years.mu.Unlock()
+	cache.mu.Lock()
+	v, ok := cache.seen[key]
+	cache.mu.Unlock()
 	if ok && now.Sub(v.at) < seriesYearTTL {
 		return v.conflict
 	}
@@ -186,16 +203,17 @@ func (s *Service) hasSeriesNamesakeTitle(ctx context.Context, showKey core.Ratin
 	defer cancel()
 	found, err := s.seriesNamesake(lookup, showKey, title, year)
 	if err != nil {
-		return false
+		core.NoteKeepEvidenceGap(ctx)
+		return core.KeepWork(ctx)
 	}
-	s.years.mu.Lock()
-	if s.years.seen == nil {
-		s.years.seen = map[string]seriesYearVerdict{}
+	cache.mu.Lock()
+	if cache.seen == nil {
+		cache.seen = map[string]seriesYearVerdict{}
 	}
-	if len(s.years.seen) >= 4096 {
-		clear(s.years.seen)
+	if len(cache.seen) >= 4096 {
+		clear(cache.seen)
 	}
-	s.years.seen[key] = seriesYearVerdict{conflict: found, at: now}
-	s.years.mu.Unlock()
+	cache.seen[key] = seriesYearVerdict{conflict: found, at: now}
+	cache.mu.Unlock()
 	return found
 }

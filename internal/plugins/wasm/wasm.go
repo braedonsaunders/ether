@@ -12,6 +12,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/core"
 )
 
 // Status classifies a finished call, following appkit-sandbox.
@@ -1309,21 +1311,22 @@ func (e *Engine) Close() error {
 // Plugin is one loaded hosted plugin. Call serves the request ABI;
 // RankBatch and CondMatch serve the hot path. Safe for concurrent use.
 type Plugin struct {
-	id, version     string
-	eng             *Engine
-	host            Host
-	lim             Limits
-	caps            caps
-	svc             *pool
-	hot             *pool
-	jobSlots        chan struct{} // PoolSize>=3: sized PoolSize-2 so background jobs leave interactive + resolve slots
-	nonResolveSlots chan struct{} // PoolSize>=3: sized PoolSize-1 so playback resolves always keep >= 1 reserved instance
-	sharedWorkSlots chan struct{} // PoolSize==2: sized 1 for background jobs + frontend adapters so resolves/health keep 1 instance
-	closeCh         chan struct{}
-	stats           counters
-	memo            *memo
-	source          string // JS source (rebuild counts / cold start), raw: ""
-	closed          atomic.Bool
+	id, version      string
+	eng              *Engine
+	host             Host
+	lim              Limits
+	caps             caps
+	svc              *pool
+	keepSvc, keepHot *pool
+	hot              *pool
+	jobSlots         chan struct{} // PoolSize>=3: sized PoolSize-2 so background jobs leave interactive + resolve slots
+	nonResolveSlots  chan struct{} // PoolSize>=3: sized PoolSize-1 so playback resolves always keep >= 1 reserved instance
+	sharedWorkSlots  chan struct{} // PoolSize==2: sized 1 for background jobs + frontend adapters so resolves/health keep 1 instance
+	closeCh          chan struct{}
+	stats            counters
+	memo             *memo
+	source           string // JS source (rebuild counts / cold start), raw: ""
+	closed           atomic.Bool
 }
 
 func (p *Plugin) initPools(makeSvc, makeHot func(context.Context) (instance, error)) {
@@ -1335,6 +1338,10 @@ func (p *Plugin) initPools(makeSvc, makeHot func(context.Context) (instance, err
 	case p.lim.PoolSize == 2:
 		p.sharedWorkSlots = make(chan struct{}, 1)
 	}
+	// One lazy instance per path keeps background work out of the
+	// foreground admission queues and the prewarmed ranking pool.
+	p.keepSvc = newPool(1, makeSvc)
+	p.keepHot = newPool(1, makeHot)
 	p.svc = newPool(p.lim.PoolSize, makeSvc)
 	p.svc.onExhaustion = p.logPoolExhaustion
 	p.hot = newWarmPool(p.lim.PoolSize, makeHot)
@@ -1401,6 +1408,10 @@ func (p *Plugin) Close() error {
 	if p.closeCh != nil {
 		close(p.closeCh)
 	}
+	if p.keepSvc != nil {
+		p.keepSvc.close()
+		p.keepHot.close()
+	}
 	if p.svc != nil {
 		p.svc.close()
 	}
@@ -1446,11 +1457,18 @@ func (p *Plugin) acquireLane(ctx context.Context, lane chan struct{}, noWait boo
 
 // CallDetailed is Call plus the Outcome (units, duration, trap flag).
 func (p *Plugin) CallDetailed(ctx context.Context, req Request) (resp Response, out Outcome, callRetErr error) {
+	keep := core.KeepWork(ctx)
+	svc := p.svc
+	if keep {
+		svc = p.keepSvc
+	}
 	start := time.Now()
 	out = Outcome{Status: StatusOK}
 	defer func() {
 		out.Duration = time.Since(start)
-		p.stats.record(out)
+		if !keep {
+			p.stats.record(out)
+		}
 	}()
 	if p.closed.Load() {
 		out.Status = StatusError
@@ -1494,7 +1512,7 @@ func (p *Plugin) CallDetailed(ctx context.Context, req Request) (resp Response, 
 		// Playback resolves bound queue waiting separately from execution so a
 		// brief pool wait never eats into the resolve's execution deadline.
 		waitCtx, waitCancel := context.WithTimeout(ctx, lim.Deadline)
-		in, leaseID, err = p.svc.getForRoutePriority(waitCtx, req.Path, true)
+		in, leaseID, err = svc.getForRoutePriority(waitCtx, req.Path, true)
 		waitCancel()
 		if err != nil {
 			out.Status = StatusTimeout
@@ -1547,21 +1565,21 @@ func (p *Plugin) CallDetailed(ctx context.Context, req Request) (resp Response, 
 		// Strict semaphore order (jobSlots -> nonResolveSlots, or sharedWorkSlots -> svc)
 		// with LIFO defer release guarantees putLease returns the instance before
 		// freeing lane slots and prevents deadlocks.
-		if backgroundLane && p.jobSlots != nil {
+		if !keep && backgroundLane && p.jobSlots != nil {
 			if laneErr := p.acquireLane(callCtx, p.jobSlots, hintSearch); laneErr != nil {
 				out.Status = laneErr.Status
 				return Response{}, out, laneErr
 			}
 			defer func() { <-p.jobSlots }()
 		}
-		if p.nonResolveSlots != nil {
+		if !keep && p.nonResolveSlots != nil {
 			if laneErr := p.acquireLane(callCtx, p.nonResolveSlots, hintSearch); laneErr != nil {
 				out.Status = laneErr.Status
 				return Response{}, out, laneErr
 			}
 			defer func() { <-p.nonResolveSlots }()
 		}
-		if p.sharedWorkSlots != nil && (backgroundLane || FrontendAdapterPath(req.Path)) {
+		if !keep && p.sharedWorkSlots != nil && (backgroundLane || FrontendAdapterPath(req.Path)) {
 			if laneErr := p.acquireLane(callCtx, p.sharedWorkSlots, hintSearch); laneErr != nil {
 				out.Status = laneErr.Status
 				return Response{}, out, laneErr
@@ -1582,9 +1600,9 @@ func (p *Plugin) CallDetailed(ctx context.Context, req Request) (resp Response, 
 			pluginID:       p.id,
 		}
 		if hintSearch {
-			in, leaseID, err = p.svc.getForRouteNow(callCtx, req.Path)
+			in, leaseID, err = svc.getForRouteNow(callCtx, req.Path)
 		} else {
-			in, leaseID, err = p.svc.getForRoutePriority(callCtx, req.Path, false)
+			in, leaseID, err = svc.getForRoutePriority(callCtx, req.Path, false)
 		}
 		if err != nil {
 			out.Status = StatusTimeout
@@ -1603,7 +1621,7 @@ func (p *Plugin) CallDetailed(ctx context.Context, req Request) (resp Response, 
 			out.Trap = true
 			callRetErr = &Error{Status: StatusError, Message: fmt.Sprintf("plugin call panic: %v", r), Trap: true}
 		}
-		p.svc.putLease(in, leaseID, healthy)
+		svc.putLease(in, leaseID, healthy)
 	}()
 	// Waiting for a free instance is the host's queue, not the plugin's
 	// work: concurrent calls (a metadata sweep) must not spend the budget

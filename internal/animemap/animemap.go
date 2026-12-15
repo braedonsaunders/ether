@@ -28,6 +28,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/egress"
+	"github.com/braedonsaunders/ether/internal/flight"
 	"github.com/braedonsaunders/ether/internal/httpclient"
 	"github.com/braedonsaunders/ether/internal/safefetch"
 )
@@ -85,6 +86,8 @@ type Service struct {
 	legacy      bool
 	diskChecked bool
 	loading     chan struct{}
+	keepLoad    flight.Group[struct{}, *index]
+	keepRetry   time.Time // owned by the sole Keep loader
 }
 
 // New returns a Service; nothing is fetched until the first lookup.

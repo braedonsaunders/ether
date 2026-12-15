@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+
+	"github.com/braedonsaunders/ether/internal/core"
 )
 
 // Tunnel wire protocol (v1). Every frame is one JSON text message.
@@ -396,6 +398,10 @@ type tunnelRuntime struct {
 func (r *tunnelRuntime) PluginID() string { return r.pluginID }
 
 func (r *tunnelRuntime) Call(ctx context.Context, req Request) (Response, error) {
+	// A tunnel has one serialized writer. Keep cannot borrow it.
+	if core.KeepWork(ctx) {
+		return Response{}, core.ErrSourceUnavailable
+	}
 	conn, err := r.server.connFor(r.pluginID)
 	if err != nil {
 		return Response{}, err

@@ -970,7 +970,9 @@ func (m *Manager) callOnce(ctx context.Context, pluginID string, req Request) (R
 			Body: truncate(cleanRouteDiagnostic(message, nil), 2048)}
 		m.recordCall(ctx, CallRecord{Plugin: pluginID, Route: failure.Route, Method: req.Method,
 			MS: m.now().Sub(start).Milliseconds(), Error: failure.Error(), Failure: failure})
-		m.recordFailure(ctx, pluginID, "runtime unavailable: "+message, false)
+		if !core.KeepWork(ctx) {
+			m.recordFailure(ctx, pluginID, "runtime unavailable: "+message, false)
+		}
 		if message != err.Error() {
 			err = errors.New(message)
 		}
@@ -1073,7 +1075,7 @@ func (m *Manager) callOnce(ctx context.Context, pluginID string, req Request) (R
 		}
 		rec.Error = m.store.redactKnown(ctx, pluginID, err.Error())
 		m.recordCall(ctx, rec)
-		if !wasm.OptionalCallPath(req.Path) {
+		if !core.KeepWork(ctx) && !wasm.OptionalCallPath(req.Path) {
 			m.recordTimeout(ctx, pluginID, rec.Error)
 		}
 		if rec.Error != err.Error() {
@@ -1104,8 +1106,10 @@ func (m *Manager) callOnce(ctx context.Context, pluginID string, req Request) (R
 		m.recordCall(ctx, rec)
 		// Crash policy: drop the runtime for this epoch so the next call
 		// restarts it without disturbing a newer runtime.
-		m.closeRuntimeAtEpoch(pluginID, epoch)
-		m.recordFailure(ctx, pluginID, rec.Error, true)
+		if !core.KeepWork(ctx) {
+			m.closeRuntimeAtEpoch(pluginID, epoch)
+			m.recordFailure(ctx, pluginID, rec.Error, true)
+		}
 		if rec.Error != err.Error() {
 			err = errors.New(rec.Error)
 		}
@@ -1136,6 +1140,9 @@ func (m *Manager) callOnce(ctx context.Context, pluginID string, req Request) (R
 	}
 	resp.Failure = rec.Failure
 	m.recordCall(ctx, rec)
+	if core.KeepWork(ctx) {
+		return resp, nil
+	}
 	if rec.Failure.IsRetryable() {
 		m.recordUnhealthy(ctx, pluginID, rec.Failure.Error(), false, max(time.Second, rec.Failure.RetryAfter()))
 	}

@@ -17,7 +17,8 @@ import (
 // search is still incomplete, but its answer stands until that indexer can
 // be asked again (GapOnly).
 type SearchCoverage struct {
-	incomplete atomic.Bool
+	missingEvidence atomic.Bool
+	incomplete      atomic.Bool
 	// gapUntil is the earliest time, in Unix nanoseconds, a gap's indexer
 	// can be asked again; 0 for no gap.
 	gapUntil atomic.Int64
@@ -117,4 +118,19 @@ func NoteSourcePartial(ctx context.Context) {
 	if p, _ := ctx.Value(sourcePartialKey{}).(*atomic.Bool); p != nil {
 		p.Store(true)
 	}
+}
+
+// NoteKeepEvidenceGap marks a missing input that can change the winning
+// release. An incomplete indexer search alone can still prove a match.
+func NoteKeepEvidenceGap(ctx context.Context) {
+	if KeepWork(ctx) {
+		for c := SearchCoverageFrom(ctx); c != nil; c = c.parent {
+			c.missingEvidence.Store(true)
+			c.incomplete.Store(true)
+		}
+	}
+}
+
+func (c *SearchCoverage) MissingEvidence() bool {
+	return c != nil && c.missingEvidence.Load()
 }

@@ -101,12 +101,12 @@ func (s *Service) prepareTitleIDVerifications(ctx context.Context, t *core.Title
 	if sreq.AnimeEpisode() && sreq.AnimeNames() != nil {
 		return
 	}
-	if s.verifyTitleIDs == nil || t == nil || sreq.IDs == (core.IDs{}) {
+	if (s.verifyTitleIDs == nil && !core.KeepWork(ctx)) || t == nil || sreq.IDs == (core.IDs{}) {
 		return
 	}
 	ctx = withAlternateTVDBLookupBudget(ctx)
 	kind := titleIDMediaKind(sreq)
-	acceptYear := func(y int) bool { return s.seriesYearAccepted(t.ShowKey, y) }
+	acceptYear := func(y int) bool { return s.seriesYearAcceptedFor(core.KeepWork(ctx), t.ShowKey, y) }
 	seenKeys := map[titleIDCacheKey]core.IDs{}
 	var order []titleIDCacheKey
 	for _, rel := range results {
@@ -136,7 +136,8 @@ func (s *Service) prepareTitleIDVerifications(ctx context.Context, t *core.Title
 		if _, ok := s.cachedTitleIDVerdict(key, now); ok {
 			continue
 		}
-		if lookups >= maxTitleIDLookups {
+		if lookups >= maxTitleIDLookups || s.verifyTitleIDs == nil {
+			core.NoteKeepEvidenceGap(ctx)
 			break
 		}
 		lookups++
@@ -144,6 +145,7 @@ func (s *Service) prepareTitleIDVerifications(ctx context.Context, t *core.Title
 		verdict, err := s.verifyTitleIDs(lctx, kind, seenKeys[key], sreq.IDs)
 		cancel()
 		if err != nil {
+			core.NoteKeepEvidenceGap(ctx)
 			if debuggate.Enabled(ctx, s.log) {
 				s.log.Debug("title ID verification failed; keeping ID mismatch rejection", "outcome", logredact.ErrorKind(err))
 			}

@@ -46,9 +46,6 @@ func (s *Service) SearchForKeep(ctx context.Context, t *core.Title, profile stri
 	for _, r := range library {
 		rows = withRelease(rows, r)
 	}
-	if coverage.Incomplete() || gather.Incomplete() || s.indexer == nil {
-		incomplete = errors.Join(incomplete, core.ErrSourceUnavailable)
-	}
 	pin, hasPin := s.PinFor(t.Key)
 	strict := hasPin && !pin.Fallback
 	if strict {
@@ -63,6 +60,13 @@ func (s *Service) SearchForKeep(ctx context.Context, t *core.Title, profile stri
 	ranked, _, err := s.rankCandidatesWith(ctx, req, search, p, rows, nil, "", rankEnv{})
 	if err != nil {
 		return nil, err
+	}
+	// Unknown ranking inputs can change the relative order of the whole set.
+	if coverage.MissingEvidence() {
+		return nil, core.ErrSourceUnavailable
+	}
+	if coverage.Incomplete() || gather.Incomplete() || s.indexer == nil {
+		incomplete = errors.Join(incomplete, core.ErrSourceUnavailable)
 	}
 	var out []core.Release
 	for _, c := range ranked {

@@ -131,6 +131,9 @@ func (s *Service) initSeaDex(opts Options) {
 }
 
 func seaDexFetchAllowed(ctx context.Context, req core.ResolveRequest) bool {
+	if core.KeepWork(ctx) {
+		return false
+	}
 	if req.Client.BroadcastBitrateKbps > 0 {
 		return false
 	}
@@ -175,6 +178,7 @@ func (s *Service) seaDexForRank(ctx context.Context, sreq core.SearchRequest, al
 	now := s.now()
 	alID, known := s.cachedSeaDexAniListID(ctx, reqKey, sreq, now)
 	if !known {
+		core.NoteKeepEvidenceGap(ctx)
 		if allowFetch {
 			s.enqueueSeaDexJob(seaDexJob{dedupKey: "k:" + reqKey, reqKey: reqKey, sreq: sreq})
 		}
@@ -186,10 +190,14 @@ func (s *Service) seaDexForRank(ctx context.Context, sreq core.SearchRequest, al
 	}
 	entry := s.cachedSeaDexEntry(ctx, alID, now)
 	if entry == nil {
+		core.NoteKeepEvidenceGap(ctx)
 		if allowFetch && !s.seaDexBackedOff(alID, now) {
 			s.enqueueSeaDexJob(seaDexJob{dedupKey: "a:" + strconv.FormatInt(alID, 10), reqKey: reqKey, sreq: sreq, alID: alID})
 		}
 		return nil
+	}
+	if !now.Before(entry.expiresAt) {
+		core.NoteKeepEvidenceGap(ctx)
 	}
 	if !now.Before(entry.expiresAt) && allowFetch && !s.seaDexBackedOff(alID, now) {
 		s.enqueueSeaDexJob(seaDexJob{dedupKey: "a:" + strconv.FormatInt(alID, 10), reqKey: reqKey, sreq: sreq, alID: alID})

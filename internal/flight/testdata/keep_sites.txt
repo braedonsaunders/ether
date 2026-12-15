@@ -12,7 +12,7 @@ adapters.resolveFlight.done outside Other plugin features do not run in indexer 
 adapters.resolveUnitGate.slot outside Other plugin features do not run in indexer search or release scoring.
 adapters.sourceWorkFlight.done outside Other plugin features do not run in indexer search or release scoring.
 adapters.streamSearchSession.wakeCh outside Other plugin features do not run in indexer search or release scoring.
-animemap.Service.loading cached Only an already published mapping is usable by Keep.
+animemap.Service.loading lane Independent Keep refresh and retry interval, complete maps only.
 app.App.remoteCheck outside Update checks are unrelated to search.
 cardigann.keyedMutex.locks outside Keep refuses login and reauthentication before the session lock.
 catalog.Catalog.hydrateSlots outside Keep must not start catalogue background work.

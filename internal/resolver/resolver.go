@@ -367,7 +367,7 @@ type Service struct {
 	splitLoads                int                     // guarded by bgMu
 	episodeIdentity           func(context.Context, core.RatingKey, core.EpisodeOrder, int, int, []string) (core.EpisodeIdentity, error)
 	specialTitles             func(context.Context, int64) []string
-	years                     seriesYears
+	years, keepYears          seriesYears
 	seriesNamesake            func(context.Context, core.RatingKey, string, int) (bool, error)
 	seriesYearConflict        func(ctx context.Context, show core.RatingKey, title string, year int) (bool, error)
 	movieTitleConflict        func(ctx context.Context, wanted core.RatingKey, title string, year int) (bool, error)
@@ -1004,11 +1004,16 @@ func (s *Service) searchRequest(ctx context.Context, t *core.Title) core.SearchR
 	}
 	if s != nil && s.specialTitles != nil && req.Type == core.TypeEpisode && req.Season == 0 && req.EpisodeSource != core.MetadataTVDB && req.IDs.TMDB > 0 {
 		req.SpecialTitles = s.specialTitles(ctx, req.IDs.TMDB)
+		if len(req.SpecialTitles) == 0 {
+			core.NoteKeepEvidenceGap(ctx)
+		}
 	}
 	if s != nil && s.animeCour != nil && req.EffectiveEpisodeOrder() == (core.EpisodeOrder{Source: core.MetadataTMDB, Kind: core.OrderAired}) && req.Anime && req.Type == core.TypeEpisode && req.Season > 0 && req.Episode > 1 && req.IDs.TMDB > 0 {
 		if m, ok, err := s.animeCour.LookupCour(ctx, req); err == nil && ok {
 			req.Cour, req.CourEpisode = m.Cour, m.Episode
 			req.CourTVDBSeason, req.CourTVDBEpisode = m.TVDBSeason, m.TVDBEpisode
+		} else if err != nil {
+			core.NoteKeepEvidenceGap(ctx)
 		}
 	}
 	if s != nil {
@@ -3470,12 +3475,15 @@ func (s *Service) rankCandidatesWith(ctx context.Context, req core.ResolveReques
 	}
 	local := core.LocalResponse(ctx)
 	env.policy = policy
+	env.keep = core.KeepWork(ctx)
 	env.allowReleaseTitleSync = env.allowReleaseTitleSync && !local
 	env.allowReleaseTitleWarm = env.allowReleaseTitleWarm && !local
 	if !local && usesPluginRanking(profile) {
 		env.hot = s.rankingSession(ctx, req.Client)
 		if env.hot != nil {
 			defer env.hot.Close()
+		} else {
+			core.NoteKeepEvidenceGap(ctx)
 		}
 	}
 	env.exclude = map[string]bool{}
@@ -3499,6 +3507,7 @@ func (s *Service) rankCandidatesWith(ctx context.Context, req core.ResolveReques
 // the hosted ranking session, resolver settings and audio languages. The
 // feed evidence pass prepares it once and reuses it for every release.
 type rankEnv struct {
+	keep                  bool
 	consolePin            *core.Release
 	animeIDOnly           *bool // records admission without title evidence for this ranking pass
 	policy                *releasepolicy.Policy
@@ -3736,7 +3745,7 @@ func (s *Service) rankPass(ctx context.Context, env rankEnv, req core.ResolveReq
 			in.identityReason = identity.reject(rel, t, candReq)
 			in.identityEv = identity.evidenceAfterCheck(rel, t, candReq, in.identityReason)
 			if in.identityReason == "" {
-				in.metadata = s.checkReleaseIdentity(rel, t, candReq, env.animeIDOnly != nil, anime)
+				in.metadata = s.checkReleaseIdentity(env.keep, rel, t, candReq, env.animeIDOnly != nil, anime)
 				// A corroborated match keeps a known namesake ambiguous even
 				// when the matching copy fails a playback or profile gate.
 				corroborated = corroborated || namesake && in.identityEv != "" && in.metadata.reason == "" && !in.metadata.idOnly
@@ -4570,7 +4579,7 @@ func (s *Service) rejectReasonFor(rel core.Release, t *core.Title, sreq core.Sea
 		}
 	}
 	if identity == nil {
-		check := s.checkReleaseIdentity(rel, t, sreq, env.animeIDOnly != nil, nil)
+		check := s.checkReleaseIdentity(env.keep, rel, t, sreq, env.animeIDOnly != nil, nil)
 		identity = &check
 	}
 	if env.animeIDOnly != nil {
@@ -4587,13 +4596,13 @@ type releaseIdentityCheck struct {
 	idOnly bool
 }
 
-func (s *Service) checkReleaseIdentity(rel core.Release, t *core.Title, sreq core.SearchRequest, allowIDOnly bool, anime *animeReleaseIdentity) releaseIdentityCheck {
+func (s *Service) checkReleaseIdentity(keep bool, rel core.Release, t *core.Title, sreq core.SearchRequest, allowIDOnly bool, anime *animeReleaseIdentity) releaseIdentityCheck {
 	var check releaseIdentityCheck
 	var idOnly *bool
 	if allowIDOnly {
 		idOnly = &check.idOnly
 	}
-	acceptYear := func(y int) bool { return t != nil && s.seriesYearAccepted(t.ShowKey, y) }
+	acceptYear := func(y int) bool { return t != nil && s.seriesYearAcceptedFor(keep, t.ShowKey, y) }
 	check.reason = checkIdentityMetadata(rel, t, sreq, s.catalogLanguage(), acceptYear, s.metadataTitleMatches(rel, sreq), idOnly, anime)
 	return check
 }
