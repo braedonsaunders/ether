@@ -4,10 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"sync"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/articleprefix"
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
@@ -57,48 +57,19 @@ func (m *Manager) copyArticlePrefix(ctx context.Context, g *generation, src core
 	bp := pool.Get().(*[]byte)
 	want := min(int64(len(*bp)), rem, firstReadAlign-pos%firstReadAlign)
 	start, finish := beginRead()
-	n, confirm, err := src.ReadAtProvisional(ctx, (*bp)[:want], pos)
+	n, confirm, err := articleprefix.Read(ctx, src, (*bp)[:want], pos, rem)
 	endRead(start, finish, pos, n)
-	if int64(n) == want && errors.Is(err, io.EOF) {
-		err = nil
-	}
-	if err == nil && n == 0 {
-		err = io.ErrNoProgress
-	}
 	if confirm == nil {
 		return int64(n), send(bp, n, classify(err))
 	}
-	defer func() {
-		if confirm != nil {
-			gone, cancel := context.WithCancel(ctx)
-			cancel()
-			_, _ = confirm(gone)
-		}
-	}()
-	if ctx.Err() != nil {
-		pool.Put(bp)
-		return 0, false
-	}
-	if err != nil {
-		return 0, send(bp, 0, classify(err))
-	}
-	if int64(n) == rem {
-		// Hold the entire range when the prefix would complete it.
-		_, err = confirm(ctx)
-		confirm = nil
-		if err != nil {
-			n = 0
-		}
-		return int64(n), send(bp, n, classify(err))
-	}
+	defer confirm.Cancel(ctx)
 	if !send(bp, n, nil) {
 		return 0, false
 	}
-	rest, err := confirm(ctx)
-	confirm = nil
+	rest, err := confirm.Wait(ctx)
 	if err != nil {
 		if ctx.Err() == nil {
-			send(pool.Get().(*[]byte), 0, fmt.Errorf("%w: %w", errUnconfirmed, err))
+			send(pool.Get().(*[]byte), 0, err)
 		}
 		return int64(n), false
 	}
