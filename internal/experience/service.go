@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/catalog"
 	"github.com/braedonsaunders/ether/internal/contentrating"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
@@ -93,7 +94,7 @@ type ServiceDeps struct {
 	// VisibilityRows reads current policy facts plus requested facets without credits.
 	VisibilityRows         func(context.Context, []core.RatingKey, core.TitleFacts) (map[core.RatingKey]core.Title, error)
 	PlaylistVisibilityRows func(context.Context, []core.RatingKey, core.TitleFacts) (map[core.RatingKey]core.Title, error)
-	// ParentTitles resolves distinct parents using the same semantics as GetTitle.
+	// ParentTitles reads distinct parents for browse authorization from stored facts.
 	ParentTitles func(context.Context, []core.RatingKey) (map[core.RatingKey]core.Title, error)
 	// CachedVirtualSeason resolves a viewer's already-computed episode layout.
 	CachedVirtualSeason func(context.Context, *core.User, core.RatingKey) (*core.Title, error)
@@ -194,7 +195,8 @@ type ServiceDeps struct {
 	FavoriteEpisodes FavoriteEpisodeDeps
 	AddedTimes       func(context.Context, []core.RatingKey) (map[core.RatingKey]time.Time, error)
 	// RecentAir is the indexed date-added window. Nil keeps the catalogue scan.
-	RecentAir func(context.Context, core.MediaType, int, int) ([]core.Title, bool, error)
+	RecentAir                func(context.Context, core.MediaType, int, int) ([]core.Title, bool, error)
+	LatestAiredEpisodeWindow func(context.Context, int, int) (core.Page, error)
 	// CountUnplayedAired counts aired episodes with no play. Nil keeps the episode list.
 	CountUnplayedAired func(context.Context, int64, []core.RatingKey, string) (map[core.RatingKey]int, error)
 	SimilarSource      func(context.Context, core.RatingKey, int) ([]core.Title, error)
@@ -800,6 +802,17 @@ func (s *Service) LibraryItems(ctx context.Context, viewer *core.Viewer, device 
 			return page, err
 		}
 	}
+	// A plugin person (core.PluginPersonID) is credited only on plugin
+	// items; no catalogue title carries the id. Answer empty instead of
+	// expanding every series to test each episode's cast, which ran a
+	// root Episode (or untyped) PersonIds query into the catalogue deadline.
+	// Plugin-backed libraries, collections included, returned above.
+	if wantsPluginPerson(q.Filter) {
+		if q.StartAt != 0 || q.AdjacentTo != 0 {
+			return core.Page{}, core.ErrNotFound
+		}
+		return core.Page{Items: []core.Title{}, Total: 0, TotalExact: true}, nil
+	}
 	// The viewer may have a plugin that serves this kind, but the
 	// catalogue libraries cannot match a plugin-only IncludeItemTypes.
 	if len(q.Types) == 0 && len(q.UnservedTypes) > 0 &&
@@ -866,13 +879,25 @@ func (s *Service) LibraryItems(ctx context.Context, viewer *core.Viewer, device 
 				return e
 			}
 		}
+		var resumed map[core.RatingKey]core.WatchStatus
+		if q.Resumable {
+			var e error
+			resumed, e = s.browseWatchStates(ctx, v, chunk)
+			if e != nil {
+				return e
+			}
+		}
 		// Compact the owned batch in place. Writes only target earlier slots,
 		// and no title pointers escape the batch.
 		eligible := chunk[:0]
 		for _, title := range chunk {
-			if q.Watched == nil || watched[title.Key] == *q.Watched {
-				eligible = append(eligible, title)
+			if q.Watched != nil && watched[title.Key] != *q.Watched {
+				continue
 			}
+			if q.Resumable && resumed[title.Key].ViewOffset <= 0 {
+				continue
+			}
+			eligible = append(eligible, title)
 		}
 		var favorites map[core.RatingKey]bool
 		if q.Favorite != nil && s.d.IsFavoriteMany != nil && len(eligible) > 0 {
@@ -982,18 +1007,16 @@ func (s *Service) LibraryItems(ctx context.Context, viewer *core.Viewer, device 
 			return core.Page{}, err
 		}
 		var candidatesPage []core.Title
-		pageSectionAllowed := s.sectionOrFilterAllowedBatch(ctx, v, page.Items, s.d.Visibility.SectionFor)
-		accept := func(title core.Title, vis Visibility, sectionAllowed map[core.RatingKey]bool) error {
-			if !sectionAllowed[title.Key] || !withoutSectionCheck(vis).Visible(ctx, v, &title) {
-				return nil
-			}
+		vis := withoutSectionCheck(s.d.Visibility)
+		visibleParents := s.visibleBrowseTitles(ctx, v, vis, page.Items)
+		accept := func(title core.Title) error {
 			if !expand {
 				candidatesPage = append(candidatesPage, title)
 				return nil
 			}
 			staticQuery := q
 			staticQuery.Filter.Type = ""
-			staticQuery.Watched, staticQuery.Favorite = nil, nil
+			staticQuery.Watched, staticQuery.Favorite, staticQuery.Resumable = nil, nil, false
 			ok, e := s.matchesUserQuery(ctx, v, title, staticQuery)
 			if e != nil {
 				return e
@@ -1006,11 +1029,7 @@ func (s *Service) LibraryItems(ctx context.Context, viewer *core.Viewer, device 
 			}
 			return nil
 		}
-		for i := range page.Items {
-			parent := &page.Items[i]
-			if !s.visible(ctx, v, parent) {
-				continue
-			}
+		for _, parent := range visibleParents {
 			var children []core.Title
 			if expand && parent.Type == core.TypeShow && wantShowEpisodes {
 				var e error
@@ -1028,12 +1047,12 @@ func (s *Service) LibraryItems(ctx context.Context, viewer *core.Viewer, device 
 			}
 			// Copy only accepted values into the bounded batch; do not duplicate
 			// or retain the catalogue's full per-show children slice.
-			if e := accept(*parent, s.d.Visibility, pageSectionAllowed); e != nil {
+			if e := accept(parent); e != nil {
 				return core.Page{}, e
 			}
 			for start := 0; start < len(children); start += 400 {
 				chunk := children[start:min(start+400, len(children))]
-				vis := s.d.Visibility
+				childVis := vis
 				if s.d.ParentTitles != nil {
 					keys := make([]core.RatingKey, 0, len(chunk))
 					seen := make(map[core.RatingKey]bool)
@@ -1047,7 +1066,7 @@ func (s *Service) LibraryItems(ctx context.Context, viewer *core.Viewer, device 
 					if e != nil {
 						return core.Page{}, e
 					}
-					vis.GetTitle = func(_ context.Context, key core.RatingKey) (*core.Title, error) {
+					childVis.GetTitle = func(_ context.Context, key core.RatingKey) (*core.Title, error) {
 						title, ok := parents[key]
 						if !ok || title.Key != key {
 							return nil, core.ErrNotFound
@@ -1055,9 +1074,8 @@ func (s *Service) LibraryItems(ctx context.Context, viewer *core.Viewer, device 
 						return &title, nil
 					}
 				}
-				chunkSectionAllowed := s.sectionOrFilterAllowedBatch(ctx, v, chunk, vis.SectionFor)
-				for j := range chunk {
-					if e := accept(chunk[j], vis, chunkSectionAllowed); e != nil {
+				for _, title := range s.visibleBrowseTitles(ctx, v, childVis, chunk) {
+					if e := accept(title); e != nil {
 						return core.Page{}, e
 					}
 				}
@@ -1073,7 +1091,14 @@ func (s *Service) LibraryItems(ctx context.Context, viewer *core.Viewer, device 
 				}
 			}
 			query := q
-			query.Watched = nil
+			query.Watched, query.Resumable = nil, false
+			var resumed map[core.RatingKey]core.WatchStatus
+			if q.Resumable {
+				resumed, err = s.browseWatchStates(ctx, v, chunk)
+				if err != nil {
+					return core.Page{}, err
+				}
+			}
 			var favorites map[core.RatingKey]bool
 			if q.Favorite != nil && s.d.IsFavoriteMany != nil {
 				keys := make([]core.RatingKey, len(chunk))
@@ -1088,6 +1113,9 @@ func (s *Service) LibraryItems(ctx context.Context, viewer *core.Viewer, device 
 			}
 			for _, title := range chunk {
 				if q.Watched != nil && watched[title.Key] != *q.Watched {
+					continue
+				}
+				if q.Resumable && resumed[title.Key].ViewOffset <= 0 {
 					continue
 				}
 				if q.Favorite != nil && s.d.IsFavoriteMany != nil && favorites[title.Key] != *q.Favorite {
@@ -2610,6 +2638,12 @@ func (s *Service) search(ctx context.Context, viewer *core.Viewer, device core.D
 	// The window is ranked and filtered here, so the catalogue returns it
 	// as rows with the facts the filters read; only the page is read in full.
 	ctx, pending := core.WithSearchPending(ctx)
+	externalID := catalog.IsExternalTitleSearch(query)
+	personID := catalog.IsPersonIDSearch(query)
+	if personID {
+		window = catalog.PersonSearchCandidateLimit
+		ctx = catalog.WithPersonSearchCandidates(ctx)
+	}
 	findCtx, cand := ctx, s.searchCandidates(ctx, v, q)
 	if cand != nil {
 		findCtx = core.WithSearchCandidates(ctx, cand)
@@ -2630,7 +2664,7 @@ func (s *Service) search(ctx context.Context, viewer *core.Viewer, device core.D
 	)
 	go func() {
 		defer close(pluginDone)
-		if q.SearchView == "" {
+		if !externalID && q.SearchView == "" {
 			pluginHits, pluginBest, pluginErr = s.pluginSearchItems(ctx, v, query, q, window)
 		}
 	}()
@@ -2670,7 +2704,11 @@ func (s *Service) search(ctx context.Context, viewer *core.Viewer, device core.D
 	}
 	confident := pluginBest >= pluginNamedScore || namesTitle(query, items)
 	var aiItems []core.Title
-	if ds, ok := s.d.Search.Vibe.Source.(core.DescriptiveSearcher); ok && s.d.Protocol != "vela" && !unified {
+	if externalID {
+		if !core.SearchOfferWork(ctx) {
+			s.ensureSearchGate().supersede(ctx, v, query)
+		}
+	} else if ds, ok := s.d.Search.Vibe.Source.(core.DescriptiveSearcher); ok && s.d.Protocol != "vela" && !unified {
 		if confident || !IsDescriptiveQuery(query, items, ds.DescriptiveSearchAvailable()) || len(types) == 0 {
 			s.ensureSearchGate().supersede(ctx, v, query)
 		} else {
@@ -2738,6 +2776,9 @@ func (s *Service) search(ctx context.Context, viewer *core.Viewer, device core.D
 			}
 		}
 		items = mergeAIAndKeyword(aiItems, items)
+	}
+	if personID {
+		window = min(window, catalog.PersonSearchLimit)
 	}
 	if len(items) > window {
 		items = items[:window]
@@ -2930,7 +2971,18 @@ func (s *Service) userDataAllowedKeys(ctx context.Context, v *core.User, keys []
 					loaded = append(loaded, title)
 				}
 			}
-			permitted, err := s.allowTitles(ctx, v, loaded)
+			// Watch-state authorization runs while rendering browse pages.
+			// Read the series policy without triggering a season fill.
+			readParents := s.d.ParentTitles
+			if _, scoped := core.LibraryVisibilityScope(ctx); !scoped || readParents == nil {
+				readParents = s.d.CachedGetMany
+				if s.d.VisibilityRows != nil {
+					readParents = func(ctx context.Context, keys []core.RatingKey) (map[core.RatingKey]core.Title, error) {
+						return s.d.VisibilityRows(ctx, keys, core.VisibilityFacts|s.d.Visibility.TitleFacts(v))
+					}
+				}
+			}
+			permitted, err := s.allowTitlesWithParents(ctx, v, loaded, readParents)
 			if err != nil {
 				return nil, err
 			}
@@ -4412,6 +4464,24 @@ func wantsCataloguePerson(f core.Filter) bool {
 			}
 		}
 		if !plugin {
+			return true
+		}
+	}
+	return false
+}
+
+// wantsPluginPerson reports a filter that asks only for a plugin person's
+// works: Filter.Person or a required credit naming only plugin people.
+func wantsPluginPerson(f core.Filter) bool {
+	// Browse ignores Filter.Person when credits are present.
+	if len(f.Credits) == 0 && f.Person != 0 && core.IsPluginPersonID(f.Person) {
+		return true
+	}
+	for _, c := range f.Credits {
+		if c.Exclude || len(c.People) == 0 || len(c.Names) > 0 {
+			continue
+		}
+		if !slices.ContainsFunc(c.People, func(id int64) bool { return !core.IsPluginPersonID(id) }) {
 			return true
 		}
 	}

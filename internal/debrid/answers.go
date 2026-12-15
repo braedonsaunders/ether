@@ -9,11 +9,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/lane"
 	"github.com/braedonsaunders/ether/internal/lru"
@@ -246,6 +248,13 @@ func (p *accountPacer) writeAnswer(ctx context.Context, key answerKey, a learned
 		p.mu.Unlock()
 		return
 	}
+	// A Real-Debrid transport failure also writes a reconciliation answer.
+	// Do not let its ordinary six-hour lifetime outlast this Keep send.
+	if owner != nil && owner.cancelKeep != nil && a.needsReconciliation() {
+		if sent, ok := p.keepSends[owner.hash]; ok && a.expires.After(sent.Add(keepSendWindow)) {
+			a.expires = sent.Add(keepSendWindow)
+		}
+	}
 	p.cacheAnswerLocked(key, a, now)
 	p.mu.Unlock()
 	if p.answers == nil || p.answers.db == nil {
@@ -307,6 +316,18 @@ func fileAnswerKey(hash, path string, size int64, id string) answerKey {
 	return answerKey{hash: hash, file: hex.EncodeToString(digest[:])}
 }
 
+// Allow a provider operation (45 seconds) and two one-minute list
+// refreshes before retrying an ambiguous send. A miss does not renew it.
+const keepSendWindow = 3 * time.Minute
+const keepSendLimit = 256
+
+// The caller holds p.mu. Never evict live evidence to admit a new add.
+func (p *accountPacer) pruneKeepSends(now time.Time) {
+	maps.DeleteFunc(p.keepSends, func(_ string, at time.Time) bool {
+		return !now.Before(at.Add(keepSendWindow))
+	})
+}
+
 type hashOwnerKey struct{}
 
 // Ownership, including whether a send crossed the dispatch boundary, is
@@ -316,6 +337,10 @@ type hashOwner struct {
 	hash       string
 	done       chan struct{}
 	cancelKeep context.CancelFunc
+	parallel   int
+	sent       bool
+	addStatus  int
+	noItem     bool
 }
 
 func (o *hashOwner) beginDispatch() error {
@@ -324,27 +349,97 @@ func (o *hashOwner) beginDispatch() error {
 	if o.p.acquiring[o.hash] != o {
 		return core.ErrBudgetExhausted
 	}
-	// The outstanding send belongs to the original call. Several Plays
-	// may come and go before its transport returns.
-	if o.p.keepSends[o.hash] != nil {
-		return errKeepDispatched
+	if _, unresolved := o.p.keepSends[o.hash]; unresolved {
+		return errKeepUnconfirmed
 	}
 	if o.cancelKeep != nil {
 		if o.p.keepSends == nil {
-			o.p.keepSends = make(map[string]*hashOwner)
+			o.p.keepSends = make(map[string]time.Time)
 		}
-		o.p.keepSends[o.hash] = o
+		now := o.p.clock()
+		if len(o.p.keepSends) >= keepSendLimit {
+			o.p.pruneKeepSends(now)
+			if len(o.p.keepSends) >= keepSendLimit {
+				return core.ErrBudgetExhausted
+			}
+		}
+		o.p.keepSends[o.hash] = now
+		o.sent = true
+	}
+	return nil
+}
+
+// A cancelled POST can still commit. A release or list miss cannot
+// retire a send early.
+func (o *hashOwner) confirmed() bool {
+	o.p.mu.Lock()
+	defer o.p.mu.Unlock()
+	if o.p.acquiring[o.hash] != o {
+		return false
+	}
+	delete(o.p.keepSends, o.hash)
+	return true
+}
+
+func (o *hashOwner) reconcile(ctx context.Context, req *AcquireRequest) error {
+	o.p.mu.Lock()
+	since, sent := o.p.keepSends[o.hash]
+	o.p.mu.Unlock()
+	if !sent && !clusterGuard(ctx).reconciling() {
+		return nil
+	}
+	// Debridge provisions on every stream request, even with a handle.
+	// Premiumize may still serve an existing cache hit without a transfer.
+	switch req.provider.(type) {
+	case *debridge:
+		return errKeepUnconfirmed
+	case *premiumize:
+		req.CachedOnly = true
+		req.reconcileTransfer = true
+		return nil
+	}
+	if req.TorrentID == "" {
+		var id string
+		var err error
+		switch provider := req.provider.(type) {
+		case *realDebrid:
+			if since.IsZero() {
+				since = time.Unix(0, 0)
+			}
+			id, err = provider.reconcileAdd(ctx, o.hash, since)
+		case *torBox:
+			id, _, err = provider.findInMyList(ctx, o.hash)
+		case interface {
+			loadList(context.Context) (map[string]string, error)
+		}:
+			var items map[string]string
+			items, err = provider.loadList(ctx)
+			id = items[o.hash]
+		default:
+			if provider != nil {
+				id, err = provider.Find(ctx, o.hash)
+			}
+		}
+		if err != nil && !errors.Is(err, ErrUnsupported) && !errors.Is(err, core.ErrPreparing) && !errors.Is(err, errRDAddUnconfirmed) {
+			return err
+		}
+		if id == "" || err != nil {
+			return errKeepUnconfirmed
+		}
+		req.TorrentID = id
 	}
 	return nil
 }
 
 func (o *hashOwner) release() {
 	o.p.mu.Lock()
+	if o.parallel > 1 {
+		o.parallel--
+		o.p.mu.Unlock()
+		return
+	}
 	if o.p.acquiring[o.hash] == o {
 		delete(o.p.acquiring, o.hash)
-	}
-	if o.p.keepSends[o.hash] == o {
-		delete(o.p.keepSends, o.hash)
 	}
 	close(o.done)
 	o.p.mu.Unlock()
@@ -355,9 +450,25 @@ func (o *hashOwner) release() {
 
 func (p *accountPacer) lockHash(ctx context.Context, hash string) (context.Context, *hashOwner, error) {
 	hash = strings.ToLower(hash)
+	// These providers have independent foreground acquisitions. Count
+	// them together so Keep yields until the last one leaves.
+	parallel := (p.kind == config.DebridDebridge || p.kind == config.DebridTorrin) &&
+		!yieldsToPlay(ctx) && !clusterGuard(ctx).reconciling()
 	for {
 		p.mu.Lock()
+		if at, ok := p.keepSends[hash]; ok {
+			// A newly won bare claim means another node settled the
+			// previous send. A failed claim write gives no such proof.
+			if g := clusterGuard(ctx); (g != nil && g.fresh) || !p.clock().Before(at.Add(keepSendWindow)) {
+				delete(p.keepSends, hash)
+			}
+		}
 		old := p.acquiring[hash]
+		if parallel && old != nil && old.parallel > 0 {
+			old.parallel++
+			p.mu.Unlock()
+			return context.WithValue(ctx, hashOwnerKey{}, old), old, nil
+		}
 		if old == nil || old.cancelKeep != nil && !yieldsToPlay(ctx) {
 			if p.acquiring == nil {
 				p.acquiring = make(map[string]*hashOwner)
@@ -365,6 +476,8 @@ func (p *accountPacer) lockHash(ctx context.Context, hash string) (context.Conte
 			o := &hashOwner{p: p, hash: hash, done: make(chan struct{})}
 			if core.KeepWork(ctx) {
 				ctx, o.cancelKeep = context.WithCancel(ctx)
+			} else if _, pending := p.keepSends[hash]; parallel && !pending {
+				o.parallel = 1
 			}
 			p.acquiring[hash] = o
 			p.mu.Unlock()
@@ -395,6 +508,14 @@ var errSelectionMismatch = fmt.Errorf("debrid: requested file is not selected in
 // acquireRemembered shares the mutation and learns solely from provider
 // observations. File metadata here carries no provider links.
 func (p *accountPacer) acquireRemembered(ctx context.Context, req AcquireRequest, now func() time.Time, acquire func(context.Context, AcquireRequest) (*Acquired, error)) (*Acquired, error) {
+	return p.acquireUnderHash(ctx, req, func(ctx context.Context, req AcquireRequest) (*Acquired, error) {
+		return p.acquireLocked(ctx, req, now, acquire)
+	})
+}
+
+// Stream providers need the dispatch guard even when their
+// results are not reusable as remembered torrent answers.
+func (p *accountPacer) acquireUnderHash(ctx context.Context, req AcquireRequest, acquire func(context.Context, AcquireRequest) (*Acquired, error)) (*Acquired, error) {
 	if req.InfoHash == "" {
 		return acquire(ctx, req)
 	}
@@ -403,6 +524,47 @@ func (p *accountPacer) acquireRemembered(ctx context.Context, req AcquireRequest
 		return nil, err
 	}
 	defer owner.release()
+	if err := owner.reconcile(ctx, &req); err != nil {
+		return nil, err
+	}
+	got, err := acquire(ctx, req)
+	if owner.cancelKeep != nil {
+		p.mu.Lock()
+		stale := p.acquiring[owner.hash] != owner
+		p.mu.Unlock()
+		if stale || !clusterGuard(ctx).current(ctx) {
+			// Preserve evidence for a dispatched add before returning a wait.
+			req.claims.settle(got, err)
+			return nil, core.ErrBudgetExhausted
+		}
+	}
+	if (err == nil || owner.noItem) && owner.confirmed() {
+		if g := clusterGuard(ctx); g != nil {
+			g.settled = true
+		}
+	}
+	return got, err
+}
+
+// Only a refusal from provisioning itself proves non-creation. A transport
+// error or rate limit (including a 503 with Retry-After) is inconclusive.
+func keepAddRejected(ctx context.Context, err error) {
+	o, _ := ctx.Value(hashOwnerKey{}).(*hashOwner)
+	if o == nil || !o.sent || err == nil {
+		return
+	}
+	// Some providers encode refusals in successful HTTP responses.
+	// Never trust a refusal-looking body from an ambiguous server error.
+	if (o.addStatus/100 != 2 && o.addStatus/100 != 4) || o.addStatus == 408 ||
+		errors.Is(err, ErrTransport) || errors.Is(err, ErrRateLimited) || errors.Is(err, errDuplicateTorrent) {
+		return
+	}
+	o.noItem = errors.Is(err, core.ErrNotCached) || errors.Is(err, core.ErrDownloadLimit) ||
+		errors.Is(err, core.ErrReleaseRejected) || errors.Is(err, ErrBlocked) ||
+		errors.Is(err, ErrAuth) || errors.Is(err, errRDAddPaused)
+}
+
+func (p *accountPacer) acquireLocked(ctx context.Context, req AcquireRequest, now func() time.Time, acquire func(context.Context, AcquireRequest) (*Acquired, error)) (*Acquired, error) {
 	key := answerKey{hash: req.InfoHash}
 	a := p.answer(ctx, key, now())
 	if err := a.refusal(); err != nil && (a.verdict != answerCold || req.CachedOnly && req.TorrentID == "") {
@@ -429,16 +591,6 @@ func (p *accountPacer) acquireRemembered(ctx context.Context, req AcquireRequest
 	}
 	req.selectedFiles = func(raw []File) { files = answerFiles(raw) }
 	got, err := acquire(ctx, req)
-	if owner.cancelKeep != nil {
-		p.mu.Lock()
-		stale := p.acquiring[owner.hash] != owner
-		p.mu.Unlock()
-		if stale || !clusterGuard(ctx).current(ctx) {
-			// Preserve evidence for a dispatched add before returning a wait.
-			req.claims.settle(got, err)
-			return nil, core.ErrBudgetExhausted
-		}
-	}
 	var untracked *untrackedPending
 	_, queued := pendingQueue(err)
 	switch {

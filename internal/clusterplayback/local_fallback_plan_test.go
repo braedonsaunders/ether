@@ -7,6 +7,8 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -166,13 +168,10 @@ func TestLocalRecoveryPreservesRemoteSegmentPlan(t *testing.T) {
 
 			// Kill the remote worker mid-stream and drive local recovery.
 			h.workerServer.Close()
-			deadline := time.Now().Add(2 * time.Second)
-			for time.Now().Before(deadline) {
-				_ = h.front.Tick(ctx)
-				if len(h.localRecovery.snapshotCalls()) > 0 {
-					break
-				}
-				time.Sleep(10 * time.Millisecond)
+			// A closed listener is definitive loss evidence and Tick performs
+			// the local handoff synchronously.
+			if err := h.front.Tick(ctx); err != nil {
+				t.Fatalf("local recovery tick: %v", err)
 			}
 			calls := h.localRecovery.snapshotCalls()
 			if len(calls) != 1 {
@@ -197,6 +196,12 @@ func TestLocalRecoveryPreservesRemoteSegmentPlan(t *testing.T) {
 			// assert segment N's start time matches exactly.
 			cfg := fastStartCfg
 			cfg.TempDir = t.TempDir()
+			// Discovery checks for a file, but planStubRunner handles every invocation.
+			stub := filepath.Join(cfg.TempDir, "media-tool-stub")
+			if err := os.WriteFile(stub, nil, 0700); err != nil {
+				t.Fatal(err)
+			}
+			cfg.FFmpegPath, cfg.FFprobePath = stub, stub
 			runner := &planStubRunner{}
 			tm, err := transcode.New(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)), transcode.WithRunner(runner), transcode.WithoutHWDetection())
 			if err != nil {

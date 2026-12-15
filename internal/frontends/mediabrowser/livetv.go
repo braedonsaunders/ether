@@ -455,6 +455,9 @@ func (i *instance) writeLiveChannelItems(w http.ResponseWriter, r *http.Request,
 		http.Error(w, "Unavailable", 503)
 		return
 	}
+	if !beginItemPage(w, r) {
+		return
+	}
 	q := itemQuery(r)
 	if q.Favorite != nil {
 		filtered := make([]frontend.LiveChannel, 0, len(channels))

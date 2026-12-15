@@ -25,9 +25,20 @@ func (b *beatSyncCluster) BeatSync(context.Context) error {
 	return b.syncErr
 }
 
+// setupDrainTestApp uses the real playback manager with an isolated node
+// fixture. Startup workers keep the original app's cluster runtime.
+func setupDrainTestApp(t *testing.T) *App {
+	t.Helper()
+	running := setupTestApp(t, true)
+	return &App{
+		cfg:      running.cfg,
+		playback: running.playback,
+		cluster:  &fakeMembers{Solo: running.cluster.(*cluster.Solo)},
+	}
+}
+
 func TestDrainOwnerInterlock(t *testing.T) {
-	a := setupTestApp(t, true)
-	a.cluster = &fakeMembers{Solo: a.cluster.(*cluster.Solo)}
+	a := setupDrainTestApp(t)
 	cu := &clusterUpdates{a: a}
 
 	if a.nodeDraining() || a.activeDrainOwners() != 0 {
@@ -101,8 +112,7 @@ func TestClusterManageHandlerRefusesUndrainWhenOtherOwnerActive(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			a := setupTestApp(t, true)
-			a.cluster = &fakeMembers{Solo: a.cluster.(*cluster.Solo)}
+			a := setupDrainTestApp(t)
 			a.setDrainOwner(tc.owner, true)
 			a.applyDrainState(tc.name)
 
@@ -222,12 +232,8 @@ func TestClusterUpgradeSummary(t *testing.T) {
 }
 
 func TestClusterUpdatesPropagateDrainUsesBeatSync(t *testing.T) {
-	a := setupTestApp(t, true)
-	bc := &beatSyncCluster{
-		fakeMembers: &fakeMembers{Solo: a.cluster.(*cluster.Solo)},
-	}
-	a.cluster = bc
-	cu := &clusterUpdates{a: a}
+	bc := &beatSyncCluster{}
+	cu := &clusterUpdates{a: &App{cluster: bc}}
 
 	if err := cu.PropagateDrain(context.Background()); err != nil {
 		t.Fatalf("PropagateDrain: %v", err)
@@ -277,8 +283,7 @@ func TestActiveSessionCountBrokerDeduplicatesAndFiltersInactive(t *testing.T) {
 }
 
 func TestClusterManageHandlerRefusesUndrainWhenRawDrainActive(t *testing.T) {
-	a := setupTestApp(t, true)
-	a.cluster = &fakeMembers{Solo: a.cluster.(*cluster.Solo)}
+	a := setupDrainTestApp(t)
 	// Simulate private_drain.go setting a.draining directly without a typed owner bit.
 	a.draining.Store(true)
 	a.playback.SetDraining(true)

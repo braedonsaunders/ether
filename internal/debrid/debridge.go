@@ -316,6 +316,7 @@ func (p *debridge) streams(ctx context.Context, hash, src string) ([]File, time.
 	ctx, cancel := context.WithTimeout(ctx, debridgeStreamTimeout)
 	defer cancel()
 	if err := p.do(ctx, p.streamClient, http.MethodPost, "/v1/streams", body, &reply); err != nil {
+		keepAddRejected(ctx, err)
 		return nil, time.Time{}, time.Time{}, false, err
 	}
 	if reply.Transient {
@@ -343,6 +344,11 @@ func (p *debridge) streams(ctx context.Context, hash, src string) ([]File, time.
 }
 
 func (p *debridge) Acquire(ctx context.Context, req AcquireRequest) (*Acquired, error) {
+	req.provider = p
+	return p.api.acquireUnderHash(ctx, req, p.acquire)
+}
+
+func (p *debridge) acquire(ctx context.Context, req AcquireRequest) (*Acquired, error) {
 	ctx = withTrackerRedaction(ctx, req.Magnet)
 	if req.Private && !req.privateChecked {
 		var err error
@@ -383,6 +389,18 @@ func (p *debridge) Link(ctx context.Context, h Handle) (DirectLink, error) {
 	if hash == "" {
 		hash = h.TorrentID
 	}
+	// Refresh provisions another stream, so it shares the same dispatch
+	// guard as acquisition even though the handle already names a hash.
+	var link DirectLink
+	_, err = p.api.acquireUnderHash(ctx, AcquireRequest{InfoHash: hash, provider: p}, func(ctx context.Context, _ AcquireRequest) (*Acquired, error) {
+		var err error
+		link, err = p.refreshStream(ctx, hash, h)
+		return nil, err
+	})
+	return link, err
+}
+
+func (p *debridge) refreshStream(ctx context.Context, hash string, h Handle) (DirectLink, error) {
 	files, expires, refresh, redirectable, err := p.streams(ctx, hash, h.Magnet)
 	if err != nil {
 		return DirectLink{}, err

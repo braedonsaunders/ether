@@ -223,22 +223,51 @@ func TestProgrammeSourceRecovery(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			origin := time.Now()
 			f := smallBroadcastFormat()
-			programme := broadcastPlan{id: "programme", programme: true, mediaKey: core.MovieKey(1), start: origin, end: origin.Add(time.Hour), open: func(context.Context) (transcode.Decoder, func(), error) {
+			programmeReady := make(chan struct{})
+			programme := broadcastPlan{id: "programme", programme: true, mediaKey: core.MovieKey(1), start: origin, end: origin.Add(time.Hour), open: func(ctx context.Context) (transcode.Decoder, func(), error) {
+				select {
+				case <-programmeReady:
+				case <-ctx.Done():
+					return nil, nil, ctx.Err()
+				}
 				return &broadcastFakeDecoder{origin: origin, format: f, closed: make(chan struct{}), value: 90, stall: true}, nil, nil
 			}}
-			planner := coldHoldPlanner{elementBroadcastPlanner: elementBroadcastPlanner{programme}, screenPlan: broadcastPlan{id: "offair", open: coldHoldOpen(f, 10, 0)}}
+			planner := coldHoldPlanner{
+				elementBroadcastPlanner: elementBroadcastPlanner{programme},
+				screenPlan:              broadcastPlan{id: "offair", open: coldHoldOpen(f, 10, 0)},
+				card:                    broadcastPlan{id: "moment-card", element: "ident", open: coldHoldOpen(f, 30, 0)},
+			}
 			b, runner := newColdHoldBroadcast(t, planner, f)
-			time.Sleep(25 * time.Second)
+			defer b.close()
+			encoder := runner.encoders[0]
+			// Keep the programme stalled until the first picture is on air.
+			ctx, cancel := context.WithDeadline(t.Context(), origin.Add(b.openingHoldBudget()))
+			defer cancel()
+			if err := encoder.waitForFrames(ctx, 0, func(frame transcode.RawFrame) bool {
+				if frame.Video[0] != 30 {
+					t.Errorf("frame 0: want recovery card 30, got %d", frame.Video[0])
+				}
+				return true
+			}); err != nil {
+				t.Fatalf("waiting for the opening recovery card: %v", err)
+			}
+			close(programmeReady)
+			time.Sleep(time.Until(origin.Add(25 * time.Second)))
 			synctest.Wait()
 			b.close()
-			frames := runner.encoders[0].snapshot()
+			frames := encoder.snapshot()
 			if len(frames) < 700 {
 				t.Fatal("channel clock stopped")
 			}
+			recovered := false
 			for n, frame := range frames {
 				if frame.Video[0] == 10 {
 					t.Fatalf("off air at frame %d during recovery", n)
 				}
+				recovered = recovered || frame.Video[0] == 90
+			}
+			if !recovered {
+				t.Fatal("programme never replaced the recovery card")
 			}
 		})
 	})

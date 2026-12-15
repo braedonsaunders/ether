@@ -70,6 +70,8 @@ type DeviceProfile struct {
 	SubtitleProfiles                          []SubtitleProfile    `json:"SubtitleProfiles"`
 	ContainerProfiles                         []ContainerProfile   `json:"ContainerProfiles"`
 	CodecProfiles                             []CodecProfile       `json:"CodecProfiles"`
+	MaxWidth                                  int                  `json:"MaxWidth,omitempty"`
+	MaxHeight                                 int                  `json:"MaxHeight,omitempty"`
 	MaxStreamingBitrate                       int                  `json:"MaxStreamingBitrate"`
 	AlwaysUseMostCompatibleTranscodingProfile bool                 `json:"AlwaysUseMostCompatibleTranscodingProfile"`
 	MaxStaticBitrate                          int                  `json:"MaxStaticBitrate"`

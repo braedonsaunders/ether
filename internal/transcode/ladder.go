@@ -597,9 +597,9 @@ func adaptiveHEVCLevel(r rung, fps float64) int {
 	return 0
 }
 
-// Cache the declaration when authoring the rung. Init segments remain
-// diagnostic evidence and cannot rewrite an already published master.
-func setAdaptiveRungCodecs(info core.MediaInfo, r *rung, v *core.StreamInfo, encoder string) {
+// Cache the declaration when authoring the rung. A profile 7 HDR10 encode
+// can refine its declaration from the first init it publishes.
+func setAdaptiveRungCodecs(info core.MediaInfo, r *rung, v *core.StreamInfo, encoder string, adaptive bool) {
 	if r.decision.VideoCopy {
 		if v.CodecString != "" && !r.decision.StripDolbyVision && !r.decision.ConvertDolbyVision {
 			setRungVideoCodec(r, v.CodecString)
@@ -616,7 +616,11 @@ func setAdaptiveRungCodecs(info core.MediaInfo, r *rung, v *core.StreamInfo, enc
 		}
 		r.codecs = rungCodecs(info, r.decision, r.height)
 	case "hevc":
-		setAdaptiveHEVCLevel(r, v, encoder)
+		constraint := hevcEncoderConstraint(encoder)
+		if adaptive && r.decision.Container == ContainerFMP4 {
+			constraint = "90" // initCodecConfigLocked clears the optional non-packed assertion
+		}
+		setAdaptiveHEVCLevel(r, v, constraint)
 	}
 }
 
@@ -641,7 +645,7 @@ func hevcEncoderConstraint(encoder string) string {
 	return "90"
 }
 
-func setAdaptiveHEVCLevel(r *rung, v *core.StreamInfo, encoder string) {
+func setAdaptiveHEVCLevel(r *rung, v *core.StreamInfo, constraint string) {
 	if r.decision.VideoCopy || r.decision.VideoCodec != "hevc" || v.FrameRate <= 0 {
 		return
 	}
@@ -652,9 +656,9 @@ func setAdaptiveHEVCLevel(r *rung, v *core.StreamInfo, encoder string) {
 	r.hevcLevel = level
 	var video string
 	if keepsHDR(v) && !r.decision.ToneMap {
-		video = fmt.Sprintf("hvc1.2.4.L%d.%s", level, hevcEncoderConstraint(encoder))
+		video = fmt.Sprintf("hvc1.2.4.L%d.%s", level, constraint)
 	} else {
-		video = fmt.Sprintf("hvc1.1.6.L%d.%s", level, hevcEncoderConstraint(encoder))
+		video = fmt.Sprintf("hvc1.1.6.L%d.%s", level, constraint)
 	}
 	setRungVideoCodec(r, video)
 }

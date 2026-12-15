@@ -36,6 +36,12 @@ type experienceState struct {
 	startPaused time.Duration
 	failure     string
 
+	startupStillSince time.Time
+	startupLastReport time.Time
+	startupPosition   time.Duration
+	startupAdvanced   bool
+	startupStalled    bool
+
 	// First report, the baseline for clients that only report positions.
 	baseAt  time.Time
 	basePos time.Duration
@@ -65,8 +71,12 @@ func (e *experienceState) observe(now time.Time, explicit bool, pos time.Duratio
 	e.reported = true
 	if e.pictureAt.IsZero() {
 		e.observeStart(now, explicit, pos, state)
+		if !e.pictureAt.IsZero() {
+			e.observeStartupStill(now, pos, state)
+		}
 		return
 	}
+	e.observeStartupStill(now, pos, state)
 	if explicit {
 		if !e.bufferingSince.IsZero() && state != "buffering" {
 			if d, ok := e.explicitStall(now); ok {
@@ -109,6 +119,30 @@ func (e *experienceState) observe(now time.Time, explicit bool, pos time.Duratio
 		}
 	}
 	e.stalled = stall >= stallMinimum && dp < time.Second
+}
+
+// A first picture followed by silence is not a stall. Require playing reports
+// spanning the minimum duration while the initial playhead stays still.
+func (e *experienceState) observeStartupStill(now time.Time, pos time.Duration, state string) {
+	if e.startupAdvanced || e.startupStalled {
+		return
+	}
+	if state != "playing" {
+		e.startupStillSince = time.Time{}
+		return
+	}
+	if e.startupLastReport.IsZero() {
+		e.startupPosition = pos
+	}
+	if delta := pos - e.startupPosition; delta >= startupPositionAdvance || delta <= -startupPositionAdvance {
+		e.startupAdvanced = true
+		return
+	}
+	if gap := now.Sub(e.startupLastReport); e.startupStillSince.IsZero() || gap < 0 || gap > stallMaxInterval {
+		e.startupStillSince = now
+	}
+	e.startupLastReport = now
+	e.startupStalled = now.Sub(e.startupStillSince) >= stallMinimum
 }
 
 // observeJellyfinStart accepts the player's start event once its source has
@@ -180,7 +214,7 @@ func (e *experienceState) snapshot(now time.Time) *core.PlayExperience {
 	if e.requestedAt.IsZero() && !e.reported {
 		return nil
 	}
-	out := &core.PlayExperience{Requested: true, StartTime: -1, RequestedAt: e.requestedAt, StartFailure: e.failure, BufferEvents: e.events, Buffering: e.buffered}
+	out := &core.PlayExperience{Requested: true, StartTime: -1, RequestedAt: e.requestedAt, StartFailure: e.failure, StartupStalled: e.startupStalled, BufferEvents: e.events, Buffering: e.buffered}
 	if !e.pictureAt.IsZero() && e.failure == "" {
 		out.Pictured, out.PicturedAt, out.StartPaused = true, e.pictureAt, e.startPaused
 		if !e.requestedAt.IsZero() {

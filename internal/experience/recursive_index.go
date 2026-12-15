@@ -67,6 +67,13 @@ func (s *Service) indexedChildPage(ctx context.Context, v *core.User, library *L
 			types = []core.MediaType{core.TypeShow, core.TypeSeason, core.TypeEpisode}
 		}
 	}
+	if library.Type == core.TypeShow && containsMediaType(types, core.TypeMovie) {
+		// A Movie+Episode query in a TV view has one matching type. Send
+		// its offset to the catalogue instead of reading an episode prefix.
+		types = slices.DeleteFunc(slices.Clone(types), func(typ core.MediaType) bool {
+			return typ == core.TypeMovie
+		})
+	}
 	// Each type needs at most the requested window, never a library-size slice.
 	window := max(q.Offset, 0) + q.Limit
 	single := len(types) == 1

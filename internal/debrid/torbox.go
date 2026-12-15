@@ -599,6 +599,7 @@ func (p *torBox) Acquire(ctx context.Context, req AcquireRequest) (*Acquired, er
 			}
 		} else {
 			if err != nil {
+				keepAddRejected(ctx, err)
 				att.fail(err)
 				return nil, err
 			}

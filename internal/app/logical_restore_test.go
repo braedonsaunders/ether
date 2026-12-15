@@ -63,6 +63,7 @@ func TestLogicalRestoreMatchesRowByRowWrites(t *testing.T) {
 			dst := store.OpenTest(t)
 			before := policyEpoch(t, dst)
 			beforeChannel := channelEpoch(t, dst)
+			beforeVault := vaultSearchGen(t, dst)
 			if _, err := dst.ExecContext(ctx, `UPDATE plugin_catalogue_revision SET revision=42 WHERE id=1`); err != nil {
 				t.Fatal(err)
 			}
@@ -79,7 +80,7 @@ func TestLogicalRestoreMatchesRowByRowWrites(t *testing.T) {
 				if table == "catalog_facet_ids" || table == "catalog_facet_id_queue" {
 					continue
 				}
-				if table != "viewer_policy_epoch" && table != "livetv_channel_epoch" && got[table] != rows {
+				if table != "viewer_policy_epoch" && table != "livetv_channel_epoch" && table != "vault_search_gen" && got[table] != rows {
 					t.Errorf("%s:\n got %q\nwant %q", table, got[table], rows)
 				}
 			}
@@ -91,6 +92,9 @@ func TestLogicalRestoreMatchesRowByRowWrites(t *testing.T) {
 			}
 			if after := channelEpoch(t, dst); after <= beforeChannel || after <= channelEpoch(t, src) {
 				t.Errorf("channel epoch %d after restore; target was %d, source %d", after, beforeChannel, channelEpoch(t, src))
+			}
+			if after := vaultSearchGen(t, dst); after <= beforeVault {
+				t.Errorf("vault search gen %d after restore; target was %d", after, beforeVault)
 			}
 			if revision := got["plugin_catalogue_revision"]; revision == "" || revision == "1|42" || revision == want["plugin_catalogue_revision"] {
 				t.Errorf("restore did not publish a fresh plugin catalogue revision: %q", revision)
@@ -256,6 +260,15 @@ func channelEpoch(t *testing.T, db *sql.DB) int64 {
 	t.Helper()
 	var g int64
 	if err := db.QueryRow(`SELECT generation FROM livetv_channel_epoch WHERE id=1`).Scan(&g); err != nil {
+		t.Fatal(err)
+	}
+	return g
+}
+
+func vaultSearchGen(t *testing.T, db *sql.DB) int64 {
+	t.Helper()
+	var g int64
+	if err := db.QueryRow(`SELECT gen FROM vault_search_gen WHERE id=1`).Scan(&g); err != nil {
 		t.Fatal(err)
 	}
 	return g

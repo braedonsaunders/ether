@@ -50,8 +50,12 @@ func (h *Handler) ownerAccess(r *http.Request, token string) (bool, int64) {
 	if core.IsGrantCredential(token) {
 		return false, 0
 	}
-	if h.deps.ResolveOwnerToken != nil {
-		u, err := h.deps.ResolveOwnerToken(r.Context(), token)
+	resolve := h.deps.ResolveOwnerToken
+	if r.Method == http.MethodGet && r.URL.Path == "/api/stats/history" && h.deps.ResolveHistoryOwnerToken != nil {
+		resolve = h.deps.ResolveHistoryOwnerToken
+	}
+	if resolve != nil {
+		u, err := resolve(r.Context(), token)
 		if err != nil || u == nil {
 			return false, 0
 		}

@@ -1088,6 +1088,15 @@ func (c *Catalog) hydratePersonCredits(ctx context.Context, client TMDB, pc pers
 			}
 		}
 	}
+	if err := c.storePersonCredits(ctx, personID, personName, personThumb, personIMDB, credits); err != nil {
+		c.log.Warn("catalog: store person credits", "person", personID, "err", err)
+		return
+	}
+	stampHydrated()
+}
+
+func (c *Catalog) storePersonCredits(ctx context.Context, personID int64, personName, personThumb, personIMDB string, credits *tmdb.PersonCombinedCredits) error {
+	now := c.now()
 	type creditLink struct {
 		key  core.RatingKey
 		role string
@@ -1137,42 +1146,37 @@ func (c *Catalog) hydratePersonCredits(ctx context.Context, client TMDB, pc pers
 		}
 	}
 	if len(summaries) > 0 {
-		_ = c.upsertMany(ctx, summaries, upsertOpts{browsable: true})
-	}
-	if len(links) == 0 && personIMDB == "" {
-		// Hydration succeeded but there was nothing to persist.
-		stampHydrated()
-	}
-	if len(links) > 0 || personIMDB != "" {
-		tx, err := c.db.BeginTx(ctx, nil)
-		if err != nil {
-			c.log.Warn("catalog: begin person credits", "person", personID, "err", err)
-		} else {
-			defer tx.Rollback() // after Commit this returns ErrTxDone, ignorable
-			var insertErr error
-			if personIMDB != "" {
-				_, insertErr = tx.ExecContext(ctx, `INSERT INTO catalog_people(person_tmdb,imdb) VALUES(?,?) ON CONFLICT(person_tmdb) DO UPDATE SET imdb=excluded.imdb`, personID, personIMDB)
-			}
-			for _, l := range links {
-				if insertErr != nil {
-					break
-				}
-				if _, err := tx.ExecContext(ctx, `INSERT INTO catalog_credits(key,person_tmdb,name,role,kind,ord,thumb) VALUES(?,?,?,?,?,?,?) ON CONFLICT DO NOTHING`,
-					int64(l.key), personID, personName, l.role, l.kind, l.ord, personThumb); err != nil {
-					insertErr = err
-					break
-				}
-			}
-			if insertErr != nil {
-				c.log.Warn("catalog: insert person credits", "person", personID, "err", insertErr)
-			} else if err := tx.Commit(); err != nil {
-				c.log.Warn("catalog: commit person credits", "person", personID, "err", err)
-			} else {
-				c.writeGen.Add(1)
-				stampHydrated()
-			}
+		if err := c.upsertMany(ctx, summaries, upsertOpts{browsable: true}); err != nil {
+			return err
 		}
 	}
+	if len(links) == 0 && personIMDB == "" {
+		return nil
+	}
+	tx, err := c.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if personIMDB != "" {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO catalog_people(person_tmdb,imdb) VALUES(?,?) ON CONFLICT(person_tmdb) DO UPDATE SET imdb=excluded.imdb`, personID, personIMDB); err != nil {
+			return err
+		}
+	}
+	for part := range store.Chunks(links, 100) {
+		args := make([]any, 0, 7*len(part))
+		for _, l := range part {
+			args = append(args, int64(l.key), personID, personName, l.role, l.kind, l.ord, personThumb)
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO catalog_credits(key,person_tmdb,name,role,kind,ord,thumb) VALUES `+valueRows(len(part), 7)+` ON CONFLICT DO NOTHING`, args...); err != nil {
+			return err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	c.writeGen.Add(1)
+	return nil
 }
 
 func validPersonIMDB(id string) bool {

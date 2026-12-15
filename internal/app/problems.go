@@ -89,10 +89,33 @@ func (a *App) wireProblems() {
 	// ping that gets through.
 	a.problemsRT.heartbeatFailing.Store(true)
 	svc.Start()
+	a.background.Start(func(ctx context.Context) { a.reportCacheStartupIssue(ctx, svc) })
 	a.background.Start(func(ctx context.Context) { a.checkDatabaseFolder(ctx, svc) })
 	a.closers = append(a.closers, svc.Close)
 	if a.playback != nil {
 		a.closers = append(a.closers, a.playback.Subscribe(a.observeProblemStart))
+	}
+}
+
+// reportCacheStartupIssue keeps one problem open until the configured folder
+// opens successfully on a later start.
+func (a *App) reportCacheStartupIssue(ctx context.Context, svc *problems.Service) {
+	id := "cache-folder-" + a.cacheNodeID()
+	if issue := a.cacheStartupIssue; issue != nil {
+		svc.Report(ctx, problems.Occurrence{
+			Type:    problems.TypeCacheFolder,
+			Subject: problems.Subject{Kind: "cache", ID: id, Name: issue.dir},
+			Text:    issue.reason.Error(),
+			Facts: map[string]string{
+				"reason":      issue.reason.Error(),
+				"passThrough": strconv.FormatBool(!a.cache.HasDiskBackend()),
+			},
+		})
+		if a.cache.NASDiskUsage() != nil && a.cache.RecoverNAS(ctx) == nil {
+			svc.Recover(ctx, problems.TypeCacheFolder, id, "Ether opened the configured cache folder")
+		}
+	} else {
+		svc.Recover(ctx, problems.TypeCacheFolder, id, "Ether opened the configured cache folder")
 	}
 }
 

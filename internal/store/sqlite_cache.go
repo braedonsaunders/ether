@@ -3,6 +3,7 @@ package store
 import (
 	"os"
 	"strconv"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/hoststat"
 )
@@ -19,9 +20,10 @@ import (
 // database file and let a large library's indexes be read through the map
 // instead of copying cold pages through the page cache.
 const (
-	// sqliteIdleConns is the warm pool the per-connection cache budget is
-	// divided across (openSQLite's SetMaxIdleConns).
-	sqliteIdleConns = 8
+	// The read/write pool keeps as many connections idle as it can open.
+	// database/sql retires quiet connections in its idle cleaner.
+	sqliteIdleConns    = 16
+	sqliteConnIdleTime = 5 * time.Minute
 	// sqliteCacheBudgetFloor and Cap bound the server-wide page-cache
 	// budget. The floor keeps a tiny or unsized host usable; the cap
 	// leaves the rest of RAM to the heap and the OS page cache behind

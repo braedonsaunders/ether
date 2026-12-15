@@ -7,7 +7,8 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
-// Backfill pacing keeps scheduled work within the free provider quotas.
+// Bound each maintenance run so other tasks get a turn. Provider responses
+// control daily limits and backoff separately.
 const (
 	backfillEvery = 10 * time.Minute
 	backfillBatch = 4
@@ -19,11 +20,13 @@ type queueRetry struct {
 	until  time.Time
 }
 
+type maintenanceLookup struct{}
+
 // RefreshMissing refreshes one batch within the caller's maintenance context.
 // A failed title remains next in line for the next tick.
 func (s *Service) RefreshMissing(ctx context.Context) error {
 	return s.backfill(ctx, func(t core.Title) (bool, error) {
-		_, err := s.Refresh(ctx, &t)
+		_, err := s.Refresh(context.WithValue(ctx, maintenanceLookup{}, true), &t)
 		return err == nil, err
 	})
 }

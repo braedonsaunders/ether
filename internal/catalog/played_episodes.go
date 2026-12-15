@@ -64,12 +64,7 @@ func (c *Catalog) CountPlayedEpisodes(ctx context.Context, show core.Filter, use
 	}
 	var total int
 	a := append([]any{userID}, args...)
-	conn, err := store.ReadConn(ctx, c.metadataReader(ctx))
-	if err != nil {
-		return 0, err
-	}
-	defer conn.Close()
-	err = conn.QueryRowContext(ctx, `SELECT COUNT(*)`+c.playedEpisodesFrom()+where, a...).Scan(&total)
+	err = store.ScanRead(ctx, c.metadataReader(ctx), `SELECT COUNT(*)`+c.playedEpisodesFrom()+where, a, &total)
 	return total, err
 }
 

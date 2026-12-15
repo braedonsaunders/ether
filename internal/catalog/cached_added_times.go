@@ -10,6 +10,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/reqmemo"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // airAddedSQL is the owner date-added timestamp. Movies and episodes use
@@ -116,7 +117,7 @@ func readAirAddedTimes(ctx context.Context, db *sql.DB, projection string, keys 
 func queryAirAddedTimes(ctx context.Context, db *sql.DB, projection string, keys []core.RatingKey, now time.Time) (map[core.RatingKey]time.Time, error) {
 	result := make(map[core.RatingKey]time.Time)
 	filter, args := ratingKeyMembership(db, "t.key", false, keys)
-	rows, err := db.QueryContext(ctx, `SELECT t.key,`+projection+` FROM catalog_titles t WHERE `+filter, append(airAddedArgs(now), args...)...)
+	rows, err := store.QueryRead(ctx, db, `SELECT t.key,`+projection+` FROM catalog_titles t WHERE `+filter, append(airAddedArgs(now), args...)...)
 	if err != nil {
 		return nil, err
 	}

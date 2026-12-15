@@ -52,6 +52,7 @@ type Request struct {
 	// so listing rows skip building it.
 	excludeMedia               bool
 	hideUnwatchedEpisodeCounts bool
+	wideCardOverlays           bool
 	RemoteIP                   netip.Addr
 	Remote                     bool // not on a private/loopback network
 	Secure                     bool // TLS directly or https via a trusted proxy

@@ -52,6 +52,14 @@ func (a *App) buildAdmin() http.Handler {
 	a.wireIdentityQuickConnect(quick)
 	a.wireIdentityInvite(invites)
 	deps := admin.Deps{
+		DiskUsage: func(path string) (int64, int64, error) {
+			if a.cache != nil && path == a.cache.Directory() {
+				if usage := a.cache.NASDiskUsage(); usage != nil {
+					return usage()
+				}
+			}
+			return admin.DiskUsage(path)
+		},
 		SignInPlugins:    a.signInPluginChoices,
 		SQLiteHealth:     a.sqliteHealth,
 		ReadyCheck:       a.readyCheck,
@@ -135,8 +143,9 @@ func (a *App) buildAdmin() http.Handler {
 			}
 			return a.users.Authenticate(ctx, token)
 		},
-		Sessions:          a.users,
-		TestProviderSpeed: a.testProviderSpeed,
+		ResolveHistoryOwnerToken: a.users.ReadOwner,
+		Sessions:                 a.users,
+		TestProviderSpeed:        a.testProviderSpeed,
 		TestUsenet: func(ctx context.Context, p config.UsenetProvider) error {
 			if a.fetcher != nil {
 				return a.fetcher.TestProvider(ctx, p)
@@ -525,7 +534,7 @@ func (a *App) buildAdmin() http.Handler {
 	a.startCatalogStatus()
 	// A preview can wait for a fresh personalization model. Reserve the
 	// client catalogue slots for interactive pages even while previews run.
-	console := catalogueDeadline("console", sourceOwnerContext(h), semaphore.NewWeighted(1))
+	console := catalogueDeadline("console", sourceOwnerContext(h), semaphore.NewWeighted(1), nil, nil, nil)
 	if a.proxyAuth != nil {
 		return console
 	}

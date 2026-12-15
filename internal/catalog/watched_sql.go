@@ -184,7 +184,7 @@ func (c *Catalog) WatchedTitles(ctx context.Context, userID int64, keys []core.R
 		args := make([]any, 0, len(baseArgs)+len(keys))
 		args = append(args, baseArgs...)
 		args = append(args, keys...)
-		rows, err := c.db.QueryContext(ctx, `SELECT ws.key FROM (`+baseSQL+`) ws WHERE ws.key IN (`+ph+`)`, args...)
+		rows, err := store.QueryRead(ctx, c.metadataReader(ctx), `SELECT ws.key FROM (`+baseSQL+`) ws WHERE ws.key IN (`+ph+`)`, args...)
 		if err != nil {
 			return err
 		}

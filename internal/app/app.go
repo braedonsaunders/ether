@@ -187,11 +187,16 @@ type Options struct {
 
 // App is a running Ether server.
 type App struct {
-	catalogueAdmission *semaphore.Weighted
+	catalogueAdmission  *semaphore.Weighted
+	sqliteReadGate      *store.CatalogueReadGate
+	sqliteBulkAdmission *semaphore.Weighted
+	sqliteBulkRender    *semaphore.Weighted
 
 	badReleaseWake   chan struct{}
 	badReleaseBus    *clusterbus.Invalidator
-	background       appWork
+	background       appWork // finite work observed by quiesce
+	workers          appWork // server lifetime work, joined at Close
+	mediaScan        mediaScanQueue
 	proxyAuth        *admin.ProxyAuth
 	adminRoutes      *admin.Handler
 	deployment       *deploymentRuntime
@@ -313,6 +318,7 @@ type App struct {
 	memoryCache         *ramcache.Cache
 	mediaFiles          *blobcache.Cache
 	cacheConfig         atomic.Pointer[config.Cache]
+	cacheStartupIssue   *cacheStartupIssue
 	engine              *stream.Engine
 	vault               vault.Store
 	providerSpeedRuns   sync.Map
@@ -618,15 +624,9 @@ func New(ctx context.Context, opts Options) (_ *App, err error) {
 	if err := a.validateRuntimeSettings(cfg.Server, dbCfg); err != nil {
 		return nil, startFail(startup.FailConfig, fmt.Errorf("node settings: %w", err))
 	}
-	dirs := []string{cfg.Transcode.TempDir}
-	if cfg.Cache.Storage != "shared" {
-		dirs = append(dirs, cfg.Cache.Dir)
-	}
-	for _, dir := range dirs {
-		if dir != "" {
-			if err := os.MkdirAll(dir, 0o755); err != nil {
-				return nil, err
-			}
+	if dir := cfg.Transcode.TempDir; dir != "" {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return nil, err
 		}
 	}
 	a.tracker.SetDatabase(trackedDatabase(dbCfg))
@@ -924,7 +924,13 @@ func (a *App) build(ctx context.Context, cfg config.Config) error {
 			a.safety.SetOwnerTags(a.catalog)
 			return a.rebuildPolicyInputs(ctx)
 		}, a.buildIdentity, a.buildSessionEvents, a.buildPersonalization,
-		a.buildSources, a.buildPlayback, a.buildClusterPlayback, a.buildPrefetch, a.buildIntegrations,
+		func(ctx context.Context, effective config.Config) error {
+			if err := a.buildSources(ctx, effective); err != nil {
+				return err
+			}
+			cfg.Cache = a.runningCacheConfig()
+			return nil
+		}, a.buildPlayback, a.buildClusterPlayback, a.buildPrefetch, a.buildIntegrations,
 	} {
 		phaseStart := time.Now()
 		if err := build(ctx, cfg); err != nil {
@@ -1027,7 +1033,7 @@ func (a *App) Config() *config.Store { return a.cfg }
 
 // Run serves until ctx is cancelled.
 func (a *App) Run(ctx context.Context) error {
-	ctx, done, admitted := a.background.Enter(ctx)
+	ctx, done, admitted := a.workers.Enter(ctx)
 	if !admitted {
 		return context.Canceled
 	}
@@ -1196,6 +1202,7 @@ func (a *App) Run(ctx context.Context) error {
 	// Every node that serves search keeps its own long-tail index.
 	background.start(func() { a.catalog.RunTail(ctx) })
 	background.start(func() { a.catalog.RunPostgresSearchIndexes(ctx) })
+	background.start(func() { vault.RunPostgresSearchIndexes(ctx, a.db, a.log) })
 	if parityRunCatalogueWorkers() {
 		background.start(func() { a.cluster.RunAsLeader(ctx, "catalogue sync", a.catalog.RunFeatureWorkers) })
 	}
@@ -1477,7 +1484,14 @@ func (a *App) housekeeping(ctx context.Context) {
 // Close releases every component in reverse order of construction.
 func (a *App) Close() {
 	a.closeOnce.Do(func() {
-		a.background.Close()
+		backgroundIdle := a.background.Stop()
+		workersIdle := a.workers.Stop()
+		if backgroundIdle != nil {
+			<-backgroundIdle
+		}
+		if workersIdle != nil {
+			<-workersIdle
+		}
 		if a.streamRT != nil {
 			a.streamRT.closeDashboard()
 		}

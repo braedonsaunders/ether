@@ -63,6 +63,8 @@ export interface RowLook {
   episodeCount?: boolean | null;
   skipRepeats?: boolean;
   bannerSource?: "visible-rows" | "first-row";
+  /** Use the bare backdrop without logo/title overlay on wide cards (`json:"cleanBackdrop,omitempty"`). */
+  cleanBackdrop?: boolean;
 }
 export interface DateRange {
   from: string;

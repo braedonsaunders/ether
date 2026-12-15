@@ -22,6 +22,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
 	"github.com/braedonsaunders/ether/internal/identity"
 	"github.com/braedonsaunders/ether/internal/plextv"
+	"github.com/braedonsaunders/ether/internal/sessions"
 	"github.com/braedonsaunders/ether/internal/transcode"
 	"github.com/coder/websocket"
 )
@@ -796,12 +797,15 @@ func TestMixedProtocolOperability(t *testing.T) {
 	})
 
 	t.Run("vela-restart-activity", func(t *testing.T) {
+		// Restart activity is inspected after delivery. Join the source
+		// preparation flight before opening the Vela session.
+		planCtx := sessions.WithPreparationCompletion(core.WithPlaybackDelivery(ctx))
 		for _, format := range []frontend.StreamFormat{frontend.StreamDirect, frontend.StreamHLS} {
 			device := core.Device{ID: "vela-" + string(format), Product: "Vela"}
 			access := frontend.SessionAccess{Viewer: owner, Device: device, Protocol: "vela"}
 			broker := a.frontends.broker
 			opts := core.DecideOptions{DirectPlay: format == frontend.StreamDirect}
-			plan, err := broker.Plan(core.WithPlaybackDelivery(ctx), frontend.PlanRequest{
+			plan, err := broker.Plan(planCtx, frontend.PlanRequest{
 				Viewer: owner, Device: device, Protocol: "vela", Item: title.Key,
 				Caps: core.ClientCaps{Product: device.Product}, Intent: frontend.PlayIntent{Options: opts},
 			})

@@ -196,15 +196,25 @@ func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id s
 		}
 		return path + "live/index.m3u8", nil
 	}
-	// Android clients can request the legacy static URL even when playback
-	// planning found that the original needs video conversion. Return a
-	// progressive stream in that case, using the same delivery checks.
+	// A MediaBrowser size limit may require progressive conversion on a file
+	// URL. Android clients also use the legacy static URL for other conversions.
+	mediaBrowser := s.public.Protocol == "jellyfin" || s.public.Protocol == "emby"
+	hardSizeLimit := mediaBrowser && (s.opts.AllowStreamSizeLimit || !req.StreamSizeHint)
 	encodeStaticVideo := false
-	if req.Format == frontend.StreamDirect && androidMediaBrowser(s.caps) {
+	if req.Format == frontend.StreamDirect {
 		if ps, ok := b.deps.Playback.Session(s.playID); ok && ps != nil {
-			encodeStaticVideo = s.decision.EncodesVideo(ps.Info)
-			if encodeStaticVideo || s.decision.StripDolbyVision || (s.decision.Kind != core.DecisionDirectPlay && !s.decision.AudioCopy && mediaBrowserFallbackTarget(s.caps, ps.Info, "http")) {
+			v := ps.Info.Video()
+			width := caps.TighterVideoSize(s.opts.MaxWidth, req.StreamMaxWidth)
+			height := caps.TighterVideoSize(s.opts.MaxHeight, req.StreamMaxHeight)
+			if hardSizeLimit && v != nil &&
+				(width > 0 && v.Width > width || height > 0 && v.Height > height) {
 				req.Format = frontend.StreamHTTP
+				encodeStaticVideo = true
+			} else if androidMediaBrowser(s.caps) {
+				encodeStaticVideo = s.decision.EncodesVideo(ps.Info)
+				if encodeStaticVideo || s.decision.StripDolbyVision || (s.decision.Kind != core.DecisionDirectPlay && !s.decision.AudioCopy && mediaBrowserFallbackTarget(s.caps, ps.Info, "http")) {
+					req.Format = frontend.StreamHTTP
+				}
 			}
 		}
 	}
@@ -277,18 +287,27 @@ func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id s
 		req.AdaptiveMaxBitrate = s.adaptiveMaxBitrate
 	}
 	qualityChanged := req.MaxHeight != nil && *req.MaxHeight >= 0 && (req.Format == frontend.StreamHLS || req.Format == frontend.StreamDASH)
-	streamWidth, streamHeight := s.opts.MaxWidth, s.opts.MaxHeight
-	if s.opts.AllowStreamSizeLimit && req.Format == frontend.StreamHLS && !qualityChanged {
-		streamWidth = caps.TighterVideoSize(streamWidth, req.StreamMaxWidth)
-		streamHeight = caps.TighterVideoSize(streamHeight, req.StreamMaxHeight)
+	streamOptions := s.opts
+	if mediaBrowser && (req.Format == frontend.StreamHLS || req.Format == frontend.StreamHTTP) && !qualityChanged {
+		if hardSizeLimit {
+			streamOptions.MaxWidth = caps.TighterVideoSize(streamOptions.MaxWidth, req.StreamMaxWidth)
+			streamOptions.MaxHeight = caps.TighterVideoSize(streamOptions.MaxHeight, req.StreamMaxHeight)
+		} else {
+			streamOptions.EncodeMaxWidth = caps.TighterVideoSize(streamOptions.EncodeMaxWidth, req.StreamMaxWidth)
+			streamOptions.EncodeMaxHeight = caps.TighterVideoSize(streamOptions.EncodeMaxHeight, req.StreamMaxHeight)
+		}
 	}
-	sizeChanged := streamWidth != s.opts.MaxWidth || streamHeight != s.opts.MaxHeight
+	sizeChanged := streamOptions.MaxWidth != s.opts.MaxWidth || streamOptions.MaxHeight != s.opts.MaxHeight ||
+		streamOptions.EncodeMaxWidth != s.opts.EncodeMaxWidth || streamOptions.EncodeMaxHeight != s.opts.EncodeMaxHeight
 	tracksChanged := req.AudioStream != nil || req.SubtitleStream != nil || qualityChanged || sizeChanged
 	reencode := req.ReencodeVideo && (s.opts.DirectStream || s.decision.VideoCopy)
 	recovering := false
 	if !req.PrepareOnly && (req.StartupRetry || req.ReencodeVideo || (s.format != "" && req.Format != s.format)) {
 		if req.StartupRetry {
-			b.noteStartupVideoFailure(ctx, s, true)
+			if s.public.Protocol == "vela" {
+				b.notePlayerStartupVideoFailure(ctx, s, true)
+			}
+			b.noteStartupVideoFailure(ctx, s)
 		}
 		if ps, ok := b.deps.Playback.Session(s.playID); ok && ps != nil {
 			d := s.decision
@@ -367,8 +386,8 @@ func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id s
 	if tracksChanged || reencode || explicitAdaptiveCap || req.RestoreVideoCopy || dec.Reason == "original_runtime" || ((req.Format == frontend.StreamHLS || req.Format == frontend.StreamHTTP) && dec.Kind == core.DecisionDirectPlay) {
 		options := s.opts
 		if sizeChanged {
-			options.MaxWidth = caps.TighterVideoSize(options.MaxWidth, streamWidth)
-			options.MaxHeight = caps.TighterVideoSize(options.MaxHeight, streamHeight)
+			options.MaxWidth, options.MaxHeight = streamOptions.MaxWidth, streamOptions.MaxHeight
+			options.EncodeMaxWidth, options.EncodeMaxHeight = streamOptions.EncodeMaxWidth, streamOptions.EncodeMaxHeight
 		}
 		if reencode {
 			// No copy: the client refused the copied video. Later restarts
@@ -1501,18 +1520,34 @@ func (b *Broker) serveMediaAt(protocol frontend.Protocol, access *frontend.Sessi
 		w.WriteHeader(http.StatusConflict)
 		return
 	}
-	// An opted-in client can add a tighter cap to its first playlist read.
-	// Replan only after the existing grant and playback policy checks.
-	if r.Method == http.MethodGet && s.opts.AllowStreamSizeLimit && s.format == frontend.StreamHLS &&
-		(len(tail) == 1 && tail[0] == "master.m3u8" || len(tail) == 2 && tail[0] == "base" && tail[1] == "index.m3u8") {
-		width, height := caps.VideoSizeLimits(r.URL.Query())
-		if caps.TighterVideoSize(s.opts.MaxWidth, width) != s.opts.MaxWidth ||
-			caps.TighterVideoSize(s.opts.MaxHeight, height) != s.opts.MaxHeight {
+	// Replan a tighter client ceiling only after grant and playback policy checks.
+	hlsEntry := s.format == frontend.StreamHLS &&
+		(len(tail) == 1 && tail[0] == "master.m3u8" || len(tail) == 2 && tail[0] == "base" && tail[1] == "index.m3u8")
+	httpEntry := s.format == frontend.StreamHTTP && len(tail) == 1 &&
+		(tail[0] == "stream" || strings.HasPrefix(tail[0], "stream."))
+	fileEntry := s.format == frontend.StreamDirect && len(tail) == 1 && tail[0] == "file"
+	mediaBrowser := !s.live && (s.public.Protocol == "jellyfin" || s.public.Protocol == "emby")
+	if r.Method == http.MethodGet && mediaBrowser && (hlsEntry || httpEntry || fileEntry) {
+		query := r.URL.Query()
+		width, height := caps.VideoSizeLimits(query)
+		streamingBitrate, videoBitrate := caps.VideoBitrateLimits(query)
+		if b.deps.Logger != nil && (width > 0 || height > 0 || streamingBitrate > 0 || videoBitrate > 0) {
+			b.deps.Logger.Info("playback capability selection", "session", s.public.ID, "protocol", s.public.Protocol,
+				"format", s.format, "receivedMaxWidth", width, "receivedMaxHeight", height,
+				"receivedMaxStreamingBitrateBps", streamingBitrate, "receivedVideoBitrateBps", videoBitrate,
+				"maxHeight", s.caps.MaxHeight, "maxBitrateKbps", s.caps.MaxBitrateKbps)
+		}
+		sizeHint := !caps.ExplicitVideoSizeLimit(query, hlsEntry) && !s.opts.AllowStreamSizeLimit
+		maxWidth, maxHeight := s.opts.MaxWidth, s.opts.MaxHeight
+		if sizeHint {
+			maxWidth, maxHeight = s.opts.EncodeMaxWidth, s.opts.EncodeMaxHeight
+		}
+		if !fileEntry && (caps.TighterVideoSize(maxWidth, width) != maxWidth || caps.TighterVideoSize(maxHeight, height) != maxHeight) {
 			a := frontend.SessionAccess{Viewer: viewer, Device: s.public.Device, Protocol: s.public.Protocol}
 			_, err := b.StartStream(r.Context(), a, s.public.ID, frontend.StreamRequest{
-				Format: frontend.StreamHLS, Position: s.streamPosition, SegmentDuration: s.segmentDuration,
-				FullTimeline: true, AdaptiveHLS: s.adaptiveHLS, AdaptiveMaxBitrate: s.adaptiveMaxBitrate,
-				StreamMaxWidth: width, StreamMaxHeight: height,
+				Format: s.format, Position: s.streamPosition, SegmentDuration: s.segmentDuration,
+				FullTimeline: hlsEntry, AdaptiveHLS: s.adaptiveHLS, AdaptiveMaxBitrate: s.adaptiveMaxBitrate,
+				StreamMaxWidth: width, StreamMaxHeight: height, StreamSizeHint: sizeHint,
 			})
 			if err != nil {
 				http.Error(w, "Unavailable", http.StatusServiceUnavailable)
@@ -1927,8 +1962,10 @@ func (b *Broker) serveMaster(w http.ResponseWriter, r *http.Request, s *brokerSe
 		rungs = nil
 	}
 	outputRange := ""
+	encodedOutput := false
 	if len(rungs) > 0 {
 		outputRange = rungs[0].DynamicRange
+		encodedOutput = !rungs[0].VideoCopy
 		for _, rung := range rungs {
 			writeRungVariant(&body, rung, s.adaptiveHLS || fixed != "")
 		}
@@ -1941,6 +1978,7 @@ func (b *Broker) serveMaster(w http.ResponseWriter, r *http.Request, s *brokerSe
 		}
 		dec := entry.Decision
 		outputRange = transcode.OutputDynamicRange(ps.Info, dec)
+		encodedOutput = dec.EncodesVideo(ps.Info)
 		bw := ps.Info.BitrateKbps
 		if (!dec.VideoCopy || !dec.AudioCopy || ps.Info.Video() == nil) && dec.BitrateKbps > 0 {
 			bw = dec.BitrateKbps
@@ -1972,8 +2010,12 @@ func (b *Broker) serveMaster(w http.ResponseWriter, r *http.Request, s *brokerSe
 	// when the client declares support for that output.
 	hdr10Client := !s.caps.ExplicitNoHDR && (slices.Contains(s.caps.HDRFormats, "hdr10") ||
 		(len(s.caps.HDRFormats) == 0 && s.caps.HDR10))
+	// Vela reports the device's supported HDR modes. An Apple TV with
+	// Match Dynamic Range disabled can still be running in SDR.
+	v := ps.Info.Video()
+	profile7BaseEncode := encodedOutput && v != nil && core.EffectiveDolbyVisionProfile(v) == 7
 	if fs, ok := hs.(core.HLSSDRFallbackSession); ok && s.public.Protocol == "vela" && fixed == "" &&
-		!(outputRange == "hdr10" && hdr10Client) && body.String() != "#EXTM3U\n" {
+		(outputRange != "hdr10" || !hdr10Client || profile7BaseEncode) && body.String() != "#EXTM3U\n" {
 		if rung, ok := fs.SDRFallbackRung(); ok {
 			fallback := []core.HLSRung{rung}
 			if rawCap := r.URL.Query().Get("maxBitrate"); rawCap != "" {

@@ -10,6 +10,7 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"reflect"
 	"slices"
 	"sort"
 	"strconv"
@@ -236,6 +237,14 @@ type hubRender struct {
 	titles []frontend.Title
 	total  int
 	paint  func(context.Context) model.Hub
+	admit  func(context.Context) hubAdmission
+}
+
+type hubAdmission struct {
+	ctx    context.Context
+	vis    frontend.Visibility
+	titles []frontend.Title
+	apply  func([]frontend.Title)
 }
 
 func (s *Server) prepareHub(ctx context.Context, pr *Request, hs hubSpec, hc hubCtx, vis frontend.Visibility) hubRender {
@@ -412,7 +421,23 @@ func (s *Server) prepareHub(ctx context.Context, pr *Request, hs hubSpec, hc hub
 			page = details
 		}
 	}
-	return hubRender{titles: page, total: total, paint: func(ctx context.Context) model.Hub {
+	var admit func(context.Context) hubAdmission
+	if !opts.membershipChecked && !opts.availabilityInSQL && !frozen && !isWatchlist && !local {
+		admit = func(ctx context.Context) hubAdmission {
+			ctx = withStoredPolicy(ctx)
+			if shelfContainsAll(ctx, page) {
+				return hubAdmission{}
+			}
+			ctx = s.withSeriesRows(ctx, pr.User, page)
+			ctx, candidates, finish := s.prepareOpenableTitles(ctx, vis, pr.User, page)
+			return hubAdmission{ctx: ctx, vis: vis, titles: candidates, apply: func(available []frontend.Title) {
+				opts.listRender = opts.listRender || len(page) > 1
+				opts.membershipChecked = true
+				page = finish(available)
+			}}
+		}
+	}
+	return hubRender{titles: page, total: total, admit: admit, paint: func(ctx context.Context) model.Hub {
 		if local {
 			ctx = frontend.WithLibraryVisibilityScope(ctx, localScope)
 		}
@@ -564,12 +589,70 @@ func (s *Server) paintHubPages(ctx context.Context, pr *Request, pages []hubRend
 		// the rendered cards together, including any that request streams.
 		ctx = s.preloadPageStreams(ctx, pr, all, renderOpts{media: true, detailEpisodes: true})
 	}
+	s.admitHubPages(ctx, pr, pages)
 	out := make([]model.Hub, 0, len(pages))
 	for _, page := range pages {
 		out = append(out, page.paint(ctx))
 	}
 	s.finishSlotPage(ctx, pr, batch.slots)
 	return out
+}
+
+// admitHubPages shares live availability across pages whose painter uses
+// the request's scope. Scoped local pages and saved memberships have their
+// own policy and take the usual renderTitles path.
+func (s *Server) admitHubPages(ctx context.Context, pr *Request, pages []hubRender) {
+	var admissions []hubAdmission
+	var candidates []frontend.Title
+	seen := make(map[frontend.RatingKey]frontend.Title)
+	conflict := false
+	for _, page := range pages {
+		if page.admit == nil || len(page.titles) == 0 {
+			continue
+		}
+		admission := page.admit(ctx)
+		if admission.apply == nil {
+			continue
+		}
+		admissions = append(admissions, admission)
+		for _, title := range admission.titles {
+			if previous, ok := seen[title.Key]; ok {
+				if !reflect.DeepEqual(previous, title) {
+					conflict = true
+				}
+				continue
+			}
+			seen[title.Key] = title
+			candidates = append(candidates, title)
+		}
+	}
+	if conflict || len(admissions) < 2 {
+		for _, admission := range admissions {
+			available := admission.titles
+			if len(available) > 0 {
+				available = admission.vis.Available(admission.ctx, pr.User, available)
+			}
+			admission.apply(available)
+		}
+		return
+	}
+	allowed := make(map[frontend.RatingKey]bool, len(candidates))
+	if len(candidates) > 0 {
+		// The row's Visibility may select its section for playback. Available
+		// uses the shared request context, policy, filter and sessions.
+		for _, title := range admissions[0].vis.Available(withStoredPolicy(ctx), pr.User, candidates) {
+			allowed[title.Key] = true
+		}
+	}
+	for _, admission := range admissions {
+		var available []frontend.Title
+		for _, title := range admission.titles {
+			if allowed[title.Key] {
+				available = append(available, title)
+			}
+		}
+		admission.apply(available)
+	}
 }
 
 func (s *Server) renderHubs(ctx context.Context, pr *Request, hubs []frontend.Hub, hc hubCtx) []model.Hub {
@@ -2337,6 +2420,18 @@ func (s *Server) searchPeople(ctx context.Context, pr *Request, query string, se
 	}
 	titleSecs := s.sectionsForTitles(ctx, credited)
 	ctx = s.withRatingBatch(ctx, pr.User, credited)
+	eligible := make([]frontend.Title, 0, len(credited))
+	seenCredits := make(map[frontend.RatingKey]bool, len(credited))
+	for i := range credited {
+		t := &credited[i]
+		if seenCredits[t.Key] || t.Key.IsPluginKey() || !allowedSet[t.Type] ||
+			!searchVisible(t) || t.Adult || !t.IsReleased(now) {
+			continue
+		}
+		seenCredits[t.Key] = true
+		eligible = append(eligible, *t)
+	}
+	visibleCredits := s.visibleCreditTitles(ctx, vis, pr.User, eligible)
 	var actorTitles, directorTitles []reasonedTitle
 	for ci, cand := range walked {
 		titles, browsable, role := byPerson[ci].titles, byPerson[ci].browsable, byPerson[ci].role
@@ -2353,16 +2448,7 @@ func (s *Server) searchPeople(ctx context.Context, pr *Request, query string, se
 		idStr := strconv.FormatInt(cand.TMDB, 10)
 		for i := range titles {
 			t := titles[i]
-			if t.Key.IsPluginKey() || !allowedSet[t.Type] {
-				continue
-			}
-			if !searchVisible(&t) {
-				continue
-			}
-			if t.Adult || !t.IsReleased(now) {
-				continue
-			}
-			if !s.visibleTitleWith(ctx, vis, pr.User, &t) {
+			if !visibleCredits[t.Key] {
 				continue
 			}
 			sec, hasSec := titleSecs[t.Key]

@@ -78,6 +78,8 @@ func (p *PlaybackSessionFailedPayload) SetPlaybackFailureReason(err error, title
 			}
 			p.Reason = failure.Error()
 		}
+	case errors.Is(err, core.ErrLocalRootOffline), errors.As(err, &pin) && errors.Is(pin.Cause, core.ErrLocalRootOffline):
+		p.ReasonCode, p.Reason = "local_root_offline", core.LocalRootOfflineMessage
 	case errors.As(err, &pin):
 		p.ReasonCode, p.Reason = "pinned_release_failed", "pinned release couldn't play: "+logredact.Source(cmp.Or(pin.Reason, "the source could not be opened"))
 	case errors.As(err, &unreleased):

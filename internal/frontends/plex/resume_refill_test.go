@@ -150,9 +150,12 @@ func newEtheLab(t *testing.T, resumed bool, remembered string, n int) *etheLab {
 		}
 		// A clean local shutdown/reopen preserves the resume row and probe, not caches.
 		x.f.srv.Close()
-		x.mgr.Close()
+		closeErr := x.mgr.Close()
 		x.rs.Close()
 		x.db.Close()
+		if closeErr != nil {
+			t.Fatalf("close playback before restart: %v", closeErr)
+		}
 		x.db, err = store.Open(context.Background(), x.dir)
 		if err != nil {
 			t.Fatal(err)
@@ -167,7 +170,14 @@ func newEtheLab(t *testing.T, resumed bool, remembered string, n int) *etheLab {
 	}
 	x.idx.searches.Store(0)
 	x.idx.fetches.Store(0)
-	t.Cleanup(func() { x.f.srv.Close(); x.mgr.Close(); x.rs.Close(); x.db.Close() })
+	t.Cleanup(func() {
+		x.f.srv.Close()
+		if err := x.mgr.Close(); err != nil {
+			t.Errorf("close playback: %v", err)
+		}
+		x.rs.Close()
+		x.db.Close()
+	})
 	return x
 }
 func (x *etheLab) start(t *testing.T) {
@@ -456,8 +466,8 @@ func TestResumedDetailRefillFailureKeepsMedia(t *testing.T) {
 			if len(parts) != 1 || len(parts[0].(map[string]any)["Stream"].([]any)) != len(remembered.Streams) {
 				t.Fatal("unsuccessful search lost remembered tracks")
 			}
-			if x.idx.fetches.Load() != 0 {
-				t.Fatal("detail refill fetched a playback descriptor")
+			if x.idx.searches.Load() != 1 || x.idx.fetches.Load() != 0 {
+				t.Fatalf("detail refill searches=%d descriptor fetches=%d, want 1 and 0", x.idx.searches.Load(), x.idx.fetches.Load())
 			}
 		})
 	}

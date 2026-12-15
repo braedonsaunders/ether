@@ -83,5 +83,5 @@ func (s *Service) RememberedReleaseAllowed(ctx context.Context, t *core.Title, r
 }
 
 func episodeNamesakeConflict(rel core.Release, t *core.Title, req core.SearchRequest) bool {
-	return episodeRegionConflict(rel, t) && releaseparse.EpisodeSeriesYear(rel.Name, rel.Info.Year) == 0 && !releaseparse.EpisodeTitleEvidence(rel.Name, req.EpisodeTitle) && !releaseparse.EpisodeMatchesAirDate(rel.Info, req.Released)
+	return episodeRegionConflict(rel, t) && episodeSeriesYearFor(rel, t, req) == 0 && !releaseparse.EpisodeTitleEvidence(rel.Name, req.EpisodeTitle) && !releaseparse.EpisodeMatchesAirDate(rel.Info, req.Released)
 }

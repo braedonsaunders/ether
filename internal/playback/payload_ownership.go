@@ -64,7 +64,7 @@ type payloadStore struct {
 	reservations             map[*payloadAnchor]*payloadReservation // protected by mu
 	reservationRunning       bool
 	anchorScopes             map[payloadScope]int // protected by gate
-	recoveryRunning          bool
+	recoveryDone             chan struct{}
 	recoveryCancel           context.CancelFunc
 	gate                     chan struct{}
 	anchors                  map[string]*payloadAnchor
@@ -266,7 +266,28 @@ func openPayloadStore(ctx context.Context, db *sql.DB, dir string) (*payloadStor
 	return nil, errPayloadWitnessCapacity
 }
 
-func (p *payloadStore) close() {
+// drainBackground lets queued releases finish and joins any canceled recovery
+// before close decides whether the witness still protects a live owner.
+func (p *payloadStore) drainBackground(ctx context.Context) {
+	p.beginDrain()
+	p.mu.Lock()
+	if p.recoveryCancel != nil {
+		p.recoveryCancel()
+	}
+	recovery, releases := p.recoveryDone, p.releaseDone
+	p.mu.Unlock()
+	for _, done := range []chan struct{}{recovery, releases} {
+		if done != nil {
+			select {
+			case <-done:
+			case <-ctx.Done():
+				return
+			}
+		}
+	}
+}
+
+func (p *payloadStore) beginDrain() {
 	p.mu.Lock()
 	p.draining = true
 	parks := p.parks
@@ -278,6 +299,10 @@ func (p *payloadStore) close() {
 		}
 		p.releaseOrQueue(park.owner)
 	}
+}
+
+func (p *payloadStore) close() {
+	p.beginDrain()
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if !p.closing {
@@ -1004,11 +1029,12 @@ func (p *payloadStore) verifyProof(f *os.File, incarnation string) error {
 // or DB work, and shutdown cancellation never drops a witness mid-operation.
 func (p *payloadStore) scheduleRecovery() {
 	p.mu.Lock()
-	if p.closing || p.recoveryRunning || p.active >= 4096 {
+	if p.draining || p.closing || p.recoveryDone != nil || p.active >= 4096 {
 		p.mu.Unlock()
 		return
 	}
-	p.recoveryRunning = true
+	done := make(chan struct{})
+	p.recoveryDone = done
 	p.active++
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	p.recoveryCancel = cancel
@@ -1016,11 +1042,12 @@ func (p *payloadStore) scheduleRecovery() {
 	go func() {
 		defer func() {
 			cancel()
-			p.mu.Lock()
-			p.recoveryRunning = false
-			p.recoveryCancel = nil
-			p.mu.Unlock()
 			p.finish()
+			p.mu.Lock()
+			p.recoveryDone = nil
+			p.recoveryCancel = nil
+			close(done)
+			p.mu.Unlock()
 		}()
 		p.reconcileSlots(ctx)
 	}()

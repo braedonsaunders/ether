@@ -399,6 +399,7 @@ func adClaimAnswer(id string, added bool, baselineAt time.Time, failed []string)
 }
 
 func (p *allDebrid) Acquire(ctx context.Context, req AcquireRequest) (*Acquired, error) {
+	req.provider = p
 	return p.pace.acquireRemembered(ctx, req, p.opts.Now, p.acquire)
 }
 
@@ -435,6 +436,7 @@ func (p *allDebrid) acquire(ctx context.Context, req AcquireRequest) (_ *Acquire
 		}
 		att := req.claims.begin()
 		data, err := p.do(att.bind(ctx), add)
+		keepAddRejected(ctx, err)
 		if errors.Is(err, errDuplicateTorrent) {
 			id, ready, _, err = p.findHeld(ctx, req.InfoHash)
 			if err == nil && id == "" {

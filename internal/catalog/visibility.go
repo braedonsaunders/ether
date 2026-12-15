@@ -141,7 +141,7 @@ func (c *Catalog) loadStoredRatings(ctx context.Context, out []core.Title, idx m
 		for i, key := range part {
 			args[i] = key
 		}
-		rows, err := c.db.QueryContext(ctx, `SELECT key, content_rating, `+enfCol+`, certifications FROM catalog_titles WHERE key IN (`+placeholders(len(args))+`)`, args...)
+		rows, err := store.QueryRead(ctx, c.sqliteCatalogueReader(ctx), `SELECT key, content_rating, `+enfCol+`, certifications FROM catalog_titles WHERE key IN (`+placeholders(len(args))+`)`, args...)
 		if err != nil {
 			return err
 		}
@@ -249,7 +249,7 @@ func (c *Catalog) FilterVisibility(ctx context.Context, ts []core.Title) []core.
 	}
 	for chunk := range store.Chunks(ts, batch) {
 		values := strings.TrimSuffix(strings.Repeat("(CAST(? AS BIGINT)),", len(chunk)), ",")
-		rows, err := c.db.QueryContext(ctx, "WITH wanted(key) AS (VALUES "+values+") SELECT t.key,"+strings.Join(columns, ",")+
+		rows, err := store.QueryRead(ctx, c.sqliteCatalogueReader(ctx), "WITH wanted(key) AS (VALUES "+values+") SELECT t.key,"+strings.Join(columns, ",")+
 			" FROM wanted t", keyArgs(chunk)...)
 		if err != nil {
 			return nil

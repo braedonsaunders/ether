@@ -681,6 +681,7 @@ func rdUnconfirmedAnswer(err error) string {
 }
 
 func (p *realDebrid) Acquire(ctx context.Context, req AcquireRequest) (*Acquired, error) {
+	req.provider = p
 	return p.pace.acquireRemembered(ctx, req, p.opts.Now, p.acquire)
 }
 
@@ -760,6 +761,7 @@ func (p *realDebrid) acquire(ctx context.Context, req AcquireRequest) (_ *Acquir
 						evidence: map[string]string{"answer": answer}})
 				}
 			default:
+				keepAddRejected(ctx, err)
 				att.fail(err)
 				return nil, err
 			}

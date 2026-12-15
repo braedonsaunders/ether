@@ -268,17 +268,18 @@ type Engine struct {
 	rec     *recorder
 	loc     *time.Location
 
-	mu           sync.Mutex
-	closed       bool
-	coldDeadline time.Time // non-zero after the first cold-model wait starts
-	models       map[int64]*userModel
-	pageModels   map[int64]pageModel
-	users        map[int64]core.User
-	lastCtx      map[int64]core.HubContext
-	flights      map[int64]*flight
-	modelRetries map[int64]time.Time
-	debounce     map[int64]*time.Timer
-	version      uint64
+	mu             sync.Mutex
+	closed         bool
+	coldDeadline   time.Time // non-zero after the first cold-model wait starts
+	models         map[int64]*userModel
+	pageModels     map[int64]pageModel
+	users          map[int64]core.User
+	lastCtx        map[int64]core.HubContext
+	flights        map[int64]*flight
+	buildCallbacks int // post-build warmers running outside the model flight
+	modelRetries   map[int64]time.Time
+	debounce       map[int64]*time.Timer
+	version        uint64
 	// pages are the saved Recommendations pages (pages.go); saveMu
 	// serializes page writes.
 	pages         map[core.PageKey]core.RowPage
@@ -1297,7 +1298,13 @@ func userID(u *core.User) int64 {
 func (e *Engine) BackgroundBusy() int {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	return len(e.flights) + len(e.debounce)
+	busy := len(e.flights) + len(e.debounce) + e.buildCallbacks
+	for _, entry := range e.owner {
+		if entry.loading {
+			busy++
+		}
+	}
+	return busy
 }
 
 // FlushDebounced starts every debounced rebuild now instead of after its

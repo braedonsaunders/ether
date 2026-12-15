@@ -33,6 +33,7 @@ export function ToolbarPicker<T extends string>({
   searchPlaceholder = t("Search…"),
   searchable,
   className,
+  chevronClassName,
   menuClassName,
   footer,
   side,
@@ -52,6 +53,7 @@ export function ToolbarPicker<T extends string>({
   searchPlaceholder?: string;
   searchable?: boolean;
   className?: string;
+  chevronClassName?: string;
   menuClassName?: string;
   footer?: ReactNode | ((close: () => void) => ReactNode);
   /** Open the menu above the trigger, e.g. in a sidebar footer. */
@@ -173,7 +175,11 @@ export function ToolbarPicker<T extends string>({
               {iconOnly ? null : <span className="min-w-0 truncate">{current?.label}</span>}
             </>
           )}
-          <ChevronDown size={13} className="shrink-0 text-fg-subtle" aria-hidden />
+          <ChevronDown
+            size={13}
+            className={cn("shrink-0 text-fg-subtle", chevronClassName)}
+            aria-hidden
+          />
         </button>
       }
     >

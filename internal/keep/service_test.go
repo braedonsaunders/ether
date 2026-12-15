@@ -70,8 +70,11 @@ func TestWish(t *testing.T) {
 	if jobs := must(s.Jobs(ctx, k.ID)); len(jobs) != 1 || jobs[0].Revision != j.Revision {
 		t.Fatal(jobs)
 	}
-	if must(svc.Unkeep(ctx, two, k.ID)) || must(svc.Unkeep(ctx, two, k.ID)) {
-		t.Fatal("removed another reason")
+	// Unkeeping an absent reason twice must leave the other person's reason alone both times.
+	for range 2 {
+		if must(svc.Unkeep(ctx, two, k.ID)) {
+			t.Fatal("removed another reason")
+		}
 	}
 	if got := must(s.Reasons(ctx, k.ID)); !slices.Equal(got, []Reason{{"owner", "1"}}) {
 		t.Fatal(got)

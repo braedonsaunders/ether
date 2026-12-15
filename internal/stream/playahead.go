@@ -451,6 +451,7 @@ func (s *source) playTarget() (c *cursor, from, to int64, ok bool) {
 	}
 	minConsumed := min(int64(playMinConsumed), max(int64(playMinMedia.Seconds()*float64(s.playRate.Load())), 1))
 	now := time.Now()
+	cutoff, share := s.readAheadShare(now)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
@@ -465,7 +466,10 @@ func (s *source) playTarget() (c *cursor, from, to int64, ok bool) {
 		return nil, 0, 0, false
 	}
 	// The in-memory window right after the reader is the near read-ahead's.
-	from = max(c.playNext, c.next+c.window)
+	from = max(c.playNext, c.next)
+	if c.used.After(cutoff) {
+		from = max(from, c.next+min(c.window, share))
+	}
 	to = min(c.next+depth, s.plan.size)
 	return c, from, to, true
 }

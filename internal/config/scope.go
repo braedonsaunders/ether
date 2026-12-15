@@ -126,6 +126,9 @@ var mixedSections = map[string]map[string]Scope{
 		"keyFile":  Local,
 	},
 	"cache": {
+		"nasShare":                 Local,
+		"username":                 Local,
+		"password":                 Local,
 		"storage":                  Local,
 		"dir":                      Local,
 		"budgetBytes":              Local,

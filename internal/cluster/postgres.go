@@ -279,7 +279,6 @@ func (p *Postgres) Self() Node {
 // so other cluster members observe the rename promptly.
 func (p *Postgres) SetName(name string) {
 	p.mu.Lock()
-	p.local.Identity.Name = name
 	p.self.Name = name
 	p.mu.Unlock()
 	p.Beat()
@@ -520,7 +519,7 @@ func (p *Postgres) Start(ctx context.Context) error {
 		return err
 	}
 	p.mu.Lock()
-	name := p.local.Identity.Name
+	name := p.self.Name
 	p.mu.Unlock()
 	p.log.Info("cluster: joined", "name", name, "channel", ch)
 	return nil
@@ -735,7 +734,7 @@ func (p *Postgres) beatClaim(ctx context.Context, claim *nodeClaim) error {
 	p.mu.Lock()
 	addrs := slices.Clone(p.addrs)
 	started := p.self.StartedAt
-	name := p.local.Identity.Name
+	name := p.self.Name
 	p.mu.Unlock()
 	if addrs == nil || !p.local.serverEligible() {
 		addrs = []string{}

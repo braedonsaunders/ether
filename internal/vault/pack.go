@@ -31,14 +31,22 @@ type quotaCap struct {
 
 type library struct {
 	Options
-	cap         atomic.Pointer[quotaCap] // nil = no limit
-	quotaWarned atomic.Bool
-	mu          sync.Mutex // writer name and transaction ordering on standalone SQLite
-	writer      string
-	cacheMu     sync.Mutex
-	cache       []cached
-	holdsMu     sync.Mutex
-	holds       map[string]int
+	cap             atomic.Pointer[quotaCap] // nil = no limit
+	quotaWarned     atomic.Bool
+	mu              sync.Mutex // writer name and transaction ordering on standalone SQLite
+	writer          string
+	cacheMu         sync.Mutex
+	cache           []cached
+	holdsMu         sync.Mutex
+	holds           map[string]int
+	searchProbeMu   sync.Mutex
+	searchProbe     map[string]searchProbeEntry
+	searchProbeGen  atomic.Uint64
+	sourceCacheMu   sync.Mutex
+	sourceCache     map[sourceSortCacheKey]sourceSortCacheEntry
+	sourceCacheRows int
+	pgTrgmReady     atomic.Bool
+	pgTrgmCheckedAt atomic.Int64
 }
 
 func (v *library) publishEvent(eventType string, payload any, opts ...events.EnvelopeOption) {
@@ -86,6 +94,7 @@ var (
 	_ Membership    = (*library)(nil)
 	_ SearchCounter = (*library)(nil)
 	_ Lister        = (*library)(nil)
+	_ PageLister    = (*library)(nil)
 	_ Capper        = (*library)(nil)
 	_ TrackStore    = (*library)(nil)
 	_ AliasResolver = (*library)(nil)
@@ -305,6 +314,7 @@ func (v *library) DropCache() {
 	v.cacheMu.Lock()
 	v.cache = nil
 	v.cacheMu.Unlock()
+	v.invalidateSearchProbeCache()
 }
 func (v *library) InstallFrame(ctx context.Context, k Key, b []byte) error {
 	if len(b) > 64<<20 || !check(b) {

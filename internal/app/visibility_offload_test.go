@@ -129,6 +129,14 @@ func (f *fakeBrokerPlayback) Session(id string) (*core.PlaySession, bool) {
 	return ps, ok
 }
 
+func (f *fakeBrokerPlayback) Sessions() []*core.PlaySession {
+	out := make([]*core.PlaySession, 0, len(f.sessions))
+	for _, session := range f.sessions {
+		out = append(out, session)
+	}
+	return out
+}
+
 func TestClusterConsoleEnrichesNonPlexRemoteAssignments(t *testing.T) {
 	ctx := context.Background()
 	a, err := New(ctx, Options{
@@ -161,6 +169,10 @@ func TestClusterConsoleEnrichesNonPlexRemoteAssignments(t *testing.T) {
 	if err := json.Unmarshal(setup.Body.Bytes(), &auth); err != nil {
 		t.Fatal(err)
 	}
+
+	// The Problems run-marker worker reads brokerPlayback. Join it before
+	// replacing the runtime backend for this console test.
+	a.problemsService().Close()
 
 	// Play 1: active non-Plex (Jellyfin) live session.
 	a.brokerPlayback = &fakeBrokerPlayback{

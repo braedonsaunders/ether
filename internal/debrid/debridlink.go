@@ -280,6 +280,7 @@ func dlFileByID(t *dlTorrent, id string) *dlFile {
 }
 
 func (p *debridLink) Acquire(ctx context.Context, req AcquireRequest) (*Acquired, error) {
+	req.provider = p
 	return p.pace.acquireRemembered(ctx, req, p.opts.Now, p.acquire)
 }
 
@@ -325,8 +326,10 @@ func (p *debridLink) acquire(ctx context.Context, req AcquireRequest) (_ *Acquir
 		} else if err != nil {
 			att.fail(err)
 			if hashOnly && (dlCode(err) == "badArguments" || errors.Is(err, ErrAddRefused)) {
+				keepAddRejected(ctx, core.ErrNotCached)
 				return nil, fmt.Errorf("debrid-link: hash not cached: %w", core.ErrNotCached)
 			}
+			keepAddRejected(ctx, err)
 			return nil, err
 		} else {
 			var out dlTorrent

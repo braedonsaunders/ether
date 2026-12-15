@@ -223,7 +223,7 @@ func strongEpisodeCorroboration(rel core.Release, t *core.Title, sreq core.Searc
 	if releaseparse.EpisodeMatchesAirDate(rel.Info, sreq.Released) {
 		return true
 	}
-	if year := releaseparse.EpisodeSeriesYear(rel.Name, rel.Info.Year); year > 0 && sreq.Year > 0 && releaseparse.SeriesYearMatches(year, sreq.Year) {
+	if year := episodeSeriesYearFor(rel, t, sreq); year > 0 && sreq.Year > 0 && releaseparse.SeriesYearMatches(year, sreq.Year) {
 		return true
 	}
 	if matchesDistinctNonPrimaryTitle(rel.Info, t, sreq) && (sreq.Episode >= 2 || sreq.Season >= 2 || rel.Info.AirDate != "") {

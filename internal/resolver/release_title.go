@@ -55,11 +55,12 @@ type releaseTitleVerdict struct {
 }
 
 type releaseTitleCache struct {
-	mu       sync.Mutex
-	seen     map[releaseTitleKey]releaseTitleVerdict
-	warmErr  map[releaseTitleKey]time.Time
-	lastWarm time.Time
-	flights  flight.Group[releaseTitleKey, core.IDs]
+	mu          sync.Mutex
+	seen        map[releaseTitleKey]releaseTitleVerdict
+	warmErr     map[releaseTitleKey]time.Time
+	lastWarm    time.Time
+	flights     flight.Group[releaseTitleKey, core.IDs]
+	keepFlights flight.Group[releaseTitleKey, core.IDs]
 }
 
 type releaseTitleWarmJob struct {
@@ -126,7 +127,8 @@ func releaseTitleLastResortAllowed(ctx context.Context, req core.ResolveRequest)
 }
 
 func releaseTitleWarmAllowed(ctx context.Context, req core.ResolveRequest) bool {
-	if req.Client.BroadcastBitrateKbps > 0 {
+	// The detached warm queue does not carry the caller's lane.
+	if core.KeepWork(ctx) || req.Client.BroadcastBitrateKbps > 0 {
 		return false
 	}
 	if core.IsBackgroundCheck(ctx) || core.IsUnattendedSearch(ctx) {
@@ -158,10 +160,12 @@ func isLeadingFragmentOfWanted(parsed string, t *core.Title, sreq core.SearchReq
 // titleMismatchRecoverable reports whether a release's parsed title is
 // specific enough to be readmitted via reported IDs or independent metadata
 // lookup when plain title matching fails. Generic titles (empty, stopwords
-// only, or too short) and strict leading fragments of the wanted title ("The"
-// vs "The Mentalist", "Star" vs "Star Trek") never identify an alternate title.
+// only, or too short), a bare year ("1992", which an indexer can tie to any
+// show from that year) and strict leading fragments of the wanted title
+// ("The" vs "The Mentalist", "Star" vs "Star Trek") never identify an
+// alternate title.
 func titleMismatchRecoverable(parsed string, t *core.Title, sreq core.SearchRequest) bool {
-	return !releaseparse.TitleTooGeneric(parsed) && !isLeadingFragmentOfWanted(parsed, t, sreq)
+	return !releaseparse.TitleTooGeneric(parsed) && !releaseparse.TitleIsBareYear(parsed) && !isLeadingFragmentOfWanted(parsed, t, sreq)
 }
 
 // canLookupReleaseTitle guards metadata release-title lookups and caching:
@@ -258,7 +262,11 @@ func (s *Service) fetchReleaseTitle(ctx context.Context, key releaseTitleKey, ra
 	if releaseparse.IsObfuscated(rawTitle) || releaseparse.TitleTooGeneric(rawTitle) || releaseparse.TitleTooGeneric(key.title) {
 		return core.IDs{}, nil
 	}
-	ids, err := s.releaseTitles.flights.Do(ctx, key, func(ctx context.Context) (core.IDs, error) {
+	flights := &s.releaseTitles.flights
+	if core.KeepWork(ctx) {
+		flights = &s.releaseTitles.keepFlights
+	}
+	ids, err := flights.Do(ctx, key, func(ctx context.Context) (core.IDs, error) {
 		if ids, ok := s.cachedReleaseTitle(key); ok {
 			return ids, nil
 		}
@@ -276,6 +284,10 @@ func (s *Service) fetchReleaseTitle(ctx context.Context, key releaseTitleKey, ra
 		now := s.now()
 		expires := now.Add(ttl)
 		accepted := releaseTitleMatchesExpected(ids, expectedIDs)
+		// A late Keep miss must not displace a playback lookup.
+		if !accepted && core.KeepWork(ctx) {
+			return ids, nil
+		}
 		s.storeReleaseTitleMem(key, ids, expires, accepted, now)
 		if accepted {
 			s.persistReleaseTitle(ctx, key, ids, now, expires)

@@ -114,6 +114,11 @@ func (s *ImageGrantService) authorized(ctx context.Context, viewer *core.Viewer,
 		return rankErr
 	}
 	image = base
+	base, _, wcErr := frontend.UnwrapWideCardArtwork(image)
+	if wcErr != nil {
+		return wcErr
+	}
+	image = base
 	if image.Kind == frontend.ImageResume {
 		if s.surface != "vela" || s.requestOptions.ClientResume == nil || channel != "" || item == 0 {
 			return core.ErrUnauthorized
@@ -385,6 +390,11 @@ func (s *ImageGrantService) ServePublic(w http.ResponseWriter, r *http.Request, 
 		http.NotFound(w, r)
 		return
 	}
+	base, _, wcErr := frontend.UnwrapWideCardArtwork(base)
+	if wcErr != nil {
+		http.NotFound(w, r)
+		return
+	}
 	r = artworkRowsRequest(r, img)
 	pubCtx := frontend.WithoutArtworkMetadata(r.Context())
 	if base.Kind != "" {
@@ -458,6 +468,14 @@ func (s *ImageGrantService) Serve(w http.ResponseWriter, r *http.Request, secret
 		if rank > 0 {
 			// Old tags can outlive the row that issued them. Keep the grant's
 			// authorization and deliver the ordinary poster to this client.
+			img = base
+		}
+		base, wideCard, err := frontend.UnwrapWideCardArtwork(img)
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		if wideCard {
 			img = base
 		}
 	}

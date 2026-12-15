@@ -43,3 +43,11 @@ func TestPlaybackFailureReasonFormatsSourceCooldownPlainly(t *testing.T) {
 		t.Fatalf("without deadline: code=%q reason=%q", p2.ReasonCode, p2.Reason)
 	}
 }
+
+func TestPlaybackFailureReasonForOfflineLocalRoot(t *testing.T) {
+	err := errors.Join(core.ErrNoSources, core.ErrLocalRootOffline)
+	outcome := ClassifyAttempt("open", err, nil, err.Error())
+	if outcome.Code != "local_root_offline" || outcome.Detail != core.LocalRootOfflineMessage || outcome.State != core.AttemptFailed {
+		t.Fatalf("local root outage outcome = %+v", outcome)
+	}
+}

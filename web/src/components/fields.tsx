@@ -26,7 +26,11 @@ export function Field({
       </Label>
       {children}
       {error ? (
-        <p className="text-xs text-danger" role="alert">
+        <p
+          id={htmlFor ? `${htmlFor}-error` : undefined}
+          className="text-xs text-danger"
+          role="alert"
+        >
           {error}
         </p>
       ) : hint ? (

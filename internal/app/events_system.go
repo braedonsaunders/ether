@@ -1066,7 +1066,8 @@ func (a *App) triggerClusterMembershipObserve() {
 	if !h.clusterRunning.CompareAndSwap(false, true) {
 		return
 	}
-	if !a.background.Start(func(ctx context.Context) {
+	// Membership heartbeats can keep this observer running across requests.
+	if !a.workers.Start(func(ctx context.Context) {
 		for {
 			h.clusterKick.Store(false)
 			if ctx.Err() == nil {

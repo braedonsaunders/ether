@@ -600,3 +600,51 @@ func TestDailyShowSearchLearnsFromMajorityOfSameShowReleases(t *testing.T) {
 		t.Fatal("old naming evidence did not expire")
 	}
 }
+
+// A release titled "1992" carried the TVDB ID of the 1992 Bastard!! OVA.
+// A reported ID cannot resolve this title mismatch. Distinct alternate titles
+// can still recover through reported IDs.
+func TestBareYearReleaseTitleNeedsMoreThanReportedIDs(t *testing.T) {
+	req := core.SearchRequest{
+		Type: core.TypeEpisode, Title: "Bastard!!", Year: 1992, Season: 1, Episode: 1,
+		IDs: core.IDs{TMDB: 43798, IMDB: "tt0103775", TVDB: 78922},
+	}
+	episode := &core.Title{Type: core.TypeEpisode, ShowTitle: req.Title, ShowIDs: req.IDs}
+	rel := parsedEpisodeRel("1992", "1992.S01E01.Remember.Curro.1080p.NF.WEB-DL.DDP5.1.Atmos.HEVC-Saon", 1900)
+	rel.TitleIDs = core.IDs{TVDB: 78922}
+	if got := rejectIdentity(rel, episode, req, "en-US"); got == "" {
+		t.Fatal("a release named only by a year was accepted on a reported ID alone")
+	}
+
+	alias := parsedEpisodeRel("alias", "Basutado.Ankoku.no.Hakaishin.S01E01.1080p.BluRay.x264-GRP", 1900)
+	alias.TitleIDs = core.IDs{TVDB: 78922}
+	if got := rejectIdentity(alias, episode, req, "en-US"); got != "" {
+		t.Fatalf("an alternate name with a matching reported ID was rejected: %q", got)
+	}
+}
+
+func TestBareYearSeriesTitleAndPremiereYear(t *testing.T) {
+	for _, tc := range []struct {
+		title, name, want string
+		year              int
+	}{
+		{"1923", "1923.S01E01", "", 2022},
+		{"1992", "1992.S01E01.1080p.WEB-DL", "", 2024},
+		{"1883", "1883.S01E01.1080p.WEB-DL", "", 2021},
+		{"1923", "1923.2022.S01E01.1080p.WEB-DL", "", 2022},
+		{"1923", "1923.2019.S01E01.1080p.WEB-DL", "series year mismatch", 2022},
+		{"1923", "1923.1923.S01E01.1080p.WEB-DL", "series year mismatch", 2022},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := core.SearchRequest{Type: core.TypeEpisode, Title: tc.title, Year: tc.year, Season: 1, Episode: 1}
+			episode := &core.Title{Type: core.TypeEpisode, ShowTitle: tc.title}
+			rel := parsedEpisodeRel(tc.title, tc.name, 1900)
+			if got := rejectIdentity(rel, episode, req, "en-US"); got != tc.want {
+				t.Fatalf("rejectIdentity = %q, want %q", got, tc.want)
+			}
+			if got := seriesYearGuessed(rel, episode, req); got != (tc.want != "") {
+				t.Fatalf("seriesYearGuessed = %v for a release with rejection %q", got, tc.want)
+			}
+		})
+	}
+}

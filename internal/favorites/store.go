@@ -45,10 +45,11 @@ type Entry struct {
 // Options requires Marked to use the same DB as DB, so playlist creation and
 // favorite mutations share one transaction. Callbacks must recheck current access.
 type Options struct {
-	DB            *sql.DB
-	Active        func(context.Context, int64) (*core.User, error)
-	Allowed       func(context.Context, *core.User, Subject) bool
-	AllowedTitles func(context.Context, *core.User, []core.RatingKey) (bool, error)
+	DB               *sql.DB
+	Active           func(context.Context, int64) (*core.User, error)
+	Allowed          func(context.Context, *core.User, Subject) bool
+	AllTitlesAllowed func(context.Context, *core.User, []core.RatingKey) (bool, error)
+	AllowedTitles    func(context.Context, *core.User, []core.RatingKey) map[core.RatingKey]bool
 	// PreloadTitles, when set, reads in batches the titles a loop of
 	// Allowed calls is about to check one at a time, so a list of favorites
 	// costs a few statements instead of several per title.
@@ -355,8 +356,8 @@ func (s *Service) HasTitles(ctx context.Context, viewer *core.User, keys []core.
 			return nil, ErrForbidden
 		}
 	}
-	if s.o.AllowedTitles != nil {
-		allowed, err := s.o.AllowedTitles(ctx, active, keys)
+	if s.o.AllTitlesAllowed != nil {
+		allowed, err := s.o.AllTitlesAllowed(ctx, active, keys)
 		if err != nil {
 			return nil, err
 		}
@@ -433,7 +434,20 @@ func (s *Service) List(ctx context.Context, viewer *core.User, kind Kind, limit 
 	if err != nil {
 		return nil, err
 	}
-	if kind == KindTitle {
+	allowed := s.o.Allowed
+	if kind == KindTitle && s.o.AllowedTitles != nil {
+		keys := make([]core.RatingKey, 0, len(candidates))
+		for _, entry := range candidates {
+			if key, err := core.ParseRatingKey(entry.Subject.ID); err == nil {
+				keys = append(keys, key)
+			}
+		}
+		permitted := s.o.AllowedTitles(ctx, active, keys)
+		allowed = func(_ context.Context, _ *core.User, subject Subject) bool {
+			key, err := core.ParseRatingKey(subject.ID)
+			return err == nil && permitted[key]
+		}
+	} else if kind == KindTitle {
 		ids := make([]string, 0, len(candidates))
 		for _, entry := range candidates {
 			if limit > 0 && len(ids) >= limit {
@@ -445,7 +459,7 @@ func (s *Service) List(ctx context.Context, viewer *core.User, kind Kind, limit 
 	}
 	out := make([]Entry, 0, len(candidates))
 	for _, entry := range candidates {
-		if s.o.Allowed(ctx, active, entry.Subject) {
+		if allowed(ctx, active, entry.Subject) {
 			out = append(out, entry)
 			if limit > 0 && len(out) >= limit {
 				break

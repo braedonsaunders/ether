@@ -22,10 +22,8 @@ type rdLists struct {
 	mu     sync.Mutex
 	recent rdList
 	full   rdList
-	// unsettled is the last whole-list read that did not add up, returned
-	// to misses until unsettledUntil instead of reading again.
-	unsettled      error
-	unsettledUntil time.Time
+	// A failed whole-list read briefly suppresses retries by its lane.
+	unsettled, keepUnsettled listFailure
 	// published, when set, runs after a read is kept and before its
 	// waiters wake (tests only).
 	published func()
@@ -43,6 +41,19 @@ type rdList struct {
 	rest   map[string]string
 	more   bool // a scan that did not show the whole account
 	flight *rdRead
+}
+
+type listFailure struct {
+	err   error
+	until time.Time
+}
+
+// Keep its retry hold private even after the list flight has completed.
+func (c *rdLists) failure(ctx context.Context) *listFailure {
+	if core.KeepWork(ctx) {
+		return &c.keepUnsettled
+	}
+	return &c.unsettled
 }
 
 // rdRead is a list read in flight.
@@ -146,8 +157,8 @@ func (c *rdLists) find(ctx context.Context, clock func() time.Time, hash string,
 				c.mu.Unlock()
 				return id, err
 			}
-			if l.flight == nil && now.Before(c.unsettledUntil) {
-				err := c.unsettled
+			if l.flight == nil && now.Before(c.failure(ctx).until) {
+				err := c.failure(ctx).err
 				c.mu.Unlock()
 				return "", err
 			}
@@ -183,8 +194,8 @@ func (c *rdLists) findSince(ctx context.Context, clock func() time.Time, hash st
 			c.mu.Unlock()
 			return id, err
 		}
-		if l.flight == nil && now.Before(c.unsettledUntil) {
-			err := c.unsettled
+		if l.flight == nil && now.Before(c.failure(ctx).until) {
+			err := c.failure(ctx).err
 			c.mu.Unlock()
 			return "", err
 		}
@@ -221,8 +232,8 @@ func (c *rdLists) findOther(ctx context.Context, clock func() time.Time, hash, s
 				c.mu.Unlock()
 				return id, listed || inFull, err
 			}
-			if l.flight == nil && now.Before(c.unsettledUntil) {
-				err := c.unsettled
+			if l.flight == nil && now.Before(c.failure(ctx).until) {
+				err := c.failure(ctx).err
 				c.mu.Unlock()
 				return "", listed, err
 			}
@@ -298,10 +309,10 @@ func (c *rdLists) read(ctx context.Context, clock func() time.Time, now time.Tim
 		switch {
 		case errors.Is(err, errRDListBudget):
 			err = notCountedError{err}
-			c.unsettled, c.unsettledUntil = err, clock().Add(listTTL)
+			*c.failure(ctx) = listFailure{err, clock().Add(listTTL)}
 		case errors.Is(err, errListUnsettled):
 			err = notCountedError{err}
-			c.unsettled, c.unsettledUntil = err, clock().Add(rdUnsettledHold)
+			*c.failure(ctx) = listFailure{err, clock().Add(rdUnsettledHold)}
 		case err == nil && (f.dropped || names(got.byHash, f.removed)):
 			f.dropped = true
 		case err == nil:

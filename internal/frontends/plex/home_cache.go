@@ -501,6 +501,7 @@ func (s *Server) refreshHome(key string) {
 	c.mu.Unlock()
 	ctx, cancel := context.WithTimeout(s.ctx, homeRefreshTimeout)
 	defer cancel()
+	prc.wideCardOverlays = s.wideCardOverlaysAvailable()
 	ctx = withRequest(ctx, &prc)
 	if s.plexMetaOn() {
 		ctx = frontend.WithPlexSaferRating(ctx)

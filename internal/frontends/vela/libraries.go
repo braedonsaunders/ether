@@ -421,13 +421,13 @@ func libraryQuery(r *http.Request, view frontend.View, library object) (frontend
 	}
 	if direction == "" {
 		if values.Get("sort") != "" {
-			if sort == string(frontend.SortLastViewed) {
-				direction = defaultDirectionForSort(sorts, sort, "")
+			if sort == defSort {
+				direction = defDir
 			} else {
-				direction = options["defaultDirection"].(string)
-				if !allowedSortDirection(sorts, sort, direction) {
-					direction = defaultDirectionForSort(sorts, sort, "")
-				}
+				// The library's default direction belongs to its default
+				// sort: a newest-first library asked for title without a
+				// direction lists A to Z, not Z to A.
+				direction = defaultDirectionForSort(sorts, sort, "")
 			}
 		} else {
 			direction = defDir

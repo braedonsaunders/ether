@@ -303,7 +303,11 @@ func (s *ImageGrantService) SignPage(ctx context.Context, req frontend.ImagePage
 			}
 			continue
 		}
-		item, err := sealTitleBatchItem(macKey, encBlock, string(s.surface), viewer.ID, req.Device.Language, key, rankedPageImages(images, ranks[key], req.RankedWide), true, wanted, req.IncludeVariants)
+		pageImages := rankedPageImages(images, ranks[key], req.RankedWide)
+		if req.WideCard && ranks[key] == 0 && (key.Kind() == core.KindMovie || key.Kind() == core.KindShow) {
+			pageImages = wideCardPageImages(pageImages)
+		}
+		item, err := sealTitleBatchItem(macKey, encBlock, string(s.surface), viewer.ID, req.Device.Language, key, pageImages, true, wanted, req.IncludeVariants)
 		if err != nil {
 			return nil, err
 		}
@@ -587,6 +591,20 @@ func rankedPageImages(images []frontend.Image, rank int, wide bool) []frontend.I
 		if img.Kind == frontend.ImagePoster {
 			out = append(out, frontend.RankedCardThumb(img, rank))
 		}
+	}
+	return out
+}
+
+func wideCardPageImages(images []frontend.Image) []frontend.Image {
+	if len(images) == 0 {
+		return images
+	}
+	out := make([]frontend.Image, len(images))
+	for i, img := range images {
+		if img.Kind == frontend.ImageBackdrop {
+			img = frontend.WideCardArtwork(img)
+		}
+		out[i] = img
 	}
 	return out
 }

@@ -60,8 +60,8 @@ type Options struct {
 	// sources (default 256 MiB).
 	HotBufferBytes int64
 	// ReadAheadMin is the initial read-ahead window of a sequential reader
-	// (default 4 MiB); it grows with the bytes read up to ReadAheadMax
-	// (default 64 MiB).
+	// (default 4 MiB). It grows with delivery up to ReadAheadMax
+	// (default 128 MiB), subject to the decoded cache budget.
 	ReadAheadMin int64
 	ReadAheadMax int64
 	// ReadAheadParallel caps concurrent read-ahead fetches per source
@@ -135,7 +135,7 @@ func (o Options) withDefaults() Options {
 	}
 	def(&o.HotBufferBytes, 256<<20)
 	def(&o.ReadAheadMin, 4<<20)
-	def(&o.ReadAheadMax, 64<<20)
+	def(&o.ReadAheadMax, 128<<20)
 	if o.ReadAheadMax < o.ReadAheadMin {
 		o.ReadAheadMax = o.ReadAheadMin
 	}

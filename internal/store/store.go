@@ -357,15 +357,31 @@ func openSQLiteWithLog(ctx context.Context, path string, log *slog.Logger, files
 	}
 	log.Info("store: sqlite page cache sized from host memory",
 		"cache_kib_per_conn", cacheKiB, "warm_conns", sqliteIdleConns, "mmap_bytes", mmapBytes)
-	dsn := sqliteFileURI(path) + "?mode=rw&_txlock=immediate&_pragma=busy_timeout(10000)&_pragma=foreign_keys(1)&_pragma=synchronous(" + synchronous + ")&_pragma=wal_autocheckpoint(0)&_pragma=temp_store(MEMORY)" +
-		fmt.Sprintf("&_pragma=cache_size(%d)&_pragma=mmap_size(%d)&_pragma=journal_size_limit(%d)", -cacheKiB, mmapBytes, journalSizeLimit)
-	if path == ":memory:" {
-		// Only migratedImage opens ":memory:" here, to build the image every
-		// new database file starts from; auto_vacuum must be set before its
-		// first table.
-		dsn = memoryDSN + "&_pragma=auto_vacuum(INCREMENTAL)"
-	} else if err := protectDBFiles(path); err != nil {
-		return nil, err
+	open := func() (*sql.DB, error) {
+		if path == ":memory:" {
+			// Set auto_vacuum before the migrated image creates its first table.
+			db, err := sql.Open("sqlite-cached", memoryDSN+"&_pragma=auto_vacuum(INCREMENTAL)")
+			if err == nil {
+				db.SetMaxOpenConns(1)
+			}
+			return db, err
+		}
+		dsn := sqliteFileURI(path) + "?mode=rw&cache=private&_txlock=immediate"
+		return openSQLitePool(dsn, sqliteIdleConns,
+			"busy_timeout(10000)",
+			fmt.Sprintf("cache_size(%d)", -cacheKiB),
+			"foreign_keys(1)",
+			fmt.Sprintf("journal_size_limit(%d)", journalSizeLimit),
+			fmt.Sprintf("mmap_size(%d)", mmapBytes),
+			"synchronous("+synchronous+")",
+			"temp_store(MEMORY)",
+			"wal_autocheckpoint(0)",
+		), nil
+	}
+	if path != ":memory:" {
+		if err := protectDBFiles(path); err != nil {
+			return nil, err
+		}
 	}
 	if path != ":memory:" {
 		newDB, err := checkSQLiteStartupFile(path)
@@ -384,13 +400,11 @@ func openSQLiteWithLog(ctx context.Context, path string, log *slog.Logger, files
 			}
 		}
 	}
-	db, err := sql.Open("sqlite-cached", dsn)
+	db, err := open()
 	if err != nil {
 		return nil, err
 	}
-	if path == ":memory:" {
-		db.SetMaxOpenConns(1)
-	} else {
+	if path != ":memory:" {
 		// WAL persists in the database. Switch modes before any readers or
 		// writers start. SQLite checkpoints an existing WAL when leaving
 		// WAL mode, preserving committed writes from the previous run.
@@ -420,7 +434,7 @@ func openSQLiteWithLog(ctx context.Context, path string, log *slog.Logger, files
 		return nil, err
 	}
 	if path != ":memory:" {
-		db, err = reopenAfterMigrationCheckpoint(ctx, db, path, dsn)
+		db, err = reopenAfterMigrationCheckpoint(ctx, db, path, open)
 		if err != nil {
 			return nil, err
 		}
@@ -440,10 +454,6 @@ func openSQLiteWithLog(ctx context.Context, path string, log *slog.Logger, files
 		log.Warn("store: could not refresh planner statistics", "err", err)
 	}
 	if path != ":memory:" {
-		// Opening SQLite re-reads the whole schema. The default idle pool
-		// drops every connection past the second, so a play paid that cost
-		// again. Keep the connections a server actually uses.
-		db.SetMaxIdleConns(sqliteIdleConns)
 		if err := db.PingContext(ctx); err != nil {
 			db.Close()
 			return nil, err

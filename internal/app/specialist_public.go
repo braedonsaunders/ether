@@ -13,6 +13,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/debrid"
 	"github.com/braedonsaunders/ether/internal/lane"
 	"github.com/braedonsaunders/ether/internal/plextv"
+	"github.com/braedonsaunders/ether/internal/vault"
 )
 
 // runPublicRole is the explicit lifecycle for constructed server/delivery
@@ -147,6 +148,7 @@ func (a *App) startServerWorkers(ctx context.Context, g *backgroundGroup) {
 	// Every node that serves search keeps its own long-tail index.
 	g.start(func() { a.catalog.RunTail(ctx) })
 	g.start(func() { a.catalog.RunPostgresSearchIndexes(ctx) })
+	g.start(func() { vault.RunPostgresSearchIndexes(ctx, a.db, a.log) })
 	g.start(func() { a.cluster.RunAsLeader(ctx, "catalogue sync", a.catalog.RunFeatureWorkers) })
 	if a.catalog != nil && a.collections != nil {
 		g.start(func() { a.cluster.RunAsLeader(ctx, "Library catalogue sync", a.runCatalogueSync) })

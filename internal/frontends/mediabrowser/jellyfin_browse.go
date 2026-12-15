@@ -575,6 +575,9 @@ func (i *instance) writeBoxSets(w http.ResponseWriter, r *http.Request, viewer *
 		http.Error(w, "Unavailable", http.StatusServiceUnavailable)
 		return
 	}
+	if !beginItemPage(w, r) {
+		return
+	}
 	if countOnly {
 		jsonReply(w, i.queryResult([]any{}, page.Total, q.Offset))
 		return
@@ -762,17 +765,11 @@ func (i *instance) nameChildSeries(r *http.Request, viewer *frontend.Viewer, par
 	if !missing {
 		return
 	}
-	detail, err := i.host.Experience.Item(r.Context(), frontend.ItemRequest{Viewer: viewer, Device: device(r), Key: parent})
-	if err != nil || detail.Title.Title == "" {
+	title, ok := i.storedListTitle(r, viewer, parent)
+	if !ok || title.Title == "" || (title.Type != "" && title.Type != "show") || (title.Key != 0 && title.Key != parent) {
 		return
 	}
-	if detail.Title.Type != "" && detail.Title.Type != "show" {
-		return
-	}
-	if detail.Title.Key != 0 && detail.Title.Key != parent {
-		return
-	}
-	name := detail.Title.Title
+	name := title.Title
 	for n := range page.Items {
 		if page.Items[n].ShowTitle == "" && (page.Items[n].Type == "season" || page.Items[n].Type == "episode") {
 			page.Items[n].ShowTitle = name
@@ -1217,6 +1214,7 @@ func (i *instance) virtualFolders(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Unavailable", http.StatusServiceUnavailable)
 		return
 	}
+	locations := i.libraryLocations(r)
 	result := make([]any, 0, len(views))
 	for _, view := range views {
 		viewNum, err := ids.ParseDecimal(view.ID)
@@ -1234,8 +1232,8 @@ func (i *instance) virtualFolders(w http.ResponseWriter, r *http.Request) {
 			// The library view's collage is that folder, so its item id is the view GUID.
 			entry["PrimaryImageItemId"] = viewID
 		}
-		if i.protocol == "jellyfin" && view.Virtual {
-			entry["Locations"] = []string{}
+		if paths := viewLocations(locations, view); len(paths) > 0 || view.Virtual {
+			entry["Locations"] = paths
 		}
 		if ct := mediaBrowserCollectionType(view); ct != "" {
 			entry["CollectionType"] = i.collectionTypeDTO(ct)

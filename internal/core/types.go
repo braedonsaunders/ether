@@ -263,6 +263,11 @@ type Title struct {
 	StillPath    string `json:"stillPath,omitempty"` // episodes
 	LogoPath     string `json:"logoPath,omitempty"`
 	ThumbPath    string `json:"-"` // plugin item 16:9 thumb role when present
+	// TitledBackdropPath holds the best language-tagged landscape artwork path
+	// captured alongside title details, with TitledBackdropLanguage recording its
+	// ISO 639-1 tag.
+	TitledBackdropPath     string `json:"-"`
+	TitledBackdropLanguage string `json:"-"`
 
 	Cast      []Person `json:"cast,omitempty"`
 	Directors []Person `json:"directors,omitempty"`
@@ -750,6 +755,9 @@ type ClientCaps struct {
 	DVProfilesExplicit bool `json:"dvProfilesExplicit,omitempty"` // preserves an explicit empty profile set
 	// DVProfileVariants restricts client-declared profiles to the exact input variants.
 	DVProfileVariants []string `json:"dvProfileVariants,omitempty"`
+	// DV7Declared preserves Vela's profile 7 declaration for original playback
+	// independently of the registry profiles used for streams.
+	DV7Declared bool `json:"dv7Declared,omitempty"`
 	// DV81Declared records an affirmative 8.1 declaration from a client
 	// whose protocol represents Dolby Vision variants outside that list.
 	DV81Declared bool `json:"dv81Declared,omitempty"`

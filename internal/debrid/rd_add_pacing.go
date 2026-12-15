@@ -36,6 +36,7 @@ CREATE INDEX debrid_rd_add_pacing_expiry ON debrid_rd_add_pacing(expires_at);`)
 // Rung and LastRefusal track only foreground refusals.
 type rdAddState struct {
 	Admissions       []time.Time
+	KeepAdmissions   []time.Time `json:",omitempty"`
 	HintedAdmissions []time.Time `json:",omitempty"`
 	Until            time.Time
 	AllowPlay        bool        `json:",omitempty"`
@@ -131,10 +132,11 @@ type rdPace struct {
 	limit      int
 	background bool
 	window     rdAddWindow
+	keep, play bool
 }
 
 func (p *accountPacer) rdAddPace(ctx context.Context, background bool) rdPace {
-	pace := rdPace{spacing: p.addSpacing, limit: rdAddsPerMinute, background: background}
+	pace := rdPace{spacing: p.addSpacing, limit: rdAddsPerMinute, background: background, keep: core.KeepWork(ctx), play: !background && laneOf(ctx).Lane == lane.Play}
 	explicit := !background && explicitPlayLane(ctx)
 	if explicit {
 		pace.spacing = 0
@@ -221,6 +223,9 @@ func (p *accountPacer) reserveSlot(ctx context.Context, now time.Time, add, back
 			return corrected, nil
 		}
 		next = state.reserveWithin(now, pace)
+		if next.IsZero() && pace.keep {
+			slot.keepAt = now
+		}
 		return corrected || next.IsZero(), nil
 	})
 	if err == nil && waitErr != nil {
@@ -305,8 +310,8 @@ func (s *rdAddState) reserve(now time.Time, spacing time.Duration, background bo
 	return s.reserveWithin(now, rdPace{spacing: spacing, limit: rdAddsPerMinute, background: background})
 }
 
-func (s *rdAddState) windows() [2]*[]time.Time {
-	return [2]*[]time.Time{&s.Admissions, &s.HintedAdmissions}
+func (s *rdAddState) windows() [3]*[]time.Time {
+	return [3]*[]time.Time{&s.Admissions, &s.HintedAdmissions, &s.KeepAdmissions}
 }
 
 func (s *rdAddState) window(kind rdAddWindow) *[]time.Time {
@@ -323,18 +328,38 @@ func (s *rdAddState) trimFuture(now time.Time, spacing time.Duration) {
 }
 
 func (s *rdAddState) reserveWithin(now time.Time, pace rdPace) time.Time {
-	// Ordinary callers see every add, as on beta. Only explicit Play
-	// ignores fast hints. Keep the two histories separate after admission.
-	if pace.window == rdSharedWindow && len(s.HintedAdmissions) > 0 {
+	// Keep sends count against the same minute budget. Their spacing
+	// applies to the next Keep, never to playback.
+	if pace.window != rdHintedWindow && (pace.keep || len(s.KeepAdmissions) > 0 || pace.window == rdSharedWindow && len(s.HintedAdmissions) > 0) {
 		s.trimFuture(now, pace.spacing)
-		all := slices.Concat(s.Admissions, s.HintedAdmissions)
+		ordinary := s.Admissions
+		if pace.window == rdSharedWindow {
+			ordinary = slices.Concat(ordinary, s.HintedAdmissions)
+		}
+		all := slices.Concat(ordinary, s.KeepAdmissions)
 		slices.SortFunc(all, time.Time.Compare)
+		if pace.play && len(s.KeepAdmissions) > 0 {
+			if len(ordinary) > 0 {
+				if next := slices.MaxFunc(ordinary, time.Time.Compare).Add(pace.spacing); now.Before(next) {
+					return next
+				}
+			}
+			pace.spacing = 0
+		}
 		if next := reserveRDWindow(&all, now, pace); !next.IsZero() {
 			return next
 		}
 		expired := func(at time.Time) bool { return !now.Before(at.Add(time.Minute)) }
-		s.HintedAdmissions = slices.DeleteFunc(s.HintedAdmissions, expired)
-		s.Admissions = append(slices.DeleteFunc(s.Admissions, expired), now)
+		s.KeepAdmissions = slices.DeleteFunc(s.KeepAdmissions, expired)
+		s.Admissions = slices.DeleteFunc(s.Admissions, expired)
+		if pace.window == rdSharedWindow {
+			s.HintedAdmissions = slices.DeleteFunc(s.HintedAdmissions, expired)
+		}
+		if pace.keep {
+			s.KeepAdmissions = append(s.KeepAdmissions, now)
+		} else {
+			s.Admissions = append(s.Admissions, now)
+		}
 		return time.Time{}
 	}
 	times := s.window(pace.window)
@@ -598,4 +623,26 @@ func (p *accountPacer) recordRDDeclineVerdict(ctx context.Context, tx *sql.Tx, k
 	}
 	p.cacheAnswerLocked(key, answer, now)
 	return nil
+}
+
+// A lost claim or cancellation before dispatch must not spend an add
+// slot. Only undo this reservation, including on the shared account row.
+func (p *accountPacer) refundKeepAdmission(ctx context.Context, at time.Time) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	defer cancel()
+	p.mu.Lock()
+	spacing := p.addSpacing
+	if p.hasRDAddDB() {
+		p.mu.Unlock()
+	} else {
+		defer p.mu.Unlock()
+	}
+	return p.updateRDAdds(ctx, spacing, func(_ context.Context, _ *sql.Tx, state *rdAddState) (bool, error) {
+		i := slices.IndexFunc(state.KeepAdmissions, at.Equal)
+		if i < 0 {
+			return false, nil
+		}
+		state.KeepAdmissions = slices.Delete(state.KeepAdmissions, i, i+1)
+		return true, nil
+	})
 }

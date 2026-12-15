@@ -73,7 +73,7 @@ func (c *Catalog) queryShowOrders(ctx context.Context, keys []core.RatingKey) (m
 		return out, nil
 	}
 	filter, args := c.keyMembership("t.key", false, keys)
-	rows, err := c.db.QueryContext(ctx, `SELECT `+prefixedCols("t")+`,COALESCE(o.provider,''),COALESCE(o.order_kind,'')
+	rows, err := store.QueryRead(ctx, c.metadataReader(ctx), `SELECT `+prefixedCols("t")+`,COALESCE(o.provider,''),COALESCE(o.order_kind,'')
  FROM catalog_titles t LEFT JOIN catalog_episode_order o ON o.show_key=t.key WHERE t.type='show' AND `+filter, args...)
 	if err != nil {
 		return nil, err

@@ -315,6 +315,9 @@ func (s *Service) resolvePreferred(ctx context.Context, req core.ResolveRequest,
 			return out, queueErr
 		}
 	}
+	if winner < 0 && req.PreferredOnly && errors.Is(trace.Candidates[candidates[index].trace].err, core.ErrLocalRootOffline) {
+		return out, core.ErrLocalRootOffline
+	}
 	switch {
 	case err != nil:
 		note(PinUnavailable, err.Error(), "unavailable: "+err.Error())

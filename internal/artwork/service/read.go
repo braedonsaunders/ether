@@ -22,6 +22,7 @@ func (a Source) Read(ctx context.Context, req frontend.ArtworkRequest, img front
 	if a.Keep != nil && req.Viewer != nil && req.Item != 0 && a.Keep(ctx, req.Item) {
 		ctx = artwork.WithKeptArtwork(ctx)
 	}
+	viewerLang := req.Device.Language
 	if a.LandscapeThumb {
 		req.Device.Language = ""
 	}
@@ -52,11 +53,23 @@ func (a Source) Read(ctx context.Context, req frontend.ArtworkRequest, img front
 		if err != nil {
 			return nil, "", err
 		}
-		data, ct, err := a.Discovery.Overlays.Ranked(ctx, data, rank, wide, sourceWidth)
+		var ct string
+		if wide {
+			data, ct, err = a.Discovery.Overlays.Ranked(ctx, data, rank, true, sourceWidth)
+		} else {
+			data, ct, err = a.Discovery.Overlays.RankedPoster(ctx, data, rank, sourceWidth)
+		}
 		if err != nil {
 			return nil, "", err
 		}
 		return a.transform(ctx, img.Path, data, ct, transform)
+	}
+	wcBase, wideCard, wcErr := frontend.UnwrapWideCardArtwork(img)
+	if wcErr != nil {
+		return nil, "", wcErr
+	}
+	if wideCard {
+		return a.readWideCard(ctx, req, wcBase, img, transform, viewerLang)
 	}
 	if strings.HasPrefix(img.Path, frontend.ViewerAvatarPrefix) {
 		if a.ViewerAvatar == nil {

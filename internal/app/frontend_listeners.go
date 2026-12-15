@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/textclip"
 	"github.com/go-chi/chi/v5/middleware"
 	"golang.org/x/sync/semaphore"
@@ -31,18 +32,21 @@ import (
 // frontendListeners owns listeners and announcers for independently mounted
 // protocol instances. A failed bind is retained as status, not a process error.
 type frontendListeners struct {
-	log                *slog.Logger
-	perf               *perfObserver
-	catalogueAdmission *semaphore.Weighted
-	observed           *observedAddresses
-	trustedProxies     func() []netip.Prefix
-	mu                 sync.Mutex
-	opMu               sync.Mutex
-	registry           *frontend.Registry
-	running            map[frontend.Protocol]*runningFrontend
-	failures           map[frontend.Protocol]string
-	discovery          *sharedDiscovery
-	discoveryEndpoint  func(context.Context, frontend.Protocol, netip.AddrPort) (string, error)
+	log                 *slog.Logger
+	perf                *perfObserver
+	catalogueAdmission  *semaphore.Weighted
+	sqliteReadGate      *store.CatalogueReadGate
+	sqliteBulkAdmission *semaphore.Weighted
+	sqliteBulkRender    *semaphore.Weighted
+	observed            *observedAddresses
+	trustedProxies      func() []netip.Prefix
+	mu                  sync.Mutex
+	opMu                sync.Mutex
+	registry            *frontend.Registry
+	running             map[frontend.Protocol]*runningFrontend
+	failures            map[frontend.Protocol]string
+	discovery           *sharedDiscovery
+	discoveryEndpoint   func(context.Context, frontend.Protocol, netip.AddrPort) (string, error)
 }
 type runningFrontend struct {
 	unauthorized    *requestlog.UnauthorizedSummary
@@ -535,7 +539,7 @@ func (m *frontendListeners) observe(id frontend.Protocol, mountPrefix string, ne
 		return nil
 	}
 	next = m.observeTraffic(id, mountPrefix, next, tracker)
-	observed := m.perf.wrap(string(id), catalogueDeadline(string(id), next, m.catalogueAdmission))
+	observed := m.perf.wrap(string(id), catalogueDeadline(string(id), next, m.catalogueAdmission, m.sqliteBulkAdmission, m.sqliteBulkRender, m.sqliteReadGate))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet || r.Method == http.MethodHead {
 			r = r.WithContext(context.WithValue(r.Context(), frontendQueryContextKey{}, true))

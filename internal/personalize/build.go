@@ -203,7 +203,15 @@ func (e *Engine) buildAndStore(ctx context.Context, userID int64) (*userModel, e
 	if e.opts.OnBuilt != nil && userID != genericID {
 		e.mu.Lock()
 		if !e.closed {
-			e.wg.Go(func() { e.opts.OnBuilt(userID) })
+			e.buildCallbacks++
+			e.wg.Go(func() {
+				defer func() {
+					e.mu.Lock()
+					e.buildCallbacks--
+					e.mu.Unlock()
+				}()
+				e.opts.OnBuilt(userID)
+			})
 		}
 		e.mu.Unlock()
 	}

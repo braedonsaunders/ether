@@ -226,6 +226,16 @@ func OpenPassThrough(dir string, logger *slog.Logger) *Cache {
 	}
 }
 
+// HasDiskBackend reports whether the cache opened a disk backend.
+func (c *Cache) HasDiskBackend() bool {
+	if c.shared != nil {
+		if fallback := c.shared.localFallback(); fallback != nil {
+			return !fallback.passThrough
+		}
+	}
+	return !c.passThrough
+}
+
 func openLocal(dir string, budget int64, logger *slog.Logger, now func() time.Time) (*Cache, error) {
 	if logger == nil {
 		logger = slog.Default()
@@ -282,6 +292,9 @@ func (c *Cache) GetContext(ctx context.Context, releaseID string, segment int) (
 		return nil, false
 	}
 	if c.shared != nil {
+		if fallback := c.shared.localFallback(); fallback != nil {
+			return fallback.GetContext(ctx, releaseID, segment)
+		}
 		return c.shared.get(ctx, releaseID, segment)
 	}
 	st := c.stripe(releaseID, segment)
@@ -383,6 +396,9 @@ func (c *Cache) GetContext(ctx context.Context, releaseID string, segment int) (
 // still caught by Get when the block is actually read.
 func (c *Cache) Peek(releaseID string, segment, n int) ([]byte, int64, bool) {
 	if c.shared != nil {
+		if fallback := c.shared.localFallback(); fallback != nil {
+			return fallback.Peek(releaseID, segment, n)
+		}
 		return c.shared.peek(releaseID, segment, n)
 	}
 	st := c.stripe(releaseID, segment)
@@ -437,6 +453,9 @@ func (c *Cache) Peek(releaseID string, segment, n int) ([]byte, int64, bool) {
 // Has reports whether the segment exists, discovering one disk entry if needed.
 func (c *Cache) Has(releaseID string, segment int) bool {
 	if c.shared != nil {
+		if fallback := c.shared.localFallback(); fallback != nil {
+			return fallback.Has(releaseID, segment)
+		}
 		return c.shared.has(releaseID, segment)
 	}
 	st := c.stripe(releaseID, segment)
@@ -483,6 +502,11 @@ func (c *Cache) PutParts(releaseID string, segment int, head, data []byte) error
 	}
 	if off {
 		return nil
+	}
+	if c.shared != nil {
+		if fallback := c.shared.localFallback(); fallback != nil {
+			return fallback.PutParts(releaseID, segment, head, data)
+		}
 	}
 	lease := ""
 	if pool != nil {
@@ -787,6 +811,11 @@ func (c *Cache) peekReleaseDisk(ctx context.Context, id string) core.ReleaseCach
 // SetBudget changes the budget (<=0 = unlimited) and evicts immediately if
 // the cache is now over it.
 func (c *Cache) SetBudget(budget int64) {
+	if c.shared != nil {
+		if fallback := c.shared.localFallback(); fallback != nil {
+			fallback.SetBudget(budget)
+		}
+	}
 	var pending pendingCacheEvents
 	c.mu.Lock()
 	c.budget = max(budget, 0)
@@ -966,10 +995,22 @@ func (c *Cache) Close() error {
 			<-c.evictDone
 		})
 	}
-	if c.shared != nil && c.shared.writes != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		return c.shared.writes.Close(ctx)
+	if c.shared != nil {
+		var writesErr error
+		if c.shared.writes != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			writesErr = c.shared.writes.Close(ctx)
+			cancel()
+		}
+		if c.shared.smb != nil {
+			c.shared.smb.Close()
+			if c.shared.fallback != nil {
+				_ = c.shared.fallback.Close()
+			}
+		}
+		if c.shared.writes != nil {
+			return writesErr
+		}
 	}
 	if c.shared == nil {
 		c.evictMu.Lock()

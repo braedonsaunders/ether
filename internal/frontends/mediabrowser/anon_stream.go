@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/caps"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/clientnet"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
@@ -546,12 +547,18 @@ func (i *instance) serveAliasSession(w http.ResponseWriter, r *http.Request, acc
 		http.NotFound(w, r)
 		return
 	}
+	query := r.URL.Query()
+	explicitSize := caps.ExplicitVideoSizeLimit(query, format == frontend.StreamHLS)
+	var streamWidth, streamHeight int
+	if format == frontend.StreamDirect && explicitSize && strings.HasPrefix(strings.ToLower(r.URL.Path), "/videos/") {
+		streamWidth, streamHeight = caps.VideoSizeLimits(query)
+	}
+	requestedSize := streamWidth > 0 || streamHeight > 0
 	adaptiveHLS := queryBool(r, "EnableAdaptiveBitrateStreaming", false)
 	jellyfinStatic := i.protocol == "jellyfin" && queryBool(r, "Static", false)
-	// PlaybackInfo already started this stream. Reuse its direct file or HLS
-	// master instead of calling StartStream again at position 0 (which would
-	// tear down and restart a resumed HLS stream from the beginning).
-	if format == frontend.StreamDirect {
+	// Infuse's HLS offer uses a scoped master URL. Its Static file alias
+	// requests the original, even when PlaySessionId names an HLS session.
+	if format == frontend.StreamDirect && !requestedSize {
 		for _, session := range sessions {
 			if session.ID != sessionID {
 				continue
@@ -562,7 +569,7 @@ func (i *instance) serveAliasSession(w http.ResponseWriter, r *http.Request, acc
 				http.Redirect(w, r, url, http.StatusTemporaryRedirect)
 				return
 			}
-			progressiveVideo := jellyfinStatic &&
+			progressiveVideo := jellyfinStatic && !infuseVideoClient(i.protocol, session.Device.Client) &&
 				strings.HasPrefix(session.MediaPath, "/sessions/media/") && strings.HasSuffix(session.MediaPath, "/stream.mp4") &&
 				!strings.ContainsAny(session.MediaPath, "\r\n?#")
 			if !directFilePath(session.MediaPath) && !progressiveVideo {
@@ -592,8 +599,14 @@ func (i *instance) serveAliasSession(w http.ResponseWriter, r *http.Request, acc
 		}
 	}
 	fullTimeline := format == frontend.StreamHLS
+	if fullTimeline {
+		streamWidth, streamHeight = caps.VideoSizeLimits(query)
+	}
 	startStreamStarted := time.Now()
-	url, err := i.host.Sessions.StartStream(r.Context(), access, sessionID, frontend.StreamRequest{Format: format, FullTimeline: fullTimeline, AdaptiveHLS: adaptiveHLS})
+	url, err := i.host.Sessions.StartStream(r.Context(), access, sessionID, frontend.StreamRequest{
+		Format: format, FullTimeline: fullTimeline, AdaptiveHLS: adaptiveHLS,
+		StreamMaxWidth: streamWidth, StreamMaxHeight: streamHeight, StreamSizeHint: !explicitSize,
+	})
 	if err != nil {
 		abortCanceledStream(r)
 		streamError(i.protocol, w, err, r.Header.Get("Accept-Language"))
@@ -613,7 +626,7 @@ func (i *instance) serveAliasSession(w http.ResponseWriter, r *http.Request, acc
 		http.Error(w, "Unavailable", 503)
 		return
 	}
-	if !explicitSession && format == frontend.StreamDirect && directFilePath(url) {
+	if format == frontend.StreamDirect && (requestedSize || !explicitSession && directFilePath(url)) {
 		serveMedia(url)
 		return
 	}

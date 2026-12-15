@@ -93,7 +93,7 @@ import {
 import { createMetadataMock } from "./metadata";
 import { createExperienceMock, mockViewerConnectionFallback } from "./experience";
 import { createMaintenance } from "./maintenance";
-import { createProblemsMock } from "./problems";
+import { createProblemsMock, windowsMappedCacheError } from "./problems";
 import { createOpsMock, UNREACHABLE } from "./ops";
 import { createReleaseConsoleMock } from "./releases";
 import { createQualityMock } from "./quality";
@@ -160,6 +160,9 @@ export interface FakeOptions {
   viewers?: number;
   /** The cache storage changed and needs a restart. */
   cacheRestart?: boolean;
+  windowsCache?: boolean;
+  nasError?: string;
+  cacheFolderFallback?: boolean;
   /** Report a damaged SQLite database in the health checklist. */
   damagedDatabase?: boolean;
   /** Start with a restore report ("restored", "failed") or a scheduled restore ("pending"). */
@@ -1198,6 +1201,7 @@ export function createFakeServer(opts: FakeOptions = {}) {
     empty: opts.problemsEmpty,
     recording: opts.recording,
     sharedDatabaseFolder: opts.sharedDatabaseFolder,
+    cacheFolderFallback: opts.cacheFolderFallback,
     viewerReports: opts.viewerReports,
     sourceCooldown: opts.sourceCooldown,
     consolidated: opts.problemsConsolidated,
@@ -3293,6 +3297,10 @@ export function createFakeServer(opts: FakeOptions = {}) {
     downloadStatus?: {
       registered: boolean;
       lastGrab?: number;
+      lastSuccessfulGrabAt?: number;
+      lastGrabErrorAt?: number;
+      grabError?: string;
+      grabErrorAction?: "retry" | "failed_history";
       etherUrl?: string;
       folderPath?: string;
       folderState?: "visible" | "missing";
@@ -3322,7 +3330,11 @@ export function createFakeServer(opts: FakeOptions = {}) {
       defaultCompletedFolder: "/data/arr-completed",
       downloadStatus: {
         registered: true,
-        lastGrab: 1796317200,
+        lastGrab: Date.parse("2026-12-15T00:05:00Z") / 1000,
+        lastSuccessfulGrabAt: 1796317200 * 1_000_000,
+        lastGrabErrorAt: Date.parse("2026-12-15T00:05:00Z") * 1000,
+        grabError: "The download has too many missing pieces",
+        grabErrorAction: "failed_history",
         etherUrl: "http://ether.example:32400",
         folderPath: "/downloads/ether",
         folderState: "visible",
@@ -10457,6 +10469,44 @@ export function createFakeServer(opts: FakeOptions = {}) {
         !Array.isArray(body)
           ? { ...(prev as Record<string, unknown>), ...(body as Record<string, unknown>) }
           : body;
+      if (key === "cache" && (value as EtherConfig["cache"]).nasShare) {
+        const cache = value as EtherConfig["cache"];
+        const message =
+          opts.nasError === "password"
+            ? "The NAS rejected that username or password."
+            : opts.nasError === "unreachable"
+              ? "Can't reach the NAS at nas."
+              : "";
+        if (message) {
+          return json(
+            {
+              error: {
+                code: "validation",
+                message: "configuration is invalid",
+                fields: [{ field: "cache.nasShare", message }],
+              },
+            },
+            400,
+          );
+        }
+        if (cache.password) cache.password = "••••";
+      }
+      if (
+        key === "cache" &&
+        opts.windowsCache &&
+        /^[zZ]:/.test((value as EtherConfig["cache"]).dir)
+      ) {
+        return json(
+          {
+            error: {
+              code: "validation",
+              message: "configuration is invalid",
+              fields: [{ field: "cache.dir", message: windowsMappedCacheError }],
+            },
+          },
+          400,
+        );
+      }
       if (
         key === "plex" &&
         body !== null &&

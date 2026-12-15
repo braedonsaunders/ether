@@ -81,6 +81,10 @@ var integrationEnvironment = map[string]string{
 
 // IntegrationEnvironmentSet reports whether a scalar integration field has an override.
 func IntegrationEnvironmentSet(path string) bool {
+	if path == "cache.password" {
+		_, direct := os.LookupEnv("ETHER_CACHE_NAS_PASSWORD")
+		return direct || os.Getenv("ETHER_CACHE_NAS_PASSWORD_FILE") != ""
+	}
 	variable, ok := integrationEnvironment[path]
 	return ok && strings.TrimSpace(os.Getenv(variable)) != ""
 }
@@ -308,6 +312,34 @@ func integrationEnvironmentLocks() (map[string]settingLock, error) {
 			return nil, fmt.Errorf("%s: expected an http(s) URL without credentials", TelemetryEndpointEnv)
 		}
 		if err := add("telemetry.endpoint", TelemetryEndpointEnv, raw); err != nil {
+			return nil, err
+		}
+	}
+	const nasShareEnv = "ETHER_CACHE_NAS_SHARE"
+	const nasPasswordEnv = "ETHER_CACHE_NAS_PASSWORD"
+	if share := strings.TrimSpace(os.Getenv(nasShareEnv)); share != "" {
+		if err := add("cache.nasShare", nasShareEnv, share); err != nil {
+			return nil, err
+		}
+		if err := add("cache.storage", nasShareEnv, "shared"); err != nil {
+			return nil, err
+		}
+	}
+	if username, ok := os.LookupEnv("ETHER_CACHE_NAS_USERNAME"); ok {
+		if err := add("cache.username", "ETHER_CACHE_NAS_USERNAME", username); err != nil {
+			return nil, err
+		}
+	}
+	if password, ok := os.LookupEnv(nasPasswordEnv); ok {
+		if err := add("cache.password", nasPasswordEnv, password); err != nil {
+			return nil, err
+		}
+	} else if path := os.Getenv(nasPasswordEnv + "_FILE"); path != "" {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return nil, fmt.Errorf("%s_FILE: couldn't read the password file", nasPasswordEnv)
+		}
+		if err := add("cache.password", nasPasswordEnv+"_FILE", strings.TrimRight(string(data), "\r\n")); err != nil {
 			return nil, err
 		}
 	}

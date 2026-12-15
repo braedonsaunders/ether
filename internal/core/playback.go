@@ -267,11 +267,17 @@ type SubtitleExtractor interface {
 
 // DecideOptions are per-request choices from the Plex decision request.
 type DecideOptions struct {
-	// QualityPinned carries a viewer choice independently of device and policy limits.
+	// QualityPinned preserves the per-play quality during encoder selection.
 	QualityPinned bool `json:",omitempty"`
-	// AllowStreamSizeLimit lets a MediaBrowser playlist request tighten this
-	// plan's video geometry over the authenticated media delivery path.
+	// UserSelectedQuality marks a client request known to come from its quality menu.
+	UserSelectedQuality bool `json:",omitempty"`
+	// AllowStreamSizeLimit carries the quality intent of an Infuse preset
+	// to later playlist requests that supply explicit dimensions.
 	AllowStreamSizeLimit bool `json:",omitempty"`
+	// EncodeMaxWidth and EncodeMaxHeight bound an already necessary video
+	// encode. They leave the original and video copy eligible.
+	EncodeMaxWidth  int `json:",omitempty"`
+	EncodeMaxHeight int `json:",omitempty"`
 	// ScreenMaxHeight limits the output of an already necessary video encode.
 	ScreenMaxHeight int
 	// ToneMap limits apply only to HDR-to-SDR video conversion, never direct
@@ -546,6 +552,8 @@ type PlayExperience struct {
 	StartPaused time.Duration `json:"startPaused,omitempty"`
 	// StartFailure is the reported reason an attempt failed before its first picture.
 	StartFailure string `json:"startFailure,omitempty"`
+	// StartupStalled records playing reports that stayed at the starting position.
+	StartupStalled bool `json:"startupStalled,omitempty"`
 	// BufferEvents counts mid-play stalls after the first picture; Buffering
 	// is their total length (startup excluded).
 	BufferEvents int           `json:"bufferEvents"`

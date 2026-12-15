@@ -7,6 +7,16 @@ func (s *State) HasPendingWatch(uid int64) bool {
 	return s.PendingWatchRevision(uid) != 0
 }
 
+// PendingWatchWrites reports queued and in-flight watch writes.
+func (s *State) PendingWatchWrites() int {
+	if s.pending == nil {
+		return 0
+	}
+	s.pending.mu.Lock()
+	defer s.pending.mu.Unlock()
+	return len(s.pending.entries)
+}
+
 // HasPendingEpisodeWatch reports whether an episode's persisted watch state
 // may be overridden by a queued update in this process.
 func (s *State) HasPendingEpisodeWatch(uid int64) bool {

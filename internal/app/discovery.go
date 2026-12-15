@@ -157,7 +157,7 @@ func (a *App) buildDiscovery() {
 	a.discoveryPersonal.HomeLayout = a.personalize
 	a.discoveryPersonal.NotInterested = a.notInterestedSignals
 	a.discoveryPersonal.AllowedFacts = a.safety.TitleFacts
-	a.overlays = overlays.New(a.db, overlays.Options{CacheDir: filepath.Join(a.opts.DataDir, "cache", "overlays"), Images: a.images, Allowed: a.safety.Allowed, Ratings: a.ratings, FactsFor: a.overlayFacts, PreparePage: a.prepareOverlayPage, Variants: a.artworkVariants, PluginBadges: a.overlayPluginBadgeSets, Taste: func(ctx context.Context, u *core.User) []string {
+	a.overlays = overlays.New(a.db, overlays.Options{CacheDir: filepath.Join(a.localCacheRoot(), "overlays"), Images: a.images, Allowed: a.safety.Allowed, Ratings: a.ratings, FactsFor: a.overlayFacts, PreparePage: a.prepareOverlayPage, Variants: a.artworkVariants, PluginBadges: a.overlayPluginBadgeSets, Taste: func(ctx context.Context, u *core.User) []string {
 		p, err := a.personalize.Taste(ctx, u)
 		if err != nil {
 			return nil
@@ -182,7 +182,7 @@ func (a *App) buildDiscovery() {
 	}})
 	a.discoveryFeatures = &discovery.Features{Watchlist: a.watchlist, Ratings: a.ratings, Overlays: a.overlays, Personal: a.discoveryPersonal, LLM: a.llm, Localize: a.localizedMetadata}
 	a.lang = langfeat.New(langfeat.Options{
-		Dir:           filepath.Join(a.opts.DataDir, "cache", "langfeat"),
+		Dir:           filepath.Join(a.localCacheRoot(), "langfeat"),
 		Gates:         a.languageGates,
 		Translate:     a.languageChat,
 		Transcribe:    a.languageTranscribe,
@@ -471,7 +471,7 @@ func (a *App) sourceArtworkVariants(ctx context.Context, t *core.Title, source c
 		return nil
 	}
 	got, err := source.Images(ctx, ref)
-	if err != nil || (len(got.Posters) == 0 && len(got.Backdrops) == 0) {
+	if err != nil || (len(got.Posters) == 0 && len(got.Backdrops) == 0 && len(got.Thumbs) == 0) {
 		return nil
 	}
 	return &got

@@ -5,6 +5,7 @@ import { useCollectionLibraries } from "../collections/ContentScope";
 // draft, so the page behind it previews it as you go.
 import {
   Badge,
+  type ContextMenuEntry,
   Button,
   Input,
   Select,
@@ -37,6 +38,7 @@ import {
   type ReactNode,
 } from "react";
 import { Link, useLocation } from "react-router-dom";
+import { ActionMenu } from "../../components/ActionMenu";
 import { Drawer } from "../../components/Drawer";
 import { checkLivePreview } from "./previewRatings";
 import { editCollectionHref, newCollectionHref } from "../collections/links";
@@ -48,6 +50,7 @@ import { viewerName } from "../../components/pickers";
 import { t, tn } from "../../i18n";
 import { useLocale } from "../../i18n/react";
 import { api, errorMessage, isAbort } from "../../lib/api";
+import { formatNumber } from "../../lib/format";
 import type { CollectionSpec, Viewer } from "../../lib/contract";
 import {
   MAX_ROWS_PER_LIBRARY_ROW,
@@ -1269,7 +1272,7 @@ function lookLabel(k: LookKind): string {
     case "posters":
       return t("Posters");
     case "landscape":
-      return t("Landscape");
+      return t("Wide cards");
     case "hero":
       return t("Hero");
     case "squares":
@@ -1409,10 +1412,13 @@ function LookSection({
                 type="button"
                 role="radio"
                 aria-checked={on}
-                onClick={() =>
+                onClick={() => {
                   // The row's usual look follows the source; the others are set.
-                  k === usual ? patch({ style: "", card: "" }) : patch(LOOK_VALUES[k])
-                }
+                  const clearBackdrop =
+                    k !== "landscape" && k !== "hero" ? { cleanBackdrop: undefined } : {};
+                  if (k === usual) patch({ style: "", card: "", ...clearBackdrop });
+                  else patch({ ...LOOK_VALUES[k], ...clearBackdrop });
+                }}
                 className={cn(
                   "flex flex-col items-stretch gap-1.5 rounded-lg border p-2 text-left transition-colors",
                   on
@@ -1435,12 +1441,37 @@ function LookSection({
           <p className="text-xs text-fg-muted">
             {listen
               ? t(
-                  "Plex, Vela and Silo show these looks; Jellyfin and Emby keep their own. Tiles and Track list are Vela's listening layouts.",
+                  "Squares and Round work in Plex, Vela and Silo; Tiles and Track list are Vela's listening layouts.",
                 )
-              : t("Plex, Vela and Silo show these looks; Jellyfin and Emby keep their own.")}
+              : t(
+                  "Posters work everywhere. Wide cards show in Vela, Jellyfin, Emby and Apple TV; Hero shows in Plex Web and Vela. Other apps keep clean posters.",
+                )}
           </p>
         ) : null}
       </div>
+      {!collectionCards && !listen && (current === "landscape" || current === "hero") ? (
+        <Line
+          label={t("Card artwork")}
+          hint={
+            look.cleanBackdrop
+              ? t("Shows a plain backdrop without a name or logo.")
+              : t(
+                  "Uses existing titled artwork when available, otherwise adds the logo or title on the backdrop.",
+                )
+          }
+        >
+          <Segmented
+            ariaLabel={t("Card artwork")}
+            size="sm"
+            value={look.cleanBackdrop ? "clean" : "logo"}
+            onChange={(v) => patch({ cleanBackdrop: v === "clean" || undefined })}
+            options={[
+              { value: "logo", label: t("Titled artwork") },
+              { value: "clean", label: t("Clean backdrop") },
+            ]}
+          />
+        </Line>
+      ) : null}
       {!collectionCards ? (
         <>
           <Line
@@ -1475,7 +1506,7 @@ function LookSection({
                 value={triState(look.trailer)}
                 onChange={(v) => patch({ trailer: fromTri(v) })}
                 options={[
-                  { value: "source", label: t("Follow the source") },
+                  { value: "source", label: t("Like the source") },
                   { value: "on", label: t("On") },
                   { value: "off", label: t("Off") },
                 ]}
@@ -2408,6 +2439,8 @@ export function RowDrawer({
   onAddCopy,
   onRemove,
   removeLabel,
+  onSplit,
+  splitCount,
   onChangeSource,
   onTab,
 }: {
@@ -2430,6 +2463,8 @@ export function RowDrawer({
   onAddCopy?: () => void;
   onRemove?: () => void;
   removeLabel?: string;
+  onSplit?: () => void;
+  splitCount?: number;
   onChangeSource: () => void;
   onTab: (tab: "settings" | "content") => void;
 }) {
@@ -2598,6 +2633,30 @@ export function RowDrawer({
     const body = bodyStart.current?.closest<HTMLElement>(".row-drawer-scroll");
     if (body) body.scrollTop = 0;
   }, [state?.kind, picking, row?.id, tab]);
+  const removeActionLabel =
+    removeLabel ??
+    (ctx.editingFor
+      ? row?.placement.mode === "hide"
+        ? t("Show again")
+        : t("Hide for {viewer}", { viewer: viewerName(ctx.editingFor) })
+      : t("Remove from {page}", { page: ctx.pageName }));
+  const splitActionLabel = t("Split into {count} rows", {
+    count: formatNumber(splitCount ?? fanOut.length),
+  });
+  const splitAction =
+    !adding && !viewerOnly && row?.scope.perLibrary && fanOut.length > 1 ? onSplit : undefined;
+  const footerActions: ContextMenuEntry[] = [];
+  if (onRemove) {
+    footerActions.push({
+      key: "remove",
+      label: removeActionLabel,
+      danger: true,
+      onSelect: onRemove,
+    });
+  }
+  if (splitAction) {
+    footerActions.push({ key: "split", label: splitActionLabel, onSelect: splitAction });
+  }
   return (
     <Drawer
       onExitComplete={onExitComplete}
@@ -2641,19 +2700,36 @@ export function RowDrawer({
             </div>
           </div>
         ) : (
-          <div className="flex w-full items-center justify-between">
-            {onRemove ? (
-              <Button variant="ghost" className="text-destructive" onClick={onRemove}>
-                {removeLabel ??
-                  (ctx.editingFor
-                    ? row?.placement.mode === "hide"
-                      ? t("Show again")
-                      : t("Hide for {viewer}", { viewer: viewerName(ctx.editingFor) })
-                    : t("Remove from {page}", { page: ctx.pageName }))}
-              </Button>
-            ) : (
-              <span />
-            )}
+          <div className="flex w-full items-center justify-between gap-2 sm:flex-wrap">
+            <div className="flex items-center gap-2 sm:flex-wrap">
+              {onRemove ? (
+                <Button
+                  variant="ghost"
+                  className="hidden text-destructive sm:inline-flex"
+                  onClick={onRemove}
+                >
+                  {removeActionLabel}
+                </Button>
+              ) : null}
+              {splitAction ? (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className="hidden sm:inline-flex"
+                  onClick={splitAction}
+                >
+                  {splitActionLabel}
+                </Button>
+              ) : null}
+              {footerActions.length ? (
+                <ActionMenu
+                  variant="outline"
+                  className="size-8 sm:hidden"
+                  items={footerActions}
+                  scrollable
+                />
+              ) : null}
+            </div>
             {row ? (
               <div className="flex gap-2">
                 <Button variant="ghost" onClick={onClose}>

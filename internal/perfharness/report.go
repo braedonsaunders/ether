@@ -155,6 +155,7 @@ type Row struct {
 	// viewer's first pass (that viewer's caches cold, the server's warm);
 	// the most work one request of each took.
 	ColdWork, FirstWork Work
+	StatementSamples    []StatementSample `json:"-"`
 	// The page bound of a listing (ApplyPageBound): its worst request's
 	// rows, the rows its rendered titles account for, and their number.
 	PageCounted               bool
@@ -170,6 +171,12 @@ type Row struct {
 	allocBytes, allocs        []int64
 	bytes                     []int64
 	dbTimes, lockWaits        []time.Duration
+}
+
+// StatementSample retains the trace for one measured pass.
+type StatementSample struct {
+	Phase string
+	Trace TraceRecord
 }
 
 // Work is the database work of one request.
@@ -250,6 +257,9 @@ func Summarize(results []Result, trace map[string]TraceRecord, order []Client) [
 			r.SkipCount++
 			r.Skipped = res.Skipped
 			continue
+		}
+		if tr, ok := trace[res.Tag]; ok {
+			r.StatementSamples = append(r.StatementSamples, StatementSample{Phase: res.Phase, Trace: tr})
 		}
 		if !verdict.success() {
 			if len(r.Errors) < 3 {

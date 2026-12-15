@@ -99,7 +99,9 @@ type ArtworkSourceConfig struct {
 	ImageURL         ImageURLFunc
 	Palettes         ArtworkPaletteCache
 	Now              func() time.Time
+	DefaultLanguage  func() string
 	Variants         func(*Title, string) (*ArtworkImages, bool)
+	CachedVariants   func(*Title, string) (*ArtworkImages, bool)
 	Metadata         func(context.Context, ArtworkRequest, Image) Image
 	PluginItem       func(context.Context, *Viewer, Device, RatingKey) (*Title, []Image, error)
 	VirtualSeason    func(context.Context, *User, RatingKey) (*Title, error)

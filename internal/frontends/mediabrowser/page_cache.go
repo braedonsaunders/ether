@@ -153,6 +153,14 @@ func cacheableBrowse(r *http.Request) bool {
 		return false
 	}
 	p := r.URL.Path
+	if caller, _ := r.Context().Value(principalKey{}).(principal); caller.apiKey && strings.EqualFold(p, "/Items") {
+		// Local paths and Arr snapshots can change independently of the
+		// catalogue generations used to cache ordinary browse pages.
+		fields := fieldSet(r)
+		if fields["path"] && fields["providerids"] {
+			return false
+		}
+	}
 	if playlistBrowse(r) {
 		return false
 	}

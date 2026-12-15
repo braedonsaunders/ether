@@ -1509,6 +1509,7 @@ func videoConfig(si *core.StreamInfo, codec string, p []byte, transfer int, dovi
 		if si.Profile == "" {
 			return incomplete("av1 profile")
 		}
+		si.CodecString = codecsString("av01", func(string) []byte { return p })
 		si.Level = int(p[1] & 0x1f)
 		si.BitDepth = 8
 		if p[2]&0x40 != 0 {

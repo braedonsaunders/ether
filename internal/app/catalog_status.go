@@ -36,7 +36,7 @@ func (a *App) refreshCatalogStatus(ctx context.Context) bool {
 // grow with the pending deltas and future releases, so dashboard requests
 // only read the published snapshot.
 func (a *App) startCatalogStatus() {
-	a.background.Start(func(ctx context.Context) {
+	a.workers.Start(func(ctx context.Context) {
 		timer := time.NewTimer(0)
 		defer timer.Stop()
 		for {
@@ -45,12 +45,17 @@ func (a *App) startCatalogStatus() {
 				return
 			case <-timer.C:
 			}
-			readCtx, cancel := context.WithTimeout(ctx, catalogStatusTimeout)
+			sampleCtx, done, admitted := a.background.Enter(ctx)
+			if !admitted {
+				return
+			}
+			readCtx, cancel := context.WithTimeout(sampleCtx, catalogStatusTimeout)
 			changed := a.refreshCatalogStatus(readCtx)
 			cancel()
 			if changed && a.streamRT != nil && a.streamRT.Subscribers() > 0 {
-				a.streamRT.PublishDashboard(ctx)
+				a.streamRT.PublishDashboard(sampleCtx)
 			}
+			done()
 			timer.Reset(catalogStatusInterval)
 		}
 	})

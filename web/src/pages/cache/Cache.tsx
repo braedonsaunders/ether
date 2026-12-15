@@ -21,6 +21,7 @@ import {
 import { useEffect, useState } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { useApp } from "../../app-context";
+import { useInlineConfigError } from "../../components/ConfigProblems";
 import { MoreOptions } from "../../components/ConfigSection";
 import { Drawer } from "../../components/Drawer";
 import { RestartButton } from "../../components/RestartDrawer";
@@ -28,7 +29,7 @@ import { SaveBar, useDraft, useUnsavedGuard } from "../../components/SaveBar";
 import { SettingsRow } from "../../components/SettingsRow";
 import { ToolbarPicker } from "../../components/ToolbarPicker";
 import { ErrorPanel } from "../../components/feedback";
-import { Field, NumberInput } from "../../components/fields";
+import { Field, NumberInput, SecretInput } from "../../components/fields";
 import {
   PageTabBar,
   SettingsViewBar,
@@ -40,10 +41,11 @@ import {
 import { Workspace } from "../../components/workspace";
 import { localized, t, tn, tx } from "../../i18n";
 import { api, apiFetch, ApiError } from "../../lib/api";
+import { configFieldMessage, translateConfigMessage } from "../../lib/config-fields";
 import { formatBytes, formatNumber } from "../../lib/format";
 import { useAsync, useInterval } from "../../lib/hooks";
 import type { ReleaseInfo } from "../../lib/releases";
-import type { EtherConfig } from "../../lib/types";
+import { REDACTED, type EtherConfig } from "../../lib/types";
 import { LibraryCaches } from "../libraries/LibraryCache";
 import { formatDuration, parseDuration, type DurationUnit } from "../settings/duration";
 import { useDiscoverySettings } from "../viewers/sections/WatchlistDefaults";
@@ -299,7 +301,15 @@ function CachePage() {
   const persistent = boot.capabilities?.["cache.persistent"] !== false;
   const policyEditable =
     persistent &&
-    !boot.locked?.some((path) => path.startsWith("cache.") && path !== "cache.memoryBytes");
+    !boot.locked?.some(
+      (path) =>
+        path.startsWith("cache.") &&
+        !["cache.memoryBytes", "cache.nasShare", "cache.username", "cache.password"].includes(
+          path,
+        ) &&
+        !(path === "cache.storage" && boot.environmentLocks?.["cache.nasShare"]),
+    );
+  const env = boot.environmentLocks ?? {};
   const tabs = CACHE_TABS.filter((item) => {
     if (item.key === "preloading") return policyEditable;
     if (item.key === "explorer") return persistent;
@@ -345,9 +355,33 @@ function CachePage() {
   const [unit, setUnit] = useState<"GiB" | "TiB">("GiB");
   const [busy, setBusy] = useState<string | null>(null);
   const cacheConflict = error instanceof ApiError && error.status === 409;
+  const fields = error instanceof ApiError ? error.fields : undefined;
+  const dirProblems =
+    editor === "policy"
+      ? fields?.filter(({ field }) =>
+          ["cache.dir", "cache.nasShare", "cache.password"].includes(field),
+        )
+      : undefined;
+  const dirProblem = dirProblems?.find(({ field }) => field !== "cache.password");
+  const passwordProblem = dirProblems?.find(({ field }) => field === "cache.password");
+  const passwordError = passwordProblem && configFieldMessage(passwordProblem);
+  const dirError = dirProblem && configFieldMessage(dirProblem);
+  useInlineConfigError(error, dirProblems);
   const activeDirectory = live.data?.directory ?? config.data?.cache.dir ?? "";
   const disk = useAsync(() => api.disk(activeDirectory), [activeDirectory]);
-  const patch = (v: Partial<Policy>) => setDraft((d) => (d ? { ...d, ...v } : d));
+  const draftUsesActiveDisk =
+    draft?.storage === "shared" && draft.nasShare
+      ? draft.nasShare === live.data?.policy?.nasShare
+      : draft?.dir === activeDirectory;
+  const patch = (v: Partial<Policy>) => {
+    if (
+      dirProblems?.length &&
+      ["dir", "nasShare", "storage", "username", "password"].some((key) => key in v)
+    ) {
+      setError(null);
+    }
+    setDraft((d) => (d ? { ...d, ...v } : d));
+  };
 
   async function save() {
     const saved = config.data?.cache;
@@ -359,7 +393,9 @@ function CachePage() {
         (Object.keys(draft) as (keyof Policy)[])
           .filter(
             (key) =>
-              key !== "memoryBytes" && JSON.stringify(draft[key]) !== JSON.stringify(saved[key]),
+              key !== "memoryBytes" &&
+              !(key === "dir" && draft.storage === "shared" && draft.nasShare) &&
+              JSON.stringify(draft[key]) !== JSON.stringify(saved[key]),
           )
           .map((key) => [key, draft[key]]),
       );
@@ -575,7 +611,7 @@ function CachePage() {
               {t(
                 "{error}. Cache writes are suspended until the mount and database are available.",
                 {
-                  error: snap.storageError,
+                  error: translateConfigMessage(snap.storageError),
                 },
               )}
             </div>
@@ -1482,7 +1518,10 @@ function CachePage() {
       />
       <Drawer
         open={editor !== null}
-        onClose={() => setEditor(null)}
+        onClose={() => {
+          setError(null);
+          setEditor(null);
+        }}
         title={
           editor === "profiles"
             ? t("Choose a cache profile")
@@ -1512,6 +1551,7 @@ function CachePage() {
                 variant="ghost"
                 onClick={() => {
                   reset();
+                  setError(null);
                   setEditor(null);
                   setProfileChoice(null);
                 }}
@@ -1564,6 +1604,7 @@ function CachePage() {
                   type="button"
                   role="radio"
                   aria-checked={draft.storage !== "shared"}
+                  disabled={!!env["cache.storage"]}
                   onClick={() => patch({ storage: "local" })}
                   className={cn(
                     "rounded-xl border p-3 text-left transition",
@@ -1597,7 +1638,7 @@ function CachePage() {
                   <span className="mt-1 block text-xs text-fg-muted">
                     {snap?.clustered
                       ? t("One library and budget across your cluster.")
-                      : t("Keep your cache on a mounted network share.")}
+                      : t("Keep your cache on a network share.")}
                   </span>
                 </button>
               </div>
@@ -1605,31 +1646,94 @@ function CachePage() {
                 <p className="rounded-lg bg-primary/5 p-3 text-xs leading-relaxed text-fg-muted">
                   {snap?.clustered
                     ? t(
-                        "Mount the same NAS share on every participating node. Each node may use a different mount path. Budgets, retention, pins, and preloading are shared; saving this policy updates all members of the pool.",
+                        "Use the same NAS share across your cluster. If you mounted it yourself, each server can use its own folder path.",
                       )
-                    : t(
-                        "Mount your NAS share on this server and choose a dedicated folder. Your media cache lives on the NAS; its database stays on this server. No cluster is required. To let multiple Ether servers use the same cache folder, connect them in a cluster first.",
-                      )}
+                    : t("Enter a NAS share or choose a folder you already mounted.")}
                 </p>
               )}
               <Field
-                label={
-                  draft.storage === "shared"
-                    ? t("NAS mount path on this node")
-                    : t("Cache directory")
-                }
+                label={draft.storage === "shared" ? t("Share") : t("Cache directory")}
                 htmlFor="cache-dir"
-                hint={t(
-                  "Changing storage or its folder requires a node restart. Existing cache bytes stay in their original folder.",
-                )}
+                error={dirError}
+                hint={
+                  env["cache.nasShare"] && draft.storage === "shared"
+                    ? t("Set by the environment")
+                    : undefined
+                }
               >
                 <Input
                   id="cache-dir"
-                  value={draft.dir}
-                  onChange={(e) => patch({ dir: e.target.value })}
-                  placeholder={draft.storage === "shared" ? "/mnt/media-cache" : undefined}
+                  aria-invalid={dirError ? true : undefined}
+                  aria-describedby={dirError ? "cache-dir-error" : undefined}
+                  disabled={draft.storage === "shared" && !!env["cache.nasShare"]}
+                  value={draft.storage === "shared" ? draft.nasShare || draft.dir : draft.dir}
+                  onChange={(e) => {
+                    const value = e.target.value;
+                    if (draft.storage !== "shared") {
+                      patch({ dir: value });
+                    } else if (/^(smb:|\/\/|\\\\)/i.test(value.trim())) {
+                      patch({ nasShare: value });
+                    } else {
+                      patch({ dir: value, nasShare: "" });
+                    }
+                  }}
+                  placeholder={draft.storage === "shared" ? "smb://nas/share/folder" : undefined}
                 />
               </Field>
+              {draft.storage === "shared" && draft.nasShare && (
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <Field
+                    label={t("Username (optional)")}
+                    htmlFor="nas-username"
+                    hint={env["cache.username"] ? t("Set by the environment") : undefined}
+                  >
+                    <Input
+                      id="nas-username"
+                      autoComplete="off"
+                      disabled={!!env["cache.username"]}
+                      value={draft.username ?? ""}
+                      onChange={(e) => patch({ username: e.target.value })}
+                    />
+                  </Field>
+                  <Field
+                    label={t("Password (optional)")}
+                    htmlFor="nas-password"
+                    error={passwordError}
+                    hint={env["cache.password"] ? t("Set by the environment") : undefined}
+                  >
+                    {draft.password === REDACTED ? (
+                      <div className="flex min-h-9 items-center justify-between gap-2">
+                        <span className="text-sm text-fg-muted">{t("Saved")}</span>
+                        <Button
+                          id="nas-password"
+                          type="button"
+                          size="sm"
+                          variant="secondary"
+                          disabled={!!env["cache.password"]}
+                          onClick={() => patch({ password: "" })}
+                        >
+                          {t("Change password")}
+                        </Button>
+                      </div>
+                    ) : (
+                      <SecretInput
+                        id="nas-password"
+                        disabled={!!env["cache.password"]}
+                        invalid={!!passwordError}
+                        value={draft.password ?? ""}
+                        onChange={(password) => patch({ password })}
+                      />
+                    )}
+                  </Field>
+                </div>
+              )}
+              {draft.storage !== "shared" && (
+                <p className="text-xs text-fg-muted">
+                  {t(
+                    "Changing storage or its folder requires a node restart. Existing cache bytes stay in their original folder.",
+                  )}
+                </p>
+              )}
             </section>
 
             <SettingsSection title={t("Budget & retention")}>
@@ -1641,14 +1745,14 @@ function CachePage() {
                     {t(
                       "A disk budget of 0 allows unlimited space. Choose No disk cache under Back to presets to turn it off.",
                     )}
-                    {disk.data && draft.dir === activeDirectory && (
+                    {disk.data && draftUsesActiveDisk && (
                       <span className="mt-1.5 flex items-center gap-1.5 text-xs text-fg-muted">
                         <HardDrive size={12} aria-hidden />
                         {t("{size} currently free", { size: formatBytes(disk.data.freeBytes) })}
                       </span>
                     )}
                     {disk.data &&
-                      draft.dir === activeDirectory &&
+                      draftUsesActiveDisk &&
                       enabled &&
                       draft.budgetBytes > 0 &&
                       draft.budgetBytes - used > disk.data.freeBytes && (

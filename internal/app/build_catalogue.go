@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"path/filepath"
+	"runtime"
 
 	"github.com/braedonsaunders/ether/internal/admin"
 	"github.com/braedonsaunders/ether/internal/catalog"
@@ -13,6 +14,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/tmdb"
 	"github.com/braedonsaunders/ether/internal/tvdb"
+	"golang.org/x/sync/semaphore"
 )
 
 func (a *App) loadLibraryPolicies(ctx context.Context) catalog.LibraryPolicies {
@@ -73,12 +75,17 @@ func (a *App) buildCatalogue(ctx context.Context, cfg config.Config) error {
 			return fmt.Errorf("open catalogue readers: %w", err)
 		}
 		a.closers = append(a.closers, func() { _ = reader.Close() })
-		const sqliteBrowseCapacity = 4
+		// WAL allows concurrent readers. Size the interactive pool for
+		// bursts without letting a large host open unbounded connections.
+		sqliteBrowseCapacity := min(16, runtime.GOMAXPROCS(0))
 		browseReader, err := store.OpenSQLiteReader(path, sqliteBrowseCapacity)
 		if err != nil {
 			return fmt.Errorf("open interactive catalogue readers: %w", err)
 		}
 		a.closers = append(a.closers, func() { _ = browseReader.Close() })
+		a.sqliteReadGate = store.NewCatalogueReadGate(browseReader)
+		a.sqliteBulkAdmission = semaphore.NewWeighted(int64(sqliteBrowseCapacity))
+		a.sqliteBulkRender = semaphore.NewWeighted(int64(max(1, sqliteBrowseCapacity/2)))
 		opts = append(opts, catalog.WithMetadataReader(reader), catalog.WithCatalogueReader(browseReader))
 		if a.perf != nil {
 			a.perf.catalogueReadDB = browseReader

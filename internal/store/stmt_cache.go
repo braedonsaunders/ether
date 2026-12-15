@@ -4,20 +4,26 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"errors"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"modernc.org/sqlite"
 )
 
+var sqliteCachedDriver *stmtDriver
+
 func init() {
+	configureSQLiteRuntime()
 	probe, err := sql.Open("sqlite", ":memory:")
 	if err != nil {
 		panic(err)
 	}
 	inner := probe.Driver()
 	_ = probe.Close()
-	sql.Register("sqlite-cached", &stmtDriver{inner: inner})
+	sqliteCachedDriver = &stmtDriver{inner: inner}
+	sql.Register("sqlite-cached", sqliteCachedDriver)
 }
 
 // stmtDriver hides the SQLite connection's Queryer and Execer so database/sql
@@ -55,14 +61,16 @@ type stmtRank struct {
 }
 
 type stmtConn struct {
-	inner        driver.Conn
-	mu           sync.Mutex
-	free         map[string][]driver.Stmt
-	rank         map[string]stmtRank
-	clock        uint64
-	reserved     bool
-	freeEntries  int
-	freeOverhead int
+	inner            driver.Conn
+	mu               sync.Mutex
+	free             map[string][]driver.Stmt
+	rank             map[string]stmtRank
+	clock            uint64
+	reserved         bool
+	freeEntries      int
+	freeOverhead     int
+	backgroundRetire bool
+	discarded        atomic.Bool
 	// gate admits one writer at a time among this process's connections to
 	// the database; inTx is set while this connection's write transaction
 	// holds it. database/sql uses a connection from one goroutine at a time.
@@ -128,7 +136,7 @@ func (c *stmtConn) prepare(ctx context.Context, query string) (driver.Stmt, erro
 		prepared, err = c.inner.Prepare(query)
 	}
 	if err != nil {
-		return nil, c.gate.observeIO(err)
+		return nil, c.observeIO(err)
 	}
 	return stmtHold{owner: c, query: query, inner: prepared}, nil
 }
@@ -291,7 +299,7 @@ func (c *stmtConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.T
 	} else {
 		tx, err = c.inner.Begin() //nolint:staticcheck // driver wrapper: fall back to the inner driver's legacy method
 	}
-	err = c.gate.observeIO(err)
+	err = c.observeIO(err)
 	if err == nil && !opts.ReadOnly {
 		if rec := recorderFrom(ctx); rec != nil {
 			rec.beganWrite()
@@ -310,26 +318,43 @@ func (c *stmtConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.T
 
 func (c *stmtConn) ResetSession(ctx context.Context) error {
 	if reset, ok := c.inner.(driver.SessionResetter); ok {
-		return reset.ResetSession(ctx)
+		return c.observeIO(reset.ResetSession(ctx))
 	}
 	return nil
 }
 
 func (c *stmtConn) Ping(ctx context.Context) error {
 	if ping, ok := c.inner.(driver.Pinger); ok {
-		return c.gate.observeIO(ping.Ping(ctx))
+		return c.observeIO(ping.Ping(ctx))
 	}
 	return nil
 }
 
 func (c *stmtConn) IsValid() bool {
-	if valid, ok := c.inner.(driver.Validator); ok {
-		return valid.IsValid()
+	if valid, ok := c.inner.(driver.Validator); ok && !valid.IsValid() {
+		if c.backgroundRetire {
+			c.discarded.Store(true)
+		}
+		return false
 	}
 	return true
 }
 
 func (c *stmtConn) Close() error {
+	if c.backgroundRetire && c.discarded.Load() {
+		return retireSQLiteConnection(c.closeNative)
+	}
+	return c.closeNative()
+}
+
+func (c *stmtConn) observeIO(err error) error {
+	if c.backgroundRetire && errors.Is(err, driver.ErrBadConn) {
+		c.discarded.Store(true)
+	}
+	return c.gate.observeIO(err)
+}
+
+func (c *stmtConn) closeNative() error {
 	c.mu.Lock()
 	for _, list := range c.free {
 		for _, stmt := range list {
@@ -347,6 +372,7 @@ func (c *stmtConn) Close() error {
 		c.reserved = false
 	}
 	c.mu.Unlock()
+
 	return c.gate.observeIO(c.inner.Close())
 }
 
@@ -373,7 +399,7 @@ func (s stmtHold) Query(args []driver.Value) (driver.Rows, error) {
 }
 
 func (s stmtHold) ExecContext(ctx context.Context, args []driver.NamedValue) (_ driver.Result, err error) {
-	defer func() { s.owner.gate.observeIO(err) }()
+	defer func() { s.owner.observeIO(err) }()
 	kind := classifySQL(s.query, false)
 	release, err := s.owner.admitWrite(ctx, kind)
 	if err != nil {
@@ -422,10 +448,10 @@ func (s stmtHold) QueryContext(ctx context.Context, args []driver.NamedValue) (d
 	rows, err := s.queryRows(ctx, args, kind)
 	if err != nil {
 		release()
-		return nil, s.owner.gate.observeIO(err)
+		return nil, s.owner.observeIO(err)
 	}
 	if s.owner.gate != nil {
-		rows = ioRows{rowsExtras: rowsExtras{rows}, gate: s.owner.gate}
+		rows = ioRows{rowsExtras: rowsExtras{rows}, observe: s.owner.observeIO}
 	}
 	if gated {
 		return &gatedRows{rowsExtras: rowsExtras{rows}, release: release}, nil

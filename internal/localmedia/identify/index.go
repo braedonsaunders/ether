@@ -739,3 +739,9 @@ func (ix *index) nfoFor(it item, fc folderContext, parsed parsedName) (nfoData, 
 	}
 	return nfoData{}, false
 }
+
+// TitleFolder returns the relative title folder according to the scanner's
+// season and extras directory conventions. A flat file returns an empty path.
+func TitleFolder(rel string) string {
+	return contextFor(rel, false).titleFolder
+}

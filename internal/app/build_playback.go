@@ -317,10 +317,14 @@ func (a *App) buildEncoder(ctx context.Context, cfg config.Config) error {
 			}
 			rctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 			defer cancel()
-			log.Warn("recovering failed encoder input", "session", id, "at", at, "err", failure)
+			log.Warn("recovering failed encoder run", "session", id, "at", at, "err", failure)
 			var recoverErr error
 			if a.frontends != nil && a.frontends.broker != nil && a.frontends.broker.HasBinding(id) {
-				recoverErr = a.frontends.broker.Recover(rctx, id, input, at)
+				broker := a.frontends.broker
+				if errors.Is(failure, transcode.ErrStartupOutput) {
+					broker.NoteEncoderStartupFailure(rctx, id, input)
+				}
+				recoverErr = broker.Recover(rctx, id, input, at)
 			}
 			if recoverErr != nil {
 				log.Warn("encoder recovery exhausted", "session", id, "err", recoverErr)

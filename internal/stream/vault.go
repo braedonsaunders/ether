@@ -81,12 +81,14 @@ func (e *Engine) openRecord(ctx context.Context, releaseID, feedbackID string, r
 		if err != nil {
 			return nil, err
 		}
-		if excluded := view.doc.MetaValue(nzb.MetaRuntimeExcluded); excluded != "" {
-			rel.doc.Meta = maps.Clone(rel.doc.Meta)
-			if rel.doc.Meta == nil {
-				rel.doc.Meta = make(map[string][]string)
+		rel.doc.Meta = maps.Clone(rel.doc.Meta)
+		for _, typ := range []string{nzb.MetaRuntimeExcluded, nzb.MetaNonVideo} {
+			if value := view.doc.MetaValue(typ); value != "" {
+				if rel.doc.Meta == nil {
+					rel.doc.Meta = make(map[string][]string)
+				}
+				rel.doc.Meta[typ] = []string{value}
 			}
-			rel.doc.Meta[nzb.MetaRuntimeExcluded] = []string{excluded}
 		}
 		err = rel.useTargetSlots(view)
 		e.release(view)
@@ -132,6 +134,7 @@ func (r *release) useTargetSlots(view *release) error {
 			}
 		}
 		selected[pf] = true
+		pf.file.RepairOnly = f.RepairOnly
 		if pf.file.Obfuscated && !f.Obfuscated && f.Info.Kind != nzb.KindUnknown {
 			pf.file.Name, pf.file.Info, pf.file.Obfuscated = f.Name, f.Info, false
 			r.archives.Store(nil)
@@ -140,7 +143,9 @@ func (r *release) useTargetSlots(view *release) error {
 		pf.segBase = v.segBase
 		base = v.segBase + f.SegmentCount() + 1
 	}
-	if _, ok := r.doc.EpisodeHint(); ok {
+	_, episode := r.doc.EpisodeHint()
+	hint, _ := r.doc.NonVideoHint()
+	if episode || hint.ExplicitFile {
 		r.targetFiles = selected
 	}
 	base = max(base, initialSegmentBase(r.doc))

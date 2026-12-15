@@ -58,13 +58,8 @@ func MonitorSQLite(path string) (*SQLiteMonitor, context.CancelFunc) {
 
 // OpenSQLiteReader opens a separate read-only pool for interactive reads.
 func OpenSQLiteReader(path string, connections int) (*sql.DB, error) {
-	db, err := sql.Open("sqlite-cached", sqliteReadDSN(path, "250"))
-	if err != nil {
-		return nil, err
-	}
-	db.SetMaxOpenConns(connections)
-	db.SetMaxIdleConns(connections)
-	return db, nil
+	dsn := sqliteFileURI(path) + "?mode=ro&cache=private"
+	return openSQLitePool(dsn, connections, "busy_timeout(250)", "query_only(1)"), nil
 }
 
 func (m *SQLiteMonitor) run(ctx context.Context, path string) {
@@ -138,10 +133,9 @@ func (g *writeGate) observeIO(err error) error {
 
 type ioRows struct {
 	rowsExtras
-	gate *writeGate
+	observe func(error) error
 }
 
-func (r ioRows) NextResultSet() error { return r.gate.observeIO(r.rowsExtras.NextResultSet()) }
-
-func (r ioRows) Next(dest []driver.Value) error { return r.gate.observeIO(r.Rows.Next(dest)) }
-func (r ioRows) Close() error                   { return r.gate.observeIO(r.Rows.Close()) }
+func (r ioRows) NextResultSet() error           { return r.observe(r.rowsExtras.NextResultSet()) }
+func (r ioRows) Next(dest []driver.Value) error { return r.observe(r.Rows.Next(dest)) }
+func (r ioRows) Close() error                   { return r.observe(r.Rows.Close()) }

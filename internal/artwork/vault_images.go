@@ -205,9 +205,11 @@ func (im *Images) recordVaultUse(ctx context.Context, key string) {
 		if im.vault.queue.promote(hash) {
 			return
 		}
-		err := im.vault.promote(ctx, hash)
-		if err != nil {
-			im.log.Debug("could not keep artwork", "error", err)
+		// The vault loop writes it with its next pass; a full queue drops it
+		// and the next request for this image asks again.
+		select {
+		case im.vault.keeps <- hash:
+		default:
 		}
 		return
 	}

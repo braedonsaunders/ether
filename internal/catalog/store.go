@@ -84,6 +84,16 @@ func (c *Catalog) minuteBucket() int64 {
 // Production never calls it.
 func (c *Catalog) FreezeCacheMinute() { c.frozenMinute.Store(true) }
 
+type storedTitleRead struct {
+	ctx context.Context
+	db  *sql.DB
+	key core.RatingKey
+}
+
+func (r storedTitleRead) Scan(dest ...any) error {
+	return store.ScanRead(r.ctx, r.db, `SELECT `+titleCols+`,detail_at FROM catalog_titles WHERE key=?`, []any{int64(r.key)}, dest...)
+}
+
 func (c *Catalog) loadByKey(ctx context.Context, key core.RatingKey) (*storedTitle, error) {
 	gen := c.writeGen.Load()
 	minBucket := c.minuteBucket()
@@ -92,7 +102,7 @@ func (c *Catalog) loadByKey(ctx context.Context, key core.RatingKey) (*storedTit
 	if cached, ok := c.storedSnapshot(ctx, key, gen, minBucket); ok {
 		return &cached, nil
 	}
-	row := c.metadataReader(ctx).QueryRowContext(ctx, `SELECT `+titleCols+`,detail_at FROM catalog_titles WHERE key=?`, int64(key))
+	row := storedTitleRead{ctx: ctx, db: c.metadataReader(ctx), key: key}
 	var detailAt int64
 	st, err := scanTitle(extraScan{row, []any{&detailAt}})
 	if errors.Is(err, sql.ErrNoRows) {
@@ -157,7 +167,7 @@ func (c *Catalog) readStoredBatch(ctx context.Context, keys []core.RatingKey) (m
 		return out, nil
 	}
 	ph, args := c.hydrationKeys(missing)
-	rows, err := c.metadataReader(ctx).QueryContext(ctx, `SELECT `+titleCols+`,detail_at FROM catalog_titles WHERE key IN (`+ph+`)`, args...)
+	rows, err := store.QueryRead(ctx, c.metadataReader(ctx), `SELECT `+titleCols+`,detail_at FROM catalog_titles WHERE key IN (`+ph+`)`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -1660,6 +1670,9 @@ func upsertTitleRow(ctx context.Context, tx *sql.Tx, t core.Title, o upsertOpts,
 		if _, err := tx.ExecContext(ctx, `INSERT INTO catalog_remote_trailers(key, name, url) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET name=excluded.name, url=excluded.url WHERE catalog_remote_trailers.name<>excluded.name OR catalog_remote_trailers.url<>excluded.url`, int64(t.Key), t.RemoteTrailerName, t.RemoteTrailerURL); err != nil {
 			return err
 		}
+	}
+	if err := saveTitledBackdrop(ctx, tx, t, o); err != nil {
+		return err
 	}
 	if o.releaseDates != nil && t.Type == core.TypeMovie {
 		if err := saveHomeReleases(ctx, tx, t, o.releaseDates, now); err != nil {

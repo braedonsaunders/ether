@@ -83,12 +83,16 @@ func (m *Manager) noteStreamRefusal(ctx context.Context, user *core.User, key co
 			title, _ = lookup.StoredTitle(ctx, key)
 		}
 	}
-	m.ReportPlaybackFailure(ctx, user, key, title, caps, err)
+	m.reportPlaybackFailure(ctx, user, key, title, caps, err, started)
 	m.publishPlaybackAttempt(ctx, user, key, title, caps, started, m.now(), err, "", "refusal")
 }
 
 // ReportPlaybackFailure publishes a terminal failure that has no source session.
 func (m *Manager) ReportPlaybackFailure(ctx context.Context, user *core.User, key core.RatingKey, title *core.Title, caps core.ClientCaps, err error) {
+	m.reportPlaybackFailure(ctx, user, key, title, caps, err, time.Time{})
+}
+
+func (m *Manager) reportPlaybackFailure(ctx context.Context, user *core.User, key core.RatingKey, title *core.Title, caps core.ClientCaps, err error, requested time.Time) {
 	if m.deps.Events == nil || user == nil || !events.ReportablePlaybackFailure(ctx, caps, err) {
 		return
 	}
@@ -100,7 +104,7 @@ func (m *Manager) ReportPlaybackFailure(ctx context.Context, user *core.User, ke
 			title, _ = lookup.StoredTitle(ctx, key)
 		}
 	}
-	m.deps.Events.PublishPlaybackAttemptFailure(ctx, "admission", user, key, title, caps, err, OwnerError(err), time.Time{})
+	m.deps.Events.PublishPlaybackAttemptFailure(ctx, "admission", user, key, title, caps, err, OwnerError(err), requested)
 }
 
 // NotePlaybackAttempt records a frontend refusal before a source session exists.

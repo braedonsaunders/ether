@@ -3,6 +3,7 @@ package resolver
 import (
 	"context"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -49,7 +50,7 @@ func (s *Service) prepareSeriesYears(ctx context.Context, t *core.Title, sreq co
 	}
 	years := map[int]bool{}
 	for _, rel := range results {
-		y := releaseparse.EpisodeSeriesYear(rel.Name, rel.Info.Year)
+		y := episodeSeriesYearFor(rel, t, sreq)
 		if !releaseparse.SeriesYearMatches(y, sreq.Year) && !longRunningEpisodeYear(rel, t, sreq, y) {
 			years[y] = true
 		}
@@ -133,8 +134,23 @@ func longRunningEpisodeYear(rel core.Release, t *core.Title, req core.SearchRequ
 
 // seriesYearGuessed reports an episode release accepted despite a series
 // year that differs from the show's.
-func seriesYearGuessed(rel core.Release, sreq core.SearchRequest) bool {
-	return sreq.Type == core.TypeEpisode && !releaseparse.SeriesYearMatches(releaseparse.EpisodeSeriesYear(rel.Name, rel.Info.Year), sreq.Year)
+func seriesYearGuessed(rel core.Release, t *core.Title, sreq core.SearchRequest) bool {
+	return sreq.Type == core.TypeEpisode && !releaseparse.SeriesYearMatches(episodeSeriesYearFor(rel, t, sreq), sreq.Year)
+}
+
+func episodeSeriesYearFor(rel core.Release, t *core.Title, req core.SearchRequest) int {
+	year := releaseparse.EpisodeSeriesYear(rel.Name, rel.Info.Year)
+	parsedTitle := strings.TrimSpace(rel.Info.Title)
+	if year == 0 || len(parsedTitle) != 4 || parsedTitle != strconv.Itoa(year) ||
+		!releaseparse.EpisodeSeriesYearIsTitle(rel.Name) {
+		return year
+	}
+	for _, title := range expectedTitlesFor(t, req) {
+		if releaseparse.TitlesMatch(parsedTitle, title) {
+			return 0
+		}
+	}
+	return year
 }
 
 // hasSeriesNamesake asks only on use and caches bounded catalogue answers.

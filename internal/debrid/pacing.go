@@ -95,7 +95,7 @@ type accountPacer struct {
 	answers                                         *answerStore
 	learned                                         *lru.Cache[answerKey, learnedAnswer]
 	acquiring                                       map[string]*hashOwner
-	keepSends                                       map[string]*hashOwner
+	keepSends                                       map[string]time.Time
 	api                                             APICallStats
 	onPause                                         func(*accountPacer, time.Time, bool)
 	onAddPause                                      func()
@@ -158,6 +158,7 @@ func (p *accountPacer) clock() time.Time {
 // Capture the account generations and priority at admission. A response can
 // arrive after another request started a wait or a warm-up became a Play.
 type admission struct {
+	keepAt     time.Time
 	generation uint64
 	waitUntil  time.Time
 	duringWait bool
@@ -201,18 +202,28 @@ func (p *accountPacer) reserve(ctx context.Context, add bool) (admission, func()
 		if err != nil {
 			return admission{}, nil, err
 		}
-		if err := ctx.Err(); err != nil {
-			return admission{}, nil, err
-		}
 		waiting = p.waiting
 		if !add {
 			waiting -= p.spacingWaiters
 		}
-		if !next.IsZero() && core.KeepWork(ctx) {
-			return admission{}, nil, &core.SourceCooldownError{Account: p.kind, Until: next, Cause: core.ErrBudgetExhausted}
+		switch {
+		case ctx.Err() != nil:
+			err = ctx.Err()
+		case !next.IsZero() && core.KeepWork(ctx):
+			err = &core.SourceCooldownError{Account: p.kind, Until: next, Cause: core.ErrBudgetExhausted}
+		case !next.IsZero() || waiting > 0 || p.foreground > 0 || p.clock().Before(p.until):
+			err = core.ErrBudgetExhausted
 		}
-		if !next.IsZero() || waiting > 0 || p.foreground > 0 || p.clock().Before(p.until) {
-			return admission{}, nil, core.ErrBudgetExhausted
+		if err != nil {
+			if !slot.keepAt.IsZero() {
+				p.mu.Unlock()
+				refundErr := p.refundKeepAdmission(ctx, slot.keepAt)
+				p.mu.Lock()
+				if refundErr != nil {
+					return admission{}, nil, refundErr
+				}
+			}
+			return admission{}, nil, err
 		}
 		p.background++
 		slot.generation = p.generation
@@ -412,7 +423,15 @@ func pacedCall[T any](ctx context.Context, p *accountPacer, r apiRequest, add bo
 	}
 	var delay time.Duration
 	r.retryDelay = &delay
+	if !slot.keepAt.IsZero() {
+		r.dispatched = new(bool)
+	}
 	value, err := request(ctx, r)
+	if r.dispatched != nil && !*r.dispatched {
+		if refundErr := p.refundKeepAdmission(ctx, slot.keepAt); refundErr != nil {
+			err = errors.Join(err, refundErr)
+		}
+	}
 	if !errors.Is(err, ErrRateLimited) {
 		release()
 		return value, err

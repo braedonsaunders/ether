@@ -820,6 +820,10 @@
     "code": "// IsExpandJobRunning reports whether a background expansion job with dedupKey\n// is currently running for pluginID.\nfunc (m *Manager) IsExpandJobRunning(pluginID, dedupKey string) bool {\n\tif m == nil || pluginID == \"\" || dedupKey == \"\" {\n\t\treturn false\n\t}\n\tkey := pluginID + \"|expand|\" + dedupKey\n\tif v, ok := m.jobs.Load(key); ok {\n\t\tstate := v.(*actionJob).snapshot().State\n\t\treturn state == \"running\" || state == \"queued\"\n\t}\n\treturn false\n}"
   },
   {
+    "path": "internal/plugins/action_jobs.go#*Manager.WaitForExpandJob",
+    "code": "// WaitForExpandJob waits for the current expansion job, including its\n// completion callback. It returns immediately if no job has been registered.\nfunc (m *Manager) WaitForExpandJob(ctx context.Context, pluginID, dedupKey string) error {\n\tv, ok := m.jobs.Load(pluginID + \"|expand|\" + dedupKey)\n\tif !ok {\n\t\treturn nil\n\t}\n\tselect {\n\tcase \u003c-v.(*actionJob).done:\n\t\treturn nil\n\tcase \u003c-ctx.Done():\n\t\treturn ctx.Err()\n\t}\n}"
+  },
+  {
     "path": "internal/plugins/action_jobs.go#*Manager.StartExpandJob",
     "code": "// StartExpandJob starts a lowered-priority background expansion job for\n// (pluginID, dedupKey) sharing the plugin's ActionJobConcurrency = 2 background\n// pool (never ResolverJobConcurrency). If a job for dedupKey is already running,\n// it returns started=false, err=nil. If two background jobs are already running\n// for pluginID, it returns ErrJobsBusy.\nfunc (m *Manager) StartExpandJob(pluginID, routePath, dedupKey string, fn func(ctx context.Context, run *ExpandJobRunner) error) (bool, error) {\n\treturn m.StartExpandJobPriority(pluginID, routePath, dedupKey, false, fn, nil)\n}"
   },

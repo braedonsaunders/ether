@@ -17,7 +17,7 @@ func (a *App) pruneArtworkCache(ctx context.Context) (int64, error) {
 		return 0, nil
 	}
 	cutoff := time.Now().Add(-time.Duration(days) * 24 * time.Hour)
-	base := filepath.Join(a.opts.DataDir, "cache")
+	base := a.localCacheRoot()
 	renderedKey := func(key string) bool {
 		return len(key) == 24 && strings.Trim(key, "0123456789abcdef") == ""
 	}

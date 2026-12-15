@@ -421,7 +421,20 @@ func (s *Service) PublishedViews(ctx context.Context) ([]frontend.View, error) {
 }
 
 func (s *Service) storedViews(ctx context.Context, v *core.User) ([]frontend.View, error) {
-	libs, err := s.d.PluginLibraries.Libraries(ctx)
+	if v == nil || frontend.RequestMemoFrom(ctx) == nil || !reqmemo.Active(ctx) {
+		return s.loadStoredViews(ctx, v)
+	}
+	views, err := reqmemo.Do(ctx, "experience:stored-views:"+strconv.FormatInt(v.ID, 10), func() ([]frontend.View, error) {
+		return s.loadStoredViews(ctx, v)
+	})
+	// Search narrows this slice in place. Keep the request snapshot intact.
+	return slices.Clone(views), err
+}
+
+func (s *Service) loadStoredViews(ctx context.Context, v *core.User) ([]frontend.View, error) {
+	libs, err := reqmemo.Do(ctx, "experience:pluginlibs", func() ([]core.Library, error) {
+		return s.d.PluginLibraries.Libraries(ctx)
+	})
 	if err != nil {
 		return nil, err
 	}

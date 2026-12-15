@@ -140,11 +140,9 @@ func (s *multiFileSource) Close() error {
 	return err
 }
 
-// NoteFileUnreadable marks a file's root offline after a playback
-// read or open failure (spec item 5: offline deletes nothing). The
-// next successful scan marks it online again. It lets mid-play
-// failover stop offering this root's files at once, instead of
-// retrying a dead disk for every alternate.
+// NoteFileUnreadable checks the root after a playback read or open failure.
+// Only a root that cannot be listed, or has gone empty despite its indexed
+// file, is taken offline until its next successful scan.
 func (s *Service) NoteFileUnreadable(ctx context.Context, fileID int64) error {
 	f, err := s.GetFile(ctx, fileID)
 	if err != nil {
@@ -154,6 +152,18 @@ func (s *Service) NoteFileUnreadable(ctx context.Context, fileID int64) error {
 	if err != nil {
 		return err
 	}
+	return s.notePlaybackRootFailure(ctx, root)
+}
+
+func (s *Service) notePlaybackRootFailure(ctx context.Context, root Root) error {
+	folder, err := os.Open(root.Path)
+	if err == nil {
+		entries, readErr := folder.Readdirnames(1)
+		_ = folder.Close()
+		if len(entries) > 0 && (readErr == nil || errors.Is(readErr, io.EOF)) {
+			return nil
+		}
+	}
 	_, err = s.applyRootStatus(ctx, root, RootStatus{Reason: "drive offline"}, false, 0)
 	return err
 }
@@ -161,7 +171,7 @@ func (s *Service) NoteFileUnreadable(ctx context.Context, fileID int64) error {
 func (s *Service) failHook(root Root, fileID int64) func() {
 	return func() {
 		ctx := context.Background()
-		if _, err := s.applyRootStatus(ctx, root, RootStatus{Reason: "drive offline"}, false, 0); err != nil {
+		if err := s.notePlaybackRootFailure(ctx, root); err != nil {
 			s.log.DebugContext(ctx, "could not mark local root offline", "file", fileID, "err", err)
 		}
 	}
@@ -170,16 +180,15 @@ func (s *Service) failHook(root Root, fileID int64) func() {
 // OpenSource opens a local file as a playback source: a single file
 // (including .iso images, expanded downstream), stacked parts as
 // one stream, or a disc folder's main feature. A read failure mid-
-// play is reported as core.ErrSourceUnavailable and marks the root
-// offline, so the playback manager fails over to a streaming
-// release the way it does for a dead debrid link. .strm files are
+// play returns core.ErrSourceUnavailable so the playback manager can
+// fail over. A root that is itself unavailable stops offering releases. .strm files are
 // refused here: they are links, resolved at prepare time only.
 func (s *Service) OpenSource(ctx context.Context, fileID int64, releaseID string) (core.MediaSource, error) {
 	return s.openSource(ctx, fileID, "", releaseID)
 }
 
 func (s *Service) openSource(ctx context.Context, fileID int64, guid, releaseID string) (core.MediaSource, error) {
-	full, root, f, err := s.libraryFilePath(ctx, fileID)
+	full, root, f, err := s.playbackFilePath(ctx, fileID)
 	if err != nil {
 		return nil, err
 	}

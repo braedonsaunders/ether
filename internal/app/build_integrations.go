@@ -46,8 +46,14 @@ func (a *App) buildIntegrations(ctx context.Context, cfg config.Config) error {
 			}
 			return false
 		},
-		FreeBytes: func() (int64, error) { return admin.DiskFree(a.cache.Directory()) },
-		Remember:  a.playback.Remember, Logger: a.log.With("component", "managed-cache"),
+		FreeBytes: func() (int64, error) {
+			if usage := a.cache.NASDiskUsage(); usage != nil {
+				_, free, err := usage()
+				return free, err
+			}
+			return admin.DiskFree(a.cache.Directory())
+		},
+		Remember: a.playback.Remember, Logger: a.log.With("component", "managed-cache"),
 	})
 	if err != nil {
 		return fmt.Errorf("managed cache: %w", err)

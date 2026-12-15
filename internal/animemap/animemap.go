@@ -23,6 +23,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -79,7 +80,7 @@ type Service struct {
 	opts Options
 
 	mu          sync.Mutex
-	idx         *index
+	idx         atomic.Pointer[index]
 	feeds       [feedCount]feedState
 	legacy      bool
 	diskChecked bool
@@ -123,6 +124,7 @@ type entry = Entry
 
 // Entry describes one anime mapping in the selected provider order. Cached entries are read-only.
 type Entry struct {
+	recordID     int              // links the TMDB and TVDB copies within one merged index
 	Names        []string         `json:"names,omitempty"`
 	EpisodeCount int              `json:"episodeCount,omitempty"`
 	IDs          map[string]int64 `json:"ids"`
@@ -136,6 +138,7 @@ type Entry struct {
 
 type index struct {
 	generation uint64
+	titles     map[animeTitleKey]animeTitle
 	shows      map[int64][]entry  // TMDB tv id
 	movies     map[int64][]entry  // TMDB movie id
 	tvdbShows  map[int64][]entry  // TVDB show id (Season/Offset hold TVDB numbering)
@@ -699,11 +702,14 @@ func buildIndex(fribb, xmlList, aodb []*rawRecord) *index {
 		imdbMovies: map[string][]entry{},
 	}
 
+	var recordID int
 	addRecord := func(rec *rawRecord, allowTMDB, allowTVDB, allowIMDB bool) {
 		if len(rec.ids) == 0 {
 			return
 		}
+		recordID++
 		e := entry{
+			recordID:   recordID,
 			IDs:        rec.ids,
 			Kind:       rec.kind,
 			Season:     rec.tmdb.indexedSeason(),
@@ -883,7 +889,7 @@ func (s *Service) EntriesCached(req core.SearchRequest) ([]Entry, uint64) {
 func (s *Service) cachedIndex() *index {
 	s.mu.Lock()
 	s.loadDiskLocked()
-	idx := s.idx
+	idx := s.idx.Load()
 	s.mu.Unlock()
 	return idx
 }

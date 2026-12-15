@@ -40,7 +40,17 @@ const (
 //     or that named a stream or a transfer. Every other claim may still
 //     name an item held on the account and is kept.
 func (s *Service) Prune(ctx context.Context) (int64, error) {
-	if s == nil || s.db == nil {
+	if s == nil {
+		return 0, nil
+	}
+	for _, e := range s.active() {
+		if p := e.api; p != nil {
+			p.mu.Lock()
+			p.pruneKeepSends(p.clock())
+			p.mu.Unlock()
+		}
+	}
+	if s.db == nil {
 		return 0, nil
 	}
 	now := s.now()
@@ -51,12 +61,16 @@ func (s *Service) Prune(ctx context.Context) (int64, error) {
 		return total, err
 	}
 	ttl := max(s.opts.CachedTTL, s.opts.UncachedTTL)
-	// claimed_at is 0 when unclaimed; a claim older than the cutoff is long
-	// past claimStale, so its holder is gone.
+	// PostgreSQL can wait for a writer after choosing a batch. Check the
+	// current row again before deleting a newly claimed or confirmed item.
+	const eligible = `torrent_id='' AND checked_at<? AND (claimed_at<? OR
+ ((claimed_by LIKE 'sent/keep/%' OR claimed_by LIKE 'reconcile/%') AND claimed_at<?))`
 	cutoff := now.Add(-ttl - pruneMargin).Unix()
+	sentCutoff := now.Add(-keepSendWindow).Unix()
 	n, err := store.PruneBatched(ctx, s.db,
-		`DELETE FROM debrid_torrents WHERE (provider_id, info_hash) IN (SELECT provider_id, info_hash FROM debrid_torrents WHERE torrent_id='' AND checked_at<? AND claimed_at<? ORDER BY checked_at LIMIT ?)`,
-		cutoff, cutoff)
+		`DELETE FROM debrid_torrents WHERE `+eligible+` AND (provider_id, info_hash) IN
+ (SELECT provider_id, info_hash FROM debrid_torrents WHERE `+eligible+` ORDER BY checked_at LIMIT ?)`,
+		cutoff, cutoff, sentCutoff, cutoff, cutoff, sentCutoff)
 	total += n
 	if err != nil {
 		return total, err

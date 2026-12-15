@@ -271,6 +271,8 @@ type Deps struct {
 	IsOwnerToken func(ctx context.Context, token string) bool
 	// ResolveOwnerToken is the identity-aware form used by the console.
 	ResolveOwnerToken func(ctx context.Context, token string) (*core.User, error)
+	// ResolveHistoryOwnerToken admits existing credentials without database writes.
+	ResolveHistoryOwnerToken func(ctx context.Context, token string) (*core.User, error)
 
 	// Sessions backs console sign-in and sign-out.
 	Sessions Sessions

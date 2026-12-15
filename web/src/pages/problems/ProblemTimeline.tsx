@@ -11,6 +11,7 @@ import {
 import { useState } from "react";
 import { Link } from "react-router-dom";
 import { getLocale, localized, t, tn } from "../../i18n";
+import { translateConfigMessage } from "../../lib/config-fields";
 import { formatNumber } from "../../lib/format";
 import { problemReason, type ProblemLogLine, type TimelineEntry } from "../../lib/problems";
 
@@ -180,7 +181,9 @@ function TimelineStep({
   // A step about one Play links to it in Activity › History.
   const playId = entry.detail?.playId || entry.detail?.sessionId;
   const reason = entry.detail?.reportReason;
-  let message = entry.textKey ? t(entry.textKey) : supportEvidenceText(entry.text);
+  let message = entry.textKey
+    ? t(entry.textKey)
+    : translateConfigMessage(supportEvidenceText(entry.text));
   if (entry.count) message += ` ×${formatNumber(entry.count)}`;
   if (reason) message = reportReasonLabel(reason);
   else if (entry.detail?.reasonCode === "no_release" && entry.detail.reason) {

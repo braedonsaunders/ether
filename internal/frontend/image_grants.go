@@ -102,6 +102,8 @@ type PublicImageServer interface {
 type ImagePageRequest struct {
 	Ranked     map[core.RatingKey]int
 	RankedWide bool
+	// WideCard signs movie/show backdrops as server-composited wide cards (backdrop + logo or title fallback).
+	WideCard bool
 	// IncludeVariants preserves each authorized image of the requested kinds.
 	// The default signs only the primary image of each kind.
 	IncludeVariants bool

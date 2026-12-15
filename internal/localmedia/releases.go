@@ -121,16 +121,20 @@ func (s *Service) appendAllowedLibrariesFilter(ctx context.Context, matchKind, q
 
 // eligibleReleaseIDs seeks by identity first, then checks file status, access,
 // and (for an episode) the requested coordinate.
-func (s *Service) eligibleReleaseIDs(ctx context.Context, id TitleIdentity, season, episode int) (string, []any, bool) {
+func (s *Service) eligibleReleaseIDs(ctx context.Context, id TitleIdentity, season, episode int, online bool) (string, []any, bool) {
 	cte, args, ok := identityMatchCTE(id)
 	if !ok {
 		return "", nil, false
+	}
+	onlineCondition := "=0"
+	if online {
+		onlineCondition = "<>0"
 	}
 	q := cte + `, eligible(id) AS (
 		SELECT f.id FROM matches m
 		JOIN local_files f ON f.id=m.id
 		JOIN local_roots r ON r.id=f.root_id` + RootNodeJoinSQL + `
-		WHERE ` + RootOnlineSQL + `<>0 AND f.match_state='matched' AND f.missing_since=0 AND f.unreadable=0 AND (f.size>0 OR f.kind=?)
+		WHERE ` + RootOnlineSQL + onlineCondition + ` AND f.match_state='matched' AND f.missing_since=0 AND f.unreadable=0 AND (f.size>0 OR f.kind=?)
 		AND f.kind IN (?, ?, ?) AND f.extra_type='' AND f.match_kind=?`
 	matchKind := "movie"
 	if season >= 0 {
@@ -150,17 +154,19 @@ func (s *Service) eligibleReleaseIDs(ctx context.Context, id TitleIdentity, seas
 func (s *Service) LocalReleases(ctx context.Context, id TitleIdentity, season, episode int) ([]core.Release, error) {
 	if reqmemo.Active(ctx) {
 		// Shelves can ask for a local version of every title. On a server
-		// without online roots, one read per request answers all of them.
-		online, err := reqmemo.Do(ctx, fmt.Sprintf("localmedia:online-roots:%p", s.db), func() (bool, error) {
+		// without online roots, one read per request on this node answers
+		// all of them. Use the same mount state as the eligibility query.
+		online, err := reqmemo.Do(ctx, fmt.Sprintf("localmedia:online-roots:%p:%s", s.db, s.nodeID), func() (bool, error) {
 			var found bool
-			err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM local_roots WHERE online<>0)`).Scan(&found)
+			err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM local_roots r`+
+				RootNodeJoinSQL+` WHERE `+RootOnlineSQL+`<>0)`, s.nodeID).Scan(&found)
 			return found, err
 		})
 		if err == nil && !online {
 			return nil, nil
 		}
 	}
-	cte, args, ok := s.eligibleReleaseIDs(ctx, id, season, episode)
+	cte, args, ok := s.eligibleReleaseIDs(ctx, id, season, episode, true)
 	if !ok {
 		return nil, nil
 	}
@@ -296,7 +302,7 @@ func (s *Service) LocalReleases(ctx context.Context, id TitleIdentity, season, e
 
 // HasLocalFile checks whether the title has a ready indexed release.
 func (s *Service) HasLocalFile(ctx context.Context, id TitleIdentity, season, episode int) bool {
-	cte, args, ok := s.eligibleReleaseIDs(ctx, id, season, episode)
+	cte, args, ok := s.eligibleReleaseIDs(ctx, id, season, episode, true)
 	if !ok {
 		return false
 	}
@@ -369,6 +375,60 @@ func (s *Service) HasLocalFileForSearch(ctx context.Context, req core.SearchRequ
 	return ok && s.HasLocalFile(ctx, id, season, episode)
 }
 
+// HasOfflineFileForSearch reports a matching, viewer-authorized file on an
+// offline root. Use it for the failure reason after other sources are tried.
+func (s *Service) HasOfflineFileForSearch(ctx context.Context, req core.SearchRequest) bool {
+	return len(s.offlineRootsForSearch(ctx, req)) != 0
+}
+
+func (s *Service) offlineRootsForSearch(ctx context.Context, req core.SearchRequest) []int64 {
+	if req.ReleaseAliasesOnly || ctx.Err() != nil {
+		return nil
+	}
+	id, season, episode, ok := identityForSearch(req)
+	if !ok {
+		return nil
+	}
+	cte, args, ok := s.eligibleReleaseIDs(ctx, id, season, episode, false)
+	if !ok {
+		return nil
+	}
+	rows, err := s.db.QueryContext(ctx, cte+`SELECT DISTINCT f.root_id FROM eligible e JOIN local_files f ON f.id=e.id ORDER BY f.root_id`, args...)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	var roots []int64
+	for rows.Next() {
+		var rootID int64
+		if err := rows.Scan(&rootID); err != nil {
+			return nil
+		}
+		roots = append(roots, rootID)
+	}
+	if rows.Err() != nil {
+		return nil
+	}
+	return roots
+}
+
+// CheckPlaybackRelease rechecks catalog access and root state before admitting
+// a cached local payload to the playback engine.
+func (s *Service) CheckPlaybackRelease(ctx context.Context, release core.Release) error {
+	id, ok := ParseGUID(release.GUID)
+	if !ok || release.ID != ReleaseIDFor(release.GUID) {
+		return core.ErrSourceUnavailable
+	}
+	_, _, file, err := s.playbackFilePath(ctx, id)
+	if errors.Is(err, ErrRootOffline) {
+		return core.ErrLocalRootOffline
+	}
+	if err != nil || file.Unreadable {
+		return core.ErrSourceUnavailable
+	}
+	return nil
+}
+
 // AbsolutePath returns the resolved path for a permitted, available file.
 func (s *Service) AbsolutePath(ctx context.Context, fileID int64) (string, Root, File, error) {
 	full, root, f, err := s.libraryFilePath(ctx, fileID)
@@ -401,8 +461,11 @@ func (s *Service) libraryFilePath(ctx context.Context, fileID int64) (string, Ro
 	if allowed, restricted := s.effectiveAllowedLibraries(ctx, matchKind); restricted && !slices.Contains(allowed, root.LibraryID) {
 		return "", Root{}, File{}, ErrNotFound
 	}
-	if !root.Online || !f.MissingSince.IsZero() {
+	if !root.Online {
 		return "", root, f, ErrRootOffline
+	}
+	if !f.MissingSince.IsZero() {
+		return "", root, f, core.ErrSourceUnavailable
 	}
 	onDisk := f.DiskRelPath
 	if onDisk == "" {
@@ -457,7 +520,7 @@ func (s *Service) OpenSTRM(ctx context.Context, fileID int64) (*os.File, error) 
 }
 
 func (s *Service) openRootRegularFile(ctx context.Context, fileID int64, guid string, allowKind func(Kind) bool) (*os.File, error) {
-	full, root, f, err := s.libraryFilePath(ctx, fileID)
+	full, root, f, err := s.playbackFilePath(ctx, fileID)
 	if err != nil {
 		return nil, err
 	}

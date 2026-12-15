@@ -51,6 +51,18 @@ func (i *instance) listScope(r *http.Request, viewer *frontend.Viewer) (frontend
 	return memo.scope, memo.ok
 }
 
+func (i *instance) withListedVersionPage(r *http.Request, titles []frontend.Title) *http.Request {
+	if i.protocol != "jellyfin" || !fieldSet(r)["mediasources"] {
+		return r
+	}
+	if batch, ok := i.host.Editions.(interface {
+		WithListedVersionPage(context.Context, []frontend.Title) context.Context
+	}); ok {
+		return r.WithContext(batch.WithListedVersionPage(r.Context(), titles))
+	}
+	return r
+}
+
 // listedVersionSources returns the configured slots after Auto as list-row
 // MediaSources, or nil when the menu is Auto alone. auto is the row's
 // existing source; it is renamed for the picker only when slots follow it.

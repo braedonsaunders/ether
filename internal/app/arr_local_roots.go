@@ -915,17 +915,7 @@ func (a *App) arrEventDirs(ctx context.Context, row config.ArrIntegration, paths
 	seen := map[[2]string]bool{}
 	var out [][2]string
 	for _, raw := range paths {
-		var etherAbs string
-		for _, m := range mappings {
-			if rel, ok := relativeArrPath(m.ArrRoot, slashArrPath(raw)); ok {
-				etherAbs = filepath.Join(m.EtherRoot, filepath.FromSlash(rel))
-				break
-			}
-			if sameArrPath(raw, m.ArrRoot) {
-				etherAbs = m.EtherRoot
-				break
-			}
-		}
+		etherAbs := mappedMediaPath(mappings, raw)
 		if etherAbs == "" {
 			continue
 		}

@@ -314,7 +314,10 @@ func (b *Broker) serveSubtitle(w http.ResponseWriter, r *http.Request, s *broker
 	contentType := "text/vtt; charset=utf-8"
 	switch format {
 	case "vtt":
-		raw = b.presentSubtitle(r, raw, sourceFormat)
+		if len(raw) == 0 {
+			raw = []byte("WEBVTT\n\n")
+		}
+		raw = b.presentSubtitle(r, bytes.ToValidUTF8(raw, []byte("\uFFFD")), sourceFormat)
 	case "srt":
 		raw = b.presentSubtitle(r, raw, sourceFormat)
 		contentType = "application/x-subrip; charset=utf-8"

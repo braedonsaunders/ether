@@ -111,6 +111,11 @@ jobs:
             echo "::error::Write $notes with the major changes and upgrade notes before tagging."
             exit 1
           fi
+          bytes=$(wc -c < "$notes")
+          if [ "$bytes" -gt 65536 ]; then
+            echo "::error::$notes is ${bytes} bytes and exceeds the 65536-byte limit. Trim it before tagging."
+            exit 1
+          fi
       # Ether downloads the optional Blu-ray Java runtime from the URLs baked
       # into internal/disc/bdj/manifest.json. They must already be public on
       # the channels release with the pinned bytes: a draft release's assets

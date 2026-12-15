@@ -27,14 +27,14 @@ import (
 // the silent page of 50 those routes used to apply.
 const showChildPageMax = maxPageSize
 
-// Keep page sizes large enough for long season lists while bounding the work
-// for clients that seek by offset through a cursor-backed catalogue.
+// Bound response sizes and the offset window used by search and other
+// endpoints that build a bounded result set.
 const (
 	maxPageSize   = 1000
 	maxPageOffset = 10000
 )
 
-func queryInt(r *http.Request, name string, def int) int {
+func queryNonnegativeInt(r *http.Request, name string, def int) int {
 	v := route.Query(r.URL.Query(), name)
 	if len(v) != 1 {
 		return def
@@ -43,6 +43,11 @@ func queryInt(r *http.Request, name string, def int) int {
 	if e != nil || n < 0 {
 		return def
 	}
+	return n
+}
+
+func queryInt(r *http.Request, name string, def int) int {
+	n := queryNonnegativeInt(r, name, def)
 	switch name {
 	case "StartIndex":
 		return min(n, maxPageOffset)
@@ -1182,6 +1187,9 @@ func (i *instance) pageWithVersion(w http.ResponseWriter, r *http.Request, v *fr
 }
 
 func (i *instance) pageWithCount(w http.ResponseWriter, r *http.Request, v *frontend.Viewer, page frontend.Page, offset int, anchor frontend.RatingKey, version string, count *bool) {
+	if !beginItemPage(w, r) {
+		return
+	}
 	items := i.renderTitlePage(r, v, page.Items, anchor, version, 0, nil)
 	total := max(page.Total+len(items)-len(page.Items), len(items))
 	if count != nil && !*count {
@@ -1216,12 +1224,12 @@ func (i *instance) renderTitlePage(r *http.Request, v *frontend.Viewer, titles [
 	}
 	items := make([]any, 0, len(titles))
 	r = i.withLibraryCardArtwork(r, v, "")
-	perftrace.CataloguePhase(r.Context(), "parent_artwork")
-	i.prefetchParentArtwork(r, titles)
 	perftrace.CataloguePhase(r.Context(), "page_facts")
 	ratingFacts := i.pageRatingFacts(r, v, titles)
 	paths := i.virtualPaths(r, v, keys)
 	r = i.pageEditions(r, v, keys)
+	r = i.withListedVersionPage(r, titles)
+	r = r.WithContext(i.host.WithReleaseSummaryPage(r.Context(), titles, time.Now()))
 	r = i.noteLocalUnplayedCounts(r, v, titles)
 	i.fillSeriesTitles(r, v, titles)
 	if i.protocol == "jellyfin" {
@@ -1229,6 +1237,12 @@ func (i *instance) renderTitlePage(r *http.Request, v *frontend.Viewer, titles [
 	}
 	i.primeTitleLibraries(r, v, titles)
 	i.prefetchGenreItems(r, v, titles)
+	// The default batch signs the page and parents together. Keep parent
+	// grants separate for filtered or ranked pages.
+	if listImageKinds(r) != nil || len(rankedRowRanks(r)) > 0 {
+		perftrace.CataloguePhase(r.Context(), "parent_artwork")
+		i.prefetchParentArtwork(r, titles)
+	}
 	var rankedEditions map[frontend.RatingKey][]jellyfinEdition
 	if len(rankedRowRanks(r)) > 0 {
 		rankedEditions = make(map[frontend.RatingKey][]jellyfinEdition, len(titles))
@@ -1325,6 +1339,11 @@ func (i *instance) children(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Unavailable", 503)
 		return
 	}
+	if i.protocol == "jellyfin" {
+		// Keep provider and availability work off the season read and its
+		// decoration. The experience still schedules cold detail refresh.
+		r = r.WithContext(frontend.WithPublishedAvailability(i.host.Experience.NoProviderWait(r.Context())))
+	}
 	key, err := ids.ParseRatingKeyGUID(r.PathValue("id"))
 	if err != nil {
 		http.NotFound(w, r)
@@ -1339,6 +1358,7 @@ func (i *instance) children(w http.ResponseWriter, r *http.Request) {
 			q.Level = detail.Title.PrimaryChildLevel
 		}
 	}
+	perftrace.CataloguePhase(r.Context(), "season_children")
 	page, err := i.host.Experience.Children(frontend.WithColdDetail(r.Context(), key), v, device(r), key, q)
 	if err != nil {
 		http.Error(w, "Unavailable", 503)
@@ -1427,6 +1447,7 @@ func (i *instance) titleSearchHints(r *http.Request, titles []frontend.Title) []
 }
 
 func (i *instance) items(w http.ResponseWriter, r *http.Request) {
+	r = withBrowseMemo(r)
 	if terms := route.Query(r.URL.Query(), "searchTerm"); len(terms) == 1 && strings.TrimSpace(terms[0]) != "" {
 		// Send available image metadata without waiting for background hashing.
 		r = r.WithContext(frontend.WithoutSynchronousArtworkMetadata(r.Context()))
@@ -1455,6 +1476,9 @@ func (i *instance) items(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q := itemQuery(r)
+	if i.writeMediaPathItems(w, r, v, q) {
+		return
+	}
 	if i.host.Experience != nil && slices.Contains(q.Types, frontend.TypeEpisode) && q.Filter.Query == "" {
 		// The listing and its parent/artwork decoration use stored metadata.
 		// Provider refreshes can populate a subsequent poll independently.
@@ -1602,6 +1626,15 @@ func (i *instance) items(w http.ResponseWriter, r *http.Request) {
 	if hasEmptyArtistFilter(r) {
 		i.page(w, r, v, frontend.Page{Items: []frontend.Title{}}, q.Offset)
 		return
+	}
+	if len(parent) == 1 && q.Filter.Query == "" {
+		if _, err := ids.ParseGUID(ids.View, parent[0]); err == nil {
+			// Indexed library pages use the absolute offset to find the
+			// previous page's sort position. Clamping it repeats that page.
+			// Leave room for the page size in downstream window arithmetic.
+			const maxInt = int(^uint(0) >> 1)
+			q.Offset = min(queryNonnegativeInt(r, "StartIndex", 0), maxInt-maxPageSize)
+		}
 	}
 	// The experience layer reserves zero for internal unbounded reads.
 	// A count request needs only the total from a bounded first page.

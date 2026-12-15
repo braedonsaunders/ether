@@ -187,6 +187,10 @@ jobs:
           - os: ubuntu-latest
             shard: rest-p
           - os: ubuntu-latest
+            shard: pluginitems-a-l
+          - os: ubuntu-latest
+            shard: pluginitems-m-z
+          - os: ubuntu-latest
             shard: rest-n-z
           - os: windows-latest
             shard: app-transcode-playback
@@ -438,6 +442,16 @@ jobs:
               # Its broadcast tests run real ffmpeg; under -race the package alone takes ~17 minutes.
               go test -race -timeout 35m ./internal/livetv/...
               ;;
+            pluginitems-a-l|pluginitems-m-z)
+              # The large SQLite fixtures can consume the package's 20-minute
+              # race budget before later tests start. Keep both halves in CI.
+              if [ "$SHARD" = pluginitems-a-l ]; then
+                pattern='^(Test[A-L]|Fuzz|Example)'
+              else
+                pattern='^Test[^A-L]'
+              fi
+              go test -race -timeout 20m -run "$pattern" ./internal/pluginitems
+              ;;
             rest|rest-p|rest-n-z)
               # Run 48727540558 spent nearly 33 minutes testing these
               # packages. The internal/p* group alone accounted for over
@@ -446,7 +460,7 @@ jobs:
               pkgs=$(go list ./... | grep -vE '/ether/internal/(app|transcode|playback|usenet|plex|frontends|catalog|resolver|debrid|livetv)($|/)')
               case "$SHARD" in
                 rest)      pkgs=$(printf '%s\n' "$pkgs" | grep -vE '/ether/internal/[n-z]') ;;
-                rest-p)    pkgs=$(printf '%s\n' "$pkgs" | grep -E '/ether/internal/p') ;;
+                rest-p)    pkgs=$(printf '%s\n' "$pkgs" | grep -E '/ether/internal/p' | grep -vE '/ether/internal/pluginitems$') ;;
                 rest-n-z)  pkgs=$(printf '%s\n' "$pkgs" | grep -E '/ether/internal/[noq-z]') ;;
               esac
               # shellcheck disable=SC2086 # one argument per package

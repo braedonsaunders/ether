@@ -89,6 +89,38 @@ func (a *App) favoritePersonPage(ctx context.Context, person int64, offset, limi
 	return page.Items, nil
 }
 
+// favoriteListTitleKeys uses the same title reads as the individual check,
+// including releases or metadata that Get may refresh.
+func (a *App) favoriteListTitleKeys(ctx context.Context, u *core.User, keys []core.RatingKey, visibility experience.Visibility) map[core.RatingKey]bool {
+	ctx = core.WithCatalogViewer(ctx, u)
+	allowed := make(map[core.RatingKey]bool, len(keys))
+	var catalogue []core.RatingKey
+	for _, key := range keys {
+		switch {
+		case key.IsPluginKey():
+			allowed[key] = a.pluginFavoriteAllowed(ctx, u, key)
+		case a.isPersonalLocalKey(key):
+			allowed[key] = a.localPersonalFavoriteAllowed(ctx, u, key)
+		default:
+			catalogue = append(catalogue, key)
+		}
+	}
+	if a.catalog == nil || len(catalogue) == 0 {
+		return allowed
+	}
+	a.catalog.PreloadStored(ctx, catalogue)
+	titles := make([]core.Title, 0, len(catalogue))
+	for _, key := range catalogue {
+		if title, err := a.catalog.Get(ctx, key); err == nil && title != nil && title.Key == key {
+			titles = append(titles, *title)
+		}
+	}
+	for key := range experience.FavoriteVisibleTitleKeys(ctx, u, titles, visibility) {
+		allowed[key] = true
+	}
+	return allowed
+}
+
 // favoriteTitlesCached rechecks current policy through the local catalogue
 // cache only. It never binds Get or Browse, so this path cannot refresh metadata.
 func (a *App) favoriteTitlesCached(ctx context.Context, u *core.User, keys []core.RatingKey, visibility experience.Visibility) (bool, error) {

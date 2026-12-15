@@ -60,7 +60,7 @@ func (s *Service) load(ctx context.Context) (*index, error) {
 			anyDue = anyDue || due[i]
 		}
 		if !anyDue {
-			idx := s.idx
+			idx := s.idx.Load()
 			s.mu.Unlock()
 			if idx == nil {
 				return nil, ErrUnavailable
@@ -78,7 +78,7 @@ func (s *Service) load(ctx context.Context) (*index, error) {
 		}
 		done := make(chan struct{})
 		s.loading = done
-		previous, oldIndex, legacy := s.feeds, s.idx, s.legacy
+		previous, oldIndex, legacy := s.feeds, s.idx.Load(), s.legacy
 		s.mu.Unlock()
 
 		next, idx := s.refresh(configs, due, previous, oldIndex, legacy)
@@ -95,9 +95,10 @@ func (s *Service) load(ctx context.Context) (*index, error) {
 			if oldIndex != nil {
 				idx.generation = oldIndex.generation + 1
 			}
-			s.idx, s.legacy = idx, false
+			s.idx.Store(idx)
+			s.legacy = false
 		}
-		idx = s.idx
+		idx = s.idx.Load()
 		s.loading = nil
 		close(done)
 		s.mu.Unlock()
@@ -200,7 +201,9 @@ func indexFromFeeds(feeds [feedCount]feedState) *index {
 		}
 		return out
 	}
-	return buildIndex(copyRecords(feeds[primaryFeed].records), copyRecords(feeds[xmlFeed].records), feeds[offlineFeed].records)
+	idx := buildIndex(copyRecords(feeds[primaryFeed].records), copyRecords(feeds[xmlFeed].records), feeds[offlineFeed].records)
+	idx.buildTitleIDs()
+	return idx
 }
 
 func hasMappings(idx *index) bool {

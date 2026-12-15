@@ -518,25 +518,31 @@ func (b *builder) nonVideoCandidates(files []*postedFile, hint nzb.NonVideoHint)
 	defer b.rel.infoMu.RUnlock()
 
 	if hint.ExplicitFile && hint.RawFile {
+		var selectable []*postedFile
+		for _, pf := range files {
+			if !pf.file.RepairOnly && (b.rel.targetFiles == nil || b.rel.targetFiles[pf]) {
+				selectable = append(selectable, pf)
+			}
+		}
 		if hint.ExactFile != "" {
-			names := make([]string, len(files))
-			for i, pf := range files {
+			names := make([]string, len(selectable))
+			for i, pf := range selectable {
 				names[i] = pf.file.Name
 			}
 			if idx, ok, _ := nzb.MatchPathIndex(names, hint.ExactFile); ok {
-				pf := files[idx]
+				pf := selectable[idx]
 				return []candidate{{kind: pf.file.Info.Kind, files: []*postedFile{pf}, bytes: pf.file.Bytes(), rawNonVideo: true, matchRank: 3}}
 			}
-			origNames := make([]string, len(files))
-			for i, pf := range files {
+			origNames := make([]string, len(selectable))
+			for i, pf := range selectable {
 				origNames[i] = pf.file.OriginalName()
 			}
 			if idx, ok, _ := nzb.MatchPathIndex(origNames, hint.ExactFile); ok {
-				pf := files[idx]
+				pf := selectable[idx]
 				return []candidate{{kind: pf.file.Info.Kind, files: []*postedFile{pf}, bytes: pf.file.Bytes(), rawNonVideo: true, matchRank: 3}}
 			}
 		}
-		for _, pf := range files {
+		for _, pf := range selectable {
 			if pf.file.Info.Kind == nzb.KindPar2 {
 				continue
 			}

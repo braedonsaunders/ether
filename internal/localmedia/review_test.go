@@ -21,6 +21,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	_ "github.com/braedonsaunders/ether/internal/libraries"
 	"github.com/braedonsaunders/ether/internal/localmedia"
+	"github.com/braedonsaunders/ether/internal/reqmemo"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -1213,5 +1214,44 @@ func TestOpMissingIdempotentBatchYieldingAndRemoveRootPreservesDisk(t *testing.T
 	b, err := os.ReadFile(diskFile)
 	if err != nil || string(b) != "keep-me" {
 		t.Fatalf("RemoveRoot touched disk file: %q, %v", string(b), err)
+	}
+}
+
+func TestMemoizedLocalReleasesUsesCurrentNodeRootStatus(t *testing.T) {
+	ctx := t.Context()
+	db, online := openSvcDB(t, localmedia.Options{NodeID: "online-node"})
+	offline, err := localmedia.New(db, localmedia.Options{NodeID: "offline-node"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	root, err := online.CreateRoot(ctx, 7, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootID := strconv.FormatInt(root.ID, 10)
+	legacy, err := localmedia.New(db, localmedia.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := legacy.ApplyRootStatus(ctx, localmedia.RootStatus{RootID: rootID, Reason: "offline"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := online.ApplyRootStatus(ctx, localmedia.RootStatus{RootID: rootID, Online: true}); err != nil {
+		t.Fatal(err)
+	}
+	const name = "movie.mkv"
+	addFile(t, online, root.ID, name, 100, localmedia.KindVideo)
+	matchMovie(t, online, root.ID, name, localmedia.Proposal{Confidence: 1})
+
+	// An offline node's negative result must not hide a title on an
+	// online node, even when both readers use the same request memo.
+	ctx = reqmemo.With(ctx)
+	id := localmedia.IdentityFromIDs(core.IDs{TMDB: 603}, "movie")
+	if releases, err := offline.LocalReleases(ctx, id, -1, 0); err != nil || len(releases) != 0 {
+		t.Fatalf("offline node offered releases: %v, %v", releases, err)
+	}
+	if releases, err := online.LocalReleases(ctx, id, -1, 0); err != nil || len(releases) != 1 {
+		t.Fatalf("online node did not offer its release: %v, %v", releases, err)
 	}
 }

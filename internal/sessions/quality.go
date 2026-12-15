@@ -273,7 +273,9 @@ const (
 
 func (b *Broker) qualityVariants(info core.MediaInfo, dec core.Decision, s *brokerSession, caps core.ClientCaps, kbps int, mode qualityMode) ([]core.QualityVariant, []core.QualityLimitation) {
 	adaptive := mode == adaptiveQuality
-	width, height := s.opts.MaxWidth, stricterLimit(s.opts.MaxHeight, caps.MaxHeight)
+	// This ladder is for encoded alternatives. The original copy is offered separately.
+	width := stricterLimit(s.opts.MaxWidth, s.opts.EncodeMaxWidth)
+	height := stricterLimit(stricterLimit(s.opts.MaxHeight, caps.MaxHeight), s.opts.EncodeMaxHeight)
 	if adaptive && dec.ToneMap {
 		height = stricterLimit(height, stricterLimit(s.opts.ToneMapMaxHeight, dec.MaxHeight))
 	}

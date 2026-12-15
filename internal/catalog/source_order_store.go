@@ -93,19 +93,19 @@ func (c *Catalog) providerShow(ctx context.Context, show *core.Title, source cor
 }
 
 func (c *Catalog) orderManifest(ctx context.Context, show core.RatingKey, order core.EpisodeOrder) ([]orderSeason, int64, error) {
-	return readOrderManifest(ctx, c.db, show, order)
+	return readOrderManifest(ctx, c.metadataReader(ctx), show, order)
 }
 
 func readOrderManifest(ctx context.Context, db identityQueryDB, show core.RatingKey, order core.EpisodeOrder) ([]orderSeason, int64, error) {
 	var fetched int64
-	err := db.QueryRowContext(ctx, `SELECT fetched_at FROM catalog_order_manifest WHERE show_key=? AND provider=? AND order_kind=?`, show, order.Source, order.Kind).Scan(&fetched)
+	err := store.ScanRead(ctx, db, `SELECT fetched_at FROM catalog_order_manifest WHERE show_key=? AND provider=? AND order_kind=?`, []any{show, order.Source, order.Kind}, &fetched)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, 0, nil
 	}
 	if err != nil {
 		return nil, 0, err
 	}
-	rows, err := db.QueryContext(ctx, `SELECT s.season,s.season_key,s.title,s.summary,s.poster,s.air_date,s.episode_count,s.fetched_at,s.provider_id,COALESCE(t.manual_artwork,0) FROM catalog_order_seasons s LEFT JOIN catalog_titles t ON t.key=s.season_key WHERE s.show_key=? AND s.provider=? AND s.order_kind=? ORDER BY s.season`, show, order.Source, order.Kind)
+	rows, err := store.QueryRead(ctx, db, `SELECT s.season,s.season_key,s.title,s.summary,s.poster,s.air_date,s.episode_count,s.fetched_at,s.provider_id,COALESCE(t.manual_artwork,0) FROM catalog_order_seasons s LEFT JOIN catalog_titles t ON t.key=s.season_key WHERE s.show_key=? AND s.provider=? AND s.order_kind=? ORDER BY s.season`, show, order.Source, order.Kind)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -135,8 +135,35 @@ func (c *Catalog) ensureOrderManifest(ctx context.Context, show *core.Title, ord
 	if source == nil || !source.Configured() {
 		return seasons, nil
 	}
-	_, err = c.orderFlights.Do(ctx, orderFetchKey{show.Key, order, -1}, func(ctx context.Context) (struct{}, error) {
-		_, current, err := c.orderManifest(ctx, show.Key, order)
+	// An interactive stored read can serve a stale manifest while the
+	// refresh runs. Give a cold manifest one bounded chance to arrive.
+	if !scheduleRefresh(ctx) && noReadWait(ctx) && core.PublishedAvailability(ctx) {
+		wait := time.Duration(0)
+		if stamp == 0 {
+			wait = hydrateWait
+			ctx = WithReadWaitBudget(ctx, wait)
+		}
+		refreshKey := fmt.Sprintf("order-manifest:%d:%s:%s", show.Key, order.Source, order.Kind)
+		storedShow := cloneTitle(*show)
+		err = c.hydrate(ctx, refreshKey, wait, func(ctx context.Context) error {
+			return c.refreshOrderManifest(ctx, &storedShow, order, source)
+		})
+	} else {
+		err = c.refreshOrderManifest(ctx, show, order, source)
+	}
+	if err != nil {
+		if stamp != 0 && !scheduleRefresh(ctx) {
+			return seasons, nil
+		}
+		return nil, err
+	}
+	seasons, _, err = c.orderManifest(ctx, show.Key, order)
+	return seasons, err
+}
+
+func (c *Catalog) refreshOrderManifest(ctx context.Context, show *core.Title, order core.EpisodeOrder, source core.MetadataSource) error {
+	_, err := c.orderFlights.Do(ctx, orderFetchKey{show.Key, order, -1}, func(ctx context.Context) (struct{}, error) {
+		_, current, err := readOrderManifest(ctx, c.db, show.Key, order)
 		if err != nil || c.orderFresh(current) {
 			return struct{}{}, err
 		}
@@ -150,14 +177,7 @@ func (c *Catalog) ensureOrderManifest(ctx context.Context, show *core.Title, ord
 		}
 		return struct{}{}, c.storeOrderManifest(ctx, show, order, rows)
 	})
-	if err != nil {
-		if stamp != 0 && !scheduleRefresh(ctx) {
-			return seasons, nil
-		}
-		return nil, err
-	}
-	seasons, _, err = c.orderManifest(ctx, show.Key, order)
-	return seasons, err
+	return err
 }
 
 func (c *Catalog) beginOrderWrite(ctx context.Context, show core.RatingKey) (*sql.Tx, error) {

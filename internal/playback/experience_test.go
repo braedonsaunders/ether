@@ -114,3 +114,25 @@ func TestPlexStartTimeExcludesPrePicturePauses(t *testing.T) {
 		t.Fatalf("start experience = %+v", got)
 	}
 }
+
+func TestStartupStallRequiresPlayingReportsAtTheStartingPosition(t *testing.T) {
+	at := time.Unix(1000, 0)
+	var e experienceState
+	e.observe(at, true, 0, "playing")
+	if e.snapshot(at.Add(time.Second)).StartupStalled || e.snapshot(at.Add(10*time.Second)).StartupStalled {
+		t.Fatal("elapsed wall time without playing reports marked a stall")
+	}
+	for i := 1; i <= 3; i++ {
+		e.observe(at.Add(time.Duration(i)*time.Second), true, 0, "playing")
+	}
+	if !e.snapshot(at.Add(3 * time.Second)).StartupStalled {
+		t.Fatal("three seconds of playing reports at the start did not mark a stall")
+	}
+	var advancing experienceState
+	advancing.observe(at, true, 10*time.Minute, "playing")
+	advancing.observe(at.Add(time.Second), true, 10*time.Minute+time.Second, "playing")
+	advancing.observe(at.Add(5*time.Second), true, 10*time.Minute+time.Second, "playing")
+	if advancing.snapshot(at.Add(5 * time.Second)).StartupStalled {
+		t.Fatal("a play that had advanced was marked as a startup stall")
+	}
+}

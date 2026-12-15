@@ -17,8 +17,9 @@ import (
 type cardArtworkKey struct{}
 
 type cardArtwork struct {
-	shape   string
-	preview bool
+	shape    string
+	preview  bool
+	wideCard bool
 }
 
 func withRowCardArtwork(r *http.Request, row frontend.Row) *http.Request {
@@ -27,7 +28,16 @@ func withRowCardArtwork(r *http.Request, row frontend.Row) *http.Request {
 		card.shape = row.Layout.Present.Card
 	}
 	card.preview = row.PreviewOnFocus && !row.RankedTop10
+	card.wideCard = row.Layout.Present.Layout == frontend.RowStyleWide && !row.Layout.Present.CleanBackdrop && !row.RankedTop10
 	return r.WithContext(context.WithValue(r.Context(), cardArtworkKey{}, card))
+}
+
+func wideCardRow(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	card, _ := r.Context().Value(cardArtworkKey{}).(cardArtwork)
+	return card.wideCard && supportsCardArtwork(r)
 }
 
 func (i *instance) withLibraryCardArtwork(r *http.Request, viewer *frontend.Viewer, viewID string) *http.Request {
@@ -41,10 +51,10 @@ func (i *instance) withLibraryCardArtwork(r *http.Request, viewer *frontend.View
 	if viewID == "" {
 		viewID, _, _ = parseLibraryParentView(r)
 	}
-	if viewID == "" || i.host.Experience == nil {
+	if viewID == "" || i.host.Experience == nil || viewer == nil {
 		return r
 	}
-	views, err := i.host.Experience.Views(r.Context(), viewer)
+	views, err := i.cardLibraryViews(r, viewer)
 	if err != nil {
 		return r
 	}
@@ -59,7 +69,7 @@ func (i *instance) withLibraryCardArtwork(r *http.Request, viewer *frontend.View
 
 func applyCardArtwork(r *http.Request, item map[string]any) {
 	card, _ := r.Context().Value(cardArtworkKey{}).(cardArtwork)
-	if !card.preview && card.shape != "landscape" && card.shape != "square" {
+	if !card.preview && !card.wideCard && card.shape != "landscape" && card.shape != "square" {
 		return
 	}
 	if !supportsCardArtwork(r) {
@@ -70,8 +80,10 @@ func applyCardArtwork(r *http.Request, item map[string]any) {
 	var tag, kind string
 	ratio := float64(16) / 9
 	switch {
-	case card.shape == "square" && !card.preview:
+	case card.shape == "square" && !card.preview && !card.wideCard:
 		kind, tag, ratio = "Disc", tags["Disc"], 1
+	case card.wideCard && len(backdrops) > 0 && backdrops[0] != "":
+		kind, tag = "Backdrop", backdrops[0]
 	case card.shape == "landscape":
 		kind, tag = "Thumb", tags["Thumb"]
 	}
@@ -79,7 +91,7 @@ func applyCardArtwork(r *http.Request, item map[string]any) {
 		kind, tag = "Backdrop", backdrops[0]
 	}
 	if tag == "" {
-		if tags["Primary"] != "" && (card.shape == "landscape" || kind == "Disc") {
+		if tags["Primary"] != "" && (card.shape == "landscape" || card.wideCard || kind == "Disc") {
 			// Automatic cards can crop the existing Primary when the library
 			// requests a different shape and there is no matching source.
 			item["PrimaryImageAspectRatio"] = ratio
@@ -418,6 +430,7 @@ func primaryGridImageTag(row map[string]any) string {
 }
 
 func (i *instance) signGridImageRows(r *http.Request, titles []frontend.Title, keys []frontend.RatingKey, kinds []string) map[frontend.RatingKey]map[string]any {
+	frontend.FinishCatalogueReads(r.Context())
 	out := make(map[frontend.RatingKey]map[string]any)
 	token := authhdr.MediaBrowserToken(r)
 	if len(titles) > 0 {
@@ -426,7 +439,7 @@ func (i *instance) signGridImageRows(r *http.Request, titles []frontend.Title, k
 			const pageBatch = 1000
 			for start := 0; start < len(titles); start += pageBatch {
 				end := min(start+pageBatch, len(titles))
-				rows, err := signer.SignPage(r.Context(), frontend.ImagePageRequest{Ranked: rankedRowRanks(r), Credential: token, Device: device(r), Titles: titles[start:end], Kinds: gridKinds(kinds)})
+				rows, err := signer.SignPage(r.Context(), frontend.ImagePageRequest{Ranked: rankedRowRanks(r), WideCard: wideCardRow(r), Credential: token, Device: device(r), Titles: titles[start:end], Kinds: gridKinds(kinds)})
 				if err != nil {
 					continue
 				}

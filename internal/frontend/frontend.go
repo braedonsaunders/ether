@@ -518,6 +518,7 @@ type Host struct {
 	LiveEvents         LiveEvents
 	Screens            Screens
 	VirtualPaths       VirtualPaths
+	LibraryScanner     LibraryScanner
 	Sessions           Sessions
 	LastPlayedSource   LastPlayedSourceReader
 	SourceOffers       SourceOffers

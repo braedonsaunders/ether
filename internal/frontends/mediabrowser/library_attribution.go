@@ -8,6 +8,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/libattr"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/reqmemo"
 )
 
 // A movie or show names, as ParentId, the library that lists it for the
@@ -24,7 +25,7 @@ func (i *instance) titleLibraries(r *http.Request, viewer *frontend.Viewer) (lib
 	if r == nil || viewer == nil || i.host.Experience == nil {
 		return libattr.Resolver{}, false
 	}
-	views, err := i.host.Experience.Views(r.Context(), viewer)
+	views, err := i.cardLibraryViews(r, viewer)
 	if err != nil {
 		return libattr.Resolver{}, false
 	}
@@ -105,4 +106,13 @@ func (i *instance) attachTitleLibrary(r *http.Request, viewer *frontend.Viewer, 
 func hasCatalogueLibraryParent(title frontend.Title) bool {
 	return (title.Type == frontend.TypeMovie || title.Type == frontend.TypeShow) &&
 		!title.Key.IsPluginKey() && !title.Key.IsLocalPersonalKey() && !mbDeclaredNonVideo(title)
+}
+
+// The same page consults views for card artwork and again for each item's
+// parent library. Resolve the viewer's published views once per request.
+func (i *instance) cardLibraryViews(r *http.Request, viewer *frontend.Viewer) ([]frontend.View, error) {
+	key := fmt.Sprintf("mb:card-library-views:%p:%d", i, viewer.ID)
+	return reqmemo.Do(r.Context(), key, func() ([]frontend.View, error) {
+		return i.host.Experience.Views(r.Context(), viewer)
+	})
 }

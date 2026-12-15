@@ -127,7 +127,7 @@ func splitNumber(rel core.Release, req core.SearchRequest, split core.SeasonSpli
 	if info.FullSeason || info.Cour > 0 || len(info.AbsoluteEpisodes) > 0 ||
 		len(info.Seasons) != 1 || info.Seasons[0] != split.Season || len(info.Episodes) != 1 ||
 		!numberingTitleMatches(rel, req) ||
-		!releaseparse.SeriesYearMatches(releaseparse.EpisodeSeriesYear(rel.Name, info.Year), req.Year) {
+		!releaseparse.SeriesYearMatches(episodeSeriesYearFor(rel, nil, req), req.Year) {
 		return 0, false
 	}
 	return info.Episodes[0], true
@@ -317,7 +317,7 @@ func (s *Service) servesViewer(results []core.Release, req core.SearchRequest, a
 		if !numberingTitleMatches(rel, req) || canRetargetSplit(rel, req) {
 			continue
 		}
-		if !releaseparse.SeriesYearMatches(releaseparse.EpisodeSeriesYear(rel.Name, rel.Info.Year), req.Year) {
+		if !releaseparse.SeriesYearMatches(episodeSeriesYearFor(rel, nil, req), req.Year) {
 			continue
 		}
 		if audio.matches(rel) {

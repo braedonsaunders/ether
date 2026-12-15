@@ -99,7 +99,7 @@ func writeSegmentTemp(dir string, seg int, head, data []byte) (string, error) {
 // data, then the payload, without joining head and data. The header and head
 // go out in one write; a head of up to segmentHeadInline bytes needs no
 // allocation.
-func writeSegmentParts(f *os.File, head, data []byte) error {
+func writeSegmentParts(f io.Writer, head, data []byte) error {
 	var inline [headerSize + segmentHeadInline]byte
 	b := inline[:0]
 	if len(head) > segmentHeadInline {
@@ -161,7 +161,22 @@ func readSegment(path string, size int64) ([]byte, error) {
 	return payload, nil
 }
 
-func readSegmentBytes(f *os.File, b []byte) error {
+func decodeSegment(b []byte, size int64) ([]byte, error) {
+	if size < 0 || int64(int(size)) != size || len(b) < headerSize || int64(len(b)) != size+headerSize || [4]byte(b[:4]) != headerMagic {
+		return nil, errCorrupt
+	}
+	if binary.LittleEndian.Uint64(b[8:16]) != uint64(size) {
+		return nil, errCorrupt
+	}
+	payload := make([]byte, int(size))
+	copy(payload, b[headerSize:])
+	if binary.LittleEndian.Uint32(b[4:8]) != crc32.Checksum(payload, castagnoli) {
+		return nil, errCorrupt
+	}
+	return payload, nil
+}
+
+func readSegmentBytes(f io.Reader, b []byte) error {
 	_, err := io.ReadFull(f, b)
 	if err == io.EOF || err == io.ErrUnexpectedEOF {
 		return errCorrupt
@@ -178,6 +193,10 @@ func peekSegment(path string, size int64, n int) ([]byte, error) {
 		return nil, err
 	}
 	defer f.Close()
+	return peekOpenSegment(f, size, n)
+}
+
+func peekOpenSegment(f cacheFile, size int64, n int) ([]byte, error) {
 	st, err := f.Stat()
 	if err != nil {
 		return nil, err

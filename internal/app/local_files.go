@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"slices"
 	"sync"
@@ -250,6 +251,17 @@ func uncoveredLocalSidecars(streams, existing []core.StreamInfo) []core.StreamIn
 	return out
 }
 
+func (a *App) hasOfflineLocalFile(ctx context.Context, req core.SearchRequest, reprobe bool) (offline, recovered bool) {
+	svc := a.localMediaService()
+	if svc == nil || !svc.HasOfflineFileForSearch(ctx, req) || svc.HasLocalFileForSearch(ctx, req) {
+		return false, false
+	}
+	if reprobe && svc.RecheckOfflineFileForSearch(ctx, req) {
+		return false, true
+	}
+	return true, false
+}
+
 // prepareLocalFile verifies the release is a granted local-file release whose
 // ID matches its GUID, checks that the file still opens under the viewer's
 // permissions, and returns the direct-file playback payload, the same
@@ -272,6 +284,9 @@ func (a *App) prepareLocalFile(ctx context.Context, release core.Release) ([]byt
 	}
 	if file.Kind == localmedia.KindStrm {
 		f, err := svc.OpenSTRMGUID(ctx, release.GUID)
+		if errors.Is(err, localmedia.ErrRootOffline) {
+			return nil, core.ErrLocalRootOffline
+		}
 		if err != nil {
 			return nil, core.ErrSourceUnavailable
 		}
@@ -287,6 +302,9 @@ func (a *App) prepareLocalFile(ctx context.Context, release core.Release) ([]byt
 		return data, nil
 	}
 	src, err := svc.OpenSourceGUID(ctx, release.GUID, release.ID)
+	if errors.Is(err, localmedia.ErrRootOffline) {
+		return nil, core.ErrLocalRootOffline
+	}
 	if err != nil {
 		return nil, core.ErrSourceUnavailable
 	}

@@ -46,7 +46,7 @@ func TestUnpersistedArtworkNeverQueuesRetentionTouch(t *testing.T) {
 	}
 	q.PersistFor(func(_ context.Context, key core.RatingKey) bool { return key == core.MovieKey(44) })
 	q.workers.Add(1)
-	go q.run()
+	go q.run(q.jobs)
 	t.Cleanup(func() { cancel(); q.Wait() })
 	req := frontend.ArtworkRequest{Viewer: &core.User{ID: 7}, Item: core.MovieKey(43)}
 	ref := frontend.Image{Kind: frontend.ImagePoster, Path: "generated", Tag: "v1"}

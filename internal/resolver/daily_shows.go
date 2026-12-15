@@ -56,7 +56,7 @@ func (c *dailyShowCache) observe(ctx context.Context, req core.SearchRequest, ro
 		info := rel.Info
 		if info.FullSeason || info.Cour != 0 || len(info.AbsoluteEpisodes) != 0 ||
 			len(info.Seasons) > 1 || len(info.Episodes) > 1 || !numberingTitleMatches(rel, req) ||
-			!releaseparse.SeriesYearMatches(releaseparse.EpisodeSeriesYear(rel.Name, info.Year), req.Year) {
+			!releaseparse.SeriesYearMatches(episodeSeriesYearFor(rel, nil, req), req.Year) {
 			continue
 		}
 		var number core.EpisodeNumber

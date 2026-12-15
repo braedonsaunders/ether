@@ -168,14 +168,14 @@ func (i *instance) intros(w http.ResponseWriter, r *http.Request) {
 	}
 	// Android TV asks for its intros at the start of a Play and may close
 	// the player before requesting the feature's PlaybackInfo.
-	viewerPlay := i.protocol == "jellyfin" && strings.EqualFold(device(r).Client, "Jellyfin for Android TV")
+	androidTV := i.protocol == "jellyfin" && strings.EqualFold(device(r).Client, "Jellyfin for Android TV")
 	var featureReady func() bool
-	if !viewerPlay && limit > 0 && i.host.Sessions != nil && i.host.Capabilities != nil && !detail.Title.Key.IsPluginKey() && !detail.Title.Key.IsLocalPersonalKey() &&
+	if !androidTV && limit > 0 && i.host.Sessions != nil && i.host.Capabilities != nil && !detail.Title.Key.IsPluginKey() && !detail.Title.Key.IsLocalPersonalKey() &&
 		(detail.Title.Type == frontend.TypeMovie && i.host.Cinema != nil ||
 			i.host.Prerolls != nil && (detail.Title.Type == frontend.TypeMovie || detail.Title.Type == frontend.TypeEpisode)) {
 		viewer := detailViewer(r, i)
 		featureReady = frontend.PreparePreroll(r.Context(), func(ctx context.Context) error {
-			return i.prepareIntroFeature(r.WithContext(ctx), viewer, detail.Title.Key, false)
+			return i.prepareIntroFeature(r.WithContext(ctx), viewer, detail.Title.Key)
 		})
 	}
 	var clips []frontend.Extra
@@ -214,11 +214,11 @@ func (i *instance) intros(w http.ResponseWriter, r *http.Request) {
 		}
 		items = append(items, i.extraItem(r, detail, clip))
 	}
-	if viewerPlay && len(items) > 0 && i.host.Sessions != nil && i.host.Capabilities != nil &&
+	if androidTV && len(items) > 0 && i.host.Sessions != nil && i.host.Capabilities != nil &&
 		!detail.Title.Key.IsPluginKey() && !detail.Title.Key.IsLocalPersonalKey() {
 		viewer := detailViewer(r, i)
 		featureReady = frontend.PreparePreroll(r.Context(), func(ctx context.Context) error {
-			return i.prepareIntroFeature(r.WithContext(ctx), viewer, detail.Title.Key, viewerPlay)
+			return i.prepareIntroFeature(r.WithContext(ctx), viewer, detail.Title.Key)
 		})
 	}
 	if len(items) > 0 && featureReady != nil && !featureReady() {
@@ -227,14 +227,14 @@ func (i *instance) intros(w http.ResponseWriter, r *http.Request) {
 	jsonReply(w, i.queryResult(items, len(items), 0))
 }
 
-func (i *instance) prepareIntroFeature(r *http.Request, viewer *frontend.Viewer, key frontend.RatingKey, viewerPlay bool) error {
+func (i *instance) prepareIntroFeature(r *http.Request, viewer *frontend.Viewer, key frontend.RatingKey) error {
 	scope, err := i.versionScope(r, viewer)
 	if err != nil {
 		return err
 	}
 	req := frontend.PlanRequest{
 		Viewer: viewer, Device: scope.Device, Protocol: i.protocol, Item: key, Caps: scope.Caps,
-		Intent: frontend.PlayIntent{ViewerPlay: viewerPlay, Options: frontend.DecideOptions{
+		Intent: frontend.PlayIntent{Options: frontend.DecideOptions{
 			DirectPlay: true, DirectStream: true, AudioStream: -1, SubtitleStream: -1,
 		}},
 	}

@@ -21,8 +21,12 @@ func (a *App) buildExtras() {
 		dl = a.onair.Downloader()
 	}
 	cacheDir := ""
-	if root := a.cfg.Read().Cache.Dir; root != "" && a.cfg.OperatorPolicy().Allows(operatorpolicy.PersistentCache) {
-		cacheDir = filepath.Join(root, "trailers")
+	if a.cache != nil && a.cache.HasDiskBackend() {
+		cacheDir = filepath.Join(a.cache.Directory(), "trailers")
+	} else if a.cache == nil && a.cfg.OperatorPolicy().Allows(operatorpolicy.PersistentCache) {
+		if root := a.cfg.Read().Cache.Dir; root != "" {
+			cacheDir = filepath.Join(root, "trailers")
+		}
 	}
 	plexToken := func() string {
 		cfg := a.cfg.Read()

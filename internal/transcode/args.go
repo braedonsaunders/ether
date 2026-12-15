@@ -888,12 +888,26 @@ func buildCodecArgs(s runSpec) []string {
 			args = append(args, vp.encodeArgs...)
 			args = append(args, videotoolboxCaptionArgs(v, vp.encodeArgs)...)
 			if d.Container == ContainerMatroska || s.InBandHeaders {
-				// Encoders emit Annex B with the global header as extradata;
-				// matroskaenc converts both to length-prefixed form.
+				// Matroska uses repeated parameter sets at random access.
+				// fMP4 restarts may also need them when the player retains
+				// the original init across a change of encoder or settings.
+				// The collector keeps repeated HEVC constraints in sync
+				// with the hvcC it publishes.
 				args = append(args, "-bsf:v", "dump_extra=freq=keyframe")
 			}
 			if s.AdaptiveHEVCLevel > 0 && d.VideoCodec == "hevc" {
 				args = appendVideoBSF(args, "hevc_metadata=level="+strconv.Itoa(s.AdaptiveHEVCLevel))
+			}
+			if s.AdaptiveHLS && d.Container == ContainerFMP4 && d.VideoCodec == "h264" &&
+				d.H264Level > 0 && s.Features.bsfs["h264_metadata"] {
+				// Some hardware encoders set the constrained-high bits
+				// (0x0c). The adaptive High declaration uses compat 0x00.
+				args = appendVideoBSF(args, "h264_metadata=zero_new_constraint_set_flags=1")
+			}
+			if s.Features.bsfs["dovi_rpu"] && profile7HDR10Encode(s.Info, d) {
+				// Strip coded Dolby Vision side data as well as any RPU NALs
+				// before the MP4 muxer writes the HDR10 sample description.
+				args = appendVideoBSF(args, "dovi_rpu=strip=1")
 			}
 			if len(s.KeyTimes) > 0 {
 				keys := make([]string, len(s.KeyTimes))
@@ -2120,6 +2134,9 @@ func planEncodeArgs(s runSpec, pic picturePlan, enc, codec string, hwFrames bool
 		}
 	case "libx265":
 		params := "log-level=error"
+		if profile7HDR10Encode(s.Info, s.Decision) {
+			e = append(e, "-profile:v", "main10")
+		}
 		if v := s.Info.Video(); s.Features.x265DolbyVisionOption && v != nil &&
 			v.DolbyVision && core.EffectiveDolbyVisionProfile(v) == 7 {
 			// Some profile 7 RPUs can look like profile 8 to x265's auto

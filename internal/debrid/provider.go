@@ -205,9 +205,11 @@ type File struct {
 
 // AcquireRequest asks a provider to make a torrent available.
 type AcquireRequest struct {
-	InfoHash    string
-	Magnet      string
-	torrentData []byte
+	provider          Provider
+	reconcileTransfer bool // an unconfirmed transfer permits only a cache hit
+	InfoHash          string
+	Magnet            string
+	torrentData       []byte
 	// TorrentID reuses a torrent already on the account ("" adds anew).
 	TorrentID string
 	// Choose picks the wanted file; providers that select files (Real-Debrid)
@@ -421,6 +423,7 @@ var errAPIResponseTooLarge = errors.New("debrid: provider response exceeded its 
 // apiRequest is one provider API call.
 type apiRequest struct {
 	slot             admission
+	dispatched       *bool
 	maxResponseBytes int64              // optional endpoint-specific response limit
 	classify429      func([]byte) error // optional account quota errors that share HTTP 429 with API throttling
 	retryDelay       *time.Duration
@@ -717,6 +720,9 @@ func call(ctx context.Context, hc *http.Client, base string, r apiRequest, auth 
 		if err := guardDispatch(ctx); err != nil {
 			return 0, nil, err
 		}
+		if r.dispatched != nil {
+			*r.dispatched = true
+		}
 		claimSend(ctx) // queues the add's claim row right before it leaves; never waits
 	}
 	client := *hc
@@ -735,6 +741,9 @@ func call(ctx context.Context, hc *http.Client, base string, r apiRequest, auth 
 	}
 	defer resp.Body.Close()
 	if claimed {
+		if o, _ := ctx.Value(hashOwnerKey{}).(*hashOwner); o != nil && o.sent {
+			o.addStatus = resp.StatusCode
+		}
 		date, _ := http.ParseTime(resp.Header.Get("Date"))
 		claimFrom(ctx).answer(resp.StatusCode, date)
 	}

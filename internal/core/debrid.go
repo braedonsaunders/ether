@@ -277,6 +277,11 @@ const (
 func (e *UncachedError) Error() string { return e.Err.Error() }
 func (e *UncachedError) Unwrap() error { return e.Err }
 
+// LocalRootOfflineMessage is the owner-facing reason for a local mount outage.
+const LocalRootOfflineMessage = "The folder or drive holding this file is offline"
+
+var ErrLocalRootOffline = fmt.Errorf("%s: %w", LocalRootOfflineMessage, ErrNotAvailable)
+
 // ErrNoSources reports that there is nothing to search: no enabled indexer
 // at all. A configuration problem, not proof a title has no release, so
 // callers must not record the title as unavailable.

@@ -99,7 +99,7 @@ type broadcastFakeRunner struct {
 func (r *broadcastFakeRunner) StartEncoder(_ context.Context, req transcode.EncoderRequest) (transcode.ContinuousEncoder, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	e := &broadcastFakeEncoder{}
+	e := &broadcastFakeEncoder{updated: make(chan struct{}, 1)}
 	r.encoders = append(r.encoders, e)
 	r.requests = append(r.requests, req)
 	return e, nil

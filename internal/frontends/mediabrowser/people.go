@@ -286,17 +286,21 @@ func (i *instance) writePersonItem(w http.ResponseWriter, r *http.Request, v *fr
 // item. Jellyfin Web (itemsByName.js) and Emby build a person's Movies and
 // Shows sections only when these counts are set, then list each with
 // IncludeItemTypes and PersonIds; the counts come from that same query so a
-// shown section is never empty. Plugin people (authors, narrators) have no
-// catalogue credits.
+// shown section is never empty. Plugin people count too: a plugin library
+// that lists its titles as movies (a performer's scenes) needs the Movies
+// section, and an author or narrator simply has no movie or show to count.
 func (i *instance) addPersonWorkCounts(r *http.Request, v *frontend.Viewer, person frontend.PersonDetail, dto map[string]any) {
-	if r == nil || person.TMDB <= 0 || frontend.IsPluginPersonID(person.TMDB) || person.KnownFor == "MusicArtist" {
+	if r == nil || person.TMDB <= 0 || person.KnownFor == "MusicArtist" {
 		return
 	}
 	for _, c := range []struct {
 		typ   frontend.MediaType
 		field string
 	}{{frontend.TypeMovie, "MovieCount"}, {frontend.TypeShow, "SeriesCount"}} {
-		q := frontend.ItemQuery{Limit: 1, Types: []frontend.MediaType{c.typ}}
+		// MediaBrowserTypes keeps books and audiobooks (which plugins project
+		// as movie or show types) out of these counts, and SuppressExpand
+		// keeps counting from starting a remote person expansion.
+		q := frontend.ItemQuery{Limit: 1, Types: []frontend.MediaType{c.typ}, MediaBrowserTypes: true, SuppressExpand: true}
 		q.Filter.Person = person.TMDB
 		page, err := i.host.Experience.LibraryItems(r.Context(), v, device(r), "", q)
 		if err != nil || page.Total <= 0 {

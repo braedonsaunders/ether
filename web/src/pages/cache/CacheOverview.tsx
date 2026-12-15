@@ -254,9 +254,9 @@ export function CacheOverview({
           </div>
           <p
             className="mt-auto truncate rounded-md bg-bg-subtle px-2.5 py-2 text-[10px] text-fg-subtle"
-            title={s?.directory ?? p.dir}
+            title={s?.policy?.nasShare || (s?.directory ?? p.dir)}
           >
-            {s?.directory ?? p.dir}
+            {s?.policy?.nasShare || (s?.directory ?? p.dir)}
           </p>
         </DashboardPanel>
         <DashboardPanel

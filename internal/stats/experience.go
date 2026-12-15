@@ -261,7 +261,7 @@ type ExperienceViewer struct {
 // Older rows, pre-session attempts, and clients that don't report timelines
 // have no start measurement. A measured zero is valid.
 const experienceMeasured = `(attempt_ms IS NULL AND measured=1 AND played=1)`
-const measuredStartMS = `CASE WHEN ` + experienceMeasured + ` AND pictured=1 AND start_failed=0 AND ttff_ms>=0 THEN ttff_ms END`
+const measuredStartMS = `CASE WHEN ` + experienceMeasured + ` AND pictured=1 AND ttff_ms>=0 THEN ttff_ms END`
 
 var experienceColumns = `id,user_id,username,title,channel_id,channel_name,channel_number,platform,device,decision,started,ended,bytes,watched_ms,duration_ms,completed,failovers,error,` + experienceMeasured + `,pictured,` + measuredStartMS + `,` + experienceFailedStart + `,buffer_events,buffer_ms,down_failovers,source_kbps,uhd,hdr,remote,origin,release_name,reason_kind,reason_detail,quality_fallback,source_indexer,attempt_ms` + `,` + deliveryKind + `,transcode_node_id`
 

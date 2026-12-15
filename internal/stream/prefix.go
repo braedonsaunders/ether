@@ -254,6 +254,7 @@ func (s *source) ReadAtProvisional(parent context.Context, p []byte, off int64) 
 			rest, err := fetch.confirmRest(cctx)
 			if err == nil {
 				s.noteDelivered(c, off, int64(got))
+				s.growDeliveryWindow(c, int64(len(p)))
 			}
 			if err != nil && cctx.Err() == nil && parent.Err() == nil {
 				// A player resuming inside this article must not be sent

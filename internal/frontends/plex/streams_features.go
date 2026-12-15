@@ -418,13 +418,24 @@ func (s *Server) preloadPageStreams(ctx context.Context, pr *Request, ts []front
 // preloadShowLanguages resolves, in one batch, the series of every episode
 // whose streams this render selects without a language of its own. A list
 // of episodes from distinct shows otherwise loaded each show on its own
-// (On Deck: hundreds). Shows the batch cannot vouch for are left to Get.
+// (On Deck: hundreds). Stored-only renders keep the lookup in the mirror.
 func (s *Server) preloadShowLanguages(ctx context.Context, pr *Request, ts []frontend.Title, o renderOpts, probedKeys ...frontend.RatingKey) {
 	if !reqmemo.Active(ctx) || s.svc().trackPrefs == nil || s.catalog() == nil || pr == nil || pr.User == nil || !o.media || (!o.detail && !o.detailEpisodes && len(probedKeys) == 0) {
 		return
 	}
-	resolver, ok := s.catalog().(frontend.ShowParentResolver)
-	if !ok {
+	var readParents func(context.Context, []frontend.RatingKey) (map[frontend.RatingKey]frontend.Title, error)
+	if o.storedOnly {
+		if resolver, ok := s.catalog().(interface {
+			ResolveStoredShowParents(context.Context, []frontend.RatingKey) (map[frontend.RatingKey]frontend.Title, error)
+		}); ok {
+			readParents = resolver.ResolveStoredShowParents
+		} else if reader, ok := s.catalog().(frontend.CachedTitleBatchReader); ok {
+			readParents = reader.CachedGetMany
+		}
+	} else if resolver, ok := s.catalog().(frontend.ShowParentResolver); ok {
+		readParents = resolver.ResolveShowParents
+	}
+	if readParents == nil {
 		return
 	}
 	var allowed map[frontend.RatingKey]bool
@@ -449,15 +460,19 @@ func (s *Server) preloadShowLanguages(ctx context.Context, pr *Request, ts []fro
 			shows = append(shows, show)
 		}
 	}
-	if len(shows) < 2 {
+	if len(shows) == 0 || (!o.storedOnly && len(shows) < 2) {
 		return
 	}
-	got, err := resolver.ResolveShowParents(ctx, shows)
-	if err != nil {
+	got, err := readParents(ctx, shows)
+	if err != nil && !o.storedOnly {
 		return
 	}
-	for key, t := range got {
-		lang := t.Language
+	for _, key := range shows {
+		title, found := got[key]
+		if !found && !o.storedOnly {
+			continue
+		}
+		lang := title.Language
 		_, _ = reqmemo.Do(ctx, showLanguageMemoKey(key), func() (string, error) { return lang, nil })
 	}
 }

@@ -48,6 +48,7 @@ type Source struct {
 	ImageURL         core.ImageURLFunc
 	Palettes         *PaletteCache
 	Now              func() time.Time
+	DefaultLanguage  func() string
 	Variants         func(*core.Title, string) (*frontend.ArtworkImages, bool)
 	CachedVariants   func(*core.Title, string) (*frontend.ArtworkImages, bool)
 	Metadata         func(context.Context, frontend.ArtworkRequest, frontend.Image) frontend.Image

@@ -16,7 +16,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime/pprof"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -294,6 +296,7 @@ func comparePerfScales(w *bytes.Buffer, small, large []*perfharness.Row) []gateF
 		bySmall[r.Client+" "+r.Step] = r
 	}
 	var failures []gateFailure
+	var statements bytes.Buffer
 	fmt.Fprintln(w, "| client | step | queries S max→L min | rows S max→L min | db S→L | warm p50 S→L | L owner cold q/rows/db | L viewer first q/rows/db | verdict |")
 	fmt.Fprintln(w, "|---|---|---:|---:|---:|---:|---:|---:|---|")
 	for _, l := range large {
@@ -303,6 +306,8 @@ func comparePerfScales(w *bytes.Buffer, small, large []*perfharness.Row) []gateF
 		}
 		verdict := "ok"
 		var why, notes []string
+		phases := map[string]bool{}
+		smallSamples := s.StatementSamples
 		switch {
 		case l.Status == "SKIP" || s.Status == "SKIP":
 			verdict = "skipped " + l.Skipped + s.Skipped
@@ -354,23 +359,35 @@ func comparePerfScales(w *bytes.Buffer, small, large []*perfharness.Row) []gateF
 			// compared on their own, by statements and rows. In production the catalogue writes
 			// continuously, so a cache keyed on its generation misses often.
 			for _, pass := range []struct {
-				name string
-				s, l perfharness.Work
-			}{{"the owner's cold-pass", s.ColdWork, l.ColdWork}, {"a second viewer's first-pass", s.FirstWork, l.FirstWork}} {
+				name, phase string
+				s, l        perfharness.Work
+			}{{"the owner's cold-pass", "cold", s.ColdWork, l.ColdWork}, {"a second viewer's first-pass", "first", s.FirstWork, l.FirstWork}} {
 				if pass.l.Queries == 0 || pass.s.Queries == 0 {
 					continue
 				}
 				if l.RowsBound == 0 && !page && float64(pass.l.Rows) > gateRowsFactor*float64(pass.s.Rows)+gateColdRowsSlack {
 					why = append(why, fmt.Sprintf("%s rows grow with the library (%d → %d)", pass.name, pass.s.Rows, pass.l.Rows))
+					phases[pass.phase] = true
 				}
 				if float64(pass.l.Queries) > gateQueriesFactor*float64(pass.s.Queries)+gateQueriesSlack {
 					why = append(why, fmt.Sprintf("%s statements grow with the library (%d → %d)", pass.name, pass.s.Queries, pass.l.Queries))
+					phases[pass.phase] = true
 				}
 			}
 		}
 		if len(why) > 0 {
 			verdict = "FAIL: " + strings.Join(why, "; ")
 			failures = append(failures, gateFailure{key: l.Client + " | " + l.Step, why: strings.Join(why, "; ")})
+			for _, scale := range []struct {
+				name    string
+				samples []perfharness.StatementSample
+			}{{"small", smallSamples}, {"large", l.StatementSamples}} {
+				for _, sample := range scale.samples {
+					if len(phases) == 0 || phases[sample.Phase] {
+						writeGateStatements(&statements, scale.name, sample)
+					}
+				}
+			}
 		} else if len(notes) > 0 {
 			verdict = "ok (" + strings.Join(notes, "; ") + ")"
 		}
@@ -383,7 +400,54 @@ func comparePerfScales(w *bytes.Buffer, small, large []*perfharness.Row) []gateF
 		fmt.Fprintf(w, "| %s | %s | %d → %d | %d → %d | %s → %s | %s → %s | %s | %s | %s |\n", l.Client, l.Step, s.QueriesMax, l.QueriesMin, s.RowsMax, l.RowsMin,
 			s.DBTime.Round(time.Microsecond*100), l.DBTime.Round(time.Microsecond*100), s.WarmP50.Round(time.Microsecond*100), l.WarmP50.Round(time.Microsecond*100), work(l.ColdWork), work(l.FirstWork), verdict)
 	}
+	w.Write(statements.Bytes())
 	return failures
+}
+
+var gateBindList = regexp.MustCompile(`\((?:\?|\$[0-9]+)(?:,\s*(?:\?|\$[0-9]+))*\)`)
+
+func writeGateStatements(w *bytes.Buffer, scale string, sample perfharness.StatementSample) {
+	tr := sample.Trace
+	fmt.Fprintf(w, "\n%s %s (%s), %d counted statements\n", scale, sample.Phase, tr.Tag, tr.Queries)
+	type group struct {
+		sql, site string
+		count     int64
+	}
+	bySQL := map[string]group{}
+	for _, stmt := range tr.Statements {
+		if stmt.Count == 0 {
+			continue
+		}
+		sql := gateBindList.ReplaceAllString(strings.Join(strings.Fields(stmt.SQL), " "), "(?...)")
+		g := bySQL[sql]
+		g.sql = sql
+		if g.site == "" {
+			g.site = stmt.Site
+		}
+		g.count += stmt.Count
+		bySQL[sql] = g
+	}
+	groups := make([]group, 0, len(bySQL))
+	var total int64
+	for _, g := range bySQL {
+		groups = append(groups, g)
+		total += g.count
+	}
+	slices.SortFunc(groups, func(a, b group) int {
+		if a.count != b.count {
+			if a.count > b.count {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(a.sql, b.sql)
+	})
+	for _, g := range groups {
+		fmt.Fprintf(w, "  %4d × %s [%s]\n", g.count, g.sql, g.site)
+	}
+	if total != tr.Queries {
+		fmt.Fprintf(w, "  SQL breakdown accounts for %d of %d statements\n", total, tr.Queries)
+	}
 }
 
 func freePorts(t *testing.T, n int) []int {
@@ -502,6 +566,7 @@ func runPerfScale(t *testing.T, name string, scale perfharness.Scale, quick bool
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer a.Close()
 	if perfAppStarted != nil {
 		perfAppStarted(a)
 	}
@@ -542,6 +607,7 @@ func runPerfScale(t *testing.T, name string, scale perfharness.Scale, quick bool
 		}
 	}
 	server := httptest.NewServer(a.Handler())
+	defer server.Close()
 	a.frontends.start(ctx, server.Listener.Addr())
 	// Run serves with the background WAL checkpointer; without it every
 	// read searches an ever-growing WAL index, which is not the server.
@@ -584,11 +650,10 @@ func runPerfScale(t *testing.T, name string, scale perfharness.Scale, quick bool
 		}
 	}
 	a.perf.mu.Unlock()
-	quiesceMisses := 0
 	r.SetBefore(func(ctx context.Context, phase, client, step string) {
 		a.perf.waitTraces()
 		if !a.quiesce(ctx, 30*time.Second) {
-			quiesceMisses++
+			t.Fatalf("%s: cannot measure %s %s / %s: background work or catalogue generation did not settle", name, phase, client, step)
 		}
 		if phase == "first" && client == "plex-appletv" && step == "hub more" {
 			// The single first-viewer sample can inherit very different title
@@ -675,12 +740,6 @@ func runPerfScale(t *testing.T, name string, scale perfharness.Scale, quick bool
 				t.Fatal(err)
 			}
 		}
-	}
-	if quiesceMisses > 0 {
-		// These measurements did not start from the promised idle state.
-		// Performance debt may excuse a known slow row, never an invalid
-		// measurement; fail independently of the debt comparison below.
-		t.Errorf("%s: invalid performance measurements: background work was still running before %d requests after 30 s", name, quiesceMisses)
 	}
 	byTag, _, err := perfharness.ReadTrace(trace)
 	if err != nil {

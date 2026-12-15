@@ -186,14 +186,15 @@ func (s *prioSem) TryAcquire(prio core.Priority) bool {
 // tryAcquireSpare takes a live slot for opportunistic work only when nobody
 // waits and another slot stays free for the next viewer (a one-connection
 // pool qualifies only when entirely idle), so that work never makes a
-// viewer queue.
-func (s *prioSem) tryAcquireSpare() bool {
+// viewer queue. A reader already blocked at the head of a full window may
+// use the last free slot, but still yields to queued live work.
+func (s *prioSem) tryAcquireSpare(blocksWindow bool) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed || s.mustQueueLocked(core.PriorityLive) || !s.grantableLocked(core.PriorityLive) {
 		return false
 	}
-	if s.size > 1 && s.size-s.inUse < 2 {
+	if !blocksWindow && s.size > 1 && s.size-s.inUse < 2 {
 		return false
 	}
 	s.takeLocked(core.PriorityLive)

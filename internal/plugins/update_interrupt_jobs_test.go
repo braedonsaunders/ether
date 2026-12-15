@@ -53,12 +53,12 @@ func TestPluginUpdateStopsJobsAndRequeuesRecurringSchedules(t *testing.T) {
 	// Both jobs stay running between steps until the update stops them.
 	env.fake.routes["/ether/job/import-items"] = func(Request) (Response, error) {
 		markStep()
-		return Response{Status: 200, Body: json.RawMessage(`{"continueInMs":3600000,"progress":"Page 1"}`)}, nil
+		return Response{Status: 200, Body: json.RawMessage(`{"continueInMs":300000,"progress":"Page 1"}`)}, nil
 	}
 	env.fake.routes["/ether/job/one-shot"] = func(Request) (Response, error) {
 		oneShotCalls.Add(1)
 		markOneShot()
-		return Response{Status: 200, Body: json.RawMessage(`{"continueInMs":3600000,"progress":"Working"}`)}, nil
+		return Response{Status: 200, Body: json.RawMessage(`{"continueInMs":300000,"progress":"Working"}`)}, nil
 	}
 	env.fake.mu.Unlock()
 

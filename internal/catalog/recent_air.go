@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // RecentAir returns browsable titles ordered by date added: a movie's release,
@@ -78,6 +79,10 @@ func (c *Catalog) recentAir(ctx context.Context, typ core.MediaType, exclude []c
 	return out, done, nil
 }
 
+func init() {
+	store.Register("catalog_latest_movie", 1, `CREATE INDEX catalog_titles_latest_movie ON catalog_titles(released_ts DESC,key ASC) WHERE type='movie' AND browsable=1 AND adult=0 AND release_known=1;`)
+}
+
 func (c *Catalog) recentMovieKeys(ctx context.Context, now int64, exclude []core.RatingKey, f core.Filter, offset, limit int) ([]core.RatingKey, []int64, error) {
 	args := []any{now}
 	notIn := ""
@@ -106,7 +111,7 @@ func (c *Catalog) recentMovieKeys(ctx context.Context, now int64, exclude []core
 			args = append(args, int64(k))
 		}
 	}
-	rows, err := c.db.QueryContext(ctx, `SELECT key, released_ts FROM catalog_titles
+	rows, err := store.QueryRead(ctx, c.metadataReader(ctx), `SELECT key, released_ts FROM catalog_titles`+c.indexedBy("catalog_titles_latest_movie")+`
 WHERE type='movie' AND browsable=1 AND adult=0 AND release_known=1 AND released_ts<=?`+notIn+`
 ORDER BY released_ts DESC, key ASC
 LIMIT ? OFFSET ?`, append(args, limit, offset)...)
@@ -118,17 +123,6 @@ LIMIT ? OFFSET ?`, append(args, limit, offset)...)
 }
 
 func (c *Catalog) recentShowKeys(ctx context.Context, now int64, exclude []core.RatingKey, f core.Filter, offset, limit int) ([]core.RatingKey, []int64, error) {
-	skip := make(map[int64]bool, len(exclude))
-	for _, k := range exclude {
-		skip[int64(k)] = true
-	}
-	// Newest aired episodes, then the first time each show appears. The
-	// partial index is (released_ts DESC, key). The row cap keeps a show
-	// with a burst of new episodes from turning this into a catalogue walk.
-	bound := (offset + limit) * 40
-	if bound > 4000 {
-		bound = 4000
-	}
 	hidden := ""
 	showGate := ""
 	args := []any{now}
@@ -144,42 +138,45 @@ func (c *Catalog) recentShowKeys(ctx context.Context, now int64, exclude []core.
 		hidden += ` AND NOT EXISTS (SELECT 1 FROM availability_hidden ah WHERE ah.kind='show' AND ah.from_seq<=? AND ah.to_seq>? AND ah.rating_key=e.show_key)`
 		args = append(args, f.HiddenShowSeq, f.HiddenShowSeq)
 	}
-	rows, err := c.db.QueryContext(ctx, `SELECT e.show_key, e.released_ts FROM catalog_titles e
-WHERE e.type='episode' AND e.adult=0 AND e.release_known=1 AND e.released_ts<=?
-AND EXISTS (SELECT 1 FROM catalog_titles s WHERE s.key=e.show_key AND s.browsable=1 AND s.adult=0`+showGate+`)
-`+hidden+` ORDER BY e.released_ts DESC, e.key ASC
-LIMIT ?`, append(args, bound)...)
-	if err != nil {
-		return nil, nil, err
+	groupFilter := "show_key<>0"
+	var groupArgs []any
+	if len(exclude) > 0 {
+		membership, keys := c.keyMembership("show_key", true, uniqueRatingKeys(exclude))
+		groupFilter += " AND " + membership
+		groupArgs = keys
 	}
-	defer rows.Close()
-	seen := map[int64]bool{}
-	var keys []core.RatingKey
-	var added []int64
-	skipped := 0
-	for rows.Next() {
-		var show, aired int64
-		if err := rows.Scan(&show, &aired); err != nil {
+	// Bound the ordered episode walk before grouping. The tie-breaker is
+	// the first episode key at the latest date, as in the original feed.
+	query := `WITH recent AS MATERIALIZED (
+ SELECT e.show_key, e.released_ts, e.key FROM catalog_titles e` + c.indexedBy("catalog_titles_episode_release") + `
+ WHERE e.type='episode' AND e.adult=0 AND e.release_known=1 AND e.released_ts<=?
+ AND EXISTS (SELECT 1 FROM catalog_titles s WHERE s.key=e.show_key AND s.browsable=1 AND s.adult=0` + showGate + ` LIMIT 1 OFFSET 0)
+ ` + hidden + ` ORDER BY e.released_ts DESC, e.key ASC LIMIT ?
+), grouped AS (
+ SELECT show_key, released_ts, key,
+ ROW_NUMBER() OVER (PARTITION BY show_key ORDER BY released_ts DESC, key ASC) AS position
+ FROM recent
+)
+SELECT show_key,released_ts FROM grouped WHERE position=1 AND ` + groupFilter + `
+ORDER BY released_ts DESC,key ASC LIMIT ? OFFSET ?`
+	// A short prefix usually fills the page. Retry with the existing cap
+	// if one series has several recent seasons or a large episode drop.
+	target := offset + limit
+	maxEpisodes := min(target*40, 4000)
+	for bound := min(target*4, maxEpisodes); ; bound = maxEpisodes {
+		bind := append(args, bound)
+		bind = append(bind, groupArgs...)
+		bind = append(bind, limit, offset)
+		rows, err := store.QueryRead(ctx, c.metadataReader(ctx), query, bind...)
+		if err != nil {
 			return nil, nil, err
 		}
-		if show == 0 || seen[show] || skip[show] {
-			continue
-		}
-		seen[show] = true
-		if skipped < offset {
-			skipped++
-			continue
-		}
-		keys = append(keys, core.RatingKey(show))
-		added = append(added, aired)
-		if len(keys) == limit {
-			break
+		keys, added, err := scanAirKeys(rows)
+		_ = rows.Close()
+		if err != nil || len(keys) == limit || bound == maxEpisodes {
+			return keys, added, err
 		}
 	}
-	if err := rows.Err(); err != nil {
-		return nil, nil, err
-	}
-	return keys, added, nil
 }
 
 func scanAirKeys(rows interface {

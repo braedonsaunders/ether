@@ -77,6 +77,11 @@ func (c *Cache) PassThrough() bool {
 }
 
 func (c *Cache) SetPolicy(p Policy) {
+	if c.shared != nil {
+		if fallback := c.shared.localFallback(); fallback != nil {
+			fallback.SetPolicy(p)
+		}
+	}
 	if c.passThrough {
 		return
 	}

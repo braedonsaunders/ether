@@ -4,7 +4,10 @@ import (
 	"context"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
 )
+
+const sqliteEpisodeHistoryTitles = "catalog_titles e NOT INDEXED CROSS JOIN catalog_titles t NOT INDEXED ON t.key=e.show_key"
 
 // browseHistoryPage puts dated watch history first, followed by never-viewed
 // titles in catalogue order. The history index bounds the first walk to this
@@ -25,19 +28,30 @@ func (c *Catalog) browseHistoryPage(ctx context.Context, q core.BrowseQuery, whe
 		read = c.queryPagedTitles
 	}
 	if q.SortViewerID > 0 {
-		dir := "ASC"
+		dir, index := "ASC", "state_watch_last_viewed_asc"
 		if q.Desc {
-			dir = "DESC"
+			dir, index = "DESC", "state_watch_last_viewed"
 		}
 		order := "w.last_viewed_at " + dir + browseSecondaryOrder(alias, q.Filter.Type, q.SecondarySorts)
 		if alias == "t" {
 			order += ", t.sort_title ASC"
 		}
-		order += ", " + alias + ".key ASC"
-		fromHistory := " FROM state_watch w" + historyJoin + " WHERE w.user_id=? AND w.last_viewed_at>0 AND " + historyLink + " AND " + where
+		key := alias + ".key"
+		watchFrom := "state_watch w"
+		if alias == "e" && store.DialectOf(c.db) == store.SQLite {
+			// A cold jump past the watched run uses this join twice: once
+			// to read the page and once to locate the start of unplayed
+			// episodes. Keep both reads on episode and parent rowids.
+			watchFrom += c.indexedBy(index)
+			historyJoin = " CROSS JOIN " + sqliteEpisodeHistoryTitles
+			historyLink = "e.key=w.rating_key"
+			key = "w.rating_key"
+		}
+		order += ", " + key + " ASC"
+		fromHistory := " FROM " + watchFrom + historyJoin + " WHERE w.user_id=? AND w.last_viewed_at>0 AND " + historyLink + " AND " + where
 		a := append([]any{q.SortViewerID}, args...)
 		if alias != "e" {
-			if err := c.db.QueryRowContext(ctx, "SELECT COUNT(*)"+fromHistory, a...).Scan(&count); err != nil {
+			if err := store.ScanRead(ctx, c.sqliteCatalogueReader(ctx), "SELECT COUNT(*)"+fromHistory, a, &count); err != nil {
 				return nil, err
 			}
 		}
@@ -53,7 +67,7 @@ func (c *Catalog) browseHistoryPage(ctx context.Context, q core.BrowseQuery, whe
 			if alias == "e" {
 				count = offset + len(items)
 				if offset > 0 && len(items) == 0 {
-					if err := c.db.QueryRowContext(ctx, "SELECT COUNT(*)"+fromHistory, a...).Scan(&count); err != nil {
+					if err := store.ScanRead(ctx, c.sqliteCatalogueReader(ctx), "SELECT COUNT(*)"+fromHistory, a, &count); err != nil {
 						return nil, err
 					}
 				}

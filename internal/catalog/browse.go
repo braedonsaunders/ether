@@ -33,7 +33,7 @@ func (c *Catalog) Browse(ctx context.Context, q core.BrowseQuery) (core.Page, er
 	// Share labels read live owner tags and collection membership. Their
 	// durable policy epoch lets the small-page path reuse counts and offsets
 	// across requests, including edits that bypass the catalogue write stamp.
-	if !c.hasLiveCollectionLabels(q.Filter) || q.PlaylistSource != nil || q.AfterKey != 0 ||
+	if q.Filter.Type == core.TypeEpisode || !c.hasLiveCollectionLabels(q.Filter) || q.PlaylistSource != nil || q.AfterKey != 0 ||
 		filterHasViewerState(q.Filter) || !smallTitleWalkPage(useIndexedSort(q), q.Limit) ||
 		c.indexedBy(titleBrowseIndex) == "" {
 		return c.browse(ctx, q, 0)
@@ -220,7 +220,7 @@ func (c *Catalog) browse(ctx context.Context, q core.BrowseQuery, labelEpoch int
 			// listing's total still comes from the tally (tallyTotal).
 			var ok bool
 			if total, ok, err = c.tallyTotal(ctx, q.Filter, where, args); err == nil && !ok {
-				err = c.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM catalog_titles t`+c.browseIndexHint(q.Filter)+` WHERE `+where, args...).Scan(&total)
+				err = store.ScanRead(ctx, c.sqliteCatalogueReader(ctx), `SELECT COUNT(*) FROM catalog_titles t`+c.browseIndexHint(q.Filter)+` WHERE `+where, args, &total)
 			}
 		} else {
 			total, err = c.countBrowse(ctx, q.Filter, ckey, where, args)
@@ -658,7 +658,7 @@ func (c *Catalog) LibraryPosters(ctx context.Context, typ core.MediaType, limit 
 	if c.rankReady.Load() && store.DialectOf(c.db) != store.Postgres {
 		q = postersByRank
 	}
-	rows, err := c.db.QueryContext(ctx, q, string(typ), limit)
+	rows, err := store.QueryRead(ctx, c.sqliteCatalogueReader(ctx), q, string(typ), limit)
 	if err != nil {
 		return nil, err
 	}
@@ -825,7 +825,7 @@ func (c *Catalog) titlesInFilterChunk(ctx context.Context, f core.Filter, keys [
 	if err != nil {
 		return err
 	}
-	rows, err := c.db.QueryContext(ctx, `SELECT t.key FROM catalog_titles AS t WHERE `+where, args...)
+	rows, err := store.QueryRead(ctx, c.sqliteCatalogueReader(ctx), `SELECT t.key FROM catalog_titles AS t WHERE `+where, args...)
 	if err != nil {
 		return err
 	}
@@ -1624,7 +1624,7 @@ func (c *Catalog) countBrowseCheap(ctx context.Context, f core.Filter, ckey, whe
 				SELECT COUNT(*), COUNT(CASE WHEN ` + where + ` THEN 1 END)
 				FROM candidates k JOIN catalog_titles t ON t.key=k.key`
 				bind := append(append(rangeArgs, maxLetterCandidates+1), args...)
-				err := c.db.QueryRowContext(ctx, query, bind...).Scan(&candidates, &total)
+				err := store.ScanRead(ctx, c.sqliteCatalogueReader(ctx), query, bind, &candidates, &total)
 				if err != nil || candidates > maxLetterCandidates {
 					return 0, false, err
 				}
@@ -1636,7 +1636,7 @@ func (c *Catalog) countBrowseCheap(ctx context.Context, f core.Filter, ckey, whe
 			return 0, false, nil
 		}
 		if !ok {
-			if err := c.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM catalog_titles t`+c.browseIndexHint(f)+` WHERE `+where, args...).Scan(&total); err != nil {
+			if err := store.ScanRead(ctx, c.sqliteCatalogueReader(ctx), `SELECT COUNT(*) FROM catalog_titles t`+c.browseIndexHint(f)+` WHERE `+where, args, &total); err != nil {
 				return 0, false, err
 			}
 		}
@@ -1669,6 +1669,9 @@ func (c *Catalog) countBrowse(ctx context.Context, f core.Filter, ckey, where st
 		}
 		return c.readBrowseCount(ctx, f, read, where, args)
 	}
+	if store.BulkCatalogueRead(ctx) {
+		return c.bulkCountReads.Do(ctx, read, count)
+	}
 	if core.PublishedAvailability(ctx) || store.CatalogueRead(ctx) {
 		return count(ctx)
 	}
@@ -1681,7 +1684,7 @@ func (c *Catalog) readBrowseCount(ctx context.Context, f core.Filter, read brows
 		return 0, err
 	}
 	if !ok {
-		if err := c.metadataReader(ctx).QueryRowContext(ctx, `SELECT COUNT(*) FROM catalog_titles t`+c.browseIndexHint(f)+` WHERE `+where, args...).Scan(&total); err != nil {
+		if err := store.ScanRead(ctx, c.metadataReader(ctx), `SELECT COUNT(*) FROM catalog_titles t`+c.browseIndexHint(f)+` WHERE `+where, args, &total); err != nil {
 			return 0, err
 		}
 	}
@@ -1699,7 +1702,7 @@ func (c *Catalog) readBrowseCount(ctx context.Context, f core.Filter, read brows
 
 // MatchTitleKeys intersects an explicit title set with indexed browse filters.
 func (c *Catalog) MatchTitleKeys(ctx context.Context, f core.Filter) (map[core.RatingKey]bool, error) {
-	return c.matchTitleKeys(ctx, c.db, f)
+	return c.matchTitleKeys(ctx, c.sqliteCatalogueReader(ctx), f)
 }
 
 func (c *Catalog) matchTitleKeys(ctx context.Context, db *sql.DB, f core.Filter) (map[core.RatingKey]bool, error) {
@@ -1951,7 +1954,7 @@ func (c *Catalog) countFacet(ctx context.Context, f core.Filter, facet string) (
 		return v, true, nil
 	}
 	if tallied == nil {
-		rows, err := c.metadataReader(ctx).QueryContext(ctx, q, args...)
+		rows, err := store.QueryRead(ctx, c.metadataReader(ctx), q, args...)
 		if err != nil {
 			return nil, err
 		}
@@ -2032,7 +2035,7 @@ func (c *Catalog) mergedTypeKeys(ctx context.Context, where string, args []any, 
 		if q.Filter.LocalOnly && q.Sort == core.SortPopularity && len(q.SecondarySorts) == 0 && store.DialectOf(c.db) != store.Postgres && !consoleHasSparseCandidates(q.Filter) {
 			hint = c.indexHint("catalog_titles_console_pop_page")
 		}
-		rows, err := c.db.QueryContext(ctx, `SELECT t.key, `+col+` FROM catalog_titles t`+hint+` WHERE `+where+` AND t.type=? ORDER BY `+order+", t.key ASC"+` LIMIT ?`, append(append([]any{}, args...), string(typ), offset+limit)...)
+		rows, err := store.QueryRead(ctx, c.sqliteCatalogueReader(ctx), `SELECT t.key, `+col+` FROM catalog_titles t`+hint+` WHERE `+where+` AND t.type=? ORDER BY `+order+", t.key ASC"+` LIMIT ?`, append(append([]any{}, args...), string(typ), offset+limit)...)
 		if err != nil {
 			return nil, err
 		}
@@ -2186,7 +2189,7 @@ func (c *Catalog) rankKeysQuery(ctx context.Context, q core.BrowseQuery, where s
 	// deep pages cost what the first one does.
 	if q.AfterKey > 0 {
 		var rk float64
-		if err := c.db.QueryRowContext(ctx, `SELECT rk FROM catalog_rank WHERE key=?`, int64(q.AfterKey)).Scan(&rk); err != nil {
+		if err := store.ScanRead(ctx, c.sqliteCatalogueReader(ctx), `SELECT rk FROM catalog_rank WHERE key=?`, []any{int64(q.AfterKey)}, &rk); err != nil {
 			return "", "", false
 		}
 		op := ">"
@@ -2225,7 +2228,7 @@ func (c *Catalog) rankMergedKeys(ctx context.Context, where string, args []any, 
 			return nil, false, nil
 		}
 		desc = dir == "DESC"
-		rows, err := c.db.QueryContext(ctx, sqlQ, append(append([]any{}, args...), offset+limit, 0)...)
+		rows, err := store.QueryRead(ctx, c.sqliteCatalogueReader(ctx), sqlQ, append(append([]any{}, args...), offset+limit, 0)...)
 		if err != nil {
 			return nil, true, err
 		}

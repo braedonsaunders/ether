@@ -39,6 +39,7 @@ type Preference struct {
 type cachedLayout struct {
 	value   *layout
 	expires time.Time
+	local   bool
 }
 type Service struct {
 	db          *sql.DB
@@ -545,7 +546,10 @@ func (s *Service) layoutWithPref(ctx context.Context, u *core.User, k core.Ratin
 	cached, ok := s.cache[cacheKey]
 	generation := s.generation
 	s.mu.Unlock()
-	if ok && time.Now().Before(cached.expires) {
+	// A browse may have built a group from a partial episode mirror. An
+	// explicit show page must load the episodes before reusing that layout.
+	local := core.LocalResponse(ctx)
+	if ok && time.Now().Before(cached.expires) && (!cached.local || local || !core.ColdDetail(ctx, show)) {
 		st, err := s.overlayShow(ctx, show)
 		if err != nil || st == nil || !allowsViewerOrder(*st) {
 			return nil, Preference{}, err
@@ -655,7 +659,7 @@ func (s *Service) layoutWithPref(ctx context.Context, u *core.User, k core.Ratin
 		if len(s.cache) > 64 {
 			s.cache = map[string]cachedLayout{}
 		}
-		s.cache[cacheKey] = cachedLayout{out, time.Now().Add(time.Minute)}
+		s.cache[cacheKey] = cachedLayout{value: out, expires: time.Now().Add(time.Minute), local: local}
 	}
 	s.mu.Unlock()
 	return out, p, nil

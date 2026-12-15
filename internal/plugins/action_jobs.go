@@ -373,6 +373,21 @@ func (m *Manager) IsExpandJobRunning(pluginID, dedupKey string) bool {
 	return false
 }
 
+// WaitForExpandJob waits for the current expansion job, including its
+// completion callback. It returns immediately if no job has been registered.
+func (m *Manager) WaitForExpandJob(ctx context.Context, pluginID, dedupKey string) error {
+	v, ok := m.jobs.Load(pluginID + "|expand|" + dedupKey)
+	if !ok {
+		return nil
+	}
+	select {
+	case <-v.(*actionJob).done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 // StartExpandJob starts a lowered-priority background expansion job for
 // (pluginID, dedupKey) sharing the plugin's ActionJobConcurrency = 2 background
 // pool (never ResolverJobConcurrency). If a job for dedupKey is already running,

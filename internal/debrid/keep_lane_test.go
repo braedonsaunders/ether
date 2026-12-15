@@ -304,7 +304,7 @@ func TestKeepRetrySlot(t *testing.T) {
 		}
 		release()
 		_, _, err = p.reserve(ctx, true)
-		if !errors.Is(err, core.ErrBudgetExhausted) || !core.SourceRetryAt(err).Equal(p.rdAdds.Admissions[0].Add(p.addSpacing)) {
+		if !errors.Is(err, core.ErrBudgetExhausted) || !core.SourceRetryAt(err).Equal(p.rdAdds.KeepAdmissions[0].Add(p.addSpacing)) {
 			t.Fatalf("missing retry slot: %v", err)
 		}
 	}
@@ -391,5 +391,42 @@ func TestKeepExplicitTrial(t *testing.T) {
 		if len(ctx.Value(playTrialsKey{}).(*playTrials).adds) == 0 || s.active()[0].api.api.FirstPlays == 0 {
 			t.Error("explicit Play lost accounting or trial tracking")
 		}
+	}
+}
+
+func TestKeepListSkipsClaim(t *testing.T) {
+	f := newLifecycle(t, "offcloud", "ready")
+	entered := make(chan struct{})
+	var reads atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/cloud/history" && reads.Add(1) == 1 {
+			close(entered)
+			<-r.Context().Done()
+			return
+		}
+		f.ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+	f.url = srv.URL
+	s, _ := f.nodes(true)
+	done := make(chan error, 1)
+	go func() { done <- f.run(core.WithKeepAdd(t.Context()), s) }()
+	select {
+	case <-entered:
+	case err := <-done:
+		t.Fatal("Keep did not start a list read", err)
+	}
+	if _, err := s.active()[0].p.Find(core.WithExplicitPlay(t.Context()), testHash); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; !errors.Is(err, core.ErrBudgetExhausted) {
+		t.Errorf("superseded Keep: %v", err)
+	}
+	var claimed bool
+	if err := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM debrid_torrents WHERE info_hash=?)`, testHash).Scan(&claimed); err != nil {
+		t.Fatal(err)
+	}
+	if claimed || f.adds.Load() != 0 {
+		t.Fatal("superseded Keep reached the add path")
 	}
 }

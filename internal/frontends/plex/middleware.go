@@ -191,6 +191,7 @@ func (s *Server) parse(next http.Handler) http.Handler {
 		pr := parseRequest(r, clientnet.ProxyPrefixes(server.EffectiveTrustedProxyCIDRs()), server.HomeNetworks)
 		showCounts := cfg.Plex.ShowUnwatchedEpisodeCounts
 		pr.hideUnwatchedEpisodeCounts = showCounts != nil && !*showCounts && !requiresEpisodeCounts(pr.Product)
+		pr.wideCardOverlays = s.wideCardOverlaysAvailable()
 		if pr.pagingInvalid {
 			writeHTTPError(w, http.StatusInternalServerError)
 			return
@@ -490,6 +491,9 @@ func (s *Server) encodeResponse(r *http.Request, v any) ([]byte, error) {
 			// only the response copy, leaving detail and shared artwork intact.
 			items := append([]model.Metadata(nil), mc.Metadata...)
 			landscapeMetadata(items, true)
+			if s.wideCardOverlaysAvailable() && q.Get(cleanBackdropShelfParam) != "1" {
+				wideCardMetadata(items)
+			}
 			mc.Metadata = items
 			h := model.Hub{Type: items[0].Type, Metadata: items, Meta: mc.Meta}
 			mc.Meta = wideDisplayImageMeta(pr, h)

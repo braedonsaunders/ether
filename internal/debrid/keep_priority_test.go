@@ -134,7 +134,7 @@ func TestKeepYieldEvents(t *testing.T) {
 	for _, err := range []error{core.ErrWaitingForSlot, core.ErrBudgetExhausted, fmt.Errorf("%w: %w", errClaimBusy, core.ErrBudgetExhausted), ErrTransient} {
 		s.emitAcquisitionFailures(keep, keepRelease(), testHash, []acquisitionFailure{{e, err}})
 	}
-	s.emitAcquisitionFailures(play, keepRelease(), testHash, []acquisitionFailure{{e, core.ErrBudgetExhausted}, {e, errKeepDispatched}, {e, ErrTransient}})
+	s.emitAcquisitionFailures(play, keepRelease(), testHash, []acquisitionFailure{{e, core.ErrBudgetExhausted}, {e, errKeepUnconfirmed}, {e, ErrTransient}})
 	rec.Close()
 	got := rec.OfType(events.EventProviderDebridFailed)
 	if len(got) != 1 {
@@ -199,70 +199,114 @@ func TestKeepSentClaim(t *testing.T) {
 	if err := guardDispatch(keep); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := b.claimAdd(core.WithExplicitPlay(t.Context()), b.active()[0], testHash); !errors.Is(err, core.ErrPreparing) {
-		t.Fatal("no immediate dispatch fence", err)
+	play := core.WithExplicitPlay(t.Context())
+	for range 2 {
+		g := &keepGuard{db: db, provider: "rd", hash: testHash}
+		work := context.WithValue(play, keepGuardKey{}, g)
+		_, release, err := b.claimAdd(work, b.active()[0], testHash)
+		if err != nil {
+			t.Fatal("sent claim blocked Play", err)
+		}
+		if err := guardDispatch(work); !errors.Is(err, core.ErrSourceUnavailable) || errors.Is(err, core.ErrPreparing) {
+			t.Error("allowed repeat dispatch", err)
+		}
+		release()
+		drop()
+		if _, err := b.Prune(play); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err := guardDispatch(keep); !errors.Is(err, core.ErrBudgetExhausted) {
 		t.Fatal("second dispatch", err)
 	}
 }
 
-func TestKeepSentHash(t *testing.T) {
-	db := sharedDB(t)
-	scope := claimTestScope(db, "realdebrid", true)
-	defer scope.w.close(t.Context())
-	p := &accountPacer{identity: "account", answers: &answerStore{db: db}}
-	req := AcquireRequest{InfoHash: testHash, claims: scope}
-	entered, gate, done := make(chan struct{}), make(chan struct{}), make(chan error, 1)
-	go func() {
-		_, err := p.acquireRemembered(core.WithKeepAdd(t.Context()), req, time.Now, func(ctx context.Context, r AcquireRequest) (*Acquired, error) {
-			if err := guardDispatch(ctx); err != nil {
-				return nil, err
-			}
-			att := r.claims.begin()
-			att.send(ctx)
-			close(entered)
-			<-gate
-			att.ack(claimAnswer{itemID: "late", itemKind: itemTorrent, origin: originCreated, proof: proofStrong})
-			return &Acquired{Added: true, TorrentID: "late"}, nil
-		})
-		done <- err
-	}()
-	select {
-	case <-entered:
-	case err := <-done:
+func TestKeepProvisionUncached(t *testing.T) {
+	f := newLifecycle(t, "premiumize", "ready")
+	a, _ := f.nodes(true)
+	if _, err := a.db.Exec(`INSERT INTO debrid_torrents (provider_id,info_hash,torrent_id,cached,checked_at) VALUES ('account',?,'',0,?)`, testHash, f.clock.now().Unix()); err != nil {
 		t.Fatal(err)
 	}
-	play, owner, err := p.lockHash(core.WithExplicitPlay(t.Context()), testHash)
+	if err := f.run(core.WithKeepAdd(t.Context()), a); !errors.Is(err, core.ErrNotCached) {
+		t.Fatalf("recent negative answer: %v", err)
+	}
+}
+
+func TestKeepProvisionYields(t *testing.T) {
+	f := newLifecycle(t, "debridge", "ready")
+	a, b := f.nodes(true)
+	_, release, err := a.claimAdd(core.WithExplicitPlay(t.Context()), a.active()[0], testHash)
 	if err != nil {
-		close(gate)
 		t.Fatal(err)
 	}
-	if err := guardDispatch(play); !errors.Is(err, core.ErrPreparing) {
-		t.Error("duplicate dispatch allowed", err)
+	defer release()
+	if err := f.run(core.WithKeepAdd(t.Context()), b); !errors.Is(err, core.ErrBudgetExhausted) {
+		t.Fatalf("contended Play claim: %v", err)
 	}
-	owner.release()
-	// Another Play can arrive while the superseded transport is still
-	// returning its receipt. It must not send a second add either.
-	play, owner, err = p.lockHash(core.WithExplicitPlay(t.Context()), testHash)
+}
+
+func TestPlayProvisionPolls(t *testing.T) {
+	f := newLifecycle(t, "premiumize", "ready")
+	a, b := f.nodes(true)
+	play := core.WithExplicitPlay(t.Context())
+	_, release, err := a.claimAdd(play, a.active()[0], testHash)
 	if err != nil {
-		close(gate)
 		t.Fatal(err)
 	}
-	defer owner.release()
-	if err := guardDispatch(play); !errors.Is(err, core.ErrPreparing) {
-		t.Error("retry duplicated outstanding add", err)
-	}
-	p.writeAnswer(play, answerKey{hash: testHash}, learnedAnswer{verdict: answerCached, torrentID: "play"}, time.Now())
-	close(gate)
-	if err := <-done; !errors.Is(err, core.ErrBudgetExhausted) {
+	// Another Play took over between claimReuse seeing Keep and trying
+	// the claim. An existing ID alone cannot bypass that owner.
+	if _, err := a.db.Exec(`UPDATE debrid_torrents SET torrent_id='item' WHERE info_hash=?`, testHash); err != nil {
 		t.Fatal(err)
 	}
-	flushClaims(t, scope.w)
-	if rows := readClaims(t, db); len(rows) != 1 || rows[0].itemID != "late" || rows[0].outcome != "ready" {
-		t.Fatal("lost add evidence", rows)
+	e := b.active()[0]
+	g := &keepGuard{db: b.db, provider: e.config().ID, hash: testHash, provision: true}
+	ctx := context.WithValue(play, keepGuardKey{}, g)
+	// Finish the winner when the waiting Play retakes its slot.
+	e.sem.resize(2)
+	if !e.sem.tryAcquire(0) {
+		t.Fatal("could not occupy the first slot")
 	}
-	if got := p.answer(t.Context(), answerKey{hash: testHash}, time.Now()); got.torrentID != "play" {
-		t.Fatal(got)
+	if !e.sem.tryAcquire(0) {
+		t.Fatal("could not occupy the second slot")
+	}
+	e.sem.resize(1)
+	polled := false
+	e.sem.onSaturated = func(_, _, _ int) {
+		polled = true
+		release()
+		e.release()
+	}
+	drop, err := b.claimReuse(ctx, e, testHash)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer drop()
+	defer e.release()
+	_, _, _, id := b.knownForDetail(ctx, g.provider, testHash)
+	if !polled || id != "item" {
+		t.Fatalf("Play did not reuse the winner: polled=%t id=%q", polled, id)
+	}
+}
+
+func TestKeepRDMissEvent(t *testing.T) {
+	f := newLifecycle(t, "realdebrid", "failure")
+	s, _ := f.nodes(false)
+	if err := f.run(core.WithKeepAdd(t.Context()), s); err == nil || f.adds.Load() != 1 {
+		t.Fatalf("expected an unresolved add, got %v", err)
+	}
+	f.loseID(s)
+	f.clock.add(70 * time.Second)
+	f.state.Store("invisible")
+	play := core.WithExplicitPlay(t.Context())
+	err := f.run(play, s)
+	if !errors.Is(err, core.ErrSourceUnavailable) {
+		t.Fatalf("expected fallback, got %v", err)
+	}
+	bus, rec := events.NewTestBus(t)
+	reporter := &Service{opts: Options{Events: bus}}
+	reporter.emitAcquisitionFailures(play, keepRelease(), testHash, []acquisitionFailure{{s.active()[0], err}})
+	rec.Close()
+	if got := rec.OfType(events.EventProviderDebridFailed); len(got) != 0 {
+		t.Fatalf("unconfirmed add emitted %d provider failures", len(got))
 	}
 }

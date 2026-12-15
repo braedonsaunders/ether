@@ -15,6 +15,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/flight"
 	"github.com/braedonsaunders/ether/internal/libraryfilter"
+	"github.com/braedonsaunders/ether/internal/lifecycle"
 	"github.com/braedonsaunders/ether/internal/lru"
 	"github.com/braedonsaunders/ether/internal/sharefilter"
 	"github.com/braedonsaunders/ether/internal/store"
@@ -197,6 +198,7 @@ CREATE INDEX catalog_credits_person_kind ON catalog_credits(person_tmdb, kind, k
 ALTER TABLE catalog_titles ADD COLUMN summary_language TEXT NOT NULL DEFAULT '';
 ALTER TABLE catalog_titles ADD COLUMN tagline_language TEXT NOT NULL DEFAULT '';
 `)
+	store.Register("catalog", 95, `CREATE INDEX catalog_people_imdb ON catalog_people(imdb) WHERE imdb<>'';`)
 }
 
 // dropUnkeyableEpisodes removes mirrored seasons and episodes whose numbers
@@ -250,6 +252,9 @@ type Catalog struct {
 	pinVisibility         atomic.Pointer[pinVisibility]
 	pinGen                atomic.Uint64
 	catalogueSourceLoader func(context.Context, []string) error
+	// animeTitleIDs maps an anime database id pasted into search to its
+	// title. Nil without the anime id mapping.
+	animeTitleIDs         atomic.Pointer[func(db string, id int64) (core.IDs, core.MediaType, bool)]
 	consoleEvidencePolicy atomic.Pointer[func() string]
 	consoleGatePolicies   atomic.Pointer[func() (string, string)]
 	consoleGateFilter     atomic.Pointer[func() core.Filter]
@@ -311,11 +316,12 @@ type Catalog struct {
 	refreshMiss   map[string]time.Time
 
 	// hydrating holds the TMDB refreshes running behind reads (hydrate.go).
-	hydrateMu     sync.Mutex
-	hydrating     map[string]*hydration
-	hydrateSlots  chan struct{}
-	seasonLoaded  map[int64]time.Time     // hydrateMu; short discovery cooldown
-	seasonLoading map[int64]chan struct{} // hydrateMu; orchestration never holds a provider slot
+	hydrateMu       sync.Mutex
+	hydrating       map[string]*hydration
+	hydrateSlots    chan struct{}
+	seasonLoaded    map[int64]time.Time     // hydrateMu; short discovery cooldown
+	seasonLoading   map[int64]chan struct{} // hydrateMu; orchestration never holds a provider slot
+	coldSeasonLoads map[int64]*hydration    // hydrateMu; a shared explicit fill per show
 
 	trendFlights flight.Group[string, trendSnapshot]
 	listMu       sync.Mutex
@@ -324,7 +330,7 @@ type Catalog struct {
 
 	syncing      atomic.Bool
 	backgroundMu sync.Mutex
-	background   sync.WaitGroup
+	background   lifecycle.Activity
 	closed       bool // backgroundMu
 	retier       retierWorker
 	syncBatch    atomic.Int64 // adaptive sync write batch (sync.go nextSyncBatch)
@@ -377,6 +383,7 @@ type Catalog struct {
 	exportCache    map[exportCacheKey]cachedStoredTitle
 	countCache     map[string]cachedCount
 	countReads     flight.Group[browseCountRead, int]
+	bulkCountReads flight.Group[browseCountRead, int]
 	facetReads     flight.Group[browseCountRead, []core.FacetValue]
 	browseCache    *lru.Cache[string, cachedBrowse]
 	airedCache     *lru.Cache[airedCacheKey, airedShowSnapshot]
@@ -522,13 +529,22 @@ func WithCatalogueReader(db *sql.DB) Option {
 }
 
 func (c *Catalog) metadataReader(ctx context.Context) *sql.DB {
-	if c.catalogueReadDB != nil && store.CatalogueRead(ctx) {
-		return c.catalogueReadDB
+	if reader := c.sqliteCatalogueReader(ctx); reader != c.db {
+		return reader
 	}
 	if _, bounded := ctx.Deadline(); c.metadataReadDB != nil && bounded && noReadWait(ctx) {
 		return c.metadataReadDB
 	}
 	return store.CatalogueReader(ctx, c.db)
+}
+
+// sqliteCatalogueReader keeps reads that normally use the primary pool in
+// the same SQLite pool as title hydration during interactive requests.
+func (c *Catalog) sqliteCatalogueReader(ctx context.Context) *sql.DB {
+	if c.catalogueReadDB != nil && store.CatalogueRead(ctx) {
+		return c.catalogueReadDB
+	}
+	return c.db
 }
 
 // LibraryPolicies holds the canonical Movies (id=1) and TV Shows (id=2)

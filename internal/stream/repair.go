@@ -69,6 +69,8 @@ func (e *Engine) repairFailedSegment(ctx context.Context, r *release, pf *posted
 	if !repairErasure(err) || ctx.Err() != nil || r.repairParity(pf) {
 		return nil, err
 	}
+	// Dependency fetches are not the article the foreground reader awaits.
+	fo.windowRead = windowRead{}
 	if fixed, ok := e.repairArticle(ctx, r, pf, i, prio, fo); ok {
 		return fixed, nil
 	}

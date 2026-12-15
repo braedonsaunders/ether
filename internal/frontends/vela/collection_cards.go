@@ -1,6 +1,7 @@
 package vela
 
 import (
+	"maps"
 	"net/http"
 	"net/url"
 
@@ -116,9 +117,20 @@ func (i *instance) openCollectionLayout(w http.ResponseWriter, r *http.Request) 
 		if row.Hidden || len(row.Items) == 0 {
 			continue
 		}
+		var wideArt map[frontend.RatingKey][]object
+		if row.Present.Layout == frontend.RowStyleWide && !row.Present.CleanBackdrop && !row.Present.Numbered && i.host.ImageGrants != nil {
+			if art, err := i.titleArtworkBatch(withWideCardArtwork(r, true), viewer, token, row.Items); err == nil {
+				wideArt = art
+			}
+		}
 		items := make([]object, 0, len(row.Items))
 		for _, t := range row.Items {
 			title := wire[index[t.Key]]
+			if art := wideArt[t.Key]; len(art) > 0 {
+				cloned := maps.Clone(title)
+				cloned["artwork"] = art
+				title = cloned
+			}
 			items = append(items, object{"id": title["id"], "kind": "title", "title": title, "receiptToken": ""})
 		}
 		rows = append(rows, layoutRowWire(row, items))

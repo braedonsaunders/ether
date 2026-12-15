@@ -577,6 +577,9 @@ export interface EtherConfig {
   sharedCache?: EtherConfig["cache"];
   cache: {
     storage?: "local" | "shared";
+    nasShare?: string;
+    username?: string;
+    password?: string;
     preloadEnabled?: boolean;
     preloadBudgetBytes?: number;
     preloadMaxTitles?: number;

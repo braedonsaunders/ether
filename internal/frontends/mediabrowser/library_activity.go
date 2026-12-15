@@ -14,6 +14,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/paging"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
+	"github.com/braedonsaunders/ether/internal/perftrace"
 )
 
 func latestPlayedQuery(r *http.Request) (bool, bool, error) {
@@ -184,6 +185,9 @@ func (i *instance) libraryActivity(w http.ResponseWriter, r *http.Request, lates
 		http.Error(w, "Unavailable", http.StatusServiceUnavailable)
 		return
 	}
+	if jellyfinLatest {
+		r = r.WithContext(frontend.WithPublishedAvailability(i.host.Experience.NoProviderWait(r.Context())))
+	}
 	count := offset + limit
 	var titles []frontend.Title
 	total := 0
@@ -203,6 +207,7 @@ func (i *instance) libraryActivity(w http.ResponseWriter, r *http.Request, lates
 				return
 			}
 		}
+		perftrace.CataloguePhase(r.Context(), "latest_candidates")
 		var rows []frontend.LatestItem
 		if grouped, ok := i.host.Experience.(frontend.LibraryActivityGrouping); ok {
 			rows, err = grouped.LatestAddedGrouped(r.Context(), viewer, device(r), view, count, group)
@@ -337,6 +342,7 @@ func (i *instance) resumeUnderParent(w http.ResponseWriter, r *http.Request, vie
 	for _, title := range page.Items {
 		keys = append(keys, title.Key)
 	}
+	perftrace.CataloguePhase(r.Context(), "activity_user_data")
 	states, err := i.host.Experience.UserData(r.Context(), viewer, keys)
 	if err != nil {
 		http.Error(w, "Unavailable", http.StatusServiceUnavailable)
@@ -380,11 +386,9 @@ func (i *instance) writeListedTitles(w http.ResponseWriter, r *http.Request, vie
 		http.Error(w, "Unavailable", http.StatusServiceUnavailable)
 		return
 	}
+	perftrace.CataloguePhase(r.Context(), "activity_page_facts")
 	r = i.withLibraryCardArtwork(r, viewer, "")
-	images, paths := i.gridListImages(r, titles), i.virtualPaths(r, viewer, keys)
-	if !latest {
-		i.prefetchParentArtwork(r, titles)
-	}
+	paths := i.virtualPaths(r, viewer, keys)
 	ratingFacts := i.pageRatingFacts(r, viewer, titles)
 	i.fillSeriesTitles(r, viewer, titles)
 	if latest && i.protocol == "jellyfin" {
@@ -392,14 +396,15 @@ func (i *instance) writeListedTitles(w http.ResponseWriter, r *http.Request, vie
 		i.prefetchGenreItems(r, viewer, titles)
 	}
 	r = i.pageEditions(r, viewer, keys)
-	if latest && i.protocol == "jellyfin" && fieldSet(r)["mediasources"] {
-		if batch, ok := i.host.Editions.(interface {
-			WithListedVersionPage(context.Context, []frontend.Title) context.Context
-		}); ok {
-			r = r.WithContext(batch.WithListedVersionPage(r.Context(), titles))
-		}
+	if latest {
+		r = i.withListedVersionPage(r, titles)
 	}
 	i.primeTitleLibraries(r, viewer, titles)
+	perftrace.CataloguePhase(r.Context(), "activity_artwork")
+	images := i.gridListImages(r, titles)
+	if !latest && listImageKinds(r) != nil {
+		i.prefetchParentArtwork(r, titles)
+	}
 	items := make([]any, 0, len(titles))
 	for _, title := range titles {
 		item := i.itemDTO(r, title, states[title.Key])

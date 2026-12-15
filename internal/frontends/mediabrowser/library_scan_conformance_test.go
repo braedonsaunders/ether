@@ -1,0 +1,231 @@
+package mediabrowser
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/frontend/frontendtest"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
+)
+
+type mediaScanFixture struct {
+	locations map[core.LibraryID][]string
+	paths     map[frontend.RatingKey]string
+	queued    [][]string
+	full      []bool
+	busy      bool
+}
+
+func (f *mediaScanFixture) Locations(context.Context) (map[core.LibraryID][]string, error) {
+	return f.locations, nil
+}
+
+func (f *mediaScanFixture) ItemPaths(_ context.Context, keys []frontend.RatingKey) (map[frontend.RatingKey]string, error) {
+	result := make(map[frontend.RatingKey]string, len(keys))
+	for _, key := range keys {
+		result[key] = f.paths[key]
+	}
+	return result, nil
+}
+
+func (f *mediaScanFixture) QueueScan(full bool, paths []string) bool {
+	if f.busy {
+		return false
+	}
+	f.queued = append(f.queued, slices.Clone(paths))
+	f.full = append(f.full, full)
+	return true
+}
+
+func TestArrMediaBrowserConnectionConformance(t *testing.T) {
+	series, movie := core.ShowKey(123), core.MovieKey(456)
+	for _, protocol := range []frontend.Protocol{"jellyfin", "emby"} {
+		t.Run(string(protocol), func(t *testing.T) {
+			ctx := context.Background()
+			identity := &memAPIKeyIdentity{
+				Identity: frontendtest.Identity{SetupCompleteFunc: func() bool { return true }},
+				owner:    &frontend.Viewer{ID: 1, IsOwner: true}, member: &frontend.Viewer{ID: 2}, now: time.Now,
+			}
+			_, token, err := identity.CreateAPIKey(ctx, "Arr")
+			if err != nil {
+				t.Fatal(err)
+			}
+			scan := &mediaScanFixture{
+				locations: map[core.LibraryID][]string{1: {"/tv"}, 2: {"/movies"}},
+				paths:     map[frontend.RatingKey]string{series: "/tv/The Show", movie: "/movies/The Film"},
+			}
+			exp := frontendtest.Experience{
+				ViewsFunc: func(context.Context, *frontend.Viewer) ([]frontend.View, error) {
+					return []frontend.View{
+						{ID: "1", LibraryID: 1, Name: "TV", Type: core.TypeShow},
+						{ID: "2", LibraryID: 2, Name: "Films", Type: core.TypeMovie},
+						{ID: "3", LibraryID: 3, Name: "Catalogue", Type: core.TypeMovie, Virtual: true},
+					}, nil
+				},
+				LibraryItemsFunc: func(_ context.Context, v *frontend.Viewer, _ frontend.Device, scope string, q frontend.ItemQuery) (core.Page, error) {
+					if !v.IsOwner || scope != "" || !q.Recursive || q.Limit != 0 ||
+						q.Filter.YearFrom != 2020 || q.Filter.YearTo != 2020 || len(q.Types) != 1 {
+						t.Fatalf("unexpected Arr browse: %+v, scope %q", q, scope)
+					}
+					title := core.Title{Key: series, Title: "The Show", Type: core.TypeShow, Year: 2020, IDs: core.IDs{TVDB: 123}}
+					if q.Types[0] == core.TypeMovie {
+						title = core.Title{Key: movie, Title: "The Film", Type: core.TypeMovie, Year: 2020, IDs: core.IDs{TMDB: 456}}
+					}
+					return core.Page{Items: []core.Title{title}, Total: 1}, nil
+				},
+			}
+			name := frontend.Settings{"serverName": "Home Media", "quickConnect": false}
+			inst, err := mount(ctx, frontend.Host{
+				Identity: identity, Experience: exp, LibraryScanner: scan, Config: func() frontend.Settings { return name },
+				HostConfig: func() frontend.HostConfig {
+					// Protocol startup is complete even when the console setup flag is false.
+					cfg := frontend.HostConfig{}
+					cfg.Catalog.Language, cfg.Catalog.Region = "fr-CA", "ca"
+					return cfg
+				},
+			}, "arr-test", protocol)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = inst.Close(ctx) })
+
+			call := func(method, path, credential, body string, status int) *httptest.ResponseRecorder {
+				t.Helper()
+				req := httptest.NewRequest(method, path, strings.NewReader(body))
+				if credential != "" {
+					// Match the headers Sonarr and Radarr send together.
+					req.Header.Set("X-MediaBrowser-Token", credential)
+					req.Header.Set("Authorization", `MediaBrowser Token="`+credential+`"`)
+				}
+				if body != "" {
+					req.Header.Set("Content-Type", "application/json")
+				}
+				w := httptest.NewRecorder()
+				inst.Handler().ServeHTTP(w, req)
+				if w.Code != status {
+					t.Fatalf("%s %s: got %d, want %d: %s", method, path, w.Code, status, w.Body.String())
+				}
+				return w
+			}
+
+			if protocol == "jellyfin" {
+				info := call("GET", "/System/Info/Public", "", "", http.StatusOK)
+				var public struct{ StartupWizardCompleted bool }
+				if err := json.Unmarshal(info.Body.Bytes(), &public); err != nil || !public.StartupWizardCompleted {
+					t.Fatalf("public setup state: %v %s", err, info.Body.String())
+				}
+			}
+			call("POST", "/Notifications/Admin", token, `{"Name":"Test from Arr","Description":"Connection test"}`, http.StatusNoContent)
+			call("POST", "/Notifications/Admin", "member-grant", `{}`, http.StatusForbidden)
+			for _, path := range []string{"/System/Configuration", "/System/Configuration/public"} {
+				call("GET", path, "", "", http.StatusUnauthorized)
+				memberStatus := http.StatusOK
+				if protocol == "emby" {
+					memberStatus = http.StatusForbidden
+				}
+				call("GET", path, "member-grant", "", memberStatus)
+				w := call("GET", path, token, "", http.StatusOK)
+				var config map[string]any
+				if err := json.Unmarshal(w.Body.Bytes(), &config); err != nil ||
+					config["ServerName"] != "Home Media" || config["PreferredMetadataLanguage"] != "fr" || config["MetadataCountryCode"] != "CA" ||
+					config["IsStartupWizardCompleted"] != true || config["QuickConnectAvailable"] != false {
+					t.Fatalf("configuration projection: %v %s", err, w.Body.String())
+				}
+				if protocol == "jellyfin" && path == "/System/Configuration" {
+					requireJellyfinSpec(t, "GET", path, w)
+				}
+			}
+
+			folders := call("GET", "/Library/MediaFolders", token, "", http.StatusOK)
+			var media struct {
+				Items []struct {
+					ID        string
+					Locations json.RawMessage
+				}
+			}
+			if err := json.Unmarshal(folders.Body.Bytes(), &media); err != nil {
+				t.Fatal(err)
+			}
+			virtual := call("GET", "/Library/VirtualFolders", token, "", http.StatusOK)
+			var virtualFolders []struct {
+				ItemID    string
+				Locations []string
+			}
+			if err := json.Unmarshal(virtual.Body.Bytes(), &virtualFolders); err != nil {
+				t.Fatal(err)
+			}
+			if len(media.Items) != 3 || len(virtualFolders) != 3 {
+				t.Fatalf("expected three media folders and three virtual folders, got %d and %d", len(media.Items), len(virtualFolders))
+			}
+			byID := make(map[string][]string, len(virtualFolders))
+			for _, folder := range virtualFolders {
+				byID[folder.ItemID] = folder.Locations
+			}
+			for idx, want := range [][]string{{"/tv"}, {"/movies"}, {}} {
+				item := media.Items[idx]
+				if item.Locations != nil {
+					t.Fatalf("MediaFolders item %q has unexpected Locations: %s", item.ID, item.Locations)
+				}
+				got := byID[item.ID]
+				if item.ID == "" || got == nil || !slices.Equal(got, want) {
+					t.Fatalf("VirtualFolders locations for MediaFolders item %q: got %v, want %v", item.ID, got, want)
+				}
+			}
+			if protocol == "jellyfin" {
+				requireJellyfinSpec(t, "GET", "/Library/MediaFolders", folders)
+				requireJellyfinSpec(t, "GET", "/Library/VirtualFolders", virtual)
+			}
+
+			for _, tc := range []struct {
+				kind, provider, providerID string
+				key                        frontend.RatingKey
+			}{{"Series", "Tvdb", "123", series}, {"Movie", "Tmdb", "456", movie}} {
+				path := "/Items?recursive=true&includeItemTypes=" + tc.kind + "&fields=Path,ProviderIds&years=2020"
+				w := call("GET", path, token, "", http.StatusOK)
+				var result struct {
+					Items []struct {
+						ID, Path    string
+						ProviderIDs map[string]string
+					}
+				}
+				if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil || len(result.Items) != 1 ||
+					result.Items[0].ID != ids.RatingKeyGUID(tc.key) || result.Items[0].ProviderIDs[tc.provider] != tc.providerID ||
+					result.Items[0].Path != scan.paths[tc.key] {
+					t.Fatalf("Arr path lookup: %v %s", err, w.Body.String())
+				}
+				if protocol == "jellyfin" {
+					requireJellyfinSpec(t, "GET", "/Items", w)
+				}
+				body := fmt.Sprintf(`{"Updates":[{"Path":%q,"UpdateType":"Modified"}]}`, result.Items[0].Path)
+				updated := call("POST", "/Library/Media/Updated", token, body, http.StatusNoContent)
+				if protocol == "jellyfin" {
+					requireJellyfinSpec(t, "POST", "/Library/Media/Updated", updated)
+				}
+			}
+			call("POST", "/Library/Media/Updated", token, `{"Updates":[]}`, http.StatusNoContent)
+			call("POST", "/Library/Media/Updated", token, `{} {}`, http.StatusBadRequest)
+			call("POST", "/Library/Media/Updated", "member-grant", `{"Updates":[]}`, http.StatusForbidden)
+			call("POST", "/Library/Refresh", "member-grant", "", http.StatusForbidden)
+			full := call("POST", "/Library/Refresh", token, "", http.StatusNoContent)
+			if !slices.Equal(scan.full, []bool{false, false, true}) ||
+				!slices.Equal(scan.queued[0], []string{scan.paths[series]}) ||
+				!slices.Equal(scan.queued[1], []string{scan.paths[movie]}) || len(scan.queued[2]) != 0 {
+				t.Fatalf("incorrect scan dispatch: %v %v", scan.full, scan.queued)
+			}
+			if protocol == "jellyfin" {
+				requireJellyfinSpec(t, "POST", "/Library/Refresh", full)
+			}
+			scan.busy = true
+			call("POST", "/Library/Refresh", token, "", http.StatusServiceUnavailable)
+		})
+	}
+}

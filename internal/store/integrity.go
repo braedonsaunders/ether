@@ -136,7 +136,7 @@ func integrityReaderDSN(path string) string {
 }
 
 func sqliteReadDSN(path, busyMillis string) string {
-	q := url.Values{"mode": {"ro"}, "_pragma": {"query_only(1)", "busy_timeout(" + busyMillis + ")"}}
+	q := url.Values{"mode": {"ro"}, "cache": {"private"}, "_pragma": {"query_only(1)", "busy_timeout(" + busyMillis + ")"}}
 	return sqliteFileURI(path) + "?" + q.Encode()
 }
 

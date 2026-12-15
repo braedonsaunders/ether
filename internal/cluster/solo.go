@@ -14,7 +14,8 @@ import (
 // an in-process bus. It starts no goroutines.
 type Solo struct {
 	mu          sync.Mutex
-	local       Local
+	name        string // guarded by mu
+	local       Local  // immutable after construction
 	started     time.Time
 	incarnation string
 	bus         *localBus
@@ -31,7 +32,7 @@ func NewSolo(local Local, log *slog.Logger) *Solo {
 	l := newLeadership()
 	local.Roles = slices.Clone(local.Roles)
 	l.set(local.serverEligible(), 1)
-	return &Solo{local: local, incarnation: newID(), started: time.Now(), bus: newLocalBus(log), lead: l}
+	return &Solo{name: local.Identity.Name, local: local, incarnation: newID(), started: time.Now(), bus: newLocalBus(log), lead: l}
 }
 
 func (s *Solo) Mode() string { return ModeSolo }
@@ -39,14 +40,14 @@ func (s *Solo) Mode() string { return ModeSolo }
 // SetName updates this node's display name in memory.
 func (s *Solo) SetName(name string) {
 	s.mu.Lock()
-	s.local.Identity.Name = name
+	s.name = name
 	s.mu.Unlock()
 }
 
 // Self describes this node; Addrs is read with a short timeout.
 func (s *Solo) Self() Node {
 	s.mu.Lock()
-	name := s.local.Identity.Name
+	name := s.name
 	s.mu.Unlock()
 	n := Node{
 		ID: s.local.Identity.NodeID, Name: name, Version: s.local.Version,

@@ -1207,7 +1207,10 @@ func Decide(info core.MediaInfo, caps core.ClientCaps, opts core.DecideOptions, 
 		}
 	}
 	d.ToneMap = v != nil && encodedRange(v) != rangeSDR && !keepHDR
-	heightCap = minPositive(heightCap, opts.ScreenMaxHeight)
+	heightCap = minPositive(heightCap, opts.ScreenMaxHeight, opts.EncodeMaxHeight)
+	if w, h := displaySize(v); opts.EncodeMaxWidth > 0 && even(w) > opts.EncodeMaxWidth && h > 0 {
+		heightCap = minPositive(heightCap, max(2, even(h*even(opts.EncodeMaxWidth)/w)))
+	}
 	codecHeight := minPositive(heightCap, srcH)
 	if d.ToneMap {
 		heightCap = minPositive(heightCap, opts.ToneMapMaxHeight)
@@ -1362,9 +1365,10 @@ func hdr10BaseReason(v *core.StreamInfo, caps core.ClientCaps, opts core.DecideO
 	}
 	id := clientreg.Identity{Product: caps.Product, Platform: caps.Platform, Device: caps.Device, Version: caps.Version}
 	switch {
-	case !supportsDVStream(caps, v, opts.DirectPlay) && (androidClient(caps) || len(caps.DVProfileVariants) > 0):
+	case caps.Protocol == "vela" && v.DolbyVisionProfile == 7 && caps.OwnerPlayback.DVProfiles && !slices.Contains(caps.DVProfiles, 7),
+		!supportsDVStream(caps, v, opts.DirectPlay) && (androidClient(caps) || len(caps.DVProfileVariants) > 0):
 		// Android may select an unsupported decoder (#328). A Vela
-		// declaration also limits which exact variants we can send intact.
+		// declaration or owner profile list can also restrict intact playback.
 		return fmt.Sprintf("client lacks Dolby Vision profile %d: delivering its HDR10 base layer", v.DolbyVisionProfile)
 	case clientreg.HasQuirk(id, "plex-appletv-hdr10-base"):
 		return fmt.Sprintf("native Plex Apple TV compatibility: Dolby Vision profile %d uses its HDR10 base layer", v.DolbyVisionProfile)

@@ -25,6 +25,57 @@ CREATE INDEX arr_titles_key ON arr_titles(key);
 
 	registerArrDownloads()
 	registerArrLocalRoots()
+	for _, dialect := range []store.Dialect{store.SQLite, store.Postgres} {
+		index := `CREATE INDEX arr_titles_folder ON arr_titles(source_id,arr_url,` + ArrTitleFolderSQL(dialect) + `);`
+		var parser, dropTriggers string
+		if dialect == store.Postgres {
+			// PostgreSQL 14 stores the snapshot as TEXT and needs an immutable
+			// parser for the expression index.
+			parser = `
+CREATE OR REPLACE FUNCTION arr_snapshot_json(raw TEXT) RETURNS jsonb
+LANGUAGE plpgsql IMMUTABLE STRICT AS $$
+BEGIN
+ RETURN raw::jsonb;
+EXCEPTION WHEN data_exception THEN
+ RETURN NULL;
+END;
+$$;
+`
+			dropTriggers = `DROP TRIGGER arr_project_downloads ON arr_titles;
+DROP FUNCTION arr_project_downloads();`
+		} else {
+			dropTriggers = `DROP TRIGGER arr_project_downloads_insert;
+DROP TRIGGER arr_project_downloads_update;
+DROP TRIGGER arr_project_downloads_delete;`
+		}
+		store.RegisterDialect("arr_sync", 5, dialect, parser+index)
+		store.RegisterDialect("arr_sync", 6, dialect, parser+
+			`DROP INDEX arr_titles_folder;`+index+dropTriggers+
+			arrSnapshotTriggers(dialect, arrSnapshotJSON(dialect, "a.data")))
+	}
+}
+
+func arrSnapshotJSON(d store.Dialect, data string) string {
+	if d == store.Postgres {
+		return "arr_snapshot_json(" + data + ")"
+	}
+	return "CASE WHEN json_valid(" + data + ") THEN " + data + " END"
+}
+
+// ArrTitlePathSQL reads the original path, returning NULL for malformed data.
+func ArrTitlePathSQL(d store.Dialect) string {
+	return store.JSONText(d, arrSnapshotJSON(d, "data"), "path")
+}
+
+// ArrTitleFolderSQL is the indexed key for the Arr snapshot's title path.
+// The key folds slashes and case for lookup. Callers still check the
+// original path so case-sensitive paths keep their exact meaning.
+func ArrTitleFolderSQL(d store.Dialect) string {
+	backslash := "CHAR(92)"
+	if d == store.Postgres {
+		backslash = "CHR(92)"
+	}
+	return "LOWER(RTRIM(REPLACE(TRIM(" + ArrTitlePathSQL(d) + ")," + backslash + ",'/'),'/'))"
 }
 
 // registerArrLocalRoots stores the Arr root folder -> Ether folder
@@ -86,20 +137,21 @@ CREATE INDEX catalog_arr_episode_tvdb ON catalog_titles(show_key,tvdb,key) WHERE
 	store.RegisterLocalTable("arr_downloaded_files")
 	store.RegisterRestore("arr_downloads", func(context.Context, *sql.Tx) (func(context.Context, *sql.Tx) error, error) {
 		return func(ctx context.Context, tx *sql.Tx) error {
+			d := store.RestoreDialect(ctx)
 			_, err := tx.ExecContext(ctx, "DELETE FROM arr_downloaded_titles; DELETE FROM arr_downloaded_files;"+
-				arrSnapshotProjection(store.RestoreDialect(ctx), "arr_titles a"))
+				arrSnapshotProjection(d, "arr_titles a", arrSnapshotJSON(d, "a.data")))
 			return err
 		}, nil
 	}, "arr_downloaded_titles", "arr_downloaded_files")
 }
 
-func arrSnapshotProjection(d store.Dialect, from string) string {
-	movie := "CAST(" + store.JSONText(d, "a.data", "hasFile") + " AS TEXT) IN ('1','true')"
-	count := "json_extract(a.data,'$.statistics.episodeFileCount')"
-	files := " CROSS JOIN json_each(a.data,'$.etherEpisodePaths') af"
+func arrSnapshotProjection(d store.Dialect, from, data string) string {
+	movie := "CAST(" + store.JSONText(d, data, "hasFile") + " AS TEXT) IN ('1','true')"
+	count := "json_extract(" + data + ",'$.statistics.episodeFileCount')"
+	files := " CROSS JOIN json_each(" + data + ",'$.etherEpisodePaths') af"
 	if d == store.Postgres {
-		count = "(a.data::jsonb->'statistics'->>'episodeFileCount')::bigint"
-		files = " CROSS JOIN LATERAL jsonb_array_elements(NULLIF(a.data::jsonb->'etherEpisodePaths','null'::jsonb)) af(value)"
+		count = "(" + data + "::jsonb->'statistics'->>'episodeFileCount')::bigint"
+		files = " CROSS JOIN LATERAL jsonb_array_elements(NULLIF(" + data + "::jsonb->'etherEpisodePaths','null'::jsonb)) af(value)"
 	}
 	return `
 INSERT INTO arr_downloaded_titles(source_id,arr_id,key,kind)
@@ -113,16 +165,19 @@ INSERT INTO arr_downloaded_files(source_id,arr_id,key,season,episode,tvdb)
 }
 
 func arrSnapshotMigration(d store.Dialect) string {
-	backfill := arrSnapshotProjection(d, "arr_titles a")
+	return arrSnapshotProjection(d, "arr_titles a", "a.data") + arrSnapshotTriggers(d, "a.data")
+}
+
+func arrSnapshotTriggers(d store.Dialect, data string) string {
 	const remove = `
 DELETE FROM arr_downloaded_titles WHERE source_id=OLD.source_id AND arr_id=OLD.arr_id;
 DELETE FROM arr_downloaded_files WHERE source_id=OLD.source_id AND arr_id=OLD.arr_id;
 `
 	// Use the same projection for backfill and live changes.
 	fromNew := "(SELECT NEW.source_id AS source_id, NEW.arr_id AS arr_id, NEW.key AS key, NEW.data AS data) a"
-	insert := arrSnapshotProjection(d, fromNew)
+	insert := arrSnapshotProjection(d, fromNew, data)
 	if d == store.Postgres {
-		return backfill + `
+		return `
 CREATE FUNCTION arr_project_downloads() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
  IF TG_OP <> 'INSERT' THEN
@@ -138,7 +193,7 @@ CREATE TRIGGER arr_project_downloads AFTER INSERT OR UPDATE OR DELETE ON arr_tit
 FOR EACH ROW EXECUTE FUNCTION arr_project_downloads();
 `
 	}
-	return backfill + `
+	return `
 CREATE TRIGGER arr_project_downloads_insert AFTER INSERT ON arr_titles BEGIN
 ` + insert + `END;
 CREATE TRIGGER arr_project_downloads_update AFTER UPDATE ON arr_titles BEGIN

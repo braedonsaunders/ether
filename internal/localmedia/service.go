@@ -69,6 +69,7 @@ type Service struct {
 	countMu           sync.Mutex
 	appliedSinceCount map[int64]int64
 	rootLocks         sync.Map // root ID -> *sync.Mutex, shared by scans and path edits
+	playbackProbes    sync.Map // root ID -> *playbackRootProbe
 }
 
 func New(db *sql.DB, o Options) (*Service, error) {

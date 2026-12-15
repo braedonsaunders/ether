@@ -22,12 +22,7 @@ func (c *Catalog) HasBrowsable(ctx context.Context, f core.Filter) (bool, error)
 	}
 	query := func(ctx context.Context) (bool, error) {
 		var present bool
-		conn, err := store.ReadConn(ctx, c.metadataReader(ctx))
-		if err != nil {
-			return false, err
-		}
-		defer conn.Close()
-		err = conn.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM catalog_titles t WHERE `+where+`)`, args...).Scan(&present)
+		err := store.ScanRead(ctx, c.metadataReader(ctx), `SELECT EXISTS (SELECT 1 FROM catalog_titles t WHERE `+where+`)`, args, &present)
 		return present, err
 	}
 	// Browse totals use the same cache. Collection membership and watch state
@@ -62,7 +57,7 @@ func (c *Catalog) HasBrowsable(ctx context.Context, f core.Filter) (bool, error)
 		c.cacheMu.Unlock()
 		return total, nil
 	}
-	if core.PublishedAvailability(ctx) {
+	if core.PublishedAvailability(ctx) || store.HasCatalogueReadLease(ctx) {
 		n, err := count(ctx)
 		return n != 0, err
 	}

@@ -841,6 +841,9 @@ func (m *Manager) selectInitialSource(ctx context.Context, s *session, profile c
 					!errors.Is(err, core.ErrDownloadRefused) && !errors.Is(err, core.ErrDownloadLimit) {
 					return nil, s.pickedVersionUnavailable(err, true)
 				}
+				if errors.Is(err, core.ErrLocalRootOffline) || errors.Is(lastErr, core.ErrLocalRootOffline) && errors.Is(err, core.ErrNotAvailable) {
+					return nil, core.ErrLocalRootOffline
+				}
 				if s.offer.Release.ID != "" && !core.DiscNavigation(ctx) && !errors.Is(err, core.ErrNotCached) && (errors.Is(err, core.ErrVersionUnavailable) || errors.Is(err, core.ErrNotAvailable) || errors.Is(err, core.ErrMoreCandidates)) {
 					return nil, s.pickedVersionUnavailable(err, false)
 				}
@@ -1136,7 +1139,7 @@ func (m *Manager) selectInitialSource(ctx context.Context, s *session, profile c
 			}
 			return nil, ctx.Err()
 		}
-		if pinned {
+		if pinned && !errors.Is(err, core.ErrLocalRootOffline) {
 			if !m.notePinnedFailure(ctx, s, res.Release, err) {
 				m.notePreferredOpenFailure(ctx, s, res.PreferenceUsed, res.Release.ID, err)
 			}
@@ -1144,6 +1147,9 @@ func (m *Manager) selectInitialSource(ctx context.Context, s *session, profile c
 			if strictPin {
 				return nil, err
 			}
+		}
+		if strictPin && errors.Is(err, core.ErrLocalRootOffline) {
+			return nil, err
 		}
 		lastErr = err
 		noteOpenCooldown(err)
@@ -1171,7 +1177,7 @@ func (m *Manager) selectInitialSource(ctx context.Context, s *session, profile c
 			}
 			if errors.Is(err, frontend.ErrTrackSourceUnavailable) || errors.Is(err, core.ErrDownloadQueued) ||
 				errors.Is(err, core.ErrPreparing) || errors.Is(err, core.ErrDownloadLimit) || errors.Is(err, core.ErrDownloadRefused) ||
-				errors.Is(err, core.ErrReleaseIdentity) {
+				errors.Is(err, core.ErrReleaseIdentity) || errors.Is(err, core.ErrLocalRootOffline) {
 				return nil, err
 			}
 			if errors.Is(err, core.ErrNotFound) {
@@ -1186,10 +1192,10 @@ func (m *Manager) selectInitialSource(ctx context.Context, s *session, profile c
 		if core.SourceRetryAt(err).IsZero() {
 			m.log.Warn("release failed to open", "session", s.id, "release", res.Release.Name, "err", err)
 		}
-		if core.SourceRetryAt(err).IsZero() && isSlot && !errors.Is(err, releasehealth.ErrBlocked) && !errors.Is(err, core.ErrVersionUnavailable) && !errors.Is(err, core.ErrReleaseIdentity) {
+		if core.SourceRetryAt(err).IsZero() && isSlot && !errors.Is(err, core.ErrLocalRootOffline) && !errors.Is(err, releasehealth.ErrBlocked) && !errors.Is(err, core.ErrVersionUnavailable) && !errors.Is(err, core.ErrReleaseIdentity) {
 			m.noteStaleRelease(s.ident.key, res.Release.ID, s.title, "", err.Error())
 		}
-		if !pinned && core.SourceRetryAt(err).IsZero() {
+		if !pinned && !errors.Is(err, core.ErrLocalRootOffline) && core.SourceRetryAt(err).IsZero() {
 			m.notePreferredOpenFailure(ctx, s, res.PreferenceUsed, res.Release.ID, err)
 		}
 		tried = append(tried, res.Release.ID)
@@ -1218,6 +1224,9 @@ func (m *Manager) selectInitialSource(ctx context.Context, s *session, profile c
 			return g, aerr
 		}
 		rt.commitPendingRejections(m.ctx, m, s)
+	}
+	if errors.Is(lastErr, core.ErrLocalRootOffline) {
+		return nil, core.ErrLocalRootOffline
 	}
 	if s.offer.Release.ID != "" {
 		return nil, s.offer.Unavailable()

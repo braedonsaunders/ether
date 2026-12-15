@@ -359,6 +359,7 @@ func (s *resumeStore) close(ctx context.Context) error {
 	if s.held != nil {
 		err = s.held.Close(ctx)
 	}
+	s.payload.drainBackground(ctx)
 	s.payload.close()
 	return errors.Join(err, s.payload.pendingError())
 }

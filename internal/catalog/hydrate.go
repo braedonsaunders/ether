@@ -165,6 +165,50 @@ func (c *Catalog) refreshing(refreshKey string) bool {
 	return c.hydrating[refreshKey] != nil
 }
 
+// waitColdSeasonLoad lets several page opens share one season queue. The
+// caller stops waiting at its deadline, while the queue gets up to one
+// hydration budget beyond it to finish the seasons that were requested.
+func (c *Catalog) waitColdSeasonLoad(ctx context.Context, showID int64, load func(context.Context) error) error {
+	c.hydrateMu.Lock()
+	job := c.coldSeasonLoads[showID]
+	if job == nil {
+		if err := ctx.Err(); err != nil {
+			c.hydrateMu.Unlock()
+			return err
+		}
+		if !c.beginBackground() {
+			c.hydrateMu.Unlock()
+			return core.ErrDetailPending
+		}
+		if c.coldSeasonLoads == nil {
+			c.coldSeasonLoads = make(map[int64]*hydration)
+		}
+		job = &hydration{done: make(chan struct{})}
+		c.coldSeasonLoads[showID] = job
+		budget := hydrateBudget
+		if deadline, ok := ctx.Deadline(); ok {
+			budget += min(hydrateBudget, max(0, time.Until(deadline)))
+		}
+		worker, cancel := context.WithTimeout(context.WithoutCancel(ctx), budget)
+		go func() {
+			defer c.background.Done()
+			defer cancel()
+			job.err = load(worker)
+			c.hydrateMu.Lock()
+			delete(c.coldSeasonLoads, showID)
+			close(job.done)
+			c.hydrateMu.Unlock()
+		}()
+	}
+	c.hydrateMu.Unlock()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-job.done:
+		return job.err
+	}
+}
+
 // WaitRefreshes blocks until no metadata refresh started by a read is still
 // running.
 func (c *Catalog) WaitRefreshes() { c.waitHydrations() }
@@ -182,6 +226,12 @@ func (c *Catalog) waitHydrations() {
 			seasonDone = done
 			break
 		}
+		if h == nil {
+			for _, job := range c.coldSeasonLoads {
+				h = job
+				break
+			}
+		}
 		c.hydrateMu.Unlock()
 		if h != nil {
 			<-h.done
@@ -198,7 +248,7 @@ func (c *Catalog) waitHydrations() {
 func (c *Catalog) BackgroundBusy() int {
 	c.hydrateMu.Lock()
 	defer c.hydrateMu.Unlock()
-	return len(c.hydrating) + len(c.seasonLoading)
+	return len(c.hydrating) + len(c.seasonLoading) + len(c.coldSeasonLoads)
 }
 
 // noReadWait reports an explicit local-response policy. Hydrations may still
@@ -217,7 +267,7 @@ func (c *Catalog) loadSeasonsLater(ctx context.Context, showID int64, seasons []
 		return
 	}
 	c.hydrateMu.Lock()
-	if c.seasonLoading[showID] != nil || len(c.seasonLoading) >= 2 || c.now().Sub(c.seasonLoaded[showID]) < time.Minute {
+	if c.seasonLoading[showID] != nil || c.coldSeasonLoads[showID] != nil || len(c.seasonLoading) >= 2 || c.now().Sub(c.seasonLoaded[showID]) < time.Minute {
 		c.hydrateMu.Unlock()
 		return
 	}

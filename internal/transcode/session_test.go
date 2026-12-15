@@ -618,6 +618,61 @@ func TestSessionInputFailure(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Error("failure handler not called")
 	}
+	if s.StartupOutputFailed() {
+		t.Fatal("source-read failure classified as an encoder startup failure")
+	}
+}
+
+func TestEncoderOpenFailureSurvivesPlaybackStartFailure(t *testing.T) {
+	fr := newFakeRunner()
+	fr.failStart = func([]string) (string, bool) {
+		return "[libx264] Error while opening encoder", true
+	}
+	failures := make(chan error, 1)
+	m := newTestManager(t, fr, config.Transcode{}, WithInputFailureHandler(func(_, _ string, _ time.Duration, err error) {
+		failures <- err
+	}))
+	s := startSession(t, m, transcodeRequest(t, "failed-encoder-open"))
+	if r := get(t, s, 0); r.Code != http.StatusBadGateway {
+		t.Fatalf("encoder open response: %d %s", r.Code, r.Body.String())
+	}
+	select {
+	case err := <-failures:
+		if !errors.Is(err, ErrStartupOutput) {
+			t.Fatalf("failure callback lost output classification: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("failure handler not called")
+	}
+	s.FailPlaybackStart()
+	if !s.StartupOutputFailed() {
+		t.Fatal("terminal playback failure erased the encoder classification")
+	}
+}
+
+func TestDiskFullAtEncoderOpenDoesNotTriggerStartupRecovery(t *testing.T) {
+	const stderr = "Could not write header for output file #0: No space left on device"
+	fr := newFakeRunner()
+	fr.failStart = func([]string) (string, bool) { return stderr, true }
+	failures := make(chan error, 1)
+	m := newTestManager(t, fr, config.Transcode{}, WithInputFailureHandler(func(_, _ string, _ time.Duration, err error) {
+		failures <- err
+	}))
+	s := startSession(t, m, transcodeRequest(t, "full-output-disk"))
+	if r := get(t, s, 0); r.Code != http.StatusBadGateway {
+		t.Fatalf("disk-full response: %d %s", r.Code, r.Body.String())
+	}
+	if encoderStartupOutputError(stderr) || s.StartupOutputFailed() {
+		t.Fatal("server write failure classified as an encoder startup failure")
+	}
+	if starts := fr.startCount(); starts != 1 {
+		t.Fatalf("started %d encoders after a server write failure, want 1", starts)
+	}
+	select {
+	case err := <-failures:
+		t.Fatalf("server write failure triggered a failover: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
 }
 
 func TestPlaybackStartupFailureReturnsBadGateway(t *testing.T) {

@@ -552,6 +552,7 @@ func (s *Session) noteInitLocked(r *run, t int) error {
 		s.initFiles = append(s.initFiles, "")
 	}
 	s.noteOutputCodecsLocked(t, filepath.Join(s.dir, rel))
+	s.noteProfile7HDR10CodecsLocked(t)
 	s.preparationLocked("init-segment", t)
 	s.initFiles[t] = rel
 	if t == 0 {
@@ -1218,7 +1219,9 @@ func (s *Session) notifyInputFailureLocked(r *run) {
 		return
 	}
 	s.inputFailed = true
-	if s.input != "" {
+	if r.produced == 0 && !r.stalled && encoderStartupOutputError(r.stderr.String()) {
+		s.failErr = fmt.Errorf("%w: %w", ErrStartupOutput, s.failErr)
+	} else if s.input != "" {
 		if s.failedInputs == nil {
 			s.failedInputs = make(map[string]bool)
 		}
@@ -1399,6 +1402,23 @@ func outputWriteFailure(stderr string) bool {
 	for _, line := range strings.Split(l, "\n") {
 		if strings.Contains(line, "av_interleaved_write_frame") || strings.Contains(line, "error muxing a packet") ||
 			strings.Contains(line, "error writing output") || strings.Contains(line, "failed to open segment") {
+			return true
+		}
+	}
+	return false
+}
+
+func encoderStartupOutputError(stderr string) bool {
+	if outputWriteFailure(stderr) {
+		return false
+	}
+	text := strings.ToLower(stderr)
+	for _, marker := range []string{
+		"error while opening encoder", "error opening encoder", "could not open encoder",
+		"error initializing output stream", "error submitting a frame to the encoder",
+		"error encoding a frame", "could not write header",
+	} {
+		if strings.Contains(text, marker) {
 			return true
 		}
 	}

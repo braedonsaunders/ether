@@ -41,6 +41,9 @@ func OwnerError(err error) string {
 	if errors.As(err, &picked) && picked.Cause != nil {
 		err = picked.Cause
 	}
+	if errors.Is(err, core.ErrLocalRootOffline) {
+		return core.LocalRootOfflineMessage
+	}
 	var cooldown core.EarliestSourceCooldown
 	cooldown.Add(err)
 	if failure := cooldown.Failure(); failure != nil {

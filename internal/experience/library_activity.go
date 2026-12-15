@@ -463,9 +463,14 @@ func (s *Service) latestFromBrowseScan(ctx context.Context, v *core.User, filter
 	var result []frontend.LatestItem
 	for offset := 0; offset < activityScanLimit; {
 		fetch := min(max(limit*2, 50), 500)
+		if offset == 0 && useAiredEpisodes && s.d.LatestAiredEpisodeWindow != nil {
+			fetch = limit
+		}
 		var page core.Page
 		var err error
-		if useAiredEpisodes {
+		if useAiredEpisodes && s.d.LatestAiredEpisodeWindow != nil {
+			page, err = s.d.LatestAiredEpisodeWindow(ctx, offset, fetch)
+		} else if useAiredEpisodes {
 			if s.d.AiredEpisodes == nil {
 				return nil, core.ErrNotAvailable
 			}
@@ -476,33 +481,22 @@ func (s *Service) latestFromBrowseScan(ctx context.Context, v *core.User, filter
 		if err != nil {
 			return nil, err
 		}
-		var missingTimes []core.RatingKey
-		for i := range page.Items {
-			if page.Items[i].AddedAt.IsZero() {
-				missingTimes = append(missingTimes, page.Items[i].Key)
-			}
-		}
-		var times map[core.RatingKey]time.Time
-		if len(missingTimes) > 0 {
-			if s.d.AddedTimes == nil {
-				return nil, core.ErrNotAvailable
-			}
-			times, err = s.d.AddedTimes(ctx, missingTimes)
-			if err != nil {
-				return nil, err
-			}
-		}
-		var watched map[core.RatingKey]bool
-		if filterPlayed {
-			if s.d.State == nil {
-				return nil, core.ErrNotAvailable
-			}
-			watched, err = s.titlesWatched(ctx, v, page.Items)
-			if err != nil {
-				return nil, err
-			}
-		}
 		candidates := page.Items
+		if filterPlayed && len(candidates) > 0 {
+			watched, err := s.titlesWatched(ctx, v, candidates)
+			if err != nil {
+				return nil, err
+			}
+			// Played filtering can discard several full windows. Avoid parent,
+			// membership and availability reads for rows it already rejected.
+			kept := make([]core.Title, 0, len(candidates))
+			for _, title := range candidates {
+				if watched[title.Key] == playedOnly {
+					kept = append(kept, title)
+				}
+			}
+			candidates = kept
+		}
 		if skipSectionCheck {
 			// The browse query already applied this library's membership.
 			// Batch the remaining availability and inherited policy checks.
@@ -533,6 +527,22 @@ func (s *Service) latestFromBrowseScan(ctx context.Context, v *core.User, filter
 				return nil, err
 			}
 		}
+		var missingTimes []core.RatingKey
+		for _, title := range candidates {
+			if title.AddedAt.IsZero() {
+				missingTimes = append(missingTimes, title.Key)
+			}
+		}
+		var times map[core.RatingKey]time.Time
+		if len(missingTimes) > 0 {
+			if s.d.AddedTimes == nil {
+				return nil, core.ErrNotAvailable
+			}
+			times, err = s.d.AddedTimes(ctx, missingTimes)
+			if err != nil {
+				return nil, err
+			}
+		}
 		for i := range candidates {
 			at := candidates[i].AddedAt
 			if at.IsZero() {
@@ -542,9 +552,6 @@ func (s *Service) latestFromBrowseScan(ctx context.Context, v *core.User, filter
 				continue
 			}
 			if skipSectionCheck && !vis.Playable(ctx, v, &candidates[i]) {
-				continue
-			}
-			if filterPlayed && watched[candidates[i].Key] != playedOnly {
 				continue
 			}
 			value := at
@@ -557,7 +564,7 @@ func (s *Service) latestFromBrowseScan(ctx context.Context, v *core.User, filter
 		if len(result) == limit {
 			break
 		}
-		if useAiredEpisodes {
+		if useAiredEpisodes && s.d.LatestAiredEpisodeWindow == nil {
 			if offset >= page.Total {
 				break
 			}

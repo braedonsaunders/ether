@@ -34,6 +34,9 @@ func (i *instance) writeSearchSequence(w http.ResponseWriter, r *http.Request, v
 		http.Error(w, "Unavailable", http.StatusServiceUnavailable)
 		return
 	}
+	if !beginItemPage(w, r) {
+		return
+	}
 	people := i.renderSearchPeople(r, page.people, hints)
 	if hints {
 		for _, raw := range page.live {

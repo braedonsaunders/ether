@@ -311,6 +311,9 @@ type storedPersonalShelf struct {
 	Purpose        frontend.RowPurpose `json:"purpose,omitempty"`
 	RankedTop10    bool                `json:"rankedTop10,omitempty"`
 	PreviewOnFocus bool                `json:"previewOnFocus,omitempty"`
+	Layout         string              `json:"layout,omitempty"`
+	Card           string              `json:"card,omitempty"`
+	CleanBackdrop  bool                `json:"cleanBackdrop,omitempty"`
 	Number         int64               `json:"number"`
 	WireID         string              `json:"wireID"`
 	Name           string              `json:"name"`
@@ -321,7 +324,21 @@ type storedPersonalShelf struct {
 func encodeShelves(in []personalShelf) ([]byte, error) {
 	out := make([]storedPersonalShelf, len(in))
 	for i, shelf := range in {
-		out[i] = storedPersonalShelf{TitleMessage: shelf.row.TitleMessage, Purpose: shelf.row.Purpose, PreviewOnFocus: shelf.row.PreviewOnFocus, RankedTop10: shelf.row.RankedTop10, Number: shelf.number, WireID: shelf.wireID, Name: shelf.name, Kind: shelf.kind, Count: shelf.count}
+		present := shelf.row.Layout.Present
+		out[i] = storedPersonalShelf{
+			TitleMessage:   shelf.row.TitleMessage,
+			Purpose:        shelf.row.Purpose,
+			PreviewOnFocus: shelf.row.PreviewOnFocus,
+			RankedTop10:    shelf.row.RankedTop10,
+			Layout:         present.Layout,
+			Card:           present.Card,
+			CleanBackdrop:  present.CleanBackdrop,
+			Number:         shelf.number,
+			WireID:         shelf.wireID,
+			Name:           shelf.name,
+			Kind:           shelf.kind,
+			Count:          shelf.count,
+		}
 	}
 	return json.Marshal(out)
 }
@@ -336,7 +353,24 @@ func decodeShelves(body []byte) ([]personalShelf, error) {
 		if shelf.WireID == "" || shelf.Name == "" {
 			continue
 		}
-		out = append(out, personalShelf{number: shelf.Number, wireID: shelf.WireID, name: shelf.Name, kind: shelf.Kind, count: shelf.Count, placement: frontend.PlacementHome, row: frontend.Row{TitleMessage: shelf.TitleMessage, Purpose: shelf.Purpose, PreviewOnFocus: shelf.PreviewOnFocus, RankedTop10: shelf.RankedTop10}})
+		row := frontend.Row{
+			TitleMessage:   shelf.TitleMessage,
+			Purpose:        shelf.Purpose,
+			PreviewOnFocus: shelf.PreviewOnFocus,
+			RankedTop10:    shelf.RankedTop10,
+		}
+		row.Layout.Present.Layout = shelf.Layout
+		row.Layout.Present.Card = shelf.Card
+		row.Layout.Present.CleanBackdrop = shelf.CleanBackdrop
+		out = append(out, personalShelf{
+			number:    shelf.Number,
+			wireID:    shelf.WireID,
+			name:      shelf.Name,
+			kind:      shelf.Kind,
+			count:     shelf.Count,
+			placement: frontend.PlacementHome,
+			row:       row,
+		})
 	}
 	return out, nil
 }
@@ -630,6 +664,9 @@ func (i *instance) writePersonalPlaylists(w http.ResponseWriter, r *http.Request
 	start, end := min(max(q.Offset, 0), total), total
 	if q.Limit > 0 {
 		end = start + min(q.Limit, total-start)
+	}
+	if !beginItemPage(w, r) {
+		return
 	}
 	titles := make([]frontend.Title, 0, end-start)
 	for _, playlist := range playlists[start:end] {
@@ -1122,6 +1159,9 @@ func (i *instance) writePersonalItems(w http.ResponseWriter, r *http.Request, v 
 		http.Error(w, "Unavailable", http.StatusServiceUnavailable)
 		return
 	}
+	if !beginItemPage(w, r) {
+		return
+	}
 	i.notePersonalDelivery(r, v, shelf, page)
 	r = i.withLibraryCardArtwork(withRowCardArtwork(r, shelf.row), v, shelf.viewID)
 	r = withRowCounts(r, shelf.row)
@@ -1513,7 +1553,8 @@ func (i *instance) recommendations(w http.ResponseWriter, r *http.Request, want 
 			titles = titles[:itemLimit]
 		}
 		selected = append(selected, category{shelf, titles})
-		if !shelf.row.RankedTop10 {
+		isWide := shelf.row.Layout.Present.Layout == frontend.RowStyleWide && !shelf.row.Layout.Present.CleanBackdrop && !shelf.row.RankedTop10 && supportsCardArtwork(r)
+		if !shelf.row.RankedTop10 && !isWide {
 			unranked = append(unranked, titles...)
 		}
 		for _, title := range titles {
@@ -1557,11 +1598,13 @@ func (i *instance) recommendations(w http.ResponseWriter, r *http.Request, want 
 		shelf, titles := category.shelf, category.titles
 		i.notePersonalDelivery(r, v, shelf, titles)
 		items := make([]any, 0, len(titles))
+		cardRequest := withRowCardArtwork(r, shelf.row)
 		images := unrankedImages
 		if shelf.row.RankedTop10 {
 			images = i.gridImagesFor(withRankedRow(r, true, titles, 0), titles)
+		} else if wideCardRow(cardRequest) {
+			images = i.gridImagesFor(cardRequest, titles)
 		}
-		cardRequest := withRowCardArtwork(r, shelf.row)
 		rowRequest := withRowCounts(r, shelf.row)
 		for _, title := range titles {
 			item := i.itemDTO(r, title, states[title.Key])

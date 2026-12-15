@@ -175,8 +175,16 @@ func (p *perfObserver) wrap(surface string, next http.Handler) http.Handler {
 			defer span.End()
 		}
 		ctx, stats := store.WithQueryStats(spanCtx)
+		p.mu.Lock()
+		tracing := p.encoder != nil
+		settleTrace := p.settleTrace
+		asyncTrace := p.asyncTrace
+		p.mu.Unlock()
 		if tag := r.Header.Get(PerfTagHeader); tag != "" {
 			ctx = context.WithValue(ctx, perfRequestTag{}, tag)
+			if tracing && settleTrace != nil {
+				stats.TrackAllStatements()
+			}
 		}
 		ctx = catalog.WithReadWaitBudget(ctx, requestProviderWait)
 		if perfTestRequest != nil {
@@ -199,11 +207,6 @@ func (p *perfObserver) wrap(surface string, next http.Handler) http.Handler {
 		}
 		recorder := middleware.NewWrapResponseWriter(w, r.ProtoMajor)
 		w = recorder
-		p.mu.Lock()
-		tracing := p.encoder != nil
-		settleTrace := p.settleTrace
-		asyncTrace := p.asyncTrace
-		p.mu.Unlock()
 		var details perftrace.Request
 		if tracing {
 			ctx = perftrace.WithRequest(ctx, &details)
@@ -240,6 +243,8 @@ func (p *perfObserver) wrap(surface string, next http.Handler) http.Handler {
 		reason := outcome.reason
 		if status == http.StatusServiceUnavailable && reason == "" {
 			switch {
+			case phase == "admission_timeout":
+				reason = "catalogue_busy"
 			case recorder.Header().Get("X-Ether-Media-Error") == "version_preparing":
 				reason = "version_preparing"
 			case errors.Is(ctx.Err(), context.Canceled):

@@ -61,6 +61,9 @@ func (i *instance) writePlaylists(w http.ResponseWriter, r *http.Request, viewer
 		http.Error(w, "Unavailable", http.StatusServiceUnavailable)
 		return
 	}
+	if !beginItemPage(w, r) {
+		return
+	}
 	items := make([]any, 0, len(page.Items))
 	for _, playlist := range page.Items {
 		items = append(items, i.playlistDTO(playlist))

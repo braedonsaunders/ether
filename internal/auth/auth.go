@@ -372,10 +372,11 @@ type cacheEntry struct {
 
 // Service implements core.Auth and plextv.UserSync.
 type Service struct {
-	profileWrites *store.Outbox[int64, func(context.Context) error]
-	db            *sql.DB
-	o             Options
-	log           *slog.Logger
+	profileWrites   *store.Outbox[int64, func(context.Context) error]
+	sessionRenewals *store.Outbox[string, int64]
+	db              *sql.DB
+	o               Options
+	log             *slog.Logger
 
 	mu           sync.RWMutex
 	users        map[int64]*row  // by local id
@@ -551,6 +552,7 @@ func New(ctx context.Context, db *sql.DB, o Options) (*Service, error) {
 			Apply: func(ctx context.Context, _ int64, write func(context.Context) error) error { return write(ctx) },
 		})
 	}
+	s.sessionRenewals = s.newSessionRenewals()
 	return s, nil
 }
 
@@ -616,6 +618,9 @@ func (s *Service) Close() {
 		if err := s.profileWrites.Close(ctx); err != nil {
 			s.log.Warn("Plex profile writes still pending", "err", err)
 		}
+	}
+	if err := s.sessionRenewals.Close(ctx); err != nil {
+		s.log.Warn("owner session renewals still pending", "err", err)
 	}
 	if err := store.RetryWrite(ctx, time.Second, s.FlushSeen); err != nil {
 		s.log.Warn("Plex activity writes still pending", "err", err)
@@ -903,6 +908,23 @@ func (s *Service) Authenticate(ctx context.Context, token string) (*core.User, e
 // Callers must keep the receipt from this call. Reconstructing one from the
 // request does not establish which branch accepted it.
 func (s *Service) Accept(ctx context.Context, token string) (*core.User, Acceptance, error) {
+	return s.accept(ctx, token, false)
+}
+
+// ReadOwner verifies an existing owner credential without reconciling Plex
+// shares, provisioning viewers, or writing session renewals on the request.
+func (s *Service) ReadOwner(ctx context.Context, token string) (*core.User, error) {
+	if IsOwnerSession(token) {
+		return s.ownerSession(ctx, token, true)
+	}
+	u, _, err := s.accept(ctx, token, true)
+	if err == nil && (u == nil || !u.IsOwner) {
+		return nil, core.ErrUnauthorized
+	}
+	return u, err
+}
+
+func (s *Service) accept(ctx context.Context, token string, ownerRead bool) (*core.User, Acceptance, error) {
 	token = strings.TrimSpace(token)
 	if token == "" || core.IsGrantCredential(token) || core.IsAPIKeyCredential(token) {
 		return nil, Acceptance{}, core.ErrUnauthorized
@@ -986,6 +1008,10 @@ func (s *Service) Accept(ctx context.Context, token string) (*core.User, Accepta
 	if s.o.Validator == nil && s.unknownTokenRefresher() == nil {
 		return nil, Acceptance{}, core.ErrUnauthorized
 	}
+	if ownerRead {
+		out, err := s.validateResultMode(ctx, token, h, true)
+		return out.user, out.acc, err
+	}
 	return s.validate(ctx, token, h)
 }
 
@@ -1047,10 +1073,10 @@ func (s *Service) validate(ctx context.Context, token, h string) (*core.User, Ac
 	return out.user, out.acc, err
 }
 
-func (s *Service) validateOnce(ctx context.Context, token, h string) (validation, error) {
+func (s *Service) validateOnce(ctx context.Context, token, h string, ownerRead bool) (validation, error) {
 	// Prefer the owner-side share sync so newly learned friends retain the
 	// library limits and profile supplied by the server's share list.
-	if refresh := s.unknownTokenRefresher(); refresh != nil {
+	if refresh := s.unknownTokenRefresher(); !ownerRead && refresh != nil {
 		_ = refresh(ctx)
 		if u, acc, matched, err := s.acceptDurable(h, s.o.Now()); matched {
 			var plexID int64
@@ -1102,6 +1128,15 @@ func (s *Service) validateOnce(ctx context.Context, token, h string) (validation
 	}
 	s.mu.RUnlock()
 
+	if ownerRead && acct.ID != owner {
+		// This credential may still belong to a valid viewer. Drop older
+		// positive evidence without rejecting its use on viewer routes.
+		s.mu.Lock()
+		delete(s.pos, h)
+		s.retireCacheLocked(h)
+		s.mu.Unlock()
+		return validation{}, core.ErrUnauthorized
+	}
 	if revoked {
 		s.rejectNotShared(h, acct.ID)
 		return validation{plexID: acct.ID, notShared: true}, core.ErrUnauthorized
@@ -1182,7 +1217,7 @@ func (s *Service) validateOnce(ctx context.Context, token, h string) (validation
 		localID = s.byPlex[owner]
 		s.mu.RUnlock()
 	}
-	if localID > 0 && acct.Thumb != "" {
+	if !ownerRead && localID > 0 && acct.Thumb != "" {
 		s.mu.RLock()
 		cur := s.users[localID]
 		thumbDiffers := cur != nil && cur.Active && cur.Thumb != acct.Thumb
@@ -1219,7 +1254,9 @@ func (s *Service) validateOnce(ctx context.Context, token, h string) (validation
 	}
 	s.mu.Unlock()
 	if u == nil {
-		s.rejectNotShared(h, acct.ID)
+		if !ownerRead {
+			s.rejectNotShared(h, acct.ID)
+		}
 		return validation{plexID: acct.ID, notShared: true}, core.ErrUnauthorized
 	}
 	s.touch(u.ID, s.o.Now())

@@ -30,7 +30,10 @@ func (c *Catalog) histogramVisible(p *core.Filter) bool {
 	if p.SaferPlexRating && c.saferRating != nil && p.MaxContentRating != "" {
 		return false
 	}
-	return len(p.ExcludeGenres) == 0 && len(p.ExcludeKeywords) == 0 &&
+	// Explicit ratings also check each episode's uncertified-adult
+	// keywords. The histogram has the rank, but no episode keyword rows.
+	return len(p.ContentRatings) == 0 && len(p.ExcludeContentRatings) == 0 &&
+		len(p.ExcludeGenres) == 0 && len(p.ExcludeKeywords) == 0 &&
 		len(p.RequireViewerTags) == 0 && len(p.ExcludeTags) == 0 &&
 		len(p.IncludeCollectionNames) == 0 && len(p.ExcludeCollectionNames) == 0
 }

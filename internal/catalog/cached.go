@@ -304,7 +304,7 @@ func (c *Catalog) CachedDiscoveryEpisodes(ctx context.Context, shows []core.Rati
 		for i, k := range batch {
 			args[i] = k
 		}
-		rows, err := c.metadataReader(ctx).QueryContext(ctx, `SELECT `+titleCols+` FROM catalog_titles`+c.indexedBy("catalog_titles_show")+` WHERE type='episode' AND season>0 AND show_key IN (`+placeholders(len(batch))+`)`, args...)
+		rows, err := store.QueryRead(ctx, c.metadataReader(ctx), `SELECT `+titleCols+` FROM catalog_titles`+c.indexedBy("catalog_titles_show")+` WHERE type='episode' AND season>0 AND show_key IN (`+placeholders(len(batch))+`)`, args...)
 		if err != nil {
 			return nil, err
 		}
@@ -754,6 +754,15 @@ func (c *Catalog) ResolveShowParents(ctx context.Context, keys []core.RatingKey)
 		out[title.Key] = title
 	}
 	return out, nil
+}
+
+// ResolveStoredShowParents reads the parent facts of stored browse rows.
+// Local library membership may admit parents outside the mirrored release gate.
+func (c *Catalog) ResolveStoredShowParents(ctx context.Context, keys []core.RatingKey) (map[core.RatingKey]core.Title, error) {
+	if scope, ok := core.LibraryVisibilityScope(ctx); ok && localLibrarySource(scope) != "" {
+		return c.LocalLibraryTitles(ctx, core.Filter{Type: core.TypeShow, CatalogueSources: scope.CatalogueSources}, keys)
+	}
+	return c.CachedGetMany(ctx, keys)
 }
 
 // CachedSeasons returns listable mirrored seasons for multiple shows in one

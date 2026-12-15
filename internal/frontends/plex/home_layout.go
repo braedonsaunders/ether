@@ -403,6 +403,7 @@ func presentHub(h model.Hub, row frontend.NeutralHomeRow) model.Hub {
 		h.HubKey = shelfPresentationValue(h.HubKey, rankedShelfParam, "0")
 	}
 	h.RankedTop10 = p.Numbered
+	h.CleanBackdrop = p.CleanBackdrop
 	h.Library = int64(p.Library)
 	h.ExplicitLibrary = p.ExplicitLibrary
 	h.Layout = p.Layout
@@ -463,6 +464,10 @@ func stableHomeHubs(pr *Request, rows []model.Hub) []model.Hub {
 		if h.Layout == frontend.RowStyleHero && !h.RankedTop10 {
 			if painted, ok := paintHeroItems(h); ok {
 				h = painted
+				if !h.CleanBackdrop && pr != nil && pr.wideCardOverlays {
+					h.Metadata = append([]model.Metadata(nil), h.Metadata...)
+					heroCardMetadata(h.Metadata)
+				}
 			} else if len(h.Directory) == 0 || slices.ContainsFunc(h.Directory, func(card model.Directory) bool {
 				return card.Art == "" || card.Thumb == ""
 			}) {
@@ -474,6 +479,9 @@ func stableHomeHubs(pr *Request, rows []model.Hub) []model.Hub {
 		if !h.RankedTop10 && wideOK && (h.PreviewOnFocus || h.Layout == frontend.RowStyleWide) {
 			h.Metadata = append([]model.Metadata(nil), h.Metadata...)
 			landscapeMetadata(h.Metadata, h.Layout == frontend.RowStyleWide)
+			if h.Layout == frontend.RowStyleWide && !h.CleanBackdrop && pr != nil && pr.wideCardOverlays {
+				wideCardMetadata(h.Metadata)
+			}
 		}
 		if h.RankedTop10 {
 			h = capHubCards(h, frontend.RankedRowSize)
@@ -710,11 +718,87 @@ func wideDisplayImageMeta(pr *Request, h model.Hub) *model.Meta {
 
 // wideShelfParam carries the row's presentation into requests for its
 // items, whose metadata container has no Hub or Layout field.
-const wideShelfParam = "etherWide"
+const (
+	wideShelfParam          = "etherWide"
+	cleanBackdropShelfParam = "etherClean"
+	wideCardImageParam      = "wideCard"
+)
+
+func (s *Server) wideCardOverlaysAvailable() bool {
+	d := s.discovery()
+	return d != nil && d.Overlays != nil
+}
+
+func appendWideCardParam(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || !strings.HasPrefix(raw, "/library/metadata/") {
+		return raw
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return raw
+	}
+	q := u.Query()
+	if q.Has("ranked") || q.Has(wideCardImageParam) {
+		return raw
+	}
+	q.Set(wideCardImageParam, "1")
+	u.RawQuery = q.Encode()
+	return u.String()
+}
+
+// heroCardMetadata appends wideCard=1 to movie and show hero backdrop URLs
+// (Art and Image[type="background"]) while leaving portrait poster fields
+// (Thumb and Image[type="coverPoster"]) intact.
+func heroCardMetadata(items []model.Metadata) {
+	for i := range items {
+		m := &items[i]
+		if m.Type != "movie" && m.Type != "show" {
+			continue
+		}
+		m.Art = appendWideCardParam(m.Art)
+		if len(m.Image) > 0 {
+			images := slices.Clone(m.Image)
+			for j := range images {
+				if images[j].Type == "background" {
+					images[j].URL = appendWideCardParam(images[j].URL)
+				}
+			}
+			m.Image = images
+		}
+	}
+}
+
+// wideCardMetadata appends wideCard=1 to movie and show landscape artwork URLs
+// so Wide cards serve titled landscape art or server-composited backdrop+logo artwork.
+func wideCardMetadata(items []model.Metadata) {
+	for i := range items {
+		m := &items[i]
+		if m.Type != "movie" && m.Type != "show" {
+			continue
+		}
+		m.Thumb = appendWideCardParam(m.Thumb)
+		m.Art = appendWideCardParam(m.Art)
+		if len(m.Image) > 0 {
+			images := slices.Clone(m.Image)
+			for j := range images {
+				switch images[j].Type {
+				case "coverPoster", "background", "coverArt":
+					images[j].URL = appendWideCardParam(images[j].URL)
+				}
+			}
+			m.Image = images
+		}
+	}
+}
 
 func markWideShelf(h *model.Hub) {
 	h.Key = wideShelfURL(h.Key)
 	h.HubKey = wideShelfURL(h.HubKey)
+	if h.CleanBackdrop && !h.RankedTop10 {
+		h.Key = shelfPresentationURL(h.Key, cleanBackdropShelfParam)
+		h.HubKey = shelfPresentationURL(h.HubKey, cleanBackdropShelfParam)
+	}
 }
 
 func wideShelfURL(raw string) string {

@@ -200,7 +200,7 @@ func (s *Service) UnifiedSearch(ctx context.Context, viewer *core.Viewer, device
 	client := core.SearchClientFrom(ctx)
 	s.ensureSearchGate().supersede(ctx, viewer, query)
 	// A one- or two-letter prefix is still being typed: never AI.
-	if confident || core.IsShortSearch(query) || source == nil || !source.DescriptiveSearchAvailable() || max(q.Offset, 0) > 0 {
+	if confident || catalog.IsExternalTitleSearch(query) || core.IsShortSearch(query) || source == nil || !source.DescriptiveSearchAvailable() || max(q.Offset, 0) > 0 {
 		return out, nil
 	}
 	if len(strings.Fields(query)) < 2 && len(page.Page.Items) > 0 {

@@ -299,11 +299,12 @@ func (c *Catalog) searchTitlesOpts(ctx, coldCtx context.Context, query string, t
 	}
 	sq := parseSearchQuery(query)
 	tmdbLookupStarted := false
+	externalID, personID := false, false
 	finish := func(items []core.Title) ([]core.Title, error) {
 		defer core.MeasureSearch(ctx, "catalog_finish")()
 		doneVisibility := core.MeasureSearch(ctx, "catalog_policy")
 		if !unfiltered {
-			if !tmdbLookupStarted {
+			if !tmdbLookupStarted && !externalID {
 				c.checkExactSearchMovieHomeRelease(providerCtx, sq, items)
 			}
 			var remote []core.Title
@@ -341,7 +342,13 @@ func (c *Catalog) searchTitlesOpts(ctx, coldCtx context.Context, query string, t
 				items = matching
 			}
 		}
-		applySearchAffinity(ctx, items)
+		if !personID {
+			applySearchAffinity(ctx, items)
+		} else if PersonSearchCandidatesRequested(ctx) {
+			limit = min(limit, PersonSearchCandidateLimit)
+		} else {
+			limit = min(limit, PersonSearchLimit)
+		}
 		sortTitlesForSearch(items)
 		items = limitTitles(items, limit)
 		if (deferredLocal || hydrateLocalLate) && cand != nil {
@@ -432,7 +439,7 @@ func (c *Catalog) searchTitlesOpts(ctx, coldCtx context.Context, query string, t
 		// tail hit whose poster is unknown is looked up under posterWait;
 		// one that misses it shows Ether's generated poster this time.
 		wait := posterWait
-		if core.LocalResponse(ctx) || noReadWait(ctx) {
+		if externalID || core.LocalResponse(ctx) || noReadWait(ctx) {
 			wait = 0
 		}
 		c.FillPosters(ctx, items, func(t *core.Title) bool { return !localKeys[t.Key] && c.tailPosterUnknown(ctx, t) }, wait)
@@ -481,10 +488,16 @@ func (c *Catalog) searchTitlesOpts(ctx, coldCtx context.Context, query string, t
 		return filtered
 	}
 	if core.ExplicitSearch(ctx) {
-		if id := parseSearchTitleID(query); id.valid() {
+		if id := parseSearchTitleID(query); id.valid() || id.rejectedLink {
+			externalID, personID = id.external(), id.person()
 			items, err := c.searchByTitleID(ctx, id, wantMovie, wantTV)
 			if err != nil {
 				return nil, err
+			}
+			if personID && cand != nil {
+				if err := c.hydrateFacts(ctx, items, cand.Facts|c.viewerPolicyFacts(ctx)); err != nil {
+					return nil, err
+				}
 			}
 			for i := range items {
 				items[i].SearchScore = 1
@@ -809,6 +822,18 @@ func (c *Catalog) searchTitlesOpts(ctx, coldCtx context.Context, query string, t
 }
 
 func (c *Catalog) queryTitlesUnfiltered(ctx context.Context, q string, args ...any) ([]core.Title, error) {
+	out, err := c.queryTitleRowsUnfiltered(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	out = slices.DeleteFunc(out, func(t core.Title) bool { return t.Adult })
+	if err := c.hydrateSlice(ctx, out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *Catalog) queryTitleRowsUnfiltered(ctx context.Context, q string, args ...any) ([]core.Title, error) {
 	rows, err := c.db.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
@@ -820,14 +845,9 @@ func (c *Catalog) queryTitlesUnfiltered(ctx context.Context, q string, args ...a
 		if err != nil {
 			return nil, err
 		}
-		if !st.t.Adult {
-			out = append(out, st.t)
-		}
+		out = append(out, st.t)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	if err := c.hydrateSlice(ctx, out); err != nil {
 		return nil, err
 	}
 	return out, nil

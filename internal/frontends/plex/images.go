@@ -179,7 +179,7 @@ func (s *Server) handleImage(w http.ResponseWriter, r *http.Request) {
 		s.handleUnknown(w, r)
 		return
 	}
-	if strings.HasPrefix(r.URL.Path, "/library/metadata/") && !r.URL.Query().Has("ranked") {
+	if strings.HasPrefix(r.URL.Path, "/library/metadata/") && !r.URL.Query().Has("ranked") && r.URL.Query().Get(wideCardImageParam) != "1" {
 		if _, kind, lang, ok := decodeDiscoveryArtworkToken(chi.URLParam(r, "ts")); ok && discoveryElementMatchesKind(element, kind) {
 			s.serveDiscoveryPoster(w, r, key, kind, lang)
 			return
@@ -218,6 +218,11 @@ func (s *Server) serveItemImage(w http.ResponseWriter, r *http.Request, key fron
 			q := r.URL.Query()
 			q.Set("collection", original.Query().Get("collection"))
 			r.URL.RawQuery = q.Encode()
+		}
+	}
+	if r.URL.Query().Get(wideCardImageParam) == "1" {
+		if s.serveWideCardArtwork(w, r, key, requestedWidth) {
+			return
 		}
 	}
 	if element == "thumb" || element == "poster" {
@@ -789,7 +794,7 @@ func (s *Server) handlePhotoTranscode(w http.ResponseWriter, r *http.Request) {
 			}
 			r = r.WithContext(ctx)
 			inner := u.Query()
-			if strings.HasPrefix(path, "/library/metadata/") && !inner.Has("ranked") {
+			if strings.HasPrefix(path, "/library/metadata/") && !inner.Has("ranked") && !inner.Has(wideCardImageParam) {
 				if _, kind, lang, ok := decodeDiscoveryArtworkToken(m[3]); ok && discoveryElementMatchesKind(m[2], kind) {
 					s.serveDiscoveryPoster(w, r, key, kind, lang)
 					return
@@ -798,10 +803,10 @@ func (s *Server) handlePhotoTranscode(w http.ResponseWriter, r *http.Request) {
 			// The inner URL carries the variant (collection scope, Top 10 rank
 			// and shape). Clients such as Plex for Apple TV fetch every poster
 			// through this transcoder, so the variant must survive the hop.
-			if inner.Has("collection") || inner.Has("ranked") || inner.Has("collectionCard") {
+			if inner.Has("collection") || inner.Has("ranked") || inner.Has("collectionCard") || inner.Has(wideCardImageParam) {
 				r = r.Clone(r.Context())
 				q := r.URL.Query()
-				for _, name := range []string{"collection", "ranked", "rankshape", "rv", "collectionCard"} {
+				for _, name := range []string{"collection", "ranked", "rankshape", "rv", "collectionCard", wideCardImageParam} {
 					if v := inner.Get(name); v != "" {
 						q.Set(name, v)
 					}

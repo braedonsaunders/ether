@@ -72,7 +72,8 @@ func (s *Service) Router(cat core.Catalog) http.Handler {
 		defer cancel()
 		v, e := s.refresh(ctx, t, true)
 		if e != nil {
-			if errors.Is(e, errProviderRefused) {
+			var failure *ProviderError
+			if errors.As(e, &failure) && (failure.Code == ProviderDailyLimit || failure.Code == ProviderSlowDown) {
 				http.Error(w, "Couldn't look up ratings", http.StatusTooManyRequests)
 				return
 			}

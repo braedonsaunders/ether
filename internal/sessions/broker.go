@@ -699,6 +699,14 @@ func (b *Broker) titleUnreleased(ctx context.Context, title *core.Title) bool {
 		(b.deps.ArrLibraryDownloaded == nil || !b.deps.ArrLibraryDownloaded(ctx, title.Key))
 }
 
+type waitForPreparationKey struct{}
+
+// WithPreparationCompletion lets an in-process caller join preparation until
+// it completes or the context is canceled, under playback's service deadline.
+func WithPreparationCompletion(ctx context.Context) context.Context {
+	return context.WithValue(ctx, waitForPreparationKey{}, true)
+}
+
 // Plan plans a frontend's request. Its source preparation is a viewer's
 // explicit Play only when the frontend set PlayIntent.ViewerPlay and the
 // plan is not a queued next item.
@@ -791,8 +799,12 @@ func (b *Broker) plan(ctx context.Context, req frontend.PlanRequest, play bool) 
 	v = confirmed
 	viewerCopy := *v
 	req.Viewer = &viewerCopy
-	if req.Intent.DeclaredCaps && req.Item != 0 {
-		b.rememberPlayCaps(ctx, v, req.Protocol, req.Device, req.Item, req.Caps)
+	if req.Item != 0 {
+		if req.Intent.DeclaredCaps {
+			b.rememberPlayCaps(ctx, v, req.Protocol, req.Device, req.Item, req.Caps)
+		} else if !req.Intent.Estimate && !req.Caps.StaticRead && startupRecoverySurface(req.Protocol) && req.Caps.Version != "" {
+			b.refreshStartupClientVersion(ctx, v.ID, req.Protocol, req.Device.ID, req.Caps.Version)
+		}
 	}
 	// clientCap tracks Vela's own streaming cap (client.maxBitrate, together
 	// with maxWidth/maxHeight) alongside every owner cap so only the client's
@@ -1209,7 +1221,8 @@ func (b *Broker) plan(ctx context.Context, req frontend.PlanRequest, play bool) 
 			ps = previous
 		}
 	} else {
-		if req.Protocol == "vela" && play && !discStart {
+		waitForPreparation, _ := ctx.Value(waitForPreparationKey{}).(bool)
+		if req.Protocol == "vela" && play && !discStart && !waitForPreparation {
 			// Return the existing preparation retry while the source flight
 			// continues. A retry can claim its completed result.
 			ctx = withPrepareWait(ctx, 750*time.Millisecond)
@@ -1318,11 +1331,6 @@ func (b *Broker) plan(ctx context.Context, req frontend.PlanRequest, play bool) 
 	if core.PrerollPreparation(ctx) {
 		if req.Intent.ExactVersion && !ps.Resolution.AcceptsVersion(release) {
 			return frontend.PlayPlan{}, core.ErrVersionUnavailable
-		}
-		if req.Intent.ViewerPlay {
-			if noter, ok := b.deps.Playback.(interface{ NotePlayRequest(string, time.Time) }); ok {
-				noter.NotePlayRequest(ps.ID, requested)
-			}
 		}
 		return frontend.PlayPlan{}, nil
 	}
@@ -2246,7 +2254,7 @@ func (b *Broker) Report(ctx context.Context, a frontend.SessionAccess, id string
 		}
 	}
 	if t.StartupStalled && s.public.Protocol == "plex" && t.State == "stopped" {
-		b.observeStartupVideoFailure(ctx, s, true, true)
+		b.observeStartupVideoFailure(ctx, s, true)
 		if playback, ok := b.deps.Playback.(interface{ NoteStalledStart(string) }); ok {
 			playback.NoteStalledStart(s.playID)
 		}
@@ -2257,8 +2265,13 @@ func (b *Broker) Report(ctx context.Context, a frontend.SessionAccess, id string
 	}
 	if t.SourceError || t.DecoderError {
 		terminal := t.State == "stopped" || t.State == "ended"
-		if t.DecoderError || terminal {
-			b.noteStartupVideoFailure(ctx, s, true)
+		switch {
+		case s.public.Protocol == "vela" && t.DecoderError:
+			b.notePlayerStartupVideoFailure(ctx, s, false)
+		case s.public.Protocol == "jellyfin" && t.SourceError && terminal:
+			b.notePlayerStartupVideoFailure(ctx, s, true)
+		case t.DecoderError || terminal:
+			b.noteStartupVideoFailure(ctx, s)
 		}
 		if t.SourceError {
 			b.notePlayerFailure(s, terminal)
@@ -2291,7 +2304,7 @@ func (b *Broker) Report(ctx context.Context, a frontend.SessionAccess, id string
 	}
 	if mediaBrowserStopWithoutProgress(s.public.Protocol, t) {
 		if !t.SourceError {
-			b.noteStartupVideoFailure(ctx, s, false)
+			b.noteStartupVideoFailure(ctx, s)
 		}
 		return b.stopLocked(ctx, s)
 	}
@@ -2395,7 +2408,7 @@ func (b *Broker) Report(ctx context.Context, a frontend.SessionAccess, id string
 	}
 	if t.State == "stopped" {
 		if !t.SourceError && !t.DecoderError {
-			b.noteStartupVideoFailure(ctx, s, false)
+			b.noteStartupVideoFailure(ctx, s)
 		}
 		return b.stopLocked(ctx, s)
 	}
@@ -2593,7 +2606,11 @@ func (b *Broker) ReportItemProgress(ctx context.Context, a frontend.SessionAcces
 			if t.SourceError {
 				if (t.PlaybackID == "" || t.PlaybackID == s.public.ID || t.PlaybackID == s.playbackID) &&
 					s.matchesMediaSource(t.MediaSourceHandle, t.DefaultSource) {
-					b.noteStartupVideoFailure(ctx, s, true)
+					if s.public.Protocol == "jellyfin" {
+						b.notePlayerStartupVideoFailure(ctx, s, true)
+					} else {
+						b.noteStartupVideoFailure(ctx, s)
+					}
 				}
 				b.notePlayerFailure(s, true)
 			}

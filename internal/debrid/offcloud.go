@@ -194,30 +194,32 @@ var reMagnetHash = regexp.MustCompile(`(?i)urn:btih:([0-9a-f]{40})`)
 
 // Find looks the hash up in the account's cloud history.
 func (p *offcloud) Find(ctx context.Context, hash string) (string, error) {
-	return p.list.find(ctx, p.opts.Now(), hash, func(ctx context.Context) (map[string]string, error) {
-		data, err := p.do(ctx, apiRequest{method: http.MethodGet, path: "/cloud/history"}, nil)
-		if err != nil {
-			return nil, err
+	return p.list.find(ctx, p.opts.Now(), hash, p.loadList)
+}
+
+func (p *offcloud) loadList(ctx context.Context) (map[string]string, error) {
+	data, err := p.do(ctx, apiRequest{method: http.MethodGet, path: "/cloud/history"}, nil)
+	if err != nil {
+		return nil, err
+	}
+	var items []struct {
+		RequestID    string `json:"requestId"`
+		Status       string `json:"status"`
+		OriginalLink string `json:"originalLink"`
+	}
+	if err := json.Unmarshal(data, &items); err != nil {
+		return nil, errors.New("offcloud: unexpected cloud history")
+	}
+	m := map[string]string{}
+	for _, it := range items {
+		if it.Status != "downloaded" || it.RequestID == "" {
+			continue
 		}
-		var items []struct {
-			RequestID    string `json:"requestId"`
-			Status       string `json:"status"`
-			OriginalLink string `json:"originalLink"`
+		if mh := reMagnetHash.FindStringSubmatch(it.OriginalLink); mh != nil {
+			m[strings.ToLower(mh[1])] = it.RequestID
 		}
-		if err := json.Unmarshal(data, &items); err != nil {
-			return nil, errors.New("offcloud: unexpected cloud history")
-		}
-		m := map[string]string{}
-		for _, it := range items {
-			if it.Status != "downloaded" || it.RequestID == "" {
-				continue
-			}
-			if mh := reMagnetHash.FindStringSubmatch(it.OriginalLink); mh != nil {
-				m[strings.ToLower(mh[1])] = it.RequestID
-			}
-		}
-		return m, nil
-	})
+	}
+	return m, nil
 }
 
 // status reports a cloud download's state: created, queued, downloading,
@@ -314,6 +316,7 @@ func (p *offcloud) Acquire(ctx context.Context, req AcquireRequest) (*Acquired, 
 		att := req.claims.begin()
 		data, err := p.do(att.bind(ctx), apiRequest{method: http.MethodPost, path: "/cloud"}, map[string]string{"url": req.Magnet})
 		if err != nil {
+			keepAddRejected(ctx, err)
 			att.fail(err)
 			return nil, err
 		}

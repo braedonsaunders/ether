@@ -12,6 +12,7 @@ import {
   Button,
   Checkbox,
   type ContextMenuEntry,
+  type ContextMenuItem,
   EmptyState,
   Input,
   Popover,
@@ -24,6 +25,8 @@ import {
 } from "@braedonsaunders/appkit-ui";
 import {
   AlertTriangle,
+  Check,
+  CheckSquare,
   ChevronDown,
   ChevronRight,
   Eye,
@@ -62,6 +65,7 @@ import {
   saveScope,
   variantEdits,
 } from "./draftChanges";
+import { countSelectedVisibleRows, splitPerLibraryRow } from "./rowActions";
 import { Drawer } from "../../components/Drawer";
 import { ErrorPanel } from "../../components/feedback";
 import { useViewers, viewerName } from "../../components/pickers";
@@ -76,6 +80,7 @@ import { Workspace } from "../../components/workspace";
 import { t, tn } from "../../i18n";
 import { useLocale } from "../../i18n/react";
 import { ApiError, api, errorMessage, isAbort } from "../../lib/api";
+import { formatNumber } from "../../lib/format";
 import type { Viewer } from "../../lib/contract";
 import { useAsync } from "../../lib/hooks";
 import {
@@ -264,6 +269,9 @@ function hasMissingCollection(row?: PageRow, source?: PageSource): boolean {
 function PageRowView({
   item,
   compact,
+  selecting = false,
+  selectionDisabled = false,
+  onToggleSelect,
   selection,
   checked,
   title,
@@ -295,6 +303,9 @@ function PageRowView({
 }: {
   item: DisplayRow;
   compact: boolean;
+  selecting?: boolean;
+  selectionDisabled?: boolean;
+  onToggleSelect?: (range: boolean) => void;
   selection?: ReactNode;
   checked: boolean;
   title: string;
@@ -403,22 +414,28 @@ function PageRowView({
       aria-label={position ? t("#{n}: {title}", { n: position, title }) : title}
       onClick={(event) => {
         if (
-          pageRow &&
-          !(event.target as Element).closest(
-            "button, a, input, summary, details, [data-ui-overlay]",
+          (event.target as Element).closest(
+            "button, a, input, label, summary, details, [data-ui-overlay]",
           )
         )
-          onEdit();
+          return;
+        if (selecting) {
+          if (onToggleSelect && !selectionDisabled) onToggleSelect(event.shiftKey);
+          return;
+        }
+        if (pageRow) onEdit();
       }}
       className={cn(
-        "relative scroll-mt-3 rounded-xl border border-border bg-surface px-3 focus:ring-2 focus:ring-primary sm:px-4",
+        "relative scroll-mt-3 rounded-xl border border-border bg-surface px-3 sm:px-4",
+        !selecting && "focus:ring-2 focus:ring-primary",
         compact ? "py-0.5" : "py-3",
-        selected && "ring-2 ring-primary",
+        selecting && onToggleSelect && "cursor-pointer select-none",
+        !selecting && selected && "ring-2 ring-primary",
         checked && "border-primary/50 bg-primary-subtle/30",
-        fresh && "border-dashed border-primary/70",
-        handle?.isDragging && "shadow-lg ring-2 ring-primary/50",
+        !selecting && fresh && "border-dashed border-primary/70",
+        !selecting && handle?.isDragging && "shadow-lg ring-2 ring-primary/50",
         unavailable && "bg-surface/40 opacity-70",
-        slot && "border-primary/60",
+        !selecting && slot && "border-primary/60",
       )}
     >
       <div className={cn("flex items-center gap-2", !compact && "flex-wrap")}>
@@ -429,9 +446,14 @@ function PageRowView({
         {!emptySlot || compact ? (
           <button
             type="button"
-            disabled={!pageRow}
-            onClick={onEdit}
-            aria-label={t("Edit {row}", { row: title })}
+            disabled={selecting ? !onToggleSelect || selectionDisabled : !pageRow}
+            onClick={(event) => {
+              if (selecting) onToggleSelect?.(event.shiftKey);
+              else onEdit();
+            }}
+            aria-label={
+              selecting ? t("Select {name}", { name: title }) : t("Edit {row}", { row: title })
+            }
             title={compact ? title : undefined}
             className={cn(
               "min-w-0 truncate text-left text-sm font-semibold text-fg enabled:hover:underline",
@@ -476,7 +498,7 @@ function PageRowView({
           </div>
         ) : null}
         <div ref={actions} className="ml-auto flex items-center gap-0.5">
-          {pageRow ? (
+          {pageRow && !selecting ? (
             <ActionMenu
               card
               scrollable
@@ -591,7 +613,7 @@ function PageRowView({
           })}
         </div>
       ) : null}
-      {!compact && !emptySlot && ((onPreviewAs && previewAsName) || onPreviewAt) ? (
+      {!compact && !emptySlot && !selecting && ((onPreviewAs && previewAsName) || onPreviewAt) ? (
         <div className="mt-1 flex flex-wrap gap-3 text-xs">
           {onPreviewAs && previewAsName ? (
             <button type="button" className="text-primary hover:underline" onClick={onPreviewAs}>
@@ -716,13 +738,18 @@ function PageEditor({
       ? shownViewerId
       : null;
   const canReorder = editingFor == null;
+  const [selecting, setSelecting] = useState(false);
   const [checkedRows, setCheckedRows] = useState<Set<string>>(() => new Set());
   const selectionAnchor = useRef<string | null>(null);
   const clearSelection = useCallback(() => {
     selectionAnchor.current = null;
     setCheckedRows(new Set());
   }, []);
-  useEffect(() => clearSelection(), [shownViewerId, clearSelection]);
+  const exitSelecting = useCallback(() => {
+    setSelecting(false);
+    clearSelection();
+  }, [clearSelection]);
+  useEffect(() => exitSelecting(), [pageKey, shownViewerId, editingFor, exitSelecting]);
   const [scopeRequest, setScopeRequest] = useState<{
     run: (viewer: number | null) => void;
     reorder?: boolean;
@@ -1370,10 +1397,12 @@ function PageEditor({
   };
 
   const openAdd = (at: number, beforeIndex?: number) => {
+    exitSelecting();
     setPending(null);
     setDrawer({ kind: "add", at, picking: true, beforeIndex });
   };
   const openRow = (d: DisplayRow) => {
+    if (selecting) return;
     const id = d.row.rowId;
     if (!id || pending?.row.id === id || !rowOf(id)) return;
     setPending(null);
@@ -1954,6 +1983,11 @@ function PageEditor({
   }
   const rowIds = [...selectableRows.keys()];
   const selectedIds = rowIds.filter((id) => checkedRows.has(id));
+  const selectedIdSet = new Set(selectedIds);
+  const selectedVisibleCount = countSelectedVisibleRows(
+    listRows.map((item) => item.row.rowId),
+    selectedIdSet,
+  );
   const allChecked = selectedIds.length > 0 && selectedIds.length === rowIds.length;
   const toggleAllRows = () => {
     if (allChecked) clearSelection();
@@ -2010,7 +2044,7 @@ function PageEditor({
             : setOverride(next, scope, id, { placement });
         }, page),
       );
-      clearSelection();
+      exitSelecting();
     });
   };
   const removableRows = (scope: number | null) =>
@@ -2048,7 +2082,7 @@ function PageEditor({
           );
         }, page),
       );
-      clearSelection();
+      exitSelecting();
     });
   useLayoutEffect(() => {
     if (!addedRow || drawer || collectionPlacement) return;
@@ -2159,46 +2193,54 @@ function PageEditor({
     setQuery({ editing: null, as: null, row: null, add: null });
   }
 
+  const changeCount = tn(changes, "{count} change", "{count} changes");
+  const changeSummary =
+    affected.length > 0
+      ? `${changeCount} · ${tn(affected.length, "{count} viewer", "{count} viewers")}`
+      : changeCount;
   const actions = (
-    <div className="flex flex-wrap items-center gap-2">
+    <div className="grid grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-1 sm:flex sm:flex-wrap sm:gap-2">
       {dirty ? (
-        <div className="flex flex-wrap items-center gap-2">
-          <Button
-            variant="ghost"
-            size="sm"
-            aria-expanded={changeDetails}
-            onClick={() => setChangeDetails(!changeDetails)}
-          >
-            {tn(changes, "{count} change", "{count} changes")}
-          </Button>
-        </div>
+        <Button
+          variant="ghost"
+          size="sm"
+          className="max-sm:h-auto max-sm:min-h-8 max-sm:justify-start max-sm:whitespace-normal max-sm:px-1.5 max-sm:text-start max-sm:text-xs"
+          aria-label={changeSummary}
+          aria-expanded={changeDetails}
+          onClick={() => setChangeDetails(!changeDetails)}
+        >
+          <span className="sm:hidden">{changeSummary}</span>
+          <span className="hidden sm:inline">{changeCount}</span>
+        </Button>
       ) : null}
       {dirty && affected.length > 0 ? (
-        <span className="text-xs text-fg-muted">
+        <span className="hidden text-xs text-fg-muted sm:inline">
           {affected.length === 1
             ? t("Affects 1 viewer")
             : t("Affects {viewers} viewers", { viewers: affected.length })}
         </span>
       ) : null}
       {dirty && incompleteAudience ? (
-        <span className="text-xs text-fg-muted">
+        <span className="col-span-full order-last text-xs text-fg-muted sm:order-none">
           {t("Choose at least one viewer for this row.")}
         </span>
       ) : null}
       <Button
         variant="outline"
         size="sm"
+        className="max-sm:px-1.5 max-sm:text-xs"
         onClick={() => void discard()}
         disabled={!dirty || saving}
       >
-        <Undo2 size={14} /> {t("Discard")}
+        <Undo2 size={14} className="hidden sm:block" /> {t("Discard")}
       </Button>
       <Button
         size="sm"
+        className="max-sm:px-1.5 max-sm:text-xs"
         onClick={() => void save()}
         disabled={!dirty || saving || Boolean(incompleteAudience)}
       >
-        <Save size={14} /> {saving ? t("Saving…") : t("Save")}
+        <Save size={14} className="hidden sm:block" /> {saving ? t("Saving…") : t("Save")}
       </Button>
     </div>
   );
@@ -2376,6 +2418,7 @@ function PageEditor({
       <span />
     );
   const openSettings = () => {
+    exitSelecting();
     setPending(null);
     setDrawer(null);
     setSettingsOpen(true);
@@ -2423,9 +2466,37 @@ function PageEditor({
     ) : null;
 
   const childViewers = (viewers ?? []).filter((viewer) => !viewer.isOwner);
+  const toggleSelecting = () => (selecting ? exitSelecting() : setSelecting(true));
+  const previewLabel = at ? t("Preview: {when}", { when: formatPreviewAt(at) }) : t("Preview");
+  const toolbarOverflow: ContextMenuEntry[] = [
+    ...(rowIds.length
+      ? [
+          {
+            key: "select",
+            label: selecting ? t("Done") : t("Select"),
+            icon: CheckSquare,
+            disabled: saving,
+            onSelect: toggleSelecting,
+          },
+        ]
+      : []),
+    { key: "compact", label: t("Compact"), icon: compact ? Check : List, onSelect: toggleCompact },
+    {
+      key: "settings",
+      label: t("How Ether picks rows"),
+      icon: SlidersHorizontal,
+      onSelect: openSettings,
+    },
+  ];
+  if (recovery?.page.key === pageKey) {
+    toolbarOverflow.push(
+      { key: "recover", label: t("Recover draft"), disabled: dirty || saving, onSelect: recover },
+      { key: "discard", label: t("Discard draft"), disabled: saving, onSelect: discardRecovery },
+    );
+  }
   const toolbar = (
     <div className="min-w-0">
-      <div className="flex flex-wrap items-center gap-1">
+      <div className="flex items-center gap-1 sm:flex-wrap">
         <ToolbarPicker
           ariaLabel={t("Page")}
           value={pageKey}
@@ -2436,15 +2507,16 @@ function PageEditor({
             setQuery({ page: v, row: null, add: null });
           }}
           searchable
-          className="min-w-0 max-w-[60vw] justify-start px-1.5 text-left font-semibold sm:max-w-xs"
+          className="min-w-0 justify-start px-1.5 text-left font-semibold max-sm:shrink-0 max-sm:whitespace-nowrap sm:max-w-xs"
+          chevronClassName="hidden sm:block"
           trigger={
             <span className="inline-flex min-w-0 items-center gap-1.5">
               {pageKey === PAGE_HOME ? (
-                <Sparkles size={13} className="shrink-0 text-primary" />
+                <Sparkles size={13} className="hidden shrink-0 text-primary sm:block" />
               ) : (
-                <Library size={13} className="shrink-0 text-primary" />
+                <Library size={13} className="hidden shrink-0 text-primary sm:block" />
               )}
-              <span className="truncate">{dirty ? `${pageName} •` : pageName}</span>
+              <span className="min-w-0 sm:truncate">{dirty ? `${pageName} •` : pageName}</span>
             </span>
           }
           options={[
@@ -2455,12 +2527,17 @@ function PageEditor({
         />
         <ToolbarPicker
           ariaLabel={t("Whose screen")}
-          className="max-w-64 px-1.5"
+          className="max-w-64 px-1.5 max-sm:h-auto max-sm:min-h-8"
+          chevronClassName="hidden sm:block"
           value={shown}
           searchPlaceholder={t("Search viewers by name")}
           searchable
           onChange={chooseScreen}
-          trigger={<span className="truncate">{shownName ?? t("Everyone")}</span>}
+          trigger={
+            <span className="min-w-0 max-sm:break-words sm:truncate">
+              {shownName ?? t("Everyone")}
+            </span>
+          }
           options={[
             {
               value: "everyone",
@@ -2515,14 +2592,24 @@ function PageEditor({
             <Button
               variant="outline"
               size="sm"
-              className="h-8 gap-1.5 px-1.5"
+              className={cn(
+                "h-8 shrink-0 gap-1.5 px-1.5",
+                at && "max-sm:border-primary max-sm:bg-primary-subtle max-sm:text-primary",
+              )}
+              aria-label={previewLabel}
               onClick={() => setPreviewOpen(!previewOpen)}
               aria-haspopup="dialog"
               aria-expanded={previewOpen}
             >
-              <Eye size={13} />{" "}
-              {at ? t("Preview: {when}", { when: formatPreviewAt(at) }) : t("Preview")}
-              <ChevronDown size={13} />
+              {previewing ? (
+                <span className="inline-flex sm:hidden">
+                  <Spinner size={13} label={t("Building the page")} />
+                </span>
+              ) : null}
+              <Eye size={13} className="hidden sm:block" />
+              {at ? <span className="hidden sm:inline">{previewLabel}</span> : null}
+              <span className={at ? "sm:hidden" : undefined}>{t("Preview")}</span>
+              <ChevronDown size={13} className="hidden sm:block" />
             </Button>
           }
         >
@@ -2551,21 +2638,23 @@ function PageEditor({
           </label>
         </Popover>
         {rowIds.length ? (
-          <label className="flex h-8 cursor-pointer items-center gap-2 rounded-md border border-border px-1.5 text-sm font-medium">
-            <Checkbox
-              checked={allChecked}
-              disabled={saving}
-              ref={(element) => {
-                if (element) element.indeterminate = selectedIds.length > 0 && !allChecked;
-              }}
-              onChange={toggleAllRows}
-            />
-            {t("Select all")}
-          </label>
+          <Button
+            variant="outline"
+            size="sm"
+            className={cn(
+              "hidden h-8 gap-1.5 px-2 sm:inline-flex",
+              selecting && "border-primary bg-primary-subtle text-primary",
+            )}
+            aria-pressed={selecting}
+            disabled={saving}
+            onClick={toggleSelecting}
+          >
+            <CheckSquare size={14} /> {t("Select")}
+          </Button>
         ) : null}
-        <div className="ml-auto flex min-w-0 flex-wrap items-center gap-1">
+        <div className="ml-auto flex shrink-0 items-center gap-1 sm:min-w-0 sm:shrink sm:flex-wrap">
           {recovery?.page.key === pageKey ? (
-            <div className="inline-flex">
+            <div className="hidden sm:inline-flex">
               <Button
                 variant="outline"
                 size="sm"
@@ -2591,25 +2680,46 @@ function PageEditor({
           <Button
             variant="outline"
             size="sm"
-            className={cn("h-8 gap-1.5 px-1.5", compact && "bg-primary-subtle text-primary")}
+            className={cn(
+              "hidden h-8 gap-1.5 px-1.5 sm:inline-flex",
+              compact && "bg-primary-subtle text-primary",
+            )}
             aria-pressed={compact}
             onClick={toggleCompact}
           >
             <List size={14} /> {t("Compact")}
           </Button>
-          {previewing ? <Spinner size={12} label={t("Building the page")} /> : null}
-          <Button variant="outline" size="sm" className="h-8 gap-1.5 px-1.5" onClick={openSettings}>
+          {previewing ? (
+            <span className="hidden sm:inline-flex">
+              <Spinner size={12} label={t("Building the page")} />
+            </span>
+          ) : null}
+          <Button
+            variant="outline"
+            size="sm"
+            className="hidden h-8 gap-1.5 px-1.5 sm:inline-flex"
+            onClick={openSettings}
+          >
             <SlidersHorizontal size={14} />
             {t("How Ether picks rows")}
           </Button>
           <Button
             size="sm"
-            className="h-8 gap-1.5 px-1.5"
+            className="h-8 gap-1.5 px-1.5 max-sm:w-8"
+            aria-label={t("Add a row")}
+            title={t("Add a row")}
             disabled={!draft}
             onClick={openRecommendedAdd}
           >
-            <Plus size={15} /> {t("Add a row")}
+            <Plus size={15} aria-hidden />
+            <span className="hidden sm:inline">{t("Add a row")}</span>
           </Button>
+          <ActionMenu
+            variant="outline"
+            className="size-8 sm:hidden"
+            items={toolbarOverflow}
+            scrollable
+          />
         </div>
       </div>
     </div>
@@ -2684,7 +2794,13 @@ function PageEditor({
       </div>
     ) : null;
   const saveBar =
-    !childSetup && !drawer && !settingsOpen && !childPickerOpen && !collectionPlacement && dirty ? (
+    !selecting &&
+    !childSetup &&
+    !drawer &&
+    !settingsOpen &&
+    !childPickerOpen &&
+    !collectionPlacement &&
+    dirty ? (
       <div
         data-home-save-bar
         className="sticky bottom-0 z-20 mt-auto shrink-0 border-t border-border bg-surface/95 px-4 py-2.5 shadow-lg backdrop-blur sm:px-6"
@@ -2833,6 +2949,63 @@ function PageEditor({
       closeDrawer();
     });
   };
+  const drawerFanOut =
+    drawer?.kind === "edit" && drawerRow?.scope.perLibrary && !editingViewer
+      ? rowScopeLibraries(drawerRow.scope, libraries, drawerSource).slice(
+          0,
+          MAX_ROWS_PER_LIBRARY_ROW,
+        )
+      : [];
+  const drawerSourceTitle = (() => {
+    if (!drawerRow) return "";
+    const refParam = drawerSource?.params?.find((p) => p.type === "ref" && p.required);
+    const refLabel =
+      refParam && drawerRow.source.params?.[refParam.key]
+        ? drawerSource?.refs?.find((r) => r.value === drawerRow.source.params?.[refParam.key])
+            ?.label
+        : undefined;
+    const shelfCollection = drawerSource?.collectionIds?.[drawerRow.source.params?.shelf ?? ""];
+    const builtIn = drawerRow.source.collectionId ?? drawerSource?.collectionId ?? shelfCollection;
+    return (
+      (builtIn
+        ? (drawerSource?.collectionNames?.[builtIn] ??
+          (drawerSource?.collectionId === builtIn ? drawerSource?.collectionName : undefined))
+        : undefined) ??
+      refLabel ??
+      drawerSource?.title ??
+      drawerRow.source.kind
+    );
+  })();
+  const splitOpen = () => {
+    if (drawer?.kind !== "edit" || !drawerRow || drawerFanOut.length <= 1) return;
+    const rowId = drawer.rowId;
+    const splitLibraries = drawerFanOut;
+    const title = drawerSourceTitle;
+    withReorderScope(() => {
+      const current = live.current.draft;
+      if (!current) return;
+      const taken = new Set(current.rows.map((r) => r.id));
+      const generateId = () => {
+        const id = newRowId(taken);
+        taken.add(id);
+        return id;
+      };
+      const { page, newIds } = splitPerLibraryRow(
+        current,
+        rowId,
+        splitLibraries,
+        generateId,
+        title,
+      );
+      if (!newIds.length) return;
+      setDraft(page);
+      setAddedRow(newIds[0]!);
+      toast.success(
+        t("Split into {count} independent rows", { count: formatNumber(newIds.length) }),
+      );
+      closeDrawer();
+    });
+  };
 
   const movePositions = listRows.map(({ row }) => ({
     key: row.hubId,
@@ -2883,13 +3056,20 @@ function PageEditor({
         <PageRowView
           item={item}
           compact={compact}
-          checked={Boolean(row.rowId && selectedIds.includes(row.rowId))}
+          selecting={selecting}
+          selectionDisabled={saving}
+          onToggleSelect={
+            row.rowId && selectableRows.has(row.rowId)
+              ? (range) => toggleRow(row.rowId!, range, !selectedIdSet.has(row.rowId!))
+              : undefined
+          }
+          checked={Boolean(row.rowId && selectedIdSet.has(row.rowId))}
           selection={
-            row.rowId && selectableRows.has(row.rowId) ? (
+            selecting && row.rowId && selectableRows.has(row.rowId) ? (
               <Checkbox
                 className="shrink-0"
                 aria-label={t("Select {name}", { name: title })}
-                checked={selectedIds.includes(row.rowId)}
+                checked={selectedIdSet.has(row.rowId)}
                 disabled={saving}
                 onChange={(event) => {
                   const range =
@@ -2952,7 +3132,7 @@ function PageEditor({
           }
           onPreviewAs={row.previewAs ? () => chooseScreen(String(row.previewAs)) : undefined}
           onPreviewAt={row.previewAt ? () => setAt(new Date(row.previewAt!)) : undefined}
-          canReorder={canReorder}
+          canReorder={canReorder && !selecting}
           canMoveUp={index > 0}
           canMoveDown={index < listRows.length - 1}
           onMove={(direction) => moveTo(index + direction)}
@@ -3017,7 +3197,7 @@ function PageEditor({
               <SortableList
                 items={listRows}
                 getId={(item) => dragRowKey(item.row)}
-                canDrag={(item) => canReorder && Boolean(rowOf(item.row.rowId))}
+                canDrag={(item) => !selecting && canReorder && Boolean(rowOf(item.row.rowId))}
                 onReorder={(_next, { from, to }) => moveListRow(from, to)}
                 className={compact ? "space-y-0" : "space-y-2"}
                 renderItem={(item, handle, index) => (
@@ -3063,63 +3243,153 @@ function PageEditor({
         actions={toolbar}
         status={!settingsOpen && !drawer && !collectionPlacement ? scopePrompt : null}
       >
-        {selectedIds.length > 0 ? (
-          <BulkBar
-            count={selectedIds.length}
-            busy={saving}
-            label={t("Row actions")}
-            onClear={clearSelection}
-          >
-            <Button
-              size="sm"
-              variant="ghost"
-              disabled={saving}
-              onClick={() => patchSelectedRows("show")}
-            >
-              <Eye size={14} /> {t("Show")}
-            </Button>
-            <Button
-              size="sm"
-              variant="ghost"
-              disabled={saving}
-              onClick={() => patchSelectedRows("hide")}
-            >
-              <EyeOff size={14} /> {t("Hide")}
-            </Button>
-            <ActionMenu
-              variant="ghost"
-              size="sm"
-              scrollable
-              items={[
-                {
-                  key: "keep",
-                  label: t("Allow repeats"),
-                  disabled: saving,
-                  onSelect: () => patchSelectedRows("keep"),
-                },
-                {
-                  key: "skip",
-                  label: t("Skip them"),
-                  disabled: saving,
-                  onSelect: () => patchSelectedRows("skip"),
-                },
-              ]}
-            >
-              <Repeat size={14} /> {t("Titles other rows show")} <ChevronDown size={13} />
-            </ActionMenu>
-            {removableRows(editingFor).length ? (
-              <Button
-                size="sm"
-                variant="ghost"
-                className="text-danger"
-                disabled={saving}
-                onClick={deleteSelectedRows}
-              >
-                <Trash2 size={14} /> {t("Remove")}
-              </Button>
-            ) : null}
-          </BulkBar>
-        ) : null}
+        {selecting &&
+        !childSetup &&
+        !drawer &&
+        !settingsOpen &&
+        !childPickerOpen &&
+        !collectionPlacement
+          ? (() => {
+              const bulkDisabled = saving || selectedIds.length === 0;
+              const removableCount = removableRows(editingFor).length;
+              const hideLabel =
+                editingFor != null && editingViewer
+                  ? t("Hide for {viewer}", { viewer: viewerName(editingViewer) })
+                  : t("Hide");
+              const removeLabel =
+                editingFor != null && removableCount < selectedIds.length
+                  ? t("Remove {count}", { count: formatNumber(removableCount) })
+                  : t("Remove");
+              const allowRepeats: ContextMenuItem = {
+                key: "keep",
+                label: t("Allow repeats"),
+                disabled: bulkDisabled,
+                onSelect: () => patchSelectedRows("keep"),
+              };
+              const skipRepeats: ContextMenuItem = {
+                key: "skip",
+                label: t("Skip them"),
+                disabled: bulkDisabled,
+                onSelect: () => patchSelectedRows("skip"),
+              };
+              const bulkCountLabel =
+                selectedIds.length === 0
+                  ? t("Select rows")
+                  : selectedVisibleCount > selectedIds.length
+                    ? t("{selected} selected ({rows} rows)", {
+                        selected: formatNumber(selectedIds.length),
+                        rows: formatNumber(selectedVisibleCount),
+                      })
+                    : undefined;
+              return (
+                <BulkBar
+                  count={selectedIds.length}
+                  countLabel={bulkCountLabel}
+                  busy={saving}
+                  label={t("Row actions")}
+                  className="max-md:flex-nowrap"
+                  leading={
+                    <label className="hidden cursor-pointer items-center gap-1.5 rounded-md px-2 py-1 text-sm font-medium text-fg hover:bg-bg-subtle md:flex">
+                      <Checkbox
+                        checked={allChecked}
+                        disabled={saving || rowIds.length === 0}
+                        ref={(element) => {
+                          if (element)
+                            element.indeterminate = selectedIds.length > 0 && !allChecked;
+                        }}
+                        onChange={toggleAllRows}
+                      />
+                      {t("Select all")}
+                    </label>
+                  }
+                  onClear={exitSelecting}
+                >
+                  <ActionMenu
+                    className="size-8 shrink-0 md:hidden"
+                    label={t("Row actions")}
+                    disabled={saving}
+                    scrollable
+                    items={[
+                      {
+                        key: "all",
+                        label: allChecked ? t("Select none") : t("Select all"),
+                        icon: CheckSquare,
+                        disabled: rowIds.length === 0,
+                        onSelect: toggleAllRows,
+                      },
+                      {
+                        key: "show",
+                        label: t("Show"),
+                        icon: Eye,
+                        disabled: bulkDisabled,
+                        onSelect: () => patchSelectedRows("show"),
+                      },
+                      {
+                        key: "hide",
+                        label: hideLabel,
+                        icon: EyeOff,
+                        disabled: bulkDisabled,
+                        onSelect: () => patchSelectedRows("hide"),
+                      },
+                      { key: "repeat-divider", separator: true },
+                      allowRepeats,
+                      { ...skipRepeats, label: t("Skip repeats") },
+                      ...(removableCount > 0
+                        ? [
+                            {
+                              key: "remove",
+                              label: removeLabel,
+                              icon: Trash2,
+                              danger: true,
+                              onSelect: deleteSelectedRows,
+                            },
+                          ]
+                        : []),
+                    ]}
+                  />
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    className="hidden md:inline-flex"
+                    disabled={bulkDisabled}
+                    onClick={() => patchSelectedRows("show")}
+                  >
+                    <Eye size={14} /> {t("Show")}
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    className="hidden md:inline-flex"
+                    disabled={bulkDisabled}
+                    onClick={() => patchSelectedRows("hide")}
+                  >
+                    <EyeOff size={14} /> {hideLabel}
+                  </Button>
+                  <ActionMenu
+                    variant="ghost"
+                    size="sm"
+                    scrollable
+                    disabled={bulkDisabled}
+                    className="hidden md:inline-flex"
+                    items={[allowRepeats, skipRepeats]}
+                  >
+                    <Repeat size={14} /> {t("Titles other rows show")} <ChevronDown size={13} />
+                  </ActionMenu>
+                  {removableCount > 0 ? (
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      className="hidden text-danger md:inline-flex"
+                      disabled={saving}
+                      onClick={deleteSelectedRows}
+                    >
+                      <Trash2 size={14} /> {removeLabel}
+                    </Button>
+                  ) : null}
+                </BulkBar>
+              );
+            })()
+          : null}
         {state ?? (
           <div
             ref={workspaceScroll}
@@ -3464,6 +3734,8 @@ function PageEditor({
           void collectionSpecs.reload();
         }}
         onAddCopy={pending?.duplicate ? commitCopy : undefined}
+        onSplit={drawerFanOut.length > 1 ? splitOpen : undefined}
+        splitCount={drawerFanOut.length > 1 ? drawerFanOut.length : undefined}
         onRemove={removeOpen}
         removeLabel={
           drawerOwnRow

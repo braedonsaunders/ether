@@ -27,6 +27,7 @@ type clusteredStore struct {
 var (
 	_ Capper        = (*clusteredStore)(nil)
 	_ SearchCounter = (*clusteredStore)(nil)
+	_ PageLister    = (*clusteredStore)(nil)
 )
 
 func WithCluster(ctx context.Context, local ReplicaStore, node clusterbus.Node, peer FramePeer, log *slog.Logger) (Store, func()) {
@@ -193,6 +194,13 @@ func (s *clusteredStore) List(ctx context.Context, q string, kind Kind, health *
 		return l.List(ctx, q, kind, health, limit, cursor)
 	}
 	return nil, ErrNotImplemented
+}
+
+func (s *clusteredStore) ListPage(ctx context.Context, q ListQuery) (ListPageResult, error) {
+	if l, ok := s.ReplicaStore.(PageLister); ok {
+		return l.ListPage(ctx, q)
+	}
+	return ListPageResult{}, ErrNotImplemented
 }
 
 func (s *clusteredStore) Tracks(ctx context.Context, key Key, season, episode int) (core.MediaInfo, bool, error) {

@@ -19,6 +19,10 @@ var (
 	errStartInterrupted = errors.New("transcode: encoder start interrupted by retirement")
 )
 
+// ErrStartupOutput identifies a failure opening or running the encoder or
+// muxer before it produced media, separately from source-read failures.
+var ErrStartupOutput = errors.New("encoder output failed to start")
+
 // FailPlaybackStart wakes outstanding media requests with a terminal source
 // error before playback retires the encoder and its loopback input.
 func (s *Session) FailPlaybackStart() {

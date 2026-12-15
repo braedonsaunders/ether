@@ -190,7 +190,7 @@ func (f localIdentity) evidenceAfterCheck(rel core.Release, t *core.Title, req c
 	if conflict {
 		return ""
 	}
-	year := releaseparse.EpisodeSeriesYear(rel.Name, rel.Info.Year)
+	year := episodeSeriesYearFor(rel, t, req)
 	if longRunningEpisodeYear(rel, t, req, year) {
 		return "corroborated long-running series episode"
 	}
@@ -338,7 +338,7 @@ func (f localIdentity) reject(rel core.Release, t *core.Title, req core.SearchRe
 		return reason
 	}
 	idMatch, _ := releaseparse.CompareTitleIDs(rel.ReportedTitleIDs(), req.IDs)
-	year := releaseparse.EpisodeSeriesYear(rel.Name, rel.Info.Year)
+	year := episodeSeriesYearFor(rel, t, req)
 	primary := releaseparse.TitleMatches(rel.Info, req.Title) ||
 		(t != nil && t.ShowOriginalTitle != "" && releaseparse.TitleMatches(rel.Info, t.ShowOriginalTitle)) ||
 		(req.EnglishTitle != "" && releaseparse.TitleMatches(rel.Info, req.EnglishTitle)) ||

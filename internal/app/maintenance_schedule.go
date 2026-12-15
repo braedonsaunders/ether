@@ -15,6 +15,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/operatorpolicy"
 	"github.com/braedonsaunders/ether/internal/plugins/catalogue"
+	"github.com/braedonsaunders/ether/internal/ratings"
 	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/updater"
 )
@@ -30,6 +31,10 @@ func init() {
 			next_due BIGINT NOT NULL,
 			failure TEXT NOT NULL
 		);
+	`)
+	store.Register("maintenance", 2, `
+		ALTER TABLE maintenance_task ADD COLUMN failure_code TEXT NOT NULL DEFAULT '';
+		ALTER TABLE maintenance_task ADD COLUMN failure_provider TEXT NOT NULL DEFAULT '';
 	`)
 }
 
@@ -55,12 +60,14 @@ type maintenanceTask struct {
 }
 
 type maintenanceRow struct {
-	ID      string     `json:"id"`
-	LastRun *time.Time `json:"lastRun,omitempty"`
-	NextRun *time.Time `json:"nextRun,omitempty"`
-	Running bool       `json:"running"`
-	Failure string     `json:"failure,omitempty"`
-	due     time.Time
+	ID              string     `json:"id"`
+	LastRun         *time.Time `json:"lastRun,omitempty"`
+	NextRun         *time.Time `json:"nextRun,omitempty"`
+	Running         bool       `json:"running"`
+	Failure         string     `json:"failure,omitempty"`
+	FailureCode     string     `json:"failureCode,omitempty"`
+	FailureProvider string     `json:"failureProvider,omitempty"`
+	due             time.Time
 }
 
 const (
@@ -210,7 +217,7 @@ func (a *App) maintenanceRows(ctx context.Context, tasks []maintenanceTask, now 
 	for _, task := range tasks {
 		row := maintenanceRow{ID: task.id, Running: running == task.id}
 		var lastRun, due int64
-		err := a.db.QueryRowContext(ctx, `SELECT last_run,next_due,failure FROM maintenance_task WHERE id=?`, task.id).Scan(&lastRun, &due, &row.Failure)
+		err := a.db.QueryRowContext(ctx, `SELECT last_run,next_due,failure,failure_code,failure_provider FROM maintenance_task WHERE id=?`, task.id).Scan(&lastRun, &due, &row.Failure, &row.FailureCode, &row.FailureProvider)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return nil, err
 		}
@@ -298,14 +305,19 @@ func (a *App) requestMaintenance(ctx context.Context, id string, confirmed bool)
 	return map[string]bool{"queued": true}, nil
 }
 
-func (a *App) saveMaintenance(ctx context.Context, id string, ran, due time.Time, failure string) error {
+func (a *App) saveMaintenance(ctx context.Context, id string, ran, due time.Time, failure string, providerFailure *ratings.ProviderError) error {
 	last := int64(0)
 	if !ran.IsZero() {
 		last = ran.Unix()
 	}
-	_, err := a.db.ExecContext(ctx, `INSERT INTO maintenance_task(id,last_run,next_due,failure) VALUES(?,?,?,?)
-		ON CONFLICT(id) DO UPDATE SET last_run=excluded.last_run,next_due=excluded.next_due,failure=excluded.failure`,
-		id, last, due.Unix(), failure)
+	var code, provider string
+	if providerFailure != nil {
+		code, provider = string(providerFailure.Code), providerFailure.Name()
+	}
+	_, err := a.db.ExecContext(ctx, `INSERT INTO maintenance_task(id,last_run,next_due,failure,failure_code,failure_provider) VALUES(?,?,?,?,?,?)
+		ON CONFLICT(id) DO UPDATE SET last_run=excluded.last_run,next_due=excluded.next_due,failure=excluded.failure,
+		failure_code=excluded.failure_code,failure_provider=excluded.failure_provider`,
+		id, last, due.Unix(), failure, code, provider)
 	return err
 }
 
@@ -383,7 +395,7 @@ func (a *App) maintenancePass(ctx context.Context, quietest *int) error {
 		if !manual && row.LastRun == nil && !row.due.Before(now) {
 			// Record when we first see the task due so skipped windows
 			// accumulate even if playback spans a restart.
-			if err := a.saveMaintenance(ctx, task.id, time.Time{}, now, ""); err != nil {
+			if err := a.saveMaintenance(ctx, task.id, time.Time{}, now, "", nil); err != nil {
 				return err
 			}
 		}
@@ -420,7 +432,7 @@ func (a *App) performMaintenance(ctx context.Context, now time.Time, task mainte
 	// automatic pass cancels the work at the next cancellation-aware step.
 	override := req != nil && req.confirmed
 	if req != nil && !override && active != 0 {
-		return a.saveMaintenance(ctx, task.id, valueTime(row.LastRun), row.due, "Playback started before the task could run.")
+		return a.saveMaintenance(ctx, task.id, valueTime(row.LastRun), row.due, "Playback started before the task could run.", nil)
 	}
 	// Scheduled retention can be admitted in the last minute of the window.
 	// Give an admitted run a bounded time to finish while guarding playback.
@@ -495,14 +507,18 @@ func (a *App) performMaintenance(ctx context.Context, now time.Time, task mainte
 		}
 	}
 	failure := ""
+	var providerFailure *ratings.ProviderError
 	if runErr != nil {
 		next = maxTime(now.Add(maintenanceFailureDelay), retry)
+		if errors.As(runErr, &providerFailure) {
+			next = maxTime(next, providerFailure.RetryAt)
+		}
 		failure = runErr.Error()
 		a.log.Warn("maintenance task failed", "task", task.id, "err", runErr)
 	} else {
 		a.log.Info("maintenance task finished", "task", task.id, "took", time.Since(now))
 	}
-	if err := a.saveMaintenance(ctx, task.id, now, next, failure); err != nil {
+	if err := a.saveMaintenance(ctx, task.id, now, next, failure, providerFailure); err != nil {
 		return fmt.Errorf("record %s: %w", task.id, err)
 	}
 	return nil

@@ -14,6 +14,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/debrid"
+	"github.com/braedonsaunders/ether/internal/localmedia"
 	"github.com/braedonsaunders/ether/internal/nzb"
 	"github.com/braedonsaunders/ether/internal/releasehealth"
 	"github.com/braedonsaunders/ether/internal/stream"
@@ -88,6 +89,12 @@ func (a *App) vaultStreamOptions(cfg config.Config) stream.Options {
 
 func (a *App) checkReleaseResolution(ctx context.Context, res *core.Resolution) error {
 	r := res.Release
+	if strings.HasPrefix(r.GUID, localmedia.GUIDPrefix) {
+		if svc := a.localMediaService(); svc != nil {
+			return svc.CheckPlaybackRelease(ctx, r)
+		}
+		return core.ErrSourceUnavailable
+	}
 	if core.IsOwnerPinnedRelease(ctx, r.ID) || a.releaseHealth == nil || (r.Protocol != "" && r.Protocol != core.ProtocolUsenet) || debrid.IsPayload(res.NZB) {
 		return nil
 	}
@@ -118,6 +125,9 @@ func (a *App) openVaultResolution(ctx context.Context, res *core.Resolution) (sr
 	fallback := func() (core.MediaSource, error) {
 		observationData = res.NZB
 		src, err := backend.Open(ctx, res.Release.ID, res.NZB)
+		if errors.Is(err, localmedia.ErrRootOffline) {
+			return src, core.ErrLocalRootOffline
+		}
 		if err != nil {
 			return src, err
 		}

@@ -229,6 +229,26 @@ func (s *Server) presentedSeasons(ctx context.Context, pr *Request, show fronten
 	return out
 }
 
+type seasonLeafCount struct{ aired, played int }
+
+// showSeasonLeafCounts counts aired, visible episodes using the viewer's
+// season layout and the same watch-state snapshot for every season.
+func (s *Server) showSeasonLeafCounts(ctx context.Context, pr *Request, show frontend.RatingKey, episodes []frontend.Title) map[int]seasonLeafCount {
+	episodes = s.visibleTitles(ctx, pr.User, episodes)
+	states := s.stateFor(ctx, pr, episodes)
+	counts := map[int]seasonLeafCount{}
+	for season, episodes := range s.presentedSeasons(ctx, pr, show, episodes) {
+		count := seasonLeafCount{aired: len(episodes)}
+		for _, ep := range episodes {
+			if states[ep.Key].ViewCount > 0 {
+				count.played++
+			}
+		}
+		counts[season] = count
+	}
+	return counts
+}
+
 // episodeOrderView is a list's episode-order presentation, resolved before
 // its items render. If preferences cannot be read, grouped is nil and each
 // title consults the service itself. Detail pages still resolve show counts.

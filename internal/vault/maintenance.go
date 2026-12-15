@@ -107,6 +107,7 @@ func (v *library) MigrateDir(ctx context.Context, dir string) error {
 		if e := v.write(ctx, func(tx *sql.Tx) error { return v.evict(ctx, tx) }); e != nil {
 			return e
 		}
+		v.invalidateSearchProbeCache()
 	}
 	log.Info("vault migration pass finished", "total", total, "moved", moved, "setAside", setAside, "failed", remaining)
 	if fail != nil {
@@ -206,6 +207,7 @@ func (v *library) Compact(ctx context.Context) error {
 	}); err != nil {
 		return err
 	}
+	v.invalidateSearchProbeCache()
 	base := filepath.Join(v.Dir, "packs")
 	paths, e := filepath.Glob(filepath.Join(base, "*", "*.pack"))
 	if e != nil {

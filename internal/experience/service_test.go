@@ -291,6 +291,37 @@ func TestItemAndUserDataDenyHiddenParent(t *testing.T) {
 	}
 }
 
+func TestEpisodeUserDataReadsStoredParentPolicy(t *testing.T) {
+	viewer := &core.User{ID: 1, MaxContentRating: "TV-PG"}
+	parent := core.Title{Key: core.ShowKey(7), Type: core.TypeShow, ContentRating: "TV-PG"}
+	episode := core.Title{Key: core.EpisodeKey(7, 1, 1), Type: core.TypeEpisode, ShowKey: parent.Key, ContentRating: "TV-PG"}
+	s := &Service{d: ServiceDeps{
+		Active:     func(context.Context, int64) (*core.User, error) { return viewer, nil },
+		State:      serviceState{},
+		Visibility: Visibility{SectionFor: func(core.MediaType) (int, bool) { return 2, true }},
+		CachedGetMany: func(context.Context, []core.RatingKey) (map[core.RatingKey]core.Title, error) {
+			return map[core.RatingKey]core.Title{episode.Key: episode}, nil
+		},
+		VisibilityRows: func(context.Context, []core.RatingKey, core.TitleFacts) (map[core.RatingKey]core.Title, error) {
+			return map[core.RatingKey]core.Title{parent.Key: parent}, nil
+		},
+		ParentTitles: func(context.Context, []core.RatingKey) (map[core.RatingKey]core.Title, error) {
+			t.Fatal("watch-state authorization entered the general parent resolver")
+			return nil, nil
+		},
+	}}
+	for _, tc := range []struct {
+		rating string
+		want   int
+	}{{"TV-PG", 1}, {"TV-MA", 0}} {
+		parent.ContentRating = tc.rating
+		data, err := s.UserData(context.Background(), viewer, []core.RatingKey{episode.Key})
+		if err != nil || len(data) != tc.want {
+			t.Fatalf("parent rated %s: user data = %+v, want %d rows (%v)", tc.rating, data, tc.want, err)
+		}
+	}
+}
+
 func TestEntityFavoritesPolicy(t *testing.T) {
 	viewer := &core.User{ID: 1}
 	allowed := frontend.FavoriteRef{Kind: frontend.FavoritePerson, ID: "allowed"}

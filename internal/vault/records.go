@@ -314,10 +314,10 @@ func (v *library) put(ctx context.Context, p PutRequest, enforceCap bool) (Key, 
 			written = true
 			writtenLoc = l
 			now := v.Now().Unix()
-			_, e = tx.ExecContext(ctx, `INSERT INTO vault_releases(key,name,kind,title_key,tmdb,year,season,episode,size,segments,pack,off,len,crc,holders,source,added,last_used,private,profile_fp,info,tvdb,imdb) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+			_, e = tx.ExecContext(ctx, `INSERT INTO vault_releases(key,name,name_sort,kind,title_key,tmdb,year,season,episode,size,segments,pack,off,len,crc,holders,source,added,last_used,private,profile_fp,info,tvdb,imdb) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 				ON CONFLICT(key) DO UPDATE SET pack=excluded.pack,off=excluded.off,len=excluded.len,crc=excluded.crc,holders=excluded.holders,
 					size=CASE WHEN excluded.size>0 THEN excluded.size ELSE vault_releases.size END,
-					last_used=CASE WHEN vault_releases.dead<>0 THEN excluded.last_used ELSE vault_releases.last_used END`, k, r.Name, r.Kind, titleKey, binding.IDs.TMDB, year, season, episode, size, segments, l.pack, l.off, l.length, l.crc, v.node(), source, now, now, flag(p.Private || p.Release.Private), p.ProfileFP, string(metadata), binding.IDs.TVDB, binding.IDs.IMDB)
+					last_used=CASE WHEN vault_releases.dead<>0 THEN excluded.last_used ELSE vault_releases.last_used END`, k, r.Name, foldNameSort(r.Name), r.Kind, titleKey, binding.IDs.TMDB, year, season, episode, size, segments, l.pack, l.off, l.length, l.crc, v.node(), source, now, now, flag(p.Private || p.Release.Private), p.ProfileFP, string(metadata), binding.IDs.TVDB, binding.IDs.IMDB)
 			if e != nil {
 				return e
 			}
@@ -343,8 +343,8 @@ func (v *library) put(ctx context.Context, p PutRequest, enforceCap bool) (Key, 
 		}
 		if p.OwnerMatch {
 			now := v.Now().Unix()
-			_, e = tx.ExecContext(ctx, `UPDATE vault_releases SET owner_match=1,catalog_key=?,title_type=?,tmdb=?,tvdb=?,imdb=?,title_key=?,year=?,season=?,episode=?,name=CASE WHEN ?<>'' THEN ? ELSE name END,info=?,last_used=? WHERE key=?`,
-				binding.Key, binding.Type, binding.IDs.TMDB, binding.IDs.TVDB, binding.IDs.IMDB, titleKey, year, season, episode, p.Release.Name, p.Release.Name, string(metadata), now, k)
+			_, e = tx.ExecContext(ctx, `UPDATE vault_releases SET owner_match=1,catalog_key=?,title_type=?,tmdb=?,tvdb=?,imdb=?,title_key=?,year=?,season=?,episode=?,name=CASE WHEN ?<>'' THEN ? ELSE name END,name_sort=CASE WHEN ?<>'' THEN ? ELSE name_sort END,info=?,last_used=? WHERE key=?`,
+				binding.Key, binding.Type, binding.IDs.TMDB, binding.IDs.TVDB, binding.IDs.IMDB, titleKey, year, season, episode, p.Release.Name, p.Release.Name, p.Release.Name, foldNameSort(p.Release.Name), string(metadata), now, k)
 			if e != nil {
 				return e
 			}
@@ -399,6 +399,9 @@ func (v *library) put(ctx context.Context, p PutRequest, enforceCap bool) (Key, 
 		}
 		return nil
 	})
+	if e == nil {
+		v.invalidateSearchProbeCache()
+	}
 	if e == nil && checkedCap != nil {
 		checkedCap.checked.Store(true)
 	}
@@ -600,7 +603,7 @@ func (v *library) SetLayout(ctx context.Context, k Key, l Layout) error {
 		}
 	}
 	l.FirstArticles = first
-	return v.write(ctx, func(tx *sql.Tx) error {
+	err := v.write(ctx, func(tx *sql.Tx) error {
 		loc, e := v.loc(ctx, tx, k)
 		if e != nil {
 			return e
@@ -631,6 +634,10 @@ func (v *library) SetLayout(ctx context.Context, k Key, l Layout) error {
 		}
 		return v.evict(ctx, tx, k)
 	})
+	if err == nil {
+		v.invalidateSearchProbeCache()
+	}
+	return err
 }
 
 var passwordFields = []string{"password", "pass", "pwd"}

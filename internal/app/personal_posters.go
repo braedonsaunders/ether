@@ -320,7 +320,7 @@ func (a *App) readPersonalPoster(ctx context.Context, viewer *core.User, fileID 
 
 	var cacheDir, cachePath string
 	if a.opts.DataDir != "" {
-		cacheDir = filepath.Join(a.opts.DataDir, "cache", "personal-posters")
+		cacheDir = filepath.Join(a.localCacheRoot(), "personal-posters")
 		cachePath = filepath.Join(cacheDir, fmt.Sprintf("%d-%s.jpg", item.FileID, personalPosterRevision(item.Version)))
 		if data, err := artwork.ReadCachedJPEG(cachePath); err == nil && len(data) > 0 {
 			return data, "image/jpeg", nil

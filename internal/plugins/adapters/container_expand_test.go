@@ -1645,12 +1645,8 @@ func TestDeferredContainerExpansionStartsWhenSlotFrees(t *testing.T) {
 	default:
 	}
 	releaseOne.Do(func() { close(holdOne) })
-	deadline := time.Now().Add(time.Second)
-	for h.mgr.IsExpandJobRunning(h.plugin, "one") {
-		if time.Now().After(deadline) {
-			t.Fatal("first slot did not free")
-		}
-		time.Sleep(time.Millisecond)
+	if err := h.mgr.WaitForExpandJob(ctx, h.plugin, "one"); err != nil {
+		t.Fatal(err)
 	}
 	releaseActive.Do(func() { close(activeRelease) })
 	select {

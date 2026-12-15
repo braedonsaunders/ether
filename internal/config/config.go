@@ -650,6 +650,10 @@ func (ix Indexer) IsAddon() bool { return ix.Kind == IndexerKindAddon }
 func (ix Indexer) UsesBackend() bool { return ix.IsBuiltin() || ix.IsStremio() || ix.IsAddon() }
 
 type Cache struct {
+	NASShare string `json:"nasShare,omitempty"`
+	Username string `json:"username,omitempty"`
+	Password string `json:"password,omitempty"`
+
 	MemoryBytes int64  `json:"memoryBytes,omitempty"` // optional in-process playback retention
 	Storage     string `json:"storage,omitempty"`     // local (default) or shared; restart required
 
@@ -1966,6 +1970,7 @@ func (c *Config) SetCachePolicy(p Cache) {
 	if p.Storage == "shared" {
 		p.Dir, p.Storage, p.MemoryBytes = "", "", 0
 		c.SharedCache = &p
+		c.Cache.NASShare, c.Cache.Username, c.Cache.Password = "", "", ""
 	}
 }
 

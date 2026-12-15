@@ -255,6 +255,8 @@ type claimOp struct {
 	kind  string // what the statement does, for the drop counters
 	query string
 	args  []any
+	// withTimeout lets tests expire the statement context on demand.
+	withTimeout func(context.Context, time.Duration) (context.Context, context.CancelFunc)
 	// after hears the statement's result, on the writer's goroutine (or
 	// the caller's when the queue does not take it). It must not block.
 	after func(error)
@@ -375,8 +377,12 @@ func (w *claimWriter) run() {
 // on PostgreSQL, outside tests). Shutdown ends the retries (errClaimAbandoned).
 func (w *claimWriter) exec(op claimOp) (sql.Result, error) {
 	pause := claimGateBackoff
+	withTimeout := op.withTimeout
+	if withTimeout == nil {
+		withTimeout = context.WithTimeout
+	}
 	for {
-		ctx, cancel := context.WithTimeout(store.WithoutSQLiteWriterWait(w.ctx), w.timeout)
+		ctx, cancel := withTimeout(store.WithoutSQLiteWriterWait(w.ctx), w.timeout)
 		res, err := w.db.ExecContext(ctx, op.query, op.args...)
 		cancel()
 		// The gate refused at once. A write that waited at the gate until

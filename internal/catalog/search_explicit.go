@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -12,7 +13,10 @@ import (
 	"github.com/braedonsaunders/ether/internal/tmdb"
 )
 
-const explicitTMDBSearchWait = 1500 * time.Millisecond
+const (
+	explicitTMDBSearchWait = 1500 * time.Millisecond
+	externalIDSearchWait   = 125 * time.Millisecond
+)
 
 type explicitTMDBRequestKey struct{}
 
@@ -108,13 +112,38 @@ func (c *Catalog) fetchTitleSearch(ctx context.Context, query string, wantMovie,
 type searchTitleID struct {
 	imdb string
 	tmdb int64
+	tvdb int64
 	typ  core.MediaType
+	// anime names an anime database (animemap.AniList, MAL, AniDB, Kitsu)
+	// and animeID its id; search maps them to the title first.
+	anime        string
+	animeID      int64
+	rejectedLink bool
+	// personIMDB (nm...) or personTMDB names a person; search returns
+	// the films and shows that credit them.
+	personIMDB string
+	personTMDB int64
 }
 
-func (id searchTitleID) valid() bool { return id.imdb != "" || id.tmdb != 0 }
+func (id searchTitleID) valid() bool {
+	return id.imdb != "" || id.tmdb != 0 || id.tvdb != 0 || id.animeID != 0 || id.person()
+}
+
+func (id searchTitleID) person() bool { return id.personIMDB != "" || id.personTMDB != 0 }
+
+// animeSearchPrefixes are the typed forms of anime database ids ("mal:5114").
+var animeSearchPrefixes = map[string]string{
+	"anilist:": "anilist", "mal:": "mal", "myanimelist:": "mal", "anidb:": "anidb", "kitsu:": "kitsu",
+}
+
+// animeSearchHosts are the anime database sites whose /anime/<id> pages
+// search accepts.
+var animeSearchHosts = map[string]string{
+	"anilist.co": "anilist", "myanimelist.net": "mal", "anidb.net": "anidb", "kitsu.app": "kitsu", "kitsu.io": "kitsu",
+}
 
 func parseSearchTitleID(query string) searchTitleID {
-	q := strings.ToLower(query)
+	q := strings.ToLower(strings.TrimSpace(query))
 	imdb := func(text string) searchTitleID {
 		if validProviderIMDbID(text) {
 			return searchTitleID{imdb: text}
@@ -130,7 +159,40 @@ func parseSearchTitleID(query string) searchTitleID {
 	if id := imdb(q); id.valid() {
 		return id
 	}
+	if validPersonIMDB(q) {
+		return searchTitleID{personIMDB: q}
+	}
+	positive := func(text string) (int64, bool) {
+		n, ok := parseProviderInt(text)
+		return n, ok && n < core.AllocatedTitleBase
+	}
+	tvdb := func(text string) searchTitleID {
+		if n, ok := positive(text); ok {
+			return searchTitleID{tvdb: n, typ: core.TypeShow}
+		}
+		return searchTitleID{}
+	}
+	anime := func(db, text string) searchTitleID {
+		if n, ok := positive(text); ok {
+			return searchTitleID{anime: db, animeID: n}
+		}
+		return searchTitleID{}
+	}
+	if text, ok := strings.CutPrefix(q, "tvdb:"); ok {
+		return tvdb(text)
+	}
+	for prefix, db := range animeSearchPrefixes {
+		if text, ok := strings.CutPrefix(q, prefix); ok {
+			return anime(db, text)
+		}
+	}
 	if text, ok := strings.CutPrefix(q, "tmdb:"); ok {
+		if n, ok := strings.CutPrefix(text, "person:"); ok {
+			if n, ok := positive(n); ok {
+				return searchTitleID{personTMDB: n}
+			}
+			return searchTitleID{rejectedLink: true}
+		}
 		if n, ok := strings.CutPrefix(text, "tv:"); ok {
 			return tmdb(n, core.TypeShow)
 		}
@@ -147,16 +209,53 @@ func parseSearchTitleID(query string) searchTitleID {
 		return searchTitleID{}
 	}
 	parts := strings.Split(strings.Trim(u.Path, "/"), "/")
+	host := strings.TrimPrefix(u.Hostname(), "www.")
+	// TheTVDB series slugs have no numeric ID. Only the dereferrer and
+	// legacy index URLs can be used without consulting TheTVDB.
+	if host == "thetvdb.com" {
+		var id searchTitleID
+		switch {
+		case len(parts) == 3 && parts[0] == "dereferrer" && parts[1] == "series":
+			id = tvdb(parts[2])
+		case u.Path == "" || u.Path == "/" || u.Path == "/index.php":
+			values := u.Query()
+			if values.Get("tab") == "series" && len(values["id"]) == 1 {
+				id = tvdb(values.Get("id"))
+			}
+		}
+		id.rejectedLink = !id.valid()
+		return id
+	}
+	if db, ok := animeSearchHosts[host]; ok {
+		var id searchTitleID
+		switch {
+		case db == "anidb" && len(parts) == 1 && strings.HasPrefix(parts[0], "a"):
+			id = anime(db, parts[0][1:])
+		case len(parts) >= 2 && parts[0] == "anime":
+			id = anime(db, parts[1])
+		}
+		id.rejectedLink = !id.valid()
+		return id
+	}
 	if len(parts) < 2 {
 		return searchTitleID{}
 	}
-	host := strings.TrimPrefix(u.Hostname(), "www.")
 	switch {
 	case (host == "imdb.com" || host == "m.imdb.com") && parts[0] == "title":
 		return imdb(parts[1])
+	case (host == "imdb.com" || host == "m.imdb.com") && parts[0] == "name":
+		if validPersonIMDB(parts[1]) {
+			return searchTitleID{personIMDB: parts[1]}
+		}
+		return searchTitleID{rejectedLink: true}
 	case host == "themoviedb.org":
 		text, _, _ := strings.Cut(parts[1], "-")
 		switch parts[0] {
+		case "person":
+			if n, ok := positive(text); ok {
+				return searchTitleID{personTMDB: n}
+			}
+			return searchTitleID{rejectedLink: true}
 		case "movie":
 			return tmdb(text, core.TypeMovie)
 		case "tv":
@@ -166,7 +265,46 @@ func parseSearchTitleID(query string) searchTitleID {
 	return searchTitleID{}
 }
 
+// IsExternalTitleSearch recognizes TVDB, anime and person ID searches, including
+// provider links that must be rejected rather than passed to text providers.
+func IsExternalTitleSearch(query string) bool {
+	return parseSearchTitleID(query).external()
+}
+
+// IsPersonIDSearch reports whether the query names a person by provider ID.
+func IsPersonIDSearch(query string) bool {
+	return parseSearchTitleID(query).person()
+}
+
+func (id searchTitleID) external() bool {
+	return id.tvdb != 0 || id.animeID != 0 || id.person() || id.rejectedLink
+}
+
 func (c *Catalog) searchByTitleID(ctx context.Context, id searchTitleID, wantMovie, wantTV bool) ([]core.Title, error) {
+	wait := explicitTMDBSearchWait
+	if id.external() && !core.SearchOfferWork(ctx) {
+		wait = externalIDSearchWait
+	}
+	if id.rejectedLink {
+		return nil, nil
+	}
+	if id.person() {
+		return c.searchByPerson(ctx, id, wantMovie, wantTV, wait)
+	}
+	if id.animeID != 0 {
+		lookup := c.animeTitleIDs.Load()
+		if lookup == nil {
+			return nil, nil
+		}
+		ids, typ, ok := (*lookup)(id.anime, id.animeID)
+		if !ok {
+			return nil, nil
+		}
+		id = searchTitleID{imdb: ids.IMDB, tmdb: ids.TMDB, tvdb: ids.TVDB, typ: typ}
+		if !id.valid() {
+			return nil, nil
+		}
+	}
 	movie := wantMovie && id.typ != core.TypeShow
 	tv := wantTV && id.typ != core.TypeMovie
 	if !movie && !tv {
@@ -182,9 +320,20 @@ func (c *Catalog) searchByTitleID(ctx context.Context, id searchTitleID, wantMov
 		localTypes = append(localTypes, "'show'")
 	}
 	where := " FROM catalog_titles WHERE adult=0 AND type IN (" + strings.Join(localTypes, ",") + ") AND "
-	if id.imdb != "" {
+	switch {
+	case id.imdb != "":
 		hits, err = c.queryTitlesUnfiltered(ctx, "SELECT "+titleCols+where+"imdb=? LIMIT 2", id.imdb)
-	} else {
+	case id.tmdb == 0 && id.tvdb != 0:
+		// Check identities before excluding adult titles. Two rows with the
+		// same provider ID cannot be disambiguated by viewer policy.
+		hits, err = c.queryTitleRowsUnfiltered(ctx, "SELECT "+titleCols+" FROM catalog_titles WHERE type='show' AND tvdb=? LIMIT 2", id.tvdb)
+		if err == nil && len(hits) > 0 {
+			if len(hits) != 1 || hits[0].Adult {
+				return nil, nil
+			}
+			return hits, c.hydrateSlice(ctx, hits)
+		}
+	default:
 		hits, err = c.queryTitlesUnfiltered(ctx, "SELECT "+titleCols+where+"tmdb_id=? LIMIT 2", id.tmdb)
 	}
 	if err != nil || len(hits) > 0 || !boundedExplicitTMDB(ctx) || !c.TMDBConfigured() {
@@ -193,12 +342,27 @@ func (c *Catalog) searchByTitleID(ctx context.Context, id searchTitleID, wantMov
 
 	language := c.config().Language
 	if id.imdb != "" {
-		hits, _ = c.cachedExplicitTMDBSearch(ctx, "explicit-imdb:"+language+":"+id.imdb, explicitTMDBSearchWait, func(work context.Context) ([]core.Title, error) {
+		hits, _ = c.cachedExplicitTMDBSearch(ctx, "explicit-imdb:"+language+":"+id.imdb, wait, func(work context.Context) ([]core.Title, error) {
 			found, err := c.tmdb().FindByExternalID(work, "imdb_id", id.imdb)
 			if err != nil || found == nil {
 				return nil, err
 			}
 			return c.imdbSearchTitles(work, id.imdb, found), nil
+		})
+	} else if id.tmdb == 0 && id.tvdb != 0 {
+		key := fmt.Sprintf("explicit-tvdb:%s:%d", language, id.tvdb)
+		hits, _ = c.cachedExplicitTMDBSearch(ctx, key, wait, func(work context.Context) ([]core.Title, error) {
+			found, err := c.tmdb().FindByExternalID(work, "tvdb_id", strconv.FormatInt(id.tvdb, 10))
+			if err != nil || found == nil {
+				return nil, err
+			}
+			if len(found.TVResults) != 1 || found.TVResults[0].ID <= 0 ||
+				found.TVResults[0].ID >= core.AllocatedTitleBase || found.TVResults[0].Adult {
+				return nil, nil
+			}
+			hit := c.tvToTitle(work, found.TVResults[0])
+			hit.IDs.TVDB = id.tvdb
+			return []core.Title{hit}, nil
 		})
 	} else {
 		// Movie and TV IDs occupy separate namespaces. In an all-title
@@ -206,7 +370,7 @@ func (c *Catalog) searchByTitleID(ctx context.Context, id searchTitleID, wantMov
 		// lookup. TV-only searches and typed IDs/URLs select TV directly.
 		isTV := tv && !movie
 		key := fmt.Sprintf("explicit-tmdb:%s:%t:%d", language, isTV, id.tmdb)
-		hits, _ = c.cachedExplicitTMDBSearch(ctx, key, explicitTMDBSearchWait, func(work context.Context) ([]core.Title, error) {
+		hits, _ = c.cachedExplicitTMDBSearch(ctx, key, wait, func(work context.Context) ([]core.Title, error) {
 			hit, err := c.fetchSummary(work, isTV, id.tmdb)
 			if err != nil {
 				return nil, err
@@ -217,6 +381,12 @@ func (c *Catalog) searchByTitleID(ctx context.Context, id searchTitleID, wantMov
 	hits = c.reloadSummaries(ctx, hits)
 	var filtered []core.Title
 	for _, hit := range hits {
+		if id.tmdb == 0 && id.tvdb != 0 {
+			if hit.IDs.TVDB != 0 && hit.IDs.TVDB != id.tvdb {
+				continue
+			}
+			hit.IDs.TVDB = id.tvdb
+		}
 		if (movie && hit.Type == core.TypeMovie) || (tv && hit.Type == core.TypeShow) {
 			filtered = append(filtered, hit)
 		}

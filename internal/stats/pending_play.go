@@ -28,7 +28,7 @@ func (s *Service) pendingPlays() []playSnapshot {
 	writes := s.playObservations.PendingValues()
 	out := make([]playSnapshot, 0, len(writes))
 	for _, q := range writes {
-		if s.playStillPending(q) {
+		if (q.snapshot.cancellation == nil || !q.snapshot.cancellation.done.Load()) && s.playStillPending(q) {
 			out = append(out, q.snapshot)
 		}
 	}
@@ -64,15 +64,20 @@ func (r playSnapshot) historyPlay() Play {
 	if m.ttffMS >= 0 && m.pictured != 0 {
 		row.StartMS = &m.ttffMS
 	}
-	row.FailedStart = (m.startFailed != 0 && m.pictured == 0 ||
-		r.ended && m.played != 0 && r.channelID == "" && p.Origin != "Catch-up" && row.WatchedMS == 0 && !row.Completed) &&
-		!(row.Bytes > 0 && strings.HasPrefix(string(p.Client.Protocol), "plugin:"))
+	row.FailedStart = r.historyFailedStart()
 	outcome := p.AttemptOutcome
 	if outcome.IsZero() {
 		outcome = decodeAttemptOutcome(encodeAttemptOutcome(outcome, row.Error, m.pictured != 0 || row.Bytes > 0, r.ended))
 	}
 	row.AttemptOutcome = outcome
 	return row
+}
+
+func (r playSnapshot) historyFailedStart() bool {
+	m, p := r.measure, r.p
+	return (m.startFailed != 0 ||
+		m.pictured == 0 && r.ended && m.played != 0 && r.channelID == "" && p.Origin != "Catch-up" && r.watchedMS == 0 && !r.completed) &&
+		!(p.BytesServed > 0 && strings.HasPrefix(string(p.Client.Protocol), "plugin:"))
 }
 
 func (s *Service) pendingHistoryRows(pending []playSnapshot, since, until time.Time, user int64, needle string) []Play {

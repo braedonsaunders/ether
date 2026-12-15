@@ -39,6 +39,7 @@ type QueryStats struct {
 
 	mu             sync.Mutex
 	stmts          map[string]*StatementStat
+	trackAll       atomic.Bool
 	trackOpen      atomic.Bool
 	openStatements map[*openStatement]struct{}
 	activeWaits    map[*queryWait]struct{}
@@ -261,7 +262,7 @@ func (s *QueryStats) recordStatement(query string, rows int64, d time.Duration, 
 	delete(s.openStatements, open)
 	s.dbNanos.Add(int64(d))
 	st := s.stmts[query]
-	if st == nil && len(s.stmts) < maxTrackedStatements {
+	if st == nil && (len(s.stmts) < maxTrackedStatements || s.trackAll.Load()) {
 		if s.stmts == nil {
 			s.stmts = make(map[string]*StatementStat)
 		}
@@ -346,6 +347,9 @@ func (s *QueryStats) Statements() []StatementStat {
 // database/sql has returned or closed its rows. Normal counters still record
 // each statement once, on completion.
 func (s *QueryStats) TrackOpenStatements() { s.trackOpen.Store(true) }
+
+// TrackAllStatements keeps the full SQL breakdown for a controlled replay.
+func (s *QueryStats) TrackAllStatements() { s.trackAll.Store(true) }
 
 type openStatement struct {
 	query   string

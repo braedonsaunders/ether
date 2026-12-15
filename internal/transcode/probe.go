@@ -506,6 +506,9 @@ func mapStream(s ffprobeStream) (core.StreamInfo, bool) {
 		if si.Codec == "h264" {
 			si.CodecString = probedAVCCodec(extra)
 		}
+		if si.Codec == "av1" && len(extra) >= 4 && extra[0] == 0x81 {
+			si.CodecString = codecsString("av01", func(string) []byte { return extra })
+		}
 		if si.Codec == "hevc" && len(extra) >= 13 && extra[0] == 1 {
 			si.CodecString = "hvc1." + hevcCodecs(extra)
 		} else if si.Codec == "hevc" {

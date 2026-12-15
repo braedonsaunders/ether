@@ -528,6 +528,12 @@ func (run *scanRun) checkOffline() (bool, error) {
 	return true, nil
 }
 
+// ProbeRoot verifies the directory and stored mount identity without scanning
+// its files or reporting a scanner status.
+func ProbeRoot(root Root, record RootRecord) (RootStatus, bool) {
+	return (&Scanner{}).rootOnline(root, record, true)
+}
+
 // rootOnline validates the same storage at scan start and before files
 // can be marked missing. An offline root loses nothing.
 func (s *Scanner) rootOnline(root Root, rec RootRecord, haveRec bool) (RootStatus, bool) {

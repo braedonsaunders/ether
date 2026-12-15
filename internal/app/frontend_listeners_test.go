@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/frontend/frontendtest"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/requestlog"
 )
 
@@ -453,13 +454,16 @@ func TestFrontendToggleUnderLoad(t *testing.T) {
 
 func TestFrontendUnauthorizedLogThrottle(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		var logs bytes.Buffer
+		logs := make(frontendtest.LogLines, 8)
 		m := newFrontendListeners(frontend.NewRegistry(nil))
-		m.log = slog.New(slog.NewTextHandler(&logs, nil))
+		m.log = slog.New(slog.NewTextHandler(logs, nil))
 		next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { http.Error(w, "Unauthorized", 401) })
 		trackers := map[frontend.Protocol]*requestlog.UnauthorizedSummary{
 			"silo":     requestlog.NewUnauthorizedSummary(m.log.With("frontend", "silo")),
 			"jellyfin": requestlog.NewUnauthorizedSummary(m.log.With("frontend", "jellyfin")),
+		}
+		for _, tracker := range trackers {
+			defer tracker.Close()
 		}
 		refuse := func(id frontend.Protocol, peer string) {
 			// Recreating wrappers must preserve the protocol's current window.
@@ -478,35 +482,33 @@ func TestFrontendUnauthorizedLogThrottle(t *testing.T) {
 		}
 		refuse("jellyfin", "192.0.2.1:1001")
 		refuse("jellyfin", "192.0.2.2:1001")
-		if logs.Len() != 0 {
-			t.Fatal(logs.String())
-		}
-		time.Sleep(time.Minute)
 		synctest.Wait()
+		if len(logs) != 0 {
+			t.Fatal("unexpected log before the window closed", <-logs)
+		}
+
+		firstWindow := (<-logs) + (<-logs)
 		for _, want := range []string{
 			"100 unauthorized requests from 1 address in the last minute",
 			"2 unauthorized requests from 2 addresses in the last minute",
 		} {
-			if !strings.Contains(logs.String(), want) {
-				t.Fatalf("log missing %q: %s", want, logs.String())
+			if !strings.Contains(firstWindow, want) {
+				t.Fatalf("log missing %q: %s", want, firstWindow)
 			}
 		}
 
-		refuse("silo", "192.0.2.2:1002")
-		time.Sleep(time.Minute)
-		synctest.Wait()
-		if !strings.Contains(logs.String(), "1 unauthorized request from 1 address in the last minute") {
-			t.Fatal(logs.String())
-		}
-		time.Sleep(time.Minute)
-		synctest.Wait()
 		refuse("jellyfin", "192.0.2.2:1002")
 		trackers["jellyfin"].Close()
 		refuse("jellyfin", "192.0.2.2:1003")
-		time.Sleep(time.Minute)
+		refuse("silo", "192.0.2.2:1002")
+		secondWindow := <-logs
+		if !strings.Contains(secondWindow, "1 unauthorized request from 1 address in the last minute") ||
+			!strings.Contains(secondWindow, "frontend=silo") {
+			t.Fatal(secondWindow)
+		}
 		synctest.Wait()
-		if strings.Count(logs.String(), "level=WARN") != 3 || strings.Contains(logs.String(), "secret") {
-			t.Fatal(logs.String())
+		if len(logs) != 0 || strings.Contains(firstWindow+secondWindow, "secret") {
+			t.Fatal(firstWindow + secondWindow)
 		}
 	})
 }

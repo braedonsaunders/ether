@@ -2,7 +2,9 @@ package sessions
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"log/slog"
@@ -12,6 +14,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -35,6 +38,8 @@ func init() {
 	// Legacy observations have no failure timestamp; updated_at tracks the
 	// declaration and may have been refreshed long after the failure.
 	store.Register("sessions_play_caps", 3, `UPDATE sessions_play_caps SET failed_video='{}' WHERE failed_video<>'{}';`)
+	store.Register("sessions_play_caps", 4, `ALTER TABLE sessions_play_caps ADD COLUMN failure_caps TEXT NOT NULL DEFAULT '';
+	UPDATE sessions_play_caps SET failed_video='{}' WHERE failed_video<>'{}';`)
 	store.RegisterViewerTable("sessions_play_caps", "sessions_play_caps", "viewer_id", store.ViewerMergeMove, "protocol", "device_id")
 }
 
@@ -84,6 +89,34 @@ func (s storedPlayCaps) unpack() core.ClientCaps {
 	return c
 }
 
+// Only device declarations belong here. Per-play quality and network or
+// owner limits can change between two requests from the same installation.
+func startupCapsIdentity(c core.ClientCaps) string {
+	height := c.MaxHeight
+	if c.DeviceMaxHeightCaptured {
+		height = c.DeviceMaxHeight
+	}
+	bitrate := c.MaxBitrateKbps
+	if c.ExplicitMaxBitrate || c.DefaultRemoteBitrate || frontend.InfuseJellyfin(c.Product) {
+		bitrate = 0
+	}
+	data, _ := json.Marshal(core.ClientCaps{
+		Product: c.Product, Version: c.Version, Platform: c.Platform, PlatformVersion: c.PlatformVersion,
+		MaxHeight: height, MaxBitrateKbps: bitrate,
+		VideoCodecs: c.VideoCodecs, AudioCodecs: c.AudioCodecs, SubtitleCodecs: c.SubtitleCodecs,
+		Containers: c.Containers, HLSContainers: c.HLSContainers,
+		TranscodeVideoCodecs: c.TranscodeVideoCodecs, TranscodeAudioCodecs: c.TranscodeAudioCodecs,
+		TranscodeAACMaxChannels: c.TranscodeAACMaxChannels, AudioLimits: c.AudioLimits,
+		VideoProfiles: c.VideoProfiles, VideoLevels: c.VideoLevels, Profiles: c.Profiles,
+		HDR10: c.HDR10, ExplicitNoHDR: c.ExplicitNoHDR, HDRFormats: c.HDRFormats,
+		DolbyVision: c.DolbyVision, DolbyVisionBaseOnly: c.DolbyVisionBaseOnly,
+		DVProfiles: c.DVProfiles, DVProfilesExplicit: c.DVProfilesExplicit, DVProfileVariants: c.DVProfileVariants,
+		OriginalPlayback: c.OriginalPlayback,
+	})
+	hash := sha256.Sum256(data)
+	return hex.EncodeToString(hash[:])
+}
+
 func (b *Broker) playCapsLog() *slog.Logger {
 	if b.deps.Logger != nil {
 		return b.deps.Logger
@@ -101,10 +134,13 @@ func (b *Broker) persistPlayCaps(ctx context.Context, key deviceKey, caps core.C
 	if err != nil || len(data) > maxStoredPlayCaps {
 		return
 	}
+	identity := startupCapsIdentity(caps)
 	write := func(ctx context.Context) error {
-		_, err := b.deps.DB.ExecContext(ctx, `INSERT INTO sessions_play_caps(viewer_id,protocol,device_id,caps,updated_at) VALUES(?,?,?,?,?)
-			ON CONFLICT(viewer_id,protocol,device_id) DO UPDATE SET caps=excluded.caps,updated_at=excluded.updated_at
-			WHERE sessions_play_caps.updated_at<=excluded.updated_at`, key.viewer, string(key.protocol), key.device, string(data), at.UnixMilli())
+		_, err := b.deps.DB.ExecContext(ctx, `INSERT INTO sessions_play_caps(viewer_id,protocol,device_id,caps,updated_at,failure_caps) VALUES(?,?,?,?,?,?)
+			ON CONFLICT(viewer_id,protocol,device_id) DO UPDATE SET caps=excluded.caps,updated_at=excluded.updated_at,
+			failed_video=CASE WHEN sessions_play_caps.failure_caps=excluded.failure_caps THEN sessions_play_caps.failed_video ELSE '{}' END,
+			failure_caps=excluded.failure_caps
+			WHERE sessions_play_caps.updated_at<=excluded.updated_at`, key.viewer, string(key.protocol), key.device, string(data), at.UnixMilli(), identity)
 		return err
 	}
 	if b.deliveryWrites != nil {
@@ -152,26 +188,40 @@ type startupVideoFailure struct {
 
 func (f startupVideoFailure) current(now time.Time) bool {
 	age := now.Sub(time.UnixMilli(f.At))
-	return f.Height > 0 && age <= playCapsTTL && age >= -time.Minute
+	return f.Height > 0 && age <= 24*time.Hour && age >= -time.Minute
 }
 
-func (b *Broker) startupVideoFailures(ctx context.Context, key deviceKey, prefix string) map[string]int {
+func (b *Broker) startupVideoFailuresForVersion(ctx context.Context, key deviceKey, prefix, version string) map[string]int {
+	b.mu.Lock()
+	entry := b.playCapsByDevice[key]
+	b.mu.Unlock()
 	var observations map[string]startupVideoFailure
 	if b.deps.DB == nil {
-		b.mu.Lock()
-		observations = b.playCapsByDevice[key].failedVideo
-		b.mu.Unlock()
+		observations = entry.failedVideo
 	} else {
 		ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 		defer cancel()
-		var data string
-		if err := b.deps.DB.QueryRowContext(ctx, `SELECT failed_video FROM sessions_play_caps WHERE viewer_id=? AND protocol=? AND device_id=?`,
-			key.viewer, string(key.protocol), key.device).Scan(&data); err != nil {
+		var data, identity, declaration string
+		if err := b.deps.DB.QueryRowContext(ctx, `SELECT failed_video,failure_caps,caps FROM sessions_play_caps WHERE viewer_id=? AND protocol=? AND device_id=?`,
+			key.viewer, string(key.protocol), key.device).Scan(&data, &identity, &declaration); err != nil {
 			return nil
+		}
+		if entry.failureIdentity != "" && entry.failureIdentity != identity {
+			return nil // A changed declaration is still being persisted.
+		}
+		if entry.failureIdentity == "" {
+			var stored storedPlayCaps
+			if json.Unmarshal([]byte(declaration), &stored) != nil {
+				return nil
+			}
+			entry.caps = stored.Caps
 		}
 		if json.Unmarshal([]byte(data), &observations) != nil {
 			return nil
 		}
+	}
+	if version != "" && entry.caps.Version != version {
+		return nil
 	}
 	now := b.deps.Now()
 	failed := make(map[string]int, len(observations))
@@ -192,8 +242,8 @@ func (b *Broker) rememberStartupVideoFailure(ctx context.Context, s *brokerSessi
 	now := b.deps.Now()
 	b.updateStartupVideoFailures(ctx, s, true, func(failed map[string]startupVideoFailure) bool {
 		maps.DeleteFunc(failed, func(_ string, f startupVideoFailure) bool { return !f.current(now) })
-		if previous := failed[name]; previous.Height > 0 && previous.Height < height {
-			return false // A higher failure is no evidence against the lower height.
+		if previous := failed[name]; previous.Height > 0 && previous.Height <= height {
+			return false // Keep the original expiry when this adds no new evidence.
 		}
 		if failed[name].Height == 0 && len(failed) >= 16 {
 			if prefix == "" {
@@ -230,10 +280,18 @@ func (b *Broker) updateStartupVideoFailures(ctx context.Context, s *brokerSessio
 		return
 	}
 	key := deviceKey{viewer: s.public.ViewerID, protocol: s.public.Protocol, device: s.public.Device.ID}
+	b.mu.Lock()
+	entry, exists := b.playCapsByDevice[key]
+	if entry.failureIdentity != "" && ((s.caps.Version != "" && entry.caps.Version != s.caps.Version) ||
+		(!entry.changed.IsZero() && !s.public.StartedAt.IsZero() && s.public.StartedAt.Before(entry.changed))) {
+		b.mu.Unlock()
+		return
+	}
 	if b.deps.DB == nil {
-		b.mu.Lock()
 		defer b.mu.Unlock()
-		entry, exists := b.playCapsByDevice[key]
+		if entry.failureIdentity == "" {
+			entry.caps.Version = s.caps.Version
+		}
 		if b.playCapsByDevice == nil {
 			b.playCapsByDevice = make(map[deviceKey]rememberedPlayCaps)
 		}
@@ -245,39 +303,54 @@ func (b *Broker) updateStartupVideoFailures(ctx context.Context, s *brokerSessio
 			entry.failedVideo = make(map[string]startupVideoFailure)
 		}
 		if update(entry.failedVideo) {
+			if entry.at.IsZero() {
+				entry.at = b.deps.Now()
+			}
 			b.playCapsByDevice[key] = entry
 		}
 		return
 	}
+	b.mu.Unlock()
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 	defer cancel()
-	if err := b.persistStartupVideoFailures(ctx, key, s.caps, create, update); err != nil {
+	caps := s.caps
+	if entry.failureIdentity != "" {
+		caps = entry.caps
+	}
+	if err := b.persistStartupVideoFailures(ctx, key, caps, entry.failureIdentity, create, update); err != nil {
 		b.playCapsLog().Warn("playback decoder observation could not be updated", "protocol", key.protocol, "err", err)
 	}
 }
 
-func (b *Broker) persistStartupVideoFailures(ctx context.Context, key deviceKey, caps core.ClientCaps, create bool, update func(map[string]startupVideoFailure) bool) error {
+func (b *Broker) persistStartupVideoFailures(ctx context.Context, key deviceKey, caps core.ClientCaps, identity string, create bool, update func(map[string]startupVideoFailure) bool) error {
 	if create {
 		data, err := json.Marshal(packPlayCaps(caps))
 		if err != nil || len(data) > maxStoredPlayCaps {
 			return err
 		}
-		_, err = b.deps.DB.ExecContext(ctx, `INSERT INTO sessions_play_caps(viewer_id,protocol,device_id,caps,updated_at)
-			VALUES(?,?,?,?,?) ON CONFLICT(viewer_id,protocol,device_id) DO NOTHING`, key.viewer, string(key.protocol), key.device, string(data), b.deps.Now().UnixMilli())
+		_, err = b.deps.DB.ExecContext(ctx, `INSERT INTO sessions_play_caps(viewer_id,protocol,device_id,caps,updated_at,failure_caps)
+			VALUES(?,?,?,?,?,?) ON CONFLICT(viewer_id,protocol,device_id) DO NOTHING`, key.viewer, string(key.protocol), key.device, string(data), b.deps.Now().UnixMilli(), startupCapsIdentity(caps))
 		if err != nil {
 			return err
 		}
 	}
 	// Compare and swap protects concurrent observations on different nodes.
 	for {
-		var previous string
-		err := b.deps.DB.QueryRowContext(ctx, `SELECT failed_video FROM sessions_play_caps WHERE viewer_id=? AND protocol=? AND device_id=?`,
-			key.viewer, string(key.protocol), key.device).Scan(&previous)
+		var previous, currentIdentity, declaration string
+		err := b.deps.DB.QueryRowContext(ctx, `SELECT failed_video,failure_caps,caps FROM sessions_play_caps WHERE viewer_id=? AND protocol=? AND device_id=?`,
+			key.viewer, string(key.protocol), key.device).Scan(&previous, &currentIdentity, &declaration)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
 		}
 		if err != nil {
 			return err
+		}
+		if identity != "" && identity != currentIdentity {
+			return nil
+		}
+		var stored storedPlayCaps
+		if caps.Version != "" && (json.Unmarshal([]byte(declaration), &stored) != nil || stored.Caps.Version != caps.Version) {
+			return nil
 		}
 		failed := make(map[string]startupVideoFailure)
 		if err := json.Unmarshal([]byte(previous), &failed); err != nil {
@@ -295,8 +368,8 @@ func (b *Broker) persistStartupVideoFailures(ctx context.Context, key deviceKey,
 		at := b.deps.Now().UnixMilli()
 		result, err := b.deps.DB.ExecContext(ctx, `UPDATE sessions_play_caps SET failed_video=?,
 			updated_at=CASE WHEN ?=1 AND updated_at<? THEN ? ELSE updated_at END
-			WHERE viewer_id=? AND protocol=? AND device_id=? AND failed_video=?`,
-			string(data), create, at, at, key.viewer, string(key.protocol), key.device, previous)
+			WHERE viewer_id=? AND protocol=? AND device_id=? AND failed_video=? AND failure_caps=?`,
+			string(data), create, at, at, key.viewer, string(key.protocol), key.device, previous, currentIdentity)
 		if err != nil {
 			return err
 		}

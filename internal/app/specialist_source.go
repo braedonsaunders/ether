@@ -72,6 +72,7 @@ func (a *App) buildSourceRole(ctx context.Context, cfg config.Config) error {
 	if err = a.buildSources(ctx, cfg); err != nil {
 		return err
 	}
+	cfg.Cache = a.runningCacheConfig()
 	a.resolver.SetBus(bus)
 	// This node adds and removes torrents on the shared debrid accounts, so it
 	// joins their add claims, removal checks and streaming leases.

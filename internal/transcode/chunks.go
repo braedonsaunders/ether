@@ -779,6 +779,7 @@ func (cr *chunkRun) resetFMP4Init(r *run) {
 	cr.vBad = false
 	if r != nil && (r.edits == nil || !r.edits.published) {
 		r.edits = nil
+		r.hevcInBand = hevcInBandTrack{}
 	}
 }
 

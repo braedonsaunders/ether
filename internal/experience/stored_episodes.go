@@ -205,7 +205,11 @@ func (s *Service) visibleEpisodes(ctx context.Context, v *core.User, batch []cor
 	var err error
 	scope, scoped := core.LibraryVisibilityScope(ctx)
 	local := scoped && len(scope.CatalogueSources) == 1 && core.IsLocalCatalogueSource(scope.CatalogueSources[0])
-	if !local && core.LocalResponse(ctx) && len(q.Filter.ReleasedFilters) > 0 && s.d.VisibilityRows != nil {
+	// The indexed page and its total already describe stored episodes.
+	// Resolving parents through Get can queue a season fill and change that
+	// set on the next request. Authorize against the stored parent facts.
+	storedParents := availabilityInSQL || core.LocalResponse(ctx) && len(q.Filter.ReleasedFilters) > 0
+	if !local && storedParents && s.d.VisibilityRows != nil {
 		parents, err = s.d.VisibilityRows(ctx, keys, core.VisibilityFacts)
 	} else {
 		parents, err = s.d.ParentTitles(ctx, keys)

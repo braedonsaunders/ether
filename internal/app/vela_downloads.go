@@ -27,13 +27,14 @@ func (a *App) velaPreparedDownloads(playback core.Playback) *velaPreparedDownloa
 		return nil
 	}
 	writable := a.mediaFiles.ProbeWritable()
+	sharedMedia := a.cache.Shared() && a.cache.NASDiskUsage() == nil
 	return &velaPreparedDownloadDeps{
 		Pool: a.mediaFiles, PoolReady: func() bool {
 			c := a.cfg.Read()
 			return writable && c.OperatorPolicy().Allows(operatorpolicy.PersistentCache) && c.EffectiveCache().Mode != "off" &&
-				a.cache.CheckVolume() == nil && a.mediaFiles.Writable()
+				a.cache.HasDiskBackend() && (!sharedMedia || a.cache.CheckVolume() == nil) && a.mediaFiles.Writable()
 		},
-		Node: a.cacheNodeID(), PoolID: a.cache.MediaPoolID(), SharedPool: a.cache.Shared(),
+		Node: a.cacheNodeID(), PoolID: a.cache.MediaPoolID(), SharedPool: sharedMedia,
 		Encoder: remuxer, WithSource: (sessions.DownloadJob{Playback: playback}).WithExactSource, KindSource: a.kindSourceFunc(),
 		Viewer: func(ctx context.Context, id int64) (*core.Viewer, error) {
 			return (surfaceIdentity{users: a.users}).ActiveUser(ctx, id)

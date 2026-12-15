@@ -269,7 +269,7 @@ func NewImages(o ImagesOptions) *Images {
 	im.revalCond = sync.NewCond(&im.mu)
 	if o.Database != nil && o.PackDir != "" {
 		v := &packStore{db: o.Database, dir: o.PackDir, node: o.Node, log: o.Logger, diskUsage: o.DiskUsage,
-			files: make(map[string]*os.File), wake: make(chan struct{}, 1), touches: make(chan string, 2048), initialized: make(chan struct{}), syncPack: o.syncPack,
+			files: make(map[string]*os.File), wake: make(chan struct{}, 1), touches: make(chan string, 2048), keeps: make(chan string, 2048), initialized: make(chan struct{}), syncPack: o.syncPack,
 			queue: packQueue{wake: make(chan struct{}, 1), pending: make(map[string]*packWrite)}}
 		if o.LockedBudget != nil {
 			v.locked = true

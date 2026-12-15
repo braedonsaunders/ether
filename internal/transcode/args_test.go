@@ -38,6 +38,19 @@ func baseSpec(info core.MediaInfo, d core.Decision) runSpec {
 	}
 }
 
+func TestAdaptiveH264UsesUnconstrainedHighDeclaration(t *testing.T) {
+	info := mustParse(t, "mkv_hevc_hdr10.json")
+	d := core.Decision{Kind: core.DecisionTranscode, Container: ContainerFMP4, VideoCodec: "h264",
+		MaxHeight: 720, H264Level: 31, ToneMap: true}
+	s := baseSpec(info, d)
+	s.AdaptiveHLS = true
+	s.Features.bsfs = map[string]bool{"h264_metadata": true}
+	mustContain(t, buildArgs(s), "-bsf:v h264_metadata=zero_new_constraint_set_flags=1")
+	if got := HLSVariantAttributes(info, d); !strings.Contains(got, `CODECS="avc1.64001f`) {
+		t.Fatalf("unexpected High declaration: %s", got)
+	}
+}
+
 func TestVBVReservoirArgs(t *testing.T) {
 	info := mustParse(t, "mkv_truehd_atmos.json")
 	d := Decide(info, appleTV, allow(), Policy{})

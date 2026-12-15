@@ -32,6 +32,8 @@ func (i *instance) dashboardRoutes() error {
 		h            http.HandlerFunc
 	}{
 		{"GET", "/web/ConfigurationPages", i.configurationPages},
+		{"GET", "/System/Configuration", i.serverConfiguration},
+		{"GET", "/System/Configuration/public", i.serverConfiguration},
 		{"GET", "/System/ActivityLog/Entries", i.activityLogEntries},
 		{"GET", "/ScheduledTasks", i.scheduledTasks},
 		{"GET", "/Items/Counts", i.itemCounts},

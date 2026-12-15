@@ -2,6 +2,7 @@ package plex
 
 import (
 	"context"
+	"reflect"
 	"sync"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
@@ -208,64 +209,63 @@ func (s *Server) openableTitles(ctx context.Context, u *frontend.User, ts []fron
 }
 
 func (s *Server) openableTitlesWith(ctx context.Context, vis frontend.Visibility, u *frontend.User, ts []frontend.Title, pinned bool) []frontend.Title {
+	ctx, titles, finish := s.prepareOpenableTitles(ctx, vis, u, ts)
+	if !pinned && len(titles) > 0 {
+		titles = vis.Available(ctx, u, titles)
+	}
+	return finish(titles)
+}
+
+// prepareOpenableTitles keeps the page's policy and ordering around an
+// availability check that can be shared by several pages.
+func (s *Server) prepareOpenableTitles(ctx context.Context, vis frontend.Visibility, u *frontend.User, ts []frontend.Title) (context.Context, []frontend.Title, func([]frontend.Title) []frontend.Title) {
 	_, local := localLibraryScope(ctx)
 	ctx = s.withRatingBatch(ctx, u, ts)
 	// Plugin and personal items are authorized by the Experience when projected;
 	// the catalogue openability and built-in visibility checks do not know them,
 	// so keep them without those filters (spec §6.4).
 	orig := ts
-	var kind, catalog []frontend.Title
+	var hasKind bool
+	var catalog []frontend.Title
 	for i := range ts {
 		if s.isExpKindKey(ts[i].Key) {
-			kind = append(kind, ts[i])
+			hasKind = true
 		} else {
 			catalog = append(catalog, ts[i])
 		}
 	}
-	if len(kind) > 0 && len(catalog) == 0 {
-		out := kind[:0]
-		for i := range kind {
-			if s.canSeePluginTitle(ctx, u, &kind[i]) {
-				out = append(out, kind[i])
-			}
-		}
-		return out
-	}
-	ts = catalog
 	// visibleTitlesWithCtx also applies the Plex metadata rating, in one batch.
-	ts = s.visibleTitlesWithCtx(ctx, vis, u, ts)
-	ctx = s.withSeriesRows(ctx, u, ts)
-	if !pinned {
-		ts = vis.Available(ctx, u, ts)
+	if len(catalog) > 0 {
+		catalog = s.visibleTitlesWithCtx(ctx, vis, u, catalog)
+		ctx = s.withSeriesRows(ctx, u, catalog)
 	}
-	if len(kind) == 0 {
-		out := make([]frontend.Title, 0, len(ts))
-		for _, t := range ts {
+	return ctx, catalog, func(available []frontend.Title) []frontend.Title {
+		playable := make([]frontend.Title, 0, len(available))
+		for _, t := range available {
 			_, admitted := shelfMember(ctx, t.Key)
 			if (local || admitted || s.admittedTitle(&t)) && vis.Playable(ctx, u, &t) {
-				out = append(out, t)
+				playable = append(playable, t)
+			}
+		}
+		if !hasKind {
+			return playable
+		}
+		catOK := make(map[frontend.RatingKey]bool, len(playable))
+		for _, t := range playable {
+			catOK[t.Key] = true
+		}
+		out := make([]frontend.Title, 0, len(orig))
+		for i := range orig {
+			if s.isExpKindKey(orig[i].Key) {
+				if s.canSeePluginTitle(ctx, u, &orig[i]) {
+					out = append(out, orig[i])
+				}
+			} else if catOK[orig[i].Key] {
+				out = append(out, orig[i])
 			}
 		}
 		return out
 	}
-	catOK := make(map[frontend.RatingKey]bool, len(ts))
-	for _, t := range ts {
-		_, admitted := shelfMember(ctx, t.Key)
-		if (local || admitted || s.admittedTitle(&t)) && vis.Playable(ctx, u, &t) {
-			catOK[t.Key] = true
-		}
-	}
-	out := make([]frontend.Title, 0, len(orig))
-	for i := range orig {
-		if s.isExpKindKey(orig[i].Key) {
-			if s.canSeePluginTitle(ctx, u, &orig[i]) {
-				out = append(out, orig[i])
-			}
-		} else if catOK[orig[i].Key] {
-			out = append(out, orig[i])
-		}
-	}
-	return out
 }
 
 func (s *Server) visibleTitle(ctx context.Context, u *frontend.User, t *frontend.Title) bool {
@@ -285,6 +285,69 @@ func (s *Server) visibleTitleWith(ctx context.Context, vis frontend.Visibility, 
 		return vis.TitleAllowedContext(ctx, u, t) && s.plexMetaRatingAllowed(ctx, u, t)
 	}
 	return vis.Visible(ctx, u, t) && s.plexMetaRatingAllowed(ctx, u, t)
+}
+
+// visibleCreditTitles checks the same policy as visibleTitleWith and groups
+// availability reads by library scope. The search supplies one row per key.
+func (s *Server) visibleCreditTitles(ctx context.Context, vis frontend.Visibility, u *frontend.User, titles []frontend.Title) map[frontend.RatingKey]bool {
+	type scopedCredits struct {
+		ctx    context.Context
+		scope  frontend.Filter
+		scoped bool
+		titles []frontend.Title
+	}
+	var groups []scopedCredits
+	visible := make(map[frontend.RatingKey]bool, len(titles))
+	_, local := localLibraryScope(ctx)
+	ctx = frontend.WithCatalogViewer(ctx, u)
+	rowVis := vis
+	if vis.TitleScope != nil {
+		rowVis.TitleScope, rowVis.SectionFor = nil, nil
+	}
+	if vis.TitleScope != nil && u != nil && !u.IsOwner && len(u.AllowedLibraries) > 0 {
+		s.playbackSections(ctx, u, titles)
+	}
+	for i := range titles {
+		title := &titles[i]
+		if !local && !s.admittedTitle(title) {
+			continue
+		}
+		if _, pinned := shelfMember(ctx, title.Key); pinned {
+			if vis.TitleAllowedContext(ctx, u, title) && s.plexMetaRatingAllowed(ctx, u, title) {
+				visible[title.Key] = true
+			}
+			continue
+		}
+		rowCtx := ctx
+		if vis.TitleScope != nil {
+			var ok bool
+			rowCtx, ok = vis.TitleScope(ctx, u, title)
+			if !ok {
+				continue
+			}
+		}
+		if !rowVis.Playable(rowCtx, u, title) || !s.plexMetaRatingAllowed(ctx, u, title) {
+			continue
+		}
+		scope, scoped := frontend.LibraryVisibilityScope(rowCtx)
+		// Plex's TitleScope only overrides the library visibility scope.
+		j := 0
+		for ; j < len(groups); j++ {
+			if groups[j].scoped == scoped && (!scoped || reflect.DeepEqual(groups[j].scope, scope)) {
+				break
+			}
+		}
+		if j == len(groups) {
+			groups = append(groups, scopedCredits{ctx: rowCtx, scope: scope, scoped: scoped})
+		}
+		groups[j].titles = append(groups[j].titles, *title)
+	}
+	for _, group := range groups {
+		for _, title := range vis.Available(group.ctx, u, group.titles) {
+			visible[title.Key] = true
+		}
+	}
+	return visible
 }
 
 func (s *Server) futurePlaybackTitle(t *frontend.Title) bool {

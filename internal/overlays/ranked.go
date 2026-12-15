@@ -28,15 +28,14 @@ var rankDisplayFont []byte
 type rankedLayout uint8
 
 const (
-	rankedPortrait rankedLayout = iota
+	rankedInsetPoster rankedLayout = iota
 	rankedWide
-	rankedInsetPoster
 )
 
 // Ranked shares the existing bounded, coalescing durable overlay cache. It is
 // invoked only on an authorized image request, never during row construction.
 func (s *Service) Ranked(ctx context.Context, source []byte, rank int, wide bool, widths ...int) ([]byte, string, error) {
-	layout := rankedPortrait
+	layout := rankedInsetPoster
 	if wide {
 		layout = rankedWide
 	}
@@ -91,9 +90,9 @@ func (s *Service) ranked(ctx context.Context, source []byte, rank int, layout ra
 	hash := sha256.New()
 	_, _ = hash.Write(source)
 	if layout == rankedInsetPoster {
-		_, _ = fmt.Fprintf(hash, "ranked-inset-v1:anton:%d:%d:jpeg88", rank, width)
+		_, _ = fmt.Fprintf(hash, "ranked-inset-v2:anton:%d:%d:jpeg88", rank, width)
 	} else {
-		_, _ = fmt.Fprintf(hash, "ranked-v5:anton:%d:%t:%d:jpeg88", rank, wide, width)
+		_, _ = fmt.Fprintf(hash, "ranked-v6:anton:%d:%t:%d:jpeg88", rank, wide, width)
 	}
 	data, err := s.generated.get(ctx, hex.EncodeToString(hash.Sum(nil)), render)
 	return data, "image/jpeg", err
@@ -112,14 +111,14 @@ func rankedComposite(poster image.Image, rank int, layout rankedLayout, w int) *
 	dst := image.NewRGBA(image.Rect(0, 0, w, h))
 	if layout == rankedInsetPoster {
 		scaleRankedCover(dst, poster)
-		// Leave room for rounded corners, a modest center crop and the upper
-		// right badge. Paint over the poster so both digits stay visible.
-		rankedNumber(dst, rank, area(36, 468, 208, 620))
+		paintRankedCornerScrim(dst)
+		// Left-aligned inside the bottom-left safe area with room for rounded
+		// corners and double-digit 10 without clipping.
+		rankedInsetNumber(dst, rank, area(28, 464, 232, 690))
 		return dst
 	}
 	draw.Draw(dst, dst.Bounds(), image.NewUniform(color.RGBA{14, 15, 19, 255}), image.Point{}, draw.Src)
-	var rect image.Rectangle
-	if wide && poster.Bounds().Dx() > poster.Bounds().Dy() {
+	if poster.Bounds().Dx() > poster.Bounds().Dy() {
 		// Fill the card from the backdrop and keep a dark rank area legible.
 		scaleRankedCover(dst, poster)
 		for x := 0; x < w; x++ {
@@ -128,32 +127,9 @@ func rankedComposite(poster image.Image, rank int, layout rankedLayout, w int) *
 		}
 		rankedNumber(dst, rank, area(20, 20, 330, 520))
 		return dst
-	} else if wide {
-		rect = area(600, 0, 960, 540)
-	} else {
-		rect = area(180, 270, 500, 750)
-		// Downsample before enlargement for a bounded soft background. Darkening
-		// and a radial vignette preserve contrast without an empty top band.
-		soft := image.NewRGBA(image.Rect(0, 0, 20, 30))
-		xdraw.BiLinear.Scale(soft, soft.Bounds(), poster, poster.Bounds(), draw.Src, nil)
-		xdraw.CatmullRom.Scale(dst, dst.Bounds(), soft, soft.Bounds(), draw.Src, nil)
-		for y := 0; y < h; y++ {
-			for x := 0; x < w; x++ {
-				c := dst.RGBAAt(x, y)
-				distance := math.Min(1, math.Hypot(float64(x-w/2)/float64(w/2), float64(y-h/2)/float64(h/2)))
-				shade := 0.38 - 0.19*distance
-				c.R = uint8(float64(c.R) * shade)
-				c.G = uint8(float64(c.G) * shade)
-				c.B = uint8(float64(c.B) * shade)
-				dst.SetRGBA(x, y, c)
-			}
-		}
 	}
-	if wide {
-		rankedNumber(dst, rank, area(20, 20, 650, 540))
-	} else {
-		rankedNumber(dst, rank, area(8, 270, 210, 750))
-	}
+	rect := area(600, 0, 960, 540)
+	rankedNumber(dst, rank, area(20, 20, 650, 540))
 	// Soft shadow belongs behind the poster, not on its title treatment.
 	shadow := scale(24)
 	for x := max(0, rect.Min.X-shadow); x < rect.Min.X; x++ {
@@ -162,6 +138,106 @@ func rankedComposite(poster image.Image, rank int, layout rankedLayout, w int) *
 	}
 	xdraw.CatmullRom.Scale(dst, rect, poster, poster.Bounds(), draw.Over, nil)
 	return dst
+}
+
+// paintRankedCornerScrim paints a smooth quadratic bottom-left radial dark
+// contrast scrim so white rank numerals stay crisp on bright posters while
+// leaving the top, center, and right regions completely untouched.
+func paintRankedCornerScrim(dst *image.RGBA) {
+	w, h := dst.Bounds().Dx(), dst.Bounds().Dy()
+	if w <= 0 || h <= 0 {
+		return
+	}
+	const scrimR, scrimG, scrimB = 8, 11, 18
+	cx := 0.14 * float64(w)
+	cy := 0.92 * float64(h)
+	rx := 0.46 * float64(w)
+	ry := 0.42 * float64(h)
+	startY := max(0, int(math.Floor(cy-ry)))
+	endX := min(w, int(math.Ceil(cx+rx)))
+	for y := startY; y < h; y++ {
+		dy := 0.0
+		if fy := float64(y); fy < cy {
+			dy = (cy - fy) / ry
+		}
+		rowOff := (y - dst.Rect.Min.Y) * dst.Stride
+		for x := 0; x < endX; x++ {
+			dx := 0.0
+			if fx := float64(x); fx > cx {
+				dx = (fx - cx) / rx
+			}
+			dist := math.Hypot(dx, dy)
+			if dist >= 1 {
+				continue
+			}
+			t := 1 - dist
+			a := int(math.Round(220 * t * t))
+			if a <= 0 {
+				continue
+			}
+			inv := 255 - a
+			off := rowOff + (x-dst.Rect.Min.X)*4
+			dst.Pix[off] = uint8((scrimR*a + int(dst.Pix[off])*inv + 127) / 255)
+			dst.Pix[off+1] = uint8((scrimG*a + int(dst.Pix[off+1])*inv + 127) / 255)
+			dst.Pix[off+2] = uint8((scrimB*a + int(dst.Pix[off+2])*inv + 127) / 255)
+			dst.Pix[off+3] = 255
+		}
+	}
+}
+
+// rankedInsetNumber paints a left-aligned, bold solid-white numeral with a
+// crisp dark outer stroke and soft bottom-right drop shadow inside area.
+func rankedInsetNumber(dst *image.RGBA, rank int, area image.Rectangle) {
+	parsed, err := opentype.Parse(rankDisplayFont)
+	if err != nil {
+		return
+	}
+	text := strconv.Itoa(rank)
+	radius := max(3, dst.Bounds().Dx()/110)
+	shadowX := max(2, dst.Bounds().Dx()/100)
+	shadowY := max(3, dst.Bounds().Dx()/80)
+	availW := max(1, area.Dx()-(2*radius+shadowX))
+	availH := max(1, area.Dy()-(2*radius+shadowY))
+
+	size := float64(area.Dy()) * 1.4
+	var face font.Face
+	var bounds fixed.Rectangle26_6
+	for {
+		face, err = opentype.NewFace(parsed, &opentype.FaceOptions{Size: size, DPI: 72, Hinting: font.HintingFull})
+		if err != nil {
+			return
+		}
+		bounds, _ = font.BoundString(face, text)
+		if ((bounds.Max.Y-bounds.Min.Y).Ceil() <= availH && (bounds.Max.X-bounds.Min.X).Ceil() <= availW) || size <= 8 {
+			break
+		}
+		_ = face.Close()
+		size *= .97
+	}
+	defer face.Close()
+
+	x := area.Min.X + radius - bounds.Min.X.Floor()
+	y := area.Max.Y - radius - shadowY - bounds.Max.Y.Ceil()
+	mask := image.NewAlpha(dst.Bounds())
+	d := font.Drawer{Dst: mask, Face: face, Src: image.White}
+	for dy := -radius; dy <= radius; dy++ {
+		for dx := -radius; dx <= radius; dx++ {
+			if dx*dx+dy*dy <= radius*radius {
+				d.Dot = fixed.P(x+dx, y+dy)
+				d.DrawString(text)
+			}
+		}
+	}
+	// Soft bottom-right drop shadow behind the stroke.
+	draw.DrawMask(dst, dst.Bounds(), image.NewUniform(color.NRGBA{R: 4, G: 6, B: 10, A: 115}), image.Point{}, mask, image.Pt(-shadowX, -shadowY), draw.Over)
+	// Crisp dark outer stroke for strong edge separation on any poster.
+	draw.DrawMask(dst, dst.Bounds(), image.NewUniform(color.NRGBA{R: 10, G: 12, B: 18, A: 230}), image.Point{}, mask, image.Point{}, draw.Over)
+	// Solid high-contrast white fill.
+	inner := image.NewAlpha(dst.Bounds())
+	d.Dst = inner
+	d.Dot = fixed.P(x, y)
+	d.DrawString(text)
+	draw.DrawMask(dst, dst.Bounds(), image.NewUniform(color.RGBA{R: 255, G: 255, B: 255, A: 255}), image.Point{}, inner, image.Point{}, draw.Over)
 }
 
 func scaleRankedCover(dst *image.RGBA, source image.Image) {

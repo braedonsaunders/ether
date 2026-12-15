@@ -281,6 +281,7 @@ func (p *torrin) Acquire(ctx context.Context, req AcquireRequest) (*Acquired, er
 	var err error
 	if req.TorrentID == "" {
 		job, added, err = p.submit(ctx, req)
+		keepAddRejected(ctx, err)
 		if err == nil && job.ready() && len(job.Streams) == 0 {
 			// An upload can return a completed existing job without signing it.
 			job, err = p.job(ctx, job.ID)

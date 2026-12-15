@@ -335,6 +335,32 @@ func tightenRating(current, extra string) string {
 	return current
 }
 
+// visibleBrowseTitles joins library membership and availability once per
+// catalogue chunk, before the caller expands series or applies pagination.
+func (s *Service) visibleBrowseTitles(ctx context.Context, v *core.User, vis Visibility, titles []core.Title) []core.Title {
+	sections := s.sectionOrFilterAllowedBatch(ctx, v, titles, s.d.Visibility.SectionFor)
+	allowed := make([]core.Title, 0, len(titles))
+	for _, title := range titles {
+		if sections[title.Key] && vis.Playable(ctx, v, &title) {
+			allowed = append(allowed, title)
+		}
+	}
+	if len(allowed) == 0 {
+		return allowed
+	}
+	available := make(map[core.RatingKey]bool, len(allowed))
+	for _, title := range vis.Available(ctx, v, allowed) {
+		available[title.Key] = true
+	}
+	visible := allowed[:0]
+	for _, title := range allowed {
+		if available[title.Key] {
+			visible = append(visible, title)
+		}
+	}
+	return visible
+}
+
 func (s *Service) indexedPageHolds(ctx context.Context, v *core.User, items []core.Title, q frontend.ItemQuery, availabilityInSQL bool) bool {
 	if len(items) == 0 {
 		return true
@@ -342,8 +368,8 @@ func (s *Service) indexedPageHolds(ctx context.Context, v *core.User, items []co
 	if !s.pageStateHolds(ctx, v, items, q) {
 		return false
 	}
-	// The played and favorite checks ran for the whole page above.
-	q.Watched, q.Favorite = nil, nil
+	// The viewer's state was checked for the whole page above.
+	q.Watched, q.Favorite, q.Resumable = nil, nil, false
 	vis := withoutSectionCheck(s.d.Visibility)
 	kept := items
 	if !availabilityInSQL {
@@ -366,8 +392,16 @@ func (s *Service) indexedPageHolds(ctx context.Context, v *core.User, items []co
 	return true
 }
 
-// pageStateHolds checks a page's played and favorite filters in one read
-// each (the watch state includes writes not yet stored, so a page the SQL
+func (s *Service) browseWatchStates(ctx context.Context, v *core.User, titles []core.Title) (map[core.RatingKey]core.WatchStatus, error) {
+	keys := make([]core.RatingKey, len(titles))
+	for i := range titles {
+		keys[i] = titles[i].Key
+	}
+	return s.d.State.GetMany(ctx, v.ID, keys)
+}
+
+// pageStateHolds checks the played, resumable and favorite filters in one
+// read each (the watch state includes writes not yet stored, so a page the SQL
 // predicate admitted can still fail and fall back to the scan).
 func (s *Service) pageStateHolds(ctx context.Context, v *core.User, items []core.Title, q frontend.ItemQuery) bool {
 	if q.Watched != nil {
@@ -377,6 +411,17 @@ func (s *Service) pageStateHolds(ctx context.Context, v *core.User, items []core
 		}
 		for _, item := range items {
 			if watched[item.Key] != *q.Watched {
+				return false
+			}
+		}
+	}
+	if q.Resumable {
+		states, err := s.browseWatchStates(ctx, v, items)
+		if err != nil {
+			return false
+		}
+		for _, item := range items {
+			if states[item.Key].ViewOffset <= 0 {
 				return false
 			}
 		}

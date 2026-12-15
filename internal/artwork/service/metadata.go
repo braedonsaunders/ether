@@ -46,6 +46,7 @@ type MetadataQueue struct {
 	active         func(context.Context, int64) (*core.User, error)
 	read           func(context.Context, frontend.ArtworkRequest, frontend.Image, frontend.ArtworkTransform) ([]byte, string, error)
 	jobs           chan artworkMetadataJob
+	visibility     *Source // optional availability prewarm, guarded by mu
 	mu             sync.Mutex
 	cache          map[string]artworkMetadata
 	pending        map[string]*artworkMetadataCompletion
@@ -379,9 +380,12 @@ type artworkMetadataCompletion struct {
 func NewMetadataQueue(ctx context.Context, db *sql.DB, active func(context.Context, int64) (*core.User, error), read func(context.Context, frontend.ArtworkRequest, frontend.Image, frontend.ArtworkTransform) ([]byte, string, error)) *MetadataQueue {
 	q := &MetadataQueue{ctx: ctx, db: db, active: active, read: read, jobs: make(chan artworkMetadataJob, 128), cache: map[string]artworkMetadata{}, pending: map[string]*artworkMetadataCompletion{}, retry: map[string]time.Time{}, touches: make(chan string, 2048),
 		memory: lru.New(lru.Options[string, artworkMetadata]{MaxEntries: memoryMetadataEntries})}
+	ready := make(chan artworkMetadataJob)
+	q.workers.Add(1)
+	go q.prepareJobs(ready)
 	for i := 0; i < 2; i++ {
 		q.workers.Add(1)
-		go q.run()
+		go q.run(ready)
 	}
 	q.workers.Add(1)
 	go q.runTouches()
@@ -588,13 +592,13 @@ func synchronousArtworkWait(ctx context.Context) (time.Duration, bool) {
 	return remaining, true
 }
 
-func (q *MetadataQueue) run() {
+func (q *MetadataQueue) run(ready <-chan artworkMetadataJob) {
 	defer q.workers.Done()
 	for {
 		select {
 		case <-q.ctx.Done():
 			return
-		case job := <-q.jobs:
+		case job := <-ready:
 			ctx, cancel := context.WithTimeout(q.ctx, 30*time.Second)
 			var metadata artworkMetadata
 			var err, loadErr error

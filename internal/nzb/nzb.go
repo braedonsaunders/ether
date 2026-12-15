@@ -26,6 +26,9 @@ import (
 // ErrInvalid is returned for documents that are not usable NZBs.
 var ErrInvalid = errors.New("nzb: invalid document")
 
+// ErrTooManyMissingPieces identifies a posting whose part table is too sparse.
+var ErrTooManyMissingPieces = errors.New("The download has too many missing pieces")
+
 // maxDocumentSize bounds what Parse will read (NZBs for 100 GB posts are
 // tens of megabytes; anything far larger is not an NZB).
 const maxDocumentSize = 256 << 20
@@ -46,6 +49,8 @@ type NZB struct {
 	Meta map[string][]string
 	// Files in document order. Files without any valid segment are dropped.
 	Files []*File
+	// SparseFiles records names rejected by the part-table density guard.
+	SparseFiles []string `json:"-"`
 }
 
 // File is one posted file.
@@ -70,6 +75,8 @@ type File struct {
 	Obfuscated bool
 	// Info classifies Name.
 	Info FileInfo
+	// RepairOnly marks a recovery volume retained as auxiliary data in a selection.
+	RepairOnly bool
 	// SubjectIndex / SubjectCount are the "[03/50]" file counter in the
 	// subject, 0 when absent. Useful to order obfuscated volumes.
 	SubjectIndex int
@@ -243,11 +250,12 @@ type xmlMeta struct {
 }
 
 type xmlFile struct {
-	Poster   string       `xml:"poster,attr"`
-	Date     string       `xml:"date,attr"`
-	Subject  string       `xml:"subject,attr"`
-	Groups   []string     `xml:"groups>group"`
-	Segments []xmlSegment `xml:"segments>segment"`
+	Poster     string       `xml:"poster,attr"`
+	Date       string       `xml:"date,attr"`
+	Subject    string       `xml:"subject,attr"`
+	RepairOnly string       `xml:"ether-repair-only,attr"`
+	Groups     []string     `xml:"groups>group"`
+	Segments   []xmlSegment `xml:"segments>segment"`
 }
 
 type xmlSegment struct {
@@ -294,11 +302,16 @@ func ParseReader(r io.Reader) (*NZB, error) {
 		out.Meta[t] = append(out.Meta[t], strings.TrimSpace(m.Value))
 	}
 	for _, xf := range doc.Files {
-		if f, corrected := buildFile(xf); f != nil {
-			out.Files = append(out.Files, f)
-			if corrected {
-				out.Meta[MetaCorrectedSegmentNumbers] = []string{"1"}
-			}
+		f, corrected, sparse := buildFile(xf)
+		if sparse {
+			out.SparseFiles = append(out.SparseFiles, NameFromSubject(xf.Subject))
+		}
+		if f == nil {
+			continue
+		}
+		out.Files = append(out.Files, f)
+		if corrected {
+			out.Meta[MetaCorrectedSegmentNumbers] = []string{"1"}
 		}
 	}
 	out.NormalizeSubjectCounts()
@@ -307,6 +320,7 @@ func ParseReader(r io.Reader) (*NZB, error) {
 		// Reject a subject claiming far more parts than the file lists, before any consumer
 		// sizes a per-part table from it (checked once the counts above are settled).
 		if f.ExpectedSegments > len(f.Segments)*2+10 {
+			out.SparseFiles = append(out.SparseFiles, f.Name)
 			continue
 		}
 		f.Index = len(kept)
@@ -315,6 +329,9 @@ func ParseReader(r io.Reader) (*NZB, error) {
 	clear(out.Files[len(kept):])
 	out.Files = kept
 	if len(out.Files) == 0 {
+		if len(out.SparseFiles) > 0 {
+			return nil, fmt.Errorf("%w: %w", ErrTooManyMissingPieces, ErrInvalid)
+		}
 		return nil, fmt.Errorf("%w: no files with segments", ErrInvalid)
 	}
 	if raw := out.MetaValue(MetaSubjectNames); raw != "" {
@@ -333,7 +350,7 @@ func ParseReader(r io.Reader) (*NZB, error) {
 	return out, nil
 }
 
-func buildFile(xf xmlFile) (*File, bool) {
+func buildFile(xf xmlFile) (file *File, correctedNumbers, sparse bool) {
 	f := &File{
 		Poster:  strings.TrimSpace(xf.Poster),
 		Subject: strings.TrimSpace(xf.Subject),
@@ -419,7 +436,7 @@ func buildFile(xf xmlFile) (*File, bool) {
 		fillOmitted(-1, 0)
 	}
 	if len(segs) == 0 {
-		return nil, false
+		return nil, false, false
 	}
 	sort.SliceStable(segs, func(i, j int) bool { return segs[i].Number < segs[j].Number })
 	// A few posters number from 0; shift so parts are 1-based like yEnc.
@@ -445,7 +462,7 @@ func buildFile(xf xmlFile) (*File, bool) {
 	// A small allowance preserves ordinary incomplete posts without permitting
 	// a single listed article to claim a million missing parts.
 	if len(dedup) == 0 || dedup[len(dedup)-1].Number > len(dedup)*2+10 {
-		return nil, false
+		return nil, false, true
 	}
 	f.Segments = dedup
 
@@ -454,8 +471,9 @@ func buildFile(xf xmlFile) (*File, bool) {
 	f.SubjectIndex, f.SubjectCount = subjectFileCounter(f.Subject)
 	f.ExpectedSegments = subjectSegmentCount(f.Subject)
 	f.Info = Classify(f.Name)
+	f.RepairOnly = xf.RepairOnly == "1" && f.Info.Kind == KindPar2 && IsPar2Volume(f.Name)
 	f.Obfuscated = IsObfuscated(f.Name)
-	return f, corrected
+	return f, corrected, false
 }
 
 // MetaCorrectedSegmentNumbers separates cache slots from the old mixed-base

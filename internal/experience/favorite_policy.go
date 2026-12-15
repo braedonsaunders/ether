@@ -197,25 +197,37 @@ func favoriteAllowedTitleKeys(ctx context.Context, viewer *core.User, keys []cor
 		}
 		return &show, nil
 	}
-	allowed := make(map[core.RatingKey]bool, len(titles))
-	if visibility.TitleScope != nil {
-		for _, key := range keys {
-			if title, ok := titles[key]; ok && visibility.Visible(ctx, viewer, &title) {
-				allowed[key] = true
-			}
-		}
-		return allowed, nil
-	}
-	// Without a per-title scope every title shares ctx, so discovery evidence
-	// is judged in one batch instead of one gate query per title.
-	candidates := make([]core.Title, 0, len(keys))
+	candidates := make([]core.Title, 0, len(titles))
 	for _, key := range keys {
-		if title, ok := titles[key]; ok && visibility.Playable(ctx, viewer, &title) {
+		if title, ok := titles[key]; ok {
 			candidates = append(candidates, title)
 		}
 	}
-	for _, title := range visibility.Available(ctx, viewer, candidates) {
-		allowed[title.Key] = true
+	return FavoriteVisibleTitleKeys(ctx, viewer, candidates, visibility), nil
+}
+
+// FavoriteVisibleTitleKeys checks playback policy and batches discovery
+// evidence for titles sharing the same scope.
+func FavoriteVisibleTitleKeys(ctx context.Context, viewer *core.User, titles []core.Title, visibility Visibility) map[core.RatingKey]bool {
+	allowed := make(map[core.RatingKey]bool, len(titles))
+	if visibility.TitleScope != nil {
+		for i := range titles {
+			if visibility.Visible(ctx, viewer, &titles[i]) {
+				allowed[titles[i].Key] = true
+			}
+		}
+		return allowed
 	}
-	return allowed, nil
+	candidates := make([]core.Title, 0, len(titles))
+	for i := range titles {
+		if visibility.Playable(ctx, viewer, &titles[i]) {
+			candidates = append(candidates, titles[i])
+		}
+	}
+	if len(candidates) > 0 {
+		for _, title := range visibility.Available(ctx, viewer, candidates) {
+			allowed[title.Key] = true
+		}
+	}
+	return allowed
 }

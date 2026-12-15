@@ -140,7 +140,7 @@ func (i *instance) serveAliasVideoHLS(w http.ResponseWriter, r *http.Request, it
 		resource = "base/index.m3u8"
 	}
 	query := url.Values{}
-	for _, name := range []string{"MaxWidth", "MaxHeight", "Width", "Height"} {
+	for _, name := range []string{"MaxWidth", "MaxHeight", "Width", "Height", "MaxStreamingBitrate", "VideoBitrate", "Static", "AllowVideoStreamCopy", "EnableAutoStreamCopy"} {
 		if value := singleHLSParam(r.URL.Query(), name); value != "" {
 			query.Set(name, value)
 		}

@@ -182,6 +182,26 @@ func thumbsUp(s frontend.WatchStatus) bool {
 
 type homeTitlesKey struct{}
 type showNamesKey struct{}
+type wideCardArtworkKey struct{}
+
+func withWideCardArtwork(r *http.Request, on bool) *http.Request {
+	if r == nil {
+		return nil
+	}
+	return r.WithContext(context.WithValue(r.Context(), wideCardArtworkKey{}, on))
+}
+
+func isWideCardArtwork(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	on, _ := r.Context().Value(wideCardArtworkKey{}).(bool)
+	return on
+}
+
+func isWideCardRow(row frontend.Row) bool {
+	return row.Layout.Present.Layout == frontend.RowStyleWide && !row.Layout.Present.CleanBackdrop && !row.RankedTop10
+}
 
 func (i *instance) titles(r *http.Request, v *frontend.Viewer, token string, ts []frontend.Title) ([]object, error) {
 	if len(ts) == 0 {
@@ -245,9 +265,10 @@ func (i *instance) titleArtworkForShows(r *http.Request, v *frontend.Viewer, tok
 		}
 	}
 
+	wideCard := isWideCardArtwork(r)
 	byKey := make(map[frontend.RatingKey][]frontend.GrantedImage, len(page))
 	if signer, ok := i.host.ImageGrants.(frontend.ImagePageSigner); ok {
-		images, err := signer.SignPage(r.Context(), frontend.ImagePageRequest{Credential: token, Device: requestDevice(r), Titles: page, Kinds: kinds})
+		images, err := signer.SignPage(r.Context(), frontend.ImagePageRequest{WideCard: wideCard, Credential: token, Device: requestDevice(r), Titles: page, Kinds: kinds})
 		if err != nil {
 			return nil, err
 		}
@@ -269,6 +290,9 @@ func (i *instance) titleArtworkForShows(r *http.Request, v *frontend.Viewer, tok
 				if im.Path == "" || !wanted[im.Kind] {
 					continue
 				}
+				if wideCard && im.Kind == frontend.ImageBackdrop && (title.Key.Kind() == frontend.KindMovie || title.Key.Kind() == frontend.KindShow) {
+					im = frontend.WideCardArtwork(im)
+				}
 				secret, err := i.host.ImageGrants.Issue(r.Context(), frontend.ImageGrantRequest{
 					Credential: token,
 					Device:     requestDevice(r),
@@ -288,7 +312,7 @@ func (i *instance) titleArtworkForShows(r *http.Request, v *frontend.Viewer, tok
 		for _, image := range titleCardArtwork(title, images, series) {
 			art[title.Key] = append(art[title.Key], grantedArtworkWire(image))
 		}
-		if heroBackdrops != nil {
+		if heroBackdrops != nil && !wideCard {
 			for _, image := range images {
 				if image.Secret != "" && heroBackdropImage(image.Image) {
 					heroBackdrops[ids.RatingKeyGUID(title.Key)] = grantedArtworkWire(image)
@@ -992,6 +1016,12 @@ func (i *instance) rowWire(r *http.Request, v *frontend.Viewer, token string, ro
 			byID[t["id"].(string)] = t
 		}
 	}
+	var wideArt map[frontend.RatingKey][]object
+	if isWideCardRow(row) && len(ts) > 0 && i.host.ImageGrants != nil {
+		if art, err := i.titleArtworkBatch(withWideCardArtwork(r, true), v, token, ts); err == nil {
+			wideArt = art
+		}
+	}
 	colByID := map[string]object{}
 	if len(cols) > 0 {
 		convertedCols, err := i.collectionsWire(r.WithContext(frontend.WithCollectionCardArtwork(r.Context())), v, token, cols)
@@ -1024,7 +1054,11 @@ func (i *instance) rowWire(r *http.Request, v *frontend.Viewer, token string, ro
 			}
 			base["id"] = id
 			base["kind"] = "title"
-			base["title"] = rowTitleWire(row.Layout.Present, title, *e.Title)
+			rowTitle := rowTitleWire(row.Layout.Present, title, *e.Title)
+			if art := wideArt[e.Title.Key]; len(art) > 0 {
+				rowTitle["artwork"] = art
+			}
+			base["title"] = rowTitle
 			if e.Badge != "" {
 				base["badge"] = e.Badge
 			}
@@ -1089,7 +1123,11 @@ func (i *instance) rowWire(r *http.Request, v *frontend.Viewer, token string, ro
 			if rowTitleExcluded(t) {
 				continue
 			}
-			entries = append(entries, object{"id": t["id"], "kind": "title", "title": rowTitleWire(row.Layout.Present, t, ts[n]), "receiptToken": ""})
+			rowTitle := rowTitleWire(row.Layout.Present, t, ts[n])
+			if art := wideArt[ts[n].Key]; len(art) > 0 {
+				rowTitle["artwork"] = art
+			}
+			entries = append(entries, object{"id": t["id"], "kind": "title", "title": rowTitle, "receiptToken": ""})
 		}
 	}
 
@@ -1539,7 +1577,14 @@ func (i *instance) search(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch b.Direction {
-	case "", "asc":
+	case "":
+		// Without a direction each sort reads its natural way: titles and
+		// index from the start, dates, ratings and popularity best first.
+		switch iq.Sort {
+		case frontend.SortReleased, frontend.SortAdded, frontend.SortRating, frontend.SortPopularity, frontend.SortYear:
+			iq.Desc = true
+		}
+	case "asc":
 	case "desc":
 		iq.Desc = true
 	default:

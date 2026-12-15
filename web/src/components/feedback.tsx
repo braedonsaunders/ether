@@ -62,7 +62,7 @@ export function ErrorPanel({
   className?: string;
 }) {
   const proxyAuthEnabled = useAppOptional()?.boot.proxyAuthEnabled;
-  if (!error) return null;
+  if (!error || (error instanceof ApiError && error.configSaveFailure)) return null;
   const canReload =
     error instanceof ApiError &&
     error.status === 401 &&

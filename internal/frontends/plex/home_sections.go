@@ -452,7 +452,7 @@ func (s *Server) buildSectionHubs(r *http.Request, sec Section, promotedOnly boo
 						mc.Hub[i].Key = hubItemsKey(rem, hubCtx{section: sec.ID})
 					}
 					values, _ := url.ParseQuery(query)
-					for _, param := range []string{rankedShelfParam, wideShelfParam, episodeCountShelfParam} {
+					for _, param := range []string{rankedShelfParam, wideShelfParam, cleanBackdropShelfParam, episodeCountShelfParam} {
 						if value := values.Get(param); value != "" {
 							mc.Hub[i].Key = shelfPresentationValue(mc.Hub[i].Key, param, value)
 						}

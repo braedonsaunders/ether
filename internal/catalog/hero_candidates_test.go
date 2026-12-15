@@ -65,12 +65,25 @@ func TestHeroCandidateSelection(t *testing.T) {
 		t.Fatal("chart provenance/order lost", items, err)
 	}
 	plan := explainPlanLines(t, ctx, c, `SELECT key FROM catalog_titles`+c.indexHint("catalog_hero_recent")+
-		` WHERE type='movie' AND backdrop<>'' AND browsable=1 AND adult=0 AND release_known=1 ORDER BY released_ts DESC,key ASC LIMIT 6`)
-	seek, sort := "SEARCH", "TEMP B-TREE"
+		` WHERE type='movie' AND backdrop<>'' AND browsable=1 AND adult=0 AND release_known=1 AND released_ts<=? ORDER BY released_ts DESC,key ASC LIMIT 6`, now.Unix())
+	orderedSeek := strings.Contains(plan, "SEARCH") && !strings.Contains(plan, "TEMP B-TREE")
 	if store.DialectOf(db) == store.Postgres {
-		seek, sort = "Index Cond:", "Sort Key:"
+		// PostgreSQL can use any index that supplies the complete order and
+		// seeks to the release cutoff. The backdrop predicate still runs
+		// before LIMIT, including when the chosen index does not cover it.
+		orderedSeek = strings.HasPrefix(plan, "Limit ") &&
+			(strings.Contains(plan, "Index Scan") || strings.Contains(plan, "Index Only Scan")) &&
+			!strings.Contains(plan, "Sort")
+		dateRange := false
+		for _, line := range strings.Split(plan, "\n") {
+			if _, cond, ok := strings.Cut(line, "Index Cond:"); ok && strings.Contains(cond, "released_ts") {
+				dateRange = true
+				break
+			}
+		}
+		orderedSeek = orderedSeek && dateRange
 	}
-	if !strings.Contains(plan, seek) || !strings.Contains(plan, "catalog_hero_recent") || strings.Contains(plan, sort) {
+	if !orderedSeek {
 		t.Fatal("recent fill lost indexed order", plan)
 	}
 }

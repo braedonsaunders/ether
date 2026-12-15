@@ -126,17 +126,89 @@ func TestRankedPosterKeepsNumberInsidePoster(t *testing.T) {
 		if got.Bounds() != image.Rect(0, 0, 500, 750) {
 			t.Fatal(got.Bounds())
 		}
-		changed := image.Rectangle{}
+		// Upper and right regions remain full-bleed bright poster pixels.
+		for _, pt := range []image.Point{{250, 120}, {420, 120}, {420, 650}} {
+			r, g, b, _ := got.At(pt.X, pt.Y).RGBA()
+			if r < 195*257 || g < 135*257 || b > 130*257 {
+				t.Fatalf("rank %d altered untouched poster region at %v: rgb=(%d,%d,%d)", rank, pt, r>>8, g>>8, b>>8)
+			}
+		}
+		// Bottom-left corner is darkened by the contrast scrim.
+		cr, _, _, _ := got.At(12, 738).RGBA()
+		if cr > 100*257 {
+			t.Fatalf("rank %d missing bottom-left contrast scrim: r=%d", rank, cr>>8)
+		}
+		var whiteNumeral, darkened image.Rectangle
 		for y := 0; y < 750; y++ {
 			for x := 0; x < 500; x++ {
-				r, _, _, _ := got.At(x, y).RGBA()
+				r, g, b, _ := got.At(x, y).RGBA()
+				if r > 235*257 && g > 235*257 && b > 220*257 {
+					whiteNumeral = whiteNumeral.Union(image.Rect(x, y, x+1, y+1))
+				}
 				if r < 150*257 {
-					changed = changed.Union(image.Rect(x, y, x+1, y+1))
+					darkened = darkened.Union(image.Rect(x, y, x+1, y+1))
 				}
 			}
 		}
-		if changed.Empty() || !changed.In(image.Rect(28, 460, 216, 628)) {
-			t.Fatalf("rank %d painted outside the lower-left safe area or missing: %v", rank, changed)
+		if whiteNumeral.Empty() || !whiteNumeral.In(image.Rect(24, 460, 236, 694)) {
+			t.Fatalf("rank %d white numeral missing or outside bottom-left safe area: %v", rank, whiteNumeral)
+		}
+		if darkened.Empty() || !darkened.In(image.Rect(0, 365, 310, 750)) {
+			t.Fatalf("rank %d scrim/stroke spilled outside lower-left quadrant: %v", rank, darkened)
+		}
+	}
+}
+
+func TestRankedPortraitMatchesRankedPosterFullBleed(t *testing.T) {
+	ctx := context.Background()
+	var source bytes.Buffer
+	poster := image.NewRGBA(image.Rect(0, 0, 100, 150))
+	for y := 0; y < 150; y++ {
+		for x := 0; x < 100; x++ {
+			poster.SetRGBA(x, y, color.RGBA{230, 175, 110, 255})
+		}
+	}
+	if err := png.Encode(&source, poster); err != nil {
+		t.Fatal(err)
+	}
+	s := New(nil, Options{CacheDir: t.TempDir()})
+	for _, rank := range []int{1, 10} {
+		rankedBytes, ct, err := s.Ranked(ctx, source.Bytes(), rank, false, 500)
+		if err != nil || ct != "image/jpeg" {
+			t.Fatalf("Ranked(%d): ct=%s err=%v", rank, ct, err)
+		}
+		insetBytes, _, err := s.RankedPoster(ctx, source.Bytes(), rank, 500)
+		if err != nil {
+			t.Fatalf("RankedPoster(%d): %v", rank, err)
+		}
+		if !bytes.Equal(rankedBytes, insetBytes) {
+			t.Fatalf("rank %d: Ranked(..., false) did not match unified RankedPoster", rank)
+		}
+		got, _, err := image.Decode(bytes.NewReader(rankedBytes))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Bounds() != image.Rect(0, 0, 500, 750) {
+			t.Fatalf("rank %d bounds=%v, want 500x750", rank, got.Bounds())
+		}
+		// Upper half must preserve full-bleed source brightness (not a darkened band).
+		for _, pt := range []image.Point{{60, 60}, {250, 120}, {440, 200}} {
+			r, g, b, _ := got.At(pt.X, pt.Y).RGBA()
+			if r < 205*257 || g < 150*257 || b > 135*257 {
+				t.Fatalf("rank %d upper-half not full-bleed at %v: rgb=(%d,%d,%d)", rank, pt, r>>8, g>>8, b>>8)
+			}
+		}
+		var whiteNumeral image.Rectangle
+		for y := 0; y < 750; y++ {
+			for x := 0; x < 500; x++ {
+				r, g, b, _ := got.At(x, y).RGBA()
+				if r > 235*257 && g > 235*257 && b > 220*257 {
+					whiteNumeral = whiteNumeral.Union(image.Rect(x, y, x+1, y+1))
+				}
+			}
+		}
+		if whiteNumeral.Empty() || !whiteNumeral.In(image.Rect(24, 460, 236, 694)) {
+			t.Fatalf("rank %d numeral did not fit cleanly in bottom-left safe area: %v", rank, whiteNumeral)
 		}
 	}
 }

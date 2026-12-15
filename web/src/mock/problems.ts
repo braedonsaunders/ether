@@ -1108,6 +1108,36 @@ const sharedDatabaseFolderFixture: Fixture = {
   timeline: [{ ago: MIN, kind: "occurrence", text: "Ether's database is on a shared folder" }],
 };
 
+export const windowsMappedCacheError =
+  "Ether runs as a Windows service and can't see mapped drives. Use the network path, such as \\\\nas\\share\\folder.";
+
+const cacheFallbackFixture: Fixture = {
+  id: "prb_cache_folder_unavailable",
+  type: "cache.folder_unavailable",
+  severity: "warning",
+  status: "open",
+  headline: "Ether couldn't open the cache folder",
+  headlineKey: "problems.cache.folder_unavailable.headline",
+  subject: { kind: "cache", id: "cache-folder-standalone", name: "Z:\\" },
+  occurrences: 1,
+  firstAgo: MIN,
+  lastAgo: MIN,
+  summary: `Ether is using its default cache folder because it couldn't open Z:\\. ${windowsMappedCacheError}`,
+  summaryKey: "problems.cache.folder_unavailable.summary",
+  summaryParams: { name: "Z:\\", reason: windowsMappedCacheError },
+  alreadyDone: [],
+  fixes: [
+    {
+      kind: "link",
+      href: "/cache",
+      label: "Open Cache settings",
+      labelKey: "problems.cache.folder_unavailable.fix.settings",
+    },
+  ],
+  affectedDetail: { viewers: [], devices: [], titles: [] },
+  timeline: [{ ago: MIN, kind: "occurrence", text: windowsMappedCacheError }],
+};
+
 export function createProblemsMock(
   opts: {
     empty?: boolean;
@@ -1115,6 +1145,7 @@ export function createProblemsMock(
     consolidated?: boolean;
     sourceCooldown?: boolean;
     sharedDatabaseFolder?: boolean;
+    cacheFolderFallback?: boolean;
     viewerReports?: boolean;
   } = {},
 ) {
@@ -1123,6 +1154,7 @@ export function createProblemsMock(
   // Short references number problems by when they first happened.
   const fixtures = [
     ...FIXTURES,
+    ...(opts.cacheFolderFallback ? [cacheFallbackFixture] : []),
     ...(opts.sharedDatabaseFolder ? [sharedDatabaseFolderFixture] : []),
     ...(opts.sourceCooldown ? [sourceCooldownFixture] : []),
     ...(opts.viewerReports ? [viewerReportFixture] : []),

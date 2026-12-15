@@ -14,6 +14,16 @@ import (
 // no network access or viewer filtering; callers must enforce viewer policy
 // before applying their final limit.
 func (c *Catalog) CachedAiredEpisodes(ctx context.Context, show core.RatingKey, offset, limit int) (core.Page, error) {
+	return c.cachedAiredEpisodes(ctx, show, offset, limit, true)
+}
+
+// LatestAiredEpisodeWindow reads the same global feed without a catalogue
+// count. A short window marks the end of the feed.
+func (c *Catalog) LatestAiredEpisodeWindow(ctx context.Context, offset, limit int) (core.Page, error) {
+	return c.cachedAiredEpisodes(ctx, 0, offset, limit, false)
+}
+
+func (c *Catalog) cachedAiredEpisodes(ctx context.Context, show core.RatingKey, offset, limit int, count bool) (core.Page, error) {
 	if show != 0 && show.Kind() != core.KindShow || offset < 0 {
 		return core.Page{}, errors.New("catalog: invalid aired episode query")
 	}
@@ -29,10 +39,14 @@ func (c *Catalog) CachedAiredEpisodes(ctx context.Context, show core.RatingKey, 
 		from += c.indexedBy("catalog_titles_episode_aired")
 		where += ` AND t.show_key=?`
 		args = append(args, int64(show))
+	} else if !count {
+		from += c.indexedBy("catalog_titles_episode_release")
 	}
 	var total int
-	if err := c.metadataReader(ctx).QueryRowContext(ctx, `SELECT COUNT(*) FROM `+from+` WHERE `+where, args...).Scan(&total); err != nil {
-		return core.Page{}, err
+	if count {
+		if err := store.ScanRead(ctx, c.metadataReader(ctx), `SELECT COUNT(*) FROM `+from+` WHERE `+where, args, &total); err != nil {
+			return core.Page{}, err
+		}
 	}
 	query := `SELECT ` + prefixedCols("t") + ` FROM ` + from + ` WHERE ` + where + ` ORDER BY t.released_ts DESC,t.key ASC LIMIT ? OFFSET ?`
 	items, err := c.queryTitles(ctx, query, append(append([]any{}, args...), limit, offset)...)
@@ -41,6 +55,9 @@ func (c *Catalog) CachedAiredEpisodes(ctx context.Context, show core.RatingKey, 
 	}
 	if err := c.applyAirAddedTimes(ctx, items, asOf); err != nil {
 		return core.Page{}, err
+	}
+	if !count && len(items) < limit {
+		return core.Page{Items: items, Total: offset + len(items), TotalExact: true}, nil
 	}
 	return core.Page{Items: items, Total: total}, nil
 }
@@ -79,7 +96,7 @@ func (c *Catalog) CachedAiredEpisodesMany(ctx context.Context, shows []core.Rati
 		for _, show := range part {
 			args = append(args, int64(show))
 		}
-		rows, err := c.metadataReader(ctx).QueryContext(ctx, `SELECT t.show_key, COUNT(*) FROM `+from+` WHERE `+where+` AND t.show_key IN (`+placeholders(len(part))+`) GROUP BY t.show_key`, args...)
+		rows, err := store.QueryRead(ctx, c.metadataReader(ctx), `SELECT t.show_key, COUNT(*) FROM `+from+` WHERE `+where+` AND t.show_key IN (`+placeholders(len(part))+`) GROUP BY t.show_key`, args...)
 		if err != nil {
 			return nil, err
 		}

@@ -68,13 +68,20 @@ func (a *App) buildPersonalization(ctx context.Context, cfg config.Config) error
 		}
 		return a.playback.Sessions()
 	}, libs)
+	var allowedTitles func(context.Context, *core.User, []core.RatingKey) map[core.RatingKey]bool
+	if visibility.TitleScope == nil {
+		allowedTitles = func(ctx context.Context, u *core.User, keys []core.RatingKey) map[core.RatingKey]bool {
+			return a.favoriteListTitleKeys(ctx, u, keys, visibility)
+		}
+	}
 	a.favorites, err = favorites.New(favorites.Options{DB: a.db, Marked: marked, Active: a.users.ActiveUser,
 		Allowed: func(ctx context.Context, u *core.User, subject favorites.Subject) bool {
 			return a.favoriteAllowed(ctx, u, subject, visibility)
 		},
-		AllowedTitles: func(ctx context.Context, u *core.User, keys []core.RatingKey) (bool, error) {
+		AllTitlesAllowed: func(ctx context.Context, u *core.User, keys []core.RatingKey) (bool, error) {
 			return a.favoriteTitlesCached(ctx, u, keys, visibility)
 		},
+		AllowedTitles: allowedTitles,
 		PreloadTitles: a.catalog.PreloadStored,
 		TitleRole:     a.favoriteTitleRole,
 		Changed:       func(ctx context.Context, id int64, subject favorites.Subject) { a.favoriteChanged(ctx, id, subject) },
