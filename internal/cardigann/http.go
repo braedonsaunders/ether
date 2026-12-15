@@ -213,6 +213,43 @@ func (s *httpSession) pace(ctx context.Context) error {
 	}
 }
 
+// Keep waits out the site delay without holding a host slot or reserving
+// a departure. Play can overtake a waiting fallback at any time.
+func (s *httpSession) acquireHost(ctx context.Context, target string) (func(), error) {
+	if s.delay <= 0 || !core.KeepWork(ctx) {
+		return s.hosts.Acquire(ctx, target, s.site)
+	}
+	for {
+		s.mu.Lock()
+		playing := s.playing > 0
+		wait := time.Until(s.last.Add(s.delay))
+		s.mu.Unlock()
+		if playing {
+			return nil, core.ErrIndexerHostBusy
+		}
+		if wait > 0 {
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(wait):
+				continue
+			}
+		}
+		release, err := s.hosts.Acquire(ctx, target, s.site)
+		if err != nil {
+			return nil, err
+		}
+		if err = s.pace(ctx); err == nil {
+			return release, nil
+		}
+		release()
+		if err != core.ErrIndexerHostBusy {
+			return nil, err
+		}
+		// Another request got there first. Recheck Play and the delay.
+	}
+}
+
 // do issues a request, following redirects when asked and passing a
 // Cloudflare challenge through FlareSolverr when one is configured.
 func (s *httpSession) do(ctx context.Context, req request) (*response, error) {
@@ -336,15 +373,9 @@ func (s *httpSession) roundTrip(ctx context.Context, req request) (*response, er
 		if s.log != nil {
 			s.log.Debug("cardigann request", "site", s.site, "method", method, "host", target.Host, "path", target.Path)
 		}
-		releaseHost, err := s.hosts.Acquire(ctx, target.String(), s.site)
+		releaseHost, err := s.acquireHost(ctx, target.String())
 		if err != nil {
 			return nil, err
-		}
-		if core.KeepWork(ctx) {
-			if err := s.pace(ctx); err != nil {
-				releaseHost()
-				return nil, err
-			}
 		}
 		hresp, err := client.Do(hreq)
 		if err != nil {

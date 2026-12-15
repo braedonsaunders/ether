@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -61,6 +62,21 @@ func TestKeepRequestDelay(t *testing.T) {
 		if err := s.pace(ctx); !errors.Is(err, core.ErrIndexerHostBusy) || !s.last.Equal(last) {
 			t.Errorf("Keep reserved a future departure: %v, %v", err, s.last)
 		}
+		// Play can still take the next departure while Keep waits.
+		waiting, stop := context.WithCancel(ctx)
+		done := make(chan error, 1)
+		go func() {
+			_, err := s.acquireHost(waiting, "https://fakepublic.invalid/")
+			done <- err
+		}()
+		synctest.Wait()
+		if err := s.pace(core.WithExplicitPlay(ctx)); err != nil || time.Since(last) != s.delay {
+			t.Fatal("Play queued behind Keep", err)
+		}
+		stop()
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Fatal("Keep cancelled while waiting", err)
+		}
 		time.Sleep(s.delay)
 		if err := s.pace(ctx); err != nil {
 			t.Fatal(err)
@@ -95,4 +111,39 @@ func TestKeepYieldsToActiveSearch(t *testing.T) {
 	if !checked {
 		t.Fatal("Play did not reach the site")
 	}
+}
+
+type keepTransport func(*http.Request) (*http.Response, error)
+
+func (f keepTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestKeepDelayedSeasonFallback(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		def := loadDef(t, "public.yml")
+		def.RequestDelay = 5
+		def.Search.KeywordsFilters = nil
+		r := testRunner(t, def, "https://fakepublic.invalid/", runnerSetup{})
+		var primary time.Time
+		r.http.client.Transport = keepTransport(func(req *http.Request) (*http.Response, error) {
+			w := httptest.NewRecorder()
+			switch req.URL.Query().Get("search") {
+			case "Signal S01E02":
+				primary = time.Now()
+				w.WriteString(`<table id="torrents"><tbody></tbody></table>`)
+			case "Signal S01":
+				if primary.IsZero() || time.Since(primary) < r.http.delay {
+					t.Error("fallback missed the primary or its site delay")
+				}
+				w.WriteString(`<table id="torrents"><tbody><tr><td><a href="?cat=2">TV</a></td><td><a class="title" href="/d/1">Signal.S01.COMPLETE.1080p</a><a href="magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567">dl</a></td><td class="size">8 GB</td><td class="seeders">9</td><td class="leechers">1</td></tr></tbody></table>`)
+			default:
+				t.Errorf("unexpected query %s", req.URL)
+			}
+			return w.Result(), nil
+		})
+		ctx, coverage := core.WithSearchCoverage(core.WithKeptBackground(t.Context()))
+		rows, err := r.Search(ctx, core.SearchRequest{Type: core.TypeEpisode, Title: "Signal", Season: 1, Episode: 2}, nil, nil, nil)
+		if err != nil || coverage.Incomplete() || len(rows) != 1 || !strings.Contains(rows[0].Name, "S01.COMPLETE") {
+			t.Fatalf("fallback got %v, %v", rows, err)
+		}
+	})
 }

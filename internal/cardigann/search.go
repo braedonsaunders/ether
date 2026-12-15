@@ -659,7 +659,7 @@ func (r *Runner) searchPath(ctx context.Context, p SearchPath, v vars, reserve R
 	// admission, so pace checks again at departure.
 	if s := r.http; s.delay > 0 && core.KeepWork(ctx) {
 		s.mu.Lock()
-		busy := s.playing > 0 || time.Until(s.last.Add(s.delay)) > 0
+		busy := s.playing > 0
 		s.mu.Unlock()
 		if busy {
 			return nil, core.ErrIndexerHostBusy
