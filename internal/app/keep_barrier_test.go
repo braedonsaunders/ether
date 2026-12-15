@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -59,9 +60,25 @@ func (b *searchBarrier) LookupCour(ctx context.Context, _ core.SearchRequest) (c
 }
 
 type barrierBackend struct {
-	newznab.Backend
+	t       *testing.T
 	barrier *searchBarrier
 	label   string
+}
+
+func (b barrierBackend) FetchNZB(ctx context.Context, r core.Release, reserve func(context.Context, string) error) ([]byte, error) {
+	if core.KeepWork(ctx) {
+		b.t.Error("unexpected Keep grab")
+		return nil, core.ErrSourceUnavailable
+	}
+	if err := reserve(ctx, "grab"); err != nil {
+		return nil, err
+	}
+	_ = b.barrier.ask(ctx, "playback payload")
+	return fmt.Appendf(nil, `<nzb><file subject="%s.mkv" poster="test"><groups><group>test</group></groups><segments><segment bytes="512" number="1">test@example.invalid</segment></segments></file></nzb>`, r.Name), nil
+}
+func (b barrierBackend) ResolveTorrent(context.Context, core.Release, func(context.Context, string) error) (core.Release, error) {
+	b.t.Error("unexpected torrent grab")
+	return core.Release{}, core.ErrSourceUnavailable
 }
 
 func (b barrierBackend) SearchDependsOnPurpose(context.Context) bool { return b.label == "hosted" }
@@ -171,7 +188,9 @@ func (b *searchBarrier) stack(t *testing.T) (*resolver.Service, *core.Title, fun
 	if slices.Contains([]string{"film", "episode", "special", "hosted"}, b.site) {
 		label = b.site
 	}
-	opts.Backend = func(ix config.Indexer) (newznab.Backend, error) { return barrierBackend{barrier: b, label: label}, nil }
+	opts.Backend = func(ix config.Indexer) (newznab.Backend, error) {
+		return barrierBackend{t: t, barrier: b, label: label}, nil
+	}
 	if ix.IsStremio() {
 		opts.Backend = stremio.NewService(client).Backend
 	}
@@ -208,7 +227,16 @@ func (b *searchBarrier) stack(t *testing.T) (*resolver.Service, *core.Title, fun
 }
 
 func TestKeepSearchBarriers(t *testing.T) {
-	for _, site := range []string{"film", "episode", "special", "cour", "namesake", "year", "ids", "ranking", "caps", "torznab", "prowlarr", "zilean", "cardigann", "manifest", "stremio", "hosted", "plugin"} {
+	// Play alone on beta, with these same transports and release facts.
+	const film = "The.Signal.1999.1080p.WEB-DL.H264-GRP"
+	const episode = "Boundary.Bay.S01E03.1080p.WEB-DL.H264-GRP"
+	for _, tc := range []struct{ site, want string }{
+		{"film", film}, {"episode", episode}, {"special", "Boundary.Bay.S00E03.1080p.WEB-DL.H264-GRP"},
+		{"cour", episode}, {"namesake", episode}, {"year", "Boundary.Bay.1995.S01E03.1080p.WEB-DL.H264-GRP"},
+		{"ids", episode}, {"ranking", film}, {"caps", ""}, {"torznab", ""}, {"prowlarr", ""}, {"zilean", ""},
+		{"cardigann", ""}, {"manifest", ""}, {"stremio", ""}, {"hosted", film}, {"plugin", film},
+	} {
+		site := tc.site
 		t.Run(site, func(t *testing.T) {
 			var baseline string
 			for _, mode := range []string{"alone", "held", "failed", "cancelled"} {
@@ -239,6 +267,9 @@ func TestKeepSearchBarriers(t *testing.T) {
 							var name string
 							if got != nil {
 								name = got.Release.Name
+							}
+							if name != tc.want || tc.want != "" && err != nil || tc.want == "" && !errors.Is(err, core.ErrNoCopyFound) {
+								t.Errorf("Play returned %q, %v, want %q", name, err, tc.want)
 							}
 							b.mu.Lock()
 							defer b.mu.Unlock()
