@@ -36,6 +36,8 @@ type Result struct {
 	ReleaseDate   time.Time
 	Err           error
 	Publish       Publication
+	// Release drops temporary local resources after commit, rollback or cancellation.
+	Release func()
 }
 
 type action uint8

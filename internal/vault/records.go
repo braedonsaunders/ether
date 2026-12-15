@@ -536,6 +536,10 @@ func (v *library) retainedIDRows() string {
 	if store.DialectOf(v.DB) == store.Postgres {
 		pinRows = `SELECT jsonb_array_elements_text(CAST(? AS jsonb))`
 	}
+	// Some standalone vault users do not install the Keep schema.
+	if store.KnownMigrations()["keep"] > 0 {
+		pinRows += ` UNION SELECT h.vault_key FROM keep_holds h JOIN keep_bindings b ON b.hold_id=h.id WHERE h.vault_key<>''`
+	}
 	return pinRows
 }
 

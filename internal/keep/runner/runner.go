@@ -148,6 +148,9 @@ func (w worker) run(ctx context.Context, j keep.Job, step Step, poll, heartbeat 
 				err = keep.ErrStale
 			}
 		case r := <-done:
+			if r.Release != nil {
+				defer r.Release()
+			}
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
@@ -156,7 +159,9 @@ func (w worker) run(ctx context.Context, j keep.Job, step Step, poll, heartbeat 
 		}
 	}
 	stop()
-	<-done
+	if r := <-done; r.Release != nil {
+		r.Release()
+	}
 	if stalePoll && ctx.Err() == nil {
 		// Only a changed setting or binding can still have our live lease.
 		// Advance fences deletion, supersession, expiry and a new leader.
