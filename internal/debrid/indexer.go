@@ -162,6 +162,11 @@ func (x *Indexer) MayHaveLocalFile(ctx context.Context, req core.SearchRequest) 
 }
 
 func (x *Indexer) Search(ctx context.Context, req core.SearchRequest) ([]core.Release, error) {
+	// Keep reads inventory once across searches. Skip playback cache probes,
+	// list warmups and follow-up pack queries. The resolver owns FinishSearch.
+	if core.KeptBackground(ctx) && core.IndexerPurpose(ctx) == core.IndexerPurposeKeep {
+		return x.inner.Search(ctx, req)
+	}
 	return x.SearchWith(ctx, req, nil)
 }
 

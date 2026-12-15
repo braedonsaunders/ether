@@ -1,0 +1,87 @@
+package resolver
+
+import (
+	"context"
+	"errors"
+	"time"
+
+	"github.com/braedonsaunders/ether/internal/core"
+)
+
+// SearchForKeep returns ranked public candidates under the stored profile.
+// An incomplete result can prove a match, never a definitive miss. Run only
+// the primary search, without Play's live search, rescue or health checks.
+func (s *Service) SearchForKeep(ctx context.Context, t *core.Title, profile string) ([]core.Release, error) {
+	if t == nil || core.ExplicitPlay(ctx) {
+		return nil, core.ErrNotFound
+	}
+	p, ok := core.FindProfile(s.qualityCfg().Profiles, profile)
+	if !ok {
+		return nil, ErrUnknownProfile
+	}
+	ctx, stop := context.WithTimeout(ctx, 30*time.Second)
+	defer stop()
+	ctx = core.WithIndexerPurpose(core.WithKeptBackground(core.WithoutOnDemandStreams(ctx)), core.IndexerPurposeKeep)
+	ctx, coverage := core.WithSearchCoverage(ctx)
+	ctx, gather, _ := core.WithSearchGather(ctx)
+	ctx, _ = core.WithPrivateHashes(ctx)
+	req := core.ResolveRequest{Title: t}
+	search := s.numberedRequest(ctx, s.searchRequest(ctx, t), true)
+	var rows []core.Release
+	var incomplete error
+	if s.indexer != nil {
+		rows, incomplete = s.indexer.Search(ctx, search)
+		core.NotePrivate(ctx, rows)
+		rows = s.normalizeSearchResults(search, s.stripNativeLocalFiles(rows))
+		if incomplete == nil && !coverage.Incomplete() {
+			s.finishSearch(ctx, search, rows, gather)
+		}
+	}
+	library, _, _, err := s.libraryCandidates(ctx, req, search, p, "", nil, true)
+	if err != nil {
+		return nil, err
+	}
+	for _, r := range library {
+		rows = withRelease(rows, r)
+	}
+	if coverage.Incomplete() || gather.Incomplete() || s.indexer == nil {
+		incomplete = errors.Join(incomplete, core.ErrSourceUnavailable)
+	}
+	pin, hasPin := s.PinFor(t.Key)
+	strict := hasPin && !pin.Fallback
+	if strict {
+		rows = []core.Release{pin.Release}
+	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	ranked, _, err := s.rankCandidatesWith(ctx, req, search, p, rows, nil, "", rankEnv{})
+	if err != nil {
+		return nil, err
+	}
+	var out []core.Release
+	for _, c := range ranked {
+		r := c.rel
+		if c.identityWeak || c.identityConflict || c.fallback || c.belowScore || c.audioUnverified || !c.langOK || r.Private || r.GrantedLocalFile() || r.ID == "" || s.isBadRelease(r) || s.titleReleaseBlocked(t.Key, r.ID) {
+			continue
+		}
+		if r.Target != nil && r.Target.PackID != "" && s.titleReleaseBlocked(t.Key, r.Target.PackID) {
+			continue
+		}
+		switch r.Protocol {
+		case core.ProtocolTorrent:
+			r.InfoHash = r.TorrentInfoHash()
+			if r.InfoHash == "" || core.PrivateHashSeen(r.InfoHash) {
+				continue
+			}
+		case core.ProtocolUsenet:
+		default:
+			continue
+		}
+		out = append(out, r)
+	}
+	if strict && len(out) == 0 {
+		return nil, core.ErrSourceUnavailable
+	}
+	return out, incomplete
+}

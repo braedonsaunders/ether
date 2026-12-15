@@ -1,0 +1,301 @@
+package debrid
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/braedonsaunders/ether/internal/core"
+)
+
+// KeepInventory is positive evidence only. Even an incomplete list can
+// supply a match. An error prevents treating a miss as permission to add.
+type KeepInventory struct {
+	ProviderID, Fingerprint string
+	Items                   map[string][]KeepItem
+	CacheOnly               bool
+	Err                     error
+	Current                 func() bool
+	Files                   func(context.Context, string, string) ([]KeepFile, error)
+}
+
+type KeepItem struct {
+	ID      string
+	Pending bool
+}
+
+// KeepFile deliberately omits provider links and transient file IDs.
+type KeepFile struct {
+	Path     string
+	Size     int64
+	Selected bool
+}
+
+// KeepInventories takes one snapshot per configured account. Match hashes
+// before requesting details. Hot reload replaces an entry on identity edits.
+func (s *Service) KeepInventories(ctx context.Context) []KeepInventory {
+	var out []KeepInventory
+	for _, e := range s.active() {
+		if len(out) >= 16 || ctx.Err() != nil {
+			return append(out, KeepInventory{Err: ErrListIncomplete})
+		}
+		cfg := e.config()
+		inv := KeepInventory{ProviderID: cfg.ID, Items: make(map[string][]KeepItem)}
+		current := func() bool { return s.entryByID(cfg.ID) == e }
+		inv.Current = current
+		read := func(ctx context.Context, fn func(context.Context) error) error {
+			if !current() || core.ExplicitPlay(ctx) {
+				return ErrListIncomplete
+			}
+			ctx, cancel := context.WithTimeout(core.WithKeptBackground(ctx), 20*time.Second)
+			defer cancel()
+			if err := e.blocked(s.now()); err != nil {
+				return err
+			}
+			if err := e.acquire(ctx); err != nil {
+				return err
+			}
+			defer e.release()
+			return e.withCooldown(fn(ctx))
+		}
+		inv.Err = read(ctx, func(ctx context.Context) error {
+			account, err := e.p.Account(ctx)
+			if err != nil {
+				return err
+			}
+			inv.Fingerprint = account.KeepFingerprint(cfg, nil)
+			if inv.Fingerprint == "" {
+				return ErrListIncomplete
+			}
+			return inv.list(ctx, e.p)
+		})
+		inv.Files = func(ctx context.Context, hash, id string) (files []KeepFile, err error) {
+			err = read(ctx, func(ctx context.Context) error {
+				var err error
+				files, err = keepFiles(ctx, e.p, hash, id)
+				return err
+			})
+			return
+		}
+		out = append(out, inv)
+	}
+	return out
+}
+
+func (inv *KeepInventory) list(ctx context.Context, p Provider) error {
+	seen := map[string]bool{}
+	var partial error
+	add := func(hash, id string, pending bool) {
+		hash = strings.ToLower(hash)
+		if !reInfoHash.MatchString(hash) || id == "" || len(id) > 256 || seen[id] || len(seen) >= rdListMaxRows {
+			partial = ErrListIncomplete
+			return
+		}
+		seen[id] = true
+		inv.Items[hash] = append(inv.Items[hash], KeepItem{id, pending})
+	}
+	get := apiRequest{method: http.MethodGet}
+	switch p := p.(type) {
+	case *realDebrid:
+		rows, _, err := p.listPages(ctx, true)
+		for _, r := range rows {
+			switch r.Status {
+			case "downloaded":
+				add(r.Hash, r.ID, false)
+			case "magnet_conversion", "waiting_files_selection", "queued", "downloading", "compressing", "uploading":
+				add(r.Hash, r.ID, true)
+			case "error", "magnet_error", "virus", "dead":
+			default:
+				partial = ErrListIncomplete
+			}
+		}
+		if err != nil {
+			return err
+		}
+	case *allDebrid:
+		get.path = "/v4.1/magnet/status"
+		raw, err := p.do(ctx, get)
+		if err != nil {
+			return err
+		}
+		rows, err := adMagnetList(raw)
+		if err != nil {
+			return err
+		}
+		for _, r := range rows {
+			if r.StatusCode == nil {
+				partial = ErrListIncomplete
+				continue
+			}
+			if *r.StatusCode <= adStatusReady {
+				add(r.Hash, r.ID.String(), *r.StatusCode != adStatusReady)
+			}
+		}
+	case *torBox:
+		get.path = "/torrents/mylist"
+		get.query = url.Values{"bypass_cache": {"true"}, "files": {"false"}}
+		data, err := p.do(ctx, get)
+		if err != nil {
+			return err
+		}
+		rows, err := decodeTorBoxTorrents(data)
+		if err != nil {
+			return err
+		}
+		for _, r := range rows {
+			add(r.Hash, tbID(r.ID), !r.DownloadPresent && !r.DownloadFinished)
+		}
+	case *debridLink:
+		get.path = "/seedbox/list"
+		get.query = url.Values{"perPage": {"100"}}
+		data, err := p.do(ctx, get)
+		if err != nil {
+			return err
+		}
+		var rows []dlTorrent
+		if json.Unmarshal(data, &rows) != nil || rows == nil {
+			return ErrListIncomplete
+		}
+		for _, r := range rows {
+			add(r.HashString, r.ID, !dlComplete(&r))
+		}
+		if len(rows) >= 100 {
+			return ErrListIncomplete
+		}
+	case *offcloud:
+		get.path = "/cloud/history"
+		data, err := p.do(ctx, get, nil)
+		if err != nil {
+			return err
+		}
+		var rows []struct{ RequestID, Status, OriginalLink string }
+		if json.Unmarshal(data, &rows) != nil || rows == nil {
+			return ErrListIncomplete
+		}
+		for _, r := range rows {
+			if m := reMagnetHash.FindStringSubmatch(r.OriginalLink); m != nil {
+				add(m[1], r.RequestID, r.Status != "downloaded")
+			}
+		}
+	case *torrin:
+		get.path = torrinJobsPath
+		get.query = url.Values{"limit": {"50"}}
+		for page := 0; page < 16; page++ {
+			var rows []torrinJob
+			if _, err := p.do(ctx, get, &rows); err != nil {
+				return err
+			}
+			for _, r := range rows {
+				if r.Status != "failed" && r.Status != "evicted" {
+					add(r.InfoHash, r.ID, !r.ready())
+				}
+			}
+			if len(rows) < 50 {
+				return partial
+			}
+			last := rows[len(rows)-1]
+			if last.CreatedAt.IsZero() || last.ID == "" || get.query.Get("before_id") == last.ID {
+				return ErrListIncomplete
+			}
+			get.query.Set("before", last.CreatedAt.Format(time.RFC3339Nano))
+			get.query.Set("before_id", last.ID)
+		}
+		return ErrListIncomplete
+	case *premiumize, *debridge:
+		inv.CacheOnly = true
+	default:
+		return ErrUnsupported
+	}
+	return partial
+}
+
+func keepFiles(ctx context.Context, p Provider, hash, id string) ([]KeepFile, error) {
+	var files []File
+	var err error
+	selected := false
+	switch p := p.(type) {
+	case *realDebrid:
+		r, err := p.info(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		if r.ID != id || !strings.EqualFold(r.Hash, hash) || r.Status != "downloaded" {
+			return nil, ErrListIncomplete
+		}
+		files, selected = rdFiles(r), true
+	case *allDebrid:
+		files, err = p.files(ctx, id)
+	case *offcloud:
+		files, err = p.files(ctx, id)
+	case *torBox:
+		r, err := p.torrent(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		if tbID(r.ID) != id || !strings.EqualFold(r.Hash, hash) || (!r.DownloadPresent && !r.DownloadFinished) {
+			return nil, ErrListIncomplete
+		}
+		for _, f := range r.Files {
+			if f.Zipped {
+				return nil, ErrListIncomplete
+			}
+			files = append(files, File{Path: f.Name, Size: f.Size})
+		}
+	case *debridLink:
+		r, err := p.torrent(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		if !strings.EqualFold(r.HashString, hash) || r.IsZip || r.SrvMaint || !dlComplete(r) {
+			return nil, ErrListIncomplete
+		}
+		files = dlFiles(r)
+	case *torrin:
+		r, err := p.job(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		if r.ID != id || !strings.EqualFold(r.InfoHash, hash) || !r.ready() {
+			return nil, ErrListIncomplete
+		}
+		for _, f := range r.Streams {
+			files = append(files, File{Path: f.Name, Size: f.Size})
+		}
+	case *debridge:
+		files, err = p.cachedFiles(ctx, hash)
+		if errors.Is(err, core.ErrNotCached) {
+			return nil, nil
+		}
+	case *premiumize:
+		hits, err := p.CheckCached(ctx, []string{hash})
+		if err != nil {
+			return nil, err
+		}
+		if hit, known := hits[hash]; known && !hit {
+			return nil, nil
+		}
+		// A positive has no file evidence. directdl would prepare links.
+		return nil, ErrListIncomplete
+	default:
+		return nil, ErrUnsupported
+	}
+	if err != nil {
+		return nil, err
+	}
+	if len(files) == 0 || len(files) > 4096 {
+		return nil, ErrListIncomplete
+	}
+	out := make([]KeepFile, 0, len(files))
+	for _, f := range files {
+		path := strings.TrimLeft(strings.ReplaceAll(f.Path, "\\", "/"), "/")
+		if path == "" || len(path) > 1024 || strings.Contains(path, "://") {
+			return nil, ErrListIncomplete
+		}
+		out = append(out, KeepFile{path, f.Size, !selected || f.selected})
+	}
+	return out, nil
+}

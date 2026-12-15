@@ -288,7 +288,11 @@ func (r *hintRunner) work() {
 			return
 		case j := <-r.jobs:
 			if r.ctx.Err() == nil {
-				j.run(core.InheritBackground(core.InheritIndexerPurpose(r.ctx, j.src), j.src))
+				ctx := core.InheritBackground(core.InheritIndexerPurpose(r.ctx, j.src), j.src)
+				if core.KeptBackground(j.src) {
+					ctx = core.WithKeptBackground(ctx)
+				}
+				j.run(ctx)
 			}
 			r.mu.Lock()
 			delete(r.keys, j.key)

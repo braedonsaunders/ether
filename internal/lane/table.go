@@ -123,7 +123,7 @@ func (c Cell) resolve(r Read) Cell {
 			return No
 		}
 		switch r.Purpose {
-		case PurposePlayback, PurposeDetail, PurposeConsole, PurposeRescue:
+		case PurposePlayback, PurposeDetail, PurposeConsole, PurposeKeep, PurposeRescue:
 			return Yes
 		}
 		return Bool(r.Granted)

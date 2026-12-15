@@ -75,13 +75,14 @@ const (
 	PurposeCaps
 	PurposeTest
 	PurposeConsole
+	PurposeKeep
 	numPurposes
 )
 
 var purposeNames = [numPurposes]string{
 	core.IndexerPurposeOther, core.IndexerPurposeFeed, core.IndexerPurposeAvailability,
 	core.IndexerPurposePlayback, core.IndexerPurposeDetail, core.IndexerPurposeWarmup,
-	core.IndexerPurposeRescue, core.IndexerPurposeCaps, core.IndexerPurposeTest, core.IndexerPurposeConsole,
+	core.IndexerPurposeRescue, core.IndexerPurposeCaps, core.IndexerPurposeTest, core.IndexerPurposeConsole, core.IndexerPurposeKeep,
 }
 
 func (p Purpose) String() string {
