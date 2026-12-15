@@ -270,7 +270,7 @@ func TestParkAndResume(t *testing.T) {
 			})
 		}))
 		got := must(s.Job(ctx, j.ID))
-		if got.Adds != 0 || got.Tried != 1 || len(got.Attempts) != len(j.Attempts)+1 || got.ResumeRelease != pick {
+		if got.Adds != 0 || got.Tried != 1 || len(got.Attempts) != 1 || got.ResumeRelease != pick {
 			t.Fatal(got)
 		}
 		if v != Matched {
