@@ -6,12 +6,45 @@ export type VignetteMode = "" | "none" | "dark" | "tinted";
 export type RatingLayout =
   "" | "pills" | "frosted_bar" | "score_bar" | "minimalist" | "clean" | "off";
 export type RatingPalette = "" | "tiered" | "poster" | "accent";
-export type RibbonShape = "" | "pill" | "notch" | "sash" | "off";
+export type RibbonShape =
+  "" | "pill" | "notch" | "sash" | "banner" | "top_strip" | "bottom_strip" | "off";
 export type RibbonFinish = "" | "frosted" | "filled";
 export type QualityStyle =
   "" | "pills" | "bookmark" | "edge_pill" | "quality_age" | "icon_row" | "age_only" | "off";
 
+export type RibbonTrigger =
+  "" | "automatic" | "new" | "leaving" | "quality" | "collection" | "custom";
+
+export const POSTER_OBJECTS = [
+  "vignette",
+  "logo",
+  "ribbon",
+  "age",
+  "marks",
+  "ratings",
+  "shape",
+  "text",
+] as const;
+export type PosterObject = (typeof POSTER_OBJECTS)[number];
+export type ObjectPlacement = {
+  x?: number;
+  y?: number;
+  scale?: number;
+  hidden?: boolean;
+  locked?: boolean;
+};
+export type CanvasDesign = {
+  objects?: Partial<Record<PosterObject, ObjectPlacement>>;
+  order?: PosterObject[];
+  text?: string;
+  shape?: "" | "rectangle" | "ellipse";
+};
+
 export type StyleOverride = {
+  canvas?: CanvasDesign;
+  ribbonTrigger?: RibbonTrigger;
+  ribbonText?: string;
+  ribbonColor?: string;
   enabled?: boolean;
   status?: boolean;
   quality?: boolean;
@@ -71,6 +104,10 @@ export type OverlayCacheStats = {
 };
 
 export type Overlays = {
+  canvas?: CanvasDesign;
+  ribbonTrigger: RibbonTrigger;
+  ribbonText: string;
+  ribbonColor: string;
   enabled: boolean;
   episodeBadges: boolean;
   status: boolean;
@@ -100,45 +137,98 @@ export type Overlays = {
   rules: StyleRule[];
 };
 
-export const normalizeOverlays = (s: Partial<Overlays>): Overlays => ({
-  enabled: false,
-  status: false,
-  quality: false,
-  ratings: false,
-  details: false,
-  personalize: false,
-  localize: false,
-  hideDenominator: false,
-  hideDot: false,
-  landscape: false,
-  ...s,
-  episodeBadges: s.episodeBadges ?? true,
-  ageRating: s.ageRating ?? true,
-  ratingStyle: s.ratingStyle === "combined" ? "combined" : "sources",
-  style: s.style || "glass",
-  position: s.position || "bottom",
-  accent: s.accent || "#d4a574",
-  size: s.size || "medium",
-  disabledBadgeSets: Array.isArray(s.disabledBadgeSets) ? [...s.disabledBadgeSets] : [],
-  artworkMode: s.artworkMode ?? "",
-  logoSize: s.logoSize ?? "",
-  vignette: s.vignette ?? "",
-  ratingLayout: s.ratingLayout ?? "",
-  ratingPalette: s.ratingPalette ?? "",
-  ribbonShape: s.ribbonShape ?? "",
-  ribbonFinish: s.ribbonFinish ?? "",
-  qualityStyle: s.qualityStyle ?? "",
-  rules: Array.isArray(s.rules)
-    ? s.rules.map((r) => ({
-        id: r.id || "",
-        name: r.name || "",
-        library: r.library || "",
-        client: r.client || "",
-        preset: r.preset || "",
-        override: r.override ? { ...r.override } : {},
-      }))
-    : [],
-});
+export const normalizeOverlays = (s: Partial<Overlays>): Overlays => {
+  const value: Overlays = {
+    enabled: false,
+    status: false,
+    quality: false,
+    ratings: false,
+    details: false,
+    personalize: false,
+    localize: false,
+    hideDenominator: false,
+    hideDot: false,
+    landscape: false,
+    ...s,
+    episodeBadges: s.episodeBadges ?? true,
+    ageRating: s.ageRating ?? true,
+    ratingStyle: s.ratingStyle === "combined" ? "combined" : "sources",
+    style: s.style || "glass",
+    position: s.position || "bottom",
+    accent: s.accent || "#d4a574",
+    size: s.size || "medium",
+    disabledBadgeSets: Array.isArray(s.disabledBadgeSets) ? [...s.disabledBadgeSets] : [],
+    artworkMode: s.artworkMode ?? "",
+    logoSize: s.logoSize ?? "",
+    vignette: s.vignette ?? "",
+    ratingLayout: s.ratingLayout ?? "",
+    ratingPalette: s.ratingPalette ?? "",
+    ribbonShape: s.ribbonShape ?? "",
+    ribbonFinish: s.ribbonFinish ?? "",
+    ribbonTrigger: s.ribbonTrigger ?? "",
+    ribbonText: s.ribbonText ?? "",
+    ribbonColor: s.ribbonColor ?? "",
+    qualityStyle: s.qualityStyle ?? "",
+    rules: Array.isArray(s.rules)
+      ? s.rules.map((r) => ({
+          id: r.id || "",
+          name: r.name || "",
+          library: r.library || "",
+          client: r.client || "",
+          preset: r.preset || "",
+          override: r.override ? { ...r.override } : {},
+        }))
+      : [],
+  };
+  if (value.canvas) {
+    value.enabled =
+      value.localize ||
+      value.personalize ||
+      value.landscape ||
+      activePosterObjects(value).some((id) => !value.canvas?.objects?.[id]?.hidden);
+  }
+  return value;
+};
+
+export function activePosterObjects(s: Overlays): PosterObject[] {
+  return POSTER_OBJECTS.filter((id) => {
+    switch (id) {
+      case "vignette":
+        return s.vignette === "dark" || s.vignette === "tinted";
+      case "logo":
+        return s.artworkMode === "textless";
+      case "ribbon":
+        return s.status && s.ribbonShape !== "off";
+      case "marks":
+        return s.quality && s.qualityStyle !== "off";
+      case "ratings":
+        return (s.ratings || s.details) && s.ratingLayout !== "off";
+      case "age":
+        return s.ageRating && !!s.canvas?.objects?.age?.scale;
+      case "text":
+        return !!s.canvas?.text?.trim();
+      case "shape":
+        return !!s.canvas?.shape;
+    }
+  });
+}
+
+export function clearPosterDesign(s: Overlays): Overlays {
+  return normalizeOverlays({
+    ...s,
+    status: false,
+    ratings: false,
+    quality: false,
+    details: false,
+    artworkMode: "original",
+    vignette: "none",
+    landscape: false,
+    localize: false,
+    personalize: false,
+    canvas: {},
+    rules: [],
+  });
+}
 
 export const STUDIO_PRESETS: StudioPreset[] = localized(() => [
   {

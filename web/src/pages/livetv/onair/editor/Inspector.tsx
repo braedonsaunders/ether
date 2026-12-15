@@ -1,17 +1,9 @@
+import { ObjectInspectorSection as Section } from "../../../../components/ObjectEditor";
 import { changeSceneTiming, roleDuration } from "./scene-timing";
 import { sceneDisplayName } from "./scene-names";
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Button, Input, Select, Textarea, Popover } from "@braedonsaunders/appkit-ui";
-import {
-  ChevronDown,
-  Link2,
-  Plus,
-  SlidersHorizontal,
-  Type,
-  Layers,
-  Volume2,
-  Minus,
-} from "lucide-react";
+import { Link2, Plus, SlidersHorizontal, Type, Layers, Volume2, Minus } from "lucide-react";
 import { t } from "../../../../i18n";
 import {
   studio,
@@ -28,17 +20,6 @@ import { findLayer, updateLayer, sharedTextLayers, updateSharedText } from "./sc
 import { isAnimated, setKeyframe } from "./keyframes";
 import { propertyName } from "./Timeline";
 import { VideoPicker } from "./VideoPicker";
-function Section(p: { title: string; children: ReactNode; open?: boolean }) {
-  return (
-    <details open={p.open} className="group/section border-b border-border py-4">
-      <summary className="mb-3 flex cursor-pointer list-none items-center justify-between text-[11px] font-semibold uppercase tracking-wider text-fg-muted">
-        {p.title}
-        <ChevronDown size={12} className="transition-transform group-open/section:rotate-180" />
-      </summary>
-      <div className="space-y-3">{p.children}</div>
-    </details>
-  );
-}
 export function Inspector(p: {
   style: Style;
   scene: StyleScene;

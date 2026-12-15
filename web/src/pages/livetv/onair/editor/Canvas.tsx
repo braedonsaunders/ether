@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Input, toast } from "@braedonsaunders/appkit-ui";
+import { snapObjectAxis } from "../../../../components/ObjectEditor";
 import { t } from "../../../../i18n";
 import {
   renderDocument,
@@ -320,8 +321,8 @@ export function Canvas(p: CanvasProps) {
               .filter((b) => !g.ids.includes(b.id))
               .flatMap((b) => [b.y, b.y + b.h / 2, b.y + b.h]),
           ];
-        const snapX = xs.find((v) => Math.abs(v - x) < 8),
-          snapY = ys.find((v) => Math.abs(v - y) < 8);
+        const snapX = snapObjectAxis(x, xs, 8)?.value,
+          snapY = snapObjectAxis(y, ys, 8)?.value;
         if (snapX !== undefined) {
           x = snapX;
           nextGuides.x = x;
