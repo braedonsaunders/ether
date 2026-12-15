@@ -358,8 +358,44 @@ func (c *Client) backgroundBudgetRefusal(ctx context.Context, kind string) error
 	return nil
 }
 
+// PendingHit lets a backend with its own site delay release a provisional
+// charge if playback overtakes it and it never hands off the request.
+type PendingHit struct {
+	Sent   bool
+	finish func(bool) error
+}
+type pendingHitKey struct{}
+
+func (h *PendingHit) Context(ctx context.Context) context.Context {
+	return context.WithValue(ctx, pendingHitKey{}, h)
+}
+func (h *PendingHit) Settle() error {
+	if h.finish == nil {
+		return nil
+	}
+	return h.finish(h.Sent)
+}
+
 // reserve spends a request for a backend that owns its transport.
 func (c *Client) reserve(ctx context.Context, kind string) error {
+	if keepFlight(ctx) && kind == "hit" {
+		if h, _ := ctx.Value(pendingHitKey{}).(*PendingHit); h != nil {
+			finish, err := c.reserveRequest(ctx, kind, defaultBudgetLeaseTimeout)
+			h.finish = finish
+			return err
+		}
+		if cfg := c.Config(); cfg.IsStremio() {
+			finish, err := c.reserveRequest(ctx, kind, defaultBudgetLeaseTimeout)
+			if err != nil {
+				return err
+			}
+			if err = c.waitForPacer(ctx, c.paceKey(cfg.URL)); err != nil {
+				_ = finish(false)
+				return err
+			}
+			return finish(true)
+		}
+	}
 	finish, err := reserveBudget(c, ctx, kind, 0)
 	if err != nil {
 		return err

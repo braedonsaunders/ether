@@ -200,3 +200,35 @@ func TestKeepUnsentFallbackBudget(t *testing.T) {
 		})
 	}
 }
+func TestRefusedKeepChargeDoesNotDelayPlay(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		keep := core.WithKeptBackground(t.Context())
+		s := &httpSession{delay: time.Minute} // maxRequestDelay
+		charging, refuse := make(chan struct{}), make(chan struct{})
+		keepDone := make(chan error, 1)
+		go func() {
+			_, err := s.acquireHost(keep, "https://fakepublic.invalid/", func() error {
+				close(charging)
+				<-refuse // budget I/O in progress
+				return core.ErrBudgetExhausted
+			})
+			keepDone <- err
+		}()
+		<-charging
+		start := time.Now()
+		playDone := make(chan time.Duration, 1)
+		go func() {
+			_, _ = s.pace(core.WithExplicitPlay(t.Context()))
+			playDone <- time.Since(start)
+		}()
+		synctest.Wait() // Play is now inside pace
+		close(refuse)
+		if err := <-keepDone; err == nil {
+			t.Fatal("charge was meant to be refused")
+		}
+		waited := <-playDone
+		if waited != 0 {
+			t.Fatalf("Play was delayed %v by a Keep departure that was refused", waited)
+		}
+	})
+}

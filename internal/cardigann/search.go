@@ -657,12 +657,18 @@ func (r *Runner) searchPath(ctx context.Context, p SearchPath, v vars, reserve R
 	req := request{method: method, url: target.String(), form: form, raw: raw, headers: r.headers(r.def.Search.Headers, v), follow: r.def.FollowRedirect || p.FollowRedirect}
 	if r.http.delay > 0 && core.KeepWork(ctx) {
 		// Charge only at departure, once across redirects and challenge retries.
-		req.chargeHit = sync.OnceValue(func() error { return reserve(ctx, "hit") })
+		req.hit = &newznab.PendingHit{}
+		req.chargeHit = sync.OnceValue(func() error { return reserve(req.hit.Context(ctx), "hit") })
 	} else if err := reserve(ctx, "hit"); err != nil {
 		return nil, err
 	}
 	_, version := r.session()
 	resp, err := r.http.do(ctx, req)
+	if req.hit != nil {
+		if settleErr := req.hit.Settle(); err == nil {
+			err = settleErr
+		}
+	}
 	if err != nil {
 		return nil, err
 	}

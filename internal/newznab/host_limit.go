@@ -126,6 +126,15 @@ func (l *HostLimiter) sweepPacersLocked(now time.Time) {
 	}
 }
 
+// Keep checks its budget before taking a departure. Its transport
+// or backend waits at the point of dispatch using a refundable charge.
+func (c *Client) paceBeforeHost(ctx context.Context, key string) error {
+	if keepFlight(ctx) {
+		return nil
+	}
+	return c.waitForPacer(ctx, key)
+}
+
 func (c *Client) waitForPacer(ctx context.Context, key string) error {
 	if err := c.activeCooldown(); err != nil && core.IndexerPurpose(ctx) != core.IndexerPurposeTest {
 		return err
@@ -359,21 +368,21 @@ func (c *Client) acquireHost(ctx context.Context, rawURL string) (context.Contex
 	pKey := c.paceKey(rawURL)
 	if held, _ := ctx.Value(heldHostKey{}).(*heldHost); held != nil && key != "" && held.key == key {
 		if held.paceKey != pKey {
-			if err := c.waitForPacer(ctx, pKey); err != nil {
+			if err := c.paceBeforeHost(ctx, pKey); err != nil {
 				return ctx, nil, err
 			}
 			h := &heldHost{key: key, paceKey: pKey}
 			return context.WithValue(ctx, heldHostKey{}, h), func() {}, nil
 		}
 		if !held.turn.CompareAndSwap(true, false) {
-			if err := c.waitForPacer(ctx, pKey); err != nil {
+			if err := c.paceBeforeHost(ctx, pKey); err != nil {
 				return ctx, nil, err
 			}
 		}
 		return ctx, func() {}, nil
 	}
 	// Pace before taking a host slot so a waiting request never holds one.
-	if err := c.waitForPacer(ctx, pKey); err != nil {
+	if err := c.paceBeforeHost(ctx, pKey); err != nil {
 		return ctx, nil, err
 	}
 	return c.acquireHostPaced(ctx, rawURL, pKey, true)

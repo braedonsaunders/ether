@@ -111,6 +111,7 @@ func newHTTPSession(def *Definition, origin *url.URL, hc *http.Client, flare fun
 // request is one HTTP request a definition issues.
 type request struct {
 	chargeHit func() error
+	hit       *newznab.PendingHit
 	method    string
 	url       string
 	form      []KV   // encoded in the site charset
@@ -241,31 +242,20 @@ func (s *httpSession) acquireHost(ctx context.Context, target string, chargeHit 
 		if err != nil {
 			return nil, err
 		}
-		departure, err := s.pace(ctx)
-		if err != nil {
+		// Budget I/O can block or refuse. Play must be free to depart
+		// meanwhile. Recheck the site after admission, before sending.
+		if chargeHit != nil {
+			if err := chargeHit(); err != nil {
+				release()
+				return nil, err
+			}
+			chargeHit = nil
+		}
+		if _, err := s.pace(ctx); err != nil {
 			release()
 			if err == core.ErrIndexerHostBusy {
-				continue // Another request got there first.
+				continue
 			}
-			return nil, err
-		}
-		if chargeHit == nil {
-			return release, nil
-		}
-		// Do not hold the session lock during budget I/O. Start spacing
-		// at handoff, or undo a refused departure unless overtaken.
-		err = chargeHit()
-		s.mu.Lock()
-		if s.last == departure {
-			if err != nil {
-				s.last = last
-			} else {
-				s.last = time.Now()
-			}
-		}
-		s.mu.Unlock()
-		if err != nil {
-			release()
 			return nil, err
 		}
 		return release, nil
@@ -398,6 +388,9 @@ func (s *httpSession) roundTrip(ctx context.Context, req request) (*response, er
 		releaseHost, err := s.acquireHost(ctx, target.String(), req.chargeHit)
 		if err != nil {
 			return nil, err
+		}
+		if req.hit != nil {
+			req.hit.Sent = true
 		}
 		hresp, err := client.Do(hreq)
 		if err != nil {

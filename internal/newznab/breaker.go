@@ -316,7 +316,7 @@ func (c *Client) guardSearch(ctx context.Context, hostURL string, adaptive bool,
 		return nil, err
 	}
 	pKey := c.paceKey(hostURL)
-	if err := c.waitForPacer(ctx, pKey); err != nil {
+	if err := c.paceBeforeHost(ctx, pKey); err != nil {
 		return nil, err
 	}
 	br := c.searchBreaker(ctx)

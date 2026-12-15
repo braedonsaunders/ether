@@ -828,6 +828,12 @@ func (c *Client) budgetedDo(hc *http.Client, req *http.Request, kind string) (*h
 	if err != nil {
 		return nil, false, err
 	}
+	if keepFlight(ctx) {
+		if err = c.waitForPacer(ctx, c.paceKey(req.URL.String())); err != nil {
+			_ = finish(false)
+			return nil, false, err
+		}
+	}
 	if reserved, _ := ctx.Value(searchReservedLogKey{}).(*bool); reserved != nil {
 		*reserved = true
 	}
