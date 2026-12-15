@@ -31,7 +31,7 @@ func includesIndexer(ctx context.Context, opts core.IndexerSearchOptions, id, na
 }
 
 func (v *VODIndexer) vodForSearch(ctx context.Context, req core.SearchRequest, opts core.IndexerSearchOptions) *Service {
-	if req.AttachedOnly || (req.IDs.TMDB <= 0 && req.Year <= 0) ||
+	if core.KeepWork(ctx) || req.AttachedOnly || (req.IDs.TMDB <= 0 && req.Year <= 0) ||
 		!includesIndexer(ctx, opts, vodIndexerName, vodIndexerName) {
 		return nil
 	}

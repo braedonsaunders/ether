@@ -3,12 +3,13 @@ package resolver
 import (
 	"context"
 	"errors"
+	"slices"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
-// SearchForKeep returns ranked public candidates under the stored profile.
+// SearchForKeep returns ranked public torrents under the stored profile.
 // An incomplete result can prove a match, never a definitive miss. Run only
 // the primary search, without Play's live search, rescue or health checks.
 func (s *Service) SearchForKeep(ctx context.Context, t *core.Title, profile string) ([]core.Release, error) {
@@ -22,6 +23,7 @@ func (s *Service) SearchForKeep(ctx context.Context, t *core.Title, profile stri
 	ctx, stop := context.WithTimeout(ctx, 30*time.Second)
 	defer stop()
 	ctx = core.WithIndexerPurpose(core.WithKeptBackground(core.WithoutOnDemandStreams(ctx)), core.IndexerPurposeKeep)
+	ctx = core.WithTorrentOnlySearch(ctx)
 	ctx, coverage := core.WithSearchCoverage(ctx)
 	ctx, gather, _ := core.WithSearchGather(ctx)
 	ctx, _ = core.WithPrivateHashes(ctx)
@@ -55,6 +57,9 @@ func (s *Service) SearchForKeep(ctx context.Context, t *core.Title, profile stri
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
+	// Mixed sources, the local library and a strict pin can still supply
+	// other protocols. Do not let them change the ranking or the snapshot.
+	rows = slices.DeleteFunc(slices.Clone(rows), func(r core.Release) bool { return r.Protocol != core.ProtocolTorrent })
 	ranked, _, err := s.rankCandidatesWith(ctx, req, search, p, rows, nil, "", rankEnv{})
 	if err != nil {
 		return nil, err
@@ -68,14 +73,8 @@ func (s *Service) SearchForKeep(ctx context.Context, t *core.Title, profile stri
 		if r.Target != nil && r.Target.PackID != "" && s.titleReleaseBlocked(t.Key, r.Target.PackID) {
 			continue
 		}
-		switch r.Protocol {
-		case core.ProtocolTorrent:
-			r.InfoHash = r.TorrentInfoHash()
-			if r.InfoHash == "" || core.PrivateHashSeen(r.InfoHash) {
-				continue
-			}
-		case core.ProtocolUsenet:
-		default:
+		r.InfoHash = r.TorrentInfoHash()
+		if r.InfoHash == "" || core.PrivateHashSeen(r.InfoHash) {
 			continue
 		}
 		out = append(out, r)

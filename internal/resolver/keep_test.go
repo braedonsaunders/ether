@@ -2,6 +2,8 @@ package resolver
 
 import (
 	"context"
+
+	"fmt"
 	"slices"
 	"testing"
 
@@ -31,7 +33,13 @@ func (i *keepIndex) FinishSearch(ctx context.Context, _ core.SearchRequest, _ []
 	i.finished = true
 }
 func TestKeepSearch(t *testing.T) {
-	idx := &keepIndex{fakeIndexer: &fakeIndexer{releases: consoleReleases()}, t: t}
+	releases := consoleReleases()
+	for i, r := range releases {
+		releases[i] = torrent(r)
+		releases[i].InfoHash = fmt.Sprintf("%040x", i+1)
+	}
+	releases = append(releases, rel("nzb", "The.Signal.1999.1080p.WEB-DL.DDP5.1.H.264-GRP", 8000))
+	idx := &keepIndex{fakeIndexer: &fakeIndexer{releases: releases}, t: t}
 	s := New(idx, nil, nil, testCfg(), Options{})
 	defer s.Close()
 	ctx := t.Context()
@@ -39,7 +47,7 @@ func TestKeepSearch(t *testing.T) {
 		profile, id string
 		ok          bool
 	}{
-		{"1080p", "hd", true}, {"1080p", "uhd", false}, {"4K", "uhd", true}, {"4K", "sd720", false}, {"1080p", "cam", false},
+		{"1080p", "hd", true}, {"1080p", "uhd", false}, {"4K", "uhd", true}, {"4K", "sd720", false}, {"1080p", "cam", false}, {"1080p", "nzb", false},
 	} {
 		rows, err := s.SearchForKeep(ctx, matrixTitle(), tc.profile)
 		if err != nil || !idx.finished || slices.ContainsFunc(rows, func(r core.Release) bool { return r.ID == tc.id }) != tc.ok {
