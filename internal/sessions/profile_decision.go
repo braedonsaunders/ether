@@ -1280,7 +1280,7 @@ func (b *Broker) allowsOriginalRuntime(info core.MediaInfo, req frontend.PlanReq
 		return false
 	}
 	v := info.Video()
-	return v == nil || !v.DolbyVision || v.DolbyVisionProfile != 7 ||
+	return v == nil || !v.DolbyVision || v.DolbyVisionProfile != 7 || req.Caps.DV7Declared ||
 		!req.Caps.DV81Declared && !slices.Contains(req.Caps.DVProfileVariants, "8.1") ||
 		b.deps.Transcoder == nil || !b.deps.Transcoder.Decide(info, req.Caps, req.Intent.Options).ConvertDolbyVision
 }
