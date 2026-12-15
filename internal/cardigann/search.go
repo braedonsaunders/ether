@@ -655,17 +655,10 @@ func (r *Runner) searchPath(ctx context.Context, p SearchPath, v vars, reserve R
 		return nil, fmt.Errorf("%s: search method %q is not supported", r.def.Name, m)
 	}
 	req := request{method: method, url: target.String(), form: form, raw: raw, headers: r.headers(r.def.Search.Headers, v), follow: r.def.FollowRedirect || p.FollowRedirect}
-	// Skip before charging a hit. Play may still arrive during host
-	// admission, so pace checks again at departure.
-	if s := r.http; s.delay > 0 && core.KeepWork(ctx) {
-		s.mu.Lock()
-		busy := s.playing > 0
-		s.mu.Unlock()
-		if busy {
-			return nil, core.ErrIndexerHostBusy
-		}
-	}
-	if err := reserve(ctx, "hit"); err != nil {
+	if r.http.delay > 0 && core.KeepWork(ctx) {
+		// Charge only at departure, once across redirects and challenge retries.
+		req.chargeHit = sync.OnceValue(func() error { return reserve(ctx, "hit") })
+	} else if err := reserve(ctx, "hit"); err != nil {
 		return nil, err
 	}
 	_, version := r.session()

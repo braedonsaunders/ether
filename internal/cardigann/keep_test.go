@@ -54,23 +54,27 @@ func TestKeepRequestDelay(t *testing.T) {
 		s := &httpSession{delay: time.Minute}
 		cancelled, cancel := context.WithCancel(ctx)
 		cancel()
-		if err := s.pace(cancelled); !errors.Is(err, context.Canceled) || !s.last.IsZero() {
+		if _, err := s.pace(cancelled); !errors.Is(err, context.Canceled) || !s.last.IsZero() {
 			t.Errorf("cancelled Keep took a departure: %v, %v", err, s.last)
+		}
+		_, err := s.acquireHost(ctx, "https://fakepublic.invalid/", func() error { return core.ErrBudgetExhausted })
+		if !errors.Is(err, core.ErrBudgetExhausted) || !s.last.IsZero() {
+			t.Fatal("budget refusal took a departure", err, s.last)
 		}
 		s.last = time.Now()
 		last := s.last
-		if err := s.pace(ctx); !errors.Is(err, core.ErrIndexerHostBusy) || !s.last.Equal(last) {
+		if _, err := s.pace(ctx); !errors.Is(err, core.ErrIndexerHostBusy) || !s.last.Equal(last) {
 			t.Errorf("Keep reserved a future departure: %v, %v", err, s.last)
 		}
 		// Play can still take the next departure while Keep waits.
 		waiting, stop := context.WithCancel(ctx)
 		done := make(chan error, 1)
 		go func() {
-			_, err := s.acquireHost(waiting, "https://fakepublic.invalid/")
+			_, err := s.acquireHost(waiting, "https://fakepublic.invalid/", nil)
 			done <- err
 		}()
 		synctest.Wait()
-		if err := s.pace(core.WithExplicitPlay(ctx)); err != nil || time.Since(last) != s.delay {
+		if _, err := s.pace(core.WithExplicitPlay(ctx)); err != nil || time.Since(last) != s.delay {
 			t.Fatal("Play queued behind Keep", err)
 		}
 		stop()
@@ -78,11 +82,11 @@ func TestKeepRequestDelay(t *testing.T) {
 			t.Fatal("Keep cancelled while waiting", err)
 		}
 		time.Sleep(s.delay)
-		if err := s.pace(ctx); err != nil {
+		if _, err := s.pace(ctx); err != nil {
 			t.Fatal(err)
 		}
 		sent := time.Now()
-		if err := s.pace(core.WithExplicitPlay(ctx)); err != nil || time.Since(sent) != s.delay {
+		if _, err := s.pace(core.WithExplicitPlay(ctx)); err != nil || time.Since(sent) != s.delay {
 			t.Fatal("departure spacing", err, time.Since(sent))
 		}
 	})
@@ -141,9 +145,58 @@ func TestKeepDelayedSeasonFallback(t *testing.T) {
 			return w.Result(), nil
 		})
 		ctx, coverage := core.WithSearchCoverage(core.WithKeptBackground(t.Context()))
-		rows, err := r.Search(ctx, core.SearchRequest{Type: core.TypeEpisode, Title: "Signal", Season: 1, Episode: 2}, nil, nil, nil)
+		var b budget
+		rows, err := r.Search(ctx, core.SearchRequest{Type: core.TypeEpisode, Title: "Signal", Season: 1, Episode: 2}, nil, nil, b.reserve)
+		if b.hits != 2 {
+			t.Fatalf("charged %d hits for two requests", b.hits)
+		}
 		if err != nil || coverage.Incomplete() || len(rows) != 1 || !strings.Contains(rows[0].Name, "S01.COMPLETE") {
 			t.Fatalf("fallback got %v, %v", rows, err)
 		}
 	})
+}
+
+func TestKeepUnsentFallbackBudget(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		want error
+	}{{"cancel", context.Canceled}, {"active Play", core.ErrIndexerHostBusy}} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				def := loadDef(t, "public.yml")
+				def.RequestDelay = 5
+				def.Search.KeywordsFilters = nil
+				r := testRunner(t, def, "https://fakepublic.invalid/", runnerSetup{})
+				sent := 0
+				r.http.client.Transport = keepTransport(func(*http.Request) (*http.Response, error) {
+					sent++
+					w := httptest.NewRecorder()
+					w.WriteString(`<table id="torrents"><tbody></tbody></table>`)
+					return w.Result(), nil
+				})
+				q := core.SearchRequest{Type: core.TypeEpisode, Title: "Signal", Season: 1, Episode: 2}
+				ctx, cancel := context.WithCancel(core.WithKeptBackground(t.Context()))
+				defer cancel()
+				var b budget
+				done := make(chan error, 1)
+				go func() {
+					_, err := r.Search(ctx, q, nil, nil, b.reserve)
+					done <- err
+				}()
+				synctest.Wait() // Empty primary sent, fallback waiting for the site delay.
+				if tc.want == context.Canceled {
+					cancel()
+				} else {
+					_, _ = r.Search(core.WithExplicitPlay(t.Context()), q, nil, nil, func(context.Context, string) error {
+						time.Sleep(r.http.delay)
+						synctest.Wait()
+						return core.ErrIndexerHostBusy
+					})
+				}
+				if err := <-done; !errors.Is(err, tc.want) || sent != 1 || b.hits != 1 {
+					t.Fatalf("sent %d, charged %d, err %v", sent, b.hits, err)
+				}
+			})
+		})
+	}
 }

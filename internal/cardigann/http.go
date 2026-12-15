@@ -110,6 +110,7 @@ func newHTTPSession(def *Definition, origin *url.URL, hc *http.Client, flare fun
 
 // request is one HTTP request a definition issues.
 type request struct {
+	chargeHit func() error
 	method    string
 	url       string
 	form      []KV   // encoded in the site charset
@@ -176,10 +177,10 @@ func (s *httpSession) userAgent() string {
 	return s.ua
 }
 
-// pace waits out the definition's request delay.
-func (s *httpSession) pace(ctx context.Context) error {
+// pace returns the departure it claimed after waiting out the site delay.
+func (s *httpSession) pace(ctx context.Context) (time.Time, error) {
 	if s.delay <= 0 {
-		return nil
+		return time.Time{}, nil
 	}
 	s.mu.Lock()
 	wait := time.Until(s.last.Add(s.delay))
@@ -188,41 +189,42 @@ func (s *httpSession) pace(ctx context.Context) error {
 		// admission, just before handing the request to the HTTP client.
 		if err := ctx.Err(); err != nil {
 			s.mu.Unlock()
-			return err
+			return time.Time{}, err
 		}
 		if s.playing != 0 || wait > 0 {
 			s.mu.Unlock()
-			return core.ErrIndexerHostBusy
+			return time.Time{}, core.ErrIndexerHostBusy
 		}
 	}
 	if wait < 0 {
 		wait = 0
 	}
-	s.last = time.Now().Add(wait)
+	departure := time.Now().Add(wait)
+	s.last = departure
 	s.mu.Unlock()
 	if wait == 0 {
-		return nil
+		return departure, nil
 	}
 	t := time.NewTimer(wait)
 	defer t.Stop()
 	select {
 	case <-t.C:
-		return nil
+		return departure, nil
 	case <-ctx.Done():
-		return ctx.Err()
+		return time.Time{}, ctx.Err()
 	}
 }
 
 // Keep waits out the site delay without holding a host slot or reserving
 // a departure. Play can overtake a waiting fallback at any time.
-func (s *httpSession) acquireHost(ctx context.Context, target string) (func(), error) {
+func (s *httpSession) acquireHost(ctx context.Context, target string, chargeHit func() error) (func(), error) {
 	if s.delay <= 0 || !core.KeepWork(ctx) {
 		return s.hosts.Acquire(ctx, target, s.site)
 	}
 	for {
 		s.mu.Lock()
-		playing := s.playing > 0
-		wait := time.Until(s.last.Add(s.delay))
+		playing, last := s.playing > 0, s.last
+		wait := time.Until(last.Add(s.delay))
 		s.mu.Unlock()
 		if playing {
 			return nil, core.ErrIndexerHostBusy
@@ -239,14 +241,34 @@ func (s *httpSession) acquireHost(ctx context.Context, target string) (func(), e
 		if err != nil {
 			return nil, err
 		}
-		if err = s.pace(ctx); err == nil {
-			return release, nil
-		}
-		release()
-		if err != core.ErrIndexerHostBusy {
+		departure, err := s.pace(ctx)
+		if err != nil {
+			release()
+			if err == core.ErrIndexerHostBusy {
+				continue // Another request got there first.
+			}
 			return nil, err
 		}
-		// Another request got there first. Recheck Play and the delay.
+		if chargeHit == nil {
+			return release, nil
+		}
+		// Do not hold the session lock during budget I/O. Start spacing
+		// at handoff, or undo a refused departure unless overtaken.
+		err = chargeHit()
+		s.mu.Lock()
+		if s.last == departure {
+			if err != nil {
+				s.last = last
+			} else {
+				s.last = time.Now()
+			}
+		}
+		s.mu.Unlock()
+		if err != nil {
+			release()
+			return nil, err
+		}
+		return release, nil
 	}
 }
 
@@ -331,7 +353,7 @@ func (s *httpSession) roundTrip(ctx context.Context, req request) (*response, er
 	hopHeaders := req.headers
 	for hop := 0; ; hop++ {
 		if !core.KeepWork(ctx) {
-			if err := s.pace(ctx); err != nil {
+			if _, err := s.pace(ctx); err != nil {
 				return nil, err
 			}
 		}
@@ -373,7 +395,7 @@ func (s *httpSession) roundTrip(ctx context.Context, req request) (*response, er
 		if s.log != nil {
 			s.log.Debug("cardigann request", "site", s.site, "method", method, "host", target.Host, "path", target.Path)
 		}
-		releaseHost, err := s.acquireHost(ctx, target.String())
+		releaseHost, err := s.acquireHost(ctx, target.String(), req.chargeHit)
 		if err != nil {
 			return nil, err
 		}
