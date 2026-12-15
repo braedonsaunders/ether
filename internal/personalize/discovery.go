@@ -48,7 +48,7 @@ func discoveryIdentity(t *core.Title) core.RatingKey {
 	return t.Key
 }
 func (d *Discovery) visible(u *core.User, t *core.Title) bool {
-	if u == nil || t == nil || t.Adult || contentrating.Exceeds(t.ContentRating, u.MaxContentRating) {
+	if u == nil || t == nil {
 		return false
 	}
 	section := core.LibraryMovies
@@ -63,6 +63,15 @@ func (d *Discovery) visible(u *core.User, t *core.Title) bool {
 		if !ok {
 			return false
 		}
+	}
+	return d.policyAllowed(u, t)
+}
+
+// policyAllowed checks rating and safety policy without library access. A title
+// can belong to a custom library, so its type alone does not name its library.
+func (d *Discovery) policyAllowed(u *core.User, t *core.Title) bool {
+	if u == nil || t == nil || t.Adult || contentrating.Exceeds(t.ContentRating, u.MaxContentRating) {
+		return false
 	}
 	return d.allowed == nil || d.allowed(u, t)
 }
@@ -94,7 +103,9 @@ func (d *Discovery) ContinueAllowed(ctx context.Context, uid int64, t *core.Titl
 	return e == nil && n == 0
 }
 
-// FilterContinue deduplicates episodes by their parent show's TMDB identity.
+// FilterContinue deduplicates episodes by their parent show's TMDB identity and
+// drops dismissed and disallowed titles. Callers have already checked that the
+// viewer can open a library holding each title.
 func (d *Discovery) FilterContinue(ctx context.Context, u *core.User, titles []core.Title) []core.Title {
 	out := []core.Title{}
 	if u == nil {
@@ -128,7 +139,7 @@ func (d *Discovery) FilterContinue(ctx context.Context, u *core.User, titles []c
 	seen := map[core.RatingKey]bool{}
 	for _, t := range titles {
 		k := discoveryIdentity(&t)
-		if seen[k] || !d.visible(u, &t) || hidden[k] {
+		if seen[k] || !d.policyAllowed(u, &t) || hidden[k] {
 			continue
 		}
 		seen[k] = true
