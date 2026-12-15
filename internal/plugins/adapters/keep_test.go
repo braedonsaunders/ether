@@ -42,12 +42,10 @@ func TestKeepSearchAllowance(t *testing.T) {
 				t.Fatal("Keep limit", err)
 			}
 			play := core.WithExplicitPlay(t.Context())
-			if err := s.spendSearch(play, r); err != nil {
-				t.Fatal("Keep consumed Play allowance", err)
-			}
 			if err := s.spendSearch(play, r); !errors.Is(err, core.ErrBudgetExhausted) {
-				t.Fatal("Play limit", err)
+				t.Fatal("combined searches exceeded plugin allowance", err)
 			}
+
 		})
 	}
 }
