@@ -45,11 +45,11 @@ func choose(t *core.Title, r core.Release, files []debrid.KeepFile) (debrid.File
 	if err != nil || chosen.Size <= 0 || !selection.Covers(chosen.Path) {
 		return chosen, selection, false
 	}
-	// Without a ranked target there is no release season to disambiguate
-	// a bare E02. Absolute numbers and all resolved targets use the chooser.
-	if t.Type == core.TypeEpisode && r.Target == nil && t.Season > 0 && t.AbsoluteEpisode == 0 {
+	// A ranked target identifies the requested season, not the season
+	// of an unqualified E02 inside a multi-season pack.
+	if t.Type == core.TypeEpisode && t.Season > 0 {
 		info := releaseparse.Parse(path.Base(chosen.Path))
-		if len(info.Episodes) > 0 && len(info.Seasons) == 0 && len(releaseparse.FolderSeasons(chosen.Path)) == 0 {
+		if len(info.Episodes) > 0 && len(info.Seasons) == 0 && len(releaseparse.FolderSeasons(chosen.Path)) != 1 {
 			return chosen, selection, false
 		}
 	}

@@ -63,7 +63,11 @@ func TestFileFit(t *testing.T) {
 		{"duplicate", episode, []debrid.KeepFile{file(member), file(member)}, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f, _, ok := choose(&tc.title, core.Release{}, tc.files)
+			release := core.Release{}
+			if tc.title.Type == core.TypeEpisode {
+				release = pack
+			}
+			f, _, ok := choose(&tc.title, release, tc.files)
 			if ok != (tc.want != "") || ok && f.Path != tc.want {
 				t.Fatal(f, ok)
 			}
