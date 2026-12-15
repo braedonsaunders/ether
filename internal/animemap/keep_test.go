@@ -104,3 +104,67 @@ func TestKeepAnimeLane(t *testing.T) {
 		})
 	}
 }
+
+func TestKeepMapLifetime(t *testing.T) {
+	for _, mode := range []string{"caller deadline", "caller cancelled", "fetch timeout", "disk"} {
+		t.Run(mode, func(t *testing.T) {
+			dir := t.TempDir()
+			synctest.Test(t, func(t *testing.T) {
+				var hits atomic.Int32
+				release := make(chan struct{})
+				opts := Options{URL: "https://map.invalid/primary", CacheDir: dir, Timeout: 90 * time.Second}
+				opts.Client = &http.Client{Transport: mapTransport(func(r *http.Request) (*http.Response, error) {
+					hits.Add(1)
+					select {
+					case <-release:
+					case <-r.Context().Done():
+						return nil, r.Context().Err()
+					}
+					return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(fixture))}, nil
+				})}
+				req := ep(1000, 3, 14, 14)
+				keep := core.WithKeptBackground(t.Context())
+				if mode == "disk" {
+					close(release)
+					if _, ok, err := New(opts).LookupCour(t.Context(), req); !ok || err != nil {
+						t.Fatal(err)
+					}
+					before := hits.Load()
+					if _, ok, err := New(opts).LookupCour(keep, req); !ok || err != nil || hits.Load() != before {
+						t.Fatal("ignored disk snapshot", err)
+					}
+					return
+				}
+				s := New(opts)
+				ctx, cancel := context.WithTimeout(keep, 30*time.Second)
+				defer cancel()
+				go func() { _, _, _ = s.LookupCour(ctx, req) }()
+				synctest.Wait()
+				if hits.Load() == 0 {
+					t.Fatal("refresh never started")
+				}
+				if mode == "caller cancelled" {
+					cancel()
+				} else {
+					time.Sleep(40 * time.Second)
+				}
+				synctest.Wait()
+				if mode == "fetch timeout" {
+					time.Sleep(opts.Timeout)
+					synctest.Wait()
+					before := hits.Load()
+					close(release)
+					if _, ok, _ := s.LookupCour(keep, req); ok || hits.Load() != before {
+						t.Fatal("own timeout must consume the interval")
+					}
+					return
+				}
+				close(release)
+				synctest.Wait()
+				if _, ok, err := s.LookupCour(keep, req); !ok || err != nil {
+					t.Fatal("caller stopped refresh and charged interval", err)
+				}
+			})
+		})
+	}
+}

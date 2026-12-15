@@ -54,7 +54,7 @@ func (s *Service) load(ctx context.Context) (*index, error) {
 		if idx := s.idx.Load(); idx != nil {
 			return idx, nil
 		}
-		idx, err := s.keepLoad.Do(ctx, struct{}{}, s.loadForKeep)
+		idx, err := s.keepLoad.DoDetached(ctx, struct{}{}, s.loadForKeep)
 		if err != nil {
 			core.NoteKeepEvidenceGap(ctx)
 		}
@@ -126,6 +126,25 @@ func (s *Service) load(ctx context.Context) (*index, error) {
 func (s *Service) loadForKeep(ctx context.Context) (*index, error) {
 	if idx := s.idx.Load(); idx != nil {
 		return idx, nil
+	}
+	// Decode on private state. A Play must never take a lock behind a
+	// Keep disk read, even if the startup warm-up has not yet run.
+	if s.opts.CacheDir != "" {
+		disk := &Service{opts: s.opts}
+		disk.loadDiskLocked()
+		if idx := disk.idx.Load(); idx != nil {
+			s.mu.Lock()
+			if s.idx.Load() == nil && s.loading == nil && !s.diskChecked {
+				s.feeds, s.legacy, s.diskChecked = disk.feeds, disk.legacy, true
+				s.idx.Store(idx)
+			}
+			current := s.idx.Load()
+			s.mu.Unlock()
+			if current != nil {
+				return current, nil
+			}
+			return idx, nil
+		}
 	}
 	if s.opts.Now().Before(s.keepRetry) {
 		return nil, ErrUnavailable
