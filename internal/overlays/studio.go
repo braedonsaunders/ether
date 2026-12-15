@@ -90,32 +90,33 @@ func ScopeFromContext(ctx context.Context) Scope {
 // StyleOverride holds optional field-level overrides applied by a Preset or
 // StyleRule on top of the server's base Settings.
 type StyleOverride struct {
-	Enabled         *bool  `json:"enabled,omitempty"`
-	Status          *bool  `json:"status,omitempty"`
-	Quality         *bool  `json:"quality,omitempty"`
-	Ratings         *bool  `json:"ratings,omitempty"`
-	Details         *bool  `json:"details,omitempty"`
-	EpisodeBadges   *bool  `json:"episodeBadges,omitempty"`
-	Landscape       *bool  `json:"landscape,omitempty"`
-	AgeRating       *bool  `json:"ageRating,omitempty"`
-	Style           string `json:"style,omitempty"`
-	Position        string `json:"position,omitempty"`
-	Size            string `json:"size,omitempty"`
-	Accent          string `json:"accent,omitempty"`
-	RatingStyle     string `json:"ratingStyle,omitempty"`
-	ArtworkMode     string `json:"artworkMode,omitempty"`
-	LogoSize        string `json:"logoSize,omitempty"`
-	Vignette        string `json:"vignette,omitempty"`
-	RatingLayout    string `json:"ratingLayout,omitempty"`
-	RatingPalette   string `json:"ratingPalette,omitempty"`
-	RibbonShape     string `json:"ribbonShape,omitempty"`
-	RibbonTrigger   string `json:"ribbonTrigger,omitempty"`
-	RibbonText      string `json:"ribbonText,omitempty"`
-	RibbonColor     string `json:"ribbonColor,omitempty"`
-	RibbonFinish    string `json:"ribbonFinish,omitempty"`
-	QualityStyle    string `json:"qualityStyle,omitempty"`
-	HideDenominator *bool  `json:"hideDenominator,omitempty"`
-	HideDot         *bool  `json:"hideDot,omitempty"`
+	Canvas          *CanvasDesign `json:"canvas,omitempty"`
+	Enabled         *bool         `json:"enabled,omitempty"`
+	Status          *bool         `json:"status,omitempty"`
+	Quality         *bool         `json:"quality,omitempty"`
+	Ratings         *bool         `json:"ratings,omitempty"`
+	Details         *bool         `json:"details,omitempty"`
+	EpisodeBadges   *bool         `json:"episodeBadges,omitempty"`
+	Landscape       *bool         `json:"landscape,omitempty"`
+	AgeRating       *bool         `json:"ageRating,omitempty"`
+	Style           string        `json:"style,omitempty"`
+	Position        string        `json:"position,omitempty"`
+	Size            string        `json:"size,omitempty"`
+	Accent          string        `json:"accent,omitempty"`
+	RatingStyle     string        `json:"ratingStyle,omitempty"`
+	ArtworkMode     string        `json:"artworkMode,omitempty"`
+	LogoSize        string        `json:"logoSize,omitempty"`
+	Vignette        string        `json:"vignette,omitempty"`
+	RatingLayout    string        `json:"ratingLayout,omitempty"`
+	RatingPalette   string        `json:"ratingPalette,omitempty"`
+	RibbonShape     string        `json:"ribbonShape,omitempty"`
+	RibbonTrigger   string        `json:"ribbonTrigger,omitempty"`
+	RibbonText      string        `json:"ribbonText,omitempty"`
+	RibbonColor     string        `json:"ribbonColor,omitempty"`
+	RibbonFinish    string        `json:"ribbonFinish,omitempty"`
+	QualityStyle    string        `json:"qualityStyle,omitempty"`
+	HideDenominator *bool         `json:"hideDenominator,omitempty"`
+	HideDot         *bool         `json:"hideDot,omitempty"`
 }
 
 // StyleRule scopes a poster style override to a specific library, client
@@ -332,6 +333,9 @@ func presetByID(id string) (Preset, bool) {
 // ApplyOverride merges a StyleOverride onto base settings without mutating base.
 func ApplyOverride(base Settings, ov StyleOverride) Settings {
 	out := base
+	if ov.Canvas != nil {
+		out.Canvas = ov.Canvas
+	}
 	if ov.Enabled != nil {
 		out.Enabled = *ov.Enabled
 	}
@@ -480,7 +484,7 @@ func ResolveSettings(base Settings, library, client string) Settings {
 // UsesStudioCompositor reports whether settings enable any clean-room Poster
 // Studio visual feature beyond Ether's legacy unset-studio pill renderer.
 func (v Settings) UsesStudioCompositor() bool {
-	if v.ArtworkMode != "" || v.Vignette != "" || v.RatingLayout != "" || v.RibbonShape != "" || v.RibbonTrigger != "" || v.RibbonText != "" || v.RibbonColor != "" || v.QualityStyle != "" {
+	if v.Canvas != nil || v.ArtworkMode != "" || v.Vignette != "" || v.RatingLayout != "" || v.RibbonShape != "" || v.RibbonTrigger != "" || v.RibbonText != "" || v.RibbonColor != "" || v.QualityStyle != "" {
 		return true
 	}
 	return false
@@ -574,6 +578,9 @@ func normalizeStudioSettings(v Settings) Settings {
 	} else {
 		v.Rules = nil
 	}
+	if v.Canvas != nil {
+		v.Enabled = v.hasDesign()
+	}
 	return v
 }
 
@@ -598,6 +605,9 @@ func normalizeStyleOverride(ov StyleOverride) StyleOverride {
 }
 
 func validateStudioSettings(v Settings) error {
+	if err := validateCanvas(v.Canvas); err != nil {
+		return err
+	}
 	switch v.ArtworkMode {
 	case "", ArtworkModeOriginal, ArtworkModeTextless:
 	default:

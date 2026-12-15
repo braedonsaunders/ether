@@ -39,36 +39,37 @@ func init() {
 }
 
 type Settings struct {
-	Enabled           bool        `json:"enabled"`
-	EpisodeBadges     *bool       `json:"episodeBadges"`
-	Status            bool        `json:"status"`
-	Quality           bool        `json:"quality"`
-	Ratings           bool        `json:"ratings"`
-	RatingStyle       string      `json:"ratingStyle"`
-	Details           bool        `json:"details"`
-	Personalize       bool        `json:"personalize"`
-	Localize          bool        `json:"localize"`
-	Style             string      `json:"style"`
-	Position          string      `json:"position"`
-	Accent            string      `json:"accent"`
-	Size              string      `json:"size"`
-	HideDenominator   bool        `json:"hideDenominator"`
-	HideDot           bool        `json:"hideDot"`
-	DisabledBadgeSets []string    `json:"disabledBadgeSets,omitempty"`
-	ArtworkMode       string      `json:"artworkMode,omitempty"`
-	LogoSize          string      `json:"logoSize,omitempty"`
-	Vignette          string      `json:"vignette,omitempty"`
-	RatingLayout      string      `json:"ratingLayout,omitempty"`
-	RatingPalette     string      `json:"ratingPalette,omitempty"`
-	RibbonShape       string      `json:"ribbonShape,omitempty"`
-	RibbonTrigger     string      `json:"ribbonTrigger,omitempty"`
-	RibbonText        string      `json:"ribbonText,omitempty"`
-	RibbonColor       string      `json:"ribbonColor,omitempty"`
-	RibbonFinish      string      `json:"ribbonFinish,omitempty"`
-	QualityStyle      string      `json:"qualityStyle,omitempty"`
-	Landscape         bool        `json:"landscape,omitempty"`
-	AgeRating         *bool       `json:"ageRating,omitempty"`
-	Rules             []StyleRule `json:"rules,omitempty"`
+	Enabled           bool          `json:"enabled"`
+	EpisodeBadges     *bool         `json:"episodeBadges"`
+	Status            bool          `json:"status"`
+	Quality           bool          `json:"quality"`
+	Ratings           bool          `json:"ratings"`
+	RatingStyle       string        `json:"ratingStyle"`
+	Details           bool          `json:"details"`
+	Personalize       bool          `json:"personalize"`
+	Localize          bool          `json:"localize"`
+	Style             string        `json:"style"`
+	Position          string        `json:"position"`
+	Accent            string        `json:"accent"`
+	Size              string        `json:"size"`
+	HideDenominator   bool          `json:"hideDenominator"`
+	HideDot           bool          `json:"hideDot"`
+	DisabledBadgeSets []string      `json:"disabledBadgeSets,omitempty"`
+	ArtworkMode       string        `json:"artworkMode,omitempty"`
+	LogoSize          string        `json:"logoSize,omitempty"`
+	Vignette          string        `json:"vignette,omitempty"`
+	RatingLayout      string        `json:"ratingLayout,omitempty"`
+	RatingPalette     string        `json:"ratingPalette,omitempty"`
+	RibbonShape       string        `json:"ribbonShape,omitempty"`
+	RibbonTrigger     string        `json:"ribbonTrigger,omitempty"`
+	RibbonText        string        `json:"ribbonText,omitempty"`
+	RibbonColor       string        `json:"ribbonColor,omitempty"`
+	RibbonFinish      string        `json:"ribbonFinish,omitempty"`
+	QualityStyle      string        `json:"qualityStyle,omitempty"`
+	Landscape         bool          `json:"landscape,omitempty"`
+	AgeRating         *bool         `json:"ageRating,omitempty"`
+	Canvas            *CanvasDesign `json:"canvas,omitempty"`
+	Rules             []StyleRule   `json:"rules,omitempty"`
 }
 
 func (v Settings) BadgesOnEpisodes() bool { return v.EpisodeBadges == nil || *v.EpisodeBadges }
@@ -573,14 +574,14 @@ func (s *Service) PosterSized(ctx context.Context, u *core.User, t *core.Title, 
 		return nil, "", err
 	}
 	plan := s.presentation(ctx, u, t, cfg, lang)
-	if cfg.UsesStudioCompositor() {
+	if preview, _ := ctx.Value(canvasPreviewKey{}).(*canvasPreview); cfg.UsesStudioCompositor() && cfg.Enabled || preview != nil && cfg.Enabled {
 		var logoBytes []byte
 		if cfg.ArtworkMode == ArtworkModeTextless && t.LogoPath != "" && t.Type != core.TypeEpisode {
 			if rawLogo, _, lerr := s.metadataImage(ctx, t.LogoPath, 500); lerr == nil {
 				logoBytes = rawLogo
 			}
 		}
-		if !plan.Elements.hasVisualContent(cfg, len(logoBytes) > 0) && len(plan.Labels) == 0 {
+		if preview == nil && cfg.Canvas == nil && !plan.Elements.hasVisualContent(cfg, len(logoBytes) > 0) && len(plan.Labels) == 0 {
 			return data, ct, nil
 		}
 		return s.compositeStudioSized(ctx, data, plan.Elements, plan.Labels, logoBytes, cfg, width)
@@ -626,7 +627,7 @@ func (s *Service) compositeStudioSized(ctx context.Context, data []byte, element
 	if err := ctx.Err(); err != nil {
 		return nil, "", err
 	}
-	if kitimages.NoStore(ctx) {
+	if preview, _ := ctx.Value(canvasPreviewKey{}).(*canvasPreview); preview != nil || kitimages.NoStore(ctx) {
 		result, err := s.renderStudioPoster(ctx, data, elements, labels, logoBytes, settings, width)
 		return result, "image/jpeg", err
 	}
@@ -655,7 +656,7 @@ func pixelStyle(v Settings, hasLabels bool) [5]string {
 
 func studioPixelStyle(v Settings) []any {
 	return []any{
-		v.RibbonTrigger, v.RibbonText, v.RibbonColor,
+		v.RibbonTrigger, v.RibbonText, v.RibbonColor, v.Canvas,
 		v.ArtworkMode,
 		v.LogoSize,
 		v.Vignette,
@@ -762,14 +763,14 @@ func (s *Service) LandscapeCard(ctx context.Context, u *core.User, t *core.Title
 		return data, ct, nil
 	}
 	plan := s.presentation(ctx, u, t, cfg, lang)
-	if cfg.UsesStudioCompositor() {
+	if preview, _ := ctx.Value(canvasPreviewKey{}).(*canvasPreview); cfg.UsesStudioCompositor() && cfg.Enabled || preview != nil && cfg.Enabled {
 		var logoBytes []byte
 		if cfg.ArtworkMode == ArtworkModeTextless && t.LogoPath != "" && t.Type != core.TypeEpisode {
 			if rawLogo, _, lerr := s.metadataImage(ctx, t.LogoPath, 500); lerr == nil {
 				logoBytes = rawLogo
 			}
 		}
-		if !plan.Elements.hasVisualContent(cfg, len(logoBytes) > 0) && len(plan.Labels) == 0 {
+		if preview == nil && cfg.Canvas == nil && !plan.Elements.hasVisualContent(cfg, len(logoBytes) > 0) && len(plan.Labels) == 0 {
 			return data, ct, nil
 		}
 		return s.compositeStudioSized(ctx, data, plan.Elements, plan.Labels, logoBytes, cfg, width)

@@ -620,16 +620,16 @@ func (s *Service) paintStudio(ctx context.Context, dst *image.RGBA, elements Pos
 	customAccent := parseHexAccent(cfg.Accent)
 	scoreColor := scoreTierColor(elements.NumericScore, cfg.RatingPalette, posterAccent, customAccent)
 
-	// 1. Vignette scrim (artwork-tinted or dark cinema scrim)
+	var layers []studioLayer
 	if cfg.Vignette == VignetteTinted || cfg.Vignette == VignetteDark {
 		base := color.NRGBA{R: 9, G: 13, B: 20, A: 255}
 		if cfg.Vignette == VignetteTinted {
 			base = tint
 		}
-		paintStudioVignette(dst, base)
-	}
-	if err := ctx.Err(); err != nil {
-		return err
+		layers = append(layers, studioLayer{"vignette", func(target *image.RGBA) error {
+			paintStudioVignette(target, base)
+			return nil
+		}})
 	}
 
 	// 2. Plan collision-free top zone (ribbon + quality/age) BEFORE painting.
@@ -650,47 +650,97 @@ func (s *Service) paintStudio(ctx context.Context, dst *image.RGBA, elements Pos
 			bottomReserve = sc(70)
 		}
 	}
+	bottomStrip := topPlan.ribbonShape == RibbonShapeBottom
+	if bottomStrip {
+		bottomReserve += topPlan.ribbonRect.Dy()
+	}
 	if cfg.ArtworkMode == ArtworkModeTextless && len(logoBytes) > 0 {
-		paintClearlogo(dst, logoBytes, cfg.LogoSize, bottomReserve, scale)
+		layers = append(layers, studioLayer{"logo", func(target *image.RGBA) error {
+			paintClearlogo(target, logoBytes, cfg.LogoSize, bottomReserve, scale)
+			return nil
+		}})
 	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-
-	// 4. Paint ribbon and quality mark from the unified collision-free plan.
 	if topPlan.ribbonText != "" {
-		if err := s.paintPlannedRibbon(dst, topPlan, cfg, tint, posterAccent, customAccent, scale); err != nil {
-			return err
+		layers = append(layers, studioLayer{"ribbon", func(target *image.RGBA) error {
+			return s.paintPlannedRibbon(target, topPlan, cfg, tint, posterAccent, customAccent, scale)
+		}})
+	}
+	showsAge := topPlan.showsAge
+	if cfg.Canvas != nil {
+		if cfg.Canvas.Objects["marks"].Hidden {
+			showsAge = false
+		}
+		if cfg.ShowAgeRating() && cfg.Canvas.Objects["age"].Scale > 0 {
+			ageCfg := cfg
+			ageCfg.Status, ageCfg.Quality, ageCfg.QualityStyle = false, true, QualityStyleAgeOnly
+			agePlan, err := s.planTopZone(w, h, elements, ageCfg, scale)
+			if err != nil {
+				return err
+			}
+			if !agePlan.qualityRect.Empty() {
+				if !topPlan.qualityRect.Empty() {
+					agePlan.qualityRect = agePlan.qualityRect.Add(image.Pt(0, topPlan.qualityRect.Max.Y))
+				}
+				layers = append(layers, studioLayer{"age", func(target *image.RGBA) error {
+					return s.paintPlannedQuality(target, agePlan, cfg, tint, scoreColor, posterAccent, customAccent, scale)
+				}})
+				showsAge = showsAge || !cfg.Canvas.Objects["age"].Hidden
+			}
+			if strings.TrimSpace(cfg.QualityStyle) == QualityStyleQualityAge && !cfg.Canvas.Objects["age"].Hidden {
+				marksCfg := cfg
+				marksCfg.QualityStyle = QualityStyleEdgePill
+				topPlan, err = s.planTopZone(w, h, elements, marksCfg, scale)
+				if err != nil {
+					return err
+				}
+			}
 		}
 	}
 	if !topPlan.qualityRect.Empty() {
-		if err := s.paintPlannedQuality(dst, topPlan, cfg, tint, scoreColor, posterAccent, customAccent, scale); err != nil {
-			return err
+		layers = append(layers, studioLayer{"marks", func(target *image.RGBA) error {
+			return s.paintPlannedQuality(target, topPlan, cfg, tint, scoreColor, posterAccent, customAccent, scale)
+		}})
+	}
+	if (cfg.Ratings || cfg.Details) && cfg.RatingLayout != RatingLayoutOff {
+		layers = append(layers, studioLayer{"ratings", func(target *image.RGBA) error {
+			if bottomStrip {
+				target = target.SubImage(image.Rect(0, 0, w, topPlan.ribbonRect.Min.Y)).(*image.RGBA)
+			}
+			switch cfg.RatingLayout {
+			case RatingLayoutFrostedBar:
+				return s.paintFrostedBar(target, elements, cfg, tint, scoreColor, showsAge, scale)
+			case RatingLayoutScoreBar:
+				return s.paintScoreBar(target, elements, cfg, tint, scoreColor, showsAge, scale)
+			case RatingLayoutMinimalist:
+				return s.paintMinimalistRating(target, elements, cfg, scoreColor, showsAge, scale)
+			case RatingLayoutClean:
+				return s.paintCleanRating(target, elements, cfg, scoreColor, showsAge, scale)
+			default:
+				return s.paintStudioPills(target, elements, cfg, tint, scoreColor, customAccent, showsAge, scale)
+			}
+		}})
+	}
+	if cfg.Canvas != nil {
+		if cfg.Canvas.Shape != "" {
+			layers = append(layers, studioLayer{"shape", func(target *image.RGBA) error {
+				rect := image.Rect(w*2/5, h*2/5, w*3/5, h*2/5+w/5)
+				radius := 0
+				if cfg.Canvas.Shape == "ellipse" {
+					radius = rect.Dx() / 2
+				}
+				fill := customAccent
+				fill.A = 225
+				rounded(target, rect, radius, fill)
+				return nil
+			}})
+		}
+		if sanitizeLabel(cfg.Canvas.Text) != "" {
+			layers = append(layers, studioLayer{"text", func(target *image.RGBA) error {
+				return s.paintPosterText(target, cfg.Canvas.Text, customAccent, scale)
+			}})
 		}
 	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-
-	// 5. Bottom ratings & details zone (content rating omitted if already in top corner).
-	if cfg.Ratings || cfg.Details {
-		switch cfg.RatingLayout {
-		case RatingLayoutFrostedBar:
-			return s.paintFrostedBar(dst, elements, cfg, tint, scoreColor, topPlan.showsAge, scale)
-		case RatingLayoutScoreBar:
-			return s.paintScoreBar(dst, elements, cfg, tint, scoreColor, topPlan.showsAge, scale)
-		case RatingLayoutMinimalist:
-			return s.paintMinimalistRating(dst, elements, cfg, scoreColor, topPlan.showsAge, scale)
-		case RatingLayoutClean:
-			return s.paintCleanRating(dst, elements, cfg, scoreColor, topPlan.showsAge, scale)
-		case RatingLayoutOff:
-			return nil
-		default:
-			// Single compact row of studio-formatted pills (cinema_glass / spotlight_solid).
-			return s.paintStudioPills(dst, elements, cfg, tint, scoreColor, customAccent, topPlan.showsAge, scale)
-		}
-	}
-	return nil
+	return paintStudioLayers(ctx, dst, cfg.Canvas, layers)
 }
 
 func paintStudioVignette(dst *image.RGBA, base color.NRGBA) {
@@ -1154,7 +1204,7 @@ func (s *Service) paintScoreBar(dst *image.RGBA, elements PosterElements, cfg Se
 
 func (s *Service) paintMinimalistRating(dst *image.RGBA, elements PosterElements, cfg Settings, scoreColor color.NRGBA, ageAlreadyShown bool, scale float64) error {
 	var parts []string
-	if elements.Year > 0 {
+	if cfg.Details && elements.Year > 0 {
 		parts = append(parts, fmt.Sprint(elements.Year))
 	}
 	if rt := primaryRatingText(elements, cfg); rt != "" {
@@ -1263,6 +1313,9 @@ func (s *Service) planStudioPillRow(w, h int, elements PosterElements, cfg Setti
 			markerW = max(9, sc(12*fScale))
 		}
 		y := h - margin - pillH
+		if cfg.Position == "top" {
+			y = margin
+		}
 		x := margin
 		var items []studioPillItem
 		allFit := true
@@ -1291,6 +1344,9 @@ func (s *Service) planStudioPillRow(w, h int, elements PosterElements, cfg Setti
 		fs := math.Max(10, 11*scale)
 		pillH := max(24, sc(30))
 		y := h - margin - pillH
+		if cfg.Position == "top" {
+			y = margin
+		}
 		bestItems = []studioPillItem{{text: labels[0], rect: image.Rect(margin, y, margin+maxRowW, y+pillH)}}
 		bestFS, bestPadX, bestMarker = fs, max(8, sc(10)), 0
 	}

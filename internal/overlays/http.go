@@ -1,12 +1,14 @@
 package overlays
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/go-chi/chi/v5"
+	"image"
 	"net/http"
 	"strconv"
 	"strings"
@@ -185,6 +187,11 @@ func (s *Service) Router(cat core.Catalog, users func(*http.Request, int64) (*co
 			reply(w, report)
 			return
 		}
+		var canvas *canvasPreview
+		if r.URL.Query().Get("layers") == "1" {
+			canvas = &canvasPreview{}
+			ctx = context.WithValue(ctx, canvasPreviewKey{}, canvas)
+		}
 		var data []byte
 		var ct string
 		if r.URL.Query().Get("aspect") == "landscape" {
@@ -194,6 +201,21 @@ func (s *Service) Router(cat core.Catalog, users func(*http.Request, int64) (*co
 		}
 		if e != nil {
 			http.Error(w, "Preview unavailable", 502)
+			return
+		}
+		if canvas != nil {
+			if canvas.Base == "" {
+				dimensions, _, err := image.DecodeConfig(bytes.NewReader(data))
+				if err != nil {
+					http.Error(w, "Preview artwork unavailable", 502)
+					return
+				}
+				canvas.Base = canvasDataURL(ct, data)
+				canvas.Width, canvas.Height = dimensions.Width, dimensions.Height
+				canvas.Layers = []CanvasLayer{}
+			}
+			w.Header().Set("Cache-Control", "private, no-store")
+			reply(w, canvas)
 			return
 		}
 		etag := fmt.Sprintf("\"%x\"", sha256.Sum256(data))
