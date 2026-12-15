@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,24 +16,32 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/animemap"
 	"github.com/braedonsaunders/ether/internal/cardigann"
+	"github.com/braedonsaunders/ether/internal/catalog"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/debrid"
+	"github.com/braedonsaunders/ether/internal/extend"
 	"github.com/braedonsaunders/ether/internal/livetv"
 	"github.com/braedonsaunders/ether/internal/newznab"
+	"github.com/braedonsaunders/ether/internal/plugins"
 	"github.com/braedonsaunders/ether/internal/plugins/adapters"
+	"github.com/braedonsaunders/ether/internal/plugins/wasm"
 	"github.com/braedonsaunders/ether/internal/resolver"
+	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/stremio"
+	"github.com/braedonsaunders/ether/internal/tmdb"
 )
 
 // Keep the production search stack. Replace external transports, the
-// installed plugin runtime and metadata callbacks with controllable answers.
+// installed source backend and the hosted ranking plugin with fixtures.
 type searchBarrier struct {
 	site     string
 	gate     chan struct{}
 	mu       sync.Mutex
 	reached  bool
+	real     bool
 	requests map[string]bool
 }
 
@@ -55,8 +64,11 @@ func (b *searchBarrier) ask(ctx context.Context, site string) error {
 	return nil
 }
 
-func (b *searchBarrier) LookupCour(ctx context.Context, _ core.SearchRequest) (core.CourMapping, bool, error) {
-	return core.CourMapping{}, false, b.ask(ctx, "cour")
+func (b *searchBarrier) dependency(ctx context.Context, site string) error {
+	if core.KeepWork(ctx) && site == b.site {
+		b.real = true
+	}
+	return b.ask(ctx, site)
 }
 
 type barrierBackend struct {
@@ -107,26 +119,49 @@ func (b barrierBackend) Search(ctx context.Context, req core.SearchRequest, rese
 	return []core.Release{r}, nil
 }
 
-type barrierRanking struct{ b *searchBarrier }
-type barrierSession struct {
-	resolver.RankingSession
-	ctx context.Context
-	b   *searchBarrier
+// The plugin logs while holding the actual hot instance. A shared
+// one-instance pool would leave the foreground score waiting.
+type barrierPlugin struct {
+	plugins.Host
+	rt plugins.HotRuntime
+	b  *searchBarrier
 }
 
-func (r barrierRanking) NewResolve(ctx context.Context, _ core.ClientCaps) resolver.RankingSession {
-	return barrierSession{ctx: ctx, b: r.b}
+func (p *barrierPlugin) Log(ctx context.Context, _ string, _ string, _ map[string]any) error {
+	return p.b.dependency(ctx, "ranking")
 }
-func (s barrierSession) Close() {}
-func (s barrierSession) Rank(_ string, _ json.RawMessage, rs []core.Release, _ []bool) []int64 {
-	if s.b.ask(s.ctx, "ranking") != nil {
-		core.NoteKeepEvidenceGap(s.ctx)
-		return nil
+func (p *barrierPlugin) HotReady(string) (plugins.HotRuntime, bool) { return p.rt, true }
+func (p *barrierPlugin) RecordRanking(ctx context.Context, _ string, _ plugins.RankingReport) {
+	if core.KeepWork(ctx) {
+		panic("Keep changed plugin health")
 	}
-	return make([]int64, len(rs))
 }
 
-func (b *searchBarrier) stack(t *testing.T) (*resolver.Service, *core.Title, func()) {
+func (b *searchBarrier) ranking(t *testing.T) adapters.Ranking {
+	t.Helper()
+	p := &barrierPlugin{b: b}
+	reg := extend.New()
+	m := plugins.Manifest{ID: "test.rank", Version: "1.0.0", Ether: &plugins.EtherBlock{
+		Runtime:     plugins.RuntimeDecl{Kind: "hosted", Entry: "rank.js"},
+		Contributes: plugins.Contributes{RankingSteps: []plugins.RankingStepMeta{{Key: "step", Label: "Step"}}},
+	}}
+	if err := reg.Register(plugins.DescriptorsFor(m)...); err != nil {
+		t.Fatal(err)
+	}
+	eng := wasm.NewEngine(quietLog())
+	t.Cleanup(func() { _ = eng.Close() })
+	rt, err := plugins.HostedRuntimeFactory(eng)(plugins.Installed{ID: m.ID, Manifest: m, Host: p, RuntimeLimits: &plugins.RuntimeLimits{PoolSize: 1}, Files: func(string) ([]byte, bool) {
+		return []byte(`globalThis.rank_key = c => { ether.log("rank"); if (!c.clientCaps.maxHeight) throw Error("offline"); return 10; };`), true
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = rt.Close() })
+	p.rt = rt.(plugins.HotRuntime)
+	return adapters.Ranking{Manager: p, Registry: reg}
+}
+
+func (b *searchBarrier) stack(t *testing.T, db *sql.DB) (*resolver.Service, *core.Title, func()) {
 	t.Helper()
 	cfg := config.Defaults(t.TempDir())
 	cfg.Quality.Default, cfg.Quality.DefaultAway = "1080p", "1080p"
@@ -209,20 +244,53 @@ func (b *searchBarrier) stack(t *testing.T) (*resolver.Service, *core.Title, fun
 	d := debrid.NewService(cfg.Debrid, debrid.Options{})
 	streams := adapters.NewStreamSources(fleet)
 	sources := debrid.NewIndexer(&livetv.VODIndexer{Inner: streams, Service: func() *livetv.Service { return nil }}, d)
-	svc := resolver.New(sources, nil, nil, cfg, resolver.Options{
-		AnimeCour: b,
-		SeriesNamesake: func(ctx context.Context, _ core.RatingKey, _ string, _ int) (bool, error) {
-			return false, b.ask(ctx, "namesake")
-		},
-		SeriesYearConflict: func(ctx context.Context, _ core.RatingKey, _ string, _ int) (bool, error) {
-			return false, b.ask(ctx, "year")
-		},
-		VerifyTitleIDs: func(ctx context.Context, _ core.MediaType, _, _ core.IDs) (resolver.TitleIDVerdict, error) {
-			return resolver.TitleIDVerified, b.ask(ctx, "ids")
-		},
-		SpecialTitles: func(context.Context, int64) []string { return []string{"Extra"} },
-	})
-	svc.SetRankingHooks(barrierRanking{b})
+	ro := resolver.Options{SeriesNamesake: func(context.Context, core.RatingKey, string, int) (bool, error) { return false, nil }, SpecialTitles: func(context.Context, int64) []string { return []string{"Extra"} }}
+	a := &App{db: db}
+	switch b.site {
+	case "cour":
+		rt := keepTransport(func(r *http.Request) (*http.Response, error) {
+			if err := b.dependency(r.Context(), "cour"); err != nil {
+				return nil, err
+			}
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`[{"type":"TV","anilist_id":1,"themoviedb_id":{"tv":1396},"season":{"tmdb":1}}]`))}, nil
+		})
+		ro.AnimeCour = stremio.NewServiceWithOptions(stremio.Options{Anime: animemap.New(animemap.Options{URL: "https://map.invalid/primary", Client: &http.Client{Transport: rt}})})
+	case "year", "ids", "namesake":
+		rt := keepTransport(func(r *http.Request) (*http.Response, error) {
+			body := `{"page":1,"total_pages":1,"results":[]}`
+			if b.site == "ids" {
+				body = `{"id":1396,"external_ids":{"tvdb_id":99999}}`
+			}
+			if err := b.dependency(r.Context(), b.site); err != nil {
+				return nil, err
+			}
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}, nil
+		})
+		a.tmdb = tmdb.New("fixture", quietLog(), tmdb.WithTestTransport(rt), tmdb.WithMaxRetries(0))
+		t.Cleanup(a.tmdb.Close)
+		if b.site == "ids" {
+			ro.VerifyTitleIDs = a.verifyTitleIDs
+			break
+		}
+		cat, err := catalog.New(db, a.tmdb, cfg.Catalog, quietLog())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(cat.Close)
+		a.catalog = cat
+		ro.SeriesYearConflict = a.seriesYearConflict
+		ro.SeriesNamesake = func(ctx context.Context, key core.RatingKey, title string, year int) (bool, error) {
+			found, err := a.seriesNamesake(ctx, key, title, year)
+			if err == nil && b.site == "namesake" {
+				err = b.dependency(ctx, "namesake")
+			}
+			return found, err
+		}
+	}
+	svc := resolver.New(sources, nil, nil, cfg, ro)
+	if b.site == "ranking" {
+		svc.SetRankingHooks(b.ranking(t))
+	}
 	return svc, title, func() { svc.Close(); d.Close(); fleet.Close() }
 }
 
@@ -238,18 +306,25 @@ func TestKeepSearchBarriers(t *testing.T) {
 	} {
 		site := tc.site
 		t.Run(site, func(t *testing.T) {
-			var baseline string
+			var baseline, laterBaseline string
+			var db *sql.DB
+			if site == "year" || site == "namesake" {
+				db = store.OpenTest(t)
+			}
 			for _, mode := range []string{"alone", "held", "failed", "cancelled"} {
 				t.Run(mode, func(t *testing.T) {
 					synctest.Test(t, func(t *testing.T) {
 						b := &searchBarrier{site: site, gate: make(chan struct{}), requests: map[string]bool{}}
-						svc, title, closeStack := b.stack(t)
+						svc, title, closeStack := b.stack(t, db)
 						defer closeStack()
 						ctx, cancel := context.WithCancel(t.Context())
 						defer cancel()
 						if mode != "alone" {
 							go func() { _, _ = svc.SearchForKeep(ctx, title, "1080p") }()
 							synctest.Wait()
+							if slices.Contains([]string{"cour", "year", "namesake", "ids", "ranking"}, site) && !b.real {
+								t.Error("barrier missed the production dependency")
+							}
 							if !b.reached {
 								close(b.gate)
 								t.Fatal("no Keep request")
@@ -294,8 +369,13 @@ func TestKeepSearchBarriers(t *testing.T) {
 						if result == "" || result != baseline {
 							t.Fatalf("Play %q, alone %q", result, baseline)
 						}
-						if later := play(); later != baseline {
-							t.Fatalf("later Play %q, alone %q", later, baseline)
+						b.requests = map[string]bool{}
+						later := play()
+						if mode == "alone" {
+							laterBaseline = later
+						}
+						if later != laterBaseline {
+							t.Fatalf("later Play %q, alone %q", later, laterBaseline)
 						}
 					})
 				})

@@ -292,3 +292,27 @@ func TestKeepPacedRefusal(t *testing.T) {
 		}
 	}
 }
+
+func TestKeepProvisionalDeparture(t *testing.T) {
+	for _, sent := range []bool{false, true} {
+		db := store.OpenTest(t)
+		cfg := budgetIndexer()
+		cfg.DailyLimit = 10
+		c := New(cfg, db, Options{})
+		ctx, cancel := context.WithCancel(core.WithKeptBackground(t.Context()))
+		var hit PendingHit
+		if err := c.reserve(hit.Context(ctx), "hit"); err != nil {
+			cancel()
+			t.Fatal(err)
+		}
+		cancel()
+		hit.Sent = sent
+		if err := hit.Settle(); err != nil {
+			t.Fatal(err)
+		}
+		usage, err := c.Remaining(t.Context())
+		if err != nil || (usage.HitsUsed > 0) != sent {
+			t.Fatalf("sent=%v usage=%v err=%v", sent, usage, err)
+		}
+	}
+}

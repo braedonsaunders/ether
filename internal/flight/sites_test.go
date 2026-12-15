@@ -155,11 +155,66 @@ func TestKeepSearchPaths(t *testing.T) {
 		for _, d := range f.Decls {
 			if fn, ok := d.(*ast.FuncDecl); ok && fn.Name.Name == name {
 				found = true
+				checkSearchContract(t, fn, fields[1])
 				break
 			}
 		}
 		if !found {
 			t.Errorf("stale path %s", fields[0])
+		}
+	}
+	if len(seen) != len(searchContracts) {
+		t.Error("incomplete treatment registry")
+	}
+}
+
+// The first word is the approved treatment. Check its implementation
+// markers too, so a surviving declaration alone cannot satisfy the trace.
+var searchContracts = map[string]string{
+	"numberedRequest":             "cached episodeNumbering cachedOnly NoteKeepEvidenceGap",
+	"ReleasePreference":           "cached QueryRowContext",
+	"SearchNumbering":             "cached group cachedOnly",
+	"LookupCached":                "cached canonical lookup !fetch",
+	"ReleaseEpisodeLayout":        "cached readEpisodeLayout canonicalReleaseEpisodeLayout",
+	"libraryCandidates":           "cached Search bypass NotePrivate",
+	"rankingSession":              "lane NewResolve",
+	"verifiedReleases":            "shared verifiedAmong",
+	"verifiedAmongAt":             "shared verificationEpoch NoteKeepEvidenceGap",
+	"subtitleVerdicts":            "shared subMiss NoteKeepEvidenceGap",
+	"seriesYearConflict":          "lane KeepWork SearchTVByYear",
+	"SearchAll":                   "outside searchWithOpts",
+	"hydrateSlice":                "outside hydrateTitleFacts",
+	"FillPosters":                 "outside TMDBConfigured",
+	"SeriesNamesake":              "cached QueryContext !SearchAll",
+	"prepareTitleIDVerifications": "lane verifyTitleIDs NoteKeepEvidenceGap",
+	"LookupCour":                  "lane load lookupCour",
+	"seaDexForRank":               "lane KeepWork enqueueSeaDexJob NoteKeepEvidenceGap",
+	"LookupSpecial":               "cached KeepWork NoteSearchIncomplete",
+	"RankBatch":                   "lane KeepWork hotFor",
+	"CondMatch":                   "lane KeepWork hotFor",
+	"CallDetailed":                "lane KeepWork keepSvc",
+	"callOnce":                    "lane KeepWork recordFailure",
+	"Call":                        "outside KeepWork ErrSourceUnavailable",
+}
+
+func checkSearchContract(t *testing.T, fn *ast.FuncDecl, treatment string) {
+	t.Helper()
+	terms := strings.Fields(searchContracts[fn.Name.Name])
+	if len(terms) == 0 || terms[0] != treatment {
+		t.Errorf("unexpected treatment %s for %s", treatment, fn.Name)
+		return
+	}
+	ids := map[string]bool{}
+	ast.Inspect(fn.Body, func(n ast.Node) bool {
+		if id, ok := n.(*ast.Ident); ok {
+			ids[id.Name] = true
+		}
+		return true
+	})
+	for _, term := range terms[1:] {
+		name, forbidden := strings.CutPrefix(term, "!")
+		if ids[name] == forbidden {
+			t.Errorf("%s %s lost guard %s", treatment, fn.Name, term)
 		}
 	}
 }

@@ -283,3 +283,23 @@ func TestKeepObservationLimit(t *testing.T) {
 		})
 	}
 }
+
+func TestKeepMissingRankWaits(t *testing.T) {
+	// A missing ranking input is retryable for as long as the source
+	// stays down. It consumes no add attempt and needs no owner action.
+	for _, picked := range []bool{false, true} {
+		j := keep.Job{}
+		if picked {
+			j.Reason = keep.ReasonPicked
+			j.ResumeRelease = "choice"
+		}
+		for day := range 31 {
+			now := time.Unix(1800000000, 0).AddDate(0, 0, day)
+			j = resolve(j, event{now: now, result: Result{Verdict: Retry, Err: core.ErrSourceUnavailable}})
+			state := keep.StateOf(keep.Input{Job: j.Outcome})
+			if j.Adds != 0 || j.Status != keep.JobParked || state.Kind != keep.NotHeld || state.Detail != keep.Waiting {
+				t.Fatal(day, j, state)
+			}
+		}
+	}
+}
