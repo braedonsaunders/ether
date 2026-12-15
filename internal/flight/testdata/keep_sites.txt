@@ -109,7 +109,7 @@ resolver.QualitySyncer.sem outside No acquisition, health race, refill or backgr
 resolver.Service.bookkeepingIdle outside No acquisition, health race, refill or background discovery.
 resolver.Service.refills outside No acquisition, health race, refill or background discovery.
 resolver.Service.releaseTitleIdle outside No acquisition, health race, refill or background discovery.
-resolver.Service.seaDexIdle cached No Keep refresh or wait.
+resolver.seaDexWork.idle lane Independent bounded workers and failure state.
 resolver.candidateCheck.done outside No acquisition, health race, refill or background discovery.
 resolver.candidateCheck.startNow outside No acquisition, health race, refill or background discovery.
 resolver.inflight.done outside No acquisition, health race, refill or background discovery.

@@ -16,7 +16,7 @@ catalog/posters:FillPosters outside R1 No poster work from catalogue search.
 catalog/namesakes:SeriesNamesake cached R3 Local SQL, missing answers fail closed.
 resolver/title_ids:prepareTitleIDVerifications lane R3 Independent TMDB and TVmaze flights, complete verdicts only.
 animemap/animemap:LookupCour lane R3 Cold load on own interval, validated snapshots only.
-resolver/seadex:seaDexForRank cached R3 No queued work, missing or stale entries withhold ranking.
+resolver/seadex:seaDexForRank lane D2 Separate queues, complete stale answers remain usable.
 stremio/special_mapping:LookupSpecial cached R3 No metadata flight, only independent prefixes can answer.
 plugins/wasm/hot:RankBatch lane R5 Dedicated lazy instance, bypass shared release and config keys.
 plugins/wasm/hot:CondMatch lane R5 Keep cannot reuse or publish a predicate across different client facts.

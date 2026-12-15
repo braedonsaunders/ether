@@ -102,6 +102,13 @@ type seaDexKeyCache struct {
 	updatedAt time.Time
 }
 
+type seaDexWork struct {
+	queue   []seaDexJob
+	pending map[string]bool
+	running bool
+	idle    chan struct{}
+}
+
 type seaDexJob struct {
 	dedupKey string
 	reqKey   string
@@ -176,11 +183,14 @@ func (s *Service) seaDexForRank(ctx context.Context, sreq core.SearchRequest, al
 		return nil
 	}
 	now := s.now()
+	// Keep never enqueues on the playback worker. Both lanes can rank
+	// with a stale complete entry while revalidating it.
+	keep := core.KeepWork(ctx) && !core.LocalResponse(ctx)
 	alID, known := s.cachedSeaDexAniListID(ctx, reqKey, sreq, now)
 	if !known {
 		core.NoteKeepEvidenceGap(ctx)
-		if allowFetch {
-			s.enqueueSeaDexJob(seaDexJob{dedupKey: "k:" + reqKey, reqKey: reqKey, sreq: sreq})
+		if keep || allowFetch {
+			s.enqueueSeaDexJob(keep, seaDexJob{dedupKey: "k:" + reqKey, reqKey: reqKey, sreq: sreq})
 		}
 		return nil
 	}
@@ -191,16 +201,9 @@ func (s *Service) seaDexForRank(ctx context.Context, sreq core.SearchRequest, al
 	entry := s.cachedSeaDexEntry(ctx, alID, now)
 	if entry == nil {
 		core.NoteKeepEvidenceGap(ctx)
-		if allowFetch && !s.seaDexBackedOff(alID, now) {
-			s.enqueueSeaDexJob(seaDexJob{dedupKey: "a:" + strconv.FormatInt(alID, 10), reqKey: reqKey, sreq: sreq, alID: alID})
-		}
-		return nil
 	}
-	if !now.Before(entry.expiresAt) {
-		core.NoteKeepEvidenceGap(ctx)
-	}
-	if !now.Before(entry.expiresAt) && allowFetch && !s.seaDexBackedOff(alID, now) {
-		s.enqueueSeaDexJob(seaDexJob{dedupKey: "a:" + strconv.FormatInt(alID, 10), reqKey: reqKey, sreq: sreq, alID: alID})
+	if (entry == nil || !now.Before(entry.expiresAt)) && (keep || allowFetch && !s.seaDexBackedOff(alID, now)) {
+		s.enqueueSeaDexJob(keep, seaDexJob{dedupKey: "a:" + strconv.FormatInt(alID, 10), reqKey: reqKey, sreq: sreq, alID: alID})
 	}
 	return entry
 }
@@ -314,47 +317,51 @@ func (s *Service) seaDexBackedOff(alID int64, now time.Time) bool {
 	return !failedAt.IsZero() && now.Sub(failedAt) < seaDexFailureBackoff
 }
 
-func (s *Service) enqueueSeaDexJob(job seaDexJob) {
+func (s *Service) enqueueSeaDexJob(keep bool, job seaDexJob) {
+	q := &s.seaDexPlay
+	if keep {
+		q = &s.seaDexKeep
+	}
 	s.bgMu.Lock()
 	defer s.bgMu.Unlock()
 	if s.bgClosed {
 		return
 	}
-	if s.seaDexPending == nil {
-		s.seaDexPending = map[string]bool{}
+	if q.pending == nil {
+		q.pending = map[string]bool{}
 	}
-	if s.seaDexPending[job.dedupKey] || len(s.seaDexQueue) >= maxSeaDexQueue {
+	if q.pending[job.dedupKey] || len(q.queue) >= maxSeaDexQueue {
 		return
 	}
-	s.seaDexPending[job.dedupKey] = true
-	s.seaDexQueue = append(s.seaDexQueue, job)
-	if s.seaDexRunning {
+	q.pending[job.dedupKey] = true
+	q.queue = append(q.queue, job)
+	if q.running {
 		return
 	}
-	s.seaDexRunning = true
-	s.seaDexIdle = make(chan struct{})
+	q.running = true
+	q.idle = make(chan struct{})
 	s.bgWG.Add(1)
 	go func() {
 		defer s.bgWG.Done()
 		for {
 			s.bgMu.Lock()
-			if s.bgClosed || len(s.seaDexQueue) == 0 {
-				s.seaDexQueue = nil
-				clear(s.seaDexPending)
-				s.seaDexRunning = false
-				close(s.seaDexIdle)
+			if s.bgClosed || len(q.queue) == 0 {
+				q.queue = nil
+				clear(q.pending)
+				q.running = false
+				close(q.idle)
 				s.bgMu.Unlock()
 				return
 			}
-			next := s.seaDexQueue[0]
-			s.seaDexQueue[0] = seaDexJob{}
-			s.seaDexQueue = s.seaDexQueue[1:]
+			next := q.queue[0]
+			q.queue[0] = seaDexJob{}
+			q.queue = q.queue[1:]
 			s.bgMu.Unlock()
 
-			s.runSeaDexJob(next)
+			s.runSeaDexJob(keep, next)
 
 			s.bgMu.Lock()
-			delete(s.seaDexPending, next.dedupKey)
+			delete(q.pending, next.dedupKey)
 			s.bgMu.Unlock()
 		}
 	}()
@@ -363,7 +370,10 @@ func (s *Service) enqueueSeaDexJob(job seaDexJob) {
 // flushSeaDex waits for queued SeaDex background work to finish in tests.
 func (s *Service) flushSeaDex(ctx context.Context) error {
 	s.bgMu.Lock()
-	idle := s.seaDexIdle
+	idle := s.seaDexPlay.idle
+	if core.KeepWork(ctx) {
+		idle = s.seaDexKeep.idle
+	}
 	s.bgMu.Unlock()
 	if idle == nil {
 		return nil
@@ -376,45 +386,68 @@ func (s *Service) flushSeaDex(ctx context.Context) error {
 	}
 }
 
-func (s *Service) runSeaDexJob(job seaDexJob) {
-	if s.bgCtx.Err() != nil {
+func (s *Service) runSeaDexJob(keep bool, job seaDexJob) {
+	ctx := s.bgCtx
+	if keep {
+		ctx = core.WithIndexerPurpose(core.WithKeptBackground(ctx), core.IndexerPurposeKeep)
+	}
+	if ctx.Err() != nil {
 		return
 	}
 	alID := job.alID
 	now := s.now()
 	if alID <= 0 {
-		id, _, ok, err := s.animeIDs.Lookup(s.bgCtx, job.sreq, animemap.AniList)
+		id, _, ok, err := s.animeIDs.Lookup(ctx, job.sreq, animemap.AniList)
 		if err != nil {
 			return
 		}
 		now = s.now()
 		if !ok || id <= 0 {
-			s.saveSeaDexKey(s.bgCtx, job.reqKey, 0, now)
+			s.saveSeaDexKey(ctx, job.reqKey, 0, now)
 			return
 		}
 		alID = id
-		s.saveSeaDexKey(s.bgCtx, job.reqKey, alID, now)
+		s.saveSeaDexKey(ctx, job.reqKey, alID, now)
 	} else if job.reqKey != "" {
-		s.saveSeaDexKey(s.bgCtx, job.reqKey, alID, now)
+		s.saveSeaDexKey(ctx, job.reqKey, alID, now)
 	}
 
 	// Re-check cache freshness in case an earlier job already populated alID.
-	if existing := s.cachedSeaDexEntry(s.bgCtx, alID, now); existing != nil && now.Before(existing.expiresAt) {
+	if existing := s.cachedSeaDexEntry(ctx, alID, now); existing != nil && now.Before(existing.expiresAt) {
 		return
 	}
-	if s.seaDexBackedOff(alID, now) {
+	if keep {
+		// Several episode keys may resolve to the same AniList ID.
+		if s.keepSeaDexAttempts == nil {
+			s.keepSeaDexAttempts = map[int64]time.Time{}
+		}
+		if now.Before(s.keepSeaDexAttempts[alID]) {
+			return
+		}
+		if len(s.keepSeaDexAttempts) >= maxSeaDexMem {
+			for id, until := range s.keepSeaDexAttempts {
+				if !now.Before(until) {
+					delete(s.keepSeaDexAttempts, id)
+				}
+			}
+			if len(s.keepSeaDexAttempts) >= maxSeaDexMem {
+				return
+			}
+		}
+		s.keepSeaDexAttempts[alID] = now.Add(s.seaDexTTL)
+	} else if s.seaDexBackedOff(alID, now) {
 		return
 	}
 
-	payload, err := s.fetchSeaDex(s.bgCtx, alID)
+	payload, err := s.fetchSeaDex(ctx, alID)
 	fetchedAt := s.now()
 	if err != nil {
-		if !errors.Is(err, context.Canceled) {
+		if !keep && !errors.Is(err, context.Canceled) {
 			s.mu.Lock()
 			boundMap(s.seaDexFail, maxSeaDexMem, func(t time.Time) bool { return fetchedAt.Sub(t) >= seaDexFailureBackoff })
 			s.seaDexFail[alID] = fetchedAt
 			s.mu.Unlock()
-			if debuggate.Enabled(s.bgCtx, s.log) {
+			if debuggate.Enabled(ctx, s.log) {
 				s.log.Debug("seadex lookup failed", "anilist_id", alID, "outcome", logredact.ErrorKind(err))
 			}
 		}
@@ -427,12 +460,14 @@ func (s *Service) runSeaDexJob(job seaDexJob) {
 	boundMap(s.seaDexMem, maxSeaDexMem, func(e *seaDexEntry) bool { return e == nil || !fetchedAt.Before(e.expiresAt) })
 	s.seaDexMem[alID] = entry
 	delete(s.seaDexDBMiss, alID)
-	delete(s.seaDexFail, alID)
+	if !keep {
+		delete(s.seaDexFail, alID)
+	}
 	s.mu.Unlock()
 
 	if s.db != nil {
 		if raw, merr := json.Marshal(payload); merr == nil {
-			wctx, cancel := context.WithTimeout(s.bgCtx, 2*time.Second)
+			wctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 			_, dbErr := s.db.ExecContext(wctx,
 				`INSERT INTO resolver_seadex(anilist_id, payload, fetched_at, expires_at)
 				 VALUES (?,?,?,?)
@@ -477,7 +512,8 @@ func (s *Service) saveSeaDexKey(ctx context.Context, reqKey string, alID int64, 
 }
 
 type seaDexRecordsResponse struct {
-	Items []struct {
+	TotalPages int `json:"totalPages"`
+	Items      []struct {
 		AlID   int64 `json:"alID"`
 		Expand struct {
 			Trs []struct {
@@ -519,8 +555,19 @@ func (s *Service) fetchSeaDex(parent context.Context, alID int64) (seaDexPayload
 	}
 	lr := &io.LimitedReader{R: resp.Body, N: seaDexMaxResponse + 1}
 	var decoded seaDexRecordsResponse
-	if err := json.NewDecoder(lr).Decode(&decoded); err != nil {
+	decoder := json.NewDecoder(lr)
+	if err := decoder.Decode(&decoded); err != nil {
 		return seaDexPayload{}, err
+	}
+	if core.KeepWork(parent) {
+		if decoded.Items == nil || decoded.TotalPages > 1 || decoder.Decode(new(any)) != io.EOF {
+			return seaDexPayload{}, errors.New("incomplete release quality response")
+		}
+		for _, item := range decoded.Items {
+			if item.AlID != alID || item.Expand.Trs == nil {
+				return seaDexPayload{}, errors.New("incomplete release quality entry")
+			}
+		}
 	}
 	if lr.N <= 0 {
 		return seaDexPayload{}, errors.New("seadex response exceeds byte limit")

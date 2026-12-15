@@ -487,10 +487,8 @@ type Service struct {
 	refills                  map[string]chan struct{}                   // search key -> in-flight cache refill; guarded by bgMu
 	refillRetryAfter         map[string]time.Time                       // next cache refill allowed; guarded by bgMu
 	speculativeBudgetUntil   map[string]time.Time                       // purpose -> cooloff after discovery-share exhaustion; guarded by bgMu
-	seaDexQueue              []seaDexJob                                // guarded by bgMu
-	seaDexPending            map[string]bool                            // guarded by bgMu
-	seaDexRunning            bool                                       // guarded by bgMu
-	seaDexIdle               chan struct{}                              // guarded by bgMu
+	seaDexPlay, seaDexKeep   seaDexWork                                 // guarded by bgMu
+	keepSeaDexAttempts       map[int64]time.Time                        // owned by the single Keep consumer
 	releaseTitleQueue        []releaseTitleWarmJob                      // guarded by bgMu
 	releaseTitlePending      map[releaseTitleKey]bool                   // guarded by bgMu
 	releaseTitleRunning      bool                                       // guarded by bgMu
