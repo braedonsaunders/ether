@@ -31,8 +31,22 @@ func TestKeepSearchSharing(t *testing.T) {
 			}
 			c := New(cfg, store.OpenTest(t), Options{Backend: func(config.Indexer) (Backend, error) { return b, nil }})
 			ctx := t.Context()
-			c.cachePut(core.WithKeptBackground(ctx), "answer", nil)
+			keep := core.WithKeptBackground(ctx)
+			positive := []core.Release{{ID: "result", Name: "Example"}}
+			c.cachePut(keep, "answer", positive)
+			c.cachePut(keep, "empty", nil)
+			gap, _ := core.WithSearchCoverage(keep)
+			core.NoteSearchIncomplete(gap)
+			c.cachePut(gap, "partial", positive)
+			cancelled, cancel := context.WithCancel(keep)
+			cancel()
+			c.cachePut(cancelled, "cancelled", positive)
 			c.cacheWriter.close()
+			for _, key := range []string{"empty", "partial", "cancelled"} {
+				if _, ok := c.cacheGet(core.WithExplicitPlay(ctx), key); ok {
+					t.Errorf("%s shared with Play", key)
+				}
+			}
 			if _, ok := c.cacheGet(core.WithExplicitPlay(ctx), "answer"); ok == site.hosted {
 				t.Errorf("persistent answer visible to Play: %v", ok)
 			}
@@ -115,7 +129,7 @@ func TestKeepSearchSharing(t *testing.T) {
 							t.Fatal("no search")
 						}
 						run(second)
-						wantReuse := order != "Keep-Play" || !site.hosted
+						wantReuse := order != "Keep-Play"
 						if (before == calls.Load()) != wantReuse {
 							t.Errorf("reuse = %t, want %t", before == calls.Load(), wantReuse)
 						}

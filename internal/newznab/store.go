@@ -739,7 +739,8 @@ const emptySearchCacheTTL = 3 * time.Minute
 func (c *Client) cachePut(ctx context.Context, key string, results []core.Release) {
 	// A plugin can return a different answer for playback. Even an
 	// empty Keep result must not suppress a later foreground request.
-	if core.KeepWork(ctx) && c.Config().UsesBackend() && c.backendDependsOnPurpose(ctx) {
+	if core.KeepWork(ctx) && (len(results) == 0 || ctx.Err() != nil || core.SearchCoverageFrom(ctx).Incomplete() ||
+		c.Config().UsesBackend() && c.backendDependsOnPurpose(ctx)) {
 		return
 	}
 	results = c.bindReleases(results)
