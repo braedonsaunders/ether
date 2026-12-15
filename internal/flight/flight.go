@@ -20,8 +20,8 @@ type Group[K comparable, V any] struct {
 	keep laneGroup[K, V]
 }
 
-// Each lane owns its lock and capacity. Context-free observations (Has
-// and Len) see the ordinary lane, so Keep cannot suppress a foreground call.
+// Each lane owns its lock and capacity. Has only checks the ordinary
+// lane so Keep cannot suppress a foreground call.
 func (g *Group[K, V]) lane(ctx context.Context) *laneGroup[K, V] {
 	if core.KeepWork(ctx) {
 		return &g.keep
@@ -135,8 +135,12 @@ func (g *Group[K, V]) Has(key K) bool {
 	return ok
 }
 
-// Len reports how many keys have a call in flight.
+// Len reports the total number of in-flight calls across both lanes.
 func (g *Group[K, V]) Len() int {
+	return g.laneGroup.count() + g.keep.count()
+}
+
+func (g *laneGroup[K, V]) count() int {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	return len(g.calls)

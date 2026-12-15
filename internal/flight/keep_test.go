@@ -37,6 +37,9 @@ func TestKeepFlightLanes(t *testing.T) {
 						_, _ = call(tc.mark(t.Context()), "k", func(context.Context) (int, error) { <-release; return 1, nil })
 					}()
 					synctest.Wait()
+					if g.Len() != 1 {
+						t.Error("in-flight work missing from diagnostics")
+					}
 					play := core.WithExplicitPlay(t.Context())
 					done := false
 					var got int
