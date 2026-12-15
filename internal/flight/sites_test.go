@@ -128,3 +128,38 @@ func TestKeepWaitSites(t *testing.T) {
 		t.Errorf("stale %s", key)
 	}
 }
+
+// The paths that carry decisions even without an explicit wait field.
+// Keep the trace tied to real declarations as the implementation moves.
+func TestKeepSearchPaths(t *testing.T) {
+	data, err := os.ReadFile("testdata/keep_paths.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := map[string]bool{}
+	for line := range strings.Lines(string(data)) {
+		fields := strings.Fields(line)
+		if len(fields) == 0 || fields[0] == "#" {
+			continue
+		}
+		file, name, ok := strings.Cut(fields[0], ":")
+		if !ok || len(fields) < 4 || seen[fields[0]] {
+			t.Fatal(line)
+		}
+		seen[fields[0]] = true
+		f, err := parser.ParseFile(token.NewFileSet(), "../"+file+".go", nil, parser.SkipObjectResolution)
+		if err != nil {
+			t.Fatal(err)
+		}
+		found := false
+		for _, d := range f.Decls {
+			if fn, ok := d.(*ast.FuncDecl); ok && fn.Name.Name == name {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("stale path %s", fields[0])
+		}
+	}
+}
