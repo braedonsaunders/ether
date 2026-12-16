@@ -84,6 +84,9 @@ func (s *Service) VersionSlots(ctx context.Context, req core.ResolveRequest, lim
 		if !s.resolverCfg().OneVersionPerResolution {
 			versions = s.withMoreVersions(ctx, req, versions)
 		}
+		if labels {
+			versions = s.presentResolvedAuto(ctx, req, versions)
+		}
 	}()
 	ctx = catalog.WithEpisodeTitleReads(ctx)
 	ctx = withAlternateTVDBLookupBudget(ctx)
@@ -829,16 +832,22 @@ type autoSelectionKey struct {
 	profile  string
 	pin      string
 	choice   string
-	played   string
-	selector string
+	audio    string
+	original bool
+	height   int
+	hdr      bool
+	dv       bool
 }
 
 type recentAutoSelection struct {
-	release core.Release
-	expires time.Time
+	release    core.Release
+	reason     core.AutoSelectionReason
+	pinned     bool
+	remembered bool
+	expires    time.Time
 }
 
-const recentAutoSelectionTTL = time.Minute
+const recentAutoSelectionTTL = 15 * time.Minute
 
 func (s *Service) slotAutoSelectionKey(req core.ResolveRequest, profile core.QualityProfile) autoSelectionKey {
 	req.Prefer, req.PreferredOnly = "", false
@@ -847,7 +856,9 @@ func (s *Service) slotAutoSelectionKey(req core.ResolveRequest, profile core.Qua
 		title: req.Title.Key, client: req.Client.ClientID, product: req.Client.Product,
 		surface: req.Client.Protocol, profile: profile.SelectionIdentity(),
 		pin: s.pinFlightKey(req), choice: s.viewerChoiceFlightKey(req),
-		played: req.PlayedRelease, selector: req.PlayedSelector,
+		audio:    strings.Join(wantedAudio(profile, req.User, s.catalogLanguage()), ","),
+		original: releasepolicy.PrefersOriginalAudio(profile, req.User),
+		height:   profile.MaxHeight, hdr: profile.AllowHDR, dv: profile.AllowDolbyVision,
 	}
 	if req.User != nil {
 		key.viewer = req.User.ID
@@ -857,7 +868,8 @@ func (s *Service) slotAutoSelectionKey(req core.ResolveRequest, profile core.Qua
 
 // Keep the actual Auto winner for the follow-up version read or Play. A
 // ranked lead can differ after playback preferences and validation run.
-func (s *Service) rememberSlotAuto(key autoSelectionKey, release core.Release) {
+func (s *Service) rememberSlotAuto(key autoSelectionKey, resolved *core.Resolution, pinned, remembered bool) {
+	release := resolved.Release
 	if release.ID == "" {
 		return
 	}
@@ -869,15 +881,24 @@ func (s *Service) rememberSlotAuto(key autoSelectionKey, release core.Release) {
 		s.recentAutoSelections = make(map[autoSelectionKey]recentAutoSelection)
 	}
 	boundMap(s.recentAutoSelections, 128, func(p recentAutoSelection) bool { return !now.Before(p.expires) })
-	s.recentAutoSelections[key] = recentAutoSelection{release: release, expires: now.Add(recentAutoSelectionTTL)}
+	s.recentAutoSelections[key] = recentAutoSelection{
+		release: release, reason: resolved.AutoSelectionReason,
+		pinned: pinned, remembered: remembered,
+		expires: now.Add(recentAutoSelectionTTL),
+	}
 }
 
-func (s *Service) selectedSlotAuto(req core.ResolveRequest, profile core.QualityProfile, ranked []candidate) core.Release {
+func (s *Service) recentSlotAuto(req core.ResolveRequest, profile core.QualityProfile) (recentAutoSelection, bool) {
 	key := s.slotAutoSelectionKey(req, profile)
 	s.mu.RLock()
 	pick := s.recentAutoSelections[key]
 	s.mu.RUnlock()
-	if !s.now().Before(pick.expires) || s.VersionSourceUnavailable(req.Title.Key, pick.release) {
+	return pick, s.now().Before(pick.expires) && !s.VersionSourceUnavailable(req.Title.Key, pick.release)
+}
+
+func (s *Service) selectedSlotAuto(req core.ResolveRequest, profile core.QualityProfile, ranked []candidate) core.Release {
+	pick, ok := s.recentSlotAuto(req, profile)
+	if !ok {
 		return core.Release{}
 	}
 	for _, c := range ranked {
@@ -886,6 +907,61 @@ func (s *Service) selectedSlotAuto(req core.ResolveRequest, profile core.Quality
 		}
 	}
 	return core.Release{}
+}
+
+// presentResolvedAuto overlays the last playback decision on the published
+// menu. A rescue or fallback source need not be present in its search snapshot.
+func (s *Service) presentResolvedAuto(ctx context.Context, req core.ResolveRequest, versions []core.ReleaseVariant) []core.ReleaseVariant {
+	if req.Title == nil || req.Client.Download || req.Client.BroadcastBitrateKbps != 0 ||
+		req.PreferredOnly || !core.IsAutoVersionSelector(req.Prefer) || len(req.Exclude)+len(req.ExcludeReleases) != 0 {
+		return versions
+	}
+	dec := decideProfile(s.qualityCfg(), req.Client, req.User, titleTarget(req.Title, s.membershipFor(ctx, req.Title)))
+	req.Client = dec.caps
+	pick, ok := s.recentSlotAuto(req, dec.profile)
+	if !ok {
+		return versions
+	}
+	rel := pick.release
+	if isNativeLocalFile(rel) {
+		allowed := s.nativeLocalFilesFor(ctx, req)
+		index := slices.IndexFunc(allowed, func(r core.Release) bool { return r.GUID == rel.GUID })
+		if index < 0 {
+			return versions
+		}
+		rel = allowed[index]
+	}
+	if len(versions) == 0 {
+		slot := versionSlot{Kind: "auto"}
+		versions = []core.ReleaseVariant{{ID: slot.id(), Label: slotLabel(slot), Auto: true, FixedLabel: s.resolverCfg().OneVersionPerResolution}}
+	} else if !versions[0].Auto || versions[0].AutoSelectionReason == core.AutoResumeSource && req.ResumePlayback {
+		return versions
+	} else {
+		versions = slices.Clone(versions)
+	}
+
+	auto := &versions[0]
+	if auto.Release.ID != rel.ID || auto.Release.SelectedFileScope() != rel.SelectedFileScope() {
+		if !core.IsAutoVersionSelector(auto.ID) {
+			auto.ID = core.KindAutoVersionID
+		}
+		auto.Edition = rel.Info.Edition
+		auto.AboveProfileLimit = false
+		auto.PreferredAudioStream = nil
+		if info, ok := s.probedMediaFor(rel); ok {
+			auto.Info = info
+		} else {
+			auto.Info = estimateVariantInfo(req.Title, rel, wantedAudio(dec.profile, req.User, s.catalogLanguage()))
+		}
+		if !auto.FixedLabel {
+			auto.Label = releaseparse.WithStereoLabel(autoLabel(rel), releaseparse.StereoLayout(rel, "", auto.Info))
+		}
+	}
+	auto.Release = rel
+	auto.Pinned, auto.Remembered = pick.pinned, pick.remembered
+	auto.Availability, auto.AvailabilityNote = s.classifyVariantAvailability(ctx, req.Title.Key, rel, false, true)
+	auto.AutoSelectionReason = pick.reason
+	return versions
 }
 
 // slotAutoWithSource mirrors the preferred pin and viewer choice order in Resolve.

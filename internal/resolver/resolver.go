@@ -691,6 +691,9 @@ func (s *Service) UpdateConfig(cfg config.Config) {
 	changed := s.sources != "" && s.sources != key
 	s.sources = key
 	s.cfgMu.Unlock()
+	s.mu.Lock()
+	clear(s.recentAutoSelections)
+	s.mu.Unlock()
 	s.InvalidateDetailVariants()
 	if changed {
 		s.forgetSourceResults(context.Background())
@@ -735,6 +738,7 @@ func (s *Service) forgetSourceResults(ctx context.Context) {
 	clear(s.searchCache)
 	clear(s.poolRevisions)
 	clear(s.recentWarmPicks)
+	clear(s.recentAutoSelections)
 	clear(s.failedHealth)
 	clear(s.failedUncached)
 	clear(s.failedGrabs)
@@ -1410,14 +1414,15 @@ func (s *Service) resolvePass(ctx context.Context, req core.ResolveRequest, prof
 	var choiceReason string
 	optimisticPick := false
 	requestedPreference, preferredOnly := req.Prefer, req.PreferredOnly
-	if s.resolverCfg().SameQualityAlternatives > 0 && core.IsAutoVersionSelector(requestedPreference) &&
-		!preferredOnly && !req.Client.Download && req.Client.BroadcastBitrateKbps == 0 &&
+	if core.IsAutoVersionSelector(requestedPreference) &&
+		!preferredOnly && !req.Client.Download && req.Client.BroadcastBitrateKbps == 0 && req.RecoveryMaxHeight == 0 &&
+		core.IndexerPurpose(ctx) != core.IndexerPurposeDetail && !warming && !core.IsPlaybackProbe(ctx) && !core.KeepWork(ctx) &&
 		!core.IsSpeculative(ctx) && !core.SpeculativeIndexerWork(ctx) && !core.UnattendedIndexerSearch(ctx) &&
 		!core.IsBackgroundCheck(ctx) && !core.IsBackgroundAnalysis(ctx) && !channelAvailabilityCheck(ctx) && !core.DiscNavigation(ctx) {
 		key := s.slotAutoSelectionKey(req, profile)
 		defer func() {
 			if resolved != nil && ctx.Err() == nil {
-				s.rememberSlotAuto(key, resolved.Release)
+				s.rememberSlotAuto(key, resolved, trace.PinStatus == "used", choiceReason != "")
 			}
 		}()
 	}
