@@ -20,7 +20,10 @@ const (
 
 func init() {
 	store.RegisterAfter("auth", "trackprefs")
-	store.Register("auth", accountLanguagesVersion, addLanguageInheritance+"; "+createLanguageFallback)
+	// Both dialects bind an apply function below. This text names the seeded
+	// fallback row so a logical restore can target a freshly migrated store.
+	store.Register("auth", accountLanguagesVersion, addLanguageInheritance+"; "+createLanguageFallback+
+		`; INSERT INTO auth_language_fallback(id,languages) VALUES(1,'["en"]')`)
 	store.RegisterSQLiteApply("auth", accountLanguagesVersion, func(ctx context.Context, tx *sql.Tx) error {
 		return migrateAccountLanguages(ctx, tx, `
 SELECT COALESCE(NULLIF(json_extract(rules, '$.audioLanguages'), '[]'), languages) AS audio,
