@@ -17,15 +17,27 @@ func (m *Manager) recordDeliveredRelease(s *session, g *generation) {
 		return
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.closed || s.preparedOnly || s.cur != g || g.historyRecorded.Swap(true) {
+		s.mu.Unlock()
 		return
 	}
+	auto := !s.exact && !s.ident.discNavigation && !s.ident.staticRead && isAutoVersionSelector(s.prefer) && s.pickedVersionSlot() == "" &&
+		!core.IsExplicitVersionSlotSelector(g.res.VersionSelector)
+
 	m.recordVaultPlaybackHealth(g, nil)
 	device := cmp.Or(s.caps.DeviceName, s.caps.Device, s.caps.Product, string(s.caps.Protocol))
 	release := g.res.Release
 	release.Size = core.VersionPayloadSize(release.Size, g.infoSnapshot())
 	history.RecordDeliveredRelease(s.ident.key, s.titleName, profileName(s.profileKey), device, release, g.historyFailover, g.historyReason)
+	s.mu.Unlock()
+	if auto {
+		if observer, ok := m.deps.Resolver.(interface {
+			RecordDeliveredAuto(context.Context, core.ResolveRequest, *core.Resolution)
+		}); ok {
+			user := m.effectiveResolveUser(s.stopCtx, s.user)
+			observer.RecordDeliveredAuto(s.stopCtx, core.ResolveRequest{Title: s.title, Client: s.caps, User: &user}, g.res)
+		}
+	}
 }
 
 func (m *Manager) recordVaultPlaybackHealth(g *generation, err error) {

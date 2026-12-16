@@ -18,6 +18,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
 	wirelanguage "github.com/braedonsaunders/ether/internal/frontend/kit/language"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/mediasafety"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/quality"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
 	"github.com/braedonsaunders/ether/internal/logredact"
 )
@@ -1462,13 +1463,7 @@ func mediaSourceDTO(id string, media frontend.MediaInfo) map[string]any {
 }
 
 func mediaSourceSize(media frontend.MediaInfo) int64 {
-	if media.FileSize > 0 {
-		return media.FileSize
-	}
-	if !media.Estimated {
-		return media.Size
-	}
-	return 0
+	return quality.VersionPayloadSize(media.FileSize, media)
 }
 
 func (i *instance) mediaSourceDTO(id string, media frontend.MediaInfo) map[string]any {

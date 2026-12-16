@@ -888,6 +888,24 @@ func (s *Service) rememberSlotAuto(key autoSelectionKey, resolved *core.Resoluti
 	}
 }
 
+// RecordDeliveredAuto also covers prepared/resumed sources and fallbacks
+// opened by playback without another resolver call.
+func (s *Service) RecordDeliveredAuto(ctx context.Context, req core.ResolveRequest, resolved *core.Resolution) {
+	if ctx.Err() != nil || req.Title == nil || req.Client.Download || req.Client.BroadcastBitrateKbps != 0 {
+		return
+	}
+	dec := decideProfile(s.qualityCfg(), req.Client, req.User, titleTarget(req.Title, s.membershipFor(ctx, req.Title)))
+	req.Client = dec.caps
+	key := s.slotAutoSelectionKey(req, dec.profile)
+	pinned := resolved.PreferenceUsed == resolved.Release.ID && resolved.PreferenceUsed != ""
+	if pin, _ := s.pinForResolve(req); pin != nil && !pin.Fallback && pin.Release.ID == resolved.Release.ID {
+		pinned = true
+	}
+	previous, ok := s.recentSlotAuto(req, dec.profile)
+	remembered := ok && previous.release.ID == resolved.Release.ID && previous.remembered
+	s.rememberSlotAuto(key, resolved, pinned, remembered)
+}
+
 func (s *Service) recentSlotAuto(req core.ResolveRequest, profile core.QualityProfile) (recentAutoSelection, bool) {
 	key := s.slotAutoSelectionKey(req, profile)
 	s.mu.RLock()

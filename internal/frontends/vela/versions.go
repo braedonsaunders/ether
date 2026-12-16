@@ -786,7 +786,7 @@ func formatVersionItem(handle string, v frontend.ReleaseVariant, languages strin
 		label = quality.MoreVersionsLabel(languages)
 	}
 	sharedLabel := ""
-	if !placeholder {
+	if !placeholder && (!probed || v.FixedLabel) {
 		sharedLabel = quality.VerifiedVariantLabel(v)
 		if sharedLabel != "" {
 			label = strings.TrimPrefix(sharedLabel, "Auto · ")

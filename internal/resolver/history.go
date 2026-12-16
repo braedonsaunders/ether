@@ -455,6 +455,7 @@ func (s *Service) History(ctx context.Context, f HistoryFilter) ([]HistoryRecord
 		if len(all) > f.Limit {
 			all = all[:f.Limit]
 		}
+		s.projectHistoryPayloadSizes(all)
 		s.markKept(ctx, all)
 		return all, total, nil
 	}
@@ -487,6 +488,7 @@ func (s *Service) History(ctx context.Context, f HistoryFilter) ([]HistoryRecord
 	if err := rows.Err(); err != nil {
 		return nil, 0, err
 	}
+	s.projectHistoryPayloadSizes(out)
 	s.markKept(ctx, out)
 	return out, total, nil
 }
@@ -500,6 +502,12 @@ func (s *Service) HistoryEntry(ctx context.Context, id int64) (HistoryRecord, er
 			if h.ID == id {
 				s.con.mu.Unlock()
 				page := []HistoryRecord{h}
+				if h.Trace != nil {
+					trace := *h.Trace
+					trace.Candidates = slices.Clone(trace.Candidates)
+					page[0].Trace = &trace
+				}
+				s.projectHistoryPayloadSizes(page)
 				s.markKept(ctx, page)
 				return page[0], nil
 			}
@@ -514,10 +522,56 @@ func (s *Service) HistoryEntry(ctx context.Context, id int64) (HistoryRecord, er
 	}
 	if err == nil {
 		page := []HistoryRecord{h}
+		s.projectHistoryPayloadSizes(page)
 		s.markKept(ctx, page)
 		h = page[0]
 	}
 	return h, err
+}
+
+// projectHistoryPayloadSizes refreshes the displayed bytes of existing history
+// rows with matching probe facts. Repeated rows for the same release share a lookup.
+func (s *Service) projectHistoryPayloadSizes(page []HistoryRecord) {
+	type releaseKey struct {
+		title core.RatingKey
+		id    string
+	}
+	sizes := make(map[releaseKey]int64)
+	for i := range page {
+		row := &page[i]
+		if row.ReleaseID == "" {
+			continue
+		}
+		key := releaseKey{row.TitleKey, row.ReleaseID}
+		size, cached := sizes[key]
+		if !cached {
+			rel, title, ok := s.LookupReleaseMeta(row.ReleaseID)
+			if !ok || title != row.TitleKey {
+				// A bare ID is sufficient for a movie. Episode probes can be
+				// file-scoped, so require the matching descriptor.
+				rel = core.Release{}
+				if row.TitleKey.Kind() == core.KindMovie {
+					rel.ID = row.ReleaseID
+				}
+			}
+			if rel.ID != "" {
+				if info, ok := s.probedMediaFor(rel); ok {
+					size = core.VersionPayloadSize(0, info)
+				}
+			}
+			sizes[key] = size
+		}
+		if size > 0 {
+			row.Size = size
+			if row.Trace != nil {
+				for j := range row.Trace.Candidates {
+					if row.Trace.Candidates[j].ReleaseID == row.ReleaseID {
+						row.Trace.Candidates[j].Size = size
+					}
+				}
+			}
+		}
+	}
 }
 
 func resolveAttemptOutcome(stage string, title *core.Title, tr Trace, err error) core.AttemptOutcome {

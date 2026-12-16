@@ -160,8 +160,12 @@ func WithVersionPayloadSize(label string, releaseSize int64, media core.MediaInf
 	}
 	parts := strings.Split(label, " · ")
 	for i := range parts {
-		if parts[i] == oldSize {
+		size, suffix, decorated := strings.Cut(parts[i], " — ")
+		if size == oldSize {
 			parts[i] = newSize
+			if decorated {
+				parts[i] += " — " + suffix
+			}
 		}
 	}
 	return strings.Join(parts, " · ")
