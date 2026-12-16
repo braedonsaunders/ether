@@ -202,9 +202,9 @@ type Options struct {
 	// maintenance. Schema migrations still analyze indexes they create
 	// when subsequent migrations may rely on the new query plans.
 	DeferPlannerStats bool
-	// DeferMigrationScan requires a server running Maintain. Check the
-	// reopened schema at startup and retain the rollback snapshot until
-	// scheduled maintenance verifies every page.
+	// DeferMigrationScan requires a server running CheckUpgrade. Check the
+	// migration ledger at startup and protect the rollback snapshot until
+	// the background reader verifies every page.
 	DeferMigrationScan bool
 }
 

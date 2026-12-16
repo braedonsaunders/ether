@@ -33,7 +33,7 @@ func configureSQLiteRuntime() {
 	// including during statement execution. Initialize its mutexes even
 	// though all page fetches and evictions go through the private cache.
 	setSQLiteConfig(tls, args, sqlite3.SQLITE_CONFIG_GETPCACHE2, uintptr(unsafe.Pointer(&nativePCache)))
-	sqlite.MustRegisterPageCache(sqlitePageCache)
+	sqlite.MustRegisterPageCache(upgradePageCache{sqlitePageCache})
 	setSQLiteConfig(tls, args, sqlite3.SQLITE_CONFIG_GETPCACHE2, uintptr(unsafe.Pointer(&installedPCache)))
 	privatePCacheInit, privatePCacheShutdown = installedPCache.FxInit, installedPCache.FxShutdown
 

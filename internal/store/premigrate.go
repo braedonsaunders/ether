@@ -375,8 +375,7 @@ func deferMigrationScan(ctx context.Context, db *sql.DB, path string) error {
 // Only release snapshots explicitly handed to maintenance by a successful
 // startup. A partially applied migration still needs its original snapshot.
 func finishMigrationScan(path string) {
-	state, err := os.ReadFile(path + PreMigrateSuffix + preMigrateIncomplete)
-	if err == nil && string(state) == migrationScanPending {
+	if MigrationScanPending(path) {
 		finishPreMigrate(path)
 	}
 }

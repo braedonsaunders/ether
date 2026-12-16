@@ -85,6 +85,9 @@ func catalogueDeadline(surface string, next http.Handler, admission, sqliteBulkA
 	// Keep listing and home capacity separate for each authenticated viewer.
 	var homeViewers, listingViewers catalogueViewerSlots
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if sqliteReadGate != nil && (catalogueDeadlineRoute(surface, r) || mediaBrowserProgrammeList(surface, r) || (surface == "plex" && plexEnrichmentReadRoute(r))) {
+			defer sqliteReadGate.ClientRequest()()
+		}
 		if mediaBrowserProgrammeList(surface, r) {
 			ctx := withReader(store.WithBulkCatalogueRead(r.Context()))
 			// These are read-only even on POST. Share the listing budget

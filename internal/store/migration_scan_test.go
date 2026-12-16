@@ -5,7 +5,10 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestDeferredMigrationScanProtectsRollbackUntilMaintenance(t *testing.T) {
@@ -42,5 +45,53 @@ func TestDeferredMigrationScanProtectsRollbackUntilMaintenance(t *testing.T) {
 	}
 	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("verified marker: %v", err)
+	}
+}
+
+func TestUpgradeScanYieldsAndResumes(t *testing.T) {
+	if upgradeThreadID() == 0 {
+		t.Skip("no native thread ID")
+	}
+	path := filepath.Join(t.TempDir(), "ether.db")
+	db, err := OpenPath(t.Context(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	marker := path + PreMigrateSuffix + preMigrateIncomplete
+	if err := os.WriteFile(marker, []byte(migrationScanPending), 0600); err != nil {
+		t.Fatal(err)
+	}
+	entered := make(chan struct{})
+	var once sync.Once
+	var busy atomic.Bool
+	busy.Store(true)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := CheckUpgrade(ctx, db, path, func() bool { once.Do(func() { close(entered) }); return busy.Load() })
+		done <- err
+	}()
+	select {
+	case <-entered:
+	case err := <-done:
+		t.Fatalf("scan did not yield: %v", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	if !MigrationScanPending(path) {
+		t.Fatal("released recovery before scan finished")
+	}
+	var n int
+	if err := db.QueryRowContext(ctx, "SELECT count(*) FROM schema_migrations").Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	busy.Store(false)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if MigrationScanPending(path) {
+		t.Fatal("completed scan left marker")
 	}
 }

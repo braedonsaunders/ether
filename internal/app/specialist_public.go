@@ -86,6 +86,7 @@ func (a *App) runPublicRole(ctx context.Context) error {
 	front.dbOutage.Store(a.dbOutage)
 	front.open(a.publicRoleHandler(), a.consoleHandler)
 	a.markPublicReady()
+	background.start(func() { a.runUpgradeWork(ctx) })
 	listenersOpened()
 	if a.cfg.Get().Server.NodeRoles.Has(config.RoleServer) {
 		a.catalog.WarmSearch(ctx)

@@ -62,6 +62,12 @@ func QuickCheck(ctx context.Context, db *sql.DB) (Integrity, error) {
 	checkDB, closeCheck, err := integrityReader(ctx, db)
 	defer closeCheck()
 	var rows *sql.Rows
+	if wait, ok := ctx.Value(scanWaitKey{}).(func()); ok && checkDB != db && err == nil {
+		if id := upgradeThreadID(); id != 0 {
+			scanThreads.Store(id, wait)
+			defer scanThreads.Delete(id)
+		}
+	}
 	if err == nil {
 		rows, err = checkDB.QueryContext(ctx, `PRAGMA quick_check(`+fmt.Sprint(maxIntegrityFindings)+`)`)
 	}

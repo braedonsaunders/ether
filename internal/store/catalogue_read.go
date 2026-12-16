@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"sync"
+	"sync/atomic"
 )
 
 type catalogueReadGateKey struct{}
@@ -24,6 +25,7 @@ const (
 // bulk statements get a guaranteed share of released slots. Interactive
 // statements have priority above that share and keep capacity bulk cannot use.
 type CatalogueReadGate struct {
+	clients            atomic.Int64
 	db                 *sql.DB
 	primary            *sql.DB
 	mu                 sync.Mutex
@@ -244,4 +246,15 @@ func (g *CatalogueReadGate) acquireStatement(ctx context.Context, class catalogu
 		return nil, err
 	}
 	return func() { g.release(class == bulkRead) }, nil
+}
+
+// ClientRequest includes time waiting for admission. Upgrade work must
+// yield before a viewer obtains a connection, even when the pool is full.
+func (g *CatalogueReadGate) ClientRequest() func() {
+	g.clients.Add(1)
+	return func() { g.clients.Add(-1) }
+}
+
+func (g *CatalogueReadGate) ClientBusy() bool {
+	return g != nil && g.clients.Load() > 0
 }
