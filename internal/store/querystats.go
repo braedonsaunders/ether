@@ -115,18 +115,6 @@ func sqlFingerprint(query string) (verb, hash string) {
 	return verb, hex.EncodeToString(sum[:6])
 }
 
-func logSlowQuery(ctx context.Context, op, query string, d time.Duration) {
-	if d < slowQueryThreshold {
-		return
-	}
-	if log := storeLog(); debuggate.Enabled(ctx, log) {
-		verb, hash := sqlFingerprint(query)
-		log.Debug("store: slow query", "op", op, "duration", d, "sql_op", verb, "sql_hash", hash)
-	} else {
-		log.Debug("store: slow query", "duration", d)
-	}
-}
-
 func logSlowTxBegin(ctx context.Context, d time.Duration) {
 	if d < slowQueryThreshold {
 		return
