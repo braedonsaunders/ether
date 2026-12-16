@@ -81,6 +81,12 @@ func (c *Catalog) readSearchRecords(ctx context.Context, where string, args ...a
 }
 
 func buildTitleIndex(records []*searchRecord) *titleIndex {
+	return buildTitleSnapshot(records, false)
+}
+
+// Full builds can release input names as they go. Write segments still
+// need their sorted records for compaction.
+func buildTitleSnapshot(records []*searchRecord, consume bool) *titleIndex {
 	slices.SortFunc(records, func(a, b *searchRecord) int {
 		if a.pop > b.pop || (a.pop == b.pop && a.key < b.key) {
 			return -1
@@ -92,7 +98,10 @@ func buildTitleIndex(records []*searchRecord) *titleIndex {
 	})
 	ix := &titleIndex{}
 	b := newTitleIndexBuilder()
-	for _, r := range records {
+	for i, r := range records {
+		if consume {
+			records[i] = nil
+		}
 		ix.keys = append(ix.keys, r.key)
 		ix.kinds = append(ix.kinds, r.kind)
 		ix.pops = append(ix.pops, float32(r.pop))

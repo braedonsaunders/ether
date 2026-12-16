@@ -362,7 +362,7 @@ func (c *Catalog) loadTitleIndex(ctx context.Context) (*titleIndex, error) {
 			return nil, ctx.Err()
 		}
 	}
-	ix := buildTitleIndex(titles)
+	ix := buildTitleSnapshot(titles, true)
 	ix.byKey = slices.Clone(ix.keys)
 	slices.Sort(ix.byKey)
 	childShort, err := c.loadShortChildIndex(ctx)
@@ -480,36 +480,45 @@ func (b *titleIndexBuilder) finish(ix *titleIndex) {
 		ix.franchiseOf, ix.franchises = b.franchiseOf, b.franchises
 	}
 	ix.lx = b.lex.build()
+	b.lex = nil
 	ix.nameAt = append(b.nameAt, uint32(len(b.nameOff)))
 	ix.nameOff = append(b.nameOff, uint32(b.nameBlob.Len()))
 	ix.nameBlob = b.nameBlob.String()
 	// Postings, counted then filled, each list in title order.
 	counts := make([]uint32, ix.lx.size()+1)
-	ids := make([][]int32, len(b.words))
+	// A title ordinal plus one doubles as a generation stamp. This
+	// deduplicates words without a separate map and slice per title.
+	seen := make([]uint32, ix.lx.size())
+	var ids []uint32
+	ends := make([]int, len(b.words))
 	for t, keys := range b.words {
-		seen := make(map[int32]bool, len(keys))
 		for _, k := range keys {
-			w := int32(ix.lx.find(k))
-			if w < 0 || seen[w] {
+			w := ix.lx.find(k)
+			if w < 0 || seen[w] == uint32(t+1) {
 				continue
 			}
-			seen[w] = true
-			ids[t] = append(ids[t], w)
+			seen[w] = uint32(t + 1)
+			ids = append(ids, uint32(w))
 			counts[w+1]++
 		}
+		ends[t] = len(ids)
+		b.words[t] = nil
 	}
+	b.words = nil
 	for i := 1; i < len(counts); i++ {
 		counts[i] += counts[i-1]
 	}
 	ix.postAt = counts
 	ix.posts = make([]uint32, counts[len(counts)-1])
-	fill := make([]uint32, len(counts))
+	fill := seen
 	copy(fill, counts)
-	for t, ws := range ids {
-		for _, w := range ws {
+	start := 0
+	for t, end := range ends {
+		for _, w := range ids[start:end] {
 			ix.posts[fill[w]] = uint32(t)
 			fill[w]++
 		}
+		start = end
 	}
 	sort.Slice(b.joins, func(i, j int) bool {
 		if b.joins[i].s != b.joins[j].s {
@@ -518,6 +527,11 @@ func (b *titleIndexBuilder) finish(ix *titleIndex) {
 		return b.joins[i].title < b.joins[j].title
 	})
 	var jb strings.Builder
+	size := 0
+	for _, e := range b.joins {
+		size += len(e.s)
+	}
+	jb.Grow(size)
 	ix.joinOff = make([]uint32, 0, len(b.joins)+1)
 	ix.joinTitle = make([]uint32, 0, len(b.joins))
 	for _, e := range b.joins {
