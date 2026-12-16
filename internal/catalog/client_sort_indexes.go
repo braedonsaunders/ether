@@ -1,11 +1,14 @@
 package catalog
 
 import (
+	"context"
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
 )
+
+const ClientSortMigration = "catalog_client_sort"
 
 func init() {
 	var ddl strings.Builder
@@ -19,8 +22,8 @@ func init() {
 			ddl.WriteString("CREATE INDEX " + clientSortIndex(q) + " ON catalog_titles(type,adult," + strings.TrimPrefix(sortColumn("t", sort), "t.") + dir + ",key ASC);\n")
 		}
 	}
-	store.RegisterAfter("catalog_client_sort", "catalog")
-	store.Register("catalog_client_sort", 1, ddl.String())
+	store.RegisterAfter(ClientSortMigration, "catalog")
+	store.Register(ClientSortMigration, 1, ddl.String())
 }
 
 func clientSortIndex(q core.BrowseQuery) string {
@@ -37,4 +40,21 @@ func clientSortIndex(q core.BrowseQuery) string {
 	default:
 		return ""
 	}
+}
+
+// ClientSortPending keeps both page and seek queries on the unpinned plan
+// until all eight indexes and their planner statistics commit together.
+func (c *Catalog) ClientSortPending() bool {
+	return c != nil && c.clientSortPending.Load()
+}
+
+func (c *Catalog) BuildClientSortIndexes(ctx context.Context) error {
+	if !c.ClientSortPending() || !c.TierMigrationDone(ctx) || c.tier.hintsOff.Load() {
+		return nil
+	}
+	if err := store.ApplyDeferredIndex(ctx, c.db, ClientSortMigration); err != nil {
+		return err
+	}
+	c.clientSortPending.Store(false)
+	return nil
 }

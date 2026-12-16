@@ -70,7 +70,7 @@ func (c *Catalog) seekPage(ctx context.Context, q core.BrowseQuery, where string
 	}
 	indexHint := c.browseIndexHint(q.Filter)
 	if indexHint == "" && q.Filter.IncludeKeys == nil {
-		if index := clientSortIndex(q); index != "" {
+		if index := clientSortIndex(q); index != "" && !c.ClientSortPending() {
 			indexHint = c.indexedBy(index)
 		}
 	}

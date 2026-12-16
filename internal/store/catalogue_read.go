@@ -26,6 +26,7 @@ const (
 // statements have priority above that share and keep capacity bulk cannot use.
 type CatalogueReadGate struct {
 	clients            atomic.Int64
+	interruptIndex     atomic.Pointer[context.CancelFunc]
 	db                 *sql.DB
 	primary            *sql.DB
 	mu                 sync.Mutex
@@ -252,9 +253,31 @@ func (g *CatalogueReadGate) acquireStatement(ctx context.Context, class catalogu
 // yield before a viewer obtains a connection, even when the pool is full.
 func (g *CatalogueReadGate) ClientRequest() func() {
 	g.clients.Add(1)
+	g.InterruptIndexBuild()
 	return func() { g.clients.Add(-1) }
 }
 
 func (g *CatalogueReadGate) ClientBusy() bool {
 	return g != nil && g.clients.Load() > 0
+}
+
+// InterruptIndexBuild leaves the interactive writer free for client state.
+// A DDL transaction must roll back, not sleep holding the SQLite writer.
+func (g *CatalogueReadGate) InterruptIndexBuild() {
+	if g != nil {
+		if cancel := g.interruptIndex.Load(); cancel != nil {
+			(*cancel)()
+		}
+	}
+}
+
+func (g *CatalogueReadGate) WatchIndexBuild(cancel context.CancelFunc) func() {
+	if g == nil {
+		return func() {}
+	}
+	g.interruptIndex.Store(&cancel)
+	if g.ClientBusy() {
+		cancel()
+	}
+	return func() { g.interruptIndex.CompareAndSwap(&cancel, nil) }
 }

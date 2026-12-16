@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"sync/atomic"
 	"time"
@@ -16,14 +17,29 @@ func (a *App) runUpgradeWork(ctx context.Context) {
 		return
 	}
 	path := filepath.Join(a.opts.DataDir, "ether.db")
-	if !store.MigrationScanPending(path) {
+	if !store.MigrationScanPending(path) && !a.catalog.ClientSortPending() {
 		return
 	}
 	for ctx.Err() == nil {
 		if !a.waitUpgradeIdle(ctx) {
 			return
 		}
+		if a.catalog.ClientSortPending() && a.catalog.TierMigrationDone(ctx) {
+			err := a.buildUpgradeIndexes(ctx)
+			if ctx.Err() != nil {
+				return
+			}
+			if err != nil {
+				if !errors.Is(err, context.Canceled) {
+					a.log.Warn("database: will retry client sort indexes", "err", err)
+				}
+				continue
+			}
+		}
 		if !store.MigrationScanPending(path) {
+			if a.catalog.ClientSortPending() {
+				continue
+			}
 			return
 		}
 		if !a.integrityChecking.CompareAndSwap(false, true) {
@@ -39,7 +55,9 @@ func (a *App) runUpgradeWork(ctx context.Context) {
 			continue
 		}
 		a.recordIntegrity(result)
-		return
+		if !result.OK || !a.catalog.ClientSortPending() {
+			return
+		}
 	}
 }
 
@@ -81,4 +99,38 @@ func (a *App) checkUpgrade(ctx context.Context, path string) (store.Integrity, e
 	}()
 	defer func() { cancel(); <-done }()
 	return store.CheckUpgrade(scan, a.db, path, func() bool { return playing.Load() || a.sqliteReadGate.ClientBusy() })
+}
+
+// Keep the eight indexes in the original single transaction. Older
+// binaries can retry v1 after shutdown without encountering duplicate DDL.
+func (a *App) buildUpgradeIndexes(ctx context.Context) error {
+	build, cancel := context.WithCancel(ctx)
+	defer cancel()
+	defer a.sqliteReadGate.WatchIndexBuild(cancel)()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(250 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-build.Done():
+				return
+			case <-ticker.C:
+				if a.activeSessionCount() > 0 {
+					cancel()
+					return
+				}
+			}
+		}
+	}()
+	var err error
+	store.RunUpgradeIO(func() { err = a.catalog.BuildClientSortIndexes(build) })
+	stopped := build.Err()
+	cancel()
+	<-done
+	if stopped != nil {
+		return stopped
+	}
+	return err
 }

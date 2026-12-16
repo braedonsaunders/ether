@@ -400,7 +400,7 @@ func (c *Catalog) browse(ctx context.Context, q core.BrowseQuery, labelEpoch int
 	}
 	keysetHint := c.browseIndexHint(q.Filter)
 	if keysetHint == "" && q.Filter.IncludeKeys == nil && core.ClientCatalogueCount(ctx) {
-		if index := clientSortIndex(q); index != "" {
+		if index := clientSortIndex(q); index != "" && !c.ClientSortPending() {
 			keysetHint = c.indexedBy(index)
 		}
 	}
