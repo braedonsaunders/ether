@@ -208,6 +208,8 @@ type Client struct {
 	apiLimit        apiLimitState
 
 	queryFlights searchFlights
+	recentMu     sync.Mutex
+	recentHead   recentPage
 	// backendFlights share a built-in site's, add-on's or Stremio source's
 	// title searches the way queryFlights share Newznab wire queries.
 	backendFlights searchFlights
@@ -928,6 +930,7 @@ func (c *Client) get(ctx context.Context, client *http.Client, rawURL string, li
 		return nil, false, redactURLError(err)
 	}
 	c.applyIdentity(req, id)
+	recent := c.conditionalRecent(req, id)
 	resp, sent, err := c.send(client, req, id, kind)
 	if err != nil {
 		// url.Error embeds the request URL, which carries the indexer API
@@ -941,6 +944,10 @@ func (c *Client) get(ctx context.Context, client *http.Client, rawURL string, li
 	defer resp.Body.Close()
 	recordHTTPStatus(hctx, resp.StatusCode)
 	retryAfter, applyHint := c.responseRateHeaders(hctx, resp)
+	if resp.StatusCode == http.StatusNotModified && recent.body != nil {
+		applyHint()
+		return recent.body, sent, nil
+	}
 	if rateLimitedHTTP(resp, c.now()) {
 		return nil, sent, c.throttleResponse(hctx, resp, retryAfter)
 	}
@@ -970,6 +977,7 @@ func (c *Client) get(ctx context.Context, client *http.Client, rawURL string, li
 		}
 	}
 	applyHint()
+	c.saveRecent(resp, recent, body)
 	return body, sent, nil
 }
 

@@ -5,7 +5,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/url"
 	"slices"
@@ -55,7 +54,7 @@ func (m *Manager) FeedSources() []core.ReleaseFeed {
 			ID: c.indexerID(), Name: c.Name(), Generation: hex.EncodeToString(sum[:]), Protocol: cfg.Protocol,
 			Categories: categories, MediaTypes: mediaTypes, Supported: hasRecentFeed(cfg) && caps.allowsMode("search") && !anime && len(categories) > 0,
 			DailyLimit: c.DailyAPILimit(), UnlimitedDailyLimit: cfg.UnlimitedDailyLimit,
-			PageMax: page, DailyFeedLimit: feedLimit,
+			PageMax: page, DailyFeedLimit: feedLimit, PollInterval: c.recentPollInterval(cfg),
 			SinglePage: cfg.UsesBackend(), AnimeOnly: anime,
 		}
 		if !f.Supported {
@@ -116,9 +115,12 @@ func (c *Client) recent(ctx context.Context, offset, limit int) ([]core.Release,
 	// Its own record of private copies, stored with the cached feed page.
 	ctx, _ = core.WithPrivateHashes(ctx)
 	cfg := c.Config()
-	caps, err := c.Caps(ctx)
-	if ctx.Err() != nil || errors.Is(err, core.ErrBudgetExhausted) || errors.Is(err, core.ErrIndexerHostBusy) {
+	caps := c.cachedCaps(ctx)
+	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if offset == 0 {
+		ctx = context.WithValue(ctx, recentHeadKey{}, searchIdentity(cfg))
 	}
 	cats := supportedCategories(recentCategories(cfg), caps)
 	if !caps.allowsMode("search") || animeOnly(cfg, caps) || len(cats) == 0 {

@@ -89,6 +89,7 @@ type Service struct {
 	wake                 chan struct{}
 	cacheSeeded          bool
 	discoveryDemand      atomic.Bool
+	discoveryActiveAt    atomic.Int64
 	discoveryReport      atomic.Int64
 	hasGateTable         bool
 	hasSeasonRevealTable bool
@@ -414,7 +415,10 @@ func (s *Service) verifyTitle(ctx context.Context, key core.RatingKey, now time.
 
 // RequestDiscoverySeed records demand for discovery seeding on the next
 // background cycle. Cluster bus handlers can call it without doing any I/O.
-func (s *Service) RequestDiscoverySeed() { s.discoveryDemand.Store(true) }
+func (s *Service) RequestDiscoverySeed() {
+	s.discoveryActiveAt.Store(s.now().Unix())
+	s.discoveryDemand.Store(true)
+}
 
 func (s *Service) noteDiscoveryDemand() {
 	s.RequestDiscoverySeed()
@@ -463,6 +467,7 @@ func (s *Service) cycle(ctx context.Context, seedDiscovery bool) error {
 		return nil
 	}
 	defer s.runMu.Unlock()
+	explicit := seedDiscovery
 	seedDiscovery = s.discoveryDemand.Swap(false) || seedDiscovery
 	_, cfg := s.discoverySnap()
 	if seedDiscovery && !s.cacheSeeded {
@@ -472,7 +477,13 @@ func (s *Service) cycle(ctx context.Context, seedDiscovery bool) error {
 		}
 		s.cacheSeeded = true
 	}
-	if cfg.Monitor {
+	// Default discovery work has a consumer only while someone is using
+	// discovery. Explicit feed selections, catch-up and custom polling
+	// remain scheduled even when nobody has the console open.
+	lastDemand := s.discoveryActiveAt.Load()
+	recentDemand := lastDemand != 0 && s.now().Sub(time.Unix(lastDemand, 0)) < 24*time.Hour
+	monitor := cfg.Monitor && (explicit || recentDemand || cfg.CatchUp || cfg.Verify || len(cfg.IndexerIDs) != 0 || cfg.CustomBudgets())
+	if monitor {
 		live := s.budgets()
 		feeds := s.d.Feeds.FeedSources()
 		type due struct {
@@ -531,7 +542,7 @@ func (s *Service) cycle(ctx context.Context, seedDiscovery bool) error {
 			s.log.Warn("availability gate review failed", "error", err)
 		}
 	}
-	if s.checksEnabled(cfg) && (s.d.Active == nil || !s.d.Active()) {
+	if (cfg.Verify || (monitor && s.checksEnabled(cfg))) && (s.d.Active == nil || !s.d.Active()) {
 		if err := s.verify(ctx); err != nil && !benign(err) {
 			return err
 		}

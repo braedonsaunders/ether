@@ -177,7 +177,7 @@ func (s *Service) headPollsLeft(ctx context.Context, budgets config.Availability
 // pollInterval is how often a feed's head is read: the owner's interval,
 // stretched so head polls take at most half of the indexer's allowance.
 func pollInterval(f core.ReleaseFeed, budgets config.Availability) time.Duration {
-	interval := time.Duration(max(5, budgets.PollMinutes)) * time.Minute
+	interval := max(f.PollInterval, time.Duration(max(5, budgets.PollMinutes))*time.Minute)
 	if f.UnlimitedDailyLimit {
 		return interval
 	}
@@ -197,7 +197,7 @@ func pollInterval(f core.ReleaseFeed, budgets config.Availability) time.Duration
 
 func headPollInterval(f core.ReleaseFeed, budgets config.Availability, st feedState, now time.Time) time.Duration {
 	interval := pollInterval(f, budgets)
-	if f.DailyFeedLimit > 0 && (st.lastNew == 0 || now.Sub(time.Unix(st.lastNew, 0)) >= 2*time.Hour) {
+	if !budgets.CustomBudgets() && (st.lastNew == 0 || now.Sub(time.Unix(st.lastNew, 0)) >= 2*time.Hour) {
 		interval = max(interval, time.Hour)
 	}
 	return interval
