@@ -1211,6 +1211,9 @@ func (m *Manager) serveLoopback(w http.ResponseWriter, r *http.Request) {
 	readCtx := context.WithValue(withViewPolicy(r.Context(), r), encoderRangeKey{}, true)
 	if r.URL.Query().Get("probe") == "1" {
 		readCtx = core.WithPlaybackProbe(readCtx)
+		if progress := g.startupProbeProgress.Load(); !background && progress != nil {
+			readCtx = core.WithSourceProgress(readCtx, progress)
+		}
 	}
 	if background && (r.URL.Query().Get("subtitle") == "1" || preview != nil && preview.subtitle) {
 		readCtx = core.WithSubtitleRead(readCtx)
@@ -1309,6 +1312,7 @@ func (m *Manager) serveLoopback(w http.ResponseWriter, r *http.Request) {
 					m.log.Info("slow source start", "session", s.id, "release", g.releaseID(), "offset", start, "wait", wait)
 				}
 			}
+			core.NoteSourceBytesRead(readCtx, n)
 			count(n)
 		}
 		n, rerr, werr := m.copyFrom(readCtx, w, g, start, length, timed, background)

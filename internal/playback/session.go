@@ -37,6 +37,7 @@ type identity struct {
 // generation is one opened source of a session. A failover creates a new
 // generation; the old one is retired and closed once in-flight reads end.
 type generation struct {
+	startupProbeProgress atomic.Pointer[core.SourceProgress]
 	filePlaybackFailure  atomic.Pointer[string]
 	loopbackFailure      atomic.Pointer[string]
 	fileFailureKey       string

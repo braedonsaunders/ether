@@ -197,6 +197,22 @@ function timelineDetail(entry: TimelineEntry) {
         })
       : "";
   }
+  if (entry.kind === "source_startup_timeout") {
+    const [rule, received, read] = (entry.detail ?? "").split("|");
+    if (received === undefined || read === undefined) return "";
+    return rule === "stalled"
+      ? t("The source stopped making progress. Received {received} bytes and read {read} bytes.", {
+          received,
+          read,
+        })
+      : t(
+          "The source reached the startup time limit. Received {received} bytes and read {read} bytes.",
+          {
+            received,
+            read,
+          },
+        );
+  }
   if (entry.kind === "usenet_backup_added" || entry.kind === "usenet_primary_recovered") {
     const [delivered, needed] = (entry.detail ?? "").split("|");
     return delivered && needed

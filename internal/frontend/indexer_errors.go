@@ -143,7 +143,7 @@ func PlaybackSourceProblem(err error, languages ...string) (code string, status 
 		!errors.Is(err, core.ErrDownloadRefused) && !errors.Is(err, core.ErrPreparing):
 		message := core.CopyNotReadyMessage
 		return "playback_unavailable", http.StatusNotFound, rowtext.Label(message).Render(rowtext.Locale(languages...), message)
-	case errors.Is(err, core.ErrDebridAddPaced):
+	case errors.Is(err, core.ErrDebridAddPaced), errors.Is(err, core.ErrPlaybackSourceTimeout):
 		message := core.CopyCheckTimeoutMessage
 		return "playback_unavailable", http.StatusServiceUnavailable, rowtext.Label(message).Render(rowtext.Locale(languages...), message)
 	case errors.Is(err, core.ErrKindCandidatesRejected), errors.Is(err, core.ErrArchiveUnstreamable),

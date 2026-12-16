@@ -220,6 +220,8 @@ func (p *PlaybackSessionFailedPayload) SetPlaybackFailureReason(err error, title
 		p.ReasonCode, p.Reason = "provider_sign_in_failed", "the download provider rejected the server's sign-in"
 	case errors.Is(err, context.Canceled) && (p.Error == "" || p.Error == core.AppStoppedWaiting):
 		p.ReasonCode, p.Reason = "canceled", core.AppStoppedWaiting
+	case errors.Is(err, core.ErrPlaybackSourceTimeout):
+		p.ReasonCode, p.Reason = "timeout", core.CopyCheckTimeoutMessage
 	case errors.Is(err, context.DeadlineExceeded):
 		p.ReasonCode, p.Reason = "timeout", "the source took too long to respond"
 	case errors.Is(err, core.ErrNoSources), errors.Is(err, core.ErrNoTorrentSources):

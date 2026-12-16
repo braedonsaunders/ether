@@ -697,6 +697,10 @@ func (c *Conn) Body(ctx context.Context, messageID string) (*BodyReader, error) 
 // connection buffer. Decoding problems wrap ErrCorrupt; the connection stays
 // usable after them because the body is drained to its terminator.
 func (c *Conn) BodyDecode(ctx context.Context, messageID string, opt *yenc.DecodeOptions) (*yenc.Part, error) {
+	if p := core.SourceProgressFrom(ctx); p != nil && p.Received != nil {
+		c.wireConn.onRead = p.Received
+		defer func() { c.wireConn.onRead = nil }()
+	}
 	br, err := c.Body(ctx, messageID)
 	if err != nil {
 		return nil, err
@@ -845,6 +849,7 @@ type countingConn struct {
 	n         *atomic.Int64
 	own       *atomic.Int64
 	readLimit func(int) (int, error) // set only while one bounded BODY owns the socket
+	onRead    func(int)              // connection owner observes BODY transfer bytes
 }
 
 func (c *countingConn) Read(p []byte) (int, error) {
@@ -861,6 +866,9 @@ func (c *countingConn) Read(p []byte) (int, error) {
 			c.n.Add(int64(n))
 		}
 		c.own.Add(int64(n))
+		if c.onRead != nil {
+			c.onRead(n)
+		}
 	}
 	return n, err
 }

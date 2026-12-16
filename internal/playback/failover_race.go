@@ -459,7 +459,7 @@ func (m *Manager) raceInitialAlternates(openCtx context.Context, s *session, pro
 				return
 			}
 			cached := m.persistedProbe(rctx, s.ident.userID, s.ident.key, res.Release.ID, res.NZB)
-			g, err := m.openGenerationRetryDatabase(rctx, s, res, fallback, cached)
+			g, err := m.openInitialGeneration(rctx, s, res, fallback, cached)
 			if err != nil {
 				results <- initialRaceResult{alt: res.Release, err: err}
 				return
@@ -619,7 +619,7 @@ func (m *Manager) raceInitialAlternates(openCtx context.Context, s *session, pro
 		out.failed = append(out.failed, r.alt.ID)
 		if r.audioReject {
 			out.audioRejected = append(out.audioRejected, r.alt)
-		} else if !isPlaybackFileFailure(r.err) && !errors.Is(r.err, core.ErrReleaseIdentity) && !errors.Is(r.err, core.ErrVersionUnavailable) && !errors.Is(r.err, context.DeadlineExceeded) && !errors.Is(r.err, core.ErrDebridThrottled) {
+		} else if !isPlaybackFileFailure(r.err) && !errors.Is(r.err, core.ErrReleaseIdentity) && !errors.Is(r.err, core.ErrVersionUnavailable) && !errors.Is(r.err, context.DeadlineExceeded) && !errors.Is(r.err, core.ErrPlaybackSourceTimeout) && !errors.Is(r.err, core.ErrDebridThrottled) {
 			out.staleFailed = append(out.staleFailed, r.alt.ID)
 		}
 		if !errors.Is(r.err, core.ErrWrongContent) {

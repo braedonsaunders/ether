@@ -148,6 +148,7 @@ func (s *nativeSource) read(off int64, n int) ([]byte, error) {
 	} else {
 		got, err = s.src.ReadAt(b, off)
 	}
+	core.NoteSourceBytesRead(s.ctx, got)
 	if got != n {
 		if err != nil && !errors.Is(err, io.EOF) {
 			return nil, err
@@ -301,7 +302,7 @@ const mkvFactsReadLimit = 30 * time.Second
 // without changing a decision already made. A probe abandoned before the
 // wait ends abandons the reads too.
 func applyMKVStreamFactsWithin(ctx context.Context, src io.ReaderAt, size int64, m *core.MediaInfo, wait time.Duration) {
-	readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), mkvFactsReadLimit)
+	readCtx, cancel := context.WithTimeout(core.WithSourceProgress(context.WithoutCancel(ctx), nil), mkvFactsReadLimit)
 	stop := context.AfterFunc(ctx, cancel)
 	work := *m
 	work.Streams = slices.Clone(m.Streams)

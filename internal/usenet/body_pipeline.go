@@ -20,6 +20,7 @@ type bodyKey struct {
 	decodeLimit int64
 }
 type bodyFlight struct {
+	transfer     core.SourceTransfer
 	key          bodyKey
 	ctx          context.Context
 	cancel       context.CancelCauseFunc
@@ -257,6 +258,7 @@ func (p *pool) findBodyLocked(key bodyKey, speculative bool) *bodyFlight {
 }
 
 func (p *pool) waitBody(ctx context.Context, key bodyKey, f *bodyFlight) (*yenc.Part, int64, error) {
+	defer f.transfer.Watch(ctx)()
 	wait := ctx
 	// Playback admission is also present for clients that opt out of
 	// playback telemetry. They need the same latency bound.
@@ -597,6 +599,7 @@ func (p *pool) runBodyBatchContext(parent context.Context, c *Conn, batch []*bod
 			}
 		}
 	}
+	c.wireConn.onRead = batch[0].transfer.Receive
 	c.bodyPipelineStarted(ctx, ids, opt, report, func() {
 		p.bodyMu.Lock()
 		for j, f := range batch {
@@ -610,6 +613,11 @@ func (p *pool) runBodyBatchContext(parent context.Context, c *Conn, batch []*bod
 		}
 	}, func(i int, part *yenc.Part, err error) {
 		f := batch[i]
+		if i+1 < len(batch) {
+			c.wireConn.onRead = batch[i+1].transfer.Receive
+		} else {
+			c.wireConn.onRead = nil
+		}
 		err = articleDecodeError(err, p.o.MaxArticleSize, limit)
 		if i+1 < len(batch) {
 			p.bodyMu.Lock()
@@ -701,6 +709,7 @@ func (p *pool) runBodyBatchContext(parent context.Context, c *Conn, batch []*bod
 			p.completeBody(f, part, err)
 		}
 	})
+	c.wireConn.onRead = nil
 	if reused && !networkRecorded && !lastReplayed && lastErr == nil {
 		p.noteBodyTransfer(c, c.wireBytes()-beforeWire, time.Since(batchStart))
 	}

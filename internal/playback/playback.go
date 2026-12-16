@@ -167,7 +167,7 @@ type Options struct {
 	WriteStallTimeout time.Duration
 	// StoppedGrace ends a session this long after a "stopped" timeline (default 1m).
 	StoppedGrace time.Duration
-	// PrepareTimeout bounds resolve+open+probe (default 90s).
+	// PrepareTimeout bounds resolve+open+probe (default 90s). Viewer starts can use a shorter deadline.
 	PrepareTimeout time.Duration
 	// AbandonedPrepareGrace keeps a Prepare running this long after its
 	// last caller gave up (default 30s; negative cancels at once). A Plex
@@ -1490,7 +1490,7 @@ func (m *Manager) prepareOwnedWithin(ctx context.Context, wait time.Duration, us
 		if detail || unattended || caps.BroadcastBitrateKbps > 0 {
 			parent = ctx
 		}
-		wctx, cancel := context.WithTimeout(parent, m.opts.PrepareTimeout)
+		wctx, cancel := m.startupContext(parent, caps, !detail && !unattended && !preroll)
 		wctx, play := core.WithExplicitPlayLatch(wctx)
 		f = &flight{addonPlay: &core.OnDemandPlay{}, sources: newSourceLifetime(user.ID, string(caps.Protocol), caps.ClientID), done: make(chan struct{}), sourced: make(chan struct{}), cancel: cancel, play: play, preroll: preroll}
 		m.flights[fk] = f
@@ -1694,6 +1694,9 @@ func (m *Manager) runFlight(ctx context.Context, f *flight, fk flightKey, user *
 		close(f.done)
 	}()
 	s, err := m.prepare(ctx, fk.id, user, caps, fk.prefer, fk.exact, fk.deferSupersession, f.kind, f, fk.reuseID)
+	if errors.Is(context.Cause(ctx), core.ErrPlaybackSourceTimeout) && errors.Is(err, context.DeadlineExceeded) {
+		err = core.ErrPlaybackSourceTimeout
+	}
 	if err != nil && core.ClientConversionDisabled(ctx) {
 		err = frontend.ReportClientConversionRefusal(err, m.videoTranscodingOff())
 	}

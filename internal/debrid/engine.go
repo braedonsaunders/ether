@@ -890,6 +890,7 @@ func (m fetchMode) String() string {
 }
 
 type blockFlight struct {
+	transfer     *core.SourceTransfer // shared by the HTTP request for the run
 	done         chan struct{}
 	received     atomic.Bool // head block was fully read, even if cache publication is pending
 	data         []byte
@@ -1749,9 +1750,12 @@ func (f *remoteFile) block(ctx context.Context, idx int64, mode fetchMode, runBl
 		if fl.stopWarm != nil && mode == fetchUrgent && callerUrgent(ctx) {
 			warmWait = time.AfterFunc(warmDemandWait, fl.stopWarm)
 		}
+		stopWatching := fl.transfer.Watch(ctx)
 		select {
 		case <-fl.done:
+			stopWatching()
 		case <-ctx.Done():
+			stopWatching()
 			if warmWait != nil {
 				warmWait.Stop()
 			}
@@ -1841,6 +1845,8 @@ func (f *remoteFile) startRunRecording(ctx context.Context, idx, n int64, mode f
 	var fls []*blockFlight
 	demand := new(atomic.Bool)
 	capWait := new(capWaitRecord)
+	transfer := new(core.SourceTransfer)
+	ctx = core.WithSourceProgress(ctx, &core.SourceProgress{Received: transfer.Receive})
 	var stopWarm context.CancelFunc
 	if mode == fetchPrefetch && (core.HasWarmReadWindow(ctx) || core.IsSubtitleRead(ctx)) {
 		ctx, stopWarm = context.WithCancel(ctx)
@@ -1850,7 +1856,7 @@ func (f *remoteFile) startRunRecording(ctx context.Context, idx, n int64, mode f
 		if i > idx && f.presentLocked(i) {
 			break
 		}
-		fl := &blockFlight{done: make(chan struct{}), mode: mode, first: idx, demand: demand, capWait: capWait, stopWarm: stopWarm, tailPrefetch: tailPrefetch}
+		fl := &blockFlight{transfer: transfer, done: make(chan struct{}), mode: mode, first: idx, demand: demand, capWait: capWait, stopWarm: stopWarm, tailPrefetch: tailPrefetch}
 		f.flights[i] = fl
 		fls = append(fls, fl)
 		if record != nil {
@@ -3072,6 +3078,9 @@ func (e *Engine) get(ctx context.Context, u string, start, end, size int64, urge
 				e.reduceHostCap(resp.Request.URL.String())
 			}
 			body := newStallBody(resp.Body, e.stall, stop, release)
+			if p := core.SourceProgressFrom(c); p != nil && p.Received != nil {
+				body.received = p.Received
+			}
 			resp.Body = body
 			if pluginDemand && (resp.StatusCode == http.StatusPartialContent ||
 				resp.StatusCode == http.StatusOK && start == 0 && resp.ContentLength == size && !rangeErrorDocument(resp)) {
@@ -3359,12 +3368,13 @@ func (e *Engine) get(ctx context.Context, u string, start, end, size int64, urge
 // Read, so the timer is created up front and only touched through its
 // (concurrency-safe) methods.
 type stallBody struct {
-	rc      io.ReadCloser
-	stop    context.CancelFunc
-	release func()
-	d       time.Duration
-	timer   *time.Timer // nil when d <= 0
-	fired   atomic.Bool
+	rc       io.ReadCloser
+	stop     context.CancelFunc
+	release  func()
+	d        time.Duration
+	timer    *time.Timer // nil when d <= 0
+	fired    atomic.Bool
+	received func(int)
 }
 
 func newStallBody(rc io.ReadCloser, d time.Duration, stop context.CancelFunc, release func()) *stallBody {
@@ -3377,12 +3387,16 @@ func newStallBody(rc io.ReadCloser, d time.Duration, stop context.CancelFunc, re
 }
 
 func (b *stallBody) Read(p []byte) (int, error) {
-	if b.timer == nil {
-		return b.rc.Read(p)
+	if b.timer != nil {
+		b.timer.Reset(b.d)
 	}
-	b.timer.Reset(b.d)
 	n, err := b.rc.Read(p)
-	b.timer.Stop()
+	if b.timer != nil {
+		b.timer.Stop()
+	}
+	if n > 0 && b.received != nil {
+		b.received(n)
+	}
 	if err != nil && b.fired.Load() {
 		err = errBodyStalled
 	}
@@ -3432,6 +3446,9 @@ func (b *pluginFirstByteBody) Read(p []byte) (int, error) {
 	b.mu.Unlock()
 
 	n, err := b.rc.Read(p)
+	if n > 0 && b.received != nil {
+		b.received(n)
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if n > 0 || err != nil || b.expired {

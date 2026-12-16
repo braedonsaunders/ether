@@ -52,6 +52,7 @@ type flightKey struct {
 
 // flight is one in-progress segment fetch that same-priority requests join.
 type flight struct {
+	transfer  core.SourceTransfer
 	decoded   chan struct{}    // validated bytes ready; independent of cache persistence
 	stored    chan struct{}    // completed any cache persistence, for durable prefetch waiters
 	cacheID   string           // cache namespace owned by this flight
@@ -328,9 +329,12 @@ func (e *Engine) segmentOnce(ctx context.Context, rel *release, pf *postedFile, 
 		e.flights[fkey] = fl
 		rel.refs++ // the flight can publish after its caller leaves
 		e.wg.Add(1)
+		fctx = core.WithSourceProgress(fctx, &core.SourceProgress{Received: fl.transfer.Receive})
 		go e.run(fctx, fl, fkey, rel, pf, i, id, prio, fo)
 	}
+	stopWatching := fl.transfer.Watch(ctx)
 	e.mu.Unlock()
+	defer stopWatching()
 
 	detach := func() bool {
 		e.mu.Lock()

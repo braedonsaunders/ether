@@ -871,6 +871,7 @@ func (r *fileReader) ReadAt(p []byte, off int64) (int, error) {
 		}
 	}
 	n, err := r.b.e.readFile(r.ctx, r.b.rel, r.pf, want, off, r.prio, r.b.fo)
+	core.NoteSourceBytesRead(r.ctx, n)
 	if err == nil && n < len(p) {
 		err = io.EOF
 	}

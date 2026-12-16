@@ -1,0 +1,174 @@
+package playback
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sync"
+	"time"
+
+	"github.com/braedonsaunders/ether/internal/core"
+)
+
+const (
+	startupCandidateIdle    = 4 * time.Second
+	startupCandidateLimit   = 12 * time.Second
+	startupSelectionTimeout = 18 * time.Second
+)
+
+func (m *Manager) startupContext(ctx context.Context, caps core.ClientCaps, foreground bool) (context.Context, context.CancelFunc) {
+	if !foreground || !boundedStartup(ctx, caps) {
+		return context.WithTimeout(ctx, m.opts.PrepareTimeout)
+	}
+	return context.WithTimeoutCause(ctx, min(m.opts.PrepareTimeout, startupSelectionTimeout), core.ErrPlaybackSourceTimeout)
+}
+
+func boundedStartup(ctx context.Context, caps core.ClientCaps) bool {
+	return !caps.Download && !caps.OriginalDownload && !core.IsBackgroundAnalysis(ctx)
+}
+
+var (
+	errStartupStalled = errors.New("playback candidate stalled")
+	errStartupCeiling = errors.New("playback candidate reached its time limit")
+)
+
+type startupAttemptKey struct{}
+
+type startupAttempt struct {
+	mu       sync.Mutex
+	last     time.Time
+	phase    string
+	received int64
+	read     int64
+}
+
+func noteStartupPhase(ctx context.Context, phase string) {
+	if attempt, ok := ctx.Value(startupAttemptKey{}).(*startupAttempt); ok {
+		attempt.mu.Lock()
+		attempt.phase = phase
+		attempt.mu.Unlock()
+	}
+}
+
+func noteStartupAdvance(ctx context.Context) {
+	if attempt, ok := ctx.Value(startupAttemptKey{}).(*startupAttempt); ok {
+		attempt.advance(ctx, 0, 0)
+	}
+}
+
+func (a *startupAttempt) advance(ctx context.Context, received, read int) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if ctx.Err() == nil {
+		a.last = time.Now()
+		a.received += int64(received)
+		a.read += int64(read)
+	}
+}
+
+func startupAttemptContext(parent context.Context) (context.Context, *startupAttempt, context.CancelFunc) {
+	a := &startupAttempt{last: time.Now(), phase: "open"}
+	hard, cancelHard := context.WithTimeoutCause(parent, startupCandidateLimit, errStartupCeiling)
+	attempt, cancelIdle := context.WithCancelCause(hard)
+	var timer *time.Timer
+	a.mu.Lock()
+	timer = time.AfterFunc(startupCandidateIdle, func() {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		if attempt.Err() != nil {
+			return
+		}
+		if remaining := time.Until(a.last.Add(startupCandidateIdle)); remaining > 0 {
+			timer.Reset(remaining)
+			return
+		}
+		cancelIdle(errStartupStalled)
+	})
+	a.mu.Unlock()
+	progress := &core.SourceProgress{
+		Received: func(n int) { a.advance(attempt, n, 0) },
+		Read:     func(n int) { a.advance(attempt, 0, n) },
+	}
+	ctx := context.WithValue(core.WithSourceProgress(attempt, progress), startupAttemptKey{}, a)
+	return ctx, a, func() {
+		// Serialize cancellation with a possible timer reset.
+		a.mu.Lock()
+		cancelIdle(nil)
+		timer.Stop()
+		a.mu.Unlock()
+		cancelHard()
+	}
+}
+
+type startupTimeout struct {
+	rule     string
+	phase    string
+	received int64
+	read     int64
+}
+
+func (a *startupAttempt) timeout(ctx context.Context) (startupTimeout, bool) {
+	var rule string
+	switch context.Cause(ctx) {
+	case errStartupStalled:
+		rule = "stalled"
+	case errStartupCeiling:
+		rule = "ceiling"
+	default:
+		return startupTimeout{}, false
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return startupTimeout{rule: rule, phase: a.phase, received: a.received, read: a.read}, true
+}
+
+func (m *Manager) openInitialGeneration(ctx context.Context, s *session, res *core.Resolution, fallback func(int64) core.MediaInfo, cached *probeCache) (*generation, error) {
+	if !boundedStartup(ctx, s.caps) {
+		return m.openGenerationRetryDatabase(ctx, s, res, fallback, cached)
+	}
+	attempt, progress, cancel := startupAttemptContext(ctx)
+	defer cancel()
+	g, err := m.openGenerationRetryDatabase(attempt, s, res, fallback, cached)
+	timedOut, expired := progress.timeout(attempt)
+	if !expired {
+		return g, err
+	}
+	if g != nil {
+		m.dropGeneration(g)
+	}
+	m.noteSlowStartupSource(s, res, timedOut)
+	return nil, core.ErrPlaybackSourceTimeout
+}
+
+func (m *Manager) noteSlowStartupSource(s *session, res *core.Resolution, timeout startupTimeout) {
+	var releaseID, label string
+	if res != nil {
+		releaseID, label = res.Release.ID, releaseLabel(res.Release)
+	}
+	m.log.Info("playback candidate deadline expired", "session", s.id, "release", releaseID,
+		"phase", timeout.phase, "rule", timeout.rule, "bytes_received", timeout.received, "bytes_read", timeout.read)
+	message := core.CopyCheckTimeoutMessage
+	if releaseID != "" {
+		message = "Candidate failed: " + label
+	}
+	m.recordTimeline(s, TimelineEvent{
+		Kind:    "source_startup_timeout",
+		Level:   "warn",
+		Failing: true,
+		Message: message,
+		Detail:  fmt.Sprintf("%s|%d|%d", timeout.rule, timeout.received, timeout.read),
+	})
+	if releaseID == "" {
+		return
+	}
+	if observer, ok := m.deps.Resolver.(core.PlaybackSourceSpeedObserver); ok {
+		// The current selection already excludes the candidate. Persist the
+		// routing hint without adding a database wait to the next open.
+		release := playbackDeliveryRelease(res, nil)
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		if !m.closed {
+			m.wg.Go(func() { observer.ObserveSlowPlaybackSource(s.ident.key, release) })
+		}
+	}
+}
