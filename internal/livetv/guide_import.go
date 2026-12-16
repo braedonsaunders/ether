@@ -231,8 +231,7 @@ type guideChannelRow struct{ name, logo, names string }
 // writeGuideChannels makes the source's guide channel rows match g: named
 // guide channels, plus programme-only channel IDs (named after themselves).
 // Unchanged rows stay untouched.
-func writeGuideChannels(ctx context.Context, tx *sql.Tx, sourceID string, g XMLGuide) (importWrites, error) {
-	var w importWrites
+func planGuideChannels(g XMLGuide) (map[string]guideChannelRow, error) {
 	want := map[string]guideChannelRow{}
 	for id, c := range g.Channels {
 		if id == "" {
@@ -244,7 +243,7 @@ func writeGuideChannels(ctx context.Context, tx *sql.Tx, sourceID string, g XMLG
 		}
 		b, err := json.Marshal(names)
 		if err != nil {
-			return w, err
+			return nil, err
 		}
 		name := strings.TrimSpace(c.Name)
 		if name == "" {
@@ -256,6 +255,15 @@ func writeGuideChannels(ctx context.Context, tx *sql.Tx, sourceID string, g XMLG
 		if _, ok := want[p.ChannelID]; !ok && p.ChannelID != "" {
 			want[p.ChannelID] = guideChannelRow{p.ChannelID, "", "[]"}
 		}
+	}
+	return want, nil
+}
+
+func writeGuideChannels(ctx context.Context, tx *sql.Tx, sourceID string, g XMLGuide) (importWrites, error) {
+	var w importWrites
+	want, err := planGuideChannels(g)
+	if err != nil {
+		return w, err
 	}
 	rows, err := tx.QueryContext(ctx, `SELECT guide_id, name, logo, names FROM livetv_guide_channels WHERE source_id=?`, sourceID)
 	if err != nil {

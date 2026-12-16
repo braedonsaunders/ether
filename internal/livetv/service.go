@@ -3149,26 +3149,7 @@ func (s *Service) importSource(ctx context.Context, src Source) (Source, error) 
 	if err != nil {
 		return src, err
 	}
-	// Guide rows are shared by every channel mapped to this source and guide
-	// ID. Keep the longest window among those channels, using the new lineup
-	// for the source being refreshed.
-	archiveSince := make(map[string]int64)
-	noteArchive := func(c Channel) {
-		if days := min(c.ArchiveDays(), 30); days > 0 && c.GuideID != "" && guideSource(c) == src.ID {
-			since := src.UpdatedAt.Add(-time.Duration(days) * 24 * time.Hour).UnixMilli()
-			if previous, ok := archiveSince[c.GuideID]; !ok || since < previous {
-				archiveSince[c.GuideID] = since
-			}
-		}
-	}
-	for _, c := range old {
-		if c.SourceID != src.ID {
-			noteArchive(c)
-		}
-	}
-	for _, c := range stored {
-		noteArchive(c)
-	}
+	archiveSince := importArchiveWindows(src.ID, src.UpdatedAt, old, stored)
 	pw, err := writeProgrammes(ctx, tx, batch, src.ID, progPlan, src.UpdatedAt, archiveSince, savedProgrammes)
 	if err != nil {
 		return src, err
@@ -3279,6 +3260,30 @@ func (s *Service) importSource(ctx context.Context, src Source) (Source, error) 
 		s.notifySourcesChanged()
 	}
 	return src, err
+}
+
+func importArchiveWindows(sourceID string, now time.Time, old, stored []Channel) map[string]int64 {
+	// Guide rows are shared by every channel mapped to this source and guide
+	// ID. Keep the longest window among those channels, using the new lineup
+	// for the source being refreshed.
+	archiveSince := make(map[string]int64)
+	noteArchive := func(c Channel) {
+		if days := min(c.ArchiveDays(), 30); days > 0 && c.GuideID != "" && guideSource(c) == sourceID {
+			since := now.Add(-time.Duration(days) * 24 * time.Hour).UnixMilli()
+			if previous, ok := archiveSince[c.GuideID]; !ok || since < previous {
+				archiveSince[c.GuideID] = since
+			}
+		}
+	}
+	for _, c := range old {
+		if c.SourceID != sourceID {
+			noteArchive(c)
+		}
+	}
+	for _, c := range stored {
+		noteArchive(c)
+	}
+	return archiveSince
 }
 
 // guidePinned reports whether a stored channel's guide mapping is the owner's
