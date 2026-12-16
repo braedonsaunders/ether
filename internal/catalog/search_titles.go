@@ -15,6 +15,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/hoststat"
 	"github.com/braedonsaunders/ether/internal/schedule"
 )
 
@@ -136,11 +137,15 @@ type searchIndexState struct {
 	building   chan struct{}
 }
 
-// WarmSearch schedules both search snapshots after the listener is ready.
+// WarmSearch opens the saved, file-backed tail after the listener is ready.
+// On small hosts leave the full catalogue read and heap-backed title build
+// to the first search, which already shares the build and has a SQL fallback.
 func (c *Catalog) WarmSearch(ctx context.Context) {
 	if ctx.Err() == nil {
 		c.startTailLoad()
-		c.requestSearchIndex()
+		if !hoststat.SmallMemoryHost() {
+			c.requestSearchIndex()
+		}
 	}
 }
 
