@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -88,9 +90,15 @@ func (s *Service) saveCheckpoint(ctx context.Context, f core.ReleaseFeed, c feed
 		}
 	}
 	var count int64
-	for _, match := range matches {
-		result, err := tx.ExecContext(ctx, `INSERT INTO availability_feed_matches(source_id,generation,release_id,rating_key) VALUES(?,?,?,?)
- ON CONFLICT(source_id,generation,release_id,rating_key) DO NOTHING`, f.ID, f.Generation, match.release, match.title)
+	for batch := range slices.Chunk(matches, 100) {
+		values := make([]string, 0, len(batch))
+		args := make([]any, 0, 5*len(batch))
+		for _, match := range batch {
+			values = append(values, "(?,?,?,?,?)")
+			args = append(args, f.ID, f.Generation, match.release, match.title, s.now().Unix())
+		}
+		result, err := tx.ExecContext(ctx, `INSERT INTO availability_feed_matches(source_id,generation,release_id,rating_key,seen_at) VALUES `+strings.Join(values, ",")+
+			` ON CONFLICT(source_id,generation,release_id,rating_key) DO NOTHING`, args...)
 		if err != nil {
 			return err
 		}

@@ -14,7 +14,7 @@ import (
 func (a *App) pruneArtworkCache(ctx context.Context) (int64, error) {
 	days := a.cfg.Read().Cache.RetentionDays
 	if days <= 0 {
-		return 0, nil
+		days = 90
 	}
 	cutoff := time.Now().Add(-time.Duration(days) * 24 * time.Hour)
 	base := a.localCacheRoot()

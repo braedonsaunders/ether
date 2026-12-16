@@ -71,6 +71,7 @@ func (a *App) pruners() []pruner {
 	add("segcache", a.cache != nil, func(ctx context.Context) (int64, error) { return a.cache.Prune(ctx) })
 	add("watchlist", a.watchlist != nil, func(ctx context.Context) (int64, error) { return a.watchlist.Prune(ctx) })
 	add("notify", a.notifications != nil, func(ctx context.Context) (int64, error) { return a.notifications.Prune(ctx) })
+	add("playback_probe_cache", a.playback != nil, func(ctx context.Context) (int64, error) { return a.playback.PruneProbeCache(ctx) })
 	add("artwork_cache", a.cfg != nil && a.opts.DataDir != "", a.pruneArtworkCache)
 	add("artwork", a.artwork != nil, func(ctx context.Context) (int64, error) { return a.artwork.Prune(ctx) })
 	add("plex", a.frontends != nil, func(ctx context.Context) (int64, error) { return a.frontends.prune(ctx, "plex") })

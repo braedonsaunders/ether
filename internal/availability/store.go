@@ -150,6 +150,9 @@ CREATE TABLE availability_hidden_retired (
 	store.Register("availability_retention", 2, `CREATE INDEX availability_releases_checked_id ON availability_releases(checked_id);`)
 	// A warm Home checks only recent verified evidence for the current policy.
 	store.Register("availability_retention", 3, `CREATE INDEX availability_releases_verified_home ON availability_releases(policy,verified_at,rating_key,first_verified) WHERE state='verified';`)
+	store.Register("availability_retention", 5, `
+ALTER TABLE availability_feed_matches ADD COLUMN seen_at BIGINT NOT NULL DEFAULT 0;
+CREATE INDEX availability_feed_matches_seen ON availability_feed_matches(seen_at);`)
 	store.Register("availability_retention", 4, `CREATE INDEX availability_releases_first_verified_home ON availability_releases(policy,first_verified,rating_key) WHERE state='verified';`)
 	store.Register("availability", 7, `ALTER TABLE availability_feeds ADD COLUMN last_new_at BIGINT NOT NULL DEFAULT 0;`)
 	store.Register("availability", 6, hiddenMigration)
@@ -390,7 +393,14 @@ func (s *Service) Prune(ctx context.Context) (int64, error) {
 	if err := s.prune(ctx); err != nil {
 		return 0, err
 	}
-	var total int64
+	// Keep deduplication records for the same window as release evidence.
+	total, err := store.PruneBatched(ctx, s.db, `DELETE FROM availability_feed_matches
+ WHERE (source_id,generation,release_id,rating_key) IN (
+  SELECT source_id,generation,release_id,rating_key FROM availability_feed_matches
+  WHERE seen_at<? ORDER BY seen_at LIMIT ?)`, s.retentionCutoff().Unix())
+	if err != nil {
+		return total, err
+	}
 	now := s.now().Unix()
 	avail := s.cfg().Availability
 	if avail.ModeFor(hiddenMovies) != config.ModeDigital && avail.DisableMovieEvidenceGate {

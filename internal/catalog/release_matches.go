@@ -39,32 +39,18 @@ func (c *Catalog) ReleaseMatches(ctx context.Context, releases []core.Release) (
 	matches := map[int][]core.RatingKey{}
 	overflow := map[int]bool{}
 	seen := map[int]map[core.RatingKey]bool{}
-	lookup := func(query string, value any, indices []int) error {
-		rows, err := c.db.QueryContext(ctx, query, value, candidateLimit+1)
-		if err != nil {
-			return err
-		}
-		defer rows.Close()
-		var titles []core.Title
-		for rows.Next() {
-			var t core.Title
-			var adult bool
-			if err := rows.Scan(&t.Key, &t.Type, &t.IDs.TMDB, &t.IDs.IMDB, &t.IDs.TVDB, &t.Title, &t.OriginalTitle, &t.EnglishTitle, &t.Year, &adult); err != nil {
-				return err
-			}
-			if adult {
-				t.Type = ""
-			}
-			titles = append(titles, t)
-		}
-		if err := rows.Err(); err != nil {
-			return err
-		}
+	type matchLookup struct {
+		clause  string
+		value   any
+		indices []int
+	}
+	var lookups []matchLookup
+	apply := func(titles []core.Title, indices []int) {
 		if len(titles) > candidateLimit {
 			for _, i := range indices {
 				overflow[i] = true
 			}
-			return nil
+			return
 		}
 		for _, t := range titles {
 			if t.Type != core.TypeMovie && t.Type != core.TypeShow {
@@ -93,12 +79,9 @@ func (c *Catalog) ReleaseMatches(ctx context.Context, releases []core.Release) (
 				matches[i] = append(matches[i], t.Key)
 			}
 		}
-		return nil
 	}
 	for name, indices := range byName {
-		if err := lookup(releaseMatchCols+`JOIN catalog_release_names n ON n.key=t.key WHERE n.name=? LIMIT ?`, name, indices); err != nil {
-			return nil, err
-		}
+		lookups = append(lookups, matchLookup{`JOIN catalog_release_names n ON n.key=t.key WHERE n.name=?`, name, indices})
 	}
 	for id, indices := range byID {
 		kind, value, _ := strings.Cut(id, ":")
@@ -114,8 +97,41 @@ func (c *Catalog) ReleaseMatches(ctx context.Context, releases []core.Release) (
 				return nil, err
 			}
 		}
-		if err := lookup(releaseMatchCols+`WHERE t.`+column+`=? LIMIT ?`, arg, indices); err != nil {
+		lookups = append(lookups, matchLookup{`WHERE t.` + column + `=?`, arg, indices})
+	}
+	// Each arm keeps the original indexed limit. A common name cannot turn
+	// the batch into a full catalogue join or starve the other lookups.
+	for batch := range slices.Chunk(lookups, 16) {
+		parts := make([]string, 0, len(batch))
+		args := make([]any, 0, len(batch)*3)
+		for i, q := range batch {
+			parts = append(parts, `SELECT CAST(? AS INTEGER), candidate.* FROM (`+releaseMatchCols+q.clause+` LIMIT ?) AS candidate`)
+			args = append(args, i, q.value, candidateLimit+1)
+		}
+		rows, err := c.db.QueryContext(ctx, strings.Join(parts, " UNION ALL "), args...)
+		if err != nil {
 			return nil, err
+		}
+		titles := make([][]core.Title, len(batch))
+		for rows.Next() {
+			var group int
+			var t core.Title
+			var adult bool
+			if err := rows.Scan(&group, &t.Key, &t.Type, &t.IDs.TMDB, &t.IDs.IMDB, &t.IDs.TVDB, &t.Title, &t.OriginalTitle, &t.EnglishTitle, &t.Year, &adult); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			if adult {
+				t.Type = ""
+			}
+			titles[group] = append(titles[group], t)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+		for i, q := range batch {
+			apply(titles[i], q.indices)
 		}
 	}
 	type showLayout struct {
@@ -125,6 +141,23 @@ func (c *Catalog) ReleaseMatches(ctx context.Context, releases []core.Release) (
 	}
 	shows := map[core.RatingKey]showLayout{}
 	out := make([][]core.Title, len(releases))
+	var movieKeys []core.RatingKey
+	for i, keys := range matches {
+		if !overflow[i] && len(keys) == 1 && keys[0].Kind() == core.KindMovie {
+			movieKeys = append(movieKeys, keys[0])
+		}
+	}
+	movies := make(map[core.RatingKey]core.Title)
+	slices.Sort(movieKeys)
+	for keys := range slices.Chunk(slices.Compact(movieKeys), 100) {
+		titles, err := c.CachedTitles(ctx, keys)
+		if err != nil {
+			return nil, err
+		}
+		for _, t := range titles {
+			movies[t.Key] = t
+		}
+	}
 	for i, keys := range matches {
 		if overflow[i] || len(keys) != 1 {
 			continue
@@ -132,8 +165,8 @@ func (c *Catalog) ReleaseMatches(ctx context.Context, releases []core.Release) (
 		r := releases[i]
 		key := keys[0]
 		if key.Kind() == core.KindMovie {
-			if t, e := c.CachedTitle(ctx, key); e == nil && t.IsReleased(c.now()) {
-				out[i] = []core.Title{*t}
+			if t, ok := movies[key]; ok && t.IsReleased(c.now()) {
+				out[i] = []core.Title{t}
 			}
 			continue
 		}
