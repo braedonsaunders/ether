@@ -27,7 +27,9 @@ func Maintain(ctx context.Context, db *sql.DB) error {
 		}
 		return nil
 	}
-	if _, err := ReleaseFreePages(ctx, db); err != nil {
+	// A backlog cannot turn scheduled upkeep into an all-day rewrite.
+	// Each step still yields and observes the existing WAL budget.
+	if _, err := releaseFreePages(ctx, db, 256*vacuumStepPages); err != nil {
 		return err
 	}
 	// PASSIVE never takes the strong checkpoint writer lock. Idle observations

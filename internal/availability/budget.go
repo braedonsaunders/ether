@@ -197,7 +197,7 @@ func pollInterval(f core.ReleaseFeed, budgets config.Availability) time.Duration
 
 func headPollInterval(f core.ReleaseFeed, budgets config.Availability, st feedState, now time.Time) time.Duration {
 	interval := pollInterval(f, budgets)
-	if !budgets.CustomBudgets() && (st.lastNew == 0 || now.Sub(time.Unix(st.lastNew, 0)) >= 2*time.Hour) {
+	if f.DailyFeedLimit > 0 && (st.lastNew == 0 || now.Sub(time.Unix(st.lastNew, 0)) >= 2*time.Hour) {
 		interval = max(interval, time.Hour)
 	}
 	return interval

@@ -98,7 +98,7 @@ func (c *Catalog) loadNewestTail() {
 	dir := c.tail.dir
 	entries, _ := os.ReadDir(dir)
 	for _, e := range entries {
-		if isTailTemp(e.Name()) || strings.HasPrefix(e.Name(), ".tail-names-") {
+		if isTailTemp(e.Name()) || strings.HasPrefix(e.Name(), ".tail-names-") || strings.HasPrefix(e.Name(), ".search-children-") {
 			_ = os.Remove(filepath.Join(dir, e.Name()))
 		}
 	}

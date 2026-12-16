@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"reflect"
+	"regexp"
 	"runtime"
 	"sort"
 	"strconv"
@@ -101,6 +102,8 @@ var sqlVerbs = map[string]bool{
 	"SET": true, "SHOW": true, "REPLACE": true, "VALUES": true,
 }
 
+var sqlBindList = regexp.MustCompile(`\?(\s*,\s*\?)+`)
+
 func sqlFingerprint(query string) (verb, hash string) {
 	fields := strings.Fields(query)
 	verb = "OTHER"
@@ -110,7 +113,20 @@ func sqlFingerprint(query string) (verb, hash string) {
 			verb = first
 		}
 	}
-	normalized := strings.Join(fields, " ")
+	var shape strings.Builder
+	for _, part := range splitSQL(query) {
+		switch {
+		case part.code:
+			shape.WriteString(sqlBindList.ReplaceAllString(part.text, "?list"))
+		case strings.HasPrefix(part.text, `"`):
+			shape.WriteString(part.text)
+		case strings.HasPrefix(part.text, "--"), strings.HasPrefix(part.text, "/*"):
+			shape.WriteByte(' ')
+		default:
+			shape.WriteByte('?')
+		}
+	}
+	normalized := strings.Join(strings.Fields(shape.String()), " ")
 	sum := sha256.Sum256([]byte(normalized))
 	return verb, hex.EncodeToString(sum[:6])
 }

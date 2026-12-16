@@ -54,6 +54,10 @@ const (
 // database still in auto_vacuum NONE (not converted yet) returns none.
 // PostgreSQL does nothing.
 func ReleaseFreePages(ctx context.Context, db *sql.DB) (int64, error) {
+	return releaseFreePages(ctx, db, 0)
+}
+
+func releaseFreePages(ctx context.Context, db *sql.DB, maxPages int64) (int64, error) {
 	if db == nil || DialectOf(db) == Postgres {
 		return 0, nil
 	}
@@ -62,7 +66,7 @@ func ReleaseFreePages(ctx context.Context, db *sql.DB) (int64, error) {
 		return 0, err
 	}
 	var released int64
-	for {
+	for maxPages == 0 || released < maxPages {
 		var free int64
 		if err := db.QueryRowContext(ctx, `PRAGMA freelist_count`).Scan(&free); err != nil {
 			return released, err
@@ -71,6 +75,9 @@ func ReleaseFreePages(ctx context.Context, db *sql.DB) (int64, error) {
 			return released, nil
 		}
 		step := min(free-vacuumSlackPages, vacuumStepPages)
+		if maxPages > 0 {
+			step = min(step, maxPages-released)
+		}
 		// incremental_vacuum returns no rows but must be stepped to run;
 		// Exec steps it to completion in one write transaction.
 		if _, err := db.ExecContext(ctx, fmt.Sprintf(`PRAGMA incremental_vacuum(%d)`, step)); err != nil {
@@ -86,6 +93,7 @@ func ReleaseFreePages(ctx context.Context, db *sql.DB) (int64, error) {
 			return released, err
 		}
 	}
+	return released, nil
 }
 
 // compactSecondsPerGB estimates a compaction on an idle machine: measured

@@ -3,6 +3,7 @@ package catalog
 import (
 	"context"
 	"encoding/gob"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -178,6 +179,12 @@ func writeShortChildSnapshot(name string, snap shortChildSnapshot) error {
 	}
 	defer os.Remove(f.Name())
 	err = gob.NewEncoder(f).Encode(snap)
+	if st, statErr := f.Stat(); err == nil {
+		err = statErr
+		if err == nil && st.Size() > maxShortChildSnapshotBytes {
+			err = errors.New("short child search snapshot exceeds disk limit")
+		}
+	}
 	if closeErr := f.Close(); err == nil {
 		err = closeErr
 	}

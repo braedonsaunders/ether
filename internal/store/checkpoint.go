@@ -119,17 +119,55 @@ func RunCheckpointer(ctx context.Context, db *sql.DB, _ func() bool, onErr func(
 	if db == nil || DialectOf(db) == Postgres {
 		return
 	}
+	path, err := sqlitePath(ctx, db)
+	if err != nil || path == "" {
+		if err != nil && ctx.Err() == nil && onErr != nil {
+			onErr(err)
+		}
+		return
+	}
+	var last os.FileInfo
+	var lastCopied time.Time
 	for schedule.Wait(ctx, time.Now, walCheckpointInterval) {
-		large, err := walLargerThan(ctx, db, journalSizeLimit)
-		if err == nil && large {
+		info, err := os.Stat(path + "-wal")
+		switch {
+		case os.IsNotExist(err):
+			last = nil
+			continue
+		case err != nil:
+		case info.Size() == 0:
+			last = nil
+			continue
+		case info.Size() > journalSizeLimit:
+			last = nil
 			_, err = checkpointLargeWAL(ctx, db)
-		} else if err == nil {
-			err = Checkpoint(ctx, db, false)
+		case last != nil && os.SameFile(last, info) && last.Size() == info.Size() &&
+			last.ModTime().Equal(info.ModTime()) && time.Since(lastCopied) < 30*time.Second:
+			// Some filesystems have coarse modification times. Recheck
+			// periodically even if an in-place WAL reuse looks unchanged.
+			continue
+		default:
+			var complete bool
+			complete, err = copyBackgroundWAL(ctx, db)
+			last = nil
+			if complete {
+				last, lastCopied = info, time.Now()
+			}
 		}
 		if err != nil && ctx.Err() == nil && onErr != nil {
 			onErr(err)
 		}
 	}
+}
+
+func copyBackgroundWAL(ctx context.Context, db *sql.DB) (bool, error) {
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer conn.Close()
+	busy, frames, copied, err := walCheckpoint(ctx, conn, "PASSIVE")
+	return err == nil && busy == 0 && frames >= 0 && copied == frames, err
 }
 
 func walLargerThan(ctx context.Context, db *sql.DB, limit int64) (bool, error) {

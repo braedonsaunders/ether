@@ -111,11 +111,30 @@ func recentMovieAndTVCategories(cfg config.Indexer) (movies, tv []int) {
 	return movies, tv
 }
 
+// Scheduled feeds reuse the last known capabilities for this endpoint.
+// An expired document can still guide pagination until a real search refreshes it.
+func (c *Client) feedCaps(ctx context.Context) *Caps {
+	ep := c.capsEndpoint()
+	c.capsMu.Lock()
+	caps := c.caps
+	if c.capsEP != ep {
+		caps = nil
+	}
+	c.capsMu.Unlock()
+	if caps == nil {
+		caps, _ = c.capsFromDB(ctx, ep, true)
+	}
+	if caps != nil && caps.NewznabPath && c.capsEndpoint() == ep {
+		c.newznabPath.Store(true)
+	}
+	return caps
+}
+
 func (c *Client) recent(ctx context.Context, offset, limit int) ([]core.Release, error) {
 	// Its own record of private copies, stored with the cached feed page.
 	ctx, _ = core.WithPrivateHashes(ctx)
 	cfg := c.Config()
-	caps := c.cachedCaps(ctx)
+	caps := c.feedCaps(ctx)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}

@@ -33,6 +33,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/debuggate"
 	"github.com/braedonsaunders/ether/internal/egress"
 	"github.com/braedonsaunders/ether/internal/events"
+	"github.com/braedonsaunders/ether/internal/flight"
 	"github.com/braedonsaunders/ether/internal/lane"
 	"github.com/braedonsaunders/ether/internal/logredact"
 	"github.com/braedonsaunders/ether/internal/nzb"
@@ -224,6 +225,7 @@ type Client struct {
 	// Sonarr reach through their API Path field.
 	newznabPath atomic.Bool
 
+	capsFlights          flight.Group[capsFlightKey, *Caps]
 	capsMu               sync.Mutex
 	caps                 *Caps
 	capsAt               time.Time
@@ -1020,7 +1022,7 @@ func (c *Client) cachedCaps(ctx context.Context) *Caps {
 		return caps
 	}
 	c.capsMu.Unlock()
-	caps, _ := c.capsFromDB(ctx, ep)
+	caps, _ := c.capsFromDB(ctx, ep, false)
 	return caps
 }
 
@@ -1042,9 +1044,19 @@ func (c *Client) Caps(ctx context.Context) (*Caps, error) {
 	return c.capsForEndpoint(ctx)
 }
 
+type capsFlightKey struct {
+	endpoint   string
+	background bool
+}
+
 func (c *Client) capsForEndpoint(ctx context.Context) (*Caps, error) {
-	ep := c.capsEndpoint()
-	background := backgroundFlight(ctx)
+	key := capsFlightKey{c.capsEndpoint(), backgroundFlight(ctx)}
+	return c.capsFlights.Do(ctx, key, func(ctx context.Context) (*Caps, error) {
+		return c.loadCapsForEndpoint(ctx, key.endpoint, key.background)
+	})
+}
+
+func (c *Client) loadCapsForEndpoint(ctx context.Context, ep string, background bool) (*Caps, error) {
 	c.capsMu.Lock()
 	if c.caps != nil && c.capsEP == ep && c.now().Sub(c.capsAt) < 24*time.Hour {
 		defer c.capsMu.Unlock()
@@ -1059,7 +1071,7 @@ func (c *Client) capsForEndpoint(ctx context.Context) (*Caps, error) {
 		return nil, errCapsUnavailable
 	}
 	c.capsMu.Unlock()
-	if caps, ok := c.capsFromDB(ctx, ep); ok {
+	if caps, ok := c.capsFromDB(ctx, ep, false); ok {
 		if caps.NewznabPath {
 			c.newznabPath.Store(true)
 		}

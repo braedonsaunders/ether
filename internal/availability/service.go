@@ -413,11 +413,23 @@ func (s *Service) verifyTitle(ctx context.Context, key core.RatingKey, now time.
 	return &ep, nil
 }
 
+const discoveryPollDemand = 24 * time.Hour
+
 // RequestDiscoverySeed records demand for discovery seeding on the next
 // background cycle. Cluster bus handlers can call it without doing any I/O.
 func (s *Service) RequestDiscoverySeed() {
-	s.discoveryActiveAt.Store(s.now().Unix())
-	s.discoveryDemand.Store(true)
+	lastDemand := s.discoveryActiveAt.Load()
+	for now, previous := s.now().Unix(), lastDemand; now > previous; previous = s.discoveryActiveAt.Load() {
+		if s.discoveryActiveAt.CompareAndSwap(previous, now) {
+			break
+		}
+	}
+	if !s.discoveryDemand.Swap(true) && (lastDemand == 0 || s.now().Sub(time.Unix(lastDemand, 0)) >= discoveryPollDemand) {
+		select {
+		case s.wake <- struct{}{}:
+		default:
+		}
+	}
 }
 
 func (s *Service) noteDiscoveryDemand() {
@@ -481,7 +493,7 @@ func (s *Service) cycle(ctx context.Context, seedDiscovery bool) error {
 	// discovery. Explicit feed selections, catch-up and custom polling
 	// remain scheduled even when nobody has the console open.
 	lastDemand := s.discoveryActiveAt.Load()
-	recentDemand := lastDemand != 0 && s.now().Sub(time.Unix(lastDemand, 0)) < 24*time.Hour
+	recentDemand := lastDemand != 0 && s.now().Sub(time.Unix(lastDemand, 0)) < discoveryPollDemand
 	monitor := cfg.Monitor && (explicit || recentDemand || cfg.CatchUp || cfg.Verify || len(cfg.IndexerIDs) != 0 || cfg.CustomBudgets())
 	if monitor {
 		live := s.budgets()
@@ -501,10 +513,10 @@ func (s *Service) cycle(ctx context.Context, seedDiscovery bool) error {
 				return err
 			}
 			// Head polls run on the feed's interval. An open gap (or
-			// catch-up) continues every minute in between, within the
+			// catch-up) continues between head polls, within the
 			// allowance left after today's head polls.
 			scheduled := st.polled == 0 || schedule.Due(s.now(), time.Unix(st.polled, 0), headPollInterval(f, live, st, s.now()))
-			resume := !scheduled && st.gap && !f.SinglePage && schedule.Due(s.now(), time.Unix(st.checked, 0), time.Minute)
+			resume := !scheduled && st.gap && !f.SinglePage && schedule.Due(s.now(), time.Unix(st.checked, 0), max(5*time.Minute, f.PollInterval))
 			if resume {
 				if resume, err = s.pageRoom(ctx, f, live); err != nil {
 					return err
