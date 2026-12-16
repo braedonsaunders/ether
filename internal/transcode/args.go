@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/hoststat"
 	"golang.org/x/text/language"
 )
 
@@ -2239,6 +2240,11 @@ func planEncodeArgs(s runSpec, pic picturePlan, enc, codec string, hwFrames bool
 		if s.FastStart || s.Decision.H264Level > 0 {
 			params = "8x8dct=1:" + params
 		}
+		// Bound queued pictures without changing the reorder plan or
+		// adding any delay to zero-latency opening segments.
+		if hoststat.SmallMemoryHost() && !s.FastStart && !s.LowLatencyRung {
+			params += ":rc-lookahead=4:sync-lookahead=0"
+		}
 		e = append(e, "-x264-params", params)
 		// Preserve fine detail at the bounded software thread budget. The
 		// natural-footage baseline validates CRF 18 at the same VBV cap;
@@ -2261,6 +2267,16 @@ func planEncodeArgs(s runSpec, pic picturePlan, enc, codec string, hwFrames bool
 		}
 	case "libx265":
 		params := "log-level=error"
+		if hoststat.SmallMemoryHost() {
+			// x265 sizes its own pool independently of FFmpeg's decoder.
+			// Keep one frame in flight and look ahead beyond the four B
+			// frames used for adaptive HLS, except on zero-latency paths.
+			workers := min(3, softwareThreadBudget(pic.w, pic.h, runtime.GOMAXPROCS(0)))
+			params += ":pools=" + strconv.Itoa(workers) + ":frame-threads=1"
+			if !(s.AdaptiveHLS && s.LowLatencyHEVC || s.LiveInput && !s.AdaptiveHLS) {
+				params += ":rc-lookahead=5"
+			}
+		}
 		if profile7HDR10Encode(s.Info, s.Decision) {
 			e = append(e, "-profile:v", "main10")
 		}
