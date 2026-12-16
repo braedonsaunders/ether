@@ -507,6 +507,7 @@
   "m_0112009d507a4f": "Prefer, with fallback",
   "m_01121dd1ea8694": "Each online node will check for updates and restart one at a time while keeping active streams playing.",
   "m_011226401d3fa1": "Upload to library",
+  "m_0113f60fe5f05e": "Playback switched to a lower video quality",
   "m_0113fb135113f2": "The port this app answers on. Saving moves it to the new port immediately.",
   "m_01142332d0cdeb": "The computer Ether runs on restarted unexpectedly",
   "m_0114cce7e93bef": "The tallest picture this viewer's downloads are allowed to have.",

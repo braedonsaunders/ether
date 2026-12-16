@@ -152,6 +152,9 @@ function timelineMessage(entry: TimelineEntry) {
         return t("Source check");
     }
   }
+  if (entry.kind === "hls_copy_step_down") {
+    return t("Playback switched to a lower video quality");
+  }
   if (entry.kind === "media_request") {
     return t("Media request");
   }
@@ -184,6 +187,16 @@ function timelineMessage(entry: TimelineEntry) {
 }
 
 function timelineDetail(entry: TimelineEntry) {
+  if (entry.kind === "hls_copy_step_down") {
+    const [, goodput, pull, media] = (entry.detail ?? "").split("|").map(Number);
+    const delivered = goodput && media && goodput < media ? goodput : pull;
+    return delivered && media
+      ? t("{delivered} MB/s received, {needed} MB/s needed", {
+          delivered: fixed(delivered / 8000, 1),
+          needed: fixed(media / 8000, 1),
+        })
+      : "";
+  }
   if (entry.kind === "usenet_backup_added" || entry.kind === "usenet_primary_recovered") {
     const [delivered, needed] = (entry.detail ?? "").split("|");
     return delivered && needed

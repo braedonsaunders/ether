@@ -516,7 +516,7 @@ func (s *Session) selectOpeningPrimeLocked() bool {
 // rendition one chance to warm the same part of the timeline. The normal
 // request path can reclaim the sole encoder as soon as the floor needs it.
 func (s *Session) warmAdaptiveOpeningLocked(track, delivered int) {
-	if s.adaptiveOpeningWarm || s.pendingStart || s.cur == nil || s.cur.track != track ||
+	if s.recoveryLadder || s.adaptiveOpeningWarm || s.pendingStart || s.cur == nil || s.cur.track != track ||
 		delivered < s.startupSegment || delivered > s.startupSegment+3 || delivered < s.lastReq ||
 		s.pausedAt.Load() != 0 {
 		return

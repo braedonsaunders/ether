@@ -1638,10 +1638,15 @@ func (s *Session) completeSegmentDelivery(r *http.Request, padded *paddedSegment
 		return
 	}
 	var event *RemoteDeliveryEvent
+	var copyEvent core.HLSCopyDelivery
+	copyObserver := core.HLSCopyDeliveryObserver(r.Context())
 	var timing *firstSegmentTiming
 	defer func() {
 		s.mu.Unlock()
 		s.logFirstSegmentSent(timing)
+		if !copyEvent.At.IsZero() {
+			copyObserver(copyEvent)
+		}
 		if event != nil {
 			s.m.notifyRemoteDelivery(*event)
 		}
@@ -1683,6 +1688,18 @@ func (s *Session) completeSegmentDelivery(r *http.Request, padded *paddedSegment
 	}
 	if !full || !sample {
 		return
+	}
+	if copyObserver != nil {
+		write := time.Duration(0)
+		if remoteDelivery(r) {
+			write = d.duration
+		}
+		copyEvent = s.noteCopyDeliveryLocked(t, n, d.accepted, write, evidence != nil && evidence.seek)
+		if s.copyRecovery != nil && t == s.wantTrack && t < len(s.rungs) && s.rungs[t].decision.EncodesVideo(s.info) {
+			copyEvent = *s.copyRecovery
+			copyEvent.Switched, copyEvent.Segment = true, n
+			s.copyRecovery = nil
+		}
 	}
 	if remoteDelivery(r) {
 		s.goodput.add(d.accepted, d.duration)

@@ -70,6 +70,10 @@ func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id s
 	if (req.AudioStream != nil || req.SubtitleStream != nil) && req.Format != frontend.StreamHLS && req.Format != frontend.StreamDASH {
 		return "", core.ErrNotAvailable
 	}
+	if req.CopyRecovery != nil && (a.Protocol != "vela" || req.Format != frontend.StreamHLS ||
+		!req.ReencodeVideo || !req.AdaptiveHLS || req.PrepareOnly) {
+		return "", core.ErrNotAvailable
+	}
 	if req.PrepareOnly && (a.Protocol != "vela" || req.Format != frontend.StreamHLS) {
 		return "", core.ErrNotAvailable
 	}
@@ -331,6 +335,9 @@ func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id s
 		return "", core.ErrNotAvailable
 	}
 	explicitAdaptiveCap := s.decision.ClientOpeningCapKbps > 0 && req.AdaptiveMaxBitrate > 0 && !req.PrepareOnly
+	if req.CopyRecovery != nil && (!reencode || s.opts.QualityPinned || !s.acceptsHLSMedia() || b.videoOff(s.caps)) {
+		return "", core.ErrNotAvailable
+	}
 	if req.RestoreVideoCopy && (s.public.Protocol != "vela" || req.Format != frontend.StreamHLS ||
 		s.decision.ClientOpeningCopyKbps <= 0 || !s.opts.DirectStream || reencode) {
 		return "", core.ErrNotAvailable
@@ -389,6 +396,15 @@ func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id s
 	}
 
 	dec := s.decision
+	if req.CopyRecovery != nil {
+		// Recovery applies to the effective HLS output, which can use a
+		// different mux and track mapping from the admitted playback plan.
+		entry, bound := b.bindings.Get(id)
+		if !bound || !entry.Decision.VideoCopy {
+			return "", core.ErrNotAvailable
+		}
+		dec = entry.Decision
+	}
 	if ps.ReplacementRestartHeight > 0 || tracksChanged || reencode || explicitAdaptiveCap || req.RestoreVideoCopy || dec.Reason == "original_runtime" || ((req.Format == frontend.StreamHLS || req.Format == frontend.StreamHTTP) && dec.Kind == core.DecisionDirectPlay) {
 		options := s.opts
 		if sizeChanged {
@@ -444,7 +460,19 @@ func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id s
 		// Track restarts must package the selected source tracks, never silently
 		// return the original file's default audio selection.
 		options.DirectPlay = false
+		if req.RestoreVideoCopy {
+			options.BudgetedDolbyVisionEncode = false
+		}
 		decisionOptions := options
+		if req.CopyRecovery != nil {
+			decisionOptions.AudioStream = dec.AudioStream
+			if req.SubtitleStream == nil {
+				decisionOptions.SubtitleStream, decisionOptions.BurnSubtitles = dec.SubtitleStream, dec.BurnSubtitles
+			}
+			decisionOptions.MaxBitrateKbps = stricterLimit(options.MaxBitrateKbps, req.AdaptiveMaxBitrate/1000)
+			options.BudgetedDolbyVisionEncode = transcode.OutputDynamicRange(ps.Info, dec) == "dv"
+			decisionOptions.BudgetedDolbyVisionEncode = options.BudgetedDolbyVisionEncode
+		}
 		if !req.RestoreVideoCopy && dec.ClientOpeningCapKbps > 0 {
 			decisionOptions.DirectStream = false
 			limit := dec.ClientOpeningCapKbps
@@ -452,6 +480,7 @@ func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id s
 				limit = max(1, req.AdaptiveMaxBitrate/1000)
 			}
 			decisionOptions.MaxBitrateKbps = stricterLimit(options.MaxBitrateKbps, limit)
+			decisionOptions.BudgetedDolbyVisionEncode = ps.Info.Video() != nil && ps.Info.Video().DolbyVision
 		}
 		d, e := b.decideProfile(ps, frontend.PlanRequest{Viewer: viewer, Device: s.public.Device, Protocol: s.public.Protocol, Item: s.public.Item, Caps: s.caps, Intent: frontend.PlayIntent{Options: decisionOptions, AllowTranscoding: s.allowTranscoding}})
 		if e != nil {
@@ -471,6 +500,13 @@ func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id s
 		if !req.RestoreVideoCopy {
 			d.ClientOpeningCapKbps = dec.ClientOpeningCapKbps
 			d.ClientOpeningCopyKbps = dec.ClientOpeningCopyKbps
+		}
+		if req.CopyRecovery != nil {
+			if !d.EncodesVideo(ps.Info) || d.AudioStream != dec.AudioStream {
+				return "", core.ErrNotAvailable
+			}
+			options.AudioStream, options.SubtitleStream, options.BurnSubtitles = d.AudioStream, d.SubtitleStream, d.BurnSubtitles
+			d.ClientOpeningCopyKbps = transcode.HLSCopyPeakKbps(ps.Info, req.SegmentDuration)
 		}
 		dec = d
 		s.opts = options
@@ -527,6 +563,20 @@ func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id s
 			return "", &frontend.NoCompatiblePathError{RejectedPaths: []frontend.RejectedPlaybackPath{{Path: string(req.Format), Reasons: []string{outputRejection(dec, ps.Info, s.allowTranscoding)}}}}
 		}
 	}
+	// MediaBrowser negotiates the opening quality when it creates this
+	// HLS session. A measured ceiling applies only to adaptive Auto starts.
+	if mediaBrowser && adaptive && s.format == "" && !s.opts.QualityPinned && !req.PrepareOnly &&
+		req.MaxHeight == nil && (s.allowTranscoding == nil || *s.allowTranscoding) && !b.videoOff(s.caps) && uhdVideoCopy(ps.Info, dec) {
+		if estimator, ok := b.deps.Playback.(interface{ ClientOpeningBudgetKbps(*core.PlaySession) int }); ok {
+			budget := estimator.ClientOpeningBudgetKbps(ps)
+			if budget >= 1000 && transcode.HLSCopyPeakKbps(ps.Info, req.SegmentDuration) > budget {
+				if encoded, ok := b.budgetedHLSEncode(ps, s, dec, budget); ok {
+					dec = encoded
+					req.AdaptiveMaxBitrate = stricterLimit(req.AdaptiveMaxBitrate, budget*1000)
+				}
+			}
+		}
+	}
 	if !s.live && b.videoOff(s.caps) && decisionEncodesVideo(dec, ps.Info) {
 		return "", &frontend.NoCompatiblePathError{
 			RejectedPaths: []frontend.RejectedPlaybackPath{{Path: string(req.Format), Reasons: []string{reasonVideoTranscodingOff}}},
@@ -580,6 +630,7 @@ func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id s
 	}
 	request := core.HLSRequest{WaitForEncoder: !req.PrepareOnly && !req.NoEncoderWait, EncoderViewer: viewer.Username, FirstSegmentAt: firstSegmentAt, LazyStart: req.LazyStart, Diagnostics: req.Continuous, Continuous: req.Continuous, RequireIndependentProof: b.policy(s.public.Protocol).DistributedBindings, SessionID: id, ReleaseID: ps.SourceReleaseID(), InputURL: b.deps.Playback.InputURL(s.playID), NoVideoTranscode: !s.live && b.videoOff(s.caps), Info: ps.Info, Decision: dec, StartOffset: startAt, SegmentDuration: req.SegmentDuration, Protocol: proto}
 	request.QualityPinned = s.opts.QualityPinned
+	request.CopyRecovery = req.CopyRecovery
 	request.VelaRungSwitch = s.public.Protocol == "vela" && (adaptive || proto == core.ProtocolDASH)
 	// MediaBrowser profiles describe supported formats, but do not declare
 	// that a decoder can reconfigure inside a media playlist.
@@ -616,6 +667,11 @@ func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id s
 			request.AdaptiveUnavailable = unavailable
 		default:
 			request.Decision = base
+			// Keep an admitted UHD copy if its index cannot support switching.
+			if len(variants) > 0 && uhdVideoCopy(ps.Info, base) && (request.AdaptiveMaxKbps == 0 ||
+				transcode.HLSCopyPeakKbps(ps.Info, req.SegmentDuration) <= request.AdaptiveMaxKbps) {
+				request.AdaptiveEncodeTop = false
+			}
 			if len(variants) == 0 && s.public.Protocol == "vela" && req.AdaptiveMaxBitrate > 0 && request.AdaptiveMaxKbps != hardCap {
 				// A client bandwidth estimate can fall below the encoder floor.
 				// Find the lowest rendition that still fits every policy cap.
@@ -631,6 +687,7 @@ func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id s
 			}
 			if len(variants) == 0 {
 				request.Decision = dec
+				b.addSDRFallback(&request, ps.Info, dec, s, request.AdaptiveMaxKbps)
 				request.AdaptiveUnavailable = noAdaptiveRungs(limits)
 				break
 			}
@@ -641,7 +698,7 @@ func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id s
 			b.addSDRFallback(&request, ps.Info, request.Decision, s, request.AdaptiveMaxKbps)
 		}
 	}
-	if request.AdaptiveHLS && request.AdaptiveMaxKbps > 0 && dec.VideoCopy && len(request.QualityVariants) == 0 {
+	if request.AdaptiveHLS && request.AdaptiveMaxKbps > 0 && request.Decision.VideoCopy && len(request.QualityVariants) == 0 {
 		if peak := transcode.HLSCopyPeakKbps(ps.Info, req.SegmentDuration); peak == 0 || peak > request.AdaptiveMaxKbps {
 			return "", &frontend.NoCompatiblePathError{RejectedPaths: []frontend.RejectedPlaybackPath{{Path: "hls", Reasons: []string{"bitrate_limit"}}}}
 		}
@@ -870,7 +927,11 @@ func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id s
 		}
 		if tracksChanged || reencode {
 			// Keep explicit original-file selection available after a normal handoff.
-			if tracksChanged || !req.AdaptiveHLS || s.public.Protocol != "vela" || s.format != frontend.StreamDirect {
+			if req.CopyRecovery != nil {
+				// Preserve explicit copy and the chosen tracks after Auto steps down.
+				live.opts.AudioStream, live.opts.SubtitleStream = s.opts.AudioStream, s.opts.SubtitleStream
+				live.opts.BurnSubtitles = s.opts.BurnSubtitles
+			} else if tracksChanged || !req.AdaptiveHLS || s.public.Protocol != "vela" || s.format != frontend.StreamDirect {
 				live.opts = s.opts
 			}
 			if !req.RestoreVideoCopy {
@@ -1045,6 +1106,17 @@ func (b *Broker) httpOutputDecision(ps *core.PlaySession, caps core.ClientCaps, 
 		return dec, false
 	}
 	return dec, matched && selectedBitmapDelivered(ps.Info, caps, opts, dec)
+}
+
+func (b *Broker) budgetedHLSEncode(ps *core.PlaySession, s *brokerSession, copied core.Decision, budgetKbps int) (core.Decision, bool) {
+	opts := s.opts
+	opts.DirectPlay, opts.DirectStream, opts.Protocol = false, false, core.ProtocolHLS
+	opts.AudioStream, opts.SubtitleStream, opts.BurnSubtitles = copied.AudioStream, copied.SubtitleStream, copied.BurnSubtitles
+	opts.MaxBitrateKbps = stricterLimit(opts.MaxBitrateKbps, max(1, budgetKbps*4/5))
+	opts.BudgetedDolbyVisionEncode = transcode.OutputDynamicRange(ps.Info, copied) == "dv"
+	encoded, allowed := b.hlsOutputDecision(ps, s.caps, opts, s.allowTranscoding, core.Decision{Kind: core.DecisionDirectPlay})
+	return encoded, allowed && encoded.EncodesVideo(ps.Info) && encoded.AudioStream == copied.AudioStream &&
+		encoded.SubtitleStream == copied.SubtitleStream && encoded.BurnSubtitles == copied.BurnSubtitles
 }
 
 // hlsOutputDecision is shared by advisory planning and stream startup, so a
@@ -1701,6 +1773,7 @@ func (b *Broker) serveMediaAt(protocol frontend.Protocol, access *frontend.Sessi
 		}
 	}
 	if s.acceptsHLSMedia() {
+		r = r.WithContext(core.WithHLSCopyDelivery(r.Context(), b.Playback(), s.playID))
 		if scopedHLS || scopedPlaylist {
 			if scoped, ok := hs.(interface {
 				CheckHLSMediaGeneration(http.ResponseWriter, *http.Request, string) bool

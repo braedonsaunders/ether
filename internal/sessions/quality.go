@@ -3,6 +3,7 @@ package sessions
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"time"
 
@@ -146,6 +147,11 @@ func (b *Broker) addVelaQualityRungs(ctx context.Context, request *core.HLSReque
 	return nil
 }
 
+func uhdVideoCopy(info core.MediaInfo, d core.Decision) bool {
+	v := info.Video()
+	return d.VideoCopy && v != nil && (v.Width >= 3800 || v.Height >= 2000)
+}
+
 // Media3's cold bandwidth estimate can select an SD encode even when the
 // copy leads the master. Keep the source video for uncapped local Android
 // TV playback (Android, Google and Fire TV all use Media3), with separate
@@ -167,13 +173,41 @@ func prefersVelaLocalCopy(s *brokerSession, d core.Decision, maxKbps int) bool {
 // without starting it: the shared base and its variants, or why it would
 // carry a single variant.
 func (b *Broker) adaptiveSet(ps *core.PlaySession, s *brokerSession, dec core.Decision, maxKbps int) (core.Decision, []core.QualityVariant, []core.QualityLimitation, string) {
-	switch {
-	case s.allowTranscoding != nil && !*s.allowTranscoding || b.videoOff(s.caps):
+	if s.allowTranscoding != nil && !*s.allowTranscoding || b.videoOff(s.caps) {
 		return dec, nil, nil, "transcoding_disabled"
-	case prefersVelaLocalCopy(s, dec, maxKbps):
+	}
+	copyPeak := 0
+	if dec.VideoCopy {
+		copyPeak = transcode.HLSCopyPeakKbps(ps.Info, 0)
+	}
+	if uhdVideoCopy(ps.Info, dec) && (maxKbps == 0 || copyPeak > 0 && copyPeak <= maxKbps) {
+		base, variants, limits, reason := b.adaptiveVariants(ps, s, dec, maxKbps)
+		codecs := s.caps.DeliveryVideoCodecs()
+		if reason == "" && slices.ContainsFunc(variants, func(v core.QualityVariant) bool {
+			return slices.Contains(codecs, v.Decision.VideoCodec) && (copyPeak == 0 || v.Rung.Bandwidth < copyPeak*1000)
+		}) {
+			return base, variants, limits, ""
+		}
+	}
+	if prefersVelaLocalCopy(s, dec, maxKbps) {
 		return dec, nil, nil, "local_video_copy"
 	}
+	// Decoder support for both codecs does not promise switching across
+	// them. Keep the fallback ladder in the re-negotiated decoder family.
 	base := b.adaptiveVideoDecision(ps, s, dec)
+	if maxKbps > 0 && copyPeak > maxKbps && transcode.OutputDynamicRange(ps.Info, dec) == "dv" {
+		if encoded, ok := b.budgetedHLSEncode(ps, s, dec, maxKbps); ok {
+			base = encoded
+		}
+	}
+	planned, variants, limits, reason := b.adaptiveVariants(ps, s, base, maxKbps)
+	if reason != "" {
+		return dec, nil, nil, reason
+	}
+	return planned, variants, limits, ""
+}
+
+func (b *Broker) adaptiveVariants(ps *core.PlaySession, s *brokerSession, base core.Decision, maxKbps int) (core.Decision, []core.QualityVariant, []core.QualityLimitation, string) {
 	var shared bool
 	if s.public.Protocol == "vela" {
 		base, shared = transcode.VelaAdaptiveBaseAudio(ps.Info, base, s.caps, maxKbps)
@@ -181,7 +215,7 @@ func (b *Broker) adaptiveSet(ps *core.PlaySession, s *brokerSession, dec core.De
 		base, shared = transcode.AdaptiveAudio(ps.Info, base, s.caps)
 	}
 	if !shared || !profileDeliveryAllowed(s.caps.Profiles, base, ps.Info, "hls") {
-		return dec, nil, nil, "shared_audio_unavailable"
+		return base, nil, nil, "shared_audio_unavailable"
 	}
 	variants, limits := b.qualityVariants(ps.Info, base, s, s.caps, maxKbps, adaptiveQuality)
 	return base, variants, limits, ""

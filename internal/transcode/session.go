@@ -421,6 +421,9 @@ type sessionAdaptation struct {
 	playbackDelivered bool // at least one complete media segment reached the client
 	deliveredCount    int  // sequential complete media deliveries on the active run
 	goodput           goodputEstimator
+	copyDelivery      copyDeliveryWindow
+	copyRecovery      *core.HLSCopyDelivery
+	recoveryLadder    bool
 	segSizes          map[int]int64 // primary-track segment sizes (spike governor)
 	governorOn        bool          // plan may change ahead of the player
 	seekRampSeg       int           // segment a seek restarted at (preset ramp); -1 none

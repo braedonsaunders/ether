@@ -61,7 +61,8 @@ type HLSRequest struct {
 
 	// PlaybackStartedAt is when the playback session behind this stream
 	// started, for local startup timing logs only.
-	PlaybackStartedAt time.Time `json:"-"`
+	PlaybackStartedAt time.Time        `json:"-"`
+	CopyRecovery      *HLSCopyDelivery `json:"-"`
 
 	// PMSDASH selects the single-video PMS manifest and five-second grid for Plex TV apps.
 	PMSDASH bool
@@ -311,6 +312,8 @@ type DecideOptions struct {
 	DisableVideoTranscode bool
 	// DisableDolbyVisionConversion retries an output profile that rejected an 8.1 remux.
 	DisableDolbyVisionConversion bool
+	// BudgetedDolbyVisionEncode qualifies the Main10 path for a delivery-budget step down.
+	BudgetedDolbyVisionEncode bool `json:",omitempty"`
 
 	DirectPlay   bool // client allows direct play
 	DirectStream bool // client allows remux

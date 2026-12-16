@@ -524,7 +524,7 @@ func (s *Session) adaptiveRungsWithinLocked(capKbps int) ([]core.HLSRung, string
 				// With a cold calibration cache, keep one ordinary startup
 				// rendition available. Unknown routes cannot form a switching
 				// set, and a route with evidence of low speed cannot bootstrap.
-				if admission == unknownLadderSpeed && (unmeasured.Bandwidth == 0 ||
+				if admission == unknownLadderSpeed && (capKbps <= 0 || r.Bandwidth/1000 <= capKbps) && (unmeasured.Bandwidth == 0 ||
 					r.Width*r.Height < unmeasured.Width*unmeasured.Height ||
 					r.Width*r.Height == unmeasured.Width*unmeasured.Height && r.Bandwidth < unmeasured.Bandwidth) {
 					unmeasured = r
@@ -544,7 +544,10 @@ func (s *Session) adaptiveRungsWithinLocked(capKbps int) ([]core.HLSRung, string
 			break
 		}
 	}
-	if len(out) == 0 && lowestEncode.Bandwidth == 0 && unmeasured.Bandwidth > 0 {
+	// With a verified copy clock, keep one small cold encode available
+	// to the player. The requested rung still goes through encoder admission.
+	coldCopyFallback := len(out) == 1 && out[0].VideoCopy && reason == "" && s.adaptiveCopyAligned
+	if (coldCopyFallback || len(out) == 0 && lowestEncode.Bandwidth == 0) && unmeasured.Bandwidth > 0 {
 		out = append(out, unmeasured)
 	}
 	if len(out) == 0 && lowestEncode.Bandwidth > 0 {

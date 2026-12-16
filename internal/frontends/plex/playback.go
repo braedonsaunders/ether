@@ -3053,6 +3053,16 @@ func (s *Server) masterPlaylist(r *http.Request, entry *transcodeEntry, hs front
 		if singleRungHLSClient(r, entry, dec) && len(rungs) > 1 {
 			rungs = rungs[:1]
 		}
+		if len(rungs) > 1 && rungs[0].VideoCopy && entry.requested.autoAdjustQuality {
+			if meter, ok := s.playback().(interface {
+				ClientOpeningBudgetKbps(*frontend.PlaySession) int
+			}); ok {
+				budget := meter.ClientOpeningBudgetKbps(&frontend.PlaySession{ID: entry.playID})
+				if budget > 0 {
+					rungs = preferMeasuredCopyOpening(rungs, budget)
+				}
+			}
+		}
 		if len(rungs) == 1 && rungs[0].ID == "base" {
 			baseBandwidth = rungs[0].Bandwidth
 		}
@@ -3124,6 +3134,29 @@ func (s *Server) masterPlaylist(r *http.Request, entry *transcodeEntry, hs front
 	return "#EXTM3U\n" + subtitleTags + line + subtitleGroup + "\n" + s.mediaURL("session/"+sessionID+"/base/index.m3u8", sessionID, entry.streamToken) + "\n"
 }
 
+// Offer all negotiated options. A Plex player with auto-adjust enabled
+// can start on a rendition that fit the previous play and still select copy.
+func preferMeasuredCopyOpening(rungs []frontend.HLSRung, budgetKbps int) []frontend.HLSRung {
+	budget := budgetKbps * 1000
+	if rungs[0].Bandwidth <= budget {
+		return rungs
+	}
+	best := 0
+	for n, rung := range rungs[1:] {
+		if !rung.VideoCopy && rung.Bandwidth <= budget && (best == 0 || rung.Bandwidth > rungs[best].Bandwidth) {
+			best = n + 1
+		}
+	}
+	if best == 0 {
+		return rungs
+	}
+	rungs = slices.Clone(rungs)
+	opening := rungs[best]
+	copy(rungs[1:best+1], rungs[:best])
+	rungs[0] = opening
+	return rungs
+}
+
 func writeMasterPlaylist(w http.ResponseWriter, r *http.Request, body string) {
 	if body == "" {
 		writeHTTPError(w, http.StatusServiceUnavailable)
@@ -3159,6 +3192,7 @@ func (s *Server) handleTranscodeSession(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	s.transcodes.touch(id, s.now())
+	r = r.WithContext(frontend.WithHLSCopyDelivery(r.Context(), s.playback(), entry.playID))
 	rest := chi.URLParam(r, "*")
 	name := rest
 	if i := strings.LastIndexByte(rest, '/'); i >= 0 {

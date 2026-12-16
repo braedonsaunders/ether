@@ -3321,10 +3321,11 @@ func (b *Broker) preferHLSForSlowSource(ps *core.PlaySession, req frontend.PlanR
 	segmented.Intent.Options.DirectPlay = false
 	segmented.Intent.Options.DirectStream = false
 	segmented.Intent.Options.MaxBitrateKbps = stricterLimit(segmented.Intent.Options.MaxBitrateKbps, outputKbps)
+	segmented.Intent.Options.BudgetedDolbyVisionEncode = clientOpening && transcode.OutputDynamicRange(ps.Info, dec) == "dv"
 	encoded, encodeErr := admit(ps, &segmented)
 	if encodeErr != nil || !encoded.EncodesVideo(ps.Info) ||
 		segmented.Intent.Options.SubtitleStream != req.Intent.Options.SubtitleStream ||
-		(clientOpening && transcode.HDROutput(ps.Info, dec) && !transcode.HDROutput(ps.Info, encoded)) {
+		(clientOpening && transcode.OutputDynamicRange(ps.Info, dec) != "dv" && transcode.HDROutput(ps.Info, dec) && !transcode.HDROutput(ps.Info, encoded)) {
 		return dec
 	}
 	if clientOpening {
@@ -3345,7 +3346,7 @@ func (b *Broker) preferHLSForSlowSource(ps *core.PlaySession, req frontend.PlanR
 func (b *Broker) clientOpeningBudget(ps *core.PlaySession, req frontend.PlanRequest, dec core.Decision) (capKbps, peakKbps int, measured bool) {
 	video := ps.Info.Video()
 	if !req.Intent.ViewerPlay || req.Intent.Queued || !req.Intent.AdaptiveHLS || req.Intent.Position != 0 ||
-		!dec.VideoCopy || dec.Kind == core.DecisionDirectPlay || ps.Info.Estimated ||
+		req.Intent.Options.QualityPinned || !dec.VideoCopy || dec.Kind == core.DecisionDirectPlay || ps.Info.Estimated ||
 		video == nil || (video.Width < 3800 && video.Height < 2000) {
 		return 0, 0, false
 	}

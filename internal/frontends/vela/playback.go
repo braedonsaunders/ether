@@ -1057,7 +1057,7 @@ func (i *instance) command(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		if ok, err := i.switchPlaybackPath(w, r, v, s, path, pos, adaptiveCap, false, false); !ok {
+		if ok, err := i.switchPlaybackPath(w, r, v, s, path, pos, adaptiveCap, false, false, nil); !ok {
 			if err != nil {
 				i.failFor(w, v, err, r)
 			}
@@ -1605,7 +1605,7 @@ func (i *instance) refreshSwitchVersions(w http.ResponseWriter, r *http.Request,
 }
 
 // switchPlaybackPath runs under the command lock and publishes no event itself.
-func (i *instance) switchPlaybackPath(w http.ResponseWriter, r *http.Request, v *frontend.Viewer, s *playSession, path object, pos time.Duration, adaptiveCap int, handoff, startupRetry bool) (bool, error) {
+func (i *instance) switchPlaybackPath(w http.ResponseWriter, r *http.Request, v *frontend.Viewer, s *playSession, path object, pos time.Duration, adaptiveCap int, handoff, startupRetry bool, recovery *frontend.HLSCopyDelivery) (bool, error) {
 	id := r.PathValue("id")
 	pathID := path["id"].(string)
 	paths := s.plan["paths"].([]object)
@@ -1646,7 +1646,7 @@ func (i *instance) switchPlaybackPath(w http.ResponseWriter, r *http.Request, v 
 			Format: format, Position: origin, LazyStart: true, Continuous: true,
 			PrimeOpening: useAdaptive && pathID == adaptivePathID && !handoff,
 			AdaptiveHLS:  useAdaptive, AdaptiveMaxBitrate: adaptiveCap, PrimeAdaptiveBurnIn: true,
-			ReencodeVideo: handoff, StartupRetry: startupRetry, RestoreVideoCopy: copyVideo, SubtitleStream: subtitle, BurnImageSubtitles: burnImage,
+			ReencodeVideo: handoff, CopyRecovery: recovery, StartupRetry: startupRetry, RestoreVideoCopy: copyVideo, SubtitleStream: subtitle, BurnImageSubtitles: burnImage,
 		})
 	}) {
 		return false, nil
@@ -1663,6 +1663,14 @@ func (i *instance) switchPlaybackPath(w http.ResponseWriter, r *http.Request, v 
 		url = fixedQualityURL(url, rung)
 	}
 	path["url"], path["readiness"] = url, "ready"
+	if recovery != nil && !slices.ContainsFunc(paths, func(candidate object) bool { return candidate["id"] == openingCopyPathID }) {
+		copyPath := openingCopyPath(frontend.PlayPlan{
+			Decision: frontend.Decision{ClientOpeningCopyKbps: recovery.MediaKbps},
+		})
+		copyPath["sourceId"], copyPath["timelineId"] = path["sourceId"], path["timelineId"]
+		s.plan["paths"] = append(paths, copyPath)
+		paths = s.plan["paths"].([]object)
+	}
 	if pathID == adaptivePathID && !slices.ContainsFunc(paths, func(candidate object) bool { return candidate["id"] == pathID }) {
 		s.plan["paths"] = append(paths, path)
 	}

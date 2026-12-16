@@ -1513,6 +1513,8 @@ type StreamRequest struct {
 	// ReencodeVideo replaces a copied video stream with an encoded one: the
 	// client could not play the copy (a transcode rung of a replan ladder).
 	ReencodeVideo bool
+	// CopyRecovery carries the delivery evidence for a same-source HLS restart.
+	CopyRecovery *HLSCopyDelivery
 	// StartupRetry replaces a path after the player failed to start it.
 	StartupRetry bool
 	// RestoreVideoCopy selects the copied HLS output kept beside a temporary
