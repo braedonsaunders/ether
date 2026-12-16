@@ -188,7 +188,7 @@ func (s surfaceTrackPreferences) PrepareTrackEdit(ctx context.Context, v *fronte
 			return nil, err
 		}
 		var changed bool
-		if scope == "profile" && (edit.Patch.AudioLanguages != nil || edit.Patch.SubtitleLanguages != nil) {
+		if scope == "profile" {
 			changed, err = s.app.users.WriteTrackLanguages(ctx, tx, v.ID, rules.AudioLanguages, rules.SubtitleLanguages)
 			if err != nil {
 				return nil, err

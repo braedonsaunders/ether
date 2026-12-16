@@ -202,22 +202,19 @@ func (a *App) buildPlaybackPresentation() {
 			}
 			return ""
 		},
-		SyncLanguages: a.syncLanguages,
+		SyncLanguages:        a.syncLanguages,
+		SharedRulesCommitted: a.users.TrackLanguagesCommitted,
 		ServerLanguage: func() string {
 			if a.cfg == nil {
 				return ""
 			}
 			return a.cfg.Read().Catalog.Language
 		},
-		ViewerAudioLanguages: func(ctx context.Context, user int64) []string {
+		ViewerAudioLanguages: func(_ context.Context, user int64) []string {
 			if a.users == nil {
 				return nil
 			}
-			u, err := a.users.ActiveUser(ctx, user)
-			if err != nil {
-				return nil
-			}
-			return u.AudioLanguages
+			return a.users.PersonalAudioLanguages(user)
 		},
 		ProfileLanguages: func(ctx context.Context, user int64, _ core.RatingKey) []string {
 			if a.resolver == nil || a.users == nil {

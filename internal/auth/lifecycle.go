@@ -249,6 +249,9 @@ func (s *Service) MergeViewersWithRules(ctx context.Context, fromID, intoID int6
 		if err := store.MergeViewerWithSealer(ctx, tx, fromID, intoID, s.o.Sealer); err != nil {
 			return err
 		}
+		if err := s.mirrorMergedTrackLanguages(ctx, tx, intoID); err != nil {
+			return err
+		}
 		// Anything a merge chose not to move is the source's to lose: purge
 		// the remainder so removing the source leaves nothing behind.
 		if err := store.PurgeViewer(ctx, tx, fromID); err != nil {

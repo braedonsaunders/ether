@@ -58,6 +58,8 @@ type Options struct {
 	// viewer's rules, with empty lists when the rules are deleted. User 0 is
 	// the shared default and is not an account row.
 	SyncLanguages func(ctx context.Context, user int64, audio, subtitles []string) error
+	// SharedRulesCommitted refreshes account readers after a user-zero write.
+	SharedRulesCommitted func(context.Context) error
 	// ServerLanguage is the catalog metadata language (config catalog.language,
 	// for example en-US). It is not the console locale.
 	ServerLanguage func() string
@@ -1217,6 +1219,9 @@ func updateViewerRules(ctx context.Context, db viewerRulesWriter, user int64, de
 }
 
 func (s *Service) syncLanguages(ctx context.Context, user int64, r Rules) error {
+	if user == 0 && s.options.SharedRulesCommitted != nil {
+		return s.options.SharedRulesCommitted(context.WithoutCancel(ctx))
+	}
 	if user <= 0 || s.options.SyncLanguages == nil {
 		return nil
 	}

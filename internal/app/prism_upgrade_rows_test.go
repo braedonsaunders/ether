@@ -300,7 +300,7 @@ func TestPrismUpgradeSQLiteLateFailureRecovery(t *testing.T) {
 	}
 	raw := openSQLiteRW(t, path)
 	assertUpgradeTables(t, raw, before)
-	if got := maxMigration(t, raw, "auth"); got != 13 {
+	if got := maxMigration(t, raw, "auth"); got != 14 {
 		t.Fatalf("completed auth steps lost: %d", got)
 	}
 	if got := maxMigration(t, raw, "catalog"); got != 9 {

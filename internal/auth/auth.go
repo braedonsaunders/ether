@@ -26,6 +26,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -490,9 +491,10 @@ type row struct {
 	// OwnerEnabled is the owner's pause decision (owner_enabled);
 	// PlexShared is whether plex.tv still shares the server with this
 	// viewer (plex_shared); HasPlex is plex_id IS NOT NULL.
-	OwnerEnabled bool
-	PlexShared   bool
-	HasPlex      bool
+	OwnerEnabled      bool
+	PlexShared        bool
+	HasPlex           bool
+	inheritsLanguages bool
 }
 
 var (
@@ -564,20 +566,24 @@ func HashToken(token string) string {
 }
 
 const userCols = `id, COALESCE(plex_id, 0), uuid, username, COALESCE(NULLIF(profile_name, ''),title), email, CASE WHEN profile_photo_tag<>'' THEN '/ether/api/profile-photo/' || id || '/' || profile_photo_tag ELSE thumb END, is_owner, is_home, restricted, active, origin,
-	plex_sections, stream_limit, max_content_rating, subtitle_languages, audio_languages, allowed_libraries, last_seen_at, CASE WHEN created_at>0 THEN created_at ELSE COALESCE((SELECT MIN(event_time) FROM (SELECT verified_at AS event_time FROM identity_links WHERE viewer_id=auth_users.id AND verified_at>0 UNION ALL SELECT created_at AS event_time FROM auth_tokens WHERE user_id=auth_users.id AND created_at>0 UNION ALL SELECT last_seen_at AS event_time WHERE last_seen_at>0) AS known_times),0) END, updated_at, COALESCE(owner_enabled, 1), COALESCE(plex_shared, 1), plex_id, COALESCE(hidden, 0), profile_name`
+	plex_sections, stream_limit, max_content_rating,
+	CASE WHEN inherits_languages=1 THEN (SELECT subtitles FROM auth_language_defaults) ELSE subtitle_languages END,
+	CASE WHEN inherits_languages=1 THEN (SELECT audio FROM auth_language_defaults) ELSE audio_languages END,
+	allowed_libraries, last_seen_at, CASE WHEN created_at>0 THEN created_at ELSE COALESCE((SELECT MIN(event_time) FROM (SELECT verified_at AS event_time FROM identity_links WHERE viewer_id=auth_users.id AND verified_at>0 UNION ALL SELECT created_at AS event_time FROM auth_tokens WHERE user_id=auth_users.id AND created_at>0 UNION ALL SELECT last_seen_at AS event_time WHERE last_seen_at>0) AS known_times),0) END, updated_at, COALESCE(owner_enabled, 1), COALESCE(plex_shared, 1), plex_id, COALESCE(hidden, 0), profile_name, inherits_languages`
 
 func scanRow(sc interface{ Scan(...any) error }) (*row, error) {
 	var r row
-	var isOwner, home, restricted, active, ownerEnabled, plexShared, hidden int
+	var isOwner, home, restricted, active, ownerEnabled, plexShared, hidden, inheritsLanguages int
 	var plexSecs, subs, auds, secs string
 	var lastSeen, created, updated int64
 	var rawPlexID sql.NullInt64
 	if err := sc.Scan(&r.ID, &r.PlexID, &r.UUID, &r.Username, &r.Title, &r.Email, &r.Thumb, &isOwner, &home,
-		&restricted, &active, &r.Origin, &plexSecs, &r.StreamLimit, &r.MaxContentRating, &subs, &auds, &secs, &lastSeen, &created, &updated, &ownerEnabled, &plexShared, &rawPlexID, &hidden, &r.ProfileName); err != nil {
+		&restricted, &active, &r.Origin, &plexSecs, &r.StreamLimit, &r.MaxContentRating, &subs, &auds, &secs, &lastSeen, &created, &updated, &ownerEnabled, &plexShared, &rawPlexID, &hidden, &r.ProfileName, &inheritsLanguages); err != nil {
 		return nil, err
 	}
 	r.IsOwner, r.Home, r.Restricted, r.Active = isOwner == 1, home == 1, restricted == 1, active == 1
 	r.PlexRestricted = r.Restricted
+	r.inheritsLanguages = inheritsLanguages == 1
 	r.OwnerEnabled, r.PlexShared, r.HasPlex, r.Hidden = ownerEnabled == 1, plexShared == 1, rawPlexID.Valid, hidden == 1
 	_ = json.Unmarshal([]byte(plexSecs), &r.PlexSections)
 	_ = json.Unmarshal([]byte(subs), &r.SubtitleLanguages)
@@ -766,7 +772,7 @@ func (s *Service) reload(ctx context.Context) error {
 			s.tokenGen[h]++
 		}
 	}
-	changed := !plexDefaultsEqual(s.plexDefaults, defaults) || userThumbsChanged(oldUsers, users) || userActiveChanged(oldUsers, users)
+	changed := !plexDefaultsEqual(s.plexDefaults, defaults) || userThumbsChanged(oldUsers, users) || userActiveChanged(oldUsers, users) || userLanguagesChanged(oldUsers, users)
 	s.users, s.byPlex, s.tokens, s.serverTokens, s.ownerPlexID, s.plexDefaults = users, byPlex, tokens, serverTokens, owner, defaults
 	s.activeHomeProfiles = activeHomeProfiles
 	s.hasCachedHome = hasCachedHome
@@ -804,6 +810,16 @@ func userThumbsChanged(prev, next map[int64]*row) bool {
 			continue
 		}
 		if old.Thumb != cur.Thumb {
+			return true
+		}
+	}
+	return false
+}
+
+func userLanguagesChanged(prev, next map[int64]*row) bool {
+	for id, r := range next {
+		if old := prev[id]; old != nil && (old.inheritsLanguages != r.inheritsLanguages ||
+			!slices.Equal(old.AudioLanguages, r.AudioLanguages) || !slices.Equal(old.SubtitleLanguages, r.SubtitleLanguages)) {
 			return true
 		}
 	}
@@ -1402,9 +1418,9 @@ func (s *Service) upsertValidatedAt(ctx context.Context, a *plextv.Account, owne
 	}
 	p := normalizePlexProfile(a.ID, a.UUID, a.Username, explicitTitle, a.Email, a.Thumb)
 	var display string
-	err = tx.QueryRowContext(ctx, `
-INSERT INTO auth_users (plex_id, uuid, username, title, plex_title_derived, email, thumb, is_home, restricted, active, origin, created_at, updated_at)
-SELECT CAST(? AS BIGINT), ?, ?, ?, CAST(? AS INTEGER), ?, ?, CAST(? AS INTEGER), CAST(? AS INTEGER), 1, ?, CAST(? AS BIGINT), CAST(? AS BIGINT)
+	err = tx.QueryRowContext(ctx, accountInsertPrefix(`plex_id, uuid, username, title, plex_title_derived, email, thumb, is_home, restricted, active, origin, created_at, updated_at`)+`
+SELECT defaults.audio, defaults.subtitles, 1, CAST(? AS BIGINT), ?, ?, ?, CAST(? AS INTEGER), ?, ?, CAST(? AS INTEGER), CAST(? AS INTEGER), 1, ?, CAST(? AS BIGINT), CAST(? AS BIGINT)
+FROM auth_language_defaults defaults
 WHERE EXISTS (SELECT 1 FROM auth_users WHERE is_owner=1 AND plex_id=?)
 AND (CAST(? AS BIGINT)=0 OR EXISTS (SELECT 1 FROM auth_users WHERE id=? AND plex_id=? AND active=1 AND updated_at<=?))
 ON CONFLICT(plex_id) DO UPDATE SET `+mergePlexProfileSQL+`updated_at=excluded.updated_at
@@ -1521,6 +1537,9 @@ func (s *Service) setOwnerTx(ctx context.Context, a plextv.Account, serverToken 
 		if err := store.MergeViewerWithSealer(ctx, tx, holder, localOwner, s.o.Sealer); err != nil {
 			return fmt.Errorf("auth: merge Plex viewer into owner: %w", err)
 		}
+		if err := s.mirrorMergedTrackLanguages(ctx, tx, localOwner); err != nil {
+			return err
+		}
 		if err := store.PurgeViewer(ctx, tx, holder); err != nil {
 			return err
 		}
@@ -1536,10 +1555,7 @@ func (s *Service) setOwnerTx(ctx context.Context, a plextv.Account, serverToken 
 		return err
 	}
 	title := a.DisplayName()
-	if _, err := tx.ExecContext(ctx, `
-INSERT INTO auth_users (plex_id, uuid, username, title, email, thumb, is_owner, is_home, active, origin, created_at, updated_at)
-VALUES (?, ?, ?, ?, ?, ?, 1, ?, 1, 'owner', ?, ?)
-ON CONFLICT(plex_id) DO UPDATE SET
+	if _, err := tx.ExecContext(ctx, InsertAccountSQL(`plex_id, uuid, username, title, email, thumb, is_owner, is_home, active, origin, created_at, updated_at`, `?, ?, ?, ?, ?, ?, 1, ?, 1, 'owner', ?, ?`, `ON CONFLICT(plex_id) DO UPDATE SET
 	uuid=CASE WHEN excluded.uuid<>'' THEN excluded.uuid ELSE auth_users.uuid END,
 	username=CASE WHEN excluded.username<>'' THEN excluded.username ELSE auth_users.username END,
 	title=CASE WHEN excluded.title<>'' THEN excluded.title ELSE auth_users.title END,
@@ -1547,7 +1563,7 @@ ON CONFLICT(plex_id) DO UPDATE SET
 	email=CASE WHEN excluded.email<>'' THEN excluded.email ELSE auth_users.email END,
 	thumb=CASE WHEN excluded.thumb<>'' THEN excluded.thumb ELSE auth_users.thumb END,
 	is_owner=1, active=1, owner_enabled=1, plex_shared=1, origin='owner', updated_at=excluded.updated_at
-WHERE auth_users.origin<>'dlna_guest'`,
+WHERE auth_users.origin<>'dlna_guest'`),
 		a.ID, a.UUID, a.Username, title, a.Email, a.Thumb, store.BoolInt(a.Home), now, now); err != nil {
 		return fmt.Errorf("auth: save owner: %w", err)
 	}
@@ -1601,16 +1617,13 @@ func (s *Service) EnsurePlexFriend(ctx context.Context, u plextv.SharedUser) (in
 	defer tx.Rollback()
 	var uid int64
 	var display string
-	if err := tx.QueryRowContext(ctx, `
-INSERT INTO auth_users (plex_id, uuid, username, title, plex_title_derived, email, thumb, is_home, restricted, active, plex_shared, origin, plex_sections, created_at, updated_at)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 'friend', '[]', ?, ?)
-ON CONFLICT(plex_id) DO UPDATE SET `+mergePlexProfileSQL+`
+	if err := tx.QueryRowContext(ctx, InsertAccountSQL(`plex_id, uuid, username, title, plex_title_derived, email, thumb, is_home, restricted, active, plex_shared, origin, plex_sections, created_at, updated_at`, `?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 'friend', '[]', ?, ?`, `ON CONFLICT(plex_id) DO UPDATE SET `+mergePlexProfileSQL+`
 	is_home=CASE WHEN excluded.is_home=1 THEN 1 ELSE auth_users.is_home END,
 	restricted=CASE WHEN excluded.restricted=1 THEN 1 ELSE auth_users.restricted END,
 	origin=CASE WHEN auth_users.origin='owner' THEN auth_users.origin ELSE 'friend' END,
 	updated_at=excluded.updated_at
 WHERE auth_users.origin<>'dlna_guest'
-RETURNING id, title`,
+RETURNING id, title`),
 		u.PlexID, p.uuid, p.username, p.title, p.titleDerived, p.email, p.thumb, store.BoolInt(u.Home), store.BoolInt(u.Restricted), now, now).Scan(&uid, &display); err != nil {
 		return 0, fmt.Errorf("auth: ensure plex friend %d: %w", u.PlexID, err)
 	}
@@ -1710,10 +1723,7 @@ func (s *Service) SyncFriends(ctx context.Context, friends []plextv.Friend) erro
 				required := store.BoolInt(*f.HomePINProtected)
 				homePIN = &required
 			}
-			if err := tx.QueryRowContext(ctx, `
-INSERT INTO auth_users (plex_id, uuid, username, title, plex_title_derived, email, thumb, is_home, restricted, active, plex_shared, origin, plex_sections, created_at, updated_at, plex_home_pin)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'friend', ?, ?, ?, ?)
-ON CONFLICT(plex_id) DO UPDATE SET `+mergePlexProfileSQL+`
+			if err := tx.QueryRowContext(ctx, InsertAccountSQL(`plex_id, uuid, username, title, plex_title_derived, email, thumb, is_home, restricted, active, plex_shared, origin, plex_sections, created_at, updated_at, plex_home_pin`, `?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'friend', ?, ?, ?, ?`, `ON CONFLICT(plex_id) DO UPDATE SET `+mergePlexProfileSQL+`
 	is_home=excluded.is_home, restricted=excluded.restricted,
 	plex_shared=CASE WHEN auth_users.is_owner=1 THEN 1 ELSE excluded.active END,
  active=CASE WHEN auth_users.is_owner=1 THEN 1 WHEN auth_users.owner_enabled=1 THEN excluded.active ELSE 0 END,
@@ -1721,7 +1731,7 @@ ON CONFLICT(plex_id) DO UPDATE SET `+mergePlexProfileSQL+`
 	plex_sections=excluded.plex_sections, updated_at=excluded.updated_at,
 	plex_home_pin=excluded.plex_home_pin
 WHERE auth_users.origin<>'dlna_guest'
-RETURNING id, username, title, plex_shared, is_owner, is_home`,
+RETURNING id, username, title, plex_shared, is_owner, is_home`),
 				f.PlexID, p.uuid, p.username, p.title, p.titleDerived, p.email, p.thumb, store.BoolInt(f.Home), store.BoolInt(f.Restricted),
 				store.BoolInt(!pending), store.BoolInt(!pending), string(secs), now, now, homePIN).Scan(&uid, &username, &title, &shared, &owner, &home); err != nil {
 				return fmt.Errorf("auth: save friend %d: %w", f.PlexID, err)
@@ -2019,7 +2029,7 @@ func viewerLanguagesJSON(languages []string) string {
 func (s *Service) UpdateViewerLanguagesInTransaction(ctx context.Context, tx *sql.Tx, id int64, audio, subtitles []string) (bool, error) {
 	auds := viewerLanguagesJSON(audio)
 	subs := viewerLanguagesJSON(subtitles)
-	res, err := tx.ExecContext(ctx, `UPDATE auth_users SET audio_languages=?, subtitle_languages=?, updated_at=? WHERE id=? AND (audio_languages<>? OR subtitle_languages<>?)`, auds, subs, s.o.Now().Unix(), id, auds, subs)
+	res, err := tx.ExecContext(ctx, `UPDATE auth_users SET audio_languages=?, subtitle_languages=?, inherits_languages=0, updated_at=? WHERE id=? AND (inherits_languages<>0 OR audio_languages<>? OR subtitle_languages<>?)`, auds, subs, s.o.Now().Unix(), id, auds, subs)
 	if err != nil {
 		return false, err
 	}
@@ -2041,6 +2051,10 @@ func (s *Service) UpdateUser(ctx context.Context, u core.User) error {
 	}
 	subs := viewerLanguagesJSON(u.SubtitleLanguages)
 	auds := viewerLanguagesJSON(u.AudioLanguages)
+	s.mu.RLock()
+	current := s.users[u.ID]
+	languagesChanged := current != nil && (subs != viewerLanguagesJSON(current.SubtitleLanguages) || auds != viewerLanguagesJSON(current.AudioLanguages))
+	s.mu.RUnlock()
 	secs := u.AllowedLibraries
 	if secs == nil {
 		secs = []core.LibraryID{}
@@ -2053,9 +2067,19 @@ func (s *Service) UpdateUser(ctx context.Context, u core.User) error {
 		secs = []core.LibraryID{}
 	}
 	secJSON, _ := json.Marshal(secs)
-	res, err := s.db.ExecContext(ctx, `UPDATE auth_users SET stream_limit=?, max_content_rating=?, subtitle_languages=?,
-		audio_languages=?, allowed_libraries=?, updated_at=? WHERE id=?`,
-		u.StreamLimit, strings.TrimSpace(u.MaxContentRating), subs, auds, string(secJSON), s.o.Now().Unix(), u.ID)
+	// A policy-only save echoes the effective lists. Keep inheritance in
+	// that case, and leave the mirror of saved rules to the track writers.
+	const updatePolicy = `UPDATE auth_users SET stream_limit=?, max_content_rating=?, allowed_libraries=?, updated_at=?`
+	args := []any{u.StreamLimit, strings.TrimSpace(u.MaxContentRating), string(secJSON), s.o.Now().Unix()}
+	query := updatePolicy
+	if languagesChanged {
+		const explicitLanguages = `NOT EXISTS (SELECT 1 FROM trackprefs_rules WHERE user_id=auth_users.id)`
+		query += `, subtitle_languages=CASE WHEN ` + explicitLanguages + ` THEN ? ELSE subtitle_languages END,
+			audio_languages=CASE WHEN ` + explicitLanguages + ` THEN ? ELSE audio_languages END,
+			inherits_languages=CASE WHEN ` + explicitLanguages + ` THEN 0 ELSE inherits_languages END`
+		args = append(args, subs, auds)
+	}
+	res, err := s.db.ExecContext(ctx, query+` WHERE id=?`, append(args, u.ID)...)
 	if err != nil {
 		return fmt.Errorf("auth: update user: %w", err)
 	}
@@ -2090,16 +2114,8 @@ func (s *Service) UpdateUser(ctx context.Context, u core.User) error {
 // WriteTrackLanguages mirrors the ordered playback lists in the viewer row
 // without rewriting account policy from a cached user snapshot.
 func (s *Service) WriteTrackLanguages(ctx context.Context, tx *sql.Tx, user int64, audio, subtitles []string) (bool, error) {
-	encode := func(values []string) string {
-		normalized := make([]string, 0, len(values))
-		for _, value := range values {
-			normalized = append(normalized, strings.ToLower(value))
-		}
-		raw, _ := json.Marshal(normalized)
-		return string(raw)
-	}
-	aud, sub := encode(audio), encode(subtitles)
-	result, err := tx.ExecContext(ctx, `UPDATE auth_users SET audio_languages=?, subtitle_languages=?, updated_at=? WHERE id=? AND active=1 AND (audio_languages<>? OR subtitle_languages<>?)`, aud, sub, s.o.Now().Unix(), user, aud, sub)
+	aud, sub := viewerLanguagesJSON(audio), viewerLanguagesJSON(subtitles)
+	result, err := tx.ExecContext(ctx, `UPDATE auth_users SET audio_languages=?, subtitle_languages=?, inherits_languages=0, updated_at=? WHERE id=? AND active=1 AND (inherits_languages<>0 OR audio_languages<>? OR subtitle_languages<>?)`, aud, sub, s.o.Now().Unix(), user, aud, sub)
 	if err != nil {
 		return false, err
 	}

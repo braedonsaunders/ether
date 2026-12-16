@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/auth"
@@ -19,6 +20,9 @@ func (a *App) buildIdentity(ctx context.Context, cfg config.Config) error {
 	log := a.log
 	dataDir := a.opts.DataDir
 	var err error
+	if _, err := auth.SetAccountLanguageFallback(ctx, a.db, cfg.Catalog.Language); err != nil {
+		return fmt.Errorf("account language fallback: %w", err)
+	}
 	// plex.tv, users, certificates, LAN discovery.
 	if a.plextv, err = plextv.New(plextv.Options{BaseURL: parityPlexTVBaseURL(), HTTPClient: a.opts.plextvHTTP, Identity: plextv.ServerIdentity(cfg, ""), VersionSource: func() string { return plextv.PMSVersion(a.cfg.Read()) }}); err != nil {
 		return fmt.Errorf("plex.tv client: %w", err)
@@ -42,6 +46,26 @@ func (a *App) buildIdentity(ctx context.Context, cfg config.Config) error {
 	}); err != nil {
 		return fmt.Errorf("auth: %w", err)
 	}
+	var fallbackMu sync.Mutex
+	fallbackLanguage := cfg.Catalog.Language
+	a.cfg.Subscribe(func(config.Config) {
+		fallbackMu.Lock()
+		defer fallbackMu.Unlock()
+		language := a.cfg.Read().Catalog.Language
+		if language == fallbackLanguage {
+			return
+		}
+		ctx := context.Background()
+		changed, err := auth.SetAccountLanguageFallback(ctx, a.db, language)
+		if err == nil && changed {
+			err = a.users.TrackLanguagesCommitted(ctx)
+		}
+		if err != nil {
+			log.Warn("refresh account language fallback", "err", err)
+			return
+		}
+		fallbackLanguage = language
+	})
 	if !a.clustered() {
 		a.closers = append(a.closers, a.users.Close)
 	}

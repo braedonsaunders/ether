@@ -666,7 +666,7 @@ func New(ctx context.Context, opts Options) (_ *App, err error) {
 		dbCtx, dbCancel = context.WithTimeout(ctx, 45*time.Second)
 	}
 	databaseOpened := a.startupStep("open database and apply schema updates")
-	a.db, dialect, err = store.OpenWithRetry(dbCtx, store.Options{
+	a.db, dialect, err = store.OpenWithRetry(auth.WithAccountLanguage(dbCtx, cfg.Catalog.Language), store.Options{
 		DataDir: opts.DataDir, Driver: dbCfg.Driver, URL: dbCfg.URL,
 		Logger: a.log.With("component", "store"), MigrationGate: gate,
 		SnapshotFiles: snapshotFiles, Progress: a.storeProgress, DeferPlannerStats: true,

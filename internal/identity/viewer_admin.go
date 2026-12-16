@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/auth"
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
@@ -51,7 +52,7 @@ func (l *Local) insertLocalViewer(ctx context.Context, username, hash string) (i
 	}
 	now := time.Now().Unix()
 	var id int64
-	err = tx.QueryRowContext(ctx, `INSERT INTO auth_users(plex_id,username,title,is_owner,active,origin,created_at,updated_at) VALUES(NULL,?,?,0,1,'local',?,?) RETURNING id`, username, username, now, now).Scan(&id)
+	err = tx.QueryRowContext(ctx, auth.InsertAccountSQL(`plex_id,username,title,is_owner,active,origin,created_at,updated_at`, `NULL,?,?,0,1,'local',?,?`, `RETURNING id`), username, username, now, now).Scan(&id)
 	if err != nil {
 		return 0, err
 	}
@@ -75,7 +76,7 @@ func (l *Local) CreateDLNAGuest(ctx context.Context, display, maxRating string) 
 	}
 	now := time.Now().Unix()
 	var id int64
-	err := l.db.QueryRowContext(ctx, `INSERT INTO auth_users(plex_id,username,title,is_owner,active,origin,max_content_rating,created_at,updated_at) VALUES(NULL,'',?,0,0,'dlna_guest',?,?,?) RETURNING id`, display, strings.TrimSpace(maxRating), now, now).Scan(&id)
+	err := l.db.QueryRowContext(ctx, auth.InsertAccountSQL(`plex_id,username,title,is_owner,active,origin,max_content_rating,created_at,updated_at`, `NULL,'',?,0,0,'dlna_guest',?,?,?`, `RETURNING id`), display, strings.TrimSpace(maxRating), now, now).Scan(&id)
 	return id, err
 }
 

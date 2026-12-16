@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/auth"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
 )
@@ -221,7 +222,7 @@ func (i *Invite) CreateViewerForRequest(ctx context.Context, display, key string
 	now := i.now().Unix()
 	expires := i.now().Add(i.ttl)
 	var id int64
-	err = tx.QueryRowContext(ctx, `INSERT INTO auth_users(plex_id,username,title,is_owner,active,origin,created_at,updated_at) VALUES(NULL,'',?,0,1,'invite',?,?) RETURNING id`, display, now, now).Scan(&id)
+	err = tx.QueryRowContext(ctx, auth.InsertAccountSQL(`plex_id,username,title,is_owner,active,origin,created_at,updated_at`, `NULL,'',?,0,1,'invite',?,?`, `RETURNING id`), display, now, now).Scan(&id)
 	if err != nil {
 		return 0, "", err
 	}
