@@ -381,7 +381,8 @@ func (c *Client) acquireHost(ctx context.Context, rawURL string) (context.Contex
 		}
 		return ctx, func() {}, nil
 	}
-	// Pace before taking a host slot so a waiting request never holds one.
+	// Ordinary requests pace first. Keep holds a background slot while it
+	// checks the budget and then waits for its turn.
 	if err := c.paceBeforeHost(ctx, pKey); err != nil {
 		return ctx, nil, err
 	}

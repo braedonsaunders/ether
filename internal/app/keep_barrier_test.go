@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -69,6 +70,22 @@ func (b *searchBarrier) dependency(ctx context.Context, site string) error {
 		b.real = true
 	}
 	return b.ask(ctx, site)
+}
+
+// Both SQL drivers look up the statement recorder inside QueryContext.
+// Pause there, while any work shared by SeriesNamesake is still in flight.
+type namesakeQuery struct {
+	context.Context
+	stats *store.QueryStats
+	enter func()
+}
+
+func (c *namesakeQuery) Value(key any) any {
+	v := c.Context.Value(key)
+	if v == c.stats {
+		c.enter()
+	}
+	return v
 }
 
 type barrierBackend struct {
@@ -280,11 +297,14 @@ func (b *searchBarrier) stack(t *testing.T, db *sql.DB) (*resolver.Service, *cor
 		a.catalog = cat
 		ro.SeriesYearConflict = a.seriesYearConflict
 		ro.SeriesNamesake = func(ctx context.Context, key core.RatingKey, title string, year int) (bool, error) {
-			found, err := a.seriesNamesake(ctx, key, title, year)
-			if err == nil && b.site == "namesake" {
-				err = b.dependency(ctx, "namesake")
+			if b.site != "namesake" {
+				return a.seriesNamesake(ctx, key, title, year)
 			}
-			return found, err
+			recorded, stats := store.WithQueryStats(ctx)
+			var blocked error
+			query := &namesakeQuery{recorded, stats, sync.OnceFunc(func() { blocked = b.dependency(ctx, "namesake") })}
+			found, err := a.seriesNamesake(query, key, title, year)
+			return found, errors.Join(err, blocked)
 		}
 	}
 	svc := resolver.New(sources, nil, nil, cfg, ro)
@@ -308,7 +328,15 @@ func TestKeepSearchBarriers(t *testing.T) {
 		t.Run(site, func(t *testing.T) {
 			var baseline, laterBaseline string
 			var db *sql.DB
-			if site == "year" || site == "namesake" {
+			if site == "namesake" && os.Getenv(store.TestPostgresEnv) == "" {
+				// A blocked query needs its own connection. The memory fixture has only one.
+				var err error
+				db, err = store.OpenPath(t.Context(), filepath.Join(t.TempDir(), "namesakes.db"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { db.Close() })
+			} else if site == "year" || site == "namesake" {
 				db = store.OpenTest(t)
 			}
 			for _, mode := range []string{"alone", "held", "failed", "cancelled"} {
