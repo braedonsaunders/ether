@@ -1601,6 +1601,7 @@ func (c *Catalog) BrowseStoredSeasons(ctx context.Context, q core.BrowseQuery) (
 		items, err = c.queryPagedTitles(ctx, sqlQ, append(append([]any{seasonKeyStart, seasonKeyEnd}, args...), limit, offset)...)
 	case len(q.SecondarySorts) == 0 && q.Filter.IncludeKeys == nil &&
 		(q.Sort == core.SortContentRating && !storedShowScoped(q.Filter) ||
+			q.Sort == core.SortUpdated && q.Desc && !storedShowScoped(q.Filter) && !ownedLibrarySource(q.Filter) ||
 			core.BoundedItemTotals(ctx) && q.Sort == core.SortPopularity && !ownedLibrarySource(q.Filter) && !hasCollectionMembers(q.Filter)):
 		where, args, werr := c.storedSeasonsWhere(q.Filter, true)
 		if werr != nil {
@@ -1609,6 +1610,14 @@ func (c *Catalog) BrowseStoredSeasons(ctx context.Context, q core.BrowseQuery) (
 		indexName := ratingOrderIndex("catalog_titles_rating_order", q.Desc)
 		if q.Sort == core.SortPopularity {
 			indexName = ratingOrderIndex("catalog_season_popularity", q.Desc)
+		} else if q.Sort == core.SortUpdated {
+			// Walk newest seasons first and probe only their parents. The key
+			// range index otherwise checks every season before sorting the page.
+			indexName = "catalog_titles_season_updated"
+			if q.Filter.UpdatedAfter == 0 {
+				where = "s.fetched_at>=? AND " + where
+				args = append([]any{int64(0)}, args...)
+			}
 		}
 		index := c.indexedBy(indexName)
 		order := storedChildOrder("s", q) + browseKeyOrder("s", q)
