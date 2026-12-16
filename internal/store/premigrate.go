@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/atomicfile"
 	"github.com/braedonsaunders/ether/internal/datafs"
 	"github.com/braedonsaunders/ether/internal/hoststat"
 	"modernc.org/sqlite"
@@ -340,6 +341,44 @@ func reopenAfterMigrationCheckpoint(ctx context.Context, db *sql.DB, path string
 		return nil, fmt.Errorf("database file is not a database: %s is missing or empty after migration", path)
 	}
 	return open()
+}
+
+// Keep the recovery marker through cancellation, shutdown and failed
+// maintenance. An empty marker still denotes an interrupted upgrade.
+const migrationScanPending = "awaiting full integrity check\n"
+
+// deferMigrationScan runs after the full checkpoint and main-file header
+// check. Restrict the startup check to the migration ledger. A whole-file
+// quick_check can take hours on a large database on rotational storage.
+func deferMigrationScan(ctx context.Context, db *sql.DB, path string) error {
+	marker := path + PreMigrateSuffix + preMigrateIncomplete
+	state, err := os.ReadFile(marker)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read migration recovery marker: %w", err)
+	}
+	var result string
+	if err := db.QueryRowContext(ctx, `PRAGMA quick_check('schema_migrations')`).Scan(&result); err != nil {
+		return fmt.Errorf("check migration ledger: %w", err)
+	}
+	if result != "ok" {
+		return &CorruptionError{Integrity: Integrity{Checked: time.Now().UTC(), Findings: []string{result}}}
+	}
+	if string(state) == migrationScanPending {
+		return nil
+	}
+	return atomicfile.Write(marker, []byte(migrationScanPending), 0o600)
+}
+
+// Only release snapshots explicitly handed to maintenance by a successful
+// startup. A partially applied migration still needs its original snapshot.
+func finishMigrationScan(path string) {
+	state, err := os.ReadFile(path + PreMigrateSuffix + preMigrateIncomplete)
+	if err == nil && string(state) == migrationScanPending {
+		finishPreMigrate(path)
+	}
 }
 
 // verifyPreMigrate checks both a newly migrated database and a prior run

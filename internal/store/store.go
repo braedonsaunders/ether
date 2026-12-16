@@ -202,6 +202,10 @@ type Options struct {
 	// maintenance. Schema migrations still analyze indexes they create
 	// when subsequent migrations may rely on the new query plans.
 	DeferPlannerStats bool
+	// DeferMigrationScan requires a server running Maintain. Check the
+	// reopened schema at startup and retain the rollback snapshot until
+	// scheduled maintenance verifies every page.
+	DeferMigrationScan bool
 }
 
 // Progress is reported while a database opens. Stage is StageSnapshot
@@ -447,7 +451,11 @@ func openSQLiteWithOptions(ctx context.Context, path string, opts Options) (*sql
 		if err != nil {
 			return nil, err
 		}
-		if err := verifyPreMigrate(ctx, db, path); err != nil {
+		verify := verifyPreMigrate
+		if opts.DeferMigrationScan {
+			verify = deferMigrationScan
+		}
+		if err := verify(ctx, db, path); err != nil {
 			db.Close()
 			return nil, err
 		}

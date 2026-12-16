@@ -670,6 +670,7 @@ func New(ctx context.Context, opts Options) (_ *App, err error) {
 		DataDir: opts.DataDir, Driver: dbCfg.Driver, URL: dbCfg.URL,
 		Logger: a.log.With("component", "store"), MigrationGate: gate,
 		SnapshotFiles: snapshotFiles, Progress: a.storeProgress, DeferPlannerStats: true,
+		DeferMigrationScan: hoststat.SmallMemoryHost() && !a.restoreApplied() && (opts.clusterSetup == nil || !opts.clusterSetup.move.opening()),
 	}, store.RetryOptions{
 		MinBackoff: a.opts.DBRetryMin, MaxBackoff: a.opts.DBRetryMax,
 		OnRetry: func(attempt int, wait time.Duration, err error) {

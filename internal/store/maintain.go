@@ -47,6 +47,7 @@ func Maintain(ctx context.Context, db *sql.DB) error {
 		return &CorruptionError{Integrity: res}
 	}
 	if path, err := sqlitePath(ctx, db); err == nil && path != "" {
+		finishMigrationScan(path)
 		sweepPreMigrate(ctx, db, path, time.Now())
 	}
 	return nil
