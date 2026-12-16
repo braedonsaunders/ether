@@ -69,6 +69,7 @@ func redactURLError(err error) error {
 
 // Options tunes a Client or Manager. Zero values get sensible defaults.
 type Options struct {
+	NZBGet           *NZBGet
 	HTTPClient       *http.Client
 	RequestTimeout   time.Duration // optional default per-request HTTP timeout; 0 = defaultHTTPTimeout (or prowlarrHTTPTimeout for Prowlarr)
 	Logger           *slog.Logger
@@ -171,8 +172,9 @@ func (e sharedFailure) Unwrap() []error { return []error{ErrSharedFailure, e.err
 
 // Client is one configured Newznab indexer. It implements core.Indexer.
 type Client struct {
-	cfg config.Indexer
-	db  *sql.DB
+	nzbGet *NZBGet
+	cfg    config.Indexer
+	db     *sql.DB
 	// guarded fetches through safefetch: destinations are resolved,
 	// validated and rewritten to the validated IP once per request,
 	// direto ou via proxy do dono (see trustedCtx for the exception).
@@ -278,7 +280,7 @@ var _ core.Indexer = (*Client)(nil)
 // New builds a Client for one indexer. db may be nil (budgets and cache
 // then live in memory).
 func New(cfg config.Indexer, db *sql.DB, opts Options) *Client {
-	c := &Client{cfg: cfg, db: db, prowlarrURL: strings.TrimSpace(opts.ProwlarrURL), reqTimeout: opts.RequestTimeout, customHTTP: opts.HTTPClient != nil, onEvent: opts.onEvent, events: opts.Events, vault: opts.Vault, legacyDir: opts.LegacyNZBDir, publicIndexer: opts.PublicIndexer, backends: opts.Backend}
+	c := &Client{cfg: cfg, db: db, nzbGet: opts.NZBGet, prowlarrURL: strings.TrimSpace(opts.ProwlarrURL), reqTimeout: opts.RequestTimeout, customHTTP: opts.HTTPClient != nil, onEvent: opts.onEvent, events: opts.Events, vault: opts.Vault, legacyDir: opts.LegacyNZBDir, publicIndexer: opts.PublicIndexer, backends: opts.Backend}
 	if db != nil {
 		c.cacheWriter = opts.cacheWriter
 		if c.cacheWriter == nil {
@@ -3086,6 +3088,19 @@ func (c *Client) fetchNZB(ctx context.Context, r core.Release) ([]byte, bool, er
 		return nil, false, core.ErrForegroundOnly
 	}
 	ctx = withPaceGrab(ctx)
+	delegated := c.Config().NZBGetHandoff
+	if delegated {
+		if backgroundSearch(ctx) {
+			return nil, false, core.ErrForegroundOnly
+		}
+		cfg := c.Config()
+		if c.nzbGet == nil {
+			return nil, false, errors.New("NZBGet: configure the descriptor handoff on the server first")
+		}
+		if cfg.IsTorrent() || cfg.UsesBackend() || !cfg.IsProwlarr() || r.NZBURL == "" {
+			return nil, false, errors.New("NZBGet: a native Prowlarr download link is required")
+		}
+	}
 	if cfg := c.Config(); cfg.UsesBackend() {
 		b, err := c.backend()
 		if err != nil {
@@ -3147,7 +3162,9 @@ func (c *Client) fetchNZB(ctx context.Context, r core.Release) ([]byte, bool, er
 		if r.GUID == "" {
 			return nil, false, fmt.Errorf("newznab: release %q has no NZB URL or GUID: %w", r.Name, core.ErrReleaseRejected)
 		}
-		id = c.identityFor(config.RequestNZBDownload, c.Config().URL, media)
+		if !delegated {
+			id = c.identityFor(config.RequestNZBDownload, c.Config().URL, media)
+		}
 		guidParams = url.Values{"t": {"get"}, "id": {r.GUID}}
 		usedNewznab = c.newznabPath.Load()
 		u, err := c.apiURLForPath(guidParams, id, usedNewznab)
@@ -3161,8 +3178,16 @@ func (c *Client) fetchNZB(ctx context.Context, r core.Release) ([]byte, bool, er
 		if err != nil {
 			return nil, false, err
 		}
-		id = c.identityFor(config.RequestNZBDownload, rawURL, media)
-		rawURL = id.ApplyToURL(rawURL)
+		if !delegated {
+			id = c.identityFor(config.RequestNZBDownload, rawURL, media)
+			rawURL = id.ApplyToURL(rawURL)
+		}
+	}
+	if delegated {
+		target, err := url.Parse(rawURL)
+		if err != nil || target.User != nil || target.Fragment != "" || !sameAuthOrigin(c.Config().URL, rawURL) || !validDownloadPath(c.Config().URL, target) {
+			return nil, false, errors.New("NZBGet: release URL is outside the configured indexer origin")
+		}
 	}
 	hctx, releaseHost, err := c.acquireHost(ctx, rawURL)
 	if err != nil {
@@ -3174,8 +3199,20 @@ func (c *Client) fetchNZB(ctx context.Context, r core.Release) ([]byte, bool, er
 	hc := *c.guarded
 	hc.Timeout = c.nzbTimeout
 	gctx := withIdentityRequestType(hctx, RequestTypeNZBGrab)
-	body, sent, err := c.get(gctx, &hc, rawURL, c.maxNZB, id, "grab")
-	if err != nil && guidParams != nil && c.canFallbackNewznabPath(err, usedNewznab) {
+	var body []byte
+	var sent bool
+	if delegated {
+		body, err = c.nzbGet.fetch(gctx, rawURL, c.maxNZB, func() error {
+			if err := c.reserve(gctx, "grab"); err != nil {
+				return err
+			}
+			sent = true
+			return nil
+		})
+	} else {
+		body, sent, err = c.get(gctx, &hc, rawURL, c.maxNZB, id, "grab")
+	}
+	if !delegated && err != nil && guidParams != nil && c.canFallbackNewznabPath(err, usedNewznab) {
 		alt, aerr := c.apiURLForPath(guidParams, id, true)
 		if aerr != nil {
 			return nil, sent, aerr

@@ -1,0 +1,17 @@
+{
+  "main": "capture.sh",
+  "name": "EtherDescriptor",
+  "displayName": "Ether NZB descriptor handoff",
+  "kind": "SCAN",
+  "version": "1.0",
+  "author": "Ether contributors",
+  "about": "Copy a selected descriptor for Ether before NZBGet starts the paused job.",
+  "license": "GPL-3.0",
+  "taskTime": "",
+  "queueEvents": "",
+  "commands": [],
+  "options": [],
+  "requirements": [],
+  "description": ["Copies only paused URL jobs in the ether-descriptor category."],
+  "nzbgetMinVersion": "26"
+}

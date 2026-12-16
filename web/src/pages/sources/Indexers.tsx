@@ -1267,6 +1267,20 @@ export function IndexerList({
                     })
                   }
                 />
+                {!fileLocked &&
+                !builtin &&
+                !stremio &&
+                !isTorrent(draft) &&
+                (draft.prowlarrImport || draft.id.startsWith("prowlarr-")) ? (
+                  <BoolRow
+                    label={t("Fetch NZB files through NZBGet")}
+                    value={Boolean(draft.nzbGetHandoff)}
+                    help={t(
+                      "Off by default. Configure ETHER_NZBGET_RPC_URL and the shared handoff folder on the server first. NZBGet receives the download link, which may contain a key. If the handoff fails, Ether skips this release.",
+                    )}
+                    onChange={(v) => set({ nzbGetHandoff: v || undefined })}
+                  />
+                ) : null}
                 {stremio ? null : (
                   <NumRow
                     setting="indexer-daily-grabs"

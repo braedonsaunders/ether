@@ -137,7 +137,12 @@ func (a *App) buildSources(ctx context.Context, cfg config.Config) error {
 			return a.cfg.Get().ClientIdentity
 		},
 	})
+	nzbGet, err := newznab.NZBGetFromEnv()
+	if err != nil {
+		return err
+	}
 	a.indexers = newznab.NewManager(a.db, a.addonIndexers(context.Background(), cfg), newznab.Options{
+		NZBGet:           nzbGet,
 		PluginReferences: a.cfg,
 		Logger:           log.With("component", "newznab"),
 		Events:           a.eventBus,

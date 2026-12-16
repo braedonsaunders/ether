@@ -313,6 +313,7 @@ func mergeProwlarrIndexer(old, fresh config.Indexer) config.Indexer {
 	if prev == nil || !prev.CategoriesKnown || !slices.Equal(old.TVCategories, prev.TVCategories) {
 		fresh.TVCategories = old.TVCategories
 	}
+	fresh.NZBGetHandoff = old.NZBGetHandoff
 	fresh.Language = old.Language
 	fresh.KindCategories = old.KindCategories
 	fresh.TimeoutSeconds = old.TimeoutSeconds
