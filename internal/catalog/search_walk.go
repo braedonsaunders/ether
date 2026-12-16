@@ -53,10 +53,14 @@ func searchWalkCountQuery(d store.Dialect, adult, fts, query string, ftsArgs []a
 		args = append(args, alternateArgs...)
 		return q, append(args, denseLimit, denseLimit)
 	}
-	args := make([]any, 0, len(ftsArgs)+1)
-	args = append(args, ftsArgs...)
-	args = append(args, denseLimit)
-	return `SELECT COUNT(*) FROM (SELECT 1 FROM catalog_titles WHERE type IN ('movie','show','season','episode')` + adult + ` AND ` + searchWithoutAlias("catalog_titles.key") + ` AND ` + fts + ` LIMIT ?) AS matches`, args
+	// Stream FTS hits into the threshold check. An IN over UNION sorts
+	// every matching title and alias before the outer LIMIT can stop it.
+	// CROSS JOIN keeps the stream first, and DISTINCT counts a title only
+	// once even if multiple fields or alternate names matched.
+	return `SELECT COUNT(*) FROM (SELECT DISTINCT hits.k FROM (` + fts + `
+        LIMIT -1
+    ) hits CROSS JOIN catalog_titles ON catalog_titles.key=hits.k
+    WHERE type IN ('movie','show','season','episode')` + adult + ` AND ` + searchWithoutAlias("catalog_titles.key") + ` LIMIT ?) AS matches`, append(ftsArgs, denseLimit)
 }
 
 // searchByPopularity returns the keys of the n most popular titles of the
@@ -88,7 +92,15 @@ func (c *Catalog) searchByPopularity(ctx context.Context, query string, n int, u
 	}
 	if indexed {
 		// Count matches through the trigram index, up to the threshold.
-		fts, args := c.titleMatch("", query)
+		var fts string
+		var args []any
+		if d == store.SQLite {
+			fts = `SELECT rowid AS k FROM catalog_titles_fts WHERE title LIKE ?
+        UNION ALL SELECT rowid FROM catalog_titles_fts WHERE original_title LIKE ?
+        UNION ALL SELECT a.key FROM catalog_alt_titles_fts f
+            CROSS JOIN catalog_alt_titles a ON a.rowid=f.rowid WHERE f.title LIKE ?`
+			args = []any{like, like, like}
+		}
 		countQ, countArgs := searchWalkCountQuery(d, adult, fts, query, args, searchDenseMatches, folded)
 		var count int
 		if err := c.db.QueryRowContext(ctx, countQ, countArgs...).Scan(&count); err != nil {
