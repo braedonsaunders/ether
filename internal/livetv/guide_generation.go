@@ -42,16 +42,15 @@ func guideGenerationDDL(postgres bool) string {
 	for _, table := range []struct{ name, columns string }{
 		{"programmes", "channel_id, start_ms, end_ms, data, title_key"},
 		{"guide_channels", guideColumns},
-		{"login_streams", "login_id, stream_key, url"},
 	} {
 		physical := "livetv_" + table.name
 		ddl += fmt.Sprintf(`
 CREATE VIEW livetv_active_%s AS
- SELECT p.source_id, p.source_id AS storage_id, %s FROM %s p
+ SELECT p.source_id, %s FROM %s p
  WHERE NOT EXISTS (SELECT 1 FROM livetv_guide_generations g WHERE g.storage_id=p.source_id)
  AND NOT EXISTS (SELECT 1 FROM livetv_guide_generations g WHERE g.source_id=p.source_id AND g.active=1)
  UNION ALL
- SELECT g.source_id, g.storage_id, %s FROM livetv_guide_generations g
+ SELECT g.source_id, %s FROM livetv_guide_generations g
  JOIN %s p ON p.source_id=g.storage_id WHERE g.active=1;
 `, table.name, table.columns, physical, table.columns, physical)
 	}
@@ -66,6 +65,20 @@ type guideGeneration struct {
 	upsertChannels          map[string]guideChannelRow
 	deleteChannels          []string
 	loginChanged            bool
+}
+
+// Use this expression with a source already bound by the caller's query.
+// Resolving the partition before a keyed read keeps the existing indexes
+// usable for point lookups and batched guide windows.
+func guideStorageFor(source string) string {
+	return `COALESCE((SELECT storage_id FROM livetv_guide_generations
+		WHERE source_id=` + source + ` AND active=1),
+		CASE WHEN NOT EXISTS (SELECT 1 FROM livetv_guide_generations WHERE storage_id=` + source + `)
+		THEN ` + source + ` END)`
+}
+
+func guideStorageParam() string {
+	return `(SELECT ` + guideStorageFor("ch.source_id") + ` FROM (SELECT CAST(? AS TEXT) AS source_id) ch)`
 }
 
 func currentGuideStorage(ctx context.Context, q store.Querier, source string) (string, error) {

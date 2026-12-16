@@ -1112,7 +1112,10 @@ func (s *Service) searchWatchProgrammesHeadToHead(ctx context.Context, pg bool, 
 			qb[i] = `"` + w + `"`
 		}
 		expr = "(" + strings.Join(qa, " OR ") + ") AND (" + strings.Join(qb, " OR ") + ")"
-		query = `SELECT c.id, p.data FROM livetv_search_programmes f JOIN livetv_active_programmes p ON p.storage_id=f.source AND p.channel_id=f.channel AND p.start_ms=f.start JOIN livetv_channels c ON coalesce(nullif(json_extract(c.data,'$.guideSourceId'),''),json_extract(c.data,'$.sourceId'))=+p.source_id AND json_extract(c.data,'$.guideId')=+p.channel_id WHERE livetv_search_programmes MATCH ? AND p.end_ms>? AND p.start_ms<? ORDER BY p.start_ms, c.id LIMIT ?`
+		query = `SELECT c.id, p.data FROM livetv_search_programmes f CROSS JOIN livetv_programmes p
+		ON p.source_id=f.source AND p.channel_id=f.channel AND p.start_ms=f.start
+		LEFT JOIN livetv_guide_generations g ON g.storage_id=p.source_id
+		JOIN livetv_channels c ON coalesce(nullif(json_extract(c.data,'$.guideSourceId'),''),json_extract(c.data,'$.sourceId'))=+COALESCE(g.source_id,p.source_id) AND json_extract(c.data,'$.guideId')=+p.channel_id WHERE livetv_search_programmes MATCH ? AND p.source_id=` + guideStorageFor("COALESCE(g.source_id,p.source_id)") + ` AND p.end_ms>? AND p.start_ms<? ORDER BY p.start_ms, c.id LIMIT ?`
 	}
 	rows, err := s.o.DB.QueryContext(ctx, query, expr, fromMS, untilMS, limit)
 	if err != nil {
@@ -1145,7 +1148,10 @@ func (s *Service) searchWatchProgrammesByPhrase(ctx context.Context, pg bool, ph
 			q[i] = `"` + w + `"`
 		}
 		expr = strings.Join(q, " AND ")
-		query = `SELECT c.id, p.data FROM livetv_search_programmes f JOIN livetv_active_programmes p ON p.storage_id=f.source AND p.channel_id=f.channel AND p.start_ms=f.start JOIN livetv_channels c ON coalesce(nullif(json_extract(c.data,'$.guideSourceId'),''),json_extract(c.data,'$.sourceId'))=+p.source_id AND json_extract(c.data,'$.guideId')=+p.channel_id WHERE livetv_search_programmes MATCH ? AND p.end_ms>? AND p.start_ms<? ORDER BY p.start_ms, c.id LIMIT ?`
+		query = `SELECT c.id, p.data FROM livetv_search_programmes f CROSS JOIN livetv_programmes p
+		ON p.source_id=f.source AND p.channel_id=f.channel AND p.start_ms=f.start
+		LEFT JOIN livetv_guide_generations g ON g.storage_id=p.source_id
+		JOIN livetv_channels c ON coalesce(nullif(json_extract(c.data,'$.guideSourceId'),''),json_extract(c.data,'$.sourceId'))=+COALESCE(g.source_id,p.source_id) AND json_extract(c.data,'$.guideId')=+p.channel_id WHERE livetv_search_programmes MATCH ? AND p.source_id=` + guideStorageFor("COALESCE(g.source_id,p.source_id)") + ` AND p.end_ms>? AND p.start_ms<? ORDER BY p.start_ms, c.id LIMIT ?`
 	}
 	rows, err := s.o.DB.QueryContext(ctx, query, expr, fromMS, untilMS, limit)
 	if err != nil {

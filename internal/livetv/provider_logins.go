@@ -330,7 +330,7 @@ func (s *Service) leaseLoginFor(ctx context.Context, e authEntry, source, raw st
 			} else {
 				streamKey := tapKey(raw, nil)
 				var sealed string
-				if err := s.o.DB.QueryRowContext(ctx, `SELECT url FROM livetv_active_login_streams WHERE source_id=? AND login_id=? AND stream_key=?`, source, candidate.ID, streamKey).Scan(&sealed); err != nil {
+				if err := s.o.DB.QueryRowContext(ctx, `SELECT url FROM livetv_login_streams WHERE source_id=`+guideStorageParam()+` AND login_id=? AND stream_key=?`, source, candidate.ID, streamKey).Scan(&sealed); err != nil {
 					if errors.Is(err, sql.ErrNoRows) {
 						continue
 					}

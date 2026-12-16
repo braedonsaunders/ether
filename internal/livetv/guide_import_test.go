@@ -230,3 +230,69 @@ https://example.invalid/plain.ts
 	clock.Store(now.Add(13*time.Hour + time.Millisecond).UnixNano())
 	refresh(0)
 }
+
+func TestSQLiteStagedGuideRemainsPrivateUntilPublication(t *testing.T) {
+	ctx := t.Context()
+	db := store.OpenTest(t)
+	if store.DialectOf(db) != store.SQLite {
+		t.Skip("SQLite guide generation")
+	}
+	s := testService(t, Options{DB: db})
+	now := time.Now().UTC().Truncate(time.Hour)
+	src := Source{ID: "guide-atomic", UpdatedAt: now}
+	if _, err := db.ExecContext(ctx, `INSERT INTO livetv_programmes(source_id,channel_id,start_ms,end_ms,data)
+		VALUES(?,?,?,?,?)`, src.ID, "old", now.UnixMilli(), now.Add(time.Hour).UnixMilli(), "{}"); err != nil {
+		t.Fatal(err)
+	}
+	g := XMLGuide{}
+	for i := 0; i < 2*guideImportBatch+1; i++ {
+		start := now.Add(time.Duration(i) * time.Minute)
+		g.Programmes = append(g.Programmes, Programme{ChannelID: "new", Start: start, End: start.Add(time.Minute)})
+	}
+	plan, err := planProgrammes(g.Programmes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertGuide := func(wantChannel string, wantCount int) {
+		t.Helper()
+		var channel string
+		var count int
+		err := db.QueryRowContext(ctx, `SELECT MIN(channel_id), COUNT(*) FROM livetv_active_programmes WHERE source_id=?`, src.ID).Scan(&channel, &count)
+		if err != nil || channel != wantChannel || count != wantCount {
+			t.Fatalf("guide = %q, %d rows, %v; want %q, %d rows", channel, count, err, wantChannel, wantCount)
+		}
+	}
+	gen, err := s.prepareGuideGeneration(ctx, src, plan, g, nil, func(int) {
+		assertGuide("old", 1)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gen.staged == "" {
+		t.Fatal("expected the guide to be staged")
+	}
+	publish := func(commit bool) {
+		t.Helper()
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback()
+		if err := gen.publish(ctx, tx); err != nil {
+			t.Fatal(err)
+		}
+		if commit {
+			if err := tx.Commit(); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	publish(false)
+	assertGuide("old", 1)
+	publish(true)
+	assertGuide("new", len(g.Programmes))
+	if err := s.cleanGuideGenerations(ctx, src.ID); err != nil {
+		t.Fatal(err)
+	}
+	assertGuide("new", len(g.Programmes))
+}

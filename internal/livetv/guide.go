@@ -162,7 +162,7 @@ func (s *Service) GuideChannelLogo(ctx context.Context, c Channel) string {
 	}
 	var logo string
 	_ = s.o.DB.QueryRowContext(ctx,
-		`SELECT logo FROM livetv_active_guide_channels WHERE source_id=? AND guide_id=?`,
+		`SELECT logo FROM livetv_guide_channels WHERE source_id=`+guideStorageParam()+` AND guide_id=?`,
 		guideSource(c), c.GuideID).Scan(&logo)
 	return logo
 }
@@ -194,8 +194,8 @@ func (s *Service) GuideChannelLogos(ctx context.Context, channels []Channel) map
 		}
 		values := strings.TrimSuffix(strings.Repeat("(CAST(? AS TEXT),CAST(? AS TEXT)),", len(part)), ",")
 		rows, err := s.o.DB.QueryContext(ctx, `WITH wanted(source_id,guide_id) AS (VALUES `+values+`)
-			SELECT g.source_id,g.guide_id,g.logo FROM wanted w
-			JOIN livetv_active_guide_channels g ON g.source_id=w.source_id AND g.guide_id=w.guide_id`, args...)
+			SELECT w.source_id,g.guide_id,g.logo FROM wanted w
+			JOIN livetv_guide_channels g ON g.source_id=`+guideStorageFor("w.source_id")+` AND g.guide_id=w.guide_id`, args...)
 		if err != nil {
 			return nil
 		}

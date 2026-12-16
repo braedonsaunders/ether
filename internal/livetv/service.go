@@ -1982,7 +1982,7 @@ func (s *Service) programmeAt(ctx context.Context, c Channel, at time.Time) (Pro
 		return ps[0], true, nil
 	}
 	var b []byte
-	err := s.o.DB.QueryRowContext(ctx, `SELECT data FROM livetv_active_programmes WHERE source_id=? AND channel_id=? AND start_ms<=? AND end_ms>? ORDER BY start_ms DESC LIMIT 1`, guideSource(c), c.GuideID, at.UnixMilli(), at.UnixMilli()).Scan(&b)
+	err := s.o.DB.QueryRowContext(ctx, `SELECT data FROM livetv_programmes WHERE source_id=`+guideStorageParam()+` AND channel_id=? AND start_ms<=? AND end_ms>? ORDER BY start_ms DESC LIMIT 1`, guideSource(c), c.GuideID, at.UnixMilli(), at.UnixMilli()).Scan(&b)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Programme{}, false, nil
 	}
@@ -2020,7 +2020,7 @@ func (s *Service) LiveProgrammes(ctx context.Context, c Channel, at time.Time) (
 		return nil, nil
 	}
 	rows, err := s.o.DB.QueryContext(ctx,
-		`SELECT data FROM livetv_active_programmes WHERE source_id=? AND channel_id=? AND end_ms>=? AND start_ms<? ORDER BY start_ms ASC`,
+		`SELECT data FROM livetv_programmes WHERE source_id=`+guideStorageParam()+` AND channel_id=? AND end_ms>=? AND start_ms<? ORDER BY start_ms ASC`,
 		srcID, c.GuideID, at.UnixMilli(), LiveEventStartCeiling(at).UnixMilli())
 	if err != nil {
 		return nil, err
@@ -2099,7 +2099,7 @@ func (s *Service) readProgrammesAt(ctx context.Context, cs []Channel, at time.Ti
 		return nil, err
 	}
 	rows, err := s.o.DB.QueryContext(ctx, `WITH ch(source_id, channel_id) AS (`+guideKeySet(s.o.DB)+`)
-SELECT ch.source_id, ch.channel_id, (SELECT p.data FROM livetv_active_programmes p WHERE p.source_id=ch.source_id AND p.channel_id=ch.channel_id AND p.start_ms<=? AND p.end_ms>? ORDER BY p.start_ms DESC LIMIT 1) FROM ch`, string(payload), at.UnixMilli(), at.UnixMilli())
+SELECT ch.source_id, ch.channel_id, (SELECT p.data FROM livetv_programmes p WHERE p.source_id=`+guideStorageFor("ch.source_id")+` AND p.channel_id=ch.channel_id AND p.start_ms<=? AND p.end_ms>? ORDER BY p.start_ms DESC LIMIT 1) FROM ch`, string(payload), at.UnixMilli(), at.UnixMilli())
 	if err != nil {
 		return nil, err
 	}
@@ -2185,7 +2185,7 @@ func (s *Service) programmes(ctx context.Context, c Channel, from, until time.Ti
 		return []Programme{p}, nil
 	}
 	// end_ms leads so the guide index can skip programmes that have already ended.
-	rows, err := s.o.DB.QueryContext(ctx, `SELECT data FROM livetv_active_programmes WHERE source_id=? AND channel_id=? AND end_ms>? AND start_ms<? ORDER BY start_ms`, guideSource(c), c.GuideID, from.UnixMilli(), ceilMillis(until))
+	rows, err := s.o.DB.QueryContext(ctx, `SELECT data FROM livetv_programmes WHERE source_id=`+guideStorageParam()+` AND channel_id=? AND end_ms>? AND start_ms<? ORDER BY start_ms`, guideSource(c), c.GuideID, from.UnixMilli(), ceilMillis(until))
 	if err != nil {
 		return nil, err
 	}
@@ -2484,9 +2484,10 @@ func (s *Service) programmesForKeys(ctx context.Context, wanted map[guideKey][]C
 		aggregate = "json_group_array(json(data) ORDER BY start_ms)"
 	}
 	scan := func(args []any, pairs string) error {
-		rows, err := s.o.DB.QueryContext(ctx, `SELECT source_id, channel_id, `+aggregate+`
-			FROM livetv_active_programmes WHERE (source_id,channel_id) IN (`+pairs+`)
-			AND end_ms>? AND start_ms<? GROUP BY source_id, channel_id`, args...)
+		rows, err := s.o.DB.QueryContext(ctx, `WITH ch(source_id, channel_id) AS (`+pairs+`)
+			SELECT ch.source_id, ch.channel_id, `+aggregate+`
+			FROM ch CROSS JOIN livetv_programmes p WHERE p.source_id=`+guideStorageFor("ch.source_id")+`
+			AND p.channel_id=ch.channel_id AND end_ms>? AND start_ms<? GROUP BY ch.source_id, ch.channel_id`, args...)
 		if err != nil {
 			return err
 		}
@@ -2531,7 +2532,7 @@ func (s *Service) programmesForKeys(ctx context.Context, wanted map[guideKey][]C
 			args = append(args, k.source, k.guide)
 		}
 		args = append(args, from.UnixMilli(), ceilMillis(until))
-		if err := scan(args, strings.Join(marks, ",")); err != nil {
+		if err := scan(args, "VALUES "+strings.Join(marks, ",")); err != nil {
 			return nil, err
 		}
 	}
@@ -2691,9 +2692,9 @@ func (s *Service) guideNowNext(ctx context.Context, cs []Channel, now, until tim
 	}
 	rows, err := s.o.DB.QueryContext(ctx, `WITH ch(source_id, channel_id) AS (`+guideKeySet(s.o.DB)+`)
 SELECT ch.source_id, ch.channel_id,
- (SELECT p.data FROM livetv_active_programmes p WHERE p.source_id=ch.source_id AND p.channel_id=ch.channel_id
+ (SELECT p.data FROM livetv_programmes p WHERE p.source_id=`+guideStorageFor("ch.source_id")+` AND p.channel_id=ch.channel_id
   AND p.start_ms<=? AND p.end_ms>? ORDER BY p.start_ms DESC LIMIT 1),
- (SELECT p.data FROM livetv_active_programmes p WHERE p.source_id=ch.source_id AND p.channel_id=ch.channel_id
+ (SELECT p.data FROM livetv_programmes p WHERE p.source_id=`+guideStorageFor("ch.source_id")+` AND p.channel_id=ch.channel_id
   AND p.start_ms>? AND p.start_ms<? AND p.end_ms>? ORDER BY p.start_ms LIMIT 1)
 FROM ch`, string(payload), now.UnixMilli(), now.UnixMilli(), now.UnixMilli(), ceilMillis(until), now.UnixMilli())
 	if err != nil {
