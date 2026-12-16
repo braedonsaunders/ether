@@ -123,6 +123,9 @@ type KindCatalog struct {
 	quotaMu sync.RWMutex
 	quotas  map[string]blobcache.Quota
 
+	openJobsMu sync.Mutex
+	openJobs   map[[2]string]time.Time
+
 	liveMu    sync.Mutex
 	liveCalls map[liveSearchKey]*liveSearchCall
 	liveSems  map[string]chan struct{}

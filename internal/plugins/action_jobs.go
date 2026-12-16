@@ -642,6 +642,30 @@ func (m *Manager) QueueViewJob(pluginID string, body json.RawMessage) {
 	}
 }
 
+// PrepareOpenedKind joins or starts the declared library job. The caller owns
+// a background context and uses completion to request a cached pull sync.
+func (m *Manager) PrepareOpenedKind(ctx context.Context, pluginID, name string) bool {
+	if !validViewJobName(name) {
+		return false
+	}
+	body, err := json.Marshal(struct {
+		Job string `json:"job"`
+	}{Job: "/ether/job/" + name})
+	if err != nil {
+		return false
+	}
+	job, err := m.startPluginJob(pluginID, body, nil, "", true)
+	if err != nil || job == nil {
+		return false
+	}
+	select {
+	case <-ctx.Done():
+		return false
+	case <-job.done:
+		return job.snapshot().State == "done"
+	}
+}
+
 func validViewJobName(name string) bool {
 	if len(name) == 0 || len(name) > 64 {
 		return false

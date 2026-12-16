@@ -801,6 +801,10 @@ func (s *Service) LibraryItems(ctx context.Context, viewer *core.Viewer, device 
 			if wantsCataloguePerson(q.Filter) {
 				return core.Page{Items: []core.Title{}, Total: 0, TotalExact: true}, nil
 			}
+			if !isCrossLibraryBrowse(ctx) && q.Filter.Query == "" && q.Filter.Person == 0 &&
+				q.Offset == 0 && q.After == 0 && q.StartAt == 0 && q.AdjacentTo == 0 && !q.CountOnly {
+				s.queueOwnerLibraryOpen(ctx, v, lib)
+			}
 			if lib.Source == core.LibraryCollection && q.MediaBrowserTypes {
 				return s.pluginLibraryItems(ctx, v, lib, s.rootPluginLibraryQuery(ctx, lib, q))
 			}

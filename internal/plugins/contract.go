@@ -1285,6 +1285,7 @@ const (
 type KindSyncDecl struct {
 	Mode    string `json:"mode"`              // pull|push
 	Refresh string `json:"refresh,omitempty"` // at least 15m, pull only
+	OpenJob string `json:"openJob,omitempty"` // owner library opens, pull only
 	Undo    string `json:"undo,omitempty"`    // snapshots|ids, push only
 }
 

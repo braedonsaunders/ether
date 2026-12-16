@@ -50,6 +50,17 @@ type PluginItemView struct {
 // PluginLibraries supplies unified library metadata (builtin, filter, and
 // plugin) and store-backed plugin item operations to Service without coupling
 // package experience to plugins, pluginitems, or libraries.
+func (s *Service) queueOwnerLibraryOpen(ctx context.Context, viewer *core.User, lib core.Library) {
+	if viewer == nil || !viewer.IsOwner || lib.Source != core.LibraryPlugin {
+		return
+	}
+	if opener, ok := s.d.PluginLibraries.(interface {
+		QueueLibraryOpen(context.Context, core.Library)
+	}); ok {
+		opener.QueueLibraryOpen(ctx, lib)
+	}
+}
+
 type PluginLibraries interface {
 	Libraries(ctx context.Context) ([]core.Library, error)
 	Library(ctx context.Context, id core.LibraryID) (core.Library, error)
@@ -2944,6 +2955,9 @@ func (s *Service) pluginLibraryCandidateRowsForTab(ctx context.Context, v *core.
 	}
 	if lib.IsPluginBacked() && s.pluginTitlesHidden(v) {
 		return frontend.PluginShelfRows{}, false, false, nil
+	}
+	if _, preview := ctx.Value(pluginRowsTimeKey{}).(time.Time); !preview {
+		s.queueOwnerLibraryOpen(ctx, v, lib)
 	}
 	const (
 		maxCandidates = 16
