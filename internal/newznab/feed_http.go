@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/config"
+	"github.com/braedonsaunders/ether/internal/safefetch"
 )
 
 type recentHeadKey struct{}
@@ -54,14 +55,15 @@ func (c *Client) conditionalRecent(req *http.Request, id config.Identity) recent
 	return page
 }
 
-func (c *Client) saveRecent(resp *http.Response, page recentPage, body []byte) {
+func (c *Client) saveRecent(req *http.Request, resp *http.Response, page recentPage, body []byte) {
 	if page.generation == "" {
 		return
 	}
 	page.body, page.etag, page.modified = nil, "", ""
 	page.interval = recentInterval(resp.Header.Get("Cache-Control"), body)
 	// Keep at most one modest page. A larger one can still supply its TTL.
-	if len(body) <= 2<<20 && !strings.Contains(strings.ToLower(resp.Header.Get("Cache-Control")), "no-store") {
+	sameOrigin := resp.Request == nil || safefetch.SameOrigin(req.URL.String(), resp.Request.URL.String())
+	if sameOrigin && len(body) <= 2<<20 && !strings.Contains(strings.ToLower(resp.Header.Get("Cache-Control")), "no-store") {
 		page.etag = resp.Header.Get("ETag")
 		page.modified = resp.Header.Get("Last-Modified")
 		if page.etag != "" || page.modified != "" {

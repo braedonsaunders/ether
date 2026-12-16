@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"slices"
@@ -111,9 +112,9 @@ func recentMovieAndTVCategories(cfg config.Indexer) (movies, tv []int) {
 	return movies, tv
 }
 
-// Scheduled feeds reuse the last known capabilities for this endpoint.
-// An expired document can still guide pagination until a real search refreshes it.
-func (c *Client) feedCaps(ctx context.Context) *Caps {
+// Start with cached facts, including older facts for the same endpoint.
+// Only the first active feed needs discovery when no facts are known.
+func (c *Client) feedCaps(ctx context.Context) (*Caps, error) {
 	ep := c.capsEndpoint()
 	c.capsMu.Lock()
 	caps := c.caps
@@ -121,21 +122,32 @@ func (c *Client) feedCaps(ctx context.Context) *Caps {
 		caps = nil
 	}
 	c.capsMu.Unlock()
-	if caps == nil {
-		caps, _ = c.capsFromDB(ctx, ep, true)
+	if caps != nil {
+		return caps, nil
 	}
-	if caps != nil && caps.NewznabPath && c.capsEndpoint() == ep {
-		c.newznabPath.Store(true)
+	if caps, ok := c.capsFromDB(ctx, ep, true); ok {
+		c.capsMu.Lock()
+		if c.capsEndpoint() == ep {
+			if c.capsEP != ep || c.caps == nil {
+				// A title search still applies the normal refresh deadline.
+				c.caps, c.capsAt, c.capsEP = caps, time.Time{}, ep
+			}
+			if caps.NewznabPath {
+				c.newznabPath.Store(true)
+			}
+		}
+		c.capsMu.Unlock()
+		return caps, nil
 	}
-	return caps
+	return c.Caps(ctx)
 }
 
 func (c *Client) recent(ctx context.Context, offset, limit int) ([]core.Release, error) {
 	// Its own record of private copies, stored with the cached feed page.
 	ctx, _ = core.WithPrivateHashes(ctx)
 	cfg := c.Config()
-	caps := c.feedCaps(ctx)
-	if err := ctx.Err(); err != nil {
+	caps, err := c.feedCaps(ctx)
+	if ctx.Err() != nil || errors.Is(err, core.ErrBudgetExhausted) || errors.Is(err, core.ErrIndexerHostBusy) {
 		return nil, err
 	}
 	if offset == 0 {

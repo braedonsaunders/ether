@@ -170,7 +170,7 @@ func (s *Service) syncFeed(parent context.Context, f core.ReleaseFeed, scheduled
 	// A stable feed either advances its active cursor, completes, or records
 	// the reason it cannot continue. A failed boundary check replaces the
 	// stale cursor with a rescan starting from a page we actually covered.
-	headPollDue := scheduled || limit > 1 || c.target == ""
+	headPollDue := scheduled || c.target == ""
 	offset, expected := 0, ""
 	var headPage feedCursor
 	resume := func(after int) {
@@ -183,6 +183,11 @@ func (s *Service) syncFeed(parent context.Context, f core.ReleaseFeed, scheduled
 	}
 	if !headPollDue {
 		resume(0)
+		if offset == 0 && expected == "" {
+			// A missing boundary needs a fresh head. Wait for its next
+			// scheduled turn instead of repeatedly requesting page zero.
+			return nil
+		}
 	}
 	policy := s.policy()
 	for page := 0; page < limit; page++ {
@@ -217,6 +222,9 @@ func (s *Service) syncFeed(parent context.Context, f core.ReleaseFeed, scheduled
 			c.stored = true
 			saved = c
 			matches = nil
+			if !headPollDue {
+				return nil
+			}
 			expected = ""
 			offset = 0
 			if headPage.tail != "" {

@@ -979,7 +979,7 @@ func (c *Client) get(ctx context.Context, client *http.Client, rawURL string, li
 		}
 	}
 	applyHint()
-	c.saveRecent(resp, recent, body)
+	c.saveRecent(req, resp, recent, body)
 	return body, sent, nil
 }
 
