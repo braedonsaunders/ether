@@ -34,13 +34,13 @@ CREATE INDEX livetv_programmes_guide_end ON livetv_programmes(source_id, channel
 // before guide channels were persisted fall back to the distinct programme
 // channel ids (named by id) until their next refresh stores the real list.
 const guideChannelsCTE = `WITH gc(source_id, guide_id, name, logo, names) AS (
-	SELECT source_id, guide_id, name, logo, names FROM livetv_guide_channels
+	SELECT source_id, guide_id, name, logo, names FROM livetv_active_guide_channels
 	UNION ALL
 	SELECT DISTINCT p.source_id, p.channel_id, p.channel_id, '', '[]'` + guideProgrammeChannels + `)
 `
 
-const guideProgrammeChannels = ` FROM livetv_programmes p
-	WHERE NOT EXISTS (SELECT 1 FROM livetv_guide_channels x WHERE x.source_id=p.source_id)`
+const guideProgrammeChannels = ` FROM livetv_active_programmes p
+	WHERE NOT EXISTS (SELECT 1 FROM livetv_active_guide_channels x WHERE x.source_id=p.source_id)`
 
 const (
 	defaultRefreshInterval = 6 * time.Hour
@@ -162,7 +162,7 @@ func (s *Service) GuideChannelLogo(ctx context.Context, c Channel) string {
 	}
 	var logo string
 	_ = s.o.DB.QueryRowContext(ctx,
-		`SELECT logo FROM livetv_guide_channels WHERE source_id=? AND guide_id=?`,
+		`SELECT logo FROM livetv_active_guide_channels WHERE source_id=? AND guide_id=?`,
 		guideSource(c), c.GuideID).Scan(&logo)
 	return logo
 }
@@ -195,7 +195,7 @@ func (s *Service) GuideChannelLogos(ctx context.Context, channels []Channel) map
 		values := strings.TrimSuffix(strings.Repeat("(CAST(? AS TEXT),CAST(? AS TEXT)),", len(part)), ",")
 		rows, err := s.o.DB.QueryContext(ctx, `WITH wanted(source_id,guide_id) AS (VALUES `+values+`)
 			SELECT g.source_id,g.guide_id,g.logo FROM wanted w
-			JOIN livetv_guide_channels g ON g.source_id=w.source_id AND g.guide_id=w.guide_id`, args...)
+			JOIN livetv_active_guide_channels g ON g.source_id=w.source_id AND g.guide_id=w.guide_id`, args...)
 		if err != nil {
 			return nil
 		}
@@ -346,7 +346,7 @@ func (s *Service) fillSourceStats(ctx context.Context, srcs []Source) error {
 		}
 		return rows.Err()
 	}
-	if err := scan(`SELECT source_id, COUNT(*) FROM livetv_guide_channels GROUP BY source_id`, func(r *sql.Rows) error {
+	if err := scan(`SELECT source_id, COUNT(*) FROM livetv_active_guide_channels GROUP BY source_id`, func(r *sql.Rows) error {
 		var id string
 		var n int
 		err := r.Scan(&id, &n)
@@ -355,7 +355,7 @@ func (s *Service) fillSourceStats(ctx context.Context, srcs []Source) error {
 	}); err != nil {
 		return err
 	}
-	if err := scan(`SELECT source_id, channel_id, COUNT(*), MIN(start_ms), MAX(end_ms) FROM livetv_programmes GROUP BY source_id, channel_id`, func(r *sql.Rows) error {
+	if err := scan(`SELECT source_id, channel_id, COUNT(*), MIN(start_ms), MAX(end_ms) FROM livetv_active_programmes GROUP BY source_id, channel_id`, func(r *sql.Rows) error {
 		var id, chID string
 		var cnt int
 		var from, till int64
@@ -463,8 +463,8 @@ func (s *Service) GuideChannels(ctx context.Context, q, source string, limit int
 	}
 	rows, err := s.o.DB.QueryContext(ctx, cte+` SELECT source_id, guide_id, name, logo, ahead, until_ms FROM (
 		SELECT g.source_id, g.guide_id, g.name, g.logo,
-			(SELECT COUNT(*) FROM livetv_programmes p WHERE p.source_id=g.source_id AND p.channel_id=g.guide_id AND p.end_ms>?1) AS ahead,
-			(SELECT MAX(end_ms) FROM livetv_programmes p WHERE p.source_id=g.source_id AND p.channel_id=g.guide_id) AS until_ms,
+			(SELECT COUNT(*) FROM livetv_active_programmes p WHERE p.source_id=g.source_id AND p.channel_id=g.guide_id AND p.end_ms>?1) AS ahead,
+			(SELECT MAX(end_ms) FROM livetv_active_programmes p WHERE p.source_id=g.source_id AND p.channel_id=g.guide_id) AS until_ms,
 			CASE WHEN `+exact+` THEN 1 ELSE 0 END AS exact,
 			`+sortName+` AS sort_name
 		FROM gc g
@@ -499,7 +499,7 @@ type guideStat struct {
 
 // guideStats summarizes every stored guide channel with programmes after from.
 func (s *Service) guideStats(ctx context.Context, from, until time.Time) (map[guideKey]guideStat, error) {
-	rows, err := s.o.DB.QueryContext(ctx, `SELECT source_id, channel_id, SUM(CASE WHEN start_ms<? THEN 1 ELSE 0 END), MAX(end_ms) FROM livetv_programmes WHERE end_ms>? GROUP BY source_id, channel_id`, until.UnixMilli(), from.UnixMilli())
+	rows, err := s.o.DB.QueryContext(ctx, `SELECT source_id, channel_id, SUM(CASE WHEN start_ms<? THEN 1 ELSE 0 END), MAX(end_ms) FROM livetv_active_programmes WHERE end_ms>? GROUP BY source_id, channel_id`, until.UnixMilli(), from.UnixMilli())
 	if err != nil {
 		return nil, err
 	}
@@ -1282,7 +1282,7 @@ func (s *Service) planRefreshWith(ctx context.Context, srcs []Source, progEnds m
 				recordEnd(k, end)
 			}
 		} else {
-			rows, err := s.o.DB.QueryContext(ctx, `SELECT source_id, channel_id, MAX(end_ms) FROM livetv_programmes GROUP BY source_id, channel_id`)
+			rows, err := s.o.DB.QueryContext(ctx, `SELECT source_id, channel_id, MAX(end_ms) FROM livetv_active_programmes GROUP BY source_id, channel_id`)
 			if err != nil {
 				return err
 			}

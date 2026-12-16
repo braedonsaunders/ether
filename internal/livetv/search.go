@@ -457,10 +457,10 @@ func (h liveTVHost) SearchLiveTV(ctx context.Context, viewer *core.Viewer, query
 	// programme scans the whole channel table (25 s for "office" on a large
 	// lineup).
 	cq := `SELECT id FROM livetv_search_channels WHERE livetv_search_channels MATCH ? ORDER BY rank LIMIT 400`
-	pq := `SELECT c.id,p.data FROM livetv_search_programmes f JOIN livetv_programmes p ON p.source_id=f.source AND p.channel_id=f.channel AND p.start_ms=f.start JOIN livetv_channels c ON coalesce(nullif(json_extract(c.data,'$.guideSourceId'),''),json_extract(c.data,'$.sourceId'))=+p.source_id AND json_extract(c.data,'$.guideId')=+p.channel_id WHERE livetv_search_programmes MATCH ? AND p.end_ms>? AND p.start_ms<? ORDER BY p.start_ms,c.id,p.source_id,p.channel_id LIMIT 400`
+	pq := `SELECT c.id,p.data FROM livetv_search_programmes f JOIN livetv_active_programmes p ON p.storage_id=f.source AND p.channel_id=f.channel AND p.start_ms=f.start JOIN livetv_channels c ON coalesce(nullif(json_extract(c.data,'$.guideSourceId'),''),json_extract(c.data,'$.sourceId'))=+p.source_id AND json_extract(c.data,'$.guideId')=+p.channel_id WHERE livetv_search_programmes MATCH ? AND p.end_ms>? AND p.start_ms<? ORDER BY p.start_ms,c.id,p.source_id,p.channel_id LIMIT 400`
 	if pg {
 		cq = `SELECT id FROM livetv_channels WHERE to_tsvector('simple', livetv_channel_search_text(data::jsonb->>'name', data::jsonb->>'number', data::jsonb->>'guideId')) @@ to_tsquery('simple',?) ORDER BY id LIMIT 400`
-		pq = `SELECT c.id,p.data FROM livetv_programmes p JOIN livetv_channels c ON coalesce(nullif(c.data::jsonb->>'guideSourceId',''),c.data::jsonb->>'sourceId')=p.source_id AND c.data::jsonb->>'guideId'=p.channel_id WHERE to_tsvector('simple', ` + pgProgrammeSearchText + `) @@ to_tsquery('simple',?) AND p.end_ms>? AND p.start_ms<? ORDER BY p.start_ms,c.id,p.source_id,p.channel_id LIMIT 400`
+		pq = `SELECT c.id,p.data FROM livetv_active_programmes p JOIN livetv_channels c ON coalesce(nullif(c.data::jsonb->>'guideSourceId',''),c.data::jsonb->>'sourceId')=p.source_id AND c.data::jsonb->>'guideId'=p.channel_id WHERE to_tsvector('simple', ` + pgProgrammeSearchText + `) @@ to_tsquery('simple',?) AND p.end_ms>? AND p.start_ms<? ORDER BY p.start_ms,c.id,p.source_id,p.channel_id LIMIT 400`
 	}
 	channelCandIDs := []string{}
 	seenCand := map[string]bool{}

@@ -112,7 +112,7 @@ func (s *Service) matchImportedProgrammes(ctx context.Context, channels map[guid
 	if err != nil {
 		return err
 	}
-	rows, err := s.o.DB.QueryContext(ctx, `SELECT source_id, channel_id, start_ms FROM livetv_programmes
+	rows, err := s.o.DB.QueryContext(ctx, `SELECT source_id, channel_id, start_ms FROM livetv_active_programmes
 		WHERE (source_id, channel_id) IN (`+guideKeySet(s.o.DB)+`) AND end_ms>? AND start_ms<?`,
 		string(keySet), from.UnixMilli(), until.UnixMilli())
 	if err != nil {
@@ -148,7 +148,7 @@ func (s *Service) matchImportedProgrammes(ctx context.Context, channels map[guid
 	for _, m := range found {
 		var p Programme
 		var raw []byte
-		err := s.o.DB.QueryRowContext(ctx, `SELECT data FROM livetv_programmes
+		err := s.o.DB.QueryRowContext(ctx, `SELECT data FROM livetv_active_programmes
 			WHERE source_id=? AND channel_id=? AND start_ms=? AND end_ms>?`,
 			m.key.source, m.key.guide, m.start, from.UnixMilli()).Scan(&raw)
 		if errors.Is(err, sql.ErrNoRows) {

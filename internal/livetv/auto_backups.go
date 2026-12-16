@@ -360,7 +360,7 @@ func loadAutoBackupSchedules(ctx context.Context, q queryer, keys []guideKey, fr
 		}
 		args = append(args, fromMS, untilMS)
 		rows, err := q.QueryContext(ctx,
-			`SELECT source_id, channel_id, start_ms, data FROM livetv_programmes WHERE (source_id,channel_id) IN (`+strings.Join(marks, ",")+`) AND end_ms>? AND start_ms<? ORDER BY source_id, channel_id, start_ms`,
+			`SELECT source_id, channel_id, start_ms, data FROM livetv_active_programmes WHERE (source_id,channel_id) IN (`+strings.Join(marks, ",")+`) AND end_ms>? AND start_ms<? ORDER BY source_id, channel_id, start_ms`,
 			args...,
 		)
 		if err != nil {

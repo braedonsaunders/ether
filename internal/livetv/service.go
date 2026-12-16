@@ -1982,7 +1982,7 @@ func (s *Service) programmeAt(ctx context.Context, c Channel, at time.Time) (Pro
 		return ps[0], true, nil
 	}
 	var b []byte
-	err := s.o.DB.QueryRowContext(ctx, `SELECT data FROM livetv_programmes WHERE source_id=? AND channel_id=? AND start_ms<=? AND end_ms>? ORDER BY start_ms DESC LIMIT 1`, guideSource(c), c.GuideID, at.UnixMilli(), at.UnixMilli()).Scan(&b)
+	err := s.o.DB.QueryRowContext(ctx, `SELECT data FROM livetv_active_programmes WHERE source_id=? AND channel_id=? AND start_ms<=? AND end_ms>? ORDER BY start_ms DESC LIMIT 1`, guideSource(c), c.GuideID, at.UnixMilli(), at.UnixMilli()).Scan(&b)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Programme{}, false, nil
 	}
@@ -2020,7 +2020,7 @@ func (s *Service) LiveProgrammes(ctx context.Context, c Channel, at time.Time) (
 		return nil, nil
 	}
 	rows, err := s.o.DB.QueryContext(ctx,
-		`SELECT data FROM livetv_programmes WHERE source_id=? AND channel_id=? AND end_ms>=? AND start_ms<? ORDER BY start_ms ASC`,
+		`SELECT data FROM livetv_active_programmes WHERE source_id=? AND channel_id=? AND end_ms>=? AND start_ms<? ORDER BY start_ms ASC`,
 		srcID, c.GuideID, at.UnixMilli(), LiveEventStartCeiling(at).UnixMilli())
 	if err != nil {
 		return nil, err
@@ -2099,7 +2099,7 @@ func (s *Service) readProgrammesAt(ctx context.Context, cs []Channel, at time.Ti
 		return nil, err
 	}
 	rows, err := s.o.DB.QueryContext(ctx, `WITH ch(source_id, channel_id) AS (`+guideKeySet(s.o.DB)+`)
-SELECT ch.source_id, ch.channel_id, (SELECT p.data FROM livetv_programmes p WHERE p.source_id=ch.source_id AND p.channel_id=ch.channel_id AND p.start_ms<=? AND p.end_ms>? ORDER BY p.start_ms DESC LIMIT 1) FROM ch`, string(payload), at.UnixMilli(), at.UnixMilli())
+SELECT ch.source_id, ch.channel_id, (SELECT p.data FROM livetv_active_programmes p WHERE p.source_id=ch.source_id AND p.channel_id=ch.channel_id AND p.start_ms<=? AND p.end_ms>? ORDER BY p.start_ms DESC LIMIT 1) FROM ch`, string(payload), at.UnixMilli(), at.UnixMilli())
 	if err != nil {
 		return nil, err
 	}
@@ -2185,7 +2185,7 @@ func (s *Service) programmes(ctx context.Context, c Channel, from, until time.Ti
 		return []Programme{p}, nil
 	}
 	// end_ms leads so the guide index can skip programmes that have already ended.
-	rows, err := s.o.DB.QueryContext(ctx, `SELECT data FROM livetv_programmes WHERE source_id=? AND channel_id=? AND end_ms>? AND start_ms<? ORDER BY start_ms`, guideSource(c), c.GuideID, from.UnixMilli(), ceilMillis(until))
+	rows, err := s.o.DB.QueryContext(ctx, `SELECT data FROM livetv_active_programmes WHERE source_id=? AND channel_id=? AND end_ms>? AND start_ms<? ORDER BY start_ms`, guideSource(c), c.GuideID, from.UnixMilli(), ceilMillis(until))
 	if err != nil {
 		return nil, err
 	}
@@ -2485,7 +2485,7 @@ func (s *Service) programmesForKeys(ctx context.Context, wanted map[guideKey][]C
 	}
 	scan := func(args []any, pairs string) error {
 		rows, err := s.o.DB.QueryContext(ctx, `SELECT source_id, channel_id, `+aggregate+`
-			FROM livetv_programmes WHERE (source_id,channel_id) IN (`+pairs+`)
+			FROM livetv_active_programmes WHERE (source_id,channel_id) IN (`+pairs+`)
 			AND end_ms>? AND start_ms<? GROUP BY source_id, channel_id`, args...)
 		if err != nil {
 			return err
@@ -2691,9 +2691,9 @@ func (s *Service) guideNowNext(ctx context.Context, cs []Channel, now, until tim
 	}
 	rows, err := s.o.DB.QueryContext(ctx, `WITH ch(source_id, channel_id) AS (`+guideKeySet(s.o.DB)+`)
 SELECT ch.source_id, ch.channel_id,
- (SELECT p.data FROM livetv_programmes p WHERE p.source_id=ch.source_id AND p.channel_id=ch.channel_id
+ (SELECT p.data FROM livetv_active_programmes p WHERE p.source_id=ch.source_id AND p.channel_id=ch.channel_id
   AND p.start_ms<=? AND p.end_ms>? ORDER BY p.start_ms DESC LIMIT 1),
- (SELECT p.data FROM livetv_programmes p WHERE p.source_id=ch.source_id AND p.channel_id=ch.channel_id
+ (SELECT p.data FROM livetv_active_programmes p WHERE p.source_id=ch.source_id AND p.channel_id=ch.channel_id
   AND p.start_ms>? AND p.start_ms<? AND p.end_ms>? ORDER BY p.start_ms LIMIT 1)
 FROM ch`, string(payload), now.UnixMilli(), now.UnixMilli(), now.UnixMilli(), ceilMillis(until), now.UnixMilli())
 	if err != nil {
@@ -2966,18 +2966,65 @@ func (s *Service) importSource(ctx context.Context, src Source) (Source, error) 
 		progress.setProgrammes(len(g.Programmes))
 		progress.setPhase("saving")
 	}
-	// Everything the import compares against is read, decoded and encoded
-	// before it takes the writer; the transaction then checks one epoch
-	// row and writes what changed. Stored channels include virtual ones,
-	// whose programming is megabytes of JSON, so decoding them inside the
-	// transaction held every other writer for seconds.
+	progPlan, err := planProgrammes(g.Programmes)
+	if err != nil {
+		return src, err
+	}
+	for {
+		result, err := s.saveSourceImport(ctx, src, fetched, progPlan, progress)
+		if !errors.Is(err, errImportLineupChanged) {
+			return result, err
+		}
+		if err := ctx.Err(); err != nil {
+			return src, err
+		}
+	}
+}
+
+var errImportLineupChanged = errors.New("Live TV lineup changed during source import")
+
+func (s *Service) saveSourceImport(ctx context.Context, src Source, fetched Fetched, progPlan programmePlan, progress *progressTracker) (Source, error) {
+	cs, g := slices.Clone(fetched.Channels), fetched.Guide
 	pre, err := readImportSnapshot(ctx, s.o.DB, src.ID)
 	if err != nil {
 		return src, err
 	}
-	progPlan, err := planProgrammes(g.Programmes)
-	if err != nil {
-		return src, err
+	dialect := store.DialectOf(s.o.DB)
+	batch := 1000
+	var savedChannels, savedProgrammes func(int)
+	if progress != nil {
+		savedChannels, savedProgrammes = progress.setSavedChannels, progress.setSavedProgrammes
+	}
+	var (
+		gen          guideGeneration
+		old, stored  []Channel
+		oldByID      map[string]Channel
+		reservations []numberReservation
+	)
+	src.UpdatedAt = s.o.Now()
+	if dialect == store.SQLite {
+		batch = 150
+		old = pre.list
+		oldByID = importChannelsByID(src.ID, old)
+		if !fetched.cachedLineup {
+			reservations, err = planImportedNumbers(ctx, s.o.DB, src.ID, cs, oldByID, old, src.UpdatedAt, strings.HasPrefix(src.Kind, "plugin:"))
+			if err != nil {
+				return src, err
+			}
+		}
+		stored, err = s.prepareImportedChannels(src, fetched, cs, oldByID)
+		if err != nil {
+			return src, err
+		}
+		defer func() {
+			if err := s.cleanGuideGenerations(ctx, src.ID); err != nil && ctx.Err() == nil {
+				s.logger().Warn("could not clean up Live TV guide rows", "source", src.ID, "error", err)
+			}
+		}()
+		gen, err = s.prepareGuideGeneration(ctx, src, progPlan, g, importArchiveWindows(src.ID, src.UpdatedAt, old, stored), savedProgrammes)
+		if err != nil {
+			return src, err
+		}
 	}
 	// Keep legacy read-modify-write owner-group edits serialized with auto-add.
 	unlockGroups := func() {}
@@ -2999,8 +3046,24 @@ func (s *Service) importSource(ctx context.Context, src Source) (Source, error) 
 	if err := s.lockSourceEdits(ctx, tx, []string{src.ID}); err != nil {
 		return src, err
 	}
-	if err := s.writeLoginStreams(ctx, tx, src); err != nil {
-		return src, err
+	if dialect == store.SQLite {
+		var revision int64
+		if err := tx.QueryRowContext(ctx, `SELECT generation FROM livetv_channel_epoch WHERE id=1`).Scan(&revision); err != nil {
+			return src, err
+		}
+		if revision != pre.gen {
+			return src, errImportLineupChanged
+		}
+	}
+	var guideStorage string
+	if dialect != store.SQLite {
+		guideStorage, err = currentGuideStorage(ctx, tx, src.ID)
+		if err != nil {
+			return src, err
+		}
+		if err := s.writeLoginStreams(ctx, tx, src, guideStorage); err != nil {
+			return src, err
+		}
 	}
 	vodTurnedOn, vodStateChanged, err := s.invalidateVODConnection(ctx, tx, src)
 	if err != nil {
@@ -3010,122 +3073,35 @@ func (s *Service) importSource(ctx context.Context, src Source) (Source, error) 
 	// another node wait, so the owner's channel edits read inside this
 	// transaction cannot be lost. The source row itself is written only when
 	// it changed.
-	src.UpdatedAt = s.o.Now()
 	sourceWritten, err := s.writeImportedSource(ctx, tx, &src)
 	if err != nil {
 		return src, err
 	}
-	old, fresh, err := pre.current(ctx, tx)
-	if err != nil {
-		return src, err
-	}
-	oldByID := map[string]Channel{}
-	for _, c := range old {
-		if c.SourceID == src.ID {
-			oldByID[c.ID] = c
+	fresh := dialect == store.SQLite
+	if fresh {
+		if !fetched.cachedLineup && len(cs) > 0 {
+			if err := saveImportedNumbers(ctx, tx, src.UpdatedAt, reservations); err != nil {
+				return src, err
+			}
 		}
-	}
-	if !fetched.cachedLineup {
-		if err := assignImportedNumbers(ctx, tx, src.ID, cs, oldByID, old, s.o.Now(), strings.HasPrefix(src.Kind, "plugin:")); err != nil {
+	} else {
+		old, fresh, err = pre.current(ctx, tx)
+		if err != nil {
+			return src, err
+		}
+		oldByID = importChannelsByID(src.ID, old)
+		if !fetched.cachedLineup {
+			if err := assignImportedNumbers(ctx, tx, src.ID, cs, oldByID, old, src.UpdatedAt, strings.HasPrefix(src.Kind, "plugin:")); err != nil {
+				return src, err
+			}
+		}
+		stored, err = s.prepareImportedChannels(src, fetched, cs, oldByID)
+		if err != nil {
 			return src, err
 		}
 	}
-	// Write in batches: one statement per row also fires the database's
-	// per-statement viewer-policy trigger once per row, which made a large
-	// import take many minutes. SQLite's default variable limit is 999.
-	dialect := store.DialectOf(s.o.DB)
-	batch := 1000
-	if dialect == store.SQLite {
-		batch = 150
-	}
-	// Only rows that differ from what is stored are written (guide_import.go):
-	// an unchanged refresh writes nothing and leaves the viewer-policy epoch
-	// alone.
-	stored := make([]Channel, 0, len(cs))
 	ids := make([]string, 0, len(cs))
 	encoded := make([][]byte, 0, len(cs))
-	{
-		for _, c := range cs {
-			if !fetched.cachedLineup {
-				c.GuideID = g.canonicalIDs.canonical(c.GuideID)
-				c.ProviderGuideID = c.GuideID
-				if err := s.sealArchive(&c, oldByID[c.ID]); err != nil {
-					return src, err
-				}
-			}
-			if previous, ok := oldByID[c.ID]; ok {
-				if fetched.cachedLineup {
-					c.Number, c.ProviderNumber = previous.Number, previous.ProviderNumber
-					c.NumberOrigin, c.OwnerNumber = previous.NumberOrigin, previous.OwnerNumber
-					c.Group, c.CustomGroup = previous.Group, previous.CustomGroup
-					c.PlaylistIdentity = previous.PlaylistIdentity
-				}
-				c.Enabled = previous.Enabled
-				c.HiddenApps = previous.HiddenApps
-				c.ShownApps = previous.ShownApps
-				c.Favorite = previous.Favorite
-				c.Private = previous.Private
-				c.PINLocked = previous.PINLocked
-				c.PINLockedTitles = previous.PINLockedTitles
-				c.Rating = previous.Rating
-				if guidePinned(previous) {
-					c.GuideID = previous.GuideID
-					c.GuideSourceID = previous.GuideSourceID
-					if guideSource(c) == src.ID {
-						c.GuideID = g.canonicalIDs.canonical(c.GuideID)
-					}
-				}
-				c.Transcode = previous.Transcode
-				c.Stability = previous.Stability
-				c.PlaybackMode = previous.PlaybackMode
-				c.Screens = previous.Screens
-				c.Look = previous.Look
-				c.DVRMinutes = previous.DVRMinutes
-				c.InputMerge = previous.InputMerge
-				c.SuppressedAutoBackups = slices.Clone(previous.SuppressedAutoBackups)
-				c.OwnerStreamSources = previous.OwnerStreamSources
-				if fetched.cachedLineup {
-					// A fallback fetch contains no new provider inputs. Use the
-					// latest stored inputs, including edits made during the fetch.
-					c.StreamSources, c.StreamURL = previous.StreamSources, previous.StreamURL
-				} else if fetched.AddonInputs {
-					c.StreamSources = mergeAddonStreams(c.StreamSources, previous.StreamSources)
-				} else {
-					c.StreamSources = mergeImportedStreams(c, previous)
-				}
-				if hasInputMergeRules(c) {
-					// Validate the refreshed native inputs before rebuilding
-					// the bounded projection. The old attachments can now
-					// duplicate a refreshed URL or compete for its slot.
-					native := c
-					native.StreamSources = channelOwnBaseStreams(c)
-					native.Enabled = false
-					if len(native.StreamSources) > 0 {
-						if err := normalizeStreamSources(&native); err != nil {
-							return src, err
-						}
-					}
-				} else if len(c.StreamSources) > 0 {
-					if err := normalizeStreamSources(&c); err != nil {
-						return src, err
-					}
-				}
-			}
-			if guide, ok := g.Channels[c.GuideID]; ok && c.Logo == "" {
-				c.Logo = guide.Logo
-			}
-			c.Logo = strings.TrimSpace(c.Logo)
-			if !fetched.cachedLineup {
-				c.ProviderLogo = c.Logo
-			}
-			if previous, ok := oldByID[c.ID]; ok && previous.CustomLogo {
-				c.Logo = previous.Logo
-				c.CustomLogo = true
-				c.LogoMatched = false
-			}
-			stored = append(stored, c)
-		}
-	}
 	crossChanged, crossInvalidated, crossWritten, err := s.reconcileImportedMerges(ctx, tx, src, stored, old)
 	if err != nil {
 		return src, err
@@ -3137,10 +3113,6 @@ func (s *Service) importSource(ctx context.Context, src Source) (Source, error) 
 		}
 		ids, encoded = append(ids, c.ID), append(encoded, b)
 	}
-	var savedChannels, savedProgrammes func(int)
-	if progress != nil {
-		savedChannels, savedProgrammes = progress.setSavedChannels, progress.setSavedProgrammes
-	}
 	var storedRows map[string][]byte
 	if fresh {
 		storedRows = pre.sourceRows(src.ID)
@@ -3149,19 +3121,25 @@ func (s *Service) importSource(ctx context.Context, src Source) (Source, error) 
 	if err != nil {
 		return src, err
 	}
-	archiveSince := importArchiveWindows(src.ID, src.UpdatedAt, old, stored)
-	pw, err := writeProgrammes(ctx, tx, batch, src.ID, progPlan, src.UpdatedAt, archiveSince, savedProgrammes)
-	if err != nil {
-		return src, err
+	pw, gw := gen.writes, gen.writes
+	if dialect == store.SQLite {
+		if err := gen.publish(ctx, tx); err != nil {
+			return src, err
+		}
+	} else {
+		pw, err = writeProgrammes(ctx, tx, batch, guideStorage, progPlan, src.UpdatedAt, importArchiveWindows(src.ID, src.UpdatedAt, old, stored), savedProgrammes)
+		if err != nil {
+			return src, err
+		}
+		gw, err = writeGuideChannels(ctx, tx, guideStorage, g)
+		if err != nil {
+			return src, err
+		}
+		if _, err := pruneCatchUpWatch(ctx, tx, src.ID, src.UpdatedAt); err != nil {
+			return src, err
+		}
 	}
 	writes.ProgrammesWritten, writes.ProgrammesDeleted, writes.ProgrammesKept = pw.ProgrammesWritten, pw.ProgrammesDeleted, pw.ProgrammesKept
-	if _, err := pruneCatchUpWatch(ctx, tx, src.ID, src.UpdatedAt); err != nil {
-		return src, err
-	}
-	gw, err := writeGuideChannels(ctx, tx, src.ID, g)
-	if err != nil {
-		return src, err
-	}
 	writes.GuideChannelsWritten, writes.GuideChannelsDeleted = gw.GuideChannelsWritten, gw.GuideChannelsDeleted
 	// Duplicate backups match against the IPTV channels as just written:
 	// on SQLite, when the snapshot held, that is the snapshot with this
@@ -3193,7 +3171,7 @@ func (s *Service) importSource(ctx context.Context, src Source) (Source, error) 
 		progress.setSavedChannels(len(stored))
 		progress.setSavedProgrammes(len(g.Programmes))
 	}
-	changed := sourceWritten || writes.changed() || crossChanged || autoChanged
+	changed := sourceWritten || writes.changed() || crossChanged || autoChanged || gen.loginChanged
 	if changed {
 		// Guide-only sources change coverage without touching any channel
 		// rows. Publish that change transactionally to every cluster node's
@@ -3260,6 +3238,102 @@ func (s *Service) importSource(ctx context.Context, src Source) (Source, error) 
 		s.notifySourcesChanged()
 	}
 	return src, err
+}
+
+func importChannelsByID(source string, channels []Channel) map[string]Channel {
+	out := make(map[string]Channel)
+	for _, c := range channels {
+		if c.SourceID == source {
+			out[c.ID] = c
+		}
+	}
+	return out
+}
+
+func (s *Service) prepareImportedChannels(src Source, fetched Fetched, cs []Channel, oldByID map[string]Channel) ([]Channel, error) {
+	g := fetched.Guide
+	stored := make([]Channel, 0, len(cs))
+	for _, c := range cs {
+		if !fetched.cachedLineup {
+			c.GuideID = g.canonicalIDs.canonical(c.GuideID)
+			c.ProviderGuideID = c.GuideID
+			if err := s.sealArchive(&c, oldByID[c.ID]); err != nil {
+				return nil, err
+			}
+		}
+		if previous, ok := oldByID[c.ID]; ok {
+			if fetched.cachedLineup {
+				c.Number, c.ProviderNumber = previous.Number, previous.ProviderNumber
+				c.NumberOrigin, c.OwnerNumber = previous.NumberOrigin, previous.OwnerNumber
+				c.Group, c.CustomGroup = previous.Group, previous.CustomGroup
+				c.PlaylistIdentity = previous.PlaylistIdentity
+			}
+			c.Enabled = previous.Enabled
+			c.HiddenApps = previous.HiddenApps
+			c.ShownApps = previous.ShownApps
+			c.Favorite = previous.Favorite
+			c.Private = previous.Private
+			c.PINLocked = previous.PINLocked
+			c.PINLockedTitles = previous.PINLockedTitles
+			c.Rating = previous.Rating
+			if guidePinned(previous) {
+				c.GuideID = previous.GuideID
+				c.GuideSourceID = previous.GuideSourceID
+				if guideSource(c) == src.ID {
+					c.GuideID = g.canonicalIDs.canonical(c.GuideID)
+				}
+			}
+			c.Transcode = previous.Transcode
+			c.Stability = previous.Stability
+			c.PlaybackMode = previous.PlaybackMode
+			c.Screens = previous.Screens
+			c.Look = previous.Look
+			c.DVRMinutes = previous.DVRMinutes
+			c.InputMerge = previous.InputMerge
+			c.SuppressedAutoBackups = slices.Clone(previous.SuppressedAutoBackups)
+			c.OwnerStreamSources = previous.OwnerStreamSources
+			if fetched.cachedLineup {
+				// A fallback fetch contains no new provider inputs. Use the
+				// latest stored inputs, including edits made during the fetch.
+				c.StreamSources, c.StreamURL = previous.StreamSources, previous.StreamURL
+			} else if fetched.AddonInputs {
+				c.StreamSources = mergeAddonStreams(c.StreamSources, previous.StreamSources)
+			} else {
+				c.StreamSources = mergeImportedStreams(c, previous)
+			}
+			if hasInputMergeRules(c) {
+				// Validate the refreshed native inputs before rebuilding
+				// the bounded projection. The old attachments can now
+				// duplicate a refreshed URL or compete for its slot.
+				native := c
+				native.StreamSources = channelOwnBaseStreams(c)
+				native.Enabled = false
+				if len(native.StreamSources) > 0 {
+					if err := normalizeStreamSources(&native); err != nil {
+						return nil, err
+					}
+				}
+			} else if len(c.StreamSources) > 0 {
+				if err := normalizeStreamSources(&c); err != nil {
+					return nil, err
+				}
+			}
+		}
+		if guide, ok := g.Channels[c.GuideID]; ok && c.Logo == "" {
+			c.Logo = guide.Logo
+		}
+		c.Logo = strings.TrimSpace(c.Logo)
+		if !fetched.cachedLineup {
+			c.ProviderLogo = c.Logo
+		}
+		if previous, ok := oldByID[c.ID]; ok && previous.CustomLogo {
+			c.Logo = previous.Logo
+			c.CustomLogo = true
+			c.LogoMatched = false
+		}
+		stored = append(stored, c)
+	}
+	return stored, nil
 }
 
 func importArchiveWindows(sourceID string, now time.Time, old, stored []Channel) map[string]int64 {

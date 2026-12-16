@@ -864,7 +864,7 @@ func (s *Service) scanWatchTimeSliceJoined(
 	query := `SELECT c.id, p.data
 FROM (
 	SELECT source_id, channel_id, data
-	FROM livetv_programmes
+	FROM livetv_active_programmes
 	WHERE start_ms>=? AND start_ms<? AND end_ms>?
 	ORDER BY start_ms ` + order + `
 	LIMIT ?
@@ -876,7 +876,7 @@ JOIN livetv_channels c
 		query = `SELECT c.id, p.data
 FROM (
 	SELECT source_id, channel_id, data
-	FROM livetv_programmes
+	FROM livetv_active_programmes
 	WHERE start_ms>=? AND start_ms<? AND end_ms>?
 	ORDER BY start_ms ` + order + `
 	LIMIT ?
@@ -1101,7 +1101,7 @@ func (s *Service) searchWatchProgrammesHeadToHead(ctx context.Context, pg bool, 
 	var expr, query string
 	if pg {
 		expr = "(" + strings.Join(a, " | ") + ") & (" + strings.Join(b, " | ") + ")"
-		query = `SELECT c.id, p.data FROM livetv_programmes p JOIN livetv_channels c ON coalesce(nullif(c.data::jsonb->>'guideSourceId',''),c.data::jsonb->>'sourceId')=p.source_id AND (c.data::jsonb->>'guideId')=p.channel_id WHERE to_tsvector('simple', ` + pgProgrammeSearchText + `) @@ to_tsquery('simple',?) AND p.end_ms>? AND p.start_ms<? ORDER BY p.start_ms, c.id LIMIT ?`
+		query = `SELECT c.id, p.data FROM livetv_active_programmes p JOIN livetv_channels c ON coalesce(nullif(c.data::jsonb->>'guideSourceId',''),c.data::jsonb->>'sourceId')=p.source_id AND (c.data::jsonb->>'guideId')=p.channel_id WHERE to_tsvector('simple', ` + pgProgrammeSearchText + `) @@ to_tsquery('simple',?) AND p.end_ms>? AND p.start_ms<? ORDER BY p.start_ms, c.id LIMIT ?`
 	} else {
 		qa := make([]string, len(a))
 		for i, w := range a {
@@ -1112,7 +1112,7 @@ func (s *Service) searchWatchProgrammesHeadToHead(ctx context.Context, pg bool, 
 			qb[i] = `"` + w + `"`
 		}
 		expr = "(" + strings.Join(qa, " OR ") + ") AND (" + strings.Join(qb, " OR ") + ")"
-		query = `SELECT c.id, p.data FROM livetv_search_programmes f JOIN livetv_programmes p ON p.source_id=f.source AND p.channel_id=f.channel AND p.start_ms=f.start JOIN livetv_channels c ON coalesce(nullif(json_extract(c.data,'$.guideSourceId'),''),json_extract(c.data,'$.sourceId'))=+p.source_id AND json_extract(c.data,'$.guideId')=+p.channel_id WHERE livetv_search_programmes MATCH ? AND p.end_ms>? AND p.start_ms<? ORDER BY p.start_ms, c.id LIMIT ?`
+		query = `SELECT c.id, p.data FROM livetv_search_programmes f JOIN livetv_active_programmes p ON p.storage_id=f.source AND p.channel_id=f.channel AND p.start_ms=f.start JOIN livetv_channels c ON coalesce(nullif(json_extract(c.data,'$.guideSourceId'),''),json_extract(c.data,'$.sourceId'))=+p.source_id AND json_extract(c.data,'$.guideId')=+p.channel_id WHERE livetv_search_programmes MATCH ? AND p.end_ms>? AND p.start_ms<? ORDER BY p.start_ms, c.id LIMIT ?`
 	}
 	rows, err := s.o.DB.QueryContext(ctx, query, expr, fromMS, untilMS, limit)
 	if err != nil {
@@ -1138,14 +1138,14 @@ func (s *Service) searchWatchProgrammesByPhrase(ctx context.Context, pg bool, ph
 	var expr, query string
 	if pg {
 		expr = strings.Join(words, " & ")
-		query = `SELECT c.id, p.data FROM livetv_programmes p JOIN livetv_channels c ON coalesce(nullif(c.data::jsonb->>'guideSourceId',''),c.data::jsonb->>'sourceId')=p.source_id AND (c.data::jsonb->>'guideId')=p.channel_id WHERE to_tsvector('simple', ` + pgProgrammeSearchText + `) @@ to_tsquery('simple',?) AND p.end_ms>? AND p.start_ms<? ORDER BY p.start_ms, c.id LIMIT ?`
+		query = `SELECT c.id, p.data FROM livetv_active_programmes p JOIN livetv_channels c ON coalesce(nullif(c.data::jsonb->>'guideSourceId',''),c.data::jsonb->>'sourceId')=p.source_id AND (c.data::jsonb->>'guideId')=p.channel_id WHERE to_tsvector('simple', ` + pgProgrammeSearchText + `) @@ to_tsquery('simple',?) AND p.end_ms>? AND p.start_ms<? ORDER BY p.start_ms, c.id LIMIT ?`
 	} else {
 		q := make([]string, len(words))
 		for i, w := range words {
 			q[i] = `"` + w + `"`
 		}
 		expr = strings.Join(q, " AND ")
-		query = `SELECT c.id, p.data FROM livetv_search_programmes f JOIN livetv_programmes p ON p.source_id=f.source AND p.channel_id=f.channel AND p.start_ms=f.start JOIN livetv_channels c ON coalesce(nullif(json_extract(c.data,'$.guideSourceId'),''),json_extract(c.data,'$.sourceId'))=+p.source_id AND json_extract(c.data,'$.guideId')=+p.channel_id WHERE livetv_search_programmes MATCH ? AND p.end_ms>? AND p.start_ms<? ORDER BY p.start_ms, c.id LIMIT ?`
+		query = `SELECT c.id, p.data FROM livetv_search_programmes f JOIN livetv_active_programmes p ON p.storage_id=f.source AND p.channel_id=f.channel AND p.start_ms=f.start JOIN livetv_channels c ON coalesce(nullif(json_extract(c.data,'$.guideSourceId'),''),json_extract(c.data,'$.sourceId'))=+p.source_id AND json_extract(c.data,'$.guideId')=+p.channel_id WHERE livetv_search_programmes MATCH ? AND p.end_ms>? AND p.start_ms<? ORDER BY p.start_ms, c.id LIMIT ?`
 	}
 	rows, err := s.o.DB.QueryContext(ctx, query, expr, fromMS, untilMS, limit)
 	if err != nil {

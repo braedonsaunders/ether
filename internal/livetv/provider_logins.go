@@ -190,8 +190,8 @@ func matchLoginLineup(primary, extra []Channel) (map[string]string, error) {
 	return out, nil
 }
 
-func (s *Service) writeLoginStreams(ctx context.Context, tx *sql.Tx, src Source) error {
-	if _, err := tx.ExecContext(ctx, `DELETE FROM livetv_login_streams WHERE source_id=?`, src.ID); err != nil {
+func (s *Service) writeLoginStreams(ctx context.Context, tx *sql.Tx, src Source, storage string) error {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM livetv_login_streams WHERE source_id=?`, storage); err != nil {
 		return err
 	}
 	for id, streams := range src.loginStreams {
@@ -200,7 +200,7 @@ func (s *Service) writeLoginStreams(ctx context.Context, tx *sql.Tx, src Source)
 			if err != nil {
 				return err
 			}
-			if _, err = tx.ExecContext(ctx, `INSERT INTO livetv_login_streams(source_id,login_id,stream_key,url) VALUES(?,?,?,?)`, src.ID, id, key, sealed); err != nil {
+			if _, err = tx.ExecContext(ctx, `INSERT INTO livetv_login_streams(source_id,login_id,stream_key,url) VALUES(?,?,?,?)`, storage, id, key, sealed); err != nil {
 				return err
 			}
 		}
@@ -330,7 +330,7 @@ func (s *Service) leaseLoginFor(ctx context.Context, e authEntry, source, raw st
 			} else {
 				streamKey := tapKey(raw, nil)
 				var sealed string
-				if err := s.o.DB.QueryRowContext(ctx, `SELECT url FROM livetv_login_streams WHERE source_id=? AND login_id=? AND stream_key=?`, source, candidate.ID, streamKey).Scan(&sealed); err != nil {
+				if err := s.o.DB.QueryRowContext(ctx, `SELECT url FROM livetv_active_login_streams WHERE source_id=? AND login_id=? AND stream_key=?`, source, candidate.ID, streamKey).Scan(&sealed); err != nil {
 					if errors.Is(err, sql.ErrNoRows) {
 						continue
 					}
@@ -612,7 +612,7 @@ func (s *Service) cachedPrimaryLineup(ctx context.Context, src *Source, cause er
 	for _, c := range cs {
 		guide.Channels[c.GuideID] = c
 	}
-	rows, err = s.o.DB.QueryContext(ctx, `SELECT data FROM livetv_programmes WHERE source_id=?`, src.ID)
+	rows, err = s.o.DB.QueryContext(ctx, `SELECT data FROM livetv_active_programmes WHERE source_id=?`, src.ID)
 	if err != nil {
 		return Fetched{}, err
 	}

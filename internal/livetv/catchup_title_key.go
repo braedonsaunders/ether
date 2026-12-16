@@ -164,7 +164,7 @@ const (
 // catchUpGroupAiringsSQL is the airing lookup for one title filter (with its
 // start bounds) and the optional guide channel filter.
 func catchUpGroupAiringsSQL(filter, guideFilter string) string {
-	return `SELECT source_id, channel_id, data FROM livetv_programmes
+	return `SELECT source_id, channel_id, data FROM livetv_active_programmes
 			WHERE ` + filter + guideFilter + ` AND end_ms<=? AND end_ms>start_ms`
 }
 

@@ -1,0 +1,398 @@
+package livetv
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/braedonsaunders/ether/internal/config"
+	"github.com/braedonsaunders/ether/internal/store"
+)
+
+const guideImportBatch = 100
+
+// Generation keys occupy the existing tables' source_id key space. This
+// keeps their window, title and full-text indexes usable during staging.
+const guideGenerationSchema = `
+CREATE TABLE livetv_guide_generations (
+ storage_id TEXT PRIMARY KEY,
+ source_id TEXT NOT NULL,
+ active INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX livetv_guide_generations_source ON livetv_guide_generations(source_id, active);
+CREATE UNIQUE INDEX livetv_guide_generations_active ON livetv_guide_generations(source_id) WHERE active=1;
+`
+
+func init() {
+	sqliteDDL := guideGenerationDDL(false)
+	store.Register("livetv", 41, sqliteDDL)
+	store.RegisterDialect("livetv", 41, store.Postgres, guideGenerationDDL(true))
+}
+
+func guideGenerationDDL(postgres bool) string {
+	ddl := guideGenerationSchema
+	guideColumns := "guide_id, name, logo, names"
+	if postgres {
+		guideColumns += ", search_name, search_id, search_names"
+	}
+	for _, table := range []struct{ name, columns string }{
+		{"programmes", "channel_id, start_ms, end_ms, data, title_key"},
+		{"guide_channels", guideColumns},
+		{"login_streams", "login_id, stream_key, url"},
+	} {
+		physical := "livetv_" + table.name
+		ddl += fmt.Sprintf(`
+CREATE VIEW livetv_active_%s AS
+ SELECT p.source_id, p.source_id AS storage_id, %s FROM %s p
+ WHERE NOT EXISTS (SELECT 1 FROM livetv_guide_generations g WHERE g.storage_id=p.source_id)
+ AND NOT EXISTS (SELECT 1 FROM livetv_guide_generations g WHERE g.source_id=p.source_id AND g.active=1)
+ UNION ALL
+ SELECT g.source_id, g.storage_id, %s FROM livetv_guide_generations g
+ JOIN %s p ON p.source_id=g.storage_id WHERE g.active=1;
+`, table.name, table.columns, physical, table.columns, physical)
+	}
+	return ddl
+}
+
+type guideGeneration struct {
+	source, current, staged string
+	writes                  importWrites
+}
+
+func currentGuideStorage(ctx context.Context, q store.Querier, source string) (string, error) {
+	var id string
+	err := q.QueryRowContext(ctx, `SELECT COALESCE(
+		(SELECT storage_id FROM livetv_guide_generations WHERE source_id=? AND active=1), ?)`, source, source).Scan(&id)
+	return id, err
+}
+
+// prepareGuideGeneration compares against one published guide. The refresh
+// lease serializes imports for this source. The publication transaction also
+// checks the lineup revision used to compute archive retention.
+func (s *Service) prepareGuideGeneration(ctx context.Context, src Source, plan programmePlan, g XMLGuide, archiveSince map[string]int64, saved func(int)) (guideGeneration, error) {
+	gen := guideGeneration{source: src.ID}
+	db := s.o.DB
+	var err error
+	gen.current, err = currentGuideStorage(ctx, db, src.ID)
+	if err != nil {
+		return gen, err
+	}
+	if err = s.cleanGuideGenerations(ctx, src.ID); err != nil {
+		return gen, err
+	}
+	want, err := planGuideChannels(g)
+	if err != nil {
+		return gen, err
+	}
+	programmes, err := gen.compareProgrammes(ctx, db, src.UpdatedAt, plan, archiveSince)
+	if err != nil {
+		return gen, err
+	}
+	if err = gen.compareGuideChannels(ctx, db, want); err != nil {
+		return gen, err
+	}
+	logins, changed, err := s.prepareImportLoginRows(ctx, src, gen.current)
+	if err != nil {
+		return gen, err
+	}
+	gen.loginChanged = changed
+	delta := len(gen.upsertProgrammes) + len(gen.deleteProgrammes) + len(gen.upsertChannels) + len(gen.deleteChannels)
+	if delta <= guideImportBatch && !gen.loginChanged {
+		return gen, nil
+	}
+	gen.staged = "guide-generation:" + randomID()
+	if _, err := db.ExecContext(ctx, `INSERT INTO livetv_guide_generations(storage_id,source_id) VALUES(?,?)`, gen.staged, src.ID); err != nil {
+		return gen, err
+	}
+	count := 0
+	for batch := range slices.Chunk(programmes, guideImportBatch) {
+		args := make([]any, 0, len(batch)*6)
+		for _, p := range batch {
+			args = append(args, gen.staged, p.channel, p.start, p.end, p.data, p.title)
+		}
+		if err := guideBatch(ctx, db, `INSERT INTO livetv_programmes(source_id,channel_id,start_ms,end_ms,data,title_key) VALUES `+
+			batchValues("(?,?,?,?,?,?)", len(batch)), args...); err != nil {
+			return gen, err
+		}
+		if saved != nil {
+			count += len(batch)
+			saved(count)
+		}
+	}
+	ids := make([]string, 0, len(want))
+	for id := range want {
+		ids = append(ids, id)
+	}
+	for batch := range slices.Chunk(ids, guideImportBatch) {
+		args := make([]any, 0, len(batch)*5)
+		for _, id := range batch {
+			r := want[id]
+			args = append(args, gen.staged, id, r.name, r.logo, r.names)
+		}
+		if err := guideBatch(ctx, db, `INSERT INTO livetv_guide_channels(source_id,guide_id,name,logo,names) VALUES `+
+			batchValues("(?,?,?,?,?)", len(batch)), args...); err != nil {
+			return gen, err
+		}
+	}
+	for batch := range slices.Chunk(logins, guideImportBatch) {
+		args := make([]any, 0, len(batch)*4)
+		for _, login := range batch {
+			args = append(args, gen.staged, login.id, login.key, login.sealed)
+		}
+		if err := guideBatch(ctx, db, `INSERT INTO livetv_login_streams(source_id,login_id,stream_key,url) VALUES `+
+			batchValues("(?,?,?,?)", len(batch)), args...); err != nil {
+			return gen, err
+		}
+	}
+	return gen, nil
+}
+
+type generationProgramme struct {
+	programmeKey
+	end   int64
+	data  []byte
+	title sql.NullString
+}
+
+func (gen *guideGeneration) compareProgrammes(ctx context.Context, db *sql.DB, now time.Time, plan programmePlan, archiveSince map[string]int64) ([]generationProgramme, error) {
+	rows, err := db.QueryContext(ctx, `SELECT channel_id,start_ms,end_ms,data,title_key FROM livetv_programmes WHERE source_id=?`, gen.current)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	programmes := make([]generationProgramme, 0, len(plan.order))
+	seen := make(map[programmeKey]bool, len(plan.order))
+	for rows.Next() {
+		var p generationProgramme
+		if err := rows.Scan(&p.channel, &p.start, &p.end, &p.data, &p.title); err != nil {
+			return nil, err
+		}
+		incoming, exists := plan.in[p.programmeKey]
+		if exists {
+			seen[p.programmeKey] = true
+			if p.end == incoming.end && bytes.Equal(p.data, incoming.data) && p.title.String == incoming.key {
+				gen.writes.ProgrammesKept++
+			} else {
+				gen.writes.ProgrammesWritten++
+				gen.upsertProgrammes = append(gen.upsertProgrammes, generationProgramme{p.programmeKey, incoming.end, incoming.data, sql.NullString{String: incoming.key, Valid: true}})
+			}
+		} else if since, archived := archiveSince[p.channel]; archived && p.end <= now.UnixMilli() && p.end >= since {
+			gen.writes.ProgrammesKept++
+			if !p.title.Valid {
+				if title, ok := storedTitleKey(p.data); ok {
+					p.title = sql.NullString{String: title, Valid: true}
+					gen.writes.ProgrammesWritten++
+					gen.upsertProgrammes = append(gen.upsertProgrammes, p)
+				}
+			}
+			programmes = append(programmes, p)
+		} else {
+			gen.writes.ProgrammesDeleted++
+			gen.deleteProgrammes = append(gen.deleteProgrammes, p.programmeKey)
+		}
+	}
+	for _, key := range plan.order {
+		p := plan.in[key]
+		row := generationProgramme{key, p.end, p.data, sql.NullString{String: p.key, Valid: true}}
+		if !seen[key] {
+			gen.writes.ProgrammesWritten++
+			gen.upsertProgrammes = append(gen.upsertProgrammes, row)
+		}
+		programmes = append(programmes, row)
+	}
+	return programmes, rows.Err()
+}
+
+func (gen *guideGeneration) compareGuideChannels(ctx context.Context, db *sql.DB, want map[string]guideChannelRow) error {
+	rows, err := db.QueryContext(ctx, `SELECT guide_id,name,logo,names FROM livetv_guide_channels WHERE source_id=?`, gen.current)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	gen.upsertChannels = make(map[string]guideChannelRow, len(want))
+	for id, row := range want {
+		gen.upsertChannels[id] = row
+	}
+	for rows.Next() {
+		var id string
+		var r guideChannelRow
+		if err := rows.Scan(&id, &r.name, &r.logo, &r.names); err != nil {
+			return err
+		}
+		if next, ok := want[id]; !ok {
+			gen.writes.GuideChannelsDeleted++
+			gen.deleteChannels = append(gen.deleteChannels, id)
+		} else if next == r {
+			delete(gen.upsertChannels, id)
+		}
+	}
+	gen.writes.GuideChannelsWritten = len(gen.upsertChannels)
+	return rows.Err()
+}
+
+func (gen guideGeneration) publish(ctx context.Context, tx *sql.Tx) error {
+	if gen.staged == "" {
+		return gen.applyDelta(ctx, tx)
+	}
+	if gen.current == gen.source {
+		// Record the legacy partition too so cleanup can resume after a crash.
+		if _, err := tx.ExecContext(ctx, `INSERT INTO livetv_guide_generations(storage_id,source_id) VALUES(?,?)`, gen.source, gen.source); err != nil {
+			return err
+		}
+	} else if _, err := tx.ExecContext(ctx, `UPDATE livetv_guide_generations SET active=0 WHERE storage_id=?`, gen.current); err != nil {
+		return err
+	}
+	_, err := tx.ExecContext(ctx, `UPDATE livetv_guide_generations SET active=1 WHERE storage_id=?`, gen.staged)
+	return err
+}
+
+// Reap only unpublished partitions for this source, with the refresh lease
+// held. Each DELETE uses the source_id index and releases the writer promptly.
+func (s *Service) cleanGuideGenerations(ctx context.Context, source string) error {
+	db := s.o.DB
+	rows, err := db.QueryContext(ctx, `SELECT storage_id FROM livetv_guide_generations WHERE source_id=? AND active=0`, source)
+	if err != nil {
+		return err
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return err
+		}
+		ids = append(ids, id)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, id := range ids {
+		for _, table := range []string{"livetv_programmes", "livetv_guide_channels", "livetv_login_streams"} {
+			for {
+				result, err := db.ExecContext(ctx, `DELETE FROM `+table+` WHERE rowid IN
+					(SELECT rowid FROM `+table+` WHERE source_id=? LIMIT ?)`, id, guideImportBatch)
+				if err != nil {
+					return err
+				}
+				n, err := result.RowsAffected()
+				if err != nil {
+					return err
+				}
+				if n < guideImportBatch {
+					break
+				}
+				if err := yieldGuideWriter(ctx); err != nil {
+					return err
+				}
+			}
+		}
+		if _, err := db.ExecContext(ctx, `DELETE FROM livetv_guide_generations WHERE storage_id=? AND active=0`, id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+type importLoginRow struct{ id, key, sealed string }
+
+func (s *Service) prepareImportLoginRows(ctx context.Context, src Source, storage string) ([]importLoginRow, bool, error) {
+	rows, err := s.o.DB.QueryContext(ctx, `SELECT login_id,stream_key,url FROM livetv_login_streams WHERE source_id=?`, storage)
+	if err != nil {
+		return nil, false, err
+	}
+	defer rows.Close()
+	type streamKey struct{ id, key string }
+	current := make(map[streamKey]string)
+	for rows.Next() {
+		var r importLoginRow
+		if err := rows.Scan(&r.id, &r.key, &r.sealed); err != nil {
+			return nil, false, err
+		}
+		current[streamKey{r.id, r.key}] = r.sealed
+	}
+	if err := rows.Err(); err != nil {
+		return nil, false, err
+	}
+	var logins []importLoginRow
+	changed := false
+	for id, streams := range src.loginStreams {
+		for key, raw := range streams {
+			sealed, exists := current[streamKey{id, key}]
+			old, _, err := config.OpenWith(s.o.Sealer, sealed, "livetv_login_streams", src.ID, id, key)
+			if !exists || err != nil || old != raw {
+				changed = true
+				sealed, err = config.SealWith(s.o.Sealer, raw, "livetv_login_streams", src.ID, id, key)
+				if err != nil {
+					return nil, false, err
+				}
+			}
+			logins = append(logins, importLoginRow{id, key, sealed})
+		}
+	}
+	return logins, changed || len(current) != len(logins), nil
+}
+
+// Small refreshes keep their row-level writes. The comparison runs before
+// acquiring the writer, and publication applies at most one batch of changes.
+func (gen guideGeneration) applyDelta(ctx context.Context, tx *sql.Tx) error {
+	for _, p := range gen.deleteProgrammes {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM livetv_programmes WHERE source_id=? AND channel_id=? AND start_ms=?`, gen.current, p.channel, p.start); err != nil {
+			return err
+		}
+	}
+	if len(gen.upsertProgrammes) > 0 {
+		args := make([]any, 0, len(gen.upsertProgrammes)*6)
+		for _, p := range gen.upsertProgrammes {
+			args = append(args, gen.current, p.channel, p.start, p.end, p.data, p.title)
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO livetv_programmes(source_id,channel_id,start_ms,end_ms,data,title_key) VALUES `+
+			batchValues("(?,?,?,?,?,?)", len(gen.upsertProgrammes))+`
+			ON CONFLICT(source_id,channel_id,start_ms) DO UPDATE SET end_ms=excluded.end_ms,data=excluded.data,title_key=excluded.title_key`, args...); err != nil {
+			return err
+		}
+	}
+	for _, id := range gen.deleteChannels {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM livetv_guide_channels WHERE source_id=? AND guide_id=?`, gen.current, id); err != nil {
+			return err
+		}
+	}
+	if len(gen.upsertChannels) > 0 {
+		args := make([]any, 0, len(gen.upsertChannels)*5)
+		for id, r := range gen.upsertChannels {
+			args = append(args, gen.current, id, r.name, r.logo, r.names)
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO livetv_guide_channels(source_id,guide_id,name,logo,names) VALUES `+
+			batchValues("(?,?,?,?,?)", len(gen.upsertChannels))+`
+			ON CONFLICT(source_id,guide_id) DO UPDATE SET name=excluded.name,logo=excluded.logo,names=excluded.names`, args...); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func batchValues(tuple string, n int) string {
+	return strings.TrimSuffix(strings.Repeat(tuple+",", n), ",")
+}
+
+func guideBatch(ctx context.Context, db *sql.DB, query string, args ...any) error {
+	if _, err := db.ExecContext(ctx, query, args...); err != nil {
+		return err
+	}
+	return yieldGuideWriter(ctx)
+}
+
+func yieldGuideWriter(ctx context.Context) error {
+	timer := time.NewTimer(time.Millisecond)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
