@@ -3100,7 +3100,13 @@ func (r *KindResolver) kindstreamDeps(ctx context.Context, rec pluginitems.KindR
 	}
 	return kindstream.Deps{
 		LimitRangeTransport: r.mgr.LimitRangeTransport,
-		RangeBasicAuth:      r.rangeBasicAuth(rec.PluginID, true),
+		RangeQuerySecret: func(rawURL string, transport http.RoundTripper) http.RoundTripper {
+			if r.mgr == nil || !plugins.HasQuerySecret(rawURL) {
+				return transport
+			}
+			return r.mgr.QuerySecretTransport(rec.PluginID, transport)
+		},
+		RangeBasicAuth: r.rangeBasicAuth(rec.PluginID, true),
 		OpenFile: func(ctx context.Context, src core.PlayableSource) (kindstream.ByteSource, error) {
 			if hk := r.catalog.lookupHostKind(rec.PluginID, rec.KindKey); hk != nil {
 				file, err := openHostFile(hk, src)

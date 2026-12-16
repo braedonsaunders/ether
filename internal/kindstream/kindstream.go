@@ -129,11 +129,12 @@ type Deps struct {
 	// LimitRangeTransport applies the plugin manager’s shared per-origin connection limit.
 	LimitRangeTransport func(http.RoundTripper) http.RoundTripper
 	// RangeBasicAuth resolves settings and supplies the transport for a signed-in share.
-	RangeBasicAuth func(context.Context, string, core.HTTPBasicAuth, int) (func(http.RoundTripper) http.RoundTripper, int, error)
-	OpenFile       func(context.Context, core.PlayableSource) (ByteSource, error)
-	HTTP           *http.Client
-	Cache          *blobcache.Namespace
-	OpenRelease    func(ctx context.Context, r core.ReleaseHint) (core.MediaSource, error)
+	RangeBasicAuth   func(context.Context, string, core.HTTPBasicAuth, int) (func(http.RoundTripper) http.RoundTripper, int, error)
+	RangeQuerySecret func(string, http.RoundTripper) http.RoundTripper
+	OpenFile         func(context.Context, core.PlayableSource) (ByteSource, error)
+	HTTP             *http.Client
+	Cache            *blobcache.Namespace
+	OpenRelease      func(ctx context.Context, r core.ReleaseHint) (core.MediaSource, error)
 	// OpenReleaseSource, when set, is preferred over OpenRelease so release
 	// opening receives the full PlayableSource (MIME, Container, Release).
 	OpenReleaseSource func(ctx context.Context, src core.PlayableSource) (core.MediaSource, error)
@@ -929,6 +930,11 @@ func openRangeSource(ctx context.Context, src core.PlayableSource, digests expec
 		limited := *client
 		limited.Transport = wrapTransport(client.Transport)
 		client = &limited
+	}
+	if deps.RangeQuerySecret != nil {
+		signed := *client
+		signed.Transport = deps.RangeQuerySecret(src.URL, client.Transport)
+		client = &signed
 	}
 	hr, err := newHTTPReaderAt(ctx, httpReaderConfig{
 		Connections:           connections,

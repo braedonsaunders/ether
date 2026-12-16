@@ -355,6 +355,9 @@ func (m *Manager) ArtworkNetworkPolicy(ctx context.Context, pluginID, artworkURL
 		if networkAllowedURL(network, u) || g.allowsLocalURL(u) || (operator && g.allowsOperatorURL(u)) {
 			return safefetch.WithTrustedHosts(ctx, trusted), nil
 		}
+		if HasQuerySecret(artworkURL) {
+			return ctx, ErrPermissionDenied
+		}
 		// Ungranted local/LAN/IP hosts are refused immediately; public artwork
 		// origins and public CDN redirects use the public-only transport, which
 		// still blocks private and non-public IPs at DNS and dial time.
@@ -627,6 +630,9 @@ func (h *host) openFetchWithOptions(ctx context.Context, req FetchRequest, opts 
 	shareLimits := configuredShareLimits(row, runtimeContentSettings(r, row))
 	if len(shareLimits) > 0 {
 		client.Transport = shareHTTPTransport{base: client.Transport, limiter: &h.m.shareRequests, plugin: h.plugin, limits: shareLimits}
+	}
+	if HasQuerySecret(req.URL) {
+		client.Transport = h.m.QuerySecretTransport(h.plugin, client.Transport)
 	}
 	if _, ok := ctx.Deadline(); ok {
 		client.Timeout = 0

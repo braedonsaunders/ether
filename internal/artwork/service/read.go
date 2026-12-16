@@ -14,6 +14,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend"
 	kitimages "github.com/braedonsaunders/ether/internal/frontend/kit/images"
 	"github.com/braedonsaunders/ether/internal/livetv"
+	"github.com/braedonsaunders/ether/internal/plugins"
 )
 
 // Read re-enumerates under current policy and descriptors before touching bytes.
@@ -362,7 +363,7 @@ func (a Source) readEntry(ctx context.Context, req frontend.ArtworkRequest, entr
 		}
 		return []byte(fmt.Sprintf(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 360"><rect width="640" height="360" rx="24" fill="#182d45"/><text x="40" y="125" fill="#64dfc7" font-size="68" font-family="sans-serif">%s</text><text x="40" y="220" fill="white" font-size="30" font-family="sans-serif">%s</text></svg>`, html.EscapeString(c.Number), html.EscapeString(c.Name))), "image/svg+xml", nil
 	case entry.remotePath != "":
-		if req.PluginNetwork && a.PluginArtworkURL != nil && (strings.HasPrefix(entry.remotePath, "https://") || strings.HasPrefix(entry.remotePath, "http://")) {
+		if (req.PluginNetwork || plugins.HasQuerySecret(entry.remotePath)) && a.PluginArtworkURL != nil && (strings.HasPrefix(entry.remotePath, "https://") || strings.HasPrefix(entry.remotePath, "http://")) {
 			return a.PluginArtworkURL(ctx, entry.pluginLibrary, entry.remotePath)
 		}
 		return a.remote(ctx, entry.remotePath, width)

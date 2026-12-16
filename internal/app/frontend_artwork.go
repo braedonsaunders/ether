@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"net/http"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -13,6 +14,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/egress"
 	"github.com/braedonsaunders/ether/internal/experience"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/plugins"
 )
 
 // newSharedArtwork composes domain services without constructing a protocol server.
@@ -243,6 +245,11 @@ func (a *App) readPluginArtworkURL(ctx context.Context, libraryID core.LibraryID
 	scope, authorize, err := a.pluginsRT.mgr.ArtworkNetworkPolicy(ctx, library.PluginID, rawURL)
 	if err != nil {
 		return nil, "", err
+	}
+	if plugins.HasQuerySecret(rawURL) {
+		return a.images.GetPluginArtworkURL(ctx, rawURL, scope, authorize, func(base http.RoundTripper) http.RoundTripper {
+			return a.pluginsRT.mgr.QuerySecretTransport(library.PluginID, base)
+		})
 	}
 	return a.images.GetPluginArtworkURL(ctx, rawURL, scope, authorize)
 }
