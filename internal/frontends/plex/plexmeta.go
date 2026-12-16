@@ -45,14 +45,23 @@ func (s *Server) plexMetaOn() bool {
 // (stored-only list pages) only reads what is cached: a section walk
 // must not mint refresh work — and its writes — for every page it passes.
 func (s *Server) withPlexMeta(ctx context.Context, keys []frontend.RatingKey, guids map[frontend.RatingKey]string, schedule, searchIdentity bool) context.Context {
+	return s.attachPlexMeta(ctx, keys, guids, schedule, s.readPlexMeta(ctx, keys, searchIdentity))
+}
+
+func (s *Server) readPlexMeta(ctx context.Context, keys []frontend.RatingKey, searchIdentity bool) plexMetaBatch {
 	if !s.plexMetaOn() {
-		return ctx
+		return plexMetaBatch{}
 	}
-	metaSrc := s.libraryMetadata()
 	page, _ := ctx.Value(hubTitlePageKey{}).(hubTitlePage)
-	batch := page.plexMeta
-	if searchIdentity || !batch.covers(keys) {
-		batch = plexMetaBatch{keys: plexMetaKeySet(keys), rows: metaSrc.CachedMany(ctx, keys)}
+	if !searchIdentity && page.plexMeta.covers(keys) {
+		return page.plexMeta
+	}
+	return plexMetaBatch{keys: plexMetaKeySet(keys), rows: s.libraryMetadata().CachedMany(ctx, keys)}
+}
+
+func (s *Server) attachPlexMeta(ctx context.Context, keys []frontend.RatingKey, guids map[frontend.RatingKey]string, schedule bool, batch plexMetaBatch) context.Context {
+	if batch.keys == nil {
+		return ctx
 	}
 	batch.guids = guids
 	if !schedule {
@@ -75,7 +84,7 @@ func (s *Server) withPlexMeta(ctx context.Context, keys []frontend.RatingKey, gu
 			refresh = append(refresh, k)
 		}
 	}
-	metaSrc.Schedule(refresh...)
+	s.libraryMetadata().Schedule(refresh...)
 	return context.WithValue(ctx, plexMetaCtxKey{}, batch)
 }
 

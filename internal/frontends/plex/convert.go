@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
@@ -2290,6 +2291,32 @@ func (s *Server) renderTitles(ctx context.Context, pr *Request, ts []frontend.Ti
 	if !o.storedOnly {
 		s.warmTitleDetails(ts)
 	}
+	// GUID proofs and metadata depend only on the admitted page keys.
+	// Overlap their cold reads with ratings and resume data, keeping credits
+	// behind the GUID check. Hub pages already share their own snapshots.
+	lookup := renderTitleKeys(ts)
+	guidSrc := s.libraryGUIDs()
+	var guids map[frontend.RatingKey]string
+	var credits plexCreditsBatch
+	var meta plexMetaBatch
+	var reads sync.WaitGroup
+	readCtx := ctx
+	readIdentity := func() {
+		if guidSrc != nil {
+			if batched && !o.searchIdentity {
+				guids = batch.guids
+			} else {
+				guids = guidSrc.CachedMany(readCtx, lookup)
+			}
+		}
+		credits = s.readPlexCredits(readCtx, lookup, guids, o.detail && !o.storedOnly)
+	}
+	readMeta := func() { meta = s.readPlexMeta(readCtx, lookup, o.searchIdentity) }
+	parallel := !batched && !o.searchIdentity && len(ts) > 1
+	if parallel {
+		reads.Go(readIdentity)
+		reads.Go(readMeta)
+	}
 	if d := s.discovery(); d != nil {
 		if d.Ratings != nil {
 			ctx = d.Ratings.WithPage(ctx, ts)
@@ -2318,20 +2345,17 @@ func (s *Server) renderTitles(ctx context.Context, pr *Request, ts []frontend.Ti
 		s.preloadUltraBlur(ctx, ts)
 		ctx = s.preloadPageStreams(ctx, pr, ts, o)
 	}
-	var guids map[frontend.RatingKey]string
+	if parallel {
+		reads.Wait()
+	} else {
+		readCtx = ctx
+		readIdentity()
+		readMeta()
+	}
+	ctx = s.attachPlexMeta(ctx, lookup, guids, !o.storedOnly, meta)
+	ctx = context.WithValue(ctx, plexCreditsCtxKey{}, credits)
 	var missingGUIDs []frontend.RatingKey
 	var missingSearchGUIDs []frontend.RatingKey
-	lookup := renderTitleKeys(ts)
-	guidSrc := s.libraryGUIDs()
-	if guidSrc != nil {
-		if batched && !o.searchIdentity {
-			guids = batch.guids
-		} else {
-			guids = guidSrc.CachedMany(ctx, lookup)
-		}
-	}
-	ctx = s.withPlexMeta(ctx, lookup, guids, !o.storedOnly, o.searchIdentity)
-	ctx = s.withPlexCredits(ctx, lookup, guids, o.detail && !o.storedOnly)
 	var order episodeOrderView
 	if !o.storedOnly {
 		order = s.episodeOrderList(ctx, pr, ts, o.detail && !o.batchDetail)
