@@ -338,6 +338,20 @@ func TestKeepSearchBarriers(t *testing.T) {
 				t.Cleanup(func() { db.Close() })
 			} else if site == "year" || site == "namesake" {
 				db = store.OpenTest(t)
+				if site == "namesake" {
+					// Open both PostgreSQL connections outside synctest. Their
+					// driver timers must also be usable when the pool closes.
+					db.SetConnMaxIdleTime(0)
+					first, err := db.Conn(t.Context())
+					if err != nil {
+						t.Fatal(err)
+					}
+					err = db.PingContext(t.Context())
+					first.Close()
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
 			}
 			for _, mode := range []string{"alone", "held", "failed", "cancelled"} {
 				t.Run(mode, func(t *testing.T) {
