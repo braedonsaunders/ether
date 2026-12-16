@@ -106,11 +106,12 @@ type SourceStats struct {
 }
 
 type pluginUsage struct {
-	searchTimes []time.Time
-	grabTimes   []time.Time
-	searches    int64
-	grabs       int64
-	failures    int64
+	searchTimes     []time.Time
+	keepSearchTimes []time.Time
+	grabTimes       []time.Time
+	searches        int64
+	grabs           int64
+	failures        int64
 }
 
 // StreamSources adapts enabled `stream_source` plugins into a core.Indexer
@@ -1040,8 +1041,12 @@ func (s *StreamSources) spendSearch(ctx context.Context, rec plugins.Record) err
 	defer s.mu.Unlock()
 	now := s.now()
 	u := s.usageForLocked(rec.ID)
-	// The declared allowance applies to all searches of this source.
+	// Enforce the same limits independently for Keep. Usage totals still
+	// include every search, but a background lookup cannot block Play.
 	times := &u.searchTimes
+	if core.KeepWork(ctx) {
+		times = &u.keepSearchTimes
+	}
 	*times = pruneTimes(*times, now.Add(-24*time.Hour))
 	hourly := countSince(*times, now.Add(-time.Hour))
 	daily := len(*times)

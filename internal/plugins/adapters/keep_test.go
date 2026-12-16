@@ -1,6 +1,7 @@
 package adapters
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"testing"
@@ -27,25 +28,24 @@ func TestKeepSearchAllowance(t *testing.T) {
 	for _, name := range []string{"searchPerHour", "dailySearches", "searches"} {
 		t.Run(name, func(t *testing.T) {
 			s := NewStreamSources(nil)
+			clock := &fakeClock{t: time.Unix(1_800_000_000, 0)}
+			s.now = clock.now
 			r := plugins.Record{ID: "plugin"}
-			if err := json.Unmarshal([]byte(`{"ether":{"contributes":{"source":{"limits":{"`+name+`":1}}}}}`), &r.Manifest); err != nil {
+			if err := json.Unmarshal([]byte(`{"ether":{"contributes":{"source":{"limits":{"`+name+`":3}}}}}`), &r.Manifest); err != nil {
 				t.Fatal(err)
 			}
-			if parseLimits(r.Manifest) == (sourceLimits{}) {
-				t.Fatal("bad limits fixture")
+			keep := core.WithKeptBackground(core.WithIndexerPurpose(t.Context(), core.IndexerPurposeKeep))
+			for _, ctx := range []context.Context{keep, core.WithExplicitPlay(t.Context())} {
+				for range 3 {
+					if err := s.spendSearch(ctx, r); err != nil {
+						t.Fatalf("keep=%t lost allowance: %v", core.KeepWork(ctx), err)
+					}
+					clock.add(time.Minute)
+				}
+				if err := s.spendSearch(ctx, r); !errors.Is(err, core.ErrBudgetExhausted) {
+					t.Fatalf("keep=%t exceeded allowance: %v", core.KeepWork(ctx), err)
+				}
 			}
-			ctx := core.WithKeptBackground(core.WithIndexerPurpose(t.Context(), core.IndexerPurposeKeep))
-			if err := s.spendSearch(ctx, r); err != nil {
-				t.Fatal(err)
-			}
-			if err := s.spendSearch(ctx, r); !errors.Is(err, core.ErrBudgetExhausted) {
-				t.Fatal("Keep limit", err)
-			}
-			play := core.WithExplicitPlay(t.Context())
-			if err := s.spendSearch(play, r); !errors.Is(err, core.ErrBudgetExhausted) {
-				t.Fatal("combined searches exceeded plugin allowance", err)
-			}
-
 		})
 	}
 }
