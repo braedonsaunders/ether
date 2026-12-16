@@ -456,7 +456,20 @@ func (s *Service) runSeaDexJob(keep bool, job seaDexJob) {
 
 	expiresAt := fetchedAt.Add(s.seaDexTTL)
 	entry := buildSeaDexEntry(alID, payload, fetchedAt, expiresAt)
+	// The database stores whole seconds. Keep yields on ties too, since
+	// an ordinary response may have arrived in the same second.
+	written := false
+	if keep && s.db != nil {
+		entry, written = s.storeSeaDex(ctx, entry, payload, now)
+		if entry == nil {
+			return
+		}
+	}
 	s.mu.Lock()
+	if current := s.seaDexMem[alID]; keep && current != nil && !current.fetchedAt.Before(now) {
+		s.mu.Unlock()
+		return
+	}
 	boundMap(s.seaDexMem, maxSeaDexMem, func(e *seaDexEntry) bool { return e == nil || !fetchedAt.Before(e.expiresAt) })
 	s.seaDexMem[alID] = entry
 	delete(s.seaDexDBMiss, alID)
@@ -465,27 +478,49 @@ func (s *Service) runSeaDexJob(keep bool, job seaDexJob) {
 	}
 	s.mu.Unlock()
 
-	if s.db != nil {
-		if raw, merr := json.Marshal(payload); merr == nil {
-			wctx, cancel := context.WithTimeout(ctx, 2*time.Second)
-			_, dbErr := s.db.ExecContext(wctx,
-				`INSERT INTO resolver_seadex(anilist_id, payload, fetched_at, expires_at)
-				 VALUES (?,?,?,?)
-				 ON CONFLICT(anilist_id) DO UPDATE SET
-				   payload=excluded.payload,
-				   fetched_at=excluded.fetched_at,
-				   expires_at=excluded.expires_at`,
-				alID, string(raw), fetchedAt.Unix(), expiresAt.Unix())
-			cancel()
-			if dbErr == nil {
-				s.notify("seadex:" + strconv.FormatInt(alID, 10))
-			}
-		}
+	if !keep && s.db != nil {
+		_, written = s.storeSeaDex(ctx, entry, payload, time.Time{})
+	}
+	if written {
+		s.notify("seadex:" + strconv.FormatInt(alID, 10))
 	}
 
 	// Drop short-lived detail variant snapshots so the next detail read sees
 	// the newly fetched SeaDex ranking immediately.
 	s.InvalidateDetailVariants()
+}
+
+// An older Keep response must adopt a result published during its fetch.
+func (s *Service) storeSeaDex(ctx context.Context, e *seaDexEntry, p seaDexPayload, started time.Time) (*seaDexEntry, bool) {
+	raw, err := json.Marshal(p)
+	if err != nil {
+		return e, false
+	}
+	wctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	q := `INSERT INTO resolver_seadex(anilist_id, payload, fetched_at, expires_at)
+ VALUES (?,?,?,?)
+ ON CONFLICT(anilist_id) DO UPDATE SET
+ payload=excluded.payload, fetched_at=excluded.fetched_at, expires_at=excluded.expires_at`
+	args := []any{e.alID, string(raw), e.fetchedAt.Unix(), e.expiresAt.Unix()}
+	if !started.IsZero() {
+		q += " WHERE resolver_seadex.fetched_at < ?"
+		args = append(args, started.Unix())
+	}
+	res, err := s.db.ExecContext(wctx, q, args...)
+	if err != nil {
+		return e, false
+	}
+	if n, err := res.RowsAffected(); err == nil && n == 0 {
+		var current seaDexPayload
+		var fetched, expires int64
+		var data string
+		if err := s.db.QueryRowContext(wctx, "SELECT payload, fetched_at, expires_at FROM resolver_seadex WHERE anilist_id=?", e.alID).Scan(&data, &fetched, &expires); err != nil || json.Unmarshal([]byte(data), &current) != nil {
+			return nil, false
+		}
+		return buildSeaDexEntry(e.alID, current, time.Unix(fetched, 0), time.Unix(expires, 0)), false
+	}
+	return e, true
 }
 
 func (s *Service) saveSeaDexKey(ctx context.Context, reqKey string, alID int64, now time.Time) {
@@ -564,7 +599,7 @@ func (s *Service) fetchSeaDex(parent context.Context, alID int64) (seaDexPayload
 			return seaDexPayload{}, errors.New("incomplete release quality response")
 		}
 		for _, item := range decoded.Items {
-			if item.AlID != alID || item.Expand.Trs == nil {
+			if item.AlID != alID {
 				return seaDexPayload{}, errors.New("incomplete release quality entry")
 			}
 		}

@@ -54,11 +54,7 @@ func (s *Service) load(ctx context.Context) (*index, error) {
 		if idx := s.idx.Load(); idx != nil {
 			return idx, nil
 		}
-		idx, err := s.keepLoad.DoDetached(ctx, struct{}{}, s.loadForKeep)
-		if err != nil {
-			core.NoteKeepEvidenceGap(ctx)
-		}
-		return idx, err
+		return s.refreshKeep(ctx)
 	}
 	configs := s.feedConfigs()
 	for {
@@ -121,18 +117,32 @@ func (s *Service) load(ctx context.Context) (*index, error) {
 	}
 }
 
-// A cold Keep fetch must not own the ordinary loading channel or publish
+// Cached hits remain usable. A miss is authoritative only on a current map.
+func (s *Service) expired(idx *index) bool {
+	return !s.opts.Now().Before(idx.asOf.Add(s.opts.TTL))
+}
+
+func (s *Service) refreshKeep(ctx context.Context) (*index, error) {
+	idx, err := s.keepLoad.DoDetached(ctx, struct{}{}, s.loadForKeep)
+	if err != nil {
+		core.NoteKeepEvidenceGap(ctx)
+	}
+	return idx, err
+}
+
+// A Keep fetch must not own the ordinary loading channel or publish
 // per-feed failure deadlines. A concurrent ordinary refresh wins publication.
 func (s *Service) loadForKeep(ctx context.Context) (*index, error) {
-	if idx := s.idx.Load(); idx != nil {
-		return idx, nil
+	old := s.idx.Load()
+	if old != nil && !s.expired(old) {
+		return old, nil
 	}
 	// Decode on private state. A Play must never take a lock behind a
 	// Keep disk read, even if the startup warm-up has not yet run.
-	if s.opts.CacheDir != "" {
+	if old == nil && s.opts.CacheDir != "" {
 		disk := &Service{opts: s.opts}
 		disk.loadDiskLocked()
-		if idx := disk.idx.Load(); idx != nil {
+		if idx := disk.idx.Load(); idx != nil && !s.expired(idx) {
 			s.mu.Lock()
 			if s.idx.Load() == nil && s.loading == nil && !s.diskChecked {
 				s.feeds, s.legacy, s.diskChecked = disk.feeds, disk.legacy, true
@@ -140,7 +150,7 @@ func (s *Service) loadForKeep(ctx context.Context) (*index, error) {
 			}
 			current := s.idx.Load()
 			s.mu.Unlock()
-			if current != nil {
+			if current != nil && !s.expired(current) {
 				return current, nil
 			}
 			return idx, nil
@@ -165,14 +175,18 @@ func (s *Service) loadForKeep(ctx context.Context) (*index, error) {
 		}
 	}
 	s.mu.Lock()
-	if current := s.idx.Load(); current != nil || s.loading != nil {
+	if current := s.idx.Load(); current != old || s.loading != nil {
 		s.mu.Unlock()
-		if current != nil {
+		if current != nil && !s.expired(current) {
 			return current, nil
 		}
 		return idx, nil
 	}
 	idx.generation = 1
+	if old != nil {
+		idx.generation = old.generation + 1
+	}
+	s.legacy = false
 	s.feeds = next
 	s.diskChecked = true
 	s.idx.Store(idx)
@@ -278,6 +292,12 @@ func indexFromFeeds(feeds [feedCount]feedState) *index {
 		return out
 	}
 	idx := buildIndex(copyRecords(feeds[primaryFeed].records), copyRecords(feeds[xmlFeed].records), feeds[offlineFeed].records)
+	idx.asOf = feeds[primaryFeed].lastSuccess
+	for _, feed := range feeds {
+		if len(feed.records) > 0 && feed.lastSuccess.Before(idx.asOf) {
+			idx.asOf = feed.lastSuccess
+		}
+	}
 	idx.buildTitleIDs()
 	return idx
 }

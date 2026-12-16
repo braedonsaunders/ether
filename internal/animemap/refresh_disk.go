@@ -86,6 +86,7 @@ func (s *Service) loadDiskLocked() {
 		for i := range s.feeds {
 			s.feeds[i].retryAt = time.Unix(snap.SavedAt, 0).Add(s.opts.TTL)
 		}
+		idx.asOf = time.Unix(snap.SavedAt, 0)
 		idx.buildTitleIDs()
 		s.idx.Store(idx)
 		s.legacy = true
