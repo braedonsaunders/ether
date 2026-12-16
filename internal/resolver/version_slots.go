@@ -952,7 +952,8 @@ func (s *Service) presentResolvedAuto(ctx context.Context, req core.ResolveReque
 	if len(versions) == 0 {
 		slot := versionSlot{Kind: "auto"}
 		versions = []core.ReleaseVariant{{ID: slot.id(), Label: slotLabel(slot), Auto: true, FixedLabel: s.resolverCfg().OneVersionPerResolution}}
-	} else if !versions[0].Auto || versions[0].AutoSelectionReason == core.AutoResumeSource && req.ResumePlayback {
+	} else if !versions[0].Auto || req.ResumePlayback && versions[0].AutoSelectionReason == core.AutoResumeSource &&
+		(!core.IsAutoVersionSelector(req.PlayedSelector) || versions[0].Release.ID == rel.ID) {
 		return versions
 	} else {
 		versions = slices.Clone(versions)

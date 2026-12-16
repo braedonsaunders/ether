@@ -1187,6 +1187,11 @@ func (s *Service) Forget(ctx context.Context, t *core.Title) error {
 			delete(s.recentWarmPicks, k)
 		}
 	}
+	for k := range s.recentAutoSelections {
+		if k.title == t.Key {
+			delete(s.recentAutoSelections, k)
+		}
+	}
 	delete(s.avail, int64(t.Key))
 	s.mu.Unlock()
 	s.bgMu.Unlock()

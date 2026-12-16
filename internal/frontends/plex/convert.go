@@ -16,6 +16,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend"
 	clientcaps "github.com/braedonsaunders/ether/internal/frontend/kit/caps"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/language"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/quality"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/reqmemo"
 	"github.com/braedonsaunders/ether/internal/frontends/plex/model"
 )
@@ -1354,7 +1355,7 @@ func buildMedia(t *frontend.Title, info frontend.MediaInfo, stamp int64) model.M
 		ID:           id,
 		Key:          mediaPartKey(id, stamp, info),
 		Duration:     dur,
-		Size:         info.Size,
+		Size:         quality.VersionPayloadSize(info.Size, info),
 		AudioProfile: m.AudioProfile,
 		Container:    container,
 		VideoProfile: m.VideoProfile,
