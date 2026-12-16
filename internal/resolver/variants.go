@@ -54,6 +54,7 @@ func (s *Service) Variants(ctx context.Context, req core.ResolveRequest, max int
 	if err == nil {
 		versions = s.withMoreVersions(ctx, req, versions)
 		versions = s.presentResolvedAuto(ctx, req, versions)
+		labelEditionAuto(versions)
 	}
 	return versions, err
 }
@@ -231,6 +232,7 @@ func (s *Service) variants(ctx context.Context, req core.ResolveRequest, max int
 		}
 	}
 	vs = s.includeVideoCopyVersion(ctx, req, pool, vs, wanted, max)
+	vs = s.withEditionVersions(ctx, req, vs, strict, pool, profile, wanted, ok, max)
 	return s.appendStereoVersions(ctx, req, vs, stereo, wanted, ok), nil
 }
 

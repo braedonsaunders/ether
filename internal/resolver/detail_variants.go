@@ -245,7 +245,7 @@ func (s *Service) retainDetailMenu(req core.ResolveRequest, previous, next []cor
 	}) {
 		// Keep the prior menu only while its concrete sources remain eligible.
 		available := slices.DeleteFunc(cloneDetailVariants(previous), func(v core.ReleaseVariant) bool {
-			return v.Release.ID != v.ID && s.VersionSourceUnavailable(req.Title.Key, v.Release)
+			return (v.Release.ID != v.ID || v.EditionSlot) && s.VersionSourceUnavailable(req.Title.Key, v.Release)
 		})
 		if len(available) > len(next) && available[0].Auto {
 			// A same-quality pick is relative to Auto. Fill retained Plex

@@ -371,6 +371,7 @@ func (s *Server) slotMedia(ctx context.Context, pr *Request, t *frontend.Title, 
 			}
 		}
 		reserveMediaTitle(&m, usedLabels)
+		applyMediaEdition(&m, label, labelVariant.MenuEdition)
 		out = append(out, m)
 	}
 	// A settings list is issued only by detail/queue. Hubs and batch lookups

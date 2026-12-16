@@ -80,11 +80,30 @@ func (i *instance) refillDetailSearch(r *http.Request, viewer *frontend.Viewer, 
 // mirrors the Plex frontend's own "Auto" entry.
 const autoVersionName = "Auto"
 
+// editionSourceName follows Jellyfin's version suffix convention.
+func editionSourceName(label, edition string) string {
+	if edition == "" {
+		return label
+	}
+	auto := ""
+	if rest, ok := strings.CutPrefix(label, "Auto · "); ok {
+		auto, label = "Auto · ", rest
+	}
+	if label == edition {
+		if auto != "" {
+			return autoVersionName + " - " + edition
+		}
+		return edition
+	}
+	label = strings.TrimPrefix(label, edition+" · ")
+	return auto + label + " - " + edition
+}
+
 // mediaSourceName uses the shared menu label when the resolver supplies one.
 // Legacy sources without a label are described by their release facts.
 func mediaSourceName(v frontend.ReleaseVariant) string {
 	if label := quality.VerifiedVariantLabel(v); label != "" {
-		return versionPickerCodec(v, label)
+		return editionSourceName(versionPickerCodec(v, label), v.MenuEdition)
 	}
 	info := v.Release.Info
 	video := []string{}
@@ -345,6 +364,9 @@ func (i *instance) releaseVersionSourcesWith(r *http.Request, scope frontend.Ver
 		hadProbedStreams := auto["SupportsProbing"] == true
 		for n, v := range variants {
 			if v.Auto {
+				if v.MenuEdition != "" {
+					auto["Name"] = editionSourceName(quality.VariantLabel(v), v.MenuEdition)
+				}
 				i.applyVersionMediaFacts(auto, ids.RatingKeyGUID(key), v.DisplayMedia(title.Runtime))
 				if !hadProbedStreams && auto["SupportsProbing"] == true {
 					if c := choice(n); c == nil {
@@ -757,6 +779,7 @@ func (i *instance) detailSources(r *http.Request, v *frontend.Viewer, token stri
 			if name == "" {
 				name = autoVersionName
 			}
+			name = editionSourceName(name, version.MenuEdition)
 			auto["Name"] = name
 			usedLabels[name] = true
 			if !hadProbedStreams && auto["SupportsProbing"] == true {
@@ -802,7 +825,7 @@ func (i *instance) detailSources(r *http.Request, v *frontend.Viewer, token stri
 		if name == "" {
 			name = quality.VersionLabelFromMedia(frontend.Release{}, version.Media)
 		}
-		source["Name"] = quality.DistinctVersionLabel(name, usedLabels)
+		source["Name"] = quality.DistinctVersionLabel(editionSourceName(name, version.MenuEdition), usedLabels)
 		i.versionSourceFacts(source, version)
 		plan := frontend.PlanRequest{Viewer: v, Device: scope.Device, Protocol: i.protocol, Item: key, Version: handle, Caps: scope.Caps, Intent: frontend.PlayIntent{Estimate: true, ExactVersion: true, AllowVersionFallback: true, KeepVersion: true, Options: frontend.DecideOptions{DirectPlay: true}}}
 		if path := i.lazySourceURL(r, token, plan); path != "" {

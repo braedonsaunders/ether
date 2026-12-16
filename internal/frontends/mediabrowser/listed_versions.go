@@ -170,7 +170,7 @@ func (i *instance) listedVersionSources(r *http.Request, viewer *frontend.Viewer
 		if label == "" {
 			label = mediaSourceName(v)
 		} else {
-			label = versionPickerCodec(v, label)
+			label = editionSourceName(versionPickerCodec(v, label), v.MenuEdition)
 		}
 		if v.ID == frontend.MoreVersionsSelector {
 			label = quality.MoreVersionsLabel(scope.Device.Language)
@@ -186,7 +186,11 @@ func (i *instance) listedVersionSources(r *http.Request, viewer *frontend.Viewer
 		out = append(out, source)
 	}
 	if len(out) > 0 && primary.Auto && primary.Label != "" {
-		auto["Name"] = primary.Label
+		name := primary.Label
+		if primary.MenuEdition != "" {
+			name = editionSourceName(quality.VariantLabel(primary), primary.MenuEdition)
+		}
+		auto["Name"] = name
 	}
 	if len(out) == 0 {
 		return nil

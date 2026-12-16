@@ -324,6 +324,7 @@ func (s *Server) mediaForVariants(ctx context.Context, pr *Request, t *frontend.
 			m.Extra = []model.Attr{model.A("title", probedAutoTitle(v.Release, v.Info, probed))}
 		}
 		reserveMediaTitle(&m, usedLabels)
+		applyMediaEdition(&m, quality.VariantLabel(v), v.MenuEdition)
 		out = append(out, m)
 	}
 	// A recorded PMS movie has one Media and does not set Media@selected
@@ -399,6 +400,21 @@ func buildMediaVariant(t *frontend.Title, v frontend.ReleaseVariant, stamp, id i
 		m.Extra = []model.Attr{model.A("title", label)}
 	}
 	return m
+}
+
+func applyMediaEdition(m *model.Media, label, edition string) {
+	if edition == "" {
+		return
+	}
+	for i := range m.Extra {
+		if m.Extra[i].Name == "title" {
+			title, _ := m.Extra[i].Value.(string)
+			label = quality.EditionMenuLabel(title, edition)
+			m.Extra[i].Value = label
+			break
+		}
+	}
+	m.Extra = append(m.Extra, model.A("displayTitle", label), model.A("editionTitle", edition))
 }
 
 // applyEditionTitle sets the item's editionTitle (PMS's edition label for

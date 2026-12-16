@@ -771,6 +771,9 @@ func formatVersionItem(handle string, v frontend.ReleaseVariant, languages strin
 	audio := versionAudio(v, placeholder, probed)
 	source := versionSource(v, placeholder)
 	edition := quality.VersionEditionLabel(v.Edition)
+	if v.MenuEdition != "" {
+		edition = v.MenuEdition
+	}
 	if edition == "" && !placeholder {
 		edition = quality.VersionEditionLabel(v.Release.Info.Edition)
 	}
@@ -793,6 +796,12 @@ func formatVersionItem(handle string, v frontend.ReleaseVariant, languages strin
 		sharedLabel = quality.VerifiedVariantLabel(v)
 		if sharedLabel != "" {
 			label = strings.TrimPrefix(sharedLabel, "Auto · ")
+		}
+	}
+	if v.MenuEdition != "" {
+		label = quality.EditionMenuLabel(label, v.MenuEdition)
+		if v.Auto {
+			label = "Auto · " + label
 		}
 	}
 	item := object{

@@ -86,6 +86,7 @@ func (s *Service) VersionSlots(ctx context.Context, req core.ResolveRequest, lim
 		}
 		if labels {
 			versions = s.presentResolvedAuto(ctx, req, versions)
+			labelEditionAuto(versions)
 		}
 	}()
 	ctx = catalog.WithEpisodeTitleReads(ctx)
@@ -129,7 +130,7 @@ func (s *Service) VersionSlots(ctx context.Context, req core.ResolveRequest, lim
 				break
 			}
 		}
-		return slots, err
+		return appendCachedEditionVersions(slots, cached), err
 	}
 	if labels && core.LocalResponse(ctx) {
 		if req.Title == nil {
@@ -215,7 +216,7 @@ func (s *Service) VersionSlots(ctx context.Context, req core.ResolveRequest, lim
 func (s *Service) refreshSlotProbes(versions []core.ReleaseVariant) {
 	for j := range versions {
 		v := &versions[j]
-		if !v.Info.Estimated || v.Release.ID == "" || v.Release.ID == v.ID {
+		if !v.Info.Estimated || v.Release.ID == "" || (v.Release.ID == v.ID && !v.EditionSlot) {
 			continue
 		}
 		if info, ok := s.probedMediaFor(v.Release); ok {
@@ -490,7 +491,7 @@ func (s *Service) versionSlotsWithResults(ctx context.Context, req core.ResolveR
 	req.Client = dec.caps
 	profile := dec.profile
 	langVersions := s.languageVersionLanguages(profile, req.User)
-	var candidates []candidate
+	var candidates, strictCandidates []candidate
 	var discCandidates []candidate
 	var stereoCandidates []candidate
 	var auto core.Release
@@ -526,7 +527,7 @@ func (s *Service) versionSlotsWithResults(ctx context.Context, req core.ResolveR
 				clearCands := clearIdentityVariants(ranked)
 				discCandidates = rankDiscCandidates(clearCands, pinID)
 				strictCands := pinFirst(s.menuAudioCandidates(clearCands, langVersions, req.Title), pinID)
-				candidates = strictCands
+				strictCandidates, candidates = strictCands, strictCands
 				if s.resolverCfg().OfferHigherVersions {
 					if relaxed, ok := relaxedVariantProfile(profile, req.Client); ok {
 						if pool, _, e := s.rankCandidatesLocal(forVersionMenu(ctx), req, sreq, relaxed, results, nil, pinID, false); e == nil {
@@ -632,6 +633,7 @@ func (s *Service) versionSlotsWithResults(ctx context.Context, req core.ResolveR
 		out = dedupeVersionSlots(out)
 	}
 	out = s.includeVideoCopyVersion(ctx, req, candidates, out, wanted, limit)
+	out = s.withEditionVersions(ctx, req, out, strictCandidates, candidates, profile, wanted, searchWarm, limit)
 	if !onePerResolution && labels && req.Client.Protocol == "vela" && !req.Client.Download {
 		seen := map[string]bool{}
 		added := 0

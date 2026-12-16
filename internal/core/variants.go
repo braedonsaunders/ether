@@ -56,6 +56,10 @@ type ReleaseVariant struct {
 	// Edition is the cut, e.g. "Director's Cut", "Extended", "IMAX"; empty
 	// for the theatrical/unspecified cut.
 	Edition string `json:"edition,omitempty"`
+	// MenuEdition labels a concrete choice in a menu with multiple cuts.
+	MenuEdition string `json:"-"`
+	// EditionSlot marks the highest-ranked copy reserved for an edition.
+	EditionSlot bool `json:"-"`
 	// Auto marks the resolver's own pick for this client ("Best for Device").
 	Auto bool `json:"auto,omitempty"`
 	// AboveProfileLimit marks a higher version offered for manual selection.

@@ -1375,9 +1375,6 @@ func (m *Manager) offeredVariantsForProbing(ctx context.Context, user *core.User
 	} else {
 		return nil, nil
 	}
-	if len(variants) > core.MaxVariants {
-		variants = variants[:core.MaxVariants]
-	}
 	return variants, err
 }
 
@@ -1423,7 +1420,10 @@ func (m *Manager) ProbeVersionHeaders(ctx context.Context, user *core.User, key 
 	attempts := make(map[viewerProbeSelection]*work)
 
 	schedule := func(variants []core.ReleaseVariant) {
-		for _, v := range variants[:min(len(variants), core.MaxVariants)] {
+		for n, v := range variants {
+			if n >= core.MaxVariants && !v.EditionSlot {
+				continue
+			}
 			if ctx.Err() != nil {
 				return
 			}
@@ -1568,7 +1568,10 @@ func (m *Manager) runVersionProbes(user *core.User, key core.RatingKey, caps cor
 		budget = transcode.DefaultHeaderProbeBudget
 	}
 
-	for _, v := range variants {
+	for n, v := range variants {
+		if n >= core.MaxVariants && !v.EditionSlot {
+			continue
+		}
 		if runCtx.Err() != nil || m.isBackgroundBusy() {
 			return
 		}

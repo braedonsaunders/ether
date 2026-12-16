@@ -1,6 +1,7 @@
 package quality
 
 import (
+	"slices"
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -71,7 +72,7 @@ func MoreVersionsLabel(language string) string {
 // offers already have labels, including labels for sources not yet found.
 func VariantLabel(v core.ReleaseVariant) string {
 	if v.FixedLabel {
-		return v.Label
+		return EditionMenuLabel(v.Label, v.MenuEdition)
 	}
 	if v.Label == "" && (v.Release.Info.Height > 0 || !v.Info.Estimated && v.Info.Video() != nil) {
 		media := v.Info
@@ -82,14 +83,38 @@ func VariantLabel(v core.ReleaseVariant) string {
 		v.Label = VersionLabelFromMedia(v.Release, media)
 	}
 	v.Label = releaseparse.WithVersionPayloadSize(v.Label, v.Release.Size, v.Info)
-	return WithStereoLabel(v.Label, StereoLayout(v.Release, v.Info))
+	return EditionMenuLabel(WithStereoLabel(v.Label, StereoLayout(v.Release, v.Info)), v.MenuEdition)
+}
+
+// EditionMenuLabel puts the cut first while retaining the choice's picture,
+// audio, and source details.
+func EditionMenuLabel(label, edition string) string {
+	if edition == "" {
+		return label
+	}
+	if label == "Auto" {
+		return label + " · " + edition
+	}
+	label, auto := strings.CutPrefix(label, "Auto · ")
+	label = strings.TrimPrefix(label, edition+" — ")
+	parts := slices.DeleteFunc(strings.Split(label, " · "), func(part string) bool {
+		return part == "" || part == edition
+	})
+	if len(parts) > 0 {
+		parts[0] = strings.Replace(parts[0], "4K", "2160p", 1)
+	}
+	prefix := edition
+	if auto {
+		prefix = "Auto · " + prefix
+	}
+	return strings.Join(append([]string{prefix}, parts...), " · ")
 }
 
 // VerifiedVariantLabel accepts an offered label when it matches structured
 // release or probe facts. Legacy labels can contain provider or uploader text.
 func VerifiedVariantLabel(v core.ReleaseVariant) string {
-	if v.FixedLabel {
-		return v.Label
+	if v.FixedLabel || v.MenuEdition != "" {
+		return VariantLabel(v)
 	}
 	if v.Label == "" || v.DiscFormat != "" {
 		return ""
