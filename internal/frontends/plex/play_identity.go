@@ -76,6 +76,10 @@ type playIdentity struct {
 	selected        int64
 	admittedRelease string
 	admittedPlayID  string
+	// These preserve the last admitted choice for detail after Stop releases
+	// the playback identity's selection and Part keys.
+	lastMedia   int64
+	lastRelease string
 	// autoAligned is the admitted release the pinned Auto row was last
 	// relabelled for (see alignAuto).
 	autoAligned                       string
@@ -122,6 +126,8 @@ type pinnedVariants struct {
 	frozen          bool
 	selected        int64
 	admittedRelease string
+	lastMedia       int64
+	lastRelease     string
 	autoAligned     string
 }
 
@@ -229,7 +235,7 @@ func (p *playIdentities) pinned(k playIdentityKey, live bool, now time.Time) pin
 		return pinnedVariants{}
 	}
 	e.at = now
-	return pinnedVariants{variants: cloneVariants(e.variants), resolved: e.resolved, configured: e.configured, frozen: e.frozen, selected: e.selected, admittedRelease: e.admittedRelease, autoAligned: e.autoAligned}
+	return pinnedVariants{variants: cloneVariants(e.variants), resolved: e.resolved, configured: e.configured, frozen: e.frozen, selected: e.selected, admittedRelease: e.admittedRelease, lastMedia: e.lastMedia, lastRelease: e.lastRelease, autoAligned: e.autoAligned}
 }
 
 func (p *playIdentities) admittedPlayID(k playIdentityKey) string {
@@ -374,6 +380,7 @@ func (p *playIdentities) endAdmission(k playIdentityKey, mediaID int64, playID, 
 	}
 	if ok {
 		e.selected, e.admittedPlayID, e.admittedRelease = mediaID, playID, release
+		e.lastMedia, e.lastRelease = mediaID, release
 	}
 	e.at = now
 }
@@ -394,6 +401,7 @@ func (p *playIdentities) admit(k playIdentityKey, mediaID int64, playID, release
 	e.at = now
 	if replace || e.selected == 0 {
 		e.selected, e.admittedPlayID, e.admittedRelease = mediaID, playID, release
+		e.lastMedia, e.lastRelease = mediaID, release
 	}
 }
 

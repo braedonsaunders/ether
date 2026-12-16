@@ -184,7 +184,9 @@ func trackParts(st frontend.StreamInfo, locale string) []string {
 	}
 	parts := []string{lang}
 	if st.Type == "audio" {
-		parts = append(parts, trackCodec(st))
+		if codec := trackCodec(st); codec != "" {
+			parts = append(parts, codec)
+		}
 		if ch := channelsLabel(st.Channels, st.ChannelLayout); ch != "" {
 			parts = append(parts, ch)
 		}
@@ -217,6 +219,9 @@ func untitledTrack(st frontend.StreamInfo, locale string, withCodec bool) string
 	}
 	p := trackParts(st, locale)
 	if st.Type == "audio" {
+		if len(p) == 1 {
+			return p[0]
+		}
 		return p[0] + " (" + strings.Join(p[1:], " ") + ")"
 	}
 	split := len(p) - 1
@@ -239,8 +244,11 @@ func composeTrackTitle(st frontend.StreamInfo, locale string, extended bool) str
 	parts := trackParts(st, locale)
 	if st.Type == "video" {
 		plain := videoDisplayTitle(st)
-		a, b, _ := strings.Cut(plain, " (")
-		parts = []string{a, strings.TrimSuffix(b, ")")}
+		a, b, hasCodec := strings.Cut(plain, " (")
+		parts = []string{a}
+		if hasCodec {
+			parts = append(parts, strings.TrimSuffix(b, ")"))
+		}
 	}
 	tokens := titleTokens(st.Title)
 	has := func(v string) bool {

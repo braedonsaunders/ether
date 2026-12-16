@@ -680,6 +680,21 @@ func autoLabel(rel core.Release) string {
 
 // EstimateReleaseMedia returns the resolver's playback estimate for a ranked release.
 func (s *Service) EstimateReleaseMedia(t *core.Title, rel core.Release, wanted []string) core.MediaInfo {
+	info := &rel.Info
+	if rel.Name != "" && !strings.HasPrefix(rel.ID, core.VersionSelectorPrefix) &&
+		(info.Height == 0 || info.VideoCodec == "" || info.AudioCodec == "" ||
+			info.Channels == "" || info.Container == "" || len(info.Languages) == 0) {
+		// Older cached release records may have only part of the parsed name.
+		parsed := releaseparse.Parse(rel.Name)
+		info.Height = cmp.Or(info.Height, parsed.Height)
+		info.VideoCodec = cmp.Or(info.VideoCodec, parsed.VideoCodec)
+		info.AudioCodec = cmp.Or(info.AudioCodec, parsed.AudioCodec)
+		info.Channels = cmp.Or(info.Channels, parsed.Channels)
+		info.Container = cmp.Or(info.Container, parsed.Container)
+		if len(info.Languages) == 0 {
+			info.Languages = parsed.Languages
+		}
+	}
 	return estimateVariantInfo(t, sizedForEpisode(rel), wanted)
 }
 
@@ -774,7 +789,7 @@ func estimateVariantInfo(t *core.Title, rel core.Release, wanted []string) core.
 	bitrate := 0
 	switch {
 	case rel.Size > 0 && dur > 0:
-		bitrate = int(float64(rel.Size) * 8 / dur.Seconds() / 1000)
+		bitrate = max(1, int(float64(rel.Size)*8/dur.Seconds()/1000))
 	case rel.Size > 0:
 		bitrate = typicalVariantKbps(height, codec)
 	default:

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/catalog"
+	"github.com/braedonsaunders/ether/internal/clientreg"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/logredact"
@@ -113,6 +114,12 @@ func (s *Service) VersionSlots(ctx context.Context, req core.ResolveRequest, lim
 			for _, version := range cached {
 				if slots[j].ID != version.ID || version.Release.ID == "" || version.Release.ID == version.ID {
 					continue
+				}
+				if req.Client.Protocol == "plex" && clientreg.AndroidMobile(req.Client) {
+					// The search card shows only Auto. Keep its cached release
+					// and facts together, just as on the full version menu.
+					slots[j] = version
+					break
 				}
 				plexSlot := req.Client.Protocol == "plex" && !slots[j].Auto
 				if plexSlot {
@@ -593,7 +600,7 @@ func (s *Service) versionSlotsWithResults(ctx context.Context, req core.ResolveR
 				if slot.Kind == "language" {
 					slotWanted = wantedForLanguage(wanted, slot.Language)
 				}
-				info = estimateVariantInfo(req.Title, r, slotWanted)
+				info = estimateVariantInfo(req.Title, sizedForEpisode(r), slotWanted)
 			}
 			kind := "alt"
 			if i == 0 {
@@ -617,6 +624,12 @@ func (s *Service) versionSlotsWithResults(ctx context.Context, req core.ResolveR
 			// target as file facts lets clients pick a fictitious source
 			// over Auto. Keep the selector so an explicit pick can search.
 			info = core.MediaInfo{Estimated: true, Duration: req.Title.Runtime}
+			if req.Client.Protocol == "plex" && clientreg.AndroidMobile(req.Client) {
+				// Use the slot's target tier for the cold picker rate.
+				// The selector still has no file, container or tracks.
+				info.BitrateKbps = typicalVariantKbps(height, "")
+				info.SyntheticBitrate = true
+			}
 		}
 		v := core.ReleaseVariant{ID: slot.id(), Label: label, FixedLabel: onePerResolution, Auto: i == 0, Edition: r.Info.Edition, Release: r, Info: info}
 		if labels {

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/clientreg"
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
@@ -248,6 +249,11 @@ func (s *Service) retainDetailMenu(req core.ResolveRequest, previous, next []cor
 			return (v.Release.ID != v.ID || v.EditionSlot) && s.VersionSourceUnavailable(req.Title.Key, v.Release)
 		})
 		if len(available) > len(next) && available[0].Auto {
+			mobile := req.Client.Protocol == "plex" && clientreg.AndroidMobile(req.Client)
+			if mobile && len(next) > 0 && next[0].Auto && core.IsAutoVersionSelector(available[0].Release.ID) &&
+				!core.IsAutoVersionSelector(next[0].Release.ID) {
+				available[0] = next[0]
+			}
 			// A same-quality pick is relative to Auto. Fill retained Plex
 			// placeholders only when both menus rank against the same source.
 			if req.Client.Protocol == "plex" && len(next) > 0 && next[0].Auto && sameReleaseFile(available[0].Release, next[0].Release) {
@@ -256,7 +262,7 @@ func (s *Service) retainDetailMenu(req core.ResolveRequest, previous, next []cor
 						continue
 					}
 					slot, ok := parseVersionSlot(prior.ID)
-					if !ok || slot.Kind != "alternative" {
+					if !ok || (!mobile && slot.Kind != "alternative") {
 						continue
 					}
 					if j := slices.IndexFunc(next, func(v core.ReleaseVariant) bool {

@@ -3,6 +3,7 @@ package plex
 import (
 	"context"
 	"encoding/json"
+	"encoding/xml"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -13,6 +14,94 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 )
+
+func TestAndroidMobileMappedSlotFactsAndStoppedExactChoice(t *testing.T) {
+	f := newFixture()
+	defer f.srv.Close()
+	key := fightClub.Key
+	auto := mkVariant("mobile-auto", "Auto", "", true, 1080, "hevc", "truehd", false, 27400)
+	auto.Info.SyntheticBitrate = true
+	auto.Info.Streams[1].Language, auto.Info.Streams[1].Channels = "en", 8
+	alternative := mkVariant("mobile-bluray", "Same-quality version 1", "", false, 1080, "h264", "dts", false, 32300)
+	alternative.ID = core.VersionSelectorPrefix + "eyJrIjoiYWx0ZXJuYXRpdmUifQ"
+	alternative.Info.SyntheticBitrate = true
+	alternative.Info.Streams[1].Language = "en"
+	alternative.Availability = core.VersionFetch
+	exact := alternative
+	exact.ID, exact.Label = releaseChoicePrefix+exact.Release.ID, "Blu-ray"
+	edition := mkVariant("mobile-extended", "Extended Cut", "Extended Cut", false, 1080, "hevc", "ac3", false, 21000)
+	edition.ID = core.VersionSelectorPrefix + "eyJrIjoiZWRpdGlvbiJ9"
+	edition.Info.Streams[1].Language = "en"
+	plan := []core.ReleaseVariant{auto, alternative, exact, edition}
+	f.srv.setVariants(&listSlotVariants{byKey: map[core.RatingKey][]core.ReleaseVariant{key: plan}})
+	pb := &listProbePlayback{Playback: f.playback, resumed: map[core.RatingKey]listResumedEntry{}}
+	f.srv.setPlayback(pb)
+	const clientID = "mobile-slot-detail"
+	headers := []string{"X-Plex-Product", "Plex for Android (Mobile)", "X-Plex-Platform", "Android", "X-Plex-Client-Identifier", clientID}
+	path := "/library/metadata/" + key.String() + "?checkFiles=1"
+	type part struct {
+		Bitrate   int    `xml:"bitrate,attr"`
+		Container string `xml:"container,attr"`
+		Selected  int    `xml:"selected,attr"`
+		Streams   []struct {
+			Title    string `xml:"displayTitle,attr"`
+			Language string `xml:"languageCode,attr"`
+			Codec    string `xml:"codec,attr"`
+			Channels int    `xml:"channels,attr"`
+		} `xml:"Stream"`
+	}
+	type media struct {
+		ID         int64  `xml:"id,attr"`
+		Bitrate    int    `xml:"bitrate,attr"`
+		Resolution string `xml:"videoResolution,attr"`
+		VideoCodec string `xml:"videoCodec,attr"`
+		AudioCodec string `xml:"audioCodec,attr"`
+		Channels   int    `xml:"audioChannels,attr"`
+		Selected   int    `xml:"selected,attr"`
+		Part       part   `xml:"Part"`
+	}
+	read := func() []media {
+		t.Helper()
+		rec := f.get(t, path, headers...)
+		var body struct {
+			Media []media `xml:"Video>Media"`
+		}
+		if err := xml.Unmarshal(rec.Body.Bytes(), &body); err != nil || rec.Code != http.StatusOK || len(body.Media) != len(plan) {
+			t.Fatalf("detail HTTP %d: %v %s", rec.Code, err, rec.Body.String())
+		}
+		return body.Media
+	}
+	before := read()
+	for i, variant := range plan {
+		row := before[i]
+		want := variant.Info
+		if row.Bitrate != want.BitrateKbps || row.Part.Bitrate != want.BitrateKbps ||
+			row.Resolution != "1080" || row.VideoCodec != want.Video().Codec ||
+			row.AudioCodec != plexCodec(want.Streams[1].Codec) || row.Channels != want.Streams[1].Channels ||
+			row.Part.Container != "mkv" || len(row.Part.Streams) != 2 {
+			t.Fatalf("Media[%d] lost release facts: %+v", i, row)
+		}
+		video, audio := row.Part.Streams[0], row.Part.Streams[1]
+		if video.Codec != row.VideoCodec || strings.Contains(video.Title, "()") ||
+			audio.Language != "eng" || audio.Channels != row.Channels || !strings.Contains(audio.Title, "English") {
+			t.Fatalf("Media[%d] lost stream facts: %+v", i, row.Part.Streams)
+		}
+	}
+	// Exact release admission saves the release and probe without a logical
+	// slot selector. The same file is also listed as the same-quality slot.
+	ik := playIdentityKey{userID: ownerUser.ID, clientID: clientID, key: key}
+	f.srv.playIDs.admit(ik, before[2].ID, "mobile-play", exact.Release.ID, true, f.srv.now())
+	f.srv.endVersionFlow(context.Background(), ik)
+	probed := core.CloneMediaInfo(exact.Info)
+	probed.Estimated, probed.SyntheticBitrate, probed.BitrateKbps = false, false, 32800
+	pb.resumed[key] = listResumedEntry{info: probed, rel: exact.Release}
+	after := read()
+	if after[0].VideoCodec != "hevc" || after[0].Bitrate != 27400 ||
+		after[0].Selected != 0 || after[1].Selected != 0 || after[3].Selected != 0 ||
+		after[2].ID != before[2].ID || after[2].Selected != 1 || after[2].Part.Selected != 1 || after[2].Bitrate != 32800 {
+		t.Fatalf("detail lost Auto facts or the exact choice after Stop: %+v", after)
+	}
+}
 
 // This provider describes settings independently of its discovery cache.
 // The Plex layer must project the supplied identities, not infer a count.
