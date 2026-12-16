@@ -32,6 +32,7 @@ export interface ProwlarrImportProvenance {
 }
 
 export interface Indexer {
+  nzbGetHandoff?: boolean;
   id: string;
   name: string;
   url: string;
