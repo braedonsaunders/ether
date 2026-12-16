@@ -882,6 +882,13 @@ func (c *KindCatalog) BrowseBatch(ctx context.Context, lib core.Library, queries
 	return out, nil
 }
 
+// RefreshOnOpen is called after the experience authorizes an owner library page.
+func (c *KindCatalog) RefreshOnOpen(ctx context.Context, lib core.Library) {
+	if c != nil && c.items != nil && lib.Source == core.LibraryPlugin {
+		c.items.RefreshOnOpen(ctx, lib.ID)
+	}
+}
+
 // Browse implements experience.PluginLibraries. It reads strictly from the
 // pluginitems store and never invokes the plugin runtime.
 func (c *KindCatalog) Browse(ctx context.Context, lib core.Library, q frontend.ItemQuery, cursor string, limit int) (experience.PluginBrowsePage, error) {

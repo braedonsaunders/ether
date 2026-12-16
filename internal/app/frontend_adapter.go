@@ -469,6 +469,9 @@ func (a *App) adapterKindBrowse() func(ctx context.Context, pluginID string, vie
 			noTotal, cheapTotal = false, false
 		}
 		items := a.pluginsRT.pluginitems
+		if viewer.IsOwner && q.Cursor == "" && q.ParentID == "" && q.Query == "" {
+			items.RefreshOnOpen(ctx, lib.ID)
+		}
 		policy, err := items.LibraryPolicy(ctx, lib)
 		if err != nil {
 			return core.KindPage{}, err

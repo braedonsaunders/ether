@@ -1515,6 +1515,14 @@ func (s *Service) pluginLibraryItems(ctx context.Context, v *core.User, lib core
 	if err != nil {
 		return core.Page{}, err
 	}
+	if v != nil && v.IsOwner && !q.CountOnly && q.Offset == 0 && q.After == 0 &&
+		strings.TrimSpace(q.Filter.Query) == "" {
+		if refresher, ok := s.d.PluginLibraries.(interface {
+			RefreshOnOpen(context.Context, core.Library)
+		}); ok {
+			refresher.RefreshOnOpen(ctx, lib)
+		}
+	}
 	page.Expanding = expanding
 	return page, nil
 }

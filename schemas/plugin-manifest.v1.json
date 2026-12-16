@@ -1800,6 +1800,9 @@
                       "mode": {
                         "type": "string"
                       },
+                      "onOpen": {
+                        "type": "boolean"
+                      },
                       "refresh": {
                         "type": "string"
                       },

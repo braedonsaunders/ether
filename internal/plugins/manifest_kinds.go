@@ -692,6 +692,9 @@ func validateMediaKind(m Manifest, k MediaKindMeta, base string, hasProvider boo
 	default:
 		add(base+".sync.mode", "must be pull or push")
 	}
+	if k.Sync.OnOpen && k.Sync.Mode != KindSyncPull {
+		add(base+".sync.onOpen", "only pull kinds refresh when the library opens")
+	}
 	if k.Sync.Refresh != "" {
 		if k.Sync.Mode != KindSyncPull {
 			add(base+".sync.refresh", "only pull kinds refresh on a schedule")

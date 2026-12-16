@@ -396,9 +396,52 @@ func (m *Manager) handleContentIntegration(w http.ResponseWriter, r *http.Reques
 		if err != nil || resp.Status != 200 || json.Unmarshal(resp.Body, &test) != nil {
 			test = TestResult{Message: "The integration did not pass its connection test."}
 		}
-		// Test responses may only communicate a verdict. Providers can include
-		// authentication material in their error messages.
-		writeJSON(w, http.StatusOK, map[string]bool{"ok": test.OK})
+		result := map[string]any{"ok": test.OK}
+		// Dynamic settings may expose bounded choices from their own setup
+		// test. Other test output remains private.
+		if test.OK && len(resp.Body) <= 256*1024 {
+			type choice struct {
+				Value string `json:"value"`
+				Label string `json:"label"`
+			}
+			var dynamic struct {
+				Options map[string][]choice `json:"options"`
+			}
+			if json.Unmarshal(resp.Body, &dynamic) == nil {
+				var secrets []string
+				host := m.HostFor(rec.ID)
+				for _, name := range settingsSecrets(rec) {
+					if value, err := host.SecretGet(ctx, name); err == nil && value != "" {
+						secrets = append(secrets, value)
+					}
+				}
+				options := make(map[string][]choice)
+				for _, field := range status.Fields {
+					name, _ := field["optionsFrom"].(string)
+					choices, ok := dynamic.Options[name]
+					if name == "" || !ok || len(choices) > 500 {
+						continue
+					}
+					options[name] = []choice{}
+					for _, opt := range choices {
+						if len(opt.Value) == 0 || len(opt.Value) > 128 || len(opt.Label) == 0 || len(opt.Label) > 256 {
+							continue
+						}
+						if slices.ContainsFunc(secrets, func(secret string) bool {
+							return secret == opt.Value || secret == opt.Label ||
+								len(secret) >= 4 && (strings.Contains(opt.Value, secret) || strings.Contains(opt.Label, secret))
+						}) {
+							continue
+						}
+						options[name] = append(options[name], opt)
+					}
+				}
+				if len(options) > 0 {
+					result["options"] = options
+				}
+			}
+		}
+		writeJSON(w, http.StatusOK, result)
 		return
 	}
 	var patch struct {

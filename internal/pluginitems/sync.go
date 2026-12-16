@@ -138,6 +138,27 @@ func (s *Service) IsSyncRunning(pluginID, kindKey string) bool {
 // long-lived background context (never tied to an HTTP request) so switching
 // console tabs or proxies timing out never cancel the walk. If a sync is
 // already running for (pluginID, kindKey), alreadyRunning is true.
+// RefreshOnOpen queues a sync after an authorized owner opens a pull library.
+func (s *Service) RefreshOnOpen(ctx context.Context, libraryID core.LibraryID) {
+	rec, err := s.GetKindByLibrary(ctx, libraryID)
+	if err != nil || !rec.Decl.Sync.OnOpen || rec.Decl.Sync.Mode != plugins.KindSyncPull {
+		return
+	}
+	key := workerKey(rec.PluginID, rec.KindKey)
+	now := s.now()
+	s.workersMu.Lock()
+	if now.Sub(s.openSyncLast[key]) < time.Minute {
+		s.workersMu.Unlock()
+		return
+	}
+	if s.openSyncLast == nil {
+		s.openSyncLast = map[string]time.Time{}
+	}
+	s.openSyncLast[key] = now
+	s.workersMu.Unlock()
+	s.StartManualSync(rec.PluginID, rec.KindKey, SyncOptions{})
+}
+
 func (s *Service) StartManualSync(pluginID, kindKey string, opts SyncOptions) (<-chan SyncRunResult, bool) {
 	opts.Manual = true
 	key := workerKey(pluginID, kindKey)
@@ -587,7 +608,7 @@ func (s *Service) syncInitialWalk(ctx context.Context, caller Caller, rec KindRe
 		return res, err
 	}
 	// Probe /changes with empty cursor to capture baseline NextCursor if supported.
-	page, notSupp, _, err := s.callKindChanges(ctx, caller, rec.PluginID, rec.KindKey, "", 1)
+	page, notSupp, _, err := s.callKindChanges(ctx, caller, rec.PluginID, rec.KindKey, "", 1, false)
 	if err == nil && !notSupp && page.NextCursor != "" {
 		res.NextCursor = page.NextCursor
 	}
@@ -633,9 +654,9 @@ func (s *Service) syncViaChanges(ctx context.Context, caller Caller, rec KindRec
 	const pageLimit = 1000
 	seenCursors := map[string]bool{sinceCursor: true}
 	for pageNum := 1; ; pageNum++ {
-		page, notSupp, retryAfter, err := s.callKindChanges(ctx, caller, rec.PluginID, rec.KindKey, cursor, DefaultChangesLimit)
+		page, notSupp, retryAfter, err := s.callKindChanges(ctx, caller, rec.PluginID, rec.KindKey, cursor, DefaultChangesLimit, opts.Manual)
 		for attempt := 0; err != nil && waitRetryAfter(ctx, retryAfter, attempt); attempt++ {
-			page, notSupp, retryAfter, err = s.callKindChanges(ctx, caller, rec.PluginID, rec.KindKey, cursor, DefaultChangesLimit)
+			page, notSupp, retryAfter, err = s.callKindChanges(ctx, caller, rec.PluginID, rec.KindKey, cursor, DefaultChangesLimit, opts.Manual)
 		}
 		if retryAfter > res.RetryAfter {
 			res.RetryAfter = retryAfter
@@ -1371,12 +1392,13 @@ func (s *Service) callKindBrowse(ctx context.Context, caller Caller, pluginID, k
 	return page, retryAfter, err
 }
 
-func (s *Service) callKindChanges(ctx context.Context, caller Caller, pluginID, kindKey, cursor string, limit int) (core.KindChangePage, bool, time.Duration, error) {
+func (s *Service) callKindChanges(ctx context.Context, caller Caller, pluginID, kindKey, cursor string, limit int, onDemand bool) (core.KindChangePage, bool, time.Duration, error) {
 	req := struct {
 		Cursor     string `json:"cursor,omitempty"`
 		SinceToken string `json:"since_token,omitempty"`
 		Limit      int    `json:"limit"`
-	}{Cursor: cursor, SinceToken: cursor, Limit: limit}
+		OnDemand   bool   `json:"onDemand,omitempty"`
+	}{Cursor: cursor, SinceToken: cursor, Limit: limit, OnDemand: onDemand}
 	var page core.KindChangePage
 	unsupported, retryAfter, err := s.callSyncRoute(ctx, caller, pluginID, kindKey, "changes", req, &page)
 	return page, unsupported, retryAfter, err
