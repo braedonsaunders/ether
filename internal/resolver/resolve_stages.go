@@ -100,20 +100,33 @@ func (s *Service) validateAutoSlate(ctx context.Context, candidates []candidate,
 // rescueCandidates is the single discovery/ranking path for both empty-search
 // and failed-health rescues. It never reconsiders already observed releases.
 func (s *Service) rescueCandidates(ctx context.Context, req core.ResolveRequest, search core.SearchRequest, profile core.QualityProfile, seen []core.Release, trace *Trace, pinID, trigger string) ([]candidate, []core.Release, bool, error) {
+	return s.rankRescue(ctx, req, search, profile, seen, trace, pinID, trigger, s.discoverRescue(ctx, search))
+}
+
+type rescueAnswer struct {
+	releases []core.Release
+	path     string
+	elapsed  time.Duration
+}
+
+func (s *Service) discoverRescue(ctx context.Context, search core.SearchRequest) rescueAnswer {
 	started := time.Now()
-	rescueCtx := ctx
 	if pool, _ := ctx.Value(unverifiedPoolKey{}).(*unverifiedPool); pool != nil && !pool.playDeadline.IsZero() {
 		var cancel context.CancelFunc
-		rescueCtx, cancel = context.WithDeadline(ctx, pool.playDeadline)
+		ctx, cancel = context.WithDeadline(ctx, pool.playDeadline)
 		defer cancel()
 	}
-	rescued, path := s.searchRescue(rescueCtx, search)
+	releases, path := s.searchRescue(ctx, search)
+	return rescueAnswer{releases: releases, path: path, elapsed: time.Since(started)}
+}
+
+func (s *Service) rankRescue(ctx context.Context, req core.ResolveRequest, search core.SearchRequest, profile core.QualityProfile, seen []core.Release, trace *Trace, pinID, trigger string, answer rescueAnswer) ([]candidate, []core.Release, bool, error) {
 	trace.RescueTrigger = trigger
-	trace.RescueDuration = time.Since(started)
-	if path != "" {
-		trace.Discovery = append(trace.Discovery, DiscoveryTrace{Path: path, Count: len(rescued), Rescue: true})
+	trace.RescueDuration = answer.elapsed
+	if answer.path != "" {
+		trace.Discovery = append(trace.Discovery, DiscoveryTrace{Path: answer.path, Count: len(answer.releases), Rescue: true})
 	}
-	extra := novelReleases(seen, rescued)
+	extra := novelReleases(seen, answer.releases)
 	if len(extra) == 0 {
 		return nil, seen, false, nil
 	}

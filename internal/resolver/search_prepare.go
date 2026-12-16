@@ -357,7 +357,8 @@ func (p *searchPreparation) startFeed() {
 // as a hedge once the first has run past healthHedgeDelay, so a healthy
 // title normally costs one grab.
 func (p *searchPreparation) pumpLocked() {
-	if p.deferValidation || channelAvailabilityCheck(p.ctx) || core.PlaybackAudioSearch(p.ctx) != nil {
+	playChecks := p.ctx.Value(autoPlayChecksKey{}) != nil
+	if (p.deferValidation && !playChecks) || channelAvailabilityCheck(p.ctx) || core.PlaybackAudioSearch(p.ctx) != nil {
 		return
 	}
 	background := core.SpeculativeIndexerWork(p.ctx) || core.IsBackgroundCheck(p.ctx)
@@ -365,10 +366,12 @@ func (p *searchPreparation) pumpLocked() {
 		return
 	}
 	active, activeGrabs := 0, 0
+	failed := false
 	var youngestGrab time.Time
 	for id, c := range p.byID {
 		select {
 		case <-c.done:
+			failed = failed || !c.result.healthy || c.result.err != nil
 		default:
 			active++
 			if spendsGrab(p.releases[id]) {
@@ -380,7 +383,10 @@ func (p *searchPreparation) pumpLocked() {
 		}
 	}
 	var hedgeAt time.Time
-	playChecks := p.ctx.Value(autoPlayChecksKey{}) != nil
+	// Once the lead's hedge delay expires, fill both available backup slots
+	// without giving the third candidate a second serial delay.
+	hedgeOpen := playChecks && (failed || activeGrabs > 1 ||
+		!youngestGrab.IsZero() && time.Since(youngestGrab) >= coldPlayGrabDelay)
 	width := 4
 	if playChecks {
 		// Discovery and ranked validation share the foreground check slots.
@@ -393,6 +399,9 @@ func (p *searchPreparation) pumpLocked() {
 	for _, c := range p.ranked {
 		if active >= width || len(p.byID) >= limit {
 			break
+		}
+		if p.deferValidation && !p.svc.stagedHealthFor(p.ctx, c.rel, false) {
+			continue
 		}
 		if c.rel.OpensOnDemand() || p.svc.recentlyUncachedTorrent(c.rel) || (spendsGrab(c.rel) && background && !core.SpeculativeGrabsAllowed(p.ctx)) {
 			// Each open makes the add-on fetch the release: ranked
@@ -422,12 +431,13 @@ func (p *searchPreparation) pumpLocked() {
 				delay, grabLimit = coldPlayGrabDelay, width
 			}
 			at := youngestGrab.Add(delay)
-			if activeGrabs >= grabLimit || time.Now().Before(at) {
+			if activeGrabs >= grabLimit || (!hedgeOpen && time.Now().Before(at)) {
 				if activeGrabs < grabLimit && (hedgeAt.IsZero() || at.Before(hedgeAt)) {
 					hedgeAt = at
 				}
 				continue
 			}
+			hedgeOpen = playChecks
 		}
 		check := p.startDiscoveryCheckLocked(c.rel, identity, playChecks)
 		active++
@@ -485,7 +495,7 @@ func (p *searchPreparation) refillAfter(check *candidateCheck) {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if check != p.coldLead || time.Since(p.first) >= discoveryWindow {
+	if check != p.coldLead || p.ctx.Value(autoPlayChecksKey{}) != nil || time.Since(p.first) >= discoveryWindow {
 		p.pumpLocked()
 	}
 }
@@ -1240,7 +1250,7 @@ func (p *searchPreparation) attach(cs []candidate) {
 		if original, ok := p.releases[r.ID]; ok && original.Name == r.Name && original.Size == r.Size && original.NZBURL == r.NZBURL && original.Protocol == r.Protocol {
 			check := p.byID[r.ID]
 			// Full discovery can refine the file to select from a pack.
-			if check == p.coldLead && (original.NZBRef != r.NZBRef || !reflect.DeepEqual(original.Target, r.Target)) {
+			if protocolOf(r) == core.ProtocolUsenet && (original.NZBRef != r.NZBRef || !reflect.DeepEqual(original.Target, r.Target)) {
 				return
 			}
 			c.prepared = check

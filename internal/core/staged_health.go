@@ -36,6 +36,7 @@ type StagedHealth struct {
 
 	started  atomic.Bool
 	finished chan struct{}
+	cancel   context.CancelFunc
 	err      error
 }
 
@@ -44,9 +45,23 @@ type StagedHealth struct {
 // run the whole sample before answering (for example while STAT replies are
 // untrusted), and then never marks it.
 func (s *StagedHealth) MarkStarted() {
+	s.MarkStartedWithCancel(nil)
+}
+
+// MarkStartedWithCancel lets the selector retire a background check whose
+// release lost the race.
+func (s *StagedHealth) MarkStartedWithCancel(cancel context.CancelFunc) {
 	if s != nil {
+		s.cancel = cancel
 		s.finished = make(chan struct{})
 		s.started.Store(true)
+	}
+}
+
+// Cancel retires a background stage when its release is no longer needed.
+func (s *StagedHealth) Cancel() {
+	if s.Started() && s.cancel != nil {
+		s.cancel()
 	}
 }
 

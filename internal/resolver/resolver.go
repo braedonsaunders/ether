@@ -1833,7 +1833,15 @@ func (s *Service) resolvePass(ctx context.Context, req core.ResolveRequest, prof
 	if core.ExplicitPlay(ctx) && playbackSearch(ctx) && core.IsAutoVersionSelector(req.Prefer) && !req.PreferredOnly &&
 		pin == nil && titleVC == nil && showVC == nil && !req.Client.Download && !req.Client.OriginalDownload &&
 		req.Client.BroadcastBitrateKbps == 0 && !core.IsSpeculative(ctx) && !core.IsBackgroundCheck(ctx) && !core.DiscNavigation(ctx) {
-		ctx = context.WithValue(ctx, autoPlayChecksKey{}, make(chan struct{}, coldPlayCheckLimit))
+		checks := &autoPlayChecks{slots: make(chan struct{}, coldPlayCheckWidth(s.resolverCfg().HealthRace))}
+		ctx = context.WithValue(ctx, autoPlayChecksKey{}, checks)
+		defer func() {
+			var winner *core.StagedHealth
+			if resolved != nil {
+				winner = resolved.StagedHealth
+			}
+			checks.cancelLosingStages(winner)
+		}()
 	}
 	recheckingProbe, _ := ctx.Value(playProbeRecheckKey{}).(bool)
 	early := newSearchPreparation(ctx, s, req, sreq, profile, pinID, waitForLocal)
@@ -2673,6 +2681,43 @@ func (s *Service) resolvePass(ctx context.Context, req core.ResolveRequest, prof
 		budgetErr = optimisticErr
 		optimisticErr = nil
 	}
+	// A short slate can run out of independent sources while the indexers
+	// are still answering alternative queries. Start one rescue after the
+	// hedge delay. Rank its rows only if the primary slate cannot play.
+	var rescueReady <-chan rescueAnswer
+	if coldPlay(ctx) && rcfg.HealthRace != 1 && !rescueTried && searchErr == nil &&
+		!core.CachedIndexerSearch(ctx) && len(cands) > 0 && len(cands) <= 2 && !cands[0].verified &&
+		protocolOf(cands[0].rel) == core.ProtocolUsenet {
+		rescueCtx, cancel := context.WithCancel(ctx)
+		answer := make(chan rescueAnswer, 1)
+		rescueReady = answer
+		defer func() {
+			cancel()
+			<-answer
+		}()
+		go func(search core.SearchRequest, seen []core.Release) {
+			defer close(answer)
+			defer early.recoverSearchPanic("cold rescue search", func(error) {
+				answer <- rescueAnswer{path: "live-partial"}
+			})
+			timer := time.NewTimer(coldPlayGrabDelay)
+			defer timer.Stop()
+			select {
+			case <-rescueCtx.Done():
+			case <-timer.C:
+				found := s.discoverRescue(rescueCtx, search)
+				if rescueCtx.Err() == nil && !pastPlayDeadlineWithUnverified(rescueCtx) {
+					// Discovery checks occupy the same slots as the initial slate.
+					// The rescue path will adopt checks for matching file targets.
+					if extra := novelReleases(seen, found.releases); len(extra) > 0 {
+						early.arrived(extra)
+						early.startFeed()
+					}
+				}
+				answer <- found
+			}
+		}(sreq, slices.Clone(results))
+	}
 	primaryUncached := false
 	for batch := cands; ; {
 		check, lower := splitDowngrades(batch, reference)
@@ -2757,7 +2802,17 @@ func (s *Service) resolvePass(ctx context.Context, req core.ResolveRequest, prof
 		core.NoteSearchIncomplete(ctx)
 	} else if !rescueTried && searchErr == nil && ctx.Err() == nil {
 		rescueTried = true
-		rescueCands, updatedResults, rejected, rerr := s.rescueCandidates(ctx, req, sreq, profile, results, &trace, pinID, "no-accepted-primary")
+		var answer rescueAnswer
+		if rescueReady == nil {
+			answer = s.discoverRescue(ctx, sreq)
+		} else {
+			select {
+			case answer = <-rescueReady:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		rescueCands, updatedResults, rejected, rerr := s.rankRescue(ctx, req, sreq, profile, results, &trace, pinID, "no-accepted-primary", answer)
 		results = updatedResults
 		clientRejected = clientRejected || rejected
 		if rerr != nil {
@@ -2767,6 +2822,7 @@ func (s *Service) resolvePass(ctx context.Context, req core.ResolveRequest, prof
 			var rescueChecks candidateChecks
 			defer rescueChecks.close()
 			at := time.Now()
+			early.attach(rescueCands)
 			rescueCands = s.prepareSources(ctx, rescueCands, req.Title, &trace, &rescueChecks)
 			rankAutoVideoCopy(rescueCands)
 			preferScreenFit(rescueCands, early.req)

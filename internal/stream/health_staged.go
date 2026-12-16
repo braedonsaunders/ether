@@ -93,7 +93,6 @@ func (e *Engine) startStagedHealth(parent context.Context, st stagedStart) bool 
 	st.rel.refs++ // held until the background stage ends
 	e.wg.Add(1)
 	e.mu.Unlock()
-	st.staged.MarkStarted()
 
 	deadline := time.Now().Add(stagedHealthTimeout)
 	if st.staged.RequireBeforePlayback {
@@ -104,6 +103,7 @@ func (e *Engine) startStagedHealth(parent context.Context, st stagedStart) bool 
 		}
 	}
 	ctx, cancel := context.WithDeadline(context.WithoutCancel(parent), deadline)
+	st.staged.MarkStartedWithCancel(cancel)
 	stop := context.AfterFunc(e.ctx, cancel)
 	ctx = core.WithBackgroundBudget(ctx, nil)
 	ctx, evidence := core.WithReleaseEvidence(ctx)

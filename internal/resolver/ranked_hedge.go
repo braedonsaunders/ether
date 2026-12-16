@@ -32,7 +32,7 @@ const (
 
 const (
 	coldPlayCheckLimit = 3
-	coldPlayGrabDelay  = 350 * time.Millisecond
+	coldPlayGrabDelay  = 600 * time.Millisecond
 )
 
 func coldPlayCheckWidth(race int) int {

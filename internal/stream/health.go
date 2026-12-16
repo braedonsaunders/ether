@@ -259,12 +259,16 @@ func (e *Engine) CheckRelease(ctx context.Context, releaseID string, nzbData []b
 		elapsed time.Duration
 	}
 	par2VerifyCh := make(chan par2Result, 1)
+	var openingDone <-chan struct{}
 	var ready planned
 	var res statResult
 	gotStats, gotPlan, gotPar2 := false, false, false
 	par2VerifyStarted := false
 	defer func() {
 		cancelStats()
+		if openingDone != nil {
+			<-openingDone
+		}
 		if !gotStats {
 			reason := trace.FailReason
 			record(<-statCh)
@@ -357,6 +361,25 @@ func (e *Engine) CheckRelease(ctx context.Context, releaseID string, nzbData []b
 					finalCh <- sample(sctx, files)
 				}(ready.p.vols)
 			}
+			// Warm the actual media offset, which can differ from the
+			// first NZB article for archived and multipart releases. Store
+			// decoded segments through the same cache the playback open reads.
+			if staged != nil && ready.p.size > 0 && ready.p.kind != kindArchiveRaw {
+				done := make(chan struct{})
+				openingDone = done
+				go func(p *plan) {
+					defer close(done)
+					started := time.Now()
+					var first [1]byte
+					openingFetch := fo
+					// A vault-backed open can use a different in-memory
+					// release key, but shares this release's disk slots.
+					openingFetch.drain = true
+					n, err := readPlan(planCtx, e, rel, p, first[:], 0, healthPriority(planCtx), openingFetch)
+					e.log.DebugContext(planCtx, "Usenet health opening read", "release_ref", logredact.Fingerprint(releaseID),
+						"bytes", n, "elapsed_ms", time.Since(started).Milliseconds(), "outcome", logredact.ErrorKind(err))
+				}(ready.p)
+			}
 			// Beside the STAT/BODY probes and early warm-up still running:
 			// verify the first volume's head (fetched by the plan) against PAR2.
 			if done, perr := ready.p.par2Verdict(); done {
@@ -394,7 +417,14 @@ func (e *Engine) CheckRelease(ctx context.Context, releaseID string, nzbData []b
 		core.ReleaseEvidenceFrom(ctx).ConfirmMissing(res.out.absentID)
 		return false, fmt.Errorf("stream: %d of %d sampled articles of %s missing: %w", res.out.missing, res.out.total, p.name, core.ErrArticleMissing)
 	}
+	awaitOpening := func() {
+		if openingDone != nil {
+			<-openingDone
+			openingDone = nil
+		}
+	}
 	if !res.staged {
+		awaitOpening()
 		return true, nil
 	}
 	// The first stage passed: Play may start while the rest of the same
@@ -411,6 +441,7 @@ func (e *Engine) CheckRelease(ctx context.Context, releaseID string, nzbData []b
 		return false, ErrClosed
 	}
 	backgroundLog = true
+	awaitOpening()
 	return true, nil
 }
 

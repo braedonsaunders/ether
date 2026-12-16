@@ -603,7 +603,10 @@ func (s *Service) validateRanked(ctx context.Context, cands []candidate, tr *Tra
 			return equivalentHedge(cands[lead], cands[other], margin)
 		},
 		ImmediateOvertake: func(lead, other int) bool {
-			return !cold && s.immediateCachedHedge(cands[lead], cands[other], margin)
+			if cold {
+				return equivalentHedge(cands[lead], cands[other], margin) && earlyEquivalent(cands[lead], cands[other])
+			}
+			return s.immediateCachedHedge(cands[lead], cands[other], margin)
 		},
 		SpendsGrab: func(i int) bool {
 			return (!cold || cands[i].prepared == nil) && spendsGrab(cands[i].rel)
