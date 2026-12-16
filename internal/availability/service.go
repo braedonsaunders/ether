@@ -548,7 +548,7 @@ func (s *Service) cycle(ctx context.Context, seedDiscovery bool) error {
 			}
 		}
 	}
-	if s.hasGateTable && s.checksEnabled(cfg) {
+	if s.hasGateTable && (cfg.Verify || (monitor && s.checksEnabled(cfg))) {
 		_, err := s.reviewCarriedGates(ctx)
 		if err != nil && !benign(err) {
 			s.log.Warn("availability gate review failed", "error", err)
@@ -669,12 +669,18 @@ func (s *Service) verifyPass(parent context.Context, freeOnly bool) (bool, error
 	if gateExclude != "" {
 		args = append(args, gp)
 	}
-	// A config change reconsiders retained releases without querying an indexer.
-	rows, err := s.db.QueryContext(parent, `SELECT id,rating_key,source_id,generation,payload,policy,attempts,revision,check_at,check_result,check_scope FROM (
- SELECT id,rating_key,source_id,generation,payload,policy,attempts,revision,check_at,check_result,check_scope,priority,first_seen,
+	// Rank narrow rows. Read sealed descriptors only for the selected batch.
+	// A config change reconsiders retained releases without an indexer query.
+	rows, err := s.db.QueryContext(parent, `WITH selected AS (
+ SELECT id,rating_key,source_id,priority,first_seen FROM (
+ SELECT id,rating_key,source_id,priority,first_seen,
  ROW_NUMBER() OVER (PARTITION BY rating_key ORDER BY CASE WHEN check_result='verified' AND check_at>? THEN 0 WHEN verified_at=0 THEN 1 ELSE 2 END,last_seen DESC,id) AS position
  FROM availability_releases AS release WHERE `+where+` AND (`+strings.Join(allowed, " OR ")+`)`+gateExclude+`
- ) AS candidates WHERE position=1 ORDER BY priority DESC,first_seen DESC LIMIT 256`, args...)
+ ) AS candidates WHERE position=1 ORDER BY priority DESC,first_seen DESC LIMIT 256
+ )
+ SELECT r.id,r.rating_key,r.source_id,r.generation,r.payload,r.policy,r.attempts,r.revision,r.check_at,r.check_result,r.check_scope
+ FROM selected s JOIN availability_releases r ON (r.id,r.rating_key,r.source_id)=(s.id,s.rating_key,s.source_id)
+ ORDER BY s.priority DESC,s.first_seen DESC`, args...)
 	if err != nil {
 		return false, err
 	}
@@ -710,13 +716,33 @@ func (s *Service) verifyPass(parent context.Context, freeOnly bool) (bool, error
 	for _, k := range s.verifiedKeys(parent) {
 		fresh[k] = true
 	}
+	var open map[core.RatingKey]bool
+	if s.hasGateTable && gp != "" {
+		keys := make([]core.RatingKey, len(work))
+		for i, q := range work {
+			keys[i] = q.key
+		}
+		filter := "g.policy=? AND g.closed=0 AND "
+		if cfg.Verify {
+			filter += "g.source_id<>'" + searchEvidenceSource + "' AND "
+		}
+		open = s.gateKeys(parent, filter, []any{gp}, keys)
+	}
+	deferFresh := []any{now + int64((6 * time.Hour).Seconds()), policy}
 	for _, q := range work {
-		gateOpen := s.isGateOpenFor(parent, gp, q.key, cfg.Verify)
+		if fresh[q.key] && (!s.hasGateTable || open[q.key]) {
+			deferFresh = append(deferFresh, q.key)
+		}
+	}
+	if len(deferFresh) > 2 {
+		_, err := s.db.ExecContext(parent, `UPDATE availability_releases SET next_check=?,policy=? WHERE rating_key IN (`+store.Placeholders(len(deferFresh)-2)+`)`, deferFresh...)
+		if err != nil {
+			return false, err
+		}
+	}
+	for _, q := range work {
+		gateOpen := open[q.key]
 		if fresh[q.key] && (!s.hasGateTable || gateOpen) {
-			_, e := s.db.ExecContext(parent, `UPDATE availability_releases SET next_check=?,policy=? WHERE rating_key=?`, now+int64((6*time.Hour).Seconds()), policy, q.key)
-			if e != nil {
-				return false, e
-			}
 			continue
 		}
 		if gateOpen {

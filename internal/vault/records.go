@@ -27,6 +27,15 @@ CREATE INDEX vault_arr_pending_expiry ON vault_releases(last_used,key)
 `)
 }
 
+const coldAutomaticNZB = `kind='usenet' AND dead=0 AND uses<=1 AND owner_match=0
+ AND source NOT LIKE 'import:%' AND source NOT LIKE 'owner:%' AND source<>'legacy:nzb'`
+
+func init() {
+	store.RegisterAfter("vault_cold_nzb_retention", "vault")
+	store.Register("vault_cold_nzb_retention", 1,
+		`CREATE INDEX vault_cold_nzb_last_used ON vault_releases(last_used,key) WHERE `+coldAutomaticNZB+`; `)
+}
+
 // RetainArrStream promotes the payload in the transaction that publishes its
 // immutable stream descriptor. Retention survives removal of the history row.
 func RetainArrStream(ctx context.Context, tx *sql.Tx, k Key) error {
@@ -519,6 +528,34 @@ func (v *library) expireArrRetries(ctx context.Context, tx *sql.Tx) error {
  AND NOT EXISTS (SELECT 1 FROM vault_aliases a WHERE a.key=r.key
                  AND (a.indexer_id<>'import:arr-pending' OR a.release_id IN (SELECT id FROM pin_ids)))`,
 		cutoff, string(ids), quotaEvicted)
+	return err
+}
+
+// Expire unattended, unused payloads in a small batch before pack compaction.
+// Kept releases, imports and played copies retain the owner's library policy.
+func (v *library) expireColdNZBs(ctx context.Context, tx *sql.Tx) error {
+	cutoff := v.Now().Add(-180 * 24 * time.Hour).Unix()
+	var due bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM vault_releases WHERE `+coldAutomaticNZB+` AND last_used<?)`, cutoff).Scan(&due); err != nil || !due {
+		return err
+	}
+	ids, err := v.retainedIDs(ctx, tx)
+	if err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `
+ WITH pin_ids(id) AS (`+v.retainedIDRows()+`),
+ expired(key) AS (
+  SELECT r.key FROM vault_releases r WHERE `+coldAutomaticNZB+` AND r.last_used<?
+  AND NOT EXISTS (SELECT 1 FROM pin_ids p
+             WHERE p.id IN (r.key,'vault-'||r.key,'vault-record:'||r.key,NULLIF(r.cache_id,'')))
+  AND NOT EXISTS (SELECT 1 FROM vault_aliases a WHERE a.key=r.key
+             AND (a.indexer_id LIKE 'import:%'
+                  OR a.release_id IN (SELECT id FROM pin_ids)))
+  AND `+outsidePluginNZBQuota+`
+  ORDER BY r.last_used,r.key LIMIT 1000
+ )
+ UPDATE vault_releases SET dead=? WHERE key IN (SELECT key FROM expired)`, string(ids), cutoff, quotaEvicted)
 	return err
 }
 

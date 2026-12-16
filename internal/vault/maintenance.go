@@ -203,7 +203,10 @@ func PinPacks(ctx context.Context, db *sql.DB) (func(), error) {
 func (v *library) Compact(ctx context.Context) error {
 	started := v.Now()
 	if err := v.write(ctx, func(tx *sql.Tx) error {
-		return v.expireArrRetries(ctx, tx)
+		if err := v.expireArrRetries(ctx, tx); err != nil {
+			return err
+		}
+		return v.expireColdNZBs(ctx, tx)
 	}); err != nil {
 		return err
 	}

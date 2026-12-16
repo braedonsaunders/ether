@@ -172,6 +172,10 @@ func (m *Manager) watchlistEpisode(ctx context.Context, show core.Title, pos cur
 	return nil, ctx.Err()
 }
 
+// A failed acknowledgement can be retried from the original queue even
+// after its local receipt ages out. Keep the newest completed work first.
+const maxWarmReceipts = 8192
+
 var errWatchlistCompletion = errors.New("Could not update the watchlist warm queue")
 
 // A receipt carries only the identity needed to acknowledge a processed event.
@@ -183,6 +187,20 @@ type warmReceipt struct {
 
 func (intent WarmIntent) receipt() warmReceipt {
 	return warmReceipt{UserID: intent.UserID, Key: intent.Key, Revision: intent.Revision}
+}
+
+func boundedWarmReceipts(receipts []warmReceipt) []warmReceipt {
+	seen := make(map[warmReceipt]bool)
+	kept := make([]warmReceipt, 0, min(len(receipts), maxWarmReceipts))
+	for i := len(receipts) - 1; i >= 0 && len(kept) < maxWarmReceipts; i-- {
+		receipt := receipts[i]
+		if !seen[receipt] {
+			seen[receipt] = true
+			kept = append(kept, receipt)
+		}
+	}
+	slices.Reverse(kept)
+	return kept
 }
 
 func (m *Manager) hasReceipt(intent WarmIntent) bool {
@@ -197,7 +215,7 @@ func (m *Manager) finishIntent(ctx context.Context, intent WarmIntent) error {
 	}
 	if err := m.deps.WatchlistDone(ctx, intent); err != nil {
 		m.mu.Lock()
-		m.receipts = append(m.receipts, intent.receipt())
+		m.receipts = boundedWarmReceipts(append(m.receipts, intent.receipt()))
 		m.mu.Unlock()
 		return errors.Join(fmt.Errorf("%w: %w", errWatchlistCompletion, err), m.save())
 	}

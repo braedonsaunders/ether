@@ -949,7 +949,7 @@ func (m *Manager) initialize(b []byte, st Status) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.items = make(map[core.RatingKey]Item, len(doc.Items))
-	m.receipts = doc.Receipts
+	m.receipts = boundedWarmReceipts(doc.Receipts)
 	for _, it := range doc.Items {
 		if it.Key != 0 {
 			m.items[it.Key] = it
