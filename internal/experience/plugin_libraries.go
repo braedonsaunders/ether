@@ -47,9 +47,6 @@ type PluginItemView struct {
 	Unavailable  *core.ItemUnavailable
 }
 
-// PluginLibraries supplies unified library metadata (builtin, filter, and
-// plugin) and store-backed plugin item operations to Service without coupling
-// package experience to plugins, pluginitems, or libraries.
 func (s *Service) queueOwnerLibraryOpen(ctx context.Context, viewer *core.User, lib core.Library) {
 	if viewer == nil || !viewer.IsOwner || lib.Source != core.LibraryPlugin {
 		return
@@ -61,6 +58,9 @@ func (s *Service) queueOwnerLibraryOpen(ctx context.Context, viewer *core.User, 
 	}
 }
 
+// PluginLibraries supplies unified library metadata (builtin, filter, and
+// plugin) and store-backed plugin item operations to Service without coupling
+// package experience to plugins, pluginitems, or libraries.
 type PluginLibraries interface {
 	Libraries(ctx context.Context) ([]core.Library, error)
 	Library(ctx context.Context, id core.LibraryID) (core.Library, error)
@@ -2956,7 +2956,7 @@ func (s *Service) pluginLibraryCandidateRowsForTab(ctx context.Context, v *core.
 	if lib.IsPluginBacked() && s.pluginTitlesHidden(v) {
 		return frontend.PluginShelfRows{}, false, false, nil
 	}
-	if _, preview := ctx.Value(pluginRowsTimeKey{}).(time.Time); !preview {
+	if opened, _ := ctx.Value(pluginRowsOpenKey{}).(bool); opened {
 		s.queueOwnerLibraryOpen(ctx, v, lib)
 	}
 	const (
@@ -3325,9 +3325,10 @@ func (s *Service) pluginLibraryCandidateRowsForTab(ctx context.Context, v *core.
 // placement, length, Look and the page's Hide watched
 // applied. tab "" is the first rows tab.
 func (s *Service) PluginLibraryRows(ctx context.Context, viewer *core.Viewer, dev core.Device, viewID, tab string) (frontend.PluginShelfRows, error) {
-	return s.PluginLibraryRowsAt(ctx, viewer, dev, viewID, tab, time.Time{})
+	return s.PluginLibraryRowsAt(context.WithValue(ctx, pluginRowsOpenKey{}, true), viewer, dev, viewID, tab, time.Time{})
 }
 
+type pluginRowsOpenKey struct{}
 type pluginRowsTimeKey struct{}
 
 func (s *Service) pluginRowsNow(ctx context.Context) time.Time {
