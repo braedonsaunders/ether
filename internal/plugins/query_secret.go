@@ -35,20 +35,16 @@ type querySecretTransport struct {
 	base http.RoundTripper
 }
 
-func (t querySecretTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	q := req.URL.Query()
-	names, marked := q[querySecretKey]
-	if !marked {
-		return t.base.RoundTrip(req)
-	}
-	if len(names) != 1 || !querySecretName.MatchString(names[0]) || req.URL.User != nil {
+func (h *host) queryWithSecret(ctx context.Context, target *url.URL) (url.Values, error) {
+	q := target.Query()
+	names := q[querySecretKey]
+	if len(names) != 1 || !querySecretName.MatchString(names[0]) || target.User != nil {
 		return nil, errQuerySecret
 	}
-	ctx := req.Context()
-	if err := t.host.allowNetworkURL(ctx, req.URL); err != nil {
+	if err := h.allowNetworkURL(ctx, target); err != nil {
 		return nil, err
 	}
-	secret, err := t.host.SecretGet(ctx, names[0])
+	secret, err := h.SecretGet(ctx, names[0])
 	if err != nil {
 		return nil, errQuerySecret
 	}
@@ -56,7 +52,7 @@ func (t querySecretTransport) RoundTrip(req *http.Request) (*http.Response, erro
 		Origin string            `json:"origin"`
 		Query  map[string]string `json:"query"`
 	}
-	if json.Unmarshal([]byte(secret), &credential) != nil || !safefetch.SameOrigin(credential.Origin, req.URL.String()) ||
+	if json.Unmarshal([]byte(secret), &credential) != nil || !safefetch.SameOrigin(credential.Origin, target.String()) ||
 		len(credential.Query) == 0 || len(credential.Query) > 16 {
 		return nil, errQuerySecret
 	}
@@ -66,6 +62,18 @@ func (t querySecretTransport) RoundTrip(req *http.Request) (*http.Response, erro
 			return nil, errQuerySecret
 		}
 		q.Set(name, value)
+	}
+	return q, nil
+}
+
+func (t querySecretTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if !req.URL.Query().Has(querySecretKey) {
+		return t.base.RoundTrip(req)
+	}
+	ctx := req.Context()
+	q, err := t.host.queryWithSecret(ctx, req.URL)
+	if err != nil {
+		return nil, err
 	}
 	wire := req.Clone(ctx)
 	wire.Header.Del("Referer")

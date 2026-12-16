@@ -134,10 +134,6 @@ func (s *Service) IsSyncRunning(pluginID, kindKey string) bool {
 	return false
 }
 
-// StartManualSync launches an owner-started SyncKind on the service's
-// long-lived background context (never tied to an HTTP request) so switching
-// console tabs or proxies timing out never cancel the walk. If a sync is
-// already running for (pluginID, kindKey), alreadyRunning is true.
 // RefreshOnOpen queues a sync after an authorized owner opens a pull library.
 func (s *Service) RefreshOnOpen(ctx context.Context, libraryID core.LibraryID) {
 	rec, err := s.GetKindByLibrary(ctx, libraryID)
@@ -159,6 +155,10 @@ func (s *Service) RefreshOnOpen(ctx context.Context, libraryID core.LibraryID) {
 	s.StartManualSync(rec.PluginID, rec.KindKey, SyncOptions{})
 }
 
+// StartManualSync launches an owner-started SyncKind on the service's
+// long-lived background context (never tied to an HTTP request) so switching
+// console tabs or proxies timing out never cancel the walk. If a sync is
+// already running for (pluginID, kindKey), alreadyRunning is true.
 func (s *Service) StartManualSync(pluginID, kindKey string, opts SyncOptions) (<-chan SyncRunResult, bool) {
 	opts.Manual = true
 	key := workerKey(pluginID, kindKey)

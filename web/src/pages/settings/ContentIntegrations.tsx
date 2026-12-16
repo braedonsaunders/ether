@@ -305,7 +305,7 @@ export function ContentIntegrationCards({
   async function loadSetupChoices(source: ContentService) {
     setBusy(source.id);
     try {
-      await update(source, { settings: editableValues(source, values) });
+      await update(source, { enabled: false, settings: editableValues(source, values) });
       setValues((current) => maskSavedSecrets(source, current));
       setOptions(await testSetup(source));
     } catch (error) {

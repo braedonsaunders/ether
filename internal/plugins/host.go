@@ -346,16 +346,22 @@ func (m *Manager) ArtworkNetworkPolicy(ctx context.Context, pluginID, artworkURL
 	if err != nil {
 		return "", nil, err
 	}
+	signed := HasQuerySecret(artworkURL)
 	return string(scope), func(ctx context.Context, u *url.URL) (context.Context, error) {
 		if u == nil || u.User != nil || u.Hostname() == "" || (u.Scheme != "https" && u.Scheme != "http") || m.CheckIndexerNetwork(u.Hostname()) != nil {
 			return ctx, ErrPermissionDenied
 		}
 		ctx = safefetch.WithoutMediaURLPolicy(ctx)
 		ctx = safefetch.WithTrustedOriginFor(ctx, "", u.String())
+		if signed {
+			if _, err := h.queryWithSecret(ctx, u); err != nil {
+				return ctx, err
+			}
+		}
 		if networkAllowedURL(network, u) || g.allowsLocalURL(u) || (operator && g.allowsOperatorURL(u)) {
 			return safefetch.WithTrustedHosts(ctx, trusted), nil
 		}
-		if HasQuerySecret(artworkURL) {
+		if signed {
 			return ctx, ErrPermissionDenied
 		}
 		// Ungranted local/LAN/IP hosts are refused immediately; public artwork
