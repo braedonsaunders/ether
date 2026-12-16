@@ -119,16 +119,23 @@ func RunCheckpointer(ctx context.Context, db *sql.DB, _ func() bool, onErr func(
 	if db == nil || DialectOf(db) == Postgres {
 		return
 	}
-	path, err := sqlitePath(ctx, db)
-	if err != nil || path == "" {
-		if err != nil && ctx.Err() == nil && onErr != nil {
-			onErr(err)
-		}
-		return
-	}
+	var path string
 	var last os.FileInfo
 	var lastCopied time.Time
 	for schedule.Wait(ctx, time.Now, walCheckpointInterval) {
+		if path == "" {
+			var err error
+			path, err = sqlitePath(ctx, db)
+			if err != nil {
+				if ctx.Err() == nil && onErr != nil {
+					onErr(err)
+				}
+				continue
+			}
+			if path == "" {
+				return
+			}
+		}
 		info, err := os.Stat(path + "-wal")
 		switch {
 		case os.IsNotExist(err):

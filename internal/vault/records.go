@@ -27,13 +27,13 @@ CREATE INDEX vault_arr_pending_expiry ON vault_releases(last_used,key)
 `)
 }
 
-const coldAutomaticNZB = `kind='usenet' AND dead=0 AND uses<=1 AND owner_match=0
+const coldAutomaticNZB = `kind='usenet' AND dead=0 AND uses<=1 AND owner_match=0 AND profile_fp=''
  AND source NOT LIKE 'import:%' AND source NOT LIKE 'owner:%' AND source<>'legacy:nzb'`
 
 func init() {
 	store.RegisterAfter("vault_cold_nzb_retention", "vault")
 	store.Register("vault_cold_nzb_retention", 1,
-		`CREATE INDEX vault_cold_nzb_last_used ON vault_releases(last_used,key) WHERE `+coldAutomaticNZB+`; `)
+		`CREATE INDEX vault_cold_nzb_last_used ON vault_releases(last_used,key) WHERE `+coldAutomaticNZB+`;`)
 }
 
 // RetainArrStream promotes the payload in the transaction that publishes its
@@ -531,7 +531,7 @@ func (v *library) expireArrRetries(ctx context.Context, tx *sql.Tx) error {
 	return err
 }
 
-// Expire unattended, unused payloads in a small batch before pack compaction.
+// Expire unused, automatically collected payloads in a small batch before pack compaction.
 // Kept releases, imports and played copies retain the owner's library policy.
 func (v *library) expireColdNZBs(ctx context.Context, tx *sql.Tx) error {
 	cutoff := v.Now().Add(-180 * 24 * time.Hour).Unix()

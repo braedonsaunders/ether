@@ -38,13 +38,17 @@ func scanConfigFiles(ctx context.Context, dir string, report *configStorage) err
 	if dir == "" {
 		return os.ErrNotExist
 	}
+	resolved, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return err
+	}
 	incomplete := false
-	err := filepath.WalkDir(dir, func(path string, entry fs.DirEntry, walkErr error) error {
+	err = filepath.WalkDir(resolved, func(path string, entry fs.DirEntry, walkErr error) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		if walkErr != nil {
-			incomplete = incomplete || !errors.Is(walkErr, os.ErrNotExist) || path == dir
+			incomplete = incomplete || !errors.Is(walkErr, os.ErrNotExist) || path == resolved
 			return nil
 		}
 		if !entry.Type().IsRegular() {
@@ -55,7 +59,7 @@ func scanConfigFiles(ctx context.Context, dir string, report *configStorage) err
 			incomplete = incomplete || !errors.Is(err, os.ErrNotExist)
 			return nil
 		}
-		rel, err := filepath.Rel(dir, path)
+		rel, err := filepath.Rel(resolved, path)
 		if err != nil {
 			incomplete = true
 			return nil

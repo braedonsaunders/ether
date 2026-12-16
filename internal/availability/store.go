@@ -397,7 +397,11 @@ func (s *Service) Prune(ctx context.Context) (int64, error) {
 	total, err := store.PruneBatched(ctx, s.db, `DELETE FROM availability_feed_matches
  WHERE (source_id,generation,release_id,rating_key) IN (
   SELECT source_id,generation,release_id,rating_key FROM availability_feed_matches
-  WHERE seen_at<? ORDER BY seen_at LIMIT ?)`, s.retentionCutoff().Unix())
+  WHERE seen_at<? AND (seen_at>0 OR NOT EXISTS (
+   SELECT 1 FROM availability_feed_items AS item
+   WHERE item.source_id=availability_feed_matches.source_id
+     AND item.id=availability_feed_matches.release_id))
+  ORDER BY seen_at LIMIT ?)`, s.retentionCutoff().Unix())
 	if err != nil {
 		return total, err
 	}
