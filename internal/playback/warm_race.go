@@ -18,8 +18,11 @@ const (
 )
 
 type warmPlayRace struct {
+	id         identity
 	entry      *warmEntry
 	resolution *core.Resolution
+	viewer     core.User
+	published  bool
 	winner     atomic.Uint32
 }
 
@@ -32,9 +35,9 @@ func isWarmPlay(ctx context.Context) bool {
 	return core.ExplicitPlay(ctx) || core.IsPlaybackDelivery(ctx)
 }
 
-// selectInitial gives Play its own selection immediately when a compatible
-// warm-up is still working. Warm publication can interrupt that selection
-// before admission. Both candidates go through the normal playback gates.
+// selectInitial joins a compatible Jellyfin detail warm during discovery.
+// Once a candidate is known, Play can open it while the warm open is pending.
+// Other warm races continue to give Play its own selection immediately.
 func (m *Manager) selectInitial(ctx context.Context, s *session, profile core.QualityProfile, admit func(*generation) error) (selected *generation, err error) {
 	if s.trials != nil {
 		ctx = s.trials.Context(ctx)
@@ -49,12 +52,18 @@ func (m *Manager) selectInitial(ctx context.Context, s *session, profile core.Qu
 		s.caps.BroadcastReadyRelease != "" || s.offer.SameTier || !isAutoVersionSelector(s.prefer) {
 		return m.selectInitialSource(ctx, s, profile, admit)
 	}
-	id, entry, resolution := m.claimPendingWarm(s, profile)
-	if entry == nil {
+	race := m.claimPendingWarm(ctx, s, profile)
+	if race == nil {
+		return m.selectInitialSource(ctx, s, profile, admit)
+	}
+	if race.published {
+		// The joined preparation completed while Play was waiting. Keep its
+		// probe and open it under Play's admission rules.
+		ctx = context.WithValue(ctx, warmOpenWinnerKey{}, (*sharedSource)(nil))
 		return m.selectInitialSource(ctx, s, profile, admit)
 	}
 
-	race := &warmPlayRace{entry: entry, resolution: resolution}
+	id, entry := race.id, race.entry
 	cold, cancelCold := context.WithCancel(context.WithValue(ctx, warmPlayRaceKey{}, race))
 	defer cancelCold()
 	defer func() {
@@ -91,7 +100,7 @@ func (m *Manager) selectInitial(ctx context.Context, s *session, profile core.Qu
 	return g, err
 }
 
-func (m *Manager) claimPendingWarm(s *session, profile core.QualityProfile) (identity, *warmEntry, *core.Resolution) {
+func (m *Manager) claimPendingWarm(ctx context.Context, s *session, profile core.QualityProfile) *warmPlayRace {
 	id := identity{userID: s.ident.userID, clientID: s.ident.clientID, key: s.ident.key, surface: s.ident.surface}
 	now := m.now()
 	m.mu.Lock()
@@ -103,15 +112,44 @@ func (m *Manager) claimPendingWarm(s *session, profile core.QualityProfile) (ide
 	// A matching play-time probe already owns foreground selection.
 	// selectInitialSource waits for it through takeWarmResolution.
 	if entry == nil || (entry.playProbe && !entry.nextEpisode) || !warmSelectionMatches(entry, profile, s.caps) {
-		return identity{}, nil, nil
+		return nil
+	}
+	joined := false
+waitForCandidate:
+	for entry.openingUpdate != nil && (entry.opening == nil || entry.probing) && m.warm[id] == entry && ctx.Err() == nil {
+		select {
+		case <-entry.done:
+			break waitForCandidate
+		default:
+		}
+		// Join discovery or a probe already in progress. A pending open
+		// with a known candidate can still be taken over by Play.
+		changed := entry.openingUpdate
+		m.mu.Unlock()
+		select {
+		case <-changed:
+		case <-entry.done:
+		case <-ctx.Done():
+		}
+		m.mu.Lock()
+		joined = true
+	}
+	if m.warm[id] != entry || ctx.Err() != nil {
+		return nil
 	}
 	select {
 	case <-entry.done:
-		return identity{}, nil, nil
+		if joined && !entry.detailOnly && entry.probe != nil {
+			return &warmPlayRace{published: true}
+		}
+		return nil
 	default:
 	}
 	if !entry.claimOpening() {
-		return identity{}, nil, nil
+		return nil
+	}
+	if entry.openingUpdate != nil {
+		entry.playOpenRacers++
 	}
 	var resolution *core.Resolution
 	if entry.opening != nil {
@@ -121,12 +159,45 @@ func (m *Manager) claimPendingWarm(s *session, profile core.QualityProfile) (ide
 		}
 		resolution = &snapshot
 	}
-	return id, entry, resolution
+	return &warmPlayRace{id: id, entry: entry, resolution: resolution, viewer: entry.resolveViewer}
+}
+
+func (e *warmEntry) notifyCandidateChangedLocked() {
+	if e.openingUpdate != nil {
+		close(e.openingUpdate)
+		e.openingUpdate = make(chan struct{})
+	}
+}
+
+// claimWarmProbe arbitrates the probe after a speculative open. A Play
+// taking over the open owns the probe until it admits a source or gives up.
+func (m *Manager) claimWarmProbe(ctx context.Context, id identity, entry *warmEntry) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for m.warm[id] == entry && ctx.Err() == nil {
+		if entry.playOpenRacers == 0 {
+			entry.probing = true
+			entry.notifyCandidateChangedLocked()
+			return true
+		}
+		changed := entry.openingUpdate
+		m.mu.Unlock()
+		select {
+		case <-changed:
+		case <-ctx.Done():
+		}
+		m.mu.Lock()
+	}
+	return false
 }
 
 func (m *Manager) finishWarmRace(id identity, entry *warmEntry, playWon bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if entry.openingUpdate != nil {
+		entry.playOpenRacers--
+		entry.notifyCandidateChangedLocked()
+	}
 	entry.releaseOpeningClaim()
 	if !playWon || m.warm[id] != entry {
 		return

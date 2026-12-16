@@ -82,6 +82,9 @@ type warmEntry struct {
 	runtime        time.Duration // title runtime, for size rules without a probe
 	res            *core.Resolution
 	opening        *core.Resolution // mu; the current candidate, published before opening
+	openingUpdate  chan struct{}    // mu; signals a change in candidate or probe ownership
+	probing        bool             // mu; this entry owns the current candidate's probe
+	playOpenRacers int              // mu; Play selections taking over the pending open
 	sourceReady    bool             // mu; a warm source is resolved before its probe completes
 	// sourced is closed when sourceReady is first set, so a play-intent
 	// wait can tell a source search from a probe of a
@@ -1064,12 +1067,17 @@ func (m *Manager) prewarm(requestCtx context.Context, user *core.User, key core.
 	}
 	e := &warmEntry{nextEpisode: previous != 0, offset: opts.StartOffset, profileKey: profileKey(profileObj), profileObj: profileObj, caps: caps, done: make(chan struct{}), finished: make(chan struct{}), opened: make(chan struct{}), sourced: make(chan struct{}), foreground: fg, play: markPlay, playProbe: playProbe, promoted: promoted, openingPrefetch: prefetchBytes > 0, started: now, expires: now.Add(preResolveTTL)}
 	e.detailPreparation = reason == core.PrewarmDetail && !playProbe && !opts.DuringPlayback
+	if e.detailPreparation && caps.Protocol == "jellyfin" {
+		e.openingUpdate = make(chan struct{})
+	}
 	wallStarted := time.Now()
 	e.extrasOwner, e.extrasCancel = context.WithCancel(core.WithWarmExtras(core.WithUnattendedSearch(m.ctx)))
 	e.extrasUntil = wallStarted.Add(timeout)
 	if playProbe && previous == 0 {
 		e.revokeExtras()
 	}
+	// Register the preparation before starting the worker. Play can join
+	// this entry during discovery, opening, or probe publication.
 	m.warm[id] = e
 	u := *user
 	m.wg.Add(1)
@@ -1171,8 +1179,8 @@ func (m *Manager) prewarm(requestCtx context.Context, user *core.User, key core.
 				}
 			}()
 			if !playProbe && !cachedMetadata && e.extrasOwner.Err() == nil {
-				// The page's filled version slots get their source check
-				// now, beside Auto's warm-up; a picked slot's Play reuses it.
+				// Queue the filled-slot checks behind Auto's preparation.
+				// A picked slot's Play can reuse its check.
 				m.scheduleVersionPrechecks(&u, key, caps, "", core.Release{}, detailVersionPrechecks)
 			}
 		}
@@ -1188,6 +1196,9 @@ func (m *Manager) prewarm(requestCtx context.Context, user *core.User, key core.
 			e.originalLanguage = strings.TrimSpace(title.Language)
 		}
 		u = m.effectiveResolveUser(ctx, u)
+		m.mu.Lock()
+		e.resolveViewer = u
+		m.mu.Unlock()
 		session := newSession(randomID(16), id, &u, caps, title, e.profileKey, m.now())
 		session.profileAudioLanguage = m.profileAudioLanguage(profile, title)
 		session.threeDMode = profile.ThreeDMode
@@ -1281,6 +1292,8 @@ func (m *Manager) prewarm(requestCtx context.Context, user *core.User, key core.
 			if attempt > 0 {
 				m.mu.Lock()
 				e.opening = nil
+				e.probing = false
+				e.notifyCandidateChangedLocked()
 				m.mu.Unlock()
 			}
 			if res == nil {
@@ -1363,6 +1376,7 @@ func (m *Manager) prewarm(requestCtx context.Context, user *core.User, key core.
 				candidate := *res
 				m.mu.Lock()
 				e.opening = &candidate
+				e.notifyCandidateChangedLocked()
 				m.mu.Unlock()
 			}
 			src, finish, err := m.openSource(openCtx, session.sources, res)
@@ -1388,6 +1402,10 @@ func (m *Manager) prewarm(requestCtx context.Context, user *core.User, key core.
 				}
 				res = nil
 				continue
+			}
+			if e.detailPreparation && caps.Protocol == "jellyfin" && !detailOnly && !m.claimWarmProbe(ctx, id, e) {
+				finish(src.Close())
+				return
 			}
 			m.noteWarmCause(res, src, reason, cacheTitle(*title))
 			probeCtx := withDeferredGenerationFills(ctx)
@@ -1585,7 +1603,7 @@ func (m *Manager) prewarm(requestCtx context.Context, user *core.User, key core.
 			return
 		}
 		e.res, e.probe, e.runtime, e.detailOnly = res, facts, title.Runtime, detailOnly
-		e.resolvedAt, e.resolveViewer = m.now(), u
+		e.resolvedAt = m.now()
 		e.activeSource, _ = generation.share.(*sharedSource)
 		e.openingPrefetch = prefetchBytes > 0 && !detailOnly
 		if !usenetWarm(res) || !e.openingPrefetch {
@@ -2278,7 +2296,7 @@ func (m *Manager) takeWarmResolution(ctx context.Context, id identity, profile c
 		if race.resolution != nil && isAutoVersionSelector(prefer) &&
 			(!e.originalAudio || e.originalLanguage == strings.TrimSpace(originalLanguage)) &&
 			!m.releaseBlocked(ctx, race.resolution.Release.ID) {
-			return &warmEntry{res: race.resolution}
+			return &warmEntry{res: race.resolution, detailPreparation: e.detailPreparation && caps.Protocol == "jellyfin", resolveViewer: race.viewer}
 		}
 		return nil
 	}
@@ -2408,7 +2426,8 @@ func (m *Manager) takeWarmResolution(ctx context.Context, id identity, profile c
 	}
 	return &warmEntry{
 		res: &res, probe: probe, resolvedAt: e.resolvedAt, resolveViewer: e.resolveViewer,
-		playProbe: sameSelection && e.playProbe && !e.nextEpisode,
+		detailPreparation: sameSelection && e.detailPreparation && caps.Protocol == "jellyfin",
+		playProbe:         sameSelection && e.playProbe && !e.nextEpisode,
 	}
 }
 

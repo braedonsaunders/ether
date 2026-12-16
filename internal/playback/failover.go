@@ -73,7 +73,8 @@ func (m *Manager) preparedResolution(ctx context.Context, s *session, profile co
 	var probeViewer *core.User
 	takeWarm := func() {
 		if warm := m.takeWarmResolution(ctx, s.ident, profile, s.caps, prefer, original, holds); warm != nil {
-			if warm.playProbe && !warm.resolvedAt.IsZero() && m.now().Sub(warm.resolvedAt) < playProbeReuseWindow {
+			recentPlayProbe := warm.playProbe && !warm.resolvedAt.IsZero() && m.now().Sub(warm.resolvedAt) < playProbeReuseWindow
+			if recentPlayProbe || warm.detailPreparation && isWarmPlay(ctx) {
 				u := m.effectiveResolveUser(ctx, s.user)
 				w := warm.resolveViewer
 				if w.ID != u.ID || w.IsOwner != u.IsOwner || w.PreferOriginal != u.PreferOriginal ||
@@ -81,7 +82,9 @@ func (m *Manager) preparedResolution(ctx context.Context, s *session, profile co
 					!slices.Equal(w.AllowedLibraries, u.AllowedLibraries) {
 					return
 				}
-				probeViewer = &u
+				if recentPlayProbe {
+					probeViewer = &u
+				}
 			}
 			res, cached = warm.res, warm.probe
 			if m.titleReleaseRejected(ctx, s.ident.key, res.Release) || m.releaseNeedsStallVerification(s.ident.key, res.Release.ID) {
