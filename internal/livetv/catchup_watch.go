@@ -477,8 +477,8 @@ func pruneCatchUpWatch(ctx context.Context, tx *sql.Tx, sourceID string, now tim
 		sql  string
 		args []any
 	}{
-		{`DELETE FROM livetv_catchup_watch WHERE guide_source=? AND NOT EXISTS (SELECT 1 FROM livetv_active_programmes p
-			WHERE p.source_id=livetv_catchup_watch.guide_source AND p.channel_id=livetv_catchup_watch.guide_id AND p.start_ms=livetv_catchup_watch.start_ms)`, []any{sourceID}},
+		{`DELETE FROM livetv_catchup_watch WHERE guide_source=? AND NOT EXISTS (SELECT 1 FROM livetv_programmes p
+			WHERE p.source_id=` + guideStorageFor("livetv_catchup_watch.guide_source") + ` AND p.channel_id=livetv_catchup_watch.guide_id AND p.start_ms=livetv_catchup_watch.start_ms)`, []any{sourceID}},
 		{`DELETE FROM livetv_catchup_watch WHERE start_ms<?`, []any{now.Add(-catchUpWatchMaxAge).UnixMilli()}},
 	} {
 		res, err := tx.ExecContext(ctx, q.sql, q.args...)

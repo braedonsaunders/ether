@@ -2962,6 +2962,7 @@ func (s *Service) importSource(ctx context.Context, src Source) (Source, error) 
 	s.matchLogos(ctx, cs)
 	g.Programmes = dedupeProgrammes(g.Programmes)
 	s.enrichImportedArtwork(ctx, g.Programmes)
+	fetched.Guide = g
 	if progress != nil {
 		progress.setChannels(len(cs))
 		progress.setProgrammes(len(g.Programmes))
@@ -3001,6 +3002,10 @@ func (s *Service) saveSourceImport(ctx context.Context, src Source, fetched Fetc
 		old, stored  []Channel
 		oldByID      map[string]Channel
 		reservations []numberReservation
+		ids          []string
+		encoded      [][]byte
+		storedRows   map[string][]byte
+		iptv         []Channel
 	)
 	src.UpdatedAt = s.o.Now()
 	if dialect == store.SQLite {
@@ -3022,6 +3027,26 @@ func (s *Service) saveSourceImport(ctx context.Context, src Source, fetched Fetc
 		stored, err = s.prepareImportedChannels(src, fetched, cs, oldByID)
 		if err != nil {
 			return src, err
+		}
+		storedRows = pre.sourceRows(src.ID)
+		if !needsMergeReconcile(stored) && !needsMergeReconcile(old) {
+			ids, encoded, err = encodeImportedChannels(stored)
+			if err != nil {
+				return src, err
+			}
+			written := make(map[string][]byte, len(ids))
+			for i, id := range ids {
+				written[id] = encoded[i]
+			}
+			iptv, err = pre.iptvAfter(src.ID, written)
+			if err != nil {
+				return src, err
+			}
+		}
+		if !fetched.cachedLineup && len(cs) > 0 {
+			if err := s.pruneImportedNumbers(ctx, src.UpdatedAt); err != nil {
+				return src, err
+			}
 		}
 		defer func() {
 			if err := s.cleanGuideGenerations(ctx, src.ID); err != nil && ctx.Err() == nil {
@@ -3087,7 +3112,7 @@ func (s *Service) saveSourceImport(ctx context.Context, src Source, fetched Fetc
 	fresh := dialect == store.SQLite
 	if fresh {
 		if !fetched.cachedLineup && len(cs) > 0 {
-			if err := saveImportedNumbers(ctx, tx, src.UpdatedAt, reservations); err != nil {
+			if err := writeNumberReservations(ctx, tx, reservations); err != nil {
 				return src, err
 			}
 		}
@@ -3107,21 +3132,17 @@ func (s *Service) saveSourceImport(ctx context.Context, src Source, fetched Fetc
 			return src, err
 		}
 	}
-	ids := make([]string, 0, len(cs))
-	encoded := make([][]byte, 0, len(cs))
 	crossChanged, crossInvalidated, crossWritten, err := s.reconcileImportedMerges(ctx, tx, src, stored, old)
 	if err != nil {
 		return src, err
 	}
-	for _, c := range stored {
-		b, e := json.Marshal(c)
-		if e != nil {
-			return src, e
+	if ids == nil {
+		ids, encoded, err = encodeImportedChannels(stored)
+		if err != nil {
+			return src, err
 		}
-		ids, encoded = append(ids, c.ID), append(encoded, b)
 	}
-	var storedRows map[string][]byte
-	if fresh {
+	if storedRows == nil && fresh {
 		storedRows = pre.sourceRows(src.ID)
 	}
 	writes, err := writeSourceChannels(ctx, tx, dialect, batch, src.ID, ids, encoded, storedRows, savedChannels)
@@ -3151,23 +3172,24 @@ func (s *Service) saveSourceImport(ctx context.Context, src Source, fetched Fetc
 	// Duplicate backups match against the IPTV channels as just written:
 	// on SQLite, when the snapshot held, that is the snapshot with this
 	// import's own writes applied, decoded afresh; otherwise read here.
-	var iptv []Channel
-	if fresh && dialect == store.SQLite {
-		written := make(map[string][]byte, len(ids)+len(crossWritten))
-		for i, id := range ids {
-			written[id] = encoded[i]
+	if iptv == nil {
+		if fresh && dialect == store.SQLite {
+			written := make(map[string][]byte, len(ids)+len(crossWritten))
+			for i, id := range ids {
+				written[id] = encoded[i]
+			}
+			for id, b := range crossWritten {
+				written[id] = b
+			}
+			iptv, err = pre.iptvAfter(src.ID, written)
+		} else {
+			var all []Channel
+			all, err = channels(ctx, tx)
+			iptv = iptvOnly(all)
 		}
-		for id, b := range crossWritten {
-			written[id] = b
+		if err != nil {
+			return src, err
 		}
-		iptv, err = pre.iptvAfter(src.ID, written)
-	} else {
-		var all []Channel
-		all, err = channels(ctx, tx)
-		iptv = iptvOnly(all)
-	}
-	if err != nil {
-		return src, err
 	}
 	autoChanged, autoInvalidated, err := s.reconcileAutoBackupsIn(ctx, tx, batch, stored, iptv)
 	if err != nil {
@@ -3254,6 +3276,19 @@ func (s *Service) saveSourceImport(ctx context.Context, src Source, fetched Fetc
 		s.notifySourcesChanged()
 	}
 	return src, err
+}
+
+func encodeImportedChannels(channels []Channel) ([]string, [][]byte, error) {
+	ids := make([]string, 0, len(channels))
+	encoded := make([][]byte, 0, len(channels))
+	for _, c := range channels {
+		b, err := json.Marshal(c)
+		if err != nil {
+			return nil, nil, err
+		}
+		ids, encoded = append(ids, c.ID), append(encoded, b)
+	}
+	return ids, encoded, nil
 }
 
 func importChannelsByID(source string, channels []Channel) map[string]Channel {

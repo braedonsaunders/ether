@@ -25,6 +25,7 @@ CREATE TABLE livetv_guide_generations (
 );
 CREATE INDEX livetv_guide_generations_source ON livetv_guide_generations(source_id, active);
 CREATE UNIQUE INDEX livetv_guide_generations_active ON livetv_guide_generations(source_id) WHERE active=1;
+CREATE INDEX livetv_numbers_seen ON livetv_numbers(seen_ms);
 `
 
 func init() {
@@ -291,22 +292,8 @@ func (s *Service) cleanGuideGenerations(ctx context.Context, source string) erro
 	}
 	for _, id := range ids {
 		for _, table := range []string{"livetv_programmes", "livetv_guide_channels", "livetv_login_streams"} {
-			for {
-				result, err := db.ExecContext(ctx, `DELETE FROM `+table+` WHERE rowid IN
-					(SELECT rowid FROM `+table+` WHERE source_id=? LIMIT ?)`, id, guideImportBatch)
-				if err != nil {
-					return err
-				}
-				n, err := result.RowsAffected()
-				if err != nil {
-					return err
-				}
-				if n < guideImportBatch {
-					break
-				}
-				if err := yieldGuideWriter(ctx); err != nil {
-					return err
-				}
+			if err := deleteGuideImportBatches(ctx, db, table, "source_id=?", id); err != nil {
+				return err
 			}
 		}
 		if _, err := db.ExecContext(ctx, `DELETE FROM livetv_guide_generations WHERE storage_id=? AND active=0`, id); err != nil {
@@ -314,6 +301,28 @@ func (s *Service) cleanGuideGenerations(ctx context.Context, source string) erro
 		}
 	}
 	return nil
+}
+
+func deleteGuideImportBatches(ctx context.Context, db *sql.DB, table, where string, key any) error {
+	for {
+		release, err := store.BackgroundWrite(ctx, db)
+		if err != nil {
+			return err
+		}
+		result, err := db.ExecContext(ctx, `DELETE FROM `+table+` WHERE rowid IN
+			(SELECT rowid FROM `+table+` WHERE `+where+` LIMIT ?)`, key, guideImportBatch)
+		release()
+		if err != nil {
+			return err
+		}
+		n, err := result.RowsAffected()
+		if err != nil || n < guideImportBatch {
+			return err
+		}
+		if err := yieldGuideWriter(ctx); err != nil {
+			return err
+		}
+	}
 }
 
 type importLoginRow struct{ id, key, sealed string }
@@ -398,7 +407,13 @@ func batchValues(tuple string, n int) string {
 }
 
 func execGuideImportBatch(ctx context.Context, db *sql.DB, query string, args ...any) error {
-	if _, err := db.ExecContext(ctx, query, args...); err != nil {
+	release, err := store.BackgroundWrite(ctx, db)
+	if err != nil {
+		return err
+	}
+	_, err = db.ExecContext(ctx, query, args...)
+	release()
+	if err != nil {
 		return err
 	}
 	return yieldGuideWriter(ctx)

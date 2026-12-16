@@ -1172,6 +1172,16 @@ func (s *Service) reconcileAutoBackupsIn(ctx context.Context, tx *sql.Tx, writeB
 			buckets[folded] = append(buckets[folded], c)
 		}
 	}
+	hasCandidates := false
+	for _, bucket := range buckets {
+		if len(bucket) > 1 {
+			hasCandidates = true
+			break
+		}
+	}
+	if !hasCandidates && !slices.ContainsFunc(all, hasAutoStreamSources) {
+		return false, nil, nil
+	}
 	wantedKeys := map[guideKey]bool{}
 	var keyList []guideKey
 	for _, bucket := range buckets {
