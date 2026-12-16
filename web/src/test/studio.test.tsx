@@ -379,7 +379,7 @@ describe("Collection Studio editor", () => {
 });
 
 describe("Collection Studio gallery", () => {
-  it("filters favorites without reordering the list and restores a heart if saving fails", async () => {
+  it("pins and filters favorites without moving the preview and restores a heart if saving fails", async () => {
     const { fake } = renderAppWith("/collections", (method, path) => {
       if (method === "PUT" && path === "/collections/c2/favorite") {
         return new Response(null, { status: 500 });
@@ -402,10 +402,22 @@ describe("Collection Studio gallery", () => {
       ).toBeVisible();
       expect(calls(fake, "PUT", "/collections/c4/favorite")[0]?.body).toEqual({ favorite: true });
     });
+    const pinned = screen.getByRole("region", { name: "Favourites" });
+    expect(
+      within(pinned).getByRole("button", { name: "Preview Weeknight wind-down" }),
+    ).toBeVisible();
+    expect(screen.getAllByRole("button", { name: "Preview Weeknight wind-down" })).toHaveLength(1);
+    expect(
+      pinned.compareDocumentPosition(screen.getByRole("region", { name: "Your library" })) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    // Dragging saves the order apps use, so a pinned row has no handle.
+    expect(within(pinned).queryByRole("button", { name: /^Move / })).toBeNull();
+    expect(calls(fake, "PUT", "/collections/order")).toHaveLength(0);
     expect(within(preview).getByRole("heading", { name: "Edge of Your Seat" })).toBeVisible();
     expect(screen.queryByRole("dialog")).toBeNull();
     await userEvent.click(screen.getByRole("button", { name: "Collection visibility" }));
-    await userEvent.click(screen.getByText("Favourites", { exact: true }));
+    await userEvent.click(screen.getByRole("menuitemradio", { name: "Favourites" }));
     expect(
       within(rows()[0]!).getByRole("button", { name: "Preview Weeknight wind-down" }),
     ).toBeVisible();
@@ -418,6 +430,32 @@ describe("Collection Studio gallery", () => {
     expect(
       within(rows()[0]!).getByRole("button", { name: "Preview Edge of Your Seat" }),
     ).toBeVisible();
+  });
+
+  it("leaves favorites in place when the owner set a custom order", async () => {
+    renderAppWith("/collections", (method, path) =>
+      method === "GET" && path === "/collections/order"
+        ? new Response(JSON.stringify({ mode: "custom" }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          })
+        : undefined,
+    );
+    await screen.findByRole("region", { name: "Your library" }, WAIT);
+    const names = () =>
+      screen
+        .getAllByRole("button", { name: /^Preview / })
+        .map((button) => button.getAttribute("aria-label"));
+    const before = names();
+    const row = screen
+      .getByRole("button", { name: "Preview Weeknight wind-down" })
+      .closest("li") as HTMLElement;
+    await userEvent.click(within(row).getByRole("button", { name: "Add to favorites" }));
+    expect(
+      await within(row).findByRole("button", { name: "Remove from favorites" }, WAIT),
+    ).toBeVisible();
+    expect(names()).toEqual(before);
+    expect(screen.queryByRole("region", { name: "Favourites" })).toBeNull();
   });
 
   it("keeps the library mounted and its selection unchanged while opening a new drawer", async () => {

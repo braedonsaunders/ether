@@ -116,6 +116,12 @@ function loadUnsavedNewDrafts() {
   });
 }
 
+function toggled(set: Set<string>, value: string) {
+  const next = new Set(set);
+  if (!next.delete(value)) next.add(value);
+  return next;
+}
+
 export default function CollectionsGallery({
   browseSearch,
   active = true,
@@ -135,6 +141,7 @@ export default function CollectionsGallery({
     open: false,
   });
   const [collapsedFolders, setCollapsedFolders] = useState<Set<string>>(() => new Set());
+  const [collapsedPinned, setCollapsedPinned] = useState<Set<string>>(() => new Set());
   const [selecting, setSelecting] = useState(false);
   const [checked, setChecked] = useState<Set<string>>(() => new Set());
   const selectionAnchor = useRef<string | null>(null);
@@ -154,13 +161,17 @@ export default function CollectionsGallery({
   const order = useAsync(() => api.collectionOrder(), []);
   const [savingOrder, setSavingOrder] = useState(false);
   const mode = order.data?.mode ?? "existing";
-  const saveOrder = async (nextMode: CollectionOrder, ids?: string[]) => {
-    setSavingOrder(true);
+  // The preview defaults to the first row, so hold it in place before rows move.
+  const keepPreview = () => {
     if (selected?.id && !params.has("collection")) {
       const next = new URLSearchParams(params);
       next.set("collection", selected.id);
       setParams(next, { replace: true });
     }
+  };
+  const saveOrder = async (nextMode: CollectionOrder, ids?: string[]) => {
+    setSavingOrder(true);
+    keepPreview();
     try {
       order.setData(await api.setCollectionOrder(nextMode, ids));
       await collections.reload();
@@ -205,6 +216,7 @@ export default function CollectionsGallery({
       const id = c.id!;
       if (pendingFavorites.has(id)) return;
       const favorite = !c.favorite;
+      keepPreview();
       setPendingFavorites((previous) => new Map(previous).set(id, favorite));
       try {
         await api.setCollectionFavorite(id, favorite);
@@ -238,7 +250,12 @@ export default function CollectionsGallery({
       (filter === "all" ||
         (filter === "favorites" ? c.favorite : c.browseInApps === (filter === "shown"))),
   );
-  const ordered = items;
+  // Favorites belong to one console account, while the order is shared with apps.
+  // Pin them for display only, and leave an owner's custom order alone.
+  const pinning = filter !== "favorites" && order.data != null && mode !== "custom";
+  const pinned = pinning ? items.filter((c) => c.favorite) : [];
+  const unpinned = pinning ? items.filter((c) => !c.favorite) : items;
+  const ordered = [...pinned, ...unpinned];
   const reorder = (nextItems: CollectionSpec[]) => {
     const visible = new Set(nextItems.map((c) => c.id));
     let index = 0;
@@ -629,8 +646,28 @@ export default function CollectionsGallery({
                 </div>
               ) : (
                 <>
+                  {pinned.length > 0 && (
+                    <CollectionList
+                      label={t("Favourites")}
+                      items={pinned}
+                      favorites={favorites}
+                      viewerName={viewerName}
+                      selectedId={selected?.id}
+                      selection={selection}
+                      onToggleChecked={toggleChecked}
+                      collapsedFolders={collapsedPinned}
+                      onToggleFolder={(folder) =>
+                        setCollapsedPinned((prev) => toggled(prev, folder))
+                      }
+                      onSelect={(id) => select(id)}
+                      onManageAddon={(addonId) => setImportDrawer({ open: true, addonId })}
+                      custom={false}
+                      canReorder={false}
+                      onReorder={reorder}
+                    />
+                  )}
                   <CollectionList
-                    items={items}
+                    items={unpinned}
                     favorites={favorites}
                     viewerName={viewerName}
                     selectedId={selected?.id}
@@ -638,12 +675,7 @@ export default function CollectionsGallery({
                     onToggleChecked={toggleChecked}
                     collapsedFolders={collapsedFolders}
                     onToggleFolder={(folder) =>
-                      setCollapsedFolders((prev) => {
-                        const next = new Set(prev);
-                        if (next.has(folder)) next.delete(folder);
-                        else next.add(folder);
-                        return next;
-                      })
+                      setCollapsedFolders((prev) => toggled(prev, folder))
                     }
                     onSelect={(id) => select(id)}
                     onManageAddon={(addonId) => setImportDrawer({ open: true, addonId })}
@@ -781,6 +813,7 @@ const ACTIVE = "bg-primary-subtle text-fg ring-1 ring-inset ring-primary/30";
 const INACTIVE = "text-fg hover:bg-surface-hover";
 
 function CollectionList({
+  label: pinnedLabel,
   items,
   favorites,
   viewerName,
@@ -795,6 +828,7 @@ function CollectionList({
   canReorder,
   onReorder,
 }: {
+  label?: string;
   items: CollectionSpec[];
   favorites: FavoriteControls;
   viewerName: (id: number) => string;
@@ -810,13 +844,14 @@ function CollectionList({
   onReorder: (items: CollectionSpec[]) => void;
 }) {
   const category = (c: CollectionSpec) =>
-    c.rowPluginId
+    pinnedLabel ??
+    (c.rowPluginId
       ? t("From {plugin}", { plugin: c.rowPluginName || c.rowPluginId })
       : c.builtIn
         ? t("Built in")
         : c.ownerUserId
           ? t("Viewers’ own collections")
-          : t("Your library");
+          : t("Your library"));
   const groups: { category: string; folder: string; start: number; items: CollectionSpec[] }[] = [];
   for (const [index, c] of items.entries()) {
     const label = category(c);
@@ -968,7 +1003,7 @@ function CollectionRow({
         className={cn(
           ROW,
           (selection ? selection.checked.has(c.id!) : selected) ? ACTIVE : INACTIVE,
-          (selection || handle) && "ps-10",
+          "ps-10",
           c.id && "pe-11",
         )}
       >
