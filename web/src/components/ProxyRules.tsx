@@ -317,7 +317,8 @@ function sourceTarget(address?: string) {
       .trim()
       .replace(/ \(saved\)$/, "")
       .replace(/^stremio:\/\//i, "https://");
-    target = new URL(raw.includes("://") ? raw : `https://${raw}`);
+    const authority = /^[\da-f:.]*:[\da-f:.]*:[\da-f:.]*$/i.test(raw) ? `[${raw}]` : raw;
+    target = new URL(raw.includes("://") ? raw : `https://${authority}`);
   } catch {
     return null;
   }
@@ -399,7 +400,7 @@ export function PluginConnections({
           key={host}
           address={host}
           route="plugins"
-          showHost={showHost}
+          showHost={showHost || plugin.permissions?.needsOperatorHosts}
           flat={flat}
         />
       ))}

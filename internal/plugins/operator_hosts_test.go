@@ -178,23 +178,26 @@ func TestOperatorHostGrantsLifecycleAndIsolation(t *testing.T) {
 		t.Fatalf("PUT settings status %d: %s", putRec.Code, putRec.Body.String())
 	}
 
-	detailReq := httptest.NewRequest(http.MethodGet, "/"+recA.ID, nil)
-	detailRec := httptest.NewRecorder()
-	handler.ServeHTTP(detailRec, detailReq)
-	if detailRec.Code != http.StatusOK {
-		t.Fatalf("GET detail status %d: %s", detailRec.Code, detailRec.Body.String())
+	getDetail := func() Detail {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "/"+recA.ID, nil)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET detail status %d: %s", rec.Code, rec.Body.String())
+		}
+		var detail Detail
+		if err := json.Unmarshal(rec.Body.Bytes(), &detail); err != nil {
+			t.Fatal(err)
+		}
+		return detail
 	}
-	var detail struct {
-		Permissions struct {
-			NeedsOperatorHosts bool `json:"needsOperatorHosts"`
-		} `json:"permissions"`
-		PendingOperatorHosts []string `json:"pendingOperatorHosts"`
-	}
-	if err := json.Unmarshal(detailRec.Body.Bytes(), &detail); err != nil {
-		t.Fatal(err)
-	}
+	detail := getDetail()
 	if !detail.Permissions.NeedsOperatorHosts {
 		t.Fatal("expected detail.permissions.needsOperatorHosts = true")
+	}
+	if !slices.Equal(detail.Permissions.Declared.Network, []string{OperatorNetworkEntry}) || len(detail.Privacy.DeclaredHosts) != 0 {
+		t.Fatalf("before approval: permissions = %v, privacy hosts = %v", detail.Permissions.Declared.Network, detail.Privacy.DeclaredHosts)
 	}
 	if !slices.Equal(detail.PendingOperatorHosts, []string{targetHost}) {
 		t.Fatalf("detail.PendingOperatorHosts = %v, want [%s]", detail.PendingOperatorHosts, targetHost)
@@ -234,6 +237,13 @@ func TestOperatorHostGrantsLifecycleAndIsolation(t *testing.T) {
 		OperatorHosts: []string{targetHost, lanTarget, rebindTarget},
 	}); err != nil {
 		t.Fatalf("SetGrants valid OperatorHosts: %v", err)
+	}
+	detail = getDetail()
+	if want := []string{"books.example.com", "audiobookshelf.local", "rebind.example.com"}; !slices.Equal(detail.Privacy.DeclaredHosts, want) {
+		t.Fatalf("approved privacy hosts = %v, want %v", detail.Privacy.DeclaredHosts, want)
+	}
+	if !slices.Equal(detail.Permissions.Grants.OperatorHosts, []string{targetHost, lanTarget, rebindTarget}) {
+		t.Fatalf("permission grants lost port restrictions: %v", detail.Permissions.Grants.OperatorHosts)
 	}
 
 	if !env.m.AllowNetworkHost(ctx, recA.ID, "books.example.com") {

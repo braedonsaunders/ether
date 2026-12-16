@@ -55,13 +55,31 @@ it("shows no connection for the operator permission before first use", async () 
   expect(api.outboundConnection).not.toHaveBeenCalled();
 });
 
-it("shows one connection for a single observed host", async () => {
+it.each(["books.example.org", "::1"])("shows the approved host %s before first use", async (host) => {
+  render(
+    <PluginConnections
+      pluginId={detail.id}
+      detail={{ ...detail, privacy: { ...detail.privacy, declaredHosts: [host] } }}
+    />,
+  );
+
+  expect(await screen.findByText(`Connection to ${host}`)).toBeVisible();
+  expect(api.outboundConnection).toHaveBeenCalledExactlyOnceWith(
+    { host, route: "plugins", scheme: "https", port: "" },
+    expect.any(AbortSignal),
+  );
+});
+
+it("shows one connection when an approved host is also observed", async () => {
   render(
     <PluginConnections
       pluginId={detail.id}
       detail={{
         ...detail,
-        privacy: { ...detail.privacy, observedHosts: { "books.example.org": 1 } },
+        privacy: {
+          declaredHosts: ["operator", "books.example.org"],
+          observedHosts: { "books.example.org": 1 },
+        },
       }}
     />,
   );
