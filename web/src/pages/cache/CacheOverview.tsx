@@ -9,6 +9,7 @@ import { causeLabel, pinLabel } from "./reasons";
 import { useAsync } from "../../lib/hooks";
 import { apiFetch } from "../../lib/api";
 import { Kpi } from "../../components/Kpi";
+import { DataFolderStorage } from "./DataFolderStorage";
 import { MemoryCacheSettings } from "./MemoryCacheSettings";
 
 export function CacheOverview({
@@ -255,6 +256,7 @@ export function CacheOverview({
               <span>{t("{size} reclaimable", { size: formatBytes(used - protectedBytes) })}</span>
             </div>
           </div>
+          <DataFolderStorage />
           <p
             className="mt-auto truncate rounded-md bg-bg-subtle px-2.5 py-2 text-[10px] text-fg-subtle"
             title={s?.policy?.nasShare || (s?.directory ?? p.dir)}

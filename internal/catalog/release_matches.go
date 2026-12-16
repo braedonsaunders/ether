@@ -141,23 +141,8 @@ func (c *Catalog) ReleaseMatches(ctx context.Context, releases []core.Release) (
 	}
 	shows := map[core.RatingKey]showLayout{}
 	out := make([][]core.Title, len(releases))
-	var movieKeys []core.RatingKey
-	for i, keys := range matches {
-		if !overflow[i] && len(keys) == 1 && keys[0].Kind() == core.KindMovie {
-			movieKeys = append(movieKeys, keys[0])
-		}
-	}
-	movies := make(map[core.RatingKey]core.Title)
-	slices.Sort(movieKeys)
-	for keys := range slices.Chunk(slices.Compact(movieKeys), 100) {
-		titles, err := c.CachedTitles(ctx, keys)
-		if err != nil {
-			return nil, err
-		}
-		for _, t := range titles {
-			movies[t.Key] = t
-		}
-	}
+	// Reuse hydration when more than one release matches the same movie.
+	movies := make(map[core.RatingKey]*core.Title)
 	for i, keys := range matches {
 		if overflow[i] || len(keys) != 1 {
 			continue
@@ -165,8 +150,13 @@ func (c *Catalog) ReleaseMatches(ctx context.Context, releases []core.Release) (
 		r := releases[i]
 		key := keys[0]
 		if key.Kind() == core.KindMovie {
-			if t, ok := movies[key]; ok && t.IsReleased(c.now()) {
-				out[i] = []core.Title{t}
+			t, loaded := movies[key]
+			if !loaded {
+				t, _ = c.CachedTitle(ctx, key)
+				movies[key] = t
+			}
+			if t != nil && t.IsReleased(c.now()) {
+				out[i] = []core.Title{*t}
 			}
 			continue
 		}

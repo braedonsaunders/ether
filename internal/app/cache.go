@@ -77,6 +77,7 @@ func (a *App) cacheHandler() http.Handler {
 	a.registerWarmingControls(mux)
 	a.registerVaultAdmin(mux)
 	a.registerArtworkStorage(mux)
+	mux.HandleFunc("GET /storage", a.getConfigStorage)
 	mux.HandleFunc("POST /clear-all", func(w http.ResponseWriter, r *http.Request) {
 		protection := a.cachePlaybackProtection(r.Context(), "")
 		if protection.playing {
