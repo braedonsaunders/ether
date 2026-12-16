@@ -619,7 +619,7 @@ func (s *Service) cachedMany(ctx context.Context, keys []core.RatingKey, queueRe
 		}
 		b.WriteString(`) AND m.checked_at>? AND ` + identityVerified)
 		args = append(args, cutoff)
-		rows, err := s.db.QueryContext(ctx, b.String(), args...)
+		rows, err := store.QueryRead(ctx, store.CatalogueReader(ctx, s.db), b.String(), args...)
 		if err != nil {
 			continue
 		}

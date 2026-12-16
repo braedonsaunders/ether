@@ -260,7 +260,7 @@ func (s *Service) CachedMany(ctx context.Context, keys []core.RatingKey) map[cor
 			args = append(args, int64(k))
 		}
 		b.WriteByte(')')
-		rows, err := s.db.QueryContext(ctx, b.String(), args...)
+		rows, err := store.QueryRead(ctx, store.CatalogueReader(ctx, s.db), b.String(), args...)
 		if err != nil {
 			continue
 		}

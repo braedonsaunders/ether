@@ -172,7 +172,7 @@ func (m *Manager) PreloadResumes(ctx context.Context, user *core.User, keys []co
 			for _, k := range chunk {
 				args = append(args, int64(k))
 			}
-			rows, err := m.resume.db.QueryContext(ctx, `SELECT `+resumeColumns+` FROM playback_resume WHERE user_id=? AND rating_key IN (`+store.Placeholders(len(chunk))+`)`, args...)
+			rows, err := store.QueryRead(ctx, store.CatalogueReader(ctx, m.resume.db), `SELECT `+resumeColumns+` FROM playback_resume WHERE user_id=? AND rating_key IN (`+store.Placeholders(len(chunk))+`)`, args...)
 			if err != nil {
 				queryOK = false
 				break
@@ -282,7 +282,7 @@ func (m *Manager) PreloadResumes(ctx context.Context, user *core.User, keys []co
 				}
 				args = append(args, user.ID)
 				values := strings.Repeat(tuple+",", len(chunk)-1) + tuple
-				rows, err := m.resume.db.QueryContext(ctx, `WITH wanted(k,rel,h) AS (VALUES `+values+`)
+				rows, err := store.QueryRead(ctx, store.CatalogueReader(ctx, m.resume.db), `WITH wanted(k,rel,h) AS (VALUES `+values+`)
 					SELECT p.rating_key, p.release_id, p.nzb_hash, p.size, p.info_json
 					FROM wanted w CROSS JOIN playback_probe p
 					WHERE p.user_id=? AND p.rating_key=w.k AND p.release_id=w.rel AND p.nzb_hash=w.h`, args...)

@@ -535,7 +535,7 @@ func (s *Service) CachedCreditsMany(ctx context.Context, keys []core.RatingKey, 
 			ph[i] = "?"
 		}
 		in := strings.Join(ph, ",")
-		rows, err := s.db.QueryContext(ctx, `SELECT c.rating_key, c.guid, c.catalog_stamp,
+		rows, err := store.QueryRead(ctx, store.CatalogueReader(ctx, s.db), `SELECT c.rating_key, c.guid, c.catalog_stamp,
 			`+creditStamp+`,
 			c.payload
 			FROM plexguid_title_credits c
@@ -543,7 +543,7 @@ func (s *Service) CachedCreditsMany(ctx context.Context, keys []core.RatingKey, 
 			WHERE c.rating_key IN (`+in+`)`, args...)
 		noCatalog := false
 		if err != nil {
-			rows, err = s.db.QueryContext(ctx, `SELECT rating_key, guid, 0, 0, payload FROM plexguid_title_credits WHERE rating_key IN (`+in+`)`, args...)
+			rows, err = store.QueryRead(ctx, store.CatalogueReader(ctx, s.db), `SELECT rating_key, guid, 0, 0, payload FROM plexguid_title_credits WHERE rating_key IN (`+in+`)`, args...)
 			if err != nil {
 				return out
 			}

@@ -382,7 +382,7 @@ func (s *Service) CachedMany(ctx context.Context, titles []core.Title) (map[core
 		if store.DialectOf(s.db) == store.Postgres {
 			source = "SELECT CAST(value AS BIGINT) FROM json_array_elements_text(CAST(? AS JSON))"
 		}
-		rows, err := s.db.QueryContext(ctx, `SELECT item_key,value,updated FROM ratings_cache WHERE provider=? AND item_key IN (`+source+`)`, cacheProvider(cfg), string(data))
+		rows, err := store.QueryRead(ctx, store.CatalogueReader(ctx, s.db), `SELECT item_key,value,updated FROM ratings_cache WHERE provider=? AND item_key IN (`+source+`)`, cacheProvider(cfg), string(data))
 		if err != nil {
 			return nil, err
 		}
