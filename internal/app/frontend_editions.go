@@ -325,7 +325,11 @@ func (s surfaceEditions) ReleaseChoices(ctx context.Context, req core.ResolveReq
 		return nil, nil
 	}
 	req.User = s.app.withEffectiveLanguages(ctx, req.User)
-	return s.app.resolver.ReleaseChoices(ctx, req, live)
+	versions, err := s.app.resolver.ReleaseChoices(ctx, req, live)
+	if err == nil && s.app.playback != nil {
+		versions = s.app.playback.WithCachedVariantInfo(ctx, req.User, req.Title, versions)
+	}
+	return versions, err
 }
 
 func (s surfaceEditions) CheckReleaseChoice(ctx context.Context, req core.ResolveRequest, release core.Release, actual core.MediaInfo) error {

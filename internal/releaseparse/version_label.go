@@ -150,6 +150,23 @@ func versionLabel(release core.Release, media core.MediaInfo, size int64, langua
 	return strings.Join(parts, " · ")
 }
 
+// WithVersionPayloadSize updates an existing structured label while preserving
+// slot names, language markers, and other facts already in the label.
+func WithVersionPayloadSize(label string, releaseSize int64, media core.MediaInfo) string {
+	oldSize := core.VersionSizeLabel(releaseSize)
+	newSize := core.VersionSizeLabel(core.VersionPayloadSize(releaseSize, media))
+	if oldSize == "" || oldSize == newSize {
+		return label
+	}
+	parts := strings.Split(label, " · ")
+	for i := range parts {
+		if parts[i] == oldSize {
+			parts[i] = newSize
+		}
+	}
+	return strings.Join(parts, " · ")
+}
+
 // VersionLabelFromMedia describes a copy from the release and available tracks.
 func VersionLabelFromMedia(release core.Release, media core.MediaInfo) string {
 	if video := media.Video(); video != nil {
@@ -163,9 +180,9 @@ func VersionLabelFromMedia(release core.Release, media core.MediaInfo) string {
 			break
 		}
 	}
-	size := media.Size
-	if size <= 0 {
-		size = release.Size
+	size := core.VersionPayloadSize(release.Size, media)
+	if media.Estimated && media.Size > 0 {
+		size = media.Size
 	}
 	// A probe knows the real audio tracks; its languages replace what
 	// the name declares. An estimate invents tracks (an untagged copy

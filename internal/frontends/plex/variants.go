@@ -652,10 +652,7 @@ func probedVariantTitle(auto bool, rel frontend.Release, claimed, probed fronten
 	if auto {
 		return "Auto · " + quality.VersionLabel(rel, 0)
 	}
-	size := probed.Size
-	if size <= 0 {
-		size = rel.Size
-	}
+	size := quality.VersionPayloadSize(rel.Size, probed)
 	return quality.VersionLabel(rel, size)
 }
 

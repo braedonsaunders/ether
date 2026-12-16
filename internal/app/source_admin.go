@@ -334,14 +334,14 @@ func (a *App) sourceAdminServices() sourceadmin.Services {
 			if err != nil {
 				return nil, err
 			}
-			rows, err := a.resolver.Variants(ctx, core.ResolveRequest{Title: title, User: owner}, q.Limit)
+			rows, err := (surfaceEditions{app: a}).Variants(ctx, core.ResolveRequest{Title: title, User: owner}, q.Limit)
 			out := []sourceadmin.Release{}
 			for _, v := range rows {
 				height := 0
 				if video := v.Info.Video(); video != nil {
 					height = video.Height
 				}
-				out = append(out, sourceadmin.Release{TitleID: q.TitleID, Size: v.Release.Size, Height: height, State: sourceadmin.Unknown, Automatic: v.Auto})
+				out = append(out, sourceadmin.Release{TitleID: q.TitleID, Size: core.VersionPayloadSize(v.Release.Size, v.Info), Height: height, State: sourceadmin.Unknown, Automatic: v.Auto})
 			}
 			return out, err
 		}

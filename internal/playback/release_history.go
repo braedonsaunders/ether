@@ -23,7 +23,9 @@ func (m *Manager) recordDeliveredRelease(s *session, g *generation) {
 	}
 	m.recordVaultPlaybackHealth(g, nil)
 	device := cmp.Or(s.caps.DeviceName, s.caps.Device, s.caps.Product, string(s.caps.Protocol))
-	history.RecordDeliveredRelease(s.ident.key, s.titleName, profileName(s.profileKey), device, g.res.Release, g.historyFailover, g.historyReason)
+	release := g.res.Release
+	release.Size = core.VersionPayloadSize(release.Size, g.infoSnapshot())
+	history.RecordDeliveredRelease(s.ident.key, s.titleName, profileName(s.profileKey), device, release, g.historyFailover, g.historyReason)
 }
 
 func (m *Manager) recordVaultPlaybackHealth(g *generation, err error) {

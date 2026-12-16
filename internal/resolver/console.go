@@ -945,6 +945,9 @@ func (s *Service) annotateReleaseHealth(ctx context.Context, row *ConsoleRelease
 		return
 	}
 	row.Health = s.consoleHealth(ctx, row.Release, row.BlockReason, row.Blocked)
+	if info, ok := s.probedMediaFor(row.Release); ok {
+		row.Release.Size = core.VersionPayloadSize(row.Release.Size, info)
+	}
 }
 
 // consoleHealth reports the latest owner check first, then the current block,

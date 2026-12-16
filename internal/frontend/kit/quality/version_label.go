@@ -6,7 +6,6 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/rowtext"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
-	"strings"
 )
 
 // VersionLabel describes the structured facts for a version picker.
@@ -41,6 +40,10 @@ func VersionAudioLabel(info core.ReleaseInfo) string { return core.VersionAudioL
 func VersionLanguageLabel(info core.ReleaseInfo) string {
 	return releaseparse.LanguageCodesLabel(info.Languages)
 }
+func VersionPayloadSize(releaseSize int64, media core.MediaInfo) int64 {
+	return core.VersionPayloadSize(releaseSize, media)
+}
+
 func VersionSizeLabel(size int64) string { return core.VersionSizeLabel(size) }
 func DistinctVersionLabel(label string, used map[string]bool) string {
 	return core.DistinctVersionLabel(label, used)
@@ -76,6 +79,7 @@ func VariantLabel(v core.ReleaseVariant) string {
 		}
 		v.Label = VersionLabelFromMedia(v.Release, media)
 	}
+	v.Label = releaseparse.WithVersionPayloadSize(v.Label, v.Release.Size, v.Info)
 	return WithStereoLabel(v.Label, StereoLayout(v.Release, v.Info))
 }
 
@@ -89,7 +93,7 @@ func VerifiedVariantLabel(v core.ReleaseVariant) string {
 		return ""
 	}
 	label := VariantLabel(v)
-	fromRelease := WithStereoLabel(VersionLabel(v.Release, v.Release.Size), StereoLayout(v.Release, v.Info))
+	fromRelease := WithStereoLabel(VersionLabel(v.Release, VersionPayloadSize(v.Release.Size, v.Info)), StereoLayout(v.Release, v.Info))
 	v.Label = ""
 	if label == fromRelease || label == VariantLabel(v) {
 		return label
@@ -100,9 +104,7 @@ func VerifiedVariantLabel(v core.ReleaseVariant) string {
 // VariantDisplay keeps known source facts separate from playback estimates.
 func VariantDisplay(v core.ReleaseVariant, movie bool) frontend.VersionDisplay {
 	out := frontend.VersionDisplay{Label: VariantLabel(v), FileLabel: FileVersionLabel(v), Size: v.Info.FileSize}
-	if out.Size <= 0 && !v.Info.Estimated {
-		out.Size = v.Info.Size
-	}
+	out.Size = VersionPayloadSize(out.Size, v.Info)
 	r := v.Release
 	if r.ID == "" || strings.HasPrefix(r.ID, frontend.VersionSelectorPrefix) {
 		return out

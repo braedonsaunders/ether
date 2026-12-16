@@ -224,6 +224,9 @@ func (s *Server) slotMedia(ctx context.Context, pr *Request, t *frontend.Title, 
 				v.Label = probedVariantTitle(v.Auto, v.Release, claimed, v.Info)
 			}
 		}
+		if !v.FixedLabel {
+			v.Label = quality.VariantLabel(v)
+		}
 		// Plex apps choose a Media on their own for the main Play action, by
 		// its file facts, and send it exactly like a Watch Version pick.
 		// Listed release choices and versions that cannot start now get the

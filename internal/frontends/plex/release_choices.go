@@ -248,7 +248,7 @@ func (s *Server) handleReleaseChoices(w http.ResponseWriter, r *http.Request) {
 	rows := make([]listedReleaseChoice, len(choices))
 	for i, v := range choices {
 		rows[i] = listedReleaseChoice{Name: v.Release.Name, Label: v.Label, Quality: quality.VersionQualityLabel(v.Release, v.Info),
-			Size: v.Release.Size, Source: v.Release.Info.Source, Protocol: v.Release.Protocol,
+			Size: quality.VersionPayloadSize(v.Release.Size, v.Info), Source: v.Release.Info.Source, Protocol: v.Release.Protocol,
 			Cached: releaseChoiceCached(v), Availability: v.Availability}
 		if parts[i] != 0 {
 			rows[i].PartKey = mediaPartKey(parts[i], 1, v.Info)

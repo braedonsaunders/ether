@@ -221,8 +221,16 @@ func (a *App) registerVaultAdmin(mux interface {
 			http.Error(w, "Library unavailable", 503)
 			return
 		}
+		tracks, _ := a.vault.(vault.TrackStore)
+		grouped := q.Get("group") == "title" && q.Get("title") == ""
 		rows := make([]map[string]any, 0, len(entries))
 		for _, e := range entries {
+			size := e.Size
+			if tracks != nil && !grouped && (!e.Info.FullSeason || e.Episode > 0) {
+				if info, ok, err := tracks.Tracks(r.Context(), e.Key, e.Season, e.Episode); err == nil && ok {
+					size = core.VersionPayloadSize(size, info)
+				}
+			}
 			sourceKind, sourceName := vault.ResolveSource(e.Source, names)
 			title := e.Info.Title
 			if title == "" {
@@ -242,7 +250,7 @@ func (a *App) registerVaultAdmin(mux interface {
 				"key":        e.Key,
 				"kind":       e.Kind,
 				"name":       e.Name,
-				"size":       e.Size,
+				"size":       size,
 				"added":      e.Added,
 				"lastUsed":   e.LastUsed,
 				"uses":       e.Uses,
