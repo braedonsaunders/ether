@@ -184,7 +184,7 @@ func TestUnchangedGuideReimportWritesNothing(t *testing.T) {
 	}
 	var data string
 	start := base.Add(42 * 30 * time.Minute).UnixMilli()
-	if err := db.QueryRowContext(ctx, `SELECT data FROM livetv_programmes WHERE source_id=? AND channel_id=? AND start_ms=?`, "big", "ch7", start).Scan(&data); err != nil || !strings.Contains(data, `"R"`) {
+	if err := db.QueryRowContext(ctx, `SELECT data FROM livetv_active_programmes WHERE source_id=? AND channel_id=? AND start_ms=?`, "big", "ch7", start).Scan(&data); err != nil || !strings.Contains(data, `"R"`) {
 		t.Fatalf("stored rating: %v %s", err, data)
 	}
 }
@@ -217,7 +217,7 @@ https://example.invalid/plain.ts
 			t.Fatalf("guide import failed: %T", err)
 		}
 		var count int
-		err := s.o.DB.QueryRowContext(t.Context(), `SELECT COUNT(*) FROM livetv_programmes WHERE source_id=?`, src.ID).Scan(&count)
+		err := s.o.DB.QueryRowContext(t.Context(), `SELECT COUNT(*) FROM livetv_active_programmes WHERE source_id=?`, src.ID).Scan(&count)
 		if err != nil || count != want {
 			t.Fatalf("programme count = %d, want %d (query error: %v)", count, want, err)
 		}

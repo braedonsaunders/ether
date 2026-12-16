@@ -477,7 +477,7 @@ func pruneCatchUpWatch(ctx context.Context, tx *sql.Tx, sourceID string, now tim
 		sql  string
 		args []any
 	}{
-		{`DELETE FROM livetv_catchup_watch WHERE guide_source=? AND NOT EXISTS (SELECT 1 FROM livetv_programmes p
+		{`DELETE FROM livetv_catchup_watch WHERE guide_source=? AND NOT EXISTS (SELECT 1 FROM livetv_active_programmes p
 			WHERE p.source_id=livetv_catchup_watch.guide_source AND p.channel_id=livetv_catchup_watch.guide_id AND p.start_ms=livetv_catchup_watch.start_ms)`, []any{sourceID}},
 		{`DELETE FROM livetv_catchup_watch WHERE start_ms<?`, []any{now.Add(-catchUpWatchMaxAge).UnixMilli()}},
 	} {
@@ -492,4 +492,52 @@ func pruneCatchUpWatch(ctx context.Context, tx *sql.Tx, sourceID string, now tim
 		n += m
 	}
 	return n, nil
+}
+
+// pruneImportedCatchUpWatch reads candidate keys without taking the writer.
+// Each deletion rechecks the guide at the write snapshot.
+func (s *Service) pruneImportedCatchUpWatch(ctx context.Context, source, storage string, now time.Time) error {
+	cutoff := now.Add(-catchUpWatchMaxAge).UnixMilli()
+	for _, where := range []struct {
+		predicate string
+		args      []any
+	}{
+		{"start_ms<?", []any{cutoff}},
+		{`guide_source=? AND NOT EXISTS (
+			SELECT 1 FROM livetv_programmes p WHERE p.source_id=? AND p.channel_id=w.guide_id AND p.start_ms=w.start_ms)`,
+			[]any{source, storage}},
+	} {
+		for {
+			args := append(slices.Clone(where.args), guideImportBatch)
+			rows, err := s.o.DB.QueryContext(ctx, `SELECT rowid FROM livetv_catchup_watch w WHERE `+where.predicate+` LIMIT ?`, args...)
+			if err != nil {
+				return err
+			}
+			var ids []any
+			for rows.Next() {
+				var id int64
+				if err := rows.Scan(&id); err != nil {
+					rows.Close()
+					return err
+				}
+				ids = append(ids, id)
+			}
+			rows.Close()
+			if err := rows.Err(); err != nil {
+				return err
+			}
+			if len(ids) == 0 {
+				break
+			}
+			marks := strings.TrimSuffix(strings.Repeat("?,", len(ids)), ",")
+			if err := execGuideImportBatch(ctx, s.o.DB, `DELETE FROM livetv_catchup_watch AS w WHERE rowid IN (`+marks+`) AND `+where.predicate,
+				append(ids, where.args...)...); err != nil {
+				return err
+			}
+			if len(ids) < guideImportBatch {
+				break
+			}
+		}
+	}
+	return nil
 }

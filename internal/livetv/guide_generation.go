@@ -61,6 +61,11 @@ CREATE VIEW livetv_active_%s AS
 type guideGeneration struct {
 	source, current, staged string
 	writes                  importWrites
+	upsertProgrammes        []generationProgramme
+	deleteProgrammes        []programmeKey
+	upsertChannels          map[string]guideChannelRow
+	deleteChannels          []string
+	loginChanged            bool
 }
 
 func currentGuideStorage(ctx context.Context, q store.Querier, source string) (string, error) {
@@ -114,7 +119,7 @@ func (s *Service) prepareGuideGeneration(ctx context.Context, src Source, plan p
 		for _, p := range batch {
 			args = append(args, gen.staged, p.channel, p.start, p.end, p.data, p.title)
 		}
-		if err := guideBatch(ctx, db, `INSERT INTO livetv_programmes(source_id,channel_id,start_ms,end_ms,data,title_key) VALUES `+
+		if err := execGuideImportBatch(ctx, db, `INSERT INTO livetv_programmes(source_id,channel_id,start_ms,end_ms,data,title_key) VALUES `+
 			batchValues("(?,?,?,?,?,?)", len(batch)), args...); err != nil {
 			return gen, err
 		}
@@ -133,7 +138,7 @@ func (s *Service) prepareGuideGeneration(ctx context.Context, src Source, plan p
 			r := want[id]
 			args = append(args, gen.staged, id, r.name, r.logo, r.names)
 		}
-		if err := guideBatch(ctx, db, `INSERT INTO livetv_guide_channels(source_id,guide_id,name,logo,names) VALUES `+
+		if err := execGuideImportBatch(ctx, db, `INSERT INTO livetv_guide_channels(source_id,guide_id,name,logo,names) VALUES `+
 			batchValues("(?,?,?,?,?)", len(batch)), args...); err != nil {
 			return gen, err
 		}
@@ -143,7 +148,7 @@ func (s *Service) prepareGuideGeneration(ctx context.Context, src Source, plan p
 		for _, login := range batch {
 			args = append(args, gen.staged, login.id, login.key, login.sealed)
 		}
-		if err := guideBatch(ctx, db, `INSERT INTO livetv_login_streams(source_id,login_id,stream_key,url) VALUES `+
+		if err := execGuideImportBatch(ctx, db, `INSERT INTO livetv_login_streams(source_id,login_id,stream_key,url) VALUES `+
 			batchValues("(?,?,?,?)", len(batch)), args...); err != nil {
 			return gen, err
 		}
@@ -379,7 +384,7 @@ func batchValues(tuple string, n int) string {
 	return strings.TrimSuffix(strings.Repeat(tuple+",", n), ",")
 }
 
-func guideBatch(ctx context.Context, db *sql.DB, query string, args ...any) error {
+func execGuideImportBatch(ctx context.Context, db *sql.DB, query string, args ...any) error {
 	if _, err := db.ExecContext(ctx, query, args...); err != nil {
 		return err
 	}
