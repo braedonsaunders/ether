@@ -31,20 +31,21 @@ type airedSeasonID struct {
 type showAired struct{ seasons, episodes int }
 
 type airedResult struct {
-	seasons map[airedSeasonID]seasonAired
-	shows   map[core.RatingKey]showAired
+	seasons    map[airedSeasonID]seasonAired
+	shows      map[core.RatingKey]showAired
+	validUntil map[core.RatingKey]int64
 }
 
 type airedCacheKey struct {
 	show       core.RatingKey
 	generation uint64
-	second     int64
 }
 
 type airedShowSnapshot struct {
-	total    showAired
-	found    bool
-	bySeason map[int]seasonAired
+	from, until int64
+	total       showAired
+	found       bool
+	bySeason    map[int]seasonAired
 }
 
 func newAiredCache() *lru.Cache[airedCacheKey, airedShowSnapshot] {
@@ -178,7 +179,7 @@ func (c *Catalog) loadAiredCounts(ctx context.Context, now time.Time, keys []cor
 	cached := make(map[core.RatingKey]airedShowSnapshot, len(keys))
 	c.cacheMu.Lock()
 	for _, show := range keys {
-		if snapshot, ok := c.airedCache.Get(airedCacheKey{show, generation, second}); ok {
+		if snapshot, ok := c.airedCache.Get(airedCacheKey{show, generation}); ok && second >= snapshot.from && second < snapshot.until {
 			cached[show] = snapshot
 		} else {
 			missing = append(missing, show)
@@ -203,7 +204,14 @@ func (c *Catalog) loadAiredCounts(ctx context.Context, now time.Time, keys []cor
 			c.cacheMu.Lock()
 			for _, show := range missing {
 				total, found := res.shows[show]
-				c.airedCache.Add(airedCacheKey{show, generation, second}, airedShowSnapshot{total, found, seasons[show]})
+				until, ok := res.validUntil[show]
+				if !ok {
+					// Virtual seasons and plans without a future-date seek.
+					until = second + 1
+				}
+				c.airedCache.Add(airedCacheKey{show, generation}, airedShowSnapshot{
+					from: second, until: until, total: total, found: found, bySeason: seasons[show],
+				})
 			}
 			c.cacheMu.Unlock()
 		}
@@ -231,7 +239,16 @@ func queryAiredCounts(ctx context.Context, db, reader *sql.DB, now time.Time, sh
 		airedHint = indexedBy("catalog_titles_episode_counts")
 	}
 	dates := seasonDates("s", now.Unix(), episodeHint, airedHint)
-	seasonSQL := "SELECT s.show_key,s.season," + dates.premiere + "," + dates.added + "," + dates.eligible +
+	// A count changes at the season premiere or the next episode release.
+	// Seek the latter while the covering range is hot. Include adult rows
+	// because they affect added dates even though they do not count.
+	var nextRelease string
+	var validUntil map[core.RatingKey]int64
+	if airedHint != "" {
+		validUntil = make(map[core.RatingKey]int64, len(showKeys))
+		nextRelease = fmt.Sprintf(",(SELECT air_ep.released_ts%s AND air_ep.adult IS NOT NULL AND air_ep.release_known=1 AND air_ep.released_ts>%d ORDER BY air_ep.released_ts LIMIT 1)", seasonEpisodeRows("s", airedHint), now.Unix())
+	}
+	seasonSQL := "SELECT s.show_key,s.season," + dates.premiere + "," + dates.added + "," + dates.eligible + nextRelease +
 		" FROM catalog_titles s" + seasonHint + " WHERE s.type='season' AND " + showFilter
 	if store.DialectOf(db) == store.Postgres {
 		// Aggregate counts avoid walking each aired episode. The date
@@ -276,9 +293,27 @@ func queryAiredCounts(ctx context.Context, db, reader *sql.DB, now time.Time, sh
 		var show core.RatingKey
 		var season int
 		var value seasonAired
-		if err := rows.Scan(&show, &season, &value.date, &value.added, &value.eligible); err != nil {
+		var next sql.NullInt64
+		dest := []any{&show, &season, &value.date, &value.added, &value.eligible}
+		if nextRelease != "" {
+			dest = append(dest, &next)
+		}
+		if err := rows.Scan(dest...); err != nil {
 			rows.Close()
 			return airedResult{}, err
+		}
+		if validUntil != nil {
+			until, ok := validUntil[show]
+			if !ok {
+				until = now.Add(5 * time.Minute).Unix()
+			}
+			if value.date.Valid && value.date.Int64 > now.Unix() {
+				until = min(until, value.date.Int64)
+			}
+			if next.Valid {
+				until = min(until, next.Int64)
+			}
+			validUntil[show] = until
 		}
 		hasSeasonRows[show] = true
 		add(show, season, value)
@@ -321,7 +356,7 @@ func queryAiredCounts(ctx context.Context, db, reader *sql.DB, now time.Time, sh
 			return airedResult{}, err
 		}
 	}
-	return airedResult{seasons: seasons, shows: shows}, nil
+	return airedResult{seasons: seasons, shows: shows, validUntil: validUntil}, nil
 }
 
 func applyAiredResult(items []*core.Title, seasons map[airedSeasonID]seasonAired, shows map[core.RatingKey]showAired) {
