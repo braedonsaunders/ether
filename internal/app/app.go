@@ -671,7 +671,7 @@ func New(ctx context.Context, opts Options) (_ *App, err error) {
 	var deferredVersions map[string]int
 	if backgroundUpgrade {
 		deferredIndex = catalog.ClientSortMigration
-		deferredVersions = map[string]int{catalog.EpisodeSeekMigration: 3}
+		deferredVersions = map[string]int{catalog.EpisodeSeekMigration: 3, catalog.EpisodeShowSortMigration: 3}
 	}
 	databaseOpened := a.startupStep("open database and apply schema updates")
 	a.db, dialect, err = store.OpenWithRetry(auth.WithAccountLanguage(dbCtx, cfg.Catalog.Language), store.Options{

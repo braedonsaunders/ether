@@ -30,6 +30,9 @@ func (c *Catalog) indexedBy(index string) string {
 			return ""
 		}
 	}
+	if c.episodeShowSortPending.Load() && (index == "catalog_episode_show_title_tie_asc" || index == "catalog_episode_show_title_tie_desc") {
+		return ""
+	}
 	if c.titleIndexesSwapped.Load() {
 		for _, s := range titleIndexSwaps {
 			if s.old == index {

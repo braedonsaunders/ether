@@ -53,14 +53,14 @@ func TestStepAsideFacetCorrections(t *testing.T) {
 func TestDeferredEpisodeSeekUpgrade(t *testing.T) {
 	ctx := t.Context()
 	opts := store.Options{DataDir: t.TempDir()}
-	old, _, err := store.OpenWith(store.WithMigrationCeiling(ctx, map[string]int{EpisodeSeekMigration: 2}), opts)
+	old, _, err := store.OpenWith(store.WithMigrationCeiling(ctx, map[string]int{EpisodeSeekMigration: 2, EpisodeShowSortMigration: 2}), opts)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := old.Close(); err != nil {
 		t.Fatal(err)
 	}
-	opts.DeferredSQLiteVersions = map[string]int{EpisodeSeekMigration: 3}
+	opts.DeferredSQLiteVersions = map[string]int{EpisodeSeekMigration: 3, EpisodeShowSortMigration: 3}
 	db, _, err := store.OpenWith(ctx, opts)
 	if err != nil {
 		t.Fatal(err)
@@ -76,7 +76,7 @@ func TestDeferredEpisodeSeekUpgrade(t *testing.T) {
 		if c.episodeSortPending.Load() != pending {
 			t.Fatalf("episode seek pending, want %v", pending)
 		}
-		for _, name := range []string{"catalog_episode_seek_year_desc", "catalog_season_popularity_asc"} {
+		for _, name := range []string{"catalog_episode_seek_year_desc", "catalog_season_popularity_asc", "catalog_episode_show_title_tie_desc"} {
 			if (c.indexedBy(name) == "") != pending {
 				t.Fatalf("hint %s pending=%v", name, pending)
 			}

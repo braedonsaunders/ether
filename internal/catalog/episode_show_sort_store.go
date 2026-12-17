@@ -23,7 +23,7 @@ UPDATE catalog_titles AS e SET episode_show_sort_title=s.sort_title
 `
 
 func init() {
-	const component = "catalog_episode_show_sort"
+	const component = EpisodeShowSortMigration
 	store.RegisterAfter(component, "catalog")
 	store.RegisterRestore(component, func(ctx context.Context, _ *sql.Tx) (func(context.Context, *sql.Tx) error, error) {
 		if store.RestoreSourceVersion(ctx, component) >= 1 {
