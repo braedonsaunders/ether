@@ -42,6 +42,10 @@ func seasonDates(alias string, now int64, episodeHint, airedHint string) seasonP
 		// Match the covering index predicate. Adult is non-null, including
 		// for the added-date projection, which counts all known releases.
 		dated += " AND air_ep.adult IS NOT NULL"
+		// The no-mirror check needs every episode, including undated
+		// and adult ones. This same partial index covers that range too,
+		// without fetching a title row per season to test its type.
+		episodes = dated
 	}
 	aired := dated + " AND air_ep.adult=0 AND air_ep.release_known=1 AND air_ep.released_ts<=" + asOf
 	premiered := alias + ".release_known=1 AND " + alias + ".released_ts<=" + asOf
