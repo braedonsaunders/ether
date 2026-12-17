@@ -175,6 +175,9 @@ type Options struct {
 	RebuildDebounce time.Duration // after a watch-state change (default 20s)
 	Retention       time.Duration // item impressions (default 60 days)
 	Workers         int           // concurrent model builds (default 2)
+	// OnDemandModels leaves initial and stale models to the requesting
+	// surface. Explicit rebuilds and watch-state changes still queue work.
+	OnDemandModels bool
 	// Ready, when set, holds model builds until it is closed: the host closes
 	// it once every dependency the build callbacks read has been constructed.
 	Ready         <-chan struct{}
@@ -403,7 +406,9 @@ func New(opts Options) (*Engine, error) {
 	}
 	// Seed the shared fallback independently of the periodic refresh. Workers
 	// still wait for Ready before reading the host's dependencies.
-	e.ensureModel(genericID)
+	if !opts.OnDemandModels {
+		e.ensureModel(genericID)
+	}
 	if opts.RefreshEvery > 0 {
 		e.wg.Add(1)
 		go e.scheduler(e.ctx)

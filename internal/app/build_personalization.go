@@ -349,6 +349,13 @@ func (a *App) buildPersonalization(ctx context.Context, cfg config.Config) error
 	if a.opts.fixtureNow != nil {
 		personalizeOptions.Location = a.opts.fixtureNow().Location()
 	}
+	if smallCatalogueHost() && a.sqliteReadGate != nil {
+		// Two simultaneous cold builds can both exhaust the model budget
+		// while evicting the pages a viewer is reading. Build one at a time
+		// and let actual requests, not startup or inactive viewers, seed them.
+		personalizeOptions.Workers = 1
+		personalizeOptions.OnDemandModels = true
+	}
 	a.optionalStartup(ctx, "recommendation-history", "Recommendation history upgrade", personalizeOptions.UpgradeRecommendationHistory(ctx))
 	if a.personalize, err = personalize.New(personalizeOptions); err != nil {
 		return fmt.Errorf("personalization: %w", err)
