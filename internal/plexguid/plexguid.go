@@ -608,7 +608,15 @@ func (s *Service) cachedMany(ctx context.Context, keys []core.RatingKey, queueRe
 		end := min(start+chunkSize, len(uniq))
 		chunk := uniq[start:end]
 		var b strings.Builder
-		b.WriteString(`SELECT m.rating_key,m.guid, ` + identityExists + `, ` + staleCreditsRule + `, ` + childGUIDCollision + ` FROM plexguid_mappings m WHERE m.rating_key IN (`)
+		// Each proof table has rating_key as its primary key. Read each row
+		// once per mapping. Missing legacy proofs still reach the refresh
+		// path, while mismatched proofs must suppress the mapping entirely.
+		b.WriteString(`SELECT m.rating_key,m.guid,i.rating_key IS NOT NULL,
+			COALESCE(i.credits_rule<>2,FALSE), ` + childGUIDCollision + `
+			FROM plexguid_mappings m
+			LEFT JOIN plexguid_identity i ON i.rating_key=m.rating_key
+			LEFT JOIN plexguid_verified v ON v.rating_key=m.rating_key
+			WHERE m.rating_key IN (`)
 		args := make([]any, 0, len(chunk)+1)
 		for i, k := range chunk {
 			if i > 0 {
@@ -617,7 +625,9 @@ func (s *Service) cachedMany(ctx context.Context, keys []core.RatingKey, queueRe
 			b.WriteByte('?')
 			args = append(args, int64(k))
 		}
-		b.WriteString(`) AND m.checked_at>? AND ` + identityVerified)
+		b.WriteString(`) AND m.checked_at>?
+			AND (i.rating_key IS NULL OR i.guid=m.guid)
+			AND (v.rating_key IS NULL OR v.guid=m.guid)`)
 		args = append(args, cutoff)
 		rows, err := store.QueryRead(ctx, store.CatalogueReader(ctx, s.db), b.String(), args...)
 		if err != nil {
