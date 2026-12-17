@@ -35,6 +35,11 @@ func liveHomeApply(changes string) string {
 func init() {
 	backfill := liveHomeApply(liveHomeContribution("stats_plays", "1"))
 	store.Register("stats", 43, liveHomeSchema+backfill+sqliteLiveHome())
+	// Existing plays are read only. All backfill and trigger writes target the new rollup.
+	store.RegisterSQLiteAdditions("stats", 43,
+		store.AddedColumn("stats_plays", "live_genres"), store.AddedTable("stats_live_home"),
+		store.AddedIndex("stats_live_home_hour"), store.AddedTrigger("stats_live_home_insert"),
+		store.AddedTrigger("stats_live_home_delete"), store.AddedTrigger("stats_live_home_update"))
 	store.RegisterDialect("stats", 43, store.Postgres,
 		`LOCK TABLE stats_plays IN SHARE ROW EXCLUSIVE MODE;`+liveHomeSchema+backfill+postgresLiveHome())
 	store.RegisterDerivedViewerTable("stats_live_home", "Maintained by the live watch rollup on stats_plays")

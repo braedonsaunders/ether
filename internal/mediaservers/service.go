@@ -48,6 +48,7 @@ INSERT INTO media_server_index(id,revision) VALUES(1,0);`)
 	store.Register("media_servers", 4, `
 ALTER TABLE media_servers ADD COLUMN unreachable_since INTEGER NOT NULL DEFAULT 0;
 `)
+	store.RegisterSQLiteAdditions("media_servers", 4, store.AddedColumn("media_servers", "unreachable_since"))
 }
 
 var (

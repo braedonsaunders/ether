@@ -14,6 +14,7 @@ func init() {
 	const component = "catalog_section_hub_commit"
 	store.RegisterAfter(component, "catalog", "catalog_home_release_sources")
 	store.Register(component, 1, "SELECT 1;")
+	store.RegisterSQLiteAdditions(component, 1) // Only PostgreSQL changes.
 	store.RegisterDialect(component, 1, store.Postgres, sectionHubPendingSQL+sectionHubRevisionSQL(true, true)+`
 CREATE OR REPLACE FUNCTION catalog_home_sources_revision() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN PERFORM catalog_queue_section_hub_revision('movie', 0); RETURN NULL; END; $$;

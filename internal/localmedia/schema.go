@@ -236,6 +236,9 @@ CREATE INDEX local_files_arr_key ON local_files(root_id, arr_file_key) WHERE arr
 CREATE INDEX local_files_arr_dirs ON local_files(root_id, dir) WHERE arr_revision<>'';
 `
 	store.Register("localmedia", 33, arrFileIndex)
+	store.RegisterSQLiteAdditions("localmedia", 33,
+		store.AddedColumn("local_files", "arr_file_key"), store.AddedColumn("local_files", "arr_revision"),
+		store.AddedIndex("local_files_arr_key"), store.AddedIndex("local_files_arr_dirs"))
 	store.RegisterDialect("localmedia", 33, store.Postgres, arrFileIndex)
 	// The guard only coordinates SQLite scan writes within one transaction.
 	store.RegisterLocalTable(personalScanRankGuard)

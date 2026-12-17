@@ -134,4 +134,6 @@ ALTER TABLE plexwatch_pms_held_item ADD COLUMN identity BLOB;
 ALTER TABLE plexwatch_pms ADD COLUMN unreachable_since INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE plexwatch_pms ADD COLUMN held_inventory_rev BIGINT NOT NULL DEFAULT 0;
 `)
+	store.RegisterSQLiteAdditions("plexwatch_pms", 11,
+		store.AddedColumn("plexwatch_pms", "unreachable_since"), store.AddedColumn("plexwatch_pms", "held_inventory_rev"))
 }

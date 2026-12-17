@@ -15,6 +15,7 @@ func init() {
 		viewer_id BIGINT NOT NULL, channel_id TEXT NOT NULL,
 		PRIMARY KEY(viewer_id,channel_id)
 	);`)
+	store.RegisterSQLiteAdditions("favorites_plex_channels", 1, store.AddedTable("favorites_plex_channels"))
 	store.RegisterViewerTable("favorites_plex_channels", "favorites_plex_channels", "viewer_id", store.ViewerMergeMove, "channel_id")
 }
 
