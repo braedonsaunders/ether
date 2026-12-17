@@ -314,6 +314,17 @@ func (c *Catalog) hydrateMetadataFacts(ctx context.Context, items []core.Title, 
 		items[i].HomeReleased = time.Time{}
 		items[i].HomeReleaseFallbackAdmitted = false
 	}
+	// A movie with a future or unknown cinema date may already be
+	// available at home. Retain that evidence even outside digital mode.
+	if facts&factTagCredits != 0 && facts&factSet(core.FactHomeRelease) == 0 {
+		now := c.now()
+		for i := range items {
+			if items[i].Type == core.TypeMovie && (items[i].Released.IsZero() || items[i].Released.After(now)) {
+				facts |= factSet(core.FactHomeRelease)
+				break
+			}
+		}
+	}
 	// Large key sets bind one JSON array, so full episode payloads need one
 	// fact query rather than a new query for every 200 episodes.
 	if err := c.hydrateFactBatch(ctx, items, idx, keys, facts); err != nil {

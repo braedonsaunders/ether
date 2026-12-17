@@ -149,8 +149,14 @@ func (c *Catalog) browse(ctx context.Context, q core.BrowseQuery, labelEpoch int
 		bkey += "|tallied-total"
 	}
 	if q.ListTagFacts && (q.Filter.Type == core.TypeMovie || q.Filter.Type == core.TypeShow) {
-		ctx = context.WithValue(ctx, listDisplayFactsKey{}, factsVisibility|factTagCredits)
-		bkey += "|list-tags"
+		// Light Plex tags use the title's release date. Keep keywords for
+		// rating enforcement, and every date needed by the active policy.
+		facts := factsVisibility | factTagCredits
+		if q.Filter.Type == core.TypeShow || (cfg.ReleaseMode != config.ModeDigital && !q.Filter.DigitalDiscovery && !q.Filter.DigitalDateEvidence) {
+			facts &^= factSet(core.FactHomeRelease)
+		}
+		ctx = context.WithValue(ctx, listDisplayFactsKey{}, facts)
+		bkey += fmt.Sprintf("|list-tags:%d", facts)
 	} else if q.ListPolicyFacts {
 		facts := c.policyFacts(c.visibilityFor(ctx)) | c.viewerPolicyFacts(ctx) | core.FactHomeRelease
 		ctx = context.WithValue(ctx, listDisplayFactsKey{}, factSet(facts))
