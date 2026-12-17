@@ -392,6 +392,9 @@ func (c *Catalog) browse(ctx context.Context, q core.BrowseQuery, labelEpoch int
 		return core.Page{Items: items, Total: total, TotalExact: totalExact}, nil
 	}
 	pageWhere, pageArgs := where, args
+	if core.ClientCatalogueCount(ctx) && (q.Sort == core.SortTitle || q.Sort == core.SortAdded) {
+		pageWhere = c.probeManualLibrary(pageWhere, q.Filter)
+	}
 	// A title-sorted page probes a positive studio filter per row instead of
 	// enumerating every matching title; the total (above) keeps the
 	// studio-index-driven IN-list form.
@@ -428,6 +431,17 @@ func (c *Catalog) browse(ctx context.Context, q core.BrowseQuery, labelEpoch int
 	if q.Sort == core.SortUpdated && q.Filter.UpdatedAfter == 0 {
 		pageWhere += " AND t.fetched_at>=?"
 		pageArgs = append(append([]any{}, args...), int64(0))
+	}
+	// The partial index covers the date walk, including deep offsets.
+	// SQLite needs literal membership terms to prove the partial predicate.
+	if core.ClientCatalogueCount(ctx) && q.Filter.Type == core.TypeMovie && q.Sort == core.SortAdded &&
+		q.Desc && len(q.SecondarySorts) == 0 && keysetHint == "" && q.Filter.IncludeKeys == nil &&
+		slices.Contains(conditions, browsableTitlePredicate) && slices.Contains(conditions, "t.adult=0") &&
+		slices.Contains(conditions, "t.release_known=1 AND +t.released_ts<=?") {
+		if hint := c.indexedBy("catalog_titles_latest_movie"); hint != "" {
+			keysetHint = hint
+			pageWhere += " AND t.type='movie' AND t.release_known=1"
+		}
 	}
 	order := browseOrder(q)
 	asOf := c.now()
@@ -493,7 +507,7 @@ func (c *Catalog) browse(ctx context.Context, q core.BrowseQuery, labelEpoch int
 	var items []core.Title
 	years, byYear := yearMergeable(q, offset, limit)
 	titleHint := ""
-	if smallTitleWalkPage(q, limit) && slices.Contains(conditions, browsableTitlePredicate) {
+	if (smallTitleWalkPage(q, limit) || (core.ClientCatalogueCount(ctx) && smallTitleWalkPage(q, 1))) && slices.Contains(conditions, browsableTitlePredicate) {
 		titleHint = c.indexedBy(titleBrowseIndex)
 	}
 	switch {
@@ -1754,6 +1768,19 @@ func cheapCountableFilter(f core.Filter) bool {
 
 const manualLibraryPredicate = "(t.manual_type='' OR t.manual_library=?)"
 
+func (c *Catalog) probeManualLibrary(where string, f core.Filter) string {
+	// The browse index covers ordinary movie rows except for the
+	// manual override columns. Probe the sparse manual index by key so
+	// only actual overrides need a random read of a wide title row.
+	if f.Type == core.TypeMovie && f.ManualLibraryID != 0 {
+		if hint := c.indexedBy("catalog_manual_titles"); hint != "" {
+			where = strings.Replace(where, manualLibraryPredicate,
+				`NOT EXISTS (SELECT 1 FROM catalog_titles mt`+hint+`WHERE mt.key=t.key AND mt.manual_type<>'' AND mt.manual_library<>?)`, 1)
+		}
+	}
+	return where
+}
+
 func (c *Catalog) countBrowseCheap(ctx context.Context, f core.Filter, ckey, where string, args []any, cacheable, tallyOnly bool) (int, bool, error) {
 	if f.IncludeKeys != nil && len(f.IncludeKeys) == 0 {
 		return 0, true, nil
@@ -1783,15 +1810,7 @@ func (c *Catalog) countBrowseCheap(ctx context.Context, f core.Filter, ckey, whe
 			// the covering index by country and title key as it walks titles.
 			where = strings.Replace(where, countryExistsSQL(n, ""), countryExistsSQL(n, " LIMIT 1 OFFSET 0"), 1)
 		}
-		// The browse count index covers ordinary movie rows except for the
-		// manual override columns. Probe the sparse manual index by key so
-		// only actual overrides need a random read of a wide title row.
-		if f.Type == core.TypeMovie && f.ManualLibraryID != 0 {
-			if hint := c.indexedBy("catalog_manual_titles"); hint != "" {
-				where = strings.Replace(where, manualLibraryPredicate,
-					`NOT EXISTS (SELECT 1 FROM catalog_titles mt`+hint+`WHERE mt.key=t.key AND mt.manual_type<>'' AND mt.manual_library<>?)`, 1)
-			}
-		}
+		where = c.probeManualLibrary(where, f)
 		query := `SELECT COUNT(*) FROM (SELECT 1 FROM catalog_titles t` +
 			c.browseIndexHint(f) + ` WHERE ` + where + ` LIMIT ?) matches`
 		err := store.ScanRead(ctx, c.metadataReader(ctx), query, append(args[:len(args):len(args)], matchLimit), &total)
