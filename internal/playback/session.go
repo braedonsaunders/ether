@@ -745,6 +745,7 @@ func (s *session) snapshot(now time.Time) *core.PlaySession {
 		AudioEffects:      s.deliveryDecision.AppliedAudioEffects() | s.audioShaping.Effects(),
 		TranscodeNodeID:   s.transcodeNodeID,
 		BytesServed:       s.mediaBytes.Load(),
+		SourceRedirected:  s.redirect.delivered(),
 		SpeedBps:          s.rate.rate(now),
 		LastActive:        s.lastActive,
 		ViewerState:       s.viewerState,

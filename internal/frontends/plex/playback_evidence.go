@@ -40,5 +40,7 @@ func (s *Server) playbackNeverDelivered(ps *frontend.PlaySession, tids []string)
 	if converted {
 		return true
 	}
-	return ps != nil && ps.BytesServed == 0
+	// A redirected player reads the source itself. No bytes pass through here, so
+	// their absence says nothing and the player's own report stands.
+	return ps != nil && ps.BytesServed == 0 && !ps.SourceRedirected
 }

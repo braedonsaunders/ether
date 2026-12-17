@@ -27,6 +27,13 @@ type redirectAttempt struct {
 	relay     bool
 }
 
+// delivered reports whether the player is, or was, reading the source directly.
+// A redirect abandoned before playback advanced proves nothing: the relay that
+// replaces it counts its own bytes.
+func (a redirectAttempt) delivered() bool {
+	return a.host != "" && (a.confirmed || !a.relay)
+}
+
 type redirectHost struct {
 	goodUntil, failedUntil time.Time
 }

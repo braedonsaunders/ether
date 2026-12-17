@@ -287,6 +287,56 @@ func TestRedirectRetryRelaysSessionAndQuarantinesHost(t *testing.T) {
 	}
 }
 
+// No byte of a redirected play passes through Ether, so the session itself has
+// to say that the player was sent to the source.
+func TestSnapshotReportsSourceRedirect(t *testing.T) {
+	h := deliveryHarness(t, []*fakeRelease{mkv("A", 100_000, 100*time.Second)}, []string{"A"})
+	redirected := func(id string) bool {
+		t.Helper()
+		ps, ok := h.m.Session(id)
+		if !ok {
+			t.Fatal("session is gone")
+		}
+		if ps.BytesServed != 0 {
+			t.Fatalf("redirected play counted %d bytes", ps.BytesServed)
+		}
+		return ps.SourceRedirected
+	}
+	redirect := func(id string, preview bool) bool {
+		_, ok := h.m.MediaRedirect(context.Background(), id, true, preview, "bytes=0-")
+		return ok
+	}
+
+	played := h.prepare(owner, movieKey, "played")
+	if redirected(played.ID) {
+		t.Fatal("a prepared session was never redirected")
+	}
+	if !redirect(played.ID, true) || redirected(played.ID) {
+		t.Fatal("the authorization hop hands out no link")
+	}
+	if !redirect(played.ID, false) || !redirected(played.ID) {
+		t.Fatal("the player was sent to the source")
+	}
+	h.m.PlaybackProgress(owner.ID, "played", movieKey, 5*time.Second, "playing")
+	if !h.m.RedirectFailed(played.ID) || !redirected(played.ID) {
+		t.Fatal("a later failure does not undo what was already played")
+	}
+}
+
+func TestSnapshotForgetsRedirectThatNeverPlayed(t *testing.T) {
+	h := deliveryHarness(t, []*fakeRelease{mkv("A", 100_000, 100*time.Second)}, []string{"A"})
+	ps := h.prepare(owner, movieKey, "c1")
+	if _, ok := h.m.MediaRedirect(context.Background(), ps.ID, true, false, "bytes=0-"); !ok {
+		t.Fatal("initial MediaRedirect failed")
+	}
+	if _, ok := h.m.MediaRedirect(context.Background(), ps.ID, true, false, "bytes=0-"); ok {
+		t.Fatal("the retry should relay")
+	}
+	if got, _ := h.m.Session(ps.ID); got == nil || got.SourceRedirected {
+		t.Fatalf("an abandoned redirect is not delivery: %+v", got)
+	}
+}
+
 func TestAddonDeliveryRefusesConfiguredCredentials(t *testing.T) {
 	nonJSONB64 := base64.RawStdEncoding.EncodeToString([]byte("rd_key=nonjson-secret|sort=size"))
 	stdB64WithSlash := base64.StdEncoding.EncodeToString([]byte(`{"tok":"slash?secret>>1"}`))

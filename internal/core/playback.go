@@ -424,7 +424,11 @@ type PlaySession struct {
 	AudioShaping         *AudioShapingState `json:"audioShaping,omitempty"`
 	AudioEffects         AudioEffects       `json:"audioEffects,omitempty"`
 	BytesServed          int64              // media bytes written to client responses
-	SpeedBps             int64              // recent delivery rate, bytes per second
+	// SourceRedirected reports that the player was sent to the source's own URL
+	// and that hand-off has not failed before playback. Its media never passes
+	// through this server, so BytesServed stays zero while it plays.
+	SourceRedirected bool  `json:"sourceRedirected,omitempty"`
+	SpeedBps         int64 // recent delivery rate, bytes per second
 	// BufferedBytes is contiguous media downloaded ahead of the reader; zero
 	// when the source cannot report it. BufferedUntil is the absolute media
 	// time that read-ahead reaches, zero when unknown.
