@@ -1808,6 +1808,18 @@ func (c *Catalog) countBrowseCheap(ctx context.Context, f core.Filter, ckey, whe
 	}
 	if !ok && core.ClientCatalogueCount(ctx) {
 		const matchLimit = 1025
+		if f.Type == core.TypeShow && f.GateShowAired && f.IncludeKeys == nil && store.DialectOf(c.db) == store.SQLite {
+			// Limiting matches does not bound work: each rejected show may
+			// probe seasons, episodes and availability. Check the candidate
+			// range using only the type index. Large libraries use the
+			// existing page lookahead instead of probing the entire range.
+			var large bool
+			probe := "SELECT EXISTS(SELECT 1 FROM catalog_titles t" + c.indexedBy(titleBrowseIndex) +
+				" WHERE t.type='show' LIMIT 1 OFFSET ?)"
+			if err := store.ScanRead(ctx, c.metadataReader(ctx), probe, []any{matchLimit - 1}, &large); err != nil || large {
+				return 0, false, err
+			}
+		}
 		if n := len(f.Countries); n > 0 && store.DialectOf(c.db) == store.Postgres {
 			// Keep the country lookup correlated so the capped count can probe
 			// the covering index by country and title key as it walks titles.
