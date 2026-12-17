@@ -21,7 +21,9 @@ var errNotAFile = errors.New("not a regular file")
 // Emby serves Ether's connection page and explains why other assets are absent.
 // While the first download runs it shows a short self-refreshing page, and
 // after a failure it shows the connection page with a single explanatory line.
-func serveWeb(w http.ResponseWriter, r *http.Request, emby bool, originFn originResolver, client *webclient.Installer) {
+// signOn, when set, is where this page load signs in by itself (see
+// instance.webSignOn); only the index page carries it.
+func serveWeb(w http.ResponseWriter, r *http.Request, emby bool, originFn originResolver, client *webclient.Installer, signOn string) {
 	rel := r.PathValue("path")
 	if emby {
 		if rel != "" && !strings.EqualFold(rel, "index.html") {
@@ -91,6 +93,16 @@ func serveWeb(w http.ResponseWriter, r *http.Request, emby bool, originFn origin
 		raw, reconnect := compatibleWebAsset(rel, raw)
 		if rel == "index.html" {
 			raw = withWebExtras(raw)
+			if signOn != "" {
+				raw = withWebSignOn(raw, signOn)
+				if reconnect {
+					w.Header().Set("X-Ether-Web-Compat", jellyfinLoginRevision)
+				}
+				// This copy depends on how the page was requested.
+				w.Header().Set("Cache-Control", "no-store")
+				http.ServeContent(w, r, rel, time.Time{}, bytes.NewReader(raw))
+				return
+			}
 		}
 		if reconnect {
 			serveReconnectedWebAsset(w, r, rel, raw)

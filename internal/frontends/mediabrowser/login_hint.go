@@ -38,9 +38,10 @@ var loginHintCopy = [...]struct{ jellyfin, emby string }{
 }
 
 // loginHint uses only static copy and frontend capabilities. The portal
-// address can differ from the app's host and stays out of public branding.
+// address can differ from the app's host and stays out of public branding,
+// except as the single sign-on link while the owner has single sign-on on.
 func (i *instance) loginHint(r *http.Request) string {
-	if i.host.ViewerPortalURL == nil || (i.protocol == "jellyfin" && !i.quickEnabled()) {
+	if i.host.ViewerPortalURL == nil {
 		return ""
 	}
 	_, locale := language.MatchStrings(loginHintLanguages, r.Header.Get("Accept-Language"))
@@ -48,5 +49,15 @@ func (i *instance) loginHint(r *http.Request) string {
 	if i.protocol == "emby" {
 		return hint.emby
 	}
-	return hint.jellyfin
+	text := ""
+	if i.quickEnabled() {
+		text = hint.jellyfin
+	}
+	if sso := i.ssoHint(r, locale); sso != "" {
+		if text != "" {
+			text += "\n\n"
+		}
+		text += sso
+	}
+	return text
 }

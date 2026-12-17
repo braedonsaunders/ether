@@ -11,6 +11,9 @@ import (
 type SignInChoice struct {
 	ID   string `json:"id"`
 	Name string `json:"name"`
+	// Redirect marks a plugin that signs people in through a browser
+	// redirect, which gets a sign-in button.
+	Redirect bool `json:"redirect,omitempty"`
 }
 
 func (h *Handler) handleSignInProviders(w http.ResponseWriter, r *http.Request) {

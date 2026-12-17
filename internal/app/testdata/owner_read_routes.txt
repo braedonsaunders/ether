@@ -11,6 +11,7 @@ admin/admin.go routes * /api/ | shell
 admin/admin.go routes GET /api/admins | read
 admin/admin.go routes GET /api/audit-log | read
 admin/admin.go routes GET /api/auth/lockouts | read
+admin/admin.go routes GET /api/auth/sign-in/{plugin}/callback | protocol
 admin/admin.go routes GET /api/bootstrap | read
 admin/admin.go routes GET /api/config | read
 admin/admin.go routes GET /api/config/{section} | read

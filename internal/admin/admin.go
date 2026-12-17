@@ -25,6 +25,7 @@ package admin
 import (
 	"context"
 	"embed"
+	"github.com/braedonsaunders/ether/internal/signinflow"
 	"io"
 	"io/fs"
 	"log/slog"
@@ -276,6 +277,9 @@ type Deps struct {
 
 	// Sessions backs console sign-in and sign-out.
 	Sessions Sessions
+	// RedirectSignIn reaches sign-in plugins that sign people in through a
+	// browser redirect. Nil turns redirect sign-in off.
+	RedirectSignIn RedirectSignIn
 
 	// Provider/integration testers used by the wizard and settings pages.
 	TestProviderSpeed   func(context.Context, string, string) speedtest.Result
@@ -473,6 +477,8 @@ type Handler struct {
 	rebuilds       collectionRebuilds
 	pagePreviews   pagePreviewCache
 	viewerCuration [64]sync.Mutex
+	signInFlows    *signinflow.Store
+	signOutURLs    signOutURLMemory
 }
 
 // NewHandler builds the admin handler. It panics when Deps.Config is nil.
@@ -501,7 +507,7 @@ func NewHandler(deps Deps) *Handler {
 		index, _ := fs.ReadFile(deps.UI, "index.html")
 		scriptCSP = scriptPolicy(index)
 	}
-	h := &Handler{deps: deps, log: deps.Logger, logs: deps.Logs, version: version, ui: deps.UI, scriptCSP: scriptCSP, pins: newPINHandles(), portalPins: newPINHandles(), linkPins: newPINHandles(), authLimit: newAuthLimiter(), loginBodySlots: make(chan struct{}, 32)}
+	h := &Handler{deps: deps, log: deps.Logger, logs: deps.Logs, version: version, ui: deps.UI, scriptCSP: scriptCSP, pins: newPINHandles(), portalPins: newPINHandles(), linkPins: newPINHandles(), signInFlows: signinflow.New(), authLimit: newAuthLimiter(), loginBodySlots: make(chan struct{}, 32)}
 	h.mux = h.routes()
 	return h
 }
@@ -700,6 +706,14 @@ func (h *Handler) routes() *route.Mux {
 	mux.HandleFunc("POST /api/me/pin", h.limitIdentityAuth(h.handlePortalPIN))
 	mux.HandleFunc("POST /api/me/pin/{handle}", requireCSRF(h.limitIdentityPoll(h.handlePortalPINPoll)))
 	mux.HandleFunc("POST /api/me/quickconnect", h.handleApproveQuickConnect)
+	mux.HandleFunc("POST /api/me/sign-in/{plugin}/link", h.limitAuth(h.handleSignInLinkStart))
+	mux.HandleFunc("POST /api/me/sign-in/link/finish", h.limitAuth(h.handleSignInLinkFinish))
+	mux.HandleFunc("POST /api/me/sign-in/unlink", h.handleSignInUnlink)
+	mux.HandleFunc("POST /api/auth/sign-in/{plugin}/start", h.limitAuth(h.handleSignInRedirectStart))
+	mux.HandleFunc("GET /api/auth/sign-in/{plugin}/callback", h.handleSignInCallback)
+	mux.HandleFunc("POST /api/auth/sign-in/{plugin}/logout", h.limitAuth(h.handleSignInProviderLogout))
+	mux.HandleFunc("POST /api/auth/sign-in/finish", h.limitAuth(h.handleSignInFinish))
+	mux.HandleFunc("POST /api/auth/sign-in/sign-out", h.handleSignInSignOut)
 	// Public sign-in: yields a console session only to the browser that
 	// started the PIN, and only if the account owns the server.
 	mux.HandleFunc("POST /api/auth/pin", h.limitAuth(h.handleSignInStart))

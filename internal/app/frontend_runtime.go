@@ -480,7 +480,7 @@ func newFrontendRuntime(a *App, cfg config.Config) (*frontendRuntime, error) {
 			}
 		}, ClientIP: a.frontendClientIP, RequestOrigin: func(req *http.Request) (clientnet.RequestOrigin, bool) {
 			return clientnet.Origin(req, a.trustedProxyPrefixes()...)
-		}, ViewerPortalURL: r.viewerPortalURL, Season: a.frontendSeason, SecurePortalURL: r.viewerPortalSecureURL, SecureOrigins: func(ctx context.Context, req *http.Request) []string {
+		}, ViewerPortalURL: r.viewerPortalURL, SingleSignOn: a.singleSignOn, Season: a.frontendSeason, SecurePortalURL: r.viewerPortalSecureURL, SecureOrigins: func(ctx context.Context, req *http.Request) []string {
 			return r.secureOriginsFor(ctx, id, req)
 		}, SurfaceURL: func(ctx context.Context, req *http.Request) (string, error) {
 			return scorecardSurfaceURL(ctx, r, id, req)

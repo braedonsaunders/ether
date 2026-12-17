@@ -1446,6 +1446,27 @@ Plex viewers access shared libraries through their own Plex accounts. Refreshing
 Plex sharing removes revoked viewers' access. Stream links stop working when
 the viewer is inactive or the session ends.
 
+### Sign in with a provider page (single sign-on)
+
+A sign-in plugin with a browser redirect, such as an OpenID Connect plugin
+for Pocket ID, Authelia or Keycloak, adds a "Sign in with …" button to the
+console, `/ether/me`, Vela and Jellyfin Web. Set it up like any sign-in
+provider under **Viewers › Access**: the group mapping decides who gets in,
+and **Create viewers on first sign-in** adds new people. Register
+`https://<each address you open Ether at>/ether/api/auth/sign-in/<plugin-id>/callback`
+at the provider. Redirect sign-in needs HTTPS. It is not offered on
+plain-HTTP addresses.
+
+- **Sign in automatically in browsers.** A browser opening the console,
+  `/ether/me`, Vela or Jellyfin Web without a session goes straight to the
+  provider. Native apps, TVs and the web views inside apps keep Quick Connect
+  and passwords. Add `?local=1` to a page address to get the local sign-in
+  form. A cancelled or failed sign-in returns there too.
+- **Linking.** A viewer with a local account links their provider account
+  under **Sign-in methods** at `/ether/me`. The owner keeps the local sign-in.
+- **Sign out.** Signing out ends the Ether session, and the provider's
+  session too when the plugin supports it.
+
 ## Plex account watch sync
 
 Ether can keep a viewer's watched marks and ratings in step with that

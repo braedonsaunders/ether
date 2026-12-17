@@ -1,10 +1,12 @@
 package admin
 
 import (
+	"bytes"
 	"io/fs"
 	"net/http"
 	"path"
 	"strings"
+	"time"
 )
 
 // ConsoleBuilt reports whether this binary was compiled with a built web
@@ -18,11 +20,14 @@ func ConsoleBuilt() bool {
 // directly (fingerprinted assets get immutable caching); any other GET
 // falls back to index.html so client-side routes survive reloads.
 func (h *Handler) handleSPA(w http.ResponseWriter, r *http.Request) {
+	// A person who opened this page in a browser gets a marker that lets
+	// the page start a redirect sign-in without a click when it has no session.
+	auto := h.signInAutoPage(r)
 	if h.ui != nil {
-		serveSPAFrom(w, r, h.ui, h.allowVelaPreview)
+		serveSPAFrom(w, r, h.ui, h.allowVelaPreview, auto)
 		return
 	}
-	serveSPA(w, r, h.allowVelaPreview)
+	serveSPA(w, r, h.allowVelaPreview, auto)
 }
 
 // Shell serves the console's static files without its API, for a server
@@ -43,20 +48,20 @@ func Shell() http.Handler {
 		h.Set("X-Frame-Options", "DENY")
 		h.Set("Content-Security-Policy", "frame-ancestors 'none'; "+consoleScriptPolicy())
 		h.Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
-		serveSPA(w, r2, nil)
+		serveSPA(w, r2, nil, false)
 	})
 }
 
-func serveSPA(w http.ResponseWriter, r *http.Request, indexHeaders http.HandlerFunc) {
+func serveSPA(w http.ResponseWriter, r *http.Request, indexHeaders http.HandlerFunc, autoSignIn bool) {
 	sub, err := fs.Sub(distFS, "dist")
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal", "embedded UI unavailable")
 		return
 	}
-	serveSPAFrom(w, r, sub, indexHeaders)
+	serveSPAFrom(w, r, sub, indexHeaders, autoSignIn)
 }
 
-func serveSPAFrom(w http.ResponseWriter, r *http.Request, sub fs.FS, indexHeaders http.HandlerFunc) {
+func serveSPAFrom(w http.ResponseWriter, r *http.Request, sub fs.FS, indexHeaders http.HandlerFunc, autoSignIn bool) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "only GET is supported here")
 		return
@@ -69,7 +74,7 @@ func serveSPAFrom(w http.ResponseWriter, r *http.Request, sub fs.FS, indexHeader
 		if indexHeaders != nil {
 			indexHeaders(w, r)
 		}
-		serveIndex(w, r, sub)
+		serveIndex(w, r, sub, autoSignIn)
 		return
 	}
 	if strings.HasPrefix(name, "assets/") {
@@ -83,7 +88,7 @@ func fileExists(fsys fs.FS, name string) bool {
 	return err == nil && !fi.IsDir()
 }
 
-func serveIndex(w http.ResponseWriter, r *http.Request, sub fs.FS) {
+func serveIndex(w http.ResponseWriter, r *http.Request, sub fs.FS, autoSignIn bool) {
 	if !fileExists(sub, "index.html") {
 		// `go build` from a checkout without `pnpm build`: the API still
 		// works; tell the owner how to build the UI rather than 404ing mutely.
@@ -94,6 +99,15 @@ func serveIndex(w http.ResponseWriter, r *http.Request, sub fs.FS) {
 			_, _ = w.Write(placeholderHTML)
 		}
 		return
+	}
+	if autoSignIn {
+		if page, err := fs.ReadFile(sub, "index.html"); err == nil {
+			// This copy depends on how the page was requested: never store it.
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Header().Set("Cache-Control", "no-store")
+			http.ServeContent(w, r, "index.html", time.Time{}, bytes.NewReader(withSignInAutoMeta(page)))
+			return
+		}
 	}
 	if w.Header().Get("Cache-Control") == "" {
 		w.Header().Set("Cache-Control", "no-cache")

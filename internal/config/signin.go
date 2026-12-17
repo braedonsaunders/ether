@@ -10,6 +10,13 @@ type SignInProvider struct {
 	PluginID string        `json:"pluginId"`
 	Create   bool          `json:"createViewers"`
 	Groups   []SignInGroup `json:"groups"`
+	// Label names a browser redirect provider on its sign-in button
+	// ("Sign in with Pocket ID"). Empty uses the plugin's name.
+	Label string `json:"label,omitempty"`
+	// AutoSignIn sends a person who opens a browser page without a session
+	// straight to this redirect provider. Apps, TVs and embedded web views
+	// keep the normal sign-in screen, and ?local=1 always shows it.
+	AutoSignIn bool `json:"autoSignIn,omitempty"`
 }
 
 // SignInGroup copies access settings from a viewer and optionally assigns a
@@ -25,9 +32,18 @@ func ValidateSignInProviders(providers []SignInProvider) error {
 		return errors.New("Too many sign-in providers.")
 	}
 	seen := map[string]bool{}
+	auto := 0
 	for _, provider := range providers {
 		if provider.PluginID == "" || strings.Contains(provider.PluginID, ":") || seen[provider.PluginID] || len(provider.Groups) > 100 {
 			return errors.New("Check the sign-in providers and their groups.")
+		}
+		if len(provider.Label) > 64 || strings.ContainsAny(provider.Label, "<>\"\r\n") {
+			return errors.New("Keep the sign-in button name short and plain.")
+		}
+		if provider.AutoSignIn {
+			if auto++; auto > 1 {
+				return errors.New("Only one sign-in provider can sign people in automatically.")
+			}
 		}
 		seen[provider.PluginID] = true
 		groups := map[string]bool{}

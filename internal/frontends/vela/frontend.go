@@ -829,6 +829,7 @@ func (i *instance) serve(w http.ResponseWriter, r *http.Request) {
 	if !strings.HasPrefix(r.URL.Path, "/vela/v0/") {
 		brand := i.velaBrand()
 		brand.RedirectPrefix = i.resolvedRedirectPrefix(r)
+		brand.SignOn = frontend.AutoSignOnLink(i.host, r, "vela")
 		webclient.ServeVelaWithBrand(w, r, i.assets, brand)
 		return
 	}

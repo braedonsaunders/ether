@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"html"
 	"io"
 	"net/http"
@@ -42,6 +43,11 @@ type VelaBrand struct {
 	IconIsSVG      bool
 	IconAsset      func(name string) (VelaIconAsset, bool)
 	RedirectPrefix string
+	// SignOn, when set, is where this page load signs in by itself: the
+	// viewer portal's single sign-on, which opens Vela again signed in.
+	// The caller sets it only for a person opening Vela in an ordinary
+	// browser while the owner has automatic sign-in on.
+	SignOn string
 }
 
 var velaPWAIconPaths = map[string]string{
@@ -366,7 +372,45 @@ func serveBrandedVelaDoc(w http.ResponseWriter, r *http.Request, root *os.Root, 
 		velaShellCache[key] = doc
 		velaShellMu.Unlock()
 	}
+	if file == "index.html" && brand.SignOn != "" {
+		// This copy depends on how the page was requested: never store it.
+		body := withVelaSignOn(doc.body, brand.SignOn)
+		w.Header().Set("Content-Type", doc.contentType)
+		w.Header().Set("Cache-Control", "no-store")
+		setVelaDocumentHeaders(w, false)
+		http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(body))
+		return
+	}
 	writeNoCacheDoc(w, r, doc)
+}
+
+// velaSignOnScript leaves for the viewer portal's single sign-on when this
+// browser has no saved Vela session. Vela keeps sessions under these keys
+// and blanks them on sign-out; any other value counts as signed in, so a
+// mistake here keeps the sign-in screen rather than looping. One automatic
+// attempt per tab every few minutes.
+const velaSignOnScript = `<script>(()=>{try{const t=new URL(%s);if(t.protocol!=="https:")return;` +
+	`const s=localStorage;for(let i=0;i<s.length;i++){const k=s.key(i)||"";` +
+	`if(k==="vela.session"||k==="vela.server-sessions"||k.startsWith("vela.viewer-session.")){` +
+	`const v=(s.getItem(k)||"").trim();if(v&&v!=="{}"&&v!=="[]"&&v!=="null")return}}` +
+	`const a="ether-sso-auto";if(Date.now()-Number(sessionStorage.getItem(a)||0)<3e5)return;` +
+	`sessionStorage.setItem(a,String(Date.now()));location.replace(t.href)}catch{}})();</script>`
+
+func withVelaSignOn(page []byte, link string) []byte {
+	encoded, err := json.Marshal(link)
+	if err != nil {
+		return page
+	}
+	// json.Marshal escapes <, > and & so the link cannot end the script.
+	script := []byte(fmt.Sprintf(velaSignOnScript, encoded))
+	i := bytes.Index(bytes.ToLower(page), []byte("</head>"))
+	if i < 0 {
+		return page
+	}
+	out := make([]byte, 0, len(page)+len(script))
+	out = append(out, page[:i]...)
+	out = append(out, script...)
+	return append(out, page[i:]...)
 }
 
 func velaBrandedETag(body []byte, iconVersion string) string {

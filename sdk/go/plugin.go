@@ -85,6 +85,9 @@ type Routes struct {
 	SignInVerify          func(ctx *Context, req SignInVerifyRequest) (SignInIdentity, error)
 	SignInFind            func(ctx *Context, req SignInFindRequest) (SignInIdentity, error)
 	SignInLookup          func(ctx *Context, req SignInLookupRequest) (SignInIdentity, error)
+	SignInStart           func(ctx *Context, req SignInStartRequest) (SignInStartResponse, error)
+	SignInComplete        func(ctx *Context, req SignInCompleteRequest) (SignInCompleteResponse, error)
+	SignInLogout          func(ctx *Context, req SignInLogoutRequest) (SignInLogoutResponse, error)
 	MetadataResolve       func(ctx *Context, req MetadataResolveRequest) (MetadataResolveResponse, error)
 	MetadataLookup        func(ctx *Context, req MetadataLookupRequest) (MetadataLookupResponse, error)
 	MetadataFind          func(ctx *Context, req MetadataFindRequest) (MetadataFindResponse, error)
@@ -776,6 +779,12 @@ func (p *Plugin) Dispatch(ctx context.Context, req RawRequest) RawResponse {
 			return runJSONRoute(pctx, req.Body, p.routes.SignInFind, "Account search handler is not registered.")
 		case "/ether/sign-in/lookup":
 			return runJSONRoute(pctx, req.Body, p.routes.SignInLookup, "Account lookup handler is not registered.")
+		case "/ether/sign-in/start":
+			return runJSONRoute(pctx, req.Body, p.routes.SignInStart, "Sign-in start handler is not registered.")
+		case "/ether/sign-in/complete":
+			return runJSONRoute(pctx, req.Body, p.routes.SignInComplete, "Sign-in completion handler is not registered.")
+		case "/ether/sign-in/logout":
+			return runJSONRoute(pctx, req.Body, p.routes.SignInLogout, "Sign-out handler is not registered.")
 		}
 	}
 	if method == http.MethodPost && strings.HasPrefix(path, "/ether/metadata/") {

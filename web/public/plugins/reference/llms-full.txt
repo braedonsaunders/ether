@@ -3714,6 +3714,49 @@ The SDK route names are `signInVerify`, `signInLookup` and `signInFind` in
 TypeScript, `SignInVerify`, `SignInLookup` and `SignInFind` in Go, and
 `sign_in_verify`, `sign_in_lookup` and `sign_in_find` in Python.
 
+#### Browser redirect sign-in
+
+A provider that signs people in on its own page (OpenID Connect, SAML and
+the like) also declares `sign_in_redirect`. Ether then shows a "Sign in with
+…" button on the console, viewer portal, Jellyfin Web and Vela sign-in
+screens. Ether keeps the flow, the session, the `?local=1` escape and the
+optional automatic sign-in. The plugin only talks to its provider.
+Redirect sign-in is offered only on HTTPS addresses.
+
+- `POST /ether/sign-in/start` takes `{callbackUrl, state}` and returns
+  `{redirectUrl, data}`. Send the browser to the provider so that it comes
+  back to `callbackUrl` with `state` in the `state` query parameter.
+  `callbackUrl` is `https://<address>/ether/api/auth/sign-in/<plugin-id>/callback`,
+  the redirect URI to register at the provider. `redirectUrl` must be HTTPS.
+  `data` (up to 16 KiB) is opaque to Ether. Ether keeps it server-side for this
+  flow only, bound to the starting browser, and passes it to `complete`. Use it
+  for a PKCE verifier or nonce.
+- `POST /ether/sign-in/complete` takes `{callbackUrl, query, data,
+  signedOutUrl}`, where `query` holds the callback's query parameters. Verify
+  the provider's answer and return the same identity as `lookup`. You may add
+  `username` (a login name for a new viewer), `signOutUrl` (an HTTPS address
+  Ether sends the browser to after signing the session out, which should
+  return to `signedOutUrl`) and `cancelled: true` when the person stopped at
+  the provider. A state is used once, and Ether refuses a callback from
+  another browser before it calls `complete`.
+- Optional `POST /ether/sign-in/logout` takes `{contentType, body}` from an
+  unauthenticated POST to `https://<address>/ether/api/auth/sign-in/<plugin-id>/logout`,
+  such as an OpenID Connect back-channel logout. Authenticate it yourself and
+  return `{externalIds}`. Ether ends the sessions those accounts signed in.
+- The account then follows the provider's group mapping, as after
+  `verify`. `createViewers` creates new viewers. The owner never signs in
+  this way, and the console opens only for an account with a console role.
+- Ether keeps calling `lookup` to recheck access. Answer it from what the
+  provider can still confirm, such as a refresh token. Return
+  `{active:false}` for an account it no longer knows.
+- A signed-in viewer with a local or invited account can link their provider
+  account under **Sign-in methods** at `/ether/me`. From then on the provider's
+  group mapping sets their access, as with **Link to directory account**.
+
+The SDK route names are `signInStart`, `signInComplete` and `signInLogout`
+in TypeScript, `SignInStart`, `SignInComplete` and `SignInLogout` in Go, and
+`sign_in_start`, `sign_in_complete` and `sign_in_logout` in Python.
+
 The owner sets the group order under **Viewers › Access**. The first matching
 group wins. Every mapping names a viewer whose access settings Ether copies
 and can also give the account a console role. These roles use Ether's existing
@@ -3737,7 +3780,10 @@ approval. Links use the active provider configuration whether it comes from
 the console or the environment.
 
 The `signInProviders` key in `config.json` accepts the same list as
-`ETHER_SIGN_IN_PROVIDERS`. An environment override makes the settings
+`ETHER_SIGN_IN_PROVIDERS`. A redirect provider also takes `label`, the name on
+its button, and `autoSignIn`. With `autoSignIn`, a browser that opens a page
+without a session goes straight to the provider. Apps, TVs and app web views
+keep the normal sign-in screen. Only one provider can have `autoSignIn`. An environment override makes the settings
 read-only in the console. For example:
 
 ```json
@@ -8372,11 +8418,14 @@ type Capability string
 
 ``````
 const (
-	CapStreamSource    Capability = "stream_source"
-	CapDebridProvider  Capability = "debrid_provider"
-	CapListSource      Capability = "list_source"
-	CapMetadata        Capability = "metadata"
-	CapSignIn          Capability = "sign_in"
+	CapStreamSource   Capability = "stream_source"
+	CapDebridProvider Capability = "debrid_provider"
+	CapListSource     Capability = "list_source"
+	CapMetadata       Capability = "metadata"
+	CapSignIn         Capability = "sign_in"
+	// CapSignInRedirect marks a sign_in plugin that also implements the
+	// browser redirect routes (start, complete and optional logout).
+	CapSignInRedirect  Capability = "sign_in_redirect"
 	CapPluginDirectory Capability = "plugin_directory"
 	CapLiveTV          Capability = "livetv_channels"
 	CapSubtitles       Capability = "subtitles"
@@ -31365,6 +31414,7 @@ var capabilityKinds = map[Capability]map[Kind]bool{
 	CapPluginDirectory: {KindIntegration: true, KindExtension: true, KindSource: true},
 	CapMetadata:        {KindIntegration: true, KindExtension: true, KindSource: true},
 	CapSignIn:          {KindIntegration: true},
+	CapSignInRedirect:  {KindIntegration: true},
 	CapPosterBadges:    {KindIntegration: true, KindExtension: true, KindSource: true, KindContent: true},
 	CapLiveTV:          {KindLiveTVSource: true, KindContent: true},
 	CapSubtitles:       {KindIntegration: true, KindExtension: true},
@@ -31511,6 +31561,9 @@ func (m Manifest) Validate() error {
 	}
 	if m.HasCapability(CapSignIn) && e.Runtime.Kind != "remote" && e.Runtime.Kind != "hosted" {
 		add("ether.runtime.kind", "sign-in providers require a hosted or remote runtime")
+	}
+	if m.HasCapability(CapSignInRedirect) && !m.HasCapability(CapSignIn) {
+		add("ether.capabilities", "sign_in is required for sign_in_redirect")
 	}
 	if len(e.Contributes.Looks) > 0 && !m.HasCapability(CapLiveTVPack) {
 		add("ether.capabilities", "livetv_pack is required for style contributions")
@@ -45022,6 +45075,7 @@ func (p *Plugin) CallDetailed(ctx context.Context, req Request) (resp Response, 
               "list_source",
               "metadata",
               "sign_in",
+              "sign_in_redirect",
               "plugin_directory",
               "livetv_channels",
               "subtitles",
@@ -74659,6 +74713,9 @@ type Routes struct {
 	SignInVerify          func(ctx *Context, req SignInVerifyRequest) (SignInIdentity, error)
 	SignInFind            func(ctx *Context, req SignInFindRequest) (SignInIdentity, error)
 	SignInLookup          func(ctx *Context, req SignInLookupRequest) (SignInIdentity, error)
+	SignInStart           func(ctx *Context, req SignInStartRequest) (SignInStartResponse, error)
+	SignInComplete        func(ctx *Context, req SignInCompleteRequest) (SignInCompleteResponse, error)
+	SignInLogout          func(ctx *Context, req SignInLogoutRequest) (SignInLogoutResponse, error)
 	MetadataResolve       func(ctx *Context, req MetadataResolveRequest) (MetadataResolveResponse, error)
 	MetadataLookup        func(ctx *Context, req MetadataLookupRequest) (MetadataLookupResponse, error)
 	MetadataFind          func(ctx *Context, req MetadataFindRequest) (MetadataFindResponse, error)
@@ -75440,6 +75497,12 @@ func (p *Plugin) Dispatch(ctx context.Context, req RawRequest) RawResponse {
 			return runJSONRoute(pctx, req.Body, p.routes.SignInFind, "Account search handler is not registered.")
 		case "/ether/sign-in/lookup":
 			return runJSONRoute(pctx, req.Body, p.routes.SignInLookup, "Account lookup handler is not registered.")
+		case "/ether/sign-in/start":
+			return runJSONRoute(pctx, req.Body, p.routes.SignInStart, "Sign-in start handler is not registered.")
+		case "/ether/sign-in/complete":
+			return runJSONRoute(pctx, req.Body, p.routes.SignInComplete, "Sign-in completion handler is not registered.")
+		case "/ether/sign-in/logout":
+			return runJSONRoute(pctx, req.Body, p.routes.SignInLogout, "Sign-out handler is not registered.")
 		}
 	}
 	if method == http.MethodPost && strings.HasPrefix(path, "/ether/metadata/") {
@@ -76777,6 +76840,126 @@ type SignInIdentity struct {
 }
 ``````
 
+## Source: sdk/go/signin.go#SignInStartRequest.fields.md
+
+| Field | Go type | Wire presence | Description |
+|---|---|---|---|
+| `callbackUrl` | `string` | emitted (validation may require a value) |  |
+| `state` | `string` | emitted (validation may require a value) |  |
+
+
+## Source: sdk/go/signin.go#SignInStartRequest
+
+``````
+// SignInStartRequest begins a browser redirect sign-in. The plugin must send
+// the browser back to CallbackURL with State in the "state" query parameter.
+type SignInStartRequest struct {
+	CallbackURL string `json:"callbackUrl"`
+	State       string `json:"state"`
+}
+``````
+
+## Source: sdk/go/signin.go#SignInStartResponse.fields.md
+
+| Field | Go type | Wire presence | Description |
+|---|---|---|---|
+| `redirectUrl` | `string` | emitted (validation may require a value) |  |
+| `data` | `string` | may be omitted (see validation for conditions) |  |
+
+
+## Source: sdk/go/signin.go#SignInStartResponse
+
+``````
+// SignInStartResponse names where to send the browser. Data is opaque to
+// Ether: it is kept server-side for this flow only and passed to complete.
+type SignInStartResponse struct {
+	RedirectURL string `json:"redirectUrl"`
+	Data        string `json:"data,omitempty"`
+}
+``````
+
+## Source: sdk/go/signin.go#SignInCompleteRequest.fields.md
+
+| Field | Go type | Wire presence | Description |
+|---|---|---|---|
+| `callbackUrl` | `string` | emitted (validation may require a value) |  |
+| `query` | `map[string]string` | emitted (validation may require a value) |  |
+| `data` | `string` | may be omitted (see validation for conditions) |  |
+| `signedOutUrl` | `string` | emitted (validation may require a value) |  |
+
+
+## Source: sdk/go/signin.go#SignInCompleteRequest
+
+``````
+// SignInCompleteRequest carries the provider's answer from the callback.
+// SignedOutURL is the Ether page a provider-side sign-out should return to.
+type SignInCompleteRequest struct {
+	CallbackURL  string            `json:"callbackUrl"`
+	Query        map[string]string `json:"query"`
+	Data         string            `json:"data,omitempty"`
+	SignedOutURL string            `json:"signedOutUrl"`
+}
+``````
+
+## Source: sdk/go/signin.go#SignInCompleteResponse.fields.md
+
+| Field | Go type | Wire presence | Description |
+|---|---|---|---|
+| `cancelled` | `bool` | may be omitted (see validation for conditions) |  |
+| `username` | `string` | may be omitted (see validation for conditions) |  |
+| `signOutUrl` | `string` | may be omitted (see validation for conditions) |  |
+
+
+## Source: sdk/go/signin.go#SignInCompleteResponse
+
+``````
+// SignInCompleteResponse is the signed-in account. Cancelled reports that
+// the person stopped at the provider. Username suggests a login name for a
+// new viewer, and SignOutURL is where Ether sends the browser after signing
+// this session out.
+type SignInCompleteResponse struct {
+	SignInIdentity
+	Cancelled  bool   `json:"cancelled,omitempty"`
+	Username   string `json:"username,omitempty"`
+	SignOutURL string `json:"signOutUrl,omitempty"`
+}
+``````
+
+## Source: sdk/go/signin.go#SignInLogoutRequest.fields.md
+
+| Field | Go type | Wire presence | Description |
+|---|---|---|---|
+| `contentType` | `string` | emitted (validation may require a value) |  |
+| `body` | `string` | emitted (validation may require a value) |  |
+
+
+## Source: sdk/go/signin.go#SignInLogoutRequest
+
+``````
+// SignInLogoutRequest forwards a provider's server-to-server sign-out
+// notification. The plugin authenticates it.
+type SignInLogoutRequest struct {
+	ContentType string `json:"contentType"`
+	Body        string `json:"body"`
+}
+``````
+
+## Source: sdk/go/signin.go#SignInLogoutResponse.fields.md
+
+| Field | Go type | Wire presence | Description |
+|---|---|---|---|
+| `externalIds` | `[]string` | emitted (validation may require a value) |  |
+
+
+## Source: sdk/go/signin.go#SignInLogoutResponse
+
+``````
+// SignInLogoutResponse lists the accounts whose sessions Ether ends.
+type SignInLogoutResponse struct {
+	ExternalIDs []string `json:"externalIds"`
+}
+``````
+
 ## Source: sdk/go/tcp.go#TCPPermission.fields.md
 
 | Field | Go type | Wire presence | Description |
@@ -77687,6 +77870,8 @@ const (
 	CapLiveEvents      Capability = "live_events"
 	CapMetadata        Capability = "metadata"
 	CapSignIn          Capability = "sign_in"
+	// CapSignInRedirect adds the browser redirect sign-in routes.
+	CapSignInRedirect Capability = "sign_in_redirect"
 	// CapDebridCacheHints answers POST /ether/debrid/hints.
 	CapDebridCacheHints Capability = "debrid_cache_hints"
 	// CapDebridCacheHintsSearch answers POST /ether/debrid/hints when a
@@ -82561,6 +82746,9 @@ SIGN_IN_ROUTES = {
     "/ether/sign-in/verify": "sign_in_verify",
     "/ether/sign-in/lookup": "sign_in_lookup",
     "/ether/sign-in/find": "sign_in_find",
+    "/ether/sign-in/start": "sign_in_start",
+    "/ether/sign-in/complete": "sign_in_complete",
+    "/ether/sign-in/logout": "sign_in_logout",
 }
 
 
@@ -91440,7 +91628,18 @@ export async function resolveCredential(
 ## Source: sdk/typescript/src/router.ts
 
 ``````
-import type { SignInFindRequest, SignInIdentity, SignInLookupRequest, SignInVerifyRequest } from "./types.ts";
+import type {
+  SignInCompleteRequest,
+  SignInCompleteResponse,
+  SignInFindRequest,
+  SignInIdentity,
+  SignInLogoutRequest,
+  SignInLogoutResponse,
+  SignInLookupRequest,
+  SignInStartRequest,
+  SignInStartResponse,
+  SignInVerifyRequest,
+} from "./types.ts";
 import type {
   ActionRequest,
   ActionResponse,
@@ -91585,6 +91784,12 @@ export interface PluginRoutes<S = Record<string, unknown>> {
     req: SignInLookupRequest,
     ctx: PluginContext<S>,
   ) => MaybePromise<SignInIdentity>;
+  signInStart?: (req: SignInStartRequest, ctx: PluginContext<S>) => MaybePromise<SignInStartResponse>;
+  signInComplete?: (
+    req: SignInCompleteRequest,
+    ctx: PluginContext<S>,
+  ) => MaybePromise<SignInCompleteResponse>;
+  signInLogout?: (req: SignInLogoutRequest, ctx: PluginContext<S>) => MaybePromise<SignInLogoutResponse>;
   metadataResolve?: (req: MetadataResolveRequest, ctx: PluginContext<S>) => MaybePromise<MetadataResolveResponse>;
   metadataLookup?: (req: MetadataLookupRequest, ctx: PluginContext<S>) => MaybePromise<MetadataLookupResponse>;
   metadataFind?: (req: MetadataFindRequest, ctx: PluginContext<S>) => MaybePromise<MetadataFindResponse>;
@@ -92141,6 +92346,15 @@ export function plugin<S = Record<string, unknown>>(
           ctx,
         ),
       );
+    }
+    if (method === "POST" && path === "/ether/sign-in/start" && routes.signInStart) {
+      return mapResult(routes.signInStart(parseJsonBody(req.body) as unknown as SignInStartRequest, ctx));
+    }
+    if (method === "POST" && path === "/ether/sign-in/complete" && routes.signInComplete) {
+      return mapResult(routes.signInComplete(parseJsonBody(req.body) as unknown as SignInCompleteRequest, ctx));
+    }
+    if (method === "POST" && path === "/ether/sign-in/logout" && routes.signInLogout) {
+      return mapResult(routes.signInLogout(parseJsonBody(req.body) as unknown as SignInLogoutRequest, ctx));
     }
     if (method === "POST" && path.startsWith("/ether/metadata/")) {
       const bodyObj = parseJsonBody(req.body);
@@ -93876,7 +94090,8 @@ export type Capability =
   | "poster_badges"
   | "live_events"
   | "metadata"
-  | "sign_in";
+  | "sign_in"
+  | "sign_in_redirect";
 
 export interface SignInVerifyRequest {
   username: string;
@@ -93897,6 +94112,45 @@ export interface SignInIdentity {
   displayName?: string;
   email?: string;
   groups?: { id: string; name: string }[];
+}
+
+/** Begins a browser redirect sign-in. Send the browser back to `callbackUrl` with `state` in the `state` query parameter. */
+export interface SignInStartRequest {
+  callbackUrl: string;
+  state: string;
+}
+
+/** `data` is opaque to Ether: kept server-side for this flow and passed to complete. */
+export interface SignInStartResponse {
+  redirectUrl: string;
+  data?: string;
+}
+
+export interface SignInCompleteRequest {
+  callbackUrl: string;
+  query: Record<string, string>;
+  data?: string;
+  /** The Ether page a provider-side sign-out should return to. */
+  signedOutUrl: string;
+}
+
+export interface SignInCompleteResponse extends SignInIdentity {
+  /** The person stopped at the provider. */
+  cancelled?: boolean;
+  /** Suggested login name for a new viewer. */
+  username?: string;
+  /** Where Ether sends the browser after signing this session out. */
+  signOutUrl?: string;
+}
+
+/** A provider's server-to-server sign-out notification. Authenticate it. */
+export interface SignInLogoutRequest {
+  contentType: string;
+  body: string;
+}
+
+export interface SignInLogoutResponse {
+  externalIds: string[];
 }
 
 export type LegacyEtherEventName =
