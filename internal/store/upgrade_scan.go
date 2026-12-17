@@ -124,5 +124,5 @@ func CheckUpgrade(ctx context.Context, db *sql.DB, path string, busy func() bool
 
 func MigrationScanPending(path string) bool {
 	state, err := os.ReadFile(path + PreMigrateSuffix + preMigrateIncomplete)
-	return err == nil && string(state) == migrationScanPending
+	return err == nil && (string(state) == migrationScanPending || string(state) == additivePending+migrationScanPending)
 }

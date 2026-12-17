@@ -29,7 +29,7 @@ func checkSQLiteStartupFile(path string) (newDB bool, err error) {
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return false, fmt.Errorf("open database header: %w", err)
 	}
-	for _, suffix := range []string{"-wal", "-shm", "-journal", PreMigrateSuffix} {
+	for _, suffix := range []string{"-wal", "-shm", "-journal", PreMigrateSuffix, additiveSuffix, PreMigrateSuffix + preMigrateIncomplete} {
 		if _, err := os.Lstat(path + suffix); err == nil {
 			return false, fmt.Errorf("database file is not a database: %s is missing or empty and recovery files exist", path)
 		} else if !errors.Is(err, os.ErrNotExist) {

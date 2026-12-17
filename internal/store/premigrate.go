@@ -97,10 +97,6 @@ func sweepPreMigrate(ctx context.Context, db *sql.DB, path string, now time.Time
 	}
 	dst := path + PreMigrateSuffix
 	removeOlderPreMigrate(dst)
-	st, err := os.Stat(dst)
-	if err != nil || now.Sub(st.ModTime()) <= PreMigrateMaxAge {
-		return
-	}
 	if _, err := os.Stat(dst + preMigrateIncomplete); !errors.Is(err, fs.ErrNotExist) {
 		return
 	}
@@ -109,6 +105,11 @@ func sweepPreMigrate(ctx context.Context, db *sql.DB, path string, now time.Time
 			return
 		}
 	}
+	sweepAdditiveRollbacks(path, now)
+	st, err := os.Stat(dst)
+	if err != nil || now.Sub(st.ModTime()) <= PreMigrateMaxAge {
+		return
+	}
 	if err := os.Remove(dst); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return
 	}
@@ -116,21 +117,21 @@ func sweepPreMigrate(ctx context.Context, db *sql.DB, path string, now time.Time
 	storeLog().Info("store: retired pre-migrate snapshot", "path", dst, "age", now.Sub(st.ModTime()).Round(time.Hour))
 }
 
-// pendingMigrations counts the migrations in ms a SQLite database has not
+// pendingMigrations returns the migrations in ms a SQLite database has not
 // recorded yet. A database without schema_migrations is new (or empty) and
 // reports none: there is nothing in it to protect.
-func pendingMigrations(ctx context.Context, db *sql.DB, ms []migration) (int, error) {
+func pendingMigrations(ctx context.Context, db *sql.DB, ms []migration) ([]migration, int, error) {
 	var tables int
 	if err := db.QueryRowContext(ctx,
 		`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='schema_migrations'`).Scan(&tables); err != nil {
-		return 0, err
+		return nil, 0, err
 	}
 	if tables == 0 {
-		return 0, nil
+		return nil, 0, nil
 	}
 	rows, err := db.QueryContext(ctx, `SELECT component, version FROM schema_migrations`)
 	if err != nil {
-		return 0, err
+		return nil, 0, err
 	}
 	defer rows.Close()
 	applied := map[string]bool{}
@@ -138,23 +139,23 @@ func pendingMigrations(ctx context.Context, db *sql.DB, ms []migration) (int, er
 		var c string
 		var v int
 		if err := rows.Scan(&c, &v); err != nil {
-			return 0, err
+			return nil, 0, err
 		}
 		applied[fmt.Sprintf("%s/%d", c, v)] = true
 	}
 	if err := rows.Err(); err != nil {
-		return 0, err
+		return nil, 0, err
 	}
 	if len(applied) == 0 {
-		return 0, nil
+		return nil, 0, nil
 	}
-	n := 0
+	var pending []migration
 	for _, m := range ms {
 		if !applied[fmt.Sprintf("%s/%d", m.component, m.version)] {
-			n++
+			pending = append(pending, m)
 		}
 	}
-	return n, nil
+	return pending, len(applied), nil
 }
 
 // preMigrateIncomplete marks a snapshot whose migration run has not finished
@@ -204,7 +205,8 @@ func copyUpgradeSnapshot(ctx context.Context, db *sql.DB, tmp string, compact bo
 	})
 }
 
-// snapshotBeforeMigrate writes a consistent copy of the SQLite database at
+// snapshotBeforeMigrate records an offline rollback script for an explicitly
+// additive batch. Otherwise it writes a consistent copy of the SQLite database at
 // path (reading through the WAL rather than copying the live
 // file) to path+PreMigrateSuffix when an existing database has migrations
 // pending, so an upgrade whose migration goes wrong can be rolled back by
@@ -213,12 +215,14 @@ func copyUpgradeSnapshot(ctx context.Context, db *sql.DB, tmp string, compact bo
 // database. It reports whether a snapshot was written. Callers treat errors as
 // non-fatal and call verifyPreMigrate once Migrate succeeds.
 func snapshotBeforeMigrate(ctx context.Context, db *sql.DB, path string, ms []migration, files []SnapshotFile, progress func(Progress)) (bool, error) {
-	pending, err := pendingMigrations(ctx, db, ms)
-	if err != nil || pending == 0 {
+	pending, applied, err := pendingMigrations(ctx, db, ms)
+	if err != nil || len(pending) == 0 {
 		return false, err
 	}
 	dst := path + PreMigrateSuffix
-	if _, err := os.Stat(dst + preMigrateIncomplete); err == nil {
+	state, stateErr := os.ReadFile(dst + preMigrateIncomplete)
+	additive := strings.HasPrefix(string(state), additivePending)
+	if !additive && !errors.Is(stateErr, fs.ErrNotExist) {
 		if _, err := os.Stat(dst); err == nil {
 			return false, nil // keep the snapshot from before the failed run
 		}
@@ -226,6 +230,14 @@ func snapshotBeforeMigrate(ctx context.Context, db *sql.DB, path string, ms []mi
 	for _, f := range files {
 		if f.Name == "" || filepath.Base(f.Name) != f.Name || f.Name == "." || f.Name == ".." {
 			return false, fmt.Errorf("snapshot file name %q", f.Name)
+		}
+	}
+	expected := applied + len(pending)
+	if script := additiveRollback(pending, expected); script != "" {
+		if err := saveAdditiveRollback(path, script, pending, expected, files); err == nil {
+			return false, nil // the marker is not a database image
+		} else {
+			storeLog().Warn("store: could not record additive rollback, taking full snapshot", "err", err)
 		}
 	}
 	// Sweep numbered .pre-migrate.bak.* leftovers before VACUUM INTO needs space.
@@ -241,7 +253,7 @@ func snapshotBeforeMigrate(ctx context.Context, db *sql.DB, path string, ms []mi
 	if err := os.RemoveAll(tmpFiles); err != nil {
 		return false, err
 	}
-	report(progress, Progress{Stage: StageSnapshot, Total: pending})
+	report(progress, Progress{Stage: StageSnapshot, Total: len(pending)})
 	if !cloneUpgradeSnapshot(ctx, db, path, tmp) {
 		// Discard any partial clone before SQLite opens the destination.
 		if err := os.Remove(tmp); err != nil && !errors.Is(err, fs.ErrNotExist) {
@@ -372,10 +384,14 @@ func deferMigrationScan(ctx context.Context, db *sql.DB, path string) error {
 	if result != "ok" {
 		return &CorruptionError{Integrity: Integrity{Checked: time.Now().UTC(), Findings: []string{result}}}
 	}
-	if string(state) == migrationScanPending {
+	next := migrationScanPending
+	if strings.HasPrefix(string(state), additivePending) {
+		next = additivePending + next
+	}
+	if string(state) == next {
 		return nil
 	}
-	return atomicfile.Write(marker, []byte(migrationScanPending), 0o600)
+	return atomicfile.Write(marker, []byte(next), 0o600)
 }
 
 // Only release snapshots explicitly handed to maintenance by a successful

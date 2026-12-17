@@ -43,6 +43,7 @@ type migration struct {
 	version     int
 	sql         string
 	registered  bool
+	additions   []SQLiteAddition // nil unless explicitly certified for SQLite rollback
 	overrides   map[Dialect]string
 	sqliteApply func(context.Context, *sql.Tx) error
 	pgApply     func(context.Context, *sql.Tx) error
@@ -437,7 +438,7 @@ func openSQLiteWithOptions(ctx context.Context, path string, opts Options) (*sql
 		}
 	}
 	if path != ":memory:" {
-		ok, err := snapshotBeforeMigrate(ctx, db, path, registered(), files, progress)
+		ok, err := snapshotBeforeMigrate(ctx, db, path, pendingFor(ctx), files, progress)
 		if err != nil {
 			// Best effort: a full disk or read-only directory must not stop
 			// the server from starting.
