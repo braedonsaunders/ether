@@ -410,13 +410,18 @@ func (v *validator) checkServer(cfg config.Config) {
 			break
 		}
 	}
-	for _, raw := range cfg.Server.HomeNetworks {
-		if strings.TrimSpace(raw) == "" {
-			continue
-		}
-		if err := clientnet.ValidateHomeEntry(raw); err != nil {
-			v.add("server.homeNetworks", "%s", err)
-			break
+	for _, nets := range []struct {
+		field string
+		list  []string
+	}{{"server.homeNetworks", cfg.Server.HomeNetworks}, {"server.awayNetworks", cfg.Server.AwayNetworks}} {
+		for _, raw := range nets.list {
+			if strings.TrimSpace(raw) == "" {
+				continue
+			}
+			if err := clientnet.ValidateHomeEntry(raw); err != nil {
+				v.add(nets.field, "%s", err)
+				break
+			}
 		}
 	}
 	if strings.TrimSpace(cfg.Server.FriendlyName) == "" {

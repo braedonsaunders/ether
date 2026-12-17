@@ -106,6 +106,17 @@
             },
             {
               "help": {
+                "source": "Addresses that always count as away for playback, even inside your home network, such as a VPN gateway that forwards remote devices under its own address."
+              },
+              "key": "awayNetworks",
+              "kind": "list",
+              "label": {
+                "source": "Away networks"
+              },
+              "placeholder": "192.168.1.21, 100.64.0.0/10"
+            },
+            {
+              "help": {
                 "source": "IP addresses, CIDR ranges or host names of reverse proxies on other machines (such as Caddy or Nginx) whose forwarded client IP headers Ether should trust. A Docker container name such as nginx-proxy-manager also works and keeps working when the container gets a new address. Proxies on this computer are already trusted."
               },
               "key": "trustedProxyCIDRs",
@@ -2052,6 +2063,17 @@
                 "source": "Home networks"
               },
               "placeholder": "203.0.113.10, 2001:db8:1::/56, home.example.com"
+            },
+            {
+              "help": {
+                "source": "Addresses that always count as away for playback, even inside your home network, such as a VPN gateway that forwards remote devices under its own address."
+              },
+              "key": "awayNetworks",
+              "kind": "list",
+              "label": {
+                "source": "Away networks"
+              },
+              "placeholder": "192.168.1.21, 100.64.0.0/10"
             },
             {
               "help": {

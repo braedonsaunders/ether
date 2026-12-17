@@ -208,10 +208,14 @@ func LocalityReason(ipStr string, remote bool, home ...string) string {
 		return "Home network"
 	}
 	ip = ip.Unmap().WithZone("")
+	c := ClassifyHome(ip, home)
 	if remote {
+		if !c.Local && c.Reason != "" {
+			return c.Reason
+		}
 		return fmt.Sprintf("Remote network (source %s)", ip)
 	}
-	if c := ClassifyHome(ip, home); c.Local {
+	if c.Local {
 		return c.Reason
 	}
 	return fmt.Sprintf("Home network (source %s)", ip)

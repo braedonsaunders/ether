@@ -189,7 +189,7 @@ func (s *Server) parse(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		cfg := s.cfg()
 		server := cfg.Server
-		pr := parseRequest(r, clientnet.ProxyPrefixes(server.EffectiveTrustedProxyCIDRs()), server.HomeNetworks)
+		pr := parseRequest(r, clientnet.ProxyPrefixes(server.EffectiveTrustedProxyCIDRs()), server.PlaybackNetworks())
 		showCounts := cfg.Plex.ShowUnwatchedEpisodeCounts
 		pr.hideUnwatchedEpisodeCounts = showCounts != nil && !*showCounts && !requiresEpisodeCounts(pr.Product)
 		pr.wideCardOverlays = s.wideCardOverlaysAvailable()

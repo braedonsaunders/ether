@@ -46,7 +46,7 @@ func (i *instance) probePath(r *http.Request) (label, key string) {
 	}
 	var home []string
 	if i.host.HostConfig != nil {
-		home = i.host.HostConfig().Server.HomeNetworks
+		home = i.host.HostConfig().Server.PlaybackNetworks()
 	}
 	label = "remote"
 	ip = ip.Unmap().WithZone("")

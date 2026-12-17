@@ -541,6 +541,10 @@ updates and Ether refreshes its answer. Behind a reverse proxy, Ether uses
 the client address resolved through the trusted-proxy configuration.
 
 Matches use home quality and skip the remote bitrate cap and upload budget.
+**Away networks** (`server.awayNetworks`) does the opposite, for example
+for a VPN gateway that forwards remote devices under its own LAN address.
+Like a routing table, the most specific matching entry from either list
+decides (Away on a tie); addresses no entry matches use the built-in rules.
 The setting is per server in a cluster. The owner console, MCP, and
 LAN-only discovery continue to use the server’s own LAN rules.
 
