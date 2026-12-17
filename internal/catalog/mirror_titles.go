@@ -106,18 +106,21 @@ func (m *Mirror) ValidKeys(ctx context.Context, keys []core.RatingKey, includeFu
 			args[i] = int64(k)
 		}
 		ph := placeholders(len(part))
+		// A known release in the past already satisfies IsReleased. Only
+		// undated and future movies need a second lookup for home release.
 		rows, err := m.db.QueryContext(ctx, `SELECT key,type,released_ts,adult,
-			COALESCE((SELECT h.checked FROM catalog_home_release h WHERE h.key=catalog_titles.key),0),
-			COALESCE((SELECT h.earliest_ts FROM catalog_home_release h WHERE h.key=catalog_titles.key),0)
-			FROM catalog_titles WHERE key IN (`+ph+`)`, args...)
+            CASE WHEN type='movie' AND (released_ts=0 OR released_ts>?) THEN
+                COALESCE((SELECT h.earliest_ts FROM catalog_home_release h WHERE h.key=catalog_titles.key AND h.checked<>0),0)
+            ELSE 0 END
+			FROM catalog_titles WHERE key IN (`+ph+`)`, append([]any{now.Unix()}, args...)...)
 		if err != nil {
 			return nil, err
 		}
 		for rows.Next() {
 			var key, released, home int64
-			var adult, checked int
+			var adult int
 			var typ string
-			if err := rows.Scan(&key, &typ, &released, &adult, &checked, &home); err != nil {
+			if err := rows.Scan(&key, &typ, &released, &adult, &home); err != nil {
 				rows.Close()
 				return nil, err
 			}
@@ -125,7 +128,7 @@ func (m *Mirror) ValidKeys(ctx context.Context, keys []core.RatingKey, includeFu
 			t.Key = core.RatingKey(key)
 			t.Type = core.MediaType(typ)
 			t.Adult = adult != 0
-			t.HomeReleaseChecked = checked != 0
+			t.HomeReleaseChecked = home != 0
 			if home != 0 {
 				t.HomeReleased = time.Unix(home, 0).UTC()
 			}
