@@ -58,6 +58,15 @@ func (s *Service) getByKeys(ctx context.Context, keys []core.RatingKey, art bool
 
 // GetByRefs reads plugin items and artwork for a page of external references.
 func (s *Service) GetByRefs(ctx context.Context, refs []core.ItemRef) (map[core.ItemRef]KeyedItem, error) {
+	return s.getByRefs(ctx, refs, true)
+}
+
+// GetByRefsWithoutArt resolves membership and parent links without loading presentation data.
+func (s *Service) GetByRefsWithoutArt(ctx context.Context, refs []core.ItemRef) (map[core.ItemRef]KeyedItem, error) {
+	return s.getByRefs(ctx, refs, false)
+}
+
+func (s *Service) getByRefs(ctx context.Context, refs []core.ItemRef, art bool) (map[core.ItemRef]KeyedItem, error) {
 	out := make(map[core.ItemRef]KeyedItem, len(refs))
 	values := make([]any, 0, len(refs))
 	seen := make(map[core.ItemRef]bool, len(refs))
@@ -67,7 +76,7 @@ func (s *Service) GetByRefs(ctx context.Context, refs []core.ItemRef) (map[core.
 			values = append(values, string(ref))
 		}
 	}
-	err := s.readItemsBatch(ctx, "item_ref", values, true, func(item KeyedItem) {
+	err := s.readItemsBatch(ctx, "item_ref", values, art, func(item KeyedItem) {
 		out[item.Item.Ref] = item
 	})
 	if err != nil {
