@@ -91,3 +91,32 @@ func TestDeferredEpisodeSeekUpgrade(t *testing.T) {
 	}
 	check(false)
 }
+
+func TestFranchiseCountRechecksUnsettledMembers(t *testing.T) {
+	db := store.OpenTest(t)
+	c, err := New(db, nil, config.Catalog{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	ctx := t.Context()
+	for i, stamp := range []int64{1, 1, 0, 4102444800, 1, 1} {
+		key := int64(core.MovieKey(int64(i + 1)))
+		if _, err := db.ExecContext(ctx, `INSERT INTO catalog_titles(key,type,title,sort_title,released_ts,browsable,adult,collection_id) VALUES(?,'movie','Movie','movie',?,1,0,?)`, key, stamp, 1+i/2); err != nil {
+			t.Fatal(err)
+		}
+		if i < 2 {
+			if _, err := db.ExecContext(ctx, `INSERT INTO media_server_hidden(protocol,key) VALUES('plex',?)`, key); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	f := core.Filter{Type: core.TypeMovie, StepAsideProtocol: "plex", StepAsideRevision: 1}
+	for _, want := range []int{1, 2} {
+		page, total, err := c.FranchiseFilteredPage(ctx, f, 0, 10, 0, 0, true)
+		if err != nil || total != want || len(page) != want {
+			t.Fatalf("total=%d rows=%d err=%v want %d", total, len(page), err, want)
+		}
+		f.StepAsideSessionKeys = []core.RatingKey{core.MovieKey(1)}
+	}
+}

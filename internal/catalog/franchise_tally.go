@@ -832,7 +832,30 @@ func (c *Catalog) FranchiseFilteredPage(ctx context.Context, f core.Filter, offs
 	)`
 	var total int
 	if exactTotal {
-		if err := c.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM catalog_franchises f`+where, args...).Scan(&total); err != nil {
+		countSQL, countArgs := `SELECT COUNT(*) FROM catalog_franchises f`+where, args
+		f.Type, f.LocalOnly = core.TypeMovie, true
+		if shape, ok := c.tallyShape(f); ok && store.DialectOf(c.db) == store.SQLite && shape.genre == "" && shape.country == "" &&
+			shape.studioNames == "" && !shape.years && len(shape.yearSet) == 0 && !shape.names.bounded && !shape.ranked {
+			// Every counted franchise has at least two browsable movies.
+			// Only franchises containing a possible exclusion can lose
+			// their last visible member. Recheck those with the full filter
+			// in the same snapshot as the maintained count.
+			pending, bind := c.tallyUnsettled(shape, f)
+			countSQL = `WITH uncertain(key) AS MATERIALIZED (` + pending + `
+                UNION SELECT key FROM catalog_titles WHERE type='movie' AND release_known=0
+            ), affected(id) AS MATERIALIZED (
+                SELECT DISTINCT t.collection_id FROM uncertain u CROSS JOIN catalog_titles t
+                WHERE t.key=u.key AND ` + franchiseMember("t") + `
+            ) SELECT (SELECT COALESCE(SUM(n),0) FROM (
+                SELECT n FROM catalog_franchise_counts WHERE id=1
+                UNION ALL SELECT d FROM catalog_franchise_counts_delta WHERE id=1
+            )) - COUNT(*) FROM affected a CROSS JOIN catalog_franchises f
+            WHERE f.collection_id=a.id AND f.member_count>=2 AND NOT EXISTS (
+                SELECT 1 FROM catalog_titles t WHERE t.collection_id=f.collection_id AND (` + memberWhere + `) LIMIT 1 OFFSET 0
+            )`
+			countArgs = append(bind, args...)
+		}
+		if err := c.db.QueryRowContext(ctx, countSQL, countArgs...).Scan(&total); err != nil {
 			return nil, 0, err
 		}
 	}
