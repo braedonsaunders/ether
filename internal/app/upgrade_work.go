@@ -65,16 +65,19 @@ func (a *App) waitUpgradeIdle(ctx context.Context) bool {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	idle := 0
+	starts := a.sqliteReadGate.ClientStarts()
 	for idle < 30 {
 		select {
 		case <-ctx.Done():
 			return false
 		case <-ticker.C:
-			if a.sqliteReadGate.ClientBusy() || a.activeSessionCount() > 0 {
+			current := a.sqliteReadGate.ClientStarts()
+			if current != starts || a.sqliteReadGate.ClientBusy() || a.activeSessionCount() > 0 {
 				idle = 0
 			} else {
 				idle++
 			}
+			starts = current
 		}
 	}
 	return true

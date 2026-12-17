@@ -85,7 +85,7 @@ func catalogueDeadline(surface string, next http.Handler, admission, sqliteBulkA
 	// Keep listing and home capacity separate for each authenticated viewer.
 	var homeViewers, listingViewers catalogueViewerSlots
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if sqliteReadGate != nil && (r.Method != http.MethodGet && r.Method != http.MethodHead || catalogueDeadlineRoute(surface, r) || mediaBrowserProgrammeList(surface, r) || (surface == "plex" && plexEnrichmentReadRoute(r))) {
+		if sqliteReadGate != nil && (r.Method != http.MethodGet && r.Method != http.MethodHead || catalogueDeadlineRoute(surface, r) || mediaBrowserProgrammeList(surface, r) || smallHostHomeRoute(surface, r) || (surface == "plex" && (r.URL.Path == "/library/onDeck" || plexEnrichmentReadRoute(r)))) {
 			defer sqliteReadGate.ClientRequest()()
 		}
 		if mediaBrowserProgrammeList(surface, r) {

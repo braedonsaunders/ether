@@ -26,6 +26,7 @@ const (
 // statements have priority above that share and keep capacity bulk cannot use.
 type CatalogueReadGate struct {
 	clients            atomic.Int64
+	clientStarts       atomic.Uint64
 	interruptIndex     atomic.Pointer[context.CancelFunc]
 	db                 *sql.DB
 	primary            *sql.DB
@@ -253,8 +254,17 @@ func (g *CatalogueReadGate) acquireStatement(ctx context.Context, class catalogu
 // yield before a viewer obtains a connection, even when the pool is full.
 func (g *CatalogueReadGate) ClientRequest() func() {
 	g.clients.Add(1)
+	g.clientStarts.Add(1)
 	g.InterruptIndexBuild()
 	return func() { g.clients.Add(-1) }
+}
+
+// ClientStarts catches requests that start and finish between idle samples.
+func (g *CatalogueReadGate) ClientStarts() uint64 {
+	if g == nil {
+		return 0
+	}
+	return g.clientStarts.Load()
 }
 
 func (g *CatalogueReadGate) ClientBusy() bool {
