@@ -84,3 +84,32 @@ func TestHomeDNSRefreshDoesNotGrantProxyTrust(t *testing.T) {
 		t.Fatal("expired DNS answer still matched")
 	}
 }
+
+func TestAwayNetworksOverrideHomeAndBuiltInRanges(t *testing.T) {
+	entries := []string{"203.0.113.0/24", AwayPrefix + "192.168.1.21", AwayPrefix + "100.64.0.0/10", AwayPrefix + "203.0.113.9",
+		AwayPrefix + "198.51.0.0/16", "198.51.100.0/24", AwayPrefix + "198.51.100.5", "198.51.100.5/32"}
+	for ip, wantLocal := range map[string]bool{
+		"192.168.1.20": true,  // built-in private range, not listed
+		"192.168.1.21": false, // masquerading VPN gateway beats the built-in range
+		"100.80.1.2":   false, // overlay range listed as away
+		"203.0.113.8":  true,  // Home networks
+		"203.0.113.9":  false, // more specific Away entry
+		"198.51.7.7":   false, // Away /16
+		"198.51.100.7": true,  // more specific Home /24 inside the Away /16
+		"198.51.100.5": false, // equal specificity: Away wins
+		"192.0.2.1":    false,
+	} {
+		if got := PlaybackLAN(netip.MustParseAddr(ip), entries); got != wantLocal {
+			t.Errorf("PlaybackLAN(%s) = %v; want %v", ip, got, wantLocal)
+		}
+	}
+	if got, want := LocalityReason("192.168.1.21", true, entries...), "Remote network (source 192.168.1.21, listed in Away networks)"; got != want {
+		t.Errorf("LocalityReason = %q; want %q", got, want)
+	}
+	if got, want := LocalityReason("192.0.2.1", true, entries...), "Remote network (source 192.0.2.1)"; got != want {
+		t.Errorf("LocalityReason = %q; want %q", got, want)
+	}
+	if !PlaybackLAN(netip.MustParseAddr("100.80.1.2"), nil) {
+		t.Fatal("without away entries the overlay range should still count as home")
+	}
+}

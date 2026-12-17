@@ -496,6 +496,7 @@ export interface EtherConfig {
     /** Reverse proxies (IP, CIDR or host/container name) whose forwarded client address is trusted. */
     trustedProxyCIDRs?: string[] | null;
     homeNetworks?: string[] | null;
+    awayNetworks?: string[] | null;
   };
   plex: {
     token: string;

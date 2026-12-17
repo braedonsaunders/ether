@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/netip"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -596,18 +597,19 @@ func (a *App) frontendClientIP(req *http.Request) (netip.Addr, bool) {
 }
 
 func (a *App) playbackLAN(ip netip.Addr) bool {
-	return clientnet.PlaybackLAN(ip, a.cfg.Read().Server.HomeNetworks)
+	return clientnet.PlaybackLAN(ip, a.cfg.Read().Server.PlaybackNetworks())
 }
 
 func (a *App) playbackLocalityReason(ip string, remote bool) string {
-	return clientnet.LocalityReason(ip, remote, a.cfg.Read().Server.HomeNetworks...)
+	return clientnet.LocalityReason(ip, remote, a.cfg.Read().Server.PlaybackNetworks()...)
 }
 
 func (a *App) refreshHomeNetworks(ctx context.Context) {
 	tick := time.NewTicker(5 * time.Second)
 	defer tick.Stop()
 	for {
-		clientnet.HomePrefixes(a.cfg.Read().Server.HomeNetworks)
+		server := a.cfg.Read().Server
+		clientnet.HomePrefixes(append(slices.Clone(server.HomeNetworks), server.AwayNetworks...))
 		select {
 		case <-ctx.Done():
 			return

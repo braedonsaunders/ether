@@ -57,20 +57,46 @@ func HomePrefixes(entries []string) []netip.Prefix {
 	return homeHosts.prefixes(entries, true)
 }
 
+// AwayPrefix marks a playback entry as an away network (see
+// config.Server.PlaybackNetworks), e.g. a VPN gateway that masquerades
+// remote clients behind a LAN address.
+const AwayPrefix = "!"
+
 // ClassifyHome adds configured networks to the playback locality decision.
+// Like a routing table, the most specific configured Home or Away entry
+// decides (Away on a tie); with no match the built-in ranges apply.
 func ClassifyHome(ip netip.Addr, entries []string) Locality {
 	result := Classify(ip)
-	if result.Local || !result.IP.IsValid() || result.IP.IsUnspecified() || result.IP.IsMulticast() {
+	if !result.IP.IsValid() || result.IP.IsUnspecified() || result.IP.IsMulticast() {
 		return result
 	}
-	for _, prefix := range HomePrefixes(entries) {
-		if prefix.Contains(result.IP) {
-			result.Local = true
-			result.Reason = fmt.Sprintf("Home network (source %s, listed in Home networks)", result.IP)
-			return result
+	var home, away []string
+	for _, e := range entries {
+		if a, ok := strings.CutPrefix(e, AwayPrefix); ok {
+			away = append(away, a)
+		} else {
+			home = append(home, e)
 		}
 	}
-	return result
+	best, local := -1, false
+	for _, list := range []struct {
+		entries []string
+		local   bool
+	}{{away, false}, {home, true}} {
+		for _, prefix := range HomePrefixes(list.entries) {
+			if prefix.Contains(result.IP) && prefix.Bits() > best {
+				best, local = prefix.Bits(), list.local
+			}
+		}
+	}
+	switch {
+	case best < 0:
+		return result
+	case local:
+		return Locality{Local: true, IP: result.IP, Reason: fmt.Sprintf("Home network (source %s, listed in Home networks)", result.IP)}
+	default:
+		return Locality{IP: result.IP, Reason: fmt.Sprintf("Remote network (source %s, listed in Away networks)", result.IP)}
+	}
 }
 
 // PlaybackLAN classifies a verified source for playback quality and policy.

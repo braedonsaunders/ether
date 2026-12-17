@@ -195,6 +195,16 @@ func upgradeFrontendPublishedAddresses(doc map[string]any) bool {
 	return changed
 }
 
+// PlaybackNetworks returns HomeNetworks followed by AwayNetworks, each away
+// entry marked with clientnet.AwayPrefix ("!"), for clientnet.PlaybackLAN.
+func (s Server) PlaybackNetworks() []string {
+	out := slices.Clone(s.HomeNetworks)
+	for _, e := range s.AwayNetworks {
+		out = append(out, "!"+e)
+	}
+	return out
+}
+
 type Server struct {
 	MediaDelivery string `json:"mediaDelivery"`
 	// NodeRoles is node-local; empty retains every full-server responsibility.
@@ -208,6 +218,9 @@ type Server struct {
 	TrustedProxyCIDRs []string `json:"trustedProxyCIDRs,omitempty"`
 	// HomeNetworks marks additional client networks as local for playback.
 	HomeNetworks []string `json:"homeNetworks,omitempty"`
+	// AwayNetworks marks client networks as remote for playback, ahead of
+	// HomeNetworks and the built-in private ranges.
+	AwayNetworks []string `json:"awayNetworks,omitempty"`
 	// AllowRemoteConsole lets the owner console (/ether/) answer clients
 	// outside the home network (through a domain or reverse proxy). Off by
 	// default; sign-in still admits only the owner's Plex account.

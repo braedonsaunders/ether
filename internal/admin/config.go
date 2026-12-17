@@ -176,16 +176,23 @@ func (h *Handler) saveConfig(prepare func(config.Config) (config.Config, []Field
 		}
 		// Preserve unrelated stored settings. Normalize a submitted URL only
 		// after validation has accepted the Home networks edit.
-		if !slices.Equal(next.Server.HomeNetworks, prev.Server.HomeNetworks) {
-			next.Server.HomeNetworks = slices.Clone(next.Server.HomeNetworks)
-			for i, raw := range next.Server.HomeNetworks {
+		for _, nets := range []struct {
+			field string
+			next  *[]string
+			prev  []string
+		}{{"server.homeNetworks", &next.Server.HomeNetworks, prev.Server.HomeNetworks}, {"server.awayNetworks", &next.Server.AwayNetworks, prev.Server.AwayNetworks}} {
+			if slices.Equal(*nets.next, nets.prev) {
+				continue
+			}
+			*nets.next = slices.Clone(*nets.next)
+			for i, raw := range *nets.next {
 				if strings.Contains(raw, "://") {
 					host, err := clientnet.NormalizeHomeEntry(raw)
 					if err != nil {
-						errs = []FieldError{{Field: "server.homeNetworks", Message: err.Error()}}
+						errs = []FieldError{{Field: nets.field, Message: err.Error()}}
 						return errConfigValidation
 					}
-					next.Server.HomeNetworks[i] = host
+					(*nets.next)[i] = host
 				}
 			}
 		}
