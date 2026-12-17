@@ -64,7 +64,7 @@ func (s *surfaceClientLaunch) PrepareResumePage(ctx context.Context, viewer *fro
 	if err != nil || viewer == nil {
 		return ctx, nil
 	}
-	items, err := a.pluginsRT.pluginitems.GetByKeys(ctx, keys)
+	items, err := a.pluginsRT.pluginitems.GetByKeysWithoutArt(ctx, keys)
 	if err != nil {
 		return ctx, nil
 	}

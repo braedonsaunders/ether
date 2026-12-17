@@ -28,6 +28,16 @@ func (p prefixScanner) Scan(dest ...any) error {
 // GetByKeys fetches stored KindItems and their hydrated artwork in bounded SQL
 // batches rather than issuing one query per key.
 func (s *Service) GetByKeys(ctx context.Context, keys []core.RatingKey) (map[core.RatingKey]KeyedItem, error) {
+	return s.getByKeys(ctx, keys, true)
+}
+
+// GetByKeysWithoutArt reads the same stored rows for ownership and launch
+// checks. Their result depends only on the item, never its presentation.
+func (s *Service) GetByKeysWithoutArt(ctx context.Context, keys []core.RatingKey) (map[core.RatingKey]KeyedItem, error) {
+	return s.getByKeys(ctx, keys, false)
+}
+
+func (s *Service) getByKeys(ctx context.Context, keys []core.RatingKey, art bool) (map[core.RatingKey]KeyedItem, error) {
 	out := make(map[core.RatingKey]KeyedItem, len(keys))
 	seqs := make([]any, 0, len(keys))
 	seen := make(map[int64]bool, len(keys))
@@ -37,7 +47,7 @@ func (s *Service) GetByKeys(ctx context.Context, keys []core.RatingKey) (map[cor
 			seqs = append(seqs, seq)
 		}
 	}
-	err := s.readItemsBatch(ctx, "seq", seqs, func(item KeyedItem) {
+	err := s.readItemsBatch(ctx, "seq", seqs, art, func(item KeyedItem) {
 		out[item.Item.Key] = item
 	})
 	if err != nil {
@@ -57,7 +67,7 @@ func (s *Service) GetByRefs(ctx context.Context, refs []core.ItemRef) (map[core.
 			values = append(values, string(ref))
 		}
 	}
-	err := s.readItemsBatch(ctx, "item_ref", values, func(item KeyedItem) {
+	err := s.readItemsBatch(ctx, "item_ref", values, true, func(item KeyedItem) {
 		out[item.Item.Ref] = item
 	})
 	if err != nil {
@@ -66,7 +76,7 @@ func (s *Service) GetByRefs(ctx context.Context, refs []core.ItemRef) (map[core.
 	return out, nil
 }
 
-func (s *Service) readItemsBatch(ctx context.Context, column string, values []any, accept func(KeyedItem)) error {
+func (s *Service) readItemsBatch(ctx context.Context, column string, values []any, art bool, accept func(KeyedItem)) error {
 	if s == nil || s.db == nil {
 		return nil
 	}
@@ -79,7 +89,7 @@ func (s *Service) readItemsBatch(ctx context.Context, column string, values []an
 			placeholders[i] = "?"
 			args[i] = value
 		}
-		rows, err := s.db.QueryContext(ctx,
+		rows, err := s.catalogueReader(ctx).QueryContext(ctx,
 			`SELECT `+itemCols+` FROM plugin_items WHERE `+column+` IN (`+strings.Join(placeholders, ",")+`)`,
 			args...)
 		if err != nil {
@@ -104,8 +114,10 @@ func (s *Service) readItemsBatch(ctx context.Context, column string, values []an
 		if len(items) == 0 {
 			continue
 		}
-		if err := s.hydrateArtSlice(ctx, items); err != nil {
-			return err
+		if art {
+			if err := s.hydrateArtSlice(ctx, items); err != nil {
+				return err
+			}
 		}
 		for i, it := range items {
 			accept(KeyedItem{Item: it, LibraryID: libs[i]})

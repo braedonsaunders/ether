@@ -90,7 +90,7 @@ func (s adapterViewerState) owned(ctx context.Context, pluginID, kindKey string,
 	if len(plugin) == 0 {
 		return out, nil
 	}
-	items, err := s.app.pluginsRT.pluginitems.GetByKeys(ctx, plugin)
+	items, err := s.app.pluginsRT.pluginitems.GetByKeysWithoutArt(ctx, plugin)
 	if err != nil {
 		return nil, err
 	}
