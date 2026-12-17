@@ -52,8 +52,12 @@ func seasonDates(alias string, now int64, episodeHint, airedHint string) seasonP
 	return seasonProjection{
 		premiere: premiere,
 		added:    nullableSeasonAddedDateFrom(alias, asOf, dated),
-		eligible: "CASE WHEN " + noMirror + " THEN CASE WHEN " + premiered + " THEN " + alias + ".child_count ELSE 0 END" +
-			" WHEN " + alias + ".release_known=0 OR (" + premiered + ") THEN (SELECT COUNT(*)" + aired + ") ELSE 0 END",
+		// A positive count already proves the season has a mirror. Only
+		// consult the wider, unfiltered episode range when a zero count
+		// could fall back to the stored number of children.
+		eligible: "CASE WHEN " + alias + ".release_known=0 OR (" + premiered + ") THEN " +
+			"COALESCE(NULLIF((SELECT COUNT(*)" + aired + "),0), CASE WHEN " + premiered + " AND " + noMirror +
+			" THEN " + alias + ".child_count ELSE 0 END) ELSE 0 END",
 		listable: "((" + premiered + ") AND (" + hasAired + " OR " + fallback + " OR " + alias + ".manual_type='season'))" +
 			" OR (" + alias + ".season=0 AND " + alias + ".release_known=0 AND (" + hasAired + " OR " + alias + ".manual_type='season'))",
 	}
