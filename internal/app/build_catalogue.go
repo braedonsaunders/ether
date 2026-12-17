@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"runtime"
+	"sync/atomic"
 
 	"github.com/braedonsaunders/ether/internal/admin"
 	"github.com/braedonsaunders/ether/internal/catalog"
@@ -89,6 +90,23 @@ func (a *App) buildCatalogue(ctx context.Context, cfg config.Config) error {
 			log.Warn("catalogue reader initialization", "err", err)
 		}
 		a.sqliteReadGate = store.NewCatalogueReadGate(a.db, browseReader)
+		if smallCatalogueHost() {
+			// Check for short reads between batches and require an idle
+			// interval before the first pass, even at a fresh startup.
+			var starts atomic.Uint64
+			starts.Store(^uint64(0))
+			opts = append(opts, catalog.WithSearchBackfillWait(func(ctx context.Context) bool {
+				gate := a.sqliteReadGate
+				current := gate.ClientStarts()
+				if starts.Load() != current || gate.ClientBusy() || a.activeSessionCount() > 0 {
+					if !a.waitUpgradeIdle(ctx) {
+						return false
+					}
+					starts.Store(gate.ClientStarts())
+				}
+				return ctx.Err() == nil
+			}))
+		}
 		a.sqliteBulkAdmission = semaphore.NewWeighted(int64(sqliteBrowseCapacity))
 		a.sqliteBulkRender = semaphore.NewWeighted(int64(max(1, sqliteBrowseCapacity/2)))
 		opts = append(opts, catalog.WithMetadataReader(reader), catalog.WithCatalogueReader(browseReader))

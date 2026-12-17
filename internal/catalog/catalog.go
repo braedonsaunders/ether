@@ -245,6 +245,7 @@ type tmdbRef struct{ client TMDB }
 
 // Catalog implements core.Catalog.
 type Catalog struct {
+	waitForSearchBackfill func(context.Context) bool
 	localMediaNodeID      string
 	ownerCollectionLabels bool
 	libraryMembership     libraryMembershipCache
@@ -530,6 +531,12 @@ type listEntry struct {
 
 // Option customises a Catalog.
 type Option func(*Catalog)
+
+// WithSearchBackfillWait lets constrained SQLite hosts yield between
+// committed short-literal batches. The durable cursor resumes the next one.
+func WithSearchBackfillWait(wait func(context.Context) bool) Option {
+	return func(c *Catalog) { c.waitForSearchBackfill = wait }
+}
 
 // WithMetadataReader gives stored metadata reads their own connection pool.
 func WithMetadataReader(db *sql.DB) Option {

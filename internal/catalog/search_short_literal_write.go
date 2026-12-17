@@ -144,6 +144,9 @@ func (c *Catalog) catchUpShortLiteralLoop(ctx context.Context) {
 		worked := false
 		delay := 5 * time.Second
 		for _, index := range []shortLiteralIndex{shortLiteralTitle, shortLiteralAlt} {
+			if c.waitForSearchBackfill != nil && !c.waitForSearchBackfill(ctx) {
+				return
+			}
 			didWork, err := index.catchUpBatch(ctx, c.db)
 			if err != nil {
 				if ctx.Err() == nil {
