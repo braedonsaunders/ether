@@ -459,6 +459,9 @@ func (c *Catalog) tallyShape(f core.Filter) (tallyShape, bool) {
 	// A manual-library scope differs only on owner-authored rows. Recheck
 	// those alongside the other exceptions to the maintained tally.
 	rest.ManualLibraryID = 0
+	// Only held keys can differ from the base tally. The recheck uses
+	// the original predicate, including the playing-session exception.
+	rest.StepAsideProtocol, rest.StepAsideRevision, rest.StepAsideSessionKeys = "", 0, nil
 	rest.Type, rest.Genres, rest.Kids, rest.Countries = "", nil, false, nil
 	rest.Studio, rest.StudioFilters = "", nil
 	rest.YearFrom, rest.YearTo, rest.Years = 0, 0, nil
@@ -763,6 +766,10 @@ func (c *Catalog) tallyUnsettled(s tallyShape, f core.Filter) (string, []any) {
 		cond, a := c.keyMembership("key", false, f.ExcludeKeys)
 		unsettled = append(unsettled, `SELECT key FROM catalog_titles WHERE `+cond)
 		unsettledArgs = append(unsettledArgs, a...)
+	}
+	if f.StepAsideProtocol != "" {
+		unsettled = append(unsettled, `SELECT key FROM media_server_hidden WHERE protocol=?`)
+		unsettledArgs = append(unsettledArgs, f.StepAsideProtocol)
 	}
 	if f.ManualLibraryID != 0 {
 		unsettled = append(unsettled, `SELECT key FROM catalog_titles WHERE manual_type<>'' AND type IN (`+placeholders(len(s.types))+`) AND manual_library<>?`)

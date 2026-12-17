@@ -44,6 +44,9 @@ func (c *Catalog) jumpCorrectionInputs(shape tallyShape, f core.Filter) (string,
 			add(`SELECT key FROM catalog_titles`+c.indexedBy("catalog_manual_titles_by_type")+` WHERE type=? AND manual_type<>'' ORDER BY key`, typ)
 		}
 	}
+	if f.StepAsideProtocol != "" {
+		add(`SELECT key FROM media_server_hidden WHERE protocol=? ORDER BY key`, f.StepAsideProtocol)
+	}
 	keys := append(append([]core.RatingKey{}, f.ExcludeKeys...), f.AvailabilityKeepKeys...)
 	if c.playbackPins.Load() != nil {
 		pins := c.pinSnapshot()
