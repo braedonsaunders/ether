@@ -282,7 +282,7 @@ func (s *Service) servedMembersBatch(ctx context.Context, rows []*specRow, user 
 	var snapshots [2]*snapshot
 	for g, keys := range all {
 		if len(keys) > 0 {
-			snap, err := s.snapshotForServe(ctx, keys, g == 1)
+			snap, err := s.membershipSnapshot(ctx, user, keys, g == 1)
 			if err != nil {
 				return nil, nil, err
 			}

@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/hoststat"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -153,6 +154,28 @@ func (s *Service) repairMemberTiers(ctx context.Context) {
 	}
 }
 
+// membershipSnapshot is for persisted member selection only. A plain
+// viewer's watch rules read just the key. Keep artwork and personal rank
+// inputs on their separate reads, and never publish these sparse entries.
+func (s *Service) membershipSnapshot(ctx context.Context, user *core.User, keys []core.RatingKey, future bool) (*snapshot, error) {
+	if !future && s.idx.current() == nil && s.plainMemberViewer(user) {
+		if _, plugins := splitPluginKeys(keys); len(plugins) == 0 {
+			valid, err := s.mirror.ValidKeys(ctx, keys, false)
+			if err != nil {
+				return nil, err
+			}
+			if s.plainMemberViewer(user) {
+				snap := &snapshot{entries: make(map[core.RatingKey]*entry, len(valid))}
+				for _, k := range valid {
+					snap.entries[k] = &entry{key: k}
+				}
+				return snap, nil
+			}
+		}
+	}
+	return s.snapshotForServe(ctx, keys, future)
+}
+
 // snapshotForServe returns an index snapshot covering keys without blocking
 // built-collection serving on a full-catalogue index rebuild. When the
 // background index is still building (or lacks non-browsable/upcoming/plugin
@@ -165,6 +188,10 @@ func (s *Service) snapshotForServe(ctx context.Context, keys []core.RatingKey, i
 		if err != nil {
 			return nil, err
 		}
+	} else if hoststat.SmallMemoryHost() && s.idx.current() == nil {
+		// Serving a known set of keys does not need to start a whole-library
+		// rebuild. Evaluators that need the index still request it directly.
+		snap = nil
 	} else {
 		snap = s.idx.ready()
 	}

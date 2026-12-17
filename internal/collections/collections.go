@@ -806,7 +806,7 @@ func (s *Service) serveWithMembers(ctx context.Context, row *specRow, user *core
 	if err != nil {
 		return nil, nil, err
 	}
-	snap, err := s.snapshotForServe(ctx, ms.keys, includesFuture(row.spec))
+	snap, err := s.membershipSnapshot(ctx, user, ms.keys, includesFuture(row.spec))
 	if err != nil {
 		return nil, nil, err
 	}
