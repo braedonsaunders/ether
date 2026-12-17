@@ -26,6 +26,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/markers"
 	"github.com/braedonsaunders/ether/internal/newznab"
 	"github.com/braedonsaunders/ether/internal/notify"
+	"github.com/braedonsaunders/ether/internal/oidcsignin"
 	"github.com/braedonsaunders/ether/internal/plextv"
 	"github.com/braedonsaunders/ether/internal/subtitles"
 	"github.com/braedonsaunders/ether/internal/tmdb"
@@ -131,6 +132,7 @@ func (a *App) buildAdmin() http.Handler {
 		Version:          a.opts.Version,
 		PlexAuth:         &plexAuth{app: a, pins: map[string]*plextv.PIN{}},
 		SignIn:           &plexSignIn{app: a, pins: map[string]*plextv.PIN{}},
+		OIDC:             oidcsignin.New(nil),
 
 		PlexWebhookStatus: a.plexWebhookStatus,
 		PlexOwnerConfigured: func() bool {
@@ -1125,4 +1127,18 @@ func toAdminTestReport(rep newznab.TestReport) admin.IndexerTestReport {
 		Route:       rep.Route,
 		Note:        rep.Note,
 	}
+}
+
+// singleSignOn reports the owner's single sign-on button name while it is on
+// and complete, and whether browser pages start it by themselves, for web
+// players that send people to the viewer portal to sign in.
+func (a *App) singleSignOn() (string, bool, bool) {
+	c := a.cfg.Read().OIDC
+	if !c.Usable() {
+		return "", false, false
+	}
+	if name := strings.TrimSpace(c.DisplayName); name != "" {
+		return name, true, c.AutoSignIn
+	}
+	return "SSO", true, c.AutoSignIn
 }

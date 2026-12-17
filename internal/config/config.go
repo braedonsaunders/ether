@@ -65,6 +65,7 @@ type Config struct {
 	DiscMenus     DiscMenus     `json:"discMenus,omitempty"`
 	Trakt         Trakt         `json:"trakt"`
 	Simkl         Simkl         `json:"simkl"`
+	OIDC          OIDC          `json:"oidc"`
 	MDBList       MDBList       `json:"mdblist"`
 	PlexServers   PlexServers   `json:"plexServers"`
 	OpenSubtitles OpenSubtitles `json:"openSubtitles"`
@@ -1085,6 +1086,52 @@ type Simkl struct {
 	Enabled      bool   `json:"enabled"`
 	ClientID     string `json:"clientId"`
 	ClientSecret string `json:"clientSecret"`
+}
+
+// OIDC signs household members in to the browser pages (the console, the
+// viewer portal and the web players) through an OpenID Connect provider
+// such as Pocket ID, Authelia, Authentik or Keycloak. A person signs in this
+// way once their provider account is linked to their viewer. The automatic
+// options below act only on viewer sign-in and never reach the owner: the
+// console needs a link the person made while signed in.
+type OIDC struct {
+	Enabled bool `json:"enabled"`
+	// DisplayName labels the sign-in button ("Sign in with Pocket ID").
+	DisplayName string `json:"displayName,omitempty"`
+	// Issuer is the provider's issuer URL, exactly as its discovery
+	// document reports it.
+	Issuer   string `json:"issuer"`
+	ClientID string `json:"clientId"`
+	// ClientSecret is empty for a public client (PKCE only).
+	ClientSecret string `json:"clientSecret"`
+	// Scopes are requested besides openid, profile and email, separated by
+	// spaces (for example "groups").
+	Scopes string `json:"scopes,omitempty"`
+	// AutoSignIn sends a person who opens a browser page without a session
+	// straight to the provider. Apps, TVs and embedded web views keep the
+	// normal sign-in screen, and ?local=1 always shows it.
+	AutoSignIn bool `json:"autoSignIn,omitempty"`
+	// ProviderLogout also signs the person out at the provider
+	// (RP-initiated logout) when they sign out of Ether.
+	ProviderLogout bool `json:"providerLogout,omitempty"`
+	// LinkVerifiedEmail links a first-time account to the one viewer with
+	// the same stored e-mail, when the provider marks the e-mail verified.
+	LinkVerifiedEmail bool `json:"linkVerifiedEmail,omitempty"`
+	// AutoProvision creates a viewer for an account that is neither linked
+	// nor matched.
+	AutoProvision bool `json:"autoProvision,omitempty"`
+	// RequiredGroup, when set, limits automatic linking and creation to
+	// members of this provider group. Linked accounts sign in either way.
+	RequiredGroup string `json:"requiredGroup,omitempty"`
+	// GroupsClaim names the ID token or userinfo claim that lists groups.
+	// Empty means "groups".
+	GroupsClaim string `json:"groupsClaim,omitempty"`
+}
+
+// Usable reports whether single sign-on is on and names a provider and a
+// client.
+func (o OIDC) Usable() bool {
+	return o.Enabled && strings.TrimSpace(o.Issuer) != "" && strings.TrimSpace(o.ClientID) != ""
 }
 
 // MDBList syncs watch history per viewer. Unlike Trakt/Simkl there is no app

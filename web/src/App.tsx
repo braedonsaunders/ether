@@ -90,6 +90,7 @@ import { canReadProblems, useProblemCounts } from "./lib/problems";
 import { UpdatePill, useServerUpdate } from "./components/UpdatePill";
 import { useOwnerViewerPath } from "./components/pickers";
 import { api, getToken, setToken } from "./lib/api";
+import { signOutSSO } from "./lib/sso";
 import { BUILTIN, textOf, useRegistry, type Descriptor } from "./lib/extend";
 import {
   SYSTEM_NAV_GROUP,
@@ -590,6 +591,20 @@ function Shell() {
   const signOut = () => {
     // End the session on the server too, so a copy cannot outlive
     // sign-out; leave the browser either way.
+    if (boot.oidc) {
+      // With single sign-on, land on the local form (or the provider's
+      // sign-out page) instead of signing straight back in.
+      const token = getToken();
+      void api
+        .signOut()
+        .catch(() => undefined)
+        .then(() => signOutSSO("owner", token))
+        .then((next) => {
+          setToken("");
+          window.location.assign(next);
+        });
+      return;
+    }
     void api
       .signOut()
       .catch(() => undefined)

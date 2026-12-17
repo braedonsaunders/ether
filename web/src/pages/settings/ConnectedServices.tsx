@@ -89,6 +89,7 @@ export type ServiceTab =
   | "trakt"
   | "simkl"
   | "mdblist"
+  | "oidc"
   | "plexservers"
   | "llm"
   | "opensubtitles"
@@ -112,6 +113,7 @@ const TAB_ORDER: ServiceTab[] = [
   "trakt",
   "simkl",
   "mdblist",
+  "oidc",
   "plexservers",
   "posterflow",
   "radarr",
@@ -145,6 +147,7 @@ export function integrationTabs(
     trakt: "Trakt",
     simkl: "Simkl",
     mdblist: "MDBList",
+    oidc: t("Single sign-on"),
     plexservers: t("Media servers"),
     llm: t("Language model"),
     opensubtitles: "OpenSubtitles",
@@ -169,6 +172,7 @@ export function integrationTabs(
 interface Service {
   tab: Exclude<ServiceTab, "overview" | "ratings">;
   configKey:
+    | "oidc"
     | "plexServers"
     | "trakt"
     | "simkl"
@@ -197,7 +201,7 @@ interface Service {
   /** Why enabling must wait. The switch stays off and the setup drawer opens. */
   blockEnable?: (value: Obj) => string | null;
   /** Field the server requires before this integration may be enabled. */
-  requiredField?: "clientId" | "model";
+  requiredField?: "clientId" | "model" | "issuer";
 }
 
 const SERVICES: Service[] = localized(() => [
@@ -233,6 +237,23 @@ const SERVICES: Service[] = localized(() => [
     ),
     blockEnable: (v) => (String(v.clientId ?? "").trim() ? null : t("Needs a client ID")),
     requiredField: "clientId",
+  },
+  {
+    tab: "oidc",
+    configKey: "oidc",
+    endpoint: "oidc",
+    flag: "enabled",
+    label: t("Single sign-on"),
+    groups: S.OIDC,
+    testLabel: t("Test connection"),
+    test: (v) => api.testOIDC(v as NonNullable<EtherConfig["oidc"]>),
+    blockEnable: (v) =>
+      !String(v.issuer ?? "").trim()
+        ? t("Needs an issuer URL")
+        : !String(v.clientId ?? "").trim()
+          ? t("Needs a client ID")
+          : null,
+    requiredField: "issuer",
   },
   {
     tab: "mdblist",
@@ -437,6 +458,30 @@ function mergeSection(
           enabled: boolField(section, "enabled", prev.enabled),
           clientId: textField(section, "clientId", prev.clientId),
           clientSecret: textField(section, "clientSecret", prev.clientSecret),
+        },
+      };
+    }
+    case "oidc": {
+      const prev = base.oidc ?? { enabled: false, issuer: "", clientId: "", clientSecret: "" };
+      return {
+        ...base,
+        oidc: {
+          enabled: boolField(section, "enabled", prev.enabled),
+          displayName: textField(section, "displayName", prev.displayName ?? ""),
+          issuer: textField(section, "issuer", prev.issuer),
+          clientId: textField(section, "clientId", prev.clientId),
+          clientSecret: textField(section, "clientSecret", prev.clientSecret),
+          scopes: textField(section, "scopes", prev.scopes ?? ""),
+          autoSignIn: boolField(section, "autoSignIn", prev.autoSignIn ?? false),
+          providerLogout: boolField(section, "providerLogout", prev.providerLogout ?? false),
+          linkVerifiedEmail: boolField(
+            section,
+            "linkVerifiedEmail",
+            prev.linkVerifiedEmail ?? false,
+          ),
+          autoProvision: boolField(section, "autoProvision", prev.autoProvision ?? false),
+          requiredGroup: textField(section, "requiredGroup", prev.requiredGroup ?? ""),
+          groupsClaim: textField(section, "groupsClaim", prev.groupsClaim ?? ""),
         },
       };
     }
@@ -1369,11 +1414,15 @@ export function ConnectedServices({
                       ? t("Supplies subtitles during playback.")
                       : s.tab === "llm"
                         ? t("Powers search, collections and Home recommendations.")
-                        : s.tab === "trakt"
+                        : s.tab === "oidc"
                           ? t(
-                              "Connect Trakt under each viewer's Sign-in & devices tab, or let viewers connect at /ether/me.",
+                              "People link their account under Sign-in methods at /ether/me, then sign in to the console, the viewer portal and the web players with it.",
                             )
-                          : t("Connect viewer accounts to sync watch history.")
+                          : s.tab === "trakt"
+                            ? t(
+                                "Connect Trakt under each viewer's Sign-in & devices tab, or let viewers connect at /ether/me.",
+                              )
+                            : t("Connect viewer accounts to sync watch history.")
               }
             >
               {s.tab === "llm" && modelHealth?.configured && stored?.llm?.enabled ? (
@@ -1614,6 +1663,8 @@ function serviceConfigured(service: Service, saved: Obj) {
     case "trakt":
     case "simkl":
       return !!saved.clientId;
+    case "oidc":
+      return !!saved.issuer && !!saved.clientId;
     case "llm":
       return languageModelReady({ ...saved, enabled: true });
     case "opensubtitles":
@@ -1859,6 +1910,20 @@ function ServiceOverview({
           }
           onToggle={(next) => onToggle(service("plexservers"), next)}
           onSetup={onPlexSetup}
+        />
+      </IntegrationGroup>
+      <IntegrationGroup title={t("Sign-in")}>
+        <IntegrationAppCard
+          identity={{ id: "oidc", name: t("Single sign-on") }}
+          description={t(
+            "Sign in to the console, the viewer portal and the web players with an OpenID Connect provider such as Pocket ID, Authelia or Keycloak.",
+          )}
+          status={switchStatus(
+            on("oidc"),
+            Boolean(saved("oidc").issuer && saved("oidc").clientId),
+            t("Needs an issuer URL"),
+          )}
+          {...controls("oidc")}
         />
       </IntegrationGroup>
       <>

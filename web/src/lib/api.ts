@@ -672,6 +672,7 @@ export const api = {
   llmModels: (cfg: EtherConfig["llm"], signal?: AbortSignal) =>
     post<{ models: LLMModel[]; error?: string }>("/llm/models", cfg, signal),
   testTrakt: (cfg: EtherConfig["trakt"]) => post<TestResult>("/test/trakt", cfg),
+  testOIDC: (cfg: NonNullable<EtherConfig["oidc"]>) => post<TestResult>("/test/oidc", cfg),
   outboundConnection: (
     target: { host: string; route: string; scheme: string; port: string },
     signal?: AbortSignal,

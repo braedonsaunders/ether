@@ -95,6 +95,7 @@ func mount(ctx context.Context, host frontend.Host, machineID string, protocol f
 		current.LoginHint = inst.loginHint
 		if protocol == "jellyfin" {
 			current.BrandingCSS = inst.brandingCSS
+			current.WebSignOn = inst.webSignOn
 		}
 		return current
 	}, inst.publicViewers, host.ClientIP, host.Origin, host.SurfaceURL, inst.webClient, inst.playbackLAN); err != nil {

@@ -1,3 +1,36 @@
+// Sign a person in with the owner's single sign-on. The server adds the
+// marker only when someone opens this page in an ordinary browser while
+// automatic sign-in is on (never in the Jellyfin apps, a desktop player, a
+// TV or with ?local=1). The viewer portal signs them in with the provider
+// and opens Jellyfin Web again, signed in.
+(function () {
+  "use strict";
+
+  const marker = document.querySelector('meta[name="ether-sso"]');
+  if (!marker) return;
+  try {
+    const target = new URL(marker.getAttribute("content") || "");
+    if (target.protocol !== "https:") return;
+    let saved;
+    try {
+      saved = JSON.parse(localStorage.getItem("jellyfin_credentials") || "{}");
+    } catch {
+      saved = {};
+    }
+    const servers = Array.isArray(saved?.Servers) ? saved.Servers : [];
+    // Any saved sign-in means this browser already has a session: leave it.
+    if (servers.some((server) => server && server.AccessToken)) return;
+    // One automatic attempt per tab every few minutes, so a round trip that
+    // doesn't end signed in leaves the login screen in place.
+    const key = "ether-sso-auto";
+    if (Date.now() - Number(sessionStorage.getItem(key) || 0) < 5 * 60 * 1000) return;
+    sessionStorage.setItem(key, String(Date.now()));
+    location.replace(target.href);
+  } catch {
+    // No storage or no usable address: keep the login screen.
+  }
+})();
+
 // Hand off Ether's server settings from Jellyfin Web's hash router.
 (function () {
   "use strict";

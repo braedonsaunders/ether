@@ -622,6 +622,11 @@ type Host struct {
 	LogEnabled func(context.Context, slog.Level) bool
 	// ViewerPortalURL returns a reachable owner-selected viewer portal URL for this client.
 	ViewerPortalURL func(context.Context, *http.Request) (string, error)
+	// SingleSignOn reports whether the owner turned on single sign-on, the
+	// name its button uses, and whether browser pages start it by
+	// themselves. Nil means off. A web player sends people to the viewer
+	// portal for it, which signs them in and opens the player.
+	SingleSignOn func() (name string, on, auto bool)
 	// Season returns the seasonal occasion a surface shows for a viewer (0
 	// for server-wide output such as Jellyfin Web branding), or nil.
 	Season func(ctx context.Context, viewerID int64, surface string) *Season

@@ -17,4 +17,9 @@ CREATE TABLE identity_links (
 );
 CREATE INDEX identity_links_viewer ON identity_links(viewer_id);
 `)
+	// oidc_auto marks a single sign-on link Ether made by itself (matched by
+	// a verified e-mail or created with a new viewer). Such a link signs in
+	// to the viewer portal but never to the console, which needs a link the
+	// person made while signed in.
+	store.Register("identity_links", 2, `ALTER TABLE identity_links ADD COLUMN oidc_auto INTEGER NOT NULL DEFAULT 0;`)
 }

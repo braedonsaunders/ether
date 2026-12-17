@@ -276,6 +276,9 @@ type Deps struct {
 
 	// Sessions backs console sign-in and sign-out.
 	Sessions Sessions
+	// OIDC runs single sign-on with an OpenID Connect provider. Nil turns
+	// single sign-on off.
+	OIDC OIDCSignIn
 
 	// Provider/integration testers used by the wizard and settings pages.
 	TestProviderSpeed   func(context.Context, string, string) speedtest.Result
@@ -473,6 +476,7 @@ type Handler struct {
 	rebuilds       collectionRebuilds
 	pagePreviews   pagePreviewCache
 	viewerCuration [64]sync.Mutex
+	oidcSessions   oidcSessionMemory
 }
 
 // NewHandler builds the admin handler. It panics when Deps.Config is nil.
@@ -700,6 +704,14 @@ func (h *Handler) routes() *route.Mux {
 	mux.HandleFunc("POST /api/me/pin", h.limitIdentityAuth(h.handlePortalPIN))
 	mux.HandleFunc("POST /api/me/pin/{handle}", requireCSRF(h.limitIdentityPoll(h.handlePortalPINPoll)))
 	mux.HandleFunc("POST /api/me/quickconnect", h.handleApproveQuickConnect)
+	mux.HandleFunc("POST /api/me/oidc/link", h.limitAuth(h.handleOIDCLinkStart))
+	mux.HandleFunc("POST /api/me/oidc/link/finish", h.limitAuth(h.handleOIDCLinkFinish))
+	mux.HandleFunc("POST /api/me/oidc/unlink", h.handleOIDCUnlink)
+	mux.HandleFunc("POST /api/auth/oidc/start", h.limitAuth(h.handleOIDCStart))
+	mux.HandleFunc("POST /api/auth/oidc/finish/{surface}", h.limitAuth(h.handleOIDCFinish))
+	mux.HandleFunc("POST /api/auth/oidc/logout", h.handleOIDCLogout)
+	mux.HandleFunc("GET /api/auth/oidc/callback", h.handleOIDCCallback)
+	mux.HandleFunc("POST /api/auth/oidc/backchannel-logout", h.limitAuth(h.handleOIDCBackchannelLogout))
 	// Public sign-in: yields a console session only to the browser that
 	// started the PIN, and only if the account owns the server.
 	mux.HandleFunc("POST /api/auth/pin", h.limitAuth(h.handleSignInStart))
@@ -780,6 +792,7 @@ func (h *Handler) routes() *route.Mux {
 		{"subsource", h.handleTestSubSource},
 		{"llm", h.handleTestLLM},
 		{"trakt", h.handleTestTrakt},
+		{"oidc", h.handleTestOIDC},
 		{"introdb", h.handleTestIntroDB},
 		{"skipdb", h.handleTestSkipDB},
 	} {

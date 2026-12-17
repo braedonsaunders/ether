@@ -705,6 +705,20 @@ export interface EtherConfig {
   };
   trakt: { enabled: boolean; clientId: string; clientSecret: string };
   simkl?: { enabled: boolean; clientId: string; clientSecret: string };
+  oidc?: {
+    enabled: boolean;
+    displayName?: string;
+    issuer: string;
+    clientId: string;
+    clientSecret: string;
+    scopes?: string;
+    autoSignIn?: boolean;
+    providerLogout?: boolean;
+    linkVerifiedEmail?: boolean;
+    autoProvision?: boolean;
+    requiredGroup?: string;
+    groupsClaim?: string;
+  };
   mdblist?: { enabled: boolean };
   plexServers?: { enabled: boolean };
   remuxdb?: {
@@ -1013,6 +1027,8 @@ export interface Bootstrap {
   ownerResetAvailable?: boolean;
   signInMethods?: ("local" | "plex")[];
   viewerSignInMethods?: ("local" | "plex")[];
+  /** Single sign-on, when the owner set it up and this page is served over HTTPS. */
+  oidc?: { name: string; auto: boolean };
   authenticated: boolean;
   authRequired: boolean;
   proxyAuthEnabled?: boolean;

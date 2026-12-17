@@ -27,6 +27,9 @@ type PublicInfo struct {
 	// BrandingCSS, when set, returns the custom CSS Jellyfin Web loads for
 	// every viewer (Branding CustomCss): the owner's theme and own rules.
 	BrandingCSS func() string
+	// WebSignOn, when set, returns where a browser that opens Jellyfin Web
+	// signs in by itself (the viewer portal's single sign-on), or "".
+	WebSignOn func(*http.Request) string
 }
 
 const webPath = "/web"
@@ -114,7 +117,12 @@ func publicRoutes(r *route.Router, getInfo func() PublicInfo, picker http.Handle
 				webSigninPage(w, r)
 				return
 			}
-			serveWeb(w, r, getInfo().ProductName == "Emby Server", originFn, webClient)
+			info := getInfo()
+			signOn := ""
+			if info.WebSignOn != nil {
+				signOn = info.WebSignOn(r)
+			}
+			serveWeb(w, r, info.ProductName == "Emby Server", originFn, webClient, signOn)
 		}},
 		{"GET", "/Users/Public", picker},
 		{"GET", "/System/Endpoint", func(w http.ResponseWriter, r *http.Request) {

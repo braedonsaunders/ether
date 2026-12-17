@@ -809,6 +809,107 @@ export const TRAKT: FieldGroup[] = localized(() => [
   },
 ]);
 
+export const OIDC: FieldGroup[] = localized(() => [
+  {
+    title: t("Single sign-on"),
+    description: t(
+      "Create an OpenID Connect client at your provider (authorization code flow with PKCE). Register the redirect URI https://<each address you open Ether at>/ether/api/auth/oidc/callback.",
+    ),
+    fields: [
+      {
+        key: "displayName",
+        label: t("Button name"),
+        kind: "text",
+        placeholder: "Pocket ID",
+        help: t("Shown as “Sign in with …”."),
+      },
+      {
+        key: "issuer",
+        label: t("Issuer URL"),
+        kind: "text",
+        wide: true,
+        placeholder: "https://auth.example.com",
+        help: t("The provider's issuer, exactly as its discovery document reports it."),
+      },
+      { key: "clientId", label: t("Client ID"), kind: "text", wide: true },
+      {
+        key: "clientSecret",
+        label: t("Client secret"),
+        kind: "secret",
+        help: t("Leave empty for a public client."),
+      },
+      {
+        key: "autoSignIn",
+        label: t("Sign in automatically"),
+        kind: "bool",
+        help: t(
+          "Someone who opens the console, the viewer portal, Vela or Jellyfin Web in a browser without a session goes straight to the provider. Apps, TVs and app web views keep the normal sign-in screen, so Quick Connect and passwords still work. Add ?local=1 to a page address to show the local sign-in form.",
+        ),
+      },
+      {
+        key: "providerLogout",
+        label: t("Sign out at the provider too"),
+        kind: "bool",
+        help: t(
+          "Signing out of Ether also ends the provider session. Register https://<address>/ether/?local=1 and https://<address>/ether/me?local=1 as post-logout redirect URIs.",
+        ),
+      },
+    ],
+    more: [
+      {
+        key: "scopes",
+        label: t("Extra scopes"),
+        kind: "text",
+        wide: true,
+        placeholder: "groups",
+        help: t(
+          "Requested besides openid, profile and email, separated by spaces. Add only scopes your provider knows.",
+        ),
+      },
+      {
+        key: "groupsClaim",
+        label: t("Groups claim"),
+        kind: "text",
+        placeholder: "groups",
+        help: t("The claim that lists a person's groups. Empty means groups."),
+      },
+    ],
+  },
+  {
+    title: t("New accounts"),
+    description: t(
+      "What happens when someone signs in to the viewer portal with an account that isn't linked yet. These never apply to the owner, and accounts linked this way can't open the console.",
+    ),
+    fields: [
+      {
+        key: "linkVerifiedEmail",
+        label: t("Link by verified e-mail"),
+        kind: "bool",
+        help: t(
+          "Links the account to the one viewer with the same e-mail, when the provider marks the address verified.",
+        ),
+      },
+      {
+        key: "autoProvision",
+        label: t("Create a viewer for new accounts"),
+        kind: "bool",
+        help: t(
+          "Anyone who can sign in at the provider gets a viewer, unless a group is required.",
+        ),
+      },
+      {
+        key: "requiredGroup",
+        label: t("Required group"),
+        kind: "text",
+        placeholder: "ether",
+        help: t(
+          "Optional. Only members of this provider group are linked or created automatically.",
+        ),
+      },
+    ],
+  },
+]);
+
 export const OPENSUBTITLES: FieldGroup[] = localized(() => [
   {
     title: "OpenSubtitles",

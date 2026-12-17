@@ -2,6 +2,7 @@ package admin
 
 import (
 	"fmt"
+	"github.com/braedonsaunders/ether/internal/oidcsignin"
 	"net/url"
 	"path/filepath"
 	"slices"
@@ -243,6 +244,7 @@ var configChecks = []struct {
 	{"llm", (*validator).checkLLM},
 	{"simkl", (*validator).checkSimkl},
 	{"trakt", (*validator).checkTrakt},
+	{"oidc", (*validator).checkOIDC},
 	{"updates", (*validator).checkUpdates},
 	{"clients", (*validator).checkClients},
 	{"remuxdb", (*validator).checkRemuxDB},
@@ -1037,4 +1039,29 @@ func (v *validator) cache(section string, c config.Cache) {
 func validProfileDatabaseRepo(repo string) bool {
 	_, err := config.NormalizeProfileDatabase(repo, "")
 	return err == nil
+}
+
+func (v *validator) checkOIDC(cfg config.Config) {
+	o := cfg.OIDC
+	if issuer := strings.TrimSpace(o.Issuer); issuer != "" && !oidcsignin.ValidIssuer(issuer) {
+		v.add("oidc.issuer", "must be an HTTPS URL without credentials, query or fragment")
+	}
+	if !o.Enabled {
+		return
+	}
+	if strings.TrimSpace(o.Issuer) == "" {
+		v.add("oidc.issuer", "is required when single sign-on is enabled")
+	}
+	if strings.TrimSpace(o.ClientID) == "" {
+		v.add("oidc.clientId", "is required when single sign-on is enabled")
+	}
+	if len(o.DisplayName) > 64 {
+		v.add("oidc.displayName", "must be at most 64 characters")
+	}
+	if len(o.Scopes) > 512 || strings.ContainsAny(o.Scopes, "\"\\") {
+		v.add("oidc.scopes", "must be scope names separated by spaces")
+	}
+	if len(o.GroupsClaim) > 128 || len(o.RequiredGroup) > 256 {
+		v.add("oidc.requiredGroup", "is too long")
+	}
 }
