@@ -842,7 +842,7 @@ func (c *Catalog) FranchiseFilteredPage(ctx context.Context, f core.Filter, offs
 			// in the same snapshot as the maintained count.
 			pending, bind := c.tallyUnsettled(shape, f)
 			countSQL = `WITH uncertain(key) AS MATERIALIZED (` + pending + `
-                UNION SELECT key FROM catalog_titles WHERE type='movie' AND release_known=0
+                UNION SELECT key FROM catalog_titles` + c.indexedBy("catalog_titles_type_browse_count") + ` WHERE type='movie' AND browsable=1 AND adult=0 AND release_known=0
             ), affected(id) AS MATERIALIZED (
                 SELECT DISTINCT t.collection_id FROM uncertain u CROSS JOIN catalog_titles t
                 WHERE t.key=u.key AND ` + franchiseMember("t") + `
