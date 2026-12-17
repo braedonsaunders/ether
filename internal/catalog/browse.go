@@ -512,6 +512,11 @@ func (c *Catalog) browse(ctx context.Context, q core.BrowseQuery, labelEpoch int
 	titleHint := ""
 	if (smallTitleWalkPage(q, limit) || (core.ClientCatalogueCount(ctx) && smallTitleWalkPage(q, 1))) && slices.Contains(conditions, browsableTitlePredicate) {
 		titleHint = c.indexedBy(titleBrowseIndex)
+		if slices.Contains(conditions, "t.year=?") || slices.Contains(conditions, "t.year IN (?)") {
+			// A single year fixes the last prefix column. The ordinary
+			// title index has no year and would fetch every rejected row.
+			titleHint = c.indexedBy("catalog_titles_console_year_title_page")
+		}
 	}
 	switch {
 	case q.Sort == core.SortReleased:
