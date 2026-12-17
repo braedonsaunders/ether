@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -193,6 +194,12 @@ const yearChunk = 5000
 
 func (c *Catalog) updateMovieYearsChunked(ctx context.Context, pending int, update string, args ...any) (int64, error) {
 	if pending <= yearChunk {
+		// SQLite can choose a type-leading rating index and read every
+		// movie under the writer lock even for a handful of pending keys.
+		// Keep large windowed updates on their existing primary-key ranges.
+		if hint := c.indexedBy("catalog_titles_movie_year_pending"); hint != "" {
+			update = strings.Replace(update, "UPDATE catalog_titles SET", "UPDATE catalog_titles"+hint+"SET", 1)
+		}
 		res, err := store.WorkDB(ctx, c.db).ExecContext(ctx, update, args...)
 		if err != nil {
 			return 0, err
