@@ -7,6 +7,17 @@ import { PasswordInput } from "../components/fields";
 import { t, tx } from "../i18n";
 import { LanguagePicker } from "../i18n/react";
 import { api, ApiError, errorMessage, setToken } from "../lib/api";
+import {
+  autoSignInAllowed,
+  finishSSO,
+  returnedProvider,
+  SSOError,
+  ssoErrorMessage,
+  stayLocal,
+  startSSO,
+  takeSSOReturn,
+  type SSOProvider,
+} from "../lib/sso";
 import type { Bootstrap } from "../lib/types";
 
 import OwnerResetForm from "./OwnerResetForm";
@@ -22,6 +33,7 @@ export default function Login({ boot, onReady }: { boot: Bootstrap; onReady: () 
   const methods = boot.signInMethods ?? [];
   const localEnabled = methods.includes("local");
   const plexEnabled = methods.includes("plex");
+  const ssoProviders = boot.redirectSignIn;
   const ownerContact = useOwnerContact();
   const [error, setError] = useState<unknown>(null);
   const [pending, setPending] = useState<{ code: string; authUrl: string } | null>(null);
@@ -70,6 +82,56 @@ export default function Login({ boot, onReady }: { boot: Bootstrap; onReady: () 
       popupRef.current = null;
     };
   }, []);
+
+  // Coming back from the provider, or (for a person who opened the console
+  // in a browser) going there without a click.
+  const ssoHandled = useRef(false);
+  useEffect(() => {
+    if (ssoHandled.current) return;
+    ssoHandled.current = true;
+    const back = takeSSOReturn();
+    const sso = returnedProvider(ssoProviders);
+    if (!sso) return;
+    if (back.error) {
+      setError(new Error(ssoErrorMessage(back.error, sso.name)));
+      return;
+    }
+    if (back.handle) {
+      setBusy(true);
+      finishSSO("owner", back.handle)
+        .then((token) => {
+          if (cancelled.current) return;
+          setToken(token);
+          onReady();
+        })
+        .catch((err: unknown) => {
+          if (cancelled.current) return;
+          stayLocal();
+          setError(new Error(ssoErrorMessage(err instanceof SSOError ? err.code : "", sso.name)));
+          setBusy(false);
+        });
+      return;
+    }
+    const auto = ssoProviders?.find((p) => p.auto);
+    if (auto && autoSignInAllowed()) {
+      setBusy(true);
+      startSSO(auto.id, "owner", { auto: true }).catch(() => {
+        if (!cancelled.current) setBusy(false);
+      });
+    }
+  }, [ssoProviders, onReady]);
+
+  const ssoSignIn = async (sso: SSOProvider) => {
+    setError(null);
+    setBusy(true);
+    try {
+      await startSSO(sso.id, "owner");
+    } catch (err) {
+      if (cancelled.current) return;
+      setError(new Error(ssoErrorMessage(err instanceof SSOError ? err.code : "", sso.name)));
+      setBusy(false);
+    }
+  };
 
   const signIn = async () => {
     setError(null);
@@ -179,6 +241,19 @@ export default function Login({ boot, onReady }: { boot: Bootstrap; onReady: () 
                 {t("Forgot your sign-in?")}
               </a>
             ) : null}
+            {ssoProviders?.map((sso) => (
+              <Button
+                key={sso.id}
+                type="button"
+                size="lg"
+                variant={localEnabled ? "outline" : undefined}
+                className="mt-5 w-full"
+                onClick={() => void ssoSignIn(sso)}
+                disabled={busy}
+              >
+                {t("Sign in with {provider}", { provider: sso.name })}
+              </Button>
+            ))}
             {plexEnabled ? (
               <>
                 <Button
@@ -210,7 +285,7 @@ export default function Login({ boot, onReady }: { boot: Bootstrap; onReady: () 
                 <TokenFallback onReady={onReady} />
               </>
             ) : null}
-            {!localEnabled && !plexEnabled ? (
+            {!localEnabled && !plexEnabled && !ssoProviders?.length ? (
               <div className="mt-5">
                 <ContactOwnerHint
                   text={t("No sign-in method is available. Contact the server owner.")}

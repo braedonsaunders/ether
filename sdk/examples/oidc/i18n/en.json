@@ -1,0 +1,18 @@
+{
+  "summary": "Let people sign in with an OpenID Connect provider",
+  "adds": "Sign in with Pocket ID, Authelia, Keycloak or another OpenID Connect provider",
+  "issuerLabel": "Issuer URL",
+  "issuerHint": "The provider's issuer, exactly as its discovery document reports it",
+  "clientIdLabel": "Client ID",
+  "clientSecretLabel": "Client secret",
+  "clientSecretHint": "Leave empty for a public client",
+  "scopesLabel": "Extra scopes",
+  "scopesHint": "Scopes besides openid, profile and email, such as groups or offline_access",
+  "groupsClaimLabel": "Groups claim",
+  "groupsClaimHint": "The claim that lists a person's groups, or blank for groups",
+  "providerLogoutLabel": "Sign out at the provider too",
+  "providerLogoutHint": "Signing out of Ether also ends the provider session",
+  "issuerInvalid": "Enter the issuer as an HTTPS URL",
+  "clientIdRequired": "Enter the client ID",
+  "scopesInvalid": "Enter scope names separated by spaces"
+}

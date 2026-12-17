@@ -42,6 +42,8 @@ const (
 	CapLiveEvents      Capability = "live_events"
 	CapMetadata        Capability = "metadata"
 	CapSignIn          Capability = "sign_in"
+	// CapSignInRedirect adds the browser redirect sign-in routes.
+	CapSignInRedirect Capability = "sign_in_redirect"
 	// CapDebridCacheHints answers POST /ether/debrid/hints.
 	CapDebridCacheHints Capability = "debrid_cache_hints"
 	// CapDebridCacheHintsSearch answers POST /ether/debrid/hints when a

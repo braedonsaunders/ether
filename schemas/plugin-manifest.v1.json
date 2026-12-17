@@ -54,6 +54,7 @@
               "list_source",
               "metadata",
               "sign_in",
+              "sign_in_redirect",
               "plugin_directory",
               "livetv_channels",
               "subtitles",

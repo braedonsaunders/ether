@@ -1,4 +1,15 @@
-import type { SignInFindRequest, SignInIdentity, SignInLookupRequest, SignInVerifyRequest } from "./types.ts";
+import type {
+  SignInCompleteRequest,
+  SignInCompleteResponse,
+  SignInFindRequest,
+  SignInIdentity,
+  SignInLogoutRequest,
+  SignInLogoutResponse,
+  SignInLookupRequest,
+  SignInStartRequest,
+  SignInStartResponse,
+  SignInVerifyRequest,
+} from "./types.ts";
 import type {
   ActionRequest,
   ActionResponse,
@@ -143,6 +154,12 @@ export interface PluginRoutes<S = Record<string, unknown>> {
     req: SignInLookupRequest,
     ctx: PluginContext<S>,
   ) => MaybePromise<SignInIdentity>;
+  signInStart?: (req: SignInStartRequest, ctx: PluginContext<S>) => MaybePromise<SignInStartResponse>;
+  signInComplete?: (
+    req: SignInCompleteRequest,
+    ctx: PluginContext<S>,
+  ) => MaybePromise<SignInCompleteResponse>;
+  signInLogout?: (req: SignInLogoutRequest, ctx: PluginContext<S>) => MaybePromise<SignInLogoutResponse>;
   metadataResolve?: (req: MetadataResolveRequest, ctx: PluginContext<S>) => MaybePromise<MetadataResolveResponse>;
   metadataLookup?: (req: MetadataLookupRequest, ctx: PluginContext<S>) => MaybePromise<MetadataLookupResponse>;
   metadataFind?: (req: MetadataFindRequest, ctx: PluginContext<S>) => MaybePromise<MetadataFindResponse>;
@@ -699,6 +716,15 @@ export function plugin<S = Record<string, unknown>>(
           ctx,
         ),
       );
+    }
+    if (method === "POST" && path === "/ether/sign-in/start" && routes.signInStart) {
+      return mapResult(routes.signInStart(parseJsonBody(req.body) as unknown as SignInStartRequest, ctx));
+    }
+    if (method === "POST" && path === "/ether/sign-in/complete" && routes.signInComplete) {
+      return mapResult(routes.signInComplete(parseJsonBody(req.body) as unknown as SignInCompleteRequest, ctx));
+    }
+    if (method === "POST" && path === "/ether/sign-in/logout" && routes.signInLogout) {
+      return mapResult(routes.signInLogout(parseJsonBody(req.body) as unknown as SignInLogoutRequest, ctx));
     }
     if (method === "POST" && path.startsWith("/ether/metadata/")) {
       const bodyObj = parseJsonBody(req.body);

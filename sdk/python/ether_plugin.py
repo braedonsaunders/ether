@@ -170,6 +170,9 @@ SIGN_IN_ROUTES = {
     "/ether/sign-in/verify": "sign_in_verify",
     "/ether/sign-in/lookup": "sign_in_lookup",
     "/ether/sign-in/find": "sign_in_find",
+    "/ether/sign-in/start": "sign_in_start",
+    "/ether/sign-in/complete": "sign_in_complete",
+    "/ether/sign-in/logout": "sign_in_logout",
 }
 
 

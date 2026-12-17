@@ -1013,6 +1013,8 @@ export interface Bootstrap {
   ownerResetAvailable?: boolean;
   signInMethods?: ("local" | "plex")[];
   viewerSignInMethods?: ("local" | "plex")[];
+  /** Sign-in plugins with a browser redirect, when this page is served over HTTPS. */
+  redirectSignIn?: { id: string; name: string; auto: boolean }[];
   authenticated: boolean;
   authRequired: boolean;
   proxyAuthEnabled?: boolean;

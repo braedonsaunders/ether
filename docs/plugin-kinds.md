@@ -2675,6 +2675,50 @@ The SDK route names are `signInVerify`, `signInLookup` and `signInFind` in
 TypeScript, `SignInVerify`, `SignInLookup` and `SignInFind` in Go, and
 `sign_in_verify`, `sign_in_lookup` and `sign_in_find` in Python.
 
+#### Browser redirect sign-in
+
+A provider that signs people in on its own page (OpenID Connect, SAML and
+the like) also declares `sign_in_redirect`. Ether then shows a "Sign in with
+…" button on the console, viewer portal, Jellyfin Web and Vela sign-in
+screens. Ether keeps the flow, the session, the `?local=1` escape and the
+optional automatic sign-in. The plugin only talks to its provider.
+Redirect sign-in is offered only on HTTPS addresses. The
+[OpenID Connect package](../sdk/examples/oidc/) implements these routes.
+
+- `POST /ether/sign-in/start` takes `{callbackUrl, state}` and returns
+  `{redirectUrl, data}`. Send the browser to the provider so that it comes
+  back to `callbackUrl` with `state` in the `state` query parameter.
+  `callbackUrl` is `https://<address>/ether/api/auth/sign-in/<plugin-id>/callback`,
+  the redirect URI to register at the provider. `redirectUrl` must be HTTPS.
+  `data` (up to 16 KiB) is opaque to Ether. Ether keeps it server-side for this
+  flow only, bound to the starting browser, and passes it to `complete`. Use it
+  for a PKCE verifier or nonce.
+- `POST /ether/sign-in/complete` takes `{callbackUrl, query, data,
+  signedOutUrl}`, where `query` holds the callback's query parameters. Verify
+  the provider's answer and return the same identity as `lookup`. You may add
+  `username` (a login name for a new viewer), `signOutUrl` (an HTTPS address
+  Ether sends the browser to after signing the session out, which should
+  return to `signedOutUrl`) and `cancelled: true` when the person stopped at
+  the provider. A state is used once, and Ether refuses a callback from
+  another browser before it calls `complete`.
+- Optional `POST /ether/sign-in/logout` takes `{contentType, body}` from an
+  unauthenticated POST to `https://<address>/ether/api/auth/sign-in/<plugin-id>/logout`,
+  such as an OpenID Connect back-channel logout. Authenticate it yourself and
+  return `{externalIds}`. Ether ends the sessions those accounts signed in.
+- The account then follows the provider's group mapping, as after
+  `verify`. `createViewers` creates new viewers. The owner never signs in
+  this way, and the console opens only for an account with a console role.
+- Ether keeps calling `lookup` to recheck access. Answer it from what the
+  provider can still confirm, such as a refresh token. Return
+  `{active:false}` for an account it no longer knows.
+- A signed-in viewer with a local or invited account can link their provider
+  account under **Sign-in methods** at `/ether/me`. From then on the provider's
+  group mapping sets their access, as with **Link to directory account**.
+
+The SDK route names are `signInStart`, `signInComplete` and `signInLogout`
+in TypeScript, `SignInStart`, `SignInComplete` and `SignInLogout` in Go, and
+`sign_in_start`, `sign_in_complete` and `sign_in_logout` in Python.
+
 The owner sets the group order under **Viewers › Access**. The first matching
 group wins. Every mapping names a viewer whose access settings Ether copies
 and can also give the account a console role. These roles use Ether's existing
@@ -2698,7 +2742,10 @@ approval. Links use the active provider configuration whether it comes from
 the console or the environment.
 
 The `signInProviders` key in `config.json` accepts the same list as
-`ETHER_SIGN_IN_PROVIDERS`. An environment override makes the settings
+`ETHER_SIGN_IN_PROVIDERS`. A redirect provider also takes `label`, the name on
+its button, and `autoSignIn`. With `autoSignIn`, a browser that opens a page
+without a session goes straight to the provider. Apps, TVs and app web views
+keep the normal sign-in screen. Only one provider can have `autoSignIn`. An environment override makes the settings
 read-only in the console. For example:
 
 ```json

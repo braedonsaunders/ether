@@ -45,8 +45,30 @@ import { PortalTrakt } from "./PortalTrakt";
 import { SeasonalThemes } from "./SeasonalThemes";
 import { WatchTogether } from "./WatchTogether";
 import SignInMethods, { MIN_LOCAL_PASSWORD } from "./SignInMethods";
+import {
+  SSOError,
+  autoSignInAllowed,
+  finishSSO,
+  finishSSOLink,
+  localRequested,
+  returnedProvider,
+  signOutSSO,
+  ssoErrorMessage,
+  startSSO,
+  stayLocal,
+  takeSSOLinkPending,
+  takeSSOReturn,
+  type SSOProvider,
+} from "../../lib/sso";
 
 const SESSION_KEY = "ether.viewerPortal";
+/** Web players the portal can continue to after a redirect sign-in (?open=). */
+const WEB_PLAYERS = new Set(["jellyfin", "vela"]);
+
+function requestedPlayer(): string {
+  const open = new URLSearchParams(window.location.search).get("open") ?? "";
+  return WEB_PLAYERS.has(open) ? open : "";
+}
 const CODE_LENGTH = 6;
 
 function portalTabs() {
@@ -220,6 +242,10 @@ export default function Me() {
   const cancelled = useRef(false);
   const codeRef = useRef<HTMLInputElement>(null);
   const submitted = useRef("");
+  const [ssoProviders, setSSOProviders] = useState<SSOProvider[]>([]);
+  const [ssoKey, setSSOKey] = useState(0);
+  const ssoHandled = useRef(false);
+  const playerOpened = useRef(false);
   // The portal wears the viewer's Vela skin, so the two look the same.
   const skinArtBase = useVelaSkinTheme(viewer?.id);
   const ownerContact = useOwnerContact();
@@ -255,6 +281,7 @@ export default function Me() {
         const offered = (boot?.viewerSignInMethods ?? boot?.signInMethods ?? []).filter(
           (item): item is Method => item === "local" || item === "plex",
         );
+        setSSOProviders(boot?.redirectSignIn ?? []);
         setMethods(offered);
         setMethod(offered.includes("plex") ? "plex" : "local");
       })
@@ -267,6 +294,112 @@ export default function Me() {
       stop = true;
     };
   }, []);
+
+  // Redirect sign-in: finish a return from the provider, or start one when
+  // the page was opened for it (?sso=<plugin> from a web player) or may sign
+  // in by itself.
+  useEffect(() => {
+    if (methods === null || ssoHandled.current) return;
+    ssoHandled.current = true;
+    const back = takeSSOReturn();
+    const provider = returnedProvider(ssoProviders)?.name ?? "";
+    if (back.error) {
+      takeSSOLinkPending();
+      setError(ssoErrorMessage(back.error, provider));
+      return;
+    }
+    if (back.handle) {
+      const handle = back.handle;
+      setBusy(true);
+      if (takeSSOLinkPending() && token) {
+        finishSSOLink(token, handle)
+          .then(() => {
+            setMessage(t("{provider} is linked. You can sign in with it next time.", { provider }));
+            setSSOKey((k) => k + 1);
+          })
+          .catch((err) =>
+            setError(ssoErrorMessage(err instanceof SSOError ? err.code : "", provider)),
+          )
+          .finally(() => setBusy(false));
+        return;
+      }
+      finishSSO("viewer-portal", handle)
+        .then((next) => {
+          sessionStorage.setItem(SESSION_KEY, next);
+          setToken(next);
+        })
+        .catch((err) => {
+          stayLocal();
+          setError(ssoErrorMessage(err instanceof SSOError ? err.code : "", provider));
+        })
+        .finally(() => setBusy(false));
+      return;
+    }
+    if (token || localRequested()) return;
+    const askedID = new URLSearchParams(window.location.search).get("sso");
+    const asked = ssoProviders.find((p) => p.id === askedID);
+    const auto = ssoProviders.find((p) => p.auto);
+    const chosen = asked ?? (auto && autoSignInAllowed() ? auto : undefined);
+    if (chosen) {
+      setBusy(true);
+      startSSO(chosen.id, "viewer-portal", { open: requestedPlayer(), auto: !asked }).catch(
+        (err) => {
+          setError(ssoErrorMessage(err instanceof SSOError ? err.code : "", chosen.name));
+          setBusy(false);
+        },
+      );
+    }
+  }, [methods, ssoProviders, token]);
+
+  // Opened from a web player (?open=jellyfin|vela): once signed in, hand
+  // the session to that player the same way the portal's Watch button does.
+  useEffect(() => {
+    const app = requestedPlayer();
+    if (!app || !token || !viewer || viewer.needsSignInSetup || playerOpened.current) return;
+    playerOpened.current = true;
+    fetch(`/ether/api/web-player?app=${app}`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+        "X-Ether-Request": "1",
+      },
+      body: "{}",
+    })
+      .then((res) => (res.ok ? (res.json() as Promise<{ url?: string }>) : {}))
+      .then((data: { url?: string }) => {
+        if (!data.url) throw new Error("no url");
+        window.location.replace(new URL(data.url, window.location.origin).toString());
+      })
+      .catch(() => setError(t("The web player couldn't be opened. Try again from the console.")));
+  }, [token, viewer]);
+
+  async function signOut() {
+    const current = token;
+    sessionStorage.removeItem(SESSION_KEY);
+    setToken("");
+    setEditingProfile(false);
+    setViewer(null);
+    setApproved(null);
+    setMessage("");
+    setError("");
+    setCode("");
+    submitted.current = "";
+    if (ssoProviders.length && current) {
+      window.location.assign(await signOutSSO("viewer-portal", current));
+    }
+  }
+
+  async function ssoSignIn(sso: SSOProvider) {
+    setError("");
+    setBusy(true);
+    try {
+      await startSSO(sso.id, "viewer-portal", { open: requestedPlayer() });
+    } catch (err) {
+      setError(ssoErrorMessage(err instanceof SSOError ? err.code : "", sso.name));
+      setBusy(false);
+    }
+  }
 
   useEffect(() => {
     if (!token) {
@@ -426,18 +559,6 @@ export default function Me() {
       ? t("You'll use it to sign in here and in the Jellyfin and Emby apps.")
       : t("Sign in, then enter the code shown on your TV.");
 
-  function signOut() {
-    sessionStorage.removeItem(SESSION_KEY);
-    setToken("");
-    setEditingProfile(false);
-    setViewer(null);
-    setApproved(null);
-    setMessage("");
-    setError("");
-    setCode("");
-    submitted.current = "";
-  }
-
   useRouteDocumentTitle({
     matched: true,
     parts: signedIn ? [activeTab.label, t("Viewer portal")] : [heading],
@@ -457,7 +578,12 @@ export default function Me() {
                   {viewer.title || viewer.username || t("Account")}
                 </h1>
               </div>
-              <Button variant="outline" type="button" className="shrink-0" onClick={signOut}>
+              <Button
+                variant="outline"
+                type="button"
+                className="shrink-0"
+                onClick={() => void signOut()}
+              >
                 {t("Sign out")}
               </Button>
             </div>
@@ -594,7 +720,13 @@ export default function Me() {
                   />
                 </SettingsSection>
                 <PortalDisclosure title={t("Sign-in methods")}>
-                  <SignInMethods base="/me" token={token} grouped />
+                  <SignInMethods
+                    key={`sign-in-methods:${ssoKey}`}
+                    base="/me"
+                    token={token}
+                    grouped
+                    sso={ssoProviders}
+                  />
                 </PortalDisclosure>
                 {!viewer.isOwner ? <YourContactInfo key={token} token={token} /> : null}
                 <MyKids token={token} />
@@ -698,13 +830,24 @@ export default function Me() {
               <p role="status" className="text-center text-sm text-fg-muted">
                 {t("Loading…")}
               </p>
-            ) : !localOn && !plexOn ? (
+            ) : !localOn && !plexOn && !ssoProviders.length ? (
               <ContactOwnerHint
                 text={t("No sign-in method is available. Contact the server owner.")}
                 contact={ownerContact}
               />
             ) : (
               <div className="space-y-5">
+                {ssoProviders.map((sso) => (
+                  <Button
+                    key={sso.id}
+                    type="button"
+                    className="w-full"
+                    disabled={busy}
+                    onClick={() => void ssoSignIn(sso)}
+                  >
+                    {t("Sign in with {provider}", { provider: sso.name })}
+                  </Button>
+                ))}
                 {localOn && plexOn ? (
                   <Segmented
                     ariaLabel={t("Sign-in method")}
@@ -773,11 +916,11 @@ export default function Me() {
             <p role="status">{t("Loading…")}</p>
           )}
           {token && !inviting && !settingUp ? (
-            <Button variant="ghost" type="button" className="w-full" onClick={signOut}>
+            <Button variant="ghost" type="button" className="w-full" onClick={() => void signOut()}>
               {t("Sign out")}
             </Button>
           ) : null}
-          {!inviting && !signedIn && (localOn || plexOn) ? (
+          {!inviting && !signedIn && (localOn || plexOn || ssoProviders.length > 0) ? (
             <ServerOwnerCard contact={ownerContact} />
           ) : null}
         </Card>

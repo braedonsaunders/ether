@@ -33,7 +33,8 @@ export type Capability =
   | "poster_badges"
   | "live_events"
   | "metadata"
-  | "sign_in";
+  | "sign_in"
+  | "sign_in_redirect";
 
 export interface SignInVerifyRequest {
   username: string;
@@ -54,6 +55,45 @@ export interface SignInIdentity {
   displayName?: string;
   email?: string;
   groups?: { id: string; name: string }[];
+}
+
+/** Begins a browser redirect sign-in. Send the browser back to `callbackUrl` with `state` in the `state` query parameter. */
+export interface SignInStartRequest {
+  callbackUrl: string;
+  state: string;
+}
+
+/** `data` is opaque to Ether: kept server-side for this flow and passed to complete. */
+export interface SignInStartResponse {
+  redirectUrl: string;
+  data?: string;
+}
+
+export interface SignInCompleteRequest {
+  callbackUrl: string;
+  query: Record<string, string>;
+  data?: string;
+  /** The Ether page a provider-side sign-out should return to. */
+  signedOutUrl: string;
+}
+
+export interface SignInCompleteResponse extends SignInIdentity {
+  /** The person stopped at the provider. */
+  cancelled?: boolean;
+  /** Suggested login name for a new viewer. */
+  username?: string;
+  /** Where Ether sends the browser after signing this session out. */
+  signOutUrl?: string;
+}
+
+/** A provider's server-to-server sign-out notification. Authenticate it. */
+export interface SignInLogoutRequest {
+  contentType: string;
+  body: string;
+}
+
+export interface SignInLogoutResponse {
+  externalIds: string[];
 }
 
 export type LegacyEtherEventName =

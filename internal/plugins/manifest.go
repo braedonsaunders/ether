@@ -135,6 +135,7 @@ var capabilityKinds = map[Capability]map[Kind]bool{
 	CapPluginDirectory: {KindIntegration: true, KindExtension: true, KindSource: true},
 	CapMetadata:        {KindIntegration: true, KindExtension: true, KindSource: true},
 	CapSignIn:          {KindIntegration: true},
+	CapSignInRedirect:  {KindIntegration: true},
 	CapPosterBadges:    {KindIntegration: true, KindExtension: true, KindSource: true, KindContent: true},
 	CapLiveTV:          {KindLiveTVSource: true, KindContent: true},
 	CapSubtitles:       {KindIntegration: true, KindExtension: true},
@@ -257,6 +258,9 @@ func (m Manifest) Validate() error {
 	}
 	if m.HasCapability(CapSignIn) && e.Runtime.Kind != "remote" && e.Runtime.Kind != "hosted" {
 		add("ether.runtime.kind", "sign-in providers require a hosted or remote runtime")
+	}
+	if m.HasCapability(CapSignInRedirect) && !m.HasCapability(CapSignIn) {
+		add("ether.capabilities", "sign_in is required for sign_in_redirect")
 	}
 	if len(e.Contributes.Looks) > 0 && !m.HasCapability(CapLiveTVPack) {
 		add("ether.capabilities", "livetv_pack is required for style contributions")

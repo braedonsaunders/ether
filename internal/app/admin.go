@@ -131,6 +131,7 @@ func (a *App) buildAdmin() http.Handler {
 		Version:          a.opts.Version,
 		PlexAuth:         &plexAuth{app: a, pins: map[string]*plextv.PIN{}},
 		SignIn:           &plexSignIn{app: a, pins: map[string]*plextv.PIN{}},
+		RedirectSignIn:   redirectSignIn{app: a},
 
 		PlexWebhookStatus: a.plexWebhookStatus,
 		PlexOwnerConfigured: func() bool {

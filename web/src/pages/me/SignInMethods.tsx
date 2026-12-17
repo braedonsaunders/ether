@@ -15,6 +15,13 @@ import { Drawer } from "../../components/Drawer";
 import { LoadingRows } from "../../components/feedback";
 import { PasswordInput } from "../../components/fields";
 import { SettingsRow } from "../../components/SettingsRow";
+import {
+  SSOError,
+  ssoErrorMessage,
+  startSSOLink,
+  unlinkSSO,
+  type SSOProvider,
+} from "../../lib/sso";
 
 export const MIN_LOCAL_PASSWORD = 12;
 
@@ -28,7 +35,13 @@ type Device = {
   lastUsed: string | number;
 };
 
-function providerLabel(provider: string): string {
+const PLUGIN_PREFIX = "plugin:";
+
+function providerLabel(provider: string, sso?: SSOProvider[]): string {
+  if (provider.startsWith(PLUGIN_PREFIX)) {
+    const id = provider.slice(PLUGIN_PREFIX.length);
+    return sso?.find((p) => p.id === id)?.name || id;
+  }
   switch (provider.toLowerCase()) {
     case "plex":
       return t("Plex");
@@ -100,6 +113,7 @@ export default function SignInMethods({
   beforeDevices,
   quickConnect,
   grouped = false,
+  sso,
 }: {
   base: string;
   token: string;
@@ -111,6 +125,8 @@ export default function SignInMethods({
   grouped?: boolean;
   /** Invite links mint a new viewer account and stay off individual viewer profiles. */
   showInvite?: boolean;
+  /** Sign-in plugins with a browser redirect, offered for linking on your own account. */
+  sso?: SSOProvider[];
 }) {
   const [methods, setMethods] = useState<Method[]>([]);
   const [devices, setDevices] = useState<Device[]>([]);
@@ -267,6 +283,31 @@ export default function SignInMethods({
   );
   const plexLinked = methods.some((m) => m.provider === "plex");
   const selectedDeviceLastUsed = selectedDevice ? lastUsedLabel(selectedDevice.lastUsed) : "";
+  const ssoLinked = methods.some((m) => m.provider.startsWith(PLUGIN_PREFIX));
+  async function linkSSO(provider: SSOProvider) {
+    setBusy(true);
+    setError("");
+    setMessage("");
+    try {
+      await startSSOLink(token, provider.id);
+    } catch (err) {
+      setError(ssoErrorMessage(err instanceof SSOError ? err.code : "", provider.name));
+      setBusy(false);
+    }
+  }
+  async function unlinkSSOMethod() {
+    setBusy(true);
+    setError("");
+    setMessage("");
+    try {
+      await unlinkSSO(token);
+      await load();
+    } catch {
+      setError(t("The request could not be completed. Try again."));
+    } finally {
+      setBusy(false);
+    }
+  }
   return (
     <div className={grouped ? "divide-y divide-border" : "space-y-6"}>
       {error && !selectedDevice ? (
@@ -329,9 +370,21 @@ export default function SignInMethods({
             ) : (
               <SettingsRow
                 key={method.id}
-                title={method.display || providerLabel(method.provider)}
-                description={method.display ? providerLabel(method.provider) : undefined}
-              />
+                title={method.display || providerLabel(method.provider, sso)}
+                description={method.display ? providerLabel(method.provider, sso) : undefined}
+              >
+                {self && sso?.some((p) => method.provider === PLUGIN_PREFIX + p.id) ? (
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void unlinkSSOMethod()}
+                  >
+                    {t("Remove")}
+                  </Button>
+                ) : null}
+              </SettingsRow>
             ),
           )
         ) : (
@@ -339,6 +392,28 @@ export default function SignInMethods({
             <EmptyState icon={<KeyRound />} title={t("No sign-in method yet")} />
           </div>
         )}
+        {self && !ssoLinked && loaded
+          ? sso?.map((provider) => (
+              <div
+                key={provider.id}
+                className="flex flex-wrap items-center gap-3 border-t border-border px-5 py-4"
+              >
+                <span className="mr-auto text-sm text-fg-muted">
+                  {t("Link {provider} to sign in here with it next time.", {
+                    provider: provider.name,
+                  })}
+                </span>
+                <Button
+                  variant="outline"
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void linkSSO(provider)}
+                >
+                  {t("Link {provider} account", { provider: provider.name })}
+                </Button>
+              </div>
+            ))
+          : null}
       </SectionBlock>
       {quickConnect}
       {!owner ? (

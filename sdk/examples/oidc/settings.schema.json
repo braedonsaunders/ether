@@ -1,0 +1,42 @@
+{
+  "fields": [
+    {
+      "key": "issuer",
+      "kind": "url",
+      "label": "$t:issuerLabel",
+      "hint": "$t:issuerHint",
+      "required": true
+    },
+    {
+      "key": "clientId",
+      "kind": "text",
+      "label": "$t:clientIdLabel",
+      "required": true
+    },
+    {
+      "key": "clientSecret",
+      "kind": "secret",
+      "label": "$t:clientSecretLabel",
+      "hint": "$t:clientSecretHint"
+    },
+    {
+      "key": "scopes",
+      "kind": "text",
+      "label": "$t:scopesLabel",
+      "hint": "$t:scopesHint"
+    },
+    {
+      "key": "groupsClaim",
+      "kind": "text",
+      "label": "$t:groupsClaimLabel",
+      "hint": "$t:groupsClaimHint"
+    },
+    {
+      "key": "providerLogout",
+      "kind": "bool",
+      "label": "$t:providerLogoutLabel",
+      "hint": "$t:providerLogoutHint",
+      "default": false
+    }
+  ]
+}

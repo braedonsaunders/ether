@@ -85,42 +85,51 @@ func (h *Handler) localLogin(w http.ResponseWriter, r *http.Request, surface str
 		writeError(w, 401, "unauthorized", "invalid credentials")
 		return
 	}
+	token, refused := h.issueBrowserLogin(r, viewerID, &identityID, surface)
+	if refused != "" {
+		h.emitLoginFailed(body.Username, "password", refused, "Ether browser", "Web", ip.String())
+		writeError(w, 401, "unauthorized", "invalid credentials")
+		return
+	}
+	_ = h.deps.IdentityLimiter.ResetIdentity(r.Context(), body.Username, ip)
+	h.emitLoginSucceeded(viewerID, body.Username, "password", "Ether browser", "Web", ip.String())
+	writeJSON(w, 200, map[string]any{"token": token})
+}
+
+// issueBrowserLogin issues a browser session after a verified sign-in: the
+// owner console (for the owner or an administrator) or the viewer portal.
+// It returns the reason for a refusal ("grant_refused" or "not_owner").
+func (h *Handler) issueBrowserLogin(r *http.Request, viewerID int64, identityID *int64, surface string) (string, string) {
 	issue := h.deps.IdentityGrants.IssueLogin
 	if surface == "owner" {
 		issue = h.deps.IdentityGrants.IssueOwnerLogin
 	}
-	token, err := issue(r.Context(), viewerID, &identityID, surface, core.Device{Client: "Ether browser"})
+	token, err := issue(r.Context(), viewerID, identityID, surface, core.Device{Client: "Ether browser"})
 	adminsLogin := false
 	if err != nil && surface == "owner" && h.deps.Admins != nil {
 		// Serialize membership checks and issuance with role changes.
 		unlock, lockErr := h.deps.Admins.Lock(r.Context())
 		if lockErr == nil {
 			if h.isAdminsMember(r.Context(), viewerID) {
-				token, err = h.deps.IdentityGrants.IssueLogin(r.Context(), viewerID, &identityID, adminsSurface, core.Device{Client: "Ether browser"})
+				token, err = h.deps.IdentityGrants.IssueLogin(r.Context(), viewerID, identityID, adminsSurface, core.Device{Client: "Ether browser"})
 				adminsLogin = err == nil
 			}
 			unlock()
 		}
 	}
 	if err != nil {
-		h.emitLoginFailed(body.Username, "password", "grant_refused", "Ether browser", "Web", ip.String())
-		writeError(w, 401, "unauthorized", "invalid credentials")
-		return
+		return "", "grant_refused"
 	}
 	if surface == "owner" && !adminsLogin {
 		u, e := h.deps.IdentityGrants.Resolve(r.Context(), surface, token)
 		if e != nil || !u.IsOwner {
 			sum := sha256.Sum256([]byte(token))
 			_ = h.deps.IdentityGrants.RevokeGrant(r.Context(), viewerID, hex.EncodeToString(sum[:]))
-			h.emitLoginFailed(body.Username, "password", "not_owner", "Ether browser", "Web", ip.String())
-			writeError(w, 401, "unauthorized", "invalid credentials")
-			return
+			return "", "not_owner"
 		}
 		h.ownerCredentialChanged(r)
 	}
-	_ = h.deps.IdentityLimiter.ResetIdentity(r.Context(), body.Username, ip)
-	h.emitLoginSucceeded(viewerID, body.Username, "password", "Ether browser", "Web", ip.String())
-	writeJSON(w, 200, map[string]any{"token": token})
+	return token, ""
 }
 
 func (h *Handler) emitLoginSucceeded(viewerID int64, username, method, client, platform, remoteIP string) {
