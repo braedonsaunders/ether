@@ -23,6 +23,13 @@ func (c *Catalog) indexedBy(index string) string {
 	if c.db == nil || store.DialectOf(c.db) == store.Postgres || c.tier.hintsOff.Load() {
 		return ""
 	}
+	if c.episodeSortPending.Load() {
+		switch index {
+		case "catalog_episode_seek_year_asc", "catalog_episode_seek_year_desc",
+			"catalog_season_popularity_asc", "catalog_season_popularity_desc":
+			return ""
+		}
+	}
 	if c.titleIndexesSwapped.Load() {
 		for _, s := range titleIndexSwaps {
 			if s.old == index {

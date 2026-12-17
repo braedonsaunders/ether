@@ -668,15 +668,17 @@ func New(ctx context.Context, opts Options) (_ *App, err error) {
 	}
 	backgroundUpgrade := !a.restoreApplied() && (opts.clusterSetup == nil || !opts.clusterSetup.move.opening())
 	deferredIndex := ""
+	var deferredVersions map[string]int
 	if backgroundUpgrade {
 		deferredIndex = catalog.ClientSortMigration
+		deferredVersions = map[string]int{catalog.EpisodeSeekMigration: 3}
 	}
 	databaseOpened := a.startupStep("open database and apply schema updates")
 	a.db, dialect, err = store.OpenWithRetry(auth.WithAccountLanguage(dbCtx, cfg.Catalog.Language), store.Options{
 		DataDir: opts.DataDir, Driver: dbCfg.Driver, URL: dbCfg.URL,
 		Logger: a.log.With("component", "store"), MigrationGate: gate,
 		SnapshotFiles: snapshotFiles, Progress: a.storeProgress, DeferPlannerStats: true, DeferPostgresIndexes: true,
-		DeferMigrationScan: backgroundUpgrade, DeferredSQLiteIndex: deferredIndex,
+		DeferMigrationScan: backgroundUpgrade, DeferredSQLiteIndex: deferredIndex, DeferredSQLiteVersions: deferredVersions,
 	}, store.RetryOptions{
 		MinBackoff: a.opts.DBRetryMin, MaxBackoff: a.opts.DBRetryMax,
 		OnRetry: func(attempt int, wait time.Duration, err error) {

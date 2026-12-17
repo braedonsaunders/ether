@@ -17,14 +17,14 @@ func (a *App) runUpgradeWork(ctx context.Context) {
 		return
 	}
 	path := filepath.Join(a.opts.DataDir, "ether.db")
-	if !store.MigrationScanPending(path) && !a.catalog.ClientSortPending() {
+	if !store.MigrationScanPending(path) && !a.catalog.SortIndexesPending() {
 		return
 	}
 	for ctx.Err() == nil {
 		if !a.waitUpgradeIdle(ctx) {
 			return
 		}
-		if a.catalog.ClientSortPending() && a.catalog.TierMigrationDone(ctx) {
+		if a.catalog.SortIndexesPending() && a.catalog.TierMigrationDone(ctx) {
 			err := a.buildUpgradeIndexes(ctx)
 			if ctx.Err() != nil {
 				return
@@ -37,7 +37,7 @@ func (a *App) runUpgradeWork(ctx context.Context) {
 			}
 		}
 		if !store.MigrationScanPending(path) {
-			if a.catalog.ClientSortPending() {
+			if a.catalog.SortIndexesPending() {
 				continue
 			}
 			return
@@ -55,7 +55,7 @@ func (a *App) runUpgradeWork(ctx context.Context) {
 			continue
 		}
 		a.recordIntegrity(result)
-		if !result.OK || !a.catalog.ClientSortPending() {
+		if !result.OK || !a.catalog.SortIndexesPending() {
 			return
 		}
 	}
@@ -101,8 +101,8 @@ func (a *App) checkUpgrade(ctx context.Context, path string) (store.Integrity, e
 	return store.CheckUpgrade(scan, a.db, path, func() bool { return playing.Load() || a.sqliteReadGate.ClientBusy() })
 }
 
-// Keep the eight indexes in the original single transaction. Older
-// binaries can retry v1 after shutdown without encountering duplicate DDL.
+// Keep each migration in its original transaction. Older
+// binaries can retry a cancelled version after shutdown without encountering duplicate DDL.
 func (a *App) buildUpgradeIndexes(ctx context.Context) error {
 	build, cancel := context.WithCancel(ctx)
 	defer cancel()

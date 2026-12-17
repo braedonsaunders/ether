@@ -429,6 +429,7 @@ type Catalog struct {
 	// (titleidx.go).
 	titleIndexesSwapped     atomic.Bool
 	clientSortPending       atomic.Bool
+	episodeSortPending      atomic.Bool
 	unicodeFoldIndexesReady atomic.Bool
 	onStatusChange          func(progressOnly bool)
 	onSyncEvent             func(SyncEvent)
@@ -726,6 +727,10 @@ func New(db *sql.DB, client TMDB, cfg config.Catalog, log *slog.Logger, opts ...
 			return nil, err
 		}
 		c.clientSortPending.Store(!applied)
+		if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE component=? AND version=3)`, EpisodeSeekMigration).Scan(&applied); err != nil {
+			return nil, err
+		}
+		c.episodeSortPending.Store(!applied)
 	}
 	c.loadRankReady(ctx)
 	c.loadTitleIndexState(ctx)

@@ -8,6 +8,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
+const EpisodeSeekMigration = "catalog_episode_seek"
 const ClientSortMigration = "catalog_client_sort"
 
 func init() {
@@ -48,11 +49,24 @@ func (c *Catalog) ClientSortPending() bool {
 	return c != nil && c.clientSortPending.Load()
 }
 
+func (c *Catalog) SortIndexesPending() bool {
+	return c.ClientSortPending() || c.episodeSortPending.Load()
+}
+
 func (c *Catalog) BuildClientSortIndexes(ctx context.Context) error {
-	if !c.ClientSortPending() || !c.TierMigrationDone(ctx) || c.tier.hintsOff.Load() {
+	if !c.SortIndexesPending() || !c.TierMigrationDone(ctx) || c.tier.hintsOff.Load() {
 		return nil
 	}
-	if err := store.ApplyDeferredIndex(ctx, c.db, ClientSortMigration); err != nil {
+	if c.episodeSortPending.Load() {
+		if err := store.ApplyDeferredIndex(ctx, c.db, EpisodeSeekMigration, 3); err != nil {
+			return err
+		}
+		c.episodeSortPending.Store(false)
+	}
+	if !c.ClientSortPending() {
+		return nil
+	}
+	if err := store.ApplyDeferredIndex(ctx, c.db, ClientSortMigration, 1); err != nil {
 		return err
 	}
 	c.clientSortPending.Store(false)

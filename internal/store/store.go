@@ -211,6 +211,8 @@ type Options struct {
 	// the server can apply after opening. Only WAL databases can build it
 	// alongside live readers. New databases still use the complete image.
 	DeferredSQLiteIndex string
+	// DeferredSQLiteVersions identifies additional optional index-only versions.
+	DeferredSQLiteVersions map[string]int
 	// DeferPostgresIndexes lets optional query indexes build after readiness.
 	DeferPostgresIndexes bool
 }
@@ -442,23 +444,28 @@ func openSQLiteWithOptions(ctx context.Context, path string, opts Options) (*sql
 			return nil, fmt.Errorf("store: could not enable %s journal mode (got %q)", journalMode, mode)
 		}
 	}
+	steps := pendingFor(ctx)
+	if journalMode == "WAL" && path != ":memory:" {
+		// Deferred indexes change no existing data. A restart while the
+		// idle build is pending must not copy the database all over again.
+		now := steps[:0]
+		for _, m := range steps {
+			if (m.component == opts.DeferredSQLiteIndex && m.version == 1) ||
+				(m.version > 0 && opts.DeferredSQLiteVersions[m.component] == m.version) {
+				continue
+			}
+			now = append(now, m)
+		}
+		steps = now
+	}
 	if path != ":memory:" {
-		ok, err := snapshotBeforeMigrate(ctx, db, path, pendingFor(ctx), files, progress)
+		ok, err := snapshotBeforeMigrate(ctx, db, path, steps, files, progress)
 		if err != nil {
 			// Best effort: a full disk or read-only directory must not stop
 			// the server from starting.
 			log.Warn("store: could not snapshot the database before migrating", "path", path+PreMigrateSuffix, "err", err)
 		} else if ok {
 			log.Info("store: snapshot taken before applying database migrations", "path", path+PreMigrateSuffix)
-		}
-	}
-	steps := pendingFor(ctx)
-	if component := opts.DeferredSQLiteIndex; component != "" && journalMode == "WAL" && path != ":memory:" {
-		for i, m := range steps {
-			if m.component == component && m.version == 1 {
-				steps = append(steps[:i], steps[i+1:]...)
-				break
-			}
 		}
 	}
 	if err := migrateSQLiteSteps(ctx, db, log, progress, steps); err != nil {
@@ -631,9 +638,9 @@ func migrateSQLiteWithLog(ctx context.Context, db *sql.DB, log *slog.Logger, pro
 // ApplyDeferredIndex runs the original migration and statistics in one
 // transaction. A cancelled build leaves neither partial indexes nor a
 // misleading ledger entry, including when reopening with an older binary.
-func ApplyDeferredIndex(ctx context.Context, db *sql.DB, component string) error {
+func ApplyDeferredIndex(ctx context.Context, db *sql.DB, component string, version int) error {
 	for _, m := range registered() {
-		if m.component == component && m.version == 1 {
+		if m.component == component && m.version == version {
 			return migrateSQLiteSteps(ctx, db, nil, nil, []migration{m})
 		}
 	}
