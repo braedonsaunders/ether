@@ -61,6 +61,11 @@ func (c *Catalog) smallTitlePageKeys(ctx context.Context, hint, where string, ar
 	var after titlePageCursor
 	if cacheable && c.writeGen.Load() == scope.gen && c.minuteBucket() == scope.minute {
 		after = c.titlePageFloor(scope, offset)
+		// A distant checkpoint saves little work, and a concurrent write
+		// would require walking the whole offset again. Keep nearby seeks.
+		if offset-after.offset > limit && after.offset < offset/2 {
+			after = titlePageCursor{}
+		}
 	}
 	keys, last, err := c.readSmallTitlePage(ctx, hint, where, args, offset, limit, after)
 	if err != nil || !cacheable {
