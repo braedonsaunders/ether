@@ -1046,6 +1046,15 @@ func (p *searchPreparation) overdueResults(ctx context.Context) []core.Release {
 	if p.refreshingProfile {
 		start = p.started
 	}
+	if route, _ := p.ctx.Value(usenetRoutingKey{}).(*usenetRouting); route != nil && route.fallback &&
+		!route.started.IsZero() && route.started.Before(start) {
+		// The fallback pass counts the deadline from the start of the first
+		// pass, once its own rows have had the discovery window to arrive.
+		if time.Since(p.first) < discoveryWindow {
+			return nil
+		}
+		start = route.started
+	}
 	if start.IsZero() || time.Since(start) < playStartDeadline {
 		return nil
 	}

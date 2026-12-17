@@ -2049,7 +2049,7 @@ func (s *Service) resolvePass(ctx context.Context, req core.ResolveRequest, prof
 			}
 		}
 	}
-	if len(cands) == 0 && tailEligible {
+	if len(cands) == 0 && tailEligible && !fallbackCanStartOnRows(route, results) {
 		cands, err = nextBatch()
 		if err != nil {
 			trace.Err = err.Error()

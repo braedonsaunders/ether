@@ -5,9 +5,11 @@ import (
 	"errors"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/releaseparse"
 )
 
 type usenetRoutingKey struct{}
@@ -17,6 +19,9 @@ type usenetRouting struct {
 	failedPreference, pinStatus          string
 	first                                Trace
 	completedAnimePool                   *[]core.Release
+	// started is when the first pass began; the fallback pass inherits it so
+	// it does not wait out playStartDeadline a second time.
+	started time.Time
 }
 
 func usenetFirstConfigured(cfg config.Resolver) bool {
@@ -75,6 +80,7 @@ func (s *Service) resolve(ctx context.Context, req core.ResolveRequest, profile 
 	// and optimistic play paths. The fallback pass can reuse the same search
 	// cache, but only admits sources the first pass did not consider.
 	route := &usenetRouting{only: cfg.SourceAlwaysFirst, preferLocal: core.IsAutoVersionSelector(req.Prefer)}
+	route.started = time.Now()
 	res, err := s.resolvePass(ctx, req, profile, q, dec, route)
 	if res != nil || !route.retry(ctx, err) {
 		return res, err
@@ -91,5 +97,19 @@ func routedReleases(ctx context.Context, releases []core.Release) []core.Release
 	}
 	return slices.DeleteFunc(slices.Clone(expandReleaseFallbacks(releases)), func(rel core.Release) bool {
 		return !route.allows(rel)
+	})
+}
+
+// fallbackCanStartOnRows reports whether the fallback pass would admit a
+// non-placeholder release already in rows. The first pass then has no reason
+// to wait for late rows: the fallback pass can start on what is here.
+func fallbackCanStartOnRows(route *usenetRouting, rows []core.Release) bool {
+	if route == nil || route.only || route.fallback || route.cooloff {
+		return false
+	}
+	fb := *route
+	fb.fallback = true
+	return slices.ContainsFunc(rows, func(r core.Release) bool {
+		return fb.allows(r) && !releaseparse.IsPlaceholderResult(r.Name)
 	})
 }
