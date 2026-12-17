@@ -50,11 +50,11 @@ func cloneUpgradeSnapshot(ctx context.Context, db *sql.DB, path, tmp string) boo
 	if os.Chmod(tmp, 0600) != nil || os.Chtimes(tmp, now, now) != nil {
 		return false
 	}
-	dst, err := os.Open(tmp)
+	dst, err := os.OpenFile(tmp, os.O_RDWR, 0)
 	if err != nil {
 		return false
 	}
 	defer dst.Close()
 	st, err := dst.Stat()
-	return err == nil && st.Size() == info.Size() && dst.Sync() == nil
+	return err == nil && st.Size() == info.Size() && dst.Sync() == nil && ctx.Err() == nil
 }

@@ -95,8 +95,11 @@ func ledgerPredicate(m migration) string {
 // across retries. Publish the script last, after all files are durable.
 func saveAdditiveRollback(path, script string, ms []migration, expected int, files []SnapshotFile) (err error) {
 	root := path + additiveSuffix
-	if err := os.MkdirAll(root, 0700); err != nil {
+	if err := os.Mkdir(root, 0700); err != nil && !os.IsExist(err) {
 		return err
+	}
+	if st, err := os.Lstat(root); err != nil || !st.IsDir() {
+		return fmt.Errorf("invalid additive recovery directory %q", root)
 	}
 	dir, err := os.MkdirTemp(root, time.Now().UTC().Format("20060102T150405.000000000Z-"))
 	if err != nil {
@@ -143,6 +146,9 @@ func saveAdditiveRollback(path, script string, ms []migration, expected int, fil
 
 func sweepAdditiveRollbacks(path string, now time.Time) {
 	root := path + additiveSuffix
+	if st, err := os.Lstat(root); err != nil || !st.IsDir() {
+		return
+	}
 	entries, err := os.ReadDir(root)
 	if err != nil {
 		return
