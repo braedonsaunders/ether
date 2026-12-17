@@ -1804,6 +1804,9 @@ func (s *Server) sectionList(w http.ResponseWriter, r *http.Request, sec Section
 		ctx = frontend.WithBoundedItemTotals(ctx)
 	} else if sub == "all" || sub == "unwatched" {
 		ctx = frontend.WithClientCatalogueCount(ctx)
+		// renderTitles below emits light tags. Keep detail requests on full
+		// metadata and avoid loading hundreds of unused credits per page.
+		br.q.ListTagFacts = t == frontend.TypeMovie || t == frontend.TypeShow
 	}
 	items, total, offset, err := s.browse(ctx, pr, br)
 	if err != nil {

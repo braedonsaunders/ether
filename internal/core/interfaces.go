@@ -373,6 +373,9 @@ type BrowseQuery struct {
 	// ListDisplayFacts reads a browse page with presentation and
 	// visibility facts, without credits, trailers or alternate titles.
 	ListDisplayFacts bool
+	// ListTagFacts adds list credits (directors, writers and three cast)
+	// to visibility facts for movie and show cards.
+	ListTagFacts bool
 	// ListPolicyFacts reads title rows and only the extra facts the active
 	// catalogue and viewer policies need. Use it for cards with no fact filters.
 	ListPolicyFacts bool

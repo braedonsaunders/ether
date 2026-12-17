@@ -148,7 +148,10 @@ func (c *Catalog) browse(ctx context.Context, q core.BrowseQuery, labelEpoch int
 	if q.TalliedTotalOnly {
 		bkey += "|tallied-total"
 	}
-	if q.ListPolicyFacts {
+	if q.ListTagFacts && (q.Filter.Type == core.TypeMovie || q.Filter.Type == core.TypeShow) {
+		ctx = context.WithValue(ctx, listDisplayFactsKey{}, factsVisibility|factListCredits)
+		bkey += "|list-tags"
+	} else if q.ListPolicyFacts {
 		facts := c.policyFacts(c.visibilityFor(ctx)) | c.viewerPolicyFacts(ctx) | core.FactHomeRelease
 		ctx = context.WithValue(ctx, listDisplayFactsKey{}, factSet(facts))
 		bkey += fmt.Sprintf("|list-policy:%d", facts)
