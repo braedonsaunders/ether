@@ -244,13 +244,6 @@ func (h *Handler) handleMe(w http.ResponseWriter, r *http.Request) {
 	}
 	localOn, plexOn := h.portalSignInMethods(h.deps.Config.Read().Plex.Claimed)
 	needsSetup := (!plexOn || u.PlexID == 0) && (h.deps.LocalIdentity == nil || !h.deps.LocalIdentity.IsProviderViewer(r.Context(), u.ID))
-	if needsSetup && h.deps.LocalIdentity != nil {
-		// Single sign-on is a complete way in: a viewer created by it
-		// isn't asked to choose a password first.
-		if linked, err := h.deps.LocalIdentity.HasOIDC(r.Context(), u.ID); err == nil && linked {
-			needsSetup = false
-		}
-	}
 	username := u.Username
 	if needsSetup && localOn {
 		ready, err := h.deps.LocalIdentity.HasPassword(r.Context(), u.ID)

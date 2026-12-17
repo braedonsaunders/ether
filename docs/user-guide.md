@@ -1446,35 +1446,26 @@ Plex viewers access shared libraries through their own Plex accounts. Refreshing
 Plex sharing removes revoked viewers' access. Stream links stop working when
 the viewer is inactive or the session ends.
 
-### Single sign-on (OpenID Connect)
+### Sign in with a provider page (single sign-on)
 
-Browser pages can sign in with your own OpenID Connect provider, such as
-Pocket ID, Authelia or Keycloak. Open **Integrations › Single sign-on**, then
-enter the issuer URL, client ID and (for a confidential client) secret. At the
-provider, register
-`https://<each address you open Ether at>/ether/api/auth/oidc/callback` as a
-redirect URI. Single sign-on needs HTTPS. It is not offered on plain-HTTP
-addresses.
+A sign-in plugin with a browser redirect, such as an OpenID Connect plugin
+for Pocket ID, Authelia or Keycloak, adds a "Sign in with …" button to the
+console, `/ether/me`, Vela and Jellyfin Web. Set it up like any sign-in
+provider under **Viewers › Access**: the group mapping decides who gets in,
+and **Create viewers on first sign-in** adds new people. Register
+`https://<each address you open Ether at>/ether/api/auth/sign-in/<plugin-id>/callback`
+at the provider. Redirect sign-in needs HTTPS. It is not offered on
+plain-HTTP addresses.
 
-- **Accounts.** People link their provider account under **Sign-in methods**
-  at `/ether/me`, and the owner does the same to use it for the console.
-  Linking by verified e-mail, creating a viewer for a new account, and
-  requiring a provider group are all off by default. They only apply to the
-  viewer portal, and never to the owner. Accounts linked automatically
-  cannot open the console.
-- **Sign in automatically.** A browser opening the console, `/ether/me`,
-  Vela or Jellyfin Web without a session goes straight to the provider.
-  Jellyfin Web and Vela sign in through `/ether/me` and come back signed in.
-  Native apps, TVs and the web views inside apps are never redirected and keep
-  Quick Connect and passwords. The Jellyfin login screen also shows a
-  "Sign in with …" link. Add `?local=1` to a page address to get the local
-  sign-in form. A cancelled or failed provider sign-in returns there too.
-- **Sign out.** Signing out ends the Ether session. With **Sign out at the
-  provider too**, it also ends the provider session. For that, register
-  `https://<address>/ether/?local=1` and `https://<address>/ether/me?local=1` as
-  post-logout redirect URIs. Providers that support back-channel logout can
-  post to `https://<address>/ether/api/auth/oidc/backchannel-logout`. That
-  ends the browser sessions the account signed in.
+- **Sign in automatically in browsers.** A browser opening the console,
+  `/ether/me`, Vela or Jellyfin Web without a session goes straight to the
+  provider. Native apps, TVs and the web views inside apps keep Quick Connect
+  and passwords. Add `?local=1` to a page address to get the local sign-in
+  form. A cancelled or failed sign-in returns there too.
+- **Linking.** A viewer with a local account links their provider account
+  under **Sign-in methods** at `/ether/me`. The owner keeps the local sign-in.
+- **Sign out.** Signing out ends the Ether session, and the provider's
+  session too when the plugin supports it.
 
 ## Plex account watch sync
 

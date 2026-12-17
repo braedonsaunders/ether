@@ -591,7 +591,7 @@ function Shell() {
   const signOut = () => {
     // End the session on the server too, so a copy cannot outlive
     // sign-out; leave the browser either way.
-    if (boot.oidc) {
+    if (boot.redirectSignIn?.length) {
       // With single sign-on, land on the local form (or the provider's
       // sign-out page) instead of signing straight back in.
       const token = getToken();

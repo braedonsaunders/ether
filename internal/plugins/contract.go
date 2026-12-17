@@ -54,11 +54,14 @@ const (
 type Capability string
 
 const (
-	CapStreamSource    Capability = "stream_source"
-	CapDebridProvider  Capability = "debrid_provider"
-	CapListSource      Capability = "list_source"
-	CapMetadata        Capability = "metadata"
-	CapSignIn          Capability = "sign_in"
+	CapStreamSource   Capability = "stream_source"
+	CapDebridProvider Capability = "debrid_provider"
+	CapListSource     Capability = "list_source"
+	CapMetadata       Capability = "metadata"
+	CapSignIn         Capability = "sign_in"
+	// CapSignInRedirect marks a sign_in plugin that also implements the
+	// browser redirect routes (start, complete and optional logout).
+	CapSignInRedirect  Capability = "sign_in_redirect"
 	CapPluginDirectory Capability = "plugin_directory"
 	CapLiveTV          Capability = "livetv_channels"
 	CapSubtitles       Capability = "subtitles"

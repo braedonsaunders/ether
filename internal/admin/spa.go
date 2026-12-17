@@ -21,8 +21,8 @@ func ConsoleBuilt() bool {
 // falls back to index.html so client-side routes survive reloads.
 func (h *Handler) handleSPA(w http.ResponseWriter, r *http.Request) {
 	// A person who opened this page in a browser gets a marker that lets
-	// the page start single sign-on without a click when it has no session.
-	auto := h.oidcAutoPage(r)
+	// the page start a redirect sign-in without a click when it has no session.
+	auto := h.signInAutoPage(r)
 	if h.ui != nil {
 		serveSPAFrom(w, r, h.ui, h.allowVelaPreview, auto)
 		return
@@ -105,7 +105,7 @@ func serveIndex(w http.ResponseWriter, r *http.Request, sub fs.FS, autoSignIn bo
 			// This copy depends on how the page was requested: never store it.
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 			w.Header().Set("Cache-Control", "no-store")
-			http.ServeContent(w, r, "index.html", time.Time{}, bytes.NewReader(withOIDCAutoMeta(page)))
+			http.ServeContent(w, r, "index.html", time.Time{}, bytes.NewReader(withSignInAutoMeta(page)))
 			return
 		}
 	}

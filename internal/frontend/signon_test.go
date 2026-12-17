@@ -10,7 +10,9 @@ import (
 func signOnHost(portal string, on, auto bool) Host {
 	return Host{
 		ViewerPortalURL: func(context.Context, *http.Request) (string, error) { return portal, nil },
-		SingleSignOn:    func() (string, bool, bool) { return "Pocket ID", on, auto },
+		SingleSignOn: func(context.Context) (SignOnProvider, bool) {
+			return SignOnProvider{ID: "ether.oidc", Name: "Pocket ID", Auto: auto}, on
+		},
 	}
 }
 
@@ -25,14 +27,16 @@ func browserNavigation(target string) *http.Request {
 func TestSingleSignOnLink(t *testing.T) {
 	r := browserNavigation("/web/")
 	name, link, auto := SingleSignOnLink(signOnHost("https://ether.example.com/ether/me?x=1#frag", true, true), r, "jellyfin")
-	if name != "Pocket ID" || link != "https://ether.example.com/ether/me?open=jellyfin&sso=1" || !auto {
+	if name != "Pocket ID" || link != "https://ether.example.com/ether/me?open=jellyfin&sso=ether.oidc" || !auto {
 		t.Fatalf("got %q %q %v", name, link, auto)
 	}
 	for label, host := range map[string]Host{
 		"off":        signOnHost("https://ether.example.com/ether/me", false, true),
 		"plain HTTP": signOnHost("http://ether.example.com/ether/me", true, true),
 		"userinfo":   signOnHost("https://user@ether.example.com/ether/me", true, true),
-		"no portal":  {SingleSignOn: func() (string, bool, bool) { return "Pocket ID", true, true }},
+		"no portal": {SingleSignOn: func(context.Context) (SignOnProvider, bool) {
+			return SignOnProvider{ID: "ether.oidc", Name: "Pocket ID"}, true
+		}},
 	} {
 		if _, link, _ := SingleSignOnLink(host, r, "jellyfin"); link != "" {
 			t.Errorf("%s: offered %q", label, link)
@@ -42,7 +46,7 @@ func TestSingleSignOnLink(t *testing.T) {
 
 func TestAutoSignOnLinkOnlyForBrowserNavigations(t *testing.T) {
 	host := signOnHost("https://ether.example.com/ether/me", true, true)
-	if got := AutoSignOnLink(host, browserNavigation("/vela/"), "vela"); got != "https://ether.example.com/ether/me?open=vela&sso=1" {
+	if got := AutoSignOnLink(host, browserNavigation("/vela/"), "vela"); got != "https://ether.example.com/ether/me?open=vela&sso=ether.oidc" {
 		t.Fatalf("browser: %q", got)
 	}
 	if got := AutoSignOnLink(signOnHost("https://ether.example.com/ether/me", true, false), browserNavigation("/vela/"), "vela"); got != "" {

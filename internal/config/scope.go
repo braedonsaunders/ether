@@ -41,7 +41,6 @@ var sectionScopes = map[string]Scope{
 	"discMenus":       Local, // optional runtime and installed files belong to this node
 	"trakt":           Shared,
 	"simkl":           Shared,
-	"oidc":            Shared,
 	"mdblist":         Shared,
 	"plexServers":     Shared,
 	"openSubtitles":   Shared,

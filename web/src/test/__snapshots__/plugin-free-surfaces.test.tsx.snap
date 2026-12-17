@@ -2,11 +2,10 @@
 
 exports[`Console surfaces without installed plugins > preserves the Integrations overview 1`] = `
 {
-  "copy": "IntegrationsOverviewLanguage modelMedia serversPosterFlowRadarrRPDBSonarrTheIntroDBTMDBSkipDBOverviewLanguage modelMedia serversPosterFlowRadarrRPDBSonarrTheIntroDBTMDBSkipDBMoreCataloguesTMDBOnManage TMDB TheTVDBOffSet up TheTVDB Stremio add-onWatch trackingTraktOffSet up Trakt SimklOffSet up Simkl MDBListOffSet up MDBList Plex Media Server SyncOnManage Plex Media Server Sync Sign-inSingle sign-onOffSet up Single sign-on MetadataPostersPlusOffSet up PostersPlus XRDBOffSet up XRDB BetterPostersOffSet up BetterPosters RPDBOnManage RPDB Custom postersOffSet up Custom posters PosterFlowOnManage PosterFlow OMDb and MDBListOffSet up OMDb and MDBList Subtitle providersOpenSubtitlesOffSet up OpenSubtitles SubDLOffSet up SubDL SubSourceOffSet up SubSource Library sourcesRadarrOnManage Radarr SonarrOnManage Sonarr Playback extrasTheIntroDBPublic lookupManage TheIntroDB RemuxDBOffSet up RemuxDB Smart featuresLanguage modelNo calls yetManage Language model",
+  "copy": "IntegrationsOverviewLanguage modelMedia serversPosterFlowRadarrRPDBSonarrTheIntroDBTMDBSkipDBOverviewLanguage modelMedia serversPosterFlowRadarrRPDBSonarrTheIntroDBTMDBSkipDBMoreCataloguesTMDBOnManage TMDB TheTVDBOffSet up TheTVDB Stremio add-onWatch trackingTraktOffSet up Trakt SimklOffSet up Simkl MDBListOffSet up MDBList Plex Media Server SyncOnManage Plex Media Server Sync MetadataPostersPlusOffSet up PostersPlus XRDBOffSet up XRDB BetterPostersOffSet up BetterPosters RPDBOnManage RPDB Custom postersOffSet up Custom posters PosterFlowOnManage PosterFlow OMDb and MDBListOffSet up OMDb and MDBList Subtitle providersOpenSubtitlesOffSet up OpenSubtitles SubDLOffSet up SubDL SubSourceOffSet up SubSource Library sourcesRadarrOnManage Radarr SonarrOnManage Sonarr Playback extrasTheIntroDBPublic lookupManage TheIntroDB RemuxDBOffSet up RemuxDB Smart featuresLanguage modelNo calls yetManage Language model",
   "groups": [
     "Catalogues",
     "Watch tracking",
-    "Sign-in",
     "Metadata",
     "Subtitle providers",
     "Library sources",

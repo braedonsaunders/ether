@@ -330,8 +330,8 @@ func (h *Handler) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 		"debridDefaultUrls":   debridDefaultURLs,
 		"admins":              adminsInfo,
 	}
-	if sso := h.oidcBootstrap(r); sso != nil {
-		payload["oidc"] = sso
+	if providers := h.signInBootstrap(r); len(providers) > 0 {
+		payload["redirectSignIn"] = providers
 	}
 	if owner && ownerID > 0 && cfg.SetupComplete && h.deps.IdentityGrants != nil {
 		payload["ownerApiTokens"] = true

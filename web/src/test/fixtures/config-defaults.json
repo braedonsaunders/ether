@@ -433,12 +433,6 @@
       "clientId": "",
       "clientSecret": ""
     },
-    "oidc": {
-      "enabled": false,
-      "issuer": "",
-      "clientId": "",
-      "clientSecret": ""
-    },
     "mdblist": {
       "enabled": false
     },

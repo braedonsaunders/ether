@@ -52,16 +52,16 @@ function portalFetch(opts: { auto?: boolean; finish?: Response } = {}) {
       return new Response(
         JSON.stringify({
           signInMethods: ["local"],
-          oidc: { name: "Pocket ID", auto: opts.auto ?? false },
+          redirectSignIn: [{ id: "ether.oidc", name: "Pocket ID", auto: opts.auto ?? false }],
         }),
       );
-    if (url.endsWith("/auth/oidc/start"))
+    if (url.endsWith("/auth/sign-in/ether.oidc/start"))
       return new Response(JSON.stringify({ url: "https://auth.example.com/authorize?x=1" }));
-    if (url.endsWith("/auth/oidc/finish/viewer-portal"))
+    if (url.endsWith("/auth/sign-in/finish"))
       return opts.finish ?? new Response(JSON.stringify({ token: "sso-grant" }));
     if (url.startsWith("/ether/api/web-player"))
       return new Response(JSON.stringify({ url: "/vela/#code=handoff" }));
-    if (url.endsWith("/auth/oidc/logout")) return new Response(JSON.stringify({ url: "" }));
+    if (url.endsWith("/auth/sign-in/sign-out")) return new Response(JSON.stringify({ url: "" }));
     if (url.endsWith("/me/identities")) return new Response(JSON.stringify([]));
     if (url.endsWith("/me/contact-info"))
       return new Response(
@@ -89,11 +89,11 @@ it("only lets a marked page without ?local=1 sign in by itself, once per few min
 });
 
 it("reads the provider's answer from the fragment and removes it", () => {
-  at("/ether/me?open=vela#oidc=abc");
+  at("/ether/me?open=vela#sso=abc");
   expect(takeSSOReturn()).toEqual({ handle: "abc", error: undefined });
   expect(window.location.hash).toBe("");
   expect(window.location.search).toBe("?open=vela");
-  at("/ether/?local=1#oidc_error=cancelled");
+  at("/ether/?local=1#sso_error=cancelled");
   expect(takeSSOReturn().error).toBe("cancelled");
 });
 
@@ -102,8 +102,8 @@ it("signs out to the local form, not back into the web player", () => {
   expect(signedOutURL()).toBe("/ether/me?local=1");
 });
 
-it("goes straight to the provider when a web player sent the browser (?sso=1)", async () => {
-  at("/ether/me?open=vela&sso=1");
+it("goes straight to the provider when a web player sent the browser (?sso=<plugin>)", async () => {
+  at("/ether/me?open=vela&sso=ether.oidc");
   stubNavigation();
   const calls = portalFetch();
   render(
@@ -114,7 +114,7 @@ it("goes straight to the provider when a web player sent the browser (?sso=1)", 
   await waitFor(() =>
     expect(assign).toHaveBeenCalledWith("https://auth.example.com/authorize?x=1"),
   );
-  const start = calls.find((c) => c.url.endsWith("/auth/oidc/start"));
+  const start = calls.find((c) => c.url.endsWith("/auth/sign-in/ether.oidc/start"));
   expect(start?.body).toEqual({ surface: "viewer-portal", open: "vela" });
   // A click-through is not an automatic attempt.
   expect(sessionStorage.getItem("ether-sso-auto")).toBeNull();
@@ -135,7 +135,7 @@ it("starts automatically only on a marked page and never after ?local=1", async 
 });
 
 it("finishes the sign-in and hands the session to the web player", async () => {
-  at("/ether/me?open=vela#oidc=handle-1");
+  at("/ether/me?open=vela#sso=handle-1");
   stubNavigation();
   const calls = portalFetch();
   render(
@@ -146,8 +146,8 @@ it("finishes the sign-in and hands the session to the web player", async () => {
   await waitFor(() =>
     expect(replace).toHaveBeenCalledWith(`${window.location.origin}/vela/#code=handoff`),
   );
-  const finish = calls.find((c) => c.url.endsWith("/auth/oidc/finish/viewer-portal"));
-  expect(finish?.body).toEqual({ handle: "handle-1" });
+  const finish = calls.find((c) => c.url.endsWith("/auth/sign-in/finish"));
+  expect(finish?.body).toEqual({ handle: "handle-1", surface: "viewer-portal" });
   const player = calls.find((c) => c.url.startsWith("/ether/api/web-player"));
   expect(player?.url).toBe("/ether/api/web-player?app=vela");
   expect(player?.auth).toBe("Bearer sso-grant");
@@ -155,7 +155,7 @@ it("finishes the sign-in and hands the session to the web player", async () => {
 });
 
 it("explains an account that isn't linked and keeps the local form", async () => {
-  at("/ether/me#oidc=handle-2");
+  at("/ether/me#sso=handle-2");
   stubNavigation();
   portalFetch({
     finish: new Response(JSON.stringify({ error: { code: "not_linked" } }), { status: 403 }),
@@ -165,7 +165,7 @@ it("explains an account that isn't linked and keeps the local form", async () =>
       <Me />
     </MemoryRouter>,
   );
-  expect(await screen.findByText(/That Pocket ID account isn't linked yet/)).toBeInTheDocument();
+  expect(await screen.findByText(/That Pocket ID account has no access here/)).toBeInTheDocument();
   expect(screen.getByLabelText("Username")).toBeInTheDocument();
   expect(assign).not.toHaveBeenCalled();
   expect(new URL(document.URL).search).toBe("?local=1");
@@ -187,9 +187,9 @@ it("links the provider account from Sign-in methods and removes it again", async
       });
       if (url.endsWith("/identities")) return new Response(JSON.stringify({ identities }));
       if (url.endsWith("/devices")) return new Response(JSON.stringify({ devices: [] }));
-      if (url.endsWith("/me/oidc/link"))
+      if (url.endsWith("/me/sign-in/ether.oidc/link"))
         return new Response(JSON.stringify({ url: "https://auth.example.com/authorize?link=1" }));
-      if (url.endsWith("/me/oidc/unlink")) {
+      if (url.endsWith("/me/sign-in/unlink")) {
         identities = [];
         return new Response(JSON.stringify({ ok: true }));
       }
@@ -197,23 +197,35 @@ it("links the provider account from Sign-in methods and removes it again", async
     }),
   );
   const { unmount } = render(
-    <SignInMethods base="/me" token="viewer" sso={{ name: "Pocket ID" }} />,
+    <SignInMethods
+      base="/me"
+      token="viewer"
+      sso={[{ id: "ether.oidc", name: "Pocket ID", auto: false }]}
+    />,
   );
   fireEvent.click(await screen.findByRole("button", { name: "Link Pocket ID account" }));
   await waitFor(() =>
     expect(assign).toHaveBeenCalledWith("https://auth.example.com/authorize?link=1"),
   );
-  expect(calls.find((c) => c.url.endsWith("/me/oidc/link"))?.auth).toBe("Bearer viewer");
+  expect(calls.find((c) => c.url.endsWith("/me/sign-in/ether.oidc/link"))?.auth).toBe(
+    "Bearer viewer",
+  );
   expect(sessionStorage.getItem("ether.sso-link")).toBe("1");
   unmount();
 
-  identities = [{ id: 9, provider: "oidc", display: "viewer1" }];
-  render(<SignInMethods base="/me" token="viewer" sso={{ name: "Pocket ID" }} />);
+  identities = [{ id: 9, provider: "plugin:ether.oidc", display: "viewer1" }];
+  render(
+    <SignInMethods
+      base="/me"
+      token="viewer"
+      sso={[{ id: "ether.oidc", name: "Pocket ID", auto: false }]}
+    />,
+  );
   expect(await screen.findByText("viewer1")).toBeInTheDocument();
   expect(screen.queryByRole("button", { name: "Link Pocket ID account" })).not.toBeInTheDocument();
   fireEvent.click(screen.getByRole("button", { name: "Remove" }));
   await waitFor(() =>
-    expect(calls.find((c) => c.url.endsWith("/me/oidc/unlink"))?.body).toEqual({ id: 9 }),
+    expect(calls.find((c) => c.url.endsWith("/me/sign-in/unlink"))?.body).toEqual({}),
   );
 });
 
@@ -226,7 +238,14 @@ it("never offers linking on a viewer the owner manages", async () => {
       return new Response(JSON.stringify({}));
     }),
   );
-  render(<SignInMethods base="/users/22" token="owner" owner sso={{ name: "Pocket ID" }} />);
+  render(
+    <SignInMethods
+      base="/users/22"
+      token="owner"
+      owner
+      sso={[{ id: "ether.oidc", name: "Pocket ID", auto: false }]}
+    />,
+  );
   expect(await screen.findByText("No sign-in method yet")).toBeInTheDocument();
   expect(screen.queryByRole("button", { name: "Link Pocket ID account" })).not.toBeInTheDocument();
 });

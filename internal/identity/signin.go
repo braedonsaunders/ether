@@ -361,3 +361,48 @@ func applyProviderAccess(ctx context.Context, tx *sql.Tx, viewer, link int64, ru
 	const console = "surface='" + grantsurface.AdminsConsole + "'"
 	return revokeGrants(ctx, tx, viewer, console, console)
 }
+
+// SignInRedirect applies an account that a sign-in plugin returned from a
+// browser redirect sign-in, through the same rules as a password sign-in:
+// the provider's group mapping, createViewers, and never the owner. A known
+// account keeps its login name; username names a new viewer.
+func (l *Local) SignInRedirect(ctx context.Context, pluginID string, account signinwire.SignInIdentity, username string) (int64, int64, error) {
+	if l.external == nil || !account.Active {
+		return 0, 0, core.ErrUnauthorized
+	}
+	provider := findProvider(l.external.config(), pluginID)
+	if provider.PluginID == "" {
+		return 0, 0, core.ErrUnauthorized
+	}
+	var known bool
+	if err := l.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM identity_links WHERE provider=? AND subject=?)`, providerPrefix+pluginID, account.ExternalID).Scan(&known); err != nil {
+		return 0, 0, err
+	}
+	username = strings.TrimSpace(username)
+	if known || !validUsername(username) {
+		username = ""
+	}
+	return l.external.apply(ctx, provider, account, username, 0)
+}
+
+// RevokeProviderSessions ends the sessions signed in with these accounts of
+// a sign-in plugin, after the provider reported that they signed out there.
+func (g *Grants) RevokeProviderSessions(ctx context.Context, pluginID string, externalIDs []string) (int, error) {
+	total := 0
+	for _, externalID := range externalIDs {
+		var viewerID, identityID int64
+		err := g.db.QueryRowContext(ctx, `SELECT viewer_id,id FROM identity_links WHERE provider=? AND subject=?`, providerPrefix+pluginID, externalID).Scan(&viewerID, &identityID)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return total, err
+		}
+		n, err := g.revoke(ctx, viewerID, "grant", "provider_logout", "identity_id=?", "access_hash IN (SELECT hash FROM identity_grants WHERE identity_id=?)", identityID)
+		if err != nil {
+			return total, err
+		}
+		total += n
+	}
+	return total, nil
+}

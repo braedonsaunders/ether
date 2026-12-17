@@ -8,11 +8,17 @@ import { apiFetch } from "../../../lib/api";
 import { useAsync } from "../../../lib/hooks";
 
 type Group = { group: string; viewerId: number; roleId?: number };
-type Provider = { pluginId: string; createViewers: boolean; groups: Group[] };
+type Provider = {
+  pluginId: string;
+  createViewers: boolean;
+  groups: Group[];
+  label?: string;
+  autoSignIn?: boolean;
+};
 type Choice<T> = { id: T; name: string };
 
 interface AccessSettings {
-  plugins: Choice<string>[];
+  plugins: (Choice<string> & { redirect?: boolean })[];
   viewers: Choice<number>[];
   roles: Choice<number>[];
   providers: Provider[] | null;
@@ -134,6 +140,27 @@ export function SignInProviders({ settings }: { settings: ReturnType<typeof useS
               />
               {t("Create viewers on first sign-in")}
             </label>
+            {plugins.find((plugin) => plugin.id === provider.pluginId)?.redirect ? (
+              <>
+                <label>
+                  {t("Button name")}
+                  <Input
+                    value={provider.label ?? ""}
+                    maxLength={64}
+                    placeholder={plugins.find((plugin) => plugin.id === provider.pluginId)?.name}
+                    onChange={(event) => update({ ...provider, label: event.target.value })}
+                  />
+                </label>
+                <label className="provider-access-check">
+                  <input
+                    type="checkbox"
+                    checked={provider.autoSignIn ?? false}
+                    onChange={(event) => update({ ...provider, autoSignIn: event.target.checked })}
+                  />
+                  {t("Sign in automatically in browsers")}
+                </label>
+              </>
+            ) : null}
             <ol className="provider-access-list">
               {groups.map((group, index) => (
                 <li key={index}>

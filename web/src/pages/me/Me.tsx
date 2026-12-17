@@ -51,16 +51,18 @@ import {
   finishSSO,
   finishSSOLink,
   localRequested,
+  returnedProvider,
   signOutSSO,
   ssoErrorMessage,
   startSSO,
   stayLocal,
   takeSSOLinkPending,
   takeSSOReturn,
+  type SSOProvider,
 } from "../../lib/sso";
 
 const SESSION_KEY = "ether.viewerPortal";
-/** Web players the portal can continue to after single sign-on (?open=). */
+/** Web players the portal can continue to after a redirect sign-in (?open=). */
 const WEB_PLAYERS = new Set(["jellyfin", "vela"]);
 
 function requestedPlayer(): string {
@@ -240,7 +242,7 @@ export default function Me() {
   const cancelled = useRef(false);
   const codeRef = useRef<HTMLInputElement>(null);
   const submitted = useRef("");
-  const [sso, setSSO] = useState<{ name: string; auto: boolean } | null>(null);
+  const [ssoProviders, setSSOProviders] = useState<SSOProvider[]>([]);
   const [ssoKey, setSSOKey] = useState(0);
   const ssoHandled = useRef(false);
   const playerOpened = useRef(false);
@@ -279,7 +281,7 @@ export default function Me() {
         const offered = (boot?.viewerSignInMethods ?? boot?.signInMethods ?? []).filter(
           (item): item is Method => item === "local" || item === "plex",
         );
-        setSSO(boot?.oidc ?? null);
+        setSSOProviders(boot?.redirectSignIn ?? []);
         setMethods(offered);
         setMethod(offered.includes("plex") ? "plex" : "local");
       })
@@ -293,13 +295,14 @@ export default function Me() {
     };
   }, []);
 
-  // Single sign-on: finish a return from the provider, or start one when the
-  // page was opened for it (?sso=1 from a web player) or may sign in by itself.
+  // Redirect sign-in: finish a return from the provider, or start one when
+  // the page was opened for it (?sso=<plugin> from a web player) or may sign
+  // in by itself.
   useEffect(() => {
     if (methods === null || ssoHandled.current) return;
     ssoHandled.current = true;
     const back = takeSSOReturn();
-    const provider = sso?.name ?? "";
+    const provider = returnedProvider(ssoProviders)?.name ?? "";
     if (back.error) {
       takeSSOLinkPending();
       setError(ssoErrorMessage(back.error, provider));
@@ -332,16 +335,21 @@ export default function Me() {
         .finally(() => setBusy(false));
       return;
     }
-    if (!sso || token || localRequested()) return;
-    const asked = new URLSearchParams(window.location.search).has("sso");
-    if (asked || (sso.auto && autoSignInAllowed())) {
+    if (token || localRequested()) return;
+    const askedID = new URLSearchParams(window.location.search).get("sso");
+    const asked = ssoProviders.find((p) => p.id === askedID);
+    const auto = ssoProviders.find((p) => p.auto);
+    const chosen = asked ?? (auto && autoSignInAllowed() ? auto : undefined);
+    if (chosen) {
       setBusy(true);
-      startSSO("viewer-portal", { open: requestedPlayer(), auto: !asked }).catch((err) => {
-        setError(ssoErrorMessage(err instanceof SSOError ? err.code : "", provider));
-        setBusy(false);
-      });
+      startSSO(chosen.id, "viewer-portal", { open: requestedPlayer(), auto: !asked }).catch(
+        (err) => {
+          setError(ssoErrorMessage(err instanceof SSOError ? err.code : "", chosen.name));
+          setBusy(false);
+        },
+      );
     }
-  }, [methods, sso, token]);
+  }, [methods, ssoProviders, token]);
 
   // Opened from a web player (?open=jellyfin|vela): once signed in, hand
   // the session to that player the same way the portal's Watch button does.
@@ -377,18 +385,18 @@ export default function Me() {
     setError("");
     setCode("");
     submitted.current = "";
-    if (sso && current) {
+    if (ssoProviders.length && current) {
       window.location.assign(await signOutSSO("viewer-portal", current));
     }
   }
 
-  async function ssoSignIn() {
+  async function ssoSignIn(sso: SSOProvider) {
     setError("");
     setBusy(true);
     try {
-      await startSSO("viewer-portal", { open: requestedPlayer() });
+      await startSSO(sso.id, "viewer-portal", { open: requestedPlayer() });
     } catch (err) {
-      setError(ssoErrorMessage(err instanceof SSOError ? err.code : "", sso?.name ?? ""));
+      setError(ssoErrorMessage(err instanceof SSOError ? err.code : "", sso.name));
       setBusy(false);
     }
   }
@@ -717,7 +725,7 @@ export default function Me() {
                     base="/me"
                     token={token}
                     grouped
-                    sso={sso ?? undefined}
+                    sso={ssoProviders}
                   />
                 </PortalDisclosure>
                 {!viewer.isOwner ? <YourContactInfo key={token} token={token} /> : null}
@@ -822,23 +830,24 @@ export default function Me() {
               <p role="status" className="text-center text-sm text-fg-muted">
                 {t("Loading…")}
               </p>
-            ) : !localOn && !plexOn && !sso ? (
+            ) : !localOn && !plexOn && !ssoProviders.length ? (
               <ContactOwnerHint
                 text={t("No sign-in method is available. Contact the server owner.")}
                 contact={ownerContact}
               />
             ) : (
               <div className="space-y-5">
-                {sso ? (
+                {ssoProviders.map((sso) => (
                   <Button
+                    key={sso.id}
                     type="button"
                     className="w-full"
                     disabled={busy}
-                    onClick={() => void ssoSignIn()}
+                    onClick={() => void ssoSignIn(sso)}
                   >
                     {t("Sign in with {provider}", { provider: sso.name })}
                   </Button>
-                ) : null}
+                ))}
                 {localOn && plexOn ? (
                   <Segmented
                     ariaLabel={t("Sign-in method")}
@@ -911,7 +920,7 @@ export default function Me() {
               {t("Sign out")}
             </Button>
           ) : null}
-          {!inviting && !signedIn && (localOn || plexOn || sso) ? (
+          {!inviting && !signedIn && (localOn || plexOn || ssoProviders.length > 0) ? (
             <ServerOwnerCard contact={ownerContact} />
           ) : null}
         </Card>
