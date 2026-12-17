@@ -1069,14 +1069,35 @@ notes contain the line `<!-- ether-update: critical -->`.
 
 ### Database snapshots before upgrades
 
-When an upgrade brings database migrations, Ether first writes a consistent
-copy of a SQLite database (`ether.db.pre-migrate.bak` in the data directory).
-It stores the matching `config.json` and credential key, as they were before
-the upgrade touched them, in `ether.db.pre-migrate.bak.files/`. The three newest
-sets are kept: older ones become `.pre-migrate.bak.1` and `.2`. Everything is
-readable only by the server account. To roll back by hand, stop Ether, install
-the previous version, and replace `ether.db`, `config.json` and
-`.credentials-key` with a set's copies.
+Ether prepares recovery files before migrating an existing SQLite database.
+They are readable only by the server account. Check the startup log for the
+path saved for this upgrade. A full snapshot left by an earlier upgrade may
+still be present.
+
+If any migration lacks an explicit compatibility declaration, Ether saves
+`ether.db.pre-migrate.bak` and the matching configuration and credential key
+in `ether.db.pre-migrate.bak.files/`. It tries a filesystem clone of the
+checkpointed database first and falls back to a SQLite copy. To restore,
+stop every writer, preserve the current database and its WAL and SHM files
+together elsewhere, and install the previous binary with the saved database,
+`config.json` and `.credentials-key`. Never pair a restored database with a
+later WAL.
+
+If every migration explicitly supports the preceding binary, Ether instead
+records the new objects in `ether.db.pre-migrate.additive/<batch>/rollback.sql`
+and saves the matching companion files in that batch's `files/` directory.
+The preceding binary can use the expanded schema. Removing the additions is
+optional and **discards data in the new tables and columns**. To remove them,
+stop every writer, back up the current state, review the matching script,
+and run `sqlite3 -bail ether.db < path/to/rollback.sql` from the data directory.
+The script checks the migration ledger and removes the objects and their
+ledger entries in a transaction. For a partially applied batch, inspect
+`schema_migrations` and use only the matching committed `undo-*.sql` steps
+in ascending filename order with the same `-bail` option. Stop on any error.
+Restore the matching companion files before starting the previous version.
+
+Ether keeps one full snapshot and retires recovery files after seven days
+once integrity checks pass. Keep separate backups for longer retention.
 
 Do not start binaries from before the multi-app upgrade against a migrated database. Older
 binaries may merely log newer migration versions and continue running; that
