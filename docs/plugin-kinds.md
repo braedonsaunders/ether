@@ -2682,7 +2682,8 @@ the like) also declares `sign_in_redirect`. Ether then shows a "Sign in with
 …" button on the console, viewer portal, Jellyfin Web and Vela sign-in
 screens. Ether keeps the flow, the session, the `?local=1` escape and the
 optional automatic sign-in. The plugin only talks to its provider.
-Redirect sign-in is offered only on HTTPS addresses.
+Redirect sign-in is offered only on HTTPS addresses. The
+[OpenID Connect package](../sdk/examples/oidc/) implements these routes.
 
 - `POST /ether/sign-in/start` takes `{callbackUrl, state}` and returns
   `{redirectUrl, data}`. Send the browser to the provider so that it comes

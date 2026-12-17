@@ -1,0 +1,31 @@
+{
+  "id": "ether.oidc",
+  "name": "OpenID Connect",
+  "version": "1.0.0",
+  "description": "Let people sign in to Ether's browser pages with an OpenID Connect provider.",
+  "types": [],
+  "resources": [],
+  "catalogs": [],
+  "idPrefixes": [],
+  "ether": {
+    "protocol": 1,
+    "kind": "integration",
+    "capabilities": ["sign_in", "sign_in_redirect"],
+    "summary": "$t:summary",
+    "author": {
+      "name": "Ether",
+      "url": "https://github.com/braedonsaunders/ether"
+    },
+    "runtime": { "kind": "hosted", "entry": "src/index.ts" },
+    "permissions": { "network": ["operator"], "secrets": ["clientSecret"] },
+    "settings": { "$ref": "settings.schema.json" },
+    "strings": { "en": "i18n/en.json" },
+    "contributes": {
+      "integration": {
+        "category": "sign-in",
+        "adds": ["$t:adds"],
+        "connect": "fields"
+      }
+    }
+  }
+}
