@@ -445,10 +445,11 @@ func openSQLiteWithOptions(ctx context.Context, path string, opts Options) (*sql
 		}
 	}
 	steps := pendingFor(ctx)
+	snapshotSteps := steps
 	if journalMode == "WAL" && path != ":memory:" {
 		// Deferred indexes change no existing data. A restart while the
 		// idle build is pending must not copy the database all over again.
-		now := steps[:0]
+		now := make([]migration, 0, len(steps))
 		for _, m := range steps {
 			if (m.component == opts.DeferredSQLiteIndex && m.version == 1) ||
 				(m.version > 0 && opts.DeferredSQLiteVersions[m.component] == m.version) {
@@ -457,9 +458,15 @@ func openSQLiteWithOptions(ctx context.Context, path string, opts Options) (*sql
 			now = append(now, m)
 		}
 		steps = now
+		// An additive rollback script checks the exact ledger size. Include
+		// outstanding background indexes in mixed upgrade safety decisions,
+		// but never take another snapshot for those indexes alone.
+		if pending, _, err := pendingMigrations(ctx, db, steps); err == nil && len(pending) == 0 {
+			snapshotSteps = nil
+		}
 	}
-	if path != ":memory:" {
-		ok, err := snapshotBeforeMigrate(ctx, db, path, steps, files, progress)
+	if path != ":memory:" && len(snapshotSteps) != 0 {
+		ok, err := snapshotBeforeMigrate(ctx, db, path, snapshotSteps, files, progress)
 		if err != nil {
 			// Best effort: a full disk or read-only directory must not stop
 			// the server from starting.
