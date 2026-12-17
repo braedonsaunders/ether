@@ -27,6 +27,7 @@ func TestOpenItemByteSourceExcludingSkipsSavedResolution(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(items.Close)
 	r := NewKindResolver(KindResolverDeps{Items: items})
 	t.Cleanup(r.Close)
 

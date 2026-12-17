@@ -7,9 +7,11 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+	"weak"
 
 	"github.com/braedonsaunders/ether/internal/artwork"
 	artworkservice "github.com/braedonsaunders/ether/internal/artwork/service"
@@ -253,6 +255,9 @@ func newTestServer(d testServerDeps) *Server {
 	}
 	d.Deps = testDeps(d.Deps)
 	server := NewServer(d.Deps)
+	if d.HomeCache != nil {
+		testHomeCaches.Store(weak.Make(server), d.HomeCache)
+	}
 	if client := d.Host.MetadataHTTP; client != nil {
 		server.setImages(newFixtureArtworkCache(128<<20, client))
 	}
@@ -341,6 +346,10 @@ func (s *Server) testRuntime() *testRuntime {
 	return rt
 }
 
+// testHomeCaches keeps each fixture's home-cache hooks (revision, counters
+// and NoProviderWait) across setters that rebind the experience service.
+var testHomeCaches sync.Map // weak.Pointer[Server] -> *testHomeCache
+
 func (s *Server) currentTestDeps() testServerDeps {
 	if s == nil {
 		return testServerDeps{}
@@ -352,8 +361,13 @@ func (s *Server) currentTestDeps() testServerDeps {
 	if m, sh := s.exp().LibraryTitles(); m != "" || sh != "" {
 		libTitles = func() (string, string) { return m, sh }
 	}
+	var homeCache *testHomeCache
+	if v, ok := testHomeCaches.Load(weak.Make(s)); ok {
+		homeCache = v.(*testHomeCache)
+	}
 	return testServerDeps{
 		Deps:                deps,
+		HomeCache:           homeCache,
 		Catalog:             s.catalog(),
 		Collections:         s.collections(),
 		State:               s.state(),

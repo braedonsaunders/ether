@@ -202,7 +202,7 @@ func (s *Store) attachShared(ctx context.Context, b SharedBackend, o SharedOptio
 		// Settle the stored document itself, preserving newer fields.
 		for _, upgrade := range []func(map[string]any) bool{
 			upgradeClientIdentity, upgradeFrontendPublishedAddresses,
-			migrateExtrasDefaultOn, migrateMediaDelivery, resetPreStandardQuality,
+			migrateExtrasDefaultOn, migrateMediaDelivery, migrateUsenetMetered, resetPreStandardQuality,
 		} {
 			if upgrade(stored) {
 				dropped = true

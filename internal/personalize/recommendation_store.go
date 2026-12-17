@@ -442,7 +442,7 @@ func (s *sqlStore) countRecommendationStart(ctx context.Context, tx *sql.Tx, at 
 }
 
 func (s *sqlStore) insertDeliveredPlay(ctx context.Context, play deliveredPlay) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := store.WorkDB(ctx, s.db).BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}

@@ -290,13 +290,29 @@ func (p *torBox) classify(status int, env tbEnvelope) error {
 }
 
 func (p *torBox) CheckCached(ctx context.Context, hashes []string) (map[string]bool, error) {
-	out := make(map[string]bool, len(hashes))
+	verdicts, err := p.cacheVerdicts(ctx, hashes, false)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]bool, len(verdicts))
+	for hash, verdict := range verdicts {
+		out[hash] = verdict.State == CacheCached
+	}
+	return out, nil
+}
+
+func (p *torBox) checkCachedFiles(ctx context.Context, hashes []string) (map[string]CacheVerdict, error) {
+	return p.cacheVerdicts(ctx, hashes, true)
+}
+
+func (p *torBox) cacheVerdicts(ctx context.Context, hashes []string, listFiles bool) (map[string]CacheVerdict, error) {
+	out := make(map[string]CacheVerdict, len(hashes))
 	// TorBox documents approximately 100 hashes per GET (URL-size bound).
 	// V1 hashes are fixed 40-byte strings: this stays below a 4.2 KiB URL
 	// and avoids serial availability round trips for ordinary search sets.
 	for start := 0; start < len(hashes); start += 100 {
 		batch := hashes[start:min(start+100, len(hashes))]
-		q := url.Values{"hash": {strings.Join(batch, ",")}, "format": {"object"}, "list_files": {"false"}}
+		q := url.Values{"hash": {strings.Join(batch, ",")}, "format": {"object"}, "list_files": {strconv.FormatBool(listFiles)}}
 		data, err := p.do(ctx, apiRequest{method: http.MethodGet, path: "/torrents/checkcached", query: q})
 		if err != nil {
 			return nil, err
@@ -314,9 +330,21 @@ func (p *torBox) CheckCached(ctx context.Context, hashes []string) (map[string]b
 			value := bytes.TrimSpace(values[h])
 			switch {
 			case len(value) == 0, bytes.Equal(value, []byte("false")):
-				out[h] = false
+				out[h] = CacheVerdict{State: CacheNotCached, TTL: -1}
 			case value[0] == '{', bytes.Equal(value, []byte("true")):
-				out[h] = true
+				verdict := CacheVerdict{State: CacheCached, TTL: -1}
+				if listFiles && value[0] == '{' {
+					var item struct {
+						Files []tbFile `json:"files"`
+					}
+					if json.Unmarshal(value, &item) == nil && item.Files != nil {
+						verdict.Files = make([]File, 0, len(item.Files))
+						for _, file := range item.Files {
+							verdict.Files = append(verdict.Files, File{Path: file.Name, Size: file.Size, MIMEType: file.MIMEType})
+						}
+					}
+				}
+				out[h] = verdict
 			}
 		}
 	}

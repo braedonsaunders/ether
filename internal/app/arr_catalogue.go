@@ -253,7 +253,8 @@ func arrMappingConflict(db *sql.DB, preserveEpisodePaths bool) string {
 		}
 		data = "CASE WHEN arr_titles.arr_url=excluded.arr_url AND arr_titles.key=excluded.key AND " + saved + " IS NOT NULL THEN " + merged + " ELSE excluded.data END"
 	}
-	return " ON CONFLICT(source_id,arr_id) DO UPDATE SET key=excluded.key,arr_url=excluded.arr_url,data=" + data
+	return " ON CONFLICT(source_id,arr_id) DO UPDATE SET key=excluded.key,arr_url=excluded.arr_url,data=" + data +
+		" WHERE arr_titles.key<>excluded.key OR arr_titles.arr_url<>excluded.arr_url OR arr_titles.data<>(" + data + ")"
 }
 
 func insertArrBatch(ctx context.Context, tx *sql.Tx, prefix, suffix string, rows [][]any) error {

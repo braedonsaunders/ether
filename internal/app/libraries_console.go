@@ -1180,6 +1180,13 @@ func (c *librariesConsole) handler() http.Handler {
 			libError(w, libErrStatus(err), "Could not delete the library")
 			return
 		}
+		c.app.localRunnerMu.Lock()
+		runner := c.app.localFilesRunner
+		c.app.localRunnerMu.Unlock()
+		if runner != nil {
+			runner.StopLibrary(lib.ID)
+		}
+
 		if lib.ArrBacked() {
 			c.app.catalog.QueueLibraryMembershipRefresh(lib.Sources[0])
 		}

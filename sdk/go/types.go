@@ -1181,9 +1181,15 @@ type SourceSearchRequest struct {
 type SourceSearchResponse = StreamResponse
 
 // SourceNZBRequest names an NZB a category search supplied by route ID
-// (GET /ether/nzb/{id}). Answer with the XML document as text.
+// (GET /ether/nzb/{id}). Use SourceNZB for XML or SourceNZBURL for a download.
 type SourceNZBRequest struct {
 	ID string `json:"id"`
+}
+
+// SourceNZBDownload asks Ether to download and keep an NZB up to 50 MiB.
+type SourceNZBDownload struct {
+	URL      string `json:"url"`                // HTTP(S) URL on a host listed in permissions.network.
+	Password string `json:"password,omitempty"` // Archive password, overriding the search result's password when set.
 }
 
 // ReleaseFilesRequest is passed to a ReleaseFiles route handler

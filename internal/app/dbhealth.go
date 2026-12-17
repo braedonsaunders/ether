@@ -140,30 +140,6 @@ func (a *App) checkDatabase(ctx context.Context) (any, error) {
 	return a.databaseHealth(), nil
 }
 
-// A standalone PostgreSQL server has no heartbeat. Probe connectivity so
-// held progress writes can resume even when the server is otherwise idle.
-func (a *App) monitorStandalonePostgres(ctx context.Context) {
-	tick := time.NewTicker(5 * time.Second)
-	defer tick.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-tick.C:
-			check, cancel := context.WithTimeout(ctx, 2*time.Second)
-			err := a.db.PingContext(check)
-			cancel()
-			if ctx.Err() == nil {
-				if err == nil {
-					a.dbAvail.OK()
-				} else {
-					a.dbAvail.Fail(err)
-				}
-			}
-		}
-	}
-}
-
 // A separate heartbeat keeps outage handling independent of pool saturation
 // and of cluster leadership. The SQL pools reconnect on normal use.
 func (a *App) startDatabaseMonitor(ctx context.Context, rawURL string) error {
@@ -171,6 +147,8 @@ func (a *App) startDatabaseMonitor(ctx context.Context, rawURL string) error {
 	if err != nil {
 		return err
 	}
+	availability := store.NewProbedAvailability()
+	a.dbAvail = availability
 	outage := startup.NewDatabaseOutage()
 	a.dbOutage = outage
 	front := a.opts.front
@@ -191,6 +169,8 @@ func (a *App) startDatabaseMonitor(ctx context.Context, rawURL string) error {
 		defer db.Close()
 		tick := time.NewTicker(time.Second)
 		defer tick.Stop()
+		const failuresBeforeOutage = 3
+		failures := 0
 		for monitorCtx.Err() == nil {
 			check, cancel := context.WithTimeout(monitorCtx, time.Second)
 			err := db.PingContext(check)
@@ -198,7 +178,17 @@ func (a *App) startDatabaseMonitor(ctx context.Context, rawURL string) error {
 			if monitorCtx.Err() != nil {
 				return
 			}
-			outage.SetReachable(err == nil)
+			if err == nil {
+				failures = 0
+				outage.SetReachable(true)
+				availability.OK()
+			} else {
+				failures++
+				if failures >= failuresBeforeOutage {
+					outage.SetReachable(false)
+					availability.Fail(err)
+				}
+			}
 			select {
 			case <-monitorCtx.Done():
 				return

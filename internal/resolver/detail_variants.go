@@ -28,12 +28,13 @@ type detailVariantSnapshot struct {
 }
 
 type detailVariantTitleKey struct {
-	Key       core.RatingKey
-	ShowKey   core.RatingKey
-	Runtime   time.Duration
-	Language  string
-	Countries []string
-	Search    core.SearchRequest
+	MoviePublishCutoff time.Time
+	Key                core.RatingKey
+	ShowKey            core.RatingKey
+	Runtime            time.Duration
+	Language           string
+	Countries          []string
+	Search             core.SearchRequest
 }
 
 type detailVariantUserKey struct {
@@ -65,12 +66,13 @@ func (s *Service) detailVariantKey(req core.ResolveRequest, limit int, slots boo
 	ck := detailVariantCacheKey{
 		ClientDeliveryBudgetKbps: req.ClientDeliveryBudgetKbps,
 		Title: detailVariantTitleKey{
-			Key:       req.Title.Key,
-			ShowKey:   req.Title.ShowKey,
-			Runtime:   req.Title.Runtime,
-			Language:  req.Title.Language,
-			Countries: req.Title.Countries,
-			Search:    s.titleSearchRequest(req.Title),
+			MoviePublishCutoff: moviePublishCutoff(req.Title),
+			Key:                req.Title.Key,
+			ShowKey:            req.Title.ShowKey,
+			Runtime:            req.Title.Runtime,
+			Language:           req.Title.Language,
+			Countries:          req.Title.Countries,
+			Search:             s.titleSearchRequest(req.Title),
 		},
 		Client:                  req.Client,
 		PlayedRelease:           req.PlayedRelease,

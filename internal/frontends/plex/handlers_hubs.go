@@ -242,10 +242,12 @@ func (s *Server) renderHubWithVisibility(ctx context.Context, pr *Request, hs hu
 // hubRender holds the selected page and its wire projection. Keeping these
 // separate lets a screen load the facts for its pages before painting them.
 type hubRender struct {
-	titles []frontend.Title
-	total  int
-	paint  func(context.Context) model.Hub
-	admit  func(context.Context) hubAdmission
+	titles           []frontend.Title
+	total            int
+	paint            func(context.Context) model.Hub
+	admit            func(context.Context) hubAdmission
+	attributeSection bool
+	sharedOrder      bool
 }
 
 type hubAdmission struct {
@@ -451,7 +453,8 @@ func (s *Server) prepareHub(ctx context.Context, pr *Request, hs hubSpec, hc hub
 			}}
 		}
 	}
-	return hubRender{titles: page, total: total, admit: admit, paint: func(ctx context.Context) model.Hub {
+	opts.sharedOrder = !local
+	paint := func(ctx context.Context) model.Hub {
 		if local {
 			ctx = frontend.WithLibraryVisibilityScope(ctx, localScope)
 		}
@@ -523,7 +526,9 @@ func (s *Server) prepareHub(ctx context.Context, pr *Request, hs hubSpec, hc hub
 			}
 		}
 		return mh
-	}}
+	}
+	return hubRender{titles: page, total: total, admit: admit, paint: paint,
+		attributeSection: renderSec == nil || renderSec.ID == 0, sharedOrder: opts.sharedOrder}
 }
 
 // stampIncluded sets includedAt (when an item joined Continue Watching) to
@@ -539,13 +544,15 @@ func stampIncluded(md []model.Metadata) {
 type hubTitlePageKey struct{}
 
 type hubTitlePage struct {
-	guids    map[frontend.RatingKey]string
-	plexMeta plexMetaBatch
-	state    map[frontend.RatingKey]frontend.WatchStatus
-	slots    *slotMediaPage
-	resumes  map[frontend.RatingKey]bool
-	overlays bool
-	leaves   *hubLeafCounts
+	guids           map[frontend.RatingKey]string
+	plexMeta        plexMetaBatch
+	state           map[frontend.RatingKey]frontend.WatchStatus
+	slots           *slotMediaPage
+	resumes         map[frontend.RatingKey]bool
+	overlays        bool
+	leaves          *hubLeafCounts
+	projectedLeaves map[frontend.RatingKey]frontend.AiredEpisodeTally
+	episodeOrder    *episodeOrderView
 }
 
 func (s *Server) withHubVersionPage(ctx context.Context, pr *Request, titles []frontend.Title) context.Context {
@@ -558,6 +565,18 @@ func (s *Server) withHubVersionPage(ctx context.Context, pr *Request, titles []f
 // paintHubPages batches only the selected pages. Shelf membership and
 // continuation receipts have already been cut using their own row policy.
 func (s *Server) paintHubPages(ctx context.Context, pr *Request, pages []hubRender) []model.Hub {
+	ctx, batch := s.prepareHubPages(ctx, pr, pages)
+	out := make([]model.Hub, 0, len(pages))
+	for _, page := range pages {
+		out = append(out, page.paint(ctx))
+	}
+	s.finishSlotPage(ctx, pr, batch.slots)
+	return out
+}
+
+// prepareHubPages loads read-only rendering facts for all the cards together.
+// Home can still give each painter its own deadline and variant error state.
+func (s *Server) prepareHubPages(ctx context.Context, pr *Request, pages []hubRender) (context.Context, hubTitlePage) {
 	if !reqmemo.Active(ctx) {
 		ctx = reqmemo.With(ctx)
 	}
@@ -572,14 +591,26 @@ func (s *Server) paintHubPages(ctx context.Context, pr *Request, pages []hubRend
 	// Resolve admission before loading wire facts, so hidden cards spend no
 	// playback, artwork, or watch-state work.
 	s.admitHubPages(ctx, pr, pages)
-	var all []frontend.Title
+	var all, attribution, ordered []frontend.Title
 	for _, page := range pages {
 		all = append(all, page.titles...)
+		if page.attributeSection {
+			attribution = append(attribution, page.titles...)
+		}
+		if page.sharedOrder {
+			ordered = append(ordered, page.titles...)
+		}
 	}
 	batch := hubTitlePage{slots: &slotMediaPage{}}
 	if len(all) > 0 {
 		ctx = s.withSeriesRows(ctx, pr.User, all)
+		s.sectionsForTitles(ctx, attribution)
+		if len(ordered) > 0 {
+			order := s.episodeOrderList(withStoredPolicy(ctx), pr, ordered, false)
+			batch.episodeOrder = &order
+		}
 		batch.leaves = s.prefetchHubLeafCounts(ctx, pr, all)
+		batch.projectedLeaves = s.projectedLeafCounts(ctx, pr, all)
 		ctx = s.withHubVersionPage(ctx, pr, all)
 		ctx = s.host.WithReleaseSummaryPage(ctx, all, s.now())
 		s.preloadUltraBlur(ctx, all)
@@ -625,12 +656,7 @@ func (s *Server) paintHubPages(ctx context.Context, pr *Request, pages []hubRend
 		// the rendered cards together, including any that request streams.
 		ctx = s.preloadPageStreams(ctx, pr, all, renderOpts{media: true, detailEpisodes: true})
 	}
-	out := make([]model.Hub, 0, len(pages))
-	for _, page := range pages {
-		out = append(out, page.paint(ctx))
-	}
-	s.finishSlotPage(ctx, pr, batch.slots)
-	return out
+	return ctx, batch
 }
 
 // admitHubPages shares live availability across pages whose painter uses
@@ -1038,31 +1064,40 @@ func (s *Server) buildHomeHubs(r *http.Request, promotedOnly bool) homeBuild {
 		discovery = append(discovery, spec.Hub)
 	}
 
-	pages := make([]hubRender, 0, len(progress)+len(hubs)+len(discovery))
-	ids := make([]string, 0, len(hubs)+len(discovery))
+	var candidates []frontend.Title
+	specs := make([]hubSpec, 0, len(hubs)+len(discovery))
+	filterPromoted := promotedOnly && !composed
+	for _, hub := range hubs {
+		if hub.ID != "home.ondeck" && frontend.HomePurpose(hub) != "continue" && (!filterPromoted || hub.Promoted) {
+			specs = append(specs, hubSpec{Hub: hub})
+			candidates = append(candidates, hub.Items...)
+		}
+	}
+	for _, hub := range discovery {
+		specs = append(specs, hubSpec{Hub: hub})
+		candidates = append(candidates, hub.Items...)
+	}
+	for _, spec := range progress {
+		if !spec.membershipChecked {
+			candidates = append(candidates, spec.Items...)
+		}
+	}
+	ctx = s.preloadHomeRowFacts(ctx, pr, candidates)
+	pages := make([]hubRender, 0, len(progress)+len(specs))
+	ids := make([]string, 0, len(specs))
 	vis := s.visibilityCtx(ctx)
 	for _, spec := range progress {
 		pages = append(pages, s.prepareHomeHub(ctx, pr, spec, hubCtx{}, vis))
 	}
-	add := func(hub frontend.Hub) {
-		// Retain the full collection membership for continuation, but
-		// hydrate and paint only the cards Home can show. The Designer
-		// can still use its larger candidate window for suggestion slots.
+	for _, spec := range specs {
+		// Retain collection membership for continuation and render the
+		// candidate window that Home or the Designer needs.
 		window := hubCtx{}
-		if hub.Key != 0 {
+		if spec.Key != 0 {
 			window.visible = candidateCount
 		}
-		pages = append(pages, s.prepareHomeHub(ctx, pr, hubSpec{Hub: hub}, window, vis))
-		ids = append(ids, hub.ID)
-	}
-	filterPromoted := promotedOnly && !composed
-	for _, hub := range hubs {
-		if hub.ID != "home.ondeck" && frontend.HomePurpose(hub) != "continue" && (!filterPromoted || hub.Promoted) {
-			add(hub)
-		}
-	}
-	for _, hub := range discovery {
-		add(hub)
+		pages = append(pages, s.prepareHomeHub(ctx, pr, spec, window, vis))
+		ids = append(ids, spec.ID)
 	}
 	perftrace.CataloguePhase(ctx, "home_render")
 	paintedRows := s.paintHomePages(ctx, pr, pages)
@@ -1507,7 +1542,7 @@ func (s *Server) handleContinueWatchingItems(w http.ResponseWriter, r *http.Requ
 	// Keep the existing bounded 200-item resume window, then page it.
 	var ids []int
 	if v != cwSection {
-		ids = s.allowedSectionIDs(pr.User, parseSectionList(raw))
+		ids = s.allowedSectionIDs(r.Context(), pr.User, parseSectionList(raw))
 		if len(ids) == 1 {
 			if candidate, ok := s.sectionByIDCtx(ctx, ids[0]); ok && isKindSection(candidate) && isVideoSection(candidate) {
 				sec = candidate
@@ -1616,7 +1651,7 @@ func (s *Server) handleHubItems(w http.ResponseWriter, r *http.Request) {
 	rawDir := strings.TrimSpace(q.Get("contentDirectoryID"))
 	sections := parseSectionList(rawDir)
 	if rawDir != "" {
-		sections = s.allowedSectionIDs(pr.User, sections)
+		sections = s.allowedSectionIDs(r.Context(), pr.User, sections)
 	}
 	var ranked bool
 	var total int

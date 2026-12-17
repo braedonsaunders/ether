@@ -76,7 +76,7 @@ export default hello;
 - `meta` (`GET /meta/{type}/{id}.json`)
 - `stream` (`GET /stream/{type}/{id}[/{extra}].json`) and `openStream` (`GET /ether/open/{streamId}[?file=&fileIndex=]`, also `POST /ether/stream/open`)
 - `sourceSearch` (`GET /ether/search`, for a `contributes.source.search` declaration) and `releaseFiles` (`GET /ether/files/{id}`)
-- `sourceNZB` (`GET /ether/nzb/{id}`) returns XML text for a category search answer with `ether.nzb`. A search can also return `ether.nzbXml` or a permanent `ether.nzbRef`, plus an optional `ether.password`. See [the category search example](../../docs/plugin-kinds.md#supply-an-nzb-from-a-category-search).
+- `sourceNZB` (`GET /ether/nzb/{id}`) returns XML text or a `{ url, password? }` object for a category search answer with `ether.nzb`. A search can also return `ether.nzbXml` or a permanent `ether.nzbRef`, plus an optional `ether.password`. See [the category search example](../../docs/plugin-kinds.md#supply-an-nzb-from-a-category-search).
 - `subtitles` (`GET /subtitles/{type}/{id}[/{extra}].json`, requires `X-Ether-Pick` header)
 - `markers` (`GET /ether/markers/{type}/{id}.json`)
 - `debridCacheHints` (`POST /ether/debrid/hints`, capability `debrid_cache_hints` on Play or `debrid_cache_hints_search` at search time: which listed torrents a debrid service holds; see `docs/plugin-debrid.md`)

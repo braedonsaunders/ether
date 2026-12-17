@@ -31,6 +31,18 @@ var probeAttempts = []probeAttempt{
 	{probesize: 50 << 20, analyzeDuration: 10 * time.Second, timeout: 60 * time.Second},
 }
 
+type remoteMatroskaProbeKey struct{}
+
+type remoteMatroskaProbe struct {
+	dolbyVision bool
+}
+
+// WithRemoteMatroskaProbe tries a smaller first pass for remote Matroska
+// playback. The ordinary probe still runs if the first pass lacks facts.
+func WithRemoteMatroskaProbe(ctx context.Context, dolbyVision bool) context.Context {
+	return context.WithValue(ctx, remoteMatroskaProbeKey{}, remoteMatroskaProbe{dolbyVision: dolbyVision})
+}
+
 // isNetworkURL reports whether ffmpeg's HTTP protocol options apply.
 func isNetworkURL(u string) bool {
 	return strings.HasPrefix(u, "http://") || strings.HasPrefix(u, "https://")
@@ -69,6 +81,18 @@ func probeMode(ctx context.Context, r Runner, ffprobe, input string, live bool) 
 	var best *core.MediaInfo
 	var lastErr error
 	attempts := probeAttempts
+	remote, fast := ctx.Value(remoteMatroskaProbeKey{}).(remoteMatroskaProbe)
+	fast = fast && !live && isNetworkURL(input)
+	if fast {
+		quick := probeAttempt{probesize: 512 << 10, analyzeDuration: 250 * time.Millisecond, timeout: 1250 * time.Millisecond}
+		info, err := probeOnceMode(ctx, r, ffprobe, input, quick, false)
+		if err == nil && remote.complete(info) {
+			return info, nil
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+	}
 	if live {
 		// Endless feeds cannot afford the file probe’s 10-second fallback.
 		attempts = []probeAttempt{
@@ -109,6 +133,16 @@ func probeMode(ctx context.Context, r Runner, ffprobe, input string, live bool) 
 		return best, nil
 	}
 	return nil, lastErr
+}
+
+func (p remoteMatroskaProbe) complete(info *core.MediaInfo) bool {
+	if (info.Container != "mkv" && info.Container != "webm") || info.DurationEstimated || !probeCompleteMode(info, false) {
+		return false
+	}
+	video := info.Video()
+	return video != nil && video.FrameRate > 0 && video.PixelFormat != "" &&
+		(!video.DolbyVision || core.EffectiveDolbyVisionProfile(video) > 0) &&
+		(!p.dolbyVision || video.DolbyVision)
 }
 
 func probeOnceMode(ctx context.Context, r Runner, ffprobe, input string, a probeAttempt, live bool) (*core.MediaInfo, error) {

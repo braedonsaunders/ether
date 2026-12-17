@@ -153,7 +153,7 @@ func (a *App) maintainDatabase(ctx context.Context) error {
 	}
 	defer a.integrityChecking.Store(false)
 	a.maybeAutoCompact(ctx)
-	err := store.Maintain(ctx, a.db)
+	err := store.Maintain(ctx, store.BackgroundDB(a.db))
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}

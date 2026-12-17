@@ -45,23 +45,37 @@ func lockHash(key string) int64 {
 // session. Waiting honours ctx. On SQLite it returns nil, nil: there is
 // one node, so callers keep their in-process lock.
 func SessionLock(ctx context.Context, db *sql.DB, key string) (unlock func(), err error) {
-	unlock, _, err = sessionLock(ctx, db, key, false, false)
-	return unlock, err
+	for {
+		unlock, acquired, err := sessionLock(ctx, db, key, false)
+		if acquired || err != nil {
+			return unlock, err
+		}
+		timer := time.NewTimer(100 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
+	}
 }
 
 // TrySessionLock acquires a session lock without waiting for its current holder.
 func TrySessionLock(ctx context.Context, db *sql.DB, key string) (unlock func(), acquired bool, err error) {
-	return sessionLock(ctx, db, key, true, false)
+	return sessionLock(ctx, db, key, false)
 }
 
 // TrySharedSessionLock acquires a lock compatible with other shared holders.
 func TrySharedSessionLock(ctx context.Context, db *sql.DB, key string) (func(), bool, error) {
-	return sessionLock(ctx, db, key, true, true)
+	return sessionLock(ctx, db, key, true)
 }
 
-func sessionLock(ctx context.Context, db *sql.DB, key string, try, shared bool) (unlock func(), acquired bool, err error) {
+func sessionLock(ctx context.Context, db *sql.DB, key string, shared bool) (unlock func(), acquired bool, err error) {
 	if db == nil || DialectOf(db) != Postgres {
 		return nil, true, nil
+	}
+	if pools, ok := postgresWorkers.Load(db); ok {
+		db = pools.(postgresWorkPools).locks
 	}
 	conn, err := db.Conn(ctx)
 	if err != nil {
@@ -71,10 +85,8 @@ func sessionLock(ctx context.Context, db *sql.DB, key string, try, shared bool) 
 	acquired = true
 	if shared {
 		err = conn.QueryRowContext(ctx, `SELECT pg_try_advisory_lock_shared(CAST(? AS BIGINT))`, id).Scan(&acquired)
-	} else if try {
-		err = conn.QueryRowContext(ctx, `SELECT pg_try_advisory_lock(CAST(? AS BIGINT))`, id).Scan(&acquired)
 	} else {
-		_, err = conn.ExecContext(ctx, `SELECT pg_advisory_lock(CAST(? AS BIGINT))`, id)
+		err = conn.QueryRowContext(ctx, `SELECT pg_try_advisory_lock(CAST(? AS BIGINT))`, id).Scan(&acquired)
 	}
 	if err != nil || !acquired {
 		if err != nil {

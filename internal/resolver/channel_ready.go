@@ -79,10 +79,11 @@ func (s *Service) readyChannelFromMode(ctx context.Context, req core.ResolveRequ
 	explicitPrefer := req.Prefer != "" && !core.IsAutoVersionSelector(req.Prefer)
 	profile := SelectProfileForTitle(s.qualityCfg(), req.Client, req.User, req.Title, s.membershipFor(ctx, req.Title))
 
+	publishCutoff := moviePublishCutoff(req.Title)
 	eligible := func(r core.Release, requireVerified bool) bool {
 		if explicitPrefer && r.ID != req.Prefer || exclude[r.ID] || excludedByRelease(req.ExcludeReleases, r) ||
 			r.Size <= 0 || r.Info.FullSeason || s.isBadRelease(r) || s.recentlyFailedRelease(r) ||
-			!s.ChannelSourceAllowed(r, req.Client, req.Title) {
+			!s.ChannelSourceAllowed(r, req.Client, req.Title) || moviePublishRejection(r, publishCutoff) != "" {
 			return false
 		}
 		if requireVerified {

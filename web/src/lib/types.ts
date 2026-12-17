@@ -16,6 +16,7 @@ export interface UsenetProvider {
   connections: number;
   priority: number;
   backfill: boolean;
+  metered?: boolean;
   enabled: boolean;
   /** Article store shared with other accounts; "" or absent = its own. */
   backbone?: string;

@@ -64,6 +64,20 @@ func (s *Service) requestGateSeed(input discoverySnapshot) bool {
 	return true
 }
 
+// GateSeedsRunning reports how many gate policies are being seeded now.
+// Their completion publishes a new visibility generation.
+func (s *Service) GateSeedsRunning() int {
+	s.visibilityMu.Lock()
+	defer s.visibilityMu.Unlock()
+	n := 0
+	for _, state := range s.gateSeeds {
+		if state.running {
+			n++
+		}
+	}
+	return n
+}
+
 func (s *Service) seedGatePolicy(ctx context.Context, input discoverySnapshot) (bool, error) {
 	policy := input.gatePolicy
 	unlock, err := store.SessionLock(ctx, s.db, "availability-gate-seed:"+policy)

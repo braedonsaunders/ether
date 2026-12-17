@@ -42,6 +42,7 @@ type renderOpts struct {
 	// canonical Plex GUID in the same response.
 	searchIdentity bool
 	localAdded     map[frontend.RatingKey]int64
+	sharedOrder    bool
 	// state holds the user's watch status for the rendered keys.
 	state        map[frontend.RatingKey]frontend.WatchStatus
 	spokenCounts map[frontend.RatingKey]spokenLeafCounts
@@ -733,7 +734,7 @@ func (s *Server) metadataInto(ctx context.Context, pr *Request, t *frontend.Titl
 			// intent, never per row in a list, hub, On Deck, or batch lookup.
 			withVariants = false
 		}
-		finish := func(media []model.Media) {
+		finish := func(ctx context.Context, media []model.Media) {
 			m.Media = media
 			if m.Type == "track" && t.Key.IsPluginKey() {
 				if hint, ok := s.exp().(frontend.TitleLyricsHint); ok {
@@ -763,15 +764,16 @@ func (s *Server) metadataInto(ctx context.Context, pr *Request, t *frontend.Titl
 			deferSlots = func(refs []frontend.VariantRef, render slotMediaRender) {
 				deferred = true
 				o.slotPage.refs = append(o.slotPage.refs, refs...)
-				o.slotPage.finish = append(o.slotPage.finish, func(ids map[frontend.VariantRef]int64) {
-					finish(render(ids))
+				o.slotPage.finish = append(o.slotPage.finish, func(work context.Context, ids map[frontend.VariantRef]int64) {
+					finishCtx := withPageReadValues(work, ctx)
+					finish(finishCtx, render(finishCtx, ids))
 				})
 			}
 		}
 		var media []model.Media
 		media, editionTitle, info = s.mediaForWithInfo(ctx, pr, t, sec.Title, detail, withVariants, o.session, o.batchDetail, o.searchIdentity, deferSlots, &selectedChapterMedia)
 		if !deferred {
-			finish(media)
+			finish(ctx, media)
 		}
 	}
 	s.decorateDiscoveryMetadata(ctx, pr, t, show, m, o.detail && !o.playbackResponse)
@@ -1198,7 +1200,7 @@ func (s *Server) mediaForWithInfo(ctx context.Context, pr *Request, t *frontend.
 				versions = versions[:1]
 			}
 			refs := s.variantRefs(t, versions)
-			render := func(ids map[frontend.VariantRef]int64) []model.Media {
+			render := func(ctx context.Context, ids map[frontend.VariantRef]int64) []model.Media {
 				return s.slotMedia(ctx, pr, t, library, versions, ids, info, ps, resumed, stamp, withStreams, batchDetail, searchSummary, selectedChapterMedia)
 			}
 			if deferSlots != nil && len(refs) != 0 {
@@ -1209,7 +1211,7 @@ func (s *Server) mediaForWithInfo(ctx context.Context, pr *Request, t *frontend.
 			if err != nil {
 				return nil, "", info
 			}
-			return render(ids), versions[0].Edition, info
+			return render(ctx, ids), versions[0].Edition, info
 		}
 	}
 	// For a kind item, VersionSlots is the complete version menu. When it
@@ -2381,7 +2383,11 @@ func (s *Server) renderTitles(ctx context.Context, pr *Request, ts []frontend.Ti
 	var missingSearchGUIDs []frontend.RatingKey
 	var order episodeOrderView
 	if !o.storedOnly {
-		order = s.episodeOrderList(ctx, pr, ts, o.detail && !o.batchDetail)
+		if o.sharedOrder && batch.episodeOrder != nil {
+			order = *batch.episodeOrder
+		} else {
+			order = s.episodeOrderList(ctx, pr, ts, o.detail && !o.batchDetail)
+		}
 	}
 	if batched {
 		o.slotPage = batch.slots
@@ -2552,11 +2558,9 @@ func (s *Server) applyListLeafCountsOpts(ctx context.Context, pr *Request, items
 		if t.Type != frontend.TypeShow && t.Type != frontend.TypeSeason {
 			continue
 		}
-		if t.Key.Allocated() || !viewerEpisodeOrder(&t) {
-			if !s.isExpKindKey(t.Key) {
-				projected = append(projected, t)
-			}
-		} else {
+		if s.projectedLeafCountTitle(t) {
+			projected = append(projected, t)
+		} else if !t.Key.Allocated() && viewerEpisodeOrder(&t) {
 			canonical = append(canonical, t)
 		}
 	}
@@ -2726,19 +2730,30 @@ func (s *Server) listWatchedEpisodes(ctx context.Context, pr *Request, ts []fron
 	return watchedByShow
 }
 
-// applyProjectedListLeafCounts uses stored counts for the page's alternate
-// orders. It does not load the shows' layouts or visit metadata providers.
-func (s *Server) applyProjectedListLeafCounts(ctx context.Context, pr *Request, items []model.Metadata, titles []frontend.Title) {
+func (s *Server) projectedLeafCountTitle(t frontend.Title) bool {
+	return (t.Type == frontend.TypeShow || t.Type == frontend.TypeSeason) &&
+		(t.Key.Allocated() || !viewerEpisodeOrder(&t)) && !s.isExpKindKey(t.Key)
+}
+
+// projectedLeafCounts uses stored counts for the page's alternate orders.
+// It does not load shows' layouts or visit metadata providers.
+func (s *Server) projectedLeafCounts(ctx context.Context, pr *Request, titles []frontend.Title) map[frontend.RatingKey]frontend.AiredEpisodeTally {
 	catalogue, ok := s.catalog().(frontend.AiredEpisodeTallyReader)
-	if !ok || len(titles) == 0 {
-		return
+	if !ok || pr.User == nil || s.state() == nil || len(titles) == 0 {
+		return nil
 	}
 	seen := make(map[frontend.RatingKey]bool, len(titles))
 	var shows []frontend.RatingKey
 	for _, t := range titles {
+		if !s.projectedLeafCountTitle(t) {
+			continue
+		}
 		if show := titleShow(&t); show != 0 && !seen[show] {
 			shows, seen[show] = append(shows, show), true
 		}
+	}
+	if len(shows) == 0 {
+		return nil
 	}
 	var pending []frontend.RatingKey
 	if reader, ok := s.state().(frontend.PendingWatchKeys); ok {
@@ -2746,7 +2761,7 @@ func (s *Server) applyProjectedListLeafCounts(ctx context.Context, pr *Request, 
 	}
 	tallies, err := catalogue.AiredEpisodeTallies(ctx, pr.User.ID, shows, s.now(), pending)
 	if err != nil {
-		return
+		return nil
 	}
 	var judged []frontend.RatingKey
 	for _, tally := range tallies {
@@ -2771,6 +2786,18 @@ func (s *Server) applyProjectedListLeafCounts(ctx context.Context, pr *Request, 
 				}
 			}
 		}
+	}
+	return tallies
+}
+
+func (s *Server) applyProjectedListLeafCounts(ctx context.Context, pr *Request, items []model.Metadata, titles []frontend.Title) {
+	if len(titles) == 0 {
+		return
+	}
+	page, _ := ctx.Value(hubTitlePageKey{}).(hubTitlePage)
+	tallies := page.projectedLeaves
+	if tallies == nil {
+		tallies = s.projectedLeafCounts(ctx, pr, titles)
 	}
 	byKey := make(map[string]*model.Metadata, len(items))
 	for i := range items {

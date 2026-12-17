@@ -33,6 +33,7 @@ type shelfPersistence struct {
 	interrupted map[string]shelfWrite
 	active      map[string]bool
 	wake        chan struct{}
+	idle        chan struct{} // closed after the last pending batch finishes, if observed
 	commits     atomic.Uint64
 	rows        atomic.Uint64
 	dropped     atomic.Uint64
@@ -130,6 +131,10 @@ func (s *Server) writeShelves() {
 		}
 		for key := range batch {
 			delete(w.active, key)
+		}
+		if len(w.pending) == 0 && w.idle != nil {
+			close(w.idle)
+			w.idle = nil
 		}
 		w.mu.Unlock()
 	}

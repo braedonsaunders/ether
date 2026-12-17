@@ -313,9 +313,22 @@ type indexedIdentityState interface {
 	FileByIndexPath(rootID, rel string) (Entry, bool, error)
 }
 
-func (run *scanRun) indexedFileMove(state indexedIdentityState, entry Entry) (Change, bool, error) {
-	if entry.Unreadable || entry.IndexRevision == "" || entry.IndexKey != "" && run.indexedKeys[entry.IndexKey] != 1 {
+func (run *scanRun) indexedFileMove(ctx context.Context, state indexedIdentityState, entry Entry) (Change, bool, error) {
+	if entry.Unreadable || entry.IndexRevision == "" {
 		return Change{}, false, nil
+	}
+	if entry.IndexKey != "" {
+		unique := run.indexedKeys[entry.IndexKey] == 1
+		if run.indexedSource != nil {
+			var err error
+			unique, err = run.indexedSource.Unique(ctx, entry.IndexKey)
+			if err != nil {
+				return Change{}, false, err
+			}
+		}
+		if !unique {
+			return Change{}, false, nil
+		}
 	}
 	var old Entry
 	var ok bool
@@ -333,6 +346,12 @@ func (run *scanRun) indexedFileMove(state indexedIdentityState, entry Entry) (Ch
 		return Change{}, false, nil
 	}
 	record := run.indexedDirs[slashClean(path.Dir(old.RelPath))][old.RelPath]
+	if run.indexedSource != nil {
+		record, err = run.indexedSource.Record(ctx, old.RelPath)
+		if err != nil {
+			return Change{}, false, err
+		}
+	}
 	gone, _ := run.contentPathGone(old, entry)
 	if !gone && (record.IndexKey == "" || record.IndexKey == entry.IndexKey) {
 		return Change{}, false, nil
@@ -476,7 +495,7 @@ func (run *scanRun) reconcileDirectory(ctx context.Context, changed, missing []E
 	}
 	if state, ok := run.s.State.(indexedIdentityState); ok {
 		for _, entry := range changed {
-			move, found, err := run.indexedFileMove(state, entry)
+			move, found, err := run.indexedFileMove(ctx, state, entry)
 			if err != nil {
 				return err
 			}

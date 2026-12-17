@@ -79,8 +79,7 @@ func (t hostRewriteTransport) RoundTrip(req *http.Request) (*http.Response, erro
 
 func newKindTestHarness(t *testing.T, liveTimeout time.Duration, httpClient *http.Client) *kindTestHarness {
 	t.Helper()
-	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
+	ctx := t.Context()
 
 	dataDir := t.TempDir()
 	cfg, err := config.Open(dataDir)
@@ -169,6 +168,8 @@ func newKindTestHarness(t *testing.T, liveTimeout time.Duration, httpClient *htt
 		HTTP:      httpClient,
 		Logger:    log,
 	})
+
+	t.Cleanup(kr.Close)
 
 	cachePut, cacheOpen, cacheDelete := blobs.HostBackends(kc.QuotaFor)
 	mgr.SetKindBackends(plugins.KindBackends{

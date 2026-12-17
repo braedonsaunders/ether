@@ -20,7 +20,7 @@ func localArrFile(connection, url string, file collections.ArrFile, minutes int)
 	id, size, quality, media := file.ID, file.Size, file.Quality, file.MediaInfo
 	indexed := &identify.ArrFile{Size: size}
 	if id > 0 {
-		indexed.Key = fmt.Sprintf("%x/%d", sha256.Sum256([]byte(connection+"\x00"+url)), id)
+		indexed.Key = localArrIndexKey(connection, url, id)
 	}
 	info := &indexed.Info
 	info.Size, info.FileSize = size, size
@@ -50,13 +50,6 @@ func localArrFile(connection, url string, file collections.ArrFile, minutes int)
 		info.Duration = time.Duration(minutes) * time.Minute
 		info.DurationEstimated = true
 	}
-	if video.Height > 0 || video.Codec != "" {
-		info.Streams = append(info.Streams, video)
-	}
-	setArrMediaCompleteness(info)
-	if media == nil && file.Languages == nil {
-		return indexed
-	}
 	if media == nil {
 		media = &collections.ArrFileMediaInfo{}
 	}
@@ -72,6 +65,18 @@ func localArrFile(connection, url string, file collections.ArrFile, minutes int)
 	if len(codecs) == 0 && media.AudioCodec != "" {
 		codecs = splitArrValues(media.AudioCodec)
 	}
+	subs := arrLanguages(media.SubtitleLanguages)
+	if len(subs) == 0 {
+		subs = arrLanguages(media.Subtitles)
+	}
+	audioCount := max(len(audio), len(codecs))
+	if video.Height > 0 || video.Codec != "" || audioCount > 0 || len(subs) > 0 {
+		info.Streams = make([]core.StreamInfo, 0, 1+audioCount+len(subs))
+	}
+	if video.Height > 0 || video.Codec != "" {
+		info.Streams = append(info.Streams, video)
+	}
+	setArrMediaCompleteness(info)
 	for i := range max(len(audio), len(codecs)) {
 		stream := core.StreamInfo{Index: len(info.Streams), Type: "audio"}
 		if i < len(audio) {
@@ -86,14 +91,17 @@ func localArrFile(connection, url string, file collections.ArrFile, minutes int)
 		}
 		info.Streams = append(info.Streams, stream)
 	}
-	subs := arrLanguages(media.SubtitleLanguages)
-	if len(subs) == 0 {
-		subs = arrLanguages(media.Subtitles)
-	}
 	for _, lang := range subs {
 		info.Streams = append(info.Streams, core.StreamInfo{Index: len(info.Streams), Type: "subtitle", Language: arrLanguageCode(lang)})
 	}
 	return indexed
+}
+
+func localArrIndexKey(connection, url string, id int) string {
+	if id <= 0 {
+		return ""
+	}
+	return fmt.Sprintf("%x/%d", sha256.Sum256([]byte(connection+"\x00"+url)), id)
 }
 
 func setArrMediaCompleteness(info *core.MediaInfo) {

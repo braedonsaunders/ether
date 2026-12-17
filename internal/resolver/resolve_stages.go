@@ -209,6 +209,10 @@ func (s *Service) fetchOptimisticUsenet(ctx context.Context, key core.RatingKey,
 		attempt.err = rejectErr
 		return describeSourceAttempt(ctx, attempt.validation)
 	}
+	if hooks := core.PlexTapCandidateFrom(ctx); hooks.Choose != nil && hooks.Payload != nil {
+		hooks.Choose(attempt.rel)
+		hooks.Payload(attempt.rel, nzb)
+	}
 	trace.Winner = attempt.rel.ID
 	ct.Reason = "optimistic start: health check pending"
 	if !deferHealth {

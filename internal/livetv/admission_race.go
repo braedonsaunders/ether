@@ -323,15 +323,30 @@ func (s *Service) primeAdmissionPicture(ctx context.Context, c Channel, link *st
 	if err != nil {
 		return err
 	}
+	// Opening the decoder also counts against first-picture startup. Use the
+	// link lifetime for the decoder so a successful one can keep playing, but
+	// cancel it if the startup attempt expires before ownership transfers.
+	stopStartup := context.AfterFunc(ctx, link.ss.cancel)
+	defer stopStartup()
 	reserve := s.stabilityReserve(c) > 0
 	d, err := runner.StartDecoder(link.ss.ctx, transcode.DecoderRequest{SessionID: link.ss.info.ID, InputURL: input, Format: s.steadyShapeFor(info).format, Live: true, PoolVideo: true, PrimeLive: !reserve, ReserveStart: reserve, InputFormat: steadyInputFormat(info), InputVideo: info.Video(), LiveDecode: &link.decode, LiveInputKey: link.decodeInputKey()})
 	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		return err
 	}
 	first, err := d.Next(ctx)
 	if err != nil {
+		link.ss.cancel()
 		_ = d.Close()
 		return err
+	}
+	if !stopStartup() || ctx.Err() != nil {
+		link.ss.cancel()
+		first.ReleaseVideo()
+		_ = d.Close()
+		return ctx.Err()
 	}
 	link.primedDecoder = &admissionDecoder{Decoder: d, first: &first}
 	return nil

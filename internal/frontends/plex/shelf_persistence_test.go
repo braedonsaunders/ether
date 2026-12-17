@@ -4,7 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -20,26 +22,34 @@ import (
 
 func waitShelfWrites(t *testing.T, s *Server) {
 	t.Helper()
-	timeout := time.NewTimer(5 * time.Second)
-	defer timeout.Stop()
-	tick := time.NewTicker(time.Millisecond)
-	defer tick.Stop()
-	for {
-		s.shelfWriter.mu.Lock()
-		idle := len(s.shelfWriter.pending) == 0 && len(s.shelfWriter.active) == 0
-		s.shelfWriter.mu.Unlock()
-		if idle {
-			return
-		}
-		select {
-		case <-timeout.C:
-			t.Fatal("shelf writer did not become idle")
-		case <-tick.C:
-		}
+	w := s.shelfWriter
+	w.mu.Lock()
+	if len(w.pending) == 0 && len(w.active) == 0 {
+		w.mu.Unlock()
+		return
+	}
+	if w.idle == nil {
+		w.idle = make(chan struct{})
+	}
+	done := w.idle
+	w.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	select {
+	case <-done:
+	case <-ctx.Done():
+		t.Fatalf("shelf writer did not become idle: %v", ctx.Err())
 	}
 }
 
-func persistenceFixture(t *testing.T) (*fixture, *sql.DB, *atomic.Int64) {
+// Persistence tests require a complete screen. Home's production read budget
+// intentionally permits partial responses under load.
+func completeShelfScreen(ctx context.Context) context.Context {
+	return context.WithValue(ctx, homeRowBudgetKey{}, nil)
+}
+
+func persistenceFixture(t *testing.T, opts ...func(*testServerDeps)) (*fixture, *sql.DB, *atomic.Int64) {
 	t.Helper()
 	ctx := context.Background()
 	db, err := store.OpenPath(ctx, filepath.Join(t.TempDir(), "shelves.db"))
@@ -74,13 +84,14 @@ func persistenceFixture(t *testing.T) (*fixture, *sql.DB, *atomic.Int64) {
 		}
 		rec.section[core.TypeMovie] = append(rec.section[core.TypeMovie], core.Hub{ID: fmt.Sprintf("collection.persistence.%d", row), Title: "Owner list", Type: core.TypeMovie, Items: titles})
 	}
-	f := newFixture(func(d *testServerDeps) {
+	configure := func(d *testServerDeps) {
 		d.DB = db
 		d.Catalog = c
 		d.Recommender = rec
 		d.DisableEnrichment = true
 		setDepsNow(d, func() time.Time { return time.Unix(clock.Load(), 0) })
-	})
+	}
+	f := newFixture(append([]func(*testServerDeps){configure}, opts...)...)
 	t.Cleanup(func() { f.srv.Close() })
 	return f, db, clock
 }
@@ -105,7 +116,9 @@ func measuredShelfRequest(t *testing.T, f *fixture, client string) (time.Duratio
 // Persistence is a bounded, lossy acceleration of shared continuity: screen
 // batching, lazy refresh, coalescing and overload must never stall a request.
 func TestShelfPersistenceBatching(t *testing.T) {
-	f, db, clock := persistenceFixture(t)
+	f, db, clock := persistenceFixture(t, func(d *testServerDeps) {
+		d.HomeCache = &testHomeCache{NoProviderWait: completeShelfScreen}
+	})
 	w := f.srv.shelfWriter
 	_, stats := measuredShelfRequest(t, f, "one")
 	if stats.Writes() != 0 {
@@ -191,8 +204,15 @@ func TestShelfPersistenceBatching(t *testing.T) {
 	if _, err := tx.Exec(`UPDATE plex_shelf_generations SET expires_at=expires_at`); err != nil {
 		t.Fatal(err)
 	}
-	headers := map[string]string{"Accept": "application/json", "X-Plex-Client-Identifier": "unpublished"}
+	headers := map[string]string{
+		"Accept":                   "application/json",
+		"X-Plex-Client-Identifier": "unpublished",
+		"X-Plex-Product":           "Shelf publication fixture",
+	}
 	response := f.request(t, "GET", "/hubs/sections/1", headers)
+	if response.Code != http.StatusOK {
+		t.Fatalf("unpublished screen: %d %s", response.Code, response.Body.String())
+	}
 	screen := decodeShelfContainer(t, response.Body.Bytes())
 	var continuation string
 	for _, h := range screen.Hub {
@@ -203,6 +223,25 @@ func TestShelfPersistenceBatching(t *testing.T) {
 	if continuation == "" {
 		t.Fatal("missing unpublished row")
 	}
+	link, err := url.Parse(continuation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	generation := shelfToken(link.RawQuery)
+	if generation == "" {
+		t.Fatalf("unpublished row has no generation: %s", continuation)
+	}
+	checkPublication := func(want int) {
+		t.Helper()
+		var published int
+		if err := db.QueryRowContext(t.Context(), `SELECT COUNT(*) FROM plex_shelf_generations WHERE generation=?`, generation).Scan(&published); err != nil {
+			t.Fatal(err)
+		}
+		if published != want {
+			t.Fatalf("published copies of shelf generation = %d, want %d", published, want)
+		}
+	}
+	checkPublication(0)
 	b := newFixture(func(d *testServerDeps) {
 		d.DB = db
 		d.Catalog = f.srv.catalog()
@@ -219,6 +258,7 @@ func TestShelfPersistenceBatching(t *testing.T) {
 	}
 	waitShelfWrites(t, f.srv)
 	waitShelfWrites(t, b.srv)
+	checkPublication(1)
 	t.Log("cold screen: request writes=0, background transactions=1, generation inserts=10; warm/cut-expired/shared-existing repeats: transactions=0; near-expiry refresh: one transaction, hourly guard held")
 }
 

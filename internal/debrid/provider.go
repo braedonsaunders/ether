@@ -1458,7 +1458,7 @@ func ChooseFile(files []File, target *core.ReleaseTarget) (File, error) {
 			}
 		}
 		if len(matches) != 1 {
-			return File{}, core.ErrWrongContent
+			return File{}, fmt.Errorf("debrid: different series or episode title (%s): %w", torrentFileSummary(files), core.ErrWrongContent)
 		}
 		return matches[0], nil
 	}
@@ -1486,7 +1486,7 @@ func ChooseFile(files []File, target *core.ReleaseTarget) (File, error) {
 		if identityMismatch {
 			// The torrent may be correct for a different series. A mismatch
 			// must never permanently blacklist it for that title as well.
-			return File{}, fmt.Errorf("debrid: different series or episode title: %w", core.ErrWrongContent)
+			return File{}, fmt.Errorf("debrid: different series or episode title (%s): %w", torrentFileSummary(files), core.ErrWrongContent)
 		}
 		return File{}, fmt.Errorf("%w (%s)", errNoVideo, torrentFileSummary(files))
 	}

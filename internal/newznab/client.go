@@ -2146,6 +2146,9 @@ func (c *Client) Search(ctx context.Context, req core.SearchRequest) ([]core.Rel
 		if debuggate.Enabled(ctx, c.logger()) {
 			c.logger().Debug("newznab search skipped", append([]any{"purpose", usagePurpose(ctx), "reason", "foreground_only"}, safeRequestLogAttrs(req)...)...)
 		}
+		if cfg.IsAddon() && core.UnattendedIndexerSearch(ctx) {
+			return nil, errBackgroundSourcePluginSearch
+		}
 		return nil, core.ErrForegroundOnly
 	}
 	// Exhausted limits prohibit new requests, not reuse of already fetched
@@ -3913,28 +3916,18 @@ func (c *Client) keptNZB(ctx context.Context, r core.Release) ([]byte, error) {
 		}
 		return body, err
 	}
-	pluginIdentity := c.pluginSearchNZBIdentity(r)
-	if body, err := lookup(vault.PluginNZBAliasIndexer, pluginIdentity); body != nil || err != nil {
-		return body, err
-	}
-	baseIDs := nzbReleaseIDs(r)
-	if pluginIdentity != "" {
-		// v0.4.1 recorded only the indexer's aliases. Promote those bytes
-		// without another grab when an existing release is used.
+	if documentID := c.pluginSearchNZBIdentity(r); documentID != "" {
+		if body, err := lookup(c.indexerID(), documentID); body != nil || err != nil {
+			return body, err
+		}
 		for _, id := range c.nzbIdentities(r) {
-			body, err := lookup(c.indexerID(), id)
-			if err != nil {
-				return nil, err
-			}
-			if body != nil {
-				if err := c.keepNZB(ctx, r, body); err != nil {
-					return nil, err
-				}
-				return body, nil
+			if body, err := lookup(c.indexerID(), id); body != nil || err != nil {
+				return body, err
 			}
 		}
-		return nil, nil
+		return lookup(vault.PluginNZBAliasIndexer, documentID)
 	}
+	baseIDs := nzbReleaseIDs(r)
 	ids := baseIDs
 	if isPluginNZB(ctx) {
 		ids = c.nzbIdentities(r)
@@ -3986,6 +3979,9 @@ func (c *Client) keptNZB(ctx context.Context, r core.Release) ([]byte, error) {
 
 func (c *Client) nzbHoldIDs(r core.Release) []string {
 	ids := c.nzbIdentities(r)
+	if documentID := c.pluginSearchNZBIdentity(r); documentID != "" {
+		ids = append(ids, documentID)
+	}
 	if key := vault.KeyOf(r); key != "" {
 		ids = append(ids, string(key))
 	}

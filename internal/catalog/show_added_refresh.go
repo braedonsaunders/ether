@@ -13,7 +13,7 @@ import (
 // reads at most 16 entries from either range and applies at most 16 changes.
 func (c *Catalog) refreshShowAdded(ctx context.Context) (bool, error) {
 	const batchSize = 16
-	tx, err := c.db.BeginTx(ctx, nil)
+	tx, err := store.WorkDB(ctx, c.db).BeginTx(ctx, nil)
 	if err != nil {
 		return false, err
 	}

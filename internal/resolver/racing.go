@@ -457,6 +457,9 @@ func (s *Service) prepareUsenetBehindTorrent(ctx context.Context, lead candidate
 func (s *Service) validateCandidates(ctx context.Context, cands []candidate, tr *Trace, race int) (int, []byte, error) {
 	var backups candidateChecks
 	if len(cands) > 0 {
+		if choose := core.PlexTapCandidateFrom(ctx).Choose; choose != nil {
+			choose(cands[0].rel)
+		}
 		s.prepareUsenetBehindTorrent(ctx, cands[0], cands, &backups)
 	}
 	defer func() {

@@ -17,6 +17,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/plugins/wasm"
+	"github.com/braedonsaunders/ether/internal/safefetch"
 )
 
 const (
@@ -33,7 +34,9 @@ const (
 	// MaxFetchManyBytes caps the aggregate raw response body bytes buffered across
 	// all items in one http.fetchMany call so a batch cannot exhaust host or guest
 	// memory. Each individual response remains bounded by MaxFetchBytes as well.
-	MaxFetchManyBytes = MaxFetchBytes
+	MaxFetchManyBytes      = MaxFetchBytes
+	maxSourceNZBsPerPlugin = 2
+	maxSourceNZBsGlobal    = 4
 )
 
 // fetchHostLimiter bounds in-flight HTTP fetch requests per normalized origin
@@ -67,6 +70,10 @@ func (l *fetchHostLimiter) Acquire(ctx context.Context, rawURL string) (func(), 
 	if key == "" {
 		return func() {}, nil
 	}
+	return l.acquireKey(ctx, key)
+}
+
+func (l *fetchHostLimiter) acquireKey(ctx context.Context, key string) (func(), error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -426,6 +433,54 @@ func (h *host) fetchOne(
 		out.Headers[k] = resp.Header.Get(k)
 	}
 	return out, nil
+}
+
+// DownloadSourceNZB downloads a document named by a source plugin's route.
+// It uses the host fetch transport and current network grants, with the
+// caller's NZB size limit and a deadline separate from the plugin route.
+// prepare runs under the same concurrency limits as the download.
+func (m *Manager) DownloadSourceNZB(ctx context.Context, pluginID, rawURL string, maxBytes int64, prepare func([]byte) ([]byte, error)) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, maxHostHTTPFetchTimeout)
+	defer cancel()
+	releasePlugin, err := m.sourceNZBPlugins.acquireKey(ctx, pluginID)
+	if err != nil {
+		return nil, err
+	}
+	defer releasePlugin()
+	select {
+	case m.sourceNZBGlobal <- struct{}{}:
+		defer func() { <-m.sourceNZBGlobal }()
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	ctx = safefetch.WithoutMediaURLPolicy(ctx)
+	ctx = safefetch.WithTrustedOriginFor(ctx, "", rawURL)
+	ctx = safefetch.WithTrustedHosts(ctx, nil)
+	h := &host{m: m, plugin: pluginID}
+	req := FetchRequest{URL: rawURL}
+	resp, err := h.openFetchWithOptions(ctx, req, fetchOptions{applyHostLimit: true, requireManifestNetwork: true})
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		_ = resp.Body.Close()
+		return nil, fmt.Errorf("%w: NZB download returned HTTP %d", ErrFetchFailed, resp.StatusCode)
+	}
+	body, totalRead, err := func() ([]byte, int64, error) {
+		defer resp.Body.Close() //nolint:errcheck
+		return readFetchBody(resp.Body, maxBytes, nil)
+	}()
+	h.noteFetchTraffic(req, totalRead)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, fmt.Errorf("%w: could not read the NZB download", ErrFetchFailed)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return prepare(body)
 }
 
 // HTTPFetchMany runs up to MaxFetchManyRequests outbound HTTP calls concurrently

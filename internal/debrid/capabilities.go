@@ -24,6 +24,12 @@ type CacheVerdict struct {
 	// the provider gave no TTL (Service defaults apply); zero means no
 	// caching guarantee, so the verdict is used now and not remembered.
 	TTL time.Duration
+	// A nil file list means the provider supplied no file information.
+	Files []File
+}
+
+type fileCacheChecker interface {
+	checkCachedFiles(context.Context, []string) (map[string]CacheVerdict, error)
 }
 
 // VerdictOf reads the tri-state CheckCached result for one hash.

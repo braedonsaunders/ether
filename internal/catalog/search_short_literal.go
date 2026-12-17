@@ -48,16 +48,26 @@ INSERT INTO catalog_short_bootstrap SELECT 0, -9223372036854775808 WHERE EXISTS 
 INSERT INTO catalog_short_bootstrap SELECT 1, -9223372036854775808 WHERE EXISTS (SELECT 1 FROM catalog_alt_titles);`)
 	store.Register("catalog_short_literal", 2, "SELECT 1;")
 	store.RegisterDialect("catalog_short_literal", 2, store.SQLite, sqliteShortLiteralTriggers)
-	store.RegisterDialect("catalog_short_literal", 1, store.Postgres, `
-CREATE FUNCTION ether_literal_prefix_grams(text) RETURNS tsvector
-LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE AS $$
- SELECT to_tsvector('simple', COALESCE(string_agg(
-  'a' || ether_search_key(substr(folded, i, 1)) || ' b' || ether_search_key(substr(folded, i, 2)), ' '), ''))
- FROM (SELECT ether_search_lower($1) AS folded) name
- CROSS JOIN LATERAL generate_series(1, char_length(folded)) AS n(i)
-$$;
+	// Databases created before the helpers were schema-qualified.
+	store.Register("catalog_short_literal", 3, "SELECT 1;")
+	store.RegisterDialect("catalog_short_literal", 3, store.Postgres, literalPrefixGramsFunction("CREATE OR REPLACE"))
+	store.RegisterDialect("catalog_short_literal", 1, store.Postgres, literalPrefixGramsFunction("CREATE")+`
 CREATE INDEX catalog_title_short_search ON catalog_titles USING gin(ether_literal_prefix_grams(title), ether_literal_prefix_grams(original_title));
 CREATE INDEX catalog_alt_short_search ON catalog_alt_titles USING gin(ether_literal_prefix_grams(title));`)
+}
+
+// PostgreSQL 17 runs index builds, REINDEX, VACUUM and ANALYZE with
+// search_path = pg_catalog, pg_temp, so an index function names its helpers
+// in the schema it is created in. Qualified names keep the function inlinable,
+// which SET search_path would not.
+func literalPrefixGramsFunction(create string) string {
+	return `DO $qualify$ BEGIN EXECUTE format($fn$` + create + ` FUNCTION ether_literal_prefix_grams(text) RETURNS tsvector
+LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE AS $$
+ SELECT to_tsvector('simple', COALESCE(string_agg(
+  'a' || %1$I.ether_search_key(substr(folded, i, 1)) || ' b' || %1$I.ether_search_key(substr(folded, i, 2)), ' '), ''))
+ FROM (SELECT %1$I.ether_search_lower($1) AS folded) name
+ CROSS JOIN LATERAL generate_series(1, char_length(folded)) AS n(i)
+$$$fn$, current_schema()); END $qualify$;`
 }
 
 // Keep the encoder available to query expressions for the exact fallback.

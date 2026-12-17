@@ -406,6 +406,12 @@ func TestPlexMovieSectionRefreshesAfterRelevantWrites(t *testing.T) {
 			publish(title)
 		}
 	}
+	// The viewer model records the catalogue and availability generations
+	// it was built from; let the fixture's own writes land first so the
+	// first section read is not a cold rebuild.
+	if !a.quiesce(ctx, 5*time.Second) {
+		t.Fatal("fixture writes did not finish")
+	}
 	if err := a.personalize.Rebuild(ctx, viewer); err != nil {
 		t.Fatal(err)
 	}

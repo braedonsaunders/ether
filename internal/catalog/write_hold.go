@@ -160,7 +160,7 @@ func (c *Catalog) tryWriteChunk(ctx context.Context, budget time.Duration, opts 
 		return 0, err
 	}
 	defer releaseBG()
-	tx, err := c.db.BeginTx(work, opts)
+	tx, err := store.WorkDB(ctx, c.db).BeginTx(work, opts)
 	if err != nil {
 		return 0, err
 	}

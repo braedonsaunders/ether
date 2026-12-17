@@ -95,7 +95,11 @@ var unprobedRoutes = map[string]string{
 	"/tv.plex.providers.epg.xmltv:1/lineups/dvr/channels/featured": "owner guide featured channels have no recorded PMS baseline",
 	"/tv.plex.providers.epg.xmltv:1/sections":                      "owner guide sections have no recorded PMS baseline",
 	"/tv.plex.providers.epg.xmltv:1/watchnow/tonight":              "current programme window has no recorded PMS baseline",
-	"/library/metadata/{key}/theme/{version}":                      "theme audio requires an owner-enabled cache and version digest absent from the offline world",
+	// Themed Live now shelves (beta 5) page through Ether's own Home rows;
+	// PMS has no such provider route. internal/frontends/plex
+	// TestLiveHomeRowRoute covers the listing and the unknown-row answer.
+	"/tv.plex.providers.epg.xmltv:1/home/{row}": "Ether Live now shelf paging; no PMS equivalent",
+	"/library/metadata/{key}/theme/{version}":   "theme audio requires an owner-enabled cache and version digest absent from the offline world",
 	// These 0.3.26 routes have no offline baseline. The provider search
 	// alias and local programme artwork are covered by the Plex frontend's
 	// Live TV search and API tests.

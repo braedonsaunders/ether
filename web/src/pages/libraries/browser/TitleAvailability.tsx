@@ -948,7 +948,7 @@ function verdict(r: ConsoleRelease) {
           })}
         </span>
       ) : r.reason ? (
-        <span className="mt-1 block text-xs text-fg-muted">{r.reason}</span>
+        <span className="mt-1 block text-xs text-fg-muted">{releaseReasonLabel(r.reason)}</span>
       ) : null}
       {r.route ? <span className="mt-1 block text-[11px] text-fg-subtle">{r.route}</span> : null}
       {r.compatibility ? (

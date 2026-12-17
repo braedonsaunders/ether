@@ -126,6 +126,7 @@ func catalogueDeadline(surface string, next http.Handler, admission, sqliteBulkA
 				viewers, limit = &homeViewers, 3
 			}
 			ctx = frontend.WithCatalogueViewerAdmission(ctx, func(ctx context.Context, id int64) (func(), error) {
+				perftrace.CataloguePhase(ctx, "admission")
 				releaseViewer, err := viewers.acquire(ctx, id, limit)
 				if err != nil {
 					return nil, err
@@ -133,7 +134,6 @@ func catalogueDeadline(surface string, next http.Handler, admission, sqliteBulkA
 				if admission == nil {
 					return releaseViewer, nil
 				}
-				perftrace.CataloguePhase(ctx, "admission")
 				releaseDB, err := acquireCatalogueAdmission(ctx, admission, reserve, home)
 				if err != nil {
 					releaseViewer()

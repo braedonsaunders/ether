@@ -169,14 +169,14 @@ func saveHomeReleases(ctx context.Context, tx *sql.Tx, t core.Title, dates *tmdb
 			if release.Type >= 1 && release.Type <= 3 {
 				theatrical = 1
 			}
-			if release.Type < 4 || release.Type > 6 {
+			if release.Type < 1 || release.Type > 6 {
 				continue
 			}
 			date := tmdb.ParseDate(strings.SplitN(release.ReleaseDate, "T", 2)[0])
 			if date.IsZero() {
 				continue
 			}
-			if earliest.IsZero() || date.Before(earliest) {
+			if release.Type >= 4 && (earliest.IsZero() || date.Before(earliest)) {
 				earliest = date
 			}
 			want[homeDate{strings.ToUpper(country.ISO3166), release.Type, date.Unix()}] = true

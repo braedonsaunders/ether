@@ -320,7 +320,7 @@ func (s *Service) runValidation(workCtx context.Context, cand candidate, i int, 
 			if workCtx.Err() != nil {
 				break
 			}
-			if pastPlayDeadline(workCtx) && (inconclusiveCheck(workCtx, v) || hasUnverified(workCtx)) {
+			if (core.PlexTapPreparation(workCtx) || pastPlayDeadline(workCtx)) && (inconclusiveCheck(workCtx, v) || hasUnverified(workCtx)) {
 				break
 			}
 			if fb.rel.OpensOnDemand() && !core.OnDemandAllowedAt(workCtx, fb.rel, i) {
@@ -357,7 +357,7 @@ func (s *Service) runValidation(workCtx context.Context, cand candidate, i int, 
 			if workCtx.Value(speculativeHealthKey{}) == nil && (fv.err == nil || permanentFailure(fv.err) || (!fv.healthChecked && permanentGrabFailure(fv.err))) {
 				s.recordFailedValidation(workCtx, fbRel, fv)
 			}
-			if pastPlayDeadline(workCtx) && (inconclusiveCheck(workCtx, fv) || hasUnverified(workCtx)) {
+			if (core.PlexTapPreparation(workCtx) || pastPlayDeadline(workCtx)) && (inconclusiveCheck(workCtx, fv) || hasUnverified(workCtx)) {
 				break
 			}
 		}
@@ -555,6 +555,9 @@ func (s *Service) validateOne(ctx context.Context, rel core.Release) (result val
 		if !pinned && !s.recentlyVerifiedKeys(ctx, verifyKeys) && s.recentlyFailedRelease(rel, extraKeys...) {
 			v.err = core.ErrArticleMissing
 			return v
+		}
+		if payload := core.PlexTapCandidateFrom(ctx).Payload; payload != nil && !rel.OpensOnDemand() && !rel.GrantedLocalFile() && !s.usenetVerdictRejected(rel, v.nzb) {
+			payload(rel, v.nzb)
 		}
 		v.healthy = true
 		if reusedPrepared {

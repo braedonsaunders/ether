@@ -101,12 +101,13 @@ func (l *steadyLink) close(s *Service) {
 	}
 	l.once.Do(func() {
 		l.closed.Store(true)
+		// Unblock the decoder and its relay requests before joining them.
+		l.ss.cancel()
 		if l.primedDecoder != nil {
 			_ = l.primedDecoder.Close()
 			l.primedDecoder = nil
 		}
 		s.revokeInput(l.ss)
-		l.ss.cancel()
 		if l.release != nil {
 			l.release()
 		}

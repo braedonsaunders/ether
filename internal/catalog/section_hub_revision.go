@@ -1,6 +1,8 @@
 package catalog
 
 import (
+	"context"
+	"database/sql"
 	"fmt"
 	"strings"
 
@@ -11,6 +13,13 @@ func init() {
 	store.Register("catalog", 96, sectionHubRevisionSQL(false, false))
 	store.RegisterDialect("catalog", 96, store.Postgres, sectionHubRevisionSQL(true, false))
 	store.RegisterLocalTable("catalog_section_hub_pending")
+	// The pending rows are a commit-time queue, not state: the restored
+	// catalog_section_hub_revision already holds the published counters.
+	// Replaying title inserts into the queue would publish them a second
+	// time at commit.
+	store.RegisterRestore("catalog_section_hub_pending", func(context.Context, *sql.Tx) (func(context.Context, *sql.Tx) error, error) {
+		return nil, nil
+	}, "catalog_section_hub_pending")
 	const component = "catalog_section_hub_commit"
 	store.RegisterAfter(component, "catalog", "catalog_home_release_sources")
 	store.Register(component, 1, "SELECT 1;")

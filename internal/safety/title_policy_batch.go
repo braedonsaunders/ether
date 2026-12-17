@@ -2,6 +2,7 @@ package safety
 
 import (
 	"context"
+	"encoding/json"
 	"slices"
 	"strings"
 
@@ -42,6 +43,7 @@ type labelFacts struct {
 type labelDecisions struct {
 	allowLabels, denyLabels []string
 	known                   map[labelFacts]bool
+	complete                bool
 }
 
 func isTVLabel(t *core.Title) bool {
@@ -60,6 +62,29 @@ func (p titlePolicyBatch) shareLabel(t *core.Title, f compiledFilter) (bool, boo
 	return value, known
 }
 
+func (p titlePolicyBatch) covers(titles []core.Title, tags bool, share compiledShare) bool {
+	for i := range titles {
+		title := &titles[i]
+		if tags && (p.tags == nil || p.tags.tags == nil || !p.tags.known[title.Key] || !p.tags.known[title.ShowKey]) {
+			return false
+		}
+		filter := share.movies
+		if isTVLabel(title) {
+			filter = share.tv
+		}
+		if len(filter.allowLabels)+len(filter.denyLabels) > 0 {
+			decisions := p.movies
+			if isTVLabel(title) {
+				decisions = p.tv
+			}
+			if _, ok := p.shareLabel(title, filter); !ok || !decisions.complete {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // PrepareTitlePolicy batches owner tags and Plex share label predicates for
 // the candidate window. Ratings, blocked genres and all other checks still
 // use the original title facts and viewer policy.
@@ -67,9 +92,14 @@ func (s *Service) PrepareTitlePolicy(ctx context.Context, u *core.User, titles [
 	if u == nil || s.ownerTags == nil || len(titles) == 0 {
 		return ctx
 	}
-	batch := titlePolicyBatch{viewer: u}
 	policy := s.ForUser(u)
-	if len(policy.AllowedTags)+len(policy.ExcludedTags) != 0 {
+	share := s.compiledFor(u)
+	tags := len(policy.AllowedTags)+len(policy.ExcludedTags) != 0
+	if previous, ok := ctx.Value(titlePolicyBatchKey{s}).(titlePolicyBatch); ok && previous.viewer == u && previous.covers(titles, tags, share) {
+		return ctx
+	}
+	batch := titlePolicyBatch{viewer: u}
+	if tags {
 		if reader, ok := s.ownerTags.(interface {
 			OwnerTagsMany(context.Context, []core.RatingKey) (map[core.RatingKey][]string, error)
 		}); ok {
@@ -90,7 +120,6 @@ func (s *Service) PrepareTitlePolicy(ctx context.Context, u *core.User, titles [
 			batch.tags = &titlePolicyTags{s.ownerTags, tags, known}
 		}
 	}
-	share := s.compiledFor(u)
 	if len(share.movies.allowLabels)+len(share.movies.denyLabels)+len(share.tv.allowLabels)+len(share.tv.denyLabels) != 0 {
 		var movies, tv []labelFacts
 		for i := range titles {
@@ -112,37 +141,55 @@ func (s *Service) readLabelDecisions(ctx context.Context, f compiledFilter, titl
 	if len(titles) == 0 || len(f.allowLabels)+len(f.denyLabels) == 0 {
 		return labelDecisions{}
 	}
-	result := labelDecisions{f.allowLabels, f.denyLabels, make(map[labelFacts]bool, len(titles))}
+	result := labelDecisions{allowLabels: f.allowLabels, denyLabels: f.denyLabels, known: make(map[labelFacts]bool, len(titles))}
 	predicate, predicateArgs := s.taggedLabelPredicate(f)
-	for chunk := range store.Chunks(titles, 100) {
-		err := func() error {
-			args := make([]any, 0, 3*len(chunk)+len(predicateArgs))
-			for _, facts := range chunk {
-				args = append(args, facts.name, int64(facts.key), int64(facts.parent))
-			}
-			args = append(args, predicateArgs...)
-			values := strings.TrimSuffix(strings.Repeat("(CAST(? AS TEXT),CAST(? AS BIGINT),CAST(? AS BIGINT)),", len(chunk)), ",")
-			rows, err := s.db.QueryContext(ctx, "WITH facts(name,title_key,show_key) AS (VALUES "+values+") "+
-				"SELECT name,title_key,show_key,"+predicate+" FROM facts", args...)
-			if err != nil {
-				return err
-			}
-			defer rows.Close()
-			for rows.Next() {
-				var facts labelFacts
-				var passes bool
-				if err := rows.Scan(&facts.name, &facts.key, &facts.parent, &passes); err != nil {
-					return err
-				}
-				result.known[facts] = passes
-			}
-			return rows.Err()
-		}()
-		if err != nil {
-			for _, facts := range chunk {
-				result.known[facts] = false
+	query := "WITH facts(name,title_key,show_key) AS ("
+	var args []any
+	if len(titles) <= 100 {
+		values := strings.TrimSuffix(strings.Repeat("(CAST(? AS TEXT),CAST(? AS BIGINT),CAST(? AS BIGINT)),", len(titles)), ",")
+		query += "VALUES " + values
+		for _, facts := range titles {
+			args = append(args, facts.name, int64(facts.key), int64(facts.parent))
+		}
+	} else {
+		seen := make(map[labelFacts]bool, len(titles))
+		var input [][3]any
+		for _, facts := range titles {
+			if !seen[facts] {
+				seen[facts] = true
+				input = append(input, [3]any{facts.name, int64(facts.key), int64(facts.parent)})
 			}
 		}
+		encoded, _ := json.Marshal(input)
+		args = append(args, string(encoded))
+		if store.DialectOf(s.db) == store.Postgres {
+			query += `SELECT value->>0,CAST(value->>1 AS BIGINT),CAST(value->>2 AS BIGINT) FROM json_array_elements(CAST(? AS JSON))`
+		} else {
+			query += `SELECT json_extract(value,'$[0]'),json_extract(value,'$[1]'),json_extract(value,'$[2]') FROM json_each(?)`
+		}
 	}
+	args = append(args, predicateArgs...)
+	err := func() error {
+		rows, err := s.db.QueryContext(ctx, query+") SELECT name,title_key,show_key,"+predicate+" FROM facts", args...)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var facts labelFacts
+			var passes bool
+			if err := rows.Scan(&facts.name, &facts.key, &facts.parent, &passes); err != nil {
+				return err
+			}
+			result.known[facts] = passes
+		}
+		return rows.Err()
+	}()
+	if err != nil {
+		for _, facts := range titles {
+			result.known[facts] = false
+		}
+	}
+	result.complete = err == nil
 	return result
 }

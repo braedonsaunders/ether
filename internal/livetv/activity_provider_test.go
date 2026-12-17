@@ -273,12 +273,12 @@ func TestMergeImportedStreamsBackfillsAuthSourceID(t *testing.T) {
 }
 
 func TestActivityProviderShowsConfiguredSourceNameEndToEnd(t *testing.T) {
-	var baseURL string
+	t.Parallel()
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/playlist.m3u":
 			w.Header().Set("Content-Type", "audio/x-mpegurl")
-			fmt.Fprintf(w, "#EXTM3U\n#EXTINF:-1 tvg-id=\"esp\",ESPN\n%s/live/1/stream.m3u8?type=m3u&output=ts\n", baseURL)
+			fmt.Fprintf(w, "#EXTM3U\n#EXTINF:-1 tvg-id=\"esp\",ESPN\nhttp://%s/live/1/stream.m3u8?type=m3u&output=ts\n", r.Host)
 		case "/live/1/stream.m3u8", "/standalone.m3u8":
 			w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
 			fmt.Fprint(w, "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4,\nseg.ts\n")
@@ -289,7 +289,6 @@ func TestActivityProviderShowsConfiguredSourceNameEndToEnd(t *testing.T) {
 			http.NotFound(w, r)
 		}
 	}))
-	baseURL = up.URL
 	defer up.Close()
 
 	ctx := context.Background()

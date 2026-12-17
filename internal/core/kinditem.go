@@ -633,7 +633,15 @@ const (
 const (
 	// IndexerSkipReasonPaused reports an indexer skipped because its circuit
 	// breaker paused it in backoff after repeated failures or timeouts.
-	IndexerSkipReasonPaused = "paused_backoff"
+	IndexerSkipReasonPaused           = "paused_backoff"
+	IndexerSkipReasonBackgroundPlugin = "Background searches don't call source plugins."
+	IndexerSkipReasonCacheOnly        = "This search only uses saved results."
+	IndexerSkipReasonFiltered         = "The search filters left out this source."
+	IndexerSkipReasonTorrentOnly      = "This search only includes torrent sources."
+	IndexerSkipReasonUsenetOnly       = "This search only includes Usenet sources."
+	IndexerSkipReasonDisabled         = "This source was turned off."
+	IndexerSkipReasonCategory         = "This source doesn't support the requested category."
+	IndexerSkipReasonBudget           = "Background searches have reached their request limit."
 )
 
 // IndexerRef identifies one configured indexer by ID and display name,

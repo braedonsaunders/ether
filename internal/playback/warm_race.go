@@ -118,7 +118,7 @@ func (m *Manager) claimPendingWarm(ctx context.Context, s *session, profile core
 	}
 	// A matching play-time probe already owns foreground selection.
 	// selectInitialSource waits for it through takeWarmResolution.
-	if entry == nil || (entry.playProbe && !entry.nextEpisode) || !warmSelectionMatches(entry, profile, s.caps) {
+	if entry == nil || entry.plexTap || (entry.playProbe && !entry.nextEpisode) || !warmSelectionMatches(entry, profile, s.caps) {
 		return nil
 	}
 	joined := false

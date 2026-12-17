@@ -51,6 +51,46 @@ CREATE TRIGGER catalog_browsable_counts_change AFTER INSERT OR DELETE ON catalog
  FOR EACH ROW EXECUTE FUNCTION catalog_browsable_counts_change();
 CREATE TRIGGER catalog_browsable_counts_update AFTER UPDATE OF `+columns+` ON catalog_titles
  FOR EACH ROW WHEN (`+pgDistinct(changed)+`) EXECUTE FUNCTION catalog_browsable_counts_change();`)
+	// Concurrent importers each insert hundreds of titles spread over every
+	// key shard, so a key-addressed shard made each transaction hold all 64
+	// rows until commit, in an order that differs per importer. Each
+	// PostgreSQL transaction instead claims one free shard and writes all of
+	// its deltas there; readers only ever sum the shards.
+	store.Register(component, 2, "SELECT 1;")
+	store.RegisterDialect(component, 2, store.Postgres, `
+CREATE FUNCTION catalog_browsable_counts_shard() RETURNS integer LANGUAGE plpgsql AS $$
+DECLARE
+ claimed text := current_setting('ether.browsable_count_shard', true);
+ space integer := hashtext('ether:catalog-browsable-counts');
+ base integer := pg_backend_pid() & 63;
+BEGIN
+ IF claimed IS NOT NULL AND claimed<>'' THEN RETURN claimed::integer; END IF;
+ FOR i IN 0..63 LOOP
+  IF pg_try_advisory_xact_lock(space, (base+i) & 63) THEN
+   PERFORM set_config('ether.browsable_count_shard', ((base+i) & 63)::text, true);
+   RETURN (base+i) & 63;
+  END IF;
+ END LOOP;
+ -- More concurrent writers than shards: queue for this backend's own shard.
+ PERFORM pg_advisory_xact_lock(space, base);
+ PERFORM set_config('ether.browsable_count_shard', base::text, true);
+ RETURN base;
+END $$;
+CREATE OR REPLACE FUNCTION catalog_browsable_counts_change() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE claimed integer;
+BEGIN
+ IF TG_OP<>'INSERT' AND `+browsableCountMember("OLD.")+` THEN
+  claimed := catalog_browsable_counts_shard();
+  INSERT INTO catalog_browsable_counts(type,shard,n) VALUES (OLD.type,claimed,-1)
+  ON CONFLICT(type,shard) DO UPDATE SET n=catalog_browsable_counts.n+excluded.n;
+ END IF;
+ IF TG_OP<>'DELETE' AND `+browsableCountMember("NEW.")+` THEN
+  claimed := catalog_browsable_counts_shard();
+  INSERT INTO catalog_browsable_counts(type,shard,n) VALUES (NEW.type,claimed,1)
+  ON CONFLICT(type,shard) DO UPDATE SET n=catalog_browsable_counts.n+excluded.n;
+ END IF;
+ RETURN NULL;
+END $$;`)
 	store.RegisterLocalTable(browsableCountTable)
 	store.RegisterRestore(component, func(context.Context, *sql.Tx) (func(context.Context, *sql.Tx) error, error) {
 		return func(ctx context.Context, tx *sql.Tx) error { return rebuildBrowsableCount(ctx, tx) }, nil

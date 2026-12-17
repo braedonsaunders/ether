@@ -91,7 +91,7 @@ func (c *Catalog) loadStoredSet(ctx context.Context, tv bool) (*storedSet, error
 	s := &storedSet{}
 	last := int64(lo)
 	for {
-		rows, err := c.db.QueryContext(ctx, `SELECT key, popularity, browsable FROM catalog_titles WHERE key>? AND key<? ORDER BY key LIMIT ?`, last, int64(hi), storedSetChunk)
+		rows, err := store.WorkDB(ctx, c.db).QueryContext(ctx, `SELECT key, popularity, browsable FROM catalog_titles WHERE key>? AND key<? ORDER BY key LIMIT ?`, last, int64(hi), storedSetChunk)
 		if err != nil {
 			return nil, err
 		}
@@ -337,7 +337,7 @@ func (w *popWriter) flush(ctx context.Context) error {
 		return 0
 	})
 	started := time.Now()
-	tx, err := w.c.db.BeginTx(ctx, nil)
+	tx, err := store.WorkDB(ctx, w.c.db).BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
@@ -374,7 +374,7 @@ func (c *Catalog) promoteKeys(ctx context.Context, keys []core.RatingKey) (int, 
 		for i, k := range chunk {
 			args[i] = int64(k)
 		}
-		rows, err := c.db.QueryContext(ctx, `SELECT key, type, popularity, vote_count, released_ts, adult FROM catalog_titles WHERE browsable=0 AND key IN (`+placeholders(len(chunk))+`)`, args...)
+		rows, err := store.WorkDB(ctx, c.db).QueryContext(ctx, `SELECT key, type, popularity, vote_count, released_ts, adult FROM catalog_titles WHERE browsable=0 AND key IN (`+placeholders(len(chunk))+`)`, args...)
 		if err != nil {
 			return promoted, err
 		}
@@ -405,7 +405,7 @@ func (c *Catalog) promoteKeys(ctx context.Context, keys []core.RatingKey) (int, 
 		if err := store.WaitWALBudget(ctx, c.db); err != nil {
 			return promoted, err
 		}
-		res, err := c.db.ExecContext(ctx, `UPDATE catalog_titles SET browsable=1, added_at=CASE WHEN added_at=0 THEN ? ELSE added_at END WHERE browsable=0 AND key IN (`+placeholders(len(promote))+`)`,
+		res, err := store.WorkDB(ctx, c.db).ExecContext(ctx, `UPDATE catalog_titles SET browsable=1, added_at=CASE WHEN added_at=0 THEN ? ELSE added_at END WHERE browsable=0 AND key IN (`+placeholders(len(promote))+`)`,
 			append([]any{now.Unix()}, promote...)...)
 		if err != nil {
 			return promoted, err
@@ -432,7 +432,7 @@ func (c *Catalog) promoteReleased(ctx context.Context) (int, error) {
 	for _, typ := range []core.MediaType{core.TypeMovie, core.TypeShow} {
 		afterTS, afterKey := since, int64(0)
 		for {
-			rows, err := c.db.QueryContext(ctx, `SELECT key, released_ts FROM catalog_titles
+			rows, err := store.WorkDB(ctx, c.db).QueryContext(ctx, `SELECT key, released_ts FROM catalog_titles
 				WHERE type=? AND browsable=0 AND released_ts<=? AND (released_ts>? OR (released_ts=? AND key>?))
 				ORDER BY released_ts, key LIMIT 500`, string(typ), now, afterTS, afterTS, afterKey)
 			if err != nil {
@@ -465,7 +465,7 @@ func (c *Catalog) promoteReleased(ctx context.Context) (int, error) {
 	}
 	if reconsider != "" {
 		// Keep any newer request made while this pass was in flight.
-		if _, err := c.db.ExecContext(ctx, `DELETE FROM catalog_meta WHERE k=? AND v=?`, reconsiderReleasedMeta, reconsider); err != nil {
+		if _, err := store.WorkDB(ctx, c.db).ExecContext(ctx, `DELETE FROM catalog_meta WHERE k=? AND v=?`, reconsiderReleasedMeta, reconsider); err != nil {
 			return total, err
 		}
 	}

@@ -211,6 +211,8 @@ type Options struct {
 	// the server can apply after opening. Only WAL databases can build it
 	// alongside live readers. New databases still use the complete image.
 	DeferredSQLiteIndex string
+	// DeferPostgresIndexes lets optional query indexes build after readiness.
+	DeferPostgresIndexes bool
 }
 
 // Progress is reported while a database opens. Stage is StageSnapshot
@@ -311,6 +313,9 @@ func OpenWith(ctx context.Context, o Options) (*sql.DB, Dialect, error) {
 	case Postgres:
 		if o.URL == "" {
 			return nil, d, errors.New("store: postgres requires a database URL")
+		}
+		if o.DeferPostgresIndexes {
+			ctx = context.WithValue(ctx, deferPostgresIndexesKey{}, true)
 		}
 		db, err := openPostgres(ctx, o.URL, log, o.MigrationGate, o.Progress)
 		return db, d, err

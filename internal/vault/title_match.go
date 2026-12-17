@@ -75,7 +75,7 @@ func matchBinding(b TitleBinding, name string, year int, rematch bool) (string, 
 	if len(lookups) == 0 {
 		return "1=0", nil
 	}
-	where := "key IN (" + strings.Join(lookups, " UNION ALL ") + ")"
+	where := "key IN (" + strings.Join(lookups, " UNION ALL ") + ") AND NOT (" + pluginNZBKeyFilter + ")"
 	if b.Key != 0 {
 		compatible = append([]string{"catalog_key=0"}, compatible...)
 		where += " AND (catalog_key=? OR (" + strings.Join(compatible, " AND ") + "))"

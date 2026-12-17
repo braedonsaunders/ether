@@ -26,6 +26,7 @@ WITH picked AS (
 UPDATE vault_releases SET library_catalog_key=picked.title_key,library_name=picked.title_name
 FROM picked WHERE vault_releases.key=picked.key AND vault_releases.kind='torrent'
  AND vault_releases.owner_match=0 AND vault_releases.dead=0
+ AND (vault_releases.library_catalog_key<>picked.title_key OR vault_releases.library_name<>picked.title_name)
  AND NOT EXISTS (SELECT 1 FROM vault_members m WHERE m.key=vault_releases.key
   AND m.episode>0 GROUP BY m.season,m.episode LIMIT 1 OFFSET 1);
 `)

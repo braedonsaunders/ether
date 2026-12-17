@@ -219,7 +219,7 @@ func retainedStackParts(ctx context.Context, tx *sql.Tx, f File, parts []string)
 }
 
 // selectSplitStackDirs repairs groups indexed separately by older versions.
-func (s *Service) selectSplitStackDirs(ctx context.Context, rootID int64, selected map[string]bool) error {
+func (s *Service) selectSplitStackDirs(ctx context.Context, rootID int64, selectDir func(string) error) error {
 	rows, err := s.db.QueryContext(ctx, `SELECT dir, relpath FROM local_files f
 		WHERE root_id=? AND kind IN (?,?) AND missing_since=0 AND unreadable=0 AND manual=0
 		AND match_state IN ('matched','personal')
@@ -236,6 +236,7 @@ func (s *Service) selectSplitStackDirs(ctx context.Context, rootID int64, select
 	}
 	groups := map[string]observed{}
 	var previousDir string
+	var selected bool
 	for rows.Next() {
 		var dir, rel string
 		if err := rows.Scan(&dir, &rel); err != nil {
@@ -244,8 +245,9 @@ func (s *Service) selectSplitStackDirs(ctx context.Context, rootID int64, select
 		if dir != previousDir {
 			clear(groups)
 			previousDir = dir
+			selected = false
 		}
-		if selected[dir] {
+		if selected {
 			continue
 		}
 		key, n, ok := identify.StackPart(rel)
@@ -257,7 +259,10 @@ func (s *Service) selectSplitStackDirs(ctx context.Context, rootID int64, select
 		group.later = group.later || n > 1
 		groups[key] = group
 		if group.first && group.later {
-			selected[dir] = true
+			selected = true
+			if err := selectDir(dir); err != nil {
+				return err
+			}
 		}
 	}
 	return rows.Err()

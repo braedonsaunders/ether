@@ -152,7 +152,8 @@ func TestCategorySourceNZBConformance(t *testing.T) {
 	refs, _ := env.nzb.PluginReleaseReferences(ctx, releases)
 	// The same NZB can already belong to another indexer in the vault.
 	other := core.Release{ID: "other", IndexerID: "other", Name: rel.Name}
-	if _, err := env.vault.Put(ctx, vault.PutRequest{Release: other, NZB: []byte(document)}); err != nil {
+	otherKey, err := env.vault.Put(ctx, vault.PutRequest{Release: other, NZB: []byte(document)})
+	if err != nil {
 		t.Fatal(err)
 	}
 	body, permanent, err := env.nzb.RequestPluginNZB(ctx, refs[0], rel)
@@ -166,12 +167,21 @@ func TestCategorySourceNZBConformance(t *testing.T) {
 	if _, name := env.nzb.PluginReleaseIndexer(ctx, core.Release{NZBRef: permanent}); name != rec.Name {
 		t.Fatalf("source label = %q, want %q", name, rec.Name)
 	}
+	// The plugin's NZB lives under its own vault key: the indexer's record
+	// never receives the plugin's archive password.
+	if stored, err := env.vault.Get(ctx, otherKey); err != nil || stored.Password != "" {
+		t.Fatalf("indexer record after the plugin grab: password set %v, error %v", err == nil && stored.Password != "", err)
+	}
 
 	env.vault.(vault.Capper).SetCapBytes(1)
 	pressure := core.Release{ID: "pressure", IndexerID: "other", Name: "Quota pressure"}
 	otherDoc := strings.Replace(document, "category-fixture@test", "quota-pressure@test", 1)
 	if _, err := env.vault.Put(ctx, vault.PutRequest{Release: pressure, NZB: []byte(otherDoc)}); err != nil {
 		t.Fatal(err)
+	}
+	// Indexer quota still evicts the indexer's record; the plugin's survives.
+	if _, err := env.vault.Entry(ctx, otherKey); !errors.Is(err, vault.ErrNotFound) {
+		t.Fatalf("indexer quota kept the indexer record: %v", err)
 	}
 	if _, _, err := env.nzb.RequestPluginNZB(newznab.WithVaultedPluginNZB(ctx), refs[0], rel); err != nil {
 		t.Fatalf("vault-only replay: %v", err)

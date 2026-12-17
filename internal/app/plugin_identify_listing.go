@@ -39,8 +39,12 @@ func (a *App) identifyPluginListing(ctx context.Context, arrFolder string, files
 		RefreshMatch: func(rel, _, _ string) bool { return target[rel] },
 	}
 	if filepath.IsAbs(arrFolder) && len(listing) > 0 {
+		inventory := make([]localmedia.Entry, 0, len(listing))
+		for _, entry := range listing {
+			inventory = append(inventory, localmedia.Entry{RelPath: norm.NFC.String(entry.RelPath)})
+		}
 		var err error
-		options.Arr, err = a.localArrLookup(ctx, localmedia.Root{Path: filepath.Clean(arrFolder)}, nil, true)
+		options.Arr, err = a.localArrLookup(ctx, localmedia.Root{Path: filepath.Clean(arrFolder)}, inventory, true, nil)
 		if err != nil {
 			return nil, err
 		}

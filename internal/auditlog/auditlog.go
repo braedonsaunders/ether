@@ -145,7 +145,7 @@ const (
 // addBatch permits replay only before a commit attempt and after rollback
 // succeeds. Begin failures are safe to retry because no writes have run.
 func (s *Store) addBatch(ctx context.Context, batch []Entry, now time.Time) (failure batchFailure, err error) {
-	tx, finish, err := store.BeginJoinedTx(ctx, s.db)
+	tx, finish, err := store.BeginJoinedTx(ctx, store.WorkDB(ctx, s.db))
 	if err != nil {
 		return batchError(err, false), err
 	}
@@ -308,6 +308,7 @@ func (s *Store) Close() {
 
 func (s *Store) writeLoop(ctx context.Context, queue <-chan Entry, done chan<- struct{}) {
 	defer close(done)
+	ctx = store.WithBackgroundDB(ctx)
 	ticker := time.NewTicker(pruneEvery)
 	defer ticker.Stop()
 	prune := func() {
@@ -480,7 +481,7 @@ func (s *Store) Prune(ctx context.Context) error {
 		return nil
 	}
 	cutoff := s.now().Add(-s.retention).UnixMilli()
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := store.WorkDB(ctx, s.db).BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}

@@ -1463,8 +1463,11 @@ func (s *Service) pluginBrowseQuery(ctx context.Context, v *core.User, lib core.
 			return q, false
 		}
 	}
-	ex := s.d.PageExclusions(ctx, v, s.d.PluginLibraries.RootMediaType(ctx, lib))
-	if ex.Err != nil || len(ex.Keys) > maxIndexedExclusionSet || len(ex.ExcludeGenres) > 64 {
+	ex, err := reqmemo.Do(ctx, fmt.Sprintf("experience:plugin-browse-exclusions:%p:%p:%d", s, v, lib.ID), func() (LibraryPageExclusions, error) {
+		ex := s.d.PageExclusions(ctx, v, s.d.PluginLibraries.RootMediaType(ctx, lib))
+		return ex, ex.Err
+	})
+	if err != nil || len(ex.Keys) > maxIndexedExclusionSet || len(ex.ExcludeGenres) > 64 {
 		return q, false
 	}
 	shareCap, pushable := pluginShareCap(ex.Movie, ex.Television)
@@ -3057,11 +3060,18 @@ func (s *Service) pluginLibraryCandidateRowsForTab(ctx context.Context, v *core.
 				if err != nil {
 					return frontend.PluginShelfRows{}, declaredShelves, isDefaultTab, fmt.Errorf("read plugin shelf resume items: %w", err)
 				}
+				// Only this shelf's library participates in authorization.
+				for key, piv := range pivs {
+					if piv.Library.ID != lib.ID || piv.SkipContinue {
+						delete(pivs, key)
+					}
+				}
+				allowed := s.allowedPluginViews(ctx, v, pivs, nil)
 				var cont []core.Title
 				seenShows := map[core.RatingKey]bool{}
 				for _, k := range keys {
 					piv, ok := pivs[k]
-					if !ok || piv.Library.ID != lib.ID || piv.SkipContinue || !s.pluginItemAllowed(ctx, v, piv) {
+					if !ok || !allowed[k] {
 						continue
 					}
 					if len(contScope.allowedLevels) > 0 && piv.Title.KindLevel != "" && !contScope.allowedLevels[piv.Title.KindLevel] {
@@ -3103,7 +3113,7 @@ func (s *Service) pluginLibraryCandidateRowsForTab(ctx context.Context, v *core.
 			return scanCtx
 		})
 		scanTruncated = scanTruncated || page.ScanTruncated
-		budgetExpired = budgetExpired || (page.ScanTruncated && scanCtx.Err() == context.DeadlineExceeded)
+		budgetExpired = budgetExpired || (page.ScanTruncated && scanCtx != nil && scanCtx.Err() == context.DeadlineExceeded)
 		return page, err
 	}
 	finish := func() (frontend.PluginShelfRows, bool, bool, error) {
@@ -3134,6 +3144,54 @@ func (s *Service) pluginLibraryCandidateRowsForTab(ctx context.Context, v *core.
 	if lvl := p.roleLevel(core.RolePlaylist); lvl != "" {
 		generic = append(generic, candidateQuery{id: rowPrefix + "playlists", title: "Playlists", kind: "playlists", purpose: frontend.RowRecommendation,
 			q: frontend.ItemQuery{Level: lvl, Sort: core.SortAdded, Desc: true, Limit: rowLimit, PluginScanLimit: rowScanLimit, NoTotal: true, SuppressExpand: true}})
+	}
+
+	// Share indexed shelf probes and hydrate their union once. Queries that
+	// need a projected policy or last-viewed semantics keep the existing scan.
+	browseShelves := func(queries []candidateQuery) ([]core.Page, error) {
+		var batchPages []PluginBrowsePage
+		batchSlot := make([]int, len(queries))
+		for i := range batchSlot {
+			batchSlot[i] = -1
+		}
+		if batcher, ok := s.d.PluginLibraries.(PluginBatchBrowseLibraries); ok && len(queries) > 1 {
+			var batchQs []frontend.ItemQuery
+			for idx, cq := range queries {
+				if cq.q.Sort.IsLastViewed() {
+					continue
+				}
+				if sqlQ, sqlOK := s.pluginBrowseQuery(ctx, v, lib, cq.q); sqlOK && sqlQ.Limit > 0 {
+					batchSlot[idx] = len(batchQs)
+					batchQs = append(batchQs, sqlQ)
+				}
+			}
+			if len(batchQs) > 1 {
+				pages, err := batcher.BrowseBatch(ctx, lib, batchQs)
+				if err != nil {
+					return nil, fmt.Errorf("browse plugin shelf batch: %w", err)
+				}
+				if len(pages) != len(batchQs) {
+					return nil, fmt.Errorf("browse plugin shelf batch: got %d pages for %d queries", len(pages), len(batchQs))
+				}
+				batchPages = pages
+			}
+		}
+
+		results := make([]core.Page, len(queries))
+		for idx, cq := range queries {
+			if slot := batchSlot[idx]; slot >= 0 && batchPages != nil {
+				p := batchPages[slot]
+				results[idx] = core.Page{Items: p.Items, Total: p.Total, TotalExact: p.TotalExact, ScanTruncated: lib.Source == core.LibraryCollection && len(p.Items) < cq.q.Limit && p.NextCursor != ""}
+				scanTruncated = scanTruncated || results[idx].ScanTruncated
+				continue
+			}
+			page, err := browseShelf(cq.q)
+			if err != nil {
+				return nil, fmt.Errorf("browse plugin shelf %s: %w", cq.id, err)
+			}
+			results[idx] = page
+		}
+		return results, nil
 	}
 
 	// Plugin-declared shelves (tab-specific or library-level) replace the
@@ -3186,45 +3244,9 @@ func (s *Service) pluginLibraryCandidateRowsForTab(ctx context.Context, v *core.
 		// The library's own rows read first and show after the shelves.
 		queries = append(append([]candidateQuery(nil), generic...), queries...)
 
-		var batchPages []PluginBrowsePage
-		batchSlot := make([]int, len(queries))
-		for i := range batchSlot {
-			batchSlot[i] = -1
-		}
-		if batcher, ok := s.d.PluginLibraries.(PluginBatchBrowseLibraries); ok && len(queries) > 1 {
-			var batchQs []frontend.ItemQuery
-			for idx, cq := range queries {
-				if cq.q.Sort.IsLastViewed() {
-					continue
-				}
-				if sqlQ, sqlOK := s.pluginBrowseQuery(ctx, v, lib, cq.q); sqlOK && sqlQ.Limit > 0 {
-					batchSlot[idx] = len(batchQs)
-					batchQs = append(batchQs, sqlQ)
-				}
-			}
-			if len(batchQs) > 1 {
-				pages, err := batcher.BrowseBatch(ctx, lib, batchQs)
-				if err != nil {
-					return frontend.PluginShelfRows{}, true, isDefaultTab, fmt.Errorf("browse plugin shelf batch: %w", err)
-				}
-				if len(pages) != len(batchQs) {
-					return frontend.PluginShelfRows{}, true, isDefaultTab, fmt.Errorf("browse plugin shelf batch: got %d pages for %d queries", len(pages), len(batchQs))
-				}
-				batchPages = pages
-			}
-		}
-
-		results := make([]core.Page, len(queries))
-		for idx, cq := range queries {
-			if slot := batchSlot[idx]; slot >= 0 && batchPages != nil {
-				results[idx].Items = batchPages[slot].Items
-				continue
-			}
-			page, err := browseShelf(cq.q)
-			if err != nil {
-				return frontend.PluginShelfRows{}, true, isDefaultTab, fmt.Errorf("browse plugin shelf %s: %w", cq.id, err)
-			}
-			results[idx] = page
+		results, err := browseShelves(queries)
+		if err != nil {
+			return frontend.PluginShelfRows{}, true, isDefaultTab, err
 		}
 		for i := range queries {
 			idx := (i + len(generic)) % len(queries) // shelves, then the library's own rows
@@ -3238,29 +3260,17 @@ func (s *Service) pluginLibraryCandidateRowsForTab(ctx context.Context, v *core.
 		return finish()
 	}
 
-	// 2. Newest, Recently added and Playlists.
-	for _, cq := range generic {
-		page, err := browseShelf(cq.q)
-		if err != nil {
-			return frontend.PluginShelfRows{}, false, isDefaultTab, fmt.Errorf("browse plugin shelf %s: %w", cq.id, err)
-		}
-		appendRow(cq.id, cq.title, cq.purpose, cq.layout, cq.kind, page)
+	// Newest, Recently Added, Playlists, and the optional Top Rated shelf.
+	if slices.Contains(p.Sorts, "rating") && len(rows)+len(generic) < maxCandidates {
+		generic = append(generic, candidateQuery{id: rowPrefix + "rating", title: "Top Rated", purpose: frontend.RowRecommendation, kind: "topRated",
+			q: frontend.ItemQuery{Sort: core.SortRating, Desc: true, Limit: rowLimit, PluginScanLimit: rowScanLimit, SuppressExpand: true, NoTotal: true}})
 	}
-
-	// 4. Top rated (when rating is a declared sort).
-	if slices.Contains(p.Sorts, "rating") && len(rows) < maxCandidates {
-		page, pErr := browseShelf(frontend.ItemQuery{
-			Sort:            core.SortRating,
-			Desc:            true,
-			Limit:           rowLimit,
-			PluginScanLimit: rowScanLimit,
-			SuppressExpand:  true,
-			NoTotal:         true,
-		})
-		if pErr != nil {
-			return frontend.PluginShelfRows{}, false, isDefaultTab, fmt.Errorf("browse top rated plugin shelf: %w", pErr)
-		}
-		appendRow(rowPrefix+"rating", "Top Rated", frontend.RowRecommendation, "", "topRated", page)
+	pages, err := browseShelves(generic)
+	if err != nil {
+		return frontend.PluginShelfRows{}, false, isDefaultTab, err
+	}
+	for i, cq := range generic {
+		appendRow(cq.id, cq.title, cq.purpose, cq.layout, cq.kind, pages[i])
 	}
 
 	// 5. Facet shelves: a few from the first declared facet, then a few from
@@ -3287,36 +3297,35 @@ func (s *Service) pluginLibraryCandidateRowsForTab(ctx context.Context, v *core.
 				return frontend.PluginShelfRows{}, false, isDefaultTab, fmt.Errorf("read plugin shelf facet %s: %w", facet.ID, bErr)
 			}
 			pool := dailyFacetPool(buckets, lib.ID, facet.ID, day, pluginFacetPoolSize)
+			pool = pool[:min(len(pool), pluginFacetProbes)]
 			added := 0
-			for tried, b := range pool {
-				if len(rows) >= maxCandidates || added >= pluginFacetShelves || tried >= pluginFacetProbes {
-					break
+			for len(pool) > 0 && added < pluginFacetShelves && len(rows) < maxCandidates {
+				// Probe only as many buckets as could still become shelves.
+				n := min(len(pool), pluginFacetShelves-added, maxCandidates-len(rows))
+				queries := make([]candidateQuery, 0, n)
+				for _, b := range pool[:n] {
+					title := b.Label
+					if isOriginFacetKey(facet.ID) {
+						title = "From " + b.Label
+					}
+					queries = append(queries, candidateQuery{
+						id: rowPrefix + "facet:" + facet.ID + ":" + b.ID, title: title, purpose: frontend.RowRecommendation, kind: "facet",
+						q: frontend.ItemQuery{
+							Sort: core.SortReleased, Desc: true, Limit: rowLimit, PluginScanLimit: rowScanLimit, NoTotal: true, SuppressExpand: true,
+							Filter: core.Filter{Facets: map[string][]string{facet.ID: {b.ID}}},
+						},
+					})
 				}
-				page, pErr := browseShelf(frontend.ItemQuery{
-					Sort:            core.SortReleased,
-					Desc:            true,
-					Limit:           rowLimit,
-					PluginScanLimit: rowScanLimit,
-					NoTotal:         true,
-					SuppressExpand:  true,
-					Filter: core.Filter{
-						Facets: map[string][]string{facet.ID: {b.ID}},
-					},
-				})
-				if pErr != nil {
-					return frontend.PluginShelfRows{}, false, isDefaultTab, fmt.Errorf("browse plugin shelf facet %s: %w", facet.ID, pErr)
+				pool = pool[n:]
+				pages, err := browseShelves(queries)
+				if err != nil {
+					return frontend.PluginShelfRows{}, false, isDefaultTab, err
 				}
-				if len(page.Items) == 0 {
-					continue
-				}
-				title := b.Label
-				if isOriginFacetKey(facet.ID) {
-					title = "From " + b.Label
-				}
-				before := len(rows)
-				appendRow(rowPrefix+"facet:"+facet.ID+":"+b.ID, title, frontend.RowRecommendation, "", "facet", page)
-				if len(rows) > before {
-					added++
+				for i, cq := range queries {
+					if len(pages[i].Items) > 0 {
+						appendRow(cq.id, cq.title, cq.purpose, cq.layout, cq.kind, pages[i])
+						added++
+					}
 				}
 			}
 		}

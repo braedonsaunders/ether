@@ -1967,43 +1967,49 @@ func (s *Server) filterSectionMembers(ctx context.Context, sec Section, items []
 // scopedSectionMembers reports whether its result must replace the input.
 // A failed lookup returns an empty result to suppress unverified candidates.
 func (s *Server) scopedSectionMembers(ctx context.Context, sec Section, items []frontend.Title) ([]frontend.Title, bool) {
-	if len(items) == 0 || sec.PluginID != "" || s.exp() == nil {
+	keep := s.sectionMemberFilter(ctx, sec, items)
+	if keep == nil {
 		return nil, false
+	}
+	return slices.DeleteFunc(slices.Clone(items), func(title frontend.Title) bool {
+		return !keep(title)
+	}), true
+}
+
+func (s *Server) sectionMemberFilter(ctx context.Context, sec Section, items []frontend.Title) func(frontend.Title) bool {
+	if len(items) == 0 || sec.PluginID != "" {
+		return nil
 	}
 	sr, ok := s.exp().(frontend.LibraryScopeReader)
-	if !ok {
-		return nil, false
-	}
 	libID := sectionLibraryID(sec)
-	if libID == 0 {
-		return nil, false
+	if !ok || libID == 0 {
+		return nil
 	}
-	keys := make([]frontend.RatingKey, len(items))
-	for i := range items {
-		k := items[i].Key
-		if (items[i].Type == frontend.TypeSeason || items[i].Type == frontend.TypeEpisode) && items[i].ShowKey != 0 {
-			k = items[i].ShowKey
+	target := func(title frontend.Title) frontend.RatingKey {
+		if (title.Type == frontend.TypeSeason || title.Type == frontend.TypeEpisode) && title.ShowKey != 0 {
+			return title.ShowKey
 		}
-		keys[i] = k
+		return title.Key
+	}
+	keys := make([]frontend.RatingKey, 0, len(items))
+	seen := make(map[frontend.RatingKey]bool, len(items))
+	for _, item := range items {
+		key := target(item)
+		if !seen[key] {
+			keys = append(keys, key)
+			seen[key] = true
+		}
 	}
 	members, scoped, err := sr.LibraryMembers(ctx, libID, keys)
 	if err != nil {
-		return nil, true
+		return func(frontend.Title) bool { return false }
 	}
 	if !scoped {
-		return nil, false
+		return nil
 	}
-	out := make([]frontend.Title, 0, len(items))
-	for i := range items {
-		k := items[i].Key
-		if (items[i].Type == frontend.TypeSeason || items[i].Type == frontend.TypeEpisode) && items[i].ShowKey != 0 {
-			k = items[i].ShowKey
-		}
-		if members[k] || (items[i].Key.IsLocalPersonalKey() && items[i].LibraryID == libID) {
-			out = append(out, items[i])
-		}
+	return func(title frontend.Title) bool {
+		return members[target(title)] || title.Key.IsLocalPersonalKey() && title.LibraryID == libID
 	}
-	return out, true
 }
 
 func (s *Server) sectionSearch(w http.ResponseWriter, r *http.Request, sec Section, t frontend.MediaType, query string, mc *model.MediaContainer) {

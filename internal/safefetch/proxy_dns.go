@@ -54,7 +54,8 @@ func privateIPLiteral(host string) bool {
 
 func localProxyName(host string) bool {
 	return host == "localhost" || strings.HasSuffix(host, ".localhost") ||
-		strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".lan")
+		strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".lan") ||
+		host == "home.arpa" || strings.HasSuffix(host, ".home.arpa")
 }
 
 func validateProxyDestination(u *url.URL) error {

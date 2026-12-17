@@ -314,6 +314,7 @@ func TestPluginNZBConformance(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		t.Cleanup(items.Close)
 		opener := NewKindResolver(KindResolverDeps{Items: items, Indexer: mgr, PluginNZBs: mgr, Engine: &keylessCheckEngine{}})
 		t.Cleanup(opener.Close)
 		item := core.KindItem{Ref: core.NewItemRef("plugin.one", "music", "track1")}

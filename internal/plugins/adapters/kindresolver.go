@@ -2292,6 +2292,9 @@ func (r *KindResolver) resolveIndexerSearch(ctx context.Context, pluginID string
 		var statuses []core.IndexerSearchStatus
 		if dir, ok := r.indexer.(core.IndexerDirectory); ok {
 			statuses = dir.EnabledIndexerStatuses(core.IndexerStatusSkipped)
+			for i := range statuses {
+				statuses[i].Reason = core.IndexerSkipReasonBudget
+			}
 		}
 		return core.SourceResolveResult{Candidates: []core.SourceCandidate{}, Indexers: statuses}, nil
 	}
@@ -2373,6 +2376,7 @@ func (r *KindResolver) resolveIndexerSearch(ctx context.Context, pluginID string
 					IndexerID: name,
 					Indexer:   name,
 					Status:    core.IndexerStatusSkipped,
+					Reason:    core.IndexerSkipReasonFiltered,
 					MS:        0,
 				}},
 			}, nil

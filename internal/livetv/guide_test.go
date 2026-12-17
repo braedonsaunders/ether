@@ -569,6 +569,7 @@ func TestGzipGuideURLAndDecompressedCap(t *testing.T) {
 // Data imported before guide channels were persisted keeps working: the guide
 // channel list falls back to programme channel ids until the next refresh.
 func TestLegacyGuideDataWithoutGuideChannels(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	db, err := sql.Open("sqlite", "file::memory:")
 	if err != nil {

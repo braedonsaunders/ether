@@ -380,6 +380,7 @@ type homeTitleCard struct {
 	Summary        string   `json:"summary,omitempty"`
 	Poster         string   `json:"poster,omitempty"`
 	Backdrop       string   `json:"backdrop,omitempty"`
+	NetworkTile    bool     `json:"networkTile,omitempty"`
 	Rating         float64  `json:"rating,omitempty"`
 	ContentRating  string   `json:"contentRating,omitempty"`
 	RuntimeMinutes int      `json:"runtimeMinutes,omitempty"`

@@ -62,9 +62,10 @@ func (s *Server) projectFileAvailability(r *http.Request, mc *model.MediaContain
 	if len(order) == 0 {
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), s.cfg().Plex.FileCheckTimeoutOrDefault())
+	requestCtx := r.Context()
+	ctx, cancel := context.WithTimeout(requestCtx, s.cfg().Plex.FileCheckTimeoutOrDefault())
 	defer cancel()
-	pr := FromContext(ctx)
+	pr := FromContext(requestCtx)
 	if len(mc.Metadata) > 1 || libraryToolClient(pr) || (pr != nil && pr.versionDiscoveryOnPlay) {
 		// Plex apps ask checkFiles for the one detail page a viewer opened.
 		// A batched lookup (/library/metadata/1,2,…?checkFiles=1), or any
@@ -114,7 +115,7 @@ dispatch:
 			// where plezyFirstPlay waits on the probe (#618, #678). A
 			// missing verdict still stamps, so Play stays hidden
 			// for a Part proven gone.
-			if live && plezyClient(pr) && !s.plezyPartProbed(ctx, pr, part) {
+			if live && plezyClient(pr) && !s.plezyPartProbed(requestCtx, pr, part) {
 				anyUnprobed = true
 				continue
 			}

@@ -275,7 +275,7 @@ func New(db *sql.DB, opts Options) *Service {
 const claimTimeout = 10 * time.Minute
 
 func (s *Service) channels(ctx context.Context) ([]Channel, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT config FROM notify_channels ORDER BY id`)
+	rows, err := store.WorkDB(ctx, s.db).QueryContext(ctx, `SELECT config FROM notify_channels ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
@@ -419,7 +419,7 @@ func (s *Service) Save(ctx context.Context, c Channel) error {
 	if err != nil {
 		return err
 	}
-	_, err = s.db.ExecContext(ctx, `INSERT INTO notify_channels(id,config) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET config=excluded.config`, c.ID, raw)
+	_, err = store.WorkDB(ctx, s.db).ExecContext(ctx, `INSERT INTO notify_channels(id,config) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET config=excluded.config`, c.ID, raw)
 	if err == nil {
 		s.refreshMonitor()
 	}
@@ -436,7 +436,7 @@ func (s *Service) Emit(ctx context.Context, e Event) error {
 	}
 	// Commit every destination together. A failed fan-out can be retried
 	// without duplicating notifications already queued for earlier channels.
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := store.WorkDB(ctx, s.db).BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
@@ -652,6 +652,7 @@ func (s *Service) TitleAvailable(ctx context.Context, title string) error {
 // Run is the single queue consumer. Failed sends are recorded without automatic
 // retry, avoiding duplicate delivery when an upstream timeout is ambiguous.
 func (s *Service) Run(ctx context.Context) {
+	ctx = store.WithBackgroundDB(ctx)
 	healthTicker := time.NewTicker(30 * time.Second)
 	defer healthTicker.Stop()
 	_ = s.SampleHealth(ctx)
@@ -701,11 +702,11 @@ func (s *Service) Drain(ctx context.Context) error {
 	nowTime := s.opts.Now()
 	staleClaimCutoff := nowTime.Add(-claimTimeout).Unix()
 	var hasStaleSending bool
-	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM notify_queue WHERE status='sending' AND claimed_at<?)`, staleClaimCutoff).Scan(&hasStaleSending); err != nil {
+	if err := store.WorkDB(ctx, s.db).QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM notify_queue WHERE status='sending' AND claimed_at<?)`, staleClaimCutoff).Scan(&hasStaleSending); err != nil {
 		return err
 	}
 	if hasStaleSending {
-		if _, err := s.db.ExecContext(ctx, `UPDATE notify_queue SET status='failed',error='Delivery interrupted; receipt unknown' WHERE status='sending' AND claimed_at<?`, staleClaimCutoff); err != nil {
+		if _, err := store.WorkDB(ctx, s.db).ExecContext(ctx, `UPDATE notify_queue SET status='failed',error='Delivery interrupted; receipt unknown' WHERE status='sending' AND claimed_at<?`, staleClaimCutoff); err != nil {
 			return err
 		}
 	}
@@ -714,11 +715,11 @@ func (s *Service) Drain(ctx context.Context) error {
 	budgetCutoff := nowTime.Add(-deliveryBudgetWindow).Unix()
 	const expired = `status IN ('sent','failed','cancelled') AND created<? AND attempted<=?`
 	var hasExpired bool
-	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM notify_queue WHERE `+expired+`)`, retentionCutoff, budgetCutoff).Scan(&hasExpired); err != nil {
+	if err := store.WorkDB(ctx, s.db).QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM notify_queue WHERE `+expired+`)`, retentionCutoff, budgetCutoff).Scan(&hasExpired); err != nil {
 		return err
 	}
 	if hasExpired {
-		_, err = s.db.ExecContext(ctx, `DELETE FROM notify_queue WHERE `+expired, retentionCutoff, budgetCutoff)
+		_, err = store.WorkDB(ctx, s.db).ExecContext(ctx, `DELETE FROM notify_queue WHERE `+expired, retentionCutoff, budgetCutoff)
 		return err
 	}
 	return nil

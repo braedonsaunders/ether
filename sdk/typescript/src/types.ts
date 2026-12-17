@@ -1411,7 +1411,7 @@ export interface IndexerSearchStatus {
   results?: number;
   /** Elapsed milliseconds until this indexer answered, failed, timed out, or the caller stopped waiting (0 for skipped). */
   ms?: number;
-  /** Machine-readable skip reason when status is "skipped" automatically (for example "paused_backoff" while in circuit-breaker backoff after repeated failures/timeouts). */
+  /** Plain explanation when status is "skipped", or "paused_backoff" during circuit-breaker backoff. */
   reason?: string;
   /** Sanitized short error code when status is "error". */
   error?: string;
@@ -1993,10 +1993,20 @@ export interface SourceSearchRequest {
 /** Answers with lazy streams, owner-granted files, torrents or Usenet releases. */
 export type SourceSearchResponse = StreamResponse;
 
-/** GET /ether/nzb/{id} for an NZB a category search supplied by route ID. Return the XML document as text. */
+/** GET /ether/nzb/{id} for an NZB a category search supplied by route ID. Return XML text or a download URL. */
 export interface SourceNZBRequest {
   id: string;
 }
+
+/** Asks Ether to download and keep an NZB up to 50 MiB. */
+export interface SourceNZBDownload {
+  /** HTTP(S) URL on a host listed in permissions.network. */
+  url: string;
+  /** Archive password, overriding the search result's password when set. */
+  password?: string;
+}
+
+export type SourceNZBResponse = string | SourceNZBDownload;
 
 /** GET /ether/files/{id} for a lazy release a search answered. */
 export interface ReleaseFilesRequest {

@@ -67,6 +67,19 @@ func HasQuotaBudget(ctx context.Context) bool {
 	return q
 }
 func IsBackgroundCheck(ctx context.Context) bool { return ctx.Value(backgroundBudgetKey{}) != nil }
+
+type unattendedMediaKey struct{}
+
+// WithUnattendedMedia marks media work owned by a background job with no
+// viewer waiting for the bytes and no play intent for the source.
+func WithUnattendedMedia(ctx context.Context) context.Context {
+	return context.WithValue(ctx, unattendedMediaKey{}, true)
+}
+
+func IsUnattendedMedia(ctx context.Context) bool {
+	return ctx.Value(unattendedMediaKey{}) == true
+}
+
 func SpendBackground(ctx context.Context, resource, source string, amount int64) error {
 	if b, ok := ctx.Value(backgroundBudgetKey{}).(BackgroundBudget); ok {
 		if err := b(ctx, resource, source, amount); err != nil {
@@ -241,6 +254,9 @@ func MeteredUsenetBody(ctx context.Context) bool { return ctx.Value(meteredUsene
 // belongs to the engine, without tying that worker to one waiter's cancellation.
 // A quota-bearing budget (WithQuotaBudget) stays one.
 func InheritBackground(dst, src context.Context) context.Context {
+	if IsUnattendedMedia(src) {
+		dst = WithUnattendedMedia(dst)
+	}
 	if observe, ok := src.Value(backgroundSpendObserverKey{}).(func(string, string, int64)); ok {
 		dst = WithBackgroundSpendObserver(dst, observe)
 	}

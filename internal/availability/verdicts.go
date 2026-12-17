@@ -385,7 +385,7 @@ func titleDigest(t *core.Title) string {
 		directors[i] = d.Name
 	}
 	b, _ := json.Marshal([]any{t.Key, t.Type, t.IDs, t.ShowKey, t.ShowIDs, t.ShowTitle, t.ShowOriginalTitle, t.ShowYear,
-		t.Season, t.Episode, t.AbsoluteEpisode, t.Title, t.OriginalTitle, t.Year, t.Released, t.Runtime, t.Genres,
+		t.Season, t.Episode, t.AbsoluteEpisode, t.Title, t.OriginalTitle, t.Year, t.Released, t.PrimaryReleased, t.FirstPublicScreening, t.Runtime, t.Genres,
 		t.Keywords, t.AlternativeTitles, t.ShowAlternativeTitles, t.Countries, t.Language, directors})
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:])

@@ -204,7 +204,7 @@ func (c *Catalog) foldLibraryTallies(ctx context.Context) (int64, error) {
 	for _, tally := range libraryTallies {
 		for ctx.Err() == nil {
 			var pending int
-			err := c.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM (SELECT 1 FROM `+tally.name+`_delta LIMIT 1) p`).Scan(&pending)
+			err := store.WorkDB(ctx, c.db).QueryRowContext(ctx, `SELECT COUNT(*) FROM (SELECT 1 FROM `+tally.name+`_delta LIMIT 1) p`).Scan(&pending)
 			if err != nil {
 				return moved, err
 			}
@@ -227,7 +227,7 @@ func (c *Catalog) foldLibraryTallies(ctx context.Context) (int64, error) {
 
 func (c *Catalog) foldTallyChunk(ctx context.Context, tally libraryTally, limit int) (n int64, err error) {
 	d := store.DialectOf(c.db)
-	tx, err := c.db.BeginTx(ctx, nil)
+	tx, err := store.WorkDB(ctx, c.db).BeginTx(ctx, nil)
 	if err != nil {
 		return 0, err
 	}

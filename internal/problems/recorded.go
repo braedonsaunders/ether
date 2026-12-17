@@ -135,11 +135,11 @@ func (s *Service) RecordOwner(ctx context.Context, rec Recorded) (string, error)
 	timeline := append([]TimelineEntry{first}, earlier...)
 	timeline = append(timeline, steps...)
 	timeline = append(timeline, last)
-	for _, st := range timeline {
-		st.Detail = scrubDetail(st.Detail)
-		if _, err := s.addStep(ctx, tx, id, st); err != nil {
-			return "", err
-		}
+	for i := range timeline {
+		timeline[i].Detail = scrubDetail(timeline[i].Detail)
+	}
+	if _, err := s.addSteps(ctx, tx, id, timeline); err != nil {
+		return "", err
 	}
 	if err := tx.Commit(); err != nil {
 		return "", err

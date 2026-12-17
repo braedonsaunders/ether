@@ -203,6 +203,10 @@ jobs:
           - os: ubuntu-latest
             shard: rest-p
           - os: ubuntu-latest
+            shard: adapters-k
+          - os: ubuntu-latest
+            shard: adapters-other
+          - os: ubuntu-latest
             shard: pluginitems-a-l
           - os: ubuntu-latest
             shard: pluginitems-m-z
@@ -465,7 +469,7 @@ jobs:
             # close to a 20-minute -race budget while sharing one runner
             # (run 42559337527): each heavy package gets its own shard, and
             # catalog's large-catalogue tests (tens of thousands of titles)
-            # get one more. The large shard includes race-instrumented fixture loading.
+            # get one more.
             plex)
               run_ci_check go test -race -timeout 20m ./internal/frontends/plex/...
               ;;
@@ -473,7 +477,13 @@ jobs:
               run_ci_check go test -race -timeout 20m ./internal/catalog -skip 'Large|^TestSearchQualityGate$'
               ;;
             catalog-large)
-              run_ci_check go test -race -timeout 30m ./internal/catalog -run 'Large|^TestSearchQualityGate$'
+              # Prepare a fresh SQLite image from this checkout's migrations
+              # and library before instrumenting the search gate itself.
+              snapshot="$RUNNER_TEMP/search-gate-library.db"
+              run_ci_check env ETHER_SEARCH_GATE_WRITE_SNAPSHOT="$snapshot" go test -v -count=1 ./internal/catalog -run '^TestSearchGateWriteSnapshot$'
+              if finish_ci_checks; then
+                run_ci_check env ETHER_SEARCH_GATE_SNAPSHOT="$snapshot" go test -race -v -timeout 30m ./internal/catalog -run 'Large|^TestSearchQualityGate$'
+              fi
               ;;
             protocols)
               run_ci_check go test -race -timeout 20m ./internal/frontends/... ./internal/resolver/... ./internal/debrid/...
@@ -492,6 +502,17 @@ jobs:
               fi
               run_ci_check go test -race -timeout 20m -run "$pattern" ./internal/pluginitems
               ;;
+            adapters-k|adapters-other)
+              # Under -race the package needs 880-1200 s on a shared rest-p
+              # runner (run 49945779203 timed out at 20 minutes). Its
+              # TestKind* half and the remainder each take about half.
+              if [ "$SHARD" = adapters-k ]; then
+                pattern='^TestK'
+              else
+                pattern='^(Test[^K]|Fuzz|Example)'
+              fi
+              run_ci_check go test -race -timeout 20m -run "$pattern" ./internal/plugins/adapters
+              ;;
             rest|rest-p|rest-n-z)
               # Run 48727540558 spent nearly 33 minutes testing these
               # packages. The internal/p* group alone accounted for over
@@ -500,7 +521,7 @@ jobs:
               pkgs=$(go list ./... | grep -vE '/ether/internal/(app|transcode|playback|usenet|plex|frontends|catalog|resolver|debrid|livetv)($|/)')
               case "$SHARD" in
                 rest)      pkgs=$(printf '%s\n' "$pkgs" | grep -vE '/ether/internal/[n-z]') ;;
-                rest-p)    pkgs=$(printf '%s\n' "$pkgs" | grep -E '/ether/internal/p' | grep -vE '/ether/internal/pluginitems$') ;;
+                rest-p)    pkgs=$(printf '%s\n' "$pkgs" | grep -E '/ether/internal/p' | grep -vE '/ether/internal/(pluginitems|plugins/adapters)$') ;;
                 rest-n-z)  pkgs=$(printf '%s\n' "$pkgs" | grep -E '/ether/internal/[noq-z]') ;;
               esac
               # shellcheck disable=SC2086 # one argument per package

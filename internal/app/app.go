@@ -117,6 +117,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -270,8 +271,8 @@ type App struct {
 	// membership (a duplicate node identity); nil on a standalone server.
 	clusterFatal chan error
 	// dbAvail is this node's view of shared-database reachability: the
-	// heartbeat and the outboxes that hold progress, resume and play
-	// records through an outage report to it. Nil on a standalone server.
+	// dedicated monitor updates it for the outboxes and owner status.
+	// Nil for SQLite.
 	dbAvail  *store.Availability
 	dbOutage *startup.DatabaseOutage
 	// draining is set while this node drains before installing an update
@@ -674,7 +675,7 @@ func New(ctx context.Context, opts Options) (_ *App, err error) {
 	a.db, dialect, err = store.OpenWithRetry(auth.WithAccountLanguage(dbCtx, cfg.Catalog.Language), store.Options{
 		DataDir: opts.DataDir, Driver: dbCfg.Driver, URL: dbCfg.URL,
 		Logger: a.log.With("component", "store"), MigrationGate: gate,
-		SnapshotFiles: snapshotFiles, Progress: a.storeProgress, DeferPlannerStats: true,
+		SnapshotFiles: snapshotFiles, Progress: a.storeProgress, DeferPlannerStats: true, DeferPostgresIndexes: true,
 		DeferMigrationScan: backgroundUpgrade, DeferredSQLiteIndex: deferredIndex,
 	}, store.RetryOptions{
 		MinBackoff: a.opts.DBRetryMin, MaxBackoff: a.opts.DBRetryMax,
@@ -717,6 +718,7 @@ func New(ctx context.Context, opts Options) (_ *App, err error) {
 	a.closers = append(a.closers, func() { a.db.Close() })
 	if dialect == store.Postgres {
 		if err := a.startDatabaseMonitor(ctx, dbCfg.URL); err != nil {
+			a.Close()
 			return nil, err
 		}
 	}
@@ -1046,10 +1048,11 @@ func (a *App) applyConfig(c config.Config) {
 	a.debrid.UpdateConfig(c.Debrid)
 	a.resolver.UpdateConfig(sources)
 	a.catalog.UpdateConfig(c.Catalog)
+	previousCache := a.runningCacheConfig()
 	a.configureCache(c.Cache)
 	c.Cache = a.runningCacheConfig()
 	a.engine.UpdatePlaybackReadAhead(c.Cache.PlaybackReadAhead())
-	if a.cachefill != nil {
+	if a.cachefill != nil && !reflect.DeepEqual(previousCache, c.Cache) {
 		a.cachefill.Wake()
 	}
 	a.playback.SetConfig(c)
@@ -1272,9 +1275,6 @@ func (a *App) Run(ctx context.Context) error {
 	uiURL := fmt.Sprintf("http://localhost:%d/ether/", front.activeConsolePort())
 	a.log.Info("Ether listening", "addr", addr.String(), "ui", uiURL,
 		"version", a.opts.Version, "spike", a.spikeLibrary != nil)
-	if a.dbAvail != nil && !a.clustered() {
-		background.start(func() { a.monitorStandalonePostgres(ctx) })
-	}
 	background.start(func() { lane.Run(ctx, a.log.With("component", "lane")) })
 	background.start(func() { debrid.RunClaimShadow(ctx, a.log.With("component", "debrid")) })
 	background.start(func() { a.warmPlaybackPolicy(ctx) })
@@ -1301,6 +1301,7 @@ func (a *App) Run(ctx context.Context) error {
 	// Every node that serves search keeps its own long-tail index.
 	background.start(func() { a.catalog.RunTail(ctx) })
 	background.start(func() { a.catalog.RunPostgresSearchIndexes(ctx) })
+	background.start(func() { a.runDeferredPostgresIndexes(ctx) })
 	background.start(func() { vault.RunPostgresSearchIndexes(ctx, a.db, a.log) })
 	if parityRunCatalogueWorkers() {
 		background.start(func() { a.cluster.RunAsLeader(ctx, "catalogue sync", a.catalog.RunFeatureWorkers) })
@@ -1556,7 +1557,7 @@ func (a *App) housekeeping(ctx context.Context) {
 				a.pluginsRT.librarySchedules.check()
 			}
 			err := receiptSweep.pass(ctx, a.cluster.IsLeader(), time.Now, func(ctx context.Context, now time.Time, shard int64) error {
-				_, err := experience.PruneReceiptShard(ctx, a.db, now, shard)
+				_, err := experience.PruneReceiptShard(ctx, store.BackgroundDB(a.db), now, shard)
 				return err
 			})
 			if err != nil && ctx.Err() == nil {
@@ -1566,7 +1567,7 @@ func (a *App) housekeeping(ctx context.Context) {
 		case <-pins.C:
 			if a.cluster.IsLeader() {
 				pruneCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-				_, err := capability.PruneExpired(pruneCtx, a.db, time.Now())
+				_, err := capability.PruneExpired(pruneCtx, store.BackgroundDB(a.db), time.Now())
 				cancel()
 				if err != nil && ctx.Err() == nil {
 					a.log.Warn("ticket maintenance failed", "err", err)

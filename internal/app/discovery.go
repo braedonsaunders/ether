@@ -103,7 +103,7 @@ func (a *App) buildDiscovery() {
 			}
 			return a.availability.WatchlistEvidence(ctx, title)
 		},
-		OnAdded:        a.cachefill.Wake,
+		OnAdded:        a.cachefill.WakeIntents,
 		ResumeSchedule: a.clustered(), // a new leader continues the schedule
 		OnAvailable: func(ctx context.Context, userID int64, key core.RatingKey) {
 			warmKey := key
@@ -120,7 +120,7 @@ func (a *App) buildDiscovery() {
 			if err != nil {
 				a.log.Warn("queue watchlist warm intent", "err", err)
 			}
-			a.cachefill.Wake()
+			a.cachefill.WakeIntents()
 			a.onWatchlistAvailable(ctx, userID, key)
 			if a.personalize != nil {
 				a.personalize.InvalidateViewerOwnerRows(userID)

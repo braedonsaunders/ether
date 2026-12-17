@@ -322,27 +322,25 @@ func (c *Catalog) BulkTags(ctx context.Context, keys []core.RatingKey, add, remo
 // OwnerTagsMany reads committed tags for a batch of title and parent keys.
 func (c *Catalog) OwnerTagsMany(ctx context.Context, keys []core.RatingKey) (map[core.RatingKey][]string, error) {
 	tags := make(map[core.RatingKey][]string, len(keys))
-	for chunk := range store.Chunks(keys, inlineKeyLimit) {
-		err := func() error {
-			filter, args := c.keyMembership("key", false, chunk)
-			rows, err := c.db.QueryContext(ctx, "SELECT key,tag FROM catalog_owner_tags WHERE "+filter, args...)
-			if err != nil {
-				return err
-			}
-			defer rows.Close()
-			for rows.Next() {
-				var key core.RatingKey
-				var tag string
-				if err := rows.Scan(&key, &tag); err != nil {
-					return err
-				}
-				tags[key] = append(tags[key], tag)
-			}
-			return rows.Err()
-		}()
-		if err != nil {
+	if len(keys) == 0 {
+		return tags, nil
+	}
+	filter, args := c.keyMembership("key", false, keys)
+	rows, err := c.db.QueryContext(ctx, "SELECT key,tag FROM catalog_owner_tags WHERE "+filter, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var key core.RatingKey
+		var tag string
+		if err := rows.Scan(&key, &tag); err != nil {
 			return nil, err
 		}
+		tags[key] = append(tags[key], tag)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
 	}
 	return tags, nil
 }

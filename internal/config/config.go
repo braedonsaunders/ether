@@ -452,9 +452,10 @@ type UsenetProvider struct {
 	Username    string `json:"username"`
 	Password    string `json:"password"`
 	Connections int    `json:"connections"`
-	// Priority: lower is tried first. Block accounts set Backfill.
+	// Priority: lower is tried first.
 	Priority int  `json:"priority"`
-	Backfill bool `json:"backfill"` // only used for articles missing elsewhere
+	Backfill bool `json:"backfill"` // reserved for misses and throughput escalation
+	Metered  bool `json:"metered"`  // throughput escalation only at critical runway
 	Enabled  bool `json:"enabled"`
 	// MinIdle overrides Usenet.MinIdle for this provider: 0 = inherit the
 	// global setting, positive = that many warm connections, negative =
@@ -1700,6 +1701,9 @@ func decodeStartupConfig(defaults Config, b []byte) (Config, bool, error) {
 		return Config{}, false, fmt.Errorf("invalid data after the top-level value")
 	}
 	dropped := migrateMediaDelivery(file)
+	if migrateUsenetMetered(file) {
+		dropped = true
+	}
 	if stripFrontendServerNames(file) {
 		dropped = true
 	}

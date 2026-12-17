@@ -980,9 +980,7 @@ func (e *Engine) bodyPart(ctx context.Context, pf *postedFile, i int, id string,
 	}
 	if fo.throughputCursor != nil && fo.meter != nil && fo.meter.owner != nil &&
 		prio != core.PriorityPrefetch && fo.allowance == nil && !core.IsBackgroundCheck(ctx) {
-		if route := fo.meter.owner.throughputRoute(fo.throughputCursor, prio); route.PreferBackup {
-			ctx = core.WithUsenetThroughputRoute(ctx, route)
-		}
+		ctx = core.WithUsenetThroughputRoute(ctx, fo.meter.owner.throughputRoute(fo.throughputCursor, prio))
 	}
 	started := fo.meter.begin()
 	ctx = core.WithProviderMissHint(ctx, &pf.misses)

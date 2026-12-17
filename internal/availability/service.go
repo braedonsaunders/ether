@@ -21,6 +21,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/debrid"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
 	"github.com/braedonsaunders/ether/internal/schedule"
 	"github.com/braedonsaunders/ether/internal/store"
@@ -40,14 +41,15 @@ type Validator interface {
 	VerifyFeedCandidate(context.Context, *core.Title, core.Release) error
 }
 type Deps struct {
-	DB         *sql.DB
-	Config     func() config.Config
-	Feeds      Feeds
-	Catalog    Catalog
-	Validator  Validator
-	Seal       func(string) (string, error)
-	Open       func(string) (string, error)
-	CacheCheck func(context.Context, []string) (map[string]bool, bool)
+	DB              *sql.DB
+	Config          func() config.Config
+	Feeds           Feeds
+	Catalog         Catalog
+	Validator       Validator
+	Seal            func(string) (string, error)
+	Open            func(string) (string, error)
+	CacheCheck      func(context.Context, []string) (map[string]bool, bool)
+	CacheCheckFiles func(context.Context, []string) (map[string]bool, map[string][][]debrid.File, bool)
 	// CachedRelease reports a provider-confirmed cached file without a request.
 	CachedRelease func(core.Release) bool
 	PackFiles     func(context.Context, core.Release) (func(*core.ReleaseTarget) bool, bool)
@@ -618,7 +620,7 @@ func (s *Service) verifyPass(parent context.Context, freeOnly bool) (bool, error
 	// Filter metered work before ranking per title or taking the global batch.
 	// A batched torrent lookup uses the provider request budget only.
 	protocols := []any{core.ProtocolHTTP}
-	if s.d.CacheCheck != nil && s.usable(core.ProtocolTorrent) {
+	if s.hasTorrentCacheCheck() && s.usable(core.ProtocolTorrent) {
 		protocols = append(protocols, core.ProtocolTorrent)
 	}
 	addSource := func(f core.ReleaseFeed) {
@@ -683,6 +685,7 @@ func (s *Service) verifyPass(parent context.Context, freeOnly bool) (bool, error
 	var eligible []queued
 	hashes := []string{}
 	cacheTargets := make(map[queued]spendingTarget)
+	fileTargets := make(map[queued]*core.ReleaseTarget)
 	fresh := map[core.RatingKey]bool{}
 	for _, k := range s.verifiedKeys(parent) {
 		fresh[k] = true
@@ -705,7 +708,7 @@ func (s *Service) verifyPass(parent context.Context, freeOnly bool) (bool, error
 		if protocol == "" {
 			protocol = f.Protocol
 		}
-		if !ok || f.Generation != q.generation || (q.source != "probe" && !selected(cfg.IndexerIDs, q.source)) || e != nil || !s.usable(protocol) || unverifiableHTTPStream(r, protocol) || (protocol == core.ProtocolTorrent && (r.InfoHash == "" || s.d.CacheCheck == nil)) {
+		if !ok || f.Generation != q.generation || (q.source != "probe" && !selected(cfg.IndexerIDs, q.source)) || e != nil || !s.usable(protocol) || unverifiableHTTPStream(r, protocol) || (protocol == core.ProtocolTorrent && (r.InfoHash == "" || !s.hasTorrentCacheCheck())) {
 			_, e = s.db.ExecContext(parent, `UPDATE availability_releases SET next_check=?,policy=? WHERE id=? AND rating_key=? AND source_id=? AND generation=? AND revision=?`, now+3600, policy, q.id, q.key, q.source, q.generation, q.revision)
 			if e != nil {
 				return false, e
@@ -723,7 +726,7 @@ func (s *Service) verifyPass(parent context.Context, freeOnly bool) (bool, error
 			}
 			continue
 		}
-		_, reason, e := s.d.Validator.FeedCandidate(parent, t, r)
+		accepted, reason, e := s.d.Validator.FeedCandidate(parent, t, r)
 		if e != nil {
 			return false, e
 		}
@@ -753,6 +756,7 @@ func (s *Service) verifyPass(parent context.Context, freeOnly bool) (bool, error
 		if protocol == core.ProtocolTorrent && r.InfoHash != "" {
 			hashes = append(hashes, r.InfoHash)
 			cacheTargets[q] = spendingTarget{title: *t, releaseName: r.Name}
+			fileTargets[q] = accepted.Target
 		}
 		if len(eligible) >= 24 {
 			break
@@ -762,13 +766,13 @@ func (s *Service) verifyPass(parent context.Context, freeOnly bool) (bool, error
 	if len(work) == 0 {
 		return true, nil
 	}
-	if len(hashes) > 0 && s.d.CacheCheck != nil {
+	if len(hashes) > 0 && s.hasTorrentCacheCheck() {
 		if _, c := s.discoverySnap(); !s.checksEnabled(c) || (s.d.Active != nil && s.d.Active()) {
 			return false, nil
 		}
 		opCtx, op := s.startSpending(parent, "cache", "")
 		bctx, cancel := context.WithTimeout(s.budgetContext(opCtx, verifyCheck), 15*time.Second)
-		cached, definitive := s.d.CacheCheck(bctx, hashes)
+		cached, files, definitive := s.checkTorrentCache(bctx, hashes)
 		cancel()
 		var answers []spendingAnswer
 		for _, q := range work {
@@ -790,9 +794,14 @@ func (s *Service) verifyPass(parent context.Context, freeOnly bool) (bool, error
 				kept = append(kept, q)
 				continue
 			}
-			isCached := r.InfoHash != "" && (cached[r.InfoHash] || cached[strings.ToLower(r.InfoHash)])
+			hash := strings.ToLower(r.InfoHash)
+			isCached := hash != "" && (cached[r.InfoHash] || cached[hash])
+			var cacheRejection string
+			if isCached {
+				cacheRejection = cachedTorrentRejection(cacheTargets[q].title, fileTargets[q], files[hash], nowTime)
+			}
 			switch {
-			case isCached:
+			case isCached && cacheRejection == "":
 				verifiedTS := s.now().Unix()
 				retry := s.now().Add(6 * time.Hour).Unix()
 				applied, e := s.completeObservation(parent, q, "verified", "Cached by a configured debrid provider", r.ID, policy, verifiedTS, retry, 1, savedSourceCheck{verifiedTS, "verified", input.checkScopes.torrent})
@@ -804,8 +813,9 @@ func (s *Service) verifyPass(parent context.Context, freeOnly bool) (bool, error
 					r.ID = q.id
 					s.publishConsoleEvidence(parent, q.key, r, q.source, policy, 1)
 				}
-			case definitive:
-				applied, e := s.completeObservation(parent, q, "unavailable", "Not cached by the configured debrid providers", r.ID, policy, 0, now+3600, 0, savedSourceCheck{now, "unavailable", input.checkScopes.torrent})
+			case cacheRejection != "" || definitive:
+				reason := cmp.Or(cacheRejection, "Not cached by the configured debrid providers")
+				applied, e := s.completeObservation(parent, q, "unavailable", reason, r.ID, policy, 0, now+3600, 0, savedSourceCheck{now, "unavailable", input.checkScopes.torrent})
 				if e != nil {
 					return false, e
 				}

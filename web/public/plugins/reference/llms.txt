@@ -624,7 +624,9 @@ stores the NZB and uses the owner's Usenet provider for checks and playback.
 Build an ID-based result with `sourceNZBStream` (TypeScript), `SourceNZBStream`
 (Go), or `source_nzb_stream` (Python). Use a stable ID for the document and its
 password. Ether keeps the stored document outside the vault storage cap and
-reuses it on later plays. Include the manifest's `stream` resource if your
+reuses it on later plays. The NZB route can return XML or a download URL on
+the plugin's approved network list. Use `{ url, password? }` in TypeScript or
+`SourceNZBURL` in Go for documents up to 50 MiB. Include the manifest's `stream` resource if your
 category search plugin also answers by title ID.
 See [the NZB example](../docs/plugin-kinds.md#supply-an-nzb-from-a-category-search).
 

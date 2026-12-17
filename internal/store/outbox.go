@@ -236,10 +236,12 @@ func (ob *Outbox[K, V]) Write(ctx context.Context, key K, v V) (queued bool, err
 	cancel()
 	contention := IsDatabaseWriteContention(err)
 	unavailable := (IsUnavailable(err) || contention) && !closed
-	if unavailable && !contention {
-		ob.avail.Fail(err)
-	} else if err == nil {
-		ob.avail.OK()
+	if ob.avail != nil && !ob.avail.probeOnly {
+		if unavailable && !contention {
+			ob.avail.Fail(err)
+		} else if err == nil {
+			ob.avail.OK()
+		}
 	}
 	var discarded []V
 	defer func() { ob.discard(discarded) }()
@@ -529,7 +531,7 @@ func (ob *Outbox[K, V]) flush(ctx context.Context, closing bool) (result outboxF
 			return result
 		}
 		if err != nil && (IsRetryableWrite(err) || timedOut && errors.Is(err, sql.ErrTxDone) || ob.o.Retry != nil && ob.o.Retry(err)) {
-			if ctx.Err() == nil && !IsDatabaseWriteContention(err) {
+			if ob.avail != nil && !ob.avail.probeOnly && ctx.Err() == nil && !IsDatabaseWriteContention(err) {
 				ob.avail.Fail(err)
 			}
 			ob.mu.Lock()
@@ -562,7 +564,9 @@ func (ob *Outbox[K, V]) flush(ctx context.Context, closing bool) (result outboxF
 			if held {
 				result.heldWritten++
 			}
-			ob.avail.OK()
+			if ob.avail != nil && !ob.avail.probeOnly {
+				ob.avail.OK()
+			}
 		} else if removed {
 			ob.log.Warn("store: dropping a held write the database rejected", "err", err)
 			if ob.o.Discard != nil {

@@ -13,6 +13,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/contentrating"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/tmdb"
 )
 
@@ -240,7 +241,7 @@ func (c *Catalog) rankRatings(ctx context.Context) error {
 
 // rankRatingsBatch reads at most one key range and commits only changed ranks.
 func (c *Catalog) rankRatingsBatch(ctx context.Context, first int64) (last int64, count int, err error) {
-	rows, err := c.db.QueryContext(ctx, `SELECT key, content_rating, enforcement_rating, content_rating_rank
+	rows, err := store.WorkDB(ctx, c.db).QueryContext(ctx, `SELECT key, content_rating, enforcement_rating, content_rating_rank
 		FROM catalog_titles WHERE key>=? ORDER BY key LIMIT ?`, first, ratingRankBatchSize)
 	if err != nil {
 		return 0, 0, err
@@ -268,7 +269,7 @@ func (c *Catalog) rankRatingsBatch(ctx context.Context, first int64) (last int64
 	// Match the labels observed by the read so a concurrent rating write
 	// keeps the rank it derived from its new labels.
 	values := strings.TrimSuffix(strings.Repeat("(CAST(? AS BIGINT),CAST(? AS TEXT),CAST(? AS TEXT),CAST(? AS INTEGER)),", len(args)/4), ",")
-	res, err := c.db.ExecContext(ctx, `WITH changed(key, display, enforcement, rank) AS (VALUES `+values+`)
+	res, err := store.WorkDB(ctx, c.db).ExecContext(ctx, `WITH changed(key, display, enforcement, rank) AS (VALUES `+values+`)
 		UPDATE catalog_titles AS t SET content_rating_rank=changed.rank FROM changed
 		WHERE t.key BETWEEN ? AND ? AND t.key=changed.key
 			AND t.content_rating=changed.display AND t.enforcement_rating=changed.enforcement
@@ -317,7 +318,7 @@ func (c *Catalog) backfillChildRatings(ctx context.Context) error {
 // childRatingsBatch covers the next series after key after: it returns how
 // many series it read and the last key.
 func (c *Catalog) childRatingsBatch(ctx context.Context, after int64) (int, int64, error) {
-	rows, err := c.db.QueryContext(ctx, `SELECT key,content_rating,content_rating_source,enforcement_rating,certifications FROM catalog_titles
+	rows, err := store.WorkDB(ctx, c.db).QueryContext(ctx, `SELECT key,content_rating,content_rating_source,enforcement_rating,certifications FROM catalog_titles
 		WHERE type='show' AND key>? ORDER BY key ASC LIMIT ?`, after, childRatingsBatch)
 	if err != nil {
 		return 0, 0, err
@@ -339,7 +340,7 @@ func (c *Catalog) childRatingsBatch(ctx context.Context, after int64) (int, int6
 	if err := rows.Err(); err != nil || len(batch) == 0 {
 		return 0, 0, err
 	}
-	tx, err := c.db.BeginTx(ctx, nil)
+	tx, err := store.WorkDB(ctx, c.db).BeginTx(ctx, nil)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -450,7 +451,7 @@ func (c *Catalog) refreshTypeRatings(ctx context.Context, src ratingsTMDB, tv bo
 			break
 		}
 	}
-	rows, err := c.db.QueryContext(ctx, `SELECT key,type,tmdb_id FROM catalog_titles`+c.indexedBy("catalog_titles_rating_sweep")+` WHERE key>? AND type=? AND detail=1 AND tmdb_id>0 AND manual_type=''
+	rows, err := store.WorkDB(ctx, c.db).QueryContext(ctx, `SELECT key,type,tmdb_id FROM catalog_titles`+c.indexedBy("catalog_titles_rating_sweep")+` WHERE key>? AND type=? AND detail=1 AND tmdb_id>0 AND manual_type=''
 		ORDER BY key ASC LIMIT ?`, cursor, demandMediaType(tv), limit)
 	if err != nil {
 		return 0, err
@@ -575,7 +576,7 @@ func (c *Catalog) storeRating(ctx context.Context, key core.RatingKey, show bool
 		args = append(args, enf)
 	}
 	args = append(args, certsJSON, certsJSON)
-	res, err := c.db.ExecContext(ctx, q, args...)
+	res, err := store.WorkDB(ctx, c.db).ExecContext(ctx, q, args...)
 	if err != nil {
 		return err
 	}
@@ -598,7 +599,7 @@ func (c *Catalog) ApplyProviderCertification(ctx context.Context, key core.Ratin
 		return nil
 	}
 	var value, source, certsRaw string
-	err := c.db.QueryRowContext(ctx, `SELECT content_rating,content_rating_source,certifications FROM catalog_titles WHERE key=?`, int64(key)).Scan(&value, &source, &certsRaw)
+	err := store.WorkDB(ctx, c.db).QueryRowContext(ctx, `SELECT content_rating,content_rating_source,certifications FROM catalog_titles WHERE key=?`, int64(key)).Scan(&value, &source, &certsRaw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
@@ -624,7 +625,7 @@ func (c *Catalog) UnratedTitles(ctx context.Context, after core.RatingKey, limit
 	if limit <= 0 {
 		return nil, nil
 	}
-	rows, err := c.db.QueryContext(ctx, `SELECT key,type,tmdb_id,imdb FROM catalog_titles
+	rows, err := store.WorkDB(ctx, c.db).QueryContext(ctx, `SELECT key,type,tmdb_id,imdb FROM catalog_titles
 		WHERE key>? AND type IN ('movie','show') AND browsable=1 AND adult=0 AND detail=1 AND content_rating_rank=0 AND manual_type=''
 		ORDER BY key ASC LIMIT ?`, int64(after), limit)
 	if err != nil {

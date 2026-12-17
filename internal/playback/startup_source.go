@@ -154,7 +154,7 @@ func (m *Manager) finishStartupAttempt(attempt context.Context, progress *startu
 func (m *Manager) noteSlowStartupSource(s *session, res *core.Resolution, timeout startupTimeout) {
 	var releaseID, label string
 	if res != nil {
-		releaseID, label = res.Release.ID, releaseLabel(res.Release)
+		releaseID, label = res.Release.ID, timelineReleaseName(res.Release)
 	}
 	m.log.Info("playback candidate deadline expired", "session", s.id, "release", releaseID,
 		"phase", timeout.phase, "rule", timeout.rule, "bytes_received", timeout.received, "bytes_read", timeout.read)

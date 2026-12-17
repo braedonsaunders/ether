@@ -10,6 +10,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/catalog"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/debrid"
 	"github.com/braedonsaunders/ether/internal/resolver"
 	"github.com/braedonsaunders/ether/internal/store"
 )
@@ -152,8 +153,12 @@ func TestStickyGateInvariants(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertBoth("unverified pre-date torrent before CacheCheck", preDebrid, false)
-	x.s.d.CacheCheck = func(_ context.Context, hashes []string) (map[string]bool, bool) {
-		return map[string]bool{"deadbeef": true}, true
+	// Bravo Signal's home release is still ahead, so the cached copy must
+	// also list a matching video file before it opens the gate.
+	x.s.d.CacheCheckFiles = func(_ context.Context, hashes []string) (map[string]bool, map[string][][]debrid.File, bool) {
+		return map[string]bool{"deadbeef": true}, map[string][][]debrid.File{
+			"deadbeef": {{{Path: "Bravo.Signal.2026.1080p.WEB-DL.mkv", Size: 6 << 30}}},
+		}, true
 	}
 	// Spend all remaining NNTP health checks so only debrid CacheCheck can open it.
 	x.v.failure = core.ErrArticleMissing

@@ -412,6 +412,7 @@ function PageRowView({
   const landscape =
     row.present.card === "landscape" ||
     (!row.present.card && (row.kind === "continue" || row.kind === "up-next"));
+  const wideTiles = landscape || (posters.length > 0 && posters.every((item) => item.networkTile));
   const live = isLiveRowKind(row.kind);
   return (
     <section
@@ -579,7 +580,7 @@ function PageRowView({
           className={cn(
             "mt-3",
             "grid auto-rows-[0] grid-rows-[auto] gap-x-2.5 overflow-hidden",
-            landscape
+            wideTiles
               ? "grid-cols-[repeat(auto-fill,minmax(10rem,1fr))] sm:grid-cols-[repeat(auto-fill,minmax(12rem,1fr))]"
               : "grid-cols-[repeat(auto-fill,minmax(6.25rem,1fr))] sm:grid-cols-[repeat(auto-fill,minmax(7.5rem,1fr))]",
           )}
@@ -589,18 +590,25 @@ function PageRowView({
           ) : null}
           {posters.map((poster) => {
             const episode = poster.type === "episode";
+            const wide = landscape || poster.networkTile;
             return (
               <div key={poster.key} title={poster.title} className={"min-w-0"}>
                 <div
                   className={cn(
                     "relative overflow-hidden rounded-md bg-bg-subtle",
-                    landscape ? "aspect-video" : "aspect-[2/3] w-full",
+                    wide ? "aspect-video" : "aspect-[2/3] w-full",
                   )}
                 >
                   <Artwork
-                    src={landscape ? poster.backdrop : poster.poster}
-                    fallbackSrc={landscape ? poster.poster : undefined}
-                    imgClassName={live ? "object-contain p-2" : undefined}
+                    src={landscape && !poster.networkTile ? poster.backdrop : poster.poster}
+                    fallbackSrc={landscape && !poster.networkTile ? poster.poster : undefined}
+                    imgClassName={
+                      poster.networkTile
+                        ? "object-contain p-[12%]"
+                        : live
+                          ? "object-contain p-2"
+                          : undefined
+                    }
                     alt={poster.title}
                     title={poster.title}
                     className="size-full"

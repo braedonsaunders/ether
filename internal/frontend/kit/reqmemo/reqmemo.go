@@ -33,19 +33,30 @@ type memo struct {
 
 // With attaches an empty memo to ctx.
 func With(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	return context.WithValue(ctx, memoKey{}, &memo{m: map[string]entry{}})
+}
+
+func fromContext(ctx context.Context) *memo {
+	if ctx == nil {
+		return nil
+	}
+	m, _ := ctx.Value(memoKey{}).(*memo)
+	return m
 }
 
 // Active reports whether ctx carries a memo: a read request.
 func Active(ctx context.Context) bool {
-	m, _ := ctx.Value(memoKey{}).(*memo)
+	m := fromContext(ctx)
 	return m != nil
 }
 
 // Lookup returns a fresh value without loading a missing entry.
 func Lookup[T any](ctx context.Context, key string) (T, bool) {
 	var zero T
-	m, _ := ctx.Value(memoKey{}).(*memo)
+	m := fromContext(ctx)
 	if m == nil {
 		return zero, false
 	}
@@ -61,7 +72,7 @@ func Lookup[T any](ctx context.Context, key string) (T, bool) {
 // A failed load is not remembered. Callers must not change a returned value
 // that other callers share (copy slices and maps before changing them).
 func Do[T any](ctx context.Context, key string, load func() (T, error)) (T, error) {
-	m, _ := ctx.Value(memoKey{}).(*memo)
+	m := fromContext(ctx)
 	if m == nil {
 		return load()
 	}
@@ -85,7 +96,7 @@ func Do[T any](ctx context.Context, key string, load func() (T, error)) (T, erro
 
 // Forget drops key, for a request that writes what it read.
 func Forget(ctx context.Context, key string) {
-	if m, _ := ctx.Value(memoKey{}).(*memo); m != nil {
+	if m := fromContext(ctx); m != nil {
 		m.mu.Lock()
 		delete(m.m, key)
 		m.mu.Unlock()
@@ -94,7 +105,7 @@ func Forget(ctx context.Context, key string) {
 
 // ForgetPrefix drops every key starting with prefix.
 func ForgetPrefix(ctx context.Context, prefix string) {
-	if m, _ := ctx.Value(memoKey{}).(*memo); m != nil {
+	if m := fromContext(ctx); m != nil {
 		m.mu.Lock()
 		for k := range m.m {
 			if strings.HasPrefix(k, prefix) {

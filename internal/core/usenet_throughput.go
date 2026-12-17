@@ -8,10 +8,22 @@ import (
 // UsenetThroughputRoute describes how a playback fetch may borrow capacity.
 // The provider router still chooses a pool and admits the request normally.
 type UsenetThroughputRoute struct {
-	PreferBackup bool
-	AllowBlock   bool
-	UseBackup    func(primary, backup string)
+	PreferBackup  bool
+	Starting      bool // the router can start with the first available tier
+	AllowBackfill bool
+	AllowBlock    bool
+	UseBackup     func(primary, backup string, tier UsenetAssistTier) bool
+	// Consult on dispatch, including hedges started after the original route.
+	PrimaryOnly func() bool
 }
+
+type UsenetAssistTier uint8
+
+const (
+	UsenetAssistRegular UsenetAssistTier = iota
+	UsenetAssistBackfill
+	UsenetAssistMetered
+)
 
 type usenetThroughputRouteKey struct{}
 
@@ -26,9 +38,11 @@ func UsenetThroughputRouteFrom(ctx context.Context) UsenetThroughputRoute {
 
 // UsenetThroughputEvent is a change in backup usage for the current play.
 type UsenetThroughputEvent struct {
-	Recovered bool
-	Delivered float64 // bytes per second
-	Needed    float64 // bytes per second
+	Recovered       bool
+	Ineffective     bool
+	DeliveredBefore float64 // bytes per second
+	Delivered       float64 // bytes per second
+	Needed          float64 // bytes per second
 }
 
 // UsenetPlaybackDemand is attached to playback reads. EncoderSpeed is the

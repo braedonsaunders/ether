@@ -186,6 +186,11 @@ func tableContents(t *testing.T, db *sql.DB) map[string]string {
 			}
 			query = `SELECT ` + dims + `,SUM(n) FROM (SELECT ` + dims + `,n FROM ` + table + ` UNION ALL SELECT ` + dims + `,d FROM ` + table + `_delta) s GROUP BY ` + dims + ` HAVING SUM(n)<>0`
 		}
+		if table == "catalog_browsable_counts" {
+			// PostgreSQL writers each claim a free shard, so which shard holds
+			// a delta depends on the writer. Readers only use the per-type sum.
+			query = `SELECT type,SUM(n) FROM catalog_browsable_counts GROUP BY type HAVING SUM(n)<>0 ORDER BY type`
+		}
 		rows, err := db.Query(query)
 		if err != nil {
 			t.Fatal(err)

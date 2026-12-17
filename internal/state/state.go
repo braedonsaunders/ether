@@ -1536,7 +1536,7 @@ func (s *State) inProgress(ctx context.Context, userID int64, limit int, since, 
 		args = append(args, since.UnixNano(), at.UnixNano())
 	}
 	args = append(args, limit+len(pending))
-	rows, err := s.db.QueryContext(ctx, `SELECT rating_key, view_offset_ns, duration_ns, view_count, last_viewed_at, user_rating, updated_at,
+	rows, err := store.WorkDB(ctx, s.db).QueryContext(ctx, `SELECT rating_key, view_offset_ns, duration_ns, view_count, last_viewed_at, user_rating, updated_at,
 		reading_locator, reading_fraction, reading_label, reading_observed_at, reading_updated_at
 		FROM state_watch
 		WHERE user_id=? AND ((view_offset_ns>0 AND (`+resumable+` OR (reading_locator<>'' AND reading_fraction>0)))
@@ -1659,40 +1659,44 @@ func (s *State) WatchedEpisodes(ctx context.Context, userID int64) ([]core.Ratin
 // the (user_id, rating_key) primary key, so a list page reads only its own
 // shows' history, however long the viewer's history is.
 func (s *State) WatchedEpisodesOf(ctx context.Context, userID int64, shows []int64) ([]core.RatingKey, error) {
+	var ranges [][2]int64
+	seen := make(map[int64]bool, len(shows))
+	for _, show := range shows {
+		if show > 0 && !seen[show] {
+			seen[show] = true
+			ranges = append(ranges, [2]int64{int64(core.EpisodeKey(show, 0, 0)), int64(core.EpisodeKey(show, 999, 9999))})
+		}
+	}
+	if len(ranges) == 0 {
+		return nil, nil
+	}
+	encoded, _ := json.Marshal(ranges)
+	query := `SELECT w.rating_key FROM json_each(?) r CROSS JOIN state_watch w
+		WHERE w.user_id=? AND w.view_count>0
+		AND w.rating_key BETWEEN json_extract(r.value,'$[0]') AND json_extract(r.value,'$[1]')
+		ORDER BY w.rating_key`
+	if store.DialectOf(s.db) == store.Postgres {
+		query = `SELECT w.rating_key FROM json_array_elements(CAST(? AS JSON)) r(value)
+			CROSS JOIN LATERAL (SELECT rating_key FROM state_watch
+			WHERE user_id=? AND view_count>0
+			AND rating_key BETWEEN CAST(r.value->>0 AS BIGINT) AND CAST(r.value->>1 AS BIGINT)
+			OFFSET 0) w ORDER BY w.rating_key`
+	}
+	rows, err := s.db.QueryContext(ctx, query, string(encoded), userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
 	var out []core.RatingKey
-	const chunk = 200
-	for start := 0; start < len(shows); start += chunk {
-		part := shows[start:min(start+chunk, len(shows))]
-		ranges := make([]string, 0, len(part))
-		args := make([]any, 0, 1+2*len(part))
-		args = append(args, userID)
-		for _, show := range part {
-			if show <= 0 {
-				continue
-			}
-			ranges = append(ranges, "rating_key BETWEEN ? AND ?")
-			args = append(args, int64(core.EpisodeKey(show, 0, 0)), int64(core.EpisodeKey(show, 999, 9999)))
-		}
-		if len(ranges) == 0 {
-			continue
-		}
-		rows, err := s.db.QueryContext(ctx, `SELECT rating_key FROM state_watch WHERE user_id=? AND view_count>0 AND (`+strings.Join(ranges, " OR ")+`) ORDER BY rating_key`, args...)
-		if err != nil {
+	for rows.Next() {
+		var key core.RatingKey
+		if err := rows.Scan(&key); err != nil {
 			return nil, err
 		}
-		for rows.Next() {
-			var k int64
-			if err := rows.Scan(&k); err != nil {
-				rows.Close()
-				return nil, err
-			}
-			out = append(out, core.RatingKey(k))
-		}
-		err = rows.Err()
-		rows.Close()
-		if err != nil {
-			return nil, err
-		}
+		out = append(out, key)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
 	}
 	return out, nil
 }

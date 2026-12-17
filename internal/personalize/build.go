@@ -17,6 +17,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/recommend"
 	"github.com/braedonsaunders/ether/internal/reqmemo"
 	"github.com/braedonsaunders/ether/internal/schedule"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // ---- model cache and background builds ------------------------------------------
@@ -153,7 +154,7 @@ func (e *Engine) worker(ctx context.Context) {
 // meanwhile.
 func (e *Engine) buildAndStore(ctx context.Context, userID int64) (*userModel, error) {
 	start := time.Now()
-	bctx, cancel := context.WithTimeout(ctx, e.opts.BuildTimeout)
+	bctx, cancel := context.WithTimeout(store.WithBackgroundDB(ctx), e.opts.BuildTimeout)
 	defer cancel()
 	e.mu.Lock()
 	u, ok := e.users[userID]

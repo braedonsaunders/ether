@@ -14,8 +14,7 @@ import (
 // watch row with a view), by season, without reading the episodes. Aired
 // episodes released after settled, or named in judge, are not counted:
 // their keys are returned for the caller to judge one by one. A zero
-// settled counts every aired episode. One statement per airedManyBatch
-// shows.
+// settled counts every aired episode. One count statement covers all shows.
 func (c *Catalog) AiredEpisodeTallies(ctx context.Context, userID int64, shows []core.RatingKey, settled time.Time, judge []core.RatingKey) (map[core.RatingKey]core.AiredEpisodeTally, error) {
 	out := make(map[core.RatingKey]core.AiredEpisodeTally, len(shows))
 	var keys []core.RatingKey
@@ -41,8 +40,8 @@ func (c *Catalog) AiredEpisodeTallies(ctx context.Context, userID int64, shows [
 	}
 	day := time.Unix(asOf, 0).UTC().Format(time.DateOnly)
 	settledDay := time.Unix(settle, 0).UTC().Format(time.DateOnly)
-	for part := range store.Chunks(keys, airedManyBatch) {
-		scope, args, err := c.currentEpisodeScope(ctx, part)
+	if len(keys) > 0 {
+		scope, args, err := c.currentEpisodeScope(ctx, keys)
 		if err != nil {
 			return nil, err
 		}

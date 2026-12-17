@@ -388,7 +388,7 @@ func (p *Prefetcher) OnTimeline(user *core.User, key core.RatingKey, offset, dur
 	})
 }
 
-// WarmNow triggers a keep-warm pass without waiting for the interval.
+// WarmNow handles the owner’s explicit request to warm resume points.
 func (p *Prefetcher) WarmNow() {
 	select {
 	case p.warmC <- struct{}{}:
@@ -732,8 +732,11 @@ func (p *Prefetcher) warmLoop() {
 				t.Reset(min(left, schedule.MaxWait))
 				continue
 			}
+			p.prune()
+			deadline = schedule.New(p.opts.Now(), p.opts.WarmInterval)
+			t.Reset(min(p.opts.WarmInterval, schedule.MaxWait))
+			continue
 		case <-p.warmC:
-			t.Stop()
 		}
 		if p.ctx.Err() != nil {
 			return
@@ -744,9 +747,6 @@ func (p *Prefetcher) warmLoop() {
 			p.log.Warn("keep-warm pass failed", "err", err)
 		}
 		cancel()
-		p.prune()
-		deadline = schedule.New(p.opts.Now(), p.opts.WarmInterval)
-		t.Reset(min(p.opts.WarmInterval, schedule.MaxWait))
 	}
 }
 
@@ -806,6 +806,7 @@ func maxTime(a, b time.Time) time.Time {
 // warmResume only resolves after a stored source proves permanently broken.
 // An unstarted title or missing source never spends an indexer request.
 func (p *Prefetcher) warmResume(ctx context.Context, userID int64, key core.RatingKey, offset, duration time.Duration) error {
+	ctx = core.WithUnattendedMedia(ctx)
 	if out := outcomeFromContext(ctx); out != nil {
 		out.suppress = true // Retain the normal resume throttle even when no read is needed.
 	}

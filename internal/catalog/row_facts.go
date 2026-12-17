@@ -9,7 +9,6 @@ import (
 	"github.com/braedonsaunders/ether/internal/contentrating"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/reqmemo"
-	"github.com/braedonsaunders/ether/internal/store"
 )
 
 type requestRowFacts struct {
@@ -18,7 +17,7 @@ type requestRowFacts struct {
 }
 
 // LoadRowFacts is a bounded read at row assembly, never a visibility predicate.
-// Warm canonical titles reuse the catalogue cache. Each cold chunk reads release,
+// Warm canonical titles reuse the catalogue cache. One cold batch reads release,
 // home-release and mandatory safety facts together with indexed key lookups.
 // Missing remote summaries remain in memory until background mirroring succeeds.
 func (c *Catalog) LoadRowFacts(ctx context.Context, titles []core.Title) []core.Title {
@@ -50,9 +49,13 @@ func (c *Catalog) LoadRowFacts(ctx context.Context, titles []core.Title) []core.
 		}
 	}
 	enfCol := `CASE WHEN t.enforcement_rating<>'' THEN t.enforcement_rating WHEN t.content_rating='' AND (` + adultKeywordsExistsSQL("t.key") + `) THEN '` + contentrating.UncertifiedAdult + `' ELSE '' END`
-	for chunk := range store.Chunks(need, 200) {
-		args := keyArgs(chunk)
-		rows, err := c.db.QueryContext(ctx, `SELECT t.key,t.released_ts,t.year,t.adult,t.content_rating,`+enfCol+`,COALESCE(h.checked,0),COALESCE(h.earliest_ts,0),COALESCE(h.fallback_admitted,0) FROM catalog_titles t LEFT JOIN catalog_home_release h ON h.key=t.key WHERE t.key IN (`+placeholders(len(args))+`)`, args...)
+	if len(need) > 0 {
+		keys := make([]core.RatingKey, len(need))
+		for i, title := range need {
+			keys[i] = title.Key
+		}
+		where, args := c.keyMembership("t.key", false, keys)
+		rows, err := c.db.QueryContext(ctx, `SELECT t.key,t.released_ts,t.year,t.adult,t.content_rating,`+enfCol+`,COALESCE(h.checked,0),COALESCE(h.earliest_ts,0),COALESCE(h.fallback_admitted,0) FROM catalog_titles t LEFT JOIN catalog_home_release h ON h.key=t.key WHERE `+where, args...)
 		if err != nil {
 			memo.mu.Unlock()
 			return nil

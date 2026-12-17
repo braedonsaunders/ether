@@ -159,7 +159,7 @@ func (c *Catalog) SyncProgress() SyncProgress {
 func (c *Catalog) Run(ctx context.Context) {
 	// Everything Run starts is bulk work: it yields TMDB's budget to
 	// viewer-facing requests (tmdb.Background).
-	ctx = tmdb.Background(ctx)
+	ctx = tmdb.Background(store.WithBackgroundDB(ctx))
 	if err := c.rankRatings(ctx); err != nil && ctx.Err() == nil {
 		c.log.Error("catalog: re-rank content ratings", "err", err)
 	}
@@ -246,7 +246,7 @@ func (c *Catalog) Run(ctx context.Context) {
 // migrations on their own cadence. Full provider sweeps and popularity
 // ranking are invoked by scheduled maintenance.
 func (c *Catalog) RunFeatureWorkers(ctx context.Context) {
-	ctx = tmdb.Background(ctx)
+	ctx = tmdb.Background(store.WithBackgroundDB(ctx))
 	if err := c.rankRatings(ctx); err != nil && ctx.Err() == nil {
 		c.log.Error("catalog: re-rank content ratings", "err", err)
 	}
@@ -287,7 +287,7 @@ func (c *Catalog) Maintain(ctx context.Context) error {
 
 // MaintainWithRetry records the earliest retry allowed by the maintenance schedule.
 func (c *Catalog) MaintainWithRetry(ctx context.Context, retryAt time.Time) error {
-	ctx = tmdb.Background(ctx)
+	ctx = tmdb.Background(store.WithBackgroundDB(ctx))
 	var errs []error
 	if err := c.syncWithRetry(ctx, func(err error) time.Time {
 		if err != nil && ctx.Err() == nil {
@@ -405,7 +405,7 @@ func (c *Catalog) reserveSync(ctx context.Context, trigger string) (func(), erro
 func (c *Catalog) runSync(ctx context.Context, nextRetry func(error) time.Time) error {
 	c.fill.batch.Lock()
 	defer c.fill.batch.Unlock()
-	ctx = tmdb.Background(ctx)
+	ctx = tmdb.Background(store.WithBackgroundDB(ctx))
 	attempt := c.SyncProgress()
 	if attempt.Trigger == "manual" {
 		ctx = context.WithValue(ctx, manualSyncKey{}, true)
@@ -418,7 +418,7 @@ func (c *Catalog) runSync(ctx context.Context, nextRetry func(error) time.Time) 
 	}
 	var err error
 	if attempt.Trigger == "manual" {
-		_, err = c.db.ExecContext(ctx, `DELETE FROM catalog_meta WHERE k='sync_resume'`)
+		_, err = store.WorkDB(ctx, c.db).ExecContext(ctx, `DELETE FROM catalog_meta WHERE k='sync_resume'`)
 	}
 	if err == nil {
 		var resumeCtx context.Context
@@ -429,7 +429,7 @@ func (c *Catalog) runSync(ctx context.Context, nextRetry func(error) time.Time) 
 	}
 	if err == nil {
 		c.setProgress(func(p *SyncProgress) { p.Phase = "saving" })
-		tx, txErr := c.db.BeginTx(ctx, nil)
+		tx, txErr := store.WorkDB(ctx, c.db).BeginTx(ctx, nil)
 		if txErr == nil {
 			_, txErr = tx.ExecContext(ctx, `DELETE FROM catalog_meta WHERE k IN ('sync_resume','sync_error')`)
 			if txErr == nil {
@@ -542,7 +542,7 @@ func (c *Catalog) clearSyncError(ctx context.Context) {
 		}
 	})
 	if cleared {
-		if _, err := c.db.ExecContext(ctx, `DELETE FROM catalog_meta WHERE k='sync_error'`); err != nil {
+		if _, err := store.WorkDB(ctx, c.db).ExecContext(ctx, `DELETE FROM catalog_meta WHERE k='sync_error'`); err != nil {
 			c.log.Warn("catalog: clear sync error", "err", err)
 		}
 	}
@@ -875,7 +875,7 @@ func (c *Catalog) WarmDetails(ctx context.Context, limit int) (int, error) {
 		}
 		// The full limit each time: the recent releases come round again
 		// in the popularity read.
-		rows, err := c.db.QueryContext(ctx, q.sql, append(q.args, limit)...)
+		rows, err := store.WorkDB(ctx, c.db).QueryContext(ctx, q.sql, append(q.args, limit)...)
 		if err != nil {
 			return 0, err
 		}
@@ -936,7 +936,7 @@ func (c *Catalog) collectionDetailKeys(ctx context.Context, now int64, after cor
 	if err != nil || !tables["libraries"] || !tables["collections_members"] {
 		return nil, err
 	}
-	rows, err := c.db.QueryContext(ctx, `SELECT DISTINCT t.key
+	rows, err := store.WorkDB(ctx, c.db).QueryContext(ctx, `SELECT DISTINCT t.key
 		FROM libraries l JOIN collections_members cm ON cm.spec_id=l.collection_id
 		JOIN catalog_titles t ON t.key=cm.key AND t.type=l.media_type
 		WHERE l.source='collection' AND l.hidden=0 AND l.deleted=0 AND cm.shared=1
@@ -1072,7 +1072,7 @@ func (c *Catalog) hydratePersonCredits(ctx context.Context, client TMDB, pc pers
 	}
 
 	var have int
-	if err := c.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM (SELECT DISTINCT key FROM catalog_credits WHERE person_tmdb=? LIMIT 8) AS credited_titles`, personID).Scan(&have); err == nil && have >= 8 {
+	if err := store.WorkDB(ctx, c.db).QueryRowContext(ctx, `SELECT COUNT(*) FROM (SELECT DISTINCT key FROM catalog_credits WHERE person_tmdb=? LIMIT 8) AS credited_titles`, personID).Scan(&have); err == nil && have >= 8 {
 		stampHydrated()
 		return
 	}
@@ -1083,7 +1083,7 @@ func (c *Catalog) hydratePersonCredits(ctx context.Context, client TMDB, pc pers
 		return
 	}
 	var personName, personThumb, personIMDB string
-	_ = c.db.QueryRowContext(ctx, `SELECT name, thumb FROM catalog_credits WHERE person_tmdb=? AND name<>'' LIMIT 1`, personID).Scan(&personName, &personThumb)
+	_ = store.WorkDB(ctx, c.db).QueryRowContext(ctx, `SELECT name, thumb FROM catalog_credits WHERE person_tmdb=? AND name<>'' LIMIT 1`, personID).Scan(&personName, &personThumb)
 	if personName == "" {
 		if pd, ok := client.(personDetailsSource); ok {
 			if p, err := pd.PersonDetails(bctx, personID); err == nil && p != nil {
@@ -1161,7 +1161,7 @@ func (c *Catalog) storePersonCredits(ctx context.Context, personID int64, person
 		return nil
 	}
 	err := c.retryCatalogWrite(ctx, func(ctx context.Context) error {
-		tx, err := c.db.BeginTx(ctx, nil)
+		tx, err := store.WorkDB(ctx, c.db).BeginTx(ctx, nil)
 		if err != nil {
 			return err
 		}

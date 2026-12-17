@@ -226,6 +226,17 @@ func (a *App) renewDeferredUpdateLease(ctx context.Context, dbURL, selfID, versi
 	}
 }
 
+func (a *App) runDeferredPostgresIndexes(ctx context.Context) {
+	if store.DialectOf(a.db) != store.Postgres {
+		return
+	}
+	var gate store.MigrationGate
+	if a.clustered() {
+		gate = startupMigrationsGate(a.cluster.Self().ID, a.cfg.Get().Database.DeferMigrations, clusterLiveAfter, time.Now)
+	}
+	store.RunDeferredPostgresIndexes(ctx, a.db, gate, a.log)
+}
+
 // startupMigrationsGate makes the first Prism identity transition a stop-all
 // upgrade even when optional deferral is disabled. The epoch cannot serialize
 // membership writers in released binaries that predate auth/5. This prevents

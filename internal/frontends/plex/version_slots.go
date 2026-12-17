@@ -21,13 +21,13 @@ func versionIdentity(v frontend.ReleaseVariant) string {
 	return v.Release.ID
 }
 
-type slotMediaRender func(map[frontend.VariantRef]int64) []model.Media
+type slotMediaRender func(context.Context, map[frontend.VariantRef]int64) []model.Media
 
 // slotMediaPage collects the exact pairs used by a rendered page, then
 // finishes each row with the durable IDs assigned in that batch.
 type slotMediaPage struct {
 	refs   []frontend.VariantRef
-	finish []func(map[frontend.VariantRef]int64)
+	finish []func(context.Context, map[frontend.VariantRef]int64)
 }
 
 func (s *Server) finishSlotPage(ctx context.Context, pr *Request, page *slotMediaPage) {
@@ -39,7 +39,7 @@ func (s *Server) finishSlotPage(ctx context.Context, pr *Request, page *slotMedi
 		return
 	}
 	for _, finish := range page.finish {
-		finish(ids)
+		finish(ctx, ids)
 	}
 }
 

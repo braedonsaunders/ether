@@ -218,6 +218,7 @@ func mergeKnownTrailerFacts(dst *core.MediaInfo, prev core.MediaInfo) {
 // noteReleaseProbeMemory updates the in-memory content-ID probe cache without
 // performing any disk or database I/O (safe on the play path).
 func (m *Manager) noteReleaseProbeMemory(rel core.Release, rawPayload []byte, info core.MediaInfo) (core.MediaInfo, []string, bool) {
+	rel = releaseProbePayloadScope(rel, rawPayload)
 	facts, ok := persistedProbeFacts(info)
 	if !ok {
 		return core.MediaInfo{}, nil, false
@@ -248,6 +249,7 @@ func (m *Manager) persistReleaseProbe(ctx context.Context, rel core.Release, raw
 }
 
 func (m *Manager) saveReleaseProbe(ctx context.Context, rel core.Release, rawPayload []byte, info core.MediaInfo, deferred bool) {
+	rel = releaseProbePayloadScope(rel, rawPayload)
 	facts, ok := persistedProbeFacts(info)
 	keys := releaseProbeContentKeys(rel, rawPayload, m.deps.ContentIDOf)
 	if !ok || len(keys) == 0 {
@@ -709,33 +711,36 @@ func (m *Manager) cachedReleaseProbe(ctx context.Context, rel core.Release) (cor
 // cachedReleaseProbeForPayload returns durable container facts for an opened
 // release+payload using only content-verified keys (NZB message-ID hashes,
 // vault keys, and torrent info-hashes, scoped to the selected file/episode).
-func (m *Manager) cachedReleaseProbeForPayload(ctx context.Context, rel core.Release, rawPayload []byte) (core.MediaInfo, bool) {
+func (m *Manager) cachedReleaseProbeForPayload(ctx context.Context, rel core.Release, rawPayload []byte, size int64, protocol core.Protocol) (core.MediaInfo, bool) {
 	if m == nil {
 		return core.MediaInfo{}, false
 	}
 	keys := strongReleaseContentKeys(rel, rawPayload, m.deps.ContentIDOf)
-	if len(keys) == 0 {
-		return core.MediaInfo{}, false
-	}
 	if info, ok := m.cachedProbeByKeys(ctx, keys); ok {
-		return info, true
+		if facts, valid := validCachedPlaybackProbe(info, size, protocol); valid {
+			return facts, true
+		}
+		// An earlier key can describe a former file in a torrent. Keep
+		// looking for a correctly scoped row before opening ffprobe.
+		for _, key := range keys {
+			if info, found := m.cachedProbeByKeys(ctx, []string{key}); found {
+				if facts, valid := validCachedPlaybackProbe(info, size, protocol); valid {
+					return facts, true
+				}
+			}
+		}
 	}
 	if ts, ok := m.deps.Vault.(vault.TrackStore); ok {
 		if vk, season, episode := vaultTrackTarget(rel, rawPayload, m.deps.ContentIDOf); vk != "" {
 			if info, hit, err := ts.Tracks(ctx, vk, season, episode); err == nil && hit {
-				return core.CloneMediaInfo(info), true
+				return validCachedPlaybackProbe(info, size, protocol)
 			}
 		}
 	}
 	return core.MediaInfo{}, false
 }
 
-// strongReleaseContentKeys returns content-verified probe/index keys (exact
-// NZB message-ID hashes, vault keys, and torrent info-hashes, scoped to the
-// selected file/episode). Heuristic pre-fetch keys, bare release IDs, and
-// opaque non-NZB payload hashes are excluded so live playback never trusts a
-// payload-changed or heuristic cache entry.
-func strongReleaseContentKeys(rel core.Release, rawPayload []byte, contentIDOf func(string) string) []string {
+func releaseProbePayloadScope(rel core.Release, rawPayload []byte) core.Release {
 	if p, err := debrid.DecodePayload(rawPayload); err == nil && !p.IsDirect() {
 		if rel.TorrentInfoHash() == "" && p.InfoHash != "" {
 			rel.InfoHash = p.InfoHash
@@ -744,6 +749,16 @@ func strongReleaseContentKeys(rel core.Release, rawPayload []byte, contentIDOf f
 			rel.Target = p.Target
 		}
 	}
+	return rel
+}
+
+// strongReleaseContentKeys returns content-verified probe/index keys (exact
+// NZB message-ID hashes, vault keys, and torrent info-hashes, scoped to the
+// selected file/episode). Heuristic pre-fetch keys, bare release IDs, and
+// opaque non-NZB payload hashes are excluded so live playback never trusts a
+// payload-changed or heuristic cache entry.
+func strongReleaseContentKeys(rel core.Release, rawPayload []byte, contentIDOf func(string) string) []string {
+	rel = releaseProbePayloadScope(rel, rawPayload)
 	rel.InfoHash = rel.TorrentInfoHash()
 	if rel.Info.FullSeason && !rel.HasFileOrEpisodeScope() {
 		return nil
@@ -1489,7 +1504,11 @@ func (m *Manager) ProbeVersionHeaders(ctx context.Context, user *core.User, key 
 		}
 	}
 
-	if watcher, ok := m.deps.Resolver.(versionSlotWatcher); ok {
+	if core.LocalResponse(ctx) {
+		var variants []core.ReleaseVariant
+		variants, err = m.offeredVariantsForProbing(ctx, user, title, caps)
+		schedule(variants)
+	} else if watcher, ok := m.deps.Resolver.(versionSlotWatcher); ok {
 		req := m.versionProbeRequest(ctx, user, title, caps)
 		err = watcher.WatchVersionSlots(
 			core.WithoutLocalResponse(ctx),

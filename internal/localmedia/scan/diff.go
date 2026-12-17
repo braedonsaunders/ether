@@ -110,7 +110,7 @@ func (run *scanRun) listAndDiff(ctx context.Context, rel, diskRel, abs string, d
 		var linkTarget string
 		if IsLink(de.Type()) {
 			hasLinks = true
-			resolved, err := run.links.resolve(childAbs)
+			resolved, err := run.links.ResolveForScan(childAbs)
 			if err != nil {
 				run.skipLink(childRel, resolved, err)
 				if !errors.Is(err, ErrLinkOutside) {

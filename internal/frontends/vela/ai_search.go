@@ -57,7 +57,7 @@ func (i *instance) startAISearch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q := frontend.ItemQuery{Limit: 50, NoTotal: true}
-	kindLibrary, ok := i.applySearchKind(r, v, b.Kind, &q)
+	kindLibrary, ok := i.applySearchKind(r, v, b.Kind, nil, &q)
 	if !ok {
 		problem(w, 400, "request", "invalid_kind")
 		return

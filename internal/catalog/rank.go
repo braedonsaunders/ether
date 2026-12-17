@@ -211,7 +211,7 @@ func (c *Catalog) rankViewNames(ctx context.Context, pg bool, side string) (bool
 		q = `SELECT pg_get_viewdef('catalog_rank'::regclass)`
 	}
 	var def string
-	if err := c.db.QueryRowContext(ctx, q).Scan(&def); err != nil {
+	if err := store.WorkDB(ctx, c.db).QueryRowContext(ctx, q).Scan(&def); err != nil {
 		return false, err
 	}
 	return strings.Contains(def, "catalog_rank_"+side), nil
@@ -256,12 +256,13 @@ func (c *Catalog) RebuildRank(ctx context.Context) (RankRebuild, error) {
 // rebuildRank requires schemaWorkMu. Tier migration also calls it after
 // cleanup, before reporting completion, to replace its invalidated rank.
 func (c *Catalog) rebuildRank(ctx context.Context) (RankRebuild, error) {
+	ctx = store.WithBackgroundDB(ctx)
 	start := c.now()
 	began := time.Now()
 	var out RankRebuild
 	pg := store.DialectOf(c.db) == store.Postgres
 	exec := func(stmts ...string) error {
-		tx, err := c.db.BeginTx(ctx, nil)
+		tx, err := store.WorkDB(ctx, c.db).BeginTx(ctx, nil)
 		if err != nil {
 			return err
 		}
@@ -275,7 +276,7 @@ func (c *Catalog) rebuildRank(ctx context.Context) (RankRebuild, error) {
 	}
 	live := "a"
 	var v string
-	if err := c.db.QueryRowContext(ctx, `SELECT v FROM catalog_meta WHERE k='rank_side'`).Scan(&v); err == nil && v == "b" {
+	if err := store.WorkDB(ctx, c.db).QueryRowContext(ctx, `SELECT v FROM catalog_meta WHERE k='rank_side'`).Scan(&v); err == nil && v == "b" {
 		live = "b"
 	}
 	idle := map[string]string{"a": "b", "b": "a"}[live]
@@ -286,7 +287,7 @@ func (c *Catalog) rebuildRank(ctx context.Context) (RankRebuild, error) {
 	}
 	if pg {
 		// One rebuild at a time across a cluster's nodes.
-		conn, err := c.db.Conn(ctx)
+		conn, err := store.WorkDB(ctx, c.db).Conn(ctx)
 		if err != nil {
 			return out, err
 		}
@@ -332,13 +333,13 @@ func (c *Catalog) rebuildRank(ctx context.Context) (RankRebuild, error) {
 	last := int64(-1 << 62)
 	for {
 		var next sql.NullInt64
-		if err := c.db.QueryRowContext(ctx, `SELECT MAX(key) FROM (SELECT key FROM catalog_titles WHERE type IN ('movie','show') AND key>? ORDER BY key LIMIT ?) s`, last, rankChunk).Scan(&next); err != nil {
+		if err := store.WorkDB(ctx, c.db).QueryRowContext(ctx, `SELECT MAX(key) FROM (SELECT key FROM catalog_titles WHERE type IN ('movie','show') AND key>? ORDER BY key LIMIT ?) s`, last, rankChunk).Scan(&next); err != nil {
 			return abandon(err)
 		}
 		if !next.Valid {
 			break
 		}
-		tx, err := c.db.BeginTx(ctx, nil)
+		tx, err := store.WorkDB(ctx, c.db).BeginTx(ctx, nil)
 		if err != nil {
 			return abandon(err)
 		}
@@ -365,7 +366,7 @@ func (c *Catalog) rebuildRank(ctx context.Context) (RankRebuild, error) {
 			}
 			continue
 		}
-		if err := store.CreateIndexAnalyzed(ctx, c.db, strings.Fields(ix)[2], ix); err != nil {
+		if err := store.CreateIndexAnalyzed(ctx, store.WorkDB(ctx, c.db), strings.Fields(ix)[2], ix); err != nil {
 			return abandon(fmt.Errorf("catalog: rank rebuild: %w", err))
 		}
 	}
@@ -438,7 +439,7 @@ func (c *Catalog) rebuildRank(ctx context.Context) (RankRebuild, error) {
 func (c *Catalog) rankDue(ctx context.Context) bool {
 	var v string
 	var at int64
-	if err := c.db.QueryRowContext(ctx, `SELECT v FROM catalog_meta WHERE k='rank_built'`).Scan(&v); err != nil {
+	if err := store.WorkDB(ctx, c.db).QueryRowContext(ctx, `SELECT v FROM catalog_meta WHERE k='rank_built'`).Scan(&v); err != nil {
 		return true
 	}
 	if _, err := fmt.Sscan(v, &at); err != nil {
@@ -475,7 +476,7 @@ func (c *Catalog) rankLoop(ctx context.Context) {
 // loadRankReady reads whether a rank has ever been built.
 func (c *Catalog) loadRankReady(ctx context.Context) {
 	var v string
-	if err := c.db.QueryRowContext(ctx, `SELECT v FROM catalog_meta WHERE k='rank_built'`).Scan(&v); err == nil {
+	if err := store.WorkDB(ctx, c.db).QueryRowContext(ctx, `SELECT v FROM catalog_meta WHERE k='rank_built'`).Scan(&v); err == nil {
 		c.rankReady.Store(true)
 	} else if err != sql.ErrNoRows {
 		c.log.Debug("catalog: read rank state", "err", err)
@@ -486,7 +487,7 @@ func (c *Catalog) swapRankViewPG(ctx context.Context, table string, with []strin
 	var err error
 	for attempt := 0; attempt < 5; attempt++ {
 		err = func() error {
-			tx, err := c.db.BeginTx(ctx, nil)
+			tx, err := store.WorkDB(ctx, c.db).BeginTx(ctx, nil)
 			if err != nil {
 				return err
 			}

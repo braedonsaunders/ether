@@ -47,16 +47,16 @@ func NewLinkResolver(roots []string, paths LinkPaths) LinkResolver {
 var ErrLinkOutside = errors.New("link target is outside the allowed folders")
 
 func (r LinkResolver) Resolve(name string) (string, error) {
-	real, err := r.resolve(name)
+	real, err := r.ResolveForScan(name)
 	if err != nil {
 		return "", err
 	}
 	return real, nil
 }
 
-// resolve can return a canonical destination for a rejected link so the scan
-// can report it. Resolve never hands that destination to filesystem callers.
-func (r LinkResolver) resolve(name string) (string, error) {
+// ResolveForScan also returns the destination of a rejected link for reporting.
+// Only a successful result may be used as a file path.
+func (r LinkResolver) ResolveForScan(name string) (string, error) {
 	name, err := filepath.Abs(name)
 	if err != nil {
 		return "", err
@@ -84,9 +84,17 @@ func (r LinkResolver) resolve(name string) (string, error) {
 }
 
 func (run *scanRun) skipLink(rel, resolved string, err error) {
-	run.sum.SkippedLinks = append(run.sum.SkippedLinks, rel)
+	run.sum.RecordSkippedLink(rel, resolved, err)
+}
+
+// RecordSkippedLink adds a rejected link and its reason to the scan summary.
+func (sum *Summary) RecordSkippedLink(rel, resolved string, err error) {
+	sum.SkippedLinks = append(sum.SkippedLinks, rel)
 	if errors.Is(err, ErrLinkOutside) && resolved != "" {
-		run.sum.RejectedLinkTargets = append(run.sum.RejectedLinkTargets, resolved)
+		sum.RejectedLinkTargets = append(sum.RejectedLinkTargets, resolved)
+	}
+	if errors.Is(err, fs.ErrNotExist) {
+		sum.BrokenLinkCount++
 	}
 }
 

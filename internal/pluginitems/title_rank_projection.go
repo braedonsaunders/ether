@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"strings"
 
 	"github.com/braedonsaunders/ether/internal/contentrating"
 	"github.com/braedonsaunders/ether/internal/core"
@@ -53,11 +54,11 @@ func backfillTitleRankProjection(d store.Dialect) func(context.Context, *sql.Tx)
 		if _, err := tx.ExecContext(ctx, "CREATE INDEX IF NOT EXISTS plugin_items_viewer_rating ON plugin_items(library_id, rating_level) WHERE rating_level>0"); err != nil {
 			return err
 		}
-		return populateTitleRankProjection(ctx, tx)
+		return populateTitleRankProjection(ctx, tx, d)
 	}
 }
 
-func populateTitleRankProjection(ctx context.Context, tx *sql.Tx) error {
+func populateTitleRankProjection(ctx context.Context, tx *sql.Tx, d store.Dialect) error {
 	var after int64
 	for {
 		rows, err := tx.QueryContext(ctx, `SELECT seq, idx, fields, hints, browse_display_level, browse_rating_kind, browse_item_index, browse_disc
@@ -94,9 +95,28 @@ func populateTitleRankProjection(ctx context.Context, tx *sql.Tx) error {
 		if err != nil {
 			return err
 		}
-		for _, r := range batch {
-			if _, err := tx.ExecContext(ctx, "UPDATE plugin_items SET browse_display_level=?,browse_rating_kind=?,browse_item_index=?,browse_disc=? WHERE seq=?", r.level, r.kind, r.index, r.disc, r.seq); err != nil {
+		if d == store.Postgres && len(batch) != 0 {
+			var query strings.Builder
+			query.WriteString(`UPDATE plugin_items AS p
+SET browse_display_level=v.level,browse_rating_kind=v.kind,browse_item_index=v.idx,browse_disc=v.disc
+FROM (VALUES `)
+			args := make([]any, 0, 5*len(batch))
+			for _, r := range batch {
+				if len(args) != 0 {
+					query.WriteByte(',')
+				}
+				query.WriteString("(CAST(? AS BIGINT),CAST(? AS INTEGER),CAST(? AS INTEGER),CAST(? AS BIGINT),CAST(? AS BIGINT))")
+				args = append(args, r.seq, r.level, r.kind, r.index, r.disc)
+			}
+			query.WriteString(") AS v(seq,level,kind,idx,disc) WHERE p.seq=v.seq")
+			if _, err := tx.ExecContext(ctx, query.String(), args...); err != nil {
 				return err
+			}
+		} else {
+			for _, r := range batch {
+				if _, err := tx.ExecContext(ctx, "UPDATE plugin_items SET browse_display_level=?,browse_rating_kind=?,browse_item_index=?,browse_disc=? WHERE seq=?", r.level, r.kind, r.index, r.disc, r.seq); err != nil {
+					return err
+				}
 			}
 		}
 		if read < 500 {

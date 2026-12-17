@@ -490,8 +490,20 @@ func classifySearchOutcomes(ctx context.Context, outcomes []searchOutcome) ([]co
 }
 
 func skipIndexerForRequest(ctx context.Context, req core.SearchRequest, cfg config.Indexer, id string) bool {
-	return core.IndexerSkipped(ctx, id) || (core.TorrentOnlySearch(ctx) && !cfg.IsTorrent()) ||
-		(req.UsenetOnly && cfg.IsTorrent() && !cfg.IsAddon() && !cfg.IsStremio())
+	return indexerRequestSkipReason(ctx, req, cfg, id) != ""
+}
+
+func indexerRequestSkipReason(ctx context.Context, req core.SearchRequest, cfg config.Indexer, id string) string {
+	switch {
+	case core.IndexerSkipped(ctx, id):
+		return core.IndexerSkipReasonFiltered
+	case core.TorrentOnlySearch(ctx) && !cfg.IsTorrent():
+		return core.IndexerSkipReasonTorrentOnly
+	case req.UsenetOnly && cfg.IsTorrent() && !cfg.IsAddon() && !cfg.IsStremio():
+		return core.IndexerSkipReasonUsenetOnly
+	default:
+		return ""
+	}
 }
 
 // SearchWith is Search, also handing each indexer's results to arrived as
@@ -523,12 +535,13 @@ func (m *Manager) SearchWith(ctx context.Context, req core.SearchRequest, arrive
 		}
 		id := cl.indexerID()
 		name := cl.Name()
-		if skipIndexerForRequest(ctx, req, cfg, id) {
+		if reason := indexerRequestSkipReason(ctx, req, cfg, id); reason != "" {
 			slots[i].skipped = true
 			core.ObserveIndexerStatus(ctx, core.IndexerSearchStatus{
 				IndexerID: id,
 				Indexer:   name,
 				Status:    core.IndexerStatusSkipped,
+				Reason:    reason,
 				MS:        0,
 			})
 			continue
@@ -593,6 +606,12 @@ func (m *Manager) SearchWith(ctx context.Context, req core.SearchRequest, arrive
 			}
 			if !cl.Config().Enabled {
 				slots[i].skipped = true
+				core.ObserveIndexerStatus(ctx, core.IndexerSearchStatus{
+					IndexerID: id,
+					Indexer:   name,
+					Status:    core.IndexerStatusSkipped,
+					Reason:    core.IndexerSkipReasonDisabled,
+				})
 				return
 			}
 			if fallbacks.stop != nil && err == nil {

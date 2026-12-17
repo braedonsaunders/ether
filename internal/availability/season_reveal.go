@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/debrid"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
 	"github.com/braedonsaunders/ether/internal/store"
 )
@@ -288,7 +289,7 @@ func (s *Service) runRevealSeason(ctx context.Context, seasonKey core.RatingKey)
 		}
 	}
 
-	kept, verifiedHashes := s.cachedTorrentsForReveal(rctx, season, releases)
+	kept, verifiedHashes, cachedFiles := s.cachedTorrentsForReveal(rctx, season, releases)
 
 	type packState struct {
 		checked bool
@@ -333,7 +334,7 @@ func (s *Service) runRevealSeason(ctx context.Context, seasonKey core.RatingKey)
 	}
 	var revealed []verifiedEpisode
 
-	evaluate := func(ep core.Title, kept []core.Release, verifiedHashes map[string]bool) *verifiedEpisode {
+	evaluate := func(ep core.Title, kept []core.Release, verifiedHashes map[string]bool, cachedFiles map[string][][]debrid.File) *verifiedEpisode {
 		if ctx.Err() != nil {
 			return nil
 		}
@@ -356,21 +357,27 @@ func (s *Service) runRevealSeason(ctx context.Context, seasonKey core.RatingKey)
 			hashCached := accepted.Protocol == core.ProtocolTorrent && accepted.InfoHash != "" &&
 				(verifiedHashes[accepted.InfoHash] || verifiedHashes[strings.ToLower(accepted.InfoHash)])
 
+			lists := cachedFiles[strings.ToLower(accepted.InfoHash)]
+			if hashCached && len(lists) > 0 && !cachedTorrentFilesMatch(lists, accepted.Target) {
+				continue
+			}
 			if accepted.Info.FullSeason {
 				// A season pack counts before TMDB's date only when its cached torrent
 				// file list is verified to contain this specific episode.
-				if hashCached && s.d.PackFiles != nil {
+				matches := len(lists) > 0
+				if hashCached && !matches {
 					match, known := inspectPack(raw)
-					if known && match != nil && match(accepted.Target) {
-						src := revealFeedFor(feeds, accepted)
-						chosen = &verifiedEpisode{
-							ep:     ep,
-							rel:    accepted,
-							src:    src,
-							reason: "Cached season pack verified to contain this episode",
-						}
-						break
+					matches = known && match != nil && match(accepted.Target)
+				}
+				if hashCached && matches {
+					src := revealFeedFor(feeds, accepted)
+					chosen = &verifiedEpisode{
+						ep:     ep,
+						rel:    accepted,
+						src:    src,
+						reason: "Cached season pack verified to contain this episode",
 					}
+					break
 				}
 				continue
 			}
@@ -423,7 +430,7 @@ func (s *Service) runRevealSeason(ctx context.Context, seasonKey core.RatingKey)
 		if ctx.Err() != nil {
 			return
 		}
-		if chosen := evaluate(ep, kept, verifiedHashes); chosen != nil {
+		if chosen := evaluate(ep, kept, verifiedHashes, cachedFiles); chosen != nil {
 			revealed = append(revealed, *chosen)
 		} else {
 			missed = append(missed, ep)
@@ -458,8 +465,8 @@ func (s *Service) runRevealSeason(ctx context.Context, seasonKey core.RatingKey)
 				found[j].Info = releaseparse.Parse(found[j].Name)
 			}
 		}
-		ekept, ehashes := s.cachedTorrentsForReveal(rctx, ep, found)
-		if chosen := evaluate(ep, ekept, ehashes); chosen != nil {
+		ekept, ehashes, efiles := s.cachedTorrentsForReveal(rctx, ep, found)
+		if chosen := evaluate(ep, ekept, ehashes, efiles); chosen != nil {
 			revealed = append(revealed, *chosen)
 		}
 	}
@@ -583,9 +590,9 @@ func (s *Service) rememberVerifiedReveal(ctx context.Context, src core.ReleaseFe
 	return applied
 }
 
-func (s *Service) cachedTorrentsForReveal(ctx context.Context, title core.Title, rs []core.Release) ([]core.Release, map[string]bool) {
-	if s.d.CacheCheck == nil {
-		return rs, nil
+func (s *Service) cachedTorrentsForReveal(ctx context.Context, title core.Title, rs []core.Release) ([]core.Release, map[string]bool, map[string][][]debrid.File) {
+	if !s.hasTorrentCacheCheck() {
+		return rs, nil, nil
 	}
 	var hashes []string
 	seen := map[string]bool{}
@@ -599,11 +606,11 @@ func (s *Service) cachedTorrentsForReveal(ctx context.Context, title core.Title,
 		}
 	}
 	if len(hashes) == 0 {
-		return rs, nil
+		return rs, nil, nil
 	}
 	opCtx, op := s.startSpending(ctx, "cache", "")
 	cctx, cancel := context.WithTimeout(opCtx, 15*time.Second)
-	cached, definitive := s.d.CacheCheck(cctx, hashes)
+	cached, files, definitive := s.checkTorrentCache(cctx, hashes)
 	cancel()
 	var answers []spendingAnswer
 	for _, r := range rs {
@@ -614,7 +621,7 @@ func (s *Service) cachedTorrentsForReveal(ctx context.Context, title core.Title,
 	}
 	s.finishSpending(ctx, op, answers)
 	if !definitive {
-		return rs, nil
+		return rs, nil, nil
 	}
 	verified := map[string]bool{}
 	out := make([]core.Release, 0, len(rs))
@@ -629,7 +636,7 @@ func (s *Service) cachedTorrentsForReveal(ctx context.Context, title core.Title,
 		}
 		out = append(out, r)
 	}
-	return out, verified
+	return out, verified, files
 }
 
 func (s *Service) claimSeasonRevealSlot(ctx context.Context, seasonKey core.RatingKey, now time.Time) bool {

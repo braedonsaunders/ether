@@ -181,6 +181,9 @@ func (v *library) Put(ctx context.Context, p PutRequest) (Key, error) {
 }
 
 func (v *library) put(ctx context.Context, p PutRequest, enforceCap bool) (Key, error) {
+	if p.PluginNZBID != "" && p.Release.IndexerID == "" {
+		return "", invalid
+	}
 	r := Record{Name: p.Release.Name, Kind: KindUsenet}
 	var size int64
 	segments := 0
@@ -218,6 +221,10 @@ func (v *library) put(ctx context.Context, p PutRequest, enforceCap bool) (Key, 
 		}
 	}
 	k := recordKey(&r)
+	pluginDocument := p.PluginNZBID != "" && r.NZB != nil
+	if pluginDocument {
+		k = PluginNZBKey(p.Release.IndexerID, p.PluginNZBID, k)
+	}
 	r.Key = k
 	if p.Release.Size > 0 {
 		size = p.Release.Size
@@ -265,6 +272,7 @@ func (v *library) put(ctx context.Context, p PutRequest, enforceCap bool) (Key, 
 	e := v.write(ctx, func(tx *sql.Tx) error {
 		l, e := v.loc(ctx, tx, k)
 		write := true
+		var pendingPluginFrame []byte
 		if e == nil {
 			if b, readErr := v.read(l); readErr == nil {
 				write = false
@@ -288,9 +296,8 @@ func (v *library) put(ctx context.Context, p PutRequest, enforceCap bool) (Key, 
 					r.Layout = old.Layout
 					write = true
 				}
-				// The same post from another indexer can carry the archive
-				// password the stored copy lacks; without it the release is
-				// unplayable, so merge it into the stored record.
+				// A repeat of this record can supply a password the stored
+				// copy lacks. Plugin records only merge within their own key.
 				if r.NZB != nil {
 					if merged, ok := v.mergePasswords(b[12:], r.NZB.Meta); ok {
 						r = *merged
@@ -307,12 +314,19 @@ func (v *library) put(ctx context.Context, p PutRequest, enforceCap bool) (Key, 
 			if e != nil {
 				return e
 			}
-			l, e = v.appendFrame(frame(b))
-			if e != nil {
-				return e
+			if pluginDocument {
+				// Stage the new size in this transaction so quota checks use the
+				// final row and aliases before anything is appended to the pack.
+				pendingPluginFrame = frame(b)
+				l = location{length: len(pendingPluginFrame)}
+			} else {
+				l, e = v.appendFrame(frame(b))
+				if e != nil {
+					return e
+				}
+				written = true
+				writtenLoc = l
 			}
-			written = true
-			writtenLoc = l
 			now := v.Now().Unix()
 			_, e = tx.ExecContext(ctx, `INSERT INTO vault_releases(key,name,name_sort,kind,title_key,tmdb,year,season,episode,size,segments,pack,off,len,crc,holders,source,added,last_used,private,profile_fp,info,tvdb,imdb) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 				ON CONFLICT(key) DO UPDATE SET pack=excluded.pack,off=excluded.off,len=excluded.len,crc=excluded.crc,holders=excluded.holders,
@@ -381,9 +395,10 @@ func (v *library) put(ctx context.Context, p PutRequest, enforceCap bool) (Key, 
 				}
 			}
 		}
-		if p.PluginNZBID != "" && r.Kind == KindUsenet {
-			_, e = tx.ExecContext(ctx, `INSERT INTO vault_aliases(indexer_id,release_id,key)
-				VALUES(?,?,?) ON CONFLICT(indexer_id,release_id) DO NOTHING`, PluginNZBAliasIndexer, p.PluginNZBID, k)
+		if pluginDocument {
+			_, e = tx.ExecContext(ctx, `INSERT INTO vault_aliases(indexer_id,release_id,key) VALUES(?,?,?)
+				ON CONFLICT(indexer_id,release_id) DO UPDATE SET key=excluded.key`,
+				p.Release.IndexerID, p.PluginNZBID, k)
 			if e != nil {
 				return e
 			}
@@ -394,6 +409,19 @@ func (v *library) put(ctx context.Context, p PutRequest, enforceCap bool) (Key, 
 				return err
 			}
 		}
+		if pluginDocument {
+			if err := v.evictPluginQuota(ctx, tx, true, k); err != nil || !write {
+				return err
+			}
+			l, err := v.appendFrame(pendingPluginFrame)
+			if err != nil {
+				return err
+			}
+			_, err = tx.ExecContext(ctx, `UPDATE vault_releases SET pack=?,off=?,crc=? WHERE key=?`, l.pack, l.off, l.crc, k)
+			written = true
+			writtenLoc = l
+			return err
+		}
 		cap := v.cap.Load()
 		if enforceCap && cap != nil && (write || !cap.checked.Load()) {
 			if err := v.evictAtCap(ctx, tx, cap.bytes, k); err != nil {
@@ -402,7 +430,8 @@ func (v *library) put(ctx context.Context, p PutRequest, enforceCap bool) (Key, 
 			checkedCap = cap
 		}
 		if (write || checkedCap != nil) && v.Events != nil && cap != nil {
-			_ = tx.QueryRowContext(ctx, `SELECT COALESCE(sum(r.len),0), count(*) FROM vault_releases r WHERE r.dead=0 AND `+outsidePluginNZBQuota).Scan(&quotaUsed, &quotaCount)
+			_ = tx.QueryRowContext(ctx, `WITH `+vaultQuotaCTEs+`
+				SELECT COALESCE(sum(bytes),0), count(*) FROM quota_entries`).Scan(&quotaUsed, &quotaCount)
 		}
 		return nil
 	})
@@ -423,7 +452,7 @@ func (v *library) put(ctx context.Context, p PutRequest, enforceCap bool) (Key, 
 			PackID:          writtenLoc.pack,
 		}, events.WithCorrelation(events.Correlation{TitleID: titleKey}))
 	}
-	if e == nil && (written || checkedCap != nil) && v.Events != nil {
+	if e == nil && !pluginDocument && (written || checkedCap != nil) && v.Events != nil {
 		v.checkQuotaWarning(quotaUsed, v.capBytes(), quotaCount)
 	}
 	return k, e
@@ -450,11 +479,17 @@ func (v *library) emitPayloadMissing(ctx context.Context, k Key, packID string) 
 const quotaEvicted = 2
 
 func (v *library) evict(ctx context.Context, tx *sql.Tx, keep ...Key) error {
-	return v.evictAtCap(ctx, tx, v.capBytes(), keep...)
+	if err := v.evictAtCap(ctx, tx, v.capBytes(), keep...); err != nil {
+		return err
+	}
+	return v.evictPluginQuota(ctx, tx, false, keep...)
 }
 
-const outsidePluginNZBQuota = `NOT EXISTS (
-	SELECT 1 FROM vault_aliases a WHERE a.key=r.key AND a.indexer_id='` + PluginNZBAliasIndexer + `'
+// Keep the old quota exemption for pre-namespace records with legacy aliases.
+const vaultQuotaCTEs = `quota_entries AS (
+	SELECT r.key,r.len AS bytes FROM vault_releases r
+	WHERE r.dead=0 AND NOT (` + pluginNZBKeyPredicate + `)
+	  AND NOT EXISTS (SELECT 1 FROM vault_aliases a WHERE a.key=r.key AND a.indexer_id='` + PluginNZBAliasIndexer + `')
 )`
 
 func (v *library) evictAtCap(ctx context.Context, tx *sql.Tx, limit int64, keep ...Key) error {
@@ -462,38 +497,42 @@ func (v *library) evictAtCap(ctx context.Context, tx *sql.Tx, limit int64, keep 
 		return nil
 	}
 	var total int64
-	if e := tx.QueryRowContext(ctx, `SELECT COALESCE(sum(r.len),0) FROM vault_releases r WHERE r.dead=0 AND `+outsidePluginNZBQuota).Scan(&total); e != nil {
-		return e
+	if err := tx.QueryRowContext(ctx, `WITH `+vaultQuotaCTEs+`
+		SELECT COALESCE(sum(bytes),0) FROM quota_entries`).Scan(&total); err != nil {
+		return err
 	}
 	if total <= limit {
 		return nil
 	}
-
 	pinned, err := v.retainedIDs(ctx, tx, keep...)
 	if err != nil {
 		return err
 	}
-	pinRows := v.retainedIDRows()
-	_, e := tx.ExecContext(ctx, `
-		WITH pin_ids(id) AS (`+pinRows+`),
+	return v.evictQuotaRecords(ctx, tx, vaultQuotaCTEs, "CASE WHEN r.uses<=1 THEN 0 ELSE 1 END,r.last_used,r.key", string(pinned), total-limit)
+}
+
+// pools defines quota_entries(key,bytes) for the pool being reclaimed.
+func (v *library) evictQuotaRecords(ctx context.Context, tx *sql.Tx, pools, order, pinned string, excess int64) error {
+	_, err := tx.ExecContext(ctx, `
+		WITH `+pools+`,
+		pin_ids(id) AS (`+v.retainedIDRows()+`),
 		protected(key) AS (
 			SELECT a.key FROM pin_ids p JOIN vault_aliases a ON a.release_id=p.id
 		),
 		candidates AS (
-			SELECT r.key, sum(r.len) OVER (
-				ORDER BY CASE WHEN r.uses<=1 THEN 0 ELSE 1 END,r.last_used,r.key
-			) - r.len AS prior
-			FROM vault_releases r
-			WHERE r.dead=0 AND r.owner_match=0 AND r.source<>'import:arr'
-			  AND `+outsidePluginNZBQuota+`
+			SELECT r.key, sum(q.bytes) OVER (
+				ORDER BY `+order+`
+			) - q.bytes AS prior
+			FROM quota_entries q JOIN vault_releases r ON r.key=q.key
+			WHERE r.owner_match=0 AND r.source<>'import:arr'
 			  AND NOT EXISTS (SELECT 1 FROM vault_aliases a WHERE a.key=r.key AND a.indexer_id='import:arr')
 			  AND NOT EXISTS (SELECT 1 FROM protected p WHERE p.key=r.key)
 			  AND NOT EXISTS (SELECT 1 FROM pin_ids p
 			                  WHERE p.id IN (r.key,'vault-'||r.key,'vault-record:'||r.key,NULLIF(r.cache_id,'')))
 		)
 		UPDATE vault_releases SET dead=? WHERE key IN (SELECT key FROM candidates WHERE prior<?)`,
-		string(pinned), quotaEvicted, total-limit)
-	return e
+		pinned, quotaEvicted, excess)
+	return err
 }
 
 // Retire expired retry payloads during scheduled vault compaction. Active

@@ -321,7 +321,14 @@ func (v *library) InstallFrame(ctx context.Context, k Key, b []byte) error {
 		return invalid
 	}
 	r, e := Decode(b[12:])
-	if e != nil || r.Key != k || recordKey(r) != k {
+	if e != nil || r.Key != k {
+		return invalid
+	}
+	content := k
+	if r.NZB != nil {
+		content = nzbContentKey(k)
+	}
+	if content == "" || recordKey(r) != content {
 		return invalid
 	}
 	return v.write(ctx, func(tx *sql.Tx) error {

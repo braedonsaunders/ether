@@ -146,8 +146,8 @@ func (m *Manager) savePluginRefs(ctx context.Context, descriptors []pluginRefDes
 			if err != nil {
 				continue
 			}
-			ref := fmt.Sprintf("%s%x", pluginRefVersion, sha256.Sum256([]byte(
-				d.purpose+"\x00"+string(d.release.Key)+"\x00"+d.release.IndexerID+"\x00"+d.release.ID)))
+			identity := d.purpose + "\x00" + string(d.release.Key) + "\x00" + d.release.IndexerID + "\x00" + d.release.ID
+			ref := fmt.Sprintf("%s%x", pluginRefVersion, sha256.Sum256([]byte(identity)))
 			if !seen[ref] {
 				sealed, err := m.opts.PluginReferences.Seal(d.purpose+"/"+ref, data)
 				if err != nil {
@@ -374,6 +374,10 @@ func (m *Manager) RequestPluginNZB(ctx context.Context, ref string, hint core.Re
 	if err == nil {
 		defer vault.Hold(m.opts.Vault, string(key), hint.ID, nzbFlightKey(hint), hint.ContentID, linkAlias)()
 	}
+	if key == "" && err == nil && isPluginSearchNZB(hint) {
+		defer vault.Hold(m.opts.Vault, hint.GUID)()
+		key, _, err = m.opts.Vault.ByAlias(ctx, hint.IndexerID, hint.GUID)
+	}
 	if key == "" && err == nil && hint.IndexerID != "" && hint.ID != "" {
 		key, _, err = m.opts.Vault.ByAlias(ctx, hint.IndexerID, hint.ID)
 		if key == "" && err == nil && linkAlias != "" {
@@ -381,6 +385,9 @@ func (m *Manager) RequestPluginNZB(ctx context.Context, ref string, hint core.Re
 			// keyless link alias even if the original indexer is disabled.
 			key, _, err = m.opts.Vault.ByAlias(ctx, hint.IndexerID, linkAlias)
 		}
+	}
+	if key == "" && err == nil && isPluginSearchNZB(hint) {
+		key, _, err = m.opts.Vault.ByAlias(ctx, vault.PluginNZBAliasIndexer, hint.GUID)
 	}
 	if key == "" && err == nil && vaultedOnly {
 		// Older grabs did not record the link alias. Use the same unique
@@ -405,8 +412,9 @@ func (m *Manager) RequestPluginNZB(ctx context.Context, ref string, hint core.Re
 	}
 	if err == nil && key != "" {
 		defer vault.Hold(m.opts.Vault, string(key))()
-		data, err = m.FetchNZB(ctx, core.Release{IndexerID: vault.IndexerID, GUID: "vault:" + string(key)})
-	} else if err == nil {
+		data, err = m.readPluginNZBReference(ctx, key)
+	}
+	if key == "" && err == nil {
 		grabCtx := context.WithValue(ctx, pluginNZBContextKey{}, true)
 		data, err = m.FetchNZB(grabCtx, hint)
 		if errors.Is(err, core.ErrBudgetExhausted) {
@@ -416,9 +424,13 @@ func (m *Manager) RequestPluginNZB(ctx context.Context, ref string, hint core.Re
 				}
 				alternate := fallback.release()
 				defer vault.Hold(m.opts.Vault, alternate.ID, nzbFlightKey(alternate), alternate.ContentID)()
+				if isPluginSearchNZB(alternate) {
+					defer vault.Hold(m.opts.Vault, alternate.GUID)()
+				}
 				var nextErr error
 				data, nextErr = m.FetchNZB(grabCtx, alternate)
 				if nextErr == nil {
+					hint = alternate
 					err = nil
 					break
 				}
@@ -452,6 +464,12 @@ func (m *Manager) RequestPluginNZB(ctx context.Context, ref string, hint core.Re
 			return nil, "", errPluginNZB
 		}
 		key = vault.ContentKey(doc)
+		if isPluginSearchNZB(hint) {
+			key, err = m.grabbedPluginSearchNZBKey(ctx, hint, key)
+			if err != nil {
+				return nil, "", errPluginNZB
+			}
+		}
 		// A successful central grab must have reached durable storage.
 		if _, err := m.opts.Vault.Entry(ctx, key); err != nil {
 			return nil, "", errPluginNZB
@@ -469,6 +487,32 @@ func (m *Manager) RequestPluginNZB(ctx context.Context, ref string, hint core.Re
 		return nil, "", errPluginNZB
 	}
 	return data, storeRef, nil
+}
+
+func (m *Manager) grabbedPluginSearchNZBKey(ctx context.Context, hint core.Release, content vault.Key) (vault.Key, error) {
+	key := vault.PluginNZBKey(hint.IndexerID, hint.GUID, content)
+	// A fallback grab can replay a v0.4.1 document without writing a new
+	// record. Only its own aliases can establish a legacy content key.
+	ids := append([]string{hint.GUID}, nzbReleaseIDs(hint)...)
+	ids = append(ids, releaseID(hint.IndexerID, hint.GUID, ""))
+	for _, id := range ids {
+		if id == "" {
+			continue
+		}
+		found, _, err := m.opts.Vault.ByAlias(ctx, hint.IndexerID, id)
+		if err != nil || found == content || found == key {
+			return found, err
+		}
+	}
+	found, _, err := m.opts.Vault.ByAlias(ctx, vault.PluginNZBAliasIndexer, hint.GUID)
+	if found == content || err != nil {
+		return found, err
+	}
+	return key, nil
+}
+
+func (m *Manager) readPluginNZBReference(ctx context.Context, key vault.Key) ([]byte, error) {
+	return m.FetchNZB(ctx, core.Release{IndexerID: vault.IndexerID, GUID: "vault:" + string(key)})
 }
 
 func (m *Manager) legacyPluginDownload(hint core.Release) (core.Release, error) {

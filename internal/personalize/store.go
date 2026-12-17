@@ -228,7 +228,7 @@ func placeholders(n int) string {
 // shown to the user since `since` in rows other than Continue Watching and
 // Up Next (those list titles the viewer is already watching).
 func (s *sqlStore) shownDays(ctx context.Context, userID int64, since time.Time) (map[core.RatingKey]int, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT item_key, COUNT(DISTINCT day) FROM personalize_item_impressions
+	rows, err := store.WorkDB(ctx, s.db).QueryContext(ctx, `SELECT item_key, COUNT(DISTINCT day) FROM personalize_item_impressions
 		WHERE user_id = ? AND last_at >= ? AND kind NOT IN (?, ?)
 		GROUP BY item_key`, userID, ms(since), KindContinue, KindUpNext)
 	if err != nil {
@@ -249,7 +249,7 @@ func (s *sqlStore) shownDays(ctx context.Context, userID int64, since time.Time)
 
 // lastSeen returns each user's latest impression time.
 func (s *sqlStore) lastSeen(ctx context.Context) (map[int64]time.Time, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT user_id, MAX(last_at) FROM personalize_row_impressions GROUP BY user_id`)
+	rows, err := store.WorkDB(ctx, s.db).QueryContext(ctx, `SELECT user_id, MAX(last_at) FROM personalize_row_impressions GROUP BY user_id`)
 	if err != nil {
 		return nil, err
 	}
@@ -270,7 +270,7 @@ func (s *sqlStore) lastSeen(ctx context.Context) (map[int64]time.Time, error) {
 // rows), or the kind on Home and in a section, are one day of exposure,
 // matching how plays count (one success per row kind and day).
 func (s *sqlStore) kindShows(ctx context.Context, since time.Time) (map[int64]map[string]float64, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT user_id, kind, COUNT(DISTINCT day) FROM personalize_row_impressions
+	rows, err := store.WorkDB(ctx, s.db).QueryContext(ctx, `SELECT user_id, kind, COUNT(DISTINCT day) FROM personalize_row_impressions
 		WHERE last_at >= ? GROUP BY user_id, kind`, ms(since))
 	if err != nil {
 		return nil, err
@@ -296,7 +296,7 @@ func (s *sqlStore) kindShows(ctx context.Context, since time.Time) (map[int64]ma
 // since `since`, keyed surfaceKey(surface, kind). The surface is the hub
 // id's screen prefix ("movie.", "tv."; anything else is Home).
 func (s *sqlStore) surfaceShows(ctx context.Context, since time.Time) (map[int64]map[string]float64, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT user_id, kind,
+	rows, err := store.WorkDB(ctx, s.db).QueryContext(ctx, `SELECT user_id, kind,
 		CASE WHEN hub_id LIKE 'movie.%' THEN 'movies' WHEN hub_id LIKE 'tv.%' THEN 'shows' ELSE 'home' END AS surface,
 		COUNT(DISTINCT day) FROM personalize_row_impressions WHERE last_at >= ? GROUP BY user_id, kind, surface`, ms(since))
 	if err != nil {
@@ -402,7 +402,7 @@ func (p playRecord) reward() float64 {
 }
 
 func (s *sqlStore) insertPlay(ctx context.Context, p *playRecord, keys []core.RatingKey, app core.Protocol) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := store.WorkDB(ctx, s.db).BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
@@ -436,7 +436,7 @@ func (s *sqlStore) insertPlay(ctx context.Context, p *playRecord, keys []core.Ra
 }
 
 func (s *sqlStore) updatePlay(ctx context.Context, p *playRecord) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := store.WorkDB(ctx, s.db).BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
@@ -464,7 +464,7 @@ func (s *sqlStore) plays(ctx context.Context, userID int64, since time.Time) ([]
 		args = append(args, userID)
 	}
 	q += ` ORDER BY started_at, id`
-	rows, err := s.db.QueryContext(ctx, q, args...)
+	rows, err := store.WorkDB(ctx, s.db).QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -492,7 +492,7 @@ func (s *sqlStore) plays(ctx context.Context, userID int64, since time.Time) ([]
 const preferredLanguageKind = "preferred-language"
 
 func (s *sqlStore) overrides(ctx context.Context, userID int64) ([]core.TasteOverride, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT kind, value, weight FROM personalize_overrides WHERE user_id = ?
+	rows, err := store.WorkDB(ctx, s.db).QueryContext(ctx, `SELECT kind, value, weight FROM personalize_overrides WHERE user_id = ?
 		ORDER BY kind, value`, userID)
 	if err != nil {
 		return nil, err
@@ -511,7 +511,7 @@ func (s *sqlStore) overrides(ctx context.Context, userID int64) ([]core.TasteOve
 
 // replaceOverrides updates one class of preferences without touching the other.
 func (s *sqlStore) replaceOverrides(ctx context.Context, userID int64, os []core.TasteOverride, now time.Time, languages bool) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := store.WorkDB(ctx, s.db).BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
@@ -558,7 +558,7 @@ func (s *sqlStore) purge(ctx context.Context, now time.Time, itemRetention time.
 		{`DELETE FROM personalize_recommendation_deliveries WHERE day < ?`, cutRows},
 		{`DELETE FROM personalize_plays WHERE started_at < ?`, ms(now.AddDate(0, 0, -400))},
 	} {
-		res, err := s.db.ExecContext(ctx, st.q, st.arg)
+		res, err := store.WorkDB(ctx, s.db).ExecContext(ctx, st.q, st.arg)
 		if err != nil {
 			return total, err
 		}

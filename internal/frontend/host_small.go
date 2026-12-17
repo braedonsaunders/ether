@@ -2,6 +2,7 @@ package frontend
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"io/fs"
 	"path/filepath"
@@ -81,6 +82,12 @@ func DetachQueryStats(ctx context.Context) context.Context {
 func SQLPlaceholders(n int) string {
 	return store.Placeholders(n)
 }
+
+// PostgresDatabase reports whether db is a PostgreSQL store.
+func PostgresDatabase(db *sql.DB) bool { return store.DialectOf(db) == store.Postgres }
+
+// BackgroundDatabase returns the pool reserved for background work, or db.
+func BackgroundDatabase(db *sql.DB) *sql.DB { return store.BackgroundDB(db) }
 
 // DiskUsage reports the total and free bytes on the volume holding path. If a
 // subdirectory has not been created yet, it inspects the nearest existing

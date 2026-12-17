@@ -12,7 +12,9 @@ package vault
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"log/slog"
 	"strings"
@@ -26,13 +28,39 @@ import (
 // IndexerID marks releases served from the vault (core.Release.IndexerID).
 const IndexerID = "vault"
 
-// Key is a release's cross-indexer content identity: W116's
-// nzb.ContentID ("nzb:" + hex sha256 over the NZB's sorted, de-duplicated
-// segment message-ids), or TorrentKey for torrent records.
+// Key identifies a vault record. Indexer NZBs and torrents use content
+// identities, while plugin documents also include their source and release.
 type Key string
 
 // ContentKey is the release's content identity (nzb.ContentID).
 func ContentKey(doc *nzb.NZB) Key { return Key(doc.ContentID()) }
+
+const pluginNZBKeyPrefix = "plugin:"
+
+// PluginNZBKey scopes an NZB to its originating plugin and document identity.
+func PluginNZBKey(indexerID, documentID string, content Key) Key {
+	digest := sha256.Sum256([]byte(indexerID + "\x00" + documentID))
+	return Key(pluginNZBKeyPrefix + hex.EncodeToString(digest[:]) + ":" + string(content))
+}
+
+// nzbContentKey extracts the article identity from an indexer or plugin key.
+func nzbContentKey(key Key) Key {
+	content := string(key)
+	if scoped, ok := strings.CutPrefix(content, pluginNZBKeyPrefix); ok {
+		digest, tail, found := strings.Cut(scoped, ":")
+		if !found || len(digest) != sha256.Size*2 {
+			return ""
+		}
+		if _, err := hex.DecodeString(digest); err != nil {
+			return ""
+		}
+		content = tail
+	}
+	if !strings.HasPrefix(content, nzb.ContentIDPrefix) {
+		return ""
+	}
+	return Key(content)
+}
 
 // TorrentKey is the key of a torrent record.
 func TorrentKey(infoHash string) Key { return Key("bt:" + infoHash) }
@@ -169,7 +197,7 @@ type Entry struct {
 type PutRequest struct {
 	Release core.Release // the resolved release (indexer id, guid, name, title ids)
 	NZB     []byte       // Usenet
-	// PluginNZBID identifies a plugin-supplied document retained outside the quota.
+	// PluginNZBID identifies a plugin document in its source’s vault namespace.
 	PluginNZBID string
 	Aliases     []string // additional identities scoped to Release.IndexerID
 	Torrent     *Torrent // torrent (debrid)
@@ -233,8 +261,8 @@ func ReleaseFor(e Entry) core.Release {
 		r.ID = e.CacheID
 	}
 	r.Protocol = core.ProtocolUsenet
-	if e.Kind == KindUsenet && strings.HasPrefix(string(e.Key), nzb.ContentIDPrefix) {
-		r.ContentID = string(e.Key)
+	if e.Kind == KindUsenet {
+		r.ContentID = string(nzbContentKey(e.Key))
 	}
 	if e.Kind == KindTorrent {
 		r.Protocol = core.ProtocolTorrent
@@ -313,7 +341,7 @@ type Migrator interface {
 // LegacyAliasIndexer is the alias namespace of migrated pre-vault NZBs.
 const LegacyAliasIndexer = "legacy:nzb"
 
-// PluginNZBAliasIndexer holds permanent plugin document identities.
+// PluginNZBAliasIndexer is the legacy lookup namespace for plugin documents.
 const PluginNZBAliasIndexer = "plugin:nzb"
 
 // ReplicaStore is what the cluster layer needs from a node-local vault.

@@ -34,10 +34,19 @@ type identity struct {
 	versionHandover  bool // capacity reservation for a switch ready to commit
 }
 
+type probeRangeReads struct {
+	ranges atomic.Int64
+	reads  atomic.Int64
+	bytes  atomic.Int64
+}
+
+type probeRangeReadsKey struct{}
+
 // generation is one opened source of a session. A failover creates a new
 // generation; the old one is retired and closed once in-flight reads end.
 type generation struct {
 	startupProbeProgress atomic.Pointer[core.SourceProgress]
+	probeRangeReads      atomic.Pointer[probeRangeReads]
 	filePlaybackFailure  atomic.Pointer[string]
 	loopbackFailure      atomic.Pointer[string]
 	fileFailureKey       string

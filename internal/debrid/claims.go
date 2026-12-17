@@ -35,6 +35,7 @@ func NoteUntrackedAdd() { claimsUntracked.Add(1) }
 // provider. Each add the provider sends during it is one claimAttempt. A
 // nil scope records nothing.
 type claimScope struct {
+	svc        *Service
 	w          *claimWriter // nil: no database, rows are not written
 	now        func() time.Time
 	providerID string
@@ -200,9 +201,11 @@ type claimAttempt struct {
 
 	// The ack row's fate, for the removal shadow: pending until the writer
 	// ran the ack; then committed or not. waiters run when it is known.
-	ackPending   bool
-	ackCommitted bool
-	waiters      []func(bool)
+	proofGen       uint64 // incremented by prove(); proofCommitted tracks the latest write
+	proofCommitted bool
+	ackPending     bool
+	ackCommitted   bool
+	waiters        []func(bool)
 
 	saved atomic.Bool // the "sent" row committed
 	lost  atomic.Bool // a statement of this row failed or was dropped
@@ -413,17 +416,6 @@ func (a *claimAttempt) ackDone(err error) {
 	}
 }
 
-// ackState reports whether the ack row's fate is known now, and if so
-// whether it committed. Without an ack it is known: not committed.
-func (a *claimAttempt) ackState() (known, committed bool) {
-	if a == nil {
-		return true, false
-	}
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	return !a.ackPending, a.ackCommitted
-}
-
 // whenAckKnown runs fn with whether the ack row committed: now when that
 // is known, else when the writer has run the ack.
 func (a *claimAttempt) whenAckKnown(fn func(committed bool)) {
@@ -453,13 +445,22 @@ func (a *claimAttempt) prove(origin, proof string, evidence map[string]string) {
 		a.mu.Unlock()
 		return
 	}
+	a.proofGen++
+	gen := a.proofGen
+	a.proofCommitted = false
 	a.origin, a.proof = origin, proof
 	for k, v := range evidence {
 		a.evidence[k] = v
 	}
 	args := []any{a.origin, a.proof, encodeEvidence(a.evidence), a.cleanupDueLocked(), a.id}
 	a.mu.Unlock()
-	a.write("prove", `UPDATE debrid_claims SET origin=?, proof=?, evidence=?, cleanup_due=?, revision=revision+1 WHERE claim_id=?`, nil, args...)
+	a.write("prove", `UPDATE debrid_claims SET origin=?, proof=?, evidence=?, cleanup_due=?, revision=revision+1 WHERE claim_id=?`, func(err error) {
+		a.mu.Lock()
+		if a.proofGen == gen {
+			a.proofCommitted = err == nil && a.saved.Load() && !a.lost.Load()
+		}
+		a.mu.Unlock()
+	}, args...)
 }
 
 // cleanupDueLocked is the deadline for finishing a trial the add made:
@@ -566,22 +567,27 @@ func todayWord(veto string, removed bool) string {
 	return todayFailed
 }
 
-// removeTrial is today's removal of item id after an add, recorded on its
-// claim: the config switch, then active use (inUse nil: not asked), then
-// the delete. It sends exactly the requests the removal sent before claims.
+// removeProviderItem is the only automatic provider delete. The caller
+// establishes eligibility (added here, unprotected loser, blocked link).
+// Snapshot the claim before the existing checks, never waiting for a write.
+// The shadow reports differences but has no say in the request.
+func removeProviderItem(ctx context.Context, att *claimAttempt, reason claimReason, id string, enabled bool, mayRemove func(context.Context, string) bool, remove func(context.Context, string) error) (removalSnapshot, error) {
+	snap := snapshotRemoval(ctx, att, reason, id)
+	switch {
+	case !enabled:
+		snap.key.Veto = vetoConfig
+	case mayRemove != nil && !mayRemove(ctx, id):
+		snap.key.Veto = vetoInUse
+	default:
+		return snap, remove(ctx, id)
+	}
+	return snap, nil
+}
+
 func (r AcquireRequest) removeTrial(ctx context.Context, att *claimAttempt, reason claimReason, id string, inUse func(context.Context, string) bool, remove func(context.Context, string) error) bool {
 	att.noteTrial(reason)
-	snap := snapshotRemoval(att)
-	veto := ""
-	removed := false
-	switch {
-	case !r.RemoveUncached:
-		veto = vetoConfig
-	case inUse != nil && !inUse(ctx, id):
-		veto = vetoInUse
-	default:
-		removed = remove(ctx, id) == nil
-	}
+	snap, err := removeProviderItem(ctx, att, reason, id, r.RemoveUncached, inUse, remove)
+	removed := snap.key.Veto == "" && err == nil
 	if removed {
 		if o, _ := ctx.Value(hashOwnerKey{}).(*hashOwner); o != nil && o.sent {
 			o.noItem = true
@@ -589,7 +595,7 @@ func (r AcquireRequest) removeTrial(ctx context.Context, att *claimAttempt, reas
 		att.removed(reason)
 	}
 	if r.claims != nil {
-		snap.report(r.claims.kind, reason, veto, todayWord(veto, removed))
+		snap.report(r.claims.kind, removed)
 	}
 	return removed
 }
@@ -652,7 +658,7 @@ func (s *Service) claimScope(e *entry, hash string, download, cachedOnly bool) *
 	if download {
 		purpose = purposeDownload
 	}
-	return &claimScope{w: s.claims, now: s.now, providerID: cfg.ID, kind: cfg.Kind, accountFP: e.accountFP(), hash: hash,
+	return &claimScope{svc: s, w: s.claims, now: s.now, providerID: cfg.ID, kind: cfg.Kind, accountFP: e.accountFP(), hash: hash,
 		nodeID: s.claimNodeID(), installID: s.opts.InstallID, purpose: purpose, cachedOnly: cachedOnly, site: "acquire"}
 }
 
@@ -676,8 +682,8 @@ func (e *entry) accountFP() string {
 // claimRemoval records a removal site outside a provider's Acquire, where
 // no claim is in hand: a removal today's code made is recorded on the
 // item's claims.
-func (s *Service) claimRemoval(e *entry, itemID string, reason claimReason, veto string, removed bool) {
-	shadowRemoval(e.config().Kind, reason, claimFacts{}, false, veto, todayWord(veto, removed))
+func (s *Service) claimRemoval(e *entry, itemID string, snap removalSnapshot, removed bool) {
+	snap.report(e.config().Kind, removed)
 	if !removed || s.claims == nil {
 		return
 	}
@@ -687,7 +693,7 @@ func (s *Service) claimRemoval(e *entry, itemID string, reason claimReason, veto
 		kind = itemPlugin
 	}
 	s.claims.write("removed-item", `UPDATE debrid_claims SET remove_state=?, removed_at=?, removed_by=?, remove_confirmed=1, revision=revision+1 WHERE account_fp=? AND item_id=? AND item_kind=? AND removed_at=0 AND state=?`,
-		"removed", s.now().UnixMilli(), string(reason), e.accountFP(), itemID, kind, claimAcked)
+		"removed", s.now().UnixMilli(), snap.key.Reason, e.accountFP(), itemID, kind, claimAcked)
 }
 
 // AddClaim is the claim of one add a plugin provider asks its service for.

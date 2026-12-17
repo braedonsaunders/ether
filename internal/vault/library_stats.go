@@ -100,6 +100,7 @@ CREATE TRIGGER vault_library_stats_change AFTER INSERT OR UPDATE OR DELETE ON va
 	// falling. Replace the function on servers that already ran vault/12.
 	store.Register("vault", 17, "SELECT 1;")
 	store.RegisterDialect("vault", 17, store.Postgres, postgresFunction)
+	store.Register("vault", 18, `CREATE INDEX vault_plugin_nzbs ON vault_releases(key) WHERE `+pluginNZBKeyFilter+`;`)
 	store.RegisterLocalTable("vault_library_counts")
 	store.RegisterLocalTable("vault_library_stats")
 	store.RegisterRestore("vault_library_stats", func(context.Context, *sql.Tx) (func(context.Context, *sql.Tx) error, error) {

@@ -306,19 +306,19 @@ func (t *playTrial) finish(ctx context.Context, winner Payload) bool {
 	if engine != nil && engine.openTorrents()[key] {
 		return true
 	}
-	if mayRemove := s.mayRemove(p.Provider); mayRemove != nil && !mayRemove(ctx, p.TorrentID) {
-		s.claimRemoval(e, p.TorrentID, reasonReadyLoser, vetoInUse, false)
+	snap, err := removeProviderItem(ctx, nil, reasonReadyLoser, p.TorrentID, true, s.mayRemove(p.Provider), e.p.Remove)
+	if snap.key.Veto != "" {
+		s.claimRemoval(e, p.TorrentID, snap, false)
 		return true
 	}
-	err := e.p.Remove(ctx, p.TorrentID)
 	s.observe(e, err)
 	if err != nil && !errors.Is(err, ErrGone) {
 		s.log.Debug("debrid: rejected Play trial retained", "provider", p.Provider)
-		s.claimRemoval(e, p.TorrentID, reasonReadyLoser, "", false)
+		s.claimRemoval(e, p.TorrentID, snap, false)
 		return false
 	}
 	removed = true
-	s.claimRemoval(e, p.TorrentID, reasonReadyLoser, "", true)
+	s.claimRemoval(e, p.TorrentID, snap, true)
 	if e.api != nil {
 		key := answerKey{hash: p.InfoHash}
 		if a := e.api.answer(ctx, key, e.api.now()); a.torrentID == p.TorrentID {

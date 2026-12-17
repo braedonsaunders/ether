@@ -855,13 +855,12 @@ func (c *Catalog) TitleInFilter(ctx context.Context, f core.Filter, key core.Rat
 	return members[key], err
 }
 
-// TitlesInFilter is TitleInFilter for a batch of keys: one indexed query per
-// chunk over the same membership SQL, never a per-title round trip or a walk
-// of the library. The result holds exactly the keys that are members.
+// TitlesInFilter checks a batch of candidate keys in one indexed query.
+// The result holds exactly the keys that are members.
 func (c *Catalog) TitlesInFilter(ctx context.Context, f core.Filter, keys []core.RatingKey) (map[core.RatingKey]bool, error) {
 	out := make(map[core.RatingKey]bool, len(keys))
-	for start := 0; start < len(keys); start += 400 {
-		if err := c.titlesInFilterChunk(ctx, f, keys[start:min(start+400, len(keys))], out); err != nil {
+	if len(keys) > 0 {
+		if err := c.readTitleMembership(ctx, f, keys, out); err != nil {
 			return nil, err
 		}
 	}
@@ -908,7 +907,7 @@ func membershipFilter(f core.Filter) core.Filter {
 	return f
 }
 
-func (c *Catalog) titlesInFilterChunk(ctx context.Context, f core.Filter, keys []core.RatingKey, out map[core.RatingKey]bool) error {
+func (c *Catalog) readTitleMembership(ctx context.Context, f core.Filter, keys []core.RatingKey, out map[core.RatingKey]bool) error {
 	f = membershipFilter(f)
 	f.IncludeKeys = keys
 	where, args, err := c.browseWhereMode(f, true)
@@ -1269,10 +1268,9 @@ func (c *Catalog) browseConditions(f core.Filter, membershipOnly bool, tier brow
 		if len(f.IncludeKeys) == 0 {
 			conds = append(conds, "1=0")
 		} else {
-			conds = append(conds, "t.key IN ("+placeholders(len(f.IncludeKeys))+")")
-			for _, k := range f.IncludeKeys {
-				args = append(args, k)
-			}
+			cond, include := c.keyMembership("t.key", false, f.IncludeKeys)
+			conds = append(conds, cond)
+			args = append(args, include...)
 		}
 	}
 	if cond, a := c.stepAsideCondition("t.key", "t.key", f); cond != "" {
@@ -1780,6 +1778,11 @@ func (c *Catalog) countBrowseCheap(ctx context.Context, f core.Filter, ckey, whe
 	}
 	if !ok && core.ClientCatalogueCount(ctx) {
 		const matchLimit = 1025
+		if n := len(f.Countries); n > 0 && store.DialectOf(c.db) == store.Postgres {
+			// Keep the country lookup correlated so the capped count can probe
+			// the covering index by country and title key as it walks titles.
+			where = strings.Replace(where, countryExistsSQL(n, ""), countryExistsSQL(n, " LIMIT 1 OFFSET 0"), 1)
+		}
 		// The browse count index covers ordinary movie rows except for the
 		// manual override columns. Probe the sparse manual index by key so
 		// only actual overrides need a random read of a wide title row.
@@ -1788,11 +1791,6 @@ func (c *Catalog) countBrowseCheap(ctx context.Context, f core.Filter, ckey, whe
 				where = strings.Replace(where, manualLibraryPredicate,
 					`NOT EXISTS (SELECT 1 FROM catalog_titles mt`+hint+`WHERE mt.key=t.key AND mt.manual_type<>'' AND mt.manual_library<>?)`, 1)
 			}
-		}
-		if n := len(f.Countries); n > 0 && store.DialectOf(c.db) == store.Postgres {
-			// Keep the country lookup correlated so the capped count can probe
-			// the covering index by country and title key as it walks titles.
-			where = strings.Replace(where, countryExistsSQL(n, ""), countryExistsSQL(n, " LIMIT 1 OFFSET 0"), 1)
 		}
 		query := `SELECT COUNT(*) FROM (SELECT 1 FROM catalog_titles t` +
 			c.browseIndexHint(f) + ` WHERE ` + where + ` LIMIT ?) matches`

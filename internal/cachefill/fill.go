@@ -122,14 +122,15 @@ type Status struct {
 	Items                []Item         `json:"items"`
 }
 type Manager struct {
-	deps   Deps
-	path   string
-	mu     sync.Mutex
-	saveMu sync.Mutex
-	status Status
-	items  map[core.RatingKey]Item
-	cancel context.CancelFunc
-	wake   chan struct{}
+	deps        Deps
+	path        string
+	mu          sync.Mutex
+	saveMu      sync.Mutex
+	status      Status
+	items       map[core.RatingKey]Item
+	cancel      context.CancelFunc
+	wake        chan struct{}
+	intentsWake chan struct{}
 	// settings is the preload configuration of the last pass: a change
 	// gives failed titles another try at once.
 	settings       string
@@ -168,7 +169,7 @@ func New(dir string, d Deps) (*Manager, error) {
 	if d.Logger == nil {
 		d.Logger = slog.Default()
 	}
-	m := &Manager{deps: d, path: filepath.Join(dir, "preload.json"), wake: make(chan struct{}, 1)}
+	m := &Manager{deps: d, path: filepath.Join(dir, "preload.json"), wake: make(chan struct{}, 1), intentsWake: make(chan struct{}, 1)}
 	st := Status{State: "idle"}
 	var b []byte
 	var err error
@@ -349,7 +350,7 @@ func (m *Manager) Wake() {
 		return
 	}
 	if m.deps.Shared != nil {
-		m.deps.Shared.wake()
+		m.deps.Shared.wake(true)
 	}
 	m.mu.Lock()
 	if m.cancel != nil {
@@ -361,6 +362,21 @@ func (m *Manager) Wake() {
 	default:
 	}
 }
+
+// WakeIntents schedules persisted watchlist work without starting a shelf fill.
+func (m *Manager) WakeIntents() {
+	if m == nil {
+		return
+	}
+	if m.deps.Shared != nil {
+		m.deps.Shared.wake(false)
+	}
+	select {
+	case m.intentsWake <- struct{}{}:
+	default:
+	}
+}
+
 func (m *Manager) Pause(v bool) error {
 	if m.deps.Shared != nil {
 		err := m.deps.Shared.pause(v)
@@ -392,6 +408,9 @@ func (m *Manager) publishStatus() {
 		}
 	}
 }
+
+type scheduledPassKey struct{}
+
 func (m *Manager) Run(ctx context.Context) {
 	every := 15 * time.Minute
 	if m.deps.Shared != nil {
@@ -399,8 +418,12 @@ func (m *Manager) Run(ctx context.Context) {
 	}
 	ticker := time.NewTicker(every)
 	defer ticker.Stop()
+	// Without a watchlist queue, starting a standalone manager is the
+	// initial request to fill its configured shelf. Timer passes still
+	// only service queued intents and reconcile the shelf.
+	scheduled := m.deps.WatchlistIntents != nil || m.deps.Shared != nil
 	for {
-		run, cancel := context.WithCancel(ctx)
+		run, cancel := context.WithCancel(context.WithValue(ctx, scheduledPassKey{}, scheduled))
 		m.mu.Lock()
 		m.cancel = cancel
 		m.mu.Unlock()
@@ -420,7 +443,11 @@ func (m *Manager) Run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			scheduled = true
+		case <-m.intentsWake:
+			scheduled = true
 		case <-m.wake:
+			scheduled = false
 		}
 	}
 }
@@ -649,6 +676,7 @@ func (m *Manager) pass(ctx context.Context) (passErr error) {
 	m.status.Title, m.status.Fetched, m.status.Size = "", 0, 0
 	m.mu.Unlock()
 	cfg := m.deps.Config()
+	scheduled, _ := ctx.Value(scheduledPassKey{}).(bool)
 
 	ackErr := m.retryReceipts(ctx)
 	defer func() {
@@ -757,6 +785,9 @@ func (m *Manager) pass(ctx context.Context) (passErr error) {
 		m.state("disabled", "Enable a preload allocation to build a local shelf")
 		return nil
 	}
+	if scheduled && len(intents) == 0 {
+		return nil
+	}
 	if err := m.allowed(); err != nil {
 		return err
 	}
@@ -773,11 +804,18 @@ func (m *Manager) pass(ctx context.Context) (passErr error) {
 	// Defer the entire page so receipts with failing acknowledgments cannot
 	// keep later requests out of the next pass.
 	intents = slices.DeleteFunc(slices.Clone(intents), m.hasReceipt)
-	pageLimit := 0
-	if catalogue {
-		pageLimit = m.cataloguePageLimit(cfg, limit, shelf)
+	var plan selectionPlan
+	if scheduled {
+		// Timers and feed wakes service only persisted title requests.
+		plan.Candidates, plan.CompletionError, err = m.watchlistCandidates(ctx, cfg, intents)
+		sortCandidates(plan.Candidates)
+	} else {
+		pageLimit := 0
+		if catalogue {
+			pageLimit = m.cataloguePageLimit(cfg, limit, shelf)
+		}
+		plan, err = m.selectCandidates(ctx, cfg, pageLimit, intents...)
 	}
-	plan, err := m.selectCandidates(ctx, cfg, pageLimit, intents...)
 	ackErr = errors.Join(ackErr, plan.CompletionError)
 	if err != nil {
 		return err
@@ -805,7 +843,7 @@ func (m *Manager) pass(ctx context.Context) (passErr error) {
 		if plan.UnavailableShows[show] {
 			continue
 		}
-		if catalogue && it.Complete && it.CatalogueMode == cfg.PreloadSource && !plan.Shows[show] {
+		if scheduled || catalogue && it.Complete && it.CatalogueMode == cfg.PreloadSource && !plan.Shows[show] {
 			rankCandidates = append(rankCandidates, candidate{Selection: Selection{Key: it.Key, Score: it.Score}})
 		} else {
 			if err := m.forget(it.Key); err != nil {
@@ -822,13 +860,14 @@ func (m *Manager) pass(ctx context.Context) (passErr error) {
 	}
 	_, items = m.localSnapshot()
 	for _, it := range items {
-		if plan.UnavailableShows[it.ShowKey] || plan.UnavailableShows[rootKey(it.Key)] {
+		kept := keptWarm(cfg, it.Key) || keptWarm(cfg, it.ShowKey)
+		if scheduled && kept || plan.UnavailableShows[it.ShowKey] || plan.UnavailableShows[rootKey(it.Key)] {
 			ranks[it.Key] = -1
 		}
 	}
 	attempted := make(map[core.RatingKey]bool)
 	warmedByWatchlist := map[core.RatingKey]bool{}
-	pageComplete := true
+	pageComplete := !scheduled
 	for _, candidate := range candidates {
 		title := candidate.Title
 		prefix := wantsPrefix(candidate.ReasonCodes)
@@ -904,6 +943,9 @@ func (m *Manager) pass(ctx context.Context) (passErr error) {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+		if errors.Is(err, core.ErrDebridThrottled) {
+			return err
+		}
 		var pause pauseError
 		if errors.As(err, &pause) {
 			return pause.error
@@ -952,6 +994,7 @@ func (m *Manager) recordSelection(cfg config.Cache, c candidate) {
 }
 
 func (m *Manager) fill(ctx context.Context, owner *core.User, title *core.Title, limit int64, maxTitles int, ranks map[core.RatingKey]int, shelf core.CacheShelfDetail) error {
+	ctx = core.WithUnattendedMedia(ctx)
 	m.mu.Lock()
 	previous := m.items[title.Key]
 	m.status.Title = displayTitle(*title)
@@ -1046,7 +1089,8 @@ func (m *Manager) fill(ctx context.Context, owner *core.User, title *core.Title,
 		n := min(chunkBytes, size-off)
 		started := time.Now()
 		reported := false
-		fetch := core.ObserveDurableSlots(core.WithUnattendedSearch(ctx), func(slot core.DurableSlot) {
+		fetchCtx := core.WithReadOrigin(core.WithUnattendedSearch(ctx), "cachefill", "shelf fill")
+		fetch := core.ObserveDurableSlots(fetchCtx, func(slot core.DurableSlot) {
 			reported = true
 			slots[slot.Index] = slot
 		})

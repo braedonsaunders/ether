@@ -497,6 +497,7 @@ func fetchError(host string, err error) error {
 }
 
 type fetchOptions struct {
+	requireManifestNetwork  bool
 	stripCrossOriginHeaders []string
 	stripAllCallerHeaders   bool
 	applyHostLimit          bool
@@ -554,6 +555,17 @@ func hostPatternCoveredByNetwork(network []string, wildcardSuffix string) bool {
 	return false
 }
 
+// sourceNZBNetworkDeclared checks the literal URL and manifest before the
+// normal fetch grant check, which still requires owner approval for LAN hosts.
+func sourceNZBNetworkDeclared(man Manifest, u *url.URL) bool {
+	if man.Ether == nil || u.User != nil || (u.Scheme != "http" && u.Scheme != "https") {
+		return false
+	}
+	network := man.Ether.Permissions.Network
+	return networkAllowedURL(network, u) ||
+		(IsLocalNetworkHost(u.Hostname()) && safefetch.TrustedHostMatchesURL(network, u))
+}
+
 func (h *host) openFetch(ctx context.Context, req FetchRequest) (*http.Response, error) {
 	return h.openFetchWithOptions(ctx, req, fetchOptions{})
 }
@@ -576,6 +588,12 @@ func (h *host) openFetchWithOptions(ctx context.Context, req FetchRequest, opts 
 	if g.revoked("network") {
 		h.noteDenied("network")
 		return nil, fmt.Errorf("%w: network", ErrPermissionDenied)
+	}
+	if opts.requireManifestNetwork {
+		if !sourceNZBNetworkDeclared(r.Manifest, u) {
+			return nil, fmt.Errorf("%w: network", ErrPermissionDenied)
+		}
+		ctx = withSourceEgress(ctx, r.Manifest)
 	}
 	if !networkAllowedURL(r.Manifest.Ether.Permissions.Network, u) &&
 		!g.allowsLocalURL(u) &&
@@ -701,6 +719,9 @@ func (h *host) openFetchWithOptions(ctx context.Context, req FetchRequest, opts 
 		}
 		if grants.revoked("network") {
 			h.noteDenied("network")
+			return fmt.Errorf("%w: network", ErrPermissionDenied)
+		}
+		if opts.requireManifestNetwork && !sourceNZBNetworkDeclared(current.Manifest, next.URL) {
 			return fmt.Errorf("%w: network", ErrPermissionDenied)
 		}
 		if !networkAllowedURL(current.Manifest.Ether.Permissions.Network, next.URL) &&

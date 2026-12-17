@@ -87,6 +87,7 @@ func (a *App) runPublicRole(ctx context.Context) error {
 	front.open(a.publicRoleHandler(), a.consoleHandler)
 	a.markPublicReady()
 	background.start(func() { a.runUpgradeWork(ctx) })
+	background.start(func() { a.runDeferredPostgresIndexes(ctx) })
 	listenersOpened()
 	if a.cfg.Get().Server.NodeRoles.Has(config.RoleServer) {
 		a.catalog.WarmSearch(ctx)

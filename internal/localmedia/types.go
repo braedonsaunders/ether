@@ -222,6 +222,7 @@ type SkippedLinks struct {
 	Count       int    `json:"count"`
 	Target      string `json:"target"`
 	TargetCount int    `json:"targetCount,omitempty"`
+	BrokenCount int    `json:"brokenCount,omitempty"`
 }
 
 // Root is one owner folder under a Local folders library.

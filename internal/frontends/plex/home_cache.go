@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"reflect"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -128,6 +130,9 @@ func (s *Server) serveHome(w http.ResponseWriter, r *http.Request, route string,
 		s.refreshLiveFavorites(r)
 	}
 	ctx := withHomeRowBudget(r.Context())
+	if !reqmemo.Active(ctx) {
+		ctx = reqmemo.With(ctx)
+	}
 	r = r.WithContext(ctx)
 	pr := FromContext(ctx)
 	w.Header().Add("Vary", "X-Plex-Language, X-Plex-Accept-Language, Accept-Language")
@@ -682,16 +687,50 @@ func (s *Server) impressionHubs(ctx context.Context, pr *Request, written []mode
 	if _, ok := s.recommender().(frontend.ImpressionSink); !ok || pr.User == nil {
 		return nil
 	}
-	out := make([]homeImpression, 0, len(written))
+	hubs := make([]frontend.Hub, 0, len(written))
+	byKey := make(map[frontend.RatingKey]frontend.Title)
+	conflicts := make(map[frontend.RatingKey]bool)
+	var candidates, projections []frontend.Title
 	for _, mh := range written {
 		h, ok := served[mh.HubIdentifier]
 		if !ok {
 			continue
 		}
-		items := s.filterAllowed(ctx, pr.User, h.Items)
-		keys := make([]frontend.RatingKey, len(items))
-		for i := range items {
-			keys[i] = items[i].Key
+		hubs = append(hubs, h)
+		for _, title := range h.Items {
+			if previous, seen := byKey[title.Key]; seen {
+				if !reflect.DeepEqual(previous, title) {
+					conflicts[title.Key] = true
+					projections = append(projections, title)
+				}
+				continue
+			}
+			byKey[title.Key] = title
+			candidates = append(candidates, title)
+		}
+	}
+	if len(projections) > 0 {
+		ctx = s.prepareHomeVisibility(ctx, pr, append(projections, candidates...))
+	}
+	allowed := make(map[frontend.RatingKey]bool, len(candidates))
+	for _, title := range s.filterAllowed(ctx, pr.User, candidates) {
+		allowed[title.Key] = true
+	}
+	out := make([]homeImpression, 0, len(hubs))
+	for _, h := range hubs {
+		items := h.Items
+		keys := make([]frontend.RatingKey, 0, len(items))
+		if slices.ContainsFunc(items, func(title frontend.Title) bool { return conflicts[title.Key] }) {
+			// Different projections of a title can have different policy facts.
+			for _, title := range s.filterAllowed(ctx, pr.User, items) {
+				keys = append(keys, title.Key)
+			}
+		} else {
+			for _, title := range items {
+				if allowed[title.Key] {
+					keys = append(keys, title.Key)
+				}
+			}
 		}
 		out = append(out, homeImpression{id: h.ID, title: h.Title, keys: keys})
 	}

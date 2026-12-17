@@ -12,6 +12,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/reqmemo"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/responseexpiry"
 )
 
 const (
@@ -26,6 +27,8 @@ const (
 type pluginShelfSnapshot struct {
 	rows    []frontend.Row
 	expires time.Time
+	until   time.Time
+	checks  responseexpiry.Checks
 }
 
 type pluginShelfSnapshots struct {
@@ -36,7 +39,7 @@ type pluginShelfSnapshots struct {
 func (c *pluginShelfSnapshots) store(key string, snapshot pluginShelfSnapshot) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if len(snapshot.rows) == 0 {
+	if snapshot.expires.IsZero() {
 		delete(c.entries, key)
 		return
 	}
@@ -59,6 +62,8 @@ type pluginShelfRead struct {
 	done   chan struct{}
 	result frontend.PluginShelfRows
 	err    error
+	until  time.Time
+	checks responseexpiry.Checks
 }
 
 // Share only source rows. Each response still applies its own page size,
@@ -71,40 +76,63 @@ func (s *Server) readPluginShelfRows(ctx context.Context, pr *Request, sec Secti
 	dev := plexDevice(pr)
 	scope := s.shelfScopeHash(pr, rev)
 	hard, soft := s.homeStamps(ctx, pr, rev, "")
-	key := fmt.Sprintf("%s/%d/%q/%q/%d/%q", scope, sec.ID, dev.ID, hard.authorization, hard.kindSync, soft)
+	key := fmt.Sprintf("%s/%d/%q/%q/%d/%q/%s", scope, sec.ID, dev.ID, hard.authorization, hard.kindSync, soft, s.now().Local().Format("2006-01-02"))
 	var snapshot pluginShelfSnapshot
-	if known && len(candidates) > 0 {
+	if known {
 		s.pluginShelfLastGood.mu.Lock()
 		snapshot = s.pluginShelfLastGood.entries[key]
 		s.pluginShelfLastGood.mu.Unlock()
 	}
-	canFallback := slices.ContainsFunc(snapshot.rows, func(row frontend.Row) bool { return matchHubID(row.ID, candidates) }) &&
-		s.now().Before(snapshot.expires)
+	valid := func() bool {
+		now := s.now()
+		return now.Before(snapshot.expires) && responseexpiry.Valid(snapshot.until, now) && snapshot.checks.Valid(ctx)
+	}
+	useSnapshot := func() frontend.PluginShelfRows {
+		responseexpiry.Note(ctx, snapshot.until)
+		responseexpiry.From(ctx).Depend(snapshot.checks)
+		return frontend.PluginShelfRows{Rows: snapshot.rows}
+	}
+	// Screen variants differ in paging and metadata. They can share the same
+	// complete plugin rows under the screen's viewer and publication stamp.
+	stable := !s.liveSessionOnClient(pr)
 	// A library visit must still reach the owner-open hook while the home
 	// screen is assembling the same section's rows.
+	ownerOpen := frontend.IsPluginLibraryOpen(ctx) && pr.User != nil && pr.User.IsOwner
+	if len(candidates) == 0 && s.getHost().PageFreshness != nil && stable && !ownerOpen && valid() {
+		return useSnapshot(), false, nil
+	}
+	canFallback := slices.ContainsFunc(snapshot.rows, func(row frontend.Row) bool { return matchHubID(row.ID, candidates) }) && valid()
 	readKey := key
-	if frontend.IsPluginLibraryOpen(ctx) && pr.User != nil && pr.User.IsOwner {
+	if ownerOpen {
 		readKey += "/open"
 	}
-	read, err := s.startPluginShelfRead(ctx, readKey, func(work context.Context) (frontend.PluginShelfRows, error) {
+	read, err := s.startPluginShelfRead(ctx, readKey, func(work context.Context, read *pluginShelfRead) {
+		work, expiry, _ := responseexpiry.Fork(work)
 		result, err := reader.PluginLibraryRows(s.exp().NoProviderWait(work), pr.User, dev, sec.IDString(), "")
 		if err == nil {
 			err = work.Err()
 		}
+		read.result, read.err = result, err
+		read.until, read.checks = expiry.Until(), expiry.Checks()
 		if known {
 			switch {
-			case err == nil && !result.ScanTruncated:
+			case err == nil && !result.ScanTruncated && stable && !s.liveSessionOnClient(pr):
 				retained := retainPluginShelfRows(result.Rows)
-				s.pluginShelfLastGood.store(key, pluginShelfSnapshot{rows: retained, expires: s.now().Add(pluginShelfLastGoodTTL)})
+				if retained != nil {
+					s.pluginShelfLastGood.store(key, pluginShelfSnapshot{
+						rows: retained, expires: s.now().Add(pluginShelfLastGoodTTL), until: read.until, checks: read.checks,
+					})
+				} else {
+					s.pluginShelfLastGood.store(key, pluginShelfSnapshot{})
+				}
 			case err != nil && pluginShelfErrorStatus(err) != http.StatusServiceUnavailable:
 				s.pluginShelfLastGood.store(key, pluginShelfSnapshot{})
 			}
 		}
-		return result, err
 	})
 	if err != nil {
 		if errors.Is(err, frontend.ErrNotAvailable) && canFallback && ctx.Err() == nil {
-			return frontend.PluginShelfRows{Rows: snapshot.rows}, true, nil
+			return useSnapshot(), true, nil
 		}
 		return frontend.PluginShelfRows{}, false, err
 	}
@@ -120,20 +148,22 @@ func (s *Server) readPluginShelfRows(ctx context.Context, pr *Request, sec Secti
 			return frontend.PluginShelfRows{}, false, ctx.Err()
 		case <-fallback:
 			fallback = nil
-			if ctx.Err() == nil && s.now().Before(snapshot.expires) {
-				return frontend.PluginShelfRows{Rows: snapshot.rows}, true, nil
+			if ctx.Err() == nil && valid() {
+				return useSnapshot(), true, nil
 			}
 		case <-read.done:
 			if err := ctx.Err(); err != nil {
 				return frontend.PluginShelfRows{}, false, err
 			}
 			if read.err == nil {
+				responseexpiry.Note(ctx, read.until)
+				responseexpiry.From(ctx).Depend(read.checks)
 				return read.result, false, nil
 			}
-			if fallback != nil && s.now().Before(snapshot.expires) &&
+			if fallback != nil && valid() &&
 				pluginShelfErrorStatus(read.err) == http.StatusServiceUnavailable {
 				s.log.Warn("using last plugin shelf rows", "section", sec.ID, "err", read.err)
-				return frontend.PluginShelfRows{Rows: snapshot.rows}, true, nil
+				return useSnapshot(), true, nil
 			}
 			return frontend.PluginShelfRows{}, false, read.err
 		}
@@ -142,7 +172,7 @@ func (s *Server) readPluginShelfRows(ctx context.Context, pr *Request, sec Secti
 
 // Join an existing read before checking capacity. Distinct keys fail fast
 // under load so disconnected callers cannot leave a queue of detached reads.
-func (s *Server) startPluginShelfRead(ctx context.Context, key string, load func(context.Context) (frontend.PluginShelfRows, error)) (*pluginShelfRead, error) {
+func (s *Server) startPluginShelfRead(ctx context.Context, key string, load func(context.Context, *pluginShelfRead)) (*pluginShelfRead, error) {
 	s.pluginShelfReadsMu.Lock()
 	defer s.pluginShelfReadsMu.Unlock()
 	if err := ctx.Err(); err != nil {
@@ -167,10 +197,12 @@ func (s *Server) startPluginShelfRead(ctx context.Context, key string, load func
 		defer s.wg.Done()
 		work, cancel := context.WithTimeout(frontend.DetachQueryStats(context.WithoutCancel(ctx)), pluginShelfReadTimeout)
 		defer cancel()
-		stop := context.AfterFunc(s.ctx, cancel)
-		defer stop()
+		if s.ctx != nil {
+			stop := context.AfterFunc(s.ctx, cancel)
+			defer stop()
+		}
 		work = reqmemo.With(frontend.WithFreshRequestMemo(work))
-		read.result, read.err = load(work)
+		load(work, read)
 
 		s.pluginShelfReadsMu.Lock()
 		delete(s.pluginShelfReads, key)
@@ -181,9 +213,12 @@ func (s *Server) startPluginShelfRead(ctx context.Context, key string, load func
 }
 
 func retainPluginShelfRows(rows []frontend.Row) []frontend.Row {
-	var retained []frontend.Row
+	retained := []frontend.Row{}
 	budget := pluginShelfLastGoodMaxEntryBytes
 	for _, row := range rows {
+		if row.ScanTruncated {
+			return nil
+		}
 		items := pluginShelfTitles(row)
 		if len(items) == 0 {
 			continue
@@ -192,13 +227,16 @@ func retainPluginShelfRows(rows []frontend.Row) []frontend.Row {
 		// slice so a short shelf cannot hold a larger producer buffer alive.
 		budget -= 2*int(reflect.TypeFor[frontend.Row]().Size()) + len(row.ID) + len(row.Title)
 		budget -= len(items) * int(reflect.TypeFor[frontend.Title]().Size())
+		chargeShelfFields(reflect.ValueOf(row.Layout.Present), &budget)
 		for i := 0; i < len(items) && budget >= 0; i++ {
 			chargeShelfFields(reflect.ValueOf(&items[i]).Elem(), &budget)
 		}
 		if budget < 0 {
 			return nil
 		}
-		retained = append(retained, frontend.Row{ID: row.ID, Title: row.Title, TitleMessage: row.TitleMessage, Items: slices.Clone(items)})
+		kept := frontend.Row{ID: row.ID, Title: row.Title, TitleMessage: row.TitleMessage, Items: slices.Clone(items)}
+		kept.Layout.Present = row.Layout.Present
+		retained = append(retained, kept)
 	}
 	return retained
 }

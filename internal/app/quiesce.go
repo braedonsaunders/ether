@@ -42,6 +42,9 @@ func (a *App) quiesce(ctx context.Context, max time.Duration) bool {
 		if a.personalize != nil {
 			busy += a.personalize.BackgroundBusy()
 		}
+		if a.availability != nil {
+			busy += a.availability.GateSeedsRunning()
+		}
 		busy += a.frontends.backgroundBusy()
 		if busy == 0 && catalogIdle == nil && appIdle == nil {
 			// A completed writer may invalidate a page or wake another

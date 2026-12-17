@@ -2,9 +2,11 @@ package catalog
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // currentEpisodeScope limits both branches to the requested, indexed series.
@@ -15,8 +17,26 @@ func (c *Catalog) currentEpisodeScope(ctx context.Context, shows []core.RatingKe
 	if err != nil {
 		return "", nil, err
 	}
-	sql, args := episodeScope(shows, chosen)
-	return sql, args, nil
+	if len(shows) <= airedManyBatch {
+		sql, args := episodeScope(shows, chosen)
+		return sql, args, nil
+	}
+	orders := make([][4]any, 0, len(shows))
+	for _, show := range shows {
+		choice := chosen[show]
+		orders = append(orders, [4]any{show, choice.order.Source, choice.order.Kind, usesEpisodeLayout(choice)})
+	}
+	encoded, err := json.Marshal(orders)
+	if err != nil {
+		return "", nil, err
+	}
+	selected := `SELECT json_extract(value,'$[0]'),json_extract(value,'$[1]'),
+		json_extract(value,'$[2]'),json_extract(value,'$[3]') FROM json_each(?)`
+	if store.DialectOf(c.metadataReader(ctx)) == store.Postgres {
+		selected = `SELECT CAST(value->>0 AS BIGINT),value->>1,value->>2,
+			CAST(value->>3 AS BIGINT) FROM json_array_elements(CAST(? AS JSON))`
+	}
+	return episodeScopeSQL(selected), []any{string(encoded)}, nil
 }
 
 func episodeScope(shows []core.RatingKey, chosen map[core.RatingKey]showOrder) (string, []any) {
@@ -24,15 +44,22 @@ func episodeScope(shows []core.RatingKey, chosen map[core.RatingKey]showOrder) (
 	parts := make([]string, 0, len(shows))
 	for _, show := range shows {
 		choice := chosen[show]
-		layout := 0
-		if choice.order.Source != "" && providerLayout(&choice.title, choice.order) {
-			layout = 1
-		}
 		parts = append(parts, "(CAST(? AS BIGINT),CAST(? AS TEXT),CAST(? AS TEXT),CAST(? AS BIGINT))")
-		args = append(args, show, choice.order.Source, choice.order.Kind, layout)
+		args = append(args, show, choice.order.Source, choice.order.Kind, usesEpisodeLayout(choice))
 	}
+	return episodeScopeSQL("VALUES " + strings.Join(parts, ",")), args
+}
+
+func usesEpisodeLayout(choice showOrder) int {
+	if choice.order.Source != "" && providerLayout(&choice.title, choice.order) {
+		return 1
+	}
+	return 0
+}
+
+func episodeScopeSQL(selected string) string {
 	// Keep chosen_orders on the outside of the canonical lookup on SQLite.
-	sql := `WITH chosen_orders(show_key,provider,order_kind,uses_layout) AS (VALUES ` + strings.Join(parts, ",") + `),
+	return `WITH chosen_orders(show_key,provider,order_kind,uses_layout) AS (` + selected + `),
  special_orders AS (SELECT DISTINCT show_key,provider,order_kind FROM chosen_orders WHERE uses_layout=1),
  ` + effectiveSpecialsCTE + `,
  scoped_episodes(key,show_key,season,episode,season_key,air_ts,air_date,uses_layout) AS (
@@ -51,7 +78,6 @@ func episodeScope(shows []core.RatingKey, chosen map[core.RatingKey]showOrder) (
  SELECT e.key,e.show_key,0,e.episode,e.season_key,e.released_ts,'',0
  FROM effective_specials e
  ) `
-	return sql, args
 }
 
 // Read title rows by the keys emitted by the scope on SQLite.

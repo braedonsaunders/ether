@@ -1013,15 +1013,14 @@ export const entries: Record<string, Explain> = {
       return t("Backfill only");
     },
     get summary() {
-      return t("Uses this account only for articles missing on your other accounts.");
+      return t(
+        "Keeps this account in reserve for missing articles or when the other accounts are too slow.",
+      );
     },
     get what() {
       return t(
-        "Uses this account only for articles the other accounts lack, so a busy primary never spends block data.",
+        "Keeps this account in reserve for missing articles or when the other accounts are too slow.",
       );
-    },
-    get bestFor() {
-      return t("Block or metered accounts.");
     },
     get avoidWhen() {
       return t("The account is your only one.");

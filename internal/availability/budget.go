@@ -34,6 +34,9 @@ func (s *Service) budgetContext(ctx context.Context, kind requestKind) context.C
 	feed := kind != verifyCheck
 	// Feed polls are re-tagged as feed by the indexer manager.
 	ctx = core.WithIndexerPurpose(ctx, core.IndexerPurposeAvailability)
+	if kind == verifyCheck {
+		ctx = core.WithUnattendedMedia(ctx)
+	}
 	if (kind == verifyCheck && s.checksEnabled(cfg)) || (kind == channelSearch && cfg.Verify) {
 		ctx = core.WithSpeculativeGrabs(ctx)
 	}

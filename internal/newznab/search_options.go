@@ -97,6 +97,7 @@ type searchSlot struct {
 	id             string
 	name           string
 	configuredName string
+	skipReason     string
 	skipped        bool
 	started        time.Time
 	finished       bool
@@ -242,6 +243,8 @@ func (m *Manager) recordIndexerTimingLocked(id string, ms int64, errCode string)
 	h.lastError = errCode
 }
 
+var errBackgroundSourcePluginSearch = fmt.Errorf("%s: %w", core.IndexerSkipReasonBackgroundPlugin, core.ErrForegroundOnly)
+
 func buildIndexerStatus(ctx context.Context, id, name, configuredName string, res []core.Release, err error, dur time.Duration) core.IndexerSearchStatus {
 	st := core.IndexerSearchStatus{
 		IndexerID:      id,
@@ -253,6 +256,10 @@ func buildIndexerStatus(ctx context.Context, id, name, configuredName string, re
 		switch {
 		case errors.Is(err, core.ErrForegroundOnly):
 			st.Status = core.IndexerStatusSkipped
+			st.Reason = core.IndexerSkipReasonCacheOnly
+			if errors.Is(err, errBackgroundSourcePluginSearch) {
+				st.Reason = core.IndexerSkipReasonBackgroundPlugin
+			}
 			st.MS = 0
 		case errors.Is(err, ErrIndexerPaused):
 			st.Status = core.IndexerStatusSkipped
@@ -262,6 +269,7 @@ func buildIndexerStatus(ctx context.Context, id, name, configuredName string, re
 			// A backend that does not answer the category was never asked.
 			st.Status = core.IndexerStatusSkipped
 			st.Error = classifyIndexerError(err)
+			st.Reason = core.IndexerSkipReasonCategory
 			st.MS = 0
 		case errors.Is(err, context.DeadlineExceeded) || (ctx != nil && errors.Is(ctx.Err(), context.DeadlineExceeded)):
 			st.Status = core.IndexerStatusTimedOut
@@ -322,9 +330,12 @@ func (m *Manager) SearchWithOptions(ctx context.Context, req core.SearchRequest,
 		}
 		id := cl.indexerID()
 		name := cl.Name()
-		skipped := skipIndexerForRequest(ctx, req, cfg, id) ||
-			matchesIndexerFilter(skipSet, id, name) ||
-			(len(onlySet) > 0 && !matchesIndexerFilter(onlySet, id, name))
+		reason := indexerRequestSkipReason(ctx, req, cfg, id)
+		if reason == "" && (matchesIndexerFilter(skipSet, id, name) ||
+			(len(onlySet) > 0 && !matchesIndexerFilter(onlySet, id, name))) {
+			reason = core.IndexerSkipReasonFiltered
+		}
+		skipped := reason != ""
 		if skipped {
 			skipIDs[id] = true
 		} else {
@@ -335,6 +346,7 @@ func (m *Manager) SearchWithOptions(ctx context.Context, req core.SearchRequest,
 			id:             id,
 			name:           name,
 			configuredName: cfg.Name,
+			skipReason:     reason,
 			skipped:        skipped,
 		})
 	}
@@ -345,15 +357,7 @@ func (m *Manager) SearchWithOptions(ctx context.Context, req core.SearchRequest,
 	m.logSearchAdmission(ctx)
 
 	if active == 0 {
-		statuses := make([]core.IndexerSearchStatus, len(slots))
-		for i, s := range slots {
-			statuses[i] = core.IndexerSearchStatus{
-				IndexerID: s.id,
-				Indexer:   s.name,
-				Status:    core.IndexerStatusSkipped,
-				MS:        0,
-			}
-		}
+		_, statuses, _, _ := snapshotSearchSlots(slots, time.Time{}, core.IndexerStatusTimedOut)
 		return SearchResult{Indexers: statuses}, nil
 	}
 
@@ -938,6 +942,7 @@ func snapshotSearchSlots(slots []searchSlot, searchStart time.Time, unfinishedSt
 	for i, s := range slots {
 		if s.client != nil && !s.client.Config().Enabled {
 			s.skipped = true
+			s.skipReason = core.IndexerSkipReasonDisabled
 		}
 		st := core.IndexerSearchStatus{
 			IndexerID:      s.id,
@@ -950,6 +955,7 @@ func snapshotSearchSlots(slots []searchSlot, searchStart time.Time, unfinishedSt
 		switch {
 		case s.skipped:
 			st.Status = core.IndexerStatusSkipped
+			st.Reason = s.skipReason
 			st.MS = 0
 		case !s.finished:
 			st.Status = unfinishedStatus
@@ -964,17 +970,8 @@ func snapshotSearchSlots(slots []searchSlot, searchStart time.Time, unfinishedSt
 					Indexer:   s.name,
 				})
 			}
-		case errors.Is(s.err, core.ErrForegroundOnly):
-			st.Status = core.IndexerStatusSkipped
-			st.MS = 0
-		case s.err != nil && errors.Is(s.err, ErrIndexerPaused):
-			st.Status = core.IndexerStatusSkipped
-			st.Reason = core.IndexerSkipReasonPaused
-			st.MS = 0
-		case errors.Is(s.err, ErrCategoryUnsupported):
-			st.Status = core.IndexerStatusSkipped
-			st.Error = classifyIndexerError(s.err)
-			st.MS = 0
+		case errors.Is(s.err, core.ErrForegroundOnly), errors.Is(s.err, ErrIndexerPaused), errors.Is(s.err, ErrCategoryUnsupported):
+			st = buildIndexerStatus(context.Background(), s.id, s.name, s.configuredName, s.results, s.err, s.duration)
 		case s.err != nil:
 			hasError = true
 			st.MS = max(int64(0), s.duration.Milliseconds())

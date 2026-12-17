@@ -114,6 +114,11 @@ func (m *Manager) raceAlternates(ctx context.Context, s *session, tried []string
 	return m.raceGenerations(ctx, s, tried, alternates, fallback, width, accept, prefer, true, nil)
 }
 
+func alternativeCheckInterrupted(err error) bool {
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, core.ErrPlaybackSourceTimeout)
+}
+
 func (m *Manager) raceGenerations(ctx context.Context, s *session, tried []string, alternates []core.Release, fallback func(int64) core.MediaInfo, width int, accept func(context.Context, *generation) error, prefer func(*generation) bool, swap bool, budget *failoverBudget) (*generation, []string, error) {
 	var cands []core.Release
 	gate := m.failoverPreferenceGate(ctx, s, tried)
@@ -238,15 +243,17 @@ func (m *Manager) raceGenerations(ctx context.Context, s *session, tried []strin
 		}
 		if transientDatabaseOpen(r.err) {
 			databaseErr = r.err
+		} else if alternativeCheckInterrupted(r.err) {
+			lastErr = r.err
 		} else {
 			failed = append(failed, r.alt.ID)
 			lastErr = r.err
-			if r.fetch && core.SourceRetryAt(r.err).IsZero() {
+			if swap && r.fetch && core.SourceRetryAt(r.err).IsZero() {
 				m.recordTimeline(s, TimelineEvent{
 					Kind:    "candidate",
 					Level:   "warn",
 					Failing: true,
-					Message: "Candidate failed: " + releaseLabel(r.alt),
+					Message: "Candidate failed: " + timelineReleaseName(r.alt),
 					Detail:  OwnerError(r.err),
 				})
 			}
@@ -293,7 +300,7 @@ func (m *Manager) drainRace(s *session, results chan raceResult, n int) {
 			switch {
 			case r.err == nil && r.g != nil:
 				m.dropGeneration(r.g)
-			case r.err != nil && !transientDatabaseOpen(r.err) && !errors.Is(r.err, context.Canceled) && !isNeedsEncodingRejection(r.err):
+			case r.err != nil && !transientDatabaseOpen(r.err) && !alternativeCheckInterrupted(r.err) && !isNeedsEncodingRejection(r.err):
 				s.mu.Lock()
 				if !slices.Contains(s.tried, r.alt.ID) {
 					s.tried = append(s.tried, r.alt.ID)
@@ -471,7 +478,7 @@ func (m *Manager) raceInitialAlternates(openCtx context.Context, s *session, pro
 					m.recordTimeline(s, TimelineEvent{
 						Kind:    "candidate",
 						Level:   "info",
-						Message: "Skipped candidate " + releaseLabel(res.Release),
+						Message: "Skipped candidate " + timelineReleaseName(res.Release),
 						Detail:  reason,
 					})
 					m.dropGeneration(g)
@@ -552,7 +559,7 @@ func (m *Manager) raceInitialAlternates(openCtx context.Context, s *session, pro
 				m.recordTimeline(s, TimelineEvent{
 					Kind:    "candidate",
 					Level:   "info",
-					Message: "Skipped candidate " + releaseLabel(r.alt),
+					Message: "Skipped candidate " + timelineReleaseName(r.alt),
 					Detail:  reason,
 				})
 				out.allUncached = false
@@ -629,7 +636,9 @@ func (m *Manager) raceInitialAlternates(openCtx context.Context, s *session, pro
 		cooldown.Add(r.err)
 		out.unsettled = out.unsettled || !settledCooldownCandidate(r.err)
 		out.allUncached = out.allUncached && errors.Is(r.err, core.ErrNotCached)
-		if !core.SourceRetryAt(r.err).IsZero() {
+		if alternativeCheckInterrupted(r.err) {
+			m.log.Debug("alternate playback check did not finish", "session", s.id, "release", r.alt.ID)
+		} else if !core.SourceRetryAt(r.err).IsZero() {
 			// The account transition already records this refusal.
 		} else if r.fetch {
 			m.log.Warn("alternate nzb fetch failed", "session", s.id, "release", r.alt.Name, "err", r.err)
@@ -637,7 +646,7 @@ func (m *Manager) raceInitialAlternates(openCtx context.Context, s *session, pro
 				Kind:    "candidate",
 				Level:   "warn",
 				Failing: true,
-				Message: "Candidate failed: " + releaseLabel(r.alt),
+				Message: "Candidate failed: " + timelineReleaseName(r.alt),
 				Detail:  OwnerError(r.err),
 			})
 		} else {
@@ -669,7 +678,7 @@ func (m *Manager) drainInitialRace(s *session, results chan initialRaceResult, n
 			switch {
 			case r.err == nil && r.g != nil:
 				m.dropGeneration(r.g)
-			case r.err != nil && !transientDatabaseOpen(r.err) && !errors.Is(r.err, context.Canceled) && !errors.Is(r.err, errRuntimeMismatchDeferred):
+			case r.err != nil && !transientDatabaseOpen(r.err) && !alternativeCheckInterrupted(r.err) && !errors.Is(r.err, errRuntimeMismatchDeferred):
 				s.mu.Lock()
 				if !slices.Contains(s.tried, r.alt.ID) {
 					s.tried = append(s.tried, r.alt.ID)

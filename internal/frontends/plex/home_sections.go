@@ -42,14 +42,15 @@ func parseContentDirectories(raw string) ([]int, bool) {
 	return ids, playlists
 }
 
-func (s *Server) allowedContentSections(u *frontend.User, ids []int) []Section {
+func (s *Server) allowedContentSections(ctx context.Context, u *frontend.User, ids []int) []Section {
 	var out []Section
 	seen := map[int]bool{}
+	access := s.viewerSectionAccess(ctx, u)
 	for _, id := range ids {
 		if seen[id] {
 			continue
 		}
-		if sec, ok := s.sectionByID(id); ok && (isVideoSection(sec) || isKindSection(sec)) && s.canSeeSection(u, id) {
+		if sec, ok := access.byID[id]; ok && (isVideoSection(sec) || isKindSection(sec)) {
 			seen[id] = true
 			out = append(out, sec)
 		}
@@ -57,8 +58,8 @@ func (s *Server) allowedContentSections(u *frontend.User, ids []int) []Section {
 	return out
 }
 
-func (s *Server) allowedSectionIDs(u *frontend.User, ids []int) []int {
-	secs := s.allowedContentSections(u, ids)
+func (s *Server) allowedSectionIDs(ctx context.Context, u *frontend.User, ids []int) []int {
+	secs := s.allowedContentSections(ctx, u, ids)
 	out := make([]int, len(secs))
 	for i, sec := range secs {
 		out[i] = sec.ID
@@ -70,17 +71,18 @@ func (s *Server) allowedSectionIDs(u *frontend.User, ids []int) []int {
 // cross-library Continue Watching / On Deck when excludeContinueWatching is
 // not set. Unknown, non-video, or unauthorized directory tokens are skipped;
 // when pinned names none, the viewer's first accessible video section wins.
-func (s *Server) firstPinnedSectionID(u *frontend.User, pinned string) int {
+func (s *Server) firstPinnedSectionID(ctx context.Context, u *frontend.User, pinned string) int {
+	access := s.viewerSectionAccess(ctx, u)
 	for _, token := range strings.Split(pinned, ",") {
 		id, err := strconv.Atoi(strings.TrimSpace(token))
 		if err != nil || id <= 0 {
 			continue
 		}
-		if sec, ok := s.sectionByID(id); ok && isVideoSection(sec) && s.canSeeSection(u, id) {
+		if sec, ok := access.byID[id]; ok && isVideoSection(sec) {
 			return sec.ID
 		}
 	}
-	sections := s.userSections(u)
+	sections := access.ordered
 	for _, sec := range sections {
 		if isVideoSection(sec) {
 			return sec.ID
@@ -88,7 +90,7 @@ func (s *Server) firstPinnedSectionID(u *frontend.User, pinned string) int {
 	}
 	// A viewer with only plugin libraries still needs a Home anchor.
 	for _, id := range parseSectionList(pinned) {
-		if _, ok := s.sectionByID(id); ok && s.canSeeSection(u, id) {
+		if _, ok := access.byID[id]; ok {
 			return id
 		}
 	}
@@ -420,11 +422,7 @@ func (s *Server) buildSectionHubs(r *http.Request, sec Section, promotedOnly boo
 			candidates = append(candidates, spec.Items...)
 		}
 	}
-	if facts, ok := s.catalog().(frontend.RowFactsLoader); ok {
-		// Each producer still applies its own row policy. Prime their common
-		// release and rating facts with the union of bounded source windows.
-		readHomeRow(ctx, func(ctx context.Context) []frontend.Title { return facts.LoadRowFacts(ctx, candidates) })
-	}
+	ctx = s.preloadHomeRowFacts(ctx, pr, candidates)
 	if ctx.Value(homeRowBudgetKey{}) == nil {
 		ctx = s.withRatingBatch(ctx, pr.User, candidates)
 	}
@@ -716,7 +714,7 @@ func (s *Server) buildScopedHomeHubs(r *http.Request, promotedOnly bool) homeBui
 	count := countParam(r, 12)
 	rawDir := strings.TrimSpace(q.Get("contentDirectoryID"))
 	dirIDs, wantPlaylists := parseContentDirectories(rawDir)
-	allowedSecs := s.allowedContentSections(pr.User, dirIDs)
+	allowedSecs := s.allowedContentSections(ctx, pr.User, dirIDs)
 	composed := s.designerPageActive()
 	splitHome := splitContinueHomeScope(pr, q)
 	pinIndependentHome := composed && designerHomeClient(pr) &&
@@ -734,10 +732,10 @@ func (s *Server) buildScopedHomeHubs(r *http.Request, promotedOnly bool) homeBui
 		pinned = rawDir
 	}
 	if shelves && pinned == "" {
-		pinned = s.defaultPinnedDirectories(pr.User)
+		pinned = s.defaultPinnedDirectories(ctx, pr.User)
 	}
 	pinnedIDs, _ := parseContentDirectories(pinned)
-	explicitPinnedSecs := s.allowedContentSections(pr.User, pinnedIDs)
+	explicitPinnedSecs := s.allowedContentSections(ctx, pr.User, pinnedIDs)
 	selection := selectHomeHubs(q)
 	selected := selection.identifiers
 	if promotedOnly && perDirectory && len(allowedSecs) == 1 && !wantPlaylists &&
@@ -796,7 +794,7 @@ func (s *Server) buildScopedHomeHubs(r *http.Request, promotedOnly bool) homeBui
 			}
 		}
 	}
-	firstSec := s.firstPinnedSectionID(pr.User, pinned)
+	firstSec := s.firstPinnedSectionID(ctx, pr.User, pinned)
 	excludeContinue := metadataOptionOn(q.Get("excludeContinueWatching"))
 	promoteContinue := (splitHome || pinIndependentHome || !perDirectory) && composed && !shelves && firstSec != 0 && s.movedHomeContinue(ctx, pr)
 	includeContinue := false
@@ -853,6 +851,18 @@ func (s *Server) buildScopedHomeHubs(r *http.Request, promotedOnly bool) homeBui
 	}
 	type finishSection func([]model.Hub) ([]model.Hub, map[string]frontend.Hub)
 	var pages []hubRender
+	var preparePages []func()
+	var candidates []frontend.Title
+	queuePage := func(spec hubSpec, hc hubCtx, vis frontend.Visibility) {
+		index := len(pages)
+		pages = append(pages, hubRender{})
+		if !spec.membershipChecked && len(spec.Collections) == 0 {
+			candidates = append(candidates, spec.Items...)
+		}
+		preparePages = append(preparePages, func() {
+			pages[index] = s.prepareHomeHub(ctx, pr, spec, hc, vis)
+		})
+	}
 	outcome := homeComplete
 	var pluginErr error
 	var pluginScanTruncated bool
@@ -1007,12 +1017,23 @@ func (s *Server) buildScopedHomeHubs(r *http.Request, promotedOnly bool) homeBui
 			}
 		}
 		if isVideoSection(sec) {
+			var discoveryViews []frontend.Hub
+			var discoveryTitles []frontend.Title
 			for _, dh := range sharedDisc {
 				view, ok := frontend.SectionView(dh, sec.Type)
 				if !ok {
 					continue
 				}
-				view.Items = s.filterSectionMembers(ctx, sec, view.Items)
+				discoveryViews = append(discoveryViews, view)
+				discoveryTitles = append(discoveryTitles, view.Items...)
+			}
+			keep := s.sectionMemberFilter(ctx, sec, discoveryTitles)
+			for _, view := range discoveryViews {
+				if keep != nil {
+					view.Items = slices.DeleteFunc(slices.Clone(view.Items), func(title frontend.Title) bool {
+						return !keep(title)
+					})
+				}
 				if len(view.Items) == 0 {
 					continue
 				}
@@ -1027,20 +1048,11 @@ func (s *Server) buildScopedHomeHubs(r *http.Request, promotedOnly bool) homeBui
 			}
 		}
 		pageStart := len(pages)
-		if loader, ok := s.catalog().(frontend.RowFactsLoader); ok {
-			var candidates []frontend.Title
-			for _, spec := range specs {
-				candidates = append(candidates, spec.Items...)
-			}
-			// Subsequent shelf selection reuses these facts through the
-			// request memo while retaining its own membership and ranking.
-			readHomeRow(ctx, func(ctx context.Context) []frontend.Title { return loader.LoadRowFacts(ctx, candidates) })
-		}
 		for _, spec := range progress {
-			pages = append(pages, s.prepareHomeHub(ctx, pr, spec, hubCtx{}, s.visibilityCtx(ctx)))
+			queuePage(spec, hubCtx{}, s.visibilityCtx(ctx))
 		}
 		for _, spec := range specs {
-			pages = append(pages, s.prepareHomeHub(secCtx, pr, spec, renderHC, vis))
+			queuePage(spec, renderHC, vis)
 		}
 		pageEnd := len(pages)
 		return func(rows []model.Hub) ([]model.Hub, map[string]frontend.Hub) {
@@ -1155,6 +1167,10 @@ func (s *Server) buildScopedHomeHubs(r *http.Request, promotedOnly bool) homeBui
 		if selected == nil && parentOf[sec.ID] != 0 {
 			finish[sec.ID] = prepareSection(sec, includeContinue, candidateSelection)
 		}
+	}
+	ctx = s.preloadHomeRowFacts(ctx, pr, candidates)
+	for _, prepare := range preparePages {
+		prepare()
 	}
 	perftrace.CataloguePhase(ctx, "home_render")
 	painted := s.paintHomePages(ctx, pr, pages)

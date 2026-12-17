@@ -235,6 +235,7 @@ export function FolderSourceRows({
             setMenuRoot(null);
             void mutate(root, () => localFoldersApi.setLinkMount(root.id, target));
           };
+          const brokenCount = skipped?.brokenCount ?? 0;
           const targetCount = skipped?.targetCount ?? skipped?.count ?? 0;
           const skippedLine =
             skipped && skipped.count > 0 ? (
@@ -278,6 +279,13 @@ export function FolderSourceRows({
                       {t("Allow links there")}
                     </button>
                   </>
+                ) : null}
+                {brokenCount > 0 ? (
+                  <span className="block">
+                    {t("Links to missing files ({count})", {
+                      count: formatNumber(brokenCount, 0),
+                    })}
+                  </span>
                 ) : null}
               </span>
             ) : null;

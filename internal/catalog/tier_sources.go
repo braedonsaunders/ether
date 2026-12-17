@@ -302,6 +302,8 @@ var tierUntouchedTables = []string{
 	// Arr download jobs store release files. Connections, categories and
 	// webhook registrations store integration state.
 	"arr_download_categories", "arr_download_connections", "arr_download_jobs", "arr_download_streams", "arr_webhooks", "arr_local_roots", "arr_node_roots",
+	// Scan revision counters keyed by Arr source and Arr id, kept by arr_titles triggers.
+	"arr_scan_revisions", "arr_scan_title_revisions",
 	// Local candidates are rebuildable suggestions. The other local tables
 	// here record paths, file details, personal labels or scan bookkeeping.
 	"local_candidates", "local_dirs", "local_file_episodes", "local_file_parts", "local_import_state",

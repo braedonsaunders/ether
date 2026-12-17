@@ -452,6 +452,13 @@ func (r *KindResolver) scoreIndexerReleases(ctx context.Context, query, profile 
 	return scored, nil
 }
 
+func initialIndexerSkipReason(budgetPaused bool) string {
+	if budgetPaused {
+		return core.IndexerSkipReasonBudget
+	}
+	return core.IndexerSkipReasonFiltered
+}
+
 func (r *KindResolver) startStreamingIndexerSearch(ctx context.Context, pluginID string, q core.SourceQuery) (core.SourceResolveResult, error) {
 	query, category, err := r.validateIndexerSearchQuery(ctx, q)
 	if err != nil {
@@ -482,6 +489,7 @@ func (r *KindResolver) startStreamingIndexerSearch(ctx context.Context, pluginID
 					(len(onlySet) > 0 && !filterMatchesIndexer(onlySet, st.IndexerID, st.Indexer))
 				if skipped {
 					st.Status = core.IndexerStatusSkipped
+					st.Reason = initialIndexerSkipReason(paused)
 					st.MS = 0
 					skipIDs[st.IndexerID] = true
 				} else {
@@ -498,6 +506,7 @@ func (r *KindResolver) startStreamingIndexerSearch(ctx context.Context, pluginID
 					IndexerID: name,
 					Indexer:   name,
 					Status:    core.IndexerStatusSkipped,
+					Reason:    initialIndexerSkipReason(paused),
 					MS:        0,
 				}}
 				skipIDs[name] = true

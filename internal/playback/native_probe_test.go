@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -82,7 +83,7 @@ func TestPlaybackMatroskaTrackTimeoutKeepsProbeUncacheable(t *testing.T) {
 	defer cancel()
 	src := &fakeSource{rel: mkv("rel", 10000, time.Minute)}
 	headerStarted := make(chan struct{})
-	m := &Manager{deps: Deps{
+	m := &Manager{log: slog.New(slog.DiscardHandler), deps: Deps{
 		Transcoder: trackReadProbeFixture{src: src, headerStarted: headerStarted},
 		ReadMatroskaTracks: func(ctx context.Context, _ io.ReaderAt, _ int64) []core.StreamInfo {
 			close(headerStarted)

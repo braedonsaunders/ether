@@ -21,6 +21,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/localmedia/identify"
 	"github.com/braedonsaunders/ether/internal/localmedia/scan"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // This file wires the wave-1 scan engine and identifier into the store:
@@ -57,8 +58,13 @@ type RunnerOptions struct {
 	// ArrForRoot returns Arr-asserted identities keyed by path
 	// relative to the root, for the files an Arr manages. Best
 	// effort: an error is logged and matching falls back to Ether.
-	ArrForRoot     func(ctx context.Context, root Root) (map[string]identify.ArrInfo, error)
-	ArrManagesRoot func(context.Context, Root) bool
+	ArrForRoot func(ctx context.Context, root Root) (map[string]identify.ArrInfo, error)
+	// ArrForScan also reports links rejected while mapping current Arr files.
+	ArrScanIndex    func(ctx context.Context, root Root, skipLink func(rel, target string, err error), writer ArrScanWriter) error
+	ArrScanRevision func(context.Context, Root) (ArrRevision, error)
+	ArrMedia        func([]byte, bool) (identify.ArrInfo, error)
+	ArrForScan      func(ctx context.Context, root Root, skipLink func(rel, target string, err error)) (map[string]identify.ArrInfo, error)
+	ArrManagesRoot  func(context.Context, Root) bool
 	// ArrForPreview can restrict filesystem lookups to the sampled files.
 	ArrForPreview func(ctx context.Context, root Root, entries []Entry) (map[string]identify.ArrInfo, error)
 	// ResolveNFO supplies a catalogue ID for a match whose NFO only
@@ -135,11 +141,15 @@ var (
 )
 
 type rootLifecycle struct {
-	mu       sync.Mutex // serializes scans and observer replacement
-	binding  Root
-	run      *scanRunState
-	queued   int // background scans awaiting or holding this lifecycle, guarded by Runner.mu
-	observer *scan.Watcher
+	mu            sync.Mutex // serializes scans and observer replacement
+	binding       Root
+	run           *scanRunState
+	queued        int // background scans awaiting or holding this lifecycle, guarded by Runner.mu
+	observer      *scan.Watcher
+	arrCheckpoint *arrScanIndex // protected by mu
+	arrRevision   ArrRevision
+	libraryID     core.LibraryID                       // protected by Runner.mu
+	activeScans   map[*scanRunState]context.CancelFunc // protected by Runner.mu
 }
 
 type scanRunState struct {
@@ -149,6 +159,7 @@ type scanRunState struct {
 	verifiedNetwork  bool
 	deferMediaProbe  bool
 	arrManagesRoot   bool
+	explicitIdentify bool
 	progress         ScanProgress // guarded by Runner.mu
 	ctx              context.Context
 	rootID           int64
@@ -159,6 +170,7 @@ type scanRunState struct {
 	newProbeFailures map[int64]bool // failed during pre-match review on an explicit rescan
 	arr              map[string]identify.ArrInfo
 	indexed          map[string]scan.IndexedFile
+	arrIndex         *arrScanIndex
 }
 
 // ScanProgress reports active work without consulting the store.
@@ -222,11 +234,17 @@ func NewRunner(svc *Service, opts RunnerOptions) *Runner {
 			if err != nil || stored.Path != root.Path {
 				return scan.LinkPaths{}
 			}
-			return svc.mountLinkPaths(ctx, stored)
+			return svc.RootLinkPaths(ctx, stored)
 		},
 		IndexedOnly: func(ctx context.Context) bool {
 			run, _ := ctx.Value(scanEpochKey{}).(*scanRunState)
 			return run != nil && run.arrManagesRoot
+		},
+		IndexedSource: func(ctx context.Context) scan.IndexedSource {
+			if run, _ := ctx.Value(scanEpochKey{}).(*scanRunState); run != nil && run.arrIndex != nil {
+				return run.arrIndex
+			}
+			return nil
 		},
 		IndexedFiles: func(ctx context.Context, _ scan.Root) map[string]scan.IndexedFile {
 			if run, _ := ctx.Value(scanEpochKey{}).(*scanRunState); run != nil {
@@ -417,6 +435,52 @@ func (a scanStateAdapter) IndexedDirectories(rootID string) ([]string, error) {
 	return dirs, rows.Err()
 }
 
+func scanKeyOrder(db *sql.DB, column string) string {
+	if store.DialectOf(db) == store.Postgres {
+		return column + ` COLLATE "C"`
+	}
+	return column
+}
+
+func (a scanStateAdapter) NextIndexedDirectory(rootID, after string) (string, bool, error) {
+	ctx, id, err := a.ctx(rootID)
+	if err != nil {
+		return "", false, err
+	}
+	order := scanKeyOrder(a.r.svc.db, "dir")
+	var dir string
+	err = a.r.svc.db.QueryRowContext(ctx, `SELECT dir FROM local_files WHERE root_id=? AND `+order+`>? AND arr_revision<>''
+		ORDER BY `+order+` LIMIT 1`, id, after).Scan(&dir)
+	return dir, err == nil, ignoreNoRows(err)
+}
+
+func (a scanStateAdapter) IndexedFilePage(rootID, dir, after string, limit int) ([]scan.Entry, error) {
+	ctx, id, err := a.ctx(rootID)
+	if err != nil {
+		return nil, err
+	}
+	order := scanKeyOrder(a.r.svc.db, "relpath")
+	rows, err := a.r.svc.db.QueryContext(ctx, `SELECT relpath,disk_relpath,size,mtime,key_volume,key_index,kind,unreadable,content_sample,arr_file_key,arr_revision
+		FROM local_files WHERE root_id=? AND dir=? AND missing_since=0 AND `+order+`>? ORDER BY `+order+` LIMIT ?`, id, dir, after, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	page := make([]scan.Entry, 0, limit)
+	for rows.Next() {
+		e := scan.Entry{RootID: rootID}
+		var mtime, volume, index int64
+		var unreadable int
+		if err := rows.Scan(&e.RelPath, &e.DiskRelPath, &e.Size, &mtime, &volume, &index, &e.Kind, &unreadable, &e.ContentSample, &e.IndexKey, &e.IndexRevision); err != nil {
+			return nil, err
+		}
+		e.ModTime, e.Unreadable = nanoOrZero(mtime), unreadable != 0
+		e.Key = scan.FileKey{Volume: uint64(volume), Index: uint64(index)} // stored bit patterns
+		page = append(page, e)
+	}
+	return page, rows.Err()
+}
+
 // SampledFilesBySize uses the content index to find candidate old paths
 // without opening any of the files in the new listing.
 func (a scanStateAdapter) SampledFilesBySize(entry scan.Entry) ([]scan.Entry, error) {
@@ -560,6 +624,11 @@ type scanSinkAdapter struct{ r *Runner }
 func (a scanSinkAdapter) Changes(ctx context.Context, batch []scan.Change) error {
 	byRoot := map[int64][]Change{}
 	var order []int64
+	run, _ := ctx.Value(scanEpochKey{}).(*scanRunState)
+	var arrDirs map[string]bool
+	if run != nil && run.arrManagesRoot && run.arrIndex != nil && !run.explicitIdentify {
+		arrDirs = make(map[string]bool)
+	}
 	for _, c := range batch {
 		id, err := parseRootID(c.Entry.RootID)
 		if err != nil {
@@ -569,8 +638,16 @@ func (a scanSinkAdapter) Changes(ctx context.Context, batch []scan.Change) error
 			order = append(order, id)
 		}
 		entry := scanEntryToLocal(c.Entry)
-		if run, _ := ctx.Value(scanEpochKey{}).(*scanRunState); run != nil && entry.indexed.IndexRevision != "" && c.Op != scan.Missing {
-			if info := run.arr[entry.RelPath].File; info != nil {
+		if run != nil && entry.indexed.IndexRevision != "" && c.Op != scan.Missing {
+			arr := run.arr[entry.RelPath]
+			if run.arrIndex != nil && !c.VolumeOnly {
+				var err error
+				arr, err = run.arrIndex.info(ctx, entry.RelPath, a.r.opts.ArrMedia, true)
+				if err != nil {
+					return err
+				}
+			}
+			if info := arr.File; info != nil {
 				facts := info.Info
 				facts.Size, facts.FileSize = entry.Size, entry.Size
 				probe := NewProbe(facts)
@@ -588,7 +665,14 @@ func (a scanSinkAdapter) Changes(ctx context.Context, batch []scan.Change) error
 			volumeOnly: c.VolumeOnly,
 		})
 		if !c.VolumeOnly {
-			a.r.noteChange(id, c)
+			if arrDirs == nil {
+				a.r.noteChange(id, c)
+			} else {
+				arrDirs[dirOf(entry.RelPath)] = true
+				if c.FromRelPath != "" {
+					arrDirs[dirOf(c.FromRelPath)] = true
+				}
+			}
 		}
 	}
 	for _, id := range order {
@@ -601,6 +685,9 @@ func (a scanSinkAdapter) Changes(ctx context.Context, batch []scan.Change) error
 		if err := a.r.flushDirs(ctx, id); err != nil {
 			return err
 		}
+	}
+	if len(arrDirs) > 0 {
+		return run.arrIndex.queueMatching(ctx, arrDirs)
 	}
 	return nil
 }
@@ -834,6 +921,10 @@ func (r *Runner) run(ctx context.Context, rootID, dirRel string, mode scanMode, 
 	scanLock := r.svc.rootLock(id)
 	scanLock.Lock()
 	finishScan := sync.OnceFunc(func() {
+		if ctx.Err() != nil {
+			life.stopObserver()
+			life.clearArrCheckpoint()
+		}
 		r.mu.Lock()
 		life.run = nil
 		r.mu.Unlock()
@@ -848,15 +939,43 @@ func (r *Runner) run(ctx context.Context, rootID, dirRel string, mode scanMode, 
 	if observer != nil && observer != life.observer {
 		return ScanSummary{}, nil
 	}
-	root, err := r.svc.GetRoot(ctx, id)
+	root, err := r.svc.getRoot(ctx, id, true)
 	if err != nil {
 		return ScanSummary{}, err
 	}
+	rs := &scanRunState{
+		rootID: root.ID, binding: root, changedDirs: map[string]bool{},
+		progress: ScanProgress{Phase: "walking"},
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	defer finishScan()
+	r.mu.Lock()
+	life.libraryID = root.LibraryID
+	if life.activeScans == nil {
+		life.activeScans = make(map[*scanRunState]context.CancelFunc)
+	}
+	life.activeScans[rs] = cancel
+	r.mu.Unlock()
+	defer func() {
+		r.mu.Lock()
+		delete(life.activeScans, rs)
+		r.mu.Unlock()
+	}()
+	// Close the race between reading the root and registering the cancellation
+	// hook for a library deleted on this node.
+	root, err = r.svc.getRoot(ctx, id, true)
+	if err != nil {
+		return ScanSummary{}, err
+	}
+	rs.binding = root
+
 	if life.binding.generation != root.generation || life.binding.Path != root.Path {
 		if observer != nil {
 			return ScanSummary{}, nil
 		}
 		life.stopObserver()
+		life.clearArrCheckpoint()
 		life.binding = root
 	}
 	r.scanner.SetRoot(scan.Root{ID: rootID, Path: root.Path})
@@ -864,13 +983,89 @@ func (r *Runner) run(ctx context.Context, rootID, dirRel string, mode scanMode, 
 		return ScanSummary{}, err
 	}
 
-	rs := &scanRunState{
-		rootID: root.ID, binding: root, changedDirs: map[string]bool{},
-		progress: ScanProgress{Phase: "walking"},
+	rs.explicitIdentify = retryFailed
+	recoverWatch := observer != nil && !observer.Status(rootID).Watching
+	if recoverWatch {
+		mode, dirRel = modeFull, ""
 	}
-	if r.opts.ArrForRoot != nil {
-		rs.arrManagesRoot = r.opts.ArrManagesRoot != nil && r.opts.ArrManagesRoot(ctx, root)
-		rs.arr, err = r.opts.ArrForRoot(ctx, root)
+	var cleanupDue bool
+	if mode != modeTargeted && !retryFailed {
+		cleanupDue, err = r.svc.hasExpiredMissing(ctx, root.ID)
+		if err != nil {
+			return ScanSummary{}, err
+		}
+	}
+	var arrRevision ArrRevision
+	if r.opts.ArrScanRevision != nil {
+		arrRevision, err = r.opts.ArrScanRevision(ctx, root)
+		if err != nil {
+			return ScanSummary{}, err
+		}
+	}
+	rs.arrManagesRoot = r.opts.ArrManagesRoot != nil && r.opts.ArrManagesRoot(ctx, root)
+	var previousIndex *arrScanIndex
+	var checkPaths bool
+	if (mode == modePoll || mode == modeTargeted && !retryFailed) && rs.arrManagesRoot && root.Online && !root.LastScanFinished.IsZero() &&
+		arrRevision.Mappings != "" && arrRevision.Mappings == life.arrRevision.Mappings && life.arrCheckpoint != nil {
+		unchanged, err := life.arrCheckpoint.foldersUnchanged(ctx)
+		if err != nil {
+			return ScanSummary{}, err
+		}
+		if mode == modePoll && unchanged && !cleanupDue && arrRevision == life.arrRevision {
+			return ScanSummary{Status: RootStatus{RootID: rootID, Online: true, Device: root.DeviceID, Network: root.Network, Polling: true}}, nil
+		}
+		previousIndex = life.arrCheckpoint
+		checkPaths = !unchanged
+		if mode != modeTargeted {
+			life.arrCheckpoint = nil
+			defer previousIndex.close()
+		}
+	}
+	if mode != modeTargeted || previousIndex == nil {
+		life.clearArrCheckpoint()
+	}
+
+	var keepArrCheckpoint bool
+	var arrSkipped scan.Summary
+	if r.opts.ArrScanIndex != nil || r.opts.ArrForRoot != nil || r.opts.ArrForScan != nil {
+		seen := make(map[string]bool)
+		skip := func(rel, target string, err error) {
+			dir := path.Dir(rel)
+			if retryDir != "" && dir != retryDir && !strings.HasPrefix(dir, retryDir+"/") {
+				return
+			}
+			if !seen[rel] {
+				seen[rel] = true
+				arrSkipped.RecordSkippedLink(rel, target, err)
+			}
+		}
+		if r.opts.ArrScanIndex != nil && (r.opts.ArrScanRevision == nil || arrRevision.Mappings != "") {
+			rs.arrIndex, err = newArrScanIndex(ctx)
+			if err != nil {
+				return ScanSummary{}, err
+			}
+			defer func() {
+				if !keepArrCheckpoint {
+					rs.arrIndex.close()
+				}
+			}()
+			err = rs.arrIndex.fill(ctx, previousIndex, checkPaths, func(writer ArrScanWriter) error {
+				var rejectErr error
+				var report func(string, string, error)
+				if rs.arrManagesRoot {
+					report = func(rel, target string, cause error) {
+						if rejectErr == nil {
+							rejectErr = writer.Reject(rel, target, cause)
+						}
+					}
+				}
+				return errors.Join(r.opts.ArrScanIndex(ctx, root, report, writer), rejectErr)
+			})
+		} else if rs.arrManagesRoot && r.opts.ArrForScan != nil {
+			rs.arr, err = r.opts.ArrForScan(ctx, root, skip)
+		} else if r.opts.ArrForRoot != nil {
+			rs.arr, err = r.opts.ArrForRoot(ctx, root)
+		}
 		if err != nil {
 			return ScanSummary{}, err
 		}
@@ -899,20 +1094,8 @@ func (r *Runner) run(ctx context.Context, rootID, dirRel string, mode scanMode, 
 	r.mu.Lock()
 	life.run = rs
 	r.mu.Unlock()
-	recoverWatch := observer != nil && !observer.Status(rootID).Watching
-	if recoverWatch {
-		mode, dirRel = modeFull, ""
-	}
 	// Fingerprints from an earlier path still describe the stored rows.
-	// Reconcile them with a full walk on the next whole-root scan.
 	rebound := mode != modeTargeted && root.generation != 0 && root.LastScanFinished.IsZero()
-	var cleanupDue bool
-	if mode != modeTargeted && !retryFailed {
-		cleanupDue, err = r.svc.hasExpiredMissing(ctx, root.ID)
-		if err != nil {
-			return ScanSummary{}, err
-		}
-	}
 	var sum scan.Summary
 	switch {
 	case retryFailed || recoverWatch || rebound || cleanupDue:
@@ -924,9 +1107,9 @@ func (r *Runner) run(ctx context.Context, rootID, dirRel string, mode scanMode, 
 	default:
 		sum, err = r.scanner.ScanRoot(ctx, rootID)
 	}
-	if count := len(sum.SkippedLinks); count > 0 {
-		r.log.WarnContext(ctx, "local folders scan skipped links", "root", rootID, "folder", root.Path, "count", count)
-	}
+	sum.SkippedLinks = append(sum.SkippedLinks, arrSkipped.SkippedLinks...)
+	sum.RejectedLinkTargets = append(sum.RejectedLinkTargets, arrSkipped.RejectedLinkTargets...)
+	sum.BrokenLinkCount += arrSkipped.BrokenLinkCount
 	out := ScanSummary{Status: scanStatusToLocal(sum.Status), FilesSeen: sum.FilesSeen, Changes: sum.Changes}
 	if err != nil {
 		return out, err
@@ -942,7 +1125,17 @@ func (r *Runner) run(ctx context.Context, rootID, dirRel string, mode scanMode, 
 
 	// A subtree scan cannot replace the counts for the entire folder.
 	if dirRel == "" {
-		if err := r.svc.saveSkippedLinks(ctx, root, sum); err != nil {
+		skipped := r.svc.summarizeSkippedLinks(sum)
+		if rs.arrManagesRoot && rs.arrIndex != nil {
+			skipped, err = r.svc.summarizeArrSkippedLinks(ctx, rs.arrIndex)
+			if err != nil {
+				return out, err
+			}
+		}
+		if skipped.Count > 0 {
+			r.log.WarnContext(ctx, "local folders scan skipped links", "root", rootID, "folder", root.Path, "count", skipped.Count)
+		}
+		if err := r.svc.saveSkippedLinkSummary(ctx, root, skipped); err != nil {
 			return out, err
 		}
 	}
@@ -951,7 +1144,20 @@ func (r *Runner) run(ctx context.Context, rootID, dirRel string, mode scanMode, 
 	changedDirs := rs.changedDirs
 	rs.changedDirs = nil
 	r.mu.Unlock()
-	if ierr := r.identifyChanged(ctx, root, changedDirs, rs.nfoDirs, mode, retryFailed && mode == modeFull, retryDir, rs); ierr != nil && ctx.Err() == nil {
+	var ierr error
+	if rs.arrManagesRoot && rs.arrIndex != nil && !rs.explicitIdentify {
+		if mode == modeFull {
+			ierr = r.svc.selectIdentifyDirs(ctx, root.ID, false, func(dir string) error {
+				return rs.arrIndex.selectMatchingDir(ctx, dir)
+			})
+		}
+		if ierr == nil {
+			ierr = r.identifyQueuedArrDirs(ctx, root, rs)
+		}
+	} else {
+		ierr = r.identifyChanged(ctx, root, changedDirs, rs.nfoDirs, mode, retryFailed && mode == modeFull, retryDir, rs)
+	}
+	if ierr != nil && ctx.Err() == nil {
 		// Matching failing (TMDB down, say) must not strand the
 		// scan lifecycle: files stay unmatched for the next scan.
 		r.log.Warn("local folders matching failed", "root", rootID, "err", ierr)
@@ -978,6 +1184,11 @@ func (r *Runner) run(ctx context.Context, rootID, dirRel string, mode scanMode, 
 		}
 	} else if err := r.svc.markScanFinished(ctx, root.ID, complete); err != nil {
 		return out, err
+	}
+	if complete && ierr == nil && ctx.Err() == nil && rs.arrManagesRoot && arrRevision.Mappings != "" && rs.arrIndex != nil && len(sum.Pending) == 0 {
+		life.clearArrCheckpoint()
+		life.arrCheckpoint, life.arrRevision = rs.arrIndex, arrRevision
+		keepArrCheckpoint = true
 	}
 	finishScan()
 	r.recheckPending(rootID, sum.Recheck)
@@ -1059,6 +1270,23 @@ func (r *Runner) recheckPending(rootID string, pending []scan.Entry) {
 // hundred: directories accumulate until the window fills, then the
 // batch is identified and stored before the next window starts.
 const identifyWindow = 2000
+
+func (r *Runner) identifyQueuedArrDirs(ctx context.Context, root Root, run *scanRunState) error {
+	for after, first := "", true; ; first = false {
+		dirs, err := run.arrIndex.matchDirectoryPage(ctx, after, first)
+		if err != nil || len(dirs) == 0 {
+			return err
+		}
+		selected := make(map[string]bool, len(dirs))
+		for _, dir := range dirs {
+			selected[dir] = true
+		}
+		if err := r.identifyChanged(ctx, root, selected, nil, modePoll, false, "", run); err != nil {
+			return err
+		}
+		after = dirs[len(dirs)-1]
+	}
+}
 
 // identifyChanged matches unresolved files in the given directories
 // and their two nearest ancestors, where title-level NFOs may live.
@@ -1224,6 +1452,18 @@ func (r *Runner) identifyBatch(ctx context.Context, root Root, base identify.Opt
 			}
 		}
 	}
+	if run, _ := ctx.Value(scanEpochKey{}).(*scanRunState); run != nil && run.arrIndex != nil {
+		opts.Arr = make(map[string]identify.ArrInfo, len(entries))
+		for _, e := range entries {
+			info, err := run.arrIndex.info(ctx, e.RelPath, r.opts.ArrMedia, false)
+			if err != nil {
+				return err
+			}
+			if info.Kind != "" {
+				opts.Arr[e.RelPath] = info
+			}
+		}
+	}
 	var matchError error
 	opts.OnMatchError = func(_ string, err error) {
 		if matchError == nil {
@@ -1277,7 +1517,7 @@ func (r *Runner) identifyBatch(ctx context.Context, root Root, base identify.Opt
 			r.resolveEpisodeCoordinates(ctx, p, &proposal)
 		}
 		if ok && !p.CompanionsOnly && f.kind == KindVideo {
-			r.reviewShortMatch(ctx, root, File{ID: f.id, Probe: f.probe}, &proposal)
+			r.reviewShortMatch(ctx, root, File{ID: f.id}, &proposal)
 		}
 		local = append(local, proposal)
 	}
@@ -1318,6 +1558,13 @@ func (r *Runner) reviewShortMatch(ctx context.Context, root Root, f File, p *Pro
 		return
 	}
 	probe, ok := ParseProbe(f.Probe)
+	if f.RootID == 0 {
+		var err error
+		probe, ok, err = r.svc.FileProbe(ctx, f.ID)
+		if err != nil {
+			return
+		}
+	}
 	run, _ := ctx.Value(scanEpochKey{}).(*scanRunState)
 	if !ok && r.opts.ProbeFile != nil && (run == nil || !run.deferMediaProbe) {
 		// Identification carries only review facts. Resolve the complete
@@ -2081,9 +2328,42 @@ func (r *Runner) Close() {
 	for _, life := range lives {
 		life.mu.Lock()
 		life.stopObserver()
+		life.clearArrCheckpoint()
 		life.mu.Unlock()
 	}
 	r.wg.Wait()
+}
+
+func (life *rootLifecycle) clearArrCheckpoint() {
+	if life.arrCheckpoint != nil {
+		life.arrCheckpoint.close()
+		life.arrCheckpoint = nil
+		life.arrRevision = ArrRevision{}
+	}
+}
+
+// StopLibrary cancels admitted walks and follow-up probes after soft deletion.
+// Future scans are rejected at admission, while the saved folder stays restorable.
+func (r *Runner) StopLibrary(id core.LibraryID) {
+	r.mu.Lock()
+	var lives []*rootLifecycle
+	for _, life := range r.roots {
+		if life.libraryID != id {
+			continue
+		}
+		for _, cancel := range life.activeScans {
+			cancel()
+		}
+		lives = append(lives, life)
+	}
+	r.mu.Unlock()
+	for _, life := range lives {
+		if life.mu.TryLock() {
+			life.stopObserver()
+			life.clearArrCheckpoint()
+			life.mu.Unlock()
+		}
+	}
 }
 
 func (life *rootLifecycle) stopObserver() {
@@ -2180,6 +2460,7 @@ func (r *Runner) pollOnceAll(ctx context.Context) {
 		life := r.lifecycle(id)
 		life.mu.Lock()
 		life.stopObserver()
+		life.clearArrCheckpoint()
 		r.scanner.RemoveRoot(strconv.FormatInt(id, 10))
 		life.mu.Unlock()
 	}

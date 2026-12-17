@@ -21,6 +21,7 @@ export interface TitleCard {
   summary?: string;
   poster?: string;
   backdrop?: string;
+  networkTile?: boolean;
   rating?: number;
   voteCount?: number;
   popularity?: number;

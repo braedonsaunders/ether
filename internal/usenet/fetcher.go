@@ -594,7 +594,7 @@ func (f *Fetcher) logBodyFetch(p *pool, prio core.Priority, part *yenc.Part, byt
 
 // bodyChain fetches one article through the ordinary coalesced provider
 // chain. serving, when set, tracks the provider currently being asked.
-func (f *Fetcher) bodyChain(ctx context.Context, id string, groups []string, prio core.Priority, serving *atomic.Pointer[pool], progress *core.ArticleProgress) (*yenc.Part, error) {
+func (f *Fetcher) bodyChain(ctx context.Context, id string, groups []string, prio core.Priority, serving *atomic.Pointer[bodyServing], progress *core.ArticleProgress) (*yenc.Part, error) {
 	var part *yenc.Part
 	rprio := routePriority(ctx, prio)
 	req := routeReq{prio: rprio}
@@ -608,7 +608,7 @@ func (f *Fetcher) bodyChain(ctx context.Context, id string, groups []string, pri
 		}
 		if metered {
 			if serving != nil {
-				serving.Store(p)
+				serving.Store(&bodyServing{pool: p, promoted: ctx.Value(throughputPromotionKey{}) == true})
 			}
 			var err error
 			part, err = p.meteredBody(ctx, id, groups, prio)
@@ -622,7 +622,7 @@ func (f *Fetcher) bodyChain(ctx context.Context, id string, groups []string, pri
 			return e
 		}
 		if serving != nil {
-			serving.Store(p)
+			serving.Store(&bodyServing{pool: p, promoted: ctx.Value(throughputPromotionKey{}) == true})
 		}
 		debug := debuggate.Enabled(ctx, f.log)
 		var start time.Time
@@ -1477,9 +1477,13 @@ func (f *Fetcher) eachOnce(ctx context.Context, id, kind string, req routeReq, o
 		if lacking != nil {
 			asked = append(asked, p)
 		}
+		attemptCtx := ctx
+		if p == spill && (p.cfg.Backfill || p.cfg.Metered) {
+			attemptCtx = context.WithValue(ctx, throughputPromotionKey{}, true)
+		}
 	attempts:
 		for attempt := 0; attempt <= f.o.Retries; attempt++ {
-			err := op(ctx, p)
+			err := op(attemptCtx, p)
 			if err == nil {
 				if kind == "body" || kind == "fetch-body" {
 					evidence.NoteHost(p.cfg.Host)

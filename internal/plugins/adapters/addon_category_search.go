@@ -1,6 +1,7 @@
 package adapters
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -221,7 +222,7 @@ func (b *addonBackend) pluginCategoryNZB(ctx context.Context, plugin string, st 
 
 func (b *addonBackend) fetchSearchNZB(ctx context.Context, mgr *plugins.Manager, rec plugins.Record, r core.Release, reserve func(context.Context, string) error) ([]byte, error) {
 	indexers, ok := b.s.inner.(*newznab.Manager)
-	if !ok || !rec.Enabled || rec.Manifest.SourceSearch() == nil {
+	if !ok || !rec.Enabled || rec.Shadow || rec.Manifest.SourceSearch() == nil {
 		return nil, core.ErrSourceUnavailable
 	}
 	id, password, err := indexers.PluginSearchNZBRoute(ctx, rec.ID, r.GUID)
@@ -246,6 +247,22 @@ func (b *addonBackend) fetchSearchNZB(ctx context.Context, mgr *plugins.Manager,
 		return nil, core.ErrSourceUnavailable
 	}
 	body := []byte(resp.Body)
+	if bytes.HasPrefix(bytes.TrimSpace(body), []byte("{")) {
+		var download struct {
+			URL      string `json:"url"`
+			Password string `json:"password"`
+		}
+		if err := json.Unmarshal(body, &download); err != nil || download.URL == "" ||
+			len(download.Password) > newznab.MaxPluginSearchNZBPasswordBytes {
+			return nil, core.ErrSourceUnavailable
+		}
+		if strings.TrimSpace(download.Password) != "" {
+			password = download.Password
+		}
+		return mgr.DownloadSourceNZB(ctx, rec.ID, download.URL, newznab.MaxPluginSearchNZBDownloadBytes, func(body []byte) ([]byte, error) {
+			return newznab.PreparePluginSearchNZBDownload(body, password)
+		})
+	}
 	if rec.Manifest.RuntimeKind() == "hosted" {
 		// The hosted ABI wraps XML text in a JSON response envelope.
 		var xml string

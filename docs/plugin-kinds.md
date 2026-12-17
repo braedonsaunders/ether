@@ -1048,9 +1048,24 @@ HTTP or tunnel plugin, return status 200 with the XML as the response body.
 When writing a raw hosted handler, put the XML string in the response
 envelope's `body`. With the SDKs, return the XML from `sourceNZB` (TypeScript),
 `SourceNZB` (Go), or `source_nzb` (Python). Use the route for results whose
-combined documents would make a search response too large. A supplied NZB is
-limited to 8 MiB and the whole response still has the runtime's normal size
-limit.
+combined documents would make a search response too large. Inline XML is
+limited to 8 MiB, including XML returned directly from the route. The whole
+response still has the runtime's normal size limit.
+
+To supply a larger NZB, return `{"url":"https://files.example.com/example.nzb"}`
+from the same route. An HTTP or tunnel plugin sends it as a JSON response with
+status 200. A raw hosted handler puts the object in the response envelope's
+`body`. With the TypeScript SDK, return the object from `sourceNZB`. In Go,
+set `Routes.SourceNZBURL` to return a `SourceNZBDownload`; this handler takes
+precedence over `Routes.SourceNZB` if both are set.
+
+Ether downloads the URL after the route returns, with a separate timeout of
+up to 60 seconds and the indexer's 50 MiB limit. Every request and redirect
+must stay on a host listed in the plugin's `permissions.network`. Private
+addresses still need the same owner approval as `http.fetch`. An optional
+`password` on the object overrides `ether.password` when supplied. Ether
+saves the document in the vault and reuses it without fetching the URL or
+calling the route again.
 
 ```ts
 // Import sourceNZBStream from the Ether TypeScript SDK.

@@ -168,30 +168,32 @@ type Manager struct {
 	remoteHashMu       sync.Mutex
 	remoteHashes       map[string]*remoteHashWork
 	// relay holds the add-on settings pages open in the console.
-	relay          *addonRelay
-	relayOnce      sync.Once
-	iconRaster     *artwork.SVGRasterizer
-	store          *storage
-	deps           Deps
-	log            *slog.Logger
-	now            func() time.Time
-	client         *http.Client
-	fetchHosts     *fetchHostLimiter
-	mu             sync.Mutex
-	sidecarState   SidecarState
-	catalogue      Catalogue
-	fatories       map[string]RuntimeFactory
-	busOrigin      string
-	runtimes       map[string]Runtime
-	runtimeRecords map[string]runtimeRecord
-	installed      installedState
-	installHooks   []func(ctx context.Context, r Record)
-	removeHooks    []func(context.Context, string)
-	uninstallHooks []func(context.Context, string)
-	syncHooks      []func(ctx context.Context, r Record)
-	eventSubs      map[string]map[string]Record
-	feedLogs       sync.Map // feed key -> *faillog.Tracker
-	notifyLocks    sync.Map // plugin id -> *sync.Mutex
+	relay            *addonRelay
+	relayOnce        sync.Once
+	iconRaster       *artwork.SVGRasterizer
+	store            *storage
+	deps             Deps
+	log              *slog.Logger
+	now              func() time.Time
+	client           *http.Client
+	fetchHosts       *fetchHostLimiter
+	sourceNZBPlugins fetchHostLimiter
+	sourceNZBGlobal  chan struct{}
+	mu               sync.Mutex
+	sidecarState     SidecarState
+	catalogue        Catalogue
+	fatories         map[string]RuntimeFactory
+	busOrigin        string
+	runtimes         map[string]Runtime
+	runtimeRecords   map[string]runtimeRecord
+	installed        installedState
+	installHooks     []func(ctx context.Context, r Record)
+	removeHooks      []func(context.Context, string)
+	uninstallHooks   []func(context.Context, string)
+	syncHooks        []func(ctx context.Context, r Record)
+	eventSubs        map[string]map[string]Record
+	feedLogs         sync.Map // feed key -> *faillog.Tracker
+	notifyLocks      sync.Map // plugin id -> *sync.Mutex
 
 	connectionEndpoint func(Record) string
 
@@ -324,8 +326,10 @@ func New(deps Deps) (*Manager, error) {
 		iconRaster:   artwork.NewSVGRasterizer(),
 		store:        &storage{db: deps.DB, sealer: deps.Sealer, now: now}, deps: deps,
 		log: log, now: now, client: client,
-		fetchHosts: newFetchHostLimiter(DefaultMaxFetchPerHost),
-		fatories:   map[string]RuntimeFactory{}, runtimes: map[string]Runtime{}, runtimeRecords: map[string]runtimeRecord{}, warming: map[string]bool{}, shadow: map[string]bool{},
+		fetchHosts:       newFetchHostLimiter(DefaultMaxFetchPerHost),
+		sourceNZBPlugins: fetchHostLimiter{limit: maxSourceNZBsPerPlugin},
+		sourceNZBGlobal:  make(chan struct{}, maxSourceNZBsGlobal),
+		fatories:         map[string]RuntimeFactory{}, runtimes: map[string]Runtime{}, runtimeRecords: map[string]runtimeRecord{}, warming: map[string]bool{}, shadow: map[string]bool{},
 		eventSubs:         map[string]map[string]Record{},
 		nextRun:           map[string]time.Time{},
 		scheduleInFlight:  map[string]*scheduleFlight{},
@@ -850,6 +854,22 @@ func (m *Manager) RedactDiagnostic(ctx context.Context, pluginID, text string) s
 	return m.store.redactKnown(ctx, pluginID, text)
 }
 
+func withSourceEgress(ctx context.Context, man Manifest) context.Context {
+	if man.Ether == nil || man.Ether.Contributes.Source == nil {
+		return ctx
+	}
+	switch man.Ether.Contributes.Source.Class {
+	case "debrid":
+		return egress.WithPluginSourceRoute(ctx, egress.CapDebrid)
+	case "usenet":
+		return egress.WithPluginSourceRoute(ctx, egress.CapUsenet)
+	case "indexer":
+		return egress.WithPluginSourceRoute(ctx, egress.CapIndexers)
+	default:
+		return ctx
+	}
+}
+
 // callOnce makes one call to a plugin through its runtime, records it in the
 // inspector ring (secrets redacted) and feeds failures into health.
 // Adapters (WS9) call plugins only through here.
@@ -1006,17 +1026,9 @@ func (m *Manager) callOnce(ctx context.Context, pluginID string, req Request) (R
 	path, _, _ := strings.Cut(req.Path, "?")
 	if strings.HasPrefix(path, "/ether/debrid/") {
 		vctx = egress.WithPluginSourceRoute(vctx, egress.CapDebrid)
-	} else if (strings.HasPrefix(path, "/stream/") || strings.HasPrefix(path, "/ether/open/") ||
-		strings.HasPrefix(path, "/ether/nzb/") || wasm.IsSourceSearchPath(path)) &&
-		r.Manifest.Ether != nil && r.Manifest.Ether.Contributes.Source != nil {
-		switch r.Manifest.Ether.Contributes.Source.Class {
-		case "debrid":
-			vctx = egress.WithPluginSourceRoute(vctx, egress.CapDebrid)
-		case "usenet":
-			vctx = egress.WithPluginSourceRoute(vctx, egress.CapUsenet)
-		case "indexer":
-			vctx = egress.WithPluginSourceRoute(vctx, egress.CapIndexers)
-		}
+	} else if strings.HasPrefix(path, "/stream/") || strings.HasPrefix(path, "/ether/open/") ||
+		strings.HasPrefix(path, "/ether/nzb/") || wasm.IsSourceSearchPath(path) {
+		vctx = withSourceEgress(vctx, r.Manifest)
 	}
 	cctx, cancel := context.WithTimeout(withCallSearchQuery(withCallPath(vctx, req.Path), searchQuery), callTimeout)
 	defer cancel()

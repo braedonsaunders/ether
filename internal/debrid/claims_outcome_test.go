@@ -130,7 +130,7 @@ func TestPluginRemovalRecorded(t *testing.T) {
 	req := AcquireRequest{claims: svc.claimScope(e, testHash, false, true)}
 	c := req.ClaimAdd(context.Background())
 	c.Answered("P1", true, nil)
-	svc.claimRemoval(e, "P1", reasonReadyLoser, "", true)
+	svc.claimRemoval(e, "P1", snapshotRemoval(t.Context(), nil, reasonReadyLoser, "P1"), true)
 	flushClaims(t, svc.claims)
 	if rows := readClaims(t, db); len(rows) != 1 || rows[0].itemKind != itemPlugin || rows[0].removedBy != string(reasonReadyLoser) {
 		t.Fatalf("claims %+v", rows)

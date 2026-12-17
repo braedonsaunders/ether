@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -135,20 +134,30 @@ func TestCatchUpTitleKeyImport(t *testing.T) {
 // Migration livetv 30 itself, from a livetv 29 database: every readable row
 // gets its key across several backfill pages, an unreadable one keeps none.
 func TestCatchUpTitleKeyMigration(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
-	path := filepath.Join(t.TempDir(), "ether.db")
-	old, err := store.OpenPath(store.WithMigrationCeiling(ctx, map[string]int{"livetv": 29}), path)
+	path := liveTVMigrationFixture(t)
+	old, err := store.OpenPath(store.WithMigrationCeiling(ctx, map[string]int{"livetv": liveTVMigrationFixtureVersion}), path)
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { old.Close() })
+	tx, err := old.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
 	rows := 2*catchUpTitleKeyPage + 17
 	for i := range rows {
 		raw := fmt.Sprintf(`{"item":{"title":"Show %d"}}`, i%40)
-		if _, err := old.ExecContext(ctx, `INSERT INTO livetv_programmes(source_id,channel_id,start_ms,end_ms,data) VALUES(?,?,?,?,?)`, "src", fmt.Sprintf("g%d", i%7), int64(i)*60000, int64(i)*60000+30000, raw); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO livetv_programmes(source_id,channel_id,start_ms,end_ms,data) VALUES(?,?,?,?,?)`, "src", fmt.Sprintf("g%d", i%7), int64(i)*60000, int64(i)*60000+30000, raw); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if _, err := old.ExecContext(ctx, `INSERT INTO livetv_programmes(source_id,channel_id,start_ms,end_ms,data) VALUES('src','bad',1,2,'[1]')`); err != nil {
+	if _, err := tx.ExecContext(ctx, `INSERT INTO livetv_programmes(source_id,channel_id,start_ms,end_ms,data) VALUES('src','bad',1,2,'[1]')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
 		t.Fatal(err)
 	}
 	if err := old.Close(); err != nil {
@@ -173,6 +182,7 @@ func TestCatchUpTitleKeyMigration(t *testing.T) {
 // dump, or an older node's write): an identical incoming row is rewritten,
 // and a kept archive row no longer in the feed is keyed from its data.
 func TestCatchUpTitleKeyImportRepairs(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 11, 25, 12, 0, 0, 0, time.UTC)
 	s, _, _ := catchUpWatchFixture(t, now)
 	current := Programme{ChannelID: "g-import", Start: now.Add(time.Hour), End: now.Add(2 * time.Hour), Item: Item{Title: "Late Show"}}

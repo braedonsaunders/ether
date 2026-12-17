@@ -113,6 +113,9 @@ function levelTag(level: TimelineLevel): string {
 }
 
 function timelineMessage(entry: TimelineEntry) {
+  if (entry.kind === "picked_release") {
+    return t("Release picked");
+  }
   if (entry.kind === "provider_connection_refused") {
     const detail = entry.detail ?? "";
     const separator = detail.indexOf("|");
@@ -125,6 +128,15 @@ function timelineMessage(entry: TimelineEntry) {
   }
   if (entry.kind === "usenet_backup_added") {
     return t("Primary provider was too slow. Added backup providers.");
+  }
+  if (entry.kind === "usenet_backup_ineffective") {
+    const [before, after] = (entry.detail ?? "").split("|");
+    if (before && after) {
+      return t(
+        "Backup providers didn't help (shared bottleneck): {before} MB/s before, {after} MB/s after",
+        { before: fixed(Number(before), 1), after: fixed(Number(after), 1) },
+      );
+    }
   }
   if (entry.kind === "usenet_primary_recovered") {
     return t("Returned to the primary provider.");
@@ -234,6 +246,7 @@ function timelineDetail(entry: TimelineEntry) {
   }
   if (
     !entry.detail ||
+    entry.kind === "usenet_backup_ineffective" ||
     entry.kind === "audio_language_fallback" ||
     entry.kind === "provider_connection_refused"
   )
@@ -243,6 +256,16 @@ function timelineDetail(entry: TimelineEntry) {
     return elapsed ? `${elapsed} ms` : "";
   }
   if (entry.kind === "source_selection") {
+    switch (entry.detail) {
+      case "This release was ready while other checks were still running.":
+        return t("This release was ready while other checks were still running.");
+      case "This release can play with less video processing.":
+        return t("This release can play with less video processing.");
+      case "Higher-ranked releases did not become ready in time.":
+        return t("Higher-ranked releases did not become ready in time.");
+      case "Higher-ranked releases did not pass their playback checks.":
+        return t("Higher-ranked releases did not pass their playback checks.");
+    }
     return qualityFallback(releaseReasonLabel(entry.detail));
   }
   return entry.kind === "read_ahead_gap"

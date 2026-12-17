@@ -23,7 +23,7 @@ CREATE INDEX notify_queue_channel_attempted ON notify_queue(channel, attempted);
 // reserveDelivery holds the channel lock until the caller records its attempt
 // and commits. A nil transaction with no error means the budget is exhausted.
 func (s *Service) reserveDelivery(ctx context.Context, c Channel) (*sql.Tx, int64, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := store.WorkDB(ctx, s.db).BeginTx(ctx, nil)
 	if err != nil {
 		return nil, 0, err
 	}

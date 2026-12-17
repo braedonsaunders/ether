@@ -227,6 +227,7 @@ function blankProvider(): UsenetProvider {
     connections: 20,
     priority: 0,
     backfill: false,
+    metered: false,
     enabled: true,
   };
 }
@@ -1877,6 +1878,20 @@ export default function Setup() {
                         onChange={(e) => patchProvider(i, { backfill: e.currentTarget.checked })}
                       />{" "}
                       {t("Backfill only")}
+                    </label>
+                    <label className="flex items-center gap-2">
+                      <Checkbox
+                        checked={p.metered ?? false}
+                        onChange={(e) => patchProvider(i, { metered: e.currentTarget.checked })}
+                      />
+                      <span>
+                        {t("Metered (block) account")}
+                        <span className="block text-fg-subtle">
+                          {t(
+                            "Ether only uses this account for throughput help when playback is about to stop.",
+                          )}
+                        </span>
+                      </span>
                     </label>
                     <label className="flex items-center gap-2">
                       <Switch

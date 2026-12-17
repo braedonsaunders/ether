@@ -155,6 +155,7 @@ func newStreamTestEnvWithVault(t *testing.T, withVault bool, opts ...func(*resol
 		},
 	}
 	debSvc := debrid.NewService(cfg.Debrid, debrid.Options{DB: db, Logger: log})
+	t.Cleanup(debSvc.Close)
 	// Add-on streams are indexer rows in the search manager, as in the app.
 	var ss *adapters.StreamSources
 	indexerOptions := newznab.Options{Logger: log, Now: func() time.Time { return time.Now().Add(time.Duration(env.skew.Load())) }, Backend: func(ix config.Indexer) (newznab.Backend, error) {
@@ -173,6 +174,7 @@ func newStreamTestEnvWithVault(t *testing.T, withVault bool, opts ...func(*resol
 		indexerOptions.PluginReferences = sealer
 	}
 	nzb := newznab.NewManager(db, nil, indexerOptions)
+	t.Cleanup(nzb.Close)
 	ss = adapters.NewStreamSources(nzb)
 	ss.Bind(mgr, debSvc)
 	env.nzb = nzb

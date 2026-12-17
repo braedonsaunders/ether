@@ -71,50 +71,87 @@ func groupLinkTarget(dir string, mounts []string) (group, candidate string) {
 	return "", ""
 }
 
-func (s *Service) summarizeSkippedLinks(sum scan.Summary) SkippedLinks {
-	summary := SkippedLinks{Count: len(sum.SkippedLinks)}
-	if len(sum.RejectedLinkTargets) == 0 {
-		return summary
+type linkTargetGroup struct {
+	path  string
+	count int
+}
+
+type skippedLinkGroups struct {
+	mounts []string
+	groups map[string]linkTargetGroup
+}
+
+func newSkippedLinkGroups() skippedLinkGroups {
+	return skippedLinkGroups{mounts: linkMountPoints(), groups: make(map[string]linkTargetGroup)}
+}
+
+func (g skippedLinkGroups) add(resolved string) {
+	dir := resolved
+	if info, err := os.Stat(resolved); err != nil || !info.IsDir() {
+		dir = filepath.Dir(resolved)
 	}
-	mounts := linkMountPoints()
-	type targetGroup struct {
-		path  string
-		count int
+	key, dir := groupLinkTarget(dir, g.mounts)
+	if key == "" {
+		return
 	}
-	groups := make(map[string]targetGroup)
-	for _, resolved := range sum.RejectedLinkTargets {
-		dir := resolved
-		if info, err := os.Stat(resolved); err != nil || !info.IsDir() {
-			dir = filepath.Dir(resolved)
+	group := g.groups[key]
+	if group.count == 0 {
+		group.path = dir
+	} else {
+		for !containsPath(group.path, dir) {
+			group.path = filepath.Dir(group.path)
 		}
-		key, dir := groupLinkTarget(dir, mounts)
-		if key == "" {
-			continue
-		}
-		group := groups[key]
-		if group.count == 0 {
-			group.path = dir
-		} else {
-			for !containsPath(group.path, dir) {
-				group.path = filepath.Dir(group.path)
-			}
-		}
-		group.count++
-		groups[key] = group
 	}
-	best := 0
-	for _, group := range groups {
-		if (group.count > best || group.count == best && group.path < summary.Target) && s.linkMountAllowed(group.path) {
+	group.count++
+	g.groups[key] = group
+}
+
+func (s *Service) chooseSkippedLinkTarget(summary SkippedLinks, groups skippedLinkGroups) SkippedLinks {
+	for _, group := range groups.groups {
+		if (group.count > summary.TargetCount || group.count == summary.TargetCount && group.path < summary.Target) && s.linkMountAllowed(group.path) {
 			summary.Target = group.path
 			summary.TargetCount = group.count
-			best = group.count
 		}
 	}
 	return summary
 }
 
-func (s *Service) saveSkippedLinks(ctx context.Context, root Root, sum scan.Summary) error {
-	summary := s.summarizeSkippedLinks(sum)
+func (s *Service) summarizeSkippedLinks(sum scan.Summary) SkippedLinks {
+	summary := SkippedLinks{Count: len(sum.SkippedLinks), BrokenCount: sum.BrokenLinkCount}
+	if len(sum.RejectedLinkTargets) == 0 {
+		return summary
+	}
+	groups := newSkippedLinkGroups()
+	for _, target := range sum.RejectedLinkTargets {
+		groups.add(target)
+	}
+	return s.chooseSkippedLinkTarget(summary, groups)
+}
+
+func (s *Service) summarizeArrSkippedLinks(ctx context.Context, index *arrScanIndex) (SkippedLinks, error) {
+	var summary SkippedLinks
+	err := index.db.QueryRowContext(ctx, `SELECT COUNT(*),COALESCE(SUM(broken),0) FROM rejections`).
+		Scan(&summary.Count, &summary.BrokenCount)
+	if err != nil || summary.Count == 0 {
+		return summary, err
+	}
+	rows, err := index.db.QueryContext(ctx, `SELECT target FROM rejections WHERE target<>''`)
+	if err != nil {
+		return summary, err
+	}
+	defer rows.Close()
+	groups := newSkippedLinkGroups()
+	for rows.Next() {
+		var target string
+		if err := rows.Scan(&target); err != nil {
+			return summary, err
+		}
+		groups.add(target)
+	}
+	return s.chooseSkippedLinkTarget(summary, groups), rows.Err()
+}
+
+func (s *Service) saveSkippedLinkSummary(ctx context.Context, root Root, summary SkippedLinks) error {
 	if summary == root.SkippedLinks {
 		return nil
 	}
@@ -126,8 +163,8 @@ func (s *Service) saveSkippedLinks(ctx context.Context, root Root, sum scan.Summ
 	if err := s.fenceScan(ctx, tx, root.ID); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE local_roots SET skipped_link_count=?, skipped_link_target=?, skipped_link_target_count=?
-		WHERE id=? AND link_mount=?`, summary.Count, summary.Target, summary.TargetCount, root.ID, root.LinkMount); err != nil {
+	if _, err := tx.ExecContext(ctx, `UPDATE local_roots SET skipped_link_count=?, skipped_link_target=?, skipped_link_target_count=?, broken_link_count=?
+		WHERE id=? AND link_mount=?`, summary.Count, summary.Target, summary.TargetCount, summary.BrokenCount, root.ID, root.LinkMount); err != nil {
 		return err
 	}
 	return tx.Commit()

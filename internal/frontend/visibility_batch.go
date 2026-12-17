@@ -7,6 +7,12 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
+// VisibilityEvidencePreparer is a policy that can read visibility evidence
+// for a batch of titles once, before they are checked one by one.
+type VisibilityEvidencePreparer interface {
+	PrepareVisibilityEvidence(context.Context, *core.User, []core.Title) context.Context
+}
+
 func (v Visibility) prepareTitles(ctx context.Context, viewer *core.User, titles []core.Title) context.Context {
 	if v.PrepareTitleScope != nil {
 		ctx = v.PrepareTitleScope(ctx, viewer, titles)
@@ -14,9 +20,7 @@ func (v Visibility) prepareTitles(ctx context.Context, viewer *core.User, titles
 	if v.PrepareTitleChecks != nil {
 		ctx = v.PrepareTitleChecks(ctx, viewer, titles)
 	}
-	if policy, ok := v.Policy.(interface {
-		PrepareVisibilityEvidence(context.Context, *core.User, []core.Title) context.Context
-	}); ok {
+	if policy, ok := v.Policy.(VisibilityEvidencePreparer); ok {
 		ctx = policy.PrepareVisibilityEvidence(ctx, viewer, titles)
 	}
 	return ctx

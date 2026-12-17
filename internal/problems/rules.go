@@ -258,6 +258,11 @@ var rules = map[string]rule{
 	events.EventProviderQuotaExhausted: {build: func(ev events.Envelope, p payload) (Occurrence, bool) {
 		s := providerSubject(p)
 		if p.str("metric") == "rate_limit" {
+			// Account cooldowns are also recorded for unattended calls.
+			// A Play blocked by a cooldown reports its impact separately.
+			if ev.Correlation.PlayID == "" {
+				return Occurrence{}, false
+			}
 			until, err := time.Parse(time.RFC3339, p.str("resetsAt"))
 			if err != nil {
 				return Occurrence{}, false

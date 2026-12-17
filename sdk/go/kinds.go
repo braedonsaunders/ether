@@ -296,7 +296,7 @@ type IndexerSearchStatus struct {
 	Status    string `json:"status,omitempty"` // answered|pending|timed_out|skipped|error
 	Results   int    `json:"results,omitempty"`
 	MS        int64  `json:"ms"`
-	Reason    string `json:"reason,omitempty"` // populated on automatic skips (for example paused_backoff)
+	Reason    string `json:"reason,omitempty"` // plain explanation for skips, or paused_backoff during circuit-breaker backoff
 	Error     string `json:"error,omitempty"`
 	Kind      string `json:"kind,omitempty"` // newznab|torznab|builtin|stremio|zilean|addon
 	MedianMS  *int64 `json:"medianMs,omitempty"`

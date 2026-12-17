@@ -408,6 +408,7 @@ func mergeShared(local Config, sharedJSON []byte) (Config, []string, error) {
 	keepStoredAutoUpdate(shared)
 	migrateExtrasDefaultOn(shared)
 	migrateMediaDelivery(shared)
+	migrateUsenetMetered(shared)
 	resetPreStandardQuality(shared)
 	settled := normalizeSharedDocument(shared)
 	base, _ := splitDoc(toDoc(Defaults("")))

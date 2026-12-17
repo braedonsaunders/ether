@@ -477,6 +477,9 @@ func (s *Server) getSectionsCtx(ctx context.Context) []Section {
 func (s *Server) loadSections(ctx context.Context) []Section {
 	if ctx == nil {
 		ctx = s.ctx
+		if ctx == nil {
+			ctx = context.Background()
+		}
 	}
 	// Stored publication is authoritative even when the last library was deleted.
 	if secs := s.publishedKindSections(ctx); secs != nil {
@@ -1152,13 +1155,42 @@ func (s *Server) sectionByID(id int) (Section, bool) {
 	return s.sectionByIDCtx(s.ctx, id)
 }
 
-func (s *Server) sectionByIDCtx(ctx context.Context, id int) (Section, bool) {
-	for _, sec := range s.withLibraryTitles(s.getSectionsCtx(ctx)) {
-		if sec.ID == id {
-			return sec, true
+type sectionIndex struct {
+	ordered   []Section
+	byID      map[int]Section
+	byLibrary map[frontend.LibraryID]Section
+}
+
+func (s *Server) sectionsByID(ctx context.Context) sectionIndex {
+	index, _ := reqmemo.Do(ctx, "plex:section-index", func() (sectionIndex, error) {
+		ordered := s.withLibraryTitles(s.getSectionsCtx(ctx))
+		index := sectionIndex{ordered: ordered, byID: make(map[int]Section, len(ordered)), byLibrary: make(map[frontend.LibraryID]Section, len(ordered))}
+		for _, sec := range ordered {
+			if _, ok := index.byID[sec.ID]; !ok {
+				index.byID[sec.ID] = sec
+			}
+			for _, id := range []frontend.LibraryID{sec.LibraryID, frontend.LibraryID(sec.ID)} {
+				if _, ok := index.byLibrary[id]; !ok {
+					index.byLibrary[id] = sec
+				}
+			}
 		}
+		return index, nil
+	})
+	return index
+}
+
+func (s *Server) sectionByIDCtx(ctx context.Context, id int) (Section, bool) {
+	if !reqmemo.Active(ctx) {
+		for _, sec := range s.withLibraryTitles(s.getSectionsCtx(ctx)) {
+			if sec.ID == id {
+				return sec, true
+			}
+		}
+		return Section{}, false
 	}
-	return Section{}, false
+	sec, ok := s.sectionsByID(ctx).byID[id]
+	return sec, ok
 }
 
 // sectionFor returns the section an item of type t lives in.
@@ -1207,24 +1239,45 @@ func (s *Server) userSections(u *frontend.User) []Section {
 }
 
 func (s *Server) userSectionsCtx(ctx context.Context, u *frontend.User) []Section {
-	secs := s.withLibraryTitles(s.getSectionsCtx(ctx))
-	if u == nil || len(u.AllowedLibraries) == 0 || u.IsOwner {
-		return secs
-	}
-	var out []Section
-	for _, sec := range secs {
-		if frontend.SectionAllowed(u, sec.ID) {
-			out = append(out, sec)
+	return s.viewerSectionAccess(ctx, u).ordered
+}
+
+type sectionAccess struct {
+	ordered []Section
+	byID    map[int]Section
+}
+
+func (s *Server) viewerSectionAccess(ctx context.Context, u *frontend.User) sectionAccess {
+	access, _ := reqmemo.Do(ctx, fmt.Sprintf("plex:section-access:%p", u), func() (sectionAccess, error) {
+		index := s.sectionsByID(ctx)
+		if u == nil || len(u.AllowedLibraries) == 0 || u.IsOwner {
+			return sectionAccess{ordered: index.ordered, byID: index.byID}, nil
 		}
-	}
-	return out
+		access := sectionAccess{byID: make(map[int]Section, len(u.AllowedLibraries))}
+		for _, sec := range index.ordered {
+			if frontend.SectionAllowed(u, sec.ID) {
+				access.ordered = append(access.ordered, sec)
+				access.byID[sec.ID] = sec
+			}
+		}
+		return access, nil
+	})
+	return access
 }
 
 func (s *Server) canSeeSection(u *frontend.User, id int) bool {
-	return s.canSeeSectionCtx(s.ctx, u, id)
+	ctx := s.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return s.canSeeSectionCtx(ctx, u, id)
 }
 
 func (s *Server) canSeeSectionCtx(ctx context.Context, u *frontend.User, id int) bool {
+	if reqmemo.Active(ctx) {
+		_, ok := s.viewerSectionAccess(ctx, u).byID[id]
+		return ok
+	}
 	for _, sec := range s.getSectionsCtx(ctx) {
 		if sec.ID == id {
 			return u == nil || len(u.AllowedLibraries) == 0 || u.IsOwner || frontend.SectionAllowed(u, sec.ID)

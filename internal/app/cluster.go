@@ -54,9 +54,6 @@ func (a *App) buildCluster(dialect store.Dialect) error {
 	log := a.log.With("component", "cluster")
 	a.peers = &peerSet{}
 	a.egress = &egressIP{}
-	if dialect == store.Postgres {
-		a.dbAvail = store.NewAvailability(nil)
-	}
 	if dialect != store.Postgres || a.dbConfig.Mode == config.DatabaseModeStandalone {
 		a.cluster = cluster.NewSolo(local, log)
 		return nil
@@ -70,7 +67,7 @@ func (a *App) buildCluster(dialect store.Dialect) error {
 	}
 	pg, err := cluster.NewPostgres(cluster.Options{
 		ClockSkew: clockBound, ClockBoundKnown: clockKnown,
-		DB: a.db, Local: local, Logger: log, Availability: a.dbAvail,
+		DB: a.db, Local: local, Logger: log,
 		IdentityPath: filepath.Join(a.opts.DataDir, cluster.NodeFile),
 		// A clone of this node (copied node.json) is running: stop serving.
 		OnFatal: func(err error) {
