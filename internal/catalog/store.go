@@ -459,6 +459,7 @@ const (
 	factRankCredits
 	factTrailers
 	factEpisodeAirLoaded // episode air date was joined to the title row
+	factTagCredits       // light Plex tags emit names only, with no person links
 )
 
 const (
@@ -585,6 +586,10 @@ func (c *Catalog) hydrateFactBatch(ctx context.Context, items []core.Title, idx 
 		// tuple values and their existing ordering rules on both databases.
 		packed := "CAST(" + array + "(" + tuple + "(c.kind,c.name,c.role,c.thumb,CAST(c.person_tmdb AS TEXT),COALESCE(p.imdb,''),CAST(c.ord AS TEXT),c.provider_id) ORDER BY c.kind,c.ord,c.person_tmdb,c.role,c.name,c.thumb,c.provider_id) AS TEXT)"
 		part("c.key", "'credits'", packed, "''", "''", "''", "''", "''", "''", "''", creditFrom+" GROUP BY c.key")
+	} else if set&factTagCredits != 0 {
+		// Preserve credit ordering (including sparse ordinals and ties)
+		// without random person lookups for identifiers the card omits.
+		part("key", "'credit'", "kind", "name", "role", "''", "CAST(person_tmdb AS TEXT)", "''", "CAST(ord AS TEXT)", "''", `catalog_credits WHERE key IN (`+ph+`) AND kind<>'crew'`)
 	} else if set&factRowCredits != 0 {
 		part("key", "'credit'", "kind", "name", "''", "''", "CAST(person_tmdb AS TEXT)", "''", "CAST(ord AS TEXT)", "''", `catalog_credits WHERE key IN (`+ph+`) AND (kind='director' OR (kind='cast' AND ord<`+strconv.Itoa(listCast)+`))`)
 	}
