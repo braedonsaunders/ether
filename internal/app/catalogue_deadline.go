@@ -85,7 +85,7 @@ func catalogueDeadline(surface string, next http.Handler, admission, sqliteBulkA
 	// Keep listing and home capacity separate for each authenticated viewer.
 	var homeViewers, listingViewers catalogueViewerSlots
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if sqliteReadGate != nil && (r.Method != http.MethodGet && r.Method != http.MethodHead || catalogueDeadlineRoute(surface, r) || mediaBrowserProgrammeList(surface, r) || smallHostHomeRoute(surface, r) || (surface == "plex" && (r.URL.Path == "/library/onDeck" || plexEnrichmentReadRoute(r)))) {
+		if sqliteReadGate != nil && interruptsUpgrade(surface, r) {
 			defer sqliteReadGate.ClientRequest()()
 		}
 		if mediaBrowserProgrammeList(surface, r) {
@@ -200,6 +200,22 @@ func catalogueDeadline(surface string, next http.Handler, admission, sqliteBulkA
 			}
 		}
 	})
+}
+
+// Some client reads run outside catalogue admission. They still need
+// priority over an idle migration. Leave health probes and polling alone.
+func interruptsUpgrade(surface string, r *http.Request) bool {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead || catalogueDeadlineRoute(surface, r) || mediaBrowserProgrammeList(surface, r) || smallHostHomeRoute(surface, r) {
+		return true
+	}
+	if discovery, _ := playbackDiscoveryRoute(frontend.Protocol(surface), r); discovery {
+		return true
+	}
+	if surface != "plex" {
+		return false
+	}
+	path := r.URL.Path
+	return path == "/playlists" || strings.HasPrefix(path, "/playlists/") || strings.HasPrefix(path, "/library/") || plexEnrichmentReadRoute(r)
 }
 
 func plexEnrichmentReadRoute(r *http.Request) bool {
