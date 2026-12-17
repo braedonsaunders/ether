@@ -100,16 +100,8 @@ func (s *Server) paintHomePages(ctx context.Context, pr *Request, pages []hubRen
 	return rows
 }
 
-func (s *Server) budgetedHomeLiveHub(ctx context.Context, r *http.Request) *model.Hub {
-	row := readPaintedHomeHub(ctx, FromContext(ctx), func(ctx context.Context) model.Hub {
-		hub, _ := s.liveTVHubProjection(r.WithContext(ctx))
-		if hub != nil {
-			return *hub
-		}
-		return model.Hub{}
+func (s *Server) budgetedHomeLiveRows(ctx context.Context, r *http.Request, count int) []model.Hub {
+	return readHomeRow(ctx, func(ctx context.Context) []model.Hub {
+		return s.liveHomeRows(r.WithContext(ctx), count)
 	})
-	if row.HubIdentifier == "" {
-		return nil
-	}
-	return &row
 }

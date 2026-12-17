@@ -124,6 +124,9 @@ func newHomeCache() *homeCache {
 // serveHome answers a Home route from the viewer's cached screen, or builds,
 // writes and stores it.
 func (s *Server) serveHome(w http.ResponseWriter, r *http.Request, route string, build homeBuildFunc) {
+	if r.Method == http.MethodGet {
+		s.refreshLiveFavorites(r)
+	}
 	ctx := withHomeRowBudget(r.Context())
 	r = r.WithContext(ctx)
 	pr := FromContext(ctx)
@@ -441,6 +444,9 @@ func (s *Server) homeStamps(ctx context.Context, pr *Request, rev frontend.HomeR
 		hard += "|" + strconv.FormatInt(rev.Policy, 36)
 	} else if !section || !rev.ScopedSectionHubs {
 		soft += "|" + strconv.FormatInt(rev.Policy, 36)
+	}
+	if live, ok := s.svc().liveTV.(frontend.LiveHomeShelves); ok && s.liveTVEnabled() {
+		soft += "|" + live.LiveHomeRevision(ctx, pr.User)
 	}
 	hc := s.hubContext(pr, 0)
 	soft += "|" + hc.Daypart + "|" + strconv.FormatBool(hc.Weekend) + "|" + hc.Now.Format("2006-01-02T15")

@@ -473,6 +473,9 @@ func resolvePackage(man Manifest, sourceKind string, read packageFileReader) (re
 	if err := LintSettingsSchema(out.schema); err != nil {
 		return resolvedPackage{}, err
 	}
+	if err := validateTCPSettings(man.Ether.Permissions.TCP, out.schema); err != nil {
+		return resolvedPackage{}, err
+	}
 	if err := validateGlobalSearchSetting(man, out.schema); err != nil {
 		return resolvedPackage{}, &ValidationError{[]FieldError{{"ether.search.globalSetting", err.Error()}}}
 	}
@@ -688,7 +691,7 @@ func (m *Manager) PreviewInstall(ctx context.Context, src Source) (*Preview, err
 	if err := p.resolve(); err != nil {
 		return nil, err
 	}
-	p.NeedsOperatorHosts = DeclaresOperatorHosts(man)
+	p.NeedsOperatorHosts = needsOperatorAddresses(man)
 	if p.NeedsOperatorHosts {
 		var existingGrants Grants
 		var existingSettings map[string]any
@@ -1016,6 +1019,9 @@ func (m *Manager) Install(ctx context.Context, p *Preview, opts InstallOptions) 
 			if err := m.store.prepareSettings(r, &row, opts.Settings, false); err != nil {
 				return err
 			}
+		}
+		if existing {
+			resetReboundTCPSettings(row, cur.Manifest, man)
 		}
 		if err := m.store.putFiles(ctx, tx, man.ID, man.Version, p.files); err != nil {
 			return err
@@ -1535,6 +1541,9 @@ func (m *Manager) configure(ctx context.Context, id string, incoming map[string]
 	if err := m.store.commitSettingsEdit(saveCtx, id, row, orderChanged); err != nil {
 		m.closeRuntime(id)
 		return nil, err
+	}
+	if r.Manifest.Ether != nil && r.Manifest.Ether.Permissions.TCP != nil && r.Manifest.Ether.Permissions.TCP.Playback {
+		m.closeHostedTCPScopes(id)
 	}
 	m.forgetSeasons(id)
 	quarantined := m.settingsQuarantined(id)

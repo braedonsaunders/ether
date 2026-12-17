@@ -1765,6 +1765,7 @@ type HomeAssembly[P any] struct {
 	Playlists   func() (P, bool)
 	Discovery   func() []core.Hub
 	Live        func() (P, bool)
+	LiveRows    func() []P
 	InLibraries func(core.Hub) bool
 	Keep        func(P) bool
 	Layout      func([]P, []core.Hub, []core.NeutralHomeRow) []P
@@ -1810,8 +1811,14 @@ func (a HomeAssembly[P]) Rows(hubs []core.Hub, includeContinue, promotedOnly, in
 	for _, hub := range a.Discovery() {
 		appendRow(a.Render(hub), hub, hub.ID, true)
 	}
-	if row, ok := a.Live(); ok {
-		appendRow(row, core.Hub{}, "", false)
+	if a.LiveRows != nil {
+		for _, row := range a.LiveRows() {
+			appendRow(row, core.Hub{}, "", false)
+		}
+	} else if a.Live != nil {
+		if row, ok := a.Live(); ok {
+			appendRow(row, core.Hub{}, "", false)
+		}
 	}
 	if a.Keep != nil {
 		kept := make([]P, 0, len(out))
@@ -2204,7 +2211,7 @@ func HomePurpose(h core.Hub) core.RowPurpose {
 		return "collection"
 	case strings.Contains(id, "recentlyreleased") || strings.Contains(id, "recently.released"):
 		return "recentlyReleased"
-	case strings.Contains(id, "livetv"):
+	case core.IsLiveHomeSource(id) || strings.Contains(id, "livetv"):
 		return "live"
 	default:
 		return "recommendation"

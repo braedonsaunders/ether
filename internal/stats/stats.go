@@ -195,6 +195,7 @@ type Service struct {
 	playObservations *store.Outbox[string, queuedPlay]
 	observations     *store.Outbox[uint64, func(context.Context) error]
 	observationID    atomic.Uint64
+	indexerWrites    *store.Outbox[indexerDay, *indexerBatch]
 	dash             *Dashboard
 
 	timelineMu      sync.Mutex
@@ -356,9 +357,17 @@ func New(db *sql.DB, opts Options) *Service {
 		})
 		svc.observations = store.NewOutbox(store.OutboxOptions[uint64, func(context.Context) error]{
 			SQLiteDB: db,
-			Name:     "playback and indexer stats", Logger: opts.Logger, Cap: 2048, Timeout: time.Second,
+			Name:     "playback timeline stats", Logger: opts.Logger, Cap: 2048, Timeout: time.Second,
 			MinBackoff: 100 * time.Millisecond, MaxBackoff: 500 * time.Millisecond,
 			Apply: func(ctx context.Context, _ uint64, write func(context.Context) error) error { return write(ctx) },
+		})
+		svc.indexerWrites = store.NewOutbox(store.OutboxOptions[indexerDay, *indexerBatch]{
+			SQLiteDB: db,
+			Name:     "indexer stats", Logger: opts.Logger, Cap: 2048, Timeout: time.Second,
+			MinBackoff: 100 * time.Millisecond, MaxBackoff: 500 * time.Millisecond,
+			FlushInterval: 3 * time.Second,
+			Merge:         mergeIndexerBatches,
+			Apply:         svc.writeIndexerBatch,
 		})
 	}
 	if opts.Availability != nil {
@@ -578,6 +587,9 @@ func (s *Service) Close(ctx context.Context) error {
 	if s.observations != nil {
 		err = s.observations.Close(ctx)
 	}
+	if s.indexerWrites != nil {
+		err = errors.Join(err, s.indexerWrites.Close(ctx))
+	}
 	if s.playObservations != nil {
 		err = errors.Join(err, s.playObservations.Close(ctx))
 	}
@@ -664,8 +676,8 @@ func (s *Service) record(ctx context.Context, r playSnapshot) error {
 		exec = tx.ExecContext
 	}
 	_, err := exec(ctx, `INSERT INTO stats_plays(id,user_id,rating_key,username,title,platform,device,decision,started,updated,ended,bytes,watched_ms,completed,duration_ms,failovers,error,node_id,`+
-		`measured,played,pictured,ttff_ms,start_failed,buffer_events,buffer_ms,down_failovers,source_kbps,uhd,hdr,remote,origin,release_name,reason_kind,reason_detail,quality_fallback,client_ip,audio_copy,product,device_match,channel_id,channel_name,channel_number,live_source_name,live_login_label,live_login_number,chapter_count,model,source_indexer,client_protocol,release_id,screen_width,screen_height,attempt_outcome,transcode_node_id,delivery_processor,delivery_height,audio_effects) `+
-		`VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET username=excluded.username,title=excluded.title,platform=excluded.platform,device=excluded.device,decision=COALESCE(NULLIF(excluded.decision,''),stats_plays.decision),updated=excluded.updated,`+
+		`measured,played,pictured,ttff_ms,start_failed,buffer_events,buffer_ms,down_failovers,source_kbps,uhd,hdr,remote,origin,release_name,reason_kind,reason_detail,quality_fallback,client_ip,audio_copy,product,device_match,channel_id,channel_name,channel_number,live_source_name,live_login_label,live_login_number,chapter_count,model,source_indexer,client_protocol,release_id,screen_width,screen_height,attempt_outcome,transcode_node_id,delivery_processor,delivery_height,audio_effects,live_genres) `+
+		`VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET username=excluded.username,title=excluded.title,platform=excluded.platform,device=excluded.device,decision=COALESCE(NULLIF(excluded.decision,''),stats_plays.decision),updated=excluded.updated,`+
 		`ended=excluded.ended,started=CASE WHEN stats_plays.attempt_ms IS NULL THEN stats_plays.started ELSE excluded.started END,attempt_ms=NULL,product=CASE WHEN excluded.product='' THEN stats_plays.product ELSE excluded.product END,device_match=CASE WHEN excluded.device_match='' THEN stats_plays.device_match ELSE excluded.device_match END,`+
 		`model=CASE WHEN excluded.model='' THEN stats_plays.model ELSE excluded.model END,`+
 		`client_protocol=COALESCE(NULLIF(excluded.client_protocol,''),stats_plays.client_protocol),`+
@@ -702,9 +714,10 @@ func (s *Service) record(ctx context.Context, r playSnapshot) error {
 		`delivery_processor=CASE WHEN ?=1 THEN excluded.delivery_processor ELSE stats_plays.delivery_processor END,`+
 		`delivery_height=CASE WHEN ?=1 THEN excluded.delivery_height ELSE stats_plays.delivery_height END,`+
 		`audio_effects=stats_plays.audio_effects | excluded.audio_effects,`+
+		`live_genres=CASE WHEN stats_plays.live_genres='' THEN excluded.live_genres ELSE stats_plays.live_genres END,`+
 		`screen_width=excluded.screen_width,screen_height=excluded.screen_height,chapter_count=excluded.chapter_count`,
 		p.ID, p.UserID, int64(p.Key), p.Username, p.TitleName, p.Client.Platform, device, string(p.Decision), start.Unix(), now.Unix(), end, p.BytesServed, watchedMS, store.BoolInt(r.completed), p.Info.Duration.Milliseconds(), p.Failovers, problem, s.opts.NodeID,
-		store.BoolInt(!q.unmeasured), q.played, q.pictured, q.ttffMS, q.startFailed, q.bufferEvents, q.bufferMS, p.DownFailovers, q.sourceKbps, q.uhd, q.hdr, q.remote, p.Origin, q.release, q.reasonKind, q.reasonDetail, p.QualityFallback, nullIP(p.Client.ClientIP), audioCopy(p), p.Client.Product, deviceMatch, r.channelID, r.channelName, r.channelNumber, r.liveSourceName, r.liveLoginLabel, r.liveLoginNumber, r.chapters, p.Client.Model, p.SourceIndexer, p.Client.Protocol, r.releaseID, p.Screen.Width, p.Screen.Height, encodeAttemptOutcome(p.AttemptOutcome, problem, q.pictured != 0 || p.BytesServed > 0, ended), transcodeNodeID, deliveryProcessor, deliveryHeight, p.AudioEffects, store.BoolInt(p.AttemptOutcome.IsZero()), store.BoolInt(p.DeliveredOutput != nil), store.BoolInt(p.DeliveredOutput != nil))
+		store.BoolInt(!q.unmeasured), q.played, q.pictured, q.ttffMS, q.startFailed, q.bufferEvents, q.bufferMS, p.DownFailovers, q.sourceKbps, q.uhd, q.hdr, q.remote, p.Origin, q.release, q.reasonKind, q.reasonDetail, p.QualityFallback, nullIP(p.Client.ClientIP), audioCopy(p), p.Client.Product, deviceMatch, r.channelID, r.channelName, r.channelNumber, r.liveSourceName, r.liveLoginLabel, r.liveLoginNumber, r.chapters, p.Client.Model, p.SourceIndexer, p.Client.Protocol, r.releaseID, p.Screen.Width, p.Screen.Height, encodeAttemptOutcome(p.AttemptOutcome, problem, q.pictured != 0 || p.BytesServed > 0, ended), transcodeNodeID, deliveryProcessor, deliveryHeight, p.AudioEffects, p.LiveGenres, store.BoolInt(p.AttemptOutcome.IsZero()), store.BoolInt(p.DeliveredOutput != nil), store.BoolInt(p.DeliveredOutput != nil))
 	if err == nil && tx != nil {
 		if err = markCancellationRecovered(ctx, tx, r); err == nil {
 			err = tx.Commit()

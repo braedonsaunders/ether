@@ -54,7 +54,7 @@ func (w progressWrite) resumes(resumeAfter time.Duration) bool {
 	if w.state == "progress" {
 		return core.ResumeEligible(w.offset, 0, resumeAfter, true)
 	}
-	return w.offset > 0 && !w.completes() && !notStartedWith(w.offset, w.duration, resumeAfter)
+	return w.offset > 0 && !w.completes() && (w.origin.StartOver || !notStartedWith(w.offset, w.duration, resumeAfter))
 }
 
 func mergeProgress(old, w progressWrite, resumeAfter time.Duration) progressWrite {
@@ -366,6 +366,9 @@ func reduceTimelineAction(cur *row, w progressWrite, now time.Time, resumeAfter 
 		applyWatchTransition(cur, completeWatch, 0, count)
 	case w.offline != nil && cur.ws.ViewCount > 0:
 		// A delayed partial viewing cannot undo a completed viewing.
+	case w.origin.StartOver && !w.skipResume && w.offline == nil:
+		started = offset > 0 && cur.ws.ViewOffset == 0 && !cur.counted && w.state != "stopped"
+		applyWatchTransition(cur, beginWatch, offset, 0)
 	case (!explicitCompletion || offset == 0) && notStartedWith(offset, cur.ws.Duration, resumeAfter),
 		offset == 0 && cur.ws.ViewOffset > 0:
 		// Not really started, or back at zero over a saved position. A first

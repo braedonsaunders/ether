@@ -870,7 +870,16 @@ function StreamSources({
   ];
   const list: StreamSource[] = c.streamSources?.length
     ? [...c.streamSources].sort((a, b) => a.priority - b.priority)
-    : [{ id: "primary", name: t("Primary"), url: c.streamUrl || "", enabled: true, priority: 0 }];
+    : [
+        {
+          id: "primary",
+          name: t("Primary"),
+          url: c.streamUrl || "",
+          enabled: true,
+          priority: 0,
+          archiveDays: c.archive?.days,
+        },
+      ];
   const [status, setStatus] = useState<Map<string, SourceStatus>>(new Map());
   useEffect(() => {
     if (!c.id) return;
@@ -1021,6 +1030,11 @@ function StreamSources({
                 </Badge>
               ) : null}
               <SourceHealth status={status.get(x.id)} />
+              <span className="shrink-0 text-xs text-fg-muted">
+                {x.archiveDays
+                  ? tn(x.archiveDays, "Catch-up {count} day", "Catch-up {count} days")
+                  : t("No catch-up")}
+              </span>
               {!x.autoFrom && logins.length ? (
                 <ToolbarPicker
                   ariaLabel={t("Login for source {number}", { number: i + 1 })}

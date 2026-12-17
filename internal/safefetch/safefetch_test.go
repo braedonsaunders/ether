@@ -755,3 +755,16 @@ func TestGuardTrustedOriginAllowsOnlyThatOrigin(t *testing.T) {
 		t.Fatalf("hits = %d, want 1 (only the trusted fetch)", got)
 	}
 }
+
+func TestTrustedHostNamesRejectNonCanonicalNumbers(t *testing.T) {
+	for _, name := range []string{"010", "123456789", "0x1234", "192.0.2.010", "192.0.0x1"} {
+		if _, ok := NormalizeTrustedHost(name + ":636"); ok {
+			t.Errorf("accepted a noncanonical numeric host: %s", name)
+		}
+	}
+	for _, name := range []string{"directory123.example.com", "192.0.2.10", "[2001:db8::10]"} {
+		if _, ok := NormalizeTrustedHost(name + ":636"); !ok {
+			t.Errorf("rejected a canonical host: %s", name)
+		}
+	}
+}

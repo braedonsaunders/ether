@@ -62,6 +62,8 @@ type Entry struct {
 	// Verified by the scanner against the root's stable storage identity.
 	verifiedRootVolume bool
 	contentSample      string
+	indexed            scan.IndexedFile
+	arrProbe           string
 }
 
 // Op is what happened to an entry. Missing is one strike, never "deleted".
@@ -285,6 +287,7 @@ type File struct {
 	probeFailed     bool
 	Episodes        []EpisodeRef
 	contentSample   string
+	indexed         scan.IndexedFile
 	identityVersion scan.FileVersion
 }
 
@@ -295,6 +298,9 @@ type EpisodeRef struct {
 	Episode  int
 	Absolute int
 }
+
+// ArrManaged reports whether the last folder listing mapped this file to an Arr record.
+func (f File) ArrManaged() bool { return f.indexed.IndexRevision != "" }
 
 // TitleIdentity is a title in the catalogue's own identity terms: the
 // rating key when known, else external IDs.

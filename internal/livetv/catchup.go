@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -34,16 +35,17 @@ func archiveIdentity(info CatchUpInfo) *core.PlaybackArchive {
 }
 
 type catchUpSession struct {
-	provider     *providerChange
-	previous     []*catchUpSession
-	retryAt      time.Time
-	inputMu      sync.Mutex
-	input        *catchUpInput
-	inputClaimed bool
-	inputClosed  bool
-	inputPaused  bool
-	info         CatchUpInfo
-	hls          core.HLSSession
+	provider       *providerChange
+	previous       []*catchUpSession
+	retryAt        time.Time
+	inputMu        sync.Mutex
+	input          *catchUpInput
+	inputClaimed   bool
+	inputClosed    bool
+	inputPaused    bool
+	preferredInput string
+	info           CatchUpInfo
+	hls            core.HLSSession
 }
 
 func (s *Service) catchUpSelection(ctx context.Context, u *core.User, c Channel, req CatchUpRequest, now time.Time) (CatchUpInfo, error) {
@@ -54,10 +56,10 @@ func (s *Service) catchUpSelection(ctx context.Context, u *core.User, c Channel,
 	if !s.allowedProgramme(ctx, u, c, nil) {
 		return info, core.ErrUnauthorized
 	}
-	if c.Archive == nil || c.Archive.Days <= 0 {
+	days := min(c.ArchiveDays(), 30)
+	if days <= 0 {
 		return info, &CatchUpError{Code: "catchup_not_supported"}
 	}
-	days := min(c.Archive.Days, 30)
 	earliest := now.Add(-time.Duration(days) * 24 * time.Hour)
 	if req.ProgrammeID != "" {
 		stamp, ok := strings.CutPrefix(req.ProgrammeID, c.ID+"-")
@@ -285,43 +287,98 @@ type catchUpInput struct {
 	stage *session
 	url   string
 	trim  time.Duration
+	probe *core.MediaInfo
 }
 
 func (input *catchUpInput) release(s *Service) {
 	s.revokeInput(input.stage)
 }
 
-// openCatchUpInput prepares a single range for the probe and the encoder to
-// share. The requested start includes zero additional pre-roll. Minute-based
-// URLs still round down, with the encoder trimming the fractional minute.
-func (s *Service) openCatchUpInput(ctx context.Context, ss *session, info CatchUpInfo, offset time.Duration) (*catchUpInput, error) {
+// openCatchUpInput uses the existing live ranking to break equal priorities.
+// A range reopened within a playback session first tries its last good input.
+func (s *Service) openCatchUpInput(ctx context.Context, ss *session, info CatchUpInfo, offset time.Duration, preferred string, probe bool) (*catchUpInput, error) {
 	ctx, cancel := ss.bindContext(ctx)
 	defer cancel()
-	ctx, timeout := context.WithTimeout(ctx, 20*time.Second+s.stabilityReserve(ss.info.Channel))
+	deadline := time.Now().Add(20*time.Second + s.stabilityReserve(ss.info.Channel))
+	ctx, timeout := context.WithDeadline(ctx, deadline)
 	defer timeout()
+	deadline, _ = ctx.Deadline()
+
 	c := ss.info.Channel
-	duration := info.End.Sub(info.Start) - info.Origin - offset
 	start := info.Start.Add(info.Origin + offset)
-	raw, err := s.ArchiveURL(ctx, c, start, duration)
+	duration := info.End.Sub(start)
+	now := ss.tuneStartedAt
+	priorities := make(map[string]int, len(c.StreamSources))
+	for _, input := range c.StreamSources {
+		priorities[input.ID] = input.Priority
+	}
+	candidates := s.orderedSourceCandidates(c)
+	candidates = slices.DeleteFunc(candidates, func(input StreamSource) bool {
+		days := c.archiveForInput(input).days()
+		return days <= 0 || start.Before(now.Add(-time.Duration(min(days, 30))*24*time.Hour))
+	})
+	slices.SortStableFunc(candidates, func(a, b StreamSource) int {
+		if a.ID == preferred {
+			if b.ID == preferred {
+				return 0
+			}
+			return -1
+		}
+		if b.ID == preferred {
+			return 1
+		}
+		return cmp.Compare(priorities[a.ID], priorities[b.ID])
+	})
+
+	lastErr := archiveUnavailable()
+	for i, input := range candidates {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		// Leave time for the other covering inputs if this provider stalls.
+		budget := time.Until(deadline) / time.Duration(len(candidates)-i)
+		attempt, stop := context.WithTimeout(ctx, budget)
+		opened, err := s.openCatchUpCandidate(attempt, ss, input, *c.archiveForInput(input), start, duration, probe)
+		stop()
+		if err == nil {
+			if ctx.Err() != nil {
+				opened.release(s)
+				return nil, ctx.Err()
+			}
+			return opened, nil
+		}
+		lastErr = err
+	}
+	return nil, lastErr
+}
+
+// Range URLs for minute-based providers round down, with the encoder
+// trimming the fractional minute from the selected input.
+func (s *Service) openCatchUpCandidate(ctx context.Context, ss *session, src StreamSource, archive streamArchive, start time.Time, duration time.Duration, probe bool) (*catchUpInput, error) {
+	c := ss.info.Channel
+	raw, err := s.streamArchiveURL(ctx, src, archive, start, duration)
 	var trim time.Duration
-	if err == nil && (c.Archive.Mode == "xtream" || c.Archive.Mode == "xc") && strings.Contains(raw, "/timeshift/") {
+	if err == nil && (archive.Mode == "xtream" || archive.Mode == "xc") && strings.Contains(raw, "/timeshift/") {
 		// The provider accepts minute timestamps. Ask for the enclosing
 		// range and discard the leading partial minute at the encoder.
 		rounded := start.Truncate(time.Minute)
 		trim = start.Sub(rounded)
 		if trim > 0 {
-			raw, err = s.ArchiveURL(ctx, c, rounded, duration+trim)
+			raw, err = s.streamArchiveURL(ctx, src, archive, rounded, duration+trim)
 		}
 	}
 	if err != nil {
 		return nil, archiveUnavailable()
 	}
-	src := StreamSource{ID: stableID(c.ID, "playlist"), AuthSourceID: c.SourceID, URL: raw}
+	src.AuthSourceID = archive.SourceID
+	src.archive = nil
+	liveInput := src
+	src.URL = raw
 	headers, err := s.upstreamHeaders(ctx, c, src)
 	if err != nil {
 		return nil, archiveUnavailable()
 	}
-	stage := &session{archiveInput: true, info: ss.info, caps: ss.caps, ctx: ss.ctx, inputSource: src, inputURL: raw, inputHeaders: headers}
+	stage := &session{archiveInput: true, info: ss.info, caps: ss.caps, ctx: ss.ctx, inputSource: liveInput, inputURL: raw, inputHeaders: headers}
 	opened := &catchUpInput{stage: stage, trim: trim}
 	ready := false
 	defer func() {
@@ -332,15 +389,21 @@ func (s *Service) openCatchUpInput(ctx context.Context, ss *session, info CatchU
 	if err := s.withProviderCapacity(ctx, c, src, func(admitCtx context.Context) error {
 		return s.grantInputForContext(admitCtx, stage, src, headers, true, s.latencyPolicy().TargetLatency())
 	}); err != nil {
-		return nil, s.catchUpSourceError(ctx, c.SourceID, err)
+		return nil, s.catchUpSourceError(ctx, archive.SourceID, err)
 	}
 	prefix, _, err := s.sniffInput(ctx, stage, 7)
 	if err != nil || len(prefix) == 0 {
-		return nil, s.catchUpSourceError(ctx, c.SourceID, err)
+		return nil, s.catchUpSourceError(ctx, archive.SourceID, err)
 	}
 	opened.url, err = s.relayInput(stage)
 	if err != nil {
-		return nil, s.catchUpSourceError(ctx, c.SourceID, err)
+		return nil, s.catchUpSourceError(ctx, archive.SourceID, err)
+	}
+	if probe {
+		opened.probe, err = s.probeSessionInput(ctx, stage)
+		if err != nil || opened.probe == nil || !opened.probe.HasPlayableMedia() {
+			return nil, s.catchUpSourceError(ctx, archive.SourceID, err)
+		}
 	}
 	ready = true
 	return opened, nil
@@ -368,15 +431,11 @@ func (s *Service) openCatchUp(ctx context.Context, ss *session, info CatchUpInfo
 	if tc == nil {
 		return nil, core.ErrNotAvailable
 	}
-	ctx, cancel := ss.bindContext(ctx)
-	defer cancel()
-	ctx, timeout := context.WithTimeout(ctx, 20*time.Second+s.stabilityReserve(ss.info.Channel))
-	defer timeout()
-	input, err := s.openCatchUpInput(ctx, ss, info, 0)
+	input, err := s.openCatchUpInput(ctx, ss, info, 0, "", true)
 	if err != nil {
 		return nil, err
 	}
-	opened := &catchUpSession{info: info, input: input}
+	opened := &catchUpSession{info: info, input: input, preferredInput: input.stage.inputSource.ID}
 	if g := s.sessionGrant(input.stage); g != nil {
 		opened.provider = &providerChange{active: g.provider}
 	}
@@ -386,10 +445,7 @@ func (s *Service) openCatchUp(ctx context.Context, ss *session, info CatchUpInfo
 			opened.close(s)
 		}
 	}()
-	probe, err := s.probeSessionInput(ctx, input.stage)
-	if err != nil || probe == nil || !probe.HasPlayableMedia() {
-		return nil, s.catchUpSourceError(ctx, ss.info.Channel.SourceID, err)
-	}
+	probe := input.probe
 	s.enableCatchUpPlayback(input)
 	probe.Duration = info.End.Sub(info.Start) - info.Origin
 	probe.Keyframes = nil
@@ -437,12 +493,13 @@ func (c *catchUpSession) openRange(s *Service, ss *session) core.ArchiveRangeOpe
 				c.input = nil
 			}
 			var err error
-			input, err = s.openCatchUpInput(ctx, ss, c.info, offset)
+			input, err = s.openCatchUpInput(ctx, ss, c.info, offset, c.preferredInput, false)
 			if err != nil {
 				return core.ArchiveRangeInput{}, err
 			}
 			s.enableCatchUpPlayback(input)
 			c.input = input
+			c.preferredInput = input.stage.inputSource.ID
 		}
 		c.inputClaimed = true
 		return core.ArchiveRangeInput{URL: input.url, Trim: input.trim, Release: func() {

@@ -80,7 +80,13 @@ func (s *Server) readPluginShelfRows(ctx context.Context, pr *Request, sec Secti
 	}
 	canFallback := slices.ContainsFunc(snapshot.rows, func(row frontend.Row) bool { return matchHubID(row.ID, candidates) }) &&
 		s.now().Before(snapshot.expires)
-	read, err := s.startPluginShelfRead(ctx, key, func(work context.Context) (frontend.PluginShelfRows, error) {
+	// A library visit must still reach the owner-open hook while the home
+	// screen is assembling the same section's rows.
+	readKey := key
+	if frontend.IsPluginLibraryOpen(ctx) && pr.User != nil && pr.User.IsOwner {
+		readKey += "/open"
+	}
+	read, err := s.startPluginShelfRead(ctx, readKey, func(work context.Context) (frontend.PluginShelfRows, error) {
 		result, err := reader.PluginLibraryRows(s.exp().NoProviderWait(work), pr.User, dev, sec.IDString(), "")
 		if err == nil {
 			err = work.Err()

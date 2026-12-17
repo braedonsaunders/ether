@@ -319,7 +319,8 @@ var tierUntouchedTables = []string{
 	"sessions_devices", "sessions_play_caps", "sessions_lazy_", "sessions_sample_receipts", "sessions_delivery_tokens",
 	"sessions_xtream_connections", "viewer_alert_preferences", "viewer_episode_scan", "viewer_policy_",
 	"viewer_contact_info", "viewer_push_subscriptions", "favorites_mirror", "notinterested_revisions", "state_playlist_markers",
-	"state_playlist_posters", // Custom playlist artwork, keyed by playlist; never names a title.
+	"favorites_plex_channels", // Last imported Plex guide snapshot, keyed by channel ID.
+	"state_playlist_posters",  // Custom playlist artwork, keyed by playlist; never names a title.
 	"state_source_sequence", "simkl_devices", "simkl_post_pacing", "simkl_tokens", "trakt_tokens", "trakt_progress_cursor", "trakt_progress_echo",
 	"mdblist_accounts", "mdblist_post_pacing",
 	"plexwatch_account", "plexwatch_fence", "plexwatch_pin", "plexwatch_pms", "plexwatch_pms_held", "plexwatch_pms_unmatched",
@@ -338,6 +339,7 @@ var tierUntouchedTables = []string{
 	"prerolls", "prerolls_settings", "stats_costs", "stats_device_registry", "stats_device_registry_counter", "stats_indexer_days",
 	"stats_debrid_days", "stats_stream_days",
 	"stats_history_labels",   // Activity search labels are derived from stats_plays, which already pins titles.
+	"stats_live_home",        // Live watch totals keyed by channel ID.
 	"stats_history_daily",    // Per-user daily play totals; no title references.
 	"section_hub_membership", // Per-source membership generations; no title references.
 	"stats_newsletter_", "stats_provider_days", "stats_play_timeline", "plugins_artifacts", "plugins_calls", "plugins_catalogue_",

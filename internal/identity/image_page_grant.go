@@ -28,6 +28,9 @@ type pageArtKey struct {
 	sections string
 }
 
+// The prefix is inside the authenticated grant and is removed before artwork lookup.
+const calendarImageGrantPrefix = "calendar:"
+
 type imageClaims struct {
 	Viewer   int64
 	Item     int64
@@ -326,7 +329,7 @@ func (s *ImageGrantService) SignPage(ctx context.Context, req frontend.ImagePage
 		if req.WideCard && ranks[key] == 0 && (key.Kind() == core.KindMovie || key.Kind() == core.KindShow) {
 			pageImages = wideCardPageImages(pageImages)
 		}
-		item, err := sealTitleBatchItem(macKey, encBlock, string(s.surface), viewer.ID, req.Device.Language, key, pageImages, true, wanted, req.IncludeVariants)
+		item, err := sealTitleBatchItem(macKey, encBlock, string(s.surface), viewer.ID, req.Device.Language, key, pageImages, true, wanted, req.IncludeVariants, frontend.CalendarArtwork(ctx))
 		if err != nil {
 			return nil, err
 		}
@@ -360,7 +363,7 @@ func (s *ImageGrantService) listImagePage(ctx context.Context, viewer *core.View
 	return listed, unavailable, nil
 }
 
-func sealTitleBatchItem(macKey []byte, encBlock cipher.Block, surface string, viewer int64, language string, key core.RatingKey, images []frontend.Image, complete bool, wanted map[string]bool, includeVariants bool) (frontend.ImageBatchItem, error) {
+func sealTitleBatchItem(macKey []byte, encBlock cipher.Block, surface string, viewer int64, language string, key core.RatingKey, images []frontend.Image, complete bool, wanted map[string]bool, includeVariants bool, calendar bool) (frontend.ImageBatchItem, error) {
 	item := frontend.ImageBatchItem{Item: key, Authoritative: complete}
 	if !complete {
 		return item, nil
@@ -378,6 +381,9 @@ func sealTitleBatchItem(macKey []byte, encBlock cipher.Block, surface string, vi
 			Tag:      image.Tag,
 			Subject:  image.Subject,
 			Language: language,
+		}
+		if calendar {
+			claims.Path = calendarImageGrantPrefix + claims.Path
 		}
 		if !validateImageClaims(claims) {
 			return frontend.ImageBatchItem{}, core.ErrNotAvailable

@@ -26,6 +26,13 @@ func (s *Server) musicParentThumb(keyPath string, parent frontend.TitleParent) s
 	return keyPath + "/thumb/" + stamp
 }
 
+func (s *Server) musicParentArt(parent frontend.TitleParent) string {
+	if parent.Key == 0 {
+		return ""
+	}
+	return s.artURL(&frontend.Title{Key: parent.Key, UpdatedAt: parent.UpdatedAt, BackdropPath: parent.BackdropPath})
+}
+
 func musicAlbumArtistKey(title *frontend.Title) frontend.RatingKey {
 	if title == nil {
 		return 0

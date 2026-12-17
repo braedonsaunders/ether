@@ -38,6 +38,7 @@ import (
 // Retrieval pattern constants (spec §4.1, §4.3).
 const (
 	PatternFile      = "file"
+	PatternPlugin    = "plugin"
 	PatternRange     = "range"
 	PatternDownload  = "download"
 	PatternDirect    = "direct"
@@ -126,14 +127,16 @@ const DefaultMaxNonVideoReleaseGrabs = 3
 // Deps supplies the runtime dependencies needed by Open and OpenSources
 // (spec §5.1).
 type Deps struct {
+	OpenPlugin func(context.Context, string, int64) (func(context.Context, int64, int) ([]byte, error), func(), error)
 	// LimitRangeTransport applies the plugin manager’s shared per-origin connection limit.
 	LimitRangeTransport func(http.RoundTripper) http.RoundTripper
 	// RangeBasicAuth resolves settings and supplies the transport for a signed-in share.
-	RangeBasicAuth func(context.Context, string, core.HTTPBasicAuth, int) (func(http.RoundTripper) http.RoundTripper, int, error)
-	OpenFile       func(context.Context, core.PlayableSource) (ByteSource, error)
-	HTTP           *http.Client
-	Cache          *blobcache.Namespace
-	OpenRelease    func(ctx context.Context, r core.ReleaseHint) (core.MediaSource, error)
+	RangeBasicAuth   func(context.Context, string, core.HTTPBasicAuth, int) (func(http.RoundTripper) http.RoundTripper, int, error)
+	RangeQuerySecret func(string, http.RoundTripper) http.RoundTripper
+	OpenFile         func(context.Context, core.PlayableSource) (ByteSource, error)
+	HTTP             *http.Client
+	Cache            *blobcache.Namespace
+	OpenRelease      func(ctx context.Context, r core.ReleaseHint) (core.MediaSource, error)
 	// OpenReleaseSource, when set, is preferred over OpenRelease so release
 	// opening receives the full PlayableSource (MIME, Container, Release).
 	OpenReleaseSource func(ctx context.Context, src core.PlayableSource) (core.MediaSource, error)
@@ -258,7 +261,7 @@ func openSource(ctx context.Context, src core.PlayableSource, deps Deps) (ByteSo
 
 	// Fast path: if BlobRef is already populated on a non-container source, open
 	// directly from the library's blobcache namespace.
-	if strings.TrimSpace(src.BlobRef) != "" && pattern != PatternContainer && pattern != PatternFile {
+	if strings.TrimSpace(src.BlobRef) != "" && pattern != PatternContainer && pattern != PatternFile && pattern != PatternPlugin {
 		if deps.Cache == nil {
 			return nil, errors.New("kindstream: source specifies blobRef but Cache is nil")
 		}
@@ -280,6 +283,8 @@ func openSource(ctx context.Context, src core.PlayableSource, deps Deps) (ByteSo
 	}
 
 	switch pattern {
+	case PatternPlugin:
+		return openPluginSource(ctx, src, digests, deps)
 	case PatternFile:
 		if deps.OpenFile == nil {
 			return nil, core.ErrSourceUnavailable
@@ -925,10 +930,22 @@ func openRangeSource(ctx context.Context, src core.PlayableSource, digests expec
 	if connections > 1 {
 		client, closeIdleConnections = safefetch.CloneRangeHTTPClient(client, connections)
 	}
-	if wrapTransport != nil {
+	if wrapTransport != nil || src.HTTPBasicAuth != nil {
 		limited := *client
-		limited.Transport = wrapTransport(client.Transport)
+		if wrapTransport != nil {
+			limited.Transport = wrapTransport(client.Transport)
+		}
+		if src.HTTPBasicAuth != nil {
+			limited.CheckRedirect = func(*http.Request, []*http.Request) error {
+				return safefetch.ErrBlocked
+			}
+		}
 		client = &limited
+	}
+	if deps.RangeQuerySecret != nil {
+		signed := *client
+		signed.Transport = deps.RangeQuerySecret(src.URL, client.Transport)
+		client = &signed
 	}
 	hr, err := newHTTPReaderAt(ctx, httpReaderConfig{
 		Connections:           connections,

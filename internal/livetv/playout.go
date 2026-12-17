@@ -695,6 +695,7 @@ func (s *Service) tuneWithSession(ctx context.Context, u *core.User, channelID s
 	ss.startupCancel = cancel
 	ss.view = core.PlaySession{ID: ss.info.ID, PlaybackGroup: ss.info.ID, UserID: u.ID, Username: u.Username, ClientID: caps.ClientID, Client: caps, TitleName: c.Name, StartedAt: ss.info.StartedAt, Decision: core.DecisionRemux, DecisionVideoCopy: true, DecisionAudioCopy: true, DecisionReason: "Live channel playout", Origin: "Live TV"}
 	ss.view.LiveChannel = &core.LiveChannel{ID: c.ID, Name: c.Name, Number: c.Number}
+	ss.view.LiveGenres = strings.Join(liveHomeTags(c, p), "\x1f")
 	if p != nil {
 		ss.view.Key = p.Item.Key
 		ss.view.TitleName = p.Item.Title

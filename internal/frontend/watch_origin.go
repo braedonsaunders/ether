@@ -12,11 +12,13 @@ type WatchOrigin struct {
 	SuppressMetadataRefresh bool
 	// TimelinePositionOmitted means the client sent a state without a playhead.
 	TimelinePositionOmitted bool
-	HistoryTitle            *Title
-	AudioSource             AudioSource
-	Surface                 Protocol
-	SessionID, ClientID     string
-	DeviceID                int64
+	// StartOver identifies progress from an explicit start at the beginning.
+	StartOver           bool
+	HistoryTitle        *Title
+	AudioSource         AudioSource
+	Surface             Protocol
+	SessionID, ClientID string
+	DeviceID            int64
 }
 type watchOriginKey struct{}
 

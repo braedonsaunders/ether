@@ -8,6 +8,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/rowtext"
+	"github.com/braedonsaunders/ether/internal/livetv"
 )
 
 // DiscoveryRowSource returns context-free row candidates for one viewer.
@@ -69,6 +70,27 @@ func (a AdditionalRows) Rows(ctx context.Context, req frontend.RowRequest) ([]fr
 		capN := req.Limit
 		if capN <= 0 {
 			capN = 50
+		}
+		if source, ok := a.Live.(interface {
+			HomeLiveRows(context.Context, *core.User, time.Time, time.Time, int, ...string) (map[string]livetv.HomeLiveRow, error)
+		}); ok {
+			ranked, err := source.HomeLiveRows(core.WithCatalogViewer(ctx, req.Viewer), req.Viewer, now, now.Add(24*time.Hour), capN+1)
+			if err != nil && !errors.Is(err, core.ErrPreparing) && !errors.Is(err, core.ErrNotAvailable) {
+				return nil, err
+			}
+			for _, kind := range rowtext.LiveHomeSources {
+				shelf := ranked[kind.Kind]
+				if len(shelf.Channels) == 0 {
+					continue
+				}
+				title := kind.Text.Source
+				if shelf.TrendingFallback {
+					title = rowtext.LiveHomeTitle(core.LiveHomeTrending)
+				}
+				entries := liveChannelEntries(shelf.Channels, shelf.Programmes, now, now.Add(24*time.Hour), nil, a.Live, req.Viewer)
+				rows = append(rows, frontend.Row{ID: kind.Kind, Kind: kind.Kind, Title: title, TitleMessage: rowtext.Label(title), Purpose: frontend.RowLive,
+					Entries: entries[:min(capN, len(entries))], More: len(entries) > capN})
+			}
 		}
 		entries, err := liveEntries(ctx, req.Viewer, a.Live, now, now.Add(24*time.Hour), nil, capN+1)
 		if err != nil {

@@ -355,6 +355,20 @@ host service; refused for pull kinds — one writer per kind). A pull
 walk that would delete more than half the library aborts and raises
 owner attention instead of wiping it.
 
+A pull kind with a library can set `"onOpen": {}` inside `sync`. Opening
+that library as the owner serves the stored catalogue immediately and queues
+one background pull sync for the plugin and kind. Ether waits at least one
+minute after a run finishes before another visit can queue one. Viewer visits,
+home shelves, previews, and timers do not trigger this hook. Regular scheduled
+and manual syncs retain their existing behavior.
+
+If the plugin needs to prepare a cached catalogue first, set
+`"onOpen": { "job": "refresh-book-sources" }`. Ether runs or joins
+`/ether/job/refresh-book-sources` and starts the pull sync after it succeeds.
+The job uses the normal job continuation and timeout rules. Ether sends
+`onDemand: true` on incremental `/changes` requests during owner-open and
+manual syncs. Scheduled syncs and initial cursor probes omit the flag.
+
 Push writes are journalled for undo, which keeps up to 30 days, 10,000
 entries, or 256 MiB of inverse data per plugin. By default (`sync.undo:
 "snapshots"`), unchanged items with the same content hash are skipped
@@ -455,6 +469,52 @@ opens it, declare `browse.expand`:
   sync generation when it finishes.
 
 ## Resolving bytes
+
+### Hosted byte sources
+
+A hosted resolver may return `pattern: "plugin"` with a positive, exact
+`size`, an opaque `byteSourceRef`, a plain filename in `byteSourceName`,
+and `connections` from two to four (default two). The reference is stored
+with the source. Keep credentials and transient connection state out of it.
+Ether reuses its ranged reader, including the initial format probe and
+read-ahead, and sends no upstream URL or socket handle to the client.
+
+Ether calls `POST /ether/v1/bytes/read` with `{ref, offset, length}` and
+expects a 200 response with `{base64}` containing exactly the requested
+bytes. Calls are at most 128 KiB. Only the stream reader can invoke this
+route. Guest calls within a source instance are serialized so one protocol
+connection can safely serve concurrent range requests. The optional
+`ether.byteSource.state()` and `ether.byteSource.state(value)` calls read and
+replace up to 32 KiB of session-only JSON. Ether never saves this state in KV.
+
+Set `permissions.tcp.playback: true` with the `operator` TCP destination
+permission to ask the owner to approve playback connections. The byte
+route can reach only exact owner-approved TCP addresses. Ordinary hosted
+calls keep their short socket lifetime and traffic limits. Playback sockets
+close with the stream, after one minute without reads, when the guest is
+replaced or put in shadow mode, when the owner changes connection settings,
+or when permission is revoked. After an
+idle close the next read can create a connection and state again. Network
+and TCP grants are checked on each socket operation. The source shares a
+wire allowance of four times the declared stream size plus 64 MiB across
+all reads and reconnects, including protocol overhead. Owners can also
+take back playback connections separately from ordinary TCP access.
+
+Hosted guests that implement a protocol can call
+`ether.crypto.run(operation, ...args)`. Binary inputs and outputs use
+standard base64. The host provides `random(length)`, `sha256(data)`,
+`hmac256(key, data)`, `verifyHmac256(key, data, digest)`,
+`aesCTR(key, counter, data)`, `x25519Public(privateKey)`,
+`x25519Shared(privateKey, peerPublicKey)`,
+`ed25519Public(seed)`, `ed25519Sign(seed, data)`,
+`ed25519Verify(publicKey, data, signature)`,
+`rsa256Sign(modulus, exponent, privateExponent, prime1, prime2, data)`,
+`rsa256Verify(modulus, exponent, data, signature)`, and
+`bcryptPBKDF(password, salt, rounds, length)`. Integer arguments are
+JSON numbers, and verification returns a boolean. The host applies input
+and work limits and stores no keys. The plugin is responsible for its
+protocol, peer verification, and credential handling.
+
 
 `resolve` returns ordered `PlayableSource`s. Ether opens them with the
 same ranked sliding window it uses for movies and TV: two opens stay in
@@ -2499,10 +2559,82 @@ of this plugin's kind) in place of `category` to apply the kind defaults
 and the owner's per-indexer override. These controls do not invoke providers
 or change the behaviour of movie and TV categories.
 
+### Hosted TCP connections
+
+Declare `ether.permissions.tcp`, for example:
+
+```json
+{
+  "destinations": ["operator", "public.example.com:9000"],
+  "caSetting": "certificateAuthority",
+  "insecureSetting": "skipCertificateChecks"
+}
+```
+
+List up to 32 exact `host:port` addresses. Use `operator` to let the owner
+enter more addresses under **Approved addresses**. The owner reviews the
+permission at installation and again when an update expands it. A network
+or TCP permission revocation stops further socket operations. Wildcards,
+port ranges, URLs and CIDRs are invalid. Bracket IPv6 addresses before adding
+the port.
+
+```ts
+import { dialTCP } from "@ether/plugin-sdk";
+
+const conn = dialTCP("public.example.com:9000", true);
+try {
+  conn.deadlines(2000, 2000);
+  conn.write(new TextEncoder().encode("ping\n"));
+  const reply = conn.read(4096);
+} finally {
+  conn.close();
+}
+```
+
+In QuickJS the corresponding global is `ether.tcp`. Raw WASM uses the same
+operation names with the ordinary JSON argument-array ABI:
+
+| Operation | Arguments | Result |
+| --- | --- | --- |
+| `tcp.dial` | `[address, implicitTLS]` | Integer connection handle |
+| `tcp.startTLS` | `[handle]` | Upgrades the existing stream and verifies the peer |
+| `tcp.read` | `[handle, maxBytes]` | Standard base64, empty string at EOF |
+| `tcp.write` | `[handle, base64]` | Number of bytes written |
+| `tcp.deadlines` | `[handle, readMs, writeMs]` | Sets the limits for subsequent operations, 1–5000 ms |
+| `tcp.close` | `[handle]` | Closes the connection |
+
+For a protocol with StartTLS, dial with `implicitTLS: false`, complete its
+upgrade negotiation, then call `startTLS()` before sending credentials. TLS
+uses the original hostname, TLS 1.2 or newer, and system roots. The optional
+`caSetting` names an owner-supplied PEM setting. `insecureSetting` names an
+explicit owner-supplied boolean setting. Give it a clear insecure label and
+leave it off by default. Switching it on disables certificate verification.
+
+Ether resolves the name, checks the returned IPs, and dials a checked numeric
+destination. The configured plugin egress proxy receives the same numeric
+destination. A private LAN IP or local DNS name can be approved. For a fully qualified
+name on a private LAN, enter both the name and its private IP with the same port. Loopback,
+link-local and metadata addresses require the owner to type the exact IP and
+port. A DNS name cannot grant access to those addresses. Each opened socket
+is recorded in plugin activity without application data.
+
+Handles belong to one hosted request. Ether closes them when the call finishes,
+the runtime stops or the plugin is disabled. Each plugin can have up to
+8 open sockets. Each socket is capped at 20 seconds and 2 MiB of combined
+application reads and writes. One hosted request can attempt up to 16 dials
+and transfer up to 8 MiB. The limit per read or write is 32 KiB. The request
+deadline still applies. The Go SDK exposes `DialTCP` and
+`RawHostedTCP` for a compatible raw WASM binding. TypeScript is the supported
+source-to-hosted runtime path. Go and Python HTTP sidecars use their own network.
+
 ### Sign-in providers
 
-An integration with a remote runtime can declare `sign_in` in
-`ether.capabilities`. Use a trusted sidecar connection or an HTTPS endpoint.
+An integration can declare `sign_in` in `ether.capabilities` and implement the
+following private POST routes in a hosted or remote runtime. For a remote
+runtime, use a trusted sidecar connection or an HTTPS endpoint. Ether authorizes
+these routes internally and keeps credentials out of the request inspector.
+The [LDAP and Active Directory package](../sdk/examples/ldap/) uses the hosted
+TCP API. Keep credentials out of logs, storage, errors and response bodies.
 
 - `POST /ether/sign-in/verify` takes `{username, password}`. Verify the supplied
   password before returning an active identity. Use HTTP 200 with

@@ -259,7 +259,9 @@ func channelOwnBaseStreams(c Channel) []StreamSource {
 		if c.SourceID != "" {
 			id, name = stableID(c.ID, "playlist"), "Imported stream"
 		}
-		return []StreamSource{{ID: id, Name: name, URL: strings.TrimSpace(c.StreamURL), Enabled: true}}
+		src := StreamSource{ID: id, Name: name, URL: strings.TrimSpace(c.StreamURL), Enabled: true}
+		src.setArchive(c.nativeArchive(""))
+		return []StreamSource{src}
 	}
 	var own []StreamSource
 	for _, src := range c.StreamSources {
@@ -462,6 +464,7 @@ func syncMergedDonorInput(donor Channel, donorSrc StreamSource, id string, prev 
 		MergedFrom:   donor.ID,
 		Headers:      CleanInputHeaders(donorSrc.Headers),
 	}
+	input.setArchive(donor.archiveForInput(donorSrc))
 	if saved {
 		input.Enabled = existing.Enabled
 		input.MergedName = existing.MergedName
@@ -630,7 +633,7 @@ func (s *Service) reconcileImportedMerges(ctx context.Context, tx *sql.Tx, src S
 		}
 		crossChanged = true
 		updated := universe[idx]
-		b, err := json.Marshal(updated)
+		b, err := marshalStoredChannel(updated)
 		if err != nil {
 			return false, nil, nil, err
 		}
@@ -688,7 +691,7 @@ func (s *Service) reconcileInputMergesTx(ctx context.Context, tx *sql.Tx) (chang
 }
 
 func writeMergeChannel(ctx context.Context, tx *sql.Tx, c Channel) error {
-	b, err := json.Marshal(c)
+	b, err := marshalStoredChannel(c)
 	if err != nil {
 		return err
 	}
@@ -783,6 +786,21 @@ func (s *Service) saveChannelWithMerges(ctx context.Context, c *Channel, revisio
 		}
 	}
 
+	// Archive metadata is provider-owned. Restore it from the row under
+	// the writer lock so owner edits and redacted payloads cannot replace it.
+	previousInputs := make(map[string]StreamSource, len(old.StreamSources))
+	for _, input := range old.StreamSources {
+		previousInputs[input.ID] = input
+	}
+	for i := range c.StreamSources {
+		input := &c.StreamSources[i]
+		prev := previousInputs[input.ID]
+		input.setArchive(nil)
+		if prev.ID != "" && prev.AutoFrom == input.AutoFrom && prev.MergedFrom == input.MergedFrom &&
+			(prev.URL == input.URL || (input.AutoFrom == "" && input.MergedFrom == "")) {
+			input.setArchive(old.archiveForInput(prev))
+		}
+	}
 	rememberMergedInputNames(c, old)
 	if err := writeMergeChannel(ctx, tx, *c); err != nil {
 		return nil, err

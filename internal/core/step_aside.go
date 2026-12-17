@@ -3,7 +3,13 @@ package core
 import (
 	"context"
 	"maps"
+	"time"
 )
+
+// StepAsideOfflineCutoff is the latest outage start that suspends hiding.
+func StepAsideOfflineCutoff(now time.Time) int64 {
+	return now.Add(-24 * time.Hour).Unix()
+}
 
 // StepAsideHeld is the immutable inventory published by external-server sync.
 type StepAsideHeld struct {

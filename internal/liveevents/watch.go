@@ -265,7 +265,7 @@ func (m *WatchMatcher) WatchTargets(ctx context.Context, ev core.LiveEvent, view
 	now := m.now()
 	ecw := eventChannelWindowOK(ev, now)
 
-	cacheKey := watchCacheKey(ev, guideRev, favRev, ecw)
+	cacheKey := watchCacheKey(ev, guideRev, favRev, ecw, now)
 	if cached, ok := m.getWatchCached(cacheKey, now); ok {
 		return cached, nil
 	}
@@ -289,7 +289,7 @@ func (m *WatchMatcher) WatchTargets(ctx context.Context, ev core.LiveEvent, view
 			candidates = cands
 			applyFavoriteChannels(candidates, favSet)
 			if rev != "" && rev != guideRev {
-				cacheKey = watchCacheKey(ev, rev, favRev, ecw)
+				cacheKey = watchCacheKey(ev, rev, favRev, ecw, now)
 			}
 		}
 	}
@@ -336,7 +336,7 @@ func (m *WatchMatcher) WatchTargetsBatch(ctx context.Context, events []core.Live
 		}
 		seenID[ev.ID] = struct{}{}
 		ecw := eventChannelWindowOK(ev, now)
-		ck := watchCacheKey(ev, guideRev, favRev, ecw)
+		ck := watchCacheKey(ev, guideRev, favRev, ecw, now)
 		if cached, ok := m.getWatchCached(ck, now); ok {
 			out[ev.ID] = cached
 			continue
@@ -494,7 +494,7 @@ func (m *WatchMatcher) WatchTargetsBatch(ctx context.Context, events []core.Live
 			}
 			ck := p.cacheKey
 			if evRev != "" && evRev != guideRev {
-				ck = watchCacheKey(p.ev, evRev, favRev, p.ecw)
+				ck = watchCacheKey(p.ev, evRev, favRev, p.ecw, now)
 			}
 			targets := matchEventToCandidatesAt(p.ev, evCands, now)
 			m.putWatchCached(ck, targets)
@@ -590,7 +590,7 @@ func watchProgrammeFlagsChanged(targets []core.WatchTarget, now time.Time) bool 
 	for _, target := range targets {
 		if p := target.Programme; p != nil {
 			catchUp, startOver := frontend.ArchiveFlags(p.ArchiveDays, p.Start, p.End, now)
-			if p.CatchUp != catchUp || p.StartOver != startOver || !catchUp && !p.End.After(now) {
+			if p.CatchUp != catchUp || p.StartOver != startOver || (target.Live || !catchUp) && !p.End.After(now) {
 				return true
 			}
 		}
@@ -812,10 +812,14 @@ func collectEventWatchQuery(ev core.LiveEvent, now time.Time) (livetv.WatchEvent
 	return eq, true
 }
 
-func watchCacheKey(ev core.LiveEvent, guideRev, favRev string, eventChanWindow bool) string {
+func watchCacheKey(ev core.LiveEvent, guideRev, favRev string, eventChanWindow bool, now time.Time) string {
 	h := sha256.New()
 	_, _ = fmt.Fprintf(h, "id=%s|rev=%s|fav=%s|ecw=%t|start=%s|state=%s|title=%s|cat=%s|lg=%s:%s",
 		ev.ID, guideRev, favRev, eventChanWindow, ev.Start, ev.Status.State, ev.Title, ev.Category, ev.League.Name, ev.League.Abbr)
+	if ev.Status.State == core.LiveEventStateIn {
+		// A negative result can turn into a match when the correct game starts.
+		_, _ = fmt.Fprintf(h, "|minute=%d", now.Unix()/60)
+	}
 	for _, c := range ev.Competitors {
 		_, _ = fmt.Fprintf(h, "|c=%s:%s:%s", c.Name, c.Short, c.Abbr)
 	}

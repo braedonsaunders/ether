@@ -239,6 +239,7 @@ export interface ViewerPermissions {
 }
 
 export interface Permissions {
+  tcp?: { destinations: string[]; caSetting?: string; insecureSetting?: string; playback?: boolean };
   network?: string[];
   catalog?: "none" | "read";
   viewers?: ViewerPermissions;
@@ -1021,7 +1022,12 @@ export interface MediaKindMeta {
     /** On-demand background slice expansion when a viewer opens a bucket or person. */
     expand?: KindBrowseExpand;
   };
-  sync: { mode: "pull" | "push"; refresh?: string; undo?: "snapshots" | "ids" };
+  sync: {
+    mode: "pull" | "push";
+    refresh?: string;
+    onOpen?: { job?: string };
+    undo?: "snapshots" | "ids";
+  };
   cache?: { maxBytes?: number; ttl?: string };
   match?: { thresholdDefault?: number };
   /** The catalogue provider implements lyrics() (POST /ether/v1/kinds/{kind}/lyrics). */
@@ -1563,7 +1569,9 @@ export interface KindMatchScore {
 /** Setting keys for an HTTPS range source. Ether reads them when opening the source. */
 export interface HTTPBasicAuth {
   addressSetting: string;
-  usernameSetting: string;
+  usernameSetting?: string;
+  usernameSecret?: string;
+  allowPrivateHttp?: boolean;
   passwordSecret: string;
 }
 
@@ -1580,13 +1588,15 @@ export interface PlayableAudioFacts {
 }
 
 export interface PlayableSource {
+  byteSourceRef?: string;
+  byteSourceName?: string;
   httpBasicAuth?: HTTPBasicAuth;
   /** Parallel range reads (1–6). Defaults to one, or two for authenticated shares. */
   connections?: number;
   path?: string;
   id: string;
   label?: string;
-  pattern: "range" | "download" | "direct" | "container" | "release" | "file";
+  pattern: "range" | "download" | "direct" | "container" | "release" | "file" | "plugin";
   mime: string;
   /**
    * Optional quality-tier marker for interchangeable sources. Sources sharing

@@ -324,7 +324,7 @@ func (s *Server) sectionKindList(w http.ResponseWriter, r *http.Request, sec Sec
 	}
 	query.Filter.LocalFileAdded = local && !query.Recursive && query.Sort == frontend.SortAdded
 
-	page, err := s.exp().LibraryItems(ctx, pr.User, plexDevice(pr), sec.IDString(), query)
+	page, err := s.exp().LibraryItems(frontend.WithPluginLibraryOpen(ctx), pr.User, plexDevice(pr), sec.IDString(), query)
 	if err != nil {
 		s.writeErr(w, r, err)
 		return

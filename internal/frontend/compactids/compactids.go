@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -151,8 +152,14 @@ func (a *Allocator) CompactBatch(ctx context.Context, surface, kind string, refs
 		for j, ref := range missing {
 			id := last - int64(len(missing)) + int64(j) + 1
 			result[ref] = int32(id)
+		}
+		if store.DialectOf(a.db) == store.Postgres {
+			// Match the catalogue publisher's C collation when locking refs.
+			sort.Strings(missing)
+		}
+		for j, ref := range missing {
 			vals[j] = "(?,?,?,?)"
-			args = append(args, surface, kind, ref, id)
+			args = append(args, surface, kind, ref, result[ref])
 		}
 		inserted, err := tx.ExecContext(ctx, `INSERT INTO frontend_compact_ids(surface,kind,ref,id) VALUES `+strings.Join(vals, ",")+` ON CONFLICT(surface,kind,ref) DO NOTHING`, args...)
 		if err != nil {

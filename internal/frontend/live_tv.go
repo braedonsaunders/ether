@@ -525,3 +525,35 @@ type LiveDVR interface {
 	UpdateLiveSubscription(context.Context, *Viewer, string, bool, LiveRecordingOptions) error
 	ReplanLiveSubscriptions(context.Context, *Viewer) error
 }
+
+// LiveChannelFavorites stores the signed-in viewer's guide stars.
+type LiveChannelFavorites interface {
+	SetChannelFavorite(context.Context, *Viewer, string, bool) error
+}
+
+// ChannelFavorites reads local guide stars and applies a snapshot from the mounted client service.
+type ChannelFavorites interface {
+	SyncChannelFavorites(context.Context, *Viewer, []string) error
+	ChannelFavorites(context.Context, *Viewer) (map[string]bool, error)
+}
+
+const (
+	LiveHomeFavourites = core.LiveHomeFavourites
+	LiveHomeForYou     = core.LiveHomeForYou
+	LiveHomeTrending   = core.LiveHomeTrending
+)
+
+// IsLiveHomeSource reports whether kind identifies a themed Live now row.
+func IsLiveHomeSource(kind string) bool { return core.IsLiveHomeSource(kind) }
+
+// LiveHomeShelves supplies ranked current airings to protocol-specific Home renderers.
+type LiveHomeShelves interface {
+	LiveHomeShelves(context.Context, *Viewer, time.Time, int, ...string) (map[string]LiveHomeShelf, error)
+	LiveHomeRevision(context.Context, *Viewer) string
+}
+
+type LiveHomeShelf struct {
+	Channels         []LiveTVChannel
+	Programmes       []LiveTVProgramme
+	TrendingFallback bool
+}

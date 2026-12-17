@@ -65,6 +65,7 @@ type Person struct {
 // [series]). Real hierarchy parents carry Key; synthetic facet-backed parents
 // (such as a 1-level book's series facet) carry FacetID (e.g. "facet:series:Dune").
 type TitleParent struct {
+	BackdropPath string    `json:"-"`
 	UpdatedAt    time.Time `json:"-"`
 	Key          RatingKey `json:"-"`
 	FacetID      string    `json:"facetId,omitempty"`

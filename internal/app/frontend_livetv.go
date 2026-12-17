@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/favorites"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
 	"github.com/braedonsaunders/ether/internal/livetv"
@@ -140,6 +141,14 @@ func (s surfaceLiveTV) channels(ctx context.Context, viewer *core.Viewer, ids []
 	if err != nil {
 		return nil, err
 	}
+	var favorites map[string]bool
+	switch s.surface {
+	case "jellyfin", "emby", "vela":
+		favorites, err = s.app.livetv.ChannelFavorites(ctx, viewer)
+		if err != nil {
+			return nil, err
+		}
+	}
 	var lastPlayed map[string]time.Time
 	if s.surface == "jellyfin" || s.surface == "emby" {
 		lastPlayed = s.app.livetv.ChannelLastPlayed(viewer)
@@ -149,6 +158,9 @@ func (s surfaceLiveTV) channels(ctx context.Context, viewer *core.Viewer, ids []
 		row, err := s.liveChannel(ctx, viewer, c)
 		if err != nil {
 			return nil, err
+		}
+		if favorites != nil && !row.PINRequired {
+			row.Favorite = favorites[row.ID]
 		}
 		row.LastPlayed = lastPlayed[row.ID]
 		out = append(out, row)
@@ -676,6 +688,13 @@ func (s surfaceLiveTV) ResolveChannelGUID(ctx context.Context, v *core.Viewer, g
 		if err != nil {
 			return frontend.LiveChannel{}, err
 		}
+		favorites, err := s.app.livetv.ChannelFavorites(ctx, viewer)
+		if err != nil {
+			return frontend.LiveChannel{}, err
+		}
+		if !row.PINRequired {
+			row.Favorite = favorites[c.ID]
+		}
 		found = &row
 	}
 	if found == nil {
@@ -781,6 +800,29 @@ func (s surfaceLiveTV) ServeResource(w http.ResponseWriter, r *http.Request, id,
 		h.ServeResource(w, r, id, resource, u)
 	}
 }
+func (s surfaceLiveTV) SetChannelFavorite(ctx context.Context, v *core.Viewer, id string, favorite bool) error {
+	viewer, err := s.viewer(ctx, v)
+	if err != nil {
+		return err
+	}
+	if s.app.favorites == nil {
+		return core.ErrNotAvailable
+	}
+	ctx = s.withApp(ctx)
+	allowed, err := s.app.livetv.ChannelPermitted(ctx, viewer, id)
+	if err != nil {
+		return err
+	}
+	if !allowed {
+		return core.ErrNotFound
+	}
+	_, err = s.app.favorites.Set(ctx, viewer, favorites.Subject{Kind: favorites.KindChannel, ID: id}, favorite)
+	if errors.Is(err, favorites.ErrForbidden) {
+		return core.ErrNotFound
+	}
+	return err
+}
+
 func (s surfaceLiveTV) AllowedChannels(ctx context.Context, u *frontend.User) ([]frontend.LiveTVChannel, error) {
 	h := s.host()
 	if h == nil {
@@ -1281,4 +1323,48 @@ func (s surfaceLiveTV) LibraryCatchUpSession(access frontend.SessionAccess, id s
 		return frontend.CatchUpInfo{}, false
 	}
 	return h.LibraryCatchUpSession(access, id)
+}
+
+func (s surfaceLiveTV) ChannelFavorites(ctx context.Context, v *frontend.Viewer) (map[string]bool, error) {
+	if !s.appsOffered() {
+		return nil, core.ErrNotAvailable
+	}
+	return s.app.livetv.ChannelFavorites(ctx, v)
+}
+
+func (s surfaceLiveTV) SyncChannelFavorites(ctx context.Context, v *frontend.Viewer, channels []string) error {
+	viewer, err := s.viewer(ctx, v)
+	if err != nil {
+		return err
+	}
+	if s.app.favorites == nil {
+		return core.ErrNotAvailable
+	}
+	return s.app.favorites.SyncPlexChannels(s.withApp(ctx), viewer, channels)
+}
+
+func (s surfaceLiveTV) LiveHomeShelves(ctx context.Context, v *frontend.Viewer, now time.Time, limit int, kinds ...string) (map[string]frontend.LiveHomeShelf, error) {
+	if !s.appsOffered() {
+		return nil, core.ErrNotAvailable
+	}
+	rows, err := s.app.livetv.HomeLiveRows(s.withApp(core.WithCatalogViewer(ctx, v)), v, now, now.Add(time.Second), limit, kinds...)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]frontend.LiveHomeShelf, len(rows))
+	for kind, row := range rows {
+		shelf := frontend.LiveHomeShelf{Programmes: livetv.ToFrontendProgrammes(row.Programmes), TrendingFallback: row.TrendingFallback}
+		for _, c := range row.Channels {
+			shelf.Channels = append(shelf.Channels, livetv.ToFrontendChannel(c))
+		}
+		out[kind] = shelf
+	}
+	return out, nil
+}
+
+func (s surfaceLiveTV) LiveHomeRevision(ctx context.Context, v *frontend.Viewer) string {
+	if !s.appsOffered() {
+		return ""
+	}
+	return s.app.livetv.LiveHomeRevision(s.withApp(ctx), v)
 }

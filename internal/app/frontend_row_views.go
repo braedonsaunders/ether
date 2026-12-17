@@ -79,7 +79,8 @@ func (a *App) velaHomeRowsRevision(ctx context.Context, viewer *core.User) strin
 func (a *App) homeRowsRevision(ctx context.Context, viewer *core.User, protocol core.Protocol) string {
 	rev := a.availabilityHomeRowsRevision(ctx, viewer)
 	if protocol == "vela" && a.livetv != nil && a.cfg.Read().LiveTV.AppsOffered() {
-		rev += "." + a.livetv.HomeOnNowRevision(core.WithLiveApp(ctx, "vela"), viewer)
+		liveCtx := core.WithLiveApp(ctx, "vela")
+		rev += "." + a.livetv.HomeOnNowRevision(liveCtx, viewer) + "." + a.livetv.LiveHomeRevision(liveCtx, viewer)
 	}
 	return rev
 }

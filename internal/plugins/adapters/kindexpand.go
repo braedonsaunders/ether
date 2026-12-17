@@ -293,6 +293,16 @@ func (c *KindCatalog) runFacetExpansion(ctx context.Context, run *plugins.Expand
 		func(bool) { firstPage() })
 }
 
+// Music previously stored square covers as backdrops. Give its artist and
+// album opens a fresh expansion record so existing libraries can fetch real
+// backgrounds on the first open after upgrading.
+func containerExpansionFacet(rec pluginitems.KindRecord, level string) string {
+	if rec.PluginID == "ether.music" && rec.KindKey == "music" && (level == "artist" || level == "album") {
+		return "__container_music_background__"
+	}
+	return containerExpandFacet
+}
+
 func containerExpandDedupKey(pluginID, kindKey string, itemRef core.ItemRef) string {
 	return pluginID + "\x00" + kindKey + "\x00" + containerExpandFacet + "\x00" + string(itemRef)
 }
@@ -548,7 +558,7 @@ func (c *KindCatalog) runContainerExpansion(ctx context.Context, run *plugins.Ex
 		return c.validateContainerExpandItems(ctx, rec, container, knownAncestors, items)
 	}
 	req := core.KindExpandRequest{ParentID: container.ID, Level: container.Level}
-	return c.runManagedExpansion(ctx, run, rec, libID, routePath, containerExpandFacet, container.ID, req, &container, prepare,
+	return c.runManagedExpansion(ctx, run, rec, libID, routePath, containerExpansionFacet(rec, container.Level), container.ID, req, &container, prepare,
 		func(more bool) {
 			if more {
 				firstPage()
@@ -563,7 +573,7 @@ func (c *KindCatalog) containerExpansionCurrent(ctx context.Context, rec plugini
 	parent core.KindItem, ttl, cooldown time.Duration, allowStored bool,
 ) bool {
 	now := c.items.Now()
-	exp, hasExp, err := c.items.GetFacetExpansion(ctx, rec.PluginID, rec.KindKey, containerExpandFacet, parent.ID)
+	exp, hasExp, err := c.items.GetFacetExpansion(ctx, rec.PluginID, rec.KindKey, containerExpansionFacet(rec, parent.Level), parent.ID)
 	if err != nil {
 		return false
 	}
@@ -694,7 +704,7 @@ func (c *KindCatalog) runContainerHydration(
 
 	// Each branch gets its first page before the viewer is unblocked.
 	// This fallback path requires inline pages from the plugin.
-	return c.runExpansionPages(bgCtx, rec, libID, containerExpandFacet, parentItem.ID, &parentItem, len(levels),
+	return c.runExpansionPages(bgCtx, rec, libID, containerExpansionFacet(rec, parentItem.Level), parentItem.ID, &parentItem, len(levels),
 		fetch, prepare, nil, nil, signalFirst)
 }
 

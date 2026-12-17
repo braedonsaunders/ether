@@ -20,7 +20,7 @@ const fileCols = `id, root_id, relpath, disk_relpath, dir, size, mtime, key_volu
 	probe, match_state, match_source, confidence, match_kind, title_key, tmdb, imdb, tvdb, anidb,
 	season, edition, version_group, extra_type, extra_of, missing_since, strikes, manual, unreadable, probe_failed, content_sample,
 	COALESCE(identity_mtime,mtime) AS identity_mtime, COALESCE(identity_volume,key_volume) AS identity_volume,
-	COALESCE(identity_index,key_index) AS identity_index`
+	COALESCE(identity_index,key_index) AS identity_index, arr_file_key, arr_revision`
 
 func scanFile(row interface{ Scan(...any) error }, extra ...any) (File, error) {
 	var f File
@@ -33,7 +33,8 @@ func scanFile(row interface{ Scan(...any) error }, extra ...any) (File, error) {
 	err := row.Scan(append([]any{&f.ID, &f.RootID, &f.RelPath, &f.DiskRelPath, &f.Dir, &f.Size, &mt, &kvs, &kis, &kind,
 		&probe, &f.MatchState, &f.MatchSource, &f.Confidence, &f.MatchKind, &titleKey, &f.TMDB,
 		&f.IMDB, &f.TVDB, &f.AniDB, &f.Season, &f.Edition, &f.VersionGroup, &f.ExtraType, &f.ExtraOf,
-		&missing, &f.Strikes, &manual, &unreadable, &probeFailed, &f.contentSample, &identityMT, &identityVolume, &identityIndex}, extra...)...)
+		&missing, &f.Strikes, &manual, &unreadable, &probeFailed, &f.contentSample, &identityMT, &identityVolume, &identityIndex,
+		&f.indexed.IndexKey, &f.indexed.IndexRevision}, extra...)...)
 	if err != nil {
 		return File{}, err
 	}
@@ -708,7 +709,7 @@ func movePartReferences(ctx context.Context, tx *sql.Tx, rootID int64, from, to 
 }
 
 // Reset the derived facts that describe a specific version of a file together.
-const resetFileVersion = `identity_mtime=NULL, identity_volume=NULL, identity_index=NULL, probe=NULL, probe_failed=0, personal_runtime=0, runtime_reviewed=0, video_resolution=0, `
+const resetFileVersion = `identity_mtime=NULL, identity_volume=NULL, identity_index=NULL, runtime_reviewed=0, `
 
 // Keep the initial release and poster revision when the recording is unchanged.
 const keepIdentityVersion = `identity_mtime=COALESCE(identity_mtime,mtime),
@@ -728,6 +729,9 @@ func unchangedRecording(ctx context.Context, f File, e Entry) bool {
 	if f.Kind != e.Kind || f.Size != e.Size {
 		return false
 	}
+	if f.indexed.IndexKey != "" && e.indexed.IndexKey != "" {
+		return f.indexed.IndexKey == e.indexed.IndexKey && (f.RelPath != e.RelPath || f.ModTime.Equal(e.ModTime))
+	}
 	if f.contentSample != "" && e.contentSample != "" {
 		return f.contentSample == e.contentSample
 	}
@@ -741,14 +745,24 @@ func (s *Service) updateScannedFileTx(ctx context.Context, tx *sql.Tx, f File, r
 	before.Key = scannedComparisonKey(f.Key, e)
 	after := scan.FileVersion{Size: e.Size, ModTime: e.ModTime, Key: scan.FileKey(e.Key)}
 	q := `UPDATE local_files SET `
+	var args []any
 	sameContent := unchangedRecording(ctx, f, e)
-	if before.Changed(after) && !sameContent {
+	reset := before.Changed(after) && !sameContent || f.indexed.IndexKey != "" && e.indexed.IndexKey != "" && f.indexed.IndexKey != e.indexed.IndexKey
+	previousProbe, probed := ParseProbe(f.Probe)
+	writeProbe := reset || !probed && e.arrProbe != "" ||
+		(previousProbe.Info.Estimated || previousProbe.FromArr) && (e.arrProbe != "" || e.indexed.IndexRevision == "") &&
+			(f.Probe != e.arrProbe || f.indexed.IndexRevision != e.indexed.IndexRevision)
+	if writeProbe {
+		q += `probe=?, probe_failed=0, personal_runtime=?, video_resolution=?, `
+		args = append(args, nullableProbe(e.arrProbe), int64(probeDuration(e.arrProbe)), probeResolution(e.arrProbe))
+	}
+	if reset {
 		q += resetFileVersion
 	} else {
 		if sameContent || f.Key != e.Key {
 			q += keepIdentityVersion
 		}
-		if f.RelPath != rel || !f.MissingSince.IsZero() {
+		if !writeProbe && (f.RelPath != rel || !f.MissingSince.IsZero()) {
 			// A move can make a formerly inaccessible file readable again.
 			q += `probe_failed=0, `
 		}
@@ -758,12 +772,14 @@ func (s *Service) updateScannedFileTx(ctx context.Context, tx *sql.Tx, f File, r
 			WHEN match_evidence LIKE 'retry:%' THEN 'retry:moved:' || substr(match_evidence,7) ELSE 'moved:' || match_evidence END, `
 	}
 	sample := e.contentSample
-	if sample == "" && !before.Changed(after) && f.Kind == e.Kind {
+	if sample == "" && e.indexed.IndexRevision == "" && !before.Changed(after) && f.Kind == e.Kind {
 		sample = f.contentSample
 	}
+	args = append(args, rel, diskRel, dirOf(rel), e.Size, timeNano(e.ModTime), int64(e.Key.Volume), int64(e.Key.Index), //nolint:gosec
+		int(e.Kind), sample, b2i(e.Unreadable), e.indexed.IndexKey, e.indexed.IndexRevision, s.now().Unix(), f.ID)
 	_, err := tx.ExecContext(ctx, q+`relpath=?, disk_relpath=?, dir=?, size=?, mtime=?,
-		key_volume=?, key_index=?, kind=?, content_sample=?, unreadable=?, strikes=0, missing_since=0, updated_at=? WHERE id=?`,
-		rel, diskRel, dirOf(rel), e.Size, timeNano(e.ModTime), int64(e.Key.Volume), int64(e.Key.Index), int(e.Kind), sample, b2i(e.Unreadable), s.now().Unix(), f.ID) //nolint:gosec
+		key_volume=?, key_index=?, kind=?, content_sample=?, unreadable=?, arr_file_key=?, arr_revision=?,
+		strikes=0, missing_since=0, updated_at=? WHERE id=?`, args...)
 	return err
 }
 
@@ -774,11 +790,19 @@ func (s *Service) insertFileTx(ctx context.Context, tx *sql.Tx, rootID int64, re
 	}
 	now := s.now().Unix()
 	_, err = tx.ExecContext(ctx, `INSERT INTO local_files(id, root_id, relpath, disk_relpath, dir, size, mtime,
-		key_volume, key_index, kind, content_sample, unreadable, created_at, updated_at)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(root_id, relpath) DO NOTHING`,
+		key_volume, key_index, kind, content_sample, unreadable, arr_file_key, arr_revision, probe, personal_runtime, video_resolution, created_at, updated_at)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(root_id, relpath) DO NOTHING`,
 		id, rootID, rel, diskRel, dirOf(rel), e.Size, timeNano(e.ModTime), int64(e.Key.Volume), int64(e.Key.Index), //nolint:gosec
-		int(e.Kind), e.contentSample, b2i(e.Unreadable), now, now)
+		int(e.Kind), e.contentSample, b2i(e.Unreadable), e.indexed.IndexKey, e.indexed.IndexRevision,
+		nullableProbe(e.arrProbe), int64(probeDuration(e.arrProbe)), probeResolution(e.arrProbe), now, now)
 	return err
+}
+
+func nullableProbe(raw string) any {
+	if raw == "" {
+		return nil
+	}
+	return raw
 }
 
 // titleKeyFor derives the catalogue rating key for a candidate, 0 when the

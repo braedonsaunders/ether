@@ -1552,7 +1552,11 @@ func (i *instance) recommendations(w http.ResponseWriter, r *http.Request, want 
 	// Recommendation ranking consumes the published gate. Feed reconciliation
 	// belongs to the availability worker, even on the first read for a viewer.
 	r = r.WithContext(frontend.WithPublishedAvailability(i.host.Experience.NoProviderWait(r.Context())))
-	rows, plugin, err := i.personalLibraryRows(r.Context(), v, device(r), viewID)
+	ctx := r.Context()
+	if scoped {
+		ctx = frontend.WithPluginLibraryOpen(ctx)
+	}
+	rows, plugin, err := i.personalLibraryRows(ctx, v, device(r), viewID)
 	if errors.Is(err, frontend.ErrNotFound) {
 		jsonReply(w, []any{})
 		return

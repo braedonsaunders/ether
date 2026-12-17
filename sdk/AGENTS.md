@@ -4,7 +4,8 @@
 
 A plugin is a manifest plus a request handler. **Kind** decides where the owner
 finds it; **capabilities** advertise behavior; **contributes** describes that
-behavior; **permissions** request access. A capability never grants permission.
+behavior; **permissions** request access. A capability never grants permission. Hosted plugins can request exact outbound
+TCP destinations through `permissions.tcp`.
 Hosted TypeScript/JavaScript runs in QuickJS inside wazero, not Node: no process,
 filesystem, npm resolution, or direct network. Export `handle(req)` returning
 `{status, headers?, body}`. Use the synchronous permission-checked `ether` global.
@@ -1104,7 +1105,7 @@ In TypeScript, throw `new PluginHttpError(429, "rate_limited", message, 300)`.
 In Python, raise `PluginHttpError(429, "rate_limited", message, retry_after_seconds=300)`.
 In Go, return `&etherplugin.RouteError{Status: 429, Code: "rate_limited", Message: message, RetryAfterSeconds: 300}`.
 
-For a password-based sign-in integration, declare the remote `sign_in`
+For a password-based sign-in integration, declare the `sign_in`
 capability and implement both verification and lookup. Return immutable account
 IDs and effective groups. Keep request credentials out of settings, storage,
 logs, errors and response bodies. See the sign-in provider protocol in

@@ -28,6 +28,9 @@ type etherCollections interface {
 type rawEtherRowsKey struct{}
 
 func editableEtherSource(kind string) bool {
+	if core.IsLiveHomeSource(kind) {
+		return false
+	}
 	switch kind {
 	case core.RowSourceSeasonal, SourceSurface, SourceCollection, SourceCollectionCards, KindPickedByEther, KindLive, KindPlaylists, KindLibraryPlaylists:
 		return false

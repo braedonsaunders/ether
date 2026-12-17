@@ -3,6 +3,7 @@ package resolver
 import (
 	"cmp"
 	"context"
+	"regexp"
 	"slices"
 	"sort"
 
@@ -36,21 +37,41 @@ func releaseVideoPenalty(rel core.Release, title *core.Title, caps core.ClientCa
 	return video
 }
 
-// velaHDRSourcePreference applies to Auto within the owner's quality and
+// deviceHDRSourcePreference applies to Auto within the owner's quality and
 // custom-format order. Prefer ranges that can survive playback on this device.
-func velaHDRSourcePreference(caps core.ClientCaps, p core.QualityProfile) bool {
-	return caps.Protocol == "vela" && !caps.Download && caps.BroadcastBitrateKbps == 0 &&
+func deviceHDRSourcePreference(caps core.ClientCaps, p core.QualityProfile) bool {
+	return !caps.NoDeviceFit && !caps.Download && caps.BroadcastBitrateKbps == 0 &&
 		(caps.DolbyVision && p.AllowDolbyVision || caps.HDR10 && p.AllowHDR)
 }
 
-func velaRangeFit(rel core.Release, title *core.Title, caps core.ClientCaps, probe core.MediaInfo, probed bool, profile core.QualityProfile) int {
+var (
+	dolbyVisionTag            = regexp.MustCompile(`(?i)(^|[^a-z0-9])(?:dv|dovi|dolby[ ._-]*vision)(?:$|[^a-z0-9])`)
+	hdrFallbackTag            = regexp.MustCompile(`(?i)(^|[^a-z0-9])(?:hdr10plus|hdr10|hdr|hybrid)(?:$|[^a-z0-9])`)
+	dolbyVisionProfileFiveTag = regexp.MustCompile(`(?i)(^|[^a-z0-9])(?:dv|dovi|dolby[ ._-]*vision)[ ._-]*(?:profile[ ._-]*|p[ ._-]*)?5(?:$|[^a-z0-9])`)
+)
+
+func hasHybridDolbyVision(name string, probe core.MediaInfo, probed bool) bool {
+	if probed {
+		return transcode.HasHDR10Base(probe.Video(), core.ClientCaps{HDR10: true})
+	}
+	return dolbyVisionTag.MatchString(name) && hdrFallbackTag.MatchString(name) &&
+		!dolbyVisionProfileFiveTag.MatchString(name)
+}
+
+func deviceRangeFit(rel core.Release, title *core.Title, caps core.ClientCaps, probe core.MediaInfo, probed bool, profile core.QualityProfile, hybrid bool) int {
 	caps.DolbyVision = caps.DolbyVision && profile.AllowDolbyVision
 	caps.HDR10 = caps.HDR10 && profile.AllowHDR
+	if !probed && hybrid {
+		rel.Info.DolbyVision, rel.Info.HDR10 = true, true
+	}
 	if !probed && !rel.Info.DolbyVision && !rel.Info.HDR10 {
 		return 0
 	}
 	if !probed {
 		probe = estimateVariantInfo(title, sizedForEpisode(rel), nil)
+		if v := probe.Video(); v != nil && v.DolbyVision && dolbyVisionProfileFiveTag.MatchString(rel.Name) {
+			v.DolbyVisionProfile, v.DolbyVisionCompatibilityID = 5, 0
+		}
 	}
 	v := probe.Video()
 	if v == nil {

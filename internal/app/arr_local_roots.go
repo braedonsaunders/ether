@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -756,6 +757,41 @@ func (a *App) arrPathMappings(ctx context.Context, row config.ArrIntegration) []
 			continue
 		}
 		out = append(out, m)
+	}
+	return out
+}
+
+func (a *App) localFolderManagers(ctx context.Context, roots []localmedia.Root) map[int64]string {
+	if a.cfg == nil || len(roots) == 0 {
+		return nil
+	}
+	var connections []config.ArrIntegration
+	for _, row := range a.cfg.Read().ArrIntegrations {
+		if !row.Disabled && row.Brand() != "" {
+			connections = append(connections, row)
+		}
+	}
+	names := make(map[int64][]string)
+	for _, row := range connections {
+		name := row.Brand()
+		if len(connections) > 1 && strings.TrimSpace(row.Name) != "" {
+			name = strings.TrimSpace(row.Name)
+		}
+		mappings := a.arrPathMappings(ctx, row)
+		for _, root := range roots {
+			for _, m := range mappings {
+				if _, ok := canonicalFolderRel(filepath.Clean(m.EtherRoot), filepath.Clean(root.Path)); ok {
+					if !slices.Contains(names[root.ID], name) {
+						names[root.ID] = append(names[root.ID], name)
+					}
+					break
+				}
+			}
+		}
+	}
+	out := make(map[int64]string, len(names))
+	for id, labels := range names {
+		out[id] = strings.Join(labels, ", ")
 	}
 	return out
 }

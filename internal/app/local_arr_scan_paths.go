@@ -5,6 +5,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 
 	"github.com/braedonsaunders/ether/internal/localmedia"
 	"github.com/braedonsaunders/ether/internal/localmedia/scan"
@@ -26,11 +27,14 @@ type localArrScanPaths struct {
 
 // mountAliases maps a translated Arr mount path back to file names in the
 // library. Build the index once, only if an Arr snapshot names a mount target.
-func (p *localArrScanPaths) mountAliases(ctx context.Context, name string, preview []localmedia.Entry) []string {
+func (p *localArrScanPaths) mountAliases(ctx context.Context, name string, entries []localmedia.Entry, managedLookup bool) []string {
 	if p.byTarget == nil {
 		p.byTarget = make(map[string][]string)
-		if preview != nil {
-			for _, entry := range preview {
+		if entries != nil {
+			for _, entry := range entries {
+				if ctx.Err() != nil {
+					return nil
+				}
 				rel := entry.DiskRelPath
 				if rel == "" {
 					rel = entry.RelPath
@@ -44,8 +48,20 @@ func (p *localArrScanPaths) mountAliases(ctx context.Context, name string, previ
 					p.indexLink(rel)
 				}
 			}
-		} else {
+		} else if !managedLookup {
 			p.indexRootLinks(ctx)
+		}
+		if managedLookup && ctx.Err() == nil {
+			// New links directly in the root may have no recorded file row yet.
+			children, _ := os.ReadDir(p.root)
+			for _, child := range children {
+				if ctx.Err() != nil {
+					return nil
+				}
+				if scan.IsLink(child.Type()) {
+					p.indexLink(child.Name())
+				}
+			}
 		}
 	}
 	if len(p.byTarget) == 0 || ctx.Err() != nil {
@@ -80,7 +96,7 @@ func (p *localArrScanPaths) indexLink(rel string) {
 	if err != nil {
 		return
 	}
-	if rel, err := localmedia.NormalizeRelPath(rel); err == nil {
+	if rel, err := localmedia.NormalizeRelPath(rel); err == nil && !slices.Contains(p.byTarget[target], rel) {
 		p.byTarget[target] = append(p.byTarget[target], rel)
 	}
 }
@@ -122,11 +138,16 @@ func (p *localArrScanPaths) relative(path string) (string, bool) {
 			if scan.IsLink(info.Mode()) {
 				target, err := p.links.Resolve(path)
 				if err != nil {
+					if os.IsNotExist(err) {
+						// Keep the mapped name so the scanner can report the
+						// missing target without ever opening it.
+						return canonicalFolderRel(p.root, canonical)
+					}
 					return "", false
 				}
 				st, err := os.Stat(target)
 				if err != nil {
-					return "", false
+					return canonicalFolderRel(p.root, canonical)
 				}
 				if st.IsDir() {
 					return canonicalFolderRel(p.root, target)

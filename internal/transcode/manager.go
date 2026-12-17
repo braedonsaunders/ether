@@ -1229,7 +1229,12 @@ func (m *Manager) startHLS(ctx context.Context, req core.HLSRequest, life *encod
 			return nil, err
 		}
 	}
-	if err := m.claimEncoderID(ctx, id, life); err != nil {
+	previous, replacing := req.PreviousHLS.(*Session)
+	if replacing {
+		if previous.m != m || previous.id != id || !req.LazyStart || proto != core.ProtocolHLS || len(warmAt) > 0 {
+			return nil, errors.New("transcode: invalid staged HLS seek")
+		}
+	} else if err := m.claimEncoderID(ctx, id, life); err != nil {
 		return nil, err
 	}
 	// Playback already reads SeekHead/Cues through its metadata range reader.
@@ -2291,10 +2296,19 @@ func (m *Manager) startHLS(ctx context.Context, req core.HLSRequest, life *encod
 
 	life.mu.Lock()
 	m.mu.Lock()
-	if m.closed || ctx.Err() != nil || life.sealed || m.encoderIDs[id] != life {
+	expected := life
+	if replacing {
+		expected = previous.encoder
+	}
+	if m.closed || ctx.Err() != nil || life.sealed || m.encoderIDs[id] != expected ||
+		replacing && m.sessions[id] != previous {
 		m.mu.Unlock()
 		life.mu.Unlock()
 		return nil, errors.New("transcode: manager closed or start canceled")
+	}
+	if replacing {
+		life.id = id
+		m.encoderIDs[id] = life
 	}
 	if prev := m.sessions[id]; prev != nil && prev.countedAsTranscode {
 		m.activeTranscodes.Add(-1)

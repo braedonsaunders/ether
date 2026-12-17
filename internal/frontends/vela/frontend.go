@@ -903,7 +903,8 @@ func (i *instance) serve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if r.Pattern == "POST /vela/v0/sessions/{id}/warm" ||
+	if r.Pattern == "POST /vela/v0/sessions/{id}/observations" ||
+		r.Pattern == "POST /vela/v0/sessions/{id}/warm" ||
 		r.Pattern == "POST /vela/v0/titles/{id}/download" || r.Pattern == "POST /vela/v0/titles/{id}/download/prepare" ||
 		r.Pattern == "POST /vela/v0/downloads/{job}/grant" ||
 		(r.Method == "POST" && (r.URL.Path == "/vela/v0/live/guide/window" || r.URL.Path == "/vela/v0/search")) {
@@ -913,6 +914,7 @@ func (i *instance) serve(w http.ResponseWriter, r *http.Request) {
 		// keystroke queue for the database writer behind background writes.
 		// A download POST deduplicates quota usage, but issues a fresh ticket.
 		// A warm hint is transient and the encoder applies its own cooldown.
+		// A playback observation is deduplicated by generation and sequence.
 		var trailing any
 		if dec.Decode(&trailing) != io.EOF {
 			problem(w, 400, "request", "invalid_json")
@@ -1310,6 +1312,7 @@ func (i *instance) routes() {
 	i.route("POST", "/sessions/{id}/observations", i.observe)
 	i.route("POST", "/sessions/{id}/warm", i.warmRung)
 	i.route("GET", "/live/channels", i.channels)
+	i.route("PUT", "/live/channels/{id}/favorite", i.setLiveChannelFavorite)
 	i.route("GET", "/live/guide", i.guide)
 	i.route("POST", "/live/guide/window", i.guideWindow)
 	i.route("GET", "/live/stream", i.liveEventsStream)

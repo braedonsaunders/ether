@@ -223,7 +223,7 @@ func ProjectWithText(item core.KindItem, decl plugins.MediaKindMeta, present cor
 	// Artwork roles.
 	if len(item.Art) > 0 {
 		var thumb string
-		for _, a := range item.Art {
+		for _, a := range PresentationArt(item) {
 			u := strings.TrimSpace(a.URL)
 			if u == "" {
 				continue
@@ -1198,4 +1198,29 @@ func kindItemUpdateTime(unix int64) time.Time {
 		return time.Time{}
 	}
 	return time.Unix(unix, 0).UTC()
+}
+
+// PresentationArt drops the square backdrops that older Music releases
+// stored alongside their covers. Leave artwork from other kinds untouched.
+func PresentationArt(item core.KindItem) []core.KindArtRef {
+	if item.Ref.Plugin() != "ether.music" || item.Level == "concert" {
+		return item.Art
+	}
+	var art []core.KindArtRef
+	for i, image := range item.Art {
+		if strings.EqualFold(strings.TrimSpace(image.Role), "backdrop") && image.Width > 0 && image.Width <= image.Height {
+			if art == nil {
+				art = make([]core.KindArtRef, 0, len(item.Art)-1)
+				art = append(art, item.Art[:i]...)
+			}
+			continue
+		}
+		if art != nil {
+			art = append(art, image)
+		}
+	}
+	if art != nil {
+		return art
+	}
+	return item.Art
 }

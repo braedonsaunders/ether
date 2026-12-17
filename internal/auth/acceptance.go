@@ -42,7 +42,11 @@ type Acceptance struct {
 	id          uint64
 	incarnation uint64
 	viewer      int64
+	plex        bool
 }
+
+// PlexCredential reports whether the accepted credential came from Plex.
+func (a Acceptance) PlexCredential() bool { return a.plex }
 
 // ViewerID is the viewer named by the acceptance. ReceiptCurrent still
 // rechecks that identity against the live credential.
@@ -152,7 +156,7 @@ func (s *Service) mintLocked(hash string, origin uint8, viewer int64, seq uint64
 	id := s.receiptSeq
 	s.receipts[id] = receipt{origin: origin, hash: hash, viewer: viewer, seq: seq, deadline: deadline}
 	s.idsByHash[hash] = append(s.idsByHash[hash], id)
-	return Acceptance{id: id, incarnation: s.incarnation, viewer: viewer}
+	return Acceptance{id: id, incarnation: s.incarnation, viewer: viewer, plex: origin == originDurable || origin == originPositive || origin == originFresh}
 }
 
 // Callers hold s.mu.
@@ -160,7 +164,7 @@ func (s *Service) findLocked(hash string, origin uint8, viewer int64, seq uint64
 	for _, id := range s.idsByHash[hash] {
 		rec := s.receipts[id]
 		if rec.origin == origin && rec.viewer == viewer && rec.seq == seq && rec.deadline.Equal(deadline) {
-			return Acceptance{id: id, incarnation: s.incarnation, viewer: viewer}, true
+			return Acceptance{id: id, incarnation: s.incarnation, viewer: viewer, plex: origin == originDurable || origin == originPositive || origin == originFresh}, true
 		}
 	}
 	return Acceptance{}, false
@@ -172,7 +176,7 @@ func (s *Service) findEntryReceipt(hash string, seq uint64, deadline time.Time) 
 	for _, id := range s.idsByHash[hash] {
 		rec := s.receipts[id]
 		if rec.seq == seq && rec.deadline.Equal(deadline) && (rec.origin == originPositive || rec.origin == originFresh) {
-			return Acceptance{id: id, incarnation: s.incarnation, viewer: rec.viewer}, true
+			return Acceptance{id: id, incarnation: s.incarnation, viewer: rec.viewer, plex: rec.origin == originDurable || rec.origin == originPositive || rec.origin == originFresh}, true
 		}
 	}
 	return Acceptance{}, false

@@ -317,7 +317,7 @@ func (c *KindCatalog) syncPlugin(ctx context.Context, r plugins.Record) {
 			}
 			continue
 		}
-		if active && k.Sync.Mode == plugins.KindSyncPull {
+		if active && k.Sync.Mode == plugins.KindSyncPull && (k.Sync.OnOpen == nil || strings.TrimSpace(k.Sync.Refresh) != "") {
 			interval := parseKindDuration(k.Sync.Refresh, defaultKindRefresh)
 			c.items.StartKindSync(c.syncCtx, r.ID, k.Key, interval)
 		}
@@ -722,7 +722,7 @@ func (c *KindCatalog) buildPluginItemView(rec pluginitems.KindRecord, lib core.L
 	view := experience.PluginItemView{
 		Library:      lib,
 		Title:        title,
-		Images:       projectImages(it.Art, title.LandscapeCard),
+		Images:       projectImages(pluginitems.PresentationArt(it), title.LandscapeCard),
 		Chapters:     extractItemDetailChapters(it, parts),
 		Unavailable:  it.Unavailable,
 		Playable:     it.Unavailable == nil && it.Playable && levelIsPlayable(rec.Decl, it.Level),
@@ -880,6 +880,17 @@ func (c *KindCatalog) BrowseBatch(ctx context.Context, lib core.Library, queries
 		}
 	}
 	return out, nil
+}
+
+// QueueLibraryOpen runs only after Experience authorizes an owner library visit.
+func (c *KindCatalog) QueueLibraryOpen(ctx context.Context, lib core.Library) {
+	if c == nil || c.items == nil || c.mgr == nil || lib.Source != core.LibraryPlugin {
+		return
+	}
+	c.items.QueueLibraryOpen(ctx, lib.ID, func(ctx context.Context, pluginID, job string) bool {
+		return c.IsPluginLibraryActive(ctx, lib) &&
+			(job == "" || c.mgr.PrepareOpenedKind(ctx, pluginID, job))
+	})
 }
 
 // Browse implements experience.PluginLibraries. It reads strictly from the
@@ -1154,7 +1165,7 @@ func (c *KindCatalog) Item(ctx context.Context, key core.RatingKey) (experience.
 	return experience.PluginItemView{
 		Library:      lib,
 		Title:        titles[0],
-		Images:       projectImages(item.Art, titles[0].LandscapeCard),
+		Images:       projectImages(pluginitems.PresentationArt(item), titles[0].LandscapeCard),
 		Chapters:     extractItemDetailChapters(item, parts),
 		Unavailable:  item.Unavailable,
 		Playable:     item.Unavailable == nil && item.Playable && levelIsPlayable(rec.Decl, item.Level),
@@ -1180,7 +1191,7 @@ func (c *KindCatalog) projectPartView(ctx context.Context, part pluginitems.Stor
 	return experience.PluginItemView{
 		Library:      lib,
 		Title:        projectPartTitle(rec, lib, parentTitles[0], part),
-		Images:       projectImages(parentItem.Art, parentTitles[0].LandscapeCard),
+		Images:       projectImages(pluginitems.PresentationArt(parentItem), parentTitles[0].LandscapeCard),
 		Unavailable:  parentItem.Unavailable,
 		Playable:     parentItem.Unavailable == nil && parentItem.Playable && levelIsPlayable(rec.Decl, parentItem.Level),
 		SkipContinue: shouldSkipItemContinue(rec.Decl, lib.Present, parentItem.Level),
@@ -1264,7 +1275,7 @@ func (c *KindCatalog) syntheticPartItemView(ctx context.Context, parentKey core.
 	return experience.PluginItemView{
 		Library:      lib,
 		Title:        partTitle,
-		Images:       projectImages(item.Art, partTitle.LandscapeCard),
+		Images:       projectImages(pluginitems.PresentationArt(item), partTitle.LandscapeCard),
 		Playable:     item.Unavailable == nil && item.Playable && levelIsPlayable(rec.Decl, item.Level),
 		SkipContinue: shouldSkipItemContinue(rec.Decl, lib.Present, item.Level),
 		Unavailable:  item.Unavailable,
@@ -2855,7 +2866,7 @@ func (c *KindCatalog) projectItems(ctx context.Context, rec pluginitems.KindReco
 			parents = append(parents, core.TitleParent{
 				Key: entry.title.Key, Title: entry.title.Title, Role: role,
 				Index: entry.title.ItemIndex, IndexDisplay: entry.title.IndexDisplay,
-				UpdatedAt: entry.title.UpdatedAt,
+				UpdatedAt: entry.title.UpdatedAt, BackdropPath: entry.title.BackdropPath,
 			})
 			curID = entry.parentID
 		}

@@ -20,11 +20,13 @@ import (
 // StreamSource is one independently replaceable input to a channel. EPG,
 // numbering, favourites and viewer policy belong to Channel, never to an input.
 type StreamSource struct {
-	ID       string `json:"id"`
-	Name     string `json:"name"`
-	URL      string `json:"url"`
-	Enabled  bool   `json:"enabled"`
-	Priority int    `json:"priority"` // smaller first; equal priorities retain list order
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	URL         string `json:"url"`
+	Enabled     bool   `json:"enabled"`
+	Priority    int    `json:"priority"` // smaller first; equal priorities retain list order
+	ArchiveDays int    `json:"archiveDays,omitempty"`
+	archive     *streamArchive
 	// AuthSourceID names the source whose provider credentials this input
 	// uses; empty means the channel's own source.
 	AuthSourceID string `json:"authSourceId,omitempty"`
@@ -186,6 +188,7 @@ func mergeImportedStreams(imported, previous Channel) []StreamSource {
 		importedID := out[i].ID
 		if playlist {
 			out[i].URL = imported.StreamURL
+			out[i].setArchive(nil)
 			// The parsed input's provisional ID can change with its headers.
 			importedID = importedPlaylistID
 		}
@@ -197,6 +200,7 @@ func mergeImportedStreams(imported, previous Channel) []StreamSource {
 				out[i].AuthSourceID = src.AuthSourceID
 			}
 			if playlist {
+				out[i].setArchive(src.archive)
 				if imported.PlaylistIdentity != nil {
 					out[i].Headers = refreshPlaylistHeaders(out[i], src.Headers)
 				} else {

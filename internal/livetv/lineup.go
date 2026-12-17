@@ -170,7 +170,7 @@ func (s *Service) channelSummaries(ctx context.Context) ([]ChannelSummary, error
 			c.styleID = stream.Look.LookID
 			c.reelID = stream.Look.ReelID
 		}
-		c.ArchiveDays = (Channel{Archive: stream.Archive}).ArchiveDays()
+		c.ArchiveDays = (Channel{ID: c.ID, StreamSources: stream.StreamSources, Archive: stream.Archive}).ArchiveDays()
 		c.sweepKey = sweepSignature(Channel{StreamURL: stream.StreamURL, StreamSources: stream.StreamSources})
 		c.numberKey = parseNumberKey(c.Number)
 		out = append(out, c)

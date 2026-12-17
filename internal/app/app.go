@@ -1314,7 +1314,11 @@ func (a *App) Run(ctx context.Context) error {
 		background.start(func() { a.cluster.RunAsLeader(ctx, "plex watch imports", a.plexWatch.RunImports) })
 	}
 	if a.mediaServers != nil {
-		background.start(func() { a.mediaServers.Poll(ctx) })
+		var refreshPlex func(context.Context)
+		if a.plexServers != nil {
+			refreshPlex = a.plexServers.RefreshHeldReachability
+		}
+		background.start(func() { a.mediaServers.Poll(ctx, refreshPlex) })
 		background.start(func() { a.cluster.RunAsLeader(ctx, "media server sync", a.mediaServers.Run) })
 		background.start(func() {
 			a.cluster.RunAsLeader(ctx, "media server index", func(ctx context.Context) { a.mediaServers.RunIndex(ctx, a.plexStepAsideHeld) })

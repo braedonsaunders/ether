@@ -622,6 +622,11 @@
                     "maxItems": 24,
                     "type": "array"
                   },
+                  "jobRefreshHours": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 168
+                  },
                   "testRoute": {
                     "type": "string"
                   }
@@ -1803,6 +1808,16 @@
                       "refresh": {
                         "type": "string"
                       },
+                      "onOpen": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                          "job": {
+                            "type": "string",
+                            "pattern": "^[a-z][a-z0-9-]{0,63}$"
+                          }
+                        }
+                      },
                       "undo": {
                         "enum": [
                           "snapshots",
@@ -2426,6 +2441,23 @@
                 "none",
                 "probe"
               ]
+            },
+            "tcp": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["destinations"],
+              "properties": {
+                "destinations": {
+                  "type": "array",
+                  "minItems": 1,
+                  "maxItems": 32,
+                  "items": { "type": "string" },
+                  "description": "Exact host:port destinations, or operator for addresses entered by the owner."
+                },
+                "caSetting": { "type": "string" },
+                "insecureSetting": { "type": "string" },
+                "playback": { "type": "boolean" }
+              }
             },
             "network": {
               "items": {

@@ -192,6 +192,9 @@ func (s *Service) openSource(ctx context.Context, fileID int64, guid, releaseID 
 	if err != nil {
 		return nil, err
 	}
+	if deferArrOpen(ctx, f) {
+		return nil, core.ErrForegroundOnly
+	}
 	stack, err := s.stackManifest(ctx, fileID)
 	if err != nil {
 		return nil, core.ErrNotAvailable

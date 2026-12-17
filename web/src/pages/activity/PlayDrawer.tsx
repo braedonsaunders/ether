@@ -191,6 +191,12 @@ function timelineMessage(entry: TimelineEntry) {
 }
 
 function timelineDetail(entry: TimelineEntry) {
+  if (
+    entry.kind === "source_selection" &&
+    entry.detail === "Prefers Dolby Vision with HDR10 fallback"
+  ) {
+    return t("Prefers Dolby Vision with HDR10 fallback");
+  }
   if (entry.kind === "hls_copy_step_down") {
     const [, goodput, pull, media] = (entry.detail ?? "").split("|").map(Number);
     const delivered = goodput && media && goodput < media ? goodput : pull;

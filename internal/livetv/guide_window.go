@@ -103,16 +103,17 @@ func authEntryFromSource(src Source, now time.Time) authEntry {
 		return authEntry{at: now, disabled: true}
 	}
 	e := authEntry{
-		playbackMode:  src.PlaybackMode,
-		name:          src.Name,
-		playlistHost:  providerHost(src.PlaylistURL),
-		origin:        sourceOrigin(src),
-		guideOrigin:   urlOrigin(src.GuideURL),
-		auth:          src.Auth,
-		at:            now,
-		perHour:       max(src.TunesPerHour, 0),
-		unratedRating: src.UnratedRating,
-		adultGroups:   map[string]bool{},
+		playbackMode:    src.PlaybackMode,
+		name:            src.Name,
+		playlistHost:    providerHost(src.PlaylistURL),
+		origin:          sourceOrigin(src),
+		guideOrigin:     urlOrigin(src.GuideURL),
+		auth:            src.Auth,
+		at:              now,
+		archiveTimezone: src.ArchiveTimezone,
+		perHour:         max(src.TunesPerHour, 0),
+		unratedRating:   src.UnratedRating,
+		adultGroups:     map[string]bool{},
 	}
 	for _, g := range src.Groups {
 		if g.Adult {

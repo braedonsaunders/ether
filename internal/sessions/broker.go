@@ -231,6 +231,7 @@ type brokerSession struct {
 	clientID              string
 	playbackID            string
 	startupSuccessAt      time.Time
+	startOver             bool
 	confirmedPlayback     bool // accepted playing timeline for this binding
 	playbackInfoAt        time.Time
 	caps                  core.ClientCaps
@@ -239,6 +240,7 @@ type brokerSession struct {
 	allowTranscoding      *bool
 	format                frontend.StreamFormat
 	streamReplacing       chan struct{}
+	streamOutgoing        *hlsSeekHandover
 	httpExt               string
 	streamPosition        time.Duration
 	adaptiveHLS           bool
@@ -1834,7 +1836,7 @@ func (b *Broker) Open(ctx context.Context, req frontend.OpenRequest) (openedSess
 	if deliverySession == "" {
 		deliverySession = id
 	}
-	s := &brokerSession{versionAdmission: p.versionAdmission, autoSubtitleIdentity: new(int), manualSubtitle: p.request.Intent.SubtitleSet || (p.request.Intent.Hints != nil && p.request.Intent.Hints.ManualSubtitle), public: copySession(session), grant: grant, playID: ps.ID, clientID: p.request.Caps.ClientID, playbackID: playbackID, caps: p.request.Caps, opts: p.request.Intent.Options, decision: p.decision, allowTranscoding: p.request.Intent.AllowTranscoding, versionHandle: p.versionHandle, detailSource: normalizeVersionHandle(p.request.DetailSource), exactRelease: p.exactRelease, autoRelease: p.autoRelease, sourcePinned: p.pinned, sourceETag: p.etag, clientCap: p.clientCap, deliverySession: deliverySession}
+	s := &brokerSession{versionAdmission: p.versionAdmission, startOver: p.request.Intent.StartOver, autoSubtitleIdentity: new(int), manualSubtitle: p.request.Intent.SubtitleSet || (p.request.Intent.Hints != nil && p.request.Intent.Hints.ManualSubtitle), public: copySession(session), grant: grant, playID: ps.ID, clientID: p.request.Caps.ClientID, playbackID: playbackID, caps: p.request.Caps, opts: p.request.Intent.Options, decision: p.decision, allowTranscoding: p.request.Intent.AllowTranscoding, versionHandle: p.versionHandle, detailSource: normalizeVersionHandle(p.request.DetailSource), exactRelease: p.exactRelease, autoRelease: p.autoRelease, sourcePinned: p.pinned, sourceETag: p.etag, clientCap: p.clientCap, deliverySession: deliverySession}
 	s.discAuthored = p.discAuthored
 	if p.request.Intent.PlaybackInfoPlay {
 		s.playbackInfoAt = session.StartedAt
@@ -2417,7 +2419,7 @@ func (b *Broker) Report(ctx context.Context, a frontend.SessionAccess, id string
 	if b.policy(s.public.Protocol).ExternalAdmission && s.playbackID != "" {
 		originSession = s.playbackID
 	}
-	ctx = state.WithOrigin(ctx, state.Origin{Surface: s.public.Protocol, SessionID: originSession, ClientID: s.public.Device.ID, AudioSource: audioSource})
+	ctx = state.WithOrigin(ctx, state.Origin{Surface: s.public.Protocol, SessionID: originSession, StartOver: s.startOver, ClientID: s.public.Device.ID, AudioSource: audioSource})
 	if s.discAuthored {
 		ctx = core.WithDiscNavigation(ctx)
 	}

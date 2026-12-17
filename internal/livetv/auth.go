@@ -676,21 +676,22 @@ type authCache struct {
 }
 
 type authEntry struct {
-	playbackMode  PlaybackMode
-	name          string
-	playlistHost  string
-	origin        string
-	guideOrigin   string
-	unratedRating string
-	adultGroups   map[string]bool
-	pool          *Source
-	account       *ProviderAccount
-	auth          *SourceAuth
-	limit         int           // connection limit; 0 is none
-	slotWait      time.Duration // maximum viewer admission wait for a connection
-	gap           time.Duration // least time between new provider streams
-	perHour       int           // new provider streams per hour; 0 is no cap
-	at            time.Time
+	archiveTimezone string
+	playbackMode    PlaybackMode
+	name            string
+	playlistHost    string
+	origin          string
+	guideOrigin     string
+	unratedRating   string
+	adultGroups     map[string]bool
+	pool            *Source
+	account         *ProviderAccount
+	auth            *SourceAuth
+	limit           int           // connection limit; 0 is none
+	slotWait        time.Duration // maximum viewer admission wait for a connection
+	gap             time.Duration // least time between new provider streams
+	perHour         int           // new provider streams per hour; 0 is no cap
+	at              time.Time
 	// disabled caches a paused source, so channel listings and policy checks
 	// need no database read per channel. forgetSourceAuth clears it.
 	disabled bool

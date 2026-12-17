@@ -971,10 +971,6 @@ func (s *Service) MatchGuides(ctx context.Context, req GuideMatchRequest) (Guide
 	}
 	skippedIDs := map[string]bool{}
 	for _, c := range changed {
-		b, err := json.Marshal(c)
-		if err != nil {
-			return res, err
-		}
 		// Only the mapping changes; active tunes keep playing.
 		if req.AI == "apply" {
 			var raw []byte
@@ -987,6 +983,14 @@ func (s *Service) MatchGuides(ctx context.Context, req GuideMatchRequest) (Guide
 			}
 			if orig, ok := origByID[c.ID]; ok && aiHash(current) != aiHash(orig) {
 				return res, fmt.Errorf("channel changed; review again")
+			}
+			current.GuideID, current.GuideSourceID = c.GuideID, c.GuideSourceID
+			if current.Logo == "" {
+				current.Logo = c.Logo
+			}
+			b, err := marshalStoredChannel(current)
+			if err != nil {
+				return res, err
 			}
 			updated, e := tx.ExecContext(ctx, `UPDATE livetv_channels SET data=? WHERE id=? AND CAST(data AS TEXT)=?`, string(b), c.ID, string(raw))
 			if e != nil {
@@ -1022,7 +1026,7 @@ func (s *Service) MatchGuides(ctx context.Context, req GuideMatchRequest) (Guide
 		if c.Logo != "" && current.Logo == "" {
 			current.Logo = c.Logo
 		}
-		b, err = json.Marshal(current)
+		b, err := marshalStoredChannel(current)
 		if err != nil {
 			return res, err
 		}

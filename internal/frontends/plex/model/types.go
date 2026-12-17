@@ -248,6 +248,7 @@ type Metadata struct {
 	Banner                string   `plex:"banner,omitempty"`
 	Composite             string   `plex:"composite,omitempty"`
 	Icon                  string   `plex:"icon,omitempty"`
+	ParentArt             string   `plex:"parentArt,omitempty"`
 	ParentThumb           string   `plex:"parentThumb,omitempty"`
 	GrandparentThumb      string   `plex:"grandparentThumb,omitempty"`
 	GrandparentArt        string   `plex:"grandparentArt,omitempty"`

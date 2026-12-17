@@ -105,14 +105,7 @@ func (a *App) readRegisteredPoster(ctx context.Context, id string, t *core.Title
 
 func (a *App) readRegisteredPosterImage(ctx context.Context, id, path string, width int) ([]byte, string, error) {
 	if pluginID, ok := strings.CutPrefix(id, adapters.PluginMetadataSourcePrefix); ok && !artwork.ValidPath(path) {
-		if a.pluginsRT == nil || a.pluginsRT.mgr == nil {
-			return nil, "", core.ErrNotAvailable
-		}
-		scope, authorize, err := a.pluginsRT.mgr.ArtworkNetworkPolicy(ctx, pluginID, path)
-		if err != nil {
-			return nil, "", err
-		}
-		return a.images.GetPluginArtworkURL(ctx, path, scope, authorize)
+		return a.readPluginArtworkForPlugin(ctx, pluginID, path)
 	}
 	return a.images.GetCatalogPoster(ctx, nil, path, "", width)
 }

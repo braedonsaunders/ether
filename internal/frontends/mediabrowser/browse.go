@@ -1797,6 +1797,10 @@ func (i *instance) items(w http.ResponseWriter, r *http.Request) {
 			random = false
 		}
 		random = random && q.Offset == 0
+		ctx := r.Context()
+		if !countOnly {
+			ctx = frontend.WithPluginLibraryOpen(ctx)
+		}
 		if random {
 			// Plugin libraries use a bounded random window. The reply
 			// still reports the offset the app requested.
@@ -1805,7 +1809,7 @@ func (i *instance) items(w http.ResponseWriter, r *http.Request) {
 			if probe.NoTotal && watchEpisodes {
 				probe.Limit = maxRandomBrowseWindow
 			}
-			if first, e := i.host.Experience.LibraryItems(r.Context(), v, device(r), ids.Decimal(id), probe); e == nil {
+			if first, e := i.host.Experience.LibraryItems(ctx, v, device(r), ids.Decimal(id), probe); e == nil {
 				pool := min(first.Total, maxRandomBrowseWindow)
 				if probe.NoTotal && watchEpisodes {
 					pool = len(first.Items)
@@ -1816,7 +1820,7 @@ func (i *instance) items(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
-		page, err = i.host.Experience.LibraryItems(r.Context(), v, device(r), ids.Decimal(id), pq)
+		page, err = i.host.Experience.LibraryItems(ctx, v, device(r), ids.Decimal(id), pq)
 		if random && err == nil && len(page.Items) > 1 {
 			shuffled := append([]frontend.Title(nil), page.Items...)
 			rand.Shuffle(len(shuffled), func(a, b int) { shuffled[a], shuffled[b] = shuffled[b], shuffled[a] })

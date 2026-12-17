@@ -464,10 +464,15 @@ func (s *Server) metadataInto(ctx context.Context, pr *Request, t *frontend.Titl
 			for _, parent := range t.MediaParents {
 				if parent.Role == frontend.MediaRoleArtist && parent.Key == showKey {
 					m.ParentThumb = s.musicParentThumb(m.ParentKey, parent)
+					m.ParentArt = s.musicParentArt(parent)
 					break
 				}
 			}
-			if m.Art == "" {
+			if m.Type == plexBaseAlbum {
+				if m.Art == "" {
+					m.Art = m.ParentArt
+				}
+			} else if m.Art == "" {
 				m.Art = "/library/metadata/" + showKey.String() + "/art/" + imageStamp(t)
 			}
 			if m.Thumb == "" {
@@ -531,6 +536,7 @@ func (s *Server) metadataInto(ctx context.Context, pr *Request, t *frontend.Titl
 			m.ParentThumb = "/library/metadata/" + season.String() + "/thumb/" + imageStamp(t)
 			if isTrack {
 				m.ParentThumb = s.musicParentThumb(m.ParentKey, track.Album)
+				m.ParentArt = s.musicParentArt(track.Album)
 			}
 			if m.Thumb == "" && (isTrack && track.CoverOwner == track.Album.Key || !isTrack && t.Key.IsPluginKey()) {
 				m.Thumb = m.ParentThumb
@@ -566,9 +572,26 @@ func (s *Server) metadataInto(ctx context.Context, pr *Request, t *frontend.Titl
 					m.Thumb = m.GrandparentThumb
 				}
 			}
-			m.GrandparentArt = "/library/metadata/" + showKey.String() + "/art/" + imageStamp(t)
+			if isTrack {
+				m.GrandparentArt = s.musicParentArt(track.Artist)
+				if m.GrandparentArt == "" {
+					// An album expansion can find the artist's artwork before
+					// the artist container has been opened.
+					m.GrandparentArt = m.ParentArt
+				}
+			} else {
+				m.GrandparentArt = "/library/metadata/" + showKey.String() + "/art/" + imageStamp(t)
+			}
 			if m.Art == "" {
 				m.Art = m.GrandparentArt
+			}
+		}
+		if isTrack {
+			if m.ParentArt == "" {
+				m.ParentArt = m.GrandparentArt
+			}
+			if m.Art == "" {
+				m.Art = m.ParentArt
 			}
 		}
 		if show != nil {

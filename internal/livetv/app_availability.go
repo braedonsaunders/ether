@@ -6,6 +6,8 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -42,10 +44,13 @@ type appAvailabilityCheck struct {
 }
 
 type appAvailability struct {
-	visible      bool
-	archiveDays  int
-	homeIDs      []string
-	homeRevision string
+	visible          bool
+	archiveDays      int
+	homeIDs          []string
+	homeRevision     string
+	liveRows         map[string][]homeAiring
+	liveHistory      bool
+	liveRowsRevision string
 }
 
 type appAvailabilityCache struct {
@@ -76,6 +81,14 @@ func (s *Service) HomeOnNow(ctx context.Context, u *core.User, now, until time.T
 // a new selection. A cold or invalidated selection has an empty revision.
 func (s *Service) HomeOnNowRevision(ctx context.Context, u *core.User) string {
 	return s.appAvailabilityFor(ctx, u).homeRevision
+}
+
+// LiveHomeRevision changes when ranked membership or the viewer's stars change.
+func (s *Service) LiveHomeRevision(ctx context.Context, u *core.User) string {
+	snapshot := s.appAvailabilityFor(ctx, u)
+	ids, _ := s.favoriteHomeIDs(ctx, u)
+	sums := sha256.Sum256([]byte(strings.Join(ids, "\x00")))
+	return snapshot.liveRowsRevision + hex.EncodeToString(sums[:])
 }
 
 func (s *Service) appAvailabilityFor(ctx context.Context, u *core.User) appAvailability {
@@ -184,6 +197,23 @@ func (s *Service) updateAppAvailability(key appAudience, entry *appAvailabilityE
 	if err == nil && !policy.Disabled {
 		channels, err = s.AllowedChannels(ctx, u)
 	}
+	var liveRows map[string][]homeAiring
+	var liveHistory bool
+	var liveRevision string
+	if err == nil && !policy.Disabled && len(channels) > 0 {
+		liveRows, liveHistory, _ = s.rankLiveHome(ctx, u, channels, s.o.Now())
+		if len(liveRows) > 0 {
+			hash := sha256.New()
+			fmt.Fprintln(hash, liveHistory)
+			for _, kind := range slices.Sorted(maps.Keys(liveRows)) {
+				fmt.Fprintln(hash, kind)
+				for _, airing := range liveRows[kind] {
+					fmt.Fprintln(hash, airing.channel, airing.start.UnixMilli())
+				}
+			}
+			liveRevision = hex.EncodeToString(hash.Sum(nil))
+		}
+	}
 	var archiveDays int
 	for _, channel := range channels {
 		archiveDays = max(archiveDays, channel.ArchiveDays())
@@ -197,6 +227,9 @@ func (s *Service) updateAppAvailability(key appAudience, entry *appAvailabilityE
 	if err == nil {
 		entry.availability.visible = len(channels) > 0
 		entry.availability.archiveDays = archiveDays
+		entry.availability.liveRows = liveRows
+		entry.availability.liveHistory = liveHistory
+		entry.availability.liveRowsRevision = liveRevision
 	}
 	if homeReady {
 		entry.availability.homeIDs = homeIDs

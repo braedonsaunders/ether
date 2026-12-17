@@ -421,7 +421,7 @@ func (im *Images) rasterizeURLImage(ctx context.Context, data []byte, ct string,
 
 // GetPluginArtworkURL checks the original URL even on a cache hit. The
 // guarded transport checks every redirect before making a request to it.
-func (im *Images) GetPluginArtworkURL(ctx context.Context, rawURL, scope string, authorize func(context.Context, *url.URL) (context.Context, error)) ([]byte, string, error) {
+func (im *Images) GetPluginArtworkURL(ctx context.Context, rawURL, scope string, authorize func(context.Context, *url.URL) (context.Context, error), wrap ...func(http.RoundTripper) http.RoundTripper) ([]byte, string, error) {
 	u, err := url.Parse(rawURL)
 	if err != nil || scope == "" || authorize == nil {
 		return nil, "", ErrInvalidPath
@@ -430,6 +430,9 @@ func (im *Images) GetPluginArtworkURL(ctx context.Context, rawURL, scope string,
 		return nil, "", err
 	}
 	client := *im.guardedClient
+	for _, configure := range wrap {
+		client.Transport = configure(client.Transport)
+	}
 	client.Transport = pluginArtworkTransport{base: client.Transport, authorize: authorize}
 	sum := sha1.Sum([]byte(scope + "\x00" + rawURL))
 	data, ct, err := im.getRevalidatingURLWithOptions(ctx, "plugin-artwork/"+hex.EncodeToString(sum[:]), &client, rawURL, true)

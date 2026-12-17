@@ -287,6 +287,24 @@ func (a *App) prepareLocalFile(ctx context.Context, release core.Release) ([]byt
 	if err != nil {
 		return nil, core.ErrSourceUnavailable
 	}
+	if file.ArrManaged() {
+		if file.Kind == localmedia.KindStrm && !core.ExplicitPlay(ctx) && !core.IsPlaybackDelivery(ctx) {
+			return nil, core.ErrForegroundOnly
+		}
+		if file.Kind != localmedia.KindStrm {
+			if err := svc.CheckIndexedRelease(ctx, release.GUID, release.ID); errors.Is(err, localmedia.ErrRootOffline) {
+				return nil, core.ErrLocalRootOffline
+			} else if err != nil {
+				return nil, core.ErrSourceUnavailable
+			}
+			if core.ExplicitPlay(ctx) || core.IsPlaybackDelivery(ctx) {
+				if runner := a.localRunner(); runner != nil {
+					runner.NotifyPlayedForEpisode(file.ID, release.LocalEpisode)
+				}
+			}
+			return (adapters.LocalPayload{LocalRef: release.GUID, ReleaseID: release.ID}).Encode(), nil
+		}
+	}
 	if file.Kind == localmedia.KindStrm {
 		f, err := svc.OpenSTRMGUID(ctx, release.GUID)
 		if errors.Is(err, localmedia.ErrRootOffline) {
@@ -373,10 +391,11 @@ func localMarkerKey(file localmedia.File, episode core.EpisodeNumber) core.Ratin
 func (a *App) localFoldersHandler() http.Handler {
 	lazy := lazyLocalRunner{app: a}
 	return localmedia.Handler(localmedia.HandlerDeps{
-		ServiceFunc:   a.localMediaService,
-		Scanner:       lazy,
-		Identifier:    lazy,
-		FolderLibrary: a.validateFolderLibrary,
+		ServiceFunc:    a.localMediaService,
+		Scanner:        lazy,
+		Identifier:     lazy,
+		FolderLibrary:  a.validateFolderLibrary,
+		FolderManagers: a.localFolderManagers,
 	})
 }
 

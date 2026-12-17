@@ -96,6 +96,9 @@ func schemaType(typ reflect.Type) map[string]any {
 			props["direction"] = map[string]any{"enum": []string{"asc", "desc"}}
 		case reflect.TypeFor[plugins.KindSyncDecl]():
 			props["undo"] = map[string]any{"enum": []string{"snapshots", "ids"}}
+		case reflect.TypeFor[plugins.KindOpenSyncDecl]():
+			props["job"] = map[string]any{"type": "string", "pattern": "^[a-z][a-z0-9-]{0,63}$"}
+			return map[string]any{"type": "object", "properties": props, "additionalProperties": false}
 		case reflect.TypeFor[plugins.FrontendUploadPath]():
 			props["path"] = map[string]any{"type": "string", "pattern": "^/", "maxLength": 256}
 			props["maxBytes"] = map[string]any{"type": "integer", "minimum": 1, "maximum": 536870912}

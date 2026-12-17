@@ -159,6 +159,9 @@ func (a Source) visible(ctx context.Context, v *core.User, t *core.Title) bool {
 func (a Source) judgeVisible(ctx context.Context, v *core.User, t *core.Title) bool {
 	vis := a.Visibility
 	vis.GetTitle = a.title
+	if frontend.CalendarArtwork(ctx) {
+		return vis.Playable(ctx, v, t)
+	}
 	return vis.Visible(ctx, v, t)
 }
 func ultraBlurType(t core.MediaType) bool { return t == core.TypeMovie || t == core.TypeShow }
@@ -362,7 +365,7 @@ func (a Source) entries(ctx context.Context, req frontend.ArtworkRequest) ([]fro
 				ctx = context.WithValue(ctx, artworkVirtualSeasonKey{}, title)
 			}
 		}
-		if err != nil || title == nil || title.Key != req.Item || (virtualSeason == nil && !title.IsReleased(s.now()) && !s.undatedSearchHit(ctx, title.Key)) || !s.visible(ctx, req.Viewer, title) {
+		if err != nil || title == nil || title.Key != req.Item || (virtualSeason == nil && !frontend.CalendarArtwork(ctx) && !title.IsReleased(s.now()) && !s.undatedSearchHit(ctx, title.Key)) || !s.visible(ctx, req.Viewer, title) {
 			return nil, false, core.ErrNotFound
 		}
 	}
@@ -523,7 +526,7 @@ func (a Source) entries(ctx context.Context, req frontend.ArtworkRequest) ([]fro
 			add(item.kind, discoveryIdentity(req.Item, version, kind, req.Device.Language), frontendArtworkEntry{discovery: true, discoveryKind: kind})
 			continue
 		}
-		if (err != nil || path == "") && !generated {
+		if (err != nil || path == "" || frontend.CalendarArtwork(ctx) && !validRemoteArtwork(path)) && !generated {
 			if p, ok := a.generatedPoster(ctx, title, virtualSeason, item.kind); ok {
 				add(item.kind, "generated\x00"+p.Stamp(), frontendArtworkEntry{generated: &p})
 			}
@@ -1177,6 +1180,11 @@ var _ frontend.Artwork = Source{}
 func (a Source) generatedPoster(ctx context.Context, t, virtualSeason *core.Title, kind string) (artwork.TitlePoster, bool) {
 	if a.Generated == nil || frontend.GeneratedArtworkSuppressed(ctx) || virtualSeason != nil || (kind != frontend.ImagePoster && kind != frontend.ImageThumb) {
 		return artwork.TitlePoster{}, false
+	}
+	if frontend.CalendarArtwork(ctx) && t != nil && !validRemoteArtwork(t.PosterPath) {
+		title := *t
+		title.PosterPath = ""
+		t = &title
 	}
 	return artwork.ForTitle(t)
 }

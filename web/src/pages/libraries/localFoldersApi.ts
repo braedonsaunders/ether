@@ -14,6 +14,7 @@ export interface LocalFolderRoot {
   dirTimesUnreliable?: boolean;
   lastScanStarted?: string;
   lastScanFinished?: string;
+  folderManager?: string;
   progress?: {
     phase: "walking" | "matching" | "probing";
     done: number;

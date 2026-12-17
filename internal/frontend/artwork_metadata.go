@@ -157,3 +157,15 @@ func StoredArtwork(ctx context.Context) bool {
 	stored, _ := ctx.Value(storedArtworkKey{}).(bool)
 	return stored
 }
+
+// WithCalendarArtwork allows artwork for dated titles the release calendar can show.
+func WithCalendarArtwork(ctx context.Context) context.Context {
+	return context.WithValue(ctx, calendarArtworkKey{}, true)
+}
+
+type calendarArtworkKey struct{}
+
+func CalendarArtwork(ctx context.Context) bool {
+	enabled, _ := ctx.Value(calendarArtworkKey{}).(bool)
+	return enabled
+}

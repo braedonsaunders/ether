@@ -196,6 +196,7 @@ func (a *App) buildPlugins(ctx context.Context, cfg config.Config) (*pluginRunti
 		IsLeader: func() bool { return a.cluster == nil || a.cluster.IsLeader() },
 		Bus:      clusterbus.FromCluster(a.cluster),
 		Backends: plugins.Backends{
+			IdentifyListing:   a.identifyPluginListing,
 			CollectionsUpsert: a.pluginCollectionUpsert,
 			CollectionsDelete: a.pluginCollectionDelete,
 			ResolveBadgeTitles: func(ctx context.Context, refs []plugins.BadgeTitleRef) ([]string, error) {

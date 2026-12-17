@@ -113,6 +113,7 @@ type generation struct {
 	earlyIndexes     *earlyWarms
 	needTrailer      bool
 	needTrackProbe   bool
+	arrStoredMedia   bool
 	needOpeningWarm  bool
 	warmTrackProbe   context.Context
 	refs             int

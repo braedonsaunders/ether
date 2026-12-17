@@ -28,6 +28,11 @@ type clientObservation struct {
 	seen int64
 }
 
+const (
+	clientObservationInterval = int64(time.Minute / time.Second)
+	clientObservationCacheCap = 16_384
+)
+
 // frontendClients records authenticated device identifiers without putting
 // database latency on the request path. Cluster nodes share the same table.
 type frontendClients struct {
@@ -37,6 +42,7 @@ type frontendClients struct {
 	writes     *store.Outbox[clientDevice, clientObservation]
 	mu         sync.Mutex
 	incomplete map[frontend.Protocol]int64
+	lastQueued map[clientDevice]int64
 	lastPrune  int64
 }
 
@@ -44,7 +50,11 @@ func newFrontendClients(db *sql.DB, log *slog.Logger, now func() time.Time) *fro
 	if now == nil {
 		now = time.Now
 	}
-	c := &frontendClients{db: db, log: log, now: now, incomplete: make(map[frontend.Protocol]int64)}
+	c := &frontendClients{
+		db: db, log: log, now: now,
+		incomplete: make(map[frontend.Protocol]int64),
+		lastQueued: make(map[clientDevice]int64),
+	}
 	c.writes = store.NewOutbox(store.OutboxOptions[clientDevice, clientObservation]{
 		SQLiteDB: db,
 		Name:     "frontend device observations", Logger: log, Cap: 1024, Timeout: time.Second,
@@ -83,15 +93,29 @@ func (c *frontendClients) observe(surface frontend.Protocol, deviceID string) {
 	}
 	hash := sha256.Sum256([]byte(deviceID))
 	key := clientDevice{surface, hex.EncodeToString(hash[:])}
-	c.writes.Enqueue(key, clientObservation{key, now})
-	// Persist timestamps from admission. The worker must never call the
-	// injected clock, and a failed maintenance write stays in the queue.
 	c.mu.Lock()
 	prune := now-c.lastPrune >= int64(time.Hour/time.Second)
 	if prune {
 		c.lastPrune = now
+		for device, seen := range c.lastQueued {
+			if now-seen >= clientObservationInterval {
+				delete(c.lastQueued, device)
+			}
+		}
+	}
+	last, cached := c.lastQueued[key]
+	enqueue := !cached || now-last >= clientObservationInterval
+	// At capacity, keep counting new devices through the existing write path.
+	if enqueue && (cached || len(c.lastQueued) < clientObservationCacheCap) {
+		c.lastQueued[key] = now
 	}
 	c.mu.Unlock()
+
+	// Enqueue can synchronously report a discard, which takes c.mu.
+	// Persist timestamps from admission without calling the clock on replay.
+	if enqueue {
+		c.writes.Enqueue(key, clientObservation{key, now})
+	}
 	if prune {
 		c.writes.Enqueue(clientDevice{}, clientObservation{seen: now})
 	}

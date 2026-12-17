@@ -8,6 +8,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -78,6 +79,7 @@ func (run *scanRun) listAndDiff(ctx context.Context, rel, diskRel, abs string, d
 	fingerprintMoved := !haveFP || !priorFP.ModTime.Equal(fp.ModTime) || priorFP.EntryCount != fp.EntryCount || priorFP.NamesHash != fp.NamesHash
 
 	ign := run.ignoresFor(rel, diskRel)
+	indexed := run.indexedDirs[rel]
 
 	prior, err := s.State.Files(run.root.ID, rel)
 	if err != nil {
@@ -114,7 +116,8 @@ func (run *scanRun) listAndDiff(ctx context.Context, rel, diskRel, abs string, d
 				if !errors.Is(err, ErrLinkOutside) {
 					dirIncomplete = true
 				}
-				seen[childRel], presentSubs[childRel] = true, true
+				_, managed := indexed[childRel]
+				seen[childRel], presentSubs[childRel] = !managed, true
 				continue
 			}
 			linkTarget = resolved
@@ -173,7 +176,8 @@ func (run *scanRun) listAndDiff(ctx context.Context, rel, diskRel, abs string, d
 		e, serr := run.entryFor(childRel, childDiskRel, childAbs, kind)
 		if serr != nil {
 			dirIncomplete = true
-			seen[childRel] = true
+			_, managed := indexed[childRel]
+			seen[childRel] = !managed
 			if !errors.Is(serr, fs.ErrNotExist) {
 				if !errors.Is(serr, fs.ErrPermission) {
 					if offline, oerr := run.checkOffline(); oerr != nil || offline {
@@ -184,6 +188,26 @@ func (run *scanRun) listAndDiff(ctx context.Context, rel, diskRel, abs string, d
 			continue
 		}
 		currentFiles++
+		if err := run.noteSeen(e, priorByKey, seen, &dirChanged, &changedHere); err != nil || run.offline {
+			return nil, err
+		}
+	}
+	for rel, file := range indexed {
+		if seen[rel] || ign.ignored(rel, false) {
+			continue
+		}
+		kind := kindOf(path.Base(rel))
+		if kind != Video && kind != Disc && kind != Strm {
+			continue
+		}
+		disk := joinRel(diskRel, path.Base(rel))
+		e := Entry{RootID: run.root.ID, RelPath: rel, DiskRelPath: disk, Kind: kind, Size: file.IndexedSize, Unreadable: true}
+		if old, ok := priorByKey[rel]; ok {
+			e.DiskRelPath = entryDiskPath(old)
+			if old.IndexKey == file.IndexKey && old.Size > 0 && (e.Size == 0 || e.Size == old.Size) {
+				e.Size, e.Key, e.ModTime = old.Size, old.Key, old.ModTime
+			}
+		}
 		if err := run.noteSeen(e, priorByKey, seen, &dirChanged, &changedHere); err != nil || run.offline {
 			return nil, err
 		}
@@ -248,8 +272,12 @@ func (run *scanRun) listAndDiff(ctx context.Context, rel, diskRel, abs string, d
 func (run *scanRun) noteSeen(e Entry, priorByKey map[string]Entry, seen map[string]bool, dirChanged *bool, changed *[]Entry) error {
 	seen[e.RelPath] = true
 	p, known := priorByKey[e.RelPath]
-	unchanged := known && !p.version().Changed(e.version()) && p.Kind == e.Kind && p.DiskRelPath == e.DiskRelPath
-	if unchanged {
+	e.IndexedFile = run.indexedDirs[slashClean(path.Dir(e.RelPath))][e.RelPath]
+	if e.IndexedSize > 0 && e.IndexedSize != e.Size && e.Kind != Disc {
+		e.Unreadable = true
+	}
+	sameListing := known && !p.version().Changed(e.version()) && p.Kind == e.Kind && p.DiskRelPath == e.DiskRelPath
+	if sameListing && p.IndexRevision == e.IndexRevision && (e.IndexRevision == "" || p.Unreadable == e.Unreadable) {
 		return nil
 	}
 	if known && run.sum.Status.SameStorage && !e.VerifiedRootVolume && p.Key.SameIndexOnDifferentVolume(e.Key) {
@@ -260,15 +288,15 @@ func (run *scanRun) noteSeen(e Entry, priorByKey map[string]Entry, seen map[stri
 		}
 		e.VerifiedRootVolume = e.Key.Volume == run.sum.Status.FileKeyVolume
 	}
-	if known && e.volumeOnlyChangeFrom(p) {
+	if known && e.volumeOnlyChangeFrom(p) && p.IndexRevision == e.IndexRevision && p.Unreadable == e.Unreadable {
 		*changed = append(*changed, e)
 		return nil
 	}
-	*dirChanged = true
-	if run.settled(e) {
+	*dirChanged = *dirChanged || !sameListing && (e.IndexRevision == "" || !e.Unreadable)
+	if e.IndexRevision != "" || run.settled(e) {
 		// Save a baseline on local storage while the source still exists.
 		// A later copy has a different file key and may outlive this path.
-		if _, ok := run.s.State.(contentIdentityState); ok && !run.sum.Status.DeferMediaProbe && e.canSample() {
+		if _, ok := run.s.State.(contentIdentityState); ok && e.IndexRevision == "" && !run.sum.Status.DeferMediaProbe && e.canSample() {
 			run.sampleEntry(&e, false)
 		}
 		*changed = append(*changed, e)
@@ -428,6 +456,8 @@ func (run *scanRun) entryFor(rel, diskRel, abs string, kind Kind) (Entry, error)
 		RootID: run.root.ID, RelPath: rel, DiskRelPath: diskRel,
 		Size: size, ModTime: mod, Kind: kind,
 		Key: key, VerifiedRootVolume: run.sum.Status.SameStorage && key.Volume != 0 && key.Volume == run.sum.Status.FileKeyVolume,
+		Unreadable: run.indexedDirs[slashClean(path.Dir(rel))][rel].IndexRevision != "" &&
+			(st.Mode().Perm()&0444 == 0 || !st.Mode().IsRegular() && !(kind == Disc && st.IsDir())),
 	}, nil
 }
 

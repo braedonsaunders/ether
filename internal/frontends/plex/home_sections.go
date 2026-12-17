@@ -318,7 +318,11 @@ func (s *Server) buildSectionHubs(r *http.Request, sec Section, promotedOnly boo
 	mc.LibrarySectionTitle = sec.Title
 	mc.LibrarySectionUUID = sec.UUID
 	if isPluginKindSection(sec) {
-		plan := s.preparePluginSectionHubs(ctx, pr, sec, visibleCount)
+		hubCtx := ctx
+		if !promotedOnly {
+			hubCtx = frontend.WithPluginLibraryOpen(ctx)
+		}
+		plan := s.preparePluginSectionHubs(hubCtx, pr, sec, visibleCount)
 		hubs := plan.rows(s.paintHomePages(ctx, pr, plan.pages))
 		if hub := readPaintedHomeHub(ctx, pr, func(ctx context.Context) model.Hub {
 			return s.sectionMusicVideoHub(ctx, pr, sec, visibleCount)
@@ -503,6 +507,9 @@ func (s *Server) buildSectionHubs(r *http.Request, sec Section, promotedOnly boo
 const defaultHomeRowBudget = 20
 
 func isCrossLibraryHub(id string) bool {
+	if frontend.IsLiveHomeSource(id) {
+		return true
+	}
 	switch id {
 	case "home.continue", "home.ondeck", "home.playlists", liveHomeHubID:
 		return true
@@ -836,10 +843,13 @@ func (s *Server) buildScopedHomeHubs(r *http.Request, promotedOnly bool) homeBui
 	if composed {
 		candidateSelection = nil
 	}
-	var live *model.Hub
-	if !shelves && (candidateSelection == nil || candidateSelection[liveHomeHubID]) &&
+	var live []model.Hub
+	if !shelves &&
 		slices.ContainsFunc(allowedSecs, func(sec Section) bool { return sec.ID == firstSec }) {
-		live = s.budgetedHomeLiveHub(ctx, r)
+		live = s.budgetedHomeLiveRows(ctx, r, count)
+		if candidateSelection != nil {
+			live = slices.DeleteFunc(live, func(row model.Hub) bool { return !candidateSelection[row.HubIdentifier] })
+		}
 	}
 	type finishSection func([]model.Hub) ([]model.Hub, map[string]frontend.Hub)
 	var pages []hubRender
@@ -926,8 +936,8 @@ func (s *Server) buildScopedHomeHubs(r *http.Request, promotedOnly bool) homeBui
 						return s.renderCollectionCardHub(ctx, pr, h)
 					}))
 				}
-				if sec.ID == firstSec && live != nil {
-					homeRows = append(homeRows, *live)
+				if sec.ID == firstSec {
+					homeRows = append(homeRows, live...)
 				}
 				if !composed && len(homeRows) > 0 {
 					hubs := make([]frontend.Hub, len(homeRows))
@@ -1073,8 +1083,10 @@ func (s *Server) buildScopedHomeHubs(r *http.Request, promotedOnly bool) homeBui
 			for _, h := range collectionCards(sec, pc) {
 				appendRow(s.renderCollectionCardHub(ctx, pr, h), h, false)
 			}
-			if sec.ID == firstSec && live != nil {
-				appendRow(*live, frontend.Hub{}, false)
+			if sec.ID == firstSec {
+				for _, row := range live {
+					appendRow(row, frontend.Hub{}, false)
+				}
 			}
 			if !composed {
 				secRows = s.arrangeHomeRows(ctx, pr, pc, "home", secRows, layoutHubs, layoutNeutral)

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -251,8 +252,11 @@ func (m Manifest) Validate() error {
 	if e.Icon != "" && !strings.HasSuffix(strings.ToLower(e.Icon), ".svg") && !strings.HasPrefix(e.Icon, "http") {
 		add("ether.icon", "must be an SVG file")
 	}
-	if m.HasCapability(CapSignIn) && e.Runtime.Kind != "remote" {
-		add("ether.runtime.kind", "sign-in providers require a remote runtime")
+	if e.Permissions.TCP != nil && e.Runtime.Kind != "hosted" {
+		add("ether.permissions.tcp", "requires a hosted runtime")
+	}
+	if m.HasCapability(CapSignIn) && e.Runtime.Kind != "remote" && e.Runtime.Kind != "hosted" {
+		add("ether.runtime.kind", "sign-in providers require a hosted or remote runtime")
 	}
 	if len(e.Contributes.Looks) > 0 && !m.HasCapability(CapLiveTVPack) {
 		add("ether.capabilities", "livetv_pack is required for style contributions")
@@ -433,6 +437,19 @@ func isHTTPSURL(s string) bool {
 }
 
 func validatePermissions(p Permissions, add func(string, string)) {
+	if p.TCP != nil {
+		if p.TCP.Playback && !slices.Contains(p.TCP.Destinations, OperatorNetworkEntry) {
+			add("ether.permissions.tcp.playback", "requires addresses approved by the owner")
+		}
+		if len(p.TCP.Destinations) < 1 || len(p.TCP.Destinations) > 32 {
+			add("ether.permissions.tcp.destinations", "list between 1 and 32 addresses")
+		}
+		for _, address := range p.TCP.Destinations {
+			if address != OperatorNetworkEntry && manifestTCPAddress(address) == "" {
+				add("ether.permissions.tcp.destinations", "list a public server name with a port, or let the owner enter addresses")
+			}
+		}
+	}
 	for i, h := range p.Network {
 		if !isValidManifestNetworkEntry(h) {
 			add(fmt.Sprintf("ether.permissions.network[%d]", i), "must be a host name, \"operator\", or a wildcard only as *.example.com")

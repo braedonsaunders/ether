@@ -171,3 +171,5 @@ export {
   createConditionTemplate,
   type TemplateOptions,
 } from "./templates.ts";
+
+export { dialTCP, type HostedTCP, type HostedConn } from "./tcp.ts";

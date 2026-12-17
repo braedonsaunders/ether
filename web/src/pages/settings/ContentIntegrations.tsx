@@ -11,6 +11,7 @@ import { apiFetch, errorMessage } from "../../lib/api";
 import { formatNumber, relativeTime } from "../../lib/format";
 import { SourceIcon } from "../libraries/CatalogueSources";
 import type { CatalogueSource, ContentIntegration } from "../libraries/api";
+import { usePluginOptions } from "../plugins/options";
 import { toFieldDef, type RawField } from "../plugins/types";
 import { SchemaGroups, type FieldDef } from "./SchemaForm";
 
@@ -187,21 +188,47 @@ function statusVariant(source: ContentService) {
   return "secondary";
 }
 
+type SetupOptions = Record<string, { value: string; label: string }[]>;
+
+function hasSetupOptions(source: ContentService) {
+  return Boolean(
+    source.service.testRoute && source.service.fields?.some((field) => field.optionsFrom),
+  );
+}
+
+async function testSetup(source: ContentService) {
+  const result = await apiFetch<{ ok: boolean; options?: SetupOptions }>(
+    `${endpoint(source)}/test`,
+    {
+      method: "POST",
+    },
+  );
+  if (result.ok) toast.success(t("Connection works"));
+  else toast.error(t("Connection test failed"));
+  return result.options ?? {};
+}
+
 function ServiceFields({
   source,
   values,
   onChange,
+  options,
 }: {
   source: ContentService;
+  options?: SetupOptions;
   values: Record<string, unknown>;
   onChange: (values: Record<string, unknown>) => void;
 }) {
+  const searchOptions = usePluginOptions(source.pluginId ?? "");
   // Plugins describe these fields in their settings schema (title,
   // description, enum), the same shape the Plugins page reads.
   const fields = (source.service.fields ?? []).flatMap((field) => {
     const def = toFieldDef(
       {
         ...(field as RawField),
+        options:
+          (field.optionsFrom ? options?.[String(field.optionsFrom)] : undefined) ??
+          (field as RawField).options,
         kind: field.kind === "switch" ? "bool" : (field.kind as string | undefined),
       },
       {},
@@ -222,11 +249,14 @@ function ServiceFields({
   if (!fields.length) return null;
   return (
     <SchemaGroups
+      key={JSON.stringify(source.service.values)}
       groups={[{ id: "integration", title: t("Settings"), fields }]}
       value={values}
       onChange={onChange}
       prefix=""
       errors={{}}
+      loadOptions={source.pluginId ? searchOptions : undefined}
+      searchOptions={source.pluginId ? searchOptions : undefined}
       showUnknownFields={false}
     />
   );
@@ -262,9 +292,11 @@ export function ContentIntegrationCards({
   const [setup, setSetup] = useState<ContentService | null>(null);
   const [values, setValues] = useState<Record<string, unknown>>({});
   const [busy, setBusy] = useState("");
+  const [options, setOptions] = useState<SetupOptions>({});
 
   const openSetup = (source: ContentService) => {
     setValues(source.service.values ?? {});
+    setOptions({});
     setSetup(source);
   };
   async function toggle(source: ContentService, enabled: boolean) {
@@ -276,6 +308,18 @@ export function ContentIntegrationCards({
     try {
       await update(source, { enabled });
       reload();
+    } catch (error) {
+      toast.error(errorMessage(error));
+    } finally {
+      setBusy("");
+    }
+  }
+  async function loadSetupChoices(source: ContentService) {
+    setBusy(source.id);
+    try {
+      await update(source, { enabled: false, settings: editableValues(source, values) });
+      setValues((current) => maskSavedSecrets(source, current));
+      setOptions(await testSetup(source));
     } catch (error) {
       toast.error(errorMessage(error));
     } finally {
@@ -347,10 +391,33 @@ export function ContentIntegrationCards({
             </Button>
           }
         >
-          <ServiceFields source={setup} values={values} onChange={setValues} />
+          <ServiceFields source={setup} values={values} onChange={setValues} options={options} />
+          {hasSetupOptions(setup) && (
+            <Button
+              variant="outline"
+              disabled={!!busy || setup.service.requiredFields?.some((key) => !values[key])}
+              onClick={() => void loadSetupChoices(setup)}
+            >
+              {t("Test connection")}
+            </Button>
+          )}
         </Drawer>
       )}
     </>
+  );
+}
+
+function maskSavedSecrets(source: ContentService, values: Record<string, unknown>) {
+  const secretKeys = new Set(
+    (source.service.fields ?? [])
+      .filter((field) => field.kind === "secret")
+      .map((field) => field.key),
+  );
+  return Object.fromEntries(
+    Object.entries(values).map(([key, value]) => [
+      key,
+      secretKeys.has(key) && value ? "Saved" : value,
+    ]),
   );
 }
 
@@ -364,6 +431,7 @@ export function ContentIntegrationPanel({
   const navigate = useNavigate();
   const [values, setValues] = useState(source.service.values ?? {});
   const [busy, setBusy] = useState(false);
+  const [options, setOptions] = useState<SetupOptions>({});
   const dirty = JSON.stringify(values) !== JSON.stringify(source.service.values ?? {});
   const locked = Object.keys(source.service.locks ?? {}).length > 0;
   const countedKinds = (source.kinds ?? []).filter((kind) => kind.itemCount !== undefined);
@@ -376,11 +444,11 @@ export function ContentIntegrationPanel({
     Boolean(source.service.lastSync) ||
     source.libraries.length > 0;
 
-  async function perform(action: () => Promise<void>) {
+  async function perform(action: () => Promise<void>, reloadAfter = true) {
     setBusy(true);
     try {
       await action();
-      reload();
+      if (reloadAfter) reload();
     } catch (error) {
       toast.error(errorMessage(error));
     } finally {
@@ -405,15 +473,17 @@ export function ContentIntegrationPanel({
           <Button
             variant="outline"
             disabled={busy}
-            onClick={() =>
+            onClick={() => {
+              const saveForChoices = hasSetupOptions(source) && dirty;
+              // Reloading changed settings remounts this panel and drops the new choices.
               void perform(async () => {
-                const result = await apiFetch<{ ok: boolean }>(`${endpoint(source)}/test`, {
-                  method: "POST",
-                });
-                if (result.ok) toast.success(t("Connection works"));
-                else toast.error(t("Connection test failed"));
-              })
-            }
+                if (saveForChoices) {
+                  await update(source, { settings: editableValues(source, values) });
+                  setValues((current) => maskSavedSecrets(source, current));
+                }
+                setOptions(await testSetup(source));
+              }, !saveForChoices);
+            }}
           >
             {t("Test connection")}
           </Button>
@@ -466,27 +536,14 @@ export function ContentIntegrationPanel({
           )}
         </SettingsSection>
       )}
-      <ServiceFields source={source} values={values} onChange={setValues} />
+      <ServiceFields source={source} values={values} onChange={setValues} options={options} />
       {dirty && (
         <Button
           disabled={busy}
           onClick={() =>
             void perform(async () => {
               await update(source, { settings: editableValues(source, values) });
-              // Drop typed credentials as soon as the server has accepted them.
-              const secretKeys = new Set(
-                (source.service.fields ?? [])
-                  .filter((field) => field.kind === "secret")
-                  .map((field) => field.key),
-              );
-              setValues((current) =>
-                Object.fromEntries(
-                  Object.entries(current).map(([key, value]) => [
-                    key,
-                    secretKeys.has(key) && value ? "Saved" : value,
-                  ]),
-                ),
-              );
+              setValues((current) => maskSavedSecrets(source, current));
             })
           }
         >

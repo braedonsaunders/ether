@@ -122,6 +122,7 @@ import {
   type RowPlacement,
 } from "../../lib/pages";
 import {
+  isLiveRowKind,
   collectionIdsFromAddParam,
   pageFitsCollection,
   recommendationContext,
@@ -411,7 +412,7 @@ function PageRowView({
   const landscape =
     row.present.card === "landscape" ||
     (!row.present.card && (row.kind === "continue" || row.kind === "up-next"));
-  const live = row.kind === "live" || row.kind === "live-now";
+  const live = isLiveRowKind(row.kind);
   return (
     <section
       data-card-actions
@@ -3537,14 +3538,11 @@ function PageEditor({
                   chosen,
                   family,
                   suggestible:
-                    ![
-                      "continue",
-                      "up-next",
-                      "live",
-                      "live-now",
-                      "collection-cards",
-                      FEATURED_BANNER,
-                    ].includes(row.source.kind) && !row.source.kind.startsWith("surface:"),
+                    !["continue", "up-next", "collection-cards", FEATURED_BANNER].includes(
+                      row.source.kind,
+                    ) &&
+                    !isLiveRowKind(row.source.kind) &&
+                    !row.source.kind.startsWith("surface:"),
                   poster: items[0]?.poster,
                   order: item?.position ?? effective.placement.position ?? Number.MAX_SAFE_INTEGER,
                 },

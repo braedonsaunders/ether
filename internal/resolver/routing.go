@@ -473,7 +473,9 @@ func (s *Service) sourceAlwaysFirst(cands []candidate, want string, trace *Trace
 	sort.SliceStable(out, func(i, j int) bool {
 		a, b := out[i], out[j]
 		// The explicit source override spans quality groups. Preserve their
-		// order within each source preference.
+		// order within each source preference. A hybrid tie-break does not
+		// supersede this explicit source override.
+		a.hybridDV, b.hybridDV = false, false
 		if !samePreferenceTier(a, b) {
 			return compareCandidates(a, b)
 		}

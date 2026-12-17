@@ -262,6 +262,10 @@ export function PluginSetup({
           ) : null}
           {showOperatorHosts ? (
             <OperatorHostGrantsPicker
+              exact={
+                detail.permissions.declared?.tcp?.destinations.includes("operator") &&
+                !detail.permissions.declared?.network?.includes("operator")
+              }
               value={grants.operatorHosts ?? []}
               pending={detail.pendingOperatorHosts ?? []}
               revokeOnly={!detail.permissions.needsOperatorHosts}

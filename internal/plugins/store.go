@@ -506,6 +506,7 @@ func (s *storage) rollbackPackage(ctx context.Context, current, target Record, r
 	if _, err := s.sealSettings(target, row); err != nil {
 		return err
 	}
+	resetReboundTCPSettings(row, current.Manifest, target.Manifest)
 	if err := s.writeSettings(ctx, tx, target.ID, row); err != nil {
 		return err
 	}

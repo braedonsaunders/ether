@@ -53,6 +53,10 @@ func (p VelaOpeningPolicy) Fits(peakKbps int) bool {
 }
 
 type HLSRequest struct {
+	// PreviousHLS is the exact local producer that a lazy seek will replace.
+	// It stays readable until the caller publishes the new plan.
+	PreviousHLS HLSSession `json:"-"`
+
 	// ReplaySource is the authorized source file revision for local opening reuse.
 	ReplaySource string `json:"-"`
 
@@ -381,6 +385,7 @@ type PlaybackArchive struct {
 }
 
 type PlaySession struct {
+	LiveGenres string `json:"-"` // Normalized guide genres when the channel was tuned.
 	// InputFailure is the last source or encoder failure that interrupted this play.
 	InputFailure string `json:"-"`
 	// DeliveredOutput describes the most recent output that served media.

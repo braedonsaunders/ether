@@ -1261,6 +1261,11 @@ guide when its input changes. During playback, Ether can reconnect to the curren
 source or switch to an available backup while keeping the viewer's stream open.
 Recovery that outlasts the available buffer can show a reconnecting screen.
 
+**Catch-up** can use any enabled stream that has the programme. The channel
+offers the longest catch-up window among its enabled streams. Ether starts with
+the first stream that covers the requested time and tries the next one if it
+can't open the first. The Streams list shows how many days each stream keeps.
+
 **Stream stability** controls how much incoming media Ether keeps in reserve.
 Choose a server default in Live TV & IPTV, or override it in a channel's settings:
 

@@ -25,6 +25,7 @@ import {
   listItemsLine,
   type DurableQuota,
   translatePermissionLine,
+  TCP_OWNER_PERMISSION,
   type ListItemsGrant,
   type RuntimeLimits,
 } from "./types";
@@ -174,18 +175,20 @@ export function OperatorHostGrantsPicker({
   value,
   pending = [],
   revokeOnly = false,
+  exact = false,
   onChange,
 }: {
   value: string[];
   pending?: string[];
   revokeOnly?: boolean;
+  exact?: boolean;
   onChange: (next: string[]) => void;
 }) {
   const [draft, setDraft] = useState("");
 
   const addHost = () => {
     const clean = cleanOperatorHostInput(draft);
-    if (!clean) return;
+    if (!clean || (exact && !/^(?:\[[0-9a-f:.]+\]|[a-z0-9._-]+):[0-9]+$/.test(clean))) return;
     if (!value.some((h) => h.toLowerCase() === clean)) {
       onChange([...value, clean]);
     }
@@ -200,7 +203,9 @@ export function OperatorHostGrantsPicker({
     }
   };
 
-  const waiting = revokeOnly ? [] : pending.filter((host) => !operatorGrantCovers(value, host));
+  const waiting = revokeOnly
+    ? []
+    : pending.filter((host) => (exact ? !value.includes(host) : !operatorGrantCovers(value, host)));
   const title = revokeOnly ? t("Unused address approvals") : t("Approved addresses");
 
   return (
@@ -211,7 +216,11 @@ export function OperatorHostGrantsPicker({
       </div>
       {!revokeOnly && (
         <p className="text-xs text-fg-muted">
-          {t("Lets this plugin connect to the server addresses you set and approve.")}
+          {exact
+            ? t(
+                "Enter the server name or IP address and port, for example directory.example.com:636.",
+              )
+            : t("Lets this plugin connect to the server addresses you set and approve.")}
         </p>
       )}
       {waiting.length > 0 ? (
@@ -487,6 +496,10 @@ export function PermissionSheet({
 
       {needsOperatorHosts && onChangeOperatorHosts ? (
         <OperatorHostGrantsPicker
+          exact={
+            permissions.includes(TCP_OWNER_PERMISSION) &&
+            !permissions.includes("Connects to addresses you approve")
+          }
           value={operatorHosts ?? []}
           pending={pendingOperatorHosts}
           onChange={onChangeOperatorHosts}

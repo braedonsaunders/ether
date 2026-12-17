@@ -751,7 +751,7 @@ func (i *instance) libraryItems(w http.ResponseWriter, r *http.Request) {
 		r = r.WithContext(frontend.WithLibraryJumpRead(r.Context()))
 	}
 	r = r.WithContext(frontend.WithLibraryCardPage(frontend.WithClientCatalogueCount(r.Context())))
-	page, err := i.host.Experience.LibraryItems(r.Context(), v, requestDevice(r), id, q)
+	page, err := i.host.Experience.LibraryItems(frontend.WithPluginLibraryOpen(r.Context()), v, requestDevice(r), id, q)
 	if c.After != 0 && errors.Is(err, frontend.ErrSeekUnavailable) {
 		fail(w, frontend.ErrLiveGuideStale, r)
 		return
@@ -1175,7 +1175,11 @@ func (i *instance) libraryRows(w http.ResponseWriter, r *http.Request) {
 			fail(w, frontend.ErrLiveGuideStale)
 			return
 		}
-		result, err := reader.PluginLibraryRows(r.Context(), v, requestDevice(r), id, tabID)
+		ctx := r.Context()
+		if c.Offset == 0 {
+			ctx = frontend.WithPluginLibraryOpen(ctx)
+		}
+		result, err := reader.PluginLibraryRows(ctx, v, requestDevice(r), id, tabID)
 		if err != nil {
 			fail(w, err, r)
 			return

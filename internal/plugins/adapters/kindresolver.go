@@ -264,6 +264,15 @@ func defaultKindHTTPClient() *http.Client {
 	return (&safefetch.Guard{}).Client(client)
 }
 
+func (r *KindResolver) rangeQuerySecret(pluginID string) func(string, http.RoundTripper) http.RoundTripper {
+	return func(rawURL string, transport http.RoundTripper) http.RoundTripper {
+		if !plugins.HasQuerySecret(rawURL) {
+			return transport
+		}
+		return r.mgr.QuerySecretTransport(pluginID, transport)
+	}
+}
+
 func (r *KindResolver) rangeBasicAuth(pluginID string, playback bool) func(context.Context, string, core.HTTPBasicAuth, int) (func(http.RoundTripper) http.RoundTripper, int, error) {
 	if r.mgr == nil {
 		return nil
@@ -1194,7 +1203,7 @@ func (r *KindResolver) kindVariantFor(src core.PlayableSource, rel core.Release,
 	switch strings.ToLower(strings.TrimSpace(src.Pattern)) {
 	case "file":
 		avail = core.VersionInstant
-	case "range", "direct", "download", "container":
+	case "range", "direct", "download", "container", kindstream.PatternPlugin:
 		if src.BlobRef != "" {
 			avail = core.VersionInstant
 		} else {
@@ -3100,7 +3109,11 @@ func (r *KindResolver) kindstreamDeps(ctx context.Context, rec pluginitems.KindR
 	}
 	return kindstream.Deps{
 		LimitRangeTransport: r.mgr.LimitRangeTransport,
+		RangeQuerySecret:    r.rangeQuerySecret(rec.PluginID),
 		RangeBasicAuth:      r.rangeBasicAuth(rec.PluginID, true),
+		OpenPlugin: func(ctx context.Context, ref string, size int64) (func(context.Context, int64, int) ([]byte, error), func(), error) {
+			return r.mgr.OpenByteSource(ctx, rec.PluginID, ref, size)
+		},
 		OpenFile: func(ctx context.Context, src core.PlayableSource) (kindstream.ByteSource, error) {
 			if hk := r.catalog.lookupHostKind(rec.PluginID, rec.KindKey); hk != nil {
 				file, err := openHostFile(hk, src)
@@ -4671,6 +4684,12 @@ func playableSourceRelease(src core.PlayableSource, defaultTitle string) core.Re
 		synthetic = false
 	}
 	filename := strings.TrimSpace(src.Path)
+	if strings.EqualFold(strings.TrimSpace(src.Pattern), kindstream.PatternPlugin) {
+		filename = filepath.Base(strings.TrimSpace(src.ByteSourceName))
+		parseName = firstNonEmpty(parseName, filename)
+		name = firstNonEmpty(src.Label, filename, defaultTitle, "kind-stream")
+		synthetic = false
+	}
 	if filename == "" && src.Container != nil {
 		filename = src.Container.Member
 	}

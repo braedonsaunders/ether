@@ -172,9 +172,10 @@ type KindChangePage struct {
 
 // KindChangesRequest is Ether's delta-feed request.
 type KindChangesRequest struct {
-	Kind   string `json:"-"`
-	Cursor string `json:"cursor,omitempty"`
-	Limit  int    `json:"limit,omitempty"`
+	Kind     string `json:"-"`
+	Cursor   string `json:"cursor,omitempty"`
+	Limit    int    `json:"limit,omitempty"`
+	OnDemand bool   `json:"onDemand,omitempty"`
 }
 
 // SourceQuery asks Ether to find sources (Host.ResolveSources).
@@ -598,7 +599,9 @@ type PlayableAudioFacts struct {
 // carry {itemIndex}, {pageNumber}, {byteStart}, {byteEnd} and {byteRange}
 // placeholders that Ether substitutes.
 type PlayableSource struct {
-	HTTPBasicAuth *HTTPBasicAuth `json:"httpBasicAuth,omitempty"`
+	ByteSourceRef  string         `json:"byteSourceRef,omitempty"`
+	ByteSourceName string         `json:"byteSourceName,omitempty"`
+	HTTPBasicAuth  *HTTPBasicAuth `json:"httpBasicAuth,omitempty"`
 	// Connections requests up to six parallel reads. Zero uses one for ordinary
 	// range sources. Authenticated shares default to two.
 	Connections int    `json:"connections,omitempty"`

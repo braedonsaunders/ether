@@ -47,6 +47,17 @@ type PluginItemView struct {
 	Unavailable  *core.ItemUnavailable
 }
 
+func (s *Service) queueOwnerLibraryOpen(ctx context.Context, viewer *core.User, lib core.Library) {
+	if !frontend.IsPluginLibraryOpen(ctx) || viewer == nil || !viewer.IsOwner || lib.Source != core.LibraryPlugin || s.pluginTitlesHidden(viewer) {
+		return
+	}
+	if opener, ok := s.d.PluginLibraries.(interface {
+		QueueLibraryOpen(context.Context, core.Library)
+	}); ok {
+		opener.QueueLibraryOpen(ctx, lib)
+	}
+}
+
 // PluginLibraries supplies unified library metadata (builtin, filter, and
 // plugin) and store-backed plugin item operations to Service without coupling
 // package experience to plugins, pluginitems, or libraries.
@@ -2959,6 +2970,7 @@ func (s *Service) pluginLibraryCandidateRowsForTab(ctx context.Context, v *core.
 		rowScanLimit = 5_000
 		browseBudget = 2 * time.Second
 	)
+	s.queueOwnerLibraryOpen(ctx, v, lib)
 	tabID = strings.TrimSpace(tabID)
 	firstRecTabID := pluginFirstRecommendedTabID(p.Tabs)
 	isDefaultTab := tabID == "" || tabID == firstRecTabID

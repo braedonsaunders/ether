@@ -207,9 +207,10 @@ func (m Manifest) RuntimeKind() string {
 // RuntimeDecl declares how a plugin runs: hosted (Entry JS or Module WASM)
 // or remote (the manifest URL or a tunnel is the endpoint).
 type RuntimeDecl struct {
-	Kind   string         `json:"kind"` // "hosted" or "remote"
-	Entry  string         `json:"entry,omitempty"`
-	Module string         `json:"module,omitempty"`
+	Kind   string `json:"kind"` // "hosted" or "remote"
+	Entry  string `json:"entry,omitempty"`
+	Module string `json:"module,omitempty"`
+
 	Limits *RuntimeLimits `json:"limits,omitempty"`
 }
 
@@ -273,12 +274,21 @@ type ScheduleEntry struct {
 
 // Permissions is what a plugin asks for; anything not declared is denied
 // (SPEC §5.4). Empty means none.
+// TCPPermission lists exact addresses (or "operator" for owner-entered addresses).
+type TCPPermission struct {
+	Playback        bool     `json:"playback,omitempty" yaml:"playback,omitempty"`
+	Destinations    []string `json:"destinations" yaml:"destinations"`
+	CASetting       string   `json:"caSetting,omitempty" yaml:"caSetting,omitempty"`
+	InsecureSetting string   `json:"insecureSetting,omitempty" yaml:"insecureSetting,omitempty"`
+}
+
 type Permissions struct {
-	Network     []string    `json:"network,omitempty" yaml:"network,omitempty"`
-	Catalog     string      `json:"catalog,omitempty" yaml:"catalog,omitempty"` // ""|none|read
-	Viewers     ViewerPerms `json:"viewers,omitempty" yaml:"viewers,omitempty"`
-	Collections string      `json:"collections,omitempty" yaml:"collections,omitempty"` // ""|none|write
-	Folders     string      `json:"folders,omitempty" yaml:"folders,omitempty"`         // ""|none|read
+	TCP         *TCPPermission `json:"tcp,omitempty" yaml:"tcp,omitempty"`
+	Network     []string       `json:"network,omitempty" yaml:"network,omitempty"`
+	Catalog     string         `json:"catalog,omitempty" yaml:"catalog,omitempty"` // ""|none|read
+	Viewers     ViewerPerms    `json:"viewers,omitempty" yaml:"viewers,omitempty"`
+	Collections string         `json:"collections,omitempty" yaml:"collections,omitempty"` // ""|none|write
+	Folders     string         `json:"folders,omitempty" yaml:"folders,omitempty"`         // ""|none|read
 	// Sources lets a kind resolver ask Ether to find bytes through the
 	// owner's indexers and debrid accounts (spec §4.5).
 	Sources string `json:"sources,omitempty" yaml:"sources,omitempty"` // ""|none|search|acquire
@@ -1283,9 +1293,15 @@ const (
 // only for a resolver-only kind, which owns no item sync; a catalog
 // provider must pick pull or push.
 type KindSyncDecl struct {
-	Mode    string `json:"mode"`              // pull|push
-	Refresh string `json:"refresh,omitempty"` // at least 15m, pull only
-	Undo    string `json:"undo,omitempty"`    // snapshots|ids, push only
+	Mode    string            `json:"mode"`              // pull|push
+	Refresh string            `json:"refresh,omitempty"` // at least 15m, pull only
+	OnOpen  *KindOpenSyncDecl `json:"onOpen,omitempty"`
+	Undo    string            `json:"undo,omitempty"` // snapshots|ids, push only
+}
+
+// KindOpenSyncDecl opts a pull library into refresh on an owner visit.
+type KindOpenSyncDecl struct {
+	Job string `json:"job,omitempty"` // optional /ether/job/ name to prepare the catalogue
 }
 
 // KindCacheDecl is the per-library blob cache budget (§5.4).
@@ -1792,11 +1808,12 @@ type StreamWaitPolicy struct {
 
 // FetchRequest is one plugin outbound HTTP call.
 type FetchRequest struct {
-	TimeoutMS int64             `json:"timeoutMs,omitempty"`
-	Method    string            `json:"method"`
-	URL       string            `json:"url"`
-	Headers   map[string]string `json:"headers,omitempty"`
-	Body      []byte            `json:"body,omitempty"`
+	HTTPBasicAuth *core.HTTPBasicAuth `json:"httpBasicAuth,omitempty"`
+	TimeoutMS     int64               `json:"timeoutMs,omitempty"`
+	Method        string              `json:"method"`
+	URL           string              `json:"url"`
+	Headers       map[string]string   `json:"headers,omitempty"`
+	Body          []byte              `json:"body,omitempty"`
 	// KeepHeadersOnRedirect lists optional host or wildcard (*.example.org)
 	// patterns (within permissions.network / granted hosts) that may keep
 	// credentials and caller headers across redirects when the target is not

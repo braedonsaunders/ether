@@ -486,7 +486,7 @@ func (m *Manager) handleGet(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 	d.Permissions.Grants = g
-	d.Permissions.NeedsOperatorHosts = DeclaresOperatorHosts(rec.Manifest)
+	d.Permissions.NeedsOperatorHosts = needsOperatorAddresses(rec.Manifest)
 	d.BlockedLocalHosts = m.BlockedLocalHosts(id)
 	if d.Permissions.NeedsOperatorHosts {
 		// Privacy reports hostnames, like ObservedHosts. The original grants,

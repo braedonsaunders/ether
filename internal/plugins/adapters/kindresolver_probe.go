@@ -396,6 +396,7 @@ func (r *KindResolver) ProbeMedia(ctx context.Context, pluginID string, src core
 
 	probeDeps := kindstream.Deps{
 		LimitRangeTransport: r.mgr.LimitRangeTransport,
+		RangeQuerySecret:    r.rangeQuerySecret(pluginID),
 		RangeBasicAuth:      r.rangeBasicAuth(pluginID, false),
 		HTTP:                r.http,
 		OpenRelease: func(octx context.Context, hint core.ReleaseHint) (core.MediaSource, error) {

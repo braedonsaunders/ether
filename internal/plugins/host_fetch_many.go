@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/plugins/wasm"
 )
 
@@ -457,13 +458,14 @@ func FetchManyResultWire(results []FetchManyResult) []map[string]any {
 }
 
 type wireFetchRequest struct {
-	Method                string            `json:"method"`
-	URL                   string            `json:"url"`
-	Headers               map[string]string `json:"headers"`
-	Body                  string            `json:"body"`
-	BodyBase64            string            `json:"bodyBase64"`
-	TimeoutMS             int64             `json:"timeoutMs"`
-	KeepHeadersOnRedirect []string          `json:"keepHeadersOnRedirect"`
+	HTTPBasicAuth         *core.HTTPBasicAuth `json:"httpBasicAuth"`
+	Method                string              `json:"method"`
+	URL                   string              `json:"url"`
+	Headers               map[string]string   `json:"headers"`
+	Body                  string              `json:"body"`
+	BodyBase64            string              `json:"bodyBase64"`
+	TimeoutMS             int64               `json:"timeoutMs"`
+	KeepHeadersOnRedirect []string            `json:"keepHeadersOnRedirect"`
 }
 
 func (w wireFetchRequest) toFetchRequest() (FetchRequest, *wasm.Fault) {
@@ -480,6 +482,7 @@ func (w wireFetchRequest) toFetchRequest() (FetchRequest, *wasm.Fault) {
 		body = decoded
 	}
 	return FetchRequest{
+		HTTPBasicAuth:         w.HTTPBasicAuth,
 		Method:                method,
 		URL:                   w.URL,
 		Headers:               w.Headers,

@@ -170,7 +170,11 @@ export function FolderSourceRows({
         {children}
         {roots.data?.map((root) => {
           const isScanning = scanning(root);
-          const scanLabel = folderScanLabel(root);
+          const folderManager = inSourcesTab ? root.folderManager : undefined;
+          const showScanProgress = isScanning && !folderManager;
+          const scanLabel = folderManager
+            ? t("Kept up to date by {name}", { name: folderManager })
+            : folderScanLabel(root);
           const offlineReason = root.online ? undefined : plainOfflineReason(root.offlineReason);
           const changeFolder = () => setDrawer({ root, mode: "change" });
           const separator = inSourcesTab ? <span aria-hidden>·</span> : null;
@@ -181,11 +185,11 @@ export function FolderSourceRows({
               <span title={offlineReason}>
                 {!root.online
                   ? t("Offline")
-                  : isScanning
+                  : showScanProgress
                     ? (scanLabel ?? t("Scanning…"))
                     : t("Online")}
               </span>
-              {root.online && !isScanning && scanLabel ? (
+              {root.online && !showScanProgress && scanLabel ? (
                 <span className="inline-flex gap-x-2">
                   {separator}
                   {scanLabel}

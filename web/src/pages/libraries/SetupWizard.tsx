@@ -336,6 +336,7 @@ function SetupSteps({
                     }}
                     path={`settings.${key}`}
                     errors={fieldErrors}
+                    loadOptions={searchOptions}
                     searchOptions={searchOptions}
                     formValues={values}
                     value={values[key]}

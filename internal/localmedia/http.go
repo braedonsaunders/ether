@@ -19,11 +19,12 @@ import (
 // supply; both may be nil (preview/rescan then explain themselves).
 // ServiceFunc allows late-bound lookup when Service is nil.
 type HandlerDeps struct {
-	Service       *Service
-	ServiceFunc   func() *Service
-	FolderLibrary func(context.Context, core.LibraryID) error
-	Identifier    Identifier
-	Scanner       Scanner
+	Service        *Service
+	ServiceFunc    func() *Service
+	FolderLibrary  func(context.Context, core.LibraryID) error
+	FolderManagers func(context.Context, []Root) map[int64]string
+	Identifier     Identifier
+	Scanner        Scanner
 }
 
 // Handler is the owner console API for Local folders. The app mounts it as
@@ -190,14 +191,19 @@ func (h *handler) listRoots(w http.ResponseWriter, r *http.Request) {
 	}
 	type rootStatus struct {
 		Root
-		Progress *ScanProgress `json:"progress"`
+		Progress      *ScanProgress `json:"progress"`
+		FolderManager string        `json:"folderManager,omitempty"`
 	}
 	statuses := make([]rootStatus, 0, len(roots))
+	var managers map[int64]string
+	if h.deps.FolderManagers != nil {
+		managers = h.deps.FolderManagers(r.Context(), roots)
+	}
 	scanner, _ := h.deps.Scanner.(interface {
 		ScanProgress(int64) *ScanProgress
 	})
 	for _, root := range roots {
-		status := rootStatus{Root: root}
+		status := rootStatus{Root: root, FolderManager: managers[root.ID]}
 		if scanner != nil {
 			status.Progress = scanner.ScanProgress(root.ID)
 		}

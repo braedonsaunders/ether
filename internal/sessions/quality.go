@@ -210,7 +210,7 @@ func (b *Broker) adaptiveSet(ps *core.PlaySession, s *brokerSession, dec core.De
 func (b *Broker) adaptiveVariants(ps *core.PlaySession, s *brokerSession, base core.Decision, maxKbps int) (core.Decision, []core.QualityVariant, []core.QualityLimitation, string) {
 	var shared bool
 	if s.public.Protocol == "vela" {
-		base, shared = transcode.VelaAdaptiveBaseAudio(ps.Info, base, s.caps, maxKbps)
+		base, shared = transcode.VelaAdaptiveSelectedAudio(ps.Info, base, s.caps, maxKbps)
 	} else {
 		base, shared = transcode.AdaptiveAudio(ps.Info, base, s.caps)
 	}

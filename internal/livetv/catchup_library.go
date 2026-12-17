@@ -27,9 +27,9 @@ const (
 
 func (s *Service) archiveChannelPredicate() string {
 	if store.DialectOf(s.o.DB) == store.Postgres {
-		return postgresArchiveChannel
+		return postgresStreamArchive
 	}
-	return sqliteArchiveChannel
+	return sqliteStreamArchive
 }
 
 func (s *Service) searchArchiveChannels(ctx context.Context) ([]Channel, error) {

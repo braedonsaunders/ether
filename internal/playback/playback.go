@@ -118,6 +118,9 @@ type Deps struct {
 	// for (RemuxDB), from memory. It fills only versions Ether has not
 	// probed, and the facts stay Estimated.
 	ExternalMediaInfo func(title *core.Title, rel core.Release, filePath string) (core.MediaInfo, bool)
+	// ArrPlaybackFacts returns indexed stream facts and whether a recording
+	// is Arr-managed, including when its import has yet to fill in facts.
+	ArrPlaybackFacts func(context.Context, core.Release) (core.MediaInfo, bool)
 	// ProbeDeferredLocal reads media facts for a local release on first use.
 	ProbeDeferredLocal func(context.Context, core.Release) (core.MediaInfo, bool)
 	// ContentIDOf maps a release ID to its known W116 content ID in memory.

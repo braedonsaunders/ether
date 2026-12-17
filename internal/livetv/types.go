@@ -176,22 +176,23 @@ type Channel struct {
 	// Private channels are hidden from every viewer whose policy does not
 	// grant them: a restricted viewer needs it in Channels, an unrestricted
 	// one in Granted. Owners always see them.
-	Private               bool               `json:"private,omitempty"`
-	Number                string             `json:"number"`
-	Name                  string             `json:"name"`
-	Kind                  string             `json:"kind"` // virtual or iptv
-	Enabled               bool               `json:"enabled"`
-	HiddenApps            []string           `json:"hiddenApps,omitempty"` // explicit per-channel hides (override OwnerGroup.Apps)
-	ShownApps             []string           `json:"shownApps,omitempty"`  // explicit per-channel shows (override OwnerGroup.Apps hides)
-	Favorite              bool               `json:"favorite"`
-	Logo                  string             `json:"logo,omitempty"`
-	LogoMatched           bool               `json:"logoMatched,omitempty"`
-	CustomLogo            bool               `json:"customLogo,omitempty"` // preserve owner logo across provider refresh
-	ProviderAdult         bool               `json:"providerAdult,omitempty"`
-	Rating                string             `json:"rating,omitempty"`
-	SourceID              string             `json:"sourceId,omitempty"`
-	GuideID               string             `json:"guideId,omitempty"`
-	TvgName               string             `json:"tvgName,omitempty"` // provider's label; a guide-matching hint
+	Private               bool     `json:"private,omitempty"`
+	Number                string   `json:"number"`
+	Name                  string   `json:"name"`
+	Kind                  string   `json:"kind"` // virtual or iptv
+	Enabled               bool     `json:"enabled"`
+	HiddenApps            []string `json:"hiddenApps,omitempty"` // explicit per-channel hides (override OwnerGroup.Apps)
+	ShownApps             []string `json:"shownApps,omitempty"`  // explicit per-channel shows (override OwnerGroup.Apps hides)
+	Favorite              bool     `json:"favorite"`
+	Logo                  string   `json:"logo,omitempty"`
+	LogoMatched           bool     `json:"logoMatched,omitempty"`
+	CustomLogo            bool     `json:"customLogo,omitempty"` // preserve owner logo across provider refresh
+	ProviderAdult         bool     `json:"providerAdult,omitempty"`
+	Rating                string   `json:"rating,omitempty"`
+	SourceID              string   `json:"sourceId,omitempty"`
+	GuideID               string   `json:"guideId,omitempty"`
+	TvgName               string   `json:"tvgName,omitempty"` // provider's label; a guide-matching hint
+	publicArchiveWindow   bool
 	Archive               *ChannelArchive    `json:"archive,omitempty"`
 	StreamURL             string             `json:"streamUrl,omitempty"`     // owner API only
 	StreamSources         []StreamSource     `json:"streamSources,omitempty"` // ordered inputs; independent of channel/guide identity

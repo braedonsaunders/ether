@@ -22,6 +22,7 @@ type candidate struct {
 	audioWithinQuality bool
 	media              core.MediaInfo
 	rangeFit           int
+	hybridDV           bool
 	sourcePreferred    bool     // source routing deliberately selected this candidate as the leader
 	knownCachedHint    bool     // caller already knows this torrent candidate is cached on debrid
 	seasonEvidence     bool     // release names the requested season or episode of a named season
@@ -141,6 +142,8 @@ func (s *Service) optimisticCheck(r core.Release, nzb []byte) {
 	}()
 }
 
+const hybridDolbyVisionReason = "Prefers Dolby Vision with HDR10 fallback"
+
 const verifiedReuseReason = "Ether reused this release because it passed an earlier playback check."
 
 func (s *Service) resolution(key core.RatingKey, cands []candidate, winner int, nzb []byte, tr *Trace) *core.Resolution {
@@ -175,6 +178,11 @@ func (s *Service) resolution(key core.RatingKey, cands []candidate, winner int, 
 		res.SelectionDetail = tr.PlaybackReason
 	}
 	if tr.preferredRelease != cands[winner].rel.ID && !wct.Pinned {
+		if res.SelectionDetail == "" && cands[winner].hybridDV && slices.ContainsFunc(cands[winner+1:], func(peer candidate) bool {
+			return !tr.Candidates[peer.trace].Rejected && hybridRangeDecides(cands[winner], peer)
+		}) {
+			res.SelectionDetail = hybridDolbyVisionReason
+		}
 		if reason := preScoreWinnerReason(cands, winner, tr); reason != "" {
 			note := "ranked ahead of higher-scored release: " + reason
 			if !strings.Contains(wct.CompatibilityReason, note) {
@@ -522,14 +530,14 @@ func (s *Service) validateCandidates(ctx context.Context, cands []candidate, tr 
 			count = 1
 		} else {
 			// Keep a wave inside one policy tier and source band. It can
-			// sample several resolutions, but only quality peers can race
-			// each other to playback.
+			// sample several resolutions and picture ranges, but only
+			// quality peers can race each other to playback.
 			lead := cands[base]
 			same := 1
 			for same < count {
 				peer := cands[base+same]
 				if peer.rel.OpensOnDemand() || peer.keys.addonOrder > 0 ||
-					peer.keys.sourceBand != lead.keys.sourceBand || !samePreferenceTier(lead, peer) ||
+					peer.keys.sourceBand != lead.keys.sourceBand || !sameHealthRacePreferenceTier(lead, peer) ||
 					!releasepolicy.Equivalent(lead.policy, peer.policy) || !pluginKeysEqual(lead, peer) {
 					break
 				}

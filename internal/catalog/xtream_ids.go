@@ -158,7 +158,7 @@ INSERT INTO frontend_compact_ids(surface,kind,ref,id)
  WHERE t.type IN ('movie','show','season','episode')
  AND (SELECT i.id FROM frontend_compact_ids i
       WHERE i.surface='xtream' AND i.kind='item' AND i.ref=k.key::text) IS NULL
- ORDER BY k.position
+ ORDER BY k.key::text COLLATE "C"
  ON CONFLICT(surface,kind,ref) DO NOTHING`, r.lastID-int64(len(r.keys)), r.keys)
 	return err
 }

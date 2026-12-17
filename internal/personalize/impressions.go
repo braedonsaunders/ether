@@ -255,6 +255,8 @@ func (e *Engine) kindOfHub(hubID string) string {
 
 func parseHubKind(hubID string) string {
 	switch {
+	case core.IsLiveHomeSource(hubID):
+		return hubID
 	case hubID == "home.continue" || hubID == "continueWatching" || strings.Contains(hubID, ".inprogress"):
 		return KindContinue
 	case strings.Contains(hubID, ".recentlyadded"):

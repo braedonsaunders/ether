@@ -134,6 +134,14 @@ function stepAsideCauseText(a: PMSStepAsideExplanation): string {
         : t("Hidden on Plex apps: {server} has every aired episode of this show.", {
             server: a.servers.join(", ") || t("your server"),
           });
+    case "server_offline":
+      return t(
+        "Ether has been unable to reach {server} since {time}. Ether’s copy is available again.",
+        {
+          server: a.servers.join(", ") || t("your server"),
+          time: when(a.unreachableSince ?? 0),
+        },
+      );
     case "missing_episodes":
       return t(
         "Still showing: {server} is missing {count} aired {episodes} of this show, so Ether keeps the whole show for them.",

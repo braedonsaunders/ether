@@ -990,11 +990,13 @@ func libraryKeySlug(s string) string {
 	return b.String()
 }
 
-// HTTPBasicAuth references current plugin settings for an HTTPS range source.
+// HTTPBasicAuth references current plugin settings for an authenticated share.
 type HTTPBasicAuth struct {
-	AddressSetting  string `json:"addressSetting"`
-	UsernameSetting string `json:"usernameSetting"`
-	PasswordSecret  string `json:"passwordSecret"`
+	AddressSetting   string `json:"addressSetting"`
+	UsernameSetting  string `json:"usernameSetting"`
+	PasswordSecret   string `json:"passwordSecret"`
+	UsernameSecret   string `json:"usernameSecret,omitempty"`
+	AllowPrivateHTTP bool   `json:"allowPrivateHttp,omitempty"`
 }
 
 // PlayableAudioFacts supplies optional facts about the audio file selected
@@ -1012,7 +1014,9 @@ type PlayableAudioFacts struct {
 // PlayableSource is one candidate way to acquire bytes for a KindItem or one of
 // its parts (spec §4.1). Multiple sources are tried in order.
 type PlayableSource struct {
-	HTTPBasicAuth *HTTPBasicAuth `json:"httpBasicAuth,omitempty"`
+	ByteSourceRef  string         `json:"byteSourceRef,omitempty"`
+	ByteSourceName string         `json:"byteSourceName,omitempty"`
+	HTTPBasicAuth  *HTTPBasicAuth `json:"httpBasicAuth,omitempty"`
 	// Connections requests up to six parallel reads. Zero uses one for ordinary
 	// range sources. Authenticated shares default to two.
 	Connections int    `json:"connections,omitempty"`

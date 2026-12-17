@@ -348,7 +348,7 @@ func (i *instance) pluginLibraryRows(r *http.Request, v *frontend.Viewer, placem
 	if !plugin {
 		return frontend.PluginShelfRows{}, false, nil
 	}
-	result, err := reader.PluginLibraryRows(r.Context(), v, device(r), view, "")
+	result, err := reader.PluginLibraryRows(frontend.WithPluginLibraryOpen(r.Context()), v, device(r), view, "")
 	if err != nil {
 		return frontend.PluginShelfRows{}, true, err
 	}

@@ -23,7 +23,7 @@ var (
 		{kind: KindContinue}, {kind: KindUpNext}, {kind: KindTop10Today}, {kind: KindNewReleases}, trendingWeek, {kind: SourceNetworks},
 		{kind: KindTop10}, {kind: KindBecause}, {kind: KindNewThisWeek},
 		{kind: KindNewSeasons}, {kind: KindWatchlist}, {kind: KindPopular}, {kind: KindPopularServer}, {kind: KindRecentlyAdded},
-		{kind: KindCrowd}, {kind: KindShowcase}, {kind: KindComfort}, {kind: KindShortOnTime}, {kind: KindLive},
+		{kind: KindCrowd}, {kind: KindShowcase}, {kind: KindComfort}, {kind: KindShortOnTime}, {kind: core.LiveHomeFavourites}, {kind: core.LiveHomeForYou},
 	}
 	moviesTemplate = []templateRow{
 		{kind: KindContinue}, {kind: KindTop10Today}, {kind: KindNewReleases}, trendingWeek, {kind: KindTrendingTaste}, {kind: KindTop10},

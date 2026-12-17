@@ -177,6 +177,16 @@ type HomeRowLayoutGate interface {
 	HomeRowEnabled(context.Context, *User, HubContext, string) bool
 }
 
+// LiveDiscoveryGate reports whether the Live TV provider can show On Now.
+type LiveDiscoveryGate interface {
+	LiveDiscoveryEnabled(context.Context, *User, HubContext) bool
+}
+
+// LegacyLiveHomeGate reports whether the original On Now row is configured on Home.
+type LegacyLiveHomeGate interface {
+	LegacyLiveHomeEnabled(context.Context, *User, HubContext) bool
+}
+
 // HomeRowPositionReader reports the saved position of an active pinned Home row.
 type HomeRowPositionReader interface {
 	HomeRowPinnedPosition(context.Context, *User, HubContext, string) int

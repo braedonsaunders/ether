@@ -867,6 +867,24 @@ func (s *Server) writePlayQueue(w http.ResponseWriter, r *http.Request, pq playQ
 			}
 		}
 	}
+	// Only the selected song can open its album for artwork. Reading queue
+	// rows in bulk stays a stored-only operation.
+	if selected := byKey[selItem.Key]; selected != nil && selected.ItemRef.Plugin() == "ether.music" && selected.BackdropPath == "" {
+		if track, ok := selected.MusicTrack(); ok && track.Album.Key != 0 && track.Album.BackdropPath == "" && track.Artist.BackdropPath == "" {
+			albumCtx := frontend.WithColdDetail(ctx, track.Album.Key)
+			if album, err := s.kindItem(albumCtx, pr, track.Album.Key); err == nil && album.BackdropPath != "" {
+				updated := *selected
+				updated.MediaParents = append([]frontend.TitleParent(nil), selected.MediaParents...)
+				for i := range updated.MediaParents {
+					if updated.MediaParents[i].Key == album.Key {
+						updated.MediaParents[i].BackdropPath = album.BackdropPath
+						updated.MediaParents[i].UpdatedAt = album.UpdatedAt
+					}
+				}
+				byKey[selItem.Key] = &updated
+			}
+		}
+	}
 	targetItem := selItem
 	if center >= 0 && center < len(pq.Items) {
 		targetItem = pq.Items[center]

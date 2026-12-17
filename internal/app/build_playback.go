@@ -122,6 +122,12 @@ func (a *App) buildPlayback(ctx context.Context, cfg config.Config) error {
 			}
 			return meta.Path, meta.Size, true
 		},
+		ArrPlaybackFacts: func(ctx context.Context, rel core.Release) (core.MediaInfo, bool) {
+			if svc := a.localMediaService(); svc != nil {
+				return svc.ArrPlaybackFacts(ctx, rel)
+			}
+			return core.MediaInfo{}, false
+		},
 		ProbeDeferredLocal: func(ctx context.Context, rel core.Release) (core.MediaInfo, bool) {
 			return a.probeDeferredLocal(ctx, rel, true)
 		},

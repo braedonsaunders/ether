@@ -65,6 +65,11 @@ func androidMediaBrowser(c core.ClientCaps) bool {
 	return (c.Protocol == "jellyfin" || c.Protocol == "emby") && caps.AndroidMobile(c)
 }
 
+type hlsSeekHandover struct {
+	session *brokerSession
+	output  *transcode.Session
+}
+
 func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id string, req frontend.StreamRequest) (_ string, streamErr error) {
 	streamReqStarted := time.Now()
 	if (req.AudioStream != nil || req.SubtitleStream != nil) && req.Format != frontend.StreamHLS && req.Format != frontend.StreamDASH {
@@ -775,7 +780,44 @@ func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id s
 	if req.Format == frontend.StreamHLS && s.acceptsHLSMedia() {
 		defer b.markStreamReplacing(id)()
 	}
-	if err := b.stopBeforeStream(ctx, id, req); err != nil {
+	var outgoing *transcode.Session
+	var finishHandover func()
+	if req.FinishHLSHandover != nil && req.LazyStart && req.Format == frontend.StreamHLS &&
+		s.public.Protocol == "vela" && s.format == frontend.StreamHLS && !distributed &&
+		!ownsDistributed(remote, id) {
+		if _, local := b.deps.Transcoder.(*transcode.Manager); local {
+			old, _ := b.transcodeSession(id)
+			outgoing, _ = old.(*transcode.Session)
+		}
+	}
+	if outgoing != nil {
+		request.PreviousHLS = outgoing
+		b.mu.Lock()
+		entry := b.sessions[id]
+		if entry == nil || b.closed {
+			b.mu.Unlock()
+			return "", core.ErrNotAvailable
+		}
+		handover := &hlsSeekHandover{session: s, output: outgoing}
+		entry.streamOutgoing = handover
+		b.mu.Unlock()
+		clear := func() {
+			b.mu.Lock()
+			if entry.streamOutgoing == handover {
+				entry.streamOutgoing = nil
+			}
+			b.mu.Unlock()
+		}
+		defer func() {
+			if streamErr != nil {
+				clear()
+			}
+		}()
+		finishHandover = func() {
+			clear()
+			_ = outgoing.RetireEncoder()
+		}
+	} else if err := b.stopBeforeStream(ctx, id, req); err != nil {
 		return "", err
 	}
 	var hs core.HLSSession
@@ -843,6 +885,11 @@ func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id s
 	}
 
 	startHLSDur := time.Since(startHLSStarted)
+	if err == nil && hs != nil && finishHandover != nil {
+		// After install, always release the outgoing producer, even if the
+		// new session is concurrently being stopped.
+		*req.FinishHLSHandover = finishHandover
+	}
 	if err != nil || hs == nil {
 		if lease != nil {
 			lease.SealInput()
@@ -1774,6 +1821,13 @@ func (b *Broker) serveMediaAt(protocol frontend.Protocol, access *frontend.Sessi
 	playlist := acceptsHLS && ((len(tail) == 1 && name == "master.m3u8") || scopedPlaylist ||
 		(name == "index.m3u8" && (len(tail) == 1 || len(tail) == 2 && validRung(tail[0]))))
 	hs, ok := b.transcodeSession(s.public.ID)
+	if acceptsHLS {
+		b.mu.Lock()
+		if current := b.sessions[s.public.ID]; current != nil && current.streamOutgoing != nil {
+			s, hs, ok = current.streamOutgoing.session, current.streamOutgoing.output, true
+		}
+		b.mu.Unlock()
+	}
 	replacing := false
 	if (scopedHLS || playlist) && (!ok || hs == nil) {
 		replacing = b.waitForStreamReplacement(r.Context(), s.public.ID)

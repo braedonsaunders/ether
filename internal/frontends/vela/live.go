@@ -596,3 +596,28 @@ func validLiveGuideChannels(channels []string) bool {
 	}
 	return true
 }
+
+func (i *instance) setLiveChannelFavorite(w http.ResponseWriter, r *http.Request) {
+	v, _, err := i.viewer(r)
+	if err != nil {
+		fail(w, err, r)
+		return
+	}
+	favorites, ok := i.host.LiveTV.(frontend.LiveChannelFavorites)
+	if !ok {
+		i.unavailable(w, r)
+		return
+	}
+	var input struct {
+		Favorite *bool `json:"favorite"`
+	}
+	if body(r, &input) != nil || input.Favorite == nil {
+		problem(w, http.StatusBadRequest, "request", "invalid_request")
+		return
+	}
+	if err := favorites.SetChannelFavorite(r.Context(), v, r.PathValue("id"), *input.Favorite); err != nil {
+		fail(w, err, r)
+		return
+	}
+	send(w, http.StatusOK, object{"favorite": *input.Favorite})
+}

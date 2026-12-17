@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"net/http"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -13,6 +14,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/egress"
 	"github.com/braedonsaunders/ether/internal/experience"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/plugins"
 )
 
 // newSharedArtwork composes domain services without constructing a protocol server.
@@ -233,16 +235,28 @@ func (a *App) sharedPluginArtworkItem(ctx context.Context, viewer *core.User, _ 
 }
 
 func (a *App) readPluginArtworkURL(ctx context.Context, libraryID core.LibraryID, rawURL string) ([]byte, string, error) {
-	if a.images == nil || a.libraries == nil || a.pluginsRT == nil || a.pluginsRT.mgr == nil {
+	if a.libraries == nil {
 		return nil, "", core.ErrNotAvailable
 	}
 	library, err := a.libraries.Get(ctx, libraryID)
 	if err != nil || library.PluginID == "" {
 		return nil, "", core.ErrNotFound
 	}
-	scope, authorize, err := a.pluginsRT.mgr.ArtworkNetworkPolicy(ctx, library.PluginID, rawURL)
+	return a.readPluginArtworkForPlugin(ctx, library.PluginID, rawURL)
+}
+
+func (a *App) readPluginArtworkForPlugin(ctx context.Context, pluginID, rawURL string) ([]byte, string, error) {
+	if a.images == nil || a.pluginsRT == nil || a.pluginsRT.mgr == nil {
+		return nil, "", core.ErrNotAvailable
+	}
+	scope, authorize, err := a.pluginsRT.mgr.ArtworkNetworkPolicy(ctx, pluginID, rawURL)
 	if err != nil {
 		return nil, "", err
+	}
+	if plugins.HasQuerySecret(rawURL) {
+		return a.images.GetPluginArtworkURL(ctx, rawURL, scope, authorize, func(base http.RoundTripper) http.RoundTripper {
+			return a.pluginsRT.mgr.QuerySecretTransport(pluginID, base)
+		})
 	}
 	return a.images.GetPluginArtworkURL(ctx, rawURL, scope, authorize)
 }

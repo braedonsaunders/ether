@@ -165,6 +165,7 @@ type cacheUsenetBand struct {
 	edition         string
 	stereo          bool
 	videoPenalty    int
+	hybridDV        bool
 	sourceBand      int
 	viewerSubtitles bool
 }
@@ -172,7 +173,7 @@ type cacheUsenetBand struct {
 func cacheBand(c candidate) cacheUsenetBand {
 	return cacheUsenetBand{
 		audioEvidence: c.audioEvidence, wantedAudio: c.trackPreference > 0, langRank: c.langRank,
-		edition: c.rel.Info.Edition, stereo: c.preferredStereo, videoPenalty: c.videoPenalty,
+		edition: c.rel.Info.Edition, stereo: c.preferredStereo, videoPenalty: c.videoPenalty, hybridDV: c.hybridDV,
 		sourceBand: c.keys.sourceBand, viewerSubtitles: c.hasViewerSubtitles,
 	}
 }

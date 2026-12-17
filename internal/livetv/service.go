@@ -3252,7 +3252,7 @@ func encodeImportedChannels(channels []Channel) ([]string, [][]byte, error) {
 	ids := make([]string, 0, len(channels))
 	encoded := make([][]byte, 0, len(channels))
 	for _, c := range channels {
-		b, err := json.Marshal(c)
+		b, err := marshalStoredChannel(c)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -3280,6 +3280,12 @@ func (s *Service) prepareImportedChannels(src Source, fetched Fetched, cs []Chan
 			c.ProviderGuideID = c.GuideID
 			if err := s.sealArchive(&c, oldByID[c.ID]); err != nil {
 				return nil, err
+			}
+			c.StreamSources = slices.Clone(c.StreamSources)
+			for i := range c.StreamSources {
+				if c.StreamSources[i].ID == stableID(c.ID, "playlist") {
+					c.StreamSources[i].setArchive(c.nativeArchive(src.ArchiveTimezone))
+				}
 			}
 		}
 		if previous, ok := oldByID[c.ID]; ok {
@@ -3317,6 +3323,7 @@ func (s *Service) prepareImportedChannels(src Source, fetched Fetched, cs []Chan
 				// A fallback fetch contains no new provider inputs. Use the
 				// latest stored inputs, including edits made during the fetch.
 				c.StreamSources, c.StreamURL = previous.StreamSources, previous.StreamURL
+				c.Archive = previous.Archive
 			} else if fetched.AddonInputs {
 				c.StreamSources = mergeAddonStreams(c.StreamSources, previous.StreamSources)
 			} else {
@@ -3406,7 +3413,7 @@ func (s *Service) sourceGuideFilter(ctx context.Context, src Source, playlist []
 	if hasChannels {
 		filter.IDs = map[string]struct{}{}
 	}
-	add := func(c Channel, id string) {
+	add := func(id string, archiveDays int) {
 		id = strings.ToLower(strings.TrimSpace(id))
 		if id == "" {
 			return
@@ -3414,7 +3421,7 @@ func (s *Service) sourceGuideFilter(ctx context.Context, src Source, playlist []
 		if filter.IDs != nil {
 			filter.IDs[id] = struct{}{}
 		}
-		if days := min(c.ArchiveDays(), 30); days > 1 {
+		if days := min(archiveDays, 30); days > 1 {
 			from := now.Add(-time.Duration(days) * 24 * time.Hour)
 			if previous, ok := filter.ArchiveFrom[id]; !ok || from.Before(previous) {
 				filter.ArchiveFrom[id] = from
@@ -3424,23 +3431,32 @@ func (s *Service) sourceGuideFilter(ctx context.Context, src Source, playlist []
 	inPlaylist := make(map[string]Channel, len(playlist))
 	for _, c := range playlist {
 		inPlaylist[c.ID] = c
-		add(c, c.GuideID)
 	}
 	stored, err := s.allChannels(ctx)
 	if err != nil {
 		return guideFilter{}, err
 	}
 	for _, c := range stored {
-		if guideSource(c) != src.ID {
-			continue
-		}
 		if next, ok := inPlaylist[c.ID]; c.SourceID == src.ID && ok {
+			delete(inPlaylist, c.ID)
+			id, sourceID := next.GuideID, guideSource(next)
 			if guidePinned(c) {
-				add(next, c.GuideID)
+				id, sourceID = c.GuideID, guideSource(c)
+			}
+			if sourceID == src.ID {
+				// The stored inputs can extend the window for the refreshed mapping.
+				add(id, max(next.ArchiveDays(), c.ArchiveDays()))
 			}
 			continue
 		}
-		add(c, c.GuideID)
+		if guideSource(c) == src.ID {
+			add(c.GuideID, c.ArchiveDays())
+		}
+	}
+	for _, c := range inPlaylist {
+		if guideSource(c) == src.ID {
+			add(c.GuideID, c.ArchiveDays())
+		}
 	}
 	return filter, nil
 }

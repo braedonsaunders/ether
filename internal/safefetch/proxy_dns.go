@@ -47,6 +47,11 @@ func ValidatePublicURLForProxy(ctx context.Context, rawURL string, cap egress.Ca
 	return (&Guard{}).validatePublicDestination(ctx, req.URL)
 }
 
+func privateIPLiteral(host string) bool {
+	ip, err := netip.ParseAddr(host)
+	return err == nil && ip.IsPrivate() && ip.Zone() == ""
+}
+
 func localProxyName(host string) bool {
 	return host == "localhost" || strings.HasSuffix(host, ".localhost") ||
 		strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".lan")

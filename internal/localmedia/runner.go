@@ -2,6 +2,7 @@ package localmedia
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -56,7 +57,8 @@ type RunnerOptions struct {
 	// ArrForRoot returns Arr-asserted identities keyed by path
 	// relative to the root, for the files an Arr manages. Best
 	// effort: an error is logged and matching falls back to Ether.
-	ArrForRoot func(ctx context.Context, root Root) (map[string]identify.ArrInfo, error)
+	ArrForRoot     func(ctx context.Context, root Root) (map[string]identify.ArrInfo, error)
+	ArrManagesRoot func(context.Context, Root) bool
 	// ArrForPreview can restrict filesystem lookups to the sampled files.
 	ArrForPreview func(ctx context.Context, root Root, entries []Entry) (map[string]identify.ArrInfo, error)
 	// ResolveNFO supplies a catalogue ID for a match whose NFO only
@@ -146,6 +148,7 @@ type scanRunState struct {
 	verifiedDevice   string
 	verifiedNetwork  bool
 	deferMediaProbe  bool
+	arrManagesRoot   bool
 	progress         ScanProgress // guarded by Runner.mu
 	ctx              context.Context
 	rootID           int64
@@ -154,6 +157,8 @@ type scanRunState struct {
 	changedDirs      map[string]bool
 	nfoDirs          map[string]bool
 	newProbeFailures map[int64]bool // failed during pre-match review on an explicit rescan
+	arr              map[string]identify.ArrInfo
+	indexed          map[string]scan.IndexedFile
 }
 
 // ScanProgress reports active work without consulting the store.
@@ -219,6 +224,16 @@ func NewRunner(svc *Service, opts RunnerOptions) *Runner {
 			}
 			return svc.mountLinkPaths(ctx, stored)
 		},
+		IndexedOnly: func(ctx context.Context) bool {
+			run, _ := ctx.Value(scanEpochKey{}).(*scanRunState)
+			return run != nil && run.arrManagesRoot
+		},
+		IndexedFiles: func(ctx context.Context, _ scan.Root) map[string]scan.IndexedFile {
+			if run, _ := ctx.Value(scanEpochKey{}).(*scanRunState); run != nil {
+				return run.indexed
+			}
+			return nil
+		},
 	}
 	return r
 }
@@ -230,6 +245,7 @@ func scanEntryToLocal(e scan.Entry) Entry {
 		RootID: e.RootID, RelPath: e.RelPath, Size: e.Size, ModTime: e.ModTime,
 		Key: FileKey{Volume: e.Key.Volume, Index: e.Key.Index}, Kind: Kind(e.Kind),
 		DiskRelPath: e.DiskRelPath, verifiedRootVolume: e.VerifiedRootVolume, contentSample: e.ContentSample,
+		Unreadable: e.Unreadable, indexed: e.IndexedFile,
 	}
 }
 
@@ -237,7 +253,7 @@ func localEntryToScan(e Entry) scan.Entry {
 	return scan.Entry{
 		RootID: e.RootID, RelPath: e.RelPath, Size: e.Size, ModTime: e.ModTime,
 		Key: scan.FileKey{Volume: e.Key.Volume, Index: e.Key.Index}, Kind: scan.Kind(e.Kind),
-		DiskRelPath: e.DiskRelPath, ContentSample: e.contentSample,
+		DiskRelPath: e.DiskRelPath, ContentSample: e.contentSample, Unreadable: e.Unreadable, IndexedFile: e.indexed,
 	}
 }
 
@@ -339,6 +355,68 @@ func (a scanStateAdapter) FileByKey(rootID string, key scan.FileKey) (scan.Entry
 	return e, !rows.Next(), rows.Err()
 }
 
+func (a scanStateAdapter) FileByIndexKey(rootID, key string) (scan.Entry, bool, error) {
+	ctx, id, err := a.ctx(rootID)
+	if err != nil {
+		return scan.Entry{}, false, err
+	}
+	rows, err := a.r.svc.db.QueryContext(ctx, `SELECT relpath, disk_relpath, key_volume, kind
+		FROM local_files WHERE root_id=? AND arr_file_key=? AND arr_file_key<>'' LIMIT 2`, id, key)
+	if err != nil {
+		return scan.Entry{}, false, err
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		return scan.Entry{}, false, rows.Err()
+	}
+	e := scan.Entry{RootID: rootID}
+	var volume int64
+	if err := rows.Scan(&e.RelPath, &e.DiskRelPath, &volume, &e.Kind); err != nil {
+		return scan.Entry{}, false, err
+	}
+	e.Key.Volume = uint64(volume) //nolint:gosec // stored bit pattern
+	return e, !rows.Next(), rows.Err()
+}
+
+func (a scanStateAdapter) FileByIndexPath(rootID, rel string) (scan.Entry, bool, error) {
+	ctx, id, err := a.ctx(rootID)
+	if err != nil {
+		return scan.Entry{}, false, err
+	}
+	e := scan.Entry{RootID: rootID, RelPath: rel}
+	var volume int64
+	err = a.r.svc.db.QueryRowContext(ctx, `SELECT disk_relpath, key_volume, kind FROM local_files WHERE root_id=? AND relpath=?`,
+		id, rel).Scan(&e.DiskRelPath, &volume, &e.Kind)
+	if errors.Is(err, sql.ErrNoRows) {
+		return scan.Entry{}, false, nil
+	}
+	e.Key.Volume = uint64(volume) //nolint:gosec // stored bit pattern
+	return e, err == nil, err
+}
+
+// IndexedDirectories includes directories with files that the current Arr
+// snapshot no longer lists. They must go through the ordinary listing once.
+func (a scanStateAdapter) IndexedDirectories(rootID string) ([]string, error) {
+	ctx, id, err := a.ctx(rootID)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := a.r.svc.db.QueryContext(ctx, `SELECT DISTINCT dir FROM local_files WHERE root_id=? AND arr_revision<>''`, id)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var dirs []string
+	for rows.Next() {
+		var dir string
+		if err := rows.Scan(&dir); err != nil {
+			return nil, err
+		}
+		dirs = append(dirs, dir)
+	}
+	return dirs, rows.Err()
+}
+
 // SampledFilesBySize uses the content index to find candidate old paths
 // without opening any of the files in the new listing.
 func (a scanStateAdapter) SampledFilesBySize(entry scan.Entry) ([]scan.Entry, error) {
@@ -405,7 +483,7 @@ func (a scanStateAdapter) RecentCopy(source scan.Entry) (scan.Entry, bool, error
 		dest.key_volume, dest.key_index, dest.created_at, dest.manual, dest.id, src.id
 		FROM local_files src JOIN local_files dest ON dest.root_id=src.root_id AND dest.kind=src.kind
 			AND dest.size=src.size AND dest.id<>src.id
-		WHERE src.root_id=? AND src.relpath=? AND src.content_sample=? AND dest.missing_since=0
+		WHERE src.root_id=? AND src.relpath=? AND src.content_sample=? AND dest.missing_since=0 AND dest.arr_revision=''
 			AND (dest.content_sample=src.content_sample OR (dest.content_sample='' AND dest.created_at>=?)) LIMIT 2`,
 		id, source.RelPath, source.ContentSample, run.binding.LastScanStarted.Unix())
 	if err != nil {
@@ -490,8 +568,23 @@ func (a scanSinkAdapter) Changes(ctx context.Context, batch []scan.Change) error
 		if _, seen := byRoot[id]; !seen {
 			order = append(order, id)
 		}
+		entry := scanEntryToLocal(c.Entry)
+		if run, _ := ctx.Value(scanEpochKey{}).(*scanRunState); run != nil && entry.indexed.IndexRevision != "" && c.Op != scan.Missing {
+			if info := run.arr[entry.RelPath].File; info != nil {
+				facts := info.Info
+				facts.Size, facts.FileSize = entry.Size, entry.Size
+				probe := NewProbe(facts)
+				probe.Info.Estimated = facts.Estimated
+				probe.FromArr = true
+				raw, err := probe.Marshal()
+				if err != nil {
+					return err
+				}
+				entry.arrProbe = string(raw)
+			}
+		}
 		byRoot[id] = append(byRoot[id], Change{
-			Op: Op(c.Op), Entry: scanEntryToLocal(c.Entry), FromRelPath: c.FromRelPath,
+			Op: Op(c.Op), Entry: entry, FromRelPath: c.FromRelPath,
 			volumeOnly: c.VolumeOnly,
 		})
 		if !c.VolumeOnly {
@@ -542,7 +635,11 @@ func (a scanSinkAdapter) RootStatus(st scan.RootStatus) error {
 		rs.deferMediaProbe = st.DeferMediaProbe
 		observed := rs.binding
 		observed.Network = st.Network
-		a.r.ensureObserver(life, st.RootID, observed)
+		if rs.arrManagesRoot {
+			life.stopObserver()
+		} else {
+			a.r.ensureObserver(life, st.RootID, observed)
+		}
 	}
 	return err
 }
@@ -770,6 +867,29 @@ func (r *Runner) run(ctx context.Context, rootID, dirRel string, mode scanMode, 
 	rs := &scanRunState{
 		rootID: root.ID, binding: root, changedDirs: map[string]bool{},
 		progress: ScanProgress{Phase: "walking"},
+	}
+	if r.opts.ArrForRoot != nil {
+		rs.arrManagesRoot = r.opts.ArrManagesRoot != nil && r.opts.ArrManagesRoot(ctx, root)
+		rs.arr, err = r.opts.ArrForRoot(ctx, root)
+		if err != nil {
+			return ScanSummary{}, err
+		}
+		rs.indexed = make(map[string]scan.IndexedFile)
+		for rel, info := range rs.arr {
+			if info.File == nil {
+				continue
+			}
+			raw, err := json.Marshal(info)
+			if err != nil {
+				return ScanSummary{}, err
+			}
+			if info.File.Info.Estimated {
+				// Reconcile older rows that stored incomplete Arr facts as a finished probe.
+				raw = append([]byte("estimated Arr media\x00"), raw...)
+			}
+			rs.indexed[rel] = scan.IndexedFile{IndexKey: info.File.Key, IndexedSize: info.File.Size, PreviousPath: info.File.PreviousPath, DiskRelPath: info.File.DiskRelPath,
+				IndexRevision: fmt.Sprintf("%x", sha256.Sum256(raw))}
+		}
 	}
 	ctx = context.WithValue(ctx, scanEpochKey{}, rs)
 	rs.ctx = ctx
@@ -1284,7 +1404,9 @@ func (r *Runner) identifyOptions(ctx context.Context, root Root) identify.Option
 		Searcher: r.opts.Searcher, EpisodeChecker: r.opts.EpisodeChecker,
 		AbsoluteMapper: r.opts.AbsoluteMapper,
 	}
-	if r.opts.ArrForRoot != nil {
+	if run, _ := ctx.Value(scanEpochKey{}).(*scanRunState); run != nil {
+		opts.Arr = run.arr
+	} else if r.opts.ArrForRoot != nil {
 		if arr, err := r.opts.ArrForRoot(ctx, root); err == nil {
 			opts.Arr = arr
 		} else if ctx.Err() == nil {
@@ -1410,12 +1532,13 @@ type backgroundProbe struct {
 	commitLock  *sync.Mutex
 	retryFailed bool
 	retryDir    string
+	arrOnly     bool
 }
 
 // probeChanged reads eligible files in batches, bounded per device and
 // behind the playback gate. The scan lock is only needed to save each result.
 func (r *Runner) probeChanged(ctx context.Context, root Root, retryFailed bool, retryDir string, newFailures map[int64]bool, pending map[string]bool, run *scanRunState) (bool, error) {
-	if r.opts.ProbeFile == nil || run.deferMediaProbe {
+	if r.opts.ProbeFile == nil {
 		return false, nil
 	}
 	if err := r.claimProbePass(ctx, run); err != nil {
@@ -1427,13 +1550,13 @@ func (r *Runner) probeChanged(ctx context.Context, root Root, retryFailed bool, 
 		close(run.probeDone)
 		r.mu.Unlock()
 	}()
-	pass := backgroundProbe{commitLock: r.svc.rootLock(root.ID), retryFailed: retryFailed, retryDir: retryDir}
+	pass := backgroundProbe{commitLock: r.svc.rootLock(root.ID), retryFailed: retryFailed, retryDir: retryDir, arrOnly: run.arrManagesRoot || run.deferMediaProbe}
 	var done, total int
 	links := sync.OnceValue(func() scan.LinkResolver { return r.svc.linkResolver(ctx, root) })
 	var after int64
 	var changed bool
 	for {
-		files, err := r.svc.filesNeedingProbe(ctx, root.ID, after, probeBatch, retryFailed, retryDir)
+		files, err := r.svc.filesNeedingProbe(ctx, root.ID, after, probeBatch, retryFailed, retryDir, pass.arrOnly)
 		if err != nil || len(files) == 0 {
 			if err == nil {
 				r.setScanProgress(run, "probing", done, done)
@@ -1443,7 +1566,7 @@ func (r *Runner) probeChanged(ctx context.Context, root Root, retryFailed bool, 
 		// Count once, after finding work. Unchanged roots skip the
 		// extra index walk entirely.
 		if after == 0 {
-			total, err = r.svc.countProbeCandidates(ctx, root.ID, retryFailed, retryDir)
+			total, err = r.svc.countProbeCandidates(ctx, root.ID, retryFailed, retryDir, pass.arrOnly)
 			if err != nil && ctx.Err() == nil {
 				r.log.DebugContext(ctx, "local folders probe count unavailable", "root", root.ID, "err", err)
 			}
@@ -1512,10 +1635,20 @@ func (r *Runner) NotifyPlayedForEpisode(fileID int64, episode core.EpisodeNumber
 	}
 	go func() {
 		defer r.wg.Done()
+		f, err := r.svc.GetFile(ctx, fileID)
+		if err != nil {
+			return
+		}
+		if f.ArrManaged() {
+			if r.opts.OnPlayed != nil {
+				r.opts.OnPlayed(ctx, f, episode)
+			}
+			return
+		}
 		if err := r.EnsureProbed(ctx, fileID); err != nil && ctx.Err() == nil {
 			r.log.Debug("played file probe failed", "file", fileID, "err", err)
 		}
-		f, err := r.svc.GetFile(ctx, fileID)
+		f, err = r.svc.GetFile(ctx, fileID)
 		if err != nil {
 			return
 		}
@@ -1527,7 +1660,7 @@ func (r *Runner) NotifyPlayedForEpisode(fileID int64, episode core.EpisodeNumber
 		if r.opts.OnPlayed != nil {
 			r.opts.OnPlayed(ctx, f, episode)
 		}
-		if next, ok, err := r.svc.NextEpisodeFile(ctx, fileID); err == nil && ok && next.MatchSource != "arr" {
+		if next, ok, err := r.svc.NextEpisodeFile(ctx, fileID); err == nil && ok && !next.ArrManaged() {
 			if err := r.EnsureProbed(ctx, next.ID); err != nil && ctx.Err() == nil {
 				r.log.Debug("next episode probe failed", "file", next.RelPath, "err", err)
 			}
@@ -1573,8 +1706,16 @@ func (r *Runner) ProbeDeferredRelease(ctx context.Context, rel core.Release, pla
 	if !ok || !rel.GrantedLocalFile() || r.opts.ProbeFile == nil {
 		return core.MediaInfo{}, false, nil
 	}
-	_, root, f, err := r.svc.playbackFilePath(ctx, fileID)
+	f, err := r.svc.GetFile(ctx, fileID)
 	if err != nil || !probeKindEligible(f.Kind) {
+		return core.MediaInfo{}, false, err
+	}
+	if f.ArrManaged() {
+		info, ok := r.svc.ReleaseMediaInfo(ctx, rel)
+		return info, ok, nil
+	}
+	_, root, f, err := r.svc.playbackFilePath(ctx, fileID)
+	if err != nil {
 		return core.MediaInfo{}, false, err
 	}
 	deferred, err := scan.DeferMediaProbe(root.Path)
@@ -1588,15 +1729,7 @@ func (r *Runner) ProbeDeferredRelease(ctx context.Context, rel core.Release, pla
 	if err := r.svc.validateRelease(ctx, f, stack, rel.GUID, rel.ID); err != nil {
 		return core.MediaInfo{}, false, err
 	}
-	if len(stack.members) == 0 {
-		err = r.ensureProbed(ctx, fileID, true)
-	} else {
-		for _, member := range stack.members {
-			if err = r.ensureProbed(ctx, member.id, true); err != nil {
-				break
-			}
-		}
-	}
+	err = r.probeReleaseFiles(ctx, fileID, stack)
 	if err != nil {
 		return core.MediaInfo{}, false, err
 	}
@@ -1614,6 +1747,18 @@ func (r *Runner) ProbeDeferredRelease(ctx context.Context, rel core.Release, pla
 	return info, ok, nil
 }
 
+func (r *Runner) probeReleaseFiles(ctx context.Context, fileID int64, stack stackManifest) error {
+	if len(stack.members) == 0 {
+		return r.ensureProbed(ctx, fileID, true)
+	}
+	for _, member := range stack.members {
+		if err := r.ensureProbed(ctx, member.id, true); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // EnsureProbed prepares a file during ordinary local-disk playback warming.
 func (r *Runner) EnsureProbed(ctx context.Context, fileID int64) error {
 	return r.ensureProbed(ctx, fileID, false)
@@ -1627,7 +1772,8 @@ func (r *Runner) ensureProbed(ctx context.Context, fileID int64, onDemand bool) 
 	if err != nil {
 		return err
 	}
-	if _, ok := ParseProbe(f.Probe); ok || (f.probeFailed && (onDemand || f.MatchSource != "arr")) {
+	if probe, ok := ParseProbe(f.Probe); f.ArrManaged() || ok && !probe.Info.Estimated ||
+		f.probeFailed && (onDemand || f.MatchSource != "arr") {
 		return nil
 	}
 	lock := r.svc.rootLock(f.RootID)
@@ -1639,7 +1785,8 @@ func (r *Runner) ensureProbed(ctx context.Context, fileID int64, onDemand bool) 
 	if err != nil {
 		return err
 	}
-	if _, ok := ParseProbe(f.Probe); ok || (f.probeFailed && (onDemand || f.MatchSource != "arr")) {
+	if probe, ok := ParseProbe(f.Probe); f.ArrManaged() || ok && !probe.Info.Estimated ||
+		f.probeFailed && (onDemand || f.MatchSource != "arr") {
 		return nil
 	}
 	root, err := r.svc.GetRoot(ctx, f.RootID)
@@ -1704,7 +1851,7 @@ func (r *Runner) probeOne(ctx context.Context, root Root, f File, links func() s
 	if pass != nil {
 		pass.commitLock.Lock()
 	}
-	out, err := r.svc.persistProbe(ctx, f, raw, pass != nil)
+	out, err := r.svc.persistProbe(ctx, f, raw)
 	if pass != nil {
 		pass.commitLock.Unlock()
 	}
@@ -1748,7 +1895,7 @@ func (r *Runner) readProbe(ctx context.Context, root Root, f File, links func() 
 		}
 	}
 	if pass != nil {
-		eligible, err := r.svc.isProbeCandidate(ctx, f, pass.retryFailed, pass.retryDir)
+		eligible, err := r.svc.isProbeCandidate(ctx, f, pass.retryFailed, pass.retryDir, pass.arrOnly)
 		if err != nil || !eligible {
 			return Probe{}, false, err
 		}
@@ -1760,15 +1907,24 @@ func (r *Runner) readProbe(ctx context.Context, root Root, f File, links func() 
 		return Probe{}, false, nil
 	}
 	// On-demand work may see a path replaced since the last scan.
-	checkVersion := onDemand && f.Kind == KindVideo
+	checkVersion := (onDemand || f.ArrManaged()) && f.Kind == KindVideo
 	if checkVersion && !probeVersionMatches(f, target) {
 		return Probe{}, false, nil
 	}
 	probe, err := r.opts.ProbeFile(ctx, target)
+	if f.ArrManaged() && err == nil {
+		video := probe.Info.Video()
+		if video == nil || video.Codec == "" || probe.Info.Duration <= 0 || probe.Info.Container == "" || probe.Info.Estimated {
+			err = errors.New("incomplete media facts for Arr file")
+		}
+	}
 	if checkVersion && !probeVersionMatches(f, target) {
 		return Probe{}, false, nil
 	}
-	if featureSize > 0 {
+	if f.ArrManaged() && f.Kind == KindVideo {
+		// Both version checks matched the scanner's stat of the mapped file.
+		probe.Info.Size, probe.Info.FileSize = f.Size, f.Size
+	} else if featureSize > 0 {
 		probe.Info.Size = featureSize
 	}
 	return probe, true, err

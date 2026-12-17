@@ -321,7 +321,11 @@ func (i *instance) catalog(w http.ResponseWriter, r *http.Request) {
 			catalogUnsupported(w, "Deep catalog windows require a letter boundary or a continuation.")
 			return
 		}
-		page, err = i.host.Experience.LibraryItems(frontend.WithClientCatalogueCount(r.Context()), v, device(r), view, query)
+		ctx := frontend.WithClientCatalogueCount(r.Context())
+		if !letterSeek {
+			ctx = frontend.WithPluginLibraryOpen(ctx)
+		}
+		page, err = i.host.Experience.LibraryItems(ctx, v, device(r), view, query)
 		if err != nil {
 			catalogReadError(w, err)
 			return

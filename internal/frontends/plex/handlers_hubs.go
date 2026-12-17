@@ -1109,14 +1109,8 @@ func (s *Server) buildHomeHubs(r *http.Request, promotedOnly bool) homeBuild {
 			return hub, ok
 		},
 		Discovery: func() []frontend.Hub { return discovery },
-		Live: func() (model.Hub, bool) {
-			hub := s.budgetedHomeLiveHub(ctx, r)
-			if hub == nil {
-				return model.Hub{}, false
-			}
-			return *hub, true
-		},
-		Keep: func(row model.Hub) bool { return candidateSelection == nil || candidateSelection[row.HubIdentifier] },
+		LiveRows:  func() []model.Hub { return s.budgetedHomeLiveRows(ctx, r, count) },
+		Keep:      func(row model.Hub) bool { return candidateSelection == nil || candidateSelection[row.HubIdentifier] },
 		Layout: func(rows []model.Hub, hubs []frontend.Hub, neutral []frontend.NeutralHomeRow) []model.Hub {
 			return s.arrangeHomeRows(ctx, pr, hc, "home", rows, hubs, neutral)
 		},

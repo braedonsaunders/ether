@@ -308,6 +308,38 @@ type moveIdentityState interface {
 	FileByKey(rootID string, key FileKey) (Entry, bool, error)
 }
 
+type indexedIdentityState interface {
+	FileByIndexKey(rootID, key string) (Entry, bool, error)
+	FileByIndexPath(rootID, rel string) (Entry, bool, error)
+}
+
+func (run *scanRun) indexedFileMove(state indexedIdentityState, entry Entry) (Change, bool, error) {
+	if entry.Unreadable || entry.IndexRevision == "" || entry.IndexKey != "" && run.indexedKeys[entry.IndexKey] != 1 {
+		return Change{}, false, nil
+	}
+	var old Entry
+	var ok bool
+	var err error
+	if entry.IndexKey != "" {
+		old, ok, err = state.FileByIndexKey(entry.RootID, entry.IndexKey)
+	}
+	if err == nil && !ok && entry.PreviousPath != "" && entry.PreviousPath != entry.RelPath {
+		old, ok, err = state.FileByIndexPath(entry.RootID, entry.PreviousPath)
+	}
+	if err != nil || !ok || old.RelPath == entry.RelPath {
+		return Change{}, false, err
+	}
+	if old.Kind != entry.Kind {
+		return Change{}, false, nil
+	}
+	record := run.indexedDirs[slashClean(path.Dir(old.RelPath))][old.RelPath]
+	gone, _ := run.contentPathGone(old, entry)
+	if !gone && (record.IndexKey == "" || record.IndexKey == entry.IndexKey) {
+		return Change{}, false, nil
+	}
+	return Change{Op: Moved, Entry: entry, FromRelPath: old.RelPath}, true, nil
+}
+
 func differentSamples(a, b Entry) bool {
 	return a.ContentSample != "" && b.ContentSample != "" && !sameContent(a, b)
 }
@@ -349,7 +381,7 @@ type contentCandidateState interface {
 }
 
 func (run *scanRun) sampleMoveCandidate(state contentCandidateState, entry *Entry, displaced map[string]bool) error {
-	if entry.ContentSample != "" || !entry.canSample() {
+	if entry.IndexRevision != "" || entry.ContentSample != "" || !entry.canSample() {
 		return nil
 	}
 	oldEntries, err := state.SampledFilesBySize(*entry)
@@ -434,6 +466,25 @@ func (run *scanRun) contentPathGone(old, entry Entry) (bool, error) {
 func (run *scanRun) reconcileDirectory(ctx context.Context, changed, missing []Entry, prior map[string]Entry) error {
 	var candidates []Entry
 	displaced := make(map[string]bool)
+	var moves []Change
+	movedTo := make(map[string]bool)
+	used := make(map[string]bool)
+	paired := func(c Change) {
+		moves = append(moves, c)
+		movedTo[c.Entry.RelPath] = true
+		used[c.FromRelPath] = true
+	}
+	if state, ok := run.s.State.(indexedIdentityState); ok {
+		for _, entry := range changed {
+			move, found, err := run.indexedFileMove(state, entry)
+			if err != nil {
+				return err
+			}
+			if found && !used[move.FromRelPath] {
+				paired(move)
+			}
+		}
+	}
 	// An occupied path can lose its old identity in a swap or overwrite.
 	// Identify those paths before looking up candidate samples.
 	for _, e := range changed {
@@ -453,6 +504,9 @@ func (run *scanRun) reconcileDirectory(ctx context.Context, changed, missing []E
 	}
 	clear(displaced)
 	for _, e := range changed {
+		if movedTo[e.RelPath] {
+			continue
+		}
 		p, exists := prior[e.RelPath]
 		replaced := exists && p.Key.ReplacedBy(e.Key) && !e.rekeys(p) && !sameContent(p, e)
 		if !exists || replaced {
@@ -463,17 +517,8 @@ func (run *scanRun) reconcileDirectory(ctx context.Context, changed, missing []E
 			missing = append(missing, p)
 		}
 	}
-	var moves []Change
-	movedTo := make(map[string]bool)
-	paired := func(c Change) {
-		moves = append(moves, c)
-		movedTo[c.Entry.RelPath] = true
-	}
+	missing = slices.DeleteFunc(missing, func(e Entry) bool { return used[e.RelPath] })
 	left, missing := pairMoves(candidates, missing, paired)
-	used := make(map[string]bool)
-	for _, move := range moves {
-		used[move.FromRelPath] = true
-	}
 	if state, ok := run.s.State.(contentIdentityState); ok {
 		for _, entry := range left {
 			if entry.ContentSample == "" || movedTo[entry.RelPath] {
@@ -485,7 +530,6 @@ func (run *scanRun) reconcileDirectory(ctx context.Context, changed, missing []E
 			}
 			if found {
 				paired(move)
-				used[move.FromRelPath] = true
 			}
 		}
 	}
@@ -500,7 +544,6 @@ func (run *scanRun) reconcileDirectory(ctx context.Context, changed, missing []E
 			}
 			for _, move := range chain {
 				paired(move)
-				used[move.FromRelPath] = true
 			}
 		}
 	}
@@ -518,7 +561,8 @@ func (run *scanRun) reconcileDirectory(ctx context.Context, changed, missing []E
 			continue
 		}
 		if p, exists := prior[e.RelPath]; exists {
-			if err := run.emit(ctx, Change{Op: Modified, Entry: e, VolumeOnly: e.volumeOnlyChangeFrom(p) && e.ContentSample == ""}); err != nil {
+			if err := run.emit(ctx, Change{Op: Modified, Entry: e, VolumeOnly: e.volumeOnlyChangeFrom(p) && e.ContentSample == "" &&
+				e.IndexRevision == p.IndexRevision && e.Unreadable == p.Unreadable}); err != nil {
 				return err
 			}
 			continue

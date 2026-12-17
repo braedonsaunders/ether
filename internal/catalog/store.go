@@ -1185,6 +1185,18 @@ func (c *Catalog) upsertTxAt(ctx context.Context, items []upsertItem, budget tim
 	cuts := c.ratingCuts()
 	dialect := store.DialectOf(c.db)
 	postgres := dialect == store.Postgres
+	var writeOrder []int
+	if postgres && len(items) > 1 {
+		// Keep duplicate writes and post-commit callbacks in caller order.
+		// Only the transaction's acquisition of distinct title keys changes.
+		writeOrder = make([]int, len(items))
+		for i := range writeOrder {
+			writeOrder[i] = i
+		}
+		sort.SliceStable(writeOrder, func(i, j int) bool {
+			return items[writeOrder[i]].t.Key < items[writeOrder[j]].t.Key
+		})
+	}
 	titles := make([]core.Title, len(items))
 	for i := range items {
 		titles[i] = items[i].t
@@ -1286,7 +1298,11 @@ func (c *Catalog) upsertTxAt(ctx context.Context, items []upsertItem, budget tim
 			}
 		}
 		joins := &joinBatch{personFold: c.personFold && anyCredits, bulk: bulk, postgres: postgres}
-		for i, it := range items {
+		for i := range items {
+			if writeOrder != nil {
+				i = writeOrder[i]
+			}
+			it := items[i]
 			o := it.o
 			o.joins = joins
 			if !collection {
@@ -1326,9 +1342,6 @@ func (c *Catalog) upsertTxAt(ctx context.Context, items []upsertItem, budget tim
 			}
 		}
 		if reserveXtream {
-			if err := xtreamItems.publish(ctx, tx); err != nil {
-				return err
-			}
 			if _, err := tx.ExecContext(ctx, `SET LOCAL ether.defer_xtream_items = 'off'`); err != nil {
 				return err
 			}
@@ -1350,6 +1363,13 @@ func (c *Catalog) upsertTxAt(ctx context.Context, items []upsertItem, budget tim
 		aliases, err = c.reconcilePackedWrites(ctx, tx, packedKeys)
 		if err != nil {
 			return err
+		}
+		if reserveXtream {
+			// Callbacks may write titles and use the trigger allocator.
+			// Finish any counter writes before taking reserved mapping locks.
+			if err := xtreamItems.publish(ctx, tx); err != nil {
+				return err
+			}
 		}
 		if batchPresence {
 			return networkindex.EndSQLitePresenceBatch(ctx, tx)

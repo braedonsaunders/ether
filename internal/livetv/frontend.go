@@ -551,3 +551,8 @@ func (h liveTVHost) CatchUpLiveWindow(ctx context.Context, id string) (frontend.
 func (h liveTVHost) ServeCatchUpTS(w http.ResponseWriter, r *http.Request, id string, u *frontend.User) {
 	h.s.ServeCatchUpTS(w, r, id, u)
 }
+
+// ToFrontendProgrammes projects the guide values without upstream stream data.
+func ToFrontendProgrammes(ps []Programme) []frontend.LiveTVProgramme {
+	return toFrontendProgrammes(ps)
+}

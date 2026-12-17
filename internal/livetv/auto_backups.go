@@ -494,6 +494,7 @@ func donorPrimaryStream(donor Channel) (StreamSource, bool) {
 func syncAutoDonorInput(donor Channel, donorSrc StreamSource, prevByDonor map[string]StreamSource, ownerEdited bool) StreamSource {
 	id := autoBackupInputID(donor, donorSrc)
 	defaultName := defaultAutoBackupName(donor)
+	archive := donor.archiveForInput(donorSrc)
 	if existing, ok := prevByDonor[donor.ID]; ok {
 		name := existing.Name
 		if !ownerEdited || name == "" {
@@ -504,6 +505,8 @@ func syncAutoDonorInput(donor Channel, donorSrc StreamSource, prevByDonor map[st
 			Name:         name,
 			URL:          donorSrc.URL,
 			Enabled:      existing.Enabled,
+			archive:      archive,
+			ArchiveDays:  archive.days(),
 			AuthSourceID: donor.SourceID,
 			AutoFrom:     donor.ID,
 			AutoNumber:   donor.Number,
@@ -515,6 +518,8 @@ func syncAutoDonorInput(donor Channel, donorSrc StreamSource, prevByDonor map[st
 		Name:         defaultName,
 		URL:          donorSrc.URL,
 		Enabled:      true,
+		archive:      archive,
+		ArchiveDays:  archive.days(),
 		AuthSourceID: donor.SourceID,
 		AutoFrom:     donor.ID,
 		AutoNumber:   donor.Number,
@@ -942,7 +947,7 @@ func pruneAutoSourcesFromChannel(c *Channel) {
 func (s *Service) reconcileAutoBackups(cs []Channel, srcs []Source, schedules map[guideKey][]autoProgSlot) []int {
 	before := make([][]byte, len(cs))
 	for i := range cs {
-		before[i], _ = json.Marshal(cs[i])
+		before[i], _ = marshalStoredChannel(cs[i])
 	}
 
 	disabledSources := make(map[string]bool, len(srcs))
@@ -1111,7 +1116,7 @@ func (s *Service) reconcileAutoBackups(cs []Channel, srcs []Source, schedules ma
 
 	var changed []int
 	for i := range cs {
-		after, err := json.Marshal(cs[i])
+		after, err := marshalStoredChannel(cs[i])
 		if err != nil || !bytes.Equal(before[i], after) {
 			changed = append(changed, i)
 		}
@@ -1250,7 +1255,7 @@ func (s *Service) planAutoBackups(ctx context.Context, read queryer, all []Chann
 	var invalidated []string
 	for _, idx := range changedIdx {
 		updated := all[idx]
-		b, err := json.Marshal(updated)
+		b, err := marshalStoredChannel(updated)
 		if err != nil {
 			return nil, nil, err
 		}

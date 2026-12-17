@@ -7,6 +7,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/extend"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/rowtext"
 )
 
 // Row sources that are not engine generators: rows the front ends build
@@ -110,6 +111,11 @@ func builtinSources() []core.RowSourceInfo {
 	var out []core.RowSourceInfo
 	for _, k := range kinds {
 		out = append(out, sourceForKind(kindByName[k.kind]))
+	}
+	for _, source := range rowtext.LiveHomeSources {
+		out = append(out, core.RowSourceInfo{Kind: source.Kind, Title: source.Text.Source, Group: groupLive,
+			HomeOnly: true, Needs: []string{core.CapLive}, Purpose: core.PurposeLive,
+			Personal: source.Kind == core.LiveHomeFavourites || source.Kind == core.LiveHomeForYou})
 	}
 	extra := []core.RowSourceInfo{
 		{Kind: KindPickedByEther, Title: extend.T("Picked by Ether").Source,
@@ -314,6 +320,8 @@ func sourceOf(hubID, kind string) (source, param string) {
 		default:
 			return kindPluginFacet, ""
 		}
+	case core.IsLiveHomeSource(hubID):
+		return hubID, ""
 	case strings.HasPrefix(hubID, "livetv.") || hubID == "live":
 		return KindLive, ""
 	case strings.HasPrefix(hubID, "watchlist."):

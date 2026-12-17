@@ -699,6 +699,13 @@ func validateMediaKind(m Manifest, k MediaKindMeta, base string, hasProvider boo
 			add(base+".sync.refresh", "must be a duration of at least 15m")
 		}
 	}
+	if open := k.Sync.OnOpen; open != nil {
+		if k.Sync.Mode != KindSyncPull || !k.HasLibrary() {
+			add(base+".sync.onOpen", "only pull kinds with a library can refresh on open")
+		} else if open.Job != "" && !validViewJobName(open.Job) {
+			add(base+".sync.onOpen.job", "must be a job name of up to 64 lowercase letters, digits or hyphens starting with a letter")
+		}
+	}
 	if k.Sync.Undo != "" {
 		if k.Sync.Mode != KindSyncPush {
 			add(base+".sync.undo", "only push kinds configure sync.undo")

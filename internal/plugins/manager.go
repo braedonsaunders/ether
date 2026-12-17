@@ -40,12 +40,13 @@ import (
 // Backends are the Ether services host calls end in. Any may be nil; the
 // matching host call then returns ErrUnavailable. App wiring fills them.
 type Backends struct {
-	CatalogSearch  func(ctx context.Context, query string, limit, offset int) (json.RawMessage, error)
-	LocalNFOMatch  func(ctx context.Context, r io.Reader, kind string, showID int64) (*LocalNFOMatch, error)
-	CatalogGet     func(ctx context.Context, id string) (json.RawMessage, error)
-	ViewerHistory  func(ctx context.Context, viewerID int64, limit, offset int) (json.RawMessage, error)
-	OwnItemHistory func(ctx context.Context, pluginID string, viewerID int64, limit, offset int) (json.RawMessage, error)
-	ViewerNames    func(ctx context.Context, ids []int64) (json.RawMessage, error)
+	CatalogSearch   func(ctx context.Context, query string, limit, offset int) (json.RawMessage, error)
+	LocalNFOMatch   func(ctx context.Context, r io.Reader, kind string, showID int64) (*LocalNFOMatch, error)
+	CatalogGet      func(ctx context.Context, id string) (json.RawMessage, error)
+	IdentifyListing func(context.Context, string, []ListedMediaFile, []string) (any, error)
+	ViewerHistory   func(ctx context.Context, viewerID int64, limit, offset int) (json.RawMessage, error)
+	OwnItemHistory  func(ctx context.Context, pluginID string, viewerID int64, limit, offset int) (json.RawMessage, error)
+	ViewerNames     func(ctx context.Context, ids []int64) (json.RawMessage, error)
 	// SetWatchState applies a watch-state write and returns its inverse
 	// (the previous state) for the journal.
 	SetWatchState func(ctx context.Context, pluginID string, viewerID int64, titleID string, watched bool) (previous bool, err error)
@@ -147,7 +148,9 @@ type Deps struct {
 
 // Manager is the plugin host. It is safe for concurrent use.
 type Manager struct {
-	shareRequests shareRequestLimiter
+	tcpConnections map[string]int        // guarded by mu
+	tcpBudgets     map[string]*tcpBudget // guarded by mu
+	shareRequests  shareRequestLimiter
 
 	globalSearch        sync.Map     // plugin ID to globalSearchDecision
 	storageMu           sync.RWMutex // coordinates durable writes with uninstall
@@ -851,6 +854,12 @@ func (m *Manager) RedactDiagnostic(ctx context.Context, pluginID, text string) s
 // inspector ring (secrets redacted) and feeds failures into health.
 // Adapters (WS9) call plugins only through here.
 func (m *Manager) callOnce(ctx context.Context, pluginID string, req Request) (Response, error) {
+	if req.Path == byteSourceReadPath {
+		session, _ := ctx.Value(byteSourceContextKey{}).(*byteSourceSession)
+		if session == nil || session.plugin != pluginID || req.Method != "POST" || localLaunchPrefetch(ctx) {
+			return Response{}, ErrPermissionDenied
+		}
+	}
 	privateSignIn := strings.HasPrefix(req.Path, signInPrefix)
 	if privateSignIn && (ctx.Value(signInCallKey{}) != true || req.Method != http.MethodPost) {
 		return Response{}, ErrPermissionDenied
@@ -1017,7 +1026,10 @@ func (m *Manager) callOnce(ctx context.Context, pluginID string, req Request) (R
 	if sensitiveCallErr != nil {
 		// Plugins may echo input in a diagnostic. Keep only status and timing.
 		m.recordCall(ctx, CallRecord{Plugin: pluginID, Route: req.Path, Method: req.Method, Status: resp.Status, MS: m.now().Sub(start).Milliseconds()})
-		if err != nil || cctx.Err() != nil {
+		m.mu.Lock()
+		current := m.runtimeEpoch[pluginID] == epoch && !m.runtimeReplacing[pluginID]
+		m.mu.Unlock()
+		if err != nil || cctx.Err() != nil || !current {
 			return Response{}, sensitiveCallErr
 		}
 		return Response{Status: resp.Status, Body: resp.Body}, nil
@@ -1032,7 +1044,8 @@ func (m *Manager) callOnce(ctx context.Context, pluginID string, req Request) (R
 	}
 	ms := m.now().Sub(start).Milliseconds()
 	rec := CallRecord{Plugin: pluginID, Route: req.Path, Method: req.Method, Status: resp.Status, MS: ms}
-	private := req.Path == "/ether/source/file-coverage" || req.Path == "/ether/notify" || req.Path == "/ether/configure" || strings.HasPrefix(req.Path, "/subtitles/") || strings.HasPrefix(req.Path, "/ether/nzb/")
+	byteRead := req.Path == byteSourceReadPath
+	private := byteRead || req.Path == "/ether/source/file-coverage" || req.Path == "/ether/notify" || req.Path == "/ether/configure" || strings.HasPrefix(req.Path, "/subtitles/") || strings.HasPrefix(req.Path, "/ether/nzb/")
 	if !private {
 		rec.Request = redact(redactJSON(req.Body))
 		if len(rec.Request) > diagnosticBodyLimit {
@@ -1130,7 +1143,13 @@ func (m *Manager) callOnce(ctx context.Context, pluginID string, req Request) (R
 		resp.Status = http.StatusOK
 		rec.Status = resp.Status
 	}
-	rec.Failure = DiagnoseRouteResponse(req.Path, resp, m.now(), redact)
+	if byteRead {
+		diagnostic := resp
+		diagnostic.Body = nil
+		rec.Failure = DiagnoseRouteResponse(req.Path, diagnostic, m.now(), nil)
+	} else {
+		rec.Failure = DiagnoseRouteResponse(req.Path, resp, m.now(), redact)
+	}
 	if private && rec.Failure != nil {
 		rec.Failure.Body = ""
 		rec.Failure.Message = ""
@@ -1611,12 +1630,14 @@ func (m *Manager) Revoke(ctx context.Context, id, reason string) (bool, error) {
 	healthReason := "Revoked: " + reason
 	h, _ := m.store.health(ctx, id)
 	if !r.Enabled && h.Status == "disabled" && h.Reason == healthReason {
+		m.closeRuntime(id)
 		return false, nil
 	}
 	r.Enabled = false
 	if err := m.store.upsert(ctx, r); err != nil {
 		return false, err
 	}
+	m.closeRuntime(id)
 	h.Status = "disabled"
 	h.Reason = healthReason
 	h.LastError = reason
@@ -1669,6 +1690,9 @@ func (m *Manager) SetEnabled(ctx context.Context, id string, enabled bool) error
 		}
 		m.failing[id] = h.Status == "error"
 		m.healthMu.Unlock()
+	}
+	if !enabled {
+		m.closeRuntime(id)
 	}
 	m.broadcast(ctx)
 	if enabled {
@@ -1737,6 +1761,9 @@ func (m *Manager) SetShadow(ctx context.Context, id string, shadow bool) error {
 	r.Shadow = shadow
 	if err := m.store.upsert(ctx, r); err != nil {
 		return err
+	}
+	if shadow {
+		m.closeHostedTCPScopes(id)
 	}
 	m.broadcast(ctx)
 	return nil

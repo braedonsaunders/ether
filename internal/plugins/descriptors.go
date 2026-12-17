@@ -323,6 +323,7 @@ func PermissionSheet(man Manifest) (lines []string, needsViewers, needsFolders b
 		lines = append(lines, "Connects to the add-on it was made from")
 	}
 	p := man.Ether.Permissions
+	lines = append(lines, tcpPermissionLines(p.TCP)...)
 	var localHosts []string
 	for _, h := range p.Network {
 		switch {
@@ -452,6 +453,17 @@ func (m *Manager) permissionDiff(cur, next Manifest) []string {
 	}
 	a, b := cur.Ether.Permissions, next.Ether.Permissions
 	var added []string
+	if tcpPermissionIncreased(a.TCP, b.TCP) {
+		added = append(added, tcpPermissionLines(b.TCP)...)
+	}
+	oldCA, oldInsecure := tcpTrustSettings(a.TCP)
+	nextCA, nextInsecure := tcpTrustSettings(b.TCP)
+	if oldCA != "" && nextCA == "" {
+		added = append(added, "Stops using a certificate you provide")
+	}
+	if oldInsecure != "" && nextInsecure == "" {
+		added = append(added, "Stops letting you skip checking a server’s identity")
+	}
 	have := map[string]bool{}
 	for _, h := range a.Network {
 		have[h] = true

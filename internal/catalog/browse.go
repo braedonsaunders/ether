@@ -960,6 +960,10 @@ func (c *Catalog) browseWhereForCandidates(f core.Filter, membershipOnly bool, t
 	return strings.Join(conditions, " AND "), args, err
 }
 
+func countryExistsSQL(n int, limit string) string {
+	return `EXISTS (SELECT 1 FROM catalog_countries co WHERE co.key=t.key AND co.country IN (` + placeholders(n) + `)` + limit + `)`
+}
+
 func (c *Catalog) browseConditions(f core.Filter, membershipOnly bool, tier browseTier, cfg config.Catalog, nowTS int64, joinedLocalMembership, probeMembership bool, resolvedStudios []any) ([]string, []any, error) {
 	f.MovieFilter, f.EpisodeFilter = nil, nil
 	// Positive metadata flags retain their source meaning; absence is unknown.
@@ -1453,13 +1457,13 @@ func (c *Catalog) browseConditions(f core.Filter, membershipOnly bool, tier brow
 		}
 	}
 	if len(f.Countries) > 0 {
-		conds = append(conds, `EXISTS (SELECT 1 FROM catalog_countries co WHERE co.key=t.key AND co.country IN (`+placeholders(len(f.Countries))+`))`)
+		conds = append(conds, countryExistsSQL(len(f.Countries), ""))
 		for _, v := range f.Countries {
 			args = append(args, v)
 		}
 	}
 	if len(f.ExcludeCountries) > 0 {
-		conds = append(conds, `NOT EXISTS (SELECT 1 FROM catalog_countries co WHERE co.key=t.key AND co.country IN (`+placeholders(len(f.ExcludeCountries))+`))`)
+		conds = append(conds, "NOT "+countryExistsSQL(len(f.ExcludeCountries), ""))
 		for _, v := range f.ExcludeCountries {
 			args = append(args, v)
 		}
@@ -1784,6 +1788,11 @@ func (c *Catalog) countBrowseCheap(ctx context.Context, f core.Filter, ckey, whe
 				where = strings.Replace(where, manualLibraryPredicate,
 					`NOT EXISTS (SELECT 1 FROM catalog_titles mt`+hint+`WHERE mt.key=t.key AND mt.manual_type<>'' AND mt.manual_library<>?)`, 1)
 			}
+		}
+		if n := len(f.Countries); n > 0 && store.DialectOf(c.db) == store.Postgres {
+			// Keep the country lookup correlated so the capped count can probe
+			// the covering index by country and title key as it walks titles.
+			where = strings.Replace(where, countryExistsSQL(n, ""), countryExistsSQL(n, " LIMIT 1 OFFSET 0"), 1)
 		}
 		query := `SELECT COUNT(*) FROM (SELECT 1 FROM catalog_titles t` +
 			c.browseIndexHint(f) + ` WHERE ` + where + ` LIMIT ?) matches`

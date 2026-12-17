@@ -99,6 +99,10 @@ export function translateConfigMessage(message: string): string {
   const unreachable = /^Can't reach the NAS at (.+)\.$/.exec(message);
   if (unreachable) return t("Can't reach the NAS at {host}.", { host: unreachable[1] });
   switch (message) {
+    case "list a public server name with a port, or let the owner enter addresses":
+      return t("List a public server name with a port, or let the owner enter addresses.");
+    case "must name a text setting with no starting value for the certificate":
+      return t("Choose a text setting for the certificate and leave its starting value empty.");
     case "The NAS rejected that username or password.":
       return t("The NAS rejected that username or password.");
     case "That share doesn't exist.":

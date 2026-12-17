@@ -2255,7 +2255,20 @@ func (m *Manager) probeGenerationFile(ctx context.Context, s *session, res *core
 	var perr error
 	var facts *probeCache
 	prober := "cache"
-	if len(cached) > 0 && cached[0] != nil && cached[0].releaseID == res.Release.ID && cached[0].info.Size == src.Size() &&
+	storedLocalFacts := false
+	if m.deps.ArrPlaybackFacts != nil {
+		var media core.MediaInfo
+		media, storedLocalFacts = m.deps.ArrPlaybackFacts(pctx, res.Release)
+		if storedLocalFacts {
+			if media.Size != src.Size() || media.Estimated || media.Video() == nil || media.Duration <= 0 {
+				cancel()
+				m.dropGeneration(g)
+				return nil, core.ErrSourceUnavailable
+			}
+			info, prober = &media, "arr-store"
+		}
+	}
+	if info == nil && len(cached) > 0 && cached[0] != nil && cached[0].releaseID == res.Release.ID && cached[0].info.Size == src.Size() &&
 		(cached[0].fileScope == "" || cached[0].fileScope == encodeFileScope(res.Release.SelectedFileScope())) && !cached[0].info.Estimated && !cached[0].info.StreamListIncomplete &&
 		(s.caps.Protocol != "vela" || (cached[0].info.Duration > 0 && cached[0].info.HasPlayableMedia())) &&
 		(cached[0].nzbHash == "" || (len(res.NZB) > 0 && cached[0].nzbHash == nzbHash(res.NZB))) {
@@ -2286,7 +2299,7 @@ func (m *Manager) probeGenerationFile(ctx context.Context, s *session, res *core
 			}
 		}
 	}
-	if rel := res.Release; rel.GrantedLocalFile() && m.deps.ProbeDeferredLocal != nil &&
+	if rel := res.Release; !storedLocalFacts && rel.GrantedLocalFile() && m.deps.ProbeDeferredLocal != nil &&
 		!core.IsBackgroundFileProbe(ctx) && !core.IsPlaybackProbe(ctx) && !core.IsWarmExtras(ctx) &&
 		(!core.PrerollPreparation(ctx) || core.ExplicitPlay(ctx)) {
 		if media, ok := m.deps.ProbeDeferredLocal(pctx, rel); ok && info == nil {
@@ -2641,7 +2654,8 @@ func (m *Manager) probeGenerationFile(ctx context.Context, s *session, res *core
 	if fileRetry == 0 && needIndex {
 		g.earlyIndexes = earlyWarmsFrom(ctx)
 	}
-	g.needTrackProbe = s.caps.Protocol == "plex" && mi.StreamListIncomplete && s.offlineOriginal == nil
+	g.arrStoredMedia = storedLocalFacts
+	g.needTrackProbe = !storedLocalFacts && s.caps.Protocol == "plex" && mi.StreamListIncomplete && s.offlineOriginal == nil
 	g.needTrailer = prober == "native" || (facts != nil && facts.needsAugment)
 	g.needOpeningWarm = shouldWarmOpening(ctx, s.caps)
 	g.mu.Unlock()
@@ -2885,7 +2899,7 @@ func (m *Manager) ProbeChapters(ctx context.Context, id, expectedRevision string
 		return nil, false
 	}
 	info := g.infoSnapshot()
-	if !info.ChaptersProbed && info.Container == "mkv" && !info.Estimated {
+	if !g.arrStoredMedia && !info.ChaptersProbed && info.Container == "mkv" && !info.Estimated {
 		readCtx, cancel := context.WithTimeout(ctx, 750*time.Millisecond)
 		m.deps.NativeTrailer(core.WithReadOrigin(readCtx, "playback.trailer", "requested chapters"), g.src, &info)
 		cancel()

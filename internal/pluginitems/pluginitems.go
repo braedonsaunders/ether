@@ -600,6 +600,7 @@ type Service struct {
 	draining     map[string]chan struct{}
 	reindexers   map[string]*syncWorker
 	syncProgress map[string]syncProgress
+	openSyncNext map[string]time.Time
 	lastOutcome  map[string]SyncOutcome
 
 	pinMu      sync.Mutex

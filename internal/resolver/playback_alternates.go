@@ -232,7 +232,8 @@ func (s *Service) preparedHDRRefresh(ctx context.Context, req core.ResolveReques
 	}
 	probe, probed := s.probedMediaFor(prepared.Release)
 	caps, _ := devicePlaybackCaps(req.Client, 0, false)
-	if velaRangeFit(prepared.Release, req.Title, caps, probe, probed, profile) >= want {
+	hybrid := hasHybridDolbyVision(prepared.Release.Name, probe, probed)
+	if deviceRangeFit(prepared.Release, req.Title, caps, probe, probed, profile, hybrid) >= want {
 		return nil, false
 	}
 	core.NotePrivateHashes(ctx, cached.private)

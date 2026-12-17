@@ -288,3 +288,18 @@ func TestOperatorHostGrantsLifecycleAndIsolation(t *testing.T) {
 		t.Fatal("expected AllowNetworkHost to deny revoked operator host")
 	}
 }
+
+func TestPendingOperatorHostsRequireManualEntryForNonPublicIPs(t *testing.T) {
+	man := baseManifest()
+	man.Ether.Permissions.Network = []string{OperatorNetworkEntry}
+	man.Ether.Permissions.TCP = &TCPPermission{Destinations: []string{OperatorNetworkEntry}}
+	schema := json.RawMessage(`{"fields":[
+		{"key":"service","kind":"url","default":"https://192.168.1.20"},
+		{"key":"directory","kind":"url","default":"ldaps://directory.example.com:636"}
+	]}`)
+	blocked := []string{"169.254.169.254", "100.64.0.2:636", "[fd00::2]", "directory.example.com:636"}
+	got := PendingOperatorHosts(man, Grants{}, nil, schema, blocked, false)
+	if !slices.Equal(got, []string{"directory.example.com:636"}) {
+		t.Fatalf("only the public name should be suggested, got %v", got)
+	}
+}

@@ -63,7 +63,15 @@ export interface PluginGrants {
   operatorHosts?: string[];
 }
 
+export const TCP_OWNER_PERMISSION = "This plugin can connect to servers you list";
+
 export interface DeclaredPermissions {
+  tcp?: {
+    destinations: string[];
+    caSetting?: string;
+    insecureSetting?: string;
+    playback?: boolean;
+  };
   network?: string[];
   catalog?: string;
   viewers?: {
@@ -550,6 +558,30 @@ export function translatePermissionLine(line: string): string {
       screen: line.slice(ADDS_SCREEN_PREFIX.length),
     });
   }
+  if (line === "May reach your network when you enter a server IP address and port") {
+    return t("May reach your network when you enter a server IP address and port");
+  }
+  const certificatePrefix = "Can use a certificate you provide in ";
+  if (line.startsWith(certificatePrefix)) {
+    return t("Can use a certificate you provide in {setting}", {
+      setting: line.slice(certificatePrefix.length),
+    });
+  }
+  const skipCheckPrefix = "Can skip checking a server’s identity if you turn on ";
+  if (line.startsWith(skipCheckPrefix)) {
+    return t("Can skip checking a server’s identity if you turn on {setting}", {
+      setting: line.slice(skipCheckPrefix.length),
+    });
+  }
+  if (line === "Stops using a certificate you provide") {
+    return t("Stops using a certificate you provide");
+  }
+  if (line === "Stops letting you skip checking a server’s identity") {
+    return t("Stops letting you skip checking a server’s identity");
+  }
+  if (line === TCP_OWNER_PERMISSION) {
+    return t("This plugin can connect to servers you list");
+  }
   if (line === "Provides live event feeds") {
     return t("Provides live event feeds");
   }
@@ -597,6 +629,23 @@ export function buildGrantItems(detail: PluginDetail): GrantItem[] {
     items.push({
       key: "network",
       label,
+      revocable: true,
+    });
+  }
+  if (d.tcp?.destinations.length) {
+    const servers = d.tcp.destinations.filter((host) => host !== "operator");
+    items.push({
+      key: "tcp",
+      label: d.tcp.destinations.includes("operator")
+        ? t("This plugin can connect to servers you list")
+        : t("Connects to {hosts}", { hosts: servers.join(", ") }),
+      revocable: true,
+    });
+  }
+  if (d.tcp?.playback) {
+    items.push({
+      key: "tcp.playback",
+      label: t("Keeps approved server connections open while you watch"),
       revocable: true,
     });
   }
@@ -1089,6 +1138,7 @@ export function toFieldDef(
       if (
         typeof currentValue === "string" &&
         currentValue &&
+        !raw.optionsFrom &&
         !opts.some((o) => o.value === currentValue)
       ) {
         opts.push({ value: currentValue, label: currentValue });
@@ -1132,6 +1182,7 @@ export function toFieldDef(
         search: raw.search,
         placeholder: raw.placeholder,
         options: opts,
+        optionsFrom: raw.optionsFrom,
         numeric: raw.numeric,
       };
     }

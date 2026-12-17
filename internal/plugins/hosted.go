@@ -11,6 +11,7 @@ import (
 	"math"
 	"path"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -136,7 +137,7 @@ func HostedRuntimeFactory(eng *wasm.Engine) RuntimeFactory {
 			if err != nil {
 				return nil, err
 			}
-			return &hostedRuntime{p: p}, nil
+			return newHostedRuntime(p, inst.Manifest.Ether.Permissions.TCP != nil), nil
 		case decl.Entry != "":
 			src, ok := inst.Files(decl.Entry)
 			if !ok {
@@ -154,7 +155,7 @@ func HostedRuntimeFactory(eng *wasm.Engine) RuntimeFactory {
 			if err != nil {
 				return nil, err
 			}
-			return &hostedRuntime{p: p}, nil
+			return newHostedRuntime(p, inst.Manifest.Ether.Permissions.TCP != nil), nil
 		default:
 			return nil, fmt.Errorf("plugin %s: hosted runtime needs an entry or a module", inst.ID)
 		}
@@ -175,7 +176,19 @@ func diagnosticsError(diags []wasm.Diagnostic) error {
 }
 
 type hostedRuntime struct {
-	p *wasm.Plugin
+	p        *wasm.Plugin
+	lifetime context.Context
+	stop     context.CancelFunc
+	tcpMu    sync.Mutex
+	scopes   map[*tcpScope]struct{}
+}
+
+func newHostedRuntime(p *wasm.Plugin, tcp bool) *hostedRuntime {
+	r := &hostedRuntime{p: p}
+	if tcp {
+		r.lifetime, r.stop = context.WithCancel(context.Background())
+	}
+	return r
 }
 
 // EffectiveBudgets mirrors the engine's clamping: the budgets a manifest
@@ -200,6 +213,42 @@ func (r *hostedRuntime) Budgets() HotBudgets {
 }
 
 func (r *hostedRuntime) Call(ctx context.Context, req Request) (Response, error) {
+	if req.Path == byteSourceReadPath {
+		session, _ := ctx.Value(byteSourceContextKey{}).(*byteSourceSession)
+		if session == nil || session.plugin != req.PluginID || r.lifetime == nil {
+			return Response{}, ErrPermissionDenied
+		}
+		scope, err := r.byteSourceScope(session)
+		if err != nil {
+			return Response{}, err
+		}
+		ctx = context.WithValue(ctx, tcpScopeKey{}, scope)
+	} else if r.lifetime != nil {
+		r.tcpMu.Lock()
+		if r.lifetime.Err() != nil {
+			r.tcpMu.Unlock()
+			return Response{}, ErrDisabled
+		}
+		callCtx, cancel := context.WithCancel(ctx)
+		stop := context.AfterFunc(r.lifetime, cancel)
+		// Shadow mode cancels TCP work without interrupting the guest.
+		tcpCtx, cancelTCP := context.WithCancel(callCtx)
+		scope := &tcpScope{ctx: tcpCtx, cancel: cancelTCP, sockets: make(map[int]*tcpSocket)}
+		if r.scopes == nil {
+			r.scopes = make(map[*tcpScope]struct{})
+		}
+		r.scopes[scope] = struct{}{}
+		r.tcpMu.Unlock()
+		defer func() {
+			stop()
+			cancel()
+			scope.closeAll()
+			r.tcpMu.Lock()
+			delete(r.scopes, scope)
+			r.tcpMu.Unlock()
+		}()
+		ctx = context.WithValue(callCtx, tcpScopeKey{}, scope)
+	}
 	q := make(map[string][]string, len(req.Query))
 	for k, v := range req.Query {
 		q[k] = []string{v}
@@ -239,7 +288,51 @@ func (r *hostedRuntime) Call(ctx context.Context, req Request) (Response, error)
 	return Response{Status: resp.Status, Headers: resp.Headers, Body: resp.Body, Blob: blob, Media: media, Art: art}, nil
 }
 
-func (r *hostedRuntime) Close() error              { return r.p.Close() }
+func (r *hostedRuntime) Close() error {
+	if r.stop != nil {
+		r.stop()
+		r.closeTCPScopes()
+	}
+	return r.p.Close()
+}
+
+func (r *hostedRuntime) closeTCPScopes() {
+	r.tcpMu.Lock()
+	defer r.tcpMu.Unlock()
+	for scope := range r.scopes {
+		scope.closeAll()
+	}
+}
+
+func (m *Manager) closeHostedTCPScopes(id string) {
+	m.mu.Lock()
+	r, _ := m.runtimes[id].(*hostedRuntime)
+	m.mu.Unlock()
+	if r != nil && r.lifetime != nil {
+		r.closeTCPScopes()
+	}
+}
+
+func (m *Manager) closeHostedPlaybackTCPScopes() {
+	m.mu.Lock()
+	var runtimes []*hostedRuntime
+	for _, rt := range m.runtimes {
+		if r, ok := rt.(*hostedRuntime); ok && r != nil && r.lifetime != nil {
+			runtimes = append(runtimes, r)
+		}
+	}
+	m.mu.Unlock()
+	for _, r := range runtimes {
+		r.tcpMu.Lock()
+		for scope := range r.scopes {
+			if scope.playback != nil {
+				scope.closeAll()
+			}
+		}
+		r.tcpMu.Unlock()
+	}
+}
+
 func (r *hostedRuntime) HasRankKey() bool          { return r.p.HasRankKey() }
 func (r *hostedRuntime) HasCondMatch() bool        { return r.p.HasCondMatch() }
 func (r *hostedRuntime) PoolStats() wasm.PoolStats { return r.p.PoolStats() }
@@ -383,10 +476,13 @@ func DecodeKVValue(raw json.RawMessage) string {
 type hostBridge struct{ h Host }
 
 func (b hostBridge) CallHost(ctx context.Context, name string, raw json.RawMessage) (json.RawMessage, error) {
+	if ctx.Value(signInCallKey{}) == true && name == "log" {
+		return json.RawMessage("null"), nil
+	}
 	if isFrontendPublic(ctx) {
 		return nil, wasm.Forbidden("public adapter paths cannot call host services")
 	}
-	if localLaunchPrefetch(ctx) && (strings.HasPrefix(name, "http.") || name == "sources.resolve") {
+	if localLaunchPrefetch(ctx) && (strings.HasPrefix(name, "http.") || strings.HasPrefix(name, "tcp.") || name == "sources.resolve") {
 		return nil, &wasm.Fault{Code: "play_required", Message: "Network and indexed sources require playback"}
 	}
 
@@ -431,6 +527,35 @@ func (b hostBridge) CallHost(ctx context.Context, name string, raw json.RawMessa
 			return nil, wasm.Forbidden("only pairing calls are available on pairing paths")
 		}
 		return result(pairing(ctx, name, args[0]))
+	}
+	if strings.HasPrefix(name, "crypto.") {
+		return result(callCrypto(ctx, name, args))
+	}
+	if name == "byteSource.state" {
+		scope, _ := ctx.Value(tcpScopeKey{}).(*tcpScope)
+		if scope == nil || scope.playback == nil || len(args) > 1 || len(raw) > 32<<10 {
+			return nil, wasm.Forbidden("byte source state is only available during a stream read")
+		}
+		scope.mu.Lock()
+		defer scope.mu.Unlock()
+		if scope.ctx.Err() != nil {
+			return nil, wasm.Forbidden("the byte source is closed")
+		}
+		if len(args) == 1 {
+			scope.state = append(scope.state[:0], args[0]...)
+		}
+		if len(scope.state) == 0 {
+			return result(nil, nil)
+		}
+		return result(scope.state, nil)
+	}
+	if strings.HasPrefix(name, "tcp.") {
+		h, ok := b.h.(*host)
+		scope, _ := ctx.Value(tcpScopeKey{}).(*tcpScope)
+		if !ok || scope == nil {
+			return nil, wasm.Forbidden("TCP is only available inside hosted requests")
+		}
+		return result(h.callTCP(ctx, scope, name, args))
 	}
 	if strings.HasPrefix(name, "kinds.") {
 		if vs, ok := b.h.(interface {
@@ -740,6 +865,14 @@ func (b hostBridge) CallHost(ctx context.Context, name string, raw json.RawMessa
 		return result(out, nil)
 	case "cache.delete":
 		return result(nil, b.h.CacheDelete(ctx, str(0)))
+	case "media.identifyListing":
+		h, ok := b.h.(*host)
+		var files []ListedMediaFile
+		var selected []string
+		if !ok || len(args) != 3 || json.Unmarshal(args[1], &files) != nil || json.Unmarshal(args[2], &selected) != nil {
+			return nil, wasm.Forbidden("file listing identification requires a hosted background job")
+		}
+		return result(h.identifyListing(ctx, str(0), files, selected))
 	case "folders.roots":
 		v, err := b.h.FoldersRoots(ctx)
 		return result(v, err)

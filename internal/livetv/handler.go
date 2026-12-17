@@ -43,6 +43,7 @@ type channelLogoFetcher interface {
 func (s *Service) presentOwnerChannels(ctx context.Context, cs []Channel) {
 	for i := range cs {
 		presentLegacyFilterSelectors(&cs[i])
+		cs[i].redactArchiveSource()
 	}
 	idx, err := s.cachedOwnerGroupIndex(ctx)
 	if err != nil || idx == nil {

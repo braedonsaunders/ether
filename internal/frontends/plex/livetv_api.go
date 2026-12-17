@@ -28,6 +28,7 @@ import (
 const liveProviderPath = "/" + frontend.LiveTVProvider
 
 type liveChannel struct {
+	Favorite        bool             `plex:"favorite,omitempty"`
 	Availability    string           `plex:"availability,omitempty"`
 	ID              string           `plex:"id"`
 	GridKey         string           `plex:"gridKey"`
@@ -226,6 +227,7 @@ func (s *Server) registerLiveTVRoutes(r chi.Router) {
 	}
 	r.Get(liveProgrammeArtPrefix+"{programme}/{kind}", s.handleLiveProgrammeArt)
 	r.Head(liveProgrammeArtPrefix+"{programme}/{kind}", s.handleLiveProgrammeArt)
+	get(liveProviderPath+"/home/{row}", s.handleLiveHomeRow)
 	get(liveProviderPath+"/watchnow", s.handleLiveWatchNow)
 	get(liveProviderPath+"/watchnow/all", s.handleLiveGuide)
 	get(liveProviderPath+"/watchnow/tonight", s.handleLiveGuide)
@@ -475,6 +477,12 @@ func (s *Server) handleLiveChannels(w http.ResponseWriter, r *http.Request) {
 		}
 		cs = filtered
 	}
+	s.refreshLiveFavorites(r)
+	var favorites map[string]bool
+	if service, ok := s.svc().liveTV.(frontend.ChannelFavorites); ok {
+		favorites, _ = service.ChannelFavorites(r.Context(), FromContext(r.Context()).User)
+	}
+	w.Header().Set("Cache-Control", "private, no-cache")
 	r = s.withGuideLogos(r, cs)
 	out := []liveChannel{}
 	maps := []liveMapping{}
@@ -484,7 +492,7 @@ func (s *Server) handleLiveChannels(w http.ResponseWriter, r *http.Request) {
 			availability = c.Health
 		}
 		logo := s.liveGuideLogo(r, c)
-		out = append(out, liveChannel{Availability: availability, ID: c.ID, GridKey: c.ID, VCN: c.Number, Thumb: logo, Art: logo, Image: liveChannelImages(c, logo), Title: c.Name, CallSign: c.Name, Language: "eng", GenreRatingKeys: genreKeys[c.ID]})
+		out = append(out, liveChannel{Favorite: favorites[c.ID], Availability: availability, ID: c.ID, GridKey: c.ID, VCN: c.Number, Thumb: logo, Art: logo, Image: liveChannelImages(c, logo), Title: c.Name, CallSign: c.Name, Language: "eng", GenreRatingKeys: genreKeys[c.ID]})
 		maps = append(maps, liveMapping{c.ID, c.Number, "1", c.GuideID})
 	}
 	s.write(w, r, &liveContainer{Size: len(out), Identifier: frontend.LiveTVProvider, Channel: out, ChannelMapping: maps})
@@ -920,7 +928,15 @@ const liveHomeHubID = "live"
 
 // liveTVHub is the Live TV provider's On Now hub.
 func (s *Server) liveTVHub(r *http.Request) *model.Hub {
-	h, _ := s.liveTVHubProjection(r)
+	var h *model.Hub
+	if gate, ok := s.recommender().(frontend.LiveDiscoveryGate); ok {
+		pr := FromContext(r.Context())
+		if gate.LiveDiscoveryEnabled(withStoredPolicy(r.Context()), pr.User, s.hubContext(pr, 0)) {
+			h, _ = s.liveOnNowProjection(r)
+		}
+	} else {
+		h, _ = s.liveTVHubProjection(r)
+	}
 	if h != nil {
 		h.HubIdentifier = "livetv.onnow"
 	}
@@ -931,10 +947,20 @@ func (s *Server) liveTVHub(r *http.Request) *model.Hub {
 func (s *Server) liveTVHubProjection(r *http.Request) (*model.Hub, frontend.Row) {
 	ctx := withStoredPolicy(r.Context())
 	pr := FromContext(ctx)
-	if layout, ok := s.recommender().(frontend.HomeRowLayoutGate); ok &&
-		!layout.HomeRowEnabled(ctx, pr.User, s.hubContext(pr, 0), liveHomeHubID) {
-		return nil, frontend.Row{}
+	switch layout := s.recommender().(type) {
+	case frontend.LegacyLiveHomeGate:
+		if !layout.LegacyLiveHomeEnabled(ctx, pr.User, s.hubContext(pr, 0)) {
+			return nil, frontend.Row{}
+		}
+	case frontend.HomeRowLayoutGate:
+		if !layout.HomeRowEnabled(ctx, pr.User, s.hubContext(pr, 0), liveHomeHubID) {
+			return nil, frontend.Row{}
+		}
 	}
+	return s.liveOnNowProjection(r)
+}
+
+func (s *Server) liveOnNowProjection(r *http.Request) (*model.Hub, frontend.Row) {
 	items, channels, err := s.liveDiscoveryItems(r, "all", 96)
 	if err != nil || len(items) == 0 {
 		return nil, frontend.Row{}

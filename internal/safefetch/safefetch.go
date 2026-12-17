@@ -416,6 +416,14 @@ func urlOrigin(u *url.URL) requestOrigin {
 	return requestOrigin{u.Scheme, strings.ToLower(u.Hostname()), urlDefaultPort(u)}
 }
 
+type privateHTTPDirectKey struct{}
+
+// WithPrivateHTTPDirect keeps an already trusted private HTTP share off proxies.
+// It does not grant network access or bypass destination validation.
+func WithPrivateHTTPDirect(ctx context.Context) context.Context {
+	return context.WithValue(ctx, privateHTTPDirectKey{}, true)
+}
+
 // WithTrustedOrigin marks rawURL's origin (scheme, host and port, including
 // the default port when omitted) as owner-configured and allowed to resolve
 // to private addresses. Other destinations must still be public.
@@ -479,6 +487,10 @@ func validDNSName(name string) bool {
 		return false
 	}
 	labels := strings.Split(name, ".")
+	last := labels[len(labels)-1]
+	if strings.Trim(last, "0123456789") == "" || strings.HasPrefix(strings.ToLower(last), "0x") {
+		return false
+	}
 	for _, label := range labels {
 		if label == "" || len(label) > 63 {
 			return false
@@ -985,8 +997,10 @@ func (p policyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		proxyURL, category, proxyErr = egress.SelectGuardedProxy(req, p.selector)
 	}
 	// An explicit LAN grant preserves the direct route for local names.
+	directShare, _ := ctx.Value(privateHTTPDirectKey{}).(bool)
+	directShare = directShare && req.URL.Scheme == "http" && privateIPLiteral(req.URL.Hostname())
 	if category != egress.CapDirect && reqTrusted && !hasMediaURLPolicy(ctx) &&
-		localProxyName(strings.TrimSuffix(strings.ToLower(req.URL.Hostname()), ".")) {
+		(localProxyName(strings.TrimSuffix(strings.ToLower(req.URL.Hostname()), ".")) || directShare) {
 		proxyURL, category, proxyErr = nil, egress.CapDirect, nil
 	}
 	if category != egress.CapDirect && proxyErr != nil {
@@ -1324,4 +1338,22 @@ func (g *Guard) Client(base *http.Client) *http.Client {
 		return nil
 	}
 	return &c
+}
+
+// PluginTCPIPAllowed validates one resolved address before a pinned TCP dial.
+func PluginTCPIPAllowed(ip netip.Addr, listedOwnerIP, dialedLiteral bool) bool {
+	ip = ip.Unmap()
+	if !ip.IsValid() || ip.Zone() != "" || ip.IsUnspecified() || ip.IsMulticast() {
+		return false
+	}
+	if PluginTCPRequiresExactIP(ip) {
+		return listedOwnerIP && (dialedLiteral || IsPrivateLANIP(ip) && !isCloudServiceIP(ip))
+	}
+	return IsPublicIP(ip)
+}
+
+// PluginTCPRequiresExactIP identifies addresses the owner must type explicitly.
+func PluginTCPRequiresExactIP(ip netip.Addr) bool {
+	ip = ip.Unmap()
+	return IsPrivateLANIP(ip) || ip.IsLoopback() || ip.IsLinkLocalUnicast() || isCloudServiceIP(ip)
 }
