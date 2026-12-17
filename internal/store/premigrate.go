@@ -241,26 +241,32 @@ func snapshotBeforeMigrate(ctx context.Context, db *sql.DB, path string, ms []mi
 	if err := os.RemoveAll(tmpFiles); err != nil {
 		return false, err
 	}
-	// A copy needs the database's size free. When the volume is short, drop
-	// the completed snapshot from the previous upgrade first so this upgrade's
-	// rollback fits.
-	compact := false
-	if st, err := os.Stat(path); err == nil {
-		if _, free, err := datafs.Usage(filepath.Dir(path)); err == nil && free < st.Size()+256<<20 {
-			compact = true
-			_ = os.Remove(dst)
-			_ = os.RemoveAll(dst + PreMigrateFilesSuffix)
-		}
-	}
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-	if err != nil {
-		return false, err
-	}
-	f.Close()
 	report(progress, Progress{Stage: StageSnapshot, Total: pending})
-	if err := copyUpgradeSnapshot(ctx, db, tmp, compact); err != nil {
-		cleanup()
-		return false, fmt.Errorf("snapshot into %s: %w", tmp, err)
+	if !cloneUpgradeSnapshot(ctx, db, path, tmp) {
+		// Discard any partial clone before SQLite opens the destination.
+		if err := os.Remove(tmp); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return false, err
+		}
+		// A copy needs the database's size free. When the volume is short, drop
+		// the completed snapshot from the previous upgrade first so this upgrade's
+		// rollback fits.
+		compact := false
+		if st, err := os.Stat(path); err == nil {
+			if _, free, err := datafs.Usage(filepath.Dir(path)); err == nil && free < st.Size()+256<<20 {
+				compact = true
+				_ = os.Remove(dst)
+				_ = os.RemoveAll(dst + PreMigrateFilesSuffix)
+			}
+		}
+		f, err := os.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if err != nil {
+			return false, err
+		}
+		f.Close()
+		if err := copyUpgradeSnapshot(ctx, db, tmp, compact); err != nil {
+			cleanup()
+			return false, fmt.Errorf("snapshot into %s: %w", tmp, err)
+		}
 	}
 	if len(files) > 0 {
 		if err := os.Mkdir(tmpFiles, 0o700); err != nil {
