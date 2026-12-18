@@ -76,12 +76,30 @@ CREATE TRIGGER IF NOT EXISTS catalog_stored_lexicon_franchise_update AFTER UPDAT
  DELETE FROM catalog_search_postings WHERE key=OLD.collection_id AND OLD.collection_id<>NEW.collection_id AND substr(gram,1,2)='f:';
  ` + insertLexemeRows(franchiseLexemeRows("f.collection_id=NEW.collection_id"), "") + rebuildStoredPostings("=NEW.collection_id", true, false) + `
 END;
+CREATE TRIGGER IF NOT EXISTS catalog_search_franchise_member_insert AFTER INSERT ON catalog_titles
+ WHEN NEW.type='movie' AND NEW.adult=0 AND NEW.collection_id>0 BEGIN
+ INSERT INTO catalog_search_franchise_members(key,collection_id) VALUES(NEW.key,NEW.collection_id)
+ ON CONFLICT(key) DO UPDATE SET collection_id=excluded.collection_id;
+END;
+CREATE TRIGGER IF NOT EXISTS catalog_search_franchise_member_update AFTER UPDATE OF key,type,adult,collection_id ON catalog_titles
+ WHEN (OLD.collection_id>0 OR NEW.collection_id>0) AND
+  (OLD.key IS NOT NEW.key OR OLD.type IS NOT NEW.type OR OLD.adult IS NOT NEW.adult OR OLD.collection_id IS NOT NEW.collection_id)
+ BEGIN
+ DELETE FROM catalog_search_franchise_members WHERE key=OLD.key;
+ INSERT INTO catalog_search_franchise_members(key,collection_id) SELECT NEW.key,NEW.collection_id
+ WHERE NEW.type='movie' AND NEW.adult=0 AND NEW.collection_id>0
+ ON CONFLICT(key) DO UPDATE SET collection_id=excluded.collection_id;
+END;
+CREATE TRIGGER IF NOT EXISTS catalog_search_franchise_member_delete AFTER DELETE ON catalog_titles
+ WHEN OLD.collection_id>0 BEGIN
+ DELETE FROM catalog_search_franchise_members WHERE key=OLD.key;
+END;
 CREATE TRIGGER IF NOT EXISTS catalog_search_posting_title_impact
- AFTER UPDATE OF popularity,vote_count ON catalog_titles
- WHEN OLD.popularity IS NOT NEW.popularity OR OLD.vote_count IS NOT NEW.vote_count
+ AFTER UPDATE OF popularity,vote_count,year ON catalog_titles
+ WHEN OLD.popularity IS NOT NEW.popularity OR OLD.vote_count IS NOT NEW.vote_count OR OLD.year IS NOT NEW.year
  BEGIN
  UPDATE catalog_search_postings SET impact=ether_search_impact(CAST(NEW.popularity AS DOUBLE PRECISION),NEW.vote_count),
- popularity=NEW.popularity WHERE key=NEW.key AND substr(gram,1,2)<>'f:';
+ popularity=NEW.popularity,year=NEW.year WHERE key=NEW.key AND substr(gram,1,2)<>'f:';
 END;
 `
 }
@@ -177,11 +195,31 @@ CREATE OR REPLACE TRIGGER catalog_stored_lexicon_franchise AFTER INSERT OR DELET
 CREATE OR REPLACE FUNCTION ether_refresh_search_impact() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
  UPDATE catalog_search_postings SET impact=ether_search_impact(NEW.popularity,NEW.vote_count),
- popularity=NEW.popularity WHERE key=NEW.key AND substr(gram,1,2)<>'f:';
+ popularity=NEW.popularity,year=NEW.year WHERE key=NEW.key AND substr(gram,1,2)<>'f:';
  RETURN NULL;
 END $$;
-CREATE OR REPLACE TRIGGER catalog_search_posting_title_impact AFTER UPDATE OF popularity,vote_count ON catalog_titles
- FOR EACH ROW WHEN (OLD.popularity IS DISTINCT FROM NEW.popularity OR OLD.vote_count IS DISTINCT FROM NEW.vote_count)
+CREATE OR REPLACE TRIGGER catalog_search_posting_title_impact AFTER UPDATE OF popularity,vote_count,year ON catalog_titles
+ FOR EACH ROW WHEN (OLD.popularity IS DISTINCT FROM NEW.popularity OR OLD.vote_count IS DISTINCT FROM NEW.vote_count OR OLD.year IS DISTINCT FROM NEW.year)
  EXECUTE FUNCTION ether_refresh_search_impact();
+
+CREATE OR REPLACE FUNCTION ether_sync_search_franchise_member() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+ IF TG_OP='UPDATE' THEN
+  IF (OLD.key,OLD.type COLLATE "C",OLD.adult,OLD.collection_id) IS NOT DISTINCT FROM
+     (NEW.key,NEW.type COLLATE "C",NEW.adult,NEW.collection_id) THEN RETURN NULL; END IF;
+ END IF;
+ IF TG_OP<>'INSERT' THEN
+  IF OLD.collection_id>0 THEN DELETE FROM catalog_search_franchise_members WHERE key=OLD.key; END IF;
+ END IF;
+ IF TG_OP<>'DELETE' THEN
+  IF NEW.type COLLATE "C"='movie' AND NEW.adult=0 AND NEW.collection_id>0 THEN
+   INSERT INTO catalog_search_franchise_members(key,collection_id) VALUES(NEW.key,NEW.collection_id)
+   ON CONFLICT(key) DO UPDATE SET collection_id=excluded.collection_id;
+  END IF;
+ END IF;
+ RETURN NULL;
+END $$;
+CREATE OR REPLACE TRIGGER catalog_search_franchise_member AFTER INSERT OR DELETE OR UPDATE OF key,type,adult,collection_id ON catalog_titles
+ FOR EACH ROW EXECUTE FUNCTION ether_sync_search_franchise_member();
 `
 }

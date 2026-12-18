@@ -16,13 +16,22 @@ CREATE TABLE IF NOT EXISTS catalog_search_postings (
  key BIGINT NOT NULL,
  tier INTEGER NOT NULL,
  kind TEXT NOT NULL,
+ year INTEGER NOT NULL,
  impact DOUBLE PRECISION NOT NULL,
  popularity DOUBLE PRECISION NOT NULL,
  PRIMARY KEY(gram,key)
 );
 CREATE TABLE IF NOT EXISTS catalog_search_frequency (
  gram TEXT PRIMARY KEY,
- documents BIGINT NOT NULL
+ documents BIGINT NOT NULL,
+ movies BIGINT NOT NULL DEFAULT 0,
+ shows BIGINT NOT NULL DEFAULT 0,
+ seasons BIGINT NOT NULL DEFAULT 0,
+ episodes BIGINT NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS catalog_search_franchise_members (
+ key BIGINT PRIMARY KEY,
+ collection_id BIGINT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS catalog_search_spellings (
  signature TEXT NOT NULL,
@@ -33,13 +42,23 @@ CREATE TABLE IF NOT EXISTS catalog_search_spellings (
 
 const storedSearchPostingImpact = `
 CREATE INDEX IF NOT EXISTS catalog_search_postings_impact
- ON catalog_search_postings(gram,tier,impact DESC,popularity DESC,key,kind);
+ ON catalog_search_postings(gram,tier,impact DESC,popularity DESC,key,kind,year);
 `
 
 const storedSearchPostingIndexes = `
+CREATE INDEX IF NOT EXISTS catalog_search_franchise_members_lookup ON catalog_search_franchise_members(collection_id,key);
 CREATE INDEX IF NOT EXISTS catalog_search_postings_key ON catalog_search_postings(key,gram);
 CREATE INDEX IF NOT EXISTS catalog_search_spellings_word ON catalog_search_spellings(word,signature);
 `
+
+// This covering index proves that all rows in a simple root scope have
+// known, admitted dates without walking a term's posting list.
+const storedSearchScopeIndex = `
+CREATE INDEX IF NOT EXISTS catalog_search_root_release_scope
+ ON catalog_titles(type,adult,release_known,released_ts);
+`
+
+const storedInfixRunes = 4
 
 type storedPosting struct {
 	Gram string
@@ -65,6 +84,9 @@ func makeStoredPostings(words string) []storedPosting {
 	out := make([]storedPosting, 0, len(words)*3)
 	add := func(namespace, text string, tier int) {
 		out = append(out, storedPosting{namespace + text, tier})
+		if tier <= postingWordStart {
+			out = append(out, storedPosting{"s:" + text, tier})
+		}
 	}
 	prefixes := func(namespace, value string, tier int) {
 		runes := []rune(value)
@@ -97,6 +119,9 @@ func makeStoredPostings(words string) []storedPosting {
 	runes := []rune(joined)
 	for i := 0; i+3 <= len(runes); i++ {
 		add("g:", string(runes[i:i+3]), postingInfix)
+		for end := i + storedInfixRunes; end <= len(runes); end++ {
+			add("s:", string(runes[i:end]), postingInfix)
+		}
 	}
 	return out
 }
@@ -173,8 +198,8 @@ func rebuildStoredPostings(keys string, franchise, postgres bool) string {
 	join := " JOIN catalog_titles t ON t.key=n.key"
 	impact, popularity := "ether_search_impact(CAST(t.popularity AS DOUBLE PRECISION),t.vote_count)", "t.popularity"
 	scope := "substr(gram,1,2)<>'f:'"
-	group := ",t.type,t.popularity,t.vote_count"
-	kind, collation := "t.type", ""
+	group := ",t.type,t.year,t.popularity,t.vote_count"
+	kind, year, collation := "t.type", "t.year", ""
 	if postgres {
 		from = "CROSS JOIN LATERAL ether_lexeme_terms(n.words) AS term"
 		gram, tier = "(term.gram COLLATE \"C\")", "term.tier"
@@ -184,7 +209,7 @@ func rebuildStoredPostings(keys string, franchise, postgres bool) string {
 	if franchise {
 		scope = "substr(gram,1,2)='f:'"
 		fields = "n.field=5"
-		join, impact, popularity, group, kind = "", "0.0", "0.0", "", "''"
+		join, impact, popularity, group, kind, year = "", "0.0", "0.0", "", "''", "0"
 		gram = "(('f:'||" + gram + ")" + collation + ")"
 	}
 	wordSource := "SELECT key,words FROM catalog_search_lexemes n WHERE n.key" + keys + " AND " + fields
@@ -197,24 +222,28 @@ func rebuildStoredPostings(keys string, franchise, postgres bool) string {
 		wordSource = "SELECT key,CASE WHEN substr(words,length(words)-10)` + collation + `=' collection' THEN substr(words,1,length(words)-11) ELSE words END AS words " +
 			"FROM catalog_search_lexemes n WHERE n.key" + keys + " AND " + fields
 	}
-	projected := "SELECT " + gram + " AS gram,n.key,MIN(" + tier + ") AS tier," + kind + " AS kind," +
+	projected := "SELECT " + gram + " AS gram,n.key,MIN(" + tier + ") AS tier," + kind + " AS kind," + year + " AS year," +
 		impact + " AS impact," + popularity + " AS popularity FROM (" + wordSource + ") n" + join +
 		" " + from + " GROUP BY " + gram + ",n.key" + group
 	// Keep postings present before and after a rename. Their counters and
 	// spelling signatures only change when a document joins or leaves a range.
 	return "DELETE FROM catalog_search_postings WHERE key" + keys + " AND " + scope +
 		" AND (key,gram" + collation + ") NOT IN (SELECT key,gram" + collation + " FROM (" + projected + ") next_postings);\n" +
-		"INSERT INTO catalog_search_postings(gram,key,tier,kind,impact,popularity) " + projected +
-		" ORDER BY gram,key ON CONFLICT(gram,key) DO UPDATE SET tier=excluded.tier,kind=excluded.kind," +
+		"INSERT INTO catalog_search_postings(gram,key,tier,kind,year,impact,popularity) " + projected +
+		" ORDER BY gram,key ON CONFLICT(gram,key) DO UPDATE SET tier=excluded.tier,kind=excluded.kind,year=excluded.year," +
 		"impact=excluded.impact,popularity=excluded.popularity WHERE " +
-		"(catalog_search_postings.tier,catalog_search_postings.kind,catalog_search_postings.impact,catalog_search_postings.popularity)" +
-		" IS DISTINCT FROM (excluded.tier,excluded.kind,excluded.impact,excluded.popularity);\n"
+		"(catalog_search_postings.tier,catalog_search_postings.kind,catalog_search_postings.year,catalog_search_postings.impact,catalog_search_postings.popularity)" +
+		" IS DISTINCT FROM (excluded.tier,excluded.kind,excluded.year,excluded.impact,excluded.popularity);\n"
 }
 
 const sqliteStoredPostingTriggers = `
 CREATE TRIGGER IF NOT EXISTS catalog_search_postings_insert AFTER INSERT ON catalog_search_postings BEGIN
- INSERT INTO catalog_search_frequency(gram,documents) VALUES(NEW.gram,1)
- ON CONFLICT(gram) DO UPDATE SET documents=catalog_search_frequency.documents+1;
+ INSERT INTO catalog_search_frequency(gram,documents,movies,shows,seasons,episodes)
+ VALUES(NEW.gram,1,CASE WHEN NEW.kind='movie' THEN 1 ELSE 0 END,CASE WHEN NEW.kind='show' THEN 1 ELSE 0 END,
+  CASE WHEN NEW.kind='season' THEN 1 ELSE 0 END,CASE WHEN NEW.kind='episode' THEN 1 ELSE 0 END)
+ ON CONFLICT(gram) DO UPDATE SET documents=catalog_search_frequency.documents+1,
+  movies=catalog_search_frequency.movies+excluded.movies,shows=catalog_search_frequency.shows+excluded.shows,
+  seasons=catalog_search_frequency.seasons+excluded.seasons,episodes=catalog_search_frequency.episodes+excluded.episodes;
  INSERT INTO catalog_search_spellings(signature,word)
  SELECT value,substr(NEW.gram,3) FROM json_each(ether_lexeme_signatures(substr(NEW.gram,3)))
  WHERE substr(NEW.gram,1,2)='v:' AND length(NEW.gram) BETWEEN 5 AND 26
@@ -222,10 +251,24 @@ CREATE TRIGGER IF NOT EXISTS catalog_search_postings_insert AFTER INSERT ON cata
  ON CONFLICT(signature,word) DO NOTHING;
 END;
 CREATE TRIGGER IF NOT EXISTS catalog_search_postings_delete AFTER DELETE ON catalog_search_postings BEGIN
- UPDATE catalog_search_frequency SET documents=documents-1 WHERE gram=OLD.gram;
+ UPDATE catalog_search_frequency SET documents=documents-1,
+  movies=movies-CASE WHEN OLD.kind='movie' THEN 1 ELSE 0 END,
+  shows=shows-CASE WHEN OLD.kind='show' THEN 1 ELSE 0 END,
+  seasons=seasons-CASE WHEN OLD.kind='season' THEN 1 ELSE 0 END,
+  episodes=episodes-CASE WHEN OLD.kind='episode' THEN 1 ELSE 0 END
+ WHERE gram=OLD.gram;
  DELETE FROM catalog_search_spellings WHERE word=substr(OLD.gram,3) AND substr(OLD.gram,1,2)='v:'
  AND (SELECT documents FROM catalog_search_frequency WHERE gram=OLD.gram)=0;
  DELETE FROM catalog_search_frequency WHERE gram=OLD.gram AND documents=0;
+END;
+CREATE TRIGGER IF NOT EXISTS catalog_search_postings_change_kind AFTER UPDATE OF kind ON catalog_search_postings
+ WHEN OLD.kind<>NEW.kind BEGIN
+ UPDATE catalog_search_frequency SET
+  movies=movies+CASE WHEN NEW.kind='movie' THEN 1 ELSE 0 END-CASE WHEN OLD.kind='movie' THEN 1 ELSE 0 END,
+  shows=shows+CASE WHEN NEW.kind='show' THEN 1 ELSE 0 END-CASE WHEN OLD.kind='show' THEN 1 ELSE 0 END,
+  seasons=seasons+CASE WHEN NEW.kind='season' THEN 1 ELSE 0 END-CASE WHEN OLD.kind='season' THEN 1 ELSE 0 END,
+  episodes=episodes+CASE WHEN NEW.kind='episode' THEN 1 ELSE 0 END-CASE WHEN OLD.kind='episode' THEN 1 ELSE 0 END
+ WHERE gram=NEW.gram;
 END;
 `
 
@@ -268,8 +311,15 @@ LANGUAGE SQL IMMUTABLE STRICT PARALLEL SAFE AS $$
   CROSS JOIN LATERAL generate_series(1,least(2,length(w.word)-pos.n+1)) len(n)
   WHERE substr(w.word,pos.n,len.n) COLLATE "C" ~ '[` + shortScripts + `]'
  UNION ALL SELECT ('v:'||w.word) COLLATE "C",5 FROM names CROSS JOIN LATERAL unnest(terms || ARRAY[joined]) w(word)
+ ), coverage(gram,tier) AS (
+  SELECT ('s:'||substr(postings.gram,3)) COLLATE "C",postings.tier FROM postings
+  WHERE postings.tier<=3
+  UNION ALL SELECT ('s:'||substr(joined,pos.n,width.n)) COLLATE "C",4 FROM names
+   CROSS JOIN LATERAL generate_series(1,length(joined)-3) pos(n)
+   CROSS JOIN LATERAL generate_series(4,length(joined)-pos.n+1) width(n)
  )
  SELECT CAST(postings.gram AS ether_search_gram) COLLATE "C",postings.tier FROM postings
+ UNION ALL SELECT CAST(coverage.gram AS ether_search_gram) COLLATE "C",coverage.tier FROM coverage
 $$;
 CREATE OR REPLACE FUNCTION ether_lexeme_signatures(word TEXT) RETURNS SETOF TEXT
 LANGUAGE SQL IMMUTABLE STRICT PARALLEL SAFE AS $$
@@ -283,24 +333,40 @@ CREATE OR REPLACE FUNCTION ether_sync_stored_posting_frequency() RETURNS TRIGGER
 DECLARE remaining BIGINT;
 BEGIN
  IF TG_OP='INSERT' THEN
-  INSERT INTO catalog_search_frequency(gram,documents) VALUES(NEW.gram,1)
-  ON CONFLICT(gram) DO UPDATE SET documents=catalog_search_frequency.documents+1
+  INSERT INTO catalog_search_frequency(gram,documents,movies,shows,seasons,episodes)
+  VALUES(NEW.gram,1,CASE WHEN NEW.kind='movie' THEN 1 ELSE 0 END,CASE WHEN NEW.kind='show' THEN 1 ELSE 0 END,
+   CASE WHEN NEW.kind='season' THEN 1 ELSE 0 END,CASE WHEN NEW.kind='episode' THEN 1 ELSE 0 END)
+  ON CONFLICT(gram) DO UPDATE SET documents=catalog_search_frequency.documents+1,
+   movies=catalog_search_frequency.movies+excluded.movies,shows=catalog_search_frequency.shows+excluded.shows,
+   seasons=catalog_search_frequency.seasons+excluded.seasons,episodes=catalog_search_frequency.episodes+excluded.episodes
   RETURNING documents INTO remaining;
   IF remaining=1 AND substr(NEW.gram,1,2) COLLATE "C"='v:' AND length(NEW.gram) BETWEEN 5 AND 26 THEN
    INSERT INTO catalog_search_spellings(signature,word)
    SELECT term,substr(NEW.gram,3) FROM ether_lexeme_signatures(substr(NEW.gram,3)) AS signatures(term)
    ON CONFLICT(signature,word) DO NOTHING;
   END IF;
- ELSE
-  UPDATE catalog_search_frequency SET documents=documents-1 WHERE gram=OLD.gram COLLATE "C" RETURNING documents INTO remaining;
+ ELSIF TG_OP='DELETE' THEN
+  UPDATE catalog_search_frequency SET documents=documents-1,
+   movies=movies-CASE WHEN OLD.kind='movie' THEN 1 ELSE 0 END,
+   shows=shows-CASE WHEN OLD.kind='show' THEN 1 ELSE 0 END,
+   seasons=seasons-CASE WHEN OLD.kind='season' THEN 1 ELSE 0 END,
+   episodes=episodes-CASE WHEN OLD.kind='episode' THEN 1 ELSE 0 END
+  WHERE gram=OLD.gram COLLATE "C" RETURNING documents INTO remaining;
   IF remaining=0 THEN
    IF substr(OLD.gram,1,2) COLLATE "C"='v:' THEN DELETE FROM catalog_search_spellings WHERE word=substr(OLD.gram,3) COLLATE "C"; END IF;
    DELETE FROM catalog_search_frequency WHERE gram=OLD.gram COLLATE "C";
   END IF;
+ ELSIF OLD.kind<>NEW.kind THEN
+  UPDATE catalog_search_frequency SET
+  movies=movies+CASE WHEN NEW.kind='movie' THEN 1 ELSE 0 END-CASE WHEN OLD.kind='movie' THEN 1 ELSE 0 END,
+  shows=shows+CASE WHEN NEW.kind='show' THEN 1 ELSE 0 END-CASE WHEN OLD.kind='show' THEN 1 ELSE 0 END,
+  seasons=seasons+CASE WHEN NEW.kind='season' THEN 1 ELSE 0 END-CASE WHEN OLD.kind='season' THEN 1 ELSE 0 END,
+  episodes=episodes+CASE WHEN NEW.kind='episode' THEN 1 ELSE 0 END-CASE WHEN OLD.kind='episode' THEN 1 ELSE 0 END
+  WHERE gram=NEW.gram COLLATE "C";
  END IF;
  RETURN NULL;
 END $$;
-CREATE OR REPLACE TRIGGER catalog_search_postings_frequency AFTER INSERT OR DELETE ON catalog_search_postings
+CREATE OR REPLACE TRIGGER catalog_search_postings_frequency AFTER INSERT OR DELETE OR UPDATE OF kind ON catalog_search_postings
  FOR EACH ROW EXECUTE FUNCTION ether_sync_stored_posting_frequency();
 `
 }

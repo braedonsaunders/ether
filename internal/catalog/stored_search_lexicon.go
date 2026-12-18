@@ -53,11 +53,13 @@ func init() {
 	store.RegisterLocalTable("catalog_search_postings")
 	store.RegisterLocalTable("catalog_search_frequency")
 	store.RegisterLocalTable("catalog_search_spellings")
+	store.RegisterLocalTable("catalog_search_franchise_members")
 	store.RegisterLocalTable("catalog_search_lexicon_progress")
 	store.RegisterRestore(storedLexiconComponent, func(ctx context.Context, tx *sql.Tx) (func(context.Context, *sql.Tx) error, error) {
 		return func(ctx context.Context, tx *sql.Tx) error {
 			if _, err := tx.ExecContext(ctx, `DELETE FROM catalog_search_postings;
 				DELETE FROM catalog_search_spellings;
+				DELETE FROM catalog_search_franchise_members;
 				DELETE FROM catalog_search_frequency;
 				DELETE FROM catalog_search_lexemes;
 				INSERT INTO catalog_search_lexicon_progress(id,last_key,pending) VALUES(1,0,1)
@@ -69,7 +71,7 @@ func init() {
 			}
 			return finishStoredLexicon(ctx, tx, store.SQLite)
 		}, nil
-	}, "catalog_search_lexemes", "catalog_search_postings", "catalog_search_frequency", "catalog_search_spellings", "catalog_search_lexicon_progress")
+	}, "catalog_search_lexemes", "catalog_search_postings", "catalog_search_frequency", "catalog_search_spellings", "catalog_search_franchise_members", "catalog_search_lexicon_progress")
 }
 
 func installSQLiteStoredLexicon(ctx context.Context, tx *sql.Tx) error {
@@ -125,7 +127,7 @@ func fillStoredLexiconBatch(ctx context.Context, tx *sql.Tx, dialect store.Diale
 			_, err := tx.ExecContext(ctx, "UPDATE catalog_search_lexicon_progress SET pending=2 WHERE id=1")
 			return err == nil, err
 		}
-		if _, err := tx.ExecContext(ctx, storedSearchPostingImpact+storedLexiconCovering); err != nil {
+		if _, err := tx.ExecContext(ctx, storedSearchPostingImpact+storedLexiconCovering+storedSearchScopeIndex); err != nil {
 			return false, err
 		}
 		_, err := tx.ExecContext(ctx, "UPDATE catalog_search_lexicon_progress SET pending=0 WHERE id=1")
@@ -145,7 +147,9 @@ func fillStoredLexiconBatch(ctx context.Context, tx *sql.Tx, dialect store.Diale
 	titleKeys := " IN (SELECT key FROM catalog_titles WHERE " + bound + ")"
 	franchiseKeys := " IN (SELECT collection_id FROM catalog_titles WHERE " + bound + " AND collection_id>0)"
 	pg := dialect == store.Postgres
-	if _, err := tx.ExecContext(ctx, rebuildStoredPostings(titleKeys, false, pg)+rebuildStoredPostings(franchiseKeys, true, pg)); err != nil {
+	members := "INSERT INTO catalog_search_franchise_members(key,collection_id) SELECT key,collection_id FROM catalog_titles WHERE " +
+		bound + " AND type='movie' AND adult=0 AND collection_id>0 ON CONFLICT(key) DO UPDATE SET collection_id=excluded.collection_id;\n"
+	if _, err := tx.ExecContext(ctx, members+rebuildStoredPostings(titleKeys, false, pg)+rebuildStoredPostings(franchiseKeys, true, pg)); err != nil {
 		return false, err
 	}
 	_, err = tx.ExecContext(ctx, "UPDATE catalog_search_lexicon_progress SET last_key=? WHERE id=1", high)
@@ -211,6 +215,9 @@ func (c *Catalog) finishPostgresStoredLexicon(ctx context.Context) (bool, error)
 			return err
 		}
 		if err := store.BuildPostgresIndex(ctx, conn, "catalog_lexeme_key_words", "catalog_search_lexemes(key,field,words)"); err != nil {
+			return err
+		}
+		if err := store.BuildPostgresIndex(ctx, conn, "catalog_search_root_release_scope", "catalog_titles(type,adult,release_known,released_ts)"); err != nil {
 			return err
 		}
 		_, err := conn.ExecContext(ctx, "UPDATE catalog_search_lexicon_progress SET pending=0 WHERE id=1 AND pending=2")

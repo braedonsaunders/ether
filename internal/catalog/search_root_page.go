@@ -134,7 +134,8 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 		}
 	}
 	storedArms, _ := ctx.Value(storedLexemeSourceKey{}).([]storedPostingArm)
-	storedSource := renderStoredPostingRanks(storedArms, "", nil, 0, true)
+	countArms := consolidateSingleTermPostings(parseSearchQuery(query), storedArms)
+	storedSource := renderStoredPostingRanks(countArms, "", nil, 0, true)
 	var postingPolicy string
 	var postingPolicyArgs []any
 	if len(storedArms) > 0 {
@@ -224,16 +225,17 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 			}
 			union += " UNION ALL SELECT p.key,p.name_rank,p.score,NULL,p.popularity,p.sort_num,p.sort_secondary,p.sort_title,p.member_ref,0,NULL,0,p.collection_library FROM (" + plugins + ") p"
 		}
-		sql := prefix + ", admitted AS MATERIALIZED (" + union + ")"
+		sql := prefix + ", admitted AS (" + union + ")"
 		if creditYear == 0 {
 			return sql + ", eligible AS (SELECT admitted.*,credit_score AS eligible_credit_score FROM admitted) "
 		}
 		// Like standalone people search, prefer the requested year only
-		// when an eligible credit matches it. Title matches are independent.
+		// when an eligible credit matches it. The window consumes the
+		// admitted rows once, including for count-only requests.
 		year := fmt.Sprint(creditYear)
-		return sql + ", credit_year AS (SELECT EXISTS (SELECT 1 FROM admitted WHERE credit_score IS NOT NULL AND year=" + year +
-			") AS found), eligible AS (SELECT admitted.*,CASE WHEN NOT credit_year.found OR year=" + year +
-			" THEN credit_score END AS eligible_credit_score FROM admitted CROSS JOIN credit_year WHERE native_score IS NOT NULL OR NOT credit_year.found OR year=" + year + ") "
+		return sql + ", credit_year AS (SELECT admitted.*,MAX(CASE WHEN credit_score IS NOT NULL AND year=" + year +
+			" THEN 1 ELSE 0 END) OVER () AS found FROM admitted), eligible AS (SELECT credit_year.*,CASE WHEN found=0 OR year=" + year +
+			" THEN credit_score END AS eligible_credit_score FROM credit_year WHERE native_score IS NOT NULL OR found=0 OR year=" + year + ") "
 	}
 	match := " FROM eligible r"
 	db := c.metadataReader(ctx)
@@ -255,55 +257,79 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 		return c.readRankedSearchSlice(ctx, query, scoredSQL, bind, liveRanks, order, anchor, offset, limit)
 	}
 
-	countArgs := append(slices.Clone(args), policyArgs...)
-	for _, source := range pluginRanks {
-		countArgs = append(countArgs, source.Args...)
-	}
-	countArgs = append(countArgs, int(core.ExactTitleName))
-	countSQL := "SELECT COUNT(*),COUNT(CASE WHEN r.name_rank=? THEN 1 END)," +
-		"CASE WHEN COUNT(CASE WHEN r.name_rank>0 OR r.native_score>=0.83 OR r.eligible_credit_score>=0.83 THEN 1 END)>0 THEN 1 ELSE 0 END"
 	var matchedLive []byte
-	var named int
-	dest := []any{&page.Total, &page.ExactTitlePrefix, &named}
-	if len(liveRanks) > 0 {
-		keys := make([]core.RatingKey, len(liveRanks))
-		for i, row := range liveRanks {
-			keys[i] = row.key
+	var frequency storedFrequencyCount
+	if credits == "" && episodeParents.sql == "" && len(pluginRanks) == 0 && len(keys) == 0 && anchor == 0 {
+		frequency, err = c.readStoredFrequencyTotal(ctx, countArms, liveRanks, filters, &page)
+		if err != nil {
+			return page, err
 		}
-		in, bound := c.keyMembership("r.key", false, keys)
-		aggregate := "json_group_array(json_array(r.key,r.name_rank))"
-		if store.DialectOf(c.db) == store.Postgres {
-			aggregate = "CAST(json_agg(json_build_array(r.key,r.name_rank)) FILTER (WHERE " + in + ") AS TEXT)"
-		} else {
-			aggregate += " FILTER (WHERE " + in + ")"
+	}
+	if frequency.coverage == "" || len(frequency.extras) > 0 {
+		if frequency.coverage != "" {
+			// Count only contributions that lie outside the coverage
+			// counted from its stored frequency.
+			source := renderStoredPostingRanks(frequency.extras, "", nil, 0, true)
+			source.sql = "SELECT hits.* FROM (" + source.sql + ") AS hits WHERE NOT " + postingExists("?", "hits.key")
+			source.args = append(source.args, frequency.coverage)
+			prefix, args = rankSQL(source)
 		}
-		countSQL += ",COALESCE(" + aggregate + ",'[]')"
-		countArgs = append(countArgs, bound...)
-		dest = append(dest, &matchedLive)
+		countArgs := append(slices.Clone(args), policyArgs...)
+		for _, source := range pluginRanks {
+			countArgs = append(countArgs, source.Args...)
+		}
+		countArgs = append(countArgs, int(core.ExactTitleName))
+		countSQL := "SELECT COUNT(*),COUNT(CASE WHEN r.name_rank=? THEN 1 END)," +
+			"CASE WHEN COUNT(CASE WHEN r.name_rank>0 OR r.native_score>=0.83 OR r.eligible_credit_score>=0.83 THEN 1 END)>0 THEN 1 ELSE 0 END"
+		var named int
+		var count, exact int
+		dest := []any{&count, &exact, &named}
+		if len(liveRanks) > 0 {
+			keys := make([]core.RatingKey, len(liveRanks))
+			for i, row := range liveRanks {
+				keys[i] = row.key
+			}
+			in, bound := c.keyMembership("r.key", false, keys)
+			aggregate := "json_group_array(json_array(r.key,r.name_rank))"
+			if store.DialectOf(c.db) == store.Postgres {
+				aggregate = "CAST(json_agg(json_build_array(r.key,r.name_rank)) FILTER (WHERE " + in + ") AS TEXT)"
+			} else {
+				aggregate += " FILTER (WHERE " + in + ")"
+			}
+			countSQL += ",COALESCE(" + aggregate + ",'[]')"
+			countArgs = append(countArgs, bound...)
+			dest = append(dest, &matchedLive)
+		}
+		if err := db.QueryRowContext(ctx, admitted("0.0", "0", "''", "''", "0")+countSQL+match, countArgs...).Scan(dest...); err != nil {
+			return page, err
+		}
+		page.Total += count
+		page.ExactTitlePrefix += exact
+		page.Named = page.Named || named != 0
 	}
-	if err := db.QueryRowContext(ctx, admitted("0.0", "0", "''", "''", "0")+countSQL+match, countArgs...).Scan(dest...); err != nil {
-		return page, err
+	members := frequency.live
+	if members == nil {
+		members = make(map[core.RatingKey]core.TitleNameRank)
 	}
-	page.Named = named != 0
 	if len(matchedLive) > 0 {
 		var found [][2]int64
 		if err := json.Unmarshal(matchedLive, &found); err != nil {
 			return page, err
 		}
-		members := make(map[core.RatingKey]core.TitleNameRank, len(found))
 		for _, row := range found {
-			members[core.RatingKey(row[0])] = core.TitleNameRank(row[1])
+			key := core.RatingKey(row[0])
+			members[key] = max(members[key], core.TitleNameRank(row[1]))
 		}
-		for _, row := range liveRanks {
-			page.Named = page.Named || row.nameRank > 0 || row.score >= 0.83
-			if existing, ok := members[row.key]; !ok {
-				page.Total++
-				if row.nameRank == core.ExactTitleName {
-					page.ExactTitlePrefix++
-				}
-			} else if row.nameRank == core.ExactTitleName && existing != core.ExactTitleName {
+	}
+	for _, row := range liveRanks {
+		page.Named = page.Named || row.nameRank > 0 || row.score >= 0.83
+		if existing, ok := members[row.key]; !ok {
+			page.Total++
+			if row.nameRank == core.ExactTitleName {
 				page.ExactTitlePrefix++
 			}
+		} else if row.nameRank == core.ExactTitleName && existing != core.ExactTitleName {
+			page.ExactTitlePrefix++
 		}
 	}
 	if leading != nil {
