@@ -244,7 +244,7 @@ func (c *Catalog) searchKeyRanks(q searchQuery, wantMovie, wantShow bool, n int,
 	segmentVisible := func(segment *searchSegment, t uint32) bool {
 		return st.latest[segment.ix.keys[t]] == segment.version[t]
 	}
-	hits := rankTitleHits(q, n, func(query searchQuery) []indexHit {
+	gather := func(query searchQuery) []indexHit {
 		hits := ix.titleHits(query, wantMovie, wantShow, baseVisible)
 		for _, segment := range st.fresh {
 			hits = append(hits, segment.ix.titleHits(query, wantMovie, wantShow, func(t uint32) bool {
@@ -252,7 +252,13 @@ func (c *Catalog) searchKeyRanks(q searchQuery, wantMovie, wantShow bool, n int,
 			})...)
 		}
 		return hits
-	})
+	}
+	var hits []indexHit
+	if names == nil {
+		hits = rankTitleHits(q, n, gather)
+	} else {
+		hits = rankAllTitleHits(q, gather)
+	}
 	scores := make(map[core.RatingKey]float64, len(hits))
 	exact := make(map[core.RatingKey]string)
 	keys := make([]core.RatingKey, 0, len(hits))

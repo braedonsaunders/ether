@@ -769,6 +769,11 @@ func rankTitleHits(q searchQuery, n int, gather func(searchQuery) []indexHit) []
 	if n <= 0 {
 		return nil
 	}
+	hits := rankAllTitleHits(q, gather)
+	return hits[:min(n, len(hits))]
+}
+
+func rankAllTitleHits(q searchQuery, gather func(searchQuery) []indexHit) []indexHit {
 	hits := gather(q)
 	if len(hits) == 0 {
 		if relaxed := q.relax(); relaxed != nil {
@@ -787,7 +792,7 @@ func rankTitleHits(q searchQuery, n int, gather func(searchQuery) []indexHit) []
 		}
 		return a.ix.keys[a.title] < b.ix.keys[b.title]
 	})
-	return hits[:min(n, len(hits))]
+	return hits
 }
 
 // searchFranchiseVotes is how many times the exact title's votes a title

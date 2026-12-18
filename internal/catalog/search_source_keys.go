@@ -14,4 +14,9 @@ CREATE VIEW catalog_search_titles AS
 CREATE VIEW catalog_search_credits AS
 	SELECT r.person_tmdb,r.type,r.popularity,r.key AS canonical_key FROM catalog_person_title_rank r;
 `)
+	store.Register(component, 2, `
+DROP VIEW catalog_search_titles;
+CREATE VIEW catalog_search_titles AS
+	SELECT t.*, t.key AS canonical_key FROM catalog_titles t;
+`)
 }

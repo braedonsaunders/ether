@@ -742,11 +742,12 @@ func (c *Catalog) searchTitlesOpts(ctx, coldCtx context.Context, query string, t
 			if useRanked {
 				names = matchName
 			}
-			keys, indexScores, exactNames, promoted := c.searchKeyRanks(sq, wantMovie, wantTV, max(limit*3, 30),
+			candidateWindow := max(limit*3, 30)
+			keys, indexScores, exactNames, promoted := c.searchKeyRanks(sq, wantMovie, wantTV, candidateWindow,
 				localLibrary || core.ScopedSearch(ctx), names)
 			scores, exact = indexScores, exactNames
 			doneLexicon()
-			if useRanked && !promoted && len(keys) > limit {
+			if useRanked && !promoted {
 				ranked := make([]core.Title, len(keys))
 				for i, key := range keys {
 					typ := core.TypeMovie
@@ -766,6 +767,9 @@ func (c *Catalog) searchTitlesOpts(ctx, coldCtx context.Context, query string, t
 				}
 			}
 			if !rankedRoots {
+				if useRanked {
+					keys = keys[:min(len(keys), candidateWindow)]
+				}
 				local, err = c.searchCandidateRows(ctx, keys, skipRelease, cand != nil)
 			}
 		} else {

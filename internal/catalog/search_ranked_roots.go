@@ -50,9 +50,13 @@ func (c *Catalog) readRankedRoots(ctx context.Context, ranked []core.Title, limi
 	args = append(args, limit)
 	gen := c.writeGen.Load()
 	titles, err := c.querySearchRows(ctx, false, true,
-		memoRatings, `SELECT `+cols+` FROM (`+source+`) ranked
-		CROSS JOIN catalog_titles t ON t.key=ranked.key WHERE `+where+
-			` ORDER BY ranked.score DESC,t.popularity DESC,t.key LIMIT ?`, args...)
+		memoRatings, `WITH page AS MATERIALIZED (
+			SELECT t.canonical_key, ranked.score, t.popularity FROM (`+source+`) ranked
+			CROSS JOIN catalog_search_titles t ON t.canonical_key=ranked.key WHERE `+where+`
+			ORDER BY ranked.score DESC,t.popularity DESC,t.canonical_key LIMIT ?
+		)
+		SELECT `+cols+` FROM page CROSS JOIN catalog_titles t ON t.key=page.canonical_key
+		ORDER BY page.score DESC,page.popularity DESC,page.canonical_key`, args...)
 	if err != nil {
 		return nil, err
 	}
