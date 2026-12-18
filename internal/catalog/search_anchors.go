@@ -39,7 +39,7 @@ func (c *Catalog) readRankedSearchSlice(ctx context.Context, queryText, scoredSQ
 		}
 		args = append(args, string(raw))
 	}
-	rank := "CASE WHEN lead_position=0 THEN 1 ELSE 0 END,lead_position,name_rank DESC," + searchPageOrderSQL(order, dialect)
+	rank := "CASE WHEN lead_position=0 THEN 1 ELSE 0 END,lead_position," + rankedSearchOrderSQL(order, dialect)
 	bounds := "ordinal>=anchor.at"
 	if anchor == 0 {
 		bounds = "1=1"

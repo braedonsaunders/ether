@@ -88,6 +88,16 @@ func randomPivot(pivot int64, desc bool) int64 {
 	return pivot
 }
 
+// A key sort is an identity order, including around live anchors. Name
+// relevance still precedes the other search sorts.
+func rankedSearchOrderSQL(order core.SearchPageOrder, dialect store.Dialect) string {
+	rank := searchPageOrderSQL(order, dialect)
+	if order.Sort == core.SortKey {
+		return rank
+	}
+	return "name_rank DESC," + rank
+}
+
 func searchPageOrderSQL(order core.SearchPageOrder, dialect store.Dialect) string {
 	dir := " ASC"
 	if order.Desc {
@@ -199,7 +209,7 @@ func compareSearchOrder(order core.SearchPageOrder, a, b rootSearchRank) int {
 	if order.Sort == "" {
 		return compareRootSearchRank(a, b)
 	}
-	if tier := cmp.Compare(b.nameRank, a.nameRank); tier != 0 {
+	if tier := cmp.Compare(b.nameRank, a.nameRank); order.Sort != core.SortKey && tier != 0 {
 		return tier
 	}
 	var value int

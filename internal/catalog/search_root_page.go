@@ -376,7 +376,7 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 		return page, err
 	}
 	pageSQL := scoredSQL + `SELECT * FROM stored_scored
-		ORDER BY name_rank DESC,` + searchPageOrderSQL(order, store.DialectOf(c.db)) + ` LIMIT ? OFFSET ?`
+		ORDER BY ` + rankedSearchOrderSQL(order, store.DialectOf(c.db)) + ` LIMIT ? OFFSET ?`
 	rows, err := store.QueryRead(ctx, db, pageSQL, append(bind, sqlLimit, sqlOffset)...)
 	if err != nil {
 		return page, err
