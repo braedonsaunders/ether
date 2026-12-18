@@ -33,3 +33,40 @@ func TestRankedRootsApplyEligibilityBeforeCut(t *testing.T) {
 		t.Fatalf("wanted the exact eligible result, got %v, error %v", got, err)
 	}
 }
+
+func TestStoredSearchPageCountsAdmittedAndLiveKeys(t *testing.T) {
+	c := newChunkTestCatalog(t)
+	ctx := t.Context()
+	first := core.Title{Key: core.MovieKey(21), Type: core.TypeMovie, Title: "Tagged", Released: c.now().Add(-time.Hour)}
+	hidden := core.Title{Key: core.MovieKey(22), Type: core.TypeMovie, Title: "Tagged", Released: first.Released}
+	tail := core.Title{Key: core.MovieKey(23), Type: core.TypeMovie, Title: "Tagged Too", Released: first.Released, SearchScore: 0.75}
+	duplicate := first
+	duplicate.SearchScore = 0.85
+	if err := c.upsertMany(ctx, []core.Title{first, hidden}, upsertOpts{browsable: true, detail: true}); err != nil {
+		t.Fatal(err)
+	}
+	keys := []core.TitleSearchKey{
+		{Key: first.Key, Score: 1.0, NameRank: core.ExactTitleName},
+		{Key: hidden.Key, Score: 1.0, NameRank: core.ExactTitleName},
+	}
+	filter := core.Filter{Type: core.TypeMovie, ExcludeKeys: []core.RatingKey{hidden.Key}}
+	page, err := c.readSearchRootPage(ctx, "Tagged", keys, []core.Title{duplicate, tail}, []core.Filter{filter}, 1, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if page.Total != 2 || page.ExactTitlePrefix != 1 || len(page.Items) != 1 || page.Items[0].Key != tail.Key {
+		t.Fatalf("page = %+v, want only the live-only key at the second position", page)
+	}
+}
+
+func TestCanonicalSearchCountsInBatchExternalIDsAndClampsLimit(t *testing.T) {
+	c := newChunkTestCatalog(t)
+	candidates := []core.Title{
+		{Key: core.PluginKey(31), Type: core.TypeMovie, IDs: core.IDs{IMDB: "tt9999999"}},
+		{Key: core.PluginKey(32), Type: core.TypeMovie, IDs: core.IDs{IMDB: "tt9999999"}},
+	}
+	page, err := c.ReadCanonicalSearchPage(t.Context(), "name", candidates, 20, 0, -1)
+	if err != nil || page.Total != 1 || len(page.Items) != 0 {
+		t.Fatalf("page = %+v, error = %v, want one identity and no returned rows", page, err)
+	}
+}
