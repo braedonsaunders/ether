@@ -223,6 +223,11 @@ func (st *searchIndexState) recordSearchKeys(keys []int64, seq uint64) {
 
 // searchKeys ranks the snapshot and its updates in one result list.
 func (c *Catalog) searchKeys(q searchQuery, wantMovie, wantShow bool, n int, scoped bool) ([]core.RatingKey, map[core.RatingKey]float64, map[core.RatingKey]string) {
+	keys, scores, exact, _ := c.searchKeyRanks(q, wantMovie, wantShow, n, scoped, nil)
+	return keys, scores, exact
+}
+
+func (c *Catalog) searchKeyRanks(q searchQuery, wantMovie, wantShow bool, n int, scoped bool, names func(core.Title) TitleNameRank) ([]core.RatingKey, map[core.RatingKey]float64, map[core.RatingKey]string, bool) {
 	// Only local catalogue matching requires literal sequel terms.
 	// Provider results can answer aliases absent from the local names.
 	q.literalSequels = true
@@ -251,12 +256,24 @@ func (c *Catalog) searchKeys(q searchQuery, wantMovie, wantShow bool, n int, sco
 	scores := make(map[core.RatingKey]float64, len(hits))
 	exact := make(map[core.RatingKey]string)
 	keys := make([]core.RatingKey, 0, len(hits))
+	namePromotions := false
 	for _, h := range hits {
 		k := core.RatingKey(h.ix.keys[h.title])
 		scores[k] = h.score
 		keys = append(keys, k)
 		if h.exactName != "" {
 			exact[k] = h.exactName
+		}
+		if names != nil && !namePromotions {
+			// The index contains the row's display, original and English
+			// names as well as alternates. A match in any of them may need
+			// the final title-name promotion on the full candidate window.
+			for i := h.ix.nameAt[h.title]; i < h.ix.nameAt[h.title+1]; i++ {
+				if names(core.Title{Title: h.ix.name(i), Year: int(h.ix.years[h.title])}) != UnmatchedTitleName {
+					namePromotions = true
+					break
+				}
+			}
 		}
 	}
 	if scoped {
@@ -268,5 +285,5 @@ func (c *Catalog) searchKeys(q searchQuery, wantMovie, wantShow bool, n int, sco
 			}, limit)
 		}
 	}
-	return keys, scores, exact
+	return keys, scores, exact, namePromotions
 }

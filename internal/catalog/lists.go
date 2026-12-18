@@ -310,6 +310,7 @@ func (c *Catalog) searchTitlesOpts(ctx, coldCtx context.Context, query string, t
 	matchName := TitleNameMatcher(query)
 	tmdbLookupStarted := false
 	externalID, personID := false, false
+	rankedRoots := false
 	finish := func(items []core.Title) ([]core.Title, error) {
 		defer core.MeasureSearch(ctx, "catalog_finish")()
 		doneVisibility := core.MeasureSearch(ctx, "catalog_policy")
@@ -359,7 +360,9 @@ func (c *Catalog) searchTitlesOpts(ctx, coldCtx context.Context, query string, t
 			}
 		}
 		if !personID {
-			applySearchAffinity(ctx, items)
+			if !rankedRoots {
+				applySearchAffinity(ctx, items)
+			}
 		} else if PersonSearchCandidatesRequested(ctx) {
 			limit = min(limit, PersonSearchCandidateLimit)
 		} else {
@@ -724,10 +727,47 @@ func (c *Catalog) searchTitlesOpts(ctx, coldCtx context.Context, query string, t
 		var exact map[core.RatingKey]string
 		if ix != nil {
 			doneLexicon := core.MeasureSearch(ctx, "title_lexicon")
-			var keys []core.RatingKey
-			keys, scores, exact = c.searchKeys(sq, wantMovie, wantTV, max(limit*3, 30), localLibrary || core.ScopedSearch(ctx))
+			// With no other title source and no title-name promotion, the
+			// index score and affinity completely determine root ordering.
+			// SQL can apply the row eligibility and take the page before
+			// sending title metadata to the caller.
+			generation := c.writeGen.Load()
+			c.searchIx.mu.Lock()
+			current := c.searchIx.gen == generation && c.searchIx.ix.Load() == ix
+			c.searchIx.mu.Unlock()
+			useRanked := current && deferredLocal && cand != nil && !unfiltered && !localLibrary &&
+				!core.ScopedSearch(ctx) && sq.yearless == nil && !tmdbConfigured &&
+				c.tail.cur.Load() == nil && len(c.sourceSearches(wantMovie, wantTV)) == 0
+			var names func(core.Title) TitleNameRank
+			if useRanked {
+				names = matchName
+			}
+			keys, indexScores, exactNames, promoted := c.searchKeyRanks(sq, wantMovie, wantTV, max(limit*3, 30),
+				localLibrary || core.ScopedSearch(ctx), names)
+			scores, exact = indexScores, exactNames
 			doneLexicon()
-			local, err = c.searchCandidateRows(ctx, keys, skipRelease, cand != nil)
+			if useRanked && !promoted && len(keys) > limit {
+				ranked := make([]core.Title, len(keys))
+				for i, key := range keys {
+					typ := core.TypeMovie
+					if key.Kind() == core.KindShow {
+						typ = core.TypeShow
+					}
+					ranked[i] = core.Title{Key: key, Type: typ, SearchScore: scores[key]}
+				}
+				applySearchAffinity(ctx, ranked)
+				local, err = c.readRankedRoots(ctx, ranked, limit)
+				rankedRoots = err == nil && c.writeGen.Load() == generation && c.tail.cur.Load() == nil &&
+					!c.TMDBConfigured() && len(c.sourceSearches(wantMovie, wantTV)) == 0
+				if rankedRoots {
+					for _, item := range local {
+						scores[item.Key] = item.SearchScore
+					}
+				}
+			}
+			if !rankedRoots {
+				local, err = c.searchCandidateRows(ctx, keys, skipRelease, cand != nil)
+			}
 		} else {
 			var roots []string
 			if wantMovie {
@@ -755,6 +795,9 @@ func (c *Catalog) searchTitlesOpts(ctx, coldCtx context.Context, query string, t
 				localKeys[item.Key] = true
 				partial[item.Key] = true
 			}
+		}
+		if rankedRoots {
+			return finish(out)
 		}
 	}
 	if !scoped && (ix == nil || wantSeason || wantEpisode) {
