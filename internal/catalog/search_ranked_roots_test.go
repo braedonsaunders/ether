@@ -271,3 +271,39 @@ func TestStoredPostingShortQueriesAndRename(t *testing.T) {
 		t.Fatalf("posting frequencies after rename = %v, error %v", counts, err)
 	}
 }
+
+func TestStoredSearchUsesFrequencyOnlyWhenTheScopeAdmitsEveryPosting(t *testing.T) {
+	c := newChunkTestCatalog(t)
+	ctx := t.Context()
+	first, second := core.MovieKey(12310), core.MovieKey(12311)
+	released := time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)
+	if err := c.upsertMany(ctx, []core.Title{
+		{Key: first, Title: "Alpha", Type: core.TypeMovie, Released: released},
+		{Key: second, Title: "Project Alpha", Type: core.TypeMovie, Released: released},
+		{Key: core.MovieKey(12312), Title: "Zeta", Type: core.TypeMovie, Released: released},
+	}, upsertOpts{detail: true, browsable: true}); err != nil {
+		t.Fatal(err)
+	}
+	types := []core.MediaType{core.TypeMovie}
+	parsed := parseSearchQuery("alpha")
+	arms, err := c.storedPostingArms(ctx, parsed, types, false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	countArms := consolidateSingleTermPostings(parsed, arms)
+	scope := []core.Filter{{Type: core.TypeMovie}}
+	var count core.CanonicalSearchPage
+	frequency, err := c.readStoredFrequencyTotal(ctx, countArms, nil, scope, &count)
+	if err != nil || frequency.coverage != "s:alpha" || count.Total != 2 || count.ExactTitlePrefix != 1 {
+		t.Fatalf("unrestricted scope: frequency = %+v, count = %+v, error = %v", frequency, count, err)
+	}
+	scope[0].ExcludeKeys = []core.RatingKey{first}
+	frequency, err = c.readStoredFrequencyTotal(ctx, countArms, nil, scope, &count)
+	if err != nil || frequency.coverage != "" {
+		t.Fatalf("restricted scope should count admitted postings: frequency = %+v, error = %v", frequency, err)
+	}
+	page, _, err := c.StoredRootSearchPage(core.WithSearchLocalOnly(ctx), "alpha", types, scope, core.SearchPageOrder{}, 0, 10, nil, nil, nil, nil)
+	if err != nil || page.Total != 1 || len(page.Items) != 1 || page.Items[0].Key != second {
+		t.Fatalf("restricted page = %+v, error = %v", page, err)
+	}
+}

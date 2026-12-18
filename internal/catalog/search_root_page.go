@@ -259,19 +259,21 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 
 	var matchedLive []byte
 	var frequency storedFrequencyCount
-	if credits == "" && episodeParents.sql == "" && len(pluginRanks) == 0 && len(keys) == 0 && anchor == 0 {
+	if credits == "" && episodeParents.sql == "" && len(keys) == 0 && anchor == 0 {
 		frequency, err = c.readStoredFrequencyTotal(ctx, countArms, liveRanks, filters, &page)
 		if err != nil {
 			return page, err
 		}
 	}
-	if frequency.coverage == "" || len(frequency.extras) > 0 {
+	if frequency.coverage == "" || len(frequency.extras) > 0 || len(pluginRanks) > 0 {
 		if frequency.coverage != "" {
 			// Count only contributions that lie outside the coverage
 			// counted from its stored frequency.
 			source := renderStoredPostingRanks(frequency.extras, "", nil, 0, true)
-			source.sql = "SELECT hits.* FROM (" + source.sql + ") AS hits WHERE NOT " + postingExists("?", "hits.key")
-			source.args = append(source.args, frequency.coverage)
+			if source.sql != "" {
+				source.sql = "SELECT hits.* FROM (" + source.sql + ") AS hits WHERE NOT " + postingExists("?", "hits.key")
+				source.args = append(source.args, frequency.coverage)
+			}
 			prefix, args = rankSQL(source)
 		}
 		countArgs := append(slices.Clone(args), policyArgs...)
