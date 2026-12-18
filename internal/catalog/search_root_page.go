@@ -441,13 +441,7 @@ func (c *Catalog) storedNativeSearchKeys(ctx context.Context, query string, type
 			}
 		}
 	}
-	if joinedTitleSeparator.MatchString(query) {
-		movie, show := slices.Contains(types, core.TypeMovie), slices.Contains(types, core.TypeShow)
-		_, _, _, groups := c.joinedRootTitles(ctx, query, movie, show, c.searchIx.ix.Load() != nil, false, false, 20)
-		if len(groups) > 0 {
-			return nil, false
-		}
-	}
+
 	return c.RankedSearchRootKeys(query, types, core.ScopedSearch(ctx))
 }
 
@@ -473,6 +467,14 @@ func (c *Catalog) StoredRootSearchPage(ctx context.Context, query string, types 
 			keys, ready = c.storedNativeSearchKeys(ctx, query, types)
 			if !ready {
 				return core.CanonicalSearchPage{}, false, ctx.Err()
+			}
+			joined, tail, handled, err := c.searchJoinedRanks(ctx, query, types, filters, authorizeLive)
+			if err != nil {
+				return core.CanonicalSearchPage{}, true, err
+			}
+			if handled {
+				page, err := c.readSearchRootPage(ctx, query, joined, append(tail, pluginLive...), filters, pluginRanks, order, offset, limit)
+				return page, true, err
 			}
 			live = c.liveSearchRoots(ctx, query, types)
 		}
