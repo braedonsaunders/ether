@@ -166,9 +166,14 @@ func (s *Service) evaluateCarriedGates(ctx context.Context, input discoverySnaps
 		if t == nil || t.Adult || !input.needsEvidence(*t) {
 			continue
 		}
-		seen[key] = true
 		f := feeds[source]
-		if source != "probe" && (f.ID == "" || f.Generation != generation || !selected(input.availability.IndexerIDs, source)) {
+		if source != "probe" && (f.ID == "" || !selected(input.availability.IndexerIDs, source)) {
+			// A removed, disabled or unselected source says nothing about
+			// the title: its evidence is missing, so the admission stays carried.
+			continue
+		}
+		seen[key] = true
+		if source != "probe" && f.Generation != generation {
 			continue
 		}
 		r, err := s.decode(payload)
