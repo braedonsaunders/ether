@@ -165,7 +165,7 @@ func TestJellyfinMovieAndEpisodeSourcesLookLikeFiles(t *testing.T) {
 	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &listed) != nil || len(listed.Items) != 1 {
 		t.Fatal(w.Code, w.Body.String())
 	}
-	assertJellyfinFile(t, listed.Items[0], "/Videos/"+ids.RatingKeyGUID(movie.Key)+"/stream?Static=true")
+	assertJellyfinFile(t, listed.Items[0], "/Movies/Arrival (2016)/Arrival (2016).mkv")
 
 	w = httptest.NewRecorder()
 	r = httptest.NewRequest(http.MethodGet, "/Shows/"+ids.RatingKeyGUID(show)+"/Episodes?Fields=MediaSources", nil)
@@ -175,7 +175,7 @@ func TestJellyfinMovieAndEpisodeSourcesLookLikeFiles(t *testing.T) {
 	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &episodes) != nil || len(episodes.Items) != 1 {
 		t.Fatal(w.Code, w.Body.String())
 	}
-	assertJellyfinFile(t, episodes.Items[0], "/Videos/"+ids.RatingKeyGUID(episode.Key)+"/stream?Static=true")
+	assertJellyfinFile(t, episodes.Items[0], "/TV Shows/Coronation Street/Season 01/Coronation Street - S01E01 - Episode 1.mkv")
 }
 
 func assertJellyfinFile(t *testing.T, item map[string]any, path string) {
@@ -186,8 +186,124 @@ func assertJellyfinFile(t *testing.T, item map[string]any, path string) {
 	}
 	source := sources[0].(map[string]any)
 	streams, _ := source["MediaStreams"].([]any)
-	if source["Protocol"] != "Http" || source["IsRemote"] != true || source["Path"] != path || source["Container"] != "mkv" || len(streams) < 1 {
+	if source["Protocol"] != "File" || source["IsRemote"] != false || source["Path"] != path || source["Container"] != "mkv" || len(streams) < 1 {
 		t.Fatal(source["Protocol"], source["IsRemote"], source["Path"], source["Container"], len(streams))
+	}
+}
+
+// Infuse and Moonfin name a file after the last part of Path. A title outside
+// the WebDAV index still gets a file name there, on its detail page and in
+// PlaybackInfo, while playback keeps the authenticated stream route.
+func TestJellyfinUnindexedTitlesNameTheirFile(t *testing.T) {
+	movie := frontend.Title{Key: 5, Type: "movie", Title: "The Matrix", Year: 1999}
+	track := frontend.Title{Key: 6, Type: "movie", Title: "Theme", MBItemType: "Audio"}
+	viewer := &frontend.Viewer{ID: 1}
+	inst, err := (Jellyfin{MachineID: "test"}).Mount(context.Background(), frontend.Host{
+		Identity: frontendtest.Identity{ResolveFunc: func(context.Context, string) (*frontend.Viewer, error) { return viewer, nil }},
+		Experience: frontendtest.Experience{ItemFunc: func(_ context.Context, req frontend.ItemRequest) (frontend.ItemDetail, error) {
+			if req.Key == track.Key {
+				return frontend.ItemDetail{Title: track}, nil
+			}
+			return frontend.ItemDetail{Title: movie}, nil
+		}},
+		Sessions: frontendtest.Sessions{PlanFunc: func(context.Context, frontend.PlanRequest) (frontend.PlayPlan, error) {
+			return frontend.PlayPlan{Estimated: true, DirectPlay: true, DirectStream: true}, nil
+		}},
+		Capabilities: frontendtest.Capabilities{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const file = "/Movies/The Matrix (1999)/The Matrix (1999).mkv"
+	serve := func(method, path, body string) map[string]any {
+		t.Helper()
+		r := httptest.NewRequest(method, path, strings.NewReader(body))
+		r.Header.Set("Authorization", `MediaBrowser Client="Infuse-Direct", Device="iPhone", DeviceId="iphone", Version="8.5.9", Token="grant"`)
+		w := httptest.NewRecorder()
+		inst.Handler().ServeHTTP(w, r)
+		var doc map[string]any
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &doc) != nil || strings.Contains(w.Body.String(), "stream?Static=true") {
+			t.Fatal(method, path, w.Code, w.Body.String())
+		}
+		return doc
+	}
+	detail := serve("GET", "/Items/"+ids.RatingKeyGUID(movie.Key), "")
+	sources, _ := detail["MediaSources"].([]any)
+	if detail["Path"] != file || len(sources) == 0 {
+		t.Fatal(detail["Path"], detail["MediaSources"])
+	}
+	for _, doc := range []map[string]any{sources[0].(map[string]any), serve("POST", "/Items/"+ids.RatingKeyGUID(movie.Key)+"/PlaybackInfo", `{"IsPlayback":false}`)["MediaSources"].([]any)[0].(map[string]any)} {
+		if doc["Path"] != file || doc["Protocol"] != "File" || doc["IsRemote"] != false {
+			t.Fatal(doc["Path"], doc["Protocol"], doc["IsRemote"])
+		}
+	}
+
+	// A music track keeps its audio stream route.
+	r := httptest.NewRequest("GET", "/Items/"+ids.RatingKeyGUID(track.Key), nil)
+	r.Header.Set("X-Emby-Token", "grant")
+	w := httptest.NewRecorder()
+	inst.Handler().ServeHTTP(w, r)
+	if w.Code != 200 || !strings.Contains(w.Body.String(), "/Audio/"+ids.RatingKeyGUID(track.Key)+"/stream?Static=true") {
+		t.Fatal(w.Code, w.Body.String())
+	}
+}
+
+// A detail page whose default source got a lazy stream link names the file in
+// Path, with the extension of the planned container. The link stays the
+// source's DirectStreamUrl, and PlaybackInfo still hands it out as Path.
+func TestDetailNamesTheFileOfALazyDefaultSource(t *testing.T) {
+	movie := frontend.Title{Key: 5, Type: "movie", Title: "The Matrix", Year: 1999}
+	viewer := &frontend.Viewer{ID: 1}
+	for _, tc := range []struct {
+		front      frontend.Frontend
+		prefix     string
+		directURL  string
+		authHeader string
+	}{
+		{Jellyfin{MachineID: "test"}, "", "https://ether.example/sessions/lazy/scoped/file", `MediaBrowser Client="Infuse-Direct", Device="iPhone", DeviceId="iphone", Version="8.5.9", Token="grant"`},
+		{Emby{MachineID: "test"}, "/emby", "/sessions/lazy/scoped/file", `MediaBrowser Client="Infuse-Direct", Device="iPhone", DeviceId="iphone", Version="8.5.9", Token="grant"`},
+	} {
+		inst, err := tc.front.Mount(context.Background(), frontend.Host{
+			Identity: frontendtest.Identity{ResolveFunc: func(context.Context, string) (*frontend.Viewer, error) { return viewer, nil }},
+			Experience: frontendtest.Experience{ItemFunc: func(context.Context, frontend.ItemRequest) (frontend.ItemDetail, error) {
+				return frontend.ItemDetail{Title: movie}, nil
+			}},
+			Sessions: frontendtest.Sessions{PlanFunc: func(context.Context, frontend.PlanRequest) (frontend.PlayPlan, error) {
+				return frontend.PlayPlan{Estimated: true, DirectPlay: true, DirectStream: true, Media: frontend.MediaInfo{Container: "mp4"}}, nil
+			}},
+			Capabilities: frontendtest.Capabilities{},
+			LazyStreams:  &lazyStub{path: "/sessions/lazy/scoped/file"},
+			SurfaceURL:   func(context.Context, *http.Request) (string, error) { return "https://ether.example" + tc.prefix, nil },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		serve := func(method, path, body string) map[string]any {
+			t.Helper()
+			r := httptest.NewRequest(method, tc.prefix+path, strings.NewReader(body))
+			r.Header.Set("Authorization", tc.authHeader)
+			w := httptest.NewRecorder()
+			inst.Handler().ServeHTTP(w, r)
+			var doc map[string]any
+			if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &doc) != nil {
+				t.Fatal(method, path, w.Code, w.Body.String())
+			}
+			return doc
+		}
+		const file = "/Movies/The Matrix (1999)/The Matrix (1999).mp4"
+		detail := serve("GET", "/Items/"+ids.RatingKeyGUID(movie.Key), "")
+		sources, _ := detail["MediaSources"].([]any)
+		if detail["Path"] != file || len(sources) != 1 {
+			t.Fatal(tc.prefix, detail["Path"], detail["MediaSources"])
+		}
+		source := sources[0].(map[string]any)
+		if source["Path"] != file || source["Protocol"] != "File" || source["IsRemote"] != false || source["DirectStreamUrl"] != tc.directURL {
+			t.Fatal(tc.prefix, source["Path"], source["Protocol"], source["IsRemote"], source["DirectStreamUrl"])
+		}
+		info := serve("POST", "/Items/"+ids.RatingKeyGUID(movie.Key)+"/PlaybackInfo", `{"IsPlayback":false}`)
+		if path := info["MediaSources"].([]any)[0].(map[string]any)["Path"]; path != "https://ether.example"+tc.prefix+"/sessions/lazy/scoped/file" {
+			t.Fatal(tc.prefix, "PlaybackInfo path", path)
+		}
 	}
 }
 

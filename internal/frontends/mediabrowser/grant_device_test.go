@@ -211,9 +211,15 @@ func TestGrantDeviceEnablesTokenOnlyAndRejectsMismatch(t *testing.T) {
 			inst.Handler().ServeHTTP(w, r)
 			return w
 		}
+		// The detail names the file in Path; the lazy link is the source's
+		// DirectStreamUrl (relative under Emby's mount).
+		link := "https://ether.example/sessions/lazy/scoped/file"
+		if _, emby := dialect.(Emby); emby {
+			link = `"DirectStreamUrl":"/sessions/lazy/scoped/file"`
+		}
 		for _, claim := range []string{"", "stored-device"} {
 			w := call("valid", claim)
-			if w.Code != 200 || planned.Device.ID != "stored-device" || lazy.seen.Device.ID != "stored-device" || !strings.Contains(w.Body.String(), "https://ether.example/sessions/lazy/scoped/file") || strings.Contains(w.Body.String(), "valid") {
+			if w.Code != 200 || planned.Device.ID != "stored-device" || lazy.seen.Device.ID != "stored-device" || !strings.Contains(w.Body.String(), link) || strings.Contains(w.Body.String(), "valid") {
 				t.Fatal(claim, w.Code, planned.Device, lazy.seen.Device)
 			}
 		}
