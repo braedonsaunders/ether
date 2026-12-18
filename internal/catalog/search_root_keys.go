@@ -27,9 +27,6 @@ func (c *Catalog) RankedSearchRootKeys(query string, types []core.MediaType) ([]
 	if id := parseSearchTitleID(query); id.valid() || id.rejectedLink {
 		return nil, false
 	}
-	if _, year := searchTitleYear(query); year != 0 || joinedTitleSeparator.MatchString(query) {
-		return nil, false
-	}
 	wantMovie := slices.Contains(types, core.TypeMovie)
 	wantShow := slices.Contains(types, core.TypeShow)
 	wantChildren := slices.Contains(types, core.TypeSeason) || slices.Contains(types, core.TypeEpisode)

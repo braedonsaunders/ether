@@ -30,17 +30,32 @@ func (c *Catalog) liveSearchRoots(ctx context.Context, query string, types []cor
 		tailAt[row.Key] = len(out)
 		out = append(out, row)
 	}
-	if !c.TMDBConfigured() || core.IsShortSearch(query) || core.SearchLocalOnly(ctx) {
+	if core.IsShortSearch(query) || core.SearchLocalOnly(ctx) {
 		return c.FilterVisibility(ctx, out)
 	}
-	key := fmt.Sprintf("explicit-title:%t%t:%s:%q", movie, show, c.config().Language, strings.ToLower(query))
-	wait := 250 * time.Millisecond
-	if noReadWait(ctx) || tailAnswers(out, tailScores) {
-		wait = 0
+	language := c.config().Language
+	var rows []core.Title
+	if c.TMDBConfigured() {
+		key := fmt.Sprintf("explicit-title:%t%t:%s:%q", movie, show, language, strings.ToLower(query))
+		wait := 250 * time.Millisecond
+		if noReadWait(ctx) || tailAnswers(tail, tailScores) {
+			wait = 0
+		}
+		rows, _ = c.cachedExplicitTMDBSearch(ctx, key, wait, func(work context.Context) ([]core.Title, error) {
+			return c.fetchTitleSearch(work, query, movie, show, limit, 1)
+		})
 	}
-	rows, _ := c.cachedExplicitTMDBSearch(ctx, key, wait, func(work context.Context) ([]core.Title, error) {
-		return c.fetchTitleSearch(work, query, movie, show, limit, 1)
-	})
+	if sources := c.sourceSearches(movie, show); len(sources) > 0 {
+		var sourceIDs []string
+		for _, source := range sources {
+			sourceIDs = append(sourceIDs, string(source.ID()))
+		}
+		key := fmt.Sprintf("indexed-live:%t%t:%s:%q:%s", movie, show, language, strings.ToLower(query), strings.Join(sourceIDs, "|"))
+		found, _ := c.cachedExplicitTMDBSearch(ctx, key, 0, func(work context.Context) ([]core.Title, error) {
+			return c.searchSourceRows(work, sources, core.MetadataSearch{Title: query, Language: language}, movie, show, limit), nil
+		})
+		rows = append(slices.Clone(rows), found...)
+	}
 	remoteCount := 0
 	for _, row := range c.reloadSearchRows(ctx, rows) {
 		if row.Key == 0 || row.Adult || !row.IsReleased(c.now()) && !c.upcomingMovie(&row) {

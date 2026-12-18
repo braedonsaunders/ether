@@ -347,9 +347,6 @@ func (c *Catalog) rankLiveSearchRoots(ctx context.Context, query string, live []
 }
 
 func (c *Catalog) storedNativeSearchKeys(ctx context.Context, query string, types []core.MediaType) ([]core.TitleSearchKey, bool) {
-	if len(c.sourceSearches(slices.Contains(types, core.TypeMovie), slices.Contains(types, core.TypeShow))) > 0 {
-		return nil, false
-	}
 	ix, rootDone := c.requestSearchIndex()
 	if ix != nil {
 		rootDone = nil
@@ -375,6 +372,13 @@ func (c *Catalog) storedNativeSearchKeys(ctx context.Context, query string, type
 			case <-ctx.Done():
 				return nil, false
 			}
+		}
+	}
+	if joinedTitleSeparator.MatchString(query) {
+		movie, show := slices.Contains(types, core.TypeMovie), slices.Contains(types, core.TypeShow)
+		_, _, _, groups := c.joinedRootTitles(ctx, query, movie, show, c.searchIx.ix.Load() != nil, false, false, 20)
+		if len(groups) > 0 {
+			return nil, false
 		}
 	}
 	return c.RankedSearchRootKeys(query, types)
