@@ -237,6 +237,7 @@ func (a *App) runDeferredPostgresIndexes(ctx context.Context) {
 	store.RunDeferredPostgresIndexes(ctx, a.db, gate, a.log)
 	if a.catalog != nil {
 		a.catalog.RunPostgresPersonTitleRank(ctx)
+		a.catalog.RunPostgresStoredLexicon(ctx)
 	}
 }
 

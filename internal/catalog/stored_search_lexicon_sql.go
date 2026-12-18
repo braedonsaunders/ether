@@ -1,0 +1,178 @@
+package catalog
+
+import (
+	"encoding/json"
+	"unicode"
+)
+
+func marshalLexemeGrams(words string) (string, error) {
+	raw, err := json.Marshal(lexemeGrams(words))
+	return string(raw), err
+}
+
+func titleLexemeRows(where string) string {
+	return `SELECT t.key,n.field,CASE n.field WHEN 0 THEN t.title WHEN 1 THEN t.original_title
+		WHEN 2 THEN t.english_title ELSE t.collection_name END AS name
+		FROM catalog_titles t CROSS JOIN (
+			SELECT 0 AS field UNION ALL SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 4
+		) n WHERE t.adult=0 AND t.type IN ('movie','show','season','episode') AND (` + where + `)`
+}
+
+func alternateLexemeRows(where string) string {
+	return `SELECT a.key,3 AS field,a.title AS name FROM catalog_alt_titles a
+		JOIN catalog_titles t ON t.key=a.key WHERE t.adult=0
+		AND t.type IN ('movie','show','season','episode') AND (` + where + `)`
+}
+
+func insertLexemeRows(rows string) string {
+	return `INSERT INTO catalog_search_lexemes(key,field,name,words)
+		SELECT key,field,name,ether_lexeme_words(name) FROM (` + rows + `) AS names
+		WHERE name<>'' ON CONFLICT(key,field,name) DO NOTHING;`
+}
+
+func franchiseLexemeRows(where string) string {
+	return "SELECT f.collection_id AS key,5 AS field,f.name FROM catalog_franchises f WHERE f.member_count>=2 AND (" + where + ")"
+}
+
+func lexemeInsertSQL(titles, alternatives string) string {
+	franchises := franchiseLexemeRows("EXISTS (SELECT 1 FROM catalog_titles t WHERE t.collection_id=f.collection_id AND (" + titles + "))")
+	return insertLexemeRows(titleLexemeRows(titles) + " UNION ALL " + alternateLexemeRows(alternatives) + " UNION ALL " + franchises)
+}
+
+func sqliteLexiconTriggers() string {
+	return `
+CREATE TRIGGER catalog_search_lexeme_index AFTER INSERT ON catalog_search_lexemes BEGIN
+ INSERT INTO catalog_search_lexeme_grams(gram,lexeme)
+ SELECT value,NEW.id FROM json_each(ether_lexeme_grams(NEW.words)) WHERE value<>'';
+END;
+CREATE TRIGGER catalog_search_lexeme_unindex BEFORE DELETE ON catalog_search_lexemes BEGIN
+ DELETE FROM catalog_search_lexeme_grams WHERE lexeme=OLD.id;
+END;
+CREATE TRIGGER catalog_stored_lexicon_title_insert AFTER INSERT ON catalog_titles BEGIN
+ ` + lexemeInsertSQL("t.key=NEW.key", "a.key=NEW.key") + `
+END;
+CREATE TRIGGER catalog_stored_lexicon_title_update
+ AFTER UPDATE OF key,type,adult,title,original_title,english_title,collection_name ON catalog_titles
+ WHEN OLD.key IS NOT NEW.key OR OLD.type IS NOT NEW.type OR OLD.adult IS NOT NEW.adult OR
+      OLD.title IS NOT NEW.title OR OLD.original_title IS NOT NEW.original_title OR
+      OLD.english_title IS NOT NEW.english_title OR OLD.collection_name IS NOT NEW.collection_name
+ BEGIN
+ DELETE FROM catalog_search_lexemes WHERE key=OLD.key AND field<>5;
+ ` + lexemeInsertSQL("t.key=NEW.key", "a.key=NEW.key") + `
+END;
+CREATE TRIGGER catalog_stored_lexicon_title_delete AFTER DELETE ON catalog_titles BEGIN
+ DELETE FROM catalog_search_lexemes WHERE key=OLD.key AND field<>5;
+END;
+CREATE TRIGGER catalog_stored_lexicon_alt_insert AFTER INSERT ON catalog_alt_titles BEGIN
+ ` + insertLexemeRows(alternateLexemeRows("a.key=NEW.key AND a.title=NEW.title")) + `
+END;
+CREATE TRIGGER catalog_stored_lexicon_alt_delete AFTER DELETE ON catalog_alt_titles BEGIN
+ DELETE FROM catalog_search_lexemes WHERE key=OLD.key AND field=3 AND name=OLD.title;
+END;
+CREATE TRIGGER catalog_stored_lexicon_alt_update AFTER UPDATE OF key,title ON catalog_alt_titles
+ WHEN OLD.key IS NOT NEW.key OR OLD.title IS NOT NEW.title BEGIN
+ DELETE FROM catalog_search_lexemes WHERE key=OLD.key AND field=3 AND name=OLD.title;
+ ` + insertLexemeRows(alternateLexemeRows("a.key=NEW.key AND a.title=NEW.title")) + `
+END;
+CREATE TRIGGER catalog_stored_lexicon_franchise_insert AFTER INSERT ON catalog_franchises BEGIN
+ ` + insertLexemeRows(franchiseLexemeRows("f.collection_id=NEW.collection_id")) + `
+END;
+CREATE TRIGGER catalog_stored_lexicon_franchise_delete AFTER DELETE ON catalog_franchises BEGIN
+ DELETE FROM catalog_search_lexemes WHERE key=OLD.collection_id AND field=5;
+END;
+CREATE TRIGGER catalog_stored_lexicon_franchise_update AFTER UPDATE OF collection_id,name,member_count ON catalog_franchises
+ WHEN OLD.collection_id IS NOT NEW.collection_id OR OLD.name IS NOT NEW.name OR (OLD.member_count>=2)<>(NEW.member_count>=2)
+ BEGIN
+ DELETE FROM catalog_search_lexemes WHERE key=OLD.collection_id AND field=5;
+ ` + insertLexemeRows(franchiseLexemeRows("f.collection_id=NEW.collection_id")) + `
+END;
+`
+}
+
+func postgresLexiconFunctions() string {
+	letters := postgresLexemeAlphabet(unicode.L) + postgresLexemeAlphabet(unicode.Nd)
+	marks := postgresLexemeAlphabet(unicode.Mn)
+	return `
+CREATE FUNCTION ether_lexeme_words(name TEXT) RETURNS TEXT LANGUAGE SQL IMMUTABLE STRICT AS $$
+ SELECT btrim(regexp_replace(
+   ether_search_lower(translate(normalize(name,NFD), '` + marks + `-''’‘.‐‑','')) COLLATE "C",
+   '[^` + letters + `]+',' ','g'))
+$$;
+CREATE FUNCTION ether_lexeme_grams(words TEXT) RETURNS SETOF TEXT LANGUAGE SQL IMMUTABLE STRICT AS $$
+ SELECT DISTINCT substr(w.word,pos.i,width.n) COLLATE "C"
+ FROM unnest(string_to_array(words,' ') || ARRAY[replace(words,' ','')]) AS w(word)
+ CROSS JOIN LATERAL generate_series(1,length(w.word)) AS pos(i)
+ CROSS JOIN LATERAL generate_series(1,least(3,length(w.word)-pos.i+1)) AS width(n)
+$$;
+`
+}
+
+func postgresLexiconTriggers() string {
+	return `
+CREATE FUNCTION ether_index_search_lexeme() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+ INSERT INTO catalog_search_lexeme_grams(gram,lexeme)
+ SELECT gram,NEW.id FROM ether_lexeme_grams(NEW.words) AS terms(gram);
+ RETURN NULL;
+END $$;
+CREATE TRIGGER catalog_search_lexeme_index AFTER INSERT ON catalog_search_lexemes
+ FOR EACH ROW EXECUTE FUNCTION ether_index_search_lexeme();
+
+CREATE FUNCTION ether_sync_stored_title_lexemes() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+ IF TG_OP='UPDATE' THEN
+  IF (OLD.key,OLD.type,OLD.adult,OLD.title,OLD.original_title,OLD.english_title,OLD.collection_name)=
+     (NEW.key,NEW.type,NEW.adult,NEW.title,NEW.original_title,NEW.english_title,NEW.collection_name) THEN
+   RETURN NULL;
+  END IF;
+ END IF;
+ IF TG_OP<>'INSERT' THEN
+  DELETE FROM catalog_search_lexemes WHERE key=OLD.key AND field<>5;
+ END IF;
+ IF TG_OP<>'DELETE' THEN
+  ` + lexemeInsertSQL("t.key=NEW.key", "a.key=NEW.key") + `
+ END IF;
+ RETURN NULL;
+END $$;
+CREATE TRIGGER catalog_stored_lexicon_title
+ AFTER INSERT OR DELETE OR UPDATE OF key,type,adult,title,original_title,english_title,collection_name ON catalog_titles
+ FOR EACH ROW EXECUTE FUNCTION ether_sync_stored_title_lexemes();
+
+CREATE FUNCTION ether_sync_stored_alternate_lexeme() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+ IF TG_OP='UPDATE' THEN
+  IF (OLD.key,OLD.title)=(NEW.key,NEW.title) THEN RETURN NULL; END IF;
+  PERFORM key FROM catalog_titles WHERE key IN (OLD.key,NEW.key) ORDER BY key FOR NO KEY UPDATE;
+ ELSIF TG_OP='INSERT' THEN
+  PERFORM key FROM catalog_titles WHERE key=NEW.key FOR NO KEY UPDATE;
+ ELSE
+  PERFORM key FROM catalog_titles WHERE key=OLD.key FOR NO KEY UPDATE;
+ END IF;
+ IF TG_OP<>'INSERT' THEN
+  DELETE FROM catalog_search_lexemes WHERE key=OLD.key AND field=3 AND name=OLD.title;
+ END IF;
+ IF TG_OP<>'DELETE' THEN
+  ` + insertLexemeRows(alternateLexemeRows("a.key=NEW.key AND a.title=NEW.title")) + `
+ END IF;
+ RETURN NULL;
+END $$;
+CREATE TRIGGER catalog_stored_lexicon_alternate AFTER INSERT OR DELETE OR UPDATE OF key,title ON catalog_alt_titles
+ FOR EACH ROW EXECUTE FUNCTION ether_sync_stored_alternate_lexeme();
+
+CREATE FUNCTION ether_sync_stored_franchise_lexeme() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+ IF TG_OP='UPDATE' THEN
+  IF (OLD.collection_id,OLD.name,OLD.member_count>=2)=(NEW.collection_id,NEW.name,NEW.member_count>=2) THEN RETURN NULL; END IF;
+ END IF;
+ IF TG_OP<>'INSERT' THEN
+  DELETE FROM catalog_search_lexemes WHERE key=OLD.collection_id AND field=5;
+ END IF;
+ IF TG_OP<>'DELETE' THEN
+  ` + insertLexemeRows(franchiseLexemeRows("f.collection_id=NEW.collection_id")) + `
+ END IF;
+ RETURN NULL;
+END $$;
+CREATE TRIGGER catalog_stored_lexicon_franchise AFTER INSERT OR DELETE OR UPDATE OF collection_id,name,member_count ON catalog_franchises
+ FOR EACH ROW EXECUTE FUNCTION ether_sync_stored_franchise_lexeme();
+`
+}
