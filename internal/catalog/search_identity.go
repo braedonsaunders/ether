@@ -116,7 +116,7 @@ func (c *Catalog) ReadCanonicalSearchPage(ctx context.Context, term string, titl
 // appears with the same external ID, so it cannot prove uniqueness.
 func canonicalSearchMatchesSQL() string {
 	unique := func(column, value string) string {
-		return `(SELECT CASE WHEN COUNT(*)=1 THEN MIN(key) END FROM (
+		return `(SELECT CASE WHEN COUNT(*)=1 THEN MIN(key) WHEN COUNT(*)>1 THEN 0 END FROM (
 			SELECT t.key FROM catalog_titles t
 			WHERE t.type=w.type AND t.type IN ('movie','show') AND t.manual_type=''
 			AND t.` + column + `=` + value + `
@@ -124,24 +124,41 @@ func canonicalSearchMatchesSQL() string {
 		) AS candidates)`
 	}
 	return `identity_candidates AS (
-		SELECT w.ordinal,w.exact,w.source_key,
-			CASE WHEN w.lookup=1 AND w.packed<>0 THEN
+		SELECT w.ordinal,w.exact,w.source_key,w.type,w.imdb,w.tvdb,
+			CASE WHEN w.packed=w.source_key AND w.packed<>0 THEN w.packed
+			WHEN w.packed<>0 THEN
 				COALESCE((SELECT t.key FROM catalog_titles t
 					WHERE t.key=w.packed AND t.type=w.type AND t.tmdb_id=w.tmdb
 					AND t.manual_type='' AND ` + searchWithoutAlias("t.key") + `),
-					` + unique("tmdb_id", "w.tmdb") + `,w.packed)
+					NULLIF(` + unique("tmdb_id", "w.tmdb") + `,0),w.packed)
 			END AS tmdb_key,
 			CASE WHEN w.lookup=1 AND w.packed=0 AND w.type IN ('movie','show') AND w.imdb<>''
 				THEN ` + unique("imdb", "w.imdb") + ` END AS imdb_key,
 			CASE WHEN w.lookup=1 AND w.packed=0 AND w.type IN ('movie','show') AND w.tvdb>0
 				THEN ` + unique("tvdb", "w.tvdb") + ` END AS tvdb_key
 		FROM wanted w
+	), imdb_peers AS (
+		SELECT type,imdb,COALESCE(MIN(tmdb_key),MIN(source_key)) AS key
+		FROM identity_candidates WHERE imdb<>'' AND type IN ('movie','show')
+		GROUP BY type,imdb HAVING COUNT(*)>1 AND COUNT(DISTINCT tmdb_key)<=1
+			AND (COUNT(tmdb_key)>0 OR COUNT(DISTINCT NULLIF(tvdb,0))<=1)
+	), tvdb_peers AS (
+		SELECT type,tvdb,COALESCE(MIN(tmdb_key),MIN(source_key)) AS key
+		FROM identity_candidates WHERE tvdb>0 AND type IN ('movie','show')
+		GROUP BY type,tvdb HAVING COUNT(*)>1 AND COUNT(DISTINCT tmdb_key)<=1
+			AND (COUNT(tmdb_key)>0 OR COUNT(DISTINCT NULLIF(imdb,''))<=1)
+	), identity_evidence AS (
+		SELECT c.ordinal,c.exact,c.source_key,c.tmdb_key,
+			NULLIF(COALESCE(c.imdb_key,i.key),0) AS imdb_key,
+			NULLIF(COALESCE(c.tvdb_key,v.key),0) AS tvdb_key
+		FROM identity_candidates c LEFT JOIN imdb_peers i ON i.type=c.type AND i.imdb=c.imdb
+		LEFT JOIN tvdb_peers v ON v.type=c.type AND v.tvdb=c.tvdb
 	), matches AS MATERIALIZED (
 		SELECT ordinal,exact,CASE
 			WHEN tmdb_key IS NOT NULL THEN tmdb_key
 			WHEN imdb_key IS NOT NULL AND tvdb_key IS NOT NULL AND imdb_key<>tvdb_key THEN source_key
 			ELSE COALESCE(imdb_key,tvdb_key,source_key)
 		END AS canonical_key
-		FROM identity_candidates
+		FROM identity_evidence
 	)`
 }
