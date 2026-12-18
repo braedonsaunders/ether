@@ -33,12 +33,13 @@ func (c *KindCatalog) StoredPluginSearchRanks(ctx context.Context, lib core.Libr
 	if flatAudioQuery(rec.Decl, lib.Present, q) {
 		return core.StoredPluginSearchRank{}, nil, false, nil
 	}
+	var expand []string
 	for _, level := range rec.Decl.Levels {
 		if len(levels) != 0 && !slices.Contains(levels, level.Key) {
 			continue
 		}
 		if rec.Decl.Browse.LiveSearch && rec.Decl.Browse.Expand.ExpandsLevel(level.Key) {
-			return core.StoredPluginSearchRank{}, nil, false, nil
+			expand = append(expand, level.Key)
 		}
 	}
 
@@ -63,16 +64,19 @@ func (c *KindCatalog) StoredPluginSearchRanks(ctx context.Context, lib core.Libr
 	if err != nil {
 		return core.StoredPluginSearchRank{}, nil, true, err
 	}
-	if rank.SQL == "" {
-		rank = people
-	} else if people.SQL != "" {
-		rank.SQL = "SELECT key,MAX(name_rank) AS name_rank,MAX(score) AS score,MAX(popularity) AS popularity FROM (" +
-			"SELECT key,name_rank,score,popularity FROM (" + rank.SQL + ") titles UNION ALL " + people.SQL + ") matches GROUP BY key"
-		rank.Args = append(rank.Args, people.Args...)
+	activeLive := rec.Decl.Browse.LiveSearch && c.mgr != nil && c.IsPluginLibraryActive(ctx, lib)
+	var children core.StoredPluginSearchRank
+	if activeLive {
+		children, err = c.items.StoredContainerSearchRanks(ctx, plan, rankPolicy, rank, expand, q.Resumable)
+		if err != nil {
+			return core.StoredPluginSearchRank{}, nil, true, err
+		}
 	}
-	if !rec.Decl.Browse.LiveSearch || c.mgr == nil {
-		return rank, nil, ok, err
+	rank = pluginitems.MergeStoredPluginSearchRanks(rank, people, children)
+	if !activeLive {
+		return rank, nil, true, nil
 	}
+
 	live := c.mergeLiveSearch(ctx, rec, plan, nil)
 	projected, err := c.projectSearchHits(ctx, rec, lib, plan, q, live, 0, nil)
 	if global {
