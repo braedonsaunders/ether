@@ -165,6 +165,9 @@ function stripGeometryForFetch(settings: Overlays): Overlays {
     if (elements.length > 0) out.elements = elements;
     if (srcCanvas.networkColor !== undefined) out.networkColor = srcCanvas.networkColor;
     if (srcCanvas.networkBackdrop !== undefined) out.networkBackdrop = srcCanvas.networkBackdrop;
+    if (srcCanvas.creditsIcon !== undefined) out.creditsIcon = srcCanvas.creditsIcon;
+    if (srcCanvas.creditsBackdrop !== undefined) out.creditsBackdrop = srcCanvas.creditsBackdrop;
+    if (srcCanvas.creditsLocal !== undefined) out.creditsLocal = srcCanvas.creditsLocal;
     if (srcCanvas.text !== undefined) out.text = srcCanvas.text;
     if (srcCanvas.shape !== undefined) out.shape = srcCanvas.shape;
     if (Object.keys(out).length > 0) {

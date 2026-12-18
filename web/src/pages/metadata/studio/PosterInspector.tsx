@@ -1065,6 +1065,56 @@ export function PosterInspector({
             </>
           ) : null}
 
+          {selectedLayer.kind === "credits" ? (
+            <div className="space-y-3">
+              <p className="text-xs text-muted-foreground">
+                {t(
+                  "Movie mid-credit and post-credit scenes, matched from TMDB keywords. Local detection is optional.",
+                )}
+              </p>
+              <VisualCardGrid<"film" | "star" | "text">
+                label={t("Icon")}
+                columns={3}
+                value={settings.canvas?.creditsIcon || "film"}
+                disabled={disabled}
+                options={(["film", "star", "text"] as const).map((value) => ({
+                  value,
+                  label: t(value === "film" ? "Film" : value === "star" ? "Star" : "Text"),
+                  preview: (
+                    <span className="text-lg">
+                      {value === "film" ? "▶" : value === "star" ? "★" : "CC"}
+                    </span>
+                  ),
+                }))}
+                onChange={(creditsIcon) =>
+                  commitPatch({ canvas: { ...settings.canvas, creditsIcon } })
+                }
+              />
+              <SegmentedToggle<Exclude<CanvasTextBackdrop, "">>
+                label={t("Backing")}
+                value={settings.canvas?.creditsBackdrop || "filled"}
+                options={[
+                  { value: "none", label: t("None") },
+                  { value: "frosted", label: t("Frosted") },
+                  { value: "filled", label: t("Filled") },
+                ]}
+                disabled={disabled}
+                onChange={(creditsBackdrop) =>
+                  commitPatch({ canvas: { ...settings.canvas, creditsBackdrop } })
+                }
+              />
+              <SwitchRow
+                id="credits-local"
+                label={t("Use local credits detection")}
+                checked={settings.canvas?.creditsLocal ?? false}
+                disabled={disabled}
+                onChange={(creditsLocal) =>
+                  commitPatch({ canvas: { ...settings.canvas, creditsLocal } })
+                }
+              />
+            </div>
+          ) : null}
+
           {selectedLayer.kind === "marks" ? (
             <>
               <VisualCardGrid<Exclude<QualityStyle, "" | "off" | "pills">>

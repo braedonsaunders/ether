@@ -33,6 +33,7 @@ type PosterElements struct {
 	DetailParts        []string `json:"detailParts,omitempty"` // Year and runtime only; ContentRating is stored separately to prevent duplication.
 	PluginLabels       []string `json:"pluginLabels,omitempty"`
 	NumericScore       float64  `json:"numericScore,omitempty"`
+	CreditsScene       string   `json:"creditsScene,omitempty"`
 	ContentRating      string   `json:"contentRating,omitempty"`
 	Year               int      `json:"year,omitempty"`
 }
@@ -48,6 +49,9 @@ func (e PosterElements) hasVisualContent(cfg Settings, hasLogo bool) bool {
 		return true
 	}
 	if e.networkImage != nil && cfg.hasNetworkLayer() && visible("network") {
+		return true
+	}
+	if cfg.hasCreditsLayer() && visible("credits") && e.CreditsScene != "" {
 		return true
 	}
 	if visible("ribbon") && cfg.Status && cfg.RibbonShape != RibbonShapeOff {
@@ -904,6 +908,17 @@ func (s *Service) paintStudio(ctx context.Context, dst *image.RGBA, elements Pos
 	}
 
 	// 3. Ribbon layer (from unified collision-free plan)
+	if cfg.hasCreditsLayer() && (elements.CreditsScene != "" || isPreview) && (isPreview || !cfg.Canvas.isHidden("credits")) {
+		scene := elements.CreditsScene
+		sample := false
+		if scene == "" && isPreview {
+			scene = "post"
+			sample = true
+		}
+		addBuiltin("credits", "credits", sample, func(target *image.RGBA) error {
+			return s.paintCreditsScene(target, scene, cfg.Canvas, tint, customAccent, scale)
+		})
+	}
 	if cfg.hasNetworkLayer() && elements.networkImage != nil && (isPreview || !cfg.Canvas.isHidden("network")) {
 		addBuiltin("network", "network", false, networkLayer(dst, elements.networkImage, cfg.Canvas, tint, customAccent, scale))
 	}

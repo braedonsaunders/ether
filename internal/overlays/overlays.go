@@ -150,6 +150,9 @@ type Options struct {
 	Now                func() time.Time
 	Variants           func(context.Context, *core.Title, string) (Artwork, error)
 	PluginBadges       func(context.Context) []PluginBadgeSet
+	// CreditsScene returns a locally detected mid/post/both credits scene.
+	// It is only consulted when the poster credits layer opts into local data.
+	CreditsScene func(context.Context, *core.User, *core.Title) string
 }
 type Service struct {
 	settingsCache *clusterbus.Snapshot[*string]

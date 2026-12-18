@@ -12,6 +12,8 @@ import {
   Bookmark,
   Check,
   ChevronDown,
+  Download,
+  Upload,
   Eye,
   Folder,
   Frame,
@@ -97,6 +99,8 @@ import {
   updateCustomElement,
   updateObjectPlacement,
 } from "./studio/elements";
+import { PresetImportDialog } from "./studio/PresetImportDialog";
+import { exportEtherPreset } from "./studio/presetTransfer";
 import { PresetsPopover } from "./studio/PresetsPopover";
 import { PosterEditorCanvas } from "./studio/PosterEditorCanvas";
 import { PosterInspector } from "./studio/PosterInspector";
@@ -130,6 +134,8 @@ function layerIcon(kind: BuiltinLayerId | CanvasElementKind) {
       return Type;
     case "ribbon":
       return Bookmark;
+    case "credits":
+      return Star;
     case "network":
     case "marks":
       return Tv;
@@ -302,6 +308,7 @@ export function ArtworkSettings() {
   const [visibleSlots, setVisibleSlots] = useState<ReadonlySet<ToolbarSlotKey>>(
     () => new Set(TOOLBAR_SLOT_PRIORITY),
   );
+  const [importKind, setImportKind] = useState<"kometa" | "ether" | null>(null);
   const [openMenu, setOpenMenu] = useState<OpenToolbarMenu>(null);
 
   const setSlotRef = useCallback(
@@ -1033,6 +1040,41 @@ export function ArtworkSettings() {
       disabled: saving,
       onSelect: toggleOverlays,
     },
+    { key: "sep-import", separator: true as const },
+    {
+      key: "import-kometa",
+      label: t("Import from Kometa…"),
+      icon: Upload,
+      disabled: saving,
+      onSelect: () => setImportKind("kometa"),
+    },
+    {
+      key: "import-ether",
+      label: t("Import Ether preset…"),
+      icon: Upload,
+      disabled: saving,
+      onSelect: () => setImportKind("ether"),
+    },
+    {
+      key: "export-ether",
+      label: t("Export current design"),
+      icon: Download,
+      onSelect: () => {
+        try {
+          const json = exportEtherPreset(
+            draftLookName || t("Poster design"),
+            snapshotAsStyleOverride(draft),
+          );
+          const link = document.createElement("a");
+          link.href = URL.createObjectURL(new Blob([json], { type: "application/json" }));
+          link.download = "ether-poster-preset.json";
+          link.click();
+          window.setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+        } catch (e) {
+          setError(e);
+        }
+      },
+    },
     { key: "sep-actions", separator: true as const },
     {
       key: "pin-artwork",
@@ -1690,6 +1732,22 @@ export function ArtworkSettings() {
           </>
         }
       />
+
+      {importKind && (
+        <PresetImportDialog
+          kind={importKind}
+          onClose={() => setImportKind(null)}
+          onPreview={(candidate) => {
+            const preset = { ...candidate, id: "import", description: "" };
+            commitDraft(applyPresetById(draft, preset.id, [preset]));
+            setScopeKey("default");
+            setSelectedId(null);
+            setMode("single");
+            setImportKind(null);
+            toast.success(t("Preview loaded. Use Presets to save this design or Undo to go back."));
+          }}
+        />
+      )}
 
       <StyleRuleDrawer
         open={ruleDrawerOpen}

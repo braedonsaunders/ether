@@ -28,6 +28,14 @@ func init() {
 			if _, err := tx.ExecContext(ctx, schema); err != nil {
 				return err
 			}
+			if dialect == store.Postgres {
+				// Populate release IDs before installing the per-file trigger.
+				// Publish catalogue matches once for the whole initial import.
+				if err := backfillLocalParts(ctx, tx, dialect); err != nil {
+					return err
+				}
+				return installCataloguePartPublication(ctx, tx, dialect)
+			}
 			if err := installCataloguePartPublication(ctx, tx, dialect); err != nil {
 				return err
 			}
@@ -198,6 +206,11 @@ func installCataloguePartPublication(ctx context.Context, tx *sql.Tx, dialect st
 	if err := tx.QueryRowContext(ctx, exists).Scan(&catalog); err != nil || !catalog {
 		return err
 	}
+	if dialect == store.Postgres {
+		if err := bulkPublishCatalogueParts(ctx, tx); err != nil {
+			return err
+		}
+	}
 	const identity = `(f.title_key=t.key OR (f.tmdb<>0 AND f.tmdb=t.tmdb_id)
 		OR (f.imdb<>'' AND f.imdb=t.imdb) OR (f.tvdb<>0 AND f.tvdb=t.tvdb))`
 	const candidates = `CREATE VIEW local_file_plex_targets AS
@@ -244,5 +257,37 @@ func installCataloguePartPublication(ctx context.Context, tx *sql.Tx, dialect st
 			WHEN OLD.tmdb_id<>NEW.tmdb_id OR OLD.imdb<>NEW.imdb OR OLD.tvdb<>NEW.tvdb OR OLD.show_key<>NEW.show_key
 				OR OLD.season<>NEW.season OR OLD.episode<>NEW.episode OR OLD.type<>NEW.type
 			BEGIN `+fromTitle+` END;`)
+	return err
+}
+
+// bulkPublishCatalogueParts publishes existing catalogue matches without
+// firing the per-file trigger once per row during initial PostgreSQL setup.
+func bulkPublishCatalogueParts(ctx context.Context, tx *sql.Tx) error {
+	const q = `INSERT INTO plex_release_parts(rating_key,release_id)
+		SELECT targets.rating_key, releases.release_id FROM (
+			SELECT f.id AS file_id,t.key AS rating_key FROM local_files f
+				JOIN catalog_titles t ON t.type='movie' AND f.title_key=t.key
+				WHERE f.match_state='matched' AND f.match_kind='movie'
+			UNION SELECT f.id,t.key FROM local_files f JOIN catalog_titles t ON t.type='movie' AND f.tmdb<>0 AND f.tmdb=t.tmdb_id
+				WHERE f.match_state='matched' AND f.match_kind='movie'
+			UNION SELECT f.id,t.key FROM local_files f JOIN catalog_titles t ON t.type='movie' AND f.imdb<>'' AND f.imdb=t.imdb
+				WHERE f.match_state='matched' AND f.match_kind='movie'
+			UNION SELECT f.id,t.key FROM local_files f JOIN catalog_titles t ON t.type='movie' AND f.tvdb<>0 AND f.tvdb=t.tvdb
+				WHERE f.match_state='matched' AND f.match_kind='movie'
+			UNION SELECT f.id,e.key FROM local_files f JOIN catalog_titles t ON t.type='show' AND f.title_key=t.key
+				JOIN local_file_episodes p ON p.file_id=f.id JOIN catalog_titles e ON e.type='episode' AND e.show_key=t.key AND e.season=p.season AND e.episode=p.episode
+				WHERE f.match_state='matched' AND f.match_kind='episode'
+			UNION SELECT f.id,e.key FROM local_files f JOIN catalog_titles t ON t.type='show' AND f.tmdb<>0 AND f.tmdb=t.tmdb_id
+				JOIN local_file_episodes p ON p.file_id=f.id JOIN catalog_titles e ON e.type='episode' AND e.show_key=t.key AND e.season=p.season AND e.episode=p.episode
+				WHERE f.match_state='matched' AND f.match_kind='episode'
+			UNION SELECT f.id,e.key FROM local_files f JOIN catalog_titles t ON t.type='show' AND f.imdb<>'' AND f.imdb=t.imdb
+				JOIN local_file_episodes p ON p.file_id=f.id JOIN catalog_titles e ON e.type='episode' AND e.show_key=t.key AND e.season=p.season AND e.episode=p.episode
+				WHERE f.match_state='matched' AND f.match_kind='episode'
+			UNION SELECT f.id,e.key FROM local_files f JOIN catalog_titles t ON t.type='show' AND f.tvdb<>0 AND f.tvdb=t.tvdb
+				JOIN local_file_episodes p ON p.file_id=f.id JOIN catalog_titles e ON e.type='episode' AND e.show_key=t.key AND e.season=p.season AND e.episode=p.episode
+				WHERE f.match_state='matched' AND f.match_kind='episode'
+		) targets JOIN local_file_plex_releases releases ON releases.file_id=targets.file_id
+		ON CONFLICT(rating_key,release_id) DO NOTHING`
+	_, err := tx.ExecContext(ctx, q)
 	return err
 }

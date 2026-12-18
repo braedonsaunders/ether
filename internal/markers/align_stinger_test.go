@@ -176,3 +176,25 @@ func TestMarkersServiceCutsDialogueStinger(t *testing.T) {
 		t.Fatalf("stinger split wrong: %+v", m)
 	}
 }
+
+func TestChapterCreditsScene(t *testing.T) {
+	info := core.MediaInfo{Duration: 100 * time.Minute, Chapters: []core.Chapter{
+		{Title: "Mid-Credits Scene", Start: 91 * time.Minute, End: 92 * time.Minute},
+		{Title: "After Credits", Start: 98 * time.Minute, End: 99 * time.Minute},
+	}}
+	if got := ChapterCreditsScene(info); got != "both" {
+		t.Fatal(got)
+	}
+	info.Chapters = info.Chapters[1:]
+	if got := ChapterCreditsScene(info); got != "post" {
+		t.Fatal(got)
+	}
+	info.Chapters[0].Title = "Stinger"
+	if got := ChapterCreditsScene(info); got != "unknown" {
+		t.Fatal(got)
+	}
+	info.Chapters[0].Title = "Credits"
+	if got := ChapterCreditsScene(info); got != "" {
+		t.Fatal(got)
+	}
+}

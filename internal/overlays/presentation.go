@@ -133,7 +133,13 @@ func (s *Service) presentation(ctx context.Context, u *core.User, t *core.Title,
 		}
 		regions = contentrating.PreferredRegions(lang, serverRegion)
 	}
-	return posterPlan(t, evalCfg, s.o.Now(), f, scores, sets, pluginLabels, lang, regions...)
+	plan := posterPlan(t, evalCfg, s.o.Now(), f, scores, sets, pluginLabels, lang, regions...)
+	if evalCfg.Enabled && evalCfg.Canvas != nil && evalCfg.hasCreditsLayer() &&
+		!evalCfg.Canvas.isHidden("credits") && evalCfg.Canvas.CreditsLocal &&
+		plan.Elements.CreditsScene == "" && t.Type == core.TypeMovie && s.o.CreditsScene != nil {
+		plan.Elements.CreditsScene = s.o.CreditsScene(ctx, u, t)
+	}
+	return plan
 }
 
 func firstEnabledPluginLabel(cfg Settings, pluginSets []PluginBadgeSet, pluginLabels map[string][]string) string {
@@ -457,6 +463,27 @@ func posterPlan(t *core.Title, cfg Settings, now time.Time, f Facts, scores []ra
 			ContentRating:      age,
 			certificationBadge: badge,
 			Year:               t.Year,
+		}
+		if t.Type == core.TypeMovie && cfg.Canvas != nil {
+			if _, enabled := cfg.Canvas.Objects["credits"]; enabled {
+				mid, post := false, false
+				for _, keyword := range t.Keywords {
+					switch strings.ToLower(strings.TrimSpace(keyword)) {
+					case "duringcreditsstinger":
+						mid = true
+					case "aftercreditsstinger":
+						post = true
+					}
+				}
+				switch {
+				case mid && post:
+					out.Elements.CreditsScene = "both"
+				case mid:
+					out.Elements.CreditsScene = "mid"
+				case post:
+					out.Elements.CreditsScene = "post"
+				}
+			}
 		}
 		if cfg.Status && cfg.RibbonTrigger == RibbonTriggerStatus {
 			out.Elements.statusFallback, out.Elements.StatusColor = showRibbonStatus(t, "en")

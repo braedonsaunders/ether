@@ -26,7 +26,7 @@ export type QualityStyle =
 export type AgeStyle = "" | "shield" | "pill" | "minimal";
 
 export type BuiltinLayerId =
-  "vignette" | "logo" | "network" | "ribbon" | "marks" | "age" | "ratings";
+  "vignette" | "logo" | "network" | "credits" | "ribbon" | "marks" | "age" | "ratings";
 export type CanvasElementKind = "text" | "shape";
 export type CanvasShapeKind = "rectangle" | "rounded" | "ellipse" | "frame" | "line";
 export type CanvasTextBackdrop = "" | "none" | "frosted" | "filled";
@@ -65,6 +65,9 @@ export type CanvasElement = {
 export type CanvasDesign = {
   networkColor?: NetworkLogoColor;
   networkBackdrop?: CanvasTextBackdrop;
+  creditsIcon?: "film" | "star" | "text";
+  creditsBackdrop?: CanvasTextBackdrop;
+  creditsLocal?: boolean;
   objects?: Record<string, ObjectPlacement>;
   elements?: CanvasElement[];
   order?: string[];
@@ -223,6 +226,9 @@ function normalizeCanvas(canvas: CanvasDesign | undefined): CanvasDesign | undef
   if (order) out.order = order;
   if (canvas.networkColor !== undefined) out.networkColor = canvas.networkColor;
   if (canvas.networkBackdrop !== undefined) out.networkBackdrop = canvas.networkBackdrop;
+  if (canvas.creditsIcon !== undefined) out.creditsIcon = canvas.creditsIcon;
+  if (canvas.creditsBackdrop !== undefined) out.creditsBackdrop = canvas.creditsBackdrop;
+  if (canvas.creditsLocal !== undefined) out.creditsLocal = canvas.creditsLocal;
   if (canvas.text !== undefined) out.text = canvas.text;
   if (canvas.shape !== undefined) out.shape = canvas.shape;
   return out;
@@ -329,6 +335,7 @@ export function inferOverlaysEnabled(s: Overlays): boolean {
 
   if ((s.vignette === "dark" || s.vignette === "tinted") && !isHidden("vignette")) return true;
   if (objects?.network && !isHidden("network")) return true;
+  if (objects?.credits && !isHidden("credits")) return true;
   if (s.artworkMode === "textless" && !isHidden("logo")) return true;
   if (s.status && s.ribbonShape !== "off" && !isHidden("ribbon")) return true;
   if (s.quality && s.qualityStyle !== "off" && !isHidden("marks")) return true;
@@ -605,6 +612,7 @@ export function snapshotAsStyleOverride(settings: Overlays): StyleOverride {
     size: settings.size,
     accent: settings.accent,
     ratingStyle: settings.ratingStyle,
+    ...(settings.ratingSources !== null ? { ratingSources: [...settings.ratingSources] } : {}),
     artworkMode: settings.artworkMode,
     logoSize: settings.logoSize,
     vignette: settings.vignette,
@@ -670,8 +678,8 @@ export function detectPresetId(
           STUDIO_PRESETS.some((preset) => preset.id === p.id))
       )
         return true;
-      if (k === "canvas") {
-        return JSON.stringify(settings.canvas ?? null) === JSON.stringify(v ?? null);
+      if (k === "canvas" || k === "ratingSources") {
+        return JSON.stringify(settings[k] ?? null) === JSON.stringify(v ?? null);
       }
       if (k === "enabled" && p.id === "clean_posters") {
         return settings.enabled === false || settings.enabled === inferOverlaysEnabled(settings);

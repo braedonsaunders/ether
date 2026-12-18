@@ -3,6 +3,21 @@ import { beforeEach, describe, expect, it } from "vitest";
 import { resetRegistryCache } from "../lib/extend";
 import { calls } from "./harness";
 import { renderAppWith } from "./routes";
+import { normalizeOverlays, snapshotAsStyleOverride } from "../pages/metadata/model";
+
+describe("rating source style overrides", () => {
+  it("preserves selected and explicitly empty sources in preset snapshots", () => {
+    expect(
+      snapshotAsStyleOverride(normalizeOverlays({ ratingSources: ["imdb", "tmdb"] })).ratingSources,
+    ).toEqual(["imdb", "tmdb"]);
+    expect(snapshotAsStyleOverride(normalizeOverlays({ ratingSources: [] })).ratingSources).toEqual(
+      [],
+    );
+    expect(
+      snapshotAsStyleOverride(normalizeOverlays({ ratingSources: null })).ratingSources,
+    ).toBeUndefined();
+  });
+});
 
 const WAIT = { timeout: 4000 };
 

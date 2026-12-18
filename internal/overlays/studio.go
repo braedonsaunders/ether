@@ -125,6 +125,7 @@ type StyleOverride struct {
 	Size            string        `json:"size,omitempty"`
 	Accent          string        `json:"accent,omitempty"`
 	RatingStyle     string        `json:"ratingStyle,omitempty"`
+	RatingSources   *[]string     `json:"ratingSources,omitempty"`
 	ArtworkMode     string        `json:"artworkMode,omitempty"`
 	LogoSize        string        `json:"logoSize,omitempty"`
 	Vignette        string        `json:"vignette,omitempty"`
@@ -419,6 +420,9 @@ func ApplyOverride(base Settings, ov StyleOverride) Settings {
 	}
 	if ov.RatingStyle != "" {
 		out.RatingStyle = ov.RatingStyle
+	}
+	if ov.RatingSources != nil {
+		out.RatingSources = append([]string{}, (*ov.RatingSources)...)
 	}
 	if ov.ArtworkMode != "" {
 		out.ArtworkMode = ov.ArtworkMode

@@ -20,6 +20,30 @@ import (
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
+func TestStyleOverrideRatingSourcesPreservesMissingAndEmpty(t *testing.T) {
+	base := Settings{RatingSources: []string{"imdb"}}
+	var missing StyleOverride
+	if got := ApplyOverride(base, missing).RatingSources; len(got) != 1 || got[0] != "imdb" {
+		t.Fatalf("missing override changed sources: %#v", got)
+	}
+	empty := []string{}
+	got := ApplyOverride(base, StyleOverride{RatingSources: &empty}).RatingSources
+	if got == nil || len(got) != 0 {
+		t.Fatalf("empty override should clear sources, got %#v", got)
+	}
+	encoded, err := json.Marshal(StyleOverride{RatingSources: &empty})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded StyleOverride
+	if err := json.Unmarshal(encoded, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if decoded.RatingSources == nil || *decoded.RatingSources == nil || len(*decoded.RatingSources) != 0 {
+		t.Fatalf("empty sources failed JSON roundtrip: %s", encoded)
+	}
+}
+
 type studioFakeImages struct {
 	poster []byte
 	logo   []byte

@@ -71,8 +71,11 @@ func (el CanvasElement) placement() ObjectPlacement {
 // bottom-to-top stacking order so the server compositor renders WYSIWYG.
 type CanvasDesign struct {
 	NetworkColor    string                     `json:"networkColor,omitempty"`
+	CreditsIcon     string                     `json:"creditsIcon,omitempty"`
+	CreditsBackdrop string                     `json:"creditsBackdrop,omitempty"`
+	CreditsLocal    bool                       `json:"creditsLocal,omitempty"`
 	NetworkBackdrop string                     `json:"networkBackdrop,omitempty"`
-	Objects         map[string]ObjectPlacement `json:"objects,omitempty"`  // built-in IDs: vignette, logo, network, ribbon, marks, age, ratings, text, shape
+	Objects         map[string]ObjectPlacement `json:"objects,omitempty"`  // built-in IDs: vignette, logo, network, credits, ribbon, marks, age, ratings, text, shape
 	Elements        []CanvasElement            `json:"elements,omitempty"` // up to 12 custom text/shape elements
 	Order           []string                   `json:"order,omitempty"`    // z-order bottom-to-top (built-in IDs + element IDs)
 	Text            string                     `json:"text,omitempty"`     // legacy shorthand text
@@ -81,12 +84,12 @@ type CanvasDesign struct {
 
 const (
 	maxCanvasElements    = 12
-	builtinCanvasObjects = 9
+	builtinCanvasObjects = 10
 )
 
 func canvasObjectID(id string) bool {
 	switch id {
-	case "vignette", "logo", "network", "ribbon", "marks", "ratings", "age", "text", "shape":
+	case "vignette", "logo", "network", "credits", "ribbon", "marks", "ratings", "age", "text", "shape":
 		return true
 	default:
 		return false
@@ -146,6 +149,7 @@ func cloneCanvas(d *CanvasDesign) *CanvasDesign {
 	}
 	out := &CanvasDesign{
 		NetworkColor: d.NetworkColor, NetworkBackdrop: d.NetworkBackdrop,
+		CreditsIcon: d.CreditsIcon, CreditsBackdrop: d.CreditsBackdrop, CreditsLocal: d.CreditsLocal,
 		Text:  d.Text,
 		Shape: d.Shape,
 	}
@@ -183,6 +187,8 @@ func normalizeCanvas(d *CanvasDesign) *CanvasDesign {
 	}
 	out := cloneCanvas(d)
 	out.NetworkColor = strings.ToLower(strings.TrimSpace(out.NetworkColor))
+	out.CreditsIcon = strings.ToLower(strings.TrimSpace(out.CreditsIcon))
+	out.CreditsBackdrop = strings.ToLower(strings.TrimSpace(out.CreditsBackdrop))
 	out.NetworkBackdrop = strings.ToLower(strings.TrimSpace(out.NetworkBackdrop))
 	out.Text = sanitizeLabel(out.Text)
 	out.Shape = strings.ToLower(strings.TrimSpace(out.Shape))
@@ -229,6 +235,16 @@ func validateCanvas(d *CanvasDesign) error {
 	case "", "none", "frosted", "filled":
 	default:
 		return errors.New("Choose an available network logo backing")
+	}
+	switch d.CreditsIcon {
+	case "", "film", "star", "text":
+	default:
+		return errors.New("Choose a credits scene icon")
+	}
+	switch d.CreditsBackdrop {
+	case "", "filled", "none", "frosted":
+	default:
+		return errors.New("Choose a credits scene backing")
 	}
 	if !validCanvasShape(d.Shape) {
 		return errors.New("unknown poster shape")
@@ -377,6 +393,7 @@ func (v Settings) hasDesign() bool {
 	visible := func(id string) bool { return !v.Canvas.isHidden(id) }
 	return v.Localize || v.Personalize || v.Landscape ||
 		(v.hasNetworkLayer() && visible("network")) ||
+		(v.hasCreditsLayer() && visible("credits")) ||
 		(visible("logo") && v.ArtworkMode == ArtworkModeTextless) ||
 		(visible("vignette") && (v.Vignette == VignetteDark || v.Vignette == VignetteTinted)) ||
 		(visible("ribbon") && v.Status && v.RibbonShape != RibbonShapeOff) ||
@@ -391,7 +408,7 @@ type canvasPreviewKey struct{}
 // CanvasLayer describes one measured raster overlay layer returned by /canvas/{key}.
 type CanvasLayer struct {
 	ID            string  `json:"id"`
-	Kind          string  `json:"kind"` // vignette, logo, network, ribbon, marks, age, ratings, text, shape
+	Kind          string  `json:"kind"` // vignette, logo, network, credits, ribbon, marks, age, ratings, text, shape
 	Name          string  `json:"name,omitempty"`
 	Src           string  `json:"src"` // data:image/png;base64,...
 	X             float64 `json:"x"`
