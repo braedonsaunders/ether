@@ -1066,6 +1066,7 @@ func parseIncludedItemTypes(r *http.Request, q *frontend.ItemQuery) {
 }
 
 func itemSort(r *http.Request, q *frontend.ItemQuery, collection bool) {
+	search := strings.TrimSpace(firstListValue(route.Query(r.URL.Query(), "SearchTerm"))) != ""
 	q.Sort, q.Desc, q.SeriesTitleSort, q.EpisodeTitleTieBreak = "", false, false, false
 	// SortBy and SortOrder are lists. Clients send them comma-joined
 	// (SortBy=CommunityRating,SortName) or repeated
@@ -1075,13 +1076,11 @@ func itemSort(r *http.Request, q *frontend.ItemQuery, collection bool) {
 		for _, part := range strings.Split(value, ",") {
 			key := strings.TrimSpace(part)
 			order, ok := kitsort.Order(key)
-			if collection {
-				switch strings.ToLower(key) {
-				case "random":
-					order, ok = frontend.SortRandom, true
-				case "playcount":
-					order, ok = frontend.SortPlayCount, true
-				}
+			switch {
+			case (collection || search) && strings.EqualFold(key, "random"):
+				order, ok = frontend.SortRandom, true
+			case collection && strings.EqualFold(key, "playcount"):
+				order, ok = frontend.SortPlayCount, true
 			}
 			if !ok {
 				continue
