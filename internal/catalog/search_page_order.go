@@ -66,7 +66,11 @@ func searchPageOrderSQL(order core.SearchPageOrder, dialect store.Dialect) strin
 	case core.SortRandom:
 		return "sort_num" + dir + ",key" + dir
 	case core.SortIndex:
-		return "sort_num" + dir + ",key"
+		collation := " COLLATE BINARY"
+		if dialect == store.Postgres {
+			collation = ` COLLATE "C"`
+		}
+		return "sort_title" + collation + dir + ",sort_num" + dir + ",key"
 	case core.SortEpisodeSequence:
 		return "sort_num,sort_secondary,key"
 	case core.SortTitle:
@@ -79,7 +83,7 @@ func searchPageOrderSQL(order core.SearchPageOrder, dialect store.Dialect) strin
 			terms += ",sort_title_secondary" + collation + dir
 		}
 		return terms + ",key"
-	case core.SortYear, core.SortRating, core.SortPopularity, core.SortDuration, core.SortAdded, core.SortContentRating:
+	case core.SortYear, core.SortRating, core.SortPopularity, core.SortDuration, core.SortAdded, core.SortContentRating, core.SortLastViewed:
 		return "CASE WHEN sort_num=0 THEN 1 ELSE 0 END,sort_num" + dir + ",key"
 	case core.SortReleased:
 		keys := "key DESC"
@@ -109,10 +113,16 @@ func (r *rootSearchRank) liveSortValues(order core.SearchPageOrder, now time.Tim
 		r.sortNumber = t.Rating
 	case core.SortContentRating:
 		r.sortNumber = float64(titleRatingRank(t.ContentRating, t.EnforcementRating))
+	case core.SortLastViewed:
+		r.sortNumber = float64(t.LastViewedSortAt)
 	case core.SortRandom:
 		key := int64(r.key)
 		r.sortNumber = float64(((key%shuffleRange)*1103515245 + (key/shuffleRange)*48271) % shuffleRange)
 	case core.SortIndex:
+		if t.Key.IsPluginKey() {
+			r.sortTitle = core.SearchPluginIndexOrder(*t)
+			break
+		}
 		switch t.Type {
 		case core.TypeEpisode:
 			r.sortNumber = float64(t.Episode)
@@ -129,6 +139,9 @@ func (r *rootSearchRank) liveSortValues(order core.SearchPageOrder, now time.Tim
 		r.sortNumber = max(0, t.Runtime.Seconds())
 	case core.SortAdded:
 		date := t.DateAdded(now)
+		if t.Key.IsPluginKey() && t.PluginAddedAt > 0 {
+			date = time.Unix(t.PluginAddedAt, 0)
+		}
 		if !date.IsZero() {
 			r.sortNumber = float64(date.Unix())
 		}
@@ -168,7 +181,7 @@ func compareSearchOrder(order core.SearchPageOrder, a, b rootSearchRank) int {
 			value = cmp.Compare(a.key, b.key)
 		}
 	case core.SortIndex:
-		value = cmp.Compare(a.sortNumber, b.sortNumber)
+		value = cmp.Or(strings.Compare(a.sortTitle, b.sortTitle), cmp.Compare(a.sortNumber, b.sortNumber))
 	case core.SortEpisodeSequence:
 		return cmp.Or(cmp.Compare(a.sortNumber, b.sortNumber), cmp.Compare(a.sortSecondary, b.sortSecondary), cmp.Compare(a.key, b.key))
 	case core.SortReleased:

@@ -1,6 +1,10 @@
 package core
 
-import "context"
+import (
+	"context"
+	"fmt"
+	"strings"
+)
 
 // CanonicalSearchPage is a page of already-authorized search results after
 // resolving duplicate catalogue identities.
@@ -34,7 +38,7 @@ type SearchPageOrder struct {
 // expose the sort's fields without loading a stored candidate.
 func (o SearchPageOrder) Indexed() bool {
 	switch o.Sort {
-	case "", SortKey, SortTitle, SortYear, SortRating, SortPopularity, SortDuration, SortReleased, SortAdded, SortRandom, SortContentRating, SortIndex, SortEpisodeSequence:
+	case "", SortKey, SortTitle, SortYear, SortRating, SortPopularity, SortDuration, SortReleased, SortAdded, SortRandom, SortContentRating, SortIndex, SortEpisodeSequence, SortLastViewed:
 		return true
 	default:
 		return false
@@ -48,6 +52,7 @@ type StoredPluginSearchRank struct {
 	SQL               string
 	Args              []any
 	TitleOrder        bool
+	SortFacts         bool
 	CollectionLibrary LibraryID
 }
 
@@ -58,3 +63,9 @@ const SearchProviderLimit = 100
 // SearchLeadingResults supplies an independently ranked result after the
 // keyword read has established query-wide title confidence and membership.
 type SearchLeadingResults func(ctx context.Context, named bool, total int) ([]Title, error)
+
+// SearchPluginIndexOrder matches the durable sort tuple for plugin items.
+func SearchPluginIndexOrder(t Title) string {
+	return fmt.Sprintf("%s\x01%020d%020d%020d%s", strings.ToLower(t.ParentTitle), t.ParentKey, max(t.Disc, 1),
+		t.ItemIndex, EffectiveSortTitle(t.Title, t.SortTitle))
+}

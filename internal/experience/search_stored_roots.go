@@ -17,12 +17,14 @@ func (s *Service) searchStoredRoots(ctx context.Context, v *core.User, query str
 		Sort: q.Sort, Desc: q.Desc, SeriesTitleSort: q.SeriesTitleSort, EpisodeTitleTieBreak: q.EpisodeTitleTieBreak,
 		StartAt: q.StartAt, AdjacentTo: q.AdjacentTo,
 	}
-	switch order.Sort {
-	case core.SortPlayed, core.SortLastViewed, core.SortUpdated:
-		// These sorts retain relevance in the shared search contract.
+	pluginScope := scope.IsPluginBacked()
+	switch {
+	case pluginScope && order.Sort.IsLastViewed():
+		order.Sort = core.SortLastViewed
+	case order.Sort.IsLastViewed() || order.Sort == core.SortUpdated:
+		// Global search retains relevance for these sorts.
 		order.Sort, order.Desc = "", false
 	}
-	pluginScope := scope.IsPluginBacked()
 	if pluginScope && scope.Source == core.LibraryCollection && (q.Sort == "" || q.Sort == core.SortTitle) {
 		order.CollectionTitleOrder = true
 		order.Sort = core.SortTitle

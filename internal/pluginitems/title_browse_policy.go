@@ -161,6 +161,18 @@ func (p TitleRankPolicy) searchSeasonPredicate(typ core.MediaType) (string, []an
 	if p.SearchSeason == nil && !(p.SearchRegular && typ == core.TypeEpisode) {
 		return "", nil
 	}
+	position, args := p.pluginSeasonPosition(typ)
+	if p.SearchSeason == nil {
+		return "(i.idx<=0 OR (" + position + ")<>0)", args
+	}
+	predicate := "(" + position + ")=?"
+	if p.SearchRegular && typ == core.TypeEpisode && *p.SearchSeason == 0 {
+		predicate = "i.idx<=0 AND " + predicate
+	}
+	return predicate, append(args, *p.SearchSeason)
+}
+
+func (p TitleRankPolicy) pluginSeasonPosition(typ core.MediaType) (string, []any) {
 	position := "0"
 	var args []any
 	switch typ {
@@ -189,14 +201,7 @@ func (p TitleRankPolicy) searchSeasonPredicate(typ core.MediaType) (string, []an
 			position = "CASE " + strings.Join(branches, " ") + " ELSE " + position + " END"
 		}
 	}
-	if p.SearchSeason == nil {
-		return "(i.idx<=0 OR (" + position + ")<>0)", args
-	}
-	predicate := "(" + position + ")=?"
-	if p.SearchRegular && typ == core.TypeEpisode && *p.SearchSeason == 0 {
-		predicate = "i.idx<=0 AND " + predicate
-	}
-	return predicate, append(args, *p.SearchSeason)
+	return position, args
 }
 
 func pluginSharePredicates(d store.Dialect, viewer libraryfilter.PluginTitlePolicy, f core.Filter, key string) ([]string, []any) {

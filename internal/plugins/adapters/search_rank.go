@@ -26,9 +26,6 @@ func (c *KindCatalog) StoredPluginSearchRanks(ctx context.Context, lib core.Libr
 	if lib.Source == core.LibraryCollection {
 		return c.storedCollectionSearchRanks(ctx, lib, query, q, viewer)
 	}
-	if q.Sort != "" {
-		return core.StoredPluginSearchRank{}, nil, false, nil
-	}
 	rec, err := c.kindForLibrary(ctx, lib)
 	if err != nil {
 		return core.StoredPluginSearchRank{}, nil, false, err
@@ -88,12 +85,16 @@ func (c *KindCatalog) StoredPluginSearchRanks(ctx context.Context, lib core.Libr
 		}
 	}
 	rank = pluginitems.MergeStoredPluginSearchRanks(rank, people, children)
+	rank = c.items.OrderStoredSearchRanks(ctx, rank, rankPolicy, pluginSearchSort(q), lib)
 	if !activeLive {
 		return rank, nil, true, nil
 	}
 
 	live := c.mergeLiveSearch(ctx, rec, plan, nil)
 	projected, err := c.projectSearchHits(ctx, rec, lib, plan, q, live, 0, nil)
+	if err == nil && q.SearchView != "" && q.Sort.IsLastViewed() {
+		err = c.items.LoadTitleHistory(ctx, core.CatalogViewerID(ctx), projected)
+	}
 	if global {
 		for i := range projected {
 			projected[i].SearchScore = min(projected[i].SearchScore, 1) * 0.82
@@ -103,9 +104,6 @@ func (c *KindCatalog) StoredPluginSearchRanks(ctx context.Context, lib core.Libr
 }
 
 func (c *KindCatalog) storedCollectionSearchRanks(ctx context.Context, lib core.Library, query string, q frontend.ItemQuery, viewer libraryfilter.PluginTitlePolicy) (core.StoredPluginSearchRank, []core.Title, bool, error) {
-	if q.Sort != "" && q.Sort != core.SortTitle {
-		return core.StoredPluginSearchRank{}, nil, false, nil
-	}
 	ctx = core.WithExplicitSearch(ctx)
 	rec, browse, matched, err := c.browseQuery(ctx, lib, q, "", 1)
 	if err != nil || !matched {
@@ -129,7 +127,11 @@ func (c *KindCatalog) storedCollectionSearchRanks(ctx context.Context, lib core.
 		}
 	}
 	browse.Policy, browse.ScopePolicy, browse.TabPolicy = browse.Policy.ForSearch(), browse.ScopePolicy.ForSearch(), browse.TabPolicy.ForSearch()
-	rank, err := c.items.StoredCollectionSearchRanks(ctx, query, browse, pluginSearchTitleRankPolicy(rec, lib, q, viewer), q.Resumable)
+	rankPolicy := pluginSearchTitleRankPolicy(rec, lib, q, viewer)
+	rank, err := c.items.StoredCollectionSearchRanks(ctx, query, browse, rankPolicy, q.Resumable)
+	projection := lib
+	projection.ID = rec.LibraryID
+	rank = c.items.OrderStoredSearchRanks(ctx, rank, rankPolicy, pluginSearchSort(q), projection)
 	rank.CollectionLibrary = lib.ID
 	return rank, nil, true, err
 }
@@ -221,4 +223,10 @@ func storedPluginSearchFilter(f core.Filter) bool {
 	rest.Type, rest.Person, rest.Query, rest.Group = "", 0, "", nil
 	rest.ExcludeKeys, rest.Facets, rest.TabRules, rest.TabFallback = nil, nil, nil, ""
 	return reflect.DeepEqual(rest, core.Filter{})
+}
+
+func pluginSearchSort(q frontend.ItemQuery) core.SearchPageOrder {
+	return core.SearchPageOrder{
+		Sort: q.Sort, Desc: q.Desc, SeriesTitleSort: q.SeriesTitleSort, EpisodeTitleTieBreak: q.EpisodeTitleTieBreak,
+	}
 }

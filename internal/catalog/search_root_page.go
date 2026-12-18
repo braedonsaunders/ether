@@ -162,21 +162,29 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 		if len(pluginRanks) > 0 {
 			var sources []string
 			for _, source := range pluginRanks {
-				title, identity := "''", "''"
+				title, identity, number, secondary := "''", "''", "0.0", "0"
 				if source.TitleOrder {
 					title, identity = "p.sort_title", "p.member_ref"
 				}
-				sources = append(sources, "SELECT p.key,p.name_rank,p.score,p.popularity,"+title+" AS sort_title,"+identity+" AS member_ref,CAST("+fmt.Sprint(source.CollectionLibrary)+" AS BIGINT) AS collection_library FROM ("+source.SQL+") p")
+				if source.SortFacts {
+					title, identity, number, secondary = "p.search_sort_title", "p.search_sort_title_secondary", "p.search_sort_number", "p.search_sort_secondary"
+				}
+				if order.Sort == core.SortRandom {
+					number = strings.ReplaceAll(sortNumber, "t.key", "p.key")
+				}
+				sources = append(sources, "SELECT p.key,p.name_rank,p.score,p.popularity,"+title+" AS sort_title,"+
+					identity+" AS member_ref,"+number+" AS sort_num,"+secondary+" AS sort_secondary,CAST("+
+					fmt.Sprint(source.CollectionLibrary)+" AS BIGINT) AS collection_library FROM ("+source.SQL+") p")
 			}
 			plugins := strings.Join(sources, " UNION ALL ")
 			if len(sources) > 1 {
 				// Multiple published views can admit the same backing plugin
 				// item. Retain the first rank for its stable item key.
-				plugins = "SELECT key,name_rank,score,popularity,sort_title,member_ref,collection_library FROM (SELECT matches.*," +
+				plugins = "SELECT key,name_rank,score,popularity,sort_title,member_ref,sort_num,sort_secondary,collection_library FROM (SELECT matches.*," +
 					"ROW_NUMBER() OVER (PARTITION BY key ORDER BY name_rank DESC,score DESC,popularity DESC,collection_library,sort_title,member_ref) AS pick FROM (" +
 					plugins + ") matches) ranked WHERE pick=1"
 			}
-			union += " UNION ALL SELECT p.key,p.name_rank,p.score,NULL,p.popularity,0.0,0,p.sort_title,p.member_ref,0,NULL,0,p.collection_library FROM (" + plugins + ") p"
+			union += " UNION ALL SELECT p.key,p.name_rank,p.score,NULL,p.popularity,p.sort_num,p.sort_secondary,p.sort_title,p.member_ref,0,NULL,0,p.collection_library FROM (" + plugins + ") p"
 		}
 		sql := prefix + ", admitted AS MATERIALIZED (" + union + ")"
 		if creditYear == 0 {
