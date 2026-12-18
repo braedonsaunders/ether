@@ -2818,14 +2818,21 @@ func (c *KindCatalog) execLiveSearch(sfKey liveSearchKey, sem chan struct{}, que
 	if err := json.Unmarshal(resp.Body, &page); err != nil {
 		return
 	}
-	items := page.Items[:min(len(page.Items), pluginitems.MaxBrowseLimit)]
+	items := page.Items[:min(len(page.Items), sfKey.limit, pluginitems.MaxBrowseLimit)]
 	if len(items) > 0 {
 		if !c.liveSearchCurrent(sfKey) || bgCtx.Err() != nil {
 			return
 		}
-		if _, err := c.items.UpsertPinnedItems(bgCtx, sfKey.pluginID, sfKey.kindKey, items); err != nil {
-			c.log.Debug("live search upsert failed", "plugin", sfKey.pluginID, "kind", sfKey.kindKey, "err", err)
+		stored, err := c.items.LiveSearchItemsStored(bgCtx, sfKey.pluginID, sfKey.kindKey, items)
+		if err != nil {
+			c.log.Debug("live search validation failed", "plugin", sfKey.pluginID, "kind", sfKey.kindKey, "err", err)
 			return
+		}
+		if !stored {
+			if _, err := c.items.UpsertPinnedItems(bgCtx, sfKey.pluginID, sfKey.kindKey, items); err != nil {
+				c.log.Debug("live search upsert failed", "plugin", sfKey.pluginID, "kind", sfKey.kindKey, "err", err)
+				return
+			}
 		}
 		call.refs = make([]core.ItemRef, 0, len(items))
 		for _, item := range items {

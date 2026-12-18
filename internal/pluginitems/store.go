@@ -724,6 +724,31 @@ func (s *Service) UpsertItemsWithStats(ctx context.Context, pluginID, kindKey st
 	return s.upsertItemsWithStatsLocked(ctx, pluginID, kindKey, items, s.now().Unix(), true, true, true, false)
 }
 
+// LiveSearchItemsStored checks whether the stored projection already matches
+// a live reply. The content digest covers the validated fields and the kind
+// declaration, including the facts browse uses to authorize the results.
+func (s *Service) LiveSearchItemsStored(ctx context.Context, pluginID, kindKey string, items []core.KindItem) (bool, error) {
+	kind, err := s.GetKind(ctx, pluginID, kindKey)
+	if err != nil {
+		return false, err
+	}
+	reader := s.catalogueReader(ctx)
+	prepared, _, err := prepareUpsertItems(ctx, reader, kind, items)
+	if err != nil {
+		return false, err
+	}
+	existing, err := lookupExistingItems(ctx, reader, prepared)
+	if err != nil {
+		return false, err
+	}
+	for _, item := range prepared {
+		if old, ok := existing[item.validated.Item.Ref]; !ok || old.hash != item.hash {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
 // UpsertPinnedItems writes items discovered on demand (such as live search
 // results) and pins them so missed-walk pruning does not drop them when a
 // subsequent /browse walk omits them.
