@@ -8,6 +8,7 @@ import (
 	"math"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
@@ -320,9 +321,32 @@ func (c *Catalog) StoredRootSearchPage(ctx context.Context, query string, types 
 	if len(c.sourceSearches(slices.Contains(types, core.TypeMovie), slices.Contains(types, core.TypeShow))) > 0 {
 		return core.CanonicalSearchPage{}, false, nil
 	}
-	c.requestSearchIndex()
+	ix, rootDone := c.requestSearchIndex()
+	if ix != nil {
+		rootDone = nil
+	}
+	var childDone <-chan struct{}
 	if slices.Contains(types, core.TypeSeason) || slices.Contains(types, core.TypeEpisode) {
-		c.WarmChildSearch()
+		childDone = c.requestChildSearch()
+		if c.searchIx.children.Load() != nil {
+			childDone = nil
+		}
+	}
+	if rootDone != nil || childDone != nil {
+		timer := time.NewTimer(searchIndexFirstWait)
+		defer timer.Stop()
+		for rootDone != nil || childDone != nil {
+			select {
+			case <-rootDone:
+				rootDone = nil
+			case <-childDone:
+				childDone = nil
+			case <-timer.C:
+				return core.CanonicalSearchPage{}, false, nil
+			case <-ctx.Done():
+				return core.CanonicalSearchPage{}, false, ctx.Err()
+			}
+		}
 	}
 	keys, ready := c.RankedSearchRootKeys(query, types)
 	if !ready {

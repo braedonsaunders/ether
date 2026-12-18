@@ -145,7 +145,7 @@ type searchIndexState struct {
 	childrenGen   uint64
 	childrenAt    time.Time
 	childrenNext  time.Time
-	childrenBuild bool
+	childrenBuild chan struct{}
 }
 
 // WarmSearch opens the saved, file-backed tail after the listener is ready.

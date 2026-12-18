@@ -392,8 +392,9 @@ func (s Search) findTitles(ctx context.Context, viewer *core.User, query string,
 	var partial atomic.Pointer[[]core.Title]
 	catalogue := frontend.StartSearchRead(ctx, func(ctx context.Context) titleRead {
 		fetch := want
-		if !unrestricted && !externalID && !shortOwnerCards && want < searchWindowLimit {
-			// Most pages can fill after policy in the first ranking window.
+		if !usesCanonicalSearch(ctx) && !unrestricted && !externalID && !shortOwnerCards && want < searchWindowLimit {
+			// Other clients can fill after policy in the first ranking window.
+			// MediaBrowser retries only when the requested prefix is short.
 			fetch = min(want*3, searchWindowLimit)
 		}
 		var visible []core.Title
