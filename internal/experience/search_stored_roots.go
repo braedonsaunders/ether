@@ -211,7 +211,7 @@ func (s *Service) searchStoredRoots(ctx context.Context, v *core.User, query str
 			if q.FilterByProviderIDs {
 				base.IncludeKeys = providerKeys
 			}
-			if typ == core.TypeEpisode || typ == core.TypeSeason {
+			if typ == core.TypeEpisode || typ == core.TypeSeason || typ == core.TypeShow && order.MatchEpisodeParents {
 				if !seasonsLoaded {
 					var fallback bool
 					var err error

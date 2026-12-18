@@ -408,9 +408,7 @@ func (c *Catalog) hydrateSearchRanks(ctx context.Context, query string, page cor
 			selected = append(selected, row.key)
 		}
 	}
-	// These keys already passed the SQL admission policy. In particular,
-	// an owned season can be eligible without being listable in discovery.
-	byKey, err := c.cachedProjectedTitles(ctx, selected, func(*core.Title) bool { return true })
+	byKey, err := c.readAdmittedSearchTitles(ctx, selected)
 	if err != nil {
 		return page, err
 	}
@@ -430,6 +428,48 @@ func (c *Catalog) hydrateSearchRanks(ctx context.Context, query string, page cor
 		}
 	}
 	return page, nil
+}
+
+// These keys already passed the SQL admission policy. Use the projection
+// requested by the client without applying discovery listability again.
+func (c *Catalog) readAdmittedSearchTitles(ctx context.Context, keys []core.RatingKey) (map[core.RatingKey]core.Title, error) {
+	candidates := core.SearchCandidatesFrom(ctx)
+	list := core.SearchListFacts(ctx) && candidates != nil
+	card := core.SearchCardFacts(ctx)
+	summary := core.SearchSummaryFacts(ctx)
+	if !list && !card && !summary {
+		return c.cachedProjectedTitles(ctx, keys, func(*core.Title) bool { return true })
+	}
+	byKey := make(map[core.RatingKey]core.Title, len(keys))
+	if len(keys) == 0 {
+		return byKey, nil
+	}
+	facts := c.viewerPolicyFacts(ctx) | c.policyFacts(c.visibilityFor(ctx))
+	if candidates != nil {
+		facts |= candidates.Facts
+	}
+	if card {
+		facts |= core.FactGenres | core.FactKeywords | core.FactStudios
+	}
+	args := make([]any, len(keys))
+	for i, key := range keys {
+		args[i] = int64(key)
+	}
+	items, err := c.readVisibilityRowFacts(ctx, args, facts, true, true)
+	if err != nil {
+		return nil, err
+	}
+	if err := c.ProjectEpisodeTitles(ctx, items); err != nil {
+		return nil, err
+	}
+	if list {
+		// Plex enriches these rows after selecting its per-hub output.
+		candidates.MarkPartial(keys)
+	}
+	for _, title := range items {
+		byKey[title.Key] = title
+	}
+	return byKey, nil
 }
 
 type rootSearchRank struct {
