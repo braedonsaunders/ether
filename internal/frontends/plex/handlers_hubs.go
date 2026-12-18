@@ -2990,50 +2990,68 @@ func (s *Server) hubSearchCandidates(ctx context.Context, u *frontend.User) (con
 	return ctx, func(items []frontend.Title) ([]frontend.Title, error) { return list.SearchListDetails(ctx, items) }
 }
 
-// hubReasoned is the titles people found for a hub of typ: those not in seen,
-// in order, as many as fill room and one more (the hub's More), read in
-// full when they are visibility rows. A title no longer readable gives its
-// place to the next, as it did when every reasoned title was read first.
-func (s *Server) hubReasoned(ctx context.Context, people peopleSearchResult, typ frontend.MediaType, seen map[frontend.RatingKey]bool, room int) []reasonedTitle {
-	var cands []reasonedTitle
-	for _, rt := range people.titles[typ] {
-		if !seen[rt.title.Key] {
-			cands = append(cands, rt)
+// hubReasoned loads only the entries each hub can use, including its More
+// witness. All hubs share the same title batch. A missing title leaves
+// room for the next reasoned result in that hub.
+func (s *Server) hubReasoned(ctx context.Context, people peopleSearchResult, defs []searchHubDef, allowed map[frontend.MediaType]bool, byType map[frontend.MediaType][]frontend.Title, limit int) map[frontend.MediaType][]reasonedTitle {
+	type lane struct {
+		typ        frontend.MediaType
+		candidates []reasonedTitle
+		want       int
+		page       []reasonedTitle
+	}
+	var lanes []lane
+	out := make(map[frontend.MediaType][]reasonedTitle)
+	for _, def := range defs {
+		typ := frontend.MediaType(def.typ)
+		if !allowed[typ] || len(people.titles[typ]) == 0 {
+			continue
 		}
-	}
-	if !people.rows {
-		return cands
-	}
-	want := room + 1
-	if room < 0 {
-		want = 0
-	}
-	if want == 0 {
-		return nil
-	}
-	out := make([]reasonedTitle, 0, min(want, len(cands)))
-	for len(cands) > 0 && len(out) < want {
-		n := min(want-len(out), len(cands))
-		page := cands[:n]
-		cands = cands[n:]
-		keys := make([]frontend.RatingKey, 0, n)
-		full := make(map[frontend.RatingKey]frontend.Title, n)
-		for _, rt := range page {
-			if rt.title.Key.IsPluginKey() {
-				full[rt.title.Key] = rt.title
-			} else {
-				keys = append(keys, rt.title.Key)
+		seen := make(map[frontend.RatingKey]bool, len(byType[typ]))
+		for _, title := range byType[typ] {
+			seen[title.Key] = true
+		}
+		var candidates []reasonedTitle
+		for _, rt := range people.titles[typ] {
+			if !seen[rt.title.Key] {
+				candidates = append(candidates, rt)
 			}
 		}
-		for _, t := range s.getTitles(withStoredPolicy(ctx), keys) {
-			full[t.Key] = t
+		if !people.rows {
+			out[typ] = candidates
+		} else if want := limit - len(byType[typ]) + 1; want > 0 && len(candidates) > 0 {
+			lanes = append(lanes, lane{typ: typ, candidates: candidates, want: want})
 		}
-		for _, rt := range page {
-			if t, ok := full[rt.title.Key]; ok {
-				rt.title = t
-				out = append(out, rt)
+	}
+	for len(lanes) > 0 {
+		var keys []frontend.RatingKey
+		for i := range lanes {
+			lane := &lanes[i]
+			n := min(lane.want-len(out[lane.typ]), len(lane.candidates))
+			lane.page, lane.candidates = lane.candidates[:n], lane.candidates[n:]
+			for _, rt := range lane.page {
+				if !rt.title.Key.IsPluginKey() {
+					keys = append(keys, rt.title.Key)
+				}
 			}
 		}
+		full := make(map[frontend.RatingKey]frontend.Title, len(keys))
+		for _, title := range s.getTitles(withStoredPolicy(ctx), keys) {
+			full[title.Key] = title
+		}
+		for _, lane := range lanes {
+			for _, rt := range lane.page {
+				if rt.title.Key.IsPluginKey() {
+					out[lane.typ] = append(out[lane.typ], rt)
+				} else if title, ok := full[rt.title.Key]; ok {
+					rt.title = title
+					out[lane.typ] = append(out[lane.typ], rt)
+				}
+			}
+		}
+		lanes = slices.DeleteFunc(lanes, func(lane lane) bool {
+			return len(lane.candidates) == 0 || len(out[lane.typ]) == lane.want
+		})
 	}
 	return out
 }
@@ -3541,6 +3559,7 @@ func (s *Server) handleHubSearch(w http.ResponseWriter, r *http.Request) {
 		allowed[plexTypeClip] = true
 		defs = append(slices.Clone(defs), searchHubDef{plexTypeClip, plexTypeClip, musicVideoTitle(pr)})
 	}
+	reasonedPages := s.hubReasoned(ctx, people, defs, allowed, byType, limit)
 	for _, hd := range defs {
 		top := 0.0
 		hubMediaType := frontend.MediaType(hd.typ)
@@ -3558,9 +3577,7 @@ func (s *Server) handleHubSearch(w http.ResponseWriter, r *http.Request) {
 						peopleByKey[rt.title.Key] = rt
 					}
 				}
-				seen := map[frontend.RatingKey]bool{}
 				for _, t := range byType[mediaType] {
-					seen[t.Key] = true
 					items = append(items, t)
 					if t.SearchScore < 0.96 {
 						if rt, ok := peopleByKey[t.Key]; ok {
@@ -3569,7 +3586,7 @@ func (s *Server) handleHubSearch(w http.ResponseWriter, r *http.Request) {
 					}
 				}
 				var reasoned []frontend.Title
-				for _, rt := range s.hubReasoned(ctx, people, mediaType, seen, limit-len(items)) {
+				for _, rt := range reasonedPages[mediaType] {
 					reasoned = append(reasoned, rt.title)
 					reasons[rt.title.Key.String()] = rt
 				}
