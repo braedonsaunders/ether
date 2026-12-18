@@ -59,8 +59,9 @@ var (
 	ErrKeepSendCap = fmt.Errorf("debrid: this Keep job sent its %d adds: %w", keepSendCap, core.ErrNotAvailable)
 	// ErrKeepBackupRefused is a backup copy the backup rule does not allow.
 	ErrKeepBackupRefused = fmt.Errorf("debrid: a backup copy is not allowed here: %w", core.ErrNotAvailable)
-	// errKeepVetoed is a Keep add its job withdrew right before sending.
-	errKeepVetoed = errors.New("debrid: Keep add withdrawn before sending")
+	// ErrKeepVetoed is a Keep add its job withdrew (its Recheck said no)
+	// before any add request. Nothing was sent.
+	ErrKeepVetoed = errors.New("debrid: Keep add withdrawn before sending")
 )
 
 // KeepAdd is one Keep add request.
@@ -155,6 +156,13 @@ type keepTicket struct {
 	// test seam run at the last check.
 	waiting    func() bool
 	beforeSend func()
+
+	// The receipt (keep_receipt.go), under mu.
+	sent   bool            // an add request left, in whatever lane
+	adds   []*claimAttempt // the claim attempts of the add requests that left, in order
+	mark   int             // adds before the attempt under way
+	noItem bool            // the provider answered the add and made nothing
+	result keepResult      // the last acquisition attempt's result
 }
 
 // errKeepPlayWaiting is a Keep add held back at its last check because a
@@ -186,13 +194,22 @@ func keepLastCheck(ctx context.Context) error {
 }
 
 // keepDispatched marks the admitted Keep add in ctx as sent: its request
-// passed every check and leaves now.
+// passed every check and leaves now. The receipt notes the request and its
+// claim attempt also where it leaves as Play's.
 func keepDispatched(ctx context.Context) {
-	if t := keepTicketOf(ctx); t != nil && core.KeepWork(ctx) {
-		t.mu.Lock()
-		t.granted = true
-		t.mu.Unlock()
+	t := keepTicketOf(ctx)
+	if t == nil {
+		return
 	}
+	t.mu.Lock()
+	if core.KeepWork(ctx) {
+		t.granted = true
+	}
+	t.sent = true
+	if a := claimFrom(ctx); a != nil {
+		t.adds = append(t.adds, a)
+	}
+	t.mu.Unlock()
 }
 
 // keepNoteAnswer records a provider's refusal of an admitted Keep add
@@ -281,7 +298,7 @@ func keepGateRefusal(ctx context.Context) error {
 	t.mu.Unlock()
 	switch {
 	case vetoed != nil:
-		return fmt.Errorf("%w: %w", errKeepVetoed, vetoed)
+		return fmt.Errorf("%w: %w", ErrKeepVetoed, vetoed)
 	case !t.sw.enabled(t.class):
 		return ErrKeepAddsOff
 	}
@@ -289,60 +306,68 @@ func keepGateRefusal(ctx context.Context) error {
 }
 
 // AcquireForKeep admits one Keep add on the provider account providerID
-// and runs it. It returns the payload Play would serve, or why nothing
-// was added: switched off, over the job's cap, a Play waiting, Keep's own
-// wait or mark, the job's re-check, or the provider's answer.
-func (s *Service) AcquireForKeep(ctx context.Context, providerID string, req KeepAdd) ([]byte, error) {
+// and runs it. Its receipt says what it did on every path; the error says
+// why nothing was added or the add did not finish: switched off, over the
+// job's cap, a Play waiting, Keep's own wait or mark, the job's re-check,
+// or the provider's answer.
+func (s *Service) AcquireForKeep(ctx context.Context, providerID string, req KeepAdd) (KeepReceipt, error) {
+	rcpt := KeepReceipt{ProviderID: providerID, Purpose: req.Purpose, Outcome: KeepUnsent}
 	if req.Purpose != KeepPurposeNew && req.Purpose != KeepPurposeRestore {
-		return nil, fmt.Errorf("debrid: unknown Keep purpose %q", req.Purpose)
+		return rcpt, fmt.Errorf("debrid: unknown Keep purpose %q", req.Purpose)
 	}
 	if req.Sends >= keepSendCap {
-		return nil, ErrKeepSendCap
+		return rcpt, ErrKeepSendCap
 	}
 	e := s.entryByID(providerID)
 	if e == nil {
-		return nil, ErrNoProvider
-	}
-	rel := req.Release
-	hash := strings.ToLower(strings.TrimSpace(rel.InfoHash))
-	if hash == "" || rel.Protocol != core.ProtocolTorrent || releaseparse.HasExecutableName(rel) {
-		return nil, fmt.Errorf("debrid: not a torrent release: %w", core.ErrReleaseRejected)
+		return rcpt, ErrNoProvider
 	}
 	kind := e.config().Kind
+	rcpt.Kind, rcpt.CredentialFP = kind, e.accountFP()
+	rel := req.Release
+	hash := strings.ToLower(strings.TrimSpace(rel.InfoHash))
+	if rel.Protocol != core.ProtocolTorrent || releaseparse.HasExecutableName(rel) {
+		return rcpt, fmt.Errorf("debrid: not a torrent release: %w", core.ErrReleaseRejected)
+	}
+	if !isInfoHashV1(hash) {
+		return rcpt, fmt.Errorf("debrid: not a v1 info hash: %w", errors.Join(ErrKeepInvalid, core.ErrReleaseRejected))
+	}
+	rcpt.InfoHash = hash
 	class := keepClass(kind)
 	if !s.keepAdds.enabled(class) {
-		return nil, ErrKeepAddsOff
+		return rcpt, ErrKeepAddsOff
 	}
 	if req.Backup {
 		s.keepAdds.mu.RLock()
 		on := s.keepAdds.backup
 		s.keepAdds.mu.RUnlock()
 		if !keepBackupAllowed(on, kind, req.Hinted, req.Download) {
-			return nil, ErrKeepBackupRefused
+			return rcpt, ErrKeepBackupRefused
 		}
 	}
 	if e.playWaiting() {
-		return nil, core.ErrWaitingForSlot
+		return rcpt, core.ErrWaitingForSlot
 	}
 	now := s.now()
 	if err := s.keepRefusalWait(ctx, e, hash, now); err != nil {
-		return nil, err
+		return rcpt, err
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, err // nothing reserved for an add that cannot run
+		return rcpt, err // nothing reserved for an add that cannot run
 	}
 	base, download := keepPayload(rel, hash, req.Download)
 	pace, _ := keepPaceFor(kind, req.Hinted)
 	reserved, err := s.reserveKeepAdd(ctx, e, pace, download, now)
 	if err != nil {
-		return nil, err
+		return rcpt, err
 	}
 	t := &keepTicket{class: class, purpose: req.Purpose, sw: &s.keepAdds, recheck: req.Recheck, waiting: e.playWaiting, beforeSend: s.keepBeforeSend}
+	parent := ctx
 	ctx = context.WithValue(core.WithKeepAdd(ctx), keepTicketKey{}, t)
 	if pace.spaced {
 		ctx = context.WithValue(ctx, keepOwnPaceKey{}, true)
 	}
-	choose := func(files []File) (File, error) { return chooseReleaseFile(files, rel) }
+	choose := func(files []File) (File, error) { return chooseKeepReleaseFile(files, rel) }
 	p, err := s.acquireOn(hintedAdd(ctx, req.Hinted), e, base, choose, download, false)
 	t.mu.Lock()
 	vetoed, granted, refused := t.vetoed, t.granted, t.refused
@@ -350,27 +375,31 @@ func (s *Service) AcquireForKeep(ctx context.Context, providerID string, req Kee
 	if err != nil && refused != nil {
 		err = refused // as the provider answered
 	}
+	rcpt = t.receipt(rcpt, p, err, parent.Err() != nil)
+	// Settlement does not depend on the caller still waiting.
+	wctx, cancel := context.WithTimeout(context.WithoutCancel(parent), keepSettleTimeout)
+	defer cancel()
 	var rerr error
 	if !granted {
 		// No add request went out: the allowance is given back.
-		rerr = s.refundKeepAdd(ctx, e, reserved)
+		rerr = s.refundKeepAdd(wctx, e, reserved)
 	}
 	if vetoed != nil {
-		return nil, errors.Join(fmt.Errorf("%w: %w", errKeepVetoed, vetoed), rerr)
+		return rcpt, errors.Join(fmt.Errorf("%w: %w", ErrKeepVetoed, vetoed), rerr)
 	}
 	err = errors.Join(err, rerr)
 	// Only an add that was sent can reset Keep's ladder; a refusal is
 	// recorded even when nothing was sent (a remembered answer).
 	if granted || err != nil && refused != nil {
-		if rerr := s.noteKeepOutcome(ctx, e, hash, err); rerr != nil {
+		if rerr := s.noteKeepOutcome(wctx, e, hash, err); rerr != nil {
 			err = errors.Join(err, rerr)
 		}
 	}
-	if err != nil {
-		return nil, err
-	}
-	return p.Encode(), nil
+	return rcpt, err
 }
+
+// keepSettleTimeout bounds a Keep add's settlement writes.
+const keepSettleTimeout = 5 * time.Second
 
 // keepPayload is the release as Keep sends it. A private torrent (marked
 // so by the release or by any source this process saw it from) is sent

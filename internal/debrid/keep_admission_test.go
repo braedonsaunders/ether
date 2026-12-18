@@ -630,11 +630,11 @@ func TestKeepSwitchReadAtGate(t *testing.T) {
 							}})
 						want := ErrKeepAddsOff
 						if refusal == "veto" {
-							want = errKeepVetoed
+							want = ErrKeepVetoed
 						}
 						after := f.requests.Load() - atRecheck
-						if p != nil || !errors.Is(err, want) || refusal == "veto" && !errors.Is(err, cause) || f.adds.Load() != 0 || after != 0 || rechecks != 1 || lastChecks != 0 {
-							t.Fatalf("refused at the gate: %v, payload %t, sent %d, requests after the re-check %d, re-checks %d, last checks %d", err, p != nil, f.adds.Load(), after, rechecks, lastChecks)
+						if p.Sent || p.Outcome != KeepUnsent || !errors.Is(err, want) || refusal == "veto" && !errors.Is(err, cause) || f.adds.Load() != 0 || after != 0 || rechecks != 1 || lastChecks != 0 {
+							t.Fatalf("refused at the gate: %v, receipt %+v, sent %d, requests after the re-check %d, re-checks %d, last checks %d", err, p, f.adds.Load(), after, rechecks, lastChecks)
 						}
 						// Nothing was sent: Keep's allowance is given back.
 						if st, err := s.readKeepState(t.Context(), s.active()[0]); err != nil || len(st.Sends)+len(st.Uncached) != 0 {

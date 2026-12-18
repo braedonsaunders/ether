@@ -203,7 +203,7 @@ func TestKeepAllowanceRefundAndRestores(t *testing.T) {
 		_, err := s.AcquireForKeep(t.Context(), e.config().ID, KeepAdd{Purpose: KeepPurposeRestore, Release: core.Release{Protocol: core.ProtocolTorrent, InfoHash: h, Name: "Film"}, Download: true, Recheck: recheck})
 		return err
 	}
-	if err := add(keepHash(0), func(context.Context) error { return errors.New("no longer wanted") }); !errors.Is(err, errKeepVetoed) {
+	if err := add(keepHash(0), func(context.Context) error { return errors.New("no longer wanted") }); !errors.Is(err, ErrKeepVetoed) {
 		t.Fatal(err)
 	}
 	st, _ := s.readKeepState(t.Context(), e)
@@ -676,7 +676,7 @@ func TestKeepVetoRefundFailure(t *testing.T) {
 						}
 						return cause
 					}})
-				if !errors.Is(err, errKeepVetoed) || !errors.Is(err, cause) || !strings.Contains(fmt.Sprint(err), "Keep admission") || f.adds.Load() != 0 {
+				if !errors.Is(err, ErrKeepVetoed) || !errors.Is(err, cause) || !strings.Contains(fmt.Sprint(err), "Keep admission") || f.adds.Load() != 0 {
 					t.Fatalf("vetoed add with a failed refund: %v, sent %d (want the veto, its cause and the refund's failure)", err, f.adds.Load())
 				}
 			})
