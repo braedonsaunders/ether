@@ -74,7 +74,7 @@ func TestEpisodePublication(t *testing.T) {
 		return must(s.AddJob(ctx, Job{KeepID: k.ID, TitleKey: core.EpisodeKey(9, 1, n), Kind: JobAdd}))
 	}
 	one, two, stale := queue(1), queue(2), queue(1)
-	s = NewStore(db, clock.now)
+	s = clock.store(db)
 	publish := func(j Job, name string) error {
 		return s.Publish(ctx, must(s.Job(ctx, j.ID)), Hold{ReleaseID: name, Name: name, Protocol: "torrent", ContentKey: "abc"}, Route{AccountFP: "account", ProviderID: "rd", ItemID: name, Origin: OriginAdded, Status: RoutePresent}, Binding{BoundBy: BoundByAdd, FilePath: name})
 	}
@@ -221,7 +221,7 @@ func TestConcurrentReasons(t *testing.T) {
 		db = must(store.Open(ctx, t.TempDir()))
 		defer db.Close()
 	}
-	s := NewStore(db, nil)
+	s := fixedStore(db)
 	list := Reason{Reason: "list", Source: "list"}
 	// A no-op reason change must still serialize on the parent. Probe the
 	// lock from a second connection before either transaction commits.

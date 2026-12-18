@@ -42,16 +42,22 @@ func (s *Store) lockContent(ctx context.Context, tx *sql.Tx, former int64, proto
 	return err
 }
 
-func (s *Store) lockRekey(ctx context.Context, tx *sql.Tx, id int64, key string) error {
-	if store.DialectOf(s.pool) != store.Postgres {
-		return nil
+// lockRekey locks the titles bound to hold id, their permanent parks (whose
+// IDs it returns), the bindings and the content key, in that order.
+func (s *Store) lockRekey(ctx context.Context, tx *sql.Tx, id int64, key string) ([]int64, error) {
+	pg := store.DialectOf(s.pool) == store.Postgres
+	if pg {
+		if _, err := tx.ExecContext(ctx, `SELECT id FROM keep_titles WHERE id IN (SELECT keep_id FROM keep_bindings WHERE hold_id=?) ORDER BY id FOR UPDATE`, id); err != nil {
+			return nil, err
+		}
 	}
-	if _, err := tx.ExecContext(ctx, `SELECT id FROM keep_titles WHERE id IN (SELECT keep_id FROM keep_bindings WHERE hold_id=?) ORDER BY id FOR UPDATE`, id); err != nil {
-		return err
+	parked, err := s.WithTx(tx).lockParked(ctx, releaseHold, id)
+	if err != nil || !pg {
+		return parked, err
 	}
 	rows, err := tx.QueryContext(ctx, `SELECT keep_id FROM keep_bindings WHERE hold_id=? ORDER BY keep_id,title_key FOR UPDATE`, id)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer rows.Close()
 	locked := 0
@@ -59,19 +65,19 @@ func (s *Store) lockRekey(ctx context.Context, tx *sql.Tx, id int64, key string)
 		locked++
 	}
 	if err := rows.Err(); err != nil {
-		return err
+		return nil, err
 	}
 	if err := s.lockContent(ctx, tx, id, "usenet", key); err != nil {
-		return err
+		return nil, err
 	}
 	// A new binding could have committed while we waited for the source.
 	// Retry from the top instead of acquiring another binding out of order.
 	var count int
 	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM keep_bindings WHERE hold_id=?`, id).Scan(&count); err != nil {
-		return err
+		return nil, err
 	}
 	if count != locked {
-		return ErrStale
+		return nil, ErrStale
 	}
-	return nil
+	return parked, nil
 }

@@ -129,6 +129,9 @@ func (p *pass) Run(ctx context.Context, j keep.Job) runner.Result {
 	ctx, stop := context.WithTimeout(core.WithIndexerPurpose(core.WithKeptBackground(ctx), core.IndexerPurposeKeep), 90*time.Second)
 	defer stop()
 	k, err := p.Store.Get(ctx, j.KeepID)
+	if errors.Is(err, keep.ErrNotFound) {
+		return runner.Result{Err: runner.Permanent(err)}
+	}
 	if err != nil {
 		return runner.Result{Err: err}
 	}
@@ -142,7 +145,8 @@ func (p *pass) Run(ctx context.Context, j keep.Job) runner.Result {
 		}
 	}
 	if picked && (prior.Version != 1 || prior.Release == "" || prior.Source == "") {
-		return runner.Result{Err: core.ErrSourceUnavailable}
+		// Only a new pick or Clear can replace an unusable identity.
+		return runner.Result{Err: runner.Permanent(core.ErrSourceUnavailable)}
 	}
 	if picked || prior.Prefix != "" {
 		key.choice = j.ResumeRelease
@@ -160,11 +164,15 @@ func (p *pass) Run(ctx context.Context, j keep.Job) runner.Result {
 	}
 	if !ok {
 		t, err := p.Title(ctx, j.TitleKey)
+		if errors.Is(err, core.ErrNotFound) {
+			return runner.Result{Err: runner.Permanent(err)}
+		}
 		if err != nil {
 			return runner.Result{Err: err}
 		}
 		if t == nil || t.Key != j.TitleKey {
-			return runner.Result{Err: core.ErrNotFound}
+			// Missing from the catalogue: wait for a change, not a timer.
+			return runner.Result{Err: runner.Permanent(core.ErrNotFound)}
 		}
 		if t.IsFutureRelease(now) {
 			return runner.Result{Verdict: runner.Unreleased, ReleaseDate: t.Released}
