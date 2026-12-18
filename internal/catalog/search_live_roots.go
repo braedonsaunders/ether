@@ -30,12 +30,19 @@ func (c *Catalog) liveSearchRoots(ctx context.Context, query string, types []cor
 		out = append(out, row)
 	}
 	var rows []core.Title
+	language := c.config().Language
+	if core.SearchLocalOnly(ctx) && core.WantsSearchOffers(ctx) && !core.IsShortSearch(query) {
+		c.collectTitleSearchOffers(ctx, query, language, movie, show, c.TMDBConfigured())
+	}
 	if !core.IsShortSearch(query) && !core.SearchLocalOnly(ctx) {
-		language := c.config().Language
 		if c.TMDBConfigured() {
 			key := fmt.Sprintf("indexed-tmdb-title:%t%t:%s:%q", movie, show, language, strings.ToLower(query))
 			wait := 250 * time.Millisecond
-			if noReadWait(ctx) || tailAnswers(out, tailScores) {
+			if tailAnswers(out, tailScores) {
+				wait = 0
+			} else if core.ColdSearch(ctx) {
+				wait = 75 * time.Millisecond
+			} else if noReadWait(ctx) {
 				wait = 0
 			}
 			rows, _ = c.cachedExplicitTMDBSearch(ctx, key, wait, func(work context.Context) ([]core.Title, error) {
@@ -118,4 +125,31 @@ func (c *Catalog) storedSearchLibraryKeys(ctx context.Context, keys []core.Ratin
 		local[key] = true
 	}
 	return local, rows.Err()
+}
+
+// Local typeahead advertises providers without starting their lookups.
+func (c *Catalog) collectTitleSearchOffers(ctx context.Context, query, language string, movie, show, tmdb bool) {
+	if tmdb {
+		core.CollectSearchOffer(ctx, core.SearchOffer{
+			ID: "metadata:tmdb", Kind: "metadata", Label: "More from TMDB",
+			Find: func(work context.Context) ([]core.Title, error) {
+				titles, err := c.fetchTitleSearch(work, query, movie, show, core.SearchProviderLimit, 1)
+				if err != nil {
+					return nil, err
+				}
+				c.rememberListSummaries(titles)
+				return c.FilterVisibility(work, titles), nil
+			},
+		})
+	}
+	for _, source := range c.sourceSearches(movie, show) {
+		core.CollectSearchOffer(ctx, core.SearchOffer{
+			ID: "metadata:" + string(source.ID()), Kind: "metadata", Label: "More from the catalogue",
+			Find: func(work context.Context) ([]core.Title, error) {
+				hits := c.searchSourceRows(work, []core.MetadataSource{source},
+					core.MetadataSearch{Title: query, Language: language}, movie, show, 12)
+				return c.FilterVisibility(work, hits), work.Err()
+			},
+		})
+	}
 }

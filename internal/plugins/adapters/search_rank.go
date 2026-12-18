@@ -94,6 +94,7 @@ func (c *KindCatalog) StoredPluginSearchRanks(ctx context.Context, lib core.Libr
 		return rank, nil, true, nil
 	}
 
+	c.collectPluginSearchOffer(ctx, rec, lib, q, plan)
 	live := c.mergeLiveSearch(ctx, rec, plan, nil)
 	projected, err := c.projectSearchHits(ctx, rec, lib, plan, q, live, 0, nil)
 	if err == nil && q.SearchView != "" && q.Sort.IsLastViewed() {

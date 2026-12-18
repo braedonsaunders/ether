@@ -2324,17 +2324,7 @@ func (c *KindCatalog) Search(ctx context.Context, lib core.Library, query string
 	var namedKey core.RatingKey
 	var discography map[core.RatingKey]bool
 	if rec.Decl.Browse.LiveSearch && c.mgr != nil && c.IsPluginLibraryActive(ctx, lib) {
-		if core.WantsSearchOffers(ctx) && !core.IsShortSearch(query) {
-			offer := sq
-			offer.Limit = frontend.TypeAheadMaxCards
-			core.CollectSearchOffer(ctx, core.SearchOffer{
-				ID: "plugin:" + string(lib.Key), Kind: "plugin", Label: "More from " + lib.Name, Library: lib.ID,
-				Find: func(work context.Context) ([]core.Title, error) {
-					items := c.mergeLiveSearch(work, rec, offer, nil)
-					return c.projectSearchHits(work, rec, lib, offer, q, items, 0, nil)
-				},
-			})
-		}
+		c.collectPluginSearchOffer(ctx, rec, lib, q, sq)
 		combined = c.mergeLiveSearch(ctx, rec, sq, combined)
 		// A search that names an artist (or any container the kind expands on
 		// open) gets that container's whole discography, not only what the
@@ -2342,6 +2332,20 @@ func (c *KindCatalog) Search(ctx context.Context, lib core.Library, query string
 		combined, namedKey, discography = c.storedNamedDiscography(ctx, rec, lib, query, combined)
 	}
 	return c.projectSearchHits(ctx, rec, lib, sq, q, combined, namedKey, discography)
+}
+
+func (c *KindCatalog) collectPluginSearchOffer(ctx context.Context, rec pluginitems.KindRecord, lib core.Library, q frontend.ItemQuery, plan pluginitems.SearchQuery) {
+	if !core.WantsSearchOffers(ctx) || core.IsShortSearch(plan.Query) {
+		return
+	}
+	plan.Limit = frontend.TypeAheadMaxCards
+	core.CollectSearchOffer(ctx, core.SearchOffer{
+		ID: "plugin:" + string(lib.Key), Kind: "plugin", Label: "More from " + lib.Name, Library: lib.ID,
+		Find: func(work context.Context) ([]core.Title, error) {
+			items := c.mergeLiveSearch(work, rec, plan, nil)
+			return c.projectSearchHits(work, rec, lib, plan, q, items, 0, nil)
+		},
+	})
 }
 
 // mergeLiveSearch keeps the local order, replaces duplicate payloads with
