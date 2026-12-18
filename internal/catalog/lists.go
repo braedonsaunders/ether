@@ -743,12 +743,12 @@ func (c *Catalog) searchTitlesOpts(ctx, coldCtx context.Context, query string, t
 				names = matchName
 			}
 			candidateWindow := max(limit*3, 30)
-			keys, indexScores, exactNames, promoted := c.searchKeyRanks(sq, wantMovie, wantTV, candidateWindow,
+			keys, indexScores, exactNames, requiresTitleRows := c.searchKeyRanks(sq, wantMovie, wantTV, candidateWindow,
 				localLibrary || core.ScopedSearch(ctx), names)
 			scores, exact = indexScores, exactNames
 			doneLexicon()
-			if useRanked && !promoted {
-				local, err = c.readRankedRoots(ctx, keys, scores, limit)
+			if useRanked && !requiresTitleRows {
+				local, err = c.readRankedRoots(ctx, query, keys, scores, exact, limit)
 				rankedRoots = err == nil && c.writeGen.Load() == generation && c.tail.cur.Load() == nil &&
 					!c.TMDBConfigured() && len(c.sourceSearches(wantMovie, wantTV)) == 0
 				if rankedRoots {

@@ -10,15 +10,16 @@ import (
 )
 
 // readRankedRoots applies the raw catalogue release and published availability
-// predicates before the page cut. Only keys and search scores enter the
+// predicates before the page cut. Only keys and ranking inputs enter the
 // selection query; catalogue display rows are read from its selected keys.
-func (c *Catalog) readRankedRoots(ctx context.Context, keys []core.RatingKey, scores map[core.RatingKey]float64, limit int) ([]core.Title, error) {
+func (c *Catalog) readRankedRoots(ctx context.Context, query string, keys []core.RatingKey, scores map[core.RatingKey]float64, exact map[core.RatingKey]string, limit int) ([]core.Title, error) {
 	if len(keys) == 0 {
 		return nil, nil
 	}
 	type hit struct {
 		Key   core.RatingKey `json:"key"`
 		Score float64        `json:"score"`
+		Exact int            `json:"exact"`
 	}
 	doneAffinity := core.MeasureSearch(ctx, "affinity")
 	var known map[core.RatingKey]int
@@ -26,17 +27,21 @@ func (c *Catalog) readRankedRoots(ctx context.Context, keys []core.RatingKey, sc
 		known = affinity(ctx, keys)
 	}
 	doneAffinity()
+	exactTitle := ExactTitleMatcher(query)
 	input := make([]hit, len(keys))
 	for i, key := range keys {
-		input[i] = hit{Key: key, Score: searchScoreWithAffinity(scores[key], known[key])}
+		input[i] = hit{
+			Key: key, Score: searchScoreWithAffinity(scores[key], known[key]),
+			Exact: flagInt(core.ExplicitSearch(ctx) && exactTitle(core.Title{SearchExactName: exact[key]})),
+		}
 	}
 	data, err := json.Marshal(input)
 	if err != nil {
 		return nil, err
 	}
-	source := `SELECT json_extract(value,'$.key') AS key,json_extract(value,'$.score') AS score FROM json_each(?)`
+	source := `SELECT json_extract(value,'$.key') AS key,json_extract(value,'$.score') AS score,json_extract(value,'$.exact') AS exact FROM json_each(?)`
 	if store.DialectOf(c.db) == store.Postgres {
-		source = `SELECT CAST(value->>'key' AS BIGINT) AS key,CAST(value->>'score' AS DOUBLE PRECISION) AS score
+		source = `SELECT CAST(value->>'key' AS BIGINT) AS key,CAST(value->>'score' AS DOUBLE PRECISION) AS score,CAST(value->>'exact' AS INTEGER) AS exact
 			FROM json_array_elements(CAST(? AS JSON))`
 	}
 	cols := qualifiedTitleCols("t")
@@ -56,12 +61,12 @@ func (c *Catalog) readRankedRoots(ctx context.Context, keys []core.RatingKey, sc
 	gen := c.writeGen.Load()
 	titles, err := c.querySearchRows(ctx, false, true,
 		memoRatings, `WITH page AS MATERIALIZED (
-			SELECT t.canonical_key, ranked.score, t.popularity FROM (`+source+`) ranked
+			SELECT t.canonical_key, ranked.exact, ranked.score, t.popularity FROM (`+source+`) ranked
 			CROSS JOIN catalog_search_titles t ON t.canonical_key=ranked.key WHERE `+where+`
-			ORDER BY ranked.score DESC,t.popularity DESC,t.canonical_key LIMIT ?
+			ORDER BY ranked.exact DESC,ranked.score DESC,t.popularity DESC,t.canonical_key LIMIT ?
 		)
 		SELECT `+cols+` FROM page CROSS JOIN catalog_titles t ON t.key=page.canonical_key
-		ORDER BY page.score DESC,page.popularity DESC,page.canonical_key`, args...)
+		ORDER BY page.exact DESC,page.score DESC,page.popularity DESC,page.canonical_key`, args...)
 	if err != nil {
 		return nil, err
 	}

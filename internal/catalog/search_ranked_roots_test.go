@@ -24,8 +24,12 @@ func TestRankedRootsApplyEligibilityBeforeCut(t *testing.T) {
 		keys[i] = title.Key
 		scores[title.Key] = title.SearchScore
 	}
-	got, err := c.readRankedRoots(ctx, keys, scores, 1)
+	got, err := c.readRankedRoots(ctx, "", keys, scores, nil, 1)
 	if err != nil || len(got) != 1 || got[0].Key != titles[2].Key || got[0].SearchScore != titles[2].SearchScore {
 		t.Fatalf("wanted the most popular eligible result, got %v, error %v", got, err)
+	}
+	got, err = c.readRankedRoots(core.WithExplicitSearch(ctx), "exact", keys, scores, map[core.RatingKey]string{keys[0]: "exact", keys[1]: "exact"}, 1)
+	if err != nil || len(got) != 1 || got[0].Key != titles[1].Key {
+		t.Fatalf("wanted the exact eligible result, got %v, error %v", got, err)
 	}
 }

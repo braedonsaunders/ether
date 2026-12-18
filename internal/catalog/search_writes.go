@@ -262,7 +262,7 @@ func (c *Catalog) searchKeyRanks(q searchQuery, wantMovie, wantShow bool, n int,
 	scores := make(map[core.RatingKey]float64, len(hits))
 	exact := make(map[core.RatingKey]string)
 	keys := make([]core.RatingKey, 0, len(hits))
-	namePromotions := false
+	requiresTitleRows := false
 	for _, h := range hits {
 		k := core.RatingKey(h.ix.keys[h.title])
 		scores[k] = h.score
@@ -270,13 +270,14 @@ func (c *Catalog) searchKeyRanks(q searchQuery, wantMovie, wantShow bool, n int,
 		if h.exactName != "" {
 			exact[k] = h.exactName
 		}
-		if names != nil && !namePromotions {
-			// The index contains the row's display, original and English
-			// names as well as alternates. A match in any of them may need
-			// the final title-name promotion on the full candidate window.
+		if names != nil && !requiresTitleRows &&
+			names(core.Title{SearchExactName: h.exactName}) != ExactTitleName {
+			// The page query can promote an exact name the index reports.
+			// Other name promotions still need the title facts used by the
+			// ordinary ranking path.
 			for i := h.ix.nameAt[h.title]; i < h.ix.nameAt[h.title+1]; i++ {
 				if names(core.Title{Title: h.ix.name(i), Year: int(h.ix.years[h.title])}) != UnmatchedTitleName {
-					namePromotions = true
+					requiresTitleRows = true
 					break
 				}
 			}
@@ -291,5 +292,5 @@ func (c *Catalog) searchKeyRanks(q searchQuery, wantMovie, wantShow bool, n int,
 			}, limit)
 		}
 	}
-	return keys, scores, exact, namePromotions
+	return keys, scores, exact, requiresTitleRows
 }
