@@ -23,11 +23,26 @@ func (c *Catalog) searchRootAdmission(ctx context.Context, filters []core.Filter
 	var args []any
 	for _, requested := range filters {
 		f := c.viewerPaging(ctx, requested)
+		// Search credit-name conditions compare the credit as displayed.
+		// Browse name lookup uses a person-wide alias index, which can also
+		// admit a differently named credit for that same person.
+		credits := f.Credits
+		if len(credits) > 0 {
+			f.Credits = nil
+			f.Person = 0
+		}
 		where, values, err := c.browseWhereForCandidates(f, true, browseAllTiers, cfg, now, false, true)
 		if err != nil {
 			return "", nil, err
 		}
 		conds := []string{where}
+		for _, credit := range credits {
+			predicate, bind := c.searchCreditFilter(credit)
+			if predicate != "" {
+				conds = append(conds, predicate)
+				values = append(values, bind...)
+			}
+		}
 		if policy := c.libraryViewerPolicy(f, f.CatalogViewerID, true); !policy.Passive() {
 			shown, policyArgs := c.policySQLShown(f, policy)
 			conds = append(conds, shown)

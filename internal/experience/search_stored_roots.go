@@ -14,7 +14,7 @@ func (s *Service) searchStoredRoots(ctx context.Context, v *core.User, query str
 	order := core.SearchPageOrder{Sort: q.Sort, Desc: q.Desc}
 	if s.d.StoredRootSearchPage == nil || s.d.PageExclusions == nil || s.d.Search.Natural != nil ||
 		unified || len(types) == 0 || !order.Indexed() || q.SeriesTitleSort || q.EpisodeTitleTieBreak || q.Level != "" || q.Role != "" || q.Season != nil ||
-		q.FilterByProviderIDs || q.Filter.Group != nil || q.StartAt != 0 || q.AdjacentTo != 0 ||
+		q.FilterByProviderIDs || q.StartAt != 0 || q.AdjacentTo != 0 ||
 		!storedSearchFilterSupported(q.Filter) {
 		return frontend.SearchPage{}, false, false, nil
 	}
@@ -173,6 +173,9 @@ func storedSearchFilterSupported(f core.Filter) bool {
 		ContentRatings: f.ContentRatings, ExcludeContentRatings: f.ExcludeContentRatings,
 		MinContentRating: f.MinContentRating, MaxContentRating: f.MaxContentRating,
 		ReleasedFilters: f.ReleasedFilters, ExcludeKeys: f.ExcludeKeys,
+		Collection: f.Collection, Collections: f.Collections, ExcludeCollections: f.ExcludeCollections,
+		Person: f.Person, Credits: f.Credits, Query: f.Query, TitleFilters: f.TitleFilters,
+		Group: f.Group,
 	}
 	return reflect.DeepEqual(f, sql)
 }
