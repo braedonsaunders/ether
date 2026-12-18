@@ -136,15 +136,20 @@ func postingExists(gram string, key string) string {
 	return "EXISTS (SELECT 1 FROM catalog_search_postings x WHERE x.key=" + key + " AND x.gram=" + gram + ")"
 }
 
-func storedTermMatch(term storedSearchTerm, key string) (string, []any) {
-	gram := term.grams[0]
-	if strings.HasPrefix(gram, "g:") {
-		// The infix gram supplies the rarest index range. Complete
-		// document coverage proves the original contiguous literal.
-		gram = "s:" + term.literal
-	}
+func (c *Catalog) storedTermMatch(term storedSearchTerm, key string) (string, []any) {
 	literal := postingExists("?", key)
-	args := []any{gram}
+	args := []any{term.grams[0]}
+	if strings.HasPrefix(term.grams[0], "g:") {
+		infix := "instr"
+		if store.DialectOf(c.db) == store.Postgres {
+			infix = "strpos"
+		}
+		// Drive the candidates from the rarest trigram, and verify the
+		// contiguous literal on the candidate's stored folded names.
+		literal = "EXISTS (SELECT 1 FROM catalog_search_lexemes n WHERE n.key=" + key +
+			" AND n.field<4 AND " + infix + "(replace(n.words,' ',''),?)>0)"
+		args = []any{term.literal}
+	}
 	if len(term.words) == 0 {
 		return literal, args
 	}
@@ -208,7 +213,7 @@ func (c *Catalog) storedTermArms(ctx context.Context, query searchQuery, kinds s
 	var remainingArgs []any
 	for i, term := range terms {
 		if i != rarest {
-			predicate, bind := storedTermMatch(term, "p.key")
+			predicate, bind := c.storedTermMatch(term, "p.key")
 			remaining = append(remaining, predicate)
 			remainingArgs = append(remainingArgs, bind...)
 		}
@@ -248,7 +253,7 @@ func (c *Catalog) storedTermArms(ctx context.Context, query searchQuery, kinds s
 		} else {
 			literal := driver
 			literal.words = nil
-			match, args := storedTermMatch(literal, "p.key")
+			match, args := c.storedTermMatch(literal, "p.key")
 			result = append(result, arm("w:"+driver.literal, postingWordStart, "", nil))
 			result = append(result, arm(driver.driver, postingInfix, match, args))
 		}
@@ -341,9 +346,9 @@ func (c *Catalog) storedPostingArms(ctx context.Context, query searchQuery, type
 	return arms, nil
 }
 
-// Coverage was deduplicated at write time. Replace the exact, article,
-// title prefix, word prefix and literal infix count arms with that single
-// range. Scoped short CJK, spelling and franchise contributions remain.
+// Merge exact, article, title-prefix and word-prefix hits into their one
+// stored range. The infix and other sources contribute only where that
+// coverage does not already hold the title.
 func consolidateSingleTermPostings(query searchQuery, arms []storedPostingArm) []storedPostingArm {
 	if len(query.words) != 1 || len(arms) == 0 {
 		return arms
@@ -351,7 +356,12 @@ func consolidateSingleTermPostings(query searchQuery, arms []storedPostingArm) [
 	kinds := arms[0].kinds
 	extra := make([]storedPostingArm, 0, len(arms))
 	for _, arm := range arms {
-		if arm.franchise || strings.HasPrefix(arm.gram, "u:") || strings.HasPrefix(arm.gram, "v:") {
+		switch {
+		case strings.HasPrefix(arm.gram, "g:"):
+			arm.where += " AND NOT " + postingExists("?", "p.key")
+			arm.args = append(slices.Clone(arm.args), "s:"+query.join)
+			extra = append(extra, arm)
+		case arm.franchise, strings.HasPrefix(arm.gram, "u:"), strings.HasPrefix(arm.gram, "v:"):
 			extra = append(extra, arm)
 		}
 	}

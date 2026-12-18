@@ -76,13 +76,17 @@ const (
 
 // Postings store the strongest lexical evidence for each document. The
 // namespaces distinguish short prefixes, complete names, and interior grams.
-func makeStoredPostings(words string) []storedPosting {
+func makeStoredPostings(words string, franchise bool) []storedPosting {
 	terms := strings.Fields(words)
 	if len(terms) == 0 {
 		return nil
 	}
 	out := make([]storedPosting, 0, len(words)*3)
 	add := func(namespace, text string, tier int) {
+		if franchise {
+			out = append(out, storedPosting{"f:" + namespace + text, tier})
+			return
+		}
 		out = append(out, storedPosting{namespace + text, tier})
 		if tier <= postingWordStart {
 			out = append(out, storedPosting{"s:" + text, tier})
@@ -99,8 +103,13 @@ func makeStoredPostings(words string) []storedPosting {
 	prefixes("h:", joined, postingNameStart)
 	if len(terms) > 1 && isSearchArticle(terms[0]) {
 		short := strings.Join(terms[1:], "")
-		add("a:", short, postingNear)
+		if !franchise {
+			add("a:", short, postingNear)
+		}
 		prefixes("h:", short, postingNameStart)
+	}
+	if franchise {
+		return out
 	}
 	for _, word := range terms {
 		prefixes("w:", word, postingWordStart)
@@ -119,9 +128,6 @@ func makeStoredPostings(words string) []storedPosting {
 	runes := []rune(joined)
 	for i := 0; i+3 <= len(runes); i++ {
 		add("g:", string(runes[i:i+3]), postingInfix)
-		for end := i + storedInfixRunes; end <= len(runes); end++ {
-			add("s:", string(runes[i:end]), postingInfix)
-		}
 	}
 	return out
 }
@@ -157,10 +163,11 @@ func spellingSignatures(word string, edits int) []string {
 }
 
 func init() {
-	sqlite.MustRegisterDeterministicScalarFunction("ether_lexeme_terms", 1,
+	sqlite.MustRegisterDeterministicScalarFunction("ether_lexeme_terms", 2,
 		func(_ *sqlite.FunctionContext, args []driver.Value) (driver.Value, error) {
 			words, _ := args[0].(string)
-			terms := makeStoredPostings(words)
+			franchise, _ := args[1].(int64)
+			terms := makeStoredPostings(words, franchise != 0)
 			if terms == nil {
 				return "[]", nil
 			}
@@ -192,7 +199,7 @@ func init() {
 // Replace one title's postings after its lexemes have been kept in sync.
 // A franchise has its own namespace and is joined to its members on reads.
 func rebuildStoredPostings(keys string, franchise, postgres bool) string {
-	from := `CROSS JOIN json_each(ether_lexeme_terms(n.words)) AS term`
+	from := "CROSS JOIN json_each(ether_lexeme_terms(n.words," + fmt.Sprint(flagInt(franchise)) + ")) AS term"
 	gram, tier := `term.value->>'Gram'`, `CAST(term.value->>'Tier' AS INTEGER)`
 	fields := "n.field<4"
 	join := " JOIN catalog_titles t ON t.key=n.key"
@@ -201,7 +208,7 @@ func rebuildStoredPostings(keys string, franchise, postgres bool) string {
 	group := ",t.type,t.year,t.popularity,t.vote_count"
 	kind, year, collation := "t.type", "t.year", ""
 	if postgres {
-		from = "CROSS JOIN LATERAL ether_lexeme_terms(n.words) AS term"
+		from = "CROSS JOIN LATERAL ether_lexeme_terms(n.words," + fmt.Sprint(franchise) + ") AS term"
 		gram, tier = "(term.gram COLLATE \"C\")", "term.tier"
 		collation = postgresLexemeCollation
 		impact = "ether_search_impact(t.popularity,t.vote_count)"
@@ -210,7 +217,6 @@ func rebuildStoredPostings(keys string, franchise, postgres bool) string {
 		scope = "substr(gram,1,2)='f:'"
 		fields = "n.field=5"
 		join, impact, popularity, group, kind, year = "", "0.0", "0.0", "", "''", "0"
-		gram = "(('f:'||" + gram + ")" + collation + ")"
 	}
 	wordSource := "SELECT key,words FROM catalog_search_lexemes n WHERE n.key" + keys + " AND " + fields
 	if !franchise {
@@ -219,7 +225,7 @@ func rebuildStoredPostings(keys string, franchise, postgres bool) string {
 			"FROM catalog_search_lexemes n WHERE n.key" + keys + " AND " + fields +
 			") named WHERE pick=1) distinct_names WHERE ordinal<=" + fmt.Sprint(searchMaxNames)
 	} else {
-		wordSource = "SELECT key,CASE WHEN substr(words,length(words)-10)` + collation + `=' collection' THEN substr(words,1,length(words)-11) ELSE words END AS words " +
+		wordSource = "SELECT key,CASE WHEN substr(words,length(words)-10)" + collation + "=' collection' THEN substr(words,1,length(words)-11) ELSE words END AS words " +
 			"FROM catalog_search_lexemes n WHERE n.key" + keys + " AND " + fields
 	}
 	projected := "SELECT " + gram + " AS gram,n.key AS key,MIN(" + tier + ") AS tier," + kind + " AS kind," + year + " AS year," +
@@ -288,7 +294,7 @@ BEGIN
  CREATE DOMAIN ether_search_gram AS TEXT COLLATE "C";
 EXCEPTION WHEN duplicate_object THEN NULL;
 END $$;
-CREATE OR REPLACE FUNCTION ether_lexeme_terms(words TEXT) RETURNS TABLE(gram ether_search_gram,tier INTEGER)
+CREATE OR REPLACE FUNCTION ether_lexeme_terms(words TEXT,franchise BOOLEAN) RETURNS TABLE(gram ether_search_gram,tier INTEGER)
 LANGUAGE SQL IMMUTABLE STRICT PARALLEL SAFE AS $$
  WITH parts AS (
   SELECT string_to_array(words COLLATE "C",' ') AS terms,replace(words COLLATE "C",' ','') AS joined
@@ -297,26 +303,25 @@ LANGUAGE SQL IMMUTABLE STRICT PARALLEL SAFE AS $$
    THEN array_to_string(terms[2:],'') COLLATE "C" ELSE '' COLLATE "C" END AS short,terms
   FROM parts WHERE joined COLLATE "C"<>''
  ), postings(gram,tier) AS (
- SELECT ('n:'||joined) COLLATE "C",0 FROM names
- UNION ALL SELECT ('a:'||short) COLLATE "C",1 FROM names WHERE short COLLATE "C"<>''
- UNION ALL SELECT ('h:'||left(s.name,len.n)) COLLATE "C",2 FROM names
+ SELECT ((CASE WHEN franchise THEN 'f:n:' ELSE 'n:' END)||joined) COLLATE "C",0 FROM names
+ UNION ALL SELECT ('a:'||short) COLLATE "C",1 FROM names WHERE NOT franchise AND short COLLATE "C"<>''
+ UNION ALL SELECT ((CASE WHEN franchise THEN 'f:h:' ELSE 'h:' END)||left(s.name,len.n)) COLLATE "C",2 FROM names
   CROSS JOIN LATERAL (VALUES (joined),(short)) s(name)
   CROSS JOIN LATERAL generate_series(1,length(s.name)) len(n)
  UNION ALL SELECT ('w:'||left(w.word,len.n)) COLLATE "C",3 FROM names
   CROSS JOIN LATERAL unnest(terms) w(word) CROSS JOIN LATERAL generate_series(1,length(w.word)) len(n)
+  WHERE NOT franchise
  UNION ALL SELECT ('g:'||substr(joined,pos.n,3)) COLLATE "C",4 FROM names
-  CROSS JOIN LATERAL generate_series(1,length(joined)-2) pos(n)
+  CROSS JOIN LATERAL generate_series(1,length(joined)-2) pos(n) WHERE NOT franchise
  UNION ALL SELECT ('u:'||substr(w.word,pos.n,len.n)) COLLATE "C",4 FROM names
   CROSS JOIN LATERAL unnest(terms) w(word) CROSS JOIN LATERAL generate_series(1,length(w.word)) pos(n)
   CROSS JOIN LATERAL generate_series(1,least(2,length(w.word)-pos.n+1)) len(n)
-  WHERE substr(w.word,pos.n,len.n) COLLATE "C" ~ '[` + shortScripts + `]'
+  WHERE NOT franchise AND substr(w.word,pos.n,len.n) COLLATE "C" ~ '[` + shortScripts + `]'
  UNION ALL SELECT ('v:'||w.word) COLLATE "C",5 FROM names CROSS JOIN LATERAL unnest(terms || ARRAY[joined]) w(word)
+  WHERE NOT franchise
  ), coverage(gram,tier) AS (
   SELECT ('s:'||substr(postings.gram,3)) COLLATE "C",postings.tier FROM postings
-  WHERE postings.tier<=3
-  UNION ALL SELECT ('s:'||substr(joined,pos.n,width.n)) COLLATE "C",4 FROM names
-   CROSS JOIN LATERAL generate_series(1,length(joined)-3) pos(n)
-   CROSS JOIN LATERAL generate_series(4,length(joined)-pos.n+1) width(n)
+  WHERE NOT franchise AND postings.tier<=3
  )
  SELECT CAST(postings.gram AS ether_search_gram) COLLATE "C",postings.tier FROM postings
  UNION ALL SELECT CAST(coverage.gram AS ether_search_gram) COLLATE "C",coverage.tier FROM coverage
