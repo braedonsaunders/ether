@@ -18,6 +18,9 @@ import (
 // searchRootAdmission compiles the ordinary catalogue predicates against a
 // key-driven relation of search hits. A root can match any granted library.
 func (c *Catalog) searchRootAdmission(ctx context.Context, filters []core.Filter) (string, []any, error) {
+	if len(filters) == 0 {
+		return "1=0", nil, nil
+	}
 	cfg, now := c.config(), c.now().Unix()
 	var alternatives []string
 	var args []any
@@ -118,9 +121,9 @@ func (c *Catalog) searchRootKeySourceSQL() string {
 
 // readSearchRootPage applies admission to ranked keys before reading any
 // display metadata. Native and credited rows share one key and one rank.
-func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []core.TitleSearchKey, live []core.Title, filters []core.Filter, order core.SearchPageOrder, offset, limit int) (core.CanonicalSearchPage, error) {
+func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []core.TitleSearchKey, live []core.Title, filters []core.Filter, pluginRanks []core.StoredPluginSearchRank, order core.SearchPageOrder, offset, limit int) (core.CanonicalSearchPage, error) {
 	var page core.CanonicalSearchPage
-	if len(filters) == 0 {
+	if len(filters) == 0 && len(pluginRanks) == 0 && len(live) == 0 {
 		return page, nil
 	}
 	where, policyArgs, err := c.searchRootAdmission(ctx, filters)
@@ -139,7 +142,7 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 	if err != nil {
 		return page, err
 	}
-	if len(keys) == 0 && credits == "" && len(live) == 0 {
+	if len(keys) == 0 && credits == "" && len(live) == 0 && len(pluginRanks) == 0 {
 		return page, nil
 	}
 	prefix := "WITH native AS (" + c.searchRootKeySourceSQL() + ")"
@@ -151,13 +154,27 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 	prefix += ", hits AS (" + union + "), ranks AS (SELECT key,MAX(name_rank) AS name_rank," +
 		"MAX(CASE WHEN credited=0 THEN score END) AS native_score,MAX(CASE WHEN credited=1 THEN score END) AS credit_score FROM hits GROUP BY key) "
 	args := append([]any{string(raw)}, creditArgs...)
-	match := " FROM ranks r JOIN catalog_titles t ON t.key=r.key WHERE " + where
+	nativeMatch := " FROM ranks r JOIN catalog_titles t ON t.key=r.key WHERE " + where
+	sortNumber, sortTitle := searchOrderProjection(order)
+	admitted := func(affinity string) string {
+		union := "SELECT t.key,r.name_rank,r.native_score,r.credit_score,t.popularity," + sortNumber +
+			" AS sort_num," + sortTitle + " AS sort_title," + affinity + " AS affinity" + nativeMatch
+		for _, source := range pluginRanks {
+			union += " UNION ALL SELECT p.key,p.name_rank,p.score,NULL,p.popularity,0.0,'',0 FROM (" + source.SQL + ") p"
+		}
+		return prefix + ", admitted AS MATERIALIZED (" + union + ") "
+	}
+	match := " FROM admitted r"
 	db := c.metadataReader(ctx)
 	liveRanks, err := c.rankLiveSearchRoots(ctx, query, live)
 	if err != nil {
 		return page, err
 	}
-	countArgs := append(slices.Clone(args), int(core.ExactTitleName))
+	countArgs := append(slices.Clone(args), policyArgs...)
+	for _, source := range pluginRanks {
+		countArgs = append(countArgs, source.Args...)
+	}
+	countArgs = append(countArgs, int(core.ExactTitleName))
 	countSQL := "SELECT COUNT(*),COUNT(CASE WHEN r.name_rank=? THEN 1 END)"
 	var matchedLive []byte
 	dest := []any{&page.Total, &page.ExactTitlePrefix}
@@ -166,10 +183,10 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 		for i, row := range liveRanks {
 			keys[i] = row.key
 		}
-		in, bound := c.keyMembership("t.key", false, keys)
-		aggregate := "json_group_array(json_array(t.key,r.name_rank))"
+		in, bound := c.keyMembership("r.key", false, keys)
+		aggregate := "json_group_array(json_array(r.key,r.name_rank))"
 		if store.DialectOf(c.db) == store.Postgres {
-			aggregate = "CAST(json_agg(json_build_array(t.key,r.name_rank)) FILTER (WHERE " + in + ") AS TEXT)"
+			aggregate = "CAST(json_agg(json_build_array(r.key,r.name_rank)) FILTER (WHERE " + in + ") AS TEXT)"
 		} else {
 			aggregate += " FILTER (WHERE " + in + ")"
 		}
@@ -177,8 +194,7 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 		countArgs = append(countArgs, bound...)
 		dest = append(dest, &matchedLive)
 	}
-	countArgs = append(countArgs, policyArgs...)
-	if err := db.QueryRowContext(ctx, prefix+countSQL+match, countArgs...).Scan(dest...); err != nil {
+	if err := db.QueryRowContext(ctx, admitted("0")+countSQL+match, countArgs...).Scan(dest...); err != nil {
 		return page, err
 	}
 	if len(matchedLive) > 0 {
@@ -213,13 +229,9 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 		viewer = core.CatalogViewerID(ctx)
 	}
 	affinitySQL, affinityArgs := searchPageAffinitySQL(viewer)
-	sortNumber, sortTitle := searchOrderProjection(order)
-	ranking := `SELECT t.key,r.name_rank,r.native_score,r.credit_score,t.popularity,` + sortNumber +
-		` AS sort_num,` + sortTitle + ` AS sort_title,` + affinitySQL + ` AS affinity` + match
 	score := `CASE WHEN native_score IS NULL THEN credited WHEN credit_score IS NULL THEN native
 		WHEN native>credited THEN native ELSE credited END`
-	pageSQL := prefix + `, admitted AS MATERIALIZED (` + ranking + `),
-		scored AS (
+	pageSQL := admitted(affinitySQL) + `, scored AS (
 			SELECT key,name_rank,popularity,native_score,credit_score,sort_num,sort_title,
 			native_score+CASE affinity WHEN 2 THEN 0.06 WHEN 1 THEN 0.04 ELSE 0 END AS native,
 			credit_score+CASE affinity WHEN 2 THEN 0.0006 WHEN 1 THEN 0.0003 ELSE 0 END AS credited
@@ -229,6 +241,9 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 		ORDER BY name_rank DESC,` + searchPageOrderSQL(order, store.DialectOf(c.db)) + ` LIMIT ? OFFSET ?`
 	args = append(args, affinityArgs...)
 	args = append(args, policyArgs...)
+	for _, source := range pluginRanks {
+		args = append(args, source.Args...)
+	}
 	rows, err := store.QueryRead(ctx, db, pageSQL, append(args, sqlLimit, sqlOffset)...)
 	if err != nil {
 		return page, err
@@ -269,7 +284,7 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 
 	selected := make([]core.RatingKey, 0, len(ranked))
 	for _, row := range ranked {
-		if row.live == nil {
+		if row.live == nil && !row.key.IsPluginKey() {
 			selected = append(selected, row.key)
 		}
 	}
@@ -281,6 +296,8 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 		title, ok := byKey[row.key]
 		if row.live != nil {
 			title, ok = *row.live, true
+		} else if row.key.IsPluginKey() {
+			title, ok = core.Title{Key: row.key}, true
 		}
 		if ok {
 			title.SearchScore = row.score
@@ -339,7 +356,7 @@ func (c *Catalog) rankLiveSearchRoots(ctx context.Context, query string, live []
 // answered by the stored title lexicon. The caller keeps the general search
 // entry point for sources and query modes not represented by these keys.
 func (c *Catalog) StoredRootSearchPage(ctx context.Context, query string, types []core.MediaType, filters []core.Filter, order core.SearchPageOrder, offset, limit, liveLimit int,
-	authorizeLive func(context.Context, []core.Title) ([]core.Title, error)) (core.CanonicalSearchPage, bool, error) {
+	pluginRanks []core.StoredPluginSearchRank, pluginLive []core.Title, authorizeLive func(context.Context, []core.Title) ([]core.Title, error)) (core.CanonicalSearchPage, bool, error) {
 	if len(c.sourceSearches(slices.Contains(types, core.TypeMovie), slices.Contains(types, core.TypeShow))) > 0 {
 		return core.CanonicalSearchPage{}, false, nil
 	}
@@ -383,7 +400,8 @@ func (c *Catalog) StoredRootSearchPage(ctx context.Context, query string, types 
 			return core.CanonicalSearchPage{}, true, err
 		}
 	}
-	page, err := c.readSearchRootPage(ctx, query, keys, live, filters, order, offset, limit)
+	live = append(live, pluginLive...)
+	page, err := c.readSearchRootPage(ctx, query, keys, live, filters, pluginRanks, order, offset, limit)
 	return page, true, err
 }
 

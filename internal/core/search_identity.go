@@ -33,3 +33,11 @@ func (o SearchPageOrder) Indexed() bool {
 		return false
 	}
 }
+
+// StoredPluginSearchRank is a trusted SQL source built by the plugin store.
+// Each row has key, name_rank, score and popularity columns. The source has
+// already applied the viewer and library's eligibility predicates.
+type StoredPluginSearchRank struct {
+	SQL  string
+	Args []any
+}

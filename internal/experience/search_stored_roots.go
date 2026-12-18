@@ -8,6 +8,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/libraryfilter"
 )
 
 func (s *Service) searchStoredRoots(ctx context.Context, v *core.User, query string, types []core.MediaType, scope core.Library, q frontend.ItemQuery, unified bool) (frontend.SearchPage, bool, bool, error) {
@@ -39,6 +40,8 @@ func (s *Service) searchStoredRoots(ctx context.Context, v *core.User, query str
 		}
 	}
 	var filters []core.Filter
+	var pluginRanks []core.StoredPluginSearchRank
+	var pluginLive []core.Title
 	exclusions := make(map[core.MediaType]LibraryPageExclusions, len(types))
 	for _, lib := range libs {
 		if !v.AllowsLibrary(lib.ID) {
@@ -59,11 +62,39 @@ func (s *Service) searchStoredRoots(ctx context.Context, v *core.User, query str
 				return frontend.SearchPage{}, false, false, nil
 			}
 			matches, err := check.SearchHasMatchingLevels(ctx, lib, q)
-			if err != nil || matches {
-				// Preserve the adapter's own error and projection behavior
-				// whenever this plugin can contribute candidate rows.
+			if err != nil {
 				return frontend.SearchPage{}, false, false, nil
 			}
+			if !matches {
+				continue
+			}
+			source, ok := s.d.PluginLibraries.(interface {
+				StoredPluginSearchRanks(context.Context, core.Library, string, frontend.ItemQuery, libraryfilter.PluginTitlePolicy) (core.StoredPluginSearchRank, []core.Title, bool, error)
+			})
+			if !ok || !reflect.DeepEqual(q.Filter, core.Filter{}) {
+				return frontend.SearchPage{}, false, false, nil
+			}
+			if q.Favorite != nil && *q.Favorite {
+				continue
+			}
+			policyQuery := q
+			policyQuery.Types = types
+			policy, ok := s.rootPluginTitlePolicy(ctx, v, policyQuery, exclusions)
+			if !ok {
+				return frontend.SearchPage{}, false, false, nil
+			}
+			rank, live, supported, err := source.StoredPluginSearchRanks(core.WithCatalogViewer(ctx, v), lib, query, q, policy)
+			if err != nil || !supported {
+				return frontend.SearchPage{}, false, false, err
+			}
+			if rank.SQL != "" {
+				pluginRanks = append(pluginRanks, rank)
+			}
+			live, err = s.filterPluginTitles(ctx, v, live, q)
+			if err != nil {
+				return frontend.SearchPage{}, false, false, err
+			}
+			pluginLive = append(pluginLive, live...)
 			continue
 		}
 		// The owned catalogue also has a substring fallback for unspaced
@@ -112,7 +143,7 @@ func (s *Service) searchStoredRoots(ctx context.Context, v *core.User, query str
 			}
 		}
 	}
-	if len(filters) == 0 {
+	if len(filters) == 0 && len(pluginRanks) == 0 && len(pluginLive) == 0 {
 		return frontend.SearchPage{}, false, false, nil
 	}
 
@@ -135,16 +166,43 @@ func (s *Service) searchStoredRoots(ctx context.Context, v *core.User, query str
 		}
 		return s.filterTitleCandidates(ctx, v, allowed, q)
 	}
-	page, ok, err := s.d.StoredRootSearchPage(ctx, query, types, filters, order, max(0, q.Offset), limit, q.Limit, authorizeLive)
+	page, ok, err := s.d.StoredRootSearchPage(ctx, query, types, filters, order, max(0, q.Offset), limit, q.Limit, pluginRanks, pluginLive, authorizeLive)
 	if err != nil || !ok || page.Total == 0 {
 		return frontend.SearchPage{}, false, false, err
 	}
 	if limit > 0 && len(page.Items) != min(limit, max(0, page.Total-q.Offset)) {
 		return frontend.SearchPage{}, false, false, nil
 	}
-	if len(page.Items) > 0 {
-		allowed, err := s.visibleCandidates(ctx, v, page.Items)
-		if err != nil || len(allowed) != len(page.Items) {
+	var native []core.Title
+	var pluginKeys []core.RatingKey
+	for _, row := range page.Items {
+		if row.Key.IsPluginKey() {
+			if row.Title == "" {
+				pluginKeys = append(pluginKeys, row.Key)
+			}
+			continue
+		}
+		native = append(native, row)
+	}
+	if len(pluginKeys) > 0 {
+		views, err := s.d.PluginLibraries.ItemsMany(core.WithNoContainerExpand(ctx), pluginKeys)
+		if err != nil || len(views) != len(pluginKeys) {
+			return frontend.SearchPage{}, false, false, err
+		}
+		allowed := s.allowedPluginViews(ctx, v, views, nil)
+		if len(allowed) != len(pluginKeys) {
+			return frontend.SearchPage{}, false, false, nil
+		}
+		for i, row := range page.Items {
+			if view, ok := views[row.Key]; ok && row.Title == "" {
+				view.Title.SearchScore = row.SearchScore
+				page.Items[i] = view.Title
+			}
+		}
+	}
+	if len(native) > 0 {
+		allowed, err := s.visibleCandidates(ctx, v, native)
+		if err != nil || len(allowed) != len(native) {
 			return frontend.SearchPage{}, false, false, err
 		}
 	}

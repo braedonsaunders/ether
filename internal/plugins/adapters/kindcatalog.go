@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -3725,47 +3724,8 @@ func searchLevelsForQuery(decl plugins.MediaKindMeta, present core.Presentations
 
 func searchWords(s string) []string { return core.FoldSearchWords(s) }
 
-func normalizeArticleSort(s string) string {
-	return core.TitleSortKey(s)
-}
-
 func scorePluginSearchHit(t core.Title, raw core.KindItem, query string) float64 {
-	qNorm := core.FoldSearchText(query)
-	qSort := normalizeArticleSort(query)
-	tNorm := core.FoldSearchText(t.Title)
-	tSort := core.EffectiveSortTitle(t.Title, t.SortTitle)
-
-	var base float64
-	exact := false
-	switch {
-	case qNorm != "" && (tNorm == qNorm || (qSort != "" && tSort == qSort)):
-		base = 1.0
-		exact = true
-	case qNorm != "" && (strings.HasPrefix(tNorm, qNorm) || (qSort != "" && strings.HasPrefix(tSort, qSort))):
-		base = 0.90
-	default:
-		qTokens := searchWords(query)
-		tWords := searchWords(t.Title)
-		switch {
-		case len(qTokens) > 1 &&
-			strings.Contains(" "+strings.Join(tWords, " ")+" ", " "+strings.Join(qTokens, " ")+" "):
-			base = 0.89
-		case len(qTokens) > 0 && pluginTitleHasTerms(tWords, qTokens):
-			base = 0.85
-		case len(qTokens) > 1:
-			// FTS can satisfy other terms through indexed fields or credits.
-			// A title hit carries more weight than those partial matches.
-			base = 0.35
-		default:
-			base = 0.60
-		}
-	}
-
-	// Popularity prior aligned with catalog search_titles.go (0..0.08),
-	// separating iconic works from obscure covers/matches of the same title.
-	if t.Popularity > 0 {
-		base += 0.08 * min(1.0, math.Log10(1+t.Popularity)/6.0)
-	}
+	base, exact := pluginitems.TitleSearchScore(t.Title, t.SortTitle, query, t.Popularity)
 	// On exact title matches in music libraries, prefer studio albums and
 	// tracks over tribute artists, cover singles, or remixes.
 	if exact && t.MediaClass == core.MediaClassMusic {
@@ -3782,15 +3742,6 @@ func scorePluginSearchHit(t core.Title, raw core.KindItem, query string) float64
 		}
 	}
 	return base
-}
-
-func pluginTitleHasTerms(title, query []string) bool {
-	for _, term := range query {
-		if !slices.ContainsFunc(title, func(word string) bool { return strings.HasPrefix(word, term) }) {
-			return false
-		}
-	}
-	return true
 }
 
 func mapBrowseSort(sortBy core.SortOrder, desc bool) string {
