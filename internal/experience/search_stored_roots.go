@@ -14,6 +14,7 @@ import (
 )
 
 func (s *Service) searchStoredRoots(ctx context.Context, v *core.User, query string, types []core.MediaType, scope core.Library, q frontend.ItemQuery, unified bool) (frontend.SearchPage, bool, bool, error) {
+	ctx, pending := core.WithSearchPending(ctx)
 	order := core.SearchPageOrder{Sort: q.Sort, Desc: q.Desc}
 	switch order.Sort {
 	case core.SortPlayed, core.SortLastViewed, core.SortUpdated:
@@ -174,7 +175,7 @@ func (s *Service) searchStoredRoots(ctx context.Context, v *core.User, query str
 	}
 	if len(filters) == 0 && len(pluginRanks) == 0 && len(pluginLive) == 0 {
 		if pluginScope {
-			result := canonicalSearchWindowPage(core.CanonicalSearchPage{}, q, core.SearchPendingFrom(ctx).Pending())
+			result := canonicalSearchWindowPage(core.CanonicalSearchPage{}, q, pending.Pending())
 			result.TotalExact, result.Page.TotalExact = true, true
 			return result, false, true, nil
 		}
@@ -259,8 +260,7 @@ func (s *Service) searchStoredRoots(ctx context.Context, v *core.User, query str
 			return frontend.SearchPage{}, false, false, nil
 		}
 	}
-	pending := core.SearchPendingFrom(ctx).Pending()
-	result := canonicalSearchWindowPage(page, q, pending)
+	result := canonicalSearchWindowPage(page, q, pending.Pending())
 	result.TotalExact, result.Page.TotalExact = true, true
 	return result, confident, true, nil
 }
