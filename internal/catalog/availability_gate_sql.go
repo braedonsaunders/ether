@@ -11,13 +11,12 @@ import (
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
-// searchShowEvidence contains only positive proofs from the catalogue query's
-// own show predicate. Other projections can use those proofs under the same
-// published gate revision and cutoff.
+// searchShowEvidence carries proofs from title and credit reads to subsequent
+// projections under the same published gate revision and cutoff.
 func (c *Catalog) searchShowEvidence(ctx context.Context, f core.Filter, generation uint64) *sync.Map {
 	memo := core.SearchMemoFrom(ctx)
-	if memo == nil || !core.PublishedAvailability(ctx) || f.GateNow == 0 ||
-		f.ShowGateCutoff == 0 || (f.GatePolicy == "" && !f.GateShowAired) {
+	if memo == nil || !core.PublishedAvailability(ctx) || f.GatePolicy == "" ||
+		f.GateNow == 0 || f.ShowGateCutoff == 0 {
 		return nil
 	}
 	key := fmt.Sprintf("catalog:search-show-gate:%p:%d:%s:%d:%d:%d:%d:%d:%t",
@@ -361,16 +360,21 @@ func (c *Catalog) searchGateConds(ctx context.Context, alias string) (string, []
 
 func (c *Catalog) publishedShowPredicate(keys []core.RatingKey, f core.Filter) (string, []any) {
 	member, args := c.keyMembership("t.key", false, keys)
-	now := c.now().Unix()
-	gate, gateArgs := c.showGateSQL("t", f, now)
-	if f.GateShowAired {
-		gate, gateArgs = c.gateWithPlaybackPins("t", gate, f, now, gateArgs)
-	}
+	gate, gateArgs := c.publishedShowCondition("t", f)
 	if gate != "" {
 		member += " AND (" + gate + ")"
 		args = append(args, gateArgs...)
 	}
 	return member, args
+}
+
+func (c *Catalog) publishedShowCondition(alias string, f core.Filter) (string, []any) {
+	now := c.now().Unix()
+	gate, gateArgs := c.showGateSQL(alias, f, now)
+	if f.GateShowAired {
+		gate, gateArgs = c.gateWithPlaybackPins(alias, gate, f, now, gateArgs)
+	}
+	return gate, gateArgs
 }
 
 // PublishedDiscoveryEvidence checks show and release evidence for one batch.
@@ -379,8 +383,8 @@ func (c *Catalog) PublishedDiscoveryEvidence(ctx context.Context, shows, release
 	if proofs := c.searchShowEvidence(ctx, f, c.writeGen.Load()); proofs != nil && len(shows) > 0 {
 		var unresolved []core.RatingKey
 		for _, key := range shows {
-			if _, known := proofs.Load(key); known {
-				evidence[key] = core.PublishedDiscoveryEvidence{Admitted: true}
+			if admitted, known := proofs.Load(key); known {
+				evidence[key] = core.PublishedDiscoveryEvidence{Admitted: admitted.(bool)}
 			} else {
 				unresolved = append(unresolved, key)
 			}

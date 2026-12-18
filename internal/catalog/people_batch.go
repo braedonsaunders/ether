@@ -2,10 +2,12 @@ package catalog
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"maps"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/config"
@@ -69,8 +71,18 @@ func (c *Catalog) personCredits(ctx context.Context, persons []int64, types []co
 		return out, titles, nil
 	}
 	cols := ""
+	var gateArgs []any
+	var showProofs *sync.Map
 	if withTitles {
 		cols = qualifiedTitleCols("t") + ", "
+		if filter, ok := GateFilterFrom(ctx); ok && filter.Type == core.TypeShow {
+			if proofs := c.searchShowEvidence(ctx, filter, c.writeGen.Load()); proofs != nil {
+				if predicate, values := c.publishedShowCondition("t", filter); predicate != "" {
+					showProofs, gateArgs = proofs, values
+					cols += "CASE WHEN t.type='show' THEN (" + predicate + ") END, "
+				}
+			}
+		}
 	}
 	dialect := store.DialectOf(c.db)
 	batch := peopleBatch
@@ -103,6 +115,7 @@ func (c *Catalog) personCredits(ctx context.Context, persons []int64, types []co
 			parts = append(parts, `SELECT `+cols+`CAST(? AS BIGINT) AS person, k.key AS credit_key, k.popularity AS credit_popularity, cr.kind AS kind, cr.name AS name, cr.role AS role, cr.thumb AS thumb, cr.provider_id AS provider_id, COALESCE(pp.imdb,'') AS imdb, cr.ord AS ord
 		FROM (`+q+`) AS k CROSS JOIN catalog_credits cr LEFT JOIN catalog_people pp ON pp.person_tmdb=cr.person_tmdb`+join+`
 		WHERE cr.person_tmdb=? AND cr.key=k.key`+where)
+			args = append(args, gateArgs...)
 			args = append(append(append(args, p), a...), p)
 		}
 		if len(parts) == 0 {
@@ -122,12 +135,19 @@ func (c *Catalog) personCredits(ctx context.Context, persons []int64, types []co
 			var cr core.PersonCredit
 			dest := []any{&person, &key, &pop, &cr.Kind, &cr.Person.Name, &cr.Person.Role, &cr.Person.ThumbPath, &cr.Person.ID, &cr.Person.IMDB, &ord}
 			if withTitles {
+				var admitted sql.NullBool
+				if showProofs != nil {
+					dest = append([]any{&admitted}, dest...)
+				}
 				st, err := scanTitle(extraScan{rows, dest})
 				if err != nil {
 					rows.Close()
 					return nil, nil, err
 				}
 				titles[st.t.Key] = st.t
+				if admitted.Valid {
+					showProofs.Store(st.t.Key, admitted.Bool)
+				}
 				cr.Browsable = st.browsable
 			} else if err := rows.Scan(dest...); err != nil {
 				rows.Close()

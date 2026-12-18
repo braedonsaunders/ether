@@ -144,6 +144,17 @@ func (c *availabilityCatalog) PeopleTitles(ctx context.Context, viewer *core.Use
 	return c.stepAside.FilterAvailable(ctx, c.availability.FilterDiscovery(ctx, c.Catalog.FilterVisibility(ctx, ts))), nil
 }
 
+func (c *availabilityCatalog) PersonCreditTitles(ctx context.Context, persons []int64, types []core.MediaType, limit int, facts core.TitleFacts) (map[int64][]core.PersonCredit, map[core.RatingKey]core.Title, error) {
+	if core.PublishedAvailability(ctx) && core.SearchMemoFrom(ctx) != nil {
+		filter, err := c.availability.PagingFilter(ctx, core.Filter{Type: core.TypeShow})
+		if err != nil {
+			return nil, nil, err
+		}
+		ctx = catalog.WithGateFilter(ctx, filter)
+	}
+	return c.Catalog.PersonCreditTitles(ctx, persons, types, limit, facts)
+}
+
 // LeafPage applies the same viewer and availability filter used by the
 // section episode listing before reading a canonical item page.
 func (c *availabilityCatalog) LeafPage(ctx context.Context, parent core.Title, f core.Filter, offset, limit int) (core.Page, bool, error) {
