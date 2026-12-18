@@ -31,6 +31,11 @@ func lexemeInsertSQL(titles, alternatives, collation string) string {
 	return insertLexemeRows(titleLexemeRows(titles)+" UNION ALL "+alternateLexemeRows(alternatives)+" UNION ALL "+franchises, collation)
 }
 
+func postingSortFactsChanged() string {
+	return "OLD.year<>NEW.year OR " + searchPostingUndated("OLD") + "<>" + searchPostingUndated("NEW") +
+		" OR " + searchPostingBand("OLD") + "<>" + searchPostingBand("NEW")
+}
+
 func sqliteLexiconTriggers() string {
 	return `
 CREATE TRIGGER IF NOT EXISTS catalog_stored_lexicon_title_insert AFTER INSERT ON catalog_titles BEGIN
@@ -96,11 +101,10 @@ CREATE TRIGGER IF NOT EXISTS catalog_search_franchise_member_delete AFTER DELETE
 END;
 CREATE TRIGGER IF NOT EXISTS catalog_search_posting_title_impact
  AFTER UPDATE OF popularity,vote_count,year,released_ts,release_epoch,manual_type ON catalog_titles
- WHEN OLD.popularity IS NOT NEW.popularity OR OLD.vote_count IS NOT NEW.vote_count OR OLD.year IS NOT NEW.year
- OR OLD.released_ts IS NOT NEW.released_ts OR OLD.release_epoch IS NOT NEW.release_epoch OR OLD.manual_type IS NOT NEW.manual_type
+ WHEN ` + postingSortFactsChanged() + `
  BEGIN
- UPDATE catalog_search_postings SET impact=ether_search_impact(CAST(NEW.popularity AS DOUBLE PRECISION),NEW.vote_count),
- popularity=NEW.popularity,year=NEW.year,undated=` + searchPostingUndated("NEW") + ` WHERE key=NEW.key AND substr(gram,1,2)<>'f:';
+ UPDATE catalog_search_postings SET band=` + searchPostingBand("NEW") + `,
+ year=NEW.year,undated=` + searchPostingUndated("NEW") + ` WHERE key=NEW.key AND substr(gram,1,2)<>'f:';
 END;
 CREATE TRIGGER IF NOT EXISTS catalog_search_alias_insert AFTER INSERT ON catalog_identity_alias BEGIN
  DELETE FROM catalog_search_postings WHERE key=NEW.old_key AND substr(gram,1,2)<>'f:';
@@ -206,13 +210,12 @@ CREATE OR REPLACE TRIGGER catalog_stored_lexicon_franchise AFTER INSERT OR DELET
 
 CREATE OR REPLACE FUNCTION ether_refresh_search_impact() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
- UPDATE catalog_search_postings SET impact=ether_search_impact(NEW.popularity,NEW.vote_count),
- popularity=NEW.popularity,year=NEW.year,undated=` + searchPostingUndated("NEW") + ` WHERE key=NEW.key AND substr(gram,1,2)<>'f:';
+ UPDATE catalog_search_postings SET band=` + searchPostingBand("NEW") + `,
+ year=NEW.year,undated=` + searchPostingUndated("NEW") + ` WHERE key=NEW.key AND substr(gram,1,2)<>'f:';
  RETURN NULL;
 END $$;
 CREATE OR REPLACE TRIGGER catalog_search_posting_title_impact AFTER UPDATE OF popularity,vote_count,year,released_ts,release_epoch,manual_type ON catalog_titles
- FOR EACH ROW WHEN (OLD.popularity IS DISTINCT FROM NEW.popularity OR OLD.vote_count IS DISTINCT FROM NEW.vote_count OR OLD.year IS DISTINCT FROM NEW.year
-  OR OLD.released_ts IS DISTINCT FROM NEW.released_ts OR OLD.release_epoch IS DISTINCT FROM NEW.release_epoch OR OLD.manual_type COLLATE "C" IS DISTINCT FROM NEW.manual_type COLLATE "C")
+ FOR EACH ROW WHEN (` + postingSortFactsChanged() + `)
  EXECUTE FUNCTION ether_refresh_search_impact();
 
 CREATE OR REPLACE FUNCTION ether_sync_search_franchise_member() RETURNS trigger LANGUAGE plpgsql AS $$

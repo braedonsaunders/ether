@@ -18,8 +18,7 @@ CREATE TABLE IF NOT EXISTS catalog_search_postings (
  kind TEXT NOT NULL,
  year INTEGER NOT NULL,
  undated INTEGER NOT NULL,
- impact DOUBLE PRECISION NOT NULL,
- popularity DOUBLE PRECISION NOT NULL,
+ band INTEGER NOT NULL,
  PRIMARY KEY(gram,key)
 );
 CREATE TABLE IF NOT EXISTS catalog_search_frequency (
@@ -45,7 +44,7 @@ CREATE TABLE IF NOT EXISTS catalog_search_spellings (
 
 const storedSearchPostingImpact = `
 CREATE INDEX IF NOT EXISTS catalog_search_postings_impact
- ON catalog_search_postings(gram,tier,impact DESC,popularity DESC,key,kind,year);
+ ON catalog_search_postings(gram,tier,band DESC,key,kind,year);
 `
 
 const storedSearchPostingIndexes = `
@@ -62,6 +61,12 @@ CREATE INDEX IF NOT EXISTS catalog_search_root_release_scope
 `
 
 const storedInfixRunes = 4
+
+// The prior already scales logarithmically. Quantize it in 0.008 steps;
+// order within a band uses the current title facts.
+func searchPostingBand(alias string) string {
+	return "CAST(FLOOR(125.0*ether_search_impact(CAST(" + alias + ".popularity AS DOUBLE PRECISION)," + alias + ".vote_count)) AS INTEGER)"
+}
 
 type storedPosting struct {
 	Gram string
@@ -206,7 +211,7 @@ func rebuildStoredPostings(keys string, franchise, postgres bool) string {
 	gram, tier := `term.value->>'Gram'`, `CAST(term.value->>'Tier' AS INTEGER)`
 	fields := "n.field<4 AND " + searchWithoutAlias("n.key")
 	join := " JOIN catalog_titles t ON t.key=n.key"
-	impact, popularity := "ether_search_impact(CAST(t.popularity AS DOUBLE PRECISION),t.vote_count)", "t.popularity"
+	band := searchPostingBand("t")
 	scope := "substr(gram,1,2)<>'f:'"
 	group := ",t.type,t.year,t.released_ts,t.release_epoch,t.manual_type,t.popularity,t.vote_count"
 	kind, year, undated, collation := "t.type", "t.year", searchPostingUndated("t"), ""
@@ -214,7 +219,6 @@ func rebuildStoredPostings(keys string, franchise, postgres bool) string {
 		from = "CROSS JOIN LATERAL ether_lexeme_terms(n.words," + fmt.Sprint(franchise) + ") AS term"
 		gram, tier = "(term.gram COLLATE \"C\")", "term.tier"
 		collation = postgresLexemeCollation
-		impact = "ether_search_impact(t.popularity,t.vote_count)"
 	}
 	if franchise {
 		scope = "substr(gram,1,2)='f:'"
@@ -232,17 +236,17 @@ func rebuildStoredPostings(keys string, franchise, postgres bool) string {
 			"FROM catalog_search_lexemes n WHERE n.key" + keys + " AND " + fields
 	}
 	projected := "SELECT " + gram + " AS gram,n.key AS key,MIN(" + tier + ") AS tier," + kind + " AS kind," + year + " AS year," + undated + " AS undated," +
-		impact + " AS impact," + popularity + " AS popularity FROM (" + wordSource + ") n" + join +
+		band + " AS band FROM (" + wordSource + ") n" + join +
 		" " + from + " GROUP BY " + gram + ",n.key" + group
 	// Keep postings present before and after a rename. Their counters and
 	// spelling signatures only change when a document joins or leaves a range.
 	return "DELETE FROM catalog_search_postings WHERE key" + keys + " AND " + scope +
 		" AND (key,gram" + collation + ") NOT IN (SELECT next_postings.key,next_postings.gram" + collation + " FROM (" + projected + ") next_postings);\n" +
-		"INSERT INTO catalog_search_postings(gram,key,tier,kind,year,undated,impact,popularity) " + projected +
+		"INSERT INTO catalog_search_postings(gram,key,tier,kind,year,undated,band) " + projected +
 		" ORDER BY 1,2 ON CONFLICT(gram,key) DO UPDATE SET tier=excluded.tier,kind=excluded.kind,year=excluded.year,undated=excluded.undated," +
-		"impact=excluded.impact,popularity=excluded.popularity WHERE " +
-		"(catalog_search_postings.tier,catalog_search_postings.kind,catalog_search_postings.year,catalog_search_postings.undated,catalog_search_postings.impact,catalog_search_postings.popularity)" +
-		" IS DISTINCT FROM (excluded.tier,excluded.kind,excluded.year,excluded.undated,excluded.impact,excluded.popularity);\n"
+		"band=excluded.band WHERE " +
+		"(catalog_search_postings.tier,catalog_search_postings.kind,catalog_search_postings.year,catalog_search_postings.undated,catalog_search_postings.band)" +
+		" IS DISTINCT FROM (excluded.tier,excluded.kind,excluded.year,excluded.undated,excluded.band);\n"
 }
 
 // An undated catalogue row with no manual source is not released by the
