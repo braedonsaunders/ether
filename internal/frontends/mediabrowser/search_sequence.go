@@ -22,11 +22,12 @@ const (
 // and remaining titles. The two title sections share one contiguous source
 // range, so there is only one title page to render.
 type searchSequencePage struct {
-	live   []any
-	titles []frontend.Title
-	people []frontend.PersonDetail
-	exact  int
-	total  int
+	live    []any
+	titles  []frontend.Title
+	people  []frontend.PersonDetail
+	exact   int
+	total   int
+	pending bool
 }
 
 func (i *instance) writeSearchSequence(w http.ResponseWriter, r *http.Request, v *frontend.Viewer, token, term string, q frontend.ItemQuery, hints, personsEndpoint bool) {
@@ -38,6 +39,11 @@ func (i *instance) writeSearchSequence(w http.ResponseWriter, r *http.Request, v
 	}
 	if !beginItemPage(w, r) {
 		return
+	}
+	if page.pending {
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-Ether-Search-Pending", "true")
+		w.Header().Set("X-Ether-Total-Exact", "false")
 	}
 	people := i.renderSearchPeople(r, page.people, hints)
 	if hints {
@@ -179,6 +185,7 @@ func (i *instance) searchSequence(r *http.Request, v *frontend.Viewer, token, te
 		return page, answer.err
 	}
 	result := answer.page
+	page.pending = result.Pending
 	exact := 0
 	if len(people) > 0 && q.Limit > 0 {
 		if result.ExactTitlePrefix != nil {
