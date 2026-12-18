@@ -97,32 +97,41 @@ func (c *Catalog) ReadCanonicalSearchPage(ctx context.Context, term string, titl
 				CASE WHEN w.lookup=1 AND w.type IN ('movie','show') AND w.tmdb<=0 AND w.tvdb>0
 					THEN COALESCE(` + registered("@tvdb", "w.tvdb_text", "t.tvdb=w.tvdb") + `,` + external("tvdb", "w.tvdb", "t.tvdb>0") + `) END AS tvdb_key
 			FROM wanted w LEFT JOIN catalog_identity_alias a ON w.lookup=1 AND a.old_key=w.source_key
-		), canonical AS (
+		), matches AS MATERIALIZED (
 			SELECT ordinal,exact, CASE
 				WHEN primary_key<>source_key THEN primary_key
 				WHEN imdb_key IS NOT NULL AND tvdb_key IS NOT NULL AND imdb_key<>tvdb_key THEN source_key
 				ELSE COALESCE(imdb_key,tvdb_key,source_key) END AS canonical_key
 			FROM picked
-		)
-		, unique_hits AS (
-			SELECT ordinal,exact,ROW_NUMBER() OVER (
-				PARTITION BY canonical_key,CASE WHEN canonical_key=0 THEN ordinal ELSE 0 END
-				ORDER BY ordinal
-			) AS pick
-			FROM canonical
-		), hit_window AS MATERIALIZED (
-			SELECT ordinal,exact FROM unique_hits WHERE pick=1 ORDER BY ordinal LIMIT ?
-		), summary AS (
-			SELECT COUNT(*) AS total,COALESCE(MIN(CASE WHEN exact=0 THEN ordinal END),?) AS first_inexact FROM hit_window
+		), total AS (
+			SELECT CASE WHEN n>? THEN ? ELSE n END AS total FROM (
+				SELECT COUNT(DISTINCT NULLIF(canonical_key,0)) +
+					COUNT(CASE WHEN canonical_key=0 THEN 1 END) AS n
+				FROM matches
+			) AS count_matches
+		), winners AS MATERIALIZED (
+			SELECT MIN(ordinal) AS ordinal FROM matches
+			GROUP BY canonical_key,CASE WHEN canonical_key=0 THEN ordinal ELSE 0 END
+		), first_inexact AS (
+			SELECT MIN(w.ordinal) AS ordinal FROM winners w
+			JOIN matches m ON m.ordinal=w.ordinal WHERE m.exact=0
 		), response AS (
-			SELECT ordinal FROM hit_window ORDER BY ordinal LIMIT ? OFFSET ?
+			SELECT ordinal FROM winners ORDER BY ordinal LIMIT ? OFFSET ?
 		)
-		SELECT total,
-			(SELECT COUNT(*) FROM hit_window WHERE ordinal<summary.first_inexact) AS exact_prefix,
-			CAST(NULL AS INTEGER) AS ordinal FROM summary
+		SELECT total,CASE WHEN n>total THEN total ELSE n END AS exact_prefix,
+			CAST(NULL AS INTEGER) AS ordinal
+		FROM total CROSS JOIN (
+			SELECT COUNT(*) AS n FROM winners w CROSS JOIN first_inexact b
+			WHERE b.ordinal IS NULL OR w.ordinal<b.ordinal
+		) AS exact_matches
 		UNION ALL SELECT CAST(NULL AS BIGINT),0,ordinal FROM response
 		ORDER BY ordinal NULLS FIRST`
-	rows, err := store.QueryRead(ctx, c.metadataReader(ctx), query, string(data), window, len(titles), limit, offset)
+	if offset >= window {
+		limit = 0
+	} else {
+		limit = min(limit, window-offset)
+	}
+	rows, err := store.QueryRead(ctx, c.metadataReader(ctx), query, string(data), window, window, limit, offset)
 	if err != nil {
 		return page, err
 	}
