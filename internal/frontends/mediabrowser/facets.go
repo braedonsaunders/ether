@@ -258,7 +258,7 @@ func (i *instance) resolveItemFacetFilters(r *http.Request, q *frontend.ItemQuer
 	case len(people) > 1:
 		// Ranked search supports an OR across all requested credit IDs.
 		// A plugin browse page still accepts only one plugin person.
-		if strings.TrimSpace(route.Query(r.URL.Query(), "SearchTerm")) == "" {
+		if !slices.ContainsFunc(route.Query(r.URL.Query(), "SearchTerm"), func(term string) bool { return strings.TrimSpace(term) != "" }) {
 			for _, n := range people {
 				if frontend.IsPluginPersonID(n) {
 					return strconv.ErrSyntax
