@@ -423,7 +423,7 @@ func (a *App) newSurfaceExperience(protocol core.Protocol, artwork ...frontend.A
 	if err != nil {
 		return nil, err
 	}
-	deps := experience.ServiceDeps{ResolveSearchIdentities: a.catalog.ResolveSearchIdentities, ResolveTitleAlias: a.catalog.ResolveTitleAlias, ResolveTitleAliases: a.catalog.ResolveTitleAliases, BuiltinNative: libraryDeps.BuiltinNative, LibraryPresentation: libraryDeps.LibraryPresentation, PluginLibraries: libraryDeps.PluginLibraries, BeginPeopleRead: a.beginPeopleRead, FavoriteKeysPage: a.favorites.TitleKeysPage, WatchlistPage: a.watchlistPage(vis), NotInterestedKeysPage: a.notInterestedKeysPage, NotInterestedEntry: a.notInterestedEntry, NotInterestedSource: func(ctx context.Context, u *core.User) ([]frontend.NotInterestedEntry, error) {
+	deps := experience.ServiceDeps{ReadCanonicalSearchPage: a.catalog.ReadCanonicalSearchPage, ResolveTitleAlias: a.catalog.ResolveTitleAlias, ResolveTitleAliases: a.catalog.ResolveTitleAliases, BuiltinNative: libraryDeps.BuiltinNative, LibraryPresentation: libraryDeps.LibraryPresentation, PluginLibraries: libraryDeps.PluginLibraries, BeginPeopleRead: a.beginPeopleRead, FavoriteKeysPage: a.favorites.TitleKeysPage, WatchlistPage: a.watchlistPage(vis), NotInterestedKeysPage: a.notInterestedKeysPage, NotInterestedEntry: a.notInterestedEntry, NotInterestedSource: func(ctx context.Context, u *core.User) ([]frontend.NotInterestedEntry, error) {
 		entries, _, err := a.notInterested.Snapshot(ctx, u)
 		if err != nil {
 			return nil, err

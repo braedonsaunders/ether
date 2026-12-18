@@ -50,7 +50,7 @@ type LibraryPageExclusions struct {
 
 // ServiceDeps contains trusted host dependencies, never provided by a frontend.
 type ServiceDeps struct {
-	ResolveSearchIdentities func(context.Context, []core.Title) (map[core.RatingKey]core.RatingKey, error)
+	ReadCanonicalSearchPage func(context.Context, string, []core.Title, int, int, int) (core.CanonicalSearchPage, error)
 	ResolveTitleAliases     func(context.Context, []core.RatingKey) (map[core.RatingKey]core.RatingKey, error)
 	ResolveTitleAlias       func(context.Context, core.RatingKey) (core.RatingKey, error)
 	CollectionLayout        CollectionLayoutDesigner
@@ -2986,7 +2986,7 @@ func (s *Service) Search(ctx context.Context, viewer *core.Viewer, device core.D
 	// Client search reads the published gate. Matching and publishing new
 	// release evidence belongs to the availability workers.
 	ctx = core.WithPublishedAvailability(core.WithLocalResponse(ctx))
-	if (s.d.Protocol == "jellyfin" || s.d.Protocol == "emby") && s.d.ResolveSearchIdentities != nil {
+	if (s.d.Protocol == "jellyfin" || s.d.Protocol == "emby") && s.d.ReadCanonicalSearchPage != nil {
 		ctx = context.WithValue(ctx, canonicalSearchKey{}, true)
 	}
 	page, _, err := s.search(ctx, viewer, device, query, q, false)
@@ -3315,23 +3315,28 @@ func (s *Service) searchOnce(ctx context.Context, v *core.User, query string, q 
 			return frontend.SearchPage{}, false, err
 		}
 	}
-	if usesCanonicalSearch(ctx) {
-		candidates := append(slices.Clone(aiItems), items...)
-		canonical, err := s.d.ResolveSearchIdentities(ctx, candidates)
-		if err != nil {
-			return frontend.SearchPage{}, false, err
-		}
-		items, _ = mergeCanonicalSearchTitles(aiItems, items, canonical)
-	} else {
-		items = mergeAIAndKeyword(ctx, aiItems, items)
-	}
 	if personID {
 		window = min(window, catalog.PersonSearchLimit)
 	}
-	if len(items) > window {
-		items = items[:window]
+	var result frontend.SearchPage
+	if usesCanonicalSearch(ctx) {
+		candidates, _ := mergeSearchSources(ctx, aiItems, items)
+		limit := q.Limit
+		if q.CountOnly {
+			limit = 0
+		}
+		selection, err := s.d.ReadCanonicalSearchPage(ctx, query, candidates, window, max(0, q.Offset), limit)
+		if err != nil {
+			return frontend.SearchPage{}, false, err
+		}
+		result = canonicalSearchWindowPage(selection, q, pending.Pending())
+	} else {
+		items = mergeAIAndKeyword(ctx, aiItems, items)
+		if len(items) > window {
+			items = items[:window]
+		}
+		result = searchWindowPage(query, items, q, pending.Pending(), false)
 	}
-	result := searchWindowPage(query, items, q, pending.Pending(), false)
 	page := result.Page.Items
 	findCtx = core.WithSearchCandidates(ctx, cand)
 	// A summary search (Stremio) shows the rows as they are.

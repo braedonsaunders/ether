@@ -1,13 +1,13 @@
 package catalog
 
 import (
-	"maps"
+	"slices"
 	"testing"
 
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
-func TestResolveSearchIdentitiesPrefersExplicitTMDB(t *testing.T) {
+func TestCanonicalSearchPagePrefersExplicitTMDB(t *testing.T) {
 	c := newChunkTestCatalog(t)
 	ctx := t.Context()
 	first := core.Title{Key: core.MovieKey(1), Type: core.TypeMovie, Title: "First", IDs: core.IDs{TMDB: 1, IMDB: "tt0000001"}}
@@ -16,14 +16,23 @@ func TestResolveSearchIdentitiesPrefersExplicitTMDB(t *testing.T) {
 		t.Fatal(err)
 	}
 	byTMDB, byIMDb, conflicting := core.PluginKey(1), core.PluginKey(2), core.PluginKey(3)
-	got, err := c.ResolveSearchIdentities(ctx, []core.Title{
-		first, other,
+	candidates := []core.Title{
+		first,
 		{Key: byTMDB, Type: core.TypeMovie, IDs: core.IDs{TMDB: 1, IMDB: other.IDs.IMDB}},
+		other,
 		{Key: byIMDb, Type: core.TypeMovie, IDs: core.IDs{IMDB: other.IDs.IMDB}},
 		{Key: conflicting, Type: core.TypeMovie, IDs: core.IDs{TMDB: 999, IMDB: other.IDs.IMDB}},
-	})
-	want := map[core.RatingKey]core.RatingKey{byTMDB: first.Key, byIMDb: other.Key}
-	if err != nil || !maps.Equal(got, want) {
-		t.Fatalf("identities = %v, error = %v, want %v", got, err, want)
+	}
+	got, err := c.ReadCanonicalSearchPage(ctx, "First", candidates, 10, 1, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys := make([]core.RatingKey, len(got.Items))
+	for i, title := range got.Items {
+		keys[i] = title.Key
+	}
+	want := []core.RatingKey{other.Key, conflicting}
+	if got.Total != 3 || got.ExactTitlePrefix != 1 || !slices.Equal(keys, want) {
+		t.Fatalf("keys = %v, total = %d, exact prefix = %d; want %v, 3, 1", keys, got.Total, got.ExactTitlePrefix, want)
 	}
 }

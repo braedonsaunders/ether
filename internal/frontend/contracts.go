@@ -708,11 +708,14 @@ type SearchPage struct {
 	// Rank lists the bounded matches in order, before the page is hydrated.
 	// Page.Total counts this window. TotalExact is true when the source also
 	// establishes the count for the entire query.
-	Rank         []SearchRank
-	Descriptive  *DescriptiveSearchStatus
-	Page         core.Page
-	TotalExact   bool
-	Continuation Continuation
+	Rank []SearchRank
+	// ExactTitlePrefix supplies the length of the leading exact-title group
+	// when the source returns only the selected page and its total.
+	ExactTitlePrefix *int `json:"-"`
+	Descriptive      *DescriptiveSearchStatus
+	Page             core.Page
+	TotalExact       bool
+	Continuation     Continuation
 	// Pending reports that a slower source (a plugin's remote catalogue) was
 	// still answering: the page holds what Ether already had, and the same
 	// search shortly returns more. Only searches run with

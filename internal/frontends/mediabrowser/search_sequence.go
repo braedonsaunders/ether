@@ -186,11 +186,15 @@ func (i *instance) searchSequence(r *http.Request, v *frontend.Viewer, token, te
 	result := answer.page
 	exact := 0
 	if len(people) > 0 && q.Limit > 0 {
-		for _, hit := range result.Rank {
-			if !hit.ExactTitle {
-				break
+		if result.ExactTitlePrefix != nil {
+			exact = *result.ExactTitlePrefix
+		} else {
+			for _, hit := range result.Rank {
+				if !hit.ExactTitle {
+					break
+				}
+				exact++
 			}
-			exact++
 		}
 	}
 	personStart := len(live) + exact

@@ -134,3 +134,19 @@ func (s *Service) exactEpisodeShows(ctx context.Context, v *core.User, query str
 	}
 	return parents, nil
 }
+
+func canonicalSearchWindowPage(selection core.CanonicalSearchPage, q frontend.ItemQuery, pending bool) frontend.SearchPage {
+	_, end := paging.Bounds(selection.Total, q.Offset, q.Limit)
+	continuation := frontend.ContinuationExhausted
+	if end < selection.Total {
+		continuation = frontend.ContinuationMore
+	} else if pending {
+		continuation = frontend.ContinuationUnknown
+	}
+	return frontend.SearchPage{
+		Page:             core.Page{Items: selection.Items, Total: selection.Total},
+		ExactTitlePrefix: &selection.ExactTitlePrefix,
+		Continuation:     continuation,
+		Pending:          pending,
+	}
+}
