@@ -4283,7 +4283,7 @@ func (s *Server) handleLibrarySearch(w http.ResponseWriter, r *http.Request) {
 	mdByKey := make(map[string]model.Metadata, len(surviving))
 	if len(surviving) > 0 {
 		if listDetails != nil {
-			if surviving, err = listDetails(surviving); err != nil {
+			if surviving, err = listDetails(ctx, surviving); err != nil {
 				s.writeSearchErr(w, r, err, &model.MediaContainer{})
 				return
 			}

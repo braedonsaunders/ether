@@ -22,7 +22,7 @@ func (c *Catalog) searchShowEvidence(ctx context.Context, f core.Filter, generat
 	key := fmt.Sprintf("catalog:search-show-gate:%p:%d:%s:%d:%d:%d:%d:%d:%t",
 		c, generation, f.GatePolicy, f.GateRev, f.GateNow, f.ShowGateCutoff,
 		f.EpisodeGateCutoff, f.GateSeedCutoff, f.GateShowAired)
-	proofs, _ := memo.LoadOrStore(key, new(sync.Map))
+	proofs := memo.LoadOrStore(key, new(sync.Map))
 	return proofs.(*sync.Map)
 }
 
