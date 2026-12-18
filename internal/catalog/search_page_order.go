@@ -11,7 +11,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
-func (c *Catalog) searchOrderProjection(order core.SearchPageOrder, now time.Time) (number, secondary, title, secondaryTitle string, args []any) {
+func (c *Catalog) searchOrderProjection(order core.SearchPageOrder, now time.Time) (number, secondary, title, secondaryTitle string, args []any, err error) {
 	number, secondary, title, secondaryTitle = "0.0", "0", "''", "''"
 	switch order.Sort {
 	case core.SortTitle:
@@ -37,7 +37,40 @@ func (c *Catalog) searchOrderProjection(order core.SearchPageOrder, now time.Tim
 	case core.SortEpisodeSequence:
 		number, secondary = "t.season", "t.episode"
 	}
-	return number, secondary, title, secondaryTitle, args
+	if order.EpisodeOrder != nil && c.canProjectAlternateOrders() &&
+		(order.Sort == core.SortIndex || order.Sort == core.SortEpisodeSequence) {
+		choice := order.EpisodeOrder.OrderChoices
+		season, seasonArgs, err := c.searchProjectedCoordinate("s", "season_number", choice)
+		if err != nil {
+			return "", "", "", "", nil, err
+		}
+		episode, episodeArgs, err := c.searchProjectedCoordinate("e", "episode_number", choice)
+		if err != nil {
+			return "", "", "", "", nil, err
+		}
+		if order.Sort == core.SortIndex {
+			number = "CASE t.type WHEN 'episode' THEN " + episode + " WHEN 'season' THEN " + season + " ELSE t.key END"
+			args = append(episodeArgs, seasonArgs...)
+		} else {
+			episodeSeason, bind, err := c.searchProjectedCoordinate("e", "season_number", choice)
+			if err != nil {
+				return "", "", "", "", nil, err
+			}
+			number = "CASE t.type WHEN 'episode' THEN " + episodeSeason + " WHEN 'season' THEN " + season + " ELSE t.season END"
+			secondary = "CASE t.type WHEN 'episode' THEN " + episode + " ELSE t.episode END"
+			args = append(append(bind, seasonArgs...), episodeArgs...)
+		}
+	}
+	return number, secondary, title, secondaryTitle, args, nil
+}
+
+func (c *Catalog) searchProjectedCoordinate(alias, column string, choices []core.IndexedEpisodeOrderChoice) (string, []any, error) {
+	projection, args, err := c.indexedSeasonCoordinates(alias, choices)
+	if err != nil {
+		return "", nil, err
+	}
+	return "(SELECT (" + projection + "SELECT " + column + " FROM coordinates) FROM catalog_titles " + alias +
+		" WHERE " + alias + ".key=t.key)", args, nil
 }
 
 // A random search has a stable start in the catalogue's indexed shuffle

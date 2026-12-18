@@ -179,7 +179,7 @@ func (s *Service) searchStoredRoots(ctx context.Context, v *core.User, query str
 					var err error
 					if policy, ok := s.d.Visibility.Policy.(interface {
 						IndexedSearchSeasonFilter(context.Context) (*core.IndexedSeasonFilter, bool, error)
-					}); ok && (q.Season != nil || q.RegularEpisodesOnly) {
+					}); ok && (q.Season != nil || q.RegularEpisodesOnly || q.Sort == core.SortEpisodeSequence || q.Sort == core.SortIndex) {
 						seasons, fallback, err = policy.IndexedSearchSeasonFilter(ctx)
 					} else {
 						seasons, fallback, err = s.d.Visibility.IndexedSeasonFilter(ctx)
@@ -199,6 +199,7 @@ func (s *Service) searchStoredRoots(ctx context.Context, v *core.User, query str
 						positions.RegularOnly = q.RegularEpisodesOnly
 						seasons = &positions
 					}
+					order.EpisodeOrder = seasons
 					seasonsLoaded = true
 				}
 				base.IndexedSeasons = seasons

@@ -209,7 +209,10 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 		return page, err
 	}
 	if anchor != 0 && leading == nil {
-		scoredSQL, bind := c.storedSearchScored(ctx, order, now, pivot, admitted, args, policyArgs, pluginRanks)
+		scoredSQL, bind, err := c.storedSearchScored(ctx, order, now, pivot, admitted, args, policyArgs, pluginRanks)
+		if err != nil {
+			return page, err
+		}
 		return c.readRankedSearchSlice(ctx, scoredSQL, bind, liveRanks, order, anchor, offset, limit)
 	}
 
@@ -274,7 +277,10 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 			if err != nil {
 				return page, err
 			}
-			scoredSQL, bind := c.storedSearchScored(ctx, order, now, pivot, admitted, args, policyArgs, pluginRanks)
+			scoredSQL, bind, err := c.storedSearchScored(ctx, order, now, pivot, admitted, args, policyArgs, pluginRanks)
+			if err != nil {
+				return page, err
+			}
 			merged, err := c.readRankedSearchSlice(ctx, scoredSQL, bind, liveRanks, order, anchor, offset, limit)
 			merged.Named = page.Named
 			return merged, err
@@ -282,7 +288,10 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 	}
 
 	if anchor != 0 {
-		scoredSQL, bind := c.storedSearchScored(ctx, order, now, pivot, admitted, args, policyArgs, pluginRanks)
+		scoredSQL, bind, err := c.storedSearchScored(ctx, order, now, pivot, admitted, args, policyArgs, pluginRanks)
+		if err != nil {
+			return page, err
+		}
 		return c.readRankedSearchSlice(ctx, scoredSQL, bind, liveRanks, order, anchor, offset, limit)
 	}
 	if limit <= 0 || offset >= page.Total {
@@ -292,7 +301,10 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 	if len(liveRanks) > 0 {
 		sqlOffset, sqlLimit = 0, limit+min(max(0, offset), math.MaxInt-limit)
 	}
-	scoredSQL, bind := c.storedSearchScored(ctx, order, now, pivot, admitted, args, policyArgs, pluginRanks)
+	scoredSQL, bind, err := c.storedSearchScored(ctx, order, now, pivot, admitted, args, policyArgs, pluginRanks)
+	if err != nil {
+		return page, err
+	}
 	pageSQL := scoredSQL + `SELECT * FROM stored_scored
 		ORDER BY name_rank DESC,` + searchPageOrderSQL(order, store.DialectOf(c.db)) + ` LIMIT ? OFFSET ?`
 	rows, err := store.QueryRead(ctx, db, pageSQL, append(bind, sqlLimit, sqlOffset)...)
@@ -335,7 +347,7 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 
 func (c *Catalog) storedSearchScored(ctx context.Context, order core.SearchPageOrder, now time.Time, pivot int64,
 	admitted func(string, string, string, string, string) string, args, policyArgs []any, pluginRanks []core.StoredPluginSearchRank,
-) (string, []any) {
+) (string, []any, error) {
 	viewer := int64(0)
 	if core.SearchAffinity(ctx) != nil {
 		viewer = core.CatalogViewerID(ctx)
@@ -347,7 +359,10 @@ func (c *Catalog) storedSearchScored(ctx context.Context, order core.SearchPageO
 	if store.DialectOf(c.db) == store.Postgres {
 		minimum = "LEAST"
 	}
-	sortNumber, sortSecondary, sortTitle, sortTitleSecondary, sortArgs := c.searchOrderProjection(order, now)
+	sortNumber, sortSecondary, sortTitle, sortTitleSecondary, sortArgs, err := c.searchOrderProjection(order, now)
+	if err != nil {
+		return "", nil, err
+	}
 	if order.Sort == core.SortRandom {
 		sortNumber = fmt.Sprintf("((%s)-%d+%d)%%%d", sortNumber, randomPivot(pivot, order.Desc), shuffleRange, shuffleRange)
 	}
@@ -368,7 +383,7 @@ func (c *Catalog) storedSearchScored(ctx context.Context, order core.SearchPageO
 		args = append(args, source.Args...)
 	}
 
-	return scoredSQL, args
+	return scoredSQL, args, nil
 }
 
 func (c *Catalog) hydrateSearchRanks(ctx context.Context, page core.CanonicalSearchPage, ranked []rootSearchRank) (core.CanonicalSearchPage, error) {

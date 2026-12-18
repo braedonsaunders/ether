@@ -46,10 +46,10 @@ func (c *Catalog) indexedSeasonCoordinates(alias string, choices []core.IndexedE
 		return row + ".show_key=o.show_key AND " + row + ".provider=o.provider AND " + row + ".order_kind=o.order_kind"
 	}
 	if alias == "s" {
-		return with + " coordinates AS (SELECT COALESCE(m.season,s.season) AS season_number,COALESCE(m.title,s.title) AS season_name" +
+		return with + " coordinates AS (SELECT COALESCE(m.season,s.season) AS season_number,0 AS episode_number,COALESCE(m.title,s.title) AS season_name" +
 			" FROM projected_order o LEFT JOIN catalog_order_seasons m ON " + byOrder("m") + " AND m.season_key=s.key AND " + layout + ") ", args, nil
 	}
-	return with + " coordinates AS (SELECT COALESCE(m.season,b.season,e.season) AS season_number,COALESCE(n.title,e.season_title) AS season_name" +
+	return with + " coordinates AS (SELECT COALESCE(m.season,b.season,e.season) AS season_number,COALESCE(m.episode,b.episode,e.episode) AS episode_number,COALESCE(n.title,e.season_title) AS season_name" +
 		" FROM projected_order o LEFT JOIN catalog_order_coordinates m ON " + byOrder("m") + " AND m.episode_key=e.key AND " + layout +
 		// The original index covers shows the resumable backfill has not
 		// reached. It also preserves correctness while a logical restore

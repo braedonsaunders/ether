@@ -31,6 +31,7 @@ type SearchPageOrder struct {
 	SeriesTitleSort      bool
 	EpisodeTitleTieBreak bool
 	CollectionTitleOrder bool
+	EpisodeOrder         *IndexedSeasonFilter
 	StartAt, AdjacentTo  RatingKey
 }
 
