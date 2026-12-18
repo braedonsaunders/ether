@@ -3,6 +3,7 @@ package catalog
 import (
 	"context"
 	"encoding/json"
+	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/reqmemo"
@@ -50,22 +51,21 @@ func (c *Catalog) readRankedRoots(ctx context.Context, query string, keys []core
 		cols += ", " + storedEnforcementSQL("t")
 	}
 	gate, gateArgs := c.searchGateConds(ctx, "t")
-	where := `t.adult=0 AND ` + searchWithoutAlias("t.key") + `
-		AND (((t.released_ts<>0 OR t.release_epoch=1) AND t.released_ts<=?)
-			OR (t.released_ts=0 AND t.release_epoch<>1 AND t.manual_type<>''))`
+	release, releaseArgs := c.searchRootReleaseSQL("t")
+	where := `t.adult=0 AND ` + searchWithoutAlias("t.key") + " AND " + release
 	if gate != "" {
 		where += " AND " + gate
 	}
-	args := append([]any{string(data), c.now().Unix()}, gateArgs...)
+	args := append(append([]any{string(data)}, releaseArgs...), gateArgs...)
 	args = append(args, limit)
 	gen := c.writeGen.Load()
 	titles, err := c.querySearchRows(ctx, false, true,
 		memoRatings, `WITH page AS MATERIALIZED (
 			SELECT t.canonical_key, ranked.exact, ranked.score, t.popularity FROM (`+source+`) ranked
-			CROSS JOIN catalog_search_titles t ON t.canonical_key=ranked.key WHERE `+where+`
+			JOIN catalog_search_titles t ON t.canonical_key=ranked.key WHERE `+where+`
 			ORDER BY ranked.exact DESC,ranked.score DESC,t.popularity DESC,t.canonical_key LIMIT ?
 		)
-		SELECT `+cols+` FROM page CROSS JOIN catalog_titles t ON t.key=page.canonical_key
+		SELECT `+cols+` FROM page JOIN catalog_titles t ON t.key=page.canonical_key
 		ORDER BY page.exact DESC,page.score DESC,page.popularity DESC,page.canonical_key`, args...)
 	if err != nil {
 		return nil, err
@@ -76,4 +76,11 @@ func (c *Catalog) readRankedRoots(ctx context.Context, query string, keys []core
 		titles[i].SearchScore = searchScoreWithAffinity(scores[key], known[key])
 	}
 	return titles, nil
+}
+
+// searchRootReleaseSQL matches the raw release check used before hydration.
+func (c *Catalog) searchRootReleaseSQL(alias string) (string, []any) {
+	sql := `(((t.released_ts<>0 OR t.release_epoch=1) AND (t.released_ts<=? OR (t.type='movie' AND ?<>0)))
+		OR (t.released_ts=0 AND t.release_epoch<>1 AND t.manual_type<>''))`
+	return strings.ReplaceAll(sql, "t.", alias+"."), []any{c.now().Unix(), flagInt(c.config().ShowUpcomingMovies)}
 }

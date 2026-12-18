@@ -83,6 +83,7 @@ func (c *Catalog) ReadCanonicalSearchPage(ctx context.Context, term string, titl
 		) AS exact_matches
 		UNION ALL SELECT CAST(NULL AS BIGINT),0,ordinal FROM response
 		ORDER BY ordinal NULLS FIRST`
+	limit, offset = max(0, limit), max(0, offset)
 	if offset >= window {
 		limit = 0
 	} else {

@@ -492,7 +492,7 @@ func (c *Catalog) searchTitlesOpts(ctx, coldCtx context.Context, query string, t
 	var out []core.Title
 	add := func(ts []core.Title) {
 		for _, t := range ts {
-			if t.Adult || (!skipRelease && !t.IsReleased(c.now())) || t.Key == 0 || seen[t.Key] {
+			if t.Adult || (!skipRelease && !t.IsReleased(c.now()) && !c.upcomingMovie(&t)) || t.Key == 0 || seen[t.Key] {
 				continue
 			}
 			seen[t.Key] = true
@@ -2136,11 +2136,9 @@ func (c *Catalog) searchCandidateRows(ctx context.Context, keys []core.RatingKey
 	if !unfiltered {
 		// This projection reads raw title rows, before home release facts
 		// are hydrated. Match the raw release check in querySearchRows.
-		q += ` AND (
-			((released_ts<>0 OR release_epoch=1) AND (released_ts<=? OR (type='movie' AND ?<>0)))
-			OR (released_ts=0 AND release_epoch<>1 AND manual_type<>'')
-		)`
-		args = append(args, c.now().Unix(), flagInt(c.config().ShowUpcomingMovies))
+		release, releaseArgs := c.searchRootReleaseSQL("catalog_titles")
+		q += " AND " + release
+		args = append(args, releaseArgs...)
 		if gc, ga := c.searchGateConds(ctx, "catalog_titles"); gc != "" {
 			q += " AND " + gc
 			args = append(args, ga...)
