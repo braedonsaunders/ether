@@ -531,7 +531,11 @@ func (r *appResolverService) Block(ctx context.Context, req resolver.BlockReques
 }
 
 func (r *appResolverService) PinRelease(ctx context.Context, titleKey core.RatingKey, releaseID, note string) error {
-	rel, ok := r.LookupRelease(releaseID)
+	// Pin only a complete release from recent search results. LookupRelease's
+	// history fallback returns a display stub without protocol or transport
+	// fields; pinning it makes playback treat the release as Usenet and fail
+	// with no failover. Flow pins (appFlowReleases.PinRelease) already do this.
+	rel, ok := r.a.resolver.LookupRelease(releaseID)
 	if !ok {
 		return resolver.ErrUnknownRelease
 	}
