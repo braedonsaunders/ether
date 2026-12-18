@@ -2979,7 +2979,7 @@ func (s *Server) searchPeople(ctx context.Context, pr *Request, query string, se
 // hubSearchCandidates asks the catalogue for the search's candidate window
 // as rows with what the viewer's policy reads, and returns how a hub reads
 // the rows it shows as list items. Nil when the catalogue cannot.
-func (s *Server) hubSearchCandidates(ctx context.Context, u *frontend.User) (context.Context, func([]frontend.Title) ([]frontend.Title, error)) {
+func (s *Server) hubSearchCandidates(ctx context.Context, u *frontend.User) (context.Context, func(context.Context, []frontend.Title) ([]frontend.Title, error)) {
 	list, ok := s.catalog().(frontend.SearchListDetailsCatalog)
 	if !ok {
 		return ctx, nil
@@ -2989,8 +2989,11 @@ func (s *Server) hubSearchCandidates(ctx context.Context, u *frontend.User) (con
 	if !known {
 		return ctx, nil
 	}
-	ctx = frontend.WithSearchCandidates(ctx, &frontend.SearchCandidates{Facts: vis.TitleFacts(u), Detail: judge})
-	return ctx, func(items []frontend.Title) ([]frontend.Title, error) { return list.SearchListDetails(ctx, items) }
+	candidates := &frontend.SearchCandidates{Facts: vis.TitleFacts(u), Detail: judge}
+	ctx = frontend.WithSearchCandidates(ctx, candidates)
+	return ctx, func(ctx context.Context, items []frontend.Title) ([]frontend.Title, error) {
+		return list.SearchListDetails(frontend.WithSearchCandidates(frontend.WithSearchListFacts(ctx), candidates), items)
+	}
 }
 
 // hubReasoned loads only the entries each hub can use, including its More
@@ -3570,7 +3573,12 @@ func (s *Server) handleHubSearch(w http.ResponseWriter, r *http.Request) {
 		allowed[plexTypeClip] = true
 		defs = append(slices.Clone(defs), searchHubDef{plexTypeClip, plexTypeClip, musicVideoTitle(pr)})
 	}
-	reasonedPages := s.hubReasoned(ctx, people, defs, allowed, byType, limit)
+	detailCtx := ctx
+	var completeShowCounts func([]frontend.Title) error
+	if reader, ok := s.catalog().(frontend.SearchShowCountsCatalog); ok && listDetails != nil && !local && len(localSearchSections(ctx)) == 0 {
+		detailCtx, completeShowCounts = reader.DeferSearchShowCounts(ctx)
+	}
+	reasonedPages := s.hubReasoned(detailCtx, people, defs, allowed, byType, limit)
 	for _, hd := range defs {
 		top := 0.0
 		hubMediaType := frontend.MediaType(hd.typ)
@@ -3753,7 +3761,13 @@ func (s *Server) handleHubSearch(w http.ResponseWriter, r *http.Request) {
 		tops = append(tops, top)
 	}
 	if listDetails != nil {
-		if hubTitles, err = listDetails(hubTitles); err != nil {
+		if hubTitles, err = listDetails(detailCtx, hubTitles); err != nil {
+			s.writeSearchErr(w, r, err, emptyHubSearch())
+			return
+		}
+	}
+	if completeShowCounts != nil {
+		if err = completeShowCounts(hubTitles); err != nil {
 			s.writeSearchErr(w, r, err, emptyHubSearch())
 			return
 		}

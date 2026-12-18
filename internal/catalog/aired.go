@@ -22,6 +22,7 @@ func init() {
 }
 
 type deferAiredCountsKey struct{}
+type searchShowCountsKey struct{}
 
 type airedSeasonID struct {
 	show   core.RatingKey
@@ -363,8 +364,13 @@ func applyAiredResult(items []*core.Title, seasons map[airedSeasonID]seasonAired
 
 // airedCounts is applyAiredCounts for a slice of catalogue titles.
 func (c *Catalog) airedCounts(ctx context.Context, items []core.Title) error {
+	searchShows, _ := ctx.Value(searchShowCountsKey{}).(map[core.RatingKey]bool)
 	ptrs := make([]*core.Title, 0, len(items))
 	for i := range items {
+		if searchShows != nil && items[i].Type == core.TypeShow {
+			searchShows[items[i].Key] = true
+			continue
+		}
 		if items[i].Type == core.TypeShow || items[i].Type == core.TypeSeason {
 			ptrs = append(ptrs, &items[i])
 		}
@@ -374,6 +380,22 @@ func (c *Catalog) airedCounts(ctx context.Context, items []core.Title) error {
 	}
 	now, generation := c.snapshotTimeAndGeneration(ctx)
 	return applyAiredCounts(ctx, c.db, now, ptrs, c, generation)
+}
+
+// DeferSearchShowCounts postpones show counts while the search combines its
+// list projections. Seasons still need their own counts for admission.
+func (c *Catalog) DeferSearchShowCounts(ctx context.Context) (context.Context, func([]core.Title) error) {
+	shows := make(map[core.RatingKey]bool)
+	return context.WithValue(ctx, searchShowCountsKey{}, shows), func(items []core.Title) error {
+		var pending []*core.Title
+		for i := range items {
+			if items[i].Type == core.TypeShow && shows[items[i].Key] {
+				pending = append(pending, &items[i])
+			}
+		}
+		now, generation := c.snapshotTimeAndGeneration(ctx)
+		return applyAiredCounts(ctx, c.db, now, pending, c, generation)
+	}
 }
 
 // listableSeason reports whether a season belongs in listings and navigation:

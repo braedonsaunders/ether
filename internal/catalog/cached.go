@@ -470,6 +470,15 @@ func (c *Catalog) snapshotTitle(ctx context.Context, key core.RatingKey, gen uin
 }
 
 func (c *Catalog) rememberStoredSnapshot(ctx context.Context, gen uint64, minute int64, items []storedTitle) {
+	if shows, _ := ctx.Value(searchShowCountsKey{}).(map[core.RatingKey]bool); shows != nil {
+		complete := make([]storedTitle, 0, len(items))
+		for _, item := range items {
+			if !shows[item.t.Key] {
+				complete = append(complete, item)
+			}
+		}
+		items = complete
+	}
 	if snapshot := c.titleSnapshots(ctx, gen, minute); snapshot != nil {
 		snapshot.mu.Lock()
 		defer snapshot.mu.Unlock()
@@ -486,7 +495,7 @@ func (c *Catalog) rememberStoredSnapshot(ctx context.Context, gen uint64, minute
 }
 
 func (c *Catalog) rememberTitleSnapshots(ctx context.Context, gen uint64, minute int64, items []core.Title) {
-	if c.titleSnapshots(ctx, gen, minute) == nil {
+	if ctx.Value(searchShowCountsKey{}) == nil && c.titleSnapshots(ctx, gen, minute) == nil {
 		c.rememberTitles(gen, minute, items)
 		return
 	}
