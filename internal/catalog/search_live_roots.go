@@ -22,12 +22,14 @@ func (c *Catalog) liveSearchRoots(ctx context.Context, query string, types []cor
 	sq := parseSearchQuery(query)
 	tail, tailScores := c.searchTail(sq, movie, show, limit)
 	out := make([]core.Title, 0, len(tail))
+	tailAt := make(map[core.RatingKey]int, len(tail))
 	for _, entry := range tail {
 		row := entry.Title
 		if c.inLibrary(row.Key) || !entry.DateUnknown && !row.IsReleased(c.now()) {
 			continue
 		}
 		row.SearchScore = outsideScore(tailScores[row.Key])
+		tailAt[row.Key] = len(out)
 		out = append(out, row)
 	}
 	if !c.TMDBConfigured() || core.IsShortSearch(query) || core.SearchLocalOnly(ctx) {
@@ -42,7 +44,7 @@ func (c *Catalog) liveSearchRoots(ctx context.Context, query string, types []cor
 		return c.fetchTitleSearch(work, query, movie, show, limit, 1)
 	})
 	remoteCount := 0
-	for _, row := range rows {
+	for _, row := range c.reloadSearchRows(ctx, rows) {
 		if row.Key == 0 || row.Adult || !row.IsReleased(c.now()) && !c.upcomingMovie(&row) {
 			continue
 		}
@@ -53,7 +55,12 @@ func (c *Catalog) liveSearchRoots(ctx context.Context, query string, types []cor
 		if !c.inLibrary(row.Key) {
 			row.SearchScore = outsideScore(row.SearchScore)
 		}
-		out = append(out, row)
+		if at, fromTail := tailAt[row.Key]; fromTail {
+			row.SearchScore = max(row.SearchScore, out[at].SearchScore)
+			out[at] = row
+		} else {
+			out = append(out, row)
+		}
 		remoteCount++
 		if remoteCount == limit {
 			break
