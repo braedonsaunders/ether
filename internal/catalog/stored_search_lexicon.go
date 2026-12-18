@@ -79,6 +79,8 @@ func init() {
 	store.RegisterPostgresApply(storedLexiconComponent, 1, installPostgresStoredLexicon)
 	store.Register(storedLexiconComponent, 2, "")
 	store.RegisterDialect(storedLexiconComponent, 2, store.Postgres, postgresStoredSearchScorer())
+	store.Register(storedLexiconComponent, 3, "")
+	store.RegisterDialect(storedLexiconComponent, 3, store.Postgres, postgresLexiconTriggers())
 	store.RegisterLocalTable("catalog_search_lexemes")
 	store.RegisterLocalTable("catalog_search_lexeme_grams")
 	store.RegisterLocalTable("catalog_search_lexicon_progress")
@@ -152,12 +154,12 @@ func fillStoredLexiconBatch(ctx context.Context, tx *sql.Tx, dialect store.Diale
 		_, err := tx.ExecContext(ctx, "UPDATE catalog_search_lexicon_progress SET pending=0 WHERE id=1")
 		return err == nil, err
 	}
-	locked := ""
+	locked, collation := "", ""
 	if dialect == store.Postgres {
-		locked = " FOR NO KEY UPDATE"
+		locked, collation = " FOR NO KEY UPDATE", postgresLexemeCollation
 	}
 	batch := "WITH wanted AS MATERIALIZED (SELECT key FROM catalog_titles WHERE key>? AND key<=? ORDER BY key" + locked + ") "
-	if _, err := tx.ExecContext(ctx, batch+lexemeInsertSQL("t.key IN (SELECT key FROM wanted)", "a.key IN (SELECT key FROM wanted)"), last, high); err != nil {
+	if _, err := tx.ExecContext(ctx, batch+lexemeInsertSQL("t.key IN (SELECT key FROM wanted)", "a.key IN (SELECT key FROM wanted)", collation), last, high); err != nil {
 		return false, err
 	}
 	_, err = tx.ExecContext(ctx, "UPDATE catalog_search_lexicon_progress SET last_key=? WHERE id=1", high)
