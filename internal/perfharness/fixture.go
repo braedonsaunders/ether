@@ -127,7 +127,7 @@ func GeneratePostgresFixture(ctx context.Context, db *sql.DB, s Scale, now time.
 // generation) would dominate the load. Generate sets them aside and
 // rebuilds what they maintain once, from the same rows; the history
 // triggers stay on, they cost little.
-var fixtureTriggerTables = []string{"catalog_titles", "catalog_genres", "catalog_countries", "catalog_credits", "catalog_person_names", "catalog_person_title_rank", "catalog_keywords", "catalog_alt_titles", "catalog_studios", "catalog_studio_names", "catalog_collections", "catalog_franchises", "catalog_home_release"}
+var fixtureTriggerTables = []string{"catalog_titles", "catalog_genres", "catalog_countries", "catalog_credits", "catalog_person_names", "catalog_keywords", "catalog_alt_titles", "catalog_studios", "catalog_studio_names", "catalog_collections", "catalog_franchises", "catalog_home_release"}
 
 // Network presence and section revisions count changes as they happen.
 // Keep their triggers and the show-date updates that advance section revisions.

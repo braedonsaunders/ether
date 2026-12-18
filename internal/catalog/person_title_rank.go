@@ -3,6 +3,8 @@ package catalog
 import (
 	"context"
 	"database/sql"
+	"slices"
+	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
@@ -64,10 +66,88 @@ WHEN old.key<>new.key OR old.type<>new.type OR old.popularity<>new.popularity OR
 		ON CONFLICT(key,person_tmdb) DO NOTHING;
 END;`)
 	store.RegisterDialect("catalog", 105, store.Postgres, "")
+	store.Register("catalog", 110, "")
+	store.RegisterDialect("catalog", 110, store.Postgres, `
+CREATE TABLE catalog_person_title_rank (
+	person_tmdb BIGINT NOT NULL,
+	key BIGINT NOT NULL,
+	type TEXT NOT NULL,
+	popularity DOUBLE PRECISION NOT NULL,
+	PRIMARY KEY (key, person_tmdb)
+);
+
+CREATE FUNCTION catalog_project_person_credit(title_key BIGINT, person_id BIGINT) RETURNS VOID
+LANGUAGE plpgsql AS $$
+DECLARE
+	title_type TEXT;
+	title_popularity DOUBLE PRECISION;
+	title_adult BOOLEAN;
+BEGIN
+	IF person_id <= 0 THEN RETURN; END IF;
+	-- Serialize credit changes with each other and with the title's projection.
+	SELECT type,popularity,adult<>0 INTO title_type,title_popularity,title_adult
+	FROM catalog_titles WHERE key=title_key FOR NO KEY UPDATE;
+	IF FOUND AND NOT title_adult AND EXISTS (
+		SELECT 1 FROM catalog_credits WHERE key=title_key AND person_tmdb=person_id
+	) THEN
+		INSERT INTO catalog_person_title_rank VALUES (person_id,title_key,title_type,title_popularity)
+		ON CONFLICT (key,person_tmdb) DO UPDATE SET type=excluded.type,popularity=excluded.popularity;
+	ELSE
+		DELETE FROM catalog_person_title_rank WHERE key=title_key AND person_tmdb=person_id;
+	END IF;
+END;
+$$;
+
+CREATE FUNCTION catalog_person_title_rank_credit() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+	IF TG_OP = 'UPDATE' THEN
+		IF (OLD.key,OLD.person_tmdb) = (NEW.key,NEW.person_tmdb) THEN RETURN NULL; END IF;
+	END IF;
+	IF TG_OP <> 'INSERT' THEN PERFORM catalog_project_person_credit(OLD.key,OLD.person_tmdb); END IF;
+	IF TG_OP <> 'DELETE' THEN PERFORM catalog_project_person_credit(NEW.key,NEW.person_tmdb); END IF;
+	RETURN NULL;
+END;
+$$;
+CREATE TRIGGER catalog_person_title_rank_credit
+AFTER INSERT OR DELETE OR UPDATE OF key,person_tmdb ON catalog_credits
+FOR EACH ROW EXECUTE FUNCTION catalog_person_title_rank_credit();
+
+CREATE FUNCTION catalog_person_title_rank_title() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+	IF TG_OP = 'UPDATE' THEN
+		IF (OLD.key,OLD.type,OLD.popularity,OLD.adult) = (NEW.key,NEW.type,NEW.popularity,NEW.adult) THEN
+			RETURN NULL;
+		END IF;
+	END IF;
+	IF TG_OP <> 'INSERT' THEN DELETE FROM catalog_person_title_rank WHERE key=OLD.key; END IF;
+	IF TG_OP <> 'DELETE' THEN
+		IF NEW.adult=0 THEN
+			INSERT INTO catalog_person_title_rank (person_tmdb,key,type,popularity)
+			SELECT DISTINCT person_tmdb,NEW.key,NEW.type,NEW.popularity
+			FROM catalog_credits WHERE key=NEW.key AND person_tmdb>0
+			ON CONFLICT (key,person_tmdb) DO UPDATE SET type=excluded.type,popularity=excluded.popularity;
+		END IF;
+	END IF;
+	RETURN NULL;
+END;
+$$;
+CREATE TRIGGER catalog_person_title_rank_title
+AFTER INSERT OR DELETE OR UPDATE OF key,type,popularity,adult ON catalog_titles
+FOR EACH ROW EXECUTE FUNCTION catalog_person_title_rank_title();
+`+personTitleRankBackfill)
+	store.RegisterAfter("catalog_person_credit_order", "catalog")
+	store.Register("catalog_person_credit_order", 1, `
+CREATE INDEX catalog_person_title_rank_order ON catalog_person_title_rank(person_tmdb,type,popularity DESC,key);
+DROP INDEX catalog_person_title_rank_top;`)
+	store.RegisterDialect("catalog_person_credit_order", 1, store.Postgres, `
+CREATE INDEX IF NOT EXISTS catalog_person_title_rank_order ON catalog_person_title_rank(person_tmdb,type,popularity DESC,key);`)
 	store.RegisterLocalTable("catalog_person_title_rank")
 	store.RegisterRestore("catalog_person_title_rank", func(ctx context.Context, _ *sql.Tx) (func(context.Context, *sql.Tx) error, error) {
-		if store.RestoreDialect(ctx) != store.SQLite {
-			return nil, nil
+		if store.RestoreDialect(ctx) == store.Postgres {
+			return func(ctx context.Context, tx *sql.Tx) error {
+				return store.RebuildPostgresRestoreTables(ctx, tx, []string{"catalog_person_title_rank"},
+					`DELETE FROM catalog_person_title_rank`, personTitleRankBackfill)
+			}, nil
 		}
 		return rebuildPersonTitleRank, nil
 	}, "catalog_person_title_rank")
@@ -81,13 +161,22 @@ func rebuildPersonTitleRank(ctx context.Context, tx *sql.Tx) error {
 	return err
 }
 
-func (c *Catalog) personCreditKeysSQL(person int64, types []core.MediaType, limit int) (string, []any) {
-	if store.DialectOf(c.db) != store.SQLite {
-		return personCreditKeysSQL(person, types, limit)
+func personCreditKeysSQL(person int64, types []core.MediaType, limit int) (string, []any) {
+	var sources []string
+	var args []any
+	var seen []core.MediaType
+	for _, typ := range types {
+		if slices.Contains(seen, typ) {
+			continue
+		}
+		seen = append(seen, typ)
+		sources = append(sources, `SELECT * FROM (
+			SELECT r.key,r.popularity FROM catalog_person_title_rank r
+			WHERE r.person_tmdb=? AND r.type=? AND `+searchWithoutAlias("r.key")+`
+			ORDER BY r.popularity DESC,r.key LIMIT ?
+		) AS typed_credits`)
+		args = append(args, person, string(typ), limit)
 	}
-	in, args := personTypeArgs(person, types)
-	return `SELECT r.key,r.popularity FROM catalog_person_title_rank r
-		CROSS JOIN catalog_titles t ON t.key=r.key
-		WHERE r.person_tmdb=? AND r.type IN (` + in + `) AND t.adult=0 AND ` + searchWithoutAlias("r.key") + `
-		ORDER BY r.popularity DESC,r.key LIMIT ?`, append(args, limit)
+	// An item below the page in its own type cannot reach the merged page.
+	return strings.Join(sources, " UNION ALL ") + " ORDER BY popularity DESC,key LIMIT ?", append(args, limit)
 }

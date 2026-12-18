@@ -94,7 +94,7 @@ func (c *Catalog) personCredits(ctx context.Context, persons []int64, types []co
 			if p <= 0 {
 				continue
 			}
-			q, a := c.personCreditKeysSQL(p, types, limit)
+			q, a := personCreditKeysSQL(p, types, limit)
 			join, where := "", ""
 			if withTitles {
 				join = ` CROSS JOIN catalog_titles t`

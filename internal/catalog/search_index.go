@@ -398,7 +398,7 @@ func (c *Catalog) PersonCreditKeys(ctx context.Context, person int64, types []co
 	if person <= 0 || limit <= 0 || len(types) == 0 {
 		return nil, nil
 	}
-	q, args := c.personCreditKeysSQL(person, types, limit)
+	q, args := personCreditKeysSQL(person, types, limit)
 	rows, err := c.db.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
@@ -560,18 +560,4 @@ func (c *Catalog) PersonByTMDB(ctx context.Context, person int64) (core.Person, 
 		return core.Person{}, nil, 0, err
 	}
 	return core.Person{TMDB: person, Name: name, ThumbPath: thumb}, kinds, core.RatingKey(key), nil
-}
-
-func personCreditKeysSQL(person int64, types []core.MediaType, limit int) (string, []any) {
-	in := make([]string, 0, len(types))
-	args := []any{person}
-	for _, t := range types {
-		in = append(in, "?")
-		args = append(args, string(t))
-	}
-	args = append(args, limit)
-	q := `SELECT DISTINCT t.key, t.popularity FROM catalog_credits cr CROSS JOIN catalog_titles t
-		WHERE t.key=cr.key AND cr.person_tmdb=? AND t.adult=0 AND ` + searchWithoutAlias("t.key") + ` AND t.type IN (` + strings.Join(in, ",") + `)
-		ORDER BY t.popularity DESC, t.key LIMIT ?`
-	return q, args
 }
