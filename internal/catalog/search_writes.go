@@ -228,36 +228,14 @@ func (c *Catalog) searchKeys(q searchQuery, wantMovie, wantShow bool, n int, sco
 }
 
 func (c *Catalog) searchKeyRanks(q searchQuery, wantMovie, wantShow bool, n int, scoped bool, names func(core.Title) TitleNameRank) ([]core.RatingKey, map[core.RatingKey]float64, map[core.RatingKey]string, bool) {
-	// Only local catalogue matching requires literal sequel terms.
-	// Provider results can answer aliases absent from the local names.
-	q.literalSequels = true
-	if q.yearless != nil {
-		yearless := *q.yearless
-		yearless.literalSequels = true
-		q.yearless = &yearless
-	}
 	st := &c.searchIx
 	st.freshMu.RLock()
 	defer st.freshMu.RUnlock()
 	ix := st.ix.Load()
+	hits := st.rankedLexiconHits(ix, q, wantMovie, wantShow, n, names != nil)
 	baseVisible := func(t uint32) bool { return st.latest[ix.keys[t]] == 0 }
 	segmentVisible := func(segment *searchSegment, t uint32) bool {
 		return st.latest[segment.ix.keys[t]] == segment.version[t]
-	}
-	gather := func(query searchQuery) []indexHit {
-		hits := ix.titleHits(query, wantMovie, wantShow, baseVisible)
-		for _, segment := range st.fresh {
-			hits = append(hits, segment.ix.titleHits(query, wantMovie, wantShow, func(t uint32) bool {
-				return segmentVisible(segment, t)
-			})...)
-		}
-		return hits
-	}
-	var hits []indexHit
-	if names == nil {
-		hits = rankTitleHits(q, n, gather)
-	} else {
-		hits = rankAllTitleHits(q, gather)
 	}
 	scores := make(map[core.RatingKey]float64, len(hits))
 	exact := make(map[core.RatingKey]string)
@@ -293,4 +271,32 @@ func (c *Catalog) searchKeyRanks(q searchQuery, wantMovie, wantShow bool, n int,
 		}
 	}
 	return keys, scores, exact, requiresTitleRows
+}
+
+// rankedLexiconHits reads an already-published lexicon and its write
+// segments. The caller holds freshMu for the lifetime of this lookup.
+func (st *searchIndexState) rankedLexiconHits(ix *titleIndex, q searchQuery, wantMovie, wantShow bool, n int, all bool) []indexHit {
+	// Local matching requires literal sequel terms. Providers may know
+	// aliases absent from the lexicon.
+	q.literalSequels = true
+	if q.yearless != nil {
+		yearless := *q.yearless
+		yearless.literalSequels = true
+		q.yearless = &yearless
+	}
+	gather := func(query searchQuery) []indexHit {
+		hits := ix.titleHits(query, wantMovie, wantShow, func(t uint32) bool {
+			return st.latest[ix.keys[t]] == 0
+		})
+		for _, segment := range st.fresh {
+			hits = append(hits, segment.ix.titleHits(query, wantMovie, wantShow, func(t uint32) bool {
+				return st.latest[segment.ix.keys[t]] == segment.version[t]
+			})...)
+		}
+		return hits
+	}
+	if all {
+		return rankAllTitleHits(q, gather)
+	}
+	return rankTitleHits(q, n, gather)
 }
