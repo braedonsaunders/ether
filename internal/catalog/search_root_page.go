@@ -115,7 +115,7 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 	}
 	var credits string
 	var creditArgs []any
-	if len(filters) > 0 && !IsStoredTitleIDSearch(query) {
+	if len(filters) > 0 && !IsStoredTitleIDSearch(query) && !IsPersonIDSearch(query) {
 		credits, creditArgs, err = c.searchCreditRanks(ctx, query)
 		if err != nil {
 			return page, err
@@ -392,7 +392,7 @@ func (c *Catalog) StoredRootSearchPage(ctx context.Context, query string, types 
 	var keys []core.TitleSearchKey
 	var live []core.Title
 	if len(filters) > 0 {
-		if IsStoredTitleIDSearch(query) {
+		if IsStoredTitleIDSearch(query) || IsPersonIDSearch(query) {
 			hits, err := c.searchByTitleID(ctx, parseSearchTitleID(query),
 				slices.Contains(types, core.TypeMovie), slices.Contains(types, core.TypeShow))
 			if err != nil {
@@ -419,7 +419,15 @@ func (c *Catalog) StoredRootSearchPage(ctx context.Context, query string, types 
 		}
 	}
 	live = append(live, pluginLive...)
+	personID := IsPersonIDSearch(query)
+	if personID {
+		limit = min(limit, max(0, PersonSearchLimit-offset))
+	}
 	page, err := c.readSearchRootPage(ctx, query, keys, live, filters, pluginRanks, order, offset, limit)
+	if personID {
+		page.Total = min(page.Total, PersonSearchLimit)
+		page.ExactTitlePrefix = min(page.ExactTitlePrefix, page.Total)
+	}
 	return page, true, err
 }
 

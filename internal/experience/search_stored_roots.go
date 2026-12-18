@@ -206,7 +206,8 @@ func (s *Service) searchStoredRoots(ctx context.Context, v *core.User, query str
 		return s.filterTitleCandidates(ctx, v, allowed, q)
 	}
 	page, ok, err := s.d.StoredRootSearchPage(ctx, query, types, filters, order, max(0, q.Offset), limit, pluginRanks, pluginLive, authorizeLive)
-	if err != nil || !ok || !pluginScope && !catalog.IsStoredTitleIDSearch(query) && page.Total == 0 {
+	idQuery := catalog.IsStoredTitleIDSearch(query) || catalog.IsPersonIDSearch(query)
+	if err != nil || !ok || !pluginScope && !idQuery && page.Total == 0 {
 		return frontend.SearchPage{}, false, false, err
 	}
 	var pluginKeys []core.RatingKey
@@ -235,7 +236,7 @@ func (s *Service) searchStoredRoots(ctx context.Context, v *core.User, query str
 		page.Items = items
 	}
 	confident := page.Named
-	if !pluginScope && !catalog.IsStoredTitleIDSearch(query) && !confident && len(core.FoldSearchWords(query)) >= 2 {
+	if !pluginScope && !idQuery && !confident && len(core.FoldSearchWords(query)) >= 2 {
 		// Multiword searches may have an existing descriptive answer.
 		return frontend.SearchPage{}, false, false, nil
 	}
