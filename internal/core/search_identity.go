@@ -6,6 +6,7 @@ type CanonicalSearchPage struct {
 	Items            []Title
 	Total            int
 	ExactTitlePrefix int
+	Named            bool
 }
 
 // TitleSearchKey carries a stored root's relevance without loading the
@@ -41,3 +42,7 @@ type StoredPluginSearchRank struct {
 	SQL  string
 	Args []any
 }
+
+// SearchProviderLimit bounds each provider contribution independently of
+// client pagination, so count-only requests share the same provider result.
+const SearchProviderLimit = 100

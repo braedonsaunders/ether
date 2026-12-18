@@ -1075,7 +1075,7 @@ func (c *Catalog) browseConditions(f core.Filter, membershipOnly bool, tier brow
 			args = append(args, values...)
 		}
 	} else if !membershipOnly {
-		if tier != browseMirrored && cfg.ShowUpcomingMovies && f.RuleVisibility == "" && (f.Type == "" || f.Type == core.TypeMovie) {
+		if !f.SearchVisibility && tier != browseMirrored && cfg.ShowUpcomingMovies && f.RuleVisibility == "" && (f.Type == "" || f.Type == core.TypeMovie) {
 			upcoming := "t.type='movie' AND t.release_known=1 AND t.released_ts>? AND ((CAST(? AS DOUBLE PRECISION)<=0 AND ?<=0) OR (CAST(? AS DOUBLE PRECISION)>0 AND t.popularity>=?) OR (?>0 AND t.vote_count>=?))"
 			if tier == browseUpcomingOutsideMirror {
 				conds = append(conds, "NOT "+c.orPlaybackPin("t", browsableTitlePredicate), upcoming)
@@ -1083,7 +1083,7 @@ func (c *Catalog) browseConditions(f core.Filter, membershipOnly bool, tier brow
 				conds = append(conds, c.orPlaybackPin("t", "(t.browsable=1 OR ("+upcoming+"))"))
 			}
 			args = append(args, nowTS, cfg.MinPopularity, cfg.MinVotes, cfg.MinPopularity, cfg.MinPopularity, cfg.MinVotes, cfg.MinVotes)
-		} else {
+		} else if !f.SearchVisibility {
 			conds = append(conds, c.orPlaybackPin("t", browsableTitlePredicate))
 		}
 		conds = append(conds, "t.adult=0")
@@ -1092,8 +1092,14 @@ func (c *Catalog) browseConditions(f core.Filter, membershipOnly bool, tier brow
 		// The Postgres driver binds Go bools as 0/1 for the BIGINT flag
 		// columns; a bare `AND ?` would make Postgres infer boolean and reject
 		// the int. Compare the flag numerically with an int argument instead.
-		conds = append(conds, c.orPlaybackPin("t", "(t.release_known=1 AND (t.released_ts<=? OR (t.type='movie' AND ?<>0)))"))
-		args = append(args, nowTS, flagInt(cfg.ShowUpcomingMovies))
+		if f.SearchVisibility {
+			released, values := c.searchRootReleaseSQL("t")
+			conds = append(conds, c.orPlaybackPin("t", released))
+			args = append(args, values...)
+		} else {
+			conds = append(conds, c.orPlaybackPin("t", "(t.release_known=1 AND (t.released_ts<=? OR (t.type='movie' AND ?<>0)))"))
+			args = append(args, nowTS, flagInt(cfg.ShowUpcomingMovies))
+		}
 		if gc, ga := c.browseGateConds(f, nowTS); len(gc) > 0 {
 			gate, ga := c.gateWithPlaybackPins("t", "("+strings.Join(gc, " AND ")+")", f, nowTS, ga)
 			conds = append(conds, gate)
@@ -1237,7 +1243,7 @@ func (c *Catalog) browseConditions(f core.Filter, membershipOnly bool, tier brow
 	}
 	// Rule browsing gates like everything else: its totals must match the
 	// titles queryTitles hands back, which never include ungated movies.
-	if !owned && !iptvOnly && !membershipOnly && cfg.ReleaseMode == config.ModeDigital && !(f.DigitalDiscovery && f.HiddenMovieSeq != 0) {
+	if !owned && !iptvOnly && !membershipOnly && cfg.ReleaseMode == config.ModeDigital && (f.SearchVisibility || !(f.DigitalDiscovery && f.HiddenMovieSeq != 0)) {
 		gateSQL := homeReleaseSQL("t")
 		if cfg.ShowUpcomingMovies {
 			gateSQL = "(t.type='movie' AND t.release_known=1 AND t.released_ts>? OR (" + gateSQL + "))"
@@ -1738,7 +1744,7 @@ func (c *Catalog) browseConditions(f core.Filter, membershipOnly bool, tier brow
 			}
 		}
 	}
-	if !owned && !membershipOnly && f.RuleVisibility == "" {
+	if !owned && !membershipOnly && !f.SearchVisibility && f.RuleVisibility == "" {
 		// The unary plus keeps "released by now" (nearly every title) from
 		// steering the plan: without planner statistics SQLite took it as a
 		// selective range on catalog_titles_type_browse_count and sorted the
@@ -1762,14 +1768,14 @@ func (c *Catalog) browseConditions(f core.Filter, membershipOnly bool, tier brow
 }
 
 func (c *Catalog) browseViewerRules(f core.Filter) ([]string, []any) {
-	policy := c.libraryViewerPolicy(f, f.CatalogViewerID, false)
+	policy := c.libraryViewerPolicy(f, f.CatalogViewerID, f.SearchVisibility)
 	if policy == nil {
 		return nil, nil
 	}
 	clause, args := c.policySQLShown(f, policy)
 	conds := []string{clause}
 	// Strict viewers cannot see rows whose missing facts make a rule undecidable.
-	if !policy.Passive() && c.strictViewer(f.CatalogViewerID, f.MaxContentRating != "") {
+	if !policy.Passive() && c.strictViewer(f.CatalogViewerID, f.MaxContentRating != "" || f.SearchRestricted) {
 		if unknown := policy.SQLUndecidable(); unknown != "0=1" {
 			conds = append(conds, "NOT (t.detail=0 AND "+unknown+")")
 		}

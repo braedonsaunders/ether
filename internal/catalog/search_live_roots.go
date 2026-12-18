@@ -10,10 +10,8 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
-func (c *Catalog) liveSearchRoots(ctx context.Context, query string, types []core.MediaType, limit int) []core.Title {
-	if limit <= 0 {
-		return nil
-	}
+func (c *Catalog) liveSearchRoots(ctx context.Context, query string, types []core.MediaType) []core.Title {
+	const limit = core.SearchProviderLimit
 	movie := slices.Contains(types, core.TypeMovie)
 	show := slices.Contains(types, core.TypeShow)
 	if !movie && !show {

@@ -10,7 +10,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
 )
@@ -26,15 +25,26 @@ func (c *Catalog) searchRootAdmission(ctx context.Context, filters []core.Filter
 	var args []any
 	for _, requested := range filters {
 		f := c.viewerPaging(ctx, requested)
-		// Search credit-name conditions compare the credit as displayed.
-		// Browse name lookup uses a person-wide alias index, which can also
-		// admit a differently named credit for that same person.
+		f.SearchVisibility = true
+		f.SearchRestricted = core.CatalogViewerRestricted(ctx)
+		switch f.Type {
+		case core.TypeEpisode, core.TypeSeason:
+			condition, values, err := c.searchChildAdmission(f)
+			if err != nil {
+				return "", nil, err
+			}
+			alternatives = append(alternatives, condition)
+			args = append(args, values...)
+			continue
+		}
+		// Search credit-name conditions use the displayed credit. Browse's
+		// person-wide name index can admit credits under other names.
 		credits := f.Credits
 		if len(credits) > 0 {
 			f.Credits = nil
 			f.Person = 0
 		}
-		where, values, err := c.browseWhereForCandidates(f, true, browseAllTiers, cfg, now, false, true)
+		where, values, err := c.browseWhereForCandidates(f, false, browseAllTiers, cfg, now, false, true)
 		if err != nil {
 			return "", nil, err
 		}
@@ -46,69 +56,34 @@ func (c *Catalog) searchRootAdmission(ctx context.Context, filters []core.Filter
 				values = append(values, bind...)
 			}
 		}
-		if policy := c.libraryViewerPolicy(f, f.CatalogViewerID, true); !policy.Passive() {
-			shown, policyArgs := c.policySQLShown(f, policy)
-			conds = append(conds, shown)
-			values = append(values, policyArgs...)
-			if c.strictViewer(f.CatalogViewerID, core.CatalogViewerRestricted(ctx)) {
-				if unknown := policy.ForDialect(store.DialectOf(c.db)).SQLUndecidable(); unknown != "0=1" {
-					conds = append(conds, "NOT (t.detail=0 AND "+unknown+")")
-				}
-			}
-		}
-		if f.Type == core.TypeSeason || f.Type == core.TypeEpisode {
-			parent := core.Filter{
-				Type: core.TypeShow, CatalogViewerID: f.CatalogViewerID,
-				MaxContentRating: f.MaxContentRating, MinContentRating: f.MinContentRating,
-				ContentRatings: f.ContentRatings, ExcludeContentRatings: f.ExcludeContentRatings,
-				ExcludeGenres: f.ExcludeGenres, ExcludeKeywords: f.ExcludeKeywords,
-				RequireViewerTags: f.RequireViewerTags, ExcludeTags: f.ExcludeTags,
-			}
-			parentWhere, parentArgs, err := c.browseWhereForCandidates(parent, true, browseAllTiers, cfg, now, false, true)
-			if err != nil {
-				return "", nil, err
-			}
-			parentWhere += " AND t.adult=0"
-			if rules := c.libraryViewerPolicy(parent, f.CatalogViewerID, true); !rules.Passive() {
-				shown, shownArgs := c.policySQLShown(parent, rules)
-				parentWhere += " AND " + shown
-				parentArgs = append(parentArgs, shownArgs...)
-				if c.strictViewer(f.CatalogViewerID, core.CatalogViewerRestricted(ctx)) {
-					if unknown := rules.ForDialect(store.DialectOf(c.db)).SQLUndecidable(); unknown != "0=1" {
-						parentWhere += " AND NOT (t.detail=0 AND " + unknown + ")"
-					}
-				}
-			}
-			conds = append(conds, "EXISTS (SELECT 1 FROM catalog_titles parent WHERE parent.key=t.show_key AND "+
-				"EXISTS (SELECT 1 FROM catalog_titles t WHERE t.key=parent.key AND "+parentWhere+"))")
-			values = append(values, parentArgs...)
-			if f.Type == core.TypeSeason {
-				conds = append(conds, "(t.child_count>0 OR t.manual_type='season')")
-			}
-		}
-		if !ownedLibrarySource(f) {
-			released, releaseArgs := c.searchRootReleaseSQL("t")
-			conds = append(conds, released)
-			values = append(values, releaseArgs...)
-			gate, gateArgs := c.searchGateConds(WithGateFilter(ctx, f), "t")
-			if gate != "" {
-				conds = append(conds, gate)
-				values = append(values, gateArgs...)
-			}
-			if cfg.ReleaseMode == config.ModeDigital && !f.DigitalDiscovery {
-				digital := homeReleaseSQL("t")
-				if cfg.ShowUpcomingMovies {
-					digital = "(t.type='movie' AND t.release_known=1 AND t.released_ts>?) OR (" + digital + ")"
-					values = append(values, now)
-				}
-				conds = append(conds, "("+digital+")")
-				values = append(values, homeReleaseCutoff(c.now()), homeReleaseDeadline(c.now(), cfg.HomeReleaseOffsetDays))
-			}
-		}
 		alternatives = append(alternatives, "("+strings.Join(conds, " AND ")+")")
 		args = append(args, values...)
 	}
 	return "t.adult=0 AND " + searchWithoutAlias("t.key") + " AND (" + strings.Join(alternatives, " OR ") + ")", args, nil
+}
+
+// searchChildAdmission uses the same parent split, inherited visibility,
+// source membership and child watch-state compiler as episode/season browse.
+func (c *Catalog) searchChildAdmission(f core.Filter) (string, []any, error) {
+	if f.ChildVisibility == nil {
+		policy := f
+		f.ChildVisibility = &policy
+	}
+	alias := "e"
+	var where string
+	var args []any
+	var err error
+	if f.Type == core.TypeEpisode {
+		where, args, err = c.storedEpisodesWhere(f)
+	} else {
+		alias = "s"
+		where, args, err = c.storedSeasonsWhere(f, false)
+	}
+	if err != nil {
+		return "", nil, err
+	}
+	return "EXISTS (SELECT 1 FROM catalog_titles " + alias + " JOIN catalog_titles t ON t.key=" + alias +
+		".show_key WHERE " + alias + ".key=r.key AND " + where + ")", args, nil
 }
 
 func (c *Catalog) searchRootKeySourceSQL() string {
@@ -146,25 +121,31 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 		return page, nil
 	}
 	prefix := "WITH native AS (" + c.searchRootKeySourceSQL() + ")"
-	union := "SELECT key,name_rank,score,0 AS credited FROM native"
+	union := "SELECT key,name_rank,score,CAST(NULL AS INTEGER) AS tier,CAST(NULL AS DOUBLE PRECISION) AS ceiling FROM native"
 	if credits != "" {
 		prefix += ", " + credits
-		union += " UNION ALL SELECT key,name_rank,score,1 FROM credit_ranks"
+		union += " UNION ALL SELECT key,name_rank,score,tier,ceiling FROM credit_ranks"
 	}
 	prefix += ", hits AS (" + union + "), ranks AS (SELECT key,MAX(name_rank) AS name_rank," +
-		"MAX(CASE WHEN credited=0 THEN score END) AS native_score,MAX(CASE WHEN credited=1 THEN score END) AS credit_score FROM hits GROUP BY key) "
+		"MAX(CASE WHEN tier IS NULL THEN score END) AS native_score,MAX(CASE WHEN tier IS NOT NULL THEN score END) AS credit_score," +
+		"MAX(tier) AS credit_tier,MAX(ceiling) AS credit_ceiling FROM hits GROUP BY key) "
 	args := append([]any{string(raw)}, creditArgs...)
 	nativeMatch := " FROM ranks r JOIN catalog_titles t ON t.key=r.key WHERE " + where
 	sortNumber, sortTitle := searchOrderProjection(order)
 	admitted := func(affinity string) string {
 		union := "SELECT t.key,r.name_rank,r.native_score,r.credit_score,t.popularity," + sortNumber +
-			" AS sort_num," + sortTitle + " AS sort_title," + affinity + " AS affinity" + nativeMatch
+			" AS sort_num," + sortTitle + " AS sort_title," + affinity + " AS affinity,r.credit_tier,r.credit_ceiling,0 AS plugin" + nativeMatch
 		for _, source := range pluginRanks {
-			union += " UNION ALL SELECT p.key,p.name_rank,p.score,NULL,p.popularity,0.0,'',0 FROM (" + source.SQL + ") p"
+			union += " UNION ALL SELECT p.key,p.name_rank,p.score,NULL,p.popularity,0.0,'',0,NULL,NULL,1 FROM (" + source.SQL + ") p"
 		}
-		return prefix + ", admitted AS MATERIALIZED (" + union + ") "
+		// Weak credits fill a short title result. Coverage is query-wide:
+		// later pages and count-only reads make the same decision.
+		return prefix + ", admitted AS MATERIALIZED (" + union + "), coverage AS (" +
+			"SELECT COUNT(*)>=50 AS covered FROM admitted WHERE native_score>=0.50 AND plugin=0), eligible AS (" +
+			"SELECT admitted.*,CASE WHEN NOT coverage.covered OR credit_tier>=3 THEN credit_score END AS eligible_credit_score " +
+			"FROM admitted CROSS JOIN coverage WHERE native_score IS NOT NULL OR NOT coverage.covered OR credit_tier>=3) "
 	}
-	match := " FROM admitted r"
+	match := " FROM eligible r"
 	db := c.metadataReader(ctx)
 	liveRanks, err := c.rankLiveSearchRoots(ctx, query, live)
 	if err != nil {
@@ -175,9 +156,11 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 		countArgs = append(countArgs, source.Args...)
 	}
 	countArgs = append(countArgs, int(core.ExactTitleName))
-	countSQL := "SELECT COUNT(*),COUNT(CASE WHEN r.name_rank=? THEN 1 END)"
+	countSQL := "SELECT COUNT(*),COUNT(CASE WHEN r.name_rank=? THEN 1 END)," +
+		"CASE WHEN COUNT(CASE WHEN r.name_rank>0 OR r.native_score>=0.83 OR r.eligible_credit_score>=0.83 THEN 1 END)>0 THEN 1 ELSE 0 END"
 	var matchedLive []byte
-	dest := []any{&page.Total, &page.ExactTitlePrefix}
+	var named int
+	dest := []any{&page.Total, &page.ExactTitlePrefix, &named}
 	if len(liveRanks) > 0 {
 		keys := make([]core.RatingKey, len(liveRanks))
 		for i, row := range liveRanks {
@@ -197,6 +180,7 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 	if err := db.QueryRowContext(ctx, admitted("0")+countSQL+match, countArgs...).Scan(dest...); err != nil {
 		return page, err
 	}
+	page.Named = named != 0
 	if len(matchedLive) > 0 {
 		var found [][2]int64
 		if err := json.Unmarshal(matchedLive, &found); err != nil {
@@ -207,6 +191,7 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 			members[core.RatingKey(row[0])] = core.TitleNameRank(row[1])
 		}
 		for _, row := range liveRanks {
+			page.Named = page.Named || row.nameRank > 0 || row.score >= 0.83
 			if existing, ok := members[row.key]; !ok {
 				page.Total++
 				if row.nameRank == core.ExactTitleName {
@@ -229,13 +214,18 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 		viewer = core.CatalogViewerID(ctx)
 	}
 	affinitySQL, affinityArgs := searchPageAffinitySQL(viewer)
-	score := `CASE WHEN native_score IS NULL THEN credited WHEN credit_score IS NULL THEN native
+	score := `CASE WHEN native_score IS NULL THEN credited WHEN eligible_credit_score IS NULL THEN native
 		WHEN native>credited THEN native ELSE credited END`
+	minimum := "MIN"
+	if store.DialectOf(c.db) == store.Postgres {
+		minimum = "LEAST"
+	}
 	pageSQL := admitted(affinitySQL) + `, scored AS (
-			SELECT key,name_rank,popularity,native_score,credit_score,sort_num,sort_title,
+			SELECT key,name_rank,popularity,native_score,eligible_credit_score,sort_num,sort_title,
 			native_score+CASE affinity WHEN 2 THEN 0.06 WHEN 1 THEN 0.04 ELSE 0 END AS native,
-			credit_score+CASE affinity WHEN 2 THEN 0.0006 WHEN 1 THEN 0.0003 ELSE 0 END AS credited
-			FROM admitted
+			CASE WHEN eligible_credit_score IS NOT NULL THEN ` + minimum + `(credit_ceiling,
+				eligible_credit_score+CASE affinity WHEN 2 THEN 0.0006 WHEN 1 THEN 0.0003 ELSE 0 END) END AS credited
+			FROM eligible
 		)
 		SELECT key,name_rank,popularity,sort_num,sort_title,` + score + ` AS score FROM scored
 		ORDER BY name_rank DESC,` + searchPageOrderSQL(order, store.DialectOf(c.db)) + ` LIMIT ? OFFSET ?`
@@ -355,7 +345,7 @@ func (c *Catalog) rankLiveSearchRoots(ctx context.Context, query string, live []
 // StoredRootSearchPage uses the key-only reader when this request can be
 // answered by the stored title lexicon. The caller keeps the general search
 // entry point for sources and query modes not represented by these keys.
-func (c *Catalog) StoredRootSearchPage(ctx context.Context, query string, types []core.MediaType, filters []core.Filter, order core.SearchPageOrder, offset, limit, liveLimit int,
+func (c *Catalog) StoredRootSearchPage(ctx context.Context, query string, types []core.MediaType, filters []core.Filter, order core.SearchPageOrder, offset, limit int,
 	pluginRanks []core.StoredPluginSearchRank, pluginLive []core.Title, authorizeLive func(context.Context, []core.Title) ([]core.Title, error)) (core.CanonicalSearchPage, bool, error) {
 	if len(c.sourceSearches(slices.Contains(types, core.TypeMovie), slices.Contains(types, core.TypeShow))) > 0 {
 		return core.CanonicalSearchPage{}, false, nil
@@ -392,7 +382,7 @@ func (c *Catalog) StoredRootSearchPage(ctx context.Context, query string, types 
 		return core.CanonicalSearchPage{}, false, nil
 	}
 
-	live := c.liveSearchRoots(ctx, query, types, liveLimit)
+	live := c.liveSearchRoots(ctx, query, types)
 	var err error
 	if len(live) > 0 && authorizeLive != nil {
 		live, err = authorizeLive(ctx, live)

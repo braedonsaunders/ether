@@ -85,7 +85,7 @@ func (c *Catalog) readChildSearchLexiconBatch(ctx context.Context, ix *childSear
 	}
 	for i := first; i < len(ix.titles); i++ {
 		t := &ix.titles[i]
-		names := append([]string{t.title, t.original}, t.aliases...)
+		names := append([]string{t.title, t.original, t.english}, t.aliases...)
 		for _, name := range names {
 			lower := strings.ToLower(name)
 			for j := 0; j+3 <= len(lower); j++ {
@@ -139,7 +139,7 @@ func (ix *childSearchLexicon) search(query string, types []core.MediaType, named
 			contains := func(name string) bool {
 				return strings.Contains(strings.ToLower(name), needle)
 			}
-			if !contains(t.title) && !contains(t.original) && !slices.ContainsFunc(t.aliases, contains) {
+			if !contains(t.title) && !contains(t.original) && !contains(t.english) && !slices.ContainsFunc(t.aliases, contains) {
 				continue
 			}
 			lexeme := core.Title{

@@ -146,6 +146,7 @@ func (s *Service) searchSQLite(ctx context.Context, q SearchQuery, tokens []stri
 	}
 	var titleMatch, otherMatch string
 	if !small && len(tokens) > 1 {
+		matchExpr := buildSQLiteFTSMatch(tokens)
 		titleMatch = "title : (" + matchExpr + ")"
 		otherMatch = "(" + matchExpr + ") NOT (" + titleMatch + ")"
 	}

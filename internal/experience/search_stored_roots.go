@@ -130,6 +130,7 @@ func (s *Service) searchStoredRoots(ctx context.Context, v *core.User, query str
 				base.ExtraRules = nil
 			}
 			base.Type = typ
+			base.SearchRegularEpisodes = q.RegularEpisodesOnly
 			filter, none := applyViewerBrowseFilter(base, v, ex, typ)
 			if none {
 				continue
@@ -166,7 +167,7 @@ func (s *Service) searchStoredRoots(ctx context.Context, v *core.User, query str
 		}
 		return s.filterTitleCandidates(ctx, v, allowed, q)
 	}
-	page, ok, err := s.d.StoredRootSearchPage(ctx, query, types, filters, order, max(0, q.Offset), limit, q.Limit, pluginRanks, pluginLive, authorizeLive)
+	page, ok, err := s.d.StoredRootSearchPage(ctx, query, types, filters, order, max(0, q.Offset), limit, pluginRanks, pluginLive, authorizeLive)
 	if err != nil || !ok || page.Total == 0 {
 		return frontend.SearchPage{}, false, false, err
 	}
@@ -206,7 +207,7 @@ func (s *Service) searchStoredRoots(ctx context.Context, v *core.User, query str
 			return frontend.SearchPage{}, false, false, err
 		}
 	}
-	confident := namesTitle(query, page.Items)
+	confident := page.Named
 	if !confident && len(core.FoldSearchWords(query)) >= 2 {
 		// Multiword searches may have an existing descriptive answer.
 		return frontend.SearchPage{}, false, false, nil

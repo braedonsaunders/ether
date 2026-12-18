@@ -130,6 +130,8 @@ func splitStoredFilter(f core.Filter, childKind core.KeyKind) (show core.Filter,
 		Topic:                   f.Topic,
 		LocalOnly:               f.LocalOnly,
 		CatalogCandidates:       f.CatalogCandidates,
+		SearchVisibility:        f.SearchVisibility,
+		SearchRestricted:        f.SearchRestricted,
 		ManualLibraryID:         f.ManualLibraryID,
 		CatalogViewerID:         f.CatalogViewerID,
 		CatalogRuleRevision:     f.CatalogRuleRevision,
@@ -202,6 +204,9 @@ func splitStoredFilter(f core.Filter, childKind core.KeyKind) (show core.Filter,
 func (c *Catalog) childFilterConds(alias string, f core.Filter, childExclude []core.RatingKey) ([]string, []any) {
 	var conds []string
 	var args []any
+	if f.SearchRegularEpisodes && alias == "e" {
+		conds = append(conds, alias+".season<>0")
+	}
 	if f.HideSpecialsInIndex {
 		name := alias + ".season_title"
 		if alias == "s" {
@@ -1378,7 +1383,9 @@ func (c *Catalog) storedSeasonsWhere(f core.Filter, probeParent bool) (string, [
 	} else {
 		conds = []string{"s.type='season'", "s.adult=0", "(" + c.seasonDates("s", c.now().Unix()).listable + ")"}
 	}
-	conds = append(conds, fmt.Sprintf("s.key>%d AND s.key<%d", seasonKeyStart, seasonKeyEnd))
+	if !f.SearchVisibility {
+		conds = append(conds, fmt.Sprintf("s.key>%d AND s.key<%d", seasonKeyStart, seasonKeyEnd))
+	}
 	cConds, cArgs := c.childFilterConds("s", f, childExclude)
 	conds = append(conds, cConds...)
 	outArgs = append(outArgs, cArgs...)
@@ -1390,6 +1397,15 @@ func (c *Catalog) storedSeasonsWhere(f core.Filter, probeParent bool) (string, [
 		conds = append(conds, seasonCond)
 		outArgs = append(outArgs, seasonArgs...)
 	}
+	if f.SearchVisibility {
+		visibility, args := c.childVisibilityCondsOn(f.ChildVisibility, childCols{
+			rating: "s.content_rating", rank: "s.content_rating_rank", collection: "s.collection_name", key: "s.key",
+		})
+		conds = append(conds, visibility...)
+		outArgs = append(outArgs, args...)
+		// The caller supplies the parent join so both aliases are in scope.
+	}
+
 	if f.Group != nil {
 		clause, a, err := c.compileBrowseGroup(f.Group, "s", core.KindSeason, core.TypeShow)
 		if err != nil {

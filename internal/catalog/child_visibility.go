@@ -73,8 +73,8 @@ func (c *Catalog) childVisibilityCondsOn(p *core.Filter, e childCols) ([]string,
 	}
 	if len(p.ContentRatings) > 0 || len(p.ExcludeContentRatings) > 0 {
 		conds = append(conds, sqlBlockUncertifiedAdult("t"))
-		if e.key == "e.key" {
-			conds = append(conds, sqlBlockUncertifiedAdult("e"))
+		if e.key == "e.key" || e.key == "s.key" {
+			conds = append(conds, sqlBlockUncertifiedAdult(strings.TrimSuffix(e.key, ".key")))
 		}
 	}
 	if len(p.ContentRatings) > 0 {

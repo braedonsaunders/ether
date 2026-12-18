@@ -48,7 +48,7 @@ func (c *KindCatalog) StoredPluginSearchRanks(ctx context.Context, lib core.Libr
 	plan := pluginitems.SearchQuery{
 		NoTotal: true, Query: strings.TrimSpace(query), Policy: policy, LibraryID: rec.LibraryID,
 		ViewerID: core.CatalogViewerID(ctx), Levels: levels, Watched: q.Watched,
-		Facets: mapFilterToFacets(rec.Decl, q.Filter), Limit: min(max(1, q.Limit), pluginitems.MaxBrowseLimit),
+		Facets: mapFilterToFacets(rec.Decl, q.Filter), Limit: min(core.SearchProviderLimit, pluginitems.MaxBrowseLimit),
 	}
 	rank, ok, err := c.items.StoredSearchRanks(ctx, plan, pluginTitleRankPolicy(rec, lib, q, viewer), q.Resumable)
 	if err != nil || !ok || !rec.Decl.Browse.LiveSearch || c.mgr == nil {
