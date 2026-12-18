@@ -62,13 +62,9 @@ func (s *Service) readLocalMovies(ctx context.Context, v *core.User, lib core.Li
 	ctx = core.WithCatalogViewer(ctx, v)
 	filter := s.libraryBrowseFilter(ctx, v, lib, core.Filter{Type: core.TypeMovie, MaxContentRating: v.MaxContentRating})
 	filter.Type = core.TypeMovie
-	out := make(map[core.RatingKey]core.Title)
-	for batch := range slices.Chunk(keys, 200) {
-		titles, err := s.d.LocalMovieTitles(ctx, v, filter, batch)
-		if err != nil {
-			return nil, err
-		}
-		maps.Copy(out, titles)
+	out, err := s.d.LocalMovieTitles(ctx, v, filter, keys)
+	if err != nil {
+		return nil, err
 	}
 	if s.d.StepAside != nil && len(out) > 0 {
 		titles := slices.Collect(maps.Values(out))
