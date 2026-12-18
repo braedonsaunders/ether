@@ -139,8 +139,20 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 	admitted := func(sortNumber, sortTitle, affinity string) string {
 		union := "SELECT t.key,r.name_rank,r.native_score,r.credit_score,t.popularity," + sortNumber +
 			" AS sort_num," + sortTitle + " AS sort_title," + affinity + " AS affinity,r.credit_tier,r.credit_ceiling,0 AS plugin" + nativeMatch
-		for _, source := range pluginRanks {
-			union += " UNION ALL SELECT p.key,p.name_rank,p.score,NULL,p.popularity,0.0,'',0,NULL,NULL,1 FROM (" + source.SQL + ") p"
+		if len(pluginRanks) > 0 {
+			var sources []string
+			for _, source := range pluginRanks {
+				sources = append(sources, "SELECT p.key,p.name_rank,p.score,p.popularity FROM ("+source.SQL+") p")
+			}
+			plugins := strings.Join(sources, " UNION ALL ")
+			if len(sources) > 1 {
+				// Multiple published views can admit the same backing plugin
+				// item. Retain the first rank for its stable item key.
+				plugins = "SELECT key,name_rank,score,popularity FROM (SELECT matches.*," +
+					"ROW_NUMBER() OVER (PARTITION BY key ORDER BY name_rank DESC,score DESC,popularity DESC) AS pick FROM (" +
+					plugins + ") matches) ranked WHERE pick=1"
+			}
+			union += " UNION ALL SELECT p.key,p.name_rank,p.score,NULL,p.popularity,0.0,'',0,NULL,NULL,1 FROM (" + plugins + ") p"
 		}
 		// Weak credits fill a short title result. Coverage is query-wide:
 		// later pages and count-only reads make the same decision.

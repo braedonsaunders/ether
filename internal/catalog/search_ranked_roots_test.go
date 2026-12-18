@@ -109,3 +109,19 @@ func TestStoredChildSearchSharesParentAdmissionAndSpecials(t *testing.T) {
 		t.Fatalf("episodes of excluded show = %+v, %v; want zero", page, err)
 	}
 }
+
+func TestStoredPluginSearchCountsAnItemOnceAcrossLibraries(t *testing.T) {
+	c := newChunkTestCatalog(t)
+	key := core.PluginKey(30)
+	source := func(score float64) core.StoredPluginSearchRank {
+		return core.StoredPluginSearchRank{
+			SQL:  "SELECT CAST(? AS BIGINT) AS key,2 AS name_rank,CAST(? AS DOUBLE PRECISION) AS score,0.0 AS popularity",
+			Args: []any{key, score},
+		}
+	}
+	page, err := c.readSearchRootPage(t.Context(), "Fixture", nil, nil, nil,
+		[]core.StoredPluginSearchRank{source(0.6), source(0.8)}, core.SearchPageOrder{}, 0, 2)
+	if err != nil || page.Total != 1 || len(page.Items) != 1 || page.Items[0].Key != key || page.Items[0].SearchScore != 0.8 {
+		t.Fatalf("page = %+v, error = %v, want the plugin key once at its higher rank", page, err)
+	}
+}
