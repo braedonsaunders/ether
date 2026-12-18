@@ -207,7 +207,7 @@ func (s *Service) searchStoredRoots(ctx context.Context, v *core.User, query str
 	}
 	page, ok, err := s.d.StoredRootSearchPage(ctx, query, types, filters, order, max(0, q.Offset), limit, pluginRanks, pluginLive, authorizeLive)
 	idQuery := catalog.IsStoredTitleIDSearch(query) || catalog.IsPersonIDSearch(query)
-	if err != nil || !ok || !pluginScope && !idQuery && page.Total == 0 {
+	if err != nil || !ok {
 		return frontend.SearchPage{}, false, false, err
 	}
 	var pluginKeys []core.RatingKey
@@ -236,9 +236,28 @@ func (s *Service) searchStoredRoots(ctx context.Context, v *core.User, query str
 		page.Items = items
 	}
 	confident := page.Named
-	if !pluginScope && !idQuery && !confident && len(core.FoldSearchWords(query)) >= 2 {
-		// Multiword searches may have an existing descriptive answer.
-		return frontend.SearchPage{}, false, false, nil
+	if !pluginScope && !idQuery {
+		if ds, ok := s.d.Search.Vibe.Source.(core.DescriptiveSearcher); ok {
+			if confident || !IsDescriptiveQuery(query, nil, ds.DescriptiveSearchAvailable()) || len(types) == 0 {
+				s.ensureSearchGate().supersede(ctx, v, query)
+			} else {
+				search := s.d.Search
+				search.gate = s.ensureSearchGate()
+				_, items, handled, err := search.resolveDescriptive(ctx, v, query, types, false, false)
+				if err != nil && ctx.Err() == nil {
+					return frontend.SearchPage{}, false, false, err
+				}
+				if handled && len(items) > 0 {
+					// A ready descriptive result has its own leading group.
+					// Preserve that precedence until the indexed merge can
+					// use the descriptive result's ranks and identities.
+					return frontend.SearchPage{}, false, false, nil
+				}
+			}
+		} else if page.Total == 0 && s.d.Search.Vibe.Source != nil && !core.IsShortSearch(query) {
+			// A named static collection can provide the only results.
+			return frontend.SearchPage{}, false, false, nil
+		}
 	}
 	pending := core.SearchPendingFrom(ctx).Pending()
 	result := canonicalSearchWindowPage(page, q, pending)
