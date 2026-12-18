@@ -139,6 +139,15 @@ type LibraryPersonCredit struct {
 type IndexedSeasonFilter struct {
 	ShowSpecials bool
 	Libraries    []IndexedSeasonLibrary
+	OrderChoices []IndexedEpisodeOrderChoice
+}
+
+// IndexedEpisodeOrderChoice matches the ordered library defaults used
+// when a show has no explicit episode-order override.
+type IndexedEpisodeOrderChoice struct {
+	Membership Filter
+	Order      EpisodeOrder
+	LibraryID  LibraryID
 }
 
 type IndexedSeasonLibrary struct {

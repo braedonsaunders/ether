@@ -1047,6 +1047,23 @@ func (a *App) repairSourceAliases(ctx context.Context) {
 	}
 }
 
+func (a *App) backfillEpisodeOrderCoordinates(ctx context.Context) {
+	for ctx.Err() == nil {
+		if err := a.catalog.BackfillEpisodeOrderCoordinates(ctx); err != nil && ctx.Err() == nil {
+			a.log.Warn("catalog episode order coordinate backfill will retry", "error", err)
+		} else {
+			return
+		}
+		timer := time.NewTimer(5 * time.Second)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+	}
+}
+
 // applyConfig pushes an edited config into the running components.
 func (a *App) applyConfig(c config.Config) {
 	c = admin.RuntimeSourceConfig(c)
@@ -1305,6 +1322,7 @@ func (a *App) Run(ctx context.Context) error {
 	background.start(func() { a.warmPlaybackPolicy(ctx) })
 	background.start(func() { a.catalog.RunSortTitleRepair(ctx) })
 	background.start(func() { a.repairSourceAliases(ctx) })
+	background.start(func() { a.backfillEpisodeOrderCoordinates(ctx) })
 	background.start(func() { a.cluster.RunAsLeader(ctx, "restoring watch state", a.restoreFreshWatchState) })
 	background.start(func() { a.playback.FinishStartup(ctx) })
 	background.start(func() { a.importLegacyMediaFiles(ctx) })

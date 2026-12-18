@@ -48,18 +48,9 @@ func (c *availabilityCatalog) Browse(ctx context.Context, q core.BrowseQuery) (c
 	}
 	if c.app != nil && q.PlaylistSource == nil && (q.Filter.Type == core.TypeSeason || q.Filter.Type == core.TypeEpisode) {
 		policy := surfaceViewerPolicy{app: c.app}
-		indexed, fallback, err := policy.IndexedSeasonFilter(ctx)
+		indexed, _, err := policy.IndexedSeasonFilter(ctx)
 		if err != nil {
 			return core.Page{}, err
-		}
-		if fallback {
-			if q.Limit <= 0 {
-				q.Limit = 50
-			}
-			q.Offset = max(q.Offset, 0)
-			return frontend.PageFilteredChildren(ctx, q, c.Catalog.Browse, func(ctx context.Context, items []core.Title) ([]core.Title, error) {
-				return policy.FilterListed(ctx, items), nil
-			})
 		}
 		q.Filter.IndexedSeasons = indexed
 	}

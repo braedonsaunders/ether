@@ -110,9 +110,19 @@ func (s surfaceViewerPolicy) IndexedSeasonFilter(ctx context.Context) (*core.Ind
 		}
 		filter.Libraries = append(filter.Libraries, entry)
 	}
-	supported, err := s.app.catalog.CanIndexSeasonFilter(ctx, filter)
-	if err != nil || !supported {
-		return nil, true, err
+	libraries, err := s.app.libraries.List(ctx)
+	if err != nil {
+		return nil, false, err
+	}
+	for _, lib := range libraries {
+		if lib.Source == core.LibraryPlugin || (lib.MediaType != core.TypeShow && (lib.MediaType != "" || lib.IsPluginBacked())) {
+			continue
+		}
+		membership := libraryScopeFilter(lib, core.Filter{Type: core.TypeShow})
+		membership.Type = core.TypeShow
+		filter.OrderChoices = append(filter.OrderChoices, core.IndexedEpisodeOrderChoice{
+			Membership: membership, LibraryID: lib.ID, Order: s.app.episodeOrderForLibrary(lib).LibraryDefault,
+		})
 	}
 	return filter, false, nil
 }
