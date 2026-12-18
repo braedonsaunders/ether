@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"strconv"
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -31,7 +30,7 @@ func (c *Catalog) ReadCanonicalSearchPage(ctx context.Context, term string, titl
 		return page, nil
 	}
 	exactTitle := ExactTitleMatcher(term)
-	type input [12]any
+	type input [9]any
 	wanted := make([]input, 0, len(titles))
 	for i, title := range titles {
 		kind := sourceTitleKind(title.Type)
@@ -45,7 +44,7 @@ func (c *Catalog) ReadCanonicalSearchPage(ctx context.Context, term string, titl
 			kind != 0 && (title.IDs.TMDB > 0 || title.IDs.IMDB != "" || title.IDs.TVDB > 0))
 		wanted = append(wanted, input{
 			title.Key, title.Type, title.IDs.TMDB, strings.ToLower(strings.TrimSpace(title.IDs.IMDB)),
-			title.IDs.TVDB, packed, kind, strconv.FormatInt(title.IDs.TMDB, 10), strconv.FormatInt(title.IDs.TVDB, 10),
+			title.IDs.TVDB, packed,
 			i, flagInt(exactTitle(title)), flagInt(lookup),
 		})
 	}
@@ -53,57 +52,15 @@ func (c *Catalog) ReadCanonicalSearchPage(ctx context.Context, term string, titl
 	if err != nil {
 		return page, err
 	}
-	source := `SELECT value->>0,value->>1,value->>2,value->>3,value->>4,value->>5,value->>6,value->>7,value->>8,value->>9,value->>10,value->>11 FROM json_each(?)`
+	source := `SELECT value->>0,value->>1,value->>2,value->>3,value->>4,value->>5,value->>6,value->>7,value->>8 FROM json_each(?)`
 	if store.DialectOf(c.db) == store.Postgres {
 		source = `SELECT CAST(value->>0 AS BIGINT),value->>1,CAST(value->>2 AS BIGINT),
 			value->>3,CAST(value->>4 AS BIGINT),CAST(value->>5 AS BIGINT),
-			CAST(value->>6 AS INTEGER),value->>7,value->>8,
-			CAST(value->>9 AS INTEGER),CAST(value->>10 AS INTEGER),CAST(value->>11 AS INTEGER)
+			CAST(value->>6 AS INTEGER),CAST(value->>7 AS INTEGER),CAST(value->>8 AS INTEGER)
 			FROM json_array_elements(CAST(? AS JSON))`
 	}
-	// Source publication maintains catalog_identity and aliases together.
-	// Accept the stored mapping only when its canonical row is still present
-	// and agrees with the requested external ID.
-	registered := func(provider, id, matches string) string {
-		return `(SELECT t.key FROM catalog_identity i
-			LEFT JOIN catalog_identity_alias a ON a.old_key=i.key
-			JOIN catalog_titles t ON t.key=COALESCE(a.canonical_key,i.key)
-			WHERE i.kind=w.kind AND i.provider='` + provider + `' AND i.provider_id=` + id + `
-			AND t.type=w.type AND t.manual_type='' AND ` + matches + `)`
-	}
-	// Restrict each external probe to two rows: one can be a match, two
-	// are ambiguous. When two external IDs give different matches, leave
-	// the source key in place. Do not link to a superseded catalogue row.
-	external := func(column, value, valid string) string {
-		return `(SELECT CASE WHEN COUNT(*)=1 THEN MIN(key) END FROM (
-			SELECT t.key FROM catalog_titles t
-			WHERE t.type=w.type AND t.type IN ('movie','show') AND t.manual_type=''
-			AND ` + valid + ` AND t.` + column + `=` + value + `
-			AND ` + searchWithoutAlias("t.key") + ` LIMIT 2
-		) AS matches)`
-	}
-	query := `WITH wanted(source_key,type,tmdb,imdb,tvdb,packed,kind,tmdb_text,tvdb_text,ordinal,exact,lookup) AS (` + source + `),
-		picked AS MATERIALIZED (
-			SELECT w.source_key,w.ordinal,w.exact, COALESCE(a.canonical_key,
-				CASE WHEN w.lookup=1 AND w.type IN ('movie','show') AND w.tmdb>0 THEN
-					COALESCE((SELECT t.key FROM catalog_titles t
-						WHERE t.key=w.packed AND t.type=w.type AND t.tmdb_id=w.tmdb
-						AND t.manual_type='' AND ` + searchWithoutAlias("t.key") + `),
-						` + registered("tmdb", "w.tmdb_text", "t.tmdb_id=w.tmdb") + `,
-						` + external("tmdb_id", "w.tmdb", "t.tmdb_id>0") + `)
-				END, w.source_key) AS primary_key,
-				CASE WHEN w.lookup=1 AND w.type IN ('movie','show') AND w.tmdb<=0 AND w.imdb<>''
-					THEN COALESCE(` + registered("@imdb", "w.imdb", "t.imdb=w.imdb") + `,` + external("imdb", "w.imdb", "t.imdb<>''") + `) END AS imdb_key,
-				CASE WHEN w.lookup=1 AND w.type IN ('movie','show') AND w.tmdb<=0 AND w.tvdb>0
-					THEN COALESCE(` + registered("@tvdb", "w.tvdb_text", "t.tvdb=w.tvdb") + `,` + external("tvdb", "w.tvdb", "t.tvdb>0") + `) END AS tvdb_key
-			FROM wanted w LEFT JOIN catalog_identity_alias a ON w.lookup=1 AND a.old_key=w.source_key
-		), matches AS MATERIALIZED (
-			SELECT ordinal,exact, CASE
-				WHEN primary_key<>source_key THEN primary_key
-				WHEN imdb_key IS NOT NULL AND tvdb_key IS NOT NULL AND imdb_key<>tvdb_key THEN source_key
-				ELSE COALESCE(imdb_key,tvdb_key,source_key) END AS canonical_key
-			FROM picked
-		), total AS (
+	query := `WITH wanted(source_key,type,tmdb,imdb,tvdb,packed,ordinal,exact,lookup) AS (` + source + `),
+		` + canonicalSearchMatchesSQL() + `, total AS (
 			SELECT CASE WHEN n>? THEN ? ELSE n END AS total FROM (
 				SELECT COUNT(DISTINCT NULLIF(canonical_key,0)) +
 					COUNT(CASE WHEN canonical_key=0 THEN 1 END) AS n
@@ -151,4 +108,42 @@ func (c *Catalog) ReadCanonicalSearchPage(ctx context.Context, term string, titl
 		}
 	}
 	return page, rows.Err()
+}
+
+// canonicalSearchMatchesSQL resolves external identities from current catalogue
+// rows. A registry entry can point to an earlier choice after another title
+// appears with the same external ID, so it cannot prove uniqueness.
+func canonicalSearchMatchesSQL() string {
+	unique := func(column, value string) string {
+		return `(SELECT CASE WHEN COUNT(*)=1 THEN MIN(key) END FROM (
+			SELECT t.key FROM catalog_titles t
+			WHERE t.type=w.type AND t.type IN ('movie','show') AND t.manual_type=''
+			AND t.` + column + `=` + value + `
+			AND ` + searchWithoutAlias("t.key") + ` LIMIT 2
+		) AS candidates)`
+	}
+	return `identity_candidates AS (
+		SELECT w.ordinal,w.exact,w.source_key,
+			CASE WHEN w.lookup=1 AND w.packed<>0 THEN
+				COALESCE((SELECT t.key FROM catalog_titles t
+					WHERE t.key=w.packed AND t.type=w.type AND t.tmdb_id=w.tmdb
+					AND t.manual_type='' AND ` + searchWithoutAlias("t.key") + `),
+					` + unique("tmdb_id", "w.tmdb") + `,w.packed)
+			END AS tmdb_key,
+			CASE WHEN w.lookup=1 AND w.packed=0 AND w.type IN ('movie','show') AND w.imdb<>''
+				THEN ` + unique("imdb", "w.imdb") + ` END AS imdb_key,
+			CASE WHEN w.lookup=1 AND w.packed=0 AND w.type IN ('movie','show') AND w.tvdb>0
+				THEN ` + unique("tvdb", "w.tvdb") + ` END AS tvdb_key,
+			CASE WHEN w.lookup=1 AND w.packed=0 AND w.imdb='' AND w.tvdb<=0 THEN
+				(SELECT a.canonical_key FROM catalog_identity_alias a WHERE a.old_key=w.source_key)
+			END AS alias_key
+		FROM wanted w
+	), matches AS MATERIALIZED (
+		SELECT ordinal,exact,CASE
+			WHEN tmdb_key IS NOT NULL THEN tmdb_key
+			WHEN imdb_key IS NOT NULL AND tvdb_key IS NOT NULL AND imdb_key<>tvdb_key THEN source_key
+			ELSE COALESCE(imdb_key,tvdb_key,alias_key,source_key)
+		END AS canonical_key
+		FROM identity_candidates
+	)`
 }
