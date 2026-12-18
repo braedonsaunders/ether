@@ -55,16 +55,17 @@ func newLexemeRankQuery(text string, q searchQuery) lexemeRankQuery {
 	return data
 }
 
-// storedLexemeRanks supplies a relational rank source so the catalogue
-// count and page see matching keys without returning the vocabulary rows to Go.
-func (c *Catalog) storedLexemeRanks(ctx context.Context, query string, types []core.MediaType) (storedLexemeRankSource, error) {
-	scoped := core.ScopedSearch(ctx)
-	parsed := parseSearchQuery(query)
-	source, args := storedLexemeSource(parsed, types, scoped)
-	if source == "" {
-		return storedLexemeRankSource{}, nil
+// storedPageNameRanks supplies exact-name evidence to the rendered page.
+// Its input is the selected display keys, never the posting match set.
+func (c *Catalog) storedPageNameRanks(ctx context.Context, query string, keys []core.RatingKey) (map[core.RatingKey]core.TitleNameRank, error) {
+	if len(keys) == 0 {
+		return nil, nil
 	}
-	query = strings.TrimSpace(query)
+	parsed := parseSearchQuery(query)
+	if parsed.join == "" {
+		return nil, nil
+	}
+	scoped := core.ScopedSearch(ctx)
 	rankData := "rank_data"
 	queryArg := "CAST(? AS TEXT)"
 	topLexemes := `SELECT field,name,words,id FROM (
@@ -78,7 +79,7 @@ func (c *Catalog) storedLexemeRanks(ctx context.Context, query string, types []c
 		data := newLexemeRankQuery(query, parsed)
 		encoded, err := json.Marshal(data)
 		if err != nil {
-			return storedLexemeRankSource{}, err
+			return nil, err
 		}
 		query = string(encoded)
 		queryArg += postgresLexemeCollation
@@ -89,48 +90,45 @@ func (c *Catalog) storedLexemeRanks(ctx context.Context, query string, types []c
 			FROM (` + topLexemes + `) title_names
 		) lexemes`
 	}
-	args = append(args, query, flagInt(scoped))
-	return storedLexemeRankSource{
-		sql: `WITH found AS MATERIALIZED (` + source + `),
-		scores AS MATERIALIZED (
-			SELECT t.key,t.type,t.vote_count,ether_stored_title_rank(` + queryArg + `,t.type,CAST(t.year AS INTEGER),CAST(t.popularity AS DOUBLE PRECISION),CAST(t.vote_count AS INTEGER),
+	where, keyArgs := c.keyMembership("t.key", false, keys)
+	args := append([]any{query, flagInt(scoped)}, keyArgs...)
+	rows, err := store.QueryRead(ctx, c.metadataReader(ctx), `
+		SELECT key,CAST(`+rankData+`->>2 AS INTEGER) FROM (
+			SELECT t.key,ether_stored_title_rank(`+queryArg+`,t.type,CAST(t.year AS INTEGER),CAST(t.popularity AS DOUBLE PRECISION),CAST(t.vote_count AS INTEGER),
 				CASE WHEN f.collection_id IS NOT NULL THEN COALESCE(NULLIF(t.collection_name,''),f.name) ELSE '' END,
-				` + names + `, CAST(? AS INTEGER)) AS rank_data
-			FROM found JOIN catalog_titles t ON t.key=found.key` + joinNames + `
+				`+names+`, CAST(? AS INTEGER)) AS rank_data
+			FROM catalog_titles t`+joinNames+`
 			LEFT JOIN catalog_franchises f ON f.collection_id=t.collection_id AND t.type='movie' AND f.member_count>=2
-			WHERE t.adult=0 AND ` + searchWithoutAlias("t.key") + `
-		), decoded AS MATERIALIZED (
-			SELECT key,type,vote_count,CAST(` + rankData + `->>0 AS DOUBLE PRECISION) AS native_score,
-				CAST(` + rankData + `->>1 AS DOUBLE PRECISION) AS relaxed_score,CAST(` + rankData + `->>2 AS INTEGER) AS name_rank,
-				CAST(` + rankData + `->>3 AS INTEGER) AS child_match,CAST(` + rankData + `->>4 AS DOUBLE PRECISION) AS primary_name,
-				CAST(` + rankData + `->>5 AS INTEGER) AS begins,CAST(` + rankData + `->>6 AS DOUBLE PRECISION) AS substring_score FROM scores
-		), coverage AS (
-			SELECT MAX(CASE WHEN child_match=0 THEN native_score ELSE 0 END) AS strict_root,
-				MAX(CASE WHEN child_match<>1 AND name_rank>0 AND (native_score>0 OR child_match=2) THEN 1 ELSE 0 END) AS named,
-				MAX(CASE WHEN primary_name>=0.96 THEN vote_count ELSE 0 END) AS exact_votes,
-				MAX(CASE WHEN primary_name>=0.96 THEN native_score ELSE 0 END) AS exact_score
-			FROM decoded
-		), scored AS (
-			SELECT key,name_rank,child_match,coverage.named,
-				CASE WHEN child_match>0 THEN native_score
-					WHEN native_score>0 AND begins<>0 AND exact_score>native_score
-						AND vote_count>=1000 AND vote_count>=10*exact_votes THEN exact_score+0.001+native_score*0.001
-					WHEN native_score>0 THEN native_score
-					WHEN strict_root=0 AND relaxed_score>0 THEN relaxed_score
-					ELSE substring_score END AS score
-			FROM decoded CROSS JOIN coverage
-			WHERE (type IN ('season','episode') AND child_match>0) OR type IN ('movie','show')
-		)
-		SELECT key,CAST(name_rank AS INTEGER) AS name_rank,score FROM scored
-		WHERE (child_match=0 AND score>0) OR child_match=2 OR (child_match=1 AND named=0)`,
-		args: args,
-	}, nil
+			WHERE `+where+`
+		) page_lexemes`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[core.RatingKey]core.TitleNameRank, len(keys))
+	for rows.Next() {
+		var key core.RatingKey
+		var rank core.TitleNameRank
+		if err := rows.Scan(&key, &rank); err != nil {
+			return nil, err
+		}
+		out[key] = rank
+	}
+	return out, rows.Err()
+}
+
+func (c *Catalog) storedLexemeRanks(ctx context.Context, query string, types []core.MediaType, exactOnly bool) (storedLexemeRankSource, error) {
+	arms, err := c.storedPostingArms(ctx, parseSearchQuery(query), types, core.ScopedSearch(ctx), exactOnly)
+	if err != nil {
+		return storedLexemeRankSource{}, err
+	}
+	return renderStoredPostingRanks(arms, "", nil, 0, false), nil
 }
 
 // Compound recognition can use a bounded prefix of exact name keys without
 // transferring the lexicon rows used to score them.
 func (c *Catalog) readStoredLexemeRanks(ctx context.Context, query string, types []core.MediaType, minimum core.TitleNameRank, limit int) ([]core.TitleSearchKey, error) {
-	source, err := c.storedLexemeRanks(ctx, query, types)
+	source, err := c.storedLexemeRanks(ctx, query, types, minimum == ExactTitleName)
 	if err != nil || source.sql == "" {
 		return nil, err
 	}
@@ -165,7 +163,7 @@ func (c *Catalog) episodeParentSearchRanks(ctx context.Context, query string, fi
 	if len(episodeFilters) == 0 {
 		return storedLexemeRankSource{}, nil
 	}
-	source, err := c.storedLexemeRanks(ctx, query, []core.MediaType{core.TypeEpisode})
+	source, err := c.storedLexemeRanks(ctx, query, []core.MediaType{core.TypeEpisode}, true)
 	if err != nil || source.sql == "" {
 		return source, err
 	}

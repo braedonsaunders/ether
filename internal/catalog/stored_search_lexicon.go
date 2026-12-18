@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"fmt"
 	"strings"
 	"time"
 	"unicode"
@@ -26,11 +27,6 @@ CREATE TABLE IF NOT EXISTS catalog_search_lexemes (
 	words TEXT NOT NULL,
 	UNIQUE(key,field,name)
 );
-CREATE TABLE IF NOT EXISTS catalog_search_lexeme_grams (
-	gram TEXT NOT NULL,
-	lexeme BIGINT NOT NULL REFERENCES catalog_search_lexemes(id) ON DELETE CASCADE,
-	PRIMARY KEY(lexeme,gram)
-);
 CREATE TABLE IF NOT EXISTS catalog_search_lexicon_progress (
 	id INTEGER PRIMARY KEY CHECK (id=1),
 	last_key BIGINT NOT NULL,
@@ -39,61 +35,29 @@ CREATE TABLE IF NOT EXISTS catalog_search_lexicon_progress (
 INSERT INTO catalog_search_lexicon_progress(id,last_key,pending) VALUES(1,0,1) ON CONFLICT(id) DO NOTHING;
 `
 
-// PostgreSQL serves searches during its deferred fill, while SQLite can
-// build the gram lookup once all of its migration's postings are inserted.
-const storedLexiconGramLookup = `
-CREATE INDEX IF NOT EXISTS catalog_lexeme_gram_lookup ON catalog_search_lexeme_grams(gram,lexeme);
-`
-
-const storedLexiconCovering = storedLexiconGramLookup + `
+const storedLexiconCovering = `
 CREATE INDEX IF NOT EXISTS catalog_lexeme_key_fields ON catalog_search_lexemes(key,field,id);
 `
-
-// A gram is a contiguous rune sequence. Short grams serve one- and two-rune
-// inputs, including words written without spaces. Joined words retain the
-// matches that cross a space or punctuation in the published name.
-func lexemeGrams(words string) []string {
-	seen := make(map[string]bool)
-	for _, word := range append(strings.Fields(words), strings.ReplaceAll(words, " ", "")) {
-		runes := []rune(word)
-		for i := range runes {
-			for n := 1; n <= 3 && i+n <= len(runes); n++ {
-				seen[string(runes[i:i+n])] = true
-			}
-		}
-	}
-	grams := make([]string, 0, len(seen))
-	for gram := range seen {
-		grams = append(grams, gram)
-	}
-	return grams
-}
 
 func init() {
 	sqlite.MustRegisterDeterministicScalarFunction("ether_lexeme_words", 1, func(_ *sqlite.FunctionContext, args []driver.Value) (driver.Value, error) {
 		name, _ := args[0].(string)
 		return strings.Join(searchWords(name), " "), nil
 	})
-	sqlite.MustRegisterDeterministicScalarFunction("ether_lexeme_grams", 1, func(_ *sqlite.FunctionContext, args []driver.Value) (driver.Value, error) {
-		words, _ := args[0].(string)
-		return marshalLexemeGrams(words)
-	})
 	store.RegisterAfter(storedLexiconComponent, "catalog", "search_unicode")
 	store.Register(storedLexiconComponent, 1, "")
 	store.RegisterSQLiteApply(storedLexiconComponent, 1, installSQLiteStoredLexicon)
 	store.RegisterPostgresApply(storedLexiconComponent, 1, installPostgresStoredLexicon)
-	store.Register(storedLexiconComponent, 2, "")
-	store.RegisterDialect(storedLexiconComponent, 2, store.Postgres, postgresStoredSearchScorer())
-	store.Register(storedLexiconComponent, 3, "")
-	store.RegisterDialect(storedLexiconComponent, 3, store.Postgres, postgresLexiconTriggers())
-	store.Register(storedLexiconComponent, 4, "")
-	store.RegisterDialect(storedLexiconComponent, 4, store.Postgres, postgresStoredSearchScorer())
 	store.RegisterLocalTable("catalog_search_lexemes")
-	store.RegisterLocalTable("catalog_search_lexeme_grams")
+	store.RegisterLocalTable("catalog_search_postings")
+	store.RegisterLocalTable("catalog_search_frequency")
+	store.RegisterLocalTable("catalog_search_spellings")
 	store.RegisterLocalTable("catalog_search_lexicon_progress")
 	store.RegisterRestore(storedLexiconComponent, func(ctx context.Context, tx *sql.Tx) (func(context.Context, *sql.Tx) error, error) {
 		return func(ctx context.Context, tx *sql.Tx) error {
-			if _, err := tx.ExecContext(ctx, `DELETE FROM catalog_search_lexeme_grams;
+			if _, err := tx.ExecContext(ctx, `DELETE FROM catalog_search_postings;
+				DELETE FROM catalog_search_spellings;
+				DELETE FROM catalog_search_frequency;
 				DELETE FROM catalog_search_lexemes;
 				INSERT INTO catalog_search_lexicon_progress(id,last_key,pending) VALUES(1,0,1)
 				ON CONFLICT(id) DO UPDATE SET last_key=excluded.last_key,pending=excluded.pending`); err != nil {
@@ -104,11 +68,11 @@ func init() {
 			}
 			return finishStoredLexicon(ctx, tx, store.SQLite)
 		}, nil
-	}, "catalog_search_lexemes", "catalog_search_lexeme_grams", "catalog_search_lexicon_progress")
+	}, "catalog_search_lexemes", "catalog_search_postings", "catalog_search_frequency", "catalog_search_spellings", "catalog_search_lexicon_progress")
 }
 
 func installSQLiteStoredLexicon(ctx context.Context, tx *sql.Tx) error {
-	if _, err := tx.ExecContext(ctx, storedLexiconSchema+sqliteLexiconTriggers()); err != nil {
+	if _, err := tx.ExecContext(ctx, storedLexiconSchema+storedSearchPostingSchema+storedSearchPostingIndexes+sqliteStoredPostingTriggers+sqliteLexiconTriggers()); err != nil {
 		return err
 	}
 	return finishStoredLexicon(ctx, tx, store.SQLite)
@@ -118,10 +82,12 @@ func installPostgresStoredLexicon(ctx context.Context, tx *sql.Tx) error {
 	schema := strings.NewReplacer(
 		"id INTEGER PRIMARY KEY,\n\tkey", "id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,\n\tkey",
 		"gram TEXT", `gram TEXT COLLATE "C"`,
+		"signature TEXT", `signature TEXT COLLATE "C"`,
+		"word TEXT", `word TEXT COLLATE "C"`,
 		"words TEXT", `words TEXT COLLATE "C"`,
 		"name TEXT", `name TEXT COLLATE "C"`,
-	).Replace(storedLexiconSchema)
-	_, err := tx.ExecContext(ctx, schema+storedLexiconGramLookup+postgresLexiconFunctions()+postgresLexiconTriggers())
+	).Replace(storedLexiconSchema + storedSearchPostingSchema)
+	_, err := tx.ExecContext(ctx, schema+storedSearchPostingIndexes+storedSearchPostingImpact+postgresLexiconFunctions()+postgresStoredSearchScorer()+postgresStoredPostingFunctions()+postgresLexiconTriggers())
 	return err
 }
 
@@ -158,7 +124,7 @@ func fillStoredLexiconBatch(ctx context.Context, tx *sql.Tx, dialect store.Diale
 			_, err := tx.ExecContext(ctx, "UPDATE catalog_search_lexicon_progress SET pending=2 WHERE id=1")
 			return err == nil, err
 		}
-		if _, err := tx.ExecContext(ctx, storedLexiconCovering); err != nil {
+		if _, err := tx.ExecContext(ctx, storedSearchPostingImpact+storedLexiconCovering); err != nil {
 			return false, err
 		}
 		_, err := tx.ExecContext(ctx, "UPDATE catalog_search_lexicon_progress SET pending=0 WHERE id=1")
@@ -170,6 +136,15 @@ func fillStoredLexiconBatch(ctx context.Context, tx *sql.Tx, dialect store.Diale
 	}
 	batch := "WITH wanted AS MATERIALIZED (SELECT key FROM catalog_titles WHERE key>? AND key<=? ORDER BY key" + locked + ") "
 	if _, err := tx.ExecContext(ctx, batch+lexemeInsertSQL("t.key IN (SELECT key FROM wanted)", "a.key IN (SELECT key FROM wanted)", collation), last, high); err != nil {
+		return false, err
+	}
+	// The same rows are locked until this transaction publishes their
+	// lexemes, postings, and progress together.
+	bound := fmt.Sprintf("key>%d AND key<=%d", last, high)
+	titleKeys := " IN (SELECT key FROM catalog_titles WHERE " + bound + ")"
+	franchiseKeys := " IN (SELECT collection_id FROM catalog_titles WHERE " + bound + " AND collection_id>0)"
+	pg := dialect == store.Postgres
+	if _, err := tx.ExecContext(ctx, rebuildStoredPostings(titleKeys, false, pg)+rebuildStoredPostings(franchiseKeys, true, pg)); err != nil {
 		return false, err
 	}
 	_, err = tx.ExecContext(ctx, "UPDATE catalog_search_lexicon_progress SET last_key=? WHERE id=1", high)

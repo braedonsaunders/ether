@@ -1,14 +1,6 @@
 package catalog
 
-import (
-	"encoding/json"
-	"unicode"
-)
-
-func marshalLexemeGrams(words string) (string, error) {
-	raw, err := json.Marshal(lexemeGrams(words))
-	return string(raw), err
-}
+import "unicode"
 
 func titleLexemeRows(where string) string {
 	return `SELECT t.key,n.field,CASE n.field WHEN 0 THEN t.title WHEN 1 THEN t.original_title
@@ -41,16 +33,8 @@ func lexemeInsertSQL(titles, alternatives, collation string) string {
 
 func sqliteLexiconTriggers() string {
 	return `
-CREATE TRIGGER IF NOT EXISTS catalog_search_lexeme_index AFTER INSERT ON catalog_search_lexemes BEGIN
- INSERT INTO catalog_search_lexeme_grams(gram,lexeme)
- SELECT value,NEW.id FROM json_each(ether_lexeme_grams(NEW.words)) WHERE value<>''
- ON CONFLICT(lexeme,gram) DO NOTHING;
-END;
-CREATE TRIGGER IF NOT EXISTS catalog_search_lexeme_unindex BEFORE DELETE ON catalog_search_lexemes BEGIN
- DELETE FROM catalog_search_lexeme_grams WHERE lexeme=OLD.id;
-END;
 CREATE TRIGGER IF NOT EXISTS catalog_stored_lexicon_title_insert AFTER INSERT ON catalog_titles BEGIN
- ` + lexemeInsertSQL("t.key=NEW.key", "a.key=NEW.key", "") + `
+ ` + lexemeInsertSQL("t.key=NEW.key", "a.key=NEW.key", "") + rebuildStoredPostings("=NEW.key", false, false) + `
 END;
 CREATE TRIGGER IF NOT EXISTS catalog_stored_lexicon_title_update
  AFTER UPDATE OF key,type,adult,title,original_title,english_title,collection_name ON catalog_titles
@@ -59,33 +43,45 @@ CREATE TRIGGER IF NOT EXISTS catalog_stored_lexicon_title_update
       OLD.english_title IS NOT NEW.english_title OR OLD.collection_name IS NOT NEW.collection_name
  BEGIN
  DELETE FROM catalog_search_lexemes WHERE key=OLD.key AND field<>5;
- ` + lexemeInsertSQL("t.key=NEW.key", "a.key=NEW.key", "") + `
+ DELETE FROM catalog_search_postings WHERE key=OLD.key AND OLD.key<>NEW.key AND substr(gram,1,2)<>'f:';
+ ` + lexemeInsertSQL("t.key=NEW.key", "a.key=NEW.key", "") + rebuildStoredPostings("=NEW.key", false, false) + `
 END;
 CREATE TRIGGER IF NOT EXISTS catalog_stored_lexicon_title_delete AFTER DELETE ON catalog_titles BEGIN
  DELETE FROM catalog_search_lexemes WHERE key=OLD.key AND field<>5;
+ DELETE FROM catalog_search_postings WHERE key=OLD.key AND substr(gram,1,2)<>'f:';
 END;
 CREATE TRIGGER IF NOT EXISTS catalog_stored_lexicon_alt_insert AFTER INSERT ON catalog_alt_titles BEGIN
- ` + insertLexemeRows(alternateLexemeRows("a.key=NEW.key AND a.title=NEW.title"), "") + `
+ ` + insertLexemeRows(alternateLexemeRows("a.key=NEW.key AND a.title=NEW.title"), "") + rebuildStoredPostings("=NEW.key", false, false) + `
 END;
 CREATE TRIGGER IF NOT EXISTS catalog_stored_lexicon_alt_delete AFTER DELETE ON catalog_alt_titles BEGIN
  DELETE FROM catalog_search_lexemes WHERE key=OLD.key AND field=3 AND name=OLD.title;
+ ` + rebuildStoredPostings("=OLD.key", false, false) + `
 END;
 CREATE TRIGGER IF NOT EXISTS catalog_stored_lexicon_alt_update AFTER UPDATE OF key,title ON catalog_alt_titles
  WHEN OLD.key IS NOT NEW.key OR OLD.title IS NOT NEW.title BEGIN
  DELETE FROM catalog_search_lexemes WHERE key=OLD.key AND field=3 AND name=OLD.title;
- ` + insertLexemeRows(alternateLexemeRows("a.key=NEW.key AND a.title=NEW.title"), "") + `
+ ` + rebuildStoredPostings("=OLD.key AND OLD.key<>NEW.key", false, false) + insertLexemeRows(alternateLexemeRows("a.key=NEW.key AND a.title=NEW.title"), "") + rebuildStoredPostings("=NEW.key", false, false) + `
 END;
 CREATE TRIGGER IF NOT EXISTS catalog_stored_lexicon_franchise_insert AFTER INSERT ON catalog_franchises BEGIN
- ` + insertLexemeRows(franchiseLexemeRows("f.collection_id=NEW.collection_id"), "") + `
+ ` + insertLexemeRows(franchiseLexemeRows("f.collection_id=NEW.collection_id"), "") + rebuildStoredPostings("=NEW.collection_id", true, false) + `
 END;
 CREATE TRIGGER IF NOT EXISTS catalog_stored_lexicon_franchise_delete AFTER DELETE ON catalog_franchises BEGIN
  DELETE FROM catalog_search_lexemes WHERE key=OLD.collection_id AND field=5;
+ DELETE FROM catalog_search_postings WHERE key=OLD.collection_id AND substr(gram,1,2)='f:';
 END;
 CREATE TRIGGER IF NOT EXISTS catalog_stored_lexicon_franchise_update AFTER UPDATE OF collection_id,name,member_count ON catalog_franchises
  WHEN OLD.collection_id IS NOT NEW.collection_id OR OLD.name IS NOT NEW.name OR (OLD.member_count>=2)<>(NEW.member_count>=2)
  BEGIN
  DELETE FROM catalog_search_lexemes WHERE key=OLD.collection_id AND field=5;
- ` + insertLexemeRows(franchiseLexemeRows("f.collection_id=NEW.collection_id"), "") + `
+ DELETE FROM catalog_search_postings WHERE key=OLD.collection_id AND OLD.collection_id<>NEW.collection_id AND substr(gram,1,2)='f:';
+ ` + insertLexemeRows(franchiseLexemeRows("f.collection_id=NEW.collection_id"), "") + rebuildStoredPostings("=NEW.collection_id", true, false) + `
+END;
+CREATE TRIGGER IF NOT EXISTS catalog_search_posting_title_impact
+ AFTER UPDATE OF popularity,vote_count ON catalog_titles
+ WHEN OLD.popularity IS NOT NEW.popularity OR OLD.vote_count IS NOT NEW.vote_count
+ BEGIN
+ UPDATE catalog_search_postings SET impact=ether_search_impact(CAST(NEW.popularity AS DOUBLE PRECISION),NEW.vote_count),
+ popularity=NEW.popularity WHERE key=NEW.key AND substr(gram,1,2)<>'f:';
 END;
 `
 }
@@ -99,12 +95,7 @@ CREATE OR REPLACE FUNCTION ether_lexeme_words(name TEXT) RETURNS TEXT LANGUAGE S
    ether_search_lower(translate(normalize(name,NFD), '` + marks + `-''’‘.‐‑','')) COLLATE "C",
    '[^` + letters + `]+',' ','g'))
 $$;
-CREATE OR REPLACE FUNCTION ether_lexeme_grams(words TEXT) RETURNS SETOF TEXT LANGUAGE SQL IMMUTABLE STRICT AS $$
- SELECT DISTINCT substr(w.word,pos.i,width.n) COLLATE "C"
- FROM unnest(string_to_array(words,' ') || ARRAY[replace(words,' ','')]) AS w(word)
- CROSS JOIN LATERAL generate_series(1,length(w.word)) AS pos(i)
- CROSS JOIN LATERAL generate_series(1,least(3,length(w.word)-pos.i+1)) AS width(n)
-$$;
+
 `
 }
 
@@ -112,16 +103,6 @@ const postgresLexemeCollation = ` COLLATE "C"`
 
 func postgresLexiconTriggers() string {
 	return `
-CREATE OR REPLACE FUNCTION ether_index_search_lexeme() RETURNS trigger LANGUAGE plpgsql AS $$
-BEGIN
- INSERT INTO catalog_search_lexeme_grams(gram,lexeme)
- SELECT gram,NEW.id FROM ether_lexeme_grams(NEW.words) AS terms(gram)
- ON CONFLICT(lexeme,gram) DO NOTHING;
- RETURN NULL;
-END $$;
-CREATE OR REPLACE TRIGGER catalog_search_lexeme_index AFTER INSERT ON catalog_search_lexemes
- FOR EACH ROW EXECUTE FUNCTION ether_index_search_lexeme();
-
 CREATE OR REPLACE FUNCTION ether_sync_stored_title_lexemes() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
  IF TG_OP='UPDATE' THEN
@@ -134,9 +115,12 @@ BEGIN
  END IF;
  IF TG_OP<>'INSERT' THEN
   DELETE FROM catalog_search_lexemes WHERE key=OLD.key AND field<>5;
+  IF TG_OP='DELETE' OR OLD.key<>NEW.key THEN
+   DELETE FROM catalog_search_postings WHERE key=OLD.key AND substr(gram,1,2)<>'f:';
+  END IF;
  END IF;
  IF TG_OP<>'DELETE' THEN
-  ` + lexemeInsertSQL("t.key=NEW.key", "a.key=NEW.key", postgresLexemeCollation) + `
+  ` + lexemeInsertSQL("t.key=NEW.key", "a.key=NEW.key", postgresLexemeCollation) + rebuildStoredPostings("=NEW.key", false, true) + `
  END IF;
  RETURN NULL;
 END $$;
@@ -158,9 +142,12 @@ BEGIN
  END IF;
  IF TG_OP<>'INSERT' THEN
   DELETE FROM catalog_search_lexemes WHERE key=OLD.key AND field=3 AND name=OLD.title COLLATE "C";
+  IF TG_OP='DELETE' OR OLD.key<>NEW.key THEN
+   ` + rebuildStoredPostings("=OLD.key", false, true) + `
+  END IF;
  END IF;
  IF TG_OP<>'DELETE' THEN
-  ` + insertLexemeRows(alternateLexemeRows(`a.key=NEW.key AND a.title=NEW.title COLLATE "C"`), postgresLexemeCollation) + `
+  ` + insertLexemeRows(alternateLexemeRows(`a.key=NEW.key AND a.title=NEW.title COLLATE "C"`), postgresLexemeCollation) + rebuildStoredPostings("=NEW.key", false, true) + `
  END IF;
  RETURN NULL;
 END $$;
@@ -175,13 +162,26 @@ BEGIN
  END IF;
  IF TG_OP<>'INSERT' THEN
   DELETE FROM catalog_search_lexemes WHERE key=OLD.collection_id AND field=5;
+  IF TG_OP='DELETE' OR OLD.collection_id<>NEW.collection_id THEN
+   DELETE FROM catalog_search_postings WHERE key=OLD.collection_id AND substr(gram,1,2)='f:';
+  END IF;
  END IF;
  IF TG_OP<>'DELETE' THEN
-  ` + insertLexemeRows(franchiseLexemeRows("f.collection_id=NEW.collection_id"), postgresLexemeCollation) + `
+  ` + insertLexemeRows(franchiseLexemeRows("f.collection_id=NEW.collection_id"), postgresLexemeCollation) + rebuildStoredPostings("=NEW.collection_id", true, true) + `
  END IF;
  RETURN NULL;
 END $$;
 CREATE OR REPLACE TRIGGER catalog_stored_lexicon_franchise AFTER INSERT OR DELETE OR UPDATE OF collection_id,name,member_count ON catalog_franchises
  FOR EACH ROW EXECUTE FUNCTION ether_sync_stored_franchise_lexeme();
+
+CREATE OR REPLACE FUNCTION ether_refresh_search_impact() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+ UPDATE catalog_search_postings SET impact=ether_search_impact(NEW.popularity,NEW.vote_count),
+ popularity=NEW.popularity WHERE key=NEW.key AND substr(gram,1,2)<>'f:';
+ RETURN NULL;
+END $$;
+CREATE OR REPLACE TRIGGER catalog_search_posting_title_impact AFTER UPDATE OF popularity,vote_count ON catalog_titles
+ FOR EACH ROW WHEN (OLD.popularity IS DISTINCT FROM NEW.popularity OR OLD.vote_count IS DISTINCT FROM NEW.vote_count)
+ EXECUTE FUNCTION ether_refresh_search_impact();
 `
 }

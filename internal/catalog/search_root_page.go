@@ -133,42 +133,57 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 			return page, err
 		}
 	}
-	storedSource, _ := ctx.Value(storedLexemeSourceKey{}).(storedLexemeRankSource)
+	storedArms, _ := ctx.Value(storedLexemeSourceKey{}).([]storedPostingArm)
+	storedSource := renderStoredPostingRanks(storedArms, "", nil, 0, true)
 	if !order.MatchEpisodeParents && leading == nil && storedSource.sql == "" && len(keys) == 0 && credits == "" && len(live) == 0 && len(pluginRanks) == 0 {
 		if anchor != 0 {
 			return page, core.ErrNotFound
 		}
 		return page, nil
 	}
-	nativeSQL, nativeArgs := c.searchRootKeySourceSQL(), []any{string(raw)}
-	if storedSource.sql != "" {
-		nativeSQL, nativeArgs = storedSource.sql, storedSource.args
-	}
-	prefix := "WITH native AS (" + nativeSQL + ")"
-	var hasEpisodeParents bool
+	var episodeParents storedLexemeRankSource
 	if order.MatchEpisodeParents {
-		source, err := c.episodeParentSearchRanks(ctx, query, filters)
+		episodeParents, err = c.episodeParentSearchRanks(ctx, query, filters)
 		if err != nil {
 			return page, err
 		}
-		if source.sql != "" {
-			hasEpisodeParents = true
-			prefix += ", episode_parents AS (" + source.sql + ")"
-			nativeArgs = append(slices.Clone(nativeArgs), source.args...)
+	}
+	rankSQL := func(source storedLexemeRankSource) (string, []any) {
+		if source.sql == "" {
+			source = storedLexemeRankSource{sql: c.searchRootKeySourceSQL(), args: []any{string(raw)}}
 		}
+		prefix := "WITH native AS (" + source.sql + ")"
+		bind := slices.Clone(source.args)
+		union := "SELECT key,name_rank,score,CAST(NULL AS INTEGER) AS tier,CAST(NULL AS DOUBLE PRECISION) AS ceiling FROM native"
+		if episodeParents.sql != "" {
+			prefix += ", episode_parents AS (" + episodeParents.sql + ")"
+			bind = append(bind, episodeParents.args...)
+			union += " UNION ALL SELECT key,name_rank,score,NULL,NULL FROM episode_parents"
+		}
+		if credits != "" {
+			prefix += ", " + credits
+			union += " UNION ALL SELECT key,name_rank,score,tier,ceiling FROM credit_ranks"
+			bind = append(bind, creditArgs...)
+		}
+		prefix += ", hits AS (" + union + "), ranks AS (SELECT key,MAX(name_rank) AS name_rank," +
+			"MAX(CASE WHEN tier IS NULL THEN score END) AS native_score,MAX(CASE WHEN tier IS NOT NULL THEN score END) AS credit_score," +
+			"MAX(ceiling) AS credit_ceiling FROM hits GROUP BY key) "
+		return prefix, bind
 	}
-	union := "SELECT key,name_rank,score,CAST(NULL AS INTEGER) AS tier,CAST(NULL AS DOUBLE PRECISION) AS ceiling FROM native"
-	if hasEpisodeParents {
-		union += " UNION ALL SELECT key,name_rank,score,NULL,NULL FROM episode_parents"
+	prefix, args := rankSQL(storedSource)
+	setPageRank := func(bounded bool) {
+		if len(storedArms) == 0 {
+			return
+		}
+		// The index orders default title relevance. Explicit sorts and an
+		// arbitrary anchor need the admitted keys to compare stored sort
+		// fields, but they do not invoke the lexical scorer on those keys.
+		window := 0
+		if bounded && order.Sort == "" && anchor == 0 {
+			window = postingPagePrefix(offset, limit)
+		}
+		prefix, args = rankSQL(renderStoredPostingRanks(storedArms, where, policyArgs, window, false))
 	}
-	if credits != "" {
-		prefix += ", " + credits
-		union += " UNION ALL SELECT key,name_rank,score,tier,ceiling FROM credit_ranks"
-	}
-	prefix += ", hits AS (" + union + "), ranks AS (SELECT key,MAX(name_rank) AS name_rank," +
-		"MAX(CASE WHEN tier IS NULL THEN score END) AS native_score,MAX(CASE WHEN tier IS NOT NULL THEN score END) AS credit_score," +
-		"MAX(ceiling) AS credit_ceiling FROM hits GROUP BY key) "
-	args := append(slices.Clone(nativeArgs), creditArgs...)
 	nativeMatch := " FROM ranks r JOIN catalog_titles t ON t.key=r.key WHERE " + where
 	now := c.now()
 	admitted := func(sortNumber, sortSecondary, sortTitle, sortTitleSecondary, affinity string) string {
@@ -224,6 +239,7 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 		return page, err
 	}
 	if anchor != 0 && leading == nil {
+		setPageRank(false)
 		scoredSQL, bind, err := c.storedSearchScored(ctx, order, now, pivot, admitted, args, policyArgs, pluginRanks)
 		if err != nil {
 			return page, err
@@ -292,6 +308,7 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 			if err != nil {
 				return page, err
 			}
+			setPageRank(false)
 			scoredSQL, bind, err := c.storedSearchScored(ctx, order, now, pivot, admitted, args, policyArgs, pluginRanks)
 			if err != nil {
 				return page, err
@@ -303,6 +320,7 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 	}
 
 	if anchor != 0 {
+		setPageRank(false)
 		scoredSQL, bind, err := c.storedSearchScored(ctx, order, now, pivot, admitted, args, policyArgs, pluginRanks)
 		if err != nil {
 			return page, err
@@ -316,6 +334,7 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 	if len(liveRanks) > 0 {
 		sqlOffset, sqlLimit = 0, limit+min(max(0, offset), math.MaxInt-limit)
 	}
+	setPageRank(true)
 	scoredSQL, bind, err := c.storedSearchScored(ctx, order, now, pivot, admitted, args, policyArgs, pluginRanks)
 	if err != nil {
 		return page, err
@@ -368,6 +387,12 @@ func (c *Catalog) storedSearchScored(ctx context.Context, order core.SearchPageO
 		viewer = core.CatalogViewerID(ctx)
 	}
 	affinitySQL, affinityArgs := searchPageAffinitySQL(viewer)
+	nativeAffinity := `CASE WHEN native_score<=0 THEN 0 ELSE CASE affinity WHEN 2 THEN 0.06 WHEN 1 THEN 0.04 ELSE 0 END END`
+	if arms, _ := ctx.Value(storedLexemeSourceKey{}).([]storedPostingArm); len(arms) > 0 {
+		// Impact ranks are the index order. Viewer affinity still applies
+		// to credited and live results as those sources are merged.
+		nativeAffinity = "0"
+	}
 	score := `CASE WHEN native_score IS NULL THEN credited WHEN eligible_credit_score IS NULL THEN native
 		WHEN native>credited THEN native ELSE credited END`
 	minimum := "MIN"
@@ -383,8 +408,7 @@ func (c *Catalog) storedSearchScored(ctx context.Context, order core.SearchPageO
 	}
 	scoredSQL := admitted(sortNumber, sortSecondary, sortTitle, sortTitleSecondary, affinitySQL) + `, scored AS (
 			SELECT key,name_rank,popularity,native_score,eligible_credit_score,sort_num,sort_secondary,sort_title,sort_title_secondary,collection_library,
-			native_score+CASE WHEN native_score<=0 THEN 0 ELSE
-				CASE affinity WHEN 2 THEN 0.06 WHEN 1 THEN 0.04 ELSE 0 END END AS native,
+			native_score+` + nativeAffinity + ` AS native,
 			CASE WHEN eligible_credit_score IS NOT NULL THEN ` + minimum + `(credit_ceiling,
 				eligible_credit_score+CASE affinity WHEN 2 THEN 0.0006 WHEN 1 THEN 0.0003 ELSE 0 END) END AS credited
 			FROM eligible
@@ -412,6 +436,13 @@ func (c *Catalog) hydrateSearchRanks(ctx context.Context, query string, page cor
 	if err != nil {
 		return page, err
 	}
+	var exact map[core.RatingKey]core.TitleNameRank
+	if arms, _ := ctx.Value(storedLexemeSourceKey{}).([]storedPostingArm); len(arms) > 0 {
+		exact, err = c.storedPageNameRanks(ctx, query, selected)
+		if err != nil {
+			return page, err
+		}
+	}
 	for _, row := range ranked {
 		title, ok := byKey[row.key]
 		if row.live != nil {
@@ -420,7 +451,7 @@ func (c *Catalog) hydrateSearchRanks(ctx context.Context, query string, page cor
 			title, ok = core.Title{Key: row.key, LibraryID: row.collectionLibrary}, true
 		}
 		if ok {
-			if row.nameRank == ExactTitleName {
+			if row.nameRank == ExactTitleName || exact[row.key] == ExactTitleName {
 				title.SearchExactName = strings.Join(core.FoldSearchWords(query), " ")
 			}
 			title.SearchScore = row.score
@@ -557,7 +588,7 @@ func (c *Catalog) StoredRootSearchPage(ctx context.Context, query string, types 
 				page, err := c.readSearchRootPage(ctx, query, joined, append(tail, pluginLive...), filters, pluginRanks, order, offset, limit, nil)
 				return page, true, err
 			}
-			rankSource, err := c.storedLexemeRanks(ctx, query, types)
+			rankSource, err := c.storedPostingArms(ctx, parseSearchQuery(query), types, core.ScopedSearch(ctx), false)
 			if err != nil {
 				return core.CanonicalSearchPage{}, true, err
 			}
