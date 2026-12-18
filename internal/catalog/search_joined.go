@@ -156,7 +156,7 @@ func (c *Catalog) searchJoinedRanks(ctx context.Context, query string, types []c
 	}
 	admitted := make(map[core.RatingKey]bool, len(keys)+len(tail))
 	if len(keys) > 0 {
-		policy, values, err := c.searchRootAdmission(ctx, filters)
+		policy, values, err := c.searchRootAdmission(ctx, filters, "r.key")
 		if err != nil {
 			return nil, nil, false, err
 		}

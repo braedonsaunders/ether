@@ -15,6 +15,7 @@ CREATE TABLE IF NOT EXISTS catalog_search_postings (
  gram TEXT NOT NULL,
  key BIGINT NOT NULL,
  tier INTEGER NOT NULL,
+ kind TEXT NOT NULL,
  impact DOUBLE PRECISION NOT NULL,
  popularity DOUBLE PRECISION NOT NULL,
  PRIMARY KEY(gram,key)
@@ -32,7 +33,7 @@ CREATE TABLE IF NOT EXISTS catalog_search_spellings (
 
 const storedSearchPostingImpact = `
 CREATE INDEX IF NOT EXISTS catalog_search_postings_impact
- ON catalog_search_postings(gram,tier,impact DESC,popularity DESC,key);
+ ON catalog_search_postings(gram,tier,impact DESC,popularity DESC,key,kind);
 `
 
 const storedSearchPostingIndexes = `
@@ -172,7 +173,8 @@ func rebuildStoredPostings(keys string, franchise, postgres bool) string {
 	join := " JOIN catalog_titles t ON t.key=n.key"
 	impact, popularity := "ether_search_impact(CAST(t.popularity AS DOUBLE PRECISION),t.vote_count)", "t.popularity"
 	scope := "substr(gram,1,2)<>'f:'"
-	group := ",t.popularity,t.vote_count"
+	group := ",t.type,t.popularity,t.vote_count"
+	kind := "t.type"
 	if postgres {
 		from = "CROSS JOIN LATERAL ether_lexeme_terms(n.words) AS term"
 		gram, tier = "term.gram", "term.tier"
@@ -181,7 +183,7 @@ func rebuildStoredPostings(keys string, franchise, postgres bool) string {
 	if franchise {
 		scope = "substr(gram,1,2)='f:'"
 		fields = "n.field=5"
-		join, impact, popularity, group = "", "0.0", "0.0", ""
+		join, impact, popularity, group, kind = "", "0.0", "0.0", "", "''"
 		gram = "('f:'||" + gram + ")"
 	}
 	wordSource := "SELECT key,words FROM catalog_search_lexemes n WHERE n.key" + keys + " AND " + fields
@@ -194,12 +196,18 @@ func rebuildStoredPostings(keys string, franchise, postgres bool) string {
 		wordSource = "SELECT key,CASE WHEN substr(words,length(words)-10)=' collection' THEN substr(words,1,length(words)-11) ELSE words END AS words " +
 			"FROM catalog_search_lexemes n WHERE n.key" + keys + " AND " + fields
 	}
-	return "DELETE FROM catalog_search_postings WHERE key" + keys + " AND " + scope + ";\n" +
-		"INSERT INTO catalog_search_postings(gram,key,tier,impact,popularity) SELECT " + gram +
-		",n.key,MIN(" + tier + ")," + impact + "," + popularity + " FROM (" + wordSource + ") n" + join +
-		" " + from +
-		" GROUP BY " + gram + ",n.key" + group +
-		" ORDER BY " + gram + ";\n"
+	projected := "SELECT " + gram + " AS gram,n.key,MIN(" + tier + ") AS tier," + kind + " AS kind," +
+		impact + " AS impact," + popularity + " AS popularity FROM (" + wordSource + ") n" + join +
+		" " + from + " GROUP BY " + gram + ",n.key" + group
+	// Keep postings present before and after a rename. Their counters and
+	// spelling signatures only change when a document joins or leaves a range.
+	return "DELETE FROM catalog_search_postings WHERE key" + keys + " AND " + scope +
+		" AND (key,gram) NOT IN (SELECT key,gram FROM (" + projected + ") next_postings);\n" +
+		"INSERT INTO catalog_search_postings(gram,key,tier,kind,impact,popularity) " + projected +
+		" ORDER BY gram,key ON CONFLICT(gram,key) DO UPDATE SET tier=excluded.tier,kind=excluded.kind," +
+		"impact=excluded.impact,popularity=excluded.popularity WHERE " +
+		"(catalog_search_postings.tier,catalog_search_postings.kind,catalog_search_postings.impact,catalog_search_postings.popularity)" +
+		" IS DISTINCT FROM (excluded.tier,excluded.kind,excluded.impact,excluded.popularity);\n"
 }
 
 const sqliteStoredPostingTriggers = `

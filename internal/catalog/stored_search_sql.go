@@ -167,7 +167,7 @@ func (c *Catalog) episodeParentSearchRanks(ctx context.Context, query string, fi
 	if err != nil || source.sql == "" {
 		return source, err
 	}
-	where, args, err := c.searchRootAdmission(ctx, episodeFilters)
+	where, args, err := c.searchRootAdmission(ctx, episodeFilters, "r.key")
 	if err != nil {
 		return storedLexemeRankSource{}, err
 	}

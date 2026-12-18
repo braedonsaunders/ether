@@ -238,3 +238,36 @@ func TestStoredSearchKeepsLeadingResultsAcrossPagesAndCount(t *testing.T) {
 		t.Fatalf("count = %+v, %v; want total 2 without items", page, err)
 	}
 }
+
+func TestStoredPostingShortQueriesAndRename(t *testing.T) {
+	c := newChunkTestCatalog(t)
+	ctx := t.Context()
+	alphabet := core.MovieKey(12300)
+	matrix := core.MovieKey(12301)
+	banana := core.MovieKey(12302)
+	put := func(titles ...core.Title) {
+		t.Helper()
+		if err := c.upsertMany(ctx, titles, upsertOpts{detail: true, browsable: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put(
+		core.Title{Key: alphabet, Type: core.TypeMovie, Title: "Alphabet"},
+		core.Title{Key: matrix, Type: core.TypeMovie, Title: "The Matrix"},
+		core.Title{Key: banana, Type: core.TypeMovie, Title: "Banana"},
+	)
+	types := []core.MediaType{core.TypeMovie}
+	hits, err := c.readStoredLexemeRanks(ctx, "a", types, UnmatchedTitleName, 10)
+	if err != nil || len(hits) != 1 || hits[0].Key != alphabet {
+		t.Fatalf("short prefix returned %v, error %v", hits, err)
+	}
+	hits, err = c.readStoredLexemeRanks(ctx, "the matrix", types, ExactTitleName, 10)
+	if err != nil || len(hits) != 1 || hits[0].Key != matrix {
+		t.Fatalf("exact name returned %v, error %v", hits, err)
+	}
+	put(core.Title{Key: alphabet, Type: core.TypeMovie, Title: "Primer"})
+	counts, err := c.storedPostingFrequencies(ctx, []string{"w:a", "w:p"})
+	if err != nil || counts["w:a"] != 0 || counts["w:p"] != 1 {
+		t.Fatalf("posting frequencies after rename = %v, error %v", counts, err)
+	}
+}

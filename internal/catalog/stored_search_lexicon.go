@@ -37,6 +37,7 @@ INSERT INTO catalog_search_lexicon_progress(id,last_key,pending) VALUES(1,0,1) O
 
 const storedLexiconCovering = `
 CREATE INDEX IF NOT EXISTS catalog_lexeme_key_fields ON catalog_search_lexemes(key,field,id);
+CREATE INDEX IF NOT EXISTS catalog_lexeme_key_words ON catalog_search_lexemes(key,field,words);
 `
 
 func init() {
@@ -207,6 +208,9 @@ func (c *Catalog) finishPostgresStoredLexicon(ctx context.Context) (bool, error)
 	}
 	return store.TryPostgresIndexBuild(ctx, db, func(conn *sql.Conn) error {
 		if err := store.BuildPostgresIndex(ctx, conn, "catalog_lexeme_key_fields", "catalog_search_lexemes(key,field,id)"); err != nil {
+			return err
+		}
+		if err := store.BuildPostgresIndex(ctx, conn, "catalog_lexeme_key_words", "catalog_search_lexemes(key,field,words)"); err != nil {
 			return err
 		}
 		_, err := conn.ExecContext(ctx, "UPDATE catalog_search_lexicon_progress SET pending=0 WHERE id=1 AND pending=2")

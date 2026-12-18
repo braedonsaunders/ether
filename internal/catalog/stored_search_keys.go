@@ -134,30 +134,26 @@ func postingExists(gram string, key string) string {
 	return "EXISTS (SELECT 1 FROM catalog_search_postings x WHERE x.key=" + key + " AND x.gram=" + gram + ")"
 }
 
-func (c *Catalog) storedTermMatch(term storedSearchTerm, key, franchisePrefix string) (string, []any) {
+func (c *Catalog) storedTermMatch(term storedSearchTerm, key string) (string, []any) {
 	var conditions []string
 	var args []any
 	for _, gram := range term.grams {
 		conditions = append(conditions, postingExists("?", key))
-		args = append(args, franchisePrefix+gram)
+		args = append(args, gram)
 	}
 	if len([]rune(term.literal)) > 3 {
 		infix := "instr"
 		if store.DialectOf(c.db) == store.Postgres {
 			infix = "strpos"
 		}
-		field := "n.field<4"
-		if franchisePrefix != "" {
-			field = "n.field=5"
-		}
 		// An intersection of short grams is only a candidate for the
 		// literal. Verify it on this document, never on the full vocabulary.
 		conditions = append(conditions, "EXISTS (SELECT 1 FROM catalog_search_lexemes n WHERE n.key="+key+
-			" AND "+field+" AND "+infix+"(replace(n.words,' ',''),?)>0)")
+			" AND n.field<4 AND "+infix+"(replace(n.words,' ',''),?)>0)")
 		args = append(args, term.literal)
 	}
 	literal := "(" + strings.Join(conditions, " AND ") + ")"
-	if len(term.words) == 0 || franchisePrefix != "" {
+	if len(term.words) == 0 {
 		return literal, args
 	}
 	for _, word := range term.words {
@@ -167,23 +163,15 @@ func (c *Catalog) storedTermMatch(term storedSearchTerm, key, franchisePrefix st
 		" AND x.gram IN (" + placeholders(len(term.words)) + ")))", args
 }
 
-func (c *Catalog) storedTermArms(ctx context.Context, query searchQuery, kinds string, scoped, franchise bool) ([]storedPostingArm, error) {
+func (c *Catalog) storedTermArms(ctx context.Context, query searchQuery, kinds string, scoped bool) ([]storedPostingArm, error) {
 	terms := storedSearchTerms(query, scoped)
 	if len(terms) == 0 {
 		return nil, nil
 	}
 	var all []string
-	var prefix string
-	if franchise {
-		prefix = "f:"
-	}
 	for _, term := range terms {
-		for _, gram := range term.grams {
-			all = append(all, prefix+gram)
-		}
-		if !franchise {
-			all = append(all, "w:"+term.literal)
-		}
+		all = append(all, term.grams...)
+		all = append(all, "w:"+term.literal)
 	}
 	frequency, err := c.storedPostingFrequencies(ctx, all)
 	if err != nil {
@@ -193,15 +181,15 @@ func (c *Catalog) storedTermArms(ctx context.Context, query searchQuery, kinds s
 		term := &terms[i]
 		term.driver = term.grams[0]
 		for _, gram := range term.grams[1:] {
-			if frequency[prefix+gram] < frequency[prefix+term.driver] {
+			if frequency[gram] < frequency[term.driver] {
 				term.driver = gram
 			}
 		}
-		term.total = frequency[prefix+term.driver]
+		term.total = frequency[term.driver]
 		// A miss on a mandatory term goes through the spelling
 		// vocabulary. In particular a relaxed three-letter retry never
 		// turns into an all-title search for three single-rune grams.
-		if frequency["w:"+term.literal] == 0 && !franchise {
+		if frequency["w:"+term.literal] == 0 {
 			words, err := c.storedSpellingMatches(ctx, term.literal, query.spell(term.literal))
 			if err != nil {
 				return nil, err
@@ -226,12 +214,12 @@ func (c *Catalog) storedTermArms(ctx context.Context, query searchQuery, kinds s
 	var remainingArgs []any
 	for i, term := range terms {
 		if i != rarest {
-			predicate, bind := c.storedTermMatch(term, "p.key", prefix)
+			predicate, bind := c.storedTermMatch(term, "p.key")
 			remaining = append(remaining, predicate)
 			remainingArgs = append(remainingArgs, bind...)
 		}
 	}
-	if len(terms) > 1 && !franchise {
+	if len(terms) > 1 {
 		infix := "instr"
 		if store.DialectOf(c.db) == store.Postgres {
 			infix = "strpos"
@@ -260,14 +248,14 @@ func (c *Catalog) storedTermArms(ctx context.Context, query searchQuery, kinds s
 		} else if base != "" {
 			where = base
 		}
-		return storedPostingArm{gram: prefix + gram, kinds: kinds, tier: tier, where: where,
-			args: append(slices.Clone(remainingArgs), args...), franchise: franchise}
+		return storedPostingArm{gram: gram, kinds: kinds, tier: tier, where: where,
+			args: append(slices.Clone(remainingArgs), args...)}
 	}
 	var result []storedPostingArm
-	if frequency[prefix+driver.driver] > 0 {
+	if frequency[driver.driver] > 0 {
 		literal := driver
 		literal.words = nil
-		match, args := c.storedTermMatch(literal, "p.key", prefix)
+		match, args := c.storedTermMatch(literal, "p.key")
 		tier := postingInfix
 		if strings.HasPrefix(driver.driver, "w:") {
 			tier = postingWordStart
@@ -319,14 +307,14 @@ func (c *Catalog) storedPostingArms(ctx context.Context, query searchQuery, type
 		add("n:"+query.yearless.join, postingWordStart, UnmatchedTitleName, "t.year<>?", query.year)
 		add("h:"+query.yearless.join, postingWordStart, UnmatchedTitleName, "t.year=?", query.year)
 	}
-	terms, err := c.storedTermArms(ctx, query, kindSQL, scoped, false)
+	terms, err := c.storedTermArms(ctx, query, kindSQL, scoped)
 	if err != nil {
 		return nil, err
 	}
 	arms = append(arms, terms...)
 	if len(terms) == 0 && query.relax() != nil {
 		relaxed := *query.relax()
-		terms, err := c.storedTermArms(ctx, relaxed, kindSQL, scoped, false)
+		terms, err := c.storedTermArms(ctx, relaxed, kindSQL, scoped)
 		if err != nil {
 			return nil, err
 		}
@@ -367,21 +355,30 @@ func renderStoredPostingRanks(arms []storedPostingArm, visible string, visibleAr
 				score = "1.0"
 			}
 		}
-		join := " JOIN catalog_titles t ON t.key=p.key"
+		join, key, kind := " JOIN catalog_titles t ON t.key=p.key", "t.key", "t.type"
+		filterTitle := !count || arm.franchise || strings.Contains(arm.where, "t.year")
+		if !filterTitle {
+			// The count's lexical section reads only the posting and name
+			// indexes. The common admission then checks the viewer policy.
+			join, key, kind = "", "p.key", "p.kind"
+		}
 		if arm.franchise {
 			join = " JOIN catalog_franchises f ON f.collection_id=p.key AND f.member_count>=2 JOIN catalog_titles t ON t.collection_id=p.key"
 		}
-		where := []string{"p.gram=?", "t.type IN (" + arm.kinds + ")", "t.adult=0", searchWithoutAlias("t.key")}
+		where := []string{"p.gram=?", kind + " IN (" + arm.kinds + ")"}
+		if filterTitle {
+			where = append(where, "t.adult=0", searchWithoutAlias("t.key"))
+		}
 		args = append(args, arm.gram)
 		if arm.where != "" {
 			where = append(where, arm.where)
 			args = append(args, arm.args...)
 		}
 		if visible != "" {
-			where = append(where, strings.ReplaceAll(visible, "r.key", "t.key"))
+			where = append(where, visible)
 			args = append(args, visibleArgs...)
 		}
-		selectSQL := "SELECT t.key," + name + " AS name_rank," + score + " AS score FROM catalog_search_postings p" +
+		selectSQL := "SELECT " + key + " AS key," + name + " AS name_rank," + score + " AS score FROM catalog_search_postings p" +
 			join + " WHERE " + strings.Join(where, " AND ")
 		if !count && prefix > 0 {
 			orderBy := "p.tier,p.impact DESC,p.popularity DESC,p.key"

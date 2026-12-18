@@ -16,7 +16,7 @@ import (
 
 // searchRootAdmission compiles the ordinary catalogue predicates against a
 // key-driven relation of search hits. A root can match any granted library.
-func (c *Catalog) searchRootAdmission(ctx context.Context, filters []core.Filter) (string, []any, error) {
+func (c *Catalog) searchRootAdmission(ctx context.Context, filters []core.Filter, rankedKey string) (string, []any, error) {
 	if len(filters) == 0 {
 		return "1=0", nil, nil
 	}
@@ -29,7 +29,7 @@ func (c *Catalog) searchRootAdmission(ctx context.Context, filters []core.Filter
 		f.SearchRestricted = core.CatalogViewerRestricted(ctx)
 		switch f.Type {
 		case core.TypeEpisode, core.TypeSeason:
-			condition, values, err := c.searchChildAdmission(f)
+			condition, values, err := c.searchChildAdmission(f, rankedKey)
 			if err != nil {
 				return "", nil, err
 			}
@@ -64,7 +64,7 @@ func (c *Catalog) searchRootAdmission(ctx context.Context, filters []core.Filter
 
 // searchChildAdmission uses the same parent split, inherited visibility,
 // source membership and child watch-state compiler as episode/season browse.
-func (c *Catalog) searchChildAdmission(f core.Filter) (string, []any, error) {
+func (c *Catalog) searchChildAdmission(f core.Filter, rankedKey string) (string, []any, error) {
 	if f.ChildVisibility == nil {
 		policy := f
 		f.ChildVisibility = &policy
@@ -83,7 +83,7 @@ func (c *Catalog) searchChildAdmission(f core.Filter) (string, []any, error) {
 		return "", nil, err
 	}
 	return "EXISTS (SELECT 1 FROM catalog_titles " + alias + " JOIN catalog_titles t ON t.key=" + alias +
-		".show_key WHERE " + alias + ".key=r.key AND " + where + ")", args, nil
+		".show_key WHERE " + alias + ".key=" + rankedKey + " AND " + where + ")", args, nil
 }
 
 func (c *Catalog) searchRootKeySourceSQL() string {
@@ -108,7 +108,7 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 		}
 		return page, nil
 	}
-	where, policyArgs, err := c.searchRootAdmission(ctx, filters)
+	where, policyArgs, err := c.searchRootAdmission(ctx, filters, "r.key")
 	if err != nil {
 		return page, err
 	}
@@ -135,6 +135,14 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 	}
 	storedArms, _ := ctx.Value(storedLexemeSourceKey{}).([]storedPostingArm)
 	storedSource := renderStoredPostingRanks(storedArms, "", nil, 0, true)
+	var postingPolicy string
+	var postingPolicyArgs []any
+	if len(storedArms) > 0 {
+		postingPolicy, postingPolicyArgs, err = c.searchRootAdmission(ctx, filters, "p.key")
+		if err != nil {
+			return page, err
+		}
+	}
 	if !order.MatchEpisodeParents && leading == nil && storedSource.sql == "" && len(keys) == 0 && credits == "" && len(live) == 0 && len(pluginRanks) == 0 {
 		if anchor != 0 {
 			return page, core.ErrNotFound
@@ -182,7 +190,7 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 		if bounded && order.Sort == "" && anchor == 0 {
 			window = postingPagePrefix(offset, limit)
 		}
-		prefix, args = rankSQL(renderStoredPostingRanks(storedArms, where, policyArgs, window, false))
+		prefix, args = rankSQL(renderStoredPostingRanks(storedArms, postingPolicy, postingPolicyArgs, window, false))
 	}
 	nativeMatch := " FROM ranks r JOIN catalog_titles t ON t.key=r.key WHERE " + where
 	now := c.now()
