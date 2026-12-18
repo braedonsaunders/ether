@@ -23,6 +23,12 @@ type TitleRankPolicy struct {
 	Decl             plugins.MediaKindMeta
 	LevelTypes       map[core.MediaType][]string
 	MusicLevels      map[core.MediaRole][]string
+	SearchFlatAudio  bool
+	SearchSeason     *int
+	SearchRegular    bool
+	FirstChildLevels []string
+	SeasonLevels     []string
+	MusicTrackLevels []string
 	ProbeGenreByItem bool
 	CollectionCard   bool
 }
@@ -59,6 +65,9 @@ func (p TitleRankPolicy) predicate(d store.Dialect, key, popularity, duration st
 	fields.Numbers["year"] = projectedTitleYear(d)
 	var common, groups []string
 	var args []any
+	if p.SearchFlatAudio {
+		common = append(common, "i.playable<>0 AND i.unavailable=''")
+	}
 	if viewer.RatingCap != "" {
 		common = append(common, "i.rating_level>0 AND i.rating_level<=?")
 		args = append(args, int(contentrating.EnforceLevelOf(viewer.RatingCap)))
@@ -108,6 +117,11 @@ func (p TitleRankPolicy) predicate(d store.Dialect, key, popularity, duration st
 				args = append(args, level)
 			}
 		}
+		season, positionArgs := p.searchSeasonPredicate(typ)
+		if season != "" {
+			group = append(group, season)
+			args = append(args, positionArgs...)
+		}
 		rules, bind := viewer.Rules.ProjectedPluginShownSQL(typ, fields, d)
 		if rules != "1=1" && viewer.AllowOwnerIncludes {
 			rules = "(" + rules + " OR EXISTS (SELECT 1 FROM catalog_owner_includes oi WHERE oi.key=" + key + "))"
@@ -133,6 +147,48 @@ func (p TitleRankPolicy) predicate(d store.Dialect, key, popularity, duration st
 	}
 	common = append(common, "("+strings.Join(groups, " OR ")+")")
 	return strings.Join(common, " AND "), args
+}
+
+func (p TitleRankPolicy) searchSeasonPredicate(typ core.MediaType) (string, []any) {
+	if p.SearchSeason == nil && !(p.SearchRegular && typ == core.TypeEpisode) {
+		return "", nil
+	}
+	position := "0"
+	var args []any
+	switch typ {
+	case core.TypeSeason:
+		position = "i.idx"
+	case core.TypeEpisode:
+		var branches []string
+		in := func(column string, values []string) string {
+			for _, value := range values {
+				args = append(args, value)
+			}
+			return column + " IN (" + store.Placeholders(len(values)) + ")"
+		}
+		if len(p.FirstChildLevels) > 0 {
+			branches = append(branches, "WHEN "+in("i.level", p.FirstChildLevels)+" THEN 1")
+		}
+		if tracks := p.MusicTrackLevels; len(tracks) > 0 {
+			branches = append(branches, "WHEN "+in("i.level", tracks)+" THEN 0")
+		}
+		if seasons := p.SeasonLevels; len(seasons) > 0 {
+			lookup := "(SELECT parent.idx FROM plugin_items parent WHERE parent.item_ref=i.parent_ref AND parent.parent_ref<>'' AND " +
+				in("parent.level", seasons) + " LIMIT 1)"
+			position = "COALESCE(" + lookup + ",0)"
+		}
+		if len(branches) > 0 {
+			position = "CASE " + strings.Join(branches, " ") + " ELSE " + position + " END"
+		}
+	}
+	if p.SearchSeason == nil {
+		return "(i.idx<=0 OR (" + position + ")<>0)", args
+	}
+	predicate := "(" + position + ")=?"
+	if p.SearchRegular && typ == core.TypeEpisode && *p.SearchSeason == 0 {
+		predicate = "i.idx<=0 AND " + predicate
+	}
+	return predicate, append(args, *p.SearchSeason)
 }
 
 func pluginSharePredicates(d store.Dialect, viewer libraryfilter.PluginTitlePolicy, f core.Filter, key string) ([]string, []any) {

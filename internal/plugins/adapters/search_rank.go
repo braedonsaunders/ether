@@ -30,9 +30,6 @@ func (c *KindCatalog) StoredPluginSearchRanks(ctx context.Context, lib core.Libr
 	if !matched {
 		return core.StoredPluginSearchRank{}, nil, true, nil
 	}
-	if flatAudioQuery(rec.Decl, lib.Present, q) {
-		return core.StoredPluginSearchRank{}, nil, false, nil
-	}
 	var expand []string
 	for _, level := range rec.Decl.Levels {
 		if len(levels) != 0 && !slices.Contains(levels, level.Key) {
@@ -54,7 +51,7 @@ func (c *KindCatalog) StoredPluginSearchRanks(ctx context.Context, lib core.Libr
 		Facets: mapFilterToFacets(rec.Decl, q.Filter), Limit: min(core.SearchProviderLimit, pluginitems.MaxBrowseLimit),
 	}
 	global := q.SearchView == ""
-	rankPolicy := pluginTitleRankPolicy(rec, lib, q, viewer)
+	rankPolicy := pluginSearchTitleRankPolicy(rec, lib, q, viewer)
 	rank, ok, err := c.items.StoredSearchRanks(ctx, plan, rankPolicy, q.Resumable, global)
 	if err != nil || !ok {
 		return rank, nil, ok, err
@@ -114,7 +111,7 @@ func (c *KindCatalog) storedCollectionSearchRanks(ctx context.Context, lib core.
 		}
 	}
 	browse.Policy, browse.ScopePolicy, browse.TabPolicy = browse.Policy.ForSearch(), browse.ScopePolicy.ForSearch(), browse.TabPolicy.ForSearch()
-	rank, err := c.items.StoredCollectionSearchRanks(ctx, query, browse, pluginTitleRankPolicy(rec, lib, q, viewer), q.Resumable)
+	rank, err := c.items.StoredCollectionSearchRanks(ctx, query, browse, pluginSearchTitleRankPolicy(rec, lib, q, viewer), q.Resumable)
 	return rank, nil, true, err
 }
 
@@ -138,4 +135,55 @@ func (c *KindCatalog) StoredSearchCollectionTitles(ctx context.Context, lib core
 		out[title.Key] = experience.PluginItemView{Library: projection, Title: title}
 	}
 	return out, nil
+}
+
+func pluginSearchTitleRankPolicy(rec pluginitems.KindRecord, lib core.Library, q frontend.ItemQuery, viewer libraryfilter.PluginTitlePolicy) pluginitems.TitleRankPolicy {
+	policy := pluginTitleRankPolicy(rec, lib, q, viewer)
+	policy.SearchSeason, policy.SearchRegular = q.Season, q.RegularEpisodesOnly
+	flat := flatAudioQuery(rec.Decl, lib.Present, q)
+	policy.SearchFlatAudio = flat
+	for _, level := range rec.Decl.Levels {
+		title := pluginitems.Project(core.KindItem{Key: core.PluginKey(1), Level: level.Key}, rec.Decl, lib.Present)
+		if title.Type == core.TypeSeason {
+			policy.SeasonLevels = append(policy.SeasonLevels, level.Key)
+		}
+		if title.Type == core.TypeEpisode && rec.Decl.LevelDepth(level.Key) == 1 {
+			policy.FirstChildLevels = append(policy.FirstChildLevels, level.Key)
+		}
+		if title.MediaClass == core.MediaClassMusic && title.MediaRole == core.MediaRoleTrack {
+			policy.MusicTrackLevels = append(policy.MusicTrackLevels, level.Key)
+		}
+		if flat {
+			incarnation := flatAlbumIncarnation(title)
+			if q.MatchesItemTypes(incarnation) && q.AllowsPluginTypeName(string(incarnation.Type), incarnation.MediaClass) {
+				policy.LevelTypes[title.Type] = append(policy.LevelTypes[title.Type], level.Key)
+				policy.MusicLevels[incarnation.MediaRole] = append(policy.MusicLevels[incarnation.MediaRole], level.Key)
+			}
+		}
+	}
+	return policy
+}
+
+func (c *KindCatalog) StoredSearchTitles(ctx context.Context, q frontend.ItemQuery, keys []core.RatingKey) (map[core.RatingKey]experience.PluginItemView, error) {
+	views, err := c.ItemsMany(ctx, keys)
+	if err != nil || !wantsMBType(q, "Audio") {
+		return views, err
+	}
+	flatByLibrary := make(map[core.LibraryID]bool)
+	for key, view := range views {
+		flat, known := flatByLibrary[view.Library.ID]
+		if !known {
+			rec, err := c.kindForLibrary(ctx, view.Library)
+			if err != nil {
+				return nil, err
+			}
+			flat = flatAudioQuery(rec.Decl, view.Library.Present, q)
+			flatByLibrary[view.Library.ID] = flat
+		}
+		if flat && view.Playable && view.Unavailable == nil {
+			view.Title = flatAlbumIncarnation(view.Title)
+			views[key] = view
+		}
+	}
+	return views, nil
 }

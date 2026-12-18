@@ -91,9 +91,6 @@ func (s *Service) searchStoredRoots(ctx context.Context, v *core.User, query str
 			if !matches {
 				continue
 			}
-			if q.Season != nil {
-				return frontend.SearchPage{}, false, false, nil
-			}
 			source, ok := s.d.PluginLibraries.(interface {
 				StoredPluginSearchRanks(context.Context, core.Library, string, frontend.ItemQuery, libraryfilter.PluginTitlePolicy) (core.StoredPluginSearchRank, []core.Title, bool, error)
 			})
@@ -272,6 +269,10 @@ func (s *Service) searchStoredRoots(ctx context.Context, v *core.User, query str
 				return frontend.SearchPage{}, false, false, nil
 			}
 			views, err = source.StoredSearchCollectionTitles(hydrate, scope, q, pluginKeys)
+		} else if source, ok := s.d.PluginLibraries.(interface {
+			StoredSearchTitles(context.Context, frontend.ItemQuery, []core.RatingKey) (map[core.RatingKey]PluginItemView, error)
+		}); ok {
+			views, err = source.StoredSearchTitles(hydrate, q, pluginKeys)
 		} else {
 			views, err = s.d.PluginLibraries.ItemsMany(hydrate, pluginKeys)
 		}

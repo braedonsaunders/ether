@@ -3693,13 +3693,19 @@ func searchLevelsForQuery(decl plugins.MediaKindMeta, present core.Presentations
 		return nil, searchLevelMatchesRole(pluginitems.Project(core.KindItem{}, decl, present), q.Role)
 	}
 	flatAudio := flatAudioQuery(decl, present, q)
+	roleMatches := func(title core.Title) bool {
+		if flatAudio {
+			title = flatAlbumIncarnation(title)
+		}
+		return searchLevelMatchesRole(title, q.Role)
+	}
 	if reqLevel := strings.TrimSpace(q.Level); reqLevel != "" {
 		lv, idx, found := decl.Level(reqLevel)
 		if !found {
 			return nil, false
 		}
 		projected := pluginitems.Project(core.KindItem{Level: lv.Key}, decl, present)
-		if !searchLevelMatchesRole(projected, q.Role) || levelExcludedByQuery(lv, idx, decl, present, projected, q) {
+		if !roleMatches(projected) || levelExcludedByQuery(lv, idx, decl, present, projected, q) {
 			return nil, false
 		}
 		if len(q.Types) > 0 || len(q.UnservedTypes) > 0 {
@@ -3715,7 +3721,7 @@ func searchLevelsForQuery(decl plugins.MediaKindMeta, present core.Presentations
 	var matched []string
 	for idx, lv := range decl.Levels {
 		projected := pluginitems.Project(core.KindItem{Level: lv.Key}, decl, present)
-		if !searchLevelMatchesRole(projected, q.Role) {
+		if !roleMatches(projected) {
 			continue
 		}
 		if len(q.Types) == 0 && len(q.UnservedTypes) == 0 {
