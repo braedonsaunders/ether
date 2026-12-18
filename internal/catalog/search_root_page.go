@@ -252,13 +252,9 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 			selected = append(selected, row.key)
 		}
 	}
-	titles, err := c.CachedTitles(ctx, selected)
+	byKey, err := c.cachedProjectedTitles(ctx, selected, c.visibleLocalTitle)
 	if err != nil {
 		return page, err
-	}
-	byKey := make(map[core.RatingKey]core.Title, len(titles))
-	for _, title := range titles {
-		byKey[title.Key] = title
 	}
 	for _, row := range ranked {
 		title, ok := byKey[row.key]
@@ -321,8 +317,7 @@ func (c *Catalog) rankLiveSearchRoots(ctx context.Context, query string, live []
 // entry point for sources and query modes not represented by these keys.
 func (c *Catalog) StoredRootSearchPage(ctx context.Context, query string, types []core.MediaType, filters []core.Filter, offset, limit, liveLimit int,
 	authorizeLive func(context.Context, []core.Title) ([]core.Title, error)) (core.CanonicalSearchPage, bool, error) {
-	if c.tail.cur.Load() != nil ||
-		len(c.sourceSearches(slices.Contains(types, core.TypeMovie), slices.Contains(types, core.TypeShow))) > 0 {
+	if len(c.sourceSearches(slices.Contains(types, core.TypeMovie), slices.Contains(types, core.TypeShow))) > 0 {
 		return core.CanonicalSearchPage{}, false, nil
 	}
 	c.requestSearchIndex()

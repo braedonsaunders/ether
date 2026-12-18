@@ -3,6 +3,8 @@ package experience
 import (
 	"context"
 	"reflect"
+	"strings"
+	"unicode"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
@@ -46,14 +48,15 @@ func (s *Service) searchStoredRoots(ctx context.Context, v *core.User, query str
 			continue
 		}
 		if lib.IsPluginBacked() {
-			if !q.CatalogueOnly && s.PluginInGlobalSearch(ctx, lib.PluginID) {
+			if !q.CatalogueOnly && !s.pluginTitlesHidden(v) && s.PluginInGlobalSearch(ctx, lib.PluginID) {
 				return frontend.SearchPage{}, false, false, nil
 			}
 			continue
 		}
-		// Owned libraries also contribute local-name membership. Their key
-		// source must be combined with the lexicon before using this reader.
-		if lib.ArrBacked() || lib.FolderOnly() || lib.RulesBroken {
+		// The owned catalogue also has a substring fallback for unspaced
+		// title scripts. Keep that source for requests that can use it.
+		if lib.RulesBroken || (lib.ArrBacked() || lib.FolderOnly()) &&
+			strings.ContainsFunc(query, func(r rune) bool { return r > unicode.MaxASCII }) {
 			return frontend.SearchPage{}, false, false, nil
 		}
 		if lib.Source == core.LibraryCollection && lib.CollectionID <= 0 {

@@ -11,7 +11,7 @@ import (
 )
 
 func (c *Catalog) liveSearchRoots(ctx context.Context, query string, types []core.MediaType, limit int) []core.Title {
-	if limit <= 0 || !c.TMDBConfigured() || core.IsShortSearch(query) || core.SearchLocalOnly(ctx) {
+	if limit <= 0 {
 		return nil
 	}
 	movie := slices.Contains(types, core.TypeMovie)
@@ -19,16 +19,29 @@ func (c *Catalog) liveSearchRoots(ctx context.Context, query string, types []cor
 	if !movie && !show {
 		return nil
 	}
+	sq := parseSearchQuery(query)
+	tail, tailScores := c.searchTail(sq, movie, show, limit)
+	out := make([]core.Title, 0, len(tail))
+	for _, entry := range tail {
+		row := entry.Title
+		if c.inLibrary(row.Key) || !entry.DateUnknown && !row.IsReleased(c.now()) {
+			continue
+		}
+		row.SearchScore = outsideScore(tailScores[row.Key])
+		out = append(out, row)
+	}
+	if !c.TMDBConfigured() || core.IsShortSearch(query) || core.SearchLocalOnly(ctx) {
+		return c.FilterVisibility(ctx, out)
+	}
 	key := fmt.Sprintf("explicit-title:%t%t:%s:%q", movie, show, c.config().Language, strings.ToLower(query))
 	wait := 250 * time.Millisecond
-	if noReadWait(ctx) {
+	if noReadWait(ctx) || tailAnswers(tail, tailScores) {
 		wait = 0
 	}
 	rows, _ := c.cachedExplicitTMDBSearch(ctx, key, wait, func(work context.Context) ([]core.Title, error) {
 		return c.fetchTitleSearch(work, query, movie, show, limit, 1)
 	})
-	sq := parseSearchQuery(query)
-	out := make([]core.Title, 0, min(limit, len(rows)))
+	remoteCount := 0
 	for _, row := range rows {
 		if row.Key == 0 || row.Adult || !row.IsReleased(c.now()) && !c.upcomingMovie(&row) {
 			continue
@@ -41,7 +54,8 @@ func (c *Catalog) liveSearchRoots(ctx context.Context, query string, types []cor
 			row.SearchScore = outsideScore(row.SearchScore)
 		}
 		out = append(out, row)
-		if len(out) == limit {
+		remoteCount++
+		if remoteCount == limit {
 			break
 		}
 	}
