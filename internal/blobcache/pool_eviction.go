@@ -191,9 +191,11 @@ func (p *evictionPass) finish() error {
 	// Merge successful removes with any changes made while unlink ran. The
 	// per-file leases remain held through the batched index replacements.
 	unlock, lockErr := p.cache.lockPool(context.Background())
-	if lockErr == nil {
-		defer unlock()
-	}
+	defer func() {
+		if unlock != nil {
+			unlock()
+		}
+	}()
 	if p.staging != nil {
 		defer func() {
 			p.staging.Close()
@@ -231,6 +233,11 @@ func (p *evictionPass) finish() error {
 			}
 		}
 		n.mu.Unlock()
+	}
+	if unlock != nil && !p.cache.options.Shared {
+		// A local index save already serializes with other namespace saves.
+		unlock()
+		unlock = nil
 	}
 	for n := range changed {
 		failed = errors.Join(failed, n.saveIndex())
