@@ -24,7 +24,7 @@ func TestCanonicalSearchPagePrefersExplicitTMDB(t *testing.T) {
 		{Key: conflicting, Type: core.TypeMovie, IDs: core.IDs{TMDB: 999, IMDB: other.IDs.IMDB}},
 		{Key: core.PluginKey(4), Type: core.TypeMovie, IDs: core.IDs{TMDB: 999}},
 	}
-	got, err := c.ReadCanonicalSearchPage(ctx, "First", candidates, 10, 1, 2)
+	got, err := c.readSearchRootPage(ctx, "First", nil, candidates, nil, nil, core.SearchPageOrder{Sort: core.SortKey}, 1, 2, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

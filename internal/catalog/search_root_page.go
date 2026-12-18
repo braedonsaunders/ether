@@ -427,7 +427,7 @@ func compareRootSearchRank(a, b rootSearchRank) int {
 }
 
 func (c *Catalog) rankLiveSearchRoots(ctx context.Context, query string, live []core.Title, order core.SearchPageOrder, now time.Time, pivot int64, leadingCount int) ([]rootSearchRank, error) {
-	keys, err := c.searchCanonicalKeys(ctx, query, live)
+	keys, err := c.searchCanonicalKeys(ctx, live)
 	if err != nil {
 		return nil, err
 	}

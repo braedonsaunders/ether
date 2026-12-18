@@ -71,7 +71,7 @@ func TestCanonicalSearchCountsInBatchExternalIDsAndClampsLimit(t *testing.T) {
 		{Key: core.PluginKey(31), Type: core.TypeMovie, IDs: core.IDs{IMDB: "tt9999999"}},
 		{Key: core.PluginKey(32), Type: core.TypeMovie, IDs: core.IDs{IMDB: "tt9999999"}},
 	}
-	page, err := c.ReadCanonicalSearchPage(t.Context(), "name", candidates, 20, 0, -1)
+	page, err := c.readSearchRootPage(t.Context(), "name", nil, candidates, nil, nil, core.SearchPageOrder{}, 0, -1, nil)
 	if err != nil || page.Total != 1 || len(page.Items) != 0 {
 		t.Fatalf("page = %+v, error = %v, want one identity and no returned rows", page, err)
 	}

@@ -255,7 +255,7 @@ func (s *Service) UnifiedSearch(ctx context.Context, viewer *core.Viewer, device
 		out.Described[t.Key] = true
 	}
 	titles := page.Page.Items
-	merged := mergeAIAndKeyword(ctx, described.Page.Items, titles)
+	merged := mergeAIAndKeyword(described.Page.Items, titles)
 	if len(merged) > limit {
 		merged = merged[:limit]
 	}

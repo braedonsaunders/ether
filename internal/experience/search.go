@@ -235,7 +235,7 @@ func mergeRankedSearchTitles(ctx context.Context, groups ...[]core.Title) []core
 		}
 	}
 	slices.SortFunc(out, compareRankedSearchTitles)
-	out, _ = mergeSearchSources(ctx, nil, out)
+	out, _ = frontend.MergeSearchTitleIdentities(nil, out)
 	return out
 }
 
@@ -331,7 +331,7 @@ func (s Search) Find(ctx context.Context, viewer *core.User, query string, types
 	if len(found) == 0 && err != nil {
 		return items, err
 	}
-	items, _ = mergeSearchSources(ctx, found, items)
+	items, _ = frontend.MergeSearchTitleIdentities(found, items)
 	if limit > 0 {
 		items = items[:min(len(items), limit)]
 	}
@@ -392,9 +392,8 @@ func (s Search) findTitles(ctx context.Context, viewer *core.User, query string,
 	var partial atomic.Pointer[[]core.Title]
 	catalogue := frontend.StartSearchRead(ctx, func(ctx context.Context) titleRead {
 		fetch := want
-		if !usesCanonicalSearch(ctx) && !unrestricted && !externalID && !shortOwnerCards && want < searchWindowLimit {
-			// Other clients can fill after policy in the first ranking window.
-			// MediaBrowser retries only when the requested prefix is short.
+		if !unrestricted && !externalID && !shortOwnerCards && want < searchWindowLimit {
+			// Fill after policy for consumers of the shared candidate reader.
 			fetch = min(want*3, searchWindowLimit)
 		}
 		var visible []core.Title
@@ -543,12 +542,12 @@ func (s Search) Resolve(ctx context.Context, viewer *core.User, query string, ty
 			if ai.handled {
 				out.Collection = ai.collection
 				out.CollectionSearch = true
-				out.Items, out.AIItems = mergeSearchSources(ctx, ai.items, keyword)
+				out.Items, out.AIItems = frontend.MergeSearchTitleIdentities(ai.items, keyword)
 			}
 		}
 		if natural != nil {
 			items := frontend.ReadSearchResult(ctx, natural)
-			out.Items, _ = mergeSearchSources(ctx, out.Items, items)
+			out.Items, _ = frontend.MergeSearchTitleIdentities(out.Items, items)
 		}
 		return out, nil
 	}
@@ -577,7 +576,7 @@ func (s Search) Resolve(ctx context.Context, viewer *core.User, query string, ty
 			if err == nil && namesExactTitle(query, items) {
 				vibe.items = items
 			}
-			vibe.items, _ = mergeSearchSources(ctx, nil, vibe.items)
+			vibe.items, _ = frontend.MergeSearchTitleIdentities(nil, vibe.items)
 			return SearchResults{Collection: vibe.collection, Items: vibe.items, CollectionSearch: true}, nil
 		}
 	}
@@ -588,7 +587,7 @@ func (s Search) Resolve(ctx context.Context, viewer *core.User, query string, ty
 			return SearchResults{}, vibe.err
 		}
 		if vibe.handled {
-			vibe.items, _ = mergeSearchSources(ctx, nil, vibe.items)
+			vibe.items, _ = frontend.MergeSearchTitleIdentities(nil, vibe.items)
 			return SearchResults{Collection: vibe.collection, Items: vibe.items, CollectionSearch: true}, nil
 		}
 	}
@@ -629,7 +628,7 @@ func (s Search) Keyword(ctx context.Context, viewer *core.User, query string, ty
 		return keyword, nil
 	}
 
-	merged := mergeAIAndKeyword(ctx, aiItems, keyword)
+	merged := mergeAIAndKeyword(aiItems, keyword)
 	if limit > 0 && len(merged) > limit {
 		merged = merged[:limit]
 	}
@@ -776,8 +775,8 @@ func (s Search) resolveDescriptive(ctx context.Context, viewer *core.User, query
 	}
 }
 
-func mergeAIAndKeyword(ctx context.Context, ai, keyword []core.Title) []core.Title {
-	out, _ := mergeSearchSources(ctx, ai, keyword)
+func mergeAIAndKeyword(ai, keyword []core.Title) []core.Title {
+	out, _ := frontend.MergeSearchTitleIdentities(ai, keyword)
 	return out
 }
 

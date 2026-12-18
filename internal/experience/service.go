@@ -50,13 +50,12 @@ type LibraryPageExclusions struct {
 
 // ServiceDeps contains trusted host dependencies, never provided by a frontend.
 type ServiceDeps struct {
-	StoredRootSearchPage    func(context.Context, string, []core.MediaType, []core.Filter, core.SearchPageOrder, int, int, []core.StoredPluginSearchRank, []core.Title, core.SearchLeadingResults, func(context.Context, []core.Title) ([]core.Title, error)) (core.CanonicalSearchPage, bool, error)
-	ReadCanonicalSearchPage func(context.Context, string, []core.Title, int, int, int) (core.CanonicalSearchPage, error)
-	ResolveTitleAliases     func(context.Context, []core.RatingKey) (map[core.RatingKey]core.RatingKey, error)
-	ResolveTitleAlias       func(context.Context, core.RatingKey) (core.RatingKey, error)
-	CollectionLayout        CollectionLayoutDesigner
-	WatchOrderEdge          func(context.Context, core.RatingKey) (core.RatingKey, bool, error)
-	WatchOrderAvailable     func(context.Context, core.RatingKey) (bool, bool)
+	StoredRootSearchPage func(context.Context, string, []core.MediaType, []core.Filter, core.SearchPageOrder, int, int, []core.StoredPluginSearchRank, []core.Title, core.SearchLeadingResults, func(context.Context, []core.Title) ([]core.Title, error)) (core.CanonicalSearchPage, bool, error)
+	ResolveTitleAliases  func(context.Context, []core.RatingKey) (map[core.RatingKey]core.RatingKey, error)
+	ResolveTitleAlias    func(context.Context, core.RatingKey) (core.RatingKey, error)
+	CollectionLayout     CollectionLayoutDesigner
+	WatchOrderEdge       func(context.Context, core.RatingKey) (core.RatingKey, bool, error)
+	WatchOrderAvailable  func(context.Context, core.RatingKey) (bool, bool)
 	// ActivityScopeTitles reads bounded history candidates before library admission.
 	ActivityScopeTitles func(context.Context, []core.RatingKey) (map[core.RatingKey]core.Title, error)
 	// ContinueCandidates returns the bounded TV continuation selection for the viewer.
@@ -2991,9 +2990,6 @@ func (s *Service) Search(ctx context.Context, viewer *core.Viewer, device core.D
 	// Client search reads the published gate. Matching and publishing new
 	// release evidence belongs to the availability workers.
 	ctx = core.WithPublishedAvailability(core.WithLocalResponse(ctx))
-	if (s.d.Protocol == "jellyfin" || s.d.Protocol == "emby") && s.d.ReadCanonicalSearchPage != nil {
-		ctx = context.WithValue(ctx, canonicalSearchKey{}, true)
-	}
 	page, _, err := s.search(ctx, viewer, device, query, q, false)
 	return page, err
 }
@@ -3037,6 +3033,7 @@ func (s *Service) searchOnce(ctx context.Context, v *core.User, query string, q 
 	if q.Limit <= 0 {
 		q.Limit = 50
 	}
+	indexedMediaBrowser := !unified && s.d.StoredRootSearchPage != nil && (s.d.Protocol == "jellyfin" || s.d.Protocol == "emby")
 	var scope core.Library
 	var scopeType core.MediaType
 	if q.SearchView != "" {
@@ -3046,11 +3043,8 @@ func (s *Service) searchOnce(ctx context.Context, v *core.User, query string, q 
 		}
 		if scope.IsPluginBacked() {
 			sub := s.sanitizePluginLibraryQuery(ctx, scope, q)
-			if usesCanonicalSearch(ctx) {
-				page, confident, handled, err := s.searchStoredRoots(ctx, v, query, sub.Types, scope, sub, unified)
-				if handled || err != nil {
-					return page, confident, err
-				}
+			if indexedMediaBrowser {
+				return s.searchStoredPage(ctx, v, query, sub.Types, scope, sub)
 			}
 			return s.searchPluginLibraryPage(ctx, v, scope, query, sub)
 		}
@@ -3135,11 +3129,8 @@ func (s *Service) searchOnce(ctx context.Context, v *core.User, query string, q 
 		}
 		types = filtered
 	}
-	if usesCanonicalSearch(ctx) {
-		page, confident, handled, err := s.searchStoredRoots(ctx, v, query, types, scope, q, unified)
-		if handled || err != nil {
-			return page, confident, err
-		}
+	if indexedMediaBrowser {
+		return s.searchStoredPage(ctx, v, query, types, scope, q)
 	}
 	window := searchWindowLimit
 	if q.NoTotal && q.SearchView == "" && q.Sort == "" && reflect.DeepEqual(q.Filter, core.Filter{}) &&
@@ -3335,25 +3326,11 @@ func (s *Service) searchOnce(ctx context.Context, v *core.User, query string, q 
 	if personID {
 		window = min(window, catalog.PersonSearchLimit)
 	}
-	var result frontend.SearchPage
-	if usesCanonicalSearch(ctx) {
-		candidates, _ := mergeSearchSources(ctx, aiItems, items)
-		limit := q.Limit
-		if q.CountOnly {
-			limit = 0
-		}
-		selection, err := s.d.ReadCanonicalSearchPage(ctx, query, candidates, window, max(0, q.Offset), limit)
-		if err != nil {
-			return frontend.SearchPage{}, false, err
-		}
-		result = canonicalSearchWindowPage(selection, q, pending.Pending())
-	} else {
-		items = mergeAIAndKeyword(ctx, aiItems, items)
-		if len(items) > window {
-			items = items[:window]
-		}
-		result = searchWindowPage(query, items, q, pending.Pending(), false)
+	items = mergeAIAndKeyword(aiItems, items)
+	if len(items) > window {
+		items = items[:window]
 	}
+	result := searchWindowPage(query, items, q, pending.Pending(), false)
 	page := result.Page.Items
 	findCtx = core.WithSearchCandidates(ctx, cand)
 	// A summary search (Stremio) shows the rows as they are.

@@ -11,7 +11,17 @@ import (
 	"github.com/braedonsaunders/ether/internal/libraryfilter"
 )
 
-func (s *Service) searchStoredRoots(ctx context.Context, v *core.User, query string, types []core.MediaType, scope core.Library, q frontend.ItemQuery, unified bool) (frontend.SearchPage, bool, bool, error) {
+// MediaBrowser has one page/count contract. If an adapter cannot declare
+// an indexed search rank source, report it instead of reading a legacy window.
+func (s *Service) searchStoredPage(ctx context.Context, v *core.User, query string, types []core.MediaType, scope core.Library, q frontend.ItemQuery) (frontend.SearchPage, bool, error) {
+	page, confident, handled, err := s.searchStoredRoots(ctx, v, query, types, scope, q)
+	if err == nil && !handled {
+		err = core.ErrLibraryPageUnavailable
+	}
+	return page, confident, err
+}
+
+func (s *Service) searchStoredRoots(ctx context.Context, v *core.User, query string, types []core.MediaType, scope core.Library, q frontend.ItemQuery) (frontend.SearchPage, bool, bool, error) {
 	ctx, pending := core.WithSearchPending(ctx)
 	order := core.SearchPageOrder{
 		Sort: q.Sort, Desc: q.Desc, SeriesTitleSort: q.SeriesTitleSort, EpisodeTitleTieBreak: q.EpisodeTitleTieBreak,
@@ -30,7 +40,7 @@ func (s *Service) searchStoredRoots(ctx context.Context, v *core.User, query str
 		order.Sort = core.SortTitle
 	}
 	if s.d.StoredRootSearchPage == nil || s.d.PageExclusions == nil || s.d.Search.Natural != nil ||
-		unified || !order.Indexed() ||
+		!order.Indexed() ||
 		!storedSearchFilterSupported(q.Filter) {
 		return frontend.SearchPage{}, false, false, nil
 	}
@@ -215,15 +225,12 @@ func (s *Service) searchStoredRoots(ctx context.Context, v *core.User, query str
 		}
 	}
 	if len(filters) == 0 && len(pluginRanks) == 0 && len(pluginLive) == 0 {
-		if pluginScope {
-			if q.StartAt != 0 || q.AdjacentTo != 0 {
-				return frontend.SearchPage{}, false, true, core.ErrNotFound
-			}
-			result := canonicalSearchWindowPage(core.CanonicalSearchPage{}, q, pending.Pending())
-			result.TotalExact, result.Page.TotalExact = !result.Pending, !result.Pending
-			return result, false, true, nil
+		if q.StartAt != 0 || q.AdjacentTo != 0 {
+			return frontend.SearchPage{}, false, true, core.ErrNotFound
 		}
-		return frontend.SearchPage{}, false, false, nil
+		result := canonicalSearchWindowPage(core.CanonicalSearchPage{}, q, pending.Pending())
+		result.TotalExact, result.Page.TotalExact = !result.Pending, !result.Pending
+		return result, false, true, nil
 	}
 
 	limit := q.Limit
