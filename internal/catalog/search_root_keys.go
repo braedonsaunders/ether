@@ -22,10 +22,6 @@ func (c *Catalog) RankedSearchRootKeys(query string, types []core.MediaType) ([]
 	wantShow := slices.Contains(types, core.TypeShow)
 	wantChildren := slices.Contains(types, core.TypeSeason) || slices.Contains(types, core.TypeEpisode)
 	query = strings.TrimSpace(query)
-	if wantChildren && len(query) < 3 {
-		return nil, false
-	}
-
 	st := &c.searchIx
 	st.freshMu.RLock()
 	ix := st.ix.Load()
@@ -53,7 +49,8 @@ func (c *Catalog) RankedSearchRootKeys(query string, types []core.MediaType) ([]
 	}
 	if wantChildren {
 		namedRoot := slices.ContainsFunc(keys, func(row core.TitleSearchKey) bool { return row.NameRank != UnmatchedTitleName })
-		keys = append(keys, childNames.search(query, types, namedRoot)...)
+		head, bounded := ix.childShort.candidates(query, slices.Contains(types, core.TypeSeason), slices.Contains(types, core.TypeEpisode))
+		keys = append(keys, childNames.search(query, types, namedRoot, head, bounded)...)
 	}
 	// The lexicon already orders scores by popularity and key. Keep that
 	// order within each title-name tier.

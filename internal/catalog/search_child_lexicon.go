@@ -1,6 +1,7 @@
 package catalog
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
@@ -101,7 +102,7 @@ func (c *Catalog) readChildSearchLexiconBatch(ctx context.Context, ix *childSear
 	return rows.Err()
 }
 
-func (ix *childSearchLexicon) search(query string, types []core.MediaType, namedRoot bool) []core.TitleSearchKey {
+func (ix *childSearchLexicon) search(query string, types []core.MediaType, namedRoot bool, head []core.RatingKey, bounded bool) []core.TitleSearchKey {
 	sq := parseSearchQuery(query)
 	matchName := TitleNameMatcher(query)
 	seen := make(map[core.RatingKey]bool)
@@ -109,13 +110,25 @@ func (ix *childSearchLexicon) search(query string, types []core.MediaType, named
 	named := namedRoot
 	add := func(needle string, namesOnly bool) {
 		needle = strings.ToLower(needle)
-		if len(needle) < 3 {
-			return
-		}
-		post := ix.grams[needle[:3]]
-		for i := 1; i+3 <= len(needle); i++ {
-			if other := ix.grams[needle[i:i+3]]; len(other) < len(post) {
-				post = other
+		var post []uint32
+		if bounded {
+			post = make([]uint32, 0, len(head))
+			for _, key := range head {
+				if at, ok := slices.BinarySearchFunc(ix.titles, key, func(title childSearchTitle, key core.RatingKey) int {
+					return cmp.Compare(title.key, key)
+				}); ok {
+					post = append(post, uint32(at))
+				}
+			}
+		} else {
+			if len(needle) < 3 {
+				return
+			}
+			post = ix.grams[needle[:3]]
+			for i := 1; i+3 <= len(needle); i++ {
+				if other := ix.grams[needle[i:i+3]]; len(other) < len(post) {
+					post = other
+				}
 			}
 		}
 		for _, at := range post {
@@ -147,7 +160,7 @@ func (ix *childSearchLexicon) search(query string, types []core.MediaType, named
 		}
 	}
 	add(query, false)
-	if !named {
+	if !named && !bounded {
 		for _, anchor := range childSearchAnchors(sq.words) {
 			add(anchor, true)
 		}
