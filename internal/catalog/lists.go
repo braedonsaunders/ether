@@ -658,7 +658,7 @@ func (c *Catalog) searchTitlesOpts(ctx, coldCtx context.Context, query string, t
 					extra, _ = ix.childShort.candidates(query, target.kind == core.TypeSeason, target.kind == core.TypeEpisode)
 				}
 			}
-			keys, err := c.scopedSearchTitleKeys(ctx, searchScope, target.kind, query, year, max(limit*3, 30), skipRelease, extra)
+			keys, err := c.scopedSearchTitleKeys(ctx, searchScope, target.kind, query, year, limit, skipRelease, extra)
 			if err != nil {
 				return nil, err
 			}
@@ -748,7 +748,7 @@ func (c *Catalog) searchTitlesOpts(ctx, coldCtx context.Context, query string, t
 			if useRanked {
 				names = matchName
 			}
-			candidateWindow := max(limit*3, 30)
+			candidateWindow := limit
 			keys, indexScores, exactNames, requiresTitleRows := c.searchKeyRanks(sq, wantMovie, wantTV, candidateWindow,
 				localLibrary || core.ScopedSearch(ctx), names)
 			scores, exact = indexScores, exactNames
@@ -905,7 +905,7 @@ func (c *Catalog) searchTitlesOpts(ctx, coldCtx context.Context, query string, t
 	tailAnswered := false
 	if wantMovie || wantTV {
 		doneTail := core.MeasureSearch(ctx, "tail_lexicon")
-		hits, scores := c.searchTail(sq, wantMovie, wantTV, max(limit*3, 30))
+		hits, scores := c.searchTail(sq, wantMovie, wantTV, limit)
 		doneTail()
 		tail := make([]core.Title, 0, len(hits))
 		for _, e := range hits {

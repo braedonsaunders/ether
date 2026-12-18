@@ -32,6 +32,7 @@ type SearchPageOrder struct {
 	EpisodeTitleTieBreak bool
 	CollectionTitleOrder bool
 	EpisodeOrder         *IndexedSeasonFilter
+	MatchEpisodeParents  bool
 	StartAt, AdjacentTo  RatingKey
 }
 

@@ -2051,6 +2051,9 @@ func (s *Server) sectionSearch(w http.ResponseWriter, r *http.Request, sec Secti
 			ctx = frontend.WithLibraryVisibilityScope(ctx, scope)
 			fetch = min(max(limit*4, 50), 200)
 		}
+		if !isKindSection(sec) {
+			ctx = frontend.WithSearchView(ctx, strconv.FormatInt(int64(sectionLibraryID(sec)), 10))
+		}
 		search := s.searchExperience(ctx)
 		res, err := search.Keyword(ctx, pr.User, query, []frontend.MediaType{t}, fetch)
 		if err != nil {

@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"errors"
 	"log/slog"
+	"math"
 	"math/rand/v2"
 	"reflect"
 	"slices"
@@ -716,6 +717,15 @@ func (s *Service) LibraryItems(ctx context.Context, viewer *core.Viewer, device 
 	// Person/Music* favorites asks used to scan the whole TV library.
 	if !s.requestedTypesServable(ctx, v, q) {
 		return core.Page{Items: []core.Title{}, Total: 0, TotalExact: true}, nil
+	}
+	if term := strings.TrimSpace(q.Filter.Query); term != "" && s.d.StoredRootSearchPage != nil &&
+		(viewID != "" && (s.d.Protocol == "plex" || s.d.Protocol == "stremio" || s.d.Protocol == "dlna")) {
+		q.Filter.Query, q.SearchView = "", viewID
+		page, err := s.Search(ctx, v, device, term, q)
+		if err == nil && s.d.Protocol == "dlna" && page.Pending {
+			return core.Page{}, core.ErrLibraryPageUnavailable
+		}
+		return page.Page, err
 	}
 	if q.FilterByProviderIDs {
 		if q.SeekOnly {
@@ -3033,7 +3043,7 @@ func (s *Service) searchOnce(ctx context.Context, v *core.User, query string, q 
 	if q.Limit <= 0 {
 		q.Limit = 50
 	}
-	indexedMediaBrowser := !unified && s.d.StoredRootSearchPage != nil && (s.d.Protocol == "jellyfin" || s.d.Protocol == "emby")
+	indexed := s.d.StoredRootSearchPage != nil
 	var scope core.Library
 	var scopeType core.MediaType
 	if q.SearchView != "" {
@@ -3043,8 +3053,8 @@ func (s *Service) searchOnce(ctx context.Context, v *core.User, query string, q 
 		}
 		if scope.IsPluginBacked() {
 			sub := s.sanitizePluginLibraryQuery(ctx, scope, q)
-			if indexedMediaBrowser {
-				return s.searchStoredPage(ctx, v, query, sub.Types, scope, sub)
+			if indexed {
+				return s.searchStoredPage(ctx, v, query, sub.Types, scope, sub, unified)
 			}
 			return s.searchPluginLibraryPage(ctx, v, scope, query, sub)
 		}
@@ -3129,18 +3139,13 @@ func (s *Service) searchOnce(ctx context.Context, v *core.User, query string, q 
 		}
 		types = filtered
 	}
-	if indexedMediaBrowser {
-		return s.searchStoredPage(ctx, v, query, types, scope, q)
+	if indexed {
+		return s.searchStoredPage(ctx, v, query, types, scope, q, unified)
 	}
-	window := searchWindowLimit
-	if q.NoTotal && q.SearchView == "" && q.Sort == "" && reflect.DeepEqual(q.Filter, core.Filter{}) &&
-		q.Watched == nil && !q.Resumable && q.Favorite == nil && !q.FilterByProviderIDs &&
-		q.Level == "" && q.Role == "" && q.Season == nil && !q.RegularEpisodesOnly {
-		// Relevance-only pages without a total need the requested prefix
-		// and one result to distinguish a next page from exhaustion.
-		_, end := paging.Bounds(searchWindowLimit, q.Offset, q.Limit)
-		window = min(searchWindowLimit, end+1)
-	}
+	// Standalone consumers can supply a catalogue without indexed paging.
+	// Use their requested prefix and one continuation witness.
+	_, prefix := paging.Bounds(math.MaxInt-1, q.Offset, q.Limit)
+	window := prefix + 1
 	if core.SearchLocalOnly(ctx) && core.SearchSummaryFacts(ctx) {
 		window = 100 // The local typeahead generation reserves a few extra candidates.
 		if core.IsShortSearch(query) && q.Sort == "" && v.IsOwner {

@@ -134,7 +134,7 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 		}
 	}
 	storedSource, _ := ctx.Value(storedLexemeSourceKey{}).(storedLexemeRankSource)
-	if leading == nil && storedSource.sql == "" && len(keys) == 0 && credits == "" && len(live) == 0 && len(pluginRanks) == 0 {
+	if !order.MatchEpisodeParents && leading == nil && storedSource.sql == "" && len(keys) == 0 && credits == "" && len(live) == 0 && len(pluginRanks) == 0 {
 		if anchor != 0 {
 			return page, core.ErrNotFound
 		}
@@ -145,7 +145,22 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 		nativeSQL, nativeArgs = storedSource.sql, storedSource.args
 	}
 	prefix := "WITH native AS (" + nativeSQL + ")"
+	var hasEpisodeParents bool
+	if order.MatchEpisodeParents {
+		source, err := c.episodeParentSearchRanks(ctx, query, filters)
+		if err != nil {
+			return page, err
+		}
+		if source.sql != "" {
+			hasEpisodeParents = true
+			prefix += ", episode_parents AS (" + source.sql + ")"
+			nativeArgs = append(slices.Clone(nativeArgs), source.args...)
+		}
+	}
 	union := "SELECT key,name_rank,score,CAST(NULL AS INTEGER) AS tier,CAST(NULL AS DOUBLE PRECISION) AS ceiling FROM native"
+	if hasEpisodeParents {
+		union += " UNION ALL SELECT key,name_rank,score,NULL,NULL FROM episode_parents"
+	}
 	if credits != "" {
 		prefix += ", " + credits
 		union += " UNION ALL SELECT key,name_rank,score,tier,ceiling FROM credit_ranks"
@@ -213,7 +228,7 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 		if err != nil {
 			return page, err
 		}
-		return c.readRankedSearchSlice(ctx, scoredSQL, bind, liveRanks, order, anchor, offset, limit)
+		return c.readRankedSearchSlice(ctx, query, scoredSQL, bind, liveRanks, order, anchor, offset, limit)
 	}
 
 	countArgs := append(slices.Clone(args), policyArgs...)
@@ -281,7 +296,7 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 			if err != nil {
 				return page, err
 			}
-			merged, err := c.readRankedSearchSlice(ctx, scoredSQL, bind, liveRanks, order, anchor, offset, limit)
+			merged, err := c.readRankedSearchSlice(ctx, query, scoredSQL, bind, liveRanks, order, anchor, offset, limit)
 			merged.Named = page.Named
 			return merged, err
 		}
@@ -292,7 +307,7 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 		if err != nil {
 			return page, err
 		}
-		return c.readRankedSearchSlice(ctx, scoredSQL, bind, liveRanks, order, anchor, offset, limit)
+		return c.readRankedSearchSlice(ctx, query, scoredSQL, bind, liveRanks, order, anchor, offset, limit)
 	}
 	if limit <= 0 || offset >= page.Total {
 		return page, nil
@@ -342,7 +357,7 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 		ranked = ranked[start:min(len(ranked), start+min(limit, math.MaxInt-start))]
 	}
 
-	return c.hydrateSearchRanks(ctx, page, ranked)
+	return c.hydrateSearchRanks(ctx, query, page, ranked)
 }
 
 func (c *Catalog) storedSearchScored(ctx context.Context, order core.SearchPageOrder, now time.Time, pivot int64,
@@ -386,7 +401,7 @@ func (c *Catalog) storedSearchScored(ctx context.Context, order core.SearchPageO
 	return scoredSQL, args, nil
 }
 
-func (c *Catalog) hydrateSearchRanks(ctx context.Context, page core.CanonicalSearchPage, ranked []rootSearchRank) (core.CanonicalSearchPage, error) {
+func (c *Catalog) hydrateSearchRanks(ctx context.Context, query string, page core.CanonicalSearchPage, ranked []rootSearchRank) (core.CanonicalSearchPage, error) {
 	selected := make([]core.RatingKey, 0, len(ranked))
 	for _, row := range ranked {
 		if row.live == nil && !row.key.IsPluginKey() {
@@ -407,6 +422,9 @@ func (c *Catalog) hydrateSearchRanks(ctx context.Context, page core.CanonicalSea
 			title, ok = core.Title{Key: row.key, LibraryID: row.collectionLibrary}, true
 		}
 		if ok {
+			if row.nameRank == ExactTitleName {
+				title.SearchExactName = strings.Join(core.FoldSearchWords(query), " ")
+			}
 			title.SearchScore = row.score
 			page.Items = append(page.Items, title)
 		}

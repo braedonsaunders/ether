@@ -11,22 +11,59 @@ import (
 	"github.com/braedonsaunders/ether/internal/libraryfilter"
 )
 
-// MediaBrowser has one page/count contract. If an adapter cannot declare
-// an indexed search rank source, report it instead of reading a legacy window.
-func (s *Service) searchStoredPage(ctx context.Context, v *core.User, query string, types []core.MediaType, scope core.Library, q frontend.ItemQuery) (frontend.SearchPage, bool, error) {
-	page, confident, handled, err := s.searchStoredRoots(ctx, v, query, types, scope, q)
+// All indexed clients use one page/count contract. An adapter needs to
+// declare its indexed rank source and admission policy.
+func (s *Service) searchStoredPage(ctx context.Context, v *core.User, query string, types []core.MediaType, scope core.Library, q frontend.ItemQuery, keywordOnly bool) (frontend.SearchPage, bool, error) {
+	page, confident, handled, err := s.searchStoredRoots(ctx, v, query, types, scope, q, keywordOnly)
 	if err == nil && !handled {
 		err = core.ErrLibraryPageUnavailable
 	}
 	return page, confident, err
 }
 
-func (s *Service) searchStoredRoots(ctx context.Context, v *core.User, query string, types []core.MediaType, scope core.Library, q frontend.ItemQuery) (frontend.SearchPage, bool, bool, error) {
+// Plex keeps its existing hub and descriptive-result presentation. Its
+// title resolver uses the same admitted catalogue ranks as paged search.
+func (s *Service) indexedResolvedTitles(ctx context.Context, v *core.User, query string, types []core.MediaType, limit int) ([]core.Title, error) {
+	if v == nil {
+		return nil, core.ErrNotFound
+	}
+	types = slices.DeleteFunc(slices.Clone(types), func(t core.MediaType) bool {
+		return t != core.TypeMovie && t != core.TypeShow && t != core.TypeSeason && t != core.TypeEpisode
+	})
+	if len(types) == 0 {
+		return nil, nil
+	}
+	if limit <= 0 {
+		limit = 20
+	}
+	view := frontend.SearchViewFrom(ctx)
+	var scope core.Library
+	var err error
+	if view != "" {
+		scope, _, err = s.browseLibraryScope(ctx, v, view)
+		if err != nil {
+			return nil, err
+		}
+		ctx = core.WithScopedSearch(ctx)
+	}
+	ctx = core.WithPublishedAvailability(core.WithExplicitSearch(ctx))
+	page, _, err := s.searchStoredPage(ctx, v, query, types, scope, frontend.ItemQuery{
+		Types: types, SearchView: view, Limit: limit, CatalogueOnly: true,
+	}, true)
+	return page.Page.Items, err
+}
+
+func (s *Service) searchStoredRoots(ctx context.Context, v *core.User, query string, types []core.MediaType, scope core.Library, q frontend.ItemQuery, keywordOnly bool) (frontend.SearchPage, bool, bool, error) {
 	ctx, pending := core.WithSearchPending(ctx)
+	if s.d.Protocol == "silo" && !core.IsShortSearch(query) {
+		ctx = core.WithColdSearch(ctx)
+	}
 	order := core.SearchPageOrder{
 		Sort: q.Sort, Desc: q.Desc, SeriesTitleSort: q.SeriesTitleSort, EpisodeTitleTieBreak: q.EpisodeTitleTieBreak,
 		StartAt: q.StartAt, AdjacentTo: q.AdjacentTo,
 	}
+	order.MatchEpisodeParents = s.d.Protocol == "vela" && q.CatalogueOnly && slices.Equal(q.Types, []core.MediaType{core.TypeShow}) &&
+		slices.Contains(types, core.TypeShow) && !catalog.IsExternalTitleSearch(query)
 	pluginScope := scope.IsPluginBacked()
 	switch {
 	case pluginScope && order.Sort.IsLastViewed():
@@ -51,7 +88,7 @@ func (s *Service) searchStoredRoots(ctx context.Context, v *core.User, query str
 	}
 	var libs []core.Library
 	switch {
-	case q.SearchView != "":
+	case scope.ID != 0:
 		libs = []core.Library{scope}
 	case s.d.PluginLibraries != nil:
 		var err error
@@ -166,6 +203,7 @@ func (s *Service) searchStoredRoots(ctx context.Context, v *core.User, query str
 				return frontend.SearchPage{}, false, true, core.ErrLibraryPageUnavailable
 			}
 			base := s.libraryBrowseFilter(ctx, v, lib, q.Filter)
+			base.SaferPlexRating = base.SaferPlexRating || lib.FolderOnly() && core.PlexSaferRating(ctx)
 			if core.IsBuiltinLibrary(lib.ID) && q.SearchView == "" {
 				base.ExtraRules = nil
 			}
@@ -259,7 +297,7 @@ func (s *Service) searchStoredRoots(ctx context.Context, v *core.User, query str
 		return s.filterTitleCandidates(ctx, v, allowed, q)
 	}
 	var leading core.SearchLeadingResults
-	if !pluginScope && !catalog.IsStoredTitleIDSearch(query) && !catalog.IsPersonIDSearch(query) {
+	if !keywordOnly && s.d.Protocol != "vela" && !pluginScope && !catalog.IsStoredTitleIDSearch(query) && !catalog.IsPersonIDSearch(query) {
 		leading = s.searchLeadingResults(v, query, types, q, scope, authorizeLive)
 	}
 	page, ok, err := s.d.StoredRootSearchPage(ctx, query, types, filters, order, max(0, q.Offset), limit, pluginRanks, pluginLive, leading, authorizeLive)
@@ -418,7 +456,7 @@ func storedSearchFilterSupported(f core.Filter) bool {
 		Collection: f.Collection, Collections: f.Collections, ExcludeCollections: f.ExcludeCollections,
 		Person: f.Person, Credits: f.Credits, Query: f.Query, TitleFilters: f.TitleFilters,
 		Group: f.Group, Facets: f.Facets, TabRules: f.TabRules, TabFallback: f.TabFallback,
-		Tags: f.Tags, FirstCharacter: f.FirstCharacter, NameStartsWith: f.NameStartsWith,
+		Tags: f.Tags, SaferPlexRating: f.SaferPlexRating, FirstCharacter: f.FirstCharacter, NameStartsWith: f.NameStartsWith,
 		NameStartsWithOrGreater: f.NameStartsWithOrGreater, NameLessThan: f.NameLessThan,
 	}
 	return reflect.DeepEqual(f, sql)

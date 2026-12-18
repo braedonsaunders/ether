@@ -11,11 +11,6 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend/kit/paging"
 )
 
-// Use the same source budget for every request for a query. The catalogue
-// returns candidate facts where supported, so only the selected page needs
-// full details. Typeahead owns a smaller, separately bounded generation.
-const searchWindowLimit = 1000
-
 func searchWindowPage(query string, items []core.Title, q frontend.ItemQuery, pending, exact bool) frontend.SearchPage {
 	start, end := paging.Bounds(len(items), q.Offset, q.Limit)
 	continuation := frontend.ContinuationExhausted
@@ -143,8 +138,13 @@ func canonicalSearchWindowPage(selection core.CanonicalSearchPage, q frontend.It
 	} else if pending {
 		continuation = frontend.ContinuationUnknown
 	}
+	rank := make([]frontend.SearchRank, len(selection.Items))
+	for i, title := range selection.Items {
+		rank[i] = frontend.SearchRank{Key: title.Key, ExactTitle: max(0, q.Offset)+i < selection.ExactTitlePrefix}
+	}
 	return frontend.SearchPage{
 		Page:             core.Page{Items: selection.Items, Total: selection.Total},
+		Rank:             rank,
 		ExactTitlePrefix: &selection.ExactTitlePrefix,
 		Continuation:     continuation,
 		Pending:          pending,

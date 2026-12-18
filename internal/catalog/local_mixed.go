@@ -110,7 +110,7 @@ func (c *Catalog) localSearchNameKeys(ctx context.Context, query string, limit i
 	var keys []core.RatingKey
 	var scores map[core.RatingKey]float64
 	if c.searchIndex(ctx, !noReadWait(ctx)) != nil {
-		keys, scores, _ = c.searchKeys(sq, true, !movieOnly, max(limit*3, 30), true)
+		keys, scores, _ = c.searchKeys(sq, true, !movieOnly, limit, true)
 	} else {
 		// The normal cold-search fallback is shared across all libraries.
 		types := "'movie','show'"

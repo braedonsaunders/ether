@@ -12,7 +12,7 @@ import (
 // readRankedSearchSlice selects an optional anchor or leading result after admission.
 // Only the bounded live rank facts enter SQL. Display metadata stays with
 // the caller, and only selected stored keys are hydrated.
-func (c *Catalog) readRankedSearchSlice(ctx context.Context, scoredSQL string, args []any,
+func (c *Catalog) readRankedSearchSlice(ctx context.Context, queryText, scoredSQL string, args []any,
 	live []rootSearchRank, order core.SearchPageOrder, anchor core.RatingKey, offset, limit int,
 ) (core.CanonicalSearchPage, error) {
 	var page core.CanonicalSearchPage
@@ -62,9 +62,9 @@ func (c *Catalog) readRankedSearchSlice(ctx context.Context, scoredSQL string, a
 				CASE WHEN COUNT(CASE WHEN name_rank>0 OR score>=0.83 THEN 1 END)>0 THEN 1 ELSE 0 END AS named
 			FROM scoped CROSS JOIN first_inexact
 		), selected AS (
-			SELECT key,score,live_index,collection_library,ordinal FROM scoped ORDER BY ordinal LIMIT ? OFFSET ?
+			SELECT key,name_rank,score,live_index,collection_library,ordinal FROM scoped ORDER BY ordinal LIMIT ? OFFSET ?
 		)
-		SELECT s.total,s.exact,s.named,p.key,p.score,p.live_index,p.collection_library
+		SELECT s.total,s.exact,s.named,p.key,p.name_rank,p.score,p.live_index,p.collection_library
 		FROM summary s LEFT JOIN selected p ON 1=1 ORDER BY p.ordinal`
 	rows, err := store.QueryRead(ctx, c.metadataReader(ctx), query,
 		append(args, anchor, int(core.ExactTitleName), max(0, limit), max(0, offset))...)
@@ -75,16 +75,16 @@ func (c *Catalog) readRankedSearchSlice(ctx context.Context, scoredSQL string, a
 	var picked []rootSearchRank
 	for rows.Next() {
 		var named int
-		var key, liveIndex, collectionLibrary sql.NullInt64
+		var key, nameRank, liveIndex, collectionLibrary sql.NullInt64
 		var score sql.NullFloat64
-		if err := rows.Scan(&page.Total, &page.ExactTitlePrefix, &named, &key, &score, &liveIndex, &collectionLibrary); err != nil {
+		if err := rows.Scan(&page.Total, &page.ExactTitlePrefix, &named, &key, &nameRank, &score, &liveIndex, &collectionLibrary); err != nil {
 			return page, err
 		}
 		page.Named = named != 0
 		if !key.Valid {
 			continue
 		}
-		row := rootSearchRank{key: core.RatingKey(key.Int64), score: score.Float64, collectionLibrary: core.LibraryID(collectionLibrary.Int64)}
+		row := rootSearchRank{key: core.RatingKey(key.Int64), nameRank: core.TitleNameRank(nameRank.Int64), score: score.Float64, collectionLibrary: core.LibraryID(collectionLibrary.Int64)}
 		if liveIndex.Int64 >= 0 {
 			row.live = live[liveIndex.Int64].live
 		}
@@ -99,5 +99,5 @@ func (c *Catalog) readRankedSearchSlice(ctx context.Context, scoredSQL string, a
 	if anchor != 0 && page.Total == 0 {
 		return page, core.ErrNotFound
 	}
-	return c.hydrateSearchRanks(ctx, page, picked)
+	return c.hydrateSearchRanks(ctx, queryText, page, picked)
 }

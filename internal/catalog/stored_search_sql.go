@@ -3,6 +3,7 @@ package catalog
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"slices"
 	"strings"
 
@@ -139,4 +140,33 @@ func (c *Catalog) readStoredLexemeRanks(ctx context.Context, query string, types
 		hits = append(hits, hit)
 	}
 	return hits, rows.Err()
+}
+
+// A show-only Vela search can match the exact name of one of its episodes.
+// Compile the episode's own admission first. The resulting parent keys then
+// pass the ordinary show admission alongside matching show names.
+func (c *Catalog) episodeParentSearchRanks(ctx context.Context, query string, filters []core.Filter) (storedLexemeRankSource, error) {
+	var episodeFilters []core.Filter
+	for _, filter := range filters {
+		if filter.Type == core.TypeShow {
+			filter.Type = core.TypeEpisode
+			episodeFilters = append(episodeFilters, filter)
+		}
+	}
+	if len(episodeFilters) == 0 {
+		return storedLexemeRankSource{}, nil
+	}
+	source, err := c.storedLexemeRanks(ctx, query, []core.MediaType{core.TypeEpisode})
+	if err != nil || source.sql == "" {
+		return source, err
+	}
+	where, args, err := c.searchRootAdmission(ctx, episodeFilters)
+	if err != nil {
+		return storedLexemeRankSource{}, err
+	}
+	source.sql = "SELECT DISTINCT t.show_key AS key,r.name_rank,CAST(1 AS DOUBLE PRECISION) AS score FROM (" +
+		source.sql + ") r JOIN catalog_titles t ON t.key=r.key WHERE t.show_key<>0 AND r.name_rank=" +
+		fmt.Sprint(ExactTitleName) + " AND " + where
+	source.args = append(source.args, args...)
+	return source, nil
 }

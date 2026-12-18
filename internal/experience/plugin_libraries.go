@@ -1645,6 +1645,16 @@ func (s *Service) readPluginLibraryIndexedItems(ctx context.Context, v *core.Use
 		}
 	}
 	if query := strings.TrimSpace(q.Filter.Query); query != "" {
+		if s.d.StoredRootSearchPage != nil {
+			q.Filter.Query = ""
+			if q.Limit <= 0 {
+				q.Limit = 200
+			}
+			page, _, err := s.searchJoiningLive(ctx, func(ctx context.Context) (frontend.SearchPage, bool, error) {
+				return s.searchStoredPage(ctx, v, query, q.Types, lib, q, true)
+			})
+			return page.Page, err
+		}
 		if lib.Source == core.LibraryCollection {
 			if reader, ok := s.d.PluginLibraries.(interface {
 				SearchCollectionPage(context.Context, core.Library, string, frontend.ItemQuery, string, int) (PluginBrowsePage, error)

@@ -3222,6 +3222,9 @@ func (s *Server) runSearch(ctx context.Context, pr *Request, query string, secti
 	fetch := s.saferFetchCount(pr.User, limit)
 	if sectionID > 0 {
 		if sec, ok := s.sectionByIDCtx(ctx, sectionID); ok {
+			if !isKindSection(sec) && s.canSeeSectionCtx(ctx, pr.User, sec.ID) {
+				ctx = frontend.WithSearchView(ctx, strconv.FormatInt(int64(sectionLibraryID(sec)), 10))
+			}
 			if scope, ok := s.sectionBrowseScope(ctx, sec, pr.User, frontend.Filter{Type: sec.Type}); ok {
 				ctx = frontend.WithLibraryVisibilityScope(ctx, scope)
 				scopedSec, scoped = sec, true
@@ -3375,6 +3378,9 @@ func (s *Server) handleHubSearch(w http.ResponseWriter, r *http.Request) {
 	fetch := max(limit*2, s.saferFetchCount(pr.User, limit))
 	if sectionID > 0 {
 		if sec, ok := s.sectionByIDCtx(ctx, sectionID); ok {
+			if !isKindSection(sec) && s.canSeeSectionCtx(ctx, pr.User, sec.ID) {
+				ctx = frontend.WithSearchView(ctx, strconv.FormatInt(int64(sectionLibraryID(sec)), 10))
+			}
 			if scope, ok := s.sectionBrowseScope(ctx, sec, pr.User, frontend.Filter{Type: sec.Type}); ok {
 				ctx = frontend.WithLibraryVisibilityScope(ctx, scope)
 				scopedSec, scopedSection = sec, true

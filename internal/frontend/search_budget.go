@@ -60,3 +60,15 @@ func SearchSupplementNamesTitle(ctx context.Context) bool {
 	check, _ := ctx.Value(searchTitleCheckKey{}).(func(context.Context) bool)
 	return check != nil && check(ctx)
 }
+
+type searchViewKey struct{}
+
+// WithSearchView selects a single published library for a ranked title read.
+func WithSearchView(ctx context.Context, view string) context.Context {
+	return context.WithValue(ctx, searchViewKey{}, view)
+}
+
+func SearchViewFrom(ctx context.Context) string {
+	view, _ := ctx.Value(searchViewKey{}).(string)
+	return view
+}
