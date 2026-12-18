@@ -251,25 +251,36 @@ func (s *Service) searchStoredRoots(ctx context.Context, v *core.User, query str
 	if err != nil || !ok {
 		return frontend.SearchPage{}, false, false, err
 	}
+
+	if err := s.hydrateStoredPluginSearchPage(ctx, &page, libs, q); err != nil {
+		return frontend.SearchPage{}, false, true, err
+	}
+
+	result := canonicalSearchWindowPage(page, q, pending.Pending())
+	result.TotalExact, result.Page.TotalExact = !result.Pending, !result.Pending
+	return result, page.Named, true, nil
+}
+
+func (s *Service) hydrateStoredPluginSearchPage(ctx context.Context, page *core.CanonicalSearchPage, libs []core.Library, q frontend.ItemQuery) error {
 	var pluginKeys []core.RatingKey
+	collections := make(map[core.LibraryID][]core.RatingKey)
 	for _, row := range page.Items {
 		if row.Key.IsPluginKey() && row.Title == "" {
-			pluginKeys = append(pluginKeys, row.Key)
+			if row.LibraryID != 0 {
+				collections[row.LibraryID] = append(collections[row.LibraryID], row.Key)
+			} else {
+				pluginKeys = append(pluginKeys, row.Key)
+			}
 		}
 	}
+	if len(pluginKeys) == 0 && len(collections) == 0 {
+		return nil
+	}
+	hydrate := core.WithNoContainerExpand(ctx)
+	var views map[core.RatingKey]PluginItemView
+	var err error
 	if len(pluginKeys) > 0 {
-		hydrate := core.WithNoContainerExpand(ctx)
-		var views map[core.RatingKey]PluginItemView
-		var err error
-		if order.CollectionTitleOrder {
-			source, ok := s.d.PluginLibraries.(interface {
-				StoredSearchCollectionTitles(context.Context, core.Library, frontend.ItemQuery, []core.RatingKey) (map[core.RatingKey]PluginItemView, error)
-			})
-			if !ok {
-				return frontend.SearchPage{}, false, false, nil
-			}
-			views, err = source.StoredSearchCollectionTitles(hydrate, scope, q, pluginKeys)
-		} else if source, ok := s.d.PluginLibraries.(interface {
+		if source, ok := s.d.PluginLibraries.(interface {
 			StoredSearchTitles(context.Context, frontend.ItemQuery, []core.RatingKey) (map[core.RatingKey]PluginItemView, error)
 		}); ok {
 			views, err = source.StoredSearchTitles(hydrate, q, pluginKeys)
@@ -277,26 +288,46 @@ func (s *Service) searchStoredRoots(ctx context.Context, v *core.User, query str
 			views, err = s.d.PluginLibraries.ItemsMany(hydrate, pluginKeys)
 		}
 		if err != nil {
-			return frontend.SearchPage{}, false, false, err
+			return err
 		}
-		items := page.Items[:0]
-		for _, row := range page.Items {
-			if row.Key.IsPluginKey() && row.Title == "" {
-				view, ok := views[row.Key]
-				if !ok {
-					continue
-				}
-				view.Title.SearchScore = row.SearchScore
-				row = view.Title
-			}
-			items = append(items, row)
-		}
-		page.Items = items
 	}
-
-	result := canonicalSearchWindowPage(page, q, pending.Pending())
-	result.TotalExact, result.Page.TotalExact = !result.Pending, !result.Pending
-	return result, page.Named, true, nil
+	collectionViews := make(map[core.LibraryID]map[core.RatingKey]PluginItemView, len(collections))
+	if len(collections) > 0 {
+		source, ok := s.d.PluginLibraries.(interface {
+			StoredSearchCollectionTitles(context.Context, core.Library, frontend.ItemQuery, []core.RatingKey) (map[core.RatingKey]PluginItemView, error)
+		})
+		if !ok {
+			return core.ErrLibraryPageUnavailable
+		}
+		for _, lib := range libs {
+			keys := collections[lib.ID]
+			if len(keys) == 0 {
+				continue
+			}
+			collectionViews[lib.ID], err = source.StoredSearchCollectionTitles(hydrate, lib, q, keys)
+			if err != nil {
+				return err
+			}
+		}
+	}
+	items := page.Items[:0]
+	for _, row := range page.Items {
+		if row.Key.IsPluginKey() && row.Title == "" {
+			source := views
+			if row.LibraryID != 0 {
+				source = collectionViews[row.LibraryID]
+			}
+			view, ok := source[row.Key]
+			if !ok {
+				continue
+			}
+			view.Title.SearchScore = row.SearchScore
+			row = view.Title
+		}
+		items = append(items, row)
+	}
+	page.Items = items
+	return nil
 }
 
 // searchLeadingResults retains the ready description's order ahead of

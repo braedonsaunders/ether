@@ -85,7 +85,7 @@ func (c *KindCatalog) StoredPluginSearchRanks(ctx context.Context, lib core.Libr
 }
 
 func (c *KindCatalog) storedCollectionSearchRanks(ctx context.Context, lib core.Library, query string, q frontend.ItemQuery, viewer libraryfilter.PluginTitlePolicy) (core.StoredPluginSearchRank, []core.Title, bool, error) {
-	if q.SearchView == "" || (q.Sort != "" && q.Sort != core.SortTitle) {
+	if q.Sort != "" && q.Sort != core.SortTitle {
 		return core.StoredPluginSearchRank{}, nil, false, nil
 	}
 	ctx = core.WithExplicitSearch(ctx)
@@ -112,6 +112,7 @@ func (c *KindCatalog) storedCollectionSearchRanks(ctx context.Context, lib core.
 	}
 	browse.Policy, browse.ScopePolicy, browse.TabPolicy = browse.Policy.ForSearch(), browse.ScopePolicy.ForSearch(), browse.TabPolicy.ForSearch()
 	rank, err := c.items.StoredCollectionSearchRanks(ctx, query, browse, pluginSearchTitleRankPolicy(rec, lib, q, viewer), q.Resumable)
+	rank.CollectionLibrary = lib.ID
 	return rank, nil, true, err
 }
 

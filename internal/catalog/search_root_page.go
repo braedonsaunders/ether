@@ -158,7 +158,7 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 	now := c.now()
 	admitted := func(sortNumber, sortSecondary, sortTitle, sortTitleSecondary, affinity string) string {
 		union := "SELECT t.key,r.name_rank,r.native_score,r.credit_score,t.popularity," + sortNumber +
-			" AS sort_num," + sortSecondary + " AS sort_secondary," + sortTitle + " AS sort_title," + sortTitleSecondary + " AS sort_title_secondary," + affinity + " AS affinity,r.credit_ceiling,t.year AS year" + nativeMatch
+			" AS sort_num," + sortSecondary + " AS sort_secondary," + sortTitle + " AS sort_title," + sortTitleSecondary + " AS sort_title_secondary," + affinity + " AS affinity,r.credit_ceiling,t.year AS year,CAST(0 AS BIGINT) AS collection_library" + nativeMatch
 		if len(pluginRanks) > 0 {
 			var sources []string
 			for _, source := range pluginRanks {
@@ -166,17 +166,17 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 				if source.TitleOrder {
 					title, identity = "p.sort_title", "p.member_ref"
 				}
-				sources = append(sources, "SELECT p.key,p.name_rank,p.score,p.popularity,"+title+" AS sort_title,"+identity+" AS member_ref FROM ("+source.SQL+") p")
+				sources = append(sources, "SELECT p.key,p.name_rank,p.score,p.popularity,"+title+" AS sort_title,"+identity+" AS member_ref,CAST("+fmt.Sprint(source.CollectionLibrary)+" AS BIGINT) AS collection_library FROM ("+source.SQL+") p")
 			}
 			plugins := strings.Join(sources, " UNION ALL ")
 			if len(sources) > 1 {
 				// Multiple published views can admit the same backing plugin
 				// item. Retain the first rank for its stable item key.
-				plugins = "SELECT key,name_rank,score,popularity,sort_title,member_ref FROM (SELECT matches.*," +
-					"ROW_NUMBER() OVER (PARTITION BY key ORDER BY name_rank DESC,score DESC,popularity DESC,sort_title,member_ref) AS pick FROM (" +
+				plugins = "SELECT key,name_rank,score,popularity,sort_title,member_ref,collection_library FROM (SELECT matches.*," +
+					"ROW_NUMBER() OVER (PARTITION BY key ORDER BY name_rank DESC,score DESC,popularity DESC,collection_library,sort_title,member_ref) AS pick FROM (" +
 					plugins + ") matches) ranked WHERE pick=1"
 			}
-			union += " UNION ALL SELECT p.key,p.name_rank,p.score,NULL,p.popularity,0.0,0,p.sort_title,p.member_ref,0,NULL,0 FROM (" + plugins + ") p"
+			union += " UNION ALL SELECT p.key,p.name_rank,p.score,NULL,p.popularity,0.0,0,p.sort_title,p.member_ref,0,NULL,0,p.collection_library FROM (" + plugins + ") p"
 		}
 		sql := prefix + ", admitted AS MATERIALIZED (" + union + ")"
 		if creditYear == 0 {
@@ -294,7 +294,7 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 	var stored []rootSearchRank
 	for rows.Next() {
 		var row rootSearchRank
-		if err := rows.Scan(&row.key, &row.nameRank, &row.popularity, &row.sortNumber, &row.sortSecondary, &row.sortTitle, &row.sortTitleSecondary, &row.score); err != nil {
+		if err := rows.Scan(&row.key, &row.nameRank, &row.popularity, &row.sortNumber, &row.sortSecondary, &row.sortTitle, &row.sortTitleSecondary, &row.collectionLibrary, &row.score); err != nil {
 			rows.Close()
 			return page, err
 		}
@@ -344,14 +344,14 @@ func (c *Catalog) storedSearchScored(ctx context.Context, order core.SearchPageO
 		sortNumber = fmt.Sprintf("((%s)-%d+%d)%%%d", sortNumber, randomPivot(pivot, order.Desc), shuffleRange, shuffleRange)
 	}
 	scoredSQL := admitted(sortNumber, sortSecondary, sortTitle, sortTitleSecondary, affinitySQL) + `, scored AS (
-			SELECT key,name_rank,popularity,native_score,eligible_credit_score,sort_num,sort_secondary,sort_title,sort_title_secondary,
+			SELECT key,name_rank,popularity,native_score,eligible_credit_score,sort_num,sort_secondary,sort_title,sort_title_secondary,collection_library,
 			native_score+CASE WHEN native_score<=0 THEN 0 ELSE
 				CASE affinity WHEN 2 THEN 0.06 WHEN 1 THEN 0.04 ELSE 0 END END AS native,
 			CASE WHEN eligible_credit_score IS NOT NULL THEN ` + minimum + `(credit_ceiling,
 				eligible_credit_score+CASE affinity WHEN 2 THEN 0.0006 WHEN 1 THEN 0.0003 ELSE 0 END) END AS credited
 			FROM eligible
 		), stored_scored AS (
-			SELECT key,name_rank,popularity,sort_num,sort_secondary,sort_title,sort_title_secondary,` + score + ` AS score FROM scored
+			SELECT key,name_rank,popularity,sort_num,sort_secondary,sort_title,sort_title_secondary,collection_library,` + score + ` AS score FROM scored
 		) `
 	args = append(args, sortArgs...)
 	args = append(args, affinityArgs...)
@@ -381,7 +381,7 @@ func (c *Catalog) hydrateSearchRanks(ctx context.Context, page core.CanonicalSea
 		if row.live != nil {
 			title, ok = *row.live, true
 		} else if row.key.IsPluginKey() {
-			title, ok = core.Title{Key: row.key}, true
+			title, ok = core.Title{Key: row.key, LibraryID: row.collectionLibrary}, true
 		}
 		if ok {
 			title.SearchScore = row.score
@@ -393,6 +393,7 @@ func (c *Catalog) hydrateSearchRanks(ctx context.Context, page core.CanonicalSea
 
 type rootSearchRank struct {
 	key                core.RatingKey
+	collectionLibrary  core.LibraryID
 	nameRank           core.TitleNameRank
 	popularity         float64
 	sortNumber         float64

@@ -29,12 +29,12 @@ func (c *Catalog) readRankedSearchSlice(ctx context.Context, scoredSQL string, a
 			return page, err
 		}
 		merged += ` UNION ALL SELECT value->>0,value->>1,value->>2,value->>3,value->>4,
-			value->>5,value->>6,value->>7,value->>8,value->>9,value->>10 FROM json_each(?)`
+			value->>5,value->>6,0,value->>7,value->>8,value->>9,value->>10 FROM json_each(?)`
 		if dialect == store.Postgres {
 			merged = "SELECT stored_scored.*,key AS item_key,CAST(-1 AS INTEGER) AS live_index,0 AS lead_position FROM stored_scored" + `
 				UNION ALL SELECT CAST(value->>0 AS BIGINT), CAST(value->>1 AS INTEGER),
 				CAST(value->>2 AS DOUBLE PRECISION), CAST(value->>3 AS DOUBLE PRECISION),CAST(value->>4 AS INTEGER),
-				value->>5,value->>6,CAST(value->>7 AS DOUBLE PRECISION),CAST(value->>8 AS BIGINT),CAST(value->>9 AS INTEGER),CAST(value->>10 AS INTEGER)
+				value->>5,value->>6,CAST(0 AS BIGINT),CAST(value->>7 AS DOUBLE PRECISION),CAST(value->>8 AS BIGINT),CAST(value->>9 AS INTEGER),CAST(value->>10 AS INTEGER)
 				FROM json_array_elements(CAST(? AS JSON))`
 		}
 		args = append(args, string(raw))
@@ -62,9 +62,9 @@ func (c *Catalog) readRankedSearchSlice(ctx context.Context, scoredSQL string, a
 				CASE WHEN COUNT(CASE WHEN name_rank>0 OR score>=0.83 THEN 1 END)>0 THEN 1 ELSE 0 END AS named
 			FROM scoped CROSS JOIN first_inexact
 		), selected AS (
-			SELECT key,score,live_index,ordinal FROM scoped ORDER BY ordinal LIMIT ? OFFSET ?
+			SELECT key,score,live_index,collection_library,ordinal FROM scoped ORDER BY ordinal LIMIT ? OFFSET ?
 		)
-		SELECT s.total,s.exact,s.named,p.key,p.score,p.live_index
+		SELECT s.total,s.exact,s.named,p.key,p.score,p.live_index,p.collection_library
 		FROM summary s LEFT JOIN selected p ON 1=1 ORDER BY p.ordinal`
 	rows, err := store.QueryRead(ctx, c.metadataReader(ctx), query,
 		append(args, anchor, int(core.ExactTitleName), max(0, limit), max(0, offset))...)
@@ -75,16 +75,16 @@ func (c *Catalog) readRankedSearchSlice(ctx context.Context, scoredSQL string, a
 	var picked []rootSearchRank
 	for rows.Next() {
 		var named int
-		var key, liveIndex sql.NullInt64
+		var key, liveIndex, collectionLibrary sql.NullInt64
 		var score sql.NullFloat64
-		if err := rows.Scan(&page.Total, &page.ExactTitlePrefix, &named, &key, &score, &liveIndex); err != nil {
+		if err := rows.Scan(&page.Total, &page.ExactTitlePrefix, &named, &key, &score, &liveIndex, &collectionLibrary); err != nil {
 			return page, err
 		}
 		page.Named = named != 0
 		if !key.Valid {
 			continue
 		}
-		row := rootSearchRank{key: core.RatingKey(key.Int64), score: score.Float64}
+		row := rootSearchRank{key: core.RatingKey(key.Int64), score: score.Float64, collectionLibrary: core.LibraryID(collectionLibrary.Int64)}
 		if liveIndex.Int64 >= 0 {
 			row.live = live[liveIndex.Int64].live
 		}
