@@ -188,6 +188,9 @@ func generate(ctx context.Context, db *sql.DB, s Scale, now time.Time, live, pos
 		if err := restore(); err != nil {
 			return err
 		}
+		if err := catalog.BackfillSQLiteStoredSearch(ctx, db); err != nil {
+			return fmt.Errorf("stored search index: %w", err)
+		}
 	}
 	if err := g.fixtureViewers(s); err != nil {
 		return fmt.Errorf("viewers: %w", err)

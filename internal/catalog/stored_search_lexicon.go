@@ -110,6 +110,29 @@ func finishStoredLexicon(ctx context.Context, tx *sql.Tx, dialect store.Dialect)
 	}
 }
 
+// BackfillSQLiteStoredSearch indexes titles inserted by a bulk loader
+// that temporarily disabled the catalogue triggers. Replaying existing
+// titles is safe: postings retain their counters unless membership changes.
+func BackfillSQLiteStoredSearch(ctx context.Context, db *sql.DB) error {
+	if _, err := db.ExecContext(ctx, "UPDATE catalog_search_lexicon_progress SET last_key=0,pending=1 WHERE id=1"); err != nil {
+		return err
+	}
+	for {
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		done, err := fillStoredLexiconBatch(ctx, tx, store.SQLite)
+		if err != nil {
+			_ = tx.Rollback()
+			return err
+		}
+		if err := tx.Commit(); err != nil || done {
+			return err
+		}
+	}
+}
+
 // fillStoredLexiconBatch advances the progress row in the same transaction
 // as the lexical rows it published. The PostgreSQL worker commits between
 // calls, keeping a restart from discarding earlier work.
