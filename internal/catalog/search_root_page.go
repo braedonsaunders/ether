@@ -163,7 +163,7 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 	}
 	match := " FROM eligible r"
 	db := c.metadataReader(ctx)
-	liveRanks, err := c.rankLiveSearchRoots(ctx, query, live)
+	liveRanks, err := c.rankLiveSearchRoots(ctx, query, live, order, now)
 	if err != nil {
 		return page, err
 	}
@@ -274,9 +274,6 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 
 	ranked := stored
 	if len(liveRanks) > 0 {
-		for i := range liveRanks {
-			liveRanks[i].liveSortValues(order, now)
-		}
 		ranked = append(ranked, liveRanks...)
 		slices.SortStableFunc(ranked, func(a, b rootSearchRank) int { return compareSearchOrder(order, a, b) })
 		seen := make(map[core.RatingKey]bool, len(ranked))
@@ -339,7 +336,7 @@ func compareRootSearchRank(a, b rootSearchRank) int {
 	return cmp.Compare(a.key, b.key)
 }
 
-func (c *Catalog) rankLiveSearchRoots(ctx context.Context, query string, live []core.Title) ([]rootSearchRank, error) {
+func (c *Catalog) rankLiveSearchRoots(ctx context.Context, query string, live []core.Title, order core.SearchPageOrder, now time.Time) ([]rootSearchRank, error) {
 	keys, err := c.searchCanonicalKeys(ctx, query, live)
 	if err != nil {
 		return nil, err
@@ -347,10 +344,12 @@ func (c *Catalog) rankLiveSearchRoots(ctx context.Context, query string, live []
 	ranks := make([]rootSearchRank, 0, len(live))
 	match := TitleNameMatcher(query)
 	for i := range live {
-		ranks = append(ranks, rootSearchRank{key: keys[i], nameRank: match(live[i]), score: live[i].SearchScore,
-			popularity: live[i].Popularity, live: &live[i]})
+		rank := rootSearchRank{key: keys[i], nameRank: match(live[i]), score: live[i].SearchScore,
+			popularity: live[i].Popularity, live: &live[i]}
+		rank.liveSortValues(order, now)
+		ranks = append(ranks, rank)
 	}
-	slices.SortStableFunc(ranks, compareRootSearchRank)
+	slices.SortStableFunc(ranks, func(a, b rootSearchRank) int { return compareSearchOrder(order, a, b) })
 	seen := make(map[core.RatingKey]bool, len(ranks))
 	return slices.DeleteFunc(ranks, func(row rootSearchRank) bool {
 		if seen[row.key] {
