@@ -135,8 +135,8 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 		"MAX(tier) AS credit_tier,MAX(ceiling) AS credit_ceiling FROM hits GROUP BY key) "
 	args := append([]any{string(raw)}, creditArgs...)
 	nativeMatch := " FROM ranks r JOIN catalog_titles t ON t.key=r.key WHERE " + where
-	sortNumber, sortTitle := searchOrderProjection(order)
-	admitted := func(affinity string) string {
+	now := c.now()
+	admitted := func(sortNumber, sortTitle, affinity string) string {
 		union := "SELECT t.key,r.name_rank,r.native_score,r.credit_score,t.popularity," + sortNumber +
 			" AS sort_num," + sortTitle + " AS sort_title," + affinity + " AS affinity,r.credit_tier,r.credit_ceiling,0 AS plugin" + nativeMatch
 		for _, source := range pluginRanks {
@@ -181,7 +181,7 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 		countArgs = append(countArgs, bound...)
 		dest = append(dest, &matchedLive)
 	}
-	if err := db.QueryRowContext(ctx, admitted("0")+countSQL+match, countArgs...).Scan(dest...); err != nil {
+	if err := db.QueryRowContext(ctx, admitted("0.0", "''", "0")+countSQL+match, countArgs...).Scan(dest...); err != nil {
 		return page, err
 	}
 	page.Named = named != 0
@@ -224,7 +224,8 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 	if store.DialectOf(c.db) == store.Postgres {
 		minimum = "LEAST"
 	}
-	pageSQL := admitted(affinitySQL) + `, scored AS (
+	sortNumber, sortTitle, sortArgs := c.searchOrderProjection(order, now)
+	pageSQL := admitted(sortNumber, sortTitle, affinitySQL) + `, scored AS (
 			SELECT key,name_rank,popularity,native_score,eligible_credit_score,sort_num,sort_title,
 			native_score+CASE WHEN native_score<=0 THEN 0 ELSE
 				CASE affinity WHEN 2 THEN 0.06 WHEN 1 THEN 0.04 ELSE 0 END END AS native,
@@ -234,6 +235,7 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 		)
 		SELECT key,name_rank,popularity,sort_num,sort_title,` + score + ` AS score FROM scored
 		ORDER BY name_rank DESC,` + searchPageOrderSQL(order, store.DialectOf(c.db)) + ` LIMIT ? OFFSET ?`
+	args = append(args, sortArgs...)
 	args = append(args, affinityArgs...)
 	args = append(args, policyArgs...)
 	for _, source := range pluginRanks {
@@ -261,7 +263,7 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 	ranked := stored
 	if len(liveRanks) > 0 {
 		for i := range liveRanks {
-			liveRanks[i].liveSortValues(order)
+			liveRanks[i].liveSortValues(order, now)
 		}
 		ranked = append(ranked, liveRanks...)
 		slices.SortStableFunc(ranked, func(a, b rootSearchRank) int { return compareSearchOrder(order, a, b) })
