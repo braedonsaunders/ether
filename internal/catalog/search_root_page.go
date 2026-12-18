@@ -122,8 +122,13 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 	}
 	var credits string
 	var creditArgs []any
+	var creditYear int
 	if len(filters) > 0 && !IsStoredTitleIDSearch(query) && !IsPersonIDSearch(query) {
-		credits, creditArgs, err = c.searchCreditRanks(ctx, query)
+		types := make([]core.MediaType, 0, len(filters))
+		for _, filter := range filters {
+			types = append(types, filter.Type)
+		}
+		credits, creditArgs, creditYear, err = c.searchCreditRanks(ctx, query, types)
 		if err != nil {
 			return page, err
 		}
@@ -142,13 +147,13 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 	}
 	prefix += ", hits AS (" + union + "), ranks AS (SELECT key,MAX(name_rank) AS name_rank," +
 		"MAX(CASE WHEN tier IS NULL THEN score END) AS native_score,MAX(CASE WHEN tier IS NOT NULL THEN score END) AS credit_score," +
-		"MAX(tier) AS credit_tier,MAX(ceiling) AS credit_ceiling FROM hits GROUP BY key) "
+		"MAX(ceiling) AS credit_ceiling FROM hits GROUP BY key) "
 	args := append([]any{string(raw)}, creditArgs...)
 	nativeMatch := " FROM ranks r JOIN catalog_titles t ON t.key=r.key WHERE " + where
 	now := c.now()
 	admitted := func(sortNumber, sortSecondary, sortTitle, sortTitleSecondary, affinity string) string {
 		union := "SELECT t.key,r.name_rank,r.native_score,r.credit_score,t.popularity," + sortNumber +
-			" AS sort_num," + sortSecondary + " AS sort_secondary," + sortTitle + " AS sort_title," + sortTitleSecondary + " AS sort_title_secondary," + affinity + " AS affinity,r.credit_tier,r.credit_ceiling,0 AS plugin" + nativeMatch
+			" AS sort_num," + sortSecondary + " AS sort_secondary," + sortTitle + " AS sort_title," + sortTitleSecondary + " AS sort_title_secondary," + affinity + " AS affinity,r.credit_ceiling,t.year AS year" + nativeMatch
 		if len(pluginRanks) > 0 {
 			var sources []string
 			for _, source := range pluginRanks {
@@ -162,14 +167,18 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 					"ROW_NUMBER() OVER (PARTITION BY key ORDER BY name_rank DESC,score DESC,popularity DESC) AS pick FROM (" +
 					plugins + ") matches) ranked WHERE pick=1"
 			}
-			union += " UNION ALL SELECT p.key,p.name_rank,p.score,NULL,p.popularity,0.0,0,'','',0,NULL,NULL,1 FROM (" + plugins + ") p"
+			union += " UNION ALL SELECT p.key,p.name_rank,p.score,NULL,p.popularity,0.0,0,'','',0,NULL,0 FROM (" + plugins + ") p"
 		}
-		// Weak credits fill a short title result. Coverage is query-wide:
-		// later pages and count-only reads make the same decision.
-		return prefix + ", admitted AS MATERIALIZED (" + union + "), coverage AS (" +
-			"SELECT COUNT(*)>=50 AS covered FROM admitted WHERE native_score>=0.50 AND plugin=0), eligible AS (" +
-			"SELECT admitted.*,CASE WHEN NOT coverage.covered OR credit_tier>=3 THEN credit_score END AS eligible_credit_score " +
-			"FROM admitted CROSS JOIN coverage WHERE native_score IS NOT NULL OR NOT coverage.covered OR credit_tier>=3) "
+		sql := prefix + ", admitted AS MATERIALIZED (" + union + ")"
+		if creditYear == 0 {
+			return sql + ", eligible AS (SELECT admitted.*,credit_score AS eligible_credit_score FROM admitted) "
+		}
+		// Like standalone people search, prefer the requested year only
+		// when an eligible credit matches it. Title matches are independent.
+		year := fmt.Sprint(creditYear)
+		return sql + ", credit_year AS (SELECT EXISTS (SELECT 1 FROM admitted WHERE credit_score IS NOT NULL AND year=" + year +
+			") AS found), eligible AS (SELECT admitted.*,CASE WHEN NOT credit_year.found OR year=" + year +
+			" THEN credit_score END AS eligible_credit_score FROM admitted CROSS JOIN credit_year WHERE native_score IS NOT NULL OR NOT credit_year.found OR year=" + year + ") "
 	}
 	match := " FROM eligible r"
 	db := c.metadataReader(ctx)
@@ -331,7 +340,9 @@ func (c *Catalog) hydrateSearchRanks(ctx context.Context, page core.CanonicalSea
 			selected = append(selected, row.key)
 		}
 	}
-	byKey, err := c.cachedProjectedTitles(ctx, selected, c.visibleLocalTitle)
+	// These keys already passed the SQL admission policy. In particular,
+	// an owned season can be eligible without being listable in discovery.
+	byKey, err := c.cachedProjectedTitles(ctx, selected, func(*core.Title) bool { return true })
 	if err != nil {
 		return page, err
 	}

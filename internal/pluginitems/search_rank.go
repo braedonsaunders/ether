@@ -85,7 +85,7 @@ func (s *Service) StoredSearchRanks(ctx context.Context, q SearchQuery, policy T
 		bind = append(bind, sel.viewerID)
 	}
 	if pg {
-		candidates := "SELECT " + key + " AS key,i.title,i.sort_title," + popularity + " AS popularity FROM " + sel.from + " WHERE " + where
+		candidates := "SELECT " + key + " AS key,i.title,i.sort_title,i.year," + popularity + " AS popularity FROM " + sel.from + " WHERE " + where
 		return postgresStoredSearchRanks(q, candidates, bind, global), true, nil
 	}
 	score := "ether_plugin_title_score(i.title,i.sort_title,?," + popularity + ")"

@@ -1,6 +1,7 @@
 package pluginitems
 
 import (
+	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -54,6 +55,15 @@ func postgresStoredSearchRanks(q SearchQuery, candidates string, candidateArgs [
 		nameTerms = nameTerms[:12]
 	}
 	join := strings.Join(nameTerms, "")
+	var year int
+	var yearless []string
+	if n := len(nameTerms); n > 1 && len(nameTerms[n-1]) == 4 {
+		y, err := strconv.Atoi(nameTerms[n-1])
+		if err == nil && y >= 1900 && y <= 2099 {
+			year, yearless = y, nameTerms[:n-1]
+		}
+	}
+	wholeYearless := len(yearless) == 1 || len(yearless) > 0 && len(yearless[len(yearless)-1]) >= 3
 	var withoutArticle string
 	if len(nameTerms) > 1 {
 		switch nameTerms[0] {
@@ -80,6 +90,8 @@ func postgresStoredSearchRanks(q SearchQuery, candidates string, candidateArgs [
 			SELECT CAST(? AS TEXT) AS query,CAST(? AS TEXT) AS sort_title,CAST(? AS TEXT) AS words,
 				CAST(? AS TEXT) AS name_words,CAST(? AS TEXT) AS joined,CAST(? AS TEXT) AS no_article,
 				CAST(? AS INTEGER) AS whole,CAST(? AS INTEGER) AS near,
+				CAST(? AS INTEGER) AS year,CAST(? AS TEXT) AS yearless_joined,
+				CAST(? AS TEXT) AS yearless_words,CAST(? AS INTEGER) AS whole_yearless,
 				CAST(? AS TEXT) AS marks,CAST(? AS TEXT) AS whitespace,
 				CAST(? AS TEXT) AS word_break,CAST(? AS TEXT) AS name_joiners,CAST(? AS TEXT) AS name_break
 		), folded AS (
@@ -99,6 +111,8 @@ func postgresStoredSearchRanks(q SearchQuery, candidates string, candidateArgs [
 			CASE WHEN q.joined='' THEN 0
 				WHEN t.joined=q.joined AND (q.whole<>0 OR t.name_words=q.name_words) THEN 2
 				WHEN q.whole<>0 AND (t.no_article=q.joined OR (q.no_article<>'' AND q.no_article IN (t.joined,t.no_article))) THEN 1
+				WHEN q.year>0 AND t.year=q.year AND t.joined=q.yearless_joined
+					AND (q.whole_yearless<>0 OR t.name_words=q.yearless_words) THEN 1
 				WHEN q.near<>0 AND ` + postgresSearchOneEdit("t.joined", "q.joined") + ` THEN 1
 				ELSE 0 END AS name_rank,
 			` + score + ` AS score
@@ -111,6 +125,7 @@ func postgresStoredSearchRanks(q SearchQuery, candidates string, candidateArgs [
 	}
 	args := append(candidateArgs, query, core.TitleSortKey(q.Query), strings.Join(terms, " "),
 		strings.Join(nameTerms, " "), join, withoutArticle, flag(whole), flag(near),
+		year, strings.Join(yearless, ""), strings.Join(yearless, " "), flag(wholeYearless),
 		pluginSearchMarks, pluginSearchSpaces, pluginSearchWordBreaks, titleNameJoiners, pluginNameWordBreaks)
 	return core.StoredPluginSearchRank{SQL: sql, Args: args}
 }

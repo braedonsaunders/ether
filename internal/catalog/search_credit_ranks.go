@@ -2,6 +2,8 @@ package catalog
 
 import (
 	"context"
+	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -11,24 +13,59 @@ import (
 
 // searchCreditRanks supplies key and relevance columns to the title-page
 // union. People-name candidates are bounded by the existing name index.
-func (c *Catalog) searchCreditRanks(ctx context.Context, query string) (string, []any, error) {
-	matches, err := c.peopleSearchMatches(ctx, parseSearchQuery(query), false)
+func (c *Catalog) searchCreditRanks(ctx context.Context, query string, types []core.MediaType) (string, []any, int, error) {
+	var creditTypes []core.MediaType
+	var mediaArgs []any
+	for _, typ := range types {
+		if (typ == core.TypeMovie || typ == core.TypeShow || typ == core.TypeEpisode) && !slices.Contains(creditTypes, typ) {
+			creditTypes = append(creditTypes, typ)
+			mediaArgs = append(mediaArgs, string(typ))
+		}
+	}
+	if len(creditTypes) == 0 {
+		return "", nil, 0, nil
+	}
+	sq := parseSearchQuery(query)
+	matches, err := c.peopleSearchMatches(ctx, sq, false)
+	year := 0
+	if err == nil && len(matches) == 0 && sq.yearless != nil {
+		matches, err = c.peopleSearchMatches(ctx, *sq.yearless, false)
+		year = sq.year
+	}
 	if err != nil || len(matches) == 0 {
-		return "", nil, err
+		return "", nil, 0, err
 	}
 	var sources []string
 	var args []any
+	gate, gateArgs := c.searchGateConds(ctx, "t")
+	if _, local := localSearchScope(ctx); local || gate == "" {
+		gate, gateArgs = "", nil
+	} else {
+		gate = " AND " + gate
+	}
 	for i, m := range matches {
 		if i == maxPeopleForTitles || i != 0 && !m.exactOrNear() || i != 0 && !matches[0].exactOrNear() {
 			break
 		}
 		base, weight, penalty, ceiling := personSearchBand(m.tier)
-		sources = append(sources, `SELECT cr.key,CAST(? AS INTEGER) AS person_rank,
+		capRows := secondaryPersonCreditCap
+		if i == 0 && m.exactOrNear() {
+			capRows = primaryPersonCreditCap
+		}
+		sources = append(sources, `SELECT * FROM (
+			SELECT cr.key,CAST(? AS INTEGER) AS person_rank,
 			CAST(? AS INTEGER) AS tier,cr.kind,cr.ord,cr.role,
 			CAST(? AS DOUBLE PRECISION) AS base,CAST(? AS DOUBLE PRECISION) AS scale,
 			CAST(? AS DOUBLE PRECISION) AS penalty,CAST(? AS DOUBLE PRECISION) AS ceiling
-			FROM catalog_credits cr WHERE cr.person_tmdb=?`)
+			FROM catalog_credits cr`+c.orderedJoin()+`catalog_titles t ON t.key=cr.key
+			WHERE cr.person_tmdb=? AND t.adult=0 AND `+searchWithoutAlias("t.key")+`
+			AND t.type IN (`+placeholders(len(mediaArgs))+`)`+gate+`
+			ORDER BY cr.key LIMIT ?
+		) AS person_`+strconv.Itoa(i))
 		args = append(args, i, int(m.tier), base, weight, penalty, ceiling, m.TMDB)
+		args = append(args, mediaArgs...)
+		args = append(args, gateArgs...)
+		args = append(args, capRows)
 	}
 	// LOG is base ten in both engines. Scalar min/max vary by dialect.
 	minimum, maximum := "MIN", "MAX"
@@ -67,7 +104,7 @@ func (c *Catalog) searchCreditRanks(ctx context.Context, query string) (string, 
 			w.base+w.scale*w.weight*(` + lead + `)-w.person_rank*w.penalty AS score
 		FROM credit_winners w JOIN catalog_titles t ON t.key=w.key WHERE w.pick=1
 	)`
-	return sql, args, nil
+	return sql, args, year, nil
 }
 
 // searchCreditFilter follows the search card's credit kind and displayed

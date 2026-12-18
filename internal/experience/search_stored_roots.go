@@ -176,7 +176,7 @@ func (s *Service) searchStoredRoots(ctx context.Context, v *core.User, query str
 				return frontend.SearchPage{}, false, true, core.ErrNotFound
 			}
 			result := canonicalSearchWindowPage(core.CanonicalSearchPage{}, q, pending.Pending())
-			result.TotalExact, result.Page.TotalExact = true, true
+			result.TotalExact, result.Page.TotalExact = !result.Pending, !result.Pending
 			return result, false, true, nil
 		}
 		return frontend.SearchPage{}, false, false, nil
@@ -261,7 +261,7 @@ func (s *Service) searchStoredRoots(ctx context.Context, v *core.User, query str
 		}
 	}
 	result := canonicalSearchWindowPage(page, q, pending.Pending())
-	result.TotalExact, result.Page.TotalExact = true, true
+	result.TotalExact, result.Page.TotalExact = !result.Pending, !result.Pending
 	return result, confident, true, nil
 }
 
