@@ -40,8 +40,8 @@ func (c *Catalog) ReadCanonicalSearchPage(ctx context.Context, term string, titl
 		}
 		// Native rows already have their canonical key. Search excludes
 		// superseded native titles before constructing its ranked inputs.
-		lookup := packed != title.Key && (title.Key.Allocated() ||
-			kind != 0 && (title.IDs.TMDB > 0 || title.IDs.IMDB != "" || title.IDs.TVDB > 0))
+		lookup := packed != title.Key && kind != 0 &&
+			(title.IDs.TMDB > 0 || title.IDs.IMDB != "" || title.IDs.TVDB > 0)
 		wanted = append(wanted, input{
 			title.Key, title.Type, title.IDs.TMDB, strings.ToLower(strings.TrimSpace(title.IDs.IMDB)),
 			title.IDs.TVDB, packed,
@@ -133,16 +133,13 @@ func canonicalSearchMatchesSQL() string {
 			CASE WHEN w.lookup=1 AND w.packed=0 AND w.type IN ('movie','show') AND w.imdb<>''
 				THEN ` + unique("imdb", "w.imdb") + ` END AS imdb_key,
 			CASE WHEN w.lookup=1 AND w.packed=0 AND w.type IN ('movie','show') AND w.tvdb>0
-				THEN ` + unique("tvdb", "w.tvdb") + ` END AS tvdb_key,
-			CASE WHEN w.lookup=1 AND w.packed=0 AND w.imdb='' AND w.tvdb<=0 THEN
-				(SELECT a.canonical_key FROM catalog_identity_alias a WHERE a.old_key=w.source_key)
-			END AS alias_key
+				THEN ` + unique("tvdb", "w.tvdb") + ` END AS tvdb_key
 		FROM wanted w
 	), matches AS MATERIALIZED (
 		SELECT ordinal,exact,CASE
 			WHEN tmdb_key IS NOT NULL THEN tmdb_key
 			WHEN imdb_key IS NOT NULL AND tvdb_key IS NOT NULL AND imdb_key<>tvdb_key THEN source_key
-			ELSE COALESCE(imdb_key,tvdb_key,alias_key,source_key)
+			ELSE COALESCE(imdb_key,tvdb_key,source_key)
 		END AS canonical_key
 		FROM identity_candidates
 	)`
