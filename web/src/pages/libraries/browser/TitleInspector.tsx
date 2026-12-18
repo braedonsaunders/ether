@@ -23,6 +23,7 @@ import type { TitleDetail, TitleLibraryReason, TitleLibraryStatus } from "../../
 import { formatRating, ratingSource } from "../../../lib/contentRatings";
 import { fixed } from "../../../lib/format";
 import { useAsync } from "../../../lib/hooks";
+import { releaseConsole } from "../../../lib/releases";
 import { localToday } from "../../calendar/model";
 import { AddNzbDrawer, type AddNzbTarget } from "./AddNzbDrawer";
 import { CatalogTags, EditCatalogTags, useCatalogTags } from "./CatalogTags";
@@ -1003,13 +1004,38 @@ export { evidenceLine };
 /** Why a new title is shown or still hidden. */
 function ReleaseEvidence({ titleKey, type }: { titleKey: string; type?: string }) {
   const state = useReleaseEvidence(titleKey, type);
+  const [checking, setChecking] = useState(false);
   const code = state.data?.code ?? "";
   const line = type === "show" && code !== "release_date" ? "" : evidenceLine(code);
   if (!line) return null;
+  // A search the owner starts counts as interactive evidence, so a matching
+  // release opens the title right away instead of waiting for the
+  // background check queue.
+  const checkNow = async () => {
+    setChecking(true);
+    try {
+      await releaseConsole.search(titleKey, { fresh: true });
+      const next = await apiFetch<{ code: string }>(
+        `/availability/title/${encodeURIComponent(titleKey)}`,
+      );
+      state.setData((prev) => ({ ...prev, code: next.code }));
+      if (next.code === "waiting") toast.info(t("No playable release found yet"));
+      else toast.success(t("Ether found a matching release"));
+    } catch (e) {
+      toast.error(errorMessage(e));
+    } finally {
+      setChecking(false);
+    }
+  };
   return (
     <section>
       <h3>{t("New release")}</h3>
       <p>{line}</p>
+      {code === "waiting" ? (
+        <Button size="sm" variant="outline" disabled={checking} onClick={() => void checkNow()}>
+          {checking ? <Spinner size={13} label={t("Checking…")} /> : t("Check now")}
+        </Button>
+      ) : null}
     </section>
   );
 }

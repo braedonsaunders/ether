@@ -126,6 +126,32 @@ describe("Catalog title drawer", () => {
     await waitFor(() => expect(within(drawer).getByText(/Cannes/)).toBeInTheDocument());
   });
 
+  it("checks a waiting movie now and shows it once a release matches", async () => {
+    const path = `/availability/title/${movie.key}`;
+    let searched = false;
+    const { fake } = renderAppWith(
+      `/catalog?title=${movie.key}`,
+      (method, request, body, query) => {
+        if (method === "POST" && request === "/releases/search") {
+          searched = true;
+          return { titleKey: movie.key, releases: [] };
+        }
+        if (request === path && !query.get("view"))
+          return { code: searched ? "search" : "waiting" };
+        return respond(method, request, body, query);
+      },
+    );
+    const drawer = within(await screen.findByRole("dialog", { name: "Glass Orchard" }));
+    expect(await drawer.findByText("Waiting for a playable release")).toBeInTheDocument();
+
+    fireEvent.click(drawer.getByRole("button", { name: "Check now" }));
+    expect(
+      await drawer.findByText("Viewers can see this title because Ether found a matching release."),
+    ).toBeInTheDocument();
+    expect(drawer.queryByRole("button", { name: "Check now" })).not.toBeInTheDocument();
+    expect(calls(fake, "POST", `/releases/search?key=${movie.key}&fresh=1`)).toHaveLength(1);
+  });
+
   it("shows recorded spending and loads older entries for the same title", async () => {
     const path = `/availability/title/${movie.key}`;
     const recent = {
