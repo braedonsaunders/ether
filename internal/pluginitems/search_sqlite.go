@@ -111,83 +111,16 @@ func sqliteDeleteFTSDocument(ctx context.Context, tx *sql.Tx, seq int64) error {
 }
 
 func (s *Service) searchSQLite(ctx context.Context, q SearchQuery, tokens []string, limit int) (BrowsePage, error) {
-	matchExpr := buildSQLiteFTSMatch(tokens)
-
-	var where strings.Builder
+	selection, err := s.storedSearchSelection(ctx, q, tokens, false)
+	if err != nil || selection.empty {
+		return BrowsePage{TotalExact: !(q.NoTotal && !q.CheapTotal)}, err
+	}
 	rankSQL := "bm25(f.plugin_item_fts, 10.0, 2.0, 1.0)"
-	small := q.MemberRefs != nil && len(q.MemberRefs) <= 128
-	args := []any{matchExpr, int64(q.LibraryID)}
-	// The unary + keeps the planner from leading with the library's title
-	// index and running the FTS match once per item, which stale planner
-	// statistics (a library added after the last ANALYZE) make look cheap
-	// (#621). The plan always starts from the FTS matches.
-	if small {
-		// Read the indexed documents by rowid and match just these texts.
-		// SQLite can consult the global posting list even with rowid=seq
-		// alongside MATCH. This path never consults that posting list.
-		where.WriteString(`plugin_search_text(i.title || ' ' || COALESCE(f.fields,'') || ' ' || COALESCE(f.people,''), ?) = 1 AND +i.library_id = ?`)
-		args[0] = q.Query
-		rankSQL = "0.0"
-	} else {
-		where.WriteString(`f.plugin_item_fts MATCH ? AND +i.library_id = ?`)
-	}
-	if len(q.Levels) > 0 {
-		placeholders := make([]string, len(q.Levels))
-		for idx, lv := range q.Levels {
-			placeholders[idx] = "?"
-			args = append(args, strings.TrimSpace(lv))
-		}
-		where.WriteString(` AND i.level IN (` + strings.Join(placeholders, ",") + `)`)
-	} else if q.Level != "" {
-		where.WriteString(` AND i.level = ?`)
-		args = append(args, q.Level)
-	}
-	if q.PersonID > 0 {
-		ok, err := s.appendPersonFilter(ctx, q.LibraryID, &where, &args, q.PersonID)
-		if err != nil {
-			return BrowsePage{}, err
-		}
-		if !ok {
-			return BrowsePage{Total: 0, TotalExact: !(q.NoTotal && !q.CheapTotal)}, nil
-		}
-	}
-	if err := s.appendFacets(ctx, q.LibraryID, &where, &args, q.Facets, q.AllFacets, q.ExcludeFacets, q.AnyGroups); err != nil {
-		return BrowsePage{}, err
-	}
-	if err := s.appendBrowseEmptyFields(ctx, q.LibraryID, &where, &args, q.Empty); err != nil {
-		return BrowsePage{}, err
-	}
-	appendBrowseExcludeQuery(&where, &args, q.ExcludeQuery, false)
-	appendExcludedMemberKeys(&where, &args, q.ExcludeKeys, false)
-	viewerID := q.ViewerID
-	if viewerID <= 0 {
-		viewerID = core.CatalogViewerID(ctx)
-	}
-	appendWatchedFilter(&where, &args, q.Watched, viewerID, false)
-	if err := s.appendVisibilityForViewer(ctx, &where, &args, q.LibraryID, q.Policy, q.Hidden, viewerID); err != nil {
-		return BrowsePage{}, err
-	}
-	if err := s.appendVisibilityForViewer(ctx, &where, &args, q.LibraryID, q.ScopePolicy, false, viewerID); err != nil {
-		return BrowsePage{}, err
-	}
-	if err := s.appendVisibilityForViewer(ctx, &where, &args, q.LibraryID, q.TabPolicy, false, viewerID); err != nil {
-		return BrowsePage{}, err
-	}
-
-	from := "plugin_item_fts f JOIN plugin_items i ON i.seq=f.rowid"
-	matchArg := 0
-	if q.MemberRefs != nil {
-		refs, raw := memberRefSource(false, q.MemberRefs)
-		from = "(" + refs + ") r CROSS JOIN plugin_items i INDEXED BY sqlite_autoindex_plugin_items_1 ON i.item_ref=r.item_ref CROSS JOIN plugin_item_fts f ON f.rowid=i.seq"
-		args = append([]any{raw}, args...)
-		matchArg++
-	}
-
+	small := selection.smallRefs
 	if small {
 		rankSQL = "CASE WHEN plugin_search_text(i.title, ?) = 1 THEN 0 ELSE 1 END"
 	}
-
-	order, err := s.resolveSearchOrder(ctx, q, viewerID)
+	order, err := s.resolveSearchOrder(ctx, q, selection.viewerID)
 	if err != nil {
 		return BrowsePage{}, err
 	}
@@ -216,5 +149,5 @@ func (s *Service) searchSQLite(ctx context.Context, q SearchQuery, tokens []stri
 		titleMatch = "title : (" + matchExpr + ")"
 		otherMatch = "(" + matchExpr + ") NOT (" + titleMatch + ")"
 	}
-	return s.pageSearch(ctx, q, limit, order, from, where.String(), args, matchArg, titleMatch, otherMatch, relevanceSQL, relevanceArgs)
+	return s.pageSearch(ctx, q, limit, order, selection.from, selection.where, selection.args, selection.matchArg, titleMatch, otherMatch, relevanceSQL, relevanceArgs)
 }
