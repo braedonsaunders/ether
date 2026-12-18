@@ -83,6 +83,11 @@ func (c *Catalog) readChildSearchLexiconBatch(ctx context.Context, ix *childSear
 			ix.titles[n-1].aliases = append(ix.titles[n-1].aliases, alias)
 		}
 	}
+	ix.indexNames(first)
+	return rows.Err()
+}
+
+func (ix *childSearchLexicon) indexNames(first int) {
 	for i := first; i < len(ix.titles); i++ {
 		t := &ix.titles[i]
 		names := append([]string{t.title, t.original, t.english}, t.aliases...)
@@ -99,7 +104,6 @@ func (c *Catalog) readChildSearchLexiconBatch(ctx context.Context, ix *childSear
 			}
 		}
 	}
-	return rows.Err()
 }
 
 func (ix *childSearchLexicon) search(query string, types []core.MediaType, namedRoot bool, head []core.RatingKey, bounded bool) []core.TitleSearchKey {
@@ -166,41 +170,4 @@ func (ix *childSearchLexicon) search(query string, types []core.MediaType, named
 		}
 	}
 	return out
-}
-
-// WarmChildSearch publishes a separate lexicon for protocols that search for
-// episodes globally. Its build does not delay the movie/show snapshot.
-func (c *Catalog) WarmChildSearch() {
-	c.requestChildSearch()
-}
-
-func (c *Catalog) requestChildSearch() <-chan struct{} {
-	st := &c.searchIx
-	now, gen := c.now(), c.writeGen.Load()
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	stale := st.children.Load() == nil || gen != st.childrenGen && now.Sub(st.childrenAt) >= searchIndexRefresh
-	if !stale || st.childrenBuild != nil || now.Before(st.childrenNext) || !c.beginBackground() {
-		return st.childrenBuild
-	}
-	done := make(chan struct{})
-	st.childrenBuild = done
-	go func() {
-		defer c.background.Done()
-		defer close(done)
-		ctx, cancel := context.WithTimeout(context.Background(), searchIndexBuildTimeout)
-		defer cancel()
-		ix, err := c.loadChildSearchLexicon(ctx)
-		st.mu.Lock()
-		defer st.mu.Unlock()
-		st.childrenBuild = nil
-		if err != nil {
-			st.childrenNext = c.now().Add(searchIndexRetry)
-			c.log.Warn("catalog: build child search index", "err", err)
-			return
-		}
-		st.children.Store(ix)
-		st.childrenGen, st.childrenAt = gen, c.now()
-	}()
-	return done
 }

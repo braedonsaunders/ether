@@ -15,7 +15,6 @@ import (
 	"unicode/utf8"
 
 	"github.com/braedonsaunders/ether/internal/core"
-	"github.com/braedonsaunders/ether/internal/hoststat"
 	"github.com/braedonsaunders/ether/internal/schedule"
 )
 
@@ -129,34 +128,24 @@ func searchScoreWithAffinity(score float64, affinity int) float64 {
 }
 
 type searchIndexState struct {
-	ix       atomic.Pointer[titleIndex]
-	children atomic.Pointer[childSearchLexicon]
+	ix atomic.Pointer[titleIndex]
 	// Writes compact immutable segments outside the lock used by readers.
-	freshWrite    sync.Mutex
-	freshMu       sync.RWMutex
-	fresh         []*searchSegment
-	freshSeq      uint64
-	latest        map[int64]uint64
-	mu            sync.Mutex
-	gen           uint64    // catalogue write generation the index reflects
-	at            time.Time // when the last build finished
-	next          time.Time // earliest next build after a failure
-	building      chan struct{}
-	childrenGen   uint64
-	childrenAt    time.Time
-	childrenNext  time.Time
-	childrenBuild chan struct{}
+	freshWrite sync.Mutex
+	freshMu    sync.RWMutex
+	fresh      []*searchSegment
+	freshSeq   uint64
+	latest     map[int64]uint64
+	mu         sync.Mutex
+	gen        uint64    // catalogue write generation the index reflects
+	at         time.Time // when the last build finished
+	next       time.Time // earliest next build after a failure
+	building   chan struct{}
 }
 
-// WarmSearch opens the saved, file-backed tail after the listener is ready.
-// On small hosts leave the full catalogue read and heap-backed title build
-// to the first search, which already shares the build and has a SQL fallback.
+// WarmSearch opens the saved, file-backed tail after public readiness.
 func (c *Catalog) WarmSearch(ctx context.Context) {
 	if ctx.Err() == nil {
 		c.startTailLoad()
-		if !hoststat.SmallMemoryHost() {
-			c.requestSearchIndex()
-		}
 	}
 }
 

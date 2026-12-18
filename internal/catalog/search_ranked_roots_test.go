@@ -128,18 +128,21 @@ func TestStoredPluginSearchCountsAnItemOnceAcrossLibraries(t *testing.T) {
 	}
 }
 
-func TestRankedSearchRootKeysFindsOwnedSubstrings(t *testing.T) {
+func TestStoredLexicalKeysFindOwnedSubstrings(t *testing.T) {
 	c := newChunkTestCatalog(t)
 	key := core.MovieKey(121)
-	c.searchIx.ix.Store(buildTitleIndex([]*searchRecord{{key: int64(key), names: []string{"機動戦士ガンダム"}}}))
-	types := []core.MediaType{core.TypeMovie}
-	unscoped, ok := c.RankedSearchRootKeys("戦士", types, false)
-	if !ok || len(unscoped) != 0 {
-		t.Fatalf("unscoped search returned %v, ready %v", unscoped, ok)
+	if err := c.upsertMany(t.Context(), []core.Title{{Key: key, Title: "機動戦士ガンダム", Type: core.TypeMovie}},
+		upsertOpts{detail: true, browsable: true}); err != nil {
+		t.Fatal(err)
 	}
-	scoped, ok := c.RankedSearchRootKeys("戦士", types, true)
-	if !ok || len(scoped) != 1 || scoped[0].Key != key {
-		t.Fatalf("scoped substring returned %v, ready %v; want %v", scoped, ok, key)
+	types := []core.MediaType{core.TypeMovie}
+	unscoped, _, err := c.storedLexicalKeys(t.Context(), "戦士", types)
+	if err != nil || len(unscoped) != 0 {
+		t.Fatalf("unscoped search returned %v, error %v", unscoped, err)
+	}
+	scoped, _, err := c.storedLexicalKeys(core.WithScopedSearch(t.Context()), "戦士", types)
+	if err != nil || len(scoped) != 1 || scoped[0].Key != key {
+		t.Fatalf("scoped substring returned %v, error %v; want %v", scoped, err, key)
 	}
 }
 

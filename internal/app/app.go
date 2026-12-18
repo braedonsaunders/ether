@@ -1312,7 +1312,7 @@ func (a *App) Run(ctx context.Context) error {
 	a.markPublicReady()
 	background.start(func() { a.runUpdates(ctx) })
 	background.start(func() { a.runUpgradeWork(ctx) })
-	a.warmSearch(ctx)
+	a.catalog.WarmSearch(ctx)
 	defer a.serving.Store(false)
 	uiURL := fmt.Sprintf("http://localhost:%d/ether/", front.activeConsolePort())
 	a.log.Info("Ether listening", "addr", addr.String(), "ui", uiURL,

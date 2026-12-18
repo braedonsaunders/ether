@@ -16,6 +16,19 @@ var joinedTitleSeparator = regexp.MustCompile(`(?i)[&+,/]|\s+and\s+`)
 // search. It returns the candidate keys together so policy and detail reads
 // can use one batch across all the component titles.
 func (c *Catalog) joinedRootTitles(ctx context.Context, query string, wantMovie, wantTV, indexed, skipRelease, unfiltered bool, limit int) ([]core.RatingKey, map[core.RatingKey]float64, []core.Title, [][]core.RatingKey) {
+	var localExact func(string) []core.RatingKey
+	if indexed {
+		localExact = func(text string) []core.RatingKey {
+			keys, _, names := c.searchKeys(parseSearchQuery(text), wantMovie, wantTV, limit, false)
+			return slices.DeleteFunc(keys, func(key core.RatingKey) bool { return names[key] == "" })
+		}
+	}
+	return c.resolveJoinedRootTitles(ctx, query, wantMovie, wantTV, skipRelease, unfiltered, limit, localExact)
+}
+
+func (c *Catalog) resolveJoinedRootTitles(ctx context.Context, query string, wantMovie, wantTV, skipRelease, unfiltered bool, limit int,
+	localExact func(string) []core.RatingKey,
+) ([]core.RatingKey, map[core.RatingKey]float64, []core.Title, [][]core.RatingKey) {
 	separators := joinedTitleSeparator.FindAllStringIndex(query, 5)
 	if len(separators) == 0 || len(separators) >= 5 {
 		return nil, nil, nil, nil
@@ -32,13 +45,8 @@ func (c *Catalog) joinedRootTitles(ctx context.Context, query string, wantMovie,
 		var found matches
 		if text != "" && ctx.Err() == nil {
 			sq := parseSearchQuery(text)
-			if indexed {
-				keys, _, names := c.searchKeys(sq, wantMovie, wantTV, limit, false)
-				for _, key := range keys {
-					if names[key] != "" {
-						found.keys = append(found.keys, key)
-					}
-				}
+			if localExact != nil {
+				found.keys = localExact(text)
 			}
 			exact := ExactTitleMatcher(text)
 			hits, _ := c.searchTail(sq, wantMovie, wantTV, limit)
@@ -119,7 +127,26 @@ func (c *Catalog) searchJoinedRanks(ctx context.Context, query string, types []c
 		return nil, nil, false, nil
 	}
 	_, local := localSearchScope(ctx)
-	keys, scores, tail, groups := c.joinedRootTitles(ctx, query, movie, show, true, local, false, 20)
+	var lexiconErr error
+	probe := func(text string) []core.RatingKey {
+		if lexiconErr != nil {
+			return nil
+		}
+		var hits []core.TitleSearchKey
+		var exact map[core.RatingKey]string
+		hits, exact, lexiconErr = c.storedLexicalKeys(ctx, text, []core.MediaType{core.TypeMovie, core.TypeShow})
+		var names []core.RatingKey
+		for _, hit := range hits[:min(len(hits), 20)] {
+			if exact[hit.Key] != "" && ((movie && hit.Key.Kind() == core.KindMovie) || (show && hit.Key.Kind() == core.KindShow)) {
+				names = append(names, hit.Key)
+			}
+		}
+		return names
+	}
+	keys, scores, tail, groups := c.resolveJoinedRootTitles(ctx, query, movie, show, local, false, 20, probe)
+	if lexiconErr != nil {
+		return nil, nil, false, lexiconErr
+	}
 	if len(groups) == 0 {
 		return nil, nil, false, nil
 	}

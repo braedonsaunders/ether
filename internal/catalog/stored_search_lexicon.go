@@ -129,7 +129,7 @@ func fillStoredLexiconBatch(ctx context.Context, tx *sql.Tx, dialect store.Diale
 	if err := tx.QueryRowContext(ctx, "SELECT last_key,pending FROM catalog_search_lexicon_progress WHERE id=1").Scan(&last, &pending); err != nil {
 		return false, err
 	}
-	if pending == 0 {
+	if pending != 1 {
 		return true, nil
 	}
 	var high core.RatingKey
@@ -140,6 +140,10 @@ func fillStoredLexiconBatch(ctx context.Context, tx *sql.Tx, dialect store.Diale
 		return false, err
 	}
 	if high == 0 {
+		if dialect == store.Postgres {
+			_, err := tx.ExecContext(ctx, "UPDATE catalog_search_lexicon_progress SET pending=2 WHERE id=1")
+			return err == nil, err
+		}
 		if _, err := tx.ExecContext(ctx, storedLexiconCovering); err != nil {
 			return false, err
 		}
@@ -163,9 +167,13 @@ func (c *Catalog) RunPostgresStoredLexicon(ctx context.Context) {
 		return
 	}
 	for ctx.Err() == nil {
-		done, err := c.fillPostgresStoredLexicon(ctx)
-		if done {
-			return
+		filled, err := c.fillPostgresStoredLexicon(ctx)
+		if filled && err == nil {
+			var ready bool
+			ready, err = c.finishPostgresStoredLexicon(ctx)
+			if ready {
+				return
+			}
 		}
 		delay := 25 * time.Millisecond
 		if err != nil && ctx.Err() == nil {
@@ -200,6 +208,21 @@ func (c *Catalog) fillPostgresStoredLexicon(ctx context.Context) (bool, error) {
 		return false, err
 	}
 	return done, nil
+}
+
+func (c *Catalog) finishPostgresStoredLexicon(ctx context.Context) (bool, error) {
+	db := store.BackgroundDB(c.db)
+	var pending int
+	if err := db.QueryRowContext(ctx, "SELECT pending FROM catalog_search_lexicon_progress WHERE id=1").Scan(&pending); err != nil || pending == 0 {
+		return pending == 0 && err == nil, err
+	}
+	return store.TryPostgresIndexBuild(ctx, db, func(conn *sql.Conn) error {
+		if err := store.BuildPostgresIndex(ctx, conn, "catalog_lexeme_key_fields", "catalog_search_lexemes(key,field,id)"); err != nil {
+			return err
+		}
+		_, err := conn.ExecContext(ctx, "UPDATE catalog_search_lexicon_progress SET pending=0 WHERE id=1 AND pending=2")
+		return err
+	})
 }
 
 // postgresLexemeAlphabet spells out Unicode classes because PostgreSQL's

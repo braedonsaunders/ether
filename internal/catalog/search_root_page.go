@@ -133,13 +133,18 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 			return page, err
 		}
 	}
-	if leading == nil && len(keys) == 0 && credits == "" && len(live) == 0 && len(pluginRanks) == 0 {
+	storedSource, _ := ctx.Value(sqliteLexemeSourceKey{}).(sqliteLexemeSource)
+	if leading == nil && storedSource.sql == "" && len(keys) == 0 && credits == "" && len(live) == 0 && len(pluginRanks) == 0 {
 		if anchor != 0 {
 			return page, core.ErrNotFound
 		}
 		return page, nil
 	}
-	prefix := "WITH native AS (" + c.searchRootKeySourceSQL() + ")"
+	nativeSQL, nativeArgs := c.searchRootKeySourceSQL(), []any{string(raw)}
+	if storedSource.sql != "" {
+		nativeSQL, nativeArgs = storedSource.sql, storedSource.args
+	}
+	prefix := "WITH native AS (" + nativeSQL + ")"
 	union := "SELECT key,name_rank,score,CAST(NULL AS INTEGER) AS tier,CAST(NULL AS DOUBLE PRECISION) AS ceiling FROM native"
 	if credits != "" {
 		prefix += ", " + credits
@@ -148,7 +153,7 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 	prefix += ", hits AS (" + union + "), ranks AS (SELECT key,MAX(name_rank) AS name_rank," +
 		"MAX(CASE WHEN tier IS NULL THEN score END) AS native_score,MAX(CASE WHEN tier IS NOT NULL THEN score END) AS credit_score," +
 		"MAX(ceiling) AS credit_ceiling FROM hits GROUP BY key) "
-	args := append([]any{string(raw)}, creditArgs...)
+	args := append(slices.Clone(nativeArgs), creditArgs...)
 	nativeMatch := " FROM ranks r JOIN catalog_titles t ON t.key=r.key WHERE " + where
 	now := c.now()
 	admitted := func(sortNumber, sortSecondary, sortTitle, sortTitleSecondary, affinity string) string {
@@ -438,38 +443,6 @@ func (c *Catalog) rankLiveSearchRoots(ctx context.Context, query string, live []
 	}), nil
 }
 
-func (c *Catalog) storedNativeSearchKeys(ctx context.Context, query string, types []core.MediaType) ([]core.TitleSearchKey, bool) {
-	ix, rootDone := c.requestSearchIndex()
-	if ix != nil {
-		rootDone = nil
-	}
-	var childDone <-chan struct{}
-	if slices.Contains(types, core.TypeSeason) || slices.Contains(types, core.TypeEpisode) {
-		childDone = c.requestChildSearch()
-		if c.searchIx.children.Load() != nil {
-			childDone = nil
-		}
-	}
-	if rootDone != nil || childDone != nil {
-		timer := time.NewTimer(searchIndexFirstWait)
-		defer timer.Stop()
-		for rootDone != nil || childDone != nil {
-			select {
-			case <-rootDone:
-				rootDone = nil
-			case <-childDone:
-				childDone = nil
-			case <-timer.C:
-				return nil, false
-			case <-ctx.Done():
-				return nil, false
-			}
-		}
-	}
-
-	return c.RankedSearchRootKeys(query, types, core.ScopedSearch(ctx))
-}
-
 // StoredRootSearchPage merges ranked catalogue keys with admitted plugin
 // sources before reading display metadata for a single page.
 func (c *Catalog) StoredRootSearchPage(ctx context.Context, query string, types []core.MediaType, filters []core.Filter, order core.SearchPageOrder, offset, limit int,
@@ -488,10 +461,8 @@ func (c *Catalog) StoredRootSearchPage(ctx context.Context, query string, types 
 			}
 			live = c.FilterVisibility(ctx, hits)
 		} else {
-			var ready bool
-			keys, ready = c.storedNativeSearchKeys(ctx, query, types)
-			if !ready {
-				return core.CanonicalSearchPage{}, false, ctx.Err()
+			if err := c.markStoredLexiconPending(ctx); err != nil {
+				return core.CanonicalSearchPage{}, true, err
 			}
 			joined, tail, handled, err := c.searchJoinedRanks(ctx, query, types, filters, authorizeLive)
 			if err != nil {
@@ -500,6 +471,14 @@ func (c *Catalog) StoredRootSearchPage(ctx context.Context, query string, types 
 			if handled {
 				page, err := c.readSearchRootPage(ctx, query, joined, append(tail, pluginLive...), filters, pluginRanks, order, offset, limit, nil)
 				return page, true, err
+			}
+			if store.DialectOf(c.db) == store.SQLite {
+				ctx = context.WithValue(ctx, sqliteLexemeSourceKey{}, sqliteStoredLexemeRanks(ctx, query, types))
+			} else {
+				keys, _, err = c.storedLexicalKeys(ctx, query, types)
+				if err != nil {
+					return core.CanonicalSearchPage{}, true, err
+				}
 			}
 			live = c.liveSearchRoots(ctx, query, types)
 		}

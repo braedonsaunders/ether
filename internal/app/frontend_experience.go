@@ -64,14 +64,6 @@ func (a *App) groupedShows(ctx context.Context, viewer *core.User, shows []core.
 	return a.episodeorder.Grouped(ctx, viewer, shows)
 }
 
-func (a *App) warmSearch(ctx context.Context) {
-	a.catalog.WarmSearch(ctx)
-	configured := a.cfg.Get().Frontends
-	if ctx.Err() == nil && (configured["jellyfin"].Enabled || configured["emby"].Enabled) {
-		a.catalog.WarmChildSearch()
-	}
-}
-
 func (a *App) experienceSearch(vis experience.Visibility, stepAside *experience.StepAside) experience.Search {
 	unrestricted := func(viewer *core.User) bool {
 		if stepAside != nil && stepAside.Active() {
