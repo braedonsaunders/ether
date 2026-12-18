@@ -67,8 +67,10 @@ func (c *Catalog) storedLexemeRanks(ctx context.Context, query string, types []c
 	query = strings.TrimSpace(query)
 	rankData := "rank_data"
 	queryArg := "CAST(? AS TEXT)"
-	topLexemes := "SELECT n.field,n.name,n.words,n.id FROM catalog_search_lexemes n" +
-		" WHERE n.key=t.key AND n.field<4 ORDER BY n.field,n.id LIMIT " + fmt.Sprint(searchMaxNames)
+	topLexemes := `SELECT field,name,words,id FROM (
+		SELECT n.field,n.name,n.words,n.id,ROW_NUMBER() OVER (PARTITION BY n.words ORDER BY n.field,n.id) AS pick
+		FROM catalog_search_lexemes n WHERE n.key=t.key AND n.field<4
+	) distinct_names WHERE pick=1 ORDER BY field,id LIMIT ` + fmt.Sprint(searchMaxNames)
 	names := "(SELECT json_group_array(json_object('Field',field,'Name',name,'Words',words)) FROM (" + topLexemes + ") names)"
 	joinNames := ""
 	if store.DialectOf(c.db) == store.Postgres {
