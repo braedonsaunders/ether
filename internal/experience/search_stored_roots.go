@@ -4,8 +4,6 @@ import (
 	"context"
 	"reflect"
 	"slices"
-	"strings"
-	"unicode"
 
 	"github.com/braedonsaunders/ether/internal/catalog"
 	"github.com/braedonsaunders/ether/internal/core"
@@ -117,10 +115,7 @@ func (s *Service) searchStoredRoots(ctx context.Context, v *core.User, query str
 			pluginLive = append(pluginLive, live...)
 			continue
 		}
-		// The owned catalogue also has a substring fallback for unspaced
-		// title scripts. Keep that source for requests that can use it.
-		if lib.RulesBroken || (lib.ArrBacked() || lib.FolderOnly()) &&
-			strings.ContainsFunc(query, func(r rune) bool { return r > unicode.MaxASCII }) {
+		if lib.RulesBroken {
 			return frontend.SearchPage{}, false, false, nil
 		}
 		if lib.Source == core.LibraryCollection && lib.CollectionID <= 0 {

@@ -23,7 +23,7 @@ func init() {
 // RankedSearchRootKeys ranks only the published title lexicon. The caller
 // can still choose the ordinary search path when there is no snapshot or
 // the query requires ID, joined-title or trailing-year resolution.
-func (c *Catalog) RankedSearchRootKeys(query string, types []core.MediaType) ([]core.TitleSearchKey, bool) {
+func (c *Catalog) RankedSearchRootKeys(query string, types []core.MediaType, scoped bool) ([]core.TitleSearchKey, bool) {
 	if id := parseSearchTitleID(query); id.valid() || id.rejectedLink {
 		return nil, false
 	}
@@ -39,8 +39,9 @@ func (c *Catalog) RankedSearchRootKeys(query string, types []core.MediaType) ([]
 		st.freshMu.RUnlock()
 		return nil, false
 	}
-	hits := st.rankedLexiconHits(ix, parseSearchQuery(query), wantMovie, wantShow, 0, true)
-	st.freshMu.RUnlock()
+	defer st.freshMu.RUnlock()
+	sq := parseSearchQuery(query)
+	hits := st.rankedLexiconHits(ix, sq, wantMovie, wantShow, 0, true)
 	match := TitleNameMatcher(query)
 	keys := make([]core.TitleSearchKey, 0, len(hits))
 	seen := make(map[core.RatingKey]bool, len(hits))
@@ -55,6 +56,26 @@ func (c *Catalog) RankedSearchRootKeys(query string, types []core.MediaType) ([]
 			nameRank = max(nameRank, match(core.Title{Title: h.ix.name(i), Year: int(h.ix.years[h.title])}))
 		}
 		keys = append(keys, core.TitleSearchKey{Key: key, Score: h.score, NameRank: nameRank})
+	}
+	if scoped && len(sq.words) == 1 && slices.ContainsFunc(sq.runes, isUnspacedSearchRune) {
+		// Only the scoped read should get a substring-only hit. Existing
+		// title and alias scores retain precedence, while membership and
+		// visibility for every key still run in the shared page/count SQL.
+		scores := make(map[core.RatingKey]float64, len(keys))
+		for _, hit := range keys {
+			scores[hit.Key] = hit.Score
+		}
+		added := ix.appendSubstringKeys(sq, wantMovie, wantShow, nil, scores, func(t uint32) bool {
+			return st.latest[ix.keys[t]] == 0
+		}, 0)
+		for _, segment := range st.fresh {
+			added = segment.ix.appendSubstringKeys(sq, wantMovie, wantShow, added, scores, func(t uint32) bool {
+				return st.latest[segment.ix.keys[t]] == segment.version[t]
+			}, 0)
+		}
+		for _, key := range added {
+			keys = append(keys, core.TitleSearchKey{Key: key, Score: scores[key]})
+		}
 	}
 	if wantChildren {
 		namedRoot := slices.ContainsFunc(keys, func(row core.TitleSearchKey) bool { return row.NameRank != UnmatchedTitleName })

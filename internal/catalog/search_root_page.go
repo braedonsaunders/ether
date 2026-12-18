@@ -395,7 +395,7 @@ func (c *Catalog) storedNativeSearchKeys(ctx context.Context, query string, type
 			return nil, false
 		}
 	}
-	return c.RankedSearchRootKeys(query, types)
+	return c.RankedSearchRootKeys(query, types, core.ScopedSearch(ctx))
 }
 
 // StoredRootSearchPage merges ranked catalogue keys with admitted plugin

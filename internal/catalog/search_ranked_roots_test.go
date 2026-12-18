@@ -125,3 +125,18 @@ func TestStoredPluginSearchCountsAnItemOnceAcrossLibraries(t *testing.T) {
 		t.Fatalf("page = %+v, error = %v, want the plugin key once at its higher rank", page, err)
 	}
 }
+
+func TestRankedSearchRootKeysFindsOwnedSubstrings(t *testing.T) {
+	c := newChunkTestCatalog(t)
+	key := core.MovieKey(121)
+	c.searchIx.ix.Store(buildTitleIndex([]*searchRecord{{key: int64(key), names: []string{"機動戦士ガンダム"}}}))
+	types := []core.MediaType{core.TypeMovie}
+	unscoped, ok := c.RankedSearchRootKeys("戦士", types, false)
+	if !ok || len(unscoped) != 0 {
+		t.Fatalf("unscoped search returned %v, ready %v", unscoped, ok)
+	}
+	scoped, ok := c.RankedSearchRootKeys("戦士", types, true)
+	if !ok || len(scoped) != 1 || scoped[0].Key != key {
+		t.Fatalf("scoped substring returned %v, ready %v; want %v", scoped, ok, key)
+	}
+}
