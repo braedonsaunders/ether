@@ -174,17 +174,18 @@ func rebuildStoredPostings(keys string, franchise, postgres bool) string {
 	impact, popularity := "ether_search_impact(CAST(t.popularity AS DOUBLE PRECISION),t.vote_count)", "t.popularity"
 	scope := "substr(gram,1,2)<>'f:'"
 	group := ",t.type,t.popularity,t.vote_count"
-	kind := "t.type"
+	kind, collation := "t.type", ""
 	if postgres {
 		from = "CROSS JOIN LATERAL ether_lexeme_terms(n.words) AS term"
-		gram, tier = "term.gram", "term.tier"
+		gram, tier = "(term.gram COLLATE \"C\")", "term.tier"
+		collation = postgresLexemeCollation
 		impact = "ether_search_impact(t.popularity,t.vote_count)"
 	}
 	if franchise {
 		scope = "substr(gram,1,2)='f:'"
 		fields = "n.field=5"
 		join, impact, popularity, group, kind = "", "0.0", "0.0", "", "''"
-		gram = "('f:'||" + gram + ")"
+		gram = "(('f:'||" + gram + ")" + collation + ")"
 	}
 	wordSource := "SELECT key,words FROM catalog_search_lexemes n WHERE n.key" + keys + " AND " + fields
 	if !franchise {
@@ -193,7 +194,7 @@ func rebuildStoredPostings(keys string, franchise, postgres bool) string {
 			"FROM catalog_search_lexemes n WHERE n.key" + keys + " AND " + fields +
 			") named WHERE pick=1) distinct_names WHERE ordinal<=" + fmt.Sprint(searchMaxNames)
 	} else {
-		wordSource = "SELECT key,CASE WHEN substr(words,length(words)-10)=' collection' THEN substr(words,1,length(words)-11) ELSE words END AS words " +
+		wordSource = "SELECT key,CASE WHEN substr(words,length(words)-10)` + collation + `=' collection' THEN substr(words,1,length(words)-11) ELSE words END AS words " +
 			"FROM catalog_search_lexemes n WHERE n.key" + keys + " AND " + fields
 	}
 	projected := "SELECT " + gram + " AS gram,n.key,MIN(" + tier + ") AS tier," + kind + " AS kind," +
@@ -202,7 +203,7 @@ func rebuildStoredPostings(keys string, franchise, postgres bool) string {
 	// Keep postings present before and after a rename. Their counters and
 	// spelling signatures only change when a document joins or leaves a range.
 	return "DELETE FROM catalog_search_postings WHERE key" + keys + " AND " + scope +
-		" AND (key,gram) NOT IN (SELECT key,gram FROM (" + projected + ") next_postings);\n" +
+		" AND (key,gram" + collation + ") NOT IN (SELECT key,gram" + collation + " FROM (" + projected + ") next_postings);\n" +
 		"INSERT INTO catalog_search_postings(gram,key,tier,kind,impact,popularity) " + projected +
 		" ORDER BY gram,key ON CONFLICT(gram,key) DO UPDATE SET tier=excluded.tier,kind=excluded.kind," +
 		"impact=excluded.impact,popularity=excluded.popularity WHERE " +
@@ -239,35 +240,42 @@ RETURNS DOUBLE PRECISION LANGUAGE SQL IMMUTABLE STRICT PARALLEL SAFE AS $$
  SELECT 0.02*least(1,log(1+greatest(0,pop::real::double precision))/2.5)
       + 0.08*least(1,log(1+greatest(0,votes::double precision))/4.6)
 $$;
-CREATE OR REPLACE FUNCTION ether_lexeme_terms(words TEXT) RETURNS TABLE(gram TEXT,tier INTEGER)
+DO $$
+BEGIN
+ CREATE DOMAIN ether_search_gram AS TEXT COLLATE "C";
+EXCEPTION WHEN duplicate_object THEN NULL;
+END $$;
+CREATE OR REPLACE FUNCTION ether_lexeme_terms(words TEXT) RETURNS TABLE(gram ether_search_gram,tier INTEGER)
 LANGUAGE SQL IMMUTABLE STRICT PARALLEL SAFE AS $$
  WITH parts AS (
-  SELECT string_to_array(words,' ') AS terms,replace(words,' ','') AS joined
+  SELECT string_to_array(words COLLATE "C",' ') AS terms,replace(words COLLATE "C",' ','') AS joined
  ), names AS (
-  SELECT joined,CASE WHEN terms[1] IN ('the','a','an') AND cardinality(terms)>1
-   THEN array_to_string(terms[2:],'') ELSE '' END AS short,terms
-  FROM parts WHERE joined<>''
- )
- SELECT 'n:'||joined,0 FROM names
- UNION ALL SELECT 'a:'||short,1 FROM names WHERE short<>''
- UNION ALL SELECT 'h:'||left(s.name,len.n),2 FROM names
+  SELECT joined,CASE WHEN terms[1] COLLATE "C" IN ('the','a','an') AND cardinality(terms)>1
+   THEN array_to_string(terms[2:],'') COLLATE "C" ELSE '' COLLATE "C" END AS short,terms
+  FROM parts WHERE joined COLLATE "C"<>''
+ ), postings(gram,tier) AS (
+ SELECT ('n:'||joined) COLLATE "C",0 FROM names
+ UNION ALL SELECT ('a:'||short) COLLATE "C",1 FROM names WHERE short COLLATE "C"<>''
+ UNION ALL SELECT ('h:'||left(s.name,len.n)) COLLATE "C",2 FROM names
   CROSS JOIN LATERAL (VALUES (joined),(short)) s(name)
   CROSS JOIN LATERAL generate_series(1,length(s.name)) len(n)
- UNION ALL SELECT 'w:'||left(w.word,len.n),3 FROM names
+ UNION ALL SELECT ('w:'||left(w.word,len.n)) COLLATE "C",3 FROM names
   CROSS JOIN LATERAL unnest(terms) w(word) CROSS JOIN LATERAL generate_series(1,length(w.word)) len(n)
- UNION ALL SELECT 'g:'||substr(joined,pos.n,3),4 FROM names
+ UNION ALL SELECT ('g:'||substr(joined,pos.n,3)) COLLATE "C",4 FROM names
   CROSS JOIN LATERAL generate_series(1,length(joined)-2) pos(n)
- UNION ALL SELECT 'u:'||substr(w.word,pos.n,len.n),4 FROM names
+ UNION ALL SELECT ('u:'||substr(w.word,pos.n,len.n)) COLLATE "C",4 FROM names
   CROSS JOIN LATERAL unnest(terms) w(word) CROSS JOIN LATERAL generate_series(1,length(w.word)) pos(n)
   CROSS JOIN LATERAL generate_series(1,least(2,length(w.word)-pos.n+1)) len(n)
   WHERE substr(w.word,pos.n,len.n) COLLATE "C" ~ '[` + shortScripts + `]'
- UNION ALL SELECT 'v:'||w.word,5 FROM names CROSS JOIN LATERAL unnest(terms || ARRAY[joined]) w(word)
+ UNION ALL SELECT ('v:'||w.word) COLLATE "C",5 FROM names CROSS JOIN LATERAL unnest(terms || ARRAY[joined]) w(word)
+ )
+ SELECT CAST(postings.gram AS ether_search_gram) COLLATE "C",postings.tier FROM postings
 $$;
 CREATE OR REPLACE FUNCTION ether_lexeme_signatures(word TEXT) RETURNS SETOF TEXT
 LANGUAGE SQL IMMUTABLE STRICT PARALLEL SAFE AS $$
- SELECT word
- UNION SELECT left(word,i-1)||substr(word,i+1) FROM generate_series(1,length(word)) i
- UNION SELECT left(word,i-1)||substr(word,i+1,j-i-1)||substr(word,j+1)
+ SELECT word COLLATE "C"
+ UNION SELECT (left(word,i-1)||substr(word,i+1)) COLLATE "C" FROM generate_series(1,length(word)) i
+ UNION SELECT (left(word,i-1)||substr(word,i+1,j-i-1)||substr(word,j+1)) COLLATE "C"
   FROM generate_series(1,CASE WHEN length(word)>=7 THEN length(word) ELSE 0 END) i
   CROSS JOIN LATERAL generate_series(i+1,length(word)) j
 $$;
@@ -278,16 +286,16 @@ BEGIN
   INSERT INTO catalog_search_frequency(gram,documents) VALUES(NEW.gram,1)
   ON CONFLICT(gram) DO UPDATE SET documents=catalog_search_frequency.documents+1
   RETURNING documents INTO remaining;
-  IF remaining=1 AND substr(NEW.gram,1,2)='v:' AND length(NEW.gram) BETWEEN 5 AND 26 THEN
+  IF remaining=1 AND substr(NEW.gram,1,2) COLLATE "C"='v:' AND length(NEW.gram) BETWEEN 5 AND 26 THEN
    INSERT INTO catalog_search_spellings(signature,word)
    SELECT term,substr(NEW.gram,3) FROM ether_lexeme_signatures(substr(NEW.gram,3)) AS signatures(term)
    ON CONFLICT(signature,word) DO NOTHING;
   END IF;
  ELSE
-  UPDATE catalog_search_frequency SET documents=documents-1 WHERE gram=OLD.gram RETURNING documents INTO remaining;
+  UPDATE catalog_search_frequency SET documents=documents-1 WHERE gram=OLD.gram COLLATE "C" RETURNING documents INTO remaining;
   IF remaining=0 THEN
-   IF substr(OLD.gram,1,2)='v:' THEN DELETE FROM catalog_search_spellings WHERE word=substr(OLD.gram,3); END IF;
-   DELETE FROM catalog_search_frequency WHERE gram=OLD.gram;
+   IF substr(OLD.gram,1,2) COLLATE "C"='v:' THEN DELETE FROM catalog_search_spellings WHERE word=substr(OLD.gram,3) COLLATE "C"; END IF;
+   DELETE FROM catalog_search_frequency WHERE gram=OLD.gram COLLATE "C";
   END IF;
  END IF;
  RETURN NULL;
